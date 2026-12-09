@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +11,12 @@ import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { parseWorkstreamNextAction, stripWorkstreamNextBlock, WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
+import {
+  parseWorkstreamNextAction,
+  resolveMonitorCommand,
+  stripWorkstreamNextBlock,
+} from '../dist/runtime/workstream-protocol.js';
+import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
 
 function withTempWs(fn) {
@@ -33,11 +39,24 @@ function createRuntimeHarness(ws) {
   let rtRef = null;
   const proactive = new ProactiveEngine(pStore, mem, { notify: async (t, b, u) => notices.push({ t, b, u }) }, bus, undefined, (w) => rtRef?.onWakeup(w) ?? false);
   const skills = new SkillLoader(ws);
-  const workstreams = new WorkstreamService(ws, mem, tasks, proactive, skills);
-  const runtime = new WorkstreamRuntime(ws, workstreams, tasks, proactive, pStore, { notify: async (t, b, u) => notices.push({ t, b, u }) }, bus, 20);
+  const workstreams = new WorkstreamService(mem, store, tasks, proactive, skills, bus);
+  const sandboxCalls = [];
+  const sandbox = {
+    name: 'mock-wsl-docker',
+    async exec(req) {
+      sandboxCalls.push(req);
+      const match = /"\/work\/tools\/([^"]+)"/.exec(req.command);
+      if (!match) return { exitCode: 1, stdout: '', stderr: 'bad command', timedOut: false };
+      const scriptPath = path.join(ws, 'tools', match[1]);
+      if (!fs.existsSync(scriptPath)) return { exitCode: 1, stdout: '', stderr: 'not found', timedOut: false };
+      const stdout = execFileSync(process.execPath, [scriptPath], { cwd: ws, encoding: 'utf8' });
+      return { exitCode: 0, stdout, stderr: '', timedOut: false };
+    },
+  };
+  const runtime = new WorkstreamRuntime(ws, workstreams, tasks, proactive, pStore, sandbox, { notify: async (t, b, u) => notices.push({ t, b, u }) }, bus, 20);
   rtRef = runtime;
   runtime.start();
-  return { bus, store, mem, tasks, proactive, workstreams, runtime, notices };
+  return { bus, store, mem, tasks, proactive, workstreams, runtime, notices, sandboxCalls };
 }
 
 test('parseWorkstreamNextAction and stripWorkstreamNextBlock handle kith-next fences cleanly', () => {
@@ -57,7 +76,12 @@ test('parseWorkstreamNextAction and stripWorkstreamNextBlock handle kith-next fe
   });
   assert.equal(stripWorkstreamNextBlock(raw).includes('```kith-next\n{"action":"wait"'), false);
   assert.equal(parseWorkstreamNextAction('plain markdown response without next action'), undefined);
+  assert.equal(resolveMonitorCommand('../secrets.env'), null);
+  assert.equal(resolveMonitorCommand('a;rm -rf /'), null);
+  assert.equal(resolveMonitorCommand('tools/csdn/mon.mjs')?.image, 'node:24.13.0-bookworm-slim');
 });
+
+const wrapNext = (body, nextObj) => `${body}\n\`\`\`kith-next\n${JSON.stringify(nextObj)}\n\`\`\``;
 
 test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit breaker, and wakes on wakeup/login/capability', async () => {
   await withTempWs(async (ws) => {
@@ -71,7 +95,10 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     const t1 = runtime.triggerStep('csdn-auto', { source: 'user', summary: 'Step 1' });
     assert.equal(t1.accepted, true);
     store.updateStatus(t1.task.id, 'done');
-    bus.emit('task.completed', { receipt: { taskId: t1.task.id, status: 'done', summary: 's1', nextAction: { action: 'continue', nextGoal: 'Step 2' }, finishedAt: new Date().toISOString() } });
+    bus.emit('task.completed', {
+      receipt: { taskId: t1.task.id, status: 'done', summary: 's1', finishedAt: new Date().toISOString() },
+      rawOutput: wrapNext('s1', { action: 'continue', nextGoal: 'Step 2' }),
+    });
 
     const runsAfter1 = workstreams.getWorkstream('csdn-auto').recentRuns;
     assert.equal(runsAfter1.length, 2);
@@ -79,7 +106,10 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     assert.equal(JSON.parse(t2.payloadJson).burstTurn, 1);
 
     store.updateStatus(t2.id, 'done');
-    bus.emit('task.completed', { receipt: { taskId: t2.id, status: 'done', summary: 's2', nextAction: { action: 'continue', nextGoal: 'Step 3' }, finishedAt: new Date().toISOString() } });
+    bus.emit('task.completed', {
+      receipt: { taskId: t2.id, status: 'done', summary: 's2', finishedAt: new Date().toISOString() },
+      rawOutput: wrapNext('s2', { action: 'continue', nextGoal: 'Step 3' }),
+    });
     const afterBurst = workstreams.getWorkstream('csdn-auto');
     assert.equal(afterBurst.phase, 'circuit_open');
     assert.equal(afterBurst.recentRuns.length, 2);
@@ -88,7 +118,10 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     assert.equal(t3.accepted, true);
     store.updateStatus(t3.task.id, 'done');
     const wakeAtIso = '2026-12-09T23:30:00.000Z';
-    bus.emit('task.completed', { receipt: { taskId: t3.task.id, status: 'done', summary: 's3', nextAction: { action: 'wait', waitFor: 'time', reason: '夜间定点复检', wakeAtIso }, finishedAt: new Date().toISOString() } });
+    bus.emit('task.completed', {
+      receipt: { taskId: t3.task.id, status: 'done', summary: 's3', finishedAt: new Date().toISOString() },
+      rawOutput: wrapNext('s3', { action: 'wait', waitFor: 'time', reason: '夜间定点复检', wakeAtIso }),
+    });
     assert.equal(workstreams.getWorkstream('csdn-auto').phase, 'waiting_event');
 
     await proactive.checkTransitionWindow(new Date('2026-12-09T23:31:00.000Z'));
@@ -96,14 +129,20 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
 
     const t4 = workstreams.getWorkstream('csdn-auto').recentRuns[0];
     store.updateStatus(t4.id, 'done');
-    bus.emit('task.completed', { receipt: { taskId: t4.id, status: 'done', summary: 's4', nextAction: { action: 'wait', waitFor: 'login:csdn', reason: '需要登录 CSDN' }, finishedAt: new Date().toISOString() } });
+    bus.emit('task.completed', {
+      receipt: { taskId: t4.id, status: 'done', summary: 's4', finishedAt: new Date().toISOString() },
+      rawOutput: wrapNext('s4', { action: 'wait', waitFor: 'login:csdn', reason: '需要登录 CSDN' }),
+    });
     assert.equal(runtime.hasLoginWaiter('CSDN'), true);
     bus.emit('login.resolved', { id: 'l1', site: 'CSDN', url: 'https://mp.csdn.net/', status: 'completed' });
     assert.equal(workstreams.getWorkstream('csdn-auto').recentRuns.length, 5);
 
     const t5 = workstreams.getWorkstream('csdn-auto').recentRuns[0];
     store.updateStatus(t5.id, 'done');
-    bus.emit('task.completed', { receipt: { taskId: t5.id, status: 'done', summary: 's5', nextAction: { action: 'wait', waitFor: 'capability', reason: '等待新技能' }, finishedAt: new Date().toISOString() } });
+    bus.emit('task.completed', {
+      receipt: { taskId: t5.id, status: 'done', summary: 's5', finishedAt: new Date().toISOString() },
+      rawOutput: wrapNext('s5', { action: 'wait', waitFor: 'capability', reason: '等待新技能' }),
+    });
     bus.emit('evolution.updated', { runId: 'evo1', tier: 'L1', status: 'applied', summary: 'csdn-helper' });
     assert.equal(workstreams.getWorkstream('csdn-auto').recentRuns.length, 6);
     assert.ok(notices.length >= 1);
@@ -116,7 +155,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
 
 test('WorkstreamRuntime auto-retries transient ACP disconnects, deduplicates webhook events, and runs 0-token monitors', async () => {
   await withTempWs(async (ws) => {
-    const { bus, store, workstreams, runtime } = createRuntimeHarness(ws);
+    const { bus, store, workstreams, runtime, sandboxCalls } = createRuntimeHarness(ws);
     fs.mkdirSync(path.join(ws, 'tools', 'csdn-mon'), { recursive: true });
     const flagFile = path.join(ws, 'tools', 'csdn-mon', 'state.txt');
     fs.writeFileSync(flagFile, '0', 'utf8');
@@ -130,6 +169,13 @@ test('WorkstreamRuntime auto-retries transient ACP disconnects, deduplicates web
     workstreams.createWorkstream({ title: '监听与容错测试', slug: 'mon-work', monitor: 'tools/csdn-mon/check.mjs', monitorIntervalSec: 60 });
 
     assert.equal(await runtime.tickMonitors(100_000), 0);
+    assert.equal(sandboxCalls.length, 1);
+    assert.equal(sandboxCalls[0].image, 'node:24.13.0-bookworm-slim');
+    assert.equal(sandboxCalls[0].allowNetwork, true);
+    assert.deepEqual(
+      sandboxCalls[0].readOnlyMounts?.map((m) => m.containerDir),
+      ['/work/tools', '/work/artifacts']
+    );
     fs.writeFileSync(flagFile, '1', 'utf8');
     assert.equal(await runtime.tickMonitors(200_000), 1);
     assert.equal(await runtime.tickMonitors(300_000), 0);

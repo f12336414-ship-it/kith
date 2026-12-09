@@ -1,6 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import type { ArtifactListQuery, ScopedArtifactInfo } from '../../contracts/ports.js';
+
+const IMAGE_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+const DOC_EXTS = new Set(['.md', '.txt', '.json', '.log', '.csv', '.yml', '.yaml', '.html']);
 
 export function offloadArtifactFile(
   dbPath: string,
@@ -24,6 +34,82 @@ export function readArtifactFile(dbPath: string, artifactsDir: string, relPath: 
   if (!candidate.startsWith(root + path.sep) && candidate !== root) return null;
   if (!fs.existsSync(candidate) || fs.statSync(candidate).isDirectory()) return null;
   return fs.readFileSync(candidate, 'utf8');
+}
+
+export function readArtifactBinaryFile(
+  dbPath: string,
+  artifactsDir: string,
+  relPath: string
+): { contentType: string; data: Buffer } | null {
+  const candidate = path.resolve(path.dirname(dbPath), relPath.replace(/\\/g, '/').replace(/^\/+/, ''));
+  const root = path.resolve(artifactsDir);
+  if (!candidate.startsWith(root + path.sep) || !fs.existsSync(candidate)) return null;
+  const st = fs.statSync(candidate);
+  const mime = st.isFile() && st.size <= 10 * 1024 * 1024 ? IMAGE_MIME[path.extname(candidate).toLowerCase()] : undefined;
+  return mime ? { contentType: mime, data: fs.readFileSync(candidate) } : null;
+}
+
+export function listScopedArtifactFiles(
+  dbPath: string,
+  artifactsDir: string,
+  query: ArtifactListQuery
+): ScopedArtifactInfo[] {
+  const workspaceDir = path.dirname(dbPath);
+  const root = path.resolve(artifactsDir);
+  const seen = new Map<string, ScopedArtifactInfo & { mtimeMs: number }>();
+
+  const addFile = (fullPath: string) => {
+    const st = fs.statSync(fullPath);
+    if (!st.isFile()) return;
+    const relPath = path.relative(workspaceDir, fullPath).split(path.sep).join('/');
+    if (seen.has(relPath)) return;
+    const ext = path.extname(fullPath).toLowerCase();
+    seen.set(relPath, {
+      name: path.basename(fullPath),
+      relPath,
+      sizeBytes: st.size,
+      updatedAt: st.mtime.toISOString(),
+      mtimeMs: st.mtimeMs,
+      kind: IMAGE_MIME[ext] ? 'image' : DOC_EXTS.has(ext) ? 'doc' : 'file',
+    });
+  };
+
+  const scanDir = (dir: string, depth: number) => {
+    if (depth > 2 || !fs.existsSync(dir)) return;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.name.startsWith('.')) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) scanDir(full, depth + 1);
+      else if (e.isFile()) addFile(full);
+    }
+  };
+
+  if (query.explicitDir) {
+    const cleanDir = query.explicitDir.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^artifacts\//, '');
+    const target = path.resolve(root, cleanDir);
+    if ((target === root || target.startsWith(root + path.sep)) && fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+      scanDir(target, 0);
+    }
+  } else if (query.matchTokens?.length && fs.existsSync(root)) {
+    const tokens = query.matchTokens.map((t) => t.toLowerCase()).filter(Boolean);
+    for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!e.isDirectory() || /^\d{4}-\d{2}$/.test(e.name)) continue;
+      const d = e.name.toLowerCase();
+      if (tokens.some((t) => d === t || (t.length >= 3 && (d.includes(t) || t.includes(d))))) {
+        scanDir(path.join(root, e.name), 0);
+      }
+    }
+  }
+
+  for (const rel of query.extraRelPaths ?? []) {
+    const full = path.resolve(workspaceDir, rel);
+    if (full.startsWith(root + path.sep) && fs.existsSync(full)) addFile(full);
+  }
+
+  return [...seen.values()]
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, query.limit ?? 30)
+    .map(({ mtimeMs: _m, ...rest }) => rest);
 }
 
 export function readDbStats(

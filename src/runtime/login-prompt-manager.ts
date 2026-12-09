@@ -170,6 +170,8 @@ export class LoginPromptManager {
       message: `${entry.record.site} 登录已完成`,
     };
 
+    const waiters = entry.waiters.splice(0);
+    const awaited = waiters.length > 0;
     this.eventBus.emit('login.resolved', {
       id,
       site: entry.record.site,
@@ -178,11 +180,11 @@ export class LoginPromptManager {
       method,
       savedSecretKeys,
       browserConnected,
+      awaited,
     });
 
-    const waiters = entry.waiters.splice(0);
     for (const resolve of waiters) resolve(result);
-    if (waiters.length === 0) this.onUnawaitedComplete?.({ ...entry.record }, result);
+    if (!awaited) this.onUnawaitedComplete?.({ ...entry.record }, result);
     return result;
   }
 

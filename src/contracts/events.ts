@@ -82,6 +82,7 @@ export interface KithEventMap {
   };
   'task.completed': {
     receipt: TaskReceipt;
+    rawOutput?: string;
   };
   'task.cancelled': {
     taskId: string;
@@ -120,6 +121,7 @@ export interface KithEventMap {
     method?: 'browser' | 'credentials';
     savedSecretKeys?: string[];
     browserConnected?: boolean;
+    awaited?: boolean;
   };
 }
 

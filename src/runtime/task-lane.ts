@@ -12,14 +12,18 @@ import type {
   TaskRepo,
 } from '../contracts/ports.js';
 import type { ApprovalRecord } from '../contracts/runtime-types.js';
-import type { TaskQueueProfile, TaskReceipt, TaskRecord, WorkstreamNextAction } from '../contracts/types.js';
+import type { TaskQueueProfile, TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { BillingService } from '../domain/billing/billing-service.js';
 import { MemoryService } from '../domain/memory/memory-service.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyTaskEffort } from '../kernel/effort-router.js';
 import { ResourceLockManager } from './resource-lock.js';
 import { TaskApprovalGate } from './task-approval-gate.js';
-import { buildWorkstreamWorkerPrompt, parseWorkstreamNextAction, stripWorkstreamNextBlock } from './workstream-runtime.js';
+
+export interface TaskExecutionHooks {
+  enrichPrompt?: (task: TaskRecord, payload: Record<string, unknown>) => string[];
+  formatSummary?: (task: TaskRecord, payload: Record<string, unknown>, rawOutput: string) => string;
+}
 
 const PROFILE_LIMITS: Record<TaskQueueProfile, number> = { fast: 4, workspace: 2, heavy: 1 };
 
@@ -27,6 +31,7 @@ export class TaskLaneManager {
   private readonly running = new Map<string, { profile: TaskQueueProfile; session?: AgentSessionHandle }>();
   private readonly gate: TaskApprovalGate;
   private readonly unsubCreate: () => void;
+  private readonly unsubCancel: () => void;
   private kicking = false;
 
   constructor(
@@ -43,11 +48,23 @@ export class TaskLaneManager {
     private readonly billing: BillingService,
     private readonly maintenance: MaintenancePort,
     notifier: NotifierPort,
-    private readonly eventBus: EventBusPort
+    private readonly eventBus: EventBusPort,
+    private readonly hooks?: TaskExecutionHooks
   ) {
     this.gate = new TaskApprovalGate(taskRepo, approvalRepo, locks, notifier, eventBus);
     this.unsubCreate = this.eventBus.on('task.created', (ev) => {
       if (!ev.deduplicated) this.kick();
+    });
+    this.unsubCancel = this.eventBus.on('task.cancelled', ({ taskId }) => {
+      const entry = this.running.get(taskId);
+      if (!entry) return;
+      this.running.delete(taskId);
+      if (entry.session) {
+        void entry.session.cancel().then(() => entry.session?.close()).catch(() => undefined);
+      }
+      this.gate.cancelForTask(taskId);
+      this.locks.releaseAll(taskId);
+      this.kick();
     });
   }
 
@@ -83,12 +100,12 @@ export class TaskLaneManager {
 
   async cancelTask(taskId: string): Promise<boolean> {
     const entry = this.running.get(taskId);
+    this.running.delete(taskId);
     if (entry?.session) {
       await entry.session.cancel();
       await entry.session.close();
     }
     this.gate.cancelForTask(taskId);
-    this.running.delete(taskId);
     this.locks.releaseAll(taskId);
     this.taskRepo.updateStatus(taskId, 'cancelled');
     this.eventBus.emit('task.cancelled', { taskId });
@@ -105,6 +122,7 @@ export class TaskLaneManager {
 
   async dispose(): Promise<void> {
     this.unsubCreate();
+    this.unsubCancel();
     for (const entry of this.running.values()) {
       if (entry.session) await entry.session.close();
     }
@@ -135,12 +153,11 @@ export class TaskLaneManager {
         status: outcome.ok ? 'done' : 'failed',
         summary: redactSecrets(outcome.summary).slice(0, 600),
         artifactPath: outcome.artifactPath,
-        nextAction: outcome.nextAction,
         finishedAt: new Date().toISOString(),
       };
       this.taskRepo.updateStatus(task.id, receipt.status, JSON.stringify(receipt));
       this.eventBus.emit('task.updated', { taskId: task.id, status: receipt.status, summary: receipt.summary });
-      this.eventBus.emit('task.completed', { receipt });
+      this.eventBus.emit('task.completed', { receipt, rawOutput: outcome.rawOutput });
       if (!outcome.ok) {
         this.memory.upsertLesson({
           scope: `task:${task.kind}`,
@@ -171,7 +188,7 @@ export class TaskLaneManager {
     payload: Record<string, unknown>,
     command: string,
     traceEvents: Array<Record<string, unknown>>
-  ): Promise<{ ok: boolean; summary: string; artifactPath?: string; nextAction?: WorkstreamNextAction }> {
+  ): Promise<{ ok: boolean; summary: string; artifactPath?: string; rawOutput?: string }> {
     const workDir = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : this.workspaceDir;
     const timeoutMs = typeof payload.timeoutMs === 'number' ? payload.timeoutMs : 30_000;
     const allowNetwork = Boolean(payload.allowNetwork);
@@ -203,7 +220,7 @@ export class TaskLaneManager {
     payload: Record<string, unknown>,
     resourceKeys: string[],
     traceEvents: Array<Record<string, unknown>>
-  ): Promise<{ ok: boolean; summary: string; artifactPath?: string; nextAction?: WorkstreamNextAction }> {
+  ): Promise<{ ok: boolean; summary: string; artifactPath?: string; rawOutput?: string }> {
     const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : this.workspaceDir;
     const skillIds = Array.isArray(payload.skillIds) ? payload.skillIds.filter((s): s is string => typeof s === 'string') : [];
     const mcpTags = Array.isArray(payload.mcpTags) ? payload.mcpTags.filter((s): s is string => typeof s === 'string') : undefined;
@@ -231,9 +248,7 @@ export class TaskLaneManager {
         `Payload: ${JSON.stringify(payload)}`,
         'You have full Task Lane access to kith-core tools (kith_memory_search, kith_memory_save, kith_read_skill, kith_save_skill, kith_register_l2_tool, kith_schedule_wakeup, kith_request_login) and enabled external MCPs (such as browser-use).',
         'When a website requires login, QR scan, SMS verification, or CAPTCHA, call `kith_request_login` with `waitForCompletion: true` so Kith opens the login modal and dedicated browser directly—never tell the user to run Chrome CLI commands manually, and never fabricate results or bypass login/CAPTCHA.',
-        ...(typeof payload.project === 'string' && payload.project.trim()
-          ? [buildWorkstreamWorkerPrompt(payload.project.trim(), payload)]
-          : []),
+        ...(this.hooks?.enrichPrompt?.(task, payload) ?? []),
       ];
       if (loadedSkills.length > 0) {
         promptParts.push(`Loaded Skills:\n${loadedSkills.map((s) => `### ${s.name}\n${s.content}`).join('\n\n')}`);
@@ -256,13 +271,12 @@ export class TaskLaneManager {
         durationMs: res.durationMs,
       });
       const safeText = redactSecrets(res.text);
-      const nextAction = typeof payload.project === 'string' && payload.project.trim() ? parseWorkstreamNextAction(safeText) : undefined;
-      const cleanSummary = nextAction ? stripWorkstreamNextBlock(safeText) : safeText;
+      const cleanSummary = this.hooks?.formatSummary ? this.hooks.formatSummary(task, payload, safeText) : safeText;
       const artifactPath = shouldOffloadArtifact(safeText)
         ? this.maintenance.offloadArtifact(task.id, 'result.md', safeText)
         : undefined;
-      traceEvents.push({ step: 'acp_done', stopReason: res.stopReason, toolCalls: res.toolCalls, artifactPath, nextAction: nextAction?.action });
-      return { ok: true, summary: cleanSummary || `Completed (${res.stopReason})`, artifactPath, nextAction };
+      traceEvents.push({ step: 'acp_done', stopReason: res.stopReason, toolCalls: res.toolCalls, artifactPath });
+      return { ok: true, summary: cleanSummary || `Completed (${res.stopReason})`, artifactPath, rawOutput: safeText };
     } finally {
       await session.close();
     }

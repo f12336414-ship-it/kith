@@ -18,18 +18,25 @@ import type {
   ResourceLockRecord,
 } from './runtime-types.js';
 
+export interface ArtifactListQuery {
+  explicitDir?: string;
+  matchTokens?: string[];
+  extraRelPaths?: string[];
+  limit?: number;
+}
+
 export interface ScopedArtifactInfo {
   relPath: string;
   name: string;
   sizeBytes: number;
-  mtimeMs: number;
-  kind: 'image' | 'doc';
+  updatedAt: string;
+  kind: 'image' | 'doc' | 'file';
 }
 
 export interface ArtifactStorePort {
   offloadArtifact(taskOrSessionId: string, filename: string, content: string): string;
   readArtifact(relPath: string): string | null;
-  listScopedArtifacts(scopePrefix: string, limit?: number): ScopedArtifactInfo[];
+  listScopedArtifacts(query: ArtifactListQuery): ScopedArtifactInfo[];
   readArtifactBinary(relPath: string): { contentType: string; data: Buffer } | null;
 }
 

@@ -1,4 +1,4 @@
-import type { ProactiveWakeupInput } from './runtime-types.js';
+import type { ProactiveItem, ProactiveStateRecord, ProactiveWakeupInput } from './runtime-types.js';
 import type {
   DispatchTaskInput,
   DispatchTaskResult,
@@ -20,6 +20,7 @@ export interface ProjectMemoryEntry {
   filename: string;
   slug: string;
   content: string;
+  updatedAt: string;
 }
 
 export interface ProjectMemoryPort {
@@ -29,21 +30,20 @@ export interface ProjectMemoryPort {
   listProjects(): string[];
   projectExists(name: string): boolean;
   readProject(name: string): string;
-  writeProject(name: string, content: string): string;
+  writeProject(name: string, content: string): void;
   listProjectEntries(): ProjectMemoryEntry[];
 }
 
 export interface TaskQueryPort {
-  dispatchTask(input: DispatchTaskInput): Promise<DispatchTaskResult>;
+  dispatchTask(input: DispatchTaskInput): DispatchTaskResult;
   inspectTask(taskId: string): TaskRecord | null;
   listTasks(limit?: number): TaskRecord[];
   listActiveTasks(): TaskRecord[];
 }
 
 export interface ProactiveQueryPort {
-  getWakeWhen(topicKey: string): string | undefined;
+  listState(): { items: ProactiveItem[]; topics: ProactiveStateRecord[] };
   scheduleWakeup(input: ProactiveWakeupInput): void;
-  clearWakeWhen(topicKey: string): void;
 }
 
 export interface PromptBundle {

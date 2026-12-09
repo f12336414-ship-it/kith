@@ -1,0 +1,107 @@
+export type WorkstreamNextAction =
+  | { action: 'continue'; nextGoal: string }
+  | { action: 'wait'; waitFor: string; reason: string; wakeAtIso?: string }
+  | { action: 'ask_user'; reason: string }
+  | { action: 'done'; summary: string };
+
+export interface ResolvedMonitorCommand {
+  relPath: string;
+  runner: string;
+  image?: string;
+  command: string;
+}
+
+const NEXT_BLOCK_RE = /```kith-next\r?\n([\s\S]*?)\r?\n```/g;
+const SAFE_REL_RE = /^[a-zA-Z0-9._/-]+$/;
+
+const MONITOR_RUNNERS: Record<string, { runner: string; image?: string }> = {
+  '.mjs': { runner: 'node', image: 'node:24.13.0-bookworm-slim' },
+  '.js': { runner: 'node', image: 'node:24.13.0-bookworm-slim' },
+  '.py': { runner: 'python3', image: 'python:3.12-slim' },
+  '.sh': { runner: 'sh' },
+};
+
+export function parseWorkstreamNextAction(text: string): WorkstreamNextAction | undefined {
+  const matches = [...text.matchAll(NEXT_BLOCK_RE)];
+  const last = matches.at(-1)?.[1]?.trim();
+  if (!last) return undefined;
+  try {
+    const v = JSON.parse(last) as Record<string, unknown>;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+    if (v.action === 'continue' && typeof v.nextGoal === 'string' && v.nextGoal.trim()) {
+      return { action: 'continue', nextGoal: v.nextGoal.trim() };
+    }
+    if (v.action === 'wait' && typeof v.waitFor === 'string' && v.waitFor.trim() && typeof v.reason === 'string' && v.reason.trim()) {
+      const wakeAtIso = typeof v.wakeAtIso === 'string' ? v.wakeAtIso.trim() : undefined;
+      return { action: 'wait', waitFor: v.waitFor.trim(), reason: v.reason.trim(), wakeAtIso };
+    }
+    if (v.action === 'ask_user' && typeof v.reason === 'string' && v.reason.trim()) {
+      return { action: 'ask_user', reason: v.reason.trim() };
+    }
+    if (v.action === 'done' && typeof v.summary === 'string' && v.summary.trim()) {
+      return { action: 'done', summary: v.summary.trim() };
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+export function stripWorkstreamNextBlock(text: string): string {
+  return text.replace(/\r?\n?```kith-next\r?\n[\s\S]*?\r?\n```\s*$/g, '').trim();
+}
+
+export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string, unknown>): string {
+  const autonomy = payload.autonomy === 'draft' || payload.autonomy === 'manual' ? payload.autonomy : 'full';
+  const authRule = autonomy === 'full'
+    ? 'Autonomy=FULL: User explicitly authorized full autonomous operation (you may publish posts, reply to comments, save drafts, update memory, and write 0-token monitor scripts under workspace/tools/ without asking for editorial sign-off). Before any external publish/post, verify existing artifacts & live site state to avoid duplicate posts; call `kith_request_login` (waitForCompletion: true) if login/CAPTCHA is required.'
+    : 'Autonomy=DRAFT: Research, draft, save drafts, and prepare replies autonomously; pause with `ask_user` before public publishing.';
+  return [
+    `This run advances long-term workstream "${slug}".`,
+    authRule,
+    `Always call kith_memory_save(target: "project", projectName: "${slug}") preserving YAML frontmatter to record verified progress, artifact paths, and next steps.`,
+    'End your reply with one fenced `kith-next` JSON block choosing the next state: `{"action":"continue","nextGoal":"..."}` | `{"action":"wait","waitFor":"monitor|time|login:<site>|capability","reason":"...","wakeAtIso":"optional UTC ISO"}` | `{"action":"ask_user","reason":"..."}` | `{"action":"done","summary":"..."}`. Ongoing operations should return `wait` (or `continue` for next milestone), NOT `done`.',
+  ].join('\n');
+}
+
+export function resolveMonitorCommand(monitor: string): ResolvedMonitorCommand | null {
+  const normalized = monitor.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^tools\//, '').trim();
+  if (!normalized || !SAFE_REL_RE.test(normalized)) return null;
+  if (normalized.split('/').some((seg) => !seg || seg === '.' || seg === '..')) return null;
+
+  const dot = normalized.lastIndexOf('.');
+  const ext = dot >= 0 ? normalized.slice(dot).toLowerCase() : '';
+  const entry = MONITOR_RUNNERS[ext];
+  if (!entry) return null;
+
+  const containerPath = `/work/tools/${normalized}`;
+  return {
+    relPath: normalized,
+    runner: entry.runner,
+    image: entry.image,
+    command: `[ -f "${containerPath}" ] && ${entry.runner} "${containerPath}"`,
+  };
+}
+
+export function parseMonitorOutput(
+  stdout: string,
+  hashFn: (s: string) => string
+): { cursor: string; summary: string; data?: unknown } | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  let cursor = hashFn(trimmed);
+  let summary = trimmed.slice(0, 200);
+  let data: unknown;
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      if (obj.changed !== true) return null;
+      cursor = String(obj.eventKey || cursor);
+      summary = String(obj.summary || 'Monitor 检测到状态变更');
+      data = obj.data;
+    }
+  } catch {
+    // Plain stdout fallback treated as raw signal text.
+  }
+  return { cursor, summary, data };
+}

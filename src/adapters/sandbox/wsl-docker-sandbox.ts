@@ -39,11 +39,10 @@ export class WslDockerSandbox implements SandboxPort {
   }
 
   async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
-    fs.mkdirSync(req.workDir, { recursive: true });
     const isWindows = process.platform === 'win32';
     const containerName = `kith-sbx-${randomUUID().slice(0, 8)}`;
-    const mountDir = isWindows ? toWslPath(req.workDir) : req.workDir;
     const timeoutMs = req.timeoutMs ?? 30_000;
+    const image = req.image?.trim() || this.image;
 
     const dockerSubArgs = [
       'run',
@@ -63,7 +62,18 @@ export class WslDockerSandbox implements SandboxPort {
     if (!req.allowNetwork) {
       dockerSubArgs.push('--network=none');
     }
-    dockerSubArgs.push('-v', `${mountDir}:/work`, '-w', '/work', this.image, 'sh', '-lc', req.command);
+    if (req.readOnlyMounts?.length) {
+      for (const m of req.readOnlyMounts) {
+        fs.mkdirSync(m.hostDir, { recursive: true });
+        const hostMount = isWindows ? toWslPath(m.hostDir) : m.hostDir;
+        dockerSubArgs.push('-v', `${hostMount}:${m.containerDir}:ro`);
+      }
+    } else {
+      fs.mkdirSync(req.workDir, { recursive: true });
+      const mountDir = isWindows ? toWslPath(req.workDir) : req.workDir;
+      dockerSubArgs.push('-v', `${mountDir}:/work`);
+    }
+    dockerSubArgs.push('-w', '/work', image, 'sh', '-lc', req.command);
 
     const cmd = isWindows ? 'wsl' : 'docker';
     const args = isWindows ? ['-d', this.distro, '--', 'docker', ...dockerSubArgs] : dockerSubArgs;

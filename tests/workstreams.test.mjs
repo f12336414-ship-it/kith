@@ -31,7 +31,7 @@ function createHarness(ws) {
   const pStore = new SqliteProactiveStore(store.getRawDb());
   const proactive = new ProactiveEngine(pStore, mem, { notify: async () => {} }, bus);
   const skills = new SkillLoader(ws);
-  const workstreams = new WorkstreamService(ws, mem, tasks, proactive, skills);
+  const workstreams = new WorkstreamService(mem, store, tasks, proactive, skills, bus);
   return { bus, store, mem, tasks, proactive, skills, workstreams };
 }
 
@@ -117,9 +117,12 @@ test('WorkstreamService createWorkstream, updateWorkstream, binary read guards, 
     fs.mkdirSync(path.join(ws, 'artifacts', 'demo'), { recursive: true });
     fs.writeFileSync(path.join(ws, 'artifacts', 'demo', 'ok.png'), Buffer.from([137, 80, 78, 71]));
     fs.writeFileSync(path.join(ws, 'artifacts', 'demo', 'note.md'), 'hi');
-    assert.equal(workstreams.readArtifactBinary('artifacts/demo/ok.png')?.contentType, 'image/png');
-    assert.equal(workstreams.readArtifactBinary('artifacts/demo/note.md'), null);
-    assert.equal(workstreams.readArtifactBinary('../secrets.env'), null);
+    assert.equal(store.readArtifactBinary('artifacts/demo/ok.png')?.contentType, 'image/png');
+    assert.equal(store.readArtifactBinary('artifacts/demo/note.md'), null);
+    assert.equal(store.readArtifactBinary('../secrets.env'), null);
+    assert.match(workstreams.formatActiveSummary(), /none/);
+    workstreams.updateWorkstream(created.slug, { status: 'active' });
+    assert.match(workstreams.formatActiveSummary(), new RegExp(created.slug));
 
     const tWait = tasks.dispatchTask({ kind: 'content-ops', title: 'Interrupted approval task', project: created.slug, payload: {} }).task;
     assert.equal(JSON.parse(tWait.payloadJson).project, created.slug);
@@ -145,7 +148,7 @@ test('WebChannel exposes workstreams CRUD, skill lookup, and binary artifact end
         createWorkstream: (i) => workstreams.createWorkstream(i),
         updateWorkstream: (s, p) => workstreams.updateWorkstream(s, p),
         readArtifact: (r) => store.readArtifact(r),
-        readArtifactBinary: (r) => workstreams.readArtifactBinary(r),
+        readArtifactBinary: (r) => store.readArtifactBinary(r),
         readSkill: (id) => skills.readSkill(id),
         listSkills: () => skills.listSkills(),
       },

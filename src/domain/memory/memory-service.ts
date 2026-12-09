@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { EventBusPort } from '../../contracts/events.js';
-import type { MemoryIndexRepo } from '../../contracts/ports.js';
+import type { MemoryIndexRepo, ProjectMemoryEntry, ProjectMemoryPort } from '../../contracts/ports.js';
 import type { MemoryHistoryEntry } from '../../contracts/settings-types.js';
 import type { LessonRecord, LessonUpsertInput, MemorySearchHit } from '../../contracts/types.js';
 import { redactSecrets } from '../../kernel/dlp.js';
@@ -13,7 +13,7 @@ function safeSlug(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'general';
 }
 
-export class MemoryService {
+export class MemoryService implements ProjectMemoryPort {
   private readonly memoryDir: string;
   private readonly projectsDir: string;
   private readonly lessonsDir: string;
@@ -78,6 +78,22 @@ export class MemoryService {
       .readdirSync(this.projectsDir)
       .filter((f) => f.endsWith('.md'))
       .sort();
+  }
+
+  projectExists(name: string): boolean {
+    const safe = path.basename(name.endsWith('.md') ? name : `${name}.md`);
+    return fs.existsSync(path.join(this.projectsDir, safe));
+  }
+
+  listProjectEntries(): ProjectMemoryEntry[] {
+    return this.listProjects().map((filename) => {
+      const fullPath = path.join(this.projectsDir, filename);
+      const content = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, 'utf8') : '';
+      const updatedAt = fs.existsSync(fullPath)
+        ? fs.statSync(fullPath).mtime.toISOString()
+        : new Date(0).toISOString();
+      return { filename, slug: filename.replace(/\.md$/i, ''), content, updatedAt };
+    });
   }
 
   readProject(name: string): string {

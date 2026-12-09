@@ -2,27 +2,12 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type {
-  MaintenancePort,
-  MemoryIndexRepo,
-  MessageRepo,
-  TaskRepo,
-  UsageRepo,
-} from '../../contracts/ports.js';
-import type {
-  ChatMessage,
-  LessonRecord,
-  LessonUpsertInput,
-  MemorySearchHit,
-  TaskRecord,
-  TaskStatus,
-  UsageRecord,
-  UsageSummary,
-} from '../../contracts/types.js';
-import { offloadArtifactFile, readArtifactFile, readDbStats } from './sqlite-artifacts.js';
+import type { ArtifactListQuery, ArtifactStorePort, MaintenancePort, MemoryIndexRepo, MessageRepo, ScopedArtifactInfo, TaskRepo, UsageRepo } from '../../contracts/ports.js';
+import type { ChatMessage, LessonRecord, LessonUpsertInput, MemorySearchHit, TaskRecord, TaskStatus, UsageRecord, UsageSummary } from '../../contracts/types.js';
+import { listScopedArtifactFiles, offloadArtifactFile, readArtifactBinaryFile, readArtifactFile, readDbStats } from './sqlite-artifacts.js';
 import { SCHEMA_SQL, mapLessonRow, mapTaskRow, toFtsQuery } from './sqlite-schema.js';
 
-export class SqliteStore implements MessageRepo, TaskRepo, MemoryIndexRepo, UsageRepo, MaintenancePort {
+export class SqliteStore implements MessageRepo, TaskRepo, MemoryIndexRepo, UsageRepo, MaintenancePort, ArtifactStorePort {
   private readonly db: DatabaseSync;
   private readonly artifactsDir: string;
 
@@ -233,21 +218,7 @@ export class SqliteStore implements MessageRepo, TaskRepo, MemoryIndexRepo, Usag
         `INSERT INTO usage_ledger (id, lane, task_id, engine, model, billing_mode, input_tokens, output_tokens, turns, tool_calls, duration_ms, cost_usd, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(
-        entry.id,
-        entry.lane,
-        entry.taskId ?? null,
-        entry.engine,
-        entry.model ?? null,
-        entry.billingMode,
-        entry.inputTokens,
-        entry.outputTokens,
-        entry.turns,
-        entry.toolCalls,
-        entry.durationMs,
-        entry.costUsd,
-        entry.createdAt
-      );
+      .run(entry.id, entry.lane, entry.taskId ?? null, entry.engine, entry.model ?? null, entry.billingMode, entry.inputTokens, entry.outputTokens, entry.turns, entry.toolCalls, entry.durationMs, entry.costUsd, entry.createdAt);
   }
 
   summary(): UsageSummary {
@@ -285,6 +256,14 @@ export class SqliteStore implements MessageRepo, TaskRepo, MemoryIndexRepo, Usag
 
   readArtifact(relPath: string): string | null {
     return readArtifactFile(this.dbPath, this.artifactsDir, relPath);
+  }
+
+  readArtifactBinary(relPath: string): { contentType: string; data: Buffer } | null {
+    return readArtifactBinaryFile(this.dbPath, this.artifactsDir, relPath);
+  }
+
+  listScopedArtifacts(query: ArtifactListQuery): ScopedArtifactInfo[] {
+    return listScopedArtifactFiles(this.dbPath, this.artifactsDir, query);
   }
 
   getDbStats(): { dbSizeBytes: number; messageCount: number; taskCount: number; lessonCount: number } {

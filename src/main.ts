@@ -35,6 +35,7 @@ import { ProactiveEngine } from './runtime/proactive.js';
 import { ResourceLockManager } from './runtime/resource-lock.js';
 import { TaskLaneManager } from './runtime/task-lane.js';
 import { TaskStoreService } from './runtime/task-store-service.js';
+import { buildWorkstreamWorkerPrompt, stripWorkstreamNextBlock } from './runtime/workstream-protocol.js';
 import { WorkstreamRuntime } from './runtime/workstream-runtime.js';
 import { WorkstreamService } from './runtime/workstream-service.js';
 
@@ -66,9 +67,9 @@ async function bootstrap(): Promise<void> {
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, proactiveStore, sandbox, eventBus);
   let workstreamRuntimeRef: WorkstreamRuntime | null = null;
   const proactive = new ProactiveEngine(proactiveStore, memory, notifier, eventBus, undefined, (w) => workstreamRuntimeRef?.onWakeup(w) ?? false);
-  const workstreams = new WorkstreamService(WORKSPACE_DIR, memory, tasks, proactive, skillLoader);
+  const workstreams = new WorkstreamService(memory, store, tasks, proactive, skillLoader, eventBus);
   tasks.reconcileOnStartup();
-  const workstreamRuntime = new WorkstreamRuntime(WORKSPACE_DIR, workstreams, tasks, proactive, proactiveStore, notifier, eventBus);
+  const workstreamRuntime = new WorkstreamRuntime(WORKSPACE_DIR, workstreams, tasks, proactive, proactiveStore, sandbox, notifier, eventBus);
   workstreamRuntimeRef = workstreamRuntime;
   workstreamRuntime.start();
 
@@ -136,7 +137,17 @@ async function bootstrap(): Promise<void> {
   chatLaneRef = chatLane;
   const taskLane = new TaskLaneManager(
     WORKSPACE_DIR, store, runtimeStore, locks, taskEngine, sandbox,
-    mcpServer, externalMcps, skillLoader, memory, billing, store, notifier, eventBus
+    mcpServer, externalMcps, skillLoader, memory, billing, store, notifier, eventBus,
+    {
+      enrichPrompt: (_t, payload) =>
+        typeof payload.project === 'string' && payload.project.trim()
+          ? [buildWorkstreamWorkerPrompt(payload.project.trim(), payload)]
+          : [],
+      formatSummary: (_t, payload, rawOutput) =>
+        typeof payload.project === 'string' && payload.project.trim()
+          ? stripWorkstreamNextBlock(rawOutput)
+          : rawOutput,
+    }
   );
   taskLaneRef = taskLane;
   taskLane.kick();
@@ -153,7 +164,7 @@ async function bootstrap(): Promise<void> {
     emergencyStopAll: async () => ({ stoppedChat: (await chatLane.stopActive()).stopped, cancelledTasks: await taskLane.emergencyStopAll() }),
     listTasks: (l) => tasks.listTasks(l), dispatchTask: async (i) => tasks.dispatchTask(i),
     cancelTask: async (id) => { await taskLane.cancelTask(id); return { cancelled: true, task: tasks.inspectTask(id) }; },
-    readArtifact: (rel) => store.readArtifact(rel), readArtifactBinary: (rel) => workstreams.readArtifactBinary(rel),
+    readArtifact: (rel) => store.readArtifact(rel), readArtifactBinary: (rel) => store.readArtifactBinary(rel),
     listWorkstreams: () => workstreams.listWorkstreams(), createWorkstream: (i) => workstreams.createWorkstream(i),
     updateWorkstream: (slug, patch) => {
       const prev = workstreams.getWorkstream(slug);
