@@ -55,14 +55,14 @@ export class ChatLane {
     return this.deps.messageRepo.listRecent(limit);
   }
 
-  async sendMessage(rawText: string): Promise<{ messageId: string }> {
+  async sendMessage(rawText: string): Promise<{ messageId: string; reply: string }> {
     const cleanInput = redactSecrets(rawText.trim());
     if (!cleanInput) throw new Error('Message cannot be empty.');
     const userMsgId = randomUUID();
     const job = this.turnQueue.then(() => this.executeTurn(userMsgId, cleanInput));
     this.turnQueue = job.catch(() => undefined);
-    await job;
-    return { messageId: userMsgId };
+    const reply = await job;
+    return { messageId: userMsgId, reply };
   }
 
   async stopActive(): Promise<{ stopped: boolean }> {
@@ -113,7 +113,7 @@ export class ChatLane {
     return { payload, isBootstrap };
   }
 
-  private async executeTurn(userMsgId: string, cleanInput: string): Promise<void> {
+  private async executeTurn(userMsgId: string, cleanInput: string): Promise<string> {
     this.busy = true;
     this.deniedToolsInTurn = [];
     const assistantMsgId = randomUUID();
@@ -193,6 +193,7 @@ export class ChatLane {
       this.charsInSession += cleanInput.length + safeReply.length;
       this.handoffSummary = `Last user topic: ${cleanInput.slice(0, 200)}\nLast partner response: ${safeReply.slice(0, 300)}`;
       if (shouldRotateSession(this.turnsInSession, this.charsInSession, this.slots)) await this.rotateSession('Context watermark reached');
+      return safeReply;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       tracker?.recordStep('inference', '推理异常', sessStartMs, message, undefined, 'error');

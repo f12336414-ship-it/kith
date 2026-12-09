@@ -2,7 +2,39 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SettingsPort } from '../../contracts/ports.js';
-import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset, SiteBinding } from '../../contracts/settings-types.js';
+import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset, QqBotConfig, SiteBinding } from '../../contracts/settings-types.js';
+
+export const DEFAULT_QQBOT_CONFIG: QqBotConfig = {
+  enabled: false,
+  mode: 'websocket',
+  appId: '',
+  appSecretName: 'QQBOT_APP_SECRET',
+  sandbox: false,
+  allowedOpenIds: [],
+  allowGroupAt: false,
+  notifyEnabled: true,
+};
+
+function sanitizeQqBot(base: QqBotConfig, patch?: Partial<QqBotConfig>): QqBotConfig {
+  if (!patch || typeof patch !== 'object') return base;
+  const rawList = (patch as { allowedOpenIds?: unknown }).allowedOpenIds;
+  const list = Array.isArray(rawList)
+    ? rawList.map((s) => String(s).trim()).filter(Boolean)
+    : typeof rawList === 'string'
+      ? rawList.split(/[,\n\r\s]+/).map((s) => s.trim()).filter(Boolean)
+      : base.allowedOpenIds;
+  const rawSecretName = typeof patch.appSecretName === 'string' ? patch.appSecretName.trim().replace(/[^A-Za-z0-9_]/g, '') : '';
+  return {
+    enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
+    mode: patch.mode === 'webhook' || patch.mode === 'websocket' ? patch.mode : base.mode,
+    appId: typeof patch.appId === 'string' ? patch.appId.trim().slice(0, 64) : base.appId,
+    appSecretName: rawSecretName || base.appSecretName || 'QQBOT_APP_SECRET',
+    sandbox: patch.sandbox !== undefined ? Boolean(patch.sandbox) : base.sandbox,
+    allowedOpenIds: [...new Set(list)].slice(0, 64),
+    allowGroupAt: patch.allowGroupAt !== undefined ? Boolean(patch.allowGroupAt) : base.allowGroupAt,
+    notifyEnabled: patch.notifyEnabled !== undefined ? Boolean(patch.notifyEnabled) : base.notifyEnabled,
+  };
+}
 
 export const DEFAULT_PERSONA: PersonaSettings = {
   assistantName: 'Kith',
@@ -94,6 +126,7 @@ export function createDefaultSettings(): KithSettings {
       telegramEnabled: false,
       telegramBotTokenSecretName: 'TELEGRAM_BOT_TOKEN',
       telegramChatId: '',
+      qqBot: structuredClone(DEFAULT_QQBOT_CONFIG),
     },
     observability: {
       langfuseEnabled: false,
@@ -115,7 +148,11 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
     sandbox: { ...base.sandbox, ...(patch.sandbox ?? {}) },
     network: { ...base.network, ...(patch.network ?? {}) },
     radar: { ...base.radar, ...(patch.radar ?? {}) },
-    im: { ...base.im, ...(patch.im ?? {}) },
+    im: {
+      ...base.im,
+      ...(patch.im ?? {}),
+      qqBot: sanitizeQqBot(base.im.qqBot ?? DEFAULT_QQBOT_CONFIG, patch.im?.qqBot),
+    },
     observability: { ...base.observability, ...(patch.observability ?? {}) },
     sites: Array.isArray(patch.sites) ? sanitizeSites(patch.sites) : base.sites,
     persona: sanitizePersona(base.persona ?? DEFAULT_PERSONA, patch.persona),

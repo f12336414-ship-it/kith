@@ -7,6 +7,7 @@ import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
 import { ExternalMcpManager } from './adapters/capabilities/mcp-manager.js';
 import { SkillLoader } from './adapters/capabilities/skill-loader.js';
 import { CompositeNotifier, ImNotifier } from './adapters/channels/im-notifier.js';
+import { QqBotChannel } from './adapters/channels/qqbot-channel.js';
 import { ToastNotifier } from './adapters/channels/toast-notifier.js';
 import { WebChannel } from './adapters/channels/web-channel.js';
 import { AuthCoordinator } from './adapters/config/auth-coordinator.js';
@@ -124,6 +125,14 @@ async function bootstrap(): Promise<void> {
   });
   coordinator.start();
 
+  const qqBotChannel = new QqBotChannel({
+    settings,
+    secrets,
+    sendMessage: (t) => chatLane.sendMessage(t),
+    stopActive: () => chatLane.stopActive(),
+  });
+  notifier.add(qqBotChannel);
+
   const authCoordinator = new AuthCoordinator({
     settings,
     secrets,
@@ -162,11 +171,24 @@ async function bootstrap(): Promise<void> {
     void proactive.checkTransitionWindow();
   });
 
+  const reloadQqIfSecretMatches = (key: string) => {
+    const targetKey = settings.get().im.qqBot?.appSecretName || 'QQBOT_APP_SECRET';
+    if (key === targetKey) void qqBotChannel.reload();
+  };
+
   const webHandlers: WebChannelHandlers = {
     ...coordinator.getWebHandlers(),
     ...authCoordinator.getWebHandlers(),
+    setSecret: async (k, v) => {
+      await authCoordinator.setSecret(k, v);
+      reloadQqIfSecretMatches(k);
+    },
+    removeSecret: async (k) => {
+      await authCoordinator.removeSecret(k);
+      reloadQqIfSecretMatches(k);
+    },
     getHistory: (l) => chatLane.getHistory(l),
-    sendMessage: (t) => chatLane.sendMessage(t),
+    sendMessage: async (t) => ({ messageId: (await chatLane.sendMessage(t)).messageId }),
     stopActive: () => chatLane.stopActive(),
     emergencyStopAll: async () => ({
       stoppedChat: (await chatLane.stopActive()).stopped,
@@ -194,8 +216,12 @@ async function bootstrap(): Promise<void> {
       const updated = settings.update(patch);
       signalWatcher.reload(updated.radar);
       await chatLane.resetSession('settings updated');
+      if (patch.im?.qqBot !== undefined) void qqBotChannel.reload();
       return updated;
     },
+    testQqBot: () => qqBotChannel.testConnection(),
+    getQqBotStatus: () => qqBotChannel.getStatus(),
+    handleQqWebhook: (rawBody, headers) => qqBotChannel.handleWebhook(rawBody, headers),
     testObservability: () => observability.testConnection(),
     openObservabilityUrl: (host, targetPath) => observability.createAutoLoginRedirect(host, targetPath),
     listLoginRequests: () => loginPrompts.listPending(),
@@ -216,6 +242,7 @@ async function bootstrap(): Promise<void> {
 
   const webChannel = new WebChannel(WEB_DIR, webHandlers, eventBus);
   await webChannel.start();
+  await qqBotChannel.start();
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (authCoordinator.getAuthStatus().authorized) chatLane.warmUp();
 
@@ -238,7 +265,7 @@ async function bootstrap(): Promise<void> {
     for (const unsub of [unsubChatDone, unsubTaskDone]) unsub();
     signalWatcher.stop();
     for (const svc of [coordinator, workstreams, proactive, workstreamRuntime, loginPrompts, oauthManager]) svc.dispose();
-    await Promise.all([webChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), acpEngine.dispose(), modelProviderEngine.dispose()]);
+    await Promise.all([webChannel.stop(), qqBotChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), acpEngine.dispose(), modelProviderEngine.dispose()]);
     store.close();
     process.exit(0);
   };

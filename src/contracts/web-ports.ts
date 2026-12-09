@@ -30,6 +30,7 @@ import type {
   MaskedSecretInfo,
   MemoryHistoryEntry,
   OAuthSessionInfo,
+  QqBotStatus,
 } from './settings-types.js';
 import type {
   ChatMessage,
@@ -123,6 +124,12 @@ export interface WebChannelHandlers {
   setSecret(key: string, value: string): Promise<void>;
   removeSecret(key: string): Promise<void>;
   testEngineConnection(target?: 'chat' | 'task'): Promise<ConnectionTestResult>;
+  getQqBotStatus?(): QqBotStatus;
+  testQqBot?(): Promise<ConnectionTestResult>;
+  handleQqWebhook?(
+    rawBody: string,
+    headers: { signature?: string; timestamp?: string }
+  ): Promise<{ statusCode: number; body: unknown }>;
   listExternalMcps(): ExternalMcpConfig[];
   saveExternalMcps(servers: ExternalMcpConfig[]): void;
   runDoctor(): Promise<DoctorReport>;

@@ -44,6 +44,10 @@ export class ImNotifier implements NotifierPort {
 export class CompositeNotifier implements NotifierPort {
   constructor(private readonly notifiers: NotifierPort[]) {}
 
+  add(notifier: NotifierPort): void {
+    this.notifiers.push(notifier);
+  }
+
   async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal'): Promise<void> {
     await Promise.allSettled(this.notifiers.map((n) => n.notify(title, body, urgency)));
   }

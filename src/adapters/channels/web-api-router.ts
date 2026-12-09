@@ -4,7 +4,7 @@ import type { CreateWorkstreamInput, ProactiveSignalInput, UpdateWorkstreamInput
 import type { DispatchTaskInput } from '../../contracts/types.js';
 import { handleSettingsAndOpsApi } from './web-settings-router.js';
 
-export async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+export async function readRawBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -13,7 +13,11 @@ export async function readJsonBody(req: IncomingMessage): Promise<Record<string,
     if (total > 1024 * 1024) throw new Error('Request body exceeds 1MB.');
     chunks.push(buf);
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req)).trim();
   return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 }
 

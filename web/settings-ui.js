@@ -13,6 +13,7 @@ const SECRET_LABELS = {
   LANGFUSE_SECRET_KEY: 'Langfuse Secret Key',
   LANGFUSE_UI_EMAIL: 'Langfuse 登录邮箱',
   LANGFUSE_UI_PASSWORD: 'Langfuse 登录密码',
+  QQBOT_APP_SECRET: 'QQ 官方机器人 AppSecret',
   GITHUB_TOKEN: 'GitHub Token',
   GITEE_TOKEN: 'Gitee 私人令牌',
 };
@@ -896,6 +897,17 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     const pubSec = secMap[obs.langfusePublicKeySecretName];
     const secSec = secMap[obs.langfuseSecretKeySecretName];
     const lfUrl = escapeHtml(obs.langfuseBaseUrl || 'http://127.0.0.1:3001');
+    const qq = settings.im.qqBot || {
+      enabled: false,
+      mode: 'websocket',
+      appId: '',
+      appSecretName: 'QQBOT_APP_SECRET',
+      sandbox: false,
+      allowedOpenIds: [],
+      allowGroupAt: false,
+      notifyEnabled: true,
+    };
+    const qqSec = secMap[qq.appSecretName || 'QQBOT_APP_SECRET'];
 
     pane.innerHTML = `
       <form id="sbx-im-form" class="stack-form">
@@ -940,6 +952,50 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
           </div>
         </fieldset>
         <fieldset class="group">
+          <legend>QQ 官方 Bot（双向对话与提醒）</legend>
+          <div class="card-head">
+            <label class="check-row"><input id="set-qq-enabled" type="checkbox" ${qq.enabled ? 'checked' : ''} /> <span>启用 QQBot 双向对话（复用同一主合伙人会话）</span></label>
+            <span id="qq-status-pill" class="badge-pill">检查中...</span>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="set-qq-mode">接入模式</label>
+              <select id="set-qq-mode">
+                <option value="websocket" ${qq.mode !== 'webhook' ? 'selected' : ''}>WebSocket 长连接（推荐，免公网域名）</option>
+                <option value="webhook" ${qq.mode === 'webhook' ? 'selected' : ''}>Webhook HTTPS 回调</option>
+              </select>
+              <span class="field-hint">Webhook 回调路径: <code>/api/channels/qqbot/webhook</code></span>
+            </div>
+            <div class="field">
+              <label for="set-qq-appid">AppID</label>
+              <input id="set-qq-appid" type="text" value="${escapeHtml(qq.appId || '')}" placeholder="QQ 开放平台机器人 AppID" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="set-qq-secret">AppSecret <span class="badge-pill ${qqSec?.configured ? 'badge-ok' : ''}">${qqSec?.configured ? `已保存 ${escapeHtml(qqSec.masked)}` : '未配置'}</span></label>
+              <div class="pw-wrap">
+                <input id="set-qq-secret" type="password" autocomplete="new-password" placeholder="留空保留已存 AppSecret" />
+                <button type="button" id="btn-toggle-qq-sec" class="icon-btn" aria-pressed="false" aria-label="显示密钥">${ICONS.eye}</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="set-qq-allow">OpenID 白名单（逗号分隔）</label>
+              <input id="set-qq-allow" type="text" value="${escapeHtml((qq.allowedOpenIds || []).join(', '))}" placeholder="留空默认拒绝；首次发消息会回复你的 OpenID" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            </div>
+          </div>
+          <div class="field-row">
+            <label class="check-row"><input id="set-qq-sandbox" type="checkbox" ${qq.sandbox ? 'checked' : ''} /> <span>使用 QQ 沙箱环境（sandbox.api.sgroup.qq.com）</span></label>
+            <label class="check-row"><input id="set-qq-group" type="checkbox" ${qq.allowGroupAt ? 'checked' : ''} /> <span>允许响应群聊 @机器人</span></label>
+          </div>
+          <label class="check-row"><input id="set-qq-notify" type="checkbox" ${qq.notifyEnabled !== false ? 'checked' : ''} /> <span>向 QQ 推送任务完成、审批与登录提醒</span></label>
+          <div class="row-actions">
+            <button type="button" id="btn-test-qq" class="btn btn-sm">保存并测试 QQBot 连接</button>
+          </div>
+          <div id="qq-probe-result"></div>
+        </fieldset>
+
+        <fieldset class="group">
           <legend>手机端与 IM 推送 (飞书 / Telegram)</legend>
           <label class="check-row"><input id="set-im-feishu" type="checkbox" ${settings.im.feishuEnabled ? 'checked' : ''} /> <span>启用飞书 Webhook 主动通知与审批提醒</span></label>
           <label class="check-row"><input id="set-im-tg" type="checkbox" ${settings.im.telegramEnabled ? 'checked' : ''} /> <span>启用 Telegram Bot 主动通知与审批提醒</span></label>
@@ -954,12 +1010,41 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
 
     wirePasswordToggle(pane.querySelector('#set-lf-pub'), pane.querySelector('#btn-toggle-lf-pub'));
     wirePasswordToggle(pane.querySelector('#set-lf-sec'), pane.querySelector('#btn-toggle-lf-sec'));
+    wirePasswordToggle(pane.querySelector('#set-qq-secret'), pane.querySelector('#btn-toggle-qq-sec'));
+
+    api('/api/channels/qqbot/status')
+      .then((st) => {
+        const pill = pane.querySelector('#qq-status-pill');
+        if (!pill || !st) return;
+        let text = '未启用';
+        let ok = false;
+        if (st.lastError) { text = '连接异常'; }
+        else if (!st.enabled) { text = '未启用'; }
+        else if (!st.configured) { text = '待配置'; }
+        else if (st.mode === 'webhook') { text = 'Webhook 待命'; ok = true; }
+        else if (st.connected) { text = '已连接'; ok = true; }
+        else { text = '重连/等待中'; }
+        pill.textContent = text;
+        pill.className = `badge-pill ${ok ? 'badge-ok' : ''}`;
+        if (st.lastBlockedOpenId) {
+          const box = pane.querySelector('#qq-probe-result');
+          if (box && !box.innerHTML.trim()) {
+            box.innerHTML = `<div class="field-hint">最近拦截的未授权 OpenID: <code>${escapeHtml(st.lastBlockedOpenId)}</code>（可复制到上方白名单）</div>`;
+          }
+        }
+      })
+      .catch(() => {});
 
     async function saveObsAndSandbox() {
       const pubVal = pane.querySelector('#set-lf-pub').value.trim();
       const secVal = pane.querySelector('#set-lf-sec').value.trim();
+      const qqSecVal = pane.querySelector('#set-qq-secret').value.trim();
+      const qqSecKey = qq.appSecretName || 'QQBOT_APP_SECRET';
       if (pubVal) await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: obs.langfusePublicKeySecretName, value: pubVal }) });
       if (secVal) await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: obs.langfuseSecretKeySecretName, value: secVal }) });
+      if (qqSecVal) await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: qqSecKey, value: qqSecVal }) });
+      const rawOpenIds = pane.querySelector('#set-qq-allow').value;
+      const allowedOpenIds = rawOpenIds.split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean);
       await api('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -975,10 +1060,36 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
             feishuEnabled: pane.querySelector('#set-im-feishu').checked,
             telegramEnabled: pane.querySelector('#set-im-tg').checked,
             telegramChatId: pane.querySelector('#set-im-tg-chat').value.trim(),
+            qqBot: {
+              ...qq,
+              enabled: pane.querySelector('#set-qq-enabled').checked,
+              mode: pane.querySelector('#set-qq-mode').value === 'webhook' ? 'webhook' : 'websocket',
+              appId: pane.querySelector('#set-qq-appid').value.trim(),
+              appSecretName: qqSecKey,
+              sandbox: pane.querySelector('#set-qq-sandbox').checked,
+              allowedOpenIds,
+              allowGroupAt: pane.querySelector('#set-qq-group').checked,
+              notifyEnabled: pane.querySelector('#set-qq-notify').checked,
+            },
           },
         }),
       });
     }
+
+    pane.querySelector('#btn-test-qq').addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      const box = pane.querySelector('#qq-probe-result');
+      btn.disabled = true;
+      btn.textContent = '测试中...';
+      try {
+        await saveObsAndSandbox();
+        const r = await api('/api/channels/qqbot/test', { method: 'POST' });
+        box.innerHTML = `<div class="status-banner ${r.ok ? 'ok' : 'err'}"><span>${r.ok ? ICONS.check : ICONS.alert}</span><div><strong>${r.ok ? 'QQBot 已连通' : 'QQBot 测试未通过'} (${r.latencyMs}ms)</strong><div>${escapeHtml(r.detail)}</div>${r.actionHint ? `<div class="field-hint">${escapeHtml(r.actionHint)}</div>` : ''}</div></div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '保存并测试 QQBot 连接';
+      }
+    });
 
     pane.querySelector('#btn-test-lf').addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;

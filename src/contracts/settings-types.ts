@@ -51,12 +51,39 @@ export interface RadarConfig {
   feeds: RadarFeedWatch[];
 }
 
+export type QqBotMode = 'websocket' | 'webhook';
+
+export interface QqBotConfig {
+  enabled: boolean;
+  mode: QqBotMode;
+  appId: string;
+  appSecretName: string;
+  sandbox: boolean;
+  allowedOpenIds: string[];
+  allowGroupAt: boolean;
+  notifyEnabled: boolean;
+}
+
+export interface QqBotStatus {
+  enabled: boolean;
+  configured: boolean;
+  mode: QqBotMode;
+  sandbox: boolean;
+  connected: boolean;
+  webhookPath: string;
+  lastError?: string;
+  lastEventAt?: string;
+  lastBlockedOpenId?: string;
+  lastBlockedAt?: string;
+}
+
 export interface ImConfig {
   feishuEnabled: boolean;
   feishuWebhookSecretName: string;
   telegramEnabled: boolean;
   telegramBotTokenSecretName: string;
   telegramChatId: string;
+  qqBot?: QqBotConfig;
 }
 
 export interface ObservabilitySettings {
