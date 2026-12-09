@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
+import { createInternalToolSpecs, toCapabilityDescriptors } from '../dist/adapters/capabilities/internal-tools.js';
 import { buildBrowserLaunchArgs, resolveBrowserProxyUrl } from '../dist/adapters/browser/local-browser-launcher.js';
 import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
@@ -97,7 +97,16 @@ test('SettingsStore, SecretsStore (masked), ExternalMcpManager, and ModelProvide
       inspectTask: async () => null,
       cancelTask: async () => ({ cancelled: false, task: null }),
     };
-    const mp = new ModelProviderEngine(settings, secrets, dummyHandlers);
+    const specs = createInternalToolSpecs({
+      ...dummyHandlers,
+      sandboxExec: async () => ({ exitCode: 0, stdout: '', stderr: '', timedOut: false }),
+      requestLogin: async () => ({ status: 'cancelled', method: 'credentials' }),
+    });
+    const chatCaps = toCapabilityDescriptors(specs);
+    assert.ok(chatCaps.some((c) => c.id === 'kith_request_login'));
+    assert.ok(!chatCaps.some((c) => c.id === 'kith_sandbox_exec'));
+
+    const mp = new ModelProviderEngine(settings, secrets, specs);
     const probe = await mp.testConnection();
     assert.equal(probe.ok, false);
     assert.match(probe.detail, /CUSTOM_KEY/);

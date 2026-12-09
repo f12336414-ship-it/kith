@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
@@ -297,13 +298,13 @@ test('KithMcpServer and WebChannel bind 127.0.0.1, enforce auth, and serve API +
     const billing = new BillingService(store);
     const tasks = new TaskStoreService(store, bus);
 
-    const mcp = new KithMcpServer({
+    const mcp = new KithMcpServer(createInternalToolSpecs({
       memorySearch: async (q, l) => mem.search(q, l),
       memorySave: async () => ({ ok: true, detail: 'ok' }),
       dispatchTask: async (i) => tasks.dispatchTask(i),
       inspectTask: async (id) => tasks.inspectTask(id),
       cancelTask: async (id) => tasks.cancelTask(id),
-    });
+    }));
     await mcp.start();
     const cfg = mcp.getMcpServerConfig();
     const unauth = await fetch(cfg.url, { method: 'POST', body: '{}' });

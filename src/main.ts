@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createInternalToolSpecs } from './adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
 import { LocalBrowserLauncher } from './adapters/browser/local-browser-launcher.js';
 import { ExternalMcpManager } from './adapters/capabilities/mcp-manager.js';
@@ -100,7 +101,8 @@ async function bootstrap(): Promise<void> {
     requestLogin: (i) => loginPrompts.request(i),
   };
 
-  const mcpServer = new KithMcpServer(toolHandlers);
+  const internalToolSpecs = createInternalToolSpecs(toolHandlers);
+  const mcpServer = new KithMcpServer(internalToolSpecs);
   await mcpServer.start();
 
   const observability = new LangfuseObserver(settings, secrets);
@@ -109,7 +111,7 @@ async function bootstrap(): Promise<void> {
     chatLaneRef?.warmUp();
   });
   const acpEngine = new AcpEngine(settings, secrets, (preset, profileId) => oauthManager.resolveProfileHome(preset, profileId));
-  const modelProviderEngine = new ModelProviderEngine(settings, secrets, toolHandlers);
+  const modelProviderEngine = new ModelProviderEngine(settings, secrets, internalToolSpecs);
   const chatEngine = new RouterEngine('chat', settings, acpEngine, modelProviderEngine);
   const taskEngine = new RouterEngine('task', settings, acpEngine, modelProviderEngine);
 

@@ -2,20 +2,20 @@ import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import type { CapabilityServerPort, InternalToolHandlers } from '../../contracts/ports.js';
+import type { z } from 'zod';
+import type { CapabilityServerPort, InternalToolSpec } from '../../contracts/ports.js';
 import type { AcpMcpServerConfig } from '../../contracts/types.js';
-import { createInternalToolSpecs } from './internal-tools.js';
 
 export class KithMcpServer implements CapabilityServerPort {
   private server: http.Server | null = null;
   private port = 0;
   private readonly authToken = randomBytes(24).toString('hex');
 
-  constructor(private readonly handlers: InternalToolHandlers) {}
+  constructor(private readonly specs: readonly InternalToolSpec[]) {}
 
   async start(): Promise<void> {
     if (this.server) return;
-    const specs = createInternalToolSpecs(this.handlers);
+    const specs = this.specs;
 
     this.server = http.createServer(async (req, res) => {
       if (req.url !== '/mcp') {
@@ -34,7 +34,7 @@ export class KithMcpServer implements CapabilityServerPort {
       for (const spec of specs) {
         mcp.registerTool(
           spec.name,
-          { description: spec.description, inputSchema: spec.inputSchema },
+          { description: spec.description, inputSchema: spec.inputSchema as z.ZodRawShape },
           async (args) => {
             const output = await spec.execute(args as Record<string, unknown>);
             return {

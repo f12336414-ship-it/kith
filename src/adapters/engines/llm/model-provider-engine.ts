@@ -3,13 +3,13 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage } from 'ai';
+import { generateText, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage, type ToolSet } from 'ai';
 import { z } from 'zod';
 import type {
   AgentEnginePort,
   AgentSessionHandle,
   AgentSessionOptions,
-  InternalToolHandlers,
+  InternalToolSpec,
   SecretsPort,
   SettingsPort,
 } from '../../../contracts/ports.js';
@@ -36,52 +36,16 @@ function createLanguageModel(cfg: ModelProviderSettings, apiKey: string): Langua
   return compat.chatModel(cfg.model || 'gpt-4o-mini');
 }
 
-function buildAiSdkTools(handlers: InternalToolHandlers) {
-  return {
-    kith_memory_search: tool({
-      description: 'Search Kith shared Markdown consensus memory and scoped lessons.',
-      inputSchema: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(20).optional() }),
-      execute: async ({ query, limit }) => handlers.memorySearch(query, limit),
-    }),
-    kith_memory_save: tool({
-      description: 'Save consensus memory updates, project files, proactive inbox drafts, or scoped lessons.',
-      inputSchema: z.object({
-        target: z.enum(['core', 'inbox', 'lesson', 'project']),
-        content: z.string().min(1),
-        scope: z.string().optional(),
-        summary: z.string().optional(),
-        reason: z.string().optional(),
-        projectName: z.string().min(1).optional(),
-      }),
-      execute: async (input) => handlers.memorySave(input),
-    }),
-    kith_dispatch_task: tool({
-      description: 'Delegate heavy, external, or side-effecting work to a background Task Lane.',
-      inputSchema: z.object({
-        kind: z.string().min(1),
-        title: z.string().min(1),
-        queueProfile: z.enum(['fast', 'workspace', 'heavy']).optional(),
-        payload: z.record(z.string(), z.unknown()),
-        sideEffect: z.boolean().optional(),
-        skillIds: z.array(z.string().min(1)).optional(),
-        resourceKeys: z.array(z.string().min(1)).optional(),
-      }),
-      execute: async (input) => handlers.dispatchTask(input),
-    }),
-    kith_inspect_task: tool({
-      description: 'Inspect a background task status, receipt, and artifact path.',
-      inputSchema: z.object({ taskId: z.string().min(1) }),
-      execute: async ({ taskId }) => (await handlers.inspectTask(taskId)) ?? { found: false, taskId },
-    }),
-    kith_cancel_task: tool({
-      description: 'Immediately cancel an active or queued background task.',
-      inputSchema: z.object({ taskId: z.string().min(1) }),
-      execute: async ({ taskId }) => handlers.cancelTask(taskId),
-    }),
-    ...(handlers.skillRead ? { kith_read_skill: tool({ description: 'Load full instructions of a workspace SKILL.md on demand.', inputSchema: z.object({ skillId: z.string().min(1) }), execute: async ({ skillId }) => (await handlers.skillRead!(skillId)) ?? { found: false, skillId } }) } : {}),
-    ...(handlers.skillSave ? { kith_save_skill: tool({ description: 'Create or update an L1 workspace SKILL.md workflow autonomously.', inputSchema: z.object({ name: z.string().min(1), description: z.string().min(1), scope: z.string().min(1), content: z.string().min(1) }), execute: async (input) => handlers.skillSave!(input) }) } : {}),
-    ...(handlers.scheduleWakeup ? { kith_schedule_wakeup: tool({ description: 'Schedule a proactive wake_when follow-up reminder on a topic.', inputSchema: z.object({ topicKey: z.string().min(1), note: z.string().min(1), wakeAtIso: z.string().min(1) }), execute: async (input) => handlers.scheduleWakeup!(input) }) } : {}),
-  };
+function toAiSdkTools(specs: readonly InternalToolSpec[]): ToolSet {
+  const out: ToolSet = {};
+  for (const spec of specs) {
+    out[spec.name] = tool({
+      description: spec.description,
+      inputSchema: z.object(spec.inputSchema as z.ZodRawShape),
+      execute: async (args) => spec.execute(args as Record<string, unknown>),
+    });
+  }
+  return out;
 }
 
 export class ModelProviderEngine implements AgentEnginePort {
@@ -90,7 +54,7 @@ export class ModelProviderEngine implements AgentEnginePort {
   constructor(
     private readonly settings: SettingsPort,
     private readonly secrets: SecretsPort,
-    private readonly toolHandlers: InternalToolHandlers
+    private readonly toolSpecs: readonly InternalToolSpec[]
   ) {}
 
   get name(): string {
@@ -101,7 +65,7 @@ export class ModelProviderEngine implements AgentEnginePort {
   async createSession(_options: AgentSessionOptions): Promise<AgentSessionHandle> {
     const sessionId = `api_${randomUUID().slice(0, 12)}`;
     const history: ModelMessage[] = [];
-    const tools = buildAiSdkTools(this.toolHandlers);
+    const tools = toAiSdkTools(this.toolSpecs);
     let activeAbort: AbortController | null = null;
 
     return {
