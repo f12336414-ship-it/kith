@@ -190,7 +190,9 @@ export class AcpEngine implements AgentEnginePort {
         const supportsHttpMcp = Boolean(initRes.agentCapabilities?.mcpCapabilities?.http);
         return conn.agent.request<acp.NewSessionResponse>('session/new', {
           cwd: options.cwd,
-          mcpServers: supportsHttpMcp ? options.mcpServers : options.mcpServers.filter((s) => s.type !== 'http'),
+          mcpServers: supportsHttpMcp
+            ? options.mcpServers
+            : options.mcpServers.filter((s) => !('type' in s) || s.type !== 'http'),
         });
       };
       const created = await Promise.race([handshake(), spawnFailPromise]);

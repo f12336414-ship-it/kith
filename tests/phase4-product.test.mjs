@@ -69,8 +69,17 @@ test('SettingsStore, SecretsStore (masked), ExternalMcpManager, and ModelProvide
     assert.equal(secrets.listMasked(['CUSTOM_KEY']).find((m) => m.key === 'CUSTOM_KEY').configured, false);
 
     const mcps = new ExternalMcpManager(ws, secrets);
-    mcps.saveConfigs([{ name: 'my-mcp', transport: 'http', url: 'http://127.0.0.1:9999/mcp', allowedLanes: ['task'], tags: [], riskLevel: 'low', enabled: true }]);
-    assert.equal(mcps.listConfigs().length, 1);
+    secrets.set('MCP_TOKEN', 'tok-xyz');
+    mcps.saveConfigs([
+      { name: 'my-mcp', transport: 'http', url: 'http://127.0.0.1:9999/mcp', allowedLanes: ['task'], tags: [], riskLevel: 'low', enabled: true },
+      { name: 'browser-use', transport: 'stdio', command: '/usr/bin/browser-use', args: ['--mcp'], env: { FOO: 'bar' }, envSecrets: { API_TOKEN: 'MCP_TOKEN' }, allowedLanes: ['chat', 'task'], tags: ['browser'], riskLevel: 'medium', enabled: true },
+    ]);
+    assert.equal(mcps.listConfigs().length, 2);
+    const chatMcps = mcps.getServersForLane('chat');
+    assert.equal(chatMcps.length, 1);
+    assert.equal(chatMcps[0].name, 'browser-use');
+    assert.deepEqual(chatMcps[0].env, [{ name: 'FOO', value: 'bar' }, { name: 'API_TOKEN', value: 'tok-xyz' }]);
+    secrets.remove('MCP_TOKEN');
 
     const dummyHandlers = {
       memorySearch: async () => ({ memories: [], lessons: [] }),

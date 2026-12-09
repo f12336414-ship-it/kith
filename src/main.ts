@@ -100,14 +100,15 @@ async function bootstrap(): Promise<void> {
     () => {
       const mcps = externalMcps.listConfigs();
       const mcpDesc = mcps.length
-        ? mcps.map((m) => `${m.name} (${m.enabled ? 'enabled' : 'disabled'}, ${m.url})`).join('; ')
+        ? mcps.map((m) => `${m.name} (${m.transport}, ${m.enabled ? 'enabled' : 'disabled'}, ${m.transport === 'stdio' ? m.command : m.url})`).join('; ')
         : '暂未配置任何外部 MCP（未接入 browser-use / playwright 等外部浏览器工具）';
       const skills = skillLoader.listSkills().map((s) => s.name).join(', ') || 'none';
       return [
         { id: 'external_mcp_status', lane: 'task', summary: `外部 MCP: ${mcpDesc}` },
         { id: 'loaded_skills', lane: 'task', summary: `Skills: ${skills}` },
       ];
-    }
+    },
+    () => externalMcps.getServersForLane('chat')
   );
   chatLaneRef = chatLane;
   const taskLane = new TaskLaneManager(
@@ -231,7 +232,10 @@ async function bootstrap(): Promise<void> {
     removeSecret: async (k) => { secrets.remove(k); await chatLane.resetSession('secret removed'); },
     testEngineConnection: async (target) => (target === 'task' ? taskEngine.testConnection!() : chatEngine.testConnection!()),
     listExternalMcps: () => externalMcps.listConfigs(),
-    saveExternalMcps: (servers) => externalMcps.saveConfigs(servers),
+    saveExternalMcps: (servers) => {
+      externalMcps.saveConfigs(servers);
+      void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp());
+    },
     runDoctor: () => doctor.run(),
     exportBackup: () => backup.exportWorkspaceArchive(),
     getStatus: () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() }),

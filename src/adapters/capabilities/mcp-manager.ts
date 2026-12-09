@@ -40,18 +40,30 @@ export class ExternalMcpManager implements ExternalMcpPort {
     const out: AcpMcpServerConfig[] = [];
 
     for (const cfg of configs) {
-      if (!cfg.enabled || cfg.transport !== 'http') continue;
+      if (!cfg.enabled) continue;
       if (!cfg.allowedLanes.includes(lane)) continue;
       if (tagSet && cfg.tags.length > 0 && !cfg.tags.some((t) => tagSet.has(t))) continue;
 
-      const headers: Array<{ name: string; value: string }> = [];
-      if (cfg.headerSecrets) {
-        for (const [headerName, secretKey] of Object.entries(cfg.headerSecrets)) {
-          const val = this.secrets.get(secretKey);
-          if (val) headers.push({ name: headerName, value: val });
+      if (cfg.transport === 'http' && cfg.url) {
+        const headers: Array<{ name: string; value: string }> = [];
+        if (cfg.headerSecrets) {
+          for (const [headerName, secretKey] of Object.entries(cfg.headerSecrets)) {
+            const val = this.secrets.get(secretKey);
+            if (val) headers.push({ name: headerName, value: val });
+          }
         }
+        out.push({ type: 'http', name: cfg.name, url: cfg.url, headers });
+      } else if (cfg.transport === 'stdio' && cfg.command) {
+        const envMap: Record<string, string> = { ...(cfg.env ?? {}) };
+        if (cfg.envSecrets) {
+          for (const [envName, secretKey] of Object.entries(cfg.envSecrets)) {
+            const val = this.secrets.get(secretKey);
+            if (val) envMap[envName] = val;
+          }
+        }
+        const env = Object.entries(envMap).map(([name, value]) => ({ name, value }));
+        out.push({ name: cfg.name, command: cfg.command, args: cfg.args ?? [], env });
       }
-      out.push({ type: 'http', name: cfg.name, url: cfg.url, headers });
     }
     return out;
   }

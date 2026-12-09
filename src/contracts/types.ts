@@ -138,12 +138,9 @@ export type PermissionDecision =
   | { outcome: 'selected'; optionId: string }
   | { outcome: 'cancelled'; reason: string };
 
-export interface AcpMcpServerConfig {
-  type: 'http';
-  name: string;
-  url: string;
-  headers: Array<{ name: string; value: string }>;
-}
+export type AcpMcpServerConfig =
+  | { type: 'http'; name: string; url: string; headers: Array<{ name: string; value: string }> }
+  | { name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> };
 
 export interface ContextSlotConfig {
   identityTokens: number;

@@ -695,43 +695,62 @@ export function initSettingsModal(api, onSettingsApplied, showToast) {
 
   function renderMcpsPane(pane, servers) {
     const listHtml = servers.length
-      ? servers.map((m, i) => `
+      ? servers.map((m, i) => {
+        const target = m.transport === 'stdio' ? `${m.command || ''} ${(m.args || []).join(' ')}`.trim() : (m.url || '');
+        const lanes = (m.allowedLanes || ['task']).join(' / ');
+        return `
         <div class="card"><div class="card-head">
-          <div><strong>${escapeHtml(m.name)}</strong><div class="field-hint">${escapeHtml(m.url)}</div></div>
+          <div>
+            <strong>${escapeHtml(m.name)}</strong>
+            <span class="badge-pill">${escapeHtml((m.transport || 'http').toUpperCase())}</span>
+            <span class="badge-pill">${escapeHtml(lanes)}</span>
+            <div class="field-hint">${escapeHtml(target)}</div>
+          </div>
           <div class="row-actions">
             <button type="button" class="btn btn-sm" data-toggle-mcp="${i}">${m.enabled ? '已启用' : '已停用'}</button>
             <button type="button" class="btn btn-sm btn-danger" data-del-mcp="${i}" aria-label="删除">${ICONS.trash}</button>
           </div>
         </div></div>
-      `).join('')
-      : '<div class="card"><p class="muted">暂未连接外部工具。接入 Playwright、GitHub 等 MCP 后，后台任务会自动调用。</p></div>';
+      `;
+      }).join('')
+      : '<div class="card"><p class="muted">暂未连接外部工具。接入 browser-use、Playwright、GitHub 等 MCP 后即可直接调用。</p></div>';
 
     pane.innerHTML = `
-      <p class="muted">外部工具仅按需挂载到后台 Task Lane，不会塞满主对话上下文。</p>
+      <p class="muted">支持 HTTP 与本地 Stdio 两种 MCP；保存后会热重载当前对话会话。</p>
       ${listHtml}
       <form id="mcp-form" class="card">
-        <div class="card-head"><strong>添加外部 HTTP MCP</strong></div>
+        <div class="card-head"><strong>添加外部 MCP 工具</strong></div>
         <div class="field-row">
-          <div class="field"><label for="mcp-name">名称</label><input id="mcp-name" required placeholder="如 playwright" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
-          <div class="field"><label for="mcp-url">服务地址</label><input id="mcp-url" type="url" required placeholder="http://127.0.0.1:8931/mcp" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+          <div class="field"><label for="mcp-name">名称</label><input id="mcp-name" required placeholder="如 browser-use" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+          <div class="field"><label for="mcp-transport">传输方式</label><select id="mcp-transport"><option value="stdio">本地命令 (Stdio)</option><option value="http">HTTP 服务</option></select></div>
+        </div>
+        <div class="field hidden" id="mcp-http-box"><label for="mcp-url">服务地址</label><input id="mcp-url" type="url" placeholder="http://127.0.0.1:8931/mcp" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+        <div class="field-row" id="mcp-stdio-box">
+          <div class="field"><label for="mcp-cmd">可执行命令</label><input id="mcp-cmd" placeholder="如 /home/fdl/.../browser-use" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+          <div class="field"><label for="mcp-args">参数（空格分隔）</label><input id="mcp-args" placeholder="如 --mcp" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
         </div>
         <button type="submit" class="btn btn-primary">添加工具</button>
       </form>
     `;
 
+    const trEl = pane.querySelector('#mcp-transport');
+    const syncMcpType = () => {
+      const isHttp = trEl.value === 'http';
+      pane.querySelector('#mcp-http-box').classList.toggle('hidden', !isHttp);
+      pane.querySelector('#mcp-stdio-box').classList.toggle('hidden', isHttp);
+    };
+    trEl.addEventListener('change', syncMcpType);
+    syncMcpType();
+
     pane.querySelector('#mcp-form').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const next = [...servers, {
-        name: pane.querySelector('#mcp-name').value.trim(),
-        transport: 'http',
-        url: pane.querySelector('#mcp-url').value.trim(),
-        allowedLanes: ['task'],
-        tags: [],
-        riskLevel: 'medium',
-        enabled: true,
-      }];
+      const transport = trEl.value;
+      const entry = transport === 'http'
+        ? { name: pane.querySelector('#mcp-name').value.trim(), transport: 'http', url: pane.querySelector('#mcp-url').value.trim(), allowedLanes: ['chat', 'task'], tags: [], riskLevel: 'medium', enabled: true }
+        : { name: pane.querySelector('#mcp-name').value.trim(), transport: 'stdio', command: pane.querySelector('#mcp-cmd').value.trim(), args: pane.querySelector('#mcp-args').value.trim().split(/\s+/).filter(Boolean), allowedLanes: ['chat', 'task'], tags: [], riskLevel: 'medium', enabled: true };
+      const next = [...servers, entry];
       await api('/api/mcps', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ servers: next }) });
-      showToast('已添加外部 MCP');
+      showToast('已添加外部 MCP 并热重载');
       await render();
     });
 

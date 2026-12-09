@@ -26,8 +26,12 @@ export interface LockAcquireResult {
 
 export interface ExternalMcpConfig {
   name: string;
-  transport: 'http';
-  url: string;
+  transport: 'http' | 'stdio';
+  url?: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  envSecrets?: Record<string, string>;
   allowedLanes: Array<'chat' | 'task'>;
   tags: string[];
   riskLevel: 'low' | 'medium' | 'high';

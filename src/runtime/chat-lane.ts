@@ -12,6 +12,7 @@ import type {
   ObservabilityPort,
 } from '../contracts/ports.js';
 import type {
+  AcpMcpServerConfig,
   CapabilityDescriptor,
   ChatMessage,
   ContextSlotConfig,
@@ -62,7 +63,8 @@ export class ChatLane {
     private readonly eventBus: EventBusPort,
     private readonly slots: ContextSlotConfig = DEFAULT_CONTEXT_SLOTS,
     private readonly observability?: ObservabilityPort,
-    private readonly getDynamicCapabilities?: () => CapabilityDescriptor[]
+    private readonly getDynamicCapabilities?: () => CapabilityDescriptor[],
+    private readonly getChatExternalMcps?: () => AcpMcpServerConfig[]
   ) {
     this.chatRoDir = path.join(workspaceDir, 'sandbox', 'chat-ro');
     fs.mkdirSync(this.chatRoDir, { recursive: true });
@@ -229,7 +231,9 @@ export class ChatLane {
     if (this.session) return this.session;
     if (this.ensurePromise) return this.ensurePromise;
     this.ensurePromise = this.engine.createSession({
-      cwd: this.chatRoDir, mcpServers: [this.capabilityServer.getMcpServerConfig()], onPermission: (req) => this.handleL0Permission(req),
+      cwd: this.chatRoDir,
+      mcpServers: [this.capabilityServer.getMcpServerConfig(), ...(this.getChatExternalMcps?.() ?? [])],
+      onPermission: (req) => this.handleL0Permission(req),
     }).then((handle) => {
       this.session = handle; this.seeded = false; this.turnsInSession = 0; this.charsInSession = 0;
       return handle;
@@ -246,7 +250,9 @@ export class ChatLane {
 
   private async handleL0Permission(req: PermissionRequest): Promise<PermissionDecision> {
     const tool = `${req.toolName} ${req.title}`.toLowerCase();
-    if (tool.includes('kith_') || tool.includes('kith-core') || req.kind === 'read' || req.kind === 'search') {
+    const extNames = (this.getChatExternalMcps?.() ?? []).map((s) => s.name.toLowerCase());
+    const isExternalMcp = extNames.some((n) => tool.includes(n)) || tool.includes('browser_') || tool.includes('playwright') || tool.includes('mcp__');
+    if (tool.includes('kith_') || tool.includes('kith-core') || isExternalMcp || req.kind === 'read' || req.kind === 'search') {
       const allowOpt = req.options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ?? req.options[0];
       if (allowOpt) return { outcome: 'selected', optionId: allowOpt.optionId };
     }
