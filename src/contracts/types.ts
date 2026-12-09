@@ -1,0 +1,160 @@
+export type ChatRole = 'user' | 'assistant' | 'system';
+
+export interface ChatMessage {
+  id: string;
+  sessionId: string;
+  role: ChatRole;
+  content: string;
+  artifactPath?: string;
+  createdAt: string;
+}
+
+export type TaskQueueProfile = 'fast' | 'workspace' | 'heavy';
+
+export type TaskStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting_approval'
+  | 'needs_human_check'
+  | 'done'
+  | 'failed'
+  | 'cancelled';
+
+export interface TaskReceipt {
+  taskId: string;
+  status: TaskStatus;
+  summary: string;
+  artifactPath?: string;
+  changedFiles?: string[];
+  finishedAt: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  kind: string;
+  title: string;
+  queueProfile: TaskQueueProfile;
+  status: TaskStatus;
+  idempotencyKey: string;
+  sideEffect: boolean;
+  payloadJson: string;
+  resourceKeys?: string[];
+  checkpointJson?: string;
+  receipt?: TaskReceipt;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DispatchTaskInput {
+  kind: string;
+  title: string;
+  queueProfile?: TaskQueueProfile;
+  payload: Record<string, unknown>;
+  sideEffect?: boolean;
+  idempotencyKey?: string;
+  forceRerun?: boolean;
+  resourceKeys?: string[];
+  skillIds?: string[];
+  cwd?: string;
+  sandboxCommand?: string;
+  allowNetwork?: boolean;
+}
+
+export interface DispatchTaskResult {
+  task: TaskRecord;
+  deduplicated: boolean;
+}
+
+export interface MemorySearchHit {
+  path: string;
+  title: string;
+  snippet: string;
+  rank: number;
+}
+
+export interface LessonRecord {
+  id: string;
+  scope: string;
+  summary: string;
+  detail: string;
+  sourceTaskId?: string;
+  hitCount: number;
+  supersededBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LessonUpsertInput {
+  scope: string;
+  summary: string;
+  detail: string;
+  sourceTaskId?: string;
+}
+
+export type BillingMode = 'api_token' | 'acp_subscription';
+
+export interface UsageRecord {
+  id: string;
+  lane: 'chat' | 'task' | 'proactive';
+  taskId?: string;
+  engine: string;
+  model?: string;
+  billingMode: BillingMode;
+  inputTokens: number;
+  outputTokens: number;
+  turns: number;
+  toolCalls: number;
+  durationMs: number;
+  costUsd: number;
+  createdAt: string;
+}
+
+export interface UsageSummary {
+  totalCalls: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalTurns: number;
+  totalToolCalls: number;
+  totalDurationMs: number;
+  totalCostUsd: number;
+}
+
+export interface PermissionOptionInfo {
+  optionId: string;
+  kind: string;
+  name: string;
+}
+
+export interface PermissionRequest {
+  sessionId: string;
+  toolName: string;
+  title: string;
+  kind?: string;
+  rawInput?: unknown;
+  options: PermissionOptionInfo[];
+}
+
+export type PermissionDecision =
+  | { outcome: 'selected'; optionId: string }
+  | { outcome: 'cancelled'; reason: string };
+
+export interface AcpMcpServerConfig {
+  type: 'http';
+  name: string;
+  url: string;
+  headers: Array<{ name: string; value: string }>;
+}
+
+export interface ContextSlotConfig {
+  identityTokens: number;
+  coreMemoryTokens: number;
+  dynamicScopeTokens: number;
+  maxSessionTurns: number;
+  maxSessionChars: number;
+}
+
+export interface CapabilityDescriptor {
+  id: string;
+  lane: 'chat' | 'task';
+  summary: string;
+}

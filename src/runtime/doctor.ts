@@ -1,0 +1,98 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import type {
+  AgentEnginePort,
+  MaintenancePort,
+  SandboxPort,
+  SettingsPort,
+} from '../contracts/ports.js';
+import type { DoctorCheckItem, DoctorReport } from '../contracts/settings-types.js';
+import { ResourceLockManager } from './resource-lock.js';
+
+export class DoctorService {
+  constructor(
+    private readonly settings: SettingsPort,
+    private readonly chatEngine: AgentEnginePort,
+    private readonly taskEngine: AgentEnginePort,
+    private readonly sandbox: SandboxPort,
+    private readonly maintenance: MaintenancePort,
+    private readonly locks: ResourceLockManager
+  ) {}
+
+  async run(): Promise<DoctorReport> {
+    const cfg = this.settings.get();
+    const clis = this.settings.detectAcpClis();
+    const checks: DoctorCheckItem[] = [];
+
+    const chatProbe = this.chatEngine.testConnection
+      ? await this.chatEngine.testConnection()
+      : { ok: true, engine: this.chatEngine.name, latencyMs: 0, detail: 'Engine ready' };
+    checks.push({
+      id: 'chat-engine',
+      label: `Chat Engine (${chatProbe.engine})`,
+      ok: chatProbe.ok,
+      detail: `${chatProbe.detail} (${chatProbe.latencyMs}ms)`,
+      actionHint: chatProbe.actionHint,
+    });
+
+    if (cfg.taskEngine !== cfg.chatEngine) {
+      const taskProbe = this.taskEngine.testConnection
+        ? await this.taskEngine.testConnection()
+        : { ok: true, engine: this.taskEngine.name, latencyMs: 0, detail: 'Engine ready' };
+      checks.push({
+        id: 'task-engine',
+        label: `Task Engine (${taskProbe.engine})`,
+        ok: taskProbe.ok,
+        detail: `${taskProbe.detail} (${taskProbe.latencyMs}ms)`,
+        actionHint: taskProbe.actionHint,
+      });
+    }
+
+    const availableClis = clis.filter((c) => c.available).map((c) => c.name);
+    checks.push({
+      id: 'acp-clis',
+      label: 'Installed ACP CLIs',
+      ok: availableClis.length > 0 || cfg.chatEngine === 'model-provider',
+      detail: availableClis.length ? availableClis.join(', ') : 'None found in PATH',
+      actionHint: availableClis.length ? undefined : 'Install Gemini/Codex/Claude CLI or switch to Model Provider.',
+    });
+
+    const tmpSbx = fs.mkdtempSync(`${os.tmpdir()}/kith-doc-`);
+    try {
+      const sbxRes = await this.sandbox.exec({ workDir: tmpSbx, command: 'echo doctor-ok', timeoutMs: 10_000, allowNetwork: false });
+      checks.push({
+        id: 'sandbox',
+        label: `Sandbox (${this.sandbox.name})`,
+        ok: sbxRes.exitCode === 0 && !sbxRes.timedOut,
+        detail: sbxRes.exitCode === 0 ? 'Docker container isolation healthy' : sbxRes.stderr.slice(0, 200),
+        actionHint: sbxRes.exitCode === 0 ? undefined : 'Check WSL2 Ubuntu Docker daemon and sandbox image.',
+      });
+    } catch (err) {
+      checks.push({
+        id: 'sandbox',
+        label: `Sandbox (${this.sandbox.name})`,
+        ok: false,
+        detail: err instanceof Error ? err.message : String(err),
+        actionHint: 'Ensure Docker is running inside WSL2 Ubuntu.',
+      });
+    } finally {
+      fs.rmSync(tmpSbx, { recursive: true, force: true });
+    }
+
+    const activeLocks = this.locks.listActive();
+    checks.push({
+      id: 'resource-locks',
+      label: 'Resource Locks',
+      ok: true,
+      detail: `${activeLocks.length} active lock(s)`,
+    });
+
+    const dbStats = this.maintenance.getDbStats();
+    return {
+      checkedAt: new Date().toISOString(),
+      overallOk: checks.every((c) => c.ok),
+      checks,
+      dbStats,
+    };
+  }
+}

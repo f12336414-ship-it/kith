@@ -1,0 +1,123 @@
+import type { ProactiveUrgency } from './runtime-types.js';
+import type { TaskReceipt, TaskStatus } from './types.js';
+
+export interface KithEventMap {
+  'chat.delta': {
+    sessionId: string;
+    messageId: string;
+    delta: string;
+  };
+  'chat.thought': {
+    sessionId: string;
+    messageId: string;
+    delta: string;
+  };
+  'chat.tool': {
+    sessionId: string;
+    messageId: string;
+    toolCallId: string;
+    title: string;
+    status: string;
+  };
+  'chat.route': {
+    sessionId: string;
+    messageId: string;
+    traceId: string;
+    stage: string;
+    label: string;
+    status: 'running' | 'done' | 'error';
+    durationMs?: number;
+    detail?: string;
+  };
+  'chat.done': {
+    sessionId: string;
+    messageId: string;
+    content: string;
+    stopReason: string;
+    traceId?: string;
+    traceUrl?: string;
+    durationMs?: number;
+    ttftMs?: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    thoughtTokens?: number;
+    model?: string;
+  };
+  'chat.error': {
+    sessionId?: string;
+    error: string;
+  };
+  'chat.rotated': {
+    oldSessionId: string;
+    newSessionId: string;
+    reason: string;
+  };
+  'task.created': {
+    taskId: string;
+    kind: string;
+    title: string;
+    queueProfile: string;
+    deduplicated: boolean;
+  };
+  'task.progress': {
+    taskId: string;
+    stage: string;
+    detail: string;
+  };
+  'task.approval_needed': {
+    approvalId: string;
+    taskId: string;
+    toolName: string;
+    title: string;
+  };
+  'task.approval_resolved': {
+    approvalId: string;
+    taskId: string;
+    decision: 'approved' | 'denied';
+  };
+  'task.updated': {
+    taskId: string;
+    status: TaskStatus;
+    summary?: string;
+  };
+  'task.completed': {
+    receipt: TaskReceipt;
+  };
+  'task.cancelled': {
+    taskId: string;
+  };
+  'memory.updated': {
+    target: 'core' | 'inbox' | 'lesson' | 'forget';
+    detail: string;
+  };
+  'proactive.notify': {
+    id: string;
+    topicKey: string;
+    title: string;
+    body: string;
+    urgency: ProactiveUrgency;
+  };
+  'proactive.drafted': {
+    topicKey: string;
+    title: string;
+    reason: string;
+  };
+  'evolution.updated': {
+    runId: string;
+    tier: 'L1' | 'L2' | 'L3';
+    status: string;
+    summary: string;
+  };
+  'system.emergency_stop': {
+    reason: string;
+  };
+}
+
+export type KithEventName = keyof KithEventMap;
+
+export type EventListener<K extends KithEventName> = (payload: KithEventMap[K]) => void;
+
+export interface EventBusPort {
+  emit<K extends KithEventName>(event: K, payload: KithEventMap[K]): void;
+  on<K extends KithEventName>(event: K, listener: EventListener<K>): () => void;
+}

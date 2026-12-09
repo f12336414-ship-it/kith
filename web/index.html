@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      var saved = localStorage.getItem('color-scheme');
+      if (saved === 'light' || saved === 'dark') {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>Kith — 长期共行的 AI 伙伴</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside id="sidebar" class="sidebar" aria-label="主导航">
+      <div class="sidebar-head">
+        <div class="brand">
+          <span class="brand-mark" id="brand-logo"></span>
+          <div>
+            <div class="brand-name">Kith</div>
+            <div class="brand-sub"><span id="status-dot" class="dot"></span><span id="status-text">已就绪</span></div>
+          </div>
+        </div>
+        <button type="button" id="btn-close-drawer" class="icon-btn mobile-only" aria-label="关闭侧边栏"></button>
+      </div>
+
+      <nav class="nav-list" aria-label="功能视图">
+        <button type="button" class="nav-item active" data-view="chat">
+          <span class="nav-icon" data-icon="chat"></span><span>对话</span>
+        </button>
+        <button type="button" class="nav-item" data-view="tasks">
+          <span class="nav-icon" data-icon="tasks"></span><span>后台任务</span>
+          <span id="badge-tasks" class="pill hidden">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="memory">
+          <span class="nav-icon" data-icon="memory"></span><span>共同记忆</span>
+        </button>
+        <button type="button" class="nav-item" data-view="ops">
+          <span class="nav-icon" data-icon="ops"></span><span>动态与成长</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <button type="button" id="btn-open-settings" class="settings-trigger">
+          <span class="nav-icon" data-icon="settings"></span>
+          <span class="settings-trigger-meta">
+            <strong>模型与设置</strong>
+            <small id="engine-label">检测中...</small>
+          </span>
+        </button>
+        <button type="button" id="btn-emergency" class="btn-subtle-danger" title="停止当前对话并取消全部活跃任务">全部急停</button>
+      </div>
+    </aside>
+
+    <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+    <div class="main-area">
+      <header class="mobile-bar">
+        <button type="button" id="btn-open-drawer" class="icon-btn" aria-label="打开菜单"></button>
+        <strong>Kith</strong>
+        <button type="button" id="btn-mobile-settings" class="btn btn-sm">设置</button>
+      </header>
+
+      <div id="approvals-bar" class="approvals-bar hidden" role="region" aria-label="待审批请求"></div>
+
+      <!-- View 1: Chat -->
+      <section id="view-chat" class="view active" aria-label="对话">
+        <div id="auth-banner" class="auth-banner hidden" role="status"></div>
+        <div id="chat-scroll" class="chat-scroll">
+          <div id="chat-welcome" class="welcome">
+            <div class="welcome-mark" id="welcome-logo"></div>
+            <h1>今天想一起推进什么？</h1>
+            <p class="muted">我是 Kith，你的长期共行伙伴。我们可以一起打磨想法、把重活交给后台并行推进，或者把关键共识沉淀到共同记忆里。</p>
+            <div class="starter-grid">
+              <button type="button" class="starter-card" data-prompt="帮我梳理一下当前最值得推进的 3 件事，先指出我可能忽略的盲区。">
+                <strong>梳理主线与盲区</strong>
+                <span>一起对齐优先级与风险</span>
+              </button>
+              <button type="button" class="starter-card" data-prompt="记住我们的核心约定：重要架构决策先验证再合并，保持代码高内聚低耦合。">
+                <strong>沉淀一条核心共识</strong>
+                <span>写入透明可回滚的记忆</span>
+              </button>
+              <button type="button" class="starter-card" data-prompt="把大任务丢进后台 Task Lane：先检查工作区状态，结束后给我简明回执。">
+                <strong>后台并行推进任务</strong>
+                <span>不阻塞当前对话</span>
+              </button>
+              <button type="button" class="starter-card" data-action="open-settings">
+                <strong>完成模型授权</strong>
+                <span>选择本机 CLI 登录或填入 API Key</span>
+              </button>
+            </div>
+          </div>
+          <div id="chat-log" class="chat-log"></div>
+        </div>
+
+        <div class="composer-shell">
+          <form id="chat-form" class="composer">
+            <label for="chat-input" class="visually-hidden">给 Kith 发消息</label>
+            <textarea id="chat-input" name="message" rows="1" placeholder="聊聊想法、贴入文件或素材路径，Enter 发送（Shift+Enter 换行）..."></textarea>
+            <div class="composer-foot">
+              <button type="button" id="btn-composer-engine" class="chip-btn">引擎: 加载中</button>
+              <div class="composer-actions">
+                <button type="button" id="btn-stop" class="btn btn-sm hidden">暂停</button>
+                <button type="submit" id="btn-send" class="send-btn" aria-label="发送消息"></button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- View 2: Tasks -->
+      <section id="view-tasks" class="view" aria-label="后台任务">
+        <div class="page-wrap">
+          <div class="page-head">
+            <div>
+              <h2>后台任务</h2>
+              <p class="muted">重活在后台并行运行，不阻塞聊天；高危操作暂停并释放锁，等你确认后再继续。</p>
+            </div>
+            <button type="button" id="btn-refresh-tasks" class="btn">刷新</button>
+          </div>
+
+          <form id="sandbox-form" class="inline-card-form">
+            <label for="sbx-cmd" class="visually-hidden">在隔离环境中运行命令</label>
+            <input id="sbx-cmd" name="command" type="text" placeholder="在隔离容器 (WSL2 Docker) 中快速试跑命令，例如: echo hello" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            <button type="submit" class="btn btn-primary">在沙箱中运行</button>
+          </form>
+
+          <div id="tasks-list" class="stack-list"></div>
+        </div>
+      </section>
+
+      <!-- View 3: Memory -->
+      <section id="view-memory" class="view" aria-label="共同记忆">
+        <div class="memory-layout">
+          <div class="memory-sidebar">
+            <search>
+              <form id="mem-search-form" class="mem-search">
+                <label for="mem-query" class="visually-hidden">搜索记忆</label>
+                <input id="mem-query" name="q" type="search" placeholder="搜索记忆与经验..." />
+                <button type="submit" class="btn btn-sm">搜索</button>
+              </form>
+            </search>
+            <div id="mem-search-results" class="stack-list"></div>
+            <div class="mem-group-title">工作区文档</div>
+            <div id="mem-doc-list" class="doc-nav"></div>
+            <div class="mem-group-title">已学技能 (Skills)</div>
+            <div id="skills-list" class="stack-list"></div>
+          </div>
+
+          <div class="memory-main">
+            <div class="page-head">
+              <div>
+                <h2 id="mem-active-title">核心共识 (core.md)</h2>
+                <p class="muted" id="mem-active-desc">每次修改都会原子落盘并留下一笔版本记录，随时可撤回。</p>
+              </div>
+              <div class="row-actions">
+                <button type="button" id="btn-toggle-history" class="btn">修改历史</button>
+                <button type="button" id="btn-save-core" class="btn btn-primary">保存修改</button>
+              </div>
+            </div>
+
+            <label for="core-editor" class="visually-hidden">记忆内容编辑器</label>
+            <textarea id="core-editor" class="doc-editor" placeholder="在这里写下你们的长期目标、合作偏好或项目约定..."></textarea>
+
+            <div class="mem-bottom-grid">
+              <div class="card">
+                <div class="card-head"><strong>避坑经验 (Lessons)</strong></div>
+                <div id="lessons-list" class="stack-list"></div>
+              </div>
+              <div class="card">
+                <div class="card-head"><strong>遗忘某个话题</strong></div>
+                <p class="muted small">从核心共识、检索索引和经验中移除不再适用的旧话题。</p>
+                <form id="forget-form" class="inline-card-form">
+                  <label for="forget-topic" class="visually-hidden">要遗忘的话题关键词</label>
+                  <input id="forget-topic" name="topic" type="text" placeholder="输入关键词..." />
+                  <button type="submit" class="btn btn-danger">彻底遗忘</button>
+                </form>
+              </div>
+            </div>
+
+            <details id="history-drawer" class="card">
+              <summary class="history-summary">记忆时光机（Git 修改记录与一键回滚）</summary>
+              <div id="history-list" class="stack-list" style="margin-top:10px"></div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4: Ops / Proactive & Growth -->
+      <section id="view-ops" class="view" aria-label="动态与成长">
+        <div class="page-wrap">
+          <div class="page-head">
+            <div>
+              <h2>动态与自我成长</h2>
+              <p class="muted">只在真正有价值时主动开口；新的工作流和能力通过 L1/L2/L3 安全演进。</p>
+            </div>
+          </div>
+
+          <div id="usage-cards" class="stat-grid"></div>
+
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head"><strong>主动建议与反思</strong></div>
+              <div id="proactive-list" class="stack-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><strong>教会 Kith 一个新技能 (L1 Skill)</strong></div>
+              <form id="l1-form" class="stack-form">
+                <div class="field-row">
+                  <div class="field"><label for="l1-name">技能名称</label><input id="l1-name" name="name" type="text" required placeholder="例如: 周报提炼" /></div>
+                  <div class="field"><label for="l1-scope">适用场景</label><input id="l1-scope" name="scope" type="text" placeholder="例如: writing" /></div>
+                </div>
+                <div class="field"><label for="l1-body">执行要点 (Markdown)</label><textarea id="l1-body" name="content" rows="3" required placeholder="写下步骤或偏好..."></textarea></div>
+                <button type="submit" class="btn btn-primary">保存技能</button>
+              </form>
+              <div class="card-head" style="margin-top:12px"><strong>近期成长记录</strong></div>
+              <div id="evolution-list" class="stack-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <dialog id="settings-dialog" class="modal modal-lg" closedby="any" aria-labelledby="settings-title">
+    <div class="modal-head">
+      <h2 id="settings-title">模型与系统设置</h2>
+      <button type="button" id="btn-close-settings" class="icon-btn" aria-label="关闭设置"></button>
+    </div>
+    <div id="settings-root" class="settings-body"></div>
+  </dialog>
+
+  <!-- Preview Modal -->
+  <dialog id="preview-dialog" class="modal" closedby="any" aria-labelledby="preview-title">
+    <div class="modal-head">
+      <h2 id="preview-title">详情预览</h2>
+      <button type="button" id="btn-close-preview" class="icon-btn" aria-label="关闭预览"></button>
+    </div>
+    <pre id="preview-body" class="preview-pre"></pre>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

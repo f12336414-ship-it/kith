@@ -1,0 +1,122 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { EventBusPort } from '../contracts/events.js';
+import type { TaskRepo } from '../contracts/ports.js';
+import type { DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../contracts/types.js';
+import { CircuitBreaker } from '../kernel/circuit-breaker.js';
+import { redactSecrets } from '../kernel/dlp.js';
+
+export class TaskStoreService {
+  constructor(
+    private readonly taskRepo: TaskRepo,
+    private readonly eventBus: EventBusPort,
+    private readonly breaker = new CircuitBreaker()
+  ) {}
+
+  reconcileOnStartup(): { recoveredIds: string[]; needsCheckIds: string[] } {
+    const active = this.taskRepo.listActive();
+    const recoveredIds: string[] = [];
+    const needsCheckIds: string[] = [];
+
+    for (const task of active) {
+      if (task.status !== 'running') continue;
+      if (task.sideEffect) {
+        this.taskRepo.updateStatus(task.id, 'needs_human_check');
+        needsCheckIds.push(task.id);
+        this.eventBus.emit('task.updated', {
+          taskId: task.id,
+          status: 'needs_human_check',
+          summary: 'Interrupted during previous run with side effects; awaiting human check.',
+        });
+      } else {
+        this.taskRepo.updateStatus(task.id, 'queued');
+        recoveredIds.push(task.id);
+        this.eventBus.emit('task.updated', {
+          taskId: task.id,
+          status: 'queued',
+          summary: 'Re-queued idempotent task after restart.',
+        });
+      }
+    }
+    return { recoveredIds, needsCheckIds };
+  }
+
+  dispatchTask(input: DispatchTaskInput): DispatchTaskResult {
+    const idempotencyKey = input.idempotencyKey?.trim() || this.computeIdempotencyKey(input);
+    if (!input.forceRerun) {
+      const existing = this.taskRepo.findByActiveIdempotencyKey(idempotencyKey);
+      if (existing) {
+        this.eventBus.emit('task.created', {
+          taskId: existing.id,
+          kind: existing.kind,
+          title: existing.title,
+          queueProfile: existing.queueProfile,
+          deduplicated: true,
+        });
+        return { task: existing, deduplicated: true };
+      }
+    }
+
+    this.breaker.checkTaskDispatchQuota();
+    const now = new Date().toISOString();
+    const normalizedKeys = input.resourceKeys
+      ? [...new Set(input.resourceKeys.map((k) => k.trim()).filter(Boolean))].sort()
+      : undefined;
+    const task: TaskRecord = {
+      id: `task_${randomUUID().slice(0, 8)}`,
+      kind: input.kind.trim(),
+      title: redactSecrets(input.title.trim()),
+      queueProfile: input.queueProfile ?? 'workspace',
+      status: 'queued',
+      idempotencyKey: input.forceRerun ? `${idempotencyKey}:${Date.now()}` : idempotencyKey,
+      sideEffect: Boolean(input.sideEffect),
+      payloadJson: redactSecrets(JSON.stringify(input.payload ?? {})),
+      resourceKeys: normalizedKeys,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.taskRepo.create(task);
+    this.eventBus.emit('task.created', {
+      taskId: task.id,
+      kind: task.kind,
+      title: task.title,
+      queueProfile: task.queueProfile,
+      deduplicated: false,
+    });
+    return { task, deduplicated: false };
+  }
+
+  inspectTask(taskId: string): TaskRecord | null {
+    return this.taskRepo.getById(taskId);
+  }
+
+  listTasks(limit = 50): TaskRecord[] {
+    return this.taskRepo.list(limit);
+  }
+
+  listActiveTasks(): TaskRecord[] {
+    return this.taskRepo.listActive();
+  }
+
+  cancelTask(taskId: string): { cancelled: boolean; task: TaskRecord | null } {
+    const existing = this.taskRepo.getById(taskId);
+    if (!existing) return { cancelled: false, task: null };
+    if (['done', 'failed', 'cancelled'].includes(existing.status)) {
+      return { cancelled: false, task: existing };
+    }
+    this.taskRepo.updateStatus(taskId, 'cancelled');
+    const updated = this.taskRepo.getById(taskId);
+    this.eventBus.emit('task.cancelled', { taskId });
+    this.eventBus.emit('task.updated', { taskId, status: 'cancelled', summary: 'Cancelled by user/partner.' });
+    return { cancelled: true, task: updated };
+  }
+
+  private computeIdempotencyKey(input: DispatchTaskInput): string {
+    const normalized = JSON.stringify({
+      kind: input.kind.trim(),
+      payload: input.payload ?? {},
+    });
+    const digest = createHash('sha256').update(normalized).digest('hex').slice(0, 24);
+    return `${input.kind.trim()}:${digest}`;
+  }
+}

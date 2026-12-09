@@ -1,0 +1,535 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
+import { WebChannel } from '../dist/adapters/channels/web-channel.js';
+import { inspectAuthStatus } from '../dist/adapters/config/auth-inspector.js';
+import { extractAuthorizationCode, OAuthManager } from '../dist/adapters/config/oauth-manager.js';
+import { SettingsStore } from '../dist/adapters/config/settings-store.js';
+import { AcpEngine } from '../dist/adapters/engines/acp/acp-engine.js';
+import { ModelProviderEngine } from '../dist/adapters/engines/llm/model-provider-engine.js';
+import { RouterEngine } from '../dist/adapters/engines/router-engine.js';
+import { LangfuseObserver } from '../dist/adapters/observability/langfuse-observer.js';
+import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
+import { SignalWatcher } from '../dist/adapters/signals/signal-watcher.js';
+import { SqliteProactiveStore } from '../dist/adapters/storage/sqlite-proactive-store.js';
+import { SqliteRuntimeStore } from '../dist/adapters/storage/sqlite-runtime-store.js';
+import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
+import { WorkspaceBackup } from '../dist/adapters/storage/workspace-backup.js';
+import { MemoryService } from '../dist/domain/memory/memory-service.js';
+import { EventBus } from '../dist/kernel/event-bus.js';
+import { DoctorService } from '../dist/runtime/doctor.js';
+import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
+
+function makeWritableTree(target) {
+  if (!fs.existsSync(target)) return;
+  const stat = fs.lstatSync(target);
+  if (stat.isDirectory()) {
+    for (const entry of fs.readdirSync(target)) makeWritableTree(path.join(target, entry));
+  }
+  try { fs.chmodSync(target, 0o777); } catch {}
+}
+
+function withTempWs(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-p4-test-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      makeWritableTree(dir);
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
+    });
+}
+
+test('SettingsStore, SecretsStore (masked), ExternalMcpManager, and ModelProviderEngine integrate cleanly', async () => {
+  await withTempWs(async (ws) => {
+    const settings = new SettingsStore(ws);
+    assert.equal(settings.get().chatEngine, 'acp');
+    const updated = settings.update({
+      chatEngine: 'model-provider',
+      modelProvider: { provider: 'openai-compatible', model: 'qwen-test', baseUrl: 'http://127.0.0.1:1/v1', apiKeySecretName: 'CUSTOM_KEY' },
+    });
+    assert.equal(updated.chatEngine, 'model-provider');
+    assert.equal(updated.modelProvider.model, 'qwen-test');
+
+    const clis = settings.detectAcpClis();
+    assert.ok(Array.isArray(clis) && clis.length >= 4);
+
+    const secrets = new SecretsStore(ws);
+    secrets.set('CUSTOM_KEY', 'sk-super-secret-value-999');
+    const masked = secrets.listMasked(['CUSTOM_KEY', 'MISSING_KEY']);
+    const customEntry = masked.find((m) => m.key === 'CUSTOM_KEY');
+    assert.equal(customEntry.configured, true);
+    assert.doesNotMatch(customEntry.masked, /super-secret/);
+    secrets.remove('CUSTOM_KEY');
+    assert.equal(secrets.listMasked(['CUSTOM_KEY']).find((m) => m.key === 'CUSTOM_KEY').configured, false);
+
+    const mcps = new ExternalMcpManager(ws, secrets);
+    mcps.saveConfigs([{ name: 'my-mcp', transport: 'http', url: 'http://127.0.0.1:9999/mcp', allowedLanes: ['task'], tags: [], riskLevel: 'low', enabled: true }]);
+    assert.equal(mcps.listConfigs().length, 1);
+
+    const dummyHandlers = {
+      memorySearch: async () => ({ memories: [], lessons: [] }),
+      memorySave: async () => ({ ok: true, detail: 'ok' }),
+      dispatchTask: async () => { throw new Error('unused'); },
+      inspectTask: async () => null,
+      cancelTask: async () => ({ cancelled: false, task: null }),
+    };
+    const mp = new ModelProviderEngine(settings, secrets, dummyHandlers);
+    const probe = await mp.testConnection();
+    assert.equal(probe.ok, false);
+    assert.match(probe.detail, /CUSTOM_KEY/);
+    await mp.dispose();
+
+    settings.update({ acp: { preset: 'custom', customCommand: 'nonexistent-kith-cli-xyz' } });
+    const acp = new AcpEngine(settings, secrets);
+    const acpProbe = await acp.testConnection();
+    assert.equal(acpProbe.ok, false);
+    assert.match(acpProbe.detail, /ENOENT|nonexistent-kith-cli-xyz|exited/i);
+    await acp.dispose();
+  });
+});
+
+test('Memory Git Time Machine lists history, shows diff, reverts commit, and manages projects/lessons', async () => {
+  await withTempWs((ws) => {
+    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store, bus, true);
+    mem.init();
+
+    mem.writeCore('# Core\n\nVersion 1', 'v1');
+    mem.writeCore('# Core\n\nVersion 2 mistake', 'v2');
+    mem.writeProject('kith-mvp', '# Kith MVP\nGoals');
+    assert.deepEqual(mem.listProjects(), ['kith-mvp.md']);
+    assert.match(mem.readProject('kith-mvp.md'), /Kith MVP/);
+
+    const history = mem.listHistory(10);
+    const badCommit = history.find((h) => h.message.includes('v2'));
+    assert.ok(badCommit);
+    const diff = mem.getDiff(badCommit.hash);
+    assert.match(diff, /Version 2 mistake/);
+
+    assert.equal(mem.revertCommit(badCommit.hash), true);
+    assert.match(mem.readCore(), /Version 1/);
+    assert.doesNotMatch(mem.readCore(), /Version 2 mistake/);
+
+    const l = mem.upsertLesson({ scope: 'git', summary: 'Check diff', detail: 'Always inspect' });
+    assert.equal(mem.deleteLesson(l.id), true);
+    assert.equal(mem.listLessons('git').length, 0);
+    store.close();
+  });
+});
+
+test('WorkspaceBackup excludes secrets.env, SignalWatcher detects new files, and SqliteStore protects artifact reads', async () => {
+  await withTempWs(async (ws) => {
+    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const pStore = new SqliteProactiveStore(store.getRawDb());
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store, bus, false);
+    mem.init();
+
+    const secrets = new SecretsStore(ws);
+    secrets.set('TOP_SECRET', 'never-export-this');
+    new SettingsStore(ws);
+
+    const artPath = store.offloadArtifact('task_1', 'trace.json', '{"ok":true}');
+    assert.equal(store.readArtifact(artPath), '{"ok":true}');
+    assert.equal(store.readArtifact('../config/secrets.env'), null);
+    assert.ok(store.getDbStats().dbSizeBytes >= 0);
+
+    const backup = new WorkspaceBackup(ws);
+    const archive = await backup.exportWorkspaceArchive();
+    assert.match(archive.filename, /\.tar\.gz$/);
+    const tgzPath = path.join(ws, 'out.tar.gz');
+    fs.writeFileSync(tgzPath, archive.buffer);
+    const listing = execFileSync('tar', ['-tzf', tgzPath], { encoding: 'utf8' });
+    assert.match(listing, /memory\/core\.md/);
+    assert.match(listing, /config\/settings\.json/);
+    assert.doesNotMatch(listing, /secrets\.env/);
+
+    const inboxWatch = path.join(ws, 'watch-inbox');
+    fs.mkdirSync(inboxWatch, { recursive: true });
+    fs.writeFileSync(path.join(inboxWatch, 'clip1.mp4'), 'video-bytes', 'utf8');
+
+    const pro = new ProactiveEngine(pStore, mem, { async notify() {} }, bus);
+    const watcher = new SignalWatcher(
+      { pollIntervalMs: 60_000, watchDirs: [{ id: 'vid', path: inboxWatch, topicKey: 'video', enabled: true }], feeds: [] },
+      async (sig) => { await pro.ingestSignal(sig); }
+    );
+    assert.equal(await watcher.pollOnce(), 1);
+    assert.equal(await watcher.pollOnce(), 0);
+    assert.ok(pro.listState().items.length >= 1);
+
+    watcher.stop();
+    pro.dispose();
+    store.close();
+  });
+});
+
+test('WebChannel exposes mature settings, doctor, memory history, and backup endpoints', async () => {
+  await withTempWs(async (ws) => {
+    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const rt = new SqliteRuntimeStore(store.getRawDb());
+    const pStore = new SqliteProactiveStore(store.getRawDb());
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store, bus, true);
+    mem.init();
+    const settings = new SettingsStore(ws);
+    const secrets = new SecretsStore(ws);
+    const oauthMgr = new OAuthManager(ws, settings);
+    const locks = new ResourceLockManager(rt);
+    const backup = new WorkspaceBackup(ws);
+    const stubEngine = { name: 'stub', async createSession() { throw new Error('unused'); }, async testConnection() { return { ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }; }, async dispose() {} };
+    const router = new RouterEngine('chat', settings, stubEngine, stubEngine);
+    const doctor = new DoctorService(settings, router, router, { name: 'stub-sbx', async exec() { return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }; } }, store, locks);
+
+    const web = new WebChannel(
+      path.resolve('web'),
+      {
+        getHistory: () => [],
+        sendMessage: async () => ({ messageId: 'm1' }),
+        stopActive: async () => ({ stopped: false }),
+        emergencyStopAll: async () => ({ stoppedChat: false, cancelledTasks: 0 }),
+        listTasks: () => [],
+        dispatchTask: async () => { throw new Error('unused'); },
+        cancelTask: async () => ({ cancelled: false, task: null }),
+        readArtifact: (rel) => store.readArtifact(rel),
+        listApprovals: () => [],
+        resolveApproval: async () => null,
+        getCoreMemory: () => mem.readCore(),
+        saveCoreMemory: (c, r) => mem.writeCore(c, r),
+        getInboxMemory: () => mem.readInbox(),
+        listProjects: () => mem.listProjects(),
+        readProject: (n) => mem.readProject(n),
+        writeProject: (n, c) => mem.writeProject(n, c),
+        searchMemory: async (q, l) => mem.search(q, l),
+        listLessons: (s) => mem.listLessons(s),
+        deleteLesson: (id) => mem.deleteLesson(id),
+        forgetTopic: async (t) => mem.forget(t),
+        listMemoryHistory: (l) => mem.listHistory(l),
+        getMemoryDiff: (h) => mem.getDiff(h),
+        revertMemoryCommit: (h) => mem.revertCommit(h),
+        listSkills: () => [],
+        readSkill: () => null,
+        listProactive: () => ({ items: [], topics: pStore.listTopics() }),
+        ingestSignal: async () => ({ accepted: false, delivered: false }),
+        ackProactive: () => {},
+        listEvolutionRuns: () => [],
+        createL1Skill: async () => { throw new Error('unused'); },
+        approveL3Run: async () => { throw new Error('unused'); },
+        rejectL3Run: async () => { throw new Error('unused'); },
+        getUsageSummary: () => store.summary(),
+        runMaintenance: () => store.runMaintenance(),
+        runArchive: () => ({ archivedMessages: 0, archivedTasks: 0, archivePaths: [] }),
+        getSettings: () => settings.get(),
+        updateSettings: async (p) => settings.update(p),
+        detectClis: () => settings.detectAcpClis(),
+        getAuthStatus: () => inspectAuthStatus(settings.get(), secrets, ws),
+        authorizeAndTest: async (input) => {
+          if (input.apiKey?.key?.trim() && input.apiKey?.value?.trim()) {
+            secrets.set(input.apiKey.key.trim(), input.apiKey.value.trim());
+          }
+          const cur = settings.get();
+          const updated = settings.update({
+            chatEngine: input.chatEngine ?? cur.chatEngine,
+            taskEngine: input.taskEngine ?? cur.taskEngine,
+            acp: input.acp ? { ...cur.acp, ...input.acp } : cur.acp,
+            modelProvider: input.modelProvider ? { ...cur.modelProvider, ...input.modelProvider } : cur.modelProvider,
+            network: input.network ? { ...cur.network, ...input.network } : cur.network,
+          });
+          return {
+            settings: updated,
+            authStatus: inspectAuthStatus(updated, secrets, ws),
+            clis: settings.detectAcpClis(),
+            secrets: secrets.listMasked(['GEMINI_API_KEY', updated.modelProvider.apiKeySecretName]),
+            test: await router.testConnection(),
+          };
+        },
+        listAuthProfiles: (preset) => oauthMgr.listProfiles(preset ?? settings.get().acp.preset, settings.get().acp.profileId),
+        startOAuthFlow: (input) => oauthMgr.startFlow(input),
+        getOAuthFlow: (flowId) => oauthMgr.getFlow(flowId),
+        submitOAuthCode: (flowId, code) => oauthMgr.submitCode(flowId, code),
+        cancelOAuthFlow: (flowId) => oauthMgr.cancelFlow(flowId),
+        selectAuthProfile: async (preset, profileId) => {
+          const updated = settings.update({ chatEngine: 'acp', acp: { ...settings.get().acp, preset, profileId, authMethod: preset === 'gemini' ? 'oauth-personal' : '' } });
+          return {
+            settings: updated,
+            authStatus: inspectAuthStatus(updated, secrets, ws, oauthMgr.resolveProfileHome(preset, profileId)),
+            profiles: oauthMgr.listProfiles(preset, profileId),
+          };
+        },
+        deleteAuthProfile: (preset, profileId) => ({
+          deleted: oauthMgr.deleteProfile(preset, profileId),
+          profiles: oauthMgr.listProfiles(preset, settings.get().acp.profileId),
+        }),
+        probeNetwork: async (proxyUrl) => ({
+          ok: false,
+          latencyMs: 1,
+          detail: proxyUrl ? `tested:${proxyUrl}` : 'tested:direct',
+        }),
+        testObservability: async () => ({
+          ok: true,
+          engine: 'langfuse',
+          latencyMs: 2,
+          detail: 'mock langfuse ok',
+        }),
+        listMaskedSecrets: () => secrets.listMasked(['GEMINI_API_KEY']),
+        setSecret: async (k, v) => secrets.set(k, v),
+        removeSecret: async (k) => secrets.remove(k),
+        testEngineConnection: async () => router.testConnection(),
+        listExternalMcps: () => [],
+        saveExternalMcps: () => {},
+        runDoctor: () => doctor.run(),
+        exportBackup: () => backup.exportWorkspaceArchive(),
+        getStatus: () => ({ engine: router.name, activeSessionId: null, busy: false, activeLocks: [] }),
+      },
+      bus,
+      0
+    );
+    await web.start();
+    const base = `http://127.0.0.1:${web.getPort()}`;
+
+    const setRes = await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatEngine: 'model-provider' }),
+    });
+    assert.equal(setRes.status, 200);
+    assert.equal((await setRes.json()).settings.chatEngine, 'model-provider');
+
+    const authRes = await fetch(`${base}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chatEngine: 'model-provider',
+        network: { proxyUrl: 'http://127.0.0.1:7897' },
+        apiKey: { key: 'GEMINI_API_KEY', value: 'AIzaInlineAuth98765' },
+      }),
+    });
+    assert.equal(authRes.status, 200);
+    const authJson = await authRes.json();
+    assert.equal(authJson.authStatus.authorized, true);
+    assert.equal(authJson.settings.network.proxyUrl, 'http://127.0.0.1:7897');
+    assert.doesNotMatch(JSON.stringify(authJson), /AIzaInlineAuth98765/);
+
+    const secPut = await fetch(`${base}/api/secrets`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: 'GEMINI_API_KEY', value: 'AIzaTestSecret123456' }),
+    });
+    const secJson = await secPut.json();
+    assert.equal(secJson.secrets[0].configured, true);
+    assert.doesNotMatch(JSON.stringify(secJson), /AIzaTestSecret123456/);
+
+    const docRes = await (await fetch(`${base}/api/doctor`)).json();
+    assert.equal(docRes.overallOk, true);
+
+    const histRes = await (await fetch(`${base}/api/memory/history`)).json();
+    assert.ok(histRes.history.length >= 1);
+
+    const bakRes = await fetch(`${base}/api/backup/export`);
+    assert.equal(bakRes.status, 200);
+    assert.match(bakRes.headers.get('content-disposition'), /kith-workspace-backup-/);
+
+    const profList = await (await fetch(`${base}/api/auth/profiles?preset=gemini`)).json();
+    assert.ok(Array.isArray(profList.profiles) && profList.profiles[0].id === 'default');
+
+    const netProbe = await (await fetch(`${base}/api/network/probe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proxyUrl: 'http://127.0.0.1:7897' }),
+    })).json();
+    assert.equal(netProbe.detail, 'tested:http://127.0.0.1:7897');
+
+    const lfProbe = await (await fetch(`${base}/api/observability/test`, { method: 'POST' })).json();
+    assert.equal(lfProbe.ok, true);
+    assert.equal(lfProbe.engine, 'langfuse');
+
+    await web.stop();
+    oauthMgr.dispose();
+    store.close();
+  });
+});
+
+test('inspectAuthStatus detects unconfigured state, local Gemini OAuth, and API key auth without leaking secrets', async () => {
+  await withTempWs(async (fakeHome) => {
+    const settings = new SettingsStore(fakeHome);
+    const secrets = new SecretsStore(fakeHome);
+
+    // Clear process env keys in-memory check by using fakeHome without oauth files
+    const st0 = inspectAuthStatus(settings.get(), secrets, fakeHome);
+    assert.equal(st0.localCliAuth.gemini.loggedIn, false);
+
+    // Create fake ~/.gemini/oauth_creds.json & google_accounts.json
+    const gemDir = path.join(fakeHome, '.gemini');
+    fs.mkdirSync(gemDir, { recursive: true });
+    fs.writeFileSync(path.join(gemDir, 'oauth_creds.json'), '{"access_token":"secret-do-not-read"}', 'utf8');
+    fs.writeFileSync(path.join(gemDir, 'google_accounts.json'), '{"active":"partner@example.com"}', 'utf8');
+
+    const stHint = inspectAuthStatus(settings.get(), secrets, fakeHome);
+    assert.equal(stHint.localCliAuth.gemini.loggedIn, true);
+    assert.equal(stHint.localCliAuth.gemini.account, 'partner@example.com');
+    assert.doesNotMatch(JSON.stringify(stHint), /secret-do-not-read/);
+
+    settings.update({ acp: { preset: 'gemini', authMethod: 'oauth-personal' } });
+    const stLegacyOauth = inspectAuthStatus(settings.get(), secrets, fakeHome);
+    assert.equal(stLegacyOauth.authorized, false);
+    assert.match(stLegacyOauth.summary, /停用/);
+
+    // Antigravity CLI (agy) OAuth token + meta.json account succeeds
+    const agyCliDir = path.join(gemDir, 'antigravity-cli');
+    fs.mkdirSync(agyCliDir, { recursive: true });
+    fs.writeFileSync(path.join(agyCliDir, 'antigravity-oauth-token'), '{"access_token":"secret-agy"}', 'utf8');
+    fs.writeFileSync(path.join(fakeHome, 'meta.json'), '{"account":"agy-partner@example.com"}', 'utf8');
+    settings.update({ acp: { preset: 'agy', authMethod: '' } });
+    const stAgy = inspectAuthStatus(settings.get(), secrets, fakeHome, fakeHome);
+    assert.equal(stAgy.authorized, true);
+    assert.equal(stAgy.account, 'agy-partner@example.com');
+    assert.doesNotMatch(JSON.stringify(stAgy), /secret-agy/);
+
+    settings.update({ chatEngine: 'model-provider', modelProvider: { provider: 'openai', model: 'gpt-4o-mini', apiKeySecretName: 'UNIT_TEST_KEY' } });
+    assert.equal(inspectAuthStatus(settings.get(), secrets, fakeHome).authorized, false);
+    secrets.set('UNIT_TEST_KEY', 'sk-test-token-value');
+    assert.equal(inspectAuthStatus(settings.get(), secrets, fakeHome).authorized, true);
+  });
+});
+
+test('extractAuthorizationCode and OAuthManager isolate multi-account profiles safely', async () => {
+  assert.equal(extractAuthorizationCode('  4/0AeanS0_abc123  '), '4/0AeanS0_abc123');
+  assert.equal(
+    extractAuthorizationCode('https://codeassist.google.com/authcode?code=4%2F0XYZ_99&scope=email'),
+    '4/0XYZ_99'
+  );
+  assert.equal(extractAuthorizationCode(''), '');
+
+  await withTempWs(async (ws) => {
+    const settings = new SettingsStore(ws);
+    const mgr = new OAuthManager(ws, settings);
+    const workDir = mgr.resolveProfileHome('gemini', 'work_acct');
+    fs.mkdirSync(path.join(workDir, '.gemini'), { recursive: true });
+    fs.writeFileSync(path.join(workDir, 'meta.json'), '{"label":"工作号"}', 'utf8');
+    fs.writeFileSync(path.join(workDir, '.gemini', 'oauth_creds.json'), '{"token":"hidden"}', 'utf8');
+    fs.writeFileSync(path.join(workDir, '.gemini', 'google_accounts.json'), '{"active":"work@example.com"}', 'utf8');
+
+    // Also create an un-logged-in directory; listProfiles must hide it
+    const incompleteDir = mgr.resolveProfileHome('gemini', 'incomplete_acct');
+    fs.mkdirSync(path.join(incompleteDir, '.gemini'), { recursive: true });
+
+    const list = mgr.listProfiles('gemini', 'work_acct');
+    const work = list.find((p) => p.id === 'work_acct');
+    assert.ok(work);
+    assert.equal(work.label, 'work@example.com');
+    assert.equal(work.account, 'work@example.com');
+    assert.equal(work.loggedIn, true);
+    assert.equal(work.active, true);
+    assert.equal(list.some((p) => p.id === 'incomplete_acct'), false);
+    assert.doesNotMatch(JSON.stringify(list), /hidden/);
+
+    assert.equal(mgr.deleteProfile('gemini', 'default'), false);
+    assert.equal(mgr.deleteProfile('gemini', 'work_acct'), true);
+    assert.equal(mgr.listProfiles('gemini').some((p) => p.id === 'work_acct'), false);
+
+    // Also verify agy profile isolation via antigravity-oauth-token + meta.json account
+    const agyDir = mgr.resolveProfileHome('agy', 'acc_agy_user');
+    fs.mkdirSync(path.join(agyDir, '.gemini', 'antigravity-cli'), { recursive: true });
+    fs.writeFileSync(path.join(agyDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '{"token":"secret"}', 'utf8');
+    fs.writeFileSync(path.join(agyDir, 'meta.json'), '{"label":"agy@example.com","account":"agy@example.com"}', 'utf8');
+    const agyList = mgr.listProfiles('agy', 'acc_agy_user');
+    const agyProf = agyList.find((p) => p.id === 'acc_agy_user');
+    assert.ok(agyProf);
+    assert.equal(agyProf.loggedIn, true);
+    assert.equal(agyProf.account, 'agy@example.com');
+    assert.equal(agyProf.active, true);
+    assert.doesNotMatch(JSON.stringify(agyList), /secret/);
+
+    mgr.dispose();
+  });
+});
+
+test('LangfuseObserver verifies health/auth and exports full trace/span/generation ingestion batch', async () => {
+  await withTempWs(async (ws) => {
+    const received = [];
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        received.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
+        res.setHeader('Content-Type', 'application/json');
+        if (req.url === '/api/public/health') return res.end(JSON.stringify({ status: 'OK', version: '4.56.0' }));
+        if (req.url?.startsWith('/api/public/traces')) {
+          if (req.headers.authorization !== `Basic ${Buffer.from('pk-lf-test:sk-lf-test').toString('base64')}`) {
+            res.statusCode = 401;
+            return res.end('Unauthorized');
+          }
+          return res.end(JSON.stringify({ data: [] }));
+        }
+        if (req.url === '/api/public/ingestion') {
+          res.statusCode = 207;
+          return res.end(JSON.stringify({ successes: [], errors: [] }));
+        }
+        res.statusCode = 404;
+        res.end('{}');
+      });
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+
+    try {
+      const settings = new SettingsStore(ws);
+      const secrets = new SecretsStore(ws);
+      settings.update({
+        observability: {
+          langfuseEnabled: true,
+          langfuseBaseUrl: `http://127.0.0.1:${port}`,
+          langfusePublicKeySecretName: 'LANGFUSE_PUBLIC_KEY',
+          langfuseSecretKeySecretName: 'LANGFUSE_SECRET_KEY',
+        },
+      });
+      const observer = new LangfuseObserver(settings, secrets);
+      const missingRes = await observer.testConnection();
+      assert.equal(missingRes.ok, false);
+      assert.match(missingRes.detail, /v4\.56\.0/);
+
+      secrets.set('LANGFUSE_PUBLIC_KEY', 'pk-lf-test');
+      secrets.set('LANGFUSE_SECRET_KEY', 'sk-lf-test');
+      const okRes = await observer.testConnection();
+      assert.equal(okRes.ok, true);
+      assert.match(observer.getTraceUrl('trace_123'), /\/trace\/trace_123$/);
+
+      const exp = await observer.recordTurnTrace({
+        traceId: 'trace_123',
+        sessionId: 'sess_1',
+        lane: 'chat',
+        engine: 'acp:agy',
+        model: 'gemini-4-neon-low',
+        input: 'hello',
+        output: 'world',
+        thoughts: 'thinking step',
+        startedAt: '2026-12-09T11:00:00.000Z',
+        endedAt: '2026-12-09T11:00:02.000Z',
+        durationMs: 2000,
+        ttftMs: 400,
+        inputTokens: 120,
+        outputTokens: 30,
+        thoughtTokens: 15,
+        toolCalls: [{ id: 'tc_1', title: 'kith_memory_search', status: 'completed', timestamp: '2026-12-09T11:00:01.000Z' }],
+        steps: [{ stage: 'inference', label: '引擎推理完成', status: 'done', startedAt: '2026-12-09T11:00:00.100Z', endedAt: '2026-12-09T11:00:02.000Z', durationMs: 1900 }],
+      });
+      assert.equal(exp.exported, true);
+      const ing = received.find((r) => r.url === '/api/public/ingestion');
+      assert.ok(ing);
+      const parsed = JSON.parse(ing.body);
+      const types = parsed.batch.map((b) => b.type);
+      assert.ok(types.includes('trace-create'));
+      assert.ok(types.includes('generation-create'));
+      assert.ok(types.includes('span-create'));
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+});

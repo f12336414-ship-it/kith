@@ -1,0 +1,939 @@
+import { ICONS } from './icons.js';
+import { escapeHtml } from './markdown.js';
+
+const SECRET_LABELS = {
+  GEMINI_API_KEY: 'Gemini API Key',
+  OPENAI_API_KEY: 'OpenAI API Key',
+  ANTHROPIC_API_KEY: 'Anthropic API Key',
+  GOOGLE_API_KEY: 'Google API Key',
+  FEISHU_WEBHOOK_URL: '飞书机器人 Webhook 地址',
+  TELEGRAM_BOT_TOKEN: 'Telegram Bot Token',
+  LANGFUSE_PUBLIC_KEY: 'Langfuse Public Key',
+  LANGFUSE_SECRET_KEY: 'Langfuse Secret Key',
+};
+
+const ACP_KEY_BY_PRESET = {
+  agy: 'GEMINI_API_KEY',
+  gemini: 'GEMINI_API_KEY',
+  codex: 'OPENAI_API_KEY',
+  claude: 'ANTHROPIC_API_KEY',
+  opencode: 'OPENAI_API_KEY',
+  custom: 'GEMINI_API_KEY',
+};
+
+const ACP_PRESETS = [
+  { id: 'agy', label: 'agy (推荐 · Antigravity Google 账号 OAuth)' },
+  { id: 'claude', label: 'claude (Claude 账号 / API Key)' },
+  { id: 'codex', label: 'codex (OpenAI)' },
+  { id: 'opencode', label: 'opencode' },
+  { id: 'gemini', label: 'gemini (旧版 CLI · 仅 API Key / 企业号)' },
+  { id: 'custom', label: 'custom (自定义 ACP 命令)' },
+];
+
+const MP_DEFAULTS = {
+  google: { model: 'gemini-2.5-flash', key: 'GEMINI_API_KEY' },
+  openai: { model: 'gpt-4o-mini', key: 'OPENAI_API_KEY' },
+  anthropic: { model: 'claude-sonnet-4-5', key: 'ANTHROPIC_API_KEY' },
+  'openai-compatible': { model: 'gpt-4o-mini', key: 'OPENAI_API_KEY' },
+};
+
+function getThemeChoice() {
+  try {
+    const v = localStorage.getItem('color-scheme');
+    return v === 'light' || v === 'dark' ? v : 'system';
+  } catch { return 'system'; }
+}
+
+function applyThemeChoice(choice) {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (choice === 'light' || choice === 'dark') {
+    try { localStorage.setItem('color-scheme', choice); } catch {}
+    if (meta) meta.content = choice;
+  } else {
+    try { localStorage.removeItem('color-scheme'); } catch {}
+    if (meta) meta.content = 'light dark';
+  }
+}
+
+function wirePasswordToggle(input, btn) {
+  if (!input || !btn) return;
+  btn.addEventListener('click', () => {
+    const showing = input.type === 'text';
+    input.type = showing ? 'password' : 'text';
+    btn.setAttribute('aria-pressed', String(!showing));
+    btn.setAttribute('aria-label', showing ? '显示密钥' : '隐藏密钥');
+    btn.innerHTML = showing ? ICONS.eye : ICONS.eyeOff;
+  });
+}
+
+export function initSettingsModal(api, onSettingsApplied, showToast) {
+  const root = document.getElementById('settings-root');
+  if (!root) return { render: async () => {} };
+
+  let activeSection = 'engines';
+  let lastDoctor = null;
+  let lastProbe = null;
+  let activeOAuthFlow = null;
+  let cachedProfiles = [];
+
+  window.addEventListener('storage', (e) => {
+    if (e.key === 'color-scheme') {
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      if (meta) meta.content = e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'light dark';
+    }
+  });
+
+  async function render() {
+    const [{ settings, clis, authStatus, profiles }, { secrets }, { servers }] = await Promise.all([
+      api('/api/settings'),
+      api('/api/secrets'),
+      api('/api/mcps'),
+    ]);
+    cachedProfiles = profiles || [];
+
+    const sysIsDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const themeChoice = getThemeChoice();
+
+    const sections = [
+      { id: 'engines', label: '授权与模型' },
+      { id: 'secrets', label: '密钥管理' },
+      { id: 'mcps', label: '扩展工具' },
+      { id: 'sandbox', label: '沙箱与观测' },
+      { id: 'health', label: '外观与体检' },
+    ];
+
+    root.innerHTML = `
+      <nav class="settings-nav" aria-label="设置分类">
+        ${sections.map((s) => `<button type="button" class="settings-tab ${activeSection === s.id ? 'active' : ''}" data-sec="${s.id}">${s.label}</button>`).join('')}
+      </nav>
+      <div class="settings-pane" id="settings-pane"></div>
+    `;
+
+    root.querySelectorAll('.settings-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeSection = btn.dataset.sec;
+        void render();
+      });
+    });
+
+    const pane = root.querySelector('#settings-pane');
+    if (activeSection === 'engines') renderEnginesPane(pane, settings, clis, secrets, authStatus);
+    if (activeSection === 'secrets') renderSecretsPane(pane, secrets);
+    if (activeSection === 'mcps') renderMcpsPane(pane, servers);
+    if (activeSection === 'sandbox') renderSandboxPane(pane, settings, secrets);
+    if (activeSection === 'health') renderHealthPane(pane, themeChoice, sysIsDark);
+  }
+
+  function renderEnginesPane(pane, settings, clis, secrets, authStatus) {
+    const localAuth = authStatus?.localCliAuth || {};
+    const secretMap = Object.fromEntries(secrets.map((s) => [s.key, s]));
+
+    const cliPills = clis.map((c) => {
+      const cliInfo = localAuth[c.name];
+      let text = `${c.name}: ${c.available ? '已安装' : '未检测到'}`;
+      if (c.available && cliInfo?.loggedIn) {
+        text = cliInfo.account ? `${c.name} · 已登录 ${cliInfo.account}` : `${c.name} · 已登录`;
+      }
+      return `<span class="badge-pill ${c.available ? 'badge-ok' : ''}">${c.available ? ICONS.check : ICONS.alert} ${escapeHtml(text)}</span>`;
+    }).join(' ');
+
+    const authBanner = authStatus
+      ? `<div class="status-banner ${authStatus.authorized ? 'ok' : 'err'}"><span>${authStatus.authorized ? ICONS.check : ICONS.alert}</span><div><strong>当前授权状态：${authStatus.authorized ? '已授权' : '未授权'}</strong><div>${escapeHtml(authStatus.summary)}</div>${authStatus.actionHint ? `<div class="field-hint">${escapeHtml(authStatus.actionHint)}</div>` : ''}</div></div>`
+      : '';
+
+    const probeBanner = lastProbe
+      ? `<div class="status-banner ${lastProbe.ok ? 'ok' : 'err'}"><span>${lastProbe.ok ? ICONS.check : ICONS.alert}</span><div><strong>${escapeHtml(lastProbe.engine)} · ${lastProbe.ok ? '连接正常' : '连接未通过'} (${lastProbe.latencyMs}ms)</strong><div>${escapeHtml(lastProbe.detail)}</div>${lastProbe.actionHint ? `<div class="field-hint">${escapeHtml(lastProbe.actionHint)}</div>` : ''}</div></div>`
+      : '';
+
+    const initialAcpAuthMode =
+      settings.acp.preset === 'agy'
+        ? (settings.acp.authMethod === 'gemini-api-key' ? 'apikey' : 'oauth')
+        : (settings.acp.authMethod === 'oauth-personal' ? 'oauth' : 'apikey');
+
+    pane.innerHTML = `
+      <form id="engine-form" class="stack-form">
+        ${authBanner}
+
+        <fieldset class="group">
+          <legend>主对话驱动方式</legend>
+          <div class="radio-cards">
+            <label class="radio-card"><input type="radio" name="chatEngine" value="acp" ${settings.chatEngine === 'acp' ? 'checked' : ''} /><div><strong>本地 CLI 订阅 (ACP)</strong><div class="field-hint">直接使用本机 Gemini / Codex / Claude 登录额度或 Key</div></div></label>
+            <label class="radio-card"><input type="radio" name="chatEngine" value="model-provider" ${settings.chatEngine === 'model-provider' ? 'checked' : ''} /><div><strong>API / 中转站</strong><div class="field-hint">使用 API Key 直连官方或自定义兼容端点</div></div></label>
+          </div>
+          <div class="field">
+            <label for="set-task-engine">后台重活 (Task Lane) 引擎</label>
+            <select id="set-task-engine" name="taskEngine">
+              <option value="acp" ${settings.taskEngine === 'acp' ? 'selected' : ''}>本地 CLI (ACP) — 适合写代码与长任务</option>
+              <option value="model-provider" ${settings.taskEngine === 'model-provider' ? 'selected' : ''}>API / 中转站 — 适合快速并行调用</option>
+            </select>
+          </div>
+        </fieldset>
+
+        <fieldset class="group" id="acp-section">
+          <legend>本地 ACP CLI 授权设置</legend>
+          <div class="cli-row">${cliPills}</div>
+          <div class="field-row">
+            <div class="field">
+              <label for="set-acp-preset">默认 CLI</label>
+              <select id="set-acp-preset" name="acpPreset">
+                ${ACP_PRESETS.map((p) => `<option value="${p.id}" ${settings.acp.preset === p.id ? 'selected' : ''}>${escapeHtml(p.label)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label for="set-acp-model">首选模型（可选 · 切 Low 档显著提速）</label>
+              <input id="set-acp-model" type="text" list="acp-model-list" value="${escapeHtml(settings.acp.model || '')}" placeholder="默认由 CLI 决定（推荐 gemini-4-neon-low）" autocorrect="off" autocapitalize="none" spellcheck="false" />
+              <datalist id="acp-model-list">
+                <option value="gemini-4-neon-low">
+                <option value="gemini-4-carbon-low">
+                <option value="gemini-4-hydrogen-low">
+                <option value="gemini-4-neon-high">
+                <option value="claude-sonnet-5-5-low">
+                <option value="claude-opus-5-5-medium">
+              </datalist>
+            </div>
+          </div>
+
+          <div id="acp-auth-modes" class="stack-form">
+            <div class="radio-cards">
+              <label class="radio-card"><input type="radio" name="acpAuthMode" value="oauth" ${initialAcpAuthMode === 'oauth' ? 'checked' : ''} /><div><strong>本机账号授权 (OAuth / CLI 登录)</strong><div class="field-hint">免填 Key，复用本机 CLI 登录状态</div></div></label>
+              <label class="radio-card"><input type="radio" name="acpAuthMode" value="apikey" ${initialAcpAuthMode === 'apikey' ? 'checked' : ''} /><div><strong>API Key 授权</strong><div class="field-hint">直接粘贴密钥并安全写入本地 secrets.env</div></div></label>
+            </div>
+
+            <div id="acp-oauth-box" class="auth-mode-box"></div>
+
+            <div id="acp-apikey-box" class="auth-mode-box">
+              <div class="card-head">
+                <strong id="acp-key-title">API Key 授权</strong>
+                <span id="acp-key-badge" class="badge-pill"></span>
+              </div>
+              <div class="field">
+                <label for="inline-acp-key">粘贴 API Key（留空则保留已保存密钥）</label>
+                <div class="pw-wrap">
+                  <input id="inline-acp-key" type="password" autocomplete="new-password" placeholder="粘贴对应 API Key..." />
+                  <button type="button" id="btn-toggle-acp-pw" class="icon-btn" aria-pressed="false" aria-label="显示密钥">${ICONS.eye}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="acp-custom-box" class="field hidden">
+            <label for="set-acp-cmd">自定义启动命令（仅选 custom 时填写）</label>
+            <input id="set-acp-cmd" type="text" value="${escapeHtml(settings.acp.customCommand || '')}" placeholder="例如: my-agent" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          </div>
+        </fieldset>
+
+        <fieldset class="group" id="api-section">
+          <legend>API / 中转站授权设置</legend>
+          <div class="field-row">
+            <div class="field">
+              <label for="set-mp-provider">服务商</label>
+              <select id="set-mp-provider">
+                <option value="google" ${settings.modelProvider.provider === 'google' ? 'selected' : ''}>Google Gemini</option>
+                <option value="openai" ${settings.modelProvider.provider === 'openai' ? 'selected' : ''}>OpenAI</option>
+                <option value="anthropic" ${settings.modelProvider.provider === 'anthropic' ? 'selected' : ''}>Anthropic Claude</option>
+                <option value="openai-compatible" ${settings.modelProvider.provider === 'openai-compatible' ? 'selected' : ''}>OpenAI 兼容中转站 / Ollama</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="set-mp-model">模型名称 (Model ID)</label>
+              <input id="set-mp-model" type="text" value="${escapeHtml(settings.modelProvider.model)}" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="set-mp-base">接口地址 (Base URL，可选)</label>
+              <input id="set-mp-base" type="url" value="${escapeHtml(settings.modelProvider.baseUrl || '')}" placeholder="默认官方地址" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label for="set-mp-keyname">使用的密钥名称</label>
+              <input id="set-mp-keyname" type="text" value="${escapeHtml(settings.modelProvider.apiKeySecretName)}" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            </div>
+          </div>
+          <div class="auth-mode-box">
+            <div class="card-head">
+              <strong>API Key 授权</strong>
+              <span id="mp-key-badge" class="badge-pill"></span>
+            </div>
+            <div class="field">
+              <label for="inline-mp-key">粘贴 API Key（留空则保留已保存密钥）</label>
+              <div class="pw-wrap">
+                <input id="inline-mp-key" type="password" autocomplete="new-password" placeholder="sk-... / AIza..." />
+                <button type="button" id="btn-toggle-mp-pw" class="icon-btn" aria-pressed="false" aria-label="显示密钥">${ICONS.eye}</button>
+              </div>
+            </div>
+          </div>
+        </fieldset>
+
+        <details class="group-details" ${settings.network?.proxyUrl ? 'open' : ''}>
+          <summary>可选：网络代理（WSL2 / 受限网络访问官方 OAuth/API 时展开）</summary>
+          <div class="field">
+            <label for="set-proxy-url">HTTP / HTTPS 代理地址</label>
+            <input id="set-proxy-url" type="url" value="${escapeHtml(settings.network?.proxyUrl || '')}" placeholder="例如 http://172.25.192.1:7897（使用国内可直连中转站可留空）" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            <span class="field-hint">如使用宿主机 Windows 代理，请先在代理软件内开启「允许局域网连接 (Allow LAN)」。</span>
+          </div>
+          <div class="row-actions">
+            <button type="button" id="btn-probe-net" class="btn btn-sm">测试网络/代理连通性</button>
+          </div>
+          <div id="net-probe-result"></div>
+        </details>
+
+        ${probeBanner}
+        <div class="row-actions">
+          <button type="submit" id="btn-authorize-submit" class="btn btn-primary">保存并验证授权</button>
+          <button type="button" id="btn-save-only" class="btn">仅保存设置</button>
+          <button type="button" id="btn-test-task" class="btn">测试后台连接</button>
+        </div>
+      </form>
+    `;
+
+    wirePasswordToggle(pane.querySelector('#inline-acp-key'), pane.querySelector('#btn-toggle-acp-pw'));
+    wirePasswordToggle(pane.querySelector('#inline-mp-key'), pane.querySelector('#btn-toggle-mp-pw'));
+
+    const presetEl = pane.querySelector('#set-acp-preset');
+    const mpProviderEl = pane.querySelector('#set-mp-provider');
+    const mpModelEl = pane.querySelector('#set-mp-model');
+    const mpKeyNameEl = pane.querySelector('#set-mp-keyname');
+
+    function syncFormVisibility() {
+      const chatEngine = pane.querySelector('input[name="chatEngine"]:checked')?.value || 'acp';
+      pane.querySelector('#acp-section').classList.toggle('hidden', chatEngine !== 'acp');
+      pane.querySelector('#api-section').classList.toggle('hidden', chatEngine !== 'model-provider');
+
+      const preset = presetEl.value;
+      const isCustom = preset === 'custom';
+      pane.querySelector('#acp-auth-modes').classList.toggle('hidden', isCustom);
+      pane.querySelector('#acp-custom-box').classList.toggle('hidden', !isCustom);
+
+      const authMode = pane.querySelector('input[name="acpAuthMode"]:checked')?.value || 'apikey';
+      pane.querySelector('#acp-oauth-box').classList.toggle('hidden', authMode !== 'oauth');
+      pane.querySelector('#acp-apikey-box').classList.toggle('hidden', authMode !== 'apikey');
+
+      const cliAuth = localAuth[preset];
+      const oauthBox = pane.querySelector('#acp-oauth-box');
+      renderOAuthBox(oauthBox, preset, cliAuth);
+
+      const acpKeyName = ACP_KEY_BY_PRESET[preset] || 'GEMINI_API_KEY';
+      const acpSec = secretMap[acpKeyName];
+      pane.querySelector('#acp-key-title').textContent = `${acpKeyName} 授权`;
+      const acpBadge = pane.querySelector('#acp-key-badge');
+      acpBadge.className = `badge-pill ${acpSec?.configured ? 'badge-ok' : ''}`;
+      acpBadge.textContent = acpSec?.configured ? `已保存 ${acpSec.masked}` : '未配置';
+
+      const mpKeyName = mpKeyNameEl.value.trim() || 'GEMINI_API_KEY';
+      const mpSec = secretMap[mpKeyName];
+      const mpBadge = pane.querySelector('#mp-key-badge');
+      mpBadge.className = `badge-pill ${mpSec?.configured ? 'badge-ok' : ''}`;
+      mpBadge.textContent = mpSec?.configured ? `已保存 ${mpSec.masked}` : '未配置';
+    }
+
+    function renderOAuthBox(oauthBox, preset, cliAuth) {
+      const supportsWebOAuth = preset === 'agy' || preset === 'claude' || preset === 'gemini';
+      const legacyWarn = preset === 'gemini'
+        ? `<div class="status-banner err"><span>${ICONS.alert}</span><div>Google 已永久停用旧版 gemini CLI 的个人账号 OAuth，请改选上方 <strong>agy (推荐)</strong> 进行 Google 账号登录，或使用右侧 API Key。</div></div>`
+        : '';
+      const profHtml = cachedProfiles.length
+        ? cachedProfiles.map((p) => `
+          <div class="profile-row ${p.active ? 'active' : ''}">
+            <div class="profile-meta">
+              <strong>${escapeHtml(p.label)}</strong>
+              <span class="badge-pill ${p.loggedIn ? 'badge-ok' : ''}">${p.loggedIn ? (p.account ? `已授权 ${escapeHtml(p.account)}` : '已授权') : '未登录'}</span>
+              ${p.active ? '<span class="badge-pill badge-ok">当前使用</span>' : ''}
+            </div>
+            <div class="row-actions">
+              ${!p.active && p.loggedIn ? `<button type="button" class="btn btn-sm btn-primary" data-use-prof="${escapeHtml(p.id)}">切换使用</button>` : ''}
+              ${supportsWebOAuth && !p.isSystem ? `<button type="button" class="btn btn-sm" data-reauth-prof="${escapeHtml(p.id)}" data-reauth-label="${escapeHtml(p.label)}">重新授权</button>` : ''}
+              ${!p.isSystem ? `<button type="button" class="btn btn-sm btn-danger" data-del-prof="${escapeHtml(p.id)}">删除</button>` : ''}
+            </div>
+          </div>
+        `).join('')
+        : '';
+
+      const flowForPreset = activeOAuthFlow && activeOAuthFlow.preset === preset ? activeOAuthFlow : null;
+      let flowHtml = '';
+      if (flowForPreset?.status === 'waiting_code' || flowForPreset?.status === 'exchanging') {
+        flowHtml = `
+          <div class="oauth-flow-box">
+            <div class="card-head"><strong>浏览器选择账号并完成授权</strong><span class="badge-pill">${escapeHtml(flowForPreset.label)}</span></div>
+            <div class="row-actions" style="flex-wrap:wrap">
+              <a href="${escapeHtml(flowForPreset.authUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary">1. 打开授权链接选择账号</a>
+              <button type="button" id="btn-copy-oauth-url" class="btn">复制授权链接</button>
+              <button type="button" id="btn-cancel-oauth" class="btn">取消</button>
+            </div>
+            <div class="oauth-url-preview" title="${escapeHtml(flowForPreset.authUrl)}">${escapeHtml(flowForPreset.authUrl)}</div>
+            <div class="field">
+              <label for="oauth-code-input">2. 登录完成后，粘贴页面返回的授权码（或完整回调链接）</label>
+              <input id="oauth-code-input" type="text" placeholder="粘贴授权码..." autocorrect="off" autocapitalize="none" spellcheck="false" />
+              <div class="row-actions">
+                <button type="button" id="btn-submit-oauth-code" class="btn btn-primary">${flowForPreset.status === 'exchanging' ? '换取 Token 中...' : '换取 Token 并启用'}</button>
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (flowForPreset?.detail) {
+        flowHtml = `<div class="status-banner ${flowForPreset.status === 'succeeded' ? 'ok' : 'err'}"><span>${flowForPreset.status === 'succeeded' ? ICONS.check : ICONS.alert}</span><div>${escapeHtml(flowForPreset.detail)}</div></div>`;
+      }
+
+      const addAccountHtml = supportsWebOAuth
+        ? `
+          <div class="row-actions" style="justify-content: space-between; align-items: center;">
+            <span class="field-hint">无需预设账号名，授权成功后会根据返回的 Token 自动识别并保存独立账号。</span>
+            <button type="button" id="btn-start-oauth" class="btn btn-primary">获取授权链接</button>
+          </div>
+          ${flowHtml}
+        `
+        : `<div class="field-hint">当前 CLI 请先在终端运行 <code class="inline-code-cmd">${escapeHtml(cliAuth?.loginCmd || preset)}</code> 登录，或改选 API Key 授权。</div>`;
+
+      oauthBox.innerHTML = `${legacyWarn}<div class="profile-list">${profHtml}</div>${addAccountHtml}`;
+
+      oauthBox.querySelectorAll('[data-use-prof]').forEach((b) => b.addEventListener('click', async () => {
+        await api('/api/auth/profiles/select', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ preset, profileId: b.dataset.useProf }),
+        });
+        showToast('已切换当前授权账号');
+        await onSettingsApplied();
+        await render();
+      }));
+
+      oauthBox.querySelectorAll('[data-del-prof]').forEach((b) => b.addEventListener('click', async () => {
+        const res = await api(`/api/auth/profiles/${encodeURIComponent(preset)}/${encodeURIComponent(b.dataset.delProf)}`, { method: 'DELETE' });
+        cachedProfiles = res.profiles || [];
+        showToast('已删除该账号配置');
+        await onSettingsApplied();
+        await render();
+      }));
+
+      oauthBox.querySelectorAll('[data-reauth-prof]').forEach((b) => b.addEventListener('click', async (ev) => {
+        ev.currentTarget.disabled = true;
+        try {
+          const proxyUrl = pane.querySelector('#set-proxy-url')?.value.trim() || '';
+          const res = await api('/api/auth/oauth/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ preset, profileId: b.dataset.reauthProf, label: b.dataset.reauthLabel, proxyUrl }),
+          });
+          activeOAuthFlow = res.flow;
+          renderOAuthBox(oauthBox, preset, cliAuth);
+        } finally {
+          ev.currentTarget.disabled = false;
+        }
+      }));
+
+      oauthBox.querySelector('#btn-start-oauth')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        const proxyUrl = pane.querySelector('#set-proxy-url')?.value.trim() || '';
+        btn.disabled = true;
+        btn.textContent = '生成授权链接...';
+        try {
+          const res = await api('/api/auth/oauth/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ preset, proxyUrl }),
+          });
+          activeOAuthFlow = res.flow;
+          renderOAuthBox(oauthBox, preset, cliAuth);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      oauthBox.querySelector('#btn-copy-oauth-url')?.addEventListener('click', () => {
+        navigator.clipboard?.writeText(flowForPreset?.authUrl || '');
+        showToast('授权链接已复制');
+      });
+
+      oauthBox.querySelector('#btn-cancel-oauth')?.addEventListener('click', async () => {
+        if (flowForPreset?.flowId) await api(`/api/auth/oauth/${encodeURIComponent(flowForPreset.flowId)}/cancel`, { method: 'POST' });
+        activeOAuthFlow = null;
+        renderOAuthBox(oauthBox, preset, cliAuth);
+      });
+
+      const codeInput = oauthBox.querySelector('#oauth-code-input');
+      const submitBtn = oauthBox.querySelector('#btn-submit-oauth-code');
+      codeInput?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); submitBtn?.click(); }
+      });
+      submitBtn?.addEventListener('click', async () => {
+        const code = codeInput?.value.trim() || '';
+        if (!code) return showToast('请先粘贴授权码');
+        submitBtn.disabled = true;
+        submitBtn.textContent = '换取 Token 中...';
+        try {
+          const res = await api(`/api/auth/oauth/${encodeURIComponent(flowForPreset.flowId)}/code`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code }),
+          });
+          activeOAuthFlow = res.flow;
+          if (res.flow?.status === 'succeeded') {
+            showToast(res.flow.detail || '授权成功');
+            await onSettingsApplied();
+            await render();
+          } else {
+            renderOAuthBox(oauthBox, preset, cliAuth);
+          }
+        } catch (err) {
+          showToast(err.message);
+          submitBtn.disabled = false;
+          submitBtn.textContent = '换取 Token 并启用';
+        }
+      });
+    }
+
+    mpProviderEl.addEventListener('change', () => {
+      const next = MP_DEFAULTS[mpProviderEl.value];
+      if (!next) return;
+      const defaultModels = new Set(Object.values(MP_DEFAULTS).map((d) => d.model));
+      const defaultKeys = new Set(Object.values(MP_DEFAULTS).map((d) => d.key));
+      if (!mpModelEl.value.trim() || defaultModels.has(mpModelEl.value.trim())) mpModelEl.value = next.model;
+      if (!mpKeyNameEl.value.trim() || defaultKeys.has(mpKeyNameEl.value.trim())) mpKeyNameEl.value = next.key;
+      syncFormVisibility();
+    });
+
+    mpKeyNameEl.addEventListener('input', syncFormVisibility);
+    presetEl.addEventListener('change', async () => {
+      const res = await api(`/api/auth/profiles?preset=${encodeURIComponent(presetEl.value)}`);
+      cachedProfiles = res.profiles || [];
+      syncFormVisibility();
+    });
+    pane.querySelectorAll('input[name="chatEngine"], input[name="acpAuthMode"]').forEach((r) => {
+      r.addEventListener('change', syncFormVisibility);
+    });
+    syncFormVisibility();
+
+    function collectPayload(overrideProfileId) {
+      const chatEngine = pane.querySelector('input[name="chatEngine"]:checked').value;
+      const preset = presetEl.value;
+      const acpAuthMode = pane.querySelector('input[name="acpAuthMode"]:checked')?.value || 'apikey';
+      const authMethod =
+        preset === 'agy'
+          ? (acpAuthMode === 'apikey' ? 'gemini-api-key' : '')
+          : (preset === 'gemini' && acpAuthMode === 'oauth' ? 'oauth-personal' : '');
+      const activeProf = overrideProfileId || cachedProfiles.find((p) => p.active)?.id;
+      const acpKeyVal = pane.querySelector('#inline-acp-key').value.trim();
+      const mpKeyName = mpKeyNameEl.value.trim() || 'GEMINI_API_KEY';
+      const mpKeyVal = pane.querySelector('#inline-mp-key').value.trim();
+
+      let apiKey;
+      if (chatEngine === 'acp' && acpAuthMode === 'apikey' && acpKeyVal) {
+        apiKey = { key: ACP_KEY_BY_PRESET[preset] || 'GEMINI_API_KEY', value: acpKeyVal };
+      } else if (chatEngine === 'model-provider' && mpKeyVal) {
+        apiKey = { key: mpKeyName, value: mpKeyVal };
+      }
+
+      return {
+        chatEngine,
+        taskEngine: pane.querySelector('#set-task-engine').value,
+        acp: {
+          preset,
+          model: pane.querySelector('#set-acp-model')?.value.trim() || undefined,
+          authMethod,
+          profileId: activeProf || settings.acp.profileId || 'default',
+          customCommand: pane.querySelector('#set-acp-cmd').value.trim() || undefined,
+        },
+        modelProvider: {
+          provider: mpProviderEl.value,
+          model: mpModelEl.value.trim(),
+          baseUrl: pane.querySelector('#set-mp-base').value.trim(),
+          apiKeySecretName: mpKeyName,
+        },
+        network: {
+          proxyUrl: pane.querySelector('#set-proxy-url').value.trim(),
+        },
+        apiKey,
+      };
+    }
+
+    pane.querySelector('#btn-probe-net')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      const box = pane.querySelector('#net-probe-result');
+      const proxyUrl = pane.querySelector('#set-proxy-url')?.value.trim() || '';
+      btn.disabled = true;
+      btn.textContent = '探测中...';
+      try {
+        const r = await api('/api/network/probe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ proxyUrl }),
+        });
+        box.innerHTML = `<div class="status-banner ${r.ok ? 'ok' : 'err'}"><span>${r.ok ? ICONS.check : ICONS.alert}</span><div><strong>${r.ok ? '网络连通正常' : '网络未连通'} (${r.latencyMs}ms)</strong><div>${escapeHtml(r.detail)}</div>${r.actionHint ? `<div class="field-hint">${escapeHtml(r.actionHint)}</div>` : ''}</div></div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '测试网络/代理连通性';
+      }
+    });
+
+    pane.querySelector('#engine-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const submitBtn = pane.querySelector('#btn-authorize-submit');
+      submitBtn.disabled = true;
+      submitBtn.textContent = '验证授权中...';
+      try {
+        let resolvedProfileId;
+        const pendingCode = pane.querySelector('#oauth-code-input')?.value.trim();
+        if (activeOAuthFlow?.status === 'waiting_code' && pendingCode) {
+          const codeRes = await api(`/api/auth/oauth/${encodeURIComponent(activeOAuthFlow.flowId)}/code`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: pendingCode }),
+          });
+          activeOAuthFlow = codeRes.flow;
+          if (codeRes.flow?.status !== 'succeeded') {
+            showToast(codeRes.flow?.detail || '授权码换取 Token 失败');
+            await render();
+            return;
+          }
+          resolvedProfileId = codeRes.flow.profileId;
+        }
+        const res = await api('/api/auth/authorize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(collectPayload(resolvedProfileId)),
+        });
+        lastProbe = res.test;
+        showToast(res.test?.ok ? '授权验证通过，已连接成功' : '设置已保存，但连接验证未通过');
+        await onSettingsApplied();
+        await render();
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+
+    pane.querySelector('#btn-save-only').addEventListener('click', async () => {
+      const payload = collectPayload();
+      if (payload.apiKey) {
+        await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload.apiKey) });
+      }
+      await api('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chatEngine: payload.chatEngine,
+          taskEngine: payload.taskEngine,
+          acp: payload.acp,
+          modelProvider: payload.modelProvider,
+          network: payload.network,
+        }),
+      });
+      showToast('设置已保存并热生效');
+      await onSettingsApplied();
+      await render();
+    });
+
+    pane.querySelector('#btn-test-task').addEventListener('click', async (ev) => {
+      ev.currentTarget.disabled = true;
+      ev.currentTarget.textContent = '测试中...';
+      try {
+        lastProbe = await api('/api/engine/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target: 'task' }),
+        });
+        await render();
+      } finally {
+        ev.currentTarget.disabled = false;
+      }
+    });
+  }
+
+  function renderSecretsPane(pane, secrets) {
+    const rows = secrets.map((s) => `
+      <div class="card">
+        <div class="card-head">
+          <div><strong>${escapeHtml(SECRET_LABELS[s.key] || s.key)}</strong> <span class="field-hint">(${escapeHtml(s.key)})</span></div>
+          <div>
+            <span class="badge-pill ${s.configured ? 'badge-ok' : ''}">${s.configured ? `已保存 ${escapeHtml(s.masked)}` : '未设置'}</span>
+            ${s.configured ? `<button type="button" class="btn btn-sm btn-danger" data-del-sec="${escapeHtml(s.key)}">清除</button>` : ''}
+          </div>
+        </div>
+      </div>
+    `).join('');
+
+    pane.innerHTML = `
+      <p class="muted">密钥安全保存在本地隔离文件 <code>secrets.env</code> 中，不进入 Git 与记忆库，界面永不回显明文。</p>
+      ${rows}
+      <form id="secret-form" class="card">
+        <div class="card-head"><strong>添加或更新密钥</strong></div>
+        <div class="field">
+          <label for="sec-key">密钥名称</label>
+          <input id="sec-key" name="key" type="text" list="sec-key-list" placeholder="如 GEMINI_API_KEY" required autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <datalist id="sec-key-list">${Object.keys(SECRET_LABELS).map((k) => `<option value="${k}">`).join('')}</datalist>
+        </div>
+        <div class="field">
+          <label for="sec-val">密钥值</label>
+          <div class="pw-wrap">
+            <input id="sec-val" name="value" type="password" autocomplete="new-password" placeholder="粘贴 API Key..." required />
+            <button type="button" id="btn-toggle-pw" class="icon-btn" aria-pressed="false" aria-label="显示密钥">${ICONS.eye}</button>
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary">保存密钥</button>
+      </form>
+    `;
+
+    const pwInput = pane.querySelector('#sec-val');
+    wirePasswordToggle(pwInput, pane.querySelector('#btn-toggle-pw'));
+
+    pane.querySelector('#secret-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await api('/api/secrets', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: pane.querySelector('#sec-key').value.trim(), value: pwInput.value.trim() }),
+      });
+      showToast('密钥已安全保存并重置连接');
+      await onSettingsApplied();
+      await render();
+    });
+
+    pane.querySelectorAll('[data-del-sec]').forEach((b) => b.addEventListener('click', async () => {
+      await api(`/api/secrets/${encodeURIComponent(b.dataset.delSec)}`, { method: 'DELETE' });
+      showToast('密钥已清除');
+      await render();
+    }));
+  }
+
+  function renderMcpsPane(pane, servers) {
+    const listHtml = servers.length
+      ? servers.map((m, i) => `
+        <div class="card"><div class="card-head">
+          <div><strong>${escapeHtml(m.name)}</strong><div class="field-hint">${escapeHtml(m.url)}</div></div>
+          <div class="row-actions">
+            <button type="button" class="btn btn-sm" data-toggle-mcp="${i}">${m.enabled ? '已启用' : '已停用'}</button>
+            <button type="button" class="btn btn-sm btn-danger" data-del-mcp="${i}" aria-label="删除">${ICONS.trash}</button>
+          </div>
+        </div></div>
+      `).join('')
+      : '<div class="card"><p class="muted">暂未连接外部工具。接入 Playwright、GitHub 等 MCP 后，后台任务会自动调用。</p></div>';
+
+    pane.innerHTML = `
+      <p class="muted">外部工具仅按需挂载到后台 Task Lane，不会塞满主对话上下文。</p>
+      ${listHtml}
+      <form id="mcp-form" class="card">
+        <div class="card-head"><strong>添加外部 HTTP MCP</strong></div>
+        <div class="field-row">
+          <div class="field"><label for="mcp-name">名称</label><input id="mcp-name" required placeholder="如 playwright" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+          <div class="field"><label for="mcp-url">服务地址</label><input id="mcp-url" type="url" required placeholder="http://127.0.0.1:8931/mcp" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+        </div>
+        <button type="submit" class="btn btn-primary">添加工具</button>
+      </form>
+    `;
+
+    pane.querySelector('#mcp-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const next = [...servers, {
+        name: pane.querySelector('#mcp-name').value.trim(),
+        transport: 'http',
+        url: pane.querySelector('#mcp-url').value.trim(),
+        allowedLanes: ['task'],
+        tags: [],
+        riskLevel: 'medium',
+        enabled: true,
+      }];
+      await api('/api/mcps', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ servers: next }) });
+      showToast('已添加外部 MCP');
+      await render();
+    });
+
+    pane.querySelectorAll('[data-toggle-mcp]').forEach((b) => b.addEventListener('click', async () => {
+      const idx = Number(b.dataset.toggleMcp);
+      servers[idx].enabled = !servers[idx].enabled;
+      await api('/api/mcps', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ servers }) });
+      await render();
+    }));
+
+    pane.querySelectorAll('[data-del-mcp]').forEach((b) => b.addEventListener('click', async () => {
+      servers.splice(Number(b.dataset.delMcp), 1);
+      await api('/api/mcps', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ servers }) });
+      await render();
+    }));
+  }
+
+  function renderSandboxPane(pane, settings, secrets) {
+    const obs = settings.observability || {
+      langfuseEnabled: false,
+      langfuseBaseUrl: 'http://127.0.0.1:3001',
+      langfusePublicKeySecretName: 'LANGFUSE_PUBLIC_KEY',
+      langfuseSecretKeySecretName: 'LANGFUSE_SECRET_KEY',
+    };
+    const secMap = Object.fromEntries((secrets || []).map((s) => [s.key, s]));
+    const pubSec = secMap[obs.langfusePublicKeySecretName];
+    const secSec = secMap[obs.langfuseSecretKeySecretName];
+    const lfUrl = escapeHtml(obs.langfuseBaseUrl || 'http://127.0.0.1:3001');
+
+    pane.innerHTML = `
+      <form id="sbx-im-form" class="stack-form">
+        <fieldset class="group">
+          <legend>本地 Langfuse 全链路观测</legend>
+          <div class="card-head">
+            <label><input id="set-lf-enabled" type="checkbox" ${obs.langfuseEnabled ? 'checked' : ''} /> 启用本地 Langfuse Trace / Span / Generation 上报</label>
+            <a href="${lfUrl}" target="_blank" rel="noopener noreferrer" class="trace-link">打开 Langfuse ↗</a>
+          </div>
+          <div class="field">
+            <label for="set-lf-url">Langfuse 地址</label>
+            <input id="set-lf-url" type="url" value="${lfUrl}" placeholder="http://127.0.0.1:3001" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="set-lf-pub">Public Key <span class="badge-pill ${pubSec?.configured ? 'badge-ok' : ''}">${pubSec?.configured ? `已保存 ${escapeHtml(pubSec.masked)}` : '未配置'}</span></label>
+              <div class="pw-wrap">
+                <input id="set-lf-pub" type="password" autocomplete="new-password" placeholder="pk-lf-...（留空保留已存）" />
+                <button type="button" id="btn-toggle-lf-pub" class="icon-btn" aria-pressed="false" aria-label="显示密钥">${ICONS.eye}</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="set-lf-sec">Secret Key <span class="badge-pill ${secSec?.configured ? 'badge-ok' : ''}">${secSec?.configured ? `已保存 ${escapeHtml(secSec.masked)}` : '未配置'}</span></label>
+              <div class="pw-wrap">
+                <input id="set-lf-sec" type="password" autocomplete="new-password" placeholder="sk-lf-...（留空保留已存）" />
+                <button type="button" id="btn-toggle-lf-sec" class="icon-btn" aria-pressed="false" aria-label="显示密钥">${ICONS.eye}</button>
+              </div>
+            </div>
+          </div>
+          <div class="row-actions">
+            <button type="button" id="btn-test-lf" class="btn btn-sm">保存并测试 Langfuse 连接</button>
+          </div>
+          <div id="lf-probe-result"></div>
+        </fieldset>
+
+        <fieldset class="group">
+          <legend>Docker 容器隔离沙箱</legend>
+          <div class="field">
+            <label for="set-sbx-img">沙箱基础镜像</label>
+            <input id="set-sbx-img" type="text" value="${escapeHtml(settings.sandbox.image)}" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            <span class="field-hint">不可信脚本与测试会在只读、断网的容器内运行，不接触宿主机。</span>
+          </div>
+        </fieldset>
+        <fieldset class="group">
+          <legend>手机端与 IM 推送 (飞书 / Telegram)</legend>
+          <label><input id="set-im-feishu" type="checkbox" ${settings.im.feishuEnabled ? 'checked' : ''} /> 启用飞书 Webhook 主动通知与审批提醒</label>
+          <label><input id="set-im-tg" type="checkbox" ${settings.im.telegramEnabled ? 'checked' : ''} /> 启用 Telegram Bot 主动通知与审批提醒</label>
+          <div class="field">
+            <label for="set-im-tg-chat">Telegram Chat ID</label>
+            <input id="set-im-tg-chat" type="text" value="${escapeHtml(settings.im.telegramChatId || '')}" placeholder="在 @userinfobot 获取的数字 ID" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          </div>
+        </fieldset>
+        <button type="submit" class="btn btn-primary">保存沙箱与观测设置</button>
+      </form>
+    `;
+
+    wirePasswordToggle(pane.querySelector('#set-lf-pub'), pane.querySelector('#btn-toggle-lf-pub'));
+    wirePasswordToggle(pane.querySelector('#set-lf-sec'), pane.querySelector('#btn-toggle-lf-sec'));
+
+    async function saveObsAndSandbox() {
+      const pubVal = pane.querySelector('#set-lf-pub').value.trim();
+      const secVal = pane.querySelector('#set-lf-sec').value.trim();
+      if (pubVal) await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: obs.langfusePublicKeySecretName, value: pubVal }) });
+      if (secVal) await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: obs.langfuseSecretKeySecretName, value: secVal }) });
+      await api('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          observability: {
+            ...obs,
+            langfuseEnabled: pane.querySelector('#set-lf-enabled').checked,
+            langfuseBaseUrl: pane.querySelector('#set-lf-url').value.trim() || 'http://127.0.0.1:3001',
+          },
+          sandbox: { ...settings.sandbox, image: pane.querySelector('#set-sbx-img').value.trim() || 'local/debian:13' },
+          im: {
+            ...settings.im,
+            feishuEnabled: pane.querySelector('#set-im-feishu').checked,
+            telegramEnabled: pane.querySelector('#set-im-tg').checked,
+            telegramChatId: pane.querySelector('#set-im-tg-chat').value.trim(),
+          },
+        }),
+      });
+    }
+
+    pane.querySelector('#btn-test-lf').addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      const box = pane.querySelector('#lf-probe-result');
+      btn.disabled = true;
+      btn.textContent = '测试中...';
+      try {
+        await saveObsAndSandbox();
+        const r = await api('/api/observability/test', { method: 'POST' });
+        box.innerHTML = `<div class="status-banner ${r.ok ? 'ok' : 'err'}"><span>${r.ok ? ICONS.check : ICONS.alert}</span><div><strong>${r.ok ? 'Langfuse 已连通' : 'Langfuse 未通过'} (${r.latencyMs}ms)</strong><div>${escapeHtml(r.detail)}</div>${r.actionHint ? `<div class="field-hint">${escapeHtml(r.actionHint)}</div>` : ''}</div></div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '保存并测试 Langfuse 连接';
+      }
+    });
+
+    pane.querySelector('#sbx-im-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await saveObsAndSandbox();
+      showToast('沙箱、推送与 Langfuse 设置已保存');
+      await render();
+    });
+  }
+
+  function renderHealthPane(pane, themeChoice, sysIsDark) {
+    const docHtml = lastDoctor
+      ? lastDoctor.checks.map((c) => `
+          <div class="status-banner ${c.ok ? 'ok' : 'err'}">
+            <span>${c.ok ? ICONS.check : ICONS.alert}</span>
+            <div><strong>${escapeHtml(c.label)}</strong><div>${escapeHtml(c.detail)}</div>${c.actionHint ? `<div class="field-hint">${escapeHtml(c.actionHint)}</div>` : ''}</div>
+          </div>
+        `).join('') + `<div class="field-hint">数据库体积: ${(lastDoctor.dbStats.dbSizeBytes / 1024).toFixed(1)} KB · 对话 ${lastDoctor.dbStats.messageCount} 条 · 任务 ${lastDoctor.dbStats.taskCount} 个 · 经验 ${lastDoctor.dbStats.lessonCount} 条</div>`
+      : '<p class="muted">点击“运行全面体检”查看引擎、Docker 沙箱、锁和数据库健康状态。</p>';
+
+    pane.innerHTML = `
+      <fieldset class="group">
+        <legend>界面外观主题</legend>
+        <div class="radio-cards" style="grid-template-columns: repeat(3, minmax(0, 1fr))">
+          <label class="radio-card"><input type="radio" name="theme" value="system" ${themeChoice === 'system' ? 'checked' : ''} /><span>跟随系统 (${sysIsDark ? '当前深色' : '当前浅色'})</span></label>
+          <label class="radio-card"><input type="radio" name="theme" value="light" ${themeChoice === 'light' ? 'checked' : ''} /><span>浅色纸张</span></label>
+          <label class="radio-card"><input type="radio" name="theme" value="dark" ${themeChoice === 'dark' ? 'checked' : ''} /><span>深色护眼</span></label>
+        </div>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>系统体检 (Doctor)</legend>
+        <div class="stack-list">${docHtml}</div>
+        <div class="row-actions">
+          <button type="button" id="btn-run-doctor" class="btn btn-primary">运行全面体检</button>
+        </div>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>数据维护与安全备份</legend>
+        <p class="muted small">备份包包含你的所有记忆、经验、技能和设置，自动排除明文密钥与临时缓存。</p>
+        <div class="row-actions">
+          <a class="btn" href="/api/backup/export" download>${ICONS.download} 导出工作区备份 (.tar.gz)</a>
+          <button type="button" id="btn-maint" class="btn">整理数据库碎片</button>
+          <button type="button" id="btn-archive" class="btn">归档 90 天前记录</button>
+        </div>
+      </fieldset>
+    `;
+
+    pane.querySelectorAll('input[name="theme"]').forEach((r) => {
+      r.addEventListener('change', () => {
+        applyThemeChoice(r.value);
+        showToast('外观主题已更新');
+      });
+    });
+
+    pane.querySelector('#btn-run-doctor').addEventListener('click', async (ev) => {
+      ev.currentTarget.disabled = true;
+      ev.currentTarget.textContent = '体检中...';
+      try {
+        lastDoctor = await api('/api/doctor');
+        await render();
+      } finally {
+        ev.currentTarget.disabled = false;
+      }
+    });
+
+    pane.querySelector('#btn-maint').addEventListener('click', async () => {
+      await api('/api/maintenance', { method: 'POST' });
+      showToast('SQLite WAL 瘦身与索引优化完成');
+    });
+
+    pane.querySelector('#btn-archive').addEventListener('click', async () => {
+      const res = await api('/api/archive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      showToast(`归档完成：迁移 ${res.archivedMessages} 条对话、${res.archivedTasks} 个任务`);
+    });
+  }
+
+  return { render };
+}

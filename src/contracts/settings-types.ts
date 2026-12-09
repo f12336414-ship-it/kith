@@ -1,0 +1,173 @@
+export type EngineMode = 'acp' | 'model-provider';
+export type AcpPreset = 'agy' | 'gemini' | 'codex' | 'claude' | 'opencode' | 'custom';
+export type ModelProviderKind = 'google' | 'openai' | 'anthropic' | 'openai-compatible';
+
+export interface AcpSettings {
+  preset: AcpPreset;
+  model?: string;
+  customCommand?: string;
+  customArgs?: string[];
+  authMethod?: string;
+  profileId?: string;
+}
+
+export interface ModelProviderSettings {
+  provider: ModelProviderKind;
+  model: string;
+  baseUrl?: string;
+  apiKeySecretName: string;
+  temperature?: number;
+}
+
+export interface SandboxSettings {
+  enabled: boolean;
+  distro: string;
+  image: string;
+  defaultTimeoutMs: number;
+}
+
+export interface NetworkSettings {
+  proxyUrl: string;
+}
+
+export interface RadarDirWatch {
+  id: string;
+  path: string;
+  topicKey: string;
+  kind?: string;
+  enabled: boolean;
+}
+
+export interface RadarFeedWatch {
+  id: string;
+  url: string;
+  topicKey: string;
+  enabled: boolean;
+}
+
+export interface RadarConfig {
+  pollIntervalMs: number;
+  watchDirs: RadarDirWatch[];
+  feeds: RadarFeedWatch[];
+}
+
+export interface ImConfig {
+  feishuEnabled: boolean;
+  feishuWebhookSecretName: string;
+  telegramEnabled: boolean;
+  telegramBotTokenSecretName: string;
+  telegramChatId: string;
+}
+
+export interface ObservabilitySettings {
+  langfuseEnabled: boolean;
+  langfuseBaseUrl: string;
+  langfusePublicKeySecretName: string;
+  langfuseSecretKeySecretName: string;
+}
+
+export interface KithSettings {
+  chatEngine: EngineMode;
+  taskEngine: EngineMode;
+  acp: AcpSettings;
+  modelProvider: ModelProviderSettings;
+  sandbox: SandboxSettings;
+  network: NetworkSettings;
+  radar: RadarConfig;
+  im: ImConfig;
+  observability: ObservabilitySettings;
+}
+
+export interface LocalCliAuthInfo {
+  loggedIn: boolean;
+  account?: string;
+  loginCmd: string;
+}
+
+export interface AuthStatusInfo {
+  authorized: boolean;
+  mode: EngineMode;
+  method: string;
+  summary: string;
+  account?: string;
+  localCliAuth: Record<string, LocalCliAuthInfo>;
+  actionHint?: string;
+}
+
+export interface AuthorizeInput {
+  chatEngine?: EngineMode;
+  taskEngine?: EngineMode;
+  acp?: Partial<AcpSettings>;
+  modelProvider?: Partial<ModelProviderSettings>;
+  network?: Partial<NetworkSettings>;
+  observability?: Partial<ObservabilitySettings>;
+  apiKey?: { key: string; value: string };
+}
+
+export interface AuthProfileInfo {
+  id: string;
+  preset: AcpPreset;
+  label: string;
+  account?: string;
+  loggedIn: boolean;
+  isSystem: boolean;
+  active: boolean;
+  updatedAt?: string;
+}
+
+export interface OAuthSessionInfo {
+  flowId: string;
+  preset: AcpPreset;
+  profileId: string;
+  label: string;
+  status: 'starting' | 'waiting_code' | 'exchanging' | 'succeeded' | 'failed' | 'cancelled';
+  authUrl?: string;
+  detail?: string;
+  account?: string;
+}
+
+export interface MaskedSecretInfo {
+  key: string;
+  configured: boolean;
+  masked: string;
+}
+
+export interface DetectedCliInfo {
+  name: string;
+  available: boolean;
+  path?: string;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  engine: string;
+  latencyMs: number;
+  detail: string;
+  actionHint?: string;
+}
+
+export interface DoctorCheckItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+  actionHint?: string;
+}
+
+export interface DoctorReport {
+  checkedAt: string;
+  overallOk: boolean;
+  checks: DoctorCheckItem[];
+  dbStats: {
+    dbSizeBytes: number;
+    messageCount: number;
+    taskCount: number;
+    lessonCount: number;
+  };
+}
+
+export interface MemoryHistoryEntry {
+  hash: string;
+  date: string;
+  message: string;
+}

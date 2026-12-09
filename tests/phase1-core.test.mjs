@@ -1,0 +1,293 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js';
+import { WebChannel } from '../dist/adapters/channels/web-channel.js';
+import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
+import { BillingService } from '../dist/domain/billing/billing-service.js';
+import { MemoryService } from '../dist/domain/memory/memory-service.js';
+import { CircuitBreaker, CircuitBreakerError } from '../dist/kernel/circuit-breaker.js';
+import { buildPartnerBootstrapPrompt, shouldRotateSession } from '../dist/kernel/context-budget.js';
+import { redactSecrets, shouldOffloadArtifact } from '../dist/kernel/dlp.js';
+import { EventBus } from '../dist/kernel/event-bus.js';
+import { ChatLane } from '../dist/runtime/chat-lane.js';
+import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+
+function makeWritableTree(target) {
+  if (!fs.existsSync(target)) return;
+  const stat = fs.lstatSync(target);
+  if (stat.isDirectory()) {
+    for (const entry of fs.readdirSync(target)) {
+      makeWritableTree(path.join(target, entry));
+    }
+  }
+  try {
+    fs.chmodSync(target, 0o777);
+  } catch {
+    // Ignore permission errors on transient files.
+  }
+}
+
+function withTempWorkspace(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-p1-test-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      makeWritableTree(dir);
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+      } catch {
+        // Best-effort OS temp cleanup on Windows file handles.
+      }
+    });
+}
+
+test('SqliteStore configures WAL + incremental vacuum, dedupes tasks, offloads >4KB, and maintains DB', async () => {
+  await withTempWorkspace((ws) => {
+    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const tasks = new TaskStoreService(store, bus);
+
+    assert.equal(String(store.getPragma('journal_mode')).toLowerCase(), 'wal');
+    assert.equal(Number(store.getPragma('auto_vacuum')), 2);
+
+    const first = tasks.dispatchTask({ kind: 'research', title: 'Check A', payload: { url: 'https://a.test' } });
+    const second = tasks.dispatchTask({ kind: 'research', title: 'Check A', payload: { url: 'https://a.test' } });
+    assert.equal(first.deduplicated, false);
+    assert.equal(second.deduplicated, true);
+    assert.equal(second.task.id, first.task.id);
+
+    const forced = tasks.dispatchTask({
+      kind: 'research',
+      title: 'Check A rerun',
+      payload: { url: 'https://a.test' },
+      forceRerun: true,
+    });
+    assert.equal(forced.deduplicated, false);
+    assert.notEqual(forced.task.id, first.task.id);
+
+    const large = 'x'.repeat(5000);
+    assert.equal(shouldOffloadArtifact(large), true);
+    const rel = store.offloadArtifact(first.task.id, 'output.txt', large);
+    assert.ok(fs.existsSync(path.join(ws, rel)));
+
+    const maint = store.runMaintenance();
+    assert.deepEqual(maint, { checkpointed: true, vacuumed: true, optimized: true });
+    store.close();
+  });
+});
+
+test('MemoryService writes atomically, commits to dedicated workspace git, upserts lessons, and forgets topics', async () => {
+  await withTempWorkspace((ws) => {
+    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store, bus, true);
+    mem.init();
+
+    mem.writeCore('# Core\n\n- Build Kith cleanly\n- Keep secret token: sk-1234567890abcdef1234', 'add focus');
+    const coreText = mem.readCore();
+    assert.match(coreText, /Build Kith cleanly/);
+    assert.doesNotMatch(coreText, /sk-1234567890abcdef1234/);
+    assert.match(coreText, /\[REDACTED_API_KEY\]/);
+
+    const l1 = mem.upsertLesson({ scope: 'tool:playwright', summary: 'Reuse profile', detail: 'Use separate userDataDir' });
+    const l2 = mem.upsertLesson({ scope: 'tool:playwright', summary: 'Reuse profile', detail: 'Updated detail' });
+    assert.equal(l1.id, l2.id);
+    assert.equal(l2.hitCount, 2);
+
+    const hits = mem.search('Build Kith');
+    assert.ok(hits.memories.length >= 1);
+
+    const log = execFileSync('git', ['log', '--oneline'], { cwd: ws, encoding: 'utf8' });
+    assert.match(log, /memory\(core\): add focus/);
+
+    const forgotten = mem.forget('Reuse profile');
+    assert.ok(forgotten.removedCount >= 1);
+    assert.equal(mem.search('Reuse profile').lessons.length, 0);
+    store.close();
+  });
+});
+
+test('Kernel DLP, 4-slot context budget, and circuit breaker enforce hard limits', () => {
+  const masked = redactSecrets('key=AIzaSyDummyKeyValue123456789012 Bearer abcdefghijklmnop1234');
+  assert.doesNotMatch(masked, /AIzaSyDummyKeyValue/);
+  assert.doesNotMatch(masked, /abcdefghijklmnop1234/);
+
+  const prompt = buildPartnerBootstrapPrompt({
+    coreMemory: 'a'.repeat(12000),
+    activeTasks: [],
+    capabilities: [{ id: 'kith_dispatch_task', lane: 'chat', summary: 'delegate work' }],
+  });
+  assert.ok(prompt.includes('...[truncated]'));
+  assert.equal(shouldRotateSession(24, 100), true);
+  assert.equal(shouldRotateSession(2, 50000), true);
+
+  const breaker = new CircuitBreaker({ maxToolCallsPerTurn: 5, maxRepeatedCalls: 2, maxTasksPerHour: 2 });
+  const guard = breaker.createTurnGuard();
+  guard.recordToolCall('kith_memory_search:a');
+  guard.recordToolCall('kith_memory_search:a');
+  assert.throws(() => guard.recordToolCall('kith_memory_search:a'), (e) => e instanceof CircuitBreakerError && e.code === 'LOOP_DETECTED');
+
+  breaker.checkTaskDispatchQuota(1000);
+  breaker.checkTaskDispatchQuota(2000);
+  assert.throws(() => breaker.checkTaskDispatchQuota(3000), (e) => e instanceof CircuitBreakerError && e.code === 'HOURLY_TASK_QUOTA');
+});
+
+test('ChatLane enforces L0 permissions, streams deltas, and rotates warm session at watermark', async () => {
+  await withTempWorkspace(async (ws) => {
+    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store, bus, false);
+    mem.init();
+    const billing = new BillingService(store);
+    const tasks = new TaskStoreService(store, bus);
+
+    const permissionsSeen = [];
+    let sessionSeq = 0;
+    let cancelled = false;
+    const mockEngine = {
+      name: 'mock-acp',
+      async createSession(opts) {
+        sessionSeq += 1;
+        const sid = `sess_${sessionSeq}`;
+        return {
+          sessionId: sid,
+          async prompt(_text, cb) {
+            const pAllow = await opts.onPermission({
+              sessionId: sid,
+              toolName: 'kith_memory_search',
+              title: 'kith_memory_search',
+              options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }],
+            });
+            const pDeny = await opts.onPermission({
+              sessionId: sid,
+              toolName: 'run_shell',
+              title: 'Execute rm -rf',
+              kind: 'execute',
+              options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }],
+            });
+            permissionsSeen.push({ pAllow, pDeny });
+            cb?.onThoughtDelta?.('Checking memory before reply');
+            cb?.onTextDelta?.('Hello ');
+            cb?.onTextDelta?.('Partner!');
+            return { text: 'Hello Partner!', stopReason: 'end_turn', toolCalls: 1, durationMs: 12, ttftMs: 4, inputTokens: 100, outputTokens: 20, model: 'test-m' };
+          },
+          async cancel() { cancelled = true; },
+          async close() {},
+        };
+      },
+      async dispose() {},
+    };
+
+    const mcpStub = {
+      async start() {},
+      async stop() {},
+      getMcpServerConfig() { return { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:0/mcp', headers: [] }; },
+    };
+
+    const rotated = [];
+    const routes = [];
+    const thoughts = [];
+    bus.on('chat.rotated', (e) => rotated.push(e));
+    bus.on('chat.route', (e) => routes.push(e));
+    bus.on('chat.thought', (e) => thoughts.push(e));
+
+    const chat = new ChatLane(ws, mockEngine, mcpStub, mem, tasks, billing, store, store, bus, {
+      identityTokens: 500,
+      coreMemoryTokens: 1500,
+      dynamicScopeTokens: 2000,
+      maxSessionTurns: 2,
+      maxSessionChars: 48000,
+    });
+
+    await chat.sendMessage('First turn');
+    assert.deepEqual(permissionsSeen[0].pAllow, { outcome: 'selected', optionId: 'allow' });
+    assert.deepEqual(permissionsSeen[0].pDeny, { outcome: 'selected', optionId: 'deny' });
+    assert.equal(rotated.length, 0);
+    assert.ok(thoughts.length >= 1 && Boolean(thoughts[0].messageId));
+    assert.ok(routes.some((r) => r.stage === 'session' && r.status === 'done'));
+    assert.ok(routes.some((r) => r.stage === 'context' && r.status === 'done'));
+    assert.ok(routes.some((r) => r.stage === 'inference' && r.status === 'done'));
+
+    await chat.sendMessage('Second turn');
+    assert.equal(rotated.length, 1);
+    assert.equal(rotated[0].oldSessionId, 'sess_1');
+    assert.equal(rotated[0].newSessionId, 'sess_2');
+
+    const stopRes = await chat.stopActive();
+    assert.equal(stopRes.stopped, true);
+    assert.equal(cancelled, true);
+
+    await chat.dispose();
+    store.close();
+  });
+});
+
+test('KithMcpServer and WebChannel bind 127.0.0.1, enforce auth, and serve API + static UI', async () => {
+  await withTempWorkspace(async (ws) => {
+    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store, bus, false);
+    mem.init();
+    const billing = new BillingService(store);
+    const tasks = new TaskStoreService(store, bus);
+
+    const mcp = new KithMcpServer({
+      memorySearch: async (q, l) => mem.search(q, l),
+      memorySave: async () => ({ ok: true, detail: 'ok' }),
+      dispatchTask: async (i) => tasks.dispatchTask(i),
+      inspectTask: async (id) => tasks.inspectTask(id),
+      cancelTask: async (id) => tasks.cancelTask(id),
+    });
+    await mcp.start();
+    const cfg = mcp.getMcpServerConfig();
+    const unauth = await fetch(cfg.url, { method: 'POST', body: '{}' });
+    assert.equal(unauth.status, 401);
+
+    const web = new WebChannel(
+      path.resolve('web'),
+      {
+        getHistory: (l) => store.listRecent(l ?? 20),
+        sendMessage: async () => ({ messageId: 'm1' }),
+        stopActive: async () => ({ stopped: false }),
+        listTasks: (l) => tasks.listTasks(l),
+        cancelTask: async (id) => tasks.cancelTask(id),
+        getCoreMemory: () => mem.readCore(),
+        saveCoreMemory: (c, r) => mem.writeCore(c, r),
+        searchMemory: async (q, l) => mem.search(q, l),
+        listLessons: (s) => mem.listLessons(s),
+        forgetTopic: async (t) => mem.forget(t),
+        getUsageSummary: () => billing.summary(),
+        runMaintenance: () => store.runMaintenance(),
+        getStatus: () => ({ engine: 'acp:gemini', activeSessionId: null, busy: false }),
+      },
+      bus,
+      0
+    );
+    await web.start();
+
+    const base = `http://127.0.0.1:${web.getPort()}`;
+    const health = await fetch(`${base}/api/health`);
+    assert.equal(health.status, 200);
+    const healthJson = await health.json();
+    assert.equal(healthJson.ok, true);
+
+    const putCore = await fetch(`${base}/api/memory/core`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '# Core\n\nLive HTTP update test', reason: 'http test' }),
+    });
+    assert.equal(putCore.status, 200);
+
+    const searchRes = await fetch(`${base}/api/memory/search?q=Live`);
+    const searchJson = await searchRes.json();
+    assert.ok(searchJson.memories.length >= 1);
+
+    await web.stop();
+    await mcp.stop();
+    store.close();
+  });
+});

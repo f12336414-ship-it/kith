@@ -1,0 +1,169 @@
+import type {
+  LessonRecord,
+  TaskQueueProfile,
+  TaskReceipt,
+  TaskRecord,
+  TaskStatus,
+} from '../../contracts/types.js';
+
+export function toFtsQuery(raw: string): string {
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/["'*^(){}[\]:]/g, '').trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return '';
+  return tokens.map((t) => `"${t}"`).join(' OR ');
+}
+
+export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
+  const receiptJson = typeof row.receipt_json === 'string' ? row.receipt_json : undefined;
+  return {
+    id: String(row.id),
+    kind: String(row.kind),
+    title: String(row.title),
+    queueProfile: String(row.queue_profile) as TaskQueueProfile,
+    status: String(row.status) as TaskStatus,
+    idempotencyKey: String(row.idempotency_key),
+    sideEffect: Number(row.side_effect) === 1,
+    payloadJson: String(row.payload_json),
+    resourceKeys: typeof row.resource_keys_json === 'string'
+      ? (JSON.parse(row.resource_keys_json) as string[])
+      : undefined,
+    checkpointJson: typeof row.checkpoint_json === 'string' ? row.checkpoint_json : undefined,
+    receipt: receiptJson ? (JSON.parse(receiptJson) as TaskReceipt) : undefined,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function mapLessonRow(row: Record<string, unknown>): LessonRecord {
+  return {
+    id: String(row.id),
+    scope: String(row.scope),
+    summary: String(row.summary),
+    detail: String(row.detail),
+    sourceTaskId: typeof row.source_task_id === 'string' ? row.source_task_id : undefined,
+    hitCount: Number(row.hit_count),
+    supersededBy: typeof row.superseded_by === 'string' ? row.superseded_by : undefined,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  artifact_path TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  queue_profile TEXT NOT NULL DEFAULT 'workspace',
+  status TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  side_effect INTEGER NOT NULL DEFAULT 0,
+  payload_json TEXT NOT NULL,
+  resource_keys_json TEXT,
+  checkpoint_json TEXT,
+  receipt_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_active_idem
+  ON tasks(idempotency_key)
+  WHERE status IN ('queued', 'running', 'waiting_approval', 'needs_human_check', 'done');
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  title TEXT NOT NULL,
+  raw_input_json TEXT,
+  status TEXT NOT NULL,
+  decision_reason TEXT,
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS resource_locks (
+  resource_key TEXT PRIMARY KEY,
+  owner_task_id TEXT NOT NULL,
+  lease_expires_at TEXT NOT NULL,
+  acquired_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS seen_signals (
+  signal_key TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  cursor_value TEXT,
+  salience INTEGER NOT NULL DEFAULT 0,
+  wake_when TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_docs (
+  path TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+  path UNINDEXED,
+  title,
+  content,
+  tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS lessons (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  source_task_id TEXT,
+  hit_count INTEGER NOT NULL DEFAULT 1,
+  superseded_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(scope, summary)
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_scope ON lessons(scope, hit_count DESC);
+
+CREATE TABLE IF NOT EXISTS usage_ledger (
+  id TEXT PRIMARY KEY,
+  lane TEXT NOT NULL,
+  task_id TEXT,
+  engine TEXT NOT NULL,
+  model TEXT,
+  billing_mode TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  turns INTEGER NOT NULL DEFAULT 1,
+  tool_calls INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_ledger(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS evolution_runs (
+  id TEXT PRIMARY KEY,
+  tier TEXT NOT NULL,
+  branch_name TEXT,
+  summary TEXT NOT NULL,
+  checks_passed INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  stable_commit TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`;

@@ -1,0 +1,284 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.mjs']);
+const MAX_FILE_LINES = 300;
+const MAX_KERNEL_LINES = 800;
+const MAX_WATCHDOG_LINES = 80;
+
+function toPosix(p) {
+  return p.split(path.sep).join('/');
+}
+
+function countLines(content) {
+  if (content.length === 0) return 0;
+  return content.replace(/\r?\n$/, '').split(/\r?\n/).length;
+}
+
+function collectSourceFiles(dir) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath));
+    } else if (entry.isFile() && CODE_EXTENSIONS.has(path.extname(entry.name))) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function stripCommentsPreserveStrings(source) {
+  let out = '';
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < source.length) {
+        const c = source[i];
+        out += c;
+        if (c === '\\' && i + 1 < source.length) {
+          out += source[i + 1];
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < source.length && source[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) {
+        if (source[i] === '\n') out += '\n';
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function extractSpecifiers(source) {
+  const cleaned = stripCommentsPreserveStrings(source);
+  const specs = [];
+  const patterns = [
+    /(?:^|[;\n])\s*(?:import|export)\s+(?:type\s+)?(?:[^;'"]*?\s+from\s+)?['"]([^'"]+)['"]/g,
+    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+  ];
+  for (const re of patterns) {
+    for (const match of cleaned.matchAll(re)) {
+      specs.push(match[1]);
+    }
+  }
+  return specs;
+}
+
+function classifySrcPath(relPosix) {
+  const parts = relPosix.split('/');
+  if (parts[0] === 'main.ts' || parts[0] === 'main.js' || parts[0] === 'main.mjs') {
+    return { layer: 'main', sub: null, parts };
+  }
+  const top = parts[0];
+  if (['contracts', 'kernel', 'domain', 'runtime', 'adapters', 'watchdog'].includes(top)) {
+    return { layer: top, sub: parts[1] ?? null, parts };
+  }
+  return { layer: 'unknown', sub: null, parts };
+}
+
+function resolveImportTarget(srcDir, fromFile, spec) {
+  if (spec.startsWith('node:')) return { kind: 'node', spec };
+  if (spec.startsWith('.')) {
+    const resolved = path.resolve(path.dirname(fromFile), spec);
+    const rel = toPosix(path.relative(srcDir, resolved));
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      return { kind: 'outside_src', spec, rel };
+    }
+    const cleanRel = rel.replace(/\.(ts|tsx|js|mjs)$/, '');
+    return { kind: 'internal', spec, rel: cleanRel, info: classifySrcPath(cleanRel) };
+  }
+  if (spec.startsWith('src/')) {
+    const cleanRel = spec.slice(4).replace(/\.(ts|tsx|js|mjs)$/, '');
+    return { kind: 'internal', spec, rel: cleanRel, info: classifySrcPath(cleanRel) };
+  }
+  return { kind: 'package', spec };
+}
+
+function isAllowedDependency(sourceInfo, sourceRel, target) {
+  if (target.kind === 'outside_src') {
+    return `escapes src/ boundary (${target.spec})`;
+  }
+
+  if (target.kind === 'package') {
+    const pkg = target.spec;
+    if ((pkg === 'better-sqlite3' || pkg.startsWith('better-sqlite3/')) &&
+        !(sourceInfo.layer === 'adapters' && sourceInfo.sub === 'storage')) {
+      return `SQLite isolation: only src/adapters/storage/ may import '${pkg}'`;
+    }
+    if (sourceInfo.layer === 'adapters' && sourceInfo.parts[1] === 'engines' &&
+        sourceInfo.parts[2] === 'acp' && pkg.toLowerCase().includes('opensandbox')) {
+      return `ACP/Sandbox isolation: adapters/engines/acp must not import '${pkg}'`;
+    }
+    if (sourceInfo.layer === 'contracts') {
+      return `contracts/ must have zero external dependencies (found '${pkg}')`;
+    }
+    if (sourceInfo.layer === 'kernel') {
+      return `kernel/ may only import contracts/ and node:* (found '${pkg}')`;
+    }
+    if (sourceInfo.layer === 'watchdog') {
+      return `watchdog/ may only import node:* (found '${pkg}')`;
+    }
+    if (sourceInfo.layer === 'domain' || sourceInfo.layer === 'runtime') {
+      if (pkg === 'zod' || pkg.startsWith('zod/')) return null;
+      return `${sourceInfo.layer}/ must not import third-party SDK '${pkg}'`;
+    }
+    if (sourceInfo.layer === 'main') {
+      return `main.ts should only wire src/ layers and node:* (found '${pkg}')`;
+    }
+    return null;
+  }
+
+  if (target.kind === 'node') {
+    if (sourceInfo.layer === 'contracts') {
+      return `contracts/ must have zero dependencies including '${target.spec}'`;
+    }
+    if (target.spec === 'node:sqlite' && !(sourceInfo.layer === 'adapters' && sourceInfo.sub === 'storage')) {
+      return `SQLite isolation: only src/adapters/storage/ may import '${target.spec}'`;
+    }
+    return null;
+  }
+
+  const t = target.info;
+  if (t.layer === 'unknown') {
+    return `imports unknown top-level src path '${target.rel}'`;
+  }
+
+  switch (sourceInfo.layer) {
+    case 'main':
+      return null;
+    case 'contracts':
+      return t.layer === 'contracts' ? null : `contracts/ cannot import ${t.layer}/`;
+    case 'kernel':
+      return (t.layer === 'contracts' || t.layer === 'kernel')
+        ? null
+        : `kernel/ cannot import ${t.layer}/`;
+    case 'domain':
+      if (t.layer === 'contracts' || t.layer === 'kernel') return null;
+      if (t.layer === 'domain' && t.sub && t.sub === sourceInfo.sub) return null;
+      if (t.layer === 'domain') {
+        return `domain/${sourceInfo.sub ?? '?'} cannot directly import domain/${t.sub ?? '?'} (use contracts/)`;
+      }
+      return `domain/ cannot import ${t.layer}/`;
+    case 'runtime':
+      return ['contracts', 'kernel', 'domain', 'runtime'].includes(t.layer)
+        ? null
+        : `runtime/ cannot import ${t.layer}/`;
+    case 'adapters':
+      if (t.layer === 'contracts') return null;
+      if (t.layer === 'adapters') {
+        if (sourceInfo.parts[1] === 'engines' && sourceInfo.parts[2] === 'acp' &&
+            t.sub === 'sandbox') {
+          return `adapters/engines/acp cannot directly import adapters/sandbox (use SandboxPort)`;
+        }
+        if (t.sub === sourceInfo.sub) return null;
+        return `adapters/${sourceInfo.sub ?? '?'} cannot cross-import adapters/${t.sub ?? '?'}`;
+      }
+      return `adapters/ cannot import ${t.layer}/ (wire via contracts/ in main.ts)`;
+    case 'watchdog':
+      return t.layer === 'watchdog' ? null : `watchdog/ cannot import ${t.layer}/`;
+    default:
+      return `file at '${sourceRel}' is outside recognized architecture layers`;
+  }
+}
+
+export function checkArchitecture(rootDir = process.cwd()) {
+  const srcDir = path.join(rootDir, 'src');
+  const violations = [];
+  if (!fs.existsSync(srcDir)) {
+    return { ok: true, filesChecked: 0, kernelLines: 0, watchdogLines: 0, violations };
+  }
+
+  const files = collectSourceFiles(srcDir);
+  let kernelLines = 0;
+  let watchdogLines = 0;
+
+  for (const file of files) {
+    const rel = toPosix(path.relative(srcDir, file));
+    const info = classifySrcPath(rel);
+    const content = fs.readFileSync(file, 'utf8');
+    const lines = countLines(content);
+
+    if (info.layer === 'unknown') {
+      violations.push({ file: `src/${rel}`, rule: 'layer-layout', message: 'file is outside recognized src/ layers' });
+    }
+    if (lines > MAX_FILE_LINES) {
+      violations.push({
+        file: `src/${rel}`,
+        rule: 'max-file-lines',
+        message: `${lines} lines exceeds limit of ${MAX_FILE_LINES}`,
+      });
+    }
+    if (info.layer === 'kernel') kernelLines += lines;
+    if (info.layer === 'watchdog') watchdogLines += lines;
+
+    for (const spec of extractSpecifiers(content)) {
+      const target = resolveImportTarget(srcDir, file, spec);
+      const err = isAllowedDependency(info, rel, target);
+      if (err) {
+        violations.push({ file: `src/${rel}`, rule: 'dependency-direction', message: err });
+      }
+    }
+  }
+
+  if (kernelLines > MAX_KERNEL_LINES) {
+    violations.push({
+      file: 'src/kernel/',
+      rule: 'max-kernel-lines',
+      message: `${kernelLines} total lines exceeds budget of ${MAX_KERNEL_LINES}`,
+    });
+  }
+  if (watchdogLines > MAX_WATCHDOG_LINES) {
+    violations.push({
+      file: 'src/watchdog/',
+      rule: 'max-watchdog-lines',
+      message: `${watchdogLines} total lines exceeds budget of ${MAX_WATCHDOG_LINES}`,
+    });
+  }
+
+  return {
+    ok: violations.length === 0,
+    filesChecked: files.length,
+    kernelLines,
+    watchdogLines,
+    violations,
+  };
+}
+
+const isCli = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (isCli) {
+  const result = checkArchitecture(process.cwd());
+  if (!result.ok) {
+    console.error(`Architecture check failed with ${result.violations.length} violation(s):`);
+    for (const v of result.violations) {
+      console.error(`- [${v.rule}] ${v.file}: ${v.message}`);
+    }
+    process.exit(1);
+  }
+  console.log(
+    `Architecture check passed (${result.filesChecked} file(s), kernel=${result.kernelLines}/${MAX_KERNEL_LINES} lines, watchdog=${result.watchdogLines}/${MAX_WATCHDOG_LINES} lines).`
+  );
+}
