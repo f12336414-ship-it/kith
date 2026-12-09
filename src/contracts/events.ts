@@ -1,4 +1,4 @@
-import type { ProactiveUrgency } from './runtime-types.js';
+import type { LoginRequestRecord, ProactiveUrgency } from './runtime-types.js';
 import type { TaskReceipt, TaskStatus } from './types.js';
 
 export interface KithEventMap {
@@ -110,6 +110,16 @@ export interface KithEventMap {
   };
   'system.emergency_stop': {
     reason: string;
+  };
+  'login.requested': LoginRequestRecord;
+  'login.resolved': {
+    id: string;
+    site: string;
+    url: string;
+    status: 'completed' | 'cancelled' | 'timed_out';
+    method?: 'browser' | 'credentials';
+    savedSecretKeys?: string[];
+    browserConnected?: boolean;
   };
 }
 

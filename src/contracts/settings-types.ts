@@ -66,6 +66,26 @@ export interface ObservabilitySettings {
   langfuseSecretKeySecretName: string;
 }
 
+export type SiteAuthMode = 'browser' | 'token';
+export type PersonaTonePreset = 'default' | 'patrick' | 'concise' | 'warm' | 'custom';
+
+export interface PersonaSettings {
+  assistantName: string;
+  userName: string;
+  tonePreset: PersonaTonePreset;
+  stylePrompt: string;
+}
+
+export interface SiteBinding {
+  id: string;
+  name: string;
+  url: string;
+  authMode: SiteAuthMode;
+  secretPrefix: string;
+  lastVerifiedAt?: string;
+  note?: string;
+}
+
 export interface KithSettings {
   chatEngine: EngineMode;
   taskEngine: EngineMode;
@@ -76,6 +96,8 @@ export interface KithSettings {
   radar: RadarConfig;
   im: ImConfig;
   observability: ObservabilitySettings;
+  sites?: SiteBinding[];
+  persona?: PersonaSettings;
 }
 
 export interface LocalCliAuthInfo {

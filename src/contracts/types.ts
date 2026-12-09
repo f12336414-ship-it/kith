@@ -22,12 +22,19 @@ export type TaskStatus =
   | 'failed'
   | 'cancelled';
 
+export type WorkstreamNextAction =
+  | { action: 'continue'; nextGoal: string }
+  | { action: 'wait'; waitFor: string; reason: string; wakeAtIso?: string }
+  | { action: 'ask_user'; reason: string }
+  | { action: 'done'; summary: string };
+
 export interface TaskReceipt {
   taskId: string;
   status: TaskStatus;
   summary: string;
   artifactPath?: string;
   changedFiles?: string[];
+  nextAction?: WorkstreamNextAction;
   finishedAt: string;
 }
 
@@ -57,6 +64,7 @@ export interface DispatchTaskInput {
   forceRerun?: boolean;
   resourceKeys?: string[];
   skillIds?: string[];
+  project?: string;
   cwd?: string;
   sandboxCommand?: string;
   allowNetwork?: boolean;

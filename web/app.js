@@ -1,9 +1,12 @@
 import { ICONS } from './icons.js';
+import { initLoginModal } from './login-modal.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { initSettingsModal } from './settings-ui.js';
+import { initWorkView } from './work-ui.js';
 
 const STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
 const ENGINE_LABELS = { 'acp:agy': 'Antigravity CLI', 'acp:gemini': 'Gemini CLI', 'acp:codex': 'Codex CLI', 'acp:claude': 'Claude CLI' };
+const PERSONA_LABELS = { default: '默认', patrick: '派大星', concise: '极简', warm: '温和', custom: '自定义' };
 
 const $ = (id) => document.getElementById(id);
 const activeBubbles = new Map();
@@ -20,12 +23,13 @@ function showToast(msg) {
 
 function wireLightDismissFallback(dialog) {
   if ('closedBy' in HTMLDialogElement.prototype) return;
-  dialog.addEventListener('click', (event) => {
-    if (event.target !== dialog) return;
+  const outside = (e) => {
     const rect = dialog.getBoundingClientRect();
-    const inside = rect.top <= event.clientY && event.clientY <= rect.top + rect.height && rect.left <= event.clientX && event.clientX <= rect.left + rect.width;
-    if (!inside) dialog.close();
-  });
+    return e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom;
+  };
+  let pressedOutside = false;
+  dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
+  dialog.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e)) dialog.close(); });
 }
 
 async function api(url, opts) {
@@ -43,6 +47,7 @@ function hydrateIcons() {
   $('btn-close-drawer').innerHTML = ICONS.close;
   $('btn-close-settings').innerHTML = ICONS.close;
   $('btn-close-preview').innerHTML = ICONS.close;
+  $('btn-close-login').innerHTML = ICONS.close;
   document.querySelectorAll('[data-icon]').forEach((el) => { el.innerHTML = ICONS[el.dataset.icon] || ''; });
 }
 
@@ -54,9 +59,23 @@ function switchView(name) {
   $('drawer-backdrop').classList.remove('open');
 }
 
-function openPreview(title, text) {
+function openPreview(title, content, mode = 'text') {
   $('preview-title').textContent = title;
-  $('preview-body').textContent = text;
+  const preEl = $('preview-body');
+  const mdEl = $('preview-md');
+  const imgEl = $('preview-image');
+  preEl.classList.toggle('hidden', mode !== 'text');
+  mdEl.classList.toggle('hidden', mode !== 'markdown');
+  imgEl.classList.toggle('hidden', mode !== 'image');
+  if (mode === 'image') {
+    imgEl.src = content;
+    imgEl.alt = title;
+  } else if (mode === 'markdown') {
+    mdEl.innerHTML = renderMarkdown(content);
+  } else {
+    imgEl.removeAttribute('src');
+    preEl.textContent = content;
+  }
   $('preview-dialog').showModal();
 }
 
@@ -102,6 +121,15 @@ function renderRouteSteps(entry) {
 
 async function refreshStatus() {
   const [{ status, usage }, settingsRes] = await Promise.all([api('/api/usage'), api('/api/settings')]);
+  latestSites = settingsRes.settings?.sites || [];
+  const persona = settingsRes.settings?.persona || { assistantName: 'Kith', userName: '', tonePreset: 'default' };
+  const brandEl = document.querySelector('.brand-name');
+  if (brandEl) brandEl.textContent = persona.assistantName || 'Kith';
+  const welcomeH1 = document.querySelector('#chat-welcome h1');
+  if (welcomeH1) welcomeH1.textContent = persona.userName ? `${persona.userName}，今天想一起推进什么？` : '今天想一起推进什么？';
+  const toneTxt = PERSONA_LABELS[persona.tonePreset] || '默认';
+  const personaBtn = $('btn-composer-persona');
+  if (personaBtn) personaBtn.textContent = persona.userName ? `称呼: ${persona.userName} · ${toneTxt}` : `语气: ${toneTxt}`;
   const label = ENGINE_LABELS[status.engine] || status.engine;
   const authStatus = settingsRes.authStatus;
   const authBadge = authStatus ? (authStatus.authorized ? ' · 已授权' : ' · 待授权') : '';
@@ -138,26 +166,83 @@ async function refreshStatus() {
   ].map((c) => `<div class="stat-card"><span>${c.label}</span><strong>${c.val}</strong></div>`).join('');
 }
 
+let latestLoginRequests = [];
+let latestSites = [];
+
 async function refreshApprovals() {
-  const { approvals } = await api('/api/approvals');
+  const [{ approvals }, loginRes] = await Promise.all([api('/api/approvals'), api('/api/login-requests')]);
+  const requests = loginRes.requests || [];
+  latestLoginRequests = requests;
   const bar = $('approvals-bar');
-  bar.classList.toggle('hidden', approvals.length === 0);
-  bar.innerHTML = approvals.map((a) => `
+  bar.classList.toggle('hidden', approvals.length === 0 && requests.length === 0);
+  const approvalHtml = approvals.map((a) => {
+    const m = /^\[([^\]]+)\]\s*(.*)$/.exec(a.title || '');
+    const reason = m ? m[1] : '';
+    const rawSummary = m ? m[2] : (a.title || a.toolName || '');
+    const summary = rawSummary.replace(/\s+/g, ' ').trim();
+    const shortSummary = summary.length > 72 ? `${summary.slice(0, 72)}…` : summary;
+    let rawCmd = a.toolName || '';
+    if (a.rawInputJson) {
+      try {
+        const parsed = JSON.parse(a.rawInputJson);
+        if (parsed && typeof parsed === 'object') {
+          rawCmd = String(parsed.CommandLine || parsed.command || parsed.cmd || parsed.script || rawCmd);
+        } else if (typeof parsed === 'string') {
+          rawCmd = parsed;
+        }
+      } catch {}
+    }
+    const showDetails = Boolean(rawCmd && (rawCmd !== shortSummary || rawCmd.length > 72 || rawCmd.includes('\n')));
+    return `
+      <div class="approval-item">
+        <div class="approval-main">
+          <div class="approval-head">
+            <strong>需要你确认：</strong>
+            ${reason ? `<span class="badge-pill badge-warn">${escapeHtml(reason)}</span>` : ''}
+            <span>${escapeHtml(shortSummary)}</span>
+            <span class="field-hint">(${escapeHtml(a.taskId)})</span>
+          </div>
+          ${showDetails ? `<details class="approval-details"><summary>查看完整命令</summary><pre class="approval-cmd">${escapeHtml(rawCmd)}</pre></details>` : ''}
+        </div>
+        <div class="row-actions approval-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-ok="${escapeHtml(a.id)}">同意执行</button>
+          <button type="button" class="btn btn-sm btn-danger" data-no="${escapeHtml(a.id)}">拒绝</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+  const loginHtml = requests.map((r) => `
     <div class="approval-item">
-      <span><strong>需要你的确认：</strong>任务 ${escapeHtml(a.taskId)} 申请执行「${escapeHtml(a.title)}」</span>
-      <div class="row-actions">
-        <button type="button" class="btn btn-sm btn-primary" data-ok="${escapeHtml(a.id)}">同意执行</button>
-        <button type="button" class="btn btn-sm btn-danger" data-no="${escapeHtml(a.id)}">拒绝</button>
+      <div class="approval-main">
+        <div class="approval-head">
+          <strong>需要网站登录：</strong>
+          <span class="badge-pill badge-ok">${escapeHtml(r.site)}</span>
+          <span>${escapeHtml(r.reason)}</span>
+        </div>
+      </div>
+      <div class="row-actions approval-actions">
+        <button type="button" class="btn btn-sm btn-primary" data-login-open="${escapeHtml(r.id)}">打开登录弹窗</button>
+        <button type="button" class="btn btn-sm" data-login-cancel="${escapeHtml(r.id)}">取消</button>
       </div>
     </div>
   `).join('');
+  bar.innerHTML = approvalHtml + loginHtml;
   bar.querySelectorAll('[data-ok],[data-no]').forEach((b) => b.addEventListener('click', async () => {
     await api(`/api/approvals/${encodeURIComponent(b.dataset.ok || b.dataset.no)}/resolve`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ decision: b.dataset.ok ? 'approved' : 'denied' }),
     });
     showToast(b.dataset.ok ? '已批准继续执行' : '已拒绝该操作');
-    await Promise.all([refreshApprovals(), refreshTasks(), refreshStatus()]);
+    await Promise.all([refreshApprovals(), workView.refresh(), refreshStatus()]);
   }));
+  bar.querySelectorAll('[data-login-open]').forEach((b) => b.addEventListener('click', () => {
+    const rec = latestLoginRequests.find((r) => r.id === b.dataset.loginOpen);
+    if (rec) loginModal.openRequest(rec);
+  }));
+  bar.querySelectorAll('[data-login-cancel]').forEach((b) => b.addEventListener('click', async () => {
+    await api(`/api/login-requests/${encodeURIComponent(b.dataset.loginCancel)}/cancel`, { method: 'POST' });
+    await refreshApprovals();
+  }));
+  return requests;
 }
 
 async function refreshHistory() {
@@ -165,46 +250,6 @@ async function refreshHistory() {
   $('chat-log').innerHTML = '';
   for (const m of messages) appendBubble(m.role, m.content, m.id);
   updateWelcomeVisibility();
-}
-
-async function refreshTasks() {
-  const { tasks } = await api('/api/tasks');
-  const activeCount = tasks.filter((t) => ['queued', 'running', 'waiting_approval', 'needs_human_check'].includes(t.status)).length;
-  $('badge-tasks').textContent = String(activeCount);
-  $('badge-tasks').classList.toggle('hidden', activeCount === 0);
-
-  const list = $('tasks-list');
-  list.innerHTML = tasks.length ? '' : '<div class="card"><p class="muted">暂无后台任务。把耗时操作交给我时，它们会出现在这里并行推进。</p></div>';
-  for (const t of tasks) {
-    const canCancel = ['queued', 'running', 'waiting_approval', 'needs_human_check'].includes(t.status);
-    const badgeCls = t.status === 'done' ? 'badge-ok' : (t.status === 'waiting_approval' || t.status === 'failed' ? 'badge-warn' : '');
-    const card = document.createElement('div');
-    card.className = 'card';
-    card.innerHTML = `
-      <div class="card-head">
-        <div><strong>${escapeHtml(t.title)}</strong> <span class="field-hint">(${escapeHtml(t.queueProfile)})</span></div>
-        <span class="badge-pill ${badgeCls}">${STATUS_LABELS[t.status] || t.status}</span>
-      </div>
-      ${t.receipt ? `<div class="muted">${escapeHtml(t.receipt.summary)}</div>` : ''}
-      <div class="card-head">
-        <span class="field-hint">${escapeHtml(t.id)} · ${escapeHtml(t.kind)}</span>
-        <div class="row-actions">
-          ${t.receipt?.artifactPath ? `<button type="button" class="btn btn-sm" data-art="${escapeHtml(t.receipt.artifactPath)}">查看完整结果</button>` : ''}
-          ${canCancel ? `<button type="button" class="btn btn-sm btn-danger" data-cancel="${escapeHtml(t.id)}">取消任务</button>` : ''}
-        </div>
-      </div>
-    `;
-    list.appendChild(card);
-  }
-  list.querySelectorAll('[data-cancel]').forEach((b) => b.addEventListener('click', async () => {
-    await api(`/api/tasks/${encodeURIComponent(b.dataset.cancel)}/cancel`, { method: 'POST' });
-    showToast('任务已取消');
-    await refreshTasks();
-  }));
-  list.querySelectorAll('[data-art]').forEach((b) => b.addEventListener('click', async () => {
-    const d = await api(`/api/artifacts?path=${encodeURIComponent(b.dataset.art)}`);
-    openPreview(d.path, d.content);
-  }));
 }
 
 async function refreshMemory() {
@@ -316,17 +361,57 @@ async function refreshOps() {
 hydrateIcons();
 wireLightDismissFallback($('settings-dialog'));
 wireLightDismissFallback($('preview-dialog'));
-const settingsModal = initSettingsModal(api, refreshStatus, showToast);
-const openSettings = () => { $('settings-dialog').showModal(); void settingsModal.render(); };
+wireLightDismissFallback($('work-dialog'));
+const settingsModal = initSettingsModal(api, refreshStatus, showToast, (rec) => {
+  if ($('settings-dialog').open) $('settings-dialog').close();
+  void refreshApprovals();
+  loginModal.openRequest(rec);
+});
+const workView = initWorkView({
+  api,
+  showToast,
+  openPreview,
+  openWorkInChat: (ws) => {
+    switchView('chat');
+    const input = $('chat-input');
+    input.value = `继续推进长期工作「${ws.title}」(project: ${ws.slug})${ws.nextStep ? `：${ws.nextStep}` : '。请先核对已有进展与产出物后再行动。'}`;
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+    showToast('已带入该工作上下文，按 Enter 发送或继续补充');
+  },
+  openPlanPromptInChat: () => {
+    switchView('chat');
+    const input = $('chat-input');
+    input.value = '帮我新建并规划一项长期工作：先只问关键问题，确认后存入工作档案并按阶段推进。';
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+  },
+  onAfterMemoryChange: refreshMemory,
+});
+const loginModal = initLoginModal({
+  dialog: $('login-dialog'),
+  body: $('login-dialog-body'),
+  closeBtn: $('btn-close-login'),
+  api,
+  showToast,
+  onChanged: () => Promise.all([refreshApprovals(), workView.refresh(), refreshStatus()]),
+  getSites: () => latestSites,
+});
+const openSettings = (section) => { $('settings-dialog').showModal(); void settingsModal.render(section); };
 
 document.querySelectorAll('.nav-item').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
 $('btn-open-drawer').addEventListener('click', () => { $('sidebar').classList.add('open'); $('drawer-backdrop').classList.add('open'); });
 const closeDrawer = () => { $('sidebar').classList.remove('open'); $('drawer-backdrop').classList.remove('open'); };
 $('btn-close-drawer').addEventListener('click', closeDrawer);
 $('drawer-backdrop').addEventListener('click', closeDrawer);
-$('btn-open-settings').addEventListener('click', openSettings);
-$('btn-mobile-settings').addEventListener('click', openSettings);
-$('btn-composer-engine').addEventListener('click', openSettings);
+$('btn-open-settings').addEventListener('click', () => openSettings());
+$('btn-mobile-settings').addEventListener('click', () => openSettings());
+$('btn-composer-engine').addEventListener('click', () => openSettings('engines'));
+$('btn-composer-persona')?.addEventListener('click', () => openSettings('persona'));
+$('btn-composer-login').addEventListener('click', () => {
+  if (latestLoginRequests.length > 0) loginModal.openRequest(latestLoginRequests[0]);
+  else loginModal.openQuickStart();
+});
 $('btn-close-settings').addEventListener('click', () => $('settings-dialog').close());
 $('btn-close-preview').addEventListener('click', () => $('preview-dialog').close());
 
@@ -384,17 +469,7 @@ $('btn-stop').addEventListener('click', () => api('/api/chat/stop', { method: 'P
 $('btn-emergency').addEventListener('click', async () => {
   const r = await api('/api/emergency-stop', { method: 'POST' });
   showToast(`已急停对话与 ${r.cancelledTasks} 个后台任务`);
-  await Promise.all([refreshTasks(), refreshApprovals(), refreshStatus()]);
-});
-$('btn-refresh-tasks').addEventListener('click', refreshTasks);
-$('sandbox-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const cmd = $('sbx-cmd').value.trim();
-  if (!cmd) return;
-  $('sbx-cmd').value = '';
-  await api('/api/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'sandbox', title: `沙箱执行: ${cmd.slice(0, 40)}`, queueProfile: 'workspace', payload: { sandboxCommand: cmd }, forceRerun: true }) });
-  showToast('已派发到 WSL2 Docker 隔离沙箱');
-  await refreshTasks();
+  await Promise.all([workView.refresh(), refreshApprovals(), refreshStatus()]);
 });
 $('btn-toggle-history').addEventListener('click', () => { $('history-drawer').open = !$('history-drawer').open; });
 $('btn-save-core').addEventListener('click', async () => {
@@ -490,23 +565,50 @@ es.addEventListener('chat.done', (e) => {
     if (metaEl && metaParts.length) metaEl.textContent = metaParts.join(' · ');
     const footEl = entry.el.querySelector('.trace-foot');
     if (footEl && traceUrl) {
+      let openHref = traceUrl;
+      try {
+        const u = new URL(traceUrl);
+        if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+          openHref = `/api/observability/open?path=${encodeURIComponent(u.pathname + u.search)}`;
+        }
+      } catch {}
       footEl.classList.remove('hidden');
-      footEl.innerHTML = `<a href="${escapeHtml(traceUrl)}" target="_blank" rel="noopener noreferrer" class="trace-link">在 Langfuse 查看完整 Trace ↗</a>`;
+      footEl.innerHTML = `<a href="${escapeHtml(openHref)}" target="_blank" rel="noopener noreferrer" class="trace-link">在 Langfuse 查看完整 Trace ↗</a>`;
     }
   }
   void refreshStatus();
 });
-es.addEventListener('task.created', refreshTasks);
-es.addEventListener('task.updated', () => Promise.all([refreshTasks(), refreshStatus()]));
+es.addEventListener('task.created', () => workView.refresh());
+es.addEventListener('task.updated', () => Promise.all([workView.refresh(), refreshStatus()]));
 es.addEventListener('task.completed', (e) => {
   const { receipt } = JSON.parse(e.data);
   appendBubble('meta', `后台任务 ${receipt.taskId} ${STATUS_LABELS[receipt.status] || receipt.status}：${receipt.summary.slice(0, 100)}`);
-  void refreshTasks();
+  void workView.refresh();
 });
 es.addEventListener('task.approval_needed', refreshApprovals);
 es.addEventListener('task.approval_resolved', refreshApprovals);
-es.addEventListener('memory.updated', refreshMemory);
-es.addEventListener('proactive.notify', (e) => { const d = JSON.parse(e.data); appendBubble('meta', `主动建议 · ${d.title}：${d.body}`); void refreshOps(); });
+es.addEventListener('memory.updated', () => Promise.all([refreshMemory(), workView.refresh()]));
+es.addEventListener('proactive.notify', (e) => { const d = JSON.parse(e.data); appendBubble('meta', `主动建议 · ${d.title}：${d.body}`); void Promise.all([refreshOps(), workView.refresh()]); });
 es.addEventListener('evolution.updated', refreshOps);
 
-Promise.all([refreshHistory(), refreshApprovals(), refreshTasks(), refreshMemory(), refreshOps(), refreshStatus()]).catch(console.error);
+es.addEventListener('login.requested', (e) => {
+  const rec = JSON.parse(e.data);
+  void refreshApprovals();
+  if (!$('settings-dialog').open && !$('preview-dialog').open) loginModal.openRequest(rec);
+  else showToast(`需要登录 ${rec.site}，请点击顶部横幅`);
+});
+es.addEventListener('login.resolved', (e) => {
+  const d = JSON.parse(e.data);
+  loginModal.closeIfMatch(d.id);
+  void refreshApprovals();
+  const label = d.status === 'completed' ? '已完成' : d.status === 'cancelled' ? '已取消' : '已超时';
+  showToast(`${d.site} 登录${label}`);
+});
+
+Promise.all([refreshHistory(), refreshApprovals(), workView.refresh(), refreshMemory(), refreshOps(), refreshStatus()])
+  .then(([, requests]) => {
+    if (requests?.length && !$('settings-dialog').open && !$('preview-dialog').open && !$('login-dialog').open) {
+      loginModal.openRequest(requests[0]);
+    }
+  })
+  .catch(console.error);

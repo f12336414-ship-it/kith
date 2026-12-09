@@ -18,14 +18,17 @@ export class TaskStoreService {
     const needsCheckIds: string[] = [];
 
     for (const task of active) {
-      if (task.status !== 'running') continue;
-      if (task.sideEffect) {
+      if (task.status !== 'running' && task.status !== 'waiting_approval') continue;
+      if (task.sideEffect || task.status === 'waiting_approval') {
+        const wasApproval = task.status === 'waiting_approval';
         this.taskRepo.updateStatus(task.id, 'needs_human_check');
         needsCheckIds.push(task.id);
         this.eventBus.emit('task.updated', {
           taskId: task.id,
           status: 'needs_human_check',
-          summary: 'Interrupted during previous run with side effects; awaiting human check.',
+          summary: wasApproval
+            ? 'Approval prompt interrupted by service restart; awaiting human check.'
+            : 'Interrupted during previous run with side effects; awaiting human check.',
         });
       } else {
         this.taskRepo.updateStatus(task.id, 'queued');
@@ -41,10 +44,14 @@ export class TaskStoreService {
   }
 
   dispatchTask(input: DispatchTaskInput): DispatchTaskResult {
-    const mergedPayload =
+    const withSkills =
       input.skillIds?.length && !Array.isArray(input.payload?.skillIds)
         ? { ...(input.payload ?? {}), skillIds: input.skillIds }
         : (input.payload ?? {});
+    const mergedPayload =
+      input.project?.trim() && typeof withSkills.project !== 'string'
+        ? { ...withSkills, project: input.project.trim() }
+        : withSkills;
     const idempotencyKey = input.idempotencyKey?.trim() || this.computeIdempotencyKey({ ...input, payload: mergedPayload });
     if (!input.forceRerun) {
       const existing = this.taskRepo.findByActiveIdempotencyKey(idempotencyKey);

@@ -21,6 +21,8 @@ import type {
   EvolutionRunRecord,
   ExternalMcpConfig,
   LockAcquireResult,
+  LoginRequestInput,
+  LoginResolveResult,
   ProactiveStateRecord,
   ResourceLockRecord,
   SkillDocument,
@@ -34,7 +36,7 @@ import type {
   RadarConfig,
 } from './settings-types.js';
 
-export type { WebChannelHandlers } from './web-ports.js';
+export type { BrowserLauncherPort, WebChannelHandlers } from './web-ports.js';
 
 export interface AgentSessionOptions {
   cwd: string;
@@ -96,6 +98,7 @@ export interface ObservabilityPort {
   getTraceUrl(traceId: string): string | undefined;
   recordTurnTrace(trace: TurnTracePayload): Promise<{ exported: boolean; error?: string }>;
   testConnection(): Promise<ConnectionTestResult>;
+  createAutoLoginRedirect?(requestHost?: string, targetPath?: string): Promise<{ location: string; setCookies: string[] }>;
 }
 
 export interface AgentSessionHandle {
@@ -159,6 +162,7 @@ export interface InternalToolHandlers {
     note: string;
     wakeAtIso: string;
   }) => Promise<{ ok: boolean; topicKey: string; wakeAtIso: string }>;
+  requestLogin?: (input: LoginRequestInput) => Promise<LoginResolveResult>;
 }
 
 export interface CapabilityServerPort {

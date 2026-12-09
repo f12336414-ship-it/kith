@@ -32,6 +32,8 @@ const SSE_EVENTS: KithEventName[] = [
   'proactive.drafted',
   'evolution.updated',
   'system.emergency_stop',
+  'login.requested',
+  'login.resolved',
 ];
 
 export class WebChannel implements ChannelPort {

@@ -1,14 +1,22 @@
 import type {
   ApprovalRecord,
   ArchiveResult,
+  BrowserLaunchResult,
+  CreateWorkstreamInput,
   EvolutionRunRecord,
   ExternalMcpConfig,
+  LoginCompleteInput,
+  LoginRequestInput,
+  LoginRequestRecord,
+  LoginResolveResult,
   ProactiveItem,
   ProactiveSignalInput,
   ProactiveStateRecord,
   ResourceLockRecord,
   SkillDocument,
   SkillSummary,
+  UpdateWorkstreamInput,
+  WorkstreamRecord,
 } from './runtime-types.js';
 import type {
   AcpPreset,
@@ -33,6 +41,12 @@ import type {
   UsageSummary,
 } from './types.js';
 
+export interface BrowserLauncherPort {
+  readonly cdpUrl: string;
+  isRunning(): Promise<boolean>;
+  openUrl(url: string): Promise<BrowserLaunchResult>;
+}
+
 export interface WebChannelHandlers {
   getHistory(limit?: number): ChatMessage[];
   sendMessage(text: string): Promise<{ messageId: string }>;
@@ -42,6 +56,12 @@ export interface WebChannelHandlers {
   dispatchTask(input: DispatchTaskInput): Promise<DispatchTaskResult>;
   cancelTask(taskId: string): Promise<{ cancelled: boolean; task: TaskRecord | null }>;
   readArtifact(relPath: string): string | null;
+  readArtifactBinary?(relPath: string): { contentType: string; data: Buffer } | null;
+  listWorkstreams?(): WorkstreamRecord[];
+  createWorkstream?(input: CreateWorkstreamInput): WorkstreamRecord;
+  updateWorkstream?(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null;
+  triggerWorkstream?(slug: string, note?: string): { accepted: boolean; reason?: string; task?: TaskRecord };
+  ingestWorkstreamEvent?(slug: string, input: { eventId?: string; summary: string; payload?: unknown }): { accepted: boolean; deduplicated?: boolean; reason?: string; task?: TaskRecord };
   listApprovals(): ApprovalRecord[];
   resolveApproval(id: string, decision: 'approved' | 'denied', reason?: string): Promise<ApprovalRecord | null>;
   getCoreMemory(): string;
@@ -93,6 +113,12 @@ export interface WebChannelHandlers {
   deleteAuthProfile(preset: AcpPreset, profileId: string): { deleted: boolean; profiles: AuthProfileInfo[] };
   probeNetwork(proxyUrl?: string): Promise<{ ok: boolean; latencyMs: number; detail: string; actionHint?: string }>;
   testObservability(): Promise<ConnectionTestResult>;
+  openObservabilityUrl?(requestHost?: string, targetPath?: string): Promise<{ location: string; setCookies: string[] }>;
+  listLoginRequests?(): LoginRequestRecord[];
+  createLoginRequest?(input: LoginRequestInput): Promise<LoginResolveResult>;
+  relaunchLoginBrowser?(id: string): Promise<LoginRequestRecord | null>;
+  completeLoginRequest?(id: string, input: LoginCompleteInput): Promise<LoginResolveResult | null>;
+  cancelLoginRequest?(id: string): LoginRequestRecord | null;
   listMaskedSecrets(): MaskedSecretInfo[];
   setSecret(key: string, value: string): Promise<void>;
   removeSecret(key: string): Promise<void>;

@@ -1,0 +1,370 @@
+import { ICONS } from './icons.js';
+import { escapeHtml } from './markdown.js';
+
+export const MEDIA_SITE_TEMPLATES = [
+  { group: '代码托管', id: 'github', name: 'GitHub', url: 'https://github.com/', authMode: 'token', secretPrefix: 'GITHUB', note: '推荐配置 Personal Access Token 或网页登录' },
+  { group: '代码托管', id: 'gitee', name: 'Gitee', url: 'https://gitee.com/', authMode: 'token', secretPrefix: 'GITEE', note: '推荐配置私人令牌 (Token) 或网页登录' },
+  { group: '代码托管', id: 'gitlab', name: 'GitLab', url: 'https://gitlab.com/', authMode: 'token', secretPrefix: 'GITLAB', note: '代码仓库与 CI 平台' },
+
+  { group: '技术 / 图文媒体', id: 'csdn', name: 'CSDN', url: 'https://mp.csdn.net/', authMode: 'browser', secretPrefix: 'CSDN', note: '创作者中心，建议专用浏览器扫码登录' },
+  { group: '技术 / 图文媒体', id: 'zhihu', name: '知乎', url: 'https://www.zhihu.com/creator', authMode: 'browser', secretPrefix: 'ZHIHU', note: '知乎创作中心' },
+  { group: '技术 / 图文媒体', id: 'juejin', name: '掘金', url: 'https://juejin.cn/creator/home', authMode: 'browser', secretPrefix: 'JUEJIN', note: '掘金创作者中心' },
+  { group: '技术 / 图文媒体', id: 'wechat_mp', name: '微信公众号', url: 'https://mp.weixin.qq.com/', authMode: 'browser', secretPrefix: 'WECHAT_MP', note: '公众号后台（微信扫码）' },
+  { group: '技术 / 图文媒体', id: 'xhs', name: '小红书', url: 'https://creator.xiaohongshu.com/', authMode: 'browser', secretPrefix: 'XHS', note: '小红书创作服务平台' },
+  { group: '技术 / 图文媒体', id: 'toutiao', name: '今日头条', url: 'https://mp.toutiao.com/', authMode: 'browser', secretPrefix: 'TOUTIAO', note: '头条号创作平台' },
+  { group: '技术 / 图文媒体', id: 'cnblogs', name: '博客园', url: 'https://i.cnblogs.com/', authMode: 'browser', secretPrefix: 'CNBLOGS', note: '博客园管理后台' },
+  { group: '技术 / 图文媒体', id: 'segmentfault', name: '思否', url: 'https://segmentfault.com/', authMode: 'browser', secretPrefix: 'SEGMENTFAULT', note: 'SegmentFault 技术社区' },
+  { group: '技术 / 图文媒体', id: 'jianshu', name: '简书', url: 'https://www.jianshu.com/', authMode: 'browser', secretPrefix: 'JIANSHU', note: '简书创作平台' },
+  { group: '技术 / 图文媒体', id: 'medium', name: 'Medium', url: 'https://medium.com/', authMode: 'browser', secretPrefix: 'MEDIUM', note: 'Medium 博客平台' },
+  { group: '技术 / 图文媒体', id: 'substack', name: 'Substack', url: 'https://substack.com/', authMode: 'browser', secretPrefix: 'SUBSTACK', note: 'Newsletter 出版平台' },
+
+  { group: '社交 / 视频媒体', id: 'x', name: 'X', url: 'https://x.com/', authMode: 'browser', secretPrefix: 'X', note: '建议专用浏览器登录（需要可用网络代理）' },
+  { group: '社交 / 视频媒体', id: 'bilibili', name: 'B站', url: 'https://member.bilibili.com/', authMode: 'browser', secretPrefix: 'BILIBILI', note: '哔哩哔哩创作中心' },
+  { group: '社交 / 视频媒体', id: 'douyin', name: '抖音创作者', url: 'https://creator.douyin.com/', authMode: 'browser', secretPrefix: 'DOUYIN', note: '抖音创作者服务平台' },
+  { group: '社交 / 视频媒体', id: 'kuaishou', name: '快手创作者', url: 'https://cp.kuaishou.com/', authMode: 'browser', secretPrefix: 'KUAISHOU', note: '快手创作者服务平台' },
+  { group: '社交 / 视频媒体', id: 'youtube', name: 'YouTube Studio', url: 'https://studio.youtube.com/', authMode: 'browser', secretPrefix: 'YOUTUBE', note: 'YouTube 工作室' },
+  { group: '社交 / 视频媒体', id: 'reddit', name: 'Reddit', url: 'https://www.reddit.com/', authMode: 'browser', secretPrefix: 'REDDIT', note: 'Reddit 社区平台' },
+];
+
+function formatShortTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function wireEyeToggle(input, btn) {
+  if (!input || !btn) return;
+  btn.addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    btn.setAttribute('aria-pressed', String(show));
+    btn.setAttribute('aria-label', show ? '隐藏密钥' : '显示密钥');
+    btn.innerHTML = show ? ICONS.eyeOff : ICONS.eye;
+  });
+}
+
+function derivePrefix(name, rawUrl) {
+  const slug = name.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
+  if (slug) return slug;
+  try {
+    const host = new URL(rawUrl).hostname.replace(/^www\./, '').split('.')[0] || 'SITE';
+    return host.toUpperCase().replace(/[^A-Z0-9]+/g, '_').slice(0, 24) || 'SITE';
+  } catch {
+    return 'SITE';
+  }
+}
+
+export function renderSitesPane(pane, settings, secrets, { api, showToast, refresh, onOpenLogin }) {
+  const sites = Array.isArray(settings.sites) ? settings.sites : [];
+  const secMap = Object.fromEntries((secrets || []).map((s) => [s.key, s]));
+  const existingOrigins = new Set(sites.map((s) => { try { return new URL(s.url).origin; } catch { return ''; } }).filter(Boolean));
+  const existingIds = new Set(sites.map((s) => s.id));
+
+  const siteStatus = (s) => {
+    const hasTok = secMap[`${s.secretPrefix}_TOKEN`]?.configured;
+    const hasCred = secMap[`${s.secretPrefix}_COOKIE`]?.configured || secMap[`${s.secretPrefix}_PASSWORD`]?.configured;
+    if (hasTok) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Token' };
+    if (hasCred) return { cls: 'badge-ok', icon: ICONS.check, text: '已存凭据' };
+    if (s.lastVerifiedAt) return { cls: 'badge-ok', icon: ICONS.check, text: `已登录 · ${formatShortTime(s.lastVerifiedAt)}` };
+    return { cls: 'badge-warn', icon: ICONS.alert, text: '待登录' };
+  };
+
+  const groups = ['代码托管', '技术 / 图文媒体', '社交 / 视频媒体'];
+  const templateHtml = groups.map((g) => {
+    const items = MEDIA_SITE_TEMPLATES.filter((t) => t.group === g);
+    return `
+      <div class="site-template-group">
+        <span class="field-hint">${escapeHtml(g)}</span>
+        <div class="site-template-chips">
+          ${items.map((t) => {
+            let tOrigin = '';
+            try { tOrigin = new URL(t.url).origin; } catch {}
+            const added = existingIds.has(t.id) || (tOrigin && existingOrigins.has(tOrigin));
+            return `<button type="button" class="chip-btn" data-tpl-id="${escapeHtml(t.id)}" ${added ? 'disabled' : ''}>${added ? '✓ ' : '+ '}${escapeHtml(t.name)}</button>`;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  pane.innerHTML = `
+    <div class="site-list">
+      ${sites.length === 0 ? '<p class="muted small">尚未配置站点，可从下方模板或自定义表单添加。</p>' : sites.map((s, idx) => {
+        const st = siteStatus(s);
+        const panelId = `site-cred-panel-${idx}`;
+        const tokId = `site-tok-${idx}`;
+        const usrId = `site-usr-${idx}`;
+        const pwdId = `site-pwd-${idx}`;
+        const ckId = `site-ck-${idx}`;
+        return `
+          <div class="site-card" data-site-id="${escapeHtml(s.id)}">
+            <div class="site-card-head">
+              <div class="row-actions">
+                <strong>${escapeHtml(s.name)}</strong>
+                <span class="badge-pill">${s.authMode === 'token' ? 'Token 优先' : '浏览器登录'}</span>
+                <span class="badge-pill ${st.cls}">${st.icon}<span>${escapeHtml(st.text)}</span></span>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn btn-sm btn-primary" data-site-open="${escapeHtml(s.id)}">打开 / 登录</button>
+                <button type="button" class="btn btn-sm" aria-expanded="false" aria-controls="${panelId}" data-site-cred-btn="${panelId}">配 Token / 凭据</button>
+                <button type="button" class="btn btn-sm btn-danger" data-site-del="${escapeHtml(s.id)}">删除</button>
+              </div>
+            </div>
+            <div class="site-url">${escapeHtml(s.url)}</div>
+            ${s.note ? `<div class="field-hint">${escapeHtml(s.note)}</div>` : ''}
+            <div id="${panelId}" class="hidden">
+              <form class="site-inline-form stack-form" method="POST" action="/api/secrets" aria-label="配置 ${escapeHtml(s.name)} 凭据">
+                ${s.authMode === 'token' ? `
+                  <div class="field">
+                    <label for="${tokId}">Personal Access Token / 令牌</label>
+                    <div class="pw-wrap">
+                      <input id="${tokId}" name="token" type="password" autocomplete="new-password" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="留空保留已存 (${escapeHtml(s.secretPrefix)}_TOKEN)" />
+                      <button type="button" class="icon-btn" data-eye-for="${tokId}" aria-pressed="false" aria-label="显示密钥">${ICONS.eye}</button>
+                    </div>
+                  </div>
+                ` : ''}
+                <div class="field">
+                  <label for="${usrId}">账号 / 邮箱</label>
+                  <input id="${usrId}" name="username" type="text" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="可选 (${escapeHtml(s.secretPrefix)}_USERNAME)" />
+                </div>
+                <div class="field">
+                  <label for="${pwdId}">密码</label>
+                  <div class="pw-wrap">
+                    <input id="${pwdId}" name="password" type="password" autocomplete="current-password" placeholder="可选 (${escapeHtml(s.secretPrefix)}_PASSWORD)" />
+                    <button type="button" class="icon-btn" data-eye-for="${pwdId}" aria-pressed="false" aria-label="显示密钥">${ICONS.eye}</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="${ckId}">Cookie 字符串（可选）</label>
+                  <textarea id="${ckId}" name="cookie" rows="2" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="可选 (${escapeHtml(s.secretPrefix)}_COOKIE)"></textarea>
+                </div>
+                <div class="row-actions">
+                  <button type="submit" class="btn btn-sm btn-primary">保存凭据</button>
+                  <button type="button" class="btn btn-sm" data-close-cred="${panelId}">收起</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }).join('')}
+    </div>
+
+    <details class="group-details" open>
+      <summary>媒体与常用平台快捷扩展（${MEDIA_SITE_TEMPLATES.length} 个）</summary>
+      <div class="stack-form">
+        <div class="row-actions">
+          <button type="button" id="btn-add-all-media" class="btn btn-sm">一键补齐全部媒体</button>
+          <span class="field-hint">点击单个平台按钮会先填入下方表单，或点一键补齐全部。</span>
+        </div>
+        ${templateHtml}
+      </div>
+    </details>
+
+    <form id="add-site-form" class="stack-form" method="POST" action="/api/settings" aria-labelledby="add-site-legend">
+      <fieldset class="group">
+        <legend id="add-site-legend">添加或扩展网站</legend>
+        <div class="field">
+          <label for="site-new-name">网站名称</label>
+          <input id="site-new-name" name="name" type="text" required enterkeyhint="next" placeholder="例如: 知乎" />
+        </div>
+        <div class="field">
+          <label for="site-new-url">网站 / 登录链接</label>
+          <input id="site-new-url" name="url" type="url" required autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" placeholder="https://www.zhihu.com/creator" />
+        </div>
+        <div class="field">
+          <span class="field-hint">认证方式</span>
+          <div class="site-radio-row">
+            <label><input type="radio" name="authMode" value="browser" checked /> 浏览器登录（扫码 / 短信 / Cookie）</label>
+            <label><input type="radio" name="authMode" value="token" /> Token 优先</label>
+          </div>
+        </div>
+        <div class="field">
+          <label for="site-new-prefix">密钥前缀（可选）</label>
+          <input id="site-new-prefix" name="secretPrefix" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" placeholder="例如: ZHIHU（留空自动生成）" />
+        </div>
+        <div>
+          <button type="submit" id="btn-add-site" class="btn btn-primary">添加到绑定列表</button>
+        </div>
+      </fieldset>
+    </form>
+  `;
+
+  pane.querySelectorAll('[data-eye-for]').forEach((btn) => {
+    wireEyeToggle(pane.querySelector(`#${btn.dataset.eyeFor}`), btn);
+  });
+
+  pane.querySelectorAll('[data-site-cred-btn]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const panel = pane.querySelector(`#${btn.dataset.siteCredBtn}`);
+      const opening = panel.classList.contains('hidden');
+      panel.classList.toggle('hidden', !opening);
+      btn.setAttribute('aria-expanded', String(opening));
+    });
+  });
+
+  pane.querySelectorAll('[data-close-cred]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.closeCred;
+      pane.querySelector(`#${id}`)?.classList.add('hidden');
+      pane.querySelector(`[data-site-cred-btn="${id}"]`)?.setAttribute('aria-expanded', 'false');
+    });
+  });
+
+  pane.querySelectorAll('.site-inline-form').forEach((form, idx) => {
+    const s = sites[idx];
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const sub = form.querySelector('button[type="submit"]');
+      sub.disabled = true;
+      sub.textContent = '保存中...';
+      try {
+        const pairs = [
+          ['TOKEN', form.querySelector('[name="token"]')?.value.trim()],
+          ['USERNAME', form.querySelector('[name="username"]')?.value.trim()],
+          ['PASSWORD', form.querySelector('[name="password"]')?.value],
+          ['COOKIE', form.querySelector('[name="cookie"]')?.value.trim()],
+        ];
+        let count = 0;
+        for (const [suf, val] of pairs) {
+          if (val) {
+            await api('/api/secrets', {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ key: `${s.secretPrefix}_${suf}`, value: val }),
+            });
+            count += 1;
+          }
+        }
+        showToast(count > 0 ? `已保存 ${s.name} 的 ${count} 项凭据` : '未填写新凭据');
+        await refresh();
+      } finally {
+        sub.disabled = false;
+        sub.textContent = '保存凭据';
+      }
+    });
+  });
+
+  pane.querySelectorAll('[data-site-open]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const s = sites.find((item) => item.id === btn.dataset.siteOpen);
+      if (!s) return;
+      btn.disabled = true;
+      btn.textContent = '正在拉起...';
+      try {
+        const { result } = await api('/api/login-requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ site: s.name, url: s.url, reason: `打开并登录 ${s.name}`, secretPrefix: s.secretPrefix }),
+        });
+        const listRes = await api('/api/login-requests');
+        const found = (listRes.requests || []).find((r) => r.id === result.requestId);
+        if (found && onOpenLogin) onOpenLogin(found);
+      } catch (err) {
+        showToast(`打开失败：${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '打开 / 登录';
+      }
+    });
+  });
+
+  pane.querySelectorAll('[data-site-del]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.siteDel;
+      const next = sites.filter((s) => s.id !== id);
+      await api('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sites: next }),
+      });
+      showToast('已移除站点绑定');
+      await refresh();
+    });
+  });
+
+  pane.querySelectorAll('[data-tpl-id]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tpl = MEDIA_SITE_TEMPLATES.find((t) => t.id === btn.dataset.tplId);
+      if (!tpl) return;
+      pane.querySelector('#site-new-name').value = tpl.name;
+      pane.querySelector('#site-new-url').value = tpl.url;
+      pane.querySelector('#site-new-prefix').value = tpl.secretPrefix;
+      const radio = pane.querySelector(`#add-site-form input[name="authMode"][value="${tpl.authMode}"]`);
+      if (radio) radio.checked = true;
+      pane.querySelector('#site-new-name').focus();
+    });
+  });
+
+  pane.querySelector('#btn-add-all-media')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const next = [...sites];
+      let added = 0;
+      for (const tpl of MEDIA_SITE_TEMPLATES) {
+        const tOrigin = new URL(tpl.url).origin;
+        const dup = next.some((s) => s.id === tpl.id || (() => { try { return new URL(s.url).origin === tOrigin; } catch { return false; } })());
+        if (!dup) {
+          next.push({ id: tpl.id, name: tpl.name, url: tpl.url, authMode: tpl.authMode, secretPrefix: tpl.secretPrefix, note: tpl.note });
+          added += 1;
+        }
+      }
+      if (added === 0) {
+        showToast('全部预设媒体平台已在列表中');
+        return;
+      }
+      await api('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sites: next }),
+      });
+      showToast(`已补齐 ${added} 个媒体平台`);
+      await refresh();
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  pane.querySelector('#add-site-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const btn = pane.querySelector('#btn-add-site');
+    const name = pane.querySelector('#site-new-name').value.trim();
+    const url = pane.querySelector('#site-new-url').value.trim();
+    const authMode = form.querySelector('input[name="authMode"]:checked')?.value === 'token' ? 'token' : 'browser';
+    const rawPrefix = pane.querySelector('#site-new-prefix').value.trim();
+    let parsed;
+    try {
+      parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('bad protocol');
+    } catch {
+      showToast('请输入有效的 http/https 网址');
+      pane.querySelector('#site-new-url').focus();
+      return;
+    }
+    if (sites.some((s) => s.name.toLowerCase() === name.toLowerCase() || (() => { try { return new URL(s.url).origin === parsed.origin; } catch { return false; } })())) {
+      showToast('该站点名称或网址已在绑定列表中');
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = '添加中...';
+    try {
+      const secretPrefix = rawPrefix ? rawPrefix.toUpperCase().replace(/[^A-Z0-9_]+/g, '_').slice(0, 24) : derivePrefix(name, parsed.toString());
+      const tplMatch = MEDIA_SITE_TEMPLATES.find((t) => { try { return new URL(t.url).origin === parsed.origin; } catch { return false; } });
+      const id = (tplMatch?.id || name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || parsed.hostname.replace(/^www\./, '').split('.')[0]).replace(/^_+|_+$/g, '');
+      const next = [...sites, { id, name, url: parsed.toString(), authMode, secretPrefix, ...(tplMatch?.note ? { note: tplMatch.note } : {}) }];
+      await api('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sites: next }),
+      });
+      showToast(`已添加站点「${name}」`);
+      await refresh();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '添加到绑定列表';
+    }
+  });
+}

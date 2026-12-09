@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
+import { buildBrowserLaunchArgs, resolveBrowserProxyUrl } from '../dist/adapters/browser/local-browser-launcher.js';
 import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { inspectAuthStatus } from '../dist/adapters/config/auth-inspector.js';
@@ -25,8 +26,10 @@ import { WorkspaceBackup } from '../dist/adapters/storage/workspace-backup.js';
 import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
+import { buildPartnerBootstrapPrompt, buildTurnEnvelope } from '../dist/kernel/context-budget.js';
 import { classifyChatEffort, classifyTaskEffort } from '../dist/kernel/effort-router.js';
 import { DoctorService } from '../dist/runtime/doctor.js';
+import { formatBoundSitesSummary, LoginPromptManager } from '../dist/runtime/login-prompt-manager.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
 import { TaskLaneManager } from '../dist/runtime/task-lane.js';
@@ -476,12 +479,23 @@ test('LangfuseObserver verifies health/auth and exports full trace/span/generati
         received.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
         res.setHeader('Content-Type', 'application/json');
         if (req.url === '/api/public/health') return res.end(JSON.stringify({ status: 'OK', version: '4.56.0' }));
-        if (req.url?.startsWith('/api/public/traces')) {
+        if (req.url === '/api/public/projects') {
           if (req.headers.authorization !== `Basic ${Buffer.from('pk-lf-test:sk-lf-test').toString('base64')}`) {
             res.statusCode = 401;
             return res.end('Unauthorized');
           }
-          return res.end(JSON.stringify({ data: [] }));
+          return res.end(JSON.stringify({ data: [{ id: 'local-default', name: '默认项目' }] }));
+        }
+        if (req.url === '/api/auth/csrf') {
+          res.setHeader('Set-Cookie', 'next-auth.csrf-token=csrf123; Path=/; HttpOnly; SameSite=Lax');
+          return res.end(JSON.stringify({ csrfToken: 'csrf123' }));
+        }
+        if (req.url === '/api/auth/callback/credentials' && req.method === 'POST') {
+          res.setHeader('Set-Cookie', [
+            'next-auth.callback-url=http%3A%2F%2F127.0.0.1; Path=/; HttpOnly; SameSite=Lax',
+            'next-auth.session-token=tok_abc; Path=/; Domain=localhost; HttpOnly; SameSite=Lax',
+          ]);
+          return res.end(JSON.stringify({ url: `http://127.0.0.1:${port}/` }));
         }
         if (req.url === '/api/public/ingestion') {
           res.statusCode = 207;
@@ -514,7 +528,23 @@ test('LangfuseObserver verifies health/auth and exports full trace/span/generati
       secrets.set('LANGFUSE_SECRET_KEY', 'sk-lf-test');
       const okRes = await observer.testConnection();
       assert.equal(okRes.ok, true);
+      assert.match(okRes.detail, /默认项目/);
       assert.match(observer.getTraceUrl('trace_123'), /\/trace\/trace_123$/);
+
+      const noCreds = await observer.createAutoLoginRedirect('127.0.0.1:3190', '/trace/trace_123');
+      assert.equal(noCreds.location, `http://127.0.0.1:${port}/trace/trace_123`);
+      assert.deepEqual(noCreds.setCookies, []);
+
+      secrets.set('LANGFUSE_UI_EMAIL', 'admin@local.invalid');
+      secrets.set('LANGFUSE_UI_PASSWORD', 'pass-123');
+      const autoLogin = await observer.createAutoLoginRedirect('localhost:3190', '/trace/trace_123');
+      assert.equal(autoLogin.location, `http://localhost:${port}/trace/trace_123`);
+      assert.equal(autoLogin.setCookies.length, 1);
+      assert.match(autoLogin.setCookies[0], /^next-auth\.session-token=tok_abc/);
+      assert.doesNotMatch(autoLogin.setCookies[0], /Domain=/i);
+
+      const safeSanitized = await observer.createAutoLoginRedirect('127.0.0.1:3190', '//evil.example');
+      assert.equal(safeSanitized.location, `http://127.0.0.1:${port}/`);
 
       const exp = await observer.recordTurnTrace({
         traceId: 'trace_123',
@@ -650,4 +680,229 @@ test('adaptive effort router and resolveEffortModelId scale thinking tier by dif
   assert.equal(resolveEffortModelId('gemini-4-neon-low', available, 'high', 'gemini-4-neon'), 'gemini-4-neon-high');
   assert.equal(resolveEffortModelId('gemini-4-neon-low', available, 'high', 'gemini-4-neon-medium'), 'gemini-4-neon-medium');
   assert.equal(resolveEffortModelId('claude-opus-5-5-high', ['claude-opus-5-5-low', 'claude-opus-5-5-high'], 'medium'), 'claude-opus-5-5-low');
+});
+
+test('LoginPromptManager, kith_request_login, and WebChannel login endpoints handle popup flow without leaking secrets', async () => {
+  await withTempWs(async (ws) => {
+    const bus = new EventBus();
+    const secrets = new SecretsStore(ws);
+    const emitted = [];
+    bus.on('login.requested', (p) => emitted.push(['requested', p]));
+    bus.on('login.resolved', (p) => emitted.push(['resolved', p]));
+
+    let browserCalls = 0;
+    const browserStub = {
+      cdpUrl: 'http://127.0.0.1:9222',
+      async isRunning() { return true; },
+      async openUrl(url) {
+        browserCalls += 1;
+        return { launched: true, alreadyRunning: browserCalls > 1, cdpUrl: this.cdpUrl, message: `opened:${url}` };
+      },
+    };
+    const manager = new LoginPromptManager(browserStub, secrets, { async notify() {} }, bus);
+
+    await assert.rejects(() => manager.request({ site: 'Bad', url: 'javascript:alert(1)', reason: 'xss' }), /Unsupported login URL/);
+    await assert.rejects(() => manager.request({ site: 'BadFile', url: 'file:///etc/passwd', reason: 'lfi' }), /Unsupported login URL/);
+
+    const waiter = manager.request({ site: 'CSDN', url: 'https://mp.csdn.net/', reason: 'Need login', waitForCompletion: true, timeoutMs: 5000 });
+    await new Promise((r) => setTimeout(r, 20));
+    const pending = manager.listPending();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].secretPrefix, 'CSDN');
+
+    // Deduplicate concurrent request to same origin
+    const dup = await manager.request({ site: 'CSDN2', url: 'https://mp.csdn.net/mp_blog', reason: 'Same origin', waitForCompletion: false });
+    assert.equal(dup.requestId, pending[0].id);
+
+    const completed = await manager.complete(pending[0].id, {
+      username: 'author@example.com',
+      password: 'super-secret-pw-99',
+      cookie: 'SESSION=secret_cookie_val',
+    });
+    const waited = await waiter;
+    assert.equal(completed.status, 'completed');
+    assert.equal(waited.status, 'completed');
+    assert.deepEqual(completed.savedSecretKeys, ['CSDN_USERNAME', 'CSDN_PASSWORD', 'CSDN_COOKIE']);
+    assert.equal(secrets.get('CSDN_PASSWORD'), 'super-secret-pw-99');
+    assert.doesNotMatch(JSON.stringify({ emitted, completed, waited }), /super-secret-pw-99|secret_cookie_val|author@example\.com/);
+
+    // Cancel path
+    const cancelWait = manager.request({ site: 'GitHub', url: 'https://github.com/login', reason: 'Push auth', waitForCompletion: true, timeoutMs: 5000 });
+    await new Promise((r) => setTimeout(r, 20));
+    const gh = manager.listPending()[0];
+    manager.cancel(gh.id);
+    assert.equal((await cancelWait).status, 'cancelled');
+
+    // kith_request_login internal tool spec
+    const specs = createInternalToolSpecs({
+      memorySearch: async () => ({ memories: [], lessons: [] }),
+      memorySave: async () => ({ ok: true, detail: 'ok' }),
+      dispatchTask: async () => { throw new Error('unused'); },
+      inspectTask: async () => null,
+      cancelTask: async () => ({ cancelled: false, task: null }),
+      requestLogin: (input) => manager.request(input),
+    });
+    const loginSpec = specs.find((s) => s.name === 'kith_request_login');
+    assert.ok(loginSpec);
+    const toolRes = await loginSpec.execute({ site: 'CSDN', url: 'https://mp.csdn.net/', reason: 'Draft', waitForCompletion: false });
+    assert.equal(toolRes.status, 'pending');
+
+    // WebChannel endpoints
+    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const rt = new SqliteRuntimeStore(store.getRawDb());
+    const mem = new MemoryService(ws, store, bus, false);
+    mem.init();
+    const settings = new SettingsStore(ws);
+    const oauthMgr = new OAuthManager(ws, settings);
+    const locks = new ResourceLockManager(rt);
+    const stubEngine = { name: 'stub', async createSession() { throw new Error('unused'); }, async dispose() {} };
+    const web = new WebChannel(
+      path.resolve('web'),
+      {
+        getHistory: () => [], sendMessage: async () => ({ messageId: 'm1' }),
+        stopActive: async () => ({ stopped: false }), emergencyStopAll: async () => ({ stoppedChat: false, cancelledTasks: 0 }),
+        listTasks: () => [], dispatchTask: async () => { throw new Error('unused'); }, cancelTask: async () => ({ cancelled: false, task: null }),
+        readArtifact: () => null, listApprovals: () => [], resolveApproval: async () => null,
+        getCoreMemory: () => '', saveCoreMemory: () => {}, getInboxMemory: () => '',
+        listProjects: () => [], readProject: () => '', writeProject: () => {},
+        searchMemory: async () => ({ memories: [], lessons: [] }), listLessons: () => [], deleteLesson: () => false,
+        forgetTopic: async () => ({ removedCount: 0 }), listMemoryHistory: () => [], getMemoryDiff: () => '', revertMemoryCommit: () => false,
+        listSkills: () => [], readSkill: () => null, listProactive: () => ({ items: [], topics: [] }),
+        ingestSignal: async () => ({ accepted: false, delivered: false }), ackProactive: () => {},
+        listEvolutionRuns: () => [], createL1Skill: async () => { throw new Error('unused'); },
+        approveL3Run: async () => { throw new Error('unused'); }, rejectL3Run: async () => { throw new Error('unused'); },
+        getUsageSummary: () => store.summary(), runMaintenance: () => store.runMaintenance(), runArchive: () => ({ archivedMessages: 0, archivedTasks: 0, archivePaths: [] }),
+        getSettings: () => settings.get(), updateSettings: async (p) => settings.update(p),
+        detectClis: () => [], getAuthStatus: () => inspectAuthStatus(settings.get(), secrets, ws),
+        authorizeAndTest: async () => { throw new Error('unused'); },
+        listAuthProfiles: () => [], startOAuthFlow: async () => { throw new Error('unused'); }, getOAuthFlow: () => null,
+        submitOAuthCode: async () => { throw new Error('unused'); }, cancelOAuthFlow: () => ({ cancelled: false }),
+        selectAuthProfile: async () => { throw new Error('unused'); }, deleteAuthProfile: () => ({ deleted: false, profiles: [] }),
+        probeNetwork: async () => ({ ok: true, latencyMs: 1, detail: 'ok' }), testObservability: async () => ({ ok: true, engine: 'langfuse', latencyMs: 1, detail: 'ok' }),
+        listLoginRequests: () => manager.listPending(),
+        createLoginRequest: (inp) => manager.request(inp),
+        relaunchLoginBrowser: (id) => manager.relaunchBrowser(id),
+        completeLoginRequest: (id, inp) => manager.complete(id, inp),
+        cancelLoginRequest: (id) => manager.cancel(id),
+        listMaskedSecrets: () => [], setSecret: async () => {}, removeSecret: async () => {},
+        testEngineConnection: async () => ({ ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }),
+        listExternalMcps: () => [], saveExternalMcps: () => {}, runDoctor: async () => ({ checkedAt: '', overallOk: true, checks: [] }),
+        exportBackup: async () => ({ filename: 'a.tar.gz', buffer: Buffer.alloc(0) }),
+        getStatus: () => ({ engine: 'stub', activeSessionId: null, busy: false, activeLocks: locks.listActive() }),
+      },
+      bus,
+      0
+    );
+    await web.start();
+    const base = `http://127.0.0.1:${web.getPort()}`;
+    const listRes = await (await fetch(`${base}/api/login-requests`)).json();
+    assert.equal(listRes.requests.length, 1);
+
+    const createRes = await fetch(`${base}/api/login-requests`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ site: 'X', url: 'https://x.com/i/flow/login', reason: 'Post', autoLaunch: false }),
+    });
+    assert.equal(createRes.status, 200);
+    const createdJson = await createRes.json();
+    assert.equal(createdJson.result.status, 'pending');
+
+    await web.stop();
+    manager.dispose();
+    oauthMgr.dispose();
+    store.close();
+  });
+});
+
+test('SettingsStore seeds default sites, sanitizes updates, tracks lastVerifiedAt, and formats bound sites summary', async () => {
+  await withTempWs(async (ws) => {
+    const settings = new SettingsStore(ws);
+    const secrets = new SecretsStore(ws);
+    const bus = new EventBus();
+
+    const initialSites = settings.get().sites ?? [];
+    assert.deepEqual(initialSites.map((s) => s.id), ['github', 'gitee', 'csdn', 'x']);
+
+    // Sanitize strips invalid protocols and normalizes custom entries
+    const updated = settings.update({
+      sites: [
+        ...initialSites,
+        { id: '', name: '知乎', url: 'https://www.zhihu.com/creator', authMode: 'browser', secretPrefix: '' },
+        { id: 'bad', name: 'XSS', url: 'javascript:alert(1)', authMode: 'browser', secretPrefix: 'BAD' },
+      ],
+    });
+    assert.equal(updated.sites.length, 5);
+    assert.equal(updated.sites[4].name, '知乎');
+    assert.equal(updated.sites[4].secretPrefix, 'ZHIHU');
+
+    // LoginPromptManager updates lastVerifiedAt on matching site when complete() runs
+    const browserStub = {
+      cdpUrl: 'http://127.0.0.1:9222',
+      async isRunning() { return true; },
+      async openUrl() { return { launched: true, alreadyRunning: true, cdpUrl: this.cdpUrl, message: 'ok' }; },
+    };
+    const mgr = new LoginPromptManager(browserStub, secrets, { async notify() {} }, bus, undefined, settings);
+    await mgr.request({ site: 'CSDN', url: 'https://mp.csdn.net/', reason: 'Draft', waitForCompletion: false });
+    const csdnReq = mgr.listPending()[0];
+    await mgr.complete(csdnReq.id, {});
+    const afterSites = settings.get().sites ?? [];
+    assert.ok(afterSites.find((s) => s.id === 'csdn')?.lastVerifiedAt);
+
+    secrets.set('GITHUB_TOKEN', 'ghp_secret_value_should_not_appear');
+    const summary = formatBoundSitesSummary(afterSites, (k) => Boolean(secrets.get(k)));
+    assert.match(summary, /GitHub\[token\]=https:\/\/github\.com\/\(已存凭据\)/);
+    assert.match(summary, /CSDN\[browser\]=https:\/\/mp\.csdn\.net\/\(已浏览器登录\)/);
+    assert.match(summary, /X\[browser\]=https:\/\/x\.com\/\(待登录\)/);
+    assert.match(summary, /知乎\[browser\]=https:\/\/www\.zhihu\.com\/creator\(待登录\)/);
+    assert.doesNotMatch(summary, /ghp_secret_value_should_not_appear/);
+
+    // Explicit empty array clears sites
+    assert.deepEqual(settings.update({ sites: [] }).sites, []);
+    mgr.dispose();
+  });
+});
+
+test('LocalBrowserLauncher resolves configured or env proxy and injects Chromium proxy flags safely', () => {
+  assert.equal(resolveBrowserProxyUrl('http://127.0.0.1:17897', { HTTPS_PROXY: 'http://10.0.0.1:8080' }), 'http://127.0.0.1:17897');
+  assert.equal(resolveBrowserProxyUrl('', { https_proxy: 'socks5h://127.0.0.1:1080' }), 'socks5h://127.0.0.1:1080');
+  assert.equal(resolveBrowserProxyUrl('javascript:alert(1)', {}), undefined);
+
+  const withProxy = buildBrowserLaunchArgs({ cdpPort: 9222, profileDir: '/tmp/prof', url: 'https://x.com/', proxyUrl: 'http://127.0.0.1:17897' });
+  assert.equal(withProxy.includes('--proxy-server=http://127.0.0.1:17897'), true);
+  assert.equal(withProxy.includes('--proxy-bypass-list=127.0.0.1;localhost'), true);
+  assert.equal(withProxy.at(-1), 'https://x.com/');
+
+  const plain = buildBrowserLaunchArgs({ cdpPort: 9222, profileDir: '/tmp/prof', url: 'https://x.com/' });
+  assert.equal(plain.some((a) => a.startsWith('--proxy-server=')), false);
+});
+
+test('SettingsStore persists persona and context-budget injects partner voice without truncating by identity slot', async () => {
+  await withTempWs((ws) => {
+    const settings = new SettingsStore(ws);
+    assert.equal(settings.get().persona?.tonePreset, 'default');
+    const style = '用《海绵宝宝》里派大星的语气与我对话，称呼我为「蟹老板」，核心技术判断保持准确靠谱。';
+    const updated = settings.update({
+      persona: { assistantName: '派大星Kith', userName: '  蟹老板  ', tonePreset: 'patrick', stylePrompt: style },
+    });
+    assert.equal(updated.persona?.userName, '蟹老板');
+    assert.equal(updated.persona?.tonePreset, 'patrick');
+
+    const reloaded = new SettingsStore(ws).get();
+    assert.equal(reloaded.persona?.assistantName, '派大星Kith');
+    assert.equal(reloaded.persona?.userName, '蟹老板');
+
+    const boot = buildPartnerBootstrapPrompt({
+      coreMemory: '# Core',
+      activeTasks: [],
+      capabilities: [],
+      persona: reloaded.persona,
+    });
+    assert.match(boot, /## Partner Voice & Addressing/);
+    assert.match(boot, /Always address the user as "蟹老板"/);
+    assert.match(boot, /派大星的语气/);
+
+    const env = buildTurnEnvelope('检查一下任务', [], reloaded.persona);
+    assert.match(env, /\[Voice cue: address user as "蟹老板"/);
+    assert.match(env, /检查一下任务$/);
+  });
 });

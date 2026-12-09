@@ -1,0 +1,187 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { SkillLoader } from '../dist/adapters/capabilities/skill-loader.js';
+import { WebChannel } from '../dist/adapters/channels/web-channel.js';
+import { SqliteProactiveStore } from '../dist/adapters/storage/sqlite-proactive-store.js';
+import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
+import { MemoryService } from '../dist/domain/memory/memory-service.js';
+import { EventBus } from '../dist/kernel/event-bus.js';
+import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+
+function withTempWs(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-ws-test-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
+    });
+}
+
+function createHarness(ws) {
+  const bus = new EventBus();
+  const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+  const mem = new MemoryService(ws, store, bus, false);
+  mem.init();
+  const tasks = new TaskStoreService(store, bus);
+  const pStore = new SqliteProactiveStore(store.getRawDb());
+  const proactive = new ProactiveEngine(pStore, mem, { notify: async () => {} }, bus);
+  const skills = new SkillLoader(ws);
+  const workstreams = new WorkstreamService(ws, mem, tasks, proactive, skills);
+  return { bus, store, mem, tasks, proactive, skills, workstreams };
+}
+
+test('WorkstreamService parses legacy markdown, scopes tasks/artifacts/skills/wakeup, and isolates explicit projects', async () => {
+  await withTempWs((ws) => {
+    const { store, mem, tasks, proactive, workstreams } = createHarness(ws);
+
+    mem.writeProject(
+      'x-csdn-ops',
+      [
+        '# X & CSDN 双平台运营项目',
+        '',
+        '## 当前阶段重点：先启动 CSDN',
+        '以当前 **Kith 项目**为核心案例，输出 0-1 教学专栏连载。',
+        '',
+        '## 当前进展',
+        '- 已产出第 1 篇草稿与总纲。',
+        '',
+        '## 下一步',
+        '1. 审校第 1 篇草稿并定时巡检评论区。',
+      ].join('\n')
+    );
+    mem.writeProject('other-ops', '---\nstatus: paused\nplatform: GitHub\n---\n\n# 开源维护\n\n## 目标\n维护仓库。\n');
+
+    fs.mkdirSync(path.join(ws, 'artifacts', 'csdn'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'artifacts', 'csdn', 'ep01.md'), '# Episode 1\nBody', 'utf8');
+    fs.writeFileSync(path.join(ws, 'artifacts', 'csdn', 'shot.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+    fs.mkdirSync(path.join(ws, 'skills', 'csdn-kith-tutorial-ops'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'skills', 'csdn-kith-tutorial-ops', 'SKILL.md'),
+      '---\nname: csdn-kith-tutorial-ops\ndescription: CSDN tutorial workflow\nscope: channel:csdn\n---\n\nSOP body',
+      'utf8'
+    );
+
+    tasks.dispatchTask({ kind: 'content-ops', title: 'CSDN 第1篇定稿并保存草稿', payload: { topic: 'ep1' } });
+    tasks.dispatchTask({ kind: 'sandbox', title: 'WSL2 Deploy Smoke Test', payload: { sandboxCommand: 'echo ok' } });
+    tasks.dispatchTask({ kind: 'research', title: 'Misleading CSDN keyword assigned elsewhere', project: 'other-ops', payload: {} });
+
+    proactive.scheduleWakeup({ topicKey: 'csdn-comments', note: '巡检 CSDN 首篇评论区', wakeAtIso: '2026-12-10T09:00:00.000Z' });
+
+    const list = workstreams.listWorkstreams();
+    const csdn = list.find((w) => w.slug === 'x-csdn-ops');
+    assert.ok(csdn);
+    assert.equal(csdn.title, 'X & CSDN 双平台运营项目');
+    assert.equal(csdn.status, 'active');
+    assert.ok(csdn.focus.includes('Kith 项目'));
+    assert.ok(csdn.nextStep.includes('审校第 1 篇草稿'));
+    assert.equal(csdn.totalRunCount, 1);
+    assert.equal(csdn.recentRuns[0].kind, 'content-ops');
+    assert.equal(csdn.artifacts.length, 2);
+    assert.equal(csdn.artifacts.some((a) => a.relPath === 'artifacts/csdn/shot.png' && a.kind === 'image'), true);
+    assert.equal(csdn.skills.length, 1);
+    assert.equal(csdn.skills[0].id, 'csdn-kith-tutorial-ops');
+    assert.equal(csdn.nextWakeup?.topicKey, 'csdn-comments');
+
+    const other = list.find((w) => w.slug === 'other-ops');
+    assert.equal(other?.status, 'paused');
+    assert.equal(other?.totalRunCount, 1);
+    store.close();
+  });
+});
+
+test('WorkstreamService createWorkstream, updateWorkstream, binary read guards, and startup waiting_approval recovery', async () => {
+  await withTempWs((ws) => {
+    const { store, tasks, workstreams } = createHarness(ws);
+
+    const created = workstreams.createWorkstream({
+      title: '纯中文运营计划',
+      platforms: ['知乎', 'CSDN'],
+      cadence: '每周一篇',
+      goal: '持续输出真实实战文章。',
+      nextStep: '梳理本周选题。',
+    });
+    assert.match(created.slug, /^work-[a-f0-9]{6}$/);
+    assert.equal(created.status, 'active');
+
+    const updated = workstreams.updateWorkstream(created.slug, { status: 'paused', cadence: '双周一篇' });
+    assert.equal(updated?.status, 'paused');
+    assert.equal(updated?.cadence, '双周一篇');
+    assert.ok(updated?.rawContent.includes('持续输出真实实战文章。'));
+
+    fs.mkdirSync(path.join(ws, 'artifacts', 'demo'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'artifacts', 'demo', 'ok.png'), Buffer.from([137, 80, 78, 71]));
+    fs.writeFileSync(path.join(ws, 'artifacts', 'demo', 'note.md'), 'hi');
+    assert.equal(workstreams.readArtifactBinary('artifacts/demo/ok.png')?.contentType, 'image/png');
+    assert.equal(workstreams.readArtifactBinary('artifacts/demo/note.md'), null);
+    assert.equal(workstreams.readArtifactBinary('../secrets.env'), null);
+
+    const tWait = tasks.dispatchTask({ kind: 'content-ops', title: 'Interrupted approval task', project: created.slug, payload: {} }).task;
+    assert.equal(JSON.parse(tWait.payloadJson).project, created.slug);
+    store.updateStatus(tWait.id, 'waiting_approval');
+    const rec = tasks.reconcileOnStartup();
+    assert.equal(rec.needsCheckIds.includes(tWait.id), true);
+    assert.equal(tasks.inspectTask(tWait.id)?.status, 'needs_human_check');
+    store.close();
+  });
+});
+
+test('WebChannel exposes workstreams CRUD, skill lookup, and binary artifact endpoints', async () => {
+  await withTempWs(async (ws) => {
+    const { bus, store, skills, workstreams } = createHarness(ws);
+    fs.mkdirSync(path.join(ws, 'artifacts', 'web'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'artifacts', 'web', 'preview.png'), Buffer.from([137, 80, 78, 71]));
+    fs.mkdirSync(path.join(ws, 'skills', 'demo-skill'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'skills', 'demo-skill', 'SKILL.md'), '---\nname: Demo Skill\ndescription: d\nscope: general\n---\nBody', 'utf8');
+
+    const handlers = new Proxy(
+      {
+        listWorkstreams: () => workstreams.listWorkstreams(),
+        createWorkstream: (i) => workstreams.createWorkstream(i),
+        updateWorkstream: (s, p) => workstreams.updateWorkstream(s, p),
+        readArtifact: (r) => store.readArtifact(r),
+        readArtifactBinary: (r) => workstreams.readArtifactBinary(r),
+        readSkill: (id) => skills.readSkill(id),
+        listSkills: () => skills.listSkills(),
+      },
+      { get: (t, k) => (k in t ? t[k] : () => []) }
+    );
+
+    const web = new WebChannel(path.resolve('web'), handlers, bus, 0);
+    await web.start();
+    try {
+      const base = `http://127.0.0.1:${web.getPort()}`;
+      const createRes = await fetch(`${base}/api/workstreams`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Web 测试工作流', platforms: ['CSDN'], artifactDir: 'web' }),
+      });
+      assert.equal(createRes.status, 200);
+      const { workstream } = await createRes.json();
+      assert.equal(workstream.artifacts.length, 1);
+
+      const listRes = await fetch(`${base}/api/workstreams`);
+      assert.equal((await listRes.json()).workstreams.length, 1);
+
+      const patchRes = await fetch(`${base}/api/workstreams/${encodeURIComponent(workstream.slug)}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'archived' }),
+      });
+      assert.equal((await patchRes.json()).workstream.status, 'archived');
+
+      const skillRes = await fetch(`${base}/api/skills?id=demo-skill`);
+      assert.equal((await skillRes.json()).skill.name, 'Demo Skill');
+
+      const imgRes = await fetch(`${base}/api/artifacts?path=artifacts/web/preview.png&raw=1`);
+      assert.equal(imgRes.status, 200);
+      assert.equal(imgRes.headers.get('content-type'), 'image/png');
+      assert.equal(imgRes.headers.get('x-content-type-options'), 'nosniff');
+    } finally {
+      await web.stop();
+      store.close();
+    }
+  });
+});

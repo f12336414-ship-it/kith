@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
+import { LocalBrowserLauncher } from './adapters/browser/local-browser-launcher.js';
 import { ExternalMcpManager } from './adapters/capabilities/mcp-manager.js';
 import { SkillLoader } from './adapters/capabilities/skill-loader.js';
 import { CompositeNotifier, ImNotifier } from './adapters/channels/im-notifier.js';
@@ -28,18 +29,18 @@ import { MemoryService } from './domain/memory/memory-service.js';
 import { EventBus } from './kernel/event-bus.js';
 import { ChatLane } from './runtime/chat-lane.js';
 import { DoctorService } from './runtime/doctor.js';
+import { formatBoundSitesSummary, LoginPromptManager } from './runtime/login-prompt-manager.js';
 import { ProactiveEngine } from './runtime/proactive.js';
 import { ResourceLockManager } from './runtime/resource-lock.js';
 import { TaskLaneManager } from './runtime/task-lane.js';
 import { TaskStoreService } from './runtime/task-store-service.js';
+import { WorkstreamRuntime } from './runtime/workstream-runtime.js';
+import { WorkstreamService } from './runtime/workstream-service.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_DIR = process.env.KITH_WORKSPACE_DIR ? path.resolve(process.env.KITH_WORKSPACE_DIR) : path.join(ROOT_DIR, 'workspace');
 const WEB_DIR = path.join(ROOT_DIR, 'web');
-const KNOWN_SECRET_KEYS = [
-  'GEMINI_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GOOGLE_API_KEY',
-  'FEISHU_WEBHOOK_URL', 'TELEGRAM_BOT_TOKEN', 'LANGFUSE_PUBLIC_KEY', 'LANGFUSE_SECRET_KEY',
-];
+const KNOWN_SECRET_KEYS = ['GEMINI_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GOOGLE_API_KEY', 'FEISHU_WEBHOOK_URL', 'TELEGRAM_BOT_TOKEN', 'LANGFUSE_PUBLIC_KEY', 'LANGFUSE_SECRET_KEY', 'LANGFUSE_UI_EMAIL', 'LANGFUSE_UI_PASSWORD'];
 
 async function bootstrap(): Promise<void> {
   const eventBus = new EventBus();
@@ -62,10 +63,23 @@ async function bootstrap(): Promise<void> {
   const locks = new ResourceLockManager(runtimeStore);
   const tasks = new TaskStoreService(store, eventBus);
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, proactiveStore, sandbox, eventBus);
-  const proactive = new ProactiveEngine(proactiveStore, memory, notifier, eventBus);
+  let workstreamRuntimeRef: WorkstreamRuntime | null = null;
+  const proactive = new ProactiveEngine(proactiveStore, memory, notifier, eventBus, undefined, (w) => workstreamRuntimeRef?.onWakeup(w) ?? false);
+  const workstreams = new WorkstreamService(WORKSPACE_DIR, memory, tasks, proactive, skillLoader);
   tasks.reconcileOnStartup();
+  const workstreamRuntime = new WorkstreamRuntime(WORKSPACE_DIR, workstreams, tasks, proactive, proactiveStore, notifier, eventBus);
+  workstreamRuntimeRef = workstreamRuntime;
+  workstreamRuntime.start();
 
   let taskLaneRef: TaskLaneManager | null = null;
+  let chatLaneRef: ChatLane | null = null;
+  const browserLauncher = new LocalBrowserLauncher(WORKSPACE_DIR, undefined, () => settings.get().network.proxyUrl);
+  const loginPrompts = new LoginPromptManager(browserLauncher, secrets, notifier, eventBus, (rec, res) => {
+    if (!workstreamRuntime.hasLoginWaiter(rec.site) && !chatLaneRef?.getStatus().busy) {
+      const extra = res.savedSecretKeys?.length ? `（凭据已存入密钥库：${res.savedSecretKeys.join(', ')}）` : '';
+      void chatLaneRef?.sendMessage(`我已完成 ${rec.site} (${rec.url}) 的登录${extra}，请继续之前的工作。`);
+    }
+  }, settings);
   const toolHandlers: InternalToolHandlers = {
     memorySearch: async (query, limit) => memory.search(query, limit),
     memorySave: async (input) => {
@@ -83,12 +97,12 @@ async function bootstrap(): Promise<void> {
     skillSave: async (i) => evolution.applyL1Skill(i.name, i.description, i.scope, i.content),
     registerL2Tool: async (i) => evolution.validateAndRegisterL2Tool(i.toolName, i.scriptFilename, i.scriptContent, i.testCommand),
     scheduleWakeup: async (i) => { proactive.scheduleWakeup(i); return { ok: true, topicKey: i.topicKey, wakeAtIso: i.wakeAtIso }; },
+    requestLogin: (i) => loginPrompts.request(i),
   };
 
   const mcpServer = new KithMcpServer(toolHandlers);
   await mcpServer.start();
 
-  let chatLaneRef: ChatLane | null = null;
   const observability = new LangfuseObserver(settings, secrets);
   const oauthManager = new OAuthManager(WORKSPACE_DIR, settings, async () => {
     await chatLaneRef?.resetSession('oauth completed');
@@ -110,9 +124,12 @@ async function bootstrap(): Promise<void> {
       return [
         { id: 'external_mcp_status', lane: 'task', summary: `外部 MCP: ${mcpDesc}` },
         { id: 'loaded_skills', lane: 'task', summary: `Skills: ${skills}` },
+        { id: 'active_workstreams', lane: 'task', summary: `长期工作: ${workstreams.formatActiveSummary()}` },
+        { id: 'bound_sites', lane: 'task', summary: `已配置站点: ${formatBoundSitesSummary(settings.get().sites ?? [], (k) => Boolean(secrets.get(k)))}` },
       ];
     },
-    () => externalMcps.getServersForLane('chat')
+    () => externalMcps.getServersForLane('chat'),
+    () => settings.get().persona
   );
   chatLaneRef = chatLane;
   const taskLane = new TaskLaneManager(
@@ -123,45 +140,38 @@ async function bootstrap(): Promise<void> {
   taskLane.kick();
 
   const doctor = new DoctorService(settings, chatEngine, taskEngine, sandbox, store, locks);
-  const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { await proactive.ingestSignal(sig); });
+  const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { if ((await proactive.ingestSignal(sig)).accepted) workstreamRuntime.onExternalSignal(sig); });
   signalWatcher.start();
 
   const unsubChatDone = eventBus.on('chat.done', (ev) => proactive.onChatTurnFinished(ev.content));
   const unsubTaskDone = eventBus.on('task.completed', () => { void proactive.checkTransitionWindow(); });
 
   const webHandlers: WebChannelHandlers = {
-    getHistory: (limit) => chatLane.getHistory(limit),
-    sendMessage: (text) => chatLane.sendMessage(text),
-    stopActive: () => chatLane.stopActive(),
+    getHistory: (l) => chatLane.getHistory(l), sendMessage: (t) => chatLane.sendMessage(t), stopActive: () => chatLane.stopActive(),
     emergencyStopAll: async () => ({ stoppedChat: (await chatLane.stopActive()).stopped, cancelledTasks: await taskLane.emergencyStopAll() }),
-    listTasks: (limit) => tasks.listTasks(limit),
-    dispatchTask: async (input) => tasks.dispatchTask(input),
-    cancelTask: async (taskId) => { await taskLane.cancelTask(taskId); return { cancelled: true, task: tasks.inspectTask(taskId) }; },
-    readArtifact: (rel) => store.readArtifact(rel),
-    listApprovals: () => runtimeStore.listPending(),
-    resolveApproval: (id, decision, reason) => taskLane.resolveApproval(id, decision, reason),
-    getCoreMemory: () => memory.readCore(),
-    saveCoreMemory: (content, reason) => memory.writeCore(content, reason),
-    getInboxMemory: () => memory.readInbox(),
-    listProjects: () => memory.listProjects(),
-    readProject: (name) => memory.readProject(name),
-    writeProject: (name, content) => memory.writeProject(name, content),
-    searchMemory: async (query, limit) => memory.search(query, limit),
-    listLessons: (scope) => memory.listLessons(scope),
-    deleteLesson: (id) => memory.deleteLesson(id),
-    forgetTopic: async (topic) => memory.forget(topic),
-    listMemoryHistory: (limit) => memory.listHistory(limit),
-    getMemoryDiff: (hash) => memory.getDiff(hash),
-    revertMemoryCommit: (hash) => memory.revertCommit(hash),
-    listSkills: () => skillLoader.listSkills(),
-    readSkill: (id) => skillLoader.readSkill(id),
-    listProactive: () => proactive.listState(),
-    ingestSignal: (signal) => proactive.ingestSignal(signal),
-    ackProactive: (topicKey, outcome) => proactive.recordFeedback(topicKey, outcome),
-    listEvolutionRuns: () => evolution.listRuns(),
-    createL1Skill: async (name, description, scope, content) => evolution.applyL1Skill(name, description, scope, content),
-    approveL3Run: async (runId) => evolution.approveAndMergeL3(runId),
-    rejectL3Run: async (runId) => evolution.rejectL3Run(runId),
+    listTasks: (l) => tasks.listTasks(l), dispatchTask: async (i) => tasks.dispatchTask(i),
+    cancelTask: async (id) => { await taskLane.cancelTask(id); return { cancelled: true, task: tasks.inspectTask(id) }; },
+    readArtifact: (rel) => store.readArtifact(rel), readArtifactBinary: (rel) => workstreams.readArtifactBinary(rel),
+    listWorkstreams: () => workstreams.listWorkstreams(), createWorkstream: (i) => workstreams.createWorkstream(i),
+    updateWorkstream: (slug, patch) => {
+      const prev = workstreams.getWorkstream(slug);
+      const next = workstreams.updateWorkstream(slug, patch);
+      if (next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor) {
+        workstreamRuntime.triggerStep(slug, { source: 'user', summary: '工作已恢复进行，继续当前下一步。', forceManual: true });
+      }
+      return next;
+    },
+    triggerWorkstream: (slug, note) => workstreamRuntime.triggerStep(slug, { source: 'user', summary: note?.trim() || '继续当前下一步并自主推进。', forceManual: true }),
+    ingestWorkstreamEvent: (slug, input) => workstreamRuntime.ingestEvent(slug, input),
+    listApprovals: () => runtimeStore.listPending(), resolveApproval: (id, d, r) => taskLane.resolveApproval(id, d, r),
+    getCoreMemory: () => memory.readCore(), saveCoreMemory: (c, r) => memory.writeCore(c, r), getInboxMemory: () => memory.readInbox(),
+    listProjects: () => memory.listProjects(), readProject: (n) => memory.readProject(n), writeProject: (n, c) => memory.writeProject(n, c),
+    searchMemory: async (q, l) => memory.search(q, l), listLessons: (s) => memory.listLessons(s), deleteLesson: (id) => memory.deleteLesson(id),
+    forgetTopic: async (t) => memory.forget(t), listMemoryHistory: (l) => memory.listHistory(l), getMemoryDiff: (h) => memory.getDiff(h),
+    revertMemoryCommit: (h) => memory.revertCommit(h), listSkills: () => skillLoader.listSkills(), readSkill: (id) => skillLoader.readSkill(id),
+    listProactive: () => proactive.listState(), ingestSignal: (s) => proactive.ingestSignal(s), ackProactive: (k, o) => proactive.recordFeedback(k, o),
+    listEvolutionRuns: () => evolution.listRuns(), createL1Skill: async (n, d, s, c) => evolution.applyL1Skill(n, d, s, c),
+    approveL3Run: async (id) => evolution.approveAndMergeL3(id), rejectL3Run: async (id) => evolution.rejectL3Run(id),
     getUsageSummary: () => billing.summary(),
     runMaintenance: () => store.runMaintenance(),
     runArchive: (days) => archiver.archiveOlderThan(days ?? 90),
@@ -231,6 +241,12 @@ async function bootstrap(): Promise<void> {
     },
     probeNetwork: (proxyUrl) => probeUpstreamNetwork(proxyUrl ?? settings.get().network.proxyUrl),
     testObservability: () => observability.testConnection(),
+    openObservabilityUrl: (host, targetPath) => observability.createAutoLoginRedirect(host, targetPath),
+    listLoginRequests: () => loginPrompts.listPending(),
+    createLoginRequest: (input) => loginPrompts.request(input),
+    relaunchLoginBrowser: (id) => loginPrompts.relaunchBrowser(id),
+    completeLoginRequest: (id, input) => loginPrompts.complete(id, input),
+    cancelLoginRequest: (id) => loginPrompts.cancel(id),
     listMaskedSecrets: () => secrets.listMasked([...KNOWN_SECRET_KEYS, settings.get().modelProvider.apiKeySecretName]),
     setSecret: async (k, v) => { secrets.set(k, v); await chatLane.resetSession('secret updated'); },
     removeSecret: async (k) => { secrets.remove(k); await chatLane.resetSession('secret removed'); },
@@ -252,25 +268,14 @@ async function bootstrap(): Promise<void> {
 
   const maintenanceTimer = setInterval(() => { try { store.runMaintenance(); archiver.archiveOlderThan(90); } catch {} }, 12 * 60 * 60 * 1000);
   maintenanceTimer.unref();
-  const proactiveTimer = setInterval(() => { void proactive.checkTransitionWindow(); }, 60_000);
+  const proactiveTimer = setInterval(() => { void proactive.checkTransitionWindow(); void workstreamRuntime.tickMonitors(); }, 60_000);
   proactiveTimer.unref();
 
   const shutdown = async () => {
-    clearInterval(maintenanceTimer);
-    clearInterval(proactiveTimer);
-    unsubChatDone();
-    unsubTaskDone();
-    signalWatcher.stop();
-    proactive.dispose();
-    oauthManager.dispose();
-    await webChannel.stop();
-    await taskLane.dispose();
-    await chatLane.dispose();
-    await mcpServer.stop();
-    await acpEngine.dispose();
-    await modelProviderEngine.dispose();
-    store.close();
-    process.exit(0);
+    clearInterval(maintenanceTimer); clearInterval(proactiveTimer); unsubChatDone(); unsubTaskDone();
+    signalWatcher.stop(); proactive.dispose(); workstreamRuntime.dispose(); loginPrompts.dispose(); oauthManager.dispose();
+    await webChannel.stop(); await taskLane.dispose(); await chatLane.dispose(); await mcpServer.stop();
+    await acpEngine.dispose(); await modelProviderEngine.dispose(); store.close(); process.exit(0);
   };
 
   process.once('SIGINT', () => void shutdown());

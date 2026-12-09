@@ -33,9 +33,9 @@
         <button type="button" class="nav-item active" data-view="chat">
           <span class="nav-icon" data-icon="chat"></span><span>对话</span>
         </button>
-        <button type="button" class="nav-item" data-view="tasks">
-          <span class="nav-icon" data-icon="tasks"></span><span>后台任务</span>
-          <span id="badge-tasks" class="pill hidden">0</span>
+        <button type="button" class="nav-item" data-view="work">
+          <span class="nav-icon" data-icon="briefcase"></span><span>工作</span>
+          <span id="badge-work" class="pill hidden">0</span>
         </button>
         <button type="button" class="nav-item" data-view="memory">
           <span class="nav-icon" data-icon="memory"></span><span>共同记忆</span>
@@ -103,7 +103,11 @@
             <label for="chat-input" class="visually-hidden">给 Kith 发消息</label>
             <textarea id="chat-input" name="message" rows="1" placeholder="聊聊想法、贴入文件或素材路径，Enter 发送（Shift+Enter 换行）..."></textarea>
             <div class="composer-foot">
-              <button type="button" id="btn-composer-engine" class="chip-btn">引擎: 加载中</button>
+              <div class="row-actions">
+                <button type="button" id="btn-composer-engine" class="chip-btn">引擎: 加载中</button>
+                <button type="button" id="btn-composer-persona" class="chip-btn">语气: 默认</button>
+                <button type="button" id="btn-composer-login" class="chip-btn">网站登录</button>
+              </div>
               <div class="composer-actions">
                 <button type="button" id="btn-stop" class="btn btn-sm hidden">暂停</button>
                 <button type="submit" id="btn-send" class="send-btn" aria-label="发送消息"></button>
@@ -113,24 +117,68 @@
         </div>
       </section>
 
-      <!-- View 2: Tasks -->
-      <section id="view-tasks" class="view" aria-label="后台任务">
+      <!-- View 2: Workstreams & Execution History -->
+      <section id="view-work" class="view" aria-label="长期工作">
         <div class="page-wrap">
           <div class="page-head">
             <div>
-              <h2>后台任务</h2>
-              <p class="muted">重活在后台并行运行，不阻塞聊天；高危操作暂停并释放锁，等你确认后再继续。</p>
+              <h2>长期工作</h2>
+              <p class="muted">把跨多天、持续演进的运营与研发目标独立沉淀于此；单次后台试跑退居执行记录，不干扰主线判断。</p>
             </div>
-            <button type="button" id="btn-refresh-tasks" class="btn">刷新</button>
+            <div class="row-actions">
+              <button type="button" id="btn-refresh-work" class="btn">刷新</button>
+              <button type="button" id="btn-new-work" class="btn btn-primary">+ 新建工作</button>
+            </div>
           </div>
 
-          <form id="sandbox-form" class="inline-card-form">
-            <label for="sbx-cmd" class="visually-hidden">在隔离环境中运行命令</label>
-            <input id="sbx-cmd" name="command" type="text" placeholder="在隔离容器 (WSL2 Docker) 中快速试跑命令，例如: echo hello" autocorrect="off" autocapitalize="none" spellcheck="false" />
-            <button type="submit" class="btn btn-primary">在沙箱中运行</button>
-          </form>
+          <div class="work-tabs-shell">
+            <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="工作视图切换">
+              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" focusgroupstart>长期工作 <span id="count-work-streams" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false">执行记录 <span id="count-work-runs" class="tab-count">0</span></button>
+            </div>
 
-          <div id="tasks-list" class="stack-list"></div>
+            <div class="work-panels">
+              <div id="work-panel-streams" class="work-panel" role="tabpanel" aria-labelledby="work-tab-streams" tabindex="0">
+                <div class="work-panel-inner">
+                  <div id="work-streams-toolbar" class="work-toolbar hidden">
+                    <span id="work-streams-summary" class="muted small"></span>
+                    <label class="check-row small">
+                      <input type="checkbox" id="chk-show-archived" />
+                      <span>显示已完成 / 已归档</span>
+                    </label>
+                  </div>
+                  <div id="workstreams-list" class="stack-list"></div>
+                </div>
+              </div>
+
+              <div id="work-panel-runs" class="work-panel" role="tabpanel" aria-labelledby="work-tab-runs" hidden="until-found">
+                <div class="work-panel-inner">
+                  <div class="work-filter-bar">
+                    <div class="row-actions" role="group" aria-label="执行记录筛选">
+                      <button type="button" class="filter-pill active" data-run-filter="all">全部</button>
+                      <button type="button" class="filter-pill" data-run-filter="active">进行中</button>
+                      <button type="button" class="filter-pill" data-run-filter="issues">仅异常</button>
+                    </div>
+                    <label class="check-row small">
+                      <input type="checkbox" id="chk-show-sandbox" />
+                      <span>显示沙箱试跑</span>
+                    </label>
+                  </div>
+                  <div id="tasks-list" class="stack-list"></div>
+                  <details class="work-details">
+                    <summary>在隔离沙箱 (WSL2 Docker) 中试跑命令</summary>
+                    <div class="work-details-body">
+                      <form id="sandbox-form" class="inline-card-form">
+                        <label for="sbx-cmd" class="visually-hidden">在隔离环境中运行命令</label>
+                        <input id="sbx-cmd" name="command" type="text" placeholder="在隔离容器 (WSL2 Docker) 中快速试跑命令，例如: echo hello" autocorrect="off" autocapitalize="none" spellcheck="false" />
+                        <button type="submit" class="btn btn-primary">在沙箱中运行</button>
+                      </form>
+                    </div>
+                  </details>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -231,19 +279,102 @@
   <!-- Settings Modal -->
   <dialog id="settings-dialog" class="modal modal-lg" closedby="any" aria-labelledby="settings-title">
     <div class="modal-head">
-      <h2 id="settings-title">模型与系统设置</h2>
+      <div class="modal-head-text">
+        <h2 id="settings-title">模型与系统设置</h2>
+        <p class="modal-sub">模型引擎、网站绑定、密钥与运行环境</p>
+      </div>
       <button type="button" id="btn-close-settings" class="icon-btn" aria-label="关闭设置"></button>
     </div>
     <div id="settings-root" class="settings-body"></div>
   </dialog>
 
   <!-- Preview Modal -->
-  <dialog id="preview-dialog" class="modal" closedby="any" aria-labelledby="preview-title">
+  <dialog id="preview-dialog" class="modal modal-preview" closedby="any" aria-labelledby="preview-title">
     <div class="modal-head">
       <h2 id="preview-title">详情预览</h2>
       <button type="button" id="btn-close-preview" class="icon-btn" aria-label="关闭预览"></button>
     </div>
     <pre id="preview-body" class="preview-pre"></pre>
+    <div id="preview-md" class="preview-md md-body hidden"></div>
+    <img id="preview-image" class="preview-img hidden" alt="" />
+  </dialog>
+
+  <!-- Workstream Create / Edit Modal -->
+  <dialog id="work-dialog" class="modal" closedby="any" aria-labelledby="work-dialog-title">
+    <div class="modal-head">
+      <h2 id="work-dialog-title">新建长期工作</h2>
+      <button type="button" id="btn-close-work-dialog" class="icon-btn" aria-label="关闭工作编辑窗口"></button>
+    </div>
+    <form id="work-dialog-form" class="work-form-body">
+      <div class="field">
+        <label for="wf-title">工作名称</label>
+        <input id="wf-title" name="title" type="text" required placeholder="例如: CSDN 技术专栏持续运营" />
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="wf-platforms">目标平台（逗号分隔）</label>
+          <input id="wf-platforms" name="platforms" type="text" placeholder="例如: CSDN, X" />
+        </div>
+        <div class="field">
+          <label for="wf-cadence">推进节奏</label>
+          <input id="wf-cadence" name="cadence" type="text" placeholder="例如: 每周2篇 · 每日评论巡检" />
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="wf-autonomy">自主模式</label>
+          <select id="wf-autonomy" name="autonomy">
+            <option value="full">全自主（含正式发布/外发，遇登录或高危再介入）</option>
+            <option value="draft">仅存草稿（调研写稿自动，公开发布前请示）</option>
+            <option value="manual">手动控制</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="wf-monitor">0-Token 监听脚本（可选）</label>
+          <input id="wf-monitor" name="monitor" type="text" placeholder="例如: tools/csdn-monitor/check.mjs" />
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="wf-artifact-dir">产出目录（可选，artifacts/ 下相对路径）</label>
+          <input id="wf-artifact-dir" name="artifactDir" type="text" placeholder="例如: csdn" />
+        </div>
+        <div class="field" id="wf-status-wrap">
+          <label for="wf-status">当前状态</label>
+          <select id="wf-status" name="status">
+            <option value="active">进行中</option>
+            <option value="paused">已暂停</option>
+            <option value="done">已完成</option>
+            <option value="archived">已归档</option>
+          </select>
+        </div>
+      </div>
+      <div class="field" id="wf-goal-wrap">
+        <label for="wf-goal">长期目标与核心标准</label>
+        <textarea id="wf-goal" name="goal" rows="2" placeholder="说明这条工作线的长期产出方向与判断标准..."></textarea>
+      </div>
+      <div class="field" id="wf-next-wrap">
+        <label for="wf-next">当前下一步</label>
+        <input id="wf-next" name="nextStep" type="text" placeholder="例如: 完成第 1 篇审校并设置定时巡检" />
+      </div>
+      <div class="field hidden" id="wf-content-wrap">
+        <label for="wf-content">工作计划正文 (Markdown，支持 YAML Frontmatter)</label>
+        <textarea id="wf-content" name="content" rows="10" class="doc-editor"></textarea>
+      </div>
+      <div class="login-actions">
+        <button type="button" id="btn-cancel-work-dialog" class="btn">取消</button>
+        <button type="submit" class="btn btn-primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Site Login Modal -->
+  <dialog id="login-dialog" class="modal" closedby="any" aria-labelledby="login-dialog-title">
+    <div class="modal-head">
+      <h2 id="login-dialog-title">网站登录</h2>
+      <button type="button" id="btn-close-login" class="icon-btn" aria-label="关闭登录弹窗"></button>
+    </div>
+    <div id="login-dialog-body" class="login-body"></div>
   </dialog>
 
   <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>

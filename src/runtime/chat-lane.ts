@@ -11,6 +11,7 @@ import type {
   MessageRepo,
   ObservabilityPort,
 } from '../contracts/ports.js';
+import type { PersonaSettings } from '../contracts/settings-types.js';
 import type {
   AcpMcpServerConfig,
   CapabilityDescriptor,
@@ -68,7 +69,8 @@ export class ChatLane {
     private readonly slots: ContextSlotConfig = DEFAULT_CONTEXT_SLOTS,
     private readonly observability?: ObservabilityPort,
     private readonly getDynamicCapabilities?: () => CapabilityDescriptor[],
-    private readonly getChatExternalMcps?: () => AcpMcpServerConfig[]
+    private readonly getChatExternalMcps?: () => AcpMcpServerConfig[],
+    private readonly getPersona?: () => PersonaSettings | undefined
   ) {
     this.chatRoDir = path.join(workspaceDir, 'sandbox', 'chat-ro');
     fs.mkdirSync(this.chatRoDir, { recursive: true });
@@ -135,7 +137,8 @@ export class ChatLane {
       const ctxStartMs = Date.now();
       const activeTasks = this.tasks.listActiveTasks();
       const dynCaps = this.getDynamicCapabilities?.() ?? [];
-      let promptPayload = buildTurnEnvelope(cleanInput, activeTasks);
+      const persona = this.getPersona?.();
+      let promptPayload = buildTurnEnvelope(cleanInput, activeTasks, persona);
       const isBootstrap = !this.seeded;
       if (isBootstrap) {
         const bootstrap = buildPartnerBootstrapPrompt({
@@ -145,6 +148,7 @@ export class ChatLane {
           lessons: this.memory.listLessons(),
           handoffSummary: this.handoffSummary,
           slots: this.slots,
+          persona,
         });
         promptPayload = `${bootstrap}\n\n---\n\nUser: ${promptPayload}`;
         this.seeded = true;
@@ -220,7 +224,9 @@ export class ChatLane {
     const recStart = tracker.emitRunning('recovery', 'L0 拦截后自动续答', this.deniedToolsInTurn[0] || 'empty output');
     const capNote = dynCaps.map((c) => `${c.id}: ${c.summary}`).join(' | ') || 'none';
     const deniedNote = this.deniedToolsInTurn.length ? `Blocked tool(s): ${this.deniedToolsInTurn.join('; ')}. ` : '';
-    const recPrompt = `${deniedNote}Do NOT call any shell, terminal, filesystem, or external tools. Current live runtime capabilities: ${capNote}. Answer the user's question directly in Chinese based on this verified status: ${cleanInput}`;
+    const persona = this.getPersona?.();
+    const voiceNote = persona?.userName?.trim() ? `Address user as "${persona.userName.trim()}". ` : '';
+    const recPrompt = `${deniedNote}${voiceNote}Do NOT call any shell, terminal, filesystem, or external tools. Current live runtime capabilities: ${capNote}. Answer the user's question directly in Chinese based on this verified status: ${cleanInput}`;
     const next = await session.prompt(recPrompt, callbacks);
     tracker.recordStep('recovery', '续答完成', recStart, `${next.durationMs}ms`);
     return {

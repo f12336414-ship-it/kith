@@ -33,7 +33,8 @@ export class ProactiveEngine {
     private readonly memory: MemoryService,
     private readonly notifier: NotifierPort,
     private readonly eventBus: EventBusPort,
-    private readonly config: QuietGateConfig = DEFAULT_QUIET_GATE
+    private readonly config: QuietGateConfig = DEFAULT_QUIET_GATE,
+    private readonly onWakeup?: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean> | boolean
   ) {}
 
   listState(): { items: ProactiveItem[]; topics: ProactiveStateRecord[] } {
@@ -88,6 +89,7 @@ export class ProactiveEngine {
     const due = this.repo.listDueWakeups(now.toISOString());
     for (const w of due) {
       this.repo.clearWakeWhen(w.topicKey);
+      if (await this.onWakeup?.(w)) continue;
       await this.ingestSignal(
         {
           signalKey: `wakeup:${w.topicKey}:${w.wakeAtIso}`,

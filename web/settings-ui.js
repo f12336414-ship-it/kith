@@ -1,5 +1,6 @@
 import { ICONS } from './icons.js';
 import { escapeHtml } from './markdown.js';
+import { renderSitesPane } from './sites-settings.js';
 
 const SECRET_LABELS = {
   GEMINI_API_KEY: 'Gemini API Key',
@@ -10,6 +11,10 @@ const SECRET_LABELS = {
   TELEGRAM_BOT_TOKEN: 'Telegram Bot Token',
   LANGFUSE_PUBLIC_KEY: 'Langfuse Public Key',
   LANGFUSE_SECRET_KEY: 'Langfuse Secret Key',
+  LANGFUSE_UI_EMAIL: 'Langfuse 登录邮箱',
+  LANGFUSE_UI_PASSWORD: 'Langfuse 登录密码',
+  GITHUB_TOKEN: 'GitHub Token',
+  GITEE_TOKEN: 'Gitee 私人令牌',
 };
 
 const ACP_KEY_BY_PRESET = {
@@ -35,6 +40,18 @@ const MP_DEFAULTS = {
   openai: { model: 'gpt-4o-mini', key: 'OPENAI_API_KEY' },
   anthropic: { model: 'claude-sonnet-4-5', key: 'ANTHROPIC_API_KEY' },
   'openai-compatible': { model: 'gpt-4o-mini', key: 'OPENAI_API_KEY' },
+};
+
+const PERSONA_PRESETS = {
+  default: { label: '默认伙伴', desc: '简洁独立、先给结论', prompt: '' },
+  patrick: {
+    label: '派大星',
+    desc: '憨萌热情但技术判断靠谱不糊弄',
+    prompt: '用《海绵宝宝》里派大星的语气与我对话：憨萌、热情、带点天真幽默和偶尔的呆萌感叹（如「呃…」「哇哦！」「好耶！」），称呼我为「蟹老板」。注意：语气可以搞笑呆萌，但核心判断、代码事实、工具执行与结论必须绝对准确靠谱、不装傻不编造、该指出盲区照样直说，且依然保持简洁不啰嗦。',
+  },
+  concise: { label: '极简高效', desc: '零寒暄，直接结构化给结果', prompt: '极简高效对话风格：跳过一切寒暄与感叹，直接给出核心结论、步骤与验证结果。' },
+  warm: { label: '温和鼓励', desc: '耐心友好、稳步推进', prompt: '温和鼓励的陪伴型伙伴口吻：耐心解释关键取舍并在卡点给出正向推进建议，依然不夸大未验证结果。' },
+  custom: { label: '自定义', desc: '手写任意说话风格', prompt: null },
 };
 
 function getThemeChoice() {
@@ -66,15 +83,26 @@ function wirePasswordToggle(input, btn) {
   });
 }
 
-export function initSettingsModal(api, onSettingsApplied, showToast) {
+export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin) {
   const root = document.getElementById('settings-root');
   if (!root) return { render: async () => {} };
+
+  const SECTIONS = [
+    { id: 'engines', label: '授权与模型', icon: 'cpu', title: '授权与模型', desc: '配置主对话与后台任务的驱动方式、本地 CLI 授权或 API 网关' },
+    { id: 'persona', label: '人设与语气', icon: 'chat', title: '伙伴人设与对话语气', desc: '自定义主对话 (Main) 的称呼、性格与说话风格，不影响后台任务产出与外部文章语气' },
+    { id: 'sites', label: '网站与账号', icon: 'globe', title: '网站与账号绑定', desc: '专用浏览器会持久保留扫码/Cookie 登录态；GitHub / Gitee 等也可直接配置 Token' },
+    { id: 'secrets', label: '密钥管理', icon: 'key', title: '密钥管理', desc: '所有密钥仅保存在本机 0600 权限文件 secrets.env 中，不进入 Git 与记忆库' },
+    { id: 'mcps', label: '扩展工具', icon: 'plug', title: '扩展 MCP 工具', desc: '支持 HTTP 与本地 Stdio 两种 MCP；变更后自动热重载当前会话' },
+    { id: 'sandbox', label: '沙箱与观测', icon: 'shield', title: '沙箱、推送与观测', desc: '管理本地 Langfuse 链路追踪、WSL2 Docker 隔离沙箱与 IM 主动通知' },
+    { id: 'health', label: '外观与体检', icon: 'activity', title: '外观主题与系统体检', desc: '切换界面明暗主题、运行全方位健康检查与工作区备份归档' },
+  ];
 
   let activeSection = 'engines';
   let lastDoctor = null;
   let lastProbe = null;
   let activeOAuthFlow = null;
   let cachedProfiles = [];
+  let cachedState = null;
 
   window.addEventListener('storage', (e) => {
     if (e.key === 'color-scheme') {
@@ -83,45 +111,133 @@ export function initSettingsModal(api, onSettingsApplied, showToast) {
     }
   });
 
-  async function render() {
+  function paint(resetScroll = false) {
+    if (!cachedState) return;
+    const { settings, clis, secrets, authStatus, servers } = cachedState;
+    const prevScrollTop = resetScroll ? 0 : (root.querySelector('#settings-pane')?.scrollTop ?? 0);
+    const sysIsDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const themeChoice = getThemeChoice();
+    const activeMeta = SECTIONS.find((s) => s.id === activeSection) || SECTIONS[0];
+
+    root.innerHTML = `
+      <nav class="settings-nav" aria-label="设置分类">
+        ${SECTIONS.map((s) => `<button type="button" class="settings-tab ${activeSection === s.id ? 'active' : ''}" data-sec="${s.id}"><span class="nav-icon">${ICONS[s.icon] || ''}</span><span>${s.label}</span></button>`).join('')}
+      </nav>
+      <div class="settings-pane" id="settings-pane">
+        <header class="pane-head">
+          <h3>${escapeHtml(activeMeta.title)}</h3>
+          <p>${escapeHtml(activeMeta.desc)}</p>
+        </header>
+        <div class="pane-content" id="settings-pane-content"></div>
+      </div>
+    `;
+
+    root.querySelectorAll('.settings-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (activeSection === btn.dataset.sec) return;
+        activeSection = btn.dataset.sec;
+        paint(true);
+      });
+    });
+
+    const contentEl = root.querySelector('#settings-pane-content');
+    if (activeSection === 'engines') renderEnginesPane(contentEl, settings, clis, secrets, authStatus);
+    if (activeSection === 'persona') renderPersonaPane(contentEl, settings);
+    if (activeSection === 'sites') renderSitesPane(contentEl, settings, secrets, { api, showToast, refresh: async () => { await render(); await onSettingsApplied?.(); }, onOpenLogin });
+    if (activeSection === 'secrets') renderSecretsPane(contentEl, secrets);
+    if (activeSection === 'mcps') renderMcpsPane(contentEl, servers);
+    if (activeSection === 'sandbox') renderSandboxPane(contentEl, settings, secrets);
+    if (activeSection === 'health') renderHealthPane(contentEl, themeChoice, sysIsDark);
+
+    const paneEl = root.querySelector('#settings-pane');
+    if (paneEl) paneEl.scrollTop = prevScrollTop;
+  }
+
+  async function render(initialSection) {
+    if (typeof initialSection === 'string' && SECTIONS.some((s) => s.id === initialSection)) {
+      activeSection = initialSection;
+    }
     const [{ settings, clis, authStatus, profiles }, { secrets }, { servers }] = await Promise.all([
       api('/api/settings'),
       api('/api/secrets'),
       api('/api/mcps'),
     ]);
     cachedProfiles = profiles || [];
+    cachedState = { settings, clis, authStatus, secrets, servers };
+    paint(false);
+  }
 
-    const sysIsDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    const themeChoice = getThemeChoice();
+  function renderPersonaPane(pane, settings) {
+    const p = settings.persona || { assistantName: 'Kith', userName: '', tonePreset: 'default', stylePrompt: '' };
+    pane.innerHTML = `
+      <form id="persona-form" class="stack-form">
+        <fieldset class="group">
+          <legend>称呼设置</legend>
+          <div class="field-row">
+            <div class="field">
+              <label for="set-persona-name">助手显示名称</label>
+              <input id="set-persona-name" type="text" maxlength="40" value="${escapeHtml(p.assistantName || 'Kith')}" placeholder="例如: Kith" />
+            </div>
+            <div class="field">
+              <label for="set-persona-user">怎么称呼你</label>
+              <input id="set-persona-user" type="text" maxlength="40" value="${escapeHtml(p.userName || '')}" placeholder="例如: 蟹老板" />
+            </div>
+          </div>
+        </fieldset>
 
-    const sections = [
-      { id: 'engines', label: '授权与模型' },
-      { id: 'secrets', label: '密钥管理' },
-      { id: 'mcps', label: '扩展工具' },
-      { id: 'sandbox', label: '沙箱与观测' },
-      { id: 'health', label: '外观与体检' },
-    ];
+        <fieldset class="group">
+          <legend>对话语气预设</legend>
+          <div class="radio-cards">
+            ${Object.entries(PERSONA_PRESETS).map(([id, item]) => `
+              <label class="radio-card">
+                <input type="radio" name="personaPreset" value="${id}" ${p.tonePreset === id ? 'checked' : ''} />
+                <div><strong>${escapeHtml(item.label)}</strong><div class="field-hint">${escapeHtml(item.desc)}</div></div>
+              </label>
+            `).join('')}
+          </div>
+          <div class="field">
+            <label for="set-persona-style">语气与性格说明（注入主对话系统提示词）</label>
+            <textarea id="set-persona-style" rows="4" maxlength="1200" placeholder="描述你想让主对话采用的语气、口头禅和约束...">${escapeHtml(p.stylePrompt || '')}</textarea>
+            <span class="field-hint">仅改变主对话 (Main) 回复口吻；后台任务（如 CSDN 文章草稿、代码检查）仍保持严谨专业。</span>
+          </div>
+        </fieldset>
 
-    root.innerHTML = `
-      <nav class="settings-nav" aria-label="设置分类">
-        ${sections.map((s) => `<button type="button" class="settings-tab ${activeSection === s.id ? 'active' : ''}" data-sec="${s.id}">${s.label}</button>`).join('')}
-      </nav>
-      <div class="settings-pane" id="settings-pane"></div>
+        <div class="row-actions">
+          <button type="submit" class="btn btn-primary">保存人设并应用到主对话</button>
+        </div>
+      </form>
     `;
 
-    root.querySelectorAll('.settings-tab').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        activeSection = btn.dataset.sec;
-        void render();
+    const styleEl = pane.querySelector('#set-persona-style');
+    pane.querySelectorAll('input[name="personaPreset"]').forEach((r) => {
+      r.addEventListener('change', () => {
+        const preset = PERSONA_PRESETS[r.value];
+        if (preset && preset.prompt !== null) styleEl.value = preset.prompt;
       });
     });
-
-    const pane = root.querySelector('#settings-pane');
-    if (activeSection === 'engines') renderEnginesPane(pane, settings, clis, secrets, authStatus);
-    if (activeSection === 'secrets') renderSecretsPane(pane, secrets);
-    if (activeSection === 'mcps') renderMcpsPane(pane, servers);
-    if (activeSection === 'sandbox') renderSandboxPane(pane, settings, secrets);
-    if (activeSection === 'health') renderHealthPane(pane, themeChoice, sysIsDark);
+    styleEl.addEventListener('input', () => {
+      const customRadio = pane.querySelector('input[name="personaPreset"][value="custom"]');
+      if (customRadio) customRadio.checked = true;
+    });
+    pane.querySelector('#persona-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const tonePreset = pane.querySelector('input[name="personaPreset"]:checked')?.value || 'default';
+      await api('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          persona: {
+            assistantName: pane.querySelector('#set-persona-name').value.trim() || 'Kith',
+            userName: pane.querySelector('#set-persona-user').value.trim(),
+            tonePreset,
+            stylePrompt: styleEl.value.trim(),
+          },
+        }),
+      });
+      showToast('人设与语气已保存，下一条主对话即生效');
+      await render();
+      await onSettingsApplied?.();
+    });
   }
 
   function renderEnginesPane(pane, settings, clis, secrets, authStatus) {
@@ -639,20 +755,20 @@ export function initSettingsModal(api, onSettingsApplied, showToast) {
 
   function renderSecretsPane(pane, secrets) {
     const rows = secrets.map((s) => `
-      <div class="card">
-        <div class="card-head">
-          <div><strong>${escapeHtml(SECRET_LABELS[s.key] || s.key)}</strong> <span class="field-hint">(${escapeHtml(s.key)})</span></div>
-          <div>
-            <span class="badge-pill ${s.configured ? 'badge-ok' : ''}">${s.configured ? `已保存 ${escapeHtml(s.masked)}` : '未设置'}</span>
-            ${s.configured ? `<button type="button" class="btn btn-sm btn-danger" data-del-sec="${escapeHtml(s.key)}">清除</button>` : ''}
-          </div>
+      <div class="kv-row">
+        <div class="kv-meta">
+          <strong>${escapeHtml(SECRET_LABELS[s.key] || s.key)}</strong>
+          <code>${escapeHtml(s.key)}</code>
+        </div>
+        <div class="row-actions">
+          <span class="badge-pill ${s.configured ? 'badge-ok' : ''}">${s.configured ? `已保存 ${escapeHtml(s.masked)}` : '未设置'}</span>
+          ${s.configured ? `<button type="button" class="btn btn-sm btn-danger" data-del-sec="${escapeHtml(s.key)}">清除</button>` : ''}
         </div>
       </div>
     `).join('');
 
     pane.innerHTML = `
-      <p class="muted">密钥安全保存在本地隔离文件 <code>secrets.env</code> 中，不进入 Git 与记忆库，界面永不回显明文。</p>
-      ${rows}
+      <div class="kv-list">${rows}</div>
       <form id="secret-form" class="card">
         <div class="card-head"><strong>添加或更新密钥</strong></div>
         <div class="field">
@@ -700,11 +816,13 @@ export function initSettingsModal(api, onSettingsApplied, showToast) {
         const lanes = (m.allowedLanes || ['task']).join(' / ');
         return `
         <div class="card"><div class="card-head">
-          <div>
-            <strong>${escapeHtml(m.name)}</strong>
-            <span class="badge-pill">${escapeHtml((m.transport || 'http').toUpperCase())}</span>
-            <span class="badge-pill">${escapeHtml(lanes)}</span>
-            <div class="field-hint">${escapeHtml(target)}</div>
+          <div class="settings-card-main">
+            <div class="row-actions">
+              <strong>${escapeHtml(m.name)}</strong>
+              <span class="badge-pill">${escapeHtml((m.transport || 'http').toUpperCase())}</span>
+              <span class="badge-pill">${escapeHtml(lanes)}</span>
+            </div>
+            <div class="site-url">${escapeHtml(target)}</div>
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-sm" data-toggle-mcp="${i}">${m.enabled ? '已启用' : '已停用'}</button>
@@ -716,7 +834,6 @@ export function initSettingsModal(api, onSettingsApplied, showToast) {
       : '<div class="card"><p class="muted">暂未连接外部工具。接入 browser-use、Playwright、GitHub 等 MCP 后即可直接调用。</p></div>';
 
     pane.innerHTML = `
-      <p class="muted">支持 HTTP 与本地 Stdio 两种 MCP；保存后会热重载当前对话会话。</p>
       ${listHtml}
       <form id="mcp-form" class="card">
         <div class="card-head"><strong>添加外部 MCP 工具</strong></div>
@@ -785,8 +902,8 @@ export function initSettingsModal(api, onSettingsApplied, showToast) {
         <fieldset class="group">
           <legend>本地 Langfuse 全链路观测</legend>
           <div class="card-head">
-            <label><input id="set-lf-enabled" type="checkbox" ${obs.langfuseEnabled ? 'checked' : ''} /> 启用本地 Langfuse Trace / Span / Generation 上报</label>
-            <a href="${lfUrl}" target="_blank" rel="noopener noreferrer" class="trace-link">打开 Langfuse ↗</a>
+            <label class="check-row"><input id="set-lf-enabled" type="checkbox" ${obs.langfuseEnabled ? 'checked' : ''} /> <span>启用本地 Langfuse Trace / Span / Generation 上报</span></label>
+            <a href="/api/observability/open" target="_blank" rel="noopener noreferrer" class="trace-link">打开 Langfuse ↗</a>
           </div>
           <div class="field">
             <label for="set-lf-url">Langfuse 地址</label>
@@ -824,8 +941,8 @@ export function initSettingsModal(api, onSettingsApplied, showToast) {
         </fieldset>
         <fieldset class="group">
           <legend>手机端与 IM 推送 (飞书 / Telegram)</legend>
-          <label><input id="set-im-feishu" type="checkbox" ${settings.im.feishuEnabled ? 'checked' : ''} /> 启用飞书 Webhook 主动通知与审批提醒</label>
-          <label><input id="set-im-tg" type="checkbox" ${settings.im.telegramEnabled ? 'checked' : ''} /> 启用 Telegram Bot 主动通知与审批提醒</label>
+          <label class="check-row"><input id="set-im-feishu" type="checkbox" ${settings.im.feishuEnabled ? 'checked' : ''} /> <span>启用飞书 Webhook 主动通知与审批提醒</span></label>
+          <label class="check-row"><input id="set-im-tg" type="checkbox" ${settings.im.telegramEnabled ? 'checked' : ''} /> <span>启用 Telegram Bot 主动通知与审批提醒</span></label>
           <div class="field">
             <label for="set-im-tg-chat">Telegram Chat ID</label>
             <input id="set-im-tg-chat" type="text" value="${escapeHtml(settings.im.telegramChatId || '')}" placeholder="在 @userinfobot 获取的数字 ID" autocorrect="off" autocapitalize="none" spellcheck="false" />
@@ -899,7 +1016,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast) {
     pane.innerHTML = `
       <fieldset class="group">
         <legend>界面外观主题</legend>
-        <div class="radio-cards" style="grid-template-columns: repeat(3, minmax(0, 1fr))">
+        <div class="radio-cards-3">
           <label class="radio-card"><input type="radio" name="theme" value="system" ${themeChoice === 'system' ? 'checked' : ''} /><span>跟随系统 (${sysIsDark ? '当前深色' : '当前浅色'})</span></label>
           <label class="radio-card"><input type="radio" name="theme" value="light" ${themeChoice === 'light' ? 'checked' : ''} /><span>浅色纸张</span></label>
           <label class="radio-card"><input type="radio" name="theme" value="dark" ${themeChoice === 'dark' ? 'checked' : ''} /><span>深色护眼</span></label>

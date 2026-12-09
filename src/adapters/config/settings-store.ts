@@ -2,7 +2,62 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SettingsPort } from '../../contracts/ports.js';
-import type { DetectedCliInfo, KithSettings } from '../../contracts/settings-types.js';
+import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset, SiteBinding } from '../../contracts/settings-types.js';
+
+export const DEFAULT_PERSONA: PersonaSettings = {
+  assistantName: 'Kith',
+  userName: '',
+  tonePreset: 'default',
+  stylePrompt: '',
+};
+
+const VALID_TONE_PRESETS = new Set<PersonaTonePreset>(['default', 'patrick', 'concise', 'warm', 'custom']);
+
+function sanitizePersona(base: PersonaSettings, patch?: Partial<PersonaSettings>): PersonaSettings {
+  if (!patch || typeof patch !== 'object') return base;
+  const tonePreset = patch.tonePreset && VALID_TONE_PRESETS.has(patch.tonePreset) ? patch.tonePreset : base.tonePreset;
+  const assistantName = typeof patch.assistantName === 'string' ? patch.assistantName.trim().slice(0, 40) : base.assistantName;
+  const userName = typeof patch.userName === 'string' ? patch.userName.trim().slice(0, 40) : base.userName;
+  const stylePrompt = typeof patch.stylePrompt === 'string' ? patch.stylePrompt.trim().slice(0, 1200) : base.stylePrompt;
+  return { assistantName: assistantName || 'Kith', userName, tonePreset, stylePrompt };
+}
+
+export const DEFAULT_SITE_BINDINGS: SiteBinding[] = [
+  { id: 'github', name: 'GitHub', url: 'https://github.com/', authMode: 'token', secretPrefix: 'GITHUB', note: '推荐配置 Personal Access Token 或网页登录' },
+  { id: 'gitee', name: 'Gitee', url: 'https://gitee.com/', authMode: 'token', secretPrefix: 'GITEE', note: '推荐配置私人令牌 (Token) 或网页登录' },
+  { id: 'csdn', name: 'CSDN', url: 'https://mp.csdn.net/', authMode: 'browser', secretPrefix: 'CSDN', note: '创作者中心，建议专用浏览器扫码登录' },
+  { id: 'x', name: 'X', url: 'https://x.com/', authMode: 'browser', secretPrefix: 'X', note: '建议专用浏览器登录（需要可用网络代理）' },
+];
+
+function sanitizeSites(list: SiteBinding[]): SiteBinding[] {
+  const out: SiteBinding[] = [];
+  const seenIds = new Set<string>();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
+    if (!name || !rawUrl) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch { continue; }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+    const rawId = (typeof item.id === 'string' && item.id.trim() ? item.id : name).toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+    const hostSlug = parsed.hostname.replace(/^www\./, '').split('.')[0]?.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'site';
+    const baseId = rawId || hostSlug;
+    let id = baseId;
+    let n = 2;
+    while (seenIds.has(id)) { id = `${baseId}_${n}`; n += 1; }
+    seenIds.add(id);
+    const authMode = item.authMode === 'token' ? 'token' : 'browser';
+    const rawPrefix = (typeof item.secretPrefix === 'string' && item.secretPrefix.trim() ? item.secretPrefix : id).toUpperCase();
+    const secretPrefix = rawPrefix.replace(/[^A-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24) || 'SITE';
+    const lastVerifiedAt = typeof item.lastVerifiedAt === 'string' && item.lastVerifiedAt.trim() ? item.lastVerifiedAt.trim() : undefined;
+    const note = typeof item.note === 'string' && item.note.trim() ? item.note.trim() : undefined;
+    out.push({ id, name, url: parsed.toString(), authMode, secretPrefix, ...(lastVerifiedAt ? { lastVerifiedAt } : {}), ...(note ? { note } : {}) });
+  }
+  return out;
+}
 
 export function createDefaultSettings(): KithSettings {
   return {
@@ -46,6 +101,8 @@ export function createDefaultSettings(): KithSettings {
       langfusePublicKeySecretName: 'LANGFUSE_PUBLIC_KEY',
       langfuseSecretKeySecretName: 'LANGFUSE_SECRET_KEY',
     },
+    sites: structuredClone(DEFAULT_SITE_BINDINGS),
+    persona: structuredClone(DEFAULT_PERSONA),
   };
 }
 
@@ -60,6 +117,8 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
     radar: { ...base.radar, ...(patch.radar ?? {}) },
     im: { ...base.im, ...(patch.im ?? {}) },
     observability: { ...base.observability, ...(patch.observability ?? {}) },
+    sites: Array.isArray(patch.sites) ? sanitizeSites(patch.sites) : base.sites,
+    persona: sanitizePersona(base.persona ?? DEFAULT_PERSONA, patch.persona),
   };
 }
 

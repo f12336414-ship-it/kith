@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { WebChannelHandlers } from '../../contracts/ports.js';
-import type { ProactiveSignalInput } from '../../contracts/runtime-types.js';
+import type { CreateWorkstreamInput, ProactiveSignalInput, UpdateWorkstreamInput, WorkstreamAutonomy } from '../../contracts/runtime-types.js';
 import type { DispatchTaskInput } from '../../contracts/types.js';
 import { handleSettingsAndOpsApi } from './web-settings-router.js';
 
@@ -68,6 +68,49 @@ export async function handleWebApi(
     const decision = body.decision === 'approved' ? 'approved' : 'denied';
     return sendJson(res, 200, await handlers.resolveApproval(id, decision, typeof body.reason === 'string' ? body.reason : undefined));
   }
+  if (method === 'GET' && p === '/api/login-requests') {
+    return sendJson(res, 200, { requests: handlers.listLoginRequests?.() ?? [] });
+  }
+  if (method === 'POST' && p === '/api/login-requests') {
+    if (!handlers.createLoginRequest) return sendJson(res, 501, { error: 'Login request handler unavailable' });
+    const body = await readJsonBody(req);
+    try {
+      const result = await handlers.createLoginRequest({
+        site: String(body.site ?? ''),
+        url: String(body.url ?? ''),
+        reason: String(body.reason ?? '请完成网站登录'),
+        secretPrefix: typeof body.secretPrefix === 'string' ? body.secretPrefix : undefined,
+        waitForCompletion: false,
+        autoLaunch: typeof body.autoLaunch === 'boolean' ? body.autoLaunch : true,
+      });
+      return sendJson(res, 200, { result });
+    } catch (err) {
+      return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  if (method === 'POST' && /^\/api\/login-requests\/[^/]+\/launch-browser$/.test(p)) {
+    const id = decodeURIComponent(p.split('/')[3]);
+    const request = handlers.relaunchLoginBrowser ? await handlers.relaunchLoginBrowser(id) : null;
+    return request ? sendJson(res, 200, { request }) : sendJson(res, 404, { error: 'Login request not found' });
+  }
+  if (method === 'POST' && /^\/api\/login-requests\/[^/]+\/complete$/.test(p)) {
+    const id = decodeURIComponent(p.split('/')[3]);
+    const body = await readJsonBody(req);
+    const result = handlers.completeLoginRequest
+      ? await handlers.completeLoginRequest(id, {
+          username: typeof body.username === 'string' ? body.username : undefined,
+          password: typeof body.password === 'string' ? body.password : undefined,
+          cookie: typeof body.cookie === 'string' ? body.cookie : undefined,
+          note: typeof body.note === 'string' ? body.note : undefined,
+        })
+      : null;
+    return result ? sendJson(res, 200, { result }) : sendJson(res, 404, { error: 'Login request not found' });
+  }
+  if (method === 'POST' && /^\/api\/login-requests\/[^/]+\/cancel$/.test(p)) {
+    const id = decodeURIComponent(p.split('/')[3]);
+    const request = handlers.cancelLoginRequest ? handlers.cancelLoginRequest(id) : null;
+    return request ? sendJson(res, 200, { request }) : sendJson(res, 404, { error: 'Login request not found' });
+  }
   if (method === 'GET' && p === '/api/memory') {
     return sendJson(res, 200, {
       core: handlers.getCoreMemory(),
@@ -90,7 +133,62 @@ export async function handleWebApi(
     return sendJson(res, 200, await handlers.forgetTopic(String(body.topic ?? '')));
   }
   if (method === 'GET' && p === '/api/skills') {
+    const id = url.searchParams.get('id');
+    if (id) {
+      const skill = handlers.readSkill(id);
+      return skill ? sendJson(res, 200, { skill }) : sendJson(res, 404, { error: 'Skill not found' });
+    }
     return sendJson(res, 200, { skills: handlers.listSkills() });
+  }
+  if (method === 'GET' && p === '/api/workstreams') {
+    return sendJson(res, 200, { workstreams: handlers.listWorkstreams?.() ?? [] });
+  }
+  if (method === 'POST' && p === '/api/workstreams') {
+    if (!handlers.createWorkstream) return sendJson(res, 501, { error: 'Workstream handler unavailable' });
+    const body = await readJsonBody(req);
+    try {
+      const workstream = handlers.createWorkstream({
+        title: String(body.title ?? ''),
+        slug: typeof body.slug === 'string' ? body.slug : undefined,
+        platforms: Array.isArray(body.platforms) ? body.platforms.map(String) : undefined,
+        cadence: typeof body.cadence === 'string' ? body.cadence : undefined,
+        goal: typeof body.goal === 'string' ? body.goal : undefined,
+        nextStep: typeof body.nextStep === 'string' ? body.nextStep : undefined,
+        artifactDir: typeof body.artifactDir === 'string' ? body.artifactDir : undefined,
+        autonomy: body.autonomy === 'full' || body.autonomy === 'draft' || body.autonomy === 'manual' ? (body.autonomy as WorkstreamAutonomy) : undefined,
+        monitor: typeof body.monitor === 'string' ? body.monitor : undefined,
+        monitorIntervalSec: typeof body.monitorIntervalSec === 'number' ? body.monitorIntervalSec : undefined,
+        maxTurnsPerBurst: typeof body.maxTurnsPerBurst === 'number' ? body.maxTurnsPerBurst : undefined,
+      } as CreateWorkstreamInput);
+      return sendJson(res, 200, { workstream });
+    } catch (err) {
+      return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  if (method === 'PATCH' && /^\/api\/workstreams\/[^/]+$/.test(p)) {
+    if (!handlers.updateWorkstream) return sendJson(res, 501, { error: 'Workstream handler unavailable' });
+    const slug = decodeURIComponent(p.split('/')[3]);
+    const body = (await readJsonBody(req)) as UpdateWorkstreamInput;
+    const workstream = handlers.updateWorkstream(slug, body);
+    return workstream ? sendJson(res, 200, { workstream }) : sendJson(res, 404, { error: 'Workstream not found' });
+  }
+  if (method === 'POST' && /^\/api\/workstreams\/[^/]+\/trigger$/.test(p)) {
+    if (!handlers.triggerWorkstream) return sendJson(res, 501, { error: 'Workstream runtime unavailable' });
+    const slug = decodeURIComponent(p.split('/')[3]);
+    const body = await readJsonBody(req);
+    const result = handlers.triggerWorkstream(slug, typeof body.note === 'string' ? body.note : undefined);
+    return result.reason === 'not_found' ? sendJson(res, 404, { error: 'Workstream not found' }) : sendJson(res, 200, result);
+  }
+  if (method === 'POST' && /^\/api\/workstreams\/[^/]+\/events$/.test(p)) {
+    if (!handlers.ingestWorkstreamEvent) return sendJson(res, 501, { error: 'Workstream runtime unavailable' });
+    const slug = decodeURIComponent(p.split('/')[3]);
+    const body = await readJsonBody(req);
+    const result = handlers.ingestWorkstreamEvent(slug, {
+      eventId: typeof body.eventId === 'string' ? body.eventId : undefined,
+      summary: typeof body.summary === 'string' ? body.summary : '收到外部事件',
+      payload: body.payload,
+    });
+    return result.reason === 'not_found' ? sendJson(res, 404, { error: 'Workstream not found' }) : sendJson(res, 200, result);
   }
   if (method === 'GET' && p === '/api/proactive') {
     return sendJson(res, 200, handlers.listProactive());

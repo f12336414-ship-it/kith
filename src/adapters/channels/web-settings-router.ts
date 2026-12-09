@@ -72,6 +72,15 @@ export async function handleSettingsAndOpsApi(
     sendJson(res, 200, await handlers.testObservability());
     return true;
   }
+  if (method === 'GET' && p === '/api/observability/open' && handlers.openObservabilityUrl) {
+    const opened = await handlers.openObservabilityUrl(req.headers.host, url.searchParams.get('path') ?? '/');
+    if (opened.setCookies.length > 0) res.setHeader('Set-Cookie', opened.setCookies);
+    res.setHeader('Cache-Control', 'no-store');
+    res.statusCode = 302;
+    res.setHeader('Location', opened.location);
+    res.end();
+    return true;
+  }
   if (method === 'GET' && /^\/api\/auth\/oauth\/[^/]+$/.test(p)) {
     const flow = handlers.getOAuthFlow(decodeURIComponent(p.split('/')[4]));
     if (!flow) sendJson(res, 404, { error: 'OAuth flow not found' });
@@ -126,6 +135,19 @@ export async function handleSettingsAndOpsApi(
   }
   if (method === 'GET' && p === '/api/artifacts') {
     const rel = url.searchParams.get('path') ?? '';
+    if (url.searchParams.get('raw') === '1') {
+      const bin = handlers.readArtifactBinary?.(rel);
+      if (!bin) {
+        sendJson(res, 404, { error: 'Artifact not found' });
+        return true;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', bin.contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(bin.data);
+      return true;
+    }
     const content = handlers.readArtifact(rel);
     if (content === null) {
       sendJson(res, 404, { error: 'Artifact not found' });

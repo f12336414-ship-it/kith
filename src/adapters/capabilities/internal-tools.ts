@@ -59,6 +59,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
         idempotencyKey: z.string().optional().describe('Optional explicit deduplication key'),
         forceRerun: z.boolean().optional().describe('Bypass idempotency deduplication'),
         skillIds: z.array(z.string().min(1)).optional().describe('Workspace skill IDs to load for the worker'),
+        project: z.string().min(1).optional().describe('Optional long-term workstream slug in memory/projects/ to group this run under'),
         resourceKeys: z.array(z.string().min(1)).optional().describe('Fine-grained resource lock keys, e.g. ["browser:default"]'),
       },
       execute: async (args) => {
@@ -72,6 +73,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
             idempotencyKey: z.string().optional(),
             forceRerun: z.boolean().optional(),
             skillIds: z.array(z.string().min(1)).optional(),
+            project: z.string().min(1).optional(),
             resourceKeys: z.array(z.string().min(1)).optional(),
           })
           .parse(args);
@@ -189,6 +191,33 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
             execute: async (args: Record<string, unknown>) => {
               const parsed = z.object({ topicKey: z.string().min(1), note: z.string().min(1), wakeAtIso: z.string().min(1) }).parse(args);
               return handlers.scheduleWakeup!(parsed);
+            },
+          },
+        ]
+      : []),
+    ...(handlers.requestLogin
+      ? [
+          {
+            name: 'kith_request_login',
+            description: 'Open an interactive modal login dialog in Kith UI and pop up a dedicated persistent browser window for QR/SMS/CAPTCHA/password sign-in.',
+            inputSchema: {
+              site: z.string().min(1).describe('Site display name, e.g. CSDN, GitHub, X'),
+              url: z.string().min(1).describe('Login URL (http/https)'),
+              reason: z.string().min(1).describe('Brief reason why login is needed'),
+              secretPrefix: z.string().optional().describe('Optional secret key prefix, e.g. CSDN'),
+              waitForCompletion: z.boolean().optional().describe('Set false in Chat Lane (returns immediately); set true in Task Lane to block until user finishes login'),
+              timeoutMs: z.number().int().min(1000).max(1800000).optional().describe('Wait timeout in ms when waitForCompletion is true'),
+            },
+            execute: async (args: Record<string, unknown>) => {
+              const parsed = z.object({
+                site: z.string().min(1),
+                url: z.string().min(1),
+                reason: z.string().min(1),
+                secretPrefix: z.string().optional(),
+                waitForCompletion: z.boolean().optional(),
+                timeoutMs: z.number().int().min(1000).max(1_800_000).optional(),
+              }).parse(args);
+              return handlers.requestLogin!(parsed);
             },
           },
         ]

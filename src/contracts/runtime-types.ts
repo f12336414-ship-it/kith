@@ -1,3 +1,5 @@
+import type { TaskRecord } from './types.js';
+
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
 
 export interface ApprovalRecord {
@@ -133,4 +135,124 @@ export interface UsageGcCandidate {
   item: string;
   lastUsedAt: string;
   hitCount: number;
+}
+
+export interface BrowserLaunchResult {
+  launched: boolean;
+  alreadyRunning: boolean;
+  cdpUrl: string;
+  message: string;
+}
+
+export interface LoginRequestInput {
+  site: string;
+  url: string;
+  reason: string;
+  secretPrefix?: string;
+  waitForCompletion?: boolean;
+  timeoutMs?: number;
+  autoLaunch?: boolean;
+}
+
+export interface LoginRequestRecord {
+  id: string;
+  site: string;
+  url: string;
+  reason: string;
+  secretPrefix: string;
+  cdpUrl: string;
+  browserReady: boolean;
+  browserMessage: string;
+  status: 'pending' | 'completed' | 'cancelled' | 'timed_out';
+  createdAt: string;
+  savedSecretKeys?: string[];
+}
+
+export interface LoginCompleteInput {
+  username?: string;
+  password?: string;
+  cookie?: string;
+  note?: string;
+}
+
+export interface LoginResolveResult {
+  requestId: string;
+  status: 'pending' | 'completed' | 'cancelled' | 'timed_out';
+  method?: 'browser' | 'credentials';
+  browserReady?: boolean;
+  browserConnected?: boolean;
+  savedSecretKeys?: string[];
+  note?: string;
+  message: string;
+}
+
+export type WorkstreamStatus = 'active' | 'paused' | 'done' | 'archived';
+export type WorkstreamAutonomy = 'full' | 'draft' | 'manual';
+export type WorkstreamPhase = 'ready' | 'running' | 'waiting_event' | 'waiting_user' | 'circuit_open' | 'done';
+
+export interface WorkstreamArtifact {
+  name: string;
+  relPath: string;
+  kind: 'doc' | 'image' | 'file';
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+export interface WorkstreamRecord {
+  slug: string;
+  title: string;
+  status: WorkstreamStatus;
+  autonomy: WorkstreamAutonomy;
+  phase: WorkstreamPhase;
+  waitFor?: string;
+  waitReason?: string;
+  monitor?: string;
+  monitorIntervalSec?: number;
+  maxTurnsPerBurst: number;
+  platforms: string[];
+  cadence: string;
+  focus: string;
+  progress: string[];
+  nextStep: string;
+  artifactDir?: string;
+  skillIds: string[];
+  keywords: string[];
+  rawContent: string;
+  updatedAt: string;
+  activeRunCount: number;
+  failedRunCount: number;
+  totalRunCount: number;
+  recentRuns: TaskRecord[];
+  artifacts: WorkstreamArtifact[];
+  skills: SkillSummary[];
+  nextWakeup: { topicKey: string; wakeAtIso: string; note: string } | null;
+}
+
+export interface CreateWorkstreamInput {
+  title: string;
+  slug?: string;
+  autonomy?: WorkstreamAutonomy;
+  platforms?: string[];
+  cadence?: string;
+  goal?: string;
+  nextStep?: string;
+  artifactDir?: string;
+  monitor?: string;
+  monitorIntervalSec?: number;
+  maxTurnsPerBurst?: number;
+}
+
+export interface UpdateWorkstreamInput {
+  title?: string;
+  status?: WorkstreamStatus;
+  autonomy?: WorkstreamAutonomy;
+  waitFor?: string;
+  waitReason?: string;
+  platforms?: string[];
+  cadence?: string;
+  artifactDir?: string;
+  monitor?: string;
+  monitorIntervalSec?: number;
+  maxTurnsPerBurst?: number;
+  content?: string;
 }
