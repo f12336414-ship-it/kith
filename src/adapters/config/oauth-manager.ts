@@ -91,8 +91,12 @@ export class OAuthManager {
   constructor(
     private readonly workspaceDir: string,
     private readonly settings: SettingsPort,
-    private readonly onActivated?: () => Promise<void>
+    private onActivated?: () => Promise<void>
   ) {}
+
+  setOnAuthorized(cb: () => Promise<void>): void {
+    this.onActivated = cb;
+  }
 
   resolveProfileHome(preset: string, profileId?: string): string {
     if (!profileId || profileId === 'default') return os.homedir();

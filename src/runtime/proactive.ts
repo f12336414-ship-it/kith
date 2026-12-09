@@ -34,8 +34,12 @@ export class ProactiveEngine {
     private readonly notifier: NotifierPort,
     private readonly eventBus: EventBusPort,
     private readonly config: QuietGateConfig = DEFAULT_QUIET_GATE,
-    private readonly onWakeup?: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean> | boolean
+    private onWakeup?: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean> | boolean
   ) {}
+
+  setWakeupHandler(handler: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean> | boolean): void {
+    this.onWakeup = handler;
+  }
 
   listState(): { items: ProactiveItem[]; topics: ProactiveStateRecord[] } {
     return { items: [...this.items].reverse(), topics: this.repo.listTopics() };

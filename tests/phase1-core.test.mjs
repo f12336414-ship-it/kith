@@ -220,12 +220,25 @@ test('ChatLane enforces L0 permissions, streams deltas, and rotates warm session
     bus.on('chat.route', (e) => routes.push(e));
     bus.on('chat.thought', (e) => thoughts.push(e));
 
-    const chat = new ChatLane(ws, mockEngine, mcpStub, mem, tasks, billing, store, store, bus, {
-      identityTokens: 500,
-      coreMemoryTokens: 1500,
-      dynamicScopeTokens: 2000,
-      maxSessionTurns: 2,
-      maxSessionChars: 48000,
+    const chatRoDir = path.join(ws, 'sandbox', 'chat-ro');
+    fs.mkdirSync(chatRoDir, { recursive: true });
+    const chat = new ChatLane({
+      chatRoDir,
+      engine: mockEngine,
+      capabilityServer: mcpStub,
+      memory: mem,
+      tasks,
+      billing,
+      messageRepo: store,
+      maintenance: store,
+      eventBus: bus,
+      slots: {
+        identityTokens: 500,
+        coreMemoryTokens: 1500,
+        dynamicScopeTokens: 2000,
+        maxSessionTurns: 2,
+        maxSessionChars: 48000,
+      },
     });
 
     await chat.sendMessage('First turn');
@@ -299,10 +312,20 @@ test('ChatLane auto-recovers with non-empty reply when L0 permission denial yiel
     bus.on('chat.route', (e) => routes.push(e));
     bus.on('chat.done', (e) => doneEvents.push(e));
 
-    const chat = new ChatLane(
-      ws, mockEngine, mcpStub, mem, tasks, billing, store, store, bus, undefined, undefined,
-      () => [{ id: 'external_mcp_status', lane: 'task', summary: '外部 MCP: 暂未配置' }]
-    );
+    const chatRoDir = path.join(ws, 'sandbox', 'chat-ro');
+    fs.mkdirSync(chatRoDir, { recursive: true });
+    const chat = new ChatLane({
+      chatRoDir,
+      engine: mockEngine,
+      capabilityServer: mcpStub,
+      memory: mem,
+      tasks,
+      billing,
+      messageRepo: store,
+      maintenance: store,
+      eventBus: bus,
+      getDynamicCapabilities: () => [{ id: 'external_mcp_status', lane: 'task', summary: '外部 MCP: 暂未配置' }],
+    });
     await chat.sendMessage('目前 browser use 用了吗');
     assert.equal(callNum, 2);
     assert.ok(routes.some((r) => r.stage === 'recovery' && r.status === 'done'));

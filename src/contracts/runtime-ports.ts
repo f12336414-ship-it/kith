@@ -1,5 +1,6 @@
 import type { ProactiveItem, ProactiveStateRecord, ProactiveWakeupInput } from './runtime-types.js';
 import type {
+  BillingMode,
   DispatchTaskInput,
   DispatchTaskResult,
   LessonRecord,
@@ -56,6 +57,20 @@ export interface PromptLoaderPort {
   load(): PromptBundle;
 }
 
+export interface RecordUsageInput {
+  lane: 'chat' | 'task' | 'proactive';
+  taskId?: string;
+  engine: string;
+  model?: string;
+  billingMode: BillingMode;
+  inputTokens?: number;
+  outputTokens?: number;
+  turns?: number;
+  toolCalls?: number;
+  durationMs: number;
+  costUsd?: number;
+}
+
 export interface BillingRecorderPort {
-  recordUsage(input: Omit<UsageRecord, 'id' | 'createdAt'>): UsageRecord;
+  record(input: RecordUsageInput): UsageRecord;
 }
