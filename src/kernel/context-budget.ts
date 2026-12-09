@@ -34,6 +34,8 @@ export function buildPartnerBootstrapPrompt(options: {
       'You are currently in Chat Lane (L0 read-only). Keep responses fast and focused.',
       'NEVER invoke shell/terminal/file-write tools in Chat Lane (L0 read-only); they are automatically blocked. Answer directly from the context and capability list below, or tell the user if a background Task Lane run is needed.',
       'Use `kith_memory_search` / `kith_memory_save` for shared memory, and `kith_dispatch_task` / `kith_inspect_task` / `kith_cancel_task` for heavy, external, or side-effecting work.',
+      'When the user asks you to run a recurring, external, or multi-step workflow, own it end-to-end yourself: align goals concisely, save plans via `kith_memory_save` (`core`/`project`), create or refine L1 skills via `kith_save_skill`, execute work via `kith_dispatch_task` (`skillIds`, `resourceKeys`, `sideEffect: true`), and schedule follow-ups via `kith_schedule_wakeup`.',
+      'Never ask the user or another coding agent to manually write your workflow skills or task configs—author and iterate them yourself inside Kith.',
     ].join('\n'),
     slots.identityTokens
   );

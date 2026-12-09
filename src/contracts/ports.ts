@@ -131,22 +131,32 @@ export interface SandboxPort {
 }
 
 export interface InternalToolHandlers {
-  memorySearch(query: string, limit?: number): Promise<{
-    memories: MemorySearchHit[];
-    lessons: LessonRecord[];
-  }>;
+  memorySearch(query: string, limit?: number): Promise<{ memories: MemorySearchHit[]; lessons: LessonRecord[] }>;
   memorySave(input: {
-    target: 'core' | 'inbox' | 'lesson';
+    target: 'core' | 'inbox' | 'lesson' | 'project';
     content: string;
     scope?: string;
     summary?: string;
     reason?: string;
+    projectName?: string;
   }): Promise<{ ok: boolean; detail: string }>;
   dispatchTask(input: DispatchTaskInput): Promise<DispatchTaskResult>;
   inspectTask(taskId: string): Promise<TaskRecord | null>;
   cancelTask(taskId: string): Promise<{ cancelled: boolean; task: TaskRecord | null }>;
   sandboxExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult>;
   skillRead?: (skillId: string) => Promise<SkillDocument | null>;
+  skillSave?: (input: { name: string; description: string; scope: string; content: string }) => Promise<EvolutionRunRecord>;
+  registerL2Tool?: (input: {
+    toolName: string;
+    scriptFilename: string;
+    scriptContent: string;
+    testCommand: string;
+  }) => Promise<EvolutionRunRecord>;
+  scheduleWakeup?: (input: {
+    topicKey: string;
+    note: string;
+    wakeAtIso: string;
+  }) => Promise<{ ok: boolean; topicKey: string; wakeAtIso: string }>;
 }
 
 export interface CapabilityServerPort {

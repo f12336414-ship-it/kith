@@ -41,7 +41,11 @@ export class TaskStoreService {
   }
 
   dispatchTask(input: DispatchTaskInput): DispatchTaskResult {
-    const idempotencyKey = input.idempotencyKey?.trim() || this.computeIdempotencyKey(input);
+    const mergedPayload =
+      input.skillIds?.length && !Array.isArray(input.payload?.skillIds)
+        ? { ...(input.payload ?? {}), skillIds: input.skillIds }
+        : (input.payload ?? {});
+    const idempotencyKey = input.idempotencyKey?.trim() || this.computeIdempotencyKey({ ...input, payload: mergedPayload });
     if (!input.forceRerun) {
       const existing = this.taskRepo.findByActiveIdempotencyKey(idempotencyKey);
       if (existing) {
@@ -69,7 +73,7 @@ export class TaskStoreService {
       status: 'queued',
       idempotencyKey: input.forceRerun ? `${idempotencyKey}:${Date.now()}` : idempotencyKey,
       sideEffect: Boolean(input.sideEffect),
-      payloadJson: redactSecrets(JSON.stringify(input.payload ?? {})),
+      payloadJson: redactSecrets(JSON.stringify(mergedPayload)),
       resourceKeys: normalizedKeys,
       createdAt: now,
       updatedAt: now,

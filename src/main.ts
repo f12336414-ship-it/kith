@@ -70,6 +70,7 @@ async function bootstrap(): Promise<void> {
     memorySearch: async (query, limit) => memory.search(query, limit),
     memorySave: async (input) => {
       if (input.target === 'core') { memory.writeCore(input.content, input.reason ?? 'agent update'); return { ok: true, detail: 'Updated core.md' }; }
+      if (input.target === 'project') { memory.writeProject(input.projectName || input.summary || 'default', input.content); return { ok: true, detail: `Saved project ${input.projectName || input.summary || 'default'}` }; }
       if (input.target === 'inbox') { memory.appendInbox(input.content, input.reason ?? 'agent draft'); return { ok: true, detail: 'Appended to inbox.md' }; }
       const lesson = memory.upsertLesson({ scope: input.scope ?? 'general', summary: input.summary ?? input.content.slice(0, 80), detail: input.content });
       return { ok: true, detail: `Saved lesson ${lesson.id} (hits=${lesson.hitCount})` };
@@ -79,6 +80,9 @@ async function bootstrap(): Promise<void> {
     cancelTask: async (taskId) => { if (taskLaneRef) await taskLaneRef.cancelTask(taskId); return tasks.cancelTask(taskId); },
     sandboxExec: async (req) => sandbox.exec(req),
     skillRead: async (id) => skillLoader.readSkill(id),
+    skillSave: async (i) => evolution.applyL1Skill(i.name, i.description, i.scope, i.content),
+    registerL2Tool: async (i) => evolution.validateAndRegisterL2Tool(i.toolName, i.scriptFilename, i.scriptContent, i.testCommand),
+    scheduleWakeup: async (i) => { proactive.scheduleWakeup(i); return { ok: true, topicKey: i.topicKey, wakeAtIso: i.wakeAtIso }; },
   };
 
   const mcpServer = new KithMcpServer(toolHandlers);
@@ -102,7 +106,7 @@ async function bootstrap(): Promise<void> {
       const mcpDesc = mcps.length
         ? mcps.map((m) => `${m.name} (${m.transport}, ${m.enabled ? 'enabled' : 'disabled'}, ${m.transport === 'stdio' ? m.command : m.url})`).join('; ')
         : '暂未配置任何外部 MCP（未接入 browser-use / playwright 等外部浏览器工具）';
-      const skills = skillLoader.listSkills().map((s) => s.name).join(', ') || 'none';
+      const skills = skillLoader.listSkills().map((s) => `${s.id}:${s.name}`).join(', ') || 'none';
       return [
         { id: 'external_mcp_status', lane: 'task', summary: `外部 MCP: ${mcpDesc}` },
         { id: 'loaded_skills', lane: 'task', summary: `Skills: ${skills}` },
@@ -246,13 +250,14 @@ async function bootstrap(): Promise<void> {
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (webHandlers.getAuthStatus().authorized) chatLane.warmUp();
 
-  const maintenanceTimer = setInterval(() => {
-    try { store.runMaintenance(); archiver.archiveOlderThan(90); } catch {}
-  }, 12 * 60 * 60 * 1000);
+  const maintenanceTimer = setInterval(() => { try { store.runMaintenance(); archiver.archiveOlderThan(90); } catch {} }, 12 * 60 * 60 * 1000);
   maintenanceTimer.unref();
+  const proactiveTimer = setInterval(() => { void proactive.checkTransitionWindow(); }, 60_000);
+  proactiveTimer.unref();
 
   const shutdown = async () => {
     clearInterval(maintenanceTimer);
+    clearInterval(proactiveTimer);
     unsubChatDone();
     unsubTaskDone();
     signalWatcher.stop();

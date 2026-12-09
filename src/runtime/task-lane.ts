@@ -203,10 +203,11 @@ export class TaskLaneManager {
   ): Promise<{ ok: boolean; summary: string; artifactPath?: string }> {
     const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : this.workspaceDir;
     const skillIds = Array.isArray(payload.skillIds) ? payload.skillIds.filter((s): s is string => typeof s === 'string') : [];
+    const mcpTags = Array.isArray(payload.mcpTags) ? payload.mcpTags.filter((s): s is string => typeof s === 'string') : undefined;
     const loadedSkills = skillIds.map((id) => this.skills.readSkill(id)).filter((s) => s !== null);
     const mcpServers = [
       this.capabilityServer.getMcpServerConfig(),
-      ...this.externalMcps.getServersForLane('task', [task.kind, ...skillIds]),
+      ...this.externalMcps.getServersForLane('task', mcpTags),
     ];
 
     const session = await this.engine.createSession({
@@ -218,7 +219,12 @@ export class TaskLaneManager {
     if (entry) entry.session = session;
 
     try {
-      const promptParts = [`Execute Task [${task.id}] (${task.kind}): ${task.title}`, `Payload: ${JSON.stringify(payload)}`];
+      const promptParts = [
+        `Execute Task [${task.id}] (${task.kind}): ${task.title}`,
+        `Payload: ${JSON.stringify(payload)}`,
+        'You have full Task Lane access to kith-core tools (kith_memory_search, kith_memory_save, kith_read_skill, kith_save_skill, kith_register_l2_tool, kith_schedule_wakeup) and enabled external MCPs (such as browser-use).',
+        'External publish, destructive writes, or account logins will trigger user approval—pause cleanly and never fabricate results or attempt to bypass login/CAPTCHA.',
+      ];
       if (loadedSkills.length > 0) {
         promptParts.push(`Loaded Skills:\n${loadedSkills.map((s) => `### ${s.name}\n${s.content}`).join('\n\n')}`);
       }

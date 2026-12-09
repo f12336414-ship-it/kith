@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
 import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { inspectAuthStatus } from '../dist/adapters/config/auth-inspector.js';
@@ -20,11 +21,14 @@ import { SqliteProactiveStore } from '../dist/adapters/storage/sqlite-proactive-
 import { SqliteRuntimeStore } from '../dist/adapters/storage/sqlite-runtime-store.js';
 import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
 import { WorkspaceBackup } from '../dist/adapters/storage/workspace-backup.js';
+import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { DoctorService } from '../dist/runtime/doctor.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
+import { TaskLaneManager } from '../dist/runtime/task-lane.js';
+import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 
 function makeWritableTree(target) {
   if (!fs.existsSync(target)) return;
@@ -540,5 +544,90 @@ test('LangfuseObserver verifies health/auth and exports full trace/span/generati
     } finally {
       await new Promise((resolve) => srv.close(resolve));
     }
+  });
+});
+
+test('createInternalToolSpecs exposes and runs self-autonomy tools (project memory, skills, L2 tools, wakeup, task dispatch)', async () => {
+  const calls = [];
+  const specs = createInternalToolSpecs({
+    memorySearch: async () => ({ memories: [], lessons: [] }),
+    memorySave: async (input) => { calls.push(['memorySave', input]); return { ok: true, detail: 'saved' }; },
+    dispatchTask: async (input) => { calls.push(['dispatchTask', input]); return { task: { id: 'task_1' }, deduplicated: false }; },
+    inspectTask: async () => null,
+    cancelTask: async () => ({ cancelled: false, task: null }),
+    skillSave: async (input) => { calls.push(['skillSave', input]); return { id: 'evo_1', tier: 'L1', summary: input.name, checksPassed: true, status: 'applied', createdAt: '', updatedAt: '' }; },
+    registerL2Tool: async (input) => { calls.push(['registerL2Tool', input]); return { id: 'evo_2', tier: 'L2', summary: input.toolName, checksPassed: true, status: 'applied', createdAt: '', updatedAt: '' }; },
+    scheduleWakeup: async (input) => { calls.push(['scheduleWakeup', input]); return { ok: true, topicKey: input.topicKey, wakeAtIso: input.wakeAtIso }; },
+  });
+
+  const byName = new Map(specs.map((s) => [s.name, s]));
+  await byName.get('kith_memory_save').execute({ target: 'project', projectName: 'growth-plan', content: '# Plan' });
+  await byName.get('kith_save_skill').execute({ name: 'workflow-ops', description: 'Run ops', scope: 'ops', content: '# Steps' });
+  await byName.get('kith_register_l2_tool').execute({ toolName: 'check', scriptFilename: 'run.py', scriptContent: 'print(1)', testCommand: 'python3 run.py' });
+  await byName.get('kith_schedule_wakeup').execute({ topicKey: 'weekly-review', note: 'Review stats', wakeAtIso: '2026-12-10T08:00:00.000Z' });
+  await byName.get('kith_dispatch_task').execute({ kind: 'social-ops', title: 'Draft post', payload: { topic: 'ai' }, skillIds: ['workflow-ops'], resourceKeys: ['browser:default'], sideEffect: true });
+
+  assert.equal(calls.length, 5);
+  assert.equal(calls[0][1].projectName, 'growth-plan');
+  assert.deepEqual(calls[4][1].skillIds, ['workflow-ops']);
+  assert.deepEqual(calls[4][1].resourceKeys, ['browser:default']);
+});
+
+test('TaskLaneManager forwards enabled task-lane external MCPs to any task kind unless payload.mcpTags filters them', async () => {
+  await withTempWs(async (ws) => {
+    const bus = new EventBus();
+    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const rt = new SqliteRuntimeStore(store.getRawDb());
+    const mem = new MemoryService(ws, store, bus);
+    mem.init();
+    const billing = new BillingService(store);
+    const secrets = new SecretsStore(ws);
+    const locks = new ResourceLockManager(rt);
+    const tasks = new TaskStoreService(store, bus);
+    const mcps = new ExternalMcpManager(ws, secrets);
+    mcps.saveConfigs([
+      { name: 'browser-use', transport: 'stdio', command: 'browser-use', args: ['--mcp'], allowedLanes: ['chat', 'task'], tags: ['browser', 'web'], riskLevel: 'medium', enabled: true },
+    ]);
+
+    const seenMcpNames = [];
+    const mockEngine = {
+      name: 'mock',
+      async createSession(opts) {
+        seenMcpNames.push(opts.mcpServers.map((s) => s.name));
+        return {
+          sessionId: `s_${seenMcpNames.length}`,
+          async prompt() { return { text: 'done', stopReason: 'end_turn', toolCalls: 0, durationMs: 2 }; },
+          async cancel() {},
+          async close() {},
+        };
+      },
+      async dispose() {},
+    };
+
+    const manager = new TaskLaneManager(
+      ws, store, rt, locks, mockEngine,
+      { name: 'stub', async exec() { return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }; } },
+      { async start() {}, async stop() {}, getMcpServerConfig() { return { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:0', headers: [] }; } },
+      mcps,
+      { listSkills: () => [], readSkill: () => null },
+      mem, billing, store, { async notify() {} }, bus
+    );
+
+    const doneEvents = [];
+    bus.on('task.completed', (ev) => doneEvents.push(ev));
+
+    tasks.dispatchTask({ kind: 'social-ops', title: 'Operate workflow', skillIds: ['custom-skill'], payload: { target: 'feed' } });
+    tasks.dispatchTask({ kind: 'social-ops', title: 'Filtered workflow', payload: { mcpTags: ['github'] } });
+
+    await new Promise((resolve) => {
+      const check = () => (doneEvents.length >= 2 ? resolve() : setTimeout(check, 20));
+      check();
+    });
+
+    assert.ok(seenMcpNames[0].includes('browser-use'), `Expected browser-use in ${JSON.stringify(seenMcpNames[0])}`);
+    assert.equal(seenMcpNames[1].includes('browser-use'), false, `Expected payload.mcpTags to filter browser-use out in ${JSON.stringify(seenMcpNames[1])}`);
+
+    await manager.dispose();
+    store.close();
   });
 });

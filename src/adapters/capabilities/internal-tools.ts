@@ -24,22 +24,24 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
     },
     {
       name: 'kith_memory_save',
-      description: 'Save consensus memory updates, proactive inbox drafts, or scoped lessons.',
+      description: 'Save consensus memory updates, project files, proactive inbox drafts, or scoped lessons.',
       inputSchema: {
-        target: z.enum(['core', 'inbox', 'lesson']).describe('Destination memory layer'),
+        target: z.enum(['core', 'inbox', 'lesson', 'project']).describe('Destination memory layer'),
         content: z.string().min(1).describe('Content or lesson detail to persist'),
         scope: z.string().optional().describe('Scope tag when target is lesson (e.g. repo:kith, tool:playwright)'),
         summary: z.string().optional().describe('Short summary key when target is lesson'),
         reason: z.string().optional().describe('Why this memory update was made'),
+        projectName: z.string().min(1).optional().describe('Project slug when target is project'),
       },
       execute: async (args) => {
         const parsed = z
           .object({
-            target: z.enum(['core', 'inbox', 'lesson']),
+            target: z.enum(['core', 'inbox', 'lesson', 'project']),
             content: z.string().min(1),
             scope: z.string().optional(),
             summary: z.string().optional(),
             reason: z.string().optional(),
+            projectName: z.string().min(1).optional(),
           })
           .parse(args);
         return handlers.memorySave(parsed);
@@ -56,6 +58,8 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
         sideEffect: z.boolean().optional().describe('True if task mutates files or external systems'),
         idempotencyKey: z.string().optional().describe('Optional explicit deduplication key'),
         forceRerun: z.boolean().optional().describe('Bypass idempotency deduplication'),
+        skillIds: z.array(z.string().min(1)).optional().describe('Workspace skill IDs to load for the worker'),
+        resourceKeys: z.array(z.string().min(1)).optional().describe('Fine-grained resource lock keys, e.g. ["browser:default"]'),
       },
       execute: async (args) => {
         const parsed = z
@@ -67,6 +71,8 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
             sideEffect: z.boolean().optional(),
             idempotencyKey: z.string().optional(),
             forceRerun: z.boolean().optional(),
+            skillIds: z.array(z.string().min(1)).optional(),
+            resourceKeys: z.array(z.string().min(1)).optional(),
           })
           .parse(args);
         return handlers.dispatchTask(parsed);
@@ -130,6 +136,59 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
                 })
                 .parse(args);
               return handlers.sandboxExec!(parsed);
+            },
+          },
+        ]
+      : []),
+    ...(handlers.skillSave
+      ? [
+          {
+            name: 'kith_save_skill',
+            description: 'Create or update an L1 workspace SKILL.md workflow autonomously.',
+            inputSchema: {
+              name: z.string().min(1).describe('Skill name'),
+              description: z.string().min(1).describe('Concise trigger & purpose description'),
+              scope: z.string().min(1).describe('Skill scope tag'),
+              content: z.string().min(1).describe('Markdown instructions for the workflow'),
+            },
+            execute: async (args: Record<string, unknown>) => {
+              const parsed = z.object({ name: z.string().min(1), description: z.string().min(1), scope: z.string().min(1), content: z.string().min(1) }).parse(args);
+              return handlers.skillSave!(parsed);
+            },
+          },
+        ]
+      : []),
+    ...(handlers.registerL2Tool
+      ? [
+          {
+            name: 'kith_register_l2_tool',
+            description: 'Create and sandbox-verify an L2 deterministic tool script in workspace/tools/.',
+            inputSchema: {
+              toolName: z.string().min(1).describe('Tool directory slug'),
+              scriptFilename: z.string().min(1).describe('Script filename, e.g. run.py'),
+              scriptContent: z.string().min(1).describe('Script source code'),
+              testCommand: z.string().min(1).describe('Verification command run inside sandbox'),
+            },
+            execute: async (args: Record<string, unknown>) => {
+              const parsed = z.object({ toolName: z.string().min(1), scriptFilename: z.string().min(1), scriptContent: z.string().min(1), testCommand: z.string().min(1) }).parse(args);
+              return handlers.registerL2Tool!(parsed);
+            },
+          },
+        ]
+      : []),
+    ...(handlers.scheduleWakeup
+      ? [
+          {
+            name: 'kith_schedule_wakeup',
+            description: 'Schedule a proactive wake_when follow-up reminder on a topic.',
+            inputSchema: {
+              topicKey: z.string().min(1).describe('Stable topic identifier'),
+              note: z.string().min(1).describe('Follow-up prompt or objective when triggered'),
+              wakeAtIso: z.string().min(1).describe('ISO-8601 UTC timestamp for next wake check'),
+            },
+            execute: async (args: Record<string, unknown>) => {
+              const parsed = z.object({ topicKey: z.string().min(1), note: z.string().min(1), wakeAtIso: z.string().min(1) }).parse(args);
+              return handlers.scheduleWakeup!(parsed);
             },
           },
         ]

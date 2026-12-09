@@ -33,10 +33,13 @@ import { TaskStoreService } from './task-store-service.js';
 
 const CHAT_CAPABILITIES: CapabilityDescriptor[] = [
   { id: 'kith_memory_search', lane: 'chat', summary: 'Search consensus memory and scoped lessons.' },
-  { id: 'kith_memory_save', lane: 'chat', summary: 'Save consensus updates, drafts, or lessons.' },
+  { id: 'kith_memory_save', lane: 'chat', summary: 'Save consensus updates, project plans, drafts, or lessons.' },
   { id: 'kith_dispatch_task', lane: 'chat', summary: 'Delegate heavy/external/write work to Task Lanes.' },
   { id: 'kith_inspect_task', lane: 'chat', summary: 'Inspect task status, receipt, and artifact paths.' },
   { id: 'kith_cancel_task', lane: 'chat', summary: 'Cancel an active background task immediately.' },
+  { id: 'kith_read_skill', lane: 'chat', summary: 'Load full instructions of a workspace SKILL.md.' },
+  { id: 'kith_save_skill', lane: 'chat', summary: 'Create or update an L1 workspace SKILL.md workflow autonomously.' },
+  { id: 'kith_schedule_wakeup', lane: 'chat', summary: 'Schedule a proactive wake_when follow-up check.' },
 ];
 
 export class ChatLane {

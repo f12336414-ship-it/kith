@@ -44,13 +44,14 @@ function buildAiSdkTools(handlers: InternalToolHandlers) {
       execute: async ({ query, limit }) => handlers.memorySearch(query, limit),
     }),
     kith_memory_save: tool({
-      description: 'Save consensus memory updates, proactive inbox drafts, or scoped lessons.',
+      description: 'Save consensus memory updates, project files, proactive inbox drafts, or scoped lessons.',
       inputSchema: z.object({
-        target: z.enum(['core', 'inbox', 'lesson']),
+        target: z.enum(['core', 'inbox', 'lesson', 'project']),
         content: z.string().min(1),
         scope: z.string().optional(),
         summary: z.string().optional(),
         reason: z.string().optional(),
+        projectName: z.string().min(1).optional(),
       }),
       execute: async (input) => handlers.memorySave(input),
     }),
@@ -62,6 +63,8 @@ function buildAiSdkTools(handlers: InternalToolHandlers) {
         queueProfile: z.enum(['fast', 'workspace', 'heavy']).optional(),
         payload: z.record(z.string(), z.unknown()),
         sideEffect: z.boolean().optional(),
+        skillIds: z.array(z.string().min(1)).optional(),
+        resourceKeys: z.array(z.string().min(1)).optional(),
       }),
       execute: async (input) => handlers.dispatchTask(input),
     }),
@@ -75,6 +78,9 @@ function buildAiSdkTools(handlers: InternalToolHandlers) {
       inputSchema: z.object({ taskId: z.string().min(1) }),
       execute: async ({ taskId }) => handlers.cancelTask(taskId),
     }),
+    ...(handlers.skillRead ? { kith_read_skill: tool({ description: 'Load full instructions of a workspace SKILL.md on demand.', inputSchema: z.object({ skillId: z.string().min(1) }), execute: async ({ skillId }) => (await handlers.skillRead!(skillId)) ?? { found: false, skillId } }) } : {}),
+    ...(handlers.skillSave ? { kith_save_skill: tool({ description: 'Create or update an L1 workspace SKILL.md workflow autonomously.', inputSchema: z.object({ name: z.string().min(1), description: z.string().min(1), scope: z.string().min(1), content: z.string().min(1) }), execute: async (input) => handlers.skillSave!(input) }) } : {}),
+    ...(handlers.scheduleWakeup ? { kith_schedule_wakeup: tool({ description: 'Schedule a proactive wake_when follow-up reminder on a topic.', inputSchema: z.object({ topicKey: z.string().min(1), note: z.string().min(1), wakeAtIso: z.string().min(1) }), execute: async (input) => handlers.scheduleWakeup!(input) }) } : {}),
   };
 }
 
