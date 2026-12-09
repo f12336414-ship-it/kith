@@ -9,6 +9,7 @@ import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js'
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
 import { BillingService } from '../dist/domain/billing/billing-service.js';
+import { DEFAULT_IDENTITY_PROMPT, DEFAULT_WORKFLOWS_PROMPT, PromptLoader } from '../dist/domain/memory/prompt-loader.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { CircuitBreaker, CircuitBreakerError } from '../dist/kernel/circuit-breaker.js';
 import { buildPartnerBootstrapPrompt, shouldRotateSession } from '../dist/kernel/context-budget.js';
@@ -135,6 +136,29 @@ test('Kernel DLP, 4-slot context budget, and circuit breaker enforce hard limits
   breaker.checkTaskDispatchQuota(1000);
   breaker.checkTaskDispatchQuota(2000);
   assert.throws(() => breaker.checkTaskDispatchQuota(3000), (e) => e instanceof CircuitBreakerError && e.code === 'HOURLY_TASK_QUOTA');
+
+  const tmpPrompts = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-prompts-'));
+  try {
+    const loader = new PromptLoader(tmpPrompts);
+    loader.init();
+    const bundle = loader.load();
+    assert.ok(bundle.identity.length < 500, 'default identity prompt must stay under 500 chars');
+    const fullBoot = buildPartnerBootstrapPrompt({
+      identity: bundle.identity,
+      workflows: bundle.workflows,
+      coreMemory: '# Core',
+      activeTasks: [],
+      capabilities: [{ id: 'kith_dispatch_task', lane: 'chat', summary: 'delegate' }],
+    });
+    const identityPart = fullBoot.split('\n\n## Core Memory')[0] ?? '';
+    assert.ok(!identityPart.includes('...[truncated]'), 'identity prompt slot must never be truncated');
+    assert.ok(identityPart.includes('do not expose internal tool names or architecture jargon unless asked.'));
+    assert.match(fullBoot, /## Operating Guardrails/);
+    assert.match(fullBoot, /kith_request_login/);
+    assert.ok(DEFAULT_IDENTITY_PROMPT.length < 500 && DEFAULT_WORKFLOWS_PROMPT.length > 0);
+  } finally {
+    fs.rmSync(tmpPrompts, { recursive: true, force: true });
+  }
 });
 
 test('ChatLane enforces L0 permissions, streams deltas, and rotates warm session at watermark', async () => {
