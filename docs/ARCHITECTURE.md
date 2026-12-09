@@ -1,100 +1,87 @@
-# Kith Architecture Blueprint
+# Kith 架构与扩展指南
 
-## 1. Layered Overview
+本文档描述 Kith 的分层边界、关键运行机制及后续持续扩展的标准接入口。所有架构边界均由 [scripts/check-architecture.mjs](../scripts/check-architecture.mjs) 自动校验（`npm run check:arch`）。
 
-```text
-[src/watchdog/] Standalone Supervisor (<=80 lines, node:* only, immutable to Kith; 10s rollback)
-       | spawns & health-checks
-       v
-+-------------------------------------------------------------------------------+
-| 1. Channels: src/adapters/channels/ (ChannelPort, bound to 127.0.0.1 only)    |
-|    Phase 1: Local Web UI + SSE | Phase 3: Windows Toast / Feishu / Telegram   |
-+-------------------------------------------------------------------------------+
-| 2. Runtime & Concurrency: src/runtime/ (Ports + Typed EventBus only)          |
-|    chat-lane.ts | task-lane.ts (fast/workspace/heavy) | resource-lock.ts      |
-|    recovery.ts (startup reconcile, taskkill /T /F)    | proactive.ts          |
-+-------------------------------------------------------------------------------+
-| 3. Kernel & Domain: src/kernel/ & src/domain/ (zero 3rd-party SDKs)           |
-|    kernel/ (<=800 lines): 4-slot context-budget, bidirectional DLP, breakers  |
-|    domain/: memory (atomic MD + workspace Git + FTS5 + upsert lessons),       |
-|             billing (token/ACP ledger + GC), evolution (L1/L2/L3 pipeline)    |
-+-------------------------------------------------------------------------------+
-| 4. Adapters: src/adapters/ (all external SDKs & OS specifics isolated here)   |
-│    engines/acp/ (@agentclientprotocol/sdk -> gemini --acp) | engines/llm/     │
-│    capabilities/ (internal-tools, kith-mcp-server, mcp-manager, skill-loader) │
-│    sandbox/ (SandboxPort -> WslDockerSandbox via WSL2 Docker; OpenSandbox fut)│
-│    secrets/ (least-privilege per-MCP injection) | storage/ (sole node:sqlite) │
-+-------------------------------------------------------------------------------+
-| 5. Contracts: src/contracts/ (pure TS types, Ports, EventBus schemas)         |
-+-------------------------------------------------------------------------------+
-       | physically separated (src/ rollback never touches workspace/ data)
-       v
-[workspace/] (dedicated Git repo for memory/ & lessons/ audit/rollback)
-  memory/*.md | lessons/*.md | skills/*.md | tools/ | config/ | artifacts/ | archive/ | kith.db
+## 1. 分层与依赖方向
+
+```mermaid
+flowchart LR
+  watchdog["src/watchdog (<=80行)"]
+  main["src/main.ts (组合根)"]
+  adapters["src/adapters/* (SDK/IO/SQLite)"]
+  runtime["src/runtime/* (调度/策略)"]
+  domain["src/domain/* (领域模型)"]
+  kernel["src/kernel/* (<=800行)"]
+  contracts["src/contracts/* (零依赖)"]
+
+  main --> adapters
+  main --> runtime
+  main --> domain
+  main --> kernel
+  adapters --> contracts
+  runtime --> domain
+  runtime --> kernel
+  runtime --> contracts
+  domain --> kernel
+  domain --> contracts
+  kernel --> contracts
 ```
 
-## 2. Directory Layout
+### 硬性约束（由 `check:arch` 强制执行）
+- `src/contracts/`：禁止导入 `node:*`、第三方包或任何其他 `src/*` 层。
+- `src/kernel/`：总行数 `<= 800`，仅允许导入 `contracts/`、`node:*` 与自身。
+- `src/domain/`：禁止跨领域直接导入（如 `domain/memory` 不可导入 `domain/billing`），禁止依赖 `runtime/`、`adapters/`、`watchdog/`。
+- `src/runtime/`：禁止导入 `adapters/`、`watchdog/`、`node:child_process` 以及 `node:fs`（`doctor.ts` 诊断模块除外），所有外部交互必须通过 Port 与 `EventBus`。
+- `src/adapters/`：唯一允许引入第三方 SDK 的层；`node:sqlite` 仅允许在 `src/adapters/storage/` 使用；`adapters/engines/acp/` 禁止直接导入 `adapters/sandbox/`。
+- `src/watchdog/`：总行数 `<= 80`，仅允许导入 `node:*`，且严禁 Kith L3 自演化修改。
+- **体积与可读性门禁**：单文件 `<= 300` 行，单行同级语句 `<= 2`。
 
-```text
-kith/
-├── AGENTS.md                   # Engineering, anti-bloat, and self-evolution rules
-├── package.json                # Minimal ESM package (zod, @agentclientprotocol/sdk, @modelcontextprotocol/sdk)
-├── tsconfig.json               # Strict NodeNext TypeScript configuration
-├── docs/ARCHITECTURE.md        # This architectural reference
-├── scripts/
-│   └── check-architecture.mjs  # Executable dependency-direction, sqlite & line-budget guardrail
-├── tests/
-│   ├── architecture-guard.test.mjs
-│   └── phase1-core.test.mjs
-├── web/                        # Lightweight 127.0.0.1 Web UI (zero build step)
-├── src/
-│   ├── contracts/              # Pure TS types, Port interfaces, Typed EventBus events
-│   ├── kernel/                 # <=800 lines total: EventBus, 4-slot budget, DLP, circuit breakers
-│   ├── domain/
-│   │   ├── memory/             # Atomic Markdown + workspace Git + FTS5 + upsert lessons + forget()
-│   │   ├── billing/            # Dual-mode usage ledger (API tokens & ACP steps/duration) + GC
-│   │   └── evolution/          # L1 skills / L2 sandboxed tools / L3 worktree upgrade pipeline
-│   ├── runtime/                # chat-lane, task-lane, resource-lock, recovery, proactive
-│   ├── adapters/
-│   │   ├── engines/
-│   │   │   ├── acp/            # Phase 1 engine (@agentclientprotocol/sdk -> gemini --acp)
-│   │   │   └── llm/            # Reserved for Model Provider (Vercel AI SDK)
-│   │   ├── capabilities/       # internal-tools (5 fixed tools), kith-mcp-server, mcp-manager, skill-loader
-│   │   ├── sandbox/            # SandboxPort -> WslDockerSandbox (Phase 2)
-│   │   ├── secrets/            # Least-privilege credential isolation
-│   │   ├── channels/           # ChannelPort -> 127.0.0.1 Web UI (Phase 1), IM adapters (Phase 3)
-│   │   └── storage/            # Sole node:sqlite WAL + FTS5 + archival/vacuum owner
-│   ├── watchdog/               # <=80 lines total: process launcher & 10s rollback guard
-│   └── main.ts                 # Sole composition root (wires adapters -> domain/runtime)
-└── workspace/
-    ├── config/                 # mcp.json (external MCPs) | radar.json (signal sources)
-    ├── memory/                 # core.md (<=1.5kt), projects/*.md, inbox.md (drafts)
-    ├── lessons/                # Scoped pitfalls (upsert + hit_count + provenance)
-    ├── skills/                 # Hot-loaded SKILL.md workflows (L1 evolution)
-    ├── tools/                  # Isolated deterministic tools/pipelines (L2 evolution, e.g. video)
-    ├── artifacts/              # >4KB outputs, diffs, screenshots, traces (YYYY-MM/task_id)
-    ├── archive/                # Monthly cold SQLite archives (YYYY-MM.db)
-    └── kith.db                 # Hot SQLite WAL database (<=90 days detailed logs)
-```
+## 2. 核心子系统设计
 
-## 3. Core Data Ownership (8 SQLite Tables)
+### 2.1 存储层单职责拆分与版本化迁移 (`src/adapters/storage/`)
+- 入口工厂 [sqlite-database.ts](../src/adapters/storage/sqlite-database.ts) 创建单一 WAL 连接（`auto_vacuum = INCREMENTAL`、`foreign_keys = ON`），不暴露 `getRawDb()`，对外返回按仓储职责拆分的独立实例：
+  - `SqliteChatStore`（消息）
+  - `SqliteTaskStore`（任务与批量 ID 查询）
+  - `SqliteMemoryStore`（FTS5 索引与经验库）
+  - `SqliteUsageStore`（用量账本）
+  - `SqliteRuntimeStore`（审批与资源锁）
+  - `SqliteProactiveStore`（主动触发状态与信号去重）
+  - `SqliteEvolutionStore`（演化记录）
+  - `SqliteWorkstreamStore`（`workstreams` 与 `workstream_runs` 关联表）
+  - `SqliteArtifactStore` / `SqliteArchive`（产物读写与 90 天冷归档）
+- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行（当前版本 `v3`）。
 
-| Owner Module | Table(s) | Responsibility & Constraints |
-| :--- | :--- | :--- |
-| `runtime/chat-lane` | `messages` | Main chat timeline (rolls to monthly cold archive after 90 days) |
-| `runtime/task-lane` | `tasks`, `approvals` | State machine (`queued -> running -> waiting_approval -> needs_human_check -> done/failed/cancelled`), queue profile (`fast/workspace/heavy`), stage checkpoints, **unique `idempotency_key` dedupe**, `side_effect` flag, 0-Token `TaskReceipt` |
-| `runtime/resource-lock` | `resource_locks` | Fine-grained mutexes (lexicographical acquisition, TTL, released on approval pause) |
-| `runtime/proactive` | `seen_signals` | Deduplicated signal cursors (folders/RSS/GitHub/email), topic salience score, self-scheduled `wake_when` |
-| `domain/memory` | `memory_fts`, `lessons` | FTS5 search index over `workspace/memory/*.md` + scoped lessons (`source_task_id`, `superseded`, `hit_count` upsert) |
-| `domain/billing` | `usage_ledger` | Token/cost & ACP turns/duration ledger + tool/skill usage metrics for 30–60d GC |
-| `domain/evolution` | `evolution_runs` | L3 upgrade worktree branch, test/arch gate results, human approval, stable commit pointer |
+### 数据表归属（单职责表所有权）
 
-## 4. Key Operational Guarantees
-- **Chat Lane Constant Context**: Chat Lane mounts only 5 fixed internal tools (`kith_memory_search`, `kith_memory_save`, `kith_dispatch_task`, `kith_inspect_task`, `kith_cancel_task`) + 1-line capability directory. Heavy task outputs go to `workspace/artifacts/`; ACP sessions rotate cleanly via watermark-triggered Seamless Handoff.
-- **Natural Proactive Loop**: Driven by 0-Token external change signals, 15–20m post-chat reflection, and self-scheduled `wake_when` notes; gated by Salience threshold + Quiet-by-Default 4-gate filter + opportunistic delivery windows.
-- **10k-Task Anti-Bloat & Resilience**: Startup reconciliation never auto-replays orphaned `side_effect` tasks (`needs_human_check`); cancel/emergency stop invokes `ACP cancel` + `taskkill /T /F` and releases locks; daily SQLite maintenance runs `wal_checkpoint(TRUNCATE)`, `incremental_vacuum`, `optimize`, and FTS5 `optimize`.
+| 归属模块 | 表名 | 职责与约束 |
+| --- | --- | --- |
+| `runtime/chat-lane` | `messages` | 对话时间线（超过 90 天归档至月度冷库 `workspace/archive/YYYY-MM.db`） |
+| `runtime/task-lane` | `tasks`, `approvals` | 任务状态机（`queued/running/waiting_approval/needs_human_check/done/failed/cancelled`）、幂等键去重、检查点、人工审批记录、0-Token `TaskReceipt` |
+| `runtime/resource-lock` | `resource_locks` | 字典序细粒度互斥锁（TTL 自动过期、审批暂停自动释放） |
+| `runtime/proactive` | `seen_signals`, `proactive_items` | 外部信号游标去重、主题显著性评分、`wake_when` 定时唤醒与静默窗口投递 |
+| `runtime/workstream-*` | `workstreams`, `workstream_runs` | 长期工作流结构化元数据索引与 `task_id` 显式关联表（消除全盘扫描与读时写库） |
+| `domain/memory` | `memory_fts`, `lessons` | `workspace/memory/*.md` 的 FTS5 检索索引 + 经验库（含溯源 `source_task_id`、`superseded`、`hit_count` upsert） |
+| `domain/billing` | `usage_ledger` | API Token 与 ACP 步数/耗时双模账本 |
+| `domain/evolution` | `evolution_runs` | L1/L2/L3 演化记录、Worktree 门禁校验与人工批准记录 |
 
-## 5. Delivery Roadmap
-1. **Phase 1 — Minimal Controllable Soul**: `contracts`, `node:sqlite` WAL + anti-bloat maintenance + 8 tables, `memory` (atomic MD + workspace Git + FTS5 + upsert lessons), `AcpEngine` (`gemini --acp`) + `kith-mcp-server`, `kernel` guardrails, `ChatLane` (warm ACP + Handoff), `127.0.0.1` Web UI.
-2. **Phase 2 — True Concurrency, Approvals, Sandbox & Heavy Pipelines**: `TaskLaneManager` (`fast/workspace/heavy` + checkpoints + startup recovery), `ResourceLock`, approval pause/release/resume, `WslDockerSandbox`, external MCP pool, `SKILL.md` loader.
-3. **Phase 3 — Natural Proactive Co-Creation & L3 Self-Evolution**: `ProactiveScheduler`, Windows Toast / Feishu / Telegram channels, `evolution` L1/L2/L3 + `watchdog` 10s rollback, optional `Vercel AI SDK` Model Provider.
+### 2.2 长期工作流持久化与低开销查询 (`src/runtime/workstream-*`)
+- `workspace/memory/projects/*.md` 是人工可编辑的真相源，启动与变更时同步至 SQLite `workstreams` 表；任务派发时由 [task-store-service.ts](../src/runtime/task-store-service.ts) 自动归一化 slug 并写入 `workstream_runs`。
+- **读路径无写入副作用**：`getWorkstream(slug)` 与 `listWorkstreams()` 不再触发数据库写入；`getWorkstream(slug)` 仅读取单项项目文件与已关联任务。
+- **零磁盘风暴摘要与监听**：`formatActiveSummary()` 与 `listMonitorTargets()` 直接从 SQLite `workstreams` 表读取，60 秒定时巡检不再全量扫描 `artifacts/` 目录。
+
+### 2.3 任务执行与工具契约
+- 内部工具参数采用强类型 `ToolParamField`（[src/contracts/runtime-ports.ts](../src/contracts/runtime-ports.ts)），在 `adapters/capabilities/internal-tools.ts` 转为 Zod Schema 供 MCP 使用，在 `adapters/engines/llm/model-provider-engine.ts` 转为 `jsonSchema()` 供 Vercel AI SDK 使用，零 `as` 强转、零跨层泄漏。
+- `TaskLaneManager` 通过对象注入 Port 组合 `TaskApprovalGate` 与 `task-executors.ts`；取消或急停时对会话关闭做异常隔离，确保终态保护、锁释放与剩余任务取消不被单点异常打断。
+
+## 3. 持续扩展接入口
+
+| 扩展需求 | 标准扩展方式 | 涉及位置 |
+| --- | --- | --- |
+| 新增业务流程 / 经验规范（L1） | 在 `workspace/skills/<id>/SKILL.md` 添加技能文档（不改 `src/`） | `workspace/skills/` |
+| 新增外部工具 / 独立脚本（L2） | 在 `workspace/config/mcp.json` 注册 MCP 或在 `workspace/tools/` 添加脚本 | `workspace/config/`、`workspace/tools/` |
+| 新增 Web API 路由模块 | 实现 `WebRouteModule` 接口并在 `src/main.ts` 传入 `WebChannel` 路由列表 | [web-http.ts](../src/adapters/channels/web-http.ts)、`web-routes-*.ts` |
+| 新增 ACP CLI 预设 | 在 `CLI_PROVIDERS` 追加一条声明式配置（命令、参数、密钥白名单、OAuth 规则） | [cli-providers.ts](../src/contracts/cli-providers.ts) |
+| 新增推理引擎实现 | 实现 `AgentEnginePort` 并通过 `EngineRegistry.register(id, engine)` 注册 | [router-engine.ts](../src/adapters/engines/router-engine.ts) |
+| 新增外部雷达信号源 | 实现 `SignalSource` 接口并调用 `SignalWatcher.registerSource(source)` | [signal-sources.ts](../src/adapters/signals/signal-sources.ts)、[signal-watcher.ts](../src/adapters/signals/signal-watcher.ts) |
+| 新增数据库表或列 | 在 `MIGRATIONS` 数组追加新版本号事务迁移脚本 | [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) |
+| 新增可观测性 UI 登录适配 | 实现 `ObservabilityUiPort` 并注入 `createOpsRoutes` | [web-ports.ts](../src/contracts/web-ports.ts)、[langfuse-ui-auth.ts](../src/adapters/observability/langfuse-ui-auth.ts) |
