@@ -1,0 +1,271 @@
+import type { FetchMessageObject } from 'imapflow';
+import { getEmailProviderPreset } from '../../contracts/email-presets.js';
+import type {
+  EmailAccountConfig,
+  EmailAccountSummary,
+  EmailListInput,
+  EmailMessageDetail,
+  EmailPort,
+  EmailReadInput,
+  EmailSendInput,
+  EmailSendResult,
+  EmailTestInput,
+  EmailTestResult,
+} from '../../contracts/email-types.js';
+import type { SecretsPort, SettingsPort } from '../../contracts/ports.js';
+import { defaultEmailClientFactory, type EmailClientFactory } from './email-client-factory.js';
+import {
+  closeImapQuietly,
+  formatEnvelopeAddresses,
+  formatMailErrorHint,
+  resolveTestCandidate,
+  sanitizeRecipients,
+  summarizeFetchedMessage,
+  toAccountSummary,
+} from './email-helpers.js';
+
+export class EmailService implements EmailPort {
+  constructor(
+    private readonly settings: SettingsPort,
+    private readonly secrets: SecretsPort,
+    private readonly factory: EmailClientFactory = defaultEmailClientFactory
+  ) {}
+
+  listAccounts(): EmailAccountSummary[] {
+    const accounts = this.settings.get().emails ?? [];
+    return accounts.map((acc) => toAccountSummary(acc, this.secrets));
+  }
+
+  async listMessages(input: EmailListInput) {
+    const { account, password } = this.resolveAccountWithPassword(input.account);
+    const folder = input.folder?.trim() || 'INBOX';
+    const limit = Math.min(Math.max(Math.trunc(input.limit ?? 15), 1), 50);
+    const query = input.query?.trim();
+    const unseenOnly = Boolean(input.unseenOnly);
+    const client = this.factory.createImapClient(account, password, this.resolveProxy(account));
+
+    await client.connect();
+    try {
+      const lock = await client.getMailboxLock(folder, { readOnly: true });
+      try {
+        const exists = client.mailbox ? client.mailbox.exists : 0;
+        let fetched: FetchMessageObject[] = [];
+        let total = exists;
+
+        if (query || unseenOnly) {
+          const searchObj: Record<string, unknown> = {};
+          if (unseenOnly) searchObj.seen = false;
+          if (query) searchObj.or = [{ subject: query }, { from: query }, { body: query }];
+          const matchedUids = await client.search(searchObj, { uid: true });
+          const uids = Array.isArray(matchedUids) ? matchedUids : [];
+          total = uids.length;
+          if (uids.length > 0) {
+            fetched = await client.fetchAll(
+              uids.slice(-limit),
+              { uid: true, envelope: true, flags: true, bodyStructure: true },
+              { uid: true }
+            );
+          }
+        } else if (exists > 0) {
+          const start = Math.max(1, exists - limit + 1);
+          fetched = await client.fetchAll(`${start}:${exists}`, {
+            uid: true,
+            envelope: true,
+            flags: true,
+            bodyStructure: true,
+          });
+        }
+
+        const messages = fetched.map((m) => summarizeFetchedMessage(folder, m)).sort((a, b) => b.uid - a.uid);
+        return { account: toAccountSummary(account, this.secrets), folder, total, messages };
+      } finally {
+        lock.release();
+      }
+    } finally {
+      await closeImapQuietly(client);
+    }
+  }
+
+  async readMessage(input: EmailReadInput) {
+    const uid = Math.trunc(input.uid);
+    if (!Number.isInteger(uid) || uid <= 0) throw new Error('Email UID must be a positive integer.');
+    const { account, password } = this.resolveAccountWithPassword(input.account);
+    const folder = input.folder?.trim() || 'INBOX';
+    const maxChars = Math.min(Math.max(Math.trunc(input.maxChars ?? 12_000), 500), 40_000);
+    const client = this.factory.createImapClient(account, password, this.resolveProxy(account));
+
+    await client.connect();
+    try {
+      const lock = await client.getMailboxLock(folder, { readOnly: true });
+      try {
+        const msg = await client.fetchOne(
+          String(uid),
+          { uid: true, envelope: true, flags: true, source: true },
+          { uid: true }
+        );
+        if (!msg || !msg.source) throw new Error(`Email UID ${uid} not found in folder '${folder}'.`);
+        const parsed = await this.factory.parseRawEmail(msg.source);
+        const truncated = parsed.text.length > maxChars;
+        const detail: EmailMessageDetail = {
+          uid: msg.uid,
+          folder,
+          subject: parsed.subject || msg.envelope?.subject || '(无主题)',
+          from: parsed.from || formatEnvelopeAddresses(msg.envelope?.from)[0] || '',
+          to: parsed.to.length ? parsed.to : formatEnvelopeAddresses(msg.envelope?.to),
+          cc: parsed.cc,
+          date: parsed.date || (msg.envelope?.date instanceof Date ? msg.envelope.date.toISOString() : undefined),
+          messageId: parsed.messageId,
+          seen: msg.flags ? msg.flags.has('\\Seen') : false,
+          hasAttachments: parsed.attachments.length > 0,
+          text: truncated ? parsed.text.slice(0, maxChars) : parsed.text,
+          attachments: parsed.attachments,
+          ...(truncated ? { truncated: true } : {}),
+        };
+        return { account: toAccountSummary(account, this.secrets), message: detail };
+      } finally {
+        lock.release();
+      }
+    } finally {
+      await closeImapQuietly(client);
+    }
+  }
+
+  async sendEmail(input: EmailSendInput): Promise<EmailSendResult> {
+    const { account, password } = this.resolveAccountWithPassword(input.account);
+    const to = sanitizeRecipients(input.to, 'to');
+    if (to.length === 0) throw new Error('At least one valid recipient email address is required.');
+    const cc = sanitizeRecipients(input.cc, 'cc');
+    const bcc = sanitizeRecipients(input.bcc, 'bcc');
+    const replyTo = input.replyTo?.trim() ? sanitizeRecipients([input.replyTo], 'replyTo')[0] : undefined;
+    const subject = input.subject.replace(/[\r\n]+/g, ' ').trim();
+    if (!subject) throw new Error('Email subject cannot be empty.');
+    const fromHeader = account.label && account.label !== account.email
+      ? `"${account.label.replace(/["\r\n]/g, '')}" <${account.email}>`
+      : account.email;
+
+    const transport = this.factory.createSmtpTransport(account, password, this.resolveProxy(account));
+    try {
+      const info = await transport.sendMail({
+        from: fromHeader,
+        to,
+        ...(cc.length ? { cc } : {}),
+        ...(bcc.length ? { bcc } : {}),
+        ...(replyTo ? { replyTo } : {}),
+        subject,
+        text: input.text,
+        ...(input.html ? { html: input.html } : {}),
+      });
+      return {
+        ok: true,
+        accountId: account.id,
+        from: account.email,
+        to,
+        messageId: info.messageId || '',
+        accepted: info.accepted.map((a) => (typeof a === 'string' ? a : a.address)),
+        rejected: info.rejected.map((a) => (typeof a === 'string' ? a : a.address)),
+      };
+    } finally {
+      transport.close();
+    }
+  }
+
+  async testAccount(input: EmailTestInput): Promise<EmailTestResult> {
+    const started = Date.now();
+    let config: EmailAccountConfig;
+    let password: string | undefined;
+    try {
+      ({ config, password } = resolveTestCandidate(input, this.settings, this.secrets));
+    } catch (err) {
+      return { ok: false, latencyMs: Date.now() - started, imapOk: false, smtpOk: false, detail: err instanceof Error ? err.message : String(err) };
+    }
+    if (!password) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        imapOk: false,
+        smtpOk: false,
+        detail: '缺少邮箱密码或授权码，请先填写后测试。',
+        actionHint: getEmailProviderPreset(config.provider)?.authHint,
+      };
+    }
+
+    const proxy = this.resolveProxy(config);
+    let imapOk = false;
+    let mailboxCount: number | undefined;
+    let imapErr = '';
+    const client = this.factory.createImapClient(config, password, proxy);
+    try {
+      await client.connect();
+      const lock = await client.getMailboxLock('INBOX', { readOnly: true });
+      try {
+        mailboxCount = client.mailbox ? client.mailbox.exists : 0;
+        imapOk = true;
+      } finally {
+        lock.release();
+      }
+    } catch (err) {
+      imapErr = err instanceof Error ? err.message : String(err);
+    } finally {
+      await closeImapQuietly(client);
+    }
+
+    let smtpOk = false;
+    let smtpErr = '';
+    const transport = this.factory.createSmtpTransport(config, password, proxy);
+    try {
+      await transport.verify();
+      smtpOk = true;
+    } catch (err) {
+      smtpErr = err instanceof Error ? err.message : String(err);
+    } finally {
+      transport.close();
+    }
+
+    const ok = imapOk && smtpOk;
+    const rawErr = [imapErr && `IMAP: ${imapErr}`, smtpErr && `SMTP: ${smtpErr}`].filter(Boolean).join('；');
+    return {
+      ok,
+      latencyMs: Date.now() - started,
+      imapOk,
+      smtpOk,
+      ...(mailboxCount !== undefined ? { mailboxCount } : {}),
+      detail: ok
+        ? `IMAP (${config.imapHost}:${config.imapPort}) 与 SMTP (${config.smtpHost}:${config.smtpPort}) 均已连通，收件箱 ${mailboxCount ?? 0} 封`
+        : rawErr || '连接测试失败',
+      ...(ok ? {} : { actionHint: formatMailErrorHint(rawErr) ?? getEmailProviderPreset(config.provider)?.authHint }),
+    };
+  }
+
+  private resolveProxy(account: EmailAccountConfig): string | undefined {
+    if (!account.useProxy) return undefined;
+    return this.settings.get().network.proxyUrl.trim() || undefined;
+  }
+
+  private resolveAccount(selector?: string): EmailAccountConfig {
+    const accounts = this.settings.get().emails ?? [];
+    if (accounts.length === 0) {
+      throw new Error('尚未绑定任何邮箱，请先在「模型与设置 → 邮箱绑定」中添加至少一个邮箱。');
+    }
+    const q = selector?.trim().toLowerCase();
+    if (!q) return accounts.find((a) => a.isDefault) ?? accounts[0];
+    const exact = accounts.find(
+      (a) => a.id.toLowerCase() === q || a.email.toLowerCase() === q || a.label.toLowerCase() === q
+    );
+    if (exact) return exact;
+    const partial = accounts.filter((a) => a.label.toLowerCase().includes(q) || a.email.toLowerCase().includes(q));
+    if (partial.length === 1) return partial[0];
+    if (partial.length > 1) {
+      throw new Error(`邮箱匹配不唯一 (${partial.map((p) => p.email).join(', ')})，请指定完整邮箱地址或 ID。`);
+    }
+    throw new Error(`未找到匹配的已绑定邮箱 '${selector}'，当前已绑定: ${accounts.map((a) => `${a.label}<${a.email}>`).join(', ')}`);
+  }
+
+  private resolveAccountWithPassword(selector?: string): { account: EmailAccountConfig; password: string } {
+    const account = this.resolveAccount(selector);
+    const password = this.secrets.get(account.secretKey)?.trim() || '';
+    if (!password) {
+      throw new Error(`邮箱 ${account.email} 尚未配置密码或授权码，请先在「设置 → 邮箱绑定」中填写授权码。`);
+    }
+    return { account, password };
+  }
+}

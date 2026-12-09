@@ -1,0 +1,153 @@
+export type EmailProviderId =
+  | 'qq'
+  | '163'
+  | '126'
+  | 'yeah'
+  | 'gmail'
+  | 'outlook'
+  | 'icloud'
+  | 'exmail_qq'
+  | 'aliyun'
+  | 'alimail'
+  | 'feishu'
+  | 'custom';
+
+export interface EmailProviderPreset {
+  id: EmailProviderId;
+  label: string;
+  domains: string[];
+  imapHost: string;
+  imapPort: number;
+  imapSecure: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  authHint: string;
+  defaultUseProxy?: boolean;
+}
+
+export interface EmailAccountConfig {
+  id: string;
+  label: string;
+  email: string;
+  username?: string;
+  provider: EmailProviderId;
+  imapHost: string;
+  imapPort: number;
+  imapSecure: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  secretKey: string;
+  isDefault: boolean;
+  useProxy?: boolean;
+  lastVerifiedAt?: string;
+  note?: string;
+}
+
+export interface EmailAccountSummary {
+  id: string;
+  label: string;
+  email: string;
+  provider: EmailProviderId;
+  isDefault: boolean;
+  hasPassword: boolean;
+  maskedPassword?: string;
+  useProxy?: boolean;
+  lastVerifiedAt?: string;
+  note?: string;
+}
+
+export interface EmailMessageSummary {
+  uid: number;
+  folder: string;
+  subject: string;
+  from: string;
+  to: string[];
+  date?: string;
+  seen: boolean;
+  hasAttachments: boolean;
+  snippet?: string;
+}
+
+export interface EmailAttachmentInfo {
+  filename: string;
+  contentType: string;
+  size: number;
+}
+
+export interface EmailMessageDetail extends EmailMessageSummary {
+  cc: string[];
+  messageId?: string;
+  text: string;
+  attachments: EmailAttachmentInfo[];
+  truncated?: boolean;
+}
+
+export interface EmailListInput {
+  account?: string;
+  folder?: string;
+  query?: string;
+  unseenOnly?: boolean;
+  limit?: number;
+}
+
+export interface EmailReadInput {
+  account?: string;
+  folder?: string;
+  uid: number;
+  maxChars?: number;
+}
+
+export interface EmailSendInput {
+  account?: string;
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  text: string;
+  html?: string;
+  replyTo?: string;
+}
+
+export interface EmailSendResult {
+  ok: boolean;
+  accountId: string;
+  from: string;
+  to: string[];
+  messageId: string;
+  accepted: string[];
+  rejected: string[];
+}
+
+export interface EmailTestInput {
+  accountId?: string;
+  account?: Partial<EmailAccountConfig>;
+  password?: string;
+}
+
+export interface EmailTestResult {
+  ok: boolean;
+  latencyMs: number;
+  imapOk: boolean;
+  smtpOk: boolean;
+  mailboxCount?: number;
+  detail: string;
+  actionHint?: string;
+}
+
+export interface EmailPort {
+  listAccounts(): EmailAccountSummary[];
+  listMessages(input: EmailListInput): Promise<{
+    account: EmailAccountSummary;
+    folder: string;
+    total: number;
+    messages: EmailMessageSummary[];
+  }>;
+  readMessage(input: EmailReadInput): Promise<{
+    account: EmailAccountSummary;
+    message: EmailMessageDetail;
+  }>;
+  sendEmail(input: EmailSendInput): Promise<EmailSendResult>;
+  testAccount(input: EmailTestInput): Promise<EmailTestResult>;
+}

@@ -1,3 +1,6 @@
+import type { EmailAccountConfig, EmailProviderId } from './email-types.js';
+export type { EmailAccountConfig, EmailProviderId };
+
 export type EngineMode = 'acp' | 'model-provider';
 export type AcpPreset = 'agy' | 'gemini' | 'codex' | 'claude' | 'opencode' | 'custom';
 export type ModelProviderKind = 'google' | 'openai' | 'anthropic' | 'openai-compatible';
@@ -164,6 +167,7 @@ export interface KithSettings {
   im: ImConfig;
   observability: ObservabilitySettings;
   sites?: SiteBinding[];
+  emails?: EmailAccountConfig[];
   persona?: PersonaSettings;
 }
 

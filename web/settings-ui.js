@@ -1,3 +1,4 @@
+import { renderEmailsPane } from './email-settings.js';
 import { ICONS } from './icons.js';
 import { readQqBotFormPatch, renderImConnectMarkup, wireImConnectControls } from './im-settings.js';
 import { escapeHtml } from './markdown.js';
@@ -94,6 +95,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     { id: 'engines', label: '授权与模型', icon: 'cpu', title: '授权与模型', desc: '配置主对话与后台任务的驱动方式、本地 CLI 授权或 API 网关' },
     { id: 'persona', label: '人设与语气', icon: 'chat', title: '伙伴人设与对话语气', desc: '自定义主对话 (Main) 的称呼、性格与说话风格，不影响后台任务产出与外部文章语气' },
     { id: 'sites', label: '网站与账号', icon: 'globe', title: '网站与账号绑定', desc: '专用浏览器会持久保留扫码/Cookie 登录态；GitHub / Gitee 等也可直接配置 Token' },
+    { id: 'emails', label: '邮箱绑定', icon: 'mail', title: '多邮箱绑定与直接收发', desc: '可绑定多个常用/企业邮箱（IMAP/SMTP），授权码仅保存在本机 secrets.env；绑定后 Kith 可直接查收、检索与发送邮件' },
     { id: 'secrets', label: '密钥管理', icon: 'key', title: '密钥管理', desc: '所有密钥仅保存在本机 0600 权限文件 secrets.env 中，不进入 Git 与记忆库' },
     { id: 'mcps', label: '扩展工具', icon: 'plug', title: '扩展 MCP 工具', desc: '支持 HTTP 与本地 Stdio 两种 MCP；变更后自动热重载当前会话' },
     { id: 'sandbox', label: '沙箱与观测', icon: 'shield', title: '沙箱、推送与观测', desc: '管理本地 Langfuse 链路追踪、WSL2 Docker 隔离沙箱与 IM 主动通知' },
@@ -116,7 +118,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
 
   function paint(resetScroll = false) {
     if (!cachedState) return;
-    const { settings, clis, secrets, authStatus, servers } = cachedState;
+    const { settings, clis, secrets, authStatus, servers, emails, emailPresets } = cachedState;
     const prevScrollTop = resetScroll ? 0 : (root.querySelector('#settings-pane')?.scrollTop ?? 0);
     const sysIsDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
     const themeChoice = getThemeChoice();
@@ -147,6 +149,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     if (activeSection === 'engines') renderEnginesPane(contentEl, settings, clis, secrets, authStatus);
     if (activeSection === 'persona') renderPersonaPane(contentEl, settings);
     if (activeSection === 'sites') renderSitesPane(contentEl, settings, secrets, { api, showToast, refresh: async () => { await render(); await onSettingsApplied?.(); }, onOpenLogin });
+    if (activeSection === 'emails') renderEmailsPane(contentEl, emails, emailPresets, settings, { api, showToast, refresh: async () => { await render(); await onSettingsApplied?.(); } });
     if (activeSection === 'secrets') renderSecretsPane(contentEl, secrets);
     if (activeSection === 'mcps') renderMcpsPane(contentEl, servers);
     if (activeSection === 'sandbox') renderSandboxPane(contentEl, settings, secrets);
@@ -160,13 +163,22 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     if (typeof initialSection === 'string' && SECTIONS.some((s) => s.id === initialSection)) {
       activeSection = initialSection;
     }
-    const [{ settings, clis, authStatus, profiles }, { secrets }, { servers }] = await Promise.all([
+    const [{ settings, clis, authStatus, profiles }, { secrets }, { servers }, emailRes] = await Promise.all([
       api('/api/settings'),
       api('/api/secrets'),
       api('/api/mcps'),
+      api('/api/emails').catch(() => ({ accounts: [], presets: [] })),
     ]);
     cachedProfiles = profiles || [];
-    cachedState = { settings, clis, authStatus, secrets, servers };
+    cachedState = {
+      settings,
+      clis,
+      authStatus,
+      secrets,
+      servers,
+      emails: emailRes.accounts || [],
+      emailPresets: emailRes.presets || [],
+    };
     paint(false);
   }
 
@@ -757,10 +769,13 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
   }
 
   function renderSecretsPane(pane, secrets) {
+    const emailLabelByKey = Object.fromEntries(
+      (cachedState?.emails || []).map((e) => [e.secretKey, `邮箱授权码 (${e.label} · ${e.email})`])
+    );
     const rows = secrets.map((s) => `
       <div class="kv-row">
         <div class="kv-meta">
-          <strong>${escapeHtml(SECRET_LABELS[s.key] || s.key)}</strong>
+          <strong>${escapeHtml(SECRET_LABELS[s.key] || emailLabelByKey[s.key] || s.key)}</strong>
           <code>${escapeHtml(s.key)}</code>
         </div>
         <div class="row-actions">

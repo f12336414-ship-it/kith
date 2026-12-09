@@ -245,6 +245,7 @@ button { cursor: pointer; }
 .badge-pill svg { width: 13px; height: 13px; flex-shrink: 0; }
 .badge-ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 11%, var(--bg-surface)); border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
 .badge-warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 11%, var(--bg-surface)); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+.badge-accent { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
 
 dialog.modal { width: min(560px, 94vw); max-height: 88vh; border: 1px solid var(--border); border-radius: 18px; padding: 0; background: var(--bg-surface); color: var(--text-main); overflow: hidden; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28), 0 0 0 1px color-mix(in srgb, var(--text-main) 5%, transparent); }
 dialog.modal-lg { width: min(920px, 92vw); height: min(680px, 84vh); max-height: 88vh; }
@@ -276,7 +277,12 @@ dialog.modal::backdrop { background: rgba(8, 10, 15, 0.56); backdrop-filter: blu
 .site-radio-row { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; }
 .site-template-group { display: flex; flex-direction: column; gap: 6px; }
 .site-template-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.site-list input:focus-visible, .site-list textarea:focus-visible, #add-site-form input:focus-visible, #add-site-form button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.site-list input:focus-visible, .site-list textarea:focus-visible, #add-site-form input:focus-visible, #add-site-form button:focus-visible, #add-email-form input:focus-visible, #add-email-form button:focus-visible, #add-email-form select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.email-meta { font-family: ui-monospace, monospace; font-size: 12px; color: var(--text-muted); word-break: break-all; }
+.email-error-msg { display: none; font-size: 12px; color: var(--danger); align-items: center; gap: 5px; }
+.settings-pane .field input:is(:user-invalid, .user-invalid-fallback) { border-color: var(--danger); }
+.settings-pane .field .pw-wrap:has(:is(:user-invalid, .user-invalid-fallback)) + .email-error-msg,
+.settings-pane .field input:is(:user-invalid, .user-invalid-fallback) + .email-error-msg { display: flex; }
 
 .settings-body { display: grid; grid-template-columns: 208px minmax(0, 1fr); flex: 1; min-height: 0; overflow: hidden; }
 .settings-nav { border-right: 1px solid var(--border); padding: 14px 10px; display: flex; flex-direction: column; gap: 4px; background: var(--bg-canvas); overflow-y: auto; scrollbar-gutter: stable; }

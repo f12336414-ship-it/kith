@@ -25,8 +25,18 @@ import type {
   RadarConfig,
 } from './settings-types.js';
 
+import type {
+  EmailAccountSummary,
+  EmailListInput,
+  EmailMessageDetail,
+  EmailMessageSummary,
+  EmailReadInput,
+  EmailSendInput,
+  EmailSendResult,
+} from './email-types.js';
 import type { ToolExecutionContext } from './runtime-ports.js';
 export type { BrowserLauncherPort, ObservabilityUiPort } from './web-ports.js';
+export * from './email-types.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
 
@@ -163,6 +173,18 @@ export interface InternalToolHandlers {
     wakeAtIso: string;
   }) => Promise<{ ok: boolean; topicKey: string; wakeAtIso: string }>;
   requestLogin?: (input: LoginRequestInput) => Promise<LoginResolveResult>;
+  emailListAccounts?: () => Promise<{ accounts: EmailAccountSummary[] }>;
+  emailListMessages?: (input: EmailListInput) => Promise<{
+    account: EmailAccountSummary;
+    folder: string;
+    total: number;
+    messages: EmailMessageSummary[];
+  }>;
+  emailReadMessage?: (input: EmailReadInput) => Promise<{
+    account: EmailAccountSummary;
+    message: EmailMessageDetail;
+  }>;
+  emailSend?: (input: EmailSendInput) => Promise<EmailSendResult>;
 }
 
 export interface CapabilityServerPort {

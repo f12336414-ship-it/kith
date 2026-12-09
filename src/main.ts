@@ -14,6 +14,7 @@ import { ToastNotifier } from './adapters/channels/toast-notifier.js';
 import { WebChannel } from './adapters/channels/web-channel.js';
 import { createAuthSettingsRoutes } from './adapters/channels/web-routes-auth-settings.js';
 import { createChatTaskRoutes } from './adapters/channels/web-routes-chat-tasks.js';
+import { createEmailRoutes } from './adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from './adapters/channels/web-routes-knowledge.js';
 import { createOpsRoutes } from './adapters/channels/web-routes-ops.js';
 import { WeixinChannel } from './adapters/channels/weixin-channel.js';
@@ -23,6 +24,7 @@ import { DEFAULT_QQBOT_CONFIG, SettingsStore } from './adapters/config/settings-
 import { AcpEngine } from './adapters/engines/acp/acp-engine.js';
 import { ModelProviderEngine } from './adapters/engines/llm/model-provider-engine.js';
 import { EngineRegistry, RouterEngine } from './adapters/engines/router-engine.js';
+import { EmailService } from './adapters/email/email-service.js';
 import { LangfuseObserver } from './adapters/observability/langfuse-observer.js';
 import { LangfuseUiAuth } from './adapters/observability/langfuse-ui-auth.js';
 import { WslDockerSandbox } from './adapters/sandbox/wsl-docker-sandbox.js';
@@ -93,10 +95,12 @@ async function bootstrap(): Promise<void> {
 
   const browserLauncher = new LocalBrowserLauncher(WORKSPACE_DIR, undefined, () => settings.get().network.proxyUrl);
   const loginPrompts = new LoginPromptManager(browserLauncher, secrets, notifier, eventBus, undefined, settings);
+  const emailService = new EmailService(settings, secrets);
   const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR);
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
       workspaceDir: WORKSPACE_DIR, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
+      email: emailService,
       authorizeSandboxExec: (taskId, req) => approvalGate.authorizeSandboxToolCall(taskId, req),
     })
   );
@@ -231,6 +235,7 @@ async function bootstrap(): Promise<void> {
       },
       onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },
     }),
+    createEmailRoutes({ settings, secrets, email: emailService }),
     bindImChannelRoutes({ qqBot: qqBotChannel, qqQrBind, weixin: weixinChannel }),
   ];
 

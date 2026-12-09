@@ -39,7 +39,8 @@ export class AuthService {
   constructor(private readonly deps: AuthServiceDeps) {}
 
   private secretKeysFor(cur = this.deps.settings.get()): string[] {
-    return [...KNOWN_SECRET_KEYS, cur.modelProvider.apiKeySecretName];
+    const emailKeys = (cur.emails ?? []).map((e) => e.secretKey).filter(Boolean);
+    return [...KNOWN_SECRET_KEYS, cur.modelProvider.apiKeySecretName, ...emailKeys];
   }
 
   getAuthStatus() {

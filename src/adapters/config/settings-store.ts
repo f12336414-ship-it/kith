@@ -4,6 +4,7 @@ import path from 'node:path';
 import { CLI_PROVIDERS } from '../../contracts/cli-providers.js';
 import type { SettingsPort } from '../../contracts/ports.js';
 import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset, QqBotConfig, SiteBinding, WeixinConfig } from '../../contracts/settings-types.js';
+import { sanitizeEmails } from './email-settings.js';
 
 export const DEFAULT_WEIXIN_CONFIG: WeixinConfig = {
   enabled: false,
@@ -172,6 +173,7 @@ function createDefaultSettings(): KithSettings {
       langfuseSecretKeySecretName: 'LANGFUSE_SECRET_KEY',
     },
     sites: structuredClone(DEFAULT_SITE_BINDINGS),
+    emails: [],
     persona: structuredClone(DEFAULT_PERSONA),
   };
 }
@@ -193,6 +195,7 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
     },
     observability: { ...base.observability, ...(patch.observability ?? {}) },
     sites: Array.isArray(patch.sites) ? sanitizeSites(patch.sites) : base.sites,
+    emails: Array.isArray(patch.emails) ? sanitizeEmails(patch.emails) : (base.emails ?? []),
     persona: sanitizePersona(base.persona ?? DEFAULT_PERSONA, patch.persona),
   };
 }

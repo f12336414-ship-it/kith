@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { InternalToolHandlers, InternalToolSpec, ToolExecutionContext, ToolParamField } from '../../contracts/ports.js';
 import type { CapabilityDescriptor } from '../../contracts/types.js';
+import { createEmailToolSpecs } from './email-tools.js';
 
 export type { InternalToolSpec };
 
@@ -231,6 +232,8 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
       )
     );
   }
+
+  specs.push(...createEmailToolSpecs(handlers, defineTool));
 
   return specs;
 }

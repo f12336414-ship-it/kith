@@ -1,4 +1,5 @@
 import type {
+  EmailPort,
   EvolutionToolPort,
   InternalToolHandlers,
   LoginPromptPort,
@@ -9,6 +10,7 @@ import type {
   SkillLoaderPort,
   TaskControlPort,
 } from '../contracts/ports.js';
+import { redactSecrets } from '../kernel/dlp.js';
 import { resolveSafeSandboxWorkDir } from './permission-policy.js';
 
 export interface ToolHandlerDeps {
@@ -20,6 +22,7 @@ export interface ToolHandlerDeps {
   evolution: EvolutionToolPort;
   proactive: ProactiveQueryPort;
   loginPrompts: LoginPromptPort;
+  email?: EmailPort;
   authorizeSandboxExec?: (
     taskId: string | undefined,
     req: SandboxExecRequest
@@ -73,5 +76,29 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return { ok: true, topicKey: i.topicKey, wakeAtIso: i.wakeAtIso };
     },
     requestLogin: (i) => deps.loginPrompts.request(i),
+    ...(deps.email
+      ? {
+          emailListAccounts: async () => ({ accounts: deps.email!.listAccounts() }),
+          emailListMessages: async (input) => {
+            const res = await deps.email!.listMessages(input);
+            return {
+              ...res,
+              messages: res.messages.map((m) => ({ ...m, subject: redactSecrets(m.subject) })),
+            };
+          },
+          emailReadMessage: async (input) => {
+            const res = await deps.email!.readMessage(input);
+            return {
+              ...res,
+              message: {
+                ...res.message,
+                subject: redactSecrets(res.message.subject),
+                text: redactSecrets(res.message.text),
+              },
+            };
+          },
+          emailSend: (input) => deps.email!.sendEmail(input),
+        }
+      : {}),
   };
 }

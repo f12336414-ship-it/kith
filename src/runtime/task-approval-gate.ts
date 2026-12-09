@@ -56,6 +56,11 @@ function formatApprovalTitle(dangerReason: string, req: PermissionRequest, works
     const dirLabel = relDir && !relDir.startsWith('..') ? relDir : rawDir || 'default';
     const net = rawObj.allowNetwork ? 'net=ON' : 'net=OFF';
     base = `${net} | dir=${dirLabel} | ${cmd}`;
+  } else if (parsed && parsed.tool === 'kith_send_email' && rawObj) {
+    const toList = Array.isArray(rawObj.to) ? rawObj.to.map(String).join(', ') : '';
+    const acct = typeof rawObj.account === 'string' && rawObj.account.trim() ? ` (${rawObj.account.trim()})` : '';
+    const subj = typeof rawObj.subject === 'string' ? rawObj.subject.trim() : '';
+    base = `发邮件${acct} → ${toList} | 主题: ${subj}`;
   } else {
     const paths = extractTargetPaths(req);
     const cmd = extractCommandText(req);

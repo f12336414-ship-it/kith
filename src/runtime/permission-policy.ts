@@ -12,6 +12,9 @@ export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
   'kith_save_skill',
   'kith_schedule_wakeup',
   'kith_request_login',
+  'kith_email_accounts',
+  'kith_email_list',
+  'kith_email_read',
 ]);
 
 export const DEFAULT_TASK_AUTO_APPROVE_TOOLS: ReadonlySet<string> = new Set([
