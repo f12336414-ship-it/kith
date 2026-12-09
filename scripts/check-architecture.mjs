@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import ts from 'typescript';
 
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.mjs']);
 const MAX_FILE_LINES = 300;
 const MAX_KERNEL_LINES = 800;
 const MAX_WATCHDOG_LINES = 80;
+const MAX_SIBLING_STATEMENTS_PER_LINE = 2;
+const RUNTIME_FS_ALLOWLIST = new Set(['runtime/doctor.ts']);
 
 function toPosix(p) {
   return p.split(path.sep).join('/');
@@ -125,6 +128,14 @@ function isAllowedDependency(sourceInfo, sourceRel, target) {
 
   if (target.kind === 'package') {
     const pkg = target.spec;
+    if (sourceInfo.layer === 'runtime') {
+      if (pkg === 'child_process') {
+        return { rule: 'no-runtime-child-process', message: `runtime/ must not import '${pkg}' (use SandboxPort)` };
+      }
+      if ((pkg === 'fs' || pkg === 'fs/promises') && !RUNTIME_FS_ALLOWLIST.has(toPosix(sourceRel))) {
+        return { rule: 'no-runtime-fs', message: `runtime/ must not import '${pkg}' directly (use Memory/Storage ports)` };
+      }
+    }
     if ((pkg === 'better-sqlite3' || pkg.startsWith('better-sqlite3/')) &&
         !(sourceInfo.layer === 'adapters' && sourceInfo.sub === 'storage')) {
       return `SQLite isolation: only src/adapters/storage/ may import '${pkg}'`;
@@ -158,6 +169,14 @@ function isAllowedDependency(sourceInfo, sourceRel, target) {
     }
     if (target.spec === 'node:sqlite' && !(sourceInfo.layer === 'adapters' && sourceInfo.sub === 'storage')) {
       return `SQLite isolation: only src/adapters/storage/ may import '${target.spec}'`;
+    }
+    if (sourceInfo.layer === 'runtime') {
+      if (target.spec === 'node:child_process') {
+        return { rule: 'no-runtime-child-process', message: `runtime/ must not import '${target.spec}' (use SandboxPort)` };
+      }
+      if ((target.spec === 'node:fs' || target.spec === 'node:fs/promises') && !RUNTIME_FS_ALLOWLIST.has(toPosix(sourceRel))) {
+        return { rule: 'no-runtime-fs', message: `runtime/ must not import '${target.spec}' directly (use Memory/Storage ports)` };
+      }
     }
     return null;
   }
@@ -239,9 +258,34 @@ export function checkArchitecture(rootDir = process.cwd()) {
       const target = resolveImportTarget(srcDir, file, spec);
       const err = isAllowedDependency(info, rel, target);
       if (err) {
-        violations.push({ file: `src/${rel}`, rule: 'dependency-direction', message: err });
+        const rule = typeof err === 'string' ? 'dependency-direction' : err.rule;
+        const message = typeof err === 'string' ? err : err.message;
+        violations.push({ file: `src/${rel}`, rule, message });
       }
     }
+
+    const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
+    const visitStmtLists = (node) => {
+      if (ts.isBlock(node) || ts.isSourceFile(node) || ts.isCaseClause(node) || ts.isDefaultClause(node)) {
+        const byLine = new Map();
+        for (const st of node.statements) {
+          if (ts.isEmptyStatement(st)) continue;
+          const line = sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
+          byLine.set(line, (byLine.get(line) || 0) + 1);
+        }
+        for (const [line, count] of byLine) {
+          if (count > MAX_SIBLING_STATEMENTS_PER_LINE) {
+            violations.push({
+              file: `src/${rel}`,
+              rule: 'max-statements-per-line',
+              message: `line ${line} packs ${count} sibling statements (max ${MAX_SIBLING_STATEMENTS_PER_LINE})`,
+            });
+          }
+        }
+      }
+      ts.forEachChild(node, visitStmtLists);
+    };
+    visitStmtLists(sf);
   }
 
   if (kernelLines > MAX_KERNEL_LINES) {

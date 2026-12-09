@@ -147,3 +147,21 @@ test('flags single file >300 lines, kernel >800 lines, and watchdog >80 lines', 
   assert.ok(rules.includes('max-kernel-lines'));
   assert.ok(rules.includes('max-watchdog-lines'));
 });
+
+test('flags runtime child_process, disallowed runtime fs, and multi-statement line cramming', () => {
+  const res = withTempRepo(
+    {
+      'src/runtime/doctor.ts': "import fs from 'node:fs';\nexport const ok = Boolean(fs);\n",
+      'src/runtime/bad-cp.ts': "import { execFile } from 'node:child_process';\nexport const run = execFile;\n",
+      'src/runtime/bad-fs.ts': "import fs from 'node:fs';\nexport const r = fs;\n",
+      'src/runtime/bad-cram.ts': 'export function f() { const a = 1; const b = 2; return a + b; }\n',
+    },
+    (dir) => checkArchitecture(dir)
+  );
+  assert.equal(res.ok, false);
+  const rules = res.violations.map((v) => v.rule);
+  assert.ok(rules.includes('no-runtime-child-process'));
+  assert.ok(rules.includes('no-runtime-fs'));
+  assert.ok(rules.includes('max-statements-per-line'));
+  assert.equal(res.violations.some((v) => v.file === 'src/runtime/doctor.ts'), false);
+});

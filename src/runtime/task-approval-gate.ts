@@ -82,14 +82,28 @@ function splitShellSegments(input: string): ShellSegment[] {
     }
     if (quote === '"') {
       cur += ch;
-      if (ch === '\\' && i + 1 < input.length) { cur += input[i + 1]; i += 1; }
-      else if (ch === '"') quote = null;
+      if (ch === '\\' && i + 1 < input.length) {
+        cur += input[i + 1];
+        i += 1;
+      } else if (ch === '"') quote = null;
       continue;
     }
-    if (ch === '\\' && i + 1 < input.length) { cur += ch + input[i + 1]; i += 1; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
+    if (ch === '\\' && i + 1 < input.length) {
+      cur += ch + input[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
     const two = input.slice(i, i + 2);
-    if (two === '&&' || two === '||') { push(false); i += 1; continue; }
+    if (two === '&&' || two === '||') {
+      push(false);
+      i += 1;
+      continue;
+    }
     if (ch === ';' || ch === '\n') { push(false); continue; }
     if (ch === '|') { push(true); continue; }
     cur += ch;
@@ -109,7 +123,11 @@ function stripQuoted(seg: string): string {
       if (ch === '"') quote = null;
       continue;
     }
-    if (ch === "'" || ch === '"') { quote = ch; out += '""'; continue; }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += '""';
+      continue;
+    }
     out += ch;
   }
   return out;

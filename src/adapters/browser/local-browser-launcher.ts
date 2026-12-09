@@ -96,8 +96,12 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     fs.mkdirSync(this.profileDir, { recursive: true });
     const env: NodeJS.ProcessEnv = { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' };
     if (proxyUrl) {
-      env.HTTP_PROXY = proxyUrl; env.HTTPS_PROXY = proxyUrl; env.ALL_PROXY = proxyUrl;
-      env.http_proxy = proxyUrl; env.https_proxy = proxyUrl; env.all_proxy = proxyUrl;
+      env.HTTP_PROXY = proxyUrl;
+      env.HTTPS_PROXY = proxyUrl;
+      env.ALL_PROXY = proxyUrl;
+      env.http_proxy = proxyUrl;
+      env.https_proxy = proxyUrl;
+      env.all_proxy = proxyUrl;
     }
     if (process.platform !== 'win32') {
       if (!env.DISPLAY && fs.existsSync('/tmp/.X11-unix/X0')) env.DISPLAY = ':0';
