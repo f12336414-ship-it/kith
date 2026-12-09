@@ -11,6 +11,7 @@ import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { inspectAuthStatus } from '../dist/adapters/config/auth-inspector.js';
 import { extractAuthorizationCode, OAuthManager } from '../dist/adapters/config/oauth-manager.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
+import { resolveEffortModelId } from '../dist/adapters/engines/acp/acp-launch.js';
 import { AcpEngine } from '../dist/adapters/engines/acp/acp-engine.js';
 import { ModelProviderEngine } from '../dist/adapters/engines/llm/model-provider-engine.js';
 import { RouterEngine } from '../dist/adapters/engines/router-engine.js';
@@ -24,6 +25,7 @@ import { WorkspaceBackup } from '../dist/adapters/storage/workspace-backup.js';
 import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
+import { classifyChatEffort, classifyTaskEffort } from '../dist/kernel/effort-router.js';
 import { DoctorService } from '../dist/runtime/doctor.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
@@ -630,4 +632,22 @@ test('TaskLaneManager forwards enabled task-lane external MCPs to any task kind 
     await manager.dispose();
     store.close();
   });
+});
+
+test('adaptive effort router and resolveEffortModelId scale thinking tier by difficulty', () => {
+  assert.equal(classifyChatEffort('A').tier, 'low');
+  assert.equal(classifyChatEffort('继续，下一步怎么弄？').tier, 'low');
+  assert.equal(classifyChatEffort('帮我把 X 和 CSDN 的日常内容策略和互动节奏规划一下。').tier, 'medium');
+  assert.equal(classifyChatEffort('请对这个多并发分布式系统做架构根因分析与并发死锁排查').tier, 'high');
+
+  assert.equal(classifyTaskEffort('ping', 'Check health', 'fast', 32).tier, 'low');
+  assert.equal(classifyTaskEffort('browser-check', 'Open CSDN dashboard', 'workspace', 120).tier, 'medium');
+  assert.equal(classifyTaskEffort('code-edit', '重构认证模块并写单测', 'workspace', 180).tier, 'high');
+  assert.equal(classifyTaskEffort('video-render', 'Render clip', 'heavy', 80).tier, 'high');
+
+  const available = ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high'];
+  assert.equal(resolveEffortModelId('gemini-4-neon-high', available, 'low'), 'gemini-4-neon-low');
+  assert.equal(resolveEffortModelId('gemini-4-neon-low', available, 'high', 'gemini-4-neon'), 'gemini-4-neon-high');
+  assert.equal(resolveEffortModelId('gemini-4-neon-low', available, 'high', 'gemini-4-neon-medium'), 'gemini-4-neon-medium');
+  assert.equal(resolveEffortModelId('claude-opus-5-5-high', ['claude-opus-5-5-low', 'claude-opus-5-5-high'], 'medium'), 'claude-opus-5-5-low');
 });

@@ -1,5 +1,7 @@
 export type ChatRole = 'user' | 'assistant' | 'system';
 
+export type EffortTier = 'low' | 'medium' | 'high';
+
 export interface ChatMessage {
   id: string;
   sessionId: string;

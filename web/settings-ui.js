@@ -180,8 +180,8 @@ export function initSettingsModal(api, onSettingsApplied, showToast) {
               </select>
             </div>
             <div class="field">
-              <label for="set-acp-model">首选模型（可选 · 切 Low 档显著提速）</label>
-              <input id="set-acp-model" type="text" list="acp-model-list" value="${escapeHtml(settings.acp.model || '')}" placeholder="默认由 CLI 决定（推荐 gemini-4-neon-low）" autocorrect="off" autocapitalize="none" spellcheck="false" />
+              <label for="set-acp-model">首选模型（留空 = 按难度自动切换低/中/高思考档）</label>
+              <input id="set-acp-model" type="text" list="acp-model-list" value="${escapeHtml(settings.acp.model || '')}" placeholder="自动按任务难度切换（或填系列名如 gemini-4-neon / 固定模型）" autocorrect="off" autocapitalize="none" spellcheck="false" />
               <datalist id="acp-model-list">
                 <option value="gemini-4-neon-low">
                 <option value="gemini-4-carbon-low">

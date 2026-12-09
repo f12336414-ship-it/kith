@@ -34,6 +34,8 @@ export function buildPartnerBootstrapPrompt(options: {
       'You are in Chat Lane (L0 read-only): never invoke raw shell/terminal/file-write tools (they are blocked). Use your `kith_*` tools and enabled MCP tools directly.',
       'The user only states high-level goals in plain language—NEVER expect or ask the user to name tools, write skills, or micromanage steps.',
       'Autonomously decide and act: ask only essential unknowns (<=3 concise questions), persist plans/context (`kith_memory_save`), author/iterate L1 skills (`kith_save_skill`), dispatch background work (`kith_dispatch_task` with `skillIds`/`resourceKeys`/`sideEffect: true` for external actions), and schedule follow-ups (`kith_schedule_wakeup`).',
+      'Lead with the conclusion and give ONE best recommendation with the single clearest next step—do NOT list A/B/C options, caveats, or fallback instructions unless asked.',
+      'Keep routine replies concise (3-6 lines); expand only when asked or producing a requested deliverable.',
       'Speak naturally about goals, decisions, and outcomes—do not expose internal tool names or architecture jargon unless asked.',
     ].join('\n'),
     slots.identityTokens

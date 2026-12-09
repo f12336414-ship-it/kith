@@ -16,6 +16,7 @@ import type { TaskQueueProfile, TaskReceipt, TaskRecord } from '../contracts/typ
 import { BillingService } from '../domain/billing/billing-service.js';
 import { MemoryService } from '../domain/memory/memory-service.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
+import { classifyTaskEffort } from '../kernel/effort-router.js';
 import { ResourceLockManager } from './resource-lock.js';
 import { TaskApprovalGate } from './task-approval-gate.js';
 
@@ -219,6 +220,10 @@ export class TaskLaneManager {
     if (entry) entry.session = session;
 
     try {
+      const effort = classifyTaskEffort(task.kind, task.title, task.queueProfile, task.payloadJson.length);
+      const effortModel = await session.setEffort?.(effort.tier);
+      traceEvents.push({ step: 'effort', tier: effort.tier, model: effortModel, reason: effort.reason });
+
       const promptParts = [
         `Execute Task [${task.id}] (${task.kind}): ${task.title}`,
         `Payload: ${JSON.stringify(payload)}`,

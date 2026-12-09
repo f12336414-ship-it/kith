@@ -3,6 +3,7 @@ import type {
   ChatMessage,
   DispatchTaskInput,
   DispatchTaskResult,
+  EffortTier,
   LessonRecord,
   LessonUpsertInput,
   MemorySearchHit,
@@ -99,6 +100,7 @@ export interface ObservabilityPort {
 
 export interface AgentSessionHandle {
   readonly sessionId: string;
+  setEffort?(tier: EffortTier): Promise<string | undefined>;
   prompt(text: string, callbacks?: AgentPromptCallbacks): Promise<AgentPromptResult>;
   cancel(): Promise<void>;
   close(): Promise<void>;

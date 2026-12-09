@@ -28,6 +28,7 @@ import {
   shouldRotateSession,
 } from '../kernel/context-budget.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
+import { classifyChatEffort } from '../kernel/effort-router.js';
 import { ChatTurnTracker } from './chat-trace.js';
 import { TaskStoreService } from './task-store-service.js';
 
@@ -157,6 +158,11 @@ export class ChatLane {
         onThoughtDelta: (delta: string) => tracker!.addThought(delta),
         onToolUpdate: (id: string, title: string, status: string) => tracker!.addTool(id, title, status),
       };
+
+      const effortStartMs = Date.now();
+      const effort = classifyChatEffort(cleanInput, activeTasks.length);
+      const switchedModel = await session.setEffort?.(effort.tier);
+      tracker.recordStep('effort', `思考档位: ${effort.tier}`, effortStartMs, [switchedModel, effort.reason].filter(Boolean).join(' · '), { tier: effort.tier, model: switchedModel });
 
       const inferStartMs = tracker.emitRunning('inference', '引擎推理', this.engine.name);
       let result = await session.prompt(promptPayload, callbacks);
