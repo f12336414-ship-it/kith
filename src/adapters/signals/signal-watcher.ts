@@ -1,20 +1,27 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { SignalWatcherPort } from '../../contracts/ports.js';
 import type { ProactiveSignalInput } from '../../contracts/runtime-types.js';
 import type { RadarConfig } from '../../contracts/settings-types.js';
+import { DirSignalSource, FeedSignalSource, type SignalSource } from './signal-sources.js';
+
+export type { SignalSource };
 
 export class SignalWatcher implements SignalWatcherPort {
   private timer: NodeJS.Timeout | null = null;
   private config: RadarConfig;
-  private readonly etags = new Map<string, string>();
-  private readonly seenFiles = new Set<string>();
+  private readonly sources: SignalSource[];
 
   constructor(
     initialConfig: RadarConfig,
-    private readonly onSignal: (signal: ProactiveSignalInput) => Promise<void>
+    private readonly onSignal: (signal: ProactiveSignalInput) => Promise<void>,
+    sources?: SignalSource[]
   ) {
     this.config = structuredClone(initialConfig);
+    this.sources = sources ? [...sources] : [new DirSignalSource(), new FeedSignalSource()];
+  }
+
+  registerSource(source: SignalSource): this {
+    this.sources.push(source);
+    return this;
   }
 
   start(): void {
@@ -40,64 +47,9 @@ export class SignalWatcher implements SignalWatcherPort {
 
   async pollOnce(): Promise<number> {
     let emitted = 0;
-    for (const dirWatch of this.config.watchDirs) {
-      if (!dirWatch.enabled || !dirWatch.path || !fs.existsSync(dirWatch.path)) continue;
-      for (const entry of fs.readdirSync(dirWatch.path, { withFileTypes: true })) {
-        if (!entry.isFile()) continue;
-        const full = path.join(dirWatch.path, entry.name);
-        if (this.seenFiles.has(full)) continue;
-        this.seenFiles.add(full);
-        const stat = fs.statSync(full);
-        await this.onSignal({
-          signalKey: `dir:${dirWatch.id}:${full}`,
-          source: 'dir_watch',
-          topicKey: dirWatch.topicKey,
-          title: `新增文件: ${entry.name}`,
-          detail: `监听目录检测到新文件 ${full} (${stat.size} bytes)`,
-          cursorValue: String(stat.mtimeMs),
-          urgency: 'normal',
-          salienceDelta: 40,
-        });
-        emitted += 1;
-      }
-    }
-
-    for (const feed of this.config.feeds) {
-      if (!feed.enabled || !feed.url) continue;
-      try {
-        const headers: Record<string, string> = { 'User-Agent': 'Kith-Radar/1.0' };
-        const etag = this.etags.get(feed.url);
-        if (etag) headers['If-None-Match'] = etag;
-        const res = await fetch(feed.url, { headers, signal: AbortSignal.timeout(8000) });
-        if (res.status === 304 || !res.ok) continue;
-        const nextEtag = res.headers.get('etag');
-        if (nextEtag) this.etags.set(feed.url, nextEtag);
-        const text = await res.text();
-        const title = extractFeedTitle(text) || feed.url;
-        await this.onSignal({
-          signalKey: `feed:${feed.id}`,
-          source: 'feed_watch',
-          topicKey: feed.topicKey,
-          title: `订阅更新: ${title.slice(0, 80)}`,
-          detail: `来自 ${feed.url} 的新动态`,
-          cursorValue: nextEtag ?? text.slice(0, 120),
-          urgency: 'normal',
-          salienceDelta: 35,
-        });
-        emitted += 1;
-      } catch {
-        // Network failures in background watchers must never crash runtime.
-      }
+    for (const source of this.sources) {
+      emitted += await source.poll(this.config, this.onSignal);
     }
     return emitted;
   }
-}
-
-function extractFeedTitle(raw: string): string {
-  try {
-    const json = JSON.parse(raw) as { tag_name?: string; name?: string };
-    if (json.tag_name || json.name) return `${json.name ?? ''} ${json.tag_name ?? ''}`.trim();
-  } catch {}
-  const match = /<title[^>]*>([^<]+)<\/title>/i.exec(raw);
-  return match ? match[1].trim() : '';
 }

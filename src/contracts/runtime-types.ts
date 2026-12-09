@@ -208,6 +208,7 @@ export interface WorkstreamRecord {
   waitReason?: string;
   monitor?: string;
   monitorIntervalSec?: number;
+  monitorNetwork?: boolean;
   maxTurnsPerBurst: number;
   platforms: string[];
   cadence: string;
@@ -239,6 +240,7 @@ export interface CreateWorkstreamInput {
   artifactDir?: string;
   monitor?: string;
   monitorIntervalSec?: number;
+  monitorNetwork?: boolean;
   maxTurnsPerBurst?: number;
 }
 
@@ -253,6 +255,7 @@ export interface UpdateWorkstreamInput {
   artifactDir?: string;
   monitor?: string;
   monitorIntervalSec?: number;
+  monitorNetwork?: boolean;
   maxTurnsPerBurst?: number;
   content?: string;
 }

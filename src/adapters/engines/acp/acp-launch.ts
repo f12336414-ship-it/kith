@@ -1,23 +1,34 @@
 import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getCliProvider } from '../../../contracts/cli-providers.js';
 import type { SecretsPort, SettingsPort } from '../../../contracts/ports.js';
 import type { AcpSettings } from '../../../contracts/settings-types.js';
 import type { EffortTier } from '../../../contracts/types.js';
 
-const SAFE_ENV_KEYS = [
+const BASE_ENV_KEYS = [
   'PATH', 'Path', 'PATHEXT', 'SYSTEMROOT', 'SystemRoot', 'ComSpec', 'COMSPEC',
   'TEMP', 'TMP', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+];
+
+const ALL_PROVIDER_SECRET_KEYS = [
   'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION',
   'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_GEMINI_BASE_URL',
-  'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+  'OPENAI_API_KEY', 'ANTHROPIC_API_KEY',
 ];
 
 const TIER_SUFFIX_RE = /-(low|medium|high|xhigh)$/;
 
 export function buildMinimalChildEnv(secrets?: SecretsPort, settings?: SettingsPort, profileHome?: string): NodeJS.ProcessEnv {
+  const preset = settings?.get().acp.preset ?? 'agy';
+  const provider = getCliProvider(preset);
+  const allowedKeys = provider
+    ? [...BASE_ENV_KEYS, ...provider.apiKeySecrets, ...(provider.extraEnvKeys ?? [])]
+    : [...BASE_ENV_KEYS, ...ALL_PROVIDER_SECRET_KEYS];
+
   const env: NodeJS.ProcessEnv = {};
-  for (const key of SAFE_ENV_KEYS) {
+  for (const key of allowedKeys) {
     const val = secrets?.get(key) ?? process.env[key];
     if (val !== undefined) env[key] = val;
   }
@@ -36,40 +47,46 @@ export function buildMinimalChildEnv(secrets?: SecretsPort, settings?: SettingsP
   return env;
 }
 
-function resolveWindowsNpmBin(pkgRelJs: string): string | null {
-  if (process.platform !== 'win32' || !process.env.APPDATA) return null;
+function resolveWindowsNpmBin(pkgRelJs?: string): string | null {
+  if (!pkgRelJs || process.platform !== 'win32' || !process.env.APPDATA) return null;
   const candidate = path.join(process.env.APPDATA, 'npm', 'node_modules', ...pkgRelJs.split('/'));
   return fs.existsSync(candidate) ? candidate : null;
+}
+
+function wrapWindowsCmdShim(command: string, args: string[], usesCmdShim?: boolean): { command: string; args: string[] } {
+  if (process.platform === 'win32' && (usesCmdShim || /\.(?:cmd|bat)$/i.test(command))) {
+    return { command: 'cmd.exe', args: ['/d', '/s', '/c', command, ...args] };
+  }
+  return { command, args };
 }
 
 export function resolveLaunch(acpCfg?: AcpSettings): { command: string; args: string[]; authMethod: string } {
   if (process.env.KITH_ACP_CMD) {
     const extra = process.env.KITH_ACP_ARGS ? process.env.KITH_ACP_ARGS.split(' ').filter(Boolean) : ['--acp'];
-    return { command: process.env.KITH_ACP_CMD, args: extra, authMethod: process.env.KITH_ACP_AUTH_METHOD || '' };
+    const wrapped = wrapWindowsCmdShim(process.env.KITH_ACP_CMD, extra);
+    return { ...wrapped, authMethod: process.env.KITH_ACP_AUTH_METHOD || '' };
   }
   const preset = acpCfg?.preset ?? 'agy';
-  const authMethod = acpCfg?.authMethod ?? process.env.KITH_ACP_AUTH_METHOD ?? '';
+  const rawAuthMethod = acpCfg?.authMethod ?? process.env.KITH_ACP_AUTH_METHOD ?? '';
   if (preset === 'custom' && acpCfg?.customCommand) {
-    return { command: acpCfg.customCommand, args: acpCfg.customArgs ?? ['--acp'], authMethod };
+    const wrapped = wrapWindowsCmdShim(acpCfg.customCommand, acpCfg.customArgs ?? ['--acp']);
+    return { ...wrapped, authMethod: rawAuthMethod };
   }
-  if (preset === 'agy') {
-    return {
-      command: process.platform === 'win32' ? 'agy.exe' : 'agy',
-      args: ['acp', '--include-default-customizations=false', '--disable-telemetry'],
-      authMethod: authMethod === 'gemini-api-key' ? 'gemini-api-key' : '',
-    };
+  const provider = getCliProvider(preset);
+  if (!provider) {
+    return { command: preset, args: ['--acp'], authMethod: rawAuthMethod };
   }
-  if (preset === 'gemini') {
-    const js = resolveWindowsNpmBin('@google/gemini-cli/bundle/gemini.js');
-    return js ? { command: process.execPath, args: [js, '--acp'], authMethod } : { command: 'gemini', args: ['--acp'], authMethod };
+  const authMethod = provider.onlyApiKeyAuthMethod
+    ? (rawAuthMethod === provider.onlyApiKeyAuthMethod ? rawAuthMethod : '')
+    : rawAuthMethod;
+
+  const npmJs = resolveWindowsNpmBin(provider.winNpmEntryJs);
+  if (npmJs) {
+    return { command: process.execPath, args: [npmJs, ...provider.acpArgs], authMethod };
   }
-  if (preset === 'codex') {
-    return { command: process.platform === 'win32' ? 'codex.cmd' : 'codex', args: ['--acp'], authMethod };
-  }
-  if (preset === 'claude') {
-    return { command: process.platform === 'win32' ? 'claude.cmd' : 'claude', args: ['--acp'], authMethod };
-  }
-  return { command: preset, args: ['--acp'], authMethod };
+  const rawCmd = process.platform === 'win32' ? provider.winCmd : provider.unixCmd;
+  const wrapped = wrapWindowsCmdShim(rawCmd, provider.acpArgs, provider.winUsesCmdShim);
+  return { ...wrapped, authMethod };
 }
 
 export function killProcessTree(child: ChildProcessWithoutNullStreams): void {
@@ -80,9 +97,6 @@ export function killProcessTree(child: ChildProcessWithoutNullStreams): void {
   child.kill('SIGKILL');
 }
 
-/**
- * Maps a reasoning effort tier to a concrete model ID in the same model family unless explicitly pinned.
- */
 export function resolveEffortModelId(
   currentModel: string | undefined,
   availableModels: string[],

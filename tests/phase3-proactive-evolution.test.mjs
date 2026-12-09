@@ -6,8 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WslDockerSandbox } from '../dist/adapters/sandbox/wsl-docker-sandbox.js';
-import { SqliteProactiveStore } from '../dist/adapters/storage/sqlite-proactive-store.js';
-import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { EvolutionService } from '../dist/domain/evolution/evolution-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
@@ -36,15 +35,14 @@ function withTempDir(fn) {
 
 test('ProactiveEngine filters noise, enforces quiet hours/cooldown/budget, wakes notes, and attenuates ignored topics', async () => {
   await withTempDir(async (ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
-    const pRepo = new SqliteProactiveStore(store.getRawDb());
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const mem = new MemoryService(ws, store, bus, false);
+    const mem = new MemoryService(ws, store.memory, bus, false);
     mem.init();
 
     const notified = [];
     const engine = new ProactiveEngine(
-      pRepo,
+      store.proactive,
       mem,
       { async notify(t, b) { notified.push({ t, b }); } },
       bus,
@@ -120,11 +118,10 @@ test('EvolutionService supports L1 skills, L2 sandboxed tools, and L3 worktree v
     execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
 
-    const store = new SqliteStore(path.join(wsDir, 'kith.db'), wsDir);
-    const evoRepo = new SqliteProactiveStore(store.getRawDb());
+    const store = createSqliteStorage(path.join(wsDir, 'kith.db'), wsDir);
     const bus = new EventBus();
     const sbx = new WslDockerSandbox();
-    const evo = new EvolutionService(repoDir, wsDir, evoRepo, sbx, bus);
+    const evo = new EvolutionService(repoDir, wsDir, store.evolution, sbx, bus);
 
     const l1 = evo.applyL1Skill('Daily Radar', 'Filter news against core', 'radar', '# Steps\n1. Filter\n');
     assert.equal(l1.status, 'applied');

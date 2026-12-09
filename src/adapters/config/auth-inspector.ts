@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { CLI_PROVIDERS, getCliProvider } from '../../contracts/cli-providers.js';
 import type { SecretsPort } from '../../contracts/ports.js';
 import type { AuthStatusInfo, KithSettings, LocalCliAuthInfo } from '../../contracts/settings-types.js';
 
@@ -16,23 +17,15 @@ function readJsonField(filePath: string, key: string): string | undefined {
 }
 
 export function inspectLocalCliAuth(homeDir = os.homedir()): Record<string, LocalCliAuthInfo> {
-  const agyLogged = fs.existsSync(path.join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'));
-  const agyAccount = readJsonField(path.join(homeDir, 'meta.json'), 'account');
-  const geminiCreds = fs.existsSync(path.join(homeDir, '.gemini', 'oauth_creds.json'));
-  const geminiAccount = readJsonField(path.join(homeDir, '.gemini', 'google_accounts.json'), 'active');
-  const codexLogged = fs.existsSync(path.join(homeDir, '.codex', 'auth.json'));
-  const claudeLogged =
-    fs.existsSync(path.join(homeDir, '.claude', '.credentials.json')) ||
-    fs.existsSync(path.join(homeDir, '.claude.json'));
-  const opencodeLogged = fs.existsSync(path.join(homeDir, '.local', 'share', 'opencode', 'auth.json'));
-
-  return {
-    agy: { loggedIn: agyLogged, account: agyAccount, loginCmd: 'agy acp --login' },
-    gemini: { loggedIn: geminiCreds, account: geminiAccount, loginCmd: 'gemini' },
-    codex: { loggedIn: codexLogged, loginCmd: 'codex login' },
-    claude: { loggedIn: claudeLogged, loginCmd: 'claude login' },
-    opencode: { loggedIn: opencodeLogged, loginCmd: 'opencode auth login' },
-  };
+  const result: Record<string, LocalCliAuthInfo> = {};
+  for (const provider of CLI_PROVIDERS) {
+    const loggedIn = provider.authCheckFiles.some((parts) => fs.existsSync(path.join(homeDir, ...parts)));
+    const account = provider.accountJson
+      ? readJsonField(path.join(homeDir, ...provider.accountJson.relPath), provider.accountJson.field)
+      : undefined;
+    result[provider.id] = { loggedIn, ...(account ? { account } : {}), loginCmd: provider.loginCmd };
+  }
+  return result;
 }
 
 function hasSecret(secrets: SecretsPort, keys: string[]): string | undefined {
@@ -63,66 +56,6 @@ export function inspectAuthStatus(
   }
 
   const preset = settings.acp.preset;
-  if (preset === 'agy') {
-    if (settings.acp.authMethod === 'gemini-api-key') {
-      const key = hasSecret(secrets, ['GEMINI_API_KEY', 'GOOGLE_API_KEY']);
-      return {
-        authorized: Boolean(key),
-        mode: 'acp',
-        method: 'gemini-api-key',
-        summary: key ? `已配置 ${key} 授权 Antigravity CLI` : 'Antigravity CLI 尚未配置 API Key',
-        localCliAuth,
-        actionHint: key ? undefined : '请在下方粘贴 GEMINI_API_KEY，或切回「本机账号授权」通过 OAuth 登录。',
-      };
-    }
-    const info = activeCliAuth.agy;
-    const fallbackKey = hasSecret(secrets, ['GEMINI_API_KEY', 'GOOGLE_API_KEY']);
-    const ok = Boolean(info.loggedIn || fallbackKey);
-    return {
-      authorized: ok,
-      mode: 'acp',
-      method: info.loggedIn ? 'oauth-personal' : 'gemini-api-key',
-      account: info.account,
-      summary: info.loggedIn
-        ? `已授权 · Antigravity Google 账号${info.account ? ` (${info.account})` : ''}`
-        : fallbackKey
-          ? `已配置 ${fallbackKey} 授权 Antigravity CLI`
-          : 'Antigravity CLI 尚未完成 Google 登录',
-      localCliAuth,
-      actionHint: ok ? undefined : '点击下方「获取授权链接」，在浏览器完成 Google 登录并粘贴授权码即可自动识别账号。',
-    };
-  }
-
-  if (preset === 'gemini' && settings.acp.authMethod === 'oauth-personal') {
-    const info = activeCliAuth.gemini;
-    return {
-      authorized: false,
-      mode: 'acp',
-      method: 'oauth-personal',
-      account: info.account,
-      summary: '旧版 Gemini CLI 个人版 OAuth 已被 Google 上游停用',
-      localCliAuth,
-      actionHint: '请将「默认 CLI」切换为 agy (Antigravity CLI) 进行 Google 登录，或改用 API Key 授权。',
-    };
-  }
-
-  if (preset === 'gemini') {
-    const key = hasSecret(secrets, ['GEMINI_API_KEY', 'GOOGLE_API_KEY']);
-    const oauthInfo = activeCliAuth.gemini;
-    return {
-      authorized: Boolean(key),
-      mode: 'acp',
-      method: 'api-key',
-      summary: key ? `已配置 ${key} 授权 Gemini CLI` : 'Gemini CLI 尚未配置 API Key',
-      localCliAuth,
-      actionHint: key
-        ? undefined
-        : oauthInfo.loggedIn
-          ? `检测到本机已登录 Google 账号 (${oauthInfo.account || 'OAuth'})，可直接切换为「本机账号登录授权」，或在下方填入 GEMINI_API_KEY。`
-          : '请在下方粘贴 GEMINI_API_KEY，或先在终端运行 `gemini` 登录后选用本机账号授权。',
-    };
-  }
-
   if (preset === 'custom') {
     const ok = Boolean(settings.acp.customCommand?.trim());
     return {
@@ -135,13 +68,64 @@ export function inspectAuthStatus(
     };
   }
 
-  const keyByPreset: Record<string, string[]> = {
-    codex: ['OPENAI_API_KEY'],
-    claude: ['ANTHROPIC_API_KEY'],
-    opencode: ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY'],
-  };
+  const provider = getCliProvider(preset);
   const cliInfo = activeCliAuth[preset];
-  const matchedKey = hasSecret(secrets, keyByPreset[preset] ?? []);
+  const matchedKey = hasSecret(secrets, provider?.apiKeySecrets ?? []);
+
+  if (preset === 'agy') {
+    if (settings.acp.authMethod === 'gemini-api-key') {
+      return {
+        authorized: Boolean(matchedKey),
+        mode: 'acp',
+        method: 'gemini-api-key',
+        summary: matchedKey ? `已配置 ${matchedKey} 授权 Antigravity CLI` : 'Antigravity CLI 尚未配置 API Key',
+        localCliAuth,
+        actionHint: matchedKey ? undefined : '请在下方粘贴 GEMINI_API_KEY，或切回「本机账号授权」通过 OAuth 登录。',
+      };
+    }
+    const ok = Boolean(cliInfo?.loggedIn || matchedKey);
+    return {
+      authorized: ok,
+      mode: 'acp',
+      method: cliInfo?.loggedIn ? 'oauth-personal' : 'gemini-api-key',
+      account: cliInfo?.account,
+      summary: cliInfo?.loggedIn
+        ? `已授权 · Antigravity Google 账号${cliInfo.account ? ` (${cliInfo.account})` : ''}`
+        : matchedKey
+          ? `已配置 ${matchedKey} 授权 Antigravity CLI`
+          : 'Antigravity CLI 尚未完成 Google 登录',
+      localCliAuth,
+      actionHint: ok ? undefined : '点击下方「获取授权链接」，在浏览器完成 Google 登录并粘贴授权码即可自动识别账号。',
+    };
+  }
+
+  if (preset === 'gemini' && settings.acp.authMethod === 'oauth-personal') {
+    return {
+      authorized: false,
+      mode: 'acp',
+      method: 'oauth-personal',
+      account: cliInfo?.account,
+      summary: '旧版 Gemini CLI 个人版 OAuth 已被 Google 上游停用',
+      localCliAuth,
+      actionHint: '请将「默认 CLI」切换为 agy (Antigravity CLI) 进行 Google 登录，或改用 API Key 授权。',
+    };
+  }
+
+  if (preset === 'gemini') {
+    return {
+      authorized: Boolean(matchedKey),
+      mode: 'acp',
+      method: 'api-key',
+      summary: matchedKey ? `已配置 ${matchedKey} 授权 Gemini CLI` : 'Gemini CLI 尚未配置 API Key',
+      localCliAuth,
+      actionHint: matchedKey
+        ? undefined
+        : cliInfo?.loggedIn
+          ? `检测到本机已登录 Google 账号 (${cliInfo.account || 'OAuth'})，可直接切换为「本机账号登录授权」，或在下方填入 GEMINI_API_KEY。`
+          : '请在下方粘贴 GEMINI_API_KEY，或先在终端运行 `gemini` 登录后选用本机账号授权。',
+    };
+  }
+
   const ok = Boolean(cliInfo?.loggedIn || matchedKey);
   return {
     authorized: ok,

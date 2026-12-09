@@ -32,8 +32,12 @@ function wireLightDismissFallback(dialog) {
   dialog.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e)) dialog.close(); });
 }
 
-async function api(url, opts) {
-  const res = await fetch(url, opts);
+async function api(url, opts = {}) {
+  const headers = new Headers(opts.headers || undefined);
+  if (opts.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
@@ -182,17 +186,26 @@ async function refreshApprovals() {
     const summary = rawSummary.replace(/\s+/g, ' ').trim();
     const shortSummary = summary.length > 72 ? `${summary.slice(0, 72)}…` : summary;
     let rawCmd = a.toolName || '';
+    const metaTags = [];
     if (a.rawInputJson) {
       try {
         const parsed = JSON.parse(a.rawInputJson);
         if (parsed && typeof parsed === 'object') {
-          rawCmd = String(parsed.CommandLine || parsed.command || parsed.cmd || parsed.script || rawCmd);
+          rawCmd = String(parsed.CommandLine || parsed.command || parsed.cmd || parsed.script || parsed.path || parsed.file_path || rawCmd);
+          if (typeof parsed.workDir === 'string' && parsed.workDir) metaTags.push(`workDir: ${parsed.workDir}`);
+          if (typeof parsed.cwd === 'string' && parsed.cwd) metaTags.push(`cwd: ${parsed.cwd}`);
+          if (typeof parsed.path === 'string' && parsed.path) metaTags.push(`path: ${parsed.path}`);
+          if (typeof parsed.file_path === 'string' && parsed.file_path) metaTags.push(`file: ${parsed.file_path}`);
+          if (typeof parsed.allowNetwork === 'boolean') metaTags.push(`网络: ${parsed.allowNetwork ? '允许' : '关闭'}`);
         } else if (typeof parsed === 'string') {
           rawCmd = parsed;
         }
       } catch {}
     }
-    const showDetails = Boolean(rawCmd && (rawCmd !== shortSummary || rawCmd.length > 72 || rawCmd.includes('\n')));
+    const showDetails = Boolean(rawCmd && (rawCmd !== shortSummary || rawCmd.length > 72 || rawCmd.includes('\n') || metaTags.length > 0));
+    const metaHtml = metaTags.length
+      ? `<div class="field-hint">${metaTags.map((t) => escapeHtml(t)).join(' · ')}</div>`
+      : '';
     return `
       <div class="approval-item">
         <div class="approval-main">
@@ -202,7 +215,8 @@ async function refreshApprovals() {
             <span>${escapeHtml(shortSummary)}</span>
             <span class="field-hint">(${escapeHtml(a.taskId)})</span>
           </div>
-          ${showDetails ? `<details class="approval-details"><summary>查看完整命令</summary><pre class="approval-cmd">${escapeHtml(rawCmd)}</pre></details>` : ''}
+          ${metaHtml}
+          ${showDetails ? `<details class="approval-details"><summary>查看完整参数</summary><pre class="approval-cmd">${escapeHtml(rawCmd)}</pre></details>` : ''}
         </div>
         <div class="row-actions approval-actions">
           <button type="button" class="btn btn-sm btn-primary" data-ok="${escapeHtml(a.id)}">同意执行</button>

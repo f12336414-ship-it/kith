@@ -1,9 +1,21 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
-import type { EventBusPort, KithEventName } from '../../contracts/events.js';
-import type { ChannelPort, WebChannelHandlers } from '../../contracts/ports.js';
-import { handleWebApi, sendJson } from './web-api-router.js';
+import type { EventBusPort, KithEventMap, KithEventName } from '../../contracts/events.js';
+import type { ChannelPort } from '../../contracts/ports.js';
+import {
+  HttpError,
+  type WebRouteModule,
+  hasValidSessionToken,
+  isAllowedLoopbackHost,
+  isAllowedOrigin,
+  isMutatingMethod,
+  makeSessionCookie,
+  readJsonBody,
+  readRawBody,
+  sendJson,
+} from './web-http.js';
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -36,21 +48,46 @@ const SSE_EVENTS: KithEventName[] = [
   'login.resolved',
 ];
 
+function projectSsePayload<K extends KithEventName>(event: K, payload: KithEventMap[K]): unknown {
+  if (event === 'task.completed') {
+    const p = payload as KithEventMap['task.completed'];
+    return { receipt: p.receipt };
+  }
+  return payload;
+}
+
+export interface WebChannelOptions {
+  port?: number;
+  authToken?: string;
+  getHealthStatus?: () => unknown;
+}
+
 export class WebChannel implements ChannelPort {
   private server: http.Server | null = null;
   private boundPort = 0;
+  private readonly port: number;
+  private readonly authToken: string;
+  private readonly getHealthStatus?: () => unknown;
   private readonly sseClients = new Set<ServerResponse>();
   private unsubscribes: Array<() => void> = [];
 
   constructor(
     private readonly webRootDir: string,
-    private readonly handlers: WebChannelHandlers,
+    private readonly routes: WebRouteModule[],
     private readonly eventBus: EventBusPort,
-    private readonly port = Number(process.env.KITH_PORT || 3190)
-  ) {}
+    options: WebChannelOptions = {}
+  ) {
+    this.port = options.port ?? Number(process.env.KITH_PORT || 3190);
+    this.authToken = options.authToken || randomBytes(24).toString('hex');
+    this.getHealthStatus = options.getHealthStatus;
+  }
 
   getPort(): number {
     return this.boundPort;
+  }
+
+  getAuthToken(): string {
+    return this.authToken;
   }
 
   async start(): Promise<void> {
@@ -58,7 +95,8 @@ export class WebChannel implements ChannelPort {
     for (const ev of SSE_EVENTS) {
       this.unsubscribes.push(
         this.eventBus.on(ev, (payload) => {
-          const line = `event: ${ev}\ndata: ${JSON.stringify(payload)}\n\n`;
+          const projected = projectSsePayload(ev, payload);
+          const line = `event: ${ev}\ndata: ${JSON.stringify(projected)}\n\n`;
           for (const client of this.sseClients) {
             client.write(line);
           }
@@ -69,7 +107,8 @@ export class WebChannel implements ChannelPort {
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res).catch((err) => {
         if (!res.headersSent) {
-          sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+          const status = err instanceof HttpError ? err.statusCode : 500;
+          sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
         }
       });
     });
@@ -97,9 +136,34 @@ export class WebChannel implements ChannelPort {
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    const method = req.method ?? 'GET';
+    const method = (req.method ?? 'GET').toUpperCase();
+    const isSignedWebhook = method === 'POST' && url.pathname === '/api/channels/qqbot/webhook';
+
+    if (!isSignedWebhook && !isAllowedLoopbackHost(req.headers.host, this.boundPort)) {
+      sendJson(res, 403, { error: 'Forbidden Host header.' });
+      return;
+    }
+
+    const authenticated = hasValidSessionToken(req, this.authToken);
+
+    if (method === 'GET' && url.pathname === '/api/health') {
+      if (authenticated && this.getHealthStatus) {
+        sendJson(res, 200, { ok: true, status: this.getHealthStatus() });
+      } else {
+        sendJson(res, 200, { ok: true });
+      }
+      return;
+    }
 
     if (url.pathname === '/api/events' && method === 'GET') {
+      if (!authenticated) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return;
+      }
+      if (!isAllowedOrigin(req, this.boundPort)) {
+        sendJson(res, 403, { error: 'Forbidden cross-origin request.' });
+        return;
+      }
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
@@ -112,7 +176,31 @@ export class WebChannel implements ChannelPort {
     }
 
     if (url.pathname.startsWith('/api/')) {
-      await handleWebApi(method, url, req, res, this.handlers);
+      if (!isSignedWebhook) {
+        if (!authenticated) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+        if (isMutatingMethod(method) && !isAllowedOrigin(req, this.boundPort)) {
+          sendJson(res, 403, { error: 'Forbidden cross-origin request.' });
+          return;
+        }
+      }
+
+      const ctx = {
+        method,
+        url,
+        req,
+        res,
+        authenticated,
+        readRaw: () => readRawBody(req),
+        readJson: () => readJsonBody(req),
+        sendJson: (code: number, data: unknown) => sendJson(res, code, data),
+      };
+      for (const mod of this.routes) {
+        if (await mod.handle(ctx)) return;
+      }
+      sendJson(res, 404, { error: 'Not Found' });
       return;
     }
 
@@ -136,6 +224,11 @@ export class WebChannel implements ChannelPort {
     const ext = path.extname(target);
     res.statusCode = 200;
     res.setHeader('Content-Type', MIME_TYPES[ext] ?? 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (cleanRel === 'index.html') {
+      res.setHeader('Set-Cookie', makeSessionCookie(this.authToken));
+      res.setHeader('Cache-Control', 'no-store');
+    }
     fs.createReadStream(target).pipe(res);
   }
 }

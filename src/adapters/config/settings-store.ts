@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { CLI_PROVIDERS } from '../../contracts/cli-providers.js';
 import type { SettingsPort } from '../../contracts/ports.js';
 import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset, QqBotConfig, SiteBinding, WeixinConfig } from '../../contracts/settings-types.js';
 
@@ -217,15 +218,14 @@ export class SettingsStore implements SettingsPort {
   }
 
   detectAcpClis(): DetectedCliInfo[] {
-    const names = ['agy', 'gemini', 'codex', 'claude', 'opencode'];
     const locator = process.platform === 'win32' ? 'where.exe' : 'which';
-    return names.map((name) => {
+    return CLI_PROVIDERS.map((provider) => {
       try {
-        const out = execFileSync(locator, [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        const out = execFileSync(locator, [provider.detectBinary], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
         const firstLine = out.split(/\r?\n/).find(Boolean);
-        return { name, available: Boolean(firstLine), path: firstLine };
+        return { name: provider.id, available: Boolean(firstLine), path: firstLine };
       } catch {
-        return { name, available: false };
+        return { name: provider.id, available: false };
       }
     });
   }

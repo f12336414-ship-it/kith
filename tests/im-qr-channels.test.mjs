@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { bindImChannelRoutes } from '../dist/adapters/channels/im-routes.js';
 import { QqBotChannel } from '../dist/adapters/channels/qqbot-channel.js';
 import { decryptQqBindSecret, generateQqBindKey, QqQrBindManager } from '../dist/adapters/channels/qqbot-qr.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
@@ -239,26 +240,27 @@ test('WeixinChannel completes QR + verify code, long-polls getupdates, replies w
       pollTimeoutMs: 2000,
       retryDelayMs: 30,
     });
-    const web = new WebChannel(path.resolve('web'), new Proxy(wx.getWebHandlers(), { get: (t, k) => (k in t ? t[k] : () => []) }), bus, 0);
+    const web = new WebChannel(path.resolve('web'), [bindImChannelRoutes({ weixin: wx })], bus, { port: 0 });
     await web.start();
     await wx.start();
     const webBase = `http://127.0.0.1:${web.getPort()}`;
+    const auth = { Authorization: `Bearer ${web.getAuthToken()}` };
 
     try {
-      const qrStart = await (await fetch(`${webBase}/api/channels/weixin/qr/start`, { method: 'POST' })).json();
+      const qrStart = await (await fetch(`${webBase}/api/channels/weixin/qr/start`, { method: 'POST', headers: auth })).json();
       assert.equal(qrStart.status, 'pending');
       assert.ok(qrStart.qrDataUrl.startsWith('data:image/png;base64,'));
 
       await new Promise((r) => setTimeout(r, 80));
-      const needCode = await (await fetch(`${webBase}/api/channels/weixin/qr/status`)).json();
+      const needCode = await (await fetch(`${webBase}/api/channels/weixin/qr/status`, { headers: auth })).json();
       assert.equal(needCode.status, 'need_verifycode');
 
       await fetch(`${webBase}/api/channels/weixin/qr/verify`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: '8899' }),
+        method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ code: '8899' }),
       });
 
       await new Promise((r) => setTimeout(r, 200));
-      const doneQr = await (await fetch(`${webBase}/api/channels/weixin/qr/status`)).json();
+      const doneQr = await (await fetch(`${webBase}/api/channels/weixin/qr/status`, { headers: auth })).json();
       assert.equal(doneQr.status, 'confirmed');
       assert.equal(secrets.get('WEIXIN_BOT_TOKEN'), 'wx_secret_tok_1');
       assert.doesNotMatch(fs.readFileSync(path.join(ws, 'config', 'settings.json'), 'utf8'), /wx_secret_tok_1/);
@@ -273,7 +275,7 @@ test('WeixinChannel completes QR + verify code, long-polls getupdates, replies w
       const statusAfterStale = wx.getStatus();
       assert.match(statusAfterStale.lastError ?? '', /过期/);
 
-      await fetch(`${webBase}/api/channels/weixin/disconnect`, { method: 'POST' });
+      await fetch(`${webBase}/api/channels/weixin/disconnect`, { method: 'POST', headers: auth });
       assert.equal(secrets.get('WEIXIN_BOT_TOKEN'), undefined);
       assert.equal(settings.get().im.weixin?.enabled, false);
     } finally {

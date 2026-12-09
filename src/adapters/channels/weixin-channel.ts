@@ -105,17 +105,6 @@ export class WeixinChannel implements ChannelPort, NotifierPort {
     return { disconnected: true };
   }
 
-  getWebHandlers() {
-    return {
-      getWeixinStatus: () => this.getStatus(),
-      startWeixinQr: () => this.startQrLogin(),
-      getWeixinQr: () => this.getQrLogin(),
-      submitWeixinVerifyCode: (code: string) => this.submitVerifyCode(code),
-      cancelWeixinQr: () => this.cancelQrLogin(),
-      disconnectWeixin: () => this.disconnect(),
-    };
-  }
-
   async start(): Promise<void> {
     this.running = true;
     const cfg = this.getConfig();

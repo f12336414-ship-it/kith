@@ -1,8 +1,7 @@
 import type { ChannelPort, NotifierPort, SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import type { ConnectionTestResult, QqBotConfig, QqBotStatus } from '../../contracts/settings-types.js';
-import { QqBotClient, type QqTarget, signQqWebhookChallenge, splitQqText, verifyQqWebhookSignature } from './qqbot-client.js';
+import { QqBotClient, type QqTarget, extractQqInbound, signQqWebhookChallenge, splitQqText, verifyQqWebhookSignature } from './qqbot-client.js';
 import { QqGatewayClient, type QqSocketLike } from './qqbot-gateway.js';
-import type { QqQrBindManager } from './qqbot-qr.js';
 
 export type { QqSocketLike };
 
@@ -112,18 +111,6 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
     return { disconnected: true };
   }
 
-  getWebHandlers(qr: QqQrBindManager) {
-    return {
-      getQqBotStatus: () => this.getStatus(),
-      testQqBot: () => this.testConnection(),
-      handleQqWebhook: (raw: string, headers: { signature?: string; timestamp?: string }) => this.handleWebhook(raw, headers),
-      startQqQrBind: () => qr.start(),
-      getQqQrBind: () => qr.get(),
-      cancelQqQrBind: () => qr.cancel(),
-      disconnectQqBot: () => this.disconnect(),
-    };
-  }
-
   async start(): Promise<void> {
     this.running = true;
     const cfg = this.getConfig();
@@ -216,7 +203,7 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
       }
     }
 
-    const parsed = this.extractInbound(eventType, d, cfg);
+    const parsed = extractQqInbound(eventType, d, cfg.allowGroupAt);
     if (!parsed || !msgId) return;
 
     this.lastEventAt = new Date().toISOString();
@@ -253,26 +240,6 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
     });
     this.replyQueue = job.catch(() => undefined);
     await job;
-  }
-
-  private extractInbound(
-    eventType: string,
-    d: Record<string, unknown>,
-    cfg: QqBotConfig
-  ): { target: QqTarget; senderId: string; promptText: string } | null {
-    const author = (d.author ?? {}) as Record<string, unknown>;
-    const raw = typeof d.content === 'string' ? d.content : '';
-    if (eventType === 'C2C_MESSAGE_CREATE') {
-      const senderId = String(author.user_openid ?? author.id ?? '').trim();
-      return senderId ? { target: { kind: 'c2c', id: senderId }, senderId, promptText: raw.trim() } : null;
-    }
-    if (eventType === 'GROUP_AT_MESSAGE_CREATE' && cfg.allowGroupAt) {
-      const groupId = String(d.group_openid ?? d.group_id ?? '').trim();
-      const senderId = String(author.member_openid ?? author.user_openid ?? author.id ?? '').trim();
-      const promptText = raw.replace(/<@![^>]+>/g, '').trim();
-      return groupId && senderId ? { target: { kind: 'group', id: groupId }, senderId, promptText } : null;
-    }
-    return null;
   }
 
   private handleUnauthorized(target: QqTarget, senderId: string, msgId: string, allowPairingTip: boolean): void {

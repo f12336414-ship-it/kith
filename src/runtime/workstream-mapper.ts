@@ -8,7 +8,7 @@ import type {
   WorkstreamStatus,
 } from '../contracts/runtime-types.js';
 import type { TaskRecord } from '../contracts/types.js';
-import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry } from '../contracts/ports.js';
+import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry, WorkstreamMetaRow } from '../contracts/ports.js';
 import { extractProjectSections, parseFrontmatter, serializeFrontmatter } from '../domain/memory/frontmatter.js';
 
 const ACTIVE_TASK_STATUSES = new Set(['queued', 'running', 'waiting_approval', 'needs_human_check']);
@@ -59,7 +59,6 @@ function parseTaskPayload(payloadJson: string): Record<string, unknown> {
   }
 }
 
-/** Legacy keyword attribution only when a task payload lacks explicit `project`/`workstream`. */
 export function matchesLegacyTaskKeywords(task: TaskRecord, payload: Record<string, unknown>, keywords: string[]): boolean {
   const skillText = Array.isArray(payload.skillIds) ? payload.skillIds.filter((s) => typeof s === 'string').join(' ') : '';
   return matchesKeywords(`${task.title} ${task.kind} ${skillText}`, keywords);
@@ -99,6 +98,9 @@ export function applyWorkstreamPatchMarkdown(rawContent: string, patch: UpdateWo
   if (typeof patch.monitorIntervalSec === 'number' && Number.isFinite(patch.monitorIntervalSec)) {
     meta.monitorIntervalSec = String(Math.max(60, Math.round(patch.monitorIntervalSec)));
   }
+  if (typeof patch.monitorNetwork === 'boolean') {
+    meta.monitorNetwork = patch.monitorNetwork ? 'true' : 'false';
+  }
   if (typeof patch.maxTurnsPerBurst === 'number' && Number.isFinite(patch.maxTurnsPerBurst)) {
     meta.maxTurnsPerBurst = String(Math.min(20, Math.max(1, Math.round(patch.maxTurnsPerBurst))));
   }
@@ -107,73 +109,103 @@ export function applyWorkstreamPatchMarkdown(rawContent: string, patch: UpdateWo
   return `${serializeFrontmatter(meta, parsed.order)}${body}`;
 }
 
-export function buildWorkstreamRecord(
-  entry: ProjectMemoryEntry,
-  allTasks: TaskRecord[],
-  allSkills: SkillSummary[],
-  topics: ProactiveStateRecord[],
-  artifacts: ArtifactPort
-): WorkstreamRecord {
-  const slug = entry.slug;
+export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry): WorkstreamMetaRow {
   const { meta, body } = parseFrontmatter(entry.content);
   const rawStatus = (meta.status ?? 'active').toLowerCase() as WorkstreamStatus;
   const status: WorkstreamStatus = VALID_STATUSES.has(rawStatus) ? rawStatus : 'active';
   const rawAutonomy = (meta.autonomy ?? 'full').toLowerCase() as WorkstreamAutonomy;
   const autonomy: WorkstreamAutonomy = VALID_AUTONOMY.has(rawAutonomy) ? rawAutonomy : 'full';
-  const waitFor = meta.waitFor?.trim() || undefined;
-  const waitReason = meta.waitReason?.trim() || undefined;
-  const monitor = meta.monitor?.trim() || undefined;
   const rawInt = Number.parseInt(meta.monitorIntervalSec ?? '', 10);
-  const monitorIntervalSec = Number.isFinite(rawInt) ? Math.max(60, rawInt) : 300;
   const rawBurst = Number.parseInt(meta.maxTurnsPerBurst ?? '', 10);
-  const maxTurnsPerBurst = Number.isFinite(rawBurst) ? Math.min(20, Math.max(1, rawBurst)) : 8;
   const platforms = splitCsv(meta.platform || meta.platforms);
   const skillIds = splitCsv(meta.skillIds);
   const artifactDir = meta.artifactDir?.trim() || undefined;
-  const keywords = extractKeywords(slug, platforms, artifactDir, splitCsv(meta.keywords));
-  const { title, focus, progress, nextStep } = extractProjectSections(body, slug);
+  const keywords = extractKeywords(entry.slug, platforms, artifactDir, splitCsv(meta.keywords));
+  const { title } = extractProjectSections(body, entry.slug);
 
-  const matchedTasks = allTasks.filter((task) => {
+  return {
+    slug: entry.slug,
+    title,
+    status,
+    autonomy,
+    waitFor: meta.waitFor?.trim() || undefined,
+    waitReason: meta.waitReason?.trim() || undefined,
+    monitor: meta.monitor?.trim() || undefined,
+    monitorIntervalSec: Number.isFinite(rawInt) ? Math.max(60, rawInt) : 300,
+    monitorNetwork: (meta.monitorNetwork ?? '').trim().toLowerCase() === 'true',
+    maxTurnsPerBurst: Number.isFinite(rawBurst) ? Math.min(20, Math.max(1, rawBurst)) : 8,
+    platforms,
+    cadence: meta.cadence?.trim() ?? '',
+    artifactDir,
+    skillIds,
+    keywords,
+    updatedAt: entry.updatedAt,
+  };
+}
+
+export function buildWorkstreamRecord(
+  entry: ProjectMemoryEntry,
+  linkedTasks: TaskRecord[],
+  legacyCandidates: TaskRecord[],
+  allSkills: SkillSummary[],
+  topics: ProactiveStateRecord[],
+  artifacts: ArtifactPort
+): WorkstreamRecord {
+  const row = extractWorkstreamMetaRow(entry);
+  const { body } = parseFrontmatter(entry.content);
+  const { title, focus, progress, nextStep } = extractProjectSections(body, entry.slug);
+  const status = row.status as WorkstreamStatus;
+  const autonomy = row.autonomy as WorkstreamAutonomy;
+
+  const byId = new Map<string, TaskRecord>();
+  for (const t of linkedTasks) byId.set(t.id, t);
+  for (const task of legacyCandidates) {
+    if (byId.has(task.id)) continue;
     const payload = parseTaskPayload(task.payloadJson);
     const explicit = typeof payload.project === 'string' ? payload.project : typeof payload.workstream === 'string' ? payload.workstream : '';
-    if (explicit.trim()) return explicit.trim().replace(/\.md$/i, '').toLowerCase() === slug.toLowerCase();
-    return matchesLegacyTaskKeywords(task, payload, keywords);
-  });
+    if (explicit.trim()) {
+      if (explicit.trim().replace(/\.md$/i, '').toLowerCase() === row.slug.toLowerCase()) byId.set(task.id, task);
+      continue;
+    }
+    if (matchesLegacyTaskKeywords(task, payload, row.keywords)) byId.set(task.id, task);
+  }
+  const matchedTasks = [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
-  const nextWakeup = resolveWakeupForWorkstream(slug, keywords, topics);
+  const nextWakeup = resolveWakeupForWorkstream(row.slug, row.keywords, topics);
   const phase: WorkstreamPhase =
     status === 'done' || status === 'archived'
       ? 'done'
       : matchedTasks.some((t) => t.status === 'queued' || t.status === 'running')
         ? 'running'
-        : waitFor === 'user'
+        : row.waitFor === 'user'
           ? 'waiting_user'
-          : waitFor === 'circuit_open'
+          : row.waitFor === 'circuit_open'
             ? 'circuit_open'
-            : waitFor || nextWakeup
+            : row.waitFor || nextWakeup
               ? 'waiting_event'
               : 'ready';
   const latestRunAt = matchedTasks[0]?.updatedAt ?? '';
 
   return {
-    slug,
+    slug: row.slug,
     title,
     status,
     autonomy,
     phase,
-    waitFor,
-    waitReason,
-    monitor,
-    monitorIntervalSec,
-    maxTurnsPerBurst,
-    platforms,
-    cadence: meta.cadence?.trim() ?? '',
+    waitFor: row.waitFor,
+    waitReason: row.waitReason,
+    monitor: row.monitor,
+    monitorIntervalSec: row.monitorIntervalSec,
+    monitorNetwork: row.monitorNetwork,
+    maxTurnsPerBurst: row.maxTurnsPerBurst,
+    platforms: row.platforms,
+    cadence: row.cadence,
     focus,
     progress,
     nextStep,
-    artifactDir,
-    skillIds,
-    keywords,
+    artifactDir: row.artifactDir,
+    skillIds: row.skillIds,
+    keywords: row.keywords,
     rawContent: entry.content,
     updatedAt: latestRunAt > entry.updatedAt ? latestRunAt : entry.updatedAt,
     activeRunCount: matchedTasks.filter((t) => ACTIVE_TASK_STATUSES.has(t.status)).length,
@@ -181,12 +213,14 @@ export function buildWorkstreamRecord(
     totalRunCount: matchedTasks.length,
     recentRuns: matchedTasks.slice(0, 15),
     artifacts: artifacts.listScopedArtifacts({
-      explicitDir: artifactDir,
-      matchTokens: [slug, ...keywords.filter((k) => k.length >= 3)],
+      explicitDir: row.artifactDir,
+      matchTokens: [row.slug, ...row.keywords.filter((k) => k.length >= 3)],
       extraRelPaths: matchedTasks.map((t) => t.receipt?.artifactPath).filter((p): p is string => Boolean(p)),
       limit: 30,
     }),
-    skills: allSkills.filter((s) => skillIds.includes(s.id) || matchesKeywords(`${s.id} ${s.name} ${s.scope} ${s.description}`, keywords)),
+    skills: allSkills.filter(
+      (s) => row.skillIds.includes(s.id) || matchesKeywords(`${s.id} ${s.name} ${s.scope} ${s.description}`, row.keywords)
+    ),
     nextWakeup,
   };
 }

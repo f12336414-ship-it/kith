@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type { EventBusPort } from '../contracts/events.js';
-import type { TaskRepo } from '../contracts/ports.js';
+import type { TaskRepo, WorkstreamRepo } from '../contracts/ports.js';
 import type { DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../contracts/types.js';
 import { CircuitBreaker } from '../kernel/circuit-breaker.js';
 import { redactSecrets } from '../kernel/dlp.js';
@@ -9,7 +10,8 @@ export class TaskStoreService {
   constructor(
     private readonly taskRepo: TaskRepo,
     private readonly eventBus: EventBusPort,
-    private readonly breaker = new CircuitBreaker()
+    private readonly breaker = new CircuitBreaker(),
+    private readonly workstreamRepo?: WorkstreamRepo
   ) {}
 
   reconcileOnStartup(): { recoveredIds: string[]; needsCheckIds: string[] } {
@@ -87,6 +89,15 @@ export class TaskStoreService {
     };
 
     this.taskRepo.create(task);
+    const rawProject = typeof mergedPayload.project === 'string'
+      ? mergedPayload.project
+      : typeof mergedPayload.workstream === 'string'
+        ? mergedPayload.workstream
+        : '';
+    const projectSlug = rawProject.trim() ? path.basename(rawProject.trim().replace(/\.md$/i, '')).toLowerCase() : '';
+    if (projectSlug) {
+      this.workstreamRepo?.linkTask(projectSlug, task.id);
+    }
     this.eventBus.emit('task.created', {
       taskId: task.id,
       kind: task.kind,
@@ -99,6 +110,10 @@ export class TaskStoreService {
 
   inspectTask(taskId: string): TaskRecord | null {
     return this.taskRepo.getById(taskId);
+  }
+
+  listTasksByIds(ids: string[]): TaskRecord[] {
+    return this.taskRepo.listByIds(ids);
   }
 
   listTasks(limit = 50): TaskRecord[] {

@@ -226,3 +226,23 @@ export class QqBotClient {
     }
   }
 }
+
+export function extractQqInbound(
+  eventType: string,
+  d: Record<string, unknown>,
+  allowGroupAt: boolean
+): { target: QqTarget; senderId: string; promptText: string } | null {
+  const author = (d.author ?? {}) as Record<string, unknown>;
+  const raw = typeof d.content === 'string' ? d.content : '';
+  if (eventType === 'C2C_MESSAGE_CREATE') {
+    const senderId = String(author.user_openid ?? author.id ?? '').trim();
+    return senderId ? { target: { kind: 'c2c', id: senderId }, senderId, promptText: raw.trim() } : null;
+  }
+  if (eventType === 'GROUP_AT_MESSAGE_CREATE' && allowGroupAt) {
+    const groupId = String(d.group_openid ?? d.group_id ?? '').trim();
+    const senderId = String(author.member_openid ?? author.user_openid ?? author.id ?? '').trim();
+    const promptText = raw.replace(/<@![^>]+>/g, '').trim();
+    return groupId && senderId ? { target: { kind: 'group', id: groupId }, senderId, promptText } : null;
+  }
+  return null;
+}

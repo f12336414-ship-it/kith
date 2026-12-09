@@ -85,6 +85,22 @@ export class MemoryService implements ProjectMemoryPort {
     return fs.existsSync(path.join(this.projectsDir, safe));
   }
 
+  getProjectEntry(name: string): ProjectMemoryEntry | null {
+    const clean = path.basename(name.endsWith('.md') ? name : `${name}.md`);
+    let fullPath = path.join(this.projectsDir, clean);
+    let filename = clean;
+    if (!fs.existsSync(fullPath)) {
+      const slugged = `${safeSlug(name.replace(/\.md$/i, ''))}.md`;
+      const alt = path.join(this.projectsDir, slugged);
+      if (!fs.existsSync(alt)) return null;
+      fullPath = alt;
+      filename = slugged;
+    }
+    const content = fs.readFileSync(fullPath, 'utf8');
+    const updatedAt = fs.statSync(fullPath).mtime.toISOString();
+    return { filename, slug: filename.replace(/\.md$/i, ''), content, updatedAt };
+  }
+
   listProjectEntries(): ProjectMemoryEntry[] {
     return this.listProjects().map((filename) => {
       const fullPath = path.join(this.projectsDir, filename);
@@ -97,9 +113,7 @@ export class MemoryService implements ProjectMemoryPort {
   }
 
   readProject(name: string): string {
-    const safe = path.basename(name.endsWith('.md') ? name : `${name}.md`);
-    const target = path.join(this.projectsDir, safe);
-    return fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
+    return this.getProjectEntry(name)?.content ?? '';
   }
 
   writeProject(name: string, content: string): void {

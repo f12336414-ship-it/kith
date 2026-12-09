@@ -25,11 +25,14 @@ import type {
   RadarConfig,
 } from './settings-types.js';
 
-export type { BrowserLauncherPort, WebChannelHandlers } from './web-ports.js';
+import type { ToolExecutionContext } from './runtime-ports.js';
+export type { BrowserLauncherPort, ObservabilityUiPort } from './web-ports.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
 
 export interface AgentSessionOptions {
+  lane?: 'chat' | 'task';
+  taskId?: string;
   cwd: string;
   mcpServers: AcpMcpServerConfig[];
   onPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
@@ -89,7 +92,6 @@ export interface ObservabilityPort {
   getTraceUrl(traceId: string): string | undefined;
   recordTurnTrace(trace: TurnTracePayload): Promise<{ exported: boolean; error?: string }>;
   testConnection(): Promise<ConnectionTestResult>;
-  createAutoLoginRedirect?(requestHost?: string, targetPath?: string): Promise<{ location: string; setCookies: string[] }>;
 }
 
 export interface AgentSessionHandle {
@@ -146,7 +148,7 @@ export interface InternalToolHandlers {
   dispatchTask(input: DispatchTaskInput): Promise<DispatchTaskResult>;
   inspectTask(taskId: string): Promise<TaskRecord | null>;
   cancelTask(taskId: string): Promise<{ cancelled: boolean; task: TaskRecord | null }>;
-  sandboxExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult>;
+  sandboxExec?: (req: SandboxExecRequest, context?: ToolExecutionContext) => Promise<SandboxExecResult>;
   skillRead?: (skillId: string) => Promise<SkillDocument | null>;
   skillSave?: (input: { name: string; description: string; scope: string; content: string }) => Promise<EvolutionRunRecord>;
   registerL2Tool?: (input: {
@@ -166,7 +168,8 @@ export interface InternalToolHandlers {
 export interface CapabilityServerPort {
   start(): Promise<void>;
   stop(): Promise<void>;
-  getMcpServerConfig(): AcpMcpServerConfig;
+  getMcpServerConfig(lane?: 'chat' | 'task', scope?: { taskId?: string }): AcpMcpServerConfig;
+  releaseTaskToken?(taskId: string): void;
 }
 
 export interface SkillLoaderPort {

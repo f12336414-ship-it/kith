@@ -3,8 +3,17 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage, type ToolSet } from 'ai';
-import { z } from 'zod';
+import {
+  generateText,
+  jsonSchema,
+  stepCountIs,
+  streamText,
+  tool,
+  type JSONSchema7,
+  type LanguageModel,
+  type ModelMessage,
+  type ToolSet,
+} from 'ai';
 import type {
   AgentEnginePort,
   AgentSessionHandle,
@@ -12,6 +21,7 @@ import type {
   InternalToolSpec,
   SecretsPort,
   SettingsPort,
+  ToolParamField,
 } from '../../../contracts/ports.js';
 import type { ConnectionTestResult, ModelProviderSettings } from '../../../contracts/settings-types.js';
 
@@ -36,13 +46,76 @@ function createLanguageModel(cfg: ModelProviderSettings, apiKey: string): Langua
   return compat.chatModel(cfg.model || 'gpt-4o-mini');
 }
 
-function toAiSdkTools(specs: readonly InternalToolSpec[]): ToolSet {
+function fieldToJsonSchema(field: ToolParamField): JSONSchema7 {
+  const base: JSONSchema7 = {};
+  if (field.type === 'string') {
+    base.type = 'string';
+    if (field.min !== undefined) base.minLength = field.min;
+    if (field.max !== undefined) base.maxLength = field.max;
+  } else if (field.type === 'number') {
+    base.type = field.integer ? 'integer' : 'number';
+    if (field.min !== undefined) base.minimum = field.min;
+    if (field.max !== undefined) base.maximum = field.max;
+  } else if (field.type === 'boolean') {
+    base.type = 'boolean';
+  } else if (field.type === 'enum') {
+    base.type = 'string';
+    if (field.values?.length) base.enum = [...field.values];
+  } else if (field.type === 'string_array') {
+    base.type = 'array';
+    base.items = field.min !== undefined ? { type: 'string', minLength: field.min } : { type: 'string' };
+  } else {
+    base.type = 'object';
+    base.additionalProperties = true;
+  }
+  if (field.description) base.description = field.description;
+  return base;
+}
+
+function buildParametersJsonSchema(parameters: Record<string, ToolParamField>): JSONSchema7 {
+  const properties: Record<string, JSONSchema7> = {};
+  const required: string[] = [];
+  for (const [key, field] of Object.entries(parameters)) {
+    properties[key] = fieldToJsonSchema(field);
+    if (!field.optional) required.push(key);
+  }
+  return {
+    type: 'object',
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+    additionalProperties: false,
+  };
+}
+
+export function buildModelProviderTools(
+  specs: readonly InternalToolSpec[],
+  sessionId: string,
+  options: AgentSessionOptions
+): ToolSet {
+  const lane = options.lane ?? 'chat';
   const out: ToolSet = {};
   for (const spec of specs) {
+    if (spec.lane !== 'both' && spec.lane !== lane) continue;
     out[spec.name] = tool({
       description: spec.description,
-      inputSchema: z.object(spec.inputSchema as z.ZodRawShape),
-      execute: async (args) => spec.execute(args as Record<string, unknown>),
+      inputSchema: jsonSchema(buildParametersJsonSchema(spec.parameters)),
+      execute: async (args) => {
+        const decision = await options.onPermission({
+          sessionId,
+          toolName: spec.name,
+          title: spec.name,
+          kind: spec.name === 'kith_sandbox_exec' ? 'execute' : 'other',
+          rawInput: args,
+          options: [
+            { optionId: 'allow', kind: 'allow_once', name: 'Allow' },
+            { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
+          ],
+        });
+        if (decision.outcome !== 'selected' || decision.optionId !== 'allow') {
+          return { denied: true, tool: spec.name, reason: decision.outcome === 'cancelled' ? decision.reason : 'Denied' };
+        }
+        return spec.execute(args as Record<string, unknown>, { lane, taskId: options.taskId });
+      },
     });
   }
   return out;
@@ -62,10 +135,17 @@ export class ModelProviderEngine implements AgentEnginePort {
     return `api:${cfg.provider}/${cfg.model}`;
   }
 
-  async createSession(_options: AgentSessionOptions): Promise<AgentSessionHandle> {
+  async createSession(options: AgentSessionOptions): Promise<AgentSessionHandle> {
     const sessionId = `api_${randomUUID().slice(0, 12)}`;
     const history: ModelMessage[] = [];
-    const tools = toAiSdkTools(this.toolSpecs);
+    const tools = buildModelProviderTools(this.toolSpecs, sessionId, options);
+    const externalMcps = options.mcpServers.filter((s) => s.name !== 'kith-core').map((s) => s.name);
+    if (externalMcps.length > 0) {
+      history.push({
+        role: 'system',
+        content: `Note: Direct Model Provider engine runs in cwd "${options.cwd}" with built-in kith tools only. External MCP servers (${externalMcps.join(', ')}) are not mounted on this engine; do not claim to have invoked them.`,
+      });
+    }
     let activeAbort: AbortController | null = null;
 
     return {

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { bindImChannelRoutes } from '../dist/adapters/channels/im-routes.js';
 import { QqBotChannel } from '../dist/adapters/channels/qqbot-channel.js';
 import {
   deriveEd25519Keys,
@@ -188,15 +189,7 @@ test('QqBotChannel handles WebChannel webhook challenge, pairing, allowlist, gro
       apiBaseOverride: mockApi.baseUrl,
     });
 
-    const handlers = new Proxy(
-      {
-        getQqBotStatus: () => qq.getStatus(),
-        testQqBot: () => qq.testConnection(),
-        handleQqWebhook: (raw, headers) => qq.handleWebhook(raw, headers),
-      },
-      { get: (t, k) => (k in t ? t[k] : () => []) }
-    );
-    const web = new WebChannel(path.resolve('web'), handlers, bus, 0);
+    const web = new WebChannel(path.resolve('web'), [bindImChannelRoutes({ qqBot: qq })], bus, { port: 0 });
     await web.start();
     const base = `http://127.0.0.1:${web.getPort()}`;
     const { privateKey } = deriveEd25519Keys(secret);

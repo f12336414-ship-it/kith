@@ -14,12 +14,19 @@ export interface ResolvedMonitorCommand {
 const NEXT_BLOCK_RE = /```kith-next\r?\n([\s\S]*?)\r?\n```/g;
 const SAFE_REL_RE = /^[a-zA-Z0-9._/-]+$/;
 
-const MONITOR_RUNNERS: Record<string, { runner: string; image?: string }> = {
-  '.mjs': { runner: 'node', image: 'node:24.13.0-bookworm-slim' },
-  '.js': { runner: 'node', image: 'node:24.13.0-bookworm-slim' },
-  '.py': { runner: 'python3', image: 'python:3.12-slim' },
-  '.sh': { runner: 'sh' },
-};
+export interface MonitorImageOverrides {
+  node?: string;
+  python?: string;
+}
+
+function getMonitorRunners(overrides?: MonitorImageOverrides): Record<string, { runner: string; image?: string }> {
+  return {
+    '.mjs': { runner: 'node', image: overrides?.node || process.env.KITH_MONITOR_NODE_IMAGE || 'node:24.13.0-bookworm-slim' },
+    '.js': { runner: 'node', image: overrides?.node || process.env.KITH_MONITOR_NODE_IMAGE || 'node:24.13.0-bookworm-slim' },
+    '.py': { runner: 'python3', image: overrides?.python || process.env.KITH_MONITOR_PYTHON_IMAGE || 'python:3.12-slim' },
+    '.sh': { runner: 'sh' },
+  };
+}
 
 export function parseWorkstreamNextAction(text: string): WorkstreamNextAction | undefined {
   const matches = [...text.matchAll(NEXT_BLOCK_RE)];
@@ -64,14 +71,14 @@ export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string
   ].join('\n');
 }
 
-export function resolveMonitorCommand(monitor: string): ResolvedMonitorCommand | null {
+export function resolveMonitorCommand(monitor: string, imageOverrides?: MonitorImageOverrides): ResolvedMonitorCommand | null {
   const normalized = monitor.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^tools\//, '').trim();
   if (!normalized || !SAFE_REL_RE.test(normalized)) return null;
   if (normalized.split('/').some((seg) => !seg || seg === '.' || seg === '..')) return null;
 
   const dot = normalized.lastIndexOf('.');
   const ext = dot >= 0 ? normalized.slice(dot).toLowerCase() : '';
-  const entry = MONITOR_RUNNERS[ext];
+  const entry = getMonitorRunners(imageOverrides)[ext];
   if (!entry) return null;
 
   const containerPath = `/work/tools/${normalized}`;

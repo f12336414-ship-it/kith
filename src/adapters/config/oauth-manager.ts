@@ -1,14 +1,28 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { SettingsPort } from '../../contracts/ports.js';
+import { getCliProvider, type CliOAuthSpec } from '../../contracts/cli-providers.js';
+import type { OAuthPort, SettingsPort } from '../../contracts/ports.js';
 import type { AcpPreset, AuthProfileInfo, OAuthSessionInfo } from '../../contracts/settings-types.js';
 import { inspectLocalCliAuth } from './auth-inspector.js';
+import {
+  VALID_PROFILE_ID,
+  copyCredsToProfile,
+  extractAuthorizationCode,
+  readProfileMeta,
+  slugifyAccountId,
+  spawnOAuthProcess,
+  stripAnsi,
+  writeProfileMeta,
+} from './oauth-helpers.js';
+
+export { extractAuthorizationCode };
 
 interface ActiveFlow {
   info: OAuthSessionInfo;
+  oauth: CliOAuthSpec;
   stageDir: string;
   targetProfileId?: string;
   child: ChildProcessWithoutNullStreams | null;
@@ -16,76 +30,9 @@ interface ActiveFlow {
   timer: ReturnType<typeof setTimeout>;
 }
 
-const VALID_ID = /^[a-zA-Z0-9_-]{1,48}$/;
-const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export function extractAuthorizationCode(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed) || trimmed.includes('code=')) {
-    try {
-      const u = new URL(trimmed.startsWith('http') ? trimmed : `https://dummy.local/?${trimmed.replace(/^[?#]+/, '')}`);
-      const c = u.searchParams.get('code');
-      if (c) return c.trim();
-    } catch {}
-  }
-  return trimmed;
-}
-
-function slugifyAccountId(account?: string): string {
-  const cleaned = (account || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
-  if (!cleaned) return `acct_${crypto.randomUUID().slice(0, 8)}`;
-  const id = `acc_${cleaned}`.slice(0, 44);
-  return VALID_ID.test(id) ? id : `acct_${crypto.randomUUID().slice(0, 8)}`;
-}
-
-function readMeta(dir: string): { label?: string; account?: string; updatedAt?: string } {
-  try {
-    const p = path.join(dir, 'meta.json');
-    return fs.existsSync(p) ? (JSON.parse(fs.readFileSync(p, 'utf8')) as { label?: string; account?: string; updatedAt?: string }) : {};
-  } catch { return {}; }
-}
-
-function writeMeta(dir: string, label: string, account?: string): void {
-  fs.writeFileSync(
-    path.join(dir, 'meta.json'),
-    JSON.stringify({ label, ...(account ? { account } : {}), updatedAt: new Date().toISOString() }, null, 2) + '\n',
-    { mode: 0o600 }
-  );
-}
-
-function matchAuthUrl(preset: AcpPreset, text: string): string | undefined {
-  const re =
-    preset === 'agy' || preset === 'gemini'
-      ? /https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?[^\s"'<>]+/
-      : /https:\/\/(?:claude\.ai|console\.anthropic\.com)\/[^\s"'<>]+/;
-  return text.match(re)?.[0];
-}
-
-function copyCredsToProfile(preset: AcpPreset, stageDir: string, destHome: string): void {
-  fs.mkdirSync(destHome, { recursive: true, mode: 0o700 });
-  if (preset === 'agy') {
-    const srcDir = path.join(stageDir, '.gemini', 'antigravity-cli');
-    const dstDir = path.join(destHome, '.gemini', 'antigravity-cli');
-    fs.mkdirSync(dstDir, { recursive: true, mode: 0o700 });
-    for (const f of ['antigravity-oauth-token', 'settings.json']) {
-      const srcFile = path.join(srcDir, f);
-      if (fs.existsSync(srcFile)) {
-        fs.cpSync(srcFile, path.join(dstDir, f), { force: true });
-        try { fs.chmodSync(path.join(dstDir, f), 0o600); } catch {}
-      }
-    }
-    return;
-  }
-  const credSub = preset === 'gemini' ? '.gemini' : '.claude';
-  const srcSub = path.join(stageDir, credSub);
-  if (fs.existsSync(srcSub)) fs.cpSync(srcSub, path.join(destHome, credSub), { recursive: true, force: true });
-  const claudeJson = path.join(stageDir, '.claude.json');
-  if (preset === 'claude' && fs.existsSync(claudeJson)) fs.cpSync(claudeJson, path.join(destHome, '.claude.json'), { force: true });
-}
-
-export class OAuthManager {
+export class OAuthManager implements OAuthPort {
   private readonly flows = new Map<string, ActiveFlow>();
 
   constructor(
@@ -100,7 +47,7 @@ export class OAuthManager {
 
   resolveProfileHome(preset: string, profileId?: string): string {
     if (!profileId || profileId === 'default') return os.homedir();
-    if (!VALID_ID.test(profileId) || !VALID_ID.test(preset)) throw new Error('Invalid profileId or preset.');
+    if (!VALID_PROFILE_ID.test(profileId) || !VALID_PROFILE_ID.test(preset)) throw new Error('Invalid profileId or preset.');
     return path.join(this.workspaceDir, 'auth-profiles', preset, profileId);
   }
 
@@ -116,7 +63,7 @@ export class OAuthManager {
       const dir = path.join(presetDir, d.name);
       const local = inspectLocalCliAuth(dir)[preset];
       if (!local?.loggedIn) continue;
-      const meta = readMeta(dir);
+      const meta = readProfileMeta(dir);
       const acct = local.account || meta.account;
       items.push({
         id: d.name, preset, label: acct || meta.label || d.name, account: acct,
@@ -128,10 +75,12 @@ export class OAuthManager {
 
   async startFlow(input: { preset: AcpPreset; label?: string; profileId?: string; proxyUrl?: string }): Promise<OAuthSessionInfo> {
     const { preset } = input;
-    if (preset !== 'agy' && preset !== 'gemini' && preset !== 'claude') {
+    const provider = getCliProvider(preset);
+    const oauth = provider?.oauth;
+    if (!provider || !oauth) {
       throw new Error(`当前仅支持 agy、claude 与 gemini 的网页 OAuth URL 登录（收到: ${preset}）。`);
     }
-    if ((preset === 'agy' || preset === 'gemini') && process.platform !== 'linux') {
+    if (oauth.requiresLinuxPty && process.platform !== 'linux') {
       throw new Error('Google 网页授权 URL 生成依赖 Linux/WSL2 终端环境，请在 WSL2 中运行 Kith 服务。');
     }
     if (input.proxyUrl !== undefined) {
@@ -139,10 +88,10 @@ export class OAuthManager {
       this.settings.update({ network: { ...cur.network, proxyUrl: input.proxyUrl.trim() } });
     }
 
-    const targetProfileId = input.profileId && input.profileId !== 'default' && VALID_ID.test(input.profileId) ? input.profileId : undefined;
+    const targetProfileId = input.profileId && input.profileId !== 'default' && VALID_PROFILE_ID.test(input.profileId) ? input.profileId : undefined;
     const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-oauth-stage-'));
     try { fs.chmodSync(stageDir, 0o700); } catch {}
-    if (preset === 'gemini') {
+    if (oauth.seedGeminiOAuthSettings) {
       const gemDir = path.join(stageDir, '.gemini');
       fs.mkdirSync(gemDir, { recursive: true, mode: 0o700 });
       fs.writeFileSync(path.join(gemDir, 'settings.json'), JSON.stringify({ security: { auth: { selectedType: 'oauth-personal' } } }, null, 2) + '\n', { mode: 0o600 });
@@ -153,26 +102,21 @@ export class OAuthManager {
       ...process.env, HOME: stageDir, USERPROFILE: stageDir, NO_BROWSER: 'true', TERM: 'xterm-256color',
       ...(proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, https_proxy: proxy, ALL_PROXY: proxy } : {}),
     };
-    const child = preset === 'agy'
-      ? spawn('script', ['-q', '-e', '-c', 'agy acp --login', '/dev/null'], { cwd: stageDir, env, stdio: ['pipe', 'pipe', 'pipe'] })
-      : preset === 'gemini'
-        ? spawn('script', ['-q', '-e', '-c', 'NO_BROWSER=true gemini', '/dev/null'], { cwd: stageDir, env, stdio: ['pipe', 'pipe', 'pipe'] })
-        : spawn(process.platform === 'win32' ? 'claude.cmd' : 'claude', ['auth', 'login'], { cwd: stageDir, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-
+    const child = spawnOAuthProcess(preset, oauth, stageDir, env);
     const flowId = `oauth_${crypto.randomUUID().slice(0, 10)}`;
-    const label = input.label?.trim() || (preset === 'claude' ? 'Claude 账号授权' : 'Google 账号授权');
     const flow: ActiveFlow = {
-      info: { flowId, preset, profileId: targetProfileId || 'pending', label, status: 'starting' },
-      stageDir, targetProfileId, child, cleanLog: '',
+      info: { flowId, preset, profileId: targetProfileId || 'pending', label: input.label?.trim() || oauth.defaultLabel, status: 'starting' },
+      oauth, stageDir, targetProfileId, child, cleanLog: '',
       timer: setTimeout(() => this.finishFlow(flow, 'cancelled', '授权超时已自动取消'), 5 * 60_000),
     };
     flow.timer.unref();
     this.flows.set(flowId, flow);
 
+    const urlRe = new RegExp(oauth.urlPattern);
     const onChunk = (buf: Buffer) => {
       flow.cleanLog = (flow.cleanLog + stripAnsi(buf.toString('utf8'))).slice(-12_000);
       if (!flow.info.authUrl) {
-        const url = matchAuthUrl(preset, flow.cleanLog);
+        const url = flow.cleanLog.match(urlRe)?.[0];
         if (url) { flow.info.authUrl = url; flow.info.status = 'waiting_code'; }
       }
     };
@@ -207,24 +151,24 @@ export class OAuthManager {
     const { preset } = flow.info;
     flow.info.status = 'exchanging';
     flow.cleanLog = '';
-    flow.child.stdin.write(preset === 'agy' || preset === 'gemini' ? `${code}\r` : `${code}\n`);
+    flow.child.stdin.write(`${code}${flow.oauth.lineEnding}`);
 
     const deadline = Date.now() + 25_000;
     while (Date.now() < deadline) {
       if (inspectLocalCliAuth(flow.stageDir)[preset]?.loggedIn) {
-        await sleep(preset === 'gemini' ? 1200 : 400);
+        await sleep(flow.oauth.settleMs);
         const logEmail = flow.cleanLog.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0];
         const acct = inspectLocalCliAuth(flow.stageDir)[preset]?.account || logEmail;
         const profileId = flow.targetProfileId || slugifyAccountId(acct);
-        const label = acct || (preset === 'claude' ? 'Claude 账号' : 'Antigravity 账号');
+        const label = acct || flow.oauth.accountFallbackLabel;
         const destHome = this.resolveProfileHome(preset, profileId);
-        copyCredsToProfile(preset, flow.stageDir, destHome);
-        writeMeta(destHome, label, acct);
+        copyCredsToProfile(flow.oauth, flow.stageDir, destHome);
+        writeProfileMeta(destHome, label, acct);
 
         const cur = this.settings.get();
         this.settings.update({
           chatEngine: 'acp',
-          acp: { ...cur.acp, preset, profileId, authMethod: preset === 'gemini' ? 'oauth-personal' : '' },
+          acp: { ...cur.acp, preset, profileId, authMethod: getCliProvider(preset)?.oauthAuthMethod ?? '' },
         });
         await this.onActivated?.();
         flow.info.profileId = profileId;
@@ -255,7 +199,7 @@ export class OAuthManager {
   }
 
   deleteProfile(preset: AcpPreset, profileId: string): boolean {
-    if (!profileId || profileId === 'default' || !VALID_ID.test(profileId)) return false;
+    if (!profileId || profileId === 'default' || !VALID_PROFILE_ID.test(profileId)) return false;
     const dir = this.resolveProfileHome(preset, profileId);
     if (!fs.existsSync(dir)) return false;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -268,6 +212,7 @@ export class OAuthManager {
 
   dispose(): void {
     for (const flow of this.flows.values()) this.finishFlow(flow, 'cancelled', 'service stopping');
+    this.flows.clear();
   }
 
   private finishFlow(flow: ActiveFlow, status: OAuthSessionInfo['status'], detail: string): void {
@@ -276,5 +221,9 @@ export class OAuthManager {
     try { fs.rmSync(flow.stageDir, { recursive: true, force: true }); } catch {}
     flow.info.status = status;
     flow.info.detail = detail;
+    if (this.flows.size > 50) {
+      const oldest = this.flows.keys().next().value;
+      if (oldest && oldest !== flow.info.flowId) this.flows.delete(oldest);
+    }
   }
 }

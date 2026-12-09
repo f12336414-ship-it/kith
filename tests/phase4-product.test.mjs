@@ -9,25 +9,29 @@ import { createInternalToolSpecs, toCapabilityDescriptors } from '../dist/adapte
 import { buildBrowserLaunchArgs, resolveBrowserProxyUrl } from '../dist/adapters/browser/local-browser-launcher.js';
 import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
+import { createAuthSettingsRoutes } from '../dist/adapters/channels/web-routes-auth-settings.js';
+import { createChatTaskRoutes } from '../dist/adapters/channels/web-routes-chat-tasks.js';
+import { createKnowledgeRoutes } from '../dist/adapters/channels/web-routes-knowledge.js';
+import { createOpsRoutes } from '../dist/adapters/channels/web-routes-ops.js';
 import { inspectAuthStatus } from '../dist/adapters/config/auth-inspector.js';
 import { extractAuthorizationCode, OAuthManager } from '../dist/adapters/config/oauth-manager.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { resolveEffortModelId } from '../dist/adapters/engines/acp/acp-launch.js';
 import { AcpEngine } from '../dist/adapters/engines/acp/acp-engine.js';
 import { ModelProviderEngine } from '../dist/adapters/engines/llm/model-provider-engine.js';
-import { RouterEngine } from '../dist/adapters/engines/router-engine.js';
+import { EngineRegistry, RouterEngine } from '../dist/adapters/engines/router-engine.js';
 import { LangfuseObserver } from '../dist/adapters/observability/langfuse-observer.js';
+import { LangfuseUiAuth } from '../dist/adapters/observability/langfuse-ui-auth.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
 import { SignalWatcher } from '../dist/adapters/signals/signal-watcher.js';
-import { SqliteProactiveStore } from '../dist/adapters/storage/sqlite-proactive-store.js';
-import { SqliteRuntimeStore } from '../dist/adapters/storage/sqlite-runtime-store.js';
-import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { WorkspaceBackup } from '../dist/adapters/storage/workspace-backup.js';
 import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { buildPartnerBootstrapPrompt, buildTurnEnvelope } from '../dist/kernel/context-budget.js';
 import { classifyChatEffort, classifyTaskEffort } from '../dist/kernel/effort-router.js';
+import { AuthService } from '../dist/runtime/auth-service.js';
 import { DoctorService } from '../dist/runtime/doctor.js';
 import { formatBoundSitesSummary, LoginPromptManager } from '../dist/runtime/login-prompt-manager.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
@@ -123,9 +127,9 @@ test('SettingsStore, SecretsStore (masked), ExternalMcpManager, and ModelProvide
 
 test('Memory Git Time Machine lists history, shows diff, reverts commit, and manages projects/lessons', async () => {
   await withTempWs((ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const mem = new MemoryService(ws, store, bus, true);
+    const mem = new MemoryService(ws, store.memory, bus, true);
     mem.init();
 
     mem.writeCore('# Core\n\nVersion 1', 'v1');
@@ -151,22 +155,21 @@ test('Memory Git Time Machine lists history, shows diff, reverts commit, and man
   });
 });
 
-test('WorkspaceBackup excludes secrets.env, SignalWatcher detects new files, and SqliteStore protects artifact reads', async () => {
+test('WorkspaceBackup excludes secrets.env, SignalWatcher detects new files, and SqliteStorage protects artifact reads', async () => {
   await withTempWs(async (ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
-    const pStore = new SqliteProactiveStore(store.getRawDb());
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const mem = new MemoryService(ws, store, bus, false);
+    const mem = new MemoryService(ws, store.memory, bus, false);
     mem.init();
 
     const secrets = new SecretsStore(ws);
     secrets.set('TOP_SECRET', 'never-export-this');
     new SettingsStore(ws);
 
-    const artPath = store.offloadArtifact('task_1', 'trace.json', '{"ok":true}');
-    assert.equal(store.readArtifact(artPath), '{"ok":true}');
-    assert.equal(store.readArtifact('../config/secrets.env'), null);
-    assert.ok(store.getDbStats().dbSizeBytes >= 0);
+    const artPath = store.artifacts.offloadArtifact('task_1', 'trace.json', '{"ok":true}');
+    assert.equal(store.artifacts.readArtifact(artPath), '{"ok":true}');
+    assert.equal(store.artifacts.readArtifact('../config/secrets.env'), null);
+    assert.ok(store.maintenance.getDbStats().dbSizeBytes >= 0);
 
     const backup = new WorkspaceBackup(ws);
     const archive = await backup.exportWorkspaceArchive();
@@ -182,7 +185,7 @@ test('WorkspaceBackup excludes secrets.env, SignalWatcher detects new files, and
     fs.mkdirSync(inboxWatch, { recursive: true });
     fs.writeFileSync(path.join(inboxWatch, 'clip1.mp4'), 'video-bytes', 'utf8');
 
-    const pro = new ProactiveEngine(pStore, mem, { async notify() {} }, bus);
+    const pro = new ProactiveEngine(store.proactive, mem, { async notify() {} }, bus);
     const watcher = new SignalWatcher(
       { pollIntervalMs: 60_000, watchDirs: [{ id: 'vid', path: inboxWatch, topicKey: 'video', enabled: true }], feeds: [] },
       async (sig) => { await pro.ingestSignal(sig); }
@@ -199,130 +202,61 @@ test('WorkspaceBackup excludes secrets.env, SignalWatcher detects new files, and
 
 test('WebChannel exposes mature settings, doctor, memory history, and backup endpoints', async () => {
   await withTempWs(async (ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
-    const rt = new SqliteRuntimeStore(store.getRawDb());
-    const pStore = new SqliteProactiveStore(store.getRawDb());
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const mem = new MemoryService(ws, store, bus, true);
+    const mem = new MemoryService(ws, store.memory, bus, true);
     mem.init();
     const settings = new SettingsStore(ws);
     const secrets = new SecretsStore(ws);
     const oauthMgr = new OAuthManager(ws, settings);
-    const locks = new ResourceLockManager(rt);
+    const locks = new ResourceLockManager(store.locks);
     const backup = new WorkspaceBackup(ws);
     const stubEngine = { name: 'stub', async createSession() { throw new Error('unused'); }, async testConnection() { return { ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }; }, async dispose() {} };
-    const router = new RouterEngine('chat', settings, stubEngine, stubEngine);
-    const doctor = new DoctorService(settings, router, router, { name: 'stub-sbx', async exec() { return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }; } }, store, locks);
-
-    const web = new WebChannel(
-      path.resolve('web'),
-      {
-        getHistory: () => [],
-        sendMessage: async () => ({ messageId: 'm1' }),
-        stopActive: async () => ({ stopped: false }),
-        emergencyStopAll: async () => ({ stoppedChat: false, cancelledTasks: 0 }),
-        listTasks: () => [],
-        dispatchTask: async () => { throw new Error('unused'); },
-        cancelTask: async () => ({ cancelled: false, task: null }),
-        readArtifact: (rel) => store.readArtifact(rel),
-        listApprovals: () => [],
-        resolveApproval: async () => null,
-        getCoreMemory: () => mem.readCore(),
-        saveCoreMemory: (c, r) => mem.writeCore(c, r),
-        getInboxMemory: () => mem.readInbox(),
-        listProjects: () => mem.listProjects(),
-        readProject: (n) => mem.readProject(n),
-        writeProject: (n, c) => mem.writeProject(n, c),
-        searchMemory: async (q, l) => mem.search(q, l),
-        listLessons: (s) => mem.listLessons(s),
-        deleteLesson: (id) => mem.deleteLesson(id),
-        forgetTopic: async (t) => mem.forget(t),
-        listMemoryHistory: (l) => mem.listHistory(l),
-        getMemoryDiff: (h) => mem.getDiff(h),
-        revertMemoryCommit: (h) => mem.revertCommit(h),
-        listSkills: () => [],
-        readSkill: () => null,
-        listProactive: () => ({ items: [], topics: pStore.listTopics() }),
-        ingestSignal: async () => ({ accepted: false, delivered: false }),
-        ackProactive: () => {},
-        listEvolutionRuns: () => [],
-        createL1Skill: async () => { throw new Error('unused'); },
-        approveL3Run: async () => { throw new Error('unused'); },
-        rejectL3Run: async () => { throw new Error('unused'); },
-        getUsageSummary: () => store.summary(),
-        runMaintenance: () => store.runMaintenance(),
-        runArchive: () => ({ archivedMessages: 0, archivedTasks: 0, archivePaths: [] }),
-        getSettings: () => settings.get(),
-        updateSettings: async (p) => settings.update(p),
-        detectClis: () => settings.detectAcpClis(),
-        getAuthStatus: () => inspectAuthStatus(settings.get(), secrets, ws),
-        authorizeAndTest: async (input) => {
-          if (input.apiKey?.key?.trim() && input.apiKey?.value?.trim()) {
-            secrets.set(input.apiKey.key.trim(), input.apiKey.value.trim());
-          }
-          const cur = settings.get();
-          const updated = settings.update({
-            chatEngine: input.chatEngine ?? cur.chatEngine,
-            taskEngine: input.taskEngine ?? cur.taskEngine,
-            acp: input.acp ? { ...cur.acp, ...input.acp } : cur.acp,
-            modelProvider: input.modelProvider ? { ...cur.modelProvider, ...input.modelProvider } : cur.modelProvider,
-            network: input.network ? { ...cur.network, ...input.network } : cur.network,
-          });
-          return {
-            settings: updated,
-            authStatus: inspectAuthStatus(updated, secrets, ws),
-            clis: settings.detectAcpClis(),
-            secrets: secrets.listMasked(['GEMINI_API_KEY', updated.modelProvider.apiKeySecretName]),
-            test: await router.testConnection(),
-          };
-        },
-        listAuthProfiles: (preset) => oauthMgr.listProfiles(preset ?? settings.get().acp.preset, settings.get().acp.profileId),
-        startOAuthFlow: (input) => oauthMgr.startFlow(input),
-        getOAuthFlow: (flowId) => oauthMgr.getFlow(flowId),
-        submitOAuthCode: (flowId, code) => oauthMgr.submitCode(flowId, code),
-        cancelOAuthFlow: (flowId) => oauthMgr.cancelFlow(flowId),
-        selectAuthProfile: async (preset, profileId) => {
-          const updated = settings.update({ chatEngine: 'acp', acp: { ...settings.get().acp, preset, profileId, authMethod: preset === 'gemini' ? 'oauth-personal' : '' } });
-          return {
-            settings: updated,
-            authStatus: inspectAuthStatus(updated, secrets, ws, oauthMgr.resolveProfileHome(preset, profileId)),
-            profiles: oauthMgr.listProfiles(preset, profileId),
-          };
-        },
-        deleteAuthProfile: (preset, profileId) => ({
-          deleted: oauthMgr.deleteProfile(preset, profileId),
-          profiles: oauthMgr.listProfiles(preset, settings.get().acp.profileId),
-        }),
-        probeNetwork: async (proxyUrl) => ({
-          ok: false,
-          latencyMs: 1,
-          detail: proxyUrl ? `tested:${proxyUrl}` : 'tested:direct',
-        }),
-        testObservability: async () => ({
-          ok: true,
-          engine: 'langfuse',
-          latencyMs: 2,
-          detail: 'mock langfuse ok',
-        }),
-        listMaskedSecrets: () => secrets.listMasked(['GEMINI_API_KEY']),
-        setSecret: async (k, v) => secrets.set(k, v),
-        removeSecret: async (k) => secrets.remove(k),
-        testEngineConnection: async () => router.testConnection(),
-        listExternalMcps: () => [],
-        saveExternalMcps: () => {},
-        runDoctor: () => doctor.run(),
-        exportBackup: () => backup.exportWorkspaceArchive(),
-        getStatus: () => ({ engine: router.name, activeSessionId: null, busy: false, activeLocks: [] }),
+    const router = new RouterEngine('chat', settings, new EngineRegistry({ acp: stubEngine, 'model-provider': stubEngine }));
+    const doctor = new DoctorService(settings, router, router, { name: 'stub-sbx', async exec() { return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }; } }, store.maintenance, locks);
+    const authSvc = new AuthService({
+      settings,
+      secrets,
+      oauth: oauthMgr,
+      inspector: {
+        inspectAuthStatus: (cfg, home) => inspectAuthStatus(cfg, secrets, ws, home),
+        probeUpstreamNetwork: async (proxyUrl) => ({ ok: false, latencyMs: 1, detail: proxyUrl ? `tested:${proxyUrl}` : 'tested:direct' }),
       },
-      bus,
-      0
-    );
+      onSessionReset: async () => {},
+      onWarmUp: () => {},
+      testChatConnection: () => router.testConnection(),
+    });
+
+    const routes = [
+      createKnowledgeRoutes({ memory: mem, skills: { listSkills: () => [], readSkill: () => null }, artifacts: store.artifacts }),
+      createOpsRoutes({
+        proactive: { listState: () => ({ items: [], topics: store.proactive.listTopics() }), ingestSignal: async () => ({ accepted: false, delivered: false }), recordFeedback: () => {} },
+        evolution: { listRuns: () => [], applyL1Skill: () => ({}), approveAndMergeL3: () => ({}), rejectL3Run: () => ({}) },
+        billing: store.usage,
+        getStatus: () => ({ engine: router.name, activeSessionId: null, busy: false, activeLocks: [] }),
+        maintenance: store.maintenance,
+        archive: store.archive,
+        doctor,
+        backup,
+        observability: { testConnection: async () => ({ ok: true, engine: 'langfuse', latencyMs: 2, detail: 'mock langfuse ok' }) },
+      }),
+      createAuthSettingsRoutes({
+        settings,
+        updateSettings: async (p) => settings.update(p),
+        auth: authSvc,
+        testEngineConnection: async () => router.testConnection(),
+        externalMcps: { getServersForLane: () => [], listConfigs: () => [], saveConfigs: () => {} },
+      }),
+    ];
+
+    const web = new WebChannel(path.resolve('web'), routes, bus, { port: 0 });
     await web.start();
     const base = `http://127.0.0.1:${web.getPort()}`;
+    const auth = { Authorization: `Bearer ${web.getAuthToken()}` };
 
     const setRes = await fetch(`${base}/api/settings`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ chatEngine: 'model-provider' }),
     });
     assert.equal(setRes.status, 200);
@@ -330,7 +264,7 @@ test('WebChannel exposes mature settings, doctor, memory history, and backup end
 
     const authRes = await fetch(`${base}/api/auth/authorize`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chatEngine: 'model-provider',
         network: { proxyUrl: 'http://127.0.0.1:7897' },
@@ -345,34 +279,34 @@ test('WebChannel exposes mature settings, doctor, memory history, and backup end
 
     const secPut = await fetch(`${base}/api/secrets`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ key: 'GEMINI_API_KEY', value: 'AIzaTestSecret123456' }),
     });
     const secJson = await secPut.json();
     assert.equal(secJson.secrets[0].configured, true);
     assert.doesNotMatch(JSON.stringify(secJson), /AIzaTestSecret123456/);
 
-    const docRes = await (await fetch(`${base}/api/doctor`)).json();
+    const docRes = await (await fetch(`${base}/api/doctor`, { headers: auth })).json();
     assert.equal(docRes.overallOk, true);
 
-    const histRes = await (await fetch(`${base}/api/memory/history`)).json();
+    const histRes = await (await fetch(`${base}/api/memory/history`, { headers: auth })).json();
     assert.ok(histRes.history.length >= 1);
 
-    const bakRes = await fetch(`${base}/api/backup/export`);
+    const bakRes = await fetch(`${base}/api/backup/export`, { headers: auth });
     assert.equal(bakRes.status, 200);
     assert.match(bakRes.headers.get('content-disposition'), /kith-workspace-backup-/);
 
-    const profList = await (await fetch(`${base}/api/auth/profiles?preset=gemini`)).json();
+    const profList = await (await fetch(`${base}/api/auth/profiles?preset=gemini`, { headers: auth })).json();
     assert.ok(Array.isArray(profList.profiles) && profList.profiles[0].id === 'default');
 
     const netProbe = await (await fetch(`${base}/api/network/probe`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ proxyUrl: 'http://127.0.0.1:7897' }),
     })).json();
     assert.equal(netProbe.detail, 'tested:http://127.0.0.1:7897');
 
-    const lfProbe = await (await fetch(`${base}/api/observability/test`, { method: 'POST' })).json();
+    const lfProbe = await (await fetch(`${base}/api/observability/test`, { method: 'POST', headers: auth })).json();
     assert.equal(lfProbe.ok, true);
     assert.equal(lfProbe.engine, 'langfuse');
 
@@ -529,6 +463,7 @@ test('LangfuseObserver verifies health/auth and exports full trace/span/generati
         },
       });
       const observer = new LangfuseObserver(settings, secrets);
+      const uiAuth = new LangfuseUiAuth(settings, secrets);
       const missingRes = await observer.testConnection();
       assert.equal(missingRes.ok, false);
       assert.match(missingRes.detail, /v4\.56\.0/);
@@ -540,19 +475,19 @@ test('LangfuseObserver verifies health/auth and exports full trace/span/generati
       assert.match(okRes.detail, /默认项目/);
       assert.match(observer.getTraceUrl('trace_123'), /\/trace\/trace_123$/);
 
-      const noCreds = await observer.createAutoLoginRedirect('127.0.0.1:3190', '/trace/trace_123');
+      const noCreds = await uiAuth.createAutoLoginRedirect('127.0.0.1:3190', '/trace/trace_123');
       assert.equal(noCreds.location, `http://127.0.0.1:${port}/trace/trace_123`);
       assert.deepEqual(noCreds.setCookies, []);
 
       secrets.set('LANGFUSE_UI_EMAIL', 'admin@local.invalid');
       secrets.set('LANGFUSE_UI_PASSWORD', 'pass-123');
-      const autoLogin = await observer.createAutoLoginRedirect('localhost:3190', '/trace/trace_123');
+      const autoLogin = await uiAuth.createAutoLoginRedirect('localhost:3190', '/trace/trace_123');
       assert.equal(autoLogin.location, `http://localhost:${port}/trace/trace_123`);
       assert.equal(autoLogin.setCookies.length, 1);
       assert.match(autoLogin.setCookies[0], /^next-auth\.session-token=tok_abc/);
       assert.doesNotMatch(autoLogin.setCookies[0], /Domain=/i);
 
-      const safeSanitized = await observer.createAutoLoginRedirect('127.0.0.1:3190', '//evil.example');
+      const safeSanitized = await uiAuth.createAutoLoginRedirect('127.0.0.1:3190', '//evil.example');
       assert.equal(safeSanitized.location, `http://127.0.0.1:${port}/`);
 
       const exp = await observer.recordTurnTrace({
@@ -617,14 +552,13 @@ test('createInternalToolSpecs exposes and runs self-autonomy tools (project memo
 test('TaskLaneManager forwards enabled task-lane external MCPs to any task kind unless payload.mcpTags filters them', async () => {
   await withTempWs(async (ws) => {
     const bus = new EventBus();
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
-    const rt = new SqliteRuntimeStore(store.getRawDb());
-    const mem = new MemoryService(ws, store, bus);
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const mem = new MemoryService(ws, store.memory, bus);
     mem.init();
-    const billing = new BillingService(store);
+    const billing = new BillingService(store.usage);
     const secrets = new SecretsStore(ws);
-    const locks = new ResourceLockManager(rt);
-    const tasks = new TaskStoreService(store, bus);
+    const locks = new ResourceLockManager(store.locks);
+    const tasks = new TaskStoreService(store.tasks, bus);
     const mcps = new ExternalMcpManager(ws, secrets);
     mcps.saveConfigs([
       { name: 'browser-use', transport: 'stdio', command: 'browser-use', args: ['--mcp'], allowedLanes: ['chat', 'task'], tags: ['browser', 'web'], riskLevel: 'medium', enabled: true },
@@ -645,14 +579,22 @@ test('TaskLaneManager forwards enabled task-lane external MCPs to any task kind 
       async dispose() {},
     };
 
-    const manager = new TaskLaneManager(
-      ws, store, rt, locks, mockEngine,
-      { name: 'stub', async exec() { return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }; } },
-      { async start() {}, async stop() {}, getMcpServerConfig() { return { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:0', headers: [] }; } },
-      mcps,
-      { listSkills: () => [], readSkill: () => null },
-      mem, billing, store, { async notify() {} }, bus
-    );
+    const manager = new TaskLaneManager({
+      workspaceDir: ws,
+      taskRepo: store.tasks,
+      approvalRepo: store.approvals,
+      locks,
+      engine: mockEngine,
+      sandbox: { name: 'stub', async exec() { return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }; } },
+      capabilityServer: { async start() {}, async stop() {}, getMcpServerConfig() { return { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:0', headers: [] }; } },
+      externalMcps: mcps,
+      skills: { listSkills: () => [], readSkill: () => null },
+      memory: mem,
+      billing,
+      maintenance: store.maintenance,
+      notifier: { async notify() {} },
+      eventBus: bus,
+    });
 
     const doneEvents = [];
     bus.on('task.completed', (ev) => doneEvents.push(ev));
@@ -757,59 +699,30 @@ test('LoginPromptManager, kith_request_login, and WebChannel login endpoints han
     assert.equal(toolRes.status, 'pending');
 
     // WebChannel endpoints
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
-    const rt = new SqliteRuntimeStore(store.getRawDb());
-    const mem = new MemoryService(ws, store, bus, false);
-    mem.init();
-    const settings = new SettingsStore(ws);
-    const oauthMgr = new OAuthManager(ws, settings);
-    const locks = new ResourceLockManager(rt);
-    const stubEngine = { name: 'stub', async createSession() { throw new Error('unused'); }, async dispose() {} };
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const web = new WebChannel(
       path.resolve('web'),
-      {
-        getHistory: () => [], sendMessage: async () => ({ messageId: 'm1' }),
-        stopActive: async () => ({ stopped: false }), emergencyStopAll: async () => ({ stoppedChat: false, cancelledTasks: 0 }),
-        listTasks: () => [], dispatchTask: async () => { throw new Error('unused'); }, cancelTask: async () => ({ cancelled: false, task: null }),
-        readArtifact: () => null, listApprovals: () => [], resolveApproval: async () => null,
-        getCoreMemory: () => '', saveCoreMemory: () => {}, getInboxMemory: () => '',
-        listProjects: () => [], readProject: () => '', writeProject: () => {},
-        searchMemory: async () => ({ memories: [], lessons: [] }), listLessons: () => [], deleteLesson: () => false,
-        forgetTopic: async () => ({ removedCount: 0 }), listMemoryHistory: () => [], getMemoryDiff: () => '', revertMemoryCommit: () => false,
-        listSkills: () => [], readSkill: () => null, listProactive: () => ({ items: [], topics: [] }),
-        ingestSignal: async () => ({ accepted: false, delivered: false }), ackProactive: () => {},
-        listEvolutionRuns: () => [], createL1Skill: async () => { throw new Error('unused'); },
-        approveL3Run: async () => { throw new Error('unused'); }, rejectL3Run: async () => { throw new Error('unused'); },
-        getUsageSummary: () => store.summary(), runMaintenance: () => store.runMaintenance(), runArchive: () => ({ archivedMessages: 0, archivedTasks: 0, archivePaths: [] }),
-        getSettings: () => settings.get(), updateSettings: async (p) => settings.update(p),
-        detectClis: () => [], getAuthStatus: () => inspectAuthStatus(settings.get(), secrets, ws),
-        authorizeAndTest: async () => { throw new Error('unused'); },
-        listAuthProfiles: () => [], startOAuthFlow: async () => { throw new Error('unused'); }, getOAuthFlow: () => null,
-        submitOAuthCode: async () => { throw new Error('unused'); }, cancelOAuthFlow: () => ({ cancelled: false }),
-        selectAuthProfile: async () => { throw new Error('unused'); }, deleteAuthProfile: () => ({ deleted: false, profiles: [] }),
-        probeNetwork: async () => ({ ok: true, latencyMs: 1, detail: 'ok' }), testObservability: async () => ({ ok: true, engine: 'langfuse', latencyMs: 1, detail: 'ok' }),
-        listLoginRequests: () => manager.listPending(),
-        createLoginRequest: (inp) => manager.request(inp),
-        relaunchLoginBrowser: (id) => manager.relaunchBrowser(id),
-        completeLoginRequest: (id, inp) => manager.complete(id, inp),
-        cancelLoginRequest: (id) => manager.cancel(id),
-        listMaskedSecrets: () => [], setSecret: async () => {}, removeSecret: async () => {},
-        testEngineConnection: async () => ({ ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }),
-        listExternalMcps: () => [], saveExternalMcps: () => {}, runDoctor: async () => ({ checkedAt: '', overallOk: true, checks: [] }),
-        exportBackup: async () => ({ filename: 'a.tar.gz', buffer: Buffer.alloc(0) }),
-        getStatus: () => ({ engine: 'stub', activeSessionId: null, busy: false, activeLocks: locks.listActive() }),
-      },
+      [
+        createChatTaskRoutes({
+          chat: { getHistory: () => [], sendMessage: async () => ({ messageId: 'm1' }), stopActive: async () => ({ stopped: false }) },
+          tasks: { listTasks: () => [], dispatchTask: async () => { throw new Error('unused'); }, cancelTask: async () => ({ cancelled: false, task: null }) },
+          approvals: { listPending: () => [], resolve: async () => null },
+          emergencyStopAll: async () => ({ stoppedChat: false, cancelledTasks: 0 }),
+          loginPrompts: manager,
+        }),
+      ],
       bus,
-      0
+      { port: 0 }
     );
     await web.start();
     const base = `http://127.0.0.1:${web.getPort()}`;
-    const listRes = await (await fetch(`${base}/api/login-requests`)).json();
+    const auth = { Authorization: `Bearer ${web.getAuthToken()}` };
+    const listRes = await (await fetch(`${base}/api/login-requests`, { headers: auth })).json();
     assert.equal(listRes.requests.length, 1);
 
     const createRes = await fetch(`${base}/api/login-requests`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ site: 'X', url: 'https://x.com/i/flow/login', reason: 'Post', autoLaunch: false }),
     });
     assert.equal(createRes.status, 200);
@@ -818,7 +731,6 @@ test('LoginPromptManager, kith_request_login, and WebChannel login endpoints han
 
     await web.stop();
     manager.dispose();
-    oauthMgr.dispose();
     store.close();
   });
 });

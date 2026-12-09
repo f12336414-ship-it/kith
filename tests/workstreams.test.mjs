@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { SkillLoader } from '../dist/adapters/capabilities/skill-loader.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
-import { SqliteProactiveStore } from '../dist/adapters/storage/sqlite-proactive-store.js';
-import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
+import { createKnowledgeRoutes } from '../dist/adapters/channels/web-routes-knowledge.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
@@ -24,14 +25,21 @@ function withTempWs(fn) {
 
 function createHarness(ws) {
   const bus = new EventBus();
-  const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
-  const mem = new MemoryService(ws, store, bus, false);
+  const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+  const mem = new MemoryService(ws, store.memory, bus, false);
   mem.init();
-  const tasks = new TaskStoreService(store, bus);
-  const pStore = new SqliteProactiveStore(store.getRawDb());
-  const proactive = new ProactiveEngine(pStore, mem, { notify: async () => {} }, bus);
-  const skills = new SkillLoader(ws);
-  const workstreams = new WorkstreamService(mem, store, tasks, proactive, skills, bus);
+  const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+  const proactive = new ProactiveEngine(store.proactive, mem, { notify: async () => {} }, bus);
+  const skills = new SkillLoader(ws, parseFrontmatter);
+  const workstreams = new WorkstreamService({
+    memory: mem,
+    artifacts: store.artifacts,
+    tasks,
+    proactive,
+    skills,
+    workstreamRepo: store.workstreams,
+    eventBus: bus,
+  });
   return { bus, store, mem, tasks, proactive, skills, workstreams };
 }
 
@@ -117,16 +125,17 @@ test('WorkstreamService createWorkstream, updateWorkstream, binary read guards, 
     fs.mkdirSync(path.join(ws, 'artifacts', 'demo'), { recursive: true });
     fs.writeFileSync(path.join(ws, 'artifacts', 'demo', 'ok.png'), Buffer.from([137, 80, 78, 71]));
     fs.writeFileSync(path.join(ws, 'artifacts', 'demo', 'note.md'), 'hi');
-    assert.equal(store.readArtifactBinary('artifacts/demo/ok.png')?.contentType, 'image/png');
-    assert.equal(store.readArtifactBinary('artifacts/demo/note.md'), null);
-    assert.equal(store.readArtifactBinary('../secrets.env'), null);
+    assert.equal(store.artifacts.readArtifactBinary('artifacts/demo/ok.png')?.contentType, 'image/png');
+    assert.equal(store.artifacts.readArtifactBinary('artifacts/demo/note.md'), null);
+    assert.equal(store.artifacts.readArtifactBinary('../secrets.env'), null);
     assert.match(workstreams.formatActiveSummary(), /none/);
     workstreams.updateWorkstream(created.slug, { status: 'active' });
     assert.match(workstreams.formatActiveSummary(), new RegExp(created.slug));
 
     const tWait = tasks.dispatchTask({ kind: 'content-ops', title: 'Interrupted approval task', project: created.slug, payload: {} }).task;
     assert.equal(JSON.parse(tWait.payloadJson).project, created.slug);
-    store.updateStatus(tWait.id, 'waiting_approval');
+    assert.deepEqual(store.workstreams.listTaskIds(created.slug), [tWait.id]);
+    store.tasks.updateStatus(tWait.id, 'waiting_approval');
     const rec = tasks.reconcileOnStartup();
     assert.equal(rec.needsCheckIds.includes(tWait.id), true);
     assert.equal(tasks.inspectTask(tWait.id)?.status, 'needs_human_check');
@@ -136,49 +145,50 @@ test('WorkstreamService createWorkstream, updateWorkstream, binary read guards, 
 
 test('WebChannel exposes workstreams CRUD, skill lookup, and binary artifact endpoints', async () => {
   await withTempWs(async (ws) => {
-    const { bus, store, skills, workstreams } = createHarness(ws);
+    const { bus, store, mem, skills, workstreams } = createHarness(ws);
     fs.mkdirSync(path.join(ws, 'artifacts', 'web'), { recursive: true });
     fs.writeFileSync(path.join(ws, 'artifacts', 'web', 'preview.png'), Buffer.from([137, 80, 78, 71]));
     fs.mkdirSync(path.join(ws, 'skills', 'demo-skill'), { recursive: true });
     fs.writeFileSync(path.join(ws, 'skills', 'demo-skill', 'SKILL.md'), '---\nname: Demo Skill\ndescription: d\nscope: general\n---\nBody', 'utf8');
 
-    const handlers = new Proxy(
-      {
-        listWorkstreams: () => workstreams.listWorkstreams(),
-        createWorkstream: (i) => workstreams.createWorkstream(i),
-        updateWorkstream: (s, p) => workstreams.updateWorkstream(s, p),
-        readArtifact: (r) => store.readArtifact(r),
-        readArtifactBinary: (r) => store.readArtifactBinary(r),
-        readSkill: (id) => skills.readSkill(id),
-        listSkills: () => skills.listSkills(),
-      },
-      { get: (t, k) => (k in t ? t[k] : () => []) }
-    );
+    const routes = [
+      createKnowledgeRoutes({
+        memory: mem,
+        skills,
+        artifacts: store.artifacts,
+        workstreams: {
+          listWorkstreams: () => workstreams.listWorkstreams(),
+          createWorkstream: (i) => workstreams.createWorkstream(i),
+          updateWorkstream: (s, p) => workstreams.updateWorkstream(s, p),
+        },
+      }),
+    ];
 
-    const web = new WebChannel(path.resolve('web'), handlers, bus, 0);
+    const web = new WebChannel(path.resolve('web'), routes, bus, { port: 0 });
     await web.start();
     try {
       const base = `http://127.0.0.1:${web.getPort()}`;
+      const auth = { Authorization: `Bearer ${web.getAuthToken()}` };
       const createRes = await fetch(`${base}/api/workstreams`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
         body: JSON.stringify({ title: 'Web 测试工作流', platforms: ['CSDN'], artifactDir: 'web' }),
       });
       assert.equal(createRes.status, 200);
       const { workstream } = await createRes.json();
       assert.equal(workstream.artifacts.length, 1);
 
-      const listRes = await fetch(`${base}/api/workstreams`);
+      const listRes = await fetch(`${base}/api/workstreams`, { headers: auth });
       assert.equal((await listRes.json()).workstreams.length, 1);
 
       const patchRes = await fetch(`${base}/api/workstreams/${encodeURIComponent(workstream.slug)}`, {
-        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'archived' }),
+        method: 'PATCH', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'archived' }),
       });
       assert.equal((await patchRes.json()).workstream.status, 'archived');
 
-      const skillRes = await fetch(`${base}/api/skills?id=demo-skill`);
+      const skillRes = await fetch(`${base}/api/skills?id=demo-skill`, { headers: auth });
       assert.equal((await skillRes.json()).skill.name, 'Demo Skill');
 
-      const imgRes = await fetch(`${base}/api/artifacts?path=artifacts/web/preview.png&raw=1`);
+      const imgRes = await fetch(`${base}/api/artifacts?path=artifacts/web/preview.png&raw=1`, { headers: auth });
       assert.equal(imgRes.status, 200);
       assert.equal(imgRes.headers.get('content-type'), 'image/png');
       assert.equal(imgRes.headers.get('x-content-type-options'), 'nosniff');

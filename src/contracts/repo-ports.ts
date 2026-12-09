@@ -48,6 +48,7 @@ export interface MessageRepo {
 export interface TaskRepo {
   create(task: TaskRecord): void;
   getById(id: string): TaskRecord | null;
+  listByIds(ids: string[]): TaskRecord[];
   findByActiveIdempotencyKey(key: string): TaskRecord | null;
   list(limit?: number): TaskRecord[];
   listActive(): TaskRecord[];
@@ -115,4 +116,33 @@ export interface MaintenancePort {
 
 export interface ArchivePort {
   archiveOlderThan(retentionDays: number, now?: Date): ArchiveResult;
+}
+
+export interface WorkstreamMetaRow {
+  slug: string;
+  title: string;
+  status: string;
+  autonomy: string;
+  waitFor?: string;
+  waitReason?: string;
+  monitor?: string;
+  monitorIntervalSec: number;
+  monitorNetwork: boolean;
+  maxTurnsPerBurst: number;
+  platforms: string[];
+  cadence: string;
+  artifactDir?: string;
+  skillIds: string[];
+  keywords: string[];
+  updatedAt: string;
+}
+
+export interface WorkstreamRepo {
+  upsert(row: WorkstreamMetaRow): void;
+  getBySlug(slug: string): WorkstreamMetaRow | null;
+  list(): WorkstreamMetaRow[];
+  linkTask(slug: string, taskId: string): void;
+  listTaskIds(slug: string, limit?: number): string[];
+  listTaskIdsBySlug(): Map<string, string[]>;
+  delete(slug: string): boolean;
 }

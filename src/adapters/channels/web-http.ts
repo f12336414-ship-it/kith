@@ -1,0 +1,158 @@
+import { timingSafeEqual } from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
+export class HttpError extends Error {
+  constructor(
+    readonly statusCode: number,
+    message: string
+  ) {
+    super(message);
+    this.name = 'HttpError';
+  }
+}
+
+export interface WebRouteContext {
+  method: string;
+  url: URL;
+  req: IncomingMessage;
+  res: ServerResponse;
+  authenticated: boolean;
+  readRaw: () => Promise<string>;
+  readJson: () => Promise<Record<string, unknown>>;
+  sendJson: (statusCode: number, data: unknown) => void;
+}
+
+export interface WebRouteModule {
+  name: string;
+  handle: (ctx: WebRouteContext) => Promise<boolean> | boolean;
+}
+
+export const SESSION_COOKIE_NAME = 'kith_session';
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(data));
+}
+
+export async function readRawBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > 1024 * 1024) throw new HttpError(413, 'Request body exceeds 1MB.');
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req)).trim();
+  if (!raw) return {};
+  const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    throw new HttpError(415, 'Content-Type must be application/json.');
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new HttpError(400, 'JSON request body must be an object.');
+    }
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    throw new HttpError(400, 'Invalid JSON body.');
+  }
+}
+
+export function safeTokenEquals(actual: string | undefined, expected: string): boolean {
+  if (!actual || !expected) return false;
+  const a = Buffer.from(actual, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export function parseCookies(header?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+export function isAllowedLoopbackHost(hostHeader: string | undefined, boundPort: number): boolean {
+  if (!hostHeader) return false;
+  const raw = hostHeader.trim().toLowerCase();
+  if (!raw || /[\s/\\@]/.test(raw)) return false;
+  try {
+    const parsed = new URL(`http://${raw}`);
+    if (!LOOPBACK_HOSTS.has(parsed.hostname)) return false;
+    if (parsed.port && boundPort > 0 && Number(parsed.port) !== boundPort) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isAllowedOrigin(req: IncomingMessage, boundPort: number): boolean {
+  const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    return false;
+  }
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:') return false;
+    if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+    const effectivePort = parsed.port ? Number(parsed.port) : 80;
+    if (boundPort > 0 && effectivePort !== boundPort) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function hasValidSessionToken(req: IncomingMessage, expectedToken: string): boolean {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+    if (safeTokenEquals(auth.slice(7).trim(), expectedToken)) return true;
+  }
+  const headerToken = req.headers['x-kith-token'];
+  if (typeof headerToken === 'string' && safeTokenEquals(headerToken.trim(), expectedToken)) {
+    return true;
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  return safeTokenEquals(cookies[SESSION_COOKIE_NAME], expectedToken);
+}
+
+export function decodePathParam(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    throw new HttpError(400, 'Invalid URL encoding.');
+  }
+}
+
+export function isMutatingMethod(method: string): boolean {
+  return MUTATING_METHODS.has(method.toUpperCase());
+}
+
+export function makeSessionCookie(token: string): string {
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`;
+}

@@ -1,0 +1,188 @@
+import type { EventBusPort } from '../contracts/events.js';
+import type {
+  AgentEnginePort,
+  AgentSessionHandle,
+  BillingRecorderPort,
+  CapabilityServerPort,
+  ExternalMcpPort,
+  MaintenancePort,
+  SandboxPort,
+  SkillLoaderPort,
+  TaskRepo,
+} from '../contracts/ports.js';
+import type { TaskRecord } from '../contracts/types.js';
+import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
+import { classifyTaskEffort } from '../kernel/effort-router.js';
+import { resolveSafeSandboxWorkDir, resolveSafeWorkerCwd } from './permission-policy.js';
+import type { TaskApprovalGate } from './task-approval-gate.js';
+
+export interface TaskExecutionHooks {
+  enrichPrompt?: (task: TaskRecord, payload: Record<string, unknown>) => string[];
+  formatSummary?: (task: TaskRecord, payload: Record<string, unknown>, rawOutput: string) => string;
+}
+
+export interface TaskOutcome {
+  ok: boolean;
+  summary: string;
+  artifactPath?: string;
+  rawOutput?: string;
+}
+
+export interface TaskExecutorDeps {
+  workspaceDir: string;
+  taskRepo: TaskRepo;
+  engine: AgentEnginePort;
+  sandbox: SandboxPort;
+  capabilityServer: CapabilityServerPort;
+  externalMcps: ExternalMcpPort;
+  skills: SkillLoaderPort;
+  billing: BillingRecorderPort;
+  maintenance: MaintenancePort;
+  eventBus: EventBusPort;
+  gate: TaskApprovalGate;
+  taskToolNames?: string[];
+  extraAllowedCwdRoots?: string[];
+  hooks?: TaskExecutionHooks;
+  onSessionReady: (taskId: string, session: AgentSessionHandle) => void;
+  onWriteRootsReady?: (taskId: string, roots: string[]) => void;
+  onLocksReleased: () => void;
+}
+
+export async function executeSandboxTask(
+  deps: TaskExecutorDeps,
+  task: TaskRecord,
+  payload: Record<string, unknown>,
+  command: string,
+  resourceKeys: string[],
+  traceEvents: Array<Record<string, unknown>>
+): Promise<TaskOutcome> {
+  const requestedCwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : undefined;
+  const workDir = resolveSafeSandboxWorkDir(deps.workspaceDir, requestedCwd, `sandbox/tasks/${task.id}`);
+  const timeoutMs = typeof payload.timeoutMs === 'number' ? payload.timeoutMs : 30_000;
+  const allowNetwork = Boolean(payload.allowNetwork);
+
+  const decision = await deps.gate.requestPermission(
+    task,
+    resourceKeys,
+    {
+      sessionId: task.id,
+      toolName: 'sandbox_exec',
+      title: `Sandbox command: ${command.slice(0, 80)}`,
+      kind: 'execute',
+      rawInput: { workDir, command, timeoutMs, allowNetwork },
+      options: [
+        { optionId: 'allow', kind: 'allow_once', name: 'Approve sandbox command' },
+        { optionId: 'deny', kind: 'reject_once', name: 'Deny sandbox command' },
+      ],
+    },
+    traceEvents,
+    deps.onLocksReleased
+  );
+  if (decision.outcome !== 'selected' || decision.optionId !== 'allow') {
+    return { ok: false, summary: 'Sandbox execution denied or cancelled.' };
+  }
+
+  deps.taskRepo.updateCheckpoint(task.id, JSON.stringify({ stage: 'sandbox_exec', workDir, command }));
+  deps.eventBus.emit('task.progress', { taskId: task.id, stage: 'sandbox_exec', detail: `Running in ${deps.sandbox.name}` });
+  const startedAt = Date.now();
+  const res = await deps.sandbox.exec({ workDir, command, timeoutMs, allowNetwork });
+  const safeCombined = redactSecrets(
+    `exitCode=${res.exitCode} timedOut=${res.timedOut}\n--- STDOUT ---\n${res.stdout}\n--- STDERR ---\n${res.stderr}`
+  );
+  const artifactPath = shouldOffloadArtifact(safeCombined)
+    ? deps.maintenance.offloadArtifact(task.id, 'sandbox-output.log', safeCombined)
+    : undefined;
+  deps.billing.record({
+    lane: 'task',
+    taskId: task.id,
+    engine: `sandbox:${deps.sandbox.name}`,
+    billingMode: 'acp_subscription',
+    turns: 1,
+    toolCalls: 1,
+    durationMs: Date.now() - startedAt,
+  });
+  traceEvents.push({ step: 'sandbox', exitCode: res.exitCode, timedOut: res.timedOut, artifactPath });
+  return { ok: res.exitCode === 0 && !res.timedOut, summary: safeCombined.slice(0, 500), artifactPath };
+}
+
+export async function executeWorkerTask(
+  deps: TaskExecutorDeps,
+  task: TaskRecord,
+  payload: Record<string, unknown>,
+  resourceKeys: string[],
+  traceEvents: Array<Record<string, unknown>>
+): Promise<TaskOutcome> {
+  const requestedCwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : undefined;
+  const cwd = resolveSafeWorkerCwd(deps.workspaceDir, requestedCwd, deps.extraAllowedCwdRoots);
+  const allowedWriteRoots = cwd === deps.workspaceDir ? [deps.workspaceDir] : [deps.workspaceDir, cwd];
+  deps.onWriteRootsReady?.(task.id, allowedWriteRoots);
+
+  const skillIds = Array.isArray(payload.skillIds) ? payload.skillIds.filter((s): s is string => typeof s === 'string') : [];
+  const mcpTags = Array.isArray(payload.mcpTags) ? payload.mcpTags.filter((s): s is string => typeof s === 'string') : undefined;
+  const loadedSkills = skillIds.map((id) => deps.skills.readSkill(id)).filter((s) => s !== null);
+  const mcpServers = [
+    deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }),
+    ...deps.externalMcps.getServersForLane('task', mcpTags),
+  ];
+
+  let session: AgentSessionHandle;
+  try {
+    session = await deps.engine.createSession({
+      lane: 'task',
+      taskId: task.id,
+      cwd,
+      mcpServers,
+      onPermission: (req) =>
+        deps.gate.requestPermission(task, resourceKeys, req, traceEvents, deps.onLocksReleased, allowedWriteRoots),
+    });
+  } catch (err) {
+    deps.capabilityServer.releaseTaskToken?.(task.id);
+    throw err;
+  }
+  deps.onSessionReady(task.id, session);
+
+  try {
+    const effort = classifyTaskEffort(task.kind, task.title, task.queueProfile, task.payloadJson.length);
+    const effortModel = await session.setEffort?.(effort.tier);
+    traceEvents.push({ step: 'effort', tier: effort.tier, model: effortModel, reason: effort.reason });
+
+    const toolList = deps.taskToolNames?.length ? deps.taskToolNames.join(', ') : 'kith-core tools';
+    const promptParts = [
+      `Execute Task [${task.id}] (${task.kind}): ${task.title}`,
+      `Payload: ${JSON.stringify(payload)}`,
+      `You have Task Lane access to kith-core tools (${toolList}) and enabled external MCPs.`,
+      'When a website requires login, QR scan, SMS verification, or CAPTCHA, call `kith_request_login` with `waitForCompletion: true` so Kith opens the login modal and dedicated browser directly—never tell the user to run Chrome CLI commands manually, and never fabricate results or bypass login/CAPTCHA.',
+      ...(deps.hooks?.enrichPrompt?.(task, payload) ?? []),
+    ];
+    if (loadedSkills.length > 0) {
+      promptParts.push(`Loaded Skills:\n${loadedSkills.map((s) => `### ${s.name}\n${s.content}`).join('\n\n')}`);
+    }
+    const res = await session.prompt(promptParts.join('\n\n'), {
+      onToolUpdate: (_tid, title, status) => {
+        deps.eventBus.emit('task.progress', { taskId: task.id, stage: 'tool', detail: `${title} (${status})` });
+      },
+    });
+    deps.billing.record({
+      lane: 'task',
+      taskId: task.id,
+      engine: deps.engine.name,
+      model: res.model,
+      billingMode: res.inputTokens !== undefined ? 'api_token' : 'acp_subscription',
+      inputTokens: res.inputTokens,
+      outputTokens: res.outputTokens,
+      turns: 1,
+      toolCalls: res.toolCalls,
+      durationMs: res.durationMs,
+    });
+    const safeText = redactSecrets(res.text);
+    const cleanSummary = deps.hooks?.formatSummary ? deps.hooks.formatSummary(task, payload, safeText) : safeText;
+    const artifactPath = shouldOffloadArtifact(safeText)
+      ? deps.maintenance.offloadArtifact(task.id, 'result.md', safeText)
+      : undefined;
+    traceEvents.push({ step: 'acp_done', stopReason: res.stopReason, toolCalls: res.toolCalls, artifactPath });
+    return { ok: true, summary: cleanSummary || `Completed (${res.stopReason})`, artifactPath, rawOutput: safeText };
+  } finally {
+    deps.capabilityServer.releaseTaskToken?.(task.id);
+    await session.close().catch(() => undefined);
+  }
+}

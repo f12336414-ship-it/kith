@@ -1,0 +1,216 @@
+import type { ArtifactStorePort, SkillLoaderPort } from '../../contracts/ports.js';
+import type {
+  CreateWorkstreamInput,
+  UpdateWorkstreamInput,
+  WorkstreamAutonomy,
+  WorkstreamRecord,
+} from '../../contracts/runtime-types.js';
+import type { MemoryHistoryEntry } from '../../contracts/settings-types.js';
+import type { LessonRecord, MemorySearchHit, TaskRecord } from '../../contracts/types.js';
+import { decodePathParam, type WebRouteModule } from './web-http.js';
+
+export interface MemoryRouteService {
+  readCore(): string;
+  writeCore(content: string, reason?: string): void;
+  readInbox(): string;
+  listProjects(): string[];
+  readProject(name: string): string;
+  writeProject(name: string, content: string): void;
+  search(query: string, limit?: number): { memories: MemorySearchHit[]; lessons: LessonRecord[] } | Promise<{ memories: MemorySearchHit[]; lessons: LessonRecord[] }>;
+  listLessons(scope?: string): LessonRecord[];
+  deleteLesson(id: string): boolean;
+  forget(topic: string): { removedCount: number } | Promise<{ removedCount: number }>;
+  listHistory(limit?: number): MemoryHistoryEntry[];
+  getDiff(hash: string): string;
+  revertCommit(hash: string): boolean;
+}
+
+export interface WorkstreamRouteService {
+  listWorkstreams(): WorkstreamRecord[];
+  createWorkstream(input: CreateWorkstreamInput): WorkstreamRecord;
+  updateWorkstream(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null;
+  triggerWorkstream?(slug: string, note?: string): { accepted: boolean; reason?: string; task?: TaskRecord };
+  ingestWorkstreamEvent?(
+    slug: string,
+    input: { eventId?: string; summary: string; payload?: unknown }
+  ): { accepted: boolean; deduplicated?: boolean; reason?: string; task?: TaskRecord };
+}
+
+export interface KnowledgeRoutesDeps {
+  memory: MemoryRouteService;
+  skills: SkillLoaderPort;
+  artifacts: Pick<ArtifactStorePort, 'readArtifact' | 'readArtifactBinary'>;
+  workstreams?: WorkstreamRouteService;
+}
+
+export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule {
+  return {
+    name: 'knowledge',
+    async handle({ method, url, res, readJson, sendJson }) {
+      const p = url.pathname;
+      if (method === 'GET' && p === '/api/memory') {
+        sendJson(200, {
+          core: deps.memory.readCore(),
+          inbox: deps.memory.readInbox(),
+          projects: deps.memory.listProjects(),
+          lessons: deps.memory.listLessons(),
+          skills: deps.skills.listSkills(),
+        });
+        return true;
+      }
+      if (method === 'PUT' && p === '/api/memory/core') {
+        const body = await readJson();
+        deps.memory.writeCore(String(body.content ?? ''), typeof body.reason === 'string' ? body.reason : 'web edit');
+        sendJson(200, { ok: true });
+        return true;
+      }
+      if (method === 'GET' && p === '/api/memory/search') {
+        sendJson(200, await deps.memory.search(url.searchParams.get('q') ?? '', 10));
+        return true;
+      }
+      if (method === 'POST' && p === '/api/memory/forget') {
+        const body = await readJson();
+        sendJson(200, await deps.memory.forget(String(body.topic ?? '')));
+        return true;
+      }
+      if (method === 'GET' && p === '/api/memory/inbox') {
+        sendJson(200, { content: deps.memory.readInbox() });
+        return true;
+      }
+      if (method === 'GET' && p === '/api/memory/projects') {
+        const name = url.searchParams.get('name');
+        sendJson(200, name ? { name, content: deps.memory.readProject(name) } : { projects: deps.memory.listProjects() });
+        return true;
+      }
+      if (method === 'PUT' && p === '/api/memory/projects') {
+        const body = await readJson();
+        deps.memory.writeProject(String(body.name ?? ''), String(body.content ?? ''));
+        sendJson(200, { ok: true });
+        return true;
+      }
+      if (method === 'DELETE' && /^\/api\/lessons\/[^/]+$/.test(p)) {
+        sendJson(200, { deleted: deps.memory.deleteLesson(decodePathParam(p.split('/')[3])) });
+        return true;
+      }
+      if (method === 'GET' && p === '/api/memory/history') {
+        sendJson(200, { history: deps.memory.listHistory(30) });
+        return true;
+      }
+      if (method === 'GET' && p === '/api/memory/diff') {
+        const hash = url.searchParams.get('hash') ?? '';
+        sendJson(200, { hash, diff: deps.memory.getDiff(hash) });
+        return true;
+      }
+      if (method === 'POST' && p === '/api/memory/revert') {
+        const body = await readJson();
+        sendJson(200, { ok: deps.memory.revertCommit(String(body.hash ?? '')) });
+        return true;
+      }
+      if (method === 'GET' && p === '/api/skills') {
+        const id = url.searchParams.get('id');
+        if (id) {
+          const skill = deps.skills.readSkill(id);
+          if (skill) sendJson(200, { skill });
+          else sendJson(404, { error: 'Skill not found' });
+          return true;
+        }
+        sendJson(200, { skills: deps.skills.listSkills() });
+        return true;
+      }
+      if (method === 'GET' && p === '/api/artifacts') {
+        const rel = url.searchParams.get('path') ?? '';
+        if (url.searchParams.get('raw') === '1') {
+          const bin = deps.artifacts.readArtifactBinary(rel);
+          if (!bin) {
+            sendJson(404, { error: 'Artifact not found' });
+            return true;
+          }
+          res.statusCode = 200;
+          res.setHeader('Content-Type', bin.contentType);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(bin.data);
+          return true;
+        }
+        const content = deps.artifacts.readArtifact(rel);
+        if (content === null) sendJson(404, { error: 'Artifact not found' });
+        else sendJson(200, { path: rel, content });
+        return true;
+      }
+      if (method === 'GET' && p === '/api/workstreams') {
+        sendJson(200, { workstreams: deps.workstreams?.listWorkstreams() ?? [] });
+        return true;
+      }
+      if (method === 'POST' && p === '/api/workstreams') {
+        if (!deps.workstreams) {
+          sendJson(501, { error: 'Workstream handler unavailable' });
+          return true;
+        }
+        const body = await readJson();
+        try {
+          const workstream = deps.workstreams.createWorkstream({
+            title: String(body.title ?? ''),
+            slug: typeof body.slug === 'string' ? body.slug : undefined,
+            platforms: Array.isArray(body.platforms) ? body.platforms.map(String) : undefined,
+            cadence: typeof body.cadence === 'string' ? body.cadence : undefined,
+            goal: typeof body.goal === 'string' ? body.goal : undefined,
+            nextStep: typeof body.nextStep === 'string' ? body.nextStep : undefined,
+            artifactDir: typeof body.artifactDir === 'string' ? body.artifactDir : undefined,
+            autonomy:
+              body.autonomy === 'full' || body.autonomy === 'draft' || body.autonomy === 'manual'
+                ? (body.autonomy as WorkstreamAutonomy)
+                : undefined,
+            monitor: typeof body.monitor === 'string' ? body.monitor : undefined,
+            monitorIntervalSec: typeof body.monitorIntervalSec === 'number' ? body.monitorIntervalSec : undefined,
+            monitorNetwork: typeof body.monitorNetwork === 'boolean' ? body.monitorNetwork : undefined,
+            maxTurnsPerBurst: typeof body.maxTurnsPerBurst === 'number' ? body.maxTurnsPerBurst : undefined,
+          });
+          sendJson(200, { workstream });
+        } catch (err) {
+          sendJson(400, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return true;
+      }
+      if (method === 'PATCH' && /^\/api\/workstreams\/[^/]+$/.test(p)) {
+        if (!deps.workstreams) {
+          sendJson(501, { error: 'Workstream handler unavailable' });
+          return true;
+        }
+        const slug = decodePathParam(p.split('/')[3]);
+        const workstream = deps.workstreams.updateWorkstream(slug, (await readJson()) as UpdateWorkstreamInput);
+        if (workstream) sendJson(200, { workstream });
+        else sendJson(404, { error: 'Workstream not found' });
+        return true;
+      }
+      if (method === 'POST' && /^\/api\/workstreams\/[^/]+\/trigger$/.test(p)) {
+        if (!deps.workstreams?.triggerWorkstream) {
+          sendJson(501, { error: 'Workstream runtime unavailable' });
+          return true;
+        }
+        const slug = decodePathParam(p.split('/')[3]);
+        const body = await readJson();
+        const result = deps.workstreams.triggerWorkstream(slug, typeof body.note === 'string' ? body.note : undefined);
+        if (result.reason === 'not_found') sendJson(404, { error: 'Workstream not found' });
+        else sendJson(200, result);
+        return true;
+      }
+      if (method === 'POST' && /^\/api\/workstreams\/[^/]+\/events$/.test(p)) {
+        if (!deps.workstreams?.ingestWorkstreamEvent) {
+          sendJson(501, { error: 'Workstream runtime unavailable' });
+          return true;
+        }
+        const slug = decodePathParam(p.split('/')[3]);
+        const body = await readJson();
+        const result = deps.workstreams.ingestWorkstreamEvent(slug, {
+          eventId: typeof body.eventId === 'string' ? body.eventId : undefined,
+          summary: typeof body.summary === 'string' ? body.summary : '收到外部事件',
+          payload: body.payload,
+        });
+        if (result.reason === 'not_found') sendJson(404, { error: 'Workstream not found' });
+        else sendJson(200, result);
+        return true;
+      }
+      return false;
+    },
+  };
+}

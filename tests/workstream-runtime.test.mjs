@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SkillLoader } from '../dist/adapters/capabilities/skill-loader.js';
-import { SqliteProactiveStore } from '../dist/adapters/storage/sqlite-proactive-store.js';
-import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
@@ -30,16 +30,23 @@ function withTempWs(fn) {
 
 function createRuntimeHarness(ws) {
   const bus = new EventBus();
-  const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
-  const mem = new MemoryService(ws, store, bus, false);
+  const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+  const mem = new MemoryService(ws, store.memory, bus, false);
   mem.init();
-  const tasks = new TaskStoreService(store, bus);
-  const pStore = new SqliteProactiveStore(store.getRawDb());
+  const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
   const notices = [];
   let rtRef = null;
-  const proactive = new ProactiveEngine(pStore, mem, { notify: async (t, b, u) => notices.push({ t, b, u }) }, bus, undefined, (w) => rtRef?.onWakeup(w) ?? false);
-  const skills = new SkillLoader(ws);
-  const workstreams = new WorkstreamService(mem, store, tasks, proactive, skills, bus);
+  const proactive = new ProactiveEngine(store.proactive, mem, { notify: async (t, b, u) => notices.push({ t, b, u }) }, bus, undefined, (w) => rtRef?.onWakeup(w) ?? false);
+  const skills = new SkillLoader(ws, parseFrontmatter);
+  const workstreams = new WorkstreamService({
+    memory: mem,
+    artifacts: store.artifacts,
+    tasks,
+    proactive,
+    skills,
+    workstreamRepo: store.workstreams,
+    eventBus: bus,
+  });
   const sandboxCalls = [];
   const sandbox = {
     name: 'mock-wsl-docker',
@@ -53,7 +60,18 @@ function createRuntimeHarness(ws) {
       return { exitCode: 0, stdout, stderr: '', timedOut: false };
     },
   };
-  const runtime = new WorkstreamRuntime(ws, workstreams, tasks, proactive, pStore, sandbox, { notify: async (t, b, u) => notices.push({ t, b, u }) }, bus, 20);
+  const runtime = new WorkstreamRuntime({
+    workspaceDir: ws,
+    workstreams,
+    tasks,
+    proactive,
+    proactiveRepo: store.proactive,
+    sandbox,
+    artifacts: store.artifacts,
+    notifier: { notify: async (t, b, u) => notices.push({ t, b, u }) },
+    eventBus: bus,
+    retryBaseMs: 20,
+  });
   rtRef = runtime;
   runtime.start();
   return { bus, store, mem, tasks, proactive, workstreams, runtime, notices, sandboxCalls };
@@ -94,7 +112,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
 
     const t1 = runtime.triggerStep('csdn-auto', { source: 'user', summary: 'Step 1' });
     assert.equal(t1.accepted, true);
-    store.updateStatus(t1.task.id, 'done');
+    store.tasks.updateStatus(t1.task.id, 'done');
     bus.emit('task.completed', {
       receipt: { taskId: t1.task.id, status: 'done', summary: 's1', finishedAt: new Date().toISOString() },
       rawOutput: wrapNext('s1', { action: 'continue', nextGoal: 'Step 2' }),
@@ -105,7 +123,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     const t2 = runsAfter1[0];
     assert.equal(JSON.parse(t2.payloadJson).burstTurn, 1);
 
-    store.updateStatus(t2.id, 'done');
+    store.tasks.updateStatus(t2.id, 'done');
     bus.emit('task.completed', {
       receipt: { taskId: t2.id, status: 'done', summary: 's2', finishedAt: new Date().toISOString() },
       rawOutput: wrapNext('s2', { action: 'continue', nextGoal: 'Step 3' }),
@@ -116,7 +134,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
 
     const t3 = runtime.triggerStep('csdn-auto', { source: 'user', summary: 'Step 3' });
     assert.equal(t3.accepted, true);
-    store.updateStatus(t3.task.id, 'done');
+    store.tasks.updateStatus(t3.task.id, 'done');
     const wakeAtIso = '2026-12-09T23:30:00.000Z';
     bus.emit('task.completed', {
       receipt: { taskId: t3.task.id, status: 'done', summary: 's3', finishedAt: new Date().toISOString() },
@@ -128,7 +146,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     assert.equal(workstreams.getWorkstream('csdn-auto').recentRuns.length, 4);
 
     const t4 = workstreams.getWorkstream('csdn-auto').recentRuns[0];
-    store.updateStatus(t4.id, 'done');
+    store.tasks.updateStatus(t4.id, 'done');
     bus.emit('task.completed', {
       receipt: { taskId: t4.id, status: 'done', summary: 's4', finishedAt: new Date().toISOString() },
       rawOutput: wrapNext('s4', { action: 'wait', waitFor: 'login:csdn', reason: '需要登录 CSDN' }),
@@ -138,7 +156,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     assert.equal(workstreams.getWorkstream('csdn-auto').recentRuns.length, 5);
 
     const t5 = workstreams.getWorkstream('csdn-auto').recentRuns[0];
-    store.updateStatus(t5.id, 'done');
+    store.tasks.updateStatus(t5.id, 'done');
     bus.emit('task.completed', {
       receipt: { taskId: t5.id, status: 'done', summary: 's5', finishedAt: new Date().toISOString() },
       rawOutput: wrapNext('s5', { action: 'wait', waitFor: 'capability', reason: '等待新技能' }),
@@ -171,31 +189,34 @@ test('WorkstreamRuntime auto-retries transient ACP disconnects, deduplicates web
     assert.equal(await runtime.tickMonitors(100_000), 0);
     assert.equal(sandboxCalls.length, 1);
     assert.equal(sandboxCalls[0].image, 'node:24.13.0-bookworm-slim');
-    assert.equal(sandboxCalls[0].allowNetwork, true);
+    assert.equal(sandboxCalls[0].allowNetwork, false);
+    workstreams.updateWorkstream('mon-work', { monitorNetwork: true });
+    assert.equal(await runtime.tickMonitors(170_000), 0);
+    assert.equal(sandboxCalls[1].allowNetwork, true);
     assert.deepEqual(
       sandboxCalls[0].readOnlyMounts?.map((m) => m.containerDir),
       ['/work/tools', '/work/artifacts']
     );
     fs.writeFileSync(flagFile, '1', 'utf8');
-    assert.equal(await runtime.tickMonitors(200_000), 1);
-    assert.equal(await runtime.tickMonitors(300_000), 0);
+    assert.equal(await runtime.tickMonitors(240_000), 1);
+    assert.equal(await runtime.tickMonitors(310_000), 0);
 
     const tFail1 = workstreams.getWorkstream('mon-work').recentRuns[0];
-    store.updateStatus(tFail1.id, 'failed');
+    store.tasks.updateStatus(tFail1.id, 'failed');
     bus.emit('task.completed', { receipt: { taskId: tFail1.id, status: 'failed', summary: 'ACP connection closed', finishedAt: new Date().toISOString() } });
     await new Promise((r) => setTimeout(r, 45));
     assert.equal(workstreams.getWorkstream('mon-work').recentRuns.length, 2);
 
     const tFail2 = workstreams.getWorkstream('mon-work').recentRuns[0];
     assert.equal(JSON.parse(tFail2.payloadJson).retryCount, 1);
-    store.updateStatus(tFail2.id, 'failed');
+    store.tasks.updateStatus(tFail2.id, 'failed');
     bus.emit('task.completed', { receipt: { taskId: tFail2.id, status: 'failed', summary: 'ACP connection closed', finishedAt: new Date().toISOString() } });
     await new Promise((r) => setTimeout(r, 70));
     assert.equal(workstreams.getWorkstream('mon-work').recentRuns.length, 3);
 
     const tFail3 = workstreams.getWorkstream('mon-work').recentRuns[0];
     assert.equal(JSON.parse(tFail3.payloadJson).retryCount, 2);
-    store.updateStatus(tFail3.id, 'failed');
+    store.tasks.updateStatus(tFail3.id, 'failed');
     bus.emit('task.completed', { receipt: { taskId: tFail3.id, status: 'failed', summary: 'ACP connection closed', finishedAt: new Date().toISOString() } });
     assert.equal(workstreams.getWorkstream('mon-work').phase, 'circuit_open');
 

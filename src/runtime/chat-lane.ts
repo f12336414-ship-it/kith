@@ -7,9 +7,11 @@ import { DEFAULT_CONTEXT_SLOTS, buildPartnerBootstrapPrompt, buildTurnEnvelope, 
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyChatEffort } from '../kernel/effort-router.js';
 import { ChatTurnTracker } from './chat-trace.js';
+import { DEFAULT_CHAT_INTERNAL_TOOLS, isL0ChatPermissionAllowed } from './permission-policy.js';
 
 export interface ChatLaneDeps {
   chatRoDir: string;
+  workspaceDir?: string;
   engine: AgentEnginePort;
   capabilityServer: CapabilityServerPort;
   memory: ProjectMemoryPort;
@@ -236,8 +238,9 @@ export class ChatLane {
     if (this.ensurePromise) return this.ensurePromise;
     this.ensurePromise = this.deps.engine
       .createSession({
+        lane: 'chat',
         cwd: this.deps.chatRoDir,
-        mcpServers: [this.deps.capabilityServer.getMcpServerConfig(), ...(this.deps.getChatExternalMcps?.() ?? [])],
+        mcpServers: [this.deps.capabilityServer.getMcpServerConfig('chat'), ...(this.deps.getChatExternalMcps?.() ?? [])],
         onPermission: (req) => this.handleL0Permission(req),
       })
       .then((handle) => {
@@ -262,10 +265,12 @@ export class ChatLane {
   }
 
   private async handleL0Permission(req: PermissionRequest): Promise<PermissionDecision> {
-    const tool = `${req.toolName} ${req.title}`.toLowerCase();
-    const extNames = (this.deps.getChatExternalMcps?.() ?? []).map((s) => s.name.toLowerCase());
-    const isExternalMcp = extNames.some((n) => tool.includes(n)) || tool.includes('browser_') || tool.includes('playwright') || tool.includes('mcp__');
-    if (tool.includes('kith_') || tool.includes('kith-core') || isExternalMcp || req.kind === 'read' || req.kind === 'search') {
+    const allowedChatTools = this.deps.baseCapabilities?.length
+      ? new Set(this.deps.baseCapabilities.filter((c) => c.lane !== 'task').map((c) => c.id.toLowerCase()))
+      : DEFAULT_CHAT_INTERNAL_TOOLS;
+    const extNames = new Set((this.deps.getChatExternalMcps?.() ?? []).map((s) => s.name.toLowerCase()));
+    const readRoots = this.deps.workspaceDir ? [this.deps.chatRoDir, this.deps.workspaceDir] : [this.deps.chatRoDir];
+    if (isL0ChatPermissionAllowed(req, allowedChatTools, extNames, readRoots, this.deps.workspaceDir)) {
       const allowOpt = req.options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ?? req.options[0];
       if (allowOpt) return { outcome: 'selected', optionId: allowOpt.optionId };
     }

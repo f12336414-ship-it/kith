@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import type { ArtifactListQuery, ScopedArtifactInfo } from '../../contracts/ports.js';
+import type { ArtifactListQuery, ArtifactStorePort, ScopedArtifactInfo } from '../../contracts/ports.js';
 
 const IMAGE_MIME: Record<string, string> = {
   '.png': 'image/png',
@@ -126,4 +126,29 @@ export function readDbStats(
     taskCount: Number(taskRow.c),
     lessonCount: Number(lessonRow.c),
   };
+}
+
+export class SqliteArtifactStore implements ArtifactStorePort {
+  constructor(
+    private readonly dbPath: string,
+    private readonly artifactsDir: string
+  ) {
+    fs.mkdirSync(artifactsDir, { recursive: true });
+  }
+
+  offloadArtifact(taskOrSessionId: string, filename: string, content: string): string {
+    return offloadArtifactFile(this.dbPath, this.artifactsDir, taskOrSessionId, filename, content);
+  }
+
+  readArtifact(relPath: string): string | null {
+    return readArtifactFile(this.dbPath, this.artifactsDir, relPath);
+  }
+
+  readArtifactBinary(relPath: string): { contentType: string; data: Buffer } | null {
+    return readArtifactBinaryFile(this.dbPath, this.artifactsDir, relPath);
+  }
+
+  listScopedArtifacts(query: ArtifactListQuery): ScopedArtifactInfo[] {
+    return listScopedArtifactFiles(this.dbPath, this.artifactsDir, query);
+  }
 }

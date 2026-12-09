@@ -7,7 +7,10 @@ import path from 'node:path';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
-import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
+import { createChatTaskRoutes } from '../dist/adapters/channels/web-routes-chat-tasks.js';
+import { createKnowledgeRoutes } from '../dist/adapters/channels/web-routes-knowledge.js';
+import { createOpsRoutes } from '../dist/adapters/channels/web-routes-ops.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { DEFAULT_IDENTITY_PROMPT, DEFAULT_WORKFLOWS_PROMPT, PromptLoader } from '../dist/domain/memory/prompt-loader.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
@@ -47,14 +50,15 @@ function withTempWorkspace(fn) {
     });
 }
 
-test('SqliteStore configures WAL + incremental vacuum, dedupes tasks, offloads >4KB, and maintains DB', async () => {
+test('SqliteStorage configures WAL + incremental vacuum, dedupes tasks, offloads >4KB, and maintains DB', async () => {
   await withTempWorkspace((ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const tasks = new TaskStoreService(store, bus);
+    const tasks = new TaskStoreService(store.tasks, bus);
 
     assert.equal(String(store.getPragma('journal_mode')).toLowerCase(), 'wal');
     assert.equal(Number(store.getPragma('auto_vacuum')), 2);
+    assert.ok(store.getSchemaVersion() >= 3);
 
     const first = tasks.dispatchTask({ kind: 'research', title: 'Check A', payload: { url: 'https://a.test' } });
     const second = tasks.dispatchTask({ kind: 'research', title: 'Check A', payload: { url: 'https://a.test' } });
@@ -73,10 +77,10 @@ test('SqliteStore configures WAL + incremental vacuum, dedupes tasks, offloads >
 
     const large = 'x'.repeat(5000);
     assert.equal(shouldOffloadArtifact(large), true);
-    const rel = store.offloadArtifact(first.task.id, 'output.txt', large);
+    const rel = store.artifacts.offloadArtifact(first.task.id, 'output.txt', large);
     assert.ok(fs.existsSync(path.join(ws, rel)));
 
-    const maint = store.runMaintenance();
+    const maint = store.maintenance.runMaintenance();
     assert.deepEqual(maint, { checkpointed: true, vacuumed: true, optimized: true });
     store.close();
   });
@@ -84,9 +88,9 @@ test('SqliteStore configures WAL + incremental vacuum, dedupes tasks, offloads >
 
 test('MemoryService writes atomically, commits to dedicated workspace git, upserts lessons, and forgets topics', async () => {
   await withTempWorkspace((ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const mem = new MemoryService(ws, store, bus, true);
+    const mem = new MemoryService(ws, store.memory, bus, true);
     mem.init();
 
     mem.writeCore('# Core\n\n- Build Kith cleanly\n- Keep secret token: sk-1234567890abcdef1234', 'add focus');
@@ -163,12 +167,12 @@ test('Kernel DLP, 4-slot context budget, and circuit breaker enforce hard limits
 
 test('ChatLane enforces L0 permissions, streams deltas, and rotates warm session at watermark', async () => {
   await withTempWorkspace(async (ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const mem = new MemoryService(ws, store, bus, false);
+    const mem = new MemoryService(ws, store.memory, bus, false);
     mem.init();
-    const billing = new BillingService(store);
-    const tasks = new TaskStoreService(store, bus);
+    const billing = new BillingService(store.usage);
+    const tasks = new TaskStoreService(store.tasks, bus);
 
     const permissionsSeen = [];
     let sessionSeq = 0;
@@ -229,8 +233,8 @@ test('ChatLane enforces L0 permissions, streams deltas, and rotates warm session
       memory: mem,
       tasks,
       billing,
-      messageRepo: store,
-      maintenance: store,
+      messageRepo: store.messages,
+      maintenance: store.maintenance,
       eventBus: bus,
       slots: {
         identityTokens: 500,
@@ -266,12 +270,12 @@ test('ChatLane enforces L0 permissions, streams deltas, and rotates warm session
 
 test('ChatLane auto-recovers with non-empty reply when L0 permission denial yields empty output', async () => {
   await withTempWorkspace(async (ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const mem = new MemoryService(ws, store, bus, false);
+    const mem = new MemoryService(ws, store.memory, bus, false);
     mem.init();
-    const billing = new BillingService(store);
-    const tasks = new TaskStoreService(store, bus);
+    const billing = new BillingService(store.usage);
+    const tasks = new TaskStoreService(store.tasks, bus);
 
     let callNum = 0;
     const mockEngine = {
@@ -321,8 +325,8 @@ test('ChatLane auto-recovers with non-empty reply when L0 permission denial yiel
       memory: mem,
       tasks,
       billing,
-      messageRepo: store,
-      maintenance: store,
+      messageRepo: store.messages,
+      maintenance: store.maintenance,
       eventBus: bus,
       getDynamicCapabilities: () => [{ id: 'external_mcp_status', lane: 'task', summary: '外部 MCP: 暂未配置' }],
     });
@@ -338,12 +342,12 @@ test('ChatLane auto-recovers with non-empty reply when L0 permission denial yiel
 
 test('KithMcpServer and WebChannel bind 127.0.0.1, enforce auth, and serve API + static UI', async () => {
   await withTempWorkspace(async (ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const mem = new MemoryService(ws, store, bus, false);
+    const mem = new MemoryService(ws, store.memory, bus, false);
     mem.init();
-    const billing = new BillingService(store);
-    const tasks = new TaskStoreService(store, bus);
+    const billing = new BillingService(store.usage);
+    const tasks = new TaskStoreService(store.tasks, bus);
 
     const mcp = new KithMcpServer(createInternalToolSpecs({
       memorySearch: async (q, l) => mem.search(q, l),
@@ -353,33 +357,42 @@ test('KithMcpServer and WebChannel bind 127.0.0.1, enforce auth, and serve API +
       cancelTask: async (id) => tasks.cancelTask(id),
     }));
     await mcp.start();
-    const cfg = mcp.getMcpServerConfig();
+    const cfg = mcp.getMcpServerConfig('chat');
     const unauth = await fetch(cfg.url, { method: 'POST', body: '{}' });
     assert.equal(unauth.status, 401);
 
-    const web = new WebChannel(
-      path.resolve('web'),
-      {
-        getHistory: (l) => store.listRecent(l ?? 20),
-        sendMessage: async () => ({ messageId: 'm1' }),
-        stopActive: async () => ({ stopped: false }),
-        listTasks: (l) => tasks.listTasks(l),
-        cancelTask: async (id) => tasks.cancelTask(id),
-        getCoreMemory: () => mem.readCore(),
-        saveCoreMemory: (c, r) => mem.writeCore(c, r),
-        searchMemory: async (q, l) => mem.search(q, l),
-        listLessons: (s) => mem.listLessons(s),
-        forgetTopic: async (t) => mem.forget(t),
-        getUsageSummary: () => billing.summary(),
-        runMaintenance: () => store.runMaintenance(),
-        getStatus: () => ({ engine: 'acp:gemini', activeSessionId: null, busy: false }),
-      },
-      bus,
-      0
-    );
+    const routes = [
+      createChatTaskRoutes({
+        chat: { getHistory: (l) => store.messages.listRecent(l ?? 20), sendMessage: async () => ({ messageId: 'm1' }), stopActive: async () => ({ stopped: false }) },
+        tasks: { listTasks: (l) => tasks.listTasks(l), dispatchTask: (i) => tasks.dispatchTask(i), cancelTask: async (id) => tasks.cancelTask(id) },
+        approvals: { listPending: () => [], resolve: async () => null },
+        emergencyStopAll: async () => ({ stoppedChat: false, cancelledTasks: 0 }),
+      }),
+      createKnowledgeRoutes({
+        memory: mem,
+        skills: { listSkills: () => [], readSkill: () => null },
+        artifacts: store.artifacts,
+      }),
+      createOpsRoutes({
+        proactive: { listState: () => ({ items: [], topics: [] }), ingestSignal: async () => ({ accepted: false, delivered: false }), recordFeedback: () => {} },
+        evolution: { listRuns: () => [], applyL1Skill: () => ({}), approveAndMergeL3: () => ({}), rejectL3Run: () => ({}) },
+        billing,
+        getStatus: () => ({ engine: 'acp:gemini', activeSessionId: null, busy: false, activeLocks: [] }),
+        maintenance: store.maintenance,
+        archive: store.archive,
+        doctor: { run: async () => ({ ok: true, checks: [], generatedAt: new Date().toISOString() }) },
+        backup: { exportWorkspaceArchive: async () => ({ filename: 'b.tar.gz', buffer: Buffer.alloc(0) }) },
+        observability: { testConnection: async () => ({ ok: true, engine: 'obs', latencyMs: 0, detail: 'ok' }) },
+      }),
+    ];
+    const web = new WebChannel(path.resolve('web'), routes, bus, {
+      port: 0,
+      getHealthStatus: () => ({ engine: 'acp:gemini', activeSessionId: null, busy: false }),
+    });
     await web.start();
 
     const base = `http://127.0.0.1:${web.getPort()}`;
+    const authHeaders = { Authorization: `Bearer ${web.getAuthToken()}` };
     const health = await fetch(`${base}/api/health`);
     assert.equal(health.status, 200);
     const healthJson = await health.json();
@@ -387,12 +400,12 @@ test('KithMcpServer and WebChannel bind 127.0.0.1, enforce auth, and serve API +
 
     const putCore = await fetch(`${base}/api/memory/core`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: '# Core\n\nLive HTTP update test', reason: 'http test' }),
     });
     assert.equal(putCore.status, 200);
 
-    const searchRes = await fetch(`${base}/api/memory/search?q=Live`);
+    const searchRes = await fetch(`${base}/api/memory/search?q=Live`, { headers: authHeaders });
     const searchJson = await searchRes.json();
     assert.ok(searchJson.memories.length >= 1);
 

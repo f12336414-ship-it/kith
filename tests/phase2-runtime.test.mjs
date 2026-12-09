@@ -8,14 +8,13 @@ import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js
 import { SkillLoader } from '../dist/adapters/capabilities/skill-loader.js';
 import { WslDockerSandbox, toWslPath } from '../dist/adapters/sandbox/wsl-docker-sandbox.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
-import { SqliteArchive } from '../dist/adapters/storage/sqlite-archive.js';
-import { SqliteRuntimeStore } from '../dist/adapters/storage/sqlite-runtime-store.js';
-import { SqliteStore } from '../dist/adapters/storage/sqlite-store.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { BillingService } from '../dist/domain/billing/billing-service.js';
+import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { classifyDangerousPermission } from '../dist/runtime/task-approval-gate.js';
+import { classifyDangerousPermission } from '../dist/runtime/permission-policy.js';
 import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 
@@ -32,9 +31,8 @@ function withTempWorkspace(fn) {
 
 test('ResourceLockManager sorts keys, enforces mutual exclusion, expires TTL, and releases locks', async () => {
   await withTempWorkspace((ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
-    const rt = new SqliteRuntimeStore(store.getRawDb());
-    const locks = new ResourceLockManager(rt, 5000);
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const locks = new ResourceLockManager(store.locks, 5000);
 
     assert.deepEqual(locks.normalizeKeys(['repo:b', 'repo:a', 'repo:b']), ['repo:a', 'repo:b']);
     assert.equal(locks.acquire('t1', ['repo:b', 'repo:a']).acquired, true);
@@ -54,14 +52,13 @@ test('ResourceLockManager sorts keys, enforces mutual exclusion, expires TTL, an
 
 test('TaskLaneManager enforces heavy=1 concurrency and releases locks on approval pause so sibling runs', async () => {
   await withTempWorkspace(async (ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
-    const rt = new SqliteRuntimeStore(store.getRawDb());
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
-    const mem = new MemoryService(ws, store, bus, false);
+    const mem = new MemoryService(ws, store.memory, bus, false);
     mem.init();
-    const billing = new BillingService(store);
-    const locks = new ResourceLockManager(rt);
-    const tasks = new TaskStoreService(store, bus);
+    const billing = new BillingService(store.usage);
+    const locks = new ResourceLockManager(store.locks);
+    const tasks = new TaskStoreService(store.tasks, bus);
 
     const heavyOverlap = { active: 0, maxSeen: 0 };
     const order = [];
@@ -102,22 +99,22 @@ test('TaskLaneManager enforces heavy=1 concurrency and releases locks on approva
       async dispose() {},
     };
 
-    const manager = new TaskLaneManager(
-      ws,
-      store,
-      rt,
+    const manager = new TaskLaneManager({
+      workspaceDir: ws,
+      taskRepo: store.tasks,
+      approvalRepo: store.approvals,
       locks,
-      mockEngine,
-      { name: 'stub', async exec() { return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }; } },
-      { async start() {}, async stop() {}, getMcpServerConfig() { return { type: 'http', name: 'k', url: 'http://127.0.0.1:0', headers: [] }; } },
-      { getServersForLane: () => [], listConfigs: () => [] },
-      { listSkills: () => [], readSkill: () => null },
-      mem,
+      engine: mockEngine,
+      sandbox: { name: 'stub', async exec() { return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }; } },
+      capabilityServer: { async start() {}, async stop() {}, getMcpServerConfig() { return { type: 'http', name: 'k', url: 'http://127.0.0.1:0', headers: [] }; } },
+      externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
+      skills: { listSkills: () => [], readSkill: () => null },
+      memory: mem,
       billing,
-      store,
-      { async notify() {} },
-      bus
-    );
+      maintenance: store.maintenance,
+      notifier: { async notify() {} },
+      eventBus: bus,
+    });
 
     const approvalPromise = new Promise((resolve) => {
       bus.on('task.approval_needed', (ev) => {
@@ -170,14 +167,13 @@ test('TaskLaneManager enforces heavy=1 concurrency and releases locks on approva
 
 test('SqliteArchive moves >90d rows to monthly archive DB with zero data loss', async () => {
   await withTempWorkspace((ws) => {
-    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
-    const archiver = new SqliteArchive(store.getRawDb(), ws);
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
 
     const oldIso = '2026-01-15T10:00:00.000Z';
     const freshIso = '2026-12-01T10:00:00.000Z';
-    store.append({ id: 'm_old', sessionId: 's1', role: 'user', content: 'old msg', createdAt: oldIso });
-    store.append({ id: 'm_new', sessionId: 's1', role: 'user', content: 'new msg', createdAt: freshIso });
-    store.create({
+    store.messages.append({ id: 'm_old', sessionId: 's1', role: 'user', content: 'old msg', createdAt: oldIso });
+    store.messages.append({ id: 'm_new', sessionId: 's1', role: 'user', content: 'new msg', createdAt: freshIso });
+    store.tasks.create({
       id: 't_old',
       kind: 'research',
       title: 'old task',
@@ -190,11 +186,11 @@ test('SqliteArchive moves >90d rows to monthly archive DB with zero data loss', 
       updatedAt: oldIso,
     });
 
-    const res = archiver.archiveOlderThan(90, new Date('2026-12-09T00:00:00.000Z'));
+    const res = store.archive.archiveOlderThan(90, new Date('2026-12-09T00:00:00.000Z'));
     assert.equal(res.archivedMessages, 1);
     assert.equal(res.archivedTasks, 1);
-    assert.equal(store.listRecent(10).length, 1);
-    assert.equal(store.list(10).length, 0);
+    assert.equal(store.messages.listRecent(10).length, 1);
+    assert.equal(store.tasks.list(10).length, 0);
 
     const cold = new DatabaseSync(path.join(ws, 'archive', '2026-01.db'));
     const msgs = cold.prepare('SELECT id, content FROM messages').all();
@@ -246,7 +242,7 @@ test('SkillLoader, SecretsStore, and ExternalMcpManager isolate secrets and load
     assert.equal(taskServers.length, 1);
     assert.equal(taskServers[0].headers[0].value, 'ghp_test123');
 
-    const skills = new SkillLoader(ws);
+    const skills = new SkillLoader(ws, parseFrontmatter);
     const list = skills.listSkills();
     assert.equal(list.length, 1);
     assert.equal(list[0].scope, 'heavy:video');

@@ -1,13 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import path from 'node:path';
 import type { EventBusPort } from '../contracts/events.js';
-import type { NotifierPort, ProactiveQueryPort, ProactiveRepo, SandboxPort, TaskQueryPort } from '../contracts/ports.js';
-import type { ProactiveSignalInput, WorkstreamRecord } from '../contracts/runtime-types.js';
+import type { ArtifactStorePort, NotifierPort, ProactiveQueryPort, ProactiveRepo, SandboxPort, TaskQueryPort } from '../contracts/ports.js';
+import type { ProactiveSignalInput, UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/runtime-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
-import { buildWorkstreamWorkerPrompt, parseMonitorOutput, parseWorkstreamNextAction, resolveMonitorCommand, stripWorkstreamNextBlock } from './workstream-protocol.js';
+import { WorkstreamMonitorRunner } from './workstream-monitor.js';
+import { parseWorkstreamNextAction } from './workstream-protocol.js';
 import { WorkstreamService } from './workstream-service.js';
-
-export { buildWorkstreamWorkerPrompt, parseWorkstreamNextAction, stripWorkstreamNextBlock };
 
 export type WorkstreamTriggerSource = 'continue' | 'wakeup' | 'monitor' | 'webhook' | 'login' | 'capability' | 'signal' | 'user' | 'retry';
 
@@ -18,6 +16,19 @@ export interface WorkstreamTriggerOptions {
   burstTurn?: number;
   retryCount?: number;
   forceManual?: boolean;
+}
+
+export interface WorkstreamRuntimeDeps {
+  workspaceDir: string;
+  workstreams: WorkstreamService;
+  tasks: TaskQueryPort;
+  proactive: ProactiveQueryPort;
+  proactiveRepo: ProactiveRepo;
+  sandbox: SandboxPort;
+  artifacts?: ArtifactStorePort;
+  notifier: NotifierPort;
+  eventBus: EventBusPort;
+  retryBaseMs?: number;
 }
 
 const TRANSIENT_RE = /ACP connection closed|ECONNRESET|ETIMEDOUT|socket hang up|terminated/i;
@@ -39,39 +50,39 @@ function readPayloadNumbers(payloadJson?: string): { slug: string; burstTurn: nu
 
 export class WorkstreamRuntime {
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
-  private readonly lastMonitorAt = new Map<string, number>();
   private readonly handledLoginIds = new Set<string>();
+  private readonly monitorRunner: WorkstreamMonitorRunner;
+  private readonly retryBaseMs: number;
   private unsubs: Array<() => void> = [];
 
-  constructor(
-    private readonly workspaceDir: string,
-    private readonly workstreams: WorkstreamService,
-    private readonly tasks: TaskQueryPort,
-    private readonly proactive: ProactiveQueryPort,
-    private readonly proactiveRepo: ProactiveRepo,
-    private readonly sandbox: SandboxPort,
-    private readonly notifier: NotifierPort,
-    private readonly eventBus: EventBusPort,
-    private readonly retryBaseMs = 15_000
-  ) {}
+  constructor(private readonly deps: WorkstreamRuntimeDeps) {
+    this.retryBaseMs = deps.retryBaseMs ?? 15_000;
+    this.monitorRunner = new WorkstreamMonitorRunner({
+      workspaceDir: deps.workspaceDir,
+      sandbox: deps.sandbox,
+      proactiveRepo: deps.proactiveRepo,
+      listMonitorTargets: () => deps.workstreams.listMonitorTargets(),
+      onTrigger: (slug, summary, data) => this.triggerStep(slug, { source: 'monitor', summary, data }).accepted,
+    });
+  }
 
   start(): void {
     if (this.unsubs.length) return;
     this.unsubs = [
-      this.eventBus.on('task.completed', ({ receipt, rawOutput }) => this.onTaskCompleted(receipt, rawOutput)),
-      this.eventBus.on('login.resolved', (ev) => {
+      this.deps.eventBus.on('task.completed', ({ receipt, rawOutput }) => this.onTaskCompleted(receipt, rawOutput)),
+      this.deps.eventBus.on('login.resolved', (ev) => {
         if (ev.status !== 'completed') return;
         if (this.handleLoginResolved(ev.site) && ev.id) this.trackHandledLogin(ev.id);
       }),
-      this.eventBus.on('evolution.updated', (ev) => {
+      this.deps.eventBus.on('evolution.updated', (ev) => {
         if (ev.status !== 'applied') return;
-        for (const ws of this.workstreams.listWorkstreams()) {
+        for (const ws of this.deps.workstreams.listWorkstreams()) {
           if (ws.status === 'active' && ws.autonomy !== 'manual' && ws.waitFor === 'capability') {
             this.triggerStep(ws.slug, { source: 'capability', summary: `新能力 ${ev.summary} 已就绪，继续推进。` });
           }
         }
       }),
-      this.eventBus.on('system.emergency_stop', () => this.clearTimers()),
+      this.deps.eventBus.on('system.emergency_stop', () => this.clearTimers()),
     ];
   }
 
@@ -86,12 +97,12 @@ export class WorkstreamRuntime {
   }
 
   hasLoginWaiter(site: string): boolean {
-    return this.workstreams.listWorkstreams().some((ws) => this.matchesLoginWait(ws, site));
+    return this.deps.workstreams.listWorkstreams().some((ws) => this.matchesLoginWait(ws, site));
   }
 
   handleLoginResolved(site: string): boolean {
     let triggered = false;
-    for (const ws of this.workstreams.listWorkstreams()) {
+    for (const ws of this.deps.workstreams.listWorkstreams()) {
       if (!this.matchesLoginWait(ws, site)) continue;
       const res = this.triggerStep(ws.slug, { source: 'login', summary: `已完成 ${site} 登录，立即继续原工作。` });
       if (res.accepted || res.reason === 'already_running') triggered = true;
@@ -100,7 +111,7 @@ export class WorkstreamRuntime {
   }
 
   triggerStep(slug: string, opts: WorkstreamTriggerOptions): { accepted: boolean; reason?: string; task?: TaskRecord } {
-    const ws = this.workstreams.getWorkstream(slug);
+    const ws = this.deps.workstreams.getWorkstream(slug);
     if (!ws) return { accepted: false, reason: 'not_found' };
     if (ws.status !== 'active') return { accepted: false, reason: 'not_active' };
     if (opts.source !== 'user' && !opts.forceManual && ws.autonomy === 'manual') return { accepted: false, reason: 'manual_mode' };
@@ -111,9 +122,9 @@ export class WorkstreamRuntime {
       clearTimeout(oldTimer);
       this.retryTimers.delete(ws.slug);
     }
-    if (ws.waitFor || ws.waitReason) this.workstreams.updateWorkstream(ws.slug, { waitFor: '', waitReason: '' });
+    if (ws.waitFor || ws.waitReason) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: '', waitReason: '' });
 
-    const { task } = this.tasks.dispatchTask({
+    const { task } = this.deps.tasks.dispatchTask({
       kind: 'workstream-step',
       title: `[${ws.title}] ${opts.summary.slice(0, 48)}`,
       queueProfile: 'workspace',
@@ -135,17 +146,17 @@ export class WorkstreamRuntime {
   }
 
   ingestEvent(slug: string, input: { eventId?: string; summary: string; payload?: unknown }): { accepted: boolean; deduplicated?: boolean; reason?: string; task?: TaskRecord } {
-    const ws = this.workstreams.getWorkstream(slug);
+    const ws = this.deps.workstreams.getWorkstream(slug);
     if (!ws) return { accepted: false, reason: 'not_found' };
     const evId = input.eventId?.trim();
-    if (evId && !this.proactiveRepo.recordSignalIfNew(`wsev:${ws.slug}:${evId}`, 'webhook', sha256(evId))) {
+    if (evId && !this.deps.proactiveRepo.recordSignalIfNew(`wsev:${ws.slug}:${evId}`, 'webhook', sha256(evId))) {
       return { accepted: false, deduplicated: true, reason: 'duplicate_event' };
     }
     return this.triggerStep(ws.slug, { source: 'webhook', summary: input.summary.trim() || '收到外部事件', data: input.payload });
   }
 
   onWakeup(w: { topicKey: string; note: string; wakeAtIso: string }): boolean {
-    const all = this.workstreams.listWorkstreams().filter((ws) => ws.status === 'active' && ws.autonomy !== 'manual');
+    const all = this.deps.workstreams.listWorkstreams().filter((ws) => ws.status === 'active' && ws.autonomy !== 'manual');
     const hit =
       all.find((ws) => w.topicKey === `ws:${ws.slug}` || w.topicKey === ws.slug) ??
       all.find((ws) => ws.waitFor === 'time' && ws.keywords.some((k) => `${w.topicKey} ${w.note}`.toLowerCase().includes(k)));
@@ -156,7 +167,7 @@ export class WorkstreamRuntime {
 
   onExternalSignal(sig: ProactiveSignalInput): void {
     const text = `${sig.topicKey} ${sig.title} ${sig.detail}`.toLowerCase();
-    for (const ws of this.workstreams.listWorkstreams()) {
+    for (const ws of this.deps.workstreams.listWorkstreams()) {
       if (ws.status !== 'active' || ws.autonomy === 'manual') continue;
       const matchesTopic = sig.topicKey === ws.slug || sig.topicKey === `ws:${ws.slug}`;
       const matchesWait = ws.waitFor === 'signal' && ws.keywords.some((k) => text.includes(k));
@@ -166,58 +177,36 @@ export class WorkstreamRuntime {
     }
   }
 
-  async tickMonitors(nowMs = Date.now()): Promise<number> {
-    let triggered = 0;
-    const toolsDir = path.join(this.workspaceDir, 'tools');
-    const artifactsDir = path.join(this.workspaceDir, 'artifacts');
+  tickMonitors(nowMs = Date.now()): Promise<number> {
+    return this.monitorRunner.tick(nowMs);
+  }
 
-    for (const ws of this.workstreams.listWorkstreams()) {
-      if (ws.status !== 'active' || ws.autonomy === 'manual' || !ws.monitor) continue;
-      if (ws.phase === 'running' || ws.phase === 'waiting_user' || ws.phase === 'circuit_open') continue;
-      const last = this.lastMonitorAt.get(ws.slug) ?? 0;
-      if (nowMs - last < (ws.monitorIntervalSec ?? 300) * 1000) continue;
-      this.lastMonitorAt.set(ws.slug, nowMs);
-
-      const resolved = resolveMonitorCommand(ws.monitor);
-      if (!resolved) continue;
-
-      try {
-        const res = await this.sandbox.exec({
-          workDir: this.workspaceDir,
-          command: resolved.command,
-          timeoutMs: 15_000,
-          allowNetwork: true,
-          image: resolved.image,
-          readOnlyMounts: [{ hostDir: toolsDir, containerDir: '/work/tools' }, { hostDir: artifactsDir, containerDir: '/work/artifacts' }],
-        });
-        if (res.timedOut || res.exitCode !== 0) continue;
-        const parsed = parseMonitorOutput(res.stdout, sha256);
-        if (!parsed) continue;
-        if (!this.proactiveRepo.recordSignalIfNew(`wsmon:${ws.slug}`, 'monitor', parsed.cursor)) continue;
-        if (this.triggerStep(ws.slug, { source: 'monitor', summary: parsed.summary, data: parsed.data }).accepted) triggered += 1;
-      } catch {
-        // Non-fatal monitor error.
-      }
+  updateAndResume(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null {
+    const prev = this.deps.workstreams.getWorkstream(slug);
+    const next = this.deps.workstreams.updateWorkstream(slug, patch);
+    if (next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor) {
+      this.triggerStep(slug, { source: 'user', summary: '工作已恢复进行，继续当前下一步。', forceManual: true });
     }
-    return triggered;
+    return next;
   }
 
   private onTaskCompleted(receipt: TaskReceipt, rawOutput?: string): void {
-    const task = this.tasks.inspectTask(receipt.taskId);
+    const task = this.deps.tasks.inspectTask(receipt.taskId);
     const { slug, burstTurn, retryCount } = readPayloadNumbers(task?.payloadJson);
     if (!slug) return;
-    const ws = this.workstreams.getWorkstream(slug);
+    const ws = this.deps.workstreams.getWorkstream(slug);
     if (!ws || ws.status !== 'active' || ws.autonomy === 'manual') return;
 
-    if (receipt.status === 'done') this.handleDoneReceipt(ws, burstTurn, rawOutput);
+    const fullText = rawOutput ?? (receipt.artifactPath ? (this.deps.artifacts?.readArtifact(receipt.artifactPath) ?? '') : '');
+    if (receipt.status === 'done') this.handleDoneReceipt(ws, burstTurn, fullText);
     else if (receipt.status === 'failed') this.handleFailedReceipt(ws, receipt.summary, burstTurn, retryCount);
   }
 
-  private handleDoneReceipt(ws: WorkstreamRecord, burstTurn: number, rawOutput?: string): void {
-    const act = parseWorkstreamNextAction(rawOutput ?? '');
+  private handleDoneReceipt(ws: WorkstreamRecord, burstTurn: number, rawOutput: string): void {
+    const act = parseWorkstreamNextAction(rawOutput);
     if (!act) {
-      if (ws.monitor) this.workstreams.updateWorkstream(ws.slug, { waitFor: 'monitor', waitReason: '等待监听脚本检测到新变化' });
-      else if (ws.nextWakeup) this.workstreams.updateWorkstream(ws.slug, { waitFor: 'time', waitReason: ws.nextWakeup.note });
+      if (ws.monitor) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'monitor', waitReason: '等待监听脚本检测到新变化' });
+      else if (ws.nextWakeup) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'time', waitReason: ws.nextWakeup.note });
       return;
     }
     if (act.action === 'continue') {
@@ -225,19 +214,19 @@ export class WorkstreamRuntime {
         this.triggerStep(ws.slug, { source: 'continue', summary: act.nextGoal, burstTurn: burstTurn + 1 });
       } else {
         const reason = `已连续自主推进 ${ws.maxTurnsPerBurst} 步，达到单轮上限，可点击「立即跑一轮」继续`;
-        this.workstreams.updateWorkstream(ws.slug, { waitFor: 'circuit_open', waitReason: reason });
+        this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'circuit_open', waitReason: reason });
         this.emitNotice(ws.slug, ws.title, reason, 'normal');
       }
     } else if (act.action === 'wait') {
-      this.workstreams.updateWorkstream(ws.slug, { waitFor: act.waitFor, waitReason: act.reason });
+      this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: act.waitFor, waitReason: act.reason });
       if (act.wakeAtIso && !Number.isNaN(Date.parse(act.wakeAtIso))) {
-        this.proactive.scheduleWakeup({ topicKey: `ws:${ws.slug}`, note: act.reason, wakeAtIso: act.wakeAtIso });
+        this.deps.proactive.scheduleWakeup({ topicKey: `ws:${ws.slug}`, note: act.reason, wakeAtIso: act.wakeAtIso });
       }
     } else if (act.action === 'ask_user') {
-      this.workstreams.updateWorkstream(ws.slug, { waitFor: 'user', waitReason: act.reason });
+      this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'user', waitReason: act.reason });
       this.emitNotice(ws.slug, `${ws.title} 需要你拍板`, act.reason, 'urgent');
     } else if (act.action === 'done') {
-      this.workstreams.updateWorkstream(ws.slug, { status: 'done', waitFor: '', waitReason: '' });
+      this.deps.workstreams.updateWorkstream(ws.slug, { status: 'done', waitFor: '', waitReason: '' });
       this.emitNotice(ws.slug, `${ws.title} 已完成`, act.summary, 'normal');
     }
   }
@@ -260,7 +249,7 @@ export class WorkstreamRuntime {
       return;
     }
     const reason = `执行失败已自动熔断：${summary.slice(0, 100)}`;
-    this.workstreams.updateWorkstream(ws.slug, { waitFor: 'circuit_open', waitReason: reason });
+    this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'circuit_open', waitReason: reason });
     this.emitNotice(ws.slug, `${ws.title} 执行受阻`, reason, 'urgent');
   }
 
@@ -283,8 +272,8 @@ export class WorkstreamRuntime {
   }
 
   private emitNotice(slug: string, title: string, body: string, urgency: 'normal' | 'urgent'): void {
-    this.eventBus.emit('proactive.notify', { id: `wsn_${randomUUID().slice(0, 8)}`, topicKey: `ws:${slug}`, title, body, urgency });
-    void this.notifier.notify(title, body, urgency);
+    this.deps.eventBus.emit('proactive.notify', { id: `wsn_${randomUUID().slice(0, 8)}`, topicKey: `ws:${slug}`, title, body, urgency });
+    void this.deps.notifier.notify(title, body, urgency);
   }
 
   private clearTimers(): void {
