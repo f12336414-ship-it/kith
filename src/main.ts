@@ -8,11 +8,13 @@ import { ExternalMcpManager } from './adapters/capabilities/mcp-manager.js';
 import { SkillLoader } from './adapters/capabilities/skill-loader.js';
 import { CompositeNotifier, ImNotifier } from './adapters/channels/im-notifier.js';
 import { QqBotChannel } from './adapters/channels/qqbot-channel.js';
+import { QqQrBindManager } from './adapters/channels/qqbot-qr.js';
 import { ToastNotifier } from './adapters/channels/toast-notifier.js';
 import { WebChannel } from './adapters/channels/web-channel.js';
+import { WeixinChannel } from './adapters/channels/weixin-channel.js';
 import { AuthCoordinator } from './adapters/config/auth-coordinator.js';
 import { OAuthManager } from './adapters/config/oauth-manager.js';
-import { SettingsStore } from './adapters/config/settings-store.js';
+import { DEFAULT_QQBOT_CONFIG, SettingsStore } from './adapters/config/settings-store.js';
 import { AcpEngine } from './adapters/engines/acp/acp-engine.js';
 import { ModelProviderEngine } from './adapters/engines/llm/model-provider-engine.js';
 import { RouterEngine } from './adapters/engines/router-engine.js';
@@ -125,23 +127,27 @@ async function bootstrap(): Promise<void> {
   });
   coordinator.start();
 
-  const qqBotChannel = new QqBotChannel({
-    settings,
-    secrets,
-    sendMessage: (t) => chatLane.sendMessage(t),
-    stopActive: () => chatLane.stopActive(),
+  const qqBotChannel = new QqBotChannel({ settings, secrets, sendMessage: (t) => chatLane.sendMessage(t), stopActive: () => chatLane.stopActive() });
+  const qqQrBind = new QqQrBindManager({
+    onBound: async (appId, secret) => {
+      const cur = settings.get();
+      const prev = cur.im.qqBot ?? DEFAULT_QQBOT_CONFIG;
+      secrets.set(prev.appSecretName || 'QQBOT_APP_SECRET', secret);
+      settings.update({ im: { ...cur.im, qqBot: { ...prev, enabled: true, mode: 'websocket', appId } } });
+      qqBotChannel.armOwnerAutoPair();
+      await qqBotChannel.reload();
+    },
   });
+  const weixinChannel = new WeixinChannel({ workspaceDir: WORKSPACE_DIR, settings, secrets, sendMessage: (t) => chatLane.sendMessage(t), stopActive: () => chatLane.stopActive() });
   notifier.add(qqBotChannel);
+  notifier.add(weixinChannel);
 
   const authCoordinator = new AuthCoordinator({
-    settings,
-    secrets,
-    oauthManager,
+    settings, secrets, oauthManager, testChatConnection: () => chatEngine.testConnection!(),
     onSessionReset: async (reason, warm) => {
       await chatLane.resetSession(reason);
       if (warm) chatLane.warmUp();
     },
-    testChatConnection: () => chatEngine.testConnection!(),
   });
 
   const taskLane = new TaskLaneManager(
@@ -179,6 +185,8 @@ async function bootstrap(): Promise<void> {
   const webHandlers: WebChannelHandlers = {
     ...coordinator.getWebHandlers(),
     ...authCoordinator.getWebHandlers(),
+    ...qqBotChannel.getWebHandlers(qqQrBind),
+    ...weixinChannel.getWebHandlers(),
     setSecret: async (k, v) => {
       await authCoordinator.setSecret(k, v);
       reloadQqIfSecretMatches(k);
@@ -217,11 +225,9 @@ async function bootstrap(): Promise<void> {
       signalWatcher.reload(updated.radar);
       await chatLane.resetSession('settings updated');
       if (patch.im?.qqBot !== undefined) void qqBotChannel.reload();
+      if (patch.im?.weixin !== undefined) void weixinChannel.reload();
       return updated;
     },
-    testQqBot: () => qqBotChannel.testConnection(),
-    getQqBotStatus: () => qqBotChannel.getStatus(),
-    handleQqWebhook: (rawBody, headers) => qqBotChannel.handleWebhook(rawBody, headers),
     testObservability: () => observability.testConnection(),
     openObservabilityUrl: (host, targetPath) => observability.createAutoLoginRedirect(host, targetPath),
     listLoginRequests: () => loginPrompts.listPending(),
@@ -243,6 +249,7 @@ async function bootstrap(): Promise<void> {
   const webChannel = new WebChannel(WEB_DIR, webHandlers, eventBus);
   await webChannel.start();
   await qqBotChannel.start();
+  await weixinChannel.start();
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (authCoordinator.getAuthStatus().authorized) chatLane.warmUp();
 
@@ -264,8 +271,8 @@ async function bootstrap(): Promise<void> {
     for (const timer of [maintenanceTimer, proactiveTimer]) clearInterval(timer);
     for (const unsub of [unsubChatDone, unsubTaskDone]) unsub();
     signalWatcher.stop();
-    for (const svc of [coordinator, workstreams, proactive, workstreamRuntime, loginPrompts, oauthManager]) svc.dispose();
-    await Promise.all([webChannel.stop(), qqBotChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), acpEngine.dispose(), modelProviderEngine.dispose()]);
+    for (const svc of [coordinator, workstreams, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind]) svc.dispose();
+    await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), acpEngine.dispose(), modelProviderEngine.dispose()]);
     store.close();
     process.exit(0);
   };

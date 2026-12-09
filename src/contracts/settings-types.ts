@@ -77,6 +77,45 @@ export interface QqBotStatus {
   lastBlockedAt?: string;
 }
 
+export interface WeixinConfig {
+  enabled: boolean;
+  baseUrl: string;
+  botId: string;
+  tokenSecretName: string;
+  allowedUserIds: string[];
+  notifyEnabled: boolean;
+}
+
+export interface WeixinStatus {
+  enabled: boolean;
+  configured: boolean;
+  connected: boolean;
+  botId: string;
+  allowedCount: number;
+  lastError?: string;
+  lastEventAt?: string;
+}
+
+export type ImQrLoginStatus =
+  | 'idle'
+  | 'pending'
+  | 'scanned'
+  | 'need_verifycode'
+  | 'confirmed'
+  | 'expired'
+  | 'error';
+
+export interface ImQrLoginState {
+  provider: 'qqbot' | 'weixin';
+  sessionId: string;
+  status: ImQrLoginStatus;
+  qrDataUrl?: string;
+  connectUrl?: string;
+  message: string;
+  botId?: string;
+  verifyPrompt?: string;
+}
+
 export interface ImConfig {
   feishuEnabled: boolean;
   feishuWebhookSecretName: string;
@@ -84,6 +123,7 @@ export interface ImConfig {
   telegramBotTokenSecretName: string;
   telegramChatId: string;
   qqBot?: QqBotConfig;
+  weixin?: WeixinConfig;
 }
 
 export interface ObservabilitySettings {

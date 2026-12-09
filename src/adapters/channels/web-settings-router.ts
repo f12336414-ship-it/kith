@@ -2,7 +2,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { WebChannelHandlers } from '../../contracts/ports.js';
 import type { ExternalMcpConfig } from '../../contracts/runtime-types.js';
 import type { AcpPreset, AuthorizeInput, KithSettings } from '../../contracts/settings-types.js';
-import { readJsonBody, readRawBody, sendJson } from './web-api-router.js';
+import { handleChannelApi } from './im-routes.js';
+import { readJsonBody, sendJson } from './web-api-router.js';
 
 export async function handleSettingsAndOpsApi(
   method: string,
@@ -72,36 +73,7 @@ export async function handleSettingsAndOpsApi(
     sendJson(res, 200, await handlers.testObservability());
     return true;
   }
-  if (method === 'GET' && p === '/api/channels/qqbot/status') {
-    sendJson(
-      res,
-      200,
-      handlers.getQqBotStatus
-        ? handlers.getQqBotStatus()
-        : { enabled: false, configured: false, mode: 'websocket', sandbox: false, connected: false, webhookPath: '/api/channels/qqbot/webhook' }
-    );
-    return true;
-  }
-  if (method === 'POST' && p === '/api/channels/qqbot/test') {
-    if (!handlers.testQqBot) sendJson(res, 501, { error: 'QQBot test unavailable' });
-    else sendJson(res, 200, await handlers.testQqBot());
-    return true;
-  }
-  if (method === 'POST' && p === '/api/channels/qqbot/webhook') {
-    if (!handlers.handleQqWebhook) {
-      sendJson(res, 404, { error: 'QQBot webhook unavailable' });
-      return true;
-    }
-    const rawBody = await readRawBody(req);
-    const sigHeader = req.headers['x-signature-ed25519'];
-    const tsHeader = req.headers['x-signature-timestamp'];
-    const out = await handlers.handleQqWebhook(rawBody, {
-      signature: Array.isArray(sigHeader) ? sigHeader[0] : sigHeader,
-      timestamp: Array.isArray(tsHeader) ? tsHeader[0] : tsHeader,
-    });
-    sendJson(res, out.statusCode, out.body);
-    return true;
-  }
+  if (await handleChannelApi(method, url, req, res, handlers)) return true;
   if (method === 'GET' && p === '/api/observability/open' && handlers.openObservabilityUrl) {
     const opened = await handlers.openObservabilityUrl(req.headers.host, url.searchParams.get('path') ?? '/');
     if (opened.setCookies.length > 0) res.setHeader('Set-Cookie', opened.setCookies);

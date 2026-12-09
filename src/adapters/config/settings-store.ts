@@ -2,7 +2,42 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SettingsPort } from '../../contracts/ports.js';
-import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset, QqBotConfig, SiteBinding } from '../../contracts/settings-types.js';
+import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset, QqBotConfig, SiteBinding, WeixinConfig } from '../../contracts/settings-types.js';
+
+export const DEFAULT_WEIXIN_CONFIG: WeixinConfig = {
+  enabled: false,
+  baseUrl: 'https://ilinkai.weixin.qq.com',
+  botId: '',
+  tokenSecretName: 'WEIXIN_BOT_TOKEN',
+  allowedUserIds: [],
+  notifyEnabled: true,
+};
+
+function sanitizeWeixin(base: WeixinConfig, patch?: Partial<WeixinConfig>): WeixinConfig {
+  if (!patch || typeof patch !== 'object') return base;
+  const rawList = (patch as { allowedUserIds?: unknown }).allowedUserIds;
+  const list = Array.isArray(rawList)
+    ? rawList.map((s) => String(s).trim()).filter(Boolean)
+    : typeof rawList === 'string'
+      ? rawList.split(/[,\n\r\s]+/).map((s) => s.trim()).filter(Boolean)
+      : base.allowedUserIds;
+  let nextUrl = base.baseUrl;
+  if (typeof patch.baseUrl === 'string' && patch.baseUrl.trim()) {
+    try {
+      const parsed = new URL(patch.baseUrl.trim());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') nextUrl = parsed.origin;
+    } catch {}
+  }
+  const rawSec = typeof patch.tokenSecretName === 'string' ? patch.tokenSecretName.trim().replace(/[^A-Za-z0-9_]/g, '') : '';
+  return {
+    enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
+    baseUrl: nextUrl,
+    botId: typeof patch.botId === 'string' ? patch.botId.trim().slice(0, 128) : base.botId,
+    tokenSecretName: rawSec || base.tokenSecretName || 'WEIXIN_BOT_TOKEN',
+    allowedUserIds: [...new Set(list)].slice(0, 64),
+    notifyEnabled: patch.notifyEnabled !== undefined ? Boolean(patch.notifyEnabled) : base.notifyEnabled,
+  };
+}
 
 export const DEFAULT_QQBOT_CONFIG: QqBotConfig = {
   enabled: false,
@@ -127,6 +162,7 @@ export function createDefaultSettings(): KithSettings {
       telegramBotTokenSecretName: 'TELEGRAM_BOT_TOKEN',
       telegramChatId: '',
       qqBot: structuredClone(DEFAULT_QQBOT_CONFIG),
+      weixin: structuredClone(DEFAULT_WEIXIN_CONFIG),
     },
     observability: {
       langfuseEnabled: false,
@@ -152,6 +188,7 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
       ...base.im,
       ...(patch.im ?? {}),
       qqBot: sanitizeQqBot(base.im.qqBot ?? DEFAULT_QQBOT_CONFIG, patch.im?.qqBot),
+      weixin: sanitizeWeixin(base.im.weixin ?? DEFAULT_WEIXIN_CONFIG, patch.im?.weixin),
     },
     observability: { ...base.observability, ...(patch.observability ?? {}) },
     sites: Array.isArray(patch.sites) ? sanitizeSites(patch.sites) : base.sites,

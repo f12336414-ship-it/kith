@@ -26,11 +26,13 @@ import type {
   ConnectionTestResult,
   DetectedCliInfo,
   DoctorReport,
+  ImQrLoginState,
   KithSettings,
   MaskedSecretInfo,
   MemoryHistoryEntry,
   OAuthSessionInfo,
   QqBotStatus,
+  WeixinStatus,
 } from './settings-types.js';
 import type {
   ChatMessage,
@@ -130,6 +132,16 @@ export interface WebChannelHandlers {
     rawBody: string,
     headers: { signature?: string; timestamp?: string }
   ): Promise<{ statusCode: number; body: unknown }>;
+  startQqQrBind?(): Promise<ImQrLoginState>;
+  getQqQrBind?(): ImQrLoginState;
+  cancelQqQrBind?(): { cancelled: boolean };
+  disconnectQqBot?(): Promise<{ disconnected: boolean }>;
+  getWeixinStatus?(): WeixinStatus;
+  startWeixinQr?(): Promise<ImQrLoginState>;
+  getWeixinQr?(): ImQrLoginState;
+  submitWeixinVerifyCode?(code: string): ImQrLoginState;
+  cancelWeixinQr?(): { cancelled: boolean };
+  disconnectWeixin?(): Promise<{ disconnected: boolean }>;
   listExternalMcps(): ExternalMcpConfig[];
   saveExternalMcps(servers: ExternalMcpConfig[]): void;
   runDoctor(): Promise<DoctorReport>;

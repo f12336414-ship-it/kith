@@ -15,6 +15,7 @@ export const KNOWN_SECRET_KEYS = [
   'LANGFUSE_UI_EMAIL',
   'LANGFUSE_UI_PASSWORD',
   'QQBOT_APP_SECRET',
+  'WEIXIN_BOT_TOKEN',
 ];
 
 export interface AuthCoordinatorDeps {

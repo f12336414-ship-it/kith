@@ -1,13 +1,8 @@
 import type { ChannelPort, NotifierPort, SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import type { ConnectionTestResult, QqBotConfig, QqBotStatus } from '../../contracts/settings-types.js';
-import {
-  QqBotClient,
-  type QqTarget,
-  signQqWebhookChallenge,
-  splitQqText,
-  verifyQqWebhookSignature,
-} from './qqbot-client.js';
+import { QqBotClient, type QqTarget, signQqWebhookChallenge, splitQqText, verifyQqWebhookSignature } from './qqbot-client.js';
 import { QqGatewayClient, type QqSocketLike } from './qqbot-gateway.js';
+import type { QqQrBindManager } from './qqbot-qr.js';
 
 export type { QqSocketLike };
 
@@ -49,6 +44,7 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
   private lastBlockedOpenId?: string;
   private lastBlockedAt?: string;
   private lastTarget?: { kind: 'c2c' | 'group'; id: string; msgId: string; receivedAt: number; seq: number };
+  private autoPairUntilMs = 0;
   private replyQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: QqBotChannelDeps) {
@@ -100,6 +96,32 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
 
   testConnection(): Promise<ConnectionTestResult> {
     return this.client.testConnection();
+  }
+
+  armOwnerAutoPair(ttlMs = 10 * 60_000): void {
+    this.autoPairUntilMs = Date.now() + ttlMs;
+  }
+
+  async disconnect(): Promise<{ disconnected: boolean }> {
+    this.autoPairUntilMs = 0;
+    const cur = this.deps.settings.get();
+    const prev = cur.im.qqBot ?? FALLBACK_QQ_CONFIG;
+    this.deps.secrets.remove(prev.appSecretName || 'QQBOT_APP_SECRET');
+    this.deps.settings.update({ im: { ...cur.im, qqBot: { ...prev, enabled: false, appId: '', allowedOpenIds: [] } } });
+    await this.reload();
+    return { disconnected: true };
+  }
+
+  getWebHandlers(qr: QqQrBindManager) {
+    return {
+      getQqBotStatus: () => this.getStatus(),
+      testQqBot: () => this.testConnection(),
+      handleQqWebhook: (raw: string, headers: { signature?: string; timestamp?: string }) => this.handleWebhook(raw, headers),
+      startQqQrBind: () => qr.start(),
+      getQqQrBind: () => qr.get(),
+      cancelQqQrBind: () => qr.cancel(),
+      disconnectQqBot: () => this.disconnect(),
+    };
   }
 
   async start(): Promise<void> {
@@ -199,8 +221,14 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
 
     this.lastEventAt = new Date().toISOString();
     if (!cfg.allowedOpenIds.includes(parsed.senderId)) {
-      this.handleUnauthorized(parsed.target, parsed.senderId, msgId, cfg.allowedOpenIds.length === 0);
-      return;
+      if (cfg.allowedOpenIds.length === 0 && Date.now() < this.autoPairUntilMs) {
+        this.autoPairUntilMs = 0;
+        const cur = this.deps.settings.get();
+        this.deps.settings.update({ im: { ...cur.im, qqBot: { ...cfg, allowedOpenIds: [parsed.senderId] } } });
+      } else {
+        this.handleUnauthorized(parsed.target, parsed.senderId, msgId, cfg.allowedOpenIds.length === 0);
+        return;
+      }
     }
 
     if (!parsed.promptText) return;
