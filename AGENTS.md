@@ -2,6 +2,9 @@
 
 Kith is a single, continuous, long-term AI partner—not a multi-bot router or an obedient mirror. These rules bind humans, coding agents, ACP agents, and Kith's own future self-evolution runs.
 
+## 0. First Principle (第一要素)
+- **High Cohesion, Low Coupling & Clean Code First**: 高内聚、低耦合、代码整洁干净永远是第一要素。每次改动必须保持职责单一、边界清晰、接口最小化；严禁堆积冗余包装层、无用导出、历史迁移/兼容垃圾代码或重复路径，重构替换后立即清理旧实现。
+
 ## 1. Product Invariants
 - **Single Partner Entry**: Always present one continuous partner. Capabilities (search, browser, video pipeline, GitHub, email, sandbox) are tools/skills behind it, never separate user-facing bots.
 - **Short Execution Paths**:
@@ -43,3 +46,4 @@ Dependencies flow strictly inward toward `src/contracts/`. All cross-layer inter
 ## 5. Self-Evolution & Verification Gates
 - **L3 Self-Modification Pipeline**: Never edit live running `src/`. Work in an isolated Git Worktree, pass `npm run check:arch`, `npm run typecheck`, and `npm test`, present the diff for explicit human approval before merge/restart, and rely on `watchdog` 10s health-check auto-rollback.
 - **Security & Honesty**: Never commit or expose `.env`, tokens, or credentials; enforce least-privilege secret injection per tool/MCP. Always run verification commands after edits and report exact verified results vs. unverified items.
+- **Dual-Remote Git Sync**: 每次代码或文档修改并在本地验证通过（`npm run check:arch`、`npm run typecheck`、`npm test`）后，必须及时提交并同步推送至两个远端仓库：`gitee`（`git push gitee master`）与 GitHub `origin`（`git push origin master`），保持双端一致且工作区干净。
