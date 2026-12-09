@@ -96,7 +96,18 @@ async function bootstrap(): Promise<void> {
   const taskEngine = new RouterEngine('task', settings, acpEngine, modelProviderEngine);
 
   const chatLane = new ChatLane(
-    WORKSPACE_DIR, chatEngine, mcpServer, memory, tasks, billing, store, store, eventBus, undefined, observability
+    WORKSPACE_DIR, chatEngine, mcpServer, memory, tasks, billing, store, store, eventBus, undefined, observability,
+    () => {
+      const mcps = externalMcps.listConfigs();
+      const mcpDesc = mcps.length
+        ? mcps.map((m) => `${m.name} (${m.enabled ? 'enabled' : 'disabled'}, ${m.url})`).join('; ')
+        : '暂未配置任何外部 MCP（未接入 browser-use / playwright 等外部浏览器工具）';
+      const skills = skillLoader.listSkills().map((s) => s.name).join(', ') || 'none';
+      return [
+        { id: 'external_mcp_status', lane: 'task', summary: `外部 MCP: ${mcpDesc}` },
+        { id: 'loaded_skills', lane: 'task', summary: `Skills: ${skills}` },
+      ];
+    }
   );
   chatLaneRef = chatLane;
   const taskLane = new TaskLaneManager(

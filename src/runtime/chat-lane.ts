@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { EventBusPort } from '../contracts/events.js';
 import type {
   AgentEnginePort,
+  AgentPromptResult,
   AgentSessionHandle,
   CapabilityServerPort,
   MaintenancePort,
@@ -45,6 +46,7 @@ export class ChatLane {
   private charsInSession = 0;
   private handoffSummary = '';
   private busy = false;
+  private deniedToolsInTurn: string[] = [];
   private turnQueue: Promise<unknown> = Promise.resolve();
   private readonly chatRoDir: string;
 
@@ -59,24 +61,19 @@ export class ChatLane {
     private readonly maintenance: MaintenancePort,
     private readonly eventBus: EventBusPort,
     private readonly slots: ContextSlotConfig = DEFAULT_CONTEXT_SLOTS,
-    private readonly observability?: ObservabilityPort
+    private readonly observability?: ObservabilityPort,
+    private readonly getDynamicCapabilities?: () => CapabilityDescriptor[]
   ) {
     this.chatRoDir = path.join(workspaceDir, 'sandbox', 'chat-ro');
     fs.mkdirSync(this.chatRoDir, { recursive: true });
   }
 
   warmUp(): void {
-    if (!this.session && !this.busy && !this.ensurePromise) {
-      void this.ensureSession().catch(() => {});
-    }
+    if (!this.session && !this.busy && !this.ensurePromise) void this.ensureSession().catch(() => {});
   }
 
   getStatus(): { engine: string; activeSessionId: string | null; busy: boolean } {
-    return {
-      engine: this.engine.name,
-      activeSessionId: this.session?.sessionId ?? null,
-      busy: this.busy,
-    };
+    return { engine: this.engine.name, activeSessionId: this.session?.sessionId ?? null, busy: this.busy };
   }
 
   getHistory(limit = 50): ChatMessage[] {
@@ -87,7 +84,6 @@ export class ChatLane {
     const cleanInput = redactSecrets(rawText.trim());
     if (!cleanInput) throw new Error('Message cannot be empty.');
     const userMsgId = randomUUID();
-
     const job = this.turnQueue.then(() => this.executeTurn(userMsgId, cleanInput));
     this.turnQueue = job.catch(() => undefined);
     await job;
@@ -103,10 +99,7 @@ export class ChatLane {
 
   async resetSession(reason = 'settings updated'): Promise<void> {
     const oldId = this.session?.sessionId ?? 'none';
-    if (this.session) {
-      await this.session.close();
-      this.session = null;
-    }
+    if (this.session) { await this.session.close(); this.session = null; }
     this.ensurePromise = null;
     this.seeded = false;
     this.turnsInSession = 0;
@@ -115,14 +108,12 @@ export class ChatLane {
   }
 
   async dispose(): Promise<void> {
-    if (this.session) {
-      await this.session.close();
-      this.session = null;
-    }
+    if (this.session) { await this.session.close(); this.session = null; }
   }
 
   private async executeTurn(userMsgId: string, cleanInput: string): Promise<void> {
     this.busy = true;
+    this.deniedToolsInTurn = [];
     const assistantMsgId = randomUUID();
     const hadWarmSession = Boolean(this.session);
     const sessStartMs = Date.now();
@@ -133,59 +124,44 @@ export class ChatLane {
       tracker = new ChatTurnTracker(session.sessionId, assistantMsgId, this.eventBus, this.observability);
       tracker.recordStep('session', hadWarmSession ? '复用温热会话' : '冷启动 ACP 会话', sessStartMs, this.engine.name);
 
-      this.messageRepo.append({
-        id: userMsgId,
-        sessionId: session.sessionId,
-        role: 'user',
-        content: cleanInput,
-        createdAt: new Date().toISOString(),
-      });
+      this.messageRepo.append({ id: userMsgId, sessionId: session.sessionId, role: 'user', content: cleanInput, createdAt: new Date().toISOString() });
 
       const ctxStartMs = Date.now();
       const activeTasks = this.tasks.listActiveTasks();
+      const dynCaps = this.getDynamicCapabilities?.() ?? [];
       let promptPayload = buildTurnEnvelope(cleanInput, activeTasks);
       const isBootstrap = !this.seeded;
       if (isBootstrap) {
-        const lessons = this.memory.listLessons();
         const bootstrap = buildPartnerBootstrapPrompt({
           coreMemory: this.memory.readCore(),
           activeTasks,
-          capabilities: CHAT_CAPABILITIES,
-          lessons,
+          capabilities: [...CHAT_CAPABILITIES, ...dynCaps],
+          lessons: this.memory.listLessons(),
           handoffSummary: this.handoffSummary,
           slots: this.slots,
         });
         promptPayload = `${bootstrap}\n\n---\n\nUser: ${promptPayload}`;
         this.seeded = true;
+      } else if (dynCaps.length > 0) {
+        promptPayload = `[Runtime capability status: ${dynCaps.map((c) => `${c.id}: ${c.summary}`).join('; ')}]\n\n${promptPayload}`;
       }
-      tracker.recordStep(
-        'context',
-        isBootstrap ? '首次装配记忆槽位' : '增量对话信封',
-        ctxStartMs,
-        `${promptPayload.length} 字符 · 活跃任务 ${activeTasks.length}`,
-        { promptChars: promptPayload.length, bootstrap: isBootstrap, activeTasks: activeTasks.length }
-      );
+      tracker.recordStep('context', isBootstrap ? '首次装配记忆槽位' : '增量对话信封', ctxStartMs, `${promptPayload.length} 字符 · 活跃任务 ${activeTasks.length}`, { promptChars: promptPayload.length, bootstrap: isBootstrap, activeTasks: activeTasks.length });
+
+      const callbacks = {
+        onTextDelta: (delta: string) => this.eventBus.emit('chat.delta', { sessionId: session.sessionId, messageId: assistantMsgId, delta: redactSecrets(delta) }),
+        onThoughtDelta: (delta: string) => tracker!.addThought(delta),
+        onToolUpdate: (id: string, title: string, status: string) => tracker!.addTool(id, title, status),
+      };
 
       const inferStartMs = tracker.emitRunning('inference', '引擎推理', this.engine.name);
-      const result = await session.prompt(promptPayload, {
-        onTextDelta: (delta) => {
-          this.eventBus.emit('chat.delta', { sessionId: session.sessionId, messageId: assistantMsgId, delta: redactSecrets(delta) });
-        },
-        onThoughtDelta: (delta) => tracker!.addThought(delta),
-        onToolUpdate: (toolCallId, title, status) => tracker!.addTool(toolCallId, title, status),
-      });
+      let result = await session.prompt(promptPayload, callbacks);
+      if (!result.text.trim()) result = await this.recoverEmptyReply(session, cleanInput, dynCaps, result, callbacks, tracker);
 
       const tokTotal = (result.inputTokens ?? 0) + (result.outputTokens ?? 0);
-      const inferDetail = [
-        result.model,
-        result.ttftMs !== undefined ? `首字 ${result.ttftMs}ms` : undefined,
-        tokTotal > 0 ? `${tokTotal} tok` : undefined,
-      ].filter(Boolean).join(' · ');
-      tracker.recordStep('inference', '引擎推理完成', inferStartMs, inferDetail, {
-        model: result.model, ttftMs: result.ttftMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens, thoughtTokens: result.thoughtTokens,
-      });
+      const inferDetail = [result.model, result.ttftMs !== undefined ? `首字 ${result.ttftMs}ms` : undefined, tokTotal > 0 ? `${tokTotal} tok` : undefined].filter(Boolean).join(' · ');
+      tracker.recordStep('inference', '引擎推理完成', inferStartMs, inferDetail, { model: result.model, ttftMs: result.ttftMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens, thoughtTokens: result.thoughtTokens });
 
-      const safeReply = redactSecrets(result.text);
+      const safeReply = redactSecrets(result.text.trim() || `我在 L0 只读对话轨无法执行被拦截的操作（${this.deniedToolsInTurn.join(', ') || '无权限工具'}）。如需查看代码、操作浏览器或运行命令，请让我派发到后台 Task Lane 执行。`);
       let artifactPath: string | undefined;
       let storedContent = safeReply;
       if (shouldOffloadArtifact(safeReply)) {
@@ -193,49 +169,24 @@ export class ChatLane {
         storedContent = `${safeReply.slice(0, 1200)}\n\n[Full output offloaded to ${artifactPath}]`;
       }
 
-      this.messageRepo.append({
-        id: assistantMsgId,
-        sessionId: session.sessionId,
-        role: 'assistant',
-        content: storedContent,
-        artifactPath,
-        createdAt: new Date().toISOString(),
-      });
-
+      this.messageRepo.append({ id: assistantMsgId, sessionId: session.sessionId, role: 'assistant', content: storedContent, artifactPath, createdAt: new Date().toISOString() });
       this.billing.record({
-        lane: 'chat',
-        engine: this.engine.name,
-        model: result.model,
+        lane: 'chat', engine: this.engine.name, model: result.model,
         billingMode: this.engine.name.startsWith('acp:') ? 'acp_subscription' : 'api_token',
-        inputTokens: result.inputTokens,
-        outputTokens: result.outputTokens,
-        turns: 1,
-        toolCalls: result.toolCalls,
-        durationMs: result.durationMs,
+        inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: 1, toolCalls: result.toolCalls, durationMs: result.durationMs,
       });
 
       const traceUrl = tracker.finalize(this.engine.name, cleanInput, safeReply, result);
       this.eventBus.emit('chat.done', {
-        sessionId: session.sessionId,
-        messageId: assistantMsgId,
-        content: safeReply,
-        stopReason: result.stopReason,
-        traceId: tracker.traceId,
-        traceUrl,
-        durationMs: result.durationMs,
-        ttftMs: result.ttftMs,
-        inputTokens: result.inputTokens,
-        outputTokens: result.outputTokens,
-        thoughtTokens: result.thoughtTokens,
-        model: result.model,
+        sessionId: session.sessionId, messageId: assistantMsgId, content: safeReply, stopReason: result.stopReason,
+        traceId: tracker.traceId, traceUrl, durationMs: result.durationMs, ttftMs: result.ttftMs,
+        inputTokens: result.inputTokens, outputTokens: result.outputTokens, thoughtTokens: result.thoughtTokens, model: result.model,
       });
 
       this.turnsInSession += 1;
       this.charsInSession += cleanInput.length + safeReply.length;
       this.handoffSummary = `Last user topic: ${cleanInput.slice(0, 200)}\nLast partner response: ${safeReply.slice(0, 300)}`;
-      if (shouldRotateSession(this.turnsInSession, this.charsInSession, this.slots)) {
-        await this.rotateSession('Context watermark reached');
-      }
+      if (shouldRotateSession(this.turnsInSession, this.charsInSession, this.slots)) await this.rotateSession('Context watermark reached');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       tracker?.recordStep('inference', '推理异常', sessStartMs, message, undefined, 'error');
@@ -247,44 +198,59 @@ export class ChatLane {
     }
   }
 
+  private async recoverEmptyReply(
+    session: AgentSessionHandle,
+    cleanInput: string,
+    dynCaps: CapabilityDescriptor[],
+    prev: AgentPromptResult,
+    callbacks: { onTextDelta: (d: string) => void; onThoughtDelta: (d: string) => void; onToolUpdate: (i: string, t: string, s: string) => void },
+    tracker: ChatTurnTracker
+  ): Promise<AgentPromptResult> {
+    const recStart = tracker.emitRunning('recovery', 'L0 拦截后自动续答', this.deniedToolsInTurn[0] || 'empty output');
+    const capNote = dynCaps.map((c) => `${c.id}: ${c.summary}`).join(' | ') || 'none';
+    const deniedNote = this.deniedToolsInTurn.length ? `Blocked tool(s): ${this.deniedToolsInTurn.join('; ')}. ` : '';
+    const recPrompt = `${deniedNote}Do NOT call any shell, terminal, filesystem, or external tools. Current live runtime capabilities: ${capNote}. Answer the user's question directly in Chinese based on this verified status: ${cleanInput}`;
+    const next = await session.prompt(recPrompt, callbacks);
+    tracker.recordStep('recovery', '续答完成', recStart, `${next.durationMs}ms`);
+    return {
+      text: next.text,
+      stopReason: next.stopReason,
+      toolCalls: prev.toolCalls + next.toolCalls,
+      durationMs: prev.durationMs + next.durationMs,
+      ttftMs: prev.ttftMs ?? next.ttftMs,
+      inputTokens: (prev.inputTokens ?? 0) + (next.inputTokens ?? 0),
+      outputTokens: (prev.outputTokens ?? 0) + (next.outputTokens ?? 0),
+      thoughtTokens: (prev.thoughtTokens ?? 0) + (next.thoughtTokens ?? 0),
+      model: next.model ?? prev.model,
+    };
+  }
+
   private async ensureSession(): Promise<AgentSessionHandle> {
     if (this.session) return this.session;
     if (this.ensurePromise) return this.ensurePromise;
     this.ensurePromise = this.engine.createSession({
-      cwd: this.chatRoDir,
-      mcpServers: [this.capabilityServer.getMcpServerConfig()],
-      onPermission: (req) => this.handleL0Permission(req),
+      cwd: this.chatRoDir, mcpServers: [this.capabilityServer.getMcpServerConfig()], onPermission: (req) => this.handleL0Permission(req),
     }).then((handle) => {
-      this.session = handle;
-      this.seeded = false;
-      this.turnsInSession = 0;
-      this.charsInSession = 0;
+      this.session = handle; this.seeded = false; this.turnsInSession = 0; this.charsInSession = 0;
       return handle;
-    }).finally(() => {
-      this.ensurePromise = null;
-    });
+    }).finally(() => { this.ensurePromise = null; });
     return this.ensurePromise;
   }
 
   private async rotateSession(reason: string): Promise<void> {
     const oldId = this.session?.sessionId ?? 'none';
-    if (this.session) {
-      await this.session.close();
-      this.session = null;
-    }
+    if (this.session) { await this.session.close(); this.session = null; }
     const next = await this.ensureSession();
     this.eventBus.emit('chat.rotated', { oldSessionId: oldId, newSessionId: next.sessionId, reason });
   }
 
   private async handleL0Permission(req: PermissionRequest): Promise<PermissionDecision> {
     const tool = `${req.toolName} ${req.title}`.toLowerCase();
-    const isInternalKithTool = tool.includes('kith_') || tool.includes('kith-core');
-    const isReadOnlyKind = req.kind === 'read' || req.kind === 'search';
-
-    if (isInternalKithTool || isReadOnlyKind) {
+    if (tool.includes('kith_') || tool.includes('kith-core') || req.kind === 'read' || req.kind === 'search') {
       const allowOpt = req.options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ?? req.options[0];
       if (allowOpt) return { outcome: 'selected', optionId: allowOpt.optionId };
     }
+    this.deniedToolsInTurn.push(req.title || req.toolName);
     const rejectOpt = req.options.find((o) => o.kind.startsWith('reject'));
     if (rejectOpt) return { outcome: 'selected', optionId: rejectOpt.optionId };
     return { outcome: 'cancelled', reason: 'L0 Chat Lane denies write/shell operations; use kith_dispatch_task.' };

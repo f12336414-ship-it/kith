@@ -226,6 +226,68 @@ test('ChatLane enforces L0 permissions, streams deltas, and rotates warm session
   });
 });
 
+test('ChatLane auto-recovers with non-empty reply when L0 permission denial yields empty output', async () => {
+  await withTempWorkspace(async (ws) => {
+    const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store, bus, false);
+    mem.init();
+    const billing = new BillingService(store);
+    const tasks = new TaskStoreService(store, bus);
+
+    let callNum = 0;
+    const mockEngine = {
+      name: 'mock-recovery',
+      async createSession(opts) {
+        return {
+          sessionId: 'sess_rec',
+          async prompt(_text, cb) {
+            callNum += 1;
+            if (callNum === 1) {
+              await opts.onPermission({
+                sessionId: 'sess_rec',
+                toolName: 'run_shell',
+                title: 'ls -la',
+                kind: 'execute',
+                options: [{ optionId: 'deny', kind: 'reject_once', name: 'Deny' }],
+              });
+              return { text: '', stopReason: 'end_turn', toolCalls: 1, durationMs: 10 };
+            }
+            cb?.onTextDelta?.('当前暂未接入 browser-use 外部 MCP。');
+            return { text: '当前暂未接入 browser-use 外部 MCP。', stopReason: 'end_turn', toolCalls: 0, durationMs: 8 };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+      async dispose() {},
+    };
+
+    const mcpStub = {
+      async start() {},
+      async stop() {},
+      getMcpServerConfig() { return { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:0/mcp', headers: [] }; },
+    };
+
+    const routes = [];
+    const doneEvents = [];
+    bus.on('chat.route', (e) => routes.push(e));
+    bus.on('chat.done', (e) => doneEvents.push(e));
+
+    const chat = new ChatLane(
+      ws, mockEngine, mcpStub, mem, tasks, billing, store, store, bus, undefined, undefined,
+      () => [{ id: 'external_mcp_status', lane: 'task', summary: '外部 MCP: 暂未配置' }]
+    );
+    await chat.sendMessage('目前 browser use 用了吗');
+    assert.equal(callNum, 2);
+    assert.ok(routes.some((r) => r.stage === 'recovery' && r.status === 'done'));
+    assert.match(doneEvents[0].content, /browser-use/);
+
+    await chat.dispose();
+    store.close();
+  });
+});
+
 test('KithMcpServer and WebChannel bind 127.0.0.1, enforce auth, and serve API + static UI', async () => {
   await withTempWorkspace(async (ws) => {
     const store = new SqliteStore(path.join(ws, 'kith.db'), ws);
