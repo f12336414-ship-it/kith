@@ -72,7 +72,7 @@ function sanitizeQqBot(base: QqBotConfig, patch?: Partial<QqBotConfig>): QqBotCo
   };
 }
 
-export const DEFAULT_PERSONA: PersonaSettings = {
+const DEFAULT_PERSONA: PersonaSettings = {
   assistantName: 'Kith',
   userName: '',
   tonePreset: 'default',
@@ -90,7 +90,7 @@ function sanitizePersona(base: PersonaSettings, patch?: Partial<PersonaSettings>
   return { assistantName: assistantName || 'Kith', userName, tonePreset, stylePrompt };
 }
 
-export const DEFAULT_SITE_BINDINGS: SiteBinding[] = [
+const DEFAULT_SITE_BINDINGS: SiteBinding[] = [
   { id: 'github', name: 'GitHub', url: 'https://github.com/', authMode: 'token', secretPrefix: 'GITHUB', note: '推荐配置 Personal Access Token 或网页登录' },
   { id: 'gitee', name: 'Gitee', url: 'https://gitee.com/', authMode: 'token', secretPrefix: 'GITEE', note: '推荐配置私人令牌 (Token) 或网页登录' },
   { id: 'csdn', name: 'CSDN', url: 'https://mp.csdn.net/', authMode: 'browser', secretPrefix: 'CSDN', note: '创作者中心，建议专用浏览器扫码登录' },
@@ -127,7 +127,7 @@ function sanitizeSites(list: SiteBinding[]): SiteBinding[] {
   return out;
 }
 
-export function createDefaultSettings(): KithSettings {
+function createDefaultSettings(): KithSettings {
   return {
     chatEngine: 'acp',
     taskEngine: 'acp',

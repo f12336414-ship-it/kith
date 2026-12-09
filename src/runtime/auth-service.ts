@@ -11,7 +11,7 @@ import type {
   ConnectionTestResult,
 } from '../contracts/settings-types.js';
 
-export const KNOWN_SECRET_KEYS = [
+const KNOWN_SECRET_KEYS = [
   'GEMINI_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',

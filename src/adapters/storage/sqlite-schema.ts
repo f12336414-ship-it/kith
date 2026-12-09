@@ -160,10 +160,41 @@ CREATE TABLE IF NOT EXISTS evolution_runs (
   tier TEXT NOT NULL,
   branch_name TEXT,
   summary TEXT NOT NULL,
+  diff_summary TEXT,
   checks_passed INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL,
   stable_commit TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS workstreams (
+  slug TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  autonomy TEXT NOT NULL DEFAULT 'full',
+  wait_for TEXT,
+  wait_reason TEXT,
+  monitor TEXT,
+  monitor_interval_sec INTEGER NOT NULL DEFAULT 300,
+  monitor_network INTEGER NOT NULL DEFAULT 0,
+  max_turns_per_burst INTEGER NOT NULL DEFAULT 8,
+  platforms_json TEXT NOT NULL DEFAULT '[]',
+  cadence TEXT NOT NULL DEFAULT '',
+  artifact_dir TEXT,
+  skill_ids_json TEXT NOT NULL DEFAULT '[]',
+  keywords_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workstream_runs (
+  workstream_slug TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (workstream_slug, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_workstream_runs_slug
+  ON workstream_runs(workstream_slug, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workstream_runs_task
+  ON workstream_runs(task_id);
 `;

@@ -45,7 +45,7 @@ export function parseToolIdentifier(rawToolName: string): { server: string | nul
   return { server: null, tool: trimmed.toLowerCase() };
 }
 
-export function isExactInternalTool(req: PermissionRequest, allowedTools: ReadonlySet<string>): boolean {
+function isExactInternalTool(req: PermissionRequest, allowedTools: ReadonlySet<string>): boolean {
   if (req.kind && MUTATING_KINDS.has(req.kind)) return false;
   const parsed = parseToolIdentifier(req.toolName);
   if (!parsed) return false;
@@ -53,7 +53,7 @@ export function isExactInternalTool(req: PermissionRequest, allowedTools: Readon
   return allowedTools.has(parsed.tool);
 }
 
-export function isExactExternalMcpTool(req: PermissionRequest, allowedServers: ReadonlySet<string>): boolean {
+function isExactExternalMcpTool(req: PermissionRequest, allowedServers: ReadonlySet<string>): boolean {
   if (allowedServers.size === 0) return false;
   if (req.kind && MUTATING_KINDS.has(req.kind)) return false;
   const parsed = parseToolIdentifier(req.toolName);
@@ -82,7 +82,7 @@ export function extractCommandText(req: PermissionRequest): string {
   return req.toolName || req.title;
 }
 
-export function extractTargetPathList(req: PermissionRequest): string[] {
+function extractTargetPathList(req: PermissionRequest): string[] {
   if (!req.rawInput || typeof req.rawInput !== 'object' || Array.isArray(req.rawInput)) return [];
   const raw = req.rawInput as Record<string, unknown>;
   return PATH_INPUT_KEYS
@@ -131,7 +131,7 @@ function isPathAllowedWithinRoots(
   });
 }
 
-export function isSensitivePathAccess(req: PermissionRequest): boolean {
+function isSensitivePathAccess(req: PermissionRequest): boolean {
   const scope = `${extractTargetPaths(req)} ${extractCommandText(req)} ${req.title}`;
   return SENSITIVE_PATH_RE.test(scope);
 }

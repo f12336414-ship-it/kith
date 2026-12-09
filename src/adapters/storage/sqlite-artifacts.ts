@@ -12,7 +12,7 @@ const IMAGE_MIME: Record<string, string> = {
 };
 const DOC_EXTS = new Set(['.md', '.txt', '.json', '.log', '.csv', '.yml', '.yaml', '.html']);
 
-export function offloadArtifactFile(
+function offloadArtifactFile(
   dbPath: string,
   artifactsDir: string,
   taskOrSessionId: string,
@@ -27,7 +27,7 @@ export function offloadArtifactFile(
   return path.relative(path.dirname(dbPath), fullPath).split(path.sep).join('/');
 }
 
-export function readArtifactFile(dbPath: string, artifactsDir: string, relPath: string): string | null {
+function readArtifactFile(dbPath: string, artifactsDir: string, relPath: string): string | null {
   const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
   const candidate = path.resolve(path.dirname(dbPath), cleaned);
   const root = path.resolve(artifactsDir);
@@ -36,7 +36,7 @@ export function readArtifactFile(dbPath: string, artifactsDir: string, relPath: 
   return fs.readFileSync(candidate, 'utf8');
 }
 
-export function readArtifactBinaryFile(
+function readArtifactBinaryFile(
   dbPath: string,
   artifactsDir: string,
   relPath: string
@@ -49,7 +49,7 @@ export function readArtifactBinaryFile(
   return mime ? { contentType: mime, data: fs.readFileSync(candidate) } : null;
 }
 
-export function listScopedArtifactFiles(
+function listScopedArtifactFiles(
   dbPath: string,
   artifactsDir: string,
   query: ArtifactListQuery

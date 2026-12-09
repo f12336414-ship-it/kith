@@ -43,7 +43,7 @@ function createHarness(ws) {
   return { bus, store, mem, tasks, proactive, skills, workstreams };
 }
 
-test('WorkstreamService parses legacy markdown, scopes tasks/artifacts/skills/wakeup, and isolates explicit projects', async () => {
+test('WorkstreamService parses project markdown, scopes explicit tasks/artifacts/skills/wakeup, and isolates projects', async () => {
   await withTempWs((ws) => {
     const { store, mem, tasks, proactive, workstreams } = createHarness(ws);
 
@@ -75,8 +75,8 @@ test('WorkstreamService parses legacy markdown, scopes tasks/artifacts/skills/wa
       'utf8'
     );
 
-    tasks.dispatchTask({ kind: 'content-ops', title: 'CSDN 第1篇定稿并保存草稿', payload: { topic: 'ep1' } });
-    tasks.dispatchTask({ kind: 'sandbox', title: 'WSL2 Deploy Smoke Test', payload: { sandboxCommand: 'echo ok' } });
+    tasks.dispatchTask({ kind: 'content-ops', title: 'CSDN 第1篇定稿并保存草稿', project: 'x-csdn-ops', payload: { topic: 'ep1' } });
+    tasks.dispatchTask({ kind: 'sandbox', title: 'Unassigned CSDN keyword should not pollute', payload: { sandboxCommand: 'echo ok' } });
     tasks.dispatchTask({ kind: 'research', title: 'Misleading CSDN keyword assigned elsewhere', project: 'other-ops', payload: {} });
 
     proactive.scheduleWakeup({ topicKey: 'csdn-comments', note: '巡检 CSDN 首篇评论区', wakeAtIso: '2026-12-10T09:00:00.000Z' });

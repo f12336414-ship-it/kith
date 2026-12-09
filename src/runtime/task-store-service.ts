@@ -89,11 +89,7 @@ export class TaskStoreService {
     };
 
     this.taskRepo.create(task);
-    const rawProject = typeof mergedPayload.project === 'string'
-      ? mergedPayload.project
-      : typeof mergedPayload.workstream === 'string'
-        ? mergedPayload.workstream
-        : '';
+    const rawProject = typeof mergedPayload.project === 'string' ? mergedPayload.project : '';
     const projectSlug = rawProject.trim() ? path.basename(rawProject.trim().replace(/\.md$/i, '')).toLowerCase() : '';
     if (projectSlug) {
       this.workstreamRepo?.linkTask(projectSlug, task.id);

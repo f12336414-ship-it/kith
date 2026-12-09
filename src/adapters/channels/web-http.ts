@@ -27,7 +27,7 @@ export interface WebRouteModule {
   handle: (ctx: WebRouteContext) => Promise<boolean> | boolean;
 }
 
-export const SESSION_COOKIE_NAME = 'kith_session';
+const SESSION_COOKIE_NAME = 'kith_session';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -68,7 +68,7 @@ export async function readJsonBody(req: IncomingMessage): Promise<Record<string,
   }
 }
 
-export function safeTokenEquals(actual: string | undefined, expected: string): boolean {
+function safeTokenEquals(actual: string | undefined, expected: string): boolean {
   if (!actual || !expected) return false;
   const a = Buffer.from(actual, 'utf8');
   const b = Buffer.from(expected, 'utf8');
@@ -76,7 +76,7 @@ export function safeTokenEquals(actual: string | undefined, expected: string): b
   return timingSafeEqual(a, b);
 }
 
-export function parseCookies(header?: string): Record<string, string> {
+function parseCookies(header?: string): Record<string, string> {
   const out: Record<string, string> = {};
   if (!header) return out;
   for (const part of header.split(';')) {

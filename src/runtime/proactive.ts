@@ -10,7 +10,7 @@ import type {
 } from '../contracts/runtime-types.js';
 import { MemoryService } from '../domain/memory/memory-service.js';
 
-export const DEFAULT_QUIET_GATE: QuietGateConfig = {
+const DEFAULT_QUIET_GATE: QuietGateConfig = {
   quietStartHour: 23,
   quietEndHour: 8,
   maxDailyNonUrgent: 3,

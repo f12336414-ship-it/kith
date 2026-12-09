@@ -22,7 +22,6 @@ import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
 import { SignalWatcher } from '../dist/adapters/signals/signal-watcher.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { LATEST_SCHEMA_VERSION, runSqliteMigrations } from '../dist/adapters/storage/sqlite-migrations.js';
-import { SCHEMA_SQL } from '../dist/adapters/storage/sqlite-schema.js';
 import { CLI_PROVIDERS } from '../dist/contracts/cli-providers.js';
 import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
@@ -442,14 +441,13 @@ test('Permission policy blocks title substring spoofing, sensitive reads, and en
   });
 });
 
-test('Architecture extensions: SQLite migration v1->v3, single-item Workstream lookup, EngineRegistry, CLI_PROVIDERS, SignalSource, and AuthService single reset', async () => {
+test('Architecture extensions: SQLite schema versioning, single-item Workstream lookup, EngineRegistry, CLI_PROVIDERS, SignalSource, and AuthService single reset', async () => {
   await withTempWs(async (ws) => {
-    // 1. Simulate legacy v0/v1 DB without diff_summary or workstreams tables
-    const dbPath = path.join(ws, 'legacy.db');
+    // 1. Fresh DB initializes clean v1 baseline schema idempotently
+    const dbPath = path.join(ws, 'init.db');
     const raw = new DatabaseSync(dbPath);
-    raw.exec(SCHEMA_SQL);
-    const migratedVer = runSqliteMigrations(raw);
-    assert.equal(migratedVer, LATEST_SCHEMA_VERSION);
+    assert.equal(runSqliteMigrations(raw), LATEST_SCHEMA_VERSION);
+    assert.equal(runSqliteMigrations(raw), LATEST_SCHEMA_VERSION);
     const evoCols = raw.prepare('PRAGMA table_info(evolution_runs);').all().map((r) => String(r.name));
     assert.ok(evoCols.includes('diff_summary'));
     const wsTables = raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('workstreams','workstream_runs')").all();

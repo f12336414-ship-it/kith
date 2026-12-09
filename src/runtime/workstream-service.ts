@@ -93,7 +93,7 @@ export class WorkstreamService {
       if (task.status !== 'queued' && task.status !== 'running') continue;
       try {
         const p = JSON.parse(task.payloadJson) as Record<string, unknown>;
-        const raw = typeof p.project === 'string' ? p.project : typeof p.workstream === 'string' ? p.workstream : '';
+        const raw = typeof p.project === 'string' ? p.project : '';
         if (raw.trim()) activeSlugs.add(path.basename(raw.trim().replace(/\.md$/i, '')).toLowerCase());
       } catch {}
     }
@@ -107,7 +107,6 @@ export class WorkstreamService {
     const linkedBySlug = this.deps.workstreamRepo.listTaskIdsBySlug();
     const allLinkedIds = [...new Set([...linkedBySlug.values()].flat())];
     const linkedMap = new Map(this.deps.tasks.listTasksByIds(allLinkedIds).map((t) => [t.id, t]));
-    const legacyTasks = this.deps.tasks.listTasks(100);
     const allSkills = this.deps.skills.listSkills();
     const topics = this.deps.proactive.listState().topics;
 
@@ -116,7 +115,7 @@ export class WorkstreamService {
         const explicitTasks = (linkedBySlug.get(entry.slug.toLowerCase()) ?? [])
           .map((id) => linkedMap.get(id))
           .filter((t): t is NonNullable<typeof t> => Boolean(t));
-        return buildWorkstreamRecord(entry, explicitTasks, legacyTasks, allSkills, topics, this.deps.artifacts);
+        return buildWorkstreamRecord(entry, explicitTasks, allSkills, topics, this.deps.artifacts);
       })
       .sort(
         (a, b) =>
@@ -133,10 +132,9 @@ export class WorkstreamService {
 
     const linkedIds = this.deps.workstreamRepo.listTaskIds(entry.slug.toLowerCase(), 100);
     const linkedTasks = this.deps.tasks.listTasksByIds(linkedIds);
-    const legacyTasks = this.deps.tasks.listTasks(100);
     const allSkills = this.deps.skills.listSkills();
     const topics = this.deps.proactive.listState().topics;
-    return buildWorkstreamRecord(entry, linkedTasks, legacyTasks, allSkills, topics, this.deps.artifacts);
+    return buildWorkstreamRecord(entry, linkedTasks, allSkills, topics, this.deps.artifacts);
   }
 
   createWorkstream(input: CreateWorkstreamInput): WorkstreamRecord {

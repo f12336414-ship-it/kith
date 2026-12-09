@@ -12,7 +12,7 @@ import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry, WorkstreamM
 import { extractProjectSections, parseFrontmatter, serializeFrontmatter } from '../domain/memory/frontmatter.js';
 
 const ACTIVE_TASK_STATUSES = new Set(['queued', 'running', 'waiting_approval', 'needs_human_check']);
-export const VALID_STATUSES = new Set<WorkstreamStatus>(['active', 'paused', 'done', 'archived']);
+const VALID_STATUSES = new Set<WorkstreamStatus>(['active', 'paused', 'done', 'archived']);
 export const VALID_AUTONOMY = new Set<WorkstreamAutonomy>(['full', 'draft', 'manual']);
 export const STATUS_ORDER: Record<WorkstreamStatus, number> = { active: 0, paused: 1, done: 2, archived: 3 };
 
@@ -21,11 +21,11 @@ const STOP_WORDS = new Set([
   'default', 'test', 'dev', 'app', 'auto', 'bot', 'agent', 'ai', 'kith',
 ]);
 
-export function splitCsv(raw?: string): string[] {
+function splitCsv(raw?: string): string[] {
   return raw ? [...new Set(raw.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean))] : [];
 }
 
-export function extractKeywords(
+function extractKeywords(
   slug: string,
   platforms: string[],
   artifactDir: string | undefined,
@@ -40,7 +40,7 @@ export function extractKeywords(
   return out;
 }
 
-export function matchesKeywords(text: string, keywords: string[]): boolean {
+function matchesKeywords(text: string, keywords: string[]): boolean {
   if (!text || !keywords.length) return false;
   const lower = text.toLowerCase();
   return keywords.some((kw) =>
@@ -50,21 +50,7 @@ export function matchesKeywords(text: string, keywords: string[]): boolean {
   );
 }
 
-function parseTaskPayload(payloadJson: string): Record<string, unknown> {
-  try {
-    const v = JSON.parse(payloadJson);
-    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
-}
-
-export function matchesLegacyTaskKeywords(task: TaskRecord, payload: Record<string, unknown>, keywords: string[]): boolean {
-  const skillText = Array.isArray(payload.skillIds) ? payload.skillIds.filter((s) => typeof s === 'string').join(' ') : '';
-  return matchesKeywords(`${task.title} ${task.kind} ${skillText}`, keywords);
-}
-
-export function resolveWakeupForWorkstream(
+function resolveWakeupForWorkstream(
   slug: string,
   keywords: string[],
   topics: ProactiveStateRecord[]
@@ -146,7 +132,6 @@ export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry): WorkstreamM
 export function buildWorkstreamRecord(
   entry: ProjectMemoryEntry,
   linkedTasks: TaskRecord[],
-  legacyCandidates: TaskRecord[],
   allSkills: SkillSummary[],
   topics: ProactiveStateRecord[],
   artifacts: ArtifactPort
@@ -156,20 +141,7 @@ export function buildWorkstreamRecord(
   const { title, focus, progress, nextStep } = extractProjectSections(body, entry.slug);
   const status = row.status as WorkstreamStatus;
   const autonomy = row.autonomy as WorkstreamAutonomy;
-
-  const byId = new Map<string, TaskRecord>();
-  for (const t of linkedTasks) byId.set(t.id, t);
-  for (const task of legacyCandidates) {
-    if (byId.has(task.id)) continue;
-    const payload = parseTaskPayload(task.payloadJson);
-    const explicit = typeof payload.project === 'string' ? payload.project : typeof payload.workstream === 'string' ? payload.workstream : '';
-    if (explicit.trim()) {
-      if (explicit.trim().replace(/\.md$/i, '').toLowerCase() === row.slug.toLowerCase()) byId.set(task.id, task);
-      continue;
-    }
-    if (matchesLegacyTaskKeywords(task, payload, row.keywords)) byId.set(task.id, task);
-  }
-  const matchedTasks = [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const matchedTasks = [...linkedTasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
   const nextWakeup = resolveWakeupForWorkstream(row.slug, row.keywords, topics);
   const phase: WorkstreamPhase =

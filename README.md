@@ -12,7 +12,7 @@ Kith 是一个单一入口、可持续演进的长期个人 AI 伙伴运行时�
   - **Task Lanes（`fast` / `workspace` / `heavy`）**：默认 `heavy=1` 并发、字典序资源锁与 TTL 续期、人工审批暂停自动释放锁、启动崩溃对账（`needs_human_check`）。
 - **可追溯记忆与 Git 时光机**
   - `workspace/memory/` 使用原子写（`tmp -> fsync -> rename`）与独立 Git 仓库管理 `core.md`、`inbox.md`、`projects/*.md`，支持历史查看、Diff 与回滚。
-  - SQLite WAL 单写者 + `PRAGMA user_version` 事务迁移（v1→v3）+ FTS5 全文检索 + 4KB 大输出自动卸载至 `workspace/artifacts/` + 90 天热数据归档至月度冷库。
+  - SQLite WAL 单写者 + `PRAGMA user_version` 事务迁移基线 + FTS5 全文检索 + 4KB 大输出自动卸载至 `workspace/artifacts/` + 90 天热数据归档至月度冷库。
 - **长期工作流（Workstreams）与 0-Token 监听**
   - `workstreams` 与 `workstream_runs` 落表持久化，摘要与 60s 监听轮询直接读取 SQLite 索引，避免全量扫描产物目录。
   - 支持多步连续推进熔断（`maxTurnsPerBurst`）、事件去重、定时唤醒（`wake_when`）、以及在受限容器内运行的 0-Token 监听脚本（默认断网，按需显式开启 `monitorNetwork`）。

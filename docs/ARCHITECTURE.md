@@ -49,7 +49,7 @@ flowchart LR
   - `SqliteEvolutionStore`（演化记录）
   - `SqliteWorkstreamStore`（`workstreams` 与 `workstream_runs` 关联表）
   - `SqliteArtifactStore` / `SqliteArchive`（产物读写与 90 天冷归档）
-- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行（当前版本 `v3`）。
+- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行（当前整洁基线 `v1`）。
 
 ### 数据表归属（单职责表所有权）
 
@@ -58,7 +58,7 @@ flowchart LR
 | `runtime/chat-lane` | `messages` | 对话时间线（超过 90 天归档至月度冷库 `workspace/archive/YYYY-MM.db`） |
 | `runtime/task-lane` | `tasks`, `approvals` | 任务状态机（`queued/running/waiting_approval/needs_human_check/done/failed/cancelled`）、幂等键去重、检查点、人工审批记录、0-Token `TaskReceipt` |
 | `runtime/resource-lock` | `resource_locks` | 字典序细粒度互斥锁（TTL 自动过期、审批暂停自动释放） |
-| `runtime/proactive` | `seen_signals`, `proactive_items` | 外部信号游标去重、主题显著性评分、`wake_when` 定时唤醒与静默窗口投递 |
+| `runtime/proactive` | `seen_signals` | 外部信号游标去重、主题显著性评分、`wake_when` 定时唤醒与静默窗口投递 |
 | `runtime/workstream-*` | `workstreams`, `workstream_runs` | 长期工作流结构化元数据索引与 `task_id` 显式关联表（消除全盘扫描与读时写库） |
 | `domain/memory` | `memory_fts`, `lessons` | `workspace/memory/*.md` 的 FTS5 检索索引 + 经验库（含溯源 `source_task_id`、`superseded`、`hit_count` upsert） |
 | `domain/billing` | `usage_ledger` | API Token 与 ACP 步数/耗时双模账本 |

@@ -8,7 +8,7 @@ import { toZodRawShape } from './internal-tools.js';
 
 type ToolLane = 'chat' | 'task';
 
-export function filterToolSpecsForLane(specs: readonly InternalToolSpec[], lane: ToolLane): InternalToolSpec[] {
+function filterToolSpecsForLane(specs: readonly InternalToolSpec[], lane: ToolLane): InternalToolSpec[] {
   return specs.filter((spec) => spec.lane === 'both' || spec.lane === lane);
 }
 
@@ -158,12 +158,6 @@ export class KithMcpServer implements CapabilityServerPort {
     if (pathname === '/mcp/task') {
       const taskAuth = this.resolveTaskToken(authHeader);
       return taskAuth.matched ? { lane: 'task', taskId: taskAuth.taskId } : 'unauthorized';
-    }
-    if (pathname === '/mcp') {
-      if (this.tokenMatches(authHeader, this.chatToken)) return { lane: 'chat' };
-      const taskAuth = this.resolveTaskToken(authHeader);
-      if (taskAuth.matched) return { lane: 'task', taskId: taskAuth.taskId };
-      return 'unauthorized';
     }
     return 'not_found';
   }

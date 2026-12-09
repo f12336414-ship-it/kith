@@ -17,7 +17,7 @@ const FALLBACK_IDENTITY = [
   'Speak naturally—do not expose internal tool names or architecture jargon unless asked.',
 ].join('\n');
 
-export function truncateToTokenBudget(text: string, maxTokens: number): string {
+function truncateToTokenBudget(text: string, maxTokens: number): string {
   const maxChars = Math.max(0, maxTokens * CHARS_PER_TOKEN);
   if (text.length <= maxChars) return text;
   if (maxChars <= 24) return text.slice(0, maxChars);

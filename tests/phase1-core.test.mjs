@@ -58,7 +58,7 @@ test('SqliteStorage configures WAL + incremental vacuum, dedupes tasks, offloads
 
     assert.equal(String(store.getPragma('journal_mode')).toLowerCase(), 'wal');
     assert.equal(Number(store.getPragma('auto_vacuum')), 2);
-    assert.ok(store.getSchemaVersion() >= 3);
+    assert.ok(store.getSchemaVersion() >= 1);
 
     const first = tasks.dispatchTask({ kind: 'research', title: 'Check A', payload: { url: 'https://a.test' } });
     const second = tasks.dispatchTask({ kind: 'research', title: 'Check A', payload: { url: 'https://a.test' } });
