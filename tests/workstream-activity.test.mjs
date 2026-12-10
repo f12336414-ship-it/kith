@@ -786,7 +786,9 @@ test('ToastNotifier WSL helper & ProactiveEngine direct urgent notice lifecycle 
 
   const encoded = buildToastEncodedCommand('📧 收到新邮件', "内容含 '单引号' 与 $(shell)", 'urgent');
   const decoded = Buffer.from(encoded, 'base64').toString('utf16le');
-  assert.match(decoded, /ShowBalloonTip\(8000\)/);
+  assert.match(decoded, /ToastNotificationManager/);
+  assert.match(decoded, /SecurityElement\]::Escape/);
+  assert.match(decoded, /duration="long"/);
   assert.equal(decoded.includes('$(shell)'), false);
 
   await withTempDir(async (ws) => {
