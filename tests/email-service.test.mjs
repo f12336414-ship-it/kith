@@ -524,3 +524,58 @@ test('WebChannel /api/emails supports multi-account bind, default switch, live t
     }
   });
 });
+
+test('builtin:email suppresses AI wakeup for automated invoice/noreply emails while keeping 0-token direct notify', async () => {
+  const { runBuiltinEmailMonitor, isLowValueAutomatedEmail } = await import('../dist/runtime/builtin-email-monitor.js');
+  const { WorkstreamMonitorRunner } = await import('../dist/runtime/workstream-monitor.js');
+  const { createSqliteStorage } = await import('../dist/adapters/storage/sqlite-database.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-emailmon-'));
+  try {
+    const store = createSqliteStorage(path.join(tmp, 'kith.db'), tmp);
+    const mailLists = [
+      [{ uid: 1, subject: 'Old baseline', from: 'a@example.com', date: '2026-12-09', seen: true }],
+      [{ uid: 1, subject: 'Old baseline', from: 'a@example.com', date: '2026-12-09', seen: true }, { uid: 2, subject: 'Your Microsoft invoice G100', from: 'microsoft-noreply@microsoft.com', date: '2026-12-10', seen: false }],
+      [{ uid: 1, subject: 'Old baseline', from: 'a@example.com', date: '2026-12-09', seen: true }, { uid: 2, subject: 'Your Microsoft invoice G100', from: 'microsoft-noreply@microsoft.com', date: '2026-12-10', seen: false }, { uid: 3, subject: '项目合作咨询', from: 'alice@partner.com', date: '2026-12-10', seen: false }],
+    ];
+    let callIdx = 0;
+    const mockEmail = {
+      listAccounts: () => [{ id: 'acc_qq', email: 'me@qq.com', label: 'QQ', hasPassword: true, provider: 'qq', imapHost: 'imap.qq.com', imapPort: 993, smtpHost: 'smtp.qq.com', smtpPort: 465, isDefault: true, secure: true }],
+      listMessages: async () => ({ account: 'me@qq.com', folder: 'INBOX', messages: mailLists[Math.min(callIdx++, mailLists.length - 1)] }),
+    };
+
+    assert.equal(isLowValueAutomatedEmail({ from: 'microsoft-noreply@microsoft.com', subject: 'Invoice' }), true);
+    assert.equal(isLowValueAutomatedEmail({ from: 'alice@partner.com', subject: '项目合作咨询' }), false);
+
+    // First call -> baseline only
+    const r0 = await runBuiltinEmailMonitor('email-ops', 'builtin:email', mockEmail, store.proactive);
+    assert.equal(r0.triggered, false);
+
+    // Second call -> automated invoice -> notify triggered, shouldWakeWorker false
+    const directNotices = [];
+    const taskTriggers = [];
+    const runner = new WorkstreamMonitorRunner({
+      workspaceDir: tmp,
+      sandbox: { name: 'noop', exec: async () => ({ exitCode: 0, stdout: '', stderr: '', timedOut: false }) },
+      proactiveRepo: store.proactive,
+      email: mockEmail,
+      listMonitorTargets: () => [{ slug: 'email-ops', title: 'Email', status: 'active', autonomy: 'full', monitor: 'builtin:email', monitorIntervalSec: 1, isRunning: false }],
+      onTrigger: (slug, summary) => { taskTriggers.push({ slug, summary }); return true; },
+      onDirectNotify: (slug, title, body) => directNotices.push({ slug, title, body }),
+    });
+    const woke1 = await runner.tick(100_000);
+    assert.equal(woke1, 0);
+    assert.equal(directNotices.length, 1);
+    assert.match(directNotices[0].body, /Microsoft invoice/);
+    assert.equal(taskTriggers.length, 0);
+
+    // Third call -> human email -> notifies AND wakes worker
+    const woke2 = await runner.tick(200_000);
+    assert.equal(woke2, 1);
+    assert.equal(directNotices.length, 2);
+    assert.equal(taskTriggers.length, 1);
+    assert.match(taskTriggers[0].summary, /项目合作咨询/);
+    store.close();
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+  }
+});

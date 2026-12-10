@@ -11,6 +11,7 @@ const SIMPLE_CHAT_RE =
   /(进度|状态|你好|在吗|谢谢|取消|停止|确认|批准|放行|行|可以|ok|yes|no|hi|hello)/i;
 const DEEP_TASK_RE =
   /(code|edit|refactor|architect|debug|audit|research|write|article|draft|深度|重构|排查|起草|撰写|梳理)/i;
+const ROUTINE_WS_RE = /(新邮件|邮件|巡检|通知|状态|监控|email|monitor|notify|check|status)/i;
 
 /**
  * Classifies a Chat Lane user turn into low / medium / high reasoning effort.
@@ -36,14 +37,17 @@ export function classifyTaskEffort(
   kind: string,
   title: string,
   queueProfile: TaskQueueProfile,
-  payloadChars = 0
+  objectiveChars = 0
 ): EffortDecision {
   const summary = `${kind} ${title}`;
-  if (queueProfile === 'heavy' || payloadChars > 600 || DEEP_TASK_RE.test(summary)) {
+  if (queueProfile === 'heavy' || objectiveChars > 1800 || DEEP_TASK_RE.test(summary)) {
     return { tier: 'high', reason: queueProfile === 'heavy' ? 'heavy queue' : 'deep execution' };
   }
-  if (queueProfile === 'fast' && payloadChars <= 200 && title.trim().length <= 40) {
+  if (queueProfile === 'fast' && objectiveChars <= 300 && title.trim().length <= 60) {
     return { tier: 'low', reason: 'lightweight fast task' };
+  }
+  if (kind === 'workstream-step' && ROUTINE_WS_RE.test(title)) {
+    return { tier: 'low', reason: 'routine workstream check' };
   }
   return { tier: 'medium', reason: 'routine workspace task' };
 }

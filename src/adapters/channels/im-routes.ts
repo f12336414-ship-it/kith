@@ -10,6 +10,7 @@ const QQ_STATUS_FALLBACK: QqBotStatus = {
   mode: 'websocket',
   sandbox: false,
   connected: false,
+  pairedCount: 0,
   webhookPath: '/api/channels/qqbot/webhook',
 };
 
@@ -38,6 +39,11 @@ export function bindImChannelRoutes(opts: {
       if (method === 'POST' && p === '/api/channels/qqbot/test') {
         if (!qqBot) sendJson(501, { error: 'QQBot test unavailable' });
         else sendJson(200, await qqBot.testConnection());
+        return true;
+      }
+      if (method === 'POST' && p === '/api/channels/qqbot/test-notify') {
+        if (!qqBot) sendJson(501, { error: 'QQBot notify unavailable' });
+        else sendJson(200, await qqBot.sendTestNotify());
         return true;
       }
       if (method === 'POST' && p === '/api/channels/qqbot/webhook') {

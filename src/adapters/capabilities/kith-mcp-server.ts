@@ -47,8 +47,12 @@ export class KithMcpServer implements CapabilityServerPort {
           { description: spec.description, inputSchema: toZodRawShape(spec.parameters) },
           async (args) => {
             const output = await spec.execute(args as Record<string, unknown>, execCtx);
+            const compact = JSON.stringify(output);
+            const truncated = spec.name !== 'kith_context_expand' && compact.length > 12_000
+              ? `${compact.slice(0, 12_000)}\n...[truncated for token budget]`
+              : compact;
             return {
-              content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
+              content: [{ type: 'text', text: truncated }],
             };
           }
         );

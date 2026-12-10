@@ -113,6 +113,14 @@ export async function executeSandboxTask(
   return { ok, summary: safeCombined.slice(0, 500), artifactPath };
 }
 
+const DIAG_WEB_RE = /browser|web|csdn|twitter|\bx\b|网页|浏览器|登录|发帖|发布/i;
+
+function resolveTaskMcpTags(task: TaskRecord, payload: Record<string, unknown>): string[] | undefined {
+  if (Array.isArray(payload.mcpTags)) return payload.mcpTags.filter((s): s is string => typeof s === 'string');
+  if ((task.kind === 'diagnostics' || task.kind === 'email') && !DIAG_WEB_RE.test(task.title)) return [];
+  return undefined;
+}
+
 export async function executeWorkerTask(
   deps: TaskExecutorDeps,
   task: TaskRecord,
@@ -132,7 +140,7 @@ export async function executeWorkerTask(
   if (workstreamSandboxDir) deps.onSandboxDirReady?.(task.id, workstreamSandboxDir);
 
   const skillIds = Array.isArray(payload.skillIds) ? payload.skillIds.filter((s): s is string => typeof s === 'string') : [];
-  const mcpTags = Array.isArray(payload.mcpTags) ? payload.mcpTags.filter((s): s is string => typeof s === 'string') : undefined;
+  const mcpTags = resolveTaskMcpTags(task, payload);
   const loadedSkills = skillIds.map((id) => deps.skills.readSkill(id)).filter((s) => s !== null);
   const mcpServers = [
     deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }),
@@ -156,17 +164,20 @@ export async function executeWorkerTask(
   deps.onSessionReady(task.id, session);
 
   try {
-    const effort = classifyTaskEffort(task.kind, task.title, task.queueProfile, task.payloadJson.length);
+    const objectiveChars = typeof payload.objective === 'string' ? payload.objective.length : task.title.length;
+    const effort = classifyTaskEffort(task.kind, task.title, task.queueProfile, objectiveChars);
     const effortModel = await session.setEffort?.(effort.tier);
     traceEvents.push({ step: 'effort', tier: effort.tier, model: effortModel, reason: effort.reason });
 
     const toolList = deps.taskToolNames?.length ? deps.taskToolNames.join(', ') : 'kith-core tools';
+    const maxToolSteps = Math.min(80, Math.max(10, typeof payload.maxToolSteps === 'number' ? Math.floor(payload.maxToolSteps) : 45));
     const promptParts = [
       `Execute Task [${task.id}] (${task.kind}): ${task.title}`,
       `Payload: ${JSON.stringify(payload)}`,
       `You have Task Lane access to kith-core tools (${toolList}) and enabled external MCPs.`,
       'When a website requires login, QR scan, SMS code, or CAPTCHA, call `kith_request_login` with `waitForCompletion: true` so Kith opens the login modal and dedicated browser directly—never tell the user to run Chrome CLI commands manually, and never fabricate results or bypass login/CAPTCHA.',
       'Efficiency First: Evaluate the fastest, simplest, most reliable way to solve the problem BEFORE acting. Prefer existing `kith_*` capabilities and enabled external MCPs (`browser-use`/`playwright`, `kith_email_*`, `kith_memory_*`, `kith_schedule_wakeup`); do NOT default to writing custom scripts unless existing tools/MCPs cannot handle a genuinely repeatable workflow.',
+      `Token Discipline: Keep tool calls under ${maxToolSteps} steps; avoid redundant \`kith_memory_search\` / \`kith_email_list\` calls, and read large source files by targeted line ranges instead of whole files.`,
       ...(workstreamSandboxDir && rawSandboxDir
         ? [`Dedicated Worker Sandbox: You have full auto-approved permissions inside your isolated sandbox dir \`${rawSandboxDir}\` (\`kith_sandbox_exec\` with workDir="${rawSandboxDir}", and file edit/move/delete inside it without prompting the user). Still keep kith.db, secrets.env, and config/ untouched.`]
         : []),
@@ -183,6 +194,7 @@ export async function executeWorkerTask(
     let lastThoughtAt = 0;
     let thoughtSteps = 0;
     let toolSteps = 0;
+    let budgetAborted = false;
     const toolCalls: Array<{ id: string; title: string; status: string; timestamp: string }> = [];
     let res;
     try {
@@ -194,6 +206,11 @@ export async function executeWorkerTask(
             toolSteps += 1;
             traceEvents.push({ step: 'tool', at: nowIso, title, status });
             toolCalls.push({ id: tid || `tc_${toolSteps}`, title, status, timestamp: nowIso });
+            if (!budgetAborted && toolSteps >= maxToolSteps) {
+              budgetAborted = true;
+              traceEvents.push({ step: 'tool_budget_exceeded', limit: maxToolSteps });
+              void session.cancel().catch(() => undefined);
+            }
           }
           deps.taskRepo.updateCheckpoint(task.id, JSON.stringify({ stage: 'tool', detail, updatedAt: nowIso }));
           deps.eventBus.emit('task.progress', { taskId: task.id, stage: 'tool', detail });

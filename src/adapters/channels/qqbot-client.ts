@@ -246,3 +246,20 @@ export function extractQqInbound(
   }
   return null;
 }
+
+export function extractQqFriendAdd(eventType: string, d: Record<string, unknown>): string | null {
+  if (eventType !== 'FRIEND_ADD') return null;
+  const openId = String(d.openid ?? d.user_openid ?? '').trim();
+  return openId || null;
+}
+
+export const FALLBACK_QQ_CONFIG: QqBotConfig = {
+  enabled: false,
+  mode: 'websocket',
+  appId: '',
+  appSecretName: 'QQBOT_APP_SECRET',
+  sandbox: false,
+  allowedOpenIds: [],
+  allowGroupAt: false,
+  notifyEnabled: true,
+};

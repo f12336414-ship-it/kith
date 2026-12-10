@@ -73,6 +73,7 @@ export interface QqBotStatus {
   mode: QqBotMode;
   sandbox: boolean;
   connected: boolean;
+  pairedCount?: number;
   webhookPath: string;
   lastError?: string;
   lastEventAt?: string;

@@ -12,6 +12,7 @@ import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import {
+  inferWorkstreamMcpTags,
   parseWorkstreamNextAction,
   resolveMonitorCommand,
   stripWorkstreamNextBlock,
@@ -97,6 +98,8 @@ test('parseWorkstreamNextAction and stripWorkstreamNextBlock handle kith-next fe
   assert.equal(resolveMonitorCommand('../secrets.env'), null);
   assert.equal(resolveMonitorCommand('a;rm -rf /'), null);
   assert.equal(resolveMonitorCommand('tools/csdn/mon.mjs')?.image, 'node:24.13.0-bookworm-slim');
+  assert.deepEqual(inferWorkstreamMcpTags({ platforms: ['email', '163', 'qq'] }), []);
+  assert.deepEqual(inferWorkstreamMcpTags({ platforms: ['CSDN', 'X'] }), ['browser', 'web']);
 });
 
 const wrapNext = (body, nextObj) => `${body}\n\`\`\`kith-next\n${JSON.stringify(nextObj)}\n\`\`\``;

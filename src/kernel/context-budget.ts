@@ -2,14 +2,14 @@ import type { PersonaSettings } from '../contracts/settings-types.js';
 import type { CapabilityDescriptor, ChatMessage, ContextSlotConfig, LessonRecord, TaskRecord } from '../contracts/types.js';
 
 export const DEFAULT_CONTEXT_SLOTS: ContextSlotConfig = {
-  identityTokens: 500,
-  coreMemoryTokens: 1500,
-  dynamicScopeTokens: 2000,
-  maxSessionTurns: 24,
-  maxSessionChars: 48_000,
-  recentTailChars: 6000,
-  compactTriggerChars: 28_000,
-  singleMsgFoldChars: 1400,
+  identityTokens: 400,
+  coreMemoryTokens: 1200,
+  dynamicScopeTokens: 1200,
+  maxSessionTurns: 16,
+  maxSessionChars: 32_000,
+  recentTailChars: 3600,
+  compactTriggerChars: 16_000,
+  singleMsgFoldChars: 1000,
 };
 
 const CHARS_PER_TOKEN = 4;

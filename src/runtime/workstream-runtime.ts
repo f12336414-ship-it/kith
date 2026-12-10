@@ -6,7 +6,7 @@ import type { ProactiveSignalInput, UpdateWorkstreamInput, WorkstreamRecord } fr
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
 import { WorkstreamMonitorRunner } from './workstream-monitor.js';
-import { parseWorkstreamNextAction } from './workstream-protocol.js';
+import { inferWorkstreamMcpTags, parseWorkstreamNextAction } from './workstream-protocol.js';
 import { WorkstreamService } from './workstream-service.js';
 
 export type WorkstreamTriggerSource = 'continue' | 'wakeup' | 'monitor' | 'webhook' | 'login' | 'capability' | 'signal' | 'user' | 'retry';
@@ -141,12 +141,9 @@ export class WorkstreamRuntime {
       skillIds: ws.skills.map((s) => s.id),
       forceRerun: true,
       payload: {
-        project: ws.slug,
-        autonomy: ws.autonomy,
-        sandboxDir: `sandbox/workstreams/${ws.slug}`,
-        burstTurn: opts.burstTurn ?? 0,
-        retryCount: opts.retryCount ?? 0,
-        artifactDir: ws.artifactDir,
+        project: ws.slug, autonomy: ws.autonomy, sandboxDir: `sandbox/workstreams/${ws.slug}`,
+        burstTurn: opts.burstTurn ?? 0, retryCount: opts.retryCount ?? 0, artifactDir: ws.artifactDir,
+        mcpTags: inferWorkstreamMcpTags(ws),
         trigger: { source: opts.source, summary: opts.summary, data: opts.data, at: new Date().toISOString() },
         objective: opts.summary,
       },

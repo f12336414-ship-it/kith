@@ -1,6 +1,6 @@
 import type { ChannelPort, NotifierPort, SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import type { ConnectionTestResult, QqBotConfig, QqBotStatus } from '../../contracts/settings-types.js';
-import { QqBotClient, type QqTarget, extractQqInbound, signQqWebhookChallenge, splitQqText, verifyQqWebhookSignature } from './qqbot-client.js';
+import { FALLBACK_QQ_CONFIG, QqBotClient, type QqTarget, extractQqFriendAdd, extractQqInbound, signQqWebhookChallenge, splitQqText, verifyQqWebhookSignature } from './qqbot-client.js';
 import { QqGatewayClient, type QqSocketLike } from './qqbot-gateway.js';
 
 export type { QqSocketLike };
@@ -17,18 +17,8 @@ export interface QqBotChannelDeps {
   reconnectBaseMs?: number;
 }
 
-const FALLBACK_QQ_CONFIG: QqBotConfig = {
-  enabled: false,
-  mode: 'websocket',
-  appId: '',
-  appSecretName: 'QQBOT_APP_SECRET',
-  sandbox: false,
-  allowedOpenIds: [],
-  allowGroupAt: false,
-  notifyEnabled: true,
-};
-
-const PASSIVE_WINDOW_MS = 55 * 60_000;
+const PASSIVE_WINDOW_MS = 4.5 * 60_000;
+const PAIR_WELCOME_TEXT = '✅ QQ 机器人配对成功！后续新邮件与重要提醒会直推到这里，也可以直接发消息对话。';
 
 export class QqBotChannel implements ChannelPort, NotifierPort {
   readonly webhookPath = '/api/channels/qqbot/webhook';
@@ -80,16 +70,11 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
   getStatus(): QqBotStatus {
     const cfg = this.getConfig();
     return {
-      enabled: cfg.enabled,
-      configured: Boolean(cfg.appId.trim() && this.getSecret()),
-      mode: cfg.mode,
-      sandbox: cfg.sandbox,
-      connected: this.connected,
-      webhookPath: this.webhookPath,
-      lastError: this.lastError,
-      lastEventAt: this.lastEventAt,
-      lastBlockedOpenId: this.lastBlockedOpenId,
-      lastBlockedAt: this.lastBlockedAt,
+      enabled: cfg.enabled, configured: Boolean(cfg.appId.trim() && this.getSecret()),
+      mode: cfg.mode, sandbox: cfg.sandbox, connected: this.connected,
+      pairedCount: cfg.allowedOpenIds.length, webhookPath: this.webhookPath,
+      lastError: this.lastError, lastEventAt: this.lastEventAt,
+      lastBlockedOpenId: this.lastBlockedOpenId, lastBlockedAt: this.lastBlockedAt,
     };
   }
 
@@ -172,20 +157,58 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
     if (!cfg.enabled || !cfg.notifyEnabled || !cfg.appId.trim() || !this.getSecret()) return;
     const prefix = urgency === 'urgent' ? '[Kith 紧急] ' : '[Kith] ';
     const text = `${prefix}${title}\n${body}`.trim().slice(0, 1500);
-    try {
-      const t = this.lastTarget;
-      if (t && Date.now() - t.receivedAt < PASSIVE_WINDOW_MS && t.seq < 4) {
-        t.seq += 1;
+    await this.pushText(cfg, text);
+  }
+
+  async sendTestNotify(): Promise<{ ok: boolean; detail: string; actionHint?: string }> {
+    const cfg = this.getConfig();
+    if (!cfg.enabled) return { ok: false, detail: 'QQBot 尚未启用', actionHint: '请在设置中启用 QQBot 或重新扫码连接。' };
+    if (!cfg.appId.trim() || !this.getSecret()) return { ok: false, detail: '缺少 AppID 或 AppSecret', actionHint: '请重新扫码或填写凭证。' };
+    const openId = (this.lastTarget?.kind === 'c2c' ? this.lastTarget.id : undefined) || cfg.allowedOpenIds[0];
+    if (!openId) {
+      return {
+        ok: false,
+        detail: 'QQ 机器人已连接，但尚未配对你的 QQ OpenID（白名单为空）',
+        actionHint: '请在手机 QQ 打开已绑定的机器人发任意一条消息（如“你好”），Kith 会自动永久配对；之后点此按钮即可验证推送。',
+      };
+    }
+    const ok = await this.pushText(cfg, '[Kith] QQ 通知测试\n如果你收到这条消息，说明 Kith → QQ 推送链路已正常！');
+    return ok
+      ? { ok: true, detail: `已成功推送测试消息至 QQ (OpenID: ${openId.slice(0, 10)}...)` }
+      : { ok: false, detail: this.lastError || '发送失败', actionHint: '请先在手机 QQ 给机器人发一条消息建立会话，或检查 QQ 开放平台主动消息权限。' };
+  }
+
+  private async pushText(cfg: QqBotConfig, text: string): Promise<boolean> {
+    const t = this.lastTarget;
+    if (t && Date.now() - t.receivedAt < PASSIVE_WINDOW_MS && t.seq < 4) {
+      t.seq += 1;
+      try {
         await this.client.sendText({ kind: t.kind, id: t.id }, text, t.msgId, t.seq);
-        return;
+        this.lastError = undefined;
+        return true;
+      } catch {
+        this.lastTarget = undefined;
       }
-      if (urgency === 'urgent') {
-        const activeOpenId = t?.kind === 'c2c' ? t.id : cfg.allowedOpenIds[0];
-        if (activeOpenId) await this.client.sendText({ kind: 'c2c', id: activeOpenId }, text);
-      }
+    }
+    const activeOpenId = (t?.kind === 'c2c' ? t.id : undefined) || cfg.allowedOpenIds[0];
+    if (!activeOpenId) {
+      this.lastError = 'QQBot 已连接但尚未配对目标 OpenID：请在手机 QQ 给机器人发任意消息（或填入 OpenID 白名单）';
+      return false;
+    }
+    try {
+      await this.client.sendText({ kind: 'c2c', id: activeOpenId }, text);
+      this.lastError = undefined;
+      return true;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
+      return false;
     }
+  }
+
+  private persistOwnerOpenId(cfg: QqBotConfig, openId: string): void {
+    this.autoPairUntilMs = 0;
+    const cur = this.deps.settings.get();
+    this.deps.settings.update({ im: { ...cur.im, qqBot: { ...cfg, allowedOpenIds: [openId] } } });
   }
 
   private async handleDispatch(eventType: string, d: Record<string, unknown>, eventId?: string): Promise<void> {
@@ -194,13 +217,22 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
 
     const msgId = typeof d.id === 'string' ? d.id : '';
     const dedupKey = eventId || msgId;
+    if (dedupKey && this.seenEvents.has(dedupKey)) return;
     if (dedupKey) {
-      if (this.seenEvents.has(dedupKey)) return;
       this.seenEvents.add(dedupKey);
-      if (this.seenEvents.size > 500) {
-        const first = this.seenEvents.values().next().value;
-        if (first) this.seenEvents.delete(first);
+      if (this.seenEvents.size > 500) this.seenEvents.delete(this.seenEvents.values().next().value!);
+    }
+
+    const addedOpenId = extractQqFriendAdd(eventType, d);
+    if (addedOpenId) {
+      this.lastEventAt = new Date().toISOString();
+      if (cfg.allowedOpenIds.length === 0 && (Date.now() < this.autoPairUntilMs || cfg.mode === 'websocket')) {
+        this.persistOwnerOpenId(cfg, addedOpenId);
+        await this.client.sendText({ kind: 'c2c', id: addedOpenId }, PAIR_WELCOME_TEXT).catch((e) => {
+          this.lastError = e instanceof Error ? e.message : String(e);
+        });
       }
+      return;
     }
 
     const parsed = extractQqInbound(eventType, d, cfg.allowGroupAt);
@@ -208,10 +240,8 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
 
     this.lastEventAt = new Date().toISOString();
     if (!cfg.allowedOpenIds.includes(parsed.senderId)) {
-      if (cfg.allowedOpenIds.length === 0 && Date.now() < this.autoPairUntilMs) {
-        this.autoPairUntilMs = 0;
-        const cur = this.deps.settings.get();
-        this.deps.settings.update({ im: { ...cur.im, qqBot: { ...cfg, allowedOpenIds: [parsed.senderId] } } });
+      if (cfg.allowedOpenIds.length === 0 && (Date.now() < this.autoPairUntilMs || cfg.mode === 'websocket')) {
+        this.persistOwnerOpenId(cfg, parsed.senderId);
       } else {
         this.handleUnauthorized(parsed.target, parsed.senderId, msgId, cfg.allowedOpenIds.length === 0);
         return;

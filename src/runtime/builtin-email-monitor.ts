@@ -6,6 +6,7 @@ export const BUILTIN_EMAIL_PREFIX = 'builtin:email';
 export interface BuiltinEmailMonitorResult {
   ok: boolean;
   triggered: boolean;
+  shouldWakeWorker?: boolean;
   summary: string;
   notifyTitle?: string;
   notifyBody?: string;
@@ -24,6 +25,15 @@ export interface BuiltinEmailMonitorResult {
     }>;
     errors: string[];
   };
+}
+
+const AUTO_FROM_RE =
+  /no-?reply|donotreply|mailer-daemon|notifications?@|billing@|invoice|receipt|newsletter|promo|marketing|account-security|microsoft-noreply|service@mail\./i;
+const AUTO_SUBJECT_RE =
+  /invoice|receipt|账单|发票|验证码|verification code|security alert|登录提醒|订阅|unsubscribe|newsletter|周报|推广|促销|优惠/i;
+
+export function isLowValueAutomatedEmail(msg: { from?: string; subject?: string }): boolean {
+  return AUTO_FROM_RE.test(msg.from ?? '') || AUTO_SUBJECT_RE.test(msg.subject ?? '');
 }
 
 export function isBuiltinEmailMonitor(monitor?: string): boolean {
@@ -111,10 +121,13 @@ export async function runBuiltinEmailMonitor(
   const accountEmails = configured.map((a) => a.email);
   if (newMessages.length > 0) {
     const preview = newMessages.slice(0, 2).map((m) => `${m.accountEmail}: ${m.subject || '(无主题)'}`).join('；');
+    const shouldWakeWorker = newMessages.some((m) => !isLowValueAutomatedEmail(m));
+    const suffix = shouldWakeWorker ? '' : '（自动/账单类邮件，已 0-Token 直推，免唤醒后台模型）';
     return {
       ok: true,
       triggered: true,
-      summary: `发现 ${newMessages.length} 封新邮件（${preview}）`,
+      shouldWakeWorker,
+      summary: `发现 ${newMessages.length} 封新邮件（${preview}）${suffix}`,
       notifyTitle: `📧 收到 ${newMessages.length} 封新邮件`,
       notifyBody: formatNotifyBody(newMessages, errors),
       data: { accounts: accountEmails, newCount: newMessages.length, messages: newMessages, errors },

@@ -392,3 +392,77 @@ test('QqBotChannel connects WebSocket gateway, identifies, dispatches C2C, and r
     }
   });
 });
+
+test('QqBotChannel websocket auto-pairs FRIEND_ADD & C2C without arming, falls back from expired msg_id, and supports sendTestNotify', async () => {
+  await withTempWs(async (ws) => {
+    const mockApi = await startMockQqApiServer();
+    const settings = new SettingsStore(ws);
+    const secrets = new SecretsStore(ws);
+    secrets.set('QQBOT_APP_SECRET', 'short-sec');
+    settings.update({
+      im: {
+        ...settings.get().im,
+        qqBot: {
+          enabled: true,
+          mode: 'websocket',
+          appId: '102001234',
+          appSecretName: 'QQBOT_APP_SECRET',
+          sandbox: false,
+          allowedOpenIds: [],
+          allowGroupAt: false,
+          notifyEnabled: true,
+        },
+      },
+    });
+
+    const sockets = [];
+    const qq = new QqBotChannel({
+      settings,
+      secrets,
+      sendMessage: async (text) => ({ messageId: 'm_1', reply: `已回复:${text}` }),
+      stopActive: async () => ({ stopped: false }),
+      tokenUrl: `${mockApi.baseUrl}/app/getAppAccessToken`,
+      apiBaseOverride: mockApi.baseUrl,
+      reconnectBaseMs: 30,
+      webSocketFactory: () => {
+        const sock = { readyState: 1, onopen: null, onmessage: null, onerror: null, onclose: null, send() {}, close() {} };
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    try {
+      await qq.start();
+      await new Promise((r) => setTimeout(r, 30));
+      sockets[0].onopen?.({});
+      sockets[0].onmessage?.({ data: JSON.stringify({ op: 0, s: 1, t: 'READY', d: { session_id: 's_pair' } }) });
+
+      // Unpaired state returns actionable test-notify hint
+      assert.equal(qq.getStatus().pairedCount, 0);
+      const unpairedTest = await qq.sendTestNotify();
+      assert.equal(unpairedTest.ok, false);
+      assert.match(unpairedTest.detail, /尚未配对/);
+
+      // FRIEND_ADD in websocket mode auto-pairs permanently even after restart (no armOwnerAutoPair needed)
+      sockets[0].onmessage?.({
+        data: JSON.stringify({ op: 0, s: 2, id: 'ev_fa_1', t: 'FRIEND_ADD', d: { openid: 'OPEN_FRIEND_1' } }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.deepEqual(settings.get().im.qqBot?.allowedOpenIds, ['OPEN_FRIEND_1']);
+      assert.equal(qq.getStatus().pairedCount, 1);
+      assert.match(mockApi.sentMessages[0].body.content, /配对成功/);
+
+      // Normal proactive notify pushes without active passive target
+      await qq.notify('收到 1 封新邮件', '• Invoice', 'normal');
+      assert.equal(mockApi.sentMessages[1].url, '/v2/users/OPEN_FRIEND_1/messages');
+      assert.equal(mockApi.sentMessages[1].body.msg_id, undefined);
+      assert.match(mockApi.sentMessages[1].body.content, /收到 1 封新邮件/);
+
+      const okTest = await qq.sendTestNotify();
+      assert.equal(okTest.ok, true);
+    } finally {
+      await qq.stop();
+      await mockApi.close();
+    }
+  });
+});

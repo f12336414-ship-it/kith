@@ -92,6 +92,8 @@ test('SettingsStore, SecretsStore (masked), ExternalMcpManager, and ModelProvide
     assert.equal(chatMcps.length, 1);
     assert.equal(chatMcps[0].name, 'browser-use');
     assert.deepEqual(chatMcps[0].env, [{ name: 'FOO', value: 'bar' }, { name: 'API_TOKEN', value: 'tok-xyz' }]);
+    assert.equal(mcps.getServersForLane('task', []).length, 0);
+    assert.equal(mcps.getServersForLane('task', ['browser']).length, 2);
     secrets.remove('MCP_TOKEN');
 
     const dummyHandlers = {
@@ -665,6 +667,7 @@ test('adaptive effort router and resolveEffortModelId scale thinking tier by dif
 
   assert.equal(classifyTaskEffort('ping', 'Check health', 'fast', 32).tier, 'low');
   assert.equal(classifyTaskEffort('browser-check', 'Open CSDN dashboard', 'workspace', 120).tier, 'medium');
+  assert.equal(classifyTaskEffort('workstream-step', '[双邮箱监控] 发现 1 封新邮件', 'workspace', 240).tier, 'low');
   assert.equal(classifyTaskEffort('code-edit', '重构认证模块并写单测', 'workspace', 180).tier, 'high');
   assert.equal(classifyTaskEffort('video-render', 'Render clip', 'heavy', 80).tier, 'high');
 

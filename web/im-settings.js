@@ -55,8 +55,10 @@ export function renderImConnectMarkup(settings, secMap) {
       </div>
       <div class="row-actions">
         <button type="button" id="btn-qq-qr" class="btn btn-primary btn-sm">${qqBtnText}</button>
-        ${qq.appId || qqSec?.configured ? '<button type="button" id="btn-qq-disconnect" class="btn btn-sm">断开连接</button>' : ''}
+        ${qq.appId || qqSec?.configured ? '<button type="button" id="btn-test-qq-notify" class="btn btn-sm">发送测试通知</button><button type="button" id="btn-qq-disconnect" class="btn btn-sm">断开连接</button>' : ''}
       </div>
+      <div id="qq-pair-hint" class="field-hint hidden" style="margin-top:8px;"></div>
+      <div id="qq-notify-test-result" style="margin-top:8px;"></div>
       <div id="qq-qr-box" class="hidden" style="margin-top:10px;padding:12px;border:1px solid var(--border);border-radius:8px;">
         <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;">
           <img id="qq-qr-img" width="180" height="180" alt="QQ 扫码绑定" style="background:#fff;padding:8px;border-radius:8px;display:none;" />
@@ -169,10 +171,26 @@ export function wireImConnectControls(pane, opts) {
   api('/api/channels/qqbot/status')
     .then((st) => {
       const pill = pane.querySelector('#qq-status-pill');
+      const pairHint = pane.querySelector('#qq-pair-hint');
       if (!pill || !st) return;
       const ok = Boolean(st.enabled && st.configured && (st.mode === 'webhook' || st.connected));
-      pill.textContent = st.lastError ? '连接异常' : ok ? (st.mode === 'webhook' ? 'Webhook 待命' : '已连接') : st.enabled && st.configured ? '连接中...' : '未连接';
-      pill.className = `badge-pill ${ok ? 'badge-ok' : ''}`;
+      const unpaired = ok && (st.pairedCount ?? 0) === 0;
+      pill.textContent = st.lastError && !unpaired
+        ? '连接异常'
+        : unpaired
+          ? '已连接 · 待配对'
+          : ok
+            ? (st.mode === 'webhook' ? 'Webhook 待命' : '已连接')
+            : st.enabled && st.configured ? '连接中...' : '未连接';
+      pill.className = `badge-pill ${ok && !unpaired ? 'badge-ok' : ''}`;
+      if (pairHint) {
+        if (unpaired) {
+          pairHint.textContent = '机器人已在线，但尚未绑定你的 QQ OpenID（无法推送）。请用手机 QQ 给机器人发任意一条消息完成自动配对。';
+          pairHint.classList.remove('hidden');
+        } else {
+          pairHint.classList.add('hidden');
+        }
+      }
       if (st.lastBlockedOpenId) {
         const box = pane.querySelector('#qq-probe-result');
         if (box && !box.innerHTML.trim()) {
@@ -300,6 +318,22 @@ export function wireImConnectControls(pane, opts) {
     await api('/api/channels/qqbot/disconnect', { method: 'POST' });
     showToast('已断开 QQ 机器人绑定');
     onConnected();
+  });
+
+  pane.querySelector('#btn-test-qq-notify')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    const box = pane.querySelector('#qq-notify-test-result');
+    btn.disabled = true;
+    btn.textContent = '发送中...';
+    try {
+      const r = await api('/api/channels/qqbot/test-notify', { method: 'POST' });
+      if (box && r) {
+        box.innerHTML = `<div class="status-banner ${r.ok ? 'ok' : 'err'}"><span>${r.ok ? ICONS.check : ICONS.alert}</span><div><strong>${escapeHtml(r.detail)}</strong>${r.actionHint ? `<div class="field-hint">${escapeHtml(r.actionHint)}</div>` : ''}</div></div>`;
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '发送测试通知';
+    }
   });
 
   pane.querySelector('#btn-test-qq')?.addEventListener('click', async (ev) => {

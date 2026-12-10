@@ -58,6 +58,14 @@ export function stripWorkstreamNextBlock(text: string): string {
   return text.replace(/\r?\n?```kith-next\r?\n[\s\S]*?\r?\n```\s*$/g, '').trim();
 }
 
+const WEB_PLATFORM_RE = /csdn|\bx\b|twitter|weibo|zhihu|juejin|github|gitee|web|browser|xiaohongshu|bilibili|youtube|douyin|reddit/i;
+
+export function inferWorkstreamMcpTags(ws: { platforms?: string[]; monitor?: string }): string[] {
+  const platforms = ws.platforms ?? [];
+  if (platforms.some((p) => WEB_PLATFORM_RE.test(p))) return ['browser', 'web'];
+  return [];
+}
+
 export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string, unknown>): string {
   const autonomy = payload.autonomy === 'draft' || payload.autonomy === 'manual' ? payload.autonomy : 'full';
   const sandboxDir = typeof payload.sandboxDir === 'string' && payload.sandboxDir.trim() ? payload.sandboxDir.trim() : `sandbox/workstreams/${slug}`;

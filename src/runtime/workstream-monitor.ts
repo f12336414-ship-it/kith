@@ -46,7 +46,7 @@ export class WorkstreamMonitorRunner {
         if (res.triggered && res.notifyTitle && res.notifyBody) {
           this.deps.onDirectNotify?.(ws.slug, res.notifyTitle, res.notifyBody);
         }
-        const didTrigger = res.triggered && this.deps.onTrigger(ws.slug, res.summary, res.data);
+        const didTrigger = res.triggered && res.shouldWakeWorker !== false && this.deps.onTrigger(ws.slug, res.summary, res.data);
         this.deps.onMonitorTick?.(ws.slug, {
           script: ws.monitor,
           ok: res.ok,
