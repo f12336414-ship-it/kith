@@ -15,6 +15,7 @@ import type {
 import type { ConnectionTestResult } from '../../../contracts/settings-types.js';
 import type { EffortTier } from '../../../contracts/types.js';
 import { buildMinimalChildEnv, killProcessTree, resolveEffortModelId, resolveLaunch } from './acp-launch.js';
+import { AcpToolCallTracker, normalizeAcpPermissionRequest } from './acp-tool-call.js';
 
 export class AcpEngine implements AgentEnginePort {
   private readonly sessions = new Set<AgentSessionHandle>();
@@ -73,18 +74,20 @@ export class AcpEngine implements AgentEnginePort {
     let activeText = '';
     let activeToolCalls = 0;
     let activeFirstDeltaAt: number | null = null;
+    const toolCalls = new AcpToolCallTracker();
 
     const clientApp = acp
       .client({ name: 'kith-core' })
       .onRequest(acp.CLIENT_METHODS.session_request_permission, async ({ params }) => {
-        const decision = await options.onPermission({
-          sessionId: params.sessionId,
-          toolName: params.toolCall.title ?? params.toolCall.toolCallId,
-          title: params.toolCall.title ?? params.toolCall.toolCallId,
-          kind: params.toolCall.kind ?? undefined,
-          rawInput: params.toolCall.rawInput,
-          options: params.options.map((o) => ({ optionId: o.optionId, kind: o.kind, name: o.name })),
-        });
+        const permReq = normalizeAcpPermissionRequest(
+          {
+            sessionId: params.sessionId,
+            toolCall: params.toolCall,
+            options: params.options.map((o) => ({ optionId: o.optionId, kind: o.kind, name: o.name })),
+          },
+          toolCalls
+        );
+        const decision = await options.onPermission(permReq);
         return decision.outcome === 'selected'
           ? { outcome: { outcome: 'selected', optionId: decision.optionId } }
           : { outcome: { outcome: 'cancelled' } };
@@ -102,10 +105,13 @@ export class AcpEngine implements AgentEnginePort {
           const planText = u.entries.map((e) => `- [${e.status}] ${e.content}`).join('\n');
           activeCallbacks?.onThoughtDelta?.(`\n[执行计划]\n${planText}\n`);
         } else if (u.sessionUpdate === 'tool_call') {
+          toolCalls.record(u);
           activeToolCalls += 1;
           activeCallbacks?.onToolUpdate?.(u.toolCallId, u.title, u.status ?? 'pending');
         } else if (u.sessionUpdate === 'tool_call_update') {
-          activeCallbacks?.onToolUpdate?.(u.toolCallId, u.title ?? u.toolCallId, u.status ?? 'in_progress');
+          toolCalls.record(u);
+          const resolved = toolCalls.resolve(u);
+          activeCallbacks?.onToolUpdate?.(u.toolCallId, resolved.title ?? u.toolCallId, u.status ?? 'in_progress');
         }
       });
 

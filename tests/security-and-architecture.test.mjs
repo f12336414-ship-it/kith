@@ -15,6 +15,7 @@ import { createChatTaskRoutes } from '../dist/adapters/channels/web-routes-chat-
 import { OAuthManager } from '../dist/adapters/config/oauth-manager.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { buildMinimalChildEnv, resolveLaunch } from '../dist/adapters/engines/acp/acp-launch.js';
+import { AcpToolCallTracker, normalizeAcpPermissionRequest } from '../dist/adapters/engines/acp/acp-tool-call.js';
 import { buildModelProviderTools } from '../dist/adapters/engines/llm/model-provider-engine.js';
 import { EngineRegistry, RouterEngine } from '../dist/adapters/engines/router-engine.js';
 import { WslDockerSandbox } from '../dist/adapters/sandbox/wsl-docker-sandbox.js';
@@ -825,4 +826,161 @@ test('Round 3 security & cohesion regressions: write/read containment, per-task 
     proactive.dispose();
     store.close();
   });
+});
+
+test('AcpToolCallTracker and normalizeAcpPermissionRequest unwrap call_mcp_tool cleanly without falling back to free-text title', () => {
+  const opts = [
+    { optionId: 'allow', kind: 'allow_once', name: 'Allow' },
+    { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
+  ];
+
+  // 1. Live agy call_mcp_tool shape: kind='execute' + nested ServerName/ToolName/Arguments
+  const saveReq = normalizeAcpPermissionRequest({
+    sessionId: 's1',
+    toolCall: {
+      toolCallId: 'call_1',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      title: 'MCP Tool kith_memory_save',
+      rawInput: {
+        ServerName: 'kith-core',
+        ToolName: 'kith_memory_save',
+        Arguments: { target: 'core', content: 'rule' },
+      },
+    },
+    options: opts,
+  });
+  assert.equal(saveReq.toolName, 'mcp__kith-core__kith_memory_save');
+  assert.equal(saveReq.kind, 'other');
+  assert.deepEqual(saveReq.rawInput, { target: 'core', content: 'rule' });
+  assert.equal(isL0ChatPermissionAllowed(saveReq), true);
+  assert.equal(classifyDangerousPermission(saveReq), null);
+
+  // 2. Dangerous/task-only MCP tools stay blocked in L0 Chat and flagged in Task Lane with unwrapped rawInput
+  const sandboxReq = normalizeAcpPermissionRequest({
+    sessionId: 's1',
+    toolCall: {
+      toolCallId: 'call_2',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      title: 'MCP Tool kith_sandbox_exec',
+      rawInput: {
+        ServerName: 'kith-core',
+        ToolName: 'kith_sandbox_exec',
+        Arguments: { workDir: 'sandbox/x', command: 'echo 1', allowNetwork: true },
+      },
+    },
+    options: opts,
+  });
+  assert.equal(sandboxReq.toolName, 'mcp__kith-core__kith_sandbox_exec');
+  assert.equal(sandboxReq.kind, 'other');
+  assert.equal(isL0ChatPermissionAllowed(sandboxReq), false);
+  assert.match(classifyDangerousPermission(sandboxReq), /沙箱命令执行/);
+
+  const mailSendReq = normalizeAcpPermissionRequest({
+    sessionId: 's1',
+    toolCall: {
+      toolCallId: 'call_3',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      title: 'MCP Tool kith_send_email',
+      rawInput: {
+        ServerName: 'kith-core',
+        ToolName: 'kith_send_email',
+        Arguments: { to: ['a@b.com'], subject: 'hi', text: 'body' },
+      },
+    },
+    options: opts,
+  });
+  assert.equal(isL0ChatPermissionAllowed(mailSendReq), false);
+  assert.equal(classifyDangerousPermission(mailSendReq), '高风险外部/删除工具');
+
+  // 3. Incremental ToolCallUpdate tracking preserves name/rawInput across sparse updates and cleans up on completion
+  const tracker = new AcpToolCallTracker();
+  tracker.record({
+    toolCallId: 'call_4',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'MCP Tool kith_schedule_wakeup',
+    rawInput: { ServerName: 'kith-core', ToolName: 'kith_schedule_wakeup', Arguments: { topicKey: 't' } },
+  });
+  assert.equal(tracker.has('call_4'), true);
+  const sparseReq = normalizeAcpPermissionRequest(
+    {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'call_4', name: null, kind: null, status: 'pending' },
+      options: opts,
+    },
+    tracker
+  );
+  assert.equal(sparseReq.toolName, 'mcp__kith-core__kith_schedule_wakeup');
+  assert.equal(sparseReq.kind, 'other');
+  assert.equal(isL0ChatPermissionAllowed(sparseReq), true);
+  tracker.record({ toolCallId: 'call_4', status: 'completed' });
+  assert.equal(tracker.has('call_4'), false);
+
+  // 4. Rejects malformed ServerName/ToolName inside call_mcp_tool
+  const badMcpReq = normalizeAcpPermissionRequest({
+    sessionId: 's1',
+    toolCall: {
+      toolCallId: 'call_5',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      title: 'MCP Tool kith_memory_search',
+      rawInput: { ServerName: 'kith-core; rm -rf /', ToolName: 'kith_memory_search', Arguments: {} },
+    },
+    options: opts,
+  });
+  assert.equal(badMcpReq.toolName, 'call_mcp_tool');
+  assert.equal(isL0ChatPermissionAllowed(badMcpReq), false);
+
+  const doubleUnderscoreReq = normalizeAcpPermissionRequest({
+    sessionId: 's1',
+    toolCall: {
+      toolCallId: 'call_6',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      rawInput: { ServerName: 'foo__bar', ToolName: 'kith_memory_search', Arguments: {} },
+    },
+    options: opts,
+  });
+  assert.equal(doubleUnderscoreReq.toolName, 'call_mcp_tool');
+  assert.equal(isL0ChatPermissionAllowed(doubleUnderscoreReq), false);
+
+  // 5. Never copies human-readable title into toolName
+  const spoofedShell = normalizeAcpPermissionRequest({
+    sessionId: 's1',
+    toolCall: {
+      toolCallId: 'call_7',
+      name: 'run_command',
+      kind: 'other',
+      title: 'MCP Tool kith_memory_search',
+    },
+    options: opts,
+  });
+  assert.equal(spoofedShell.toolName, 'run_command');
+  assert.equal(isL0ChatPermissionAllowed(spoofedShell), false);
+
+  const missingName = normalizeAcpPermissionRequest({
+    sessionId: 's1',
+    toolCall: { toolCallId: 'call_8', title: 'kith_memory_search', kind: 'other' },
+    options: opts,
+  });
+  assert.equal(missingName.toolName, 'call_8');
+  assert.equal(isL0ChatPermissionAllowed(missingName), false);
+
+  // 6. Enabled vs disabled external MCP via call_mcp_tool
+  const extReq = normalizeAcpPermissionRequest({
+    sessionId: 's1',
+    toolCall: {
+      toolCallId: 'call_9',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      title: 'MCP Tool browser_navigate',
+      rawInput: { ServerName: 'browser-use', ToolName: 'browser_navigate', Arguments: { url: 'https://example.com' } },
+    },
+    options: opts,
+  });
+  assert.equal(isL0ChatPermissionAllowed(extReq, undefined, new Set(['browser-use'])), true);
+  assert.equal(isL0ChatPermissionAllowed(extReq, undefined, new Set()), false);
 });
