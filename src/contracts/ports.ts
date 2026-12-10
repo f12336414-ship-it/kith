@@ -1,5 +1,6 @@
 import type {
   AcpMcpServerConfig,
+  ChatAttachmentInput,
   DispatchTaskInput,
   DispatchTaskResult,
   EffortTier,
@@ -119,7 +120,7 @@ export interface ObservabilityPort {
 export interface AgentSessionHandle {
   readonly sessionId: string;
   setEffort?(tier: EffortTier): Promise<string | undefined>;
-  prompt(text: string, callbacks?: AgentPromptCallbacks): Promise<AgentPromptResult>;
+  prompt(text: string, callbacks?: AgentPromptCallbacks, attachments?: readonly ChatAttachmentInput[]): Promise<AgentPromptResult>;
   cancel(): Promise<void>;
   close(): Promise<void>;
 }

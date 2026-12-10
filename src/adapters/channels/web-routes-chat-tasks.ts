@@ -7,12 +7,12 @@ import type {
   LoginResolveResult,
   TaskTraceView,
 } from '../../contracts/runtime-types.js';
-import type { ChatMessage, DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../../contracts/types.js';
+import type { ChatAttachmentInput, ChatMessage, DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../../contracts/types.js';
 import { decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface ChatRouteService {
   getHistory(limit?: number, scopeId?: string): ChatMessage[];
-  sendMessage(text: string, options?: { scopeId?: string }): Promise<{ messageId: string; scopeId?: string }>;
+  sendMessage(text: string, options?: { scopeId?: string; attachments?: ChatAttachmentInput[] }): Promise<{ messageId: string; scopeId?: string }>;
   stopActive(): Promise<{ stopped: boolean }>;
   listScopes?(): ChatScopeSummary[];
   getScopeContext?(scopeId?: string): ScopeContextState | null;
@@ -92,9 +92,13 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         return true;
       }
       if (method === 'POST' && p === '/api/chat/send') {
-        const body = await readJson();
+        const body = await readJson(16 * 1024 * 1024);
         const scopeId = typeof body.scopeId === 'string' ? body.scopeId : undefined;
-        const res = await deps.chat.sendMessage(String(body.text ?? ''), scopeId ? { scopeId } : undefined);
+        const attachments = Array.isArray(body.attachments) ? (body.attachments as ChatAttachmentInput[]) : undefined;
+        const res = await deps.chat.sendMessage(
+          String(body.text ?? ''),
+          scopeId || attachments ? { ...(scopeId ? { scopeId } : {}), ...(attachments ? { attachments } : {}) } : undefined
+        );
         sendJson(200, { messageId: res.messageId, scopeId: res.scopeId ?? scopeId ?? 'main' });
         return true;
       }

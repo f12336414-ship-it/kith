@@ -69,6 +69,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string): Sqlit
       return { checkpointed: true, vacuumed: true, optimized: true };
     },
     offloadArtifact: (id, filename, content) => artifacts.offloadArtifact(id, filename, content),
+    offloadArtifactBinary: (id, filename, data) => artifacts.offloadArtifactBinary(id, filename, data),
     readArtifact: (relPath) => artifacts.readArtifact(relPath),
     getDbStats: () => readDbStats(db, dbPath),
   };

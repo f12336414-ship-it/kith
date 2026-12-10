@@ -10,6 +10,15 @@ const IMAGE_MIME: Record<string, string> = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
 };
+const BINARY_MIME: Record<string, string> = {
+  ...IMAGE_MIME,
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.webm': 'audio/webm',
+  '.pdf': 'application/pdf',
+};
 const DOC_EXTS = new Set(['.md', '.txt', '.json', '.log', '.csv', '.yml', '.yaml', '.html']);
 
 function offloadArtifactFile(
@@ -17,13 +26,15 @@ function offloadArtifactFile(
   artifactsDir: string,
   taskOrSessionId: string,
   filename: string,
-  content: string
+  content: string | Uint8Array
 ): string {
   const month = new Date().toISOString().slice(0, 7);
   const dir = path.join(artifactsDir, month, taskOrSessionId.replace(/[^a-zA-Z0-9_-]/g, '_'));
   fs.mkdirSync(dir, { recursive: true });
-  const fullPath = path.join(dir, path.basename(filename));
-  fs.writeFileSync(fullPath, content, 'utf8');
+  const baseName = path.basename(filename).replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, '_') || 'artifact';
+  const fullPath = path.join(dir, baseName);
+  if (typeof content === 'string') fs.writeFileSync(fullPath, content, 'utf8');
+  else fs.writeFileSync(fullPath, content);
   return path.relative(path.dirname(dbPath), fullPath).split(path.sep).join('/');
 }
 
@@ -45,7 +56,7 @@ function readArtifactBinaryFile(
   const root = path.resolve(artifactsDir);
   if (!candidate.startsWith(root + path.sep) || !fs.existsSync(candidate)) return null;
   const st = fs.statSync(candidate);
-  const mime = st.isFile() && st.size <= 10 * 1024 * 1024 ? IMAGE_MIME[path.extname(candidate).toLowerCase()] : undefined;
+  const mime = st.isFile() && st.size <= 10 * 1024 * 1024 ? BINARY_MIME[path.extname(candidate).toLowerCase()] : undefined;
   return mime ? { contentType: mime, data: fs.readFileSync(candidate) } : null;
 }
 
@@ -138,6 +149,10 @@ export class SqliteArtifactStore implements ArtifactStorePort {
 
   offloadArtifact(taskOrSessionId: string, filename: string, content: string): string {
     return offloadArtifactFile(this.dbPath, this.artifactsDir, taskOrSessionId, filename, content);
+  }
+
+  offloadArtifactBinary(taskOrSessionId: string, filename: string, data: Uint8Array): string {
+    return offloadArtifactFile(this.dbPath, this.artifactsDir, taskOrSessionId, filename, data);
   }
 
   readArtifact(relPath: string): string | null {

@@ -150,7 +150,7 @@ export class ModelProviderEngine implements AgentEnginePort {
 
     return {
       sessionId,
-      prompt: async (text, callbacks) => {
+      prompt: async (text, callbacks, attachments) => {
         const cfg = this.settings.get().modelProvider;
         const apiKey = this.secrets.get(cfg.apiKeySecretName) ?? '';
         if (!apiKey) {
@@ -158,7 +158,19 @@ export class ModelProviderEngine implements AgentEnginePort {
         }
 
         const model = createLanguageModel(cfg, apiKey);
-        history.push({ role: 'user', content: text });
+        if (attachments && attachments.length > 0) {
+          const parts: Array<Record<string, unknown>> = [{ type: 'text', text }];
+          for (const att of attachments) {
+            if (att.mimeType.startsWith('image/')) {
+              parts.push({ type: 'image', image: att.dataBase64, mediaType: att.mimeType });
+            } else {
+              parts.push({ type: 'file', data: att.dataBase64, mediaType: att.mimeType, filename: att.name });
+            }
+          }
+          history.push({ role: 'user', content: parts as never });
+        } else {
+          history.push({ role: 'user', content: text });
+        }
         const startedAt = Date.now();
         const ac = new AbortController();
         activeAbort = ac;

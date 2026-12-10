@@ -6,10 +6,11 @@ import type {
   MessageRepo, ObservabilityPort, ProjectMemoryPort, PromptLoaderPort, TaskQueryPort,
 } from '../contracts/ports.js';
 import type { PersonaSettings } from '../contracts/settings-types.js';
-import type { AcpMcpServerConfig, CapabilityDescriptor, ChatMessage, ContextSlotConfig, PermissionDecision, PermissionRequest } from '../contracts/types.js';
+import type { AcpMcpServerConfig, CapabilityDescriptor, ChatAttachmentInput, ChatMessage, ContextSlotConfig, PermissionDecision, PermissionRequest } from '../contracts/types.js';
 import { DEFAULT_CONTEXT_SLOTS, buildPartnerBootstrapPrompt, buildTurnEnvelope, shouldRotateSession } from '../kernel/context-budget.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyChatEffort } from '../kernel/effort-router.js';
+import { persistChatAttachments, sanitizeChatAttachments } from './chat-attachments.js';
 import { ChatContextManager } from './chat-context-manager.js';
 import { ChatSessionPool, type WarmSessionEntry } from './chat-session-pool.js';
 import { ChatTurnTracker } from './chat-trace.js';
@@ -106,12 +107,13 @@ export class ChatLane {
     return res;
   }
 
-  async sendMessage(rawText: string, options?: { scopeId?: string }): Promise<{ messageId: string; scopeId: string; reply: string }> {
-    const cleanInput = redactSecrets(rawText.trim());
+  async sendMessage(rawText: string, options?: { scopeId?: string; attachments?: ChatAttachmentInput[] }): Promise<{ messageId: string; scopeId: string; reply: string }> {
+    const attachments = sanitizeChatAttachments(options?.attachments);
+    const cleanInput = redactSecrets(rawText.trim()) || (attachments.length > 0 ? '请查看并分析我发送的图片/附件。' : '');
     if (!cleanInput) throw new Error('Message cannot be empty.');
     const userMsgId = randomUUID();
     const { scopeId } = this.ctxMgr.resolveTurnScope(options?.scopeId, cleanInput);
-    const job = this.turnQueue.then(() => this.executeTurn(userMsgId, scopeId, cleanInput));
+    const job = this.turnQueue.then(() => this.executeTurn(userMsgId, scopeId, cleanInput, attachments));
     this.turnQueue = job.catch(() => undefined);
     const reply = await job;
     return { messageId: userMsgId, scopeId, reply };
@@ -165,7 +167,7 @@ export class ChatLane {
     return reply;
   }
 
-  private async executeTurn(userMsgId: string, scopeId: string, cleanInput: string): Promise<string> {
+  private async executeTurn(userMsgId: string, scopeId: string, cleanInput: string, attachments: readonly ChatAttachmentInput[] = []): Promise<string> {
     const cmdReply = await this.trySlashCommand(userMsgId, scopeId, cleanInput);
     if (cmdReply !== null) return cmdReply;
 
@@ -180,12 +182,14 @@ export class ChatLane {
 
     try {
       tracker.recordStep('session', warmReused ? '复用温热会话' : '冷启动 ACP 会话', sessStartMs, `${this.deps.engine.name} · ${scopeId}`);
-      this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: 'user', content: cleanInput, createdAt: new Date().toISOString() });
+      const { persisted, historySuffix, promptSuffix } = persistChatAttachments(attachments, entry.handle.sessionId, userMsgId, this.deps.maintenance);
+      const turnInput = `${cleanInput}${promptSuffix}`;
+      this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: 'user', content: `${cleanInput}${historySuffix}`, createdAt: new Date().toISOString() });
 
       const ctxStartMs = Date.now();
       const activeTasks = this.deps.tasks.listActiveTasks();
       const dynCaps = this.deps.getDynamicCapabilities?.() ?? [];
-      const { payload, isBootstrap } = this.buildPrompt(entry, userMsgId, cleanInput, activeTasks, dynCaps);
+      const { payload, isBootstrap } = this.buildPrompt(entry, userMsgId, turnInput, activeTasks, dynCaps);
       tracker.recordStep('context', isBootstrap ? '首次装配记忆槽位' : '增量对话信封', ctxStartMs, `${payload.length} 字符 · ${scopeId} · 活跃任务 ${activeTasks.length}`);
       let assembledPrompt = payload;
 
@@ -201,7 +205,7 @@ export class ChatLane {
       tracker.recordStep('effort', `思考档位: ${effort.tier}`, effortStartMs, [switchedModel, effort.reason].filter(Boolean).join(' · '));
 
       const inferStartMs = tracker.emitRunning('inference', '引擎推理', this.deps.engine.name);
-      let result = await entry.handle.prompt(payload, callbacks);
+      let result = await entry.handle.prompt(payload, callbacks, persisted);
       if (!result.text.trim()) result = await this.recoverEmptyReply(entry, cleanInput, dynCaps, result, callbacks, tracker);
 
       const tokTotal = (result.inputTokens ?? 0) + (result.outputTokens ?? 0);
@@ -225,7 +229,7 @@ export class ChatLane {
       });
 
       entry.turnsInSession += 1;
-      entry.charsInSession += cleanInput.length + safeReply.length;
+      entry.charsInSession += cleanInput.length + safeReply.length + persisted.length * 600;
       if (shouldRotateSession(entry.turnsInSession, entry.charsInSession, this.slots)) {
         this.ctxMgr.compactScope(scopeId, false);
         try {

@@ -162,3 +162,10 @@ export interface CapabilityDescriptor {
   lane: 'chat' | 'task';
   summary: string;
 }
+
+export interface ChatAttachmentInput {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  savedRelPath?: string;
+}

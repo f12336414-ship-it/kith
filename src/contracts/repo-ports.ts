@@ -126,6 +126,7 @@ export interface UsageRepo {
 export interface MaintenancePort {
   runMaintenance(): { checkpointed: boolean; vacuumed: boolean; optimized: boolean };
   offloadArtifact(taskOrSessionId: string, filename: string, content: string): string;
+  offloadArtifactBinary?(taskOrSessionId: string, filename: string, data: Uint8Array): string;
   readArtifact(relPath: string): string | null;
   getDbStats(): { dbSizeBytes: number; messageCount: number; taskCount: number; lessonCount: number };
 }

@@ -13,9 +13,35 @@ import type {
   SettingsPort,
 } from '../../../contracts/ports.js';
 import type { ConnectionTestResult } from '../../../contracts/settings-types.js';
-import type { EffortTier } from '../../../contracts/types.js';
+import type { ChatAttachmentInput, EffortTier } from '../../../contracts/types.js';
 import { buildMinimalChildEnv, killProcessTree, resolveEffortModelId, resolveLaunch } from './acp-launch.js';
 import { AcpToolCallTracker, normalizeAcpPermissionRequest } from './acp-tool-call.js';
+
+const TEXT_MIME_RE = /^(?:text\/|application\/(?:json|xml|javascript|x-yaml))/i;
+
+export function buildAcpPromptBlocks(
+  text: string,
+  attachments: readonly ChatAttachmentInput[] | undefined,
+  caps: { image: boolean; audio: boolean; embedded: boolean }
+): acp.ContentBlock[] {
+  const blocks: acp.ContentBlock[] = [{ type: 'text', text }];
+  for (const att of attachments ?? []) {
+    if (att.mimeType.startsWith('image/') && caps.image) {
+      blocks.push({ type: 'image', data: att.dataBase64, mimeType: att.mimeType });
+    } else if (att.mimeType.startsWith('audio/') && caps.audio) {
+      blocks.push({ type: 'audio', data: att.dataBase64, mimeType: att.mimeType });
+    } else if (caps.embedded) {
+      const uri = `kith://upload/${encodeURIComponent(att.name)}`;
+      if (TEXT_MIME_RE.test(att.mimeType)) {
+        const decoded = Buffer.from(att.dataBase64, 'base64').toString('utf8').slice(0, 40_000);
+        blocks.push({ type: 'resource', resource: { uri, mimeType: att.mimeType, text: decoded } });
+      } else {
+        blocks.push({ type: 'resource', resource: { uri, mimeType: att.mimeType, blob: att.dataBase64 } });
+      }
+    }
+  }
+  return blocks;
+}
 
 export class AcpEngine implements AgentEnginePort {
   private readonly sessions = new Set<AgentSessionHandle>();
@@ -117,8 +143,13 @@ export class AcpEngine implements AgentEnginePort {
 
     const conn = clientApp.connect(stream);
     try {
+      let promptCaps = { image: true, audio: false, embedded: true };
       const handshake = async () => {
         const initRes = await conn.agent.request<acp.InitializeResponse>('initialize', { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
+        const pc = initRes.agentCapabilities?.promptCapabilities;
+        if (pc) {
+          promptCaps = { image: Boolean(pc.image), audio: Boolean(pc.audio), embedded: Boolean(pc.embeddedContext) };
+        }
         if (authMethod) {
           await conn.agent.request('authenticate', { methodId: authMethod });
         }
@@ -158,7 +189,7 @@ export class AcpEngine implements AgentEnginePort {
           } catch {}
           return activeModel;
         },
-        prompt: async (text, callbacks) => {
+        prompt: async (text, callbacks, attachments) => {
           const startedAt = Date.now();
           activeCallbacks = callbacks;
           activeText = '';
@@ -167,7 +198,7 @@ export class AcpEngine implements AgentEnginePort {
           try {
             const res = await conn.agent.request<acp.PromptResponse>('session/prompt', {
               sessionId: created.sessionId,
-              prompt: [{ type: 'text', text }],
+              prompt: buildAcpPromptBlocks(text, attachments, promptCaps),
             });
             const usage = (res as { usage?: { inputTokens?: number; outputTokens?: number; thoughtTokens?: number } }).usage;
             return {

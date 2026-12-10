@@ -637,3 +637,121 @@ test('KithMcpServer exposes context lookup tools on /mcp/chat and WebChannel ser
     storage.close();
   });
 });
+
+test('Multimodal chat attachments sanitize cleanly, map to ACP ContentBlocks, persist artifacts, and support >1MB chat payloads', async () => {
+  const { sanitizeChatAttachments } = await import('../dist/runtime/chat-attachments.js');
+  const { buildAcpPromptBlocks } = await import('../dist/adapters/engines/acp/acp-engine.js');
+  const { createKnowledgeRoutes } = await import('../dist/adapters/channels/web-routes-knowledge.js');
+
+  // 1x1 red PNG
+  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
+  const cleaned = sanitizeChatAttachments([
+    { name: 'shot 1.jpg', mimeType: 'image/jpg', dataBase64: `data:image/jpeg;base64,${pngB64}` },
+    { name: 'bad.exe', mimeType: 'application/x-msdownload', dataBase64: pngB64 },
+    { name: 'huge.png', mimeType: 'image/png', dataBase64: Buffer.alloc(6 * 1024 * 1024 + 8, 1).toString('base64') },
+  ]);
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0].mimeType, 'image/jpeg');
+  assert.equal(cleaned[0].name, 'shot_1.jpg');
+  assert.equal(cleaned[0].dataBase64, pngB64);
+
+  const acpBlocks = buildAcpPromptBlocks('看图', [
+    { name: 'a.png', mimeType: 'image/png', dataBase64: pngB64 },
+    { name: 'v.mp3', mimeType: 'audio/mpeg', dataBase64: Buffer.from('mp3bytes').toString('base64') },
+    { name: 'note.txt', mimeType: 'text/plain', dataBase64: Buffer.from('hello text').toString('base64') },
+    { name: 'doc.pdf', mimeType: 'application/pdf', dataBase64: Buffer.from('%PDF-1.4').toString('base64') },
+  ], { image: true, audio: true, embedded: true });
+  assert.equal(acpBlocks[0].type, 'text');
+  assert.equal(acpBlocks[1].type, 'image');
+  assert.equal(acpBlocks[2].type, 'audio');
+  assert.equal(acpBlocks[3].type, 'resource');
+  assert.equal(acpBlocks[3].resource.text, 'hello text');
+  assert.equal(acpBlocks[4].type, 'resource');
+  assert.ok('blob' in acpBlocks[4].resource);
+
+  await withTempWorkspace(async (ws) => {
+    const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const { memory, billing, tasks, skills } = makeStubServices(ws, storage, bus);
+    const receivedAttachments = [];
+    const engine = {
+      name: 'stub:mm',
+      async createSession() {
+        return {
+          sessionId: 'sess_mm_1',
+          async prompt(_text, _cb, atts) {
+            receivedAttachments.push(...(atts || []));
+            return { text: '这是一张红色像素图。', stopReason: 'end_turn', toolCalls: 0, durationMs: 5 };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+      async dispose() {},
+    };
+    const mcp = {
+      async start() {},
+      async stop() {},
+      getMcpServerConfig() { return { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:0/mcp/chat', headers: [] }; },
+    };
+    const chatRoDir = path.join(ws, 'sandbox', 'chat-ro');
+    fs.mkdirSync(chatRoDir, { recursive: true });
+    const chat = new ChatLane({
+      chatRoDir, engine, capabilityServer: mcp, memory, tasks, billing,
+      messageRepo: storage.messages, maintenance: storage.maintenance, eventBus: bus,
+    });
+
+    const web = new WebChannel(
+      path.resolve('web'),
+      [
+        createChatTaskRoutes({
+          chat, tasks,
+          approvals: { listPending: () => [], resolve: async () => null },
+          emergencyStopAll: async () => ({ stoppedChat: false, cancelledTasks: 0 }),
+        }),
+        createKnowledgeRoutes({ memory, skills, artifacts: storage.artifacts }),
+      ],
+      bus,
+      { port: 0, authToken: 'mm-test-token' }
+    );
+    await web.start();
+    const base = `http://127.0.0.1:${web.getPort()}`;
+    const headers = { Authorization: 'Bearer mm-test-token', 'Content-Type': 'application/json' };
+
+    // Send image attachment via /api/chat/send with empty text
+    const sendRes = await fetch(`${base}/api/chat/send`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        text: '',
+        scopeId: 'main',
+        attachments: [{ name: 'pixel.png', mimeType: 'image/png', dataBase64: pngB64 }],
+      }),
+    });
+    assert.equal(sendRes.status, 200);
+    assert.equal(receivedAttachments.length, 1);
+    assert.ok(receivedAttachments[0].savedRelPath);
+
+    const hist = await (await fetch(`${base}/api/chat/history?scopeId=main&limit=10`, { headers: { Authorization: 'Bearer mm-test-token' } })).json();
+    const userMsg = hist.messages.find((m) => m.role === 'user');
+    assert.match(userMsg.content, /!\[pixel\.png\]\(\/api\/artifacts\?path=/);
+
+    const artRes = await fetch(`${base}/api/artifacts?path=${encodeURIComponent(receivedAttachments[0].savedRelPath)}&raw=1`, {
+      headers: { Authorization: 'Bearer mm-test-token' },
+    });
+    assert.equal(artRes.status, 200);
+    assert.equal(artRes.headers.get('content-type'), 'image/png');
+    assert.equal(Buffer.from(await artRes.arrayBuffer()).toString('base64'), pngB64);
+
+    // Other endpoints still reject >1MB payloads, while /api/chat/send allows up to 16MB
+    const bigPayload = JSON.stringify({ text: 'ok', pad: 'x'.repeat(1_200_000) });
+    const blockedBig = await fetch(`${base}/api/chat/compact`, { method: 'POST', headers, body: bigPayload });
+    assert.equal(blockedBig.status, 413);
+    const allowedBig = await fetch(`${base}/api/chat/send`, { method: 'POST', headers, body: bigPayload });
+    assert.equal(allowedBig.status, 200);
+
+    await web.stop();
+    await chat.dispose();
+    storage.close();
+  });
+});

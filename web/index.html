@@ -111,10 +111,13 @@
 
         <div class="composer-shell">
           <form id="chat-form" class="composer">
+            <div id="composer-attachments" class="composer-attachments hidden"></div>
+            <input id="chat-file-input" type="file" multiple accept="image/*,audio/*,.pdf,.txt,.md,.json,.csv" class="visually-hidden" />
             <label for="chat-input" class="visually-hidden">给 Kith 发消息</label>
-            <textarea id="chat-input" name="message" rows="1" placeholder="聊聊想法、贴入文件或素材路径，Enter 发送（Shift+Enter 换行）..."></textarea>
+            <textarea id="chat-input" name="message" rows="1" placeholder="聊聊想法、直接粘贴截图 / 拖拽图片或文件，Enter 发送（Shift+Enter 换行）..."></textarea>
             <div class="composer-foot">
               <div class="row-actions">
+                <button type="button" id="btn-attach" class="chip-btn" title="添加图片、音频、PDF 或文档（也支持 Ctrl+V 粘贴截图 / 拖拽文件）">📎 附件</button>
                 <button type="button" id="btn-composer-engine" class="chip-btn">引擎: 加载中</button>
                 <button type="button" id="btn-composer-persona" class="chip-btn">语气: 默认</button>
                 <button type="button" id="btn-composer-login" class="chip-btn">网站登录</button>

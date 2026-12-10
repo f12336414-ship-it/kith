@@ -194,11 +194,60 @@ function updateWelcomeVisibility() {
   $('chat-welcome').classList.toggle('hidden', $('chat-log').children.length > 0);
 }
 
-function appendBubble(role, text, id) {
+const ARTIFACT_TOKEN_RE = /(!?\[[^\]]+\]\(\/api\/artifacts\?path=[^)\s]+\))/g;
+
+function renderUserBubbleContent(el, text, localAttachments = []) {
+  el.textContent = '';
+  const imgs = [];
+  const files = [];
+  const plainParts = [];
+  for (const seg of String(text || '').split(ARTIFACT_TOKEN_RE)) {
+    const imgM = /^!\[([^\]]+)\]\((\/api\/artifacts\?path=[^)\s]+)\)$/.exec(seg);
+    if (imgM) { imgs.push({ name: imgM[1], src: imgM[2] }); continue; }
+    const fileM = /^\[(?:📎\s*)?([^\]]+)\]\((\/api\/artifacts\?path=[^)\s]+)\)$/.exec(seg);
+    if (fileM) { files.push({ name: fileM[1], href: fileM[2] }); continue; }
+    if (seg.trim()) plainParts.push(seg.trim());
+  }
+  const cleanText = plainParts.join('\n').trim();
+  if (cleanText) {
+    const txtEl = document.createElement('div');
+    txtEl.className = 'user-text';
+    txtEl.textContent = cleanText;
+    el.appendChild(txtEl);
+  }
+  const mediaItems = imgs.length || files.length ? { imgs, files } : {
+    imgs: localAttachments.filter((a) => a.mimeType.startsWith('image/') && a.previewUrl).map((a) => ({ name: a.name, src: a.previewUrl })),
+    files: localAttachments.filter((a) => !a.mimeType.startsWith('image/')).map((a) => ({ name: `${a.name} (${a.mimeType})`, href: '' })),
+  };
+  if (mediaItems.imgs.length || mediaItems.files.length) {
+    const grid = document.createElement('div');
+    grid.className = 'chat-media-grid';
+    for (const im of mediaItems.imgs) {
+      const imgEl = document.createElement('img');
+      imgEl.className = 'chat-img-thumb';
+      imgEl.src = im.src;
+      imgEl.alt = im.name;
+      imgEl.addEventListener('click', () => openPreview(im.name, im.src, 'image'));
+      grid.appendChild(imgEl);
+    }
+    for (const f of mediaItems.files) {
+      const chip = document.createElement(f.href ? 'a' : 'span');
+      chip.className = 'chat-file-chip';
+      chip.textContent = `📎 ${f.name}`;
+      if (f.href) { chip.href = f.href; chip.target = '_blank'; chip.rel = 'noopener noreferrer'; }
+      grid.appendChild(chip);
+    }
+    el.appendChild(grid);
+  }
+}
+
+function appendBubble(role, text, id, localAttachments = []) {
   const el = document.createElement('div');
   el.className = `msg ${role}`;
   if (role === 'assistant') {
     el.innerHTML = `<details class="trace-details hidden"><summary class="trace-summary"><span>思考链路与执行路线</span><span class="trace-meta"></span></summary><div class="route-steps"></div><div class="trace-log"></div><div class="trace-foot hidden"></div></details><div class="md-body">${renderMarkdown(text)}</div>`;
+  } else if (role === 'user') {
+    renderUserBubbleContent(el, text, localAttachments);
   } else {
     el.textContent = text;
   }
@@ -631,6 +680,76 @@ document.querySelectorAll('.starter-card').forEach((card) => card.addEventListen
   }
 }));
 
+let pendingAttachments = [];
+function renderComposerAttachments() {
+  const box = $('composer-attachments');
+  if (!box) return;
+  box.innerHTML = '';
+  box.classList.toggle('hidden', pendingAttachments.length === 0);
+  pendingAttachments.forEach((att, idx) => {
+    const chip = document.createElement('div');
+    chip.className = 'composer-att-chip';
+    if (att.mimeType.startsWith('image/') && att.previewUrl) {
+      const img = document.createElement('img');
+      img.className = 'composer-att-thumb';
+      img.src = att.previewUrl;
+      img.alt = att.name;
+      chip.appendChild(img);
+    }
+    const label = document.createElement('span');
+    label.className = 'composer-att-name';
+    label.textContent = att.name;
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'composer-att-remove';
+    rm.textContent = '×';
+    rm.addEventListener('click', () => { pendingAttachments.splice(idx, 1); renderComposerAttachments(); });
+    chip.append(label, rm);
+    box.appendChild(chip);
+  });
+}
+
+async function addAttachmentFiles(fileList) {
+  const files = [...(fileList || [])].filter(Boolean);
+  for (const file of files) {
+    if (pendingAttachments.length >= 4) { showToast('单次最多附带 4 个文件'); break; }
+    if (file.size > 6 * 1024 * 1024) { showToast(`${file.name} 超过 6MB 上限`); continue; }
+    const dataUrl = await new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(String(r.result || ''));
+      r.onerror = () => rej(new Error('读取失败'));
+      r.readAsDataURL(file);
+    }).catch(() => '');
+    const comma = dataUrl.indexOf(',');
+    if (comma <= 0) continue;
+    const mimeMatch = /^data:([^;]+);base64$/i.exec(dataUrl.slice(0, comma));
+    const mimeType = file.type || mimeMatch?.[1] || 'application/octet-stream';
+    pendingAttachments.push({ name: file.name || `paste-${Date.now()}.png`, mimeType, dataBase64: dataUrl.slice(comma + 1), previewUrl: mimeType.startsWith('image/') ? dataUrl : '' });
+  }
+  renderComposerAttachments();
+}
+
+$('btn-attach')?.addEventListener('click', () => $('chat-file-input')?.click());
+$('chat-file-input')?.addEventListener('change', (e) => {
+  void addAttachmentFiles(e.target.files);
+  e.target.value = '';
+});
+$('chat-input').addEventListener('paste', (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length === 0 && e.clipboardData?.items) {
+    for (const it of e.clipboardData.items) { if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); } }
+  }
+  if (files.length > 0) { e.preventDefault(); void addAttachmentFiles(files); }
+});
+const composerEl = $('chat-form');
+composerEl.addEventListener('dragover', (e) => { e.preventDefault(); composerEl.classList.add('drag-over'); });
+composerEl.addEventListener('dragleave', () => composerEl.classList.remove('drag-over'));
+composerEl.addEventListener('drop', (e) => {
+  e.preventDefault();
+  composerEl.classList.remove('drag-over');
+  if (e.dataTransfer?.files?.length) void addAttachmentFiles(e.dataTransfer.files);
+});
+
 $('chat-input').addEventListener('input', (e) => {
   e.target.style.height = 'auto';
   e.target.style.height = `${Math.min(180, e.target.scrollHeight)}px`;
@@ -643,15 +762,23 @@ $('chat-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const input = $('chat-input');
   const text = input.value.trim();
-  if (!text) return;
+  if (!text && pendingAttachments.length === 0) return;
+  const localAtts = pendingAttachments.slice();
+  const payloadAtts = localAtts.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }));
+  pendingAttachments = [];
+  renderComposerAttachments();
   input.value = '';
   input.style.height = 'auto';
-  appendBubble('user', text);
+  appendBubble('user', text || '请查看我发送的图片/附件。', undefined, localAtts);
   $('status-dot').classList.add('busy');
   $('status-text').textContent = '思考中...';
   $('btn-stop').classList.remove('hidden');
   try {
-    await api('/api/chat/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, scopeId: activeScopeId }) });
+    await api('/api/chat/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, scopeId: activeScopeId, ...(payloadAtts.length ? { attachments: payloadAtts } : {}) }),
+    });
   } catch (err) {
     const el = appendBubble('meta', `未能发送：${err.message}`);
     const go = document.createElement('button');

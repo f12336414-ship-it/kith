@@ -195,8 +195,8 @@ export class WebChannel implements ChannelPort {
         req,
         res,
         authenticated,
-        readRaw: () => readRawBody(req),
-        readJson: () => readJsonBody(req),
+        readRaw: (maxBytes?: number) => readRawBody(req, maxBytes),
+        readJson: (maxBytes?: number) => readJsonBody(req, maxBytes),
         sendJson: (code: number, data: unknown) => sendJson(res, code, data),
       };
       for (const mod of this.routes) {

@@ -17,8 +17,8 @@ export interface WebRouteContext {
   req: IncomingMessage;
   res: ServerResponse;
   authenticated: boolean;
-  readRaw: () => Promise<string>;
-  readJson: () => Promise<Record<string, unknown>>;
+  readRaw: (maxBytes?: number) => Promise<string>;
+  readJson: (maxBytes?: number) => Promise<Record<string, unknown>>;
   sendJson: (statusCode: number, data: unknown) => void;
 }
 
@@ -37,20 +37,20 @@ export function sendJson(res: ServerResponse, statusCode: number, data: unknown)
   res.end(JSON.stringify(data));
 }
 
-export async function readRawBody(req: IncomingMessage): Promise<string> {
+export async function readRawBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > 1024 * 1024) throw new HttpError(413, 'Request body exceeds 1MB.');
+    if (total > maxBytes) throw new HttpError(413, `Request body exceeds ${Math.round(maxBytes / (1024 * 1024))}MB.`);
     chunks.push(buf);
   }
   return Buffer.concat(chunks).toString('utf8');
 }
 
-export async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const raw = (await readRawBody(req)).trim();
+export async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req, maxBytes)).trim();
   if (!raw) return {};
   const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
   if (!contentType.includes('application/json')) {
