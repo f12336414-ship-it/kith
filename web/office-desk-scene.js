@@ -146,44 +146,46 @@ export function renderHumanDeskScene(ws, seatNumber = 1) {
   return `
     <svg class="desk-svg" viewBox="0 0 320 172" aria-hidden="true">
       <rect x="10" y="10" width="300" height="126" rx="14" fill="var(--bg-canvas)" stroke="var(--border)" stroke-width="1.2"/>
-      <rect x="22" y="20" width="70" height="22" rx="7" fill="var(--bg-surface)" stroke="var(--border)"/>
-      <circle class="${ledCls}" cx="33" cy="31" r="4" fill="${ledColor}"/>
-      <text x="42" y="34.5" font-size="10.5" font-weight="600" fill="var(--text-main)">${escapeHtml(seatLabel)}</text>
+      <rect x="22" y="16" width="68" height="20" rx="7" fill="var(--bg-surface)" stroke="var(--border)"/>
+      <circle class="${ledCls}" cx="33" cy="26" r="3.8" fill="${ledColor}"/>
+      <text x="41" y="29.5" font-size="10.5" font-weight="600" fill="var(--text-main)">${escapeHtml(seatLabel)}</text>
 
-      <!-- Chair back -->
-      <rect x="132" y="42" width="56" height="62" rx="14" fill="var(--bg-muted)" stroke="var(--border)" stroke-width="1.4"/>
-
-      <!-- Worker torso & neck -->
-      <path d="M132 122c0-20 11-31 28-31s28 11 28 31z" fill="${shirt[0]}"/>
-      <path d="M148 92c3 5 21 5 24 0l4 29h-32z" fill="${shirt[1]}" opacity="0.35"/>
-      <rect x="154" y="83" width="12" height="11" rx="4" fill="${SKIN_SHADOW}"/>
-
-      <!-- Head & expression -->
-      <circle cx="160" cy="66" r="21" fill="${SKIN_TONE}"/>
-      <circle cx="145" cy="72" r="3.2" fill="#fda4af" opacity="0.55"/>
-      <circle cx="175" cy="72" r="3.2" fill="#fda4af" opacity="0.55"/>
-      ${eyes}${glasses}${mouth}${renderHair(hairStyle, hairColor)}${headset}
-
-      <!-- Arms -->
-      ${renderHumanArms(phase, shirt)}
+      <!-- Chair & Human Worker shifted right (+22) so face never hides behind monitor -->
+      <g transform="translate(22, 0)">
+        <rect x="132" y="42" width="56" height="62" rx="14" fill="var(--bg-muted)" stroke="var(--border)" stroke-width="1.4"/>
+        <path d="M132 122c0-20 11-31 28-31s28 11 28 31z" fill="${shirt[0]}"/>
+        <path d="M148 92c3 5 21 5 24 0l4 29h-32z" fill="${shirt[1]}" opacity="0.35"/>
+        <rect x="154" y="83" width="12" height="11" rx="4" fill="${SKIN_SHADOW}"/>
+        <circle cx="160" cy="66" r="21" fill="${SKIN_TONE}"/>
+        <circle cx="145" cy="72" r="3.2" fill="#fda4af" opacity="0.55"/>
+        <circle cx="175" cy="72" r="3.2" fill="#fda4af" opacity="0.55"/>
+        ${eyes}${glasses}${mouth}${renderHair(hairStyle, hairColor)}${headset}
+        ${renderHumanArms(phase, shirt)}
+      </g>
 
       <!-- Desk surface -->
       <rect x="18" y="119" width="284" height="12" rx="5" fill="var(--bg-surface)" stroke="var(--border)" stroke-width="1.5"/>
       <rect x="28" y="131" width="12" height="30" rx="4" fill="var(--bg-muted)" stroke="var(--border)"/>
       <rect x="280" y="131" width="12" height="30" rx="4" fill="var(--bg-muted)" stroke="var(--border)"/>
 
-      <!-- Monitor -->
-      <rect x="76" y="39" width="88" height="58" rx="7" fill="#334155" stroke="var(--border)" stroke-width="1.5"/>
-      ${renderScreenContent(ws, phase)}
-      <rect x="115" y="97" width="10" height="18" fill="#64748b"/>
-      <rect x="104" y="113" width="32" height="6" rx="3" fill="#64748b"/>
+      <!-- Monitor shifted left (-34, +4) to sit cleanly beside worker -->
+      <g transform="translate(-34, 4)">
+        <rect x="76" y="39" width="88" height="58" rx="7" fill="#334155" stroke="var(--border)" stroke-width="1.5"/>
+        ${renderScreenContent(ws, phase)}
+        <rect x="115" y="97" width="10" height="14" fill="#64748b"/>
+        <rect x="104" y="109" width="32" height="6" rx="3" fill="#64748b"/>
+      </g>
 
-      <!-- Keyboard, mouse, coffee & plant/sign -->
-      <rect x="132" y="113" width="56" height="6" rx="2.5" fill="var(--bg-muted)" stroke="var(--border)"/>
-      <ellipse cx="201" cy="116" rx="7" ry="3.5" fill="var(--bg-muted)" stroke="var(--border)"/>
-      <rect x="220" y="107" width="16" height="12" rx="3" fill="var(--bg-surface)" stroke="var(--border)" stroke-width="1.4"/>
-      <path d="M236 110c4 0 4 6 0 6" fill="none" stroke="var(--border)" stroke-width="1.5"/>
-      ${mugSteam}${pauseSign}
+      <!-- Keyboard, mouse aligned with worker (+22), coffee & plant (+14) -->
+      <g transform="translate(22, 0)">
+        <rect x="132" y="113" width="56" height="6" rx="2.5" fill="var(--bg-muted)" stroke="var(--border)"/>
+        <ellipse cx="201" cy="116" rx="7" ry="3.5" fill="var(--bg-muted)" stroke="var(--border)"/>
+      </g>
+      <g transform="translate(14, 0)">
+        <rect x="220" y="107" width="16" height="12" rx="3" fill="var(--bg-surface)" stroke="var(--border)" stroke-width="1.4"/>
+        <path d="M236 110c4 0 4 6 0 6" fill="none" stroke="var(--border)" stroke-width="1.5"/>
+        ${mugSteam}${pauseSign}
+      </g>
     </svg>`;
 }
 
