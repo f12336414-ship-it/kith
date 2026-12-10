@@ -10,6 +10,7 @@ import type {
   AcpPreset,
   AuthProfileInfo,
   AuthStatusInfo,
+  InstalledToolsSnapshot,
   KithSettings,
   OAuthSessionInfo,
 } from './settings-types.js';
@@ -145,4 +146,10 @@ export interface OAuthPort {
 export interface AuthInspectorPort {
   inspectAuthStatus(settings: KithSettings, activeProfileHome?: string): AuthStatusInfo;
   probeUpstreamNetwork(proxyUrl?: string): Promise<{ ok: boolean; latencyMs: number; detail: string; actionHint?: string }>;
+}
+
+export interface LocalToolsPort {
+  inspect(forceRefresh?: boolean): InstalledToolsSnapshot;
+  invalidate(): void;
+  formatSummary(): string;
 }

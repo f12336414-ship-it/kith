@@ -50,6 +50,7 @@ export interface TaskExecutorDeps {
   gate: TaskApprovalGate;
   taskToolNames?: string[];
   extraAllowedCwdRoots?: string[];
+  getLocalToolsSummary?: () => string;
   hooks?: TaskExecutionHooks;
   onSessionReady: (taskId: string, session: AgentSessionHandle) => void;
   onWriteRootsReady?: (taskId: string, roots: string[]) => void;
@@ -174,12 +175,16 @@ export async function executeWorkerTask(
 
     const toolList = deps.taskToolNames?.length ? deps.taskToolNames.join(', ') : 'kith-core tools';
     const maxToolSteps = Math.min(80, Math.max(10, typeof payload.maxToolSteps === 'number' ? Math.floor(payload.maxToolSteps) : 45));
+    const localCliSummary = deps.getLocalToolsSummary?.().trim();
     const promptParts = [
       `Execute Task [${task.id}] (${task.kind}): ${task.title}`,
       `Payload: ${JSON.stringify(payload)}`,
       `You have Task Lane access to kith-core tools (${toolList}) and enabled external MCPs.`,
       'ONLY when browser automation is truly needed and a website requires login, QR scan, SMS code, or CAPTCHA, call `kith_request_login` with `waitForCompletion: true` so Kith opens the login modal and dedicated browser directly—never tell the user to run Chrome CLI commands manually, and never fabricate results or bypass login/CAPTCHA.',
       'Efficiency First: Evaluate the best path BEFORE acting: (1) Native `kith_*` capabilities, official APIs, or mature CLIs (`rclone`/`gh`/`gws`); (2) Dedicated external MCPs; (3) Browser automation (`browser-use`/`playwright`) ONLY for web-only/social/interactive flows; (4) Custom scripts only as a last resort when existing tools/CLIs/MCPs cannot handle a repeatable workflow. Install missing user CLIs directly into user-space ~/.local/bin (already on PATH) without using sudo, and only pause for approval on genuine decisions, logins, or irreversible/external actions.',
+      ...(localCliSummary && localCliSummary !== 'none'
+        ? [`Installed Local CLIs (already persisted on PATH, reuse directly without reinstalling): ${localCliSummary}`]
+        : []),
       `Token Discipline: Keep tool calls under ${maxToolSteps} steps; avoid redundant \`kith_memory_search\` / \`kith_email_list\` calls, and read large source files by targeted line ranges instead of whole files.`,
       ...(workstreamSandboxDir && rawSandboxDir
         ? [`Dedicated Worker Sandbox: You have full auto-approved permissions inside your isolated sandbox dir \`${rawSandboxDir}\` (\`kith_sandbox_exec\` with workDir="${rawSandboxDir}", and file edit/move/delete inside it without prompting the user). Still keep kith.db, secrets.env, and config/ untouched.`]

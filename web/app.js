@@ -927,7 +927,25 @@ function bindSseStream(stream) {
   stream.addEventListener('task.updated', () => { inspectorPane.refreshIfSelected(); void Promise.all([workView.refresh(), refreshStatus()]); });
   stream.addEventListener('task.completed', (e) => {
     const { receipt } = JSON.parse(e.data);
-    appendBubble('meta', `后台任务 ${receipt.taskId} ${STATUS_LABELS[receipt.status] || receipt.status}：${receipt.summary.slice(0, 100)}`);
+    const stText = STATUS_LABELS[receipt.status] || receipt.status;
+    if (activeScopeId === 'main') {
+      const msg = receipt.status === 'done' || receipt.status === 'failed'
+        ? `后台任务 ${receipt.taskId} ${stText}，正在整理完整结果回复你...`
+        : `后台任务 ${receipt.taskId} ${stText}：${receipt.summary.slice(0, 100)}`;
+      const pill = appendBubble('meta', msg);
+      if (receipt.artifactPath) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-sm';
+        btn.style.marginLeft = '8px';
+        btn.textContent = '查看完整产出';
+        btn.addEventListener('click', async () => {
+          const res = await api(`/api/artifacts?path=${encodeURIComponent(receipt.artifactPath)}`).catch(() => null);
+          openPreview(`任务 ${receipt.taskId} 产出`, res?.content || receipt.summary || '', 'markdown');
+        });
+        pill.appendChild(btn);
+      }
+    }
     void Promise.all([workView.refresh(), refreshScopes()]);
   });
   stream.addEventListener('task.approval_needed', refreshApprovals);

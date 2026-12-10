@@ -1,4 +1,4 @@
-import type { EmailAccountConfig, ExternalMcpPort, SecretsPort, SettingsPort, SkillLoaderPort } from '../contracts/ports.js';
+import type { EmailAccountConfig, ExternalMcpPort, LocalToolsPort, SecretsPort, SettingsPort, SkillLoaderPort } from '../contracts/ports.js';
 import type { CapabilityDescriptor } from '../contracts/types.js';
 import { formatBoundSitesSummary } from './login-prompt-manager.js';
 
@@ -8,6 +8,7 @@ export interface CapabilityCatalogDeps {
   formatWorkstreamsSummary: () => string;
   settings: SettingsPort;
   secrets: SecretsPort;
+  localTools?: Pick<LocalToolsPort, 'formatSummary'>;
 }
 
 export function formatBoundEmailsSummary(emails: EmailAccountConfig[], hasSecret: (key: string) => boolean): string {
@@ -42,5 +43,8 @@ export function buildDynamicCapabilities(deps: CapabilityCatalogDeps): Capabilit
     { id: 'active_workstreams', lane: 'task', summary: `长期工作: ${deps.formatWorkstreamsSummary()}` },
     { id: 'bound_sites', lane: 'task', summary: `已配置站点: ${sitesSummary}` },
     { id: 'bound_emails', lane: 'chat', summary: `已绑定邮箱: ${emailsSummary}` },
+    ...(deps.localTools
+      ? [{ id: 'installed_cli_tools', lane: 'task' as const, summary: `本机已装 CLI 工具（持久化复用，无需重装）: ${deps.localTools.formatSummary()}` }]
+      : []),
   ];
 }

@@ -107,13 +107,13 @@ export class ChatLane {
     return res;
   }
 
-  async sendMessage(rawText: string, options?: { scopeId?: string; attachments?: ChatAttachmentInput[] }): Promise<{ messageId: string; scopeId: string; reply: string }> {
+  async sendMessage(rawText: string, options?: { scopeId?: string; attachments?: ChatAttachmentInput[]; systemTrigger?: boolean; historyContent?: string }): Promise<{ messageId: string; scopeId: string; reply: string }> {
     const attachments = sanitizeChatAttachments(options?.attachments);
     const cleanInput = redactSecrets(rawText.trim()) || (attachments.length > 0 ? '请查看并分析我发送的图片/附件。' : '');
     if (!cleanInput) throw new Error('Message cannot be empty.');
     const userMsgId = randomUUID();
     const { scopeId } = this.ctxMgr.resolveTurnScope(options?.scopeId, cleanInput);
-    const job = this.turnQueue.then(() => this.executeTurn(userMsgId, scopeId, cleanInput, attachments));
+    const job = this.turnQueue.then(() => this.executeTurn(userMsgId, scopeId, cleanInput, attachments, Boolean(options?.systemTrigger), options?.historyContent));
     this.turnQueue = job.catch(() => undefined);
     const reply = await job;
     return { messageId: userMsgId, scopeId, reply };
@@ -167,7 +167,7 @@ export class ChatLane {
     return reply;
   }
 
-  private async executeTurn(userMsgId: string, scopeId: string, cleanInput: string, attachments: readonly ChatAttachmentInput[] = []): Promise<string> {
+  private async executeTurn(userMsgId: string, scopeId: string, cleanInput: string, attachments: readonly ChatAttachmentInput[] = [], systemTrigger = false, historyContent?: string): Promise<string> {
     const cmdReply = await this.trySlashCommand(userMsgId, scopeId, cleanInput);
     if (cmdReply !== null) return cmdReply;
 
@@ -184,7 +184,8 @@ export class ChatLane {
       tracker.recordStep('session', warmReused ? '复用温热会话' : '冷启动 ACP 会话', sessStartMs, `${this.deps.engine.name} · ${scopeId}`);
       const { persisted, historySuffix, promptSuffix } = persistChatAttachments(attachments, entry.handle.sessionId, userMsgId, this.deps.maintenance);
       const turnInput = `${cleanInput}${promptSuffix}`;
-      this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: 'user', content: `${cleanInput}${historySuffix}`, createdAt: new Date().toISOString() });
+      const recordContent = systemTrigger ? (historyContent || cleanInput.slice(0, 200)) : `${cleanInput}${historySuffix}`;
+      this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, createdAt: new Date().toISOString() });
 
       const ctxStartMs = Date.now();
       const activeTasks = this.deps.tasks.listActiveTasks();
@@ -222,7 +223,7 @@ export class ChatLane {
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: 1, toolCalls: result.toolCalls, durationMs: result.durationMs,
       });
 
-      const traceUrl = tracker.finalize(this.deps.engine.name, cleanInput, safeReply, result, undefined, assembledPrompt);
+      const traceUrl = tracker.finalize(this.deps.engine.name, historyContent || cleanInput, safeReply, result, undefined, assembledPrompt);
       this.deps.eventBus.emit('chat.done', {
         sessionId: entry.handle.sessionId, scopeId, messageId: assistantMsgId, content: safeReply, stopReason: result.stopReason, traceId: tracker.traceId, traceUrl,
         durationMs: result.durationMs, ttftMs: result.ttftMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens, thoughtTokens: result.thoughtTokens, model: result.model,

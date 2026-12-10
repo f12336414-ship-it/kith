@@ -5,6 +5,7 @@ import { CdpLiveView } from './adapters/browser/cdp-live-view.js';
 import { LocalBrowserLauncher } from './adapters/browser/local-browser-launcher.js';
 import { createInternalToolSpecs, listTaskToolNames, toCapabilityDescriptors } from './adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
+import { LocalToolsInspector } from './adapters/capabilities/local-tools-inspector.js';
 import { ExternalMcpManager } from './adapters/capabilities/mcp-manager.js';
 import { SkillLoader } from './adapters/capabilities/skill-loader.js';
 import { CompositeNotifier, ImNotifier } from './adapters/channels/im-notifier.js';
@@ -51,6 +52,7 @@ import { LoginResumeCoordinator } from './runtime/login-resume-coordinator.js';
 import { ProactiveEngine } from './runtime/proactive.js';
 import { ResourceLockManager } from './runtime/resource-lock.js';
 import { TaskApprovalGate } from './runtime/task-approval-gate.js';
+import { TaskCompletionCoordinator } from './runtime/task-completion-coordinator.js';
 import { TaskLaneManager } from './runtime/task-lane.js';
 import { TaskStoreService } from './runtime/task-store-service.js';
 import { buildWorkstreamWorkerPrompt, stripWorkstreamNextBlock } from './runtime/workstream-protocol.js';
@@ -80,6 +82,7 @@ async function bootstrap(): Promise<void> {
   const billing = new BillingService(storage.usage);
   const externalMcps = new ExternalMcpManager(WORKSPACE_DIR, secrets);
   const skillLoader = new SkillLoader(WORKSPACE_DIR, parseFrontmatter);
+  const localTools = new LocalToolsInspector(WORKSPACE_DIR, skillLoader);
   const sandbox = new WslDockerSandbox(settings.get().sandbox);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets)]);
   const locks = new ResourceLockManager(storage.locks);
@@ -137,7 +140,7 @@ async function bootstrap(): Promise<void> {
     messageRepo: storage.messages, maintenance: storage.maintenance, eventBus, contextManager: chatContext,
     baseCapabilities: toCapabilityDescriptors(internalToolSpecs), prompts, observability,
     getDynamicCapabilities: () =>
-      buildDynamicCapabilities({ externalMcps, skillLoader, formatWorkstreamsSummary: () => workstreams.formatActiveSummary(), settings, secrets }),
+      buildDynamicCapabilities({ externalMcps, skillLoader, localTools, formatWorkstreamsSummary: () => workstreams.formatActiveSummary(), settings, secrets }),
     getChatExternalMcps: () => externalMcps.getServersForLane('chat'),
     getPersona: () => settings.get().persona,
   });
@@ -148,13 +151,16 @@ async function bootstrap(): Promise<void> {
   });
 
   const loginResume = new LoginResumeCoordinator({
-    eventBus,
-    wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id),
-    hasLoginWaiter: (site) => workstreamRuntime.hasLoginWaiter(site),
-    isChatBusy: () => chatLane.getStatus().busy,
-    sendChatMessage: (text) => chatLane.sendMessage(text),
+    eventBus, wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id), hasLoginWaiter: (site) => workstreamRuntime.hasLoginWaiter(site),
+    isChatBusy: () => chatLane.getStatus().busy, sendChatMessage: (text) => chatLane.sendMessage(text),
   });
   loginResume.start();
+  const taskCompletion = new TaskCompletionCoordinator({
+    eventBus, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
+    onTaskFinished: () => localTools.invalidate(),
+    sendSystemFollowup: (prompt, historyContent) => chatLane.sendMessage(prompt, { systemTrigger: true, historyContent }),
+  });
+  taskCompletion.start();
 
   const qqBotChannel = new QqBotChannel({ settings, secrets, sendMessage: (t) => chatLane.sendMessage(t), stopActive: () => chatLane.stopActive() });
   const qqQrBind = new QqQrBindManager({
@@ -190,51 +196,42 @@ async function bootstrap(): Promise<void> {
     memory, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate, observability,
     taskToolNames: listTaskToolNames(internalToolSpecs),
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
+    getLocalToolsSummary: () => localTools.formatSummary(),
     hooks: {
       enrichPrompt: (_t, p) => (typeof p.project === 'string' && p.project.trim() ? [buildWorkstreamWorkerPrompt(p.project.trim(), p)] : []),
       formatSummary: (_t, p, out) => (typeof p.project === 'string' && p.project.trim() ? stripWorkstreamNextBlock(out) : out),
     },
   });
   taskLane.kick();
-
   const doctor = new DoctorService(settings, chatEngine, taskEngine, sandbox, storage.maintenance, locks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => {
     if ((await proactive.ingestSignal(sig)).accepted) workstreamRuntime.onExternalSignal(sig);
   });
   signalWatcher.start();
-
   const unsubChatDone = eventBus.on('chat.done', (ev) => proactive.onChatTurnFinished(ev.content));
   const unsubTaskDone = eventBus.on('task.completed', ({ receipt }) => {
     chatContext.recordTaskReceiptToScope(receipt);
     void proactive.checkTransitionWindow();
   });
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
-
   const webRoutes = [
     createChatTaskRoutes({
       chat: chatLane,
       tasks: {
-        listTasks: (l) => tasks.listTasks(l),
-        dispatchTask: (i) => tasks.dispatchTask(i),
+        listTasks: (l) => tasks.listTasks(l), dispatchTask: (i) => tasks.dispatchTask(i),
         cancelTask: async (id) => ({ cancelled: await taskLane.cancelTask(id), task: tasks.inspectTask(id) }),
         getTaskTrace: (id) => { const t = tasks.inspectTask(id); return t ? workstreamActivity.readTaskTrace(t) : null; },
       },
-      approvals: {
-        listPending: () => storage.approvals.listPending(),
-        resolve: (id, d, r) => taskLane.resolveApproval(id, d, r),
-      },
+      approvals: { listPending: () => storage.approvals.listPending(), resolve: (id, d, r) => taskLane.resolveApproval(id, d, r) },
       emergencyStopAll: async () => ({ stoppedChat: (await chatLane.stopActive()).stopped, cancelledTasks: await taskLane.emergencyStopAll() }),
       loginPrompts,
     }),
     createKnowledgeRoutes({
       memory, skills: skillLoader, artifacts: storage.artifacts,
       workstreams: {
-        listWorkstreams: () => workstreams.listWorkstreams(),
-        getWorkstreamDetail: (slug) => workstreams.getWorkstreamDetail(slug),
-        createWorkstream: (i) => workstreams.createWorkstream(i),
-        updateWorkstream: (slug, patch) => workstreamRuntime.updateAndResume(slug, patch),
-        triggerWorkstream: (slug, note) =>
-          workstreamRuntime.triggerStep(slug, { source: 'user', summary: note?.trim() || '继续当前下一步并自主推进。', forceManual: true }),
+        listWorkstreams: () => workstreams.listWorkstreams(), getWorkstreamDetail: (slug) => workstreams.getWorkstreamDetail(slug),
+        createWorkstream: (i) => workstreams.createWorkstream(i), updateWorkstream: (slug, patch) => workstreamRuntime.updateAndResume(slug, patch),
+        triggerWorkstream: (slug, note) => workstreamRuntime.triggerStep(slug, { source: 'user', summary: note?.trim() || '继续当前下一步并自主推进。', forceManual: true }),
         ingestWorkstreamEvent: (slug, input) => workstreamRuntime.ingestEvent(slug, input),
       },
     }),
@@ -243,7 +240,7 @@ async function bootstrap(): Promise<void> {
       archive: storage.archive, doctor, backup, observability, observabilityUi,
     }),
     createAuthSettingsRoutes({
-      settings, auth: authService, externalMcps,
+      settings, auth: authService, externalMcps, localTools,
       testEngineConnection: async (t) => (t === 'task' ? taskEngine.testConnection!() : chatEngine.testConnection!()),
       updateSettings: async (patch) => {
         const updated = settings.update(patch);
@@ -282,7 +279,7 @@ async function bootstrap(): Promise<void> {
     for (const timer of [maintenanceTimer, proactiveTimer]) clearInterval(timer);
     for (const unsub of [unsubChatDone, unsubTaskDone]) unsub();
     signalWatcher.stop();
-    for (const svc of [loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserLauncher]) svc.dispose();
+    for (const svc of [taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserLauncher]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), engineRegistry.disposeAll()]);
     storage.close();
     process.exit(0);

@@ -47,6 +47,7 @@ export interface TaskLaneDeps {
   approvalGate?: TaskApprovalGate;
   taskToolNames?: string[];
   extraAllowedCwdRoots?: string[];
+  getLocalToolsSummary?: () => string;
   hooks?: TaskExecutionHooks;
 }
 
@@ -103,6 +104,7 @@ export class TaskLaneManager {
       gate: this.gate,
       taskToolNames: deps.taskToolNames,
       extraAllowedCwdRoots: deps.extraAllowedCwdRoots,
+      getLocalToolsSummary: deps.getLocalToolsSummary,
       hooks: deps.hooks,
       onSessionReady: (taskId, session) => {
         const entry = this.running.get(taskId);

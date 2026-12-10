@@ -1,0 +1,190 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { LocalToolsInspector } from '../dist/adapters/capabilities/local-tools-inspector.js';
+import { WebChannel } from '../dist/adapters/channels/web-channel.js';
+import { createAuthSettingsRoutes } from '../dist/adapters/channels/web-routes-auth-settings.js';
+import { SettingsStore } from '../dist/adapters/config/settings-store.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { BillingService } from '../dist/domain/billing/billing-service.js';
+import { MemoryService } from '../dist/domain/memory/memory-service.js';
+import { EventBus } from '../dist/kernel/event-bus.js';
+import { ChatLane } from '../dist/runtime/chat-lane.js';
+import { TaskCompletionCoordinator } from '../dist/runtime/task-completion-coordinator.js';
+import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-tools-fu-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 40 }); } catch {}
+    });
+}
+
+test('LocalToolsInspector scans ~/.local/bin, workspace tools, skills, caches, invalidates, and serves GET /api/tools', async () => {
+  await withTempDir(async (root) => {
+    const ws = path.join(root, 'workspace');
+    const home = path.join(root, 'home');
+    const userBin = path.join(home, '.local', 'bin');
+    fs.mkdirSync(path.join(ws, 'tools', 'custom-helper'), { recursive: true });
+    fs.mkdirSync(userBin, { recursive: true });
+    const binName = process.platform === 'win32' ? 'mycli.cmd' : 'mycli';
+    const binPath = path.join(userBin, binName);
+    fs.writeFileSync(binPath, process.platform === 'win32' ? '@echo off\r\necho mycli 1.0\r\n' : '#!/bin/sh\necho "mycli 1.0"\n');
+    if (process.platform !== 'win32') fs.chmodSync(binPath, 0o755);
+
+    const skillLoader = {
+      listSkills: () => [{ id: 'ops-skill', name: 'Ops Skill', scope: 'ops', description: 'Run ops', content: '', path: '' }],
+      readSkill: () => null,
+    };
+    const inspector = new LocalToolsInspector(ws, skillLoader, { homeDir: home, cacheTtlMs: 60_000 });
+    const snap1 = inspector.inspect();
+    assert.ok(snap1.cliTools.some((t) => t.name === 'mycli' && t.source === 'user-bin'));
+    assert.ok(snap1.workspaceTools.some((w) => w.name === 'custom-helper' && w.kind === 'dir'));
+    assert.equal(snap1.skills[0]?.id, 'ops-skill');
+    assert.match(inspector.formatSummary(), /mycli/);
+
+    const bin2Name = process.platform === 'win32' ? 'secondcli.cmd' : 'secondcli';
+    const bin2Path = path.join(userBin, bin2Name);
+    fs.writeFileSync(bin2Path, process.platform === 'win32' ? '@echo off\r\necho 2.0\r\n' : '#!/bin/sh\necho "second 2.0"\n');
+    if (process.platform !== 'win32') fs.chmodSync(bin2Path, 0o755);
+    assert.equal(inspector.inspect().cliTools.some((t) => t.name === 'secondcli'), false, 'Cached snapshot returns before invalidate');
+    inspector.invalidate();
+    assert.equal(inspector.inspect().cliTools.some((t) => t.name === 'secondcli'), true, 'Invalidate clears cache');
+
+    const settings = new SettingsStore(ws);
+    const bus = new EventBus();
+    const web = new WebChannel(
+      path.resolve('web'),
+      [
+        createAuthSettingsRoutes({
+          settings,
+          updateSettings: async (p) => settings.update(p),
+          auth: {
+            getAuthStatus: () => ({ authorized: true, mode: 'acp', method: 'oauth', summary: 'ok', localCliAuth: {} }),
+            authorizeAndTest: async () => { throw new Error('unused'); },
+            listAuthProfiles: () => [],
+            startOAuthFlow: async () => { throw new Error('unused'); },
+            getOAuthFlow: () => null,
+            submitOAuthCode: async () => { throw new Error('unused'); },
+            cancelOAuthFlow: () => ({ cancelled: false }),
+            selectAuthProfile: async () => { throw new Error('unused'); },
+            deleteAuthProfile: () => ({ deleted: false, profiles: [] }),
+            probeNetwork: async () => ({ ok: true, latencyMs: 1, detail: 'ok' }),
+            listMaskedSecrets: () => [],
+            setSecret: async () => {},
+            removeSecret: async () => {},
+          },
+          testEngineConnection: async () => ({ ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }),
+          externalMcps: { getServersForLane: () => [], listConfigs: () => [], saveConfigs: () => {} },
+          localTools: inspector,
+        }),
+      ],
+      bus,
+      { port: 0, authToken: 'tools-test-tok' }
+    );
+    await web.start();
+    try {
+      const res = await fetch(`http://127.0.0.1:${web.getPort()}/api/tools`, {
+        headers: { Authorization: 'Bearer tools-test-tok' },
+      });
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.ok(data.cliTools.some((t) => t.name === 'mycli'));
+      assert.ok(data.cliTools.some((t) => t.name === 'secondcli'));
+      assert.equal(data.workspaceTools[0]?.path, 'tools/custom-helper');
+    } finally {
+      await web.stop();
+    }
+  });
+});
+
+test('TaskCompletionCoordinator triggers system ChatLane followup for ad-hoc tasks without creating fake user bubbles', async () => {
+  await withTempDir(async (ws) => {
+    const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const memory = new MemoryService(ws, storage.memory, bus, false);
+    memory.init();
+    const tasks = new TaskStoreService(storage.tasks, bus, undefined, storage.workstreams);
+    const billing = new BillingService(storage.usage);
+
+    const seenPrompts = [];
+    let invalidated = 0;
+    const engine = {
+      name: 'stub:followup',
+      async createSession() {
+        return {
+          sessionId: 'sess_fu',
+          async prompt(text) {
+            seenPrompts.push(text);
+            return { text: '已经拿到清单与授权步骤！', stopReason: 'end_turn', toolCalls: 0, durationMs: 5 };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+      async dispose() {},
+    };
+    const chat = new ChatLane({
+      chatRoDir: ws,
+      workspaceDir: ws,
+      engine,
+      capabilityServer: { async start() {}, async stop() {}, getMcpServerConfig() { return { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:0', headers: [] }; } },
+      memory,
+      tasks,
+      billing,
+      messageRepo: storage.messages,
+      maintenance: storage.maintenance,
+      eventBus: bus,
+    });
+
+    const coordinator = new TaskCompletionCoordinator({
+      eventBus: bus,
+      findWorkstreamByTaskId: (id) => (id === 'task_ws' ? 'alpha' : null),
+      onTaskFinished: () => { invalidated += 1; },
+      sendSystemFollowup: (prompt, historyContent) => chat.sendMessage(prompt, { systemTrigger: true, historyContent }),
+      maxConsecutiveAutoTurns: 2,
+    });
+    coordinator.start();
+
+    const makeReceipt = (taskId, status = 'done') => ({
+      taskId, status, summary: 'File list ready', finishedAt: new Date().toISOString(),
+    });
+
+    // 1. Workstream task & cancelled task are skipped, while invalidate still runs
+    bus.emit('task.completed', { receipt: makeReceipt('task_ws', 'done'), rawOutput: 'ws out' });
+    bus.emit('task.completed', { receipt: makeReceipt('task_cancelled', 'cancelled'), rawOutput: '' });
+    assert.equal(invalidated, 2);
+    assert.equal(seenPrompts.length, 0);
+
+    // 2. Ad-hoc completed task fires system followup + deduplicates same taskId
+    bus.emit('task.completed', { receipt: makeReceipt('task_adhoc_1', 'done'), rawOutput: 'Qwen4-Q4_K_M: 22.1 GB' });
+    bus.emit('task.completed', { receipt: makeReceipt('task_adhoc_1', 'done'), rawOutput: 'duplicate' });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(seenPrompts.length, 1);
+    assert.match(seenPrompts[0], /Qwen4-Q4_K_M: 22\.1 GB/);
+
+    const msgs = storage.messages.listRecent(10, 'main');
+    assert.equal(msgs.some((m) => m.role === 'user'), false, 'System followup must never append a user message');
+    assert.ok(msgs.some((m) => m.role === 'system' && m.content.includes('task_adhoc_1')));
+    assert.ok(msgs.some((m) => m.role === 'assistant' && m.content.includes('已经拿到清单与授权步骤')));
+
+    // 3. Consecutive cap blocks >2 auto turns until user sends a message
+    bus.emit('task.completed', { receipt: makeReceipt('task_adhoc_2', 'done'), rawOutput: 'r2' });
+    bus.emit('task.completed', { receipt: makeReceipt('task_adhoc_3', 'done'), rawOutput: 'r3' });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(seenPrompts.length, 2, 'Third consecutive auto turn must be capped');
+
+    await chat.sendMessage('谢谢，换个问题');
+    bus.emit('task.completed', { receipt: makeReceipt('task_adhoc_4', 'done'), rawOutput: 'r4' });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(seenPrompts.length, 4, 'User turn resets consecutive auto-turn counter');
+
+    coordinator.dispose();
+    await chat.dispose();
+    storage.close();
+  });
+});

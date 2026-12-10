@@ -3,6 +3,7 @@ import { ICONS } from './icons.js';
 import { readQqBotFormPatch, renderImConnectMarkup, wireImConnectControls } from './im-settings.js';
 import { escapeHtml } from './markdown.js';
 import { renderSitesPane } from './sites-settings.js';
+import { renderToolsPane } from './tools-settings.js';
 
 const SECRET_LABELS = {
   GEMINI_API_KEY: 'Gemini API Key',
@@ -121,7 +122,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     { id: 'sites', label: '网站与账号', icon: 'globe', title: '网站与账号绑定', desc: '专用浏览器会持久保留扫码/Cookie 登录态；GitHub / Gitee 等也可直接配置 Token' },
     { id: 'emails', label: '邮箱绑定', icon: 'mail', title: '多邮箱绑定与直接收发', desc: '可绑定多个常用/企业邮箱（IMAP/SMTP），授权码仅保存在本机 secrets.env；绑定后 Kith 可直接查收、检索与发送邮件' },
     { id: 'secrets', label: '密钥管理', icon: 'key', title: '密钥管理', desc: '所有密钥仅保存在本机 0600 权限文件 secrets.env 中，不进入 Git 与记忆库' },
-    { id: 'mcps', label: '扩展工具', icon: 'plug', title: '扩展 MCP 工具', desc: '支持 HTTP 与本地 Stdio 两种 MCP；变更后自动热重载当前会话' },
+    { id: 'mcps', label: '工具与插件', icon: 'plug', title: '已安装工具、插件与 MCP', desc: '统一查看本机已装 CLI 工具（如 rclone）、工作区工具/技能与外部 MCP，持久化自动复用' },
     { id: 'sandbox', label: '沙箱与观测', icon: 'shield', title: '沙箱、推送与观测', desc: '管理本地 Langfuse 链路追踪、WSL2 Docker 隔离沙箱与 IM 主动通知' },
     { id: 'health', label: '外观与体检', icon: 'activity', title: '外观主题与系统体检', desc: '切换界面明暗主题、运行全方位健康检查与工作区备份归档' },
   ];
@@ -142,7 +143,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
 
   function paint(resetScroll = false) {
     if (!cachedState) return;
-    const { settings, clis, secrets, authStatus, servers, emails, emailPresets } = cachedState;
+    const { settings, clis, secrets, authStatus, servers, toolsSnapshot, emails, emailPresets } = cachedState;
     const prevScrollTop = resetScroll ? 0 : (root.querySelector('#settings-pane')?.scrollTop ?? 0);
     const sysIsDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
     const themeChoice = getThemeChoice();
@@ -175,7 +176,19 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     if (activeSection === 'sites') renderSitesPane(contentEl, settings, secrets, { api, showToast, refresh: async () => { await render(); await onSettingsApplied?.(); }, onOpenLogin });
     if (activeSection === 'emails') renderEmailsPane(contentEl, emails, emailPresets, settings, { api, showToast, refresh: async () => { await render(); await onSettingsApplied?.(); } });
     if (activeSection === 'secrets') renderSecretsPane(contentEl, secrets);
-    if (activeSection === 'mcps') renderMcpsPane(contentEl, servers);
+    if (activeSection === 'mcps') {
+      renderToolsPane(contentEl, {
+        servers,
+        toolsSnapshot,
+        api,
+        showToast,
+        refresh: render,
+        onRefreshTools: async () => {
+          cachedState.toolsSnapshot = await api('/api/tools?refresh=1').catch(() => cachedState.toolsSnapshot);
+          paint(false);
+        },
+      });
+    }
     if (activeSection === 'sandbox') renderSandboxPane(contentEl, settings, secrets);
     if (activeSection === 'health') renderHealthPane(contentEl, themeChoice, sysIsDark);
 
@@ -187,10 +200,11 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     if (typeof initialSection === 'string' && SECTIONS.some((s) => s.id === initialSection)) {
       activeSection = initialSection;
     }
-    const [{ settings, clis, authStatus, profiles }, { secrets }, { servers }, emailRes] = await Promise.all([
+    const [{ settings, clis, authStatus, profiles }, { secrets }, { servers }, toolsSnapshot, emailRes] = await Promise.all([
       api('/api/settings'),
       api('/api/secrets'),
       api('/api/mcps'),
+      api('/api/tools').catch(() => null),
       api('/api/emails').catch(() => ({ accounts: [], presets: [] })),
     ]);
     cachedProfiles = profiles || [];
@@ -200,6 +214,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       authStatus,
       secrets,
       servers,
+      toolsSnapshot,
       emails: emailRes.accounts || [],
       emailPresets: emailRes.presets || [],
     };
@@ -836,82 +851,6 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     pane.querySelectorAll('[data-del-sec]').forEach((b) => b.addEventListener('click', async () => {
       await api(`/api/secrets/${encodeURIComponent(b.dataset.delSec)}`, { method: 'DELETE' });
       showToast('密钥已清除');
-      await render();
-    }));
-  }
-
-  function renderMcpsPane(pane, servers) {
-    const listHtml = servers.length
-      ? servers.map((m, i) => {
-        const target = m.transport === 'stdio' ? `${m.command || ''} ${(m.args || []).join(' ')}`.trim() : (m.url || '');
-        const lanes = (m.allowedLanes || ['task']).join(' / ');
-        return `
-        <div class="card"><div class="card-head">
-          <div class="settings-card-main">
-            <div class="row-actions">
-              <strong>${escapeHtml(m.name)}</strong>
-              <span class="badge-pill">${escapeHtml((m.transport || 'http').toUpperCase())}</span>
-              <span class="badge-pill">${escapeHtml(lanes)}</span>
-            </div>
-            <div class="site-url">${escapeHtml(target)}</div>
-          </div>
-          <div class="row-actions">
-            <button type="button" class="btn btn-sm" data-toggle-mcp="${i}">${m.enabled ? '已启用' : '已停用'}</button>
-            <button type="button" class="btn btn-sm btn-danger" data-del-mcp="${i}" aria-label="删除">${ICONS.trash}</button>
-          </div>
-        </div></div>
-      `;
-      }).join('')
-      : '<div class="card"><p class="muted">暂未连接外部工具。接入 browser-use、Playwright、GitHub 等 MCP 后即可直接调用。</p></div>';
-
-    pane.innerHTML = `
-      ${listHtml}
-      <form id="mcp-form" class="card">
-        <div class="card-head"><strong>添加外部 MCP 工具</strong></div>
-        <div class="field-row">
-          <div class="field"><label for="mcp-name">名称</label><input id="mcp-name" required placeholder="如 browser-use" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
-          <div class="field"><label for="mcp-transport">传输方式</label><select id="mcp-transport"><option value="stdio">本地命令 (Stdio)</option><option value="http">HTTP 服务</option></select></div>
-        </div>
-        <div class="field hidden" id="mcp-http-box"><label for="mcp-url">服务地址</label><input id="mcp-url" type="url" placeholder="http://127.0.0.1:8931/mcp" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
-        <div class="field-row" id="mcp-stdio-box">
-          <div class="field"><label for="mcp-cmd">可执行命令</label><input id="mcp-cmd" placeholder="如 /home/fdl/.../browser-use" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
-          <div class="field"><label for="mcp-args">参数（空格分隔）</label><input id="mcp-args" placeholder="如 --mcp" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
-        </div>
-        <button type="submit" class="btn btn-primary">添加工具</button>
-      </form>
-    `;
-
-    const trEl = pane.querySelector('#mcp-transport');
-    const syncMcpType = () => {
-      const isHttp = trEl.value === 'http';
-      pane.querySelector('#mcp-http-box').classList.toggle('hidden', !isHttp);
-      pane.querySelector('#mcp-stdio-box').classList.toggle('hidden', isHttp);
-    };
-    trEl.addEventListener('change', syncMcpType);
-    syncMcpType();
-
-    pane.querySelector('#mcp-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const transport = trEl.value;
-      const entry = transport === 'http'
-        ? { name: pane.querySelector('#mcp-name').value.trim(), transport: 'http', url: pane.querySelector('#mcp-url').value.trim(), allowedLanes: ['chat', 'task'], tags: [], riskLevel: 'medium', enabled: true }
-        : { name: pane.querySelector('#mcp-name').value.trim(), transport: 'stdio', command: pane.querySelector('#mcp-cmd').value.trim(), args: pane.querySelector('#mcp-args').value.trim().split(/\s+/).filter(Boolean), allowedLanes: ['chat', 'task'], tags: [], riskLevel: 'medium', enabled: true };
-      const next = [...servers, entry];
-      await api('/api/mcps', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ servers: next }) });
-      showToast('已添加外部 MCP 并热重载');
-      await render();
-    });
-
-    pane.querySelectorAll('[data-toggle-mcp]').forEach((b) => b.addEventListener('click', async () => {
-      const idx = Number(b.dataset.toggleMcp);
-      servers[idx].enabled = !servers[idx].enabled;
-      await api('/api/mcps', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ servers }) });
-      await render();
-    }));
-
-    pane.querySelectorAll('[data-del-mcp]').forEach((b) => b.addEventListener('click', async () => {
-      servers.splice(Number(b.dataset.delMcp), 1);
-      await api('/api/mcps', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ servers }) });
       await render();
     }));
   }

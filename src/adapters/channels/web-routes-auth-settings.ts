@@ -1,4 +1,4 @@
-import type { ExternalMcpPort, SettingsPort } from '../../contracts/ports.js';
+import type { ExternalMcpPort, LocalToolsPort, SettingsPort } from '../../contracts/ports.js';
 import type { ExternalMcpConfig } from '../../contracts/runtime-types.js';
 import type {
   AcpPreset,
@@ -45,6 +45,7 @@ export interface AuthSettingsRoutesDeps {
   auth: AuthRouteService;
   testEngineConnection(target?: 'chat' | 'task'): Promise<ConnectionTestResult>;
   externalMcps: ExternalMcpPort;
+  localTools?: LocalToolsPort;
   onMcpsSaved?: () => void;
 }
 
@@ -157,6 +158,13 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
       }
       if (method === 'GET' && p === '/api/mcps') {
         sendJson(200, { servers: deps.externalMcps.listConfigs() });
+        return true;
+      }
+      if (method === 'GET' && p === '/api/tools') {
+        const refresh = url.searchParams.get('refresh') === '1';
+        sendJson(200, deps.localTools
+          ? deps.localTools.inspect(refresh)
+          : { scannedAt: new Date().toISOString(), cliTools: [], workspaceTools: [], skills: [] });
         return true;
       }
       if (method === 'PUT' && p === '/api/mcps') {

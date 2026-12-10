@@ -265,3 +265,19 @@ export interface MemoryHistoryEntry {
   date: string;
   message: string;
 }
+
+export interface InstalledCliToolInfo {
+  name: string;
+  path: string;
+  source: 'user-bin' | 'system';
+  version?: string;
+  detail?: string;
+  category: string;
+}
+
+export interface InstalledToolsSnapshot {
+  scannedAt: string;
+  cliTools: InstalledCliToolInfo[];
+  workspaceTools: Array<{ name: string; path: string; kind: 'dir' | 'file' }>;
+  skills: Array<{ id: string; name: string; scope?: string; description?: string }>;
+}
