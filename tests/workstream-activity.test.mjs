@@ -17,6 +17,7 @@ import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
 import { WorkstreamMonitorRunner } from '../dist/runtime/workstream-monitor.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { detectUpstreamBlockReply } from '../dist/runtime/task-executors.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-ws-act-'));
@@ -337,6 +338,111 @@ test('Permission classification eliminates false-positive approvals and auto-den
     gate.dispose();
     storage.close();
   });
+});
+
+test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, error and script JSON errors', async () => {
+  await withTempDir(async (ws) => {
+    const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const ticks = [];
+    const notices = [];
+    const triggers = [];
+    let phase = 1;
+
+    const fakeEmail = {
+      listAccounts: () => [
+        { id: 'acc_163', label: '163邮箱', email: 'u@163.com', provider: '163', isDefault: true, hasPassword: true },
+        { id: 'acc_nopass', label: '空邮箱', email: 'empty@qq.com', provider: 'qq', isDefault: false, hasPassword: false },
+      ],
+      listMessages: async () => {
+        if (phase === 4) throw new Error('IMAP auth failed');
+        const base = [
+          { uid: 101, folder: 'INBOX', subject: '旧邮件1', from: 'old1@test.com', to: ['u@163.com'], seen: true, hasAttachments: false },
+          { uid: 102, folder: 'INBOX', subject: '旧邮件2', from: 'old2@test.com', to: ['u@163.com'], seen: false, hasAttachments: false },
+        ];
+        if (phase >= 2) {
+          base.unshift({ uid: 103, folder: 'INBOX', subject: '重要合作询盘', from: 'boss@example.com', to: ['u@163.com'], seen: false, hasAttachments: false });
+        }
+        return { account: fakeEmail.listAccounts()[0], folder: 'INBOX', total: base.length, messages: base };
+      },
+      readMessage: async () => { throw new Error('unused'); },
+      sendEmail: async () => { throw new Error('unused'); },
+      testAccount: async () => { throw new Error('unused'); },
+    };
+
+    const runner = new WorkstreamMonitorRunner({
+      workspaceDir: ws,
+      proactiveRepo: storage.proactive,
+      email: fakeEmail,
+      sandbox: {
+        async exec() {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ changed: false, errors: [{ email: 'u@163.com', error: 'missing IMAP host or credential' }] }),
+            stderr: '',
+            timedOut: false,
+            durationMs: 15,
+          };
+        },
+      },
+      listMonitorTargets: () => [
+        {
+          slug: 'email-ops', title: '双邮箱运营', status: 'active', autonomy: 'draft',
+          monitor: 'builtin:email', monitorIntervalSec: 10, monitorNetwork: true, maxTurnsPerBurst: 2, isRunning: false, updatedAt: new Date().toISOString(),
+        },
+        {
+          slug: 'script-err', title: '脚本异常', status: 'active', autonomy: 'full',
+          monitor: 'tools/broken.py', monitorIntervalSec: 10, monitorNetwork: false, maxTurnsPerBurst: 2, isRunning: false, updatedAt: new Date().toISOString(),
+        },
+      ],
+      onTrigger: (slug, summary) => { triggers.push({ slug, summary }); return true; },
+      onDirectNotify: (slug, title, body) => notices.push({ slug, title, body }),
+      onMonitorTick: (slug, info) => ticks.push({ slug, ...info }),
+    });
+
+    await runner.tick(100_000);
+    assert.equal(notices.length, 0);
+    assert.equal(triggers.length, 0);
+    const emailTick1 = ticks.find((t) => t.slug === 'email-ops');
+    assert.equal(emailTick1.ok, true);
+    assert.equal(emailTick1.triggered, false);
+    assert.ok(emailTick1.summary.includes('基线'));
+    const scriptTick = ticks.find((t) => t.slug === 'script-err');
+    assert.equal(scriptTick.ok, false);
+    assert.ok(scriptTick.summary.includes('missing IMAP host or credential'));
+
+    phase = 2;
+    ticks.length = 0;
+    await runner.tick(120_000);
+    assert.equal(notices.length, 1);
+    assert.ok(notices[0].title.includes('1 封新邮件'));
+    assert.ok(notices[0].body.includes('重要合作询盘'));
+    assert.equal(triggers.length, 1);
+    assert.equal(ticks.find((t) => t.slug === 'email-ops').triggered, true);
+
+    phase = 3;
+    ticks.length = 0;
+    await runner.tick(140_000);
+    assert.equal(notices.length, 1);
+    assert.equal(triggers.length, 1);
+    assert.equal(ticks.find((t) => t.slug === 'email-ops').ok, true);
+    assert.equal(ticks.find((t) => t.slug === 'email-ops').triggered, false);
+
+    phase = 4;
+    ticks.length = 0;
+    await runner.tick(160_000);
+    const errTick = ticks.find((t) => t.slug === 'email-ops');
+    assert.equal(errTick.ok, false);
+    assert.ok(errTick.summary.includes('IMAP auth failed'));
+
+    storage.close();
+  });
+});
+
+test('detectUpstreamBlockReply flags zero-tool auth/verification blocks without false positives', () => {
+  assert.ok(detectUpstreamBlockReply('⚠ Verification Required', 0));
+  assert.ok(detectUpstreamBlockReply('Verification Required\nPlease complete verification', 0));
+  assert.equal(detectUpstreamBlockReply('⚠ Verification Required', 2), null);
+  assert.equal(detectUpstreamBlockReply('已完成本轮文章发布，详情见产出物列表，未遇到任何阻塞。', 0), null);
 });
 
 function storeMocks(storage) { return storage.locks; }

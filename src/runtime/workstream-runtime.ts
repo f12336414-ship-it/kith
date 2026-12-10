@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
+import type { EmailPort } from '../contracts/email-types.js';
 import type { ArtifactStorePort, NotifierPort, ProactiveQueryPort, ProactiveRepo, SandboxPort, TaskQueryPort } from '../contracts/ports.js';
 import type { ProactiveSignalInput, UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/runtime-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
@@ -27,6 +28,7 @@ export interface WorkstreamRuntimeDeps {
   proactive: ProactiveQueryPort;
   proactiveRepo: ProactiveRepo;
   sandbox: SandboxPort;
+  email?: EmailPort;
   artifacts?: ArtifactStorePort;
   notifier: NotifierPort;
   eventBus: EventBusPort;
@@ -63,8 +65,10 @@ export class WorkstreamRuntime {
       workspaceDir: deps.workspaceDir,
       sandbox: deps.sandbox,
       proactiveRepo: deps.proactiveRepo,
+      email: deps.email,
       listMonitorTargets: () => deps.workstreams.listMonitorTargets(),
       onTrigger: (slug, summary, data) => this.triggerStep(slug, { source: 'monitor', summary, data }).accepted,
+      onDirectNotify: (slug, title, body) => this.emitNotice(slug, title, body, 'urgent'),
       onMonitorTick: (slug, info) => deps.activity?.recordMonitorTick(slug, info),
     });
   }

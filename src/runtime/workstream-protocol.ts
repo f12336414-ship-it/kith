@@ -66,6 +66,7 @@ export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string
   return [
     `This run advances long-term workstream "${slug}".`,
     authRule,
+    'For monitoring bound 163/QQ/IMAP emails, set monitor: "builtin:email" via kith_workstream_manage instead of writing custom IMAP scripts under workspace/tools/.',
     `Always call kith_memory_save(target: "project", projectName: "${slug}") preserving YAML frontmatter to record verified progress, artifact paths, and next steps.`,
     'End your reply with one fenced `kith-next` JSON block choosing the next state: `{"action":"continue","nextGoal":"..."}` | `{"action":"wait","waitFor":"monitor|time|login:<site>|capability","reason":"...","wakeAtIso":"optional UTC ISO"}` | `{"action":"ask_user","reason":"..."}` | `{"action":"done","summary":"..."}`. Ongoing operations should return `wait` (or `continue` for next milestone), NOT `done`.',
   ].join('\n');
@@ -111,4 +112,37 @@ export function parseMonitorOutput(
     // Plain stdout fallback treated as raw signal text.
   }
   return { cursor, summary, data };
+}
+
+function stringifyErrorEntry(entry: unknown): string {
+  if (typeof entry === 'string') return entry.trim();
+  if (entry && typeof entry === 'object') {
+    const rec = entry as Record<string, unknown>;
+    const msg = typeof rec.error === 'string' ? rec.error.trim() : typeof rec.message === 'string' ? rec.message.trim() : '';
+    const who = typeof rec.email === 'string' ? rec.email.trim() : typeof rec.account === 'string' ? rec.account.trim() : '';
+    if (msg && who) return `${who}: ${msg}`;
+    if (msg) return msg;
+  }
+  return '';
+}
+
+export function extractMonitorJsonError(stdout: string): string | null {
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    if (obj.changed === true) return null;
+    if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim().slice(0, 120);
+    if (Array.isArray(obj.errors) && obj.errors.length > 0) {
+      const parts = obj.errors.map(stringifyErrorEntry).filter(Boolean);
+      return (parts.length > 0 ? parts.join('；') : `${obj.errors.length} 个错误`).slice(0, 120);
+    }
+    if (obj.ok === false && typeof obj.summary === 'string' && obj.summary.trim()) {
+      return obj.summary.trim().slice(0, 120);
+    }
+  } catch {
+    // Non-JSON stdout is handled elsewhere.
+  }
+  return null;
 }

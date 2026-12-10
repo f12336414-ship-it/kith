@@ -94,16 +94,16 @@ async function bootstrap(): Promise<void> {
   });
   tasks.reconcileOnStartup();
 
+  const emailService = new EmailService(settings, secrets);
   const workstreamRuntime = new WorkstreamRuntime({
     workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, proactive,
-    proactiveRepo: storage.proactive, sandbox, artifacts: storage.artifacts, notifier, eventBus,
+    proactiveRepo: storage.proactive, sandbox, email: emailService, artifacts: storage.artifacts, notifier, eventBus,
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));
   workstreamRuntime.start();
 
   const browserLauncher = new LocalBrowserLauncher(WORKSPACE_DIR, undefined, () => settings.get().network.proxyUrl);
   const loginPrompts = new LoginPromptManager(browserLauncher, secrets, notifier, eventBus, undefined, settings);
-  const emailService = new EmailService(settings, secrets);
   const chatContext = new ChatContextManager({
     messageRepo: storage.messages, maintenance: storage.maintenance,
     listWorkstreams: () => workstreams.listWorkstreams(),

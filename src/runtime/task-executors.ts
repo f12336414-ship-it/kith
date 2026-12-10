@@ -206,10 +206,35 @@ export async function executeWorkerTask(
     const artifactPath = shouldOffloadArtifact(safeText)
       ? deps.maintenance.offloadArtifact(task.id, 'result.md', safeText)
       : undefined;
+    const blockedReason = detectUpstreamBlockReply(safeText, res.toolCalls);
+    if (blockedReason) {
+      traceEvents.push({ step: 'upstream_blocked', reason: blockedReason, toolCalls: res.toolCalls });
+      return {
+        ok: false,
+        summary: `上游模型账号触发校验/受限（${blockedReason}），请在设置中检查并重新授权`,
+        artifactPath,
+        rawOutput: safeText,
+      };
+    }
     traceEvents.push({ step: 'acp_done', stopReason: res.stopReason, toolCalls: res.toolCalls, artifactPath });
     return { ok: true, summary: cleanSummary || `Completed (${res.stopReason})`, artifactPath, rawOutput: safeText };
   } finally {
     deps.capabilityServer.releaseTaskToken?.(task.id);
     await session.close().catch(() => undefined);
   }
+}
+
+const UPSTREAM_BLOCK_HEAD_RE = /^(?:⚠\s*)?(?:Verification Required|Account\s+(?:Restricted|Suspended|Locked)|Authentication\s+(?:Required|Failed)|Unauthorized|Invalid\s+token|Quota\s+Exceeded|Rate\s+Limit\s+Exceeded)\b/i;
+const UPSTREAM_BLOCK_BODY_RE = /\b(?:Verification Required|complete verification|verify your account)\b/i;
+
+export function detectUpstreamBlockReply(text: string, toolCalls: number): string | null {
+  if (toolCalls > 0) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const head = trimmed.match(UPSTREAM_BLOCK_HEAD_RE);
+  if (head) return trimmed.split(/\r?\n/)[0].slice(0, 80);
+  if (trimmed.length <= 280 && UPSTREAM_BLOCK_BODY_RE.test(trimmed)) {
+    return trimmed.split(/\r?\n/)[0].slice(0, 80);
+  }
+  return null;
 }
