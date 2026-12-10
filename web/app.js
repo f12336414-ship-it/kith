@@ -657,6 +657,7 @@ $('chat-log').addEventListener('click', (e) => {
 
 $('btn-stop').addEventListener('click', () => api('/api/chat/stop', { method: 'POST' }));
 $('btn-emergency').addEventListener('click', async () => {
+  if (!window.confirm('确认停止当前对话并取消全部正在执行的后台任务？')) return;
   const r = await api('/api/emergency-stop', { method: 'POST' });
   showToast(`已急停对话与 ${r.cancelledTasks} 个后台任务`);
   await Promise.all([workView.refresh(), refreshApprovals(), refreshStatus()]);
