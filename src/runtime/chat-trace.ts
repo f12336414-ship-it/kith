@@ -14,12 +14,14 @@ export class ChatTurnTracker {
     private readonly sessionId: string,
     private readonly messageId: string,
     private readonly eventBus: EventBusPort,
-    private readonly observability?: ObservabilityPort
+    private readonly observability?: ObservabilityPort,
+    private readonly scopeId?: string
   ) {}
 
   emitRunning(stage: string, label: string, detail?: string): number {
     this.eventBus.emit('chat.route', {
       sessionId: this.sessionId,
+      scopeId: this.scopeId,
       messageId: this.messageId,
       traceId: this.traceId,
       stage,
@@ -45,6 +47,7 @@ export class ChatTurnTracker {
     });
     this.eventBus.emit('chat.route', {
       sessionId: this.sessionId,
+      scopeId: this.scopeId,
       messageId: this.messageId,
       traceId: this.traceId,
       stage,
@@ -58,12 +61,12 @@ export class ChatTurnTracker {
   addThought(delta: string): void {
     const safe = redactSecrets(delta);
     this.thoughts = `${this.thoughts}${safe}`.slice(-16_000);
-    this.eventBus.emit('chat.thought', { sessionId: this.sessionId, messageId: this.messageId, delta: safe });
+    this.eventBus.emit('chat.thought', { sessionId: this.sessionId, scopeId: this.scopeId, messageId: this.messageId, delta: safe });
   }
 
   addTool(toolCallId: string, title: string, status: string): void {
     this.toolCalls.push({ id: toolCallId, title, status, timestamp: new Date().toISOString() });
-    this.eventBus.emit('chat.tool', { sessionId: this.sessionId, messageId: this.messageId, toolCallId, title, status });
+    this.eventBus.emit('chat.tool', { sessionId: this.sessionId, scopeId: this.scopeId, messageId: this.messageId, toolCallId, title, status });
   }
 
   finalize(engine: string, input: string, output: string, result?: AgentPromptResult, error?: string): string | undefined {

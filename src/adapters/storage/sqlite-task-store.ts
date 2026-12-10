@@ -7,6 +7,27 @@ export class SqliteTaskStore implements TaskRepo {
   constructor(private readonly db: DatabaseSync) {}
 
   create(task: TaskRecord): void {
+    this.insertTaskRow(task);
+  }
+
+  createWithWorkstreamLink(task: TaskRecord, workstreamSlug?: string): void {
+    const cleanSlug = workstreamSlug?.trim().toLowerCase();
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.insertTaskRow(task);
+      if (cleanSlug) {
+        this.db
+          .prepare('INSERT OR IGNORE INTO workstream_runs (workstream_slug, task_id, created_at) VALUES (?, ?, ?)')
+          .run(cleanSlug, task.id, task.createdAt);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  private insertTaskRow(task: TaskRecord): void {
     this.db
       .prepare(
         `INSERT INTO tasks (id, kind, title, queue_profile, status, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, created_at, updated_at)

@@ -15,6 +15,8 @@ export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
   'kith_email_accounts',
   'kith_email_list',
   'kith_email_read',
+  'kith_context_search',
+  'kith_context_expand',
 ]);
 
 export const DEFAULT_TASK_AUTO_APPROVE_TOOLS: ReadonlySet<string> = new Set([

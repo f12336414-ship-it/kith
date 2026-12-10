@@ -54,10 +54,15 @@ export class TaskStoreService {
       input.project?.trim() && typeof withSkills.project !== 'string'
         ? { ...withSkills, project: input.project.trim() }
         : withSkills;
+    const rawProject = typeof mergedPayload.project === 'string' ? mergedPayload.project : '';
+    const projectSlug = rawProject.trim() ? path.basename(rawProject.trim().replace(/\.md$/i, '')).toLowerCase() : '';
     const idempotencyKey = input.idempotencyKey?.trim() || this.computeIdempotencyKey({ ...input, payload: mergedPayload });
     if (!input.forceRerun) {
       const existing = this.taskRepo.findByActiveIdempotencyKey(idempotencyKey);
       if (existing) {
+        if (projectSlug) {
+          this.workstreamRepo?.linkTask(projectSlug, existing.id);
+        }
         this.eventBus.emit('task.created', {
           taskId: existing.id,
           kind: existing.kind,
@@ -88,11 +93,13 @@ export class TaskStoreService {
       updatedAt: now,
     };
 
-    this.taskRepo.create(task);
-    const rawProject = typeof mergedPayload.project === 'string' ? mergedPayload.project : '';
-    const projectSlug = rawProject.trim() ? path.basename(rawProject.trim().replace(/\.md$/i, '')).toLowerCase() : '';
-    if (projectSlug) {
-      this.workstreamRepo?.linkTask(projectSlug, task.id);
+    if (this.taskRepo.createWithWorkstreamLink) {
+      this.taskRepo.createWithWorkstreamLink(task, projectSlug || undefined);
+    } else {
+      this.taskRepo.create(task);
+      if (projectSlug) {
+        this.workstreamRepo?.linkTask(projectSlug, task.id);
+      }
     }
     this.eventBus.emit('task.created', {
       taskId: task.id,

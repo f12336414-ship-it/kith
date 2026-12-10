@@ -71,6 +71,15 @@
       <!-- View 1: Chat -->
       <section id="view-chat" class="view active" aria-label="对话">
         <div id="auth-banner" class="auth-banner hidden" role="status"></div>
+        <div id="chat-scope-bar" class="chat-scope-bar" role="region" aria-label="对话上下文与话题管理">
+          <div id="chat-scope-pills" class="chat-scope-pills"></div>
+          <div class="chat-scope-actions">
+            <button type="button" id="btn-scope-summary" class="btn btn-sm hidden" title="查看当前压缩摘要">摘要</button>
+            <button type="button" id="btn-scope-summary-clear" class="btn btn-sm hidden" title="清空当前摘要（保留完整历史）">清摘要</button>
+            <button type="button" id="btn-scope-compact" class="btn btn-sm" title="将较早对话压缩为摘要，保留最近原文省 Token">压缩</button>
+            <button type="button" id="btn-scope-new" class="btn btn-sm" title="清空当前工作窗开启新话题（保留历史可查）">新话题</button>
+          </div>
+        </div>
         <div id="chat-scroll" class="chat-scroll">
           <div id="chat-welcome" class="welcome">
             <div class="welcome-mark" id="welcome-logo"></div>

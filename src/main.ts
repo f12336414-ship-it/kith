@@ -40,6 +40,7 @@ import { PromptLoader } from './domain/memory/prompt-loader.js';
 import { EventBus } from './kernel/event-bus.js';
 import { AuthService } from './runtime/auth-service.js';
 import { buildDynamicCapabilities } from './runtime/capability-catalog.js';
+import { ChatContextManager } from './runtime/chat-context-manager.js';
 import { ChatLane } from './runtime/chat-lane.js';
 import { DoctorService } from './runtime/doctor.js';
 import { createInternalToolHandlers } from './runtime/internal-tool-handlers.js';
@@ -96,11 +97,16 @@ async function bootstrap(): Promise<void> {
   const browserLauncher = new LocalBrowserLauncher(WORKSPACE_DIR, undefined, () => settings.get().network.proxyUrl);
   const loginPrompts = new LoginPromptManager(browserLauncher, secrets, notifier, eventBus, undefined, settings);
   const emailService = new EmailService(settings, secrets);
+  const chatContext = new ChatContextManager({
+    messageRepo: storage.messages, maintenance: storage.maintenance,
+    listWorkstreams: () => workstreams.listWorkstreams(),
+    findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
+  });
   const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR);
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
       workspaceDir: WORKSPACE_DIR, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
-      email: emailService,
+      email: emailService, contextLookup: chatContext, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       authorizeSandboxExec: (taskId, req) => approvalGate.authorizeSandboxToolCall(taskId, req),
     })
   );
@@ -119,7 +125,7 @@ async function bootstrap(): Promise<void> {
 
   const chatLane = new ChatLane({
     chatRoDir, workspaceDir: WORKSPACE_DIR, engine: chatEngine, capabilityServer: mcpServer, memory, tasks, billing,
-    messageRepo: storage.messages, maintenance: storage.maintenance, eventBus,
+    messageRepo: storage.messages, maintenance: storage.maintenance, eventBus, contextManager: chatContext,
     baseCapabilities: toCapabilityDescriptors(internalToolSpecs), prompts, observability,
     getDynamicCapabilities: () =>
       buildDynamicCapabilities({ externalMcps, skillLoader, formatWorkstreamsSummary: () => workstreams.formatActiveSummary(), settings, secrets }),
@@ -189,7 +195,10 @@ async function bootstrap(): Promise<void> {
   signalWatcher.start();
 
   const unsubChatDone = eventBus.on('chat.done', (ev) => proactive.onChatTurnFinished(ev.content));
-  const unsubTaskDone = eventBus.on('task.completed', () => { void proactive.checkTransitionWindow(); });
+  const unsubTaskDone = eventBus.on('task.completed', ({ receipt }) => {
+    chatContext.recordTaskReceiptToScope(receipt);
+    void proactive.checkTransitionWindow();
+  });
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
 
   const webRoutes = [

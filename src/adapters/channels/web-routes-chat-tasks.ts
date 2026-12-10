@@ -1,3 +1,4 @@
+import type { ChatScopeSummary, CompactScopeResult, ScopeContextState } from '../../contracts/context-types.js';
 import type {
   ApprovalRecord,
   LoginCompleteInput,
@@ -9,9 +10,15 @@ import type { ChatMessage, DispatchTaskInput, DispatchTaskResult, TaskRecord } f
 import { decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface ChatRouteService {
-  getHistory(limit?: number): ChatMessage[];
-  sendMessage(text: string): Promise<{ messageId: string }>;
+  getHistory(limit?: number, scopeId?: string): ChatMessage[];
+  sendMessage(text: string, options?: { scopeId?: string }): Promise<{ messageId: string; scopeId?: string }>;
   stopActive(): Promise<{ stopped: boolean }>;
+  listScopes?(): ChatScopeSummary[];
+  getScopeContext?(scopeId?: string): ScopeContextState | null;
+  setActiveScope?(scopeId?: string): string;
+  startNewTopic?(scopeId?: string): Promise<{ scopeId: string; windowStartAt: string }>;
+  compactScope?(scopeId?: string, forceAllBeforeLast?: boolean): Promise<CompactScopeResult>;
+  clearScopeSummary?(scopeId?: string): { scopeId: string; cleared: boolean };
 }
 
 export interface TaskRouteService {
@@ -47,13 +54,46 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
     async handle({ method, url, readJson, sendJson }) {
       const p = url.pathname;
       if (method === 'GET' && p === '/api/chat/history') {
-        sendJson(200, { messages: deps.chat.getHistory(Number(url.searchParams.get('limit') || 50)) });
+        const rawScope = url.searchParams.get('scopeId') || undefined;
+        if (rawScope) deps.chat.setActiveScope?.(rawScope);
+        const scopeId = rawScope || 'main';
+        sendJson(200, {
+          scopeId,
+          messages: deps.chat.getHistory(Number(url.searchParams.get('limit') || 50), rawScope),
+          context: deps.chat.getScopeContext?.(rawScope) ?? null,
+        });
+        return true;
+      }
+      if (method === 'GET' && p === '/api/chat/scopes') {
+        sendJson(200, { scopes: deps.chat.listScopes?.() ?? [] });
+        return true;
+      }
+      if (method === 'POST' && p === '/api/chat/new') {
+        const body = await readJson();
+        const scopeId = typeof body.scopeId === 'string' ? body.scopeId : 'main';
+        const res = deps.chat.startNewTopic ? await deps.chat.startNewTopic(scopeId) : { scopeId, windowStartAt: new Date().toISOString() };
+        sendJson(200, { ok: true, ...res });
+        return true;
+      }
+      if (method === 'POST' && p === '/api/chat/compact') {
+        const body = await readJson();
+        const scopeId = typeof body.scopeId === 'string' ? body.scopeId : undefined;
+        const res = deps.chat.compactScope ? await deps.chat.compactScope(scopeId, true) : null;
+        sendJson(200, res ?? { ok: false, compactedMessages: 0, keptMessages: 0, summaryText: '' });
+        return true;
+      }
+      if (method === 'POST' && p === '/api/chat/summary/clear') {
+        const body = await readJson();
+        const scopeId = typeof body.scopeId === 'string' ? body.scopeId : undefined;
+        const res = deps.chat.clearScopeSummary ? deps.chat.clearScopeSummary(scopeId) : { scopeId: scopeId || 'main', cleared: false };
+        sendJson(200, res);
         return true;
       }
       if (method === 'POST' && p === '/api/chat/send') {
         const body = await readJson();
-        const res = await deps.chat.sendMessage(String(body.text ?? ''));
-        sendJson(200, { messageId: res.messageId });
+        const scopeId = typeof body.scopeId === 'string' ? body.scopeId : undefined;
+        const res = await deps.chat.sendMessage(String(body.text ?? ''), scopeId ? { scopeId } : undefined);
+        sendJson(200, { messageId: res.messageId, scopeId: res.scopeId ?? scopeId ?? 'main' });
         return true;
       }
       if (method === 'POST' && p === '/api/chat/stop') {

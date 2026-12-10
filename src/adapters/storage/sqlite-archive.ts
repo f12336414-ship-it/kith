@@ -8,6 +8,7 @@ const ARCHIVE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL DEFAULT 'main',
   role TEXT NOT NULL,
   content TEXT NOT NULL,
   artifact_path TEXT,
@@ -75,12 +76,13 @@ export class SqliteArchive implements ArchivePort {
         cold.exec(ARCHIVE_SCHEMA);
         cold.exec('BEGIN IMMEDIATE;');
         const insMsg = cold.prepare(
-          'INSERT OR IGNORE INTO messages (id, session_id, role, content, artifact_path, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+          'INSERT OR IGNORE INTO messages (id, session_id, scope_id, role, content, artifact_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
         );
         for (const m of bucket.messages) {
           insMsg.run(
             String(m.id),
             String(m.session_id),
+            typeof m.scope_id === 'string' && m.scope_id ? m.scope_id : 'main',
             String(m.role),
             String(m.content),
             typeof m.artifact_path === 'string' ? m.artifact_path : null,
@@ -118,7 +120,11 @@ export class SqliteArchive implements ArchivePort {
     this.hotDb.exec('BEGIN IMMEDIATE;');
     try {
       const delMsg = this.hotDb.prepare('DELETE FROM messages WHERE id = ?');
-      for (const m of oldMessages) delMsg.run(String(m.id));
+      const delFts = this.hotDb.prepare('DELETE FROM messages_fts WHERE message_id = ?');
+      for (const m of oldMessages) {
+        delMsg.run(String(m.id));
+        try { delFts.run(String(m.id)); } catch {}
+      }
       const delTask = this.hotDb.prepare('DELETE FROM tasks WHERE id = ?');
       for (const t of oldTasks) delTask.run(String(t.id));
       this.hotDb.exec('COMMIT;');

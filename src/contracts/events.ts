@@ -4,16 +4,19 @@ import type { TaskReceipt, TaskStatus } from './types.js';
 export interface KithEventMap {
   'chat.delta': {
     sessionId: string;
+    scopeId?: string;
     messageId: string;
     delta: string;
   };
   'chat.thought': {
     sessionId: string;
+    scopeId?: string;
     messageId: string;
     delta: string;
   };
   'chat.tool': {
     sessionId: string;
+    scopeId?: string;
     messageId: string;
     toolCallId: string;
     title: string;
@@ -21,6 +24,7 @@ export interface KithEventMap {
   };
   'chat.route': {
     sessionId: string;
+    scopeId?: string;
     messageId: string;
     traceId: string;
     stage: string;
@@ -31,6 +35,7 @@ export interface KithEventMap {
   };
   'chat.done': {
     sessionId: string;
+    scopeId?: string;
     messageId: string;
     content: string;
     stopReason: string;
@@ -45,11 +50,13 @@ export interface KithEventMap {
   };
   'chat.error': {
     sessionId?: string;
+    scopeId?: string;
     error: string;
   };
   'chat.rotated': {
     oldSessionId: string;
     newSessionId: string;
+    scopeId?: string;
     reason: string;
   };
   'task.created': {

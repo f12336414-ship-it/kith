@@ -1,3 +1,4 @@
+import type { ScopeContextState } from './context-types.js';
 import type {
   ChatMessage,
   LessonRecord,
@@ -40,13 +41,28 @@ export interface ArtifactStorePort {
   readArtifactBinary(relPath: string): { contentType: string; data: Buffer } | null;
 }
 
+export interface MessageSearchInput {
+  query: string;
+  scopeId?: string;
+  beforeIso?: string;
+  limit?: number;
+  shortScanLimit?: number;
+}
+
 export interface MessageRepo {
   append(message: ChatMessage): void;
-  listRecent(limit: number): ChatMessage[];
+  listRecent(limit: number, scopeId?: string, afterIso?: string): ChatMessage[];
+  getById?(id: string): ChatMessage | null;
+  listAround?(messageId: string, radius?: number): ChatMessage[];
+  searchMessages?(input: MessageSearchInput): ChatMessage[];
+  getScopeContext?(scopeId: string): ScopeContextState | null;
+  saveScopeContext?(state: ScopeContextState): void;
+  listScopeStats?(): Array<{ scopeId: string; messageCount: number; lastMessageAt?: string }>;
 }
 
 export interface TaskRepo {
   create(task: TaskRecord): void;
+  createWithWorkstreamLink?(task: TaskRecord, workstreamSlug?: string): void;
   getById(id: string): TaskRecord | null;
   listByIds(ids: string[]): TaskRecord[];
   findByActiveIdempotencyKey(key: string): TaskRecord | null;
@@ -142,6 +158,7 @@ export interface WorkstreamRepo {
   getBySlug(slug: string): WorkstreamMetaRow | null;
   list(): WorkstreamMetaRow[];
   linkTask(slug: string, taskId: string): void;
+  findSlugByTaskId?(taskId: string): string | null;
   listTaskIds(slug: string, limit?: number): string[];
   listTaskIdsBySlug(): Map<string, string[]>;
   delete(slug: string): boolean;

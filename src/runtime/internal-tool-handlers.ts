@@ -1,4 +1,5 @@
 import type {
+  ContextLookupPort,
   EmailPort,
   EvolutionToolPort,
   InternalToolHandlers,
@@ -23,6 +24,8 @@ export interface ToolHandlerDeps {
   proactive: ProactiveQueryPort;
   loginPrompts: LoginPromptPort;
   email?: EmailPort;
+  contextLookup?: ContextLookupPort;
+  getActiveWorkstreamSlug?: () => string | undefined;
   authorizeSandboxExec?: (
     taskId: string | undefined,
     req: SandboxExecRequest
@@ -53,7 +56,11 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       });
       return { ok: true, detail: `Saved lesson ${lesson.id} (hits=${lesson.hitCount})` };
     },
-    dispatchTask: async (input) => deps.tasks.dispatchTask(input),
+    dispatchTask: async (input) => {
+      const activeSlug = deps.getActiveWorkstreamSlug?.();
+      const enriched = !input.project?.trim() && activeSlug ? { ...input, project: activeSlug } : input;
+      return deps.tasks.dispatchTask(enriched);
+    },
     inspectTask: async (taskId) => deps.tasks.inspectTask(taskId),
     cancelTask: async (taskId) => deps.tasks.cancelTask(taskId),
     sandboxExec: async (req, ctx) => {
@@ -98,6 +105,12 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
             };
           },
           emailSend: (input) => deps.email!.sendEmail(input),
+        }
+      : {}),
+    ...(deps.contextLookup
+      ? {
+          contextSearch: (input) => deps.contextLookup!.searchContext(input),
+          contextExpand: (input) => deps.contextLookup!.expandContext(input),
         }
       : {}),
   };

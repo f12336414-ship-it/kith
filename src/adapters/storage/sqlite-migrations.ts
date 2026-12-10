@@ -15,6 +15,38 @@ const MIGRATIONS: SqliteMigration[] = [
       db.exec(SCHEMA_SQL);
     },
   },
+  {
+    version: 2,
+    name: 'scoped_chat_context_and_trigram_fts',
+    apply: (db) => {
+      const cols = db.prepare('PRAGMA table_info(messages);').all() as Array<Record<string, unknown>>;
+      const hasScopeCol = cols.some((c) => String(c.name) === 'scope_id');
+      if (!hasScopeCol) {
+        db.exec("ALTER TABLE messages ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'main';");
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_messages_scope_created ON messages(scope_id, created_at DESC);');
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS scope_contexts (
+          scope_id TEXT PRIMARY KEY,
+          summary_text TEXT NOT NULL DEFAULT '',
+          summary_up_to_msg_id TEXT,
+          window_start_at TEXT,
+          updated_at TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+          message_id UNINDEXED,
+          scope_id UNINDEXED,
+          content,
+          tokenize = 'trigram'
+        );
+      `);
+      db.exec(`
+        INSERT INTO messages_fts(message_id, scope_id, content)
+        SELECT id, scope_id, content FROM messages
+        WHERE id NOT IN (SELECT message_id FROM messages_fts);
+      `);
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

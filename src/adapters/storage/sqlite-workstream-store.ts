@@ -97,6 +97,13 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
       .run(slug.trim().toLowerCase(), taskId, new Date().toISOString());
   }
 
+  findSlugByTaskId(taskId: string): string | null {
+    const row = this.db
+      .prepare('SELECT workstream_slug FROM workstream_runs WHERE task_id = ? LIMIT 1')
+      .get(taskId) as Record<string, unknown> | undefined;
+    return typeof row?.workstream_slug === 'string' ? row.workstream_slug : null;
+  }
+
   listTaskIds(slug: string, limit = 100): string[] {
     const rows = this.db
       .prepare('SELECT task_id FROM workstream_runs WHERE workstream_slug = ? ORDER BY created_at DESC LIMIT ?')

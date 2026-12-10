@@ -26,6 +26,12 @@ import type {
 } from './settings-types.js';
 
 import type {
+  ContextExpandInput,
+  ContextExpandResult,
+  ContextSearchHit,
+  ContextSearchInput,
+} from './context-types.js';
+import type {
   EmailAccountSummary,
   EmailListInput,
   EmailMessageDetail,
@@ -36,6 +42,7 @@ import type {
 } from './email-types.js';
 import type { ToolExecutionContext } from './runtime-ports.js';
 export type { BrowserLauncherPort, ObservabilityUiPort } from './web-ports.js';
+export * from './context-types.js';
 export * from './email-types.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
@@ -185,6 +192,12 @@ export interface InternalToolHandlers {
     message: EmailMessageDetail;
   }>;
   emailSend?: (input: EmailSendInput) => Promise<EmailSendResult>;
+  contextSearch?: (input: ContextSearchInput) => Promise<{
+    scopeId: string;
+    scannedBounded: boolean;
+    hits: ContextSearchHit[];
+  }>;
+  contextExpand?: (input: ContextExpandInput) => Promise<ContextExpandResult>;
 }
 
 export interface CapabilityServerPort {

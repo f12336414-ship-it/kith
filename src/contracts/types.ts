@@ -5,6 +5,7 @@ export type EffortTier = 'low' | 'medium' | 'high';
 export interface ChatMessage {
   id: string;
   sessionId: string;
+  scopeId?: string;
   role: ChatRole;
   content: string;
   artifactPath?: string;
@@ -151,6 +152,9 @@ export interface ContextSlotConfig {
   dynamicScopeTokens: number;
   maxSessionTurns: number;
   maxSessionChars: number;
+  recentTailChars?: number;
+  compactTriggerChars?: number;
+  singleMsgFoldChars?: number;
 }
 
 export interface CapabilityDescriptor {
