@@ -28,6 +28,9 @@ const DANGER_RULES: Array<[RegExp, string]> = [
 
 const HAS_SHELL_REDIRECT = /(?<![>=<\-])>>?\s*\S+/;
 const HAS_WATCHDOG_REDIRECT = /(?<![>=<\-])>>?\s*(?:[^\s"'`]*[\\/])?src[\\/]watchdog(?:[\\/]|\b)/i;
+const PURE_LOOKUP_CMD_RE = /^(?:which|whereis|type|command\s+-[vV]|uname|id|whoami|pwd|hostname|arch|nproc)\b/i;
+const PURE_INSPECTION_CMD_RE = /^(?:e?grep|fgrep|rg|ag|ack|echo|printf|git\s+(?:-[a-zA-Z]+\s+\S+\s+)*(?:log|grep|show|diff|status))\b/i;
+const HARMLESS_SUDO_PROBE_RE = /^sudo\s+(?:-n\s+(?:true|-[vl])|-[vlV]|--version|--help)\s*$/i;
 const HAS_MUTATION_CMD =
   /\b(?:tee|sed\s+-i|perl\s+-i|mv|cp|rm|rmdir|unlink|shred|chmod|chown|touch|truncate|dd|install|ln|writeFile(?:Sync)?|appendFile(?:Sync)?|write_text|write_bytes|rename(?:Sync)?|copyFile(?:Sync)?)\b|\bopen\([^)]*['"][wax+]/i;
 
@@ -118,23 +121,35 @@ function stripEnvPrefix(seg: string): string {
   return seg.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'[^']*'|\S*)\s+)+/, '');
 }
 
+function stripSafeRedirects(text: string): string {
+  return text
+    .replace(/(?<!>)\d*>\s*\/dev\/null(?=$|[\s;|&)])/g, '')
+    .replace(/(?:^|(?<=\s))\d*>&\d+(?=$|[\s;|&)])/g, '');
+}
+
 export function classifyDangerousShellCommand(fullCommand: string): string | null {
-  const cmdForMutation = fullCommand.replace(/\b\d*>\s*\/dev\/null\b/g, '');
+  const cmdForMutation = stripSafeRedirects(fullCommand);
   let prevHead = '';
   for (const seg of splitShellSegments(fullCommand)) {
     const head = stripEnvPrefix(seg.text);
     const unquoted = stripQuoted(seg.text);
+    const hasSubshell = seg.text.includes('$(') || seg.text.includes('`');
+    const hasFileRedirect = HAS_SHELL_REDIRECT.test(stripSafeRedirects(unquoted));
+    const headClean = stripSafeRedirects(head).trim();
+    const isPureLookup = !hasSubshell && !hasFileRedirect && PURE_LOOKUP_CMD_RE.test(headClean);
+    const isHarmlessSudoProbe = !hasSubshell && !hasFileRedirect && HARMLESS_SUDO_PROBE_RE.test(headClean);
     const isPureInspection =
-      !seg.text.includes('$(') &&
-      !seg.text.includes('`') &&
-      /^(?:e?grep|fgrep|rg|ag|ack|echo|printf|git\s+(?:-[a-zA-Z]+\s+\S+\s+)*(?:log|grep|show|diff|status))\b/i.test(head) &&
-      !HAS_SHELL_REDIRECT.test(unquoted.replace(/\b\d*>\s*\/dev\/null\b/g, ''));
+      isPureLookup ||
+      isHarmlessSudoProbe ||
+      (!hasSubshell && !hasFileRedirect && PURE_INSPECTION_CMD_RE.test(headClean));
     if (seg.pipedFromPrev && /^(?:curl|wget)\b/i.test(prevHead) && /^(?:sudo\s+)?(?:ba|z|da)?sh\b/i.test(head)) {
       return '远程脚本管道直接执行';
     }
     const checkText = isPureInspection ? unquoted : seg.text;
-    for (const [re, reason] of DANGER_RULES) {
-      if (re.test(checkText)) return reason;
+    if (!isPureLookup && !isHarmlessSudoProbe) {
+      for (const [re, reason] of DANGER_RULES) {
+        if (re.test(checkText)) return reason;
+      }
     }
     const withoutExclude = seg.text.replace(/--exclude(?:-dir)?=(?:"[^"]*"|'[^']*'|\S+)/gi, '');
     if (SENSITIVE_PATH_RE.test(withoutExclude)) {

@@ -290,6 +290,33 @@ test('Permission classification eliminates false-positive approvals and auto-den
     };
     assert.ok(classifyDangerousPermission(realRm, DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws));
 
+    const mkShell = (cmd) => ({
+      sessionId: 's',
+      toolName: 'run_command',
+      title: 'shell',
+      kind: 'execute',
+      rawInput: { CommandLine: cmd },
+      options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
+    });
+    for (const safeCmd of [
+      'uname -m; which unzip; echo "PATH=$PATH"; sudo -n true 2>&1 && echo "passwordless_sudo=yes" || echo "passwordless_sudo=no"',
+      'id; which apt-get sudo 2>&1 || true',
+      'command -v sudo && type sudo && sudo -V && sudo -n -v',
+      'grep "sudo rm -rf" README.md 2>&1',
+    ]) {
+      assert.equal(classifyDangerousPermission(mkShell(safeCmd), DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws), null, `Expected safe probe: ${safeCmd}`);
+    }
+    for (const riskyCmd of [
+      'sudo apt-get install -y rclone',
+      'sudo -n true && sudo rm -rf /tmp/x',
+      'sudo -n true > /etc/hosts',
+      'sudo -n $(whoami)',
+      'command -p sudo ls',
+      'which /etc/shadow',
+    ]) {
+      assert.ok(classifyDangerousPermission(mkShell(riskyCmd), DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws), `Expected gated command: ${riskyCmd}`);
+    }
+
     const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
     const locks = new ResourceLockManager(storeMocks(storage));
