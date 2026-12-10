@@ -80,7 +80,14 @@ export function applyWorkstreamPatchMarkdown(rawContent: string, patch: UpdateWo
   if (patch.platforms !== undefined) meta.platform = patch.platforms.map((s) => s.trim()).filter(Boolean).join(', ');
   if (patch.cadence !== undefined) meta.cadence = patch.cadence.trim();
   if (patch.artifactDir !== undefined) meta.artifactDir = patch.artifactDir.trim();
-  if (patch.monitor !== undefined) meta.monitor = patch.monitor.trim();
+  if (patch.monitor !== undefined) {
+    const mon = patch.monitor.trim();
+    if (mon) meta.monitor = mon;
+    else {
+      delete meta.monitor;
+      delete meta.monitorNetwork;
+    }
+  }
   if (typeof patch.monitorIntervalSec === 'number' && Number.isFinite(patch.monitorIntervalSec)) {
     meta.monitorIntervalSec = String(Math.max(60, Math.round(patch.monitorIntervalSec)));
   }

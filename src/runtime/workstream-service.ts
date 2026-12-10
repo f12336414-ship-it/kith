@@ -182,7 +182,7 @@ export class WorkstreamService {
       scopeSummary: scopeCtx?.summaryText || undefined,
       scopeSummaryUpdatedAt: scopeCtx?.updatedAt,
       activity,
-      lastMonitor: this.deps.activity?.getLastMonitor(ws.slug) ?? null,
+      lastMonitor: ws.monitor ? (this.deps.activity?.getLastMonitor(ws.slug) ?? null) : null,
     };
   }
 
@@ -239,6 +239,7 @@ export class WorkstreamService {
     }
     const nextMd = applyWorkstreamPatchMarkdown(this.deps.memory.readProject(clean), patch);
     this.deps.memory.writeProject(clean, nextMd);
+    if (patch.monitor !== undefined && !patch.monitor.trim()) this.deps.activity?.clearLastMonitor(clean);
     this.syncSingleFromMemory(clean);
     this.invalidateSummaryCache();
     return this.getWorkstream(clean);

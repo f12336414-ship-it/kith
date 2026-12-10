@@ -690,9 +690,88 @@ test('TaskLaneManager auto-approves kith_sandbox_exec inside workstream sandboxD
 test('buildWorkstreamWorkerPrompt promotes efficiency-first execution and sandbox paths instead of default scripting', () => {
   const prompt = buildWorkstreamWorkerPrompt('csdn-ops', { autonomy: 'full', sandboxDir: 'sandbox/workstreams/csdn-ops' });
   assert.match(prompt, /Efficiency First/);
+  assert.match(prompt, /Do NOT write custom monitor\/polling scripts/i);
   assert.match(prompt, /sandbox\/workstreams\/csdn-ops/);
   assert.match(prompt, /builtin:email/);
   assert.equal(/write 0-token monitor scripts/i.test(prompt), false);
+});
+
+test('Clearing workstream monitor removes metadata and lastMonitor, and time-waiting skips script monitors', async () => {
+  await withTempDir(async (ws) => {
+    const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const memory = new MemoryService(ws, storage.memory, bus, false);
+    memory.init();
+    const tasks = new TaskStoreService(storage.tasks, bus, undefined, storage.workstreams);
+    const activity = new WorkstreamActivityTracker({
+      eventBus: bus,
+      artifacts: storage.artifacts,
+      findWorkstreamByTaskId: (tid) => storage.workstreams.findSlugByTaskId(tid),
+    });
+    const workstreams = new WorkstreamService({
+      memory,
+      artifacts: storage.artifacts,
+      tasks,
+      proactive: { listState: () => ({ items: [], topics: [] }), scheduleWakeup: () => undefined },
+      skills: { listSkills: () => [], readSkill: () => null },
+      workstreamRepo: storage.workstreams,
+      activity,
+      messageRepo: storage.messages,
+      eventBus: bus,
+    });
+
+    workstreams.createWorkstream({
+      slug: 'ops-clean',
+      title: '清理监听测试',
+      monitor: 'old-check.mjs',
+      monitorNetwork: true,
+    });
+    activity.recordMonitorTick('ops-clean', {
+      script: 'old-check.mjs',
+      ok: false,
+      triggered: false,
+      summary: '巡检脚本报错：fetch failed',
+      durationMs: 25,
+      at: new Date().toISOString(),
+    });
+    assert.ok(workstreams.getWorkstreamDetail('ops-clean')?.lastMonitor);
+
+    const cleared = workstreams.updateWorkstream('ops-clean', { monitor: '' });
+    assert.equal(cleared?.monitor, undefined);
+    assert.equal(workstreams.getWorkstreamDetail('ops-clean')?.lastMonitor, null);
+
+    let execCount = 0;
+    const runner = new WorkstreamMonitorRunner({
+      workspaceDir: ws,
+      proactiveRepo: storage.proactive,
+      sandbox: {
+        async exec() {
+          execCount += 1;
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 5 };
+        },
+      },
+      listMonitorTargets: () => [{
+        slug: 'time-waiter',
+        title: 'Wait time',
+        status: 'active',
+        autonomy: 'full',
+        waitFor: 'time',
+        monitor: 'old.mjs',
+        monitorIntervalSec: 60,
+        monitorNetwork: false,
+        maxTurnsPerBurst: 2,
+        isRunning: false,
+        updatedAt: new Date().toISOString(),
+      }],
+      onTrigger: () => true,
+    });
+    await runner.tick(200_000);
+    assert.equal(execCount, 0);
+
+    activity.dispose();
+    workstreams.dispose();
+    storage.close();
+  });
 });
 
 function storeMocks(storage) { return storage.locks; }

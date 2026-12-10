@@ -214,7 +214,7 @@ export class WorkstreamRuntime {
   private handleDoneReceipt(ws: WorkstreamRecord, burstTurn: number, rawOutput: string): void {
     const act = parseWorkstreamNextAction(rawOutput);
     if (!act) {
-      if (ws.monitor) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'monitor', waitReason: '等待监听脚本检测到新变化' });
+      if (ws.monitor) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'monitor', waitReason: '等待内置监听检测到新变化' });
       else if (ws.nextWakeup) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'time', waitReason: ws.nextWakeup.note });
       return;
     }

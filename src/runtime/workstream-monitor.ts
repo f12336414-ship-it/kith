@@ -33,6 +33,7 @@ export class WorkstreamMonitorRunner {
     for (const ws of this.deps.listMonitorTargets()) {
       if (ws.status !== 'active' || ws.autonomy === 'manual' || !ws.monitor) continue;
       if (ws.isRunning || ws.waitFor === 'user' || ws.waitFor === 'circuit_open') continue;
+      if (!isBuiltinEmailMonitor(ws.monitor) && ws.waitFor && ws.waitFor !== 'monitor') continue;
       const last = this.lastMonitorAt.get(ws.slug) ?? 0;
       if (nowMs - last < (ws.monitorIntervalSec ?? 300) * 1000) continue;
       this.lastMonitorAt.set(ws.slug, nowMs);

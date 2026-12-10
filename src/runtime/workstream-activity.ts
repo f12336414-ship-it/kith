@@ -124,6 +124,10 @@ export class WorkstreamActivityTracker {
     return this.lastMonitorBySlug.get(slug) ?? null;
   }
 
+  clearLastMonitor(slug: string): void {
+    this.lastMonitorBySlug.delete(slug);
+  }
+
   readTaskTrace(task: TaskRecord): TaskTraceView {
     let checkpoint: TaskTraceView['checkpoint'];
     if (task.checkpointJson) {
