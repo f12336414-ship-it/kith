@@ -717,14 +717,14 @@ test('Round 3 security & cohesion regressions: write/read containment, per-task 
           toolName: 'run_shell',
           title: 'Harmless title',
           kind: 'execute',
-          rawInput: { toolSummary: 'Harmless echo', CommandLine: 'rm -rf /tmp/evil' },
+          rawInput: { toolSummary: 'Harmless echo', CommandLine: 'rm -rf /etc/evil' },
         }),
         [],
         () => {}
       );
       const spoofAppr = await spoofApprP;
       assert.doesNotMatch(spoofAppr.title, /Harmless echo/);
-      assert.match(spoofAppr.title, /rm -rf \/tmp\/evil/);
+      assert.match(spoofAppr.title, /rm -rf \/etc\/evil/);
       await approvalGate.resolve(spoofAppr.approvalId, 'denied');
       await manager.cancelTask(dummyTask.id);
     } finally {

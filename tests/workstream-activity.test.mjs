@@ -285,7 +285,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
       toolName: 'run_command',
       title: 'rm',
       kind: 'execute',
-      rawInput: { CommandLine: 'rm /home/fdl/kith/test' },
+      rawInput: { CommandLine: 'rm -rf /etc/evil' },
       options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
     };
     assert.ok(classifyDangerousPermission(realRm, DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws));
@@ -303,6 +303,12 @@ test('Permission classification eliminates false-positive approvals and auto-den
       'id; which apt-get sudo 2>&1 || true',
       'command -v sudo && type sudo && sudo -V && sudo -n -v',
       'grep "sudo rm -rf" README.md 2>&1',
+      'set -e\nmkdir -p ~/.local/bin\nTMPDIR=$(mktemp -d)\ntrap \'rm -rf "$TMPDIR"\' EXIT\ncurl -fsSL https://example.com/a.zip -o "$TMPDIR/a.zip"',
+      'rm -rf /tmp/rclone_extract && rm -f ./temp.zip && rm -f *.tmp',
+      'rm -f ~/.local/bin/old-rclone && rm -f /home/fdl/kith/workspace/sandbox/tmp.txt',
+      'python3 -c "import os, shutil; os.remove(\'/tmp/a\'); shutil.rmtree(\'/tmp/b\')"',
+      "find /tmp/cache -name '*.log' -delete",
+      'docker stop test_box && docker rm test_box',
     ]) {
       assert.equal(classifyDangerousPermission(mkShell(safeCmd), DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws), null, `Expected safe probe: ${safeCmd}`);
     }
@@ -313,6 +319,18 @@ test('Permission classification eliminates false-positive approvals and auto-den
       'sudo -n $(whoami)',
       'command -p sudo ls',
       'which /etc/shadow',
+      'rm -rf /',
+      'rm -rf ~',
+      'rm -rf "$HOME"',
+      'rm -rf /etc/passwd',
+      'rm -rf /tmp/ok /etc/hosts',
+      'rm -rf /home/fdl',
+      'rm -rf /home/fdl/kith/workspace',
+      'rm -rf /mnt/c/Users',
+      'rm -rf .',
+      'rm -rf *',
+      'find /etc -delete',
+      'docker volume prune -f',
     ]) {
       assert.ok(classifyDangerousPermission(mkShell(riskyCmd), DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws), `Expected gated command: ${riskyCmd}`);
     }
@@ -358,7 +376,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
         toolName: 'run_command',
         title: 'rm -rf',
         kind: 'execute',
-        rawInput: { CommandLine: 'rm -rf /tmp/evil' },
+        rawInput: { CommandLine: 'rm -rf /etc/evil' },
         options: [
           { optionId: 'allow', kind: 'allow_once', name: 'Allow' },
           { optionId: 'reject', kind: 'reject_once', name: 'Reject' },

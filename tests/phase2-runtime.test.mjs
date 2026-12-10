@@ -311,8 +311,8 @@ test('classifyDangerousPermission auto-approves routine ops and flags dangerous 
   }
 
   const dangerCases = [
-    execReq('rm -rf /tmp/foo'),
-    execReq('bash -c "rm -rf /tmp/foo"'),
+    execReq('rm -rf /etc/foo'),
+    execReq('bash -c "rm -rf /etc/foo"'),
     execReq('git -C /home/fdl/kith push origin main'),
     execReq('git reset --hard HEAD~1'),
     execReq('sudo ls'),

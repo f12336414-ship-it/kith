@@ -7,19 +7,25 @@ export const SENSITIVE_PATH_RE =
   /(?:^|[\s"'/:\\])(?:\.ssh[\\/](?:id_[^\\/\s]+|authorized_keys|config)\b|secrets\.env\b|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'/:\\])|auth-profiles(?:[\\/]|$)|antigravity-oauth-token\b|oauth_creds\.json\b|\.credentials\.json\b|\.aws[\\/](?:credentials|config)\b|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.docker[\\/]config\.json\b|gh[\\/]hosts\.yml\b|\.kube[\\/]config\b|kith\.db(?:-(?:wal|shm))?\b|\/etc\/(?:shadow|sudoers)\b)/i;
 
 const DANGER_RULES: Array<[RegExp, string]> = [
-  [/(?<![-\w/])rm\s+(?:-[a-z]*[rf][a-z]*|--recursive|--force)\b/i, '破坏性删除命令'],
-  [/(?<![-\w/])rm\s+(?:[^\n]*\s)?(?:\/(?:\s|$|\*)|~(?:\/|\s|$)|\/(?:etc|usr|var|home|boot|root)(?:\/|\s|$))/i, '删除系统/主目录路径'],
+  [
+    /(?<![-\w/])rm\s+(?:[^\n]*\s)?["']?(?:\/(?:\*|\s|$|["'])|\/(?:etc|usr|var|boot|root|bin|sbin|lib|sys|proc|mnt\/[a-z])(?:\/|\*|\s|$|["'])|\/home\/[^/\s"']+(?:\/\*|\/)?(?=\s|$|["'])|\/home\/[^/\s"']+\/kith(?:\/(?:src|workspace(?:\/memory)?))?(?:\/\*|\/)?(?=\s|$|["'])|(?:~|\$\{?HOME\}?)(?:\/\*|\/)?(?=\s|$|["'])|\.\.?(?:\/\*|\/)?(?=\s|$|["'])|\*(?=\s|$|["']))/i,
+    '删除系统/关键目录',
+  ],
   [/\b(?:shred|wipefs|mkfs(?:\.[a-z0-9]+)?|fdisk|parted)\b|\bdd\s+if=/i, '磁盘/数据不可逆操作'],
-  [/\bfind\b[^\n]*\s-(?:delete|exec(?:dir)?\s+(?:rm|shred|unlink)\b)/i, '批量查找删除'],
-  [/\bremove-item\b[^\n]*-(?:recurse|force)\b|\b(?:del|erase)\s+\/[sfq]|\b(?:rd|rmdir)\s+\/[sq]/i, '破坏性删除命令'],
-  [/\b(?:shutil\.rmtree|os\.remove|os\.unlink|rmSync|rmdirSync)\b/i, '脚本破坏性删除'],
+  [
+    /\bfind\s+["']?(?:\/(?=\s|$|["'])|\/(?:etc|usr|var|boot|root|home)(?:\/[^\s"']*)?(?=\s|$|["'])|~(?:\/[^\s"']*)?(?=\s|$|["'])|\$\{?HOME\}?(?:\/[^\s"']*)?(?=\s|$|["']))[^\n]*\s-(?:delete|exec(?:dir)?\s+(?:rm|shred|unlink)\b)/i,
+    '批量删除系统/主目录文件',
+  ],
+  [
+    /\bremove-item\b[^\n]*-(?:recurse|force)\b[^\n]*(?:[a-z]:\\(?:\s|$|\*|windows|users|program\s+files)|~|\$env:userprofile)/i,
+    '删除系统/关键目录',
+  ],
   [/\b(?:sudo|doas|pkexec)\b|\bsu\s+-/i, '提权操作'],
   [/\bchmod\s+(?:-R\s+)?0*777\b|\bchown\s+-R\b|\b(?:chattr|iptables|ufw|reboot|shutdown|poweroff|halt)\b|\binit\s+[06]\b/i, '系统级变更/关机'],
   [/\bsystemctl\s+(?:--user\s+)?(?:stop|disable|mask|restart|daemon-reload)\b/i, '服务启停操作'],
-  [/\b(?:killall|pkill\s+-9|kill\s+-9)\b|\btaskkill\b[^\n]*\/f\b/i, '强制终止进程'],
   [/\bgit(?:[\s_-]+push|\s+(?:-[a-zA-Z]+\s+\S+\s+)*push)\b/i, 'Git 推送远端'],
-  [/\bgit\s+(?:-[a-zA-Z]+\s+\S+\s+)*(?:reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s+\.|restore\s+(?:--worktree\s+)?\.|branch\s+-D|rebase\b|filter-branch|filter-repo|tag\s+-d)\b/i, 'Git 历史/工作区破坏性操作'],
-  [/\bdocker\s+(?:rm|rmi|stop|kill|system\s+prune|volume\s+(?:rm|prune))\b|\bdocker\s+compose\s+down\b[^\n]*(?:-v|--volumes)\b/i, '容器/数据卷变更'],
+  [/\bgit\s+(?:-[a-zA-Z]+\s+\S+\s+)*(?:reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D|filter-branch|filter-repo)\b/i, 'Git 历史/工作区破坏性操作'],
+  [/\bdocker\s+(?:system\s+prune|volume\s+(?:rm|prune))\b|\bdocker\s+compose\s+down\b[^\n]*(?:-v|--volumes)\b/i, '容器数据卷破坏性操作'],
   [/\b(?:drop\s+(?:database|table|schema|index)|truncate\s+table|flushall|flushdb)\b/i, '数据库破坏性操作'],
   [/\bdelete\s+from\b(?![^\n]*\bwhere\b)/i, '无条件删除数据表记录'],
   [/(?<![>=<\-])>>?\s*\/(?:etc|usr|bin|sbin|boot|sys|proc|root)\//i, '写入系统目录'],
