@@ -128,43 +128,45 @@
 
       <!-- View 2: Workstreams & Execution History -->
       <section id="view-work" class="view" aria-label="长期工作">
-        <div class="page-wrap">
+        <div class="page-wrap page-wrap-office">
           <div class="page-head">
             <div>
               <h2>打工人办公室</h2>
-              <p class="muted">每个长期作业都有专属真人感工位与实时状态气泡；点击任意工位即可看清它聊过啥、刚刚做了哪几步。</p>
+              <p class="muted">左侧按工位状态（工作 / 摸鱼 / 生病）总览每位打工人；点击工位，右侧常驻查看 TA 的对话记录、动态与执行步骤。</p>
             </div>
             <div class="row-actions">
               <button type="button" id="btn-refresh-work" class="btn">刷新</button>
-              <button type="button" id="btn-new-work" class="btn btn-primary">+ 新建工作</button>
+              <button type="button" id="btn-new-work" class="btn btn-primary">+ 开设工位</button>
             </div>
           </div>
 
-          <div id="work-desk-banner" class="work-desk-banner"></div>
-
           <div class="work-tabs-shell">
             <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="工作视图切换">
-              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" focusgroupstart>🏢 办公室工位 <span id="count-work-streams" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" focusgroupstart>🏢 工位状态 <span id="count-work-streams" class="tab-count">0</span></button>
               <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false">📜 执行记录 <span id="count-work-runs" class="tab-count">0</span></button>
             </div>
 
             <div class="work-panels">
               <div id="work-panel-streams" class="work-panel" role="tabpanel" aria-labelledby="work-tab-streams" tabindex="0">
-                <div class="work-panel-inner">
-                  <div id="work-streams-toolbar" class="work-toolbar hidden">
-                    <span id="work-streams-summary" class="muted small"></span>
-                    <div class="row-actions">
-                      <div class="row-actions" role="group" aria-label="工位展示切换">
-                        <button type="button" class="filter-pill active" data-work-layout="office">工位全景</button>
-                        <button type="button" class="filter-pill" data-work-layout="list">详细清单</button>
+                <div class="work-panel-inner work-panel-office">
+                  <div class="office-split">
+                    <div class="office-left-pane">
+                      <div id="work-streams-toolbar" class="work-toolbar">
+                        <div class="row-actions" role="group" aria-label="按工位状态筛选">
+                          <button type="button" class="filter-pill active" data-mood-filter="all">全部 <span id="mood-cnt-all">0</span></button>
+                          <button type="button" class="filter-pill" data-mood-filter="working">💼 工作 <span id="mood-cnt-working">0</span></button>
+                          <button type="button" class="filter-pill" data-mood-filter="slacking">🐟 摸鱼 <span id="mood-cnt-slacking">0</span></button>
+                          <button type="button" class="filter-pill" data-mood-filter="sick">🤒 生病 <span id="mood-cnt-sick">0</span></button>
+                        </div>
+                        <label class="check-row small">
+                          <input type="checkbox" id="chk-show-archived" />
+                          <span>含已归档</span>
+                        </label>
                       </div>
-                      <label class="check-row small">
-                        <input type="checkbox" id="chk-show-archived" />
-                        <span>显示已完成 / 已归档</span>
-                      </label>
+                      <div id="workstreams-list" class="office-zones"></div>
                     </div>
+                    <aside id="work-inspector-pane" class="office-right-pane" aria-label="选中打工人详情"></aside>
                   </div>
-                  <div id="workstreams-list" class="stack-list"></div>
                 </div>
               </div>
 
@@ -382,32 +384,6 @@
         <button type="button" id="btn-cancel-work-dialog" class="btn">取消</button>
         <button type="submit" class="btn btn-primary">保存</button>
       </div>
-    </form>
-  </dialog>
-
-  <!-- Workstream Detail Drawer Modal -->
-  <dialog id="work-detail-dialog" class="modal work-drawer" closedby="any" aria-labelledby="work-detail-title">
-    <div class="modal-head">
-      <div>
-        <h1 id="work-detail-title" class="drawer-title">工位详情</h1>
-        <div id="work-detail-sub" class="muted small"></div>
-      </div>
-      <div class="row-actions">
-        <button type="button" id="btn-work-detail-chat" class="btn btn-sm btn-primary">在主对话继续</button>
-        <button type="button" id="btn-work-detail-refresh" class="btn btn-sm">刷新</button>
-        <button type="button" id="btn-close-work-detail" class="icon-btn" aria-label="关闭工位详情"></button>
-      </div>
-    </div>
-    <div class="work-tablist drawer-tablist" role="tablist" aria-label="工位详情标签">
-      <button type="button" role="tab" class="work-tab" data-drawer-tab="activity" aria-selected="true">实时动态</button>
-      <button type="button" role="tab" class="work-tab" data-drawer-tab="chat" aria-selected="false">作业聊天</button>
-      <button type="button" role="tab" class="work-tab" data-drawer-tab="runs" aria-selected="false">执行步骤</button>
-      <button type="button" role="tab" class="work-tab" data-drawer-tab="plan" aria-selected="false">计划与产出</button>
-    </div>
-    <div id="work-detail-body" class="drawer-body"></div>
-    <form id="work-detail-chat-form" class="drawer-chat-foot hidden">
-      <input id="work-detail-chat-input" type="text" placeholder="直接给这个作业发指令或提问（存入该作业专属对话历史）..." />
-      <button type="submit" class="btn btn-primary btn-sm">发送</button>
     </form>
   </dialog>
 

@@ -12,6 +12,23 @@ const HAIR_COLORS = ['#1e293b', '#3f2a1d', '#111827', '#4a3728', '#2d3748'];
 const SKIN_TONE = '#ffd7ba';
 const SKIN_SHADOW = '#f3bfa0';
 
+const SICK_RUN_STATUS = new Set(['failed', 'needs_human_check', 'waiting_approval']);
+
+export function classifyWorkerMood(ws) {
+  if (
+    ws.phase === 'circuit_open' ||
+    ws.phase === 'waiting_user' ||
+    ws.latestActivity?.status === 'error' ||
+    SICK_RUN_STATUS.has(ws.recentRuns?.[0]?.status)
+  ) {
+    return 'sick';
+  }
+  if (ws.status === 'active' && (ws.phase === 'running' || ws.phase === 'waiting_event')) {
+    return 'working';
+  }
+  return 'slacking';
+}
+
 function hashStr(s) {
   let h = 2166136261;
   for (let i = 0; i < s.length; i += 1) {
@@ -37,21 +54,26 @@ function renderHair(styleIdx, color) {
   return `<path d="M138 65c0-16 10-26 22-26s22 10 22 26c-3-9-11-14-22-14s-19 5-22 14z" fill="${color}"/><path d="M137 64l-4 17 8-2zm46 0l4 17-8-2z" fill="${color}"/>`;
 }
 
-function renderScreenContent(ws, phase) {
+function renderScreenContent(ws, mood) {
   const hint = `${ws.slug} ${(ws.platforms || []).join(' ')}`.toLowerCase();
-  if (phase === 'paused' || phase === 'circuit_open') {
+  if (mood === 'sick') {
     return `
-      <rect x="82" y="45" width="76" height="46" rx="4" fill="#1e2430"/>
-      <text x="120" y="71" text-anchor="middle" font-size="11" fill="#94a3b8" font-family="ui-monospace, monospace">Zzz...</text>`;
+      <rect x="82" y="45" width="76" height="46" rx="4" fill="#2a1215"/>
+      <path d="M90 71h13l6-12 7 21 7-15 6 6h19" fill="none" stroke="#f87171" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="145" cy="54" r="6" fill="#ef4444"/>
+      <text x="145" y="57.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fff">!</text>`;
   }
-  if (phase === 'done') {
+  if (mood === 'slacking') {
     return `
-      <rect x="82" y="45" width="76" height="46" rx="4" fill="#0f291e"/>
-      <circle cx="120" cy="68" r="13" fill="#22c55e" opacity="0.22"/>
-      <path d="M113 68l5 5 9-10" fill="none" stroke="#4ade80" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>`;
+      <rect x="82" y="45" width="76" height="46" rx="4" fill="#132238"/>
+      <ellipse cx="116" cy="68" rx="14" ry="8" fill="#38bdf8" opacity="0.85"/>
+      <polygon points="129,68 139,61 139,75" fill="#0ea5e9"/>
+      <circle cx="109" cy="66" r="1.8" fill="#0f172a"/>
+      <circle cx="144" cy="56" r="2.2" fill="#bae6fd" opacity="0.7"/>
+      <circle cx="149" cy="50" r="1.4" fill="#bae6fd" opacity="0.6"/>`;
   }
   if (hint.includes('email') || hint.includes('qq') || hint.includes('163')) {
-    const lineColor = phase === 'running' ? '#38bdf8' : '#4ade80';
+    const lineColor = ws.phase === 'running' ? '#38bdf8' : '#4ade80';
     return `
       <rect x="82" y="45" width="76" height="46" rx="4" fill="#111827"/>
       <rect x="88" y="51" width="32" height="22" rx="2.5" fill="none" stroke="${lineColor}" stroke-width="1.6"/>
@@ -81,24 +103,26 @@ function renderScreenContent(ws, phase) {
     <rect x="88" y="75" width="60" height="4" rx="2" fill="#475569"/>`;
 }
 
-function renderHumanArms(phase, [shirtA]) {
-  if (phase === 'waiting_user') {
+function renderHumanArms(mood, phase, [shirtA]) {
+  if (mood === 'sick') {
     return `
       <path d="M137 95q-14 10-8 23" fill="none" stroke="${shirtA}" stroke-width="11" stroke-linecap="round"/>
       <circle cx="131" cy="119" r="5" fill="${SKIN_TONE}"/>
       <g class="desk-hand-wave">
-        <path d="M182 95q16-14 14-35" fill="none" stroke="${shirtA}" stroke-width="11" stroke-linecap="round"/>
-        <circle cx="196" cy="58" r="5.5" fill="${SKIN_TONE}"/>
-        <circle cx="206" cy="48" r="7" fill="#f59e0b"/>
+        <path d="M182 95q16-14 14-34" fill="none" stroke="${shirtA}" stroke-width="11" stroke-linecap="round"/>
+        <circle cx="196" cy="59" r="5.5" fill="${SKIN_TONE}"/>
+        <circle cx="206" cy="48" r="7" fill="#ef4444"/>
         <text x="206" y="52" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">!</text>
       </g>`;
   }
-  if (phase === 'paused' || phase === 'circuit_open') {
+  if (mood === 'slacking') {
     return `
-      <path d="M138 97q-10 14-2 23" fill="none" stroke="${shirtA}" stroke-width="11" stroke-linecap="round"/>
-      <path d="M182 97q10 14 2 23" fill="none" stroke="${shirtA}" stroke-width="11" stroke-linecap="round"/>
-      <circle cx="138" cy="121" r="4.8" fill="${SKIN_TONE}"/>
-      <circle cx="182" cy="121" r="4.8" fill="${SKIN_TONE}"/>`;
+      <path d="M137 96q-10 12 4 21" fill="none" stroke="${shirtA}" stroke-width="11" stroke-linecap="round"/>
+      <path d="M182 96q10 12 -4 21" fill="none" stroke="${shirtA}" stroke-width="11" stroke-linecap="round"/>
+      <circle cx="143" cy="116" r="4.8" fill="${SKIN_TONE}"/>
+      <circle cx="177" cy="116" r="4.8" fill="${SKIN_TONE}"/>
+      <rect x="152" y="102" width="14" height="20" rx="3" fill="#1e293b" stroke="#38bdf8" stroke-width="1.3"/>
+      <rect x="155" y="106" width="8" height="11" rx="1.5" fill="#38bdf8" opacity="0.45"/>`;
   }
   const clsL = phase === 'running' ? 'desk-hand-l' : '';
   const clsR = phase === 'running' ? 'desk-hand-r' : '';
@@ -119,29 +143,39 @@ export function renderHumanDeskScene(ws, seatNumber = 1) {
   const hairColor = HAIR_COLORS[(seed >> 2) % HAIR_COLORS.length];
   const hairStyle = (seed >> 4) % 5;
   const hasGlasses = (seed >> 3) % 2 === 0;
-  const phase = ws.status === 'paused' ? 'paused' : ws.status === 'done' ? 'done' : (ws.phase || 'ready');
-  const ledColor = phase === 'running' ? '#22c55e' : phase === 'waiting_user' ? '#f59e0b' : phase === 'waiting_event' ? '#38bdf8' : '#94a3b8';
-  const ledCls = phase === 'running' || phase === 'waiting_event' ? 'desk-led-live' : '';
+  const mood = classifyWorkerMood(ws);
+  const phase = ws.phase || 'ready';
+  const ledColor = mood === 'sick' ? '#ef4444' : mood === 'working' ? '#22c55e' : '#f59e0b';
+  const ledCls = mood === 'sick' || mood === 'working' ? 'desk-led-live' : '';
   const seatLabel = `工位 #${String(seatNumber).padStart(2, '0')}`;
 
-  const eyes = phase === 'paused' || phase === 'circuit_open'
-    ? '<path d="M148 68q3 2 6 0M166 68q3 2 6 0" fill="none" stroke="#1e293b" stroke-width="1.8" stroke-linecap="round"/>'
-    : '<circle cx="151" cy="67" r="2.2" fill="#1e293b"/><circle cx="169" cy="67" r="2.2" fill="#1e293b"/>';
-  const mouth = phase === 'running'
-    ? '<path d="M156 76h8" fill="none" stroke="#b45309" stroke-width="1.7" stroke-linecap="round"/>'
-    : '<path d="M154 75q6 5 12 0" fill="none" stroke="#b45309" stroke-width="1.8" stroke-linecap="round"/>';
-  const glasses = hasGlasses
+  const eyes = mood === 'sick'
+    ? '<path d="M147 65l7 4M154 65l-7 4M166 65l7 4M173 65l-7 4" fill="none" stroke="#1e293b" stroke-width="1.6" stroke-linecap="round"/>'
+    : mood === 'slacking'
+      ? '<path d="M147 68q3-3 6 0M166 68q3-3 6 0" fill="none" stroke="#1e293b" stroke-width="1.8" stroke-linecap="round"/>'
+      : '<circle cx="151" cy="67" r="2.2" fill="#1e293b"/><circle cx="169" cy="67" r="2.2" fill="#1e293b"/>';
+  const mouth = mood === 'sick'
+    ? '<path d="M154 77q6-4 12 0" fill="none" stroke="#b91c1c" stroke-width="1.8" stroke-linecap="round"/><rect x="163" y="75" width="14" height="3.2" rx="1.6" transform="rotate(14 163 75)" fill="#f8fafc" stroke="#94a3b8" stroke-width="0.8"/>'
+    : phase === 'running'
+      ? '<path d="M156 76h8" fill="none" stroke="#b45309" stroke-width="1.7" stroke-linecap="round"/>'
+      : '<path d="M154 75q6 5 12 0" fill="none" stroke="#b45309" stroke-width="1.8" stroke-linecap="round"/>';
+  const glasses = hasGlasses && mood !== 'sick'
     ? '<rect x="145" y="62" width="12" height="9" rx="3" fill="none" stroke="#334155" stroke-width="1.5"/><rect x="163" y="62" width="12" height="9" rx="3" fill="none" stroke="#334155" stroke-width="1.5"/><path d="M157 66h6" stroke="#334155" stroke-width="1.4"/>'
     : '';
-  const headset = phase === 'waiting_event'
+  const feverPatch = mood === 'sick'
+    ? '<rect x="148" y="51" width="24" height="7.5" rx="2.5" fill="#e0f2fe" stroke="#7dd3fc" stroke-width="1"/>'
+    : '';
+  const headset = mood === 'working' && phase === 'waiting_event'
     ? '<path d="M137 64c0-15 10-25 23-25s23 10 23 25" fill="none" stroke="#38bdf8" stroke-width="2.6"/><rect x="133" y="61" width="5" height="12" rx="2.5" fill="#0284c7"/><rect x="182" y="61" width="5" height="12" rx="2.5" fill="#0284c7"/>'
     : '';
-  const mugSteam = phase === 'waiting_event' || phase === 'ready'
+  const mugSteam = mood === 'slacking' || (mood === 'working' && phase === 'waiting_event')
     ? '<path class="desk-steam" d="M226 105q-3-4 0-8M232 105q3-4 0-8" fill="none" stroke="var(--text-muted)" stroke-width="1.4" stroke-linecap="round" opacity="0.6"/>'
     : '';
-  const pauseSign = phase === 'paused' || phase === 'circuit_open'
-    ? `<g><rect x="242" y="102" width="40" height="17" rx="4" fill="var(--bg-surface)" stroke="var(--warn)" stroke-width="1.3"/><text x="262" y="114" text-anchor="middle" font-size="9.5" fill="var(--warn)" font-weight="600">${phase === 'paused' ? '暂离中' : '歇会儿'}</text></g>`
-    : '<g><rect x="252" y="106" width="18" height="13" rx="3" fill="#d97706"/><circle cx="257" cy="100" r="6" fill="#22c55e"/><circle cx="264" cy="99" r="5" fill="#16a34a"/><circle cx="261" cy="94" r="4.5" fill="#4ade80"/></g>';
+  const deskProp = mood === 'sick'
+    ? '<g><rect x="244" y="102" width="38" height="17" rx="4" fill="var(--bg-surface)" stroke="#ef4444" stroke-width="1.3"/><text x="263" y="114" text-anchor="middle" font-size="9.5" fill="#ef4444" font-weight="700">求支援</text></g>'
+    : mood === 'slacking'
+      ? '<g><rect x="244" y="102" width="38" height="17" rx="4" fill="var(--bg-surface)" stroke="#f59e0b" stroke-width="1.3"/><text x="263" y="114" text-anchor="middle" font-size="9.5" fill="#f59e0b" font-weight="600">摸鱼中</text></g>'
+      : '<g><rect x="252" y="106" width="18" height="13" rx="3" fill="#d97706"/><circle cx="257" cy="100" r="6" fill="#22c55e"/><circle cx="264" cy="99" r="5" fill="#16a34a"/><circle cx="261" cy="94" r="4.5" fill="#4ade80"/></g>';
 
   return `
     <svg class="desk-svg" viewBox="0 0 320 172" aria-hidden="true">
@@ -150,33 +184,29 @@ export function renderHumanDeskScene(ws, seatNumber = 1) {
       <circle class="${ledCls}" cx="33" cy="26" r="3.8" fill="${ledColor}"/>
       <text x="41" y="29.5" font-size="10.5" font-weight="600" fill="var(--text-main)">${escapeHtml(seatLabel)}</text>
 
-      <!-- Chair & Human Worker shifted right (+22) so face never hides behind monitor -->
       <g transform="translate(22, 0)">
         <rect x="132" y="42" width="56" height="62" rx="14" fill="var(--bg-muted)" stroke="var(--border)" stroke-width="1.4"/>
         <path d="M132 122c0-20 11-31 28-31s28 11 28 31z" fill="${shirt[0]}"/>
         <path d="M148 92c3 5 21 5 24 0l4 29h-32z" fill="${shirt[1]}" opacity="0.35"/>
         <rect x="154" y="83" width="12" height="11" rx="4" fill="${SKIN_SHADOW}"/>
         <circle cx="160" cy="66" r="21" fill="${SKIN_TONE}"/>
-        <circle cx="145" cy="72" r="3.2" fill="#fda4af" opacity="0.55"/>
-        <circle cx="175" cy="72" r="3.2" fill="#fda4af" opacity="0.55"/>
-        ${eyes}${glasses}${mouth}${renderHair(hairStyle, hairColor)}${headset}
-        ${renderHumanArms(phase, shirt)}
+        <circle cx="145" cy="72" r="3.2" fill="#fda4af" opacity="${mood === 'sick' ? '0.9' : '0.55'}"/>
+        <circle cx="175" cy="72" r="3.2" fill="#fda4af" opacity="${mood === 'sick' ? '0.9' : '0.55'}"/>
+        ${eyes}${glasses}${mouth}${renderHair(hairStyle, hairColor)}${feverPatch}${headset}
+        ${renderHumanArms(mood, phase, shirt)}
       </g>
 
-      <!-- Desk surface -->
       <rect x="18" y="119" width="284" height="12" rx="5" fill="var(--bg-surface)" stroke="var(--border)" stroke-width="1.5"/>
       <rect x="28" y="131" width="12" height="30" rx="4" fill="var(--bg-muted)" stroke="var(--border)"/>
       <rect x="280" y="131" width="12" height="30" rx="4" fill="var(--bg-muted)" stroke="var(--border)"/>
 
-      <!-- Monitor shifted left (-34, +4) to sit cleanly beside worker -->
       <g transform="translate(-34, 4)">
         <rect x="76" y="39" width="88" height="58" rx="7" fill="#334155" stroke="var(--border)" stroke-width="1.5"/>
-        ${renderScreenContent(ws, phase)}
+        ${renderScreenContent(ws, mood)}
         <rect x="115" y="97" width="10" height="14" fill="#64748b"/>
         <rect x="104" y="109" width="32" height="6" rx="3" fill="#64748b"/>
       </g>
 
-      <!-- Keyboard, mouse aligned with worker (+22), coffee & plant (+14) -->
       <g transform="translate(22, 0)">
         <rect x="132" y="113" width="56" height="6" rx="2.5" fill="var(--bg-muted)" stroke="var(--border)"/>
         <ellipse cx="201" cy="116" rx="7" ry="3.5" fill="var(--bg-muted)" stroke="var(--border)"/>
@@ -184,18 +214,17 @@ export function renderHumanDeskScene(ws, seatNumber = 1) {
       <g transform="translate(14, 0)">
         <rect x="220" y="107" width="16" height="12" rx="3" fill="var(--bg-surface)" stroke="var(--border)" stroke-width="1.4"/>
         <path d="M236 110c4 0 4 6 0 6" fill="none" stroke="var(--border)" stroke-width="1.5"/>
-        ${mugSteam}${pauseSign}
+        ${mugSteam}${deskProp}
       </g>
     </svg>`;
 }
 
 export function renderEmptyDeskSvg() {
   return `
-    <svg class="desk-svg desk-svg-empty" viewBox="0 0 320 156" aria-hidden="true">
-      <rect x="18" y="14" width="284" height="114" rx="14" fill="none" stroke="var(--border)" stroke-width="1.6" stroke-dasharray="6 5"/>
-      <rect x="134" y="42" width="52" height="52" rx="12" fill="var(--bg-muted)" opacity="0.45"/>
-      <rect x="44" y="104" width="232" height="11" rx="5" fill="var(--bg-muted)" stroke="var(--border)" stroke-width="1.2"/>
-      <circle cx="160" cy="64" r="16" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
-      <path d="M160 57v14M153 64h14" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round"/>
+    <svg class="desk-svg desk-svg-empty" viewBox="0 0 320 120" aria-hidden="true">
+      <rect x="24" y="10" width="272" height="92" rx="12" fill="none" stroke="var(--border)" stroke-width="1.6" stroke-dasharray="6 5"/>
+      <rect x="52" y="76" width="216" height="9" rx="4.5" fill="var(--bg-muted)" stroke="var(--border)" stroke-width="1.2"/>
+      <circle cx="160" cy="46" r="15" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+      <path d="M160 39v14M153 46h14" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round"/>
     </svg>`;
 }

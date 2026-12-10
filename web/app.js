@@ -2,7 +2,7 @@ import { ICONS } from './icons.js';
 import { initLoginModal } from './login-modal.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { initSettingsModal } from './settings-ui.js';
-import { initWorkDetailDrawer } from './work-detail-drawer.js';
+import { initWorkInspectorPane } from './work-inspector-pane.js';
 import { initWorkView } from './work-ui.js';
 
 const STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
@@ -99,7 +99,6 @@ function hydrateIcons() {
   $('btn-close-settings').innerHTML = ICONS.close;
   $('btn-close-preview').innerHTML = ICONS.close;
   $('btn-close-login').innerHTML = ICONS.close;
-  if ($('btn-close-work-detail')) $('btn-close-work-detail').innerHTML = ICONS.close;
   document.querySelectorAll('[data-icon]').forEach((el) => { el.innerHTML = ICONS[el.dataset.icon] || ''; });
 }
 
@@ -477,27 +476,22 @@ const openWorkInChat = async (ws) => {
   input.focus();
   showToast(`已切换到工作会话「${ws.title}」`);
 };
-const detailDrawer = initWorkDetailDrawer({
-  dialog: $('work-detail-dialog'),
+const inspectorPane = initWorkInspectorPane({
+  root: $('work-inspector-pane'),
   api,
   showToast,
   openPreview,
   openWorkInChat,
-  wireLightDismissFallback,
+  onTrigger: (ws) => workView.runAction('trigger', ws),
+  onEdit: (ws) => workView.runAction('edit', ws),
+  onTogglePause: (ws) => workView.runAction('pause', ws),
+  onToggleArchive: (ws) => workView.runAction('archive', ws),
 });
 const workView = initWorkView({
   api,
   showToast,
   openPreview,
-  detailDrawer,
-  openWorkInChat,
-  openPlanPromptInChat: () => {
-    switchView('chat');
-    const input = $('chat-input');
-    input.value = '帮我新建并规划一项长期工作：先只问关键问题，确认后存入工作档案并按阶段推进。';
-    input.dispatchEvent(new Event('input'));
-    input.focus();
-  },
+  inspectorPane,
   onAfterMemoryChange: refreshMemory,
 });
 const loginModal = initLoginModal({
@@ -687,6 +681,7 @@ function bindSseStream(stream) {
   });
   stream.addEventListener('chat.done', (e) => {
     const { scopeId, messageId, content, traceUrl, durationMs, ttftMs, inputTokens, outputTokens, thoughtTokens, model } = JSON.parse(e.data);
+    if (scopeId?.startsWith('ws:')) inspectorPane.refreshIfSelected(scopeId.slice(3));
     if (!isActiveScopeEvent(scopeId)) { void refreshScopes(); return; }
     const entry = ensureAssistantBubble(messageId);
     if (entry) {
@@ -715,13 +710,12 @@ function bindSseStream(stream) {
       }
     }
     void Promise.all([refreshStatus(), refreshScopes()]);
-    if (scopeId?.startsWith('ws:')) detailDrawer.refreshIfOpen(scopeId.slice(3));
   });
   stream.addEventListener('workstream.activity', (e) => {
     workView.handleLiveActivity(JSON.parse(e.data));
   });
   stream.addEventListener('task.created', () => workView.refresh());
-  stream.addEventListener('task.updated', () => { detailDrawer.refreshIfOpen(); void Promise.all([workView.refresh(), refreshStatus()]); });
+  stream.addEventListener('task.updated', () => { inspectorPane.refreshIfSelected(); void Promise.all([workView.refresh(), refreshStatus()]); });
   stream.addEventListener('task.completed', (e) => {
     const { receipt } = JSON.parse(e.data);
     appendBubble('meta', `后台任务 ${receipt.taskId} ${STATUS_LABELS[receipt.status] || receipt.status}：${receipt.summary.slice(0, 100)}`);

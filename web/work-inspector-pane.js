@@ -1,8 +1,14 @@
 import { escapeHtml, renderMarkdown } from './markdown.js';
+import { classifyWorkerMood } from './office-desk-scene.js';
 
 const RUN_STATUS_LABELS = {
   queued: '排队中', running: '工位执行中', waiting_approval: '等待确认',
   needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消',
+};
+const MOOD_META = {
+  working: { label: '💼 工作中', cls: 'badge-ok' },
+  slacking: { label: '🐟 摸鱼中', cls: 'badge-accent' },
+  sick: { label: '🤒 生病了', cls: 'badge-warn' },
 };
 const KIND_ICON = { monitor: '👀', trigger: '⚡', tool: '🔧', task_status: '📌', receipt: '📬', chat: '💬' };
 
@@ -48,35 +54,22 @@ function formatTraceStep(ev) {
   return `<div class="trace-step-row"><span class="trace-step-tag">• ${escapeHtml(String(ev.step || 'step'))}</span><div class="trace-step-body">${escapeHtml(JSON.stringify(ev))}</div>${at}</div>`;
 }
 
-export function initWorkDetailDrawer({ dialog, api, showToast, openPreview, openWorkInChat, wireLightDismissFallback }) {
+export function initWorkInspectorPane({ root, api, showToast, openPreview, openWorkInChat, onTrigger, onEdit, onTogglePause, onToggleArchive }) {
   let currentSlug = null;
   let currentTab = 'activity';
   let latestDetail = null;
   const traceCache = new Map();
 
-  wireLightDismissFallback?.(dialog);
-  dialog.addEventListener('close', () => { dialog.returnValue = ''; });
-
-  const bodyEl = () => document.getElementById('work-detail-body');
-  const titleEl = () => document.getElementById('work-detail-title');
-  const subEl = () => document.getElementById('work-detail-sub');
-  const chatForm = () => document.getElementById('work-detail-chat-form');
-
-  const syncTabsUi = () => {
-    dialog.querySelectorAll('[data-drawer-tab]').forEach((btn) => {
-      const active = btn.dataset.drawerTab === currentTab;
-      btn.setAttribute('aria-selected', String(active));
-    });
-    const form = chatForm();
-    if (form) form.classList.toggle('hidden', currentTab !== 'chat');
+  const renderEmpty = () => {
+    root.innerHTML = '<div class="inspector-empty"><strong>👈 选中左侧任意打工人</strong><p class="muted small">右侧会常驻展示 TA 的实时动态、专属聊天记录、执行步骤与产出物。</p></div>';
   };
 
   const renderActivity = (detail) => {
     const mon = detail.lastMonitor
-      ? `<div class="work-kv"><strong>最近一次盯哨巡检：${escapeHtml(detail.lastMonitor.summary)}</strong><span class="field-hint">${escapeHtml(detail.lastMonitor.detail || '')} · ${escapeHtml(fmtTime(detail.lastMonitor.at))}</span></div>`
+      ? `<div class="work-kv"><strong>最近盯哨巡检：${escapeHtml(detail.lastMonitor.summary)}</strong><span class="field-hint">${escapeHtml(detail.lastMonitor.detail || '')} · ${escapeHtml(fmtTime(detail.lastMonitor.at))}</span></div>`
       : '';
     if (!detail.activity?.length) {
-      return `${mon}<p class="muted small">当前还没有记录到该工位的实时动态；触发跑一轮、巡检或发起作业聊天后会立即显示在这里。</p>`;
+      return `${mon}<p class="muted small">当前还没有记录到该工位的实时动态；触发跑一轮、巡检或发起对话后会立刻显示。</p>`;
     }
     const items = detail.activity.map((a) => `
       <div class="activity-item status-${escapeHtml(a.status || 'ok')}">
@@ -99,12 +92,12 @@ export function initWorkDetailDrawer({ dialog, api, showToast, openPreview, open
       ? `<details class="work-details"><summary>较早对话压缩摘要 (${escapeHtml(fmtTime(detail.scopeSummaryUpdatedAt))})</summary><div class="work-details-body"><pre class="trace-raw">${escapeHtml(detail.scopeSummary)}</pre></div></details>`
       : '';
     if (!msgs.length) {
-      return `${summaryHtml}<p class="muted small">该作业下还没有专属聊天记录。你可以直接在下方输入框提问或下达指令，全部记录会归档在此工位下。</p>`;
+      return `${summaryHtml}<p class="muted small">这个打工人还没和你在工位单独聊过。直接在下方发一句消息，以后都会存在这里。</p>`;
     }
     const listHtml = msgs.map((m) => {
       const roleLabel = m.role === 'user' ? '老板' : m.role === 'assistant' ? '打工人回复' : '工位回执';
       const body = m.role === 'assistant' ? `<div class="md-body">${renderMarkdown(m.content)}</div>` : `<div>${escapeHtml(m.content)}</div>`;
-      const artBtn = m.artifactPath ? `<button type="button" class="btn btn-sm" data-drawer-art="${escapeHtml(m.artifactPath)}">查看完整附件</button>` : '';
+      const artBtn = m.artifactPath ? `<button type="button" class="btn btn-sm" data-insp-art="${escapeHtml(m.artifactPath)}">查看完整附件</button>` : '';
       return `
         <div class="drawer-chat-msg role-${escapeHtml(m.role)}">
           <div class="drawer-chat-meta"><strong>${roleLabel}</strong><span>${escapeHtml(fmtTime(m.createdAt))}</span></div>
@@ -117,7 +110,7 @@ export function initWorkDetailDrawer({ dialog, api, showToast, openPreview, open
 
   const renderRuns = (detail) => {
     const runs = detail.workstream?.recentRuns || [];
-    if (!runs.length) return '<p class="muted small">该作业暂未触发过后台执行记录。</p>';
+    if (!runs.length) return '<p class="muted small">该打工人暂未触发过后台任务。</p>';
     return `<div class="stack-list">${runs.map((r) => {
       const trace = traceCache.get(r.id);
       const badgeCls = r.status === 'done' ? 'badge-ok' : (r.status === 'failed' || r.status === 'waiting_approval' || r.status === 'needs_human_check' ? 'badge-warn' : '');
@@ -137,7 +130,7 @@ export function initWorkDetailDrawer({ dialog, api, showToast, openPreview, open
             </div>
             <div class="row-actions">
               <button type="button" class="btn btn-sm" data-expand-trace="${escapeHtml(r.id)}">${trace ? '收起步骤' : '展开执行步骤'}</button>
-              ${r.receipt?.artifactPath ? `<button type="button" class="btn btn-sm" data-drawer-art="${escapeHtml(r.receipt.artifactPath)}">查看结果</button>` : ''}
+              ${r.receipt?.artifactPath ? `<button type="button" class="btn btn-sm" data-insp-art="${escapeHtml(r.receipt.artifactPath)}">查看结果</button>` : ''}
             </div>
           </div>
           ${traceHtml}
@@ -147,99 +140,138 @@ export function initWorkDetailDrawer({ dialog, api, showToast, openPreview, open
 
   const renderPlan = (detail) => {
     const ws = detail.workstream;
-    const skills = ws.skills?.length ? `<div class="work-artifacts">${ws.skills.map((s) => `<button type="button" class="artifact-chip" data-drawer-skill="${escapeHtml(s.id)}">SOP: ${escapeHtml(s.name)}</button>`).join('')}</div>` : '';
-    const arts = ws.artifacts?.length ? `<div class="work-artifacts">${ws.artifacts.map((a) => `<button type="button" class="artifact-chip" data-drawer-art="${escapeHtml(a.relPath)}" data-drawer-kind="${escapeHtml(a.kind)}" data-drawer-name="${escapeHtml(a.name)}">${a.kind === 'image' ? '🖼' : '📄'} ${escapeHtml(a.name)}</button>`).join('')}</div>` : '';
+    const skills = ws.skills?.length ? `<div class="work-artifacts">${ws.skills.map((s) => `<button type="button" class="artifact-chip" data-insp-skill="${escapeHtml(s.id)}">SOP: ${escapeHtml(s.name)}</button>`).join('')}</div>` : '';
+    const arts = ws.artifacts?.length ? `<div class="work-artifacts">${ws.artifacts.map((a) => `<button type="button" class="artifact-chip" data-insp-art="${escapeHtml(a.relPath)}" data-insp-kind="${escapeHtml(a.kind)}" data-insp-name="${escapeHtml(a.name)}">${a.kind === 'image' ? '🖼' : '📄'} ${escapeHtml(a.name)}</button>`).join('')}</div>` : '';
     return `${skills}${arts}<div class="work-plan-md md-body">${renderMarkdown(ws.rawContent || '')}</div>`;
   };
 
-  const renderBody = () => {
-    if (!latestDetail) return;
-    syncTabsUi();
+  const render = () => {
+    if (!latestDetail) return renderEmpty();
     const ws = latestDetail.workstream;
-    titleEl().textContent = ws.title;
-    subEl().textContent = `工位 ${ws.slug} · 聊天 ${(latestDetail.chatMessages || []).length} 条 · 动态 ${(latestDetail.activity || []).length} 条`;
-    const body = bodyEl();
-    if (currentTab === 'activity') body.innerHTML = renderActivity(latestDetail);
-    else if (currentTab === 'chat') body.innerHTML = renderChat(latestDetail);
-    else if (currentTab === 'runs') body.innerHTML = renderRuns(latestDetail);
-    else body.innerHTML = renderPlan(latestDetail);
+    const mood = classifyWorkerMood(ws);
+    const moodMeta = MOOD_META[mood];
+    const isRunning = ws.phase === 'running';
+    const tabHtml = currentTab === 'activity'
+      ? renderActivity(latestDetail)
+      : currentTab === 'chat'
+        ? renderChat(latestDetail)
+        : currentTab === 'runs'
+          ? renderRuns(latestDetail)
+          : renderPlan(latestDetail);
 
-    body.querySelectorAll('[data-jump-trace]').forEach((b) => b.addEventListener('click', async () => {
+    root.innerHTML = `
+      <div class="inspector-head">
+        <div class="inspector-title-wrap">
+          <div class="work-title-row">
+            <h3>${escapeHtml(ws.title)}</h3>
+            <span class="badge-pill ${moodMeta.cls}">${moodMeta.label}</span>
+          </div>
+          <div class="muted small">工位 ${escapeHtml(ws.slug)} · 聊天 ${(latestDetail.chatMessages || []).length} 条 · 动态 ${(latestDetail.activity || []).length} 条</div>
+        </div>
+        <div class="row-actions inspector-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-insp-trigger ${isRunning ? 'disabled' : ''}>${isRunning ? '赶工中...' : '立即跑一轮'}</button>
+          <button type="button" class="btn btn-sm" data-insp-main-chat>去主对话</button>
+          <button type="button" class="btn btn-sm" data-insp-edit>编辑</button>
+          <button type="button" class="btn btn-sm" data-insp-pause>${ws.status === 'paused' ? '恢复' : '暂停'}</button>
+          <button type="button" class="btn btn-sm" data-insp-archive>${ws.status === 'archived' ? '取消归档' : '归档'}</button>
+          <button type="button" class="btn btn-sm" data-insp-refresh>刷新</button>
+        </div>
+      </div>
+      ${ws.waitReason ? `<div class="work-wait-banner inspector-banner"><strong>当前状态 (${escapeHtml(ws.waitFor || ws.phase)})：</strong><span>${escapeHtml(ws.waitReason)}</span></div>` : ''}
+      <div class="work-tablist drawer-tablist" role="tablist" aria-label="选中打工人详情标签">
+        <button type="button" role="tab" class="work-tab" data-insp-tab="activity" aria-selected="${currentTab === 'activity'}">实时动态</button>
+        <button type="button" role="tab" class="work-tab" data-insp-tab="chat" aria-selected="${currentTab === 'chat'}">作业聊天 (${(latestDetail.chatMessages || []).length})</button>
+        <button type="button" role="tab" class="work-tab" data-insp-tab="runs" aria-selected="${currentTab === 'runs'}">执行步骤 (${(ws.recentRuns || []).length})</button>
+        <button type="button" role="tab" class="work-tab" data-insp-tab="plan" aria-selected="${currentTab === 'plan'}">计划与产出</button>
+      </div>
+      <div class="inspector-body">${tabHtml}</div>
+      ${currentTab === 'chat' ? `
+        <form id="work-inspector-chat-form" class="drawer-chat-foot">
+          <input id="work-inspector-chat-input" type="text" placeholder="直接给「${escapeHtml(ws.title)}」工位发指令..." />
+          <button type="submit" class="btn btn-primary btn-sm">发送</button>
+        </form>` : ''}`;
+
+    root.querySelectorAll('[data-insp-tab]').forEach((b) => b.addEventListener('click', () => {
+      currentTab = b.dataset.inspTab;
+      render();
+    }));
+    root.querySelector('[data-insp-refresh]')?.addEventListener('click', () => { if (currentSlug) void load(currentSlug); });
+    root.querySelector('[data-insp-main-chat]')?.addEventListener('click', () => openWorkInChat?.(ws));
+    root.querySelector('[data-insp-trigger]')?.addEventListener('click', () => onTrigger?.(ws));
+    root.querySelector('[data-insp-edit]')?.addEventListener('click', () => onEdit?.(ws));
+    root.querySelector('[data-insp-pause]')?.addEventListener('click', () => onTogglePause?.(ws));
+    root.querySelector('[data-insp-archive]')?.addEventListener('click', () => onToggleArchive?.(ws));
+
+    root.querySelectorAll('[data-jump-trace]').forEach((b) => b.addEventListener('click', async () => {
       currentTab = 'runs';
       await toggleTrace(b.dataset.jumpTrace, true);
     }));
-    body.querySelectorAll('[data-expand-trace]').forEach((b) => b.addEventListener('click', () => toggleTrace(b.dataset.expandTrace)));
-    body.querySelectorAll('[data-drawer-art]').forEach((b) => b.addEventListener('click', async () => {
-      const rel = b.dataset.drawerArt;
-      const name = b.dataset.drawerName || rel;
-      if (b.dataset.drawerKind === 'image') return openPreview(name, `/api/artifacts?path=${encodeURIComponent(rel)}&raw=1`, 'image');
+    root.querySelectorAll('[data-expand-trace]').forEach((b) => b.addEventListener('click', () => toggleTrace(b.dataset.expandTrace)));
+    root.querySelectorAll('[data-insp-art]').forEach((b) => b.addEventListener('click', async () => {
+      const rel = b.dataset.inspArt;
+      const name = b.dataset.inspName || rel;
+      if (b.dataset.inspKind === 'image') return openPreview(name, `/api/artifacts?path=${encodeURIComponent(rel)}&raw=1`, 'image');
       const d = await api(`/api/artifacts?path=${encodeURIComponent(rel)}`);
       openPreview(name, d.content, rel.endsWith('.md') ? 'markdown' : 'text');
     }));
-    body.querySelectorAll('[data-drawer-skill]').forEach((b) => b.addEventListener('click', async () => {
-      const { skill } = await api(`/api/skills?id=${encodeURIComponent(b.dataset.drawerSkill)}`);
+    root.querySelectorAll('[data-insp-skill]').forEach((b) => b.addEventListener('click', async () => {
+      const { skill } = await api(`/api/skills?id=${encodeURIComponent(b.dataset.inspSkill)}`);
       openPreview(`SOP 技能：${skill.name}`, skill.content, 'markdown');
     }));
+    root.querySelector('#work-inspector-chat-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const inp = root.querySelector('#work-inspector-chat-input');
+      const text = inp?.value.trim();
+      if (!text || !currentSlug) return;
+      inp.value = '';
+      await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ text, scopeId: `ws:${currentSlug}` }) });
+      showToast('已发送到该工位对话，回复后自动刷新');
+      setTimeout(() => { if (currentSlug) void load(currentSlug); }, 800);
+    });
   };
 
   async function toggleTrace(taskId, forceOpen = false) {
     if (traceCache.has(taskId) && !forceOpen) {
       traceCache.delete(taskId);
-      renderBody();
-      return;
+      return render();
     }
     const { trace } = await api(`/api/tasks/${encodeURIComponent(taskId)}/trace`);
     traceCache.set(taskId, trace);
-    renderBody();
+    render();
   }
 
   async function load(slug) {
     const { detail } = await api(`/api/workstreams/${encodeURIComponent(slug)}/detail`);
+    if (currentSlug !== slug) return;
     latestDetail = detail;
-    renderBody();
+    render();
   }
 
-  dialog.querySelectorAll('[data-drawer-tab]').forEach((btn) => btn.addEventListener('click', () => {
-    currentTab = btn.dataset.drawerTab;
-    renderBody();
-  }));
-  document.getElementById('btn-close-work-detail')?.addEventListener('click', () => dialog.close());
-  document.getElementById('btn-work-detail-refresh')?.addEventListener('click', () => { if (currentSlug) void load(currentSlug); });
-  document.getElementById('btn-work-detail-chat')?.addEventListener('click', () => {
-    if (latestDetail?.workstream) {
-      dialog.close();
-      openWorkInChat?.(latestDetail.workstream);
-    }
-  });
-  chatForm()?.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    if (!currentSlug) return;
-    const inp = document.getElementById('work-detail-chat-input');
-    const text = inp.value.trim();
-    if (!text) return;
-    inp.value = '';
-    await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ text, scopeId: `ws:${currentSlug}` }) });
-    showToast('已发送到该作业工位对话，回复后自动刷新');
-    setTimeout(() => { if (dialog.open && currentSlug) void load(currentSlug); }, 800);
-  });
+  renderEmpty();
 
   return {
-    async open(slug, tab = 'activity') {
+    getSelectedSlug: () => currentSlug,
+    async select(slug, tab = null) {
+      const changed = currentSlug !== slug;
       currentSlug = slug;
-      currentTab = tab;
-      traceCache.clear();
-      if (!dialog.open) dialog.showModal();
+      if (tab) currentTab = tab;
+      if (changed) traceCache.clear();
+      if (!slug) { latestDetail = null; return renderEmpty(); }
       await load(slug);
     },
-    isOpenFor: (slug) => dialog.open && currentSlug === slug,
+    clear() {
+      currentSlug = null;
+      latestDetail = null;
+      renderEmpty();
+    },
     onActivityEvent(ev) {
-      if (!dialog.open || !latestDetail || ev.slug !== currentSlug) return;
+      if (!latestDetail || ev.slug !== currentSlug) return;
       latestDetail.activity = [ev.item, ...(latestDetail.activity || [])].slice(0, 50);
       if (ev.item.kind === 'monitor') latestDetail.lastMonitor = ev.item;
-      if (currentTab === 'activity') renderBody();
+      if (currentTab === 'activity') render();
     },
-    refreshIfOpen(slug) {
-      if (dialog.open && currentSlug && (!slug || slug === currentSlug)) void load(currentSlug);
+    refreshIfSelected(slug) {
+      if (currentSlug && (!slug || slug === currentSlug)) void load(currentSlug);
     },
   };
 }
