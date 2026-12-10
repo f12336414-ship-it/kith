@@ -1,5 +1,6 @@
 import { ICONS } from './icons.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
+import { renderEmptyDeskSvg, renderHumanDeskScene } from './office-desk-scene.js';
 
 const WORK_STATUS_LABELS = { active: '在办', paused: '已暂停', done: '已完成', archived: '已归档' };
 const WORK_STATUS_CLS = { active: 'badge-ok', paused: 'badge-warn', done: 'badge-ok', archived: '' };
@@ -39,6 +40,7 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
   let latestWorkstreams = [];
   let latestTasks = [];
   let activeTab = 'streams';
+  let layoutMode = 'office';
   let showArchived = false;
   let runFilter = 'all';
   let showSandbox = false;
@@ -168,6 +170,62 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
       </div>`;
   };
 
+  const renderOfficeDeskCard = (ws, idx) => {
+    const phase = ws.status === 'paused' ? 'paused' : (ws.phase || 'ready');
+    const phaseLabel = ws.status === 'paused' ? '暂离暂停' : (PHASE_LABELS[ws.phase] || ws.phase || '工位待命中');
+    const phaseCls = PHASE_CLS[ws.phase] || '';
+    const live = ws.latestActivity;
+    const bubbleText = live
+      ? `${KIND_ICON[live.kind] || '•'} ${live.summary}`
+      : ws.waitReason
+        ? `⏳ ${ws.waitReason}`
+        : '☕ 工位待命中，随时等待分配任务';
+    const bubbleTime = live ? formatRelativeTime(live.at) : formatRelativeTime(ws.updatedAt);
+    const platformsHtml = (ws.platforms || []).map((p) => `<span class="badge-pill">${escapeHtml(p)}</span>`).join('');
+    const briefLine = ws.nextStep || ws.focus || '点击工位查看完整计划与进展';
+    const isRunning = ws.phase === 'running';
+    const chatCount = ws.chatMessageCount ?? 0;
+
+    return `
+      <article class="office-desk" data-work-slug="${escapeHtml(ws.slug)}">
+        <div class="desk-stage">
+          <div class="desk-speech-bubble phase-${escapeHtml(phase)}">
+            <span class="desk-speech-text">${escapeHtml(bubbleText)}</span>
+            <span class="desk-speech-time">${escapeHtml(bubbleTime)}</span>
+          </div>
+          ${renderHumanDeskScene(ws, idx + 1)}
+        </div>
+        <header class="desk-header">
+          <div class="desk-title-bar">
+            <button type="button" class="desk-primary-btn" data-ws-detail="${escapeHtml(ws.slug)}" data-ws-detail-tab="activity">
+              <h3>${escapeHtml(ws.title)}</h3>
+            </button>
+            <span class="badge-pill ${phaseCls}">${escapeHtml(phaseLabel)}</span>
+          </div>
+          <div class="desk-badges">
+            <span class="badge-pill">${escapeHtml(AUTONOMY_LABELS[ws.autonomy] || '全自主')}</span>
+            ${platformsHtml}
+            ${ws.cadence ? `<span class="field-hint">${escapeHtml(ws.cadence)}</span>` : ''}
+          </div>
+        </header>
+        <div class="desk-brief">
+          <p class="desk-next-line">${escapeHtml(briefLine)}</p>
+          <div class="desk-quick-stats">
+            <button type="button" class="artifact-chip" data-ws-detail="${escapeHtml(ws.slug)}" data-ws-detail-tab="chat">💬 聊过 ${chatCount} 条</button>
+            <button type="button" class="artifact-chip" data-ws-detail="${escapeHtml(ws.slug)}" data-ws-detail-tab="plan">📄 产出 ${ws.artifacts.length}</button>
+            <button type="button" class="artifact-chip" data-ws-detail="${escapeHtml(ws.slug)}" data-ws-detail-tab="runs">⚡ 执行 ${ws.totalRunCount}</button>
+          </div>
+        </div>
+        <footer class="desk-footer">
+          <button type="button" class="btn btn-sm btn-primary" data-ws-trigger="${escapeHtml(ws.slug)}" ${isRunning ? 'disabled' : ''}>${isRunning ? '赶工中...' : '立即跑一轮'}</button>
+          <button type="button" class="btn btn-sm" data-ws-detail="${escapeHtml(ws.slug)}" data-ws-detail-tab="chat">💬 聊一聊</button>
+          <button type="button" class="btn btn-sm" data-ws-continue="${escapeHtml(ws.slug)}">去主对话</button>
+          <button type="button" class="btn btn-sm" data-ws-edit="${escapeHtml(ws.slug)}">编辑</button>
+          <button type="button" class="btn btn-sm" data-ws-toggle-pause="${escapeHtml(ws.slug)}">${ws.status === 'paused' ? '恢复' : '暂停'}</button>
+        </footer>
+      </article>`;
+  };
+
   const renderWorkstreams = () => {
     renderDeskBanner();
     const activeStreams = latestWorkstreams.filter((w) => w.status === 'active');
@@ -177,7 +235,7 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
     $('count-work-streams').textContent = String(latestWorkstreams.filter((w) => w.status !== 'archived').length);
 
     $('work-streams-toolbar').classList.toggle('hidden', latestWorkstreams.length === 0 && archivedCount === 0);
-    $('work-streams-summary').textContent = `进行中 ${activeStreams.length} 项 · 共 ${latestWorkstreams.length} 项工作档案`;
+    $('work-streams-summary').textContent = `在岗 ${activeStreams.length} 个工位 · 共 ${latestWorkstreams.length} 项作业`;
     $('chk-show-archived').closest('label').classList.toggle('hidden', archivedCount === 0);
 
     const visible = showArchived ? latestWorkstreams : latestWorkstreams.filter((w) => w.status === 'active' || w.status === 'paused');
@@ -185,15 +243,22 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
     if (visible.length === 0) {
       box.innerHTML = `
         <div class="card work-empty">
-          <h3>还没有激活中的长期工作</h3>
-          <p class="muted">把需要跨天持续推进的事（如 CSDN 专栏运营、开源项目维护、专题研究）建成长期工作档案，Kith 会把计划、产出物和巡检节奏稳定沉淀在这里。</p>
+          <h3>还没有开设任何打工人专属工位</h3>
+          <p class="muted">把需要长期持续推进的事项（如双邮箱值守、CSDN & X 运营、专项跟踪）建成独立工位，每个伙伴都会带着真人感形象坐镇自己的工位汇报进展。</p>
           <div class="row-actions">
-            <button type="button" class="btn btn-primary" id="btn-empty-new-work">+ 新建第一项长期工作</button>
+            <button type="button" class="btn btn-primary" id="btn-empty-new-work">+ 开设第一个工位</button>
             <button type="button" class="btn" id="btn-empty-plan-chat">让 Kith 帮我规划</button>
           </div>
         </div>`;
       $('btn-empty-new-work')?.addEventListener('click', () => openWorkDialog());
       $('btn-empty-plan-chat')?.addEventListener('click', () => openPlanPromptInChat());
+      return;
+    }
+
+    if (layoutMode === 'office') {
+      box.innerHTML = `<div class="office-floor">${visible.map(renderOfficeDeskCard).join('')}<button type="button" class="office-desk office-desk-empty" id="btn-office-new-desk">${renderEmptyDeskSvg()}<strong>+ 开设新工位</strong><span class="muted small">新增一项独立长期作业，给它配专属打工人与对话上下文</span></button></div>`;
+      $('btn-office-new-desk')?.addEventListener('click', () => openWorkDialog());
+      bindWorkstreamActions(box);
       return;
     }
 
@@ -395,6 +460,11 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
   $('btn-refresh-work').addEventListener('click', refresh);
   $('btn-new-work').addEventListener('click', () => openWorkDialog());
   $('chk-show-archived').addEventListener('change', (e) => { showArchived = e.target.checked; renderWorkstreams(); });
+  document.querySelectorAll('[data-work-layout]').forEach((btn) => btn.addEventListener('click', () => {
+    layoutMode = btn.dataset.workLayout === 'list' ? 'list' : 'office';
+    document.querySelectorAll('[data-work-layout]').forEach((b) => b.classList.toggle('active', b === btn));
+    renderWorkstreams();
+  }));
   $('chk-show-sandbox').addEventListener('change', (e) => { showSandbox = e.target.checked; renderRunsTab(); });
   document.querySelectorAll('[data-run-filter]').forEach((btn) => btn.addEventListener('click', () => {
     runFilter = btn.dataset.runFilter;
@@ -449,6 +519,15 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
       if (ev.item.kind === 'chat') ws.chatMessageCount = (ws.chatMessageCount || 0) + 1;
       const strip = document.querySelector(`.work-live-strip[data-live-slug="${CSS.escape(ev.slug)}"] .work-live-text span`);
       if (strip) strip.textContent = `${KIND_ICON[ev.item.kind] || '•'} 刚干了啥 (${formatRelativeTime(ev.item.at)})：${ev.item.summary}`;
+      const desk = document.querySelector(`.office-desk[data-work-slug="${CSS.escape(ev.slug)}"]`);
+      if (desk) {
+        const bText = desk.querySelector('.desk-speech-text');
+        const bTime = desk.querySelector('.desk-speech-time');
+        const bubble = desk.querySelector('.desk-speech-bubble');
+        if (bText) bText.textContent = `${KIND_ICON[ev.item.kind] || '•'} ${ev.item.summary}`;
+        if (bTime) bTime.textContent = formatRelativeTime(ev.item.at);
+        if (bubble) { bubble.classList.remove('bubble-pop'); void bubble.offsetWidth; bubble.classList.add('bubble-pop'); }
+      }
       renderDeskBanner();
     }
     detailDrawer?.onActivityEvent(ev);

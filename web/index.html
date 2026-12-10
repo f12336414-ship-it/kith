@@ -131,8 +131,8 @@
         <div class="page-wrap">
           <div class="page-head">
             <div>
-              <h2>打工人办公工位</h2>
-              <p class="muted">每项长期作业都有专属工位、对话记录与实时动态，随时看清伙伴正在忙啥、刚干了啥、卡在哪。</p>
+              <h2>打工人办公室</h2>
+              <p class="muted">每个长期作业都有专属真人感工位与实时状态气泡；点击任意工位即可看清它聊过啥、刚刚做了哪几步。</p>
             </div>
             <div class="row-actions">
               <button type="button" id="btn-refresh-work" class="btn">刷新</button>
@@ -144,8 +144,8 @@
 
           <div class="work-tabs-shell">
             <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="工作视图切换">
-              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" focusgroupstart>长期工作 <span id="count-work-streams" class="tab-count">0</span></button>
-              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false">执行记录 <span id="count-work-runs" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" focusgroupstart>🏢 办公室工位 <span id="count-work-streams" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false">📜 执行记录 <span id="count-work-runs" class="tab-count">0</span></button>
             </div>
 
             <div class="work-panels">
@@ -153,10 +153,16 @@
                 <div class="work-panel-inner">
                   <div id="work-streams-toolbar" class="work-toolbar hidden">
                     <span id="work-streams-summary" class="muted small"></span>
-                    <label class="check-row small">
-                      <input type="checkbox" id="chk-show-archived" />
-                      <span>显示已完成 / 已归档</span>
-                    </label>
+                    <div class="row-actions">
+                      <div class="row-actions" role="group" aria-label="工位展示切换">
+                        <button type="button" class="filter-pill active" data-work-layout="office">工位全景</button>
+                        <button type="button" class="filter-pill" data-work-layout="list">详细清单</button>
+                      </div>
+                      <label class="check-row small">
+                        <input type="checkbox" id="chk-show-archived" />
+                        <span>显示已完成 / 已归档</span>
+                      </label>
+                    </div>
                   </div>
                   <div id="workstreams-list" class="stack-list"></div>
                 </div>
