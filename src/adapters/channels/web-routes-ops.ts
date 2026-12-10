@@ -13,7 +13,7 @@ import { decodePathParam, type WebRouteModule } from './web-http.js';
 export interface ProactiveRouteService {
   listState(): { items: ProactiveItem[]; topics: ProactiveStateRecord[] };
   ingestSignal(signal: ProactiveSignalInput): Promise<{ accepted: boolean; delivered: boolean; item?: ProactiveItem }>;
-  recordFeedback(topicKey: string, outcome: 'acked' | 'ignored'): void;
+  recordFeedback(topicKey: string, outcome: 'acked' | 'ignored', itemId?: string): void;
 }
 
 export interface EvolutionRouteService {
@@ -52,7 +52,8 @@ export function createOpsRoutes(deps: OpsRoutesDeps): WebRouteModule {
       }
       if (method === 'POST' && p === '/api/proactive/ack') {
         const body = await readJson();
-        deps.proactive.recordFeedback(String(body.topicKey ?? ''), body.outcome === 'ignored' ? 'ignored' : 'acked');
+        const itemId = typeof body.itemId === 'string' && body.itemId.trim() ? body.itemId.trim() : undefined;
+        deps.proactive.recordFeedback(String(body.topicKey ?? ''), body.outcome === 'ignored' ? 'ignored' : 'acked', itemId);
         sendJson(200, { ok: true });
         return true;
       }

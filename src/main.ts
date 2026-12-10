@@ -98,7 +98,7 @@ async function bootstrap(): Promise<void> {
 
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime = new WorkstreamRuntime({
-    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, proactive,
+    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, proactive, messageRepo: storage.messages,
     proactiveRepo: storage.proactive, sandbox, email: emailService, artifacts: storage.artifacts, notifier, eventBus,
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));

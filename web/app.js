@@ -16,6 +16,66 @@ let activeMemDoc = 'core';
 let activeScopeId = 'main';
 let currentScopeContext = null;
 let chatScopes = [];
+const BASE_TITLE = document.title;
+let activeNotices = [];
+let unreadNoticeCount = 0;
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && unreadNoticeCount > 0) {
+    unreadNoticeCount = 0;
+    document.title = BASE_TITLE;
+  }
+});
+
+function renderNoticeBar() {
+  const bar = $('notice-bar');
+  if (!bar) return;
+  if (activeNotices.length === 0) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+  const canAskBrowserNotify = 'Notification' in window && Notification.permission === 'default';
+  bar.classList.remove('hidden');
+  bar.innerHTML = activeNotices.slice(0, 5).map((n) => {
+    const slug = n.topicKey?.startsWith('ws:') ? n.topicKey.slice(3) : '';
+    return `
+      <div class="notice-item" data-notice-id="${escapeHtml(n.id)}">
+        <div class="notice-main">
+          <strong>${escapeHtml(n.title)}</strong>
+          <div class="notice-body">${escapeHtml(n.body)}</div>
+        </div>
+        <div class="row-actions approval-actions">
+          ${canAskBrowserNotify ? '<button type="button" class="btn btn-sm" data-enable-browser-notify>开启桌面提醒</button>' : ''}
+          ${slug ? `<button type="button" class="btn btn-sm" data-open-ws="${escapeHtml(slug)}">查看工位</button>` : ''}
+          <button type="button" class="btn btn-sm btn-primary" data-ack-notice="${escapeHtml(n.id)}" data-ack-topic="${escapeHtml(n.topicKey || 'general')}">已知晓</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  bar.querySelectorAll('[data-enable-browser-notify]').forEach((b) => b.addEventListener('click', async () => {
+    try { await Notification.requestPermission(); } catch {}
+    renderNoticeBar();
+  }));
+  bar.querySelectorAll('[data-open-ws]').forEach((b) => b.addEventListener('click', () => {
+    const slug = b.dataset.openWs;
+    switchView('tasks');
+    setTimeout(() => document.querySelector(`.office-desk[data-work-slug="${CSS.escape(slug)}"]`)?.click(), 50);
+  }));
+  bar.querySelectorAll('[data-ack-notice]').forEach((b) => b.addEventListener('click', async () => {
+    const itemId = b.dataset.ackNotice;
+    const topicKey = b.dataset.ackTopic;
+    activeNotices = activeNotices.filter((x) => x.id !== itemId);
+    renderNoticeBar();
+    await api('/api/proactive/ack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topicKey, itemId, outcome: 'acked' }),
+    });
+    await refreshOps();
+  }));
+}
 
 function isActiveScopeEvent(evScopeId) {
   return !evScopeId || evScopeId === activeScopeId;
@@ -427,6 +487,8 @@ async function loadSelectedMemoryDoc() {
 
 async function refreshOps() {
   const [{ items }, { runs }] = await Promise.all([api('/api/proactive'), api('/api/evolution')]);
+  activeNotices = (items || []).filter((i) => i.status === 'delivered' && i.urgency === 'urgent');
+  renderNoticeBar();
   const proEl = $('proactive-list');
   proEl.innerHTML = items.length ? '' : '<p class="muted small">目前安静待命中（仅在真正发现风险、灵感或到期事项时提醒）。</p>';
   for (const p of items.slice(0, 10)) {
@@ -725,7 +787,27 @@ function bindSseStream(stream) {
   stream.addEventListener('task.approval_needed', refreshApprovals);
   stream.addEventListener('task.approval_resolved', refreshApprovals);
   stream.addEventListener('memory.updated', () => Promise.all([refreshMemory(), workView.refresh(), refreshScopes()]));
-  stream.addEventListener('proactive.notify', (e) => { const d = JSON.parse(e.data); appendBubble('meta', `主动建议 · ${d.title}：${d.body}`); void Promise.all([refreshOps(), workView.refresh()]); });
+  stream.addEventListener('proactive.notify', (e) => {
+    const d = JSON.parse(e.data);
+    activeNotices = [
+      { id: d.id, topicKey: d.topicKey, title: d.title, body: d.body, urgency: d.urgency || 'urgent', status: 'delivered' },
+      ...activeNotices.filter((x) => x.id !== d.id),
+    ].slice(0, 8);
+    renderNoticeBar();
+    showToast(`${d.title}：${String(d.body || '').replace(/\s+/g, ' ').slice(0, 80)}`);
+    if (activeScopeId === 'main') appendBubble('meta', `提醒 · ${d.title}：${d.body}`);
+    if ('Notification' in window && Notification.permission === 'granted') {
+      try {
+        const n = new Notification(d.title, { body: String(d.body || '').slice(0, 180) });
+        n.onclick = () => { window.focus(); n.close(); };
+      } catch {}
+    }
+    if (document.hidden) {
+      unreadNoticeCount += 1;
+      document.title = `(${unreadNoticeCount}条新消息) ${BASE_TITLE}`;
+    }
+    void Promise.all([refreshOps(), workView.refresh()]);
+  });
   stream.addEventListener('evolution.updated', refreshOps);
   stream.addEventListener('login.requested', (e) => {
     const rec = JSON.parse(e.data);

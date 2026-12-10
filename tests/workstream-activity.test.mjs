@@ -10,6 +10,7 @@ import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js'
 import { createKnowledgeRoutes } from '../dist/adapters/channels/web-routes-knowledge.js';
 import { createChatTaskRoutes } from '../dist/adapters/channels/web-routes-chat-tasks.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
+import { buildToastEncodedCommand, resolveToastPowershellBin } from '../dist/adapters/channels/toast-notifier.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { BillingService } from '../dist/domain/billing/billing-service.js';
@@ -21,6 +22,7 @@ import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
 import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
 import { WorkstreamMonitorRunner } from '../dist/runtime/workstream-monitor.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
@@ -770,6 +772,36 @@ test('Clearing workstream monitor removes metadata and lastMonitor, and time-wai
 
     activity.dispose();
     workstreams.dispose();
+    storage.close();
+  });
+});
+
+test('ToastNotifier WSL helper & ProactiveEngine direct urgent notice lifecycle work safely', async () => {
+  assert.equal(
+    resolveToastPowershellBin('linux', {}, (p) => p.endsWith('powershell.exe')),
+    '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+  );
+  assert.equal(resolveToastPowershellBin('linux', { NODE_TEST_CONTEXT: 'child' }, () => true), null);
+  assert.equal(resolveToastPowershellBin('linux', { KITH_DISABLE_TOAST: '1' }, () => true), null);
+
+  const encoded = buildToastEncodedCommand('📧 收到新邮件', "内容含 '单引号' 与 $(shell)", 'urgent');
+  const decoded = Buffer.from(encoded, 'base64').toString('utf16le');
+  assert.match(decoded, /ShowBalloonTip\(8000\)/);
+  assert.equal(decoded.includes('$(shell)'), false);
+
+  await withTempDir(async (ws) => {
+    const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const memory = new MemoryService(ws, storage.memory, bus, false);
+    memory.init();
+    const proactive = new ProactiveEngine(storage.proactive, memory, { async notify() {} }, bus);
+    const item = proactive.recordDirectNotice('ws:email-ops', '📧 收到 1 封新邮件', 'QQ 新邮件测试', 'urgent');
+    assert.equal(item.status, 'delivered');
+    assert.equal(proactive.listState().items.length, 1);
+
+    proactive.recordFeedback('ws:email-ops', 'acked', item.id);
+    assert.equal(proactive.listState().items[0].status, 'acked');
+    proactive.dispose();
     storage.close();
   });
 });

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
 import type { EmailPort } from '../contracts/email-types.js';
-import type { ArtifactStorePort, NotifierPort, ProactiveQueryPort, ProactiveRepo, SandboxPort, TaskQueryPort } from '../contracts/ports.js';
+import type { ArtifactStorePort, MessageRepo, NotifierPort, ProactiveQueryPort, ProactiveRepo, SandboxPort, TaskQueryPort } from '../contracts/ports.js';
 import type { ProactiveSignalInput, UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/runtime-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
@@ -29,6 +29,7 @@ export interface WorkstreamRuntimeDeps {
   proactiveRepo: ProactiveRepo;
   sandbox: SandboxPort;
   email?: EmailPort;
+  messageRepo?: MessageRepo;
   artifacts?: ArtifactStorePort;
   notifier: NotifierPort;
   eventBus: EventBusPort;
@@ -281,7 +282,13 @@ export class WorkstreamRuntime {
   }
 
   private emitNotice(slug: string, title: string, body: string, urgency: 'normal' | 'urgent'): void {
+    this.deps.proactive.recordDirectNotice?.(`ws:${slug}`, title, body, urgency);
     this.deps.eventBus.emit('proactive.notify', { id: `wsn_${randomUUID().slice(0, 8)}`, topicKey: `ws:${slug}`, title, body, urgency });
+    if (urgency === 'urgent') {
+      this.deps.messageRepo?.append({
+        id: randomUUID(), sessionId: `ws:${slug}`, scopeId: 'main', role: 'system', content: `[${title}]\n${body}`, createdAt: new Date().toISOString(),
+      });
+    }
     void this.deps.notifier.notify(title, body, urgency);
   }
 

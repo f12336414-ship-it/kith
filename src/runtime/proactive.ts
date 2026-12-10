@@ -76,6 +76,26 @@ export class ProactiveEngine {
     this.repo.setWakeWhen(input.topicKey, input.note, input.wakeAtIso);
   }
 
+  recordDirectNotice(
+    topicKey: string,
+    title: string,
+    body: string,
+    urgency: 'normal' | 'urgent' = 'normal'
+  ): ProactiveItem {
+    const item: ProactiveItem = {
+      id: `pro_${randomUUID().slice(0, 8)}`,
+      topicKey,
+      title,
+      body,
+      urgency,
+      createdAt: new Date().toISOString(),
+      status: 'delivered',
+    };
+    this.items.push(item);
+    if (this.items.length > 100) this.items.splice(0, this.items.length - 100);
+    return item;
+  }
+
   onChatTurnFinished(topicHint: string): void {
     if (this.reflectionTimer) clearTimeout(this.reflectionTimer);
     this.reflectionTimer = setTimeout(() => {
@@ -118,14 +138,15 @@ export class ProactiveEngine {
     return flushed;
   }
 
-  recordFeedback(topicKey: string, outcome: 'acked' | 'ignored'): void {
+  recordFeedback(topicKey: string, outcome: 'acked' | 'ignored', itemId?: string): void {
     if (outcome === 'ignored') {
       this.ignoredCounts.set(topicKey, (this.ignoredCounts.get(topicKey) ?? 0) + 1);
     } else {
       this.ignoredCounts.set(topicKey, 0);
     }
     for (const item of this.items) {
-      if (item.topicKey === topicKey && item.status === 'delivered') {
+      const match = itemId ? item.id === itemId : item.topicKey === topicKey;
+      if (match && item.status === 'delivered') {
         item.status = outcome;
       }
     }
