@@ -1,3 +1,4 @@
+import { mountBrowserViewport } from './browser-viewport.js';
 import { ICONS } from './icons.js';
 import { escapeHtml } from './markdown.js';
 
@@ -10,6 +11,15 @@ const FALLBACK_SITES = [
 
 export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChanged, getSites }) {
   let activeId = null;
+  let activeViewport = null;
+  const titleEl = dialog.querySelector('#login-dialog-title');
+
+  function cleanupViewport() {
+    if (activeViewport) {
+      activeViewport.destroy();
+      activeViewport = null;
+    }
+  }
 
   if (!('closedBy' in HTMLDialogElement.prototype)) {
     const outside = (e) => {
@@ -23,6 +33,7 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
 
   dialog.addEventListener('close', () => {
     dialog.returnValue = '';
+    cleanupViewport();
   });
 
   closeBtn.addEventListener('click', () => dialog.close('dismiss'));
@@ -33,7 +44,10 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
   }
 
   function openRequest(rec) {
+    cleanupViewport();
     activeId = rec.id;
+    if (titleEl) titleEl.textContent = `网站登录 · ${rec.site}`;
+    dialog.classList.add('modal-browser');
     const actionUrl = `/api/login-requests/${encodeURIComponent(rec.id)}/complete`;
     body.innerHTML = `
       <div class="login-site-meta">
@@ -45,10 +59,12 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
         <div id="login-browser-status" class="login-status-pill" role="status" aria-live="polite"></div>
       </div>
 
+      <div id="login-live-viewport"></div>
+
       <form id="login-modal-form" class="stack-form" method="POST" action="${actionUrl}" aria-labelledby="login-dialog-title">
         <div class="row-actions">
-          <button type="button" id="btn-relaunch-browser" class="btn">打开 / 切换登录浏览器</button>
-          <span class="field-hint">支持扫码、短信、验证码或密码，登录后 Cookie 将持久保存在本机。</span>
+          <button type="button" id="btn-relaunch-browser" class="btn">重连 / 切换页面</button>
+          <span class="field-hint">支持在上方内置窗口直接扫码、点验证码或填密码，登录态持久保存在本机。</span>
         </div>
 
         <details class="login-cred-details">
@@ -83,6 +99,9 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
 
     const statusEl = body.querySelector('#login-browser-status');
     renderBrowserStatus(statusEl, rec.browserReady, rec.browserMessage);
+    activeViewport = mountBrowserViewport(body.querySelector('#login-live-viewport'), {
+      api, initialUrl: rec.url, showToast, autoStart: true,
+    });
 
     const passInput = body.querySelector('#lf-site-pass');
     const toggleBtn = body.querySelector('#btn-toggle-site-pass');
@@ -101,11 +120,12 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
       try {
         const res = await api(`/api/login-requests/${encodeURIComponent(rec.id)}/launch-browser`, { method: 'POST' });
         if (res.request) renderBrowserStatus(statusEl, res.request.browserReady, res.request.browserMessage);
+        await activeViewport?.launch();
       } catch (err) {
-        showToast(`拉起浏览器失败：${err.message}`);
+        showToast(`连接浏览器失败：${err.message}`);
       } finally {
         btn.disabled = false;
-        btn.textContent = '打开 / 切换登录浏览器';
+        btn.textContent = '重连 / 切换页面';
       }
     });
 
@@ -147,14 +167,17 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
   }
 
   function openQuickStart() {
+    cleanupViewport();
     activeId = null;
+    if (titleEl) titleEl.textContent = '网站登录';
+    dialog.classList.remove('modal-browser');
     const configured = (getSites?.() || []).map((s) => ({ site: s.name, url: s.url, secretPrefix: s.secretPrefix }));
     const presets = configured.length ? configured : FALLBACK_SITES;
     const defPreset = presets.find((p) => p.site.toUpperCase() === 'CSDN') || presets[0];
     let selectedPrefix = defPreset.secretPrefix || '';
     body.innerHTML = `
       <form id="login-quick-form" class="stack-form" method="POST" action="/api/login-requests" aria-labelledby="login-dialog-title">
-        <p class="muted small">选择或输入需要登录的网站，Kith 会直接拉起专用持久化浏览器（扫码、短信、密码均适用）。</p>
+        <p class="muted small">选择或输入需要登录的网站，直接在 Kith 内置浏览器窗口完成登录（扫码、短信、密码均适用）。</p>
         <div class="row-actions">
           ${presets.map((p) => `<button type="button" class="chip-btn" data-preset-site="${escapeHtml(p.site)}" data-preset-url="${escapeHtml(p.url)}" data-preset-prefix="${escapeHtml(p.secretPrefix || '')}">${escapeHtml(p.site)}</button>`).join('')}
         </div>
@@ -211,13 +234,34 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
     if (!dialog.open) dialog.showModal();
   }
 
+  function openLiveBrowser(initialUrl = '') {
+    cleanupViewport();
+    activeId = null;
+    if (titleEl) titleEl.textContent = 'Kith 内置实时浏览器';
+    dialog.classList.add('modal-browser');
+    body.innerHTML = `
+      <p class="muted small">所有站点操作均在后端静默渲染并持久保留 Cookie，关闭此弹窗即停止画面传输。</p>
+      <div id="live-browser-viewport"></div>
+      <div class="login-actions">
+        <button type="button" id="btn-live-browser-close" class="btn">关闭</button>
+      </div>
+    `;
+    body.querySelector('#btn-live-browser-close').addEventListener('click', () => dialog.close('close'));
+    activeViewport = mountBrowserViewport(body.querySelector('#live-browser-viewport'), {
+      api, initialUrl, showToast, autoStart: true,
+    });
+    if (!dialog.open) dialog.showModal();
+  }
+
   return {
     openRequest,
     openQuickStart,
+    openLiveBrowser,
     getActiveId: () => activeId,
     closeIfMatch(id) {
       if (activeId === id) {
         activeId = null;
+        cleanupViewport();
         if (dialog.open) dialog.close('resolved');
       }
     },

@@ -1,0 +1,225 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { CdpLiveView } from '../dist/adapters/browser/cdp-live-view.js';
+import { buildBrowserLaunchArgs } from '../dist/adapters/browser/local-browser-launcher.js';
+import { WebChannel } from '../dist/adapters/channels/web-channel.js';
+import { createBrowserRoutes } from '../dist/adapters/channels/web-routes-browser.js';
+import { EventBus } from '../dist/kernel/event-bus.js';
+
+function encodeServerTextFrame(text) {
+  const payload = Buffer.from(text, 'utf8');
+  if (payload.length < 126) {
+    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  }
+  const hdr = Buffer.alloc(4);
+  hdr[0] = 0x81;
+  hdr[1] = 126;
+  hdr.writeUInt16BE(payload.length, 2);
+  return Buffer.concat([hdr, payload]);
+}
+
+function decodeClientFrames(buf) {
+  const msgs = [];
+  let offset = 0;
+  while (offset + 2 <= buf.length) {
+    const opcode = buf[offset] & 0x0f;
+    const masked = (buf[offset + 1] & 0x80) !== 0;
+    let len = buf[offset + 1] & 0x7f;
+    let pos = offset + 2;
+    if (len === 126) {
+      if (pos + 2 > buf.length) break;
+      len = buf.readUInt16BE(pos);
+      pos += 2;
+    } else if (len === 127) {
+      break;
+    }
+    const maskLen = masked ? 4 : 0;
+    if (pos + maskLen + len > buf.length) break;
+    let payload = buf.subarray(pos + maskLen, pos + maskLen + len);
+    if (masked) {
+      const mask = buf.subarray(pos, pos + 4);
+      const unmasked = Buffer.alloc(len);
+      for (let i = 0; i < len; i += 1) unmasked[i] = payload[i] ^ mask[i % 4];
+      payload = unmasked;
+    }
+    offset = pos + maskLen + len;
+    if (opcode === 0x01) msgs.push(payload.toString('utf8'));
+  }
+  return { msgs, rest: buf.subarray(offset) };
+}
+
+async function startMockCdpServer() {
+  const recorded = [];
+  const sockets = new Set();
+  const fakeJpegB64 = Buffer.from('fake-jpeg-frame').toString('base64');
+  let port = 0;
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === '/json/version') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Browser: 'MockChrome/130.0' }));
+      return;
+    }
+    if (u.pathname === '/json/list') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([
+        {
+          id: 'tab_1',
+          type: 'page',
+          title: 'X / Home',
+          url: 'https://x.com/home',
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/tab_1`,
+        },
+      ]));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+
+  server.on('upgrade', (req, socket) => {
+    const key = String(req.headers['sec-websocket-key'] || '');
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    sockets.add(socket);
+    let buf = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const { msgs, rest } = decodeClientFrames(buf);
+      buf = rest;
+      for (const raw of msgs) {
+        const msg = JSON.parse(raw);
+        recorded.push({ method: msg.method, params: msg.params });
+        if (msg.method === 'Page.captureScreenshot') {
+          socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: { data: fakeJpegB64 } })));
+        } else if (msg.method === 'Page.startScreencast') {
+          socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: {} })));
+          socket.write(encodeServerTextFrame(JSON.stringify({
+            method: 'Page.screencastFrame',
+            params: { sessionId: 7, data: fakeJpegB64, metadata: { deviceWidth: 1180, deviceHeight: 820 } },
+          })));
+        } else {
+          socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: {} })));
+        }
+      }
+    });
+    socket.on('close', () => sockets.delete(socket));
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  port = server.address().port;
+  return {
+    cdpUrl: `http://127.0.0.1:${port}`,
+    recorded,
+    fakeJpegB64,
+    async close() {
+      for (const s of sockets) s.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test('buildBrowserLaunchArgs appends headless flags when headless=true and keeps URL last', () => {
+  const args = buildBrowserLaunchArgs({
+    cdpPort: 9222,
+    profileDir: '/tmp/prof',
+    url: 'https://x.com/',
+    proxyUrl: 'http://127.0.0.1:17897',
+    headless: true,
+  });
+  assert.equal(args.includes('--headless=new'), true);
+  assert.equal(args.includes('--disable-blink-features=AutomationControlled'), true);
+  assert.equal(args.includes('--proxy-server=http://127.0.0.1:17897'), true);
+  assert.equal(args.at(-1), 'https://x.com/');
+});
+
+test('CdpLiveView + WebChannel routes enforce auth/allowlist and stream/stop screencast cleanly', async () => {
+  const cdp = await startMockCdpServer();
+  const webDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-bv-web-'));
+  fs.writeFileSync(path.join(webDir, 'index.html'), '<html></html>');
+
+  const launcher = {
+    cdpUrl: cdp.cdpUrl,
+    mode: 'xvfb',
+    async isRunning() { return true; },
+    async openUrl(url) { return { launched: true, alreadyRunning: true, cdpUrl: cdp.cdpUrl, message: `opened ${url}` }; },
+  };
+  const liveView = new CdpLiveView(launcher);
+  const bus = new EventBus();
+  const web = new WebChannel(webDir, [createBrowserRoutes(liveView)], bus, { port: 0, authToken: 'bv-tok' });
+  await web.start();
+
+  try {
+    const base = `http://127.0.0.1:${web.getPort()}`;
+    const unauth = await fetch(`${base}/api/browser/state`);
+    assert.equal(unauth.status, 401);
+
+    const headers = { Authorization: 'Bearer bv-tok', 'Content-Type': 'application/json' };
+    const stateRes = await fetch(`${base}/api/browser/state`, { headers });
+    assert.equal(stateRes.status, 200);
+    const { state } = await stateRes.json();
+    assert.equal(state.running, true);
+    assert.equal(state.mode, 'xvfb');
+    assert.equal(state.tabs[0].url, 'https://x.com/home');
+
+    // Subscribe via SSE, observe tabs + frame + screencastFrameAck, then disconnect and verify stopScreencast
+    const ctrl = new AbortController();
+    const sseRes = await fetch(`${base}/api/browser/stream`, { headers: { Authorization: 'Bearer bv-tok' }, signal: ctrl.signal });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && (!sseBuf.includes('event: frame') || !sseBuf.includes(cdp.fakeJpegB64))) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuf += decoder.decode(value, { stream: true });
+    }
+    assert.match(sseBuf, /event: tabs/);
+    assert.match(sseBuf, /event: frame/);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(cdp.recorded.some((r) => r.method === 'Page.screencastFrameAck'), true);
+
+    ctrl.abort();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(cdp.recorded.some((r) => r.method === 'Page.stopScreencast'), true);
+
+    // Dispatch valid actions
+    const clickRes = await fetch(`${base}/api/browser/action`, {
+      method: 'POST', headers, body: JSON.stringify({ action: 'click', x: 120, y: 240 }),
+    });
+    assert.equal(clickRes.status, 200);
+    const textRes = await fetch(`${base}/api/browser/action`, {
+      method: 'POST', headers, body: JSON.stringify({ action: 'text', text: '验证码123' }),
+    });
+    assert.equal(textRes.status, 200);
+    const navRes = await fetch(`${base}/api/browser/action`, {
+      method: 'POST', headers, body: JSON.stringify({ action: 'navigate', url: 'https://mp.csdn.net/' }),
+    });
+    assert.equal(navRes.status, 200);
+    assert.equal(cdp.recorded.some((r) => r.method === 'Input.insertText' && r.params?.text === '验证码123'), true);
+    assert.equal(cdp.recorded.some((r) => r.method === 'Page.navigate' && r.params?.url === 'https://mp.csdn.net/'), true);
+
+    // Reject disallowed protocol and unknown actions
+    const badUrlRes = await fetch(`${base}/api/browser/action`, {
+      method: 'POST', headers, body: JSON.stringify({ action: 'navigate', url: 'javascript:alert(1)' }),
+    });
+    assert.equal(badUrlRes.status, 400);
+    const badActRes = await fetch(`${base}/api/browser/action`, {
+      method: 'POST', headers, body: JSON.stringify({ action: 'eval_js', code: '1+1' }),
+    });
+    assert.equal(badActRes.status, 400);
+  } finally {
+    await web.stop();
+    await cdp.close();
+    fs.rmSync(webDir, { recursive: true, force: true });
+  }
+});

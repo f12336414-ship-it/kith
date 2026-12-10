@@ -538,3 +538,24 @@ fieldset.group legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+dialog.modal-browser { width: min(960px, 95vw); max-height: 92vh; }
+.bv-shell { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--border); border-radius: 12px; padding: 10px; background: var(--bg-canvas); }
+.bv-tabs-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.bv-tabs { display: flex; align-items: center; gap: 4px; overflow-x: auto; flex: 1; min-width: 0; }
+.bv-tab { display: inline-flex; align-items: center; gap: 6px; max-width: 190px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-surface); font-size: 12px; cursor: pointer; flex-shrink: 0; }
+.bv-tab.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--bg-surface)); font-weight: 600; }
+.bv-tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bv-tab-close, .bv-new-tab { border: 0; background: transparent; color: var(--text-muted); cursor: pointer; font-size: 14px; line-height: 1; padding: 2px 5px; border-radius: 6px; }
+.bv-tab-close:hover, .bv-new-tab:hover { background: var(--bg-canvas); color: var(--text-main); }
+.bv-mode-badge { font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-muted); white-space: nowrap; }
+.bv-mode-badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+.bv-toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.bv-url { flex: 1; min-width: 180px; font-family: ui-monospace, monospace; font-size: 12px; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-surface); color: var(--text-main); }
+.bv-stage { position: relative; width: 100%; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #0d1017; aspect-ratio: 1180 / 820; max-height: 54vh; }
+.bv-canvas { display: block; width: 100%; height: 100%; object-fit: contain; cursor: pointer; outline: none; }
+.bv-canvas:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.bv-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(13, 16, 23, 0.78); color: #e2e8f0; font-size: 13px; padding: 16px; text-align: center; }
+.bv-overlay.hidden { display: none; }
+.bv-input-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.bv-text-input { flex: 1; min-width: 180px; font-size: 12px; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-surface); color: var(--text-main); }

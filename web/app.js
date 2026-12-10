@@ -518,6 +518,7 @@ $('btn-composer-login').addEventListener('click', () => {
   if (latestLoginRequests.length > 0) loginModal.openRequest(latestLoginRequests[0]);
   else loginModal.openQuickStart();
 });
+$('btn-open-live-browser')?.addEventListener('click', () => loginModal.openLiveBrowser());
 $('btn-close-settings').addEventListener('click', () => $('settings-dialog').close());
 $('btn-close-preview').addEventListener('click', () => $('preview-dialog').close());
 $('btn-scope-new')?.addEventListener('click', async () => {

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CdpLiveView } from './adapters/browser/cdp-live-view.js';
 import { LocalBrowserLauncher } from './adapters/browser/local-browser-launcher.js';
 import { createInternalToolSpecs, listTaskToolNames, toCapabilityDescriptors } from './adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
@@ -13,6 +14,7 @@ import { QqQrBindManager } from './adapters/channels/qqbot-qr.js';
 import { ToastNotifier } from './adapters/channels/toast-notifier.js';
 import { WebChannel } from './adapters/channels/web-channel.js';
 import { createAuthSettingsRoutes } from './adapters/channels/web-routes-auth-settings.js';
+import { createBrowserRoutes } from './adapters/channels/web-routes-browser.js';
 import { createChatTaskRoutes } from './adapters/channels/web-routes-chat-tasks.js';
 import { createEmailRoutes } from './adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from './adapters/channels/web-routes-knowledge.js';
@@ -254,6 +256,7 @@ async function bootstrap(): Promise<void> {
       onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },
     }),
     createEmailRoutes({ settings, secrets, email: emailService }),
+    createBrowserRoutes(new CdpLiveView(browserLauncher)),
     bindImChannelRoutes({ qqBot: qqBotChannel, qqQrBind, weixin: weixinChannel }),
   ];
 
@@ -279,7 +282,7 @@ async function bootstrap(): Promise<void> {
     for (const timer of [maintenanceTimer, proactiveTimer]) clearInterval(timer);
     for (const unsub of [unsubChatDone, unsubTaskDone]) unsub();
     signalWatcher.stop();
-    for (const svc of [loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind]) svc.dispose();
+    for (const svc of [loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserLauncher]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), engineRegistry.disposeAll()]);
     storage.close();
     process.exit(0);
