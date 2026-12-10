@@ -808,4 +808,89 @@ test('ToastNotifier WSL helper & ProactiveEngine direct urgent notice lifecycle 
   });
 });
 
+test('formatScopedLessonsSection, outcome prompt, and TaskLaneManager inject active ws:<slug> lessons into worker prompts', async () => {
+  const { formatScopedLessonsSection } = await import('../dist/runtime/workstream-protocol.js');
+  const sampleLessons = [
+    { id: 'l1', scope: 'ws:x-csdn-ops', summary: 'Use visual hooks', detail: 'Include a diagram or screenshot on tweet 1.', updatedAt: '2026-12-10T10:00:00Z' },
+    { id: 'l2', scope: 'ws:x-csdn-ops:ab', summary: 'Post at 09:00 UTC', detail: 'Higher impressions for dev audience.', updatedAt: '2026-12-10T11:00:00Z' },
+    { id: 'l3', scope: 'ws:x-csdn-ops', summary: 'Old superseded rule', detail: 'Ignore this.', updatedAt: '2026-12-10T12:00:00Z', supersededBy: 'l1' },
+    { id: 'l4', scope: 'ws:email-ops', summary: 'Other workstream', detail: 'Do not leak across scopes.', updatedAt: '2026-12-10T12:00:00Z' },
+  ];
+  const formatted = formatScopedLessonsSection('x-csdn-ops', sampleLessons, 6);
+  assert.ok(formatted);
+  assert.match(formatted, /Accumulated Workstream Lessons/);
+  assert.match(formatted, /Post at 09:00 UTC/);
+  assert.match(formatted, /Use visual hooks/);
+  assert.equal(formatted.includes('Old superseded rule'), false);
+  assert.equal(formatted.includes('Other workstream'), false);
+
+  const workerPrompt = buildWorkstreamWorkerPrompt('x-csdn-ops', { autonomy: 'full' });
+  assert.match(workerPrompt, /Outcome & Learning Loop/);
+  assert.match(workerPrompt, /scope: "ws:x-csdn-ops"/);
+
+  await withTempDir(async (ws) => {
+    const bus = new EventBus();
+    const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const mem = new MemoryService(ws, storage.memory, bus, false);
+    mem.init();
+    mem.upsertLesson({ scope: 'ws:x-ops', summary: 'Ep01 low views', detail: 'Add diagram and 2 peer replies before posting.' });
+    mem.upsertLesson({ scope: 'ws:other', summary: 'Unrelated lesson', detail: 'Should not appear.' });
+    const tasks = new TaskStoreService(storage.tasks, bus);
+    const locks = new ResourceLockManager(storage.locks);
+    const gate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, { async notify() {} }, bus, ws);
+    const capturedPrompts = [];
+    const manager = new TaskLaneManager({
+      workspaceDir: ws,
+      taskRepo: storage.tasks,
+      approvalRepo: storage.approvals,
+      locks,
+      engine: {
+        name: 'stub',
+        async createSession() {
+          return {
+            sessionId: 's_lessons',
+            async setEffort() { return 'low'; },
+            async prompt(text) {
+              capturedPrompts.push(text);
+              return { text: 'done', stopReason: 'end_turn', toolCalls: 0, durationMs: 5 };
+            },
+            async cancel() {},
+            async close() {},
+          };
+        },
+        async dispose() {},
+      },
+      sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
+      capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core', type: 'http', url: 'http://127.0.0.1:1/mcp' }) },
+      externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
+      skills: { listSkills: () => [], readSkill: () => null },
+      memory: mem,
+      billing: new BillingService(storage.usage),
+      maintenance: storage.maintenance,
+      notifier: { async notify() {} },
+      eventBus: bus,
+      approvalGate: gate,
+      hooks: { enrichPrompt: (_t, p) => [buildWorkstreamWorkerPrompt(String(p.project || ''), p)] },
+    });
+
+    const doneP = new Promise((resolve) => {
+      const off = bus.on('task.completed', (ev) => { off(); resolve(ev); });
+    });
+    tasks.dispatchTask({
+      kind: 'workstream-step',
+      title: 'Advance X growth',
+      project: 'x-ops',
+      payload: { project: 'x-ops', autonomy: 'full', objective: 'Review performance and iterate' },
+    });
+    await doneP;
+    assert.equal(capturedPrompts.length, 1);
+    assert.match(capturedPrompts[0], /Ep01 low views/);
+    assert.match(capturedPrompts[0], /Outcome & Learning Loop/);
+    assert.equal(capturedPrompts[0].includes('Unrelated lesson'), false);
+
+    await manager.dispose();
+    storage.close();
+  });
+});
+
 function storeMocks(storage) { return storage.locks; }

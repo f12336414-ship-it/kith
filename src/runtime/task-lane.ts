@@ -95,6 +95,7 @@ export class TaskLaneManager {
       capabilityServer: deps.capabilityServer,
       externalMcps: deps.externalMcps,
       skills: deps.skills,
+      memory: deps.memory,
       billing: deps.billing,
       maintenance: deps.maintenance,
       eventBus: deps.eventBus,

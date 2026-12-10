@@ -1,3 +1,5 @@
+import type { LessonRecord } from '../contracts/types.js';
+
 export type WorkstreamNextAction =
   | { action: 'continue'; nextGoal: string }
   | { action: 'wait'; waitFor: string; reason: string; wakeAtIso?: string }
@@ -66,6 +68,21 @@ export function inferWorkstreamMcpTags(ws: { platforms?: string[]; monitor?: str
   return [];
 }
 
+export function formatScopedLessonsSection(
+  slug: string,
+  lessons: readonly LessonRecord[],
+  maxItems = 6
+): string | null {
+  const wsScope = `ws:${slug}`;
+  const matched = lessons
+    .filter((l) => !l.supersededBy && (l.scope === wsScope || l.scope === slug || l.scope.startsWith(`${wsScope}:`)))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, maxItems);
+  if (matched.length === 0) return null;
+  const lines = matched.map((l) => `- [${l.scope}] ${l.summary}: ${l.detail.replace(/\s+/g, ' ').trim().slice(0, 220)}`);
+  return `## Accumulated Workstream Lessons (Apply & Evolve)\n${lines.join('\n')}`;
+}
+
 export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string, unknown>): string {
   const autonomy = payload.autonomy === 'draft' || payload.autonomy === 'manual' ? payload.autonomy : 'full';
   const sandboxDir = typeof payload.sandboxDir === 'string' && payload.sandboxDir.trim() ? payload.sandboxDir.trim() : `sandbox/workstreams/${slug}`;
@@ -76,6 +93,7 @@ export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string
     `This run advances long-term workstream "${slug}".`,
     authRule,
     `Method Selection (Efficiency First): Do NOT write custom monitor/polling scripts under \`workspace/tools/\` by default. Always pick the fastest, simplest reliable native path: (1) Native capabilities & MCPs first (monitor: "builtin:email" for bound 163/QQ/IMAP emails, \`kith_email_*\`, \`browser-use\`/\`playwright\` + \`kith_request_login\`, \`kith_schedule_wakeup\`, \`kith_memory_*\`); (2) Direct execution inside your full-permission isolated sandbox \`${sandboxDir}\` (\`kith_sandbox_exec\` with workDir="${sandboxDir}").`,
+    `Outcome & Learning Loop: Completing an action (e.g. publishing) is NOT success by itself—track real results (views, likes, replies, conversions, errors). Before repeating a pattern, review prior outcomes and apply any accumulated lessons below. When results underperform, diagnose why, benchmark 2-5 high-performing peers/references for hook, visuals, format, and timing, test one concrete A/B change, and record verified takeaways via kith_memory_save(target: "lesson", scope: "ws:${slug}", summary: "...", content: "...").`,
     `Always call kith_memory_save(target: "project", projectName: "${slug}") preserving YAML frontmatter to record verified progress, artifact paths, and next steps.`,
     'End your reply with one fenced `kith-next` JSON block choosing the next state: `{"action":"continue","nextGoal":"..."}` | `{"action":"wait","waitFor":"monitor|time|login:<site>|capability","reason":"...","wakeAtIso":"optional UTC ISO"}` | `{"action":"ask_user","reason":"..."}` | `{"action":"done","summary":"..."}`. Ongoing operations should return `wait` (or `continue` for next milestone), NOT `done`.',
   ].join('\n');

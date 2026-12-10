@@ -7,6 +7,7 @@ import type {
   ExternalMcpPort,
   MaintenancePort,
   ObservabilityPort,
+  ProjectMemoryPort,
   SandboxPort,
   SkillLoaderPort,
   TaskRepo,
@@ -17,6 +18,7 @@ import { classifyTaskEffort } from '../kernel/effort-router.js';
 import { resolveSafeSandboxWorkDir, resolveSafeWorkerCwd } from './permission-policy.js';
 import type { TaskApprovalGate } from './task-approval-gate.js';
 import { detectUpstreamBlockReply, emitTaskTrace } from './task-trace.js';
+import { formatScopedLessonsSection } from './workstream-protocol.js';
 
 export { detectUpstreamBlockReply };
 
@@ -40,6 +42,7 @@ export interface TaskExecutorDeps {
   capabilityServer: CapabilityServerPort;
   externalMcps: ExternalMcpPort;
   skills: SkillLoaderPort;
+  memory?: ProjectMemoryPort;
   billing: BillingRecorderPort;
   maintenance: MaintenancePort;
   eventBus: EventBusPort;
@@ -184,6 +187,9 @@ export async function executeWorkerTask(
       'NEVER read or query kith.db, secrets.env, auth-profiles, or config/ via shell/sqlite3/python; always use kith_* MCP tools (kith_memory_search, kith_inspect_task, kith_email_*, kith_context_*). Do NOT run manual docker run to test monitor scripts; Kith runs monitors automatically and logs results to workstream activity.',
       ...(deps.hooks?.enrichPrompt?.(task, payload) ?? []),
     ];
+    const wsSlug = typeof payload.project === 'string' ? payload.project.trim() : '';
+    const lessonsBlock = wsSlug && deps.memory ? formatScopedLessonsSection(wsSlug, deps.memory.listLessons()) : null;
+    if (lessonsBlock) promptParts.push(lessonsBlock);
     if (loadedSkills.length > 0) {
       promptParts.push(`Loaded Skills:\n${loadedSkills.map((s) => `### ${s.name}\n${s.content}`).join('\n\n')}`);
     }
