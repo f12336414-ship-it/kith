@@ -20,6 +20,7 @@ export interface ActiveTaskContext {
   resourceKeys: string[];
   traceEvents: Array<Record<string, unknown>>;
   allowedWriteRoots: string[];
+  workstreamSandboxDir?: string;
   onLocksReleased: () => void;
 }
 
@@ -128,7 +129,8 @@ export class TaskApprovalGate {
       },
       active.traceEvents,
       active.onLocksReleased,
-      active.allowedWriteRoots
+      active.allowedWriteRoots,
+      active.workstreamSandboxDir
     );
     if (decision.outcome === 'selected' && decision.optionId === 'allow') {
       this.consumeSandboxTicket(taskId, req);
@@ -158,10 +160,11 @@ export class TaskApprovalGate {
     req: PermissionRequest,
     traceEvents: Array<Record<string, unknown>>,
     onLocksReleased: () => void,
-    allowedWriteRoots?: readonly string[]
+    allowedWriteRoots?: readonly string[],
+    workstreamSandboxDir?: string
   ): Promise<PermissionDecision> {
     const roots = allowedWriteRoots ?? (this.workspaceDir ? [this.workspaceDir] : undefined);
-    const dangerReason = classifyDangerousPermission(req, DEFAULT_TASK_AUTO_APPROVE_TOOLS, roots, this.workspaceDir);
+    const dangerReason = classifyDangerousPermission(req, DEFAULT_TASK_AUTO_APPROVE_TOOLS, roots, this.workspaceDir, workstreamSandboxDir);
     if (!dangerReason) {
       traceEvents.push({ step: 'permission_auto_approved', toolName: req.toolName, kind: req.kind });
       const allow = req.options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ?? req.options[0];

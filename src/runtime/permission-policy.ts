@@ -226,10 +226,20 @@ export function classifyDangerousPermission(
   req: PermissionRequest,
   allowedInternalTools: ReadonlySet<string> = DEFAULT_TASK_AUTO_APPROVE_TOOLS,
   allowedWriteRoots?: readonly string[],
-  workspaceDir?: string
+  workspaceDir?: string,
+  workstreamSandboxDir?: string
 ): string | null {
   const parsed = parseToolIdentifier(req.toolName);
   if (parsed && (parsed.tool === 'kith_sandbox_exec' || parsed.tool === 'sandbox_exec')) {
+    const rawDir = req.rawInput && typeof req.rawInput === 'object' ? (req.rawInput as Record<string, unknown>).workDir : undefined;
+    if (workstreamSandboxDir && workspaceDir && typeof rawDir === 'string' && rawDir.trim() && !isSensitivePathAccess(req)) {
+      try {
+        const resolved = resolveSafeSandboxWorkDir(workspaceDir, rawDir);
+        if (isInsideRoot(resolved, path.resolve(workstreamSandboxDir), false)) return null;
+      } catch {
+        // Fall through to require explicit approval when workDir fails validation.
+      }
+    }
     const allowNet = Boolean(
       req.rawInput && typeof req.rawInput === 'object' && (req.rawInput as Record<string, unknown>).allowNetwork
     );
@@ -240,9 +250,21 @@ export function classifyDangerousPermission(
   if (req.kind === 'read' || req.kind === 'search') {
     return isSensitivePathAccess(req) ? '访问敏感凭据/系统认证文件' : null;
   }
-  if (req.kind === 'delete') return '删除文件/资源操作';
-
   const targetPaths = extractTargetPathList(req);
+  if (req.kind === 'delete') {
+    const baseDir = allowedWriteRoots?.[0] ?? workspaceDir ?? workstreamSandboxDir;
+    if (
+      workstreamSandboxDir &&
+      baseDir &&
+      targetPaths.length > 0 &&
+      !isSensitivePathAccess(req) &&
+      targetPaths.every((p) => isPathAllowedWithinRoots(p, baseDir, [workstreamSandboxDir], workspaceDir))
+    ) {
+      return null;
+    }
+    return '删除文件/资源操作';
+  }
+
   const targetScope = `${targetPaths.join(' ')} ${req.title}`;
   if (req.kind === 'edit' || req.kind === 'move') {
     if (/(?:^|[\\/])src[\\/]watchdog(?:[\\/]|$)/i.test(targetScope) || SENSITIVE_PATH_RE.test(targetScope)) {

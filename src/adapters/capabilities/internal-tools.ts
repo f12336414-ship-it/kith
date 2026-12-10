@@ -153,7 +153,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
       defineTool(
         'kith_sandbox_exec',
         'task',
-        'Execute an isolated command inside the L2 WSL2 Docker sandbox.',
+        'Execute an isolated command inside the L2 WSL2 Docker sandbox (auto-approved when workDir stays inside your dedicated sandbox/workstreams/<slug> directory).',
         {
           workDir: { type: 'string', min: 1, description: 'Workspace subdirectory mounted to /work' },
           command: { type: 'string', min: 1, description: 'Shell command to run inside container' },
@@ -187,7 +187,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
       defineTool(
         'kith_register_l2_tool',
         'task',
-        'Create and sandbox-verify an L2 deterministic tool script in workspace/tools/.',
+        'Register a sandbox-verified script under workspace/tools/ ONLY as a last resort for repeatable deterministic automation that built-in tools or external MCPs cannot handle directly.',
         {
           toolName: { type: 'string', min: 1, description: 'Tool directory slug' },
           scriptFilename: { type: 'string', min: 1, description: 'Script filename, e.g. run.py' },

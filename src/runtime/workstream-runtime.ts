@@ -142,6 +142,7 @@ export class WorkstreamRuntime {
       payload: {
         project: ws.slug,
         autonomy: ws.autonomy,
+        sandboxDir: `sandbox/workstreams/${ws.slug}`,
         burstTurn: opts.burstTurn ?? 0,
         retryCount: opts.retryCount ?? 0,
         artifactDir: ws.artifactDir,

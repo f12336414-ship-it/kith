@@ -54,6 +54,7 @@ interface RunningTaskEntry {
   resourceKeys: string[];
   traceEvents: Array<Record<string, unknown>>;
   allowedWriteRoots: string[];
+  workstreamSandboxDir?: string;
   session?: AgentSessionHandle;
 }
 
@@ -80,6 +81,7 @@ export class TaskLaneManager {
         resourceKeys: entry.resourceKeys,
         traceEvents: entry.traceEvents,
         allowedWriteRoots: entry.allowedWriteRoots,
+        workstreamSandboxDir: entry.workstreamSandboxDir,
         onLocksReleased: () => this.kick(),
       };
     });
@@ -105,6 +107,10 @@ export class TaskLaneManager {
       onWriteRootsReady: (taskId, roots) => {
         const entry = this.running.get(taskId);
         if (entry) entry.allowedWriteRoots = roots;
+      },
+      onSandboxDirReady: (taskId, sandboxDir) => {
+        const entry = this.running.get(taskId);
+        if (entry) entry.workstreamSandboxDir = sandboxDir;
       },
       onLocksReleased: () => this.kick(),
     };

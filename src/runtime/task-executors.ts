@@ -45,6 +45,7 @@ export interface TaskExecutorDeps {
   hooks?: TaskExecutionHooks;
   onSessionReady: (taskId: string, session: AgentSessionHandle) => void;
   onWriteRootsReady?: (taskId: string, roots: string[]) => void;
+  onSandboxDirReady?: (taskId: string, sandboxDir: string) => void;
   onLocksReleased: () => void;
 }
 
@@ -116,6 +117,12 @@ export async function executeWorkerTask(
   const cwd = resolveSafeWorkerCwd(deps.workspaceDir, requestedCwd, deps.extraAllowedCwdRoots);
   const allowedWriteRoots = cwd === deps.workspaceDir ? [deps.workspaceDir] : [deps.workspaceDir, cwd];
   deps.onWriteRootsReady?.(task.id, allowedWriteRoots);
+  const rawSandboxDir = typeof payload.sandboxDir === 'string' && payload.sandboxDir.trim() ? payload.sandboxDir.trim() : undefined;
+  const workstreamSandboxDir =
+    task.kind === 'workstream-step' && payload.autonomy !== 'manual' && rawSandboxDir
+      ? resolveSafeSandboxWorkDir(deps.workspaceDir, rawSandboxDir)
+      : undefined;
+  if (workstreamSandboxDir) deps.onSandboxDirReady?.(task.id, workstreamSandboxDir);
 
   const skillIds = Array.isArray(payload.skillIds) ? payload.skillIds.filter((s): s is string => typeof s === 'string') : [];
   const mcpTags = Array.isArray(payload.mcpTags) ? payload.mcpTags.filter((s): s is string => typeof s === 'string') : undefined;
@@ -133,7 +140,7 @@ export async function executeWorkerTask(
       cwd,
       mcpServers,
       onPermission: (req) =>
-        deps.gate.requestPermission(task, resourceKeys, req, traceEvents, deps.onLocksReleased, allowedWriteRoots),
+        deps.gate.requestPermission(task, resourceKeys, req, traceEvents, deps.onLocksReleased, allowedWriteRoots, workstreamSandboxDir),
     });
   } catch (err) {
     deps.capabilityServer.releaseTaskToken?.(task.id);
@@ -151,7 +158,11 @@ export async function executeWorkerTask(
       `Execute Task [${task.id}] (${task.kind}): ${task.title}`,
       `Payload: ${JSON.stringify(payload)}`,
       `You have Task Lane access to kith-core tools (${toolList}) and enabled external MCPs.`,
-      'When a website requires login, QR scan, SMS verification, or CAPTCHA, call `kith_request_login` with `waitForCompletion: true` so Kith opens the login modal and dedicated browser directly—never tell the user to run Chrome CLI commands manually, and never fabricate results or bypass login/CAPTCHA.',
+      'When a website requires login, QR scan, SMS code, or CAPTCHA, call `kith_request_login` with `waitForCompletion: true` so Kith opens the login modal and dedicated browser directly—never tell the user to run Chrome CLI commands manually, and never fabricate results or bypass login/CAPTCHA.',
+      'Efficiency First: Evaluate the fastest, simplest, most reliable way to solve the problem BEFORE acting. Prefer existing `kith_*` capabilities and enabled external MCPs (`browser-use`/`playwright`, `kith_email_*`, `kith_memory_*`, `kith_schedule_wakeup`); do NOT default to writing custom scripts unless existing tools/MCPs cannot handle a genuinely repeatable workflow.',
+      ...(workstreamSandboxDir && rawSandboxDir
+        ? [`Dedicated Worker Sandbox: You have full auto-approved permissions inside your isolated sandbox dir \`${rawSandboxDir}\` (\`kith_sandbox_exec\` with workDir="${rawSandboxDir}", and file edit/move/delete inside it without prompting the user). Still keep kith.db, secrets.env, and config/ untouched.`]
+        : []),
       'NEVER read or query kith.db, secrets.env, auth-profiles, or config/ via shell/sqlite3/python; always use kith_* MCP tools (kith_memory_search, kith_inspect_task, kith_email_*, kith_context_*). Do NOT run manual docker run to test monitor scripts; Kith runs monitors automatically and logs results to workstream activity.',
       ...(deps.hooks?.enrichPrompt?.(task, payload) ?? []),
     ];

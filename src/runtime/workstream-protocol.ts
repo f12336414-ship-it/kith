@@ -60,13 +60,14 @@ export function stripWorkstreamNextBlock(text: string): string {
 
 export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string, unknown>): string {
   const autonomy = payload.autonomy === 'draft' || payload.autonomy === 'manual' ? payload.autonomy : 'full';
+  const sandboxDir = typeof payload.sandboxDir === 'string' && payload.sandboxDir.trim() ? payload.sandboxDir.trim() : `sandbox/workstreams/${slug}`;
   const authRule = autonomy === 'full'
-    ? 'Autonomy=FULL: User explicitly authorized full autonomous operation (you may publish posts, reply to comments, save drafts, update memory, and write 0-token monitor scripts under workspace/tools/ without asking for editorial sign-off). Before any external publish/post, verify existing artifacts & live site state to avoid duplicate posts; call `kith_request_login` (waitForCompletion: true) if login/CAPTCHA is required.'
+    ? 'Autonomy=FULL: User explicitly authorized full autonomous operation (publish posts, reply to comments, save drafts, update memory, and execute inside your dedicated sandbox without asking for routine approval). Before any external publish/post, verify existing artifacts & live site state to avoid duplicate posts; call `kith_request_login` (waitForCompletion: true) if login/CAPTCHA is required.'
     : 'Autonomy=DRAFT: Research, draft, save drafts, and prepare replies autonomously; pause with `ask_user` before public publishing.';
   return [
     `This run advances long-term workstream "${slug}".`,
     authRule,
-    'For monitoring bound 163/QQ/IMAP emails, set monitor: "builtin:email" via kith_workstream_manage instead of writing custom IMAP scripts under workspace/tools/.',
+    `Method Selection (Efficiency First): Evaluate and choose the most direct, reliable approach: (1) Native capabilities & MCPs first (use monitor: "builtin:email" for bound 163/QQ/IMAP emails, \`kith_email_*\`, \`browser-use\`/\`playwright\` + \`kith_request_login\`, \`kith_schedule_wakeup\`, \`kith_memory_*\`); (2) Direct commands in your full-permission isolated sandbox \`${sandboxDir}\` (\`kith_sandbox_exec\` with workDir="${sandboxDir}"); (3) Custom scripts under \`workspace/tools/\` ONLY as a last resort when no built-in tool/MCP covers a recurring deterministic check.`,
     `Always call kith_memory_save(target: "project", projectName: "${slug}") preserving YAML frontmatter to record verified progress, artifact paths, and next steps.`,
     'End your reply with one fenced `kith-next` JSON block choosing the next state: `{"action":"continue","nextGoal":"..."}` | `{"action":"wait","waitFor":"monitor|time|login:<site>|capability","reason":"...","wakeAtIso":"optional UTC ISO"}` | `{"action":"ask_user","reason":"..."}` | `{"action":"done","summary":"..."}`. Ongoing operations should return `wait` (or `continue` for next milestone), NOT `done`.',
   ].join('\n');

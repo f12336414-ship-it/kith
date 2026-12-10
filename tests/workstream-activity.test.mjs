@@ -3,20 +3,28 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
+import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js';
 import { createKnowledgeRoutes } from '../dist/adapters/channels/web-routes-knowledge.js';
 import { createChatTaskRoutes } from '../dist/adapters/channels/web-routes-chat-tasks.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
+import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import { DEFAULT_TASK_AUTO_APPROVE_TOOLS, classifyDangerousPermission } from '../dist/runtime/permission-policy.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
+import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
 import { WorkstreamMonitorRunner } from '../dist/runtime/workstream-monitor.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { buildWorkstreamWorkerPrompt } from '../dist/runtime/workstream-protocol.js';
 import { detectUpstreamBlockReply } from '../dist/runtime/task-executors.js';
 
 function withTempDir(fn) {
@@ -443,6 +451,248 @@ test('detectUpstreamBlockReply flags zero-tool auth/verification blocks without 
   assert.ok(detectUpstreamBlockReply('Verification Required\nPlease complete verification', 0));
   assert.equal(detectUpstreamBlockReply('⚠ Verification Required', 2), null);
   assert.equal(detectUpstreamBlockReply('已完成本轮文章发布，详情见产出物列表，未遇到任何阻塞。', 0), null);
+});
+
+test('classifyDangerousPermission grants full auto-approval strictly inside workstreamSandboxDir', async () => {
+  await withTempDir(async (ws) => {
+    const sbxRoot = path.join(ws, 'sandbox', 'workstreams', 'alpha');
+    const roots = [ws];
+
+    assert.equal(
+      classifyDangerousPermission(
+        {
+          sessionId: 's',
+          toolName: 'kith_sandbox_exec',
+          title: 'sandbox',
+          kind: 'execute',
+          rawInput: { workDir: 'sandbox/workstreams/alpha', command: 'python3 run.py', allowNetwork: true },
+          options: [],
+        },
+        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
+        roots,
+        ws,
+        sbxRoot
+      ),
+      null
+    );
+
+    assert.equal(
+      classifyDangerousPermission(
+        {
+          sessionId: 's',
+          toolName: 'delete_file',
+          title: 'delete tmp',
+          kind: 'delete',
+          rawInput: { path: path.join(sbxRoot, 'tmp', 'cache.json') },
+          options: [],
+        },
+        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
+        roots,
+        ws,
+        sbxRoot
+      ),
+      null
+    );
+
+    // Cross-workstream sandbox, outside delete, sensitive path, and generic task without workstreamSandboxDir STILL flag
+    assert.ok(
+      classifyDangerousPermission(
+        {
+          sessionId: 's',
+          toolName: 'kith_sandbox_exec',
+          title: 'other sandbox',
+          kind: 'execute',
+          rawInput: { workDir: 'sandbox/workstreams/beta', command: 'ls', allowNetwork: false },
+          options: [],
+        },
+        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
+        roots,
+        ws,
+        sbxRoot
+      )
+    );
+    assert.ok(
+      classifyDangerousPermission(
+        {
+          sessionId: 's',
+          toolName: 'kith_sandbox_exec',
+          title: 'secret sandbox',
+          kind: 'execute',
+          rawInput: { workDir: 'sandbox/workstreams/alpha', command: 'cat ../../config/secrets.env', allowNetwork: false },
+          options: [],
+        },
+        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
+        roots,
+        ws,
+        sbxRoot
+      )
+    );
+    assert.ok(
+      classifyDangerousPermission(
+        {
+          sessionId: 's',
+          toolName: 'delete_file',
+          title: 'delete outside',
+          kind: 'delete',
+          rawInput: { path: path.join(ws, 'artifacts', 'keep.md') },
+          options: [],
+        },
+        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
+        roots,
+        ws,
+        sbxRoot
+      )
+    );
+    assert.ok(
+      classifyDangerousPermission(
+        {
+          sessionId: 's',
+          toolName: 'kith_sandbox_exec',
+          title: 'generic task sandbox',
+          kind: 'execute',
+          rawInput: { workDir: 'sandbox/workstreams/alpha', command: 'echo 1', allowNetwork: false },
+          options: [],
+        },
+        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
+        roots,
+        ws
+      )
+    );
+  });
+});
+
+test('TaskLaneManager auto-approves kith_sandbox_exec inside workstream sandboxDir and gates cross-workstream access', async () => {
+  await withTempDir(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store.memory, bus, false);
+    mem.init();
+    const billing = new BillingService(store.usage);
+    const locks = new ResourceLockManager(store.locks);
+    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+    const gate = new TaskApprovalGate(store.tasks, store.approvals, locks, { async notify() {} }, bus, ws);
+    const sbxCalls = [];
+    const stubSandbox = {
+      name: 'stub-sbx',
+      async exec(req) {
+        sbxCalls.push(req);
+        return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false };
+      },
+    };
+    const specs = createInternalToolSpecs(
+      createInternalToolHandlers({
+        workspaceDir: ws,
+        memory: mem,
+        tasks,
+        sandbox: stubSandbox,
+        skillLoader: { listSkills: () => [], readSkill: () => null },
+        evolution: { applyL1Skill: () => { throw new Error('unused'); }, validateAndRegisterL2Tool: async () => { throw new Error('unused'); } },
+        proactive: { listState: () => ({ items: [], topics: [] }), scheduleWakeup: () => undefined },
+        loginPrompts: { request: async () => { throw new Error('unused'); } },
+        authorizeSandboxExec: (taskId, req) => gate.authorizeSandboxToolCall(taskId, req),
+      })
+    );
+    const mcp = new KithMcpServer(specs);
+    await mcp.start();
+
+    let nextTargetDir = 'sandbox/workstreams/alpha';
+    const engine = {
+      name: 'acp:worker',
+      async createSession(opts) {
+        const mcpCfg = opts.mcpServers[0];
+        return {
+          sessionId: 'sess_ws_sbx',
+          async prompt() {
+            const client = new Client({ name: 'ws-worker', version: '1.0.0' });
+            await client.connect(new StreamableHTTPClientTransport(new URL(mcpCfg.url), {
+              requestInit: { headers: { Authorization: mcpCfg.headers[0].value } },
+            }));
+            const out = await client.callTool({
+              name: 'kith_sandbox_exec',
+              arguments: { workDir: nextTargetDir, command: 'echo hi', allowNetwork: true },
+            });
+            await client.close();
+            return { text: JSON.stringify(out), stopReason: 'end_turn', toolCalls: 1, durationMs: 10 };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+      async dispose() {},
+    };
+
+    const manager = new TaskLaneManager({
+      workspaceDir: ws,
+      taskRepo: store.tasks,
+      approvalRepo: store.approvals,
+      locks,
+      engine,
+      sandbox: stubSandbox,
+      capabilityServer: mcp,
+      externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
+      skills: { listSkills: () => [], readSkill: () => null },
+      memory: mem,
+      billing,
+      maintenance: store.maintenance,
+      notifier: { async notify() {} },
+      eventBus: bus,
+      approvalGate: gate,
+    });
+
+    const approvals = [];
+    bus.on('task.approval_needed', (ev) => approvals.push(ev));
+
+    try {
+      // 1. Inside own workstream sandboxDir -> 0 approvals needed
+      const done1P = new Promise((resolve) => {
+        const off = bus.on('task.completed', (ev) => { off(); resolve(ev); });
+      });
+      tasks.dispatchTask({
+        kind: 'workstream-step',
+        title: 'Own sandbox step',
+        project: 'alpha',
+        payload: { project: 'alpha', autonomy: 'full', sandboxDir: 'sandbox/workstreams/alpha' },
+      });
+      const r1 = await done1P;
+      assert.equal(r1.receipt.status, 'done');
+      assert.equal(approvals.length, 0);
+      assert.equal(sbxCalls.length, 1);
+
+      // 2. Accessing sibling beta sandboxDir -> MUST pause for approval
+      nextTargetDir = 'sandbox/workstreams/beta';
+      const appr2P = new Promise((resolve) => {
+        const off = bus.on('task.approval_needed', (ev) => { off(); resolve(ev); });
+      });
+      const done2P = new Promise((resolve) => {
+        const off = bus.on('task.completed', (ev) => { off(); resolve(ev); });
+      });
+      tasks.dispatchTask({
+        kind: 'workstream-step',
+        title: 'Cross sandbox step',
+        project: 'alpha',
+        forceRerun: true,
+        payload: { project: 'alpha', autonomy: 'full', sandboxDir: 'sandbox/workstreams/alpha' },
+      });
+      const apprEv = await appr2P;
+      assert.match(apprEv.title, /sandbox\/workstreams\/beta/);
+      await manager.resolveApproval(apprEv.approvalId, 'denied');
+      const r2 = await done2P;
+      assert.equal(r2.receipt.status, 'done');
+      assert.equal(sbxCalls.length, 1);
+    } finally {
+      await manager.dispose();
+      await mcp.stop();
+      store.close();
+    }
+  });
+});
+
+test('buildWorkstreamWorkerPrompt promotes efficiency-first execution and sandbox paths instead of default scripting', () => {
+  const prompt = buildWorkstreamWorkerPrompt('csdn-ops', { autonomy: 'full', sandboxDir: 'sandbox/workstreams/csdn-ops' });
+  assert.match(prompt, /Efficiency First/);
+  assert.match(prompt, /sandbox\/workstreams\/csdn-ops/);
+  assert.match(prompt, /builtin:email/);
+  assert.equal(/write 0-token monitor scripts/i.test(prompt), false);
 });
 
 function storeMocks(storage) { return storage.locks; }
