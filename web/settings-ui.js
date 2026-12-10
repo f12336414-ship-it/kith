@@ -87,9 +87,28 @@ function wirePasswordToggle(input, btn) {
   });
 }
 
+function makeBusyRunner(showToast) {
+  return async (btn, busyText, fn, onError) => {
+    if (!btn) return fn();
+    const origText = btn.textContent;
+    btn.disabled = true;
+    if (busyText) btn.textContent = busyText;
+    try {
+      return await fn();
+    } catch (err) {
+      if (onError) onError(err);
+      else showToast(`操作失败：${err.message || err}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  };
+}
+
 export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin) {
   const root = document.getElementById('settings-root');
   if (!root) return { render: async () => {} };
+  const withBusyButton = makeBusyRunner(showToast);
 
   const SECTIONS = [
     { id: 'engines', label: '授权与模型', icon: 'cpu', title: '授权与模型', desc: '配置主对话与后台任务的驱动方式、本地 CLI 授权或 API 网关' },
@@ -528,35 +547,33 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       }));
 
       oauthBox.querySelectorAll('[data-del-prof]').forEach((b) => b.addEventListener('click', async () => {
-        const res = await api(`/api/auth/profiles/${encodeURIComponent(preset)}/${encodeURIComponent(b.dataset.delProf)}`, { method: 'DELETE' });
-        cachedProfiles = res.profiles || [];
-        showToast('已删除该账号配置');
-        await onSettingsApplied();
-        await render();
+        await withBusyButton(b, '删除中...', async () => {
+          const res = await api(`/api/auth/profiles/${encodeURIComponent(preset)}/${encodeURIComponent(b.dataset.delProf)}`, { method: 'DELETE' });
+          cachedProfiles = res.profiles || [];
+          showToast('已删除该账号配置');
+          await onSettingsApplied();
+          await render();
+        });
       }));
 
       oauthBox.querySelectorAll('[data-reauth-prof]').forEach((b) => b.addEventListener('click', async (ev) => {
-        ev.currentTarget.disabled = true;
-        try {
+        const btn = ev.currentTarget;
+        await withBusyButton(btn, null, async () => {
           const proxyUrl = pane.querySelector('#set-proxy-url')?.value.trim() || '';
           const res = await api('/api/auth/oauth/start', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ preset, profileId: b.dataset.reauthProf, label: b.dataset.reauthLabel, proxyUrl }),
+            body: JSON.stringify({ preset, profileId: btn.dataset.reauthProf, label: btn.dataset.reauthLabel, proxyUrl }),
           });
           activeOAuthFlow = res.flow;
           renderOAuthBox(oauthBox, preset, cliAuth);
-        } finally {
-          ev.currentTarget.disabled = false;
-        }
+        });
       }));
 
       oauthBox.querySelector('#btn-start-oauth')?.addEventListener('click', async (ev) => {
         const btn = ev.currentTarget;
-        const proxyUrl = pane.querySelector('#set-proxy-url')?.value.trim() || '';
-        btn.disabled = true;
-        btn.textContent = '生成授权链接...';
-        try {
+        await withBusyButton(btn, '生成授权链接...', async () => {
+          const proxyUrl = pane.querySelector('#set-proxy-url')?.value.trim() || '';
           const res = await api('/api/auth/oauth/start', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -564,9 +581,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
           });
           activeOAuthFlow = res.flow;
           renderOAuthBox(oauthBox, preset, cliAuth);
-        } finally {
-          btn.disabled = false;
-        }
+        });
       });
 
       oauthBox.querySelector('#btn-copy-oauth-url')?.addEventListener('click', () => {
@@ -574,10 +589,12 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
         showToast('授权链接已复制');
       });
 
-      oauthBox.querySelector('#btn-cancel-oauth')?.addEventListener('click', async () => {
-        if (flowForPreset?.flowId) await api(`/api/auth/oauth/${encodeURIComponent(flowForPreset.flowId)}/cancel`, { method: 'POST' });
-        activeOAuthFlow = null;
-        renderOAuthBox(oauthBox, preset, cliAuth);
+      oauthBox.querySelector('#btn-cancel-oauth')?.addEventListener('click', async (ev) => {
+        await withBusyButton(ev.currentTarget, null, async () => {
+          if (flowForPreset?.flowId) await api(`/api/auth/oauth/${encodeURIComponent(flowForPreset.flowId)}/cancel`, { method: 'POST' });
+          activeOAuthFlow = null;
+          renderOAuthBox(oauthBox, preset, cliAuth);
+        });
       });
 
       const codeInput = oauthBox.querySelector('#oauth-code-input');
@@ -680,27 +697,22 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       const btn = ev.currentTarget;
       const box = pane.querySelector('#net-probe-result');
       const proxyUrl = pane.querySelector('#set-proxy-url')?.value.trim() || '';
-      btn.disabled = true;
-      btn.textContent = '探测中...';
-      try {
+      await withBusyButton(btn, '探测中...', async () => {
         const r = await api('/api/network/probe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ proxyUrl }),
         });
         box.innerHTML = `<div class="status-banner ${r.ok ? 'ok' : 'err'}"><span>${r.ok ? ICONS.check : ICONS.alert}</span><div><strong>${r.ok ? '网络连通正常' : '网络未连通'} (${r.latencyMs}ms)</strong><div>${escapeHtml(r.detail)}</div>${r.actionHint ? `<div class="field-hint">${escapeHtml(r.actionHint)}</div>` : ''}</div></div>`;
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '测试网络/代理连通性';
-      }
+      }, (err) => {
+        box.innerHTML = `<div class="status-banner err"><span>${ICONS.alert}</span><div><strong>探测失败</strong><div>${escapeHtml(err.message)}</div></div></div>`;
+      });
     });
 
     pane.querySelector('#engine-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const submitBtn = pane.querySelector('#btn-authorize-submit');
-      submitBtn.disabled = true;
-      submitBtn.textContent = '验证授权中...';
-      try {
+      await withBusyButton(submitBtn, '验证授权中...', async () => {
         let resolvedProfileId;
         const pendingCode = pane.querySelector('#oauth-code-input')?.value.trim();
         if (activeOAuthFlow?.status === 'waiting_code' && pendingCode) {
@@ -726,45 +738,41 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
         showToast(res.test?.ok ? '授权验证通过，已连接成功' : '设置已保存，但连接验证未通过');
         await onSettingsApplied();
         await render();
-      } finally {
-        submitBtn.disabled = false;
-      }
+      });
     });
 
-    pane.querySelector('#btn-save-only').addEventListener('click', async () => {
-      const payload = collectPayload();
-      if (payload.apiKey) {
-        await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload.apiKey) });
-      }
-      await api('/api/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chatEngine: payload.chatEngine,
-          taskEngine: payload.taskEngine,
-          acp: payload.acp,
-          modelProvider: payload.modelProvider,
-          network: payload.network,
-        }),
+    pane.querySelector('#btn-save-only').addEventListener('click', async (ev) => {
+      await withBusyButton(ev.currentTarget, '保存中...', async () => {
+        const payload = collectPayload();
+        if (payload.apiKey) {
+          await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload.apiKey) });
+        }
+        await api('/api/settings', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chatEngine: payload.chatEngine,
+            taskEngine: payload.taskEngine,
+            acp: payload.acp,
+            modelProvider: payload.modelProvider,
+            network: payload.network,
+          }),
+        });
+        showToast('设置已保存并热生效');
+        await onSettingsApplied();
+        await render();
       });
-      showToast('设置已保存并热生效');
-      await onSettingsApplied();
-      await render();
     });
 
     pane.querySelector('#btn-test-task').addEventListener('click', async (ev) => {
-      ev.currentTarget.disabled = true;
-      ev.currentTarget.textContent = '测试中...';
-      try {
+      await withBusyButton(ev.currentTarget, '测试中...', async () => {
         lastProbe = await api('/api/engine/test', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ target: 'task' }),
         });
         await render();
-      } finally {
-        ev.currentTarget.disabled = false;
-      }
+      });
     });
   }
 
@@ -1022,18 +1030,14 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     });
 
     pane.querySelector('#btn-test-lf').addEventListener('click', async (ev) => {
-      const btn = ev.currentTarget;
       const box = pane.querySelector('#lf-probe-result');
-      btn.disabled = true;
-      btn.textContent = '测试中...';
-      try {
+      await withBusyButton(ev.currentTarget, '测试中...', async () => {
         await saveObsAndSandbox();
         const r = await api('/api/observability/test', { method: 'POST' });
         box.innerHTML = `<div class="status-banner ${r.ok ? 'ok' : 'err'}"><span>${r.ok ? ICONS.check : ICONS.alert}</span><div><strong>${r.ok ? 'Langfuse 已连通' : 'Langfuse 未通过'} (${r.latencyMs}ms)</strong><div>${escapeHtml(r.detail)}</div>${r.actionHint ? `<div class="field-hint">${escapeHtml(r.actionHint)}</div>` : ''}</div></div>`;
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '保存并测试 Langfuse 连接';
-      }
+      }, (err) => {
+        box.innerHTML = `<div class="status-banner err"><span>${ICONS.alert}</span><div><strong>Langfuse 测试失败</strong><div>${escapeHtml(err.message)}</div></div></div>`;
+      });
     });
 
     pane.querySelector('#sbx-im-form').addEventListener('submit', async (e) => {
@@ -1091,24 +1095,24 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     });
 
     pane.querySelector('#btn-run-doctor').addEventListener('click', async (ev) => {
-      ev.currentTarget.disabled = true;
-      ev.currentTarget.textContent = '体检中...';
-      try {
+      await withBusyButton(ev.currentTarget, '体检中...', async () => {
         lastDoctor = await api('/api/doctor');
         await render();
-      } finally {
-        ev.currentTarget.disabled = false;
-      }
+      });
     });
 
-    pane.querySelector('#btn-maint').addEventListener('click', async () => {
-      await api('/api/maintenance', { method: 'POST' });
-      showToast('SQLite WAL 瘦身与索引优化完成');
+    pane.querySelector('#btn-maint').addEventListener('click', async (ev) => {
+      await withBusyButton(ev.currentTarget, '整理中...', async () => {
+        await api('/api/maintenance', { method: 'POST' });
+        showToast('SQLite WAL 瘦身与索引优化完成');
+      });
     });
 
-    pane.querySelector('#btn-archive').addEventListener('click', async () => {
-      const res = await api('/api/archive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      showToast(`归档完成：迁移 ${res.archivedMessages} 条对话、${res.archivedTasks} 个任务`);
+    pane.querySelector('#btn-archive').addEventListener('click', async (ev) => {
+      await withBusyButton(ev.currentTarget, '归档中...', async () => {
+        const res = await api('/api/archive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        showToast(`归档完成：迁移 ${res.archivedMessages} 条对话、${res.archivedTasks} 个任务`);
+      });
     });
   }
 

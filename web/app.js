@@ -32,16 +32,55 @@ function wireLightDismissFallback(dialog) {
   dialog.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e)) dialog.close(); });
 }
 
-async function api(url, opts = {}) {
-  const headers = new Headers(opts.headers || undefined);
-  if (opts.body !== undefined && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
+let refreshCookiePromise = null;
+let es = null;
+let sseReconnectTimer = null;
+let lastSseReconnectAttempt = 0;
+
+async function refreshSessionCookie() {
+  if (!refreshCookiePromise) {
+    refreshCookiePromise = fetch('/', { credentials: 'same-origin', cache: 'no-store' })
+      .then((res) => res.ok)
+      .catch(() => false)
+      .finally(() => { refreshCookiePromise = null; });
   }
-  const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  return refreshCookiePromise;
+}
+
+async function parseJsonSafe(res) {
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: text };
+  }
+}
+
+async function api(url, opts = {}) {
+  const send = () => {
+    const headers = new Headers(opts.headers || undefined);
+    if (opts.body !== undefined && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return fetch(url, { ...opts, headers, credentials: 'same-origin' });
+  };
+  let res = await send();
+  if (res.status === 401 && await refreshSessionCookie()) {
+    res = await send();
+    if (res.ok && (!es || es.readyState === EventSource.CLOSED)) {
+      connectEvents();
+    }
+  }
+  const data = await parseJsonSafe(res);
+  if (!res.ok) throw new Error(data.error || res.statusText || `HTTP ${res.status}`);
   return data;
 }
+
+window.addEventListener('unhandledrejection', (e) => {
+  const msg = e.reason?.message || String(e.reason || '请求失败');
+  if (msg) showToast(`操作失败：${msg}`);
+});
 
 function hydrateIcons() {
   $('brand-logo').innerHTML = ICONS.logo;
@@ -521,103 +560,126 @@ $('l1-form').addEventListener('submit', async (e) => {
   await Promise.all([refreshOps(), refreshMemory()]);
 });
 
-const es = new EventSource('/api/events');
-es.addEventListener('chat.route', (e) => {
-  const { messageId, stage, label, status, durationMs, detail } = JSON.parse(e.data);
-  const entry = ensureAssistantBubble(messageId);
-  if (!entry) return;
-  const det = entry.el.querySelector('.trace-details');
-  if (det) { det.classList.remove('hidden'); if (status === 'running') det.open = true; }
-  entry.routes.set(stage, { label, status, durationMs, detail });
-  renderRouteSteps(entry);
-  $('chat-scroll').scrollTop = $('chat-scroll').scrollHeight;
-});
-es.addEventListener('chat.delta', (e) => {
-  const { messageId, delta } = JSON.parse(e.data);
-  const entry = ensureAssistantBubble(messageId);
-  if (!entry) return;
-  entry.raw += delta;
-  entry.el.querySelector('.md-body').innerHTML = renderMarkdown(entry.raw);
-  $('chat-scroll').scrollTop = $('chat-scroll').scrollHeight;
-});
-es.addEventListener('chat.thought', (e) => {
-  const { messageId, delta } = JSON.parse(e.data);
-  const entry = ensureAssistantBubble(messageId);
-  const det = entry?.el.querySelector('.trace-details');
-  if (det) {
-    det.classList.remove('hidden');
-    det.open = true;
-    det.querySelector('.trace-log').textContent += delta;
+function bindSseStream(stream) {
+  stream.addEventListener('chat.route', (e) => {
+    const { messageId, stage, label, status, durationMs, detail } = JSON.parse(e.data);
+    const entry = ensureAssistantBubble(messageId);
+    if (!entry) return;
+    const det = entry.el.querySelector('.trace-details');
+    if (det) { det.classList.remove('hidden'); if (status === 'running') det.open = true; }
+    entry.routes.set(stage, { label, status, durationMs, detail });
+    renderRouteSteps(entry);
     $('chat-scroll').scrollTop = $('chat-scroll').scrollHeight;
-  }
-});
-es.addEventListener('chat.tool', (e) => {
-  const { messageId, title, status } = JSON.parse(e.data);
-  const entry = ensureAssistantBubble(messageId);
-  const det = entry?.el.querySelector('.trace-details');
-  if (det) {
-    det.classList.remove('hidden');
-    det.open = true;
-    det.querySelector('.trace-log').textContent += `\n[工具] ${title} -> ${status}`;
+  });
+  stream.addEventListener('chat.delta', (e) => {
+    const { messageId, delta } = JSON.parse(e.data);
+    const entry = ensureAssistantBubble(messageId);
+    if (!entry) return;
+    entry.raw += delta;
+    entry.el.querySelector('.md-body').innerHTML = renderMarkdown(entry.raw);
     $('chat-scroll').scrollTop = $('chat-scroll').scrollHeight;
-  }
-});
-es.addEventListener('chat.done', (e) => {
-  const { messageId, content, traceUrl, durationMs, ttftMs, inputTokens, outputTokens, thoughtTokens, model } = JSON.parse(e.data);
-  const entry = ensureAssistantBubble(messageId);
-  if (entry) {
-    entry.raw = content;
-    entry.el.querySelector('.md-body').innerHTML = renderMarkdown(content);
-    const metaParts = [
-      model,
-      durationMs !== undefined ? `耗时 ${(durationMs / 1000).toFixed(2)}s` : undefined,
-      ttftMs !== undefined ? `首字 ${ttftMs}ms` : undefined,
-      (inputTokens || outputTokens) ? `${(inputTokens || 0) + (outputTokens || 0)} tok` : undefined,
-      thoughtTokens ? `思考 ${thoughtTokens} tok` : undefined,
-    ].filter(Boolean);
-    const metaEl = entry.el.querySelector('.trace-meta');
-    if (metaEl && metaParts.length) metaEl.textContent = metaParts.join(' · ');
-    const footEl = entry.el.querySelector('.trace-foot');
-    if (footEl && traceUrl) {
-      let openHref = traceUrl;
-      try {
-        const u = new URL(traceUrl);
-        if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
-          openHref = `/api/observability/open?path=${encodeURIComponent(u.pathname + u.search)}`;
-        }
-      } catch {}
-      footEl.classList.remove('hidden');
-      footEl.innerHTML = `<a href="${escapeHtml(openHref)}" target="_blank" rel="noopener noreferrer" class="trace-link">在 Langfuse 查看完整 Trace ↗</a>`;
+  });
+  stream.addEventListener('chat.thought', (e) => {
+    const { messageId, delta } = JSON.parse(e.data);
+    const entry = ensureAssistantBubble(messageId);
+    const det = entry?.el.querySelector('.trace-details');
+    if (det) {
+      det.classList.remove('hidden');
+      det.open = true;
+      det.querySelector('.trace-log').textContent += delta;
+      $('chat-scroll').scrollTop = $('chat-scroll').scrollHeight;
     }
-  }
-  void refreshStatus();
-});
-es.addEventListener('task.created', () => workView.refresh());
-es.addEventListener('task.updated', () => Promise.all([workView.refresh(), refreshStatus()]));
-es.addEventListener('task.completed', (e) => {
-  const { receipt } = JSON.parse(e.data);
-  appendBubble('meta', `后台任务 ${receipt.taskId} ${STATUS_LABELS[receipt.status] || receipt.status}：${receipt.summary.slice(0, 100)}`);
-  void workView.refresh();
-});
-es.addEventListener('task.approval_needed', refreshApprovals);
-es.addEventListener('task.approval_resolved', refreshApprovals);
-es.addEventListener('memory.updated', () => Promise.all([refreshMemory(), workView.refresh()]));
-es.addEventListener('proactive.notify', (e) => { const d = JSON.parse(e.data); appendBubble('meta', `主动建议 · ${d.title}：${d.body}`); void Promise.all([refreshOps(), workView.refresh()]); });
-es.addEventListener('evolution.updated', refreshOps);
+  });
+  stream.addEventListener('chat.tool', (e) => {
+    const { messageId, title, status } = JSON.parse(e.data);
+    const entry = ensureAssistantBubble(messageId);
+    const det = entry?.el.querySelector('.trace-details');
+    if (det) {
+      det.classList.remove('hidden');
+      det.open = true;
+      det.querySelector('.trace-log').textContent += `\n[工具] ${title} -> ${status}`;
+      $('chat-scroll').scrollTop = $('chat-scroll').scrollHeight;
+    }
+  });
+  stream.addEventListener('chat.done', (e) => {
+    const { messageId, content, traceUrl, durationMs, ttftMs, inputTokens, outputTokens, thoughtTokens, model } = JSON.parse(e.data);
+    const entry = ensureAssistantBubble(messageId);
+    if (entry) {
+      entry.raw = content;
+      entry.el.querySelector('.md-body').innerHTML = renderMarkdown(content);
+      const metaParts = [
+        model,
+        durationMs !== undefined ? `耗时 ${(durationMs / 1000).toFixed(2)}s` : undefined,
+        ttftMs !== undefined ? `首字 ${ttftMs}ms` : undefined,
+        (inputTokens || outputTokens) ? `${(inputTokens || 0) + (outputTokens || 0)} tok` : undefined,
+        thoughtTokens ? `思考 ${thoughtTokens} tok` : undefined,
+      ].filter(Boolean);
+      const metaEl = entry.el.querySelector('.trace-meta');
+      if (metaEl && metaParts.length) metaEl.textContent = metaParts.join(' · ');
+      const footEl = entry.el.querySelector('.trace-foot');
+      if (footEl && traceUrl) {
+        let openHref = traceUrl;
+        try {
+          const u = new URL(traceUrl);
+          if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+            openHref = `/api/observability/open?path=${encodeURIComponent(u.pathname + u.search)}`;
+          }
+        } catch {}
+        footEl.classList.remove('hidden');
+        footEl.innerHTML = `<a href="${escapeHtml(openHref)}" target="_blank" rel="noopener noreferrer" class="trace-link">在 Langfuse 查看完整 Trace ↗</a>`;
+      }
+    }
+    void refreshStatus();
+  });
+  stream.addEventListener('task.created', () => workView.refresh());
+  stream.addEventListener('task.updated', () => Promise.all([workView.refresh(), refreshStatus()]));
+  stream.addEventListener('task.completed', (e) => {
+    const { receipt } = JSON.parse(e.data);
+    appendBubble('meta', `后台任务 ${receipt.taskId} ${STATUS_LABELS[receipt.status] || receipt.status}：${receipt.summary.slice(0, 100)}`);
+    void workView.refresh();
+  });
+  stream.addEventListener('task.approval_needed', refreshApprovals);
+  stream.addEventListener('task.approval_resolved', refreshApprovals);
+  stream.addEventListener('memory.updated', () => Promise.all([refreshMemory(), workView.refresh()]));
+  stream.addEventListener('proactive.notify', (e) => { const d = JSON.parse(e.data); appendBubble('meta', `主动建议 · ${d.title}：${d.body}`); void Promise.all([refreshOps(), workView.refresh()]); });
+  stream.addEventListener('evolution.updated', refreshOps);
+  stream.addEventListener('login.requested', (e) => {
+    const rec = JSON.parse(e.data);
+    void refreshApprovals();
+    if (!$('settings-dialog').open && !$('preview-dialog').open) loginModal.openRequest(rec);
+    else showToast(`需要登录 ${rec.site}，请点击顶部横幅`);
+  });
+  stream.addEventListener('login.resolved', (e) => {
+    const d = JSON.parse(e.data);
+    loginModal.closeIfMatch(d.id);
+    void refreshApprovals();
+    const label = d.status === 'completed' ? '已完成' : d.status === 'cancelled' ? '已取消' : '已超时';
+    showToast(`${d.site} 登录${label}`);
+  });
+  stream.addEventListener('error', () => {
+    if (stream !== es || sseReconnectTimer) return;
+    const now = Date.now();
+    if (now - lastSseReconnectAttempt < 3000) return;
+    lastSseReconnectAttempt = now;
+    sseReconnectTimer = setTimeout(async () => {
+      sseReconnectTimer = null;
+      if (await refreshSessionCookie()) {
+        connectEvents();
+        void refreshStatus();
+      }
+    }, 800);
+  });
+}
 
-es.addEventListener('login.requested', (e) => {
-  const rec = JSON.parse(e.data);
-  void refreshApprovals();
-  if (!$('settings-dialog').open && !$('preview-dialog').open) loginModal.openRequest(rec);
-  else showToast(`需要登录 ${rec.site}，请点击顶部横幅`);
-});
-es.addEventListener('login.resolved', (e) => {
-  const d = JSON.parse(e.data);
-  loginModal.closeIfMatch(d.id);
-  void refreshApprovals();
-  const label = d.status === 'completed' ? '已完成' : d.status === 'cancelled' ? '已取消' : '已超时';
-  showToast(`${d.site} 登录${label}`);
-});
+function connectEvents() {
+  if (es) {
+    try { es.close(); } catch {}
+  }
+  es = new EventSource('/api/events');
+  bindSseStream(es);
+}
+
+connectEvents();
 
 Promise.all([refreshHistory(), refreshApprovals(), workView.refresh(), refreshMemory(), refreshOps(), refreshStatus()])
   .then(([, requests]) => {
