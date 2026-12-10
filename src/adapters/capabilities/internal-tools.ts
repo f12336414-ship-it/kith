@@ -220,7 +220,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
       defineTool(
         'kith_request_login',
         'both',
-        'Open an interactive modal login dialog in Kith UI and pop up a dedicated persistent browser window for QR/SMS/CAPTCHA/password sign-in.',
+        'Open an interactive modal login dialog and dedicated persistent browser window ONLY when browser automation is truly the best path (e.g. web-only/QR/CAPTCHA sites)—do NOT call this by default for services better handled via API, OAuth CLI (e.g. rclone/gh/gws), or tokens.',
         {
           site: { type: 'string', min: 1, description: 'Site display name, e.g. CSDN, GitHub, X' },
           url: { type: 'string', min: 1, description: 'Login URL (http/https)' },
