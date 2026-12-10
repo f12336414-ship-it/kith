@@ -414,12 +414,13 @@ test('extractAuthorizationCode and OAuthManager isolate multi-account profiles s
 test('LangfuseObserver verifies health/auth and exports full trace/span/generation ingestion batch', async () => {
   await withTempWs(async (ws) => {
     const received = [];
+    let otelStatus = 200;
     const srv = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
-        received.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
+        received.push({ method: req.method, url: req.url, auth: req.headers.authorization, ver: req.headers['x-langfuse-ingestion-version'], body });
         res.setHeader('Content-Type', 'application/json');
         if (req.url === '/api/public/health') return res.end(JSON.stringify({ status: 'OK', version: '4.56.0' }));
         if (req.url === '/api/public/projects') {
@@ -439,6 +440,10 @@ test('LangfuseObserver verifies health/auth and exports full trace/span/generati
             'next-auth.session-token=tok_abc; Path=/; Domain=localhost; HttpOnly; SameSite=Lax',
           ]);
           return res.end(JSON.stringify({ url: `http://127.0.0.1:${port}/` }));
+        }
+        if (req.url === '/api/public/otel/v1/traces') {
+          res.statusCode = otelStatus;
+          return res.end(otelStatus === 200 ? JSON.stringify({ partialSuccess: {} }) : '{}');
         }
         if (req.url === '/api/public/ingestion') {
           res.statusCode = 207;
@@ -471,9 +476,9 @@ test('LangfuseObserver verifies health/auth and exports full trace/span/generati
       secrets.set('LANGFUSE_PUBLIC_KEY', 'pk-lf-test');
       secrets.set('LANGFUSE_SECRET_KEY', 'sk-lf-test');
       const okRes = await observer.testConnection();
-      assert.equal(okRes.ok, true);
+      assert.ok(okRes.ok);
       assert.match(okRes.detail, /默认项目/);
-      assert.match(observer.getTraceUrl('trace_123'), /\/trace\/trace_123$/);
+      assert.match(observer.getTraceUrl('trace_123'), /\/trace\/[0-9a-f]{32}$/);
 
       const noCreds = await uiAuth.createAutoLoginRedirect('127.0.0.1:3190', '/trace/trace_123');
       assert.equal(noCreds.location, `http://127.0.0.1:${port}/trace/trace_123`);
@@ -493,10 +498,13 @@ test('LangfuseObserver verifies health/auth and exports full trace/span/generati
       const exp = await observer.recordTurnTrace({
         traceId: 'trace_123',
         sessionId: 'sess_1',
+        name: 'Kith Chat · ws:demo',
+        scopeId: 'ws:demo',
         lane: 'chat',
         engine: 'acp:agy',
         model: 'gemini-4-neon-low',
         input: 'hello',
+        promptInput: 'Full system + context prompt\n\nhello',
         output: 'world',
         thoughts: 'thinking step',
         startedAt: '2026-12-09T11:00:00.000Z',
@@ -510,13 +518,43 @@ test('LangfuseObserver verifies health/auth and exports full trace/span/generati
         steps: [{ stage: 'inference', label: '引擎推理完成', status: 'done', startedAt: '2026-12-09T11:00:00.100Z', endedAt: '2026-12-09T11:00:02.000Z', durationMs: 1900 }],
       });
       assert.equal(exp.exported, true);
+      const otelReq = received.find((r) => r.url === '/api/public/otel/v1/traces');
+      assert.ok(otelReq);
+      assert.equal(otelReq.ver, '4');
+      const otelBody = JSON.parse(otelReq.body);
+      const spans = otelBody.resourceSpans[0].scopeSpans[0].spans;
+      assert.equal(spans.length, 4);
+      const attrMap = (sp) => Object.fromEntries(sp.attributes.map((a) => [a.key, a.value]));
+      const rootSpan = spans.find((s) => !s.parentSpanId);
+      assert.equal(attrMap(rootSpan)['langfuse.observation.type'].stringValue, 'agent');
+      assert.equal(attrMap(rootSpan)['session.id'].stringValue, 'ws:demo');
+      const genSpan = spans.find((s) => attrMap(s)['langfuse.observation.type']?.stringValue === 'generation');
+      assert.equal(attrMap(genSpan)['langfuse.observation.input'].stringValue, 'Full system + context prompt\n\nhello');
+      assert.equal(attrMap(genSpan)['gen_ai.usage.input_tokens'].intValue, 120);
+      assert.equal(attrMap(genSpan)['gen_ai.usage.output_tokens'].intValue, 30);
+
+      // Legacy 404 fallback -> POST /api/public/ingestion
+      otelStatus = 404;
+      const expFallback = await observer.recordTurnTrace({
+        traceId: 'trace_fallback',
+        sessionId: 'sess_1',
+        lane: 'chat',
+        engine: 'acp:agy',
+        input: 'hello',
+        output: 'world',
+        startedAt: '2026-12-09T11:00:00.000Z',
+        endedAt: '2026-12-09T11:00:01.000Z',
+        durationMs: 1000,
+        toolCalls: [],
+        steps: [],
+      });
+      assert.equal(expFallback.exported, true);
       const ing = received.find((r) => r.url === '/api/public/ingestion');
       assert.ok(ing);
       const parsed = JSON.parse(ing.body);
       const types = parsed.batch.map((b) => b.type);
       assert.ok(types.includes('trace-create'));
       assert.ok(types.includes('generation-create'));
-      assert.ok(types.includes('span-create'));
     } finally {
       await new Promise((resolve) => srv.close(resolve));
     }
@@ -825,5 +863,73 @@ test('SettingsStore persists persona and context-budget injects partner voice wi
     const env = buildTurnEnvelope('检查一下任务', [], reloaded.persona);
     assert.match(env, /\[Voice cue: address user as "蟹老板"/);
     assert.match(env, /检查一下任务$/);
+  });
+});
+
+test('TaskLaneManager exports full Task Lane traces with assembled prompt and tool calls to observability', async () => {
+  await withTempWs(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store.memory, bus, false);
+    mem.init();
+    const billing = new BillingService(store.usage);
+    const locks = new ResourceLockManager(store.locks);
+    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+    const exportedTraces = [];
+    const stubObs = {
+      getTraceUrl: () => undefined,
+      async testConnection() { return { ok: true, engine: 'langfuse', latencyMs: 1, detail: 'ok' }; },
+      async recordTurnTrace(trace) { exportedTraces.push(trace); return { exported: true }; },
+    };
+    const mgr = new TaskLaneManager({
+      workspaceDir: ws,
+      taskRepo: store.tasks,
+      approvalRepo: store.approvals,
+      locks,
+      engine: {
+        name: 'acp:worker',
+        async createSession() {
+          return {
+            sessionId: 'sess_t1',
+            async prompt(promptStr, cb) {
+              cb?.onThoughtDelta?.('Checking demo state...');
+              cb?.onToolUpdate?.('t_call_1', 'browser_navigate', 'completed');
+              return { text: 'Posted demo update', stopReason: 'end_turn', model: 'gemini-3-flash', toolCalls: 1, durationMs: 45, inputTokens: 200, outputTokens: 20 };
+            },
+            async cancel() {},
+            async close() {},
+          };
+        },
+        async dispose() {},
+      },
+      sandbox: { name: 'stub', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
+      capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core', url: 'http://127.0.0.1:1/mcp' }), start: async () => {}, stop: async () => {}, releaseTaskToken() {} },
+      externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
+      skills: { listSkills: () => [], readSkill: () => null },
+      memory: mem,
+      billing,
+      maintenance: store.maintenance,
+      notifier: { async notify() {} },
+      eventBus: bus,
+      observability: stubObs,
+    });
+
+    const doneP = new Promise((resolve) => bus.on('task.completed', resolve));
+    tasks.dispatchTask({
+      kind: 'workstream-step',
+      title: 'Export trace test',
+      project: 'demo',
+      payload: { project: 'demo', objective: 'verify trace' },
+    });
+    await doneP;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(exportedTraces.length, 1);
+    assert.equal(exportedTraces[0].lane, 'task');
+    assert.equal(exportedTraces[0].scopeId, 'ws:demo');
+    assert.equal(exportedTraces[0].output, 'Posted demo update');
+    assert.match(exportedTraces[0].promptInput, /Execute Task/);
+    assert.equal(exportedTraces[0].toolCalls[0].title, 'browser_navigate');
+    await mgr.dispose();
+    store.close();
   });
 });

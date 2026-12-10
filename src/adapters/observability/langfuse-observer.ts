@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { ObservabilityPort, SecretsPort, SettingsPort, TurnTracePayload } from '../../contracts/ports.js';
 import type { ConnectionTestResult } from '../../contracts/settings-types.js';
+import { buildOtelTracesPayload, normalizeOtelTraceId } from './langfuse-otel.js';
 
 function cleanBaseUrl(raw?: string): string {
   return (raw || '').trim().replace(/\/+$/, '');
@@ -15,7 +16,7 @@ export class LangfuseObserver implements ObservabilityPort {
   getTraceUrl(traceId: string): string | undefined {
     const cfg = this.settings.get().observability;
     const base = cleanBaseUrl(cfg.langfuseBaseUrl);
-    return cfg.langfuseEnabled && base ? `${base}/trace/${encodeURIComponent(traceId)}` : undefined;
+    return cfg.langfuseEnabled && base ? `${base}/trace/${encodeURIComponent(normalizeOtelTraceId(traceId))}` : undefined;
   }
 
   async recordTurnTrace(trace: TurnTracePayload): Promise<{ exported: boolean; error?: string }> {
@@ -26,18 +27,42 @@ export class LangfuseObserver implements ObservabilityPort {
     const auth = this.getBasicAuthHeader(cfg.langfusePublicKeySecretName, cfg.langfuseSecretKeySecretName);
     if (!auth) return { exported: false, error: 'Missing Langfuse API keys' };
 
-    const batch = this.buildIngestionBatch(trace);
     try {
+      const otelRes = await fetch(`${base}/api/public/otel/v1/traces`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: auth,
+          'x-langfuse-ingestion-version': '4',
+        },
+        body: JSON.stringify(buildOtelTracesPayload(trace)),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (otelRes.ok) return { exported: true };
+      if (otelRes.status !== 404) {
+        const bodyHint = (await otelRes.text().catch(() => '')).slice(0, 120);
+        const errMsg = `OTLP HTTP ${otelRes.status}${bodyHint ? `: ${bodyHint}` : ''}`;
+        console.warn('[kith][langfuse] trace export failed:', errMsg);
+        return { exported: false, error: errMsg };
+      }
+
+      const batch = this.buildIngestionBatch(trace);
       const res = await fetch(`${base}/api/public/ingestion`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: auth },
         body: JSON.stringify({ batch }),
         signal: AbortSignal.timeout(5000),
       });
-      if (!res.ok) return { exported: false, error: `HTTP ${res.status}` };
+      if (!res.ok) {
+        const errMsg = `HTTP ${res.status}`;
+        console.warn('[kith][langfuse] trace export failed:', errMsg);
+        return { exported: false, error: errMsg };
+      }
       return { exported: true };
     } catch (err) {
-      return { exported: false, error: err instanceof Error ? err.message : String(err) };
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn('[kith][langfuse] trace export error:', errMsg);
+      return { exported: false, error: errMsg };
     }
   }
 

@@ -87,10 +87,14 @@ export interface TraceStep {
 export interface TurnTracePayload {
   traceId: string;
   sessionId: string;
+  name?: string;
+  scopeId?: string;
+  userId?: string;
   lane: 'chat' | 'task';
   engine: string;
   model?: string;
   input: string;
+  promptInput?: string;
   output: string;
   thoughts?: string;
   startedAt: string;
@@ -102,6 +106,7 @@ export interface TurnTracePayload {
   thoughtTokens?: number;
   toolCalls: Array<{ id: string; title: string; status: string; timestamp: string }>;
   steps: TraceStep[];
+  metadata?: Record<string, unknown>;
   error?: string;
 }
 

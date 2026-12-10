@@ -8,6 +8,7 @@ import type {
   ExternalMcpPort,
   MaintenancePort,
   NotifierPort,
+  ObservabilityPort,
   ProjectMemoryPort,
   SandboxPort,
   SkillLoaderPort,
@@ -42,6 +43,7 @@ export interface TaskLaneDeps {
   maintenance: MaintenancePort;
   notifier: NotifierPort;
   eventBus: EventBusPort;
+  observability?: ObservabilityPort;
   approvalGate?: TaskApprovalGate;
   taskToolNames?: string[];
   extraAllowedCwdRoots?: string[];
@@ -96,6 +98,7 @@ export class TaskLaneManager {
       billing: deps.billing,
       maintenance: deps.maintenance,
       eventBus: deps.eventBus,
+      observability: deps.observability,
       gate: this.gate,
       taskToolNames: deps.taskToolNames,
       extraAllowedCwdRoots: deps.extraAllowedCwdRoots,

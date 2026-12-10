@@ -187,6 +187,7 @@ export class ChatLane {
       const dynCaps = this.deps.getDynamicCapabilities?.() ?? [];
       const { payload, isBootstrap } = this.buildPrompt(entry, userMsgId, cleanInput, activeTasks, dynCaps);
       tracker.recordStep('context', isBootstrap ? '首次装配记忆槽位' : '增量对话信封', ctxStartMs, `${payload.length} 字符 · ${scopeId} · 活跃任务 ${activeTasks.length}`);
+      let assembledPrompt = payload;
 
       const callbacks = {
         onTextDelta: (delta: string) => this.deps.eventBus.emit('chat.delta', { sessionId: entry.handle.sessionId, scopeId, messageId: assistantMsgId, delta: redactSecrets(delta) }),
@@ -217,7 +218,7 @@ export class ChatLane {
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: 1, toolCalls: result.toolCalls, durationMs: result.durationMs,
       });
 
-      const traceUrl = tracker.finalize(this.deps.engine.name, cleanInput, safeReply, result);
+      const traceUrl = tracker.finalize(this.deps.engine.name, cleanInput, safeReply, result, undefined, assembledPrompt);
       this.deps.eventBus.emit('chat.done', {
         sessionId: entry.handle.sessionId, scopeId, messageId: assistantMsgId, content: safeReply, stopReason: result.stopReason, traceId: tracker.traceId, traceUrl,
         durationMs: result.durationMs, ttftMs: result.ttftMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens, thoughtTokens: result.thoughtTokens, model: result.model,
@@ -238,7 +239,7 @@ export class ChatLane {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       tracker.recordStep('inference', '推理异常', sessStartMs, message, undefined, 'error');
-      tracker.finalize(this.deps.engine.name, cleanInput, '', undefined, message);
+      tracker.finalize(this.deps.engine.name, cleanInput, '', undefined, message, cleanInput);
       this.deps.eventBus.emit('chat.error', { sessionId: entry.handle.sessionId, scopeId, error: redactSecrets(message) });
       throw err;
     } finally {

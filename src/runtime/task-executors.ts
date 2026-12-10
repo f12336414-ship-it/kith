@@ -6,6 +6,7 @@ import type {
   CapabilityServerPort,
   ExternalMcpPort,
   MaintenancePort,
+  ObservabilityPort,
   SandboxPort,
   SkillLoaderPort,
   TaskRepo,
@@ -15,6 +16,9 @@ import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyTaskEffort } from '../kernel/effort-router.js';
 import { resolveSafeSandboxWorkDir, resolveSafeWorkerCwd } from './permission-policy.js';
 import type { TaskApprovalGate } from './task-approval-gate.js';
+import { detectUpstreamBlockReply, emitTaskTrace } from './task-trace.js';
+
+export { detectUpstreamBlockReply };
 
 export interface TaskExecutionHooks {
   enrichPrompt?: (task: TaskRecord, payload: Record<string, unknown>) => string[];
@@ -39,6 +43,7 @@ export interface TaskExecutorDeps {
   billing: BillingRecorderPort;
   maintenance: MaintenancePort;
   eventBus: EventBusPort;
+  observability?: ObservabilityPort;
   gate: TaskApprovalGate;
   taskToolNames?: string[];
   extraAllowedCwdRoots?: string[];
@@ -103,7 +108,9 @@ export async function executeSandboxTask(
     durationMs: Date.now() - startedAt,
   });
   traceEvents.push({ step: 'sandbox', exitCode: res.exitCode, timedOut: res.timedOut, artifactPath });
-  return { ok: res.exitCode === 0 && !res.timedOut, summary: safeCombined.slice(0, 500), artifactPath };
+  const ok = res.exitCode === 0 && !res.timedOut;
+  emitTaskTrace(deps.observability, task, payload, { engine: `sandbox:${deps.sandbox.name}`, startedIso: new Date(startedAt).toISOString(), durationMs: Date.now() - startedAt, promptInput: command, output: safeCombined, error: ok ? undefined : `exitCode=${res.exitCode}` });
+  return { ok, summary: safeCombined.slice(0, 500), artifactPath };
 }
 
 export async function executeWorkerTask(
@@ -169,37 +176,51 @@ export async function executeWorkerTask(
     if (loadedSkills.length > 0) {
       promptParts.push(`Loaded Skills:\n${loadedSkills.map((s) => `### ${s.name}\n${s.content}`).join('\n\n')}`);
     }
+    const startedIso = new Date().toISOString();
+    const promptText = promptParts.join('\n\n');
     let thoughtBuf = '';
+    let fullThoughts = '';
     let lastThoughtAt = 0;
     let thoughtSteps = 0;
     let toolSteps = 0;
-    const res = await session.prompt(promptParts.join('\n\n'), {
-      onToolUpdate: (_tid, title, status) => {
-        const detail = `${title} (${status})`;
-        const nowIso = new Date().toISOString();
-        if (toolSteps < 120) {
-          toolSteps += 1;
-          traceEvents.push({ step: 'tool', at: nowIso, title, status });
-        }
-        deps.taskRepo.updateCheckpoint(task.id, JSON.stringify({ stage: 'tool', detail, updatedAt: nowIso }));
-        deps.eventBus.emit('task.progress', { taskId: task.id, stage: 'tool', detail });
-      },
-      onThoughtDelta: (delta) => {
-        if (!delta) return;
-        thoughtBuf += delta;
-        const now = Date.now();
-        if (now - lastThoughtAt < 2500 || thoughtBuf.trim().length < 24) return;
-        const clean = redactSecrets(thoughtBuf).replace(/\s+/g, ' ').trim().slice(0, 90);
-        thoughtBuf = '';
-        lastThoughtAt = now;
-        if (!clean) return;
-        if (thoughtSteps < 15) {
-          thoughtSteps += 1;
-          traceEvents.push({ step: 'thought', at: new Date(now).toISOString(), detail: clean });
-        }
-        deps.eventBus.emit('task.progress', { taskId: task.id, stage: 'thought', detail: clean });
-      },
-    });
+    const toolCalls: Array<{ id: string; title: string; status: string; timestamp: string }> = [];
+    let res;
+    try {
+      res = await session.prompt(promptText, {
+        onToolUpdate: (tid, title, status) => {
+          const detail = `${title} (${status})`;
+          const nowIso = new Date().toISOString();
+          if (toolSteps < 120) {
+            toolSteps += 1;
+            traceEvents.push({ step: 'tool', at: nowIso, title, status });
+            toolCalls.push({ id: tid || `tc_${toolSteps}`, title, status, timestamp: nowIso });
+          }
+          deps.taskRepo.updateCheckpoint(task.id, JSON.stringify({ stage: 'tool', detail, updatedAt: nowIso }));
+          deps.eventBus.emit('task.progress', { taskId: task.id, stage: 'tool', detail });
+        },
+        onThoughtDelta: (delta) => {
+          if (!delta) return;
+          const safeDelta = redactSecrets(delta);
+          fullThoughts = `${fullThoughts}${safeDelta}`.slice(-16_000);
+          thoughtBuf += delta;
+          const now = Date.now();
+          if (now - lastThoughtAt < 2500 || thoughtBuf.trim().length < 24) return;
+          const clean = redactSecrets(thoughtBuf).replace(/\s+/g, ' ').trim().slice(0, 90);
+          thoughtBuf = '';
+          lastThoughtAt = now;
+          if (!clean) return;
+          if (thoughtSteps < 15) {
+            thoughtSteps += 1;
+            traceEvents.push({ step: 'thought', at: new Date(now).toISOString(), detail: clean });
+          }
+          deps.eventBus.emit('task.progress', { taskId: task.id, stage: 'thought', detail: clean });
+        },
+      });
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      emitTaskTrace(deps.observability, task, payload, { engine: deps.engine.name, startedIso, durationMs: Math.max(0, Date.now() - Date.parse(startedIso)), promptInput: promptText, output: '', thoughts: fullThoughts || undefined, toolCalls, error: msg });
+      throw err;
+    }
     deps.billing.record({
       lane: 'task',
       taskId: task.id,
@@ -218,6 +239,11 @@ export async function executeWorkerTask(
       ? deps.maintenance.offloadArtifact(task.id, 'result.md', safeText)
       : undefined;
     const blockedReason = detectUpstreamBlockReply(safeText, res.toolCalls);
+    emitTaskTrace(deps.observability, task, payload, {
+      engine: deps.engine.name, model: res.model, startedIso, durationMs: res.durationMs, ttftMs: res.ttftMs,
+      inputTokens: res.inputTokens, outputTokens: res.outputTokens, thoughtTokens: res.thoughtTokens,
+      promptInput: promptText, output: safeText, thoughts: fullThoughts || undefined, toolCalls, error: blockedReason ?? undefined,
+    });
     if (blockedReason) {
       traceEvents.push({ step: 'upstream_blocked', reason: blockedReason, toolCalls: res.toolCalls });
       return {
@@ -233,19 +259,4 @@ export async function executeWorkerTask(
     deps.capabilityServer.releaseTaskToken?.(task.id);
     await session.close().catch(() => undefined);
   }
-}
-
-const UPSTREAM_BLOCK_HEAD_RE = /^(?:⚠\s*)?(?:Verification Required|Account\s+(?:Restricted|Suspended|Locked)|Authentication\s+(?:Required|Failed)|Unauthorized|Invalid\s+token|Quota\s+Exceeded|Rate\s+Limit\s+Exceeded)\b/i;
-const UPSTREAM_BLOCK_BODY_RE = /\b(?:Verification Required|complete verification|verify your account)\b/i;
-
-export function detectUpstreamBlockReply(text: string, toolCalls: number): string | null {
-  if (toolCalls > 0) return null;
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  const head = trimmed.match(UPSTREAM_BLOCK_HEAD_RE);
-  if (head) return trimmed.split(/\r?\n/)[0].slice(0, 80);
-  if (trimmed.length <= 280 && UPSTREAM_BLOCK_BODY_RE.test(trimmed)) {
-    return trimmed.split(/\r?\n/)[0].slice(0, 80);
-  }
-  return null;
 }

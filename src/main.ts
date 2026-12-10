@@ -187,7 +187,7 @@ async function bootstrap(): Promise<void> {
   const taskLane = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
     engine: taskEngine, sandbox, capabilityServer: mcpServer, externalMcps, skills: skillLoader,
-    memory, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate,
+    memory, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate, observability,
     taskToolNames: listTaskToolNames(internalToolSpecs),
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
     hooks: {
