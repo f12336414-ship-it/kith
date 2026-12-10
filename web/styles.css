@@ -161,6 +161,8 @@ button { cursor: pointer; }
 .scope-pill.active { background: var(--accent-soft); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); font-weight: 600; }
 .scope-pill .tab-count { font-size: 11px; }
 .chat-scope-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.repo-link { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; color: var(--text-muted); font-family: ui-monospace, monospace; font-size: 11.5px; }
+.repo-link:hover { color: var(--text-main); border-color: var(--accent); }
 
 .chat-scroll { flex: 1; overflow-y: auto; padding: 24px 20px 16px; }
 .welcome { max-width: 720px; margin: 48px auto 24px; text-align: center; }
