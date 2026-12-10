@@ -46,13 +46,16 @@ export function buildOtelTracesPayload(trace: TurnTracePayload): Record<string, 
   const sessionId = trace.scopeId || trace.sessionId;
   const userId = trace.userId || 'owner';
   const tags = ['kith', trace.lane, trace.engine, ...(trace.scopeId ? [trace.scopeId] : [])];
-
-  const rootAttrs: OtelAttr[] = [
-    strAttr('langfuse.observation.type', 'agent'),
+  const sharedTraceAttrs: OtelAttr[] = [
     strAttr('langfuse.trace.name', traceName),
     strAttr('session.id', sessionId),
     strAttr('user.id', userId),
     { key: 'langfuse.trace.tags', value: { arrayValue: { values: tags.map((t) => ({ stringValue: t })) } } },
+  ];
+
+  const rootAttrs: OtelAttr[] = [
+    strAttr('langfuse.observation.type', 'agent'),
+    ...sharedTraceAttrs,
     strAttr('langfuse.trace.input', trace.input),
     strAttr('langfuse.observation.input', trace.input),
     strAttr('langfuse.trace.output', trace.output),
@@ -73,6 +76,7 @@ export function buildOtelTracesPayload(trace: TurnTracePayload): Record<string, 
 
   const genAttrs: OtelAttr[] = [
     strAttr('langfuse.observation.type', 'generation'),
+    ...sharedTraceAttrs,
     strAttr('langfuse.observation.input', trace.promptInput || trace.input),
     strAttr('langfuse.observation.output', trace.output),
     strAttr('gen_ai.request.model', trace.model || trace.engine),
@@ -127,6 +131,7 @@ export function buildOtelTracesPayload(trace: TurnTracePayload): Record<string, 
       endTimeUnixNano: toNano(step.endedAt),
       attributes: [
         strAttr('langfuse.observation.type', 'span'),
+        ...sharedTraceAttrs,
         strAttr('langfuse.observation.level', step.status === 'error' ? 'ERROR' : 'DEFAULT'),
         ...(step.detail ? [strAttr('langfuse.observation.status_message', step.detail)] : []),
         ...metaAttrs({ label: step.label, durationMs: step.durationMs, ...step.meta }),
@@ -147,6 +152,7 @@ export function buildOtelTracesPayload(trace: TurnTracePayload): Record<string, 
       endTimeUnixNano: tNano,
       attributes: [
         strAttr('langfuse.observation.type', 'tool'),
+        ...sharedTraceAttrs,
         strAttr('langfuse.observation.level', tc.status === 'failed' ? 'ERROR' : 'DEFAULT'),
         ...metaAttrs({ toolCallId: tc.id, status: tc.status }),
       ],

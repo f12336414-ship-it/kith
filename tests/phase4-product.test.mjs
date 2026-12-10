@@ -525,6 +525,10 @@ test('LangfuseObserver verifies health/auth and exports full trace/span/generati
       const spans = otelBody.resourceSpans[0].scopeSpans[0].spans;
       assert.equal(spans.length, 4);
       const attrMap = (sp) => Object.fromEntries(sp.attributes.map((a) => [a.key, a.value]));
+      for (const sp of spans) {
+        assert.equal(attrMap(sp)['langfuse.trace.name'].stringValue, 'Kith Chat · ws:demo');
+        assert.equal(attrMap(sp)['session.id'].stringValue, 'ws:demo');
+      }
       const rootSpan = spans.find((s) => !s.parentSpanId);
       assert.equal(attrMap(rootSpan)['langfuse.observation.type'].stringValue, 'agent');
       assert.equal(attrMap(rootSpan)['session.id'].stringValue, 'ws:demo');
