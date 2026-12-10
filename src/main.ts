@@ -52,6 +52,7 @@ import { TaskApprovalGate } from './runtime/task-approval-gate.js';
 import { TaskLaneManager } from './runtime/task-lane.js';
 import { TaskStoreService } from './runtime/task-store-service.js';
 import { buildWorkstreamWorkerPrompt, stripWorkstreamNextBlock } from './runtime/workstream-protocol.js';
+import { WorkstreamActivityTracker } from './runtime/workstream-activity.js';
 import { WorkstreamRuntime } from './runtime/workstream-runtime.js';
 import { WorkstreamService } from './runtime/workstream-service.js';
 
@@ -83,13 +84,19 @@ async function bootstrap(): Promise<void> {
   const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.workstreams);
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, storage.evolution, sandbox, eventBus);
   const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus);
+  const workstreamActivity = new WorkstreamActivityTracker({
+    eventBus, artifacts: storage.artifacts, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
+  });
+  workstreamActivity.start();
   const workstreams = new WorkstreamService({
-    memory, artifacts: storage.artifacts, tasks, proactive, skills: skillLoader, workstreamRepo: storage.workstreams, eventBus,
+    memory, artifacts: storage.artifacts, tasks, proactive, skills: skillLoader,
+    workstreamRepo: storage.workstreams, activity: workstreamActivity, messageRepo: storage.messages, eventBus,
   });
   tasks.reconcileOnStartup();
 
   const workstreamRuntime = new WorkstreamRuntime({
-    workspaceDir: WORKSPACE_DIR, workstreams, tasks, proactive, proactiveRepo: storage.proactive, sandbox, artifacts: storage.artifacts, notifier, eventBus,
+    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, proactive,
+    proactiveRepo: storage.proactive, sandbox, artifacts: storage.artifacts, notifier, eventBus,
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));
   workstreamRuntime.start();
@@ -208,6 +215,7 @@ async function bootstrap(): Promise<void> {
         listTasks: (l) => tasks.listTasks(l),
         dispatchTask: (i) => tasks.dispatchTask(i),
         cancelTask: async (id) => ({ cancelled: await taskLane.cancelTask(id), task: tasks.inspectTask(id) }),
+        getTaskTrace: (id) => { const t = tasks.inspectTask(id); return t ? workstreamActivity.readTaskTrace(t) : null; },
       },
       approvals: {
         listPending: () => storage.approvals.listPending(),
@@ -220,6 +228,7 @@ async function bootstrap(): Promise<void> {
       memory, skills: skillLoader, artifacts: storage.artifacts,
       workstreams: {
         listWorkstreams: () => workstreams.listWorkstreams(),
+        getWorkstreamDetail: (slug) => workstreams.getWorkstreamDetail(slug),
         createWorkstream: (i) => workstreams.createWorkstream(i),
         updateWorkstream: (slug, patch) => workstreamRuntime.updateAndResume(slug, patch),
         triggerWorkstream: (slug, note) =>
@@ -270,7 +279,7 @@ async function bootstrap(): Promise<void> {
     for (const timer of [maintenanceTimer, proactiveTimer]) clearInterval(timer);
     for (const unsub of [unsubChatDone, unsubTaskDone]) unsub();
     signalWatcher.stop();
-    for (const svc of [loginResume, workstreams, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind]) svc.dispose();
+    for (const svc of [loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), engineRegistry.disposeAll()]);
     storage.close();
     process.exit(0);

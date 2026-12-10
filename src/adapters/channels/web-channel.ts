@@ -46,6 +46,7 @@ const SSE_EVENTS: KithEventName[] = [
   'system.emergency_stop',
   'login.requested',
   'login.resolved',
+  'workstream.activity',
 ];
 
 function projectSsePayload<K extends KithEventName>(event: K, payload: KithEventMap[K]): unknown {

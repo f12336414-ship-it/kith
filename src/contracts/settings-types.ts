@@ -137,7 +137,7 @@ export interface ObservabilitySettings {
 }
 
 export type SiteAuthMode = 'browser' | 'token';
-export type PersonaTonePreset = 'default' | 'patrick' | 'concise' | 'warm' | 'custom';
+export type PersonaTonePreset = 'default' | 'patrick' | 'worker' | 'concise' | 'warm' | 'custom';
 
 export interface PersonaSettings {
   assistantName: string;

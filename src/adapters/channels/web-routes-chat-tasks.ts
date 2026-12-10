@@ -5,6 +5,7 @@ import type {
   LoginRequestInput,
   LoginRequestRecord,
   LoginResolveResult,
+  TaskTraceView,
 } from '../../contracts/runtime-types.js';
 import type { ChatMessage, DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../../contracts/types.js';
 import { decodePathParam, type WebRouteModule } from './web-http.js';
@@ -25,6 +26,7 @@ export interface TaskRouteService {
   listTasks(limit?: number): TaskRecord[];
   dispatchTask(input: DispatchTaskInput): DispatchTaskResult | Promise<DispatchTaskResult>;
   cancelTask(taskId: string): Promise<{ cancelled: boolean; task: TaskRecord | null }>;
+  getTaskTrace?: (taskId: string) => TaskTraceView | null;
 }
 
 export interface ApprovalRouteService {
@@ -115,6 +117,13 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
       }
       if (method === 'POST' && /^\/api\/tasks\/[^/]+\/cancel$/.test(p)) {
         sendJson(200, await deps.tasks.cancelTask(decodePathParam(p.split('/')[3])));
+        return true;
+      }
+      if (method === 'GET' && /^\/api\/tasks\/[^/]+\/trace$/.test(p)) {
+        const id = decodePathParam(p.split('/')[3]);
+        const trace = deps.tasks.getTaskTrace?.(id) ?? null;
+        if (trace) sendJson(200, { trace });
+        else sendJson(404, { error: 'Task not found' });
         return true;
       }
       if (method === 'GET' && p === '/api/approvals') {

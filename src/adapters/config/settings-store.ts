@@ -80,7 +80,7 @@ const DEFAULT_PERSONA: PersonaSettings = {
   stylePrompt: '',
 };
 
-const VALID_TONE_PRESETS = new Set<PersonaTonePreset>(['default', 'patrick', 'concise', 'warm', 'custom']);
+const VALID_TONE_PRESETS = new Set<PersonaTonePreset>(['default', 'patrick', 'worker', 'concise', 'warm', 'custom']);
 
 function sanitizePersona(base: PersonaSettings, patch?: Partial<PersonaSettings>): PersonaSettings {
   if (!patch || typeof patch !== 'object') return base;

@@ -34,6 +34,8 @@ export interface SandboxTicketInput {
   allowNetwork?: boolean;
 }
 
+const HARD_DENY_REASONS = new Set(['访问敏感凭据/系统认证文件', '修改受保护文件']);
+
 function buildSandboxTicketKey(taskId: string, input: SandboxTicketInput): string {
   return `${taskId}\0${input.workDir}\0${Boolean(input.allowNetwork)}\0${input.command}`;
 }
@@ -164,6 +166,12 @@ export class TaskApprovalGate {
       traceEvents.push({ step: 'permission_auto_approved', toolName: req.toolName, kind: req.kind });
       const allow = req.options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ?? req.options[0];
       if (allow) return { outcome: 'selected', optionId: allow.optionId };
+    } else if (HARD_DENY_REASONS.has(dangerReason)) {
+      traceEvents.push({ step: 'permission_auto_denied', toolName: req.toolName, kind: req.kind, reason: dangerReason });
+      const rejectOpt = req.options.find((o) => o.kind.startsWith('reject'));
+      return rejectOpt
+        ? { outcome: 'selected', optionId: rejectOpt.optionId }
+        : { outcome: 'cancelled', reason: '禁止直接访问 Kith 内部数据库、凭据或受保护文件，请改用 kith_* MCP 工具完成（无需打扰用户审批）。' };
     }
 
     const approvalId = `appr_${randomUUID().slice(0, 8)}`;

@@ -1,13 +1,14 @@
 import { ICONS } from './icons.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 
-const WORK_STATUS_LABELS = { active: '进行中', paused: '已暂停', done: '已完成', archived: '已归档' };
+const WORK_STATUS_LABELS = { active: '在办', paused: '已暂停', done: '已完成', archived: '已归档' };
 const WORK_STATUS_CLS = { active: 'badge-ok', paused: 'badge-warn', done: 'badge-ok', archived: '' };
 const AUTONOMY_LABELS = { full: '全自主', draft: '仅存草稿', manual: '手动' };
-const PHASE_LABELS = { ready: '就绪', running: '自主执行中', waiting_event: '监听待命中', waiting_user: '待你拍板', circuit_open: '已熔断暂停', done: '已结束' };
+const PHASE_LABELS = { ready: '工位待命中', running: '工位赶工中', waiting_event: '工位盯哨中', waiting_user: '举手等你拍板', circuit_open: '连干多轮歇口气', done: '已交差' };
 const PHASE_CLS = { running: 'badge-ok work-phase-running', waiting_event: '', waiting_user: 'badge-warn', circuit_open: 'badge-warn', ready: '', done: '' };
 const RUN_STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
 const ACTIVE_RUN_SET = new Set(['queued', 'running', 'waiting_approval', 'needs_human_check']);
+const KIND_ICON = { monitor: '👀', trigger: '⚡', tool: '🔧', task_status: '📌', receipt: '📬', chat: '💬' };
 
 const $ = (id) => document.getElementById(id);
 
@@ -23,7 +24,18 @@ function formatRelativeTime(iso) {
   return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-export function initWorkView({ api, showToast, openPreview, openWorkInChat, openPlanPromptInChat, onAfterMemoryChange }) {
+function renderWorkerDeskSvg(mood) {
+  const visorColor = mood === 'running' ? '#22c55e' : mood === 'waiting_user' ? '#f59e0b' : '#6366f1';
+  const mouthPath = mood === 'running' ? 'M19 23h10' : mood === 'waiting_user' ? 'M21 24q3-3 6 0' : 'M20 23q4 3 8 0';
+  const prop = mood === 'running'
+    ? '<rect x="11" y="29" width="26" height="9" rx="2" fill="var(--bg-surface)" stroke="var(--accent)" stroke-width="1.5"/><circle cx="24" cy="33.5" r="1.5" fill="var(--accent)"/>'
+    : mood === 'waiting_user'
+      ? '<circle cx="38" cy="11" r="4" fill="#f59e0b"/><path d="M38 15v8" stroke="#f59e0b" stroke-width="2" stroke-linecap="round"/>'
+      : '<rect x="12" y="30" width="24" height="7" rx="2" fill="var(--bg-surface)" stroke="var(--border)" stroke-width="1.5"/><circle cx="39" cy="33" r="3" fill="none" stroke="var(--text-muted)" stroke-width="1.4"/>';
+  return `<svg viewBox="0 0 48 48" width="38" height="38" aria-hidden="true"><rect x="13" y="10" width="22" height="17" rx="6" fill="var(--bg-surface)" stroke="${visorColor}" stroke-width="1.8"/><circle cx="20" cy="18" r="1.8" fill="${visorColor}"/><circle cx="28" cy="18" r="1.8" fill="${visorColor}"/><path d="${mouthPath}" fill="none" stroke="var(--text-main)" stroke-width="1.7" stroke-linecap="round"/>${prop}</svg>`;
+}
+
+export function initWorkView({ api, showToast, openPreview, openWorkInChat, openPlanPromptInChat, onAfterMemoryChange, detailDrawer }) {
   let latestWorkstreams = [];
   let latestTasks = [];
   let activeTab = 'streams';
@@ -114,13 +126,50 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
           <span class="field-hint">${escapeHtml(r.id)} · ${escapeHtml(r.kind)} · ${escapeHtml(formatRelativeTime(r.updatedAt))}</span>
         </div>
         <div class="row-actions">
+          <button type="button" class="btn btn-sm" data-trace="${escapeHtml(r.id)}">执行步骤</button>
           ${r.receipt?.artifactPath ? `<button type="button" class="btn btn-sm" data-art="${escapeHtml(r.receipt.artifactPath)}">查看结果</button>` : ''}
           ${canCancel ? `<button type="button" class="btn btn-sm btn-danger" data-cancel="${escapeHtml(r.id)}">取消</button>` : ''}
         </div>
       </div>`;
   };
 
+  const renderDeskBanner = () => {
+    const el = $('work-desk-banner');
+    if (!el) return;
+    const activeStreams = latestWorkstreams.filter((w) => w.status === 'active');
+    const running = activeStreams.filter((w) => w.phase === 'running');
+    const waitingUser = activeStreams.filter((w) => w.phase === 'waiting_user');
+    const watching = activeStreams.filter((w) => w.phase === 'waiting_event');
+    const mood = running.length ? 'running' : waitingUser.length ? 'waiting_user' : 'idle';
+    const headline = running.length
+      ? `工位赶工中：正在推进「${running[0].title}」`
+      : waitingUser.length
+        ? `举手等你拍板：「${waitingUser[0].title}」等你确认`
+        : watching.length
+          ? `盯哨值班中：${watching.length} 个工位正在 0-Token 监听新动态`
+          : activeStreams.length
+            ? `工位在线待命：已接管 ${activeStreams.length} 项长期作业`
+            : '打工人刚到工位，等你分配第一份长期作业';
+    const latestOne = activeStreams.map((w) => w.latestActivity).filter(Boolean).sort((a, b) => b.at.localeCompare(a.at))[0];
+    const sub = latestOne ? `最近动作 (${formatRelativeTime(latestOne.at)})：${latestOne.summary}` : '随时点下方「查看工位详情」看每份作业的聊天记录、巡检心跳和工具步骤。';
+    el.innerHTML = `
+      <div class="work-desk-who">
+        <div class="worker-avatar">${renderWorkerDeskSvg(mood)}</div>
+        <div class="work-desk-copy">
+          <strong>${escapeHtml(headline)}</strong>
+          <span class="muted small">${escapeHtml(sub)}</span>
+        </div>
+      </div>
+      <div class="work-desk-stats">
+        <span class="desk-stat-chip">在办<strong>${activeStreams.length}</strong></span>
+        <span class="desk-stat-chip">赶工<strong>${running.length}</strong></span>
+        <span class="desk-stat-chip">盯哨<strong>${watching.length}</strong></span>
+        <span class="desk-stat-chip">待拍板<strong>${waitingUser.length}</strong></span>
+      </div>`;
+  };
+
   const renderWorkstreams = () => {
+    renderDeskBanner();
     const activeStreams = latestWorkstreams.filter((w) => w.status === 'active');
     const archivedCount = latestWorkstreams.filter((w) => w.status === 'done' || w.status === 'archived').length;
     $('badge-work').textContent = String(activeStreams.length);
@@ -166,6 +215,9 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
         ? `<div class="stack-list">${ws.recentRuns.map(renderRunRow).join('')}</div>`
         : '<p class="muted small">暂无关联的后台执行记录。</p>';
       const isRunning = ws.phase === 'running';
+      const live = ws.latestActivity;
+      const liveText = live ? `${KIND_ICON[live.kind] || '•'} 刚干了啥 (${formatRelativeTime(live.at)})：${live.summary}` : '工位暂未产生最近动作（点右侧可查历史记录）';
+      const chatCount = ws.chatMessageCount ?? 0;
       return `
         <article class="card work-card" data-work-slug="${escapeHtml(ws.slug)}">
           <div class="work-card-head">
@@ -181,6 +233,14 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
           </div>
 
           ${waitBannerHtml}
+
+          <div class="work-live-strip" data-live-slug="${escapeHtml(ws.slug)}">
+            <div class="work-live-text"><span>${escapeHtml(liveText)}</span></div>
+            <div class="row-actions">
+              <button type="button" class="artifact-chip" data-ws-detail="${escapeHtml(ws.slug)}" data-ws-detail-tab="chat">💬 聊过 ${chatCount} 条</button>
+              <button type="button" class="artifact-chip" data-ws-detail="${escapeHtml(ws.slug)}" data-ws-detail-tab="activity">📋 工位动态</button>
+            </div>
+          </div>
 
           <div class="work-grid-2">
             <div class="work-kv">
@@ -214,8 +274,9 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
           </details>
 
           <div class="work-card-foot">
-            <button type="button" class="btn btn-sm btn-primary" data-ws-trigger="${escapeHtml(ws.slug)}" ${isRunning ? 'disabled' : ''}>${isRunning ? '自主执行中...' : '立即跑一轮'}</button>
-            <button type="button" class="btn btn-sm" data-ws-continue="${escapeHtml(ws.slug)}">在对话中介入</button>
+            <button type="button" class="btn btn-sm btn-primary" data-ws-trigger="${escapeHtml(ws.slug)}" ${isRunning ? 'disabled' : ''}>${isRunning ? '工位赶工中...' : '立即跑一轮'}</button>
+            <button type="button" class="btn btn-sm" data-ws-detail="${escapeHtml(ws.slug)}" data-ws-detail-tab="activity">查看工位详情</button>
+            <button type="button" class="btn btn-sm" data-ws-continue="${escapeHtml(ws.slug)}">去对话介入</button>
             <button type="button" class="btn btn-sm" data-ws-edit="${escapeHtml(ws.slug)}">编辑计划</button>
             <button type="button" class="btn btn-sm" data-ws-toggle-pause="${escapeHtml(ws.slug)}">${ws.status === 'paused' ? '恢复进行' : '暂停'}</button>
             <button type="button" class="btn btn-sm" data-ws-toggle-archive="${escapeHtml(ws.slug)}">${ws.status === 'archived' ? '恢复显示' : '归档'}</button>
@@ -251,10 +312,22 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
       const d = await api(`/api/artifacts?path=${encodeURIComponent(b.dataset.art)}`);
       openPreview(d.path, d.content, d.path.endsWith('.md') ? 'markdown' : 'text');
     }));
+    root.querySelectorAll('[data-trace]').forEach((b) => b.addEventListener('click', async () => {
+      const { trace } = await api(`/api/tasks/${encodeURIComponent(b.dataset.trace)}/trace`);
+      const lines = [];
+      if (trace.checkpoint) lines.push(`最新检查点: [${trace.checkpoint.stage || ''}] ${trace.checkpoint.detail || ''}`);
+      for (const ev of trace.traceEvents || []) {
+        lines.push(`${ev.at || ''} [${ev.step || 'step'}] ${ev.title || ev.detail || ev.error || JSON.stringify(ev)}`);
+      }
+      openPreview(`执行步骤 (${b.dataset.trace})`, lines.join('\n') || '暂无步骤记录。', 'text');
+    }));
   };
 
   const bindWorkstreamActions = (root) => {
     bindRunRowActions(root);
+    root.querySelectorAll('[data-ws-detail]').forEach((b) => b.addEventListener('click', () => {
+      detailDrawer?.open(b.dataset.wsDetail, b.dataset.wsDetailTab || 'activity');
+    }));
     root.querySelectorAll('[data-ws-trigger]').forEach((b) => b.addEventListener('click', async () => {
       const slug = b.dataset.wsTrigger;
       const r = await api(`/api/workstreams/${encodeURIComponent(slug)}/trigger`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -368,5 +441,18 @@ export function initWorkView({ api, showToast, openPreview, openWorkInChat, open
     await refresh();
   });
 
-  return { refresh, selectTab };
+  function handleLiveActivity(ev) {
+    if (!ev?.slug || !ev.item) return;
+    const ws = latestWorkstreams.find((w) => w.slug === ev.slug);
+    if (ws) {
+      ws.latestActivity = ev.item;
+      if (ev.item.kind === 'chat') ws.chatMessageCount = (ws.chatMessageCount || 0) + 1;
+      const strip = document.querySelector(`.work-live-strip[data-live-slug="${CSS.escape(ev.slug)}"] .work-live-text span`);
+      if (strip) strip.textContent = `${KIND_ICON[ev.item.kind] || '•'} 刚干了啥 (${formatRelativeTime(ev.item.at)})：${ev.item.summary}`;
+      renderDeskBanner();
+    }
+    detailDrawer?.onActivityEvent(ev);
+  }
+
+  return { refresh, selectTab, handleLiveActivity };
 }

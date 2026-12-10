@@ -38,7 +38,10 @@ const FORBIDDEN_WORKSPACE_ROOTS = new Set([
 ]);
 const VALID_TOOL_ID_RE = /^[a-zA-Z0-9._:/-]+$/;
 const SAFE_PATH_CHARS_RE = /^[\p{L}\p{N}._:\\/ -]+$/u;
-const PATH_INPUT_KEYS = ['path', 'file_path', 'target', 'TargetFile', 'destination', 'AbsolutePath', 'workDir', 'cwd', 'dir', 'directory', 'searchPath'];
+const PATH_INPUT_KEY_SET = new Set([
+  'path', 'file_path', 'filepath', 'target', 'targetfile', 'targetpath',
+  'destination', 'absolutepath', 'workdir', 'cwd', 'dir', 'directory', 'searchpath',
+]);
 
 export function parseToolIdentifier(rawToolName: string): { server: string | null; tool: string } | null {
   const trimmed = rawToolName.trim();
@@ -90,9 +93,13 @@ export function extractCommandText(req: PermissionRequest): string {
 function extractTargetPathList(req: PermissionRequest): string[] {
   if (!req.rawInput || typeof req.rawInput !== 'object' || Array.isArray(req.rawInput)) return [];
   const raw = req.rawInput as Record<string, unknown>;
-  return PATH_INPUT_KEYS
-    .map((k) => (typeof raw[k] === 'string' ? raw[k].trim() : ''))
-    .filter(Boolean);
+  const out: string[] = [];
+  for (const [key, val] of Object.entries(raw)) {
+    if (PATH_INPUT_KEY_SET.has(key.toLowerCase()) && typeof val === 'string' && val.trim()) {
+      out.push(val.trim());
+    }
+  }
+  return out;
 }
 
 export function extractTargetPaths(req: PermissionRequest): string {

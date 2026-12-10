@@ -3,6 +3,7 @@ import type { EventBusPort } from '../contracts/events.js';
 import type { ArtifactStorePort, NotifierPort, ProactiveQueryPort, ProactiveRepo, SandboxPort, TaskQueryPort } from '../contracts/ports.js';
 import type { ProactiveSignalInput, UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/runtime-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
+import { WorkstreamActivityTracker } from './workstream-activity.js';
 import { WorkstreamMonitorRunner } from './workstream-monitor.js';
 import { parseWorkstreamNextAction } from './workstream-protocol.js';
 import { WorkstreamService } from './workstream-service.js';
@@ -21,6 +22,7 @@ export interface WorkstreamTriggerOptions {
 export interface WorkstreamRuntimeDeps {
   workspaceDir: string;
   workstreams: WorkstreamService;
+  activity?: WorkstreamActivityTracker;
   tasks: TaskQueryPort;
   proactive: ProactiveQueryPort;
   proactiveRepo: ProactiveRepo;
@@ -63,6 +65,7 @@ export class WorkstreamRuntime {
       proactiveRepo: deps.proactiveRepo,
       listMonitorTargets: () => deps.workstreams.listMonitorTargets(),
       onTrigger: (slug, summary, data) => this.triggerStep(slug, { source: 'monitor', summary, data }).accepted,
+      onMonitorTick: (slug, info) => deps.activity?.recordMonitorTick(slug, info),
     });
   }
 
@@ -142,6 +145,7 @@ export class WorkstreamRuntime {
         objective: opts.summary,
       },
     });
+    this.deps.activity?.recordTrigger(ws.slug, opts.source, opts.summary, task.id);
     return { accepted: true, task };
   }
 

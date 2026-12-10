@@ -13,6 +13,7 @@ export interface WorkstreamMonitorRunnerDeps {
   proactiveRepo: ProactiveRepo;
   listMonitorTargets: () => MonitorTarget[];
   onTrigger: (slug: string, summary: string, data?: unknown) => boolean;
+  onMonitorTick?: (slug: string, info: { script: string; ok: boolean; triggered: boolean; summary: string; durationMs: number; at: string }) => void;
 }
 
 export class WorkstreamMonitorRunner {
@@ -35,6 +36,8 @@ export class WorkstreamMonitorRunner {
       const resolved = resolveMonitorCommand(ws.monitor);
       if (!resolved) continue;
 
+      const startedAt = Date.now();
+      const script = path.basename(ws.monitor);
       try {
         const res = await this.deps.sandbox.exec({
           workDir: this.deps.workspaceDir,
@@ -47,13 +50,38 @@ export class WorkstreamMonitorRunner {
             { hostDir: artifactsDir, containerDir: '/work/artifacts' },
           ],
         });
-        if (res.timedOut || res.exitCode !== 0) continue;
+        const durationMs = Date.now() - startedAt;
+        const at = new Date(startedAt + durationMs).toISOString();
+        if (res.timedOut || res.exitCode !== 0) {
+          const reason = res.timedOut ? '巡检超时' : `退出码 ${res.exitCode}`;
+          const errHint = res.stderr.trim().slice(0, 80);
+          this.deps.onMonitorTick?.(ws.slug, {
+            script, ok: false, triggered: false, durationMs, at,
+            summary: errHint ? `巡检异常 (${reason})：${errHint}` : `巡检异常 (${reason})`,
+          });
+          continue;
+        }
         const parsed = parseMonitorOutput(res.stdout, sha256);
-        if (!parsed) continue;
-        if (!this.deps.proactiveRepo.recordSignalIfNew(`wsmon:${ws.slug}`, 'monitor', parsed.cursor)) continue;
-        if (this.deps.onTrigger(ws.slug, parsed.summary, parsed.data)) triggered += 1;
-      } catch {
-        // Non-fatal monitor error.
+        if (!parsed) {
+          this.deps.onMonitorTick?.(ws.slug, {
+            script, ok: true, triggered: false, durationMs, at,
+            summary: '静默巡检完成，暂无新动态',
+          });
+          continue;
+        }
+        const isNew = this.deps.proactiveRepo.recordSignalIfNew(`wsmon:${ws.slug}`, 'monitor', parsed.cursor);
+        const didTrigger = isNew && this.deps.onTrigger(ws.slug, parsed.summary, parsed.data);
+        this.deps.onMonitorTick?.(ws.slug, {
+          script, ok: true, triggered: didTrigger, durationMs, at,
+          summary: didTrigger ? `巡检触发推进：${parsed.summary}` : '静默巡检完成，状态未变更',
+        });
+        if (didTrigger) triggered += 1;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.deps.onMonitorTick?.(ws.slug, {
+          script, ok: false, triggered: false, durationMs: Date.now() - startedAt, at: new Date().toISOString(),
+          summary: `巡检出错：${msg.slice(0, 80)}`,
+        });
       }
     }
     return triggered;

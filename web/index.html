@@ -131,14 +131,16 @@
         <div class="page-wrap">
           <div class="page-head">
             <div>
-              <h2>长期工作</h2>
-              <p class="muted">把跨多天、持续演进的运营与研发目标独立沉淀于此；单次后台试跑退居执行记录，不干扰主线判断。</p>
+              <h2>打工人办公工位</h2>
+              <p class="muted">每项长期作业都有专属工位、对话记录与实时动态，随时看清伙伴正在忙啥、刚干了啥、卡在哪。</p>
             </div>
             <div class="row-actions">
               <button type="button" id="btn-refresh-work" class="btn">刷新</button>
               <button type="button" id="btn-new-work" class="btn btn-primary">+ 新建工作</button>
             </div>
           </div>
+
+          <div id="work-desk-banner" class="work-desk-banner"></div>
 
           <div class="work-tabs-shell">
             <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="工作视图切换">
@@ -374,6 +376,32 @@
         <button type="button" id="btn-cancel-work-dialog" class="btn">取消</button>
         <button type="submit" class="btn btn-primary">保存</button>
       </div>
+    </form>
+  </dialog>
+
+  <!-- Workstream Detail Drawer Modal -->
+  <dialog id="work-detail-dialog" class="modal work-drawer" closedby="any" aria-labelledby="work-detail-title">
+    <div class="modal-head">
+      <div>
+        <h1 id="work-detail-title" class="drawer-title">工位详情</h1>
+        <div id="work-detail-sub" class="muted small"></div>
+      </div>
+      <div class="row-actions">
+        <button type="button" id="btn-work-detail-chat" class="btn btn-sm btn-primary">在主对话继续</button>
+        <button type="button" id="btn-work-detail-refresh" class="btn btn-sm">刷新</button>
+        <button type="button" id="btn-close-work-detail" class="icon-btn" aria-label="关闭工位详情"></button>
+      </div>
+    </div>
+    <div class="work-tablist drawer-tablist" role="tablist" aria-label="工位详情标签">
+      <button type="button" role="tab" class="work-tab" data-drawer-tab="activity" aria-selected="true">实时动态</button>
+      <button type="button" role="tab" class="work-tab" data-drawer-tab="chat" aria-selected="false">作业聊天</button>
+      <button type="button" role="tab" class="work-tab" data-drawer-tab="runs" aria-selected="false">执行步骤</button>
+      <button type="button" role="tab" class="work-tab" data-drawer-tab="plan" aria-selected="false">计划与产出</button>
+    </div>
+    <div id="work-detail-body" class="drawer-body"></div>
+    <form id="work-detail-chat-form" class="drawer-chat-foot hidden">
+      <input id="work-detail-chat-input" type="text" placeholder="直接给这个作业发指令或提问（存入该作业专属对话历史）..." />
+      <button type="submit" class="btn btn-primary btn-sm">发送</button>
     </form>
   </dialog>
 

@@ -7,8 +7,8 @@ export const SENSITIVE_PATH_RE =
   /(?:^|[\s"'/:\\])(?:\.ssh[\\/](?:id_[^\\/\s]+|authorized_keys|config)\b|secrets\.env\b|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'/:\\])|auth-profiles(?:[\\/]|$)|antigravity-oauth-token\b|oauth_creds\.json\b|\.credentials\.json\b|\.aws[\\/](?:credentials|config)\b|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.docker[\\/]config\.json\b|gh[\\/]hosts\.yml\b|\.kube[\\/]config\b|kith\.db(?:-(?:wal|shm))?\b|\/etc\/(?:shadow|sudoers)\b)/i;
 
 const DANGER_RULES: Array<[RegExp, string]> = [
-  [/\brm\s+(?:-[a-z]*[rf][a-z]*|--recursive|--force)\b/i, '破坏性删除命令'],
-  [/\brm\s+[^\n]*(?:^|\s)(?:\/(?:\s|$|\*)|~(?:\/|\s|$)|\/(?:etc|usr|var|home|boot|root)(?:\/|\s|$))/i, '删除系统/主目录路径'],
+  [/(?<![-\w/])rm\s+(?:-[a-z]*[rf][a-z]*|--recursive|--force)\b/i, '破坏性删除命令'],
+  [/(?<![-\w/])rm\s+(?:[^\n]*\s)?(?:\/(?:\s|$|\*)|~(?:\/|\s|$)|\/(?:etc|usr|var|home|boot|root)(?:\/|\s|$))/i, '删除系统/主目录路径'],
   [/\b(?:shred|wipefs|mkfs(?:\.[a-z0-9]+)?|fdisk|parted)\b|\bdd\s+if=/i, '磁盘/数据不可逆操作'],
   [/\bfind\b[^\n]*\s-(?:delete|exec(?:dir)?\s+(?:rm|shred|unlink)\b)/i, '批量查找删除'],
   [/\bremove-item\b[^\n]*-(?:recurse|force)\b|\b(?:del|erase)\s+\/[sfq]|\b(?:rd|rmdir)\s+\/[sq]/i, '破坏性删除命令'],

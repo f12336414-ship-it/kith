@@ -227,6 +227,38 @@ export interface WorkstreamRecord {
   artifacts: WorkstreamArtifact[];
   skills: SkillSummary[];
   nextWakeup: { topicKey: string; wakeAtIso: string; note: string } | null;
+  latestActivity?: WorkstreamActivityItem;
+  chatMessageCount?: number;
+}
+
+export type WorkstreamActivityKind = 'monitor' | 'trigger' | 'tool' | 'task_status' | 'receipt' | 'chat';
+
+export interface WorkstreamActivityItem {
+  id: string;
+  slug: string;
+  kind: WorkstreamActivityKind;
+  summary: string;
+  detail?: string;
+  taskId?: string;
+  status?: 'ok' | 'running' | 'warn' | 'error';
+  at: string;
+}
+
+export interface TaskTraceView {
+  taskId: string;
+  durationMs?: number;
+  checkpoint?: { stage?: string; detail?: string; updatedAt?: string };
+  traceEvents: Array<Record<string, unknown>>;
+}
+
+export interface WorkstreamDetailRecord {
+  workstream: WorkstreamRecord;
+  scopeId: string;
+  chatMessages: Array<{ id: string; role: 'user' | 'assistant' | 'system'; content: string; artifactPath?: string; createdAt: string }>;
+  scopeSummary?: string;
+  scopeSummaryUpdatedAt?: string;
+  activity: WorkstreamActivityItem[];
+  lastMonitor?: WorkstreamActivityItem | null;
 }
 
 export interface CreateWorkstreamInput {

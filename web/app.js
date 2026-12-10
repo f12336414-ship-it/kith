@@ -2,11 +2,12 @@ import { ICONS } from './icons.js';
 import { initLoginModal } from './login-modal.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { initSettingsModal } from './settings-ui.js';
+import { initWorkDetailDrawer } from './work-detail-drawer.js';
 import { initWorkView } from './work-ui.js';
 
 const STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
 const ENGINE_LABELS = { 'acp:agy': 'Antigravity CLI', 'acp:gemini': 'Gemini CLI', 'acp:codex': 'Codex CLI', 'acp:claude': 'Claude CLI' };
-const PERSONA_LABELS = { default: '默认', patrick: '派大星', concise: '极简', warm: '温和', custom: '自定义' };
+const PERSONA_LABELS = { default: '默认', patrick: '派大星', worker: '打工人', concise: '极简', warm: '温和', custom: '自定义' };
 
 const $ = (id) => document.getElementById(id);
 const activeBubbles = new Map();
@@ -98,6 +99,7 @@ function hydrateIcons() {
   $('btn-close-settings').innerHTML = ICONS.close;
   $('btn-close-preview').innerHTML = ICONS.close;
   $('btn-close-login').innerHTML = ICONS.close;
+  if ($('btn-close-work-detail')) $('btn-close-work-detail').innerHTML = ICONS.close;
   document.querySelectorAll('[data-icon]').forEach((el) => { el.innerHTML = ICONS[el.dataset.icon] || ''; });
 }
 
@@ -465,20 +467,30 @@ const settingsModal = initSettingsModal(api, refreshStatus, showToast, (rec) => 
   void refreshApprovals();
   loginModal.openRequest(rec);
 });
+const openWorkInChat = async (ws) => {
+  switchView('chat');
+  activeScopeId = `ws:${ws.slug}`;
+  await refreshHistory();
+  await refreshScopes();
+  const input = $('chat-input');
+  input.placeholder = `在「${ws.title}」工作会话中继续推进...`;
+  input.focus();
+  showToast(`已切换到工作会话「${ws.title}」`);
+};
+const detailDrawer = initWorkDetailDrawer({
+  dialog: $('work-detail-dialog'),
+  api,
+  showToast,
+  openPreview,
+  openWorkInChat,
+  wireLightDismissFallback,
+});
 const workView = initWorkView({
   api,
   showToast,
   openPreview,
-  openWorkInChat: async (ws) => {
-    switchView('chat');
-    activeScopeId = `ws:${ws.slug}`;
-    await refreshHistory();
-    await refreshScopes();
-    const input = $('chat-input');
-    input.placeholder = `在「${ws.title}」工作会话中继续推进...`;
-    input.focus();
-    showToast(`已切换到工作会话「${ws.title}」`);
-  },
+  detailDrawer,
+  openWorkInChat,
   openPlanPromptInChat: () => {
     switchView('chat');
     const input = $('chat-input');
@@ -703,9 +715,13 @@ function bindSseStream(stream) {
       }
     }
     void Promise.all([refreshStatus(), refreshScopes()]);
+    if (scopeId?.startsWith('ws:')) detailDrawer.refreshIfOpen(scopeId.slice(3));
+  });
+  stream.addEventListener('workstream.activity', (e) => {
+    workView.handleLiveActivity(JSON.parse(e.data));
   });
   stream.addEventListener('task.created', () => workView.refresh());
-  stream.addEventListener('task.updated', () => Promise.all([workView.refresh(), refreshStatus()]));
+  stream.addEventListener('task.updated', () => { detailDrawer.refreshIfOpen(); void Promise.all([workView.refresh(), refreshStatus()]); });
   stream.addEventListener('task.completed', (e) => {
     const { receipt } = JSON.parse(e.data);
     appendBubble('meta', `后台任务 ${receipt.taskId} ${STATUS_LABELS[receipt.status] || receipt.status}：${receipt.summary.slice(0, 100)}`);

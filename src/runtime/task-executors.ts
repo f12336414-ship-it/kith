@@ -152,14 +152,41 @@ export async function executeWorkerTask(
       `Payload: ${JSON.stringify(payload)}`,
       `You have Task Lane access to kith-core tools (${toolList}) and enabled external MCPs.`,
       'When a website requires login, QR scan, SMS verification, or CAPTCHA, call `kith_request_login` with `waitForCompletion: true` so Kith opens the login modal and dedicated browser directly—never tell the user to run Chrome CLI commands manually, and never fabricate results or bypass login/CAPTCHA.',
+      'NEVER read or query kith.db, secrets.env, auth-profiles, or config/ via shell/sqlite3/python; always use kith_* MCP tools (kith_memory_search, kith_inspect_task, kith_email_*, kith_context_*). Do NOT run manual docker run to test monitor scripts; Kith runs monitors automatically and logs results to workstream activity.',
       ...(deps.hooks?.enrichPrompt?.(task, payload) ?? []),
     ];
     if (loadedSkills.length > 0) {
       promptParts.push(`Loaded Skills:\n${loadedSkills.map((s) => `### ${s.name}\n${s.content}`).join('\n\n')}`);
     }
+    let thoughtBuf = '';
+    let lastThoughtAt = 0;
+    let thoughtSteps = 0;
+    let toolSteps = 0;
     const res = await session.prompt(promptParts.join('\n\n'), {
       onToolUpdate: (_tid, title, status) => {
-        deps.eventBus.emit('task.progress', { taskId: task.id, stage: 'tool', detail: `${title} (${status})` });
+        const detail = `${title} (${status})`;
+        const nowIso = new Date().toISOString();
+        if (toolSteps < 120) {
+          toolSteps += 1;
+          traceEvents.push({ step: 'tool', at: nowIso, title, status });
+        }
+        deps.taskRepo.updateCheckpoint(task.id, JSON.stringify({ stage: 'tool', detail, updatedAt: nowIso }));
+        deps.eventBus.emit('task.progress', { taskId: task.id, stage: 'tool', detail });
+      },
+      onThoughtDelta: (delta) => {
+        if (!delta) return;
+        thoughtBuf += delta;
+        const now = Date.now();
+        if (now - lastThoughtAt < 2500 || thoughtBuf.trim().length < 24) return;
+        const clean = redactSecrets(thoughtBuf).replace(/\s+/g, ' ').trim().slice(0, 90);
+        thoughtBuf = '';
+        lastThoughtAt = now;
+        if (!clean) return;
+        if (thoughtSteps < 15) {
+          thoughtSteps += 1;
+          traceEvents.push({ step: 'thought', at: new Date(now).toISOString(), detail: clean });
+        }
+        deps.eventBus.emit('task.progress', { taskId: task.id, stage: 'thought', detail: clean });
       },
     });
     deps.billing.record({

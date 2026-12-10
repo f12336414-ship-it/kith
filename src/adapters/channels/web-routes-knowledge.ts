@@ -3,6 +3,7 @@ import type {
   CreateWorkstreamInput,
   UpdateWorkstreamInput,
   WorkstreamAutonomy,
+  WorkstreamDetailRecord,
   WorkstreamRecord,
 } from '../../contracts/runtime-types.js';
 import type { MemoryHistoryEntry } from '../../contracts/settings-types.js';
@@ -27,6 +28,7 @@ export interface MemoryRouteService {
 
 export interface WorkstreamRouteService {
   listWorkstreams(): WorkstreamRecord[];
+  getWorkstreamDetail?(slug: string): WorkstreamDetailRecord | null;
   createWorkstream(input: CreateWorkstreamInput): WorkstreamRecord;
   updateWorkstream(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null;
   triggerWorkstream?(slug: string, note?: string): { accepted: boolean; reason?: string; task?: TaskRecord };
@@ -169,6 +171,17 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
         } catch (err) {
           sendJson(400, { error: err instanceof Error ? err.message : String(err) });
         }
+        return true;
+      }
+      if (method === 'GET' && /^\/api\/workstreams\/[^/]+\/detail$/.test(p)) {
+        if (!deps.workstreams?.getWorkstreamDetail) {
+          sendJson(501, { error: 'Workstream detail handler unavailable' });
+          return true;
+        }
+        const slug = decodePathParam(p.split('/')[3]);
+        const detail = deps.workstreams.getWorkstreamDetail(slug);
+        if (detail) sendJson(200, { detail });
+        else sendJson(404, { error: 'Workstream not found' });
         return true;
       }
       if (method === 'PATCH' && /^\/api\/workstreams\/[^/]+$/.test(p)) {

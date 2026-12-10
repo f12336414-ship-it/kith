@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { workstreamScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type {
   ArtifactStorePort,
+  MessageRepo,
   ProactiveQueryPort,
   ProjectMemoryPort,
   SkillLoaderPort,
@@ -13,8 +15,11 @@ import type {
 import type {
   CreateWorkstreamInput,
   UpdateWorkstreamInput,
+  WorkstreamActivityItem,
+  WorkstreamDetailRecord,
   WorkstreamRecord,
 } from '../contracts/runtime-types.js';
+import { WorkstreamActivityTracker } from './workstream-activity.js';
 import { serializeFrontmatter } from '../domain/memory/frontmatter.js';
 import {
   STATUS_ORDER,
@@ -36,6 +41,8 @@ export interface WorkstreamServiceDeps {
   proactive: ProactiveQueryPort;
   skills: SkillLoaderPort;
   workstreamRepo: WorkstreamRepo;
+  activity?: WorkstreamActivityTracker;
+  messageRepo?: MessageRepo;
   eventBus?: EventBusPort;
 }
 
@@ -109,13 +116,15 @@ export class WorkstreamService {
     const linkedMap = new Map(this.deps.tasks.listTasksByIds(allLinkedIds).map((t) => [t.id, t]));
     const allSkills = this.deps.skills.listSkills();
     const topics = this.deps.proactive.listState().topics;
+    const scopeStats = new Map((this.deps.messageRepo?.listScopeStats?.() ?? []).map((s) => [s.scopeId, s.messageCount]));
 
     return entries
       .map((entry) => {
         const explicitTasks = (linkedBySlug.get(entry.slug.toLowerCase()) ?? [])
           .map((id) => linkedMap.get(id))
           .filter((t): t is NonNullable<typeof t> => Boolean(t));
-        return buildWorkstreamRecord(entry, explicitTasks, allSkills, topics, this.deps.artifacts);
+        const ws = buildWorkstreamRecord(entry, explicitTasks, allSkills, topics, this.deps.artifacts);
+        return this.enrichWorkstream(ws, scopeStats.get(workstreamScopeId(ws.slug)) ?? 0);
       })
       .sort(
         (a, b) =>
@@ -134,7 +143,47 @@ export class WorkstreamService {
     const linkedTasks = this.deps.tasks.listTasksByIds(linkedIds);
     const allSkills = this.deps.skills.listSkills();
     const topics = this.deps.proactive.listState().topics;
-    return buildWorkstreamRecord(entry, linkedTasks, allSkills, topics, this.deps.artifacts);
+    const ws = buildWorkstreamRecord(entry, linkedTasks, allSkills, topics, this.deps.artifacts);
+    const stat = this.deps.messageRepo?.listScopeStats?.().find((s) => s.scopeId === workstreamScopeId(ws.slug));
+    return this.enrichWorkstream(ws, stat?.messageCount ?? 0);
+  }
+
+  getWorkstreamDetail(slug: string): WorkstreamDetailRecord | null {
+    const ws = this.getWorkstream(slug);
+    if (!ws) return null;
+    const scopeId = workstreamScopeId(ws.slug);
+    const chatMessages = (this.deps.messageRepo?.listRecent(60, scopeId) ?? []).map((m) => ({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      artifactPath: m.artifactPath,
+      createdAt: m.createdAt,
+    }));
+    const scopeCtx = this.deps.messageRepo?.getScopeContext?.(scopeId);
+    const live = this.deps.activity?.listForSlug(ws.slug, 40) ?? [];
+    const seenTasks = new Set(live.filter((a) => a.taskId && a.kind === 'receipt').map((a) => a.taskId));
+    const historical: WorkstreamActivityItem[] = ws.recentRuns
+      .filter((r) => !seenTasks.has(r.id))
+      .map((r) => ({
+        id: `hist-${r.id}`,
+        slug: ws.slug,
+        kind: r.receipt ? 'receipt' : 'task_status',
+        taskId: r.id,
+        status: r.status === 'done' ? 'ok' : r.status === 'failed' ? 'error' : r.status === 'waiting_approval' || r.status === 'needs_human_check' ? 'warn' : 'running',
+        summary: r.receipt?.summary ? r.receipt.summary.slice(0, 180) : `[${r.status}] ${r.title}`,
+        detail: r.receipt?.artifactPath,
+        at: r.receipt?.finishedAt || r.updatedAt,
+      }));
+    const activity = [...live, ...historical].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50);
+    return {
+      workstream: ws,
+      scopeId,
+      chatMessages,
+      scopeSummary: scopeCtx?.summaryText || undefined,
+      scopeSummaryUpdatedAt: scopeCtx?.updatedAt,
+      activity,
+      lastMonitor: this.deps.activity?.getLastMonitor(ws.slug) ?? null,
+    };
   }
 
   createWorkstream(input: CreateWorkstreamInput): WorkstreamRecord {
@@ -214,5 +263,22 @@ export class WorkstreamService {
   private syncSingleFromMemory(slug: string): void {
     const entry = this.deps.memory.getProjectEntry(slug);
     if (entry) this.deps.workstreamRepo.upsert(extractWorkstreamMetaRow(entry));
+  }
+
+  private enrichWorkstream(ws: WorkstreamRecord, chatMessageCount: number): WorkstreamRecord {
+    let latest = this.deps.activity?.getLatest(ws.slug);
+    if (!latest && ws.recentRuns.length > 0) {
+      const r = ws.recentRuns[0];
+      latest = {
+        id: `hist-${r.id}`,
+        slug: ws.slug,
+        kind: r.receipt ? 'receipt' : 'task_status',
+        taskId: r.id,
+        status: r.status === 'done' ? 'ok' : r.status === 'failed' ? 'error' : r.status === 'waiting_approval' || r.status === 'needs_human_check' ? 'warn' : 'running',
+        summary: r.receipt?.summary ? r.receipt.summary.replace(/\s+/g, ' ').slice(0, 140) : r.title,
+        at: r.receipt?.finishedAt || r.updatedAt,
+      };
+    }
+    return { ...ws, latestActivity: latest, chatMessageCount };
   }
 }
