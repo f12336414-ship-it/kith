@@ -83,7 +83,7 @@ async function bootstrap(): Promise<void> {
   const sandbox = new WslDockerSandbox(settings.get().sandbox);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets)]);
   const locks = new ResourceLockManager(storage.locks);
-  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.workstreams);
+  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.workstreams, storage.approvals);
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, storage.evolution, sandbox, eventBus);
   const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus);
   const workstreamActivity = new WorkstreamActivityTracker({

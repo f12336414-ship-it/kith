@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { EventBusPort } from '../contracts/events.js';
-import type { TaskRepo, WorkstreamRepo } from '../contracts/ports.js';
+import type { ApprovalRepo, TaskRepo, WorkstreamRepo } from '../contracts/ports.js';
 import type { DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../contracts/types.js';
 import { CircuitBreaker } from '../kernel/circuit-breaker.js';
 import { redactSecrets } from '../kernel/dlp.js';
@@ -11,7 +11,8 @@ export class TaskStoreService {
     private readonly taskRepo: TaskRepo,
     private readonly eventBus: EventBusPort,
     private readonly breaker = new CircuitBreaker(),
-    private readonly workstreamRepo?: WorkstreamRepo
+    private readonly workstreamRepo?: WorkstreamRepo,
+    private readonly approvalRepo?: ApprovalRepo
   ) {}
 
   reconcileOnStartup(): { recoveredIds: string[]; needsCheckIds: string[] } {
@@ -40,6 +41,11 @@ export class TaskStoreService {
           status: 'queued',
           summary: 'Re-queued idempotent task after restart.',
         });
+      }
+    }
+    if (this.approvalRepo) {
+      for (const appr of this.approvalRepo.listPending()) {
+        this.approvalRepo.resolve(appr.id, 'denied', 'Cleared orphaned approval after service restart');
       }
     }
     return { recoveredIds, needsCheckIds };

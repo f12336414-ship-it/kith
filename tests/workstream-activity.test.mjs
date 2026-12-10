@@ -390,6 +390,23 @@ test('Permission classification eliminates false-positive approvals and auto-den
     assert.equal(approvalEvents.length, 1);
     await gate.resolve(approvalEvents[0].approvalId, 'denied');
     await dangerP;
+
+    storage.approvals.create({
+      id: 'appr_orphan_1',
+      taskId: t.id,
+      toolName: 'run_command',
+      title: '[stale] old approval',
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    });
+    assert.equal(storage.approvals.listPending().length, 1);
+    const startupTasks = new TaskStoreService(storage.tasks, bus, undefined, storage.workstreams, storage.approvals);
+    startupTasks.reconcileOnStartup();
+    assert.equal(storage.approvals.listPending().length, 0);
+    const clearedAppr = storage.approvals.getById('appr_orphan_1');
+    assert.equal(clearedAppr?.status, 'denied');
+    assert.equal(clearedAppr?.decisionReason, 'Cleared orphaned approval after service restart');
+
     gate.dispose();
     storage.close();
   });
