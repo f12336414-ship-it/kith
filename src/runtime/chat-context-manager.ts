@@ -107,9 +107,7 @@ export class ChatContextManager implements ContextLookupPort {
 
   getHistory(limit = 50, rawScopeId?: string): ChatMessage[] {
     const scopeId = normalizeScopeId(rawScopeId ?? this.activeScopeId);
-    const ctxState = this.deps.messageRepo.getScopeContext?.(scopeId);
-    const afterIso = scopeId === DEFAULT_CHAT_SCOPE ? ctxState?.windowStartAt : undefined;
-    return this.deps.messageRepo.listRecent(limit, scopeId, afterIso);
+    return this.deps.messageRepo.listRecent(limit, scopeId);
   }
 
   buildScopeBootstrapData(scopeId: string, excludeMsgId?: string) {

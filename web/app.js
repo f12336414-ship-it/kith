@@ -403,12 +403,30 @@ async function refreshHistory() {
   activeScopeId = data.scopeId || activeScopeId;
   currentScopeContext = data.context || null;
   activeBubbles.clear();
-  $('chat-log').innerHTML = '';
-  for (const m of data.messages || []) {
+  const logEl = $('chat-log');
+  logEl.innerHTML = '';
+  const msgs = data.messages || [];
+  const winStart = activeScopeId === 'main' ? currentScopeContext?.windowStartAt : null;
+  let dividerInserted = false;
+  const appendTopicDivider = () => {
+    const div = document.createElement('div');
+    div.className = 'topic-divider';
+    div.innerHTML = '<span>新话题起点 · 以上历史不自动带入模型（省 Token）</span>';
+    logEl.appendChild(div);
+    dividerInserted = true;
+  };
+  for (let i = 0; i < msgs.length; i += 1) {
+    const m = msgs[i];
+    if (winStart && !dividerInserted && i > 0 && m.createdAt >= winStart) appendTopicDivider();
     appendBubble(m.role === 'system' ? 'meta' : m.role, m.content, m.id);
+  }
+  if (winStart && !dividerInserted && msgs.length > 0 && msgs[msgs.length - 1].createdAt < winStart) {
+    appendTopicDivider();
   }
   updateWelcomeVisibility();
   renderScopeBar();
+  const scroller = $('chat-scroll');
+  if (scroller && msgs.length > 0) scroller.scrollTop = scroller.scrollHeight;
 }
 
 async function refreshMemory() {

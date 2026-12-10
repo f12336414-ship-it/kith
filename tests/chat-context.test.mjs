@@ -474,7 +474,7 @@ test('Chinese search uses FTS5 trigram (>=3 chars) and strictly 512-row bounded 
   });
 });
 
-test('Short continuation exemption keeps topic window, while >2h new topic and /new isolate display window', async () => {
+test('Short continuation exemption keeps topic window, while >2h new topic and /new isolate LLM window without hiding UI history', async () => {
   await withTempWorkspace(async (ws) => {
     const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
@@ -521,7 +521,8 @@ test('Short continuation exemption keeps topic window, while >2h new topic and /
 
     const newTopicRes = await chat.startNewTopic('main');
     assert.ok(newTopicRes.windowStartAt);
-    assert.equal(chat.getHistory(20, 'main').length, 0);
+    assert.ok(chat.getHistory(20, 'main').length >= 3);
+    assert.equal(ctxMgr.buildScopeBootstrapData('main').recentConversation.length, 0);
     assert.ok(storage.messages.listRecent(20, 'main').length >= 3);
 
     await chat.dispose();
