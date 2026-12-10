@@ -30,6 +30,21 @@ function formatTraceStep(ev) {
   if (ev.step === 'error') {
     return `<div class="trace-step-row trace-step-err"><span class="trace-step-tag">❌ 异常</span><div class="trace-step-body">${escapeHtml(String(ev.error || ''))}</div>${at}</div>`;
   }
+  if (ev.step === 'permission_auto_approved') {
+    return `<div class="trace-step-row"><span class="trace-step-tag">✓ 放行</span><div class="trace-step-body">${escapeHtml(String(ev.toolName || 'tool'))}${ev.kind ? ` (${escapeHtml(String(ev.kind))})` : ''}</div>${at}</div>`;
+  }
+  if (ev.step === 'permission_auto_denied') {
+    return `<div class="trace-step-row"><span class="trace-step-tag">⛔ 拦截</span><div class="trace-step-body">${escapeHtml(String(ev.toolName || 'tool'))}${ev.reason ? ` · ${escapeHtml(String(ev.reason))}` : ''}</div>${at}</div>`;
+  }
+  if (ev.step === 'approval_paused' || ev.step === 'approval_resolved') {
+    const label = ev.step === 'approval_paused' ? '⏸ 待审' : '✔ 审批';
+    const text = ev.title || ev.toolName || ev.decision || '';
+    return `<div class="trace-step-row"><span class="trace-step-tag">${label}</span><div class="trace-step-body">${escapeHtml(String(text))}</div>${at}</div>`;
+  }
+  if (ev.step === 'start') {
+    const keys = Array.isArray(ev.resourceKeys) && ev.resourceKeys.length ? ev.resourceKeys.join(', ') : '无锁冲突';
+    return `<div class="trace-step-row"><span class="trace-step-tag">▶ 启动</span><div class="trace-step-body">${escapeHtml(keys)}</div>${at}</div>`;
+  }
   return `<div class="trace-step-row"><span class="trace-step-tag">• ${escapeHtml(String(ev.step || 'step'))}</span><div class="trace-step-body">${escapeHtml(JSON.stringify(ev))}</div>${at}</div>`;
 }
 

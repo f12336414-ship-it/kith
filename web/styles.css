@@ -438,10 +438,10 @@ dialog.work-drawer[open] { display: flex; flex-direction: column; }
 .drawer-chat-meta { display: flex; justify-content: space-between; gap: 12px; font-size: 11.5px; color: var(--text-muted); }
 .work-run-detail-card { gap: 8px; padding: 12px; }
 .trace-step-list { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--border); }
-.trace-step-row { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; padding: 5px 8px; border-radius: 7px; background: var(--bg-canvas); font-size: 12px; }
+.trace-step-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px 10px; align-items: baseline; padding: 6px 9px; border-radius: 7px; background: var(--bg-canvas); font-size: 12px; }
 .trace-step-err { border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border)); }
 .trace-step-tag { font-weight: 600; color: var(--text-muted); white-space: nowrap; }
-.trace-step-body { min-width: 0; word-break: break-word; color: var(--text-main); }
+.trace-step-body { min-width: 0; overflow-wrap: anywhere; word-break: break-word; color: var(--text-main); }
 .trace-raw { margin: 0; white-space: pre-wrap; font-size: 12.5px; color: var(--text-muted); }
 @media (prefers-reduced-motion: no-preference) {
   .work-details > summary::before { transition: rotate 0.2s; }
