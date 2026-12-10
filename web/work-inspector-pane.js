@@ -6,10 +6,11 @@ const RUN_STATUS_LABELS = {
   needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消',
 };
 const MOOD_META = {
-  working: { label: '💼 工作中', cls: 'badge-ok' },
-  slacking: { label: '🐟 摸鱼中', cls: 'badge-accent' },
-  sick: { label: '🤒 生病了', cls: 'badge-warn' },
+  working: { label: '干活中', cls: 'badge-mood-working' },
+  slacking: { label: '摸鱼中', cls: 'badge-mood-slacking' },
+  sick: { label: '生病了', cls: 'badge-mood-sick' },
 };
+const cleanText = (s) => String(s || '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[*`#>]+/g, '').replace(/\s+/g, ' ').trim();
 const KIND_ICON = { monitor: '👀', trigger: '⚡', tool: '🔧', task_status: '📌', receipt: '📬', chat: '💬' };
 
 function fmtTime(iso) {
@@ -76,7 +77,7 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
         <span class="activity-dot" aria-hidden="true">${KIND_ICON[a.kind] || '•'}</span>
         <div class="activity-content">
           <div class="activity-head">
-            <span class="activity-summary">${escapeHtml(a.summary)}</span>
+            <span class="activity-summary">${escapeHtml(cleanText(a.summary))}</span>
             <span class="field-hint">${escapeHtml(fmtTime(a.at))}</span>
           </div>
           ${a.detail ? `<div class="field-hint">${escapeHtml(a.detail)}</div>` : ''}

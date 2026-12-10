@@ -1,18 +1,18 @@
 import { ICONS } from './icons.js';
 import { escapeHtml } from './markdown.js';
-import { classifyWorkerMood, renderEmptyDeskSvg, renderHumanDeskScene } from './office-desk-scene.js';
+import { MOOD_PALETTE, classifyWorkerMood, renderEmptyDeskSvg, renderHumanDeskScene } from './office-desk-scene.js';
 
-const AUTONOMY_LABELS = { full: '全自主', draft: '仅存草稿', manual: '手动' };
-const MOOD_ZONES = [
-  { id: 'sick', title: '🤒 生病了（异常 / 等你处理）', emptyNote: '🎉 全员健康，暂无生病工位' },
-  { id: 'working', title: '💼 工作中（赶工 / 盯哨值班）', emptyNote: '💤 暂无正在赶工或盯哨的工位' },
-  { id: 'slacking', title: '🐟 摸鱼中（空闲待命 / 已暂停）', emptyNote: '🔥 无人摸鱼，全员满负荷工作中' },
-];
 const RUN_STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
 const ACTIVE_RUN_SET = new Set(['queued', 'running', 'waiting_approval', 'needs_human_check']);
-const KIND_ICON = { monitor: '👀', trigger: '⚡', tool: '🔧', task_status: '📌', receipt: '📬', chat: '💬' };
-
 const $ = (id) => document.getElementById(id);
+
+function cleanSummaryText(raw) {
+  return String(raw || '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*`#>]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 function formatRelativeTime(iso) {
   if (!iso) return '';
@@ -125,38 +125,27 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     }
   }
 
-  const renderOfficeDeskCard = (ws, seatIndex) => {
+  const renderOfficeDeskCard = (ws) => {
     const mood = classifyWorkerMood(ws);
+    const pal = MOOD_PALETTE[mood];
     const live = ws.latestActivity;
-    const bubbleText = live ? `${KIND_ICON[live.kind] || '•'} ${live.summary}` : (ws.waitReason || '工位待命，点击查看详情');
-    const bubbleTime = live ? formatRelativeTime(live.at) : formatRelativeTime(ws.updatedAt);
-    const platformsHtml = (ws.platforms || []).map((p) => `<span class="badge-pill">${escapeHtml(p)}</span>`).join('');
-    const chatCount = ws.chatMessageCount ?? 0;
+    const subText = cleanSummaryText(live?.summary || ws.waitReason || '空闲待命中') || '空闲待命中';
+    const subTime = formatRelativeTime(live?.at || ws.updatedAt);
 
     return `
-      <article class="office-desk" data-work-slug="${escapeHtml(ws.slug)}" data-selected="${selectedSlug === ws.slug}">
-        <div class="desk-stage">
-          <div class="desk-speech-bubble mood-${mood}">
-            <span class="desk-speech-text">${escapeHtml(bubbleText)}</span>
-            <span class="desk-speech-time">${escapeHtml(bubbleTime)}</span>
-          </div>
-          ${renderHumanDeskScene(ws, seatIndex)}
-        </div>
-        <header class="desk-header">
-          <div class="desk-title-bar">
+      <article class="office-desk" data-work-slug="${escapeHtml(ws.slug)}" data-mood="${mood}" data-selected="${selectedSlug === ws.slug}">
+        <div class="desk-stage">${renderHumanDeskScene(ws)}</div>
+        <div class="desk-footer">
+          <div class="desk-title-row">
             <button type="button" class="desk-primary-btn" data-desk-select="${escapeHtml(ws.slug)}">
               <h3>${escapeHtml(ws.title)}</h3>
             </button>
+            <span class="desk-mood-tag"><span class="mood-dot dot-${mood}"></span>${pal.label}</span>
           </div>
-          <div class="desk-badges">
-            <span class="badge-pill">${escapeHtml(AUTONOMY_LABELS[ws.autonomy] || '全自主')}</span>
-            ${platformsHtml}
+          <div class="desk-meta-row">
+            <span class="desk-sub-text">${escapeHtml(subText)}</span>
+            <span class="desk-sub-time">${escapeHtml(subTime)}</span>
           </div>
-        </header>
-        <div class="desk-quick-stats">
-          <button type="button" class="artifact-chip" data-desk-select="${escapeHtml(ws.slug)}" data-desk-tab="chat">💬 ${chatCount}</button>
-          <button type="button" class="artifact-chip" data-desk-select="${escapeHtml(ws.slug)}" data-desk-tab="runs">⚡ ${ws.totalRunCount}</button>
-          <button type="button" class="artifact-chip" data-desk-select="${escapeHtml(ws.slug)}" data-desk-tab="plan">📄 ${ws.artifacts.length}</button>
         </div>
       </article>`;
   };
@@ -169,7 +158,7 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     $('count-work-streams').textContent = String(visible.length);
 
     const grouped = { sick: [], working: [], slacking: [] };
-    visible.forEach((ws, idx) => grouped[classifyWorkerMood(ws)].push({ ws, seatIndex: idx + 1 }));
+    visible.forEach((ws) => grouped[classifyWorkerMood(ws)].push(ws));
 
     $('mood-cnt-all').textContent = String(visible.length);
     $('mood-cnt-working').textContent = String(grouped.working.length);
@@ -180,31 +169,20 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     if (ordered.length === 0) {
       selectedSlug = null;
       inspectorPane?.clear();
-      $('workstreams-list').innerHTML = `<button type="button" class="office-desk office-desk-empty" id="btn-office-new-desk">${renderEmptyDeskSvg()}<strong>+ 开设第一个打工人专属工位</strong><span class="muted small">新增长期作业，左侧按工作/摸鱼/生病分区展示</span></button>`;
+      $('workstreams-list').innerHTML = `<button type="button" class="office-desk office-desk-empty" id="btn-office-new-desk">${renderEmptyDeskSvg()}<strong>+ 开设第一个工位</strong><span class="muted small">点击创建长期自动运行的工位</span></button>`;
       $('btn-office-new-desk')?.addEventListener('click', () => openWorkDialog());
       return;
     }
 
     if (!selectedSlug || !visible.some((w) => w.slug === selectedSlug)) {
-      selectedSlug = ordered[0].ws.slug;
+      selectedSlug = ordered[0].slug;
     }
 
-    const zonesToShow = moodFilter === 'all' ? MOOD_ZONES : MOOD_ZONES.filter((z) => z.id === moodFilter);
-    const zonesHtml = zonesToShow.map((zone) => {
-      const entries = grouped[zone.id];
-      const gridHtml = entries.length
-        ? `<div class="office-zone-grid">${entries.map((e) => renderOfficeDeskCard(e.ws, e.seatIndex)).join('')}</div>`
-        : `<p class="office-zone-empty">${zone.emptyNote}</p>`;
-      return `
-        <section class="office-zone zone-${zone.id}">
-          <div class="office-zone-head"><span>${zone.title}</span><span class="badge-pill">${entries.length}</span></div>
-          ${gridHtml}
-        </section>`;
-    }).join('');
-
+    const filtered = moodFilter === 'all' ? ordered : ordered.filter((ws) => classifyWorkerMood(ws) === moodFilter);
     const box = $('workstreams-list');
-    box.innerHTML = `${zonesHtml}<button type="button" class="office-desk office-desk-empty" id="btn-office-new-desk">${renderEmptyDeskSvg()}<strong>+ 开设新工位</strong></button>`;
-    $('btn-office-new-desk')?.addEventListener('click', () => openWorkDialog());
+    box.innerHTML = filtered.length
+      ? `<div class="office-desk-grid">${filtered.map(renderOfficeDeskCard).join('')}</div>`
+      : '<p class="office-zone-empty">当前筛选状态下暂无工位。</p>';
     box.querySelectorAll('[data-desk-select]').forEach((b) => b.addEventListener('click', () => {
       void selectDesk(b.dataset.deskSelect, b.dataset.deskTab || null);
     }));
@@ -325,12 +303,10 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
       if (ev.item.kind === 'chat') ws.chatMessageCount = (ws.chatMessageCount || 0) + 1;
       const desk = document.querySelector(`.office-desk[data-work-slug="${CSS.escape(ev.slug)}"]`);
       if (desk) {
-        const bText = desk.querySelector('.desk-speech-text');
-        const bTime = desk.querySelector('.desk-speech-time');
-        const bubble = desk.querySelector('.desk-speech-bubble');
-        if (bText) bText.textContent = `${KIND_ICON[ev.item.kind] || '•'} ${ev.item.summary}`;
-        if (bTime) bTime.textContent = formatRelativeTime(ev.item.at);
-        if (bubble) { bubble.classList.remove('bubble-pop'); void bubble.offsetWidth; bubble.classList.add('bubble-pop'); }
+        const sText = desk.querySelector('.desk-sub-text');
+        const sTime = desk.querySelector('.desk-sub-time');
+        if (sText) sText.textContent = cleanSummaryText(ev.item.summary) || '空闲待命中';
+        if (sTime) sTime.textContent = formatRelativeTime(ev.item.at);
       }
     }
     inspectorPane?.onActivityEvent(ev);

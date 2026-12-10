@@ -134,7 +134,7 @@
           <div class="page-head">
             <div>
               <h2>打工人办公室</h2>
-              <p class="muted">左侧按工位状态（工作 / 摸鱼 / 生病）总览每位打工人；点击工位，右侧常驻查看 TA 的对话记录、动态与执行步骤。</p>
+              <p class="muted">点击工位查看右侧动态与对话 · 人物配色：橙色干活 / 绿色摸鱼 / 红色生病</p>
             </div>
             <div class="row-actions">
               <button type="button" id="btn-emergency" class="btn btn-danger-outline" title="停止当前对话并取消全部活跃任务">全部急停</button>
@@ -146,8 +146,8 @@
 
           <div class="work-tabs-shell">
             <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="工作视图切换">
-              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" focusgroupstart>🏢 工位状态 <span id="count-work-streams" class="tab-count">0</span></button>
-              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false">📜 执行记录 <span id="count-work-runs" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" focusgroupstart>工位 <span id="count-work-streams" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false">执行记录 <span id="count-work-runs" class="tab-count">0</span></button>
             </div>
 
             <div class="work-panels">
@@ -158,9 +158,9 @@
                       <div id="work-streams-toolbar" class="work-toolbar">
                         <div class="row-actions" role="group" aria-label="按工位状态筛选">
                           <button type="button" class="filter-pill active" data-mood-filter="all">全部 <span id="mood-cnt-all">0</span></button>
-                          <button type="button" class="filter-pill" data-mood-filter="working">💼 工作 <span id="mood-cnt-working">0</span></button>
-                          <button type="button" class="filter-pill" data-mood-filter="slacking">🐟 摸鱼 <span id="mood-cnt-slacking">0</span></button>
-                          <button type="button" class="filter-pill" data-mood-filter="sick">🤒 生病 <span id="mood-cnt-sick">0</span></button>
+                          <button type="button" class="filter-pill" data-mood-filter="working"><span class="mood-dot dot-working"></span>干活 <span id="mood-cnt-working">0</span></button>
+                          <button type="button" class="filter-pill" data-mood-filter="slacking"><span class="mood-dot dot-slacking"></span>摸鱼 <span id="mood-cnt-slacking">0</span></button>
+                          <button type="button" class="filter-pill" data-mood-filter="sick"><span class="mood-dot dot-sick"></span>生病 <span id="mood-cnt-sick">0</span></button>
                         </div>
                         <label class="check-row small">
                           <input type="checkbox" id="chk-show-archived" />
