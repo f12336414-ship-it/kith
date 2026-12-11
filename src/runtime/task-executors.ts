@@ -204,7 +204,8 @@ export async function executeWorkerTask(
     let fullThoughts = '';
     let lastThoughtAt = 0;
     let thoughtSteps = 0;
-    let toolSteps = 0;
+    let toolEvents = 0;
+    const seenToolIds = new Set<string>();
     let budgetAborted = false;
     const toolCalls: Array<{ id: string; title: string; status: string; timestamp: string }> = [];
     let res;
@@ -213,11 +214,13 @@ export async function executeWorkerTask(
         onToolUpdate: (tid, title, status) => {
           const detail = `${title} (${status})`;
           const nowIso = new Date().toISOString();
-          if (toolSteps < 120) {
-            toolSteps += 1;
+          if (toolEvents < 120) {
+            toolEvents += 1;
+            const callId = tid || `tc_${toolEvents}`;
+            seenToolIds.add(callId);
             traceEvents.push({ step: 'tool', at: nowIso, title, status });
-            toolCalls.push({ id: tid || `tc_${toolSteps}`, title, status, timestamp: nowIso });
-            if (!budgetAborted && toolSteps >= maxToolSteps) {
+            toolCalls.push({ id: callId, title, status, timestamp: nowIso });
+            if (!budgetAborted && seenToolIds.size >= maxToolSteps) {
               budgetAborted = true;
               traceEvents.push({ step: 'tool_budget_exceeded', limit: maxToolSteps });
               void session.cancel().catch(() => undefined);

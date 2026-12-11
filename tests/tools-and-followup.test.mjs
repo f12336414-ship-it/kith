@@ -13,7 +13,10 @@ import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ChatLane } from '../dist/runtime/chat-lane.js';
 import { TaskCompletionCoordinator } from '../dist/runtime/task-completion-coordinator.js';
+import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-tools-fu-'));
@@ -186,5 +189,77 @@ test('TaskCompletionCoordinator triggers system ChatLane followup for ad-hoc tas
     coordinator.dispose();
     await chat.dispose();
     storage.close();
+  });
+});
+
+test('TaskLaneManager counts unique toolCallIds against maxToolSteps instead of repeated status updates', async () => {
+  await withTempDir(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store.memory, bus, false);
+    mem.init();
+    const billing = new BillingService(store.usage);
+    const locks = new ResourceLockManager(store.locks);
+    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+    const activity = new WorkstreamActivityTracker({ eventBus: bus, artifacts: store.artifacts });
+
+    let cancelCalls = 0;
+    let uniqueToolsToEmit = 8;
+    const engine = {
+      name: 'acp:budget-test',
+      async createSession() {
+        return {
+          sessionId: 'sess_budget',
+          async prompt(_text, cb) {
+            for (let i = 1; i <= uniqueToolsToEmit; i += 1) {
+              for (const st of ['in_progress', 'pending', 'in_progress', 'completed']) {
+                cb?.onToolUpdate?.(`tc_${i}`, `tool_${i}`, st);
+              }
+            }
+            return { text: 'all done', stopReason: cancelCalls ? 'cancelled' : 'end_turn', toolCalls: uniqueToolsToEmit, durationMs: 10 };
+          },
+          async cancel() { cancelCalls += 1; },
+          async close() {},
+        };
+      },
+      async dispose() {},
+    };
+
+    const manager = new TaskLaneManager({
+      workspaceDir: ws,
+      taskRepo: store.tasks,
+      approvalRepo: store.approvals,
+      locks,
+      engine,
+      sandbox: { name: 'stub', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
+      capabilityServer: { async start() {}, async stop() {}, getMcpServerConfig() { return { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:0', headers: [] }; } },
+      externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
+      skills: { listSkills: () => [], readSkill: () => null },
+      memory: mem,
+      billing,
+      maintenance: store.maintenance,
+      notifier: { async notify() {} },
+      eventBus: bus,
+    });
+
+    try {
+      const done1P = new Promise((r) => { const off = bus.on('task.completed', (e) => { off(); r(e); }); });
+      const t1 = tasks.dispatchTask({ kind: 'ops', title: '8 tools x 4 updates', payload: { maxToolSteps: 10 } }).task;
+      await done1P;
+      assert.equal(cancelCalls, 0, '32 updates across 8 unique toolCallIds must not hit 10-step limit');
+      const tr1 = activity.readTaskTrace(tasks.inspectTask(t1.id));
+      assert.equal(tr1.traceEvents.some((e) => e.step === 'tool_budget_exceeded'), false);
+
+      uniqueToolsToEmit = 10;
+      const done2P = new Promise((r) => { const off = bus.on('task.completed', (e) => { off(); r(e); }); });
+      const t2 = tasks.dispatchTask({ kind: 'ops', title: '10 unique tools', forceRerun: true, payload: { maxToolSteps: 10 } }).task;
+      await done2P;
+      assert.equal(cancelCalls, 1, '10 distinct toolCallIds must trigger budget cancel');
+      const tr2 = activity.readTaskTrace(tasks.inspectTask(t2.id));
+      assert.equal(tr2.traceEvents.some((e) => e.step === 'tool_budget_exceeded'), true);
+    } finally {
+      await manager.dispose();
+      store.close();
+    }
   });
 });
