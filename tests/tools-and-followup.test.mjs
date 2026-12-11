@@ -12,7 +12,7 @@ import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ChatLane } from '../dist/runtime/chat-lane.js';
-import { TaskCompletionCoordinator } from '../dist/runtime/task-completion-coordinator.js';
+import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/task-completion-coordinator.js';
 import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
@@ -330,5 +330,43 @@ test('TaskLaneManager recovers empty worker reply after denied tool call instead
       await manager.dispose();
       store.close();
     }
+  });
+});
+
+test('TaskCompletionCoordinator delivers guaranteed fallback assistant message on followup error or cap limit', async () => {
+  await withTempDir(async (ws) => {
+    const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const emittedDone = [];
+    bus.on('chat.done', (e) => emittedDone.push(e));
+
+    const coord = new TaskCompletionCoordinator({
+      eventBus: bus,
+      shouldAutoFollowup: () => true,
+      sendSystemFollowup: async () => { throw new Error('ACP offline'); },
+      deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus: bus }, receipt, raw),
+      maxConsecutiveAutoTurns: 1,
+    });
+    coord.start();
+
+    bus.emit('task.completed', {
+      receipt: { taskId: 't_err', status: 'done', summary: 'cnblogs ok: https://www.cnblogs.com/smilexmr/', finishedAt: new Date().toISOString() },
+      rawOutput: 'Published ep01 cleanly: https://www.cnblogs.com/smilexmr/p/1.html',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    bus.emit('task.completed', {
+      receipt: { taskId: 't_cap', status: 'done', summary: 'capped fallback summary', finishedAt: new Date().toISOString() },
+      rawOutput: 'Second fallback result',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(emittedDone.length, 2);
+    assert.match(emittedDone[0].content, /Published ep01 cleanly/);
+    assert.match(emittedDone[1].content, /Second fallback result/);
+    const mainMsgs = storage.messages.listRecent(10, 'main');
+    assert.equal(mainMsgs.filter((m) => m.role === 'assistant').length, 2);
+
+    coord.dispose();
+    storage.close();
   });
 });

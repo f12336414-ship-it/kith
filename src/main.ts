@@ -52,7 +52,7 @@ import { LoginResumeCoordinator } from './runtime/login-resume-coordinator.js';
 import { ProactiveEngine } from './runtime/proactive.js';
 import { ResourceLockManager } from './runtime/resource-lock.js';
 import { TaskApprovalGate } from './runtime/task-approval-gate.js';
-import { TaskCompletionCoordinator } from './runtime/task-completion-coordinator.js';
+import { TaskCompletionCoordinator, deliverTaskFallback } from './runtime/task-completion-coordinator.js';
 import { TaskLaneManager } from './runtime/task-lane.js';
 import { TaskStoreService } from './runtime/task-store-service.js';
 import { buildWorkstreamWorkerPrompt, stripWorkstreamNextBlock } from './runtime/workstream-protocol.js';
@@ -159,6 +159,7 @@ async function bootstrap(): Promise<void> {
     eventBus, shouldAutoFollowup: (id) => tasks.inspectTask(id)?.kind !== 'workstream-step',
     onTaskFinished: () => localTools.invalidate(),
     sendSystemFollowup: (prompt, historyContent) => chatLane.sendMessage(prompt, { systemTrigger: true, historyContent }),
+    deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus }, receipt, raw),
   });
   taskCompletion.start();
 

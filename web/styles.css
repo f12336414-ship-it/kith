@@ -572,3 +572,12 @@ dialog.modal-browser { width: min(960px, 95vw); max-height: 92vh; }
 .bv-overlay.hidden { display: none; }
 .bv-input-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .bv-text-input { flex: 1; min-width: 180px; font-size: 12px; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-surface); color: var(--text-main); }
+
+.chat-active-tasks { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.chat-active-tasks.hidden { display: none; }
+.chat-task-row { display: flex; align-items: center; gap: 8px; padding: 7px 11px; border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--bg-surface) 92%, var(--warn) 8%); font-size: 12px; min-width: 0; }
+.chat-task-dot { width: 8px; height: 8px; border-radius: 50%; background: #f97316; flex-shrink: 0; animation: kithPulse 1.4s ease-in-out infinite; }
+.chat-task-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.chat-task-title { font-weight: 600; color: var(--text-main); white-space: nowrap; flex-shrink: 0; max-width: 42%; overflow: hidden; text-overflow: ellipsis; }
+.chat-task-detail { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+@keyframes kithPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.85); } }

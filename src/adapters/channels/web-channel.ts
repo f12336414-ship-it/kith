@@ -71,6 +71,7 @@ export class WebChannel implements ChannelPort {
   private readonly authToken: string;
   private readonly getHealthStatus?: () => unknown;
   private readonly sseClients = new Set<ServerResponse>();
+  private sseHeartbeat: NodeJS.Timeout | null = null;
   private unsubscribes: Array<() => void> = [];
 
   constructor(
@@ -106,6 +107,13 @@ export class WebChannel implements ChannelPort {
       );
     }
 
+    this.sseHeartbeat = setInterval(() => {
+      for (const client of this.sseClients) {
+        try { client.write(': ping\n\n'); } catch {}
+      }
+    }, 25_000);
+    this.sseHeartbeat.unref();
+
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res).catch((err) => {
         if (!res.headersSent) {
@@ -126,6 +134,10 @@ export class WebChannel implements ChannelPort {
   }
 
   async stop(): Promise<void> {
+    if (this.sseHeartbeat) {
+      clearInterval(this.sseHeartbeat);
+      this.sseHeartbeat = null;
+    }
     for (const unsub of this.unsubscribes) unsub();
     this.unsubscribes = [];
     for (const client of this.sseClients) client.end();

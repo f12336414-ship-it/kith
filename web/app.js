@@ -11,6 +11,7 @@ const PERSONA_LABELS = { default: '默认', patrick: '派大星', worker: '打�
 
 const $ = (id) => document.getElementById(id);
 const activeBubbles = new Map();
+const activeChatTasks = new Map();
 let memSnapshot = { core: '', inbox: '', projects: [] };
 let activeMemDoc = 'core';
 let activeScopeId = 'main';
@@ -20,10 +21,63 @@ const BASE_TITLE = document.title;
 let activeNotices = [];
 let unreadNoticeCount = 0;
 
+function renderActiveChatTasks() {
+  const box = $('chat-active-tasks');
+  if (!box) return;
+  if (activeScopeId !== 'main' || activeChatTasks.size === 0) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+  box.classList.remove('hidden');
+  box.innerHTML = [...activeChatTasks.values()].map((t) => {
+    const st = t.status === 'summarizing' ? '整理结果中' : (STATUS_LABELS[t.status] || t.status || '执行中');
+    const detail = String(t.detail || '后台处理中...').replace(/\s+/g, ' ').trim();
+    return `
+      <div class="chat-task-row" data-task-id="${escapeHtml(t.id)}">
+        <span class="chat-task-dot" aria-hidden="true"></span>
+        <div class="chat-task-main">
+          <span class="chat-task-title" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</span>
+          <span class="badge-pill">${escapeHtml(st)}</span>
+          <span class="chat-task-detail" title="${escapeHtml(detail)}">${escapeHtml(detail)}</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function hydrateActiveChatTasks() {
+  const res = await api('/api/tasks?limit=15').catch(() => null);
+  if (!res?.tasks) return;
+  const liveIds = new Set();
+  for (const t of res.tasks) {
+    if (t.kind === 'workstream-step') continue;
+    if (t.status !== 'queued' && t.status !== 'running' && t.status !== 'waiting_approval') continue;
+    liveIds.add(t.id);
+    const prev = activeChatTasks.get(t.id);
+    let detail = prev?.detail || '后台推进中...';
+    if (!prev?.detail && t.checkpointJson) {
+      try { detail = JSON.parse(t.checkpointJson).detail || detail; } catch {}
+    }
+    activeChatTasks.set(t.id, { id: t.id, kind: t.kind, title: t.title, status: t.status, detail });
+  }
+  for (const [id, cur] of activeChatTasks.entries()) {
+    if (!liveIds.has(id) && cur.status !== 'summarizing') activeChatTasks.delete(id);
+  }
+  renderActiveChatTasks();
+}
+
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && unreadNoticeCount > 0) {
-    unreadNoticeCount = 0;
-    document.title = BASE_TITLE;
+  if (!document.hidden) {
+    if (unreadNoticeCount > 0) {
+      unreadNoticeCount = 0;
+      document.title = BASE_TITLE;
+    }
+    if (!es || es.readyState === EventSource.CLOSED) {
+      void scheduleSseReconnect(true);
+    } else {
+      void Promise.all([refreshHistory(), hydrateActiveChatTasks(), refreshApprovals()]);
+    }
   }
 });
 
@@ -103,7 +157,26 @@ function wireLightDismissFallback(dialog) {
 let refreshCookiePromise = null;
 let es = null;
 let sseReconnectTimer = null;
-let lastSseReconnectAttempt = 0;
+let sseDisconnected = false;
+let sseRetryDelayMs = 1000;
+
+async function scheduleSseReconnect(immediate = false) {
+  if (sseReconnectTimer) {
+    if (!immediate) return;
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  const delay = immediate ? 0 : sseRetryDelayMs;
+  if (!immediate) sseRetryDelayMs = Math.min(5000, Math.round(sseRetryDelayMs * 1.6));
+  sseReconnectTimer = setTimeout(async () => {
+    sseReconnectTimer = null;
+    if (await refreshSessionCookie()) {
+      connectEvents();
+      return;
+    }
+    void scheduleSseReconnect(false);
+  }, delay);
+}
 
 async function refreshSessionCookie() {
   if (!refreshCookiePromise) {
@@ -905,6 +978,10 @@ function bindSseStream(stream) {
       ].filter(Boolean);
       const metaEl = entry.el.querySelector('.trace-meta');
       if (metaEl && metaParts.length) metaEl.textContent = metaParts.join(' · ');
+      for (const [id, t] of activeChatTasks.entries()) {
+        if (t.status === 'summarizing') activeChatTasks.delete(id);
+      }
+      renderActiveChatTasks();
       const footEl = entry.el.querySelector('.trace-foot');
       if (footEl && traceUrl) {
         let openHref = traceUrl;
@@ -920,13 +997,60 @@ function bindSseStream(stream) {
     }
     void Promise.all([refreshStatus(), refreshScopes()]);
   });
+  stream.addEventListener('open', () => {
+    sseRetryDelayMs = 1000;
+    if (sseDisconnected) {
+      sseDisconnected = false;
+      void Promise.all([refreshHistory(), hydrateActiveChatTasks(), refreshApprovals(), refreshStatus()]);
+    }
+  });
   stream.addEventListener('workstream.activity', (e) => {
     workView.handleLiveActivity(JSON.parse(e.data));
   });
-  stream.addEventListener('task.created', () => workView.refresh());
-  stream.addEventListener('task.updated', () => { inspectorPane.refreshIfSelected(); void Promise.all([workView.refresh(), refreshStatus()]); });
+  stream.addEventListener('task.created', (e) => {
+    workView.refresh();
+    const d = JSON.parse(e.data);
+    if (d.kind !== 'workstream-step') {
+      activeChatTasks.set(d.taskId, { id: d.taskId, kind: d.kind, title: d.title, status: 'queued', detail: '已加入后台队列' });
+      renderActiveChatTasks();
+    }
+  });
+  stream.addEventListener('task.progress', (e) => {
+    const d = JSON.parse(e.data);
+    const cur = activeChatTasks.get(d.taskId);
+    if (cur) {
+      cur.status = 'running';
+      cur.detail = d.detail || cur.detail;
+      renderActiveChatTasks();
+    }
+  });
+  stream.addEventListener('task.updated', (e) => {
+    inspectorPane.refreshIfSelected();
+    const d = JSON.parse(e.data);
+    const cur = activeChatTasks.get(d.taskId);
+    if (cur) {
+      if (d.status === 'done' || d.status === 'failed' || d.status === 'cancelled' || d.status === 'needs_human_check') {
+        if (d.status === 'cancelled' || d.status === 'needs_human_check') activeChatTasks.delete(d.taskId);
+      } else {
+        cur.status = d.status;
+        if (d.summary) cur.detail = d.summary;
+      }
+      renderActiveChatTasks();
+    }
+    void Promise.all([workView.refresh(), refreshStatus()]);
+  });
+  stream.addEventListener('task.cancelled', (e) => {
+    const d = JSON.parse(e.data);
+    if (activeChatTasks.delete(d.taskId)) renderActiveChatTasks();
+  });
   stream.addEventListener('task.completed', (e) => {
     const { receipt } = JSON.parse(e.data);
+    const cur = activeChatTasks.get(receipt.taskId);
+    if (cur) {
+      cur.status = 'summarizing';
+      cur.detail = '任务完成，正在整理完整回复...';
+      renderActiveChatTasks();
+    }
     const stText = STATUS_LABELS[receipt.status] || receipt.status;
     if (activeScopeId === 'main') {
       const msg = receipt.status === 'done' || receipt.status === 'failed'
@@ -987,17 +1111,11 @@ function bindSseStream(stream) {
     showToast(`${d.site} 登录${label}`);
   });
   stream.addEventListener('error', () => {
-    if (stream !== es || sseReconnectTimer) return;
-    const now = Date.now();
-    if (now - lastSseReconnectAttempt < 3000) return;
-    lastSseReconnectAttempt = now;
-    sseReconnectTimer = setTimeout(async () => {
-      sseReconnectTimer = null;
-      if (await refreshSessionCookie()) {
-        connectEvents();
-        void refreshStatus();
-      }
-    }, 800);
+    if (stream !== es) return;
+    sseDisconnected = true;
+    try { stream.close(); } catch {}
+    es = null;
+    void scheduleSseReconnect(false);
   });
 }
 
@@ -1011,7 +1129,7 @@ function connectEvents() {
 
 connectEvents();
 
-Promise.all([refreshHistory(), refreshScopes(), refreshApprovals(), workView.refresh(), refreshMemory(), refreshOps(), refreshStatus()])
+Promise.all([refreshHistory(), refreshScopes(), refreshApprovals(), hydrateActiveChatTasks(), workView.refresh(), refreshMemory(), refreshOps(), refreshStatus()])
   .then(([, , requests]) => {
     if (requests?.length && !$('settings-dialog').open && !$('preview-dialog').open && !$('login-dialog').open) {
       loginModal.openRequest(requests[0]);
