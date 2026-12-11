@@ -4,7 +4,7 @@ import { redactSecrets } from '../kernel/dlp.js';
 
 export interface TaskCompletionCoordinatorDeps {
   eventBus: EventBusPort;
-  findWorkstreamByTaskId: (taskId: string) => string | null;
+  shouldAutoFollowup: (taskId: string) => boolean;
   sendSystemFollowup: (prompt: string, historyContent: string) => Promise<unknown>;
   onTaskFinished?: () => void;
   maxConsecutiveAutoTurns?: number;
@@ -35,7 +35,7 @@ export class TaskCompletionCoordinator {
   private handleCompleted(receipt: TaskReceipt, rawOutput?: string): void {
     this.deps.onTaskFinished?.();
     if (receipt.status !== 'done' && receipt.status !== 'failed') return;
-    if (this.deps.findWorkstreamByTaskId(receipt.taskId)) return;
+    if (!this.deps.shouldAutoFollowup(receipt.taskId)) return;
     if (this.handledIds.has(receipt.taskId)) return;
     this.handledIds.add(receipt.taskId);
     if (this.handledIds.size > 200) {

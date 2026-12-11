@@ -17,7 +17,7 @@ import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyTaskEffort } from '../kernel/effort-router.js';
 import { resolveSafeSandboxWorkDir, resolveSafeWorkerCwd } from './permission-policy.js';
 import type { TaskApprovalGate } from './task-approval-gate.js';
-import { detectUpstreamBlockReply, emitTaskTrace } from './task-trace.js';
+import { detectUpstreamBlockReply, emitTaskTrace, recoverEmptyWorkerReply } from './task-trace.js';
 import { formatScopedLessonsSection } from './workstream-protocol.js';
 
 export { detectUpstreamBlockReply };
@@ -251,6 +251,9 @@ export async function executeWorkerTask(
       const msg = redactSecrets(err instanceof Error ? err.message : String(err));
       emitTaskTrace(deps.observability, task, payload, { engine: deps.engine.name, startedIso, durationMs: Math.max(0, Date.now() - Date.parse(startedIso)), promptInput: promptText, output: '', thoughts: fullThoughts || undefined, toolCalls, error: msg });
       throw err;
+    }
+    if (!res.text.trim() && !budgetAborted && res.stopReason !== 'cancelled') {
+      res = await recoverEmptyWorkerReply(session, res, traceEvents);
     }
     deps.billing.record({
       lane: 'task',

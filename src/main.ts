@@ -156,7 +156,7 @@ async function bootstrap(): Promise<void> {
   });
   loginResume.start();
   const taskCompletion = new TaskCompletionCoordinator({
-    eventBus, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
+    eventBus, shouldAutoFollowup: (id) => tasks.inspectTask(id)?.kind !== 'workstream-step',
     onTaskFinished: () => localTools.invalidate(),
     sendSystemFollowup: (prompt, historyContent) => chatLane.sendMessage(prompt, { systemTrigger: true, historyContent }),
   });

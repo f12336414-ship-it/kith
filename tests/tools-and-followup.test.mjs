@@ -146,33 +146,41 @@ test('TaskCompletionCoordinator triggers system ChatLane followup for ad-hoc tas
 
     const coordinator = new TaskCompletionCoordinator({
       eventBus: bus,
-      findWorkstreamByTaskId: (id) => (id === 'task_ws' ? 'alpha' : null),
+      shouldAutoFollowup: (id) => tasks.inspectTask(id)?.kind !== 'workstream-step',
       onTaskFinished: () => { invalidated += 1; },
       sendSystemFollowup: (prompt, historyContent) => chat.sendMessage(prompt, { systemTrigger: true, historyContent }),
       maxConsecutiveAutoTurns: 2,
     });
     coordinator.start();
 
+    const wsStepId = tasks.dispatchTask({ kind: 'workstream-step', title: 'WS step', project: 'alpha', payload: { project: 'alpha' } }).task.id;
+    const integrationTask = tasks.dispatchTask({
+      kind: 'integration-setup',
+      title: 'Project-tagged chat task',
+      project: 'x-csdn-ops',
+      payload: { project: 'x-csdn-ops' },
+    }).task;
+
     const makeReceipt = (taskId, status = 'done') => ({
       taskId, status, summary: 'File list ready', finishedAt: new Date().toISOString(),
     });
 
-    // 1. Workstream task & cancelled task are skipped, while invalidate still runs
-    bus.emit('task.completed', { receipt: makeReceipt('task_ws', 'done'), rawOutput: 'ws out' });
+    // 1. Workstream-step task & cancelled task are skipped, while invalidate still runs
+    bus.emit('task.completed', { receipt: makeReceipt(wsStepId, 'done'), rawOutput: 'ws out' });
     bus.emit('task.completed', { receipt: makeReceipt('task_cancelled', 'cancelled'), rawOutput: '' });
     assert.equal(invalidated, 2);
     assert.equal(seenPrompts.length, 0);
 
-    // 2. Ad-hoc completed task fires system followup + deduplicates same taskId
-    bus.emit('task.completed', { receipt: makeReceipt('task_adhoc_1', 'done'), rawOutput: 'Qwen4-Q4_K_M: 22.1 GB' });
-    bus.emit('task.completed', { receipt: makeReceipt('task_adhoc_1', 'done'), rawOutput: 'duplicate' });
+    // 2. Project-tagged non-workstream-step task STILL triggers followup + deduplicates same taskId
+    bus.emit('task.completed', { receipt: makeReceipt(integrationTask.id, 'done'), rawOutput: 'Qwen4-Q4_K_M: 22.1 GB' });
+    bus.emit('task.completed', { receipt: makeReceipt(integrationTask.id, 'done'), rawOutput: 'duplicate' });
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(seenPrompts.length, 1);
     assert.match(seenPrompts[0], /Qwen4-Q4_K_M: 22\.1 GB/);
 
     const msgs = storage.messages.listRecent(10, 'main');
     assert.equal(msgs.some((m) => m.role === 'user'), false, 'System followup must never append a user message');
-    assert.ok(msgs.some((m) => m.role === 'system' && m.content.includes('task_adhoc_1')));
+    assert.ok(msgs.some((m) => m.role === 'system' && m.content.includes(integrationTask.id)));
     assert.ok(msgs.some((m) => m.role === 'assistant' && m.content.includes('已经拿到清单与授权步骤')));
 
     // 3. Consecutive cap blocks >2 auto turns until user sends a message
@@ -257,6 +265,67 @@ test('TaskLaneManager counts unique toolCallIds against maxToolSteps instead of 
       assert.equal(cancelCalls, 1, '10 distinct toolCallIds must trigger budget cancel');
       const tr2 = activity.readTaskTrace(tasks.inspectTask(t2.id));
       assert.equal(tr2.traceEvents.some((e) => e.step === 'tool_budget_exceeded'), true);
+    } finally {
+      await manager.dispose();
+      store.close();
+    }
+  });
+});
+
+test('TaskLaneManager recovers empty worker reply after denied tool call instead of returning bare Completed (end_turn)', async () => {
+  await withTempDir(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store.memory, bus, false);
+    mem.init();
+    const billing = new BillingService(store.usage);
+    const locks = new ResourceLockManager(store.locks);
+    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+    const activity = new WorkstreamActivityTracker({ eventBus: bus, artifacts: store.artifacts });
+
+    let promptCount = 0;
+    const engine = {
+      name: 'acp:empty-recover',
+      async createSession() {
+        return {
+          sessionId: 'sess_empty',
+          async prompt() {
+            promptCount += 1;
+            if (promptCount === 1) return { text: '', stopReason: 'end_turn', toolCalls: 2, durationMs: 12 };
+            return { text: '博客园 MetaWeblog 已连通（blogId: 202679），但移动文件被拦截。', stopReason: 'end_turn', toolCalls: 0, durationMs: 8 };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+      async dispose() {},
+    };
+
+    const manager = new TaskLaneManager({
+      workspaceDir: ws,
+      taskRepo: store.tasks,
+      approvalRepo: store.approvals,
+      locks,
+      engine,
+      sandbox: { name: 'stub', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
+      capabilityServer: { async start() {}, async stop() {}, getMcpServerConfig() { return { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:0', headers: [] }; } },
+      externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
+      skills: { listSkills: () => [], readSkill: () => null },
+      memory: mem,
+      billing,
+      maintenance: store.maintenance,
+      notifier: { async notify() {} },
+      eventBus: bus,
+    });
+
+    try {
+      const doneP = new Promise((r) => { const off = bus.on('task.completed', (e) => { off(); r(e); }); });
+      const task = tasks.dispatchTask({ kind: 'integration-setup', title: 'Empty reply recovery', payload: {} }).task;
+      const doneEv = await doneP;
+      assert.equal(promptCount, 2);
+      assert.match(doneEv.receipt.summary, /202679/);
+      const tr = activity.readTaskTrace(tasks.inspectTask(task.id));
+      assert.equal(tr.traceEvents.some((e) => e.step === 'empty_reply_recovered'), true);
     } finally {
       await manager.dispose();
       store.close();

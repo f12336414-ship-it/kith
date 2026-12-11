@@ -1,4 +1,4 @@
-import type { ObservabilityPort } from '../contracts/ports.js';
+import type { AgentPromptResult, AgentSessionHandle, ObservabilityPort } from '../contracts/ports.js';
 import type { TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
@@ -66,4 +66,26 @@ export function emitTaskTrace(
   }).then((r) => {
     if (!r.exported && r.error) console.warn('[kith][langfuse] task trace dropped:', r.error);
   }).catch(() => {});
+}
+
+export async function recoverEmptyWorkerReply(
+  session: AgentSessionHandle,
+  prev: AgentPromptResult,
+  traceEvents: Array<Record<string, unknown>>
+): Promise<AgentPromptResult> {
+  const next = await session.prompt(
+    'Your previous response was empty (a tool call may have been denied by security policy). Do NOT call any more tools; immediately summarize all verified results, what succeeded, any blocked step, and the clear next step in Chinese.'
+  );
+  traceEvents.push({ step: 'empty_reply_recovered', durationMs: next.durationMs });
+  return {
+    text: next.text,
+    stopReason: next.stopReason,
+    toolCalls: prev.toolCalls + next.toolCalls,
+    durationMs: prev.durationMs + next.durationMs,
+    ttftMs: prev.ttftMs ?? next.ttftMs,
+    inputTokens: (prev.inputTokens ?? 0) + (next.inputTokens ?? 0),
+    outputTokens: (prev.outputTokens ?? 0) + (next.outputTokens ?? 0),
+    thoughtTokens: (prev.thoughtTokens ?? 0) + (next.thoughtTokens ?? 0),
+    model: next.model ?? prev.model,
+  };
 }
