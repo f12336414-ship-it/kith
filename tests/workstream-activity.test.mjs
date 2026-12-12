@@ -419,6 +419,7 @@ test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, er
     const ticks = [];
     const notices = [];
     const triggers = [];
+    const health = [];
     let phase = 1;
 
     const fakeEmail = {
@@ -471,7 +472,10 @@ test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, er
         },
       ],
       onTrigger: (slug, summary) => { triggers.push({ slug, summary }); return true; },
-      onDirectNotify: (slug, title, body) => notices.push({ slug, title, body }),
+      onDirectNotify: (slug, title, body) => {
+        if (title.includes('巡检')) health.push({ slug, title, body });
+        else notices.push({ slug, title, body });
+      },
       onMonitorTick: (slug, info) => ticks.push({ slug, ...info }),
     });
 
@@ -509,6 +513,9 @@ test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, er
     const errTick = ticks.find((t) => t.slug === 'email-ops');
     assert.equal(errTick.ok, false);
     assert.ok(errTick.summary.includes('IMAP auth failed'));
+    assert.deepEqual(health.map(n => n.slug), ['script-err', 'email-ops']);
+    assert.match(health[0].body, /missing IMAP host or credential/);
+    assert.match(health[1].body, /IMAP auth failed/);
 
     storage.close();
   });

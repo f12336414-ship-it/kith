@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
 import type { EmailPort } from '../contracts/email-types.js';
 import type { MessageRepo, NotifierPort, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, WorkstreamMetaRow, WorkstreamScheduleRepo } from '../contracts/ports.js';
@@ -6,6 +6,7 @@ import type { ProactiveSignalInput, UpdateWorkstreamInput, WorkstreamRecord } fr
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
 import { WorkstreamMonitorRunner } from './workstream-monitor.js';
+import { WorkstreamNotices } from './workstream-notices.js';
 import { inferWorkstreamMcpTags, parseWorkstreamNextAction } from './workstream-protocol.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { restrictAutonomy } from './workstream-context.js';
@@ -21,7 +22,7 @@ export interface WorkstreamRuntimeDeps {
   schedule: WorkstreamScheduleRepo;
   sandbox: SandboxPort;
   email?: EmailPort;
-  messageRepo?: MessageRepo;
+  messageRepo: Pick<MessageRepo, 'append' | 'getById'>;
   notifier: NotifierPort;
   eventBus: EventBusPort;
   retryBaseMs?: number;
@@ -48,12 +49,14 @@ export class WorkstreamRuntime {
   private readonly schedule: WorkstreamSchedule;
   private readonly handledLoginIds = new Set<string>();
   private readonly monitorRunner: WorkstreamMonitorRunner;
+  private readonly notices: WorkstreamNotices;
   private readonly retryBaseMs: number;
   private unsubs: Array<() => void> = [];
 
   constructor(private readonly deps: WorkstreamRuntimeDeps) {
     this.schedule = new WorkstreamSchedule(deps.schedule, (slug, opts) => this.triggerStep(slug, opts));
     this.retryBaseMs = deps.retryBaseMs ?? 15_000;
+    this.notices = new WorkstreamNotices(deps);
     this.monitorRunner = new WorkstreamMonitorRunner({
       workspaceDir: deps.workspaceDir,
       sandbox: deps.sandbox,
@@ -61,7 +64,7 @@ export class WorkstreamRuntime {
       email: deps.email,
       listMonitorTargets: () => deps.workstreams.listMonitorTargets(),
       onTrigger: (slug, summary, data) => this.triggerStep(slug, { source: 'monitor', summary, data }).accepted,
-      onDirectNotify: (slug, title, body) => this.emitNotice(slug, title, body, 'urgent'),
+      onDirectNotify: (slug, title, body) => this.notices.send(slug, title, body, 'urgent'),
       onMonitorTick: (slug, info) => deps.activity?.recordMonitorTick(slug, info),
     });
   }
@@ -89,6 +92,7 @@ export class WorkstreamRuntime {
     for (const u of this.unsubs) u();
     this.unsubs = [];
     this.schedule.dispose();
+    this.notices.retryChatWrites();
   }
   wasLoginHandled(loginRequestId: string): boolean {
     return this.handledLoginIds.has(loginRequestId);
@@ -179,6 +183,7 @@ export class WorkstreamRuntime {
     }
   }
   tickMonitors(nowMs = Date.now()): Promise<number> {
+    this.notices.retryChatWrites();
     return this.monitorRunner.tick(nowMs);
   }
 
@@ -218,7 +223,7 @@ export class WorkstreamRuntime {
         const reason = `已连续自主推进 ${ws.maxTurnsPerBurst} 步，达到单轮上限，可点击「立即跑一轮」继续`;
         this.deps.schedule.openCircuit(ws.slug, parentId, 'burst');
         this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'circuit_open', waitReason: reason });
-        this.emitNotice(ws.slug, ws.title, reason, 'normal');
+        this.notices.send(ws.slug, ws.title, reason, 'normal');
       }
     } else if (act.action === 'wait') {
       this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: act.waitFor, waitReason: act.reason });
@@ -227,10 +232,10 @@ export class WorkstreamRuntime {
       }
     } else if (act.action === 'ask_user') {
       this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'user', waitReason: act.reason });
-      this.emitNotice(ws.slug, `${ws.title} 需要你拍板`, act.reason, 'urgent');
+      this.notices.send(ws.slug, `${ws.title} 需要你拍板`, act.reason, 'urgent');
     } else if (act.action === 'done') {
       this.deps.workstreams.updateWorkstream(ws.slug, { status: 'done', waitFor: '', waitReason: '' });
-      this.emitNotice(ws.slug, `${ws.title} 已完成`, act.summary, 'normal');
+      this.notices.send(ws.slug, `${ws.title} 已完成`, act.summary, 'normal');
     }
   }
 
@@ -246,7 +251,7 @@ export class WorkstreamRuntime {
     this.deps.schedule.openCircuit(ws.slug, task.id, cause);
     const reason = `执行失败已自动熔断：${summary.slice(0, 100)}`;
     this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'circuit_open', waitReason: reason });
-    this.emitNotice(ws.slug, `${ws.title} 执行受阻`, reason, 'urgent');
+    this.notices.send(ws.slug, `${ws.title} 执行受阻`, reason, 'urgent');
   }
   private trackHandledLogin(id: string): void {
     this.handledLoginIds.add(id);
@@ -265,16 +270,5 @@ export class WorkstreamRuntime {
     if (!wf.startsWith('login')) return false;
     const target = wf.replace(/^login:?/, '').trim();
     return Boolean(target && (s.includes(target) || target.includes(s))) || ws.keywords.some((k) => s.includes(k)) || ws.platforms.some((p) => s.includes(p.toLowerCase()));
-  }
-
-  private emitNotice(slug: string, title: string, body: string, urgency: 'normal' | 'urgent'): void {
-    const item = this.deps.proactive.recordDirectNotice?.(`ws:${slug}`, title, body, urgency);
-    this.deps.eventBus.emit('proactive.notify', { id: item?.id ?? `wsn_${randomUUID().slice(0, 8)}`, topicKey: `ws:${slug}`, title, body, urgency });
-    if (urgency === 'urgent') {
-      this.deps.messageRepo?.append({
-        id: randomUUID(), sessionId: `ws:${slug}`, scopeId: 'main', role: 'system', content: `[${title}]\n${body}`, createdAt: new Date().toISOString(),
-      });
-    }
-    void this.deps.notifier.notify(title, body, urgency).catch(() => console.warn('[kith] Workstream notification failed'));
   }
 }

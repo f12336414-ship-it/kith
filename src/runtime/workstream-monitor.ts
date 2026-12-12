@@ -10,6 +10,14 @@ const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
 export type MonitorTarget = WorkstreamMetaRow & { isRunning: boolean };
 
+interface PollResult {
+  ok: boolean;
+  observed: boolean;
+  didTrigger: boolean;
+  summary: string;
+  failedAccounts?: string[];
+}
+
 export interface WorkstreamMonitorRunnerDeps {
   workspaceDir: string;
   sandbox: SandboxPort;
@@ -17,13 +25,14 @@ export interface WorkstreamMonitorRunnerDeps {
   email?: EmailPort;
   listMonitorTargets: () => MonitorTarget[];
   onTrigger: (slug: string, summary: string, data?: unknown) => boolean;
-  onDirectNotify?: (slug: string, title: string, body: string) => void;
+  onDirectNotify: (slug: string, title: string, body: string) => void;
   onMonitorTick?: (slug: string, info: { script: string; ok: boolean; triggered: boolean; summary: string; durationMs: number; at: string }) => void;
 }
 
 export class WorkstreamMonitorRunner {
   private readonly lastMonitorAt = new Map<string, number>();
   private readonly activeMonitors = new Set<string>();
+  private readonly pendingHealth = new Map<string, string>();
 
   constructor(private readonly deps: WorkstreamMonitorRunnerDeps) {}
 
@@ -40,20 +49,15 @@ export class WorkstreamMonitorRunner {
       this.lastMonitorAt.set(ws.slug, nowMs);
       this.activeMonitors.add(ws.slug);
       const startedAt = Date.now();
-      const report = (ok: boolean, didTrigger: boolean, summary: string) => {
+      try {
+        const outcome = await this.poll(ws, monitor);
+        if (outcome.didTrigger) triggered += 1;
+        this.reportHealth(ws, monitor, outcome);
         this.deps.onMonitorTick?.(ws.slug, {
           script: isBuiltinEmailMonitor(monitor) ? monitor : path.basename(monitor),
-          ok, triggered: didTrigger, summary, durationMs: Date.now() - startedAt, at: new Date().toISOString(),
+          ok: outcome.ok, triggered: outcome.observed, summary: outcome.summary,
+          durationMs: Date.now() - startedAt, at: new Date().toISOString(),
         });
-      };
-      try {
-        const outcome = isBuiltinEmailMonitor(monitor)
-          ? await this.pollEmail(ws.slug, monitor)
-          : await this.pollScript(ws, monitor);
-        if (outcome.didTrigger) triggered += 1;
-        report(outcome.ok, outcome.observed, outcome.summary);
-      } catch (error) {
-        report(false, false, '巡检异常 ' + redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 80));
       } finally {
         this.activeMonitors.delete(ws.slug);
       }
@@ -61,13 +65,62 @@ export class WorkstreamMonitorRunner {
     return triggered;
   }
 
-  private async pollEmail(slug: string, monitor: string) {
+  private async poll(ws: MonitorTarget, monitor: string): Promise<PollResult> {
+    try {
+      return isBuiltinEmailMonitor(monitor) ? await this.pollEmail(ws.slug, monitor) : await this.pollScript(ws, monitor);
+    } catch (error) {
+      const detail = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 120);
+      return { ok: false, observed: false, didTrigger: false, summary: '巡检异常 ' + detail };
+    }
+  }
+
+  private reportHealth(ws: MonitorTarget, monitor: string, outcome: PollResult): void {
+    // Keep health separate from mail UIDs and script cursors. Changing error text is not a new outage.
+    const key = 'monitor-health:' + ws.slug;
+    const { proactiveRepo, onDirectNotify } = this.deps;
+    let previous = this.pendingHealth.get(key);
+    if (previous === undefined) {
+      try {
+        previous = proactiveRepo.getSignalCursor(key) ?? '';
+      } catch {
+        console.warn('[kith] Could not read monitor health', ws.slug);
+        if (outcome.ok) return;
+        previous = '';
+      }
+    }
+    try {
+      const prior = new Set(previous.split(','));
+      const subjects = outcome.failedAccounts?.length ? outcome.failedAccounts : [''];
+      const failed = outcome.ok ? [] : subjects.map(id => sha256(JSON.stringify([monitor, id]))).sort();
+      const state = failed.join(',');
+      if (previous === state && !this.pendingHealth.has(key)) return;
+      const name = ws.title || ws.slug;
+      if (outcome.ok && previous !== state) {
+        onDirectNotify(ws.slug, '巡检恢复 · ' + name, '最近一次巡检已通过，将继续按计划监控。');
+      } else if (failed.some(id => !prior.has(id))) {
+        const action = isBuiltinEmailMonitor(monitor)
+          ? '请检查邮箱绑定、授权或网络。未成功读取的邮箱会保留同步进度。'
+          : '请检查巡检脚本和运行环境。';
+        const reason = redactSecrets(outcome.summary).slice(0, 480);
+        onDirectNotify(ws.slug, '巡检异常 · ' + name, reason + '\n' + action + '下次巡检将自动重试。');
+      }
+      this.pendingHealth.set(key, state);
+      proactiveRepo.recordSignalIfNew(key, 'monitor-health', state);
+      this.pendingHealth.delete(key);
+    } catch (error) {
+      console.warn('[kith] Could not record monitor health', ws.slug, error instanceof Error ? error.name : 'unknown');
+    }
+  }
+
+  private async pollEmail(slug: string, monitor: string): Promise<PollResult> {
     const { email, proactiveRepo, onTrigger, onDirectNotify } = this.deps;
     const outcome = await runBuiltinEmailMonitor(slug, monitor, email, proactiveRepo);
-    if (!outcome.triggered) return { ok: outcome.ok, observed: false, didTrigger: false, summary: outcome.summary };
+    if (!outcome.triggered) {
+      return { ok: outcome.ok, observed: false, didTrigger: false, summary: outcome.summary, failedAccounts: outcome.failedAccounts };
+    }
 
     const notify = () => {
-      if (outcome.notifyTitle && outcome.notifyBody && onDirectNotify) {
+      if (outcome.notifyTitle && outcome.notifyBody) {
         onDirectNotify(slug, outcome.notifyTitle, outcome.notifyBody);
         return true;
       }
@@ -79,9 +132,10 @@ export class WorkstreamMonitorRunner {
       outcome.acknowledge?.();
       if (wakeWorker) notify();
     }
+    const summary = outcome.ok ? outcome.summary : '邮箱巡检异常：' + outcome.data?.errors.join('；');
     return {
-      ok: outcome.ok, observed: accepted, didTrigger: accepted && wakeWorker,
-      summary: accepted ? outcome.summary : outcome.summary + '（待受理，将重试）',
+      ok: outcome.ok, observed: accepted, didTrigger: accepted && wakeWorker, failedAccounts: outcome.failedAccounts,
+      summary: accepted ? summary : summary + '（待受理，将重试）',
     };
   }
 

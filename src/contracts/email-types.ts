@@ -146,6 +146,7 @@ export interface EmailInboxCursor {
 
 export interface EmailInboxPollResult {
   baseline: boolean;
+  syncMethod: 'uidnext' | 'last-uid';
   cursor: EmailInboxCursor;
   messages: EmailMessageSummary[];
 }

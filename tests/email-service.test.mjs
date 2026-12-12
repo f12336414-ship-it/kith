@@ -614,6 +614,7 @@ test('email monitor pages all new UIDs, retries unacknowledged results after res
     let accept = false;
     const delivered = [];
     const notices = [];
+    const health = [];
     const createRunner = () => new WorkstreamMonitorRunner({
       workspaceDir: workspace, sandbox: {}, proactiveRepo: store.proactive, email: service,
       listMonitorTargets: () => [{
@@ -623,7 +624,10 @@ test('email monitor pages all new UIDs, retries unacknowledged results after res
         if (accept) delivered.push(data.messages.map(({ uid }) => uid));
         return accept;
       },
-      onDirectNotify: (_slug, _title, body) => notices.push(body),
+      onDirectNotify: (_slug, title, body) => {
+        if (title.includes('巡检')) health.push(title);
+        else notices.push(body);
+      },
     });
     try {
       let runner = createRunner();
@@ -638,6 +642,9 @@ test('email monitor pages all new UIDs, retries unacknowledged results after res
       assert.equal(await runner.tick(2000), 0);
       assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).throughUid, 80);
       assert.deepEqual(fetched.slice(-3).map((batch) => batch.length), [50, 50, 5]);
+      assert.equal(health.length, 2);
+      assert.match(health[0], /巡检异常/);
+      assert.match(health[1], /巡检恢复/);
       assert.equal(notices.length, 0);
 
       store.close();

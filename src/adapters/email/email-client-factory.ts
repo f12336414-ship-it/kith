@@ -94,7 +94,7 @@ function stripHtmlTags(html: string): string {
 
 export const defaultEmailClientFactory: EmailClientFactory = {
   createImapClient(account, password, proxyUrl) {
-    return new ImapFlow({
+    const client = new ImapFlow({
       host: account.imapHost,
       port: account.imapPort,
       secure: account.imapSecure,
@@ -114,6 +114,9 @@ export const defaultEmailClientFactory: EmailClientFactory = {
       socketTimeout: 30_000,
       ...(proxyUrl ? { proxy: proxyUrl } : {}),
     });
+    // ImapFlow closes the connection and rejects pending commands. Its separate error event needs a listener.
+    client.on('error', () => console.warn('[kith] IMAP connection interrupted'));
+    return client;
   },
 
   createSmtpTransport(account, password, proxyUrl) {

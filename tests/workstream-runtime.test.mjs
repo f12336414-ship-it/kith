@@ -72,7 +72,7 @@ function createRuntimeHarness(ws) {
     workstreams,
     tasks,
     proactive,
-    schedule: store.schedule, proactiveRepo: store.proactive,
+    schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
     sandbox,
     notifier: { notify: async (t, b, u) => notices.push({ t, b, u }) },
     eventBus: bus,
@@ -518,7 +518,10 @@ test('A completion received during pause preserves the exact next step and origi
   });
 });
 
-test('Reopening SQLite restores a scheduled retry once and keeps a different workstream blocked', async () => {
+test('Reopening SQLite restores a scheduled retry once and keeps a different workstream blocked', async t => {
+  // Control the deadline independently of SQLite commit time and host load.
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   await withTempWs(async ws => {
     const close = h => {
       h.coordinator.dispose();
@@ -540,9 +543,10 @@ test('Reopening SQLite restores a scheduled retry once and keeps a different wor
       }
       assert.equal(first.store.schedule.pendingActions().length, 1);
     } finally { close(first); }
+    now += 60_000;
     const second = createRuntimeHarness(ws);
     try {
-      await delay(75);
+      await Promise.resolve();
       assert.equal(second.runtime.ingestEvent('protected', { eventId: 'after-reopen', summary: 'retry' }).reason, 'waiting_user');
       const active = second.tasks.listActiveTasks();
       assert.equal(active.length, 1);
@@ -551,9 +555,10 @@ test('Reopening SQLite restores a scheduled retry once and keeps a different wor
       assert.deepEqual(second.store.schedule.pendingActions(), []);
       second.store.tasks.updateStatus(active[0].id, 'done');
     } finally { close(second); }
+    now += 60_000;
     const third = createRuntimeHarness(ws);
     try {
-      await delay(30);
+      await Promise.resolve();
       assert.equal(third.tasks.listActiveTasks().length, 0);
     } finally { close(third); }
   });

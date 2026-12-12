@@ -69,6 +69,12 @@ flowchart LR
 - **读路径无写入副作用**：`getWorkstream(slug)` 与 `listWorkstreams()` 不再触发数据库写入；`getWorkstream(slug)` 仅读取单项项目文件与已关联任务。
 - **零磁盘风暴摘要与监听**：`formatActiveSummary()` 与 `listMonitorTargets()` 直接从 SQLite `workstreams` 表读取，60 秒定时巡检不再全量扫描 `artifacts/` 目录。
 
+#### 巡检故障与恢复
+
+- [邮箱适配器](../src/adapters/email/email-inbox.ts) 只读打开收件箱。服务器未提供有效的 `UIDNEXT` 时，仅查询最新邮件的 UID。首次连接或 `UIDVALIDITY` 改变时建立基线，不把历史邮件重发。删信不回退同步位置。邮箱标识不可信、分页不完整或读取失败时保留原进度。
+- 内置邮箱巡检遇到暂时性连接错误，会从同一进度重新连接一次。认证错误直接告警。每个邮箱独立读取，其他邮箱有新邮件时仍报告失败账号。脚本巡检按原计划和审批规则重查，不在同一轮重复执行。
+- [巡检调度器](../src/runtime/workstream-monitor.ts) 用 `seen_signals` 的 `monitor-health:<slug>` 记录故障对象的摘要，独立于业务游标。首次故障和新增故障触发告警，故障持续期间不重复发送，全部恢复后通知一次。告警无需创建模型任务，经 [工作通知模块](../src/runtime/workstream-notices.ts) 写入主对话并推送到已启用的通知渠道。主对话暂时写入失败时，本进程下一轮只补写缺失记录。
+
 ### 2.3 任务执行与工具契约
 - 内部工具参数采用强类型 `ToolParamField`（[src/contracts/runtime-ports.ts](../src/contracts/runtime-ports.ts)），在 `adapters/capabilities/internal-tools.ts` 转为 Zod Schema 供 MCP 使用，在 `adapters/engines/llm/model-provider-engine.ts` 转为 `jsonSchema()` 供 Vercel AI SDK 使用，零 `as` 强转、零跨层泄漏。
 - `TaskLaneManager` 通过对象注入 Port 组合 `TaskApprovalGate` 与 `task-executors.ts`；取消或急停时对会话关闭做异常隔离，确保终态保护、锁释放与剩余任务取消不被单点异常打断。
