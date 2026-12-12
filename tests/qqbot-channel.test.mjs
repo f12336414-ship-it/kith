@@ -1,3 +1,4 @@
+import { until } from './wait-for.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -228,7 +229,7 @@ test('QqBotChannel handles WebChannel webhook challenge, pairing, allowlist, gro
       const pairRes = await fetch(`${base}/api/channels/qqbot/webhook`, { method: 'POST', headers: signReq(pairRaw), body: pairRaw });
       assert.equal(pairRes.status, 200);
       assert.deepEqual(await pairRes.json(), { op: 12, d: 0 });
-      await new Promise((r) => setTimeout(r, 40));
+      await until(() => mockApi.sentMessages.length >= 1);
       assert.equal(receivedTexts.length, 0);
       assert.equal(qq.getStatus().lastBlockedOpenId, 'USER_A');
       assert.match(mockApi.sentMessages[0].body.content, /USER_A/);
@@ -257,7 +258,7 @@ test('QqBotChannel handles WebChannel webhook challenge, pairing, allowlist, gro
       });
       await fetch(`${base}/api/channels/qqbot/webhook`, { method: 'POST', headers: signReq(c2cRaw), body: c2cRaw });
       await fetch(`${base}/api/channels/qqbot/webhook`, { method: 'POST', headers: signReq(c2cRaw), body: c2cRaw });
-      await new Promise((r) => setTimeout(r, 50));
+      await until(() => mockApi.sentMessages.length >= 2);
       assert.deepEqual(receivedTexts, ['帮我总结今天进度']);
       assert.equal(mockApi.sentMessages[1].url, '/v2/users/USER_A/messages');
       assert.equal(mockApi.sentMessages[1].body.msg_id, 'msg_c2c_1');
@@ -271,7 +272,7 @@ test('QqBotChannel handles WebChannel webhook challenge, pairing, allowlist, gro
         d: { id: 'msg_grp_1', group_openid: 'GRP_9', author: { member_openid: 'USER_A' }, content: '<@!102001234> 状态如何' },
       });
       await fetch(`${base}/api/channels/qqbot/webhook`, { method: 'POST', headers: signReq(grpRaw), body: grpRaw });
-      await new Promise((r) => setTimeout(r, 50));
+      await until(() => mockApi.sentMessages.length >= 3);
       assert.equal(receivedTexts[1], '状态如何');
       assert.equal(mockApi.sentMessages[2].url, '/v2/groups/GRP_9/messages');
       assert.equal(mockApi.sentMessages[2].body.msg_id, 'msg_grp_1');
@@ -284,7 +285,7 @@ test('QqBotChannel handles WebChannel webhook challenge, pairing, allowlist, gro
         d: { id: 'msg_stop_1', author: { user_openid: 'USER_A' }, content: '/stop' },
       });
       await fetch(`${base}/api/channels/qqbot/webhook`, { method: 'POST', headers: signReq(stopRaw), body: stopRaw });
-      await new Promise((r) => setTimeout(r, 30));
+      await until(() => mockApi.sentMessages.length >= 4);
       assert.equal(stopCount, 1);
       assert.match(mockApi.sentMessages[3].body.content, /已停止/);
 
@@ -349,7 +350,7 @@ test('QqBotChannel connects WebSocket gateway, identifies, dispatches C2C, and r
 
     try {
       await qq.start();
-      await new Promise((r) => setTimeout(r, 40));
+      await until(() => sockets.length >= 1);
       assert.equal(sockets.length, 1);
 
       sockets[0].onopen?.({});
@@ -374,13 +375,13 @@ test('QqBotChannel connects WebSocket gateway, identifies, dispatches C2C, and r
           d: { id: 'ws_msg_1', author: { user_openid: 'OPEN_1' }, content: '在线测试' },
         }),
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await until(() => mockApi.sentMessages.length >= 1);
       assert.equal(mockApi.sentMessages.length, 1);
       assert.equal(mockApi.sentMessages[0].body.content, 'WS回复:在线测试');
 
       // Disconnect triggers resume (op: 6)
       sockets[0].onclose?.({ code: 1006, reason: 'drop' });
-      await new Promise((r) => setTimeout(r, 80));
+      await until(() => sockets.length >= 2);
       assert.equal(sockets.length, 2);
       sockets[1].onmessage?.({ data: JSON.stringify({ op: 10, d: { heartbeat_interval: 30000 } }) });
       const resumeFrame = sentFrames.find((f) => f.idx === 1 && f.frame.op === 6);
@@ -433,7 +434,7 @@ test('QqBotChannel websocket rejects unsolicited pairing and requires the local 
 
     try {
       await qq.start();
-      await new Promise((r) => setTimeout(r, 30));
+      await until(() => sockets.length >= 1);
       sockets[0].onopen?.({});
       sockets[0].onmessage?.({ data: JSON.stringify({ op: 0, s: 1, t: 'READY', d: { session_id: 's_pair' } }) });
 
@@ -458,7 +459,7 @@ test('QqBotChannel websocket rejects unsolicited pairing and requires the local 
       await new Promise((r) => setTimeout(r, 40));
       assert.deepEqual(settings.get().im.qqBot?.allowedOpenIds, []);
       pair('confirmed', code);
-      await new Promise((r) => setTimeout(r, 50));
+      await until(() => mockApi.sentMessages.length >= 1);
       assert.deepEqual(settings.get().im.qqBot?.allowedOpenIds, ['OPEN_FRIEND_1']);
       assert.equal(qq.getStatus().pairedCount, 1);
       assert.match(mockApi.sentMessages[0].body.content, /已配对/);

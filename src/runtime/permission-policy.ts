@@ -8,7 +8,7 @@ export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
   'kith_action_list',
 ]);
 export const DEFAULT_TASK_AUTO_APPROVE_TOOLS: ReadonlySet<string> = new Set([
-  ...DEFAULT_CHAT_INTERNAL_TOOLS, 'kith_action_reserve', 'kith_action_finish', 'kith_platform_step',
+  ...DEFAULT_CHAT_INTERNAL_TOOLS, 'kith_action_reserve', 'kith_action_finish', 'kith_platform_step', 'kith_read_public_page',
 ]);
 const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
 const FORBIDDEN_WORKSPACE_ROOTS = new Set([
@@ -234,7 +234,7 @@ export function getManagedTaskTool(toolName: string): string | undefined {
 
 const READ_ONLY_INTERNAL_TOOLS = new Set([
   'kith_memory_search', 'kith_context_search', 'kith_context_expand', 'kith_inspect_task',
-  'kith_read_skill', 'kith_email_accounts', 'kith_email_list', 'kith_email_read', 'kith_platform_step',
+  'kith_read_skill', 'kith_email_accounts', 'kith_email_list', 'kith_email_read', 'kith_platform_step', 'kith_read_public_page',
 ]);
 
 export function permissionMayHaveSideEffects(req: PermissionRequest): boolean {

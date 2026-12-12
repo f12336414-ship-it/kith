@@ -1,3 +1,4 @@
+import { isPublicBlogFetch } from './shell-danger-rules.js';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -133,8 +134,9 @@ export class TaskApprovalGate {
     const release = await this.enter(task.id);
     try {
       if (!this.isAvailable(active)) return cancelled('Task cancelled or inactive.');
-      const reason = this.classify(active, req);
-      if (reason && HARD_DENY_REASONS.has(reason)) {
+      const publicRead = task.kind === 'workstream-step' && req.toolName === 'run_command' && isPublicBlogFetch(extractCommandText(req));
+      const reason = publicRead ? 'Use kith_read_public_page' : this.classify(active, req);
+      if (publicRead || (reason && HARD_DENY_REASONS.has(reason))) {
         traceEvents.push({ step: 'permission_auto_denied', toolName: req.toolName, kind: req.kind, reason });
         return this.deny(req);
       }
@@ -207,7 +209,7 @@ export class TaskApprovalGate {
   }
 
   private deny(req: PermissionRequest): PermissionDecision {
-    const reject = req.options.find((o) => o.kind.startsWith('reject'));
+    const reject = req.options.find((o) => o.kind === 'reject_once');
     return reject ? { outcome: 'selected', optionId: reject.optionId } : cancelled('Denied by approval gate.');
   }
 

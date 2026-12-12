@@ -1,3 +1,4 @@
+import { until } from './wait-for.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -14,11 +15,6 @@ import { classifyDangerousPermission, isL0ChatPermissionAllowed } from '../dist/
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 
 const reply = (text, stopReason = 'end_turn') => ({ text, stopReason, toolCalls: 0, durationMs: 1 });
-async function until(condition, message) {
-  const deadline = Date.now() + 4000;
-  while (!condition() && Date.now() < deadline) await delay(10);
-  assert.ok(condition(), message);
-}
 
 function managerFor(t, prompt, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-lane-'));
@@ -382,4 +378,40 @@ test('Browser tools identify the failing platform by site without exposing reque
   const task = h.dispatch('blog',{project:'blog',autonomy:'full'},{kind:'workstream-step',project:'blog'});
   await until(() => h.tasks.inspectTask(task.id).receipt);
   assert.equal(h.tasks.inspectTask(task.id).receipt.summary,'【博客园】disconnected');
+});
+
+test('Workstream public profile verification rejects Python once, then permits only the native read without a prompt', async t => {
+  const ws = { slug:'blog', title:'blog', status:'active', autonomy:'full', platforms:['博客园','稀土掘金'],
+    progress:[], recentRuns:[], nextStep:'', focus:'' };
+  const url = 'https://juejin.cn/user/123456';
+  const CommandLine = `python3 -c '
+import urllib.request, re
+urls = ["${url}", "https://juejin.cn/post/789012"]
+for url in urls:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    print(urllib.request.urlopen(req, timeout=15).read())
+'`;
+  const options = ['reject_always','reject_once','allow_once'].map(kind=>({kind,name:kind,optionId:kind}));
+  const answers = [];
+  const h = managerFor(t, async (req, text, cb) => {
+    assert.match(text, /kith_read_public_page/);
+    for (const cmd of [CommandLine, CommandLine+'; echo injected', 'curl '+url]) {
+      const decision = await req.onPermission({sessionId:req.taskId, kind:'execute',toolName:'run_command',title:'read',
+        rawInput:{CommandLine:cmd},options});
+      answers.push(decision.optionId);
+    }
+    const decision = await req.onPermission({sessionId:req.taskId,kind:'other',toolName:'mcp__kith-core__kith_read_public_page',
+      title:'check profile',rawInput:{url},options});
+    answers.push(decision.optionId);
+    cb.onToolUpdate('native','public profile','completed');
+    return reply('read only');
+  }, {workstreams:{getWorkContext:()=>ws}});
+  const task = h.dispatch('verify',{project:'blog', autonomy:'manual', trigger:{source:'user'}}, {kind:'workstream-step',project:'blog'});
+  await until(() => h.store.approvals.listPending().length || h.tasks.inspectTask(task.id).receipt);
+  assert.deepEqual(h.store.approvals.listPending(), []);
+  assert.deepEqual(answers,['reject_once','reject_once','reject_once','allow_once']);
+  const finished = h.store.tasks.getById(task.id);
+  assert.equal(finished.status,'done',finished.receipt?.summary);
+  assert.ok(!finished.effectStarted);
+  assert.match(finished.checkpointJson,/稀土掘金/);
 });

@@ -1,3 +1,4 @@
+import { PUBLIC_BLOG_URL } from '../contracts/public-blog.js';
 interface ShellSegment {
   text: string;
   pipedFromPrev: boolean;
@@ -210,4 +211,12 @@ export function classifyHostShellBoundary(command: string, allowsWrite: (target:
     return '需确认无法验证副作用的 Shell 命令';
   }
   return null;
+}
+
+// This heuristic may only refuse a script, never authorize it or execute any part of it.
+export function isPublicBlogFetch(command: string): boolean {
+  if (!/^(?:python3?\s+-c\s+[\s\S]*?(?:urllib\.request|requests\.get)|curl\b|wget\b)/.test(command.trim())) return false;
+  if (/\b(?:POST|PUT|PATCH|DELETE|requests\.post|data\s*=)|\s(?:-[XdTF]|--(?:data|upload|form|request))/.test(command)) return false;
+  const urls = command.match(/https?:\/\/[^\s'"\x60]+/g);
+  return !!urls && urls.every(url => PUBLIC_BLOG_URL.test(url));
 }

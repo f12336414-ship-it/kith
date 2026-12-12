@@ -36,7 +36,7 @@ export class TaskPlatforms {
     const hint = [raw.platform, raw.site].find(v => typeof v === 'string');
     const explicit = typeof hint === 'string' ? this.resolve(hint) : undefined;
     if (explicit) { this.current = explicit; return; }
-    if (!/browser|navigate/i.test(req.toolName)) return;
+    if (!/browser|navigate|kith_read_public_page/i.test(req.toolName)) return;
     const targets = new Set<string>();
     for (const arg of [raw.url, raw.code]) {
       if (typeof arg !== 'string') continue;

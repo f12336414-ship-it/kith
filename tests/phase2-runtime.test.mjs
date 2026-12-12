@@ -1,3 +1,4 @@
+import { until } from './wait-for.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -62,6 +63,7 @@ test('TaskLaneManager enforces heavy=1 concurrency and releases locks on approva
     const locks = new ResourceLockManager(store.locks);
     const tasks = new TaskStoreService(store.tasks, bus);
 
+    const waitForReceipt = id => until(() => tasks.inspectTask(id).receipt, 'No receipt for ' + id);
     const heavyOverlap = { active: 0, maxSeen: 0 };
     const order = [];
     let approvalTriggerId = null;
@@ -144,12 +146,12 @@ test('TaskLaneManager enforces heavy=1 concurrency and releases locks on approva
       payload: { step: 2 },
     }).task;
 
-    await new Promise((r) => setTimeout(r, 120));
+    await waitForReceipt(tB.id);
     assert.equal(tasks.inspectTask(tB.id).status, 'done');
     assert.ok(order.includes('sibling-done'));
 
     await manager.resolveApproval(approvalTriggerId, 'approved', 'go ahead');
-    await new Promise((r) => setTimeout(r, 120));
+    await waitForReceipt(tA.id);
     const finalA = tasks.inspectTask(tA.id);
     assert.equal(finalA.status, 'done');
     assert.equal(finalA.receipt.status, 'done');
@@ -157,7 +159,7 @@ test('TaskLaneManager enforces heavy=1 concurrency and releases locks on approva
 
     const h1 = tasks.dispatchTask({ kind: 'video', title: 'heavy-1', queueProfile: 'heavy', payload: { i: 1 } }).task;
     const h2 = tasks.dispatchTask({ kind: 'video', title: 'heavy-2', queueProfile: 'heavy', payload: { i: 2 } }).task;
-    await new Promise((r) => setTimeout(r, 200));
+    await Promise.all([waitForReceipt(h1.id), waitForReceipt(h2.id)]);
     assert.equal(tasks.inspectTask(h1.id).status, 'done');
     assert.equal(tasks.inspectTask(h2.id).status, 'done');
     assert.equal(heavyOverlap.maxSeen, 1);
