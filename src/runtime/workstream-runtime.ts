@@ -182,7 +182,7 @@ export class WorkstreamRuntime {
       }
     }
   }
-  tickMonitors(nowMs = Date.now()): Promise<number> {
+  tickMonitors(nowMs?: number): Promise<number> {
     this.notices.retryChatWrites();
     return this.monitorRunner.tick(nowMs);
   }

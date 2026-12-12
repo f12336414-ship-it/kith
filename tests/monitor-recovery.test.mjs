@@ -144,6 +144,7 @@ function monitorFixture(t, { email, sandbox, targets } = {}) {
   });
   return {
     qqPosts, events, tasks, reopen,
+    tickNow: () => state.runtime.tickMonitors(),
     async tick() {
       const triggered = await state.runtime.tickMonitors(now += 60_001);
       await new Promise(resolve => setImmediate(resolve));
@@ -155,6 +156,37 @@ function monitorFixture(t, { email, sandbox, targets } = {}) {
     checkpoint: id => state.store.proactive.getSignalCursor('email-monitor:mail:' + id + ':INBOX'),
   };
 }
+
+test('A wall clock correction cannot skip a due poll, force an early poll or distort its duration', async t => {
+  let elapsed = 0;
+  let wall = Date.now();
+  let polls = 0;
+  const h = monitorFixture(t, { email: {
+    listAccounts: () => [{ ...account, hasPassword: true }],
+    async pollInbox() {
+      polls++;
+      elapsed += 15;
+      wall -= 2_000;
+      return { baseline: polls === 1, cursor: { mailboxId: 'demo', uidValidity: '1', throughUid: 22 }, messages: [] };
+    },
+  } });
+  t.mock.method(performance, 'now', () => elapsed);
+  t.mock.method(Date, 'now', () => wall);
+  await h.tickNow();
+  assert.equal(polls, 1);
+  elapsed = 60_000;
+  wall += 57_000;
+  await h.tickNow();
+  assert.equal(polls, 2);
+  assert.match(h.last().detail, /\(15ms\)$/);
+  elapsed = 119_999;
+  wall += 120_000;
+  await h.tickNow();
+  assert.equal(polls, 2);
+  elapsed = 120_000;
+  await h.tickNow();
+  assert.equal(polls, 3);
+});
 
 test('An unresolved mailbox failure reaches main chat and QQ once, survives restart, recovers once and can recur', async t => {
   const { client, mailbox } = inboxFixture();

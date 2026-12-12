@@ -36,7 +36,8 @@ export class WorkstreamMonitorRunner {
 
   constructor(private readonly deps: WorkstreamMonitorRunnerDeps) {}
 
-  async tick(nowMs = Date.now()): Promise<number> {
+  // Intervals follow the process clock even when the host adjusts wall time.
+  async tick(nowMs = Math.floor(performance.now())): Promise<number> {
     let triggered = 0;
     for (const ws of this.deps.listMonitorTargets()) {
       const monitor = ws.monitor;
@@ -48,7 +49,7 @@ export class WorkstreamMonitorRunner {
 
       this.lastMonitorAt.set(ws.slug, nowMs);
       this.activeMonitors.add(ws.slug);
-      const startedAt = Date.now();
+      const startedAt = performance.now();
       try {
         const outcome = await this.poll(ws, monitor);
         if (outcome.didTrigger) triggered += 1;
@@ -56,7 +57,7 @@ export class WorkstreamMonitorRunner {
         this.deps.onMonitorTick?.(ws.slug, {
           script: isBuiltinEmailMonitor(monitor) ? monitor : path.basename(monitor),
           ok: outcome.ok, triggered: outcome.observed, summary: outcome.summary,
-          durationMs: Date.now() - startedAt, at: new Date().toISOString(),
+          durationMs: Math.round(performance.now() - startedAt), at: new Date().toISOString(),
         });
       } finally {
         this.activeMonitors.delete(ws.slug);
