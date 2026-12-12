@@ -13,7 +13,7 @@ import type {
   ResourceLockRepo,
   TaskRepo,
   UsageRepo,
-  WorkstreamRepo,
+  WorkstreamRepo, WorkstreamScheduleRepo,
 } from '../../contracts/ports.js';
 import { SqliteArchive } from './sqlite-archive.js';
 import { SqliteArtifactStore, readDbStats } from './sqlite-artifacts.js';
@@ -25,6 +25,7 @@ import { SqliteProactiveStore } from './sqlite-proactive-store.js';
 import { SqliteRuntimeStore } from './sqlite-runtime-store.js';
 import { SqliteTaskStore } from './sqlite-task-store.js';
 import { SqliteUsageStore } from './sqlite-usage-store.js';
+import { SqliteWorkstreamSchedule } from './sqlite-workstream-schedule.js';
 import { SqliteWorkstreamStore } from './sqlite-workstream-store.js';
 
 export interface SqliteStorageBundle {
@@ -37,6 +38,7 @@ export interface SqliteStorageBundle {
   proactive: ProactiveRepo;
   evolution: EvolutionRepo;
   workstreams: WorkstreamRepo;
+  schedule: WorkstreamScheduleRepo;
   artifacts: ArtifactStorePort;
   archive: ArchivePort;
   maintenance: MaintenancePort;
@@ -115,6 +117,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     proactive: new SqliteProactiveStore(db),
     evolution: new SqliteEvolutionStore(db),
     workstreams: new SqliteWorkstreamStore(db),
+    schedule: new SqliteWorkstreamSchedule(db),
     artifacts,
     archive,
     maintenance,

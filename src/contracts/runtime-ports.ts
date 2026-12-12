@@ -69,14 +69,12 @@ export interface ProjectMemoryPort {
 }
 
 export interface TaskQueryPort {
-  dispatchTask(input: DispatchTaskInput): DispatchTaskResult;
   inspectTask(taskId: string): TaskRecord | null;
-  listTasksByIds(ids: string[]): TaskRecord[];
   listTasks(limit?: number): TaskRecord[];
   listActiveTasks(): TaskRecord[];
 }
 
-export interface ProactiveQueryPort {
+export interface ProactivePort {
   listState(): { items: ProactiveItem[]; topics: ProactiveStateRecord[] };
   scheduleWakeup(input: ProactiveWakeupInput): void;
   recordDirectNotice?(topicKey: string, title: string, body: string, urgency: 'normal' | 'urgent'): ProactiveItem;
@@ -116,8 +114,14 @@ export interface MemoryToolPort extends ProjectMemoryPort {
   appendInbox(note: string, reason?: string): void;
 }
 
-export interface TaskControlPort extends TaskQueryPort {
-  cancelTask(taskId: string): { cancelled: boolean; task: TaskRecord | null };
+export interface TaskDispatchPort {
+  dispatchTask(input: DispatchTaskInput): DispatchTaskResult;
+}
+
+export interface TaskCancellation {
+  cancelled: boolean;
+  task: TaskRecord | null;
+  cleanupPending?: boolean;
 }
 
 export interface EvolutionToolPort {

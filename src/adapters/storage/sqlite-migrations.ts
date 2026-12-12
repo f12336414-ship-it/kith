@@ -99,6 +99,23 @@ const MIGRATIONS: SqliteMigration[] = [
         CREATE UNIQUE INDEX idx_single_workstream ON workstream_runs(task_id);`);
     },
   },
+  {
+    version: 4,
+    name: 'workstream_scheduling',
+    apply(db) {
+      db.exec(`
+        CREATE INDEX idx_tasks_scope_updated ON tasks(scope_id, updated_at DESC);
+        CREATE TABLE workstream_circuits (
+          slug TEXT PRIMARY KEY, task_id TEXT NOT NULL, reason TEXT NOT NULL
+        );
+        CREATE TABLE workstream_actions (
+          slug TEXT NOT NULL, action_key TEXT NOT NULL, source TEXT NOT NULL,
+          due_at INTEGER NOT NULL, payload_json TEXT, PRIMARY KEY(slug, action_key)
+        );
+        CREATE INDEX idx_workstream_pending ON workstream_actions(due_at) WHERE payload_json IS NOT NULL;
+      `);
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

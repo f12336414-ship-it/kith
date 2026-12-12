@@ -125,7 +125,8 @@ test('EvolutionService supports L1 skills, L2 sandboxed tools, and L3 worktree v
 
     const l1 = evo.applyL1Skill('Daily Radar', 'Filter news against core', 'radar', '# Steps\n1. Filter\n');
     assert.equal(l1.status, 'applied');
-    assert.equal(fs.existsSync(path.join(wsDir, 'skills', 'daily-radar', 'SKILL.md')), true);
+    const [skill] = fs.readdirSync(path.join(wsDir, 'skills'));
+    assert.match(fs.readFileSync(path.join(wsDir, 'skills', skill, 'SKILL.md'), 'utf8'), /name: Daily Radar/);
 
     const l2 = await evo.validateAndRegisterL2Tool(
       'video-trim',

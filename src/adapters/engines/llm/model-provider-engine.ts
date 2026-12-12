@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   generateText,
   jsonSchema,
@@ -118,6 +118,11 @@ export class ModelProviderEngine implements AgentEnginePort {
     options.signal?.throwIfAborted();
     if (this.disposed) throw new Error('Model provider engine is closed.');
     const sessionId = `api_${randomUUID().slice(0, 12)}`;
+    const settings = this.settings.get();
+    const cfg = { ...settings.modelProvider };
+    const proxyUrl = settings.network?.proxyUrl;
+    const credentialId = (key: string) => createHash('sha256').update(key).digest('hex');
+    const initialCredential = credentialId(this.secrets.get(cfg.apiKeySecretName) ?? '');
     const history: ModelMessage[] = [];
     const tools = buildModelProviderTools(this.toolSpecs, sessionId, options);
     const externalMcps = options.mcpServers.filter((s) => s.name !== 'kith-core').map((s) => s.name);
@@ -135,13 +140,12 @@ export class ModelProviderEngine implements AgentEnginePort {
       prompt: async (text, callbacks, attachments) => {
         if (closed || this.disposed || activeAbort) throw new Error('Model provider session is closed or busy.');
         options.signal?.throwIfAborted();
-        const settings = this.settings.get();
-        const cfg = settings.modelProvider;
         const apiKey = this.secrets.get(cfg.apiKeySecretName) ?? '';
         if (!apiKey) throw new Error('Missing API key secret ' + cfg.apiKeySecretName + ' for ' + cfg.provider + '.');
 
+        if (credentialId(apiKey) !== initialCredential) throw new Error('Model credential changed. Start a new session.');
         const request = buildUserMessage(text, attachments);
-        const proxy = createProviderProxy(settings.network?.proxyUrl);
+        const proxy = createProviderProxy(proxyUrl);
         const startedAt = Date.now();
         const ac = new AbortController();
         const signal = options.signal ? AbortSignal.any([ac.signal, options.signal]) : ac.signal;

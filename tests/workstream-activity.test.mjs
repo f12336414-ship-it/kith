@@ -27,7 +27,7 @@ import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.j
 import { WorkstreamMonitorRunner } from '../dist/runtime/workstream-monitor.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
 import { buildWorkstreamWorkerPrompt } from '../dist/runtime/workstream-protocol.js';
-import { detectUpstreamBlockReply } from '../dist/runtime/task-executors.js';
+import { detectUpstreamBlockReply } from '../dist/runtime/model-turn.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-ws-act-'));
@@ -694,6 +694,7 @@ test('TaskLaneManager auto-approves kith_sandbox_exec inside workstream sandboxD
       locks,
       engine,
       sandbox: stubSandbox,
+      workstreams: stepContext,
       capabilityServer: mcp,
       externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
       skills: { listSkills: () => [], readSkill: () => null },
@@ -940,7 +941,7 @@ test('formatScopedLessonsSection, outcome prompt, and TaskLaneManager inject act
       notifier: { async notify() {} },
       eventBus: bus,
       approvalGate: gate,
-      hooks: { enrichPrompt: (_t, p) => [buildWorkstreamWorkerPrompt(String(p.project || ''), p)] },
+      workstreams: stepContext,
     });
 
     const doneP = new Promise((resolve) => {
@@ -964,3 +965,7 @@ test('formatScopedLessonsSection, outcome prompt, and TaskLaneManager inject act
 });
 
 function storeMocks(storage) { return storage.locks; }
+
+const stepContext = {
+  getWorkContext: slug => ({ slug, title: slug, autonomy: 'full', status: 'active', platforms: [], progress: [], recentRuns: [] }),
+};

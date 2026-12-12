@@ -166,3 +166,11 @@ export interface EmailPort {
   sendEmail(input: EmailSendInput): Promise<EmailSendResult>;
   testAccount(input: EmailTestInput): Promise<EmailTestResult>;
 }
+
+export interface EmailAccountsPort {
+  views(): Array<EmailAccountConfig & { hasPassword: boolean; maskedPassword?: string }>;
+  save(raw: Record<string, unknown>, password?: string): { id: string } | { status: number; error: string };
+  remove(id: string): boolean;
+  setDefault(id: string): boolean;
+  markVerified(id: string, key: string): void;
+}

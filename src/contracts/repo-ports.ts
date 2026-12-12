@@ -64,7 +64,7 @@ export interface MessageRepo {
 export interface TaskRepo {
   create(task: TaskRecord): void;
   getById(id: string): TaskRecord | null;
-  listByIds(ids: string[]): TaskRecord[];
+  claim(task: TaskRecord): boolean;
   markSideEffect(id: string): void;
   finish(receipt: TaskReceipt, rawOutput?: string): void;
   listPendingDeliveries(): Array<{ receipt: TaskReceipt; rawOutput?: string }>;
@@ -161,12 +161,40 @@ export interface WorkstreamMetaRow {
   updatedAt: string;
 }
 
+export interface WorkstreamRuns {
+  total: number;
+  active: number;
+  running: boolean;
+  failed: number;
+  recent: TaskRecord[];
+  artifactPaths: string[];
+}
+
 export interface WorkstreamRepo {
   upsert(row: WorkstreamMetaRow): void;
   getBySlug(slug: string): WorkstreamMetaRow | null;
   list(): WorkstreamMetaRow[];
   findSlugByTaskId?(taskId: string): string | null;
-  listTaskIds(slug: string, limit?: number): string[];
-  listTaskIdsBySlug(): Map<string, string[]>;
+  recentRuns(slug: string, limit: number): TaskRecord[];
+  runSummary(slug: string): WorkstreamRuns;
   delete(slug: string): boolean;
+}
+
+export type CircuitReason = 'effect_started' | 'transient' | 'failed' | 'burst';
+
+export interface PendingWorkAction {
+  slug: string;
+  key: string;
+  dueAt: number;
+  payloadJson: string;
+}
+
+export interface WorkstreamScheduleRepo {
+  enqueueAction(action: PendingWorkAction, source: string): void;
+  pendingActions(): PendingWorkAction[];
+  finishAction(slug: string, key: string): void;
+  cancelActions(slug?: string, source?: string): void;
+  openCircuit(slug: string, taskId: string, reason: CircuitReason): void;
+  getCircuit(slug: string): { taskId: string; reason: CircuitReason } | null;
+  clearCircuit(slug: string): void;
 }

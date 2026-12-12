@@ -252,7 +252,7 @@ export class TaskApprovalGate {
       try {
         input = {
           ...raw, workDir: this.workspaceDir ? resolveSafeSandboxWorkDir(this.workspaceDir, workDir, 'sandbox/tool-exec') : workDir,
-          allowNetwork: Boolean(raw.allowNetwork), timeoutMs: raw.timeoutMs ?? 30_000,
+          allowNetwork: Boolean(raw.allowNetwork),
         };
       } catch {
         return undefined;

@@ -32,63 +32,34 @@ function collectSourceFiles(dir) {
   return results;
 }
 
-function stripCommentsPreserveStrings(source) {
-  let out = '';
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const quote = ch;
-      out += ch;
-      i += 1;
-      while (i < source.length) {
-        const c = source[i];
-        out += c;
-        if (c === '\\' && i + 1 < source.length) {
-          out += source[i + 1];
-          i += 2;
-          continue;
-        }
-        i += 1;
-        if (c === quote) break;
-      }
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < source.length && source[i] !== '\n') i += 1;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) {
-        if (source[i] === '\n') out += '\n';
-        i += 1;
-      }
-      i += 2;
-      continue;
-    }
-    out += ch;
-    i += 1;
+function importedModule(node) {
+  if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return node.moduleSpecifier;
+  if (ts.isExternalModuleReference(node)) return node.expression;
+  if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) return node.argument.literal;
+  if (!ts.isCallExpression(node)) return undefined;
+  const callee = node.expression;
+  if (callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require')) {
+    return node.arguments[0];
   }
-  return out;
 }
 
-function extractSpecifiers(source) {
-  const cleaned = stripCommentsPreserveStrings(source);
-  const specs = [];
-  const patterns = [
-    /(?:^|[;\n])\s*(?:import|export)\s+(?:type\s+)?(?:[^;'"]*?\s+from\s+)?['"]([^'"]+)['"]/g,
-    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-  ];
-  for (const re of patterns) {
-    for (const match of cleaned.matchAll(re)) {
-      specs.push(match[1]);
+function checkCycles(graph, violations) {
+  const visited = new Set();
+  const stack = [];
+  function visit(id) {
+    const start = stack.indexOf(id);
+    if (start >= 0) {
+      const cycle = [...stack.slice(start), id].join(' -> ');
+      violations.push({ file: graph.get(id).file, rule: 'dependency-cycle', message: cycle });
+      return;
     }
+    if (visited.has(id) || !graph.has(id)) return;
+    visited.add(id);
+    stack.push(id);
+    for (const dep of graph.get(id).imports) visit(dep);
+    stack.pop();
   }
-  return specs;
+  for (const id of graph.keys()) visit(id);
 }
 
 function classifySrcPath(relPosix) {
@@ -232,6 +203,7 @@ export function checkArchitecture(rootDir = process.cwd()) {
   }
 
   const files = collectSourceFiles(srcDir);
+  const graph = new Map();
   let kernelLines = 0;
   let watchdogLines = 0;
 
@@ -254,8 +226,11 @@ export function checkArchitecture(rootDir = process.cwd()) {
     if (info.layer === 'kernel') kernelLines += lines;
     if (info.layer === 'watchdog') watchdogLines += lines;
 
-    for (const spec of extractSpecifiers(content)) {
+    const imports = new Set();
+    graph.set(rel.replace(/\.(ts|tsx|js|mjs)$/, ''), { file: `src/${rel}`, imports });
+    function checkImport(spec) {
       const target = resolveImportTarget(srcDir, file, spec);
+      if (target.kind === 'internal') imports.add(target.rel);
       const err = isAllowedDependency(info, rel, target);
       if (err) {
         const rule = typeof err === 'string' ? 'dependency-direction' : err.rule;
@@ -265,7 +240,9 @@ export function checkArchitecture(rootDir = process.cwd()) {
     }
 
     const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
-    const visitStmtLists = (node) => {
+    const visit = (node) => {
+      const spec = importedModule(node);
+      if (spec && ts.isStringLiteralLike(spec)) checkImport(spec.text);
       if (ts.isBlock(node) || ts.isSourceFile(node) || ts.isCaseClause(node) || ts.isDefaultClause(node)) {
         const byLine = new Map();
         for (const st of node.statements) {
@@ -283,11 +260,12 @@ export function checkArchitecture(rootDir = process.cwd()) {
           }
         }
       }
-      ts.forEachChild(node, visitStmtLists);
+      ts.forEachChild(node, visit);
     };
-    visitStmtLists(sf);
+    visit(sf);
   }
 
+  checkCycles(graph, violations);
   if (kernelLines > MAX_KERNEL_LINES) {
     violations.push({
       file: 'src/kernel/',

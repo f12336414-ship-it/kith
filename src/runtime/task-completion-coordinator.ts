@@ -1,16 +1,15 @@
 import type { EventBusPort } from '../contracts/events.js';
 import type { MessageRepo, TaskRepo } from '../contracts/ports.js';
-import type { TaskReceipt } from '../contracts/types.js';
+import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
 export interface TaskCompletionCoordinatorDeps {
   eventBus: EventBusPort;
-  outbox?: Pick<TaskRepo, 'listPendingDeliveries' | 'ackDelivery'>;
+  outbox: Pick<TaskRepo, 'getById' | 'listPendingDeliveries' | 'ackDelivery'>;
   readArtifact?: (path: string) => string | null;
-  deliverWorkerReceipt?: (receipt: TaskReceipt, rawOutput?: string) => void;
-  shouldAutoFollowup: (taskId: string) => boolean;
+  deliverWorkerReceipt: (task: TaskRecord, receipt: TaskReceipt, rawOutput?: string) => void;
   sendSystemFollowup: (prompt: string, historyContent: string, receipt: TaskReceipt) => Promise<unknown>;
-  deliverFallback?: (receipt: TaskReceipt, rawOutput?: string) => void;
+  deliverFallback: (receipt: TaskReceipt, rawOutput?: string) => void;
   onTaskFinished?: () => void;
   maxConsecutiveAutoTurns?: number;
 }
@@ -67,7 +66,7 @@ export class TaskCompletionCoordinator {
         if (this.inFlightAutoCount === 0 && ev.sessionId !== 'task-fallback') this.consecutiveAutoTurns = 0;
       })
     );
-    for (const { receipt, rawOutput } of this.deps.outbox?.listPendingDeliveries() ?? []) {
+    for (const { receipt, rawOutput } of this.deps.outbox.listPendingDeliveries()) {
       this.handleCompleted(receipt, rawOutput, true);
     }
   }
@@ -80,29 +79,29 @@ export class TaskCompletionCoordinator {
     this.deps.onTaskFinished?.();
     if (receipt.status !== 'done' && receipt.status !== 'failed') return;
     if (this.handledIds.has(receipt.taskId)) return;
+    const task = this.deps.outbox.getById(receipt.taskId);
     this.handledIds.add(receipt.taskId);
     if (this.handledIds.size > 200) {
       const oldest = this.handledIds.values().next().value;
       if (oldest) this.handledIds.delete(oldest);
     }
 
-    const ack = () => this.deps.outbox?.ackDelivery(receipt.taskId);
-    const deliver = (worker: boolean) => {
+    const ack = () => this.deps.outbox.ackDelivery(receipt.taskId);
+    const deliver = (worker?: TaskRecord) => {
       try {
         const body = rawOutput ?? (receipt.artifactPath ? this.deps.readArtifact?.(receipt.artifactPath) ?? undefined : undefined);
-        const persist = worker ? this.deps.deliverWorkerReceipt : this.deps.deliverFallback;
-        if (!persist) return;
-        persist(receipt, body);
+        if (worker) this.deps.deliverWorkerReceipt(worker, receipt, body);
+        else this.deps.deliverFallback(receipt, body);
         ack();
       } catch {
         this.handledIds.delete(receipt.taskId);
         console.warn('[kith] Task receipt pending delivery', receipt.taskId);
       }
     };
-    if (!this.deps.shouldAutoFollowup(receipt.taskId)) return deliver(true);
+    if (task?.kind === 'workstream-step') return deliver(task);
     const maxAuto = this.deps.maxConsecutiveAutoTurns ?? 5;
     if (replay || this.consecutiveAutoTurns >= maxAuto) {
-      deliver(false);
+      deliver();
       return;
     }
     this.consecutiveAutoTurns += 1;
@@ -122,10 +121,10 @@ export class TaskCompletionCoordinator {
       .sendSystemFollowup(prompt, historyContent, receipt)
       .then((res) => {
         if (res && typeof res === 'object' && 'reply' in res && !String((res as { reply?: unknown }).reply ?? '').trim()) {
-          deliver(false);
+          deliver();
         } else ack();
       })
-      .catch(() => deliver(false))
+      .catch(() => deliver())
       .finally(() => {
         this.inFlightAutoCount = Math.max(0, this.inFlightAutoCount - 1);
       });

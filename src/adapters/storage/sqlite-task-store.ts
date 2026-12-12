@@ -4,7 +4,7 @@ import type { TaskRecord, TaskStatus, TaskReceipt } from '../../contracts/types.
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import { mapTaskRow } from './sqlite-schema.js';
 
-const SELECT_TASKS = `SELECT *, EXISTS (
+export const SELECT_TASKS = `SELECT *, EXISTS (
   SELECT 1 FROM pending_task_deliveries WHERE task_id = tasks.id
 ) AS pending FROM tasks`;
 
@@ -20,6 +20,11 @@ export class SqliteTaskStore implements TaskRepo {
         this.db
           .prepare('INSERT INTO workstream_runs (workstream_slug, task_id, created_at) VALUES (?, ?, ?)')
           .run(cleanSlug, task.id, task.createdAt);
+        // Consume the action in the enqueue transaction, keeping its key for receipt replay.
+        if (task.kind === 'workstream-step') {
+          this.db.prepare('UPDATE workstream_actions SET payload_json=NULL WHERE slug=? AND action_key=?')
+            .run(cleanSlug, task.idempotencyKey);
+        }
       }
       this.db.exec('COMMIT;');
     } catch (err) {
@@ -57,15 +62,6 @@ export class SqliteTaskStore implements TaskRepo {
     return row ? mapTaskRow(row) : null;
   }
 
-  listByIds(ids: string[]): TaskRecord[] {
-    if (ids.length === 0) return [];
-    const placeholders = ids.map(() => '?').join(', ');
-    const rows = this.db
-      .prepare(`${SELECT_TASKS} WHERE id IN (${placeholders}) ORDER BY updated_at DESC`)
-      .all(...ids) as Array<Record<string, unknown>>;
-    return rows.map(mapTaskRow);
-  }
-
   findByActiveIdempotencyKey(key: string, scopeId = 'main'): TaskRecord | null {
     const row = this.db
       .prepare(
@@ -76,6 +72,12 @@ export class SqliteTaskStore implements TaskRepo {
       )
       .get(scopeId, key) as Record<string, unknown> | undefined;
     return row ? mapTaskRow(row) : this.archived?.(scopeId, key) ?? null;
+  }
+
+  claim(task: TaskRecord): boolean {
+    return this.db.prepare(`UPDATE tasks SET status='running', payload_json=?, side_effect=?, updated_at=?
+      WHERE id=? AND status='queued'`)
+      .run(task.payloadJson, task.sideEffect ? 1 : 0, new Date().toISOString(), task.id).changes === 1;
   }
 
   markSideEffect(id: string): void {

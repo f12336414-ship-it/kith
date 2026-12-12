@@ -27,12 +27,14 @@ function truncateToTokenBudget(text: string, maxTokens: number): string {
   return `${text.slice(0, maxChars - 18)}\n...[truncated]`;
 }
 
-function foldLongMessage(msg: ChatMessage, maxChars: number, keepUnfolded: boolean): ChatMessage {
-  if (keepUnfolded || msg.content.length <= maxChars) return msg;
-  const head = msg.content.slice(0, 420).trimEnd();
-  const tail = msg.content.slice(-260).trimStart();
-  const art = msg.artifactPath ? ` | artifact=${msg.artifactPath}` : '';
-  const folded = `${head}\n...[已折叠 原文 ${msg.content.length} 字 | msg_id=${msg.id}${art} | 可用 kith_context_expand 展开]...\n${tail}`;
+function foldLongMessage(msg: ChatMessage, maxChars: number): ChatMessage {
+  if (msg.content.length <= maxChars) return msg;
+  const note = `\n...[已折叠 原文 ${msg.content.length} 字 | msg_id=${msg.id} | 可用 kith_context_expand 展开]...\n`;
+  const marker = note.length < maxChars ? note : '…';
+  const sample = maxChars - marker.length;
+  const head = msg.content.slice(0, Math.ceil(sample * 0.6)).trimEnd();
+  const tail = msg.content.slice(msg.content.length - Math.floor(sample * 0.4)).trimStart();
+  const folded = head + marker + tail;
   return { ...msg, content: folded };
 }
 
@@ -48,10 +50,14 @@ export function selectRecentTailByBudget(
   let splitIdx = messages.length;
 
   for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const keepUnfolded = i >= messages.length - 2;
-    const candidate = foldLongMessage(messages[i], singleMsgFoldChars, keepUnfolded);
+    const remaining = Math.floor(maxChars - totalChars);
+    if (remaining <= 0) break;
+    // Share the remaining budget among required turns, including each fold marker.
+    const required = Math.min(i + 1, minMessages - keptDesc.length);
+    const cap = required > 0 ? Math.max(1, Math.floor(remaining / required)) : singleMsgFoldChars;
+    const candidate = foldLongMessage(messages[i], Math.max(1, cap));
     const nextTotal = totalChars + candidate.content.length;
-    if (keptDesc.length >= minMessages && nextTotal > maxChars) break;
+    if (nextTotal > maxChars) break;
     keptDesc.push(candidate);
     totalChars = nextTotal;
     splitIdx = i;
@@ -166,7 +172,7 @@ export function buildPartnerBootstrapPrompt(options: {
   }
   const recentBlock = options.recentConversation?.length ? formatRecentConversationSection(options.recentConversation) : null;
   if (recentBlock) {
-    sections.push(truncateToTokenBudget(recentBlock, 2200));
+    sections.push(recentBlock);
   } else if (options.handoffSummary?.trim()) {
     sections.push(`## Seamless Handoff Summary\n${truncateToTokenBudget(options.handoffSummary.trim(), 900)}`);
   }

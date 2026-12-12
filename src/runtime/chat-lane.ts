@@ -1,4 +1,6 @@
-import { type ChatTurnOptions, type QueuedTurn, diffDynCapabilities, digestCapability, recoverEmptyReply, redactedStream } from './chat-turn.js';
+import { type ChatTurnOptions, type QueuedTurn, saveChatReply, diffDynCapabilities, digestCapability, recoverEmptyReply, redactedStream } from './chat-turn.js';
+import { isNormalStop } from './model-turn.js';
+import { recordUsage } from '../domain/billing/billing-service.js';
 import { randomUUID } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
 import { DEFAULT_CHAT_SCOPE, normalizeScopeId, parseWorkstreamScopeSlug } from '../contracts/context-types.js';
@@ -9,7 +11,7 @@ import type {
 import type { PersonaSettings } from '../contracts/settings-types.js';
 import type { AcpMcpServerConfig, CapabilityDescriptor, ChatMessage, ContextSlotConfig, PermissionDecision, PermissionRequest } from '../contracts/types.js';
 import { DEFAULT_CONTEXT_SLOTS, buildPartnerBootstrapPrompt, buildTurnEnvelope, shouldRotateSession } from '../kernel/context-budget.js';
-import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
+import { redactSecrets } from '../kernel/dlp.js';
 import { classifyChatEffort } from '../kernel/effort-router.js';
 import { persistChatAttachments, sanitizeChatAttachments } from './chat-attachments.js';
 import { ChatContextManager } from './chat-context-manager.js';
@@ -24,7 +26,7 @@ export interface ChatLaneDeps {
   engine: AgentEnginePort;
   capabilityServer: CapabilityServerPort;
   memory: ProjectMemoryPort;
-  tasks: TaskQueryPort;
+  tasks: Pick<TaskQueryPort, 'listActiveTasks'>;
   billing: BillingRecorderPort;
   messageRepo: MessageRepo;
   maintenance: MaintenancePort;
@@ -44,6 +46,7 @@ export class ChatLane {
   private readonly slots: ContextSlotConfig;
   private readonly ctxMgr: ChatContextManager;
   private readonly pool: ChatSessionPool;
+  private readonly unsubscribeMemory: () => void;
   private cancelEpoch = 0;
   private turnCancelled = false;
   private deniedToolsInTurn: string[] = [];
@@ -64,6 +67,7 @@ export class ChatLane {
         oldSessionId: entry.handle.sessionId, newSessionId: 'pending', scopeId: entry.scopeId, reason,
       }),
     });
+    this.unsubscribeMemory = deps.eventBus.on('memory.updated', ev => this.pool.invalidateMemory(ev));
   }
 
   getActiveWorkstreamSlug(): string | undefined { return parseWorkstreamScopeSlug(this.activeTurnScopeId); }
@@ -80,7 +84,7 @@ export class ChatLane {
     this.turnQueue = this.turnQueue.then(() => this.pool.resetScope(scopeId, 'new workstream information'));
   }
   setActiveScope(rawScopeId?: string): string { return this.ctxMgr.setActiveScope(rawScopeId); }
-  async dispose(): Promise<void> { await this.pool.dispose(); }
+  async dispose(): Promise<void> { this.unsubscribeMemory(); await this.pool.dispose(); }
 
   getStatus(): { engine: string; activeSessionId: string | null; activeScopeId: string; busy: boolean } {
     const activeScopeId = this.pool.listEntries().find((e) => e.busy)?.scopeId ?? this.ctxMgr.getActiveScopeId();
@@ -132,7 +136,6 @@ export class ChatLane {
     if (busyEntry?.busy) this.turnCancelled = true;
     if (!busyEntry) return { stopped: false };
     await busyEntry.handle.cancel();
-    this.deps.eventBus.emit('system.emergency_stop', { reason: 'User stopped active Chat Lane turn.' });
     return { stopped: true };
   }
 
@@ -225,11 +228,11 @@ export class ChatLane {
       ensureCurrent();
       let result = await entry.handle.prompt(payload, callbacks, persisted);
       ensureCurrent();
-      if (!result.text.trim() && ['end_turn', 'stop'].includes(result.stopReason) && !systemTrigger) {
+      if (!result.text.trim() && isNormalStop(result) && !systemTrigger) {
         result = await recoverEmptyReply(this.deniedToolsInTurn, this.deps.getPersona?.()?.userName?.trim(), entry, cleanInput, dynCaps, result, callbacks, tracker);
       }
       ensureCurrent();
-      if (/cancel|abort/i.test(result.stopReason) || (systemTrigger && (!result.text.trim() || !['end_turn', 'stop'].includes(result.stopReason)))) {
+      if (/cancel|abort/i.test(result.stopReason) || (systemTrigger && (!result.text.trim() || !isNormalStop(result)))) {
         throw new Error('Chat turn interrupted');
       }
       text.flush();
@@ -238,16 +241,13 @@ export class ChatLane {
       const tokTotal = (result.inputTokens ?? 0) + (result.outputTokens ?? 0);
       tracker.recordStep('inference', '引擎推理完成', inferStartMs, [result.model, result.ttftMs !== undefined ? `首字 ${result.ttftMs}ms` : undefined, tokTotal > 0 ? `${tokTotal} tok` : undefined].filter(Boolean).join(' · '));
 
-      const safeReply = redactSecrets(result.text.trim() || `我在 L0 只读对话轨无法执行被拦截的操作（${this.deniedToolsInTurn.join(', ') || '无权限工具'}）。如需操作外部系统或写文件，请让我派发到后台 Task Lane。`);
-      const artifactPath = shouldOffloadArtifact(safeReply) ? this.deps.maintenance.offloadArtifact(entry.handle.sessionId, `${assistantMsgId}.md`, safeReply) : undefined;
-      this.deps.messageRepo.append({
-        id: assistantMsgId, sessionId: entry.handle.sessionId, scopeId, role: 'assistant',
-        content: artifactPath ? `${safeReply.slice(0, 1200)}\n\n[Full output offloaded to ${artifactPath}]` : safeReply, artifactPath, createdAt: new Date().toISOString(),
-      }, safeReply);
-      this.deps.billing.record({
+      const incomplete = !isNormalStop(result);
+      const safeReply = redactSecrets(incomplete ? '[输出未完成] ' + result.text.trim() : result.text.trim() || `我在 L0 只读对话轨无法执行被拦截的操作（${this.deniedToolsInTurn.join(', ') || '无权限工具'}）。如需操作外部系统或写文件，请让我派发到后台 Task Lane。`);
+      saveChatReply(this.deps, entry.handle.sessionId, scopeId, assistantMsgId, safeReply);
+      recordUsage(this.deps.billing, {
         lane: 'chat', engine: this.deps.engine.name, model: result.model, billingMode: this.deps.engine.name.startsWith('acp:') ? 'acp_subscription' : 'api_token',
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: 1, toolCalls: result.toolCalls, durationMs: result.durationMs,
-      });
+      }, assistantMsgId);
 
       const traceUrl = tracker.finalize(this.deps.engine.name, historyContent || cleanInput, safeReply, result, undefined, assembledPrompt);
       this.deps.eventBus.emit('chat.done', {
@@ -257,7 +257,8 @@ export class ChatLane {
 
       entry.turnsInSession += 1;
       entry.charsInSession += cleanInput.length + safeReply.length + persisted.length * 600;
-      if (shouldRotateSession(entry.turnsInSession, entry.charsInSession, this.slots)) {
+      if (incomplete) await this.pool.resetScope(scopeId, 'incomplete turn');
+      else if (shouldRotateSession(entry.turnsInSession, entry.charsInSession, this.slots)) {
         this.ctxMgr.compactScope(scopeId, false);
         try {
           const rot = await this.pool.rotateScope(scopeId);

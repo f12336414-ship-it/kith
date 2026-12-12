@@ -5,11 +5,13 @@ import type {
   InternalToolHandlers,
   LoginPromptPort,
   MemoryToolPort,
-  ProactiveQueryPort,
+  ProactivePort,
   ToolExecutionContext,
   SandboxPort,
   SkillLoaderPort,
-  TaskControlPort,
+  TaskCancellation,
+  TaskDispatchPort,
+  TaskQueryPort,
 } from '../contracts/ports.js';
 import { workstreamScopeId } from '../contracts/context-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
@@ -18,11 +20,12 @@ import { resolveSafeSandboxWorkDir } from './permission-policy.js';
 export interface ToolHandlerDeps {
   workspaceDir: string;
   memory: MemoryToolPort;
-  tasks: TaskControlPort;
+  tasks: TaskDispatchPort & Pick<TaskQueryPort, 'inspectTask'>;
+  cancelTask: (id: string, caller?: string) => Promise<TaskCancellation>;
   sandbox: SandboxPort;
   skillLoader: SkillLoaderPort;
   evolution: EvolutionToolPort;
-  proactive: ProactiveQueryPort;
+  proactive: Pick<ProactivePort, 'scheduleWakeup'>;
   loginPrompts: LoginPromptPort;
   email?: EmailPort;
   contextLookup?: ContextLookupPort;
@@ -85,7 +88,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return deps.tasks.dispatchTask({ ...input, scopeId });
     },
     inspectTask: async (taskId) => deps.tasks.inspectTask(taskId),
-    cancelTask: async (taskId) => deps.tasks.cancelTask(taskId),
+    cancelTask: (taskId, ctx) => deps.cancelTask(taskId, ctx?.taskId),
     sandboxExec: async (req, ctx) => {
       const safeDir = resolveSafeSandboxWorkDir(deps.workspaceDir, req.workDir, 'sandbox/tool-exec');
       return authorized(ctx, 'kith_sandbox_exec', req, (signal) => deps.sandbox.exec({

@@ -9,6 +9,7 @@ import type {
   LoginResolveResult,
   TaskTraceView,
 } from '../../contracts/runtime-types.js';
+import type { TaskCancellation } from '../../contracts/ports.js';
 import type { ChatAttachmentInput, ChatMessage, DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../../contracts/types.js';
 import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
@@ -27,7 +28,7 @@ export interface TaskRouteService {
   listTasks(limit?: number): TaskRecord[];
   listProgressTasks?: () => TaskRecord[];
   dispatchTask(input: DispatchTaskInput): DispatchTaskResult | Promise<DispatchTaskResult>;
-  cancelTask(taskId: string): Promise<{ cancelled: boolean; task: TaskRecord | null }>;
+  cancelTask(taskId: string): Promise<TaskCancellation>;
   getTaskTrace?: (taskId: string) => TaskTraceView | null;
 }
 

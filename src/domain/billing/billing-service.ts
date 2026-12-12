@@ -1,19 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import type { UsageRepo } from '../../contracts/ports.js';
-import type { BillingMode, UsageRecord, UsageSummary } from '../../contracts/types.js';
+import type { BillingRecorderPort, RecordUsageInput, UsageRepo } from '../../contracts/ports.js';
+import type { UsageRecord, UsageSummary } from '../../contracts/types.js';
+import { redactSecrets } from '../../kernel/dlp.js';
 
-export interface RecordUsageInput {
-  lane: 'chat' | 'task' | 'proactive';
-  taskId?: string;
-  engine: string;
-  model?: string;
-  billingMode: BillingMode;
-  inputTokens?: number;
-  outputTokens?: number;
-  turns?: number;
-  toolCalls?: number;
-  durationMs: number;
-  costUsd?: number;
+export function recordUsage(billing: BillingRecorderPort, usage: RecordUsageInput, replyId?: string): void {
+  try {
+    billing.record(usage);
+  } catch (error) {
+    const pending = { replyId, ...usage, createdAt: new Date().toISOString() };
+    console.warn('[kith] Unrecorded usage', redactSecrets(JSON.stringify(pending)), redactSecrets(String(error)));
+  }
 }
 
 export class BillingService {

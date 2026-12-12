@@ -13,6 +13,9 @@ import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { DatabaseSync } from 'node:sqlite';
+import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
+import { buildDynamicCapabilities } from '../dist/runtime/capability-catalog.js';
 
 function withTempWs(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-ws-test-'));
@@ -134,7 +137,7 @@ test('WorkstreamService createWorkstream, updateWorkstream, binary read guards, 
 
     const tWait = tasks.dispatchTask({ kind: 'content-ops', title: 'Interrupted approval task', project: created.slug, payload: {} }).task;
     assert.equal(JSON.parse(tWait.payloadJson).project, created.slug);
-    assert.deepEqual(store.workstreams.listTaskIds(created.slug), [tWait.id]);
+    assert.equal(store.workstreams.findSlugByTaskId(tWait.id), created.slug);
     store.tasks.updateStatus(tWait.id, 'waiting_approval');
     const rec = tasks.reconcileOnStartup();
     assert.equal(rec.needsCheckIds.includes(tWait.id), true);
@@ -196,5 +199,52 @@ test('WebChannel exposes workstreams CRUD, skill lookup, and binary artifact end
       await web.stop();
       store.close();
     }
+  });
+});
+
+test('A work bootstrap reads only its own state, one write updates one index row, global summaries stay in main', async t => {
+  await withTempWs(async ws => {
+    const { store, workstreams } = createHarness(ws);
+    try {
+      for (const slug of ['alpha', 'beta']) workstreams.createWorkstream({ slug, title: slug, goal: slug + '_GOAL' });
+      const upsert = t.mock.method(store.workstreams, 'upsert');
+      workstreams.updateWorkstream('beta', { waitFor: 'user', waitReason: 'BETA_ONLY' });
+      assert.equal(upsert.mock.callCount(), 1);
+      const scans = t.mock.method(store.artifacts, 'listScopedArtifacts');
+      const ctx = new ChatContextManager({ messageRepo: store.messages, maintenance: store.maintenance, workstreams });
+      const caps = buildDynamicCapabilities({
+        settings: { get: () => ({}) }, secrets: { get: () => null },
+        externalMcps: { listConfigs: () => [] }, skillLoader: { listSkills: () => [] },
+      });
+      const a = JSON.stringify([ctx.buildScopeBootstrapData('ws:alpha'), caps]);
+      assert.match(a, /alpha_GOAL/);
+      assert.doesNotMatch(a, /BETA_ONLY|beta_GOAL/);
+      assert.match(ctx.buildScopeBootstrapData('main').recentScopesIndex, /BETA_ONLY/);
+      assert.equal(scans.mock.callCount(), 0);
+    } finally { store.close(); }
+  });
+});
+
+test('An old active task remains counted and archived links never expand to a SQL parameter list', async () => {
+  await withTempWs(async ws => {
+    const { store, tasks, workstreams } = createHarness(ws);
+    const db = new DatabaseSync(path.join(ws, 'kith.db'));
+    try {
+      workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha' });
+      const enqueue = title => tasks.dispatchTask({ project: 'alpha', title, kind: 'research' }).task;
+      const seed = enqueue('pending');
+      for (let i = 0; i < 100; i++) {
+        const task = { ...seed, id: 'arch-' + i, idempotencyKey: 'k' + i, title: 'done ' + i };
+        store.tasks.create(task);
+        store.tasks.finish({ taskId: task.id, summary: task.title, status: 'done', finishedAt: new Date().toISOString() });
+      }
+      const one = workstreams.getWorkstream('alpha');
+      assert.deepEqual([one.totalRunCount, one.activeRunCount, one.recentRuns.length], [101, 1, 15]);
+      db.exec(`WITH RECURSIVE rows(x) AS (VALUES (1) UNION ALL SELECT x+1 FROM rows WHERE x < 33000)
+        INSERT INTO workstream_runs(workstream_slug,task_id,created_at) SELECT 'alpha','old-'||x,'2020-01-01' FROM rows`);
+      const ctx = new ChatContextManager({ messageRepo: store.messages, maintenance: store.maintenance, workstreams });
+      assert.match(ctx.buildScopeBootstrapData('main').recentScopesIndex, /Alpha/);
+      assert.equal(workstreams.listWorkstreams()[0].totalRunCount, 101);
+    } finally { db.close(); store.close(); }
   });
 });

@@ -1,9 +1,12 @@
+import type { KithEventMap } from '../contracts/events.js';
+import { DEFAULT_CHAT_SCOPE, parseWorkstreamScopeSlug } from '../contracts/context-types.js';
 import type { AgentSessionHandle } from '../contracts/ports.js';
 
 export interface WarmSessionEntry {
   scopeId: string;
   handle: AgentSessionHandle;
   seeded: boolean;
+  stale?: boolean;
   turnsInSession: number;
   charsInSession: number;
   lastCapSummaries: Map<string, string>;
@@ -62,9 +65,23 @@ export class ChatSessionPool {
     return latest;
   }
 
+  invalidateMemory(event: KithEventMap['memory.updated']): void {
+    for (const entry of this.entries.values()) {
+      const slug = parseWorkstreamScopeSlug(entry.scopeId);
+      if (event.target === 'inbox') continue;
+      if (event.target === 'project' && entry.scopeId !== DEFAULT_CHAT_SCOPE && slug !== event.slug) continue;
+      if (event.target === 'lesson' && !['general', entry.scopeId, slug].includes(event.scope)) continue;
+      entry.stale = true;
+    }
+  }
+
   async acquire(scopeId: string): Promise<{ entry: WarmSessionEntry; warmReused: boolean }> {
     if (this.disposed) throw new Error('Chat pool closed');
     const existing = this.entries.get(scopeId);
+    if (existing?.stale && !existing.busy) {
+      await this.resetScope(scopeId, 'memory changed');
+      return this.acquire(scopeId);
+    }
     if (existing) {
       this.entries.delete(scopeId);
       existing.lastUsedAt = Date.now();

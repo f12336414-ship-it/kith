@@ -434,7 +434,7 @@ test('Permission policy blocks title substring spoofing, sensitive reads, and en
     assert.equal(tasks.inspectTask(t.id).status, 'done');
 
     // Terminal state must not be overwritten by cancelTask
-    assert.equal(await manager.cancelTask(t.id), false);
+    assert.equal((await manager.cancelTask(t.id)).cancelled, false);
     assert.equal(tasks.inspectTask(t.id).status, 'done');
 
     await manager.dispose();
@@ -983,4 +983,63 @@ test('AcpToolCallTracker and normalizeAcpPermissionRequest unwrap call_mcp_tool 
   });
   assert.equal(isL0ChatPermissionAllowed(extReq, undefined, new Set(['browser-use'])), true);
   assert.equal(isL0ChatPermissionAllowed(extReq, undefined, new Set()), false);
+});
+
+test('Settings reject invalid sandbox candidates before persistence, including HTTP updates', async () => {
+  await withTempWs(async ws => {
+    const settings = new SettingsStore(ws);
+    const route = createAuthSettingsRoutes({ settings, updateSettings: async patch => settings.update(patch) });
+    const before = settings.get().sandbox;
+    for (const patch of [null, [], "invalid", { pidsLimit: 0 }, { cpus: '0' }, { memory: '0g' }, { image: '--bad' }, { defaultTimeoutMs: -1 }, { enabled: 'no' }]) {
+      await assert.rejects(route.handle({ method: 'PUT', url: new URL('http://localhost/api/settings'),
+        readJson: async () => ({ sandbox: patch }), sendJson: () => {} }), e => e.statusCode === 400);
+      assert.deepEqual(settings.get().sandbox, before);
+      assert.deepEqual(new SettingsStore(ws).get().sandbox, before);
+    }
+    const sandbox = new WslDockerSandbox(() => settings.get().sandbox);
+    settings.update({ sandbox: { enabled: false } });
+    await assert.rejects(sandbox.exec({ workDir: ws, command: 'true' }), /disabled/);
+  });
+});
+
+test('Runtime settings refresh only the affected services and keep unrelated chats alive', async () => {
+  const { updateRuntimeSettings } = await import('../dist/runtime/settings.js');
+  await withTempWs(async ws => {
+    const settings = new SettingsStore(ws);
+    const calls = [];
+    const apply = patch => updateRuntimeSettings(patch, {
+      settings, chatLane: { resetSession: async () => calls.push('chat') },
+      signalWatcher: { reload: () => calls.push('signals') },
+      qqBotChannel: { reload: async () => calls.push('qq') },
+      weixinChannel: { reload: async () => calls.push('wx') },
+    });
+    await apply({ sandbox: { pidsLimit: 144 } });
+    await apply({ taskEngine: 'model-provider' });
+    await apply({ modelProvider: { model: 'changed while chat uses ACP' } });
+    assert.deepEqual(calls, []);
+    await apply({ radar: { pollIntervalMs: 60000 } });
+    await apply({ chatEngine: 'model-provider' });
+    await apply({ chatEngine: 'model-provider' });
+    await apply({ im: { qqBot: { enabled: true } } });
+    assert.deepEqual(calls, ['signals', 'chat', 'qq']);
+    await assert.rejects(apply({ sandbox: { pidsLimit: -1 }, chatEngine: 'acp' }));
+    assert.equal(settings.get().chatEngine, 'model-provider');
+    assert.deepEqual(calls, ['signals', 'chat', 'qq']);
+  });
+});
+
+test('Invalid persisted sandbox settings disable execution without losing unrelated settings', async () => {
+  await withTempWs(async ws => {
+    const settings = new SettingsStore(ws);
+    const state = settings.update({ persona: { userName: 'Alex' } });
+    const file = path.join(ws, 'config', 'settings.json');
+    const broken = JSON.stringify({ ...state, sandbox: { ...state.sandbox, cpus: '0' } });
+    fs.writeFileSync(file, broken);
+    const restored = new SettingsStore(ws);
+    assert.equal(restored.get().sandbox.enabled, false);
+    assert.equal(restored.get().persona.userName, 'Alex');
+    assert.equal(fs.readFileSync(file, 'utf8'), broken);
+    restored.update({ sandbox: { enabled: true, cpus: '1.5' } });
+    assert.equal(new SettingsStore(ws).get().sandbox.cpus, '1.5');
+  });
 });

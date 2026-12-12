@@ -19,8 +19,8 @@ export class DirSignalSource implements SignalSource {
       for (const entry of fs.readdirSync(dirWatch.path, { withFileTypes: true })) {
         if (!entry.isFile()) continue;
         const full = path.join(dirWatch.path, entry.name);
-        if (this.seenFiles.has(full)) continue;
-        this.seenFiles.add(full);
+        const id = dirWatch.id + ':' + full;
+        if (this.seenFiles.has(id)) continue;
         const stat = fs.statSync(full);
         await emit({
           signalKey: `dir:${dirWatch.id}:${full}`,
@@ -32,6 +32,7 @@ export class DirSignalSource implements SignalSource {
           urgency: 'normal',
           salienceDelta: 40,
         });
+        this.seenFiles.add(id);
         emitted += 1;
       }
     }
@@ -49,12 +50,11 @@ export class FeedSignalSource implements SignalSource {
       if (!feed.enabled || !feed.url) continue;
       try {
         const headers: Record<string, string> = { 'User-Agent': 'Kith-Radar/1.0' };
-        const etag = this.etags.get(feed.url);
+        const etag = this.etags.get(feed.id);
         if (etag) headers['If-None-Match'] = etag;
         const res = await fetch(feed.url, { headers, signal: AbortSignal.timeout(8000) });
         if (res.status === 304 || !res.ok) continue;
         const nextEtag = res.headers.get('etag');
-        if (nextEtag) this.etags.set(feed.url, nextEtag);
         const text = await res.text();
         const title = extractFeedTitle(text) || feed.url;
         await emit({
@@ -67,6 +67,7 @@ export class FeedSignalSource implements SignalSource {
           urgency: 'normal',
           salienceDelta: 35,
         });
+        if (nextEtag) this.etags.set(feed.id, nextEtag);
         emitted += 1;
       } catch {
         // Network failures in background watchers must never crash runtime.

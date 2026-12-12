@@ -11,7 +11,8 @@ import {
   type ContextSearchInput,
 } from '../contracts/context-types.js';
 import type { MaintenancePort, MessageRepo } from '../contracts/ports.js';
-import type { WorkstreamRecord } from '../contracts/runtime-types.js';
+import type { WorkstreamService } from './workstream-service.js';
+import { formatWorkstreamHeader } from './workstream-context.js';
 import type { ChatMessage, ContextSlotConfig, TaskReceipt } from '../contracts/types.js';
 import {
   DEFAULT_CONTEXT_SLOTS,
@@ -28,30 +29,13 @@ export interface ChatContextManagerDeps {
   messageRepo: MessageRepo;
   maintenance: MaintenancePort;
   slots?: ContextSlotConfig;
-  listWorkstreams?: () => WorkstreamRecord[];
+  workstreams?: Pick<WorkstreamService, 'getWorkContext' | 'formatActiveSummary' | 'listScopeHeaders'>;
   findWorkstreamByTaskId?: (taskId: string) => string | null;
 }
 
 function isShortContinuationCue(text: string): boolean {
   const trimmed = text.trim();
   return trimmed.length > 0 && trimmed.length <= 48 && SHORT_CONTINUATION_RE.test(trimmed);
-}
-
-function formatWorkstreamHeader(ws: WorkstreamRecord): string {
-  const parts = [
-    `## Active Workstream Scope: ${ws.title} (project: ${ws.slug})`,
-    `- 状态: ${ws.status} | 自主模式: ${ws.autonomy}${ws.platforms.length ? ` | 平台: ${ws.platforms.join(', ')}` : ''}${ws.cadence ? ` | 节奏: ${ws.cadence}` : ''}`,
-    ws.waitFor ? `- 当前等待: ${ws.waitFor}${ws.waitReason ? ` (${ws.waitReason})` : ''}` : null,
-    ws.focus ? `- 当前重点: ${ws.focus}` : null,
-    ws.nextStep ? `- 下一步: ${ws.nextStep}` : null,
-    ws.artifactDir ? `- 产出目录: workspace/artifacts/${ws.artifactDir}/` : null,
-  ].filter(Boolean);
-  for (const r of ws.recentRuns.slice(0, 3)) {
-    const sum = r.receipt?.summary;
-    parts.push(`- 关联任务 [${r.id} | ${r.status}] ${r.title}${sum ? ` -> ${sum.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`);
-  }
-  parts.push(`- 说明: 在此工作会话内发起 \`kith_dispatch_task\` 时请关联 project="${ws.slug}"。`);
-  return parts.join('\n');
 }
 
 export class ChatContextManager implements ContextLookupPort {
@@ -120,25 +104,19 @@ export class ChatContextManager implements ContextLookupPort {
     const { selected } = selectRecentTailByBudget(rawHistory, this.slots.recentTailChars ?? 6000, 4, this.slots.singleMsgFoldChars ?? 1400);
 
     const slug = parseWorkstreamScopeSlug(cleanScope);
-    const workstreams = this.deps.listWorkstreams?.() ?? [];
-    const targetWs = slug ? workstreams.find((w) => w.slug.toLowerCase() === slug) : undefined;
+    const targetWs = slug ? this.deps.workstreams?.getWorkContext(slug) : undefined;
     const scopeHeader = targetWs
-      ? formatWorkstreamHeader(targetWs)
+      ? `${formatWorkstreamHeader(targetWs)}\n- 在此工作会话中派发任务时关联 project="${targetWs.slug}"。`
       : slug
         ? `## Active Workstream Scope: ${slug}\n- 说明: 工作文档尚未创建或已归档，请围绕 ${slug} 推进。`
         : '## Active Scope: 总对话 (main)\n- 说明: 处理日常对话、一次性提问与全局调度。需要跨工作查旧对话请先指定目标工作。';
 
-    const otherScopes = workstreams
-      .filter((w) => w.status === 'active' && workstreamScopeId(w.slug) !== cleanScope)
-      .slice(0, 6)
-      .map((w) => `${w.slug} (${w.title})`)
-      .join(', ');
-
+    const overview = slug ? '' : this.deps.workstreams?.formatActiveSummary();
     return {
       scopeHeader,
       scopeSummary: ctxState?.summaryText || undefined,
       recentConversation: selected,
-      recentScopesIndex: !slug && otherScopes ? `活跃长期工作: ${otherScopes}` : '',
+      recentScopesIndex: overview && overview !== 'none' ? `活跃长期工作: ${overview}` : '',
     };
   }
 
@@ -193,7 +171,7 @@ export class ChatContextManager implements ContextLookupPort {
       hasSummary: Boolean(mainCtx?.summaryText), summaryUpdatedAt: mainCtx?.updatedAt, active: this.activeScopeId === DEFAULT_CHAT_SCOPE,
     }];
 
-    for (const ws of this.deps.listWorkstreams?.() ?? []) {
+    for (const ws of this.deps.workstreams?.listScopeHeaders() ?? []) {
       if (ws.status === 'archived') continue;
       const scopeId = workstreamScopeId(ws.slug);
       const st = statMap.get(scopeId);

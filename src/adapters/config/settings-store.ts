@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { CLI_PROVIDERS } from '../../contracts/cli-providers.js';
 import type { SettingsPort } from '../../contracts/ports.js';
 import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset, QqBotConfig, SiteBinding, WeixinConfig } from '../../contracts/settings-types.js';
+import { SandboxConfigError, sandboxSettings } from '../../contracts/sandbox-settings.js';
 import { sanitizeEmails } from './email-settings.js';
 
 export const DEFAULT_WEIXIN_CONFIG: WeixinConfig = {
@@ -143,12 +145,7 @@ function createDefaultSettings(): KithSettings {
       apiKeySecretName: 'GEMINI_API_KEY',
       temperature: 0.4,
     },
-    sandbox: {
-      enabled: true,
-      distro: process.env.KITH_WSL_DISTRO || 'Ubuntu',
-      image: process.env.KITH_SANDBOX_IMAGE || 'local/debian:13',
-      defaultTimeoutMs: 30_000,
-    },
+    sandbox: sandboxSettings({}, process.env),
     network: {
       proxyUrl: process.env.KITH_PROXY_URL || '',
     },
@@ -179,12 +176,15 @@ function createDefaultSettings(): KithSettings {
 }
 
 function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSettings {
+  if (patch.sandbox !== undefined && (!patch.sandbox || typeof patch.sandbox !== 'object' || Array.isArray(patch.sandbox))) {
+    throw new SandboxConfigError('Invalid sandbox settings');
+  }
   return {
     chatEngine: patch.chatEngine ?? base.chatEngine,
     taskEngine: patch.taskEngine ?? base.taskEngine,
     acp: { ...base.acp, ...(patch.acp ?? {}) },
     modelProvider: { ...base.modelProvider, ...(patch.modelProvider ?? {}) },
-    sandbox: { ...base.sandbox, ...(patch.sandbox ?? {}) },
+    sandbox: sandboxSettings({ ...base.sandbox, ...patch.sandbox }),
     network: { ...base.network, ...(patch.network ?? {}) },
     radar: { ...base.radar, ...(patch.radar ?? {}) },
     im: {
@@ -244,17 +244,23 @@ export class SettingsStore implements SettingsPort {
       this.persist(defaults);
       return defaults;
     }
+    const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) as Partial<KithSettings>;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) as Partial<KithSettings>;
       return mergeSettings(defaults, parsed);
-    } catch {
-      return defaults;
+    } catch (error) {
+      if (!(error instanceof SandboxConfigError)) throw error;
+      console.warn('[kith] Sandbox disabled pending correction:', error.message);
+      return mergeSettings(defaults, { ...parsed, sandbox: { ...defaults.sandbox, enabled: false } });
     }
   }
 
   private persist(settings: KithSettings): void {
-    const tmp = `${this.settingsPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(settings, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, this.settingsPath);
+    const tmp = `${this.settingsPath}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(settings, null, 2) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+      fs.renameSync(tmp, this.settingsPath);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
   }
 }

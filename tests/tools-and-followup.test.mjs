@@ -148,7 +148,9 @@ test('TaskCompletionCoordinator triggers system ChatLane followup for ad-hoc tas
 
     const coordinator = new TaskCompletionCoordinator({
       eventBus: bus,
-      shouldAutoFollowup: (id) => tasks.inspectTask(id)?.kind !== 'workstream-step',
+      outbox: storage.tasks,
+      deliverWorkerReceipt: task => assert.equal(task.kind, 'workstream-step'),
+      deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus: bus }, receipt, raw),
       onTaskFinished: () => { invalidated += 1; },
       sendSystemFollowup: (prompt, historyContent) => chat.sendMessage(prompt, { systemTrigger: true, historyContent }),
       maxConsecutiveAutoTurns: 2,
@@ -190,6 +192,7 @@ test('TaskCompletionCoordinator triggers system ChatLane followup for ad-hoc tas
     bus.emit('task.completed', { receipt: makeReceipt('task_adhoc_3', 'done'), rawOutput: 'r3' });
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(seenPrompts.length, 2, 'Third consecutive auto turn must be capped');
+    assert.ok(storage.messages.getById('task-result-task_adhoc_3'));
 
     await chat.sendMessage('谢谢，换个问题');
     bus.emit('task.completed', { receipt: makeReceipt('task_adhoc_4', 'done'), rawOutput: 'r4' });
@@ -344,7 +347,7 @@ test('TaskCompletionCoordinator delivers guaranteed fallback assistant message o
 
     const coord = new TaskCompletionCoordinator({
       eventBus: bus,
-      shouldAutoFollowup: () => true,
+      outbox: storage.tasks,
       sendSystemFollowup: async () => { throw new Error('ACP offline'); },
       deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus: bus }, receipt, raw),
       maxConsecutiveAutoTurns: 1,

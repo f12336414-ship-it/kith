@@ -4,7 +4,7 @@ import type { EventBusPort } from '../../contracts/events.js';
 import type { MemoryIndexRepo, ProjectMemoryEntry, ProjectMemoryPort } from '../../contracts/ports.js';
 import type { MemoryHistoryEntry } from '../../contracts/settings-types.js';
 import type { LessonRecord, LessonUpsertInput, MemorySearchHit } from '../../contracts/types.js';
-import { projectSlug } from '../../kernel/project-slug.js';
+import { projectSlug, storageName } from '../../kernel/project-slug.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 import { MemoryGit, atomicWriteFile } from './memory-git.js';
 
@@ -119,7 +119,7 @@ export class MemoryService implements ProjectMemoryPort {
     atomicWriteFile(path.join(this.projectsDir, safe), clean);
     this.indexRepo.upsertDocument(`memory/projects/${safe}`, safe, clean);
     this.git.commit(`memory(project): update ${safe}`);
-    this.eventBus.emit('memory.updated', { target: 'core', detail: `project:${safe}` });
+    this.eventBus.emit('memory.updated', { target: 'project', slug: safe.slice(0, -3), detail: `project:${safe}` });
   }
 
   upsertLesson(input: LessonUpsertInput): LessonRecord {
@@ -132,7 +132,7 @@ export class MemoryService implements ProjectMemoryPort {
     const record = this.indexRepo.upsertLesson(cleanInput);
     this.syncScopeLessonsMarkdown(record.scope);
     this.git.commit(`lesson(${record.scope}): ${record.summary.slice(0, 60)}`);
-    this.eventBus.emit('memory.updated', { target: 'lesson', detail: record.summary });
+    this.eventBus.emit('memory.updated', { target: 'lesson', scope: record.scope, detail: record.summary });
     return record;
   }
 
@@ -203,20 +203,21 @@ export class MemoryService implements ProjectMemoryPort {
     const ok = this.git.revertCommit(hash);
     if (ok) {
       this.reindexAll();
-      this.eventBus.emit('memory.updated', { target: 'core', detail: `reverted ${hash.slice(0, 8)}` });
+      this.eventBus.emit('memory.updated', { target: 'restore', detail: `reverted ${hash.slice(0, 8)}` });
     }
     return ok;
   }
 
   private syncScopeLessonsMarkdown(scope: string): void {
     const items = this.indexRepo.listLessons(scope).filter((l) => !l.supersededBy);
-    const filePath = path.join(this.lessonsDir, `${projectSlug(scope.replace(/[\\/]/g, ':'))}.md`);
+    const filename = `${storageName(scope)}.md`;
+    const filePath = path.join(this.lessonsDir, filename);
     const body = items.length
       ? items.map((l) => `- **${l.summary}** (hits=${l.hitCount}, src=${l.sourceTaskId ?? 'manual'})\n  ${l.detail.replace(/\r?\n/g, '\n  ')}`).join('\n')
       : '_No active lessons._';
     const content = `# Lessons: ${scope}\n\n${body}\n`;
     atomicWriteFile(filePath, content);
-    this.indexRepo.upsertDocument(`lessons/${projectSlug(scope.replace(/[\\/]/g, ':'))}.md`, `Lessons: ${scope}`, content);
+    this.indexRepo.upsertDocument(`lessons/${filename}`, `Lessons: ${scope}`, content);
   }
 
   private reindexAll(): void {

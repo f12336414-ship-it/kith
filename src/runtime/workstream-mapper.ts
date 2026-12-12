@@ -7,11 +7,9 @@ import type {
   WorkstreamRecord,
   WorkstreamStatus,
 } from '../contracts/runtime-types.js';
-import type { TaskRecord } from '../contracts/types.js';
-import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry, WorkstreamMetaRow } from '../contracts/ports.js';
+import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry, WorkstreamMetaRow, WorkstreamRuns } from '../contracts/ports.js';
 import { extractProjectSections, parseFrontmatter, serializeFrontmatter } from '../domain/memory/frontmatter.js';
 
-const ACTIVE_TASK_STATUSES = new Set(['queued', 'running', 'waiting_approval', 'needs_human_check']);
 const VALID_STATUSES = new Set<WorkstreamStatus>(['active', 'paused', 'done', 'archived']);
 export const VALID_AUTONOMY = new Set<WorkstreamAutonomy>(['full', 'draft', 'manual']);
 export const STATUS_ORDER: Record<WorkstreamStatus, number> = { active: 0, paused: 1, done: 2, archived: 3 };
@@ -102,7 +100,7 @@ export function applyWorkstreamPatchMarkdown(rawContent: string, patch: UpdateWo
   return `${serializeFrontmatter(meta, parsed.order)}${body}`;
 }
 
-export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry): WorkstreamMetaRow {
+export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry) {
   const { meta, body } = parseFrontmatter(entry.content);
   const rawStatus = (meta.status ?? 'active').toLowerCase() as WorkstreamStatus;
   const status: WorkstreamStatus = VALID_STATUSES.has(rawStatus) ? rawStatus : 'active';
@@ -114,11 +112,10 @@ export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry): WorkstreamM
   const skillIds = splitCsv(meta.skillIds);
   const artifactDir = meta.artifactDir?.trim() || undefined;
   const keywords = extractKeywords(entry.slug, platforms, artifactDir, splitCsv(meta.keywords));
-  const { title } = extractProjectSections(body, entry.slug);
 
   return {
     slug: entry.slug,
-    title,
+    ...extractProjectSections(body, entry.slug),
     status,
     autonomy,
     waitFor: meta.waitFor?.trim() || undefined,
@@ -133,28 +130,24 @@ export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry): WorkstreamM
     skillIds,
     keywords,
     updatedAt: entry.updatedAt,
-  };
+  } satisfies WorkstreamMetaRow & ReturnType<typeof extractProjectSections>;
 }
 
 export function buildWorkstreamRecord(
   entry: ProjectMemoryEntry,
-  linkedTasks: TaskRecord[],
+  runs: WorkstreamRuns,
   allSkills: SkillSummary[],
   topics: ProactiveStateRecord[],
   artifacts: ArtifactPort
 ): WorkstreamRecord {
   const row = extractWorkstreamMetaRow(entry);
-  const { body } = parseFrontmatter(entry.content);
-  const { title, focus, progress, nextStep } = extractProjectSections(body, entry.slug);
-  const status = row.status as WorkstreamStatus;
-  const autonomy = row.autonomy as WorkstreamAutonomy;
-  const matchedTasks = [...linkedTasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const { title, focus, progress, nextStep, status, autonomy } = row;
 
   const nextWakeup = resolveWakeupForWorkstream(row.slug, row.keywords, topics);
   const phase: WorkstreamPhase =
     status === 'done' || status === 'archived'
       ? 'done'
-      : matchedTasks.some((t) => t.status === 'queued' || t.status === 'running')
+      : runs.running
         ? 'running'
         : row.waitFor === 'user'
           ? 'waiting_user'
@@ -163,7 +156,7 @@ export function buildWorkstreamRecord(
             : row.waitFor || nextWakeup
               ? 'waiting_event'
               : 'ready';
-  const latestRunAt = matchedTasks[0]?.updatedAt ?? '';
+  const latestRunAt = runs.recent[0]?.updatedAt ?? '';
 
   return {
     slug: row.slug,
@@ -187,14 +180,14 @@ export function buildWorkstreamRecord(
     keywords: row.keywords,
     rawContent: entry.content,
     updatedAt: latestRunAt > entry.updatedAt ? latestRunAt : entry.updatedAt,
-    activeRunCount: matchedTasks.filter((t) => ACTIVE_TASK_STATUSES.has(t.status)).length,
-    failedRunCount: matchedTasks.filter((t) => t.status === 'failed').length,
-    totalRunCount: matchedTasks.length,
-    recentRuns: matchedTasks.slice(0, 15),
+    activeRunCount: runs.active,
+    failedRunCount: runs.failed,
+    totalRunCount: runs.total,
+    recentRuns: runs.recent,
     artifacts: artifacts.listScopedArtifacts({
       explicitDir: row.artifactDir,
       matchTokens: [row.slug, ...row.keywords.filter((k) => k.length >= 3)],
-      extraRelPaths: matchedTasks.map((t) => t.receipt?.artifactPath).filter((p): p is string => Boolean(p)),
+      extraRelPaths: runs.artifactPaths,
       limit: 30,
     }),
     skills: allSkills.filter(

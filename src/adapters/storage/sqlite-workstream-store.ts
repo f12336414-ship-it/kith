@@ -1,3 +1,6 @@
+import { SELECT_TASKS } from './sqlite-task-store.js';
+import { mapTaskRow } from './sqlite-schema.js';
+import { workstreamScopeId } from '../../contracts/context-types.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { WorkstreamMetaRow, WorkstreamRepo } from '../../contracts/ports.js';
 
@@ -98,25 +101,23 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
     return typeof row?.workstream_slug === 'string' ? row.workstream_slug : null;
   }
 
-  listTaskIds(slug: string, limit = 100): string[] {
-    const rows = this.db
-      .prepare('SELECT task_id FROM workstream_runs WHERE workstream_slug = ? ORDER BY created_at DESC LIMIT ?')
-      .all(slug.trim().toLowerCase(), limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => String(r.task_id));
+  recentRuns(slug: string, limit: number) {
+    return this.db.prepare(SELECT_TASKS + ' WHERE scope_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?')
+      .all(workstreamScopeId(slug), limit).map(mapTaskRow);
   }
 
-  listTaskIdsBySlug(): Map<string, string[]> {
-    const rows = this.db
-      .prepare('SELECT workstream_slug, task_id FROM workstream_runs ORDER BY created_at DESC')
-      .all() as Array<Record<string, unknown>>;
-    const map = new Map<string, string[]>();
-    for (const r of rows) {
-      const slug = String(r.workstream_slug).toLowerCase();
-      const list = map.get(slug) ?? [];
-      list.push(String(r.task_id));
-      map.set(slug, list);
-    }
-    return map;
+  runSummary(slug: string) {
+    const scope = workstreamScopeId(slug);
+    const counts = this.db.prepare(`SELECT count(*) AS total,
+      count(*) FILTER (WHERE status IN ('queued','running','waiting_approval','needs_human_check')) AS active,
+      count(*) FILTER (WHERE status IN ('queued','running')) AS running,
+      count(*) FILTER (WHERE status = 'failed') AS failed FROM tasks WHERE scope_id = ?`).get(scope)!;
+    const paths = this.db.prepare(`SELECT json_extract(receipt_json, '$.artifactPath') AS path FROM tasks
+      WHERE scope_id = ? AND path IS NOT NULL ORDER BY updated_at DESC, rowid DESC LIMIT 30`).all(scope);
+    return {
+      total: Number(counts.total), failed: Number(counts.failed), active: Number(counts.active), running: Boolean(counts.running),
+      recent: this.recentRuns(slug, 15), artifactPaths: paths.map(row => String(row.path)),
+    };
   }
 
   delete(slug: string): boolean {

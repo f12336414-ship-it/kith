@@ -27,6 +27,9 @@ export interface SandboxSettings {
   distro: string;
   image: string;
   defaultTimeoutMs: number;
+  cpus: string;
+  memory: string;
+  pidsLimit: number;
 }
 
 export interface NetworkSettings {

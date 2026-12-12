@@ -98,10 +98,10 @@ export interface KithEventMap {
   'task.cancelled': {
     taskId: string;
   };
-  'memory.updated': {
-    target: 'core' | 'inbox' | 'lesson' | 'forget';
-    detail: string;
-  };
+  'memory.updated':
+    | { target: 'core' | 'inbox' | 'forget' | 'restore'; detail: string }
+    | { target: 'project'; slug: string; detail: string }
+    | { target: 'lesson'; scope: string; detail: string };
   'proactive.notify': {
     id: string;
     topicKey: string;

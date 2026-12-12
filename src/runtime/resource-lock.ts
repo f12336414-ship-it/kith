@@ -41,6 +41,15 @@ export class ResourceLockManager {
     return this.repo.releaseTaskLocks(taskId);
   }
 
+  retryDelayMs(blockedKeys: ReadonlySet<string>): number {
+    if (!blockedKeys.size) return Infinity;
+    const expirations = this.listActive()
+      .filter(lock => blockedKeys.has(lock.resourceKey))
+      .map(lock => Date.parse(lock.leaseExpiresAt))
+      .filter(Number.isFinite);
+    return expirations.length ? Math.max(40, Math.min(...expirations) - Date.now()) : 40;
+  }
+
   listActive(): ResourceLockRecord[] {
     return this.repo.listActive();
   }

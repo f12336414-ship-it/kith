@@ -128,29 +128,12 @@ export class TaskStoreService {
     return this.taskRepo.getById(taskId);
   }
 
-  listTasksByIds(ids: string[]): TaskRecord[] {
-    return this.taskRepo.listByIds(ids);
-  }
-
   listTasks(limit = 50): TaskRecord[] {
     return this.taskRepo.list(limit);
   }
 
   listActiveTasks(): TaskRecord[] {
     return this.taskRepo.listActive();
-  }
-
-  cancelTask(taskId: string): { cancelled: boolean; task: TaskRecord | null } {
-    const existing = this.taskRepo.getById(taskId);
-    if (!existing) return { cancelled: false, task: null };
-    if (['done', 'failed', 'cancelled'].includes(existing.status)) {
-      return { cancelled: false, task: existing };
-    }
-    this.taskRepo.updateStatus(taskId, 'cancelled');
-    const updated = this.taskRepo.getById(taskId);
-    this.eventBus.emit('task.cancelled', { taskId });
-    this.eventBus.emit('task.updated', { taskId, scopeId: existing.scopeId, status: 'cancelled', summary: 'Cancelled by user/partner.' });
-    return { cancelled: true, task: updated };
   }
 
   private computeIdempotencyKey(input: DispatchTaskInput): string {

@@ -5,7 +5,6 @@ import { formatBoundSitesSummary } from './login-prompt-manager.js';
 export interface CapabilityCatalogDeps {
   externalMcps: ExternalMcpPort;
   skillLoader: SkillLoaderPort;
-  formatWorkstreamsSummary: () => string;
   settings: SettingsPort;
   secrets: SecretsPort;
   localTools?: Pick<LocalToolsPort, 'formatSummary'>;
@@ -40,7 +39,6 @@ export function buildDynamicCapabilities(deps: CapabilityCatalogDeps): Capabilit
   return [
     { id: 'external_mcp_status', lane: 'task', summary: `外部 MCP: ${mcpDesc}` },
     { id: 'loaded_skills', lane: 'task', summary: `Skills: ${skills}` },
-    { id: 'active_workstreams', lane: 'task', summary: `长期工作: ${deps.formatWorkstreamsSummary()}` },
     { id: 'bound_sites', lane: 'task', summary: `已配置站点: ${sitesSummary}` },
     { id: 'bound_emails', lane: 'chat', summary: `已绑定邮箱: ${emailsSummary}` },
     ...(deps.localTools

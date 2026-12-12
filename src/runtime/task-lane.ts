@@ -1,39 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import type { EventBusPort } from '../contracts/events.js';
-import type {
-  AgentEnginePort, ApprovalRepo, BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
-  NotifierPort, ObservabilityPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, SkillLoaderPort, TaskRepo,
-} from '../contracts/ports.js';
+import type { ApprovalRepo, NotifierPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, TaskRepo, TaskCancellation } from '../contracts/ports.js';
 import type { ApprovalRecord } from '../contracts/runtime-types.js';
 import type { TaskQueueProfile, TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import { ResourceLockManager } from './resource-lock.js';
 import { TaskApprovalGate, type ActiveTaskContext } from './task-approval-gate.js';
-import { executeSandboxTask, executeWorkerTask, type TaskExecutionHooks, type TaskOutcome } from './task-executors.js';
-export type { TaskExecutionHooks };
-export interface TaskLaneDeps {
-  workspaceDir: string;
+import { executeSandboxTask, executeWorkerTask, type WorkerServices, type TaskOutcome } from './task-executors.js';
+import { prepareTask } from './workstream-context.js';
+
+interface TaskLaneDeps extends WorkerServices {
   taskRepo: TaskRepo;
   approvalRepo: ApprovalRepo;
   locks: ResourceLockManager;
-  engine: AgentEnginePort;
   sandbox: SandboxPort;
-  capabilityServer: CapabilityServerPort;
-  externalMcps: ExternalMcpPort;
-  skills: SkillLoaderPort;
-  memory: ProjectMemoryPort;
-  billing: BillingRecorderPort;
-  maintenance: MaintenancePort;
+  memory: Pick<ProjectMemoryPort, 'listLessons' | 'upsertLesson' | 'readCore'>;
   notifier: NotifierPort;
-  eventBus: EventBusPort;
-  observability?: ObservabilityPort;
   approvalGate?: TaskApprovalGate;
-  taskToolNames?: string[];
-  extraAllowedCwdRoots?: string[];
-  canonicalizePath?: (target: string) => string;
-  getLocalToolsSummary?: () => string;
-  hooks?: TaskExecutionHooks;
 }
+
 interface RunningTask extends ActiveTaskContext {
   controller: AbortController;
   completion?: Promise<void>;
@@ -56,7 +40,7 @@ export class TaskLaneManager {
   private readonly gate: TaskApprovalGate;
   private readonly unsubs: Array<() => void>;
   private readonly heartbeat: NodeJS.Timeout;
-  private lockRetry?: NodeJS.Timeout;
+  private queueRetry?: NodeJS.Timeout;
   private pauseCount = 0;
   private kicking = false;
   private disposed = false;
@@ -67,6 +51,9 @@ export class TaskLaneManager {
     this.gate.bindActiveTaskLookup((taskId) => this.running.get(taskId));
     this.unsubs = [
       deps.eventBus.on('task.created', (ev) => { if (!ev.deduplicated) this.kick(); }),
+      deps.eventBus.on('memory.updated', ev => {
+        if (ev.target === 'project' || ev.target === 'restore') queueMicrotask(this.resumeQueue);
+      }),
       deps.eventBus.on('task.cancelled', ({ taskId }) => this.stopAttempt(taskId, 'Task cancelled')),
     ];
     this.heartbeat = setInterval(() => {
@@ -85,16 +72,30 @@ export class TaskLaneManager {
   kick(): void {
     if (this.kicking || this.disposed || this.pauseCount) return;
     this.kicking = true;
-    clearTimeout(this.lockRetry);
-    this.lockRetry = undefined;
+    clearTimeout(this.queueRetry);
+    this.queueRetry = undefined;
     const blockedKeys = new Set<string>();
+    let retryMs = Infinity;
     try {
       const queued = this.deps.taskRepo.listActive().filter((t) => t.status === 'queued').reverse();
       const counts: Record<TaskQueueProfile, number> = { fast: 0, workspace: 0, heavy: 0 };
       for (const { task } of this.running.values()) counts[task.queueProfile] += 1;
-      for (const task of queued) {
+      for (const queuedTask of queued) {
         if (this.pauseCount || this.disposed) break;
-        if (this.running.has(task.id) || counts[task.queueProfile] >= PROFILE_LIMITS[task.queueProfile]) continue;
+        if (this.running.has(queuedTask.id) || counts[queuedTask.queueProfile] >= PROFILE_LIMITS[queuedTask.queueProfile]) continue;
+        let task;
+        try {
+          task = prepareTask(queuedTask, this.deps);
+        } catch (err) {
+          console.warn('[kith] Task context unavailable:', queuedTask.id, errorMessage(err));
+          retryMs = 15_000;
+          continue;
+        }
+        if (task === 'defer') continue;
+        if (task === 'cancel') {
+          void this.cancelTask(queuedTask.id);
+          continue;
+        }
         const keys = task.resourceKeys?.length ? task.resourceKeys : task.queueProfile === 'heavy' ? ['gpu:default'] : [];
         const locked = this.deps.locks.acquire(task.id, keys);
         if (!locked.acquired) {
@@ -102,7 +103,10 @@ export class TaskLaneManager {
           continue;
         }
         try {
-          this.deps.taskRepo.updateStatus(task.id, 'running');
+          if (!this.deps.taskRepo.claim(task)) {
+            this.deps.locks.releaseAll(task.id);
+            continue;
+          }
         } catch (err) {
           this.deps.locks.releaseAll(task.id);
           throw err;
@@ -122,7 +126,8 @@ export class TaskLaneManager {
         });
         this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'running', summary: 'Started worker execution.' });
       }
-      if (blockedKeys.size) this.scheduleLockRetry(blockedKeys);
+      const wait = Math.min(retryMs, this.deps.locks.retryDelayMs(blockedKeys));
+      if (Number.isFinite(wait)) this.queueRetry = setTimeout(this.resumeQueue, wait).unref();
     } finally {
       this.kicking = false;
     }
@@ -156,27 +161,31 @@ export class TaskLaneManager {
     return this.gate.resolve(approvalId, decision, reason);
   }
 
-  async cancelTask(taskId: string): Promise<boolean> {
+  async cancelTask(taskId: string, caller?: string): Promise<TaskCancellation> {
     const task = this.deps.taskRepo.getById(taskId);
-    if (!task || TERMINAL_STATUSES.has(task.status)) return false;
     const attempt = this.running.get(taskId);
+    const self = Boolean(attempt && caller === taskId);
+    if (!task || TERMINAL_STATUSES.has(task.status)) {
+      if (!self) await attempt?.completion;
+      return { cancelled: false, task, cleanupPending: self };
+    }
     this.deps.taskRepo.updateStatus(taskId, 'cancelled');
     this.deps.eventBus.emit('task.cancelled', { taskId });
     this.deps.eventBus.emit('task.updated', { taskId, scopeId: task.scopeId, status: 'cancelled', summary: 'Cancelled.' });
-    await attempt?.completion;
+    if (!self) await attempt?.completion;
     this.kick();
-    return true;
+    return { cancelled: true, task: this.deps.taskRepo.getById(taskId), cleanupPending: self };
   }
 
   async emergencyStopAll(): Promise<number> {
     this.pauseCount += 1;
-    clearTimeout(this.lockRetry);
-    this.lockRetry = undefined;
+    clearTimeout(this.queueRetry);
+    this.queueRetry = undefined;
     try {
       this.deps.eventBus.emit('system.emergency_stop', { reason: 'User stopped all tasks.' });
       const ids = new Set([...this.running.keys(), ...this.deps.taskRepo.listActive().filter((t) => t.status !== 'needs_human_check').map((task) => task.id)]);
       const results = await Promise.allSettled([...ids].map((id) => this.cancelTask(id)));
-      return results.filter((r) => r.status === 'fulfilled' && r.value).length;
+      return results.filter((r) => r.status === 'fulfilled' && r.value.cancelled).length;
     } finally {
       this.pauseCount -= 1;
       this.kick();
@@ -186,7 +195,7 @@ export class TaskLaneManager {
   async dispose(): Promise<void> {
     this.disposed = true;
     clearInterval(this.heartbeat);
-    clearTimeout(this.lockRetry);
+    clearTimeout(this.queueRetry);
     for (const unsub of this.unsubs) unsub();
     for (const taskId of new Set([...this.running.keys(), ...this.systemRuns.keys()])) this.stopAttempt(taskId, 'Service stopping');
     this.gate.dispose();
@@ -209,20 +218,13 @@ export class TaskLaneManager {
     this.systemRuns.get(taskId)?.reject(new Error(reason));
   }
 
-  private scheduleLockRetry(blockedKeys: Set<string>): void {
-    const expirations = this.deps.locks.listActive()
-      .filter((lock) => blockedKeys.has(lock.resourceKey))
-      .map((lock) => Date.parse(lock.leaseExpiresAt))
-      .filter(Number.isFinite);
-    const wait = expirations.length ? Math.max(40, Math.min(...expirations) - Date.now()) : 40;
-    this.lockRetry = setTimeout(() => {
-      try {
-        this.kick();
-      } catch (err) {
-        console.error('[kith] Could not resume task queue:', errorMessage(err));
-      }
-    }, wait).unref();
-  }
+  private readonly resumeQueue = (): void => {
+    try {
+      this.kick();
+    } catch (err) {
+      console.error('[kith] Could not resume task queue:', errorMessage(err));
+    }
+  };
 
   private async runTask(attempt: RunningTask): Promise<void> {
     const { task, traceEvents } = attempt;

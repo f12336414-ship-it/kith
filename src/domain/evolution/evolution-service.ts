@@ -7,9 +7,7 @@ import type { EventBusPort } from '../../contracts/events.js';
 import type { EvolutionRepo, SandboxPort } from '../../contracts/ports.js';
 import type { EvolutionRunRecord } from '../../contracts/runtime-types.js';
 
-function safeSlug(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'skill';
-}
+import { storageName } from '../../kernel/project-slug.js';
 
 export class EvolutionService {
   constructor(
@@ -25,14 +23,18 @@ export class EvolutionService {
   }
 
   applyL1Skill(name: string, description: string, scope: string, content: string): EvolutionRunRecord {
-    const slug = safeSlug(name);
-    const skillDir = path.join(this.workspaceDir, 'skills', slug);
+    const slug = storageName(name.trim());
+    const root = path.join(this.workspaceDir, 'skills');
+    fs.mkdirSync(root, { recursive: true });
+    if (fs.lstatSync(root).isSymbolicLink()) throw new Error('Unsafe skill directory');
+    const skillDir = path.join(root, slug);
     fs.mkdirSync(skillDir, { recursive: true });
+    if (fs.lstatSync(skillDir).isSymbolicLink()) throw new Error('Unsafe skill destination');
     const target = path.join(skillDir, 'SKILL.md');
     const body = content.startsWith('---')
       ? content
       : `---\nname: ${name}\ndescription: ${description}\nscope: ${scope}\n---\n\n${content}`;
-    const tmp = `${target}.${process.pid}.tmp`;
+    const tmp = `${target}.${randomUUID()}.tmp`;
     fs.writeFileSync(tmp, body, 'utf8');
     fs.renameSync(tmp, target);
 
@@ -58,7 +60,7 @@ export class EvolutionService {
     testCommand: string,
     signal?: AbortSignal
   ): Promise<EvolutionRunRecord> {
-    const slug = safeSlug(toolName);
+    const slug = storageName(toolName.trim());
     const filename = path.basename(scriptFilename);
     if (!/^[\w-][\w.-]*$/.test(filename)) throw new Error('Invalid tool filename');
     const tools = path.join(this.workspaceDir, 'tools');

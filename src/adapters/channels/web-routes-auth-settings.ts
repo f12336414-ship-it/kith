@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { ExternalMcpPort, LocalToolsPort, SettingsPort } from '../../contracts/ports.js';
 import type { ExternalMcpConfig } from '../../contracts/runtime-types.js';
 import type {
@@ -11,6 +12,7 @@ import type {
   MaskedSecretInfo,
   OAuthSessionInfo,
 } from '../../contracts/settings-types.js';
+import { SandboxConfigError } from '../../contracts/sandbox-settings.js';
 import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface AuthRouteService {
@@ -73,9 +75,17 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         return true;
       }
       if (method === 'PUT' && p === '/api/settings') {
-        const body = await readJson();
+        const { emails, ...body } = await readJson();
+        if (emails !== undefined && !isDeepStrictEqual(emails, deps.settings.get().emails ?? [])) {
+          throw new HttpError(400, '请通过邮箱管理接口变更账号。');
+        }
         validateAcpPatch(body.acp);
-        sendJson(200, { settings: await deps.updateSettings(body as Partial<KithSettings>) });
+        try {
+          sendJson(200, { settings: await deps.updateSettings(body as Partial<KithSettings>) });
+        } catch (error) {
+          if (error instanceof SandboxConfigError) throw new HttpError(400, error.message);
+          throw error;
+        }
         return true;
       }
       if (method === 'POST' && p === '/api/auth/authorize') {

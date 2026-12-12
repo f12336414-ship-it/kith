@@ -17,6 +17,7 @@ import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/task-completion-coordinator.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import { AuthService } from '../dist/runtime/auth-service.js';
+import { ModelProviderEngine } from '../dist/adapters/engines/llm/model-provider-engine.js';
 
 function harness(t) {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-recovery-'));
@@ -71,11 +72,12 @@ test('Scoped idempotency and transactional outbox survive archive, crash, replay
   const reopened = open();
   try {
     const deps = {
-      eventBus: bus, outbox: reopened.tasks, shouldAutoFollowup: () => true,
+      eventBus: bus, outbox: reopened.tasks,
       sendSystemFollowup: async () => assert.fail('Replay must not re-execute model tools'),
       deliverFallback: (r, text) => deliverTaskFallback({ messageRepo: reopened.messages, eventBus: bus }, r, text),
     };
     const beforeAck = new TaskCompletionCoordinator({ ...deps, outbox: {
+      getById: id => reopened.tasks.getById(id),
       listPendingDeliveries: () => reopened.tasks.listPendingDeliveries(), ackDelivery() {},
     } });
     beforeAck.start();
@@ -398,4 +400,136 @@ test('Structured task data stays parseable after redaction and partial failure p
     ...result(task), scopeId: task.scopeId, status: 'failed', summary: 'upload failed',
   }, 'partial output');
   assert.match(store.messages.listRecent(1, task.scopeId)[0].content, /upload failed[\s\S]+partial output/);
+});
+
+function streamingModel(t, getResponse) {
+  const requests = [];
+  const settings = { modelProvider: { provider: 'openai-compatible', model: 'one', baseUrl: 'http://127.0.0.1:1/v1', apiKeySecretName: 'fake' } };
+  let token = 'test-value';
+  const engine = new ModelProviderEngine({ get: () => settings }, { get: () => token }, []);
+  t.after(() => engine.dispose());
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push({ url: String(url), ...body });
+    const [text, reason] = getResponse(requests.length);
+    const chunk = (delta, finish_reason = null) => JSON.stringify({ id: 'mock', model: body.model, created: 1, choices: [{ index: 0, delta, finish_reason }] });
+    const data = [chunk({ content: text }), chunk({}, reason), '[DONE]'].map(value => 'data: ' + value + '\n\n').join('');
+    return new Response(data, { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  return { engine, requests, settings, revoke: () => { token = undefined; } };
+}
+
+function chatFixture(t, engine, extra = {}) {
+  const { store, tasks, bus, ws } = harness(t);
+  const memory = new MemoryService(ws, store.memory, bus, false);
+  memory.init();
+  const chat = new ChatLane({
+    chatRoDir: ws, eventBus: bus, memory, tasks, messageRepo: store.messages, maintenance: store.maintenance,
+    capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) }, billing: { record() {} }, engine, ...extra,
+  });
+  t.after(() => chat.dispose());
+  return { chat, memory, store, bus };
+}
+
+test('Truncated direct-provider turns remain usable for continuation without replaying tools', async (t) => {
+  const { engine, requests } = streamingModel(t, n => n % 2 ? ['PARTIAL_' + n, 'length'] : ['ok', 'stop']);
+  const { chat, memory } = chatFixture(t, engine);
+  memory.writeCore('CORE_RULE');
+  for (const n of [1, 3]) {
+    await chat.sendMessage('REQUEST_' + n);
+    await chat.sendMessage('继续');
+    const next = JSON.stringify(requests[n].messages);
+    for (const marker of ['CORE_RULE', 'REQUEST_' + n, 'PARTIAL_' + n, '继续']) assert.ok(next.includes(marker), marker);
+    assert.equal(next.split('PARTIAL_' + n).length, 2);
+  }
+});
+
+test('Cold prompts keep the latest answer, constraints and message reference after a long paste', async (t) => {
+  const { engine, requests } = streamingModel(t, () => ['RESULT_MARKER', 'stop']);
+  const { chat } = chatFixture(t, engine);
+  await chat.sendMessage('START_MARKER ' + '文'.repeat(12000) + ' END_MARKER');
+  const id = chat.getHistory().at(-1).id;
+  await chat.resetSession();
+  await chat.sendMessage('继续');
+  const next = JSON.stringify(requests[1].messages);
+  for (const marker of ['START_MARKER', 'END_MARKER', 'RESULT_MARKER', id, 'kith_context_expand']) assert.ok(next.includes(marker), marker);
+});
+
+test('Editing core memory invalidates warm histories before the next turn', async (t) => {
+  const { engine, requests } = streamingModel(t, () => ['ok', 'stop']);
+  const { chat, memory } = chatFixture(t, engine, { maxWarmSessions: 2 });
+  memory.writeCore('OLD_RULE');
+  for (const scopeId of ['main', 'ws:a']) await chat.sendMessage('hello', { scopeId });
+  memory.writeCore('LATEST_RULE');
+  for (const scopeId of ['main', 'ws:a']) await chat.sendMessage('继续', { scopeId });
+  for (const req of requests.slice(2)) {
+    assert.match(JSON.stringify(req.messages), /LATEST_RULE/);
+    assert.doesNotMatch(JSON.stringify(req.messages), /OLD_RULE/);
+  }
+});
+
+test('A metering outage leaves a single completed chat reply and a recoverable usage record', async (t) => {
+  const { engine, requests } = streamingModel(t, () => ['SAVED', 'stop']);
+  const { chat, bus } = chatFixture(t, engine, { billing: { record() { throw Error('unavailable'); } } });
+  const events = [];
+  bus.on('chat.done', () => events.push('done'));
+  bus.on('chat.error', () => events.push('error'));
+  const log = t.mock.method(console, 'warn', () => {});
+  for (let i = 0; i < 2; i++) assert.equal((await chat.sendMessage('hello', { requestId: 'meter' })).reply, 'SAVED');
+  assert.deepEqual(events, ['done']);
+  assert.equal(requests.length, 1);
+  assert.equal(chat.getHistory().length, 2);
+  assert.match(JSON.stringify(log.mock.calls[0].arguments), /reply-meter/);
+});
+
+test('A task session pins its provider for a follow-up, new sessions switch and revocation stops further use', async (t) => {
+  const { engine, requests, settings, revoke } = streamingModel(t, n => [n === 1 ? '' : 'ok', 'stop']);
+  const options = { lane: 'task', cwd: '.', mcpServers: [], taskId: 'test' };
+  const task = await engine.createSession(options);
+  await task.prompt('ORIGINAL_OBJECTIVE');
+  Object.assign(settings.modelProvider, { model: 'two', baseUrl: 'http://127.0.0.1:2/v1' });
+  await task.prompt('summarize');
+  const next = await engine.createSession(options);
+  await next.prompt('new work');
+  assert.deepEqual(requests.map(r => r.model), ['one', 'one', 'two']);
+  assert.equal(requests[0].url, requests[1].url);
+  assert.notEqual(requests[0].url, requests[2].url);
+  assert.doesNotMatch(JSON.stringify(requests[2]), /ORIGINAL_OBJECTIVE/);
+  revoke();
+  await assert.rejects(task.prompt('again'));
+  assert.equal(requests.length, 3);
+});
+
+test('Independent lesson scopes survive cold reindexing, editing and deletion', t => {
+  const { ws, store, bus } = harness(t);
+  const open = () => {
+    const mem = new MemoryService(ws, store.memory, bus, false);
+    mem.init();
+    return mem;
+  };
+  const scopes = ['ws:alpha', 'ws/alpha', 'ws\\alpha', 'Ws:ALPHA', '个人/学习', '个人:学习'];
+  let mem = open();
+  for (const scope of scopes) mem.upsertLesson({ scope, summary: 'summary', detail: scope });
+  mem = open();
+  for (const scope of scopes) assert.deepEqual(mem.listLessons(scope).filter(l => !l.supersededBy).map(l => l.detail), [scope]);
+  mem.deleteLesson(mem.listLessons('ws/alpha')[0].id);
+  assert.equal(open().listLessons().filter(l => !l.supersededBy).length, scopes.length - 1);
+});
+
+test('Chinese skills and tools have stable, distinct destinations across updates', async t => {
+  const { ws, store, bus } = harness(t);
+  const sandbox = { exec: async () => ({ exitCode: 0, timedOut: false, stdout: 'verified' }) };
+  const evo = new EvolutionService(ws, ws, store.evolution, sandbox, bus);
+  const expected = new Map();
+  for (const [index, name] of ['整理简历', '跟踪邮件', '整理简历', 'cv 修改', 'cv-修改', 'cv'].entries()) {
+    const body = 'v' + index;
+    evo.applyL1Skill(name, 'demo', 'general', body);
+    await evo.validateAndRegisterL2Tool(name, 'run.js', body, 'test');
+    expected.set(name, body);
+  }
+  for (const [folder, file] of [['skills', 'SKILL.md'], ['tools', 'run.js']]) {
+    const root = path.join(ws, folder);
+    const bodies = fs.readdirSync(root).map(dir => fs.readFileSync(path.join(root, dir, file), 'utf8').split('\n').at(-1));
+    assert.deepEqual(bodies.sort(), [...expected.values()].sort());
+  }
 });

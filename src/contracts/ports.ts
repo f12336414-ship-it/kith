@@ -41,7 +41,7 @@ import type {
   EmailSendInput,
   EmailSendResult,
 } from './email-types.js';
-import type { ToolExecutionContext } from './runtime-ports.js';
+import type { TaskCancellation, ToolExecutionContext } from './runtime-ports.js';
 export type { BrowserLauncherPort, ObservabilityUiPort } from './web-ports.js';
 export * from './context-types.js';
 export * from './email-types.js';
@@ -173,7 +173,7 @@ export interface InternalToolHandlers {
   }): Promise<{ ok: boolean; detail: string }>;
   dispatchTask(input: DispatchTaskInput, context?: ToolExecutionContext): Promise<DispatchTaskResult>;
   inspectTask(taskId: string): Promise<TaskRecord | null>;
-  cancelTask(taskId: string): Promise<{ cancelled: boolean; task: TaskRecord | null }>;
+  cancelTask(taskId: string, context?: ToolExecutionContext): Promise<TaskCancellation>;
   sandboxExec?: (req: SandboxExecRequest, context?: ToolExecutionContext) => Promise<SandboxExecResult>;
   skillRead?: (skillId: string) => Promise<SkillDocument | null>;
   skillSave?: (input: { name: string; description: string; scope: string; content: string }) => Promise<EvolutionRunRecord>;

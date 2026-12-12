@@ -10,6 +10,7 @@ import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-
 import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { createAuthSettingsRoutes } from '../dist/adapters/channels/web-routes-auth-settings.js';
+import { EmailAccounts } from '../dist/adapters/config/email-accounts.js';
 import { createEmailRoutes } from '../dist/adapters/channels/web-routes-emails.js';
 import { sanitizeEmails } from '../dist/adapters/config/email-settings.js';
 import { OAuthManager } from '../dist/adapters/config/oauth-manager.js';
@@ -413,7 +414,6 @@ test('Email tools obey Chat/Task lane isolation, approval gate, DLP redaction, a
     const caps = buildDynamicCapabilities({
       externalMcps: { listConfigs: () => [], getServersForLane: () => [], saveConfigs() {} },
       skillLoader: { listSkills: () => [], readSkill: () => null },
-      formatWorkstreamsSummary: () => 'none',
       settings,
       secrets,
     });
@@ -455,7 +455,7 @@ test('WebChannel /api/emails supports multi-account bind, default switch, live t
           testEngineConnection: async () => ({ ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }),
           externalMcps: { getServersForLane: () => [], listConfigs: () => [], saveConfigs: () => {} },
         }),
-        createEmailRoutes({ settings, secrets, email: emailSvc }),
+        createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: emailSvc }),
       ],
       bus,
       { port: 0 }
@@ -560,7 +560,7 @@ test('an email account beyond the limit cannot overwrite a previously saved pass
     const before = settings.update({ emails: rows });
     const last = before.emails.at(-1);
     secrets.set(last.secretKey, 'previous dummy password');
-    const route = createEmailRoutes({ settings, secrets, email: {} });
+    const route = createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: {} });
     await assert.rejects(route.handle({
       method: 'POST',
       url: new URL('http://127.0.0.1/api/emails'),
@@ -725,4 +725,116 @@ test('builtin:email suppresses AI wakeup for automated invoice/noreply emails wh
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
   }
+});
+
+test('Mailbox save, credential rotation and deletion are consistent across storage faults and reopen', async t => {
+  await withTempWs(async ws => {
+    const settings = new SettingsStore(ws);
+    const secrets = new SecretsStore(ws);
+    const route = createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: {} });
+    const call = async (body, removeId) => {
+      let response;
+      await route.handle({
+        method: removeId ? 'DELETE' : 'POST', url: new URL('http://localhost/api/emails' + (removeId ? '/' + removeId : '')),
+        readJson: async () => body, sendJson: (code, data) => { assert.equal(code, 200); response = data; },
+      });
+      return response;
+    };
+    const original = { account: { email: 'one@qq.com' }, password: 'old\\value"with-quotes' };
+    const fail = () => { throw Error('storage unavailable'); };
+    const first = t.mock.method(secrets, 'set', fail);
+    await assert.rejects(call(original), /storage unavailable/);
+    first.mock.restore();
+    assert.deepEqual(new SettingsStore(ws).get().emails, []);
+    const { account } = await call(original);
+    const existing = new SettingsStore(ws).get().emails;
+    const modified = { account: { ...account, label: 'new label' }, password: 'new-value' };
+    const failingSettings = t.mock.method(settings, 'update', fail);
+    await assert.rejects(call(modified), /storage unavailable/);
+    await assert.rejects(call(null, account.id), /storage unavailable/);
+    failingSettings.mock.restore();
+    const failingRemoval = t.mock.method(secrets, 'remove', fail);
+    await assert.rejects(call(null, account.id), /storage unavailable/);
+    failingRemoval.mock.restore();
+    assert.deepEqual(new SettingsStore(ws).get().emails, existing);
+    assert.deepEqual(settings.get().emails, existing);
+    const fresh = new SecretsStore(ws);
+    assert.equal(fresh.get(account.secretKey), original.password);
+    assert.equal(fresh.listMasked([]).length, 1);
+    const rotated = (await call(modified)).account;
+    assert.equal(new SecretsStore(ws).get(rotated.secretKey), modified.password);
+    assert.equal(new SecretsStore(ws).get(account.secretKey), undefined);
+    assert.equal(new SettingsStore(ws).get().emails[0].secretKey, rotated.secretKey);
+    await call(null, rotated.id);
+    assert.equal(new SecretsStore(ws).get(rotated.secretKey), undefined);
+  });
+});
+
+test('Secret persistence failures leave memory and disk in agreement', async t => {
+  await withTempWs(async ws => {
+    const secrets = new SecretsStore(ws);
+    secrets.set('FIXTURE', 'initial');
+    const rename = t.mock.method(fs, 'renameSync', () => { throw Error('disk full'); });
+    try {
+      assert.throws(() => secrets.set('FIXTURE', 'replacement'), /disk full/);
+      assert.equal(secrets.get('FIXTURE'), 'initial');
+      assert.throws(() => secrets.remove('FIXTURE'), /disk full/);
+      assert.equal(secrets.get('FIXTURE'), 'initial');
+      assert.equal(new SecretsStore(ws).get('FIXTURE'), 'initial');
+    } finally { rename.mock.restore(); }
+  });
+});
+
+test('Restart drops only unpublished or superseded account credentials, preserving the published version and user keys', async () => {
+  await withTempWs(async ws => {
+    const settings = new SettingsStore(ws);
+    const secrets = new SecretsStore(ws);
+    const accounts = new EmailAccounts(settings, secrets);
+    accounts.save({ email: 'me@qq.com' }, 'published');
+    const current = accounts.views()[0].secretKey;
+    const staged = 'EMAIL_KITH_' + 'A'.repeat(32) + '_PASSWORD';
+    secrets.set('EMAIL_USER_PASSWORD', 'unrelated');
+    secrets.set(staged, 'proposal');
+    const reopen = () => new EmailAccounts(new SettingsStore(ws), new SecretsStore(ws));
+    assert.equal(reopen().views()[0].hasPassword, true);
+    const after = new SecretsStore(ws);
+    assert.equal(after.get(current), 'published');
+    assert.equal(after.get(staged), undefined);
+    after.set(staged, 'replacement');
+    settings.update({ emails: [{ ...settings.get().emails[0], secretKey: staged }] });
+    assert.equal(reopen().views()[0].hasPassword, true);
+    const final = new SecretsStore(ws);
+    assert.equal(final.get(staged), 'replacement');
+    assert.equal(final.get(current), undefined);
+    assert.equal(final.get('EMAIL_USER_PASSWORD'), 'unrelated');
+  });
+});
+
+test('A mailbox target change needs a new credential, and generic settings cannot replace bindings', async () => {
+  const { createAuthSettingsRoutes } = await import('../dist/adapters/channels/web-routes-auth-settings.js');
+  await withTempWs(async ws => {
+    const settings = new SettingsStore(ws);
+    const secrets = new SecretsStore(ws);
+    const accounts = new EmailAccounts(settings, secrets);
+    const { id } = accounts.save({ email: 'me@qq.com' }, 'initial');
+    const original = accounts.views()[0];
+    accounts.markVerified(id, original.secretKey);
+    assert.equal(accounts.save({ id, label: 'mine' }).id, id);
+    assert.ok(accounts.views()[0].lastVerifiedAt);
+    const target = { id, imapHost: 'imap.example.org' };
+    assert.equal(accounts.save(target).status, 400);
+    assert.equal(accounts.views()[0].imapHost, original.imapHost);
+    const route = createAuthSettingsRoutes({ settings, updateSettings: async patch => settings.update(patch) });
+    const put = emails => route.handle({ method: 'PUT', url: new URL('http://localhost/api/settings'),
+      readJson: async () => ({ emails }), sendJson: () => {} });
+    await assert.rejects(put([]), e => e.statusCode === 400);
+    await put(JSON.parse(JSON.stringify(settings.get().emails)));
+    assert.equal(accounts.save(target, 'updated').id, id);
+    const changed = accounts.views()[0];
+    accounts.markVerified(id, original.secretKey);
+    assert.equal(changed.imapHost, target.imapHost);
+    assert.equal(accounts.views()[0].lastVerifiedAt, undefined);
+    assert.equal(secrets.get(original.secretKey), undefined);
+    assert.equal(secrets.get(changed.secretKey), 'updated');
+  });
 });

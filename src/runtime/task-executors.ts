@@ -1,20 +1,39 @@
-import type {
-  AgentPromptCallbacks, AgentPromptResult, SandboxExecRequest, SandboxExecResult,
-} from '../contracts/ports.js';
+import { recordUsage } from '../domain/billing/billing-service.js';
 import type { TaskRecord } from '../contracts/types.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyTaskEffort } from '../kernel/effort-router.js';
 import { resolveSafeSandboxWorkDir, resolveSafeWorkerCwd } from './permission-policy.js';
 import type { ActiveTaskContext, TaskApprovalGate } from './task-approval-gate.js';
-import type { TaskLaneDeps } from './task-lane.js';
-import { detectUpstreamBlockReply, emitTaskTrace, recoverEmptyWorkerReply } from './task-trace.js';
-import { formatScopedLessonsSection } from './workstream-protocol.js';
+import type { EventBusPort } from '../contracts/events.js';
+import type {
+  AgentEnginePort, AgentPromptCallbacks, AgentPromptResult, SandboxExecRequest, SandboxExecResult,
+  BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
+  ObservabilityPort, ProjectMemoryPort, SandboxPort, SkillLoaderPort, TaskRepo,
+} from '../contracts/ports.js';
+import { isNormalStop, recoverEmptyWorkerReply, workerFailure } from './model-turn.js';
+import { emitTaskTrace } from './task-trace.js';
+import { workerInstructions, type StepContextDeps } from './workstream-context.js';
+import { formatScopedLessonsSection, stripWorkstreamNextBlock } from './workstream-protocol.js';
 
-export { detectUpstreamBlockReply };
+interface ExecutionServices {
+  workspaceDir: string;
+  billing: BillingRecorderPort;
+  maintenance: Pick<MaintenancePort, 'offloadArtifact'>;
+  taskRepo: Pick<TaskRepo, 'updateCheckpoint'>;
+  eventBus: EventBusPort;
+  observability?: ObservabilityPort;
+}
 
-export interface TaskExecutionHooks {
-  enrichPrompt?: (task: TaskRecord, payload: Record<string, unknown>) => string[];
-  formatSummary?: (task: TaskRecord, payload: Record<string, unknown>, rawOutput: string) => string;
+export interface WorkerServices extends ExecutionServices, StepContextDeps {
+  engine: AgentEnginePort;
+  capabilityServer: CapabilityServerPort;
+  externalMcps: Pick<ExternalMcpPort, 'getServersForLane'>;
+  skills: Pick<SkillLoaderPort, 'readSkill'>;
+  memory: Pick<ProjectMemoryPort, 'readCore' | 'listLessons'>;
+  taskToolNames?: string[];
+  extraAllowedCwdRoots?: string[];
+  canonicalizePath?: (target: string) => string;
+  getLocalToolsSummary?: () => string;
 }
 
 export interface TaskOutcome {
@@ -25,10 +44,9 @@ export interface TaskOutcome {
   sandboxResult?: SandboxExecResult;
 }
 
-type ExecutorDeps = TaskLaneDeps & { gate: TaskApprovalGate };
 type TaskAttempt = ActiveTaskContext & { controller: AbortController };
 
-function saveOutput(deps: ExecutorDeps, taskId: string, filename: string, output: string): string | undefined {
+function saveOutput(deps: Pick<ExecutionServices, 'maintenance'>, taskId: string, filename: string, output: string): string | undefined {
   if (!shouldOffloadArtifact(output)) return undefined;
   try {
     return deps.maintenance.offloadArtifact(taskId, filename, output);
@@ -38,16 +56,9 @@ function saveOutput(deps: ExecutorDeps, taskId: string, filename: string, output
   }
 }
 
-function recordUsage(deps: ExecutorDeps, usage: Parameters<ExecutorDeps['billing']['record']>[0]): void {
-  try {
-    deps.billing.record(usage);
-  } catch (err) {
-    console.warn('[kith] Could not record task usage:', usage.taskId, redactSecrets(String(err)));
-  }
-}
-
 export async function executeSandboxTask(
-  deps: ExecutorDeps, attempt: TaskAttempt, payload: Record<string, unknown>, systemRequest?: SandboxExecRequest
+  deps: ExecutionServices & { gate: Pick<TaskApprovalGate, 'authorizeToolCall'>; sandbox: SandboxPort },
+  attempt: TaskAttempt, payload: Record<string, unknown>, systemRequest?: SandboxExecRequest
 ): Promise<TaskOutcome> {
   const { task, traceEvents } = attempt;
   const signal = attempt.controller.signal;
@@ -56,7 +67,7 @@ export async function executeSandboxTask(
     workDir: resolveSafeSandboxWorkDir(deps.workspaceDir, requestedCwd, `sandbox/tasks/${task.id}`),
     workspaceRoot: deps.workspaceDir,
     command: String(payload.sandboxCommand),
-    timeoutMs: typeof payload.timeoutMs === 'number' ? payload.timeoutMs : 30_000,
+    timeoutMs: typeof payload.timeoutMs === 'number' ? payload.timeoutMs : undefined,
     allowNetwork: Boolean(payload.allowNetwork),
   };
   const { signal: _callerSignal, ...approvalInput } = request;
@@ -82,7 +93,7 @@ export async function executeSandboxTask(
   const artifactPath = saveOutput(deps, task.id, 'sandbox-output.log', safeCombined);
   const engine = `sandbox:${deps.sandbox.name}`;
   const durationMs = Date.now() - startedAt;
-  recordUsage(deps, {
+  recordUsage(deps.billing, {
     lane: 'task', taskId: task.id, engine, billingMode: 'acp_subscription', turns: 1, toolCalls: 1, durationMs,
   });
   traceEvents.push({ step: 'sandbox', exitCode: result.exitCode, timedOut: result.timedOut, artifactPath });
@@ -103,7 +114,8 @@ function resolveTaskMcpTags(task: TaskRecord, payload: Record<string, unknown>):
 }
 
 export async function executeWorkerTask(
-  deps: ExecutorDeps, attempt: TaskAttempt, payload: Record<string, unknown>
+  deps: WorkerServices & { gate: Pick<TaskApprovalGate, 'requestPermission'> },
+  attempt: TaskAttempt, payload: Record<string, unknown>
 ): Promise<TaskOutcome> {
   const { task, traceEvents, controller } = attempt;
   const { signal } = controller;
@@ -158,7 +170,7 @@ export async function executeWorkerTask(
       'All isolated commands, external email sends and changes outside your work area require their own approval. Use the provided Kith tools for internal data, credentials and configuration.',
       `Keep tool calls under ${maxToolSteps} distinct calls. Prefer targeted reads over redundant searches and large outputs.`,
       ...(localTools && localTools !== 'none' ? [`Installed Local CLIs (reuse directly): ${localTools}`] : []),
-      ...(deps.hooks?.enrichPrompt?.(task, payload) ?? []),
+      ...workerInstructions(task, payload, deps),
       ...(lessons ? [lessons] : []),
       ...loadedSkills.map((skill) => `### ${skill.name}\n${skill.content}`),
     ].join('\n\n');
@@ -231,14 +243,14 @@ export async function executeWorkerTask(
     } finally {
       signal.removeEventListener('abort', onPromptAbort);
     }
-    recordUsage(deps, {
+    recordUsage(deps.billing, {
       lane: 'task', taskId: task.id, engine, model: result.model,
       billingMode: engine.startsWith('acp:') ? 'acp_subscription' : 'api_token',
       inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns, toolCalls: result.toolCalls,
       durationMs: result.durationMs,
     });
     const rawOutput = redactSecrets(result.text);
-    const summary = deps.hooks?.formatSummary?.(task, payload, rawOutput) ?? rawOutput;
+    const summary = task.kind === 'workstream-step' ? stripWorkstreamNextBlock(rawOutput) : rawOutput;
     const failure = workerFailure(result, budgetStopped, signal, promptError);
     const artifactPath = saveOutput(deps, task.id, 'result.md', rawOutput);
     emitTaskTrace(deps.observability, task, payload, {
@@ -253,19 +265,4 @@ export async function executeWorkerTask(
     signal.removeEventListener('abort', onAbort);
     await closeSession();
   }
-}
-
-function isNormalStop(result: AgentPromptResult): boolean {
-  return result.stopReason === 'end_turn' || result.stopReason === 'stop';
-}
-
-function workerFailure(result: AgentPromptResult, budgetStopped: boolean, signal: AbortSignal, promptError?: string): string | undefined {
-  if (budgetStopped) return 'Task tool budget exhausted.';
-  if (signal.aborted) return 'Task cancelled.';
-  if (promptError) return promptError;
-  const blocked = detectUpstreamBlockReply(result.text, result.toolCalls);
-  if (blocked) return `上游模型账号触发校验/受限（${blocked}），请在设置中检查并重新授权`;
-  if (!isNormalStop(result)) return `Worker stopped before completion (${result.stopReason}).`;
-  if (!result.text.trim()) return 'Worker returned an empty result after recovery.';
-  return undefined;
 }

@@ -17,6 +17,7 @@ import { WebChannel } from './adapters/channels/web-channel.js';
 import { createAuthSettingsRoutes } from './adapters/channels/web-routes-auth-settings.js';
 import { createBrowserRoutes } from './adapters/channels/web-routes-browser.js';
 import { createChatTaskRoutes } from './adapters/channels/web-routes-chat-tasks.js';
+import { EmailAccounts } from './adapters/config/email-accounts.js';
 import { createEmailRoutes } from './adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from './adapters/channels/web-routes-knowledge.js';
 import { createOpsRoutes } from './adapters/channels/web-routes-ops.js';
@@ -45,6 +46,7 @@ import { PromptLoader } from './domain/memory/prompt-loader.js';
 import { EventBus } from './kernel/event-bus.js';
 import { AuthService } from './runtime/auth-service.js';
 import { buildDynamicCapabilities } from './runtime/capability-catalog.js';
+import { updateRuntimeSettings } from './runtime/settings.js';
 import { ChatContextManager } from './runtime/chat-context-manager.js';
 import { projectSlug } from './kernel/project-slug.js';
 import { ChatLane } from './runtime/chat-lane.js';
@@ -58,7 +60,6 @@ import { TaskApprovalGate } from './runtime/task-approval-gate.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from './runtime/task-completion-coordinator.js';
 import { TaskLaneManager } from './runtime/task-lane.js';
 import { TaskStoreService } from './runtime/task-store-service.js';
-import { buildWorkstreamWorkerPrompt, stripWorkstreamNextBlock } from './runtime/workstream-protocol.js';
 import { WorkstreamActivityTracker } from './runtime/workstream-activity.js';
 import { WorkstreamRuntime } from './runtime/workstream-runtime.js';
 import { WorkstreamService } from './runtime/workstream-service.js';
@@ -89,7 +90,7 @@ async function bootstrap(): Promise<void> {
   const externalMcps = new ExternalMcpManager(WORKSPACE_DIR, secrets);
   const skillLoader = new SkillLoader(WORKSPACE_DIR, parseFrontmatter);
   const localTools = new LocalToolsInspector(WORKSPACE_DIR, skillLoader);
-  const sandbox = new WslDockerSandbox(settings.get().sandbox);
+  const sandbox = new WslDockerSandbox(() => settings.get().sandbox);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets)]);
   const locks = new ResourceLockManager(storage.locks);
   const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals);
@@ -107,21 +108,22 @@ async function bootstrap(): Promise<void> {
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime = new WorkstreamRuntime({
     workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, proactive, messageRepo: storage.messages,
-    proactiveRepo: storage.proactive, sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, artifacts: storage.artifacts, notifier, eventBus,
+    schedule: storage.schedule, proactiveRepo: storage.proactive, sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, notifier, eventBus,
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));
-  workstreamRuntime.start(false);
+  workstreamRuntime.start();
   const browserLauncher = new LocalBrowserLauncher(WORKSPACE_DIR, undefined, () => settings.get().network.proxyUrl);
   const loginPrompts = new LoginPromptManager(browserLauncher, secrets, notifier, eventBus, undefined, settings);
   const chatContext = new ChatContextManager({
     messageRepo: storage.messages, maintenance: storage.maintenance,
-    listWorkstreams: () => workstreams.listWorkstreams(),
+    workstreams,
     findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
   });
   const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath);
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
       workspaceDir: WORKSPACE_DIR, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
+      cancelTask: (id, caller) => taskLane.cancelTask(id, caller),
       email: emailService, contextLookup: chatContext, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     })
@@ -142,14 +144,11 @@ async function bootstrap(): Promise<void> {
     messageRepo: storage.messages, maintenance: storage.maintenance, eventBus, contextManager: chatContext,
     baseCapabilities: toCapabilityDescriptors(internalToolSpecs), prompts, observability,
     getDynamicCapabilities: () =>
-      buildDynamicCapabilities({ externalMcps, skillLoader, localTools, formatWorkstreamsSummary: () => workstreams.formatActiveSummary(), settings, secrets }),
+      buildDynamicCapabilities({ externalMcps, skillLoader, localTools, settings, secrets }),
     getChatExternalMcps: () => externalMcps.getServersForLane('chat'),
     getPersona: () => settings.get().persona,
   });
 
-  const unsubMemory = eventBus.on('memory.updated', (ev) => {
-    if (ev.target === 'forget' || ev.detail.startsWith('reverted ')) void chatLane.resetSession('memory changed');
-  });
   oauthManager.setOnAuthorized(async () => {
     await chatLane.resetSession('oauth completed');
     chatLane.warmUp();
@@ -161,12 +160,11 @@ async function bootstrap(): Promise<void> {
   loginResume.start();
   const taskCompletion = new TaskCompletionCoordinator({
     eventBus, outbox: storage.tasks, readArtifact: (file) => storage.maintenance.readArtifact(file),
-    deliverWorkerReceipt: (receipt, raw) => {
+    deliverWorkerReceipt: (task, receipt, raw) => {
       const scope = chatContext.recordTaskReceiptToScope(receipt);
       if (scope) chatLane.invalidateScope(scope);
-      workstreamRuntime.onTaskCompleted(receipt, raw);
+      workstreamRuntime.onTaskCompleted(task, receipt, raw);
     },
-    shouldAutoFollowup: (id) => tasks.inspectTask(id)?.kind !== 'workstream-step',
     onTaskFinished: () => localTools.invalidate(),
     sendSystemFollowup: (prompt, historyContent, { scopeId, taskId }) => chatLane.sendMessage(prompt, { scopeId, taskId, systemTrigger: true, historyContent }),
     deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus }, receipt, raw),
@@ -200,19 +198,16 @@ async function bootstrap(): Promise<void> {
   const taskLane = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
     engine: taskEngine, sandbox, capabilityServer: mcpServer, externalMcps, skills: skillLoader,
-    memory, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate, observability,
+    memory, workstreams, messageRepo: storage.messages, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate, observability,
     taskToolNames: listTaskToolNames(internalToolSpecs),
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
     getLocalToolsSummary: () => localTools.formatSummary(),
-    hooks: {
-      enrichPrompt: (_t, p) => (_t.kind === 'workstream-step' && typeof p.project === 'string' && p.project.trim() ? [buildWorkstreamWorkerPrompt(p.project.trim(), { ...p, autonomy: workstreams.getWorkstreamMeta(p.project)?.autonomy ?? 'manual' })] : []),
-      formatSummary: (_t, p, out) => (_t.kind === 'workstream-step' && typeof p.project === 'string' && p.project.trim() ? stripWorkstreamNextBlock(out) : out),
-    },
   });
   taskLane.kick();
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => {
-    if ((await proactive.ingestSignal(sig)).accepted) workstreamRuntime.onExternalSignal(sig);
+    workstreamRuntime.onExternalSignal(sig);
+    await proactive.ingestSignal(sig);
   });
   signalWatcher.start();
   const unsubChatDone = eventBus.on('chat.done', (ev) => proactive.onChatTurnFinished(ev.content));
@@ -226,7 +221,7 @@ async function bootstrap(): Promise<void> {
       tasks: {
         listProgressTasks: () => storage.tasks.listProgressTasks(),
         listTasks: (l) => tasks.listTasks(l), dispatchTask: (i) => tasks.dispatchTask(i),
-        cancelTask: async (id) => ({ cancelled: await taskLane.cancelTask(id), task: tasks.inspectTask(id) }),
+        cancelTask: (id) => taskLane.cancelTask(id),
         getTaskTrace: (id) => { const t = tasks.inspectTask(id); return t ? workstreamActivity.readTaskTrace(t) : null; },
       },
       approvals: { listPending: () => storage.approvals.listPending(), resolve: (id, d, r) => taskLane.resolveApproval(id, d, r) },
@@ -241,7 +236,7 @@ async function bootstrap(): Promise<void> {
       workstreams: {
         listWorkstreams: () => workstreams.listWorkstreams(), getWorkstreamDetail: (slug) => workstreams.getWorkstreamDetail(slug),
         createWorkstream: (i) => workstreams.createWorkstream(i), updateWorkstream: (slug, patch) => workstreamRuntime.updateAndResume(slug, patch),
-        triggerWorkstream: (slug, note) => workstreamRuntime.triggerStep(slug, { source: 'user', summary: note?.trim() || '继续当前下一步并自主推进。', forceManual: true }),
+        triggerWorkstream: (slug, note) => workstreamRuntime.triggerStep(slug, { source: 'user', summary: note ?? '' }),
         ingestWorkstreamEvent: (slug, input) => workstreamRuntime.ingestEvent(slug, input),
       },
     }),
@@ -252,17 +247,10 @@ async function bootstrap(): Promise<void> {
     createAuthSettingsRoutes({
       settings, auth: authService, externalMcps, localTools,
       testEngineConnection: async (t) => (t === 'task' ? taskEngine.testConnection!() : chatEngine.testConnection!()),
-      updateSettings: async (patch) => {
-        const updated = settings.update(patch);
-        signalWatcher.reload(updated.radar);
-        await chatLane.resetSession('settings updated');
-        if (patch.im?.qqBot !== undefined) void qqBotChannel.reload();
-        if (patch.im?.weixin !== undefined) void weixinChannel.reload();
-        return updated;
-      },
+      updateSettings: patch => updateRuntimeSettings(patch, { settings, chatLane, signalWatcher, qqBotChannel, weixinChannel }),
       onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },
     }),
-    createEmailRoutes({ settings, secrets, email: emailService }),
+    createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: emailService }),
     createBrowserRoutes(new CdpLiveView(browserLauncher)),
     bindImChannelRoutes({ qqBot: qqBotChannel, qqQrBind, weixin: weixinChannel }),
   );
@@ -282,7 +270,7 @@ async function bootstrap(): Promise<void> {
   proactiveTimer.unref();
   const shutdown = async () => {
     for (const timer of [maintenanceTimer, proactiveTimer]) clearInterval(timer);
-    for (const unsub of [unsubChatDone, unsubTaskDone, unsubMemory]) unsub();
+    for (const unsub of [unsubChatDone, unsubTaskDone]) unsub();
     signalWatcher.stop();
     for (const svc of [taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserLauncher]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), engineRegistry.disposeAll()]);

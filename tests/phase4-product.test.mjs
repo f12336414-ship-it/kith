@@ -919,6 +919,9 @@ test('TaskLaneManager exports full Task Lane traces with assembled prompt and to
       notifier: { async notify() {} },
       eventBus: bus,
       observability: stubObs,
+      workstreams: {
+        getWorkContext: slug => ({ slug, title: slug, autonomy: 'full', status: 'active', platforms: [], progress: [], recentRuns: [] }),
+      },
     });
 
     const doneP = new Promise((resolve) => bus.on('task.completed', resolve));
@@ -926,7 +929,7 @@ test('TaskLaneManager exports full Task Lane traces with assembled prompt and to
       kind: 'workstream-step',
       title: 'Export trace test',
       project: 'demo',
-      payload: { project: 'demo', objective: 'verify trace' },
+      payload: { project: 'demo', autonomy: 'full', objective: 'verify trace' },
     });
     await doneP;
     await new Promise((r) => setTimeout(r, 20));

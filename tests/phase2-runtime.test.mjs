@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
 import { SkillLoader } from '../dist/adapters/capabilities/skill-loader.js';
+import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { WslDockerSandbox, toWslPath } from '../dist/adapters/sandbox/wsl-docker-sandbox.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
@@ -254,15 +255,18 @@ test('SkillLoader, SecretsStore, and ExternalMcpManager isolate secrets and load
 test('WslDockerSandbox runs real isolated WSL2 container with read-only rootfs and network=none', async () => {
   assert.equal(toWslPath('D:\\product\\kith\\workspace'), '/mnt/d/product/kith/workspace');
   await withTempWorkspace(async (ws) => {
-    const sbx = new WslDockerSandbox();
+    const settings = new SettingsStore(ws);
+    const sbx = new WslDockerSandbox(() => settings.get().sandbox);
+    settings.update({ sandbox: { pidsLimit: 200 } });
     const res = await sbx.exec({
       workDir: ws,
-      command: 'echo hello-kith-wsl && touch /work/from-container.txt && (! touch /etc/ro-fail 2>/dev/null) && echo ro-enforced',
+      command: 'cat /sys/fs/cgroup/pids.max 2>/dev/null || cat /sys/fs/cgroup/pids/pids.max; echo hello-kith-wsl && touch /work/from-container.txt && (! touch /etc/ro-fail 2>/dev/null) && echo ro-enforced',
       timeoutMs: 25_000,
       allowNetwork: false,
     });
     assert.equal(res.exitCode, 0, res.stderr);
     assert.equal(res.timedOut, false);
+    assert.match(res.stdout, /^200\s/m);
     assert.match(res.stdout, /hello-kith-wsl/);
     assert.match(res.stdout, /ro-enforced/);
     assert.equal(fs.existsSync(path.join(ws, 'from-container.txt')), true);

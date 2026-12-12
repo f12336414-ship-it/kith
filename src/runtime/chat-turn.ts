@@ -1,7 +1,8 @@
+import { combineTurns } from './model-turn.js';
 import { createHash } from 'node:crypto';
-import type { AgentPromptResult } from '../contracts/ports.js';
+import type { AgentPromptResult, MaintenancePort, MessageRepo } from '../contracts/ports.js';
 import type { CapabilityDescriptor, ChatAttachmentInput } from '../contracts/types.js';
-import { redactSecrets } from '../kernel/dlp.js';
+import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import type { WarmSessionEntry } from './chat-session-pool.js';
 import type { ChatTurnTracker } from './chat-trace.js';
 
@@ -51,11 +52,7 @@ export async function recoverEmptyReply(deniedTools: string[], userName: string 
     callbacks
   );
   tracker.recordStep('recovery', '续答完成', recStart, `${next.durationMs}ms`);
-  return {
-    text: next.text, stopReason: next.stopReason, toolCalls: prev.toolCalls + next.toolCalls, durationMs: prev.durationMs + next.durationMs,
-    ttftMs: prev.ttftMs ?? next.ttftMs, inputTokens: (prev.inputTokens ?? 0) + (next.inputTokens ?? 0),
-    outputTokens: (prev.outputTokens ?? 0) + (next.outputTokens ?? 0), thoughtTokens: (prev.thoughtTokens ?? 0) + (next.thoughtTokens ?? 0), model: next.model ?? prev.model,
-  };
+  return combineTurns(prev, next);
 }
 
 // Keep a possibly incomplete credential, including a multiline PEM block, out of SSE.
@@ -81,4 +78,13 @@ export function redactedStream(emit: (delta: string) => void) {
     pending = pending.slice(last);
   }
   return { push, flush };
+}
+
+export function saveChatReply(deps: { messageRepo: MessageRepo; maintenance: MaintenancePort },
+  sessionId: string, scopeId: string, assistantMsgId: string, safeReply: string): void {
+  const artifactPath = shouldOffloadArtifact(safeReply) ? deps.maintenance.offloadArtifact(sessionId, `${assistantMsgId}.md`, safeReply) : undefined;
+  deps.messageRepo.append({
+    id: assistantMsgId, sessionId, scopeId, role: 'assistant',
+    content: artifactPath ? `${safeReply.slice(0, 1200)}\n\n[Full output offloaded to ${artifactPath}]` : safeReply, artifactPath, createdAt: new Date().toISOString(),
+  }, safeReply);
 }

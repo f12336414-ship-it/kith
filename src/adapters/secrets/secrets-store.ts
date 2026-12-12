@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { SecretsPort } from '../../contracts/ports.js';
 import type { MaskedSecretInfo } from '../../contracts/settings-types.js';
@@ -9,7 +10,7 @@ function maskValue(val: string): string {
 }
 
 export class SecretsStore implements SecretsPort {
-  private readonly secrets = new Map<string, string>();
+  private secrets = new Map<string, string>();
   private readonly envPath: string;
 
   constructor(workspaceDir: string) {
@@ -29,7 +30,10 @@ export class SecretsStore implements SecretsPort {
       const key = line.slice(0, eq).trim();
       let val = line.slice(eq + 1).trim();
       if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
+        if (val.startsWith('"')) {
+          try { val = JSON.parse(val) as string; }
+          catch { val = val.slice(1, -1); }
+        } else val = val.slice(1, -1);
       }
       if (key) this.secrets.set(key, val);
     }
@@ -56,13 +60,12 @@ export class SecretsStore implements SecretsPort {
       this.remove(cleanKey);
       return;
     }
-    this.secrets.set(cleanKey, cleanVal);
-    this.persist();
+    this.persist(new Map(this.secrets).set(cleanKey, cleanVal));
   }
 
   remove(key: string): void {
-    this.secrets.delete(key);
-    this.persist();
+    const next = new Map(this.secrets);
+    if (next.delete(key)) this.persist(next);
   }
 
   listMasked(keys: string[]): MaskedSecretInfo[] {
@@ -77,19 +80,18 @@ export class SecretsStore implements SecretsPort {
     });
   }
 
-  private persist(): void {
+  private persist(next: Map<string, string>): void {
     fs.mkdirSync(path.dirname(this.envPath), { recursive: true });
-    const lines = [...this.secrets.entries()]
+    const lines = [...next.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([k, v]) => `${k}=${JSON.stringify(v)}`);
-    const tmp = `${this.envPath}.${process.pid}.tmp`;
-    const fd = fs.openSync(tmp, 'w', 0o600);
+    const tmp = `${this.envPath}.${randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(fd, lines.join('\n') + (lines.length ? '\n' : ''), 'utf8');
-      fs.fsyncSync(fd);
+      fs.writeFileSync(tmp, lines.join('\n') + (lines.length ? '\n' : ''), { encoding: 'utf8', flag: 'wx', mode: 0o600, flush: true });
+      fs.renameSync(tmp, this.envPath);
+      this.secrets = next;
     } finally {
-      fs.closeSync(fd);
+      fs.rmSync(tmp, { force: true });
     }
-    fs.renameSync(tmp, this.envPath);
   }
 }

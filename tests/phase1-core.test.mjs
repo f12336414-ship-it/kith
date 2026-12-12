@@ -354,7 +354,7 @@ test('KithMcpServer and WebChannel bind 127.0.0.1, enforce auth, and serve API +
       memorySave: async () => ({ ok: true, detail: 'ok' }),
       dispatchTask: async (i) => tasks.dispatchTask(i),
       inspectTask: async (id) => tasks.inspectTask(id),
-      cancelTask: async (id) => tasks.cancelTask(id),
+      cancelTask: async () => { throw Error('unexpected cancellation'); },
     }));
     await mcp.start();
     const cfg = mcp.getMcpServerConfig('chat');
@@ -364,7 +364,7 @@ test('KithMcpServer and WebChannel bind 127.0.0.1, enforce auth, and serve API +
     const routes = [
       createChatTaskRoutes({
         chat: { getHistory: (l) => store.messages.listRecent(l ?? 20), sendMessage: async () => ({ messageId: 'm1' }), stopActive: async () => ({ stopped: false }) },
-        tasks: { listTasks: (l) => tasks.listTasks(l), dispatchTask: (i) => tasks.dispatchTask(i), cancelTask: async (id) => tasks.cancelTask(id) },
+        tasks: { listTasks: (l) => tasks.listTasks(l), dispatchTask: (i) => tasks.dispatchTask(i), cancelTask: async () => { throw Error('unexpected cancellation'); } },
         approvals: { listPending: () => [], resolve: async () => null },
         emergencyStopAll: async () => ({ stoppedChat: false, cancelledTasks: 0 }),
       }),

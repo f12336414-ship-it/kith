@@ -165,3 +165,21 @@ test('flags runtime child_process, disallowed runtime fs, and multi-statement li
   assert.ok(rules.includes('max-statements-per-line'));
   assert.equal(res.violations.some((v) => v.file === 'src/runtime/doctor.ts'), false);
 });
+
+test('An executor cannot form a reverse import cycle even through erased TypeScript types', () => {
+  const result = withTempRepo({
+    'src/runtime/lane.ts': "import { run } from './worker.js';\nexport interface Manager { start(): void }",
+    'src/runtime/worker.ts': "import type { Manager } from './lane.js';\nexport const run = (x: Manager) => x.start();",
+  }, checkArchitecture);
+  const cycle = result.violations.find(v => v.rule === 'dependency-cycle');
+  assert.ok(cycle);
+  assert.match(cycle.message, /runtime\/lane.*runtime\/worker.*runtime\/lane/);
+});
+
+test('Architecture checks parse literal imports, including dynamic imports, and ignore quoted examples', () => {
+  const result = withTempRepo({
+    'src/runtime/valid.ts': 'const sample = "require(\'node:fs\')";',
+    'src/runtime/invalid.ts': "async function run() { await import(`node:fs`); }",
+  }, checkArchitecture);
+  assert.deepEqual(result.violations.map(v => v.file), ['src/runtime/invalid.ts']);
+});

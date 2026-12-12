@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { projectSlug } from '../kernel/project-slug.js';
-import { workstreamScopeId } from '../contracts/context-types.js';
+import { parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type {
   ArtifactStorePort,
   MessageRepo,
-  ProactiveQueryPort,
+  ProactivePort,
   ProjectMemoryPort,
   SkillLoaderPort,
   TaskQueryPort,
@@ -21,6 +21,7 @@ import type {
   WorkstreamRecord,
 } from '../contracts/runtime-types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
+import type { WorkstreamContext } from './workstream-context.js';
 import { serializeFrontmatter } from '../domain/memory/frontmatter.js';
 import {
   STATUS_ORDER,
@@ -38,42 +39,37 @@ const CREATE_FRONTMATTER_ORDER = [
 export interface WorkstreamServiceDeps {
   memory: ProjectMemoryPort;
   artifacts: ArtifactStorePort;
-  tasks: TaskQueryPort;
-  proactive: ProactiveQueryPort;
+  tasks: Pick<TaskQueryPort, 'listActiveTasks'>;
+  proactive: Pick<ProactivePort, 'listState'>;
   skills: SkillLoaderPort;
   workstreamRepo: WorkstreamRepo;
   activity?: WorkstreamActivityTracker;
   messageRepo?: MessageRepo;
-  eventBus?: EventBusPort;
+  eventBus: EventBusPort;
 }
 
 export class WorkstreamService {
   private cachedSummary: string | null = null;
-  private readonly unsubs: Array<() => void> = [];
+  private readonly unsubscribe: () => void;
 
   constructor(private readonly deps: WorkstreamServiceDeps) {
-    if (deps.eventBus) {
-      this.unsubs.push(
-        deps.eventBus.on('memory.updated', (ev) => {
-          this.invalidateSummaryCache();
-          if (ev.detail.startsWith('project:') || ev.detail.startsWith('reverted ')) this.syncAllFromMemory();
-        })
-      );
-      this.unsubs.push(deps.eventBus.on('task.updated', () => this.invalidateSummaryCache()));
-    }
+    this.unsubscribe = deps.eventBus.on('memory.updated', (ev) => {
+      if (ev.target === 'project') this.syncSingleFromMemory(ev.slug);
+      else if (ev.target === 'restore') this.syncAllFromMemory();
+    });
     this.syncAllFromMemory();
   }
 
   dispose(): void {
-    for (const u of this.unsubs) u();
-    this.unsubs.length = 0;
+    this.unsubscribe();
   }
 
-  invalidateSummaryCache(): void {
+  private invalidateSummaryCache(): void {
     this.cachedSummary = null;
   }
 
   syncAllFromMemory(): void {
+    this.invalidateSummaryCache();
     const entries = this.deps.memory.listProjectEntries();
     const present = new Set<string>();
     for (const entry of entries) {
@@ -93,38 +89,47 @@ export class WorkstreamService {
     return this.deps.workstreamRepo.getBySlug(clean);
   }
 
+  getWorkContext(slug: string): WorkstreamContext | null {
+    const entry = this.deps.memory.getProjectEntry(projectSlug(slug));
+    if (!entry) return null;
+    const recentRuns = this.deps.workstreamRepo.recentRuns(entry.slug, 3);
+    return { ...extractWorkstreamMetaRow(entry), recentRuns };
+  }
+
+  listScopeHeaders() {
+    return this.deps.memory.listProjectEntries().map(entry => {
+      const { slug, title, updatedAt, status, nextStep } = extractWorkstreamMetaRow(entry);
+      return { slug, title, updatedAt, status, nextStep };
+    });
+  }
+
+  automaticTargets(): WorkstreamMetaRow[] {
+    return this.deps.workstreamRepo.list().filter(w => w.status === 'active' && w.autonomy !== 'manual');
+  }
+
   listMonitorTargets(): Array<WorkstreamMetaRow & { isRunning: boolean }> {
-    const rows = this.deps.workstreamRepo.list();
+    const rows = this.automaticTargets();
     if (rows.length === 0) return [];
     const activeSlugs = new Set<string>();
     for (const task of this.deps.tasks.listActiveTasks()) {
-      if (task.scopeId?.startsWith('ws:')) activeSlugs.add(task.scopeId.slice(3));
-      try {
-        const p = JSON.parse(task.payloadJson) as Record<string, unknown>;
-        const raw = typeof p.project === 'string' ? p.project : '';
-        if (raw.trim()) activeSlugs.add(path.basename(raw.trim().replace(/\.md$/i, '')).toLowerCase());
-      } catch {}
+      const slug = parseWorkstreamScopeSlug(task.scopeId);
+      if (slug) activeSlugs.add(slug);
     }
     return rows
-      .filter((r) => r.status === 'active' && r.autonomy !== 'manual' && Boolean(r.monitor))
+      .filter((r) => Boolean(r.monitor))
       .map((r) => ({ ...r, isRunning: activeSlugs.has(r.slug.toLowerCase()) }));
   }
 
   listWorkstreams(): WorkstreamRecord[] {
     const entries = this.deps.memory.listProjectEntries();
-    const linkedBySlug = this.deps.workstreamRepo.listTaskIdsBySlug();
-    const allLinkedIds = [...new Set([...linkedBySlug.values()].flat())];
-    const linkedMap = new Map(this.deps.tasks.listTasksByIds(allLinkedIds).map((t) => [t.id, t]));
     const allSkills = this.deps.skills.listSkills();
     const topics = this.deps.proactive.listState().topics;
     const scopeStats = new Map((this.deps.messageRepo?.listScopeStats?.() ?? []).map((s) => [s.scopeId, s.messageCount]));
 
     return entries
       .map((entry) => {
-        const explicitTasks = (linkedBySlug.get(entry.slug.toLowerCase()) ?? [])
-          .map((id) => linkedMap.get(id))
-          .filter((t): t is NonNullable<typeof t> => Boolean(t));
-        const ws = buildWorkstreamRecord(entry, explicitTasks, allSkills, topics, this.deps.artifacts);
+        const runs = this.deps.workstreamRepo.runSummary(entry.slug);
+        const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts);
         return this.enrichWorkstream(ws, scopeStats.get(workstreamScopeId(ws.slug)) ?? 0);
       })
       .sort(
@@ -140,11 +145,10 @@ export class WorkstreamService {
     const entry = this.deps.memory.getProjectEntry(clean);
     if (!entry) return null;
 
-    const linkedIds = this.deps.workstreamRepo.listTaskIds(entry.slug.toLowerCase(), 100);
-    const linkedTasks = this.deps.tasks.listTasksByIds(linkedIds);
+    const runs = this.deps.workstreamRepo.runSummary(entry.slug);
     const allSkills = this.deps.skills.listSkills();
     const topics = this.deps.proactive.listState().topics;
-    const ws = buildWorkstreamRecord(entry, linkedTasks, allSkills, topics, this.deps.artifacts);
+    const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts);
     const stat = this.deps.messageRepo?.listScopeStats?.().find((s) => s.scopeId === workstreamScopeId(ws.slug));
     return this.enrichWorkstream(ws, stat?.messageCount ?? 0);
   }
@@ -222,8 +226,6 @@ export class WorkstreamService {
     const next = input.nextStep?.trim() || '1. 在对话中推进首个阶段目标。';
     const body = `# ${title}\n\n## 目标与定位\n${goal}\n\n## 当前进展\n- 已创建长期工作档案，等待启动。\n\n## 下一步\n${next}\n`;
     this.deps.memory.writeProject(slug, `${serializeFrontmatter(meta, CREATE_FRONTMATTER_ORDER)}${body}`);
-    this.syncSingleFromMemory(slug);
-    this.invalidateSummaryCache();
     return this.getWorkstream(slug)!;
   }
 
@@ -232,15 +234,11 @@ export class WorkstreamService {
     if (!this.deps.memory.projectExists(clean)) return null;
     if (typeof patch.content === 'string') {
       this.deps.memory.writeProject(clean, patch.content);
-      this.syncSingleFromMemory(clean);
-      this.invalidateSummaryCache();
       return this.getWorkstream(clean);
     }
     const nextMd = applyWorkstreamPatchMarkdown(this.deps.memory.readProject(clean), patch);
     this.deps.memory.writeProject(clean, nextMd);
     if (patch.monitor !== undefined && !patch.monitor.trim()) this.deps.activity?.clearLastMonitor(clean);
-    this.syncSingleFromMemory(clean);
-    this.invalidateSummaryCache();
     return this.getWorkstream(clean);
   }
 
@@ -261,6 +259,7 @@ export class WorkstreamService {
   }
 
   private syncSingleFromMemory(slug: string): void {
+    this.invalidateSummaryCache();
     const entry = this.deps.memory.getProjectEntry(slug);
     if (entry) this.deps.workstreamRepo.upsert(extractWorkstreamMetaRow(entry));
   }

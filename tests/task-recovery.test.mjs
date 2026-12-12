@@ -32,11 +32,11 @@ function managerFor(t, prompt, options = {}) {
   const manager = new TaskLaneManager({
     workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks,
     canonicalizePath: canonicalPath,
-    engine: { name: 'model-provider:demo', async createSession(options) {
-      calls.push(options.taskId);
+    engine: { name: 'model-provider:demo', async createSession(request) {
+      calls.push(request.taskId);
       return {
-        sessionId: options.taskId, prompt: (text, cb) => prompt(options, text, cb),
-        cancel: async () => {}, close: async () => {},
+        sessionId: request.taskId, prompt: (text, cb) => prompt(request, text, cb),
+        cancel: async () => {}, close: options.close ?? (async () => {}),
       };
     } },
     sandbox: { name: 'fake', exec: async (req) => {
@@ -185,4 +185,57 @@ test('Artifact and task path checks reject real filesystem aliases outside the w
   const req = { sessionId: 's', rawInput: { path: path.join(junction, 'child', 'new.txt') }, options: [] };
   assert.ok(classifyDangerousPermission({ ...req, title: 'write', kind: 'edit', toolName: 'edit_file' }, undefined, [ws], ws, ws, canonicalPath));
   assert.equal(isL0ChatPermissionAllowed({ ...req, title: 'read', kind: 'read', toolName: 'read_file' }, undefined, undefined, [ws], ws, canonicalPath), false);
+});
+
+test('MCP and HTTP cancellation wait for cleanup and self-cancellation never joins itself', async t => {
+  for (const origin of ['mcp', 'http', 'self']) {
+    const started = Promise.withResolvers();
+    const close = Promise.withResolvers();
+    const { manager, tasks, dispatch, store } = managerFor(t, async () => {
+      started.resolve();
+      return new Promise(() => {});
+    }, { close: () => close.promise });
+    const handlers = createInternalToolHandlers({ tasks, cancelTask: (id, caller) => manager.cancelTask(id, caller) });
+    const item = dispatch('cancel ' + origin);
+    await started.promise;
+    const response = origin === 'http' ? manager.cancelTask(item.id)
+      : handlers.cancelTask(item.id, origin === 'self' ? { taskId: item.id } : undefined);
+    try {
+      const first = await Promise.race([response, delay(50, 'waiting')]);
+      if (origin === 'self') assert.equal(first.cleanupPending, true);
+      else assert.equal(first, 'waiting');
+      assert.equal(store.locks.listActive().length, 1);
+    } finally { close.resolve(); }
+    assert.equal((await response).cancelled, true);
+    if (origin === 'self') await until(() => !store.locks.listActive().length);
+    assert.equal(store.locks.listActive().length, 0);
+    assert.equal((await handlers.cancelTask(item.id)).cancelled, false);
+  }
+});
+
+test('Sandbox tasks use the configured timeout by default and need no model, skills or chat service', async () => {
+  const { executeSandboxTask } = await import('../dist/runtime/task-executors.js');
+  const requests = [];
+  const approvals = [];
+  const deps = {
+    workspaceDir: process.cwd(), taskRepo: { updateCheckpoint() {} }, billing: { record() {} },
+    maintenance: { offloadArtifact: () => assert.fail('unexpected artifact') }, eventBus: new EventBus(),
+    gate: { authorizeToolCall: async (id, tool, request) => {
+      assert.equal(tool, 'kith_sandbox_exec');
+      approvals.push(request);
+      return { approved: true };
+    } },
+    sandbox: { name: 'local', exec: async request => {
+      requests.push(request);
+      return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false };
+    } },
+  };
+  for (const timeoutMs of [undefined, 14500]) {
+    const attempt = { task: { id: 'fake', title: 'Sandbox', kind: 'test' }, controller: new AbortController(), traceEvents: [] };
+    const outcome = await executeSandboxTask(deps, attempt, { sandboxCommand: 'echo ok', timeoutMs });
+    assert.equal(outcome.ok, true);
+    assert.equal(approvals.at(-1).timeoutMs, timeoutMs);
+    assert.equal(requests.at(-1).timeoutMs, timeoutMs);
+  }
+  assert.equal(requests.length, 2);
 });

@@ -131,7 +131,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
       'both',
       'Immediately cancel an active or queued background task.',
       { taskId: { type: 'string', min: 1, description: 'Task ID to cancel' } },
-      (p) => handlers.cancelTask(p.taskId as string)
+      (p, ctx) => handlers.cancelTask(p.taskId as string, ctx)
     ),
   ];
 

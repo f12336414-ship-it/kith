@@ -109,7 +109,7 @@ function makeStubServices(ws, storage, bus) {
   return { memory, billing, tasks, proactive, skills, workstreams };
 }
 
-test('SQLite v1 -> v3 restores scoped task links and full-text indexing atomically, and archive cleans messages_fts', async () => {
+test('SQLite v1 -> v4 restores scoped task links and full-text indexing atomically, and archive cleans messages_fts', async () => {
   await withTempWorkspace(async (ws) => {
     const dbPath = path.join(ws, 'kith.db');
     const legacy = new DatabaseSync(dbPath);
@@ -165,11 +165,13 @@ test('SQLite v1 -> v3 restores scoped task links and full-text indexing atomical
     check.close();
 
     const storage = createSqliteStorage(dbPath, ws, { projectSlug });
-    assert.equal(storage.getSchemaVersion(), 3);
+    assert.equal(storage.getSchemaVersion(), 4);
     assert.equal(storage.tasks.getById('a').scopeId, 'ws:alpha');
     assert.equal(storage.tasks.getById('b').scopeId, 'ws:beta');
     assert.match(storage.tasks.getById('c').scopeId, /^ws:work-/);
-    assert.deepEqual(storage.workstreams.listTaskIds('wrong'), []);
+    const links = new DatabaseSync(dbPath);
+    assert.equal(links.prepare("SELECT count(*) n FROM workstream_runs WHERE workstream_slug = 'wrong'").get().n, 0);
+    links.close();
     assert.equal(storage.workstreams.findSlugByTaskId('c'), storage.tasks.getById('c').scopeId.slice(3));
     assert.equal(storage.messages.searchMessages({ query: '长回复内容', scopeId: 'main' })[0].id, 'm_new');
     const hits = storage.messages.searchMessages({ query: '发邮件', scopeId: 'main' });
@@ -225,7 +227,7 @@ test('dispatchTask atomically links workstream_runs (rolls back on failure) and 
     const ctxMgr = new ChatContextManager({
       messageRepo: storage.messages,
       maintenance: storage.maintenance,
-      listWorkstreams: () => workstreams.listWorkstreams(),
+      workstreams,
       findWorkstreamByTaskId: (tid) => storage.workstreams.findSlugByTaskId(tid),
     });
     const { engine } = makeMockEngine();
@@ -302,7 +304,7 @@ test('Workstream scopes stay isolated across restarts and dynCaps hashes suppres
     const ctx1 = new ChatContextManager({
       messageRepo: storage.messages,
       maintenance: storage.maintenance,
-      listWorkstreams: () => workstreams.listWorkstreams(),
+      workstreams,
     });
     const chat1 = new ChatLane({
       chatRoDir,
@@ -339,7 +341,7 @@ test('Workstream scopes stay isolated across restarts and dynCaps hashes suppres
     const ctx2 = new ChatContextManager({
       messageRepo: storage.messages,
       maintenance: storage.maintenance,
-      listWorkstreams: () => workstreams.listWorkstreams(),
+      workstreams,
     });
     const chat2 = new ChatLane({
       chatRoDir,
@@ -566,7 +568,7 @@ test('KithMcpServer exposes context lookup tools on /mcp/chat and WebChannel ser
     const ctxMgr = new ChatContextManager({
       messageRepo: storage.messages,
       maintenance: storage.maintenance,
-      listWorkstreams: () => workstreams.listWorkstreams(),
+      workstreams,
     });
     const handlers = createInternalToolHandlers({
       workspaceDir: ws,
@@ -792,4 +794,22 @@ test('Multimodal chat attachments sanitize cleanly, map to ACP ContentBlocks, pe
     await chat.dispose();
     storage.close();
   });
+});
+
+test('A long recent exchange retains both ends and expansion IDs within the shared character budget', () => {
+  const messages = Array.from({ length: 6 }, (_, i) => ({
+    id: 'turn-' + i, role: i % 2 === 0 ? 'user' : 'assistant', artifactPath: 'archive/' + 'a'.repeat(180),
+    content: 'begin-' + i + 'x'.repeat(12000) + 'end-' + i,
+  }));
+  const { selected, dropped, totalChars } = selectRecentTailByBudget(messages, 3600, 4, 1000);
+  assert.ok(totalChars <= 3600);
+  assert.equal(totalChars, selected.reduce((sum, m) => sum + m.content.length, 0));
+  assert.equal(selected.length, 4);
+  assert.deepEqual(dropped, messages.slice(0, 2));
+  for (const [i, m] of selected.entries()) {
+    assert.ok(m.content.startsWith('begin-' + (i + 2)));
+    assert.ok(m.content.endsWith('end-' + (i + 2)));
+    assert.ok(m.content.includes(m.id));
+    assert.ok(m.content.includes('kith_context_expand'));
+  }
 });
