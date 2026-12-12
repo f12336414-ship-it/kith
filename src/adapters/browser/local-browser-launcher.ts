@@ -58,6 +58,13 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     }
   }
 
+  async ensureRunning(): Promise<boolean> {
+    if (await this.isRunning()) return true;
+    if (isWindowsHostBrowserMode()) return (await this.spawnWindowsHost()).ok;
+    const proxyUrl = resolveBrowserProxyUrl(this.getProxyUrl?.());
+    return (await this.spawnLocalBrowser(proxyUrl)).ok;
+  }
+
   async openUrl(rawUrl: string): Promise<BrowserLaunchResult> {
     const safeUrl = validateHttpUrl(rawUrl);
     if (isWindowsHostBrowserMode()) return this.openWindowsHostUrl(safeUrl);
@@ -78,16 +85,22 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       }
     }
 
+    const started = await this.spawnLocalBrowser(proxyUrl);
+    if (!started.ok) {
+      return { launched: false, alreadyRunning: false, cdpUrl: this.cdpUrl, message: started.error! };
+    }
+    const targetId = await this.openOrFocusTab(safeUrl);
+    const message = this.mode === 'desktop'
+      ? '已自动弹出专用登录浏览器，完成后点击下方确认（登录态将持久保留）'
+      : '内置浏览器已在后台就绪，可直接在下方实时窗口操作登录（登录态将持久保留）';
+    return { launched: true, alreadyRunning: false, cdpUrl: this.cdpUrl, targetId, message };
+  }
+
+  private async spawnLocalBrowser(proxyUrl?: string): Promise<{ ok: boolean; error?: string }> {
     const bin = resolveLocalBrowserBinary();
     if (!bin) {
-      return {
-        launched: false,
-        alreadyRunning: false,
-        cdpUrl: this.cdpUrl,
-        message: '未找到本地 Chromium/Chrome，请安装 Playwright Chromium 或设置 KITH_BROWSER_BIN',
-      };
+      return { ok: false, error: '未找到本地 Chromium/Chrome，请安装 Playwright Chromium 或设置 KITH_BROWSER_BIN' };
     }
-
     fs.mkdirSync(this.profileDir, { recursive: true });
     const env: NodeJS.ProcessEnv = { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' };
     if (proxyUrl) {
@@ -100,30 +113,8 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     }
     const headless = await this.configureDisplayMode(env);
     const args = buildBrowserLaunchArgs({ cdpPort: this.cdpPort, profileDir: this.profileDir, url: 'about:blank', proxyUrl, headless });
-    const child = spawn(bin, args, { detached: true, stdio: 'ignore', env });
-    let launchError: Error | undefined;
-    child.once('error', (err) => { launchError = err; });
-    this.launchedPid = child.pid ?? null;
-    this.launchedProxyUrl = proxyUrl ?? '';
-    child.unref();
-
-    const deadline = Date.now() + 8000;
-    while (!launchError && Date.now() < deadline) {
-      if (await this.isRunning()) {
-        const targetId = await this.openOrFocusTab(safeUrl);
-        const message = this.mode === 'desktop'
-          ? '已自动弹出专用登录浏览器，完成后点击下方确认（登录态将持久保留）'
-          : '内置浏览器已在后台就绪，可直接在下方实时窗口操作登录（登录态将持久保留）';
-        return { launched: true, alreadyRunning: false, cdpUrl: this.cdpUrl, targetId, message };
-      }
-      await new Promise((r) => setTimeout(r, 250));
-    }
-    return {
-      launched: false,
-      alreadyRunning: false,
-      cdpUrl: this.cdpUrl,
-      message: launchError ? '无法启动配置的浏览器程序' : '浏览器已拉起但调试端口暂未就绪，请稍候点击「重新连接」',
-    };
+    const ok = await this.spawnAndWaitForCdp(bin, args, env, proxyUrl ?? '', 8000);
+    return ok ? { ok: true } : { ok: false, error: '浏览器已拉起但调试端口暂未就绪，请稍候点击「重新连接」' };
   }
 
   private async openWindowsHostUrl(safeUrl: string): Promise<BrowserLaunchResult> {
@@ -131,16 +122,25 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       const targetId = await this.openOrFocusTab(safeUrl);
       return { launched: true, alreadyRunning: true, cdpUrl: this.cdpUrl, targetId, message: '已在 Windows 桌面浏览器中打开目标页面' };
     }
+    const started = await this.spawnWindowsHost();
+    if (!started.ok) {
+      return { launched: false, alreadyRunning: false, cdpUrl: this.cdpUrl, message: started.error! };
+    }
+    const targetId = await this.openOrFocusTab(safeUrl);
+    return {
+      launched: true,
+      alreadyRunning: false,
+      cdpUrl: this.cdpUrl,
+      targetId,
+      message: '已自动启动 Windows 原生 Chrome，可直接操作或在下方实时窗口登录（登录态将持久保留）',
+    };
+  }
+
+  private async spawnWindowsHost(): Promise<{ ok: boolean; error?: string; cdpPort: number }> {
     const cfg = resolveWindowsHostConfig();
     if (!cfg.bin) {
-      return {
-        launched: false,
-        alreadyRunning: false,
-        cdpUrl: this.cdpUrl,
-        message: '未找到 Windows Chrome/Edge，请安装 Chrome 或设置 KITH_BROWSER_WIN_BIN',
-      };
+      return { ok: false, cdpPort: cfg.cdpPort, error: '未找到 Windows Chrome/Edge，请安装 Chrome 或设置 KITH_BROWSER_WIN_BIN' };
     }
-
     this.mode = 'desktop';
     const args = buildBrowserLaunchArgs({
       cdpPort: cfg.cdpPort,
@@ -151,35 +151,32 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       hideAutomation: true,
       disableDevShm: false,
     });
-    const child = spawn(cfg.bin, args, { detached: true, stdio: 'ignore' });
+    const ok = await this.spawnAndWaitForCdp(cfg.bin, args, undefined, cfg.proxyUrl ?? '', 12_000);
+    return ok
+      ? { ok: true, cdpPort: cfg.cdpPort }
+      : { ok: false, cdpPort: cfg.cdpPort, error: `Windows Chrome 已拉起但未能通过 wsl-cdp-bridge 连接到端口 ${cfg.cdpPort}，请检查 wsl-cdp-bridge 服务状态` };
+  }
+
+  private async spawnAndWaitForCdp(
+    bin: string,
+    args: string[],
+    env: NodeJS.ProcessEnv | undefined,
+    proxyKey: string,
+    timeoutMs: number
+  ): Promise<boolean> {
+    const child = spawn(bin, args, { detached: true, stdio: 'ignore', ...(env ? { env } : {}) });
     let launchError: Error | undefined;
     child.once('error', (err) => { launchError = err; });
     this.launchedPid = child.pid ?? null;
-    this.launchedProxyUrl = cfg.proxyUrl ?? '';
+    this.launchedProxyUrl = proxyKey;
     child.unref();
 
-    const deadline = Date.now() + 12_000;
+    const deadline = Date.now() + timeoutMs;
     while (!launchError && Date.now() < deadline) {
-      if (await this.isRunning()) {
-        const targetId = await this.openOrFocusTab(safeUrl);
-        return {
-          launched: true,
-          alreadyRunning: false,
-          cdpUrl: this.cdpUrl,
-          targetId,
-          message: '已自动启动 Windows 原生 Chrome，可直接操作或在下方实时窗口登录（登录态将持久保留）',
-        };
-      }
+      if (await this.isRunning()) return true;
       await new Promise((r) => setTimeout(r, 250));
     }
-    return {
-      launched: false,
-      alreadyRunning: false,
-      cdpUrl: this.cdpUrl,
-      message: launchError
-        ? `无法启动 Windows Chrome (${launchError.message})`
-        : `Windows Chrome 已拉起但未能通过 wsl-cdp-bridge 连接到端口 ${cfg.cdpPort}，请检查 wsl-cdp-bridge 服务状态`,
-    };
+    return false;
   }
 
   private async configureDisplayMode(env: NodeJS.ProcessEnv): Promise<boolean> {

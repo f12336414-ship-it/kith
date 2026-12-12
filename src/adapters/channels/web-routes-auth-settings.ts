@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { ExternalMcpPort, LocalToolsPort, SettingsPort } from '../../contracts/ports.js';
+import type { SiteBrowserVerifyReport } from '../../contracts/web-ports.js';
 import type { ExternalMcpConfig } from '../../contracts/runtime-types.js';
 import type {
   AcpPreset,
@@ -49,6 +50,7 @@ export interface AuthSettingsRoutesDeps {
   externalMcps: ExternalMcpPort;
   localTools?: LocalToolsPort;
   onMcpsSaved?: () => void;
+  verifyBrowserSites?: (ensureBrowser?: boolean) => Promise<SiteBrowserVerifyReport>;
 }
 
 function validateAcpPatch(acp: unknown): void {
@@ -183,6 +185,17 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         deps.externalMcps.saveConfigs(servers);
         deps.onMcpsSaved?.();
         sendJson(200, { ok: true, servers: deps.externalMcps.listConfigs() });
+        return true;
+      }
+      if (method === 'POST' && p === '/api/sites/verify-browser') {
+        if (!deps.verifyBrowserSites) {
+          sendJson(501, { error: 'Browser site verification unavailable' });
+          return true;
+        }
+        const body = await readJson();
+        const ensureBrowser = body.ensureBrowser !== false;
+        const report = await deps.verifyBrowserSites(ensureBrowser);
+        sendJson(200, { ...report, settings: deps.settings.get() });
         return true;
       }
       return false;

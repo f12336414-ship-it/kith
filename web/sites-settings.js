@@ -89,7 +89,14 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
     `;
   }).join('');
 
+  const needsLoginCount = sites.filter((s) => siteStatus(s).text === '待登录').length;
+  const summaryText = needsLoginCount > 0 ? `共 ${sites.length} 个站点 · 待登录 ${needsLoginCount} 个` : `共 ${sites.length} 个站点`;
+
   pane.innerHTML = `
+    <div class="site-card-head">
+      <span class="field-hint">${escapeHtml(summaryText)}</span>
+      <button type="button" id="btn-verify-browser-sites" class="btn btn-sm">刷新登录状态</button>
+    </div>
     <div class="site-list">
       ${sites.length === 0 ? '<p class="muted small">尚未配置站点，可从下方模板或自定义表单添加。</p>' : sites.map((s, idx) => {
         const st = siteStatus(s);
@@ -268,6 +275,28 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
         btn.textContent = '打开 / 登录';
       }
     });
+  });
+
+  pane.querySelector('#btn-verify-browser-sites')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '检测中...';
+    try {
+      const res = await api('/api/sites/verify-browser', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ensureBrowser: true }),
+      });
+      await refresh();
+      if (!res.browserRunning) showToast('浏览器未就绪，请先点击任意站点的「打开 / 登录」');
+      else if (res.needsLogin?.length) showToast(`检测完成，需要重新登录：${res.needsLogin.join('、')}`);
+      else showToast('检测完成，全部浏览器站点登录态有效');
+    } catch (err) {
+      showToast(`检测失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '刷新登录状态';
+    }
   });
 
   pane.querySelectorAll('[data-site-del]').forEach((btn) => {

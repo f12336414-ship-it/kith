@@ -8,6 +8,8 @@ import path from 'node:path';
 import { CdpLiveView } from '../dist/adapters/browser/cdp-live-view.js';
 import { buildBrowserLaunchArgs } from '../dist/adapters/browser/local-browser-launcher.js';
 import { isWindowsHostBrowserMode, resolveWindowsHostConfig } from '../dist/adapters/browser/browser-launch-config.js';
+import { matchSiteAuthCookie, probeBrowserSiteSessions } from '../dist/adapters/browser/site-session-probe.js';
+import { createAuthSettingsRoutes } from '../dist/adapters/channels/web-routes-auth-settings.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { createBrowserRoutes } from '../dist/adapters/channels/web-routes-browser.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
@@ -54,7 +56,7 @@ function decodeClientFrames(buf) {
   return { msgs, rest: buf.subarray(offset) };
 }
 
-async function startMockCdpServer() {
+async function startMockCdpServer(cookies = []) {
   const recorded = [];
   const sockets = new Set();
   const fakeJpegB64 = Buffer.from('fake-jpeg-frame').toString('base64');
@@ -64,7 +66,10 @@ async function startMockCdpServer() {
     const u = new URL(req.url || '/', 'http://127.0.0.1');
     if (u.pathname === '/json/version') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ Browser: 'MockChrome/130.0' }));
+      res.end(JSON.stringify({
+        Browser: 'MockChrome/130.0',
+        webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/mock`,
+      }));
       return;
     }
     if (u.pathname === '/json/list') {
@@ -101,6 +106,8 @@ async function startMockCdpServer() {
         recorded.push({ method: msg.method, params: msg.params });
         if (msg.method === 'Page.captureScreenshot') {
           socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: { data: fakeJpegB64 } })));
+        } else if (msg.method === 'Storage.getCookies' || msg.method === 'Network.getAllCookies') {
+          socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: { cookies } })));
         } else if (msg.method === 'Page.startScreencast') {
           socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: {} })));
           socket.write(encodeServerTextFrame(JSON.stringify({
@@ -284,5 +291,86 @@ test('CdpLiveView + WebChannel routes enforce auth/allowlist and stream/stop scr
     await web.stop();
     await cdp.close();
     fs.rmSync(webDir, { recursive: true, force: true });
+  }
+});
+
+test('matchSiteAuthCookie distinguishes auth cookies from guest and expired cookies', () => {
+  const nowSec = 2_000_000_000;
+  assert.equal(matchSiteAuthCookie('https://x.com/', [
+    { name: 'guest_id', domain: '.x.com', expires: nowSec + 3600 },
+    { name: 'ct0', domain: '.x.com', expires: nowSec + 3600 },
+  ], nowSec), null);
+  assert.equal(matchSiteAuthCookie('https://x.com/', [
+    { name: 'auth_token', domain: '.x.com', expires: nowSec + 3600, httpOnly: true },
+  ], nowSec), 'auth_token');
+  assert.equal(matchSiteAuthCookie('https://x.com/', [
+    { name: 'auth_token', domain: '.x.com', expires: nowSec - 10 },
+  ], nowSec), null);
+
+  assert.equal(matchSiteAuthCookie('https://mp.csdn.net/', [
+    { name: 'uuid_tt_dd', domain: '.csdn.net' },
+  ], nowSec), null);
+  assert.equal(matchSiteAuthCookie('https://mp.csdn.net/', [
+    { name: 'UserToken', domain: '.csdn.net', expires: nowSec + 3600 },
+  ], nowSec), 'UserToken');
+
+  assert.equal(matchSiteAuthCookie('https://custom.example.com/', [
+    { name: 'portal_sid', domain: 'custom.example.com', httpOnly: true },
+  ], nowSec), 'portal_sid');
+});
+
+test('probeBrowserSiteSessions clears stale badges, preserves tokens, and wires verify route without leaking cookies', async () => {
+  const future = Math.floor(Date.now() / 1000) + 3600;
+  const cdp = await startMockCdpServer([
+    { name: 'uuid_tt_dd', domain: '.csdn.net', value: 'guest-only-secret' },
+    { name: 'sessionid', domain: '.douyin.com', expires: future, value: 'super-secret-douyin-val', httpOnly: true },
+  ]);
+  try {
+    let current = {
+      acp: { preset: 'agy' },
+      sites: [
+        { id: 'github', name: 'GitHub', url: 'https://github.com/', authMode: 'token', secretPrefix: 'GITHUB' },
+        { id: 'csdn', name: 'CSDN', url: 'https://mp.csdn.net/', authMode: 'browser', secretPrefix: 'CSDN', lastVerifiedAt: '2026-12-11T03:11:00.000Z' },
+        { id: 'x', name: 'X', url: 'https://x.com/', authMode: 'browser', secretPrefix: 'X', lastVerifiedAt: '2026-12-10T07:07:00.000Z' },
+        { id: 'douyin', name: '抖音创作者', url: 'https://creator.douyin.com/', authMode: 'browser', secretPrefix: 'DOUYIN' },
+      ],
+    };
+    const settings = {
+      get: () => current,
+      update: (patch) => { current = { ...current, ...patch }; return current; },
+      detectAcpClis: () => [],
+    };
+    const secrets = { get: (k) => (k === 'GITHUB_TOKEN' ? 'tok-ok' : undefined), pick: () => ({}), set: () => undefined, remove: () => undefined, listMasked: () => [] };
+    const launcher = { cdpUrl: cdp.cdpUrl, isRunning: async () => true, ensureRunning: async () => true, openUrl: async () => ({ launched: true, alreadyRunning: true, cdpUrl: cdp.cdpUrl, message: 'ok' }) };
+
+    const report = await probeBrowserSiteSessions({ launcher, settings, secrets });
+    assert.equal(report.browserRunning, true);
+    assert.deepEqual(report.needsLogin, ['CSDN', 'X']);
+    assert.equal(current.sites.find((s) => s.id === 'csdn').lastVerifiedAt, undefined);
+    assert.equal(current.sites.find((s) => s.id === 'x').lastVerifiedAt, undefined);
+    assert.equal(Boolean(current.sites.find((s) => s.id === 'douyin').lastVerifiedAt), true);
+    assert.equal(JSON.stringify({ report, current }).includes('super-secret-douyin-val'), false);
+
+    const route = createAuthSettingsRoutes({
+      settings,
+      updateSettings: async (p) => settings.update(p),
+      auth: {},
+      testEngineConnection: async () => ({ ok: true, detail: 'ok' }),
+      externalMcps: { listConfigs: () => [], saveConfigs: () => undefined, getServersForLane: () => [] },
+      verifyBrowserSites: (ensure) => probeBrowserSiteSessions({ launcher, settings, secrets, ensureBrowser: ensure }),
+    });
+    let sent;
+    const handled = await route.handle({
+      method: 'POST',
+      url: new URL('http://127.0.0.1/api/sites/verify-browser'),
+      readJson: async () => ({ ensureBrowser: true }),
+      sendJson: (code, data) => { sent = { code, data }; },
+    });
+    assert.equal(handled, true);
+    assert.equal(sent.code, 200);
+    assert.equal(sent.data.browserRunning, true);
+    assert.deepEqual(sent.data.needsLogin, ['CSDN', 'X']);
+  } finally {
+    await cdp.close();
   }
 });

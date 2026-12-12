@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CdpLiveView } from './adapters/browser/cdp-live-view.js';
 import { LocalBrowserLauncher } from './adapters/browser/local-browser-launcher.js';
+import { probeBrowserSiteSessions } from './adapters/browser/site-session-probe.js';
 import { createInternalToolSpecs, listTaskToolNames, toCapabilityDescriptors } from './adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
 import { LocalToolsInspector } from './adapters/capabilities/local-tools-inspector.js';
@@ -251,6 +252,7 @@ async function bootstrap(): Promise<void> {
       settings, auth: authService, externalMcps, localTools,
       testEngineConnection: async (t) => (t === 'task' ? taskEngine.testConnection!() : chatEngine.testConnection!()),
       updateSettings: patch => updateRuntimeSettings(patch, { settings, chatLane, signalWatcher, qqBotChannel, weixinChannel }),
+      verifyBrowserSites: (ensure) => probeBrowserSiteSessions({ launcher: browserLauncher, settings, secrets, ensureBrowser: ensure }),
       onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },
     }),
     createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: emailService }),

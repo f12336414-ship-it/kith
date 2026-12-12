@@ -56,8 +56,26 @@ export interface BrowserLauncherPort {
   readonly cdpUrl: string;
   readonly mode?: BrowserLaunchMode;
   isRunning(): Promise<boolean>;
+  ensureRunning?(): Promise<boolean>;
   openUrl(url: string): Promise<BrowserLaunchResult>;
   dispose?(): void;
+}
+
+export interface SiteBrowserVerifyItem {
+  id: string;
+  name: string;
+  url: string;
+  authMode: 'browser' | 'token';
+  status: 'logged_in' | 'needs_login' | 'token_configured' | 'browser_offline';
+  loggedIn: boolean;
+  matchedCookie?: string;
+}
+
+export interface SiteBrowserVerifyReport {
+  browserRunning: boolean;
+  checkedAt: string;
+  items: SiteBrowserVerifyItem[];
+  needsLogin: string[];
 }
 
 export interface ObservabilityUiPort {
