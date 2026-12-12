@@ -192,17 +192,24 @@ test('CdpLiveView + WebChannel routes enforce auth/allowlist and stream/stop scr
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(cdp.recorded.some((r) => r.method === 'Page.stopScreencast'), true);
 
+    for (const targetId of [undefined, 'closed_tab']) {
+      const refused = await fetch(`${base}/api/browser/action`, {
+        method: 'POST', headers, body: JSON.stringify({ action: 'text', targetId, text: 'wrong target' }),
+      });
+      assert.equal(refused.ok, false);
+      assert.equal(cdp.recorded.some((r) => r.method === 'Input.insertText' && r.params?.text === 'wrong target'), false);
+    }
     // Dispatch valid actions
     const clickRes = await fetch(`${base}/api/browser/action`, {
-      method: 'POST', headers, body: JSON.stringify({ action: 'click', x: 120, y: 240 }),
+      method: 'POST', headers, body: JSON.stringify({ action: 'click', targetId: 'tab_1', x: 120, y: 240 }),
     });
     assert.equal(clickRes.status, 200);
     const textRes = await fetch(`${base}/api/browser/action`, {
-      method: 'POST', headers, body: JSON.stringify({ action: 'text', text: '验证码123' }),
+      method: 'POST', headers, body: JSON.stringify({ action: 'text', targetId: 'tab_1', text: '验证码123' }),
     });
     assert.equal(textRes.status, 200);
     const navRes = await fetch(`${base}/api/browser/action`, {
-      method: 'POST', headers, body: JSON.stringify({ action: 'navigate', url: 'https://mp.csdn.net/' }),
+      method: 'POST', headers, body: JSON.stringify({ action: 'navigate', targetId: 'tab_1', url: 'https://mp.csdn.net/' }),
     });
     assert.equal(navRes.status, 200);
     assert.equal(cdp.recorded.some((r) => r.method === 'Input.insertText' && r.params?.text === '验证码123'), true);
@@ -210,13 +217,28 @@ test('CdpLiveView + WebChannel routes enforce auth/allowlist and stream/stop scr
 
     // Reject disallowed protocol and unknown actions
     const badUrlRes = await fetch(`${base}/api/browser/action`, {
-      method: 'POST', headers, body: JSON.stringify({ action: 'navigate', url: 'javascript:alert(1)' }),
+      method: 'POST', headers, body: JSON.stringify({ action: 'navigate', targetId: 'tab_1', url: 'javascript:alert(1)' }),
     });
     assert.equal(badUrlRes.status, 400);
     const badActRes = await fetch(`${base}/api/browser/action`, {
       method: 'POST', headers, body: JSON.stringify({ action: 'eval_js', code: '1+1' }),
     });
     assert.equal(badActRes.status, 400);
+
+    const open = await fetch(`${base}/api/browser/stream?targetId=tab_1`, { headers });
+    assert.equal(open.status, 200);
+    const readerOnShutdown = open.body.getReader();
+    await readerOnShutdown.read();
+    let timeout;
+    try {
+      await Promise.race([
+        web.stop(),
+        new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('Live view blocked shutdown')), 2500); }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+      await readerOnShutdown.cancel().catch(() => undefined);
+    }
   } finally {
     await web.stop();
     await cdp.close();

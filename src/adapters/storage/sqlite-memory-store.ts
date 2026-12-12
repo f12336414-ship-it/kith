@@ -7,6 +7,32 @@ import { mapLessonRow, toFtsQuery } from './sqlite-schema.js';
 export class SqliteMemoryStore implements MemoryIndexRepo {
   constructor(private readonly db: DatabaseSync) {}
 
+  rebuild(documents: Array<{ path: string; title: string; content: string }>, lessons: Array<LessonUpsertInput & { hitCount: number }>): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec('DELETE FROM memory_docs; DELETE FROM memory_fts;');
+      for (const doc of documents) this.upsertDocument(doc.path, doc.title, doc.content);
+      const key = (l: LessonUpsertInput) => JSON.stringify([l.scope, l.summary]);
+      const existing = new Map(this.listLessons().map((item) => [key(item), item]));
+      const setHits = this.db.prepare('UPDATE lessons SET hit_count = ?, source_task_id = ? WHERE id = ?');
+      for (const lesson of lessons) {
+        const prev = existing.get(key(lesson));
+        existing.delete(key(lesson));
+        if (prev && !prev.supersededBy && prev.hitCount === lesson.hitCount && prev.detail === lesson.detail &&
+          prev.sourceTaskId === lesson.sourceTaskId) continue;
+        const row = this.upsertLesson(lesson);
+        setHits.run(lesson.hitCount, lesson.sourceTaskId ?? null, row.id);
+      }
+      for (const old of existing.values()) {
+        if (!old.supersededBy) this.markLessonSuperseded(old.id, 'removed-from-memory');
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   upsertDocument(docPath: string, title: string, content: string): void {
     const now = new Date().toISOString();
     this.db

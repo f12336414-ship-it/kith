@@ -16,6 +16,7 @@ import {
   buildDeterministicScopeSummary,
   selectRecentTailByBudget,
 } from '../dist/kernel/context-budget.js';
+import { projectSlug } from '../dist/kernel/project-slug.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
 import { ChatLane } from '../dist/runtime/chat-lane.js';
@@ -90,7 +91,7 @@ function makeStubServices(ws, storage, bus) {
   const memory = new MemoryService(ws, storage.memory, bus, false);
   memory.init();
   const billing = new BillingService(storage.usage);
-  const tasks = new TaskStoreService(storage.tasks, bus, undefined, storage.workstreams);
+  const tasks = new TaskStoreService(storage.tasks, bus);
   const proactive = {
     listState: () => ({ items: [], topics: [] }),
     scheduleWakeup: () => undefined,
@@ -108,7 +109,7 @@ function makeStubServices(ws, storage, bus) {
   return { memory, billing, tasks, proactive, skills, workstreams };
 }
 
-test('SQLite v1 -> v2 migration backfills scope_id and trigram FTS, and archive cleans messages_fts', async () => {
+test('SQLite v1 -> v3 restores scoped task links and full-text indexing atomically, and archive cleans messages_fts', async () => {
   await withTempWorkspace(async (ws) => {
     const dbPath = path.join(ws, 'kith.db');
     const legacy = new DatabaseSync(dbPath);
@@ -136,6 +137,15 @@ test('SQLite v1 -> v2 migration backfills scope_id and trigram FTS, and archive 
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE workstream_runs (
+        workstream_slug TEXT NOT NULL, task_id TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY (workstream_slug, task_id)
+      );
+      INSERT INTO tasks VALUES
+        ('a','research','A','workspace','queued','key-a',0,'{"project":"alpha"}',null,null,null,'2024','2024'),
+        ('b','research','B','workspace','queued','key-b',0,'{}',null,null,null,'2024','2024'),
+        ('c','research','C','workspace','queued','key-c',0,'{"project":"中文工作"}',null,null,null,'2024','2024');
+      INSERT INTO workstream_runs VALUES ('wrong','a','2023'),('alpha','a','2024'),('beta','b','2023'),('wrong','b','2024');
       PRAGMA user_version = 1;
     `);
     const oldIso = new Date(Date.now() - 100 * 86_400_000).toISOString();
@@ -144,9 +154,24 @@ test('SQLite v1 -> v2 migration backfills scope_id and trigram FTS, and archive 
       .run('m_old', 's1', 'user', '绝不私自发邮件，要先问老板', oldIso);
     legacy.prepare('INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)')
       .run('m_new', 's1', 'assistant', '收到，已记住绝不私自发邮件约束', freshIso);
+    fs.mkdirSync(path.join(ws, 'artifacts'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'artifacts', 'full.txt'), '恢复长回复内容，已记住绝不私自发邮件约束');
+    legacy.exec("UPDATE messages SET artifact_path = 'artifacts/full.txt' WHERE id = 'm_new'");
     legacy.close();
+    assert.throws(() => createSqliteStorage(dbPath, ws, { projectSlug, sanitize() { throw new Error('index failed'); } }), /index failed/);
+    const check = new DatabaseSync(dbPath);
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 2);
+    assert.equal(check.prepare('SELECT COUNT(*) n FROM workstream_runs').get().n, 4);
+    check.close();
 
-    const storage = createSqliteStorage(dbPath, ws);
+    const storage = createSqliteStorage(dbPath, ws, { projectSlug });
+    assert.equal(storage.getSchemaVersion(), 3);
+    assert.equal(storage.tasks.getById('a').scopeId, 'ws:alpha');
+    assert.equal(storage.tasks.getById('b').scopeId, 'ws:beta');
+    assert.match(storage.tasks.getById('c').scopeId, /^ws:work-/);
+    assert.deepEqual(storage.workstreams.listTaskIds('wrong'), []);
+    assert.equal(storage.workstreams.findSlugByTaskId('c'), storage.tasks.getById('c').scopeId.slice(3));
+    assert.equal(storage.messages.searchMessages({ query: '长回复内容', scopeId: 'main' })[0].id, 'm_new');
     const hits = storage.messages.searchMessages({ query: '发邮件', scopeId: 'main' });
     assert.equal(hits.length, 2);
     assert.ok(hits.every((h) => h.scopeId === 'main'));
@@ -379,7 +404,8 @@ test('Budget tail folds oversized messages, kith_context_expand restores + redac
       maintenance: storage.maintenance,
       slots: { ...DEFAULT_CONTEXT_SLOTS, recentTailChars: 120, compactTriggerChars: 150 },
     });
-    const expanded = await ctxMgr.expandContext({ messageId: 'm_2', around: 1 });
+    assert.equal((await ctxMgr.expandContext({ messageId: 'm_2' })).found, false);
+    const expanded = await ctxMgr.expandContext({ messageId: 'm_2', scopeId: 'ws:fold', around: 1 });
     assert.equal(expanded.found, true);
     assert.ok(expanded.target);
     assert.ok(expanded.target.content.includes('Z'.repeat(200)));
@@ -598,6 +624,18 @@ test('KithMcpServer exposes context lookup tools on /mcp/chat and WebChannel ser
     const scopesData = await scopesRes.json();
     assert.ok(scopesData.scopes.some((s) => s.scopeId === 'main'));
     assert.ok(scopesData.scopes.some((s) => s.scopeId === 'ws:alpha'));
+    const submit = (extra) => fetch(`${base}/api/tasks`, {
+      method: 'POST', headers, body: JSON.stringify({ kind: 'research', title: 'Review', ...extra }),
+    });
+    for (const extra of [{ resourceKeys: [123] }, { queueProfile: 'bad' }, { payload: { allowNetwork: 'false' } }, { payload: [] }]) {
+      assert.equal((await submit(extra)).status, 400);
+    }
+    assert.equal((await submit({ kind: ' workstream-step ' })).status, 403);
+    assert.equal((await submit({ scopeId: 'ws:alpha', project: 'other' })).status, 409);
+    const task = await submit({ project: 'alpha', idempotencyKey: 'request' });
+    assert.equal(task.status, 200);
+    assert.equal((await task.json()).task.scopeId, 'ws:alpha');
+    assert.equal((await submit({ scopeId: 'ws:alpha', idempotencyKey: 'request', title: 'changed' })).status, 409);
 
     const sendRes = await fetch(`${base}/api/chat/send`, {
       method: 'POST', headers, body: JSON.stringify({ text: 'Hello Alpha scope', scopeId: 'ws:alpha' }),

@@ -6,11 +6,12 @@ import type {
   LoginPromptPort,
   MemoryToolPort,
   ProactiveQueryPort,
-  SandboxExecRequest,
+  ToolExecutionContext,
   SandboxPort,
   SkillLoaderPort,
   TaskControlPort,
 } from '../contracts/ports.js';
+import { workstreamScopeId } from '../contracts/context-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import { resolveSafeSandboxWorkDir } from './permission-policy.js';
 
@@ -26,13 +27,33 @@ export interface ToolHandlerDeps {
   email?: EmailPort;
   contextLookup?: ContextLookupPort;
   getActiveWorkstreamSlug?: () => string | undefined;
-  authorizeSandboxExec?: (
-    taskId: string | undefined,
-    req: SandboxExecRequest
-  ) => Promise<{ approved: boolean; reason?: string }>;
+  authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
+    Promise<{ approved: boolean; reason?: string; release?: () => void }>;
+  getTaskSignal?: (id?: string) => AbortSignal | undefined;
 }
 
 export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolHandlers {
+  function scope(ctx?: ToolExecutionContext): string {
+    if (ctx?.taskId) {
+      const task = deps.tasks.inspectTask(ctx.taskId);
+      if (!task) throw new Error('Unknown task');
+      return task.scopeId ?? 'main';
+    }
+    return workstreamScopeId(deps.getActiveWorkstreamSlug?.() ?? '');
+  }
+  async function authorized<T>(ctx: ToolExecutionContext | undefined, name: string, input: object,
+    execute: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+    if (!deps.authorizeToolCall || !ctx?.taskId) throw new Error('Task approval required');
+    ctx.signal?.throwIfAborted();
+    const decision = await deps.authorizeToolCall(ctx.taskId, name, { ...input });
+    try {
+      if (!decision.approved) throw new Error(decision.reason || 'Task approval denied');
+      const signal = deps.getTaskSignal?.(ctx.taskId);
+      ctx.signal?.throwIfAborted();
+      signal?.throwIfAborted();
+      return await execute(signal ?? ctx.signal);
+    } finally { decision.release?.(); }
+  }
   return {
     memorySearch: async (query, limit) => deps.memory.search(query, limit),
     memorySave: async (input) => {
@@ -56,33 +77,30 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       });
       return { ok: true, detail: `Saved lesson ${lesson.id} (hits=${lesson.hitCount})` };
     },
-    dispatchTask: async (input) => {
-      const activeSlug = deps.getActiveWorkstreamSlug?.();
-      const enriched = !input.project?.trim() && activeSlug ? { ...input, project: activeSlug } : input;
-      return deps.tasks.dispatchTask(enriched);
+    dispatchTask: async (input, ctx) => {
+      if (input.kind.trim() === 'workstream-step' || input.payload?.autonomy != null) throw new Error('Reserved for workstream scheduler');
+      const origin = scope(ctx);
+      const project = input.project || (typeof input.payload?.project === 'string' ? input.payload.project : undefined);
+      const scopeId = project && origin === 'main' && !ctx?.taskId ? undefined : origin;
+      return deps.tasks.dispatchTask({ ...input, scopeId });
     },
     inspectTask: async (taskId) => deps.tasks.inspectTask(taskId),
     cancelTask: async (taskId) => deps.tasks.cancelTask(taskId),
     sandboxExec: async (req, ctx) => {
       const safeDir = resolveSafeSandboxWorkDir(deps.workspaceDir, req.workDir, 'sandbox/tool-exec');
-      const normalized = { ...req, workDir: safeDir };
-      if (deps.authorizeSandboxExec) {
-        const decision = await deps.authorizeSandboxExec(ctx?.taskId, normalized);
-        if (!decision.approved) {
-          throw new Error(decision.reason || 'Sandbox execution denied by approval gate.');
-        }
-      }
-      return deps.sandbox.exec(normalized);
+      return authorized(ctx, 'kith_sandbox_exec', req, (signal) => deps.sandbox.exec({
+        ...req, workDir: safeDir, workspaceRoot: deps.workspaceDir, signal,
+      }));
     },
     skillRead: async (id) => deps.skillLoader.readSkill(id),
     skillSave: async (i) => deps.evolution.applyL1Skill(i.name, i.description, i.scope, i.content),
-    registerL2Tool: async (i) =>
-      deps.evolution.validateAndRegisterL2Tool(i.toolName, i.scriptFilename, i.scriptContent, i.testCommand),
+    registerL2Tool: async (i, ctx) => authorized(ctx, 'kith_register_l2_tool', i, (signal) =>
+      deps.evolution.validateAndRegisterL2Tool(i.toolName, i.scriptFilename, i.scriptContent, i.testCommand, signal)),
     scheduleWakeup: async (i) => {
       deps.proactive.scheduleWakeup(i);
       return { ok: true, topicKey: i.topicKey, wakeAtIso: i.wakeAtIso };
     },
-    requestLogin: (i) => deps.loginPrompts.request(i),
+    requestLogin: (i, ctx) => deps.loginPrompts.request({ ...i, scopeId: scope(ctx) }),
     ...(deps.email
       ? {
           emailListAccounts: async () => ({ accounts: deps.email!.listAccounts() }),
@@ -104,13 +122,13 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
               },
             };
           },
-          emailSend: (input) => deps.email!.sendEmail(input),
+          emailSend: (input, ctx) => authorized(ctx, 'kith_send_email', input, () => deps.email!.sendEmail(input)),
         }
       : {}),
     ...(deps.contextLookup
       ? {
-          contextSearch: (input) => deps.contextLookup!.searchContext(input),
-          contextExpand: (input) => deps.contextLookup!.expandContext(input),
+          contextSearch: (input, ctx) => deps.contextLookup!.searchContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
+          contextExpand: (input, ctx) => deps.contextLookup!.expandContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
         }
       : {}),
   };

@@ -143,6 +143,17 @@ test('EvolutionService supports L1 skills, L2 sandboxed tools, and L3 worktree v
     const verified = evo.verifyL3Run(l3Good.id, [{ cmd: 'node', args: ['-e', 'process.exit(0)'] }]);
     assert.equal(verified.status, 'waiting_approval');
     assert.equal(verified.checksPassed, true);
+    const expected = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wtGood, encoding: 'utf8' }).trim();
+    assert.equal(verified.verifiedCommit, expected);
+    fs.writeFileSync(path.join(wtGood, 'unreviewed.txt'), 'later');
+    assert.throws(() => evo.approveAndMergeL3(l3Good.id), /changed/);
+    execFileSync('git', ['add', 'unreviewed.txt'], { cwd: wtGood, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'later commit'], { cwd: wtGood, stdio: 'ignore' });
+    assert.throws(() => evo.approveAndMergeL3(l3Good.id), /changed/);
+    assert.equal(fs.existsSync(path.join(repoDir, 'unreviewed.txt')), false);
+    execFileSync('git', ['revert', '--no-edit', 'HEAD'], { cwd: wtGood, stdio: 'ignore' });
+    const secondCheck = evo.verifyL3Run(l3Good.id, [{ cmd: 'node', args: ['-e', 'process.exit(0)'] }]);
+    assert.notEqual(secondCheck.verifiedCommit, expected);
     const merged = evo.approveAndMergeL3(l3Good.id);
     assert.equal(merged.status, 'applied');
     assert.match(fs.readFileSync(path.join(repoDir, 'src', 'contracts', 'a.ts'), 'utf8'), /export const a = 2/);
@@ -170,7 +181,7 @@ test('Watchdog supervisor rolls back broken commit to .kith-stable-commit and re
     fs.writeFileSync(
       path.join(dir, 'app.mjs'),
       `import http from 'node:http';
-const s = http.createServer((_req, res) => { res.statusCode = 200; res.end('ok'); });
+const s = http.createServer((_req, res) => { res.statusCode = 200; res.setHeader('x-kith-boot-id', process.env.KITH_BOOT_ID); res.end('ok'); });
 s.listen(${port}, '127.0.0.1');
 `,
       'utf8'
@@ -205,5 +216,35 @@ s.listen(${port}, '127.0.0.1');
     assert.equal(exitCode, 0);
     const headAfter = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
     assert.equal(headAfter, stableHash);
+  });
+});
+
+test('Watchdog rejects unrelated local health responses, including a delayed HTTP 200 past the deadline', { timeout: 15000 }, async () => {
+  const { createServer } = await import('node:http');
+  const { once } = await import('node:events');
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, 'no-server.mjs'), 'setInterval(() => {}, 1000);');
+    let delayed = false;
+    const server = createServer((_req, res) => {
+      if (delayed) setTimeout(() => res.end('OK'), 850).unref();
+      else res.end('OK');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      for (delayed of [false, true]) {
+        const child = spawn(process.execPath, [path.join(REPO_ROOT, 'dist/watchdog/supervisor.js')], {
+          cwd: dir,
+          env: { ...process.env, KITH_WATCHDOG_ONCE: '1', KITH_PORT: String(server.address().port),
+            KITH_WATCHDOG_ARGS: 'no-server.mjs', KITH_WATCHDOG_HEALTH_TIMEOUT_MS: '380' },
+          stdio: 'ignore', windowsHide: true,
+        });
+        const [code] = await once(child, 'exit');
+        assert.equal(code, 1);
+      }
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 });

@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22.0.0"
+    "node": "^22.16.0 || >=24.0.0"
   },
   "scripts": {
     "check:arch": "node scripts/check-architecture.mjs",
@@ -26,6 +26,7 @@
     "mailparser": "^3.15.2",
     "nodemailer": "^10.6.5",
     "qrcode": "^1.5.4",
+    "undici": "^7.30.5",
     "zod": "^4.3.6"
   },
   "devDependencies": {

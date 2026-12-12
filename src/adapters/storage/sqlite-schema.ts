@@ -1,3 +1,4 @@
+import { workstreamScopeId } from '../../contracts/context-types.js';
 import type {
   LessonRecord,
   TaskQueueProfile,
@@ -16,15 +17,26 @@ export function toFtsQuery(raw: string): string {
   return tokens.map((t) => `"${t}"`).join(' OR ');
 }
 
+export function storedTaskScope(projectSlug: (name: string) => string, project: unknown, linkedSlug?: unknown): string {
+  for (const value of [project, linkedSlug]) {
+    if (typeof value !== 'string' || !value.trim() || /[\\/]/.test(value) || /^\.md$/i.test(value.trim())) continue;
+    return workstreamScopeId(projectSlug(value));
+  }
+  return 'main';
+}
+
 export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
   const receiptJson = typeof row.receipt_json === 'string' ? row.receipt_json : undefined;
   return {
     id: String(row.id),
+    scopeId: String(row.scope_id ?? 'main'),
+    deliveryStatus: receiptJson ? (row.pending ? 'pending' : 'delivered') : undefined,
     kind: String(row.kind),
     title: String(row.title),
     queueProfile: String(row.queue_profile) as TaskQueueProfile,
     status: String(row.status) as TaskStatus,
     idempotencyKey: String(row.idempotency_key),
+    effectStarted: Number(row.effect_started) === 1,
     sideEffect: Number(row.side_effect) === 1,
     payloadJson: String(row.payload_json),
     resourceKeys: typeof row.resource_keys_json === 'string'

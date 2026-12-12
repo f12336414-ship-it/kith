@@ -22,7 +22,7 @@ function escapeLikePattern(term: string): string {
 export class SqliteChatStore implements MessageRepo {
   constructor(private readonly db: DatabaseSync) {}
 
-  append(message: ChatMessage): void {
+  append(message: ChatMessage, searchText?: string): void {
     const scopeId = message.scopeId?.trim() || DEFAULT_CHAT_SCOPE;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
@@ -41,8 +41,8 @@ export class SqliteChatStore implements MessageRepo {
           message.createdAt
         );
       this.db
-        .prepare('INSERT INTO messages_fts (message_id, scope_id, content) VALUES (?, ?, ?)')
-        .run(message.id, scopeId, message.content);
+        .prepare('INSERT INTO messages_fts (rowid, message_id, scope_id, content) VALUES (last_insert_rowid(), ?, ?, ?)')
+        .run(message.id, scopeId, searchText ?? message.content);
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
@@ -116,12 +116,12 @@ export class SqliteChatStore implements MessageRepo {
     const limit = Math.min(Math.max(Math.trunc(input.limit ?? 10), 1), 50);
     const scanCap = Math.min(Math.max(Math.trunc(input.shortScanLimit ?? 512), 1), 2048);
 
-    if (terms.every((t) => t.length >= 3)) {
+    if (terms.every((t) => Array.from(t).length >= 3)) {
       const ftsQuery = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
       try {
         const rows = this.db
           .prepare(
-            `SELECT m.id, m.session_id, m.scope_id, m.role, m.content, m.artifact_path, m.created_at
+            `SELECT m.id, m.session_id, m.scope_id, m.role, f.content, m.artifact_path, m.created_at
              FROM messages_fts f
              JOIN messages m ON m.id = f.message_id
              WHERE messages_fts MATCH ?
@@ -141,7 +141,9 @@ export class SqliteChatStore implements MessageRepo {
       .prepare(
         `SELECT id, session_id, scope_id, role, content, artifact_path, created_at
          FROM (
-           SELECT id, session_id, scope_id, role, content, artifact_path, created_at, rowid AS _rid
+           SELECT id, session_id, scope_id, role, COALESCE(
+             (SELECT f.content FROM messages_fts f WHERE f.rowid = messages.rowid AND f.message_id = messages.id), content
+           ) AS content, artifact_path, created_at, rowid AS _rid
            FROM messages
            WHERE (? IS NULL OR scope_id = ?)
              AND (? IS NULL OR created_at < ?)

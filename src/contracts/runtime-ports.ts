@@ -36,6 +36,7 @@ export interface ToolParamField {
 }
 
 export interface ToolExecutionContext {
+  signal?: AbortSignal;
   lane: 'chat' | 'task';
   taskId?: string;
 }
@@ -125,7 +126,8 @@ export interface EvolutionToolPort {
     toolName: string,
     scriptFilename: string,
     scriptContent: string,
-    testCommand: string
+    testCommand: string,
+    signal?: AbortSignal
   ): Promise<EvolutionRunRecord>;
 }
 
@@ -149,7 +151,7 @@ export interface AuthInspectorPort {
 }
 
 export interface LocalToolsPort {
-  inspect(forceRefresh?: boolean): InstalledToolsSnapshot;
+  inspect(forceRefresh?: boolean): Promise<InstalledToolsSnapshot>;
   invalidate(): void;
   formatSummary(): string;
 }

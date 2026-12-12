@@ -65,6 +65,7 @@ export class ChatTurnTracker {
   }
 
   addTool(toolCallId: string, title: string, status: string): void {
+    title = redactSecrets(title);
     this.toolCalls.push({ id: toolCallId, title, status, timestamp: new Date().toISOString() });
     this.eventBus.emit('chat.tool', { sessionId: this.sessionId, scopeId: this.scopeId, messageId: this.messageId, toolCallId, title, status });
   }
@@ -98,7 +99,7 @@ export class ChatTurnTracker {
         steps: this.steps,
         error: error ? redactSecrets(error) : undefined,
       }).then((r) => {
-        if (!r.exported && r.error) console.warn('[kith][langfuse] chat trace dropped:', r.error);
+        if (!r.exported && r.error) console.warn('[kith][langfuse] chat trace dropped:', redactSecrets(r.error));
       }).catch(() => {});
     }
     return traceUrl;

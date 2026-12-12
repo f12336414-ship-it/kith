@@ -6,6 +6,7 @@ import { DirSignalSource, FeedSignalSource, type SignalSource } from './signal-s
 export type { SignalSource };
 
 export class SignalWatcher implements SignalWatcherPort {
+  private polling = false;
   private timer: NodeJS.Timeout | null = null;
   private config: RadarConfig;
   private readonly sources: SignalSource[];
@@ -28,7 +29,7 @@ export class SignalWatcher implements SignalWatcherPort {
     this.stop();
     const interval = Math.max(10_000, this.config.pollIntervalMs || 300_000);
     this.timer = setInterval(() => {
-      void this.pollOnce();
+      void this.pollOnce().catch(() => console.warn('[kith] Signal polling failed'));
     }, interval);
     this.timer.unref();
   }
@@ -46,6 +47,12 @@ export class SignalWatcher implements SignalWatcherPort {
   }
 
   async pollOnce(): Promise<number> {
+    if (this.polling) return 0;
+    this.polling = true;
+    try { return await this.pollSources(); } finally { this.polling = false; }
+  }
+
+  private async pollSources(): Promise<number> {
     let emitted = 0;
     for (const source of this.sources) {
       emitted += await source.poll(this.config, this.onSignal);

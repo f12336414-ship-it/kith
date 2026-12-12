@@ -8,7 +8,7 @@ Kith 是一个单一入口、可持续演进的长期个人 AI 伙伴运行时�
   - 内置声明式 `CLI_PROVIDERS` 注册表（[src/contracts/cli-providers.ts](src/contracts/cli-providers.ts)），开箱支持 `agy`、`gemini`、`codex`、`claude`、`opencode` 及自定义 ACP CLI，按 preset 最小权限注入 API Key。
   - 通过 `EngineRegistry` + `RouterEngine` 支持 ACP CLI 与直连模型 API（Google / OpenAI / Anthropic / OpenAI-Compatible）按 Chat / Task 轨独立路由，支持新引擎热插拔注册。
 - **双轨并发与资源级细粒度锁**
-  - **Chat Lane（L0 只读隔离）**：单会话热驻留、四槽位上下文预算、水位线无感轮换、工具物理隔离。
+  - **Chat Lane（L0 只读隔离）**：总对话和各项工作分别保存上下文，按预算轮换热会话，隔离任务专用工具。
   - **Task Lanes（`fast` / `workspace` / `heavy`）**：默认 `heavy=1` 并发、字典序资源锁与 TTL 续期、人工审批暂停自动释放锁、启动崩溃对账（`needs_human_check`）。
 - **可追溯记忆与 Git 时光机**
   - `workspace/memory/` 使用原子写（`tmp -> fsync -> rename`）与独立 Git 仓库管理 `core.md`、`inbox.md`、`projects/*.md`，支持历史查看、Diff 与回滚。
@@ -28,7 +28,7 @@ Kith 是一个单一入口、可持续演进的长期个人 AI 伙伴运行时�
 
 ### 环境要求
 
-- **Node.js**：`>= 22.0.0`（项目使用内置 `node:sqlite`，已在 Node 24 验证）
+- **Node.js**：使用 22.16 及以上的 22.x 或 24 及以上版本，内置 `node:sqlite` 需支持 FTS5 全文检索。
 - **可选 L2 沙箱**：Windows 需 WSL2 + Ubuntu + Docker（默认镜像 `local/debian:13`，可通过环境变量覆盖）；Linux 直接调用本机 `docker`
 
 ### 安装与启动
@@ -54,6 +54,13 @@ http://127.0.0.1:3190
 
 > 首次打开页面会自动下发 `HttpOnly; SameSite=Strict` 会话 Cookie，所有 `/api/*` 与 `/api/events` 请求均受会话鉴权、Host 白名单与跨站防护保护。
 
+### 会话与首次连接
+
+- 总对话使用 `main`，每项工作使用独立的 `ws:<slug>`。切换工作时，当前页面分别保留草稿和附件。后台任务的回执会回到派发时确定的会话。
+- `/new` 在当前会话开启新话题，旧消息仍可查看。`/compact` 整理较早的对话，保留近期原文和工作状态。普通停止只影响当前回复，紧急停止会取消全局排队和运行中的任务。
+- QQ 与微信的普通消息默认进入总对话。QQ 扫码后，如果还没有授权用户，请在本地设置页点击“生成私聊配对码”，在 5 分钟内向机器人私聊发送 `/pair 配对码`。
+- 每个工作区同时只允许一个服务实例。首次用新版启动会自动升级 SQLite 至 v3，建议升级前在服务停止时备份整个 `workspace/`。控制台的导出只包括记忆、技能、工具和部分配置，不含数据库、附件或凭据。
+
 ### 常用命令
 
 | 命令 | 说明 |
@@ -71,6 +78,7 @@ http://127.0.0.1:3190
 | --- | --- | --- |
 | `KITH_PORT` | `3190` | Web UI 监听端口（强制绑定 `127.0.0.1`） |
 | `KITH_WORKSPACE_DIR` | `./workspace` | 数据工作区路径（与源码目录完全分离） |
+| `KITH_MAX_WARM_SESSIONS` | `1` | 可同时驻留的聊天会话数，范围 1 至 4，空闲约 15 分钟后释放 |
 | `KITH_WSL_DISTRO` | `Ubuntu` | Windows 下 L2 沙箱使用的 WSL2 发行版 |
 | `KITH_SANDBOX_IMAGE` | `local/debian:13` | L2 沙箱默认容器镜像 |
 | `KITH_MONITOR_NODE_IMAGE` | `node:24.13.0-bookworm-slim` | Node 监听脚本沙箱镜像 |
@@ -79,7 +87,7 @@ http://127.0.0.1:3190
 
 ## 分层架构速览
 
-所有依赖严格向内指向 `src/contracts/`，由 `src/main.ts` 作为唯一组合根装配，并由 `scripts/check-architecture.mjs` 在每次构建与测试时强制校验：
+所有依赖严格向内指向 `src/contracts/`，由 `src/main.ts` 作为唯一组合根装配，并由 `scripts/check-architecture.mjs` 在 `npm run check:arch` 和 `npm test` 中校验：
 
 ```text
 src/

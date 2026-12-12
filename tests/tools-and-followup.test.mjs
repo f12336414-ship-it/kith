@@ -44,8 +44,10 @@ test('LocalToolsInspector scans ~/.local/bin, workspace tools, skills, caches, i
       readSkill: () => null,
     };
     const inspector = new LocalToolsInspector(ws, skillLoader, { homeDir: home, cacheTtlMs: 60_000 });
-    const snap1 = inspector.inspect();
-    assert.ok(snap1.cliTools.some((t) => t.name === 'mycli' && t.source === 'user-bin'));
+    const snap1 = await inspector.inspect();
+    const localCli = snap1.cliTools.find((t) => t.name === 'mycli' && t.source === 'user-bin');
+    assert.ok(localCli);
+    assert.equal(localCli.version, undefined);
     assert.ok(snap1.workspaceTools.some((w) => w.name === 'custom-helper' && w.kind === 'dir'));
     assert.equal(snap1.skills[0]?.id, 'ops-skill');
     assert.match(inspector.formatSummary(), /mycli/);
@@ -54,9 +56,9 @@ test('LocalToolsInspector scans ~/.local/bin, workspace tools, skills, caches, i
     const bin2Path = path.join(userBin, bin2Name);
     fs.writeFileSync(bin2Path, process.platform === 'win32' ? '@echo off\r\necho 2.0\r\n' : '#!/bin/sh\necho "second 2.0"\n');
     if (process.platform !== 'win32') fs.chmodSync(bin2Path, 0o755);
-    assert.equal(inspector.inspect().cliTools.some((t) => t.name === 'secondcli'), false, 'Cached snapshot returns before invalidate');
+    assert.equal((await inspector.inspect()).cliTools.some((t) => t.name === 'secondcli'), false, 'Cached snapshot returns before invalidate');
     inspector.invalidate();
-    assert.equal(inspector.inspect().cliTools.some((t) => t.name === 'secondcli'), true, 'Invalidate clears cache');
+    assert.equal((await inspector.inspect()).cliTools.some((t) => t.name === 'secondcli'), true, 'Invalidate clears cache');
 
     const settings = new SettingsStore(ws);
     const bus = new EventBus();
@@ -111,7 +113,7 @@ test('TaskCompletionCoordinator triggers system ChatLane followup for ad-hoc tas
     const bus = new EventBus();
     const memory = new MemoryService(ws, storage.memory, bus, false);
     memory.init();
-    const tasks = new TaskStoreService(storage.tasks, bus, undefined, storage.workstreams);
+    const tasks = new TaskStoreService(storage.tasks, bus);
     const billing = new BillingService(storage.usage);
 
     const seenPrompts = [];
@@ -208,7 +210,7 @@ test('TaskLaneManager counts unique toolCallIds against maxToolSteps instead of 
     mem.init();
     const billing = new BillingService(store.usage);
     const locks = new ResourceLockManager(store.locks);
-    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+    const tasks = new TaskStoreService(store.tasks, bus);
     const activity = new WorkstreamActivityTracker({ eventBus: bus, artifacts: store.artifacts });
 
     let cancelCalls = 0;
@@ -280,7 +282,7 @@ test('TaskLaneManager recovers empty worker reply after denied tool call instead
     mem.init();
     const billing = new BillingService(store.usage);
     const locks = new ResourceLockManager(store.locks);
-    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+    const tasks = new TaskStoreService(store.tasks, bus);
     const activity = new WorkstreamActivityTracker({ eventBus: bus, artifacts: store.artifacts });
 
     let promptCount = 0;

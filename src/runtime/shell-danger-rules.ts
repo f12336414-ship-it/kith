@@ -174,3 +174,35 @@ export function classifyDangerousShellCommand(fullCommand: string): string | nul
   }
   return null;
 }
+
+
+const READ_ONLY_SHELL_TOOLS = new Set([
+  'arch', 'cat', 'df', 'du', 'find', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'head', 'hostname',
+  'id', 'ls', 'nproc', 'pwd', 'sort', 'stat', 'tail', 'type', 'uname', 'uniq', 'wc', 'whereis', 'which', 'whoami', 'true', 'false',
+]);
+const LOCAL_WRITE_TOOLS = new Set(['cp', 'mkdir', 'mv', 'rm', 'rmdir', 'touch']);
+
+export function classifyHostShellBoundary(command: string, allowsWrite: (target: string) => boolean): string | null {
+  for (const { text } of splitShellSegments(command)) {
+    const clean = stripSafeRedirects(text).trim();
+    if (!clean || HARMLESS_SUDO_PROBE_RE.test(clean) || /^echo\s+"PATH=\$PATH"$/.test(clean)) continue;
+    if (/[<>&(){}]/.test(stripQuoted(clean)) || /[$`]/.test(clean)) return '需确认包含动态求值或重定向的 Shell 命令';
+    const words = clean.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [];
+    const tool = words[0]?.toLowerCase() ?? '';
+    const args = words.slice(1);
+    if (/^command\s+-[vV]\s+[\w.-]+(?:\s+[\w.-]+)*$/.test(clean)) continue;
+    if (tool === 'echo' || tool === 'printf') continue;
+    if (tool === 'git' && /^(?:status|log|show|diff|rev-parse|ls-files)$/.test(args[0] ?? '') &&
+        !args.some((arg) => /^(?:--(?:ext-diff|textconv|output|exec-path)\b|-c$)/.test(arg))) continue;
+    if (READ_ONLY_SHELL_TOOLS.has(tool) &&
+        !args.some((arg) => /^(?:-(?:exec(?:dir)?|ok(?:dir)?|delete|fprint[fl]?|fls)|--(?:pre|hostname-bin|output|files0-from)|-o)(?:=|$)/.test(arg))) continue;
+    if (LOCAL_WRITE_TOOLS.has(tool)) {
+      const paths = args.filter((arg) => !arg.startsWith('-')).map((arg) => arg.replace(/^(['"])(.*)\1$/, '$2'));
+      const knownOptions = args.filter((arg) => arg.startsWith('-')).every((arg) => /^-(?:[afinpRrv]+|-)$/.test(arg));
+      if (knownOptions && paths.length && paths.every((target) => !/[?*[\]]/.test(target) && allowsWrite(target))) continue;
+      return '修改工作区外或无法确认位置的文件';
+    }
+    return '需确认无法验证副作用的 Shell 命令';
+  }
+  return null;
+}

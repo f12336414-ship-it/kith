@@ -464,7 +464,7 @@ test('Architecture extensions: SQLite schema versioning, single-item Workstream 
     mem.init();
     mem.writeProject('alpha', '# Alpha\n\n## 目标\nTest');
     mem.writeProject('beta', '# Beta\n\n## 目标\nTest');
-    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+    const tasks = new TaskStoreService(store.tasks, bus);
     const proactive = new ProactiveEngine(store.proactive, mem, { async notify() {} }, bus);
     let listAllCalls = 0;
     const trackedMem = new Proxy(mem, {
@@ -596,7 +596,7 @@ test('Round 3 security & cohesion regressions: write/read containment, per-task 
     mem.init();
     const billing = new BillingService(store.usage);
     const locks = new ResourceLockManager(store.locks);
-    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+    const tasks = new TaskStoreService(store.tasks, bus);
     const proactive = new ProactiveEngine(store.proactive, mem, { async notify() {} }, bus);
     const approvalGate = new TaskApprovalGate(store.tasks, store.approvals, locks, { async notify() {} }, bus, ws);
     const sbxCalls = [];
@@ -617,7 +617,7 @@ test('Round 3 security & cohesion regressions: write/read containment, per-task 
         evolution: { applyL1Skill: () => { throw new Error('unused'); }, validateAndRegisterL2Tool: async () => { throw new Error('unused'); } },
         proactive,
         loginPrompts: { request: async () => { throw new Error('unused'); } },
-        authorizeSandboxExec: (taskId, req) => approvalGate.authorizeSandboxToolCall(taskId, req),
+        authorizeToolCall: (taskId, name, input) => approvalGate.authorizeToolCall(taskId, name, input),
       })
     );
     const mcp = new KithMcpServer(toolSpecs);
@@ -893,7 +893,7 @@ test('AcpToolCallTracker and normalizeAcpPermissionRequest unwrap call_mcp_tool 
     options: opts,
   });
   assert.equal(isL0ChatPermissionAllowed(mailSendReq), false);
-  assert.equal(classifyDangerousPermission(mailSendReq), '高风险外部/删除工具');
+  assert.equal(classifyDangerousPermission(mailSendReq), '向外部发送邮件');
 
   // 3. Incremental ToolCallUpdate tracking preserves name/rawInput across sparse updates and cleans up on completion
   const tracker = new AcpToolCallTracker();

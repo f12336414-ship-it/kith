@@ -1,7 +1,6 @@
 import path from 'node:path';
 import type { PermissionRequest } from '../contracts/types.js';
-import { SENSITIVE_PATH_RE, classifyDangerousShellCommand } from './shell-danger-rules.js';
-
+import { SENSITIVE_PATH_RE, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
   'kith_memory_search',
   'kith_memory_save',
@@ -18,12 +17,7 @@ export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
   'kith_context_search',
   'kith_context_expand',
 ]);
-
-export const DEFAULT_TASK_AUTO_APPROVE_TOOLS: ReadonlySet<string> = new Set([
-  ...DEFAULT_CHAT_INTERNAL_TOOLS,
-  'kith_register_l2_tool',
-]);
-
+export const DEFAULT_TASK_AUTO_APPROVE_TOOLS = DEFAULT_CHAT_INTERNAL_TOOLS;
 const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
 const FORBIDDEN_WORKSPACE_ROOTS = new Set([
   'config',
@@ -36,11 +30,13 @@ const FORBIDDEN_WORKSPACE_ROOTS = new Set([
   'kith.db-wal',
   'kith.db-shm',
 ]);
+const WATCHDOG_PATH_RE = /(?:^|[\\/])src[\\/]watchdog(?:[\\/]|$)/i;
 const VALID_TOOL_ID_RE = /^[a-zA-Z0-9._:/-]+$/;
 const SAFE_PATH_CHARS_RE = /^[\p{L}\p{N}._:\\/ -]+$/u;
 const PATH_INPUT_KEY_SET = new Set([
   'path', 'file_path', 'filepath', 'target', 'targetfile', 'targetpath',
   'destination', 'absolutepath', 'workdir', 'cwd', 'dir', 'directory', 'searchpath',
+  'paths', 'files', 'source', 'src', 'dest', 'old_path', 'new_path', 'oldpath', 'newpath',
 ]);
 
 export function parseToolIdentifier(rawToolName: string): { server: string | null; tool: string } | null {
@@ -126,10 +122,12 @@ function isPathAllowedWithinRoots(
   rawPath: string,
   baseDir: string,
   allowedRoots: readonly string[],
-  workspaceDir?: string
+  workspaceDir?: string,
+  canonicalizePath?: (target: string) => string
 ): boolean {
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.startsWith('~')) return false;
+  if (process.platform !== 'win32' && /^(?:[A-Za-z]:|\\\\)/.test(trimmed)) return false;
   if (SENSITIVE_PATH_RE.test(trimmed)) return false;
   if (process.platform === 'win32' && trimmed.startsWith('/') && !/^[a-zA-Z]:/.test(trimmed)) {
     return false;
@@ -139,7 +137,14 @@ function isPathAllowedWithinRoots(
   return allowedRoots.some((root) => {
     const absRoot = path.resolve(root);
     const forbidTop = Boolean(absWs && absRoot === absWs);
-    return isInsideRoot(resolved, absRoot, forbidTop);
+    if (!isInsideRoot(resolved, absRoot, forbidTop)) return false;
+    try {
+      const actual = canonicalizePath?.(resolved) ?? resolved;
+      const actualRoot = canonicalizePath?.(absRoot) ?? absRoot;
+      return !SENSITIVE_PATH_RE.test(actual) && !WATCHDOG_PATH_RE.test(actual) && isInsideRoot(actual, actualRoot, forbidTop);
+    } catch {
+      return false;
+    }
   });
 }
 
@@ -153,7 +158,7 @@ export function isL0ChatPermissionAllowed(
   allowedChatTools: ReadonlySet<string> = DEFAULT_CHAT_INTERNAL_TOOLS,
   allowedChatMcpServers: ReadonlySet<string> = new Set(),
   allowedReadRoots?: readonly string[],
-  workspaceDir?: string
+  workspaceDir?: string, canonicalizePath?: (target: string) => string
 ): boolean {
   if (req.kind && MUTATING_KINDS.has(req.kind)) return false;
   if (isExactInternalTool(req, allowedChatTools)) return true;
@@ -163,7 +168,7 @@ export function isL0ChatPermissionAllowed(
     const paths = extractTargetPathList(req);
     if (allowedReadRoots && allowedReadRoots.length > 0 && paths.length > 0) {
       const baseDir = allowedReadRoots[0];
-      return paths.every((p) => isPathAllowedWithinRoots(p, baseDir, allowedReadRoots, workspaceDir));
+      return paths.every((p) => isPathAllowedWithinRoots(p, baseDir, allowedReadRoots, workspaceDir, canonicalizePath));
     }
     return true;
   }
@@ -196,7 +201,7 @@ export function resolveSafeSandboxWorkDir(
     throw new Error(`Sandbox workDir must stay inside a subdirectory of workspace: ${raw ?? fallbackSubdir}`);
   }
   const topSeg = rel.split(/[\\/]/)[0]?.toLowerCase() ?? '';
-  if (!topSeg || FORBIDDEN_WORKSPACE_ROOTS.has(topSeg)) {
+  if (!topSeg || FORBIDDEN_WORKSPACE_ROOTS.has(topSeg) || SENSITIVE_PATH_RE.test(rel)) {
     throw new Error(`Sandbox workDir cannot mount sensitive workspace folder '${topSeg || '/'}'.`);
   }
   return target;
@@ -205,7 +210,8 @@ export function resolveSafeSandboxWorkDir(
 export function resolveSafeWorkerCwd(
   workspaceDir: string,
   requestedCwd: string | undefined,
-  extraAllowedRoots: readonly string[] = []
+  extraAllowedRoots: readonly string[] = [],
+  canonicalizePath?: (target: string) => string
 ): string {
   const root = path.resolve(workspaceDir);
   const raw = requestedCwd?.trim();
@@ -217,9 +223,28 @@ export function resolveSafeWorkerCwd(
     throw new Error(`Worker cwd must stay inside workspace: ${raw}`);
   }
   const target = isExternalAbsoluteOrHomePath(raw) ? path.resolve(raw) : path.resolve(root, raw);
-  if (isInsideRoot(target, root, true)) return target;
-  if (extraAllowedRoots.some((extra) => isInsideRoot(target, extra, false))) return target;
+  const actual = canonicalizePath?.(target) ?? target;
+  for (const allowed of [root, ...extraAllowedRoots]) {
+    const actualRoot = canonicalizePath?.(allowed) ?? allowed;
+    if (isInsideRoot(target, allowed, allowed === root) && isInsideRoot(actual, actualRoot, allowed === root)) return actual;
+  }
   throw new Error(`Worker cwd must stay inside workspace or allowed worktree: ${raw}`);
+}
+
+export function getManagedTaskTool(toolName: string): string | undefined {
+  const parsed = parseToolIdentifier(toolName);
+  if (!parsed || (parsed.server && parsed.server !== 'kith-core')) return undefined;
+  return ['kith_sandbox_exec', 'kith_send_email', 'kith_register_l2_tool'].includes(parsed.tool) ? parsed.tool : undefined;
+}
+
+const READ_ONLY_INTERNAL_TOOLS = new Set([
+  'kith_memory_search', 'kith_context_search', 'kith_context_expand', 'kith_inspect_task',
+  'kith_read_skill', 'kith_email_accounts', 'kith_email_list', 'kith_email_read',
+]);
+
+export function permissionMayHaveSideEffects(req: PermissionRequest): boolean {
+  if (req.kind === 'read' || req.kind === 'search') return false;
+  return !isExactInternalTool(req, READ_ONLY_INTERNAL_TOOLS);
 }
 
 export function classifyDangerousPermission(
@@ -227,71 +252,47 @@ export function classifyDangerousPermission(
   allowedInternalTools: ReadonlySet<string> = DEFAULT_TASK_AUTO_APPROVE_TOOLS,
   allowedWriteRoots?: readonly string[],
   workspaceDir?: string,
-  workstreamSandboxDir?: string
+  cwd?: string,
+  canonicalizePath?: (target: string) => string
 ): string | null {
-  const parsed = parseToolIdentifier(req.toolName);
-  if (parsed && (parsed.tool === 'kith_sandbox_exec' || parsed.tool === 'sandbox_exec')) {
-    const rawDir = req.rawInput && typeof req.rawInput === 'object' ? (req.rawInput as Record<string, unknown>).workDir : undefined;
-    if (workstreamSandboxDir && workspaceDir && typeof rawDir === 'string' && rawDir.trim() && !isSensitivePathAccess(req)) {
-      try {
-        const resolved = resolveSafeSandboxWorkDir(workspaceDir, rawDir);
-        if (isInsideRoot(resolved, path.resolve(workstreamSandboxDir), false)) return null;
-      } catch {
-        // Fall through to require explicit approval when workDir fails validation.
-      }
-    }
-    const allowNet = Boolean(
-      req.rawInput && typeof req.rawInput === 'object' && (req.rawInput as Record<string, unknown>).allowNetwork
-    );
-    return allowNet ? '沙箱命令执行（启用网络）' : '沙箱命令执行';
+  const tool = getManagedTaskTool(req.toolName);
+  if (tool === 'kith_sandbox_exec') {
+    if (isSensitivePathAccess(req)) return '访问敏感凭据/系统认证文件';
+    const raw = req.rawInput as Record<string, unknown> | undefined;
+    return raw?.allowNetwork ? '沙箱命令执行（启用网络）' : '沙箱命令执行';
   }
+  if (tool === 'kith_send_email') return '向外部发送邮件';
+  if (tool === 'kith_register_l2_tool') return '沙箱验证并安装工具';
   if (isExactInternalTool(req, allowedInternalTools)) return null;
 
+  const targetPaths = extractTargetPathList(req);
+  const targetScope = targetPaths.join(' ') + ' ' + req.title;
   if (req.kind === 'read' || req.kind === 'search') {
     return isSensitivePathAccess(req) ? '访问敏感凭据/系统认证文件' : null;
   }
-  const targetPaths = extractTargetPathList(req);
-  if (req.kind === 'delete') {
-    const baseDir = allowedWriteRoots?.[0] ?? workspaceDir ?? workstreamSandboxDir;
-    if (
-      workstreamSandboxDir &&
-      baseDir &&
-      targetPaths.length > 0 &&
-      !isSensitivePathAccess(req) &&
-      targetPaths.every((p) => isPathAllowedWithinRoots(p, baseDir, [workstreamSandboxDir], workspaceDir))
-    ) {
-      return null;
-    }
-    return '删除文件/资源操作';
-  }
 
-  const targetScope = `${targetPaths.join(' ')} ${req.title}`;
-  if (req.kind === 'edit' || req.kind === 'move') {
+  const roots = allowedWriteRoots ?? (workspaceDir ? [workspaceDir] : []);
+  const base = cwd ?? roots[0];
+  const allowedPath = (target: string) => base
+    ? isPathAllowedWithinRoots(target, base, roots, workspaceDir, canonicalizePath)
+    : !isExternalAbsoluteOrHomePath(target) && !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(target);
+  if (req.kind === 'edit' || req.kind === 'move' || req.kind === 'delete') {
     if (/(?:^|[\\/])src[\\/]watchdog(?:[\\/]|$)/i.test(targetScope) || SENSITIVE_PATH_RE.test(targetScope)) {
       return '修改受保护文件';
     }
-    if (allowedWriteRoots && allowedWriteRoots.length > 0) {
-      const baseDir = allowedWriteRoots[0];
-      if (
-        targetPaths.length === 0 ||
-        !targetPaths.every((p) => isPathAllowedWithinRoots(p, baseDir, allowedWriteRoots, workspaceDir))
-      ) {
-        return '修改工作区外或受保护目录文件';
-      }
-    } else if (
-      targetPaths.some((p) => isExternalAbsoluteOrHomePath(p) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(p))
-    ) {
-      return '修改工作区外绝对路径文件';
-    }
-  }
-  if (
-    !/\s/.test(req.toolName) &&
-    /^(?:.*[_-])?(?:publish|delete|remove|drop|destroy|purge|wipe|send_email|send_message|post_tweet|submit_payment|checkout|transfer)(?:[_-].*)?$/i.test(
-      req.toolName
-    )
-  ) {
-    return '高风险外部/删除工具';
+    if (targetPaths.length === 0 || !targetPaths.every(allowedPath)) return '修改工作区外或受保护目录文件';
+    if (req.kind === 'delete') return '删除文件/资源操作';
   }
 
-  return classifyDangerousShellCommand(extractCommandText(req));
+  const command = extractCommandText(req);
+  const dangerous = classifyDangerousShellCommand(command);
+  if (dangerous) return dangerous;
+  if (!/\s/.test(req.toolName) &&
+      /^(?:.*[_-])?(?:publish|delete|remove|drop|destroy|purge|wipe|send_email|send_message|post_tweet|submit_payment|checkout|transfer)(?:[_-].*)?$/i.test(req.toolName)) {
+    return '高风险外部/删除工具';
+  }
+  if (req.kind === 'execute' || command !== req.toolName) {
+    return classifyHostShellBoundary(command, allowedPath);
+  }
+  return null;
 }

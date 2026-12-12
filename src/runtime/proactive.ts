@@ -34,10 +34,10 @@ export class ProactiveEngine {
     private readonly notifier: NotifierPort,
     private readonly eventBus: EventBusPort,
     private readonly config: QuietGateConfig = DEFAULT_QUIET_GATE,
-    private onWakeup?: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean> | boolean
+    private onWakeup?: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean | 'defer'> | boolean | 'defer'
   ) {}
 
-  setWakeupHandler(handler: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean> | boolean): void {
+  setWakeupHandler(handler: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean | 'defer'> | boolean | 'defer'): void {
     this.onWakeup = handler;
   }
 
@@ -109,12 +109,20 @@ export class ProactiveEngine {
     this.reflectionTimer.unref();
   }
 
+  private flushing = false;
+
   async checkTransitionWindow(now = new Date()): Promise<ProactiveItem[]> {
+    if (this.flushing) return [];
+    this.flushing = true;
+    try { return await this.flushDue(now); } finally { this.flushing = false; }
+  }
+
+  private async flushDue(now: Date): Promise<ProactiveItem[]> {
     const due = this.repo.listDueWakeups(now.toISOString());
     for (const w of due) {
-      this.repo.clearWakeWhen(w.topicKey);
-      if (await this.onWakeup?.(w)) continue;
-      await this.ingestSignal(
+      const disposition = await this.onWakeup?.(w);
+      if (disposition === 'defer') continue;
+      if (!disposition) await this.ingestSignal(
         {
           signalKey: `wakeup:${w.topicKey}:${w.wakeAtIso}`,
           source: 'wake_when',
@@ -126,13 +134,15 @@ export class ProactiveEngine {
         },
         now
       );
+      this.repo.clearWakeWhen(w.topicKey, w.wakeAtIso);
     }
 
     const flushed: ProactiveItem[] = [];
     while (this.pendingTransitionQueue.length > 0) {
       if (this.isQuietHours(now) || !this.hasDailyBudget(now)) break;
-      const next = this.pendingTransitionQueue.shift()!;
+      const next = this.pendingTransitionQueue[0];
       await this.deliverItem(next, now);
+      this.pendingTransitionQueue.shift();
       flushed.push(next);
     }
     return flushed;

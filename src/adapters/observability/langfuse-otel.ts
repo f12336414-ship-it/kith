@@ -39,7 +39,7 @@ function metaAttrs(meta: Record<string, unknown>): OtelAttr[] {
   return out;
 }
 
-export function buildOtelTracesPayload(trace: TurnTracePayload): Record<string, unknown> {
+export function buildOtelTracesPayload(trace: TurnTracePayload) {
   const traceId = normalizeOtelTraceId(trace.traceId);
   const rootSpanId = crypto.randomBytes(8).toString('hex');
   const traceName = trace.name || (trace.lane === 'task' ? 'Kith Task' : 'Kith Chat');

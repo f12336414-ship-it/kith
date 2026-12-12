@@ -881,7 +881,7 @@ test('TaskLaneManager exports full Task Lane traces with assembled prompt and to
     mem.init();
     const billing = new BillingService(store.usage);
     const locks = new ResourceLockManager(store.locks);
-    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+    const tasks = new TaskStoreService(store.tasks, bus);
     const exportedTraces = [];
     const stubObs = {
       getTraceUrl: () => undefined,

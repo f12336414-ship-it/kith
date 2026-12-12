@@ -44,12 +44,18 @@ export async function runContextExpand(
   input: ContextExpandInput
 ): Promise<ContextExpandResult> {
   const target = messageRepo.getById?.(input.messageId);
-  if (!target) return { found: false };
+  if (!target || normalizeScopeId(input.scopeId) !== (target.scopeId ?? DEFAULT_CHAT_SCOPE)) return { found: false };
   const neighbors = messageRepo.listAround?.(input.messageId, input.around ?? 1) ?? [];
   let artifactContent: string | undefined;
+  let nextOffset: number | undefined;
+  const offset = Math.max(0, Math.trunc(input.offset ?? 0));
   if (target.artifactPath) {
     const rawArt = maintenance.readArtifact(target.artifactPath);
-    if (rawArt) artifactContent = redactSecrets(rawArt).slice(0, 4000);
+    if (rawArt) {
+      const safe = redactSecrets(rawArt);
+      artifactContent = safe.slice(offset, offset + 4000);
+      if (offset + 4000 < safe.length) nextOffset = offset + 4000;
+    }
   }
   return {
     found: true,
@@ -59,7 +65,7 @@ export async function runContextExpand(
       role: target.role,
       content: `[历史引用 · ${target.createdAt.slice(0, 16).replace('T', ' ')}] ${redactSecrets(target.content)}`,
       artifactPath: target.artifactPath,
-      ...(artifactContent ? { artifactContent } : {}),
+      ...(artifactContent ? { artifactContent, nextOffset } : {}),
       createdAt: target.createdAt,
     },
     neighbors: neighbors.map((n) => ({

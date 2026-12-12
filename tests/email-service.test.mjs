@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import nodemailer from 'nodemailer';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
@@ -14,6 +15,10 @@ import { sanitizeEmails } from '../dist/adapters/config/email-settings.js';
 import { OAuthManager } from '../dist/adapters/config/oauth-manager.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { EmailService } from '../dist/adapters/email/email-service.js';
+import { defaultEmailClientFactory } from '../dist/adapters/email/email-client-factory.js';
+import { MAX_EMAIL_ACCOUNTS } from '../dist/contracts/email-types.js';
+import { WorkstreamMonitorRunner } from '../dist/runtime/workstream-monitor.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { AuthService } from '../dist/runtime/auth-service.js';
@@ -398,7 +403,7 @@ test('Email tools obey Chat/Task lane isolation, approval gate, DLP redaction, a
     assert.equal(isL0ChatPermissionAllowed({ sessionId: 's', toolName: 'kith_email_list', title: 'list', kind: 'other', options: [] }), true);
     assert.equal(isL0ChatPermissionAllowed({ sessionId: 's', toolName: 'kith_send_email', title: 'send', kind: 'other', options: [] }), false);
     assert.equal(classifyDangerousPermission({ sessionId: 's', toolName: 'kith_email_read', title: 'read', kind: 'other', options: [] }), null);
-    assert.equal(classifyDangerousPermission({ sessionId: 's', toolName: 'kith_send_email', title: 'send', kind: 'other', options: [] }), '高风险外部/删除工具');
+    assert.equal(classifyDangerousPermission({ sessionId: 's', toolName: 'kith_send_email', title: 'send', kind: 'other', options: [] }), '向外部发送邮件');
 
     const readSpec = specs.find((s) => s.name === 'kith_email_read');
     const readOut = await readSpec.execute({ uid: 105 });
@@ -525,10 +530,145 @@ test('WebChannel /api/emails supports multi-account bind, default switch, live t
   });
 });
 
+test('mail transports require STARTTLS when configured for a non-implicit TLS connection', (t) => {
+  const old = nodemailer.createTransport;
+  const smtp = [];
+  nodemailer.createTransport = (options) => {
+    smtp.push(options);
+    return { verify: async () => true, close() {} };
+  };
+  t.after(() => { nodemailer.createTransport = old; });
+  const account = {
+    email: 'owner@example.invalid', imapHost: 'imap.example.invalid', imapPort: 143, imapSecure: false,
+    smtpHost: 'smtp.example.invalid', smtpPort: 587, smtpSecure: false,
+  };
+  assert.equal(defaultEmailClientFactory.createImapClient(account, 'dummy').options.doSTARTTLS, true);
+  assert.equal(defaultEmailClientFactory.createImapClient({ ...account, imapSecure: true }, 'dummy').options.doSTARTTLS, undefined);
+  defaultEmailClientFactory.createSmtpTransport(account, 'dummy');
+  defaultEmailClientFactory.createSmtpTransport({ ...account, smtpSecure: true }, 'dummy');
+  assert.deepEqual(smtp.map(({ secure, requireTLS }) => [secure, requireTLS]), [[false, true], [true, false]]);
+});
+
+test('an email account beyond the limit cannot overwrite a previously saved password', async () => {
+  const ws = await withTempWs(async (workspace) => {
+    const settings = new SettingsStore(workspace);
+    const secrets = new SecretsStore(workspace);
+    const rows = Array.from({ length: MAX_EMAIL_ACCOUNTS }, (_, n) => ({
+      email: 'mail' + n + '@example.invalid', provider: 'custom',
+      imapHost: 'imap.example.invalid', smtpHost: 'smtp.example.invalid',
+    }));
+    const before = settings.update({ emails: rows });
+    const last = before.emails.at(-1);
+    secrets.set(last.secretKey, 'previous dummy password');
+    const route = createEmailRoutes({ settings, secrets, email: {} });
+    await assert.rejects(route.handle({
+      method: 'POST',
+      url: new URL('http://127.0.0.1/api/emails'),
+      readJson: async () => ({
+        account: { ...rows[0], email: 'new@example.invalid' }, password: 'different dummy password',
+      }),
+      sendJson: () => assert.fail('over-limit additions cannot report success'),
+    }), (error) => error.statusCode === 409);
+    assert.equal(secrets.get(last.secretKey), 'previous dummy password');
+    assert.deepEqual(settings.get().emails, before.emails);
+  });
+  assert.equal(ws, undefined);
+});
+
+test('email monitor pages all new UIDs, retries unacknowledged results after restart, and re-baselines UIDVALIDITY', async () => {
+  await withTempWs(async (workspace) => {
+    const config = sanitizeEmails([{
+      email: 'owner@example.invalid', provider: 'custom', imapHost: 'imap.example.invalid', smtpHost: 'smtp.example.invalid',
+    }]);
+    const accounts = { get: () => ({ emails: config, network: { proxyUrl: '' } }) };
+    const key = 'email-monitor:inbox-watch:' + config[0].id + ':INBOX';
+    let uids = Array.from({ length: 80 }, (_, i) => i + 1);
+    let uidNext = 81;
+    let uidValidity = 1n;
+    let failedPage = false;
+    const fetched = [];
+    const service = new EmailService(accounts, { get: () => 'dummy' }, {
+      createImapClient: () => ({
+        get mailbox() { return { exists: uids.length, uidNext, uidValidity }; },
+        async connect() {},
+        async logout() {},
+        async getMailboxLock(_folder, { readOnly }) {
+          assert.equal(readOnly, true);
+          return { release() {} };
+        },
+        async search(query, options) {
+          assert.equal(options.uid, true);
+          const [from, through] = query.uid.split(':').map(Number);
+          return uids.filter((uid) => uid >= from && uid <= through).reverse();
+        },
+        async fetchAll(batch, _query, options) {
+          assert.equal(options.uid, true);
+          fetched.push(batch);
+          if (failedPage && batch[0] === 131) throw new Error('synthetic later page failure');
+          return batch.map((uid) => ({ uid, envelope: { subject: 'Customer message ' + uid } }));
+        },
+      }),
+    });
+    const dbName = path.join(workspace, 'isolated.db');
+    let store = createSqliteStorage(dbName, workspace);
+    let accept = false;
+    const delivered = [];
+    const notices = [];
+    const createRunner = () => new WorkstreamMonitorRunner({
+      workspaceDir: workspace, sandbox: {}, proactiveRepo: store.proactive, email: service,
+      listMonitorTargets: () => [{
+        slug: 'inbox-watch', status: 'active', autonomy: 'full', monitor: 'builtin:email', monitorIntervalSec: 1, isRunning: false,
+      }],
+      onTrigger: (_slug, _summary, data) => {
+        if (accept) delivered.push(data.messages.map(({ uid }) => uid));
+        return accept;
+      },
+      onDirectNotify: (_slug, _title, body) => notices.push(body),
+    });
+    try {
+      let runner = createRunner();
+      assert.equal(await runner.tick(0), 0);
+      assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).throughUid, 80);
+      uids.push(...Array.from({ length: 105 }, (_, i) => 81 + i));
+      uidNext = 186;
+      failedPage = true;
+      assert.equal(await runner.tick(1000), 0);
+      assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).throughUid, 80);
+      failedPage = false;
+      assert.equal(await runner.tick(2000), 0);
+      assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).throughUid, 80);
+      assert.deepEqual(fetched.slice(-3).map((batch) => batch.length), [50, 50, 5]);
+      assert.equal(notices.length, 0);
+
+      store.close();
+      store = createSqliteStorage(dbName, workspace);
+      runner = createRunner();
+      accept = true;
+      assert.equal(await runner.tick(3000), 1);
+      assert.deepEqual(delivered[0], Array.from({ length: 105 }, (_, i) => 81 + i));
+      assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).throughUid, 185);
+      assert.equal(notices.length, 1);
+      uids = uids.filter((uid) => uid < 178);
+      assert.equal(await runner.tick(4000), 0);
+      assert.equal(notices.length, 1);
+
+      uidValidity = 2n;
+      uids = [1, 2];
+      uidNext = 3;
+      assert.equal(await runner.tick(5000), 0);
+      assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).uidValidity, '2');
+      uids.push(3);
+      uidNext = 4;
+      assert.equal(await runner.tick(6000), 1);
+      assert.deepEqual(delivered[1], [3]);
+    } finally {
+      store.close();
+    }
+  });
+});
+
 test('builtin:email suppresses AI wakeup for automated invoice/noreply emails while keeping 0-token direct notify', async () => {
   const { runBuiltinEmailMonitor, isLowValueAutomatedEmail } = await import('../dist/runtime/builtin-email-monitor.js');
-  const { WorkstreamMonitorRunner } = await import('../dist/runtime/workstream-monitor.js');
-  const { createSqliteStorage } = await import('../dist/adapters/storage/sqlite-database.js');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-emailmon-'));
   try {
     const store = createSqliteStorage(path.join(tmp, 'kith.db'), tmp);
@@ -540,7 +680,14 @@ test('builtin:email suppresses AI wakeup for automated invoice/noreply emails wh
     let callIdx = 0;
     const mockEmail = {
       listAccounts: () => [{ id: 'acc_qq', email: 'me@qq.com', label: 'QQ', hasPassword: true, provider: 'qq', imapHost: 'imap.qq.com', imapPort: 993, smtpHost: 'smtp.qq.com', smtpPort: 465, isDefault: true, secure: true }],
-      listMessages: async () => ({ account: 'me@qq.com', folder: 'INBOX', messages: mailLists[Math.min(callIdx++, mailLists.length - 1)] }),
+      pollInbox: async (_accountId, cursor) => {
+        const rows = mailLists[Math.min(callIdx++, mailLists.length - 1)];
+        return {
+          cursor: { mailboxId: 'mock', uidValidity: '1', throughUid: rows.at(-1).uid },
+          baseline: !cursor,
+          messages: cursor ? rows.filter((row) => row.uid > cursor.throughUid) : [],
+        };
+      },
     };
 
     assert.equal(isLowValueAutomatedEmail({ from: 'microsoft-noreply@microsoft.com', subject: 'Invoice' }), true);

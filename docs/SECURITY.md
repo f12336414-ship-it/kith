@@ -13,7 +13,7 @@ Kith 面向本机个人运行环境设计，按照「默认最小权限、物理
   - `POST /api/channels/qqbot/webhook` 豁免浏览器 Cookie，强制走 Ed25519 签名验证。
 - **跨站与请求体校验**：
   - 变更类请求（`POST`/`PUT`/`PATCH`/`DELETE`）及 SSE（`GET /api/events`）强制检查 `Origin` 与 `Sec-Fetch-Site`（拒绝 `cross-site` 与跨端口 `same-site`）。
-  - 非空 JSON 请求强制 `Content-Type: application/json`（否则 `415`），请求体上限 1MB（否则 `413`），非法 JSON 或非法 `%` 路径参数统一返回 `400`。
+  - 非空 JSON 请求强制 `Content-Type: application/json`（否则 `415`），普通请求体上限为 1 MiB，`/api/chat/send` 为 16 MiB（最多 4 个附件，单个 6 MiB，合计 11 MiB），超限返回 `413`，非法 JSON 或非法 `%` 路径参数统一返回 `400`。
 - **SSE 输出脱敏与裁剪**：`task.completed` 事件在 SSE 推送前剥离 `rawOutput`，仅推送精简 `receipt`。
 
 ## 2. Chat / Task 双轨物理工具隔离
@@ -21,7 +21,7 @@ Kith 面向本机个人运行环境设计，按照「默认最小权限、物理
 实现位置：[kith-mcp-server.ts](../src/adapters/capabilities/kith-mcp-server.ts)、[model-provider-engine.ts](../src/adapters/engines/llm/model-provider-engine.ts)、[chat-lane.ts](../src/runtime/chat-lane.ts)
 
 - **MCP 双端点与分令牌隔离**：
-  - Chat Lane 仅获得 `/mcp/chat` 与 `chatToken`，物理上不注册 `kith_sandbox_exec`、`kith_register_l2_tool` 等 Task 专用工具。
+  - Chat Lane 仅获得 `/mcp/chat` 与 `chatToken`，物理上不注册 `kith_sandbox_exec`、`kith_register_l2_tool`、`kith_send_email` 等 Task 专用工具。
   - Task Lane 每个活跃任务在启动时由 `KithMcpServer` 签发独立的**单任务作用域令牌**（绑定 `taskId`），任务结束、取消或销毁时立即吊销，无法重放。
 - **ModelProviderEngine 同步收敛**：
   - 严格按 `options.lane` 过滤内置工具集，每次工具调用强制经由 `options.onPermission` 校验。
@@ -37,13 +37,14 @@ Kith 面向本机个人运行环境设计，按照「默认最小权限、物理
   - `read`/`search` 命中敏感路径黑名单（`.env*`、`secrets.env`、`auth-profiles`、`antigravity-oauth-token`、`oauth_creds.json`、`.credentials.json`、`.ssh/*`、`.aws/*`、`.git-credentials`、`.netrc`、`.npmrc`、`.pypirc`、`.docker/config.json`、`gh/hosts.yml`、`.kube/config`、`kith.db*`、`/etc/shadow`、`/etc/sudoers`）一律拒绝，且白名单限定在 `chatRoDir` 与工作区非敏感子目录内。
 - **L1 Task 写边界与 `cwd` 约束**：
   - Worker `payload.cwd` 必须通过 `resolveSafeWorkerCwd` 校验，限定在工作区非敏感目录或受控 `.kith-worktrees/` 内。
-  - Task Lane 的 `edit`/`move` 若目标路径超出允许写入根目录、命中工作区敏感目录或指向 `src/watchdog/`，强制进入人工审批。
+  - 工作区外的写入和删除操作需要审批。涉及敏感凭据或修改 `src/watchdog/` 的受保护操作直接拒绝。路径校验同时检查实际文件位置。
   - Shell 危险命令检测保留对引号包裹敏感路径的检查（阻断 `rg "." "workspace/config/secrets.env"` 类绕过）。
 - **无条件沙箱审批（不依赖外部引擎配合）**：
   - 无论任务经由 `payload.sandboxCommand`、`ModelProviderEngine` 还是跳过 `onPermission` 直接调用 MCP `kith_sandbox_exec` 的外部 ACP CLI，均强制经过 `TaskApprovalGate`。
-  - 审批通过后仅签发与 `(taskId, canonicalWorkDir, allowNetwork, command)` 精确绑定的一次性短期票据（30s TTL，使用即销毁），避免合法引擎重复弹窗同时防止参数篡改与无任务上下文调用。
+  - 沙箱执行、L2 工具安装和对外发信在实际调用前检查任务状态及审批。引擎预先申请的许可绑定任务、工具及规范化后的完整参数，30 秒有效且只能使用一次。更改收件人、正文、工作目录或网络选项后须重新审批。
+  - 诊断和脚本监控也通过受控任务申请执行。中断的审批和可能已经执行外部操作的任务需人工核实，避免重启后重复执行。
 - **防伪造审批卡片**：
-  - 审批标题忽略智能体自填的 `rawInput.toolSummary`，完全由服务端按危险分类、网络状态（`net=ON/OFF`）、相对工作目录与真实命令/路径构造；前端卡片同步直观展示 `workDir`、`cwd`、`path` 与网络状态。
+  - 审批标题忽略智能体自填的 `rawInput.toolSummary`，完全由服务端按危险分类、网络状态（`net=ON/OFF`）、相对工作目录与真实命令/路径构造；审批卡片可展开查看脱敏后的操作参数。
 
 ## 4. L2 WSL2 Docker 沙箱加固
 
@@ -58,8 +59,13 @@ Kith 面向本机个人运行环境设计，按照「默认最小权限、物理
   - `resolveSafeSandboxWorkDir` 禁止挂载工作区根目录及 `config`、`auth-profiles`、`.git`、`archive`、`channels`、`secrets.env`、`kith.db*`。
 - **容器最小特权**：固定启用 `--read-only`、`--cap-drop=ALL`、`--security-opt no-new-privileges`、`--tmpfs /tmp:rw,noexec,nosuid,size=128m`、`--cpus`、`--memory`、`--pids-limit`，默认 `--network=none`（Workstream monitor 同样默认断网，需显式配置 `monitorNetwork: true`）。
 
+### 演化验证
+
+L2 脚本先在暂存目录验证，检查通过且脚本内容未变后才发布。L3 记录通过验证的提交，审批合并前重新检查主分支、工作树和已验证提交。看门狗按本次启动标识和超时判断健康状态，仅在受跟踪文件干净且已记录的稳定提交为当前提交的第一父提交时回滚。
+
 ## 5. 凭据与秘密隔离
 
-- 所有密钥存储于 `workspace/config/secrets.env`（被 `.gitignore` 与 `WorkspaceBackup` 排除），接口仅返回脱敏掩码。
+- QQ 首次绑定需要在本机生成一次性配对码并在私聊中确认，群消息不能认领账号。邮箱关闭直连 TLS 时强制通过 STARTTLS 升级后再认证。
+- 服务密钥存放在 `workspace/config/secrets.env`，工作区导出不包含该文件。登录状态、微信收件记录和数据库仍可能含个人信息，应限制整个 `workspace/` 的访问权限。
 - 子进程环境由 `buildMinimalChildEnv` 按当前 ACP preset 的 `apiKeySecrets` 最小权限注入，不会把无关厂商密钥透传给其它 CLI。
 - 内核 `redactSecrets` 对用户输入、模型输出、任务回执与审批落库做双向脱敏。

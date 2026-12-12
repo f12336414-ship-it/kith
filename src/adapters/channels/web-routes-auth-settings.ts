@@ -32,7 +32,7 @@ export interface AuthRouteService {
     authStatus: AuthStatusInfo;
     profiles: AuthProfileInfo[];
   }>;
-  deleteAuthProfile(preset: AcpPreset, profileId: string): { deleted: boolean; profiles: AuthProfileInfo[] };
+  deleteAuthProfile(preset: AcpPreset, profileId: string): Promise<{ deleted: boolean; profiles: AuthProfileInfo[] }>;
   probeNetwork(proxyUrl?: string): Promise<{ ok: boolean; latencyMs: number; detail: string; actionHint?: string }>;
   listMaskedSecrets(): MaskedSecretInfo[];
   setSecret(key: string, value: string): Promise<void>;
@@ -98,7 +98,7 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
       }
       if (method === 'DELETE' && /^\/api\/auth\/profiles\/[^/]+\/[^/]+$/.test(p)) {
         const parts = p.split('/');
-        sendJson(200, deps.auth.deleteAuthProfile(decodePathParam(parts[4]) as AcpPreset, decodePathParam(parts[5])));
+        sendJson(200, await deps.auth.deleteAuthProfile(decodePathParam(parts[4]) as AcpPreset, decodePathParam(parts[5])));
         return true;
       }
       if (method === 'POST' && p === '/api/auth/oauth/start') {
@@ -163,7 +163,7 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
       if (method === 'GET' && p === '/api/tools') {
         const refresh = url.searchParams.get('refresh') === '1';
         sendJson(200, deps.localTools
-          ? deps.localTools.inspect(refresh)
+          ? await deps.localTools.inspect(refresh)
           : { scannedAt: new Date().toISOString(), cliTools: [], workspaceTools: [], skills: [] });
         return true;
       }

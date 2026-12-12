@@ -31,8 +31,10 @@ export class SqliteUsageStore implements UsageRepo {
   summary(): UsageSummary {
     const row = this.db
       .prepare(
-        `SELECT COUNT(*) AS calls, COALESCE(SUM(input_tokens), 0) AS in_tok,
-                COALESCE(SUM(output_tokens), 0) AS out_tok, COALESCE(SUM(turns), 0) AS turns,
+        `SELECT COUNT(*) AS calls,
+                COALESCE(SUM(CASE WHEN billing_mode = 'api_token' THEN input_tokens ELSE 0 END), 0) AS in_tok,
+                COALESCE(SUM(CASE WHEN billing_mode = 'api_token' THEN output_tokens ELSE 0 END), 0) AS out_tok,
+                COALESCE(SUM(turns), 0) AS turns,
                 COALESCE(SUM(tool_calls), 0) AS tools, COALESCE(SUM(duration_ms), 0) AS dur,
                 COALESCE(SUM(cost_usd), 0) AS cost
          FROM usage_ledger`

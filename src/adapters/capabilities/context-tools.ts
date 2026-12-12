@@ -23,7 +23,7 @@ export function createContextToolSpecs(handlers: InternalToolHandlers, defineToo
           beforeIso: { type: 'string', optional: true, description: 'Optional ISO timestamp cursor to search older history window' },
           limit: { type: 'number', integer: true, min: 1, max: 30, optional: true, description: 'Max hits (default 10)' },
         },
-        (p) => fn(p as unknown as ContextSearchInput)
+        (p, ctx) => fn(p as unknown as ContextSearchInput, ctx)
       )
     );
   }
@@ -37,9 +37,11 @@ export function createContextToolSpecs(handlers: InternalToolHandlers, defineToo
         'Expand a folded or historical message ID to full verbatim text (plus optional neighbor turns and offloaded artifact).',
         {
           messageId: { type: 'string', min: 1, description: 'Message ID from folded placeholder or kith_context_search' },
+          scopeId: { type: 'string', optional: true, description: 'Scope returned by search, defaults to current work' },
+          offset: { type: 'number', integer: true, min: 0, optional: true, description: 'Continue from nextOffset in a previous result' },
           around: { type: 'number', integer: true, min: 0, max: 5, optional: true, description: 'Neighbor messages before/after target (default 1)' },
         },
-        (p) => fn(p as unknown as ContextExpandInput)
+        (p, ctx) => fn(p as unknown as ContextExpandInput, ctx)
       )
     );
   }

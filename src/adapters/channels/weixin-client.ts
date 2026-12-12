@@ -133,7 +133,8 @@ function combineTimeoutSignal(timeoutMs: number, external?: AbortSignal): { sign
   const timer = setTimeout(() => timeoutCtrl.abort(), timeoutMs);
   timer.unref?.();
   const onAbort = () => timeoutCtrl.abort();
-  external?.addEventListener('abort', onAbort, { once: true });
+  if (external?.aborted) onAbort();
+  else external?.addEventListener('abort', onAbort, { once: true });
   return {
     signal: timeoutCtrl.signal,
     cleanup: () => {
@@ -218,13 +219,13 @@ export class WeixinClient {
     }
   }
 
-  async sendText(baseUrl: string, token: string, toUserId: string, text: string, contextToken?: string): Promise<void> {
+  async sendText(baseUrl: string, token: string, toUserId: string, text: string, contextToken?: string, clientId?: string): Promise<void> {
     const url = `${baseUrl.replace(/\/+$/, '')}/ilink/bot/sendmessage`;
     const body = {
       msg: {
         from_user_id: '',
         to_user_id: toUserId,
-        client_id: `kith-wx-${crypto.randomUUID()}`,
+        client_id: clientId ?? `kith-wx-${crypto.randomUUID()}`,
         message_type: 2,
         message_state: 2,
         item_list: [{ type: 1, text_item: { text } }],
@@ -240,7 +241,7 @@ export class WeixinClient {
     });
     const raw = await res.text();
     if (!res.ok) throw new Error(`发送微信消息失败 (${res.status}): ${raw.slice(0, 120)}`);
-    const parsed = parseWeixinJson<{ ret?: number; errmsg?: string }>(raw || '{}');
-    if (parsed.ret && parsed.ret !== 0) throw new Error(`发送微信消息失败 (ret=${parsed.ret}): ${parsed.errmsg ?? ''}`);
+    const parsed = parseWeixinJson<{ ret?: number; errcode?: number; errmsg?: string }>(raw || '{}');
+    if (parsed.ret || parsed.errcode) throw new Error(`发送微信消息失败 (code=${parsed.errcode || parsed.ret}): ${parsed.errmsg ?? ''}`);
   }
 }

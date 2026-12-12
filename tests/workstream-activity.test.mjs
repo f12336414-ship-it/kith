@@ -60,7 +60,7 @@ test('WorkstreamActivityTracker tracks live events, monitor ticks, and reads tra
     const bus = new EventBus();
     const memory = new MemoryService(ws, storage.memory, bus, false);
     memory.init();
-    const tasks = new TaskStoreService(storage.tasks, bus, undefined, storage.workstreams);
+    const tasks = new TaskStoreService(storage.tasks, bus);
     const activity = new WorkstreamActivityTracker({
       eventBus: bus,
       artifacts: storage.artifacts,
@@ -156,7 +156,7 @@ test('WebChannel exposes GET /api/workstreams/:slug/detail and GET /api/tasks/:i
     const bus = new EventBus();
     const memory = new MemoryService(ws, storage.memory, bus, false);
     memory.init();
-    const tasks = new TaskStoreService(storage.tasks, bus, undefined, storage.workstreams);
+    const tasks = new TaskStoreService(storage.tasks, bus);
     const activity = new WorkstreamActivityTracker({
       eventBus: bus,
       artifacts: storage.artifacts,
@@ -278,7 +278,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
       rawInput: { CommandLine: 'docker run -i --rm --read-only -v /home/fdl/kith/workspace/tools:/work/tools:ro python:3.12-slim' },
       options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
     };
-    assert.equal(classifyDangerousPermission(dockerRmFlag, DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws), null);
+    assert.ok(classifyDangerousPermission(dockerRmFlag, DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws));
 
     const realRm = {
       sessionId: 's',
@@ -303,16 +303,16 @@ test('Permission classification eliminates false-positive approvals and auto-den
       'id; which apt-get sudo 2>&1 || true',
       'command -v sudo && type sudo && sudo -V && sudo -n -v',
       'grep "sudo rm -rf" README.md 2>&1',
+    ]) {
+      assert.equal(classifyDangerousPermission(mkShell(safeCmd), DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws), null, `Expected safe probe: ${safeCmd}`);
+    }
+    for (const riskyCmd of [
       'set -e\nmkdir -p ~/.local/bin\nTMPDIR=$(mktemp -d)\ntrap \'rm -rf "$TMPDIR"\' EXIT\ncurl -fsSL https://example.com/a.zip -o "$TMPDIR/a.zip"',
       'rm -rf /tmp/rclone_extract && rm -f ./temp.zip && rm -f *.tmp',
       'rm -f ~/.local/bin/old-rclone && rm -f /home/fdl/kith/workspace/sandbox/tmp.txt',
       'python3 -c "import os, shutil; os.remove(\'/tmp/a\'); shutil.rmtree(\'/tmp/b\')"',
       "find /tmp/cache -name '*.log' -delete",
       'docker stop test_box && docker rm test_box',
-    ]) {
-      assert.equal(classifyDangerousPermission(mkShell(safeCmd), DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws), null, `Expected safe probe: ${safeCmd}`);
-    }
-    for (const riskyCmd of [
       'sudo apt-get install -y rclone',
       'sudo -n true && sudo rm -rf /tmp/x',
       'sudo -n true > /etc/hosts',
@@ -344,6 +344,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
     bus.on('task.approval_needed', (e) => approvalEvents.push(e));
 
     const t = tasks.dispatchTask({ kind: 'ops', title: 'Gate test', payload: {} }).task;
+    storage.tasks.updateStatus(t.id, 'running');
     const dbProbeTrace = [];
     const dbDecision = await gate.requestPermission(
       t,
@@ -400,7 +401,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
       createdAt: new Date().toISOString(),
     });
     assert.equal(storage.approvals.listPending().length, 1);
-    const startupTasks = new TaskStoreService(storage.tasks, bus, undefined, storage.workstreams, storage.approvals);
+    const startupTasks = new TaskStoreService(storage.tasks, bus, undefined, storage.approvals);
     startupTasks.reconcileOnStartup();
     assert.equal(storage.approvals.listPending().length, 0);
     const clearedAppr = storage.approvals.getById('appr_orphan_1');
@@ -425,7 +426,7 @@ test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, er
         { id: 'acc_163', label: '163邮箱', email: 'u@163.com', provider: '163', isDefault: true, hasPassword: true },
         { id: 'acc_nopass', label: '空邮箱', email: 'empty@qq.com', provider: 'qq', isDefault: false, hasPassword: false },
       ],
-      listMessages: async () => {
+      pollInbox: async (_accountId, cursor) => {
         if (phase === 4) throw new Error('IMAP auth failed');
         const base = [
           { uid: 101, folder: 'INBOX', subject: '旧邮件1', from: 'old1@test.com', to: ['u@163.com'], seen: true, hasAttachments: false },
@@ -434,7 +435,10 @@ test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, er
         if (phase >= 2) {
           base.unshift({ uid: 103, folder: 'INBOX', subject: '重要合作询盘', from: 'boss@example.com', to: ['u@163.com'], seen: false, hasAttachments: false });
         }
-        return { account: fakeEmail.listAccounts()[0], folder: 'INBOX', total: base.length, messages: base };
+        return {
+          cursor: { mailboxId: 'acc_163', uidValidity: '1', throughUid: phase >= 2 ? 103 : 102 },
+          baseline: !cursor, messages: cursor ? base.filter((m) => m.uid > cursor.throughUid) : [],
+        };
       },
       readMessage: async () => { throw new Error('unused'); },
       sendEmail: async () => { throw new Error('unused'); },
@@ -517,12 +521,12 @@ test('detectUpstreamBlockReply flags zero-tool auth/verification blocks without 
   assert.equal(detectUpstreamBlockReply('已完成本轮文章发布，详情见产出物列表，未遇到任何阻塞。', 0), null);
 });
 
-test('classifyDangerousPermission grants full auto-approval strictly inside workstreamSandboxDir', async () => {
+test('classifyDangerousPermission requires approval even inside workstreamSandboxDir', async () => {
   await withTempDir(async (ws) => {
     const sbxRoot = path.join(ws, 'sandbox', 'workstreams', 'alpha');
     const roots = [ws];
 
-    assert.equal(
+    assert.ok(
       classifyDangerousPermission(
         {
           sessionId: 's',
@@ -536,11 +540,10 @@ test('classifyDangerousPermission grants full auto-approval strictly inside work
         roots,
         ws,
         sbxRoot
-      ),
-      null
+      )
     );
 
-    assert.equal(
+    assert.ok(
       classifyDangerousPermission(
         {
           sessionId: 's',
@@ -554,8 +557,7 @@ test('classifyDangerousPermission grants full auto-approval strictly inside work
         roots,
         ws,
         sbxRoot
-      ),
-      null
+      )
     );
 
     // Cross-workstream sandbox, outside delete, sensitive path, and generic task without workstreamSandboxDir STILL flag
@@ -633,7 +635,7 @@ test('TaskLaneManager auto-approves kith_sandbox_exec inside workstream sandboxD
     mem.init();
     const billing = new BillingService(store.usage);
     const locks = new ResourceLockManager(store.locks);
-    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+    const tasks = new TaskStoreService(store.tasks, bus);
     const gate = new TaskApprovalGate(store.tasks, store.approvals, locks, { async notify() {} }, bus, ws);
     const sbxCalls = [];
     const stubSandbox = {
@@ -653,7 +655,7 @@ test('TaskLaneManager auto-approves kith_sandbox_exec inside workstream sandboxD
         evolution: { applyL1Skill: () => { throw new Error('unused'); }, validateAndRegisterL2Tool: async () => { throw new Error('unused'); } },
         proactive: { listState: () => ({ items: [], topics: [] }), scheduleWakeup: () => undefined },
         loginPrompts: { request: async () => { throw new Error('unused'); } },
-        authorizeSandboxExec: (taskId, req) => gate.authorizeSandboxToolCall(taskId, req),
+        authorizeToolCall: (taskId, name, input) => gate.authorizeToolCall(taskId, name, input),
       })
     );
     const mcp = new KithMcpServer(specs);
@@ -707,7 +709,10 @@ test('TaskLaneManager auto-approves kith_sandbox_exec inside workstream sandboxD
     bus.on('task.approval_needed', (ev) => approvals.push(ev));
 
     try {
-      // 1. Inside own workstream sandboxDir -> 0 approvals needed
+      // 1. The owner's sandbox also waits for affirmative consent.
+      const approval1 = new Promise((resolve) => {
+        const off = bus.on('task.approval_needed', (ev) => { off(); resolve(ev); });
+      });
       const done1P = new Promise((resolve) => {
         const off = bus.on('task.completed', (ev) => { off(); resolve(ev); });
       });
@@ -717,9 +722,12 @@ test('TaskLaneManager auto-approves kith_sandbox_exec inside workstream sandboxD
         project: 'alpha',
         payload: { project: 'alpha', autonomy: 'full', sandboxDir: 'sandbox/workstreams/alpha' },
       });
+      const first = await approval1;
+      assert.equal(sbxCalls.length, 0);
+      await manager.resolveApproval(first.approvalId, 'approved');
       const r1 = await done1P;
       assert.equal(r1.receipt.status, 'done');
-      assert.equal(approvals.length, 0);
+      assert.equal(approvals.length, 1);
       assert.equal(sbxCalls.length, 1);
 
       // 2. Accessing sibling beta sandboxDir -> MUST pause for approval
@@ -766,7 +774,7 @@ test('Clearing workstream monitor removes metadata and lastMonitor, and time-wai
     const bus = new EventBus();
     const memory = new MemoryService(ws, storage.memory, bus, false);
     memory.init();
-    const tasks = new TaskStoreService(storage.tasks, bus, undefined, storage.workstreams);
+    const tasks = new TaskStoreService(storage.tasks, bus);
     const activity = new WorkstreamActivityTracker({
       eventBus: bus,
       artifacts: storage.artifacts,

@@ -49,11 +49,12 @@ export * from './runtime-ports.js';
 export * from './repo-ports.js';
 
 export interface AgentSessionOptions {
+  signal?: AbortSignal;
   lane?: 'chat' | 'task';
   taskId?: string;
   cwd: string;
   mcpServers: AcpMcpServerConfig[];
-  onPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
+  onPermission: (req: PermissionRequest, signal?: AbortSignal) => Promise<PermissionDecision>;
 }
 
 export interface AgentPromptCallbacks {
@@ -138,6 +139,8 @@ export interface SandboxMount {
 }
 
 export interface SandboxExecRequest {
+  workspaceRoot?: string;
+  signal?: AbortSignal;
   workDir: string;
   command: string;
   timeoutMs?: number;
@@ -168,7 +171,7 @@ export interface InternalToolHandlers {
     reason?: string;
     projectName?: string;
   }): Promise<{ ok: boolean; detail: string }>;
-  dispatchTask(input: DispatchTaskInput): Promise<DispatchTaskResult>;
+  dispatchTask(input: DispatchTaskInput, context?: ToolExecutionContext): Promise<DispatchTaskResult>;
   inspectTask(taskId: string): Promise<TaskRecord | null>;
   cancelTask(taskId: string): Promise<{ cancelled: boolean; task: TaskRecord | null }>;
   sandboxExec?: (req: SandboxExecRequest, context?: ToolExecutionContext) => Promise<SandboxExecResult>;
@@ -179,13 +182,13 @@ export interface InternalToolHandlers {
     scriptFilename: string;
     scriptContent: string;
     testCommand: string;
-  }) => Promise<EvolutionRunRecord>;
+  }, context?: ToolExecutionContext) => Promise<EvolutionRunRecord>;
   scheduleWakeup?: (input: {
     topicKey: string;
     note: string;
     wakeAtIso: string;
   }) => Promise<{ ok: boolean; topicKey: string; wakeAtIso: string }>;
-  requestLogin?: (input: LoginRequestInput) => Promise<LoginResolveResult>;
+  requestLogin?: (input: LoginRequestInput, context?: ToolExecutionContext) => Promise<LoginResolveResult>;
   emailListAccounts?: () => Promise<{ accounts: EmailAccountSummary[] }>;
   emailListMessages?: (input: EmailListInput) => Promise<{
     account: EmailAccountSummary;
@@ -197,13 +200,13 @@ export interface InternalToolHandlers {
     account: EmailAccountSummary;
     message: EmailMessageDetail;
   }>;
-  emailSend?: (input: EmailSendInput) => Promise<EmailSendResult>;
-  contextSearch?: (input: ContextSearchInput) => Promise<{
+  emailSend?: (input: EmailSendInput, context?: ToolExecutionContext) => Promise<EmailSendResult>;
+  contextSearch?: (input: ContextSearchInput, context?: ToolExecutionContext) => Promise<{
     scopeId: string;
     scannedBounded: boolean;
     hits: ContextSearchHit[];
   }>;
-  contextExpand?: (input: ContextExpandInput) => Promise<ContextExpandResult>;
+  contextExpand?: (input: ContextExpandInput, context?: ToolExecutionContext) => Promise<ContextExpandResult>;
 }
 
 export interface CapabilityServerPort {

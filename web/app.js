@@ -1,3 +1,4 @@
+import { initChatComposer } from './chat-composer.js';
 import { ICONS } from './icons.js';
 import { initLoginModal } from './login-modal.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
@@ -12,6 +13,9 @@ const PERSONA_LABELS = { default: '默认', patrick: '派大星', worker: '打�
 const $ = (id) => document.getElementById(id);
 const activeBubbles = new Map();
 const activeChatTasks = new Map();
+const deliveredTasks = new Set();
+let taskSnapshotVersion = 0;
+let historyVersion = 0;
 let memSnapshot = { core: '', inbox: '', projects: [] };
 let activeMemDoc = 'core';
 let activeScopeId = 'main';
@@ -24,13 +28,14 @@ let unreadNoticeCount = 0;
 function renderActiveChatTasks() {
   const box = $('chat-active-tasks');
   if (!box) return;
-  if (activeScopeId !== 'main' || activeChatTasks.size === 0) {
+  const tasks = [...activeChatTasks.values()].filter((task) => isActiveScopeEvent(task.scopeId));
+  if (tasks.length === 0) {
     box.classList.add('hidden');
     box.innerHTML = '';
     return;
   }
   box.classList.remove('hidden');
-  box.innerHTML = [...activeChatTasks.values()].map((t) => {
+  box.innerHTML = tasks.map((t) => {
     const st = t.status === 'summarizing' ? '整理结果中' : (STATUS_LABELS[t.status] || t.status || '执行中');
     const detail = String(t.detail || '后台处理中...').replace(/\s+/g, ' ').trim();
     return `
@@ -47,24 +52,31 @@ function renderActiveChatTasks() {
 }
 
 async function hydrateActiveChatTasks() {
-  const res = await api('/api/tasks?limit=15').catch(() => null);
-  if (!res?.tasks) return;
-  const liveIds = new Set();
+  const version = ++taskSnapshotVersion;
+  const res = await api('/api/tasks?progress=1').catch(() => null);
+  if (!res?.tasks || version !== taskSnapshotVersion) return;
+  const snapshot = new Map();
   for (const t of res.tasks) {
-    if (t.kind === 'workstream-step') continue;
-    if (t.status !== 'queued' && t.status !== 'running' && t.status !== 'waiting_approval') continue;
-    liveIds.add(t.id);
-    const prev = activeChatTasks.get(t.id);
-    let detail = prev?.detail || '后台推进中...';
-    if (!prev?.detail && t.checkpointJson) {
+    if (deliveredTasks.has(t.id) || t.deliveryStatus === 'delivered') continue;
+    const status = t.deliveryStatus === 'pending' ? 'summarizing' : t.status;
+    if (!['queued', 'running', 'waiting_approval', 'needs_human_check', 'summarizing'].includes(status)) continue;
+    let detail = activeChatTasks.get(t.id)?.detail || '后台推进中...';
+    if (t.checkpointJson) {
       try { detail = JSON.parse(t.checkpointJson).detail || detail; } catch {}
     }
-    activeChatTasks.set(t.id, { id: t.id, kind: t.kind, title: t.title, status: t.status, detail });
+    if (status === 'summarizing') detail = '任务已完成，正在准备结果';
+    snapshot.set(t.id, { id: t.id, scopeId: t.scopeId, title: t.title, status, detail });
   }
-  for (const [id, cur] of activeChatTasks.entries()) {
-    if (!liveIds.has(id) && cur.status !== 'summarizing') activeChatTasks.delete(id);
-  }
+  activeChatTasks.clear();
+  for (const [id, item] of snapshot) activeChatTasks.set(id, item);
   renderActiveChatTasks();
+}
+
+function markTaskDelivered(taskId) {
+  if (!taskId) return;
+  deliveredTasks.add(taskId);
+  if (deliveredTasks.size > 500) deliveredTasks.delete(deliveredTasks.values().next().value);
+  if (activeChatTasks.delete(taskId)) renderActiveChatTasks();
 }
 
 document.addEventListener('visibilitychange', () => {
@@ -115,24 +127,23 @@ function renderNoticeBar() {
   bar.querySelectorAll('[data-open-ws]').forEach((b) => b.addEventListener('click', () => {
     const slug = b.dataset.openWs;
     switchView('tasks');
-    setTimeout(() => document.querySelector(`.office-desk[data-work-slug="${CSS.escape(slug)}"]`)?.click(), 50);
+    void workView.selectDesk(slug);
   }));
   bar.querySelectorAll('[data-ack-notice]').forEach((b) => b.addEventListener('click', async () => {
     const itemId = b.dataset.ackNotice;
     const topicKey = b.dataset.ackTopic;
-    activeNotices = activeNotices.filter((x) => x.id !== itemId);
-    renderNoticeBar();
+    b.disabled = true;
     await api('/api/proactive/ack', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ topicKey, itemId, outcome: 'acked' }),
-    });
+    }).finally(() => { b.disabled = false; });
     await refreshOps();
   }));
 }
 
 function isActiveScopeEvent(evScopeId) {
-  return !evScopeId || evScopeId === activeScopeId;
+  return (evScopeId || 'main') === activeScopeId;
 }
 
 function showToast(msg) {
@@ -327,7 +338,7 @@ function appendBubble(role, text, id, localAttachments = []) {
   $('chat-log').appendChild(el);
   updateWelcomeVisibility();
   $('chat-scroll').scrollTop = $('chat-scroll').scrollHeight;
-  const entry = { el, raw: text, routes: new Map() };
+  const entry = { el, raw: text, routes: new Map(), live: false };
   if (id) activeBubbles.set(id, entry);
   return el;
 }
@@ -336,6 +347,7 @@ function ensureAssistantBubble(messageId) {
   if (messageId && activeBubbles.has(messageId)) return activeBubbles.get(messageId);
   if (messageId) {
     appendBubble('assistant', '', messageId);
+  activeBubbles.get(messageId).live = true;
     return activeBubbles.get(messageId);
   }
   return [...activeBubbles.values()].pop();
@@ -368,9 +380,10 @@ async function refreshStatus() {
   const authBadge = authStatus ? (authStatus.authorized ? ' · 已授权' : ' · 待授权') : '';
   $('engine-label').textContent = `${label}${authBadge}`;
   $('btn-composer-engine').textContent = `引擎: ${label}`;
-  $('status-dot').classList.toggle('busy', Boolean(status.busy));
-  $('status-text').textContent = status.busy ? '思考中...' : '已就绪';
-  $('btn-stop').classList.toggle('hidden', !status.busy);
+  const busyHere = composer.isSending(activeScopeId) || (status.busy && isActiveScopeEvent(status.activeScopeId));
+  $('status-dot').classList.toggle('busy', busyHere);
+  $('status-text').textContent = busyHere ? '思考中...' : '已就绪';
+  $('btn-stop').classList.toggle('hidden', !busyHere);
 
   const authBanner = $('auth-banner');
   if (authBanner && authStatus) {
@@ -420,7 +433,7 @@ async function refreshApprovals() {
       try {
         const parsed = JSON.parse(a.rawInputJson);
         if (parsed && typeof parsed === 'object') {
-          rawCmd = String(parsed.CommandLine || parsed.command || parsed.cmd || parsed.script || parsed.path || parsed.file_path || rawCmd);
+          rawCmd = JSON.stringify(parsed, null, 2);
           if (typeof parsed.workDir === 'string' && parsed.workDir) metaTags.push(`workDir: ${parsed.workDir}`);
           if (typeof parsed.cwd === 'string' && parsed.cwd) metaTags.push(`cwd: ${parsed.cwd}`);
           if (typeof parsed.path === 'string' && parsed.path) metaTags.push(`path: ${parsed.path}`);
@@ -445,7 +458,7 @@ async function refreshApprovals() {
             <span class="field-hint">(${escapeHtml(a.taskId)})</span>
           </div>
           ${metaHtml}
-          ${showDetails ? `<details class="approval-details"><summary>查看完整参数</summary><pre class="approval-cmd">${escapeHtml(rawCmd)}</pre></details>` : ''}
+          ${showDetails ? `<details class="approval-details"><summary>查看操作参数（已脱敏）</summary><pre class="approval-cmd">${escapeHtml(rawCmd)}</pre></details>` : ''}
         </div>
         <div class="row-actions approval-actions">
           <button type="button" class="btn btn-sm btn-primary" data-ok="${escapeHtml(a.id)}">同意执行</button>
@@ -504,7 +517,8 @@ function renderScopeBar() {
   const hasSum = Boolean(currentScopeContext?.summaryText);
   $('btn-scope-summary')?.classList.toggle('hidden', !hasSum);
   $('btn-scope-summary-clear')?.classList.toggle('hidden', !hasSum);
-  $('btn-scope-new')?.classList.toggle('hidden', activeScopeId !== 'main');
+  const title = chatScopes.find((scope) => scope.scopeId === activeScopeId)?.title;
+  $('chat-input').placeholder = activeScopeId === 'main' || !title ? '发消息给 Kith...' : `在「${title}」工作会话中继续推进...`;
 }
 
 async function refreshScopes() {
@@ -516,19 +530,30 @@ async function refreshScopes() {
 async function switchChatScope(scopeId) {
   if (!scopeId || scopeId === activeScopeId) return;
   activeScopeId = scopeId;
-  await refreshHistory();
-  await refreshScopes();
+  currentScopeContext = null;
+  activeBubbles.clear();
+  $('chat-log').replaceChildren();
+  composer.select(scopeId);
+  updateWelcomeVisibility();
+  renderScopeBar();
+  renderActiveChatTasks();
+  await Promise.all([refreshHistory(), refreshScopes(), refreshStatus()]);
 }
 
 async function refreshHistory() {
-  const data = await api(`/api/chat/history?limit=40&scopeId=${encodeURIComponent(activeScopeId)}`);
-  activeScopeId = data.scopeId || activeScopeId;
+  const requestedScope = activeScopeId;
+  const version = ++historyVersion;
+  const data = await api(`/api/chat/history?limit=40&scopeId=${encodeURIComponent(requestedScope)}`);
+  if (version !== historyVersion || requestedScope !== activeScopeId || data.scopeId !== requestedScope) return;
   currentScopeContext = data.context || null;
-  activeBubbles.clear();
   const logEl = $('chat-log');
-  logEl.innerHTML = '';
   const msgs = data.messages || [];
-  const winStart = activeScopeId === 'main' ? currentScopeContext?.windowStartAt : null;
+  const savedIds = new Set(msgs.map((m) => m.id));
+  const live = [...activeBubbles].filter(([id, entry]) => entry.live && !savedIds.has(id));
+  const pending = [...logEl.querySelectorAll('[data-pending-chat]')];
+  activeBubbles.clear();
+  logEl.replaceChildren();
+  const winStart = currentScopeContext?.windowStartAt;
   let dividerInserted = false;
   const appendTopicDivider = () => {
     const div = document.createElement('div');
@@ -544,6 +569,11 @@ async function refreshHistory() {
   }
   if (winStart && !dividerInserted && msgs.length > 0 && msgs[msgs.length - 1].createdAt < winStart) {
     appendTopicDivider();
+  }
+  logEl.append(...pending);
+  for (const [id, entry] of live) {
+    activeBubbles.set(id, entry);
+    logEl.appendChild(entry.el);
   }
   updateWelcomeVisibility();
   renderScopeBar();
@@ -670,13 +700,8 @@ const settingsModal = initSettingsModal(api, refreshStatus, showToast, (rec) => 
 });
 const openWorkInChat = async (ws) => {
   switchView('chat');
-  activeScopeId = `ws:${ws.slug}`;
-  await refreshHistory();
-  await refreshScopes();
-  const input = $('chat-input');
-  input.placeholder = `在「${ws.title}」工作会话中继续推进...`;
-  input.focus();
-  showToast(`已切换到工作会话「${ws.title}」`);
+  await switchChatScope(`ws:${ws.slug}`);
+  $('chat-input').focus();
 };
 const inspectorPane = initWorkInspectorPane({
   root: $('work-inspector-pane'),
@@ -704,6 +729,7 @@ const loginModal = initLoginModal({
   showToast,
   onChanged: () => Promise.all([refreshApprovals(), workView.refresh(), refreshStatus()]),
   getSites: () => latestSites,
+  getScopeId: () => activeScopeId,
 });
 const openSettings = (section) => { $('settings-dialog').showModal(); void settingsModal.render(section); };
 
@@ -717,7 +743,8 @@ $('btn-mobile-settings').addEventListener('click', () => openSettings());
 $('btn-composer-engine').addEventListener('click', () => openSettings('engines'));
 $('btn-composer-persona')?.addEventListener('click', () => openSettings('persona'));
 $('btn-composer-login').addEventListener('click', () => {
-  if (latestLoginRequests.length > 0) loginModal.openRequest(latestLoginRequests[0]);
+  const pending = latestLoginRequests.find((rec) => isActiveScopeEvent(rec.scopeId));
+  if (pending) loginModal.openRequest(pending);
   else loginModal.openQuickStart();
 });
 $('btn-open-live-browser')?.addEventListener('click', () => loginModal.openLiveBrowser());
@@ -753,116 +780,29 @@ document.querySelectorAll('.starter-card').forEach((card) => card.addEventListen
   }
 }));
 
-let pendingAttachments = [];
-function renderComposerAttachments() {
-  const box = $('composer-attachments');
-  if (!box) return;
-  box.innerHTML = '';
-  box.classList.toggle('hidden', pendingAttachments.length === 0);
-  pendingAttachments.forEach((att, idx) => {
-    const chip = document.createElement('div');
-    chip.className = 'composer-att-chip';
-    if (att.mimeType.startsWith('image/') && att.previewUrl) {
-      const img = document.createElement('img');
-      img.className = 'composer-att-thumb';
-      img.src = att.previewUrl;
-      img.alt = att.name;
-      chip.appendChild(img);
-    }
-    const label = document.createElement('span');
-    label.className = 'composer-att-name';
-    label.textContent = att.name;
-    const rm = document.createElement('button');
-    rm.type = 'button';
-    rm.className = 'composer-att-remove';
-    rm.textContent = '×';
-    rm.addEventListener('click', () => { pendingAttachments.splice(idx, 1); renderComposerAttachments(); });
-    chip.append(label, rm);
-    box.appendChild(chip);
-  });
-}
-
-async function addAttachmentFiles(fileList) {
-  const files = [...(fileList || [])].filter(Boolean);
-  for (const file of files) {
-    if (pendingAttachments.length >= 4) { showToast('单次最多附带 4 个文件'); break; }
-    if (file.size > 6 * 1024 * 1024) { showToast(`${file.name} 超过 6MB 上限`); continue; }
-    const dataUrl = await new Promise((res, rej) => {
-      const r = new FileReader();
-      r.onload = () => res(String(r.result || ''));
-      r.onerror = () => rej(new Error('读取失败'));
-      r.readAsDataURL(file);
-    }).catch(() => '');
-    const comma = dataUrl.indexOf(',');
-    if (comma <= 0) continue;
-    const mimeMatch = /^data:([^;]+);base64$/i.exec(dataUrl.slice(0, comma));
-    const mimeType = file.type || mimeMatch?.[1] || 'application/octet-stream';
-    pendingAttachments.push({ name: file.name || `paste-${Date.now()}.png`, mimeType, dataBase64: dataUrl.slice(comma + 1), previewUrl: mimeType.startsWith('image/') ? dataUrl : '' });
-  }
-  renderComposerAttachments();
-}
-
-$('btn-attach')?.addEventListener('click', () => $('chat-file-input')?.click());
-$('chat-file-input')?.addEventListener('change', (e) => {
-  void addAttachmentFiles(e.target.files);
-  e.target.value = '';
-});
-$('chat-input').addEventListener('paste', (e) => {
-  const files = [...(e.clipboardData?.files || [])];
-  if (files.length === 0 && e.clipboardData?.items) {
-    for (const it of e.clipboardData.items) { if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); } }
-  }
-  if (files.length > 0) { e.preventDefault(); void addAttachmentFiles(files); }
-});
-const composerEl = $('chat-form');
-composerEl.addEventListener('dragover', (e) => { e.preventDefault(); composerEl.classList.add('drag-over'); });
-composerEl.addEventListener('dragleave', () => composerEl.classList.remove('drag-over'));
-composerEl.addEventListener('drop', (e) => {
-  e.preventDefault();
-  composerEl.classList.remove('drag-over');
-  if (e.dataTransfer?.files?.length) void addAttachmentFiles(e.dataTransfer.files);
-});
-
-$('chat-input').addEventListener('input', (e) => {
-  e.target.style.height = 'auto';
-  e.target.style.height = `${Math.min(180, e.target.scrollHeight)}px`;
-});
-$('chat-input').addEventListener('keydown', (e) => {
-  if (e.isComposing || e.keyCode === 229) return;
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('chat-form').requestSubmit(); }
-});
-$('chat-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const input = $('chat-input');
-  const text = input.value.trim();
-  if (!text && pendingAttachments.length === 0) return;
-  const localAtts = pendingAttachments.slice();
-  const payloadAtts = localAtts.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }));
-  pendingAttachments = [];
-  renderComposerAttachments();
-  input.value = '';
-  input.style.height = 'auto';
-  appendBubble('user', text || '请查看我发送的图片/附件。', undefined, localAtts);
-  $('status-dot').classList.add('busy');
-  $('status-text').textContent = '思考中...';
-  $('btn-stop').classList.remove('hidden');
-  try {
-    await api('/api/chat/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, scopeId: activeScopeId, ...(payloadAtts.length ? { attachments: payloadAtts } : {}) }),
-    });
-  } catch (err) {
-    const el = appendBubble('meta', `未能发送：${err.message}`);
-    const go = document.createElement('button');
-    go.type = 'button';
-    go.className = 'btn btn-sm btn-primary';
-    go.textContent = '去设置模型 / API Key';
-    go.addEventListener('click', openSettings);
-    el.appendChild(go);
-  } finally {
-    await refreshStatus();
-  }
+const composer = initChatComposer({
+  api,
+  showToast,
+  appendPending(text, attachments) {
+    const bubble = appendBubble('user', text || '请查看我发送的图片/附件。', undefined, attachments);
+    bubble.dataset.pendingChat = 'true';
+    return bubble;
+  },
+  onStart(scopeId) {
+    if (!isActiveScopeEvent(scopeId)) return;
+    $('status-dot').classList.add('busy');
+    $('status-text').textContent = '思考中...';
+    $('btn-stop').classList.remove('hidden');
+  },
+  onComplete(scopeId) {
+    if (!isActiveScopeEvent(scopeId)) return;
+    for (const bubble of $('chat-log').querySelectorAll('[data-pending-chat]')) bubble.remove();
+    void refreshHistory();
+  },
+  onSettled() {
+    updateWelcomeVisibility();
+    void refreshStatus();
+  },
 });
 
 $('chat-log').addEventListener('click', (e) => {
@@ -873,9 +813,12 @@ $('chat-log').addEventListener('click', (e) => {
   setTimeout(() => { btn.textContent = '复制'; }, 1200);
 });
 
-$('btn-stop').addEventListener('click', () => api('/api/chat/stop', { method: 'POST' }));
+$('btn-stop').addEventListener('click', async () => {
+  const result = await api('/api/chat/stop', { method: 'POST', body: JSON.stringify({ scopeId: activeScopeId }) });
+  showToast(result.stopped ? '已停止当前对话' : '当前对话没有运行中的回复');
+});
 $('btn-emergency').addEventListener('click', async () => {
-  if (!window.confirm('确认停止当前对话并取消全部正在执行的后台任务？')) return;
+  if (!window.confirm('确认停止对话并取消全部正在执行和排队的后台任务？')) return;
   const r = await api('/api/emergency-stop', { method: 'POST' });
   showToast(`已急停对话与 ${r.cancelledTasks} 个后台任务`);
   await Promise.all([workView.refresh(), refreshApprovals(), refreshStatus()]);
@@ -962,7 +905,8 @@ function bindSseStream(stream) {
     }
   });
   stream.addEventListener('chat.done', (e) => {
-    const { scopeId, messageId, content, traceUrl, durationMs, ttftMs, inputTokens, outputTokens, thoughtTokens, model } = JSON.parse(e.data);
+    const { scopeId, taskId, messageId, content, traceUrl, durationMs, ttftMs, inputTokens, outputTokens, thoughtTokens, model } = JSON.parse(e.data);
+    markTaskDelivered(taskId);
     if (scopeId?.startsWith('ws:')) inspectorPane.refreshIfSelected(scopeId.slice(3));
     if (!isActiveScopeEvent(scopeId)) { void refreshScopes(); return; }
     const entry = ensureAssistantBubble(messageId);
@@ -978,10 +922,6 @@ function bindSseStream(stream) {
       ].filter(Boolean);
       const metaEl = entry.el.querySelector('.trace-meta');
       if (metaEl && metaParts.length) metaEl.textContent = metaParts.join(' · ');
-      for (const [id, t] of activeChatTasks.entries()) {
-        if (t.status === 'summarizing') activeChatTasks.delete(id);
-      }
-      renderActiveChatTasks();
       const footEl = entry.el.querySelector('.trace-foot');
       if (footEl && traceUrl) {
         let openHref = traceUrl;
@@ -1001,61 +941,37 @@ function bindSseStream(stream) {
     sseRetryDelayMs = 1000;
     if (sseDisconnected) {
       sseDisconnected = false;
-      void Promise.all([refreshHistory(), hydrateActiveChatTasks(), refreshApprovals(), refreshStatus()]);
+      void Promise.all([refreshHistory(), hydrateActiveChatTasks(), refreshApprovals(), refreshStatus(), refreshOps(), workView.refresh()]);
     }
   });
   stream.addEventListener('workstream.activity', (e) => {
     workView.handleLiveActivity(JSON.parse(e.data));
   });
-  stream.addEventListener('task.created', (e) => {
-    workView.refresh();
-    const d = JSON.parse(e.data);
-    if (d.kind !== 'workstream-step') {
-      activeChatTasks.set(d.taskId, { id: d.taskId, kind: d.kind, title: d.title, status: 'queued', detail: '已加入后台队列' });
-      renderActiveChatTasks();
-    }
+  stream.addEventListener('task.created', () => {
+    void Promise.all([hydrateActiveChatTasks(), workView.refresh()]);
   });
   stream.addEventListener('task.progress', (e) => {
     const d = JSON.parse(e.data);
     const cur = activeChatTasks.get(d.taskId);
-    if (cur) {
-      cur.status = 'running';
-      cur.detail = d.detail || cur.detail;
+    if (cur?.status === 'running' && d.detail) {
+      cur.detail = d.detail;
       renderActiveChatTasks();
     }
   });
   stream.addEventListener('task.updated', (e) => {
-    inspectorPane.refreshIfSelected();
     const d = JSON.parse(e.data);
-    const cur = activeChatTasks.get(d.taskId);
-    if (cur) {
-      if (d.status === 'done' || d.status === 'failed' || d.status === 'cancelled' || d.status === 'needs_human_check') {
-        if (d.status === 'cancelled' || d.status === 'needs_human_check') activeChatTasks.delete(d.taskId);
-      } else {
-        cur.status = d.status;
-        if (d.summary) cur.detail = d.summary;
-      }
-      renderActiveChatTasks();
-    }
-    void Promise.all([workView.refresh(), refreshStatus()]);
+    if (d.scopeId?.startsWith('ws:')) inspectorPane.refreshIfSelected(d.scopeId.slice(3));
+    void Promise.all([hydrateActiveChatTasks(), workView.refresh(), refreshStatus()]);
   });
   stream.addEventListener('task.cancelled', (e) => {
-    const d = JSON.parse(e.data);
-    if (activeChatTasks.delete(d.taskId)) renderActiveChatTasks();
+    markTaskDelivered(JSON.parse(e.data).taskId);
   });
   stream.addEventListener('task.completed', (e) => {
     const { receipt } = JSON.parse(e.data);
-    const cur = activeChatTasks.get(receipt.taskId);
-    if (cur) {
-      cur.status = 'summarizing';
-      cur.detail = '任务完成，正在整理完整回复...';
-      renderActiveChatTasks();
-    }
+    void hydrateActiveChatTasks();
     const stText = STATUS_LABELS[receipt.status] || receipt.status;
-    if (activeScopeId === 'main') {
-      const msg = receipt.status === 'done' || receipt.status === 'failed'
-        ? `后台任务 ${receipt.taskId} ${stText}，正在整理完整结果回复你...`
-        : `后台任务 ${receipt.taskId} ${stText}：${receipt.summary.slice(0, 100)}`;
+    if (isActiveScopeEvent(receipt.scopeId) && !deliveredTasks.has(receipt.taskId)) {
+      const msg = `后台任务 ${receipt.taskId} ${stText}：${receipt.summary.slice(0, 100)}`;
       const pill = appendBubble('meta', msg);
       if (receipt.artifactPath) {
         const btn = document.createElement('button');
@@ -1100,7 +1016,7 @@ function bindSseStream(stream) {
   stream.addEventListener('login.requested', (e) => {
     const rec = JSON.parse(e.data);
     void refreshApprovals();
-    if (!$('settings-dialog').open && !$('preview-dialog').open) loginModal.openRequest(rec);
+    if (isActiveScopeEvent(rec.scopeId) && !$('settings-dialog').open && !$('preview-dialog').open && !$('login-dialog').open) loginModal.openRequest(rec);
     else showToast(`需要登录 ${rec.site}，请点击顶部横幅`);
   });
   stream.addEventListener('login.resolved', (e) => {

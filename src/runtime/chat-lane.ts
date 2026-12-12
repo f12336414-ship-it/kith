@@ -1,12 +1,13 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { type ChatTurnOptions, type QueuedTurn, diffDynCapabilities, digestCapability, recoverEmptyReply, redactedStream } from './chat-turn.js';
+import { randomUUID } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
 import { DEFAULT_CHAT_SCOPE, normalizeScopeId, parseWorkstreamScopeSlug } from '../contracts/context-types.js';
 import type {
-  AgentEnginePort, AgentPromptResult, BillingRecorderPort, CapabilityServerPort, MaintenancePort,
+  AgentEnginePort, BillingRecorderPort, CapabilityServerPort, MaintenancePort,
   MessageRepo, ObservabilityPort, ProjectMemoryPort, PromptLoaderPort, TaskQueryPort,
 } from '../contracts/ports.js';
 import type { PersonaSettings } from '../contracts/settings-types.js';
-import type { AcpMcpServerConfig, CapabilityDescriptor, ChatAttachmentInput, ChatMessage, ContextSlotConfig, PermissionDecision, PermissionRequest } from '../contracts/types.js';
+import type { AcpMcpServerConfig, CapabilityDescriptor, ChatMessage, ContextSlotConfig, PermissionDecision, PermissionRequest } from '../contracts/types.js';
 import { DEFAULT_CONTEXT_SLOTS, buildPartnerBootstrapPrompt, buildTurnEnvelope, shouldRotateSession } from '../kernel/context-budget.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyChatEffort } from '../kernel/effort-router.js';
@@ -18,6 +19,7 @@ import { DEFAULT_CHAT_INTERNAL_TOOLS, isL0ChatPermissionAllowed } from './permis
 
 export interface ChatLaneDeps {
   chatRoDir: string;
+  canonicalizePath?: (target: string) => string;
   workspaceDir?: string;
   engine: AgentEnginePort;
   capabilityServer: CapabilityServerPort;
@@ -38,24 +40,12 @@ export interface ChatLaneDeps {
   getPersona?: () => PersonaSettings | undefined;
 }
 
-const digestCapability = (summary: string) => createHash('sha256').update(summary).digest('hex').slice(0, 16);
-
-function diffDynCapabilities(prev: Map<string, string>, nextCaps: CapabilityDescriptor[]): string | undefined {
-  const changed: string[] = [];
-  for (const c of nextCaps) {
-    const h = digestCapability(c.summary);
-    if (prev.get(c.id) !== h) {
-      prev.set(c.id, h);
-      changed.push(`${c.id}: ${c.summary}`);
-    }
-  }
-  return changed.length > 0 ? changed.join('; ') : undefined;
-}
-
 export class ChatLane {
   private readonly slots: ContextSlotConfig;
   private readonly ctxMgr: ChatContextManager;
   private readonly pool: ChatSessionPool;
+  private cancelEpoch = 0;
+  private turnCancelled = false;
   private deniedToolsInTurn: string[] = [];
   private activeTurnScopeId = DEFAULT_CHAT_SCOPE;
   private turnQueue: Promise<unknown> = Promise.resolve();
@@ -81,12 +71,19 @@ export class ChatLane {
   getHistory(limit = 50, scopeId?: string): ChatMessage[] { return this.ctxMgr.getHistory(limit, scopeId); }
   listScopes() { return this.ctxMgr.listScopes(); }
   getScopeContext(scopeId?: string) { return this.ctxMgr.getScopeContext(scopeId); }
-  clearScopeSummary(rawScopeId?: string) { return this.ctxMgr.clearScopeSummary(rawScopeId); }
+  clearScopeSummary(rawScopeId?: string) {
+    const result = this.ctxMgr.clearScopeSummary(rawScopeId);
+    void this.pool.resetScope(result.scopeId, 'summary cleared');
+    return result;
+  }
+  invalidateScope(scopeId: string): void {
+    this.turnQueue = this.turnQueue.then(() => this.pool.resetScope(scopeId, 'new workstream information'));
+  }
   setActiveScope(rawScopeId?: string): string { return this.ctxMgr.setActiveScope(rawScopeId); }
   async dispose(): Promise<void> { await this.pool.dispose(); }
 
   getStatus(): { engine: string; activeSessionId: string | null; activeScopeId: string; busy: boolean } {
-    const activeScopeId = this.ctxMgr.getActiveScopeId();
+    const activeScopeId = this.pool.listEntries().find((e) => e.busy)?.scopeId ?? this.ctxMgr.getActiveScopeId();
     return {
       engine: this.deps.engine.name,
       activeSessionId: this.pool.getPrimaryEntry(activeScopeId)?.handle.sessionId ?? null,
@@ -107,20 +104,32 @@ export class ChatLane {
     return res;
   }
 
-  async sendMessage(rawText: string, options?: { scopeId?: string; attachments?: ChatAttachmentInput[]; systemTrigger?: boolean; historyContent?: string }): Promise<{ messageId: string; scopeId: string; reply: string }> {
-    const attachments = sanitizeChatAttachments(options?.attachments);
+  async sendMessage(rawText: string, options: ChatTurnOptions = {}): Promise<{ messageId: string; scopeId: string; reply: string }> {
+    const attachments = sanitizeChatAttachments(options.attachments);
     const cleanInput = redactSecrets(rawText.trim()) || (attachments.length > 0 ? '请查看并分析我发送的图片/附件。' : '');
     if (!cleanInput) throw new Error('Message cannot be empty.');
-    const userMsgId = randomUUID();
-    const { scopeId } = this.ctxMgr.resolveTurnScope(options?.scopeId, cleanInput);
-    const job = this.turnQueue.then(() => this.executeTurn(userMsgId, scopeId, cleanInput, attachments, Boolean(options?.systemTrigger), options?.historyContent));
+    const { taskId, requestId } = options;
+    const userMsgId = taskId ? `task-receipt-${taskId}` : requestId ?? randomUUID();
+    const assistantMsgId = taskId ? `task-result-${taskId}` : requestId ? `reply-${requestId}` : randomUUID();
+    const scopeId = normalizeScopeId(options.scopeId ?? this.ctxMgr.getActiveScopeId());
+    const epoch = this.cancelEpoch;
+    const job = this.turnQueue.then(async () => {
+      if (epoch !== this.cancelEpoch) throw new Error('Chat cancelled');
+      const prior = requestId && this.deps.messageRepo.getById?.(assistantMsgId);
+      if (prior && prior.scopeId === scopeId) return (prior.artifactPath && this.deps.maintenance.readArtifact(prior.artifactPath)) || prior.content;
+      if (!options.systemTrigger && this.ctxMgr.resolveTurnScope(scopeId, cleanInput).softSplit) await this.pool.resetScope(scopeId);
+      return this.executeTurn({ ...options, userMsgId, assistantMsgId, scopeId, cleanInput, attachments, epoch });
+    });
     this.turnQueue = job.catch(() => undefined);
     const reply = await job;
     return { messageId: userMsgId, scopeId, reply };
   }
 
-  async stopActive(): Promise<{ stopped: boolean }> {
+  async stopActive(scopeId?: string): Promise<{ stopped: boolean }> {
     const busyEntry = this.pool.listEntries().find((e) => e.busy) ?? this.pool.getPrimaryEntry();
+    if (scopeId && (!busyEntry?.busy || busyEntry.scopeId !== scopeId)) return { stopped: false };
+    if (!scopeId) this.cancelEpoch += 1;
+    if (busyEntry?.busy) this.turnCancelled = true;
     if (!busyEntry) return { stopped: false };
     await busyEntry.handle.cancel();
     this.deps.eventBus.emit('system.emergency_stop', { reason: 'User stopped active Chat Lane turn.' });
@@ -140,7 +149,8 @@ export class ChatLane {
       const scopeData = this.ctxMgr.buildScopeBootstrapData(entry.scopeId, userMsgId);
       const bootstrap = buildPartnerBootstrapPrompt({
         identity: promptBundle?.identity, workflows: promptBundle?.workflows, coreMemory: this.deps.memory.readCore(),
-        activeTasks, capabilities: [...(this.deps.baseCapabilities ?? []), ...dynCaps], lessons: this.deps.memory.listLessons(),
+        activeTasks, capabilities: [...(this.deps.baseCapabilities ?? []), ...dynCaps], lessons: this.deps.memory.listLessons()
+          .filter((l) => !l.supersededBy && ['general', entry.scopeId, parseWorkstreamScopeSlug(entry.scopeId)].includes(l.scope)),
         ...scopeData, slots: this.slots, persona,
       });
       entry.seeded = true;
@@ -167,13 +177,17 @@ export class ChatLane {
     return reply;
   }
 
-  private async executeTurn(userMsgId: string, scopeId: string, cleanInput: string, attachments: readonly ChatAttachmentInput[] = [], systemTrigger = false, historyContent?: string): Promise<string> {
+  private async executeTurn(turn: QueuedTurn): Promise<string> {
+    const { userMsgId, assistantMsgId, scopeId, cleanInput, attachments, taskId, requestId, systemTrigger, historyContent, epoch } = turn;
     const cmdReply = await this.trySlashCommand(userMsgId, scopeId, cleanInput);
     if (cmdReply !== null) return cmdReply;
 
+    this.turnCancelled = false;
     const sessStartMs = Date.now();
     const { entry, warmReused } = await this.pool.acquire(scopeId);
-    const assistantMsgId = randomUUID();
+    const ensureCurrent = () => {
+      if (this.turnCancelled || epoch !== this.cancelEpoch || this.pool.getEntry(scopeId) !== entry) throw new Error('Chat cancelled');
+    };
     const tracker = new ChatTurnTracker(entry.handle.sessionId, assistantMsgId, this.deps.eventBus, this.deps.observability, scopeId);
     entry.busy = true;
     this.activeTurnScopeId = scopeId;
@@ -181,22 +195,24 @@ export class ChatLane {
     this.deniedToolsInTurn = [];
 
     try {
+      ensureCurrent();
       tracker.recordStep('session', warmReused ? '复用温热会话' : '冷启动 ACP 会话', sessStartMs, `${this.deps.engine.name} · ${scopeId}`);
       const { persisted, historySuffix, promptSuffix } = persistChatAttachments(attachments, entry.handle.sessionId, userMsgId, this.deps.maintenance);
       const turnInput = `${cleanInput}${promptSuffix}`;
       const recordContent = systemTrigger ? (historyContent || cleanInput.slice(0, 200)) : `${cleanInput}${historySuffix}`;
-      this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, createdAt: new Date().toISOString() });
+      if ((!taskId && !requestId) || !this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, createdAt: new Date().toISOString() });
 
       const ctxStartMs = Date.now();
-      const activeTasks = this.deps.tasks.listActiveTasks();
+      const activeTasks = this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId);
       const dynCaps = this.deps.getDynamicCapabilities?.() ?? [];
       const { payload, isBootstrap } = this.buildPrompt(entry, userMsgId, turnInput, activeTasks, dynCaps);
       tracker.recordStep('context', isBootstrap ? '首次装配记忆槽位' : '增量对话信封', ctxStartMs, `${payload.length} 字符 · ${scopeId} · 活跃任务 ${activeTasks.length}`);
-      let assembledPrompt = payload;
+      const assembledPrompt = payload;
 
+      const text = redactedStream((delta) => this.deps.eventBus.emit('chat.delta', { sessionId: entry.handle.sessionId, scopeId, messageId: assistantMsgId, delta }));
+      const thought = redactedStream((delta) => tracker.addThought(delta));
       const callbacks = {
-        onTextDelta: (delta: string) => this.deps.eventBus.emit('chat.delta', { sessionId: entry.handle.sessionId, scopeId, messageId: assistantMsgId, delta: redactSecrets(delta) }),
-        onThoughtDelta: (delta: string) => tracker.addThought(delta),
+        onTextDelta: text.push, onThoughtDelta: thought.push,
         onToolUpdate: (id: string, title: string, status: string) => tracker.addTool(id, title, status),
       };
 
@@ -206,8 +222,18 @@ export class ChatLane {
       tracker.recordStep('effort', `思考档位: ${effort.tier}`, effortStartMs, [switchedModel, effort.reason].filter(Boolean).join(' · '));
 
       const inferStartMs = tracker.emitRunning('inference', '引擎推理', this.deps.engine.name);
+      ensureCurrent();
       let result = await entry.handle.prompt(payload, callbacks, persisted);
-      if (!result.text.trim()) result = await this.recoverEmptyReply(entry, cleanInput, dynCaps, result, callbacks, tracker);
+      ensureCurrent();
+      if (!result.text.trim() && ['end_turn', 'stop'].includes(result.stopReason) && !systemTrigger) {
+        result = await recoverEmptyReply(this.deniedToolsInTurn, this.deps.getPersona?.()?.userName?.trim(), entry, cleanInput, dynCaps, result, callbacks, tracker);
+      }
+      ensureCurrent();
+      if (/cancel|abort/i.test(result.stopReason) || (systemTrigger && (!result.text.trim() || !['end_turn', 'stop'].includes(result.stopReason)))) {
+        throw new Error('Chat turn interrupted');
+      }
+      text.flush();
+      thought.flush();
 
       const tokTotal = (result.inputTokens ?? 0) + (result.outputTokens ?? 0);
       tracker.recordStep('inference', '引擎推理完成', inferStartMs, [result.model, result.ttftMs !== undefined ? `首字 ${result.ttftMs}ms` : undefined, tokTotal > 0 ? `${tokTotal} tok` : undefined].filter(Boolean).join(' · '));
@@ -217,7 +243,7 @@ export class ChatLane {
       this.deps.messageRepo.append({
         id: assistantMsgId, sessionId: entry.handle.sessionId, scopeId, role: 'assistant',
         content: artifactPath ? `${safeReply.slice(0, 1200)}\n\n[Full output offloaded to ${artifactPath}]` : safeReply, artifactPath, createdAt: new Date().toISOString(),
-      });
+      }, safeReply);
       this.deps.billing.record({
         lane: 'chat', engine: this.deps.engine.name, model: result.model, billingMode: this.deps.engine.name.startsWith('acp:') ? 'acp_subscription' : 'api_token',
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: 1, toolCalls: result.toolCalls, durationMs: result.durationMs,
@@ -225,7 +251,7 @@ export class ChatLane {
 
       const traceUrl = tracker.finalize(this.deps.engine.name, historyContent || cleanInput, safeReply, result, undefined, assembledPrompt);
       this.deps.eventBus.emit('chat.done', {
-        sessionId: entry.handle.sessionId, scopeId, messageId: assistantMsgId, content: safeReply, stopReason: result.stopReason, traceId: tracker.traceId, traceUrl,
+        sessionId: entry.handle.sessionId, scopeId, taskId, messageId: assistantMsgId, content: safeReply, stopReason: result.stopReason, traceId: tracker.traceId, traceUrl,
         durationMs: result.durationMs, ttftMs: result.ttftMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens, thoughtTokens: result.thoughtTokens, model: result.model,
       });
 
@@ -242,7 +268,8 @@ export class ChatLane {
       }
       return safeReply;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      if (this.pool.getEntry(scopeId) === entry) await this.pool.resetScope(scopeId, 'chat failed');
+      const message = redactSecrets(err instanceof Error ? err.message : String(err));
       tracker.recordStep('inference', '推理异常', sessStartMs, message, undefined, 'error');
       tracker.finalize(this.deps.engine.name, cleanInput, '', undefined, message, cleanInput);
       this.deps.eventBus.emit('chat.error', { sessionId: entry.handle.sessionId, scopeId, error: redactSecrets(message) });
@@ -255,35 +282,13 @@ export class ChatLane {
     }
   }
 
-  private async recoverEmptyReply(
-    entry: WarmSessionEntry, cleanInput: string, dynCaps: CapabilityDescriptor[], prev: AgentPromptResult,
-    callbacks: { onTextDelta: (d: string) => void; onThoughtDelta: (d: string) => void; onToolUpdate: (i: string, t: string, s: string) => void },
-    tracker: ChatTurnTracker
-  ): Promise<AgentPromptResult> {
-    const recStart = tracker.emitRunning('recovery', 'L0 拦截后自动续答', this.deniedToolsInTurn[0] || 'empty output');
-    const capNote = dynCaps.map((c) => `${c.id}: ${c.summary}`).join(' | ') || 'none';
-    const deniedNote = this.deniedToolsInTurn.length ? `Blocked tool(s): ${this.deniedToolsInTurn.join('; ')}. ` : '';
-    const userName = this.deps.getPersona?.()?.userName?.trim();
-    const voiceNote = userName ? `Address user as "${userName}". ` : '';
-    const next = await entry.handle.prompt(
-      `${deniedNote}${voiceNote}Do NOT call any shell, terminal, filesystem, or external tools. Current live runtime capabilities: ${capNote}. Answer directly in Chinese: ${cleanInput}`,
-      callbacks
-    );
-    tracker.recordStep('recovery', '续答完成', recStart, `${next.durationMs}ms`);
-    return {
-      text: next.text, stopReason: next.stopReason, toolCalls: prev.toolCalls + next.toolCalls, durationMs: prev.durationMs + next.durationMs,
-      ttftMs: prev.ttftMs ?? next.ttftMs, inputTokens: (prev.inputTokens ?? 0) + (next.inputTokens ?? 0),
-      outputTokens: (prev.outputTokens ?? 0) + (next.outputTokens ?? 0), thoughtTokens: (prev.thoughtTokens ?? 0) + (next.thoughtTokens ?? 0), model: next.model ?? prev.model,
-    };
-  }
-
   private async handleL0Permission(req: PermissionRequest): Promise<PermissionDecision> {
     const allowedChatTools = this.deps.baseCapabilities?.length
       ? new Set(this.deps.baseCapabilities.filter((c) => c.lane !== 'task').map((c) => c.id.toLowerCase()))
       : DEFAULT_CHAT_INTERNAL_TOOLS;
     const extNames = new Set((this.deps.getChatExternalMcps?.() ?? []).map((s) => s.name.toLowerCase()));
     const readRoots = this.deps.workspaceDir ? [this.deps.chatRoDir, this.deps.workspaceDir] : [this.deps.chatRoDir];
-    if (isL0ChatPermissionAllowed(req, allowedChatTools, extNames, readRoots, this.deps.workspaceDir)) {
+    if (isL0ChatPermissionAllowed(req, allowedChatTools, extNames, readRoots, this.deps.workspaceDir, this.deps.canonicalizePath)) {
       const allowOpt = req.options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ?? req.options[0];
       if (allowOpt) return { outcome: 'selected', optionId: allowOpt.optionId };
     }

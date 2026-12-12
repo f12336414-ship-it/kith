@@ -1,16 +1,14 @@
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { EventBusPort } from '../contracts/events.js';
-import type { ApprovalRepo, NotifierPort, SandboxExecRequest, TaskRepo } from '../contracts/ports.js';
+import type { ApprovalRepo, NotifierPort, TaskRepo } from '../contracts/ports.js';
 import type { ApprovalRecord } from '../contracts/runtime-types.js';
 import type { PermissionDecision, PermissionRequest, TaskRecord } from '../contracts/types.js';
-import { redactSecrets } from '../kernel/dlp.js';
+import { redactJson, redactSecrets } from '../kernel/dlp.js';
+import { stableJson } from '../kernel/stable-json.js';
 import {
-  DEFAULT_TASK_AUTO_APPROVE_TOOLS,
-  classifyDangerousPermission,
-  extractCommandText,
-  extractTargetPaths,
-  parseToolIdentifier,
+  classifyDangerousPermission, extractCommandText, extractTargetPaths, getManagedTaskTool, permissionMayHaveSideEffects,
   resolveSafeSandboxWorkDir,
 } from './permission-policy.js';
 import { ResourceLockManager } from './resource-lock.js';
@@ -19,8 +17,10 @@ export interface ActiveTaskContext {
   task: TaskRecord;
   resourceKeys: string[];
   traceEvents: Array<Record<string, unknown>>;
-  allowedWriteRoots: string[];
-  workstreamSandboxDir?: string;
+  allowedWriteRoots?: readonly string[];
+  cwd?: string;
+  signal?: AbortSignal;
+  acceptingTools?: boolean;
   onLocksReleased: () => void;
 }
 
@@ -29,57 +29,37 @@ interface PendingWaiter {
   resolve: (decision: 'approved' | 'denied') => void;
 }
 
-export interface SandboxTicketInput {
-  workDir: string;
-  command: string;
-  allowNetwork?: boolean;
-}
+const HARD_DENY_REASONS = new Set(['访问敏感凭据/系统认证文件', '修改受保护文件', '涉及 watchdog 受保护目录']);
+const ALLOW_OPTIONS = [
+  { optionId: 'allow', kind: 'allow_once', name: 'Allow once' },
+  { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
+];
+const cancelled = (reason: string): PermissionDecision => ({ outcome: 'cancelled', reason });
 
-const HARD_DENY_REASONS = new Set(['访问敏感凭据/系统认证文件', '修改受保护文件']);
-
-function buildSandboxTicketKey(taskId: string, input: SandboxTicketInput): string {
-  return `${taskId}\0${input.workDir}\0${Boolean(input.allowNetwork)}\0${input.command}`;
-}
-
-function formatApprovalTitle(dangerReason: string, req: PermissionRequest, workspaceDir?: string): string {
-  const parsed = parseToolIdentifier(req.toolName);
-  const rawObj =
-    req.rawInput && typeof req.rawInput === 'object' && !Array.isArray(req.rawInput)
-      ? (req.rawInput as Record<string, unknown>)
-      : undefined;
-
-  let base = '';
-  if (parsed && (parsed.tool === 'kith_sandbox_exec' || parsed.tool === 'sandbox_exec') && rawObj) {
-    const cmd = typeof rawObj.command === 'string' ? rawObj.command : extractCommandText(req);
-    const rawDir = typeof rawObj.workDir === 'string' ? rawObj.workDir : '';
-    const relDir =
-      rawDir && workspaceDir && path.isAbsolute(rawDir)
-        ? path.relative(path.resolve(workspaceDir), rawDir).replace(/\\/g, '/')
-        : rawDir;
-    const dirLabel = relDir && !relDir.startsWith('..') ? relDir : rawDir || 'default';
-    const net = rawObj.allowNetwork ? 'net=ON' : 'net=OFF';
-    base = `${net} | dir=${dirLabel} | ${cmd}`;
-  } else if (parsed && parsed.tool === 'kith_send_email' && rawObj) {
-    const toList = Array.isArray(rawObj.to) ? rawObj.to.map(String).join(', ') : '';
-    const acct = typeof rawObj.account === 'string' && rawObj.account.trim() ? ` (${rawObj.account.trim()})` : '';
-    const subj = typeof rawObj.subject === 'string' ? rawObj.subject.trim() : '';
-    base = `发邮件${acct} → ${toList} | 主题: ${subj}`;
-  } else {
-    const paths = extractTargetPaths(req);
-    const cmd = extractCommandText(req);
-    base = (req.kind === 'edit' || req.kind === 'move' || req.kind === 'delete' || req.kind === 'read' || req.kind === 'search')
-      ? (paths || cmd || req.toolName)
-      : (cmd || paths || req.toolName);
+function formatApprovalTitle(reason: string, req: PermissionRequest, workspaceDir?: string): string {
+  const tool = getManagedTaskTool(req.toolName);
+  const raw = req.rawInput as Record<string, unknown> | undefined;
+  let label = extractCommandText(req);
+  if (tool === 'kith_sandbox_exec' && typeof raw?.workDir === 'string') {
+    const dir = workspaceDir && path.isAbsolute(raw.workDir) ? path.relative(workspaceDir, raw.workDir) : raw.workDir;
+    label = `${raw.allowNetwork ? 'net=ON' : 'net=OFF'} | dir=${dir.replace(/\\/g, '/')} | ${label}`;
+  } else if (tool === 'kith_send_email') {
+    const recipients = ['to', 'cc', 'bcc'].flatMap((field) => Array.isArray(raw?.[field]) ? raw[field].map(String) : []);
+    label = `${String(raw?.account ?? '默认邮箱')} → ${recipients.join(', ')} | 主题: ${String(raw?.subject ?? '')}`;
+  } else if (tool === 'kith_register_l2_tool') {
+    label = `${String(raw?.toolName ?? '')}/${String(raw?.scriptFilename ?? '')} | ${String(raw?.testCommand ?? '')}`;
+  } else if (req.kind && ['edit', 'move', 'delete', 'read', 'search'].includes(req.kind)) {
+    label = extractTargetPaths(req) || label;
   }
-  const normalized = base.replace(/\s+/g, ' ').trim();
-  const label = normalized.length > 110 ? `${normalized.slice(0, 110)}…` : normalized;
-  return `[${dangerReason}] ${label}`;
+  return `[${reason}] ${redactSecrets(label).replace(/\s+/g, ' ').trim().slice(0, 180)}`;
 }
 
 export class TaskApprovalGate {
   private readonly waiters = new Map<string, PendingWaiter>();
-  private readonly sandboxTickets = new Map<string, number>();
+  private readonly turns = new Map<string, Promise<void>>();
+  private readonly tickets = new Map<string, number[]>();
   private activeTaskLookup?: (taskId: string) => ActiveTaskContext | undefined;
+  private disposed = false;
 
   constructor(
     private readonly taskRepo: TaskRepo,
@@ -87,201 +67,212 @@ export class TaskApprovalGate {
     private readonly locks: ResourceLockManager,
     private readonly notifier: NotifierPort,
     private readonly eventBus: EventBusPort,
-    private readonly workspaceDir?: string
+    private readonly workspaceDir?: string,
+    private readonly canonicalizePath?: (target: string) => string
   ) {}
 
   bindActiveTaskLookup(lookup: (taskId: string) => ActiveTaskContext | undefined): void {
     this.activeTaskLookup = lookup;
   }
 
-  async authorizeSandboxToolCall(
-    taskId: string | undefined,
-    req: SandboxExecRequest
-  ): Promise<{ approved: boolean; reason?: string }> {
-    if (!taskId) {
-      return { approved: false, reason: 'Sandbox execution requires an active task context for human approval.' };
-    }
-    const active = this.activeTaskLookup?.(taskId);
-    if (!active) {
-      return { approved: false, reason: `Task '${taskId}' is not active; sandbox execution denied.` };
-    }
-    if (this.consumeSandboxTicket(taskId, req)) {
-      return { approved: true };
-    }
-    const decision = await this.requestPermission(
-      active.task,
-      active.resourceKeys,
-      {
-        sessionId: taskId,
-        toolName: 'kith_sandbox_exec',
-        title: `Sandbox command: ${req.command.slice(0, 80)}`,
-        kind: 'execute',
-        rawInput: {
-          workDir: req.workDir,
-          command: req.command,
-          timeoutMs: req.timeoutMs,
-          allowNetwork: Boolean(req.allowNetwork),
-        },
-        options: [
-          { optionId: 'allow', kind: 'allow_once', name: 'Approve sandbox command' },
-          { optionId: 'deny', kind: 'reject_once', name: 'Deny sandbox command' },
-        ],
-      },
-      active.traceEvents,
-      active.onLocksReleased,
-      active.allowedWriteRoots,
-      active.workstreamSandboxDir
-    );
-    if (decision.outcome === 'selected' && decision.optionId === 'allow') {
-      this.consumeSandboxTicket(taskId, req);
-      return { approved: true };
-    }
-    return {
-      approved: false,
-      reason: decision.outcome === 'cancelled' ? decision.reason : 'Sandbox execution denied by user.',
-    };
+  getTaskSignal(taskId: string | undefined): AbortSignal | undefined {
+    return taskId ? this.activeTaskLookup?.(taskId)?.signal : undefined;
   }
 
-  consumeSandboxTicket(taskId: string, input: SandboxTicketInput): boolean {
-    const now = Date.now();
-    for (const [k, exp] of this.sandboxTickets.entries()) {
-      if (exp <= now) this.sandboxTickets.delete(k);
+  async waitForTaskTools(taskId: string): Promise<void> {
+    await this.turns.get(taskId);
+  }
+
+  async authorizeToolCall(
+    taskId: string | undefined, toolName: string, input: Record<string, unknown>
+  ): Promise<{ approved: boolean; reason?: string; release?: () => void }> {
+    const active = taskId ? this.activeTaskLookup?.(taskId) : undefined;
+    const tool = getManagedTaskTool(toolName);
+    if (!active || !tool) return { approved: false, reason: 'Tool requires an active task and human approval.' };
+    const release = await this.enter(active.task.id);
+    let authorized = false;
+    try {
+      if (!this.isAvailable(active)) return { approved: false, reason: 'Task cancelled or inactive.' };
+      const req: PermissionRequest = {
+        sessionId: active.task.id, toolName: tool, title: tool, kind: 'execute', rawInput: input, options: ALLOW_OPTIONS,
+      };
+      const reason = this.classify(active, req);
+      const key = this.ticketKey(active.task.id, req);
+      const accepted = !(reason && HARD_DENY_REASONS.has(reason)) &&
+        ((key && this.consumeTicket(key)) || await this.prompt(active, req, reason ?? '需人工确认') === 'approved');
+      if (!accepted || !this.isAvailable(active)) return { approved: false, reason: 'Tool approval denied or cancelled.' };
+      this.taskRepo.markSideEffect(active.task.id);
+      authorized = true;
+      return { approved: true, release };
+    } finally {
+      if (!authorized) release();
     }
-    const key = buildSandboxTicketKey(taskId, input);
-    const exp = this.sandboxTickets.get(key);
-    if (!exp || exp <= now) return false;
-    this.sandboxTickets.delete(key);
-    return true;
   }
 
   async requestPermission(
-    task: TaskRecord,
-    resourceKeys: string[],
-    req: PermissionRequest,
-    traceEvents: Array<Record<string, unknown>>,
-    onLocksReleased: () => void,
-    allowedWriteRoots?: readonly string[],
-    workstreamSandboxDir?: string
+    task: TaskRecord, resourceKeys: string[], req: PermissionRequest,
+    traceEvents: Array<Record<string, unknown>>, onLocksReleased: () => void,
+    allowedWriteRoots?: readonly string[], signal?: AbortSignal, cwd?: string
   ): Promise<PermissionDecision> {
-    const roots = allowedWriteRoots ?? (this.workspaceDir ? [this.workspaceDir] : undefined);
-    const dangerReason = classifyDangerousPermission(req, DEFAULT_TASK_AUTO_APPROVE_TOOLS, roots, this.workspaceDir, workstreamSandboxDir);
-    if (!dangerReason) {
-      traceEvents.push({ step: 'permission_auto_approved', toolName: req.toolName, kind: req.kind });
-      const allow = req.options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ?? req.options[0];
-      if (allow) return { outcome: 'selected', optionId: allow.optionId };
-    } else if (HARD_DENY_REASONS.has(dangerReason)) {
-      traceEvents.push({ step: 'permission_auto_denied', toolName: req.toolName, kind: req.kind, reason: dangerReason });
-      const rejectOpt = req.options.find((o) => o.kind.startsWith('reject'));
-      return rejectOpt
-        ? { outcome: 'selected', optionId: rejectOpt.optionId }
-        : { outcome: 'cancelled', reason: '禁止直接访问 Kith 内部数据库、凭据或受保护文件，请改用 kith_* MCP 工具完成（无需打扰用户审批）。' };
-    }
-
-    const approvalId = `appr_${randomUUID().slice(0, 8)}`;
-    const displayTitle = formatApprovalTitle(dangerReason ?? '需人工确认', req, this.workspaceDir);
-    const record: ApprovalRecord = {
-      id: approvalId,
-      taskId: task.id,
-      toolName: req.toolName,
-      title: displayTitle,
-      rawInputJson: req.rawInput !== undefined ? redactSecrets(JSON.stringify(req.rawInput)) : undefined,
-      status: 'pending',
-      createdAt: new Date().toISOString(),
-    };
-    this.approvalRepo.create(record);
-    this.taskRepo.updateStatus(task.id, 'waiting_approval');
-    this.locks.releaseAll(task.id);
-    traceEvents.push({ step: 'approval_paused', approvalId, toolName: req.toolName, reason: dangerReason });
-    this.eventBus.emit('task.updated', {
-      taskId: task.id,
-      status: 'waiting_approval',
-      summary: `Awaiting approval ${displayTitle}`,
-    });
-    this.eventBus.emit('task.approval_needed', {
-      approvalId,
-      taskId: task.id,
-      toolName: req.toolName,
-      title: displayTitle,
-    });
-    void this.notifier.notify('Kith 审批请求', `${task.title}: ${displayTitle}`, 'urgent');
-    onLocksReleased();
-
-    const decision = await new Promise<'approved' | 'denied'>((resolve) => {
-      this.waiters.set(approvalId, { taskId: task.id, resolve });
-    });
-
-    if (decision === 'approved') {
-      while (true) {
-        const latest = this.taskRepo.getById(task.id);
-        if (!latest || latest.status === 'cancelled') return { outcome: 'cancelled', reason: 'Task cancelled' };
-        if (this.locks.acquire(task.id, resourceKeys).acquired) break;
-        await new Promise((r) => setTimeout(r, 40));
+    const active: ActiveTaskContext = { task, resourceKeys, traceEvents, onLocksReleased, allowedWriteRoots, cwd, signal };
+    const release = await this.enter(task.id);
+    try {
+      if (!this.isAvailable(active)) return cancelled('Task cancelled or inactive.');
+      const reason = this.classify(active, req);
+      if (reason && HARD_DENY_REASONS.has(reason)) {
+        traceEvents.push({ step: 'permission_auto_denied', toolName: req.toolName, kind: req.kind, reason });
+        return this.deny(req);
       }
-      this.taskRepo.updateStatus(task.id, 'running');
-      this.eventBus.emit('task.updated', { taskId: task.id, status: 'running', summary: 'Approval granted; resumed.' });
-      this.maybeIssueSandboxTicket(task.id, req);
-      const allow = req.options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ?? req.options[0];
-      if (allow) return { outcome: 'selected', optionId: allow.optionId };
+      const singleUse = req.options.find((o) => o.kind === 'allow_once');
+      const allow = singleUse ?? (!reason ? req.options.find((o) => o.kind === 'allow_always') : undefined);
+      if (!allow) return this.deny(req);
+      if (reason) {
+        if (await this.prompt(active, req, reason) !== 'approved' || !this.isAvailable(active)) return this.deny(req);
+        const key = this.ticketKey(task.id, req);
+        if (key) this.issueTicket(key);
+      } else {
+        traceEvents.push({ step: 'permission_auto_approved', toolName: req.toolName, kind: req.kind });
+      }
+      if (!getManagedTaskTool(req.toolName) && permissionMayHaveSideEffects(req)) this.taskRepo.markSideEffect(task.id);
+      return { outcome: 'selected', optionId: allow.optionId };
+    } finally {
+      release();
     }
-
-    const deny = req.options.find((o) => o.kind.startsWith('reject'));
-    if (deny) return { outcome: 'selected', optionId: deny.optionId };
-    return { outcome: 'cancelled', reason: 'Denied by user.' };
   }
 
   resolve(approvalId: string, decision: 'approved' | 'denied', reason?: string): ApprovalRecord | null {
     const existing = this.approvalRepo.getById(approvalId);
     if (!existing || existing.status !== 'pending') return existing;
     const updated = this.approvalRepo.resolve(approvalId, decision, reason);
-    this.eventBus.emit('task.approval_resolved', { approvalId, taskId: existing.taskId, decision });
     const waiter = this.waiters.get(approvalId);
-    if (waiter) {
-      this.waiters.delete(approvalId);
-      waiter.resolve(decision);
-    }
+    this.waiters.delete(approvalId);
+    waiter?.resolve(decision);
+    this.eventBus.emit('task.approval_resolved', { approvalId, taskId: existing.taskId, decision });
     return updated;
   }
 
   cancelForTask(taskId: string): void {
-    for (const key of this.sandboxTickets.keys()) {
-      if (key.startsWith(`${taskId}\0`)) this.sandboxTickets.delete(key);
+    for (const key of this.tickets.keys()) {
+      if (key.startsWith(`${taskId}\0`)) this.tickets.delete(key);
     }
-    for (const [aid, w] of this.waiters.entries()) {
-      if (w.taskId === taskId) {
-        this.waiters.delete(aid);
-        this.approvalRepo.resolve(aid, 'denied', 'Task cancelled');
-        w.resolve('denied');
-      }
+    for (const [id, waiter] of this.waiters) {
+      if (waiter.taskId === taskId) this.resolve(id, 'denied', 'Task cancelled');
     }
   }
 
   dispose(): void {
-    this.sandboxTickets.clear();
-    for (const [aid, w] of this.waiters.entries()) {
-      this.waiters.delete(aid);
-      w.resolve('denied');
+    this.disposed = true;
+    this.tickets.clear();
+    for (const id of this.waiters.keys()) this.resolve(id, 'denied', 'Service stopping');
+  }
+
+  private async enter(taskId: string): Promise<() => void> {
+    const previous = this.turns.get(taskId) ?? Promise.resolve();
+    let unlock!: () => void;
+    const current = new Promise<void>((resolve) => { unlock = resolve; });
+    const tail = previous.then(() => current);
+    this.turns.set(taskId, tail);
+    await previous;
+    return () => {
+      if (this.turns.get(taskId) === tail) this.turns.delete(taskId);
+      unlock();
+    };
+  }
+
+  private isAvailable(active: ActiveTaskContext): boolean {
+    if (this.disposed || active.signal?.aborted || active.acceptingTools === false ||
+        this.activeTaskLookup?.(active.task.id)?.acceptingTools === false) return false;
+    const status = this.taskRepo.getById(active.task.id)?.status;
+    return status === 'running' || status === 'waiting_approval';
+  }
+
+  private classify(active: ActiveTaskContext, req: PermissionRequest): string | null {
+    return classifyDangerousPermission(req, undefined, active.allowedWriteRoots, this.workspaceDir, active.cwd, this.canonicalizePath);
+  }
+
+  private deny(req: PermissionRequest): PermissionDecision {
+    const reject = req.options.find((o) => o.kind.startsWith('reject'));
+    return reject ? { outcome: 'selected', optionId: reject.optionId } : cancelled('Denied by approval gate.');
+  }
+
+  private async prompt(active: ActiveTaskContext, req: PermissionRequest, reason: string): Promise<'approved' | 'denied'> {
+    const { task, signal } = active;
+    const approvalId = `appr_${randomUUID().slice(0, 8)}`;
+    const title = formatApprovalTitle(reason, req, this.workspaceDir);
+    const record: ApprovalRecord = {
+      id: approvalId, taskId: task.id, toolName: req.toolName, title,
+      rawInputJson: req.rawInput !== undefined ? redactJson(req.rawInput) : undefined,
+      status: 'pending', createdAt: new Date().toISOString(),
+    };
+    const answer = new Promise<'approved' | 'denied'>((resolve) => this.waiters.set(approvalId, { taskId: task.id, resolve }));
+    const onAbort = () => {
+      try {
+        this.resolve(approvalId, 'denied', 'Task cancelled');
+      } catch (err) {
+        console.warn('[kith] Could not persist an interrupted approval:', approvalId, redactSecrets(String(err)));
+      } finally {
+        this.waiters.get(approvalId)?.resolve('denied');
+      }
+    };
+    try {
+      this.approvalRepo.create(record);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.taskRepo.updateStatus(task.id, 'waiting_approval');
+      this.locks.releaseAll(task.id);
+      active.traceEvents.push({ step: 'approval_paused', approvalId, toolName: req.toolName, reason });
+      this.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'waiting_approval', summary: `Awaiting approval ${title}` });
+      this.eventBus.emit('task.approval_needed', { approvalId, taskId: task.id, toolName: req.toolName, title });
+      void this.notifier.notify('Kith 审批请求', `${task.title}: ${title}`, 'urgent').catch(() => undefined);
+      active.onLocksReleased();
+      const decision = await answer;
+      while (this.isAvailable(active)) {
+        if (this.locks.acquire(task.id, active.resourceKeys).acquired) {
+          this.taskRepo.updateStatus(task.id, 'running');
+          this.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'running', summary: `Approval ${decision}; resumed.` });
+          return decision;
+        }
+        await delay(40, undefined, { signal }).catch(() => undefined);
+      }
+      return 'denied';
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      if (this.waiters.delete(approvalId) && this.approvalRepo.getById(approvalId)?.status === 'pending') {
+        this.approvalRepo.resolve(approvalId, 'denied', 'Approval interrupted');
+      }
     }
   }
 
-  private maybeIssueSandboxTicket(taskId: string, req: PermissionRequest): void {
-    const parsed = parseToolIdentifier(req.toolName);
-    if (!parsed || parsed.tool !== 'kith_sandbox_exec') return;
-    if (!req.rawInput || typeof req.rawInput !== 'object' || Array.isArray(req.rawInput)) return;
+  private ticketKey(taskId: string, req: PermissionRequest): string | undefined {
+    const tool = getManagedTaskTool(req.toolName);
+    if (!tool || !req.rawInput || typeof req.rawInput !== 'object' || Array.isArray(req.rawInput)) return undefined;
     const raw = req.rawInput as Record<string, unknown>;
-    if (typeof raw.command !== 'string') return;
-    let workDir = typeof raw.workDir === 'string' ? raw.workDir : '';
-    if (this.workspaceDir) {
+    let input = raw;
+    if (tool === 'kith_sandbox_exec') {
+      const workDir = typeof raw.workDir === 'string' ? raw.workDir : undefined;
       try {
-        workDir = resolveSafeSandboxWorkDir(this.workspaceDir, workDir || undefined, 'sandbox/tool-exec');
+        input = {
+          ...raw, workDir: this.workspaceDir ? resolveSafeSandboxWorkDir(this.workspaceDir, workDir, 'sandbox/tool-exec') : workDir,
+          allowNetwork: Boolean(raw.allowNetwork), timeoutMs: raw.timeoutMs ?? 30_000,
+        };
       } catch {
-        return;
+        return undefined;
       }
     }
-    const key = buildSandboxTicketKey(taskId, {
-      workDir,
-      command: raw.command,
-      allowNetwork: Boolean(raw.allowNetwork),
-    });
-    this.sandboxTickets.set(key, Date.now() + 30_000);
+    return `${taskId}\0${tool}\0${createHash('sha256').update(stableJson(input)).digest('hex')}`;
+  }
+
+  private issueTicket(key: string): void {
+    const now = Date.now();
+    for (const [k, issued] of this.tickets) {
+      if (issued.every((expiry) => expiry <= now)) this.tickets.delete(k);
+    }
+    this.tickets.set(key, [...(this.tickets.get(key) ?? []), now + 30_000]);
+  }
+
+  private consumeTicket(key: string): boolean {
+    const valid = (this.tickets.get(key) ?? []).filter((expiry) => expiry > Date.now());
+    if (valid.length > 1) this.tickets.set(key, valid.slice(1));
+    else this.tickets.delete(key);
+    return valid.length > 0;
   }
 }

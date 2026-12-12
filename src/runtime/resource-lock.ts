@@ -2,25 +2,42 @@ import type { ResourceLockRepo } from '../contracts/ports.js';
 import type { LockAcquireResult, ResourceLockRecord } from '../contracts/runtime-types.js';
 
 export class ResourceLockManager {
+  private readonly leases = new Map<string, { keys: string[]; ttlMs: number }>();
+
   constructor(
     private readonly repo: ResourceLockRepo,
     private readonly defaultTtlMs = 120_000
   ) {}
 
+  get renewalIntervalMs(): number {
+    return Math.max(1, Math.min(10_000, Math.floor(this.defaultTtlMs / 3)));
+  }
+
   normalizeKeys(keys: string[]): string[] {
-    return [...new Set(keys.map((k) => k.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    return [...new Set(keys.map((k) => k.trim()).filter(Boolean))].sort();
   }
 
   acquire(taskId: string, keys: string[], ttlMs = this.defaultTtlMs): LockAcquireResult {
     const sorted = this.normalizeKeys(keys);
-    return this.repo.acquireBatch(taskId, sorted, ttlMs);
+    if (!sorted.length) return { acquired: true };
+    for (const [ownerTaskId, lease] of this.leases) {
+      if (ownerTaskId === taskId) continue;
+      const resourceKey = sorted.find((key) => lease.keys.includes(key));
+      if (resourceKey) return { acquired: false, blockedBy: { resourceKey, ownerTaskId } };
+    }
+    const result = this.repo.acquireBatch(taskId, sorted, ttlMs);
+    if (result.acquired) this.leases.set(taskId, { keys: sorted, ttlMs });
+    return result;
   }
 
-  renew(taskId: string, ttlMs = this.defaultTtlMs): number {
-    return this.repo.renewTaskLocks(taskId, ttlMs);
+  renewHeld(): void {
+    for (const [taskId, lease] of this.leases) {
+      this.repo.renewTaskLocks(taskId, lease.ttlMs);
+    }
   }
 
   releaseAll(taskId: string): number {
+    this.leases.delete(taskId);
     return this.repo.releaseTaskLocks(taskId);
   }
 

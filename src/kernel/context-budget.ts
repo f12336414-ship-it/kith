@@ -140,7 +140,7 @@ export function buildPartnerBootstrapPrompt(options: {
   );
 
   const capLines = options.capabilities.map((c) => `- ${c.id} (${c.lane}): ${c.summary}`);
-  const lessonLines = (options.lessons ?? []).slice(0, 6).map((l) => `- [${l.scope}] ${l.summary}`);
+  const lessonLines = (options.lessons ?? []).filter((l) => !l.supersededBy).slice(0, 6).map((l) => `- [${l.scope}] ${l.summary}`);
   const dynamicParts: string[] = [];
   if (options.workflows?.trim()) {
     dynamicParts.push(`## Operating Guardrails\n${options.workflows.trim()}`);

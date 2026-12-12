@@ -98,6 +98,7 @@ export const defaultEmailClientFactory: EmailClientFactory = {
       host: account.imapHost,
       port: account.imapPort,
       secure: account.imapSecure,
+      ...(!account.imapSecure && { doSTARTTLS: true }),
       auth: {
         user: account.username || account.email,
         pass: password,
@@ -120,6 +121,7 @@ export const defaultEmailClientFactory: EmailClientFactory = {
       host: account.smtpHost,
       port: account.smtpPort,
       secure: account.smtpSecure,
+      requireTLS: !account.smtpSecure,
       auth: {
         user: account.username || account.email,
         pass: password,

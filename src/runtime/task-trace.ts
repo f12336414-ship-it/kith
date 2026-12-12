@@ -1,4 +1,4 @@
-import type { AgentPromptResult, AgentSessionHandle, ObservabilityPort } from '../contracts/ports.js';
+import type { AgentPromptCallbacks, AgentPromptResult, AgentSessionHandle, ObservabilityPort } from '../contracts/ports.js';
 import type { TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
@@ -39,7 +39,7 @@ export function emitTaskTrace(
 ): void {
   if (!observability) return;
   const project = typeof payload.project === 'string' && payload.project.trim() ? payload.project.trim() : undefined;
-  const scopeId = project ? `ws:${project}` : undefined;
+  const scopeId = task.scopeId ?? (project ? `ws:${project}` : undefined);
   void observability.recordTurnTrace({
     traceId: task.id,
     sessionId: scopeId || task.id,
@@ -68,13 +68,19 @@ export function emitTaskTrace(
   }).catch(() => {});
 }
 
+function sumUsage(a?: number, b?: number): number | undefined {
+  return a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+}
+
 export async function recoverEmptyWorkerReply(
   session: AgentSessionHandle,
   prev: AgentPromptResult,
+  callbacks: AgentPromptCallbacks,
   traceEvents: Array<Record<string, unknown>>
 ): Promise<AgentPromptResult> {
   const next = await session.prompt(
-    'Your previous response was empty (a tool call may have been denied by security policy). Do NOT call any more tools; immediately summarize all verified results, what succeeded, any blocked step, and the clear next step in Chinese.'
+    'Your previous response was empty (a tool call may have been denied by security policy). Do NOT call any more tools; immediately summarize all verified results, what succeeded, any blocked step, and the clear next step in Chinese.',
+    callbacks
   );
   traceEvents.push({ step: 'empty_reply_recovered', durationMs: next.durationMs });
   return {
@@ -83,9 +89,9 @@ export async function recoverEmptyWorkerReply(
     toolCalls: prev.toolCalls + next.toolCalls,
     durationMs: prev.durationMs + next.durationMs,
     ttftMs: prev.ttftMs ?? next.ttftMs,
-    inputTokens: (prev.inputTokens ?? 0) + (next.inputTokens ?? 0),
-    outputTokens: (prev.outputTokens ?? 0) + (next.outputTokens ?? 0),
-    thoughtTokens: (prev.thoughtTokens ?? 0) + (next.thoughtTokens ?? 0),
+    inputTokens: sumUsage(prev.inputTokens, next.inputTokens),
+    outputTokens: sumUsage(prev.outputTokens, next.outputTokens),
+    thoughtTokens: sumUsage(prev.thoughtTokens, next.thoughtTokens),
     model: next.model ?? prev.model,
   };
 }

@@ -4,14 +4,11 @@ import type { EventBusPort } from '../../contracts/events.js';
 import type { MemoryIndexRepo, ProjectMemoryEntry, ProjectMemoryPort } from '../../contracts/ports.js';
 import type { MemoryHistoryEntry } from '../../contracts/settings-types.js';
 import type { LessonRecord, LessonUpsertInput, MemorySearchHit } from '../../contracts/types.js';
+import { projectSlug } from '../../kernel/project-slug.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 import { MemoryGit, atomicWriteFile } from './memory-git.js';
 
 const DEFAULT_CORE_MD = `# Kith Core Consensus\n\n## Current Focus\n- Establish Kith Phase 1 minimal controllable partner.\n\n## Preferences & Principles\n- Independent judgment over sycophancy.\n- Transparent, editable local memory.\n`;
-
-function safeSlug(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'general';
-}
 
 export class MemoryService implements ProjectMemoryPort {
   private readonly memoryDir: string;
@@ -81,7 +78,7 @@ export class MemoryService implements ProjectMemoryPort {
   }
 
   projectExists(name: string): boolean {
-    const safe = path.basename(name.endsWith('.md') ? name : `${name}.md`);
+    const safe = `${projectSlug(name)}.md`;
     return fs.existsSync(path.join(this.projectsDir, safe));
   }
 
@@ -90,7 +87,7 @@ export class MemoryService implements ProjectMemoryPort {
     let fullPath = path.join(this.projectsDir, clean);
     let filename = clean;
     if (!fs.existsSync(fullPath)) {
-      const slugged = `${safeSlug(name.replace(/\.md$/i, ''))}.md`;
+      const slugged = `${projectSlug(name.replace(/\.md$/i, ''))}.md`;
       const alt = path.join(this.projectsDir, slugged);
       if (!fs.existsSync(alt)) return null;
       fullPath = alt;
@@ -117,7 +114,7 @@ export class MemoryService implements ProjectMemoryPort {
   }
 
   writeProject(name: string, content: string): void {
-    const safe = `${safeSlug(name.replace(/\.md$/i, ''))}.md`;
+    const safe = `${projectSlug(name.replace(/\.md$/i, ''))}.md`;
     const clean = redactSecrets(content);
     atomicWriteFile(path.join(this.projectsDir, safe), clean);
     this.indexRepo.upsertDocument(`memory/projects/${safe}`, safe, clean);
@@ -127,8 +124,8 @@ export class MemoryService implements ProjectMemoryPort {
 
   upsertLesson(input: LessonUpsertInput): LessonRecord {
     const cleanInput: LessonUpsertInput = {
-      scope: input.scope.trim() || 'general',
-      summary: redactSecrets(input.summary).trim(),
+      scope: redactSecrets(input.scope.trim().replace(/\s+/g, ' ')) || 'general',
+      summary: redactSecrets(input.summary).trim().replace(/\s+/g, ' '),
       detail: redactSecrets(input.detail).trim(),
       sourceTaskId: input.sourceTaskId,
     };
@@ -156,7 +153,7 @@ export class MemoryService implements ProjectMemoryPort {
 
   search(query: string, limit = 8): { memories: MemorySearchHit[]; lessons: LessonRecord[] } {
     const q = query.trim();
-    if (!q) return { memories: [], lessons: this.indexRepo.listLessons().slice(0, limit) };
+    if (!q) return { memories: [], lessons: this.indexRepo.listLessons().filter((l) => !l.supersededBy).slice(0, limit) };
     const memories = this.indexRepo.searchDocuments(q, limit);
     const lower = q.toLowerCase();
     const lessons = this.indexRepo
@@ -213,30 +210,38 @@ export class MemoryService implements ProjectMemoryPort {
 
   private syncScopeLessonsMarkdown(scope: string): void {
     const items = this.indexRepo.listLessons(scope).filter((l) => !l.supersededBy);
-    const filePath = path.join(this.lessonsDir, `${safeSlug(scope)}.md`);
+    const filePath = path.join(this.lessonsDir, `${projectSlug(scope.replace(/[\\/]/g, ':'))}.md`);
     const body = items.length
-      ? items.map((l) => `- **${l.summary}** (hits=${l.hitCount}, src=${l.sourceTaskId ?? 'manual'})\n  ${l.detail}`).join('\n')
+      ? items.map((l) => `- **${l.summary}** (hits=${l.hitCount}, src=${l.sourceTaskId ?? 'manual'})\n  ${l.detail.replace(/\r?\n/g, '\n  ')}`).join('\n')
       : '_No active lessons._';
     const content = `# Lessons: ${scope}\n\n${body}\n`;
     atomicWriteFile(filePath, content);
-    this.indexRepo.upsertDocument(`lessons/${safeSlug(scope)}.md`, `Lessons: ${scope}`, content);
+    this.indexRepo.upsertDocument(`lessons/${projectSlug(scope.replace(/[\\/]/g, ':'))}.md`, `Lessons: ${scope}`, content);
   }
 
   private reindexAll(): void {
-    for (const rel of ['memory/core.md', 'memory/inbox.md']) {
-      const full = path.join(this.workspaceDir, rel);
-      if (fs.existsSync(full)) {
-        this.indexRepo.upsertDocument(rel, path.basename(rel), fs.readFileSync(full, 'utf8'));
+    fs.mkdirSync(this.lessonsDir, { recursive: true });
+    fs.mkdirSync(this.projectsDir, { recursive: true });
+    const paths = [
+      'memory/core.md', 'memory/inbox.md', ...this.listProjects().map((name) => `memory/projects/${name}`),
+      ...fs.readdirSync(this.lessonsDir).filter((name) => name.endsWith('.md')).map((name) => `lessons/${name}`),
+    ];
+    const documents = [];
+    const lessons: Array<LessonUpsertInput & { hitCount: number }> = [];
+    for (const rel of paths) {
+      const file = path.join(this.workspaceDir, rel);
+      if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) continue;
+      const content = redactSecrets(fs.readFileSync(file, 'utf8'));
+      documents.push({ path: rel, title: path.basename(file), content });
+      if (!rel.startsWith('lessons/')) continue;
+      const scope = /^# Lessons: (.+)$/m.exec(content)?.[1]?.trim();
+      if (!scope) continue;
+      const pattern = /^- \*\*(.+)\*\* \(hits=(\d+), src=(.*)\)\r?\n  ([\s\S]*?)(?=\r?\n- \*\*|(?![\s\S]))/gm;
+      for (const [, summary, hits, source, detail] of content.matchAll(pattern)) {
+        lessons.push({ scope, summary, detail: detail.trimEnd().replace(/\r?\n  /g, '\n'), hitCount: Number(hits),
+          sourceTaskId: source === 'manual' ? undefined : source });
       }
     }
-    for (const proj of this.listProjects()) {
-      const rel = `memory/projects/${proj}`;
-      this.indexRepo.upsertDocument(rel, proj, fs.readFileSync(path.join(this.projectsDir, proj), 'utf8'));
-    }
-    for (const entry of fs.readdirSync(this.lessonsDir, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.endsWith('.md')) {
-        this.indexRepo.upsertDocument(`lessons/${entry.name}`, entry.name, fs.readFileSync(path.join(this.lessonsDir, entry.name), 'utf8'));
-      }
-    }
+    this.indexRepo.rebuild(documents, lessons);
   }
 }

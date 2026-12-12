@@ -1,3 +1,5 @@
+export const MAX_EMAIL_ACCOUNTS = 50;
+
 export type EmailProviderId =
   | 'qq'
   | '163'
@@ -136,8 +138,21 @@ export interface EmailTestResult {
   actionHint?: string;
 }
 
+export interface EmailInboxCursor {
+  mailboxId: string;
+  uidValidity: string;
+  throughUid: number;
+}
+
+export interface EmailInboxPollResult {
+  baseline: boolean;
+  cursor: EmailInboxCursor;
+  messages: EmailMessageSummary[];
+}
+
 export interface EmailPort {
   listAccounts(): EmailAccountSummary[];
+  pollInbox(accountId: string, cursor?: EmailInboxCursor): Promise<EmailInboxPollResult>;
   listMessages(input: EmailListInput): Promise<{
     account: EmailAccountSummary;
     folder: string;

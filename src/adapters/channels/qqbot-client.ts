@@ -96,7 +96,7 @@ export class QqBotClient {
   private readonly tokenUrl: string;
   private readonly fetchFn: typeof fetch;
   private cachedToken?: { key: string; token: string; expiresAtMs: number };
-  private inflightToken?: Promise<string>;
+  private inflightToken?: { key: string; job: Promise<string> };
 
   constructor(private readonly opts: QqBotClientOptions) {
     this.tokenUrl = opts.tokenUrl ?? DEFAULT_QQ_TOKEN_URL;
@@ -110,6 +110,7 @@ export class QqBotClient {
 
   invalidateToken(): void {
     this.cachedToken = undefined;
+    this.inflightToken = undefined;
   }
 
   async getAccessToken(forceRefresh = false): Promise<string> {
@@ -121,7 +122,7 @@ export class QqBotClient {
     if (!forceRefresh && this.cachedToken?.key === credHash && Date.now() < this.cachedToken.expiresAtMs) {
       return this.cachedToken.token;
     }
-    if (!forceRefresh && this.inflightToken) return this.inflightToken;
+    if (!forceRefresh && this.inflightToken?.key === credHash) return this.inflightToken.job;
 
     const job = (async () => {
       const res = await this.fetchFn(this.tokenUrl, {
@@ -144,11 +145,11 @@ export class QqBotClient {
       return data.access_token;
     })();
 
-    this.inflightToken = job;
+    this.inflightToken = { key: credHash, job };
     try {
       return await job;
     } finally {
-      if (this.inflightToken === job) this.inflightToken = undefined;
+      if (this.inflightToken?.job === job) this.inflightToken = undefined;
     }
   }
 
@@ -167,8 +168,10 @@ export class QqBotClient {
     return data.url;
   }
 
-  async sendText(target: QqTarget, content: string, msgId?: string, msgSeq?: number): Promise<void> {
+  async sendText(target: QqTarget, content: string, msgId?: string, msgSeq?: number, current?: () => boolean): Promise<void> {
+    const apiBase = this.getApiBase();
     const token = await this.getAccessToken();
+    if (current && !current()) throw new Error('QQ 连接或接收方已变更');
     const pathPart =
       target.kind === 'group'
         ? `/v2/groups/${encodeURIComponent(target.id)}/messages`
@@ -178,7 +181,7 @@ export class QqBotClient {
       body.msg_id = msgId;
       body.msg_seq = msgSeq ?? 1;
     }
-    const res = await this.fetchFn(`${this.getApiBase()}${pathPart}`, {
+    const res = await this.fetchFn(`${apiBase}${pathPart}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `QQBot ${token}` },
       body: JSON.stringify(body),
@@ -245,12 +248,6 @@ export function extractQqInbound(
     return groupId && senderId ? { target: { kind: 'group', id: groupId }, senderId, promptText } : null;
   }
   return null;
-}
-
-export function extractQqFriendAdd(eventType: string, d: Record<string, unknown>): string | null {
-  if (eventType !== 'FRIEND_ADD') return null;
-  const openId = String(d.openid ?? d.user_openid ?? '').trim();
-  return openId || null;
 }
 
 export const FALLBACK_QQ_CONFIG: QqBotConfig = {

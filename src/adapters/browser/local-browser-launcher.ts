@@ -107,11 +107,11 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
         while (Date.now() < stopAt && (await this.isRunning())) await new Promise((r) => setTimeout(r, 150));
         this.launchedPid = null;
       } else {
-        await this.openOrFocusTab(safeUrl);
+        const targetId = await this.openOrFocusTab(safeUrl);
         const message = this.mode === 'desktop'
           ? '已在专用浏览器窗口中打开登录页'
           : '已在 Kith 内置浏览器中打开目标页面';
-        return { launched: true, alreadyRunning: true, cdpUrl: this.cdpUrl, message };
+        return { launched: true, alreadyRunning: true, cdpUrl: this.cdpUrl, targetId, message };
       }
     }
 
@@ -137,19 +137,22 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     }
     const headless = await this.configureDisplayMode(env);
 
-    const args = buildBrowserLaunchArgs({ cdpPort: this.cdpPort, profileDir: this.profileDir, url: safeUrl, proxyUrl, headless });
+    const args = buildBrowserLaunchArgs({ cdpPort: this.cdpPort, profileDir: this.profileDir, url: 'about:blank', proxyUrl, headless });
     const child = spawn(bin, args, { detached: true, stdio: 'ignore', env });
+    let launchError: Error | undefined;
+    child.once('error', (err) => { launchError = err; });
     this.launchedPid = child.pid ?? null;
     this.launchedProxyUrl = proxyUrl ?? '';
     child.unref();
 
     const deadline = Date.now() + 8000;
-    while (Date.now() < deadline) {
+    while (!launchError && Date.now() < deadline) {
       if (await this.isRunning()) {
+        const targetId = await this.openOrFocusTab(safeUrl);
         const message = this.mode === 'desktop'
           ? '已自动弹出专用登录浏览器，完成后点击下方确认（登录态将持久保留）'
           : '内置浏览器已在后台就绪，可直接在下方实时窗口操作登录（登录态将持久保留）';
-        return { launched: true, alreadyRunning: false, cdpUrl: this.cdpUrl, message };
+        return { launched: true, alreadyRunning: false, cdpUrl: this.cdpUrl, targetId, message };
       }
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -157,7 +160,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       launched: false,
       alreadyRunning: false,
       cdpUrl: this.cdpUrl,
-      message: '浏览器已拉起但调试端口暂未就绪，请稍候点击「重新连接」',
+      message: launchError ? '无法启动配置的浏览器程序' : '浏览器已拉起但调试端口暂未就绪，请稍候点击「重新连接」',
     };
   }
 
@@ -212,36 +215,23 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     return null;
   }
 
-  private async openOrFocusTab(safeUrl: string): Promise<void> {
-    try {
-      const target = new URL(safeUrl);
-      const listRes = await fetch(`${this.cdpUrl}/json/list`, { signal: AbortSignal.timeout(2000) });
-      if (listRes.ok) {
-        const tabs = (await listRes.json()) as Array<{ id?: string; type?: string; url?: string }>;
-        const match = tabs.find((t) => {
-          if (t.type !== 'page' || !t.id || !t.url) return false;
-          if (t.url === safeUrl) return true;
-          try {
-            const u = new URL(t.url);
-            return u.origin === target.origin && u.pathname === target.pathname;
-          } catch { return false; }
-        });
-        if (match?.id) {
-          await fetch(`${this.cdpUrl}/json/activate/${encodeURIComponent(match.id)}`, { signal: AbortSignal.timeout(2000) });
-          return;
-        }
-      }
-    } catch {}
+  private async openOrFocusTab(safeUrl: string): Promise<string> {
+    const listRes = await fetch(`${this.cdpUrl}/json/list`, { signal: AbortSignal.timeout(2000) });
+    if (!listRes.ok) throw new Error('无法读取内置浏览器标签页');
+    const tabs = (await listRes.json()) as Array<{ id?: string; type?: string; url?: string }>;
+    const match = tabs.find((t) => t.type === 'page' && t.id && t.url === safeUrl);
+    if (match?.id) {
+      const res = await fetch(`${this.cdpUrl}/json/activate/${encodeURIComponent(match.id)}`, { signal: AbortSignal.timeout(2000) });
+      if (res.ok) return match.id;
+    }
 
-    try {
-      const putRes = await fetch(`${this.cdpUrl}/json/new?${encodeURIComponent(safeUrl)}`, {
-        method: 'PUT',
-        signal: AbortSignal.timeout(3000),
-      });
-      if (putRes.status === 405) {
-        await fetch(`${this.cdpUrl}/json/new?${encodeURIComponent(safeUrl)}`, { signal: AbortSignal.timeout(3000) });
-      }
-    } catch {}
+    const url = `${this.cdpUrl}/json/new?${encodeURIComponent(safeUrl)}`;
+    let res = await fetch(url, { method: 'PUT', signal: AbortSignal.timeout(3000) });
+    if (res.status === 405) res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    if (!res.ok) throw new Error('内置浏览器打不开指定网址');
+    const tab = (await res.json()) as { id?: string };
+    if (!tab.id) throw new Error('内置浏览器未返回目标标签');
+    return tab.id;
   }
 
   private resolveBinary(): string | null {

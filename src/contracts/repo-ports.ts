@@ -5,6 +5,7 @@ import type {
   LessonUpsertInput,
   MemorySearchHit,
   TaskRecord,
+  TaskReceipt,
   TaskStatus,
   UsageRecord,
   UsageSummary,
@@ -50,7 +51,7 @@ export interface MessageSearchInput {
 }
 
 export interface MessageRepo {
-  append(message: ChatMessage): void;
+  append(message: ChatMessage, searchText?: string): void;
   listRecent(limit: number, scopeId?: string, afterIso?: string): ChatMessage[];
   getById?(id: string): ChatMessage | null;
   listAround?(messageId: string, radius?: number): ChatMessage[];
@@ -62,12 +63,16 @@ export interface MessageRepo {
 
 export interface TaskRepo {
   create(task: TaskRecord): void;
-  createWithWorkstreamLink?(task: TaskRecord, workstreamSlug?: string): void;
   getById(id: string): TaskRecord | null;
   listByIds(ids: string[]): TaskRecord[];
-  findByActiveIdempotencyKey(key: string): TaskRecord | null;
+  markSideEffect(id: string): void;
+  finish(receipt: TaskReceipt, rawOutput?: string): void;
+  listPendingDeliveries(): Array<{ receipt: TaskReceipt; rawOutput?: string }>;
+  ackDelivery(taskId: string): void;
+  findByActiveIdempotencyKey(key: string, scopeId?: string): TaskRecord | null;
   list(limit?: number): TaskRecord[];
   listActive(): TaskRecord[];
+  listProgressTasks(): TaskRecord[];
   updateStatus(id: string, status: TaskStatus, receiptJson?: string): void;
   updateCheckpoint(id: string, checkpointJson: string): void;
 }
@@ -89,13 +94,14 @@ export interface ResourceLockRepo {
 }
 
 export interface ProactiveRepo {
+  getSignalCursor(signalKey: string): string | undefined;
   recordSignalIfNew(signalKey: string, source: string, cursorValue?: string): boolean;
   addSalience(topicKey: string, delta: number): number;
   getTopicState(topicKey: string): ProactiveStateRecord | null;
   listTopics(): ProactiveStateRecord[];
   setWakeWhen(topicKey: string, note: string, wakeAtIso: string): void;
   listDueWakeups(nowIso: string): Array<{ topicKey: string; note: string; wakeAtIso: string }>;
-  clearWakeWhen(topicKey: string): void;
+  clearWakeWhen(topicKey: string, expectedWakeAt?: string): void;
 }
 
 export interface EvolutionRepo {
@@ -104,11 +110,12 @@ export interface EvolutionRepo {
   list(limit?: number): EvolutionRunRecord[];
   update(
     id: string,
-    patch: Partial<Pick<EvolutionRunRecord, 'status' | 'checksPassed' | 'stableCommit' | 'diffSummary'>>
+    patch: Partial<Pick<EvolutionRunRecord, 'status' | 'checksPassed' | 'stableCommit' | 'verifiedCommit' | 'diffSummary'>>
   ): EvolutionRunRecord | null;
 }
 
 export interface MemoryIndexRepo {
+  rebuild(documents: Array<{ path: string; title: string; content: string }>, lessons: Array<LessonUpsertInput & { hitCount: number }>): void;
   upsertDocument(path: string, title: string, content: string): void;
   removeDocument(path: string): void;
   searchDocuments(query: string, limit: number): MemorySearchHit[];
@@ -158,7 +165,6 @@ export interface WorkstreamRepo {
   upsert(row: WorkstreamMetaRow): void;
   getBySlug(slug: string): WorkstreamMetaRow | null;
   list(): WorkstreamMetaRow[];
-  linkTask(slug: string, taskId: string): void;
   findSlugByTaskId?(taskId: string): string | null;
   listTaskIds(slug: string, limit?: number): string[];
   listTaskIdsBySlug(): Map<string, string[]>;

@@ -28,7 +28,7 @@ function createHarness(ws) {
   const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
   const mem = new MemoryService(ws, store.memory, bus, false);
   mem.init();
-  const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+  const tasks = new TaskStoreService(store.tasks, bus);
   const proactive = new ProactiveEngine(store.proactive, mem, { notify: async () => {} }, bus);
   const skills = new SkillLoader(ws, parseFrontmatter);
   const workstreams = new WorkstreamService({
@@ -114,7 +114,7 @@ test('WorkstreamService createWorkstream, updateWorkstream, binary read guards, 
       goal: '持续输出真实实战文章。',
       nextStep: '梳理本周选题。',
     });
-    assert.match(created.slug, /^work-[a-f0-9]{6}$/);
+    assert.match(created.slug, /^work-[a-f0-9]{16}$/);
     assert.equal(created.status, 'active');
 
     const updated = workstreams.updateWorkstream(created.slug, { status: 'paused', cadence: '双周一篇' });
@@ -126,7 +126,7 @@ test('WorkstreamService createWorkstream, updateWorkstream, binary read guards, 
     fs.writeFileSync(path.join(ws, 'artifacts', 'demo', 'ok.png'), Buffer.from([137, 80, 78, 71]));
     fs.writeFileSync(path.join(ws, 'artifacts', 'demo', 'note.md'), 'hi');
     assert.equal(store.artifacts.readArtifactBinary('artifacts/demo/ok.png')?.contentType, 'image/png');
-    assert.equal(store.artifacts.readArtifactBinary('artifacts/demo/note.md'), null);
+    assert.equal(store.artifacts.readArtifactBinary('artifacts/demo/note.md').contentType, 'text/plain; charset=utf-8');
     assert.equal(store.artifacts.readArtifactBinary('../secrets.env'), null);
     assert.match(workstreams.formatActiveSummary(), /none/);
     workstreams.updateWorkstream(created.slug, { status: 'active' });

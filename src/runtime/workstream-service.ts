@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { projectSlug } from '../kernel/project-slug.js';
 import { workstreamScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type {
@@ -55,7 +56,7 @@ export class WorkstreamService {
       this.unsubs.push(
         deps.eventBus.on('memory.updated', (ev) => {
           this.invalidateSummaryCache();
-          if (ev.detail.startsWith('project:')) this.syncAllFromMemory();
+          if (ev.detail.startsWith('project:') || ev.detail.startsWith('reverted ')) this.syncAllFromMemory();
         })
       );
       this.unsubs.push(deps.eventBus.on('task.updated', () => this.invalidateSummaryCache()));
@@ -97,7 +98,7 @@ export class WorkstreamService {
     if (rows.length === 0) return [];
     const activeSlugs = new Set<string>();
     for (const task of this.deps.tasks.listActiveTasks()) {
-      if (task.status !== 'queued' && task.status !== 'running') continue;
+      if (task.scopeId?.startsWith('ws:')) activeSlugs.add(task.scopeId.slice(3));
       try {
         const p = JSON.parse(task.payloadJson) as Record<string, unknown>;
         const raw = typeof p.project === 'string' ? p.project : '';
@@ -190,14 +191,12 @@ export class WorkstreamService {
     const title = input.title?.trim();
     if (!title) throw new Error('工作标题不能为空');
 
-    const ascii = (input.slug || title)
-      .toLowerCase()
-      .replace(/\.md$/i, '')
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    let slug = ascii.length >= 2 ? ascii : `work-${randomUUID().slice(0, 6)}`;
-    if (!input.slug && this.deps.memory.projectExists(slug)) {
-      slug = `${slug}-${randomUUID().slice(0, 4)}`;
+    let slug = projectSlug(input.slug?.trim() || title);
+    if (this.deps.memory.projectExists(slug)) {
+      if (input.slug?.trim()) throw new Error(`工作标识已存在 ${slug}`);
+      do {
+        slug = `${slug.slice(0, 51)}-${randomUUID().slice(0, 8)}`;
+      } while (this.deps.memory.projectExists(slug));
     }
 
     const meta: Record<string, string> = {

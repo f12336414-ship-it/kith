@@ -44,12 +44,14 @@ export function buildAcpPromptBlocks(
 }
 
 export class AcpEngine implements AgentEnginePort {
-  private readonly sessions = new Set<AgentSessionHandle>();
+  private readonly sessions = new Set<() => Promise<void>>();
+  private disposed = false;
 
   constructor(
     private readonly settings?: SettingsPort,
     private readonly secrets?: SecretsPort,
-    private readonly resolveProfileHome?: (preset: string, profileId?: string) => string | undefined
+    private readonly resolveProfileHome?: (preset: string, profileId?: string) => string | undefined,
+    private readonly initTimeoutMs = 12_000,
   ) {}
 
   get name(): string {
@@ -58,6 +60,8 @@ export class AcpEngine implements AgentEnginePort {
   }
 
   async createSession(options: AgentSessionOptions): Promise<AgentSessionHandle> {
+    options.signal?.throwIfAborted();
+    if (this.disposed) throw new Error('ACP engine is closed.');
     const acpCfg = this.settings?.get().acp;
     const { command, args, authMethod } = resolveLaunch(acpCfg);
     const profileHome = acpCfg ? this.resolveProfileHome?.(acpCfg.preset, acpCfg.profileId) : undefined;
@@ -66,6 +70,7 @@ export class AcpEngine implements AgentEnginePort {
       env: buildMinimalChildEnv(this.secrets, this.settings, profileHome),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      detached: process.platform !== 'win32',
     });
 
     let stderrLog = '';
@@ -73,28 +78,28 @@ export class AcpEngine implements AgentEnginePort {
       stderrLog = `${stderrLog}${chunk.toString('utf8')}`.slice(-2000);
     });
 
-    let settledInit = false;
-    let rejectInit: ((err: Error) => void) | null = null;
-    const spawnFailPromise = new Promise<never>((_resolve, reject) => {
-      rejectInit = reject;
-    });
-    spawnFailPromise.catch(() => {});
-
+    let closeConnection: ((error: Error) => void) | undefined;
+    let closeReason: Error | undefined;
+    let cleanup: Promise<void> | undefined;
+    const close = (reason = new Error('ACP session closed.')): Promise<void> => {
+      if (cleanup) return cleanup;
+      closeReason = reason;
+      clearTimeout(initTimer);
+      options.signal?.removeEventListener('abort', onAbort);
+      closeConnection?.(reason);
+      cleanup = killProcessTree(child).finally(() => { this.sessions.delete(close); });
+      return cleanup;
+    };
+    const onAbort = () => { void close(new Error('ACP session cancelled.')); };
+    const initTimer = setTimeout(() => { void close(new Error('ACP initialization timeout.')); }, this.initTimeoutMs);
+    this.sessions.add(close);
+    options.signal?.addEventListener('abort', onAbort, { once: true });
     child.on('error', (err) => {
-      if (!settledInit && rejectInit) {
-        rejectInit(err instanceof Error ? err : new Error(String(err)));
-      }
+      void close(new Error('ACP process error (' + (err as NodeJS.ErrnoException).code + ').'));
     });
     child.once('exit', (code, signal) => {
-      if (!settledInit && rejectInit) {
-        rejectInit(new Error(`ACP process exited early (code=${code ?? 'null'}, signal=${signal ?? 'none'})`));
-      }
+      void close(new Error('ACP process exited (code=' + code + ', signal=' + signal + ').'));
     });
-
-    const stream = acp.ndJsonStream(
-      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
-      Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>
-    );
 
     let activeCallbacks: AgentPromptCallbacks | undefined;
     let activeText = '';
@@ -104,7 +109,7 @@ export class AcpEngine implements AgentEnginePort {
 
     const clientApp = acp
       .client({ name: 'kith-core' })
-      .onRequest(acp.CLIENT_METHODS.session_request_permission, async ({ params }) => {
+      .onRequest(acp.CLIENT_METHODS.session_request_permission, async ({ params, signal }) => {
         const permReq = normalizeAcpPermissionRequest(
           {
             sessionId: params.sessionId,
@@ -113,8 +118,8 @@ export class AcpEngine implements AgentEnginePort {
           },
           toolCalls
         );
-        const decision = await options.onPermission(permReq);
-        return decision.outcome === 'selected'
+        const decision = await options.onPermission(permReq, signal);
+        return !signal.aborted && decision.outcome === 'selected'
           ? { outcome: { outcome: 'selected', optionId: decision.optionId } }
           : { outcome: { outcome: 'cancelled' } };
       })
@@ -141,8 +146,13 @@ export class AcpEngine implements AgentEnginePort {
         }
       });
 
-    const conn = clientApp.connect(stream);
     try {
+      const stream = acp.ndJsonStream(
+        Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+        Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+      );
+      const conn = clientApp.connect(stream);
+      closeConnection = (error) => conn.close(error);
       let promptCaps = { image: true, audio: false, embedded: true };
       const handshake = async () => {
         const initRes = await conn.agent.request<acp.InitializeResponse>('initialize', { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
@@ -161,8 +171,7 @@ export class AcpEngine implements AgentEnginePort {
             : options.mcpServers.filter((s) => !('type' in s) || s.type !== 'http'),
         });
       };
-      const created = await Promise.race([handshake(), spawnFailPromise]);
-      settledInit = true;
+      const created = await handshake();
 
       const modelMeta = (created as { models?: { currentModelId?: string; availableModels?: Array<{ modelId: string }> } }).models;
       let activeModel = modelMeta?.currentModelId;
@@ -178,13 +187,17 @@ export class AcpEngine implements AgentEnginePort {
         } catch {}
       }
 
-      const handle: AgentSessionHandle = {
+      if (closeReason) throw closeReason;
+      clearTimeout(initTimer);
+      return {
         sessionId: created.sessionId,
         setEffort: async (tier: EffortTier) => {
           const target = resolveEffortModelId(activeModel, availableModels, tier, acpCfg?.model);
           if (!target || target === activeModel) return activeModel;
           try {
-            await conn.agent.request('session/set_model' as never, { sessionId: created.sessionId, modelId: target } as never);
+            await conn.agent.request('session/set_model', { sessionId: created.sessionId, modelId: target }, {
+              cancellationSignal: AbortSignal.timeout(5000), stopWaitingOnCancel: true,
+            });
             activeModel = target;
           } catch {}
           return activeModel;
@@ -219,19 +232,20 @@ export class AcpEngine implements AgentEnginePort {
         cancel: async () => {
           try { await conn.agent.notify('session/cancel', { sessionId: created.sessionId }); } catch {}
         },
-        close: async () => {
-          this.sessions.delete(handle);
-          try { conn.close(); } finally { killProcessTree(child); }
-        },
+        close,
       };
-
-      this.sessions.add(handle);
-      return handle;
     } catch (err) {
-      conn.close();
-      killProcessTree(child);
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new Error(`ACP session init failed (${detail})${stderrLog ? ` | stderr: ${stderrLog.trim()}` : ''}`);
+      const detail = closeReason?.message ?? String(err);
+      await close();
+      const diagnostic = detail + ' ' + stderrLog;
+      if (/no longer supported for Gemini Code Assist|IneligibleTierError/i.test(diagnostic)) {
+        throw new Error('ACP authorization failed (IneligibleTierError).');
+      }
+      if (/timeout|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|fetch failed/i.test(diagnostic)) {
+        throw new Error('ACP initialization timeout or network error.');
+      }
+      if (closeReason && detail === closeReason.message) throw closeReason;
+      throw new Error(/key|auth/i.test(diagnostic) ? 'ACP authentication failed.' : 'ACP session initialization failed.');
     }
   }
 
@@ -239,10 +253,9 @@ export class AcpEngine implements AgentEnginePort {
     const started = Date.now();
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-acp-probe-'));
     try {
-      const s = await Promise.race([
-        this.createSession({ cwd: tmp, mcpServers: [], onPermission: async () => ({ outcome: 'cancelled', reason: 'probe' }) }),
-        new Promise<never>((_, rej) => setTimeout(() => rej(new Error('ACP probe timeout (12s)')), 12_000)),
-      ]);
+      const s = await this.createSession({
+        cwd: tmp, mcpServers: [], onPermission: async () => ({ outcome: 'cancelled', reason: 'probe' }),
+      });
       const sid = s.sessionId;
       await s.close();
       return { ok: true, engine: this.name, latencyMs: Date.now() - started, detail: `Session established (${sid.slice(0, 8)})` };
@@ -257,11 +270,13 @@ export class AcpEngine implements AgentEnginePort {
             : '请检查所选 ACP CLI 是否已安装并在 PATH 中可用。';
       return { ok: false, engine: this.name, latencyMs: Date.now() - started, detail, actionHint };
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      await fs.promises.rm(tmp, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 })
+        .catch(() => console.warn('[kith] ACP probe directory could not be removed.'));
     }
   }
 
   async dispose(): Promise<void> {
-    await Promise.all([...this.sessions].map((s) => s.close()));
+    this.disposed = true;
+    await Promise.all([...this.sessions].map((close) => close()));
   }
 }

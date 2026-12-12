@@ -38,7 +38,7 @@ function encryptWithKey(plaintext, keyBase64) {
   return Buffer.concat([iv, enc, tag]).toString('base64');
 }
 
-test('QqQrBindManager creates PNG QR, decrypts AES-GCM secret, and QqBotChannel auto-pairs first sender', async () => {
+test('QqQrBindManager creates PNG QR, decrypts AES-GCM secret, and requires the owner pairing code', async () => {
   await withTempWs(async (ws) => {
     let bindKey = '';
     let pollStep = 0;
@@ -103,12 +103,22 @@ test('QqQrBindManager creates PNG QR, decrypts AES-GCM secret, and QqBotChannel 
         secrets.set('QQBOT_APP_SECRET', secret);
         const cur = settings.get();
         settings.update({ im: { ...cur.im, qqBot: { ...cur.im.qqBot, enabled: true, mode: 'websocket', appId } } });
-        qq.armOwnerAutoPair();
         await qq.reload();
       },
     });
 
     try {
+      const broken = new QqQrBindManager({
+        baseUrl, pollIntervalMs: 50, onBound: async () => { throw new Error('test secret store unavailable'); },
+      });
+      try {
+        await broken.start();
+        const deadline = Date.now() + 3500;
+        while (['pending','scanned'].includes(broken.get().status) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+        assert.equal(broken.get().status, 'error');
+        assert.equal(broken.get().qrDataUrl, undefined);
+      } finally { broken.dispose(); }
+
       const k = generateQqBindKey();
       assert.equal(decryptQqBindSecret(encryptWithKey('abc123', k), k), 'abc123');
 
@@ -118,7 +128,10 @@ test('QqQrBindManager creates PNG QR, decrypts AES-GCM secret, and QqBotChannel 
       assert.ok(started.qrDataUrl?.startsWith('data:image/png;base64,'));
       assert.match(started.connectUrl ?? '', /task_id=bind_task_1/);
 
-      await new Promise((r) => setTimeout(r, 220));
+      const deadline = Date.now() + 4000;
+      while ((!sockRef || qrMgr.get().status !== 'confirmed') && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
       const finalQr = qrMgr.get();
       assert.equal(finalQr.status, 'confirmed');
       assert.equal(finalQr.botId, '102099999');
@@ -128,20 +141,26 @@ test('QqQrBindManager creates PNG QR, decrypts AES-GCM secret, and QqBotChannel 
       assert.ok(sockRef);
       sockRef.onmessage?.({ data: JSON.stringify({ op: 0, s: 1, t: 'READY', d: { session_id: 's1' } }) });
 
-      // First message auto-pairs OWNER_OPENID and receives immediate reply
+      const code = qq.startPairing().code;
+      sockRef.onmessage?.({
+        data: JSON.stringify({ op: 0, s: 1, id: 'pair', t: 'C2C_MESSAGE_CREATE',
+          d: { id: 'pair', author: { user_openid: 'OWNER_1' }, content: '/pair ' + code } }),
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      assert.match(apiSent[0].content, /已配对/);
       sockRef.onmessage?.({
         data: JSON.stringify({ op: 0, s: 2, id: 'e1', t: 'C2C_MESSAGE_CREATE', d: { id: 'msg_1', author: { user_openid: 'OWNER_1' }, content: '嗨' } }),
       });
       await new Promise((r) => setTimeout(r, 60));
       assert.deepEqual(settings.get().im.qqBot?.allowedOpenIds, ['OWNER_1']);
-      assert.equal(apiSent[0].content, '自动回复:嗨');
+      assert.equal(apiSent[1].content, '自动回复:嗨');
 
       // Second different user is silently blocked
       sockRef.onmessage?.({
         data: JSON.stringify({ op: 0, s: 3, id: 'e2', t: 'C2C_MESSAGE_CREATE', d: { id: 'msg_2', author: { user_openid: 'OTHER_2' }, content: '混入' } }),
       });
       await new Promise((r) => setTimeout(r, 40));
-      assert.equal(apiSent.length, 1);
+      assert.equal(apiSent.length, 2);
 
       await qq.disconnect();
       assert.equal(settings.get().im.qqBot?.enabled, false);
@@ -284,4 +303,35 @@ test('WeixinChannel completes QR + verify code, long-polls getupdates, replies w
       await new Promise((r) => srv.close(r));
     }
   });
+});
+
+test('Weixin inbox persists accepted messages and each reply segment, including mid-delivery restart and provider replay', async () => {
+  const { WeixinInbox } = await import('../dist/adapters/channels/weixin-inbox.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-wx-restart-'));
+  const file = path.join(dir, 'inbox.json');
+  try {
+    const incoming = [{ msgId: 'stable-id', fromUserId: 'demo', text: 'request', contextToken: 'context' }];
+    let inbox = new WeixinInbox(file);
+    inbox.bind('bot1');
+    inbox.accept('cursor2', incoming);
+    inbox = new WeixinInbox(file);
+    assert.equal(inbox.cursor(), 'cursor2');
+    const job = inbox.next(false);
+    assert.equal(job.message.text, 'request');
+    inbox.setReply('bot1', job.id, ['first', 'second']);
+    inbox.recordSent('bot1', inbox.next(false));
+    inbox = new WeixinInbox(file);
+    inbox.accept('cursor3', incoming);
+    assert.equal(inbox.next(false).sent, 1);
+    assert.equal(inbox.next(false).chunks[1], 'second');
+    inbox.recordSent('bot1', inbox.next(false));
+    inbox = new WeixinInbox(file);
+    inbox.accept('cursor4', incoming);
+    assert.equal(inbox.next(false), undefined);
+    inbox.bind('bot2');
+    assert.equal(inbox.contextToken('demo'), undefined);
+    assert.equal(inbox.cursor(), '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

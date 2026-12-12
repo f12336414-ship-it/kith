@@ -9,7 +9,7 @@ const FALLBACK_SITES = [
   { site: 'X', url: 'https://x.com/', secretPrefix: 'X' },
 ];
 
-export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChanged, getSites }) {
+export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChanged, getSites, getScopeId }) {
   let activeId = null;
   let activeViewport = null;
   const titleEl = dialog.querySelector('#login-dialog-title');
@@ -100,7 +100,7 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
     const statusEl = body.querySelector('#login-browser-status');
     renderBrowserStatus(statusEl, rec.browserReady, rec.browserMessage);
     activeViewport = mountBrowserViewport(body.querySelector('#login-live-viewport'), {
-      api, initialUrl: rec.url, showToast, autoStart: true,
+      api, initialUrl: rec.url, initialTargetId: rec.browserTargetId, showToast, autoStart: true,
     });
 
     const passInput = body.querySelector('#lf-site-pass');
@@ -120,7 +120,7 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
       try {
         const res = await api(`/api/login-requests/${encodeURIComponent(rec.id)}/launch-browser`, { method: 'POST' });
         if (res.request) renderBrowserStatus(statusEl, res.request.browserReady, res.request.browserMessage);
-        await activeViewport?.launch();
+        await activeViewport?.launch(res.request?.browserTargetId);
       } catch (err) {
         showToast(`连接浏览器失败：${err.message}`);
       } finally {
@@ -217,6 +217,7 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
             site,
             url,
             reason: `登录 ${site} 以便后续任务直接操作`,
+            scopeId: getScopeId?.(),
             ...(selectedPrefix ? { secretPrefix: selectedPrefix } : {}),
           }),
         });

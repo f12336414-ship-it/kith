@@ -117,7 +117,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
         project: { type: 'string', min: 1, optional: true, description: 'Optional long-term workstream slug in memory/projects/ to group this run under' },
         resourceKeys: { type: 'string_array', min: 1, optional: true, description: 'Fine-grained resource lock keys, e.g. ["browser:default"]' },
       },
-      (p) => handlers.dispatchTask(p as unknown as Parameters<InternalToolHandlers['dispatchTask']>[0])
+      (p, ctx) => handlers.dispatchTask(p as unknown as Parameters<InternalToolHandlers['dispatchTask']>[0], ctx)
     ),
     defineTool(
       'kith_inspect_task',
@@ -153,7 +153,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
       defineTool(
         'kith_sandbox_exec',
         'task',
-        'Execute an isolated command inside the L2 WSL2 Docker sandbox (auto-approved when workDir stays inside your dedicated sandbox/workstreams/<slug> directory).',
+        'Execute an isolated command inside the L2 WSL2 Docker sandbox (requires human approval).',
         {
           workDir: { type: 'string', min: 1, description: 'Workspace subdirectory mounted to /work' },
           command: { type: 'string', min: 1, description: 'Shell command to run inside container' },
@@ -194,7 +194,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
           scriptContent: { type: 'string', min: 1, description: 'Script source code' },
           testCommand: { type: 'string', min: 1, description: 'Verification command run inside sandbox' },
         },
-        (p) => registerL2Tool(p as unknown as Parameters<NonNullable<InternalToolHandlers['registerL2Tool']>>[0])
+        (p, ctx) => registerL2Tool(p as unknown as Parameters<NonNullable<InternalToolHandlers['registerL2Tool']>>[0], ctx)
       )
     );
   }
@@ -229,7 +229,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
           waitForCompletion: { type: 'boolean', optional: true, description: 'Set false in Chat Lane (returns immediately); set true in Task Lane to block until user finishes login' },
           timeoutMs: { type: 'number', integer: true, min: 1000, max: 1800000, optional: true, description: 'Wait timeout in ms when waitForCompletion is true' },
         },
-        (p) => requestLogin(p as unknown as Parameters<NonNullable<InternalToolHandlers['requestLogin']>>[0])
+        (p, ctx) => requestLogin(p as unknown as Parameters<NonNullable<InternalToolHandlers['requestLogin']>>[0], ctx)
       )
     );
   }

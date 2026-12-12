@@ -91,12 +91,6 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
     return rows.map(mapWorkstreamRow);
   }
 
-  linkTask(slug: string, taskId: string): void {
-    this.db
-      .prepare('INSERT OR IGNORE INTO workstream_runs (workstream_slug, task_id, created_at) VALUES (?, ?, ?)')
-      .run(slug.trim().toLowerCase(), taskId, new Date().toISOString());
-  }
-
   findSlugByTaskId(taskId: string): string | null {
     const row = this.db
       .prepare('SELECT workstream_slug FROM workstream_runs WHERE task_id = ? LIMIT 1')
@@ -126,7 +120,6 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
   }
 
   delete(slug: string): boolean {
-    this.db.prepare('DELETE FROM workstream_runs WHERE lower(workstream_slug) = lower(?)').run(slug);
     const res = this.db.prepare('DELETE FROM workstreams WHERE lower(slug) = lower(?)').run(slug);
     return Number(res.changes) > 0;
   }

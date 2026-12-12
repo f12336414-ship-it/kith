@@ -33,7 +33,9 @@ import { LangfuseUiAuth } from './adapters/observability/langfuse-ui-auth.js';
 import { WslDockerSandbox } from './adapters/sandbox/wsl-docker-sandbox.js';
 import { SecretsStore } from './adapters/secrets/secrets-store.js';
 import { SignalWatcher } from './adapters/signals/signal-watcher.js';
-import { createSqliteStorage } from './adapters/storage/sqlite-database.js';
+import { canonicalPath } from './adapters/storage/canonical-path.js';
+import { redactSecrets } from './kernel/dlp.js';
+import { acquireWorkspaceLease, createSqliteStorage } from './adapters/storage/sqlite-database.js';
 import { WorkspaceBackup } from './adapters/storage/workspace-backup.js';
 import { BillingService } from './domain/billing/billing-service.js';
 import { EvolutionService } from './domain/evolution/evolution-service.js';
@@ -44,6 +46,7 @@ import { EventBus } from './kernel/event-bus.js';
 import { AuthService } from './runtime/auth-service.js';
 import { buildDynamicCapabilities } from './runtime/capability-catalog.js';
 import { ChatContextManager } from './runtime/chat-context-manager.js';
+import { projectSlug } from './kernel/project-slug.js';
 import { ChatLane } from './runtime/chat-lane.js';
 import { DoctorService } from './runtime/doctor.js';
 import { createInternalToolHandlers } from './runtime/internal-tool-handlers.js';
@@ -66,9 +69,13 @@ const WEB_DIR = path.join(ROOT_DIR, 'web');
 
 async function bootstrap(): Promise<void> {
   const eventBus = new EventBus();
-  const storage = createSqliteStorage(path.join(WORKSPACE_DIR, 'kith.db'), WORKSPACE_DIR);
+  const routes: ConstructorParameters<typeof WebChannel>[1] = [];
+  let ready = false;
+  const webChannel = new WebChannel(WEB_DIR, routes, eventBus, { getHealthStatus: () => getStatus(), isReady: () => ready });
+  await webChannel.start();
+  const releaseLease = acquireWorkspaceLease(WORKSPACE_DIR);
+  const storage = createSqliteStorage(path.join(WORKSPACE_DIR, 'kith.db'), WORKSPACE_DIR, { sanitize: redactSecrets, projectSlug });
   const backup = new WorkspaceBackup(WORKSPACE_DIR);
-
   const memory = new MemoryService(WORKSPACE_DIR, storage.memory, eventBus);
   memory.init();
   const prompts = new PromptLoader(WORKSPACE_DIR);
@@ -76,7 +83,6 @@ async function bootstrap(): Promise<void> {
 
   const chatRoDir = path.join(WORKSPACE_DIR, 'sandbox', 'chat-ro');
   fs.mkdirSync(chatRoDir, { recursive: true });
-
   const settings = new SettingsStore(WORKSPACE_DIR);
   const secrets = new SecretsStore(WORKSPACE_DIR);
   const billing = new BillingService(storage.usage);
@@ -86,7 +92,7 @@ async function bootstrap(): Promise<void> {
   const sandbox = new WslDockerSandbox(settings.get().sandbox);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets)]);
   const locks = new ResourceLockManager(storage.locks);
-  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.workstreams, storage.approvals);
+  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals);
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, storage.evolution, sandbox, eventBus);
   const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus);
   const workstreamActivity = new WorkstreamActivityTracker({
@@ -98,15 +104,13 @@ async function bootstrap(): Promise<void> {
     workstreamRepo: storage.workstreams, activity: workstreamActivity, messageRepo: storage.messages, eventBus,
   });
   tasks.reconcileOnStartup();
-
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime = new WorkstreamRuntime({
     workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, proactive, messageRepo: storage.messages,
-    proactiveRepo: storage.proactive, sandbox, email: emailService, artifacts: storage.artifacts, notifier, eventBus,
+    proactiveRepo: storage.proactive, sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, artifacts: storage.artifacts, notifier, eventBus,
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));
-  workstreamRuntime.start();
-
+  workstreamRuntime.start(false);
   const browserLauncher = new LocalBrowserLauncher(WORKSPACE_DIR, undefined, () => settings.get().network.proxyUrl);
   const loginPrompts = new LoginPromptManager(browserLauncher, secrets, notifier, eventBus, undefined, settings);
   const chatContext = new ChatContextManager({
@@ -114,17 +118,16 @@ async function bootstrap(): Promise<void> {
     listWorkstreams: () => workstreams.listWorkstreams(),
     findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
   });
-  const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR);
+  const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath);
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
       workspaceDir: WORKSPACE_DIR, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
       email: emailService, contextLookup: chatContext, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
-      authorizeSandboxExec: (taskId, req) => approvalGate.authorizeSandboxToolCall(taskId, req),
+      authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     })
   );
   const mcpServer = new KithMcpServer(internalToolSpecs);
   await mcpServer.start();
-
   const observability = new LangfuseObserver(settings, secrets);
   const observabilityUi = new LangfuseUiAuth(settings, secrets);
   const oauthManager = new OAuthManager(WORKSPACE_DIR, settings);
@@ -134,9 +137,8 @@ async function bootstrap(): Promise<void> {
   });
   const chatEngine = new RouterEngine('chat', settings, engineRegistry);
   const taskEngine = new RouterEngine('task', settings, engineRegistry);
-
   const chatLane = new ChatLane({
-    chatRoDir, workspaceDir: WORKSPACE_DIR, engine: chatEngine, capabilityServer: mcpServer, memory, tasks, billing,
+    chatRoDir, canonicalizePath: canonicalPath, workspaceDir: WORKSPACE_DIR, engine: chatEngine, capabilityServer: mcpServer, memory, tasks, billing,
     messageRepo: storage.messages, maintenance: storage.maintenance, eventBus, contextManager: chatContext,
     baseCapabilities: toCapabilityDescriptors(internalToolSpecs), prompts, observability,
     getDynamicCapabilities: () =>
@@ -145,41 +147,46 @@ async function bootstrap(): Promise<void> {
     getPersona: () => settings.get().persona,
   });
 
+  const unsubMemory = eventBus.on('memory.updated', (ev) => {
+    if (ev.target === 'forget' || ev.detail.startsWith('reverted ')) void chatLane.resetSession('memory changed');
+  });
   oauthManager.setOnAuthorized(async () => {
     await chatLane.resetSession('oauth completed');
     chatLane.warmUp();
   });
-
   const loginResume = new LoginResumeCoordinator({
-    eventBus, wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id), hasLoginWaiter: (site) => workstreamRuntime.hasLoginWaiter(site),
-    isChatBusy: () => chatLane.getStatus().busy, sendChatMessage: (text) => chatLane.sendMessage(text),
+    eventBus, wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id), hasLoginWaiter: (site, scope) => workstreamRuntime.hasLoginWaiter(site, scope),
+    sendChatMessage: (text, scopeId) => chatLane.sendMessage(text, { scopeId }),
   });
   loginResume.start();
   const taskCompletion = new TaskCompletionCoordinator({
-    eventBus, shouldAutoFollowup: (id) => tasks.inspectTask(id)?.kind !== 'workstream-step',
+    eventBus, outbox: storage.tasks, readArtifact: (file) => storage.maintenance.readArtifact(file),
+    deliverWorkerReceipt: (receipt, raw) => {
+      const scope = chatContext.recordTaskReceiptToScope(receipt);
+      if (scope) chatLane.invalidateScope(scope);
+      workstreamRuntime.onTaskCompleted(receipt, raw);
+    },
+    shouldAutoFollowup: (id) => tasks.inspectTask(id)?.kind !== 'workstream-step',
     onTaskFinished: () => localTools.invalidate(),
-    sendSystemFollowup: (prompt, historyContent) => chatLane.sendMessage(prompt, { systemTrigger: true, historyContent }),
+    sendSystemFollowup: (prompt, historyContent, { scopeId, taskId }) => chatLane.sendMessage(prompt, { scopeId, taskId, systemTrigger: true, historyContent }),
     deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus }, receipt, raw),
   });
   taskCompletion.start();
-
-  const qqBotChannel = new QqBotChannel({ settings, secrets, sendMessage: (t) => chatLane.sendMessage(t), stopActive: () => chatLane.stopActive() });
+  const qqBotChannel = new QqBotChannel({ settings, secrets, sendMessage: (t) => chatLane.sendMessage(t, { scopeId: 'main' }), stopActive: () => chatLane.stopActive('main') });
   const qqQrBind = new QqQrBindManager({
     onBound: async (appId, secret) => {
       const cur = settings.get();
       const prev = cur.im.qqBot ?? DEFAULT_QQBOT_CONFIG;
       secrets.set(prev.appSecretName || 'QQBOT_APP_SECRET', secret);
-      settings.update({ im: { ...cur.im, qqBot: { ...prev, enabled: true, mode: 'websocket', appId } } });
-      qqBotChannel.armOwnerAutoPair();
+      settings.update({ im: { ...cur.im, qqBot: { ...prev, enabled: true, mode: 'websocket', allowedOpenIds: prev.appId === appId ? prev.allowedOpenIds : [], appId } } });
       await qqBotChannel.reload();
     },
   });
   const weixinChannel = new WeixinChannel({
-    workspaceDir: WORKSPACE_DIR, settings, secrets, sendMessage: (t) => chatLane.sendMessage(t), stopActive: () => chatLane.stopActive(),
+    workspaceDir: WORKSPACE_DIR, settings, secrets, sendMessage: (t, requestId) => chatLane.sendMessage(t, { scopeId: 'main', requestId }), stopActive: () => chatLane.stopActive('main'),
   });
   notifier.add(qqBotChannel);
   notifier.add(weixinChannel);
-
   const authService = new AuthService({
     settings, secrets, oauth: oauthManager,
     inspector: { inspectAuthStatus: (cfg, home) => inspectAuthStatus(cfg, secrets, undefined, home), probeUpstreamNetwork },
@@ -190,41 +197,43 @@ async function bootstrap(): Promise<void> {
       if (key === (settings.get().im.qqBot?.appSecretName || 'QQBOT_APP_SECRET')) void qqBotChannel.reload();
     },
   });
-
   const taskLane = new TaskLaneManager({
-    workspaceDir: WORKSPACE_DIR, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
+    workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
     engine: taskEngine, sandbox, capabilityServer: mcpServer, externalMcps, skills: skillLoader,
     memory, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate, observability,
     taskToolNames: listTaskToolNames(internalToolSpecs),
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
     getLocalToolsSummary: () => localTools.formatSummary(),
     hooks: {
-      enrichPrompt: (_t, p) => (typeof p.project === 'string' && p.project.trim() ? [buildWorkstreamWorkerPrompt(p.project.trim(), p)] : []),
-      formatSummary: (_t, p, out) => (typeof p.project === 'string' && p.project.trim() ? stripWorkstreamNextBlock(out) : out),
+      enrichPrompt: (_t, p) => (_t.kind === 'workstream-step' && typeof p.project === 'string' && p.project.trim() ? [buildWorkstreamWorkerPrompt(p.project.trim(), { ...p, autonomy: workstreams.getWorkstreamMeta(p.project)?.autonomy ?? 'manual' })] : []),
+      formatSummary: (_t, p, out) => (_t.kind === 'workstream-step' && typeof p.project === 'string' && p.project.trim() ? stripWorkstreamNextBlock(out) : out),
     },
   });
   taskLane.kick();
-  const doctor = new DoctorService(settings, chatEngine, taskEngine, sandbox, storage.maintenance, locks);
+  const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => {
     if ((await proactive.ingestSignal(sig)).accepted) workstreamRuntime.onExternalSignal(sig);
   });
   signalWatcher.start();
   const unsubChatDone = eventBus.on('chat.done', (ev) => proactive.onChatTurnFinished(ev.content));
-  const unsubTaskDone = eventBus.on('task.completed', ({ receipt }) => {
-    chatContext.recordTaskReceiptToScope(receipt);
-    void proactive.checkTransitionWindow();
+  const unsubTaskDone = eventBus.on('task.completed', () => {
+    void proactive.checkTransitionWindow().catch(() => console.warn('[kith] Wakeup deferred'));
   });
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
-  const webRoutes = [
+  routes.push(
     createChatTaskRoutes({
       chat: chatLane,
       tasks: {
+        listProgressTasks: () => storage.tasks.listProgressTasks(),
         listTasks: (l) => tasks.listTasks(l), dispatchTask: (i) => tasks.dispatchTask(i),
         cancelTask: async (id) => ({ cancelled: await taskLane.cancelTask(id), task: tasks.inspectTask(id) }),
         getTaskTrace: (id) => { const t = tasks.inspectTask(id); return t ? workstreamActivity.readTaskTrace(t) : null; },
       },
       approvals: { listPending: () => storage.approvals.listPending(), resolve: (id, d, r) => taskLane.resolveApproval(id, d, r) },
-      emergencyStopAll: async () => ({ stoppedChat: (await chatLane.stopActive()).stopped, cancelledTasks: await taskLane.emergencyStopAll() }),
+      emergencyStopAll: async () => {
+        const [cancelledTasks, chat] = await Promise.all([taskLane.emergencyStopAll(), chatLane.stopActive()]);
+        return { stoppedChat: chat.stopped, cancelledTasks };
+      },
       loginPrompts,
     }),
     createKnowledgeRoutes({
@@ -256,41 +265,36 @@ async function bootstrap(): Promise<void> {
     createEmailRoutes({ settings, secrets, email: emailService }),
     createBrowserRoutes(new CdpLiveView(browserLauncher)),
     bindImChannelRoutes({ qqBot: qqBotChannel, qqQrBind, weixin: weixinChannel }),
-  ];
-
-  const webChannel = new WebChannel(WEB_DIR, webRoutes, eventBus, { getHealthStatus: getStatus });
-  await webChannel.start();
+  );
+  ready = true;
   await qqBotChannel.start();
   await weixinChannel.start();
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (authService.getAuthStatus().authorized) chatLane.warmUp();
-
   const maintenanceTimer = setInterval(() => {
     try { storage.maintenance.runMaintenance(); storage.archive.archiveOlderThan(90); } catch {}
   }, 12 * 60 * 60 * 1000);
   maintenanceTimer.unref();
-
   const proactiveTimer = setInterval(() => {
-    void proactive.checkTransitionWindow();
-    void workstreamRuntime.tickMonitors();
+    void proactive.checkTransitionWindow().catch(() => console.warn('[kith] Wakeup deferred'));
+    void workstreamRuntime.tickMonitors().catch(() => console.warn('[kith] Monitor tick deferred'));
   }, 60_000);
   proactiveTimer.unref();
-
   const shutdown = async () => {
     for (const timer of [maintenanceTimer, proactiveTimer]) clearInterval(timer);
-    for (const unsub of [unsubChatDone, unsubTaskDone]) unsub();
+    for (const unsub of [unsubChatDone, unsubTaskDone, unsubMemory]) unsub();
     signalWatcher.stop();
     for (const svc of [taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserLauncher]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), engineRegistry.disposeAll()]);
     storage.close();
+    releaseLease();
     process.exit(0);
   };
-
   process.once('SIGINT', () => void shutdown());
   process.once('SIGTERM', () => void shutdown());
 }
 
 bootstrap().catch((err) => {
-  console.error('[kith] Fatal startup error:', err);
-  process.exit(1);
+  console.error('[kith] Fatal startup error:', redactSecrets(err instanceof Error ? err.message : String(err)));
+  process.exit(['EADDRINUSE', 'EBUSY'].includes(err?.code) ? 78 : 1);
 });

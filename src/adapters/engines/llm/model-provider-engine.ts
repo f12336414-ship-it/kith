@@ -1,8 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { createAnthropic } from '@ai-sdk/anthropic';
-import { createGoogleGenerativeAI } from '@ai-sdk/google';
-import { createOpenAI } from '@ai-sdk/openai';
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import {
   generateText,
   jsonSchema,
@@ -10,7 +6,6 @@ import {
   streamText,
   tool,
   type JSONSchema7,
-  type LanguageModel,
   type ModelMessage,
   type ToolSet,
 } from 'ai';
@@ -23,28 +18,8 @@ import type {
   SettingsPort,
   ToolParamField,
 } from '../../../contracts/ports.js';
-import type { ConnectionTestResult, ModelProviderSettings } from '../../../contracts/settings-types.js';
-
-function createLanguageModel(cfg: ModelProviderSettings, apiKey: string): LanguageModel {
-  if (cfg.provider === 'google') {
-    const p = createGoogleGenerativeAI({ apiKey, baseURL: cfg.baseUrl || undefined });
-    return p(cfg.model || 'gemini-2.5-flash');
-  }
-  if (cfg.provider === 'openai') {
-    const p = createOpenAI({ apiKey, baseURL: cfg.baseUrl || undefined });
-    return p(cfg.model || 'gpt-4o-mini');
-  }
-  if (cfg.provider === 'anthropic') {
-    const p = createAnthropic({ apiKey, baseURL: cfg.baseUrl || undefined });
-    return p(cfg.model || 'claude-sonnet-4-5');
-  }
-  const compat = createOpenAICompatible({
-    name: 'kith-compatible',
-    apiKey,
-    baseURL: cfg.baseUrl || 'https://api.openai.com/v1',
-  });
-  return compat.chatModel(cfg.model || 'gpt-4o-mini');
-}
+import type { ConnectionTestResult } from '../../../contracts/settings-types.js';
+import { buildUserMessage, createLanguageModel, createProviderProxy, safeModelError } from './model-provider-client.js';
 
 function fieldToJsonSchema(field: ToolParamField): JSONSchema7 {
   const base: JSONSchema7 = {};
@@ -99,7 +74,9 @@ export function buildModelProviderTools(
     out[spec.name] = tool({
       description: spec.description,
       inputSchema: jsonSchema(buildParametersJsonSchema(spec.parameters)),
-      execute: async (args) => {
+      execute: async (args, execution) => {
+        const signal = execution?.abortSignal;
+        signal?.throwIfAborted();
         const decision = await options.onPermission({
           sessionId,
           toolName: spec.name,
@@ -110,11 +87,12 @@ export function buildModelProviderTools(
             { optionId: 'allow', kind: 'allow_once', name: 'Allow' },
             { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
           ],
-        });
+        }, signal);
+        signal?.throwIfAborted();
         if (decision.outcome !== 'selected' || decision.optionId !== 'allow') {
           return { denied: true, tool: spec.name, reason: decision.outcome === 'cancelled' ? decision.reason : 'Denied' };
         }
-        return spec.execute(args as Record<string, unknown>, { lane, taskId: options.taskId });
+        return spec.execute(args as Record<string, unknown>, { lane, taskId: options.taskId, signal });
       },
     });
   }
@@ -123,6 +101,7 @@ export function buildModelProviderTools(
 
 export class ModelProviderEngine implements AgentEnginePort {
   private readonly controllers = new Set<AbortController>();
+  private disposed = false;
 
   constructor(
     private readonly settings: SettingsPort,
@@ -136,6 +115,8 @@ export class ModelProviderEngine implements AgentEnginePort {
   }
 
   async createSession(options: AgentSessionOptions): Promise<AgentSessionHandle> {
+    options.signal?.throwIfAborted();
+    if (this.disposed) throw new Error('Model provider engine is closed.');
     const sessionId = `api_${randomUUID().slice(0, 12)}`;
     const history: ModelMessage[] = [];
     const tools = buildModelProviderTools(this.toolSpecs, sessionId, options);
@@ -147,45 +128,40 @@ export class ModelProviderEngine implements AgentEnginePort {
       });
     }
     let activeAbort: AbortController | null = null;
+    let closed = false;
 
     return {
       sessionId,
       prompt: async (text, callbacks, attachments) => {
-        const cfg = this.settings.get().modelProvider;
+        if (closed || this.disposed || activeAbort) throw new Error('Model provider session is closed or busy.');
+        options.signal?.throwIfAborted();
+        const settings = this.settings.get();
+        const cfg = settings.modelProvider;
         const apiKey = this.secrets.get(cfg.apiKeySecretName) ?? '';
-        if (!apiKey) {
-          throw new Error(`Missing API key secret '${cfg.apiKeySecretName}' for ${cfg.provider}.`);
-        }
+        if (!apiKey) throw new Error('Missing API key secret ' + cfg.apiKeySecretName + ' for ' + cfg.provider + '.');
 
-        const model = createLanguageModel(cfg, apiKey);
-        if (attachments && attachments.length > 0) {
-          const parts: Array<Record<string, unknown>> = [{ type: 'text', text }];
-          for (const att of attachments) {
-            if (att.mimeType.startsWith('image/')) {
-              parts.push({ type: 'image', image: att.dataBase64, mediaType: att.mimeType });
-            } else {
-              parts.push({ type: 'file', data: att.dataBase64, mediaType: att.mimeType, filename: att.name });
-            }
-          }
-          history.push({ role: 'user', content: parts as never });
-        } else {
-          history.push({ role: 'user', content: text });
-        }
+        const request = buildUserMessage(text, attachments);
+        const proxy = createProviderProxy(settings.network?.proxyUrl);
         const startedAt = Date.now();
         const ac = new AbortController();
+        const signal = options.signal ? AbortSignal.any([ac.signal, options.signal]) : ac.signal;
         activeAbort = ac;
         this.controllers.add(ac);
 
         let fullText = '';
         let toolCalls = 0;
+        let failure: Error | undefined;
+        const promptResult = () => ({ text: fullText, toolCalls, durationMs: Date.now() - startedAt, model: cfg.model });
         try {
           const result = streamText({
-            model,
-            messages: history,
+            model: createLanguageModel(cfg, apiKey, proxy),
+            messages: [...history, request],
+            allowSystemInMessages: true,
             tools,
             stopWhen: stepCountIs(12),
             temperature: cfg.temperature,
-            abortSignal: ac.signal,
+            abortSignal: signal,
+            onError: ({ error }) => { failure ??= safeModelError(error); },
           });
 
           for await (const part of result.fullStream) {
@@ -197,32 +173,42 @@ export class ModelProviderEngine implements AgentEnginePort {
             } else if (part.type === 'tool-call') {
               toolCalls += 1;
               callbacks?.onToolUpdate?.(part.toolCallId, part.toolName, 'running');
-            } else if (part.type === 'tool-result') {
-              callbacks?.onToolUpdate?.(part.toolCallId, part.toolName, 'completed');
+            } else if (part.type === 'tool-result' && !part.preliminary) {
+              const output = part.output as { denied?: boolean; tool?: string } | null;
+              const denied = output?.denied === true && output.tool === part.toolName;
+              callbacks?.onToolUpdate?.(part.toolCallId, part.toolName, denied ? 'denied' : 'completed');
+            } else if (part.type === 'tool-error') {
+              callbacks?.onToolUpdate?.(part.toolCallId, part.toolName, 'failed');
+            } else if (part.type === 'error') {
+              failure ??= safeModelError(part.error);
             }
           }
 
-          const usage = await result.totalUsage;
-          const finishReason = await result.finishReason;
-          history.push({ role: 'assistant', content: fullText });
+          signal.throwIfAborted();
+          if (failure) throw failure;
+          const [usage, finishReason, messages] = await Promise.all([result.totalUsage, result.finishReason, result.responseMessages]);
+          signal.throwIfAborted();
+          if (finishReason === 'stop') history.push(request, ...messages);
           return {
-            text: fullText,
-            stopReason: String(finishReason ?? 'stop'),
-            toolCalls,
-            durationMs: Date.now() - startedAt,
+            ...promptResult(),
+            stopReason: finishReason,
             inputTokens: usage.inputTokens ?? 0,
             outputTokens: usage.outputTokens ?? 0,
-            model: cfg.model,
           };
+        } catch (error) {
+          if (signal.aborted) return { ...promptResult(), stopReason: 'cancelled' };
+          throw failure ?? safeModelError(error);
         } finally {
           this.controllers.delete(ac);
-          if (activeAbort === ac) activeAbort = null;
+          activeAbort = null;
+          await proxy?.destroy().catch(() => undefined);
         }
       },
       cancel: async () => {
         activeAbort?.abort();
       },
       close: async () => {
+        closed = true;
         activeAbort?.abort();
       },
     };
@@ -230,7 +216,8 @@ export class ModelProviderEngine implements AgentEnginePort {
 
   async testConnection(): Promise<ConnectionTestResult> {
     const started = Date.now();
-    const cfg = this.settings.get().modelProvider;
+    const settings = this.settings.get();
+    const cfg = settings.modelProvider;
     const apiKey = this.secrets.get(cfg.apiKeySecretName) ?? '';
     if (!apiKey) {
       return {
@@ -241,10 +228,11 @@ export class ModelProviderEngine implements AgentEnginePort {
         actionHint: '请在下方密钥管理中保存对应 API Key 后重试。',
       };
     }
+    let proxy: ReturnType<typeof createProviderProxy>;
     try {
-      const model = createLanguageModel(cfg, apiKey);
+      proxy = createProviderProxy(settings.network?.proxyUrl);
       const res = await generateText({
-        model,
+        model: createLanguageModel(cfg, apiKey, proxy),
         prompt: 'Reply with OK only.',
         maxOutputTokens: 8,
         abortSignal: AbortSignal.timeout(12_000),
@@ -255,13 +243,16 @@ export class ModelProviderEngine implements AgentEnginePort {
         ok: false,
         engine: this.name,
         latencyMs: Date.now() - started,
-        detail: err instanceof Error ? err.message : String(err),
+        detail: safeModelError(err).message,
         actionHint: '请核对 Provider、Model ID、Base URL 及 API Key 是否匹配。',
       };
+    } finally {
+      await proxy?.destroy().catch(() => undefined);
     }
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
     for (const c of this.controllers) c.abort();
     this.controllers.clear();
   }

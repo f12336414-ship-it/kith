@@ -28,6 +28,8 @@ export class LangfuseObserver implements ObservabilityPort {
     if (!auth) return { exported: false, error: 'Missing Langfuse API keys' };
 
     try {
+      const payload = buildOtelTracesPayload(trace);
+      const spanCount = payload.resourceSpans[0].scopeSpans[0].spans.length;
       const otelRes = await fetch(`${base}/api/public/otel/v1/traces`, {
         method: 'POST',
         headers: {
@@ -35,16 +37,22 @@ export class LangfuseObserver implements ObservabilityPort {
           Authorization: auth,
           'x-langfuse-ingestion-version': '4',
         },
-        body: JSON.stringify(buildOtelTracesPayload(trace)),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(5000),
       });
-      if (otelRes.ok) return { exported: true };
-      if (otelRes.status !== 404) {
-        const bodyHint = (await otelRes.text().catch(() => '')).slice(0, 120);
-        const errMsg = `OTLP HTTP ${otelRes.status}${bodyHint ? `: ${bodyHint}` : ''}`;
-        console.warn('[kith][langfuse] trace export failed:', errMsg);
-        return { exported: false, error: errMsg };
+      if (otelRes.ok) {
+        const raw = await otelRes.text();
+        const body = raw.trim() ? JSON.parse(raw) as { partialSuccess?: { rejectedSpans?: number | string } } : null;
+        const rejected = Number(body?.partialSuccess?.rejectedSpans ?? 0);
+        if (!Number.isSafeInteger(rejected) || rejected < 0 || rejected > spanCount) {
+          return { exported: false, error: 'Invalid OTLP rejected span count.' };
+        }
+        return rejected > 0
+          ? { exported: false, error: 'OTLP rejected ' + rejected + ' of ' + spanCount + ' spans.' }
+          : { exported: true };
       }
+      await otelRes.body?.cancel();
+      if (otelRes.status !== 404) return { exported: false, error: 'OTLP HTTP ' + otelRes.status };
 
       const batch = this.buildIngestionBatch(trace);
       const res = await fetch(`${base}/api/public/ingestion`, {
@@ -54,15 +62,21 @@ export class LangfuseObserver implements ObservabilityPort {
         signal: AbortSignal.timeout(5000),
       });
       if (!res.ok) {
-        const errMsg = `HTTP ${res.status}`;
-        console.warn('[kith][langfuse] trace export failed:', errMsg);
-        return { exported: false, error: errMsg };
+        await res.body?.cancel();
+        return { exported: false, error: 'Langfuse ingestion HTTP ' + res.status };
+      }
+      if (res.status === 207) {
+        const body = await res.json() as { errors?: unknown[] };
+        if (body.errors?.length) {
+          return { exported: false, error: 'Langfuse ingestion rejected ' + body.errors.length + ' of ' + batch.length + ' entries.' };
+        }
+      } else {
+        await res.body?.cancel();
       }
       return { exported: true };
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      console.warn('[kith][langfuse] trace export error:', errMsg);
-      return { exported: false, error: errMsg };
+    } catch (error) {
+      const name = error instanceof Error && /^[A-Za-z][A-Za-z0-9]{0,79}$/.test(error.name) ? error.name : 'Error';
+      return { exported: false, error: 'Langfuse trace export failed (' + name + ').' };
     }
   }
 

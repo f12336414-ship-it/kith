@@ -1,4 +1,4 @@
-import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getCliProvider } from '../../../contracts/cli-providers.js';
@@ -89,12 +89,34 @@ export function resolveLaunch(acpCfg?: AcpSettings): { command: string; args: st
   return { ...wrapped, authMethod };
 }
 
-export function killProcessTree(child: ChildProcessWithoutNullStreams): void {
-  if (!child.pid || child.killed) return;
+export async function killProcessTree(child: ChildProcessWithoutNullStreams): Promise<void> {
+  if (!child.pid) return;
+  const exited = () => child.exitCode !== null || child.signalCode !== null;
+  let terminated = false;
   if (process.platform === 'win32') {
-    try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); return; } catch {}
+    if (exited()) return;
+    terminated = await new Promise<boolean>((resolve) => {
+      execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, (error) => {
+        resolve(!error);
+      });
+    });
+  } else {
+    try { terminated = process.kill(-child.pid, 'SIGKILL'); } catch {}
   }
-  child.kill('SIGKILL');
+  if (exited()) return;
+  if (!terminated) {
+    try { child.kill('SIGKILL'); } catch {}
+  }
+  if (exited()) return;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      child.off('exit', done);
+      resolve();
+    };
+    const timer = setTimeout(done, 2000);
+    child.once('exit', done);
+  });
 }
 
 export function resolveEffortModelId(

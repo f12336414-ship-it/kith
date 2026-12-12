@@ -1,4 +1,4 @@
-import type { EmailMessageSummary, EmailPort } from '../contracts/email-types.js';
+import type { EmailInboxCursor, EmailPort } from '../contracts/email-types.js';
 import type { ProactiveRepo } from '../contracts/repo-ports.js';
 
 export const BUILTIN_EMAIL_PREFIX = 'builtin:email';
@@ -10,6 +10,7 @@ export interface BuiltinEmailMonitorResult {
   summary: string;
   notifyTitle?: string;
   notifyBody?: string;
+  acknowledge?: () => void;
   data?: {
     accounts: string[];
     newCount: number;
@@ -63,6 +64,16 @@ function formatNotifyBody(
   return lines.join('\n');
 }
 
+function parseCursor(value?: string): EmailInboxCursor | undefined {
+  if (!value) return undefined;
+  const cursor = JSON.parse(value) as EmailInboxCursor;
+  if (!cursor || typeof cursor.mailboxId !== 'string' || typeof cursor.uidValidity !== 'string'
+    || !Number.isSafeInteger(cursor.throughUid) || cursor.throughUid < 0) {
+    throw new Error('Mailbox checkpoint is invalid.');
+  }
+  return cursor;
+}
+
 export async function runBuiltinEmailMonitor(
   slug: string,
   monitorSpec: string,
@@ -85,36 +96,29 @@ export async function runBuiltinEmailMonitor(
   const newMessages: NonNullable<BuiltinEmailMonitorResult['data']>['messages'] = [];
   const errors: string[] = [];
   let baselineCount = 0;
-  let baselineMsgs = 0;
+  const unacknowledged: Array<{ key: string; previous?: string; next: string }> = [];
 
   for (const acc of configured) {
     try {
-      const listed = await email.listMessages({ account: acc.id, folder: 'INBOX', limit: 15 });
-      const msgs: EmailMessageSummary[] = listed.messages ?? [];
-      const baselineKey = `email-monitor:${slug}:${acc.id}:baseline`;
-      const isFirstBaseline = proactiveRepo.recordSignalIfNew(baselineKey, 'email', '1');
-      for (const msg of msgs) {
-        const msgKey = `email-monitor:${slug}:${acc.id}:uid:${msg.uid}`;
-        const isNew = proactiveRepo.recordSignalIfNew(msgKey, 'email', String(msg.uid));
-        if (!isFirstBaseline && isNew) {
-          newMessages.push({
-            accountId: acc.id,
-            accountEmail: acc.email,
-            uid: msg.uid,
-            subject: msg.subject,
-            from: msg.from,
-            date: msg.date,
-            seen: msg.seen,
-            snippet: msg.snippet,
-          });
-        }
+      const key = 'email-monitor:' + slug + ':' + acc.id + ':INBOX';
+      const previous = proactiveRepo.getSignalCursor(key);
+      const result = await email.pollInbox(acc.id, parseCursor(previous));
+      const next = JSON.stringify(result.cursor);
+      if (result.baseline) baselineCount += 1;
+      if (result.messages.length === 0) {
+        if (previous !== next) proactiveRepo.recordSignalIfNew(key, 'email', next);
+        continue;
       }
-      if (isFirstBaseline) {
-        baselineCount += 1;
-        baselineMsgs += msgs.length;
+
+      unacknowledged.push({ key, previous, next });
+      for (const msg of result.messages) {
+        newMessages.push({
+          accountId: acc.id, accountEmail: acc.email, uid: msg.uid,
+          subject: msg.subject, from: msg.from, date: msg.date, seen: msg.seen, snippet: msg.snippet,
+        });
       }
     } catch (err) {
-      errors.push(`${acc.email}: ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(acc.email + ': ' + (err instanceof Error ? err.message : String(err)));
     }
   }
 
@@ -130,6 +134,11 @@ export async function runBuiltinEmailMonitor(
       summary: `发现 ${newMessages.length} 封新邮件（${preview}）${suffix}`,
       notifyTitle: `📧 收到 ${newMessages.length} 封新邮件`,
       notifyBody: formatNotifyBody(newMessages, errors),
+      acknowledge: () => {
+        for (const { key, previous, next } of unacknowledged) {
+          if (proactiveRepo.getSignalCursor(key) === previous) proactiveRepo.recordSignalIfNew(key, 'email', next);
+        }
+      },
       data: { accounts: accountEmails, newCount: newMessages.length, messages: newMessages, errors },
     };
   }
@@ -145,7 +154,7 @@ export async function runBuiltinEmailMonitor(
     return {
       ok: true,
       triggered: false,
-      summary: `已为 ${configured.length} 个邮箱建立基线（${baselineMsgs} 封近期邮件），等待新邮件到达`,
+      summary: `已为 ${baselineCount} 个邮箱建立基线，等待新邮件到达`,
       data: { accounts: accountEmails, newCount: 0, messages: [], errors: [] },
     };
   }

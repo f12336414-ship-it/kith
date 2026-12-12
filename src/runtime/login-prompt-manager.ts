@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { DEFAULT_CHAT_SCOPE, normalizeScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { BrowserLauncherPort, NotifierPort, SecretsPort, SettingsPort } from '../contracts/ports.js';
 import type {
@@ -24,6 +25,8 @@ interface PendingEntry {
   record: LoginRequestRecord;
   waiters: Array<(res: LoginResolveResult) => void>;
   timer?: ReturnType<typeof setTimeout>;
+  completing?: boolean;
+  launching?: Promise<void>;
 }
 
 function toSecretPrefix(site: string, parsedUrl: URL, override?: string): string {
@@ -60,147 +63,145 @@ export class LoginPromptManager {
 
   async request(input: LoginRequestInput): Promise<LoginResolveResult> {
     const parsed = parseHttpUrl(input.url);
-    const existing = [...this.pending.values()].find((e) => {
-      try { return new URL(e.record.url).origin === parsed.origin; } catch { return false; }
-    });
-    if (existing) {
-      if (input.autoLaunch !== false && !existing.record.browserReady) {
-        const launch = await this.browser.openUrl(parsed.toString());
-        existing.record.browserReady = launch.launched;
-        existing.record.browserMessage = launch.message;
-      }
-      if (input.waitForCompletion) return this.waitForEntry(existing, input.timeoutMs);
-      return {
-        requestId: existing.record.id,
+    const scopeId = normalizeScopeId(input.scopeId ?? DEFAULT_CHAT_SCOPE);
+    let entry = [...this.pending.values()].find((e) =>
+      e.record.scopeId === scopeId && new URL(e.record.url).origin === parsed.origin
+    );
+    const created = !entry;
+    if (!entry) {
+      const record: LoginRequestRecord = {
+        id: `login_${randomUUID().slice(0, 8)}`,
+        scopeId,
+        site: input.site.trim() || parsed.hostname,
+        url: parsed.toString(),
+        reason: input.reason.trim() || '需要完成网站登录后继续操作',
+        secretPrefix: toSecretPrefix(input.site, parsed, input.secretPrefix),
+        cdpUrl: this.browser.cdpUrl,
+        browserReady: false,
+        browserMessage: '点击「重连 / 切换页面」打开目标站点，或填写可选凭据。',
         status: 'pending',
-        browserReady: existing.record.browserReady,
-        message: `已在 Kith 页面自动弹出 ${existing.record.site} 登录弹窗，等待用户完成确认。`,
+        createdAt: new Date().toISOString(),
       };
+      entry = { record, waiters: [] };
+      this.pending.set(record.id, entry);
     }
+    const { record } = entry;
+    const waited = input.waitForCompletion ? this.waitForEntry(entry, input.timeoutMs) : undefined;
+    if (input.autoLaunch !== false && !record.browserReady) await this.launch(entry);
+    if (!this.pending.has(record.id)) return waited ?? { requestId: record.id, status: 'cancelled', message: '登录请求已关闭' };
 
-    const launch = input.autoLaunch === false
-      ? {
-          launched: await this.browser.isRunning(),
-          alreadyRunning: false,
-          cdpUrl: this.browser.cdpUrl,
-          message: '点击「打开登录浏览器」后完成登录，或在下方填写可选凭据。',
-        }
-      : await this.browser.openUrl(parsed.toString());
-
-    const record: LoginRequestRecord = {
-      id: `login_${randomUUID().slice(0, 8)}`,
-      site: input.site.trim() || parsed.hostname,
-      url: parsed.toString(),
-      reason: input.reason.trim() || '需要完成网站登录后继续操作',
-      secretPrefix: toSecretPrefix(input.site, parsed, input.secretPrefix),
-      cdpUrl: launch.cdpUrl,
-      browserReady: launch.launched,
-      browserMessage: launch.message,
-      status: 'pending',
-      createdAt: new Date().toISOString(),
-    };
-    const entry: PendingEntry = { record, waiters: [] };
-    this.pending.set(record.id, entry);
-    this.eventBus.emit('login.requested', { ...record });
-    void this.notifier.notify(`需要登录 ${record.site}`, record.reason, 'urgent');
-
-    if (input.waitForCompletion) return this.waitForEntry(entry, input.timeoutMs);
-    return {
+    if (created) {
+      this.eventBus.emit('login.requested', { ...record });
+      void this.notifier.notify(`需要登录 ${record.site}`, record.reason, 'urgent').catch(() => undefined);
+    }
+    return waited ?? {
       requestId: record.id,
       status: 'pending',
       browserReady: record.browserReady,
-      message: `已在 Kith 页面自动弹出 ${record.site} 登录弹窗，等待用户完成确认。`,
+      message: `等待用户完成 ${record.site} 登录确认。`,
     };
+  }
+
+  private launch(entry: PendingEntry): Promise<void> {
+    if (!entry.launching) {
+      entry.launching = this.browser.openUrl(entry.record.url).then((launch) => {
+        entry.record.browserReady = launch.launched;
+        entry.record.browserMessage = launch.message;
+        entry.record.browserTargetId = launch.targetId;
+      }, () => {
+        entry.record.browserReady = false;
+        entry.record.browserTargetId = undefined;
+        entry.record.browserMessage = '打不开目标网站，请重连内置浏览器。';
+      }).finally(() => { entry.launching = undefined; });
+    }
+    return entry.launching;
   }
 
   async relaunchBrowser(id: string): Promise<LoginRequestRecord | null> {
     const entry = this.pending.get(id);
     if (!entry) return null;
-    const launch = await this.browser.openUrl(entry.record.url);
-    entry.record.browserReady = launch.launched;
-    entry.record.browserMessage = launch.message;
-    return { ...entry.record };
+    await this.launch(entry);
+    return this.pending.get(id) === entry ? { ...entry.record } : null;
   }
 
   async complete(id: string, input: LoginCompleteInput): Promise<LoginResolveResult | null> {
     const entry = this.pending.get(id);
     if (!entry) return null;
+    if (entry.completing) throw new Error('正在确认同一个登录请求，请稍候。');
+    entry.completing = true;
+    try {
+      const browserConnected = await this.browser.isRunning();
+      if (this.pending.get(id) !== entry) return null;
+      const fields: Array<[string | undefined, string]> = [
+        [input.username, 'USERNAME'], [input.password, 'PASSWORD'], [input.cookie, 'COOKIE'],
+      ];
+      const saved: Array<{ key: string; prior?: string }> = [];
+      try {
+        for (const [raw, suffix] of fields) {
+          const val = raw?.trim();
+          if (!val) continue;
+          const key = `${entry.record.secretPrefix}_${suffix}`;
+          saved.push({ key, prior: this.secrets.get(key) });
+          this.secrets.set(key, val);
+        }
+        if (!browserConnected && saved.length === 0) throw new Error('请在内置浏览器完成登录，或提供登录凭据。');
+        this.markSiteVerified(entry.record);
+      } catch (err) {
+        for (const { key, prior } of saved.reverse()) {
+          try {
+            if (prior === undefined) this.secrets.remove(key);
+            else this.secrets.set(key, prior);
+          } catch {}
+        }
+        throw err;
+      }
+      const result = {
+        requestId: id,
+        status: 'completed' as const,
+        method: saved.length > 0 ? 'credentials' as const : 'browser' as const,
+        browserConnected,
+        savedSecretKeys: saved.map(({ key }) => key),
+        note: input.note?.trim() || undefined,
+        message: `${entry.record.site} 登录已完成`,
+      };
+      this.finish(entry, result);
+      return result;
+    } finally {
+      entry.completing = false;
+    }
+  }
+
+  private markSiteVerified(record: LoginRequestRecord): void {
+    if (!this.settings) return;
+    const origin = new URL(record.url).origin;
+    const nowIso = new Date().toISOString();
+    let changed = false;
+    const sites = (this.settings.get().sites ?? []).map((site) => {
+      if (site.secretPrefix !== record.secretPrefix && new URL(site.url).origin !== origin) return site;
+      changed = true;
+      return { ...site, lastVerifiedAt: nowIso };
+    });
+    if (changed) this.settings.update({ sites });
+  }
+
+  private finish(entry: PendingEntry, result: LoginResolveResult & { status: 'completed' | 'cancelled' | 'timed_out' }): void {
+    const { id, site, url, scopeId } = entry.record;
     this.pending.delete(id);
     if (entry.timer) clearTimeout(entry.timer);
-
-    const savedSecretKeys: string[] = [];
-    const fields: Array<[string | undefined, string]> = [
-      [input.username, 'USERNAME'],
-      [input.password, 'PASSWORD'],
-      [input.cookie, 'COOKIE'],
-    ];
-    for (const [raw, suffix] of fields) {
-      const val = raw?.trim();
-      if (val) {
-        const key = `${entry.record.secretPrefix}_${suffix}`;
-        this.secrets.set(key, val);
-        savedSecretKeys.push(key);
-      }
-    }
-
-    const browserConnected = await this.browser.isRunning();
-    const method: 'browser' | 'credentials' = savedSecretKeys.length > 0 ? 'credentials' : 'browser';
-    if (this.settings) {
-      const curSites = this.settings.get().sites ?? [];
-      const targetOrigin = (() => { try { return new URL(entry.record.url).origin; } catch { return ''; } })();
-      const nowIso = new Date().toISOString();
-      let changed = false;
-      const updated = curSites.map((s) => {
-        const sameOrigin = (() => { try { return Boolean(targetOrigin) && new URL(s.url).origin === targetOrigin; } catch { return false; } })();
-        if (s.secretPrefix === entry.record.secretPrefix || sameOrigin) {
-          changed = true;
-          return { ...s, lastVerifiedAt: nowIso };
-        }
-        return s;
-      });
-      if (changed) this.settings.update({ sites: updated });
-    }
-    const result: LoginResolveResult = {
-      requestId: id,
-      status: 'completed',
-      method,
-      browserConnected,
-      savedSecretKeys,
-      note: input.note?.trim() || undefined,
-      message: `${entry.record.site} 登录已完成`,
-    };
-
     const waiters = entry.waiters.splice(0);
-    const awaited = waiters.length > 0;
-    this.eventBus.emit('login.resolved', {
-      id,
-      site: entry.record.site,
-      url: entry.record.url,
-      status: 'completed',
-      method,
-      savedSecretKeys,
-      browserConnected,
-      awaited,
-    });
-
     for (const resolve of waiters) resolve(result);
-    if (!awaited) this.onUnawaitedComplete?.({ ...entry.record }, result);
-    return result;
+    this.eventBus.emit('login.resolved', {
+      id, site, url, scopeId, status: result.status, method: result.method,
+      savedSecretKeys: result.savedSecretKeys, browserConnected: result.browserConnected,
+      awaited: waiters.length > 0,
+    });
+    if (result.status === 'completed' && waiters.length === 0) this.onUnawaitedComplete?.({ ...entry.record }, result);
   }
 
   cancel(id: string): LoginRequestRecord | null {
     const entry = this.pending.get(id);
     if (!entry) return null;
-    this.pending.delete(id);
-    if (entry.timer) clearTimeout(entry.timer);
-    const result: LoginResolveResult = { requestId: id, status: 'cancelled', message: '用户取消了登录' };
-    this.eventBus.emit('login.resolved', {
-      id,
-      site: entry.record.site,
-      url: entry.record.url,
-      status: 'cancelled',
-    });
-    for (const resolve of entry.waiters.splice(0)) resolve(result);
+    this.finish(entry, { requestId: id, status: 'cancelled', message: '用户取消了登录' });
     return { ...entry.record, status: 'cancelled' };
   }
 
@@ -213,20 +214,12 @@ export class LoginPromptManager {
       const ms = Math.min(Math.max(timeoutMs ?? 600_000, 1000), 1_800_000);
       entry.timer = setTimeout(() => {
         if (!this.pending.has(entry.record.id)) return;
-        this.pending.delete(entry.record.id);
-        const res: LoginResolveResult = {
+        this.finish(entry, {
           requestId: entry.record.id,
           status: 'timed_out',
           browserConnected: false,
           message: '等待用户登录超时',
-        };
-        this.eventBus.emit('login.resolved', {
-          id: entry.record.id,
-          site: entry.record.site,
-          url: entry.record.url,
-          status: 'timed_out',
         });
-        for (const resolve of entry.waiters.splice(0)) resolve(res);
       }, ms);
       entry.timer.unref();
     }

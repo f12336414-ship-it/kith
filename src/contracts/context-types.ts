@@ -50,6 +50,8 @@ export interface ContextSearchHit {
 }
 
 export interface ContextExpandInput {
+  scopeId?: string;
+  offset?: number;
   messageId: string;
   around?: number;
 }
@@ -62,6 +64,7 @@ export interface ContextExpandResult {
     role: 'user' | 'assistant' | 'system';
     content: string;
     artifactPath?: string;
+    nextOffset?: number;
     artifactContent?: string;
     createdAt: string;
   };

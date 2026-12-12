@@ -1,5 +1,5 @@
 const SECRET_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
-  { pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
+  { pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, replacement: '[REDACTED_PRIVATE_KEY]' },
   { pattern: /\b(sk-[A-Za-z0-9_-]{16,})\b/g, replacement: '[REDACTED_API_KEY]' },
   { pattern: /\b(AIza[0-9A-Za-z_-]{20,})\b/g, replacement: '[REDACTED_GOOGLE_KEY]' },
   { pattern: /\b(gh[pousr]_[A-Za-z0-9_]{20,})\b/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
@@ -14,6 +14,15 @@ export function redactSecrets(input: string): string {
     out = out.replace(pattern, replacement);
   }
   return out;
+}
+
+export function redactJson(input: unknown): string {
+  return JSON.stringify(input, (key, value: unknown) => {
+    if (/^(?:(?:api|access|refresh|auth|bot|client|private)[_-]?(?:key|secret|token)|secret|token|password|passwd)$/i.test(key) && value != null) {
+      return '[REDACTED]';
+    }
+    return typeof value === 'string' ? redactSecrets(value) : value;
+  });
 }
 
 export function shouldOffloadArtifact(text: string, maxBytes = 4096): boolean {

@@ -61,6 +61,15 @@ export function bindImChannelRoutes(opts: {
         sendJson(out.statusCode, out.body);
         return true;
       }
+      if (method === 'POST' && p === '/api/channels/qqbot/pair') {
+        try {
+          if (!qqBot) sendJson(501, { error: 'QQBot pairing unavailable' });
+          else sendJson(200, qqBot.startPairing());
+        } catch (err) {
+          sendJson(409, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return true;
+      }
       if (method === 'POST' && p === '/api/channels/qqbot/qr/start') {
         if (!qqQrBind) sendJson(501, { error: 'QQBot QR bind unavailable' });
         else sendJson(200, await qqQrBind.start());
@@ -75,6 +84,7 @@ export function bindImChannelRoutes(opts: {
         return true;
       }
       if (method === 'POST' && p === '/api/channels/qqbot/disconnect') {
+        qqQrBind?.cancel();
         sendJson(200, qqBot ? await qqBot.disconnect() : { disconnected: false });
         return true;
       }

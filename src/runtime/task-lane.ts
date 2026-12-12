@@ -1,33 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
 import type {
-  AgentEnginePort,
-  AgentSessionHandle,
-  ApprovalRepo,
-  BillingRecorderPort,
-  CapabilityServerPort,
-  ExternalMcpPort,
-  MaintenancePort,
-  NotifierPort,
-  ObservabilityPort,
-  ProjectMemoryPort,
-  SandboxPort,
-  SkillLoaderPort,
-  TaskRepo,
+  AgentEnginePort, ApprovalRepo, BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
+  NotifierPort, ObservabilityPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, SkillLoaderPort, TaskRepo,
 } from '../contracts/ports.js';
 import type { ApprovalRecord } from '../contracts/runtime-types.js';
 import type { TaskQueueProfile, TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import { ResourceLockManager } from './resource-lock.js';
-import { TaskApprovalGate } from './task-approval-gate.js';
-import {
-  executeSandboxTask,
-  executeWorkerTask,
-  type TaskExecutionHooks,
-  type TaskExecutorDeps,
-} from './task-executors.js';
-
+import { TaskApprovalGate, type ActiveTaskContext } from './task-approval-gate.js';
+import { executeSandboxTask, executeWorkerTask, type TaskExecutionHooks, type TaskOutcome } from './task-executors.js';
 export type { TaskExecutionHooks };
-
 export interface TaskLaneDeps {
   workspaceDir: string;
   taskRepo: TaskRepo;
@@ -47,94 +30,52 @@ export interface TaskLaneDeps {
   approvalGate?: TaskApprovalGate;
   taskToolNames?: string[];
   extraAllowedCwdRoots?: string[];
+  canonicalizePath?: (target: string) => string;
   getLocalToolsSummary?: () => string;
   hooks?: TaskExecutionHooks;
 }
+interface RunningTask extends ActiveTaskContext {
+  controller: AbortController;
+  completion?: Promise<void>;
+  acceptingTools: boolean;
+}
 
-interface RunningTaskEntry {
-  profile: TaskQueueProfile;
-  task: TaskRecord;
-  resourceKeys: string[];
-  traceEvents: Array<Record<string, unknown>>;
-  allowedWriteRoots: string[];
-  workstreamSandboxDir?: string;
-  session?: AgentSessionHandle;
+interface SystemSandboxRun {
+  request: SandboxExecRequest;
+  resolve: (result: SandboxExecResult) => void;
+  reject: (error: Error) => void;
 }
 
 const PROFILE_LIMITS: Record<TaskQueueProfile, number> = { fast: 4, workspace: 2, heavy: 1 };
 const TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled']);
+const errorMessage = (err: unknown) => redactSecrets(err instanceof Error ? err.message : String(err));
 
 export class TaskLaneManager {
-  private readonly running = new Map<string, RunningTaskEntry>();
+  private readonly running = new Map<string, RunningTask>();
+  private readonly systemRuns = new Map<string, SystemSandboxRun>();
   private readonly gate: TaskApprovalGate;
-  private readonly executorDeps: TaskExecutorDeps;
-  private readonly unsubCreate: () => void;
-  private readonly unsubCancel: () => void;
+  private readonly unsubs: Array<() => void>;
+  private readonly heartbeat: NodeJS.Timeout;
+  private lockRetry?: NodeJS.Timeout;
+  private pauseCount = 0;
   private kicking = false;
+  private disposed = false;
 
   constructor(private readonly deps: TaskLaneDeps) {
-    this.gate =
-      deps.approvalGate ??
-      new TaskApprovalGate(deps.taskRepo, deps.approvalRepo, deps.locks, deps.notifier, deps.eventBus, deps.workspaceDir);
-    this.gate.bindActiveTaskLookup((taskId) => {
-      const entry = this.running.get(taskId);
-      if (!entry) return undefined;
-      return {
-        task: entry.task,
-        resourceKeys: entry.resourceKeys,
-        traceEvents: entry.traceEvents,
-        allowedWriteRoots: entry.allowedWriteRoots,
-        workstreamSandboxDir: entry.workstreamSandboxDir,
-        onLocksReleased: () => this.kick(),
-      };
-    });
-    this.executorDeps = {
-      workspaceDir: deps.workspaceDir,
-      taskRepo: deps.taskRepo,
-      engine: deps.engine,
-      sandbox: deps.sandbox,
-      capabilityServer: deps.capabilityServer,
-      externalMcps: deps.externalMcps,
-      skills: deps.skills,
-      memory: deps.memory,
-      billing: deps.billing,
-      maintenance: deps.maintenance,
-      eventBus: deps.eventBus,
-      observability: deps.observability,
-      gate: this.gate,
-      taskToolNames: deps.taskToolNames,
-      extraAllowedCwdRoots: deps.extraAllowedCwdRoots,
-      getLocalToolsSummary: deps.getLocalToolsSummary,
-      hooks: deps.hooks,
-      onSessionReady: (taskId, session) => {
-        const entry = this.running.get(taskId);
-        if (entry) entry.session = session;
-      },
-      onWriteRootsReady: (taskId, roots) => {
-        const entry = this.running.get(taskId);
-        if (entry) entry.allowedWriteRoots = roots;
-      },
-      onSandboxDirReady: (taskId, sandboxDir) => {
-        const entry = this.running.get(taskId);
-        if (entry) entry.workstreamSandboxDir = sandboxDir;
-      },
-      onLocksReleased: () => this.kick(),
-    };
-    this.unsubCreate = deps.eventBus.on('task.created', (ev) => {
-      if (!ev.deduplicated) this.kick();
-    });
-    this.unsubCancel = deps.eventBus.on('task.cancelled', ({ taskId }) => {
-      const entry = this.running.get(taskId);
-      if (!entry) return;
-      this.running.delete(taskId);
-      this.deps.capabilityServer.releaseTaskToken?.(taskId);
-      if (entry.session) {
-        void entry.session.cancel().catch(() => undefined).then(() => entry.session?.close().catch(() => undefined));
+    this.gate = deps.approvalGate ??
+      new TaskApprovalGate(deps.taskRepo, deps.approvalRepo, deps.locks, deps.notifier, deps.eventBus, deps.workspaceDir, deps.canonicalizePath);
+    this.gate.bindActiveTaskLookup((taskId) => this.running.get(taskId));
+    this.unsubs = [
+      deps.eventBus.on('task.created', (ev) => { if (!ev.deduplicated) this.kick(); }),
+      deps.eventBus.on('task.cancelled', ({ taskId }) => this.stopAttempt(taskId, 'Task cancelled')),
+    ];
+    this.heartbeat = setInterval(() => {
+      try {
+        deps.locks.renewHeld();
+      } catch (err) {
+        console.warn('[kith] Failed to renew task locks:', errorMessage(err));
       }
-      this.gate.cancelForTask(taskId);
-      this.deps.locks.releaseAll(taskId);
-      this.kick();
-    });
+    }, deps.locks.renewalIntervalMs).unref();
   }
 
   getApprovalGate(): TaskApprovalGate {
@@ -142,35 +83,72 @@ export class TaskLaneManager {
   }
 
   kick(): void {
-    if (this.kicking) return;
+    if (this.kicking || this.disposed || this.pauseCount) return;
     this.kicking = true;
+    clearTimeout(this.lockRetry);
+    this.lockRetry = undefined;
+    const blockedKeys = new Set<string>();
     try {
       const queued = this.deps.taskRepo.listActive().filter((t) => t.status === 'queued').reverse();
-      const runningCounts: Record<TaskQueueProfile, number> = { fast: 0, workspace: 0, heavy: 0 };
-      for (const r of this.running.values()) runningCounts[r.profile] += 1;
-
+      const counts: Record<TaskQueueProfile, number> = { fast: 0, workspace: 0, heavy: 0 };
+      for (const { task } of this.running.values()) counts[task.queueProfile] += 1;
       for (const task of queued) {
-        if (this.running.has(task.id)) continue;
-        if (runningCounts[task.queueProfile] >= PROFILE_LIMITS[task.queueProfile]) continue;
-
-        const keys = this.resolveResourceKeys(task);
-        if (!this.deps.locks.acquire(task.id, keys).acquired) continue;
-
-        runningCounts[task.queueProfile] += 1;
-        const traceEvents: Array<Record<string, unknown>> = [{ step: 'start', at: new Date().toISOString(), resourceKeys: keys }];
-        this.running.set(task.id, {
-          profile: task.queueProfile,
-          task,
-          resourceKeys: keys,
-          traceEvents,
+        if (this.pauseCount || this.disposed) break;
+        if (this.running.has(task.id) || counts[task.queueProfile] >= PROFILE_LIMITS[task.queueProfile]) continue;
+        const keys = task.resourceKeys?.length ? task.resourceKeys : task.queueProfile === 'heavy' ? ['gpu:default'] : [];
+        const locked = this.deps.locks.acquire(task.id, keys);
+        if (!locked.acquired) {
+          if (locked.blockedBy) blockedKeys.add(locked.blockedBy.resourceKey);
+          continue;
+        }
+        try {
+          this.deps.taskRepo.updateStatus(task.id, 'running');
+        } catch (err) {
+          this.deps.locks.releaseAll(task.id);
+          throw err;
+        }
+        const controller = new AbortController();
+        const attempt: RunningTask = {
+          task, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
+          traceEvents: [{ step: 'start', at: new Date().toISOString(), resourceKeys: keys }],
           allowedWriteRoots: [this.deps.workspaceDir],
+          onLocksReleased: () => this.kick(),
+        };
+        this.running.set(task.id, attempt);
+        counts[task.queueProfile] += 1;
+        attempt.completion = Promise.resolve().then(() => this.runTask(attempt)).catch((err) => {
+          this.rejectSystemRun(task.id, errorMessage(err));
+          console.error('[kith] Task execution could not be finalized:', task.id, errorMessage(err));
         });
-        this.deps.taskRepo.updateStatus(task.id, 'running');
-        this.deps.eventBus.emit('task.updated', { taskId: task.id, status: 'running', summary: 'Started worker execution.' });
-        void this.runTask(task, keys, traceEvents);
+        this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'running', summary: 'Started worker execution.' });
       }
+      if (blockedKeys.size) this.scheduleLockRetry(blockedKeys);
     } finally {
       this.kicking = false;
+    }
+  }
+
+  async runSystemSandbox(req: SandboxExecRequest, source: 'doctor' | 'monitor'): Promise<SandboxExecResult> {
+    if (this.disposed || this.pauseCount) throw new Error('Task lane is stopping.');
+    req.signal?.throwIfAborted();
+    const id = 'system_' + randomUUID();
+    const now = new Date().toISOString();
+    const task: TaskRecord = {
+      id, kind: 'system-sandbox', title: source === 'doctor' ? 'Sandbox health check' : 'Workstream monitor',
+      status: 'queued', queueProfile: 'workspace', sideEffect: true, payloadJson: '{}',
+      resourceKeys: ['system:sandbox'], idempotencyKey: id, createdAt: now, updatedAt: now,
+    };
+    const onAbort = () => { void this.cancelTask(id).catch(() => undefined); };
+    try {
+      return await new Promise<SandboxExecResult>((resolve, reject) => {
+        this.deps.taskRepo.create(task);
+        this.systemRuns.set(id, { request: req, resolve, reject });
+        req.signal?.addEventListener('abort', onAbort, { once: true });
+        this.kick();
+      });
+    } finally {
+      req.signal?.removeEventListener('abort', onAbort);
+      this.systemRuns.delete(id);
     }
   }
 
@@ -179,105 +157,142 @@ export class TaskLaneManager {
   }
 
   async cancelTask(taskId: string): Promise<boolean> {
-    const existing = this.deps.taskRepo.getById(taskId);
-    if (!existing || TERMINAL_STATUSES.has(existing.status)) return false;
-
-    const entry = this.running.get(taskId);
-    this.running.delete(taskId);
-    this.deps.capabilityServer.releaseTaskToken?.(taskId);
-    if (entry?.session) {
-      try { await entry.session.cancel(); } catch {}
-      try { await entry.session.close(); } catch {}
-    }
-    this.gate.cancelForTask(taskId);
-    this.deps.locks.releaseAll(taskId);
+    const task = this.deps.taskRepo.getById(taskId);
+    if (!task || TERMINAL_STATUSES.has(task.status)) return false;
+    const attempt = this.running.get(taskId);
     this.deps.taskRepo.updateStatus(taskId, 'cancelled');
     this.deps.eventBus.emit('task.cancelled', { taskId });
-    this.deps.eventBus.emit('task.updated', { taskId, status: 'cancelled', summary: 'Cancelled.' });
+    this.deps.eventBus.emit('task.updated', { taskId, scopeId: task.scopeId, status: 'cancelled', summary: 'Cancelled.' });
+    await attempt?.completion;
     this.kick();
     return true;
   }
 
   async emergencyStopAll(): Promise<number> {
-    const ids = [...new Set([...this.running.keys(), ...this.deps.taskRepo.listActive().map((t) => t.id)])];
-    let stopped = 0;
-    for (const id of ids) {
-      try {
-        if (await this.cancelTask(id)) stopped += 1;
-      } catch {
-        // Keep cancelling remaining tasks even if one task throws during teardown.
-      }
+    this.pauseCount += 1;
+    clearTimeout(this.lockRetry);
+    this.lockRetry = undefined;
+    try {
+      this.deps.eventBus.emit('system.emergency_stop', { reason: 'User stopped all tasks.' });
+      const ids = new Set([...this.running.keys(), ...this.deps.taskRepo.listActive().filter((t) => t.status !== 'needs_human_check').map((task) => task.id)]);
+      const results = await Promise.allSettled([...ids].map((id) => this.cancelTask(id)));
+      return results.filter((r) => r.status === 'fulfilled' && r.value).length;
+    } finally {
+      this.pauseCount -= 1;
+      this.kick();
     }
-    return stopped;
   }
 
   async dispose(): Promise<void> {
-    this.unsubCreate();
-    this.unsubCancel();
+    this.disposed = true;
+    clearInterval(this.heartbeat);
+    clearTimeout(this.lockRetry);
+    for (const unsub of this.unsubs) unsub();
+    for (const taskId of new Set([...this.running.keys(), ...this.systemRuns.keys()])) this.stopAttempt(taskId, 'Service stopping');
     this.gate.dispose();
-    for (const [taskId, entry] of this.running.entries()) {
-      this.deps.capabilityServer.releaseTaskToken?.(taskId);
-      if (entry.session) {
-        try { await entry.session.close(); } catch {}
-      }
-      this.deps.locks.releaseAll(taskId);
+    await Promise.allSettled([...this.running.values()].map((attempt) => attempt.completion));
+  }
+
+  private stopAttempt(taskId: string, reason: string): void {
+    const attempt = this.running.get(taskId);
+    if (!attempt) {
+      this.rejectSystemRun(taskId, reason);
+      return;
     }
-    this.running.clear();
+    attempt.acceptingTools = false;
+    attempt.controller.abort(new Error(reason));
+    this.deps.capabilityServer.releaseTaskToken?.(taskId);
+    this.gate.cancelForTask(taskId);
   }
 
-  private resolveResourceKeys(task: TaskRecord): string[] {
-    if (task.resourceKeys && task.resourceKeys.length > 0) return task.resourceKeys;
-    if (task.queueProfile === 'heavy') return ['gpu:default'];
-    return [];
+  private rejectSystemRun(taskId: string, reason: string): void {
+    this.systemRuns.get(taskId)?.reject(new Error(reason));
   }
 
-  private async runTask(task: TaskRecord, resourceKeys: string[], traceEvents: Array<Record<string, unknown>>): Promise<void> {
+  private scheduleLockRetry(blockedKeys: Set<string>): void {
+    const expirations = this.deps.locks.listActive()
+      .filter((lock) => blockedKeys.has(lock.resourceKey))
+      .map((lock) => Date.parse(lock.leaseExpiresAt))
+      .filter(Number.isFinite);
+    const wait = expirations.length ? Math.max(40, Math.min(...expirations) - Date.now()) : 40;
+    this.lockRetry = setTimeout(() => {
+      try {
+        this.kick();
+      } catch (err) {
+        console.error('[kith] Could not resume task queue:', errorMessage(err));
+      }
+    }, wait).unref();
+  }
+
+  private async runTask(attempt: RunningTask): Promise<void> {
+    const { task, traceEvents } = attempt;
+    const system = this.systemRuns.get(task.id);
     const startedAt = Date.now();
     try {
-      const payload = JSON.parse(task.payloadJson) as Record<string, unknown>;
-      const sandboxCmd = typeof payload.sandboxCommand === 'string' ? payload.sandboxCommand : undefined;
-      const outcome = sandboxCmd
-        ? await executeSandboxTask(this.executorDeps, task, payload, sandboxCmd, resourceKeys, traceEvents)
-        : await executeWorkerTask(this.executorDeps, task, payload, resourceKeys, traceEvents);
-
-      if (this.deps.taskRepo.getById(task.id)?.status === 'cancelled') return;
-
-      const receipt: TaskReceipt = {
-        taskId: task.id,
-        status: outcome.ok ? 'done' : 'failed',
-        summary: redactSecrets(outcome.summary).slice(0, 600),
-        artifactPath: outcome.artifactPath,
-        finishedAt: new Date().toISOString(),
-      };
-      this.deps.taskRepo.updateStatus(task.id, receipt.status, JSON.stringify(receipt));
-      this.deps.eventBus.emit('task.updated', { taskId: task.id, status: receipt.status, summary: receipt.summary });
-      this.deps.eventBus.emit('task.completed', { receipt, rawOutput: outcome.rawOutput });
-      if (!outcome.ok) {
-        this.deps.memory.upsertLesson({
-          scope: `task:${task.kind}`,
-          summary: `Failure in ${task.kind}: ${task.title.slice(0, 60)}`,
-          detail: receipt.summary,
-          sourceTaskId: task.id,
-        });
+      let outcome: TaskOutcome;
+      try {
+        attempt.controller.signal.throwIfAborted();
+        const payload = JSON.parse(task.payloadJson) as Record<string, unknown>;
+        const deps = { ...this.deps, gate: this.gate };
+        if (task.kind === 'system-sandbox' && !system) throw new Error('System sandbox request did not survive restart.');
+        outcome = system || typeof payload.sandboxCommand === 'string'
+          ? await executeSandboxTask(deps, attempt, payload, system?.request)
+          : await executeWorkerTask(deps, attempt, payload);
+      } catch (err) {
+        outcome = { ok: false, summary: errorMessage(err) };
+        traceEvents.push({ step: 'error', error: outcome.summary });
       }
-    } catch (err) {
-      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
-      if (this.deps.taskRepo.getById(task.id)?.status !== 'cancelled') {
-        const receipt: TaskReceipt = { taskId: task.id, status: 'failed', summary: msg, finishedAt: new Date().toISOString() };
-        this.deps.taskRepo.updateStatus(task.id, 'failed', JSON.stringify(receipt));
-        this.deps.eventBus.emit('task.updated', { taskId: task.id, status: 'failed', summary: msg });
-        this.deps.eventBus.emit('task.completed', { receipt });
+      attempt.acceptingTools = false;
+      this.deps.capabilityServer.releaseTaskToken?.(task.id);
+      this.gate.cancelForTask(task.id);
+      await this.gate.waitForTaskTools(task.id);
+      if (this.disposed || this.deps.taskRepo.getById(task.id)?.status === 'cancelled') {
+        this.rejectSystemRun(task.id, 'Task cancelled');
+      } else {
+        this.complete(task, outcome, system);
       }
-      traceEvents.push({ step: 'error', error: msg });
     } finally {
-      this.deps.maintenance.offloadArtifact(
-        task.id,
-        'trace.json',
-        JSON.stringify({ taskId: task.id, durationMs: Date.now() - startedAt, traceEvents }, null, 2)
-      );
-      this.running.delete(task.id);
-      this.deps.locks.releaseAll(task.id);
-      this.kick();
+      try {
+        this.gate.cancelForTask(task.id);
+        this.deps.maintenance.offloadArtifact(
+          task.id, 'trace.json', JSON.stringify({ taskId: task.id, durationMs: Date.now() - startedAt, traceEvents }, null, 2)
+        );
+      } catch (err) {
+        console.warn('[kith] Failed to store task trace:', task.id, errorMessage(err));
+      } finally {
+        this.running.delete(task.id);
+        try {
+          this.deps.locks.releaseAll(task.id);
+        } finally {
+          this.kick();
+        }
+      }
+    }
+  }
+
+  private complete(task: TaskRecord, outcome: TaskOutcome, system?: SystemSandboxRun): void {
+    const receipt: TaskReceipt = {
+      taskId: task.id, scopeId: task.scopeId, status: outcome.ok ? 'done' : 'failed',
+      summary: redactSecrets(outcome.summary).slice(0, 600), artifactPath: outcome.artifactPath, finishedAt: new Date().toISOString(),
+    };
+    if (task.kind !== 'system-sandbox') this.deps.taskRepo.finish(receipt, outcome.rawOutput);
+    else this.deps.taskRepo.updateStatus(task.id, receipt.status, JSON.stringify(receipt));
+    this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: receipt.status, summary: receipt.summary });
+    if (system) {
+      if (outcome.sandboxResult) system.resolve(outcome.sandboxResult);
+      else system.reject(new Error(receipt.summary));
+      return;
+    }
+    if (task.kind === 'system-sandbox') return;
+    this.deps.eventBus.emit('task.completed', { receipt, rawOutput: outcome.rawOutput });
+    if (outcome.ok) return;
+    try {
+      this.deps.memory.upsertLesson({
+        scope: 'task:' + task.kind, summary: 'Failure in ' + task.kind + ': ' + task.title.slice(0, 60),
+        detail: receipt.summary, sourceTaskId: task.id,
+      });
+    } catch (err) {
+      console.warn('[kith] Failed to store task lesson:', task.id, errorMessage(err));
     }
   }
 }

@@ -34,7 +34,7 @@ function createRuntimeHarness(ws) {
   const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
   const mem = new MemoryService(ws, store.memory, bus, false);
   mem.init();
-  const tasks = new TaskStoreService(store.tasks, bus, undefined, store.workstreams);
+  const tasks = new TaskStoreService(store.tasks, bus);
   const notices = [];
   let rtRef = null;
   const proactive = new ProactiveEngine(store.proactive, mem, { notify: async (t, b, u) => notices.push({ t, b, u }) }, bus, undefined, (w) => rtRef?.onWakeup(w) ?? false);
@@ -233,5 +233,65 @@ test('WorkstreamRuntime auto-retries transient ACP disconnects, deduplicates web
 
     runtime.dispose();
     store.close();
+  });
+});
+
+test('Only scheduler steps affect work state. Busy webhooks, wakeups and monitoring wait for approvals and human checks', async () => {
+  await withTempWs(async (ws) => {
+    const { runtime, bus, tasks, store, workstreams, proactive, mem } = createRuntimeHarness(ws);
+    try {
+      mem.writeProject('review', '---\nstatus: active\nautonomy: draft\nmonitor: tools/check.py\n---\n# Example');
+      workstreams.syncAllFromMemory();
+      const ordinary = tasks.dispatchTask({ project: 'review', kind: 'research', title: 'Collect', payload: {} }).task;
+      for (const status of ['waiting_approval', 'needs_human_check']) {
+        store.tasks.updateStatus(ordinary.id, status);
+        assert.equal(workstreams.listMonitorTargets()[0].isRunning, true);
+        assert.equal(runtime.ingestEvent('review', { eventId: 'pending', summary: 'upload' }).reason, 'already_running');
+        assert.equal(runtime.onWakeup({ topicKey: 'ws:review', note: 'resume', wakeAtIso: new Date().toISOString() }), 'defer');
+      }
+      store.tasks.updateStatus(ordinary.id, 'done');
+      const step = (task, action) => bus.emit('task.completed', {
+        receipt: { taskId: task.id, scopeId: 'ws:review', summary: 'ok', status: 'done', finishedAt: new Date().toISOString() },
+        rawOutput: '```kith-next\n' + JSON.stringify(action) + '\n```',
+      });
+      step(ordinary, { action: 'done', summary: 'not authorized' });
+      assert.equal(workstreams.getWorkstream('review').status, 'active');
+      const event = runtime.ingestEvent('review', { eventId: 'pending', summary: 'upload' });
+      assert.ok(event.accepted);
+      assert.equal(JSON.parse(event.task.payloadJson).autonomy, 'draft');
+      assert.ok(runtime.ingestEvent('review', { eventId: 'pending', summary: 'upload' }).deduplicated);
+      const notifications = [];
+      bus.on('proactive.notify', notice => notifications.push(notice));
+      store.tasks.updateStatus(event.task.id, 'done');
+      step(event.task, { action: 'ask_user', reason: 'approve?' });
+      const [notice] = notifications;
+      assert.ok(notice?.id);
+      proactive.recordFeedback(notice.topicKey, 'acked', notice.id);
+      assert.equal(proactive.listState().items.find(item => item.id === notice.id)?.status, 'acked');
+    } finally {
+      runtime.dispose();
+      workstreams.dispose();
+      proactive.dispose();
+      store.close();
+    }
+  });
+});
+
+test('Duplicate slugs are rejected and long or non-ASCII identifiers always resolve to a dedicated work context', async () => {
+  await withTempWs(async (ws) => {
+    const { runtime, store, workstreams, proactive } = createRuntimeHarness(ws);
+    try {
+      for (const slug of ['_leading', '财务复盘', 'x'.repeat(180), 'simple']) {
+        const original = workstreams.createWorkstream({ title: 'Example ' + slug, slug });
+        assert.match(original.slug, /^[a-z0-9][a-z0-9._-]{0,63}$/);
+        assert.throws(() => workstreams.createWorkstream({ title: 'New title', slug }), /已存在/);
+        assert.equal(workstreams.getWorkstream(original.slug).title, original.title);
+      }
+    } finally {
+      runtime.dispose();
+      workstreams.dispose();
+      proactive.dispose();
+      store.close();
+    }
   });
 });

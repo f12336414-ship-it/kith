@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_CHAT_SCOPE,
   normalizeScopeId,
@@ -91,7 +90,6 @@ export class ChatContextManager implements ContextLookupPort {
 
   resolveTurnScope(requestedScopeId: string | undefined, userText: string): { scopeId: string; softSplit: boolean } {
     const scopeId = normalizeScopeId(requestedScopeId ?? this.activeScopeId);
-    this.activeScopeId = scopeId;
     if (scopeId !== DEFAULT_CHAT_SCOPE) return { scopeId, softSplit: false };
 
     const latest = this.deps.messageRepo.listRecent(1, DEFAULT_CHAT_SCOPE)[0];
@@ -110,11 +108,15 @@ export class ChatContextManager implements ContextLookupPort {
     return this.deps.messageRepo.listRecent(limit, scopeId);
   }
 
+  private unsummarized(scopeId: string, limit: number, windowStartAt?: string, through?: string) {
+    const rows = this.deps.messageRepo.listRecent(limit, scopeId, windowStartAt);
+    return through ? rows.slice(rows.findIndex((m) => m.id === through) + 1) : rows;
+  }
+
   buildScopeBootstrapData(scopeId: string, excludeMsgId?: string) {
     const cleanScope = normalizeScopeId(scopeId);
     const ctxState = this.deps.messageRepo.getScopeContext?.(cleanScope) ?? null;
-    const afterIso = cleanScope === DEFAULT_CHAT_SCOPE ? ctxState?.windowStartAt : undefined;
-    const rawHistory = this.deps.messageRepo.listRecent(40, cleanScope, afterIso).filter((m) => m.id !== excludeMsgId);
+    const rawHistory = this.unsummarized(cleanScope, 40, ctxState?.windowStartAt, ctxState?.summaryUpToMsgId).filter((m) => m.id !== excludeMsgId);
     const { selected } = selectRecentTailByBudget(rawHistory, this.slots.recentTailChars ?? 6000, 4, this.slots.singleMsgFoldChars ?? 1400);
 
     const slug = parseWorkstreamScopeSlug(cleanScope);
@@ -136,14 +138,15 @@ export class ChatContextManager implements ContextLookupPort {
       scopeHeader,
       scopeSummary: ctxState?.summaryText || undefined,
       recentConversation: selected,
-      recentScopesIndex: otherScopes ? `活跃长期工作: ${otherScopes}` : '',
+      recentScopesIndex: !slug && otherScopes ? `活跃长期工作: ${otherScopes}` : '',
     };
   }
 
   startNewTopic(rawScopeId = DEFAULT_CHAT_SCOPE): { scopeId: string; windowStartAt: string } {
     const scopeId = normalizeScopeId(rawScopeId);
     const now = new Date().toISOString();
-    this.deps.messageRepo.saveScopeContext?.({ scopeId, summaryText: '', windowStartAt: now, updatedAt: now });
+    const through = this.deps.messageRepo.listRecent(1, scopeId)[0]?.id;
+    this.deps.messageRepo.saveScopeContext?.({ scopeId, summaryText: '', summaryUpToMsgId: through, windowStartAt: now, updatedAt: now });
     return { scopeId, windowStartAt: now };
   }
 
@@ -159,8 +162,7 @@ export class ChatContextManager implements ContextLookupPort {
   compactScope(rawScopeId?: string, forceAllBeforeLast = false): CompactScopeResult {
     const scopeId = normalizeScopeId(rawScopeId ?? this.activeScopeId);
     const existing = this.deps.messageRepo.getScopeContext?.(scopeId);
-    const afterIso = scopeId === DEFAULT_CHAT_SCOPE ? existing?.windowStartAt : undefined;
-    const allMsgs = this.deps.messageRepo.listRecent(100, scopeId, afterIso);
+    const allMsgs = this.unsummarized(scopeId, 100, existing?.windowStartAt, existing?.summaryUpToMsgId);
 
     const minKeep = forceAllBeforeLast ? 2 : 4;
     const { selected, dropped } = selectRecentTailByBudget(allMsgs, this.slots.recentTailChars ?? 6000, minKeep, this.slots.singleMsgFoldChars ?? 1400);
@@ -206,11 +208,13 @@ export class ChatContextManager implements ContextLookupPort {
   }
 
   recordTaskReceiptToScope(receipt: TaskReceipt): string | null {
-    const slug = this.deps.findWorkstreamByTaskId?.(receipt.taskId);
+    const slug = parseWorkstreamScopeSlug(receipt.scopeId) ?? this.deps.findWorkstreamByTaskId?.(receipt.taskId);
     if (!slug) return null;
     const scopeId = workstreamScopeId(slug);
+    const id = `task-receipt-${receipt.taskId}`;
+    if (this.deps.messageRepo.getById?.(id)) return scopeId;
     this.deps.messageRepo.append({
-      id: randomUUID(), sessionId: 'task-receipt', scopeId, role: 'system',
+      id, sessionId: 'task-receipt', scopeId, role: 'system',
       content: redactSecrets(`[后台任务回执 ${receipt.taskId} | ${receipt.status}] ${receipt.summary}`),
       artifactPath: receipt.artifactPath, createdAt: receipt.finishedAt || new Date().toISOString(),
     });
@@ -218,10 +222,10 @@ export class ChatContextManager implements ContextLookupPort {
   }
 
   searchContext(input: ContextSearchInput) {
-    return runContextSearch(this.deps.messageRepo, this.activeScopeId, input);
+    return runContextSearch(this.deps.messageRepo, this.activeTurnScopeId ?? this.activeScopeId, input);
   }
 
   expandContext(input: ContextExpandInput): Promise<ContextExpandResult> {
-    return runContextExpand(this.deps.messageRepo, this.deps.maintenance, input);
+    return runContextExpand(this.deps.messageRepo, this.deps.maintenance, { ...input, scopeId: input.scopeId ?? this.activeTurnScopeId ?? this.activeScopeId });
   }
 }

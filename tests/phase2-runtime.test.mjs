@@ -44,7 +44,8 @@ test('ResourceLockManager sorts keys, enforces mutual exclusion, expires TTL, an
     assert.equal(locks.releaseAll('t1'), 2);
     assert.equal(locks.acquire('t2', ['repo:a']).acquired, true);
 
-    assert.equal(locks.acquire('t3', ['ttl:res'], -10).acquired, true);
+    // An orphan from another process expires. A held local lease remains exclusive until released.
+    assert.equal(store.locks.acquireBatch('t3', ['ttl:res'], -10).acquired, true);
     assert.equal(locks.acquire('t4', ['ttl:res'], 5000).acquired, true);
     store.close();
   });
@@ -291,12 +292,8 @@ test('classifyDangerousPermission auto-approves routine ops and flags dangerous 
   const autoCases = [
     execReq('grep -rn -i "langchain\\|deepseek\\|dsh\\|harness\\|cordis" /home/fdl/kith/docs /home/fdl/kith/src /home/fdl/kith/AGENTS.md /home/fdl/kith/tests /home/fdl/kith/web 2>/dev/null | head -n 100; echo "--- WORKSPACE GREP ---"; grep -rn -i "langchain\\|deepseek\\|dsh\\|harness\\|cordis" /home/fdl/kith/workspace --exclude-dir=auth-profiles --exclude-dir=node_modules --exclude-dir=.git 2>/dev/null | head -n 100'),
     execReq('ls -la && git status -sb && git log --oneline -n 20'),
-    execReq('npm test'),
     execReq('grep -rn "rm -rf\\|git push" src/'),
-    execReq('git commit -m "msg"'),
     execReq('rm temp.log'),
-    execReq('node -e "import fs from \'node:fs\'; console.log(fs.readFileSync(\'src/watchdog/supervisor.ts\', \'utf8\').length)" && for f in AGENTS.md src/watchdog/supervisor.ts; do [ -e "$f" ] || echo "MISSING: $f"; done 2> /dev/null'),
-    execReq('node -e "const xs = [1, 2]; const n = xs.reduce((s, f) => s + (f > 0 ? f : 0), 0); console.log(n);" && for f in AGENTS.md src/watchdog/supervisor.ts; do [ -e "$f" ] || echo "MISSING: $f"; done 2> /dev/null'),
     {
       sessionId: 's',
       toolName: 'edit_file',
@@ -311,6 +308,10 @@ test('classifyDangerousPermission auto-approves routine ops and flags dangerous 
   }
 
   const dangerCases = [
+    execReq('npm test'),
+    execReq('git commit -m "msg"'),
+    execReq('node -e "import fs from \'node:fs\'; console.log(fs.readFileSync(\'src/watchdog/supervisor.ts\', \'utf8\').length)" && for f in AGENTS.md src/watchdog/supervisor.ts; do [ -e "$f" ] || echo "MISSING: $f"; done 2> /dev/null'),
+    execReq('node -e "const xs = [1, 2]; const n = xs.reduce((s, f) => s + (f > 0 ? f : 0), 0); console.log(n);" && for f in AGENTS.md src/watchdog/supervisor.ts; do [ -e "$f" ] || echo "MISSING: $f"; done 2> /dev/null'),
     execReq('rm -rf /etc/foo'),
     execReq('bash -c "rm -rf /etc/foo"'),
     execReq('git -C /home/fdl/kith push origin main'),

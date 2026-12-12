@@ -393,7 +393,7 @@ test('QqBotChannel connects WebSocket gateway, identifies, dispatches C2C, and r
   });
 });
 
-test('QqBotChannel websocket auto-pairs FRIEND_ADD & C2C without arming, falls back from expired msg_id, and supports sendTestNotify', async () => {
+test('QqBotChannel websocket rejects unsolicited pairing and requires the local one-use C2C code', async () => {
   await withTempWs(async (ws) => {
     const mockApi = await startMockQqApiServer();
     const settings = new SettingsStore(ws);
@@ -443,14 +443,25 @@ test('QqBotChannel websocket auto-pairs FRIEND_ADD & C2C without arming, falls b
       assert.equal(unpairedTest.ok, false);
       assert.match(unpairedTest.detail, /尚未配对/);
 
-      // FRIEND_ADD in websocket mode auto-pairs permanently even after restart (no armOwnerAutoPair needed)
+      // Becoming a friend grants no access.
       sockets[0].onmessage?.({
         data: JSON.stringify({ op: 0, s: 2, id: 'ev_fa_1', t: 'FRIEND_ADD', d: { openid: 'OPEN_FRIEND_1' } }),
       });
       await new Promise((r) => setTimeout(r, 40));
+      assert.deepEqual(settings.get().im.qqBot?.allowedOpenIds, []);
+      const code = qq.startPairing().code;
+      const pair = (id, candidate) => sockets[0].onmessage?.({
+        data: JSON.stringify({ op: 0, s: 3, id, t: 'C2C_MESSAGE_CREATE',
+          d: { id, author: { user_openid: 'OPEN_FRIEND_1' }, content: '/pair ' + candidate } }),
+      });
+      pair('bad', 'wrong');
+      await new Promise((r) => setTimeout(r, 40));
+      assert.deepEqual(settings.get().im.qqBot?.allowedOpenIds, []);
+      pair('confirmed', code);
+      await new Promise((r) => setTimeout(r, 50));
       assert.deepEqual(settings.get().im.qqBot?.allowedOpenIds, ['OPEN_FRIEND_1']);
       assert.equal(qq.getStatus().pairedCount, 1);
-      assert.match(mockApi.sentMessages[0].body.content, /配对成功/);
+      assert.match(mockApi.sentMessages[0].body.content, /已配对/);
 
       // Normal proactive notify pushes without active passive target
       await qq.notify('收到 1 封新邮件', '• Invoice', 'normal');

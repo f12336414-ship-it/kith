@@ -45,17 +45,48 @@ export interface SqliteStorageBundle {
   close(): void;
 }
 
-export function createSqliteStorage(dbPath: string, workspaceDir: string): SqliteStorageBundle {
+// SQLite releases this exclusive lock on process exit even after an unclean shutdown.
+export function acquireWorkspaceLease(workspace: string): () => void {
+  fs.mkdirSync(workspace, { recursive: true });
+  const lease = new DatabaseSync(path.join(workspace, 'kith.db.lease'));
+  try {
+    lease.exec('BEGIN EXCLUSIVE');
+    return () => lease.close();
+  } catch {
+    lease.close();
+    throw Object.assign(new Error('Workspace already in use'), { code: 'EBUSY' });
+  }
+}
+
+export function createSqliteStorage(dbPath: string, workspaceDir: string,
+  { sanitize = String, projectSlug = String }: { sanitize?: (text: string) => string; projectSlug?: (name: string) => string } = {}
+): SqliteStorageBundle {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const artifactsDir = path.join(workspaceDir, 'artifacts');
   const artifacts = new SqliteArtifactStore(dbPath, artifactsDir);
 
-  const db = new DatabaseSync(dbPath, { timeout: 5000 });
-  db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
-  db.exec('PRAGMA journal_mode = WAL;');
-  db.exec('PRAGMA foreign_keys = ON;');
-  runSqliteMigrations(db);
-
+  const db = new DatabaseSync(dbPath);
+  let archive: SqliteArchive;
+  try {
+    if (!db.prepare("SELECT 1 FROM pragma_module_list WHERE name = 'fts5'").get()) {
+      throw new Error('SQLite FTS5 is required. Use an official Node.js 22.16+ LTS or Node.js 24+ build.');
+    }
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA foreign_keys = ON;');
+    runSqliteMigrations(db, {
+      projectSlug,
+      readArtifact(rel) {
+        const full = artifacts.readArtifact(rel);
+        return full ? sanitize(full) : null;
+      },
+    });
+    archive = new SqliteArchive(db, workspaceDir, projectSlug);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   const runtimeStore = new SqliteRuntimeStore(db);
   const maintenance: MaintenancePort = {
     runMaintenance() {
@@ -76,7 +107,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string): Sqlit
 
   return {
     messages: new SqliteChatStore(db),
-    tasks: new SqliteTaskStore(db),
+    tasks: new SqliteTaskStore(db, (scope, key) => archive.findCompleted(scope, key)),
     memory: new SqliteMemoryStore(db),
     usage: new SqliteUsageStore(db),
     approvals: runtimeStore,
@@ -85,7 +116,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string): Sqlit
     evolution: new SqliteEvolutionStore(db),
     workstreams: new SqliteWorkstreamStore(db),
     artifacts,
-    archive: new SqliteArchive(db, workspaceDir),
+    archive,
     maintenance,
     getPragma(name: string) {
       if (!/^[a-zA-Z0-9_]+$/.test(name)) throw new Error(`Invalid PRAGMA name: ${name}`);

@@ -50,14 +50,17 @@ export function renderImConnectMarkup(settings, secMap) {
     <fieldset class="group">
       <legend>QQ（扫码直连）</legend>
       <div class="card-head">
-        <span class="field-hint">用手机 QQ 扫一扫绑定官方机器人，绑定后在 QQ 发第一条消息即可自动配对。</span>
+        <span class="field-hint">扫码绑定 QQ 机器人后，使用本页生成的配对码确认接收提醒的私聊账号。</span>
         <span id="qq-status-pill" class="badge-pill">检查中...</span>
       </div>
       <div class="row-actions">
         <button type="button" id="btn-qq-qr" class="btn btn-primary btn-sm">${qqBtnText}</button>
         ${qq.appId || qqSec?.configured ? '<button type="button" id="btn-test-qq-notify" class="btn btn-sm">发送测试通知</button><button type="button" id="btn-qq-disconnect" class="btn btn-sm">断开连接</button>' : ''}
       </div>
-      <div id="qq-pair-hint" class="field-hint hidden" style="margin-top:8px;"></div>
+      <div id="qq-pair-controls" class="hidden" style="margin-top:8px;">
+        <button type="button" id="btn-qq-pair" class="btn btn-sm">生成私聊配对码</button>
+        <p id="qq-pair-hint" class="field-hint" role="status"></p>
+      </div>
       <div id="qq-notify-test-result" style="margin-top:8px;"></div>
       <div id="qq-qr-box" class="hidden" style="margin-top:10px;padding:12px;border:1px solid var(--border);border-radius:8px;">
         <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;">
@@ -100,7 +103,7 @@ export function renderImConnectMarkup(settings, secMap) {
             </div>
             <div class="field">
               <label for="set-qq-allow">OpenID 白名单（逗号分隔）</label>
-              <input id="set-qq-allow" type="text" value="${escapeHtml((qq.allowedOpenIds || []).join(', '))}" placeholder="扫码后首条消息自动填入" autocorrect="off" autocapitalize="none" spellcheck="false" />
+              <input id="set-qq-allow" type="text" value="${escapeHtml((qq.allowedOpenIds || []).join(', '))}" placeholder="生成配对码确认，或手动填写 OpenID" autocorrect="off" autocapitalize="none" spellcheck="false" />
             </div>
           </div>
           <div class="field-row">
@@ -132,20 +135,21 @@ export function readQqBotFormPatch(pane, prevQq) {
     allowGroupAt: false,
     notifyEnabled: true,
   };
-  const allowRaw = pane.querySelector('#set-qq-allow')?.value || '';
+  const read = (id) => pane.querySelector(id);
+  const allowedOpenIds = (read('#set-qq-allow')?.value || '').split(/[\s,，]+/).filter(Boolean);
+  const next = {
+    enabled: Boolean(read('#set-qq-enabled')?.checked),
+    mode: read('#set-qq-mode')?.value === 'webhook' ? 'webhook' : 'websocket',
+    appId: read('#set-qq-appid')?.value.trim() || '',
+    sandbox: Boolean(read('#set-qq-sandbox')?.checked),
+    allowedOpenIds,
+    allowGroupAt: Boolean(read('#set-qq-group')?.checked),
+    notifyEnabled: read('#set-qq-notify')?.checked !== false,
+  };
   return {
-    secretValue: pane.querySelector('#set-qq-secret')?.value.trim() || '',
+    secretValue: read('#set-qq-secret')?.value.trim() || '',
     secretKey: base.appSecretName || 'QQBOT_APP_SECRET',
-    qqBot: {
-      ...base,
-      enabled: Boolean(pane.querySelector('#set-qq-enabled')?.checked),
-      mode: pane.querySelector('#set-qq-mode')?.value === 'webhook' ? 'webhook' : 'websocket',
-      appId: pane.querySelector('#set-qq-appid')?.value.trim() || '',
-      sandbox: Boolean(pane.querySelector('#set-qq-sandbox')?.checked),
-      allowedOpenIds: allowRaw.split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean),
-      allowGroupAt: Boolean(pane.querySelector('#set-qq-group')?.checked),
-      notifyEnabled: pane.querySelector('#set-qq-notify')?.checked !== false,
-    },
+    qqBot: Object.fromEntries(Object.entries(next).filter(([key, value]) => JSON.stringify(base[key]) !== JSON.stringify(value))),
   };
 }
 
@@ -155,6 +159,7 @@ export function wireImConnectControls(pane, opts) {
 
   let wxTimer = null;
   let qqTimer = null;
+  let pairingTimer = null;
   const stopWxTimer = () => { if (wxTimer) { clearInterval(wxTimer); wxTimer = null; } };
   const stopQqTimer = () => { if (qqTimer) { clearInterval(qqTimer); qqTimer = null; } };
 
@@ -171,7 +176,7 @@ export function wireImConnectControls(pane, opts) {
   api('/api/channels/qqbot/status')
     .then((st) => {
       const pill = pane.querySelector('#qq-status-pill');
-      const pairHint = pane.querySelector('#qq-pair-hint');
+      const pairControls = pane.querySelector('#qq-pair-controls');
       if (!pill || !st) return;
       const ok = Boolean(st.enabled && st.configured && (st.mode === 'webhook' || st.connected));
       const unpaired = ok && (st.pairedCount ?? 0) === 0;
@@ -183,14 +188,7 @@ export function wireImConnectControls(pane, opts) {
             ? (st.mode === 'webhook' ? 'Webhook 待命' : '已连接')
             : st.enabled && st.configured ? '连接中...' : '未连接';
       pill.className = `badge-pill ${ok && !unpaired ? 'badge-ok' : ''}`;
-      if (pairHint) {
-        if (unpaired) {
-          pairHint.textContent = '机器人已在线，但尚未绑定你的 QQ OpenID（无法推送）。请用手机 QQ 给机器人发任意一条消息完成自动配对。';
-          pairHint.classList.remove('hidden');
-        } else {
-          pairHint.classList.add('hidden');
-        }
-      }
+      pairControls?.classList.toggle('hidden', !(st.enabled && st.configured && (st.pairedCount ?? 0) === 0));
       if (st.lastBlockedOpenId) {
         const box = pane.querySelector('#qq-probe-result');
         if (box && !box.innerHTML.trim()) {
@@ -315,9 +313,39 @@ export function wireImConnectControls(pane, opts) {
 
   pane.querySelector('#btn-qq-disconnect')?.addEventListener('click', async () => {
     stopQqTimer();
+    clearInterval(pairingTimer);
     await api('/api/channels/qqbot/disconnect', { method: 'POST' });
     showToast('已断开 QQ 机器人绑定');
     onConnected();
+  });
+
+  pane.querySelector('#btn-qq-pair')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    const hint = pane.querySelector('#qq-pair-hint');
+    clearInterval(pairingTimer);
+    btn.disabled = true;
+    try {
+      const { code, expiresAt } = await api('/api/channels/qqbot/pair', { method: 'POST' });
+      hint.textContent = `5 分钟内从自己的手机 QQ 私聊发送 /pair ${code} 给机器人。`;
+      pairingTimer = setInterval(async () => {
+        if (!pane.isConnected || Date.now() >= Date.parse(expiresAt)) {
+          clearInterval(pairingTimer);
+          hint.textContent = '配对码已过期，请重新生成。';
+          return;
+        }
+        try {
+          const status = await api('/api/channels/qqbot/status');
+          if (!status.pairedCount) return;
+          clearInterval(pairingTimer);
+          showToast('QQ 私聊已配对');
+          onConnected();
+        } catch {}
+      }, 1500);
+    } catch (err) {
+      hint.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   pane.querySelector('#btn-test-qq-notify')?.addEventListener('click', async (ev) => {

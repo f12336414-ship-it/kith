@@ -5,6 +5,11 @@ import type { ProactiveStateRecord } from '../../contracts/runtime-types.js';
 export class SqliteProactiveStore implements ProactiveRepo {
   constructor(private readonly db: DatabaseSync) {}
 
+  getSignalCursor(signalKey: string): string | undefined {
+    const value = this.db.prepare('SELECT cursor_value FROM seen_signals WHERE signal_key = ?').get(signalKey)?.cursor_value;
+    return typeof value === 'string' ? value : undefined;
+  }
+
   recordSignalIfNew(signalKey: string, source: string, cursorValue?: string): boolean {
     const now = new Date().toISOString();
     const existing = this.db
@@ -87,7 +92,12 @@ export class SqliteProactiveStore implements ProactiveRepo {
     return due;
   }
 
-  clearWakeWhen(topicKey: string): void {
+  clearWakeWhen(topicKey: string, expectedWakeAt?: string): void {
+    if (expectedWakeAt) {
+      this.db.prepare("UPDATE seen_signals SET wake_when = NULL WHERE signal_key = ? AND json_extract(wake_when,'$.wakeAtIso') = ?")
+        .run('topic:' + topicKey, expectedWakeAt);
+      return;
+    }
     this.db.prepare('UPDATE seen_signals SET wake_when = NULL WHERE signal_key = ?').run(`topic:${topicKey}`);
   }
 

@@ -1,23 +1,24 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { TaskRepo } from '../../contracts/ports.js';
-import type { TaskRecord, TaskStatus } from '../../contracts/types.js';
+import type { TaskRecord, TaskStatus, TaskReceipt } from '../../contracts/types.js';
+import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import { mapTaskRow } from './sqlite-schema.js';
 
+const SELECT_TASKS = `SELECT *, EXISTS (
+  SELECT 1 FROM pending_task_deliveries WHERE task_id = tasks.id
+) AS pending FROM tasks`;
+
 export class SqliteTaskStore implements TaskRepo {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: DatabaseSync, private readonly archived?: (scope: string, key: string) => TaskRecord | null) {}
 
   create(task: TaskRecord): void {
-    this.insertTaskRow(task);
-  }
-
-  createWithWorkstreamLink(task: TaskRecord, workstreamSlug?: string): void {
-    const cleanSlug = workstreamSlug?.trim().toLowerCase();
+    const cleanSlug = parseWorkstreamScopeSlug(task.scopeId);
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       this.insertTaskRow(task);
       if (cleanSlug) {
         this.db
-          .prepare('INSERT OR IGNORE INTO workstream_runs (workstream_slug, task_id, created_at) VALUES (?, ?, ?)')
+          .prepare('INSERT INTO workstream_runs (workstream_slug, task_id, created_at) VALUES (?, ?, ?)')
           .run(cleanSlug, task.id, task.createdAt);
       }
       this.db.exec('COMMIT;');
@@ -30,8 +31,8 @@ export class SqliteTaskStore implements TaskRepo {
   private insertTaskRow(task: TaskRecord): void {
     this.db
       .prepare(
-        `INSERT INTO tasks (id, kind, title, queue_profile, status, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO tasks (id, kind, title, queue_profile, status, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, created_at, updated_at, scope_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         task.id,
@@ -46,12 +47,13 @@ export class SqliteTaskStore implements TaskRepo {
         task.checkpointJson ?? null,
         task.receipt ? JSON.stringify(task.receipt) : null,
         task.createdAt,
-        task.updatedAt
+        task.updatedAt,
+        task.scopeId ?? 'main'
       );
   }
 
   getById(id: string): TaskRecord | null {
-    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    const row = this.db.prepare(SELECT_TASKS + ' WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     return row ? mapTaskRow(row) : null;
   }
 
@@ -59,32 +61,71 @@ export class SqliteTaskStore implements TaskRepo {
     if (ids.length === 0) return [];
     const placeholders = ids.map(() => '?').join(', ');
     const rows = this.db
-      .prepare(`SELECT * FROM tasks WHERE id IN (${placeholders}) ORDER BY updated_at DESC`)
+      .prepare(`${SELECT_TASKS} WHERE id IN (${placeholders}) ORDER BY updated_at DESC`)
       .all(...ids) as Array<Record<string, unknown>>;
     return rows.map(mapTaskRow);
   }
 
-  findByActiveIdempotencyKey(key: string): TaskRecord | null {
+  findByActiveIdempotencyKey(key: string, scopeId = 'main'): TaskRecord | null {
     const row = this.db
       .prepare(
-        `SELECT * FROM tasks
-         WHERE idempotency_key = ?
+        `${SELECT_TASKS}
+         WHERE scope_id = ? AND idempotency_key = ?
            AND status IN ('queued', 'running', 'waiting_approval', 'needs_human_check', 'done')
          LIMIT 1`
       )
-      .get(key) as Record<string, unknown> | undefined;
-    return row ? mapTaskRow(row) : null;
+      .get(scopeId, key) as Record<string, unknown> | undefined;
+    return row ? mapTaskRow(row) : this.archived?.(scopeId, key) ?? null;
+  }
+
+  markSideEffect(id: string): void {
+    this.db.prepare('UPDATE tasks SET side_effect = 1, effect_started = 1 WHERE id = ?').run(id);
+  }
+
+  finish(receipt: TaskReceipt, rawOutput?: string): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const task = this.getById(receipt.taskId);
+      if (!task || task.status === 'cancelled' || task.receipt) throw new Error('Task no longer running');
+      this.updateStatus(task.id, receipt.status, JSON.stringify({ ...receipt, scopeId: task.scopeId }));
+      if (receipt.status === 'done' || receipt.status === 'failed') {
+        this.db.prepare('INSERT INTO pending_task_deliveries (task_id, raw_output) VALUES (?, ?)')
+          .run(task.id, receipt.artifactPath ? null : rawOutput ?? null);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  listPendingDeliveries(): Array<{ receipt: TaskReceipt; rawOutput?: string }> {
+    return this.db.prepare('SELECT receipt_json, raw_output FROM pending_task_deliveries JOIN tasks ON id = task_id ORDER BY updated_at')
+      .all().map((r) => ({
+        receipt: JSON.parse(String(r.receipt_json)) as TaskReceipt,
+        rawOutput: typeof r.raw_output === 'string' ? r.raw_output : undefined,
+      }));
+  }
+
+  ackDelivery(taskId: string): void {
+    this.db.prepare('DELETE FROM pending_task_deliveries WHERE task_id = ?').run(taskId);
   }
 
   list(limit = 50): TaskRecord[] {
-    const rows = this.db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC LIMIT ?').all(limit) as Array<Record<string, unknown>>;
+    const rows = this.db.prepare(SELECT_TASKS + ' ORDER BY updated_at DESC LIMIT ?').all(limit) as Array<Record<string, unknown>>;
     return rows.map(mapTaskRow);
+  }
+
+  listProgressTasks(): TaskRecord[] {
+    return this.db.prepare(`${SELECT_TASKS}
+      WHERE status IN ('queued','running','waiting_approval','needs_human_check') OR pending
+      ORDER BY updated_at DESC`).all().map(mapTaskRow);
   }
 
   listActive(): TaskRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT * FROM tasks
+        `${SELECT_TASKS}
          WHERE status IN ('queued', 'running', 'waiting_approval', 'needs_human_check')
          ORDER BY updated_at DESC`
       )

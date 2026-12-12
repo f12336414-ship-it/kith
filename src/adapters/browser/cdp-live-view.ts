@@ -17,151 +17,161 @@ interface CdpListEntry {
 }
 
 export class CdpLiveView implements BrowserLiveViewPort {
-  private activeTargetId: string | null = null;
-
   constructor(private readonly launcher: BrowserLauncherPort) {}
 
-  async getState(preferredTargetId?: string): Promise<BrowserLiveState> {
-    const targets = await this.fetchTargets();
-    const running = targets.length > 0 || (await this.launcher.isRunning());
-    const preferred = preferredTargetId || this.activeTargetId;
-    const chosen = targets.find((t) => t.id === preferred) ?? targets[0] ?? null;
-    this.activeTargetId = chosen?.id ?? null;
-    const tabs: BrowserTabInfo[] = targets.map((t) => ({
-      id: t.id,
-      title: (t.title || t.url || '新标签页').slice(0, 80),
-      url: t.url || 'about:blank',
-      active: t.id === this.activeTargetId,
-    }));
-    return { running, mode: this.launcher.mode ?? 'headless', tabs, activeTargetId: this.activeTargetId };
+  async getState(targetId?: string): Promise<BrowserLiveState> {
+    return this.describe(await this.fetchTargets(), targetId);
   }
 
   async open(url?: string): Promise<BrowserLiveState> {
-    const safeUrl = url?.trim() ? validateHttpUrl(url) : 'about:blank';
-    if (safeUrl === 'about:blank' && (await this.launcher.isRunning())) return this.getState();
-    await this.launcher.openUrl(safeUrl === 'about:blank' ? 'https://x.com/' : safeUrl);
-    return this.getState();
+    if (!url?.trim() && await this.launcher.isRunning()) return this.getState();
+    const launched = await this.launcher.openUrl(url?.trim() ? validateHttpUrl(url) : 'https://x.com/');
+    if (!launched.launched || !launched.targetId) throw new Error(launched.message);
+    return this.requireTarget(launched.targetId);
   }
 
   async dispatchAction(input: BrowserLiveAction): Promise<BrowserLiveState> {
-    if (input.action === 'switch_tab') {
-      await fetch(`${this.launcher.cdpUrl}/json/activate/${encodeURIComponent(input.targetId)}`, { signal: AbortSignal.timeout(2000) });
-      this.activeTargetId = input.targetId;
-      return this.getState(input.targetId);
-    }
     if (input.action === 'new_tab') {
       const targetUrl = input.url?.trim() ? validateHttpUrl(input.url) : 'about:blank';
-      const putRes = await fetch(`${this.launcher.cdpUrl}/json/new?${encodeURIComponent(targetUrl)}`, { method: 'PUT', signal: AbortSignal.timeout(3000) });
-      const created = putRes.status === 405
-        ? ((await (await fetch(`${this.launcher.cdpUrl}/json/new?${encodeURIComponent(targetUrl)}`, { signal: AbortSignal.timeout(3000) })).json()) as CdpListEntry)
-        : ((await putRes.json()) as CdpListEntry);
-      if (created?.id) this.activeTargetId = created.id;
-      return this.getState(created?.id);
-    }
-    if (input.action === 'close_tab') {
-      await fetch(`${this.launcher.cdpUrl}/json/close/${encodeURIComponent(input.targetId)}`, { signal: AbortSignal.timeout(2000) });
-      if (this.activeTargetId === input.targetId) this.activeTargetId = null;
-      return this.getState();
+      const url = `${this.launcher.cdpUrl}/json/new?${encodeURIComponent(targetUrl)}`;
+      let res = await fetch(url, { method: 'PUT', signal: AbortSignal.timeout(3000) });
+      if (res.status === 405) res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+      if (!res.ok) throw new Error('无法新建内置浏览器标签页');
+      const created = await res.json() as CdpListEntry;
+      if (!created?.id) throw new Error('内置浏览器未返回新标签');
+      return this.requireTarget(created.id);
     }
 
-    const targets = await this.fetchTargets();
-    const target = targets.find((t) => t.id === (input.targetId || this.activeTargetId)) ?? targets[0];
-    if (!target?.webSocketDebuggerUrl) throw new Error('内置浏览器未启动或暂无可用标签页。');
-    this.activeTargetId = target.id;
+    const target = (await this.fetchTargets()).find((t) => t.id === input.targetId);
+    if (!target?.webSocketDebuggerUrl) throw new Error('目标标签页已关闭或不可用，请重新选择。');
+    if (input.action === 'switch_tab' || input.action === 'close_tab') {
+      const command = input.action === 'switch_tab' ? 'activate' : 'close';
+      const res = await fetch(`${this.launcher.cdpUrl}/json/${command}/${encodeURIComponent(target.id)}`, { signal: AbortSignal.timeout(2000) });
+      if (!res.ok) throw new Error('目标标签页操作失败，请重新选择。');
+      return command === 'activate' ? this.requireTarget(target.id) : this.getState();
+    }
+
     const cdp = await CdpSessionClient.connect(target.webSocketDebuggerUrl);
     try {
       await this.runCdpAction(cdp, input);
     } finally {
       cdp.close();
     }
-    return this.getState(target.id);
+    return this.requireTarget(target.id);
   }
 
   subscribe(targetId: string | undefined, onEvent: (ev: BrowserLiveEvent) => void): () => void {
     let closed = false;
+    let updating = false;
     let ws: WebSocket | null = null;
+    let streamTarget = targetId;
     let lastTabsKey = '';
     let nextId = 1;
-    let connectedTargetId = '';
 
-    const emitTabs = async () => {
-      if (closed) return null;
-      const state = await this.getState(targetId || connectedTargetId || undefined);
-      const key = JSON.stringify(state);
-      if (key !== lastTabsKey) {
-        lastTabsKey = key;
-        onEvent({ event: 'tabs', data: state });
+    const closeSocket = () => {
+      const socket = ws;
+      ws = null;
+      if (!socket) return;
+      if (socket.readyState === WebSocket.OPEN) {
+        try { socket.send(JSON.stringify({ id: nextId++, method: 'Page.stopScreencast' })); } catch {}
       }
-      return state;
+      try { socket.close(); } catch {}
     };
 
-    const connectTarget = async () => {
-      if (closed) return;
-      await emitTabs();
-      const targets = await this.fetchTargets();
-      const chosen = targets.find((t) => t.id === (targetId || this.activeTargetId)) ?? targets[0];
-      if (!chosen?.webSocketDebuggerUrl || closed) return;
-      connectedTargetId = chosen.id;
-      const sock = new WebSocket(chosen.webSocketDebuggerUrl);
-      ws = sock;
-      const sendCmd = (method: string, params: Record<string, unknown> = {}) => {
-        if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ id: nextId++, method, params }));
+    const connect = (chosen: CdpListEntry) => {
+      const socket = new WebSocket(chosen.webSocketDebuggerUrl!);
+      ws = socket;
+      const send = (method: string, params: Record<string, unknown> = {}) => {
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id: nextId++, method, params }));
       };
-      sock.addEventListener('open', () => {
-        if (closed) { sock.close(); return; }
-        sendCmd('Page.enable');
-        sendCmd('Page.captureScreenshot', { format: 'jpeg', quality: 80 });
-        sendCmd('Page.startScreencast', { format: 'jpeg', quality: 80, maxWidth: 1180, maxHeight: 820, everyNthFrame: 1 });
+      socket.addEventListener('open', () => {
+        if (closed || socket !== ws) {
+          socket.close();
+          return;
+        }
+        send('Page.enable');
+        send('Page.captureScreenshot', { format: 'jpeg', quality: 80 });
+        send('Page.startScreencast', { format: 'jpeg', quality: 80, maxWidth: 1180, maxHeight: 820, everyNthFrame: 1 });
       });
-      sock.addEventListener('message', (ev) => {
-        if (closed) return;
+      socket.addEventListener('message', (ev) => {
+        if (closed || socket !== ws) return;
         try {
-          const msg = JSON.parse(String(ev.data)) as { method?: string; params?: Record<string, unknown>; result?: Record<string, unknown> };
-          if (msg.method === 'Page.screencastFrame' && msg.params) {
-            sendCmd('Page.screencastFrameAck', { sessionId: msg.params.sessionId });
-            const meta = msg.params.metadata as { deviceWidth?: number; deviceHeight?: number } | undefined;
-            onEvent({
-              event: 'frame',
-              data: {
-                targetId: chosen.id,
-                dataBase64: String(msg.params.data || ''),
-                width: Number(meta?.deviceWidth || 1180),
-                height: Number(meta?.deviceHeight || 820),
-                at: new Date().toISOString(),
-              },
-            });
-          } else if (typeof msg.result?.data === 'string') {
-            onEvent({ event: 'frame', data: { targetId: chosen.id, dataBase64: msg.result.data, width: 1180, height: 820, at: new Date().toISOString() } });
-          }
+          const msg = JSON.parse(String(ev.data)) as {
+            method?: string;
+            params?: { sessionId?: number; data?: string; metadata?: { deviceWidth?: number; deviceHeight?: number } };
+            result?: { data?: string };
+          };
+          const frame = msg.method === 'Page.screencastFrame' ? msg.params : undefined;
+          if (frame) send('Page.screencastFrameAck', { sessionId: frame.sessionId });
+          const dataBase64 = frame?.data ?? msg.result?.data;
+          if (!dataBase64) return;
+          onEvent({
+            event: 'frame',
+            data: {
+              targetId: chosen.id, dataBase64,
+              width: frame?.metadata?.deviceWidth || 1180,
+              height: frame?.metadata?.deviceHeight || 820,
+              at: new Date().toISOString(),
+            },
+          });
         } catch {}
       });
-      sock.addEventListener('error', () => {
-        if (!closed) onEvent({ event: 'error', data: { message: '实时浏览器画面连接中断' } });
+      socket.addEventListener('error', () => {
+        if (!closed && socket === ws) onEvent({ event: 'error', data: { message: '实时浏览器画面连接中断' } });
       });
     };
 
-    void connectTarget().catch((err) => {
-      if (!closed) onEvent({ event: 'error', data: { message: err instanceof Error ? err.message : String(err) } });
-    });
+    const update = async () => {
+      if (closed || updating) return;
+      updating = true;
+      try {
+        const targets = await this.fetchTargets();
+        const state = await this.describe(targets, streamTarget);
+        if (closed) return;
+        const key = JSON.stringify(state);
+        if (key !== lastTabsKey) onEvent({ event: 'tabs', data: state });
+        lastTabsKey = key;
+        const target = targets.find((t) => t.id === state.activeTargetId);
+        if (!target) closeSocket();
+        else if (!ws || ws.readyState === WebSocket.CLOSED) {
+          streamTarget = target.id;
+          connect(target);
+        }
+      } catch (err) {
+        if (!closed) onEvent({ event: 'error', data: { message: err instanceof Error ? err.message : String(err) } });
+      } finally {
+        updating = false;
+      }
+    };
 
-    const timer = setInterval(() => {
-      void emitTabs().then((st) => {
-        if (!closed && st?.running && (!ws || ws.readyState === WebSocket.CLOSED)) void connectTarget();
-      }).catch(() => undefined);
-    }, 2500);
+    void update();
+    const timer = setInterval(() => void update(), 2500);
     timer.unref();
-
     return () => {
       closed = true;
       clearInterval(timer);
-      if (ws) {
-        if (ws.readyState === WebSocket.OPEN) {
-          try { ws.send(JSON.stringify({ id: nextId++, method: 'Page.stopScreencast', params: {} })); } catch {}
-        }
-        try { ws.close(); } catch {}
-        ws = null;
-      }
+      closeSocket();
     };
+  }
+
+  private async describe(targets: CdpListEntry[], preferredTargetId?: string): Promise<BrowserLiveState> {
+    const chosen = preferredTargetId ? targets.find((t) => t.id === preferredTargetId) : targets[0];
+    const activeTargetId = chosen?.id ?? null;
+    return {
+      running: targets.length > 0 || await this.launcher.isRunning(),
+      mode: this.launcher.mode ?? 'headless',
+      tabs: targets.map((t): BrowserTabInfo => ({
+        id: t.id, title: (t.title || t.url || '新标签页').slice(0, 80),
+        url: t.url || 'about:blank', active: t.id === activeTargetId,
+      })),
+      activeTargetId,
+    };
+  }
+
+  private async requireTarget(targetId: string): Promise<BrowserLiveState> {
+    const state = await this.getState(targetId);
+    if (state.activeTargetId !== targetId) throw new Error('目标标签页已关闭或不可用，请重新选择。');
+    return state;
   }
 
   private async runCdpAction(cdp: CdpSessionClient, input: BrowserLiveAction): Promise<void> {

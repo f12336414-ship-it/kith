@@ -118,6 +118,7 @@ export interface EvolutionRunRecord {
   summary: string;
   checksPassed: boolean;
   status: EvolutionStatus;
+  verifiedCommit?: string;
   stableCommit?: string;
   diffSummary?: string;
   createdAt: string;
@@ -138,6 +139,7 @@ export interface UsageGcCandidate {
 }
 
 export interface BrowserLaunchResult {
+  targetId?: string;
   launched: boolean;
   alreadyRunning: boolean;
   cdpUrl: string;
@@ -145,6 +147,7 @@ export interface BrowserLaunchResult {
 }
 
 export interface LoginRequestInput {
+  scopeId?: string;
   site: string;
   url: string;
   reason: string;
@@ -155,6 +158,8 @@ export interface LoginRequestInput {
 }
 
 export interface LoginRequestRecord {
+  scopeId?: string;
+  browserTargetId?: string;
   id: string;
   site: string;
   url: string;

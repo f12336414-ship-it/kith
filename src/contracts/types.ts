@@ -24,6 +24,7 @@ export type TaskStatus =
   | 'cancelled';
 
 export interface TaskReceipt {
+  scopeId?: string;
   taskId: string;
   status: TaskStatus;
   summary: string;
@@ -33,6 +34,7 @@ export interface TaskReceipt {
 }
 
 export interface TaskRecord {
+  scopeId?: string;
   id: string;
   kind: string;
   title: string;
@@ -40,15 +42,18 @@ export interface TaskRecord {
   status: TaskStatus;
   idempotencyKey: string;
   sideEffect: boolean;
+  effectStarted?: boolean;
   payloadJson: string;
   resourceKeys?: string[];
   checkpointJson?: string;
+  deliveryStatus?: 'pending' | 'delivered';
   receipt?: TaskReceipt;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface DispatchTaskInput {
+  scopeId?: string;
   kind: string;
   title: string;
   queueProfile?: TaskQueueProfile;

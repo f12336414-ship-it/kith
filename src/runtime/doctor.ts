@@ -59,7 +59,7 @@ export class DoctorService {
 
     const tmpSbx = fs.mkdtempSync(`${os.tmpdir()}/kith-doc-`);
     try {
-      const sbxRes = await this.sandbox.exec({ workDir: tmpSbx, command: 'echo doctor-ok', timeoutMs: 10_000, allowNetwork: false });
+      const sbxRes = await this.sandbox.exec({ workDir: tmpSbx, workspaceRoot: tmpSbx, command: 'echo doctor-ok', timeoutMs: 10_000, allowNetwork: false });
       checks.push({
         id: 'sandbox',
         label: `Sandbox (${this.sandbox.name})`,

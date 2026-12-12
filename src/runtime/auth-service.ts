@@ -99,10 +99,14 @@ export class AuthService {
     };
   }
 
-  deleteAuthProfile(preset: AcpPreset, profileId: string) {
-    const deleted = this.deps.oauth.deleteProfile(preset, profileId);
+  async deleteAuthProfile(preset: AcpPreset, profileId: string) {
     const cur = this.deps.settings.get();
-    const activeId = cur.acp.preset === preset ? cur.acp.profileId : 'default';
+    const wasActive = cur.acp.preset === preset && cur.acp.profileId === profileId;
+    const deleted = this.deps.oauth.deleteProfile(preset, profileId);
+    if (deleted && wasActive) {
+      await this.deps.onSessionReset('active profile deleted');
+    }
+    const activeId = this.deps.settings.get().acp.preset === preset ? this.deps.settings.get().acp.profileId : 'default';
     return { deleted, profiles: this.deps.oauth.listProfiles(preset, activeId) };
   }
 

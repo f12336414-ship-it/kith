@@ -34,6 +34,7 @@ export interface KithEventMap {
     detail?: string;
   };
   'chat.done': {
+    taskId?: string;
     sessionId: string;
     scopeId?: string;
     messageId: string;
@@ -60,6 +61,7 @@ export interface KithEventMap {
     reason: string;
   };
   'task.created': {
+    scopeId?: string;
     taskId: string;
     kind: string;
     title: string;
@@ -67,6 +69,7 @@ export interface KithEventMap {
     deduplicated: boolean;
   };
   'task.progress': {
+    scopeId?: string;
     taskId: string;
     stage: string;
     detail: string;
@@ -83,6 +86,7 @@ export interface KithEventMap {
     decision: 'approved' | 'denied';
   };
   'task.updated': {
+    scopeId?: string;
     taskId: string;
     status: TaskStatus;
     summary?: string;
@@ -121,6 +125,7 @@ export interface KithEventMap {
   };
   'login.requested': LoginRequestRecord;
   'login.resolved': {
+    scopeId?: string;
     id: string;
     site: string;
     url: string;

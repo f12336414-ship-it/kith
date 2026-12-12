@@ -1,4 +1,6 @@
-import type { ChatScopeSummary, CompactScopeResult, ScopeContextState } from '../../contracts/context-types.js';
+import { z } from 'zod';
+import { DEFAULT_CHAT_SCOPE, normalizeScopeId, type ChatScopeSummary, type CompactScopeResult, type ScopeContextState } from '../../contracts/context-types.js';
+import { CHAT_ATTACHMENT_LIMITS, chatAttachmentByteLength, chatAttachmentMimeType } from '../../contracts/chat-attachment-policy.js';
 import type {
   ApprovalRecord,
   LoginCompleteInput,
@@ -8,15 +10,14 @@ import type {
   TaskTraceView,
 } from '../../contracts/runtime-types.js';
 import type { ChatAttachmentInput, ChatMessage, DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../../contracts/types.js';
-import { decodePathParam, type WebRouteModule } from './web-http.js';
+import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface ChatRouteService {
   getHistory(limit?: number, scopeId?: string): ChatMessage[];
   sendMessage(text: string, options?: { scopeId?: string; attachments?: ChatAttachmentInput[] }): Promise<{ messageId: string; scopeId?: string }>;
-  stopActive(): Promise<{ stopped: boolean }>;
+  stopActive(scopeId?: string): Promise<{ stopped: boolean }>;
   listScopes?(): ChatScopeSummary[];
   getScopeContext?(scopeId?: string): ScopeContextState | null;
-  setActiveScope?(scopeId?: string): string;
   startNewTopic?(scopeId?: string): Promise<{ scopeId: string; windowStartAt: string }>;
   compactScope?(scopeId?: string, forceAllBeforeLast?: boolean): Promise<CompactScopeResult>;
   clearScopeSummary?(scopeId?: string): { scopeId: string; cleared: boolean };
@@ -24,6 +25,7 @@ export interface ChatRouteService {
 
 export interface TaskRouteService {
   listTasks(limit?: number): TaskRecord[];
+  listProgressTasks?: () => TaskRecord[];
   dispatchTask(input: DispatchTaskInput): DispatchTaskResult | Promise<DispatchTaskResult>;
   cancelTask(taskId: string): Promise<{ cancelled: boolean; task: TaskRecord | null }>;
   getTaskTrace?: (taskId: string) => TaskTraceView | null;
@@ -50,20 +52,70 @@ export interface ChatTaskRoutesDeps {
   loginPrompts?: LoginRouteService;
 }
 
+const taskOptions = {
+  project: z.string().trim().min(1).regex(/^[^\\/]+$/).refine((s) => !/^\.md$/i.test(s)).optional(),
+  cwd: z.string().optional(), allowNetwork: z.boolean().optional(),
+  sandboxCommand: z.string().min(1).optional(), skillIds: z.array(z.string()).optional(),
+};
+const taskRequest = z.object({
+  ...taskOptions,
+  kind: z.string().trim().min(1), title: z.string().trim().min(1), scopeId: z.string().optional(),
+  payload: z.looseObject(taskOptions).default({}), queueProfile: z.enum(['fast', 'workspace', 'heavy']).optional(),
+  resourceKeys: z.array(z.string().trim().min(1)).optional(), sideEffect: z.boolean().optional(),
+  idempotencyKey: z.string().trim().min(1).optional(), forceRerun: z.boolean().optional(),
+});
+
+function readScopeId(value: unknown, chat: ChatRouteService): string {
+  if (value === undefined || value === null || value === '') return DEFAULT_CHAT_SCOPE;
+  if (typeof value !== 'string') throw new HttpError(400, '对话范围无效。');
+  const normalized = normalizeScopeId(value);
+  if (normalized === DEFAULT_CHAT_SCOPE && value.trim().toLowerCase() !== DEFAULT_CHAT_SCOPE) throw new HttpError(400, '对话范围无效。');
+  if (normalized !== DEFAULT_CHAT_SCOPE && chat.listScopes && !chat.listScopes().some((s) => s.scopeId === normalized)) {
+    throw new HttpError(404, '找不到指定的工作会话。');
+  }
+  return normalized;
+}
+
+function readAttachments(value: unknown): ChatAttachmentInput[] | undefined {
+  if (value === undefined) return undefined;
+  const { maxCount, maxFileBytes, maxTotalBytes } = CHAT_ATTACHMENT_LIMITS;
+  if (!Array.isArray(value) || value.length > maxCount) throw new HttpError(400, `每条消息最多支持 ${maxCount} 个附件。`);
+  let total = 0;
+  const attachments = value.map((item: unknown) => {
+    if (!item || typeof item !== 'object') throw new HttpError(400, '附件格式无效。');
+    const { name, mimeType: rawMimeType, dataBase64 } = item as Record<string, unknown>;
+    const mimeType = typeof rawMimeType === 'string' ? chatAttachmentMimeType(rawMimeType) : undefined;
+    if (!mimeType || typeof name !== 'string' || !name.trim() || typeof dataBase64 !== 'string') {
+      throw new HttpError(400, '附件类型或格式无效。');
+    }
+    const size = chatAttachmentByteLength(dataBase64);
+    if (!size) throw new HttpError(400, '附件内容为空或格式无效。');
+    if (size > maxFileBytes) throw new HttpError(413, '单个附件不能超过 6 MiB。');
+    total += size;
+    return { name, mimeType, dataBase64 };
+  });
+  if (total > maxTotalBytes) throw new HttpError(413, '附件总大小不能超过 11 MiB。');
+  return attachments;
+}
+
 export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
   return {
     name: 'chat-tasks',
     async handle({ method, url, readJson, sendJson }) {
       const p = url.pathname;
       if (method === 'GET' && p === '/api/chat/history') {
-        const rawScope = url.searchParams.get('scopeId') || undefined;
-        if (rawScope) deps.chat.setActiveScope?.(rawScope);
-        const scopeId = rawScope || 'main';
+        const scopeId = readScopeId(url.searchParams.get('scopeId'), deps.chat);
+        const requestedLimit = parseInt(url.searchParams.get('limit') || '50', 10);
+        const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(200, requestedLimit)) : 50;
         sendJson(200, {
           scopeId,
-          messages: deps.chat.getHistory(Number(url.searchParams.get('limit') || 50), rawScope),
-          context: deps.chat.getScopeContext?.(rawScope) ?? null,
+          messages: deps.chat.getHistory(limit, scopeId),
+          context: deps.chat.getScopeContext?.(scopeId) ?? null,
         });
+        return true;
+      }
+      if (method === 'GET' && p === '/api/chat/attachment-limits') {
+        sendJson(200, CHAT_ATTACHMENT_LIMITS);
         return true;
       }
       if (method === 'GET' && p === '/api/chat/scopes') {
@@ -72,38 +124,38 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
       }
       if (method === 'POST' && p === '/api/chat/new') {
         const body = await readJson();
-        const scopeId = typeof body.scopeId === 'string' ? body.scopeId : 'main';
+        const scopeId = readScopeId(body.scopeId, deps.chat);
         const res = deps.chat.startNewTopic ? await deps.chat.startNewTopic(scopeId) : { scopeId, windowStartAt: new Date().toISOString() };
         sendJson(200, { ok: true, ...res });
         return true;
       }
       if (method === 'POST' && p === '/api/chat/compact') {
         const body = await readJson();
-        const scopeId = typeof body.scopeId === 'string' ? body.scopeId : undefined;
+        const scopeId = readScopeId(body.scopeId, deps.chat);
         const res = deps.chat.compactScope ? await deps.chat.compactScope(scopeId, true) : null;
         sendJson(200, res ?? { ok: false, compactedMessages: 0, keptMessages: 0, summaryText: '' });
         return true;
       }
       if (method === 'POST' && p === '/api/chat/summary/clear') {
         const body = await readJson();
-        const scopeId = typeof body.scopeId === 'string' ? body.scopeId : undefined;
-        const res = deps.chat.clearScopeSummary ? deps.chat.clearScopeSummary(scopeId) : { scopeId: scopeId || 'main', cleared: false };
+        const scopeId = readScopeId(body.scopeId, deps.chat);
+        const res = deps.chat.clearScopeSummary ? deps.chat.clearScopeSummary(scopeId) : { scopeId, cleared: false };
         sendJson(200, res);
         return true;
       }
       if (method === 'POST' && p === '/api/chat/send') {
-        const body = await readJson(16 * 1024 * 1024);
-        const scopeId = typeof body.scopeId === 'string' ? body.scopeId : undefined;
-        const attachments = Array.isArray(body.attachments) ? (body.attachments as ChatAttachmentInput[]) : undefined;
-        const res = await deps.chat.sendMessage(
-          String(body.text ?? ''),
-          scopeId || attachments ? { ...(scopeId ? { scopeId } : {}), ...(attachments ? { attachments } : {}) } : undefined
-        );
-        sendJson(200, { messageId: res.messageId, scopeId: res.scopeId ?? scopeId ?? 'main' });
+        const body = await readJson(CHAT_ATTACHMENT_LIMITS.maxBodyBytes);
+        const scopeId = readScopeId(body.scopeId, deps.chat);
+        const text = typeof body.text === 'string' ? body.text : '';
+        const attachments = readAttachments(body.attachments);
+        if (!text.trim() && !attachments?.length) throw new HttpError(400, '请输入消息或添加附件。');
+        const res = await deps.chat.sendMessage(text, { scopeId, attachments });
+        sendJson(200, { messageId: res.messageId, scopeId: res.scopeId ?? scopeId });
         return true;
       }
       if (method === 'POST' && p === '/api/chat/stop') {
-        sendJson(200, await deps.chat.stopActive());
+        const body = await readJson();
+        sendJson(200, await deps.chat.stopActive(readScopeId(body.scopeId, deps.chat)));
         return true;
       }
       if (method === 'POST' && p === '/api/emergency-stop') {
@@ -111,12 +163,31 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         return true;
       }
       if (method === 'GET' && p === '/api/tasks') {
-        sendJson(200, { tasks: deps.tasks.listTasks(50) });
+        const progress = url.searchParams.get('progress') === '1';
+        const tasks = progress && deps.tasks.listProgressTasks ? deps.tasks.listProgressTasks() : deps.tasks.listTasks(50);
+        sendJson(200, { tasks });
         return true;
       }
       if (method === 'POST' && p === '/api/tasks') {
-        const body = await readJson();
-        sendJson(200, await deps.tasks.dispatchTask(body as unknown as DispatchTaskInput));
+        const parsed = taskRequest.safeParse(await readJson());
+        if (!parsed.success) throw new HttpError(400, '任务参数无效，请核对类型、标题、队列和执行参数。');
+        const { data } = parsed;
+        if (['workstream-step', 'system-sandbox'].includes(data.kind) || Object.hasOwn(data.payload, 'autonomy')) {
+          throw new HttpError(403, '工作自动化须通过工位调度器运行。');
+        }
+        if (data.project && data.payload.project && data.project !== data.payload.project) throw new HttpError(409, '任务指定了不同的工作。');
+        const project = data.project ?? data.payload.project;
+        if (data.scopeId || !project) data.scopeId = readScopeId(data.scopeId, deps.chat);
+        if (data.kind === 'sandbox') data.sideEffect = true;
+        try {
+          sendJson(200, await deps.tasks.dispatchTask(data));
+        } catch (error) {
+          if (error instanceof Error && 'code' in error) {
+            if (error.code === 'TASK_CONFLICT') throw new HttpError(409, error.message);
+            if (error.code === 'HOURLY_TASK_QUOTA') throw new HttpError(429, error.message);
+          }
+          throw error;
+        }
         return true;
       }
       if (method === 'POST' && /^\/api\/tasks\/[^/]+\/cancel$/.test(p)) {
@@ -157,6 +228,7 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
             url: String(body.url ?? ''),
             reason: String(body.reason ?? '请完成网站登录'),
             secretPrefix: typeof body.secretPrefix === 'string' ? body.secretPrefix : undefined,
+            scopeId: readScopeId(body.scopeId, deps.chat),
             waitForCompletion: false,
             autoLaunch: typeof body.autoLaunch === 'boolean' ? body.autoLaunch : true,
           });

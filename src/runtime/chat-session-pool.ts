@@ -27,6 +27,7 @@ export function resolveMaxWarmSessions(override?: number): number {
 export class ChatSessionPool {
   private readonly entries = new Map<string, WarmSessionEntry>();
   private readonly inflight = new Map<string, Promise<WarmSessionEntry>>();
+  private disposed = false;
   private readonly maxWarmSessions: number;
   private readonly idleTtlMs: number;
   private readonly sweepTimer: ReturnType<typeof setInterval>;
@@ -62,6 +63,7 @@ export class ChatSessionPool {
   }
 
   async acquire(scopeId: string): Promise<{ entry: WarmSessionEntry; warmReused: boolean }> {
+    if (this.disposed) throw new Error('Chat pool closed');
     const existing = this.entries.get(scopeId);
     if (existing) {
       this.entries.delete(scopeId);
@@ -76,8 +78,9 @@ export class ChatSessionPool {
       return { entry, warmReused: false };
     }
 
-    const job = this.createAndInsert(scopeId).finally(() => {
-      this.inflight.delete(scopeId);
+    const current = (): boolean => this.inflight.get(scopeId) === job;
+    const job: Promise<WarmSessionEntry> = this.createAndInsert(scopeId, current).finally(() => {
+      if (current()) this.inflight.delete(scopeId);
     });
     this.inflight.set(scopeId, job);
     const entry = await job;
@@ -85,6 +88,7 @@ export class ChatSessionPool {
   }
 
   async resetScope(scopeId: string, reason = 'reset', emitEvicted = true): Promise<string | undefined> {
+    this.inflight.delete(scopeId);
     const existing = this.entries.get(scopeId);
     if (!existing) return undefined;
     this.entries.delete(scopeId);
@@ -101,6 +105,7 @@ export class ChatSessionPool {
 
   async resetAll(reason = 'settings updated'): Promise<void> {
     const list = [...this.entries.values()];
+    this.inflight.clear();
     this.entries.clear();
     await Promise.all(
       list.map(async (entry) => {
@@ -111,20 +116,22 @@ export class ChatSessionPool {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
     clearInterval(this.sweepTimer);
     await this.resetAll('disposed');
   }
 
-  private async createAndInsert(scopeId: string): Promise<WarmSessionEntry> {
-    while (this.entries.size >= this.maxWarmSessions) {
+  private async createAndInsert(scopeId: string, current: () => boolean): Promise<WarmSessionEntry> {
+    const handle = await this.opts.createHandle(scopeId);
+    while (current() && this.entries.size >= this.maxWarmSessions) {
       const victim = this.findEvictCandidate(scopeId);
       if (!victim) break;
-      this.entries.delete(victim.scopeId);
-      await victim.handle.close().catch(() => undefined);
-      this.opts.onEvicted?.(victim, 'LRU pool eviction');
+      await this.resetScope(victim.scopeId, 'LRU pool eviction');
     }
-
-    const handle = await this.opts.createHandle(scopeId);
+    if (!current() || this.entries.size >= this.maxWarmSessions) {
+      await handle.close().catch(() => undefined);
+      throw new Error('Chat session superseded or all sessions busy');
+    }
     const entry: WarmSessionEntry = {
       scopeId,
       handle,

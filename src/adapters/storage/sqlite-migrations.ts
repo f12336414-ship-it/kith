@@ -1,10 +1,15 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { SCHEMA_SQL } from './sqlite-schema.js';
+import { SCHEMA_SQL, storedTaskScope } from './sqlite-schema.js';
+
+interface MigrationContext {
+  projectSlug: (name: string) => string;
+  readArtifact?: (path: string) => string | null;
+}
 
 interface SqliteMigration {
   version: number;
   name: string;
-  apply: (db: DatabaseSync) => void;
+  apply: (db: DatabaseSync, context: MigrationContext) => void;
 }
 
 const MIGRATIONS: SqliteMigration[] = [
@@ -47,6 +52,53 @@ const MIGRATIONS: SqliteMigration[] = [
       `);
     },
   },
+  {
+    version: 3,
+    name: 'scoped_tasks_delivery_and_verified_commit',
+    apply: (db, { projectSlug, readArtifact }) => {
+      db.exec(SCHEMA_SQL);
+      db.exec(`
+        ALTER TABLE tasks ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'main';
+        ALTER TABLE tasks ADD COLUMN effect_started INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE evolution_runs ADD COLUMN verified_commit TEXT;
+        DROP INDEX IF EXISTS idx_tasks_active_idem;
+        CREATE UNIQUE INDEX idx_tasks_active_idem ON tasks(scope_id, idempotency_key)
+          WHERE status IN ('queued', 'running', 'waiting_approval', 'needs_human_check', 'done');
+        CREATE TABLE pending_task_deliveries (
+          task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, raw_output TEXT
+        );
+        CREATE TABLE archived_task_keys (
+          scope_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, month TEXT NOT NULL, task_id TEXT NOT NULL,
+          PRIMARY KEY(scope_id, idempotency_key)
+        );
+        CREATE TABLE indexed_archives (month TEXT PRIMARY KEY);
+        DELETE FROM messages_fts;
+        INSERT INTO messages_fts(rowid, message_id, scope_id, content) SELECT rowid,id,scope_id,content FROM messages;
+      `);
+      if (readArtifact) {
+        const update = db.prepare('UPDATE messages_fts SET content = ? WHERE rowid = ?');
+        for (const row of db.prepare('SELECT rowid,artifact_path FROM messages WHERE artifact_path IS NOT NULL').iterate()) {
+          const full = readArtifact(String(row.artifact_path));
+          if (full) update.run(full, row.rowid);
+        }
+      }
+      const setScope = db.prepare('UPDATE tasks SET scope_id = ? WHERE id = ?');
+      const link = db.prepare('INSERT OR IGNORE INTO workstream_runs VALUES (?, ?, ?)');
+      const clear = db.prepare('DELETE FROM workstream_runs WHERE task_id = ?');
+      const rows = db.prepare(`SELECT id, created_at, CASE WHEN json_valid(payload_json)
+        THEN json_extract(payload_json,'$.project') END AS project,
+        (SELECT workstream_slug FROM workstream_runs WHERE task_id = tasks.id ORDER BY created_at, rowid LIMIT 1) AS slug FROM tasks`);
+      for (const row of rows.all()) {
+        const scope = storedTaskScope(projectSlug, row.project, row.slug);
+        if (scope === 'main') continue;
+        setScope.run(scope, row.id);
+        clear.run(row.id);
+        link.run(scope.slice(3), row.id, row.created_at);
+      }
+      db.exec(`DELETE FROM workstream_runs WHERE rowid NOT IN (SELECT MIN(rowid) FROM workstream_runs GROUP BY task_id);
+        CREATE UNIQUE INDEX idx_single_workstream ON workstream_runs(task_id);`);
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
@@ -56,13 +108,14 @@ export function getSchemaVersion(db: DatabaseSync): number {
   return row ? Number(Object.values(row)[0] ?? 0) : 0;
 }
 
-export function runSqliteMigrations(db: DatabaseSync): number {
+export function runSqliteMigrations(db: DatabaseSync, context: MigrationContext = { projectSlug: String }): number {
   let current = getSchemaVersion(db);
+  if (current > LATEST_SCHEMA_VERSION) throw new Error(`Unsupported SQLite schema version ${current}`);
   for (const m of MIGRATIONS) {
     if (m.version <= current) continue;
     db.exec('BEGIN IMMEDIATE;');
     try {
-      m.apply(db);
+      m.apply(db, context);
       db.exec(`PRAGMA user_version = ${m.version};`);
       db.exec('COMMIT;');
       current = m.version;

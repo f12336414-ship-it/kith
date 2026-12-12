@@ -7,11 +7,15 @@ const PASSTHROUGH_KEYS = new Set([
 
 const MODE_LABEL = { xvfb: 'Xvfb 后台渲染', headless: '无头后台引擎', desktop: '桌面渲染窗口' };
 
-export function mountBrowserViewport(container, { api, initialUrl = '', showToast, autoStart = true }) {
+export function mountBrowserViewport(container, { api, initialUrl = '', initialTargetId, showToast, autoStart = true }) {
   let destroyed = false;
   let es = null;
   let currentTargetId = null;
+  let frameTargetId = null;
+  let selectionVersion = 0;
+  let selecting = false;
   let lastDragPos = null;
+  let dragTargetId = null;
   let dragging = false;
   let moved = false;
   let lastMoveSentAt = 0;
@@ -59,7 +63,8 @@ export function mountBrowserViewport(container, { api, initialUrl = '', showToas
   const maskBtn = container.querySelector('.bv-mask-btn');
 
   function drawFrame(frame) {
-    if (destroyed || !frame?.dataBase64) return;
+    if (destroyed || selecting || !frame?.dataBase64 || frame.targetId !== currentTargetId) return;
+    const version = selectionVersion;
     if (imgBusy) {
       pendingFrame = frame;
       return;
@@ -67,12 +72,13 @@ export function mountBrowserViewport(container, { api, initialUrl = '', showToas
     imgBusy = true;
     img.onload = () => {
       imgBusy = false;
-      if (!destroyed && ctx) {
+      if (!destroyed && ctx && version === selectionVersion && frame.targetId === currentTargetId) {
         if (img.naturalWidth > 0 && (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight)) {
           canvas.width = img.naturalWidth;
           canvas.height = img.naturalHeight;
         }
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        frameTargetId = frame.targetId;
         overlayEl.classList.add('hidden');
       }
       if (pendingFrame) {
@@ -93,7 +99,7 @@ export function mountBrowserViewport(container, { api, initialUrl = '', showToas
       overlayEl.textContent = '内置浏览器未启动，点击「启动/重连」开启';
       overlayEl.classList.remove('hidden');
     }
-    if (state.activeTargetId) currentTargetId = state.activeTargetId;
+    currentTargetId = state.activeTargetId || null;
     const activeTab = (state.tabs || []).find((t) => t.active) || state.tabs?.[0];
     if (activeTab && document.activeElement !== urlInput) urlInput.value = activeTab.url || '';
 
@@ -115,72 +121,114 @@ export function mountBrowserViewport(container, { api, initialUrl = '', showToas
     }));
   }
 
+  function clearFrame(message) {
+    frameTargetId = null;
+    pendingFrame = null;
+    ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    overlayEl.textContent = message;
+    overlayEl.classList.remove('hidden');
+  }
+
+  function closeStream() {
+    es?.close();
+    es = null;
+  }
+
   function connectStream(targetId) {
     if (destroyed) return;
-    if (es) { es.close(); es = null; }
-    const qs = targetId ? `?targetId=${encodeURIComponent(targetId)}` : '';
-    es = new EventSource(`/api/browser/stream${qs}`, { withCredentials: true });
-    es.addEventListener('tabs', (e) => {
-      try { renderState(JSON.parse(e.data)); } catch {}
+    closeStream();
+    if (!targetId) {
+      clearFrame('没有可操作的目标标签，请启动浏览器或重新选择');
+      return;
+    }
+    const stream = new EventSource(`/api/browser/stream?targetId=${encodeURIComponent(targetId)}`, { withCredentials: true });
+    es = stream;
+    stream.addEventListener('tabs', (e) => {
+      if (es !== stream) return;
+      try {
+        const state = JSON.parse(e.data);
+        if (state.activeTargetId !== targetId) clearFrame('目标标签已关闭，请重新选择');
+        renderState(state);
+      } catch {}
     });
-    es.addEventListener('frame', (e) => {
+    stream.addEventListener('frame', (e) => {
+      if (es !== stream) return;
       try { drawFrame(JSON.parse(e.data)); } catch {}
     });
-    es.addEventListener('error', (e) => {
+    stream.addEventListener('error', (e) => {
+      if (es !== stream) return;
+      let text = '实时画面已断开，正在重连';
       if (e.data) {
-        try {
-          const msg = JSON.parse(e.data).message;
-          if (msg) overlayEl.textContent = msg;
-        } catch {}
+        try { text = JSON.parse(e.data).message || text; } catch {}
       }
+      clearFrame(text);
     });
   }
 
-  async function switchTarget(tid) {
-    currentTargetId = tid;
-    await sendAction({ action: 'switch_tab', targetId: tid }, true);
-    connectStream(tid);
+  function beginSelection(message) {
+    selecting = true;
+    closeStream();
+    clearFrame(message);
+    return ++selectionVersion;
+  }
+
+  function finishSelection(version, state) {
+    if (destroyed || version !== selectionVersion) return;
+    selecting = false;
+    if (state?.activeTargetId !== currentTargetId) textInput.value = '';
+    renderState(state);
+    connectStream(state?.activeTargetId);
+  }
+
+  async function switchTarget(targetId) {
+    await sendAction({ action: 'switch_tab', targetId }, true);
   }
 
   async function sendAction(payload, refreshStream = false) {
-    if (destroyed) return null;
+    if (destroyed || selecting) return null;
+    const current = currentTargetId;
+    const tabAction = ['new_tab', 'switch_tab', 'close_tab'].includes(payload.action);
+    if (!tabAction && (!current || frameTargetId !== current)) return null;
+    const version = refreshStream ? beginSelection('正在连接目标标签...') : selectionVersion;
+    const body = payload.targetId || payload.action === 'new_tab' ? payload : { ...payload, targetId: current };
     try {
-      const body = currentTargetId && !payload.targetId ? { targetId: currentTargetId, ...payload } : payload;
-      const res = await api('/api/browser/action', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (res.state) {
-        const prev = currentTargetId;
-        renderState(res.state);
-        if (refreshStream && res.state.activeTargetId && res.state.activeTargetId !== prev) {
-          connectStream(res.state.activeTargetId);
-        }
+      const res = await api('/api/browser/action', { method: 'POST', body: JSON.stringify(body) });
+      if (destroyed || version !== selectionVersion) return null;
+      const state = res.state;
+      if (payload.action === 'close_tab' && payload.targetId !== current && state?.tabs?.some((tab) => tab.id === current)) {
+        state.activeTargetId = current;
+        state.tabs.forEach((tab) => { tab.active = tab.id === current; });
       }
-      return res.state || null;
+      if (refreshStream) finishSelection(version, state);
+      else renderState(state);
+      return state || null;
     } catch (err) {
-      showToast?.(`操作失败：${err.message}`);
+      if (version === selectionVersion && !destroyed) {
+        if (refreshStream) {
+          selecting = false;
+          currentTargetId = null;
+        }
+        clearFrame(`操作失败：${err.message}`);
+        showToast?.(`操作失败：${err.message}`);
+      }
       return null;
     }
   }
 
-  async function launchOrReconnect() {
-    overlayEl.textContent = '正在启动 Kith 内置浏览器...';
-    overlayEl.classList.remove('hidden');
+  async function launchOrReconnect(targetId) {
+    if (destroyed) return;
+    const version = beginSelection('正在启动或连接 Kith 内置浏览器...');
     try {
-      const targetUrl = urlInput.value.trim() || initialUrl || '';
-      const res = await api('/api/browser/open', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(targetUrl ? { url: targetUrl } : {}),
-      });
-      if (res.state) {
-        renderState(res.state);
-        connectStream(res.state.activeTargetId);
-      }
+      const url = initialUrl || urlInput.value.trim();
+      const { state } = targetId
+        ? await api(`/api/browser/state?targetId=${encodeURIComponent(targetId)}`)
+        : await api('/api/browser/open', { method: 'POST', body: JSON.stringify(url ? { url } : {}) });
+      finishSelection(version, state);
     } catch (err) {
-      overlayEl.textContent = `启动失败：${err.message}`;
+      if (destroyed || version !== selectionVersion) return;
+      selecting = false;
+      currentTargetId = null;
+      clearFrame(`启动失败：${err.message}`);
       showToast?.(`启动浏览器失败：${err.message}`);
     }
   }
@@ -197,7 +245,9 @@ export function mountBrowserViewport(container, { api, initialUrl = '', showToas
 
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.addEventListener('mousedown', (e) => {
+    if (!frameTargetId) return;
     canvas.focus();
+    dragTargetId = frameTargetId;
     dragging = true;
     moved = false;
     lastDragPos = toCanvasCoords(e);
@@ -206,7 +256,7 @@ export function mountBrowserViewport(container, { api, initialUrl = '', showToas
   window.addEventListener('mouseup', onWindowUp);
 
   function onWindowMove(e) {
-    if (!dragging || !lastDragPos || destroyed) return;
+    if (!dragging || !lastDragPos || destroyed || frameTargetId !== dragTargetId) return;
     const pos = toCanvasCoords(e);
     if (!moved && Math.hypot(pos.x - lastDragPos.x, pos.y - lastDragPos.y) <= 4) return;
     if (!moved) {
@@ -222,6 +272,7 @@ export function mountBrowserViewport(container, { api, initialUrl = '', showToas
   function onWindowUp(e) {
     if (!dragging || destroyed) return;
     dragging = false;
+    if (!dragTargetId || frameTargetId !== dragTargetId) return;
     const pos = toCanvasCoords(e);
     const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
     if (moved) void sendAction({ action: 'mouse_up', x: pos.x, y: pos.y, button: button === 'right' ? 'right' : 'left' });
@@ -246,24 +297,24 @@ export function mountBrowserViewport(container, { api, initialUrl = '', showToas
     }
   });
 
-  container.querySelector('.bv-back').addEventListener('click', () => void sendAction({ action: 'back' }));
-  container.querySelector('.bv-fwd').addEventListener('click', () => void sendAction({ action: 'forward' }));
-  container.querySelector('.bv-reload').addEventListener('click', () => void sendAction({ action: 'reload' }));
+  container.querySelector('.bv-back').addEventListener('click', () => void sendAction({ action: 'back' }, true));
+  container.querySelector('.bv-fwd').addEventListener('click', () => void sendAction({ action: 'forward' }, true));
+  container.querySelector('.bv-reload').addEventListener('click', () => void sendAction({ action: 'reload' }, true));
   container.querySelector('.bv-launch').addEventListener('click', () => void launchOrReconnect());
   container.querySelector('.bv-new-tab').addEventListener('click', () => void sendAction({ action: 'new_tab', url: 'https://www.baidu.com/' }, true));
 
   const submitUrl = () => {
     const u = urlInput.value.trim();
-    if (u) void sendAction({ action: 'navigate', url: /^https?:\/\//i.test(u) ? u : `https://${u}` });
+    if (u) void sendAction({ action: 'navigate', url: /^https?:\/\//i.test(u) ? u : `https://${u}` }, true);
   };
   container.querySelector('.bv-go').addEventListener('click', submitUrl);
   urlInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitUrl(); } });
 
-  const submitText = () => {
+  const submitText = async () => {
     const val = textInput.value;
     if (!val) return;
-    textInput.value = '';
-    void sendAction({ action: 'text', text: val });
+    const sent = await sendAction({ action: 'text', text: val });
+    if (sent && textInput.value === val) textInput.value = '';
   };
   container.querySelector('.bv-send-text').addEventListener('click', submitText);
   container.querySelector('.bv-send-enter').addEventListener('click', () => void sendAction({ action: 'key', key: 'Enter' }));
@@ -277,7 +328,7 @@ export function mountBrowserViewport(container, { api, initialUrl = '', showToas
     maskBtn.textContent = passMasked ? '显示明文' : '隐藏明文';
   });
 
-  if (autoStart) void launchOrReconnect();
+  if (autoStart) void launchOrReconnect(initialTargetId);
   else void api('/api/browser/state').then((r) => { renderState(r.state); connectStream(r.state?.activeTargetId); }).catch(() => undefined);
 
   return {
@@ -286,7 +337,7 @@ export function mountBrowserViewport(container, { api, initialUrl = '', showToas
       destroyed = true;
       window.removeEventListener('mousemove', onWindowMove);
       window.removeEventListener('mouseup', onWindowUp);
-      if (es) { es.close(); es = null; }
+      closeStream();
     },
   };
 }

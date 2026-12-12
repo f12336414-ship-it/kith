@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { LocalToolsPort, SkillLoaderPort } from '../../contracts/ports.js';
 import type { InstalledCliToolInfo, InstalledToolsSnapshot } from '../../contracts/settings-types.js';
 
@@ -30,14 +31,17 @@ const KNOWN_CLI_META: Record<string, KnownCliMeta> = {
 const KNOWN_CLI_NAMES = Object.keys(KNOWN_CLI_META);
 const SKIP_USER_BIN_RE = /\.(?:old|bak|tmp|log)$|^python3(?:\.\d+)?$|^wsl_proxy_bridge\.py$/i;
 
-function runProbe(binPath: string, args: string[], timeoutMs = 1500): string {
+const execFileAsync = promisify(execFile);
+const PROBE_BUDGET_MS = 1500;
+
+async function runProbe(binPath: string, args: string[], deadline: number): Promise<string> {
+  const timeout = deadline - Date.now();
+  if (timeout <= 0) return '';
   try {
-    return execFileSync(binPath, args, {
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    }).trim();
+    const { stdout } = await execFileAsync(binPath, args, {
+      encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 32 * 1024, windowsHide: true,
+    });
+    return stdout.trim();
   } catch {
     return '';
   }
@@ -46,19 +50,38 @@ function runProbe(binPath: string, args: string[], timeoutMs = 1500): string {
 function firstLine(text: string, maxLen = 48): string | undefined {
   const line = text.split(/\r?\n/)[0]?.trim();
   if (!line) return undefined;
-  return line.length > maxLen ? `${line.slice(0, maxLen - 1)}…` : line;
+  return line.length > maxLen ? line.slice(0, maxLen - 1) + '…' : line;
+}
+
+function inside(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
 }
 
 function resolveOnPath(cmd: string): string | null {
-  const locator = process.platform === 'win32' ? 'where' : 'which';
-  const out = runProbe(locator, [cmd]);
-  return out.split(/\r?\n/)[0]?.trim() || null;
+  const suffixes = process.platform === 'win32'
+    ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';')
+    : [''];
+  for (const rawDir of (process.env.PATH || '').split(path.delimiter)) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, '$1');
+    if (!path.isAbsolute(dir)) continue;
+    for (const suffix of suffixes) {
+      const file = path.join(dir, cmd + suffix);
+      try {
+        if (!fs.statSync(file).isFile()) continue;
+        fs.accessSync(file, fs.constants.X_OK);
+        return file;
+      } catch {}
+    }
+  }
+  return null;
 }
 
 export class LocalToolsInspector implements LocalToolsPort {
   private readonly homeDir: string;
   private readonly cacheTtlMs: number;
   private cached?: { expiresAt: number; snapshot: InstalledToolsSnapshot };
+  private pending?: Promise<InstalledToolsSnapshot>;
 
   constructor(
     private readonly workspaceDir: string,
@@ -71,20 +94,35 @@ export class LocalToolsInspector implements LocalToolsPort {
 
   invalidate(): void {
     this.cached = undefined;
+    this.pending = undefined;
   }
 
-  inspect(forceRefresh = false): InstalledToolsSnapshot {
-    const now = Date.now();
-    if (!forceRefresh && this.cached && this.cached.expiresAt > now) {
-      return this.cached.snapshot;
-    }
-    const snapshot = this.scan();
-    this.cached = { expiresAt: now + this.cacheTtlMs, snapshot };
-    return snapshot;
+  async inspect(forceRefresh = false): Promise<InstalledToolsSnapshot> {
+    if (this.pending) return this.pending;
+    if (!forceRefresh && this.cached && this.cached.expiresAt > Date.now()) return this.cached.snapshot;
+
+    return this.refresh(this.scan());
+  }
+
+  private refresh(snapshot: InstalledToolsSnapshot): Promise<InstalledToolsSnapshot> {
+    const deadline = Date.now() + PROBE_BUDGET_MS;
+    const job = Promise.all(snapshot.cliTools.map((tool) => this.probe(tool, deadline))).then((cliTools) => {
+      const completed = { ...snapshot, cliTools };
+      if (this.pending === job) this.cached = { expiresAt: Date.now() + this.cacheTtlMs, snapshot: completed };
+      return completed;
+    }).finally(() => {
+      if (this.pending === job) this.pending = undefined;
+    });
+    this.pending = job;
+    return job;
   }
 
   formatSummary(): string {
-    const snap = this.inspect();
+    const cached = this.cached;
+    const snap = cached?.snapshot ?? this.scan();
+    if (!this.pending && (!cached || cached.expiresAt <= Date.now())) {
+      void this.refresh(cached ? this.scan() : snap).catch(() => undefined);
+    }
     if (!snap.cliTools.length) return 'none';
     const parts: string[] = [];
     let len = 0;
@@ -107,7 +145,7 @@ export class LocalToolsInspector implements LocalToolsPort {
       if (byName.has(name)) continue;
       const resolved = resolveOnPath(name);
       if (!resolved) continue;
-      byName.set(name, this.inspectCli(name, resolved, resolved.startsWith(userBinDir) ? 'user-bin' : 'system'));
+      byName.set(name, this.describeCli(name, resolved, inside(userBinDir, resolved) ? 'user-bin' : 'system'));
     }
     const cliTools = [...byName.values()].sort((a, b) => {
       if (a.source !== b.source) return a.source === 'user-bin' ? -1 : 1;
@@ -139,33 +177,43 @@ export class LocalToolsInspector implements LocalToolsPort {
           continue;
         }
         const key = process.platform === 'win32' ? ent.name.replace(/\.(?:exe|cmd|bat)$/i, '') : ent.name;
-        if (!byName.has(key)) byName.set(key, this.inspectCli(key, fullPath, 'user-bin'));
+        if (!byName.has(key)) byName.set(key, this.describeCli(key, fullPath, 'user-bin'));
       }
     } catch {
       // Ignore missing ~/.local/bin directory.
     }
   }
 
-  private inspectCli(name: string, binPath: string, source: 'user-bin' | 'system'): InstalledCliToolInfo {
+  private describeCli(name: string, binPath: string, source: 'user-bin' | 'system'): InstalledCliToolInfo {
     const meta = KNOWN_CLI_META[name];
-    const shouldProbeVersion = Boolean(meta || source === 'user-bin');
-    const verArgs = meta?.versionArgs ?? ['--version'];
-    const version = shouldProbeVersion ? firstLine(runProbe(binPath, verArgs)) : undefined;
-    let detail: string | undefined;
-    if (name === 'rclone') {
-      const remotes = runProbe(binPath, ['listremotes']).split(/\r?\n/).map((r) => r.replace(/:$/, '').trim()).filter(Boolean);
-      detail = remotes.length ? `已配置远端: ${remotes.join(', ')}` : '已安装 · 暂未配置远端';
-    } else if (name === 'gh') {
-      detail = fs.existsSync(path.join(this.homeDir, '.config', 'gh', 'hosts.yml')) ? '已登录 GitHub' : '未登录';
-    }
     return {
       name,
       path: binPath,
       source,
-      version,
-      detail,
       category: meta?.category ?? (source === 'user-bin' ? '用户安装工具' : '系统工具'),
+      ...(name === 'gh' && {
+        detail: fs.existsSync(path.join(this.homeDir, '.config', 'gh', 'hosts.yml')) ? '已登录 GitHub' : '未登录',
+      }),
     };
+  }
+
+  private async probe(tool: InstalledCliToolInfo, deadline: number): Promise<InstalledCliToolInfo> {
+    const meta = KNOWN_CLI_META[tool.name];
+    if (!meta || tool.source === 'user-bin') return tool;
+    let executable: string;
+    try {
+      executable = fs.realpathSync(tool.path);
+    } catch {
+      return tool;
+    }
+    if (inside(this.homeDir, executable) || inside(this.workspaceDir, executable)) return tool;
+    const version = firstLine(await runProbe(executable, meta.versionArgs, deadline));
+    if (tool.name !== 'rclone') return { ...tool, version };
+
+    const remotes = (await runProbe(executable, ['listremotes'], deadline)).split(/\r?\n/)
+      .map((remote) => remote.replace(/:$/, '').trim()).filter(Boolean);
+    const detail = remotes.length ? '已配置远端 · ' + remotes.join(', ') : undefined;
+    return { ...tool, version, detail };
   }
 
   private scanWorkspaceTools(): Array<{ name: string; path: string; kind: 'dir' | 'file' }> {

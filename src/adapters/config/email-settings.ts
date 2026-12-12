@@ -6,9 +6,7 @@ import {
   normalizeMailPort,
   sanitizeMailHost,
 } from '../../contracts/email-presets.js';
-import type { EmailAccountConfig, EmailProviderId } from '../../contracts/email-types.js';
-
-const MAX_EMAIL_ACCOUNTS = 50;
+import { MAX_EMAIL_ACCOUNTS, type EmailAccountConfig, type EmailProviderId } from '../../contracts/email-types.js';
 
 function sanitizeIdSlug(raw: string, fallback: string): string {
   const cleaned = raw

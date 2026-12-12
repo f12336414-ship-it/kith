@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import type { SandboxExecRequest, SandboxExecResult, SandboxPort } from '../../contracts/ports.js';
 
 const SAFE_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$/;
@@ -36,6 +37,26 @@ function assertSafeHostPath(raw: string, label: string): string {
   return trimmed;
 }
 
+function resolveMount(raw: string, label: string, workspaceRoot?: string): string {
+  const target = path.resolve(assertSafeHostPath(raw, label));
+  if (!workspaceRoot) {
+    fs.mkdirSync(target, { recursive: true });
+    return fs.realpathSync(target);
+  }
+  const root = fs.realpathSync(workspaceRoot);
+  const check = (candidate: string) => {
+    const rel = path.relative(root, fs.realpathSync(candidate));
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+      throw new Error('Sandbox mount must resolve within its workspace root.');
+    }
+  };
+  let parent = target;
+  while (!fs.existsSync(parent)) parent = path.dirname(parent);
+  check(parent);
+  fs.mkdirSync(target, { recursive: true });
+  check(target);
+  return fs.realpathSync(target);
+}
 export interface WslDockerSandboxOptions {
   distro?: string;
   image?: string;
@@ -73,104 +94,78 @@ export class WslDockerSandbox implements SandboxPort {
   }
 
   async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
-    const isWindows = process.platform === 'win32';
-    const containerName = `kith-sbx-${randomUUID().slice(0, 8)}`;
-    const timeoutMs = req.timeoutMs ?? 30_000;
-    const image = (req.image?.trim() || this.image).trim();
-    if (!SAFE_IMAGE_RE.test(image)) {
-      throw new Error(`Invalid sandbox image name: ${image}`);
-    }
 
-    const dockerSubArgs = [
-      'run',
-      '-i',
-      '--rm',
-      '--name',
-      containerName,
-      '--read-only',
-      '--cap-drop=ALL',
-      '--security-opt',
-      'no-new-privileges',
-      '--tmpfs',
-      '/tmp:rw,noexec,nosuid,size=128m',
-      '--cpus',
-      this.cpus,
-      '--memory',
-      this.memory,
-      '--pids-limit',
-      String(this.pidsLimit),
+    const isWindows = process.platform === 'win32';
+    req.signal?.throwIfAborted();
+    const containerName = `kith-sbx-${randomUUID()}`;
+    const timeout = AbortSignal.timeout(Math.max(1, Math.min(120_000, Math.trunc(req.timeoutMs ?? 30_000))));
+    const signal = req.signal ? AbortSignal.any([timeout, req.signal]) : timeout;
+    const image = (req.image?.trim() || this.image).trim();
+    if (!SAFE_IMAGE_RE.test(image)) throw new Error(`Invalid sandbox image name: ${image}`);
+
+    const createArgs = [
+      'create', '-i', '--name', containerName, '--read-only', '--cap-drop=ALL',
+      '--security-opt', 'no-new-privileges', '--tmpfs', '/tmp:rw,noexec,nosuid,size=128m',
+      '--cpus', this.cpus, '--memory', this.memory, '--pids-limit', String(this.pidsLimit),
     ];
-    if (!req.allowNetwork) {
-      dockerSubArgs.push('--network=none');
-    }
+    if (!req.allowNetwork) createArgs.push('--network=none');
     if (req.readOnlyMounts?.length) {
-      for (const m of req.readOnlyMounts) {
-        const safeHost = assertSafeHostPath(m.hostDir, 'readOnlyMount.hostDir');
-        if (!SAFE_CONTAINER_DIR_RE.test(m.containerDir) || m.containerDir.includes('..')) {
-          throw new Error(`Invalid container mount path: ${m.containerDir}`);
+      for (const mount of req.readOnlyMounts) {
+        if (!SAFE_CONTAINER_DIR_RE.test(mount.containerDir) || mount.containerDir.includes('..')) {
+          throw new Error(`Invalid container mount path: ${mount.containerDir}`);
         }
-        fs.mkdirSync(safeHost, { recursive: true });
-        const hostMount = isWindows ? toWslPath(safeHost) : safeHost;
-        dockerSubArgs.push('-v', `${hostMount}:${m.containerDir}:ro`);
+        const host = resolveMount(mount.hostDir, 'readOnlyMount.hostDir', req.workspaceRoot);
+        createArgs.push('-v', `${isWindows ? toWslPath(host) : host}:${mount.containerDir}:ro`);
       }
     } else {
-      const safeWorkDir = assertSafeHostPath(req.workDir, 'workDir');
-      fs.mkdirSync(safeWorkDir, { recursive: true });
-      const mountDir = isWindows ? toWslPath(safeWorkDir) : safeWorkDir;
-      dockerSubArgs.push('-v', `${mountDir}:/work`);
+      const host = resolveMount(req.workDir, 'workDir', req.workspaceRoot);
+      createArgs.push('-v', `${isWindows ? toWslPath(host) : host}:/work`);
     }
-    // Pass command via stdin (`sh -s`) so WSL/host shells never expand `$()`, backticks, or newlines.
-    dockerSubArgs.push('-w', '/work', image, 'sh', '-s');
+    createArgs.push('-w', '/work', image, 'sh', '-s');
 
+    let created = false;
+    try {
+      const create = await this.docker(createArgs, signal);
+      if (create.exitCode !== 0) return { ...create, timedOut: false };
+      created = true;
+      signal.throwIfAborted();
+      const result = await this.docker(['start', '--attach', '--interactive', containerName], signal, `${req.command}\n`);
+      return { ...result, timedOut: false };
+    } catch (err) {
+      req.signal?.throwIfAborted();
+      if (timeout.aborted) return { exitCode: 124, stdout: '', stderr: 'Sandbox execution timed out.', timedOut: true };
+      throw err;
+    } finally {
+      // A timed-out create may have registered an inert container just before its client was stopped.
+      if (created || signal.aborted) {
+        const result = await this.docker(['rm', '-f', containerName], AbortSignal.timeout(10_000));
+        if (result.exitCode !== 0 && !/No such container/i.test(result.stderr)) {
+          throw new Error(`Unable to confirm sandbox teardown (exit code ${result.exitCode}).`);
+        }
+      }
+    }
+  }
+
+  private docker(args: string[], signal: AbortSignal, input = ''): Promise<Omit<SandboxExecResult, 'timedOut'>> {
+    signal.throwIfAborted();
+    const isWindows = process.platform === 'win32';
     const cmd = isWindows ? 'wsl' : 'docker';
-    const args = isWindows ? ['-d', this.distro, '--exec', 'docker', ...dockerSubArgs] : dockerSubArgs;
-
-    return new Promise<SandboxExecResult>((resolve, reject) => {
-      const child = spawn(cmd, args, {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-
+    const argv = isWindows ? ['-d', this.distro, '--exec', 'docker', ...args] : args;
+    return new Promise((resolve, reject) => {
+      const child = spawn(cmd, argv, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, signal, killSignal: 'SIGKILL' });
       let stdout = '';
       let stderr = '';
-      let timedOut = false;
-
-      child.stdin.on('error', () => {
-        // Ignore EPIPE if container exits before consuming full stdin.
-      });
-      child.stdin.end(`${req.command}\n`);
-
-      child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
-      });
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        const rmCmd = isWindows ? 'wsl' : 'docker';
-        const rmArgs = isWindows
-          ? ['-d', this.distro, '--exec', 'docker', 'rm', '-f', containerName]
-          : ['rm', '-f', containerName];
-        spawn(rmCmd, rmArgs, { stdio: 'ignore', windowsHide: true });
-        child.kill('SIGKILL');
-      }, timeoutMs);
-
-      child.once('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-
+      let processError: Error | undefined;
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+      child.stdin.on('error', () => {});
+      child.on('error', (error) => { processError = error; });
       child.once('close', (code) => {
-        clearTimeout(timer);
-        resolve({
-          exitCode: timedOut ? 124 : (code ?? 1),
-          stdout,
-          stderr,
-          timedOut,
-        });
+        if (signal.aborted) reject(signal.reason);
+        else if (processError) reject(processError);
+        else resolve({ exitCode: code ?? 1, stdout, stderr });
       });
+      child.stdin.end(input);
     });
   }
 }

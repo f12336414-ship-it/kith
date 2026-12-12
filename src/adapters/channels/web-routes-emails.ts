@@ -7,7 +7,7 @@ import {
   normalizeMailPort,
   sanitizeMailHost,
 } from '../../contracts/email-presets.js';
-import type { EmailAccountConfig, EmailPort, EmailProviderId } from '../../contracts/email-types.js';
+import { MAX_EMAIL_ACCOUNTS, type EmailAccountConfig, type EmailPort, type EmailProviderId } from '../../contracts/email-types.js';
 import type { SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
@@ -99,29 +99,25 @@ export function createEmailRoutes(deps: EmailRoutesDeps): WebRouteModule {
         const current = deps.settings.get().emails ?? [];
         const reqId = typeof rawAcct.id === 'string' ? rawAcct.id.trim() : '';
         const existingIdx = reqId ? current.findIndex((a) => a.id === reqId) : -1;
-        const draft = normalizeDraftAccount(rawAcct, existingIdx >= 0 ? current[existingIdx] : undefined);
-
-        const nextList = current.map((a) => (draft.isDefault ? { ...a, isDefault: false } : { ...a }));
-        let targetIdx = existingIdx;
-        if (existingIdx >= 0) {
-          nextList[existingIdx] = draft;
-        } else {
-          targetIdx = nextList.length;
-          nextList.push(draft);
+        if (existingIdx < 0 && current.length >= MAX_EMAIL_ACCOUNTS) {
+          throw new HttpError(409, `最多可绑定 ${MAX_EMAIL_ACCOUNTS} 个邮箱。`);
         }
+        const draft = normalizeDraftAccount(rawAcct, existingIdx >= 0 ? current[existingIdx] : undefined);
+        const nextList = current.map((a, idx) => idx === existingIdx ? draft : draft.isDefault ? { ...a, isDefault: false } : a);
+        if (existingIdx < 0) nextList.push(draft);
 
         const updated = deps.settings.update({ emails: nextList });
-        const saved = (existingIdx >= 0 ? updated.emails?.find((a) => a.id === draft.id) : undefined)
-          ?? updated.emails?.[targetIdx]
-          ?? updated.emails?.[updated.emails.length - 1];
+        const existingIds = new Set(current.map((a) => a.id));
+        const saved = (updated.emails ?? []).find((a) => a.email === draft.email && (
+          existingIdx >= 0 ? a.id === draft.id : !existingIds.has(a.id)
+        ));
+        if (!saved) throw new HttpError(500, '未能保存目标邮箱。');
 
         const pw = typeof body.password === 'string' ? body.password.trim() : '';
-        if (pw && saved) {
-          deps.secrets.set(saved.secretKey, pw);
-        }
+        if (pw) deps.secrets.set(saved.secretKey, pw);
 
         const accounts = enrichEmailAccounts(deps.settings, deps.secrets);
-        const savedView = accounts.find((a) => a.id === saved?.id) ?? accounts[targetIdx];
+        const savedView = accounts.find((a) => a.id === saved.id);
         sendJson(200, { ok: true, account: savedView, accounts });
         return true;
       }

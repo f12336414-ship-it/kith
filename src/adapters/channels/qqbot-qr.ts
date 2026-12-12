@@ -88,6 +88,7 @@ export class QqQrBindManager {
     const taskId = json.data.task_id;
     const connectUrl = buildQqConnectUrl(taskId);
     const qrDataUrl = await QRCode.toDataURL(connectUrl, { margin: 2, width: 220 });
+    if (myEpoch !== this.epoch) return this.get();
     this.activeKey = key;
     this.expiresAtMs = Date.now() + (this.opts.ttlMs ?? 300_000);
     this.state = {
@@ -126,7 +127,7 @@ export class QqQrBindManager {
         retcode?: number;
         data?: { status?: number; bot_appid?: unknown; bot_encrypt_secret?: string };
       };
-      if (!res.ok || json.retcode !== 0) return;
+      if (myEpoch !== this.epoch || !res.ok || json.retcode !== 0) return;
 
       const status = json.data?.status ?? 0;
       if (status === 1 && this.state.status === 'pending') {
@@ -141,15 +142,25 @@ export class QqQrBindManager {
         }
         const key = this.activeKey;
         this.clearActive();
-        const secret = decryptQqBindSecret(enc, key);
-        await this.opts.onBound(appId, secret);
-        this.state = {
-          provider: 'qqbot',
-          sessionId: taskId,
-          status: 'confirmed',
-          botId: appId,
-          message: 'QQ 机器人绑定成功，请用手机 QQ 给机器人发一条消息完成自动配对。',
-        };
+        const applyingEpoch = this.epoch;
+        try {
+          const secret = decryptQqBindSecret(enc, key);
+          await this.opts.onBound(appId, secret);
+          if (this.epoch !== applyingEpoch) return;
+          this.state = {
+            provider: 'qqbot',
+            sessionId: taskId,
+            status: 'confirmed',
+            botId: appId,
+            message: '机器人已绑定，请在设置中生成 QQ 私聊配对码。',
+          };
+        } catch {
+          if (this.epoch !== applyingEpoch) return;
+          this.state = {
+            provider: 'qqbot', sessionId: taskId, status: 'error',
+            message: 'QQ 已确认，但本机保存绑定失败。请检查工作区配置可写后重新扫码。',
+          };
+        }
       } else if (status === 3) {
         this.clearActive();
         this.state = { ...this.state, status: 'expired', qrDataUrl: undefined, message: '二维码已过期，请点击重新扫码' };

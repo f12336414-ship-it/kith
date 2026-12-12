@@ -86,7 +86,7 @@ export function createEmailToolSpecs(handlers: InternalToolHandlers, defineTool:
           html: { type: 'string', optional: true, description: 'Optional HTML body' },
           replyTo: { type: 'string', optional: true, description: 'Optional Reply-To address' },
         },
-        (p) => fn(p as unknown as EmailSendInput)
+        (p, ctx) => fn(p as unknown as EmailSendInput, ctx)
       )
     );
   }

@@ -84,10 +84,10 @@ export function formatScopedLessonsSection(
 }
 
 export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string, unknown>): string {
-  const autonomy = payload.autonomy === 'draft' || payload.autonomy === 'manual' ? payload.autonomy : 'full';
+  const autonomy = payload.autonomy === 'full' ? 'full' : 'draft';
   const sandboxDir = typeof payload.sandboxDir === 'string' && payload.sandboxDir.trim() ? payload.sandboxDir.trim() : `sandbox/workstreams/${slug}`;
   const authRule = autonomy === 'full'
-    ? 'Autonomy=FULL: User explicitly authorized full autonomous operation (publish posts, reply to comments, save drafts, update memory, and execute inside your dedicated sandbox without asking for routine approval). Before any external publish/post, verify existing artifacts & live site state to avoid duplicate posts; call `kith_request_login` (waitForCompletion: true) if login/CAPTCHA is required.'
+    ? 'Autonomy=FULL: User explicitly authorized full autonomous operation (publish posts, reply to comments, save drafts, update memory, and work within your assigned scope, subject to human approval of sandbox executions, email and restricted operations). Before any external publish/post, verify existing artifacts & live site state to avoid duplicate posts; call `kith_request_login` (waitForCompletion: true) if login/CAPTCHA is required.'
     : 'Autonomy=DRAFT: Research, draft, save drafts, and prepare replies autonomously; pause with `ask_user` before public publishing.';
   return [
     `This run advances long-term workstream "${slug}".`,

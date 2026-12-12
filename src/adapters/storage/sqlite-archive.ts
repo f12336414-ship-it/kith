@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { ArchivePort } from '../../contracts/ports.js';
 import type { ArchiveResult } from '../../contracts/runtime-types.js';
+import { mapTaskRow, storedTaskScope } from './sqlite-schema.js';
 
 const ARCHIVE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS messages (
@@ -16,12 +17,14 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL DEFAULT 'main',
   kind TEXT NOT NULL,
   title TEXT NOT NULL,
   queue_profile TEXT NOT NULL,
   status TEXT NOT NULL,
   idempotency_key TEXT NOT NULL,
   side_effect INTEGER NOT NULL,
+  effect_started INTEGER NOT NULL DEFAULT 0,
   payload_json TEXT NOT NULL,
   resource_keys_json TEXT,
   checkpoint_json TEXT,
@@ -34,9 +37,67 @@ CREATE TABLE IF NOT EXISTS tasks (
 export class SqliteArchive implements ArchivePort {
   private readonly archiveDir: string;
 
-  constructor(private readonly hotDb: DatabaseSync, workspaceDir: string) {
+  constructor(private readonly hotDb: DatabaseSync, workspaceDir: string, private readonly projectSlug: (name: string) => string) {
     this.archiveDir = path.join(workspaceDir, 'archive');
     fs.mkdirSync(this.archiveDir, { recursive: true });
+    for (const file of fs.readdirSync(this.archiveDir).sort()) {
+      if (!/^\d{4}-\d{2}\.db$/.test(file)) continue;
+      const month = file.slice(0, 7);
+      if (hotDb.prepare('SELECT 1 FROM indexed_archives WHERE month = ?').get(month)) continue;
+      const cold = this.openMonth(month);
+      try {
+        hotDb.exec('BEGIN IMMEDIATE');
+        for (const task of cold.prepare("SELECT * FROM tasks WHERE status = 'done'").iterate()) this.indexKey(task, month);
+        hotDb.prepare('INSERT INTO indexed_archives VALUES (?)').run(month);
+        hotDb.exec('COMMIT');
+      } catch (err) {
+        hotDb.exec('ROLLBACK');
+        throw err;
+      } finally { cold.close(); }
+    }
+  }
+
+  private indexKey(t: Record<string, unknown>, month: string): void {
+    this.hotDb.prepare('INSERT OR REPLACE INTO archived_task_keys VALUES (?, ?, ?, ?)')
+      .run(String(t.scope_id), String(t.idempotency_key), month, String(t.id));
+  }
+
+  private openMonth(month: string): DatabaseSync {
+    if (!/^\d{4}-\d{2}$/.test(month)) throw new Error('Invalid archive month');
+    const db = new DatabaseSync(path.join(this.archiveDir, month + '.db'));
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      db.exec(ARCHIVE_SCHEMA);
+      for (const table of ['messages', 'tasks']) {
+        const columns = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+        if (table === 'tasks' && !columns.includes('effect_started')) db.exec('ALTER TABLE tasks ADD COLUMN effect_started INTEGER NOT NULL DEFAULT 0');
+        if (columns.includes('scope_id')) continue;
+        db.exec(`ALTER TABLE ${table} ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'main'`);
+        if (table === 'tasks') {
+          const update = db.prepare('UPDATE tasks SET scope_id = ? WHERE id = ?');
+          for (const row of db.prepare("SELECT id, json_extract(payload_json, '$.project') AS project FROM tasks WHERE json_valid(payload_json)").all()) {
+            if (typeof row.project === 'string') update.run(storedTaskScope(this.projectSlug, row.project), row.id);
+          }
+        }
+      }
+      db.exec('COMMIT');
+      return db;
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+  }
+
+  findCompleted(scope: string, key: string) {
+    const link = this.hotDb.prepare('SELECT month, task_id FROM archived_task_keys WHERE scope_id = ? AND idempotency_key = ?').get(scope, key);
+    if (!link) return null;
+    if (!/^\d{4}-\d{2}$/.test(String(link.month))) throw new Error('Invalid archive month');
+    const cold = new DatabaseSync(path.join(this.archiveDir, link.month + '.db'), { readOnly: true });
+    try {
+      const row = cold.prepare('SELECT * FROM tasks WHERE id = ? AND scope_id = ? AND idempotency_key = ?').get(link.task_id, scope, key);
+      if (!row) throw new Error('Missing archived task, cannot safely repeat it');
+      return mapTaskRow(row);
+    } finally { cold.close(); }
   }
 
   archiveOlderThan(retentionDays = 90, now = new Date()): ArchiveResult {
@@ -47,7 +108,7 @@ export class SqliteArchive implements ArchivePort {
     const oldTasks = this.hotDb
       .prepare(
         `SELECT * FROM tasks
-         WHERE updated_at < ? AND status IN ('done', 'failed', 'cancelled')`
+         WHERE updated_at < ? AND NOT EXISTS (SELECT 1 FROM pending_task_deliveries WHERE task_id = tasks.id) AND status IN ('done', 'failed', 'cancelled')`
       )
       .all(cutoffIso) as Array<Record<string, unknown>>;
 
@@ -71,9 +132,8 @@ export class SqliteArchive implements ArchivePort {
     const archivePaths: string[] = [];
     for (const [ym, bucket] of byMonth) {
       const dbPath = path.join(this.archiveDir, `${ym}.db`);
-      const cold = new DatabaseSync(dbPath);
+      const cold = this.openMonth(ym);
       try {
-        cold.exec(ARCHIVE_SCHEMA);
         cold.exec('BEGIN IMMEDIATE;');
         const insMsg = cold.prepare(
           'INSERT OR IGNORE INTO messages (id, session_id, scope_id, role, content, artifact_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
@@ -90,18 +150,20 @@ export class SqliteArchive implements ArchivePort {
           );
         }
         const insTask = cold.prepare(
-          `INSERT OR IGNORE INTO tasks (id, kind, title, queue_profile, status, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT OR REPLACE INTO tasks (id, scope_id, kind, title, queue_profile, status, idempotency_key, side_effect, effect_started, payload_json, resource_keys_json, checkpoint_json, receipt_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         for (const t of bucket.tasks) {
           insTask.run(
             String(t.id),
+            String(t.scope_id),
             String(t.kind),
             String(t.title),
             String(t.queue_profile),
             String(t.status),
             String(t.idempotency_key),
             Number(t.side_effect),
+            Number(t.effect_started),
             String(t.payload_json),
             typeof t.resource_keys_json === 'string' ? t.resource_keys_json : null,
             typeof t.checkpoint_json === 'string' ? t.checkpoint_json : null,
@@ -120,13 +182,16 @@ export class SqliteArchive implements ArchivePort {
     this.hotDb.exec('BEGIN IMMEDIATE;');
     try {
       const delMsg = this.hotDb.prepare('DELETE FROM messages WHERE id = ?');
-      const delFts = this.hotDb.prepare('DELETE FROM messages_fts WHERE message_id = ?');
+      const delFts = this.hotDb.prepare('DELETE FROM messages_fts WHERE rowid = (SELECT rowid FROM messages WHERE id = ?)');
       for (const m of oldMessages) {
+        delFts.run(String(m.id));
         delMsg.run(String(m.id));
-        try { delFts.run(String(m.id)); } catch {}
       }
       const delTask = this.hotDb.prepare('DELETE FROM tasks WHERE id = ?');
-      for (const t of oldTasks) delTask.run(String(t.id));
+      for (const t of oldTasks) {
+        if (t.status === 'done') this.indexKey(t, String(t.updated_at).slice(0, 7));
+        delTask.run(String(t.id));
+      }
       this.hotDb.exec('COMMIT;');
     } catch (err) {
       this.hotDb.exec('ROLLBACK;');

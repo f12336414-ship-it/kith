@@ -937,38 +937,43 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     wirePasswordToggle(pane.querySelector('#set-lf-pub'), pane.querySelector('#btn-toggle-lf-pub'));
     wirePasswordToggle(pane.querySelector('#set-lf-sec'), pane.querySelector('#btn-toggle-lf-sec'));
 
-    async function saveObsAndSandbox() {
-      const pubVal = pane.querySelector('#set-lf-pub').value.trim();
-      const secVal = pane.querySelector('#set-lf-sec').value.trim();
-      const qqPatch = readQqBotFormPatch(pane, qq);
-      if (pubVal) await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: obs.langfusePublicKeySecretName, value: pubVal }) });
-      if (secVal) await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: obs.langfuseSecretKeySecretName, value: secVal }) });
-      if (qqPatch.secretValue) await api('/api/secrets', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: qqPatch.secretKey, value: qqPatch.secretValue }) });
-      await api('/api/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          observability: {
-            ...obs,
-            langfuseEnabled: pane.querySelector('#set-lf-enabled').checked,
-            langfuseBaseUrl: pane.querySelector('#set-lf-url').value.trim() || 'http://127.0.0.1:3001',
-          },
-          sandbox: { ...settings.sandbox, image: pane.querySelector('#set-sbx-img').value.trim() || 'local/debian:13' },
-          im: {
-            ...settings.im,
-            feishuEnabled: pane.querySelector('#set-im-feishu').checked,
-            telegramEnabled: pane.querySelector('#set-im-tg').checked,
-            telegramChatId: pane.querySelector('#set-im-tg-chat').value.trim(),
-            qqBot: qqPatch.qqBot,
-          },
-        }),
-      });
+    async function saveObsAndSandbox(section = 'all') {
+      const read = (id) => pane.querySelector(id);
+      const diff = (previous, next) => Object.fromEntries(Object.entries(next).filter(([key, value]) => previous[key] !== value));
+      const patch = {};
+      if (section !== 'qq') {
+        const pubVal = read('#set-lf-pub').value.trim();
+        const secVal = read('#set-lf-sec').value.trim();
+        const observability = diff(obs, {
+          langfuseEnabled: read('#set-lf-enabled').checked,
+          langfuseBaseUrl: read('#set-lf-url').value.trim() || 'http://127.0.0.1:3001',
+        });
+        if (pubVal) await api('/api/secrets', { method: 'PUT', body: JSON.stringify({ key: obs.langfusePublicKeySecretName, value: pubVal }) });
+        if (secVal) await api('/api/secrets', { method: 'PUT', body: JSON.stringify({ key: obs.langfuseSecretKeySecretName, value: secVal }) });
+        if (Object.keys(observability).length) patch.observability = observability;
+      }
+      if (section !== 'observability') {
+        const qqPatch = readQqBotFormPatch(pane, qq);
+        const im = section === 'all' ? diff(settings.im, {
+          feishuEnabled: read('#set-im-feishu').checked,
+          telegramEnabled: read('#set-im-tg').checked,
+          telegramChatId: read('#set-im-tg-chat').value.trim(),
+        }) : {};
+        if (qqPatch.secretValue) await api('/api/secrets', { method: 'PUT', body: JSON.stringify({ key: qqPatch.secretKey, value: qqPatch.secretValue }) });
+        if (Object.keys(qqPatch.qqBot).length) im.qqBot = qqPatch.qqBot;
+        if (Object.keys(im).length) patch.im = im;
+      }
+      if (section === 'all') {
+        const sandbox = diff(settings.sandbox, { image: read('#set-sbx-img').value.trim() || 'local/debian:13' });
+        if (Object.keys(sandbox).length) patch.sandbox = sandbox;
+      }
+      if (Object.keys(patch).length) await api('/api/settings', { method: 'PUT', body: JSON.stringify(patch) });
     }
 
     wireImConnectControls(pane, {
       api,
       wirePasswordToggle,
-      saveAll: saveObsAndSandbox,
+      saveAll: () => saveObsAndSandbox('qq'),
       showToast,
       onConnected: () => render(),
     });
@@ -976,7 +981,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     pane.querySelector('#btn-test-lf').addEventListener('click', async (ev) => {
       const box = pane.querySelector('#lf-probe-result');
       await withBusyButton(ev.currentTarget, '测试中...', async () => {
-        await saveObsAndSandbox();
+        await saveObsAndSandbox('observability');
         const r = await api('/api/observability/test', { method: 'POST' });
         box.innerHTML = `<div class="status-banner ${r.ok ? 'ok' : 'err'}"><span>${r.ok ? ICONS.check : ICONS.alert}</span><div><strong>${r.ok ? 'Langfuse 已连通' : 'Langfuse 未通过'} (${r.latencyMs}ms)</strong><div>${escapeHtml(r.detail)}</div>${r.actionHint ? `<div class="field-hint">${escapeHtml(r.actionHint)}</div>` : ''}</div></div>`;
       }, (err) => {

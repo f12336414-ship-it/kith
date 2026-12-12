@@ -11,12 +11,16 @@ export class HttpError extends Error {
   }
 }
 
+export type EventStreamWriter = (event: string, data: unknown) => void;
+export type EventStreamSubscriber = (emit: EventStreamWriter) => () => void;
+
 export interface WebRouteContext {
   method: string;
   url: URL;
   req: IncomingMessage;
   res: ServerResponse;
   authenticated: boolean;
+  openEventStream: (subscribe: EventStreamSubscriber) => void;
   readRaw: (maxBytes?: number) => Promise<string>;
   readJson: (maxBytes?: number) => Promise<Record<string, unknown>>;
   sendJson: (statusCode: number, data: unknown) => void;
@@ -38,12 +42,14 @@ export function sendJson(res: ServerResponse, statusCode: number, data: unknown)
 }
 
 export async function readRawBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<string> {
+  const tooLarge = () => new HttpError(413, `Request body exceeds ${Math.round(maxBytes / (1024 * 1024))}MB.`);
+  if (Number(req.headers['content-length']) > maxBytes) throw tooLarge();
   const chunks: Buffer[] = [];
   let total = 0;
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > maxBytes) throw new HttpError(413, `Request body exceeds ${Math.round(maxBytes / (1024 * 1024))}MB.`);
+    if (total > maxBytes) throw tooLarge();
     chunks.push(buf);
   }
   return Buffer.concat(chunks).toString('utf8');
@@ -52,8 +58,8 @@ export async function readRawBody(req: IncomingMessage, maxBytes = 1024 * 1024):
 export async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<Record<string, unknown>> {
   const raw = (await readRawBody(req, maxBytes)).trim();
   if (!raw) return {};
-  const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
-  if (!contentType.includes('application/json')) {
+  const contentType = String(req.headers['content-type'] ?? '').split(';', 1)[0].trim().toLowerCase();
+  if (contentType !== 'application/json') {
     throw new HttpError(415, 'Content-Type must be application/json.');
   }
   try {

@@ -59,7 +59,7 @@ function sanitizeQqBot(base: QqBotConfig, patch?: Partial<QqBotConfig>): QqBotCo
     ? rawList.map((s) => String(s).trim()).filter(Boolean)
     : typeof rawList === 'string'
       ? rawList.split(/[,\n\r\s]+/).map((s) => s.trim()).filter(Boolean)
-      : base.allowedOpenIds;
+      : typeof patch.appId === 'string' && patch.appId.trim() !== base.appId ? [] : base.allowedOpenIds;
   const rawSecretName = typeof patch.appSecretName === 'string' ? patch.appSecretName.trim().replace(/[^A-Za-z0-9_]/g, '') : '';
   return {
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
@@ -203,6 +203,7 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
 export class SettingsStore implements SettingsPort {
   private readonly settingsPath: string;
   private current: KithSettings;
+  private cliSnapshot?: { expires: number; tools: DetectedCliInfo[] };
 
   constructor(workspaceDir: string) {
     this.settingsPath = path.join(workspaceDir, 'config', 'settings.json');
@@ -215,29 +216,32 @@ export class SettingsStore implements SettingsPort {
   }
 
   update(patch: Partial<KithSettings>): KithSettings {
-    this.current = mergeSettings(this.current, patch);
-    this.persist();
+    const next = mergeSettings(this.current, patch);
+    this.persist(next);
+    this.current = next;
     return this.get();
   }
 
   detectAcpClis(): DetectedCliInfo[] {
+    if (this.cliSnapshot && this.cliSnapshot.expires > Date.now()) return structuredClone(this.cliSnapshot.tools);
     const locator = process.platform === 'win32' ? 'where.exe' : 'which';
-    return CLI_PROVIDERS.map((provider) => {
+    const tools = CLI_PROVIDERS.map((provider) => {
       try {
-        const out = execFileSync(locator, [provider.detectBinary], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        const out = execFileSync(locator, [provider.detectBinary], { timeout: 1500, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
         const firstLine = out.split(/\r?\n/).find(Boolean);
         return { name: provider.id, available: Boolean(firstLine), path: firstLine };
       } catch {
         return { name: provider.id, available: false };
       }
     });
+    this.cliSnapshot = { expires: Date.now() + 30_000, tools };
+    return structuredClone(tools);
   }
 
   private loadFromDisk(): KithSettings {
     const defaults = createDefaultSettings();
     if (!fs.existsSync(this.settingsPath)) {
-      this.current = defaults;
-      this.persist();
+      this.persist(defaults);
       return defaults;
     }
     try {
@@ -248,9 +252,9 @@ export class SettingsStore implements SettingsPort {
     }
   }
 
-  private persist(): void {
+  private persist(settings: KithSettings): void {
     const tmp = `${this.settingsPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.current, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(settings, null, 2) + '\n', 'utf8');
     fs.renameSync(tmp, this.settingsPath);
   }
 }

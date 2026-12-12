@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { BrowserLiveAction, BrowserLiveViewPort } from '../../contracts/web-ports.js';
 import type { WebRouteModule } from './web-http.js';
 
-const targetIdField = z.string().min(1).max(120).optional();
+const targetIdField = z.string().min(1).max(120);
 const coordField = z.number().finite().min(0).max(4000);
 const mouseBtn = z.enum(['left', 'right', 'middle']).optional();
 
@@ -26,7 +26,7 @@ const actionSchema = z.discriminatedUnion('action', [
 export function createBrowserRoutes(liveView: BrowserLiveViewPort): WebRouteModule {
   return {
     name: 'browser-live-view',
-    async handle({ method, url, req, res, readJson, sendJson }) {
+    async handle({ method, url, openEventStream, readJson, sendJson }) {
       const p = url.pathname;
       if (method === 'GET' && p === '/api/browser/state') {
         const targetId = url.searchParams.get('targetId')?.trim() || undefined;
@@ -58,30 +58,8 @@ export function createBrowserRoutes(liveView: BrowserLiveViewPort): WebRouteModu
         return true;
       }
       if (method === 'GET' && p === '/api/browser/stream') {
-        const secFetch = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
-        if (secFetch && secFetch !== 'same-origin' && secFetch !== 'same-site' && secFetch !== 'none') {
-          sendJson(403, { error: 'Forbidden cross-origin stream request.' });
-          return true;
-        }
         const targetId = url.searchParams.get('targetId')?.trim() || undefined;
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache',
-          Connection: 'keep-alive',
-        });
-        res.write(': connected\n\n');
-        let cleaned = false;
-        const unsub = liveView.subscribe(targetId, (ev) => {
-          if (cleaned || res.writableEnded) return;
-          res.write(`event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`);
-        });
-        const cleanup = () => {
-          if (cleaned) return;
-          cleaned = true;
-          unsub();
-        };
-        req.once('close', cleanup);
-        res.once('close', cleanup);
+        openEventStream((write) => liveView.subscribe(targetId, (ev) => write(ev.event, ev.data)));
         return true;
       }
       return false;

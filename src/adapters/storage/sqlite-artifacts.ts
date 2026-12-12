@@ -2,24 +2,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ArtifactListQuery, ArtifactStorePort, ScopedArtifactInfo } from '../../contracts/ports.js';
+import { CHAT_ATTACHMENT_LIMITS } from '../../contracts/chat-attachment-policy.js';
 
-const IMAGE_MIME: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-};
-const BINARY_MIME: Record<string, string> = {
-  ...IMAGE_MIME,
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.ogg': 'audio/ogg',
-  '.m4a': 'audio/mp4',
-  '.webm': 'audio/webm',
-  '.pdf': 'application/pdf',
-};
-const DOC_EXTS = new Set(['.md', '.txt', '.json', '.log', '.csv', '.yml', '.yaml', '.html']);
+const MIME_BY_EXT = new Map<string, string>();
+for (const [mime, extensions] of Object.entries(CHAT_ATTACHMENT_LIMITS.mediaTypes)) {
+  const served = mime.startsWith('text/') || mime === 'application/json' ? 'text/plain; charset=utf-8' : mime;
+  for (const extension of extensions) MIME_BY_EXT.set('.' + extension, served);
+}
+for (const ext of ['.log', '.yaml', '.yml']) MIME_BY_EXT.set(ext, 'text/plain; charset=utf-8');
+
+function contained(root: string, file: string): boolean {
+  if (!fs.existsSync(file) || fs.lstatSync(root).isSymbolicLink()) return false;
+  const stat = fs.lstatSync(file);
+  if (stat.isSymbolicLink() || (!stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1))) return false;
+  const rel = path.relative(fs.realpathSync(root), fs.realpathSync(file));
+  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+}
 
 function offloadArtifactFile(
   dbPath: string,
@@ -30,11 +28,15 @@ function offloadArtifactFile(
 ): string {
   const month = new Date().toISOString().slice(0, 7);
   const dir = path.join(artifactsDir, month, taskOrSessionId.replace(/[^a-zA-Z0-9_-]/g, '_'));
-  fs.mkdirSync(dir, { recursive: true });
+  for (const part of [artifactsDir, path.dirname(dir), dir]) {
+    if (!fs.existsSync(part)) fs.mkdirSync(part, { recursive: true });
+    if (!contained(artifactsDir, part)) throw new Error('Unsafe artifact directory');
+  }
   const baseName = path.basename(filename).replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, '_') || 'artifact';
+  if (baseName === '.' || baseName === '..') throw new Error('Invalid artifact name');
   const fullPath = path.join(dir, baseName);
-  if (typeof content === 'string') fs.writeFileSync(fullPath, content, 'utf8');
-  else fs.writeFileSync(fullPath, content);
+  if (fs.lstatSync(fullPath, { throwIfNoEntry: false }) && !contained(artifactsDir, fullPath)) throw new Error('Unsafe artifact path');
+  fs.writeFileSync(fullPath, content);
   return path.relative(path.dirname(dbPath), fullPath).split(path.sep).join('/');
 }
 
@@ -43,7 +45,7 @@ function readArtifactFile(dbPath: string, artifactsDir: string, relPath: string)
   const candidate = path.resolve(path.dirname(dbPath), cleaned);
   const root = path.resolve(artifactsDir);
   if (!candidate.startsWith(root + path.sep) && candidate !== root) return null;
-  if (!fs.existsSync(candidate) || fs.statSync(candidate).isDirectory()) return null;
+  if (!contained(root, candidate) || fs.statSync(candidate).isDirectory()) return null;
   return fs.readFileSync(candidate, 'utf8');
 }
 
@@ -54,9 +56,12 @@ function readArtifactBinaryFile(
 ): { contentType: string; data: Buffer } | null {
   const candidate = path.resolve(path.dirname(dbPath), relPath.replace(/\\/g, '/').replace(/^\/+/, ''));
   const root = path.resolve(artifactsDir);
-  if (!candidate.startsWith(root + path.sep) || !fs.existsSync(candidate)) return null;
+  if (!candidate.startsWith(root + path.sep) || !contained(root, candidate)) return null;
   const st = fs.statSync(candidate);
-  const mime = st.isFile() && st.size <= 10 * 1024 * 1024 ? BINARY_MIME[path.extname(candidate).toLowerCase()] : undefined;
+  const ext = path.extname(candidate).toLowerCase();
+  const mime = st.isFile() && st.size <= 10 * 1024 * 1024
+    ? MIME_BY_EXT.get(ext)
+    : undefined;
   return mime ? { contentType: mime, data: fs.readFileSync(candidate) } : null;
 }
 
@@ -70,6 +75,7 @@ function listScopedArtifactFiles(
   const seen = new Map<string, ScopedArtifactInfo & { mtimeMs: number }>();
 
   const addFile = (fullPath: string) => {
+    if (!contained(root, fullPath)) return;
     const st = fs.statSync(fullPath);
     if (!st.isFile()) return;
     const relPath = path.relative(workspaceDir, fullPath).split(path.sep).join('/');
@@ -81,12 +87,12 @@ function listScopedArtifactFiles(
       sizeBytes: st.size,
       updatedAt: st.mtime.toISOString(),
       mtimeMs: st.mtimeMs,
-      kind: IMAGE_MIME[ext] ? 'image' : DOC_EXTS.has(ext) ? 'doc' : 'file',
+      kind: MIME_BY_EXT.get(ext)?.startsWith('image/') ? 'image' : MIME_BY_EXT.get(ext)?.startsWith('text/') ? 'doc' : 'file',
     });
   };
 
   const scanDir = (dir: string, depth: number) => {
-    if (depth > 2 || !fs.existsSync(dir)) return;
+    if (depth > 2 || !contained(root, dir)) return;
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (e.name.startsWith('.')) continue;
       const full = path.join(dir, e.name);

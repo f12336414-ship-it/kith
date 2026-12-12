@@ -49,14 +49,14 @@ flowchart LR
   - `SqliteEvolutionStore`（演化记录）
   - `SqliteWorkstreamStore`（`workstreams` 与 `workstream_runs` 关联表）
   - `SqliteArtifactStore` / `SqliteArchive`（产物读写与 90 天冷归档）
-- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行（当前整洁基线 `v1`）。
+- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行，当前版本为 `v3`。升级时在同一事务中确定历史任务归属、重建消息全文索引，并为已有长回复重新读取脱敏原文。
 
 ### 数据表归属（单职责表所有权）
 
 | 归属模块 | 表名 | 职责与约束 |
 | --- | --- | --- |
-| `runtime/chat-lane` | `messages` | 对话时间线（超过 90 天归档至月度冷库 `workspace/archive/YYYY-MM.db`） |
-| `runtime/task-lane` | `tasks`, `approvals` | 任务状态机（`queued/running/waiting_approval/needs_human_check/done/failed/cancelled`）、幂等键去重、检查点、人工审批记录、0-Token `TaskReceipt` |
+| `runtime/chat-lane` | `messages`、`messages_fts`、`scope_contexts` | 对话时间线（超过 90 天归档至月度冷库 `workspace/archive/YYYY-MM.db`） |
+| `runtime/task-lane` | `tasks`、`approvals`、`pending_task_deliveries`、`archived_task_keys` | 任务状态机（`queued/running/waiting_approval/needs_human_check/done/failed/cancelled`）、幂等键去重、检查点、人工审批记录、回执待投递记录与冷归档去重 |
 | `runtime/resource-lock` | `resource_locks` | 字典序细粒度互斥锁（TTL 自动过期、审批暂停自动释放） |
 | `runtime/proactive` | `seen_signals` | 外部信号游标去重、主题显著性评分、`wake_when` 定时唤醒与静默窗口投递 |
 | `runtime/workstream-*` | `workstreams`, `workstream_runs` | 长期工作流结构化元数据索引与 `task_id` 显式关联表（消除全盘扫描与读时写库） |
@@ -65,13 +65,22 @@ flowchart LR
 | `domain/evolution` | `evolution_runs` | L1/L2/L3 演化记录、Worktree 门禁校验与人工批准记录 |
 
 ### 2.2 长期工作流持久化与低开销查询 (`src/runtime/workstream-*`)
-- `workspace/memory/projects/*.md` 是人工可编辑的真相源，启动与变更时同步至 SQLite `workstreams` 表；任务派发时由 [task-store-service.ts](../src/runtime/task-store-service.ts) 自动归一化 slug 并写入 `workstream_runs`。
+- `workspace/memory/projects/*.md` 是人工可编辑的真相源，启动与变更时同步至 SQLite `workstreams` 表；[task-store-service.ts](../src/runtime/task-store-service.ts) 在派发时确定 `scope_id`，任务和唯一的 `workstream_runs` 归属在同一个 SQLite 事务中写入。
 - **读路径无写入副作用**：`getWorkstream(slug)` 与 `listWorkstreams()` 不再触发数据库写入；`getWorkstream(slug)` 仅读取单项项目文件与已关联任务。
 - **零磁盘风暴摘要与监听**：`formatActiveSummary()` 与 `listMonitorTargets()` 直接从 SQLite `workstreams` 表读取，60 秒定时巡检不再全量扫描 `artifacts/` 目录。
 
 ### 2.3 任务执行与工具契约
 - 内部工具参数采用强类型 `ToolParamField`（[src/contracts/runtime-ports.ts](../src/contracts/runtime-ports.ts)），在 `adapters/capabilities/internal-tools.ts` 转为 Zod Schema 供 MCP 使用，在 `adapters/engines/llm/model-provider-engine.ts` 转为 `jsonSchema()` 供 Vercel AI SDK 使用，零 `as` 强转、零跨层泄漏。
 - `TaskLaneManager` 通过对象注入 Port 组合 `TaskApprovalGate` 与 `task-executors.ts`；取消或急停时对会话关闭做异常隔离，确保终态保护、锁释放与剩余任务取消不被单点异常打断。
+
+### 2.4 会话恢复与任务交付
+
+- `main` 和 `ws:<slug>` 分别保存消息、摘要、压缩位置和话题起点。热会话按最近使用时间淘汰，冷启动从当前会话重建提示。工作状态、有效经验和任务回执独立于对话摘要。
+- 检索默认限定当前会话。三个字符及以上使用 FTS5 trigram，短词只过滤时间游标之前最近的 512 条候选。长回复按消息 ID 读取原文，可分段展开。
+- 派发按会话去重。只有调度器的 `workstream-step` 能推进工作状态。等待审批或人工核实期间，监控和定时唤醒保留待处理事件。
+- 完成或失败与待投递记录一起提交。写入对应会话后才确认投递。重启时用任务 ID 重放未确认回执，避免重复写入和再次调用模型。未交付的任务暂缓归档，已归档的成功任务仍参与去重。
+- 启动顺序为绑定本地端口、获取工作区独占锁、恢复数据和任务、开放请求。就绪前返回 HTTP 503。重复启动退出码为 78，守护程序不会因此回滚现有代码。
+- 微信将收件、游标和待回复状态保存在本地，已生成的回复按消息标识复用。对外发送遇到网络中断时，最终去重仍取决于接收方能否识别重复消息。邮箱巡检使用账户、邮箱文件夹、UIDVALIDITY 和 UID 区分新邮件。
 
 ## 3. 持续扩展接入口
 

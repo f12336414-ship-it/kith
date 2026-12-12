@@ -3,6 +3,7 @@ import { getEmailProviderPreset } from '../../contracts/email-presets.js';
 import type {
   EmailAccountConfig,
   EmailAccountSummary,
+  EmailInboxCursor,
   EmailListInput,
   EmailMessageDetail,
   EmailPort,
@@ -14,6 +15,7 @@ import type {
 } from '../../contracts/email-types.js';
 import type { SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import { defaultEmailClientFactory, type EmailClientFactory } from './email-client-factory.js';
+import { pollInbox } from './email-inbox.js';
 import {
   closeImapQuietly,
   formatEnvelopeAddresses,
@@ -34,6 +36,12 @@ export class EmailService implements EmailPort {
   listAccounts(): EmailAccountSummary[] {
     const accounts = this.settings.get().emails ?? [];
     return accounts.map((acc) => toAccountSummary(acc, this.secrets));
+  }
+
+  pollInbox(accountId: string, cursor?: EmailInboxCursor) {
+    const { account, password } = this.resolveAccountWithPassword(accountId);
+    const client = this.factory.createImapClient(account, password, this.resolveProxy(account));
+    return pollInbox(client, account, cursor);
   }
 
   async listMessages(input: EmailListInput) {
@@ -248,11 +256,10 @@ export class EmailService implements EmailPort {
     }
     const q = selector?.trim().toLowerCase();
     if (!q) return accounts.find((a) => a.isDefault) ?? accounts[0];
-    const exact = accounts.find(
-      (a) => a.id.toLowerCase() === q || a.email.toLowerCase() === q || a.label.toLowerCase() === q
-    );
-    if (exact) return exact;
-    const partial = accounts.filter((a) => a.label.toLowerCase().includes(q) || a.email.toLowerCase().includes(q));
+    const byId = accounts.find((a) => a.id.toLowerCase() === q);
+    if (byId) return byId;
+    const exact = accounts.filter((a) => a.email.toLowerCase() === q || a.label.toLowerCase() === q);
+    const partial = exact.length ? exact : accounts.filter((a) => a.label.toLowerCase().includes(q) || a.email.toLowerCase().includes(q));
     if (partial.length === 1) return partial[0];
     if (partial.length > 1) {
       throw new Error(`邮箱匹配不唯一 (${partial.map((p) => p.email).join(', ')})，请指定完整邮箱地址或 ID。`);
