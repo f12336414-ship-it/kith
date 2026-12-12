@@ -581,3 +581,5 @@ dialog.modal-browser { width: min(960px, 95vw); max-height: 92vh; }
 .chat-task-title { font-weight: 600; color: var(--text-main); white-space: nowrap; flex-shrink: 0; max-width: 42%; overflow: hidden; text-overflow: ellipsis; }
 .chat-task-detail { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 @keyframes kithPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.85); } }
+.md-img-wrap { display: block; margin: 8px 0; }
+.md-inline-img { display: block; max-width: min(360px, 100%); max-height: 360px; object-fit: contain; border-radius: 10px; border: 1px solid var(--border); background: #fff; cursor: zoom-in; }

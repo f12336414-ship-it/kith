@@ -17,6 +17,7 @@ import type {
 } from '../../contracts/ports.js';
 import { SqliteArchive } from './sqlite-archive.js';
 import { SqliteArtifactStore, readDbStats } from './sqlite-artifacts.js';
+import { rewriteInlineImageLinks } from './inline-media.js';
 import { SqliteChatStore } from './sqlite-chat-store.js';
 import { SqliteEvolutionStore } from './sqlite-evolution-store.js';
 import { SqliteMemoryStore } from './sqlite-memory-store.js';
@@ -103,6 +104,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     },
     offloadArtifact: (id, filename, content) => artifacts.offloadArtifact(id, filename, content),
     offloadArtifactBinary: (id, filename, data) => artifacts.offloadArtifactBinary(id, filename, data),
+    rewriteInlineImages: (text, ownerId) => rewriteInlineImageLinks(text, { workspaceDir, artifacts, ownerId }),
     readArtifact: (relPath) => artifacts.readArtifact(relPath),
     getDbStats: () => readDbStats(db, dbPath),
   };

@@ -81,10 +81,12 @@ export function redactedStream(emit: (delta: string) => void) {
 }
 
 export function saveChatReply(deps: { messageRepo: MessageRepo; maintenance: MaintenancePort },
-  sessionId: string, scopeId: string, assistantMsgId: string, safeReply: string): void {
-  const artifactPath = shouldOffloadArtifact(safeReply) ? deps.maintenance.offloadArtifact(sessionId, `${assistantMsgId}.md`, safeReply) : undefined;
+  sessionId: string, scopeId: string, assistantMsgId: string, safeReply: string): string {
+  const finalReply = deps.maintenance.rewriteInlineImages ? deps.maintenance.rewriteInlineImages(safeReply, assistantMsgId) : safeReply;
+  const artifactPath = shouldOffloadArtifact(finalReply) ? deps.maintenance.offloadArtifact(sessionId, `${assistantMsgId}.md`, finalReply) : undefined;
   deps.messageRepo.append({
     id: assistantMsgId, sessionId, scopeId, role: 'assistant',
-    content: artifactPath ? `${safeReply.slice(0, 1200)}\n\n[Full output offloaded to ${artifactPath}]` : safeReply, artifactPath, createdAt: new Date().toISOString(),
-  }, safeReply);
+    content: artifactPath ? `${finalReply.slice(0, 1200)}\n\n[Full output offloaded to ${artifactPath}]` : finalReply, artifactPath, createdAt: new Date().toISOString(),
+  }, finalReply);
+  return finalReply;
 }

@@ -49,5 +49,9 @@ function inlineFmt(text) {
   return text
     .replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    .replace(
+      /!\[([^\]]*)\]\((\/api\/artifacts\?path=[^)\s"'<>]+?(?:&amp;|&)raw=1)\)/g,
+      '<span class="md-img-wrap"><img class="md-inline-img" src="$2" alt="$1" loading="lazy" data-preview-src="$2" data-preview-title="$1" /></span>'
+    )
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/api\/artifacts\?path=[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
 }

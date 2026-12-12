@@ -243,20 +243,20 @@ export class ChatLane {
 
       const incomplete = !isNormalStop(result);
       const safeReply = redactSecrets(incomplete ? '[输出未完成] ' + result.text.trim() : result.text.trim() || `我在 L0 只读对话轨无法执行被拦截的操作（${this.deniedToolsInTurn.join(', ') || '无权限工具'}）。如需操作外部系统或写文件，请让我派发到后台 Task Lane。`);
-      saveChatReply(this.deps, entry.handle.sessionId, scopeId, assistantMsgId, safeReply);
+      const finalReply = saveChatReply(this.deps, entry.handle.sessionId, scopeId, assistantMsgId, safeReply);
       recordUsage(this.deps.billing, {
         lane: 'chat', engine: this.deps.engine.name, model: result.model, billingMode: this.deps.engine.name.startsWith('acp:') ? 'acp_subscription' : 'api_token',
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: 1, toolCalls: result.toolCalls, durationMs: result.durationMs,
       }, assistantMsgId);
 
-      const traceUrl = tracker.finalize(this.deps.engine.name, historyContent || cleanInput, safeReply, result, undefined, assembledPrompt);
+      const traceUrl = tracker.finalize(this.deps.engine.name, historyContent || cleanInput, finalReply, result, undefined, assembledPrompt);
       this.deps.eventBus.emit('chat.done', {
-        sessionId: entry.handle.sessionId, scopeId, taskId, messageId: assistantMsgId, content: safeReply, stopReason: result.stopReason, traceId: tracker.traceId, traceUrl,
+        sessionId: entry.handle.sessionId, scopeId, taskId, messageId: assistantMsgId, content: finalReply, stopReason: result.stopReason, traceId: tracker.traceId, traceUrl,
         durationMs: result.durationMs, ttftMs: result.ttftMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens, thoughtTokens: result.thoughtTokens, model: result.model,
       });
 
       entry.turnsInSession += 1;
-      entry.charsInSession += cleanInput.length + safeReply.length + persisted.length * 600;
+      entry.charsInSession += cleanInput.length + finalReply.length + persisted.length * 600;
       if (incomplete) await this.pool.resetScope(scopeId, 'incomplete turn');
       else if (shouldRotateSession(entry.turnsInSession, entry.charsInSession, this.slots)) {
         this.ctxMgr.compactScope(scopeId, false);
@@ -267,7 +267,7 @@ export class ChatLane {
           });
         } catch { await this.pool.resetScope(scopeId, 'Context budget reached; compacted'); }
       }
-      return safeReply;
+      return finalReply;
     } catch (err) {
       if (this.pool.getEntry(scopeId) === entry) await this.pool.resetScope(scopeId, 'chat failed');
       const message = redactSecrets(err instanceof Error ? err.message : String(err));

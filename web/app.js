@@ -1045,6 +1045,12 @@ function connectEvents() {
 
 connectEvents();
 
+document.addEventListener('click', (e) => {
+  const img = e.target?.closest?.('img.md-inline-img');
+  if (!img) return;
+  openPreview(img.dataset.previewTitle || img.alt || '图片预览', img.dataset.previewSrc || img.src, 'image');
+});
+
 Promise.all([refreshHistory(), refreshScopes(), refreshApprovals(), hydrateActiveChatTasks(), workView.refresh(), refreshMemory(), refreshOps(), refreshStatus()])
   .then(([, , requests]) => {
     if (requests?.length && !$('settings-dialog').open && !$('preview-dialog').open && !$('login-dialog').open) {

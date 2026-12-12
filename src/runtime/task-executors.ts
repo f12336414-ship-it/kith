@@ -18,7 +18,7 @@ import { formatScopedLessonsSection, stripWorkstreamNextBlock } from './workstre
 interface ExecutionServices {
   workspaceDir: string;
   billing: BillingRecorderPort;
-  maintenance: Pick<MaintenancePort, 'offloadArtifact'>;
+  maintenance: Pick<MaintenancePort, 'offloadArtifact' | 'rewriteInlineImages'>;
   taskRepo: Pick<TaskRepo, 'updateCheckpoint'>;
   eventBus: EventBusPort;
   observability?: ObservabilityPort;
@@ -168,6 +168,7 @@ export async function executeWorkerTask(
       `Use these Task Lane capabilities: ${deps.taskToolNames?.join(', ') || 'kith-core tools'}.`,
       'Use native tools and existing CLI/API capabilities first. Use browser automation for browser-only workflows. Request login with waitForCompletion=true for required QR codes, credentials or CAPTCHA.',
       'All isolated commands, external email sends and changes outside your work area require their own approval. Use the provided Kith tools for internal data, credentials and configuration.',
+      'When sharing screenshots or QR codes for the user to view or scan, save them under workspace/artifacts/ and embed Markdown image syntax ![description](/api/artifacts?path=<relPath>&raw=1) instead of raw file:// paths.',
       `Keep tool calls under ${maxToolSteps} distinct calls. Prefer targeted reads over redundant searches and large outputs.`,
       ...(localTools && localTools !== 'none' ? [`Installed Local CLIs (reuse directly): ${localTools}`] : []),
       ...workerInstructions(task, payload, deps),
@@ -249,7 +250,8 @@ export async function executeWorkerTask(
       inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns, toolCalls: result.toolCalls,
       durationMs: result.durationMs,
     });
-    const rawOutput = redactSecrets(result.text);
+    const redacted = redactSecrets(result.text);
+    const rawOutput = deps.maintenance.rewriteInlineImages ? deps.maintenance.rewriteInlineImages(redacted, task.id) : redacted;
     const summary = task.kind === 'workstream-step' ? stripWorkstreamNextBlock(rawOutput) : rawOutput;
     const failure = workerFailure(result, budgetStopped, signal, promptError);
     const artifactPath = saveOutput(deps, task.id, 'result.md', rawOutput);
