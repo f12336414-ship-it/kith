@@ -19,7 +19,8 @@ import {
   buildDeterministicScopeSummary,
   selectRecentTailByBudget,
 } from '../kernel/context-budget.js';
-import { redactSecrets } from '../kernel/dlp.js';
+import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
+import { stripWorkstreamNextBlock } from './workstream-protocol.js';
 import { runContextExpand, runContextSearch } from './chat-context-lookup.js';
 
 const IDLE_SOFT_SPLIT_MS = 2 * 60 * 60 * 1000;
@@ -185,17 +186,24 @@ export class ChatContextManager implements ContextLookupPort {
     return out;
   }
 
-  recordTaskReceiptToScope(receipt: TaskReceipt): string | null {
+  recordTaskReceiptToScope(receipt: TaskReceipt, rawOutput?: string): string | null {
     const slug = parseWorkstreamScopeSlug(receipt.scopeId) ?? this.deps.findWorkstreamByTaskId?.(receipt.taskId);
     if (!slug) return null;
     const scopeId = workstreamScopeId(slug);
     const id = `task-receipt-${receipt.taskId}`;
     if (this.deps.messageRepo.getById?.(id)) return scopeId;
+    const header = `[后台任务回执 ${receipt.taskId} | ${receipt.status}]`;
+    const answer = rawOutput && receipt.status === 'done' ? stripWorkstreamNextBlock(rawOutput) : '';
+    const issues = receipt.platformIssues?.map(s => `【${s.platform}·${s.status === 'blocked' ? '受阻' : '失败'}】${s.detail}`).join('\n');
+    const body = answer && issues ? issues + '\n\n' + answer : answer || receipt.summary;
+    const full = redactSecrets(header + '\n\n' + body);
+    const artifactPath = receipt.artifactPath ?? (shouldOffloadArtifact(full)
+      ? this.deps.maintenance.offloadArtifact(receipt.taskId, 'receipt.md', redactSecrets(body)) : undefined);
     this.deps.messageRepo.append({
       id, sessionId: 'task-receipt', scopeId, role: 'system',
-      content: redactSecrets(`[后台任务回执 ${receipt.taskId} | ${receipt.status}] ${receipt.summary}`),
-      artifactPath: receipt.artifactPath, createdAt: receipt.finishedAt || new Date().toISOString(),
-    });
+      content: artifactPath ? redactSecrets(header + '\n\n' + receipt.summary) : full,
+      artifactPath, createdAt: receipt.finishedAt || new Date().toISOString(),
+    }, full);
     return scopeId;
   }
 

@@ -1,3 +1,4 @@
+import { createWorkChat, renderWorkMessage, workChatText } from './work-chat.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { classifyWorkerMood } from './office-desk-scene.js';
 
@@ -60,9 +61,18 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
   let currentTab = 'activity';
   let latestDetail = null;
   const traceCache = new Map();
+  let loadVersion = 0;
+  const panel = document.createElement('div');
+  panel.className = 'inspector-content';
+  root.replaceChildren(panel);
+  const chat = createWorkChat({
+    api, showToast, render: () => { if (currentTab === 'chat' && latestDetail) render(); },
+    refresh: slug => slug === currentSlug && load(slug),
+  });
 
   const renderEmpty = () => {
-    root.innerHTML = '<div class="inspector-empty"><strong>👈 选中左侧任意打工人</strong><p class="muted small">右侧会常驻展示 TA 的实时动态、专属聊天记录、执行步骤与产出物。</p></div>';
+    chat.syncForm(root, null);
+    panel.innerHTML = '<div class="inspector-empty"><strong>👈 选中左侧任意打工人</strong><p class="muted small">右侧会常驻展示 TA 的实时动态、专属聊天记录、执行步骤与产出物。</p></div>';
   };
 
   const renderActivity = (detail) => {
@@ -92,21 +102,12 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
     const summaryHtml = detail.scopeSummary
       ? `<details class="work-details"><summary>较早对话压缩摘要 (${escapeHtml(fmtTime(detail.scopeSummaryUpdatedAt))})</summary><div class="work-details-body"><pre class="trace-raw">${escapeHtml(detail.scopeSummary)}</pre></div></details>`
       : '';
-    if (!msgs.length) {
+    const pending = chat.pendingHtml(currentSlug, msgs);
+    if (!msgs.length && !pending) {
       return `${summaryHtml}<p class="muted small">这个打工人还没和你在工位单独聊过。直接在下方发一句消息，以后都会存在这里。</p>`;
     }
-    const listHtml = msgs.map((m) => {
-      const roleLabel = m.role === 'user' ? '老板' : m.role === 'assistant' ? '打工人回复' : '工位回执';
-      const body = m.role === 'assistant' ? `<div class="md-body">${renderMarkdown(m.content)}</div>` : `<div>${escapeHtml(m.content)}</div>`;
-      const artBtn = m.artifactPath ? `<button type="button" class="btn btn-sm" data-insp-art="${escapeHtml(m.artifactPath)}">查看完整附件</button>` : '';
-      return `
-        <div class="drawer-chat-msg role-${escapeHtml(m.role)}">
-          <div class="drawer-chat-meta"><strong>${roleLabel}</strong><span>${escapeHtml(fmtTime(m.createdAt))}</span></div>
-          ${body}
-          ${artBtn ? `<div class="row-actions">${artBtn}</div>` : ''}
-        </div>`;
-    }).join('');
-    return `${summaryHtml}<div class="drawer-chat-list">${listHtml}</div>`;
+    const listHtml = msgs.map(m => renderWorkMessage(m, fmtTime(m.createdAt))).join('');
+    return `${summaryHtml}<div class="drawer-chat-list">${listHtml}${pending}</div>`;
   };
 
   const renderRuns = (detail) => {
@@ -160,7 +161,10 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
           ? renderRuns(latestDetail)
           : renderPlan(latestDetail);
 
-    root.innerHTML = `
+    const prev = panel.querySelector('.inspector-body[data-chat]');
+    const scrollTop = prev?.scrollTop ?? 0;
+    const follow = !prev || prev.scrollHeight - prev.clientHeight - scrollTop < 32;
+    panel.innerHTML = `
       <div class="inspector-head">
         <div class="inspector-title-wrap">
           <div class="work-title-row">
@@ -185,12 +189,10 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
         <button type="button" role="tab" class="work-tab" data-insp-tab="runs" aria-selected="${currentTab === 'runs'}">执行步骤 (${(ws.recentRuns || []).length})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="plan" aria-selected="${currentTab === 'plan'}">计划与产出</button>
       </div>
-      <div class="inspector-body">${tabHtml}</div>
-      ${currentTab === 'chat' ? `
-        <form id="work-inspector-chat-form" class="drawer-chat-foot">
-          <input id="work-inspector-chat-input" type="text" placeholder="直接给「${escapeHtml(ws.title)}」工位发指令..." />
-          <button type="submit" class="btn btn-primary btn-sm">发送</button>
-        </form>` : ''}`;
+      <div class="inspector-body" ${currentTab === 'chat' ? 'data-chat' : ''}>${tabHtml}</div>`;
+    chat.syncForm(root, currentTab === 'chat' ? ws : null, latestDetail.chatMessages || []);
+    const body = panel.querySelector('[data-chat]');
+    if (body) body.scrollTop = follow ? body.scrollHeight : scrollTop;
 
     root.querySelectorAll('[data-insp-tab]').forEach((b) => b.addEventListener('click', () => {
       currentTab = b.dataset.inspTab;
@@ -213,22 +215,13 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
       const name = b.dataset.inspName || rel;
       if (b.dataset.inspKind === 'image') return openPreview(name, `/api/artifacts?path=${encodeURIComponent(rel)}&raw=1`, 'image');
       const d = await api(`/api/artifacts?path=${encodeURIComponent(rel)}`);
+      if (b.hasAttribute('data-insp-chat')) return openPreview('完整回复', workChatText(d.content), 'markdown');
       openPreview(name, d.content, rel.endsWith('.md') ? 'markdown' : 'text');
     }));
     root.querySelectorAll('[data-insp-skill]').forEach((b) => b.addEventListener('click', async () => {
       const { skill } = await api(`/api/skills?id=${encodeURIComponent(b.dataset.inspSkill)}`);
       openPreview(`SOP 技能：${skill.name}`, skill.content, 'markdown');
     }));
-    root.querySelector('#work-inspector-chat-form')?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const inp = root.querySelector('#work-inspector-chat-input');
-      const text = inp?.value.trim();
-      if (!text || !currentSlug) return;
-      inp.value = '';
-      await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ text, scopeId: `ws:${currentSlug}` }) });
-      showToast('已发送到该工位对话，回复后自动刷新');
-      setTimeout(() => { if (currentSlug) void load(currentSlug); }, 800);
-    });
   };
 
   async function toggleTrace(taskId, forceOpen = false) {
@@ -242,8 +235,9 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
   }
 
   async function load(slug) {
+    const version = ++loadVersion;
     const { detail } = await api(`/api/workstreams/${encodeURIComponent(slug)}/detail`);
-    if (currentSlug !== slug) return;
+    if (currentSlug !== slug || loadVersion !== version) return;
     latestDetail = detail;
     render();
   }
@@ -256,7 +250,12 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
       const changed = currentSlug !== slug;
       currentSlug = slug;
       if (tab) currentTab = tab;
-      if (changed) traceCache.clear();
+      if (changed) {
+        traceCache.clear();
+        latestDetail = null;
+        chat.syncForm(root, null);
+        panel.innerHTML = '<div class="inspector-empty" role="status">正在加载工位…</div>';
+      }
       if (!slug) { latestDetail = null; return renderEmpty(); }
       await load(slug);
     },

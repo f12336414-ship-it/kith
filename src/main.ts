@@ -166,7 +166,7 @@ async function bootstrap(): Promise<void> {
   const taskCompletion = new TaskCompletionCoordinator({
     eventBus, outbox: storage.tasks, readArtifact: (file) => storage.maintenance.readArtifact(file),
     deliverWorkerReceipt: (task, receipt, raw) => {
-      const scope = chatContext.recordTaskReceiptToScope(receipt);
+      const scope = chatContext.recordTaskReceiptToScope(receipt, raw);
       if (scope) chatLane.invalidateScope(scope);
       workstreamRuntime.onTaskCompleted(task, receipt, raw);
     },
