@@ -51,6 +51,7 @@ import { ChatContextManager } from './runtime/chat-context-manager.js';
 import { projectSlug } from './kernel/project-slug.js';
 import { ChatLane } from './runtime/chat-lane.js';
 import { DoctorService } from './runtime/doctor.js';
+import { ExternalActionGuard } from './runtime/external-action-guard.js';
 import { createInternalToolHandlers } from './runtime/internal-tool-handlers.js';
 import { LoginPromptManager } from './runtime/login-prompt-manager.js';
 import { LoginResumeCoordinator } from './runtime/login-resume-coordinator.js';
@@ -120,11 +121,13 @@ async function bootstrap(): Promise<void> {
     findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
   });
   const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath);
+  const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
+  actionGuard.reconcileOnStartup(); actionGuard.start();
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
       workspaceDir: WORKSPACE_DIR, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller),
-      email: emailService, contextLookup: chatContext, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
+      email: emailService, contextLookup: chatContext, actionGuard, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     })
   );
@@ -272,7 +275,7 @@ async function bootstrap(): Promise<void> {
     for (const timer of [maintenanceTimer, proactiveTimer]) clearInterval(timer);
     for (const unsub of [unsubChatDone, unsubTaskDone]) unsub();
     signalWatcher.stop();
-    for (const svc of [taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserLauncher]) svc.dispose();
+    for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserLauncher]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), engineRegistry.disposeAll()]);
     storage.close();
     releaseLease();

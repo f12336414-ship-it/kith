@@ -2,22 +2,14 @@ import path from 'node:path';
 import type { PermissionRequest } from '../contracts/types.js';
 import { SENSITIVE_PATH_RE, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
-  'kith_memory_search',
-  'kith_memory_save',
-  'kith_dispatch_task',
-  'kith_inspect_task',
-  'kith_cancel_task',
-  'kith_read_skill',
-  'kith_save_skill',
-  'kith_schedule_wakeup',
-  'kith_request_login',
-  'kith_email_accounts',
-  'kith_email_list',
-  'kith_email_read',
-  'kith_context_search',
-  'kith_context_expand',
+  'kith_memory_search', 'kith_memory_save', 'kith_dispatch_task', 'kith_inspect_task', 'kith_cancel_task',
+  'kith_read_skill', 'kith_save_skill', 'kith_schedule_wakeup', 'kith_request_login',
+  'kith_email_accounts', 'kith_email_list', 'kith_email_read', 'kith_context_search', 'kith_context_expand',
+  'kith_action_list',
 ]);
-export const DEFAULT_TASK_AUTO_APPROVE_TOOLS = DEFAULT_CHAT_INTERNAL_TOOLS;
+export const DEFAULT_TASK_AUTO_APPROVE_TOOLS: ReadonlySet<string> = new Set([
+  ...DEFAULT_CHAT_INTERNAL_TOOLS, 'kith_action_reserve', 'kith_action_finish',
+]);
 const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
 const FORBIDDEN_WORKSPACE_ROOTS = new Set([
   'config',

@@ -1,0 +1,63 @@
+export type ExternalActionStatus = 'reserved' | 'uncertain' | 'confirmed' | 'failed_safe';
+
+export interface ExternalActionRecord {
+  id: string;
+  taskId?: string;
+  scopeId: string;
+  platform: string;
+  account: string;
+  actionType: string;
+  contentHash: string;
+  title?: string;
+  targetHint?: string;
+  status: ExternalActionStatus;
+  externalId?: string;
+  externalUrl?: string;
+  note?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExternalActionReserveInput {
+  platform: string;
+  account: string;
+  actionType: string;
+  content: string;
+  title?: string;
+  mediaKeys?: string[];
+  targetHint?: string;
+  taskId?: string;
+  scopeId?: string;
+}
+
+export interface ExternalActionReserveResult {
+  allowed: boolean;
+  actionId?: string;
+  status: ExternalActionStatus;
+  existing?: ExternalActionRecord;
+  reason?: string;
+}
+
+export interface ExternalActionFinishInput {
+  actionId: string;
+  status: 'confirmed' | 'uncertain' | 'failed_safe';
+  externalId?: string;
+  externalUrl?: string;
+  note?: string;
+}
+
+export interface ExternalActionListQuery {
+  platform?: string;
+  account?: string;
+  status?: ExternalActionStatus;
+  limit?: number;
+}
+
+export interface ExternalActionRepo {
+  reserve(entry: Omit<ExternalActionRecord, 'status' | 'externalId' | 'externalUrl' | 'note' | 'createdAt' | 'updatedAt'>): ExternalActionReserveResult;
+  finish(input: ExternalActionFinishInput): ExternalActionRecord | null;
+  getById(actionId: string): ExternalActionRecord | null;
+  listRecent(query?: ExternalActionListQuery): ExternalActionRecord[];
+  markTaskReservedUncertain(taskId: string, note: string): ExternalActionRecord[];
+  markAllReservedUncertain(note: string): ExternalActionRecord[];
+}

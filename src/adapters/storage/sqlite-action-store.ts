@@ -1,0 +1,179 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type {
+  ExternalActionFinishInput,
+  ExternalActionListQuery,
+  ExternalActionRecord,
+  ExternalActionRepo,
+  ExternalActionReserveResult,
+  ExternalActionStatus,
+} from '../../contracts/ports.js';
+
+function mapActionRow(row: Record<string, unknown>): ExternalActionRecord {
+  return {
+    id: String(row.id),
+    taskId: typeof row.task_id === 'string' ? row.task_id : undefined,
+    scopeId: String(row.scope_id ?? 'main'),
+    platform: String(row.platform),
+    account: String(row.account),
+    actionType: String(row.action_type),
+    contentHash: String(row.content_hash),
+    title: typeof row.title === 'string' ? row.title : undefined,
+    targetHint: typeof row.target_hint === 'string' ? row.target_hint : undefined,
+    status: String(row.status) as ExternalActionStatus,
+    externalId: typeof row.external_id === 'string' ? row.external_id : undefined,
+    externalUrl: typeof row.external_url === 'string' ? row.external_url : undefined,
+    note: typeof row.note === 'string' ? row.note : undefined,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function buildBlockedReason(existing: ExternalActionRecord): string {
+  if (existing.status === 'confirmed') {
+    const loc = existing.externalUrl || existing.externalId || 'no URL recorded';
+    return `Already published/confirmed (${loc}); duplicate submit blocked.`;
+  }
+  if (existing.status === 'reserved') {
+    return `Action is currently reserved/in-flight (id=${existing.id}); do not submit concurrently.`;
+  }
+  return `Previous submit ended with uncertain outcome (id=${existing.id}); verify on platform and reconcile before retrying.`;
+}
+
+export class SqliteActionStore implements ExternalActionRepo {
+  constructor(private readonly db: DatabaseSync) {}
+
+  reserve(
+    entry: Omit<ExternalActionRecord, 'status' | 'externalId' | 'externalUrl' | 'note' | 'createdAt' | 'updatedAt'>
+  ): ExternalActionReserveResult {
+    const now = new Date().toISOString();
+    const findStmt = this.db.prepare(
+      `SELECT * FROM external_actions
+       WHERE platform = ? AND account = ? AND action_type = ? AND content_hash = ?
+         AND status IN ('reserved', 'uncertain', 'confirmed')
+       LIMIT 1`
+    );
+    const insStmt = this.db.prepare(
+      `INSERT INTO external_actions
+       (id, task_id, scope_id, platform, account, action_type, content_hash, title, target_hint, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`
+    );
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const active = findStmt.get(entry.platform, entry.account, entry.actionType, entry.contentHash) as Record<string, unknown> | undefined;
+      if (active) {
+        this.db.exec('COMMIT;');
+        const existing = mapActionRow(active);
+        return {
+          allowed: false,
+          actionId: existing.id,
+          status: existing.status,
+          existing,
+          reason: buildBlockedReason(existing),
+        };
+      }
+      insStmt.run(
+        entry.id,
+        entry.taskId ?? null,
+        entry.scopeId || 'main',
+        entry.platform,
+        entry.account,
+        entry.actionType,
+        entry.contentHash,
+        entry.title ?? null,
+        entry.targetHint ?? null,
+        now,
+        now
+      );
+      this.db.exec('COMMIT;');
+      return { allowed: true, actionId: entry.id, status: 'reserved' };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
+  }
+
+  finish(input: ExternalActionFinishInput): ExternalActionRecord | null {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE external_actions
+         SET status = ?, external_id = COALESCE(?, external_id), external_url = COALESCE(?, external_url),
+             note = COALESCE(?, note), updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        input.status,
+        input.externalId ?? null,
+        input.externalUrl ?? null,
+        input.note ?? null,
+        now,
+        input.actionId
+      );
+    if (res.changes === 0) return null;
+    return this.getById(input.actionId);
+  }
+
+  getById(actionId: string): ExternalActionRecord | null {
+    const row = this.db.prepare('SELECT * FROM external_actions WHERE id = ?').get(actionId) as Record<string, unknown> | undefined;
+    return row ? mapActionRow(row) : null;
+  }
+
+  listRecent(query: ExternalActionListQuery = {}): ExternalActionRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (query.platform) {
+      clauses.push('platform = ?');
+      params.push(query.platform.trim().toLowerCase());
+    }
+    if (query.account) {
+      clauses.push('account = ?');
+      params.push(query.account.trim().toLowerCase());
+    }
+    if (query.status) {
+      clauses.push('status = ?');
+      params.push(query.status);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.min(100, Math.max(1, query.limit ?? 30));
+    params.push(limit);
+    return this.db
+      .prepare(`SELECT * FROM external_actions ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
+      .all(...params)
+      .map((r) => mapActionRow(r as Record<string, unknown>));
+  }
+
+  markTaskReservedUncertain(taskId: string, note: string): ExternalActionRecord[] {
+    return this.transitionReserved('WHERE task_id = ? AND status = \'reserved\'', [taskId], note);
+  }
+
+  markAllReservedUncertain(note: string): ExternalActionRecord[] {
+    return this.transitionReserved("WHERE status = 'reserved'", [], note);
+  }
+
+  private transitionReserved(whereSql: string, params: string[], note: string): ExternalActionRecord[] {
+    const now = new Date().toISOString();
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const rows = this.db.prepare(`SELECT * FROM external_actions ${whereSql}`).all(...params) as Array<Record<string, unknown>>;
+      if (rows.length === 0) {
+        this.db.exec('COMMIT;');
+        return [];
+      }
+      this.db
+        .prepare(`UPDATE external_actions SET status = 'uncertain', note = COALESCE(note, ?), updated_at = ? ${whereSql}`)
+        .run(note, now, ...params);
+      const ids = rows.map((r) => String(r.id));
+      const placeholders = ids.map(() => '?').join(', ');
+      const updated = this.db
+        .prepare(`SELECT * FROM external_actions WHERE id IN (${placeholders})`)
+        .all(...ids)
+        .map((r) => mapActionRow(r as Record<string, unknown>));
+      this.db.exec('COMMIT;');
+      return updated;
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
+  }
+}

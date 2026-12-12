@@ -6,6 +6,7 @@ import type {
   ArchivePort,
   ArtifactStorePort,
   EvolutionRepo,
+  ExternalActionRepo,
   MaintenancePort,
   MemoryIndexRepo,
   MessageRepo,
@@ -16,6 +17,7 @@ import type {
   WorkstreamRepo, WorkstreamScheduleRepo,
 } from '../../contracts/ports.js';
 import { SqliteArchive } from './sqlite-archive.js';
+import { SqliteActionStore } from './sqlite-action-store.js';
 import { SqliteArtifactStore, readDbStats } from './sqlite-artifacts.js';
 import { rewriteInlineImageLinks } from './inline-media.js';
 import { SqliteChatStore } from './sqlite-chat-store.js';
@@ -35,6 +37,7 @@ export interface SqliteStorageBundle {
   memory: MemoryIndexRepo;
   usage: UsageRepo;
   approvals: ApprovalRepo;
+  actions: ExternalActionRepo;
   locks: ResourceLockRepo;
   proactive: ProactiveRepo;
   evolution: EvolutionRepo;
@@ -115,6 +118,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     memory: new SqliteMemoryStore(db),
     usage: new SqliteUsageStore(db),
     approvals: runtimeStore,
+    actions: new SqliteActionStore(db),
     locks: runtimeStore,
     proactive: new SqliteProactiveStore(db),
     evolution: new SqliteEvolutionStore(db),

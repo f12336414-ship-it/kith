@@ -1,0 +1,81 @@
+import type {
+  ExternalActionFinishInput,
+  ExternalActionListQuery,
+  ExternalActionReserveInput,
+  InternalToolHandlers,
+  InternalToolSpec,
+  ToolExecutionContext,
+  ToolParamField,
+} from '../../contracts/ports.js';
+
+export type DefineToolFn = (
+  name: string,
+  lane: InternalToolSpec['lane'],
+  description: string,
+  parameters: Record<string, ToolParamField>,
+  handler: (parsed: Record<string, unknown>, context?: ToolExecutionContext) => Promise<unknown>
+) => InternalToolSpec;
+
+export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool: DefineToolFn): InternalToolSpec[] {
+  const specs: InternalToolSpec[] = [];
+
+  if (handlers.actionReserve) {
+    const fn = handlers.actionReserve;
+    specs.push(
+      defineTool(
+        'kith_action_reserve',
+        'task',
+        'MANDATORY pre-publish idempotency guard: reserve a unique external publish/post before clicking publish or calling external APIs. Blocks duplicate or uncertain re-posts.',
+        {
+          platform: { type: 'string', min: 1, description: 'Platform slug, e.g. x, csdn, cnblogs, email' },
+          account: { type: 'string', min: 1, description: 'Account handle or ID, e.g. @MBene99866, smilexmr' },
+          actionType: { type: 'string', min: 1, description: 'Action type, e.g. publish, thread, reply, send' },
+          content: { type: 'string', min: 1, description: 'Full text/body to hash for duplicate detection' },
+          title: { type: 'string', optional: true, description: 'Optional article title or subject' },
+          mediaKeys: { type: 'string_array', min: 1, optional: true, description: 'Optional attached image/media filenames or hashes' },
+          targetHint: { type: 'string', optional: true, description: 'Optional target URL/recipient hint' },
+        },
+        (p, ctx) => fn(p as unknown as ExternalActionReserveInput, ctx)
+      )
+    );
+  }
+
+  if (handlers.actionFinish) {
+    const fn = handlers.actionFinish;
+    specs.push(
+      defineTool(
+        'kith_action_finish',
+        'task',
+        'Finalize a reserved external action after waiting & hard-reloading to verify live state. Use confirmed (with URL/ID), uncertain (never retry automatically), or failed_safe (verified NOT posted).',
+        {
+          actionId: { type: 'string', min: 1, description: 'actionId returned by kith_action_reserve' },
+          status: { type: 'enum', values: ['confirmed', 'uncertain', 'failed_safe'], description: 'Verified outcome state' },
+          externalId: { type: 'string', optional: true, description: 'Confirmed remote post/article/message ID' },
+          externalUrl: { type: 'string', optional: true, description: 'Confirmed live URL on the platform' },
+          note: { type: 'string', optional: true, description: 'Verification details or ambiguity reason' },
+        },
+        (p, ctx) => fn(p as unknown as ExternalActionFinishInput, ctx)
+      )
+    );
+  }
+
+  if (handlers.actionList) {
+    const fn = handlers.actionList;
+    specs.push(
+      defineTool(
+        'kith_action_list',
+        'both',
+        'List recent external publish/send ledger records and reconcile uncertain or confirmed actions.',
+        {
+          platform: { type: 'string', optional: true, description: 'Filter by platform slug' },
+          account: { type: 'string', optional: true, description: 'Filter by account handle' },
+          status: { type: 'enum', values: ['reserved', 'uncertain', 'confirmed', 'failed_safe'], optional: true, description: 'Filter by state' },
+          limit: { type: 'number', integer: true, min: 1, max: 50, optional: true, description: 'Max records to return (default 20)' },
+        },
+        (p) => fn(p as unknown as ExternalActionListQuery)
+      )
+    );
+  }
+
+  return specs;
+}

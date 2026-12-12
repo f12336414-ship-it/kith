@@ -9,6 +9,7 @@ import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js'
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { createChatTaskRoutes } from '../dist/adapters/channels/web-routes-chat-tasks.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { LATEST_SCHEMA_VERSION } from '../dist/adapters/storage/sqlite-migrations.js';
 import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import {
@@ -165,7 +166,7 @@ test('SQLite v1 -> v4 restores scoped task links and full-text indexing atomical
     check.close();
 
     const storage = createSqliteStorage(dbPath, ws, { projectSlug });
-    assert.equal(storage.getSchemaVersion(), 4);
+    assert.equal(storage.getSchemaVersion(), LATEST_SCHEMA_VERSION);
     assert.equal(storage.tasks.getById('a').scopeId, 'ws:alpha');
     assert.equal(storage.tasks.getById('b').scopeId, 'ws:beta');
     assert.match(storage.tasks.getById('c').scopeId, /^ws:work-/);

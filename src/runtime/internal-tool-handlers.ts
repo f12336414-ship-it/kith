@@ -15,6 +15,7 @@ import type {
 } from '../contracts/ports.js';
 import { workstreamScopeId } from '../contracts/context-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
+import type { ExternalActionGuard } from './external-action-guard.js';
 import { resolveSafeSandboxWorkDir } from './permission-policy.js';
 
 export interface ToolHandlerDeps {
@@ -29,6 +30,7 @@ export interface ToolHandlerDeps {
   loginPrompts: LoginPromptPort;
   email?: EmailPort;
   contextLookup?: ContextLookupPort;
+  actionGuard?: ExternalActionGuard;
   getActiveWorkstreamSlug?: () => string | undefined;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
     Promise<{ approved: boolean; reason?: string; release?: () => void }>;
@@ -125,13 +127,23 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
               },
             };
           },
-          emailSend: (input, ctx) => authorized(ctx, 'kith_send_email', input, () => deps.email!.sendEmail(input)),
+          emailSend: (input, ctx) => authorized(ctx, 'kith_send_email', input, () =>
+            deps.actionGuard
+              ? deps.actionGuard.guardEmailSend(input, ctx?.taskId, scope(ctx), () => deps.email!.sendEmail(input))
+              : deps.email!.sendEmail(input)),
         }
       : {}),
     ...(deps.contextLookup
       ? {
           contextSearch: (input, ctx) => deps.contextLookup!.searchContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
           contextExpand: (input, ctx) => deps.contextLookup!.expandContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
+        }
+      : {}),
+    ...(deps.actionGuard
+      ? {
+          actionReserve: async (input, ctx) => deps.actionGuard!.reserve({ ...input, taskId: ctx?.taskId, scopeId: scope(ctx) }),
+          actionFinish: async (input) => deps.actionGuard!.finish(input),
+          actionList: async (query) => deps.actionGuard!.list(query),
         }
       : {}),
   };

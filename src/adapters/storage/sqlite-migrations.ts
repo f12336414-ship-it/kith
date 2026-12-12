@@ -116,6 +116,36 @@ const MIGRATIONS: SqliteMigration[] = [
       `);
     },
   },
+  {
+    version: 5,
+    name: 'external_actions_ledger',
+    apply(db) {
+      db.exec(`
+        CREATE TABLE external_actions (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          scope_id TEXT NOT NULL DEFAULT 'main',
+          platform TEXT NOT NULL,
+          account TEXT NOT NULL,
+          action_type TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          title TEXT,
+          target_hint TEXT,
+          status TEXT NOT NULL,
+          external_id TEXT,
+          external_url TEXT,
+          note TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_external_actions_active
+          ON external_actions(platform, account, action_type, content_hash)
+          WHERE status IN ('reserved', 'uncertain', 'confirmed');
+        CREATE INDEX idx_external_actions_task ON external_actions(task_id, status);
+        CREATE INDEX idx_external_actions_recent ON external_actions(platform, updated_at DESC);
+      `);
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

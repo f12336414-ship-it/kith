@@ -169,6 +169,7 @@ export async function executeWorkerTask(
       'Use native tools and existing CLI/API capabilities first. Use browser automation for browser-only workflows. Request login with waitForCompletion=true for required QR codes, credentials or CAPTCHA.',
       'All isolated commands, external email sends and changes outside your work area require their own approval. Use the provided Kith tools for internal data, credentials and configuration.',
       'When sharing screenshots or QR codes for the user to view or scan, save them under workspace/artifacts/ and embed Markdown image syntax ![description](/api/artifacts?path=<relPath>&raw=1) instead of raw file:// paths.',
+      'External Action Idempotency (MANDATORY): Before any external publish/post/submit (X, CSDN, cnblogs, etc.), ALWAYS call kith_action_reserve first; if allowed=false (confirmed/uncertain/reserved), STOP and reconcile—NEVER re-post. After submitting, wait >=15s and hard-reload/verify live before calling kith_action_finish(confirmed|uncertain|failed_safe). Never blindly retry an uncertain submit.',
       `Keep tool calls under ${maxToolSteps} distinct calls. Prefer targeted reads over redundant searches and large outputs.`,
       ...(localTools && localTools !== 'none' ? [`Installed Local CLIs (reuse directly): ${localTools}`] : []),
       ...workerInstructions(task, payload, deps),

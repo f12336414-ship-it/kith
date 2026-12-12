@@ -41,10 +41,18 @@ import type {
   EmailSendInput,
   EmailSendResult,
 } from './email-types.js';
+import type {
+  ExternalActionFinishInput,
+  ExternalActionListQuery,
+  ExternalActionRecord,
+  ExternalActionReserveInput,
+  ExternalActionReserveResult,
+} from './external-action-types.js';
 import type { TaskCancellation, ToolExecutionContext } from './runtime-ports.js';
 export type { BrowserLauncherPort, ObservabilityUiPort } from './web-ports.js';
 export * from './context-types.js';
 export * from './email-types.js';
+export * from './external-action-types.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
 
@@ -207,6 +215,9 @@ export interface InternalToolHandlers {
     hits: ContextSearchHit[];
   }>;
   contextExpand?: (input: ContextExpandInput, context?: ToolExecutionContext) => Promise<ContextExpandResult>;
+  actionReserve?: (input: ExternalActionReserveInput, context?: ToolExecutionContext) => Promise<ExternalActionReserveResult>;
+  actionFinish?: (input: ExternalActionFinishInput, context?: ToolExecutionContext) => Promise<{ updated: boolean; action: ExternalActionRecord | null }>;
+  actionList?: (query: ExternalActionListQuery) => Promise<{ actions: ExternalActionRecord[] }>;
 }
 
 export interface CapabilityServerPort {
