@@ -264,6 +264,7 @@ async function bootstrap(): Promise<void> {
   await weixinChannel.start();
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (authService.getAuthStatus().authorized) chatLane.warmUp();
+  browserLauncher.warmUp();
   const maintenanceTimer = setInterval(() => {
     try { storage.maintenance.runMaintenance(); storage.archive.archiveOlderThan(90); } catch {}
   }, 12 * 60 * 60 * 1000);

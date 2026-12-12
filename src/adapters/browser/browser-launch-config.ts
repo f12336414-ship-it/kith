@@ -12,11 +12,16 @@ const WINDOWS_HOST_BINARIES = [
   '/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe',
 ];
 
+const DEFAULT_WINDOWS_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
+
 export interface WindowsHostBrowserConfig {
   bin: string | null;
   cdpPort: number;
   profileDir: string;
   proxyUrl?: string;
+  background: boolean;
+  userAgent?: string;
 }
 
 /** Validate an HTTP/HTTPS navigation URL before passing it to Chrome or CDP. */
@@ -50,6 +55,7 @@ export function buildBrowserLaunchArgs(opts: {
   headless?: boolean;
   hideAutomation?: boolean;
   disableDevShm?: boolean;
+  userAgent?: string;
 }): string[] {
   const args = [
     `--remote-debugging-port=${opts.cdpPort}`,
@@ -65,6 +71,7 @@ export function buildBrowserLaunchArgs(opts: {
   } else if (opts.hideAutomation) {
     args.push('--disable-blink-features=AutomationControlled');
   }
+  if (opts.userAgent) args.push(`--user-agent=${opts.userAgent}`);
   if (opts.proxyUrl) {
     args.push(`--proxy-server=${opts.proxyUrl}`, '--proxy-bypass-list=127.0.0.1;localhost');
   }
@@ -108,7 +115,11 @@ export function resolveWindowsHostConfig(env: NodeJS.ProcessEnv = process.env): 
   const profileDir = env.KITH_BROWSER_WIN_PROFILE_DIR?.trim() || resolveWindowsDefaultProfileDir();
   // Never pass WSL's 127.0.0.1:17897 bridge to Windows Chrome; inherit Windows proxy unless explicitly set.
   const proxyUrl = resolveBrowserProxyUrl(env.KITH_BROWSER_WIN_PROXY, {});
-  return { bin: resolveWindowsHostBinary(env), cdpPort, profileDir, proxyUrl };
+  const bgFlag = (env.KITH_BROWSER_WIN_BACKGROUND || '').trim().toLowerCase();
+  const background = bgFlag !== '0' && bgFlag !== 'false';
+  const explicitUa = env.KITH_BROWSER_WIN_UA?.trim();
+  const userAgent = explicitUa || (background ? DEFAULT_WINDOWS_USER_AGENT : undefined);
+  return { bin: resolveWindowsHostBinary(env), cdpPort, profileDir, proxyUrl, background, userAgent };
 }
 
 /** Resolve local Playwright or system Chromium/Chrome binary for same-OS browser mode. */

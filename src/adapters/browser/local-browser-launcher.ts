@@ -26,7 +26,9 @@ function hasLinuxBinary(cmd: string): boolean {
 export class LocalBrowserLauncher implements BrowserLauncherPort {
   private readonly profileDir: string;
   readonly cdpUrl: string;
-  mode: BrowserLaunchMode = (process.platform === 'win32' || isWindowsHostBrowserMode()) ? 'desktop' : 'headless';
+  mode: BrowserLaunchMode = process.platform === 'win32'
+    ? 'desktop'
+    : (isWindowsHostBrowserMode() && !resolveWindowsHostConfig().background ? 'desktop' : 'headless');
   private launchedPid: number | null = null;
   private launchedProxyUrl: string | null = null;
   private xvfbChild: ChildProcess | null = null;
@@ -55,6 +57,12 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       return res.ok;
     } catch {
       return false;
+    }
+  }
+
+  warmUp(): void {
+    if (isWindowsHostBrowserMode()) {
+      void this.ensureRunning().catch(() => undefined);
     }
   }
 
@@ -120,19 +128,25 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
   private async openWindowsHostUrl(safeUrl: string): Promise<BrowserLaunchResult> {
     if (await this.isRunning()) {
       const targetId = await this.openOrFocusTab(safeUrl);
-      return { launched: true, alreadyRunning: true, cdpUrl: this.cdpUrl, targetId, message: '已在 Windows 桌面浏览器中打开目标页面' };
+      const message = this.mode === 'headless'
+        ? '已在 Windows 后台 Chrome 中打开目标页面'
+        : '已在 Windows 桌面浏览器中打开目标页面';
+      return { launched: true, alreadyRunning: true, cdpUrl: this.cdpUrl, targetId, message };
     }
     const started = await this.spawnWindowsHost();
     if (!started.ok) {
       return { launched: false, alreadyRunning: false, cdpUrl: this.cdpUrl, message: started.error! };
     }
     const targetId = await this.openOrFocusTab(safeUrl);
+    const message = this.mode === 'headless'
+      ? 'Windows 后台 Chrome 已就绪，可直接在下方实时窗口操作登录（登录态将持久保留）'
+      : '已自动启动 Windows 原生 Chrome，可直接操作或在下方实时窗口登录（登录态将持久保留）';
     return {
       launched: true,
       alreadyRunning: false,
       cdpUrl: this.cdpUrl,
       targetId,
-      message: '已自动启动 Windows 原生 Chrome，可直接操作或在下方实时窗口登录（登录态将持久保留）',
+      message,
     };
   }
 
@@ -141,15 +155,16 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     if (!cfg.bin) {
       return { ok: false, cdpPort: cfg.cdpPort, error: '未找到 Windows Chrome/Edge，请安装 Chrome 或设置 KITH_BROWSER_WIN_BIN' };
     }
-    this.mode = 'desktop';
+    this.mode = cfg.background ? 'headless' : 'desktop';
     const args = buildBrowserLaunchArgs({
       cdpPort: cfg.cdpPort,
       profileDir: cfg.profileDir,
       url: 'about:blank',
       proxyUrl: cfg.proxyUrl,
-      headless: false,
-      hideAutomation: true,
+      headless: cfg.background,
+      hideAutomation: !cfg.background,
       disableDevShm: false,
+      userAgent: cfg.userAgent,
     });
     const ok = await this.spawnAndWaitForCdp(cfg.bin, args, undefined, cfg.proxyUrl ?? '', 12_000);
     return ok
