@@ -170,6 +170,9 @@ export async function executeWorkerTask(
       'All isolated commands, external email sends and changes outside your work area require their own approval. Use the provided Kith tools for internal data, credentials and configuration.',
       'When sharing screenshots or QR codes for the user to view or scan, save them under workspace/artifacts/ and embed Markdown image syntax ![description](/api/artifacts?path=<relPath>&raw=1) instead of raw file:// paths.',
       'External Action Idempotency (MANDATORY): Before any external publish/post/submit (X, CSDN, cnblogs, etc.), ALWAYS call kith_action_reserve first; if allowed=false (confirmed/uncertain/reserved), STOP and reconcile—NEVER re-post. After submitting, wait >=15s and hard-reload/verify live before calling kith_action_finish(confirmed|uncertain|failed_safe). Never blindly retry an uncertain submit.',
+      ...(process.env.KITH_BROWSER_MODE?.trim().toLowerCase() === 'windows-host'
+        ? ['Browser File Upload (Windows Host): The active Chrome runs natively on Windows. Before passing any WSL path (/home/...) to browser-use file upload inputs, convert it via wslpath -w <path> (e.g. \\\\wsl.localhost\\Ubuntu\\...).']
+        : []),
       `Keep tool calls under ${maxToolSteps} distinct calls. Prefer targeted reads over redundant searches and large outputs.`,
       ...(localTools && localTools !== 'none' ? [`Installed Local CLIs (reuse directly): ${localTools}`] : []),
       ...workerInstructions(task, payload, deps),

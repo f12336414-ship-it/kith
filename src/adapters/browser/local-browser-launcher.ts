@@ -1,58 +1,19 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { BrowserLauncherPort } from '../../contracts/ports.js';
-import type { BrowserLaunchMode } from '../../contracts/web-ports.js';
 import type { BrowserLaunchResult } from '../../contracts/runtime-types.js';
+import type { BrowserLaunchMode } from '../../contracts/web-ports.js';
+import {
+  buildBrowserLaunchArgs,
+  isWindowsHostBrowserMode,
+  resolveBrowserProxyUrl,
+  resolveLocalBrowserBinary,
+  resolveWindowsHostConfig,
+  validateHttpUrl,
+} from './browser-launch-config.js';
 
-const ALLOWED_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:']);
-
-function validateHttpUrl(raw: string): string {
-  const parsed = new URL(raw.trim());
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
-  }
-  return parsed.toString();
-}
-
-export function resolveBrowserProxyUrl(configured?: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const raw = configured?.trim() || env.HTTPS_PROXY?.trim() || env.HTTP_PROXY?.trim()
-    || env.ALL_PROXY?.trim() || env.https_proxy?.trim() || env.http_proxy?.trim() || env.all_proxy?.trim();
-  if (!raw) return undefined;
-  try {
-    const parsed = new URL(raw);
-    return ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol) ? raw : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function buildBrowserLaunchArgs(opts: {
-  cdpPort: number;
-  profileDir: string;
-  url: string;
-  proxyUrl?: string;
-  headless?: boolean;
-}): string[] {
-  const args = [
-    `--remote-debugging-port=${opts.cdpPort}`,
-    '--remote-debugging-address=127.0.0.1',
-    `--user-data-dir=${opts.profileDir}`,
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-dev-shm-usage',
-    '--window-size=1180,820',
-  ];
-  if (opts.headless) {
-    args.push('--headless=new', '--disable-blink-features=AutomationControlled');
-  }
-  if (opts.proxyUrl) {
-    args.push(`--proxy-server=${opts.proxyUrl}`, '--proxy-bypass-list=127.0.0.1;localhost');
-  }
-  args.push(opts.url);
-  return args;
-}
+export { buildBrowserLaunchArgs, resolveBrowserProxyUrl };
 
 function hasLinuxBinary(cmd: string): boolean {
   try {
@@ -65,7 +26,7 @@ function hasLinuxBinary(cmd: string): boolean {
 export class LocalBrowserLauncher implements BrowserLauncherPort {
   private readonly profileDir: string;
   readonly cdpUrl: string;
-  mode: BrowserLaunchMode = process.platform === 'win32' ? 'desktop' : 'headless';
+  mode: BrowserLaunchMode = (process.platform === 'win32' || isWindowsHostBrowserMode()) ? 'desktop' : 'headless';
   private launchedPid: number | null = null;
   private launchedProxyUrl: string | null = null;
   private xvfbChild: ChildProcess | null = null;
@@ -99,6 +60,8 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
 
   async openUrl(rawUrl: string): Promise<BrowserLaunchResult> {
     const safeUrl = validateHttpUrl(rawUrl);
+    if (isWindowsHostBrowserMode()) return this.openWindowsHostUrl(safeUrl);
+
     const proxyUrl = resolveBrowserProxyUrl(this.getProxyUrl?.());
     if (await this.isRunning()) {
       if (this.launchedProxyUrl !== null && this.launchedProxyUrl !== (proxyUrl ?? '') && this.launchedPid) {
@@ -115,7 +78,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       }
     }
 
-    const bin = this.resolveBinary();
+    const bin = resolveLocalBrowserBinary();
     if (!bin) {
       return {
         launched: false,
@@ -136,7 +99,6 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       env.all_proxy = proxyUrl;
     }
     const headless = await this.configureDisplayMode(env);
-
     const args = buildBrowserLaunchArgs({ cdpPort: this.cdpPort, profileDir: this.profileDir, url: 'about:blank', proxyUrl, headless });
     const child = spawn(bin, args, { detached: true, stdio: 'ignore', env });
     let launchError: Error | undefined;
@@ -161,6 +123,62 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       alreadyRunning: false,
       cdpUrl: this.cdpUrl,
       message: launchError ? '无法启动配置的浏览器程序' : '浏览器已拉起但调试端口暂未就绪，请稍候点击「重新连接」',
+    };
+  }
+
+  private async openWindowsHostUrl(safeUrl: string): Promise<BrowserLaunchResult> {
+    if (await this.isRunning()) {
+      const targetId = await this.openOrFocusTab(safeUrl);
+      return { launched: true, alreadyRunning: true, cdpUrl: this.cdpUrl, targetId, message: '已在 Windows 桌面浏览器中打开目标页面' };
+    }
+    const cfg = resolveWindowsHostConfig();
+    if (!cfg.bin) {
+      return {
+        launched: false,
+        alreadyRunning: false,
+        cdpUrl: this.cdpUrl,
+        message: '未找到 Windows Chrome/Edge，请安装 Chrome 或设置 KITH_BROWSER_WIN_BIN',
+      };
+    }
+
+    this.mode = 'desktop';
+    const args = buildBrowserLaunchArgs({
+      cdpPort: cfg.cdpPort,
+      profileDir: cfg.profileDir,
+      url: 'about:blank',
+      proxyUrl: cfg.proxyUrl,
+      headless: false,
+      hideAutomation: true,
+      disableDevShm: false,
+    });
+    const child = spawn(cfg.bin, args, { detached: true, stdio: 'ignore' });
+    let launchError: Error | undefined;
+    child.once('error', (err) => { launchError = err; });
+    this.launchedPid = child.pid ?? null;
+    this.launchedProxyUrl = cfg.proxyUrl ?? '';
+    child.unref();
+
+    const deadline = Date.now() + 12_000;
+    while (!launchError && Date.now() < deadline) {
+      if (await this.isRunning()) {
+        const targetId = await this.openOrFocusTab(safeUrl);
+        return {
+          launched: true,
+          alreadyRunning: false,
+          cdpUrl: this.cdpUrl,
+          targetId,
+          message: '已自动启动 Windows 原生 Chrome，可直接操作或在下方实时窗口登录（登录态将持久保留）',
+        };
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return {
+      launched: false,
+      alreadyRunning: false,
+      cdpUrl: this.cdpUrl,
+      message: launchError
+        ? `无法启动 Windows Chrome (${launchError.message})`
+        : `Windows Chrome 已拉起但未能通过 wsl-cdp-bridge 连接到端口 ${cfg.cdpPort}，请检查 wsl-cdp-bridge 服务状态`,
     };
   }
 
@@ -232,41 +250,5 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     const tab = (await res.json()) as { id?: string };
     if (!tab.id) throw new Error('内置浏览器未返回目标标签');
     return tab.id;
-  }
-
-  private resolveBinary(): string | null {
-    const explicit = process.env.KITH_BROWSER_BIN?.trim();
-    if (explicit && fs.existsSync(explicit)) return explicit;
-
-    const pwRoot = process.env.PLAYWRIGHT_BROWSERS_PATH?.trim() || path.join(os.homedir(), '.cache', 'ms-playwright');
-    if (fs.existsSync(pwRoot)) {
-      const dirs = fs.readdirSync(pwRoot)
-        .filter((d) => /^chromium-\d+$/.test(d))
-        .sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
-      for (const dir of dirs) {
-        const candidates = process.platform === 'win32'
-          ? [path.join(pwRoot, dir, 'chrome-win', 'chrome.exe'), path.join(pwRoot, dir, 'chrome-linux64', 'chrome')]
-          : [path.join(pwRoot, dir, 'chrome-linux64', 'chrome'), path.join(pwRoot, dir, 'chrome-linux', 'chrome')];
-        for (const c of candidates) {
-          if (fs.existsSync(c)) return c;
-        }
-      }
-    }
-
-    if (process.platform === 'win32') {
-      const winCandidates = [
-        path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google\\Chrome\\Application\\chrome.exe'),
-        path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'),
-      ];
-      return winCandidates.find((c) => fs.existsSync(c)) ?? null;
-    }
-
-    for (const cmd of ['google-chrome', 'chromium', 'chromium-browser']) {
-      try {
-        const found = execFileSync('which', [cmd], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-        if (found) return found.split(/\r?\n/)[0];
-      } catch {}
-    }
-    return null;
   }
 }

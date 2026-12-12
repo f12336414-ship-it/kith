@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CdpLiveView } from '../dist/adapters/browser/cdp-live-view.js';
 import { buildBrowserLaunchArgs } from '../dist/adapters/browser/local-browser-launcher.js';
+import { isWindowsHostBrowserMode, resolveWindowsHostConfig } from '../dist/adapters/browser/browser-launch-config.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { createBrowserRoutes } from '../dist/adapters/channels/web-routes-browser.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
@@ -139,6 +140,46 @@ test('buildBrowserLaunchArgs appends headless flags when headless=true and keeps
   assert.equal(args.includes('--disable-blink-features=AutomationControlled'), true);
   assert.equal(args.includes('--proxy-server=http://127.0.0.1:17897'), true);
   assert.equal(args.at(-1), 'https://x.com/');
+});
+
+test('buildBrowserLaunchArgs desktop hideAutomation mode omits headless and dev-shm flags', () => {
+  const args = buildBrowserLaunchArgs({
+    cdpPort: 9223,
+    profileDir: 'C:\\Users\\fdl\\AppData\\Local\\Kith\\BrowserProfile',
+    url: 'https://x.com/',
+    headless: false,
+    hideAutomation: true,
+    disableDevShm: false,
+  });
+  assert.equal(args.includes('--headless=new'), false);
+  assert.equal(args.includes('--disable-dev-shm-usage'), false);
+  assert.equal(args.includes('--disable-blink-features=AutomationControlled'), true);
+  assert.equal(args.includes('--remote-debugging-port=9223'), true);
+  assert.equal(args.at(-1), 'https://x.com/');
+});
+
+test('isWindowsHostBrowserMode and resolveWindowsHostConfig isolate WSL proxy env', () => {
+  assert.equal(isWindowsHostBrowserMode({ KITH_BROWSER_MODE: 'windows-host' }, 'linux'), true);
+  assert.equal(isWindowsHostBrowserMode({ KITH_BROWSER_MODE: 'windows-host' }, 'win32'), false);
+  assert.equal(isWindowsHostBrowserMode({ KITH_BROWSER_MODE: 'embedded' }, 'linux'), false);
+
+  const cfgDefault = resolveWindowsHostConfig({
+    HTTP_PROXY: 'http://127.0.0.1:17897',
+    HTTPS_PROXY: 'http://127.0.0.1:17897',
+    KITH_BROWSER_WIN_PROFILE_DIR: 'C:\\KithProfile',
+  });
+  assert.equal(cfgDefault.cdpPort, 9223);
+  assert.equal(cfgDefault.profileDir, 'C:\\KithProfile');
+  assert.equal(cfgDefault.proxyUrl, undefined);
+
+  const cfgCustom = resolveWindowsHostConfig({
+    HTTP_PROXY: 'http://127.0.0.1:17897',
+    KITH_BROWSER_WIN_CDP_PORT: '9225',
+    KITH_BROWSER_WIN_PROXY: 'http://127.0.0.1:7897',
+    KITH_BROWSER_WIN_PROFILE_DIR: 'C:\\CustomProfile',
+  });
+  assert.equal(cfgCustom.cdpPort, 9225);
+  assert.equal(cfgCustom.proxyUrl, 'http://127.0.0.1:7897');
 });
 
 test('CdpLiveView + WebChannel routes enforce auth/allowlist and stream/stop screencast cleanly', async () => {

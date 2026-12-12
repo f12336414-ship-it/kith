@@ -1,0 +1,152 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const ALLOWED_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:']);
+
+const WINDOWS_HOST_BINARIES = [
+  '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
+  '/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+  '/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  '/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe',
+];
+
+export interface WindowsHostBrowserConfig {
+  bin: string | null;
+  cdpPort: number;
+  profileDir: string;
+  proxyUrl?: string;
+}
+
+/** Validate an HTTP/HTTPS navigation URL before passing it to Chrome or CDP. */
+export function validateHttpUrl(raw: string): string {
+  const parsed = new URL(raw.trim());
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
+  }
+  return parsed.toString();
+}
+
+/** Resolve an explicit or environment proxy URL when its protocol is allowed. */
+export function resolveBrowserProxyUrl(configured?: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = configured?.trim() || env.HTTPS_PROXY?.trim() || env.HTTP_PROXY?.trim()
+    || env.ALL_PROXY?.trim() || env.https_proxy?.trim() || env.http_proxy?.trim() || env.all_proxy?.trim();
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    return ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol) ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Build deterministic Chromium launch flags for desktop, Xvfb, or headless modes. */
+export function buildBrowserLaunchArgs(opts: {
+  cdpPort: number;
+  profileDir: string;
+  url: string;
+  proxyUrl?: string;
+  headless?: boolean;
+  hideAutomation?: boolean;
+  disableDevShm?: boolean;
+}): string[] {
+  const args = [
+    `--remote-debugging-port=${opts.cdpPort}`,
+    '--remote-debugging-address=127.0.0.1',
+    `--user-data-dir=${opts.profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--window-size=1180,820',
+  ];
+  if (opts.disableDevShm !== false) args.push('--disable-dev-shm-usage');
+  if (opts.headless) {
+    args.push('--headless=new', '--disable-blink-features=AutomationControlled');
+  } else if (opts.hideAutomation) {
+    args.push('--disable-blink-features=AutomationControlled');
+  }
+  if (opts.proxyUrl) {
+    args.push(`--proxy-server=${opts.proxyUrl}`, '--proxy-bypass-list=127.0.0.1;localhost');
+  }
+  args.push(opts.url);
+  return args;
+}
+
+/** Detect whether WSL Kith should delegate browser automation to Windows host Chrome. */
+export function isWindowsHostBrowserMode(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  return platform === 'linux' && (env.KITH_BROWSER_MODE || '').trim().toLowerCase() === 'windows-host';
+}
+
+/** Resolve a Windows host Chrome/Edge executable accessible from WSL. */
+export function resolveWindowsHostBinary(env: NodeJS.ProcessEnv = process.env): string | null {
+  const explicit = env.KITH_BROWSER_WIN_BIN?.trim();
+  if (explicit && fs.existsSync(explicit)) return explicit;
+  return WINDOWS_HOST_BINARIES.find((candidate) => fs.existsSync(candidate)) ?? null;
+}
+
+function resolveWindowsDefaultProfileDir(): string {
+  try {
+    const out = execFileSync('/mnt/c/Windows/System32/cmd.exe', ['/c', 'echo', '%LOCALAPPDATA%'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    }).trim();
+    if (out && out !== '%LOCALAPPDATA%' && /^[A-Za-z]:\\/.test(out)) {
+      return `${out.replace(/\\+$/, '')}\\Kith\\BrowserProfile`;
+    }
+  } catch {}
+  return 'C:\\Users\\Public\\KithBrowserProfile';
+}
+
+/** Resolve Windows host Chrome binary, CDP port, profile directory, and optional Win-only proxy. */
+export function resolveWindowsHostConfig(env: NodeJS.ProcessEnv = process.env): WindowsHostBrowserConfig {
+  const rawPort = Number(env.KITH_BROWSER_WIN_CDP_PORT);
+  const cdpPort = Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 9223;
+  const profileDir = env.KITH_BROWSER_WIN_PROFILE_DIR?.trim() || resolveWindowsDefaultProfileDir();
+  // Never pass WSL's 127.0.0.1:17897 bridge to Windows Chrome; inherit Windows proxy unless explicitly set.
+  const proxyUrl = resolveBrowserProxyUrl(env.KITH_BROWSER_WIN_PROXY, {});
+  return { bin: resolveWindowsHostBinary(env), cdpPort, profileDir, proxyUrl };
+}
+
+/** Resolve local Playwright or system Chromium/Chrome binary for same-OS browser mode. */
+export function resolveLocalBrowserBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  const explicit = env.KITH_BROWSER_BIN?.trim();
+  if (explicit && fs.existsSync(explicit)) return explicit;
+
+  const pwRoot = env.PLAYWRIGHT_BROWSERS_PATH?.trim() || path.join(os.homedir(), '.cache', 'ms-playwright');
+  if (fs.existsSync(pwRoot)) {
+    const dirs = fs.readdirSync(pwRoot)
+      .filter((d) => /^chromium-\d+$/.test(d))
+      .sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
+    for (const dir of dirs) {
+      const candidates = platform === 'win32'
+        ? [path.join(pwRoot, dir, 'chrome-win', 'chrome.exe'), path.join(pwRoot, dir, 'chrome-linux64', 'chrome')]
+        : [path.join(pwRoot, dir, 'chrome-linux64', 'chrome'), path.join(pwRoot, dir, 'chrome-linux', 'chrome')];
+      for (const c of candidates) {
+        if (fs.existsSync(c)) return c;
+      }
+    }
+  }
+
+  if (platform === 'win32') {
+    const winCandidates = [
+      path.join(env.ProgramFiles || 'C:\\Program Files', 'Google\\Chrome\\Application\\chrome.exe'),
+      path.join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'),
+    ];
+    return winCandidates.find((c) => fs.existsSync(c)) ?? null;
+  }
+
+  for (const cmd of ['google-chrome', 'chromium', 'chromium-browser']) {
+    try {
+      const found = execFileSync('which', [cmd], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      if (found) return found.split(/\r?\n/)[0];
+    } catch {}
+  }
+  return null;
+}
