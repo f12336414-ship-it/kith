@@ -205,12 +205,22 @@ export class WorkstreamRuntime {
     const ws = { ...current, autonomy: restrictAutonomy(autonomy, current.autonomy) };
     if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && task.effectStarted)) return;
 
-    if (receipt.status === 'done') this.handleDoneReceipt(ws, burstTurn, rawOutput ?? '', receipt.taskId);
+    if (receipt.status === 'done') this.handleDoneReceipt(ws, burstTurn, rawOutput ?? '', receipt);
     else if (receipt.status === 'failed') this.handleFailedReceipt(ws, task, receipt.summary, burstTurn, retryCount);
   }
 
-  private handleDoneReceipt(ws: WorkstreamRecord, burstTurn: number, rawOutput: string, parentId: string): void {
+  private handleDoneReceipt(ws: WorkstreamRecord, burstTurn: number, rawOutput: string, receipt: TaskReceipt): void {
+    const parentId = receipt.taskId;
     const act = parseWorkstreamNextAction(rawOutput);
+    if (receipt.platformIssues?.length) {
+      const reason = receipt.platformIssues.map(i => '【' + i.platform + '】' + i.detail).join('，').slice(0, 320);
+      if (act?.action !== 'ask_user') this.notices.send(ws.slug, ws.title + ' 部分平台受阻', reason, 'urgent');
+      if (!act || act.action === 'done') {
+        this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'user', waitReason: reason });
+        return;
+      }
+      if (act.action === 'wait' || act.action === 'ask_user') act.reason = reason + '。' + act.reason;
+    }
     if (!act) {
       if (ws.monitor) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'monitor', waitReason: '等待内置监听检测到新变化' });
       else if (ws.nextWakeup) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'time', waitReason: ws.nextWakeup.note });

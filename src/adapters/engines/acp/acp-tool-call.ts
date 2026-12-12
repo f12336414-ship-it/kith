@@ -77,6 +77,7 @@ export function normalizeAcpPermissionRequest(
     if (isSafeMcpSegment(server) && isSafeMcpSegment(tool)) {
       const mcpToolName = `mcp__${server}__${tool}`;
       return {
+        toolCallId: params.toolCall.toolCallId,
         sessionId: params.sessionId,
         toolName: mcpToolName,
         title: merged.title ?? mcpToolName,
@@ -89,6 +90,7 @@ export function normalizeAcpPermissionRequest(
 
   const fallbackName = programmaticName || params.toolCall.toolCallId;
   return {
+    toolCallId: params.toolCall.toolCallId,
     sessionId: params.sessionId,
     toolName: fallbackName,
     title: merged.title ?? fallbackName,

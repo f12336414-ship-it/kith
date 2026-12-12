@@ -238,6 +238,14 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers): Interna
   specs.push(...createEmailToolSpecs(handlers, defineTool));
   specs.push(...createContextToolSpecs(handlers, defineTool));
   specs.push(...createActionToolSpecs(handlers, defineTool));
+  if (handlers.platformStep) {
+    const report = handlers.platformStep;
+    specs.push(defineTool('kith_platform_step', 'task', 'Report the current workstream platform step and any failure or blocker. Never include credentials.', {
+      platform: { type: 'string', min: 1, max: 80 },
+      status: { type: 'enum', values: ['running', 'done', 'failed', 'blocked'] },
+      detail: { type: 'string', min: 1, max: 180 },
+    }, (input, ctx) => report(input as unknown as Parameters<typeof report>[0], ctx)));
+  }
 
   return specs;
 }

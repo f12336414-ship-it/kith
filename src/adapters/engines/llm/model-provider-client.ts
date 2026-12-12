@@ -29,8 +29,6 @@ export function buildUserMessage(text: string, attachments?: readonly ChatAttach
     if (TEXT_ATTACHMENT.test(mimeType)) {
       const decoded = Buffer.from(dataBase64, 'base64').toString('utf8');
       content.push({ type: 'text', text: 'Attachment ' + name + ' (' + mimeType + '):\n' + decoded });
-    } else if (mimeType.startsWith('image/')) {
-      content.push({ type: 'image', image: dataBase64, mediaType: mimeType });
     } else {
       content.push({ type: 'file', data: dataBase64, mediaType: mimeType, filename: name });
     }

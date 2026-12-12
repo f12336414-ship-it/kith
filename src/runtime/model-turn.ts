@@ -19,8 +19,7 @@ export function isNormalStop(result: AgentPromptResult): boolean {
   return result.stopReason === 'end_turn' || result.stopReason === 'stop';
 }
 
-export function workerFailure(result: AgentPromptResult, budgetStopped: boolean, signal: AbortSignal, promptError?: string): string | undefined {
-  if (budgetStopped) return 'Task tool budget exhausted.';
+export function workerFailure(result: AgentPromptResult, signal: AbortSignal, promptError?: string): string | undefined {
   if (signal.aborted) return 'Task cancelled.';
   if (promptError) return promptError;
   const blocked = detectUpstreamBlockReply(result.text, result.toolCalls);

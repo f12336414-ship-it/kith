@@ -1,5 +1,7 @@
 import { recordUsage } from '../domain/billing/billing-service.js';
-import type { TaskRecord } from '../contracts/types.js';
+import { TaskToolBudget } from './task-tool-budget.js';
+import { TaskPlatforms } from './task-platforms.js';
+import type { PlatformStep, TaskRecord } from '../contracts/types.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyTaskEffort } from '../kernel/effort-router.js';
 import { resolveSafeSandboxWorkDir, resolveSafeWorkerCwd } from './permission-policy.js';
@@ -7,7 +9,7 @@ import type { ActiveTaskContext, TaskApprovalGate } from './task-approval-gate.j
 import type { EventBusPort } from '../contracts/events.js';
 import type {
   AgentEnginePort, AgentPromptCallbacks, AgentPromptResult, SandboxExecRequest, SandboxExecResult,
-  BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
+  ExternalActionRecord, BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
   ObservabilityPort, ProjectMemoryPort, SandboxPort, SkillLoaderPort, TaskRepo,
 } from '../contracts/ports.js';
 import { isNormalStop, recoverEmptyWorkerReply, workerFailure } from './model-turn.js';
@@ -25,6 +27,7 @@ interface ExecutionServices {
 }
 
 export interface WorkerServices extends ExecutionServices, StepContextDeps {
+  listTaskActions?: (taskId: string) => ExternalActionRecord[];
   engine: AgentEnginePort;
   capabilityServer: CapabilityServerPort;
   externalMcps: Pick<ExternalMcpPort, 'getServersForLane'>;
@@ -37,6 +40,8 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
 }
 
 export interface TaskOutcome {
+  cancelled?: boolean;
+  platformIssues?: PlatformStep[];
   ok: boolean;
   summary: string;
   artifactPath?: string;
@@ -114,7 +119,7 @@ function resolveTaskMcpTags(task: TaskRecord, payload: Record<string, unknown>):
 }
 
 export async function executeWorkerTask(
-  deps: WorkerServices & { gate: Pick<TaskApprovalGate, 'requestPermission'> },
+  deps: WorkerServices & { gate: Pick<TaskApprovalGate, 'requestPermission' | 'extendBudget'> },
   attempt: TaskAttempt, payload: Record<string, unknown>
 ): Promise<TaskOutcome> {
   const { task, traceEvents, controller } = attempt;
@@ -132,12 +137,20 @@ export async function executeWorkerTask(
     ...deps.externalMcps.getServersForLane('task', resolveTaskMcpTags(task, payload)),
   ];
   const engine = deps.engine.name;
+  const platforms = new TaskPlatforms(task, task.kind === 'workstream-step' && Array.isArray(payload.platforms) ? payload.platforms : [],
+    deps.eventBus, deps.taskRepo, traceEvents, deps.listTaskActions && (() => deps.listTaskActions!(task.id)));
+  attempt.platforms = platforms;
+  const budget = new TaskToolBudget(payload.maxToolSteps, (used, extra) =>
+    deps.gate.extendBudget(attempt, used, extra, platforms.summary()), traceEvents,
+    () => controller.abort(new Error('已停止追加工具额度')));
   const session = await deps.engine.createSession({
     lane: 'task', taskId: task.id, cwd, mcpServers, signal,
-    onPermission: (req, providerSignal) => deps.gate.requestPermission(
-      task, attempt.resourceKeys, req, traceEvents, attempt.onLocksReleased, allowedWriteRoots,
-      providerSignal ? AbortSignal.any([signal, providerSignal]) : signal, cwd
-    ),
+    onPermission: async (req, providerSignal) => {
+      platforms.observe(req);
+      if (!await budget.permit(req.toolCallId)) return { outcome: 'cancelled', reason: 'Budget paused' };
+      return deps.gate.requestPermission(task, attempt.resourceKeys, req, traceEvents, attempt.onLocksReleased, allowedWriteRoots,
+        providerSignal ? AbortSignal.any([signal, providerSignal]) : signal, cwd);
+    },
   });
   let close: Promise<void> | undefined;
   const closeSession = () => {
@@ -148,7 +161,6 @@ export async function executeWorkerTask(
     void Promise.resolve().then(() => session.cancel()).catch(() => undefined);
     void closeSession();
   };
-  let budgetStopped = false;
   signal.addEventListener('abort', onAbort, { once: true });
   try {
     signal.throwIfAborted();
@@ -158,7 +170,6 @@ export async function executeWorkerTask(
     signal.throwIfAborted();
     traceEvents.push({ step: 'effort', tier: effort.tier, model: effortModel, reason: effort.reason });
 
-    const maxToolSteps = Math.min(80, Math.max(10, typeof payload.maxToolSteps === 'number' ? Math.floor(payload.maxToolSteps) : 45));
     const localTools = deps.getLocalToolsSummary?.().trim();
     const slug = typeof payload.project === 'string' ? payload.project.trim() : '';
     const lessons = slug ? formatScopedLessonsSection(slug, deps.memory.listLessons()) : null;
@@ -173,7 +184,7 @@ export async function executeWorkerTask(
       ...(process.env.KITH_BROWSER_MODE?.trim().toLowerCase() === 'windows-host'
         ? ['Browser File Upload (Windows Host): The active Chrome runs natively on Windows. Before passing any WSL path (/home/...) to browser-use file upload inputs, convert it via wslpath -w <path> (e.g. \\\\wsl.localhost\\Ubuntu\\...).']
         : []),
-      `Keep tool calls under ${maxToolSteps} distinct calls. Prefer targeted reads over redundant searches and large outputs.`,
+      `Initial budget: ${budget.increment} distinct tool calls. Kith will ask for budget approval when needed.`,
       ...(localTools && localTools !== 'none' ? [`Installed Local CLIs (reuse directly): ${localTools}`] : []),
       ...workerInstructions(task, payload, deps),
       ...(lessons ? [lessons] : []),
@@ -182,7 +193,6 @@ export async function executeWorkerTask(
 
     const startedAt = Date.now();
     const toolCalls: Array<{ id: string; title: string; status: string; timestamp: string }> = [];
-    const seen = new Set<string>();
     let anonymousCalls = 0;
     let streamedText = '';
     let thoughts = '';
@@ -194,18 +204,12 @@ export async function executeWorkerTask(
       onToolUpdate: (id, title, status) => {
         if (signal.aborted) return;
         const now = new Date().toISOString();
-        const detail = redactSecrets(`${title} (${status})`);
+        const detail = platforms.prefix() + redactSecrets(`${title} (${status})`);
         const callId = id || `tc_${++anonymousCalls}`;
-        seen.add(callId);
-        if (toolCalls.length < 120) {
-          traceEvents.push({ step: 'tool', at: now, title: redactSecrets(title), status });
+        if (!engine.startsWith('api:') && !budget.observe(callId, session)) return;
+        if (toolCalls.length < 640) {
+          traceEvents.push({ step: 'tool', at: now, title: platforms.prefix() + redactSecrets(title), status });
           toolCalls.push({ id: callId, title: redactSecrets(title), status, timestamp: now });
-        }
-        if (seen.size >= maxToolSteps) {
-          budgetStopped = true;
-          traceEvents.push({ step: 'tool_budget_exceeded', limit: maxToolSteps });
-          controller.abort(new Error('Task tool budget exhausted.'));
-          return;
         }
         deps.taskRepo.updateCheckpoint(task.id, JSON.stringify({ stage: 'tool', detail, updatedAt: now }));
         deps.eventBus.emit('task.progress', { taskId: task.id, scopeId: task.scopeId, stage: 'tool', detail });
@@ -231,19 +235,19 @@ export async function executeWorkerTask(
       signal.addEventListener('abort', onPromptAbort, { once: true });
     });
     let result: AgentPromptResult;
-    let turns = 1;
+    let recoveryTurns = 0;
     let promptError: string | undefined;
     try {
-      result = await Promise.race([session.prompt(promptText, callbacks), interrupted]);
-      if (!result.text.trim() && isNormalStop(result) && !signal.aborted) {
-        turns += 1;
+      result = await budget.run(session, promptText, callbacks, interrupted, signal);
+      if (!budget.declined && !result.text.trim() && isNormalStop(result) && !signal.aborted) {
+        recoveryTurns++;
         result = await Promise.race([recoverEmptyWorkerReply(session, result, callbacks, traceEvents), interrupted]);
       }
     } catch (err) {
       promptError = redactSecrets(err instanceof Error ? err.message : String(err));
       result = {
         text: streamedText, stopReason: signal.aborted ? 'cancelled' : 'error',
-        toolCalls: seen.size, durationMs: Date.now() - startedAt,
+        toolCalls: budget.count, durationMs: Date.now() - startedAt,
       };
     } finally {
       signal.removeEventListener('abort', onPromptAbort);
@@ -251,13 +255,13 @@ export async function executeWorkerTask(
     recordUsage(deps.billing, {
       lane: 'task', taskId: task.id, engine, model: result.model,
       billingMode: engine.startsWith('acp:') ? 'acp_subscription' : 'api_token',
-      inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns, toolCalls: result.toolCalls,
+      inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: budget.turns + recoveryTurns, toolCalls: result.toolCalls,
       durationMs: result.durationMs,
     });
     const redacted = redactSecrets(result.text);
     const rawOutput = deps.maintenance.rewriteInlineImages ? deps.maintenance.rewriteInlineImages(redacted, task.id) : redacted;
     const summary = task.kind === 'workstream-step' ? stripWorkstreamNextBlock(rawOutput) : rawOutput;
-    const failure = workerFailure(result, budgetStopped, signal, promptError);
+    const failure = workerFailure(result, signal, promptError);
     const artifactPath = saveOutput(deps, task.id, 'result.md', rawOutput);
     emitTaskTrace(deps.observability, task, payload, {
       engine, model: result.model, startedIso: new Date(startedAt).toISOString(),
@@ -266,7 +270,10 @@ export async function executeWorkerTask(
       output: rawOutput, thoughts: redactSecrets(thoughts) || undefined, toolCalls, error: failure,
     });
     traceEvents.push({ step: failure ? 'worker_failed' : 'worker_done', stopReason: result.stopReason, toolCalls: result.toolCalls, artifactPath });
-    return { ok: !failure, summary: failure ?? summary, artifactPath, rawOutput };
+    const issues = platforms.issues();
+    const context = failure || issues.length ? platforms.summary() : '';
+    return { ok: !failure && !budget.declined, cancelled: budget.declined, platformIssues: issues.length ? issues : undefined,
+      summary: context + (failure ?? summary), artifactPath, rawOutput };
   } finally {
     signal.removeEventListener('abort', onAbort);
     await closeSession();

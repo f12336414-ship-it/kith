@@ -23,7 +23,14 @@ export type TaskStatus =
   | 'failed'
   | 'cancelled';
 
+export interface PlatformStep {
+  platform: string;
+  status: 'running' | 'done' | 'failed' | 'blocked';
+  detail: string;
+}
+
 export interface TaskReceipt {
+  platformIssues?: PlatformStep[];
   scopeId?: string;
   taskId: string;
   status: TaskStatus;
@@ -135,6 +142,7 @@ export interface PermissionOptionInfo {
 }
 
 export interface PermissionRequest {
+  toolCallId?: string;
   sessionId: string;
   toolName: string;
   title: string;

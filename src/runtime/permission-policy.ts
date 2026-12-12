@@ -8,7 +8,7 @@ export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
   'kith_action_list',
 ]);
 export const DEFAULT_TASK_AUTO_APPROVE_TOOLS: ReadonlySet<string> = new Set([
-  ...DEFAULT_CHAT_INTERNAL_TOOLS, 'kith_action_reserve', 'kith_action_finish',
+  ...DEFAULT_CHAT_INTERNAL_TOOLS, 'kith_action_reserve', 'kith_action_finish', 'kith_platform_step',
 ]);
 const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
 const FORBIDDEN_WORKSPACE_ROOTS = new Set([
@@ -83,6 +83,9 @@ function extractTargetPathList(req: PermissionRequest): string[] {
   const raw = req.rawInput as Record<string, unknown>;
   const out: string[] = [];
   for (const [key, val] of Object.entries(raw)) {
+    // ACP edit_file uses Target for the old text, not a second destination.
+    if (key === 'Target' && req.toolName === 'edit_file' && req.kind === 'edit' &&
+        typeof raw.Path === 'string' && raw.Path.trim() && typeof raw.Replacement === 'string') continue;
     if (PATH_INPUT_KEY_SET.has(key.toLowerCase()) && typeof val === 'string' && val.trim()) {
       out.push(val.trim());
     }
@@ -231,7 +234,7 @@ export function getManagedTaskTool(toolName: string): string | undefined {
 
 const READ_ONLY_INTERNAL_TOOLS = new Set([
   'kith_memory_search', 'kith_context_search', 'kith_context_expand', 'kith_inspect_task',
-  'kith_read_skill', 'kith_email_accounts', 'kith_email_list', 'kith_email_read',
+  'kith_read_skill', 'kith_email_accounts', 'kith_email_list', 'kith_email_read', 'kith_platform_step',
 ]);
 
 export function permissionMayHaveSideEffects(req: PermissionRequest): boolean {
@@ -245,7 +248,8 @@ export function classifyDangerousPermission(
   allowedWriteRoots?: readonly string[],
   workspaceDir?: string,
   cwd?: string,
-  canonicalizePath?: (target: string) => string
+  canonicalizePath?: (target: string) => string,
+  fullWorkstream = false
 ): string | null {
   const tool = getManagedTaskTool(req.toolName);
   if (tool === 'kith_sandbox_exec') {
@@ -284,7 +288,7 @@ export function classifyDangerousPermission(
     return '高风险外部/删除工具';
   }
   if (req.kind === 'execute' || command !== req.toolName) {
-    return classifyHostShellBoundary(command, allowedPath);
+    return classifyHostShellBoundary(command, allowedPath, fullWorkstream);
   }
   return null;
 }

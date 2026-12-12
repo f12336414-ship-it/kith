@@ -93,6 +93,10 @@ export class WslDockerSandbox implements SandboxPort {
       }
     } else {
       const host = resolveMount(req.workDir, 'workDir', req.workspaceRoot);
+      // With all capabilities dropped, container root cannot access a private host directory.
+      const uid = process.getuid?.();
+      const gid = process.getgid?.();
+      if (!isWindows && uid && gid !== undefined) createArgs.push('--user', uid + ':' + gid);
       createArgs.push('-v', `${isWindows ? toWslPath(host) : host}:/work`);
     }
     createArgs.push('-w', '/work', image, 'sh', '-s');

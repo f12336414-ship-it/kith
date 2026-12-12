@@ -12,8 +12,10 @@ import {
   resolveSafeSandboxWorkDir,
 } from './permission-policy.js';
 import { ResourceLockManager } from './resource-lock.js';
+import type { TaskPlatforms } from './task-platforms.js';
 
 export interface ActiveTaskContext {
+  platforms?: TaskPlatforms;
   task: TaskRecord;
   resourceKeys: string[];
   traceEvents: Array<Record<string, unknown>>;
@@ -81,6 +83,19 @@ export class TaskApprovalGate {
 
   async waitForTaskTools(taskId: string): Promise<void> {
     await this.turns.get(taskId);
+  }
+
+  async extendBudget(active: ActiveTaskContext, used: number, extra: number, context: string): Promise<boolean> {
+    const release = await this.enter(active.task.id);
+    try {
+      if (!this.isAvailable(active)) return false;
+      const req: PermissionRequest = {
+        sessionId: active.task.id, toolName: 'task_budget', title: '追加工具调用额度',
+        rawInput: { used, extra }, options: ALLOW_OPTIONS,
+      };
+      const reason = '工具额度已用完（' + used + ' 次），同意后追加 ' + extra + ' 次继续原任务，拒绝则停止。' + context.slice(0, 180);
+      return await this.prompt(active, req, reason) === 'approved' && this.isAvailable(active);
+    } finally { release(); }
   }
 
   async authorizeToolCall(
@@ -187,7 +202,8 @@ export class TaskApprovalGate {
   }
 
   private classify(active: ActiveTaskContext, req: PermissionRequest): string | null {
-    return classifyDangerousPermission(req, undefined, active.allowedWriteRoots, this.workspaceDir, active.cwd, this.canonicalizePath);
+    const full = active.task.kind === 'workstream-step' && JSON.parse(active.task.payloadJson).autonomy === 'full';
+    return classifyDangerousPermission(req, undefined, active.allowedWriteRoots, this.workspaceDir, active.cwd, this.canonicalizePath, full);
   }
 
   private deny(req: PermissionRequest): PermissionDecision {
@@ -198,7 +214,8 @@ export class TaskApprovalGate {
   private async prompt(active: ActiveTaskContext, req: PermissionRequest, reason: string): Promise<'approved' | 'denied'> {
     const { task, signal } = active;
     const approvalId = `appr_${randomUUID().slice(0, 8)}`;
-    const title = formatApprovalTitle(reason, req, this.workspaceDir);
+    const platform = req.toolName === 'task_budget' ? '' : this.activeTaskLookup?.(task.id)?.platforms?.prefix() ?? '';
+    const title = platform + formatApprovalTitle(reason, req, this.workspaceDir);
     const record: ApprovalRecord = {
       id: approvalId, taskId: task.id, toolName: req.toolName, title,
       rawInputJson: req.rawInput !== undefined ? redactJson(req.rawInput) : undefined,

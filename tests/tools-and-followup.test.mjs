@@ -267,9 +267,9 @@ test('TaskLaneManager counts unique toolCallIds against maxToolSteps instead of 
       const done2P = new Promise((r) => { const off = bus.on('task.completed', (e) => { off(); r(e); }); });
       const t2 = tasks.dispatchTask({ kind: 'ops', title: '10 unique tools', forceRerun: true, payload: { maxToolSteps: 10 } }).task;
       await done2P;
-      assert.equal(cancelCalls, 1, '10 distinct toolCallIds must trigger budget cancel');
+      assert.equal(cancelCalls, 0, 'All 10 allowed calls can complete');
       const tr2 = activity.readTaskTrace(tasks.inspectTask(t2.id));
-      assert.equal(tr2.traceEvents.some((e) => e.step === 'tool_budget_exceeded'), true);
+      assert.equal(tr2.traceEvents.some((e) => e.step === 'tool_budget_exceeded'), false);
     } finally {
       await manager.dispose();
       store.close();

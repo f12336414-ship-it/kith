@@ -30,6 +30,7 @@ function managerFor(t, prompt, options = {}) {
   const calls = [];
   const sandboxCalls = [];
   const manager = new TaskLaneManager({
+    workstreams: options.workstreams, listTaskActions: taskId => store.actions.listRecent({ taskId }),
     workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks,
     canonicalizePath: canonicalPath,
     engine: { name: 'model-provider:demo', async createSession(request) {
@@ -45,7 +46,7 @@ function managerFor(t, prompt, options = {}) {
     } },
     capabilityServer: { getMcpServerConfig: () => ({}) },
     externalMcps: { getServersForLane: () => [] }, skills: { readSkill: () => null },
-    memory: { upsertLesson() {}, listLessons: () => [] }, billing: { record() {} },
+    memory: { upsertLesson() {}, listLessons: () => [], readCore: () => '' }, billing: { record() {} },
     maintenance: { ...store.maintenance, ...options.maintenance }, notifier: { notify: async () => {} }, eventBus: bus,
   });
   t.after(async () => {
@@ -71,25 +72,19 @@ test('Emergency stop cancels the backlog before the active task frees its slot',
   assert.deepEqual(store.tasks.listPendingDeliveries(), []);
 });
 
-test('A worker never reports success after cancellation, truncated output, repeated blank replies or a budget stop beyond 120 updates', async (t) => {
+test('A worker never reports success after cancellation, truncated output, repeated blank replies', async (t) => {
   let blanks = 0;
   const { store, dispatch } = managerFor(t, async (_opts, txt, cb) => {
     if (txt.includes('truncated')) return reply('partial', 'max_tokens');
     if (txt.includes('cancelled')) return reply('partial', 'cancelled');
-    if (txt.includes('budget-test')) {
-      for (let i = 0; i < 125; i++) cb.onToolUpdate('same', 'read', 'running');
-      for (let i = 1; i <= 9; i++) cb.onToolUpdate('different-' + i, 'read', 'running');
-      return reply('late success');
-    }
     blanks++;
     return reply('');
   });
-  for (const title of ['truncated', 'cancelled', 'blank', 'budget-test']) {
+  for (const title of ['truncated', 'cancelled', 'blank']) {
     const task = dispatch(title, { maxToolSteps: 10 });
     await until(() => store.tasks.getById(task.id).receipt, title);
     const receipt = store.tasks.getById(task.id).receipt;
     assert.equal(receipt.status, 'failed', title);
-    if (title === 'budget-test') assert.match(receipt.summary, /budget/);
   }
   assert.equal(blanks, 2);
 });
@@ -238,4 +233,153 @@ test('Sandbox tasks use the configured timeout by default and need no model, ski
     assert.equal(requests.at(-1).timeoutMs, timeoutMs);
   }
   assert.equal(requests.length, 2);
+});
+
+test('Task budget pauses at the next call, releases locks and extends the same session only once', async t => {
+  let executed = 0;
+  const h = managerFor(t, async (req, text, cb) => {
+    assert.match(text, /90 distinct/);
+    for (let i = 1; i <= 90; i++) {
+      cb.onToolUpdate(String(i), 'read', 'pending');
+      cb.onToolUpdate(String(i), 'read', 'completed');
+    }
+    const extra = async i => {
+      const d = await req.onPermission({sessionId: req.taskId, toolName:'read_file', title:'read', kind:'read',
+        toolCallId: String(i), options:[{optionId:'ok', kind:'allow_once', name:'OK'}]});
+      if (d.optionId === 'ok') executed++;
+    };
+    await Promise.all([extra(91), extra(92)]);
+    return reply('finished');
+  });
+  const task = h.dispatch('budget');
+  await until(() => h.store.approvals.listPending().length);
+  const [pending] = h.store.approvals.listPending();
+  assert.equal(pending.toolName, 'task_budget');
+  assert.match(pending.title, /90/);
+  assert.equal(executed, 0);
+  assert.equal(h.store.locks.listActive().length, 0);
+  assert.equal(h.tasks.inspectTask(task.id).status, 'waiting_approval');
+  await h.manager.resolveApproval(pending.id, 'approved');
+  await until(() => h.tasks.inspectTask(task.id).status === 'done');
+  assert.equal(executed, 2);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.store.approvals.listPending().length, 0);
+});
+
+test('Notification-only tool overflow pauses a turn, rejection cancels without a failed receipt', async t => {
+  const h = managerFor(t, async (_req, _text, cb) => {
+    for (let i = 0; i < 125; i++) cb.onToolUpdate('same', 'read', 'running');
+    for (let i = 0; i < 10; i++) cb.onToolUpdate('different-' + i, 'read', 'running');
+    return reply('late success');
+  });
+  const task = h.dispatch('decline', { maxToolSteps: 10 });
+  await until(() => h.store.approvals.listPending().length);
+  await h.manager.resolveApproval(h.store.approvals.listPending()[0].id, 'denied');
+  await until(() => h.tasks.inspectTask(task.id).status === 'cancelled');
+  assert.equal(h.store.tasks.listPendingDeliveries().length, 0);
+  assert.equal(h.calls.length, 1);
+});
+
+test('An approved ACP overflow uses the original session and never grants another protected action', async t => {
+  let prompts = 0;
+  const h = managerFor(t, async (req, text, cb) => {
+    if (++prompts === 1) {
+      for (let i = 0; i <= 10; i++) cb.onToolUpdate(String(i), 'read', 'running');
+      return reply('', 'cancelled');
+    }
+    assert.match(text, /kith_action_list/);
+    const decision = await req.onPermission({ toolCallId:'next', sessionId:req.taskId, toolName:'kith_send_email',
+      title:'send', rawInput:{subject:'test'}, options:[{optionId:'yes',kind:'allow_once'},{optionId:'no',kind:'reject_once'}] });
+    assert.equal(decision.optionId,'no');
+    return reply('continued');
+  });
+  const task = h.dispatch('approved', {maxToolSteps:10});
+  const pending = () => h.store.approvals.listPending()[0];
+  await until(() => pending()?.toolName === 'task_budget');
+  await h.manager.resolveApproval(pending().id, 'approved');
+  await until(() => pending()?.toolName === 'kith_send_email');
+  await h.manager.resolveApproval(pending().id, 'denied');
+  await until(() => h.tasks.inspectTask(task.id).status === 'done');
+  assert.equal(h.calls.length, 1);
+  assert.equal(prompts, 2);
+  assert.equal(h.tasks.inspectTask(task.id).receipt.summary, 'continued');
+});
+
+test('A full workstream can inspect environment names but not values. ACP Target is old text only for edit_file', t => {
+  const { ws } = managerFor(t, async () => reply('ok'));
+  const classify = (req, full = true) => classifyDangerousPermission(req, undefined, [ws], ws, ws, canonicalPath, full);
+  const probe = "ls -la sandbox/workstreams/x-csdn-ops/ && env | grep -i -E 'cnblog|metaweblog' | cut -d= -f1";
+  const shell = CommandLine => ({kind:'execute', toolName:'run_command', title:'inspect', rawInput:{CommandLine}});
+  assert.equal(classify(shell(probe)), null);
+  assert.ok(classify(shell(probe),false));
+  for (const cmd of ['env','env | grep TOKEN',probe+'; env',probe.replace('-f1','-f2'),probe.replace('x-csdn-ops','../..'),probe+' > /tmp/test']) {
+    assert.ok(classify(shell(cmd)),cmd);
+  }
+  const rawInput = {Path:path.join(ws,'lessons','ws-email.md'),Target:'/example/in/the/replaced/text',Replacement:'new'};
+  const edit = {toolName:'edit_file', kind:'edit', title:'edit', rawInput};
+  assert.equal(classify(edit), null);
+  assert.ok(classify({...edit, kind:'move'}));
+  assert.ok(classify({...edit, rawInput:{...rawInput, Path:path.join(ws,'../other')}}));
+  assert.ok(classify({...edit, rawInput:{...rawInput, Path:path.join(ws,'config','settings.json')}}));
+});
+
+test('Multi-platform budget and failure show the affected platform and preserve a confirmed result', async t => {
+  const ws = { slug:'blog', title:'blog', status:'active', autonomy:'full', platforms:['CSDN','博客园','稀土掘金'],
+    progress:[], recentRuns:[], nextStep:'', focus:'' };
+  const events = [];
+  const h = managerFor(t, async (req, text, cb) => {
+    assert.match(text, /kith_platform_step/);
+    h.store.actions.reserve({ id:'post', taskId:req.taskId, scopeId:'ws:blog', platform:'cnblogs',
+      account:'demo', actionType:'publish', contentHash:'digest' });
+    h.store.actions.finish({ actionId:'post', status:'confirmed', externalId:'123' });
+    h.manager.reportPlatform(req.taskId,{platform:'juejin',status:'blocked',detail:'昵称核对需登录'});
+    assert.throws(() => h.manager.reportPlatform(req.taskId,{platform:'unknown',status:'running',detail:'other'}));
+    for (let i=0;i<11;i++) cb.onToolUpdate(String(i),'browser','pending');
+    return reply('','cancelled');
+  }, {workstreams:{getWorkContext:()=>ws}});
+  h.bus.on('task.progress', e=>events.push(e));
+  const task = h.dispatch('test',{maxToolSteps:10,project:'blog', autonomy:'full'}, {kind:'workstream-step',project:'blog'});
+  await until(() => h.store.approvals.listPending().length || h.tasks.inspectTask(task.id).receipt);
+  assert.equal(h.tasks.inspectTask(task.id).status, 'waiting_approval', h.tasks.inspectTask(task.id).receipt?.summary);
+  const pending=h.store.approvals.listPending()[0];
+  assert.match(pending.title,/稀土掘金受阻.*博客园外部操作已确认/);
+  assert.match(events.at(-1).detail,/稀土掘金/);
+  await h.manager.cancelTask(task.id);
+  assert.equal(h.store.approvals.listPending().length,0);
+  assert.equal(h.tasks.inspectTask(task.id).status,'cancelled');
+});
+
+test('Overriding the tool batch is capped at 160 and each extra batch needs fresh consent', async t => {
+  const h = managerFor(t, async (req, text) => {
+    assert.match(text, /160 distinct/);
+    for (let i = 1; i <= 321; i++) {
+      const answer = await req.onPermission({ sessionId:req.taskId, toolName:'read_file', title:'read', kind:'read',
+        toolCallId:String(i), options:[{optionId:'ok', kind:'allow_once', name:'OK'}] });
+      if (answer.optionId !== 'ok') return reply('should not complete');
+    }
+    return reply('complete');
+  });
+  const task = h.dispatch('multiple grants',{maxToolSteps:900});
+  for (const used of [160,320]) {
+    const pending = () => h.store.approvals.listPending()[0];
+    await until(() => pending()?.toolName === 'task_budget');
+    assert.equal(JSON.parse(pending().rawInputJson).used,used);
+    await h.manager.resolveApproval(pending().id,used === 160 ? 'approved':'denied');
+  }
+  await until(() => h.tasks.inspectTask(task.id).status === 'cancelled');
+  assert.equal(h.store.tasks.listPendingDeliveries().length,0);
+});
+
+test('Browser tools identify the failing platform by site without exposing request text in receipts', async t => {
+  const ws = { slug:'blog', title:'blog', status:'active', autonomy:'full', platforms:['CSDN','博客园','稀土掘金'],
+    progress:[], recentRuns:[], nextStep:'', focus:'' };
+  const h = managerFor(t, async req => {
+    await req.onPermission({sessionId:req.taskId, toolCallId:'browser', toolName:'mcp__browser-use__browser_exec',
+      title:'Browser', kind:'other', rawInput:{code:"goto_url('https://i.cnblogs.com/posts?session=private')"},
+      options:[{optionId:'ok', kind:'allow_once', name:'OK'}]});
+    throw Error('disconnected');
+  },{workstreams:{getWorkContext:()=>ws}});
+  const task = h.dispatch('blog',{project:'blog',autonomy:'full'},{kind:'workstream-step',project:'blog'});
+  await until(() => h.tasks.inspectTask(task.id).receipt);
+  assert.equal(h.tasks.inspectTask(task.id).receipt.summary,'【博客园】disconnected');
 });

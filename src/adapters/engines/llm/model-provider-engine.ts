@@ -78,6 +78,7 @@ export function buildModelProviderTools(
         const signal = execution?.abortSignal;
         signal?.throwIfAborted();
         const decision = await options.onPermission({
+          toolCallId: execution?.toolCallId,
           sessionId,
           toolName: spec.name,
           title: spec.name,
@@ -162,7 +163,9 @@ export class ModelProviderEngine implements AgentEnginePort {
             messages: [...history, request],
             allowSystemInMessages: true,
             tools,
-            stopWhen: stepCountIs(12),
+            stopWhen: options.lane === 'task'
+              ? ({ steps }) => steps.length >= 12 && steps.slice(-12).every(step => !step.toolResults.length)
+              : stepCountIs(12),
             temperature: cfg.temperature,
             abortSignal: signal,
             onError: ({ error }) => { failure ??= safeModelError(error); },

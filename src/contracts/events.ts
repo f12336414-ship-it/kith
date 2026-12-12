@@ -1,5 +1,5 @@
 import type { LoginRequestRecord, ProactiveUrgency, WorkstreamActivityItem } from './runtime-types.js';
-import type { TaskReceipt, TaskStatus } from './types.js';
+import type { TaskReceipt, TaskStatus, PlatformStep } from './types.js';
 
 export interface KithEventMap {
   'chat.delta': {
@@ -69,6 +69,7 @@ export interface KithEventMap {
     deduplicated: boolean;
   };
   'task.progress': {
+    platformStep?: PlatformStep;
     scopeId?: string;
     taskId: string;
     stage: string;

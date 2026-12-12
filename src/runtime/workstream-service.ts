@@ -174,7 +174,7 @@ export class WorkstreamService {
         slug: ws.slug,
         kind: r.receipt ? 'receipt' : 'task_status',
         taskId: r.id,
-        status: r.status === 'done' ? 'ok' : r.status === 'failed' ? 'error' : r.status === 'waiting_approval' || r.status === 'needs_human_check' ? 'warn' : 'running',
+        status: historicalStatus(r),
         summary: r.receipt?.summary ? r.receipt.summary.slice(0, 180) : `[${r.status}] ${r.title}`,
         detail: r.receipt?.artifactPath,
         at: r.receipt?.finishedAt || r.updatedAt,
@@ -273,11 +273,17 @@ export class WorkstreamService {
         slug: ws.slug,
         kind: r.receipt ? 'receipt' : 'task_status',
         taskId: r.id,
-        status: r.status === 'done' ? 'ok' : r.status === 'failed' ? 'error' : r.status === 'waiting_approval' || r.status === 'needs_human_check' ? 'warn' : 'running',
+        status: historicalStatus(r),
         summary: r.receipt?.summary ? r.receipt.summary.replace(/\s+/g, ' ').slice(0, 140) : r.title,
         at: r.receipt?.finishedAt || r.updatedAt,
       };
     }
     return { ...ws, latestActivity: latest, chatMessageCount };
   }
+}
+
+function historicalStatus(run: WorkstreamRecord['recentRuns'][number]): WorkstreamActivityItem['status'] {
+  if (run.receipt?.platformIssues?.length || run.status === 'failed') return 'error';
+  if (run.status === 'done') return 'ok';
+  return run.status === 'waiting_approval' || run.status === 'needs_human_check' || run.status === 'cancelled' ? 'warn' : 'running';
 }

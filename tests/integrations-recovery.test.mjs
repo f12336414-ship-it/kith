@@ -46,6 +46,8 @@ function textResponse(text = 'OK') {
 }
 
 test('direct model accepts JSON text and commits successful tool messages without replaying a failed attachment', async (t) => {
+  // Let Node 22 deliver module-load warnings before capturing model-call errors.
+  await new Promise(resolve => setImmediate(resolve));
   const requests = [];
   const fetch = globalThis.fetch;
   const consoleErrors = [];

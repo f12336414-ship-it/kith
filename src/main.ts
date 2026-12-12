@@ -128,6 +128,7 @@ async function bootstrap(): Promise<void> {
     createInternalToolHandlers({
       workspaceDir: WORKSPACE_DIR, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller),
+      reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
       email: emailService, contextLookup: chatContext, actionGuard, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     })
@@ -204,6 +205,7 @@ async function bootstrap(): Promise<void> {
     engine: taskEngine, sandbox, capabilityServer: mcpServer, externalMcps, skills: skillLoader,
     memory, workstreams, messageRepo: storage.messages, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate, observability,
     taskToolNames: listTaskToolNames(internalToolSpecs),
+    listTaskActions: taskId => storage.actions.listRecent({ taskId }),
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
     getLocalToolsSummary: () => localTools.formatSummary(),
   });
@@ -240,7 +242,7 @@ async function bootstrap(): Promise<void> {
       workstreams: {
         listWorkstreams: () => workstreams.listWorkstreams(), getWorkstreamDetail: (slug) => workstreams.getWorkstreamDetail(slug),
         createWorkstream: (i) => workstreams.createWorkstream(i), updateWorkstream: (slug, patch) => workstreamRuntime.updateAndResume(slug, patch),
-        triggerWorkstream: (slug, note) => workstreamRuntime.triggerStep(slug, { source: 'user', summary: note ?? '' }),
+        triggerWorkstream: (slug, note, autonomyLimit) => workstreamRuntime.triggerStep(slug, { source: 'user', summary: note ?? '', autonomyLimit }),
         ingestWorkstreamEvent: (slug, input) => workstreamRuntime.ingestEvent(slug, input),
       },
     }),

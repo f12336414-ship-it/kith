@@ -163,6 +163,7 @@ test('WebChannel exposes workstreams CRUD, skill lookup, and binary artifact end
           listWorkstreams: () => workstreams.listWorkstreams(),
           createWorkstream: (i) => workstreams.createWorkstream(i),
           updateWorkstream: (s, p) => workstreams.updateWorkstream(s, p),
+          triggerWorkstream: (s, note, limit) => ({ accepted: Boolean(s && note === 'check' && limit === 'manual') }),
         },
       }),
     ];
@@ -179,6 +180,12 @@ test('WebChannel exposes workstreams CRUD, skill lookup, and binary artifact end
       assert.equal(createRes.status, 200);
       const { workstream } = await createRes.json();
       assert.equal(workstream.artifacts.length, 1);
+      const trigger = autonomyLimit => fetch(base + '/api/workstreams/' + workstream.slug + '/trigger', {
+        method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note:'check', autonomyLimit }),
+      });
+      assert.equal((await (await trigger('manual')).json()).accepted, true);
+      assert.equal((await trigger('invalid')).status, 400);
 
       const listRes = await fetch(`${base}/api/workstreams`, { headers: auth });
       assert.equal((await listRes.json()).workstreams.length, 1);

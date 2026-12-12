@@ -182,7 +182,12 @@ const READ_ONLY_SHELL_TOOLS = new Set([
 ]);
 const LOCAL_WRITE_TOOLS = new Set(['cp', 'mkdir', 'mv', 'rm', 'rmdir', 'touch']);
 
-export function classifyHostShellBoundary(command: string, allowsWrite: (target: string) => boolean): string | null {
+// Match the complete names-only probe, never grant env or cut in isolation.
+const ENV_NAME_PROBE = /^(?:ls -la (sandbox\/workstreams\/[a-z0-9_-]+\/?) && )?env \| grep -i -E '[a-zA-Z][a-zA-Z0-9_]*(?:\|[a-zA-Z][a-zA-Z0-9_]*)*' \| cut -d= -f1$/;
+
+export function classifyHostShellBoundary(command: string, allowsWrite: (target: string) => boolean, fullWorkstream = false): string | null {
+  const probe = fullWorkstream && ENV_NAME_PROBE.exec(command.trim());
+  if (probe && (!probe[1] || allowsWrite(probe[1]))) return null;
   for (const { text } of splitShellSegments(command)) {
     const clean = stripSafeRedirects(text).trim();
     if (!clean || HARMLESS_SUDO_PROBE_RE.test(clean) || /^echo\s+"PATH=\$PATH"$/.test(clean)) continue;

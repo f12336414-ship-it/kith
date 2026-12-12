@@ -625,3 +625,29 @@ test('Unreadable queued context keeps its task idle without stalling unrelated w
     }
   });
 });
+
+test('Partial platform issues survive historical reads and keep a premature done response from closing the job', async () => {
+  await withTempWs(async ws => {
+    const h = createRuntimeHarness(ws);
+    try {
+      h.workstreams.createWorkstream({slug:'blog', title:'Blog', platforms:['博客园','稀土掘金'], autonomy:'full'});
+      const {task} = h.runtime.triggerStep('blog', {source:'user', summary:'check platforms'});
+      const receipt = {taskId:task.id, status:'done', finishedAt:new Date().toISOString(), summary:'稀土掘金受阻，博客园已确认',
+        platformIssues:[{platform:'稀土掘金', status:'blocked', detail:'昵称核对需登录'}]};
+      const rawOutput = '\x60\x60\x60kith-next\n{"action":"done","summary":"all done"}\n\x60\x60\x60';
+      h.store.tasks.finish(receipt,rawOutput);
+      h.bus.emit('task.completed',{receipt,rawOutput});
+      const detail = h.workstreams.getWorkstreamDetail('blog');
+      assert.equal(detail.workstream.status,'active');
+      assert.match(detail.workstream.waitReason,/稀土掘金.*需登录/);
+      assert.equal(detail.activity[0].status,'error');
+      assert.equal(detail.workstream.latestActivity.status,'error');
+      assert.equal(h.notices.filter(n=>n.u==='urgent'&&n.b.includes('稀土掘金')).length,1);
+    } finally {
+      h.coordinator.dispose();
+      h.runtime.dispose();
+      h.proactive.dispose();
+      h.store.close();
+    }
+  });
+});

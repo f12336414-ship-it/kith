@@ -47,6 +47,7 @@ export interface ExternalActionFinishInput {
 }
 
 export interface ExternalActionListQuery {
+  taskId?: string;
   platform?: string;
   account?: string;
   status?: ExternalActionStatus;

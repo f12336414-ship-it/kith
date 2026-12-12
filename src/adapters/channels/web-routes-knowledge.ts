@@ -31,7 +31,7 @@ export interface WorkstreamRouteService {
   getWorkstreamDetail?(slug: string): WorkstreamDetailRecord | null;
   createWorkstream(input: CreateWorkstreamInput): WorkstreamRecord;
   updateWorkstream(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null;
-  triggerWorkstream?(slug: string, note?: string): { accepted: boolean; reason?: string; task?: TaskRecord };
+  triggerWorkstream?(slug: string, note?: string, autonomyLimit?: WorkstreamAutonomy): { accepted: boolean; reason?: string; task?: TaskRecord };
   ingestWorkstreamEvent?(
     slug: string,
     input: { eventId?: string; summary: string; payload?: unknown }
@@ -202,7 +202,12 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
         }
         const slug = decodePathParam(p.split('/')[3]);
         const body = await readJson();
-        const result = deps.workstreams.triggerWorkstream(slug, typeof body.note === 'string' ? body.note : undefined);
+        const limit = body.autonomyLimit;
+        if (limit !== undefined && limit !== 'manual' && limit !== 'draft' && limit !== 'full') {
+          sendJson(400, { error: 'Invalid autonomy limit' });
+          return true;
+        }
+        const result = deps.workstreams.triggerWorkstream(slug, typeof body.note === 'string' ? body.note : undefined, limit);
         if (result.reason === 'not_found') sendJson(404, { error: 'Workstream not found' });
         else sendJson(200, result);
         return true;

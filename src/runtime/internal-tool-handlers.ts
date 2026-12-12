@@ -15,10 +15,12 @@ import type {
 } from '../contracts/ports.js';
 import { workstreamScopeId } from '../contracts/context-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
+import type { PlatformStep } from '../contracts/types.js';
 import type { ExternalActionGuard } from './external-action-guard.js';
 import { resolveSafeSandboxWorkDir } from './permission-policy.js';
 
 export interface ToolHandlerDeps {
+  reportPlatform?: (taskId: string, step: PlatformStep) => void;
   workspaceDir: string;
   memory: MemoryToolPort;
   tasks: TaskDispatchPort & Pick<TaskQueryPort, 'inspectTask'>;
@@ -60,6 +62,11 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     } finally { decision.release?.(); }
   }
   return {
+    platformStep: async (step, ctx) => {
+      if (!ctx?.taskId || ctx.lane !== 'task' || !deps.reportPlatform) throw new Error('Requires an active workstream task');
+      deps.reportPlatform(ctx.taskId, step);
+      return { ok: true };
+    },
     memorySearch: async (query, limit) => deps.memory.search(query, limit),
     memorySave: async (input) => {
       if (input.target === 'core') {

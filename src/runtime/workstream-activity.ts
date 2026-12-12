@@ -45,7 +45,8 @@ export class WorkstreamActivityTracker {
         if (!slug) return;
         this.pushItem(slug, {
           kind: ev.stage === 'thought' ? 'task_status' : 'tool',
-          status: 'running',
+          status: ev.platformStep?.status === 'failed' || ev.platformStep?.status === 'blocked' ? 'error'
+            : ev.platformStep?.status === 'done' ? 'ok' : 'running',
           taskId: ev.taskId,
           summary: ev.detail.slice(0, 140),
           detail: ev.stage,
@@ -66,7 +67,7 @@ export class WorkstreamActivityTracker {
         if (!slug) return;
         this.pushItem(slug, {
           kind: 'receipt',
-          status: receipt.status === 'done' ? 'ok' : 'error',
+          status: receipt.status === 'done' && !receipt.platformIssues?.length ? 'ok' : 'error',
           taskId: receipt.taskId,
           summary: receipt.summary.replace(/\s+/g, ' ').slice(0, 180),
           detail: receipt.artifactPath,

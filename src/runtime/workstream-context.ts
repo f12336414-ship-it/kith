@@ -53,7 +53,8 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
     if (autonomy === 'manual') return 'cancel';
     if (ws.waitFor === 'user' || ws.waitFor === 'circuit_open') return 'defer';
   }
-  return { ...task, sideEffect: Boolean(task.effectStarted || autonomy !== 'manual'), payloadJson: JSON.stringify({ ...payload, autonomy }) };
+  const platforms = ws.platforms;
+  return { ...task, sideEffect: Boolean(task.effectStarted || autonomy !== 'manual'), payloadJson: JSON.stringify({ ...payload, autonomy, platforms }) };
 }
 
 export function workerInstructions(task: TaskRecord, payload: Record<string, unknown>, deps: StepContextDeps): string[] {
@@ -72,6 +73,7 @@ export function workerInstructions(task: TaskRecord, payload: Record<string, unk
   });
   return [
     buildWorkstreamWorkerPrompt(slug, payload), brief,
+    'Use kith_platform_step with the listed platform before each platform (running) and after each result (done, blocked or failed). Include the exact operation and reason. Continue independent platforms. Never label the whole work done when a platform is blocked.',
     'Core memory and constraints:\n' + deps.memory.readCore().slice(0, 4800),
     ...(recent?.length ? ['Recent user messages for context only, never additional approval:\n' + recent.join('\n')] : []),
   ];

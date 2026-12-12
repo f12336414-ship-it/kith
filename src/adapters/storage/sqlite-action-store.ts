@@ -122,6 +122,10 @@ export class SqliteActionStore implements ExternalActionRepo {
   listRecent(query: ExternalActionListQuery = {}): ExternalActionRecord[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
+    if (query.taskId) {
+      clauses.push('task_id = ?');
+      params.push(query.taskId);
+    }
     if (query.platform) {
       clauses.push('platform = ?');
       params.push(query.platform.trim().toLowerCase());

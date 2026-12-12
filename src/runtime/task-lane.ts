@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ApprovalRepo, NotifierPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, TaskRepo, TaskCancellation } from '../contracts/ports.js';
 import type { ApprovalRecord } from '../contracts/runtime-types.js';
-import type { TaskQueueProfile, TaskReceipt, TaskRecord } from '../contracts/types.js';
+import type { TaskQueueProfile, PlatformStep, TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import { ResourceLockManager } from './resource-lock.js';
 import { TaskApprovalGate, type ActiveTaskContext } from './task-approval-gate.js';
@@ -65,9 +65,13 @@ export class TaskLaneManager {
     }, deps.locks.renewalIntervalMs).unref();
   }
 
-  getApprovalGate(): TaskApprovalGate {
-    return this.gate;
+  reportPlatform(taskId: string, step: PlatformStep): void {
+    const attempt = this.running.get(taskId);
+    if (!attempt?.acceptingTools || !attempt.platforms) throw new Error('No active workstream task');
+    attempt.platforms.report(step);
   }
+
+  getApprovalGate(): TaskApprovalGate { return this.gate; }
 
   kick(): void {
     if (this.kicking || this.disposed || this.pauseCount) return;
@@ -201,7 +205,6 @@ export class TaskLaneManager {
     this.gate.dispose();
     await Promise.allSettled([...this.running.values()].map((attempt) => attempt.completion));
   }
-
   private stopAttempt(taskId: string, reason: string): void {
     const attempt = this.running.get(taskId);
     if (!attempt) {
@@ -213,11 +216,9 @@ export class TaskLaneManager {
     this.deps.capabilityServer.releaseTaskToken?.(taskId);
     this.gate.cancelForTask(taskId);
   }
-
   private rejectSystemRun(taskId: string, reason: string): void {
     this.systemRuns.get(taskId)?.reject(new Error(reason));
   }
-
   private readonly resumeQueue = (): void => {
     try {
       this.kick();
@@ -225,7 +226,6 @@ export class TaskLaneManager {
       console.error('[kith] Could not resume task queue:', errorMessage(err));
     }
   };
-
   private async runTask(attempt: RunningTask): Promise<void> {
     const { task, traceEvents } = attempt;
     const system = this.systemRuns.get(task.id);
@@ -250,9 +250,8 @@ export class TaskLaneManager {
       await this.gate.waitForTaskTools(task.id);
       if (this.disposed || this.deps.taskRepo.getById(task.id)?.status === 'cancelled') {
         this.rejectSystemRun(task.id, 'Task cancelled');
-      } else {
-        this.complete(task, outcome, system);
-      }
+      } else if (outcome.cancelled) await this.cancelTask(task.id, task.id);
+      else this.complete(task, outcome, system);
     } finally {
       try {
         this.gate.cancelForTask(task.id);
@@ -271,10 +270,10 @@ export class TaskLaneManager {
       }
     }
   }
-
   private complete(task: TaskRecord, outcome: TaskOutcome, system?: SystemSandboxRun): void {
     const receipt: TaskReceipt = {
       taskId: task.id, scopeId: task.scopeId, status: outcome.ok ? 'done' : 'failed',
+      platformIssues: outcome.platformIssues,
       summary: redactSecrets(outcome.summary).slice(0, 600), artifactPath: outcome.artifactPath, finishedAt: new Date().toISOString(),
     };
     if (task.kind !== 'system-sandbox') this.deps.taskRepo.finish(receipt, outcome.rawOutput);

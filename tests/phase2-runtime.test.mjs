@@ -265,6 +265,7 @@ test('WslDockerSandbox runs real isolated WSL2 container with read-only rootfs a
       allowNetwork: false,
     });
     assert.equal(res.exitCode, 0, res.stderr);
+    if (process.getuid?.()) assert.equal(fs.statSync(path.join(ws, 'from-container.txt')).uid, process.getuid());
     assert.equal(res.timedOut, false);
     assert.match(res.stdout, /^200\s/m);
     assert.match(res.stdout, /hello-kith-wsl/);

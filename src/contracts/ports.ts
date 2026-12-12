@@ -8,6 +8,7 @@ import type {
   MemorySearchHit,
   PermissionDecision,
   PermissionRequest,
+  PlatformStep,
   TaskRecord,
 } from './types.js';
 import type {
@@ -170,6 +171,7 @@ export interface SandboxPort {
 }
 
 export interface InternalToolHandlers {
+  platformStep?: (input: PlatformStep, context?: ToolExecutionContext) => Promise<{ ok: boolean }>;
   memorySearch(query: string, limit?: number): Promise<{ memories: MemorySearchHit[]; lessons: LessonRecord[] }>;
   memorySave(input: {
     target: 'core' | 'inbox' | 'lesson' | 'project';
