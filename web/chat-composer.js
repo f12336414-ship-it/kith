@@ -161,24 +161,39 @@ export function initChatComposer({ api, showToast, appendPending, onStart, onCom
     draft.text = input.value;
     const text = draft.text.trim();
     if (draft.sending || draft.files.some((att) => !att.dataBase64) || (!text && draft.files.length === 0)) return;
+    const prevText = draft.text;
+    const prevFiles = draft.files;
+    let cleared = false;
     draft.sending = true;
     render();
     let bubble;
     try {
       const limits = await loadLimits();
-      const attachments = draft.files.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }));
+      const attachments = prevFiles.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }));
       const body = JSON.stringify({ text, scopeId: destination, ...(attachments.length ? { attachments } : {}) });
       if (new TextEncoder().encode(body).byteLength > limits.maxBodyBytes) throw new Error('消息和附件合计超过请求上限。');
-      if (destination === scopeId) bubble = appendPending(text, draft.files);
+      if (destination === scopeId) bubble = appendPending(text, prevFiles);
       onStart(destination);
-      await api('/api/chat/send', { method: 'POST', body });
-      drafts.delete(destination);
+      draft.text = '';
+      draft.files = [];
+      cleared = true;
       if (destination === scopeId) {
         input.value = '';
         fitInput();
+        render();
       }
+      await api('/api/chat/send', { method: 'POST', body });
+      drafts.delete(destination);
       onComplete(destination);
     } catch (err) {
+      if (cleared) {
+        draft.text = prevText;
+        draft.files = prevFiles;
+        if (destination === scopeId) {
+          input.value = prevText;
+          fitInput();
+        }
+      }
       bubble?.remove();
       showToast(`未能发送：${err.message}`);
     } finally {
