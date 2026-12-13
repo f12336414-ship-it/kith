@@ -166,15 +166,19 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
     if (!dialog.open) dialog.showModal();
   }
 
-  function openQuickStart() {
+  function openQuickStart(preferredSite = '') {
     cleanupViewport();
     activeId = null;
     if (titleEl) titleEl.textContent = '网站登录';
     dialog.classList.remove('modal-browser');
     const configured = (getSites?.() || []).map((s) => ({ site: s.name, url: s.url, secretPrefix: s.secretPrefix }));
     const presets = configured.length ? configured : FALLBACK_SITES;
-    const defPreset = presets.find((p) => p.site.toUpperCase() === 'CSDN') || presets[0];
-    let selectedPrefix = defPreset.secretPrefix || '';
+    const prefLower = String(preferredSite || '').trim().toLowerCase();
+    const matched = prefLower ? presets.find((p) => p.site.toLowerCase() === prefLower || p.site.toLowerCase().includes(prefLower)) : null;
+    const defPreset = matched || presets.find((p) => p.site.toUpperCase() === 'CSDN') || presets[0];
+    const initialSite = matched ? matched.site : (preferredSite ? String(preferredSite).trim() : defPreset.site);
+    const initialUrl = matched ? matched.url : defPreset.url;
+    let selectedPrefix = matched ? (matched.secretPrefix || '') : (preferredSite ? '' : (defPreset.secretPrefix || ''));
     body.innerHTML = `
       <form id="login-quick-form" class="stack-form" method="POST" action="/api/login-requests" aria-labelledby="login-dialog-title">
         <p class="muted small">选择或输入需要登录的网站，直接在 Kith 内置浏览器窗口完成登录（扫码、短信、密码均适用）。</p>
@@ -183,11 +187,11 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
         </div>
         <div class="field">
           <label for="lq-site">网站名称</label>
-          <input id="lq-site" name="site" type="text" value="${escapeHtml(defPreset.site)}" required enterkeyhint="next" />
+          <input id="lq-site" name="site" type="text" value="${escapeHtml(initialSite)}" required enterkeyhint="next" />
         </div>
         <div class="field">
           <label for="lq-url">登录地址</label>
-          <input id="lq-url" name="url" type="url" value="${escapeHtml(defPreset.url)}" required autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" />
+          <input id="lq-url" name="url" type="url" value="${escapeHtml(initialUrl)}" required autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" />
         </div>
         <div class="login-actions">
           <button type="button" id="btn-quick-cancel" class="btn">关闭</button>

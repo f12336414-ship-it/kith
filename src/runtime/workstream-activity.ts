@@ -49,6 +49,7 @@ export class WorkstreamActivityTracker {
           status: ev.platformStep?.status === 'failed' || ev.platformStep?.status === 'blocked' ? 'error'
             : ev.platformStep?.status === 'done' ? 'ok' : 'running',
           taskId: ev.taskId,
+          platform: ev.platformStep?.platform,
           summary: ev.detail.slice(0, 140),
           detail: ev.stage,
         });
@@ -106,11 +107,12 @@ export class WorkstreamActivityTracker {
   }
 
   recordTrigger(slug: string, source: string, summary: string, taskId?: string): WorkstreamActivityItem {
+    const isRetry = source === 'retry';
     return this.pushItem(slug, {
-      kind: 'trigger',
-      status: 'running',
+      kind: isRetry ? 'recovery' : 'trigger',
+      status: isRetry ? 'warn' : 'running',
       taskId,
-      summary: `[${source}] ${summary}`.slice(0, 160),
+      summary: (isRetry ? `自动退避重试：${summary}` : `[${source}] ${summary}`).slice(0, 160),
     });
   }
 
@@ -167,7 +169,10 @@ export class WorkstreamActivityTracker {
 
   private pushItem(
     slug: string,
-    input: { kind: WorkstreamActivityKind; summary: string; detail?: string; taskId?: string; status?: WorkstreamActivityItem['status']; at?: string }
+    input: {
+      kind: WorkstreamActivityKind; summary: string; detail?: string; taskId?: string;
+      platform?: string; status?: WorkstreamActivityItem['status']; at?: string;
+    }
   ): WorkstreamActivityItem {
     const item: WorkstreamActivityItem = {
       id: randomUUID(),
@@ -176,6 +181,7 @@ export class WorkstreamActivityTracker {
       summary: input.summary,
       detail: input.detail,
       taskId: input.taskId,
+      platform: input.platform,
       status: input.status,
       at: input.at ?? new Date().toISOString(),
     };

@@ -13,6 +13,52 @@ export interface WorkstreamArtifact {
   updatedAt: string;
 }
 
+export interface WorkstreamPlatformHealth {
+  platform: string;
+  status: 'ok' | 'running' | 'warn' | 'error' | 'idle';
+  detail?: string;
+  updatedAt?: string;
+  taskId?: string;
+  uncertainActionId?: string;
+}
+
+export type WorkstreamFixActionKind =
+  | 'set_wakeup'
+  | 'open_login'
+  | 'open_live_browser'
+  | 'retry_now'
+  | 'ask_fix'
+  | 'open_approvals'
+  | 'open_trace';
+
+export interface WorkstreamFixAction {
+  kind: WorkstreamFixActionKind;
+  label: string;
+  primary?: boolean;
+  platform?: string;
+  taskId?: string;
+  prompt?: string;
+}
+
+export interface WorkstreamDiagnosis {
+  code:
+    | 'missing_timer'
+    | 'login_required'
+    | 'circuit_open'
+    | 'platform_issue'
+    | 'uncertain_action'
+    | 'approval_pending'
+    | 'human_check'
+    | 'task_failed';
+  severity: 'warn' | 'error';
+  title: string;
+  cause: string;
+  guide: string;
+  platforms?: string[];
+  recoverySummary?: string;
+  actions: WorkstreamFixAction[];
+}
+
 export interface WorkstreamRecord {
   revision: string;
   slug: string;
@@ -46,9 +92,11 @@ export interface WorkstreamRecord {
   nextWakeup: { topicKey: string; wakeAtIso: string; note: string } | null;
   latestActivity?: WorkstreamActivityItem;
   chatMessageCount?: number;
+  platformHealth?: WorkstreamPlatformHealth[];
+  diagnosis?: WorkstreamDiagnosis | null;
 }
 
-export type WorkstreamActivityKind = 'monitor' | 'trigger' | 'tool' | 'task_status' | 'receipt' | 'chat';
+export type WorkstreamActivityKind = 'monitor' | 'trigger' | 'tool' | 'task_status' | 'receipt' | 'chat' | 'recovery';
 
 export interface WorkstreamActivityItem {
   id: string;
@@ -57,6 +105,7 @@ export interface WorkstreamActivityItem {
   summary: string;
   detail?: string;
   taskId?: string;
+  platform?: string;
   status?: 'ok' | 'running' | 'warn' | 'error';
   at: string;
 }

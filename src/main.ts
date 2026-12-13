@@ -107,7 +107,7 @@ async function bootstrap(): Promise<void> {
   workstreamActivity.start();
   const workstreams = new WorkstreamService({
     memory, artifacts: storage.artifacts, tasks, proactive, skills: skillLoader,
-    workstreamRepo: storage.workstreams, activity: workstreamActivity, messageRepo: storage.messages, eventBus,
+    workstreamRepo: storage.workstreams, actionRepo: storage.actions, activity: workstreamActivity, messageRepo: storage.messages, eventBus,
   });
   tasks.reconcileOnStartup();
   const emailService = new EmailService(settings, secrets);

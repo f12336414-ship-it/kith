@@ -83,7 +83,7 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     });
   }
 
-  const openWorkDialog = (ws = null) => {
+  const openWorkDialog = (ws = null, opts = {}) => {
     editingSlug = ws ? ws.slug : null;
     editingRevision = ws?.revision;
     $('wf-wake').value = localWakeValue(ws?.nextWakeup?.wakeAtIso);
@@ -103,7 +103,13 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     $('wf-content-wrap').classList.toggle('hidden', !ws);
     if (ws) $('wf-content').value = workBody(ws);
     else { $('wf-goal').value = ''; $('wf-next').value = ''; }
+    const wakeField = $('wf-wake');
+    wakeField.classList.toggle('wake-focus-highlight', Boolean(opts.focusWake));
     $('work-dialog').showModal();
+    if (opts.focusWake) {
+      wakeField.focus();
+      wakeField.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
   };
 
   async function selectDesk(slug, tab = null) {
@@ -122,6 +128,8 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
       await refresh();
     } else if (action === 'edit') {
       openWorkDialog(ws);
+    } else if (action === 'edit-wake') {
+      openWorkDialog(ws, { focusWake: true });
     } else if (action === 'pause') {
       const nextStatus = ws.status === 'paused' ? 'active' : 'paused';
       await api(`/api/workstreams/${encodeURIComponent(ws.slug)}`, { method: 'PATCH', body: JSON.stringify({ status: nextStatus, revision: ws.revision }) });
@@ -141,8 +149,13 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     const mood = classifyWorkerMood(ws);
     const pal = MOOD_PALETTE[mood];
     const live = ws.latestActivity;
-    const subText = cleanSummaryText(live?.summary || ws.waitReason || '空闲待命中') || '空闲待命中';
+    const subText = cleanSummaryText(ws.diagnosis?.title || live?.summary || ws.waitReason || '空闲待命中') || '空闲待命中';
     const subTime = formatRelativeTime(live?.at || ws.updatedAt);
+    const health = ws.platformHealth || [];
+    const showPlatStrip = health.length > 1 || health.some((p) => p.status === 'error' || p.status === 'warn');
+    const platStrip = showPlatStrip
+      ? `<div class="desk-platform-strip">${health.map((p) => `<span class="desk-plat-pill plat-${escapeHtml(p.status)}" title="${escapeHtml(p.detail || p.status)}"><span class="plat-dot"></span>${escapeHtml(p.platform)}</span>`).join('')}</div>`
+      : '';
 
     return `
       <article class="office-desk" data-work-slug="${escapeHtml(ws.slug)}" data-mood="${mood}" data-selected="${selectedSlug === ws.slug}">
@@ -154,6 +167,7 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
             </button>
             <span class="desk-mood-tag"><span class="mood-dot dot-${mood}"></span>${pal.label}</span>
           </div>
+          ${platStrip}
           <div class="desk-meta-row">
             <span class="desk-sub-text">${escapeHtml(subText)}</span>
             <span class="desk-sub-time">${escapeHtml(subTime)}</span>

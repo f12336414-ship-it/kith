@@ -6,6 +6,7 @@ import { parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/contex
 import type { EventBusPort } from '../contracts/events.js';
 import type {
   ArtifactStorePort,
+  ExternalActionRepo,
   MessageRepo,
   ProactivePort,
   ProjectMemoryPort,
@@ -17,6 +18,7 @@ import type {
 import type { CreateWorkstreamInput, UpdateWorkstreamInput, WorkstreamActivityItem, WorkstreamDetailRecord, WorkstreamRecord } from '../contracts/workstream-types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
 import type { WorkstreamContext } from './workstream-context.js';
+import { buildPlatformHealth, buildWorkstreamDiagnosis, extractRecoveryEvents } from './workstream-diagnostics.js';
 import {
   documentRevision, STATUS_ORDER,
   workstreamTimer, newWorkstreamDocument,
@@ -32,6 +34,7 @@ export interface WorkstreamServiceDeps {
   proactive: Pick<ProactivePort, 'listState' | 'scheduleWakeup' | 'cancelWakeup'>;
   skills: SkillLoaderPort;
   workstreamRepo: WorkstreamRepo;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
   activity?: WorkstreamActivityTracker;
   messageRepo?: MessageRepo;
   eventBus: EventBusPort;
@@ -159,18 +162,22 @@ export class WorkstreamService {
     const historical: WorkstreamActivityItem[] = ws.recentRuns
       .filter((r) => !seenTasks.has(r.id))
       .map((r) => ({
-        id: `hist-${r.id}`,
-        slug: ws.slug,
-        kind: r.receipt ? 'receipt' : 'task_status',
-        taskId: r.id,
+        id: `hist-${r.id}`, slug: ws.slug, kind: r.receipt ? 'receipt' : 'task_status', taskId: r.id,
         status: historicalStatus(r),
         summary: r.receipt?.summary ? r.receipt.summary.slice(0, 180) : `[${r.status}] ${r.title}`,
-        detail: r.receipt?.artifactPath,
-        at: r.receipt?.finishedAt || r.updatedAt,
+        detail: r.receipt?.artifactPath, at: r.receipt?.finishedAt || r.updatedAt,
       }));
-    const activity = [...live, ...historical].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50);
+    const readTrace = this.deps.activity ? (r: WorkstreamRecord['recentRuns'][number]) => this.deps.activity!.readTaskTrace(r) : undefined;
+    const recovery = extractRecoveryEvents(ws.slug, ws.recentRuns, readTrace);
+    const seenIds = new Set<string>();
+    const activity = [...live, ...recovery, ...historical]
+      .filter((item) => !seenIds.has(item.id) && Boolean(seenIds.add(item.id) || true))
+      .sort((a, b) => b.at.localeCompare(a.at))
+      .slice(0, 60);
+    const pending = this.pendingActionsForScope(scopeId);
+    const diagnosis = buildWorkstreamDiagnosis(ws, ws.platformHealth ?? [], pending, recovery);
     return {
-      workstream: ws,
+      workstream: { ...ws, diagnosis },
       scopeId,
       chatMessages,
       scopeSummary: scopeCtx?.summaryText || undefined,
@@ -242,6 +249,11 @@ export class WorkstreamService {
     if (entry) this.deps.workstreamRepo.upsert(extractWorkstreamMetaRow(entry));
   }
 
+  private pendingActionsForScope(scopeId: string) {
+    return (this.deps.actionRepo?.listRecent({ limit: 40 }) ?? [])
+      .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
+  }
+
   private enrichWorkstream(ws: WorkstreamRecord, chatMessageCount: number): WorkstreamRecord {
     let latest = this.deps.activity?.getLatest(ws.slug);
     if (!latest && ws.recentRuns.length > 0) {
@@ -256,7 +268,11 @@ export class WorkstreamService {
         at: r.receipt?.finishedAt || r.updatedAt,
       };
     }
-    return { ...ws, latestActivity: latest, chatMessageCount };
+    const pending = this.pendingActionsForScope(workstreamScopeId(ws.slug));
+    const readTrace = this.deps.activity ? (r: WorkstreamRecord['recentRuns'][number]) => this.deps.activity!.readTaskTrace(r) : undefined;
+    const platformHealth = buildPlatformHealth(ws, pending, readTrace);
+    const diagnosis = buildWorkstreamDiagnosis(ws, platformHealth, pending, []);
+    return { ...ws, latestActivity: latest, chatMessageCount, platformHealth, diagnosis };
   }
 }
 

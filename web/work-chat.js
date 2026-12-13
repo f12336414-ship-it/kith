@@ -100,5 +100,16 @@ export function createWorkChat({ api, showToast, refresh, render }) {
       void send(ws.slug, input.value.trim(), messages);
     };
   }
-  return { syncForm, pendingHtml };
+  function focusInput(root) {
+    const input = root.querySelector('#work-inspector-chat-input');
+    input?.focus();
+    input?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  return {
+    syncForm,
+    pendingHtml,
+    focusInput,
+    sendQuick: (slug, text, messages) => send(slug, String(text || '').trim(), messages || []),
+  };
 }

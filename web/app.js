@@ -715,8 +715,27 @@ const inspectorPane = initWorkInspectorPane({
   openWorkInChat,
   onTrigger: (ws) => workView.runAction('trigger', ws),
   onEdit: (ws) => workView.runAction('edit', ws),
+  onEditWake: (ws) => workView.runAction('edit-wake', ws),
   onTogglePause: (ws) => workView.runAction('pause', ws),
   onToggleArchive: (ws) => workView.runAction('archive', ws),
+  onOpenLogin: (ws, platform) => {
+    const scope = `ws:${ws.slug}`;
+    const pLower = String(platform || '').trim().toLowerCase();
+    const pending = latestLoginRequests.find((r) => r.scopeId === scope && (!pLower || r.site.toLowerCase().includes(pLower)))
+      || latestLoginRequests.find((r) => r.scopeId === scope);
+    if (pending) loginModal.openRequest(pending);
+    else loginModal.openQuickStart(platform || ws.platforms?.[0] || '');
+  },
+  onOpenLiveBrowser: (ws) => loginModal.openLiveBrowser(ws?.slug),
+  onOpenApprovals: async () => {
+    await refreshApprovals();
+    const bar = $('approvals-bar');
+    if (bar && !bar.classList.contains('hidden')) {
+      bar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } else {
+      showToast('当前没有待处理的顶部审批项');
+    }
+  },
 });
 const workView = initWorkView({
   api,
