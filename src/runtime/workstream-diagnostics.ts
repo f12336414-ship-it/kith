@@ -49,18 +49,21 @@ export function buildPlatformHealth(
   for (const p of ordered) map.set(p.toLowerCase(), { platform: p, status: 'idle' });
 
   if (latestRun && readTrace) {
-    for (const ev of readTrace(latestRun).traceEvents) {
-      if (ev.step !== 'platform' || typeof ev.platform !== 'string') continue;
-      const name = platformName(ev.platform);
-      const key = name.toLowerCase();
-      if (!map.has(key)) continue;
-      map.set(key, {
-        platform: map.get(key)!.platform,
-        status: mapPlatStatus(ev.status),
-        detail: typeof ev.detail === 'string' ? ev.detail : undefined,
-        updatedAt: typeof ev.at === 'string' ? ev.at : latestRun.updatedAt,
-        taskId: latestRun.id,
-      });
+    const recent = ws.recentRuns.slice(0, 3);
+    const hasLivePlat = (r: TaskRecord) => r.status !== 'cancelled' && readTrace(r).traceEvents.some((e) => e.step === 'platform');
+    const scanRuns = (recent.some(hasLivePlat) ? recent.filter((r) => r.status !== 'cancelled') : recent).slice().reverse();
+    for (const run of scanRuns) {
+      for (const ev of readTrace(run).traceEvents) {
+        if (ev.step !== 'platform' || typeof ev.platform !== 'string') continue;
+        const key = platformName(ev.platform).toLowerCase();
+        const cur = map.get(key);
+        if (!cur) continue;
+        map.set(key, {
+          platform: cur.platform, status: mapPlatStatus(ev.status),
+          detail: typeof ev.detail === 'string' ? ev.detail : undefined,
+          updatedAt: typeof ev.at === 'string' ? ev.at : run.updatedAt, taskId: run.id,
+        });
+      }
     }
   }
 
@@ -100,26 +103,19 @@ export function buildPlatformHealth(
     }
   }
 
+  const ckptLower = (latestRun?.checkpointJson ?? '').toLowerCase();
   for (const [key, item] of map.entries()) {
     if (item.status !== 'idle' || !latestRun) continue;
     if (latestRun.status === 'running') {
       map.set(key, { ...item, status: 'running', detail: '本轮执行中', taskId: latestRun.id, updatedAt: latestRun.updatedAt });
     } else if (latestRun.status === 'done') {
-      map.set(key, {
-        ...item,
-        status: 'ok',
-        detail: '最近一轮已完成',
-        taskId: latestRun.id,
-        updatedAt: latestRun.receipt?.finishedAt ?? latestRun.updatedAt,
-      });
+      map.set(key, { ...item, status: 'ok', detail: '最近一轮已完成', taskId: latestRun.id, updatedAt: latestRun.receipt?.finishedAt ?? latestRun.updatedAt });
     } else if (latestRun.status === 'failed' && ordered.length === 1) {
-      map.set(key, {
-        ...item,
-        status: 'error',
-        detail: latestRun.receipt?.summary?.replace(/\s+/g, ' ').slice(0, 100) || '最近一轮执行失败',
-        taskId: latestRun.id,
-        updatedAt: latestRun.updatedAt,
-      });
+      map.set(key, { ...item, status: 'error', detail: latestRun.receipt?.summary?.replace(/\s+/g, ' ').slice(0, 100) || '最近一轮执行失败', taskId: latestRun.id, updatedAt: latestRun.updatedAt });
+    } else if (latestRun.status === 'needs_human_check' && (ordered.length === 1 || ckptLower.includes(item.platform.toLowerCase()))) {
+      map.set(key, { ...item, status: 'warn', detail: '任务曾中断，需核对是否已生效', taskId: latestRun.id, updatedAt: latestRun.updatedAt });
+    } else if (latestRun.status === 'queued' && ordered.length === 1) {
+      map.set(key, { ...item, detail: '已排队等待恢复执行', taskId: latestRun.id, updatedAt: latestRun.updatedAt });
     }
   }
   return ordered.map((p) => map.get(p.toLowerCase())!);

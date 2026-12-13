@@ -14,6 +14,13 @@ const MOOD_META = {
 };
 const PLAT_STATUS_LABELS = { ok: '正常', running: '进行中', warn: '待核实', error: '异常', idle: '待命' };
 const cleanText = (s) => String(s || '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[*`#>]+/g, '').replace(/\s+/g, ' ').trim();
+function matchesPlatformActivity(a, platform) {
+  const target = String(platform || '').trim().toLowerCase();
+  if (!target) return false;
+  if (a.platform && a.platform.toLowerCase() === target) return true;
+  const sum = String(a.summary || '').toLowerCase();
+  return sum.includes(`【${target}】`) || sum.includes(target);
+}
 const KIND_ICON = { monitor: '👀', trigger: '⚡', tool: '🔧', task_status: '📌', receipt: '📬', chat: '💬', recovery: '🩹' };
 
 function fmtTime(iso) {
@@ -105,7 +112,7 @@ export function initWorkInspectorPane({
       ? `<div class="work-wait-banner inspector-banner"><strong>当前状态 (${escapeHtml(ws.waitFor || ws.phase)})：</strong><span>${escapeHtml(ws.waitReason)}</span></div>` : '';
   };
 
-  const renderPlatforms = (ws) => {
+  const renderPlatforms = (ws, activityList = []) => {
     const health = ws.platformHealth || [];
     if (!health.length) return '';
     const activeItem = health.find((p) => p.platform === selectedPlatform) || null;
@@ -115,16 +122,26 @@ export function initWorkInspectorPane({
         <span>${escapeHtml(p.platform)}</span>
         <span class="plat-state-text">${escapeHtml(PLAT_STATUS_LABELS[p.status] || p.status)}</span>
       </button>`).join('');
+    const matched = activeItem
+      ? activityList.filter((a) => matchesPlatformActivity(a, activeItem.platform)).slice(0, 3)
+      : [];
+    const recentHtml = activeItem
+      ? matched.length
+        ? `<div class="platform-detail-events">${matched.map((a) => `<div class="platform-detail-ev"><span>${escapeHtml(cleanText(a.summary))}</span><span class="field-hint">${escapeHtml(fmtTime(a.at))}</span></div>`).join('')}</div>`
+        : '<div class="field-hint">暂无该平台近期步骤记录</div>'
+      : '';
     const detailHtml = activeItem ? `
       <div class="platform-detail-box">
         <div class="platform-detail-main">
           <strong>${escapeHtml(activeItem.platform)} · ${escapeHtml(PLAT_STATUS_LABELS[activeItem.status] || activeItem.status)}</strong>
-          <span>${escapeHtml(activeItem.detail || '暂无详细说明')}</span>
+          <span>${escapeHtml(activeItem.detail || '暂无详细说明')}${activeItem.uncertainActionId ? ` · 未决台账 ${escapeHtml(activeItem.uncertainActionId)}` : ''}</span>
           ${activeItem.updatedAt ? `<span class="field-hint">${escapeHtml(fmtTime(activeItem.updatedAt))}</span>` : ''}
+          ${recentHtml}
         </div>
         <div class="row-actions">
           <button type="button" class="btn btn-sm" data-plat-diagnose="${escapeHtml(activeItem.platform)}">排查 ${escapeHtml(activeItem.platform)}</button>
           <button type="button" class="btn btn-sm" data-plat-login="${escapeHtml(activeItem.platform)}">登录/核对</button>
+          ${activeItem.taskId ? `<button type="button" class="btn btn-sm" data-jump-trace="${escapeHtml(activeItem.taskId)}">查看相关步骤</button>` : ''}
         </div>
       </div>` : '';
     return `<div class="platform-health-wrap"><div class="platform-health-bar">${chips}</div>${detailHtml}</div>`;
@@ -138,13 +155,20 @@ export function initWorkInspectorPane({
     const isPlat = (a) => Boolean(a.platform) || /【[^】]+】/.test(a.summary || '');
     const recCount = all.filter(isRecovery).length;
     const platCount = all.filter(isPlat).length;
+    const selList = selectedPlatform ? all.filter((a) => matchesPlatformActivity(a, selectedPlatform)) : [];
+    const selPill = selectedPlatform
+      ? `<button type="button" class="filter-pill ${activityFilter === 'selected_platform' ? 'active' : ''}" data-act-filter="selected_platform">仅看 ${escapeHtml(selectedPlatform)} (${selList.length})</button>`
+      : '';
     const filterBar = `
       <div class="activity-filter-bar" role="group" aria-label="动态筛选">
         <button type="button" class="filter-pill ${activityFilter === 'all' ? 'active' : ''}" data-act-filter="all">全部 (${all.length})</button>
         <button type="button" class="filter-pill ${activityFilter === 'recovery' ? 'active' : ''}" data-act-filter="recovery">异常与自愈 (${recCount})</button>
         <button type="button" class="filter-pill ${activityFilter === 'platform' ? 'active' : ''}" data-act-filter="platform">平台进度 (${platCount})</button>
+        ${selPill}
       </div>`;
-    const list = activityFilter === 'recovery' ? all.filter(isRecovery) : activityFilter === 'platform' ? all.filter(isPlat) : all;
+    const list = activityFilter === 'selected_platform' && selectedPlatform ? selList
+      : activityFilter === 'recovery' ? all.filter(isRecovery)
+      : activityFilter === 'platform' ? all.filter(isPlat) : all;
     if (!list.length) {
       return `${mon}${filterBar}<p class="muted small">${all.length ? '当前筛选条件下暂无记录。' : '当前还没有记录到该工位的实时动态；触发跑一轮或发起对话后会立刻显示。'}</p>`;
     }
@@ -264,7 +288,7 @@ export function initWorkInspectorPane({
       </div>
       ${renderDiagnosis(ws)}
       ${ws.nextWakeup ? `<div class="work-wait-banner inspector-banner"><strong>下次唤醒</strong><time>${escapeHtml(new Date(ws.nextWakeup.wakeAtIso).toLocaleString())}</time></div>` : ''}
-      ${renderPlatforms(ws)}
+      ${renderPlatforms(ws, latestDetail.activity || [])}
       <div class="work-tablist drawer-tablist" role="tablist" aria-label="选中打工人详情标签">
         <button type="button" role="tab" class="work-tab" data-insp-tab="activity" aria-selected="${currentTab === 'activity'}">实时动态</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="chat" aria-selected="${currentTab === 'chat'}">作业聊天 (${(latestDetail.chatMessages || []).length})</button>
@@ -285,6 +309,7 @@ export function initWorkInspectorPane({
     root.querySelectorAll('[data-plat-select]').forEach((b) => b.addEventListener('click', () => {
       const p = b.dataset.platSelect;
       selectedPlatform = selectedPlatform === p ? null : p;
+      if (!selectedPlatform && activityFilter === 'selected_platform') activityFilter = 'all';
       render();
     }));
     root.querySelector('[data-plat-diagnose]')?.addEventListener('click', (e) => {
@@ -324,12 +349,14 @@ export function initWorkInspectorPane({
     render();
   }
 
-  async function load(slug, isSlugSwitch = false) {
+  async function load(slug, isSlugSwitch = false, forcedPlatform = null) {
     const version = ++loadVersion;
     const { detail } = await api(`/api/workstreams/${encodeURIComponent(slug)}/detail`);
     if (currentSlug !== slug || loadVersion !== version) return;
     latestDetail = detail;
-    if (isSlugSwitch || !selectedPlatform) {
+    if (forcedPlatform) {
+      selectedPlatform = forcedPlatform;
+    } else if (isSlugSwitch || !selectedPlatform) {
       const bad = (detail.workstream?.platformHealth || []).find((p) => p.status === 'error' || p.status === 'warn');
       selectedPlatform = bad ? bad.platform : null;
     }
@@ -340,20 +367,30 @@ export function initWorkInspectorPane({
 
   return {
     getSelectedSlug: () => currentSlug,
-    async select(slug, tab = null) {
+    getSelectedPlatform: () => selectedPlatform,
+    async select(slug, tab = null, platform = null) {
       const changed = currentSlug !== slug;
       currentSlug = slug;
       if (tab) currentTab = tab;
+      if (platform) {
+        selectedPlatform = platform;
+        if (!tab) currentTab = 'activity';
+      }
+      if (!changed && latestDetail) {
+        render();
+        if (!slug) return;
+        return load(slug, false, platform);
+      }
       if (changed) {
         traceCache.clear();
-        selectedPlatform = null;
+        selectedPlatform = platform || null;
         activityFilter = 'all';
         latestDetail = null;
         chat.syncForm(root, null);
         panel.innerHTML = '<div class="inspector-empty" role="status">正在加载工位…</div>';
       }
       if (!slug) { latestDetail = null; return renderEmpty(); }
-      await load(slug, changed);
+      await load(slug, changed, platform);
     },
     clear() { currentSlug = null; selectedPlatform = null; latestDetail = null; renderEmpty(); },
     onActivityEvent(ev) {

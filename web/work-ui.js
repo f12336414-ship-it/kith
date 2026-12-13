@@ -5,6 +5,7 @@ import { escapeHtml } from './markdown.js';
 import { MOOD_PALETTE, classifyWorkerMood, renderEmptyDeskSvg, renderHumanDeskScene } from './office-desk-scene.js';
 
 const RUN_STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
+const PLAT_SHORT_LABELS = { ok: '正常', running: '干活', warn: '待核实', error: '异常', idle: '待命' };
 const ACTIVE_RUN_SET = new Set(['queued', 'running', 'waiting_approval', 'needs_human_check']);
 const $ = (id) => document.getElementById(id);
 
@@ -112,12 +113,16 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     }
   };
 
-  async function selectDesk(slug, tab = null) {
+  async function selectDesk(slug, tab = null, platform = null) {
     selectedSlug = slug;
     document.querySelectorAll('.office-desk[data-work-slug]').forEach((el) => {
-      el.setAttribute('data-selected', String(el.dataset.workSlug === slug));
+      const isDesk = el.dataset.workSlug === slug;
+      el.setAttribute('data-selected', String(isDesk));
+      el.querySelectorAll('.desk-plat-item[data-desk-platform]').forEach((btn) => {
+        btn.setAttribute('data-plat-active', String(isDesk && Boolean(platform) && btn.dataset.deskPlatform === platform));
+      });
     });
-    await inspectorPane?.select(slug, tab);
+    await inspectorPane?.select(slug, tab, platform);
   }
 
   async function runAction(action, ws) {
@@ -152,14 +157,20 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     const subText = cleanSummaryText(ws.diagnosis?.title || live?.summary || ws.waitReason || '空闲待命中') || '空闲待命中';
     const subTime = formatRelativeTime(live?.at || ws.updatedAt);
     const health = ws.platformHealth || [];
-    const showPlatStrip = health.length > 1 || health.some((p) => p.status === 'error' || p.status === 'warn');
-    const platStrip = showPlatStrip
-      ? `<div class="desk-platform-strip">${health.map((p) => `<span class="desk-plat-pill plat-${escapeHtml(p.status)}" title="${escapeHtml(p.detail || p.status)}"><span class="plat-dot"></span>${escapeHtml(p.platform)}</span>`).join('')}</div>`
+    const hasPlatforms = health.length > 0;
+    const activePlat = selectedSlug === ws.slug ? inspectorPane?.getSelectedPlatform?.() : null;
+    const platStack = hasPlatforms
+      ? `<div class="desk-platform-stack" role="group" aria-label="平台运行状态">${health.map((p) => {
+          const st = p.status || 'idle';
+          const lbl = PLAT_SHORT_LABELS[st] || st;
+          const tip = `${p.platform} · ${lbl}${p.detail ? `：${p.detail}` : ''}`;
+          return `<button type="button" class="desk-plat-item plat-${escapeHtml(st)}" data-desk-select="${escapeHtml(ws.slug)}" data-desk-platform="${escapeHtml(p.platform)}" data-plat-active="${activePlat === p.platform}" title="${escapeHtml(tip)}"><span class="plat-dot"></span><span class="desk-plat-name">${escapeHtml(p.platform)}</span><span class="desk-plat-state">${escapeHtml(lbl)}</span></button>`;
+        }).join('')}</div>`
       : '';
 
     return `
       <article class="office-desk" data-work-slug="${escapeHtml(ws.slug)}" data-mood="${mood}" data-selected="${selectedSlug === ws.slug}">
-        <div class="desk-stage">${renderHumanDeskScene(ws)}</div>
+        <div class="desk-stage">${renderHumanDeskScene(ws, { hideMonitor: hasPlatforms })}${platStack}</div>
         <div class="desk-footer">
           <div class="desk-title-row">
             <button type="button" class="desk-primary-btn" data-desk-select="${escapeHtml(ws.slug)}">
@@ -167,7 +178,6 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
             </button>
             <span class="desk-mood-tag"><span class="mood-dot dot-${mood}"></span>${pal.label}</span>
           </div>
-          ${platStrip}
           <div class="desk-meta-row">
             <span class="desk-sub-text">${escapeHtml(subText)}</span>
             <span class="desk-sub-time">${escapeHtml(subTime)}</span>
@@ -209,8 +219,9 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     box.innerHTML = filtered.length
       ? `<div class="office-desk-grid">${filtered.map(renderOfficeDeskCard).join('')}</div>`
       : '<p class="office-zone-empty">当前筛选状态下暂无工位。</p>';
-    box.querySelectorAll('[data-desk-select]').forEach((b) => b.addEventListener('click', () => {
-      void selectDesk(b.dataset.deskSelect, b.dataset.deskTab || null);
+    box.querySelectorAll('[data-desk-select]').forEach((b) => b.addEventListener('click', (e) => {
+      if (b.classList.contains('desk-plat-item')) e.stopPropagation();
+      void selectDesk(b.dataset.deskSelect, b.dataset.deskTab || null, b.dataset.deskPlatform || null);
     }));
   };
 

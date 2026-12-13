@@ -108,7 +108,8 @@ function renderHumanArms(mood, pal) {
     <rect x="156" y="100" width="7" height="10" rx="1.2" fill="${pal.body}" opacity="0.45"/>`;
 }
 
-export function renderHumanDeskScene(ws) {
+export function renderHumanDeskScene(ws, opts = {}) {
+  const hideMonitor = Boolean(opts.hideMonitor);
   const seed = hashStr(ws.slug || 'work');
   const hairColor = HAIR_COLORS[(seed >> 2) % HAIR_COLORS.length];
   const hairStyle = (seed >> 4) % 5;
@@ -141,7 +142,7 @@ export function renderHumanDeskScene(ws) {
       <rect x="6" y="6" width="268" height="128" rx="14" fill="var(--bg-canvas)" stroke="${pal.body}" stroke-opacity="0.35" stroke-width="1.2"/>
       <ellipse cx="176" cy="76" rx="44" ry="42" fill="${pal.glow}"/>
 
-      <g transform="translate(16, 0)">
+      <g transform="translate(${hideMonitor ? 24 : 16}, 0)">
         <rect x="132" y="36" width="56" height="60" rx="14" fill="var(--bg-muted)" stroke="${pal.body}" stroke-opacity="0.4" stroke-width="1.3"/>
         <path d="M132 115c0-20 11-31 28-31s28 11 28 31z" fill="${pal.body}"/>
         <path d="M148 85c3 5 21 5 24 0l4 29h-32z" fill="${pal.shade}" opacity="0.35"/>
@@ -154,10 +155,11 @@ export function renderHumanDeskScene(ws) {
       </g>
 
       <rect x="16" y="112" width="248" height="11" rx="5" fill="var(--bg-surface)" stroke="var(--border)" stroke-width="1.4"/>
+      ${hideMonitor ? '' : `
       <rect x="28" y="29" width="80" height="52" rx="7" fill="#334155" stroke="${pal.body}" stroke-opacity="0.45" stroke-width="1.4"/>
       ${renderScreenContent(mood, pal)}
       <rect x="63" y="81" width="10" height="22" fill="#64748b"/>
-      <rect x="52" y="102" width="32" height="5" rx="2.5" fill="#64748b"/>
+      <rect x="52" y="102" width="32" height="5" rx="2.5" fill="#64748b"/>`}
 
       <rect x="148" y="106" width="52" height="6" rx="2.5" fill="var(--bg-muted)" stroke="var(--border)"/>
       <rect x="230" y="100" width="15" height="11" rx="3" fill="var(--bg-surface)" stroke="var(--border)" stroke-width="1.3"/>

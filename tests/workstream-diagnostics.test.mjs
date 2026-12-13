@@ -183,3 +183,50 @@ test('WorkstreamService recovers trace self-recovery events across restart and e
     store.close();
   });
 });
+
+test('buildPlatformHealth preserves prior platform outcomes across queued retries and flags needs_human_check', () => {
+  const preserved = buildPlatformHealth(
+    {
+      platforms: ['CSDN', '博客园'],
+      waitFor: undefined,
+      recentRuns: [
+        {
+          id: 't_rec', kind: 'workstream-step', title: 'Recovery run', queueProfile: 'workspace', status: 'queued',
+          idempotencyKey: 'k2', sideEffect: false, payloadJson: '{}',
+          createdAt: '2026-12-14T01:05:00Z', updatedAt: '2026-12-14T01:05:00Z',
+        },
+        {
+          id: 't_prev', kind: 'workstream-step', title: 'Prev run', queueProfile: 'workspace', status: 'failed',
+          idempotencyKey: 'k1', sideEffect: true, payloadJson: '{}',
+          createdAt: '2026-12-14T01:00:00Z', updatedAt: '2026-12-14T01:02:00Z',
+        },
+      ],
+    },
+    [],
+    (task) => task.id === 't_rec'
+      ? { taskId: 't_rec', traceEvents: [] }
+      : {
+        taskId: 't_prev',
+        traceEvents: [
+          { step: 'platform', platform: 'CSDN', status: 'done', detail: '已发布 ep03', at: '2026-12-14T01:01:00Z' },
+          { step: 'platform', platform: '博客园', status: 'failed', detail: 'MetaWeblog timeout', at: '2026-12-14T01:02:00Z' },
+        ],
+      }
+  );
+  assert.deepEqual(preserved.map((p) => [p.platform, p.status]), [
+    ['CSDN', 'ok'],
+    ['博客园', 'error'],
+  ]);
+
+  const humanCheck = buildPlatformHealth({
+    platforms: ['X'],
+    waitFor: undefined,
+    recentRuns: [{
+      id: 't_hc', kind: 'workstream-step', title: 'X Ep04', queueProfile: 'workspace', status: 'needs_human_check',
+      idempotencyKey: 'k3', sideEffect: true, payloadJson: '{}',
+      createdAt: '2026-12-14T01:00:00Z', updatedAt: '2026-12-14T01:03:00Z',
+    }],
+  });
+  assert.equal(humanCheck[0].status, 'warn');
+  assert.match(humanCheck[0].detail, /核对/);
+});
