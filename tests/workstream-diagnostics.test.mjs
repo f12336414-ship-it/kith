@@ -74,10 +74,17 @@ test('buildPlatformHealth identifies per-platform ok, failed, uncertain action, 
 test('buildWorkstreamDiagnosis produces structured guides and one-click actions per failure mode', () => {
   const missingTimer = buildWorkstreamDiagnosis({
     slug: 'social-ops', title: 'X Ops', status: 'active', phase: 'waiting_user',
-    waitFor: 'user', waitReason: '定时未登记，请在编辑中重新选择唤醒时间。', recentRuns: [],
+    waitFor: 'user', waitReason: '定时未登记，等待 Kith 自动排期。', recentRuns: [],
   });
   assert.equal(missingTimer.code, 'missing_timer');
-  assert.equal(missingTimer.actions[0].kind, 'set_wakeup');
+  assert.equal(missingTimer.actions[0].kind, 'ask_fix');
+  assert.equal(missingTimer.actions.some((a) => a.kind === 'set_wakeup'), false);
+
+  const runningWithOldTimer = buildWorkstreamDiagnosis({
+    slug: 'social-ops', title: 'X Ops', status: 'active', phase: 'running',
+    waitFor: 'user', waitReason: '定时未登记，等待 Kith 自动排期。', recentRuns: [],
+  });
+  assert.equal(runningWithOldTimer, null);
 
   const loginErr = buildWorkstreamDiagnosis({
     slug: 'x-ops', title: 'X Ops', status: 'active', phase: 'waiting_event',

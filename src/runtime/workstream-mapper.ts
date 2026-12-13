@@ -164,7 +164,7 @@ export function buildWorkstreamRecord(
     autonomy,
     phase,
     waitFor: missingTimer && row.waitFor === 'time' ? 'user' : row.waitFor,
-    waitReason: unregistered ? [row.waitReason, '定时未登记，请在编辑中重新选择唤醒时间。'].filter(Boolean).join(' · ') : row.waitReason,
+    waitReason: unregistered ? [row.waitReason, '定时未登记，等待 Kith 自动排期。'].filter(Boolean).join(' · ') : row.waitReason,
     monitor: row.monitor,
     monitorIntervalSec: row.monitorIntervalSec,
     monitorNetwork: row.monitorNetwork,

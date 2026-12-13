@@ -261,15 +261,14 @@ export function buildWorkstreamDiagnosis(
       platforms: badNames.length ? badNames : undefined, recoverySummary, actions,
     };
   }
-  if (ws.waitReason?.includes('定时未登记')) {
+  if (ws.phase !== 'running' && ws.waitReason?.includes('定时未登记')) {
     return {
       code: 'missing_timer', severity: 'warn', title: '定时唤醒未登记', cause: ws.waitReason,
-      guide: '计划文本里有唤醒说明，但未登记进系统定时器，工位不会自动启动。',
+      guide: '该工位当前没有生效的系统定时器，不会自动唤醒。点「让 Kith 自动排期」或「立即跑一轮」即可由 Kith 自行重新登记。',
       recoverySummary,
       actions: [
-        { kind: 'set_wakeup', label: '设置下次唤醒', primary: true },
+        { kind: 'ask_fix', label: '让 Kith 自动排期', primary: true, prompt: '请根据本工位当前推进节奏与目标窗口，调用 kith_schedule_wakeup 自动登记下次执行时间（无需我手动设置）。' },
         { kind: 'retry_now', label: '立即跑一轮' },
-        { kind: 'ask_fix', label: '让 Kith 安排排期', prompt: '请根据本工位推进节奏重新调用 kith_schedule_wakeup 登记下次执行时间。' },
       ],
     };
   }
