@@ -6,7 +6,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CdpLiveView } from '../dist/adapters/browser/cdp-live-view.js';
-import { buildBrowserLaunchArgs } from '../dist/adapters/browser/local-browser-launcher.js';
+import {
+  buildBrowserLaunchArgs,
+  LocalBrowserLauncher,
+  resolveWindowsProfileDir,
+} from '../dist/adapters/browser/local-browser-launcher.js';
+import {
+  ensureProfileSentinel,
+  readProfileSentinel,
+  stampProfile,
+  verifyProfile,
+} from '../dist/adapters/browser/cdp-profile.js';
 import { isWindowsHostBrowserMode, resolveWindowsHostConfig } from '../dist/adapters/browser/browser-launch-config.js';
 import { matchSiteAuthCookie, probeBrowserSiteSessions } from '../dist/adapters/browser/site-session-probe.js';
 import { createAuthSettingsRoutes } from '../dist/adapters/channels/web-routes-auth-settings.js';
@@ -106,6 +116,12 @@ async function startMockCdpServer(cookies = []) {
         recorded.push({ method: msg.method, params: msg.params });
         if (msg.method === 'Page.captureScreenshot') {
           socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: { data: fakeJpegB64 } })));
+        } else if (msg.method === 'Storage.setCookies') {
+          for (const c of msg.params?.cookies || []) {
+            const domain = c.domain || (c.url ? new URL(c.url).hostname : 'localhost');
+            cookies.push({ ...c, domain });
+          }
+          socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: { success: true } })));
         } else if (msg.method === 'Storage.getCookies' || msg.method === 'Network.getAllCookies') {
           socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: { cookies } })));
         } else if (msg.method === 'Page.startScreencast') {
@@ -379,5 +395,35 @@ test('probeBrowserSiteSessions clears stale badges, preserves tokens, and wires 
     assert.deepEqual(sent.data.needsLogin, ['CSDN', 'X']);
   } finally {
     await cdp.close();
+  }
+});
+
+test('Isolated browser profiles verify via sentinel cookie, fail closed on foreign port, and normalize Windows path without --enable-automation', async () => {
+  const cdp = await startMockCdpServer([]);
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-prof-'));
+  try {
+    const port = Number(new URL(cdp.cdpUrl).port);
+    const profDir = path.join(wsDir, 'browser-profiles', 'writer');
+    const sentinel = ensureProfileSentinel(profDir);
+    assert.equal(readProfileSentinel(profDir), sentinel);
+
+    const wsUrl = `ws://127.0.0.1:${port}/devtools/browser/mock`;
+    assert.equal(await verifyProfile(wsUrl, sentinel), false);
+    assert.equal(await stampProfile(wsUrl, sentinel), true);
+    assert.equal(await verifyProfile(wsUrl, sentinel), true);
+    assert.equal(await verifyProfile(wsUrl, '0'.repeat(64)), false);
+
+    // Foreign Chrome without matching sentinel on the named profile's CDP port must fail closed.
+    const launcher = new LocalBrowserLauncher(wsDir, port, undefined, 'foreign');
+    assert.equal(await launcher.isRunning(), false);
+    assert.equal(await launcher.ensureRunning(), false);
+
+    assert.equal(resolveWindowsProfileDir('C:\\KithProfile\\', 'writer'), 'C:\\KithProfiles\\writer');
+    assert.equal(resolveWindowsProfileDir('C:\\KithProfile\\', ''), 'C:\\KithProfile');
+    const args = buildBrowserLaunchArgs({ cdpPort: 9223, profileDir: 'C:\\KithProfiles\\writer', url: 'https://x.com/', headless: true });
+    assert.equal(args.includes('--enable-automation'), false);
+  } finally {
+    await cdp.close();
+    fs.rmSync(wsDir, { recursive: true, force: true });
   }
 });

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -120,6 +120,39 @@ export function resolveWindowsHostConfig(env: NodeJS.ProcessEnv = process.env): 
   const explicitUa = env.KITH_BROWSER_WIN_UA?.trim();
   const userAgent = explicitUa || (background ? DEFAULT_WINDOWS_USER_AGENT : undefined);
   return { bin: resolveWindowsHostBinary(env), cdpPort, profileDir, proxyUrl, background, userAgent };
+}
+
+export function resolveWindowsProfileDir(baseDir: string, profile: string): string {
+  const clean = baseDir.replace(/[\\/]+$/, '');
+  return profile ? path.win32.join(`${clean}s`, profile) : clean;
+}
+
+export function hasLinuxBinary(cmd: string): boolean {
+  try {
+    return Boolean(execFileSync('which', [cmd], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+  } catch {
+    return false;
+  }
+}
+
+export async function startXvfbDisplay(): Promise<{ child: ChildProcess; display: string } | null> {
+  for (let n = 99; n <= 120; n += 1) {
+    const sock = `/tmp/.X11-unix/X${n}`;
+    if (fs.existsSync(sock)) continue;
+    const display = `:${n}`;
+    const child = spawn('Xvfb', [display, '-screen', '0', '1280x860x24', '-nolisten', 'tcp'], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(sock)) return { child, display };
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    try { child.kill('SIGTERM'); } catch {}
+  }
+  return null;
 }
 
 /** Resolve local Playwright or system Chromium/Chrome binary for same-OS browser mode. */

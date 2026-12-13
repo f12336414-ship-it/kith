@@ -1,5 +1,4 @@
-import { verifyProfile } from './cdp-profile.js';
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BrowserLauncherPort } from '../../contracts/ports.js';
@@ -7,22 +6,25 @@ import type { BrowserLaunchResult } from '../../contracts/runtime-types.js';
 import type { BrowserLaunchMode } from '../../contracts/web-ports.js';
 import {
   buildBrowserLaunchArgs,
+  hasLinuxBinary,
   isWindowsHostBrowserMode,
   resolveBrowserProxyUrl,
   resolveLocalBrowserBinary,
   resolveWindowsHostConfig,
+  resolveWindowsProfileDir,
+  startXvfbDisplay,
   validateHttpUrl,
 } from './browser-launch-config.js';
+import {
+  ensureProfileSentinel,
+  openOrFocusCdpTab,
+  readProfileSentinel,
+  resolveBrowserWsUrl,
+  stampProfile,
+  verifyProfile,
+} from './cdp-profile.js';
 
-export { buildBrowserLaunchArgs, resolveBrowserProxyUrl };
-
-function hasLinuxBinary(cmd: string): boolean {
-  try {
-    return Boolean(execFileSync('which', [cmd], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
-  } catch {
-    return false;
-  }
-}
+export { buildBrowserLaunchArgs, resolveBrowserProxyUrl, resolveWindowsProfileDir };
 
 export class LocalBrowserLauncher implements BrowserLauncherPort {
   private readonly profileDir: string;
@@ -55,15 +57,30 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
 
   private windowsConfig() {
     const cfg = resolveWindowsHostConfig();
-    return this.profile ? { ...cfg, profileDir: path.win32.join(cfg.profileDir + 's', this.profile), cdpPort: this.cdpPort + 1 } : cfg;
+    return this.profile ? { ...cfg, profileDir: resolveWindowsProfileDir(cfg.profileDir, this.profile), cdpPort: this.cdpPort + 1 } : cfg;
+  }
+
+  private async fetchVersionWs(): Promise<string | null> {
+    this.ensureBridge?.();
+    try {
+      const res = await fetch(`${this.cdpUrl}/json/version`, { signal: AbortSignal.timeout(1500) });
+      return res.ok ? await resolveBrowserWsUrl(res) : null;
+    } catch {
+      return null;
+    }
   }
 
   async isRunning(): Promise<boolean> {
     this.ensureBridge?.();
     try {
-      const res = await fetch(`${this.cdpUrl}/json/version`, { signal: AbortSignal.timeout(1500) });
-      if (!res.ok || !this.profile) return res.ok;
-      return await verifyProfile(res, isWindowsHostBrowserMode() ? this.windowsConfig().profileDir : this.profileDir);
+      if (!this.profile) {
+        const res = await fetch(`${this.cdpUrl}/json/version`, { signal: AbortSignal.timeout(1500) });
+        return res.ok;
+      }
+      const sentinel = readProfileSentinel(this.profileDir);
+      if (!sentinel) return false;
+      const wsUrl = await this.fetchVersionWs();
+      return wsUrl ? await verifyProfile(wsUrl, sentinel) : false;
     } catch {
       return false;
     }
@@ -94,7 +111,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
         while (Date.now() < stopAt && (await this.isRunning())) await new Promise((r) => setTimeout(r, 150));
         this.launchedPid = null;
       } else {
-        const targetId = await this.openOrFocusTab(safeUrl);
+        const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl);
         const message = this.mode === 'desktop'
           ? '已在专用浏览器窗口中打开登录页'
           : '已在 Kith 内置浏览器中打开目标页面';
@@ -106,7 +123,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     if (!started.ok) {
       return { launched: false, alreadyRunning: false, cdpUrl: this.cdpUrl, message: started.error! };
     }
-    const targetId = await this.openOrFocusTab(safeUrl);
+    const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl);
     const message = this.mode === 'desktop'
       ? '已自动弹出专用登录浏览器，完成后点击下方确认（登录态将持久保留）'
       : '内置浏览器已在后台就绪，可直接在下方实时窗口操作登录（登录态将持久保留）';
@@ -131,12 +148,16 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     const headless = await this.configureDisplayMode(env);
     const args = buildBrowserLaunchArgs({ cdpPort: this.cdpPort, profileDir: this.profileDir, url: 'about:blank', proxyUrl, headless });
     const ok = await this.spawnAndWaitForCdp(bin, args, env, proxyUrl ?? '', 8000);
-    return ok ? { ok: true } : { ok: false, error: '浏览器已拉起但调试端口暂未就绪，请稍候点击「重新连接」' };
+    if (ok) return { ok: true };
+    const msg = this.profile
+      ? '独立浏览器档案未能启动，或目标 CDP 端口已被其他浏览器占用'
+      : '浏览器已拉起但调试端口暂未就绪，请稍候点击「重新连接」';
+    return { ok: false, error: msg };
   }
 
   private async openWindowsHostUrl(safeUrl: string): Promise<BrowserLaunchResult> {
     if (await this.isRunning()) {
-      const targetId = await this.openOrFocusTab(safeUrl);
+      const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl);
       const message = this.mode === 'headless'
         ? '已在 Windows 后台 Chrome 中打开目标页面'
         : '已在 Windows 桌面浏览器中打开目标页面';
@@ -146,7 +167,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     if (!started.ok) {
       return { launched: false, alreadyRunning: false, cdpUrl: this.cdpUrl, message: started.error! };
     }
-    const targetId = await this.openOrFocusTab(safeUrl);
+    const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl);
     const message = this.mode === 'headless'
       ? 'Windows 后台 Chrome 已就绪，可直接在下方实时窗口操作登录（登录态将持久保留）'
       : '已自动启动 Windows 原生 Chrome，可直接操作或在下方实时窗口登录（登录态将持久保留）';
@@ -176,9 +197,11 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       userAgent: cfg.userAgent,
     });
     const ok = await this.spawnAndWaitForCdp(cfg.bin, args, undefined, cfg.proxyUrl ?? '', 12_000);
-    return ok
-      ? { ok: true, cdpPort: cfg.cdpPort }
-      : { ok: false, cdpPort: cfg.cdpPort, error: `Windows Chrome 已拉起但未能通过 wsl-cdp-bridge 连接到端口 ${cfg.cdpPort}，请检查 wsl-cdp-bridge 服务状态` };
+    if (ok) return { ok: true, cdpPort: cfg.cdpPort };
+    const msg = this.profile
+      ? `独立 Windows Chrome 档案（端口 ${cfg.cdpPort}）未能启动或校验通过，请检查端口是否被其他浏览器占用`
+      : `Windows Chrome 已拉起但未能通过 wsl-cdp-bridge 连接到端口 ${cfg.cdpPort}，请检查 wsl-cdp-bridge 服务状态`;
+    return { ok: false, cdpPort: cfg.cdpPort, error: msg };
   }
 
   private async spawnAndWaitForCdp(
@@ -188,7 +211,13 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     proxyKey: string,
     timeoutMs: number
   ): Promise<boolean> {
-    if (this.profile) args.unshift('--enable-automation');
+    if (this.profile) {
+      const existingWs = await this.fetchVersionWs();
+      if (existingWs) {
+        const sentinel = readProfileSentinel(this.profileDir);
+        return Boolean(sentinel && (await verifyProfile(existingWs, sentinel)));
+      }
+    }
     const child = spawn(bin, args, { detached: true, stdio: 'ignore', ...(env ? { env } : {}) });
     let launchError: Error | undefined;
     child.once('error', (err) => { launchError = err; });
@@ -198,7 +227,16 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
 
     const deadline = Date.now() + timeoutMs;
     while (!launchError && Date.now() < deadline) {
-      if (await this.isRunning()) return true;
+      if (!this.profile) {
+        if (await this.isRunning()) return true;
+      } else {
+        const wsUrl = await this.fetchVersionWs();
+        if (wsUrl) {
+          const sentinel = ensureProfileSentinel(this.profileDir);
+          if (await verifyProfile(wsUrl, sentinel)) return true;
+          if (await stampProfile(wsUrl, sentinel)) return true;
+        }
+      }
       await new Promise((r) => setTimeout(r, 250));
     }
     return false;
@@ -232,45 +270,10 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
 
   private async ensureXvfb(): Promise<string | null> {
     if (this.xvfbChild && !this.xvfbChild.killed && this.xvfbDisplay) return this.xvfbDisplay;
-    for (let n = 99; n <= 120; n += 1) {
-      const sock = `/tmp/.X11-unix/X${n}`;
-      if (fs.existsSync(sock)) continue;
-      const display = `:${n}`;
-      const xvfb = spawn('Xvfb', [display, '-screen', '0', '1280x860x24', '-nolisten', 'tcp'], {
-        detached: true,
-        stdio: 'ignore',
-      });
-      xvfb.unref();
-      const deadline = Date.now() + 2000;
-      while (Date.now() < deadline) {
-        if (fs.existsSync(sock)) {
-          this.xvfbChild = xvfb;
-          this.xvfbDisplay = display;
-          return display;
-        }
-        await new Promise((r) => setTimeout(r, 80));
-      }
-      try { xvfb.kill('SIGTERM'); } catch {}
-    }
-    return null;
-  }
-
-  private async openOrFocusTab(safeUrl: string): Promise<string> {
-    const listRes = await fetch(`${this.cdpUrl}/json/list`, { signal: AbortSignal.timeout(2000) });
-    if (!listRes.ok) throw new Error('无法读取内置浏览器标签页');
-    const tabs = (await listRes.json()) as Array<{ id?: string; type?: string; url?: string }>;
-    const match = tabs.find((t) => t.type === 'page' && t.id && t.url === safeUrl);
-    if (match?.id) {
-      const res = await fetch(`${this.cdpUrl}/json/activate/${encodeURIComponent(match.id)}`, { signal: AbortSignal.timeout(2000) });
-      if (res.ok) return match.id;
-    }
-
-    const url = `${this.cdpUrl}/json/new?${encodeURIComponent(safeUrl)}`;
-    let res = await fetch(url, { method: 'PUT', signal: AbortSignal.timeout(3000) });
-    if (res.status === 405) res = await fetch(url, { signal: AbortSignal.timeout(3000) });
-    if (!res.ok) throw new Error('内置浏览器打不开指定网址');
-    const tab = (await res.json()) as { id?: string };
-    if (!tab.id) throw new Error('内置浏览器未返回目标标签');
-    return tab.id;
+    const started = await startXvfbDisplay();
+    if (!started) return null;
+    this.xvfbChild = started.child;
+    this.xvfbDisplay = started.display;
+    return started.display;
   }
 }
