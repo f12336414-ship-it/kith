@@ -7,6 +7,7 @@ import type { ModelCatalog, ModelChoice, ModelConnection, ModelPin } from '../co
 import type { ExternalMcpPort, ModelEngineFactory, OAuthPort, SettingsPort, TaskRepo } from '../contracts/ports.js';
 import type { WorkstreamRepo } from '../contracts/repo-ports.js';
 import { browserServers, resolveModel, taskPin } from './model-routing.js';
+import { ModelCooldownTracker } from './model-failover.js';
 import { inferWorkstreamMcpTags } from './workstream-protocol.js';
 import {
   assertUnique, buildCandidate, deleteRequest, editRequest, parse, probeRequest, routeRequest, saveRequest, type ModelKeys,
@@ -40,6 +41,7 @@ function mask(account?: string) {
 export class ModelService {
   private readonly verified = new Map<string, Verified>();
   private readonly failures = new Map<string, string>();
+  private readonly cooldowns = new ModelCooldownTracker();
   constructor(private readonly deps: Dependencies) {}
 
   private load(revision: number) {
@@ -83,7 +85,8 @@ export class ModelService {
       const profile = this.profile(c);
       const missing = secretName ? !this.deps.keys.get(secretName)
         : c.kind === 'acp' && c.acp.preset !== 'custom' && c.acp.profileId !== 'default' && !profile?.loggedIn;
-      const status = missing ? '需重新授权' : this.failures.get(c.id) ?? (c.verifiedAt ? '已验证' : '未验证');
+      const cooling = this.cooldowns.isCoolingDown(c.id);
+      const status = missing ? '需重新授权' : cooling ? '冷却中（限流/配额）' : this.failures.get(c.id) ?? (c.verifiedAt ? '已验证' : '未验证');
       return {
         ...info, status, account: mask(profile?.account), usesKey: Boolean(secretName),
         browser: browserServers(this.deps.mcps, c).length > 0,
@@ -95,13 +98,21 @@ export class ModelService {
 
   pinTask(scope: string, payload: Record<string, unknown>, once?: ModelChoice): ModelPin {
     const { models } = this.deps.settings.get();
-    const pin = resolveModel(models, 'task', scope, once);
-    if (models.connections.find(c => c.id === pin.connectionId)?.kind === 'api') pin.builtInOnly = true;
     const slug = parseWorkstreamScopeSlug(scope);
-    const configured = slug && this.deps.workstreams.getBySlug(slug)?.browserProfile;
+    const configured = (slug && this.deps.workstreams.getBySlug(slug)?.browserProfile) || undefined;
+    const requiresBrowser = Array.isArray(payload.mcpTags) && payload.mcpTags.some(browserTag);
+    let pin = resolveModel(models, 'task', scope, once);
+    if (!once && this.cooldowns.isCoolingDown(pin.connectionId)) {
+      const backup = this.cooldowns.selectBackupChoice(models, pin.connectionId, {
+        requiresBrowser,
+        hasBrowser: (c) => browserForProfile(browserServers(this.deps.mcps, c), configured).length > 0,
+      });
+      if (backup) pin = resolveModel(models, 'task', scope, backup);
+    }
+    if (models.connections.find(c => c.id === pin.connectionId)?.kind === 'api') pin.builtInOnly = true;
     if (configured) pin.browserProfile = configured;
-    if (Array.isArray(payload.mcpTags) && payload.mcpTags.some(browserTag)) {
-      const requested = payload.mcpTags.filter(t => browserTag(t) && t.startsWith('browser:'));
+    if (requiresBrowser) {
+      const requested = (payload.mcpTags as string[]).filter(t => browserTag(t) && t.startsWith('browser:'));
       if (configured === 'none' || requested.some(t => t !== 'browser:' + (configured || 'default'))) {
         throw new Error('浏览器档案与当前工位配置不符');
       }
@@ -109,6 +120,23 @@ export class ModelService {
       pin.requiresBrowser = true;
     }
     return pin;
+  }
+
+  reportConnectionLimit(connectionId: string, reason: string, scopeId?: string, requiresBrowser = false): ModelChoice | null {
+    this.cooldowns.markUnhealthy(connectionId, reason);
+    this.failures.set(connectionId, /429|Rate Limit|Quota/i.test(reason) ? '额度受限（冷却中）' : '账号校验受限（冷却中）');
+    const { models } = this.deps.settings.get();
+    const slug = scopeId ? parseWorkstreamScopeSlug(scopeId) : null;
+    const browserProfile = (slug && this.deps.workstreams.getBySlug(slug)?.browserProfile) || undefined;
+    return this.cooldowns.selectBackupChoice(models, connectionId, {
+      requiresBrowser,
+      hasBrowser: (c) => browserForProfile(browserServers(this.deps.mcps, c), browserProfile).length > 0,
+    });
+  }
+
+  clearCooldown(connectionId: string): void {
+    this.cooldowns.clear(connectionId);
+    this.failures.delete(connectionId);
   }
 
   private checkBrowser(models: ModelCatalog, pin: ModelPin, label: string, profile?: string) {
@@ -175,6 +203,7 @@ export class ModelService {
       throw error;
     }
     this.failures.delete(item.id);
+    this.cooldowns.clear(item.id);
     if (old?.secretName && old.secretName !== item.secretName) this.deps.keys.remove(old.secretName);
     return { id: item.id, revision: models.revision };
   }

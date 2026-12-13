@@ -1,8 +1,13 @@
+import type { ModelChoice } from '../contracts/model-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { WorkstreamScheduleRepo } from '../contracts/ports.js';
 import { redactJson } from '../kernel/dlp.js';
 
-type WorkstreamTriggerSource = 'continue' | 'wakeup' | 'monitor' | 'webhook' | 'login' | 'capability' | 'signal' | 'user' | 'retry';
+type WorkstreamTriggerSource =
+  | 'continue' | 'wakeup' | 'monitor' | 'webhook' | 'login' | 'capability' | 'signal' | 'user' | 'retry' | 'half_open';
+
+export type RecoveryMode =
+  | 'transient' | 'model_failover' | 'budget_split' | 'platform_subset' | 'reconcile_readonly' | 'half_open';
 
 export interface WorkstreamTriggerOptions {
   source: WorkstreamTriggerSource;
@@ -12,6 +17,10 @@ export interface WorkstreamTriggerOptions {
   burstTurn?: number;
   retryCount?: number;
   idempotencyKey?: string;
+  targetPlatforms?: string[];
+  modelChoice?: ModelChoice;
+  recoveryMode?: RecoveryMode;
+  halfOpenAttempt?: number;
 }
 
 export class WorkstreamSchedule {

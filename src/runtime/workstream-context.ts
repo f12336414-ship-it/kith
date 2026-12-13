@@ -1,5 +1,6 @@
 import { parseWorkstreamScopeSlug } from '../contracts/context-types.js';
 import type { WorkstreamAutonomy } from '../contracts/workstream-types.js';
+import { platformName } from './platform-catalog.js';
 import { buildWorkstreamWorkerPrompt, inferWorkstreamMcpTags } from './workstream-protocol.js';
 import type { MessageRepo, ProjectMemoryPort, WorkstreamMetaRow } from '../contracts/ports.js';
 import type { TaskRecord } from '../contracts/types.js';
@@ -49,15 +50,24 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
   const payload = JSON.parse(task.payloadJson);
   if (payload.project !== slug) return 'cancel';
   const autonomy = restrictAutonomy(payload.autonomy, ws.autonomy);
+  const readonlyReconcile = payload.recoveryMode === 'reconcile_readonly' && ws.autonomy !== 'manual';
   if (payload.trigger?.source !== 'user') {
-    if (autonomy === 'manual') return 'cancel';
+    if (autonomy === 'manual' && !readonlyReconcile) return 'cancel';
     if (ws.waitFor === 'user' || ws.waitFor === 'circuit_open') return 'defer';
   }
-  const platforms = ws.platforms;
+  const targets = Array.isArray(payload.targetPlatforms)
+    ? payload.targetPlatforms.map((p: unknown) => platformName(String(p)).toLowerCase()).filter(Boolean) : [];
+  const platforms = targets.length
+    ? ws.platforms.filter((p) => targets.includes(platformName(p).toLowerCase()))
+    : ws.platforms;
   // A queued job must never silently switch accounts or gain browser access.
   const tags = inferWorkstreamMcpTags(ws);
   if (payload.mcpTags && JSON.stringify(payload.mcpTags) !== JSON.stringify(tags)) return 'cancel';
-  return { ...task, sideEffect: Boolean(task.effectStarted || autonomy !== 'manual'), payloadJson: JSON.stringify({ ...payload, autonomy, platforms }) };
+  return {
+    ...task,
+    sideEffect: readonlyReconcile ? false : Boolean(task.effectStarted || autonomy !== 'manual'),
+    payloadJson: JSON.stringify({ ...payload, autonomy, platforms }),
+  };
 }
 
 export function workerInstructions(task: TaskRecord, payload: Record<string, unknown>, deps: StepContextDeps): string[] {
@@ -74,7 +84,15 @@ export function workerInstructions(task: TaskRecord, payload: Record<string, unk
   const brief = formatWorkstreamHeader({
     ...ws, autonomy: String(payload.autonomy), recentRuns: ws.recentRuns.filter(r => r.id !== task.id),
   });
+  const extraRules: string[] = [];
+  if (payload.recoveryMode === 'reconcile_readonly') {
+    extraRules.push('只读核验模式：严禁发帖/写入/提交，只可检查线上页面与历史记录并调用 kith_action_finish 完成台账收口。');
+  }
+  if (Array.isArray(payload.targetPlatforms) && payload.targetPlatforms.length > 0 && ws.platforms.length > 0) {
+    extraRules.push(`局部自愈模式：本轮仅针对平台 [${ws.platforms.join('、')}] 排查并恢复，其他已完成平台禁止重复执行。`);
+  }
   return [
+    ...extraRules,
     buildWorkstreamWorkerPrompt(slug, payload), brief,
     'Use kith_platform_step with the listed platform before each platform (running) and after each result (done, blocked or failed). Include the exact operation and reason. Continue independent platforms. Never label the whole work done when a platform is blocked.',
     'Core memory and constraints:\n' + deps.memory.readCore().slice(0, 4800),

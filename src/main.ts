@@ -112,8 +112,11 @@ async function bootstrap(): Promise<void> {
   tasks.reconcileOnStartup();
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime = new WorkstreamRuntime({
-    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, proactive, messageRepo: storage.messages,
-    schedule: storage.schedule, proactiveRepo: storage.proactive, sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, eventBus,
+    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, actionRepo: storage.actions,
+    proactive, messageRepo: storage.messages,
+    schedule: storage.schedule, proactiveRepo: storage.proactive,
+    sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, eventBus,
+    failoverModel: (pin, reason, scopeId) => models.reportConnectionLimit(pin.connectionId, reason, scopeId, Boolean(pin.requiresBrowser)),
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));
   const browsers = new BrowserProfiles(WORKSPACE_DIR, () => settings.get().network.proxyUrl);

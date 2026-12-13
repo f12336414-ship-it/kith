@@ -1,0 +1,261 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { SkillLoader } from '../dist/adapters/capabilities/skill-loader.js';
+import { SettingsStore } from '../dist/adapters/config/settings-store.js';
+import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
+import { MemoryService } from '../dist/domain/memory/memory-service.js';
+import { EventBus } from '../dist/kernel/event-bus.js';
+import { ModelCooldownTracker } from '../dist/runtime/model-failover.js';
+import { ModelService } from '../dist/runtime/model-service.js';
+import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { TaskCompletionCoordinator } from '../dist/runtime/task-completion-coordinator.js';
+import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
+import { prepareTask } from '../dist/runtime/workstream-context.js';
+import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
+import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-rec-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
+    });
+}
+
+function makeHarness(ws, opts = {}) {
+  const bus = new EventBus();
+  const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+  const mem = new MemoryService(ws, store.memory, bus, false);
+  mem.init();
+  const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals, opts.pinModel);
+  const notices = [];
+  let rtRef = null;
+  const proactive = new ProactiveEngine(
+    store.proactive, mem, { notify: async (t, b, u) => notices.push({ t, b, u }) }, bus, undefined,
+    (w) => rtRef?.onWakeup(w) ?? false
+  );
+  const skills = new SkillLoader(ws, parseFrontmatter);
+  const activity = new WorkstreamActivityTracker({
+    eventBus: bus, artifacts: store.artifacts, findWorkstreamByTaskId: (id) => store.workstreams.findSlugByTaskId?.(id) ?? null,
+  });
+  activity.start();
+  const workstreams = new WorkstreamService({
+    memory: mem, artifacts: store.artifacts, tasks, proactive, skills,
+    workstreamRepo: store.workstreams, actionRepo: store.actions, activity, eventBus: bus,
+  });
+  const runtime = new WorkstreamRuntime({
+    workspaceDir: ws, workstreams, activity, tasks, actionRepo: store.actions, proactive,
+    schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
+    sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
+    eventBus: bus,
+    retryBaseMs: opts.retryBaseMs ?? 15,
+    halfOpenDelayMs: opts.halfOpenDelayMs ?? 60_000,
+    defaultWakeFallbackMs: opts.defaultWakeFallbackMs ?? 4 * 3600_000,
+    failoverModel: opts.failoverModel,
+  });
+  rtRef = runtime;
+  runtime.start();
+  const coordinator = new TaskCompletionCoordinator({
+    eventBus: bus, outbox: store.tasks, readArtifact: (f) => store.maintenance.readArtifact(f),
+    deliverWorkerReceipt: (task, receipt, raw) => runtime.onTaskCompleted(task, receipt, raw),
+    sendSystemFollowup: async () => ({ reply: 'ok' }),
+    deliverFallback: () => {},
+  });
+  coordinator.start();
+  return {
+    bus, store, mem, tasks, notices, proactive, activity, workstreams, runtime, coordinator,
+    close() {
+      coordinator.dispose();
+      runtime.dispose();
+      activity.dispose();
+      workstreams.dispose();
+      proactive.dispose();
+      store.close();
+    },
+  };
+}
+
+test('P0: uncertain external action triggers read-only reconciliation (never blind repost); escalates cleanly if retry fails', async () => {
+  await withTempDir(async (ws) => {
+    const h = makeHarness(ws, { retryBaseMs: 15 });
+    try {
+      h.workstreams.createWorkstream({ slug: 'x-ops', title: 'X Ops', autonomy: 'full', platforms: ['X'] });
+      const { task: t1 } = h.runtime.triggerStep('x-ops', { source: 'user', summary: 'Post Ep04' });
+      h.store.tasks.claim(t1);
+      h.store.tasks.markSideEffect(t1.id);
+      h.store.actions.reserve({
+        id: 'act_unc_1', platform: 'X', account: '@test', actionType: 'post', contentHash: 'h1',
+        taskId: t1.id, scopeId: 'ws:x-ops',
+      });
+      // Finish fails while action is still reserved/uncertain.
+      const receipt1 = { taskId: t1.id, scopeId: 'ws:x-ops', status: 'failed', summary: 'ETIMEDOUT', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(receipt1);
+      h.bus.emit('task.completed', { receipt: receipt1 });
+
+      // Read-only reconcile scheduled at +5s in production; verify pending action in schedule and test trigger directly via due time wait or prepareTask.
+      const queued = h.store.schedule.pendingActions();
+      assert.equal(queued.length, 1);
+      const opts = JSON.parse(queued[0].payloadJson);
+      assert.equal(opts.recoveryMode, 'reconcile_readonly');
+      assert.equal(opts.autonomyLimit, 'manual');
+
+      // Re-run via immediate trigger mimicking schedule drain and verify prepareTask keeps it non-side-effecting!
+      h.store.schedule.finishAction('x-ops', queued[0].key);
+      const { task: t2 } = h.runtime.triggerStep('x-ops', opts);
+      assert.equal(t2.sideEffect, false);
+      const prepared = prepareTask(t2, { workstreams: h.workstreams, memory: h.mem });
+      assert.notEqual(prepared, 'cancel');
+      assert.notEqual(prepared, 'defer');
+      assert.equal(prepared.sideEffect, false);
+
+      // If the read-only reconcile itself fails, it opens circuit_open instead of looping.
+      h.store.tasks.claim(t2);
+      const receipt2 = { taskId: t2.id, scopeId: 'ws:x-ops', status: 'failed', summary: 'still uncertain', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(receipt2);
+      h.bus.emit('task.completed', { receipt: receipt2 });
+      assert.equal(h.workstreams.getWorkstream('x-ops').phase, 'circuit_open');
+    } finally { h.close(); }
+  });
+});
+
+test('P0: partial platform failure retries ONLY failed platform, budget exhaustion splits once, and missing wakeAtIso auto-schedules fallback', async () => {
+  await withTempDir(async (ws) => {
+    const h = makeHarness(ws, { retryBaseMs: 15, defaultWakeFallbackMs: 60_000 });
+    try {
+      h.workstreams.createWorkstream({ slug: 'blog', title: 'Blog', autonomy: 'full', platforms: ['CSDN', '博客园', '稀土掘金'] });
+      const { task: t1 } = h.runtime.triggerStep('blog', { source: 'user', summary: 'Publish EP04' });
+      h.store.tasks.claim(t1);
+      const receipt1 = {
+        taskId: t1.id, scopeId: 'ws:blog', status: 'done', summary: '博客园超时',
+        platformIssues: [{ platform: '博客园', status: 'failed', detail: 'HTTP 502 Bad Gateway' }],
+        finishedAt: new Date().toISOString(),
+      };
+      h.store.tasks.finish(receipt1, 'partial');
+      h.bus.emit('task.completed', { receipt: receipt1, rawOutput: 'partial' });
+
+      await delay(50);
+      const runs = h.workstreams.getWorkstream('blog').recentRuns;
+      assert.equal(runs.length, 2);
+      const t2 = runs[0];
+      assert.equal(JSON.parse(t2.payloadJson).recoveryMode, 'platform_subset');
+      const prep2 = prepareTask(t2, { workstreams: h.workstreams, memory: h.mem });
+      assert.deepEqual(JSON.parse(prep2.payloadJson).platforms, ['博客园']);
+
+      // Verify wait without wakeAtIso auto-fills a fallback wakeup.
+      h.store.tasks.claim(t2);
+      const rawWait = '已收尾\n```kith-next\n{"action":"wait","waitFor":"time","reason":"稍后复检阅读量"}\n```';
+      const receipt2 = { taskId: t2.id, scopeId: 'ws:blog', status: 'done', summary: 'done', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(receipt2, rawWait);
+      h.bus.emit('task.completed', { receipt: receipt2, rawOutput: rawWait });
+      assert.ok(h.workstreams.getWorkstream('blog').nextWakeup?.wakeAtIso);
+      assert.ok(h.activity.listForSlug('blog').some((a) => a.kind === 'recovery' && /补登兜底定时/.test(a.summary)));
+
+      // Budget exhaustion on a new workstream triggers 1 budget_split continuation.
+      h.workstreams.createWorkstream({ slug: 'bsplit', title: 'BSplit', autonomy: 'full' });
+      const { task: b1 } = h.runtime.triggerStep('bsplit', { source: 'user', summary: 'Long task' });
+      h.store.tasks.claim(b1);
+      h.store.tasks.markSideEffect(b1.id);
+      const rBudget = { taskId: b1.id, scopeId: 'ws:bsplit', status: 'failed', summary: 'Task tool budget exhausted.', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(rBudget);
+      h.bus.emit('task.completed', { receipt: rBudget });
+      const pending = h.store.schedule.pendingActions();
+      assert.equal(pending.length, 1);
+      assert.equal(JSON.parse(pending[0].payloadJson).recoveryMode, 'budget_split');
+    } finally { h.close(); }
+  });
+});
+
+test('P1: ModelService cools down rate-limited connection and fails over to compatible backup ACP connection', async (t) => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-failover-'));
+  const settings = new SettingsStore(ws);
+  const secrets = new SecretsStore(ws);
+  const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+  t.after(() => { store.close(); fs.rmSync(ws, { recursive: true, force: true }); });
+
+  const profiles = ['acc1', 'acc2'].map((id) => ({ id, loggedIn: true, account: `${id}@test.local` }));
+  const oauth = { listProfiles: () => profiles, resolveProfileHome: (p, id) => path.join(ws, p, id) };
+  const browserMcp = { enabled: true, allowedLanes: ['task'], tags: ['browser'], name: 'web', transport: 'stdio', command: 'browser' };
+  const mcps = { listConfigs: () => [browserMcp], getServersForLane: () => [browserMcp] };
+  const factory = (item) => ({
+    name: `${item.kind}:${item.name}`,
+    testConnection: async () => ({ ok: true, engine: item.kind, detail: 'ok', latencyMs: 5, httpMcp: true, models: ['m1'] }),
+    async createSession() { return { sessionId: 's1', async close() {} }; },
+    async dispose() {},
+  });
+
+  const svc = new ModelService({
+    settings, keys: secrets.modelKeys, factory, oauth, mcps, tasks: store.tasks, onChange() {},
+    workstreams: { list: () => [{ slug: 'x-ops', title: 'X', platforms: ['X'] }], getBySlug: () => ({ slug: 'x-ops', title: 'X', platforms: ['X'] }) },
+  });
+  const rev = () => settings.get().models.revision;
+  const addAcp = async (profileId) => {
+    const p = await svc.probe({ revision: rev(), kind: 'acp', preset: 'agy', profileId, name: profileId, model: '', maxTasks: 1 });
+    return svc.save({ token: p.token }).id;
+  };
+  const c1 = await addAcp('acc1');
+  const c2 = await addAcp('acc2');
+  const apiProbe = await svc.probe({ revision: rev(), kind: 'api', provider: 'openai', name: 'api-only', key: 'k-secret', model: 'gpt-4o', maxTasks: 1 });
+  const cApi = svc.save({ token: apiProbe.token }).id;
+  svc.assign({ revision: rev(), defaults: { chat: { connectionId: cApi, model: 'gpt-4o' }, task: { connectionId: c1, model: 'm1' } }, workstreams: {} });
+
+  // Failover requiring browser MUST select ACP backup c2, NEVER api-only cApi.
+  const backup = svc.reportConnectionLimit(c1, '429 Rate Limit Exceeded', 'ws:x-ops', true);
+  assert.deepEqual(backup, { connectionId: c2, model: 'm1' });
+  assert.match(svc.list().connections.find((c) => c.id === c1).status, /冷却中/);
+
+  // Subsequent new tasks without explicit override automatically skip cooling-down c1!
+  const nextPin = svc.pinTask('ws:x-ops', { mcpTags: ['browser'] });
+  assert.equal(nextPin.connectionId, c2);
+
+  // Clearing cooldown restores c1.
+  svc.clearCooldown(c1);
+  assert.equal(svc.pinTask('ws:x-ops', { mcpTags: ['browser'] }).connectionId, c1);
+
+  const tracker = new ModelCooldownTracker();
+  tracker.markUnhealthy('x', '429', 1000, 100);
+  assert.equal(tracker.isCoolingDown('x', 500), true);
+  assert.equal(tracker.isCoolingDown('x', 1100), false);
+});
+
+test('P2: circuit_open from transient errors auto-schedules half-open probe after cooldown and recovers cleanly', async () => {
+  await withTempDir(async (ws) => {
+    const h = makeHarness(ws, { retryBaseMs: 10, halfOpenDelayMs: 40 });
+    try {
+      h.workstreams.createWorkstream({ slug: 'net-ws', title: 'Net WS', autonomy: 'full' });
+      const { task: t1 } = h.runtime.triggerStep('net-ws', { source: 'user', summary: 'Step 1' });
+      for (let i = 0; i < 3; i++) {
+        const cur = h.workstreams.getWorkstream('net-ws').recentRuns[0];
+        h.store.tasks.claim(cur);
+        const rec = { taskId: cur.id, scopeId: 'ws:net-ws', status: 'failed', summary: 'HTTP 503 Service Unavailable', finishedAt: new Date().toISOString() };
+        h.store.tasks.finish(rec);
+        h.bus.emit('task.completed', { receipt: rec });
+        if (i < 2) await delay(35);
+      }
+
+      assert.equal(h.workstreams.getWorkstream('net-ws').phase, 'circuit_open');
+      // Wait for half-open timer (+40ms) to fire automatically!
+      await delay(75);
+      const afterHalfOpen = h.workstreams.getWorkstream('net-ws');
+      assert.equal(afterHalfOpen.recentRuns.length, 4);
+      const probeTask = afterHalfOpen.recentRuns[0];
+      assert.equal(JSON.parse(probeTask.payloadJson).trigger.source, 'half_open');
+
+      // When the half-open probe succeeds, circuit stays clear and workstream returns healthy.
+      h.store.tasks.claim(probeTask);
+      const okRec = { taskId: probeTask.id, scopeId: 'ws:net-ws', status: 'done', summary: 'Recovered!', finishedAt: new Date().toISOString() };
+      const okRaw = 'ok\n```kith-next\n{"action":"done","summary":"All clear"}\n```';
+      h.store.tasks.finish(okRec, okRaw);
+      h.bus.emit('task.completed', { receipt: okRec, rawOutput: okRaw });
+      assert.equal(h.workstreams.getWorkstream('net-ws').status, 'done');
+      assert.equal(h.store.schedule.getCircuit('net-ws'), null);
+    } finally { h.close(); }
+  });
+});

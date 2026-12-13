@@ -108,12 +108,17 @@ export class WorkstreamActivityTracker {
 
   recordTrigger(slug: string, source: string, summary: string, taskId?: string): WorkstreamActivityItem {
     const isRetry = source === 'retry';
+    const isHalfOpen = source === 'half_open';
     return this.pushItem(slug, {
-      kind: isRetry ? 'recovery' : 'trigger',
-      status: isRetry ? 'warn' : 'running',
+      kind: isRetry || isHalfOpen ? 'recovery' : 'trigger',
+      status: isRetry || isHalfOpen ? 'warn' : 'running',
       taskId,
-      summary: (isRetry ? `自动退避重试：${summary}` : `[${source}] ${summary}`).slice(0, 160),
+      summary: (isHalfOpen ? `半开探活自动恢复：${summary}` : isRetry ? `自动退避重试：${summary}` : `[${source}] ${summary}`).slice(0, 160),
     });
+  }
+
+  recordRecovery(slug: string, summary: string, status: 'ok' | 'warn' | 'error' = 'warn', taskId?: string): WorkstreamActivityItem {
+    return this.pushItem(slug, { kind: 'recovery', status, taskId, summary: summary.slice(0, 160) });
   }
 
   listForSlug(slug: string, limit = 40): WorkstreamActivityItem[] {

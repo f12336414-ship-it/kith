@@ -1,5 +1,5 @@
 import type { InternalToolName } from './permissions.js';
-import type { AcpPreset } from './model-types.js';
+import type { AcpPreset, ModelChoice } from './model-types.js';
 import type {
   EvolutionRunRecord,
   LoginRequestInput,
@@ -128,7 +128,7 @@ export interface MemoryToolPort extends ProjectMemoryPort {
 }
 
 export interface TaskDispatchPort {
-  dispatchTask(input: DispatchTaskInput): DispatchTaskResult;
+  dispatchTask(input: DispatchTaskInput, once?: ModelChoice): DispatchTaskResult;
 }
 
 export interface TaskCancellation {

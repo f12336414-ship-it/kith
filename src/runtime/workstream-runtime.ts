@@ -1,15 +1,25 @@
-import { wakeInstant } from '../contracts/wakeup.js';
 import { createHash } from 'node:crypto';
+import type { ModelChoice, ModelPin } from '../contracts/model-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { EmailPort } from '../contracts/email-types.js';
-import type { MessageRepo, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, WorkstreamMetaRow, WorkstreamScheduleRepo } from '../contracts/ports.js';
+import type { ExternalActionRepo, MessageRepo, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, WorkstreamScheduleRepo } from '../contracts/ports.js';
 import type { ProactiveSignalInput } from '../contracts/runtime-types.js';
 import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/workstream-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
 import { WorkstreamMonitorRunner } from './workstream-monitor.js';
 import { WorkstreamNotices } from './workstream-notices.js';
-import { inferWorkstreamMcpTags, parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
+import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
+import {
+  buildTriggerPayload,
+  isHalfOpenTask,
+  isReconcileTask,
+  matchesLoginWait,
+  pendingScopeActions,
+  planFailureRecovery,
+  planPartialPlatformRecovery,
+  resolveWaitWakeAt,
+} from './workstream-recovery.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
@@ -19,6 +29,7 @@ export interface WorkstreamRuntimeDeps {
   workstreams: WorkstreamService;
   activity?: WorkstreamActivityTracker;
   tasks: TaskDispatchPort;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
   proactive: Pick<ProactivePort, 'recordDirectNotice'>;
   proactiveRepo: ProactiveRepo;
   schedule: WorkstreamScheduleRepo;
@@ -26,10 +37,12 @@ export interface WorkstreamRuntimeDeps {
   email?: EmailPort;
   messageRepo: Pick<MessageRepo, 'append' | 'getById'>;
   eventBus: EventBusPort;
+  failoverModel?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;
   retryBaseMs?: number;
+  halfOpenDelayMs?: number;
+  defaultWakeFallbackMs?: number;
 }
 
-const TRANSIENT_RE = /ACP connection closed|ECONNRESET|ETIMEDOUT|socket hang up|terminated/i;
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
 export class WorkstreamRuntime {
@@ -38,11 +51,15 @@ export class WorkstreamRuntime {
   private readonly monitorRunner: WorkstreamMonitorRunner;
   private readonly notices: WorkstreamNotices;
   private readonly retryBaseMs: number;
+  private readonly halfOpenDelayMs: number;
+  private readonly defaultWakeFallbackMs: number;
   private unsubs: Array<() => void> = [];
 
   constructor(private readonly deps: WorkstreamRuntimeDeps) {
     this.schedule = new WorkstreamSchedule(deps.schedule, (slug, opts) => this.triggerStep(slug, opts));
     this.retryBaseMs = deps.retryBaseMs ?? 15_000;
+    this.halfOpenDelayMs = deps.halfOpenDelayMs ?? 30 * 60_000;
+    this.defaultWakeFallbackMs = deps.defaultWakeFallbackMs ?? 4 * 3600_000;
     this.notices = new WorkstreamNotices(deps);
     this.monitorRunner = new WorkstreamMonitorRunner({
       workspaceDir: deps.workspaceDir,
@@ -85,13 +102,13 @@ export class WorkstreamRuntime {
     return this.handledLoginIds.has(loginRequestId);
   }
   hasLoginWaiter(site: string, scopeId?: string): boolean {
-    return this.deps.workstreams.automaticTargets().some((ws) => this.matchesLoginWait(ws, site, scopeId));
+    return this.deps.workstreams.automaticTargets().some((ws) => matchesLoginWait(ws, site, scopeId));
   }
 
   handleLoginResolved(site: string, scopeId?: string): boolean {
     let triggered = false;
     for (const ws of this.deps.workstreams.automaticTargets()) {
-      if (!this.matchesLoginWait(ws, site, scopeId)) continue;
+      if (!matchesLoginWait(ws, site, scopeId)) continue;
       const res = this.triggerStep(ws.slug, { source: 'login', summary: `已完成 ${site} 登录，立即继续原工作。` });
       if (res.accepted || res.reason === 'already_running') triggered = true;
     }
@@ -105,7 +122,8 @@ export class WorkstreamRuntime {
     if (opts.source !== 'user' && ws.autonomy === 'manual') return { accepted: false, reason: 'manual_mode' };
     const circuit = this.deps.schedule.getCircuit(ws.slug);
     const webhookRecovery = opts.source === 'webhook' && circuit?.reason === 'transient';
-    if (opts.source !== 'user' && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery))) {
+    const halfOpenRecovery = opts.source === 'half_open' && circuit?.reason === 'transient';
+    if (opts.source !== 'user' && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery))) {
       return { accepted: false, reason: 'waiting_user' };
     }
     if (ws.activeRunCount) return { accepted: false, reason: 'already_running' };
@@ -117,20 +135,15 @@ export class WorkstreamRuntime {
       title: `[${ws.title}] ${summary.slice(0, 48)}`,
       queueProfile: 'workspace',
       project: ws.slug,
-      sideEffect: autonomy !== 'manual',
+      sideEffect: opts.recoveryMode === 'reconcile_readonly' ? false : autonomy !== 'manual',
       skillIds: ws.skills.map((s) => s.id),
       forceRerun: !opts.idempotencyKey, idempotencyKey: opts.idempotencyKey,
-      payload: {
-        project: ws.slug, autonomy, sandboxDir: `sandbox/workstreams/${ws.slug}`,
-        burstTurn: opts.burstTurn ?? 0, retryCount: opts.retryCount ?? 0, artifactDir: ws.artifactDir,
-        mcpTags: inferWorkstreamMcpTags(ws),
-        trigger: { source: opts.source, summary, data: opts.data, at: new Date().toISOString() },
-        objective: summary,
-      },
-    });
+      payload: buildTriggerPayload(ws, opts, autonomy, summary),
+    }, opts.modelChoice);
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
     if (ws.waitFor || ws.waitReason) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: '', waitReason: '' });
     if (opts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
+    if (opts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
     if (circuit) this.deps.schedule.clearCircuit(ws.slug);
     this.deps.activity?.recordTrigger(ws.slug, opts.source, summary, task.id);
     return { accepted: true, task };
@@ -188,20 +201,28 @@ export class WorkstreamRuntime {
     if (!slug || !this.deps.schedule.canApplyStep(slug, task.id)) return;
     const current = this.deps.workstreams.getWorkstream(slug);
     if (!current || ['done', 'archived'].includes(current.status)) return;
-    const ws = { ...current, autonomy: restrictAutonomy(autonomy, current.autonomy) };
+    const reconcile = isReconcileTask(task) && current.autonomy !== 'manual';
+    const ws = { ...current, autonomy: reconcile ? current.autonomy : restrictAutonomy(autonomy, current.autonomy) };
     if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && task.effectStarted)) return;
 
     if (current.status === 'paused' && parseWorkstreamNextAction(rawOutput ?? '')?.action !== 'continue') return;
     if (current.waitFor === 'user') return;
-    if (receipt.status === 'done') this.handleDoneReceipt(ws, burstTurn, rawOutput ?? '', receipt);
-    else if (receipt.status === 'failed') this.handleFailedReceipt(ws, task, receipt.summary, burstTurn, retryCount);
+    if (receipt.status === 'done') this.handleDoneReceipt(ws, burstTurn, retryCount, rawOutput ?? '', receipt);
+    else if (receipt.status === 'failed') this.handleFailedReceipt(ws, task, receipt, receipt.summary, burstTurn, retryCount);
     this.deps.schedule.markStepApplied(task.id);
   }
 
-  private handleDoneReceipt(ws: WorkstreamRecord, burstTurn: number, rawOutput: string, receipt: TaskReceipt): void {
+  private handleDoneReceipt(ws: WorkstreamRecord, burstTurn: number, retryCount: number, rawOutput: string, receipt: TaskReceipt): void {
     const parentId = receipt.taskId;
     const act = parseWorkstreamNextAction(rawOutput);
     if (receipt.platformIssues?.length) {
+      const partial = act?.action === 'ask_user' ? null
+        : planPartialPlatformRecovery(ws, receipt, burstTurn, retryCount, pendingScopeActions(this.deps.actionRepo, ws.slug), this.retryBaseMs);
+      if (partial) {
+        this.deps.activity?.recordRecovery(ws.slug, partial.logSummary, 'warn', parentId);
+        this.schedule.enqueue(ws.slug, `retry:${parentId}`, partial.options, Date.now() + partial.delayMs);
+        return;
+      }
       const reason = receipt.platformIssues.map(i => '【' + i.platform + '】' + i.detail).join('，').slice(0, 320);
       if (act?.action !== 'ask_user') this.notices.send(ws.slug, ws.title + ' 部分平台受阻', reason, 'urgent');
       if (!act || act.action === 'done') {
@@ -225,17 +246,15 @@ export class WorkstreamRuntime {
         this.notices.send(ws.slug, ws.title, reason, 'normal');
       }
     } else if (act.action === 'wait') {
-      let wakeAt;
-      if (act.waitFor === 'time' || act.wakeAtIso) {
-        try { wakeAt = wakeInstant(act.wakeAtIso ?? ws.nextWakeup?.wakeAtIso ?? ''); }
-        catch {
-          const reason = '定时唤醒未登记，缺少有效时间或时区。请在工位编辑中重新设置。';
-          this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'time', waitReason: act.reason, wakeAt: null });
-          this.notices.send(ws.slug, ws.title, reason, 'urgent');
-          return;
-        }
+      const resolved = resolveWaitWakeAt(act, ws, this.defaultWakeFallbackMs);
+      if (!resolved.ok) {
+        const reason = '定时唤醒未登记，缺少有效时间或时区，已切换人工确认。';
+        this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'time', waitReason: act.reason, wakeAt: null });
+        this.notices.send(ws.slug, ws.title, reason, 'urgent');
+        return;
       }
-      this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: act.waitFor, waitReason: act.reason, wakeAt });
+      if (resolved.autoFilled) this.deps.activity?.recordRecovery(ws.slug, '未提供下次唤醒时间，已自动补登兜底定时', 'ok', parentId);
+      this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: act.waitFor, waitReason: act.reason, wakeAt: resolved.wakeAt });
     } else if (act.action === 'ask_user') {
       this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'user', waitReason: act.reason });
       this.notices.send(ws.slug, `${ws.title} 需要你拍板`, act.reason, 'urgent');
@@ -245,19 +264,30 @@ export class WorkstreamRuntime {
     }
   }
 
-  private handleFailedReceipt(ws: WorkstreamRecord, task: TaskRecord, summary: string, burstTurn: number, retryCount: number): void {
-    const cause = task.effectStarted ? 'effect_started' : TRANSIENT_RE.test(summary) ? 'transient' : 'failed';
-    if (cause === 'transient' && retryCount < 2) {
-      this.schedule.enqueue(ws.slug, `retry:${task.id}`, {
-        source: 'retry', autonomyLimit: ws.autonomy, summary: '上次后台连接断开，核实已有产出和外部状态后继续未完成步骤。',
-        burstTurn, retryCount: retryCount + 1,
-      }, Date.now() + this.retryBaseMs * (retryCount + 1));
+  private handleFailedReceipt(
+    ws: WorkstreamRecord, task: TaskRecord, receipt: TaskReceipt, summary: string, burstTurn: number, retryCount: number
+  ): void {
+    const dec = planFailureRecovery({
+      ws, task, receipt, summary, burstTurn, retryCount,
+      pendingActions: pendingScopeActions(this.deps.actionRepo, ws.slug),
+      retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs,
+      isHalfOpenRun: isHalfOpenTask(task), failoverModel: this.deps.failoverModel,
+    });
+    if (dec.action === 'retry') {
+      this.deps.activity?.recordRecovery(ws.slug, dec.logSummary, 'warn', task.id);
+      this.schedule.enqueue(ws.slug, `retry:${task.id}`, dec.options, Date.now() + dec.delayMs);
       return;
     }
-    this.deps.schedule.openCircuit(ws.slug, task.id, cause);
-    const reason = `执行失败已自动熔断：${summary.slice(0, 100)}`;
-    this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'circuit_open', waitReason: reason });
-    this.notices.send(ws.slug, `${ws.title} 执行受阻`, reason, 'urgent');
+    this.deps.activity?.recordRecovery(ws.slug, dec.logSummary, 'error', task.id);
+    this.deps.schedule.openCircuit(ws.slug, task.id, dec.cause);
+    this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'circuit_open', waitReason: dec.reason });
+    this.notices.send(ws.slug, `${ws.title} 执行受阻`, dec.reason, 'urgent');
+    if (dec.halfOpenDelayMs) {
+      this.schedule.enqueue(ws.slug, `half_open:${task.id}`, {
+        source: 'half_open', autonomyLimit: ws.autonomy, halfOpenAttempt: 1,
+        summary: '熔断冷却期结束，自动执行半开探活尝试恢复。',
+      }, Date.now() + dec.halfOpenDelayMs);
+    }
   }
   private trackHandledLogin(id: string): void {
     this.handledLoginIds.add(id);
@@ -265,16 +295,5 @@ export class WorkstreamRuntime {
       const first = this.handledLoginIds.values().next().value;
       if (first) this.handledLoginIds.delete(first);
     }
-  }
-
-  private matchesLoginWait(ws: WorkstreamMetaRow, site: string, scopeId?: string): boolean {
-    if (scopeId && scopeId !== `ws:${ws.slug}`) return false;
-    if (!ws.waitFor) return false;
-    const wf = ws.waitFor.toLowerCase();
-    const s = site.toLowerCase();
-    if (wf === 'login') return true;
-    if (!wf.startsWith('login')) return false;
-    const target = wf.replace(/^login:?/, '').trim();
-    return Boolean(target && (s.includes(target) || target.includes(s))) || ws.keywords.some((k) => s.includes(k)) || ws.platforms.some((p) => s.includes(p.toLowerCase()));
   }
 }
