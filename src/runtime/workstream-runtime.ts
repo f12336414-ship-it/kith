@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ModelChoice, ModelPin } from '../contracts/model-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { EmailPort } from '../contracts/email-types.js';
-import type { ExternalActionRepo, MessageRepo, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, WorkstreamScheduleRepo } from '../contracts/ports.js';
+import type { ExternalActionRepo, MessageRepo, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, TaskRepo, WorkstreamScheduleRepo } from '../contracts/ports.js';
 import type { ProactiveSignalInput } from '../contracts/runtime-types.js';
 import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/workstream-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
@@ -10,16 +10,8 @@ import { WorkstreamActivityTracker } from './workstream-activity.js';
 import { WorkstreamMonitorRunner } from './workstream-monitor.js';
 import { WorkstreamNotices } from './workstream-notices.js';
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
-import {
-  buildTriggerPayload,
-  isHalfOpenTask,
-  isReconcileTask,
-  matchesLoginWait,
-  pendingScopeActions,
-  planFailureRecovery,
-  planPartialPlatformRecovery,
-  resolveWaitWakeAt,
-} from './workstream-recovery.js';
+import { buildTriggerPayload, isHalfOpenTask, isReconcileTask, matchesLoginWait, pendingScopeActions, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt } from './workstream-recovery.js';
+import { clearStaleHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
@@ -29,6 +21,7 @@ export interface WorkstreamRuntimeDeps {
   workstreams: WorkstreamService;
   activity?: WorkstreamActivityTracker;
   tasks: TaskDispatchPort;
+  taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'>;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
   proactive: Pick<ProactivePort, 'recordDirectNotice'>;
   proactiveRepo: ProactiveRepo;
@@ -62,10 +55,7 @@ export class WorkstreamRuntime {
     this.defaultWakeFallbackMs = deps.defaultWakeFallbackMs ?? 4 * 3600_000;
     this.notices = new WorkstreamNotices(deps);
     this.monitorRunner = new WorkstreamMonitorRunner({
-      workspaceDir: deps.workspaceDir,
-      sandbox: deps.sandbox,
-      proactiveRepo: deps.proactiveRepo,
-      email: deps.email,
+      workspaceDir: deps.workspaceDir, sandbox: deps.sandbox, proactiveRepo: deps.proactiveRepo, email: deps.email,
       listMonitorTargets: () => deps.workstreams.listMonitorTargets(),
       onTrigger: (slug, summary, data) => this.triggerStep(slug, { source: 'monitor', summary, data }).accepted,
       onDirectNotify: (slug, title, body) => this.notices.send(slug, title, body, 'urgent'),
@@ -92,6 +82,14 @@ export class WorkstreamRuntime {
     ];
   }
 
+  recoverInterruptedOnStartup(): string[] {
+    if (!this.deps.taskRepo) return [];
+    return recoverInterruptedWorkstreams({
+      taskRepo: this.deps.taskRepo, workstreams: this.deps.workstreams, schedule: this.deps.schedule,
+      actionRepo: this.deps.actionRepo, activity: this.deps.activity, triggerStep: (s, o) => this.triggerStep(s, o),
+    });
+  }
+
   dispose(): void {
     for (const u of this.unsubs) u();
     this.unsubs = [];
@@ -115,7 +113,7 @@ export class WorkstreamRuntime {
     return triggered;
   }
   triggerStep(slug: string, opts: WorkstreamTriggerOptions): { accepted: boolean; reason?: string; task?: TaskRecord } {
-    const ws = this.deps.workstreams.getWorkstream(slug);
+    let ws = this.deps.workstreams.getWorkstream(slug);
     if (!ws) return { accepted: false, reason: 'not_found' };
     if (ws.status === 'done' || ws.status === 'archived') return { accepted: false, reason: 'closed' };
     if (ws.status !== 'active') return { accepted: false, reason: 'not_active' };
@@ -123,9 +121,9 @@ export class WorkstreamRuntime {
     const circuit = this.deps.schedule.getCircuit(ws.slug);
     const webhookRecovery = opts.source === 'webhook' && circuit?.reason === 'transient';
     const halfOpenRecovery = opts.source === 'half_open' && circuit?.reason === 'transient';
-    if (opts.source !== 'user' && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery))) {
-      return { accepted: false, reason: 'waiting_user' };
-    }
+    if (opts.source !== 'user' && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery))) return { accepted: false, reason: 'waiting_user' };
+    if (opts.source === 'user' && ws.activeRunCount && this.deps.taskRepo
+      && clearStaleHumanCheckTasks(this.deps.taskRepo, ws.slug, '用户手动触发重新执行，已清理中断状态。') > 0) ws = this.deps.workstreams.getWorkstream(slug) ?? ws;
     if (ws.activeRunCount) return { accepted: false, reason: 'already_running' };
 
     const summary = opts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
@@ -291,9 +289,8 @@ export class WorkstreamRuntime {
   }
   private trackHandledLogin(id: string): void {
     this.handledLoginIds.add(id);
-    if (this.handledLoginIds.size > 100) {
-      const first = this.handledLoginIds.values().next().value;
-      if (first) this.handledLoginIds.delete(first);
-    }
+    if (this.handledLoginIds.size <= 100) return;
+    const first = this.handledLoginIds.values().next().value;
+    if (first) this.handledLoginIds.delete(first);
   }
 }

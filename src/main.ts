@@ -112,7 +112,7 @@ async function bootstrap(): Promise<void> {
   tasks.reconcileOnStartup();
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime = new WorkstreamRuntime({
-    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, actionRepo: storage.actions,
+    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, taskRepo: storage.tasks, actionRepo: storage.actions,
     proactive, messageRepo: storage.messages,
     schedule: storage.schedule, proactiveRepo: storage.proactive,
     sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, eventBus,
@@ -216,6 +216,7 @@ async function bootstrap(): Promise<void> {
     getLocalToolsSummary: () => localTools.formatSummary(),
   });
   workstreamRuntime.start();
+  workstreamRuntime.recoverInterruptedOnStartup();
   taskLane.kick();
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => {

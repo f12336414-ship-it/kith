@@ -1,0 +1,112 @@
+import type { ExternalActionRepo, TaskRepo, WorkstreamScheduleRepo } from '../contracts/ports.js';
+import type { TaskRecord } from '../contracts/types.js';
+import type { WorkstreamActivityTracker } from './workstream-activity.js';
+import { readStep } from './workstream-protocol.js';
+import { pendingScopeActions } from './workstream-recovery.js';
+import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
+import type { WorkstreamService } from './workstream-service.js';
+
+function readPrevSummary(task: TaskRecord): string {
+  try {
+    const parsed = JSON.parse(task.payloadJson) as { trigger?: { summary?: unknown } };
+    if (typeof parsed.trigger?.summary === 'string' && parsed.trigger.summary.trim()) {
+      return parsed.trigger.summary.trim().slice(0, 140);
+    }
+  } catch {}
+  return task.title.slice(0, 140);
+}
+
+function readCheckpointDetail(task: TaskRecord): string {
+  if (!task.checkpointJson) return '';
+  try {
+    const parsed = JSON.parse(task.checkpointJson) as Record<string, unknown>;
+    if (typeof parsed.detail === 'string' && parsed.detail.trim()) return parsed.detail.trim().slice(0, 180);
+  } catch {}
+  return task.checkpointJson.trim().slice(0, 180);
+}
+
+export function clearStaleHumanCheckTasks(
+  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>,
+  slug: string,
+  reason: string,
+): number {
+  let cleared = 0;
+  const now = new Date().toISOString();
+  for (const task of taskRepo.listActive()) {
+    if (task.status !== 'needs_human_check') continue;
+    if (readStep(task.payloadJson).slug !== slug) continue;
+    taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({
+      taskId: task.id, status: 'cancelled', summary: reason, finishedAt: now,
+    }));
+    cleared++;
+  }
+  return cleared;
+}
+
+export function recoverInterruptedWorkstreams(deps: {
+  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>;
+  workstreams: WorkstreamService;
+  schedule: WorkstreamScheduleRepo;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  activity?: WorkstreamActivityTracker;
+  triggerStep: (slug: string, opts: WorkstreamTriggerOptions) => { accepted: boolean; task?: TaskRecord };
+}): string[] {
+  const staleBySlug = new Map<string, TaskRecord[]>();
+  const liveSlugs = new Set<string>();
+  for (const task of deps.taskRepo.listActive()) {
+    const slug = readStep(task.payloadJson).slug;
+    if (!slug) continue;
+    if (task.status === 'needs_human_check') {
+      const list = staleBySlug.get(slug) ?? [];
+      list.push(task);
+      staleBySlug.set(slug, list);
+    } else {
+      liveSlugs.add(slug);
+    }
+  }
+
+  const recovered: string[] = [];
+  for (const meta of deps.workstreams.automaticTargets()) {
+    const stale = staleBySlug.get(meta.slug);
+    if (!stale?.length || liveSlugs.has(meta.slug)) continue;
+    if (stale.some((t) => /Approval prompt interrupted/i.test(t.receipt?.summary ?? ''))) continue;
+
+    const ws = deps.workstreams.getWorkstream(meta.slug);
+    if (!ws || ws.status !== 'active' || ws.autonomy === 'manual') continue;
+    if (ws.waitFor === 'user' || ws.waitFor === 'circuit_open' || deps.schedule.getCircuit(ws.slug)) continue;
+
+    clearStaleHumanCheckTasks(deps.taskRepo, ws.slug, '服务重启后自动接管恢复，已清理中断任务。');
+    const latest = stale[0];
+    const prevStep = readPrevSummary(latest);
+    const ckpt = readCheckpointDetail(latest);
+    const uncertain = pendingScopeActions(deps.actionRepo, ws.slug);
+
+    const opts: WorkstreamTriggerOptions = uncertain.length > 0
+      ? {
+        source: 'continue',
+        recoveryMode: 'reconcile_readonly',
+        autonomyLimit: ws.autonomy,
+        summary: `服务重启恢复只读核验：上次任务（${prevStep}${ckpt ? `；检查点：${ckpt}` : ''}）中断，存在未决台账 ${uncertain.map((a) => `${a.id}(${a.platform}${a.targetHint ? `:${a.targetHint}` : ''})`).join('、')}。请先只读核对线上状态并调用 kith_action_finish 收口，再输出下一步计划（严禁重复发帖）。`,
+      }
+      : {
+        source: 'continue',
+        recoveryMode: 'transient',
+        autonomyLimit: ws.autonomy,
+        summary: `服务重启自动恢复：上次任务（${prevStep}${ckpt ? `；检查点：${ckpt}` : ''}）中断，当前无未决台账（uncertain=0）。请先核对检查点与近期记录确认是否已生效（避免重复发布），再继续完成当前工作流。`,
+      };
+
+    const res = deps.triggerStep(ws.slug, opts);
+    if (res.accepted) {
+      deps.activity?.recordRecovery(
+        ws.slug,
+        uncertain.length > 0
+          ? `检测到重启中断且存在 ${uncertain.length} 笔未决台账，已自动发起只读核对恢复`
+          : '检测到重启中断（无未决台账），已自动恢复继续推进',
+        uncertain.length > 0 ? 'warn' : 'ok',
+        res.task?.id,
+      );
+      recovered.push(ws.slug);
+    }
+  }
+  return recovered;
+}

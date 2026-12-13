@@ -11,6 +11,7 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
+import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
 import { ModelCooldownTracker } from '../dist/runtime/model-failover.js';
 import { ModelService } from '../dist/runtime/model-service.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
@@ -52,7 +53,7 @@ function makeHarness(ws, opts = {}) {
     workstreamRepo: store.workstreams, actionRepo: store.actions, activity, eventBus: bus,
   });
   const runtime = new WorkstreamRuntime({
-    workspaceDir: ws, workstreams, activity, tasks, actionRepo: store.actions, proactive,
+    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions, proactive,
     schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
     sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
     eventBus: bus,
@@ -256,6 +257,82 @@ test('P2: circuit_open from transient errors auto-schedules half-open probe afte
       h.bus.emit('task.completed', { receipt: okRec, rawOutput: okRaw });
       assert.equal(h.workstreams.getWorkstream('net-ws').status, 'done');
       assert.equal(h.store.schedule.getCircuit('net-ws'), null);
+    } finally { h.close(); }
+  });
+});
+
+test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain actions read-only, preserves interrupted approvals, and unblocks manual triggers', async () => {
+  await withTempDir(async (ws) => {
+    const h = makeHarness(ws, { retryBaseMs: 15 });
+    try {
+      // 1) Clean interrupted active workstream (effectStarted=1, no uncertain actions) -> auto-resumes full on continue
+      h.workstreams.createWorkstream({ slug: 'social-ops', title: 'Social Ops', autonomy: 'full', platforms: ['X'] });
+      const { task: tSoc } = h.runtime.triggerStep('social-ops', { source: 'user', summary: 'Ep04 US morning peak' });
+      h.store.tasks.claim(tSoc);
+      h.store.tasks.markSideEffect(tSoc.id);
+      h.store.tasks.updateCheckpoint(tSoc.id, JSON.stringify({ stage: 'tool', detail: 'File artifacts/x/ep03-harness-diagram.png (completed)' }));
+
+      // 2) Interrupted active workstream WITH uncertain external action -> read-only reconcile citing action ID
+      h.workstreams.createWorkstream({ slug: 'blog-ops', title: 'Blog Ops', autonomy: 'full', platforms: ['CSDN', '博客园'] });
+      const { task: tBlog } = h.runtime.triggerStep('blog-ops', { source: 'user', summary: 'Publish blog Ep03' });
+      h.store.tasks.claim(tBlog);
+      h.store.tasks.markSideEffect(tBlog.id);
+      h.store.actions.reserve({
+        id: 'act_82f24943', platform: 'csdn', account: 'default', actionType: 'publish', contentHash: 'h_csdn',
+        taskId: tBlog.id, scopeId: 'ws:blog-ops',
+      });
+
+      // 3) Interrupted human approval MUST remain needs_human_check on startup, but manual user click still clears & unblocks
+      h.workstreams.createWorkstream({ slug: 'approval-ops', title: 'Approval Ops', autonomy: 'full' });
+      const { task: tAppr } = h.runtime.triggerStep('approval-ops', { source: 'user', summary: 'Sensitive write' });
+      h.store.tasks.claim(tAppr);
+      h.store.tasks.markSideEffect(tAppr.id);
+
+      // Simulate process restart reconciliation
+      h.tasks.reconcileOnStartup();
+      h.store.tasks.updateStatus(
+        tAppr.id,
+        'needs_human_check',
+        JSON.stringify({ taskId: tAppr.id, status: 'needs_human_check', summary: 'Approval prompt interrupted during previous run.', finishedAt: new Date().toISOString() }),
+      );
+      const guard = new ExternalActionGuard({ repo: h.store.actions, eventBus: h.bus });
+      guard.reconcileOnStartup();
+
+      assert.equal(h.store.tasks.getById(tSoc.id).status, 'needs_human_check');
+      assert.equal(h.store.tasks.getById(tBlog.id).status, 'needs_human_check');
+      assert.equal(h.store.tasks.getById(tAppr.id).status, 'needs_human_check');
+
+      const recovered = h.runtime.recoverInterruptedOnStartup();
+      assert.deepEqual(recovered.sort(), ['blog-ops', 'social-ops']);
+
+      // social-ops recovered to queued full continue run
+      assert.equal(h.store.tasks.getById(tSoc.id).status, 'cancelled');
+      const nextSoc = h.workstreams.getWorkstream('social-ops').recentRuns[0];
+      assert.equal(nextSoc.status, 'queued');
+      assert.equal(nextSoc.sideEffect, true);
+      const socPayload = JSON.parse(nextSoc.payloadJson);
+      assert.equal(socPayload.trigger.source, 'continue');
+      assert.equal(socPayload.recoveryMode, 'transient');
+      assert.equal(socPayload.autonomy, 'full');
+      assert.match(socPayload.trigger.summary, /ep03-harness-diagram\.png/);
+
+      // blog-ops recovered to reconcile_readonly with uncertain action ID cited
+      assert.equal(h.store.tasks.getById(tBlog.id).status, 'cancelled');
+      const nextBlog = h.workstreams.getWorkstream('blog-ops').recentRuns[0];
+      assert.equal(nextBlog.status, 'queued');
+      assert.equal(nextBlog.sideEffect, false);
+      const blogPayload = JSON.parse(nextBlog.payloadJson);
+      assert.equal(blogPayload.recoveryMode, 'reconcile_readonly');
+      assert.match(blogPayload.trigger.summary, /act_82f24943/);
+
+      // approval-ops kept needs_human_check until user manually clicks re-trigger
+      assert.equal(h.store.tasks.getById(tAppr.id).status, 'needs_human_check');
+      const autoBlocked = h.runtime.triggerStep('approval-ops', { source: 'monitor', summary: 'auto' });
+      assert.equal(autoBlocked.accepted, false);
+      assert.equal(autoBlocked.reason, 'already_running');
+      const userClick = h.runtime.triggerStep('approval-ops', { source: 'user', summary: 'Retry manually' });
+      assert.equal(userClick.accepted, true);
+      assert.equal(h.store.tasks.getById(tAppr.id).status, 'cancelled');
     } finally { h.close(); }
   });
 });
