@@ -5,8 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInternalToolSpecs, toCapabilityDescriptors } from '../dist/adapters/capabilities/internal-tools.js';
 import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
-import { classifyDangerousPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
-import { shellAlternative } from '../dist/runtime/task-shell.js';
+import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
 
 const ctx = { lane:'task', taskId:'task-demo' };
 const shell = (CommandLine, toolName='run_command') => ({
@@ -21,11 +20,11 @@ function fixture(t) {
   const gate = new TaskApprovalGate({getById:()=>({status:'running'}),markSideEffect:id=>effects.push(id)},
     {create(){throw Error('unexpected approval')}}, {}, {notify:async(...args)=>notifications.push(args)}, {},dir);
   const controller = new AbortController();
-  const active = {task:{id:ctx.taskId,kind:'research',payloadJson:'{}'},signal:controller.signal,acceptingTools:true};
+  const active = {traceEvents:[],task:{id:ctx.taskId,kind:'research',payloadJson:'{}'},signal:controller.signal,acceptingTools:true};
   gate.bindActiveTaskLookup(id=>id===ctx.taskId ? active : undefined);
   const specs = createInternalToolSpecs({},{
     workspaceDir:dir,localTools:{inspect:async()=>({cliTools:[{name:'test-cli',path:'secret-path',detail:'secret-detail'}]})},
-    run:(id,connect,fn)=>gate.runTaskUtility(id,connect,fn),proxyUrl:()=>undefined,
+    run:(id,name,input,fn)=>gate.runTaskTool(id,name,input,fn),proxyUrl:()=>undefined,
     notifier:{notify:async()=>assert.fail('unexpected notification')},browser:{openUrl:async()=>assert.fail('unexpected login')},
   });
   const execute = (name, input, context=ctx) => specs.find(s=>s.name===name).execute(input,context);
@@ -35,15 +34,16 @@ function fixture(t) {
 test('Shell inspections, scripts and helper cleanup are refused quietly on all task types', async t => {
   const {active,effects,notifications,gate}=fixture(t);
   const commands = [
-    ['python3 -c "import urllib.request; print(urllib.request.urlopen(https://huggingface.co/api/models/a/b))"','hf_files'],
-    ['for i in colab rclone hf; do which "$i"; done; df -h .','environment'],
-    ['cat ~/.config/gcloud/application_default_credentials.json','environment'],
-    ['cat ~/.config/colab-cli/sessions.json','environment'],
-    ['ss -ltnp | grep 53682; pgrep -af rclone','environment'],
-    ['chmod +x /tmp/rclone_gdrive_auth_helper.py; nohup setsid python3 /tmp/rclone_gdrive_auth_helper.py >/dev/null 2>&1 &','drive_connect'],
-    ["pkill -f 'rclone_gdrive_auth_helper|rclone authorize' || true; ss -ltnp | grep 53682",'drive_connect'],
-    ['curl https://juejin.cn/post/789012','read_public_page'],
-    ['node -e "process.exit(1)"','只读浏览器'],
+    ['python3 -c "import urllib.request; print(urllib.request.urlopen(https://huggingface.co/api/models/a/b))"','redirect'],
+    ['for i in colab rclone hf; do which "$i"; done; df -h .','redirect'],
+    ['cat ~/.config/gcloud/application_default_credentials.json','deny'],
+    ['cat ~/.config/colab-cli/sessions.json','deny'],
+    ['ss -ltnp | grep 53682; pgrep -af rclone','redirect'],
+    ['chmod +x /tmp/rclone_gdrive_auth_helper.py; nohup setsid python3 /tmp/rclone_gdrive_auth_helper.py >/dev/null 2>&1 &','redirect'],
+    ["pkill -f 'rclone_gdrive_auth_helper|rclone authorize' || true; ss -ltnp | grep 53682",'redirect'],
+    ['curl https://juejin.cn/post/789012','redirect'],
+    ['pkill -f other','redirect'],
+    ['node -e "process.exit(1)"','redirect'],
   ];
   for (const task of [active.task,{...active.task,kind:'workstream-step',payloadJson:'{"autonomy":"full"}'}]) {
     for (const [command,expected] of commands) {
@@ -51,7 +51,7 @@ test('Shell inspections, scripts and helper cleanup are refused quietly on all t
       const decision = await gate.requestPermission(task,[],shell(command),trace,()=>assert.fail('unexpected pause'));
       assert.equal(decision.optionId,'reject_once',command);
       assert.equal(trace[0].step,'permission_auto_denied');
-      assert.ok(trace[0].alternative.includes(expected),command);
+      assert.equal(trace[0].decision,expected,command);
       assert.ok(!JSON.stringify(trace).includes(command));
     }
   }
@@ -61,20 +61,18 @@ test('Shell inspections, scripts and helper cleanup are refused quietly on all t
 
 test('Known risks, managed operations and unrelated CLI mutations keep their own approval',()=>{
   for (const req of [shell('sudo python3 -c "print(1)"'),shell('git push origin master'),shell('rm -rf /etc/demo'),
-    shell('touch /etc/sample'), shell('rclone copy local drive:bucket'),shell('npm install test'),shell('curl -X POST https://site.example/form'),shell('pkill -f other'),
+    shell('touch /etc/sample'), shell('rclone copy local drive:bucket'),shell('npm install test'),shell('curl -X POST https://site.example/form'),shell('pkill other'),
     shell('node /tmp/example.js','mcp__foreign__run_command'),shell('python3 x.py','kith_sandbox_exec'),
     shell('echo','kith_send_email'),shell('echo','kith_register_l2_tool')]) {
-    const reason = classifyDangerousPermission(req);
-    assert.ok(reason,req.toolName);
-    assert.equal(shellAlternative(req,reason),undefined,req.rawInput.CommandLine);
+    assert.equal(decideTaskPermission(req).decision,'ask',req.rawInput.CommandLine);
   }
   const disguised = {...shell('python3 test.py'),kind:'read'};
-  assert.ok(classifyDangerousPermission(disguised));
+  assert.ok(decideTaskPermission(disguised).reason);
   assert.equal(isL0ChatPermissionAllowed(disguised),false);
   for(const file of ['.config/gcloud/application_default_credentials.json','.config/rclone/rclone.conf',
     '.config/colab-cli/sessions.json','.cache/huggingface/token','auth-profiles/drive/rclone.conf']){
     const req={kind:'read',toolName:'read_file',title:'view',rawInput:{path:file}};
-    assert.match(classifyDangerousPermission(req),/敏感/);
+    assert.match(decideTaskPermission(req).reason,/敏感/);
     assert.equal(isL0ChatPermissionAllowed(req),false);
   }
 });
@@ -87,7 +85,7 @@ test('Utility calls are task-only, require an active token and expose no CLI or 
     assert.ok(!toCapabilityDescriptors(specs).some(s=>s.id===name));
     const req={title:'private',toolName:'mcp__kith-core__'+name,kind:'other',rawInput:input};
     assert.equal(isL0ChatPermissionAllowed(req),false);
-    assert.equal(classifyDangerousPermission(req),null);
+    assert.equal(decideTaskPermission(req).reason,null);
     await assert.rejects(execute(name,input,{...ctx,lane:'chat'}),/Task required/);
     await assert.rejects(execute(name,input,{...ctx,taskId:'expired'}),/active task/);
   }

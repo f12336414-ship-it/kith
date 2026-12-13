@@ -11,7 +11,7 @@ import { EventBus } from '../dist/kernel/event-bus.js';
 import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { classifyDangerousPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
+import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 
 const reply = (text, stopReason = 'end_turn') => ({ text, stopReason, toolCalls: 0, durationMs: 1 });
@@ -174,7 +174,7 @@ test('Artifact and task path checks reject real filesystem aliases outside the w
   assert.equal(store.artifacts.readArtifactBinary('artifacts/alias/sample.txt'), null);
   assert.equal(store.maintenance.readArtifact('artifacts/alias/sample.txt'), null);
   const req = { sessionId: 's', rawInput: { path: path.join(junction, 'child', 'new.txt') }, options: [] };
-  assert.ok(classifyDangerousPermission({ ...req, title: 'write', kind: 'edit', toolName: 'edit_file' }, undefined, [ws], ws, ws, canonicalPath));
+  assert.ok(decideTaskPermission({ ...req, title: 'write', kind: 'edit', toolName: 'edit_file' }, { allowedWriteRoots: [ws], workspaceDir: ws, cwd: ws, canonicalizePath: canonicalPath }).reason);
   assert.equal(isL0ChatPermissionAllowed({ ...req, title: 'read', kind: 'read', toolName: 'read_file' }, undefined, undefined, [ws], ws, canonicalPath), false);
 });
 
@@ -303,7 +303,7 @@ test('An approved ACP overflow uses the original session and never grants anothe
 
 test('A full workstream can inspect environment names but not values. ACP Target is old text only for edit_file', t => {
   const { ws } = managerFor(t, async () => reply('ok'));
-  const classify = (req, full = true) => classifyDangerousPermission(req, undefined, [ws], ws, ws, canonicalPath, full);
+  const classify = (req, full = true) => decideTaskPermission(req, { allowedWriteRoots: [ws], workspaceDir: ws, cwd: ws, canonicalizePath: canonicalPath, fullWorkstream: full }).reason;
   const probe = "ls -la sandbox/workstreams/x-csdn-ops/ && env | grep -i -E 'cnblog|metaweblog' | cut -d= -f1";
   const shell = CommandLine => ({kind:'execute', toolName:'run_command', title:'inspect', rawInput:{CommandLine}});
   assert.equal(classify(shell(probe)), null);

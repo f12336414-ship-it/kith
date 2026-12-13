@@ -1,11 +1,14 @@
-import { PUBLIC_BLOG_URL } from '../contracts/public-blog.js';
+import { SENSITIVE_PATH_RE } from './permission-paths.js';
+
+interface ShellAssessment {
+  rule: 'protected' | 'restricted' | 'shellRead' | 'workspaceWrite' | 'unverifiedShell';
+  reason: string;
+}
+
 interface ShellSegment {
   text: string;
   pipedFromPrev: boolean;
 }
-
-export const SENSITIVE_PATH_RE =
-  /(?:^|[\s"'/:\\])(?:\.ssh[\\/](?:id_[^\\/\s]+|authorized_keys|config)\b|secrets\.env\b|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'/:\\])|auth-profiles(?:[\\/]|$)|antigravity-oauth-token\b|oauth_creds\.json\b|application_default_credentials\.json\b|rclone\.conf\b|colab-cli[\\/]sessions\.json\b|huggingface[\\/](?:stored_tokens|token)\b|\.credentials\.json\b|\.aws[\\/](?:credentials|config)\b|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.docker[\\/]config\.json\b|gh[\\/]hosts\.yml\b|\.kube[\\/]config\b|kith\.db(?:-(?:wal|shm))?\b|\/etc\/(?:shadow|sudoers)\b)/i;
 
 const DANGER_RULES: Array<[RegExp, string]> = [
   [
@@ -134,7 +137,8 @@ function stripSafeRedirects(text: string): string {
     .replace(/(?:^|(?<=\s))\d*>&\d+(?=$|[\s;|&)])/g, '');
 }
 
-export function classifyDangerousShellCommand(fullCommand: string): string | null {
+export function classifyDangerousShellCommand(fullCommand: string): ShellAssessment | null {
+  let danger: string | undefined;
   const cmdForMutation = stripSafeRedirects(fullCommand);
   let prevHead = '';
   for (const seg of splitShellSegments(fullCommand)) {
@@ -150,17 +154,17 @@ export function classifyDangerousShellCommand(fullCommand: string): string | nul
       isHarmlessSudoProbe ||
       (!hasSubshell && !hasFileRedirect && PURE_INSPECTION_CMD_RE.test(headClean));
     if (seg.pipedFromPrev && /^(?:curl|wget)\b/i.test(prevHead) && /^(?:sudo\s+)?(?:ba|z|da)?sh\b/i.test(head)) {
-      return '远程脚本管道直接执行';
+      danger ??= '远程脚本管道直接执行';
     }
     const checkText = isPureInspection ? unquoted : seg.text;
     if (!isPureLookup && !isHarmlessSudoProbe) {
       for (const [re, reason] of DANGER_RULES) {
-        if (re.test(checkText)) return reason;
+        if (re.test(checkText)) danger ??= reason;
       }
     }
     const withoutExclude = seg.text.replace(/--exclude(?:-dir)?=(?:"[^"]*"|'[^']*'|\S+)/gi, '');
     if (SENSITIVE_PATH_RE.test(withoutExclude)) {
-      return '访问敏感凭据/系统认证文件';
+      return { rule: 'protected', reason: '访问敏感凭据/系统认证文件' };
     }
     if (
       !isPureInspection &&
@@ -169,61 +173,72 @@ export function classifyDangerousShellCommand(fullCommand: string): string | nul
         HAS_SHELL_REDIRECT.test(stripQuoted(cmdForMutation)) ||
         HAS_WATCHDOG_REDIRECT.test(cmdForMutation))
     ) {
-      return '涉及 watchdog 受保护目录';
+      return { rule: 'protected', reason: '涉及 watchdog 受保护目录' };
     }
     prevHead = head;
   }
-  return null;
+  return danger ? { rule: 'restricted', reason: danger } : null;
 }
-
-
-export const DYNAMIC_SHELL = '需确认包含动态求值或重定向的 Shell 命令';
-export const UNKNOWN_SHELL = '需确认无法验证副作用的 Shell 命令';
 
 export function isNativeShell(name: string): boolean {
   return /^(?:run_command|run_shell(?:_command)?|shell(?:_command)?|bash|exec_command|execute_command|terminal)$/i.test(name.trim());
 }
 
 const READ_ONLY_SHELL_TOOLS = new Set([
-  'arch', 'cat', 'df', 'du', 'find', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'head', 'hostname',
-  'id', 'ls', 'nproc', 'pwd', 'sort', 'stat', 'tail', 'type', 'uname', 'uniq', 'wc', 'whereis', 'which', 'whoami', 'true', 'false',
+  'arch', 'cat', 'df', 'du', 'find', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'head',
+  'id', 'ls', 'nproc', 'pwd', 'sort', 'stat', 'tail', 'type', 'uname', 'wc', 'whereis', 'which', 'whoami', 'true', 'false',
 ]);
 const LOCAL_WRITE_TOOLS = new Set(['cp', 'mkdir', 'mv', 'rm', 'rmdir', 'touch']);
 
 // Match the complete names-only probe, never grant env or cut in isolation.
 const ENV_NAME_PROBE = /^(?:ls -la (sandbox\/workstreams\/[a-z0-9_-]+\/?) && )?env \| grep -i -E '[a-zA-Z][a-zA-Z0-9_]*(?:\|[a-zA-Z][a-zA-Z0-9_]*)*' \| cut -d= -f1$/;
 
-export function classifyHostShellBoundary(command: string, allowsWrite: (target: string) => boolean, fullWorkstream = false): string | null {
-  const probe = fullWorkstream && ENV_NAME_PROBE.exec(command.trim());
-  if (probe && (!probe[1] || allowsWrite(probe[1]))) return null;
-  for (const { text } of splitShellSegments(command)) {
-    const clean = stripSafeRedirects(text).trim();
-    if (!clean || HARMLESS_SUDO_PROBE_RE.test(clean) || /^echo\s+"PATH=\$PATH"$/.test(clean)) continue;
-    if (/[<>&(){}]/.test(stripQuoted(clean)) || /[$`]/.test(clean)) return DYNAMIC_SHELL;
-    const words = clean.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [];
-    const tool = words[0]?.toLowerCase() ?? '';
-    const args = words.slice(1);
-    if (/^command\s+-[vV]\s+[\w.-]+(?:\s+[\w.-]+)*$/.test(clean)) continue;
-    if (tool === 'echo' || tool === 'printf') continue;
-    if (tool === 'git' && /^(?:status|log|show|diff|rev-parse|ls-files)$/.test(args[0] ?? '') &&
-        !args.some((arg) => /^(?:--(?:ext-diff|textconv|output|exec-path)\b|-c$)/.test(arg))) continue;
-    if (READ_ONLY_SHELL_TOOLS.has(tool) &&
-        !args.some((arg) => /^(?:-(?:exec(?:dir)?|ok(?:dir)?|delete|fprint[fl]?|fls)|--(?:pre|hostname-bin|output|files0-from)|-o)(?:=|$)/.test(arg))) continue;
-    if (LOCAL_WRITE_TOOLS.has(tool)) {
-      const paths = args.filter((arg) => !arg.startsWith('-')).map((arg) => arg.replace(/^(['"])(.*)\1$/, '$2'));
-      const knownOptions = args.filter((arg) => arg.startsWith('-')).every((arg) => /^-(?:[afinpRrv]+|-)$/.test(arg));
-      if (knownOptions && paths.length && paths.every((target) => !/[?*[\]]/.test(target) && allowsWrite(target))) continue;
-      return '修改工作区外或无法确认位置的文件';
-    }
-    return UNKNOWN_SHELL;
+// Command profiles describe verifiable operations. Unknown programs never inherit
+// a grant from a matching word, interpreter, URL, task title or script filename.
+const INSPECTIONS = [
+  /^(?:date|hostname|uniq|docker ps|ffprobe -version)$/,
+  /^date (?:-u )?\+[%\w.:-]+$/,
+  /^jq (?:-r )?'\.[\w.]*' [\w./-]+$/,
+];
+const MUTATION = /^(?:kill(?:all)?\s|pkill (?!-f\b)|(?:\S+\s+)(?:install|publish|copy|upload|delete|remove|deploy|start|stop|restart)\b|(?:curl|wget)\b.*\s(?:-[XdTFoO]|--(?:data|upload|form|request|output|post|method)))/;
+const UNSAFE_OPTION = /^(?:-(?:exec(?:dir)?|ok(?:dir)?|delete|fprint[fl]?|fls)\b|--(?:pre|hostname-bin|output|files0-from|compress-program|ext-diff|textconv|exec-path)\b|-o)/;
+const READ: ShellAssessment = { rule: 'shellRead', reason: '只读命令' };
+const WRITE: ShellAssessment = { rule: 'workspaceWrite', reason: '工作区内文件变更' };
+const UNKNOWN: ShellAssessment = { rule: 'unverifiedShell', reason: '无法验证命令的全部副作用' };
+
+function classifySegment(text: string, allowsWrite: (target: string) => boolean): ShellAssessment {
+  const clean = stripSafeRedirects(text).trim();
+  if (MUTATION.test(clean)) return { rule: 'restricted', reason: '修改系统、进程或外部资源' };
+  if (HARMLESS_SUDO_PROBE_RE.test(clean) || /^echo\s+"PATH=\$PATH"$/.test(clean)) return READ;
+  if (!clean || /[<>&(){}\\]/.test(stripQuoted(clean)) || /[$\x60]/.test(clean)) {
+    return UNKNOWN;
   }
-  return null;
+  if (INSPECTIONS.some(pattern => pattern.test(clean))) return READ;
+  const words = clean.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [];
+  if (words.join(' ') !== clean.replace(/\s+/g, ' ') && words.some(word => /['"]/.test(word))) {
+    return UNKNOWN;
+  }
+  const tool = words[0] ?? '';
+  const args = words.slice(1).map(arg => arg.replace(/^(['"])(.*)\1$/, '$2'));
+  if (/^command\s+-[vV]\s+[\w.-]+(?:\s+[\w.-]+)*$/.test(clean)) return READ;
+  if (tool === 'echo' || tool === 'printf') return READ;
+  if (tool === 'git' && /^(?:status|log|show|diff|rev-parse|ls-files)$/.test(args[0] ?? '') &&
+      !args.some(arg => UNSAFE_OPTION.test(arg) || arg === '-c')) return READ;
+  if (READ_ONLY_SHELL_TOOLS.has(tool) && !args.some(arg => UNSAFE_OPTION.test(arg))) return READ;
+  if (LOCAL_WRITE_TOOLS.has(tool)) {
+    const paths = args.filter(arg => !arg.startsWith('-'));
+    const knownOptions = args.filter(arg => arg.startsWith('-')).every(arg => /^-(?:[afinpRrv]+|-)$/.test(arg));
+    if (!knownOptions || !paths.length || !paths.every(target => !/[?*[\]]/.test(target) && allowsWrite(target))) {
+      return { rule: 'restricted', reason: '修改工作区外或无法确认位置的文件' };
+    }
+    return WRITE;
+  }
+  return UNKNOWN;
 }
 
-// This heuristic may only refuse a script, never authorize it or execute any part of it.
-export function isPublicBlogFetch(command: string): boolean {
-  if (!/^(?:python3?\s+-c\s+[\s\S]*?(?:urllib\.request|requests\.get)|curl\b|wget\b)/.test(command.trim())) return false;
-  if (/\b(?:POST|PUT|PATCH|DELETE|requests\.post|data\s*=)|\s(?:-[XdTF]|--(?:data|upload|form|request))/.test(command)) return false;
-  const urls = command.match(/https?:\/\/[^\s'"\x60]+/g);
-  return !!urls && urls.every(url => PUBLIC_BLOG_URL.test(url));
+export function classifyHostShellBoundary(command: string, allowsWrite: (target: string) => boolean, fullWorkstream = false): ShellAssessment[] {
+  const probe = fullWorkstream && ENV_NAME_PROBE.exec(command.trim());
+  if (probe && (!probe[1] || allowsWrite(probe[1]))) return [READ];
+  const segments = splitShellSegments(command);
+  return segments.length ? segments.map(({ text }) => classifySegment(text, allowsWrite)) : [UNKNOWN];
 }

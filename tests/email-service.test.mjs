@@ -26,7 +26,7 @@ import { AuthService } from '../dist/runtime/auth-service.js';
 import { buildDynamicCapabilities } from '../dist/runtime/capability-catalog.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import {
-  classifyDangerousPermission,
+  decideTaskPermission,
   isL0ChatPermissionAllowed,
 } from '../dist/runtime/permission-policy.js';
 
@@ -403,8 +403,8 @@ test('Email tools obey Chat/Task lane isolation, approval gate, DLP redaction, a
 
     assert.equal(isL0ChatPermissionAllowed({ sessionId: 's', toolName: 'kith_email_list', title: 'list', kind: 'other', options: [] }), true);
     assert.equal(isL0ChatPermissionAllowed({ sessionId: 's', toolName: 'kith_send_email', title: 'send', kind: 'other', options: [] }), false);
-    assert.equal(classifyDangerousPermission({ sessionId: 's', toolName: 'kith_email_read', title: 'read', kind: 'other', options: [] }), null);
-    assert.equal(classifyDangerousPermission({ sessionId: 's', toolName: 'kith_send_email', title: 'send', kind: 'other', options: [] }), '向外部发送邮件');
+    assert.equal(decideTaskPermission({ sessionId: 's', toolName: 'kith_email_read', title: 'read', kind: 'other', options: [] }).reason, null);
+    assert.equal(decideTaskPermission({ sessionId: 's', toolName: 'kith_send_email', title: 'send', kind: 'other', options: [] }).reason, '向外部发送邮件');
 
     const readSpec = specs.find((s) => s.name === 'kith_email_read');
     const readOut = await readSpec.execute({ uid: 105 });

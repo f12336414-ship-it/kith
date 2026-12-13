@@ -43,7 +43,8 @@ function formatTraceStep(ev) {
     return `<div class="trace-step-row"><span class="trace-step-tag">✓ 放行</span><div class="trace-step-body">${escapeHtml(String(ev.toolName || 'tool'))}${ev.kind ? ` (${escapeHtml(String(ev.kind))})` : ''}</div>${at}</div>`;
   }
   if (ev.step === 'permission_auto_denied') {
-    return `<div class="trace-step-row"><span class="trace-step-tag">⛔ 拦截</span><div class="trace-step-body">${escapeHtml(String(ev.toolName || 'tool'))}${ev.reason ? ` · ${escapeHtml(String(ev.reason))}` : ''}</div>${at}</div>`;
+    const label = ev.decision === 'redirect' ? '换方案' : '拦截';
+    return `<div class="trace-step-row"><span class="trace-step-tag">${label}</span><div class="trace-step-body">${escapeHtml(String(ev.toolName || 'tool'))}${ev.reason ? ` · ${escapeHtml(String(ev.reason))}` : ''}</div>${at}</div>`;
   }
   if (ev.step === 'approval_paused' || ev.step === 'approval_resolved') {
     const label = ev.step === 'approval_paused' ? '⏸ 待审' : '✔ 审批';

@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInternalToolSpecs, toCapabilityDescriptors } from '../dist/adapters/capabilities/internal-tools.js';
-import { classifyDangerousPermission, isL0ChatPermissionAllowed, permissionMayHaveSideEffects } from '../dist/runtime/permission-policy.js';
-import { isPublicBlogFetch } from '../dist/runtime/shell-danger-rules.js';
+import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
 
 const specs = createInternalToolSpecs({});
 const tool = specs.find(s => s.name === 'kith_read_public_page');
@@ -14,8 +13,8 @@ test('Anonymous public page tool isolates task lane, fixes the request, and extr
   assert.equal(tool.lane,'task');
   assert.ok(!toCapabilityDescriptors(specs).some(s=>s.id===tool.name));
   const req = {toolName:tool.name,kind:'other',rawInput:{url},title:tool.name};
-  assert.equal(classifyDangerousPermission(req),null);
-  assert.equal(permissionMayHaveSideEffects(req),false);
+  assert.equal(decideTaskPermission(req).reason,null);
+  assert.equal(decideTaskPermission(req).effect,false);
   assert.equal(isL0ChatPermissionAllowed(req,new Set()),false);
   const mock = t.mock.method(globalThis, 'fetch', async () => html(
     '<title>A &amp; B</title><style>secret</style><div hidden><b>secret</b></div><script>alert(1)</script><h1>昵称</h1>'
@@ -37,7 +36,7 @@ test('Anonymous public page tool isolates task lane, fixes the request, and extr
   assert.equal(mock.mock.callCount(),5);
 });
 
-test('Invalid targets never reach fetch and ordinary scripts still require approval', async t => {
+test('Invalid targets never reach fetch and ordinary scripts cannot run directly', async t => {
   const mock = t.mock.method(globalThis, 'fetch', async () => html('unexpected'));
   for (const invalid of ['http://juejin.cn/post/1','https://127.0.0.1/','https://juejin.cn@localhost/user/1',
     'https://juejin.cn.evil/user/1','https://juejin.cn:443/user/1','https://juejin.cn/login',
@@ -46,8 +45,7 @@ test('Invalid targets never reach fetch and ordinary scripts still require appro
   }
   assert.equal(mock.mock.callCount(),0);
   for (const cmd of ['curl -X POST '+url,'curl https://example.org','python3 -c "print(1)"']) {
-    assert.equal(isPublicBlogFetch(cmd),false);
-    assert.ok(classifyDangerousPermission({toolName:'run_command',kind:'execute',title:'read',rawInput:{CommandLine:cmd}}));
+    assert.ok(decideTaskPermission({toolName:'run_command',kind:'execute',title:'read',rawInput:{CommandLine:cmd}}).reason);
   }
 });
 

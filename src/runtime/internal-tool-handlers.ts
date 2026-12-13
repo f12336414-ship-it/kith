@@ -17,7 +17,7 @@ import { workstreamScopeId } from '../contracts/context-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import type { PlatformStep } from '../contracts/types.js';
 import type { ExternalActionGuard } from './external-action-guard.js';
-import { resolveSafeSandboxWorkDir } from './permission-policy.js';
+import { resolveSafeSandboxWorkDir } from './permission-paths.js';
 
 export interface ToolHandlerDeps {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;

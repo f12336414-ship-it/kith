@@ -1,3 +1,4 @@
+import type { InternalToolName } from './permissions.js';
 import type { AcpPreset } from './model-types.js';
 import type {
   EvolutionRunRecord,
@@ -36,10 +37,18 @@ export interface ToolParamField {
 }
 
 export interface ToolExecutionContext {
+  taskSignal?: AbortSignal;
   signal?: AbortSignal;
   lane: 'chat' | 'task';
   taskId?: string;
 }
+
+export type DefineToolFn = (
+  name: InternalToolName,
+  description: string,
+  parameters: Record<string, ToolParamField>,
+  handler: (parsed: Record<string, unknown>, context?: ToolExecutionContext) => Promise<unknown>
+) => InternalToolSpec;
 
 export interface InternalToolSpec {
   name: string;

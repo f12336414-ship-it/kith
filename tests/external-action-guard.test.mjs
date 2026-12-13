@@ -15,8 +15,7 @@ import { ExternalActionGuard, computeExternalActionHash } from '../dist/runtime/
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import {
   DEFAULT_CHAT_INTERNAL_TOOLS,
-  DEFAULT_TASK_AUTO_APPROVE_TOOLS,
-  classifyDangerousPermission,
+  decideTaskPermission,
   isL0ChatPermissionAllowed,
 } from '../dist/runtime/permission-policy.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
@@ -204,8 +203,8 @@ test('kith_send_email hard-enforces ExternalActionGuard, L0 isolates action tool
       // Permission policy matches MCP isolation
       assert.equal(isL0ChatPermissionAllowed({ sessionId: 's', toolName: 'kith_action_list', title: 'list', kind: 'read', options: [] }, DEFAULT_CHAT_INTERNAL_TOOLS), true);
       assert.equal(isL0ChatPermissionAllowed({ sessionId: 's', toolName: 'kith_action_reserve', title: 'res', kind: 'other', options: [] }, DEFAULT_CHAT_INTERNAL_TOOLS), false);
-      assert.equal(classifyDangerousPermission({ sessionId: 's', toolName: 'kith_action_reserve', title: 'res', kind: 'other', options: [] }, DEFAULT_TASK_AUTO_APPROVE_TOOLS), null);
-      assert.equal(classifyDangerousPermission({ sessionId: 's', toolName: 'kith_action_finish', title: 'fin', kind: 'other', options: [] }, DEFAULT_TASK_AUTO_APPROVE_TOOLS), null);
+      assert.equal(decideTaskPermission({ sessionId: 's', toolName: 'kith_action_reserve', title: 'res', kind: 'other', options: [] }).reason, null);
+      assert.equal(decideTaskPermission({ sessionId: 's', toolName: 'kith_action_finish', title: 'fin', kind: 'other', options: [] }).reason, null);
 
       // Task MCP kith_send_email physically executes once & blocks duplicate
       const taskClient = new Client({ name: 'task-c', version: '1.0.0' });

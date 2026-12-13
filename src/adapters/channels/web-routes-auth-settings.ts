@@ -1,3 +1,4 @@
+import { ApprovalConfigError, DEFAULT_APPROVALS, EDITABLE_RULES } from '../../contracts/permissions.js';
 import type { AcpPreset } from '../../contracts/model-types.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { ExternalMcpPort, LocalToolsPort, SettingsPort } from '../../contracts/ports.js';
@@ -42,6 +43,25 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
     name: 'auth-settings',
     async handle({ method, url, readJson, sendJson }) {
       const p = url.pathname;
+      if (p === '/api/approval-policy' && method === 'GET') {
+        sendJson(200, { policy: deps.settings.get().approvals ?? DEFAULT_APPROVALS, choices: EDITABLE_RULES });
+        return true;
+      }
+      if (p === '/api/approval-policy' && method === 'PUT') {
+        const { previous, policy } = await readJson();
+        if (!isDeepStrictEqual(previous, deps.settings.get().approvals ?? DEFAULT_APPROVALS)) {
+          throw new HttpError(409, '审批策略已更新，请重新加载后再保存。');
+        }
+        if (!policy) throw new HttpError(400, '缺少审批策略');
+        try {
+          const updated = deps.settings.update({ approvals: policy as KithSettings['approvals'] });
+          sendJson(200, { policy: updated.approvals });
+        } catch (error) {
+          if (error instanceof ApprovalConfigError) throw new HttpError(400, error.message);
+          throw error;
+        }
+        return true;
+      }
       if (method === 'GET' && p === '/api/settings') {
         const s = deps.settings.get();
         sendJson(200, {
@@ -52,7 +72,10 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         return true;
       }
       if (method === 'PUT' && p === '/api/settings') {
-        const { emails, models, ...body } = await readJson();
+        const { emails, models, approvals, ...body } = await readJson();
+        if (approvals !== undefined && !isDeepStrictEqual(approvals, deps.settings.get().approvals)) {
+          throw new HttpError(400, '请通过审批权限页面修改策略。');
+        }
         if (emails !== undefined && !isDeepStrictEqual(emails, deps.settings.get().emails ?? [])) {
           throw new HttpError(400, '请通过邮箱管理接口变更账号。');
         }

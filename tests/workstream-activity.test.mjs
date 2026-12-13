@@ -17,7 +17,7 @@ import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
-import { DEFAULT_TASK_AUTO_APPROVE_TOOLS, classifyDangerousPermission } from '../dist/runtime/permission-policy.js';
+import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
 import { TaskLaneManager } from '../dist/runtime/task-lane.js';
@@ -248,7 +248,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
       rawInput: { Path: path.join(ws, 'tools', 'email_monitor.py'), Content: 'print(1)' },
       options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
     };
-    assert.equal(classifyDangerousPermission(capitalWrite, DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws), null);
+    assert.equal(decideTaskPermission(capitalWrite, { allowedWriteRoots: allowedRoots, workspaceDir: ws }).reason, null);
 
     const badOutsideWrite = {
       sessionId: 's',
@@ -258,7 +258,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
       rawInput: { Path: '/etc/evil.txt', Content: 'x' },
       options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
     };
-    assert.ok(classifyDangerousPermission(badOutsideWrite, DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws));
+    assert.ok(decideTaskPermission(badOutsideWrite, { allowedWriteRoots: allowedRoots, workspaceDir: ws }).reason);
 
     const badSecretsWrite = {
       sessionId: 's',
@@ -268,7 +268,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
       rawInput: { Path: path.join(ws, 'config', 'secrets.env'), Content: 'x' },
       options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
     };
-    assert.ok(classifyDangerousPermission(badSecretsWrite, DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws));
+    assert.ok(decideTaskPermission(badSecretsWrite, { allowedWriteRoots: allowedRoots, workspaceDir: ws }).reason);
 
     const dockerRmFlag = {
       sessionId: 's',
@@ -278,7 +278,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
       rawInput: { CommandLine: 'docker run -i --rm --read-only -v /home/fdl/kith/workspace/tools:/work/tools:ro python:3.12-slim' },
       options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
     };
-    assert.ok(classifyDangerousPermission(dockerRmFlag, DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws));
+    assert.ok(decideTaskPermission(dockerRmFlag, { allowedWriteRoots: allowedRoots, workspaceDir: ws }).reason);
 
     const realRm = {
       sessionId: 's',
@@ -288,7 +288,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
       rawInput: { CommandLine: 'rm -rf /etc/evil' },
       options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
     };
-    assert.ok(classifyDangerousPermission(realRm, DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws));
+    assert.ok(decideTaskPermission(realRm, { allowedWriteRoots: allowedRoots, workspaceDir: ws }).reason);
 
     const mkShell = (cmd) => ({
       sessionId: 's',
@@ -304,7 +304,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
       'command -v sudo && type sudo && sudo -V && sudo -n -v',
       'grep "sudo rm -rf" README.md 2>&1',
     ]) {
-      assert.equal(classifyDangerousPermission(mkShell(safeCmd), DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws), null, `Expected safe probe: ${safeCmd}`);
+      assert.equal(decideTaskPermission(mkShell(safeCmd), { allowedWriteRoots: allowedRoots, workspaceDir: ws }).reason, null, `Expected safe probe: ${safeCmd}`);
     }
     for (const riskyCmd of [
       'set -e\nmkdir -p ~/.local/bin\nTMPDIR=$(mktemp -d)\ntrap \'rm -rf "$TMPDIR"\' EXIT\ncurl -fsSL https://example.com/a.zip -o "$TMPDIR/a.zip"',
@@ -332,7 +332,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
       'find /etc -delete',
       'docker volume prune -f',
     ]) {
-      assert.ok(classifyDangerousPermission(mkShell(riskyCmd), DEFAULT_TASK_AUTO_APPROVE_TOOLS, allowedRoots, ws), `Expected gated command: ${riskyCmd}`);
+      assert.ok(decideTaskPermission(mkShell(riskyCmd), { allowedWriteRoots: allowedRoots, workspaceDir: ws }).reason, `Expected gated command: ${riskyCmd}`);
     }
 
     const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
@@ -528,108 +528,73 @@ test('detectUpstreamBlockReply flags zero-tool auth/verification blocks without 
   assert.equal(detectUpstreamBlockReply('已完成本轮文章发布，详情见产出物列表，未遇到任何阻塞。', 0), null);
 });
 
-test('classifyDangerousPermission requires approval even inside workstreamSandboxDir', async () => {
+test('decideTaskPermission requires approval even inside workstreamSandboxDir', async () => {
   await withTempDir(async (ws) => {
     const sbxRoot = path.join(ws, 'sandbox', 'workstreams', 'alpha');
     const roots = [ws];
 
     assert.ok(
-      classifyDangerousPermission(
-        {
+      decideTaskPermission({
           sessionId: 's',
           toolName: 'kith_sandbox_exec',
           title: 'sandbox',
           kind: 'execute',
           rawInput: { workDir: 'sandbox/workstreams/alpha', command: 'python3 run.py', allowNetwork: true },
           options: [],
-        },
-        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
-        roots,
-        ws,
-        sbxRoot
-      )
+        }, { allowedWriteRoots: roots, workspaceDir: ws, cwd: sbxRoot }).reason
     );
 
     assert.ok(
-      classifyDangerousPermission(
-        {
+      decideTaskPermission({
           sessionId: 's',
           toolName: 'delete_file',
           title: 'delete tmp',
           kind: 'delete',
           rawInput: { path: path.join(sbxRoot, 'tmp', 'cache.json') },
           options: [],
-        },
-        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
-        roots,
-        ws,
-        sbxRoot
-      )
+        }, { allowedWriteRoots: roots, workspaceDir: ws, cwd: sbxRoot }).reason
     );
 
     // Cross-workstream sandbox, outside delete, sensitive path, and generic task without workstreamSandboxDir STILL flag
     assert.ok(
-      classifyDangerousPermission(
-        {
+      decideTaskPermission({
           sessionId: 's',
           toolName: 'kith_sandbox_exec',
           title: 'other sandbox',
           kind: 'execute',
           rawInput: { workDir: 'sandbox/workstreams/beta', command: 'ls', allowNetwork: false },
           options: [],
-        },
-        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
-        roots,
-        ws,
-        sbxRoot
-      )
+        }, { allowedWriteRoots: roots, workspaceDir: ws, cwd: sbxRoot }).reason
     );
     assert.ok(
-      classifyDangerousPermission(
-        {
+      decideTaskPermission({
           sessionId: 's',
           toolName: 'kith_sandbox_exec',
           title: 'secret sandbox',
           kind: 'execute',
           rawInput: { workDir: 'sandbox/workstreams/alpha', command: 'cat ../../config/secrets.env', allowNetwork: false },
           options: [],
-        },
-        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
-        roots,
-        ws,
-        sbxRoot
-      )
+        }, { allowedWriteRoots: roots, workspaceDir: ws, cwd: sbxRoot }).reason
     );
     assert.ok(
-      classifyDangerousPermission(
-        {
+      decideTaskPermission({
           sessionId: 's',
           toolName: 'delete_file',
           title: 'delete outside',
           kind: 'delete',
           rawInput: { path: path.join(ws, 'artifacts', 'keep.md') },
           options: [],
-        },
-        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
-        roots,
-        ws,
-        sbxRoot
-      )
+        }, { allowedWriteRoots: roots, workspaceDir: ws, cwd: sbxRoot }).reason
     );
     assert.ok(
-      classifyDangerousPermission(
-        {
+      decideTaskPermission({
           sessionId: 's',
           toolName: 'kith_sandbox_exec',
           title: 'generic task sandbox',
           kind: 'execute',
           rawInput: { workDir: 'sandbox/workstreams/alpha', command: 'echo 1', allowNetwork: false },
           options: [],
-        },
-        DEFAULT_TASK_AUTO_APPROVE_TOOLS,
-        roots,
-        ws
-      )
+        }, { allowedWriteRoots: roots, workspaceDir: ws }).reason
     );
   });
 });

@@ -122,7 +122,7 @@ async function bootstrap(): Promise<void> {
     workstreams,
     findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
   });
-  const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath);
+  const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath, () => settings.get().approvals);
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
   const internalToolSpecs = createInternalToolSpecs(
@@ -135,7 +135,7 @@ async function bootstrap(): Promise<void> {
     }), {
       workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier,
       proxyUrl: () => settings.get().network.proxyUrl,
-      run: (id, connect, fn) => approvalGate.runTaskUtility(id, connect, fn),
+      run: (id, tool, input, fn) => approvalGate.runTaskTool(id, tool, input, fn),
     }
   );
   const mcpServer = new KithMcpServer(internalToolSpecs);

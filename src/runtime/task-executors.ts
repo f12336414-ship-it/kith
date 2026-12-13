@@ -5,7 +5,7 @@ import { TaskPlatforms } from './task-platforms.js';
 import type { PlatformStep, TaskRecord } from '../contracts/types.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyTaskEffort } from '../kernel/effort-router.js';
-import { resolveSafeSandboxWorkDir, resolveSafeWorkerCwd } from './permission-policy.js';
+import { resolveSafeSandboxWorkDir, resolveSafeWorkerCwd } from './permission-paths.js';
 import type { ActiveTaskContext, TaskApprovalGate } from './task-approval-gate.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type {
@@ -13,7 +13,7 @@ import type {
   ExternalActionRecord, BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
   ObservabilityPort, ProjectMemoryPort, SandboxPort, SkillLoaderPort, TaskRepo,
 } from '../contracts/ports.js';
-import { unresolvedShell, TASK_TOOL_GUIDANCE } from './task-shell.js';
+import { needsShellRecovery, TASK_TOOL_GUIDANCE } from './task-shell.js';
 import { combineTurns, isNormalStop, recoverEmptyWorkerReply, workerFailure } from './model-turn.js';
 import { emitTaskTrace } from './task-trace.js';
 import { workerInstructions, type StepContextDeps } from './workstream-context.js';
@@ -246,10 +246,10 @@ export async function executeWorkerTask(
     let promptError: string | undefined;
     try {
       result = await budget.run(session, promptText, callbacks, interrupted, signal);
-      const retry = !budget.declined && isNormalStop(result) && !signal.aborted && unresolvedShell(traceEvents, result.text);
+      const retry = !budget.declined && isNormalStop(result) && !signal.aborted && needsShellRecovery(traceEvents, result.text);
       if (retry) {
         traceEvents.push({ step: 'shell_recovery' });
-        const prompt = `刚才的宿主命令已自动拦截，没有执行。改用 ${retry} 核实未完成部分。禁止重试脚本、重复提交或重做已完成的动作。若无法完成，直接说明缺少的能力。`;
+        const prompt = `刚才的宿主命令已自动拦截，没有执行。请核实未完成部分。禁止重试脚本、重复提交或重做已完成的动作。若无法完成，直接说明缺少的能力。\n${TASK_TOOL_GUIDANCE}`;
         result = combineTurns(result, await budget.run(session, prompt, callbacks, interrupted, signal));
       } else if (!budget.declined && !result.text.trim() && isNormalStop(result) && !signal.aborted) {
         recoveryTurns++;
@@ -274,7 +274,7 @@ export async function executeWorkerTask(
     const rawOutput = deps.maintenance.rewriteInlineImages ? deps.maintenance.rewriteInlineImages(redacted, task.id) : redacted;
     const summary = task.kind === 'workstream-step' ? stripWorkstreamNextBlock(rawOutput) : rawOutput;
     const failure = workerFailure(result, signal, promptError)
-      ?? (unresolvedShell(traceEvents, result.text) ? '脚本未执行，改用受控工具后仍受阻。' + summary : undefined);
+      ?? (needsShellRecovery(traceEvents, result.text) ? '脚本未执行，改用受控工具后仍受阻。' + summary : undefined);
     const artifactPath = saveOutput(deps, task.id, 'result.md', rawOutput);
     emitTaskTrace(deps.observability, task, payload, {
       engine, model: result.model, startedIso: new Date(startedAt).toISOString(),

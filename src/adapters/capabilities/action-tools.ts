@@ -1,20 +1,11 @@
 import type {
+  DefineToolFn,
   ExternalActionFinishInput,
   ExternalActionListQuery,
   ExternalActionReserveInput,
   InternalToolHandlers,
   InternalToolSpec,
-  ToolExecutionContext,
-  ToolParamField,
 } from '../../contracts/ports.js';
-
-export type DefineToolFn = (
-  name: string,
-  lane: InternalToolSpec['lane'],
-  description: string,
-  parameters: Record<string, ToolParamField>,
-  handler: (parsed: Record<string, unknown>, context?: ToolExecutionContext) => Promise<unknown>
-) => InternalToolSpec;
 
 export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool: DefineToolFn): InternalToolSpec[] {
   const specs: InternalToolSpec[] = [];
@@ -24,7 +15,6 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
     specs.push(
       defineTool(
         'kith_action_reserve',
-        'task',
         'MANDATORY pre-publish idempotency guard: reserve a unique external publish/post before clicking publish or calling external APIs. Blocks duplicate or uncertain re-posts.',
         {
           platform: { type: 'string', min: 1, description: 'Platform slug, e.g. x, csdn, cnblogs, email' },
@@ -45,7 +35,6 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
     specs.push(
       defineTool(
         'kith_action_finish',
-        'task',
         'Finalize a reserved external action after waiting & hard-reloading to verify live state. Use confirmed (with URL/ID), uncertain (never retry automatically), or failed_safe (verified NOT posted).',
         {
           actionId: { type: 'string', min: 1, description: 'actionId returned by kith_action_reserve' },
@@ -64,7 +53,6 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
     specs.push(
       defineTool(
         'kith_action_list',
-        'both',
         'List recent external publish/send ledger records and reconcile uncertain or confirmed actions.',
         {
           platform: { type: 'string', optional: true, description: 'Filter by platform slug' },

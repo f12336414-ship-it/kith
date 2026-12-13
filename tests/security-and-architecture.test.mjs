@@ -31,11 +31,10 @@ import { EventBus } from '../dist/kernel/event-bus.js';
 import { AuthService } from '../dist/runtime/auth-service.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import {
-  classifyDangerousPermission,
+  decideTaskPermission,
   isL0ChatPermissionAllowed,
-  resolveSafeSandboxWorkDir,
-  resolveSafeWorkerCwd,
 } from '../dist/runtime/permission-policy.js';
+import { resolveSafeSandboxWorkDir, resolveSafeWorkerCwd } from '../dist/runtime/permission-paths.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
@@ -353,7 +352,7 @@ test('Permission policy blocks title substring spoofing, sensitive reads, and en
   // Spoofed tool names / titles must never pass L0 or Task auto-approve
   const spoof1 = mkReq({ toolName: 'rm -rf / # kith_memory_search', title: 'rm -rf / # kith_memory_search' });
   assert.equal(isL0ChatPermissionAllowed(spoof1), false);
-  assert.ok(classifyDangerousPermission(spoof1));
+  assert.ok(decideTaskPermission(spoof1).reason);
 
   const spoof2 = mkReq({ toolName: 'echo x # browser_click', title: 'echo x # browser_click' });
   assert.equal(isL0ChatPermissionAllowed(spoof2, undefined, new Set(['browser-use'])), false);
@@ -363,15 +362,15 @@ test('Permission policy blocks title substring spoofing, sensitive reads, and en
 
   const sandboxTool = mkReq({ toolName: 'kith_sandbox_exec', kind: 'other', rawInput: { workDir: 'sandbox/x', command: 'echo 1' } });
   assert.equal(isL0ChatPermissionAllowed(sandboxTool), false);
-  assert.ok(classifyDangerousPermission(sandboxTool));
+  assert.ok(decideTaskPermission(sandboxTool).reason);
 
   const sensitiveRead = mkReq({ toolName: 'read_file', title: 'Read secrets', kind: 'read', rawInput: { path: 'workspace/config/secrets.env' } });
   assert.equal(isL0ChatPermissionAllowed(sensitiveRead), false);
-  assert.ok(classifyDangerousPermission(sensitiveRead));
+  assert.ok(decideTaskPermission(sensitiveRead).reason);
 
   const sensitiveProfile = mkReq({ toolName: 'read_file', title: 'Read oauth', kind: 'read', rawInput: { path: 'workspace/auth-profiles/agy/p1/antigravity-oauth-token' } });
   assert.equal(isL0ChatPermissionAllowed(sensitiveProfile), false);
-  assert.ok(classifyDangerousPermission(sensitiveProfile));
+  assert.ok(decideTaskPermission(sensitiveProfile).reason);
 
   // Quoted sensitive paths inside grep/rg must still be flagged
   const quotedGrepSecrets = mkReq({
@@ -380,14 +379,14 @@ test('Permission policy blocks title substring spoofing, sensitive reads, and en
     kind: 'execute',
     rawInput: { CommandLine: 'rg "." "workspace/config/secrets.env"' },
   });
-  assert.ok(classifyDangerousPermission(quotedGrepSecrets));
+  assert.ok(decideTaskPermission(quotedGrepSecrets).reason);
   const quotedGrepShadow = mkReq({
     toolName: 'grep root "/etc/shadow"',
     title: 'grep shadow',
     kind: 'execute',
     rawInput: { CommandLine: 'grep root "/etc/shadow"' },
   });
-  assert.ok(classifyDangerousPermission(quotedGrepShadow));
+  assert.ok(decideTaskPermission(quotedGrepShadow).reason);
 
   assert.equal(isL0ChatPermissionAllowed(mkReq({ toolName: 'mcp__browser-use__browser_navigate', kind: 'other' }), undefined, new Set(['browser-use'])), true);
   assert.equal(isL0ChatPermissionAllowed(mkReq({ toolName: 'mcp__browser-use__browser_navigate', kind: 'other' }), undefined, new Set()), false);
@@ -556,10 +555,10 @@ test('Round 3 security & cohesion regressions: write/read containment, per-task 
     });
 
     // 1. P1-2: Task Lane edits outside workspace / home / absolute paths require approval
-    assert.ok(classifyDangerousPermission(mk({ toolName: 'edit_file', kind: 'edit', rawInput: { path: 'C:/Users/fdl/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/x.cmd' } })));
-    assert.ok(classifyDangerousPermission(mk({ toolName: 'edit_file', kind: 'edit', rawInput: { path: '/home/fdl/.bashrc' } })));
-    assert.ok(classifyDangerousPermission(mk({ toolName: 'edit_file', kind: 'edit', rawInput: { path: path.join(ws, 'config', 'settings.json') } }), undefined, [ws], ws));
-    assert.equal(classifyDangerousPermission(mk({ toolName: 'edit_file', kind: 'edit', rawInput: { path: path.join(ws, 'memory', 'notes.md') } }), undefined, [ws], ws), null);
+    assert.ok(decideTaskPermission(mk({ toolName: 'edit_file', kind: 'edit', rawInput: { path: 'C:/Users/fdl/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/x.cmd' } })).reason);
+    assert.ok(decideTaskPermission(mk({ toolName: 'edit_file', kind: 'edit', rawInput: { path: '/home/fdl/.bashrc' } })).reason);
+    assert.ok(decideTaskPermission(mk({ toolName: 'edit_file', kind: 'edit', rawInput: { path: path.join(ws, 'config', 'settings.json') } }), { allowedWriteRoots: [ws], workspaceDir: ws }).reason);
+    assert.equal(decideTaskPermission(mk({ toolName: 'edit_file', kind: 'edit', rawInput: { path: path.join(ws, 'memory', 'notes.md') } }), { allowedWriteRoots: [ws], workspaceDir: ws }).reason, null);
 
     // 2. P1-3: Broader credential denylist & L0 read whitelist
     for (const p of ['D:/product/kith/.env', 'C:/Users/fdl/.aws/credentials', 'C:/Users/fdl/.git-credentials', path.join(ws, 'kith.db')]) {
@@ -567,7 +566,7 @@ test('Round 3 security & cohesion regressions: write/read containment, per-task 
     }
     assert.equal(isL0ChatPermissionAllowed(mk({ toolName: 'read_file', kind: 'read', rawInput: { path: 'C:/Windows/win.ini' } }), undefined, undefined, [chatRoDir, ws], ws), false);
     assert.equal(isL0ChatPermissionAllowed(mk({ toolName: 'read_file', kind: 'read', rawInput: { path: path.join(ws, 'memory', 'core.md') } }), undefined, undefined, [chatRoDir, ws], ws), true);
-    assert.ok(classifyDangerousPermission(mk({ toolName: 'shell', kind: 'execute', rawInput: { CommandLine: 'cat ~/.npmrc ~/.docker/config.json ~/.config/gh/hosts.yml' } })));
+    assert.ok(decideTaskPermission(mk({ toolName: 'shell', kind: 'execute', rawInput: { CommandLine: 'cat ~/.npmrc ~/.docker/config.json ~/.config/gh/hosts.yml' } })).reason);
 
     // 3. P2-6: Worker cwd containment
     const worktreeRoot = path.join(ws, 'worktrees');
@@ -843,7 +842,7 @@ test('AcpToolCallTracker and normalizeAcpPermissionRequest unwrap call_mcp_tool 
   assert.equal(saveReq.kind, 'other');
   assert.deepEqual(saveReq.rawInput, { target: 'core', content: 'rule' });
   assert.equal(isL0ChatPermissionAllowed(saveReq), true);
-  assert.equal(classifyDangerousPermission(saveReq), null);
+  assert.equal(decideTaskPermission(saveReq).reason, null);
 
   // 2. Dangerous/task-only MCP tools stay blocked in L0 Chat and flagged in Task Lane with unwrapped rawInput
   const sandboxReq = normalizeAcpPermissionRequest({
@@ -864,7 +863,7 @@ test('AcpToolCallTracker and normalizeAcpPermissionRequest unwrap call_mcp_tool 
   assert.equal(sandboxReq.toolName, 'mcp__kith-core__kith_sandbox_exec');
   assert.equal(sandboxReq.kind, 'other');
   assert.equal(isL0ChatPermissionAllowed(sandboxReq), false);
-  assert.match(classifyDangerousPermission(sandboxReq), /沙箱命令执行/);
+  assert.match(decideTaskPermission(sandboxReq).reason, /沙箱命令执行/);
 
   const mailSendReq = normalizeAcpPermissionRequest({
     sessionId: 's1',
@@ -882,7 +881,7 @@ test('AcpToolCallTracker and normalizeAcpPermissionRequest unwrap call_mcp_tool 
     options: opts,
   });
   assert.equal(isL0ChatPermissionAllowed(mailSendReq), false);
-  assert.equal(classifyDangerousPermission(mailSendReq), '向外部发送邮件');
+  assert.equal(decideTaskPermission(mailSendReq).reason, '向外部发送邮件');
 
   // 3. Incremental ToolCallUpdate tracking preserves name/rawInput across sparse updates and cleans up on completion
   const tracker = new AcpToolCallTracker();

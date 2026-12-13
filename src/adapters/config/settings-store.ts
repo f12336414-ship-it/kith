@@ -1,3 +1,5 @@
+import { DEFAULT_APPROVALS } from '../../contracts/permissions.js';
+import { approvalSettings } from './approval-settings.js';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -132,6 +134,7 @@ function sanitizeSites(list: SiteBinding[]): SiteBinding[] {
 
 function createDefaultSettings(): KithSettings {
   return {
+    approvals: structuredClone(DEFAULT_APPROVALS),
     models: { revision: 0, connections: [], defaults: {}, workstreams: {} },
     sandbox: sandboxSettings({}, process.env),
     network: {
@@ -168,6 +171,7 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
     throw new SandboxConfigError('Invalid sandbox settings');
   }
   return {
+    approvals: approvalSettings(patch.approvals !== undefined ? patch.approvals : base.approvals),
     models: structuredClone(patch.models ?? base.models),
     sandbox: sandboxSettings({ ...base.sandbox, ...patch.sandbox }),
     network: { ...base.network, ...(patch.network ?? {}) },

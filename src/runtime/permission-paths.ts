@@ -1,0 +1,120 @@
+import path from 'node:path';
+
+export const SENSITIVE_PATH_RE =
+  /(?:^|[\s"'/:\\])(?:\.ssh[\\/](?:id_[^\\/\s]+|authorized_keys|config)\b|secrets\.env\b|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'/:\\])|auth-profiles(?:[\\/]|$)|antigravity-oauth-token\b|oauth_creds\.json\b|application_default_credentials\.json\b|rclone\.conf\b|colab-cli[\\/]sessions\.json\b|huggingface[\\/](?:stored_tokens|token)\b|\.credentials\.json\b|\.aws[\\/](?:credentials|config)\b|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.docker[\\/]config\.json\b|gh[\\/]hosts\.yml\b|\.kube[\\/]config\b|kith\.db(?:-(?:wal|shm))?\b|\/etc\/(?:shadow|sudoers)\b)/i;
+
+const FORBIDDEN_WORKSPACE_ROOTS = new Set([
+  'config',
+  'auth-profiles',
+  '.git',
+  'archive',
+  'channels',
+  'secrets.env',
+  'kith.db',
+  'kith.db-wal',
+  'kith.db-shm',
+]);
+export const WATCHDOG_PATH_RE = /(?:^|[\\/])src[\\/]watchdog(?:[\\/]|$)/i;
+const SAFE_PATH_CHARS_RE = /^[\p{L}\p{N}._:\\/ -]+$/u;
+
+export function isExternalAbsoluteOrHomePath(raw: string): boolean {
+  return raw.startsWith('~') || raw.startsWith('/') || raw.startsWith('\\') || /^[a-zA-Z]:[\\/]/.test(raw);
+}
+
+function isInsideRoot(target: string, root: string, forbidSensitiveTop: boolean): boolean {
+  const absRoot = path.resolve(root);
+  const rel = path.relative(absRoot, target);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  if (!rel) return true;
+  if (forbidSensitiveTop) {
+    const topSeg = rel.split(/[\\/]/)[0]?.toLowerCase() ?? '';
+    if (FORBIDDEN_WORKSPACE_ROOTS.has(topSeg)) return false;
+  }
+  return true;
+}
+
+export function isPathAllowedWithinRoots(
+  rawPath: string,
+  baseDir: string,
+  allowedRoots: readonly string[],
+  workspaceDir?: string,
+  canonicalizePath?: (target: string) => string
+): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.startsWith('~')) return false;
+  if (process.platform !== 'win32' && /^(?:[A-Za-z]:|\\\\)/.test(trimmed)) return false;
+  if (SENSITIVE_PATH_RE.test(trimmed)) return false;
+  if (process.platform === 'win32' && trimmed.startsWith('/') && !/^[a-zA-Z]:/.test(trimmed)) {
+    return false;
+  }
+  const resolved = isExternalAbsoluteOrHomePath(trimmed) ? path.resolve(trimmed) : path.resolve(baseDir, trimmed);
+  const absWs = workspaceDir ? path.resolve(workspaceDir) : undefined;
+  return allowedRoots.some((root) => {
+    const absRoot = path.resolve(root);
+    const forbidTop = Boolean(absWs && absRoot === absWs);
+    if (!isInsideRoot(resolved, absRoot, forbidTop)) return false;
+    try {
+      const actual = canonicalizePath?.(resolved) ?? resolved;
+      const actualRoot = canonicalizePath?.(absRoot) ?? absRoot;
+      return !SENSITIVE_PATH_RE.test(actual) && !WATCHDOG_PATH_RE.test(actual) && isInsideRoot(actual, actualRoot, forbidTop);
+    } catch {
+      return false;
+    }
+  });
+}
+
+function hasDisallowedPathChars(raw: string): boolean {
+  const body = /^[a-zA-Z]:[\\/]/.test(raw) ? raw.slice(2) : raw;
+  return raw.startsWith('-') || body.includes(':') || !SAFE_PATH_CHARS_RE.test(raw);
+}
+
+export function resolveSafeSandboxWorkDir(
+  workspaceDir: string,
+  requestedDir: string | undefined,
+  fallbackSubdir = 'sandbox/default'
+): string {
+  const root = path.resolve(workspaceDir);
+  const raw = requestedDir?.trim();
+  if (raw && hasDisallowedPathChars(raw)) {
+    throw new Error(`Sandbox workDir contains disallowed characters: ${raw}`);
+  }
+  const target = raw
+    ? (path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw))
+    : path.resolve(root, fallbackSubdir);
+  if (hasDisallowedPathChars(target)) {
+    throw new Error(`Resolved sandbox workDir contains disallowed characters: ${target}`);
+  }
+  const rel = path.relative(root, target);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Sandbox workDir must stay inside a subdirectory of workspace: ${raw ?? fallbackSubdir}`);
+  }
+  const topSeg = rel.split(/[\\/]/)[0]?.toLowerCase() ?? '';
+  if (!topSeg || FORBIDDEN_WORKSPACE_ROOTS.has(topSeg) || SENSITIVE_PATH_RE.test(rel)) {
+    throw new Error(`Sandbox workDir cannot mount sensitive workspace folder '${topSeg || '/'}'.`);
+  }
+  return target;
+}
+
+export function resolveSafeWorkerCwd(
+  workspaceDir: string,
+  requestedCwd: string | undefined,
+  extraAllowedRoots: readonly string[] = [],
+  canonicalizePath?: (target: string) => string
+): string {
+  const root = path.resolve(workspaceDir);
+  const raw = requestedCwd?.trim();
+  if (!raw) return root;
+  if (raw.startsWith('~') || hasDisallowedPathChars(raw)) {
+    throw new Error(`Worker cwd contains disallowed characters: ${raw}`);
+  }
+  if (process.platform === 'win32' && raw.startsWith('/') && !/^[a-zA-Z]:/.test(raw)) {
+    throw new Error(`Worker cwd must stay inside workspace: ${raw}`);
+  }
+  const target = isExternalAbsoluteOrHomePath(raw) ? path.resolve(raw) : path.resolve(root, raw);
+  const actual = canonicalizePath?.(target) ?? target;
+  for (const allowed of [root, ...extraAllowedRoots]) {
+    const actualRoot = canonicalizePath?.(allowed) ?? allowed;
+    if (isInsideRoot(target, allowed, allowed === root) && isInsideRoot(actual, actualRoot, allowed === root)) return actual;
+  }
+  throw new Error(`Worker cwd must stay inside workspace or allowed worktree: ${raw}`);
+}

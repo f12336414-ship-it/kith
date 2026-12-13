@@ -1,20 +1,11 @@
 import type {
+  DefineToolFn,
   EmailListInput,
   EmailReadInput,
   EmailSendInput,
   InternalToolHandlers,
   InternalToolSpec,
-  ToolExecutionContext,
-  ToolParamField,
 } from '../../contracts/ports.js';
-
-export type DefineToolFn = (
-  name: string,
-  lane: InternalToolSpec['lane'],
-  description: string,
-  parameters: Record<string, ToolParamField>,
-  handler: (parsed: Record<string, unknown>, context?: ToolExecutionContext) => Promise<unknown>
-) => InternalToolSpec;
 
 export function createEmailToolSpecs(handlers: InternalToolHandlers, defineTool: DefineToolFn): InternalToolSpec[] {
   const specs: InternalToolSpec[] = [];
@@ -24,7 +15,6 @@ export function createEmailToolSpecs(handlers: InternalToolHandlers, defineTool:
     specs.push(
       defineTool(
         'kith_email_accounts',
-        'both',
         'List all bound email accounts configured by the user (labels, email addresses, default account, verification status).',
         {},
         () => fn()
@@ -37,7 +27,6 @@ export function createEmailToolSpecs(handlers: InternalToolHandlers, defineTool:
     specs.push(
       defineTool(
         'kith_email_list',
-        'both',
         'List or search recent emails from a bound mailbox via IMAP (read-only).',
         {
           account: { type: 'string', optional: true, description: 'Mailbox ID, email address, or label (omit for default mailbox)' },
@@ -56,7 +45,6 @@ export function createEmailToolSpecs(handlers: InternalToolHandlers, defineTool:
     specs.push(
       defineTool(
         'kith_email_read',
-        'both',
         'Read full decoded headers, plain text body, and attachment metadata of a specific email by UID.',
         {
           account: { type: 'string', optional: true, description: 'Mailbox ID, email address, or label (omit for default mailbox)' },
@@ -74,7 +62,6 @@ export function createEmailToolSpecs(handlers: InternalToolHandlers, defineTool:
     specs.push(
       defineTool(
         'kith_send_email',
-        'task',
         'Send an email through a bound SMTP mailbox (side-effecting external communication; Task Lane only with human confirmation).',
         {
           account: { type: 'string', optional: true, description: 'Sender mailbox ID, email address, or label (omit for default)' },

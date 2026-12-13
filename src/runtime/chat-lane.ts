@@ -287,11 +287,11 @@ export class ChatLane {
     const extNames = new Set((this.deps.getChatExternalMcps?.() ?? []).map((s) => s.name.toLowerCase()));
     const readRoots = this.deps.workspaceDir ? [this.deps.chatRoDir, this.deps.workspaceDir] : [this.deps.chatRoDir];
     if (isL0ChatPermissionAllowed(req, allowedChatTools, extNames, readRoots, this.deps.workspaceDir, this.deps.canonicalizePath)) {
-      const allowOpt = req.options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ?? req.options[0];
+      const allowOpt = req.options.find((o) => o.kind === 'allow_once');
       if (allowOpt) return { outcome: 'selected', optionId: allowOpt.optionId };
     }
     this.deniedToolsInTurn.push(req.title || req.toolName);
-    const rejectOpt = req.options.find((o) => o.kind.startsWith('reject'));
+    const rejectOpt = req.options.find((o) => o.kind === 'reject_once');
     return rejectOpt ? { outcome: 'selected', optionId: rejectOpt.optionId } : { outcome: 'cancelled', reason: 'L0 Chat Lane denies write/shell operations; use kith_dispatch_task.' };
   }
 }

@@ -1,10 +1,10 @@
 import type {
+  DefineToolFn,
   ContextExpandInput,
   ContextSearchInput,
   InternalToolHandlers,
   InternalToolSpec,
 } from '../../contracts/ports.js';
-import type { DefineToolFn } from './email-tools.js';
 
 export function createContextToolSpecs(handlers: InternalToolHandlers, defineTool: DefineToolFn): InternalToolSpec[] {
   const specs: InternalToolSpec[] = [];
@@ -14,7 +14,6 @@ export function createContextToolSpecs(handlers: InternalToolHandlers, defineToo
     specs.push(
       defineTool(
         'kith_context_search',
-        'both',
         'Search lossless raw conversation history in SQLite (defaults to current scope; uses trigram FTS for >=3-char terms or recent 512-row bounded scan for short terms).',
         {
           query: { type: 'string', min: 1, description: 'Keywords, entity, task ID, email, or short Chinese phrase' },
@@ -33,7 +32,6 @@ export function createContextToolSpecs(handlers: InternalToolHandlers, defineToo
     specs.push(
       defineTool(
         'kith_context_expand',
-        'both',
         'Expand a folded or historical message ID to full verbatim text (plus optional neighbor turns and offloaded artifact).',
         {
           messageId: { type: 'string', min: 1, description: 'Message ID from folded placeholder or kith_context_search' },

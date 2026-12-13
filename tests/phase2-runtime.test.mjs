@@ -16,7 +16,7 @@ import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { classifyDangerousPermission } from '../dist/runtime/permission-policy.js';
+import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
 import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 
@@ -285,7 +285,7 @@ test('WslDockerSandbox runs real isolated WSL2 container with read-only rootfs a
   });
 });
 
-test('classifyDangerousPermission auto-approves routine ops and flags dangerous commands', () => {
+test('decideTaskPermission auto-approves routine ops and flags dangerous commands', () => {
   const execReq = (cmd, extra = {}) => ({
     sessionId: 's',
     toolName: cmd,
@@ -311,7 +311,7 @@ test('classifyDangerousPermission auto-approves routine ops and flags dangerous 
     },
   ];
   for (const req of autoCases) {
-    assert.equal(classifyDangerousPermission(req), null, `Expected auto-approve for: ${req.title}`);
+    assert.equal(decideTaskPermission(req).reason, null, `Expected auto-approve for: ${req.title}`);
   }
 
   const dangerCases = [
@@ -356,6 +356,6 @@ test('classifyDangerousPermission auto-approves routine ops and flags dangerous 
     },
   ];
   for (const req of dangerCases) {
-    assert.ok(classifyDangerousPermission(req), `Expected danger flag for: ${req.title}`);
+    assert.ok(decideTaskPermission(req).reason, `Expected danger flag for: ${req.title}`);
   }
 });
