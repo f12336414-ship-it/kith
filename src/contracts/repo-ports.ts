@@ -2,6 +2,7 @@ import type { ScopeContextState } from './context-types.js';
 import type {
   ChatMessage,
   LessonRecord,
+  LessonStatus,
   LessonUpsertInput,
   MemorySearchHit,
   TaskRecord,
@@ -127,11 +128,19 @@ export interface EvolutionRepo {
 }
 
 export interface MemoryIndexRepo {
-  rebuild(documents: Array<{ path: string; title: string; content: string }>, lessons: Array<LessonUpsertInput & { hitCount: number }>): void;
+  rebuild(
+    documents: Array<{ path: string; title: string; content: string }>,
+    lessons: Array<LessonUpsertInput & { hitCount: number; trials?: number; wins?: number; fails?: number; lastOutcomeAt?: string }>
+  ): void;
   upsertDocument(path: string, title: string, content: string): void;
   removeDocument(path: string): void;
   searchDocuments(query: string, limit: number): MemorySearchHit[];
   upsertLesson(input: LessonUpsertInput): LessonRecord;
+  getLessonById(id: string): LessonRecord | null;
+  updateLessonGovernance(
+    id: string,
+    patch: { status: LessonStatus; trials: number; wins: number; fails: number; pinned: boolean; lastOutcomeAt?: string }
+  ): LessonRecord | null;
   listLessons(scope?: string): LessonRecord[];
   markLessonSuperseded(id: string, supersededBy: string): void;
   deleteLesson(id: string): boolean;

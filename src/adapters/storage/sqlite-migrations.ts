@@ -161,6 +161,23 @@ const MIGRATIONS: SqliteMigration[] = [
       `);
     },
   },
+  {
+    version: 7,
+    name: 'structured_lesson_governance',
+    apply(db) {
+      db.exec(`
+        ALTER TABLE lessons ADD COLUMN kind TEXT NOT NULL DEFAULT 'playbook';
+        ALTER TABLE lessons ADD COLUMN status TEXT NOT NULL DEFAULT 'verified';
+        ALTER TABLE lessons ADD COLUMN niche TEXT NOT NULL DEFAULT 'default';
+        ALTER TABLE lessons ADD COLUMN avoid_when TEXT;
+        ALTER TABLE lessons ADD COLUMN trials INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE lessons ADD COLUMN wins INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE lessons ADD COLUMN fails INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE lessons ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE lessons ADD COLUMN last_outcome_at TEXT;
+      `);
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

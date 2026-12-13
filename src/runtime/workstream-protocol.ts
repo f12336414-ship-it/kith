@@ -1,6 +1,6 @@
 import { profileName } from '../contracts/browser-profiles.js';
 import { webPlatform } from './platform-catalog.js';
-import type { LessonRecord } from '../contracts/types.js';
+export { formatScopedLessonsSection } from './lesson-selector.js';
 
 export type WorkstreamNextAction =
   | { action: 'continue'; nextGoal: string }
@@ -70,21 +70,6 @@ export function inferWorkstreamMcpTags(ws: { platforms?: string[]; browserProfil
   return [];
 }
 
-export function formatScopedLessonsSection(
-  slug: string,
-  lessons: readonly LessonRecord[],
-  maxItems = 6
-): string | null {
-  const wsScope = `ws:${slug}`;
-  const matched = lessons
-    .filter((l) => !l.supersededBy && (l.scope === wsScope || l.scope === slug || l.scope.startsWith(`${wsScope}:`)))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, maxItems);
-  if (matched.length === 0) return null;
-  const lines = matched.map((l) => `- [${l.scope}] ${l.summary}: ${l.detail.replace(/\s+/g, ' ').trim().slice(0, 220)}`);
-  return `## Accumulated Workstream Lessons (Apply & Evolve)\n${lines.join('\n')}`;
-}
-
 export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string, unknown>): string {
   const autonomy = payload.autonomy;
   const sandboxDir = typeof payload.sandboxDir === 'string' && payload.sandboxDir.trim() ? payload.sandboxDir.trim() : `sandbox/workstreams/${slug}`;
@@ -97,7 +82,7 @@ export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string
     `This run advances long-term workstream "${slug}".`,
     authRule,
     `Method Selection (Efficiency First): Do NOT write custom monitor/polling scripts under \`workspace/tools/\` by default. Always evaluate the best path before acting: (1) Native capabilities, official APIs, or mature CLIs inside your isolated sandbox \`${sandboxDir}\` (\`rclone\`/\`gh\`/\`gws\`, monitor: "builtin:email" for bound 163/QQ/IMAP emails, \`kith_email_*\`, \`kith_schedule_wakeup\`, \`kith_memory_*\`, \`kith_sandbox_exec\` with workDir="${sandboxDir}"); (2) Dedicated external MCPs; (3) Browser automation (\`browser-use\`/\`playwright\` + \`kith_request_login\`) ONLY for web-only/social/interactive flows.`,
-    `Outcome & Learning Loop: Completing an action (e.g. publishing) is NOT success by itself—track real results (views, likes, replies, conversions, errors). Before repeating a pattern, review prior outcomes and apply any accumulated lessons below. When results underperform, diagnose why, benchmark 2-5 high-performing peers/references for hook, visuals, format, and timing, test one concrete A/B change, and record verified takeaways via kith_memory_save(target: "lesson", scope: "ws:${slug}", summary: "...", content: "...").`,
+    `Outcome & Learning Loop: Completing an action (e.g. publishing) is NOT success by itself—track real results (views, likes, replies, conversions, errors). Before repeating a pattern, review prior outcomes and apply any accumulated lessons below. Keep \`core.md\` strictly for explicit user preferences/boundaries (do NOT auto-edit it from metrics). When results underperform or a new tactic is warranted, benchmark 2-5 external high-performing peers, save ONE hypothesis via \`kith_memory_save(target: "lesson", scope: "ws:${slug}", kind: "playbook"|"invariant"|"antipattern", niche: "...", avoidWhen: "...", replaceLessonId: "optional obsolete id", summary: "...", content: "...")\`, and settle prior \`trial\` lessons with objective external outcomes via \`kith_lesson_feedback(lessonId, outcome: "win"|"fail"|"neutral", note)\`.`,
     `Always call kith_memory_save(target: "project", projectName: "${slug}") with Markdown body only (controls managed by Kith) to record verified progress, artifact paths, and next steps.`,
     'End your reply with one fenced `kith-next` JSON block choosing the next state: `{"action":"continue","nextGoal":"..."}` | `{"action":"wait","waitFor":"monitor|time|login:<site>|capability","reason":"...","wakeAtIso":"optional UTC ISO"}` | `{"action":"ask_user","reason":"..."}` | `{"action":"done","summary":"..."}`. Ongoing operations should return `wait` (or `continue` for next milestone), NOT `done`.',
   ].join('\n');

@@ -1,6 +1,8 @@
 import { workstreamScopeId } from '../../contracts/context-types.js';
 import type {
+  LessonKind,
   LessonRecord,
+  LessonStatus,
   TaskQueueProfile,
   TaskReceipt,
   TaskRecord,
@@ -50,13 +52,24 @@ export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
 }
 
 export function mapLessonRow(row: Record<string, unknown>): LessonRecord {
+  const kind: LessonKind = row.kind === 'invariant' || row.kind === 'antipattern' ? row.kind : 'playbook';
+  const status: LessonStatus = row.status === 'trial' || row.status === 'retired' ? row.status : 'verified';
   return {
     id: String(row.id),
     scope: String(row.scope),
+    kind,
+    status,
+    niche: typeof row.niche === 'string' && row.niche.trim() ? row.niche.trim() : 'default',
+    avoidWhen: typeof row.avoid_when === 'string' && row.avoid_when ? row.avoid_when : undefined,
     summary: String(row.summary),
     detail: String(row.detail),
     sourceTaskId: typeof row.source_task_id === 'string' ? row.source_task_id : undefined,
     hitCount: Number(row.hit_count),
+    trials: Number(row.trials ?? 0),
+    wins: Number(row.wins ?? 0),
+    fails: Number(row.fails ?? 0),
+    pinned: Number(row.pinned ?? 0) === 1,
+    lastOutcomeAt: typeof row.last_outcome_at === 'string' && row.last_outcome_at ? row.last_outcome_at : undefined,
     supersededBy: typeof row.superseded_by === 'string' ? row.superseded_by : undefined,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),

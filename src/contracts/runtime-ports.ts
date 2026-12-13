@@ -19,6 +19,7 @@ import type {
   BillingMode,
   DispatchTaskInput,
   DispatchTaskResult,
+  LessonFeedbackInput,
   LessonRecord,
   LessonUpsertInput,
   MemorySearchHit,
@@ -68,7 +69,9 @@ export interface ProjectMemoryEntry {
 export interface ProjectMemoryPort {
   readCore(): string;
   listLessons(scope?: string): LessonRecord[];
+  getLessonById?(id: string): LessonRecord | null;
   upsertLesson(input: LessonUpsertInput): LessonRecord;
+  recordLessonFeedback?(input: LessonFeedbackInput): LessonRecord | null;
   listProjects(): string[];
   projectExists(name: string): boolean;
   readProject(name: string): string;

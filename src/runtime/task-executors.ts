@@ -18,7 +18,8 @@ import { needsShellRecovery, unresolvedRefusal, TASK_TOOL_GUIDANCE } from './tas
 import { combineTurns, isNormalStop, recoverEmptyWorkerReply, workerFailure } from './model-turn.js';
 import { emitTaskTrace } from './task-trace.js';
 import { workerInstructions, type StepContextDeps } from './workstream-context.js';
-import { formatScopedLessonsSection, parseWorkstreamNextAction, stripWorkstreamNextBlock } from './workstream-protocol.js';
+import { formatLessonSelection, selectScopedLessons } from './lesson-selector.js';
+import { parseWorkstreamNextAction, stripWorkstreamNextBlock } from './workstream-protocol.js';
 
 export interface ExecutionServices {
   workspaceDir: string;
@@ -52,6 +53,7 @@ export interface TaskOutcome {
   artifactPath?: string;
   rawOutput?: string;
   sandboxResult?: SandboxExecResult;
+  appliedLessonIds?: string[];
 }
 
 export type TaskAttempt = ActiveTaskContext & Mounts & { controller: AbortController };
@@ -124,7 +126,13 @@ export async function executeWorkerTask(
 
     const localTools = deps.getLocalToolsSummary?.().trim();
     const slug = typeof payload.project === 'string' ? payload.project.trim() : '';
-    const lessons = slug ? formatScopedLessonsSection(slug, deps.memory.listLessons()) : null;
+    const runIndex = slug ? (deps.workstreams?.getWorkContext(slug)?.recentRuns.length ?? 0) : 0;
+    const selection = slug ? selectScopedLessons(slug, deps.memory.listLessons(), { maxItems: 6, runIndex }) : null;
+    const lessons = selection ? formatLessonSelection(selection) : null;
+    const appliedLessonIds = selection?.selected.map((l) => l.id) ?? [];
+    if (selection && (appliedLessonIds.length > 0 || selection.cleanBaseline)) {
+      traceEvents.push({ step: 'lessons', cleanBaseline: selection.cleanBaseline, lessonIds: appliedLessonIds });
+    }
     const promptText = [
       `Execute Task [${task.id}] (${task.kind}): ${task.title}`,
       `Payload: ${JSON.stringify(payload)}`,
@@ -235,7 +243,8 @@ export async function executeWorkerTask(
     traceEvents.push({ step: failure ? 'worker_failed' : 'worker_done', stopReason: result.stopReason, toolCalls: result.toolCalls, artifactPath });
     const context = failure || issues.length ? platforms.summary() : '';
     return { ok: !failure && !budget.declined, cancelled: budget.declined, platformIssues: issues.length ? issues : undefined,
-      execution: pin && { ...pin, model: result.model ?? pin.model }, summary: context + (failure ?? summary), artifactPath, rawOutput };
+      execution: pin && { ...pin, model: result.model ?? pin.model }, summary: context + (failure ?? summary), artifactPath, rawOutput,
+      ...(appliedLessonIds.length ? { appliedLessonIds } : {}) };
   } finally {
     signal.removeEventListener('abort', onAbort);
     await closeSession();

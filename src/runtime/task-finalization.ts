@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { TaskRepo, NotifierPort, ProjectMemoryPort } from '../contracts/ports.js';
+import type { TaskRepo, NotifierPort } from '../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import type { TaskOutcome } from './task-executors.js';
@@ -39,13 +39,4 @@ export async function persistOutcome(
     }
   }
   return null;
-}
-
-export function recordFailure(memory: Pick<ProjectMemoryPort, 'upsertLesson'>, task: TaskRecord, receipt: TaskReceipt) {
-  try {
-    memory.upsertLesson({
-      scope: 'task:' + task.kind, summary: 'Failure in ' + task.kind + ': ' + task.title.slice(0, 60),
-      detail: receipt.summary, sourceTaskId: task.id,
-    });
-  } catch { console.warn('[kith] Failed to store task lesson:', task.id); }
 }

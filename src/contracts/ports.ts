@@ -5,7 +5,9 @@ import type {
   DispatchTaskInput,
   DispatchTaskResult,
   EffortTier,
+  LessonFeedbackInput,
   LessonRecord,
+  MemorySaveToolInput,
   MemorySearchHit,
   PermissionDecision,
   PermissionRequest,
@@ -182,14 +184,11 @@ export interface SandboxPort {
 export interface InternalToolHandlers {
   platformStep?: (input: PlatformStep, context?: ToolExecutionContext) => Promise<{ ok: boolean }>;
   memorySearch(query: string, limit?: number): Promise<{ memories: MemorySearchHit[]; lessons: LessonRecord[] }>;
-  memorySave(input: {
-    target: 'core' | 'inbox' | 'lesson' | 'project';
-    content: string;
-    scope?: string;
-    summary?: string;
-    reason?: string;
-    projectName?: string;
-  }, context?: ToolExecutionContext): Promise<{ ok: boolean; detail: string }>;
+  memorySave(input: MemorySaveToolInput, context?: ToolExecutionContext): Promise<{ ok: boolean; detail: string }>;
+  lessonFeedback?: (
+    input: LessonFeedbackInput,
+    context?: ToolExecutionContext
+  ) => Promise<{ ok: boolean; lesson?: LessonRecord; detail: string }>;
   dispatchTask(input: DispatchTaskInput, context?: ToolExecutionContext): Promise<DispatchTaskResult>;
   inspectTask(taskId: string): Promise<TaskRecord | null>;
   cancelTask(taskId: string, context?: ToolExecutionContext): Promise<TaskCancellation>;

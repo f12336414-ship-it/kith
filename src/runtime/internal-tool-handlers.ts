@@ -93,12 +93,46 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       }
       const lessonScope = input.scope ?? (origin === 'main' ? 'general' : origin);
       if (lessonScope.startsWith('ws:') && lessonScope !== origin) throw new Error('不能修改其他工位的经验');
+      if (input.replaceLessonId) {
+        const prev = deps.memory.getLessonById?.(input.replaceLessonId);
+        if (prev && prev.scope !== lessonScope) throw new Error('只能替换当前作用域的经验');
+      }
+      const kind = input.kind ?? 'playbook';
+      const status = kind === 'antipattern'
+        ? 'verified'
+        : kind === 'invariant' && origin === 'main'
+          ? 'verified'
+          : 'trial';
       const lesson = deps.memory.upsertLesson({
         scope: lessonScope,
         summary: input.summary ?? input.content.slice(0, 80),
         detail: input.content,
+        sourceTaskId: ctx.taskId,
+        kind,
+        status,
+        niche: input.niche,
+        avoidWhen: input.avoidWhen,
+        replaceLessonId: input.replaceLessonId,
       });
-      return { ok: true, detail: `Saved lesson ${lesson.id} (hits=${lesson.hitCount})` };
+      return { ok: true, detail: `Saved lesson ${lesson.id} (${lesson.kind}/${lesson.status}, niche=${lesson.niche}, hits=${lesson.hitCount})` };
+    },
+    lessonFeedback: async (input, ctx) => {
+      if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
+      const origin = scope(ctx);
+      const existing = deps.memory.getLessonById?.(input.lessonId);
+      if (!existing || existing.supersededBy) return { ok: false, detail: `Lesson not found: ${input.lessonId}` };
+      if (origin.startsWith('ws:') && existing.scope !== origin && !existing.scope.startsWith(`${origin}:`)) {
+        throw new Error('不能评价其他工位的经验');
+      }
+      if (origin.startsWith('ws:')) {
+        if (input.pinned === true || input.status === 'verified') {
+          throw new Error('工位任务不可自封 verified/pinned，请用 outcome 客观结算');
+        }
+      }
+      const byHuman = origin === 'main' && (input.status !== undefined || input.pinned !== undefined);
+      const updated = deps.memory.recordLessonFeedback?.({ ...input, sourceTaskId: ctx.taskId, byHuman });
+      if (!updated) return { ok: false, detail: 'Lesson feedback unavailable' };
+      return { ok: true, lesson: updated, detail: `Lesson ${updated.id}: ${updated.status} (${updated.wins}/${updated.trials} wins)` };
     },
     dispatchTask: async (input, ctx) => {
       if (input.kind.trim() === 'workstream-step' || input.payload?.autonomy != null) throw new Error('Reserved for workstream scheduler');

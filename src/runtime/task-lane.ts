@@ -7,7 +7,8 @@ import { ResourceLockManager } from './resource-lock.js';
 import { TaskApprovalGate, type ActiveTaskContext } from './task-approval-gate.js';
 import { executeSandboxTask } from './sandbox-executor.js';
 import { executeWorkerTask, type WorkerServices, type TaskOutcome } from './task-executors.js';
-import { persistOutcome, recordFailure } from './task-finalization.js';
+import { isTransientFailureSummary } from './lesson-selector.js';
+import { persistOutcome } from './task-finalization.js';
 import { taskResources } from './task-resources.js';
 import { prepareTask } from './workstream-context.js';
 
@@ -17,7 +18,7 @@ interface TaskLaneDeps extends WorkerServices {
   approvalRepo: ApprovalRepo;
   locks: ResourceLockManager;
   sandbox: SandboxPort;
-  memory: Pick<ProjectMemoryPort, 'listLessons' | 'upsertLesson' | 'readCore'>;
+  memory: Pick<ProjectMemoryPort, 'listLessons' | 'upsertLesson' | 'readCore' | 'recordLessonFeedback' | 'getLessonById'>;
   notifier: NotifierPort;
   approvalGate?: TaskApprovalGate;
 }
@@ -270,6 +271,23 @@ export class TaskLaneManager {
     }
     if (task.kind === 'system-sandbox') return;
     this.deps.eventBus.emit('task.completed', { receipt, rawOutput: outcome.rawOutput });
-    if (!outcome.ok) recordFailure(this.deps.memory, task, receipt);
+    if (!outcome.ok && !outcome.cancelled && outcome.appliedLessonIds?.length &&
+      !isTransientFailureSummary(receipt.summary) && this.deps.memory.recordLessonFeedback) {
+      for (const lessonId of outcome.appliedLessonIds) {
+        try {
+          const existing = this.deps.memory.getLessonById?.(lessonId);
+          if (existing?.status === 'trial') {
+            this.deps.memory.recordLessonFeedback({
+              lessonId,
+              outcome: 'fail',
+              sourceTaskId: task.id,
+              note: `guardrail/execution failed during trial: ${receipt.summary.slice(0, 120)}`,
+            });
+          }
+        } catch (err) {
+          console.warn('[kith] Failed to settle trial lesson:', lessonId, errorMessage(err));
+        }
+      }
+    }
   }
 }

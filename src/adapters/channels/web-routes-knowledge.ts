@@ -1,7 +1,7 @@
 import type { ArtifactStorePort, SkillLoaderPort } from '../../contracts/ports.js';
 import type { CreateWorkstreamInput, UpdateWorkstreamInput, WorkstreamAutonomy, WorkstreamDetailRecord, WorkstreamRecord } from '../../contracts/workstream-types.js';
 import type { MemoryHistoryEntry } from '../../contracts/settings-types.js';
-import type { LessonRecord, MemorySearchHit, TaskRecord } from '../../contracts/types.js';
+import type { LessonFeedbackInput, LessonRecord, LessonStatus, MemorySearchHit, TaskRecord } from '../../contracts/types.js';
 import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface MemoryRouteService {
@@ -11,6 +11,7 @@ export interface MemoryRouteService {
   listProjects(): string[];
   search(query: string, limit?: number): { memories: MemorySearchHit[]; lessons: LessonRecord[] } | Promise<{ memories: MemorySearchHit[]; lessons: LessonRecord[] }>;
   listLessons(scope?: string): LessonRecord[];
+  recordLessonFeedback?(input: LessonFeedbackInput): LessonRecord | null;
   deleteLesson(id: string): boolean;
   forget(topic: string): { removedCount: number } | Promise<{ removedCount: number }>;
   listHistory(limit?: number): MemoryHistoryEntry[];
@@ -73,6 +74,24 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
       }
       if (method === 'GET' && p === '/api/memory/projects') {
         sendJson(200, { projects: deps.memory.listProjects() });
+        return true;
+      }
+      if (method === 'PATCH' && /^\/api\/lessons\/[^/]+$/.test(p)) {
+        if (!deps.memory.recordLessonFeedback) {
+          sendJson(501, { error: 'Lesson feedback unavailable' });
+          return true;
+        }
+        const body = await readJson();
+        const outcome = body.outcome === 'win' || body.outcome === 'fail' || body.outcome === 'neutral' ? body.outcome : undefined;
+        const status = body.status === 'trial' || body.status === 'verified' || body.status === 'retired'
+          ? (body.status as LessonStatus) : undefined;
+        const pinned = typeof body.pinned === 'boolean' ? body.pinned : undefined;
+        const note = typeof body.note === 'string' ? body.note.slice(0, 240) : undefined;
+        const lesson = deps.memory.recordLessonFeedback({
+          lessonId: decodePathParam(p.split('/')[3]), outcome, status, pinned, note, byHuman: true,
+        });
+        if (lesson) sendJson(200, { lesson });
+        else sendJson(404, { error: 'Lesson not found' });
         return true;
       }
       if (method === 'DELETE' && /^\/api\/lessons\/[^/]+$/.test(p)) {

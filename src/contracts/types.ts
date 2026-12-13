@@ -90,13 +90,26 @@ export interface MemorySearchHit {
   rank: number;
 }
 
+export type LessonKind = 'invariant' | 'playbook' | 'antipattern';
+
+export type LessonStatus = 'trial' | 'verified' | 'retired';
+
 export interface LessonRecord {
   id: string;
   scope: string;
+  kind: LessonKind;
+  status: LessonStatus;
+  niche: string;
+  avoidWhen?: string;
   summary: string;
   detail: string;
   sourceTaskId?: string;
   hitCount: number;
+  trials: number;
+  wins: number;
+  fails: number;
+  pinned: boolean;
+  lastOutcomeAt?: string;
   supersededBy?: string;
   createdAt: string;
   updatedAt: string;
@@ -107,6 +120,35 @@ export interface LessonUpsertInput {
   summary: string;
   detail: string;
   sourceTaskId?: string;
+  kind?: LessonKind;
+  status?: LessonStatus;
+  niche?: string;
+  avoidWhen?: string;
+  pinned?: boolean;
+  replaceLessonId?: string;
+}
+
+export interface LessonFeedbackInput {
+  lessonId: string;
+  outcome?: 'win' | 'fail' | 'neutral';
+  status?: LessonStatus;
+  pinned?: boolean;
+  note?: string;
+  sourceTaskId?: string;
+  byHuman?: boolean;
+}
+
+export interface MemorySaveToolInput {
+  target: 'core' | 'inbox' | 'lesson' | 'project';
+  content: string;
+  scope?: string;
+  summary?: string;
+  reason?: string;
+  projectName?: string;
+  kind?: LessonKind;
+  niche?: string;
+  avoidWhen?: string;
+  replaceLessonId?: string;
 }
 
 export type BillingMode = 'api_token' | 'acp_subscription';

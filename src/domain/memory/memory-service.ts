@@ -3,9 +3,17 @@ import path from 'node:path';
 import type { EventBusPort } from '../../contracts/events.js';
 import type { MemoryIndexRepo, ProjectMemoryEntry, ProjectMemoryPort } from '../../contracts/ports.js';
 import type { MemoryHistoryEntry } from '../../contracts/settings-types.js';
-import type { LessonRecord, LessonUpsertInput, MemorySearchHit } from '../../contracts/types.js';
+import type { LessonFeedbackInput, LessonRecord, LessonUpsertInput, MemorySearchHit } from '../../contracts/types.js';
 import { projectSlug, storageName } from '../../kernel/project-slug.js';
 import { redactSecrets } from '../../kernel/dlp.js';
+import {
+  applyLessonFeedback,
+  formatScopeLessonsMarkdown,
+  normalizeNiche,
+  parseScopeLessonsMarkdown,
+  pickLessonToAutoRetire,
+  type ParsedScopeLesson,
+} from './lesson-governance.js';
 import { MemoryGit, atomicWriteFile } from './memory-git.js';
 
 const DEFAULT_CORE_MD = `# Kith Core Consensus\n\n## Current Focus\n- Establish Kith Phase 1 minimal controllable partner.\n\n## Preferences & Principles\n- Independent judgment over sycophancy.\n- Transparent, editable local memory.\n`;
@@ -123,17 +131,57 @@ export class MemoryService implements ProjectMemoryPort {
   }
 
   upsertLesson(input: LessonUpsertInput): LessonRecord {
+    const scope = redactSecrets(input.scope.trim().replace(/\s+/g, ' ')) || 'general';
     const cleanInput: LessonUpsertInput = {
-      scope: redactSecrets(input.scope.trim().replace(/\s+/g, ' ')) || 'general',
+      scope,
       summary: redactSecrets(input.summary).trim().replace(/\s+/g, ' '),
       detail: redactSecrets(input.detail).trim(),
       sourceTaskId: input.sourceTaskId,
+      kind: input.kind,
+      status: input.status,
+      niche: input.niche !== undefined ? normalizeNiche(input.niche) : undefined,
+      avoidWhen: input.avoidWhen ? redactSecrets(input.avoidWhen).trim().slice(0, 200) : undefined,
+      pinned: input.pinned,
     };
+    if (input.replaceLessonId) {
+      const old = this.indexRepo.getLessonById(input.replaceLessonId);
+      if (old && !old.supersededBy && old.scope === scope && old.status !== 'retired') {
+        this.indexRepo.updateLessonGovernance(old.id, {
+          status: 'retired', trials: old.trials, wins: old.wins, fails: old.fails,
+          pinned: false, lastOutcomeAt: old.lastOutcomeAt,
+        });
+      }
+    }
     const record = this.indexRepo.upsertLesson(cleanInput);
+    if (record.scope.startsWith('ws:')) {
+      for (const victim of pickLessonToAutoRetire(this.indexRepo.listLessons(record.scope), record.id)) {
+        this.indexRepo.updateLessonGovernance(victim.id, {
+          status: 'retired', trials: victim.trials, wins: victim.wins, fails: victim.fails,
+          pinned: false, lastOutcomeAt: victim.lastOutcomeAt,
+        });
+      }
+    }
     this.syncScopeLessonsMarkdown(record.scope);
     this.git.commit(`lesson(${record.scope}): ${record.summary.slice(0, 60)}`);
     this.eventBus.emit('memory.updated', { target: 'lesson', scope: record.scope, detail: record.summary });
     return record;
+  }
+
+  getLessonById(id: string): LessonRecord | null {
+    return this.indexRepo.getLessonById(id);
+  }
+
+  recordLessonFeedback(input: LessonFeedbackInput): LessonRecord | null {
+    const existing = this.indexRepo.getLessonById(input.lessonId);
+    if (!existing || existing.supersededBy) return null;
+    const patch = applyLessonFeedback(existing, input, new Date().toISOString());
+    const updated = this.indexRepo.updateLessonGovernance(existing.id, patch);
+    if (!updated) return null;
+    this.syncScopeLessonsMarkdown(updated.scope);
+    const note = input.note ? ` (${redactSecrets(input.note).replace(/\s+/g, ' ').slice(0, 40)})` : '';
+    this.git.commit(`lesson(feedback:${updated.scope}): ${updated.summary.slice(0, 40)} -> ${updated.status}${note}`);
+    this.eventBus.emit('memory.updated', { target: 'lesson', scope: updated.scope, detail: `${updated.summary} -> ${updated.status}` });
+    return updated;
   }
 
   listLessons(scope?: string): LessonRecord[] {
@@ -153,12 +201,13 @@ export class MemoryService implements ProjectMemoryPort {
 
   search(query: string, limit = 8): { memories: MemorySearchHit[]; lessons: LessonRecord[] } {
     const q = query.trim();
-    if (!q) return { memories: [], lessons: this.indexRepo.listLessons().filter((l) => !l.supersededBy).slice(0, limit) };
+    const active = (l: LessonRecord) => !l.supersededBy && l.status !== 'retired';
+    if (!q) return { memories: [], lessons: this.indexRepo.listLessons().filter(active).slice(0, limit) };
     const memories = this.indexRepo.searchDocuments(q, limit);
     const lower = q.toLowerCase();
     const lessons = this.indexRepo
       .listLessons()
-      .filter((l) => !l.supersededBy && (l.scope.toLowerCase().includes(lower) || l.summary.toLowerCase().includes(lower) || l.detail.toLowerCase().includes(lower)))
+      .filter((l) => active(l) && (l.scope.toLowerCase().includes(lower) || l.summary.toLowerCase().includes(lower) || l.detail.toLowerCase().includes(lower)))
       .slice(0, limit);
     return { memories, lessons };
   }
@@ -212,10 +261,7 @@ export class MemoryService implements ProjectMemoryPort {
     const items = this.indexRepo.listLessons(scope).filter((l) => !l.supersededBy);
     const filename = `${storageName(scope)}.md`;
     const filePath = path.join(this.lessonsDir, filename);
-    const body = items.length
-      ? items.map((l) => `- **${l.summary}** (hits=${l.hitCount}, src=${l.sourceTaskId ?? 'manual'})\n  ${l.detail.replace(/\r?\n/g, '\n  ')}`).join('\n')
-      : '_No active lessons._';
-    const content = `# Lessons: ${scope}\n\n${body}\n`;
+    const content = formatScopeLessonsMarkdown(scope, items);
     atomicWriteFile(filePath, content);
     this.indexRepo.upsertDocument(`lessons/${filename}`, `Lessons: ${scope}`, content);
   }
@@ -228,20 +274,15 @@ export class MemoryService implements ProjectMemoryPort {
       ...fs.readdirSync(this.lessonsDir).filter((name) => name.endsWith('.md')).map((name) => `lessons/${name}`),
     ];
     const documents = [];
-    const lessons: Array<LessonUpsertInput & { hitCount: number }> = [];
+    const lessons: ParsedScopeLesson[] = [];
     for (const rel of paths) {
       const file = path.join(this.workspaceDir, rel);
       if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) continue;
       const content = redactSecrets(fs.readFileSync(file, 'utf8'));
       documents.push({ path: rel, title: path.basename(file), content });
       if (!rel.startsWith('lessons/')) continue;
-      const scope = /^# Lessons: (.+)$/m.exec(content)?.[1]?.trim();
-      if (!scope) continue;
-      const pattern = /^- \*\*(.+)\*\* \(hits=(\d+), src=(.*)\)\r?\n  ([\s\S]*?)(?=\r?\n- \*\*|(?![\s\S]))/gm;
-      for (const [, summary, hits, source, detail] of content.matchAll(pattern)) {
-        lessons.push({ scope, summary, detail: detail.trimEnd().replace(/\r?\n  /g, '\n'), hitCount: Number(hits),
-          sourceTaskId: source === 'manual' ? undefined : source });
-      }
+      const parsed = parseScopeLessonsMarkdown(content);
+      if (parsed) lessons.push(...parsed.lessons);
     }
     this.indexRepo.rebuild(documents, lessons);
   }

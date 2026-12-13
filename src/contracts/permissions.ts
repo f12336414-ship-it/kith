@@ -8,6 +8,7 @@ const taskAction = { lane: 'task', access: 'action' } as const;
 export const INTERNAL_TOOLS = {
   kith_memory_search: sharedRead,
   kith_memory_save: taskWrite,
+  kith_lesson_feedback: taskWrite,
   kith_dispatch_task: sharedAction,
   kith_inspect_task: sharedRead,
   kith_cancel_task: sharedAction,

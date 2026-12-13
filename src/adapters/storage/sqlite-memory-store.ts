@@ -1,27 +1,62 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { MemoryIndexRepo } from '../../contracts/ports.js';
-import type { LessonRecord, LessonUpsertInput, MemorySearchHit } from '../../contracts/types.js';
+import type { LessonKind, LessonRecord, LessonStatus, LessonUpsertInput, MemorySearchHit } from '../../contracts/types.js';
 import { mapLessonRow, toFtsQuery } from './sqlite-schema.js';
+
+function normalizeKind(raw: unknown): LessonKind {
+  return raw === 'invariant' || raw === 'antipattern' ? raw : 'playbook';
+}
+
+function normalizeStatus(raw: unknown): LessonStatus {
+  return raw === 'trial' || raw === 'retired' ? raw : 'verified';
+}
+
+function normalizeNiche(raw?: string): string {
+  const clean = (raw ?? '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  return clean ? clean.slice(0, 40) : 'default';
+}
 
 export class SqliteMemoryStore implements MemoryIndexRepo {
   constructor(private readonly db: DatabaseSync) {}
 
-  rebuild(documents: Array<{ path: string; title: string; content: string }>, lessons: Array<LessonUpsertInput & { hitCount: number }>): void {
+  rebuild(
+    documents: Array<{ path: string; title: string; content: string }>,
+    lessons: Array<LessonUpsertInput & { hitCount: number; trials?: number; wins?: number; fails?: number; lastOutcomeAt?: string }>
+  ): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.exec('DELETE FROM memory_docs; DELETE FROM memory_fts;');
       for (const doc of documents) this.upsertDocument(doc.path, doc.title, doc.content);
       const key = (l: LessonUpsertInput) => JSON.stringify([l.scope, l.summary]);
       const existing = new Map(this.listLessons().map((item) => [key(item), item]));
-      const setHits = this.db.prepare('UPDATE lessons SET hit_count = ?, source_task_id = ? WHERE id = ?');
+      const syncStats = this.db.prepare(
+        `UPDATE lessons SET hit_count = ?, source_task_id = ?, kind = ?, status = ?, niche = ?, avoid_when = ?,
+         trials = ?, wins = ?, fails = ?, pinned = ?, last_outcome_at = ? WHERE id = ?`
+      );
       for (const lesson of lessons) {
         const prev = existing.get(key(lesson));
         existing.delete(key(lesson));
+        const kind = normalizeKind(lesson.kind);
+        const status = normalizeStatus(lesson.status ?? 'verified');
+        const niche = normalizeNiche(lesson.niche);
+        const avoidWhen = lesson.avoidWhen?.trim() || undefined;
+        const trials = lesson.trials ?? 0;
+        const wins = lesson.wins ?? 0;
+        const fails = lesson.fails ?? 0;
+        const pinned = Boolean(lesson.pinned);
+        const lastOutcomeAt = lesson.lastOutcomeAt;
         if (prev && !prev.supersededBy && prev.hitCount === lesson.hitCount && prev.detail === lesson.detail &&
-          prev.sourceTaskId === lesson.sourceTaskId) continue;
+          prev.sourceTaskId === lesson.sourceTaskId && prev.kind === kind && prev.status === status &&
+          prev.niche === niche && prev.avoidWhen === avoidWhen && prev.trials === trials &&
+          prev.wins === wins && prev.fails === fails && prev.pinned === pinned && prev.lastOutcomeAt === lastOutcomeAt) {
+          continue;
+        }
         const row = this.upsertLesson(lesson);
-        setHits.run(lesson.hitCount, lesson.sourceTaskId ?? null, row.id);
+        syncStats.run(
+          lesson.hitCount, lesson.sourceTaskId ?? null, kind, status, niche, avoidWhen ?? null,
+          trials, wins, fails, pinned ? 1 : 0, lastOutcomeAt ?? null, row.id
+        );
       }
       for (const old of existing.values()) {
         if (!old.supersededBy) this.markLessonSuperseded(old.id, 'removed-from-memory');
@@ -70,23 +105,64 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
 
   upsertLesson(input: LessonUpsertInput): LessonRecord {
     const now = new Date().toISOString();
-    const id = `lesson_${randomUUID().slice(0, 8)}`;
+    const existing = this.db
+      .prepare('SELECT * FROM lessons WHERE scope = ? AND summary = ?')
+      .get(input.scope, input.summary) as Record<string, unknown> | undefined;
+    if (!existing) {
+      const id = `lesson_${randomUUID().slice(0, 8)}`;
+      const kind = normalizeKind(input.kind);
+      const niche = normalizeNiche(input.niche);
+      const avoidWhen = input.avoidWhen?.trim() || null;
+      const pinned = input.pinned ? 1 : 0;
+      const status = input.status ? normalizeStatus(input.status) : (pinned ? 'verified' : 'trial');
+      this.db
+        .prepare(
+          `INSERT INTO lessons (id, scope, kind, status, niche, avoid_when, summary, detail, source_task_id,
+             hit_count, trials, wins, fails, pinned, last_outcome_at, superseded_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, ?, NULL, NULL, ?, ?)`
+        )
+        .run(id, input.scope, kind, status, niche, avoidWhen, input.summary, input.detail,
+          input.sourceTaskId ?? null, pinned, now, now);
+      return this.getLessonById(id)!;
+    }
+    const id = String(existing.id);
+    const kind = input.kind ? normalizeKind(input.kind) : normalizeKind(existing.kind);
+    const niche = input.niche !== undefined ? normalizeNiche(input.niche) : normalizeNiche(String(existing.niche ?? ''));
+    const avoidWhen = input.avoidWhen !== undefined
+      ? (input.avoidWhen.trim() || null)
+      : (typeof existing.avoid_when === 'string' && existing.avoid_when ? existing.avoid_when : null);
+    const pinned = input.pinned !== undefined ? (input.pinned ? 1 : 0) : Number(existing.pinned ?? 0);
+    const existingStatus = normalizeStatus(existing.status);
+    const status = input.status
+      ? normalizeStatus(input.status)
+      : (existing.superseded_by || existingStatus === 'retired' ? 'trial' : existingStatus);
     this.db
       .prepare(
-        `INSERT INTO lessons (id, scope, summary, detail, source_task_id, hit_count, superseded_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)
-         ON CONFLICT(scope, summary) DO UPDATE SET
-           detail = excluded.detail,
-           source_task_id = COALESCE(excluded.source_task_id, lessons.source_task_id),
-           hit_count = lessons.hit_count + 1,
-           superseded_by = NULL,
-           updated_at = excluded.updated_at`
+        `UPDATE lessons SET kind = ?, status = ?, niche = ?, avoid_when = ?, detail = ?,
+           source_task_id = COALESCE(?, source_task_id), hit_count = hit_count + 1, pinned = ?,
+           superseded_by = NULL, updated_at = ? WHERE id = ?`
       )
-      .run(id, input.scope, input.summary, input.detail, input.sourceTaskId ?? null, now, now);
-    const row = this.db
-      .prepare('SELECT * FROM lessons WHERE scope = ? AND summary = ?')
-      .get(input.scope, input.summary) as Record<string, unknown>;
-    return mapLessonRow(row);
+      .run(kind, status, niche, avoidWhen, input.detail, input.sourceTaskId ?? null, pinned, now, id);
+    return this.getLessonById(id)!;
+  }
+
+  getLessonById(id: string): LessonRecord | null {
+    const row = this.db.prepare('SELECT * FROM lessons WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? mapLessonRow(row) : null;
+  }
+
+  updateLessonGovernance(
+    id: string,
+    patch: { status: LessonStatus; trials: number; wins: number; fails: number; pinned: boolean; lastOutcomeAt?: string }
+  ): LessonRecord | null {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE lessons SET status = ?, trials = ?, wins = ?, fails = ?, pinned = ?,
+           last_outcome_at = COALESCE(?, last_outcome_at), updated_at = ? WHERE id = ?`
+      )
+      .run(patch.status, patch.trials, patch.wins, patch.fails, patch.pinned ? 1 : 0, patch.lastOutcomeAt ?? null, now, id);
+    return Number(res.changes) > 0 ? this.getLessonById(id) : null;
   }
 
   listLessons(scope?: string): LessonRecord[] {

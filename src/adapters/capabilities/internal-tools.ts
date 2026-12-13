@@ -3,7 +3,7 @@ import { createTaskUtilitySpecs, type TaskUtilities } from './task-utilities.js'
 import { readPublicBlog } from './public-blog.js';
 import { z } from 'zod';
 import type { DefineToolFn, InternalToolHandlers, InternalToolSpec, ToolParamField } from '../../contracts/ports.js';
-import type { CapabilityDescriptor } from '../../contracts/types.js';
+import type { CapabilityDescriptor, LessonFeedbackInput, MemorySaveToolInput } from '../../contracts/types.js';
 import { createActionToolSpecs } from './action-tools.js';
 import { createContextToolSpecs } from './context-tools.js';
 import { createEmailToolSpecs } from './email-tools.js';
@@ -110,12 +110,30 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
       {
         target: { type: 'enum', values: ['core', 'inbox', 'lesson', 'project'], description: 'Destination memory layer' },
         content: { type: 'string', min: 1, description: 'Content or lesson detail to persist' },
-        scope: { type: 'string', optional: true, description: 'Scope tag when target is lesson (e.g. repo:kith, tool:playwright)' },
+        scope: { type: 'string', optional: true, description: 'Scope tag when target is lesson (e.g. repo:kith, ws:social-ops)' },
         summary: { type: 'string', optional: true, description: 'Short summary key when target is lesson' },
         reason: { type: 'string', optional: true, description: 'Why this memory update was made' },
         projectName: { type: 'string', min: 1, optional: true, description: 'Project slug when target is project' },
+        kind: { type: 'enum', values: ['invariant', 'playbook', 'antipattern'], optional: true, description: 'Lesson category' },
+        niche: { type: 'string', max: 40, optional: true, description: 'Behavior/content niche tag (e.g. deep-dive, short-hook)' },
+        avoidWhen: { type: 'string', max: 200, optional: true, description: 'Explicit boundary when NOT to apply this lesson' },
+        replaceLessonId: { type: 'string', max: 40, optional: true, description: 'Obsolete lesson ID in same scope to retire' },
       },
-      (p, ctx) => handlers.memorySave(p as Parameters<InternalToolHandlers['memorySave']>[0], ctx)
+      (p, ctx) => handlers.memorySave(p as unknown as MemorySaveToolInput, ctx)
+    ),
+    defineTool(
+      'kith_lesson_feedback',
+      'Record objective outcome feedback (win/fail/neutral) for a lesson, or calibrate lesson status/pinning per explicit user instruction.',
+      {
+        lessonId: { type: 'string', min: 1, description: 'Lesson ID (e.g. lesson_abcd1234)' },
+        outcome: { type: 'enum', values: ['win', 'fail', 'neutral'], optional: true, description: 'Observed external outcome' },
+        status: { type: 'enum', values: ['trial', 'verified', 'retired'], optional: true, description: 'Target lifecycle status' },
+        pinned: { type: 'boolean', optional: true, description: 'Pin or unpin per explicit user preference' },
+        note: { type: 'string', max: 240, optional: true, description: 'Short objective evidence or reason' },
+      },
+      (p, ctx) => handlers.lessonFeedback
+        ? handlers.lessonFeedback(p as unknown as LessonFeedbackInput, ctx)
+        : Promise.resolve({ ok: false, detail: 'Lesson feedback unavailable' })
     ),
     defineTool(
       'kith_dispatch_task',
