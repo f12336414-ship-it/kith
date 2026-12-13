@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { PermissionRequest } from '../contracts/types.js';
-import { SENSITIVE_PATH_RE, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
+import { isNativeShell, SENSITIVE_PATH_RE, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
   'kith_memory_search', 'kith_memory_save', 'kith_dispatch_task', 'kith_inspect_task', 'kith_cancel_task',
   'kith_read_skill', 'kith_save_skill', 'kith_schedule_wakeup', 'kith_request_login',
@@ -8,7 +8,8 @@ export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
   'kith_action_list',
 ]);
 export const DEFAULT_TASK_AUTO_APPROVE_TOOLS: ReadonlySet<string> = new Set([
-  ...DEFAULT_CHAT_INTERNAL_TOOLS, 'kith_action_reserve', 'kith_action_finish', 'kith_platform_step', 'kith_read_public_page',
+  ...DEFAULT_CHAT_INTERNAL_TOOLS, 'kith_task_environment', 'kith_hf_files', 'kith_drive_connect',
+  'kith_action_reserve', 'kith_action_finish', 'kith_platform_step', 'kith_read_public_page',
 ]);
 const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
 const FORBIDDEN_WORKSPACE_ROOTS = new Set([
@@ -155,7 +156,7 @@ export function isL0ChatPermissionAllowed(
   allowedReadRoots?: readonly string[],
   workspaceDir?: string, canonicalizePath?: (target: string) => string
 ): boolean {
-  if (req.kind && MUTATING_KINDS.has(req.kind)) return false;
+  if (isNativeShell(req.toolName) || (req.kind && MUTATING_KINDS.has(req.kind))) return false;
   if (isExactInternalTool(req, allowedChatTools)) return true;
   if (isExactExternalMcpTool(req, allowedChatMcpServers)) return true;
   if (req.kind === 'read' || req.kind === 'search') {
@@ -233,7 +234,7 @@ export function getManagedTaskTool(toolName: string): string | undefined {
 }
 
 const READ_ONLY_INTERNAL_TOOLS = new Set([
-  'kith_memory_search', 'kith_context_search', 'kith_context_expand', 'kith_inspect_task',
+  'kith_task_environment', 'kith_hf_files', 'kith_memory_search', 'kith_context_search', 'kith_context_expand', 'kith_inspect_task',
   'kith_read_skill', 'kith_email_accounts', 'kith_email_list', 'kith_email_read', 'kith_platform_step', 'kith_read_public_page',
 ]);
 
@@ -263,7 +264,8 @@ export function classifyDangerousPermission(
 
   const targetPaths = extractTargetPathList(req);
   const targetScope = targetPaths.join(' ') + ' ' + req.title;
-  if (req.kind === 'read' || req.kind === 'search') {
+  const nativeShell = isNativeShell(req.toolName);
+  if (!nativeShell && (req.kind === 'read' || req.kind === 'search')) {
     return isSensitivePathAccess(req) ? '访问敏感凭据/系统认证文件' : null;
   }
 
@@ -287,7 +289,7 @@ export function classifyDangerousPermission(
       /^(?:.*[_-])?(?:publish|delete|remove|drop|destroy|purge|wipe|send_email|send_message|post_tweet|submit_payment|checkout|transfer)(?:[_-].*)?$/i.test(req.toolName)) {
     return '高风险外部/删除工具';
   }
-  if (req.kind === 'execute' || command !== req.toolName) {
+  if (nativeShell || req.kind === 'execute' || command !== req.toolName) {
     return classifyHostShellBoundary(command, allowedPath, fullWorkstream);
   }
   return null;

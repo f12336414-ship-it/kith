@@ -1,4 +1,4 @@
-import { isPublicBlogFetch } from './shell-danger-rules.js';
+import { shellAlternative } from './task-shell.js';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -77,14 +77,20 @@ export class TaskApprovalGate {
   bindActiveTaskLookup(lookup: (taskId: string) => ActiveTaskContext | undefined): void {
     this.activeTaskLookup = lookup;
   }
-
   getTaskSignal(taskId: string | undefined): AbortSignal | undefined {
     return taskId ? this.activeTaskLookup?.(taskId)?.signal : undefined;
   }
 
-  async waitForTaskTools(taskId: string): Promise<void> {
-    await this.turns.get(taskId);
+  async runTaskUtility(id: string, connect: boolean, run: (signal: AbortSignal) => Promise<unknown>): Promise<unknown> {
+    const release = await this.enter(id);
+    try {
+      const active = this.activeTaskLookup?.(id);
+      if (!active?.signal || !this.isAvailable(active)) throw new Error('Requires an active task');
+      if (connect) this.taskRepo.markSideEffect(id);
+      return await run(active.signal);
+    } finally { release(); }
   }
+  async waitForTaskTools(taskId: string): Promise<void> { await this.turns.get(taskId); }
 
   async extendBudget(active: ActiveTaskContext, used: number, extra: number, context: string): Promise<boolean> {
     const release = await this.enter(active.task.id);
@@ -134,10 +140,10 @@ export class TaskApprovalGate {
     const release = await this.enter(task.id);
     try {
       if (!this.isAvailable(active)) return cancelled('Task cancelled or inactive.');
-      const publicRead = task.kind === 'workstream-step' && req.toolName === 'run_command' && isPublicBlogFetch(extractCommandText(req));
-      const reason = publicRead ? 'Use kith_read_public_page' : this.classify(active, req);
-      if (publicRead || (reason && HARD_DENY_REASONS.has(reason))) {
-        traceEvents.push({ step: 'permission_auto_denied', toolName: req.toolName, kind: req.kind, reason });
+      const reason = this.classify(active, req);
+      const alternative = shellAlternative(req, reason);
+      if (alternative || (reason && HARD_DENY_REASONS.has(reason))) {
+        traceEvents.push({ step: 'permission_auto_denied', toolName: req.toolName, kind: req.kind, reason, alternative });
         return this.deny(req);
       }
       const singleUse = req.options.find((o) => o.kind === 'allow_once');
@@ -195,19 +201,16 @@ export class TaskApprovalGate {
       unlock();
     };
   }
-
   private isAvailable(active: ActiveTaskContext): boolean {
     if (this.disposed || active.signal?.aborted || active.acceptingTools === false ||
         this.activeTaskLookup?.(active.task.id)?.acceptingTools === false) return false;
     const status = this.taskRepo.getById(active.task.id)?.status;
     return status === 'running' || status === 'waiting_approval';
   }
-
   private classify(active: ActiveTaskContext, req: PermissionRequest): string | null {
     const full = active.task.kind === 'workstream-step' && JSON.parse(active.task.payloadJson).autonomy === 'full';
     return classifyDangerousPermission(req, undefined, active.allowedWriteRoots, this.workspaceDir, active.cwd, this.canonicalizePath, full);
   }
-
   private deny(req: PermissionRequest): PermissionDecision {
     const reject = req.options.find((o) => o.kind === 'reject_once');
     return reject ? { outcome: 'selected', optionId: reject.optionId } : cancelled('Denied by approval gate.');
@@ -279,7 +282,6 @@ export class TaskApprovalGate {
     }
     return `${taskId}\0${tool}\0${createHash('sha256').update(stableJson(input)).digest('hex')}`;
   }
-
   private issueTicket(key: string): void {
     const now = Date.now();
     for (const [k, issued] of this.tickets) {
@@ -287,7 +289,6 @@ export class TaskApprovalGate {
     }
     this.tickets.set(key, [...(this.tickets.get(key) ?? []), now + 30_000]);
   }
-
   private consumeTicket(key: string): boolean {
     const valid = (this.tickets.get(key) ?? []).filter((expiry) => expiry > Date.now());
     if (valid.length > 1) this.tickets.set(key, valid.slice(1));

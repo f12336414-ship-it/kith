@@ -132,7 +132,11 @@ async function bootstrap(): Promise<void> {
       reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
       email: emailService, contextLookup: chatContext, actionGuard, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
-    })
+    }), {
+      workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier,
+      proxyUrl: () => settings.get().network.proxyUrl,
+      run: (id, connect, fn) => approvalGate.runTaskUtility(id, connect, fn),
+    }
   );
   const mcpServer = new KithMcpServer(internalToolSpecs);
   await mcpServer.start();

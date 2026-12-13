@@ -13,7 +13,8 @@ import type {
   ExternalActionRecord, BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
   ObservabilityPort, ProjectMemoryPort, SandboxPort, SkillLoaderPort, TaskRepo,
 } from '../contracts/ports.js';
-import { isNormalStop, recoverEmptyWorkerReply, workerFailure } from './model-turn.js';
+import { unresolvedShell, TASK_TOOL_GUIDANCE } from './task-shell.js';
+import { combineTurns, isNormalStop, recoverEmptyWorkerReply, workerFailure } from './model-turn.js';
 import { emitTaskTrace } from './task-trace.js';
 import { workerInstructions, type StepContextDeps } from './workstream-context.js';
 import { formatScopedLessonsSection, stripWorkstreamNextBlock } from './workstream-protocol.js';
@@ -182,7 +183,8 @@ export async function executeWorkerTask(
       `Execute Task [${task.id}] (${task.kind}): ${task.title}`,
       `Payload: ${JSON.stringify(payload)}`,
       `Use these Task Lane capabilities: ${deps.taskToolNames?.join(', ') || 'kith-core tools'}.`,
-      'Use native tools and existing CLI/API capabilities first. Use browser automation for browser-only workflows. Request login with waitForCompletion=true for required QR codes, credentials or CAPTCHA.',
+      TASK_TOOL_GUIDANCE,
+      'Use browser automation for browser-only workflows. Request login with waitForCompletion=true for required QR codes, credentials or CAPTCHA.',
       'All isolated commands, external email sends and changes outside your work area require their own approval. Use the provided Kith tools for internal data, credentials and configuration.',
       'When sharing screenshots or QR codes for the user to view or scan, save them under workspace/artifacts/ and embed Markdown image syntax ![description](/api/artifacts?path=<relPath>&raw=1) instead of raw file:// paths.',
       'External Action Idempotency (MANDATORY): Before any external publish/post/submit (X, CSDN, cnblogs, etc.), ALWAYS call kith_action_reserve first; if allowed=false (confirmed/uncertain/reserved), STOP and reconcile—NEVER re-post. After submitting, wait >=15s and hard-reload/verify live before calling kith_action_finish(confirmed|uncertain|failed_safe). Never blindly retry an uncertain submit.',
@@ -190,7 +192,7 @@ export async function executeWorkerTask(
         ? ['Browser File Upload (Windows Host): The active Chrome runs natively on Windows. Before passing any WSL path (/home/...) to browser-use file upload inputs, convert it via wslpath -w <path> (e.g. \\\\wsl.localhost\\Ubuntu\\...).']
         : []),
       `Initial budget: ${budget.increment} distinct tool calls. Kith will ask for budget approval when needed.`,
-      ...(localTools && localTools !== 'none' ? [`Installed Local CLIs (reuse directly): ${localTools}`] : []),
+      ...(localTools && localTools !== 'none' ? [`Installed Local CLIs (availability only): ${localTools}`] : []),
       ...workerInstructions(task, payload, deps),
       ...(lessons ? [lessons] : []),
       ...loadedSkills.map((skill) => `### ${skill.name}\n${skill.content}`),
@@ -244,7 +246,12 @@ export async function executeWorkerTask(
     let promptError: string | undefined;
     try {
       result = await budget.run(session, promptText, callbacks, interrupted, signal);
-      if (!budget.declined && !result.text.trim() && isNormalStop(result) && !signal.aborted) {
+      const retry = !budget.declined && isNormalStop(result) && !signal.aborted && unresolvedShell(traceEvents, result.text);
+      if (retry) {
+        traceEvents.push({ step: 'shell_recovery' });
+        const prompt = `刚才的宿主命令已自动拦截，没有执行。改用 ${retry} 核实未完成部分。禁止重试脚本、重复提交或重做已完成的动作。若无法完成，直接说明缺少的能力。`;
+        result = combineTurns(result, await budget.run(session, prompt, callbacks, interrupted, signal));
+      } else if (!budget.declined && !result.text.trim() && isNormalStop(result) && !signal.aborted) {
         recoveryTurns++;
         result = await Promise.race([recoverEmptyWorkerReply(session, result, callbacks, traceEvents), interrupted]);
       }
@@ -266,7 +273,8 @@ export async function executeWorkerTask(
     const redacted = redactSecrets(result.text);
     const rawOutput = deps.maintenance.rewriteInlineImages ? deps.maintenance.rewriteInlineImages(redacted, task.id) : redacted;
     const summary = task.kind === 'workstream-step' ? stripWorkstreamNextBlock(rawOutput) : rawOutput;
-    const failure = workerFailure(result, signal, promptError);
+    const failure = workerFailure(result, signal, promptError)
+      ?? (unresolvedShell(traceEvents, result.text) ? '脚本未执行，改用受控工具后仍受阻。' + summary : undefined);
     const artifactPath = saveOutput(deps, task.id, 'result.md', rawOutput);
     emitTaskTrace(deps.observability, task, payload, {
       engine, model: result.model, startedIso: new Date(startedAt).toISOString(),

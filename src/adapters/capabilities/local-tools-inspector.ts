@@ -28,7 +28,7 @@ const KNOWN_CLI_META: Record<string, KnownCliMeta> = {
   node: { category: 'Node.js', versionArgs: ['--version'] },
 };
 
-const KNOWN_CLI_NAMES = Object.keys(KNOWN_CLI_META);
+const KNOWN_CLI_NAMES = [...Object.keys(KNOWN_CLI_META), 'gcloud', 'hf', 'curl', 'wget', 'aria2c'];
 const SKIP_USER_BIN_RE = /\.(?:old|bak|tmp|log)$|^python3(?:\.\d+)?$|^wsl_proxy_bridge\.py$/i;
 
 const execFileAsync = promisify(execFile);

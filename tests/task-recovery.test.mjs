@@ -415,3 +415,84 @@ for url in urls:
   assert.ok(!finished.effectStarted);
   assert.match(finished.checkpointJson,/稀土掘金/);
 });
+
+const nativeCommand = (CommandLine, id = 'cmd') => ({
+  sessionId: 'fake', toolName: 'run_command', title: 'inspect', kind: 'execute', toolCallId: id, rawInput: { CommandLine },
+  options: ['allow_once', 'reject_once'].map(kind => ({ kind, optionId: kind, name: kind })),
+});
+
+test('Main task recovers a refused shell with a structured tool on the same session, without a prompt', async t => {
+  const prompts = [], decisions = [], approvals = [];
+  const h = managerFor(t, async (req, text) => {
+    prompts.push(text);
+    if (prompts.length === 1) {
+      const cmd = `python3 -c "import urllib.request; print(urllib.request.urlopen('https://huggingface.co/api/models/demo/example'))"`;
+      decisions.push(await req.onPermission(nativeCommand(cmd)));
+      return reply('命令被拒绝，需要用户批准');
+    }
+    decisions.push(await req.onPermission({ ...nativeCommand('', 'files'), kind:'other',
+      toolName:'mcp__kith-core__kith_hf_files', rawInput:{repo:'demo/example'} }));
+    return reply('已核实文件数量');
+  });
+  h.bus.on('task.approval_needed', event => approvals.push(event));
+  const task = h.dispatch('public file research', {}, {kind:'research'});
+  await until(() => h.tasks.inspectTask(task.id).receipt || approvals.length);
+  assert.deepEqual(approvals, []);
+  assert.deepEqual(h.calls, [task.id]);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0], /kith_task_environment/);
+  assert.match(prompts[1], /kith_hf_files/);
+  assert.doesNotMatch(prompts[1], /urllib|https:/);
+  assert.deepEqual(decisions.map(d => d.optionId), ['reject_once', 'allow_once']);
+  const result = h.store.tasks.getById(task.id);
+  assert.equal(result.status, 'done');
+  assert.equal(result.receipt.summary, '已核实文件数量');
+  assert.ok(!result.effectStarted);
+});
+
+test('Shell recovery is bounded and unresolved refusals are not successful receipts', async t => {
+  let turns = 0;
+  const h = managerFor(t, async req => {
+    const decision = await req.onPermission(nativeCommand('nohup setsid python3 /tmp/rclone_gdrive_auth_helper.py &', 'cmd'+(++turns)));
+    assert.equal(decision.optionId, 'reject_once');
+    return reply(turns === 1 ? '' : '无法执行此脚本');
+  });
+  const task = h.dispatch('connect');
+  await until(() => h.tasks.inspectTask(task.id).receipt || h.store.approvals.listPending().length);
+  assert.deepEqual(h.store.approvals.listPending(), []);
+  assert.equal(turns, 2);
+  const result = h.store.tasks.getById(task.id);
+  assert.equal(result.status, 'failed');
+  assert.match(result.receipt.summary, /无法执行/);
+  assert.ok(!result.effectStarted);
+});
+
+test('A real approval refusal never starts a shell recovery', async t => {
+  let turns = 0;
+  const h = managerFor(t, async req => {
+    turns++;
+    await req.onPermission(nativeCommand('python3 -c "print(42)"'));
+    await req.onPermission(nativeCommand('git push origin master','push'));
+    return reply('用户拒绝审批');
+  });
+  const task = h.dispatch('human decision');
+  await until(() => h.store.approvals.listPending().length);
+  const pending = h.store.approvals.listPending()[0];
+  assert.match(pending.title, /Git/);
+  await h.manager.resolveApproval(pending.id, 'denied');
+  await until(() => h.tasks.inspectTask(task.id).receipt);
+  assert.equal(turns, 1);
+});
+
+test('A cancelled provider reply after an automatic refusal is not retried', async t => {
+  let turns = 0;
+  const h = managerFor(t, async req => {
+    turns++;
+    await req.onPermission(nativeCommand('node -e "console.log(1)"'));
+    return reply('', 'cancelled');
+  });
+  const task = h.dispatch('cancelled');
+  await until(() => h.tasks.inspectTask(task.id).receipt);
+  assert.equal(turns, 1);
+  assert.equal(h.store.tasks.getById(task.id).status,'failed');
+});

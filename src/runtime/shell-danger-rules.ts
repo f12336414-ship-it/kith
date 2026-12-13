@@ -5,7 +5,7 @@ interface ShellSegment {
 }
 
 export const SENSITIVE_PATH_RE =
-  /(?:^|[\s"'/:\\])(?:\.ssh[\\/](?:id_[^\\/\s]+|authorized_keys|config)\b|secrets\.env\b|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'/:\\])|auth-profiles(?:[\\/]|$)|antigravity-oauth-token\b|oauth_creds\.json\b|\.credentials\.json\b|\.aws[\\/](?:credentials|config)\b|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.docker[\\/]config\.json\b|gh[\\/]hosts\.yml\b|\.kube[\\/]config\b|kith\.db(?:-(?:wal|shm))?\b|\/etc\/(?:shadow|sudoers)\b)/i;
+  /(?:^|[\s"'/:\\])(?:\.ssh[\\/](?:id_[^\\/\s]+|authorized_keys|config)\b|secrets\.env\b|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'/:\\])|auth-profiles(?:[\\/]|$)|antigravity-oauth-token\b|oauth_creds\.json\b|application_default_credentials\.json\b|rclone\.conf\b|colab-cli[\\/]sessions\.json\b|huggingface[\\/](?:stored_tokens|token)\b|\.credentials\.json\b|\.aws[\\/](?:credentials|config)\b|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.docker[\\/]config\.json\b|gh[\\/]hosts\.yml\b|\.kube[\\/]config\b|kith\.db(?:-(?:wal|shm))?\b|\/etc\/(?:shadow|sudoers)\b)/i;
 
 const DANGER_RULES: Array<[RegExp, string]> = [
   [
@@ -177,6 +177,13 @@ export function classifyDangerousShellCommand(fullCommand: string): string | nul
 }
 
 
+export const DYNAMIC_SHELL = '需确认包含动态求值或重定向的 Shell 命令';
+export const UNKNOWN_SHELL = '需确认无法验证副作用的 Shell 命令';
+
+export function isNativeShell(name: string): boolean {
+  return /^(?:run_command|run_shell(?:_command)?|shell(?:_command)?|bash|exec_command|execute_command|terminal)$/i.test(name.trim());
+}
+
 const READ_ONLY_SHELL_TOOLS = new Set([
   'arch', 'cat', 'df', 'du', 'find', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'head', 'hostname',
   'id', 'ls', 'nproc', 'pwd', 'sort', 'stat', 'tail', 'type', 'uname', 'uniq', 'wc', 'whereis', 'which', 'whoami', 'true', 'false',
@@ -192,7 +199,7 @@ export function classifyHostShellBoundary(command: string, allowsWrite: (target:
   for (const { text } of splitShellSegments(command)) {
     const clean = stripSafeRedirects(text).trim();
     if (!clean || HARMLESS_SUDO_PROBE_RE.test(clean) || /^echo\s+"PATH=\$PATH"$/.test(clean)) continue;
-    if (/[<>&(){}]/.test(stripQuoted(clean)) || /[$`]/.test(clean)) return '需确认包含动态求值或重定向的 Shell 命令';
+    if (/[<>&(){}]/.test(stripQuoted(clean)) || /[$`]/.test(clean)) return DYNAMIC_SHELL;
     const words = clean.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [];
     const tool = words[0]?.toLowerCase() ?? '';
     const args = words.slice(1);
@@ -208,7 +215,7 @@ export function classifyHostShellBoundary(command: string, allowsWrite: (target:
       if (knownOptions && paths.length && paths.every((target) => !/[?*[\]]/.test(target) && allowsWrite(target))) continue;
       return '修改工作区外或无法确认位置的文件';
     }
-    return '需确认无法验证副作用的 Shell 命令';
+    return UNKNOWN_SHELL;
   }
   return null;
 }
