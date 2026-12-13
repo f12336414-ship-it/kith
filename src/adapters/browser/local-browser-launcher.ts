@@ -1,3 +1,4 @@
+import { verifyProfile } from './cdp-profile.js';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,9 +38,10 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
   constructor(
     workspaceDir: string,
     private readonly cdpPort = Number(process.env.KITH_BROWSER_CDP_PORT || 9222),
-    private readonly getProxyUrl?: () => string | undefined
+    private readonly getProxyUrl?: () => string | undefined,
+    private readonly profile = '', private readonly ensureBridge?: () => void
   ) {
-    this.profileDir = path.join(workspaceDir, 'browser-profile');
+    this.profileDir = profile ? path.join(workspaceDir, 'browser-profiles', profile) : path.join(workspaceDir, 'browser-profile');
     this.cdpUrl = `http://127.0.0.1:${this.cdpPort}`;
   }
 
@@ -51,10 +53,17 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     }
   }
 
+  private windowsConfig() {
+    const cfg = resolveWindowsHostConfig();
+    return this.profile ? { ...cfg, profileDir: path.win32.join(cfg.profileDir + 's', this.profile), cdpPort: this.cdpPort + 1 } : cfg;
+  }
+
   async isRunning(): Promise<boolean> {
+    this.ensureBridge?.();
     try {
       const res = await fetch(`${this.cdpUrl}/json/version`, { signal: AbortSignal.timeout(1500) });
-      return res.ok;
+      if (!res.ok || !this.profile) return res.ok;
+      return await verifyProfile(res, isWindowsHostBrowserMode() ? this.windowsConfig().profileDir : this.profileDir);
     } catch {
       return false;
     }
@@ -151,7 +160,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
   }
 
   private async spawnWindowsHost(): Promise<{ ok: boolean; error?: string; cdpPort: number }> {
-    const cfg = resolveWindowsHostConfig();
+    const cfg = this.windowsConfig();
     if (!cfg.bin) {
       return { ok: false, cdpPort: cfg.cdpPort, error: '未找到 Windows Chrome/Edge，请安装 Chrome 或设置 KITH_BROWSER_WIN_BIN' };
     }
@@ -179,6 +188,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     proxyKey: string,
     timeoutMs: number
   ): Promise<boolean> {
+    if (this.profile) args.unshift('--enable-automation');
     const child = spawn(bin, args, { detached: true, stdio: 'ignore', ...(env ? { env } : {}) });
     let launchError: Error | undefined;
     child.once('error', (err) => { launchError = err; });

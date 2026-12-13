@@ -6,4 +6,5 @@ dist/
 workspace/
 .kith-worktrees/
 .kith-stable-commit
-
+/start.sh
+/stop.sh

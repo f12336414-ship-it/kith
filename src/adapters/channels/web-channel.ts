@@ -1,7 +1,7 @@
+import type { WebSessions } from './web-sessions.js';
 import { randomBytes } from 'node:crypto';
-import fs from 'node:fs';
+import { serveStatic } from './web-static.js';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
-import path from 'node:path';
 import type { EventBusPort, KithEventMap, KithEventName } from '../../contracts/events.js';
 import type { ChannelPort } from '../../contracts/ports.js';
 import {
@@ -9,23 +9,14 @@ import {
   type EventStreamSubscriber,
   type EventStreamWriter,
   type WebRouteModule,
-  hasValidSessionToken,
+  hasApiToken, browserToken,
   isAllowedLoopbackHost,
   isAllowedOrigin,
   isMutatingMethod,
-  makeSessionCookie,
   readJsonBody,
   readRawBody,
   sendJson,
 } from './web-http.js';
-
-const MIME_TYPES: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml; charset=utf-8',
-};
 
 const SSE_EVENTS: KithEventName[] = [
   'chat.delta',
@@ -63,6 +54,7 @@ function projectSsePayload<K extends KithEventName>(event: K, payload: KithEvent
 export interface WebChannelOptions {
   port?: number;
   authToken?: string;
+  sessions?: WebSessions;
   getHealthStatus?: () => unknown;
   isReady?: () => boolean;
 }
@@ -83,7 +75,7 @@ export class WebChannel implements ChannelPort {
     private readonly webRootDir: string,
     private readonly routes: WebRouteModule[],
     private readonly eventBus: EventBusPort,
-    options: WebChannelOptions = {}
+    private readonly options: WebChannelOptions = {}
   ) {
     this.port = options.port ?? Number(process.env.KITH_PORT || 3190);
     this.authToken = options.authToken || randomBytes(24).toString('hex');
@@ -135,7 +127,11 @@ export class WebChannel implements ChannelPort {
       }));
     }
     this.sseHeartbeat = setInterval(() => {
-      for (const client of this.sseClients.keys()) this.writeSseChunk(client, ': ping\n\n');
+      for (const client of this.sseClients.keys()) {
+        const req = client.req;
+        if (!hasApiToken(req, this.authToken) && !this.options.sessions?.accepts(browserToken(req))) client.end();
+        else this.writeSseChunk(client, ': ping\n\n');
+      }
     }, 25_000);
     this.sseHeartbeat.unref();
   }
@@ -198,7 +194,11 @@ export class WebChannel implements ChannelPort {
       return;
     }
 
-    const authenticated = hasValidSessionToken(req, this.authToken);
+    const apiToken = hasApiToken(req, this.authToken);
+    const authenticated = apiToken || !!this.options.sessions?.accepts(browserToken(req));
+    if (method === 'POST' && url.pathname === '/api/session/pair' && this.options.sessions) {
+      return this.options.sessions.pair(req, res, this.boundPort);
+    }
 
     if (method === 'GET' && url.pathname === '/api/health') {
       if (process.env.KITH_BOOT_ID) res.setHeader('X-Kith-Boot-Id', process.env.KITH_BOOT_ID);
@@ -228,7 +228,7 @@ export class WebChannel implements ChannelPort {
           sendJson(res, 401, { error: 'Unauthorized' });
           return;
         }
-        if (isMutatingMethod(method) && !isAllowedOrigin(req, this.boundPort)) {
+        if (!isAllowedOrigin(req, this.boundPort, !apiToken && isMutatingMethod(method))) {
           sendJson(res, 403, { error: 'Forbidden cross-origin request.' });
           return;
         }
@@ -252,31 +252,12 @@ export class WebChannel implements ChannelPort {
       return;
     }
 
-    this.serveStatic(url.pathname, res);
+    const home = url.pathname === '/' || url.pathname === '/index.html';
+    if (home && !authenticated && this.options.sessions) {
+      res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'");
+      return serveStatic(this.webRootDir, '/pair.html', res);
+    }
+    serveStatic(this.webRootDir, url.pathname, res);
   }
 
-  private serveStatic(reqPath: string, res: ServerResponse): void {
-    const cleanRel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
-    const target = path.resolve(this.webRootDir, cleanRel);
-    const rootResolved = path.resolve(this.webRootDir);
-    if (!target.startsWith(rootResolved + path.sep) && target !== rootResolved) {
-      res.statusCode = 403;
-      res.end('Forbidden');
-      return;
-    }
-    if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
-      res.statusCode = 404;
-      res.end('Not Found');
-      return;
-    }
-    const ext = path.extname(target);
-    res.statusCode = 200;
-    res.setHeader('Content-Type', MIME_TYPES[ext] ?? 'application/octet-stream');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    if (cleanRel === 'index.html') {
-      res.setHeader('Set-Cookie', makeSessionCookie(this.authToken));
-      res.setHeader('Cache-Control', 'no-store');
-    }
-    fs.createReadStream(target).pipe(res);
-  }
 }

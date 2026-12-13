@@ -1,3 +1,9 @@
+import { buildPartnerBootstrapPrompt, buildTurnEnvelope } from '../kernel/context-budget.js';
+import { parseWorkstreamScopeSlug } from '../contracts/context-types.js';
+import type { ContextSlotConfig } from '../contracts/types.js';
+import type { ChatContextManager } from './chat-context-manager.js';
+import type { ProjectMemoryPort, PromptLoaderPort, TaskQueryPort } from '../contracts/ports.js';
+import type { PersonaSettings } from '../contracts/settings-types.js';
 import { combineTurns } from './model-turn.js';
 import { createHash } from 'node:crypto';
 import type { AgentPromptResult, MaintenancePort, MessageRepo } from '../contracts/ports.js';
@@ -89,4 +95,31 @@ export function saveChatReply(deps: { messageRepo: MessageRepo; maintenance: Mai
     content: artifactPath ? `${finalReply.slice(0, 1200)}\n\n[Full output offloaded to ${artifactPath}]` : finalReply, artifactPath, createdAt: new Date().toISOString(),
   }, finalReply);
   return finalReply;
+}
+
+interface PromptSources {
+  memory: Pick<ProjectMemoryPort, 'readCore' | 'listLessons'>;
+  getPersona?: () => PersonaSettings | undefined;
+  prompts?: PromptLoaderPort;
+  baseCapabilities?: CapabilityDescriptor[];
+}
+
+export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager, slots: ContextSlotConfig,
+  entry: WarmSessionEntry, userMsgId: string, cleanInput: string, activeTasks: ReturnType<TaskQueryPort['listActiveTasks']>, dynCaps: CapabilityDescriptor[]) {
+  const persona = deps.getPersona?.();
+  if (!entry.seeded) {
+    for (const c of dynCaps) entry.lastCapSummaries.set(c.id, digestCapability(c.summary));
+    const promptBundle = deps.prompts?.load();
+    const scopeData = ctxMgr.buildScopeBootstrapData(entry.scopeId, userMsgId);
+    const bootstrap = buildPartnerBootstrapPrompt({
+      identity: promptBundle?.identity, workflows: promptBundle?.workflows, coreMemory: deps.memory.readCore(),
+      activeTasks, capabilities: [...(deps.baseCapabilities ?? []), ...dynCaps], lessons: deps.memory.listLessons()
+        .filter((l) => !l.supersededBy && ['general', entry.scopeId, parseWorkstreamScopeSlug(entry.scopeId)].includes(l.scope)),
+      ...scopeData, slots, persona,
+    });
+    entry.seeded = true;
+    return { payload: `${bootstrap}\n\n---\n\nUser: ${buildTurnEnvelope(cleanInput, activeTasks, persona)}`, isBootstrap: true };
+  }
+  const deltaNote = diffDynCapabilities(entry.lastCapSummaries, dynCaps);
+  return { payload: buildTurnEnvelope(cleanInput, activeTasks, persona, deltaNote), isBootstrap: false };
 }

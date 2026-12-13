@@ -1,5 +1,5 @@
 import { parseWorkstreamScopeSlug } from '../contracts/context-types.js';
-import type { WorkstreamAutonomy } from '../contracts/runtime-types.js';
+import type { WorkstreamAutonomy } from '../contracts/workstream-types.js';
 import { buildWorkstreamWorkerPrompt, inferWorkstreamMcpTags } from './workstream-protocol.js';
 import type { MessageRepo, ProjectMemoryPort, WorkstreamMetaRow } from '../contracts/ports.js';
 import type { TaskRecord } from '../contracts/types.js';

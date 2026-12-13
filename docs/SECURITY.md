@@ -8,11 +8,13 @@ Kith 面向本机个人运行环境设计，按照「默认最小权限、物理
 
 - **仅绑定回环地址**：HTTP 服务固定监听 `127.0.0.1`。
 - **防 DNS Rebinding**：非签名 Webhook 请求必须命中回环 `Host` 白名单（`127.0.0.1` / `localhost` / `[::1]` 且端口匹配），否则返回 `403`。
-- **随机会话令牌鉴权**：每次启动生成 24 字节随机 Token；访问 `/` 时下发 `HttpOnly; SameSite=Strict; Path=/` 会话 Cookie，亦支持 `Authorization: Bearer` 与 `X-Kith-Token`，采用 `timingSafeEqual` 恒定时间比对。
+- 本机终端执行 `npm run pair`，一次性随机码 5 分钟过期。访问首页只会返回配对页或已登录页面。配对成功设置独立的 `HttpOnly; SameSite=Strict; Path=/` Cookie，固定有效期 30 天。用户目录 `~/.local/state/kith/web-admin` 按工作区隔离，仅保存摘要和到期时间。删除相应 session 文件可注销浏览器。
+- 程序调用使用单独的启动令牌，通过 `Authorization: Bearer` 或 `X-Kith-Token` 提交。浏览器 Cookie 与此令牌不能混用。
   - `GET /api/health` 匿名仅返回 `{ ok: true }`，仅鉴权后返回运行状态。
   - `POST /api/channels/qqbot/webhook` 豁免浏览器 Cookie，强制走 Ed25519 签名验证。
 - **跨站与请求体校验**：
-  - 变更类请求（`POST`/`PUT`/`PATCH`/`DELETE`）及 SSE（`GET /api/events`）强制检查 `Origin` 与 `Sec-Fetch-Site`（拒绝 `cross-site` 与跨端口 `same-site`）。
+  - 配对和使用 Cookie 的变更请求必须携带匹配的 Origin。SSE 与其他 API 校验请求提供的 Origin 和 Sec-Fetch-Site，拒绝跨站和跨端口同站访问。
+  - Shell 与外部工具请求会拦截指向本机管理端、CDP 和受管档案端口的直接地址。配对目录、浏览器数据与桥接脚本属于受保护路径。这些规则用于工具授权，同一操作系统账户下的任意程序仍需单独的进程或系统级隔离。
   - 非空 JSON 请求强制 `Content-Type: application/json`（否则 `415`），普通请求体上限为 1 MiB，`/api/chat/send` 为 16 MiB（最多 4 个附件，单个 6 MiB，合计 11 MiB），超限返回 `413`，非法 JSON 或非法 `%` 路径参数统一返回 `400`。
 - **SSE 输出脱敏与裁剪**：`task.completed` 事件在 SSE 推送前剥离 `rawOutput`，仅推送精简 `receipt`。
 

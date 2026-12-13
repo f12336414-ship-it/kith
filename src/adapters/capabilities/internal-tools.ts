@@ -212,13 +212,13 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
     specs.push(
       defineTool(
         'kith_schedule_wakeup',
-        'Schedule a proactive wake_when follow-up reminder on a topic.',
+        'Set a single timer for the current workstream, replacing its previous timer. Outside a workstream, schedule only a reminder for the given topic.',
         {
           topicKey: { type: 'string', min: 1, description: 'Stable topic identifier' },
           note: { type: 'string', min: 1, description: 'Follow-up prompt or objective when triggered' },
           wakeAtIso: { type: 'string', min: 1, description: 'ISO-8601 UTC timestamp for next wake check' },
         },
-        (p) => scheduleWakeup(p as unknown as Parameters<NonNullable<InternalToolHandlers['scheduleWakeup']>>[0])
+        (p, ctx) => scheduleWakeup(p as unknown as Parameters<NonNullable<InternalToolHandlers['scheduleWakeup']>>[0], ctx)
       )
     );
   }

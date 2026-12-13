@@ -249,14 +249,3 @@ export function extractQqInbound(
   }
   return null;
 }
-
-export const FALLBACK_QQ_CONFIG: QqBotConfig = {
-  enabled: false,
-  mode: 'websocket',
-  appId: '',
-  appSecretName: 'QQBOT_APP_SECRET',
-  sandbox: false,
-  allowedOpenIds: [],
-  allowGroupAt: false,
-  notifyEnabled: true,
-};

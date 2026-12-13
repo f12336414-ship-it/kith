@@ -1,3 +1,4 @@
+import { localWakeValue, wakeChange } from './work-time.js';
 import { modelExecutionLabel } from './model-execution.js';
 import { ICONS } from './icons.js';
 import { escapeHtml } from './markdown.js';
@@ -42,6 +43,7 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
   let selectedSlug = null;
   let editingSlug = null;
   let editingRevision;
+  let originalWake = '';
 
   const tabs = [$('work-tab-streams'), $('work-tab-runs')];
   const panels = { streams: $('work-panel-streams'), runs: $('work-panel-runs') };
@@ -84,6 +86,8 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
   const openWorkDialog = (ws = null) => {
     editingSlug = ws ? ws.slug : null;
     editingRevision = ws?.revision;
+    $('wf-wake').value = localWakeValue(ws?.nextWakeup?.wakeAtIso);
+    originalWake = $('wf-wake').value;
     $('work-dialog-title').textContent = ws ? `编辑工位：${ws.title}` : '开设新工位';
     $('wf-title').value = ws ? ws.title : '';
     $('wf-browser').value = ws?.browserProfile || '';
@@ -271,27 +275,32 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
   }));
   $('work-dialog-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    let wakeAt;
+    try { wakeAt = wakeChange(originalWake, $('wf-wake').value); }
+    catch (error) { showToast(error.message); return; }
     const browserProfile = $('wf-browser').value.trim();
     const platforms = $('wf-platforms').value.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean);
     const cadence = $('wf-cadence').value.trim();
     const autonomy = $('wf-autonomy').value;
     const monitor = $('wf-monitor').value.trim();
     const artifactDir = $('wf-artifact-dir').value.trim();
-    if (!editingSlug) {
-      const created = await api('/api/workstreams', {
-        method: 'POST',
-        body: JSON.stringify({ title: $('wf-title').value.trim(), platforms, browserProfile, cadence, autonomy, monitor, artifactDir, goal: $('wf-goal').value.trim(), nextStep: $('wf-next').value.trim() }),
-      });
-      if (created.workstream?.slug) selectedSlug = created.workstream.slug;
-      showToast('已开设新工位');
-    } else {
-      await api(`/api/workstreams/${encodeURIComponent(editingSlug)}`, { method: 'PATCH', body: JSON.stringify({
-        revision: editingRevision, content: $('wf-content').value, title: $('wf-title').value.trim(), status: $('wf-status').value, platforms, browserProfile, cadence, autonomy, monitor, artifactDir }) });
-      showToast('工位计划已保存');
-    }
-    $('work-dialog').close();
-    await refresh();
-    await onAfterMemoryChange?.();
+    try {
+      if (!editingSlug) {
+        const created = await api('/api/workstreams', {
+          method: 'POST',
+          body: JSON.stringify({ title: $('wf-title').value.trim(), platforms, browserProfile, wakeAt, cadence, autonomy, monitor, artifactDir, goal: $('wf-goal').value.trim(), nextStep: $('wf-next').value.trim() }),
+        });
+        if (created.workstream?.slug) selectedSlug = created.workstream.slug;
+        showToast('已开设新工位');
+      } else {
+        await api(`/api/workstreams/${encodeURIComponent(editingSlug)}`, { method: 'PATCH', body: JSON.stringify({
+          revision: editingRevision, content: $('wf-content').value, title: $('wf-title').value.trim(), status: $('wf-status').value, platforms, browserProfile, wakeAt, cadence, autonomy, monitor, artifactDir }) });
+        showToast('工位计划已保存');
+      }
+      $('work-dialog').close();
+      await refresh();
+      await onAfterMemoryChange?.();
+    } catch (error) { showToast(error.message || '保存工位失败'); }
   });
   $('sandbox-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -322,5 +331,5 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     inspectorPane?.onActivityEvent(ev);
   }
 
-  return { refresh, selectTab, runAction, handleLiveActivity };
+  return { refresh, selectTab, selectDesk, runAction, handleLiveActivity, selectedSlug: () => selectedSlug };
 }

@@ -24,10 +24,7 @@ export class ProactiveEngine {
   private readonly delivery: NoticeDelivery;
   private readonly items: ProactiveItem[] = [];
   private readonly pendingTransitionQueue: ProactiveItem[] = [];
-  private readonly lastNotifiedAtByHash = new Map<string, number>();
   private readonly ignoredCounts = new Map<string, number>();
-  private dailyNonUrgentDay = '';
-  private dailyNonUrgentCount = 0;
   private reflectionTimer: NodeJS.Timeout | null = null;
 
   constructor(
@@ -38,8 +35,9 @@ export class ProactiveEngine {
     private readonly config: QuietGateConfig = DEFAULT_QUIET_GATE,
     private onWakeup?: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean | 'defer'> | boolean | 'defer'
   ) {
-    this.delivery = new NoticeDelivery(repo,notifier);
-    this.items.push(...this.delivery.outstanding());
+    this.delivery = new NoticeDelivery(repo, notifier);
+    this.pendingTransitionQueue.push(...repo.listNotices().filter(job => job.deferred).map(job => job.item));
+    this.items.push(...this.pendingTransitionQueue, ...this.delivery.outstanding());
   }
 
   setWakeupHandler(handler: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean | 'defer'> | boolean | 'defer'): void {
@@ -79,6 +77,10 @@ export class ProactiveEngine {
 
   scheduleWakeup(input: ProactiveWakeupInput): void {
     this.repo.setWakeWhen(input.topicKey, input.note, input.wakeAtIso);
+  }
+
+  cancelWakeup(topicKey: string) {
+    this.repo.clearWakeWhen(topicKey);
   }
 
   recordDirectNotice(
@@ -148,9 +150,14 @@ export class ProactiveEngine {
     while (this.pendingTransitionQueue.length > 0) {
       if (this.isQuietHours(now) || !this.hasDailyBudget(now)) break;
       const next = this.pendingTransitionQueue[0];
-      await this.deliverItem(next, now);
+      if (this.coolingDown(next, now)) {
+        this.draftToInbox(next, '24h topic cooldown');
+        this.repo.deleteNotice(next.id);
+      } else {
+        await this.deliverItem(next, now);
+        flushed.push(next);
+      }
       this.pendingTransitionQueue.shift();
-      flushed.push(next);
     }
     return flushed;
   }
@@ -179,9 +186,7 @@ export class ProactiveEngine {
   }
 
   private async evaluateQuietGate(item: ProactiveItem, salience: number, now: Date): Promise<boolean> {
-    const hash = createHash('sha1').update(`${item.topicKey}:${item.title}`).digest('hex');
-    const lastSent = this.lastNotifiedAtByHash.get(hash);
-    if (lastSent !== undefined && now.getTime() - lastSent < this.config.cooldownMs && item.urgency !== 'urgent') {
+    if (item.urgency !== 'urgent' && this.coolingDown(item, now)) {
       this.draftToInbox(item, '24h topic cooldown');
       return false;
     }
@@ -193,21 +198,29 @@ export class ProactiveEngine {
 
     if (item.urgency !== 'urgent' && (this.isQuietHours(now) || !this.hasDailyBudget(now))) {
       item.status = 'queued';
+      this.delivery.defer(item);
       this.pendingTransitionQueue.push(item);
       return false;
     }
 
-    await this.deliverItem(item, now, hash);
+    await this.deliverItem(item, now);
     return item.status === 'delivered';
   }
 
-  private async deliverItem(item: ProactiveItem, now: Date, preHash?: string): Promise<void> {
-    const hash = preHash ?? createHash('sha1').update(`${item.topicKey}:${item.title}`).digest('hex');
+  private cooldownKey(item: ProactiveItem) {
+    return 'notice:cooldown:' + createHash('sha256').update(item.topicKey + ':' + item.title).digest('hex');
+  }
+
+  private coolingDown(item: ProactiveItem, now: Date) {
+    const value = this.repo.getSignalCursor(this.cooldownKey(item));
+    return value !== undefined && now.getTime() - Number(value) < this.config.cooldownMs;
+  }
+
+  private async deliverItem(item: ProactiveItem, now: Date): Promise<void> {
     item.status = 'queued';
-    this.lastNotifiedAtByHash.set(hash, now.getTime());
-    if (item.urgency !== 'urgent') {
-      this.incrementDailyBudget(now);
-    }
+    const policy: Record<string, string> = { [this.cooldownKey(item)]: String(now.getTime()) };
+    if (item.urgency !== 'urgent') policy['notice:daily'] = now.toISOString().slice(0, 10) + '/' + (this.dailyCount(now) + 1);
+    const delivery = this.delivery.start(item, policy);
     this.repo.addSalience(item.topicKey, -this.config.salienceThreshold);
     this.eventBus.emit('proactive.notify', {
       id: item.id,
@@ -216,7 +229,7 @@ export class ProactiveEngine {
       body: item.body,
       urgency: item.urgency,
     });
-    await this.delivery.start(item);
+    await delivery;
   }
 
   private draftToInbox(item: ProactiveItem, reason: string): void {
@@ -234,17 +247,12 @@ export class ProactiveEngine {
     return h >= quietStartHour && h < quietEndHour;
   }
 
-  private hasDailyBudget(now: Date): boolean {
-    const day = now.toISOString().slice(0, 10);
-    if (day !== this.dailyNonUrgentDay) {
-      this.dailyNonUrgentDay = day;
-      this.dailyNonUrgentCount = 0;
-    }
-    return this.dailyNonUrgentCount < this.config.maxDailyNonUrgent;
+  private dailyCount(now: Date): number {
+    const [day, used] = (this.repo.getSignalCursor('notice:daily') ?? '').split('/');
+    return now.toISOString().slice(0, 10) === day ? Number(used) : 0;
   }
 
-  private incrementDailyBudget(now: Date): void {
-    this.hasDailyBudget(now);
-    this.dailyNonUrgentCount += 1;
+  private hasDailyBudget(now: Date): boolean {
+    return this.dailyCount(now) < this.config.maxDailyNonUrgent;
   }
 }

@@ -1,3 +1,4 @@
+import { targetsLocalControl } from '../kernel/local-control.js';
 import { SENSITIVE_PATH_RE } from './permission-paths.js';
 
 interface ShellAssessment {
@@ -139,6 +140,9 @@ function stripSafeRedirects(text: string): string {
 
 export function classifyDangerousShellCommand(fullCommand: string): ShellAssessment | null {
   let danger: string | undefined;
+  if (targetsLocalControl(fullCommand) || /\b(?:npm\s+(?:run(?:-script)?\s+)?pair|pair-web\.mjs|web-sessions\.js|wsl_proxy_bridge\.py|wsl-cdp-bridge)\b/i.test(fullCommand)) {
+    return { rule: 'protected', reason: '禁止直接访问本机管理端或浏览器调试端' };
+  }
   const cmdForMutation = stripSafeRedirects(fullCommand);
   let prevHead = '';
   for (const seg of splitShellSegments(fullCommand)) {

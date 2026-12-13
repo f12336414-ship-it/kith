@@ -1,13 +1,15 @@
+import { wakeInstant } from '../contracts/wakeup.js';
 import { createHash } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
 import type { EmailPort } from '../contracts/email-types.js';
 import type { MessageRepo, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, WorkstreamMetaRow, WorkstreamScheduleRepo } from '../contracts/ports.js';
-import type { ProactiveSignalInput, UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/runtime-types.js';
+import type { ProactiveSignalInput } from '../contracts/runtime-types.js';
+import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/workstream-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
 import { WorkstreamMonitorRunner } from './workstream-monitor.js';
 import { WorkstreamNotices } from './workstream-notices.js';
-import { inferWorkstreamMcpTags, parseWorkstreamNextAction } from './workstream-protocol.js';
+import { inferWorkstreamMcpTags, parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
@@ -17,7 +19,7 @@ export interface WorkstreamRuntimeDeps {
   workstreams: WorkstreamService;
   activity?: WorkstreamActivityTracker;
   tasks: TaskDispatchPort;
-  proactive: Pick<ProactivePort, 'scheduleWakeup' | 'recordDirectNotice'>;
+  proactive: Pick<ProactivePort, 'recordDirectNotice'>;
   proactiveRepo: ProactiveRepo;
   schedule: WorkstreamScheduleRepo;
   sandbox: SandboxPort;
@@ -29,20 +31,6 @@ export interface WorkstreamRuntimeDeps {
 
 const TRANSIENT_RE = /ACP connection closed|ECONNRESET|ETIMEDOUT|socket hang up|terminated/i;
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
-
-function readStep(payloadJson: string) {
-  try {
-    const p = JSON.parse(payloadJson) as Record<string, unknown>;
-    return {
-      autonomy: p.autonomy,
-      slug: typeof p.project === 'string' ? p.project.trim() : '',
-      burstTurn: typeof p.burstTurn === 'number' ? p.burstTurn : 0,
-      retryCount: typeof p.retryCount === 'number' ? p.retryCount : 0,
-    };
-  } catch {
-    return { slug: '', burstTurn: 0, retryCount: 0 };
-  }
-}
 
 export class WorkstreamRuntime {
   private readonly schedule: WorkstreamSchedule;
@@ -161,13 +149,12 @@ export class WorkstreamRuntime {
     return res.reason === 'duplicate_event' ? { ...res, deduplicated: true } : res;
   }
   onWakeup(w: { topicKey: string; note: string; wakeAtIso: string }): boolean | 'defer' {
-    const all = this.deps.workstreams.automaticTargets();
-    const hit =
-      all.find((ws) => w.topicKey === `ws:${ws.slug}` || w.topicKey === ws.slug) ??
-      all.find((ws) => ws.waitFor === 'time' && ws.keywords.some((k) => `${w.topicKey} ${w.note}`.toLowerCase().includes(k)));
-    if (!hit) return false;
+    if (!w.topicKey.startsWith('ws:')) return false;
+    const hit = this.deps.workstreams.getWorkstreamMeta(w.topicKey.slice(3));
+    if (!hit || w.topicKey !== 'ws:' + hit.slug || hit.status === 'done' || hit.status === 'archived') return true;
+    if (hit.status !== 'active' || hit.autonomy === 'manual') return 'defer';
     const res = this.triggerStep(hit.slug, { source: 'wakeup', idempotencyKey: `wake:${w.topicKey}:${w.wakeAtIso}`, summary: w.note || '定时跟进节点触发' });
-    return res.reason === 'already_running' || res.reason === 'waiting_user' ? 'defer' : res.accepted || res.reason === 'duplicate_event';
+    return res.accepted || res.reason === 'duplicate_event' ? true : 'defer';
   }
 
   onExternalSignal(sig: ProactiveSignalInput): void {
@@ -189,7 +176,7 @@ export class WorkstreamRuntime {
   updateAndResume(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null {
     const prev = this.deps.workstreams.getWorkstream(slug);
     const next = this.deps.workstreams.updateWorkstream(slug, patch);
-    if (patch.status === 'active' && next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor) {
+    if (patch.status === 'active' && next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor && !next.nextWakeup) {
       if (this.deps.schedule.pendingActions().some(a => a.slug === next.slug) || this.deps.schedule.getCircuit(next.slug)) return next;
       this.triggerStep(slug, { source: 'user', summary: '工作已恢复进行，继续当前下一步。' });
     }
@@ -238,10 +225,17 @@ export class WorkstreamRuntime {
         this.notices.send(ws.slug, ws.title, reason, 'normal');
       }
     } else if (act.action === 'wait') {
-      this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: act.waitFor, waitReason: act.reason });
-      if (act.wakeAtIso && !Number.isNaN(Date.parse(act.wakeAtIso))) {
-        this.deps.proactive.scheduleWakeup({ topicKey: `ws:${ws.slug}`, note: act.reason, wakeAtIso: act.wakeAtIso });
+      let wakeAt;
+      if (act.waitFor === 'time' || act.wakeAtIso) {
+        try { wakeAt = wakeInstant(act.wakeAtIso ?? ws.nextWakeup?.wakeAtIso ?? ''); }
+        catch {
+          const reason = '定时唤醒未登记，缺少有效时间或时区。请在工位编辑中重新设置。';
+          this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'time', waitReason: act.reason, wakeAt: null });
+          this.notices.send(ws.slug, ws.title, reason, 'urgent');
+          return;
+        }
       }
+      this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: act.waitFor, waitReason: act.reason, wakeAt });
     } else if (act.action === 'ask_user') {
       this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'user', waitReason: act.reason });
       this.notices.send(ws.slug, `${ws.title} 需要你拍板`, act.reason, 'urgent');

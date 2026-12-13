@@ -206,7 +206,7 @@ export interface InternalToolHandlers {
     topicKey: string;
     note: string;
     wakeAtIso: string;
-  }) => Promise<{ ok: boolean; topicKey: string; wakeAtIso: string }>;
+  }, context?: ToolExecutionContext) => Promise<{ ok: boolean; topicKey: string; wakeAtIso: string }>;
   requestLogin?: (input: LoginRequestInput, context?: ToolExecutionContext) => Promise<LoginResolveResult>;
   emailListAccounts?: () => Promise<{ accounts: EmailAccountSummary[] }>;
   emailListMessages?: (input: EmailListInput) => Promise<{
@@ -267,7 +267,7 @@ export interface SettingsPort {
 export interface NotifierPort {
   destination?(): string | undefined;
   targets?(): Map<string, NotifierPort>;
-  notify(title: string, body: string, urgency?: 'normal' | 'urgent'): Promise<void | 'skipped' | 'uncertain'>;
+  notify(title: string, body: string, urgency?: 'normal' | 'urgent'): Promise<void | 'skipped' | 'uncertain' | 'failed'>;
 }
 
 export interface SignalWatcherPort {

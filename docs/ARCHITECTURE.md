@@ -70,7 +70,7 @@ flowchart LR
 - **零磁盘风暴摘要与监听**：`formatActiveSummary()` 与 `listMonitorTargets()` 直接从 SQLite `workstreams` 表读取，60 秒定时巡检不再全量扫描 `artifacts/` 目录。
 
 - 工位编辑与项目笔记共用 `PATCH /api/workstreams/:slug`，需要携带读取时的 `revision`。冲突返回 HTTP 409。正文中的文档头不改变控制字段，只有显式恢复才触发恢复派单。旧档案缺失或错误的状态和权限分别按暂停和手动处理。
-- [平台目录](../src/runtime/platform-catalog.ts) 统一中英文平台名与域名。工位可设置 `browserProfile`，留空自动识别，填 `none` 不挂外部 MCP。具名档案对应 MCP 的 `browser:<name>` 标签。任务按同一份配置选工具和申请锁，无档案名的浏览器共享 `browser:default`。直连 API 任务只用内置工具。
+- [平台目录](../src/runtime/platform-catalog.ts) 统一中英文平台名与域名。工位的 `browserProfile` 留空时使用共享浏览器和 `browser:default` 锁。设置 `none` 可禁用浏览器。具名档案优先选择专门配置的 `browser:<name>` MCP。标准 browser-use 配置可在持锁后按档案分配 CDP 地址、独立 Chrome 目录、守护进程名和运行目录。直连 API 任务仅使用内置工具。
 
 #### 工具预算、工作授权和平台进度
 
@@ -87,7 +87,8 @@ flowchart LR
 - [邮箱适配器](../src/adapters/email/email-inbox.ts) 只读打开收件箱。服务器未提供有效的 `UIDNEXT` 时，仅查询最新邮件的 UID。首次连接或 `UIDVALIDITY` 改变时建立基线，不把历史邮件重发。删信不回退同步位置。邮箱标识不可信、分页不完整或读取失败时保留原进度。
 - 内置邮箱巡检遇到暂时性连接错误，会从同一进度重新连接一次。认证错误直接告警。每个邮箱独立读取，其他邮箱有新邮件时仍报告失败账号。脚本巡检按原计划和审批规则重查，不在同一轮重复执行。
 - [巡检调度器](../src/runtime/workstream-monitor.ts) 用 `seen_signals` 的 `monitor-health:<slug>` 记录故障对象的摘要，独立于业务游标。首次故障和新增故障触发告警，故障持续期间不重复发送，全部恢复后通知一次。告警无需创建模型任务，经 [工作通知模块](../src/runtime/workstream-notices.ts) 写入主对话并推送到已启用的通知渠道。主对话暂时写入失败时，本进程下一轮只补写缺失记录。
-- [通知投递](../src/runtime/notice-delivery.ts) 按接收端指纹持久化投递进度。明确失败从一分钟起退避，最长一小时，已受理通道跳过。请求超时或重启前仍在发送的请求标为待确认，不自动重发。未启用通道时仅本地展示。
+- [通知投递](../src/runtime/notice-delivery.ts) 按接收端指纹持久化投递进度。缺少凭据、永久拒绝或达到 6 次尝试时转为本地展示，429 和暂时性错误指数退避。已成功的通道不会重发。超时或中途重启造成的未知结果保留待确认。静默时段的待发项持久化，投递入队时同时保存 24 小时冷却和 UTC 每日普通信号配额。
+- 工位定时以 `seen_signals` 的 `topic:ws:<slug>` 记录为准。显式时区转换为 UTC，按毫秒判断到期。暂停或手动模式保留定时，完成或归档取消定时。旧 Markdown 的 `wakeAt` 只提示未登记，避免补跑历史操作。
 
 ### 2.3 任务执行与工具契约
 - 内部工具参数采用强类型 `ToolParamField`（[src/contracts/runtime-ports.ts](../src/contracts/runtime-ports.ts)），在 `adapters/capabilities/internal-tools.ts` 转为 Zod Schema 供 MCP 使用，在 `adapters/engines/llm/model-provider-engine.ts` 转为 `jsonSchema()` 供 Vercel AI SDK 使用，零 `as` 强转、零跨层泄漏。
@@ -122,3 +123,14 @@ flowchart LR
 - `PUT /api/models/routes` 按配置修订号一次提交两项默认和稀疏的工位分配。一般设置接口不能改写分配。登录完成只创建独立档案。连接验证、改名和后台分配不会清空其他工位的对话。
 - [运行时路由](../src/runtime/model-routing.ts) 解析单次指定、工位指定和全局默认。仅受信的 Web 任务入口可在顶层提交 `modelChoice`。工具载荷里的 `_model` 由服务端剔除。去重后才生成任务快照并随原任务事务持久化。队列在取得资源锁前检查凭据版本和连接并发，版本失效转为 `needs_human_check`。纯沙箱任务跳过模型分配。
 - 热会话按工位隔离，复用时核对连接、凭据版本、模型和代理。对话仍保持单轮串行。聊天和后台会话各自在关闭时回收引擎。任务回执记录连接名、模型与选择来源。按平台推导的浏览器要求与 MCP 实际传输能力同时满足后才允许执行。
+
+## WSL 运行与发布
+
+默认浏览器在 WSL 的 9222 端口接收请求，转交给 Windows 本机的 9223 端口。[用户服务单元](../scripts/wsl-cdp-bridge.service) 使用主机已安装的 `~/.local/bin/wsl_proxy_bridge.py`。在 windows-host 模式下，具名浏览器首次使用时通过相同的主机组件建立一对回环端口（19100–21099）。档案目录与默认目录分开，端口冲突或 Chrome 返回的实际目录不匹配时会停止接入。首次使用需要单独登录。
+
+发布前检查服务空闲、无待审批和未提交回执，并在私有目录保存数据库快照。生产目录使用完整的 Git 检出，保留独立的 `workspace/`。部署必须以已验证的上一版本为新提交第一父提交。每个待部署提交先在独立检出完成构建和回归。
+
+1. 记下旧进程 `GET /api/health` 的 `X-Kith-Boot-Id`。核对运行版本和 `.kith-stable-commit`，确认它们都指向上个稳定提交。
+2. 空闲停服后从已验证提交更新 Git 检出和构建产物，稳定标记保持原值。执行 `node scripts/verify-release.mjs check "$candidate" "$stable"`。参数均为完整提交哈希。
+3. 启动系统托管的 watchdog。启动失败时它会检查第一父提交和受跟踪文件，在满足条件时回滚并重新编译。涉及不兼容数据库或依赖变更的版本需另行规划恢复，代码回滚不操作工作区。
+4. 就绪后执行 `node scripts/verify-release.mjs promote "$candidate" "$stable" "$previousBoot"`。脚本确认启动标识变化、连续 11 秒健康、版本与干净状态未变，随后原子更新稳定标记。回滚或中途重启时保留旧标记。

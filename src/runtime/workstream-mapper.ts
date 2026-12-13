@@ -1,19 +1,13 @@
-import { profileName } from './platform-catalog.js';
+import { wakeInstant } from '../contracts/wakeup.js';
+import { profileName } from '../contracts/browser-profiles.js';
 import { createHash } from 'node:crypto';
-import type {
-  ProactiveStateRecord,
-  SkillSummary,
-  UpdateWorkstreamInput,
-  WorkstreamAutonomy,
-  WorkstreamPhase,
-  WorkstreamRecord,
-  WorkstreamStatus,
-} from '../contracts/runtime-types.js';
+import type { ProactiveStateRecord, SkillSummary } from '../contracts/runtime-types.js';
+import type { UpdateWorkstreamInput, CreateWorkstreamInput, WorkstreamAutonomy, WorkstreamPhase, WorkstreamRecord, WorkstreamStatus } from '../contracts/workstream-types.js';
 import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry, WorkstreamMetaRow, WorkstreamRuns } from '../contracts/ports.js';
 import { extractProjectSections, parseFrontmatter, serializeFrontmatter } from '../domain/memory/frontmatter.js';
 
 const VALID_STATUSES = new Set<WorkstreamStatus>(['active', 'paused', 'done', 'archived']);
-export const VALID_AUTONOMY = new Set<WorkstreamAutonomy>(['full', 'draft', 'manual']);
+const VALID_AUTONOMY = new Set<WorkstreamAutonomy>(['full', 'draft', 'manual']);
 export const STATUS_ORDER: Record<WorkstreamStatus, number> = { active: 0, paused: 1, done: 2, archived: 3 };
 
 const STOP_WORDS = new Set([
@@ -50,33 +44,25 @@ function matchesKeywords(text: string, keywords: string[]): boolean {
   );
 }
 
-function resolveWakeupForWorkstream(
-  slug: string,
-  keywords: string[],
-  topics: ProactiveStateRecord[]
-): WorkstreamRecord['nextWakeup'] {
-  const matches: Array<{ topicKey: string; wakeAtIso: string; note: string }> = [];
-  for (const t of topics) {
-    if (!t.wakeWhen) continue;
-    try {
-      const parsed = JSON.parse(t.wakeWhen) as { note?: string; wakeAtIso?: string };
-      const topicKey = t.signalKey.replace(/^topic:/, '');
-      const hit = topicKey === `ws:${slug}` || topicKey === slug || matchesKeywords(`${topicKey} ${parsed.note ?? ''}`, keywords);
-      if (parsed.wakeAtIso && hit) matches.push({ topicKey, wakeAtIso: parsed.wakeAtIso, note: parsed.note ?? '' });
-    } catch {
-      // Ignore malformed wakeup payload.
-    }
-  }
-  return matches.sort((a, b) => a.wakeAtIso.localeCompare(b.wakeAtIso))[0] ?? null;
+export function workstreamTimer(slug: string, topics: ProactiveStateRecord[]): WorkstreamRecord['nextWakeup'] {
+  const topicKey = 'ws:' + slug;
+  const raw = topics.find(t => t.signalKey === 'topic:' + topicKey)?.wakeWhen;
+  if (!raw) return null;
+  try {
+    const wake = JSON.parse(raw);
+    if (typeof wake.note !== 'string') return null;
+    return { topicKey, wakeAtIso: wakeInstant(wake.wakeAtIso), note: wake.note };
+  } catch { return null; }
 }
 
-export function documentRevision(entry: ProjectMemoryEntry): string {
-  return createHash('sha256').update(entry.updatedAt).update(entry.content).digest('hex');
+export function documentRevision(entry: ProjectMemoryEntry, timer: WorkstreamRecord['nextWakeup']): string {
+  return createHash('sha256').update(entry.updatedAt).update(entry.content).update(JSON.stringify(timer ?? null)).digest('hex');
 }
 
 export function applyWorkstreamPatchMarkdown(rawContent: string, patch: UpdateWorkstreamInput): string {
   const parsed = parseFrontmatter(rawContent);
   const meta = { ...parsed.meta };
+  if (patch.wakeAt !== undefined || patch.status === 'archived' || patch.status === 'done') delete meta.wakeAt;
   if (patch.status && VALID_STATUSES.has(patch.status)) meta.status = patch.status;
   if (patch.autonomy && VALID_AUTONOMY.has(patch.autonomy)) meta.autonomy = patch.autonomy;
   if (patch.waitFor !== undefined) meta.waitFor = patch.waitFor.trim().replace(/[\r\n]+/g, ' ');
@@ -154,13 +140,15 @@ export function buildWorkstreamRecord(
   const row = extractWorkstreamMetaRow(entry);
   const { title, focus, progress, nextStep, status, autonomy } = row;
 
-  const nextWakeup = resolveWakeupForWorkstream(row.slug, row.keywords, topics);
+  const nextWakeup = workstreamTimer(row.slug, topics);
+  const unregistered = !nextWakeup && (row.waitFor === 'time' || !!parseFrontmatter(entry.content).meta.wakeAt);
+  const missingTimer = unregistered && (!row.waitFor || row.waitFor === 'time');
   const phase: WorkstreamPhase =
     status === 'done' || status === 'archived'
       ? 'done'
       : runs.running
         ? 'running'
-        : row.waitFor === 'user'
+        : row.waitFor === 'user' || missingTimer
           ? 'waiting_user'
           : row.waitFor === 'circuit_open'
             ? 'circuit_open'
@@ -175,8 +163,8 @@ export function buildWorkstreamRecord(
     status,
     autonomy,
     phase,
-    waitFor: row.waitFor,
-    waitReason: row.waitReason,
+    waitFor: missingTimer && row.waitFor === 'time' ? 'user' : row.waitFor,
+    waitReason: unregistered ? [row.waitReason, '定时未登记，请在编辑中重新选择唤醒时间。'].filter(Boolean).join(' · ') : row.waitReason,
     monitor: row.monitor,
     monitorIntervalSec: row.monitorIntervalSec,
     monitorNetwork: row.monitorNetwork,
@@ -190,7 +178,7 @@ export function buildWorkstreamRecord(
     artifactDir: row.artifactDir,
     skillIds: row.skillIds,
     keywords: row.keywords,
-    revision: documentRevision(entry), rawContent: entry.content,
+    revision: documentRevision(entry, nextWakeup), rawContent: entry.content,
     updatedAt: latestRunAt > entry.updatedAt ? latestRunAt : entry.updatedAt,
     activeRunCount: runs.active,
     failedRunCount: runs.failed,
@@ -207,4 +195,36 @@ export function buildWorkstreamRecord(
     ),
     nextWakeup,
   };
+}
+
+const CREATE_FRONTMATTER_ORDER = [
+  'status', 'autonomy', 'platform', 'cadence',
+  'artifactDir', 'monitor', 'monitorIntervalSec', 'monitorNetwork', 'maxTurnsPerBurst',
+];
+
+export function newWorkstreamDocument(input: CreateWorkstreamInput, title: string) {
+  const meta: Record<string, string> = {
+    status: 'active',
+    autonomy: input.autonomy && VALID_AUTONOMY.has(input.autonomy) ? input.autonomy : 'full',
+  };
+  const platforms = (input.platforms ?? []).map((s) => s.trim()).filter(Boolean);
+  if (platforms.length) meta.platform = platforms.join(', ');
+  if (input.browserProfile) meta.browserProfile = profileName(input.browserProfile);
+  if (input.cadence?.trim()) meta.cadence = input.cadence.trim();
+  if (input.artifactDir?.trim()) meta.artifactDir = input.artifactDir.trim();
+  if (input.monitor?.trim()) meta.monitor = input.monitor.trim();
+  if (typeof input.monitorIntervalSec === 'number' && Number.isFinite(input.monitorIntervalSec)) {
+    meta.monitorIntervalSec = String(Math.max(60, Math.round(input.monitorIntervalSec)));
+  }
+  if (typeof input.monitorNetwork === 'boolean') {
+    meta.monitorNetwork = input.monitorNetwork ? 'true' : 'false';
+  }
+  if (typeof input.maxTurnsPerBurst === 'number' && Number.isFinite(input.maxTurnsPerBurst)) {
+    meta.maxTurnsPerBurst = String(Math.min(20, Math.max(1, Math.round(input.maxTurnsPerBurst))));
+  }
+
+  const goal = input.goal?.trim() || '- 待补充长期目标与交付标准。';
+  const next = input.nextStep?.trim() || '1. 在对话中推进首个阶段目标。';
+  const body = `# ${title}\n\n## 目标与定位\n${goal}\n\n## 当前进展\n- 已创建长期工作档案，等待启动。\n\n## 下一步\n${next}\n`;
+  return serializeFrontmatter(meta, CREATE_FRONTMATTER_ORDER) + body;
 }

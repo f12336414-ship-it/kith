@@ -1,14 +1,14 @@
 import type { ApprovalPolicy, InternalToolName } from '../contracts/permissions.js';
 import { ApprovalTickets } from './approval-tickets.js';
 import { randomUUID } from 'node:crypto';
-import path from 'node:path';
+import { formatApprovalTitle } from './approval-title.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { EventBusPort } from '../contracts/events.js';
 import type { ApprovalRepo, NotifierPort, TaskRepo } from '../contracts/ports.js';
 import type { ApprovalRecord } from '../contracts/runtime-types.js';
 import type { PermissionDecision, PermissionRequest, TaskRecord } from '../contracts/types.js';
 import { redactJson, redactSecrets } from '../kernel/dlp.js';
-import { decideTaskPermission, extractCommandText, extractTargetPaths, internalToolName } from './permission-policy.js';
+import { decideTaskPermission, internalToolName } from './permission-policy.js';
 import { ResourceLockManager } from './resource-lock.js';
 import type { TaskPlatforms } from './task-platforms.js';
 
@@ -34,27 +34,6 @@ const ALLOW_OPTIONS = [
   { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
 ];
 const cancelled = (reason: string): PermissionDecision => ({ outcome: 'cancelled', reason });
-
-function formatApprovalTitle(reason: string, req: PermissionRequest, workspaceDir?: string): string {
-  const tool = internalToolName(req.toolName);
-  const raw = req.rawInput as Record<string, unknown> | undefined;
-  let label = extractCommandText(req);
-  if (tool === 'kith_sandbox_exec' && typeof raw?.workDir === 'string') {
-    const dir = workspaceDir && path.isAbsolute(raw.workDir) ? path.relative(workspaceDir, raw.workDir) : raw.workDir;
-    label = `${raw.allowNetwork ? 'net=ON' : 'net=OFF'} | dir=${dir.replace(/\\/g, '/')} | ${label}`;
-  } else if (tool === 'kith_send_email') {
-    const recipients = ['to', 'cc'].flatMap((field) => Array.isArray(raw?.[field]) ? raw[field].map(String) : []);
-    if (Array.isArray(raw?.bcc) && raw.bcc.length) recipients.push('密送 ' + raw.bcc.length + ' 人');
-    label = `${String(raw?.account ?? '默认邮箱')} → ${recipients.join(', ')} | 主题: ${String(raw?.subject ?? '')}`;
-  } else if (tool === 'kith_action_reconcile') {
-    label = [raw?.actionId, raw?.status, raw?.note].join(' · ');
-  } else if (tool === 'kith_register_l2_tool') {
-    label = `${String(raw?.toolName ?? '')}/${String(raw?.scriptFilename ?? '')} | ${String(raw?.testCommand ?? '')}`;
-  } else if (req.kind && ['edit', 'move', 'delete', 'read', 'search'].includes(req.kind)) {
-    label = extractTargetPaths(req) || label;
-  }
-  return `[${reason}] ${redactSecrets(label).replace(/\s+/g, ' ').trim().slice(0, 180)}`;
-}
 
 export class TaskApprovalGate {
   private readonly waiters = new Map<string, PendingWaiter>();

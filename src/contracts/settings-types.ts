@@ -41,6 +41,17 @@ export interface RadarConfig {
 
 export type QqBotMode = 'websocket' | 'webhook';
 
+export const DEFAULT_QQBOT_CONFIG: QqBotConfig = {
+  enabled: false,
+  mode: 'websocket',
+  appId: '',
+  appSecretName: 'QQBOT_APP_SECRET',
+  sandbox: false,
+  allowedOpenIds: [],
+  allowGroupAt: false,
+  notifyEnabled: true,
+};
+
 export interface QqBotConfig {
   enabled: boolean;
   mode: QqBotMode;

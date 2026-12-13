@@ -1,11 +1,5 @@
 import type { ArtifactStorePort, SkillLoaderPort } from '../../contracts/ports.js';
-import type {
-  CreateWorkstreamInput,
-  UpdateWorkstreamInput,
-  WorkstreamAutonomy,
-  WorkstreamDetailRecord,
-  WorkstreamRecord,
-} from '../../contracts/runtime-types.js';
+import type { CreateWorkstreamInput, UpdateWorkstreamInput, WorkstreamAutonomy, WorkstreamDetailRecord, WorkstreamRecord } from '../../contracts/workstream-types.js';
 import type { MemoryHistoryEntry } from '../../contracts/settings-types.js';
 import type { LessonRecord, MemorySearchHit, TaskRecord } from '../../contracts/types.js';
 import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
@@ -144,6 +138,7 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
           const workstream = deps.workstreams.createWorkstream({
             title: String(body.title ?? ''),
             slug: typeof body.slug === 'string' ? body.slug : undefined,
+            wakeAt: typeof body.wakeAt === 'string' ? body.wakeAt : undefined,
             browserProfile: typeof body.browserProfile === 'string' ? body.browserProfile : undefined,
             platforms: Array.isArray(body.platforms) ? body.platforms.map(String) : undefined,
             cadence: typeof body.cadence === 'string' ? body.cadence : undefined,

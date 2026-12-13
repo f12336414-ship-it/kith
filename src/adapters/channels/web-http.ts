@@ -115,16 +115,16 @@ export function isAllowedLoopbackHost(hostHeader: string | undefined, boundPort:
   }
 }
 
-export function isAllowedOrigin(req: IncomingMessage, boundPort: number): boolean {
+export function isAllowedOrigin(req: IncomingMessage, boundPort: number, required = false): boolean {
   const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
   if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
     return false;
   }
   const origin = req.headers.origin;
-  if (!origin) return true;
+  if (!origin) return !required;
   try {
     const parsed = new URL(origin);
-    if (parsed.protocol !== 'http:') return false;
+    if (parsed.protocol !== 'http:' || parsed.origin !== origin || parsed.host !== req.headers.host?.toLowerCase()) return false;
     if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
     const effectivePort = parsed.port ? Number(parsed.port) : 80;
     if (boundPort > 0 && effectivePort !== boundPort) return false;
@@ -134,7 +134,7 @@ export function isAllowedOrigin(req: IncomingMessage, boundPort: number): boolea
   }
 }
 
-export function hasValidSessionToken(req: IncomingMessage, expectedToken: string): boolean {
+export function hasApiToken(req: IncomingMessage, expectedToken: string): boolean {
   const auth = req.headers.authorization;
   if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
     if (safeTokenEquals(auth.slice(7).trim(), expectedToken)) return true;
@@ -143,8 +143,11 @@ export function hasValidSessionToken(req: IncomingMessage, expectedToken: string
   if (typeof headerToken === 'string' && safeTokenEquals(headerToken.trim(), expectedToken)) {
     return true;
   }
-  const cookies = parseCookies(req.headers.cookie);
-  return safeTokenEquals(cookies[SESSION_COOKIE_NAME], expectedToken);
+  return false;
+}
+
+export function browserToken(req: IncomingMessage): string {
+  return parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME] ?? '';
 }
 
 export function decodePathParam(segment: string): string {
@@ -159,6 +162,6 @@ export function isMutatingMethod(method: string): boolean {
   return MUTATING_METHODS.has(method.toUpperCase());
 }
 
-export function makeSessionCookie(token: string): string {
-  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`;
+export function makeSessionCookie(token: string, seconds: number): string {
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Max-Age=${seconds}; Path=/`;
 }

@@ -1,8 +1,10 @@
+import { startBackgroundJobs } from './runtime/background-jobs.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CdpLiveView } from './adapters/browser/cdp-live-view.js';
-import { LocalBrowserLauncher } from './adapters/browser/local-browser-launcher.js';
+import { BrowserProfiles } from './adapters/browser/browser-profiles.js';
+import { parseWorkstreamScopeSlug } from './contracts/context-types.js';
 import { probeBrowserSiteSessions } from './adapters/browser/site-session-probe.js';
 import { createInternalToolSpecs, listTaskToolNames, toCapabilityDescriptors } from './adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
@@ -11,9 +13,8 @@ import { ExternalMcpManager } from './adapters/capabilities/mcp-manager.js';
 import { SkillLoader } from './adapters/capabilities/skill-loader.js';
 import { CompositeNotifier, ImNotifier } from './adapters/channels/im-notifier.js';
 import { bindImChannelRoutes } from './adapters/channels/im-routes.js';
-import { QqBotChannel } from './adapters/channels/qqbot-channel.js';
-import { QqQrBindManager } from './adapters/channels/qqbot-qr.js';
 import { ToastNotifier } from './adapters/channels/toast-notifier.js';
+import { WebSessions } from './adapters/channels/web-sessions.js';
 import { WebChannel } from './adapters/channels/web-channel.js';
 import { createAuthSettingsRoutes } from './adapters/channels/web-routes-auth-settings.js';
 import { createBrowserRoutes } from './adapters/channels/web-routes-browser.js';
@@ -22,10 +23,10 @@ import { EmailAccounts } from './adapters/config/email-accounts.js';
 import { createEmailRoutes } from './adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from './adapters/channels/web-routes-knowledge.js';
 import { createOpsRoutes } from './adapters/channels/web-routes-ops.js';
-import { WeixinChannel } from './adapters/channels/weixin-channel.js';
 import { inspectAuthStatus, probeUpstreamNetwork } from './adapters/config/auth-inspector.js';
 import { OAuthManager } from './adapters/config/oauth-manager.js';
-import { DEFAULT_QQBOT_CONFIG, SettingsStore } from './adapters/config/settings-store.js';
+import { createImChannels } from './adapters/channels/im-channels.js';
+import { SettingsStore } from './adapters/config/settings-store.js';
 import { createEngineFactory } from './adapters/engines/engine-factory.js';
 import { createModelRoutes } from './adapters/channels/web-routes-models.js';
 import { ModelRouter, modelAdmission } from './runtime/model-routing.js';
@@ -75,7 +76,7 @@ async function bootstrap(): Promise<void> {
   const eventBus = new EventBus();
   const routes: ConstructorParameters<typeof WebChannel>[1] = [];
   let ready = false;
-  const webChannel = new WebChannel(WEB_DIR, routes, eventBus, { getHealthStatus: () => getStatus(), isReady: () => ready });
+  const webChannel = new WebChannel(WEB_DIR, routes, eventBus, { sessions: new WebSessions(WORKSPACE_DIR), getHealthStatus: () => getStatus(), isReady: () => ready });
   await webChannel.start();
   const releaseLease = acquireWorkspaceLease(WORKSPACE_DIR);
   const storage = createSqliteStorage(path.join(WORKSPACE_DIR, 'kith.db'), WORKSPACE_DIR, { sanitize: redactSecrets, projectSlug });
@@ -115,8 +116,16 @@ async function bootstrap(): Promise<void> {
     schedule: storage.schedule, proactiveRepo: storage.proactive, sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, eventBus,
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));
-  const browserLauncher = new LocalBrowserLauncher(WORKSPACE_DIR, undefined, () => settings.get().network.proxyUrl);
-  const loginPrompts = new LoginPromptManager(browserLauncher, secrets, notifier, eventBus, undefined, settings);
+  const browsers = new BrowserProfiles(WORKSPACE_DIR, () => settings.get().network.proxyUrl);
+  const browserLauncher = browsers.get();
+  const forScope = (scope: string) => {
+    const slug = parseWorkstreamScopeSlug(scope);
+    if (!slug) return browserLauncher;
+    const ws = storage.workstreams.getBySlug(slug);
+    if (!ws) throw new Error('工位不存在');
+    return browsers.get(ws.browserProfile);
+  };
+  const loginPrompts = new LoginPromptManager(forScope, secrets, notifier, eventBus, undefined, settings);
   const chatContext = new ChatContextManager({
     messageRepo: storage.messages, maintenance: storage.maintenance,
     workstreams,
@@ -174,18 +183,9 @@ async function bootstrap(): Promise<void> {
     sendSystemFollowup: (prompt, historyContent, { scopeId, taskId }) => chatLane.sendMessage(prompt, { scopeId, taskId, systemTrigger: true, historyContent }),
     deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus }, receipt, raw),
   });
-  const qqBotChannel = new QqBotChannel({ settings, secrets, sendMessage: (t) => chatLane.sendMessage(t, { scopeId: 'main' }), stopActive: () => chatLane.stopActive('main') });
-  const qqQrBind = new QqQrBindManager({
-    onBound: async (appId, secret) => {
-      const cur = settings.get();
-      const prev = cur.im.qqBot ?? DEFAULT_QQBOT_CONFIG;
-      secrets.set(prev.appSecretName || 'QQBOT_APP_SECRET', secret);
-      settings.update({ im: { ...cur.im, qqBot: { ...prev, enabled: true, mode: 'websocket', allowedOpenIds: prev.appId === appId ? prev.allowedOpenIds : [], appId } } });
-      await qqBotChannel.reload();
-    },
-  });
-  const weixinChannel = new WeixinChannel({
-    workspaceDir: WORKSPACE_DIR, settings, secrets, sendMessage: (t, requestId) => chatLane.sendMessage(t, { scopeId: 'main', requestId }), stopActive: () => chatLane.stopActive('main'),
+  const { qqBotChannel, qqQrBind, weixinChannel } = createImChannels({
+    workspaceDir: WORKSPACE_DIR, settings, secrets, stopActive: () => chatLane.stopActive('main'),
+    sendMessage: (text, requestId) => chatLane.sendMessage(text, { scopeId: 'main', requestId }),
   });
   notifier.add(qqBotChannel);
   notifier.add(weixinChannel);
@@ -199,6 +199,11 @@ async function bootstrap(): Promise<void> {
   });
   const taskLane = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
+    launchProfile: async name => {
+      const launcher = browsers.get(name);
+      if (!await launcher.ensureRunning()) throw new Error('独立浏览器未就绪，请核对档案和本机桥接服务');
+      return launcher.cdpUrl;
+    },
     admission: (task, active) => modelAdmission(settings.get().models, task, active),
     engine: taskEngine, sandbox, capabilityServer: mcpServer, externalMcps, skills: skillLoader,
     memory, workstreams, messageRepo: storage.messages, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate, observability,
@@ -215,10 +220,7 @@ async function bootstrap(): Promise<void> {
     await proactive.ingestSignal(sig);
   });
   signalWatcher.start();
-  const unsubChatDone = eventBus.on('chat.done', (ev) => proactive.onChatTurnFinished(ev.content));
-  const unsubTaskDone = eventBus.on('task.completed', () => {
-    void proactive.checkTransitionWindow().catch(() => console.warn('[kith] Wakeup deferred'));
-  });
+  const stopJobs = startBackgroundJobs(eventBus, proactive, workstreamRuntime, storage);
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
   routes.push(
     createChatTaskRoutes({
@@ -257,7 +259,8 @@ async function bootstrap(): Promise<void> {
       onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },
     }),
     createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: emailService }),
-    createBrowserRoutes(new CdpLiveView(browserLauncher)),
+    createBrowserRoutes(params => new CdpLiveView(params.has('login')
+      ? loginPrompts.browserFor(params.get('login')!) : forScope(params.get('scope') || 'main'))),
     bindImChannelRoutes({ qqBot: qqBotChannel, qqQrBind, weixin: weixinChannel }),
   );
   ready = true;
@@ -266,20 +269,10 @@ async function bootstrap(): Promise<void> {
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (authService.getAuthStatus().authorized) chatLane.warmUp();
   browserLauncher.warmUp();
-  const maintenanceTimer = setInterval(() => {
-    try { storage.maintenance.runMaintenance(); storage.archive.archiveOlderThan(90); } catch {}
-  }, 12 * 60 * 60 * 1000);
-  maintenanceTimer.unref();
-  const proactiveTimer = setInterval(() => {
-    void proactive.checkTransitionWindow().catch(() => console.warn('[kith] Wakeup deferred'));
-    void workstreamRuntime.tickMonitors().catch(() => console.warn('[kith] Monitor tick deferred'));
-  }, 60_000);
-  proactiveTimer.unref();
   const shutdown = async () => {
-    for (const timer of [maintenanceTimer, proactiveTimer]) clearInterval(timer);
-    for (const unsub of [unsubChatDone, unsubTaskDone]) unsub();
+    stopJobs();
     signalWatcher.stop();
-    for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserLauncher]) svc.dispose();
+    for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browsers]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop()]);
     storage.close();
     releaseLease();

@@ -2,6 +2,8 @@ import type { NoticeJob, NotifierPort, ProactiveRepo } from '../contracts/ports.
 import type { ProactiveItem } from '../contracts/runtime-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
+const MAX_ATTEMPTS = 6;
+
 type Store = Pick<ProactiveRepo, 'saveNotice' | 'listNotices' | 'deleteNotice'>;
 
 export class NoticeDelivery {
@@ -11,6 +13,7 @@ export class NoticeDelivery {
 
   constructor(private readonly repo: Store, private readonly notifier: NotifierPort) {
     for (const job of repo.listNotices()) {
+      if (job.deferred) continue;
       for (const [key, state] of Object.entries(job.channels)) {
         if (state === 'sending') job.channels[key] = 'uncertain';
       }
@@ -27,20 +30,26 @@ export class NoticeDelivery {
     return this.notifier.targets?.() ?? new Map([['primary', this.notifier]]);
   }
 
-  start(item: ProactiveItem): Promise<void> {
+  defer(item: ProactiveItem) {
+    item.title = redactSecrets(item.title);
+    item.body = redactSecrets(item.body);
+    this.repo.saveNotice({ item, channels: {}, attempts: 0, deferred: true, dueAt: Number.MAX_SAFE_INTEGER });
+  }
+
+  start(item: ProactiveItem, policy?: Record<string, string>): Promise<void> {
     const targets = this.targets();
     item.title = redactSecrets(item.title);
     item.body = redactSecrets(item.body);
     const job: NoticeJob = { item, channels: {}, dueAt: Date.now(), attempts: 0 };
     for (const key of targets.keys()) job.channels[key] = 'pending';
-    this.repo.saveNotice(job);
+    this.repo.saveNotice(job, policy);
     this.jobs.set(item.id, job);
     return this.deliver(job);
   }
 
   async retry(now: number): Promise<void> {
     for (const job of this.jobs.values()) {
-      if (job.dueAt <= now && job.item.status === 'queued') await this.deliver(job);
+      if (job.dueAt <= now && job.item.status === 'queued') await this.deliver(job, now);
     }
   }
 
@@ -52,21 +61,26 @@ export class NoticeDelivery {
   dispose() { this.stopped = true; }
 
   private settle(job: NoticeJob): void {
+    if (job.attempts >= MAX_ATTEMPTS) {
+      for (const key of Object.keys(job.channels)) {
+        if (job.channels[key] === 'pending') job.channels[key] = 'failed';
+      }
+    }
     const statuses = Object.values(job.channels);
     const item = job.item;
     item.status = statuses.includes('pending') ? 'queued' : statuses.includes('uncertain') ? 'uncertain'
-      : statuses.includes('sent') ? 'delivered' : 'local';
+      : statuses.includes('failed') ? 'local' : statuses.includes('sent') ? 'delivered' : 'local';
     if (item.status === 'queued' || item.status === 'uncertain') this.repo.saveNotice(job);
     else this.dismiss(item.id);
   }
 
-  private async deliver(job: NoticeJob): Promise<void> {
+  private async deliver(job: NoticeJob, now = Date.now()): Promise<void> {
     const { item, channels } = job;
     if (this.sending.has(item.id) || this.stopped) return;
     this.sending.add(item.id);
     try {
       const targets = this.targets();
-      job.dueAt = Date.now() + Math.min(3600000, 60000 * 2 ** job.attempts++);
+      job.dueAt = now + Math.min(3600000, 60000 * 2 ** job.attempts++);
       await Promise.allSettled(Object.keys(channels).map(async key => {
         if (channels[key] !== 'pending') return;
         const target = targets.get(key);
@@ -79,7 +93,7 @@ export class NoticeDelivery {
         }
         try {
           const result = await target.notify(item.title, item.body, item.urgency === 'urgent' ? 'urgent' : 'normal');
-          channels[key] = result === 'skipped' || result === 'uncertain' ? result : 'sent';
+          channels[key] = result === 'skipped' || result === 'uncertain' || result === 'failed' ? result : 'sent';
         } catch (err) {
           const unknown = err instanceof Error && /timeout|timed out|aborted|ECONNRESET/i.test(err.name + ' ' + err.message);
           channels[key] = unknown ? 'uncertain' : 'pending';

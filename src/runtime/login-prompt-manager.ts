@@ -1,3 +1,4 @@
+import { targetsLocalControl } from '../kernel/local-control.js';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_CHAT_SCOPE, normalizeScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
@@ -22,6 +23,7 @@ export function formatBoundSitesSummary(sites: SiteBinding[], hasSecret: (key: s
 }
 
 interface PendingEntry {
+  browser: BrowserLauncherPort;
   record: LoginRequestRecord;
   waiters: Array<(res: LoginResolveResult) => void>;
   timer?: ReturnType<typeof setTimeout>;
@@ -39,6 +41,7 @@ function toSecretPrefix(site: string, parsedUrl: URL, override?: string): string
 
 function parseHttpUrl(raw: string): URL {
   const parsed = new URL(raw.trim());
+  if (targetsLocalControl(parsed.href)) throw new Error('管理端口不可作为登录地址');
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported login URL protocol: ${parsed.protocol}`);
   }
@@ -49,13 +52,19 @@ export class LoginPromptManager {
   private readonly pending = new Map<string, PendingEntry>();
 
   constructor(
-    private readonly browser: BrowserLauncherPort,
+    private readonly browser: BrowserLauncherPort | ((scope: string) => BrowserLauncherPort),
     private readonly secrets: SecretsPort,
     private readonly notifier: NotifierPort,
     private readonly eventBus: EventBusPort,
     private readonly onUnawaitedComplete?: (record: LoginRequestRecord, result: LoginResolveResult) => void,
     private readonly settings?: SettingsPort
   ) {}
+
+  browserFor(id: string): BrowserLauncherPort {
+    const entry = this.pending.get(id);
+    if (!entry) throw new Error('登录请求已关闭');
+    return entry.browser;
+  }
 
   listPending(): LoginRequestRecord[] {
     return [...this.pending.values()].map((e) => ({ ...e.record }));
@@ -69,6 +78,7 @@ export class LoginPromptManager {
     );
     const created = !entry;
     if (!entry) {
+      const browser = typeof this.browser === 'function' ? this.browser(scopeId) : this.browser;
       const record: LoginRequestRecord = {
         id: `login_${randomUUID().slice(0, 8)}`,
         scopeId,
@@ -76,13 +86,13 @@ export class LoginPromptManager {
         url: parsed.toString(),
         reason: input.reason.trim() || '需要完成网站登录后继续操作',
         secretPrefix: toSecretPrefix(input.site, parsed, input.secretPrefix),
-        cdpUrl: this.browser.cdpUrl,
+        cdpUrl: browser.cdpUrl,
         browserReady: false,
         browserMessage: '点击「重连 / 切换页面」打开目标站点，或填写可选凭据。',
         status: 'pending',
         createdAt: new Date().toISOString(),
       };
-      entry = { record, waiters: [] };
+      entry = { record, browser, waiters: [] };
       this.pending.set(record.id, entry);
     }
     const { record } = entry;
@@ -104,7 +114,7 @@ export class LoginPromptManager {
 
   private launch(entry: PendingEntry): Promise<void> {
     if (!entry.launching) {
-      entry.launching = this.browser.openUrl(entry.record.url).then((launch) => {
+      entry.launching = entry.browser.openUrl(entry.record.url).then((launch) => {
         entry.record.browserReady = launch.launched;
         entry.record.browserMessage = launch.message;
         entry.record.browserTargetId = launch.targetId;
@@ -130,7 +140,7 @@ export class LoginPromptManager {
     if (entry.completing) throw new Error('正在确认同一个登录请求，请稍候。');
     entry.completing = true;
     try {
-      const browserConnected = await this.browser.isRunning();
+      const browserConnected = await entry.browser.isRunning();
       if (this.pending.get(id) !== entry) return null;
       const fields: Array<[string | undefined, string]> = [
         [input.username, 'USERNAME'], [input.password, 'PASSWORD'], [input.cookie, 'COOKIE'],

@@ -1,4 +1,5 @@
-import { profileName, webPlatform } from './platform-catalog.js';
+import { profileName } from '../contracts/browser-profiles.js';
+import { webPlatform } from './platform-catalog.js';
 import type { LessonRecord } from '../contracts/types.js';
 
 export type WorkstreamNextAction =
@@ -175,4 +176,18 @@ export function extractMonitorJsonError(stdout: string): string | null {
     // Non-JSON stdout is handled elsewhere.
   }
   return null;
+}
+
+export function readStep(payloadJson: string) {
+  try {
+    const p = JSON.parse(payloadJson) as Record<string, unknown>;
+    return {
+      autonomy: p.autonomy,
+      slug: typeof p.project === 'string' ? p.project.trim() : '',
+      burstTurn: typeof p.burstTurn === 'number' ? p.burstTurn : 0,
+      retryCount: typeof p.retryCount === 'number' ? p.retryCount : 0,
+    };
+  } catch {
+    return { slug: '', burstTurn: 0, retryCount: 0 };
+  }
 }

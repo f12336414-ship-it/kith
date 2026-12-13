@@ -1,3 +1,4 @@
+import { DEFAULT_QQBOT_CONFIG } from '../../contracts/settings-types.js';
 import { DEFAULT_APPROVALS } from '../../contracts/permissions.js';
 import { approvalSettings } from './approval-settings.js';
 import { execFileSync } from 'node:child_process';
@@ -45,16 +46,6 @@ function sanitizeWeixin(base: WeixinConfig, patch?: Partial<WeixinConfig>): Weix
   };
 }
 
-export const DEFAULT_QQBOT_CONFIG: QqBotConfig = {
-  enabled: false,
-  mode: 'websocket',
-  appId: '',
-  appSecretName: 'QQBOT_APP_SECRET',
-  sandbox: false,
-  allowedOpenIds: [],
-  allowGroupAt: false,
-  notifyEnabled: true,
-};
 
 function sanitizeQqBot(base: QqBotConfig, patch?: Partial<QqBotConfig>): QqBotConfig {
   if (!patch || typeof patch !== 'object') return base;

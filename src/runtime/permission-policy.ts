@@ -1,3 +1,4 @@
+import { targetsLocalControl } from '../kernel/local-control.js';
 import { DEFAULT_APPROVALS, EDITABLE_RULES, INTERNAL_TOOLS, type ApprovalPolicy, type ApprovalRules, type InternalToolName } from '../contracts/permissions.js';
 import type { PermissionRequest } from '../contracts/types.js';
 import { projectSlug } from '../kernel/project-slug.js';
@@ -89,7 +90,8 @@ export function isL0ChatPermissionAllowed(
   const tool = internalToolName(req.toolName);
   if (tool) return INTERNAL_TOOLS[tool].lane === 'both' && allowedChatTools.has(tool);
   if (reservedTool(req.toolName)) return false;
-  if (isExactExternalMcpTool(req, allowedChatMcpServers)) return true;
+  if (targetsLocalControl(JSON.stringify(req.rawInput ?? ''))) return false;
+  if (isExactExternalMcpTool(req, allowedChatMcpServers)) return !isSensitivePathAccess(req);
   if (req.kind === 'read' || req.kind === 'search') {
     if (isSensitivePathAccess(req)) return false;
     const paths = extractTargetPathList(req);
@@ -182,6 +184,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     if (req.kind && MUTATING_KINDS.has(req.kind)) return decide('protected', '工具操作类型不匹配');
     return decide(entry.access, '保存工作区内容', tool);
   }
+  if (targetsLocalControl(JSON.stringify(req.rawInput ?? ''))) return decide('protected', '禁止直接访问本机管理端或浏览器调试端');
   if (reservedTool(req.toolName)) return decide('protected', '未注册的内部工具或错误的工具来源');
   const { workspaceDir, canonicalizePath } = ctx;
   const roots = ctx.allowedWriteRoots ?? (workspaceDir ? [workspaceDir] : []);

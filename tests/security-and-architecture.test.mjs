@@ -1,3 +1,4 @@
+import { WebSessions } from '../dist/adapters/channels/web-sessions.js';
 import { createModelRoutes } from '../dist/adapters/channels/web-routes-models.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -64,7 +65,7 @@ function rawHttpRequest(port, opts) {
   });
 }
 
-test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSRF check, JSON Content-Type, and SSE rawOutput stripping', async () => {
+test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSRF check, JSON Content-Type, and SSE rawOutput stripping', async t => {
   await withTempWs(async (ws) => {
     const bus = new EventBus();
     const settings = new SettingsStore(ws);
@@ -80,6 +81,7 @@ test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSR
       },
     });
 
+    const sessions = new WebSessions(ws, ws);
     const web = new WebChannel(
       path.resolve('web'),
       [
@@ -98,7 +100,7 @@ test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSR
         }),
       ],
       bus,
-      { port: 0, getHealthStatus: () => ({ engine: 'acp:agy', activeSessionId: null, busy: false }) }
+      { port: 0, sessions, getHealthStatus: () => ({ engine: 'acp:agy', activeSessionId: null, busy: false }) }
     );
     await web.start();
     const port = web.getPort();
@@ -129,17 +131,50 @@ test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSR
       const badHost = await rawHttpRequest(port, { method: 'GET', path: '/api/tasks', headers: { Host: `evil.com:${port}`, Authorization: `Bearer ${token}` } });
       assert.equal(badHost.status, 403);
 
-      // Visiting / mints HttpOnly SameSite=Strict session cookie that authenticates API
-      const homeRes = await fetch(`${base}/`);
-      assert.equal(homeRes.status, 200);
-      const setCookie = homeRes.headers.get('set-cookie') ?? '';
+      // Anonymous HTML must never carry privileged access.
+      for (const page of ['/', '/index.html']) {
+        const home = await fetch(base + page);
+        assert.equal(home.status, 200);
+        assert.equal(home.headers.has('set-cookie'), false);
+        assert.match(await home.text(), /npm run pair/);
+      }
+      const now = Date.now();
+      let clock = now;
+      t.mock.method(Date, 'now', () => clock);
+      const expired = sessions.issue();
+      const pair = (value, origin) => fetch(base + '/api/session/pair', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...(origin ? { Origin: origin } : {}) },
+        body: JSON.stringify({ code: value }),
+      });
+      clock += 300000;
+      assert.equal((await pair(expired, base)).status, 401);
+      const replaced = sessions.issue();
+      const code = sessions.issue();
+      assert.equal((await pair(replaced, base)).status, 401);
+      assert.equal((await pair(code)).status, 403);
+      assert.equal((await pair(code, 'http://example.invalid')).status, 403);
+      assert.equal((await pair('invalid', base)).status, 401);
+      const paired = await pair(code, base);
+      assert.equal(paired.status, 200);
+      assert.equal((await pair(code, base)).status, 401);
+      const setCookie = paired.headers.get('set-cookie') ?? '';
+      assert.match(setCookie, /Max-Age=2592000/);
       assert.match(setCookie, /kith_session=/);
       assert.match(setCookie, /HttpOnly/i);
       assert.match(setCookie, /SameSite=Strict/i);
       const cookiePair = setCookie.split(';', 1)[0];
 
+      const cookieToken = cookiePair.split('=')[1];
+      assert.notEqual(cookieToken, token);
+      assert.equal(new WebSessions(ws, ws).accepts(cookieToken), true);
+      assert.equal((await fetch(base + '/api/tasks', { headers: { Authorization: 'Bearer ' + cookieToken } })).status, 401);
+      assert.equal((await fetch(base + '/api/chat/stop', { method: 'POST', headers: { Cookie: cookiePair } })).status, 403);
       const viaCookie = await fetch(`${base}/api/tasks`, { headers: { Cookie: cookiePair } });
       assert.equal(viaCookie.status, 200);
+      const pairedPost = await fetch(base + '/api/chat/stop', {
+        method: 'POST', headers: { Origin: base, Cookie: cookiePair, 'Content-Type': 'application/json' }, body: '{}'
+      });
+      assert.equal(pairedPost.status, 200);
 
       // Cross-origin POST with valid cookie blocked with 403
       const csrfOrigin = await rawHttpRequest(port, {
@@ -180,17 +215,22 @@ test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSR
       const badParamRes = await rawHttpRequest(port, {
         method: 'POST',
         path: '/api/tasks/%E0%A4%A/cancel',
-        headers: { Host: `127.0.0.1:${port}`, Cookie: cookiePair },
+        headers: { Host: `127.0.0.1:${port}`, Cookie: cookiePair, Origin: base },
       });
       assert.equal(badParamRes.status, 400);
 
       // Non-JSON Content-Type rejected with 415
       const badCt = await fetch(`${base}/api/models/probe`, {
         method: 'POST',
-        headers: { Cookie: cookiePair, 'Content-Type': 'text/plain' },
+        headers: { Cookie: cookiePair, Origin: base, 'Content-Type': 'text/plain' },
         body: '{"kind":"acp"}',
       });
       assert.equal(badCt.status, 415);
+
+      clock += 2592000000;
+      assert.equal(new WebSessions(ws, ws).accepts(cookieToken), false);
+      assert.equal((await fetch(base + '/api/tasks', { headers: { Cookie: cookiePair } })).status, 401);
+      t.mock.restoreAll();
 
       // SSE strips rawOutput from task.completed
       const sseChunk = await new Promise((resolve, reject) => {

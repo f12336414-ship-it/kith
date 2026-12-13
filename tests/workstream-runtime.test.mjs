@@ -865,3 +865,62 @@ scenario('An ambiguous delivery remains visible across restarts and does not ret
     assert.deepEqual(h.store.proactive.listNotices(), []);
   } finally { restored.dispose(); }
 });
+
+scenario('Only the exact workstream may receive a scheduled wakeup, even with shared keywords', async h => {
+  const { workstreams, runtime, proactive, store } = h;
+  for (const slug of ['alpha', 'beta']) workstreams.createWorkstream({ slug, title: slug, platforms: ['CSDN'] });
+  workstreams.updateWorkstream('beta', { waitFor: 'time' });
+  const offset = '2026-12-13T10:55:00+08:00';
+  const paused = workstreams.updateWorkstream('alpha', { status: 'paused', wakeAt: offset, waitReason: 'CSDN' });
+  assert.equal(paused.nextWakeup.wakeAtIso, '2026-12-13T02:55:00.000Z');
+  assert.equal(workstreams.getWorkstream('beta').nextWakeup, null);
+  assert.equal(workstreams.getWorkstream('beta').phase, 'waiting_user');
+  const now = new Date(offset);
+  assert.equal(store.proactive.listDueWakeups(new Date(+now - 1).toISOString()).length, 0);
+  assert.equal(store.proactive.listDueWakeups(now.toISOString()).length, 1);
+  await proactive.checkTransitionWindow(now);
+  assert.equal(workstreams.getWorkstream('beta').totalRunCount, 0);
+  assert.equal(store.proactive.listDueWakeups(now.toISOString()).length, 1);
+  assert.equal(runtime.onWakeup({ topicKey: 'csdn', note: 'CSDN', wakeAtIso: offset }), false);
+  runtime.updateAndResume('alpha', { status: 'active' });
+  assert.equal(workstreams.getWorkstream('alpha').totalRunCount, 0);
+  await proactive.checkTransitionWindow(now);
+  await proactive.checkTransitionWindow(now);
+  assert.equal(workstreams.getWorkstream('alpha').totalRunCount, 1);
+  assert.equal(store.proactive.listDueWakeups(now.toISOString()).length, 0);
+});
+
+scenario('Scoped MCP wakeup updates the one editable timer and invalidates outdated forms', async h => {
+  const { workstreams, proactive } = h;
+  const initial = workstreams.createWorkstream({ slug: 'writer', title: 'Writer', wakeAt: '2027-03-30T00:10:00Z' });
+  const handlers = createInternalToolHandlers({
+    proactive, tasks: { inspectTask: () => ({ scopeId: 'ws:writer' }) },
+    getActiveWorkstreamSlug: () => 'other',
+  });
+  const ctx = { taskId: 'task' };
+  const input = { topicKey: 'daily', note: 'Review', wakeAtIso: '2027-03-30T10:15:00+08:00' };
+  await assert.rejects(handlers.scheduleWakeup({ ...input, topicKey: 'ws:other' }, ctx), /当前工位/);
+  const result = await handlers.scheduleWakeup(input, ctx);
+  assert.equal(result.topicKey, 'ws:writer');
+  assert.equal(result.wakeAtIso, '2027-03-30T02:15:00.000Z');
+  assert.throws(() => workstreams.updateWorkstream('writer', { revision: initial.revision, wakeAt: null }), /刷新/);
+  const current = workstreams.getWorkstream('writer');
+  assert.equal(current.nextWakeup.wakeAtIso, result.wakeAtIso);
+  assert.doesNotMatch(current.rawContent, /wakeAt:/);
+  assert.throws(() => workstreams.updateWorkstream('writer', { wakeAt: '2027-02-30T01:00:00Z' }), /唤醒时间/);
+  assert.equal(workstreams.updateWorkstream('writer', { revision: current.revision, wakeAt: null }).nextWakeup, null);
+});
+
+scenario('A missing timer cannot silently strand an automatic worker or replay a frontmatter date', async h => {
+  const { mem, runtime, store, workstreams, bus } = h;
+  mem.writeProject('legacy', '---\nstatus: active\nautonomy: full\nwakeAt: 2026-01-01T01:00:00+08:00\n---\n# Legacy');
+  assert.match(workstreams.getWorkstream('legacy').waitReason, /未登记/);
+  assert.equal(store.proactive.listDueWakeups(new Date().toISOString()).length, 0);
+  const { task } = runtime.triggerStep('legacy', { source: 'user', summary: 'review' });
+  store.tasks.updateStatus(task.id, 'done');
+  bus.emit('task.completed', {
+    receipt: { taskId: task.id, status: 'done', summary: 'pause', finishedAt: new Date().toISOString() },
+    rawOutput: wrapNext('pause', { action: 'wait', waitFor: 'time', reason: 'missing', wakeAtIso: 'unparsable' }),
+  });
+  assert.equal(workstreams.getWorkstream('legacy').waitFor, 'user');
+});

@@ -1,11 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { SystemSandbox, type SystemSandboxRun } from './system-sandbox.js';
 import type { ApprovalRepo, NotifierPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, TaskRepo, TaskCancellation } from '../contracts/ports.js';
 import type { ApprovalRecord } from '../contracts/runtime-types.js';
 import type { TaskQueueProfile, PlatformStep, TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import { ResourceLockManager } from './resource-lock.js';
 import { TaskApprovalGate, type ActiveTaskContext } from './task-approval-gate.js';
-import { executeSandboxTask, executeWorkerTask, type WorkerServices, type TaskOutcome } from './task-executors.js';
+import { executeSandboxTask } from './sandbox-executor.js';
+import { executeWorkerTask, type WorkerServices, type TaskOutcome } from './task-executors.js';
 import { persistOutcome, recordFailure } from './task-finalization.js';
 import { taskResources } from './task-resources.js';
 import { prepareTask } from './workstream-context.js';
@@ -23,13 +24,9 @@ interface TaskLaneDeps extends WorkerServices {
 interface RunningTask extends ActiveTaskContext {
   controller: AbortController;
   servers: ReturnType<typeof taskResources>['servers'];
+  managedBrowser?: ReturnType<typeof taskResources>['managedBrowser'];
   completion?: Promise<void>;
   acceptingTools: boolean;
-}
-interface SystemSandboxRun {
-  request: SandboxExecRequest;
-  resolve: (result: SandboxExecResult) => void;
-  reject: (error: Error) => void;
 }
 const PROFILE_LIMITS: Record<TaskQueueProfile, number> = { fast: 4, workspace: 2, heavy: 1 };
 const TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled']);
@@ -37,7 +34,7 @@ const errorMessage = (err: unknown) => redactSecrets(err instanceof Error ? err.
 
 export class TaskLaneManager {
   private readonly running = new Map<string, RunningTask>();
-  private readonly systemRuns = new Map<string, SystemSandboxRun>();
+  private readonly systemRuns: SystemSandbox;
   private readonly gate: TaskApprovalGate;
   private readonly unsubs: Array<() => void>;
   private readonly heartbeat: NodeJS.Timeout;
@@ -46,6 +43,7 @@ export class TaskLaneManager {
   private kicking = false;
   private disposed = false;
   constructor(private readonly deps: TaskLaneDeps) {
+    this.systemRuns = new SystemSandbox(deps.taskRepo, () => this.kick(), id => this.cancelTask(id));
     this.gate = deps.approvalGate ??
       new TaskApprovalGate(deps.taskRepo, deps.approvalRepo, deps.locks, deps.notifier, deps.eventBus, deps.workspaceDir, deps.canonicalizePath);
     this.gate.bindActiveTaskLookup((taskId) => this.running.get(taskId));
@@ -128,7 +126,7 @@ export class TaskLaneManager {
         }
         const controller = new AbortController();
         const attempt: RunningTask = {
-          task, servers, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
+          task, servers, managedBrowser: resources.managedBrowser, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
           traceEvents: [{ step: 'start', at: new Date().toISOString(), resourceKeys: keys }],
           allowedWriteRoots: [this.deps.workspaceDir],
           onLocksReleased: () => this.kick(),
@@ -136,7 +134,7 @@ export class TaskLaneManager {
         this.running.set(task.id, attempt);
         counts[task.queueProfile] += 1;
         attempt.completion = Promise.resolve().then(() => this.runTask(attempt)).catch((err) => {
-          this.rejectSystemRun(task.id, errorMessage(err));
+          this.systemRuns.reject(task.id, errorMessage(err));
           console.error('[kith] Task execution could not be finalized:', task.id, errorMessage(err));
         });
         this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'running', summary: 'Started worker execution.' });
@@ -149,26 +147,7 @@ export class TaskLaneManager {
   }
   async runSystemSandbox(req: SandboxExecRequest, source: 'doctor' | 'monitor'): Promise<SandboxExecResult> {
     if (this.disposed || this.pauseCount) throw new Error('Task lane is stopping.');
-    req.signal?.throwIfAborted();
-    const id = 'system_' + randomUUID();
-    const now = new Date().toISOString();
-    const task: TaskRecord = {
-      id, kind: 'system-sandbox', title: source === 'doctor' ? 'Sandbox health check' : 'Workstream monitor',
-      status: 'queued', queueProfile: 'workspace', sideEffect: true, payloadJson: '{}',
-      resourceKeys: ['system:sandbox'], idempotencyKey: id, createdAt: now, updatedAt: now,
-    };
-    const onAbort = () => { void this.cancelTask(id).catch(() => undefined); };
-    try {
-      return await new Promise<SandboxExecResult>((resolve, reject) => {
-        this.deps.taskRepo.create(task);
-        this.systemRuns.set(id, { request: req, resolve, reject });
-        req.signal?.addEventListener('abort', onAbort, { once: true });
-        this.kick();
-      });
-    } finally {
-      req.signal?.removeEventListener('abort', onAbort);
-      this.systemRuns.delete(id);
-    }
+    return this.systemRuns.run(req, source);
   }
   async resolveApproval(approvalId: string, decision: 'approved' | 'denied', reason?: string): Promise<ApprovalRecord | null> {
     return this.gate.resolve(approvalId, decision, reason);
@@ -214,16 +193,13 @@ export class TaskLaneManager {
   private stopAttempt(taskId: string, reason: string): void {
     const attempt = this.running.get(taskId);
     if (!attempt) {
-      this.rejectSystemRun(taskId, reason);
+      this.systemRuns.reject(taskId, reason);
       return;
     }
     attempt.acceptingTools = false;
     attempt.controller.abort(new Error(reason));
     this.deps.capabilityServer.releaseTaskToken?.(taskId);
     this.gate.cancelForTask(taskId);
-  }
-  private rejectSystemRun(taskId: string, reason: string): void {
-    this.systemRuns.get(taskId)?.reject(new Error(reason));
   }
   private readonly resumeQueue = (): void => {
     try {
@@ -255,7 +231,7 @@ export class TaskLaneManager {
       this.gate.cancelForTask(task.id);
       await this.gate.waitForTaskTools(task.id);
       if (this.disposed || (attempt.signal?.aborted && !outcome.cancelled)) {
-        this.rejectSystemRun(task.id, 'Task cancelled');
+        this.systemRuns.reject(task.id, 'Task cancelled');
       } else if (outcome.cancelled) await this.cancelTask(task.id, task.id);
       else {
         const receipt = await persistOutcome(this.deps.taskRepo, task, outcome, this.deps.notifier, attempt.controller.signal);
@@ -264,7 +240,7 @@ export class TaskLaneManager {
           if (!attempt.signal?.aborted) this.deps.eventBus.emit('task.updated', {
             taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check', summary: '无法保存任务结果，请核实后再继续',
           });
-          this.rejectSystemRun(task.id, 'Task result unavailable');
+          this.systemRuns.reject(task.id, 'Task result unavailable');
         }
       }
     } finally {

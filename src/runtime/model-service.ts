@@ -1,3 +1,4 @@
+import { browserForProfile } from './task-resources.js';
 import { browserTag } from './platform-catalog.js';
 import { randomUUID } from 'node:crypto';
 import { CLI_PROVIDERS } from '../contracts/cli-providers.js';
@@ -101,7 +102,7 @@ export class ModelService {
     if (configured) pin.browserProfile = configured;
     if (Array.isArray(payload.mcpTags) && payload.mcpTags.some(browserTag)) {
       const requested = payload.mcpTags.filter(t => browserTag(t) && t.startsWith('browser:'));
-      if (configured === 'none' || (configured && requested.some(t => t !== 'browser:' + configured))) {
+      if (configured === 'none' || requested.some(t => t !== 'browser:' + (configured || 'default'))) {
         throw new Error('浏览器档案与当前工位配置不符');
       }
       this.checkBrowser(models, pin, scope, configured || requested[0]?.slice(8));
@@ -113,7 +114,7 @@ export class ModelService {
   private checkBrowser(models: ModelCatalog, pin: ModelPin, label: string, profile?: string) {
     const target = models.connections.find(c => c.id === pin.connectionId)!;
     const servers = browserServers(this.deps.mcps, target);
-    if (!servers.some(s => !profile || s.tags.includes('browser:' + profile))) {
+    if (!browserForProfile(servers, profile).length) {
       throw new Error(label + ' 需要浏览器，' + target.name + ' 缺少可用的浏览器 MCP ' + (profile ?? ''));
     }
   }

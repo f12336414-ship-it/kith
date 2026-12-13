@@ -164,7 +164,6 @@ function wireLightDismissFallback(dialog) {
   dialog.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e)) dialog.close(); });
 }
 
-let refreshCookiePromise = null;
 let es = null;
 let sseReconnectTimer = null;
 let sseDisconnected = false;
@@ -180,7 +179,7 @@ async function scheduleSseReconnect(immediate = false) {
   if (!immediate) sseRetryDelayMs = Math.min(5000, Math.round(sseRetryDelayMs * 1.6));
   sseReconnectTimer = setTimeout(async () => {
     sseReconnectTimer = null;
-    if (await refreshSessionCookie()) {
+    if (await checkSession()) {
       connectEvents();
       return;
     }
@@ -188,14 +187,14 @@ async function scheduleSseReconnect(immediate = false) {
   }, delay);
 }
 
-async function refreshSessionCookie() {
-  if (!refreshCookiePromise) {
-    refreshCookiePromise = fetch('/', { credentials: 'same-origin', cache: 'no-store' })
-      .then((res) => res.ok)
-      .catch(() => false)
-      .finally(() => { refreshCookiePromise = null; });
-  }
-  return refreshCookiePromise;
+async function checkSession() {
+  try {
+    const response = await fetch('/api/health', { credentials: 'same-origin', cache: 'no-store' });
+    if (!response.ok) return false;
+    if ((await response.json()).status) return true;
+    location.replace('/');
+  } catch {}
+  return false;
 }
 
 async function parseJsonSafe(res) {
@@ -216,13 +215,8 @@ async function api(url, opts = {}) {
     }
     return fetch(url, { ...opts, headers, credentials: 'same-origin' });
   };
-  let res = await send();
-  if (res.status === 401 && await refreshSessionCookie()) {
-    res = await send();
-    if (res.ok && (!es || es.readyState === EventSource.CLOSED)) {
-      connectEvents();
-    }
-  }
+  const res = await send();
+  if (res.status === 401) await checkSession();
   const data = await parseJsonSafe(res);
   if (!res.ok) throw new Error(data.error || res.statusText || `HTTP ${res.status}`);
   return data;
@@ -762,7 +756,7 @@ $('btn-composer-login').addEventListener('click', () => {
   if (pending) loginModal.openRequest(pending);
   else loginModal.openQuickStart();
 });
-$('btn-open-live-browser')?.addEventListener('click', () => loginModal.openLiveBrowser());
+$('btn-open-live-browser')?.addEventListener('click', () => loginModal.openLiveBrowser(workView.selectedSlug()));
 $('btn-close-settings').addEventListener('click', () => $('settings-dialog').close());
 $('btn-close-preview').addEventListener('click', () => $('preview-dialog').close());
 $('btn-scope-new')?.addEventListener('click', async () => {

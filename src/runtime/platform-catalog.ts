@@ -24,12 +24,6 @@ export function webPlatform(name: string): boolean {
   return aliases.has(label) || [...aliases.keys()].some(a => a === 'x' ? /\bx\b/i.test(label) : label.includes(a));
 }
 
-export function profileName(value: string): string {
-  const profile = value.trim();
-  if (profile && !/^[\w.-]{1,64}$/.test(profile)) throw new Error('请填写浏览器档案标识或留空');
-  return profile;
-}
-
 export function browserTag(tag: string): boolean {
   return tag === 'browser' || tag === 'web' || /^browser:[\w.-]{1,64}$/.test(tag);
 }

@@ -1,3 +1,4 @@
+import { connectBrowser, type Mounts } from './task-resources.js';
 import { taskPin } from './model-routing.js';
 import { recordUsage } from '../domain/billing/billing-service.js';
 import { TaskToolBudget } from './task-tool-budget.js';
@@ -5,13 +6,13 @@ import { TaskPlatforms } from './task-platforms.js';
 import type { PlatformStep, TaskRecord } from '../contracts/types.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyTaskEffort } from '../kernel/effort-router.js';
-import { resolveSafeSandboxWorkDir, resolveSafeWorkerCwd } from './permission-paths.js';
+import { resolveSafeWorkerCwd } from './permission-paths.js';
 import type { ActiveTaskContext, TaskApprovalGate } from './task-approval-gate.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type {
-  AgentEnginePort, AgentPromptCallbacks, AgentPromptResult, SandboxExecRequest, SandboxExecResult,
+  AgentEnginePort, AgentPromptCallbacks, AgentPromptResult, SandboxExecResult,
   ExternalActionRecord, BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
-  ObservabilityPort, ProjectMemoryPort, SandboxPort, SkillLoaderPort, TaskRepo,
+  ObservabilityPort, ProjectMemoryPort, SkillLoaderPort, TaskRepo,
 } from '../contracts/ports.js';
 import { needsShellRecovery, unresolvedRefusal, TASK_TOOL_GUIDANCE } from './task-shell.js';
 import { combineTurns, isNormalStop, recoverEmptyWorkerReply, workerFailure } from './model-turn.js';
@@ -19,7 +20,7 @@ import { emitTaskTrace } from './task-trace.js';
 import { workerInstructions, type StepContextDeps } from './workstream-context.js';
 import { formatScopedLessonsSection, parseWorkstreamNextAction, stripWorkstreamNextBlock } from './workstream-protocol.js';
 
-interface ExecutionServices {
+export interface ExecutionServices {
   workspaceDir: string;
   billing: BillingRecorderPort;
   maintenance: Pick<MaintenancePort, 'offloadArtifact' | 'rewriteInlineImages'>;
@@ -33,6 +34,7 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
   engine: AgentEnginePort;
   capabilityServer: CapabilityServerPort;
   externalMcps: ExternalMcpPort;
+  launchProfile?: (profile: string) => Promise<string>;
   skills: Pick<SkillLoaderPort, 'readSkill'>;
   memory: Pick<ProjectMemoryPort, 'readCore' | 'listLessons'>;
   taskToolNames?: string[];
@@ -52,9 +54,9 @@ export interface TaskOutcome {
   sandboxResult?: SandboxExecResult;
 }
 
-type TaskAttempt = ActiveTaskContext & { controller: AbortController; servers: ReturnType<ExternalMcpPort['getServersForLane']> };
+export type TaskAttempt = ActiveTaskContext & Mounts & { controller: AbortController };
 
-function saveOutput(deps: Pick<ExecutionServices, 'maintenance'>, taskId: string, filename: string, output: string): string | undefined {
+export function saveOutput(deps: Pick<ExecutionServices, 'maintenance'>, taskId: string, filename: string, output: string): string | undefined {
   if (!shouldOffloadArtifact(output)) return undefined;
   try {
     return deps.maintenance.offloadArtifact(taskId, filename, output);
@@ -62,55 +64,6 @@ function saveOutput(deps: Pick<ExecutionServices, 'maintenance'>, taskId: string
     console.warn('[kith] Could not store task output artifact:', taskId, redactSecrets(String(err)));
     return undefined;
   }
-}
-
-export async function executeSandboxTask(
-  deps: ExecutionServices & { gate: Pick<TaskApprovalGate, 'authorizeToolCall'>; sandbox: SandboxPort },
-  attempt: TaskAttempt, payload: Record<string, unknown>, systemRequest?: SandboxExecRequest
-): Promise<TaskOutcome> {
-  const { task, traceEvents } = attempt;
-  const signal = attempt.controller.signal;
-  const requestedCwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : undefined;
-  const request: SandboxExecRequest = systemRequest ?? {
-    workDir: resolveSafeSandboxWorkDir(deps.workspaceDir, requestedCwd, `sandbox/tasks/${task.id}`),
-    workspaceRoot: deps.workspaceDir,
-    command: String(payload.sandboxCommand),
-    timeoutMs: typeof payload.timeoutMs === 'number' ? payload.timeoutMs : undefined,
-    allowNetwork: Boolean(payload.allowNetwork),
-  };
-  const { signal: _callerSignal, ...approvalInput } = request;
-  const approval = await deps.gate.authorizeToolCall(task.id, 'kith_sandbox_exec', approvalInput);
-  if (!approval.approved) return { ok: false, summary: approval.reason ?? 'Sandbox execution denied.' };
-
-  let result: SandboxExecResult;
-  const startedAt = Date.now();
-  try {
-    signal.throwIfAborted();
-    deps.taskRepo.updateCheckpoint(task.id, JSON.stringify({
-      stage: 'sandbox_exec', workDir: request.workDir, command: redactSecrets(request.command),
-    }));
-    deps.eventBus.emit('task.progress', { taskId: task.id, scopeId: task.scopeId, stage: 'sandbox_exec', detail: `Running in ${deps.sandbox.name}` });
-    signal.throwIfAborted();
-    result = await deps.sandbox.exec({ ...request, signal });
-  } finally {
-    approval.release?.();
-  }
-  const safeCombined = redactSecrets(
-    `exitCode=${result.exitCode} timedOut=${result.timedOut}\n--- STDOUT ---\n${result.stdout}\n--- STDERR ---\n${result.stderr}`
-  );
-  const artifactPath = saveOutput(deps, task.id, 'sandbox-output.log', safeCombined);
-  const engine = `sandbox:${deps.sandbox.name}`;
-  const durationMs = Date.now() - startedAt;
-  recordUsage(deps.billing, {
-    lane: 'task', taskId: task.id, engine, billingMode: 'acp_subscription', turns: 1, toolCalls: 1, durationMs,
-  });
-  traceEvents.push({ step: 'sandbox', exitCode: result.exitCode, timedOut: result.timedOut, artifactPath });
-  const ok = result.exitCode === 0 && !result.timedOut;
-  emitTaskTrace(deps.observability, task, payload, {
-    engine, startedIso: new Date(startedAt).toISOString(), durationMs, promptInput: request.command,
-    output: safeCombined, error: ok ? undefined : `exitCode=${result.exitCode}`,
-  });
-  return { ok, summary: safeCombined.slice(0, 500), rawOutput: safeCombined, artifactPath, sandboxResult: result };
 }
 
 export async function executeWorkerTask(
@@ -127,6 +80,7 @@ export async function executeWorkerTask(
 
   const skillIds = Array.isArray(payload.skillIds) ? payload.skillIds.filter((id): id is string => typeof id === 'string') : [];
   const loadedSkills = skillIds.map((id) => deps.skills.readSkill(id)).filter((skill) => skill !== null);
+  await connectBrowser(attempt, deps.launchProfile);
   const mcpServers = [
     deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }),
     ...attempt.servers,

@@ -1,4 +1,4 @@
-import { profileName } from './platform-catalog.js';
+import { wakeInstant } from '../contracts/wakeup.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { projectSlug } from '../kernel/project-slug.js';
@@ -14,34 +14,22 @@ import type {
   WorkstreamMetaRow,
   WorkstreamRepo,
 } from '../contracts/ports.js';
-import type {
-  CreateWorkstreamInput,
-  UpdateWorkstreamInput,
-  WorkstreamActivityItem,
-  WorkstreamDetailRecord,
-  WorkstreamRecord,
-} from '../contracts/runtime-types.js';
+import type { CreateWorkstreamInput, UpdateWorkstreamInput, WorkstreamActivityItem, WorkstreamDetailRecord, WorkstreamRecord } from '../contracts/workstream-types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
 import type { WorkstreamContext } from './workstream-context.js';
-import { serializeFrontmatter } from '../domain/memory/frontmatter.js';
 import {
   documentRevision, STATUS_ORDER,
-  VALID_AUTONOMY,
+  workstreamTimer, newWorkstreamDocument,
   applyWorkstreamPatchMarkdown,
   buildWorkstreamRecord,
   extractWorkstreamMetaRow,
 } from './workstream-mapper.js';
 
-const CREATE_FRONTMATTER_ORDER = [
-  'status', 'autonomy', 'platform', 'cadence',
-  'artifactDir', 'monitor', 'monitorIntervalSec', 'monitorNetwork', 'maxTurnsPerBurst',
-];
-
 export interface WorkstreamServiceDeps {
   memory: ProjectMemoryPort;
   artifacts: ArtifactStorePort;
   tasks: Pick<TaskQueryPort, 'listActiveTasks'>;
-  proactive: Pick<ProactivePort, 'listState'>;
+  proactive: Pick<ProactivePort, 'listState' | 'scheduleWakeup' | 'cancelWakeup'>;
   skills: SkillLoaderPort;
   workstreamRepo: WorkstreamRepo;
   activity?: WorkstreamActivityTracker;
@@ -204,30 +192,9 @@ export class WorkstreamService {
       } while (this.deps.memory.projectExists(slug));
     }
 
-    const meta: Record<string, string> = {
-      status: 'active',
-      autonomy: input.autonomy && VALID_AUTONOMY.has(input.autonomy) ? input.autonomy : 'full',
-    };
-    const platforms = (input.platforms ?? []).map((s) => s.trim()).filter(Boolean);
-    if (platforms.length) meta.platform = platforms.join(', ');
-    if (input.browserProfile) meta.browserProfile = profileName(input.browserProfile);
-    if (input.cadence?.trim()) meta.cadence = input.cadence.trim();
-    if (input.artifactDir?.trim()) meta.artifactDir = input.artifactDir.trim();
-    if (input.monitor?.trim()) meta.monitor = input.monitor.trim();
-    if (typeof input.monitorIntervalSec === 'number' && Number.isFinite(input.monitorIntervalSec)) {
-      meta.monitorIntervalSec = String(Math.max(60, Math.round(input.monitorIntervalSec)));
-    }
-    if (typeof input.monitorNetwork === 'boolean') {
-      meta.monitorNetwork = input.monitorNetwork ? 'true' : 'false';
-    }
-    if (typeof input.maxTurnsPerBurst === 'number' && Number.isFinite(input.maxTurnsPerBurst)) {
-      meta.maxTurnsPerBurst = String(Math.min(20, Math.max(1, Math.round(input.maxTurnsPerBurst))));
-    }
-
-    const goal = input.goal?.trim() || '- 待补充长期目标与交付标准。';
-    const next = input.nextStep?.trim() || '1. 在对话中推进首个阶段目标。';
-    const body = `# ${title}\n\n## 目标与定位\n${goal}\n\n## 当前进展\n- 已创建长期工作档案，等待启动。\n\n## 下一步\n${next}\n`;
-    this.deps.memory.writeProject(slug, `${serializeFrontmatter(meta, CREATE_FRONTMATTER_ORDER)}${body}`);
+    const wakeAt = input.wakeAt == null ? null : wakeInstant(input.wakeAt);
+    this.deps.memory.writeProject(slug, newWorkstreamDocument(input, title));
+    if (wakeAt) this.deps.proactive.scheduleWakeup({ topicKey: 'ws:' + slug, wakeAtIso: wakeAt, note: input.nextStep?.trim() || title });
     return this.getWorkstream(slug)!;
   }
 
@@ -235,11 +202,20 @@ export class WorkstreamService {
     const clean = path.basename(slug.replace(/\.md$/i, ''));
     const entry = this.deps.memory.getProjectEntry(clean);
     if (!entry) return null;
-    if (patch.revision !== undefined && patch.revision !== documentRevision(entry)) {
+    const timer = workstreamTimer(clean, this.deps.proactive.listState().topics);
+    if (patch.revision !== undefined && patch.revision !== documentRevision(entry, timer)) {
       throw Object.assign(new Error('工位已有新进度，请刷新后再保存'), { code: 'STALE_WORKSTREAM' });
     }
-    const nextMd = applyWorkstreamPatchMarkdown(entry.content, patch);
+    const wakeAt = patch.status === 'done' || patch.status === 'archived' ? null :
+      patch.wakeAt == null ? patch.wakeAt : wakeInstant(patch.wakeAt);
+    const row = extractWorkstreamMetaRow(entry);
+    const clearWait = wakeAt === null && row.waitFor === 'time' && patch.waitFor === undefined;
+    const nextMd = applyWorkstreamPatchMarkdown(entry.content, clearWait ? { ...patch, waitFor: '', waitReason: '' } : patch);
     this.deps.memory.writeProject(clean, nextMd);
+    const topicKey = 'ws:' + clean;
+    if (wakeAt === null && timer) this.deps.proactive.cancelWakeup(topicKey);
+    if (wakeAt) this.deps.proactive.scheduleWakeup({ topicKey, wakeAtIso: wakeAt,
+      note: patch.waitReason?.trim() || timer?.note || row.nextStep || '定时跟进' });
     if (patch.monitor !== undefined && !patch.monitor.trim()) this.deps.activity?.clearLastMonitor(clean);
     return this.getWorkstream(clean);
   }

@@ -23,11 +23,13 @@ const actionSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('close_tab'), targetId: z.string().min(1).max(120) }),
 ]);
 
-export function createBrowserRoutes(liveView: BrowserLiveViewPort): WebRouteModule {
+export function createBrowserRoutes(view: BrowserLiveViewPort | ((params: URLSearchParams) => BrowserLiveViewPort)): WebRouteModule {
   return {
     name: 'browser-live-view',
     async handle({ method, url, openEventStream, readJson, sendJson }) {
       const p = url.pathname;
+      if (!p.startsWith('/api/browser/')) return false;
+      const liveView = typeof view === 'function' ? view(url.searchParams) : view;
       if (method === 'GET' && p === '/api/browser/state') {
         const targetId = url.searchParams.get('targetId')?.trim() || undefined;
         sendJson(200, { state: await liveView.getState(targetId) });

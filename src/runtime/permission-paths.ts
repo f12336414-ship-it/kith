@@ -1,11 +1,11 @@
 import path from 'node:path';
 
 export const SENSITIVE_PATH_RE =
-  /(?:^|[\s"'/:\\])(?:\.ssh[\\/](?:id_[^\\/\s]+|authorized_keys|config)\b|secrets\.env\b|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'/:\\])|auth-profiles(?:[\\/]|$)|antigravity-oauth-token\b|oauth_creds\.json\b|application_default_credentials\.json\b|rclone\.conf\b|colab-cli[\\/]sessions\.json\b|huggingface[\\/](?:stored_tokens|token)\b|\.credentials\.json\b|\.aws[\\/](?:credentials|config)\b|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.docker[\\/]config\.json\b|gh[\\/]hosts\.yml\b|\.kube[\\/]config\b|kith\.db(?:-(?:wal|shm))?\b|\/etc\/(?:shadow|sudoers)\b)/i;
+  /(?:^|[\s"'/:\\])(?:(?:web-admin|browser-?profiles?|KithBrowserProfiles?|wsl_proxy_bridge\.py|wsl-cdp-bridge(?:@[\w-]+)?\.service)\b|\.ssh[\\/](?:id_[^\\/\s]+|authorized_keys|config)\b|secrets\.env\b|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'/:\\])|auth-profiles(?:[\\/]|$)|antigravity-oauth-token\b|oauth_creds\.json\b|application_default_credentials\.json\b|rclone\.conf\b|colab-cli[\\/]sessions\.json\b|huggingface[\\/](?:stored_tokens|token)\b|\.credentials\.json\b|\.aws[\\/](?:credentials|config)\b|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.docker[\\/]config\.json\b|gh[\\/]hosts\.yml\b|\.kube[\\/]config\b|kith\.db(?:-(?:wal|shm))?\b|\/etc\/(?:shadow|sudoers)\b)/i;
 
 const FORBIDDEN_WORKSPACE_ROOTS = new Set([
   'config',
-  'auth-profiles',
+  'auth-profiles', 'browser-profile', 'browser-profiles', 'web-admin',
   '.git',
   'archive',
   'channels',

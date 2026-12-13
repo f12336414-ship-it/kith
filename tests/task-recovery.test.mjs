@@ -225,7 +225,7 @@ test('MCP and HTTP cancellation wait for cleanup and self-cancellation never joi
 });
 
 test('Sandbox tasks use the configured timeout by default and need no model, skills or chat service', async () => {
-  const { executeSandboxTask } = await import('../dist/runtime/task-executors.js');
+  const { executeSandboxTask } = await import('../dist/runtime/sandbox-executor.js');
   const requests = [];
   const approvals = [];
   const deps = {
@@ -712,7 +712,7 @@ test('Explicit browser profiles select the actual MCP and pure API jobs skip it'
   assert.deepEqual(delegated('one').keys, ['browser:one']);
   assert.deepEqual(delegated('none').servers, []);
   assert.deepEqual(select('one').keys, ['browser:one']);
-  assert.deepEqual(select(undefined).keys, ['browser:one', 'browser:two']);
+  assert.deepEqual(select(undefined).keys, []);
   assert.deepEqual(select('none'), { keys: [], servers: [] });
   assert.deepEqual(taskResources({ kind: 'ops', payloadJson: '{"_model":{"builtInOnly":true}}' }, mcps), { keys: [], servers: [] });
 });

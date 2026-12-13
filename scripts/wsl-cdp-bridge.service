@@ -1,0 +1,14 @@
+[Unit]
+Description=WSL-to-Windows Chrome CDP bridge (127.0.0.1:9222 -> Windows 127.0.0.1:9223)
+After=default.target
+
+[Service]
+Type=simple
+Environment="WSL_BRIDGE_LISTEN_PORT=9222"
+Environment="WSL_BRIDGE_TARGET_PORT=9223"
+ExecStart=/usr/bin/python3 -u %h/.local/bin/wsl_proxy_bridge.py
+Restart=always
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

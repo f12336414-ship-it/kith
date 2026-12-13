@@ -86,6 +86,7 @@ export interface TaskQueryPort {
 export interface ProactivePort {
   listState(): { items: ProactiveItem[]; topics: ProactiveStateRecord[] };
   scheduleWakeup(input: ProactiveWakeupInput): void;
+  cancelWakeup(topicKey: string): void;
   recordDirectNotice(topicKey: string, title: string, body: string, urgency: 'normal' | 'urgent'): ProactiveItem;
 }
 

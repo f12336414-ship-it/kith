@@ -534,3 +534,77 @@ test('Chinese skills and tools have stable, distinct destinations across updates
     assert.deepEqual(bodies.sort(), [...expected.values()].sort());
   }
 });
+
+test('SQLite normalizes offsets and orders old stored timers as instants, ignoring corrupt rows', t => {
+  const { store, db } = harness(t);
+  const repo = store.proactive;
+  assert.throws(() => repo.setWakeWhen('x', 'bad', '2026-12-13T01:00:00'), /时区/);
+  repo.setWakeWhen('later', 'b', '2026-12-12T21:45:00-05:00');
+  assert.equal(JSON.parse(repo.getTopicState('later').wakeWhen).wakeAtIso, '2026-12-13T02:45:00.000Z');
+  repo.addSalience('first', 1);
+  repo.addSalience('bad', 1);
+  const conn = new DatabaseSync(db);
+  try {
+    const patch = conn.prepare('UPDATE seen_signals SET wake_when=? WHERE signal_key=?');
+    patch.run(JSON.stringify({ note: 'a', wakeAtIso: '2026-12-13T10:20:00+08:00' }), 'topic:first');
+    patch.run('{broken', 'topic:bad');
+  } finally { conn.close(); }
+  assert.deepEqual(repo.listDueWakeups('2026-12-13T02:45:00Z').map(w => w.topicKey), ['first', 'later']);
+  assert.deepEqual(repo.listDueWakeups('2026-12-13T10:21:00+08:00').map(w => w.topicKey), ['first']);
+});
+
+test('Permanent IM rejections stop and transient delivery exhausts after six attempts without resending success', async t => {
+  const { store } = harness(t);
+  const { ImNotifier } = await import('../dist/adapters/channels/im-notifier.js');
+  const { NoticeDelivery } = await import('../dist/runtime/notice-delivery.js');
+  let calls = 0, sent = 0, status = 403;
+  t.mock.method(globalThis, 'fetch', async () => { ++calls; return new Response('', { status }); });
+  const settings = { get: () => ({ im: { telegramEnabled: true, telegramChatId: 'chat' } }) };
+  const telegram = new ImNotifier(settings, { get: () => 'fake' }, 'telegram');
+  const notified = { notify: async () => { sent++; } };
+  const delivery = new NoticeDelivery(store.proactive, { targets: () => new Map([['tg', telegram], ['other', notified]]) });
+  const notice = () => ({ id: 'n', title: 'status', body: 'check', urgency: 'urgent', status: 'queued' });
+  for (status of [400, 401, 403]) {
+    const item = notice();
+    await delivery.start(item);
+    assert.equal(item.status, 'local');
+    assert.deepEqual(store.proactive.listNotices(), []);
+  }
+  assert.equal(await new ImNotifier(settings, { get: () => undefined }, 'telegram').notify('t', 'b'), 'failed');
+  status = 429;
+  const item = notice();
+  await delivery.start(item);
+  status = 503;
+  for (let i = 1; i < 15; i++) await delivery.retry(Date.now() + i * 3600001);
+  assert.equal(item.status, 'local');
+  assert.equal(calls, 9);
+  assert.equal(sent, 4);
+  assert.deepEqual(store.proactive.listNotices(), []);
+});
+
+test('Deferred signals, cooldown and daily quota survive database reopen', async t => {
+  const { store, open, bus } = harness(t);
+  const sent = [], drafted = [];
+  const engine = db => new ProactiveEngine(db.proactive, { appendInbox: s => drafted.push(s) },
+    { notify: async title => sent.push(title) }, bus, {
+      quietStartHour: 0, quietEndHour: 0, maxDailyNonUrgent: 1, cooldownMs: 86400000, salienceThreshold: 5,
+    });
+  const signal = (key, title) => ({ signalKey: key, topicKey: title, title, detail: 'x', source: 'test' });
+  const now = new Date('2026-12-01T10:00:00Z');
+  const first = engine(store);
+  await first.ingestSignal(signal('a', 'one'), now);
+  await first.ingestSignal(signal('b', 'two'), now);
+  first.dispose();
+  store.close();
+  const reopened = open();
+  const next = engine(reopened);
+  try {
+    await next.ingestSignal(signal('c', 'one'), now);
+    assert.equal(drafted.length, 1);
+    await next.checkTransitionWindow(now);
+    assert.deepEqual(sent, ['one']);
+    await next.checkTransitionWindow(new Date(+now + 86400001));
+    assert.deepEqual(sent, ['one', 'two']);
+    assert.deepEqual(reopened.proactive.listNotices(), []);
+  } finally { next.dispose(); reopened.close(); }
+});

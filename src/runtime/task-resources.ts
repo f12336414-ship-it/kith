@@ -1,3 +1,5 @@
+import { profileName } from '../contracts/browser-profiles.js';
+import type { ExternalMcpConfig } from '../contracts/runtime-types.js';
 import type { ExternalMcpPort } from '../contracts/ports.js';
 import type { TaskRecord } from '../contracts/types.js';
 import { browserTag, webPlatform } from './platform-catalog.js';
@@ -10,7 +12,41 @@ function resolveTaskMcpTags(task: TaskRecord, payload: Record<string, unknown>):
   return undefined;
 }
 
-export function taskResources(task: TaskRecord, mcps: ExternalMcpPort) {
+const isShared = (c: ExternalMcpConfig) => !c.tags.some(t => t.startsWith('browser:') && t !== 'browser:default');
+const canAssign = (c: ExternalMcpConfig) => isShared(c) && c.transport === 'stdio' && c.env?.BU_CDP_URL &&
+  !c.env?.BU_CDP_WS && !c.envSecrets?.BU_CDP_WS && !c.envSecrets?.BU_CDP_URL;
+
+export function browserForProfile(configs: ExternalMcpConfig[], profile?: string) {
+  const name = profileName(profile || '');
+  if (name === 'none') return [];
+  const available = configs.filter(c => c.enabled && c.allowedLanes.includes('task') && c.tags.some(browserTag));
+  if (!name) return available.filter(isShared);
+  const dedicated = available.filter(c => c.tags.includes('browser:' + name));
+  return dedicated.length ? dedicated : available.filter(canAssign).slice(0, 1);
+}
+
+type Servers = ReturnType<ExternalMcpPort['getServersForLane']>;
+export type Mounts = { servers: Servers; managedBrowser?: { name: string; server: string } };
+
+export async function connectBrowser(mounts: Mounts, launch?: (profile: string) => Promise<string>) {
+  const managed = mounts.managedBrowser;
+  if (!managed) return;
+  const server = mounts.servers.find(s => s.name === managed.server);
+  const variable = server && 'env' in server && server.env?.find(v => v.name === 'BU_CDP_URL');
+  if (!variable || !launch) throw new Error('无法连接独立浏览器档案');
+  const endpoint = await launch(managed.name);
+  variable.value = endpoint;
+  if ('env' in server && server.env) {
+    // browser-use may otherwise reuse a daemon which is still attached to the shared Chrome.
+    const name = 'kith-' + managed.name;
+    const existing = server.env.find(v => v.name === 'BH_RUNTIME_DIR');
+    server.env = server.env.filter(v => !['BH_RUNTIME_DIR', 'BU_NAME', 'BU_CDP_WS'].includes(v.name));
+    server.env.push({ name: 'BU_NAME', value: name });
+    if (existing) server.env.push({ name: 'BH_RUNTIME_DIR', value: existing.value + '-' + name });
+  }
+}
+
+export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts & { keys: string[] } {
   const payload = JSON.parse(task.payloadJson);
   const keys = new Set(task.resourceKeys?.length ? task.resourceKeys : task.queueProfile === 'heavy' ? ['gpu:default'] : []);
   const tags = resolveTaskMcpTags(task, payload);
@@ -19,18 +55,23 @@ export function taskResources(task: TaskRecord, mcps: ExternalMcpPort) {
     return { keys: [...keys].sort(), servers: [] };
   }
   // Resolve credentials, server names and lock keys against the same configuration snapshot.
-  const profile = payload._model?.browserProfile;
-  const configs = mcps.listConfigs().filter(c =>
-    !profile || !c.tags.some(browserTag) || (profile !== 'none' && c.tags.includes('browser:' + profile)));
-  if (tags?.some(t => t === 'browser' || t === 'web')) {
-    tags.push(...configs.flatMap(c => c.tags.filter(browserTag)));
-  }
+  const requested = tags?.find(t => t.startsWith('browser:'))?.slice(8);
+  const profile = profileName(payload._model?.browserProfile ?? requested ?? '');
+  const all = mcps.listConfigs();
+  const selected = browserForProfile(all, profile);
+  const configs = all.filter(c => !c.tags.some(browserTag) || selected.includes(c));
+  if (tags?.some(browserTag)) tags.push(...selected.flatMap(c => c.tags.filter(browserTag)));
   const servers = mcps.getServersForLane('task', tags, configs);
-  const mounted = new Set(servers.map(s => s.name));
-  for (const config of configs) {
-    if (!mounted.has(config.name) || !config.tags.some(browserTag)) continue;
-    const profiles = config.tags.filter(t => browserTag(t) && t.startsWith('browser:'));
-    for (const key of profiles.length ? profiles : ['browser:default']) keys.add(key);
+  let managedBrowser;
+  for (const config of selected) {
+    if (!servers.some(s => s.name === config.name)) continue;
+    keys.add('browser:' + (profile || 'default'));
+    if (profile && canAssign(config)) managedBrowser = { name: profile, server: config.name };
+    else {
+      const endpoint = config.env?.BU_CDP_URL || config.url;
+      if (endpoint && URL.canParse(endpoint)) keys.add('browser:endpoint:' + new URL(endpoint).origin);
+      if (config.lockKey) keys.add(config.lockKey);
+    }
   }
-  return { keys: [...keys].sort(), servers };
+  return { keys: [...keys].sort(), servers, ...(managedBrowser && { managedBrowser }) };
 }

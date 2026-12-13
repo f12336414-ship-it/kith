@@ -1,4 +1,5 @@
-import type { LoginRequestRecord, ProactiveUrgency, WorkstreamActivityItem } from './runtime-types.js';
+import type { LoginRequestRecord, ProactiveUrgency } from './runtime-types.js';
+import type { WorkstreamActivityItem } from './workstream-types.js';
 import type { TaskReceipt, TaskStatus, PlatformStep } from './types.js';
 
 export interface KithEventMap {

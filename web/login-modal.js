@@ -100,7 +100,7 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
     const statusEl = body.querySelector('#login-browser-status');
     renderBrowserStatus(statusEl, rec.browserReady, rec.browserMessage);
     activeViewport = mountBrowserViewport(body.querySelector('#login-live-viewport'), {
-      api, initialUrl: rec.url, initialTargetId: rec.browserTargetId, showToast, autoStart: true,
+      api, loginId: rec.id, initialUrl: rec.url, initialTargetId: rec.browserTargetId, showToast, autoStart: true,
     });
 
     const passInput = body.querySelector('#lf-site-pass');
@@ -235,7 +235,7 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
     if (!dialog.open) dialog.showModal();
   }
 
-  function openLiveBrowser(initialUrl = '') {
+  function openLiveBrowser(slug) {
     cleanupViewport();
     activeId = null;
     if (titleEl) titleEl.textContent = 'Kith 内置实时浏览器';
@@ -249,7 +249,7 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
     `;
     body.querySelector('#btn-live-browser-close').addEventListener('click', () => dialog.close('close'));
     activeViewport = mountBrowserViewport(body.querySelector('#live-browser-viewport'), {
-      api, initialUrl, showToast, autoStart: true,
+      api, scope: slug ? 'ws:' + slug : 'main', showToast, autoStart: true,
     });
     if (!dialog.open) dialog.showModal();
   }

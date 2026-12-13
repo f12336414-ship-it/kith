@@ -7,7 +7,9 @@ const PASSTHROUGH_KEYS = new Set([
 
 const MODE_LABEL = { xvfb: 'Xvfb 后台渲染', headless: '无头后台引擎', desktop: '桌面渲染窗口' };
 
-export function mountBrowserViewport(container, { api, initialUrl = '', initialTargetId, showToast, autoStart = true }) {
+export function mountBrowserViewport(container, { api: request, scope = 'main', loginId, initialUrl = '', initialTargetId, showToast, autoStart = true }) {
+  const route = (url) => url + (url.includes('?') ? '&' : '?') + new URLSearchParams(loginId ? { login: loginId } : { scope });
+  const api = (url, options) => request(route(url), options);
   let destroyed = false;
   let es = null;
   let currentTargetId = null;
@@ -141,7 +143,7 @@ export function mountBrowserViewport(container, { api, initialUrl = '', initialT
       clearFrame('没有可操作的目标标签，请启动浏览器或重新选择');
       return;
     }
-    const stream = new EventSource(`/api/browser/stream?targetId=${encodeURIComponent(targetId)}`, { withCredentials: true });
+    const stream = new EventSource(route(`/api/browser/stream?targetId=${encodeURIComponent(targetId)}`), { withCredentials: true });
     es = stream;
     stream.addEventListener('tabs', (e) => {
       if (es !== stream) return;

@@ -186,6 +186,7 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
           <button type="button" class="btn btn-sm" data-insp-refresh>刷新</button>
         </div>
       </div>
+      ${ws.nextWakeup ? `<div class="work-wait-banner inspector-banner"><strong>下次唤醒</strong><time>${escapeHtml(new Date(ws.nextWakeup.wakeAtIso).toLocaleString())}</time></div>` : ''}
       ${ws.waitReason ? `<div class="work-wait-banner inspector-banner"><strong>当前状态 (${escapeHtml(ws.waitFor || ws.phase)})：</strong><span>${escapeHtml(ws.waitReason)}</span></div>` : ''}
       <div class="work-tablist drawer-tablist" role="tablist" aria-label="选中打工人详情标签">
         <button type="button" role="tab" class="work-tab" data-insp-tab="activity" aria-selected="${currentTab === 'activity'}">实时动态</button>

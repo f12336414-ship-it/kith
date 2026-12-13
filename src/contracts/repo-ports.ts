@@ -95,14 +95,15 @@ export interface ResourceLockRepo {
 }
 
 export interface NoticeJob {
+  deferred?: boolean;
   item: ProactiveItem;
-  channels: Record<string, 'pending' | 'sending' | 'sent' | 'uncertain' | 'skipped'>;
+  channels: Record<string, 'pending' | 'sending' | 'sent' | 'uncertain' | 'skipped' | 'failed'>;
   attempts: number;
   dueAt: number;
 }
 
 export interface ProactiveRepo {
-  saveNotice(job: NoticeJob): void;
+  saveNotice(job: NoticeJob, policy?: Record<string, string>): void;
   listNotices(): NoticeJob[];
   deleteNotice(id: string): void;
   getSignalCursor(signalKey: string): string | undefined;

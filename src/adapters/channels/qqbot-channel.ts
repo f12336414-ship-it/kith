@@ -1,7 +1,9 @@
+import { DEFAULT_QQBOT_CONFIG } from '../../contracts/settings-types.js';
+import { handleQqWebhook } from './qqbot-webhook.js';
 import { randomBytes } from 'node:crypto';
 import type { ChannelPort, NotifierPort, SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import type { ConnectionTestResult, QqBotConfig, QqBotStatus } from '../../contracts/settings-types.js';
-import { FALLBACK_QQ_CONFIG, QqBotClient, type QqTarget, extractQqInbound, signQqWebhookChallenge, splitQqText, verifyQqWebhookSignature } from './qqbot-client.js';
+import { QqBotClient, type QqTarget, extractQqInbound, splitQqText } from './qqbot-client.js';
 import { QqGatewayClient, type QqSocketLike } from './qqbot-gateway.js';
 export type { QqSocketLike };
 export interface QqBotChannelDeps {
@@ -55,7 +57,7 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
       onError: (msg) => { this.lastError = msg; },
     });
   }
-  private getConfig(): QqBotConfig { return this.deps.settings.get().im.qqBot ?? FALLBACK_QQ_CONFIG; }
+  private getConfig(): QqBotConfig { return this.deps.settings.get().im.qqBot ?? DEFAULT_QQBOT_CONFIG; }
   private getSecret(): string {
     const key = this.getConfig().appSecretName || 'QQBOT_APP_SECRET';
     return this.deps.secrets.get(key)?.trim() ?? '';
@@ -82,7 +84,7 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
   }
   async disconnect(): Promise<{ disconnected: boolean }> {
     const cur = this.deps.settings.get();
-    const prev = cur.im.qqBot ?? FALLBACK_QQ_CONFIG;
+    const prev = cur.im.qqBot ?? DEFAULT_QQBOT_CONFIG;
     this.deps.secrets.remove(prev.appSecretName || 'QQBOT_APP_SECRET');
     this.deps.settings.update({ im: { ...cur.im, qqBot: { ...prev, enabled: false, appId: '', allowedOpenIds: [] } } });
     await this.reload();
@@ -121,32 +123,7 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
     if (!cfg.enabled || cfg.mode !== 'webhook' || !secret) {
       return { statusCode: 404, body: { error: 'QQBot webhook is not enabled' } };
     }
-    if (!verifyQqWebhookSignature(secret, headers.timestamp ?? '', rawBody, headers.signature ?? '')) {
-      return { statusCode: 401, body: { error: 'Invalid signature' } };
-    }
-
-    let frame: Record<string, unknown>;
-    try {
-      frame = JSON.parse(rawBody) as Record<string, unknown>;
-      if (!frame || typeof frame !== 'object' || Array.isArray(frame)) throw new Error('Invalid payload');
-    } catch {
-      return { statusCode: 400, body: { error: 'Invalid JSON payload' } };
-    }
-
-    if (frame.op === 13) {
-      const d = (frame.d ?? {}) as Record<string, unknown>;
-      const plainToken = typeof d.plain_token === 'string' ? d.plain_token : '';
-      const eventTs = typeof d.event_ts === 'string' ? d.event_ts : '';
-      if (!plainToken || !eventTs) return { statusCode: 400, body: { error: 'Missing challenge fields' } };
-      return { statusCode: 200, body: { plain_token: plainToken, signature: signQqWebhookChallenge(secret, eventTs, plainToken) } };
-    }
-
-    if (frame.op === 0) {
-      const t = typeof frame.t === 'string' ? frame.t : '';
-      const id = typeof frame.id === 'string' ? frame.id : undefined;
-      this.dispatch(t, (frame.d ?? {}) as Record<string, unknown>, id);
-    }
-    return { statusCode: 200, body: { op: 12, d: 0 } };
+    return handleQqWebhook(secret, rawBody, headers, (type, data, id) => this.dispatch(type, data, id));
   }
   destination() {
     const cfg = this.getConfig();
@@ -155,7 +132,7 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
   async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal') {
     const cfg = this.getConfig();
     if (!this.destination()) return 'skipped' as const;
-    if (!cfg.appId.trim() || !this.getSecret()) throw new Error('QQ not configured');
+    if (!cfg.appId.trim() || !this.getSecret()) return 'failed' as const;
     const prefix = urgency === 'urgent' ? '[Kith 紧急] ' : '[Kith] ';
     const text = `${prefix}${title}\n${body}`.trim().slice(0, 1500);
     if (!await this.pushText(cfg, text)) throw new Error(this.lastError ?? 'QQ notification failed');

@@ -1,4 +1,4 @@
-import { type ChatTurnOptions, type QueuedTurn, saveChatReply, diffDynCapabilities, digestCapability, recoverEmptyReply, redactedStream } from './chat-turn.js';
+import { type ChatTurnOptions, type QueuedTurn, saveChatReply, buildChatPrompt, recoverEmptyReply, redactedStream } from './chat-turn.js';
 import { isNormalStop } from './model-turn.js';
 import { recordUsage } from '../domain/billing/billing-service.js';
 import { randomUUID } from 'node:crypto';
@@ -10,12 +10,12 @@ import type {
 } from '../contracts/ports.js';
 import type { PersonaSettings } from '../contracts/settings-types.js';
 import type { AcpMcpServerConfig, CapabilityDescriptor, ChatMessage, ContextSlotConfig, PermissionDecision, PermissionRequest } from '../contracts/types.js';
-import { DEFAULT_CONTEXT_SLOTS, buildPartnerBootstrapPrompt, buildTurnEnvelope, shouldRotateSession } from '../kernel/context-budget.js';
+import { DEFAULT_CONTEXT_SLOTS, shouldRotateSession } from '../kernel/context-budget.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import { classifyChatEffort } from '../kernel/effort-router.js';
 import { persistChatAttachments, sanitizeChatAttachments } from './chat-attachments.js';
 import { ChatContextManager } from './chat-context-manager.js';
-import { ChatSessionPool, type WarmSessionEntry } from './chat-session-pool.js';
+import { ChatSessionPool } from './chat-session-pool.js';
 import { ChatTurnTracker } from './chat-trace.js';
 import { DEFAULT_CHAT_INTERNAL_TOOLS, isL0ChatPermissionAllowed } from './permission-policy.js';
 
@@ -140,25 +140,6 @@ export class ChatLane {
     else await this.pool.resetAll(reason);
   }
 
-  private buildPrompt(entry: WarmSessionEntry, userMsgId: string, cleanInput: string, activeTasks: ReturnType<TaskQueryPort['listActiveTasks']>, dynCaps: CapabilityDescriptor[]) {
-    const persona = this.deps.getPersona?.();
-    if (!entry.seeded) {
-      for (const c of dynCaps) entry.lastCapSummaries.set(c.id, digestCapability(c.summary));
-      const promptBundle = this.deps.prompts?.load();
-      const scopeData = this.ctxMgr.buildScopeBootstrapData(entry.scopeId, userMsgId);
-      const bootstrap = buildPartnerBootstrapPrompt({
-        identity: promptBundle?.identity, workflows: promptBundle?.workflows, coreMemory: this.deps.memory.readCore(),
-        activeTasks, capabilities: [...(this.deps.baseCapabilities ?? []), ...dynCaps], lessons: this.deps.memory.listLessons()
-          .filter((l) => !l.supersededBy && ['general', entry.scopeId, parseWorkstreamScopeSlug(entry.scopeId)].includes(l.scope)),
-        ...scopeData, slots: this.slots, persona,
-      });
-      entry.seeded = true;
-      return { payload: `${bootstrap}\n\n---\n\nUser: ${buildTurnEnvelope(cleanInput, activeTasks, persona)}`, isBootstrap: true };
-    }
-    const deltaNote = diffDynCapabilities(entry.lastCapSummaries, dynCaps);
-    return { payload: buildTurnEnvelope(cleanInput, activeTasks, persona, deltaNote), isBootstrap: false };
-  }
-
   private async trySlashCommand(userMsgId: string, scopeId: string, cleanInput: string): Promise<string | null> {
     let reply: string | null = null;
     if (cleanInput === '/new') {
@@ -205,7 +186,7 @@ export class ChatLane {
       const ctxStartMs = Date.now();
       const activeTasks = this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId);
       const dynCaps = this.deps.getDynamicCapabilities?.() ?? [];
-      const { payload, isBootstrap } = this.buildPrompt(entry, userMsgId, turnInput, activeTasks, dynCaps);
+      const { payload, isBootstrap } = buildChatPrompt(this.deps, this.ctxMgr, this.slots, entry, userMsgId, turnInput, activeTasks, dynCaps);
       tracker.recordStep('context', isBootstrap ? '首次装配记忆槽位' : '增量对话信封', ctxStartMs, `${payload.length} 字符 · ${scopeId} · 活跃任务 ${activeTasks.length}`);
       const assembledPrompt = payload;
 

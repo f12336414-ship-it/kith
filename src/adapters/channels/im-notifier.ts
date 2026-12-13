@@ -19,16 +19,21 @@ export class ImNotifier implements NotifierPort {
     const text = (urgency === 'urgent' ? '[Kith 紧急] ' : '[Kith] ') + title + '\n' + body;
     const feishu = this.kind === 'feishu';
     const secret = this.secrets.get(feishu ? im.feishuWebhookSecretName : im.telegramBotTokenSecretName);
-    if (!secret) throw new Error('Missing delivery configuration');
+    if (!secret?.trim() || (feishu && (!URL.canParse(secret) || new URL(secret).protocol !== 'https:'))) return 'failed' as const;
     const url = feishu ? secret : `https://api.telegram.org/bot${encodeURIComponent(secret)}/sendMessage`;
     const response = await fetch(url, {
       method: 'POST', headers: { 'Content-Type':'application/json' }, signal: AbortSignal.timeout(6000),
       body: JSON.stringify(feishu ? {msg_type:'text',content:{text}} : {chat_id:im.telegramChatId,text}),
     });
+    if (response.status === 408) return 'uncertain' as const;
+    if (response.status >= 400 && response.status < 500 && response.status !== 429) return 'failed' as const;
     if (!response.ok) throw new Error('IM rejected delivery ' + response.status);
-    const ack = await response.json().catch(() => null) as {ok?: boolean; code?: number; StatusCode?: number} | null;
+    const ack = await response.json().catch(() => null) as {ok?: boolean; error_code?: number; code?: number; StatusCode?: number} | null;
     if (!ack) return 'uncertain' as const;
-    if (feishu ? (ack.code ?? ack.StatusCode) !== 0 : !ack.ok) throw new Error('IM rejected message');
+    const code = feishu ? ack.code ?? ack.StatusCode : ack.error_code;
+    if (feishu ? code === 0 : ack.ok === true) return;
+    if (code === 429 || (code && code >= 500 && code < 600)) throw new Error('IM temporarily unavailable');
+    return code === undefined ? 'uncertain' as const : 'failed' as const;
   }
 }
 
@@ -48,6 +53,6 @@ export class CompositeNotifier implements NotifierPort {
 
   async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal'): Promise<void> {
     const results = await Promise.allSettled([...this.targets().values()].map(n=>n.notify(title,body,urgency)));
-    if (results.some(r=>r.status === 'rejected' || r.value === 'uncertain')) console.warn('[kith] Notification not confirmed');
+    if (results.some(r=>r.status === 'rejected' || r.value === 'uncertain' || r.value === 'failed')) console.warn('[kith] Notification not confirmed');
   }
 }

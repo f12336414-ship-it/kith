@@ -196,6 +196,15 @@ s.listen(${port}, '127.0.0.1');
     execFileSync('git', ['add', 'app.mjs'], { cwd: dir, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'broken'], { cwd: dir, stdio: 'ignore' });
 
+    const candidate = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+    const gate = (hash) => execFileSync(process.execPath, [
+      path.join(REPO_ROOT, 'scripts/verify-release.mjs'), 'check', hash, stableHash,
+    ], { cwd: dir, stdio: 'pipe' });
+    assert.throws(() => gate(stableHash), /do not match/);
+    fs.appendFileSync(path.join(dir, 'app.mjs'), '// modified');
+    assert.throws(() => gate(candidate), /clean/);
+    fs.writeFileSync(path.join(dir, 'app.mjs'), 'process.exit(1);\n', 'utf8');
+    assert.match(String(gate(candidate)), /passed/);
     const supervisorPath = path.join(REPO_ROOT, 'dist', 'watchdog', 'supervisor.js');
     const exitCode = await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [supervisorPath], {

@@ -1,3 +1,4 @@
+import { wakeInstant } from '../contracts/wakeup.js';
 import type {
   ContextLookupPort,
   EmailPort,
@@ -118,9 +119,14 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     skillSave: async (i) => deps.evolution.applyL1Skill(i.name, i.description, i.scope, i.content),
     registerL2Tool: async (i, ctx) => authorized(ctx, 'kith_register_l2_tool', i, (signal) =>
       deps.evolution.validateAndRegisterL2Tool(i.toolName, i.scriptFilename, i.scriptContent, i.testCommand, signal)),
-    scheduleWakeup: async (i) => {
-      deps.proactive.scheduleWakeup(i);
-      return { ok: true, topicKey: i.topicKey, wakeAtIso: i.wakeAtIso };
+    scheduleWakeup: async (i, ctx) => {
+      const owner = scope(ctx);
+      const key = i.topicKey.trim();
+      if (!key || (/^ws:/i.test(key) && key !== owner)) throw new Error('只能设置当前工位的定时唤醒');
+      const topicKey = owner.startsWith('ws:') ? owner : key;
+      const wakeAtIso = wakeInstant(i.wakeAtIso);
+      deps.proactive.scheduleWakeup({ ...i, topicKey, wakeAtIso });
+      return { ok: true, topicKey, wakeAtIso };
     },
     requestLogin: (i, ctx) => deps.loginPrompts.request({ ...i, scopeId: scope(ctx) }),
     ...(deps.email

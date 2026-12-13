@@ -82,7 +82,7 @@ test('WorkstreamService parses project markdown, scopes explicit tasks/artifacts
     tasks.dispatchTask({ kind: 'sandbox', title: 'Unassigned CSDN keyword should not pollute', payload: { sandboxCommand: 'echo ok' } });
     tasks.dispatchTask({ kind: 'research', title: 'Misleading CSDN keyword assigned elsewhere', project: 'other-ops', payload: {} });
 
-    proactive.scheduleWakeup({ topicKey: 'csdn-comments', note: '巡检 CSDN 首篇评论区', wakeAtIso: '2026-12-10T09:00:00.000Z' });
+    proactive.scheduleWakeup({ topicKey: 'ws:x-csdn-ops', note: '巡检 CSDN 首篇评论区', wakeAtIso: '2026-12-10T09:00:00.000Z' });
 
     const list = workstreams.listWorkstreams();
     const csdn = list.find((w) => w.slug === 'x-csdn-ops');
@@ -97,7 +97,7 @@ test('WorkstreamService parses project markdown, scopes explicit tasks/artifacts
     assert.equal(csdn.artifacts.some((a) => a.relPath === 'artifacts/csdn/shot.png' && a.kind === 'image'), true);
     assert.equal(csdn.skills.length, 1);
     assert.equal(csdn.skills[0].id, 'csdn-kith-tutorial-ops');
-    assert.equal(csdn.nextWakeup?.topicKey, 'csdn-comments');
+    assert.equal(csdn.nextWakeup?.topicKey, 'ws:x-csdn-ops');
 
     const other = list.find((w) => w.slug === 'other-ops');
     assert.equal(other?.status, 'paused');

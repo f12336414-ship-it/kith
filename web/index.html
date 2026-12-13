@@ -343,10 +343,12 @@
           <label for="wf-platforms">目标平台（逗号分隔）</label>
           <input id="wf-platforms" name="platforms" type="text" placeholder="例如: CSDN, X" />
           <label for="wf-browser">浏览器档案</label>
-          <input id="wf-browser" name="browserProfile" type="text" list="browser-profiles" maxlength="64" placeholder="留空自动匹配，可填档案名或 none 禁用" />
+          <input id="wf-browser" name="browserProfile" type="text" list="browser-profiles" maxlength="32" placeholder="留空共享 · 填档案名独立登录 · none 禁用" />
           <datalist id="browser-profiles"><option value="none">不使用浏览器</option></datalist>
         </div>
         <div class="field">
+          <label for="wf-wake">下次唤醒（本地时间，清空取消）</label>
+          <input id="wf-wake" name="wakeAt" type="datetime-local" step="1" />
           <label for="wf-cadence">推进节奏</label>
           <input id="wf-cadence" name="cadence" type="text" placeholder="例如: 每周2篇 · 每日评论巡检" />
         </div>

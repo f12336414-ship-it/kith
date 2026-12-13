@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
 import type { ArtifactStorePort } from '../contracts/ports.js';
-import type { TaskTraceView, WorkstreamActivityItem, WorkstreamActivityKind } from '../contracts/runtime-types.js';
+import type { TaskTraceView } from '../contracts/runtime-types.js';
+import type { WorkstreamActivityItem, WorkstreamActivityKind } from '../contracts/workstream-types.js';
 import type { TaskRecord, TaskStatus } from '../contracts/types.js';
 
 export interface WorkstreamActivityDeps {
