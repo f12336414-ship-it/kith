@@ -63,6 +63,19 @@ export function isPathAllowedWithinRoots(
   });
 }
 
+// A runner can read project files, but only the workstream service can write them.
+export function managesWorkstreams(
+  target: string, base: string, workspace: string, canonicalize?: (file: string) => string
+): boolean {
+  const projects = path.resolve(workspace, 'memory', 'projects');
+  const resolved = path.resolve(base, target);
+  const overlaps = (file: string, root: string) => isInsideRoot(file, root, false) || isInsideRoot(root, file, false);
+  if (overlaps(resolved, projects)) return true;
+  if (!canonicalize) return false;
+  try { return overlaps(canonicalize(resolved), canonicalize(projects)); }
+  catch { return false; } // isPathAllowedWithinRoots rejects unresolved paths.
+}
+
 function hasDisallowedPathChars(raw: string): boolean {
   const body = /^[a-zA-Z]:[\\/]/.test(raw) ? raw.slice(2) : raw;
   return raw.startsWith('-') || body.includes(':') || !SAFE_PATH_CHARS_RE.test(raw);

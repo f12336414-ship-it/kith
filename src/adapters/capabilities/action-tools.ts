@@ -48,6 +48,22 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
     );
   }
 
+  if (handlers.actionReconcile) {
+    const reconcile = handlers.actionReconcile;
+    specs.push(defineTool(
+      'kith_action_reconcile',
+      'Reconcile an uncertain action in this workstream with verified evidence. Requires explicit approval.',
+      {
+        actionId: { type: 'string', min: 1, description: 'Uncertain action ID' },
+        status: { type: 'enum', values: ['confirmed', 'failed_safe'], description: 'Verified outcome' },
+        note: { type: 'string', min: 1, description: 'Verification evidence' },
+        externalId: { type:'string', optional:true, description:'Verified external ID' },
+        externalUrl: { type:'string', optional:true, description:'Verified URL' },
+      },
+      (args,ctx) => reconcile(args as unknown as ExternalActionFinishInput,ctx)
+    ));
+  }
+
   if (handlers.actionList) {
     const fn = handlers.actionList;
     specs.push(

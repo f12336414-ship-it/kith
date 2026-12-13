@@ -49,10 +49,12 @@ export function buildToastEncodedCommand(title: string, body: string, urgency: '
 }
 
 export class ToastNotifier implements NotifierPort {
-  async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal'): Promise<void> {
-    if (urgency !== 'urgent' && process.env.KITH_ENABLE_TOAST !== '1') return;
+  destination() { return resolveToastPowershellBin() ? 'desktop' : undefined; }
+
+  async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal') {
+    if (urgency !== 'urgent' && process.env.KITH_ENABLE_TOAST !== '1') return 'skipped' as const;
     const psBin = resolveToastPowershellBin();
-    if (!psBin) return;
+    if (!psBin) return 'skipped' as const;
 
     const encoded = buildToastEncodedCommand(title, body, urgency);
     const child = spawn(psBin, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
@@ -60,6 +62,7 @@ export class ToastNotifier implements NotifierPort {
       detached: true,
       windowsHide: true,
     });
+    await new Promise<void>((resolve,reject)=>child.once('spawn',resolve).once('error',reject));
     child.unref();
   }
 }

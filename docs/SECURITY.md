@@ -33,6 +33,7 @@ Kith 面向本机个人运行环境设计，按照「默认最小权限、物理
 
 - **精确工具标识解析**：禁止通过标题或工具名子串（如 `includes('kith_')`）放行，拒绝含空白字符或变更类 `kind` 的伪造请求。
 - **L0 Chat 读白名单与凭据黑名单**：
+  - `kith_memory_save`、`kith_save_skill` 仅由带任务令牌的后台通道提供。权限检查与保存操作都核对工位归属。可识别的文件写入不能直接修改 `memory/projects/`，需要更新进度时使用工位正文接口。
   - Chat Lane 禁止所有 `execute`/`edit`/`delete`/`move`。
   - `read`/`search` 命中敏感路径黑名单（`.env*`、`secrets.env`、`auth-profiles`、`antigravity-oauth-token`、`oauth_creds.json`、`.credentials.json`、`.ssh/*`、`.aws/*`、`.git-credentials`、`.netrc`、`.npmrc`、`.pypirc`、`.docker/config.json`、`gh/hosts.yml`、`.kube/config`、`kith.db*`、`/etc/shadow`、`/etc/sudoers`）一律拒绝，且白名单限定在 `chatRoDir` 与工作区非敏感子目录内。
 - **L1 Task 写边界与 `cwd` 约束**：
@@ -53,6 +54,12 @@ Kith 面向本机个人运行环境设计，按照「默认最小权限、物理
   - 诊断和脚本监控也通过受控任务申请执行。中断的审批和可能已经执行外部操作的任务需人工核实，避免重启后重复执行。
 - **防伪造审批卡片**：
   - 审批标题忽略智能体自填的 `rawInput.toolSummary`，完全由服务端按危险分类、网络状态（`net=ON/OFF`）、相对工作目录与真实命令/路径构造；审批卡片可展开查看脱敏后的操作参数。
+
+### 外发记录与审批
+
+- 任务只能结束自身在当前范围预留的动作。台账在更新时匹配原状态、任务、范围与记录版本。已确认的结果只能重复确认相同回执。核验不确定结果须在原范围调用 `kith_action_reconcile`，提供依据并单独审批。
+- 邮件先解析实际发件身份，审批返回后再次核对，随后按固定账号发送。去重按发件地址、收件人分组、回复地址和正文等计算。密送地址不写入台账或即时通知。部分拒收和无法确认的 SMTP 错误进入待核实状态。
+- 浏览器 MCP 的资源锁覆盖实际挂载的档案，审批暂停期间会释放。恢复后仍需复核当前账号、页面和平台回执。通用浏览器工具无法证明每一次外部点击都经过台账。
 
 ## 4. L2 WSL2 Docker 沙箱加固
 

@@ -3,12 +3,8 @@ import type { ExternalActionRecord, TaskRepo } from '../contracts/ports.js';
 import type { EventBusPort } from '../contracts/events.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
-const alias = new Map([
-  ['cnblogs', '博客园'], ['cnblogs.com', '博客园'], ['csdn.net', 'CSDN'], ['csdn', 'CSDN'],
-  ['juejin.cn', '稀土掘金'], ['juejin', '稀土掘金'], ['掘金', '稀土掘金'],
-  ['twitter', 'X'], ['twitter.com', 'X'], ['x.com', 'X'], ['douyin.com', '抖音'], ['douyin', '抖音'],
-]);
-const canonical = (s: string) => alias.get(s.trim().toLowerCase()) ?? s.trim();
+import { platformName, hostPlatform } from './platform-catalog.js';
+
 const label = { running: '进行中', done: '已完成', failed: '失败', blocked: '受阻' };
 
 export class TaskPlatforms {
@@ -22,12 +18,12 @@ export class TaskPlatforms {
     private readonly trace: Array<Record<string, unknown>>,
     private readonly actions?: () => ExternalActionRecord[],
   ) {
-    this.names = names.map(canonical);
+    this.names = names.map(platformName);
     if (this.names.length === 1) this.current = this.names[0];
   }
 
   private resolve(name: string): string | undefined {
-    return this.names.find(n => n.toLowerCase() === canonical(name).toLowerCase());
+    return this.names.find(n => n.toLowerCase() === platformName(name).toLowerCase());
   }
 
   observe(req: PermissionRequest): void {
@@ -42,11 +38,9 @@ export class TaskPlatforms {
       if (typeof arg !== 'string') continue;
       for (const match of arg.matchAll(/https?:\/\/([a-z0-9.-]+)/ig)) {
         const host = match[1].toLowerCase();
-        for (const suffix of alias.keys()) {
-          if (!suffix.includes('.') || (host !== suffix && !host.endsWith('.' + suffix))) continue;
-          const name = this.resolve(suffix);
-          if (name) targets.add(name);
-        }
+        const target = hostPlatform(host);
+        const name = target && this.resolve(target);
+        if (name) targets.add(name);
       }
     }
     if (targets.size) this.current = targets.size === 1 ? [...targets][0] : undefined;
@@ -85,7 +79,21 @@ export class TaskPlatforms {
     return this.prefix() + (parts.length ? [...new Set(parts)].join('，') + '。' : '');
   }
 
-  issues(): PlatformStep[] {
-    return [...this.steps.values()].filter(s => s.status === 'failed' || s.status === 'blocked');
+  issues(final = false): PlatformStep[] {
+    const issues: PlatformStep[] = [];
+    for (const step of this.steps.values()) {
+      if (step.status === 'failed' || step.status === 'blocked') issues.push(step);
+      else if (final && step.status === 'running') {
+        issues.push({ ...step, status: 'blocked', detail: '未确认执行结果 · ' + step.detail });
+      }
+    }
+    if (final) {
+      for (const action of this.actions?.() ?? []) {
+        if (action.status !== 'reserved' && action.status !== 'uncertain') continue;
+        const platform = this.resolve(action.platform) ?? action.platform;
+        issues.push({ platform, status: 'blocked', detail: '外部操作待核实 ' + action.id });
+      }
+    }
+    return issues;
   }
 }

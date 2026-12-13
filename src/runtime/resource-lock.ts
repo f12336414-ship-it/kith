@@ -32,7 +32,12 @@ export class ResourceLockManager {
 
   renewHeld(): void {
     for (const [taskId, lease] of this.leases) {
-      this.repo.renewTaskLocks(taskId, lease.ttlMs);
+      const count = this.repo.renewTaskLocks(taskId, lease.ttlMs);
+      if (count < lease.keys.length) {
+        // A delayed heartbeat can race with expiry cleanup. Restore only an unclaimed set.
+        const result = this.repo.acquireBatch(taskId, lease.keys, lease.ttlMs);
+        if (!result.acquired) throw new Error('Resource ownership changed for ' + taskId);
+      }
     }
   }
 

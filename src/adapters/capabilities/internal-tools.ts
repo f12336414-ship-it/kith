@@ -106,7 +106,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
     ),
     defineTool(
       'kith_memory_save',
-      'Save consensus memory updates, project files, proactive inbox drafts, or scoped lessons.',
+      'Save memory, drafts or scoped lessons. Project updates are Markdown body only in the assigned workstream. Never edit project files directly.',
       {
         target: { type: 'enum', values: ['core', 'inbox', 'lesson', 'project'], description: 'Destination memory layer' },
         content: { type: 'string', min: 1, description: 'Content or lesson detail to persist' },
@@ -115,7 +115,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
         reason: { type: 'string', optional: true, description: 'Why this memory update was made' },
         projectName: { type: 'string', min: 1, optional: true, description: 'Project slug when target is project' },
       },
-      (p) => handlers.memorySave(p as Parameters<InternalToolHandlers['memorySave']>[0])
+      (p, ctx) => handlers.memorySave(p as Parameters<InternalToolHandlers['memorySave']>[0], ctx)
     ),
     defineTool(
       'kith_dispatch_task',

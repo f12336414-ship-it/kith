@@ -94,7 +94,7 @@ async function bootstrap(): Promise<void> {
   const skillLoader = new SkillLoader(WORKSPACE_DIR, parseFrontmatter);
   const localTools = new LocalToolsInspector(WORKSPACE_DIR, skillLoader);
   const sandbox = new WslDockerSandbox(() => settings.get().sandbox);
-  const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets)]);
+  const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets, 'feishu'), new ImNotifier(settings, secrets, 'telegram')]);
   const locks = new ResourceLockManager(storage.locks);
   const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals,
     (scope, payload, once) => models.pinTask(scope, payload, once));
@@ -112,7 +112,7 @@ async function bootstrap(): Promise<void> {
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime = new WorkstreamRuntime({
     workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, proactive, messageRepo: storage.messages,
-    schedule: storage.schedule, proactiveRepo: storage.proactive, sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, notifier, eventBus,
+    schedule: storage.schedule, proactiveRepo: storage.proactive, sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, eventBus,
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));
   const browserLauncher = new LocalBrowserLauncher(WORKSPACE_DIR, undefined, () => settings.get().network.proxyUrl);
@@ -122,12 +122,12 @@ async function bootstrap(): Promise<void> {
     workstreams,
     findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
   });
-  const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath, () => settings.get().approvals);
+  const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath, () => settings.get().approvals, selector => emailService.senderIdentity(selector));
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
-      workspaceDir: WORKSPACE_DIR, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
+      workspaceDir: WORKSPACE_DIR, workstreams, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller),
       reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
       email: emailService, contextLookup: chatContext, actionGuard, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
@@ -174,7 +174,6 @@ async function bootstrap(): Promise<void> {
     sendSystemFollowup: (prompt, historyContent, { scopeId, taskId }) => chatLane.sendMessage(prompt, { scopeId, taskId, systemTrigger: true, historyContent }),
     deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus }, receipt, raw),
   });
-  taskCompletion.start();
   const qqBotChannel = new QqBotChannel({ settings, secrets, sendMessage: (t) => chatLane.sendMessage(t, { scopeId: 'main' }), stopActive: () => chatLane.stopActive('main') });
   const qqQrBind = new QqQrBindManager({
     onBound: async (appId, secret) => {
@@ -190,6 +189,7 @@ async function bootstrap(): Promise<void> {
   });
   notifier.add(qqBotChannel);
   notifier.add(weixinChannel);
+  taskCompletion.start();
   const authService = new AuthService({
     settings, secrets, oauth: oauthManager,
     inspector: { inspectAuthStatus: (cfg, home) => inspectAuthStatus(cfg, secrets.modelKeys, undefined, home), probeUpstreamNetwork },

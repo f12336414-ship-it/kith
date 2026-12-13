@@ -66,6 +66,14 @@ export class SqliteChatStore implements MessageRepo {
     return rows.reverse().map(mapMessageRow);
   }
 
+  contextPage(scopeId: string, through?: string, since?: string): ChatMessage[] {
+    // Page from the committed cursor, including late inserts with older wall timestamps.
+    return this.db.prepare(`SELECT id,session_id,scope_id,role,content,artifact_path,created_at FROM messages
+      WHERE scope_id=? AND rowid>COALESCE((SELECT rowid FROM messages WHERE id=? AND scope_id=?),0)
+        AND created_at>=? ORDER BY rowid LIMIT 101`)
+      .all(scopeId, through ?? null, scopeId, since ?? '').map(mapMessageRow);
+  }
+
   getById(id: string): ChatMessage | null {
     const row = this.db
       .prepare('SELECT id, session_id, scope_id, role, content, artifact_path, created_at FROM messages WHERE id = ?')
@@ -177,11 +185,12 @@ export class SqliteChatStore implements MessageRepo {
 
   getScopeContext(scopeId: string): ScopeContextState | null {
     const row = this.db
-      .prepare('SELECT scope_id, summary_text, summary_up_to_msg_id, window_start_at, updated_at FROM scope_contexts WHERE scope_id = ?')
+      .prepare('SELECT scope_id, constraints_json, summary_text, summary_up_to_msg_id, window_start_at, updated_at FROM scope_contexts WHERE scope_id = ?')
       .get(scopeId) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
       scopeId: String(row.scope_id),
+      constraints: JSON.parse(String(row.constraints_json)),
       summaryText: String(row.summary_text ?? ''),
       summaryUpToMsgId: typeof row.summary_up_to_msg_id === 'string' && row.summary_up_to_msg_id ? row.summary_up_to_msg_id : undefined,
       windowStartAt: typeof row.window_start_at === 'string' && row.window_start_at ? row.window_start_at : undefined,
@@ -192,16 +201,17 @@ export class SqliteChatStore implements MessageRepo {
   saveScopeContext(state: ScopeContextState): void {
     this.db
       .prepare(
-        `INSERT INTO scope_contexts (scope_id, summary_text, summary_up_to_msg_id, window_start_at, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO scope_contexts (scope_id, constraints_json, summary_text, summary_up_to_msg_id, window_start_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(scope_id) DO UPDATE SET
+           constraints_json = excluded.constraints_json,
            summary_text = excluded.summary_text,
            summary_up_to_msg_id = excluded.summary_up_to_msg_id,
            window_start_at = excluded.window_start_at,
            updated_at = excluded.updated_at`
       )
       .run(
-        state.scopeId,
+        state.scopeId, JSON.stringify(state.constraints ?? []),
         state.summaryText,
         state.summaryUpToMsgId ?? null,
         state.windowStartAt ?? null,

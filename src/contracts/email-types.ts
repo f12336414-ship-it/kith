@@ -164,6 +164,7 @@ export interface EmailPort {
     account: EmailAccountSummary;
     message: EmailMessageDetail;
   }>;
+  senderIdentity(selector?: string): { id: string; email: string };
   sendEmail(input: EmailSendInput): Promise<EmailSendResult>;
   testAccount(input: EmailTestInput): Promise<EmailTestResult>;
 }

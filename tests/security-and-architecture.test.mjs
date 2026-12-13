@@ -841,7 +841,7 @@ test('AcpToolCallTracker and normalizeAcpPermissionRequest unwrap call_mcp_tool 
   assert.equal(saveReq.toolName, 'mcp__kith-core__kith_memory_save');
   assert.equal(saveReq.kind, 'other');
   assert.deepEqual(saveReq.rawInput, { target: 'core', content: 'rule' });
-  assert.equal(isL0ChatPermissionAllowed(saveReq), true);
+  assert.equal(isL0ChatPermissionAllowed(saveReq), false);
   assert.equal(decideTaskPermission(saveReq).reason, null);
 
   // 2. Dangerous/task-only MCP tools stay blocked in L0 Chat and flagged in Task Lane with unwrapped rawInput

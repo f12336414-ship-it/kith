@@ -47,7 +47,10 @@ function setup(t) {
     async dispose() {},
   });
   const deps = { settings, factory, keys, oauth, mcps, tasks: store.tasks, onChange() {},
-    workstreams: { list: () => [{ slug: 'mail', title: '邮件', platforms: ['email'] }, { slug: 'writer', title: '写作', platforms: ['csdn'] }] } };
+    workstreams: {
+      list: () => [{ slug: 'mail', title: '邮件', platforms: ['email'] }, { slug: 'writer', title: '写作', platforms: ['csdn'] }],
+      getBySlug(slug) { return this.list().find(row => row.slug === slug); },
+    } };
   const svc = new ModelService(deps);
   const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals, (...args) => svc.pinTask(...args));
   const revision = () => settings.get().models.revision;
@@ -291,4 +294,19 @@ test('incompatible HTTP browser transport blocks the original target without fal
   await assert.rejects(router.createSession({ pin, mcpServers: mcps.listConfigs() }), /HTTP MCP/);
   assert.equal(calls.length, 1);
   assert.equal(closed.length, 1);
+});
+
+test('Chat-delegated jobs inherit the workstream browser profile even without explicit tags', async t => {
+  const { deps, mcps, add, assign, tasks, svc } = setup(t);
+  const id = await add(acp('p1'));
+  deps.workstreams.list = () => [
+    { slug: 'writer', title: 'Writing', platforms: ['掘金'], browserProfile: 'editor' },
+    { slug: 'mail', title: 'Mail', platforms: ['email'], browserProfile: 'none' },
+  ];
+  mcps.listConfigs = () => [{ ...browser, tags: ['browser:editor'] }];
+  assign(choice(id), choice(id));
+  const task = tasks.dispatchTask({ kind: 'ops', project: 'writer', title: 'Inspect page' }).task;
+  assert.equal(taskPin(task).browserProfile, 'editor');
+  assert.throws(() => svc.pinTask('ws:writer', { mcpTags: ['browser:other'] }), /浏览器档案/);
+  assert.throws(() => svc.pinTask('ws:mail', { mcpTags: ['web'] }), /浏览器档案/);
 });

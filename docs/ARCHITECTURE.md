@@ -49,7 +49,7 @@ flowchart LR
   - `SqliteEvolutionStore`（演化记录）
   - `SqliteWorkstreamStore`（`workstreams` 与 `workstream_runs` 关联表）
   - `SqliteArtifactStore` / `SqliteArchive`（产物读写与 90 天冷归档）
-- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行，当前版本为 `v3`。升级时在同一事务中确定历史任务归属、重建消息全文索引，并为已有长回复重新读取脱敏原文。
+- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行，当前版本为 `v6`。第六版增加工位浏览器档案、回执应用标记、范围约束与通知投递表。
 
 ### 数据表归属（单职责表所有权）
 
@@ -58,7 +58,7 @@ flowchart LR
 | `runtime/chat-lane` | `messages`、`messages_fts`、`scope_contexts` | 对话时间线（超过 90 天归档至月度冷库 `workspace/archive/YYYY-MM.db`） |
 | `runtime/task-lane` | `tasks`、`approvals`、`pending_task_deliveries`、`archived_task_keys` | 任务状态机（`queued/running/waiting_approval/needs_human_check/done/failed/cancelled`）、幂等键去重、检查点、人工审批记录、回执待投递记录与冷归档去重 |
 | `runtime/resource-lock` | `resource_locks` | 字典序细粒度互斥锁（TTL 自动过期、审批暂停自动释放） |
-| `runtime/proactive` | `seen_signals` | 外部信号游标去重、主题显著性评分、`wake_when` 定时唤醒与静默窗口投递 |
+| `runtime/proactive` | `seen_signals`、`notice_deliveries` | 外部信号游标去重、主题显著性评分、`wake_when` 定时唤醒与静默窗口投递 |
 | `runtime/workstream-*` | `workstreams`, `workstream_runs` | 长期工作流结构化元数据索引与 `task_id` 显式关联表（消除全盘扫描与读时写库） |
 | `domain/memory` | `memory_fts`, `lessons` | `workspace/memory/*.md` 的 FTS5 检索索引 + 经验库（含溯源 `source_task_id`、`superseded`、`hit_count` upsert） |
 | `domain/billing` | `usage_ledger` | API Token 与 ACP 步数/耗时双模账本 |
@@ -68,6 +68,9 @@ flowchart LR
 - `workspace/memory/projects/*.md` 是人工可编辑的真相源，启动与变更时同步至 SQLite `workstreams` 表；[task-store-service.ts](../src/runtime/task-store-service.ts) 在派发时确定 `scope_id`，任务和唯一的 `workstream_runs` 归属在同一个 SQLite 事务中写入。
 - **读路径无写入副作用**：`getWorkstream(slug)` 与 `listWorkstreams()` 不再触发数据库写入；`getWorkstream(slug)` 仅读取单项项目文件与已关联任务。
 - **零磁盘风暴摘要与监听**：`formatActiveSummary()` 与 `listMonitorTargets()` 直接从 SQLite `workstreams` 表读取，60 秒定时巡检不再全量扫描 `artifacts/` 目录。
+
+- 工位编辑与项目笔记共用 `PATCH /api/workstreams/:slug`，需要携带读取时的 `revision`。冲突返回 HTTP 409。正文中的文档头不改变控制字段，只有显式恢复才触发恢复派单。旧档案缺失或错误的状态和权限分别按暂停和手动处理。
+- [平台目录](../src/runtime/platform-catalog.ts) 统一中英文平台名与域名。工位可设置 `browserProfile`，留空自动识别，填 `none` 不挂外部 MCP。具名档案对应 MCP 的 `browser:<name>` 标签。任务按同一份配置选工具和申请锁，无档案名的浏览器共享 `browser:default`。直连 API 任务只用内置工具。
 
 #### 工具预算、工作授权和平台进度
 
@@ -84,6 +87,7 @@ flowchart LR
 - [邮箱适配器](../src/adapters/email/email-inbox.ts) 只读打开收件箱。服务器未提供有效的 `UIDNEXT` 时，仅查询最新邮件的 UID。首次连接或 `UIDVALIDITY` 改变时建立基线，不把历史邮件重发。删信不回退同步位置。邮箱标识不可信、分页不完整或读取失败时保留原进度。
 - 内置邮箱巡检遇到暂时性连接错误，会从同一进度重新连接一次。认证错误直接告警。每个邮箱独立读取，其他邮箱有新邮件时仍报告失败账号。脚本巡检按原计划和审批规则重查，不在同一轮重复执行。
 - [巡检调度器](../src/runtime/workstream-monitor.ts) 用 `seen_signals` 的 `monitor-health:<slug>` 记录故障对象的摘要，独立于业务游标。首次故障和新增故障触发告警，故障持续期间不重复发送，全部恢复后通知一次。告警无需创建模型任务，经 [工作通知模块](../src/runtime/workstream-notices.ts) 写入主对话并推送到已启用的通知渠道。主对话暂时写入失败时，本进程下一轮只补写缺失记录。
+- [通知投递](../src/runtime/notice-delivery.ts) 按接收端指纹持久化投递进度。明确失败从一分钟起退避，最长一小时，已受理通道跳过。请求超时或重启前仍在发送的请求标为待确认，不自动重发。未启用通道时仅本地展示。
 
 ### 2.3 任务执行与工具契约
 - 内部工具参数采用强类型 `ToolParamField`（[src/contracts/runtime-ports.ts](../src/contracts/runtime-ports.ts)），在 `adapters/capabilities/internal-tools.ts` 转为 Zod Schema 供 MCP 使用，在 `adapters/engines/llm/model-provider-engine.ts` 转为 `jsonSchema()` 供 Vercel AI SDK 使用，零 `as` 强转、零跨层泄漏。
@@ -91,10 +95,11 @@ flowchart LR
 
 ### 2.4 会话恢复与任务交付
 
-- `main` 和 `ws:<slug>` 分别保存消息、摘要、压缩位置和话题起点。热会话按最近使用时间淘汰，冷启动从当前会话重建提示。工作状态、有效经验和任务回执独立于对话摘要。
+- `main` 和 `ws:<slug>` 分别保存消息、摘要、压缩位置和话题起点。冷启动按范围从已整理位置向后分页，按轮次和字符预算整理，保留最近六条命中约束词的用户原文摘录。热会话按最近使用时间淘汰，切换或回收进程不会清零整理进度。工作状态、有效经验和任务回执独立于对话摘要。
 - 检索默认限定当前会话。三个字符及以上使用 FTS5 trigram，短词只过滤时间游标之前最近的 512 条候选。长回复按消息 ID 读取原文，可分段展开。
 - 派发按会话去重。只有调度器的 `workstream-step` 能推进工作状态。等待审批或人工核实期间，监控和定时唤醒保留待处理事件。
-- 完成或失败与待投递记录一起提交。写入对应会话后才确认投递。重启时用任务 ID 重放未确认回执，避免重复写入和再次调用模型。未交付的任务暂缓归档，已归档的成功任务仍参与去重。
+- 完成或失败与待投递记录一起提交。写入对应会话后才确认投递。进程内退避重试和重启补投都按任务 ID 去重。历史回执可补录聊天，只有当前工位最新且尚未应用的工作步骤可推进状态。
+- 模型返回后核对拒绝记录、替代操作、已启动平台的结果和外发台账。终态提交失败时先检查数据库是否已提交，只重试本地写入。持续写入失败时告警，可写后保存结果或转人工核实。未交付的任务暂缓归档，已归档的成功任务仍参与去重。
 - 启动顺序为绑定本地端口、获取工作区独占锁、恢复数据和任务、开放请求。就绪前返回 HTTP 503。重复启动退出码为 78，守护程序不会因此回滚现有代码。
 - 微信将收件、游标和待回复状态保存在本地，已生成的回复按消息标识复用。对外发送遇到网络中断时，最终去重仍取决于接收方能否识别重复消息。邮箱巡检使用账户、邮箱文件夹、UIDVALIDITY 和 UID 区分新邮件。
 

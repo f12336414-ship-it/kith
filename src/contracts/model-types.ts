@@ -29,6 +29,8 @@ export interface ModelPin extends ModelChoice {
   version: number;
   source: 'default' | 'workstream' | 'once';
   requiresBrowser?: boolean;
+  builtInOnly?: boolean;
+  browserProfile?: string;
 }
 
 export interface ModelAssignment {

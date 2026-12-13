@@ -16,7 +16,7 @@ import type {
   ArchiveResult,
   EvolutionRunRecord,
   LockAcquireResult,
-  ProactiveStateRecord,
+  ProactiveItem, ProactiveStateRecord,
   ResourceLockRecord,
 } from './runtime-types.js';
 
@@ -53,6 +53,7 @@ export interface MessageSearchInput {
 export interface MessageRepo {
   append(message: ChatMessage, searchText?: string): void;
   listRecent(limit: number, scopeId?: string, afterIso?: string): ChatMessage[];
+  contextPage(scopeId: string, through?: string, since?: string): ChatMessage[];
   getById?(id: string): ChatMessage | null;
   listAround?(messageId: string, radius?: number): ChatMessage[];
   searchMessages?(input: MessageSearchInput): ChatMessage[];
@@ -93,7 +94,17 @@ export interface ResourceLockRepo {
   purgeExpired(): number;
 }
 
+export interface NoticeJob {
+  item: ProactiveItem;
+  channels: Record<string, 'pending' | 'sending' | 'sent' | 'uncertain' | 'skipped'>;
+  attempts: number;
+  dueAt: number;
+}
+
 export interface ProactiveRepo {
+  saveNotice(job: NoticeJob): void;
+  listNotices(): NoticeJob[];
+  deleteNotice(id: string): void;
   getSignalCursor(signalKey: string): string | undefined;
   recordSignalIfNew(signalKey: string, source: string, cursorValue?: string): boolean;
   addSalience(topicKey: string, delta: number): number;
@@ -155,6 +166,7 @@ export interface WorkstreamMetaRow {
   monitorNetwork: boolean;
   maxTurnsPerBurst: number;
   platforms: string[];
+  browserProfile?: string;
   cadence: string;
   artifactDir?: string;
   skillIds: string[];
@@ -191,6 +203,8 @@ export interface PendingWorkAction {
 }
 
 export interface WorkstreamScheduleRepo {
+  canApplyStep(slug: string, id: string): boolean;
+  markStepApplied(id: string): void;
   enqueueAction(action: PendingWorkAction, source: string): void;
   pendingActions(): PendingWorkAction[];
   finishAction(slug: string, key: string): void;

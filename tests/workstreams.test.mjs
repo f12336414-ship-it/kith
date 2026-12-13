@@ -53,7 +53,7 @@ test('WorkstreamService parses project markdown, scopes explicit tasks/artifacts
     mem.writeProject(
       'x-csdn-ops',
       [
-        '# X & CSDN 双平台运营项目',
+        '---', 'status: active', 'autonomy: full', '---', '# X & CSDN 双平台运营项目',
         '',
         '## 当前阶段重点：先启动 CSDN',
         '以当前 **Kith 项目**为核心案例，输出 0-1 教学专栏连载。',
@@ -175,11 +175,13 @@ test('WebChannel exposes workstreams CRUD, skill lookup, and binary artifact end
       const auth = { Authorization: `Bearer ${web.getAuthToken()}` };
       const createRes = await fetch(`${base}/api/workstreams`, {
         method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: 'Web 测试工作流', platforms: ['CSDN'], artifactDir: 'web' }),
+        body: JSON.stringify({ title: 'Web 测试工作流', platforms: ['CSDN'], browserProfile: 'editor', artifactDir: 'web' }),
       });
       assert.equal(createRes.status, 200);
       const { workstream } = await createRes.json();
       assert.equal(workstream.artifacts.length, 1);
+      assert.equal(workstream.browserProfile, 'editor');
+      assert.equal(store.workstreams.getBySlug(workstream.slug).browserProfile, 'editor');
       const trigger = autonomyLimit => fetch(base + '/api/workstreams/' + workstream.slug + '/trigger', {
         method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
         body: JSON.stringify({ note:'check', autonomyLimit }),
@@ -191,9 +193,16 @@ test('WebChannel exposes workstreams CRUD, skill lookup, and binary artifact end
       assert.equal((await listRes.json()).workstreams.length, 1);
 
       const patchRes = await fetch(`${base}/api/workstreams/${encodeURIComponent(workstream.slug)}`, {
-        method: 'PATCH', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'archived' }),
+        method: 'PATCH', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'archived', revision: workstream.revision }),
       });
       assert.equal((await patchRes.json()).workstream.status, 'archived');
+      const stale = await fetch(`${base}/api/workstreams/${encodeURIComponent(workstream.slug)}`, {
+        method: 'PATCH', headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'active', content: '# old', revision: workstream.revision }),
+      });
+      assert.equal(stale.status, 409);
+      const current = await fetch(`${base}/api/workstreams`, { headers: auth });
+      assert.equal((await current.json()).workstreams[0].status, 'archived');
 
       const skillRes = await fetch(`${base}/api/skills?id=demo-skill`, { headers: auth });
       assert.equal((await skillRes.json()).skill.name, 'Demo Skill');

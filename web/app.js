@@ -4,7 +4,7 @@ import { initLoginModal } from './login-modal.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { initSettingsModal } from './settings-ui.js';
 import { initWorkInspectorPane } from './work-inspector-pane.js';
-import { initWorkView } from './work-ui.js';
+import { initWorkView, workBody } from './work-ui.js';
 
 const STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
 const PERSONA_LABELS = { default: '默认', patrick: '派大星', worker: '打工人', concise: '极简', warm: '温和', custom: '自定义' };
@@ -652,23 +652,30 @@ async function loadSelectedMemoryDoc() {
   } else if (activeMemDoc.startsWith('proj:')) {
     const name = activeMemDoc.slice(5);
     $('mem-active-title').textContent = `项目笔记 (${name})`;
-    ed.value = (await api(`/api/memory/projects?name=${encodeURIComponent(name)}`)).content || '';
+    ed.readOnly = true;
+    delete ed.dataset.revision;
+    const {detail} = await api(`/api/workstreams/${encodeURIComponent(name.replace(/\.md$/i, ''))}/detail`);
+    if (activeMemDoc !== 'proj:' + name) return;
+    ed.value = workBody(detail.workstream);
+    ed.dataset.revision = detail.workstream.revision;
     ed.readOnly = false;
   }
   $('btn-save-core').classList.toggle('hidden', ed.readOnly);
 }
 
+const noticeStatus = {queued:'待送达', local:'仅本地', uncertain:'送达待确认', delivered:'通道已受理', drafted:'草稿', acked:'已确认', ignored:'已忽略'};
+const visibleNotice = status => ['queued','local','uncertain','delivered'].includes(status);
 async function refreshOps() {
   const [{ items }, { runs }] = await Promise.all([api('/api/proactive'), api('/api/evolution')]);
-  activeNotices = (items || []).filter((i) => i.status === 'delivered' && i.urgency === 'urgent');
+  activeNotices = (items || []).filter((i) => visibleNotice(i.status) && i.urgency === 'urgent');
   renderNoticeBar();
   const proEl = $('proactive-list');
   proEl.innerHTML = items.length ? '' : '<p class="muted small">目前安静待命中（仅在真正发现风险、灵感或到期事项时提醒）。</p>';
   for (const p of items.slice(0, 10)) {
     const card = document.createElement('div');
     card.className = 'card';
-    card.innerHTML = `<div class="card-head"><strong>${escapeHtml(p.title)}</strong><span class="badge-pill">${escapeHtml(p.status)}</span></div><div class="muted">${escapeHtml(p.body)}</div>` +
-      (p.status === 'delivered' ? `<div class="row-actions"><button type="button" class="btn btn-sm" data-ack="${escapeHtml(p.topicKey)}">有帮助</button><button type="button" class="btn btn-sm" data-ign="${escapeHtml(p.topicKey)}">减少提醒</button></div>` : '');
+    card.innerHTML = `<div class="card-head"><strong>${escapeHtml(p.title)}</strong><span class="badge-pill">${escapeHtml(noticeStatus[p.status] ?? p.status)}</span></div><div class="muted">${escapeHtml(p.body)}</div>` +
+      (visibleNotice(p.status) ? `<div class="row-actions"><button type="button" class="btn btn-sm" data-ack="${escapeHtml(p.topicKey)}">有帮助</button><button type="button" class="btn btn-sm" data-ign="${escapeHtml(p.topicKey)}">减少提醒</button></div>` : '');
     proEl.appendChild(card);
   }
   proEl.querySelectorAll('[data-ack],[data-ign]').forEach((b) => b.addEventListener('click', async () => {
@@ -834,7 +841,12 @@ $('btn-emergency').addEventListener('click', async () => {
 $('btn-toggle-history').addEventListener('click', () => { $('history-drawer').open = !$('history-drawer').open; });
 $('btn-save-core').addEventListener('click', async () => {
   if (activeMemDoc === 'core') await api('/api/memory/core', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: $('core-editor').value, reason: 'web ui edit' }) });
-  else if (activeMemDoc.startsWith('proj:')) await api('/api/memory/projects', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: activeMemDoc.slice(5), content: $('core-editor').value }) });
+  else if (activeMemDoc.startsWith('proj:')) {
+    const ed = $('core-editor');
+    await api('/api/workstreams/' + encodeURIComponent(activeMemDoc.slice(5).replace(/\.md$/i, '')), {
+      method: 'PATCH', body: JSON.stringify({ revision: ed.dataset.revision, content: ed.value }),
+    });
+  }
   showToast('记忆已保存并记录到 Git 时光机');
   await refreshMemory();
 });
@@ -1002,7 +1014,7 @@ function bindSseStream(stream) {
   stream.addEventListener('proactive.notify', (e) => {
     const d = JSON.parse(e.data);
     activeNotices = [
-      { id: d.id, topicKey: d.topicKey, title: d.title, body: d.body, urgency: d.urgency || 'urgent', status: 'delivered' },
+      { id: d.id, topicKey: d.topicKey, title: d.title, body: d.body, urgency: d.urgency || 'urgent', status: 'queued' },
       ...activeNotices.filter((x) => x.id !== d.id),
     ].slice(0, 8);
     renderNoticeBar();

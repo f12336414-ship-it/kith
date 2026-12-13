@@ -66,6 +66,10 @@ test('ExternalActionGuard prevents intra-task and cross-task duplicate publishes
       assert.equal(r1.status, 'reserved');
       assert.ok(r1.actionId);
 
+      const owner = { taskId: 't_x1', scopeId: 'ws:social-ops' };
+      const release = { actionId: r1.actionId, status: 'failed_safe' };
+      assert.equal(guard.finish(release, { ...owner, taskId: 't_x2' }).updated, false);
+      assert.equal(guard.finish(release, { ...owner, scopeId: 'main' }).updated, false);
       const dupWhileReserved = guard.reserve({
         platform: 'x', account: '@MBene99866', actionType: 'publish',
         title: 'Ep03 Post', content: 'Why  Kith  isolates  lanes', mediaKeys: ['ep03.png'],
@@ -79,9 +83,12 @@ test('ExternalActionGuard prevents intra-task and cross-task duplicate publishes
         status: 'confirmed',
         externalId: '200123456',
         externalUrl: 'https://x.com/MBene99866/status/200123456',
-      });
+      }, {taskId:'t_x1',scopeId:'ws:social-ops'});
       assert.equal(fin1.updated, true);
       assert.equal(fin1.action?.status, 'confirmed');
+      assert.equal(guard.finish(release, owner).updated, false);
+      assert.equal(guard.finish({ actionId: r1.actionId, status: 'confirmed', externalId: '200123456' }, owner).updated, true);
+      assert.equal(guard.finish({ actionId: r1.actionId, status: 'confirmed', externalId: 'other' }, owner).updated, false);
 
       const dupAfterConfirmed = guard.reserve({
         platform: 'x', account: '@MBene99866', actionType: 'publish',
@@ -98,7 +105,7 @@ test('ExternalActionGuard prevents intra-task and cross-task duplicate publishes
         title: 'Ep03', content: 'CSDN draft body', taskId: 't_csdn1',
       });
       assert.equal(rUnc.allowed, true);
-      guard.finish({ actionId: rUnc.actionId, status: 'uncertain', note: '5s check timed out' });
+      guard.finish({ actionId: rUnc.actionId, status: 'uncertain', note: '5s check timed out' }, {taskId:'t_csdn1',scopeId:'main'});
       assert.equal(notices.length, 1);
       assert.equal(notices[0].urgency, 'urgent');
 
@@ -109,8 +116,12 @@ test('ExternalActionGuard prevents intra-task and cross-task duplicate publishes
       assert.equal(retryUncertain.allowed, false);
       assert.equal(retryUncertain.status, 'uncertain');
 
+      const review = { taskId: 't_review', scopeId: 'main' };
+      const clear = { actionId: rUnc.actionId, status: 'failed_safe' };
+      assert.equal(guard.finish(clear, review, 'uncertain').updated, false);
+      assert.equal(guard.finish({ ...clear, note: 'verified' }, owner, 'uncertain').updated, false);
       // Reconciled failed_safe releases the lock for retry
-      guard.finish({ actionId: rUnc.actionId, status: 'failed_safe', note: 'Verified absent on CSDN' });
+      guard.finish({ actionId: rUnc.actionId, status: 'failed_safe', note: 'Verified absent on CSDN' }, {taskId:'t_review',scopeId:'main'}, 'uncertain');
       const retrySafe = guard.reserve({
         platform: 'csdn', account: 'm0_59392335', actionType: 'publish',
         title: 'Ep03', content: 'CSDN draft body', taskId: 't_csdn2',
@@ -153,6 +164,7 @@ test('kith_send_email hard-enforces ExternalActionGuard, L0 isolates action tool
     let smtpCalls = 0;
     let shouldFailTransport = false;
     const fakeEmail = {
+      senderIdentity: () => ({id:'acc1', email:'u@163.com'}),
       listAccounts: () => [{ id: 'acc1', label: '163', email: 'u@163.com', provider: '163', isDefault: true, hasPassword: true }],
       listMessages: async () => { throw new Error('unused'); },
       readMessage: async () => { throw new Error('unused'); },

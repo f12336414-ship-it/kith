@@ -3,7 +3,7 @@ import {
   normalizeScopeId,
   parseWorkstreamScopeSlug,
   workstreamScopeId,
-  type ChatScopeSummary,
+  type ScopeContextState, type ChatScopeSummary,
   type CompactScopeResult,
   type ContextExpandInput,
   type ContextExpandResult,
@@ -93,15 +93,9 @@ export class ChatContextManager implements ContextLookupPort {
     return this.deps.messageRepo.listRecent(limit, scopeId);
   }
 
-  private unsummarized(scopeId: string, limit: number, windowStartAt?: string, through?: string) {
-    const rows = this.deps.messageRepo.listRecent(limit, scopeId, windowStartAt);
-    return through ? rows.slice(rows.findIndex((m) => m.id === through) + 1) : rows;
-  }
-
   buildScopeBootstrapData(scopeId: string, excludeMsgId?: string) {
     const cleanScope = normalizeScopeId(scopeId);
-    const ctxState = this.deps.messageRepo.getScopeContext?.(cleanScope) ?? null;
-    const rawHistory = this.unsummarized(cleanScope, 40, ctxState?.windowStartAt, ctxState?.summaryUpToMsgId).filter((m) => m.id !== excludeMsgId);
+    const { state: ctxState, tail: rawHistory } = this.collectContext(cleanScope, 'bootstrap', excludeMsgId);
     const { selected } = selectRecentTailByBudget(rawHistory, this.slots.recentTailChars ?? 6000, 4, this.slots.singleMsgFoldChars ?? 1400);
 
     const slug = parseWorkstreamScopeSlug(cleanScope);
@@ -115,7 +109,7 @@ export class ChatContextManager implements ContextLookupPort {
     const overview = slug ? '' : this.deps.workstreams?.formatActiveSummary();
     return {
       scopeHeader,
-      scopeSummary: ctxState?.summaryText || undefined,
+      scopeSummary: [ctxState.constraints?.join('\n'),ctxState.summaryText].filter(Boolean).join('\n') || undefined,
       recentConversation: selected,
       recentScopesIndex: overview && overview !== 'none' ? `活跃长期工作: ${overview}` : '',
     };
@@ -140,26 +134,39 @@ export class ChatContextManager implements ContextLookupPort {
 
   compactScope(rawScopeId?: string, forceAllBeforeLast = false): CompactScopeResult {
     const scopeId = normalizeScopeId(rawScopeId ?? this.activeScopeId);
-    const existing = this.deps.messageRepo.getScopeContext?.(scopeId);
-    const allMsgs = this.unsummarized(scopeId, 100, existing?.windowStartAt, existing?.summaryUpToMsgId);
+    const {state, tail, count} = this.collectContext(scopeId, forceAllBeforeLast ? 'manual' : 'rotate');
+    return { ok:true, scopeId, compactedMessages:count, keptMessages:tail.length,
+      summaryText: state.summaryText, updatedAt: state.updatedAt };
+  }
 
-    const minKeep = forceAllBeforeLast ? 2 : 4;
-    const { selected, dropped } = selectRecentTailByBudget(allMsgs, this.slots.recentTailChars ?? 6000, minKeep, this.slots.singleMsgFoldChars ?? 1400);
-    const toCompact = dropped.length > 0 ? dropped : (forceAllBeforeLast && allMsgs.length > 2 ? allMsgs.slice(0, -2) : []);
-    const now = new Date().toISOString();
-    if (toCompact.length === 0) {
-      return { ok: true, scopeId, compactedMessages: 0, keptMessages: selected.length, summaryText: existing?.summaryText ?? '', updatedAt: existing?.updatedAt ?? now };
+  private collectContext(scopeId: string, mode: 'manual' | 'rotate' | 'bootstrap', exclude?: string) {
+    const repo = this.deps.messageRepo;
+    let state: ScopeContextState = repo.getScopeContext?.(scopeId) ??
+      { scopeId, summaryText:'', updatedAt:new Date().toISOString() };
+    let count = 0;
+    const min = mode === 'manual' ? 2 : 4;
+    for (;;) {
+      const page = repo.contextPage(scopeId, state.summaryUpToMsgId, state.windowStartAt);
+      const rows = page.filter(m => m.id !== exclude);
+      const { dropped } = selectRecentTailByBudget(rows, this.slots.recentTailChars, min, this.slots.singleMsgFoldChars);
+      const over = rows.length >= this.slots.maxSessionTurns * 2 ||
+        rows.reduce((n,m)=>n+m.content.length,0) >= (this.slots.compactTriggerChars ?? this.slots.maxSessionChars);
+      const size = page.length > 100 ? Math.min(96, rows.length - min)
+        : dropped.length || (mode === 'manual' || over ? Math.max(0, rows.length - min) : 0);
+      if (!size) return { state, tail:rows, count };
+      const batch = rows.slice(0,size);
+      const constraints = new Set(state.constraints);
+      for (const message of batch) {
+        if (message.role !== 'user' || !/仅限|只写|只能|只允许|未经|不得|不允许|禁止|必须|不要|绝不|先确认|never |must |only /i.test(message.content)) continue;
+        constraints.add(message.content.replace(/\s+/g,' ').trim().slice(0,180));
+      }
+      state = { ...state, constraints: [...constraints].slice(-6),
+        summaryText: buildDeterministicScopeSummary(batch, state.summaryText),
+        summaryUpToMsgId: batch[batch.length - 1].id, updatedAt:new Date().toISOString() };
+      repo.saveScopeContext?.(state);
+      count += batch.length;
+      if (page.length <= 100) return { state, tail:rows.slice(size), count };
     }
-
-    const summaryText = buildDeterministicScopeSummary(toCompact, existing?.summaryText ?? '');
-    this.deps.messageRepo.saveScopeContext?.({
-      scopeId, summaryText, summaryUpToMsgId: toCompact[toCompact.length - 1].id, windowStartAt: existing?.windowStartAt, updatedAt: now,
-    });
-    return {
-      ok: true, scopeId, compactedMessages: toCompact.length,
-      keptMessages: forceAllBeforeLast && dropped.length === 0 ? Math.min(2, allMsgs.length) : selected.length,
-      summaryText, updatedAt: now,
-    };
   }
 
   listScopes(): ChatScopeSummary[] {

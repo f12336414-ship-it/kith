@@ -8,6 +8,7 @@ import type {
   ProactiveWakeupInput,
   QuietGateConfig,
 } from '../contracts/runtime-types.js';
+import { NoticeDelivery } from './notice-delivery.js';
 import { MemoryService } from '../domain/memory/memory-service.js';
 
 const DEFAULT_QUIET_GATE: QuietGateConfig = {
@@ -20,6 +21,7 @@ const DEFAULT_QUIET_GATE: QuietGateConfig = {
 };
 
 export class ProactiveEngine {
+  private readonly delivery: NoticeDelivery;
   private readonly items: ProactiveItem[] = [];
   private readonly pendingTransitionQueue: ProactiveItem[] = [];
   private readonly lastNotifiedAtByHash = new Map<string, number>();
@@ -31,11 +33,14 @@ export class ProactiveEngine {
   constructor(
     private readonly repo: ProactiveRepo,
     private readonly memory: MemoryService,
-    private readonly notifier: NotifierPort,
+    notifier: NotifierPort,
     private readonly eventBus: EventBusPort,
     private readonly config: QuietGateConfig = DEFAULT_QUIET_GATE,
     private onWakeup?: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean | 'defer'> | boolean | 'defer'
-  ) {}
+  ) {
+    this.delivery = new NoticeDelivery(repo,notifier);
+    this.items.push(...this.delivery.outstanding());
+  }
 
   setWakeupHandler(handler: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean | 'defer'> | boolean | 'defer'): void {
     this.onWakeup = handler;
@@ -89,8 +94,9 @@ export class ProactiveEngine {
       body,
       urgency,
       createdAt: new Date().toISOString(),
-      status: 'delivered',
+      status: 'queued',
     };
+    void this.delivery.start(item).catch(() => console.warn('[kith] Notice delivery deferred'));
     this.items.push(item);
     if (this.items.length > 100) this.items.splice(0, this.items.length - 100);
     return item;
@@ -118,6 +124,7 @@ export class ProactiveEngine {
   }
 
   private async flushDue(now: Date): Promise<ProactiveItem[]> {
+    await this.delivery.retry(now.getTime());
     const due = this.repo.listDueWakeups(now.toISOString());
     for (const w of due) {
       const disposition = await this.onWakeup?.(w);
@@ -156,13 +163,15 @@ export class ProactiveEngine {
     }
     for (const item of this.items) {
       const match = itemId ? item.id === itemId : item.topicKey === topicKey;
-      if (match && item.status === 'delivered') {
+      if (match && ['delivered','local','queued','uncertain'].includes(item.status) && !this.pendingTransitionQueue.includes(item)) {
+        this.delivery.dismiss(item.id);
         item.status = outcome;
       }
     }
   }
 
   dispose(): void {
+    this.delivery.dispose();
     if (this.reflectionTimer) {
       clearTimeout(this.reflectionTimer);
       this.reflectionTimer = null;
@@ -189,12 +198,12 @@ export class ProactiveEngine {
     }
 
     await this.deliverItem(item, now, hash);
-    return true;
+    return item.status === 'delivered';
   }
 
   private async deliverItem(item: ProactiveItem, now: Date, preHash?: string): Promise<void> {
     const hash = preHash ?? createHash('sha1').update(`${item.topicKey}:${item.title}`).digest('hex');
-    item.status = 'delivered';
+    item.status = 'queued';
     this.lastNotifiedAtByHash.set(hash, now.getTime());
     if (item.urgency !== 'urgent') {
       this.incrementDailyBudget(now);
@@ -207,7 +216,7 @@ export class ProactiveEngine {
       body: item.body,
       urgency: item.urgency,
     });
-    await this.notifier.notify(item.title, item.body, item.urgency === 'urgent' ? 'urgent' : 'normal');
+    await this.delivery.start(item);
   }
 
   private draftToInbox(item: ProactiveItem, reason: string): void {

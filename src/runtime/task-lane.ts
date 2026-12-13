@@ -6,6 +6,8 @@ import { redactSecrets } from '../kernel/dlp.js';
 import { ResourceLockManager } from './resource-lock.js';
 import { TaskApprovalGate, type ActiveTaskContext } from './task-approval-gate.js';
 import { executeSandboxTask, executeWorkerTask, type WorkerServices, type TaskOutcome } from './task-executors.js';
+import { persistOutcome, recordFailure } from './task-finalization.js';
+import { taskResources } from './task-resources.js';
 import { prepareTask } from './workstream-context.js';
 
 interface TaskLaneDeps extends WorkerServices {
@@ -20,6 +22,7 @@ interface TaskLaneDeps extends WorkerServices {
 }
 interface RunningTask extends ActiveTaskContext {
   controller: AbortController;
+  servers: ReturnType<typeof taskResources>['servers'];
   completion?: Promise<void>;
   acceptingTools: boolean;
 }
@@ -54,11 +57,8 @@ export class TaskLaneManager {
       deps.eventBus.on('task.cancelled', ({ taskId }) => this.stopAttempt(taskId, 'Task cancelled')),
     ];
     this.heartbeat = setInterval(() => {
-      try {
-        deps.locks.renewHeld();
-      } catch (err) {
-        console.warn('[kith] Failed to renew task locks:', errorMessage(err));
-      }
+      try { deps.locks.renewHeld(); }
+      catch (err) { console.warn('[kith] Failed to renew task locks:', errorMessage(err)); }
     }, deps.locks.renewalIntervalMs).unref();
   }
   reportPlatform(taskId: string, step: PlatformStep): void {
@@ -104,7 +104,14 @@ export class TaskLaneManager {
             summary: '原模型或凭据版本不可用，请核对任务后再继续' });
           continue;
         }
-        const keys = task.resourceKeys?.length ? task.resourceKeys : task.queueProfile === 'heavy' ? ['gpu:default'] : [];
+        let resources;
+        try { resources = taskResources(task, this.deps.externalMcps); }
+        catch {
+          console.warn('[kith] MCP configuration unavailable', task.id);
+          retryMs = 15_000;
+          continue;
+        }
+        const { keys, servers } = resources;
         const locked = this.deps.locks.acquire(task.id, keys);
         if (!locked.acquired) {
           if (locked.blockedBy) blockedKeys.add(locked.blockedBy.resourceKey);
@@ -121,7 +128,7 @@ export class TaskLaneManager {
         }
         const controller = new AbortController();
         const attempt: RunningTask = {
-          task, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
+          task, servers, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
           traceEvents: [{ step: 'start', at: new Date().toISOString(), resourceKeys: keys }],
           allowedWriteRoots: [this.deps.workspaceDir],
           onLocksReleased: () => this.kick(),
@@ -247,10 +254,19 @@ export class TaskLaneManager {
       this.deps.capabilityServer.releaseTaskToken?.(task.id);
       this.gate.cancelForTask(task.id);
       await this.gate.waitForTaskTools(task.id);
-      if (this.disposed || this.deps.taskRepo.getById(task.id)?.status === 'cancelled') {
+      if (this.disposed || (attempt.signal?.aborted && !outcome.cancelled)) {
         this.rejectSystemRun(task.id, 'Task cancelled');
       } else if (outcome.cancelled) await this.cancelTask(task.id, task.id);
-      else this.complete(task, outcome, system);
+      else {
+        const receipt = await persistOutcome(this.deps.taskRepo, task, outcome, this.deps.notifier, attempt.controller.signal);
+        if (receipt) this.complete(task, receipt, outcome, system);
+        else {
+          if (!attempt.signal?.aborted) this.deps.eventBus.emit('task.updated', {
+            taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check', summary: '无法保存任务结果，请核实后再继续',
+          });
+          this.rejectSystemRun(task.id, 'Task result unavailable');
+        }
+      }
     } finally {
       try {
         this.gate.cancelForTask(task.id);
@@ -269,14 +285,7 @@ export class TaskLaneManager {
       }
     }
   }
-  private complete(task: TaskRecord, outcome: TaskOutcome, system?: SystemSandboxRun): void {
-    const receipt: TaskReceipt = {
-      taskId: task.id, scopeId: task.scopeId, status: outcome.ok ? 'done' : 'failed',
-      platformIssues: outcome.platformIssues, execution: outcome.execution,
-      summary: redactSecrets(outcome.summary).slice(0, 600), artifactPath: outcome.artifactPath, finishedAt: new Date().toISOString(),
-    };
-    if (task.kind !== 'system-sandbox') this.deps.taskRepo.finish(receipt, outcome.rawOutput);
-    else this.deps.taskRepo.updateStatus(task.id, receipt.status, JSON.stringify(receipt));
+  private complete(task: TaskRecord, receipt: TaskReceipt, outcome: TaskOutcome, system?: SystemSandboxRun): void {
     this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: receipt.status, summary: receipt.summary });
     if (system) {
       if (outcome.sandboxResult) system.resolve(outcome.sandboxResult);
@@ -285,14 +294,6 @@ export class TaskLaneManager {
     }
     if (task.kind === 'system-sandbox') return;
     this.deps.eventBus.emit('task.completed', { receipt, rawOutput: outcome.rawOutput });
-    if (outcome.ok) return;
-    try {
-      this.deps.memory.upsertLesson({
-        scope: 'task:' + task.kind, summary: 'Failure in ' + task.kind + ': ' + task.title.slice(0, 60),
-        detail: receipt.summary, sourceTaskId: task.id,
-      });
-    } catch (err) {
-      console.warn('[kith] Failed to store task lesson:', task.id, errorMessage(err));
-    }
+    if (!outcome.ok) recordFailure(this.deps.memory, task, receipt);
   }
 }

@@ -579,11 +579,12 @@ test('createInternalToolSpecs exposes and runs self-autonomy tools (project memo
     skillSave: async (input) => { calls.push(['skillSave', input]); return { id: 'evo_1', tier: 'L1', summary: input.name, checksPassed: true, status: 'applied', createdAt: '', updatedAt: '' }; },
     registerL2Tool: async (input) => { calls.push(['registerL2Tool', input]); return { id: 'evo_2', tier: 'L2', summary: input.toolName, checksPassed: true, status: 'applied', createdAt: '', updatedAt: '' }; },
     scheduleWakeup: async (input) => { calls.push(['scheduleWakeup', input]); return { ok: true, topicKey: input.topicKey, wakeAtIso: input.wakeAtIso }; },
-  });
+  }, { workspaceDir: os.tmpdir(), run: (id, name, input, execute) => execute(new AbortController().signal) });
 
   const byName = new Map(specs.map((s) => [s.name, s]));
-  await byName.get('kith_memory_save').execute({ target: 'project', projectName: 'growth-plan', content: '# Plan' });
-  await byName.get('kith_save_skill').execute({ name: 'workflow-ops', description: 'Run ops', scope: 'ops', content: '# Steps' });
+  const ctx = { lane:'task', taskId:'tool-test' };
+  await byName.get('kith_memory_save').execute({ target: 'project', projectName: 'growth-plan', content: '# Plan' }, ctx);
+  await byName.get('kith_save_skill').execute({ name: 'workflow-ops', description: 'Run ops', scope: 'ops', content: '# Steps' }, ctx);
   await byName.get('kith_register_l2_tool').execute({ toolName: 'check', scriptFilename: 'run.py', scriptContent: 'print(1)', testCommand: 'python3 run.py' }, { lane: 'task', taskId: 'tool-test' });
   await byName.get('kith_schedule_wakeup').execute({ topicKey: 'weekly-review', note: 'Review stats', wakeAtIso: '2026-12-10T08:00:00.000Z' });
   await byName.get('kith_dispatch_task').execute({ kind: 'social-ops', title: 'Draft post', payload: { topic: 'ai' }, skillIds: ['workflow-ops'], resourceKeys: ['browser:default'], sideEffect: true });

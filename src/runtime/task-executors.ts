@@ -13,11 +13,11 @@ import type {
   ExternalActionRecord, BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
   ObservabilityPort, ProjectMemoryPort, SandboxPort, SkillLoaderPort, TaskRepo,
 } from '../contracts/ports.js';
-import { needsShellRecovery, TASK_TOOL_GUIDANCE } from './task-shell.js';
+import { needsShellRecovery, unresolvedRefusal, TASK_TOOL_GUIDANCE } from './task-shell.js';
 import { combineTurns, isNormalStop, recoverEmptyWorkerReply, workerFailure } from './model-turn.js';
 import { emitTaskTrace } from './task-trace.js';
 import { workerInstructions, type StepContextDeps } from './workstream-context.js';
-import { formatScopedLessonsSection, stripWorkstreamNextBlock } from './workstream-protocol.js';
+import { formatScopedLessonsSection, parseWorkstreamNextAction, stripWorkstreamNextBlock } from './workstream-protocol.js';
 
 interface ExecutionServices {
   workspaceDir: string;
@@ -32,7 +32,7 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
   listTaskActions?: (taskId: string) => ExternalActionRecord[];
   engine: AgentEnginePort;
   capabilityServer: CapabilityServerPort;
-  externalMcps: Pick<ExternalMcpPort, 'getServersForLane'>;
+  externalMcps: ExternalMcpPort;
   skills: Pick<SkillLoaderPort, 'readSkill'>;
   memory: Pick<ProjectMemoryPort, 'readCore' | 'listLessons'>;
   taskToolNames?: string[];
@@ -52,7 +52,7 @@ export interface TaskOutcome {
   sandboxResult?: SandboxExecResult;
 }
 
-type TaskAttempt = ActiveTaskContext & { controller: AbortController };
+type TaskAttempt = ActiveTaskContext & { controller: AbortController; servers: ReturnType<ExternalMcpPort['getServersForLane']> };
 
 function saveOutput(deps: Pick<ExecutionServices, 'maintenance'>, taskId: string, filename: string, output: string): string | undefined {
   if (!shouldOffloadArtifact(output)) return undefined;
@@ -113,14 +113,6 @@ export async function executeSandboxTask(
   return { ok, summary: safeCombined.slice(0, 500), rawOutput: safeCombined, artifactPath, sandboxResult: result };
 }
 
-const DIAG_WEB_RE = /browser|web|csdn|twitter|\bx\b|网页|浏览器|登录|发帖|发布/i;
-
-function resolveTaskMcpTags(task: TaskRecord, payload: Record<string, unknown>): string[] | undefined {
-  if (Array.isArray(payload.mcpTags)) return payload.mcpTags.filter((s): s is string => typeof s === 'string');
-  if ((task.kind === 'diagnostics' || task.kind === 'email') && !DIAG_WEB_RE.test(task.title)) return [];
-  return undefined;
-}
-
 export async function executeWorkerTask(
   deps: WorkerServices & { gate: Pick<TaskApprovalGate, 'requestPermission' | 'extendBudget'> },
   attempt: TaskAttempt, payload: Record<string, unknown>
@@ -137,7 +129,7 @@ export async function executeWorkerTask(
   const loadedSkills = skillIds.map((id) => deps.skills.readSkill(id)).filter((skill) => skill !== null);
   const mcpServers = [
     deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }),
-    ...deps.externalMcps.getServersForLane('task', resolveTaskMcpTags(task, payload)),
+    ...attempt.servers,
   ];
   const pin = taskPin(task);
   delete payload._model;
@@ -187,7 +179,7 @@ export async function executeWorkerTask(
       'Use browser automation for browser-only workflows. Request login with waitForCompletion=true for required QR codes, credentials or CAPTCHA.',
       'All isolated commands, external email sends and changes outside your work area require their own approval. Use the provided Kith tools for internal data, credentials and configuration.',
       'When sharing screenshots or QR codes for the user to view or scan, save them under workspace/artifacts/ and embed Markdown image syntax ![description](/api/artifacts?path=<relPath>&raw=1) instead of raw file:// paths.',
-      'External Action Idempotency (MANDATORY): Before any external publish/post/submit (X, CSDN, cnblogs, etc.), ALWAYS call kith_action_reserve first; if allowed=false (confirmed/uncertain/reserved), STOP and reconcile—NEVER re-post. After submitting, wait >=15s and hard-reload/verify live before calling kith_action_finish(confirmed|uncertain|failed_safe). Never blindly retry an uncertain submit.',
+      'External Action Idempotency (MANDATORY): Before any external publish/post/submit (X, CSDN, cnblogs, etc.), ALWAYS call kith_action_reserve first; if allowed=false (confirmed/uncertain/reserved), STOP and reconcile—NEVER re-post. After submitting, wait >=15s and hard-reload/verify live before calling kith_action_finish(confirmed|uncertain|failed_safe). Never blindly retry an uncertain submit. After pausing for approval, verify the active account, tab and target again before taking any browser action.',
       ...(process.env.KITH_BROWSER_MODE?.trim().toLowerCase() === 'windows-host'
         ? ['Browser File Upload (Windows Host): The active Chrome runs natively on Windows. Before passing any WSL path (/home/...) to browser-use file upload inputs, convert it via wslpath -w <path> (e.g. \\\\wsl.localhost\\Ubuntu\\...).']
         : []),
@@ -215,7 +207,7 @@ export async function executeWorkerTask(
         const callId = id || `tc_${++anonymousCalls}`;
         if (!engine.startsWith('api:') && !budget.observe(callId, session)) return;
         if (toolCalls.length < 640) {
-          traceEvents.push({ step: 'tool', at: now, title: platforms.prefix() + redactSecrets(title), status });
+          traceEvents.push({ step: 'tool', id: callId, at: now, title: platforms.prefix() + redactSecrets(title), status });
           toolCalls.push({ id: callId, title: redactSecrets(title), status, timestamp: now });
         }
         deps.taskRepo.updateCheckpoint(task.id, JSON.stringify({ stage: 'tool', detail, updatedAt: now }));
@@ -273,8 +265,12 @@ export async function executeWorkerTask(
     const redacted = redactSecrets(result.text);
     const rawOutput = deps.maintenance.rewriteInlineImages ? deps.maintenance.rewriteInlineImages(redacted, task.id) : redacted;
     const summary = task.kind === 'workstream-step' ? stripWorkstreamNextBlock(rawOutput) : rawOutput;
+    const issues = platforms.issues(true);
+    const next = task.kind === 'workstream-step' && parseWorkstreamNextAction(rawOutput);
+    const incomplete = issues.length && (!next || next.action === 'done');
     const failure = workerFailure(result, signal, promptError)
-      ?? (needsShellRecovery(traceEvents, result.text) ? '脚本未执行，改用受控工具后仍受阻。' + summary : undefined);
+      ?? (unresolvedRefusal(traceEvents, result.text) ? '操作被拒绝，任务未确认完成。' + summary : undefined)
+      ?? (incomplete ? issues.map(i => '【' + i.platform + '】' + i.detail).join('，') : undefined);
     const artifactPath = saveOutput(deps, task.id, 'result.md', rawOutput);
     emitTaskTrace(deps.observability, task, payload, {
       engine, model: result.model, startedIso: new Date(startedAt).toISOString(),
@@ -283,7 +279,6 @@ export async function executeWorkerTask(
       output: rawOutput, thoughts: redactSecrets(thoughts) || undefined, toolCalls, error: failure,
     });
     traceEvents.push({ step: failure ? 'worker_failed' : 'worker_done', stopReason: result.stopReason, toolCalls: result.toolCalls, artifactPath });
-    const issues = platforms.issues();
     const context = failure || issues.length ? platforms.summary() : '';
     return { ok: !failure && !budget.declined, cancelled: budget.declined, platformIssues: issues.length ? issues : undefined,
       execution: pin && { ...pin, model: result.model ?? pin.model }, summary: context + (failure ?? summary), artifactPath, rawOutput };

@@ -1,6 +1,7 @@
+import { browserTag } from './platform-catalog.js';
 import { randomUUID } from 'node:crypto';
 import { CLI_PROVIDERS } from '../contracts/cli-providers.js';
-import { workstreamScopeId } from '../contracts/context-types.js';
+import { parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
 import type { ModelCatalog, ModelChoice, ModelConnection, ModelPin } from '../contracts/model-types.js';
 import type { ExternalMcpPort, ModelEngineFactory, OAuthPort, SettingsPort, TaskRepo } from '../contracts/ports.js';
 import type { WorkstreamRepo } from '../contracts/repo-ports.js';
@@ -17,7 +18,7 @@ interface Dependencies {
   oauth: OAuthPort;
   mcps: ExternalMcpPort;
   tasks: Pick<TaskRepo, 'listActive'>;
-  workstreams: Pick<WorkstreamRepo, 'list'>;
+  workstreams: Pick<WorkstreamRepo, 'list' | 'getBySlug'>;
   onChange: () => void;
 }
 
@@ -54,7 +55,8 @@ export class ModelService {
 
   private workstreams() {
     return this.deps.workstreams.list().map(ws => ({
-      slug: ws.slug, title: ws.title, status: ws.status, requiresBrowser: inferWorkstreamMcpTags(ws).includes('browser'),
+      slug: ws.slug, title: ws.title, status: ws.status, browserProfile: ws.browserProfile,
+      requiresBrowser: inferWorkstreamMcpTags(ws).some(browserTag),
     }));
   }
 
@@ -93,16 +95,27 @@ export class ModelService {
   pinTask(scope: string, payload: Record<string, unknown>, once?: ModelChoice): ModelPin {
     const { models } = this.deps.settings.get();
     const pin = resolveModel(models, 'task', scope, once);
-    if (Array.isArray(payload.mcpTags) && payload.mcpTags.some(tag => tag === 'browser' || tag === 'web')) {
-      this.checkBrowser(models, pin, scope);
+    if (models.connections.find(c => c.id === pin.connectionId)?.kind === 'api') pin.builtInOnly = true;
+    const slug = parseWorkstreamScopeSlug(scope);
+    const configured = slug && this.deps.workstreams.getBySlug(slug)?.browserProfile;
+    if (configured) pin.browserProfile = configured;
+    if (Array.isArray(payload.mcpTags) && payload.mcpTags.some(browserTag)) {
+      const requested = payload.mcpTags.filter(t => browserTag(t) && t.startsWith('browser:'));
+      if (configured === 'none' || (configured && requested.some(t => t !== 'browser:' + configured))) {
+        throw new Error('浏览器档案与当前工位配置不符');
+      }
+      this.checkBrowser(models, pin, scope, configured || requested[0]?.slice(8));
       pin.requiresBrowser = true;
     }
     return pin;
   }
 
-  private checkBrowser(models: ModelCatalog, pin: ModelPin, label: string) {
+  private checkBrowser(models: ModelCatalog, pin: ModelPin, label: string, profile?: string) {
     const target = models.connections.find(c => c.id === pin.connectionId)!;
-    if (!browserServers(this.deps.mcps, target).length) throw new Error(label + ' 需要浏览器，' + target.name + ' 缺少可用的浏览器 MCP');
+    const servers = browserServers(this.deps.mcps, target);
+    if (!servers.some(s => !profile || s.tags.includes('browser:' + profile))) {
+      throw new Error(label + ' 需要浏览器，' + target.name + ' 缺少可用的浏览器 MCP ' + (profile ?? ''));
+    }
   }
 
   async probe(body: unknown) {
@@ -206,7 +219,7 @@ export class ModelService {
     for (const ws of scopes) {
       resolveModel(models, 'chat', workstreamScopeId(ws.slug));
       const task = resolveModel(models, 'task', workstreamScopeId(ws.slug));
-      if (ws.requiresBrowser && !['archived', 'done'].includes(ws.status)) this.checkBrowser(models, task, ws.title);
+      if (ws.requiresBrowser && !['archived', 'done'].includes(ws.status)) this.checkBrowser(models, task, ws.title, ws.browserProfile);
     }
     return this.commit(models);
   }

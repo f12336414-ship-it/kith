@@ -146,6 +146,21 @@ const MIGRATIONS: SqliteMigration[] = [
       `);
     },
   },
+  {
+    version: 6,
+    name: 'workstream_receipts_and_notifications',
+    apply(db) {
+      db.exec(`
+        ALTER TABLE workstreams ADD COLUMN browser_profile TEXT;
+        ALTER TABLE scope_contexts ADD COLUMN constraints_json TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE workstream_runs ADD COLUMN applied INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE notice_deliveries (
+          id TEXT PRIMARY KEY, item_json TEXT NOT NULL, due_at INTEGER NOT NULL
+        );
+        CREATE INDEX idx_notice_due ON notice_deliveries(due_at);
+      `);
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

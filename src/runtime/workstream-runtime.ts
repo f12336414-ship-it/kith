@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
 import type { EmailPort } from '../contracts/email-types.js';
-import type { MessageRepo, NotifierPort, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, WorkstreamMetaRow, WorkstreamScheduleRepo } from '../contracts/ports.js';
+import type { MessageRepo, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, WorkstreamMetaRow, WorkstreamScheduleRepo } from '../contracts/ports.js';
 import type { ProactiveSignalInput, UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/runtime-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
@@ -23,7 +23,6 @@ export interface WorkstreamRuntimeDeps {
   sandbox: SandboxPort;
   email?: EmailPort;
   messageRepo: Pick<MessageRepo, 'append' | 'getById'>;
-  notifier: NotifierPort;
   eventBus: EventBusPort;
   retryBaseMs?: number;
 }
@@ -190,7 +189,7 @@ export class WorkstreamRuntime {
   updateAndResume(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null {
     const prev = this.deps.workstreams.getWorkstream(slug);
     const next = this.deps.workstreams.updateWorkstream(slug, patch);
-    if (next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor) {
+    if (patch.status === 'active' && next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor) {
       if (this.deps.schedule.pendingActions().some(a => a.slug === next.slug) || this.deps.schedule.getCircuit(next.slug)) return next;
       this.triggerStep(slug, { source: 'user', summary: '工作已恢复进行，继续当前下一步。' });
     }
@@ -199,14 +198,17 @@ export class WorkstreamRuntime {
 
   onTaskCompleted(task: TaskRecord, receipt: TaskReceipt, rawOutput?: string): void {
     const { slug, burstTurn, retryCount, autonomy } = readStep(task.payloadJson);
-    if (!slug) return;
+    if (!slug || !this.deps.schedule.canApplyStep(slug, task.id)) return;
     const current = this.deps.workstreams.getWorkstream(slug);
     if (!current || ['done', 'archived'].includes(current.status)) return;
     const ws = { ...current, autonomy: restrictAutonomy(autonomy, current.autonomy) };
     if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && task.effectStarted)) return;
 
+    if (current.status === 'paused' && parseWorkstreamNextAction(rawOutput ?? '')?.action !== 'continue') return;
+    if (current.waitFor === 'user') return;
     if (receipt.status === 'done') this.handleDoneReceipt(ws, burstTurn, rawOutput ?? '', receipt);
     else if (receipt.status === 'failed') this.handleFailedReceipt(ws, task, receipt.summary, burstTurn, retryCount);
+    this.deps.schedule.markStepApplied(task.id);
   }
 
   private handleDoneReceipt(ws: WorkstreamRecord, burstTurn: number, rawOutput: string, receipt: TaskReceipt): void {

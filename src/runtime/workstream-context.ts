@@ -1,6 +1,6 @@
 import { parseWorkstreamScopeSlug } from '../contracts/context-types.js';
 import type { WorkstreamAutonomy } from '../contracts/runtime-types.js';
-import { buildWorkstreamWorkerPrompt } from './workstream-protocol.js';
+import { buildWorkstreamWorkerPrompt, inferWorkstreamMcpTags } from './workstream-protocol.js';
 import type { MessageRepo, ProjectMemoryPort, WorkstreamMetaRow } from '../contracts/ports.js';
 import type { TaskRecord } from '../contracts/types.js';
 
@@ -54,6 +54,9 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
     if (ws.waitFor === 'user' || ws.waitFor === 'circuit_open') return 'defer';
   }
   const platforms = ws.platforms;
+  // A queued job must never silently switch accounts or gain browser access.
+  const tags = inferWorkstreamMcpTags(ws);
+  if (payload.mcpTags && JSON.stringify(payload.mcpTags) !== JSON.stringify(tags)) return 'cancel';
   return { ...task, sideEffect: Boolean(task.effectStarted || autonomy !== 'manual'), payloadJson: JSON.stringify({ ...payload, autonomy, platforms }) };
 }
 

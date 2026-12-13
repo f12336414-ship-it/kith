@@ -189,7 +189,7 @@ export interface InternalToolHandlers {
     summary?: string;
     reason?: string;
     projectName?: string;
-  }): Promise<{ ok: boolean; detail: string }>;
+  }, context?: ToolExecutionContext): Promise<{ ok: boolean; detail: string }>;
   dispatchTask(input: DispatchTaskInput, context?: ToolExecutionContext): Promise<DispatchTaskResult>;
   inspectTask(taskId: string): Promise<TaskRecord | null>;
   cancelTask(taskId: string, context?: ToolExecutionContext): Promise<TaskCancellation>;
@@ -228,6 +228,7 @@ export interface InternalToolHandlers {
   contextExpand?: (input: ContextExpandInput, context?: ToolExecutionContext) => Promise<ContextExpandResult>;
   actionReserve?: (input: ExternalActionReserveInput, context?: ToolExecutionContext) => Promise<ExternalActionReserveResult>;
   actionFinish?: (input: ExternalActionFinishInput, context?: ToolExecutionContext) => Promise<{ updated: boolean; action: ExternalActionRecord | null }>;
+  actionReconcile?: InternalToolHandlers['actionFinish'];
   actionList?: (query: ExternalActionListQuery) => Promise<{ actions: ExternalActionRecord[] }>;
 }
 
@@ -244,7 +245,7 @@ export interface SkillLoaderPort {
 }
 
 export interface ExternalMcpPort {
-  getServersForLane(lane: 'chat' | 'task', tags?: string[]): AcpMcpServerConfig[];
+  getServersForLane(lane: 'chat' | 'task', tags?: string[], configs?: ExternalMcpConfig[]): AcpMcpServerConfig[];
   listConfigs(): ExternalMcpConfig[];
   saveConfigs(servers: ExternalMcpConfig[]): void;
 }
@@ -264,7 +265,9 @@ export interface SettingsPort {
 }
 
 export interface NotifierPort {
-  notify(title: string, body: string, urgency?: 'normal' | 'urgent'): Promise<void>;
+  destination?(): string | undefined;
+  targets?(): Map<string, NotifierPort>;
+  notify(title: string, body: string, urgency?: 'normal' | 'urgent'): Promise<void | 'skipped' | 'uncertain'>;
 }
 
 export interface SignalWatcherPort {

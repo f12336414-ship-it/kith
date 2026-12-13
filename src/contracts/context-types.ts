@@ -25,6 +25,7 @@ export function normalizeScopeId(raw?: string): string {
 }
 
 export interface ScopeContextState {
+  constraints?: string[];
   scopeId: string;
   summaryText: string;
   summaryUpToMsgId?: string;

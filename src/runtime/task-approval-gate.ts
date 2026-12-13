@@ -43,8 +43,11 @@ function formatApprovalTitle(reason: string, req: PermissionRequest, workspaceDi
     const dir = workspaceDir && path.isAbsolute(raw.workDir) ? path.relative(workspaceDir, raw.workDir) : raw.workDir;
     label = `${raw.allowNetwork ? 'net=ON' : 'net=OFF'} | dir=${dir.replace(/\\/g, '/')} | ${label}`;
   } else if (tool === 'kith_send_email') {
-    const recipients = ['to', 'cc', 'bcc'].flatMap((field) => Array.isArray(raw?.[field]) ? raw[field].map(String) : []);
+    const recipients = ['to', 'cc'].flatMap((field) => Array.isArray(raw?.[field]) ? raw[field].map(String) : []);
+    if (Array.isArray(raw?.bcc) && raw.bcc.length) recipients.push('密送 ' + raw.bcc.length + ' 人');
     label = `${String(raw?.account ?? '默认邮箱')} → ${recipients.join(', ')} | 主题: ${String(raw?.subject ?? '')}`;
+  } else if (tool === 'kith_action_reconcile') {
+    label = [raw?.actionId, raw?.status, raw?.note].join(' · ');
   } else if (tool === 'kith_register_l2_tool') {
     label = `${String(raw?.toolName ?? '')}/${String(raw?.scriptFilename ?? '')} | ${String(raw?.testCommand ?? '')}`;
   } else if (req.kind && ['edit', 'move', 'delete', 'read', 'search'].includes(req.kind)) {
@@ -68,7 +71,8 @@ export class TaskApprovalGate {
     private readonly eventBus: EventBusPort,
     private readonly workspaceDir?: string,
     private readonly canonicalizePath?: (target: string) => string,
-    private readonly getPolicy?: () => ApprovalPolicy | undefined
+    private readonly getPolicy?: () => ApprovalPolicy | undefined,
+    private readonly senderIdentity?: (selector?: string) => { id: string; email: string }
   ) { this.tickets = new ApprovalTickets(workspaceDir); }
 
   bindActiveTaskLookup(lookup: (taskId: string) => ActiveTaskContext | undefined): void {
@@ -82,12 +86,14 @@ export class TaskApprovalGate {
     run: (signal: AbortSignal) => Promise<unknown>): Promise<unknown> {
     const signal = this.getTaskSignal(id);
     if (!signal || signal.aborted) throw new Error('Requires an active task');
-    const result = await this.authorizeToolCall(id, tool, input);
-    if (!result.approved) throw new Error(result.reason);
+    const resultApproval = await this.authorizeToolCall(id, tool, input);
+    if (!resultApproval.approved) throw new Error(resultApproval.reason);
     try {
       signal.throwIfAborted();
-      return await run(signal);
-    } finally { result.release?.(); }
+      const result = await run(signal);
+      resultApproval.completed?.();
+      return result;
+    } finally { resultApproval.release?.(); }
   }
 
   async waitForTaskTools(taskId: string): Promise<void> { await this.turns.get(taskId); }
@@ -107,7 +113,7 @@ export class TaskApprovalGate {
 
   async authorizeToolCall(
     taskId: string | undefined, toolName: string, input: Record<string, unknown>
-  ): Promise<{ approved: boolean; reason?: string; release?: () => void }> {
+  ): Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void }> {
     const active = taskId ? this.activeTaskLookup?.(taskId) : undefined;
     const tool = internalToolName(toolName);
     if (!active || active.task.id !== taskId || !tool) return { approved: false, reason: 'Tool requires an active task.' };
@@ -120,7 +126,7 @@ export class TaskApprovalGate {
       };
       if (!await this.admit(active, req, 'execute')) return { approved: false, reason: 'Tool approval denied or cancelled.' };
       authorized = true;
-      return { approved: true, release };
+      return { approved: true, release, completed: () => { active.traceEvents.push({ step: 'tool_executed', toolName: tool }); } };
     } finally {
       if (!authorized) release();
     }
@@ -198,8 +204,13 @@ export class TaskApprovalGate {
   private async admit(active: ActiveTaskContext, req: PermissionRequest,
     phase: 'provider' | 'execute' | 'budget', details?: string): Promise<boolean> {
     const { task, traceEvents } = active;
+    if (this.senderIdentity && internalToolName(req.toolName) === 'kith_send_email') {
+      const input = req.rawInput as Record<string, unknown>;
+      const sender = this.senderIdentity(typeof input?.account === 'string' ? input.account : undefined);
+      req = { ...req, rawInput: { ...input, account: sender.email, accountId: sender.id } };
+    }
     const { decision, rule, reason, effect, tool } = this.evaluate(active, req);
-    const event = { toolName: req.toolName, kind: req.kind, phase, scopeId: task.scopeId, decision, rule };
+    const event = { toolCallId: req.toolCallId, toolName: req.toolName, kind: req.kind, phase, scopeId: task.scopeId, decision, rule };
     if (decision === 'redirect' || decision === 'deny') {
       traceEvents.push({ step: 'permission_auto_denied', ...event, reason });
       return false;
@@ -208,7 +219,10 @@ export class TaskApprovalGate {
       const key = tool && this.tickets.key(task.id, req);
       const hasTicket = phase === 'execute' && key && this.tickets.consume(key);
       if (!hasTicket) {
-        if (await this.prompt(active, req, details ?? reason!, rule) !== 'approved' || !this.isAvailable(active)) return false;
+        if (await this.prompt(active, req, details ?? reason!, rule) !== 'approved' || !this.isAvailable(active)) {
+          traceEvents.push({ step: 'permission_refused', ...event });
+          return false;
+        }
         const current = this.evaluate(active, req).decision;
         if (current === 'deny' || current === 'redirect') {
           traceEvents.push({ step: 'permission_auto_denied', ...event, decision: 'deny', reason: '等待期间审批策略已收紧' });

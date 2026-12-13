@@ -93,14 +93,22 @@ export class SqliteActionStore implements ExternalActionRepo {
     }
   }
 
-  finish(input: ExternalActionFinishInput): ExternalActionRecord | null {
+  finish(input: ExternalActionFinishInput, owner: { taskId: string; scopeId: string }, expected: 'reserved' | 'uncertain'): ExternalActionRecord | null {
+    const previous = this.getById(input.actionId);
+    if (!previous || previous.scopeId !== owner.scopeId || !owner.taskId) return null;
+    if (expected === 'reserved' && previous.taskId !== owner.taskId) return null;
+    if (previous.status === 'confirmed' && input.status === 'confirmed' && previous.taskId === owner.taskId &&
+        (!input.externalId || input.externalId === previous.externalId) &&
+        (!input.externalUrl || input.externalUrl === previous.externalUrl)) return previous;
+    if (previous.status !== expected) return null;
+    if (expected === 'uncertain' && (!input.note?.trim() || input.status === 'uncertain')) return null;
     const now = new Date().toISOString();
     const res = this.db
       .prepare(
         `UPDATE external_actions
          SET status = ?, external_id = COALESCE(?, external_id), external_url = COALESCE(?, external_url),
              note = COALESCE(?, note), updated_at = ?
-         WHERE id = ?`
+         WHERE id = ? AND status = ? AND task_id IS ? AND scope_id = ? AND updated_at = ?`
       )
       .run(
         input.status,
@@ -108,7 +116,7 @@ export class SqliteActionStore implements ExternalActionRepo {
         input.externalUrl ?? null,
         input.note ?? null,
         now,
-        input.actionId
+        input.actionId, expected, previous.taskId ?? null, owner.scopeId, previous.updatedAt
       );
     if (res.changes === 0) return null;
     return this.getById(input.actionId);

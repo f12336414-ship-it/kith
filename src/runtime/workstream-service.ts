@@ -1,3 +1,4 @@
+import { profileName } from './platform-catalog.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { projectSlug } from '../kernel/project-slug.js';
@@ -24,7 +25,7 @@ import { WorkstreamActivityTracker } from './workstream-activity.js';
 import type { WorkstreamContext } from './workstream-context.js';
 import { serializeFrontmatter } from '../domain/memory/frontmatter.js';
 import {
-  STATUS_ORDER,
+  documentRevision, STATUS_ORDER,
   VALID_AUTONOMY,
   applyWorkstreamPatchMarkdown,
   buildWorkstreamRecord,
@@ -209,6 +210,7 @@ export class WorkstreamService {
     };
     const platforms = (input.platforms ?? []).map((s) => s.trim()).filter(Boolean);
     if (platforms.length) meta.platform = platforms.join(', ');
+    if (input.browserProfile) meta.browserProfile = profileName(input.browserProfile);
     if (input.cadence?.trim()) meta.cadence = input.cadence.trim();
     if (input.artifactDir?.trim()) meta.artifactDir = input.artifactDir.trim();
     if (input.monitor?.trim()) meta.monitor = input.monitor.trim();
@@ -231,12 +233,12 @@ export class WorkstreamService {
 
   updateWorkstream(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null {
     const clean = path.basename(slug.replace(/\.md$/i, ''));
-    if (!this.deps.memory.projectExists(clean)) return null;
-    if (typeof patch.content === 'string') {
-      this.deps.memory.writeProject(clean, patch.content);
-      return this.getWorkstream(clean);
+    const entry = this.deps.memory.getProjectEntry(clean);
+    if (!entry) return null;
+    if (patch.revision !== undefined && patch.revision !== documentRevision(entry)) {
+      throw Object.assign(new Error('工位已有新进度，请刷新后再保存'), { code: 'STALE_WORKSTREAM' });
     }
-    const nextMd = applyWorkstreamPatchMarkdown(this.deps.memory.readProject(clean), patch);
+    const nextMd = applyWorkstreamPatchMarkdown(entry.content, patch);
     this.deps.memory.writeProject(clean, nextMd);
     if (patch.monitor !== undefined && !patch.monitor.trim()) this.deps.activity?.clearLastMonitor(clean);
     return this.getWorkstream(clean);

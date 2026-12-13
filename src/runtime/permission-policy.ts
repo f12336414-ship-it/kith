@@ -1,7 +1,8 @@
 import { DEFAULT_APPROVALS, EDITABLE_RULES, INTERNAL_TOOLS, type ApprovalPolicy, type ApprovalRules, type InternalToolName } from '../contracts/permissions.js';
 import type { PermissionRequest } from '../contracts/types.js';
+import { projectSlug } from '../kernel/project-slug.js';
 import { isNativeShell, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
-import { isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE } from './permission-paths.js';
+import { isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, managesWorkstreams, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE } from './permission-paths.js';
 
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
   Object.entries(INTERNAL_TOOLS).filter(([, tool]) => tool.lane === 'both').map(([name]) => name)
@@ -163,6 +164,15 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   const tool = internalToolName(req.toolName);
   if (tool) {
     const entry = INTERNAL_TOOLS[tool];
+    if (tool === 'kith_memory_save') {
+      const input = req.rawInput as Record<string, unknown> | undefined;
+      if (input?.target === 'project') {
+        let slug: string;
+        try { slug = projectSlug(String(input.projectName ?? '')); }
+        catch { return decide('protected', '缺少有效的目标工位'); }
+        if (ctx.scopeId !== 'ws:' + slug) return decide('protected', '只能更新当前工位进展');
+      }
+    }
     if (entry.access === 'confirm') {
       if (tool === 'kith_sandbox_exec' && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
       const raw = req.rawInput as Record<string, unknown> | undefined;
@@ -173,6 +183,14 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     return decide(entry.access, '保存工作区内容', tool);
   }
   if (reservedTool(req.toolName)) return decide('protected', '未注册的内部工具或错误的工具来源');
+  const { workspaceDir, canonicalizePath } = ctx;
+  const roots = ctx.allowedWriteRoots ?? (workspaceDir ? [workspaceDir] : []);
+  const base = ctx.cwd ?? roots[0];
+  const managed = (target: string) => !!workspaceDir && !!base &&
+    managesWorkstreams(target, base, workspaceDir, canonicalizePath);
+  const fileChange = req.kind === 'edit' || req.kind === 'move' || req.kind === 'delete';
+  const projectOnly = () => decide('protected', '工位档案只能通过工位服务更新正文');
+  if (fileChange && extractTargetPathList(req).some(managed)) return projectOnly();
   if (req.toolName === 'task_budget') return decide('budget', '追加工具调用额度');
   if (!/\s/.test(req.toolName) &&
       /^(?:.*[_-])?(?:publish|delete|remove|drop|destroy|purge|wipe|send_email|send_message|post_tweet|submit_payment|checkout|transfer)(?:[_-].*)?$/i.test(req.toolName)) {
@@ -184,13 +202,9 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   if (!hasCommand && (req.kind === 'read' || req.kind === 'search')) {
     return isSensitivePathAccess(req) ? decide('protected', '访问敏感凭据/系统认证文件') : decide('read', '');
   }
-  const { workspaceDir, canonicalizePath } = ctx;
-  const roots = ctx.allowedWriteRoots ?? (workspaceDir ? [workspaceDir] : []);
-  const base = ctx.cwd ?? roots[0];
   const allowedPath = (target: string) => base
     ? isPathAllowedWithinRoots(target, base, roots, workspaceDir, canonicalizePath)
     : !isExternalAbsoluteOrHomePath(target) && !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(target);
-  const fileChange = req.kind === 'edit' || req.kind === 'move' || req.kind === 'delete';
   if (fileChange) {
     const paths = extractTargetPathList(req);
     const targets = paths.join(' ') + ' ' + req.title;
@@ -205,7 +219,12 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     const server = parseToolIdentifier(req.toolName)?.server;
     if (server) return decide('restricted', '外部工具要求执行命令');
     const shellRequest = command !== req.toolName && (native || req.kind === 'execute');
-    const operations = classifyHostShellBoundary(command, allowedPath, ctx.fullWorkstream);
+    let touchesProject = false;
+    const operations = classifyHostShellBoundary(command, target => {
+      touchesProject ||= managed(target);
+      return allowedPath(target);
+    }, ctx.fullWorkstream);
+    if (touchesProject) return projectOnly();
     if (fileChange) operations.push({ rule: 'workspaceWrite', reason: '工作区内文件变更' });
     if (danger) {
       for (const { rule, reason } of operations) {

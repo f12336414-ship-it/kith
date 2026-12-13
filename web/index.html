@@ -342,6 +342,9 @@
         <div class="field">
           <label for="wf-platforms">目标平台（逗号分隔）</label>
           <input id="wf-platforms" name="platforms" type="text" placeholder="例如: CSDN, X" />
+          <label for="wf-browser">浏览器档案</label>
+          <input id="wf-browser" name="browserProfile" type="text" list="browser-profiles" maxlength="64" placeholder="留空自动匹配，可填档案名或 none 禁用" />
+          <datalist id="browser-profiles"><option value="none">不使用浏览器</option></datalist>
         </div>
         <div class="field">
           <label for="wf-cadence">推进节奏</label>
@@ -386,7 +389,7 @@
         <input id="wf-next" name="nextStep" type="text" placeholder="例如: 完成第 1 篇审校并设置定时巡检" />
       </div>
       <div class="field hidden" id="wf-content-wrap">
-        <label for="wf-content">工作计划正文 (Markdown，支持 YAML Frontmatter)</label>
+        <label for="wf-content">工作计划正文（Markdown，权限与调度在上方设置）</label>
         <textarea id="wf-content" name="content" rows="10" class="doc-editor"></textarea>
       </div>
       <div class="login-actions">

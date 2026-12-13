@@ -29,6 +29,7 @@ export function serializeFrontmatter(meta: Record<string, string>, order: string
   const keys = [...new Set([...order, ...Object.keys(meta)])].filter(
     (k) => meta[k] !== undefined && meta[k] !== ''
   );
+  if (keys.some(k => /[\r\n]/.test(meta[k]))) throw new Error('工作配置不能包含换行');
   return keys.length ? `---\n${keys.map((k) => `${k}: ${meta[k]}`).join('\n')}\n---\n\n` : '';
 }
 

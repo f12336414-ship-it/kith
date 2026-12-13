@@ -13,6 +13,8 @@ import type {
   TaskDispatchPort,
   TaskQueryPort,
 } from '../contracts/ports.js';
+import { projectSlug } from '../kernel/project-slug.js';
+import type { WorkstreamService } from './workstream-service.js';
 import { workstreamScopeId } from '../contracts/context-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import type { PlatformStep } from '../contracts/types.js';
@@ -22,6 +24,7 @@ import { resolveSafeSandboxWorkDir } from './permission-paths.js';
 export interface ToolHandlerDeps {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;
   workspaceDir: string;
+  workstreams: Pick<WorkstreamService, 'updateWorkstream'>;
   memory: MemoryToolPort;
   tasks: TaskDispatchPort & Pick<TaskQueryPort, 'inspectTask'>;
   cancelTask: (id: string, caller?: string) => Promise<TaskCancellation>;
@@ -35,7 +38,7 @@ export interface ToolHandlerDeps {
   actionGuard?: ExternalActionGuard;
   getActiveWorkstreamSlug?: () => string | undefined;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
-    Promise<{ approved: boolean; reason?: string; release?: () => void }>;
+    Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void }>;
   getTaskSignal?: (id?: string) => AbortSignal | undefined;
 }
 
@@ -58,7 +61,9 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       const signal = deps.getTaskSignal?.(ctx.taskId);
       ctx.signal?.throwIfAborted();
       signal?.throwIfAborted();
-      return await execute(signal ?? ctx.signal);
+      const result = await execute(signal ?? ctx.signal);
+      decision.completed?.();
+      return result;
     } finally { decision.release?.(); }
   }
   return {
@@ -68,22 +73,27 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return { ok: true };
     },
     memorySearch: async (query, limit) => deps.memory.search(query, limit),
-    memorySave: async (input) => {
+    memorySave: async (input, ctx) => {
+      if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
+      const origin = scope(ctx);
       if (input.target === 'core') {
         deps.memory.writeCore(input.content, input.reason ?? 'agent update');
         return { ok: true, detail: 'Updated core.md' };
       }
       if (input.target === 'project') {
-        const slug = input.projectName || input.summary || 'default';
-        deps.memory.writeProject(slug, input.content);
+        const slug = projectSlug(input.projectName ?? '');
+        if (workstreamScopeId(slug) !== origin) throw new Error('只能更新当前工位的进展，请将任务派到目标工位');
+        if (!deps.workstreams.updateWorkstream(slug, { content: input.content })) throw new Error('目标工位不存在');
         return { ok: true, detail: `Saved project ${slug}` };
       }
       if (input.target === 'inbox') {
         deps.memory.appendInbox(input.content, input.reason ?? 'agent draft');
         return { ok: true, detail: 'Appended to inbox.md' };
       }
+      const lessonScope = input.scope ?? (origin === 'main' ? 'general' : origin);
+      if (lessonScope.startsWith('ws:') && lessonScope !== origin) throw new Error('不能修改其他工位的经验');
       const lesson = deps.memory.upsertLesson({
-        scope: input.scope ?? 'general',
+        scope: lessonScope,
         summary: input.summary ?? input.content.slice(0, 80),
         detail: input.content,
       });
@@ -134,10 +144,16 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
               },
             };
           },
-          emailSend: (input, ctx) => authorized(ctx, 'kith_send_email', input, () =>
-            deps.actionGuard
-              ? deps.actionGuard.guardEmailSend(input, ctx?.taskId, scope(ctx), () => deps.email!.sendEmail(input))
-              : deps.email!.sendEmail(input)),
+          emailSend: async (input, ctx) => {
+            const sender = deps.email!.senderIdentity(input.account);
+            return authorized(ctx, 'kith_send_email', input, () => {
+              const now = deps.email!.senderIdentity(input.account);
+              if (now.id !== sender.id || now.email !== sender.email) throw new Error('审批期间发件账号已变化');
+              const send = () => deps.email!.sendEmail({ ...input, account: sender.id });
+              if (!deps.actionGuard) throw new Error('发信台账不可用');
+              return deps.actionGuard.guardEmailSend({ ...input, account: sender.email }, ctx!.taskId!, scope(ctx), send);
+            });
+          },
         }
       : {}),
     ...(deps.contextLookup
@@ -149,7 +165,15 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     ...(deps.actionGuard
       ? {
           actionReserve: async (input, ctx) => deps.actionGuard!.reserve({ ...input, taskId: ctx?.taskId, scopeId: scope(ctx) }),
-          actionFinish: async (input) => deps.actionGuard!.finish(input),
+          actionFinish: async (input, ctx) => {
+            if (!ctx?.taskId) throw new Error('Task required');
+            return deps.actionGuard!.finish(input, {taskId:ctx.taskId,scopeId:scope(ctx)});
+          },
+          actionReconcile: async (input, ctx) => {
+            if (!ctx?.taskId || !input.note?.trim() || input.status === 'uncertain') throw new Error('核验记录需要有效依据');
+            const owner = {taskId:ctx.taskId,scopeId:scope(ctx)};
+            return authorized(ctx,'kith_action_reconcile',input,async () => deps.actionGuard!.finish(input, owner, 'uncertain'));
+          },
           actionList: async (query) => deps.actionGuard!.list(query),
         }
       : {}),

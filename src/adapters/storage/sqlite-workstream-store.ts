@@ -27,6 +27,7 @@ function mapWorkstreamRow(r: Record<string, unknown>): WorkstreamMetaRow {
     monitorNetwork: Number(r.monitor_network ?? 0) === 1,
     maxTurnsPerBurst: Number(r.max_turns_per_burst ?? 8),
     platforms: parseStringArray(r.platforms_json),
+    browserProfile: typeof r.browser_profile === 'string' ? r.browser_profile : undefined,
     cadence: String(r.cadence ?? ''),
     artifactDir: typeof r.artifact_dir === 'string' && r.artifact_dir ? r.artifact_dir : undefined,
     skillIds: parseStringArray(r.skill_ids_json),
@@ -44,9 +45,9 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
         `INSERT INTO workstreams (
            slug, title, status, autonomy, wait_for, wait_reason, monitor,
            monitor_interval_sec, monitor_network, max_turns_per_burst,
-           platforms_json, cadence, artifact_dir, skill_ids_json, keywords_json, updated_at
+           platforms_json, browser_profile, cadence, artifact_dir, skill_ids_json, keywords_json, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(slug) DO UPDATE SET
            title = excluded.title,
            status = excluded.status,
@@ -58,6 +59,7 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
            monitor_network = excluded.monitor_network,
            max_turns_per_burst = excluded.max_turns_per_burst,
            platforms_json = excluded.platforms_json,
+           browser_profile = excluded.browser_profile,
            cadence = excluded.cadence,
            artifact_dir = excluded.artifact_dir,
            skill_ids_json = excluded.skill_ids_json,
@@ -76,6 +78,7 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
         row.monitorNetwork ? 1 : 0,
         row.maxTurnsPerBurst,
         JSON.stringify(row.platforms),
+        row.browserProfile ?? null,
         row.cadence,
         row.artifactDir ?? null,
         JSON.stringify(row.skillIds),

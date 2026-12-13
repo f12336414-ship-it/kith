@@ -34,9 +34,8 @@ export class ExternalMcpManager implements ExternalMcpPort {
     fs.renameSync(tmp, this.configPath);
   }
 
-  getServersForLane(lane: 'chat' | 'task', tags?: string[]): AcpMcpServerConfig[] {
+  getServersForLane(lane: 'chat' | 'task', tags?: string[], configs = this.listConfigs()): AcpMcpServerConfig[] {
     if (tags !== undefined && tags.length === 0) return [];
-    const configs = this.listConfigs();
     const tagSet = tags && tags.length > 0 ? new Set(tags) : null;
     const out: AcpMcpServerConfig[] = [];
 

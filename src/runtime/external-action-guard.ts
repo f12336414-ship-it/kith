@@ -30,11 +30,6 @@ export function computeExternalActionHash(input: ExternalActionReserveInput): st
   return createHash('sha256').update(payload).digest('hex');
 }
 
-function isPreSendValidationError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /\b(?:invalid|missing|not found|unauthorized|no recipients|no email account|empty)\b/i.test(msg);
-}
-
 export interface ExternalActionGuardDeps {
   repo: ExternalActionRepo;
   eventBus: EventBusPort;
@@ -100,14 +95,14 @@ export class ExternalActionGuard {
     });
   }
 
-  finish(input: ExternalActionFinishInput): { updated: boolean; action: ExternalActionRecord | null } {
+  finish(input: ExternalActionFinishInput, owner: {taskId: string; scopeId: string}, expected: 'reserved' | 'uncertain' = 'reserved') {
     const cleanNote = input.note ? redactSecrets(input.note).slice(0, 500) : undefined;
     const action = this.deps.repo.finish({
       ...input,
       externalUrl: input.externalUrl?.trim() || undefined,
       externalId: input.externalId?.trim() || undefined,
       note: cleanNote,
-    });
+    }, owner, expected);
     if (action && input.status === 'uncertain') {
       void this.deps.notifier?.notify(
         '外部操作结果不确定',
@@ -124,17 +119,21 @@ export class ExternalActionGuard {
 
   async guardEmailSend(
     input: EmailSendInput,
-    taskId: string | undefined,
+    taskId: string,
     scopeId: string,
     sendFn: () => Promise<EmailSendResult>
   ): Promise<EmailSendResult> {
-    const recipients = [...input.to].map((s) => s.trim().toLowerCase()).sort().join(',');
+    const addresses = (list: string[] = []) => [...new Set(list.map(s => s.trim().toLowerCase()))].sort();
+    const recipients = addresses(input.to).join(',');
+    const owner = { taskId, scopeId };
+    const envelope = JSON.stringify([addresses(input.cc), addresses(input.bcc), input.replyTo?.trim().toLowerCase() ?? '']);
     const resv = this.reserve({
       platform: 'email',
       account: (input.account || 'default').trim().toLowerCase(),
       actionType: 'send',
       targetHint: recipients,
       title: input.subject,
+      mediaKeys: input.cc?.length || input.bcc?.length || input.replyTo ? [createHash('sha256').update(envelope).digest('hex')] : [],
       content: `${input.text}\n${input.html ?? ''}`,
       taskId,
       scopeId,
@@ -142,15 +141,17 @@ export class ExternalActionGuard {
     if (!resv.allowed || !resv.actionId) {
       throw new Error(`Duplicate or uncertain email blocked (${resv.status}): ${resv.reason || 'check kith_action_list'}`);
     }
+    let sent: EmailSendResult;
     try {
-      const sent = await sendFn();
-      this.finish({ actionId: resv.actionId, status: 'confirmed', externalId: sent.messageId, note: `Sent to ${recipients}` });
-      return sent;
+      sent = await sendFn();
     } catch (err) {
-      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
-      const status = isPreSendValidationError(err) ? 'failed_safe' : 'uncertain';
-      this.finish({ actionId: resv.actionId, status, note: msg });
+      // SMTP errors may arrive after server acceptance. Never infer safe replay from error text.
+      this.finish({ actionId: resv.actionId, status: 'uncertain', note: 'SMTP 未能核实发送结果' }, owner);
       throw err;
     }
+    const status = sent.rejected?.length ? 'uncertain' : 'confirmed';
+    const result = this.finish({ actionId: resv.actionId, status, externalId: sent.messageId, note: 'SMTP ' + status }, owner);
+    if (!result.updated || status === 'uncertain') throw new Error('发送结果待核实，请勿重发');
+    return sent;
   }
 }

@@ -1,18 +1,18 @@
 const sharedRead = { lane: 'both', access: 'read' } as const;
 const sharedAction = { lane: 'both', access: 'action' } as const;
-const sharedWrite = { lane: 'both', access: 'workspaceWrite' } as const;
+const taskWrite = { lane: 'task', access: 'workspaceWrite' } as const;
 const taskRead = { lane: 'task', access: 'read' } as const;
 const taskAction = { lane: 'task', access: 'action' } as const;
 
 // Registration, visibility, effect tracking and permission checks share this catalog.
 export const INTERNAL_TOOLS = {
   kith_memory_search: sharedRead,
-  kith_memory_save: sharedWrite,
+  kith_memory_save: taskWrite,
   kith_dispatch_task: sharedAction,
   kith_inspect_task: sharedRead,
   kith_cancel_task: sharedAction,
   kith_read_skill: sharedRead,
-  kith_save_skill: sharedWrite,
+  kith_save_skill: taskWrite,
   kith_schedule_wakeup: sharedAction,
   kith_request_login: sharedAction,
   kith_email_accounts: sharedRead,
@@ -23,6 +23,7 @@ export const INTERNAL_TOOLS = {
   kith_action_list: sharedRead,
   kith_action_reserve: taskAction,
   kith_action_finish: taskAction,
+  kith_action_reconcile: { lane: 'task', access: 'confirm', reason: '核验并变更结果不确定的外发记录' },
   kith_platform_step: taskRead,
   kith_read_public_page: taskRead,
   kith_task_environment: taskRead,

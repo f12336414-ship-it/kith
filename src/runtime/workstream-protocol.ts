@@ -1,3 +1,4 @@
+import { profileName, webPlatform } from './platform-catalog.js';
 import type { LessonRecord } from '../contracts/types.js';
 
 export type WorkstreamNextAction =
@@ -60,11 +61,11 @@ export function stripWorkstreamNextBlock(text: string): string {
   return text.replace(/\r?\n?```kith-next\r?\n[\s\S]*?\r?\n```\s*$/g, '').trim();
 }
 
-const WEB_PLATFORM_RE = /csdn|\bx\b|twitter|weibo|zhihu|juejin|github|gitee|web|browser|xiaohongshu|bilibili|youtube|douyin|reddit/i;
-
-export function inferWorkstreamMcpTags(ws: { platforms?: string[]; monitor?: string }): string[] {
+export function inferWorkstreamMcpTags(ws: { platforms?: string[]; browserProfile?: string; monitor?: string }): string[] {
+  if (ws.browserProfile === 'none') return [];
+  if (ws.browserProfile) return ['browser:' + profileName(ws.browserProfile)];
   const platforms = ws.platforms ?? [];
-  if (platforms.some((p) => WEB_PLATFORM_RE.test(p))) return ['browser', 'web'];
+  if (platforms.some(webPlatform)) return ['browser', 'web'];
   return [];
 }
 
@@ -96,7 +97,7 @@ export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string
     authRule,
     `Method Selection (Efficiency First): Do NOT write custom monitor/polling scripts under \`workspace/tools/\` by default. Always evaluate the best path before acting: (1) Native capabilities, official APIs, or mature CLIs inside your isolated sandbox \`${sandboxDir}\` (\`rclone\`/\`gh\`/\`gws\`, monitor: "builtin:email" for bound 163/QQ/IMAP emails, \`kith_email_*\`, \`kith_schedule_wakeup\`, \`kith_memory_*\`, \`kith_sandbox_exec\` with workDir="${sandboxDir}"); (2) Dedicated external MCPs; (3) Browser automation (\`browser-use\`/\`playwright\` + \`kith_request_login\`) ONLY for web-only/social/interactive flows.`,
     `Outcome & Learning Loop: Completing an action (e.g. publishing) is NOT success by itself—track real results (views, likes, replies, conversions, errors). Before repeating a pattern, review prior outcomes and apply any accumulated lessons below. When results underperform, diagnose why, benchmark 2-5 high-performing peers/references for hook, visuals, format, and timing, test one concrete A/B change, and record verified takeaways via kith_memory_save(target: "lesson", scope: "ws:${slug}", summary: "...", content: "...").`,
-    `Always call kith_memory_save(target: "project", projectName: "${slug}") preserving YAML frontmatter to record verified progress, artifact paths, and next steps.`,
+    `Always call kith_memory_save(target: "project", projectName: "${slug}") with Markdown body only (controls managed by Kith) to record verified progress, artifact paths, and next steps.`,
     'End your reply with one fenced `kith-next` JSON block choosing the next state: `{"action":"continue","nextGoal":"..."}` | `{"action":"wait","waitFor":"monitor|time|login:<site>|capability","reason":"...","wakeAtIso":"optional UTC ISO"}` | `{"action":"ask_user","reason":"..."}` | `{"action":"done","summary":"..."}`. Ongoing operations should return `wait` (or `continue` for next milestone), NOT `done`.',
   ].join('\n');
 }

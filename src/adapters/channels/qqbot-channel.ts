@@ -3,9 +3,7 @@ import type { ChannelPort, NotifierPort, SecretsPort, SettingsPort } from '../..
 import type { ConnectionTestResult, QqBotConfig, QqBotStatus } from '../../contracts/settings-types.js';
 import { FALLBACK_QQ_CONFIG, QqBotClient, type QqTarget, extractQqInbound, signQqWebhookChallenge, splitQqText, verifyQqWebhookSignature } from './qqbot-client.js';
 import { QqGatewayClient, type QqSocketLike } from './qqbot-gateway.js';
-
 export type { QqSocketLike };
-
 export interface QqBotChannelDeps {
   settings: SettingsPort;
   secrets: SecretsPort;
@@ -17,7 +15,6 @@ export interface QqBotChannelDeps {
   webSocketFactory?: (url: string) => QqSocketLike;
   reconnectBaseMs?: number;
 }
-
 const PASSIVE_WINDOW_MS = 4.5 * 60_000;
 const PAIR_WELCOME_TEXT = 'QQ 已配对。你可以在这个私聊中与 Kith 对话并接收提醒。';
 
@@ -151,13 +148,17 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
     }
     return { statusCode: 200, body: { op: 12, d: 0 } };
   }
-
-  async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal'): Promise<void> {
+  destination() {
     const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.notifyEnabled || !cfg.appId.trim() || !this.getSecret()) return;
+    return cfg.enabled && cfg.notifyEnabled && cfg.allowedOpenIds[0] ? 'qq:' + cfg.appId + ':' + cfg.allowedOpenIds[0] : undefined;
+  }
+  async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal') {
+    const cfg = this.getConfig();
+    if (!this.destination()) return 'skipped' as const;
+    if (!cfg.appId.trim() || !this.getSecret()) throw new Error('QQ not configured');
     const prefix = urgency === 'urgent' ? '[Kith 紧急] ' : '[Kith] ';
     const text = `${prefix}${title}\n${body}`.trim().slice(0, 1500);
-    await this.pushText(cfg, text);
+    if (!await this.pushText(cfg, text)) throw new Error(this.lastError ?? 'QQ notification failed');
   }
 
   async sendTestNotify(): Promise<{ ok: boolean; detail: string; actionHint?: string }> {
@@ -177,7 +178,6 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
       ? { ok: true, detail: `已成功推送测试消息至 QQ (OpenID: ${openId.slice(0, 10)}...)` }
       : { ok: false, detail: this.lastError || '发送失败', actionHint: '请先在手机 QQ 给机器人发一条消息建立会话，或检查 QQ 开放平台主动消息权限。' };
   }
-
   private async pushText(cfg: QqBotConfig, text: string): Promise<boolean> {
     const id = cfg.allowedOpenIds[0];
     if (!id) {
@@ -207,13 +207,11 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
       return false;
     }
   }
-
   private dispatch(eventType: string, d: Record<string, unknown>, eventId?: string): void {
     void this.handleDispatch(eventType, d, eventId).catch((err) => {
       this.lastError = err instanceof Error ? err.message : String(err);
     });
   }
-
   private async handleDispatch(eventType: string, d: Record<string, unknown>, eventId?: string): Promise<void> {
     const cfg = this.getConfig();
     if (!cfg.enabled || !d) return;
@@ -272,7 +270,6 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
     }).finally(() => { if (privateChat) privateChat.replying = false; });
     this.replyQueue = job.catch(() => undefined);
   }
-
   private handleUnauthorized(target: QqTarget, senderId: string, msgId: string, allowPairingTip: boolean): void {
     this.lastBlockedOpenId = senderId;
     this.lastBlockedAt = new Date().toISOString();
@@ -284,7 +281,6 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
     const tip = `请从 Kith 设置生成配对码，按页面提示完成私聊绑定。当前 QQ OpenID：${senderId}`;
     void this.client.sendText(target, tip, msgId, 1).catch((e) => { this.lastError = String(e); });
   }
-
   private async replySafely(target: QqTarget, text: string, msgId: string, current: () => boolean): Promise<void> {
     const chunks = splitQqText(text, 1500, 4);
     for (let i = 0; i < chunks.length; i += 1) {

@@ -1,7 +1,6 @@
 import type { TaskRecord } from './types.js';
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
-
 export interface ApprovalRecord {
   id: string;
   taskId: string;
@@ -13,7 +12,6 @@ export interface ApprovalRecord {
   createdAt: string;
   resolvedAt?: string;
 }
-
 export interface ResourceLockRecord {
   resourceKey: string;
   ownerTaskId: string;
@@ -80,7 +78,7 @@ export interface ProactiveItem {
   body: string;
   urgency: ProactiveUrgency;
   createdAt: string;
-  status: 'queued' | 'delivered' | 'drafted' | 'acked' | 'ignored';
+  status: 'queued' | 'delivered' | 'local' | 'uncertain' | 'drafted' | 'acked' | 'ignored';
 }
 
 export interface ProactiveStateRecord {
@@ -204,6 +202,7 @@ export interface WorkstreamArtifact {
 }
 
 export interface WorkstreamRecord {
+  revision: string;
   slug: string;
   title: string;
   status: WorkstreamStatus;
@@ -216,6 +215,7 @@ export interface WorkstreamRecord {
   monitorNetwork?: boolean;
   maxTurnsPerBurst: number;
   platforms: string[];
+  browserProfile?: string;
   cadence: string;
   focus: string;
   progress: string[];
@@ -266,14 +266,11 @@ export interface WorkstreamDetailRecord {
   lastMonitor?: WorkstreamActivityItem | null;
 }
 
-export interface CreateWorkstreamInput {
-  title: string;
-  slug?: string;
+interface WorkstreamSettings {
   autonomy?: WorkstreamAutonomy;
   platforms?: string[];
+  browserProfile?: string;
   cadence?: string;
-  goal?: string;
-  nextStep?: string;
   artifactDir?: string;
   monitor?: string;
   monitorIntervalSec?: number;
@@ -281,18 +278,18 @@ export interface CreateWorkstreamInput {
   maxTurnsPerBurst?: number;
 }
 
-export interface UpdateWorkstreamInput {
+export interface CreateWorkstreamInput extends WorkstreamSettings {
+  title: string;
+  slug?: string;
+  goal?: string;
+  nextStep?: string;
+}
+
+export interface UpdateWorkstreamInput extends WorkstreamSettings {
+  revision?: string;
   title?: string;
   status?: WorkstreamStatus;
-  autonomy?: WorkstreamAutonomy;
   waitFor?: string;
   waitReason?: string;
-  platforms?: string[];
-  cadence?: string;
-  artifactDir?: string;
-  monitor?: string;
-  monitorIntervalSec?: number;
-  monitorNetwork?: boolean;
-  maxTurnsPerBurst?: number;
   content?: string;
 }

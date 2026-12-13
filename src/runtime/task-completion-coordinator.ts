@@ -53,6 +53,8 @@ export function deliverTaskFallback(
 export class TaskCompletionCoordinator {
   private readonly handledIds = new Set<string>();
   private readonly unsubs: Array<() => void> = [];
+  private retry?: NodeJS.Timeout;
+  private backoff = 250;
   private inFlightAutoCount = 0;
   private consecutiveAutoTurns = 0;
 
@@ -66,12 +68,30 @@ export class TaskCompletionCoordinator {
         if (this.inFlightAutoCount === 0 && ev.sessionId !== 'task-fallback') this.consecutiveAutoTurns = 0;
       })
     );
-    for (const { receipt, rawOutput } of this.deps.outbox.listPendingDeliveries()) {
-      this.handleCompleted(receipt, rawOutput, true);
-    }
+    this.drain();
+  }
+
+  private drain(): void {
+    try {
+      for (const { receipt, rawOutput } of this.deps.outbox.listPendingDeliveries()) {
+        this.handleCompleted(receipt, rawOutput, true);
+      }
+      if (!this.retry) this.backoff = 250;
+    } catch { this.retryLater(); }
+  }
+
+  private retryLater(): void {
+    if (this.retry || !this.unsubs.length) return;
+    this.retry = setTimeout(() => {
+      this.retry = undefined;
+      this.drain();
+    }, this.backoff).unref();
+    this.backoff = Math.min(30_000, this.backoff * 2);
   }
 
   dispose(): void {
+    clearTimeout(this.retry);
+    this.retry = undefined;
     for (const off of this.unsubs.splice(0)) off();
   }
 
@@ -79,7 +99,9 @@ export class TaskCompletionCoordinator {
     this.deps.onTaskFinished?.();
     if (receipt.status !== 'done' && receipt.status !== 'failed') return;
     if (this.handledIds.has(receipt.taskId)) return;
-    const task = this.deps.outbox.getById(receipt.taskId);
+    let task;
+    try { task = this.deps.outbox.getById(receipt.taskId); }
+    catch { this.retryLater(); return; }
     this.handledIds.add(receipt.taskId);
     if (this.handledIds.size > 200) {
       const oldest = this.handledIds.values().next().value;
@@ -95,6 +117,7 @@ export class TaskCompletionCoordinator {
         ack();
       } catch {
         this.handledIds.delete(receipt.taskId);
+        this.retryLater();
         console.warn('[kith] Task receipt pending delivery', receipt.taskId);
       }
     };

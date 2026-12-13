@@ -599,7 +599,7 @@ test('decideTaskPermission requires approval even inside workstreamSandboxDir', 
   });
 });
 
-test('TaskLaneManager auto-approves kith_sandbox_exec inside workstream sandboxDir and gates cross-workstream access', async () => {
+test('TaskLaneManager requires sandbox approval and fails the step when the request is refused', async () => {
   await withTempDir(async (ws) => {
     const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const bus = new EventBus();
@@ -722,7 +722,8 @@ test('TaskLaneManager auto-approves kith_sandbox_exec inside workstream sandboxD
       assert.match(apprEv.title, /sandbox\/workstreams\/beta/);
       await manager.resolveApproval(apprEv.approvalId, 'denied');
       const r2 = await done2P;
-      assert.equal(r2.receipt.status, 'done');
+      assert.equal(r2.receipt.status, 'failed');
+      assert.match(r2.receipt.summary, /拒绝/);
       assert.equal(sbxCalls.length, 1);
     } finally {
       await manager.dispose();
@@ -841,6 +842,8 @@ test('ToastNotifier WSL helper & ProactiveEngine direct urgent notice lifecycle 
     memory.init();
     const proactive = new ProactiveEngine(storage.proactive, memory, { async notify() {} }, bus);
     const item = proactive.recordDirectNotice('ws:email-ops', '📧 收到 1 封新邮件', 'QQ 新邮件测试', 'urgent');
+    assert.equal(item.status, 'queued');
+    await new Promise(resolve=>setImmediate(resolve));
     assert.equal(item.status, 'delivered');
     assert.equal(proactive.listState().items.length, 1);
 

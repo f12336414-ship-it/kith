@@ -1,3 +1,5 @@
+import { profileName } from './platform-catalog.js';
+import { createHash } from 'node:crypto';
 import type {
   ProactiveStateRecord,
   SkillSummary,
@@ -68,14 +70,19 @@ function resolveWakeupForWorkstream(
   return matches.sort((a, b) => a.wakeAtIso.localeCompare(b.wakeAtIso))[0] ?? null;
 }
 
+export function documentRevision(entry: ProjectMemoryEntry): string {
+  return createHash('sha256').update(entry.updatedAt).update(entry.content).digest('hex');
+}
+
 export function applyWorkstreamPatchMarkdown(rawContent: string, patch: UpdateWorkstreamInput): string {
   const parsed = parseFrontmatter(rawContent);
   const meta = { ...parsed.meta };
   if (patch.status && VALID_STATUSES.has(patch.status)) meta.status = patch.status;
   if (patch.autonomy && VALID_AUTONOMY.has(patch.autonomy)) meta.autonomy = patch.autonomy;
-  if (patch.waitFor !== undefined) meta.waitFor = patch.waitFor.trim();
-  if (patch.waitReason !== undefined) meta.waitReason = patch.waitReason.trim();
+  if (patch.waitFor !== undefined) meta.waitFor = patch.waitFor.trim().replace(/[\r\n]+/g, ' ');
+  if (patch.waitReason !== undefined) meta.waitReason = patch.waitReason.trim().replace(/[\r\n]+/g, ' ');
   if (patch.platforms !== undefined) meta.platform = patch.platforms.map((s) => s.trim()).filter(Boolean).join(', ');
+  if (patch.browserProfile !== undefined) meta.browserProfile = profileName(patch.browserProfile);
   if (patch.cadence !== undefined) meta.cadence = patch.cadence.trim();
   if (patch.artifactDir !== undefined) meta.artifactDir = patch.artifactDir.trim();
   if (patch.monitor !== undefined) {
@@ -95,17 +102,20 @@ export function applyWorkstreamPatchMarkdown(rawContent: string, patch: UpdateWo
   if (typeof patch.maxTurnsPerBurst === 'number' && Number.isFinite(patch.maxTurnsPerBurst)) {
     meta.maxTurnsPerBurst = String(Math.min(20, Math.max(1, Math.round(patch.maxTurnsPerBurst))));
   }
-  let body = parsed.body.replace(/^\r?\n+/, '');
+  // Only typed changes can update scheduling and permission fields.
+  meta.status ||= 'paused';
+  meta.autonomy ||= 'manual';
+  let body = (patch.content === undefined ? parsed.body : parseFrontmatter(patch.content).body).replace(/^\r?\n+/, '');
   if (patch.title?.trim() && /^#\s+.+/m.test(body)) body = body.replace(/^#\s+.+/m, `# ${patch.title.trim()}`);
   return `${serializeFrontmatter(meta, parsed.order)}${body}`;
 }
 
 export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry) {
   const { meta, body } = parseFrontmatter(entry.content);
-  const rawStatus = (meta.status ?? 'active').toLowerCase() as WorkstreamStatus;
-  const status: WorkstreamStatus = VALID_STATUSES.has(rawStatus) ? rawStatus : 'active';
-  const rawAutonomy = (meta.autonomy ?? 'full').toLowerCase() as WorkstreamAutonomy;
-  const autonomy: WorkstreamAutonomy = VALID_AUTONOMY.has(rawAutonomy) ? rawAutonomy : 'full';
+  const rawStatus = (meta.status ?? 'paused').toLowerCase() as WorkstreamStatus;
+  const status: WorkstreamStatus = VALID_STATUSES.has(rawStatus) ? rawStatus : 'paused';
+  const rawAutonomy = (meta.autonomy ?? 'manual').toLowerCase() as WorkstreamAutonomy;
+  const autonomy: WorkstreamAutonomy = VALID_AUTONOMY.has(rawAutonomy) ? rawAutonomy : 'manual';
   const rawInt = Number.parseInt(meta.monitorIntervalSec ?? '', 10);
   const rawBurst = Number.parseInt(meta.maxTurnsPerBurst ?? '', 10);
   const platforms = splitCsv(meta.platform || meta.platforms);
@@ -125,6 +135,7 @@ export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry) {
     monitorNetwork: (meta.monitorNetwork ?? '').trim().toLowerCase() === 'true',
     maxTurnsPerBurst: Number.isFinite(rawBurst) ? Math.min(20, Math.max(1, rawBurst)) : 8,
     platforms,
+    browserProfile: meta.browserProfile || undefined,
     cadence: meta.cadence?.trim() ?? '',
     artifactDir,
     skillIds,
@@ -171,6 +182,7 @@ export function buildWorkstreamRecord(
     monitorNetwork: row.monitorNetwork,
     maxTurnsPerBurst: row.maxTurnsPerBurst,
     platforms: row.platforms,
+    browserProfile: row.browserProfile,
     cadence: row.cadence,
     focus,
     progress,
@@ -178,7 +190,7 @@ export function buildWorkstreamRecord(
     artifactDir: row.artifactDir,
     skillIds: row.skillIds,
     keywords: row.keywords,
-    rawContent: entry.content,
+    revision: documentRevision(entry), rawContent: entry.content,
     updatedAt: latestRunAt > entry.updatedAt ? latestRunAt : entry.updatedAt,
     activeRunCount: runs.active,
     failedRunCount: runs.failed,

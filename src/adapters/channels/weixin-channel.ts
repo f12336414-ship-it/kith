@@ -134,18 +134,25 @@ export class WeixinChannel implements ChannelPort, NotifierPort {
     void this.runPollLoop(ac, botKey);
   }
 
-  async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal'): Promise<void> {
+  destination() {
+    const cfg = this.getConfig();
+    return cfg.enabled && cfg.notifyEnabled && cfg.allowedUserIds[0] ? 'wx:' + cfg.botId + ':' + cfg.allowedUserIds[0] : undefined;
+  }
+
+  async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal') {
     const cfg = this.getConfig();
     const token = this.getToken();
     const to = cfg.allowedUserIds[0];
-    if (!cfg.enabled || !cfg.notifyEnabled || !token || !to || !this.inbox.belongsTo(this.botKey(cfg, token))) return;
+    if (!this.destination()) return 'skipped' as const;
+    if (!token || !to || !this.inbox.belongsTo(this.botKey(cfg, token))) throw new Error('Weixin offline');
     const ctxToken = this.inbox.contextToken(to);
-    if (!ctxToken) return;
+    if (!ctxToken) throw new Error('Weixin session unavailable');
     const text = `${urgency === 'urgent' ? '[Kith 紧急] ' : '[Kith] '}${title}\n${body}`.trim().slice(0, 2000);
     try {
       await this.client.sendText(cfg.baseUrl || DEFAULT_WEIXIN_BASE_URL, token, to, text, ctxToken);
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
+      throw err;
     }
   }
 

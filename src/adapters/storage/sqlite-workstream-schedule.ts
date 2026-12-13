@@ -4,6 +4,17 @@ import type { CircuitReason, PendingWorkAction, WorkstreamScheduleRepo } from '.
 export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
   constructor(private readonly db: DatabaseSync) {}
 
+  canApplyStep(slug: string, id: string): boolean {
+    // Task row order is stable across completion, clock changes and receipt replay.
+    const row = this.db.prepare(`SELECT t.id, r.applied FROM tasks t JOIN workstream_runs r ON t.id=r.task_id
+      WHERE t.scope_id=? AND t.kind='workstream-step' ORDER BY t.rowid DESC LIMIT 1`).get('ws:' + slug);
+    return row?.id === id && !row.applied;
+  }
+
+  markStepApplied(id: string): void {
+    this.db.prepare('UPDATE workstream_runs SET applied=1 WHERE task_id=?').run(id);
+  }
+
   enqueueAction(action: PendingWorkAction, source: string): void {
     this.db.prepare(`INSERT INTO workstream_actions(slug, action_key, source, due_at, payload_json)
       VALUES (?,?,?,?,?) ON CONFLICT(slug, action_key) DO NOTHING`)

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
-import type { MessageRepo, NotifierPort, ProactivePort } from '../contracts/ports.js';
+import type { MessageRepo, ProactivePort } from '../contracts/ports.js';
 import type { ChatMessage } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
@@ -8,7 +8,6 @@ interface NoticeDeps {
   eventBus: EventBusPort;
   messageRepo: Pick<MessageRepo, 'append' | 'getById'>;
   proactive: Pick<ProactivePort, 'recordDirectNotice'>;
-  notifier: NotifierPort;
 }
 
 export class WorkstreamNotices {
@@ -20,15 +19,14 @@ export class WorkstreamNotices {
     const topicKey = `ws:${slug}`;
     title = redactSecrets(title);
     body = redactSecrets(body);
+    const item = this.deps.proactive.recordDirectNotice(topicKey, title, body, urgency);
     if (urgency === 'urgent') {
       this.saveChat({
         id: randomUUID(), sessionId: topicKey, scopeId: 'main', role: 'system',
         content: `[${title}]\n${body}`, createdAt: new Date().toISOString(),
       });
     }
-    const item = this.deps.proactive.recordDirectNotice?.(topicKey, title, body, urgency);
-    this.deps.eventBus.emit('proactive.notify', { id: item?.id ?? 'wsn_' + randomUUID(), topicKey, title, body, urgency });
-    void this.deps.notifier.notify(title, body, urgency).catch(() => console.warn('[kith] Workstream notification failed'));
+    this.deps.eventBus.emit('proactive.notify', { id: item.id, topicKey, title, body, urgency });
   }
 
   // A failed chat insert must neither block nor replay an external notification.

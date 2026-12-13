@@ -1,3 +1,4 @@
+import { browserTag } from './platform-catalog.js';
 import { parseWorkstreamScopeSlug } from '../contracts/context-types.js';
 import type { ModelCatalog, ModelChoice, ModelConnection, ModelPin } from '../contracts/model-types.js';
 import type { AgentEnginePort, AgentSessionHandle, AgentSessionOptions, ExternalMcpPort, ModelEngineFactory, SettingsPort } from '../contracts/ports.js';
@@ -29,7 +30,7 @@ export function resolveModel(catalog: ModelCatalog, lane: Lane, scopeId?: string
 export function browserServers(mcps: ExternalMcpPort, target: ModelConnection) {
   if (target.kind !== 'acp') return [];
   return mcps.listConfigs().filter(s => s.enabled && s.allowedLanes.includes('task') &&
-    s.tags.some(tag => tag === 'browser' || tag === 'web') &&
+    s.tags.some(browserTag) &&
     (s.transport === 'stdio' ? s.command : target.httpMcp && s.url));
 }
 

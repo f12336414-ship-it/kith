@@ -139,8 +139,10 @@ test('Final email, tool installation and sandbox handlers require live approval 
   let approved = false;
   const run = async () => { calls++; throw new Error('failed action'); };
   const tools = createInternalToolHandlers({
-    workspaceDir: ws, email: { sendEmail: run }, sandbox: { exec: run },
+    workspaceDir: ws, email: { senderIdentity:()=>({id:'stub',email:'test@example.com'}), sendEmail: run }, sandbox: { exec: run },
     evolution: { validateAndRegisterL2Tool: run },
+    tasks: { inspectTask: () => ({ scopeId: 'main' }) },
+    actionGuard: { guardEmailSend: (_input, _id, _scope, send) => send() },
     authorizeToolCall: async () => ({ approved, release: () => { releases++; } }),
   });
   const ctx = { lane: 'task', taskId: 't' };

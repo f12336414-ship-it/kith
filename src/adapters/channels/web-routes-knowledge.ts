@@ -8,15 +8,13 @@ import type {
 } from '../../contracts/runtime-types.js';
 import type { MemoryHistoryEntry } from '../../contracts/settings-types.js';
 import type { LessonRecord, MemorySearchHit, TaskRecord } from '../../contracts/types.js';
-import { decodePathParam, type WebRouteModule } from './web-http.js';
+import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface MemoryRouteService {
   readCore(): string;
   writeCore(content: string, reason?: string): void;
   readInbox(): string;
   listProjects(): string[];
-  readProject(name: string): string;
-  writeProject(name: string, content: string): void;
   search(query: string, limit?: number): { memories: MemorySearchHit[]; lessons: LessonRecord[] } | Promise<{ memories: MemorySearchHit[]; lessons: LessonRecord[] }>;
   listLessons(scope?: string): LessonRecord[];
   deleteLesson(id: string): boolean;
@@ -80,14 +78,7 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
         return true;
       }
       if (method === 'GET' && p === '/api/memory/projects') {
-        const name = url.searchParams.get('name');
-        sendJson(200, name ? { name, content: deps.memory.readProject(name) } : { projects: deps.memory.listProjects() });
-        return true;
-      }
-      if (method === 'PUT' && p === '/api/memory/projects') {
-        const body = await readJson();
-        deps.memory.writeProject(String(body.name ?? ''), String(body.content ?? ''));
-        sendJson(200, { ok: true });
+        sendJson(200, { projects: deps.memory.listProjects() });
         return true;
       }
       if (method === 'DELETE' && /^\/api\/lessons\/[^/]+$/.test(p)) {
@@ -153,6 +144,7 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
           const workstream = deps.workstreams.createWorkstream({
             title: String(body.title ?? ''),
             slug: typeof body.slug === 'string' ? body.slug : undefined,
+            browserProfile: typeof body.browserProfile === 'string' ? body.browserProfile : undefined,
             platforms: Array.isArray(body.platforms) ? body.platforms.map(String) : undefined,
             cadence: typeof body.cadence === 'string' ? body.cadence : undefined,
             goal: typeof body.goal === 'string' ? body.goal : undefined,
@@ -190,7 +182,14 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
           return true;
         }
         const slug = decodePathParam(p.split('/')[3]);
-        const workstream = deps.workstreams.updateWorkstream(slug, (await readJson()) as UpdateWorkstreamInput);
+        const patch = await readJson() as UpdateWorkstreamInput;
+        if (!patch?.revision || typeof patch.revision !== 'string') throw new HttpError(409, '请刷新工位后再保存');
+        let workstream;
+        try { workstream = deps.workstreams.updateWorkstream(slug, patch); }
+        catch (err) {
+          if ((err as {code?:string}).code === 'STALE_WORKSTREAM') throw new HttpError(409, '工位已有新进度，请刷新后再保存');
+          throw err;
+        }
         if (workstream) sendJson(200, { workstream });
         else sendJson(404, { error: 'Workstream not found' });
         return true;

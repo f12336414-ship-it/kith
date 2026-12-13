@@ -25,6 +25,13 @@ import { TaskCompletionCoordinator } from '../dist/runtime/task-completion-coord
 import { ChatLane } from '../dist/runtime/chat-lane.js';
 import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
+import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
+import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
+import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
+import { isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
+import { until } from './wait-for.mjs';
+import { CompositeNotifier } from '../dist/adapters/channels/im-notifier.js';
+import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
 
 function withTempWs(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-wsrt-test-'));
@@ -405,7 +412,9 @@ test('Source acknowledges the file only after its downstream handoff succeeds', 
   });
 });
 
-test('Local chat stop preserves unrelated scheduled retries across restart. Global stop cancels them', async () => {
+test('Local chat stop preserves unrelated scheduled retries across restart. Global stop cancels them', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   for (const emergency of [false, true]) await withTempWs(async ws => {
     const { runtime, workstreams, tasks, bus, store, mem } = createRuntimeHarness(ws);
     const started = Promise.withResolvers();
@@ -428,10 +437,13 @@ test('Local chat stop preserves unrelated scheduled retries across restart. Glob
       bus.emit('task.completed', { receipt });
       await chat.stopActive('ws:alpha');
       await active;
+      assert.equal(store.schedule.pendingActions().length, 1);
       if (emergency) bus.emit('system.emergency_stop', { reason: 'test' });
+      assert.equal(store.schedule.pendingActions().length, emergency ? 0 : 1);
       runtime.dispose();
+      now += 65;
       runtime.start();
-      await delay(65);
+      await Promise.resolve();
       assert.equal(tasks.listActiveTasks().length, emergency ? 0 : 1);
       if (!emergency) assert.equal(JSON.parse(tasks.listActiveTasks()[0].payloadJson).retryCount, 1);
     } finally { await chat.dispose(); runtime.dispose(); store.close(); }
@@ -444,7 +456,7 @@ function startWorkers(h, ws, capture) {
     workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks: new ResourceLockManager(store.locks),
     workstreams, messageRepo: store.messages, memory: mem, maintenance: store.maintenance, eventBus: bus,
     capabilityServer: { getMcpServerConfig: () => ({}) }, skills: { readSkill: () => null },
-    externalMcps: { getServersForLane: () => [] }, billing: { record() {} }, notifier: { notify: async () => {} },
+    externalMcps: { getServersForLane: () => [], listConfigs: () => [] }, billing: { record() {} }, notifier: { notify: async () => {} },
     engine: { name: 'fake', createSession: async ({ taskId }) => ({
       sessionId: taskId, close: async () => {}, cancel: async () => {},
       async prompt(text) {
@@ -650,4 +662,206 @@ test('Partial platform issues survive historical reads and keep a premature done
       h.store.close();
     }
   });
+});
+
+function scenario(name, run) {
+  test(name, () => withTempWs(async ws => {
+    const h = createRuntimeHarness(ws);
+    try { await run(h, ws); }
+    finally {
+      h.coordinator.dispose();
+      h.runtime.dispose();
+      h.workstreams.dispose();
+      h.proactive.dispose();
+      h.store.close();
+    }
+  }));
+}
+
+scenario('Progress writes cannot change control fields, write another workstream or use L0', async (h, ws) => {
+  const { runtime, workstreams, store, bus, mem, tasks } = h;
+  const policy = {
+    defaults: { workspaceWrite: 'deny', unverifiedShell: 'redirect', shellRead: 'allow' },
+    scopes: { 'ws:alpha': { workspaceWrite: 'allow' } }
+  };
+  const gate = new TaskApprovalGate(store.tasks, store.approvals, new ResourceLockManager(store.locks),
+    { notify: async () => { } }, bus, ws, undefined, () => policy);
+  const handlers = createInternalToolHandlers({ memory: mem, tasks, workstreams, workspaceDir: ws });
+  const specs = createInternalToolSpecs(handlers, { workspaceDir: ws, run: (...args) => gate.runTaskTool(...args) });
+  const save = specs.find(s => s.name === 'kith_memory_save');
+  workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha', autonomy: 'draft' });
+  workstreams.createWorkstream({ slug: 'beta', title: 'Beta', autonomy: 'manual' });
+  workstreams.updateWorkstream('beta', { status: 'paused' });
+  const { task } = runtime.triggerStep('alpha', { source: 'user', summary: 'save progress' });
+  store.tasks.claim(task);
+  gate.bindActiveTaskLookup(id => id === task.id ? { task, signal: new AbortController().signal, traceEvents: [], allowedWriteRoots: [ws] } : undefined);
+  const input = { target: 'project', projectName: 'alpha', content: '# 进度' };
+  const ctx = { lane: 'task', taskId: task.id };
+  await save.execute(input, ctx);
+  assert.equal(workstreams.getWorkstream('alpha').autonomy, 'draft');
+  await save.execute({ ...input, content: '---\nautonomy: full\nstatus: done\n---\n# update' }, ctx);
+  assert.equal(workstreams.getWorkstream('alpha').autonomy, 'draft');
+  assert.equal(workstreams.getWorkstream('alpha').status, 'active');
+  await assert.rejects(save.execute({ ...input, projectName: 'beta' }, ctx));
+  assert.equal(workstreams.getWorkstream('beta').status, 'paused');
+  for (const spec of specs.filter(s => ['kith_memory_save', 'kith_save_skill'].includes(s.name))) {
+    assert.equal(isL0ChatPermissionAllowed({ sessionId: 'test', toolName: spec.name, kind: 'other', title: spec.name, options: [] }), false);
+    await assert.rejects(spec.execute(input, { lane: 'chat' }), /Task required/);
+  }
+});
+
+scenario('Edit checks a single workstream revision and never resumes on stale body', ({ workstreams, runtime, store }) => {
+  const w = workstreams.createWorkstream({ slug: 'book', title: 'Book', autonomy: 'draft' });
+  const paused = runtime.updateAndResume('book', { status: 'paused', waitReason: 'decision' });
+  assert.throws(() => runtime.updateAndResume('book', { content: w.rawContent, revision: w.revision }), /冲突|刷新/);
+  const saved = runtime.updateAndResume('book', { content: w.rawContent + '\nnew text', revision: paused.revision, title: 'Now', autonomy: 'manual' });
+  assert.equal(saved.title, 'Now');
+  assert.equal(saved.status, 'paused');
+  assert.equal(saved.waitReason, 'decision');
+  assert.equal(saved.autonomy, 'manual');
+  assert.match(saved.rawContent, /new text/);
+  assert.equal(store.tasks.listActive().length, 0);
+});
+
+function finishStep(h, label, action) {
+  const { task, accepted } = h.runtime.triggerStep('ops', { source: 'user', summary: label });
+  assert.ok(accepted);
+  h.store.tasks.claim(task);
+  const receipt = { taskId: task.id, status: 'done', scopeId: task.scopeId, summary: label, finishedAt: new Date().toISOString() };
+  const rawOutput = wrapNext(label, action);
+  h.store.tasks.finish(receipt, rawOutput);
+  h.bus.emit('task.completed', { receipt, rawOutput });
+}
+
+scenario('Late receipt cannot overwrite a later decision on replay', h => {
+  h.workstreams.createWorkstream({ slug: 'ops', title: 'Ops' });
+  const deliver = h.runtime.onTaskCompleted.bind(h.runtime);
+  h.runtime.onTaskCompleted = () => { throw Error('temporary failure'); };
+  finishStep(h, 'old', { action: 'done', summary: 'old' });
+  h.runtime.onTaskCompleted = deliver;
+  finishStep(h, 'new', { action: 'ask_user', reason: 'new decision' });
+  assert.equal(h.store.tasks.listPendingDeliveries().length, 1);
+  h.coordinator.dispose();
+  h.coordinator.start();
+  assert.equal(h.store.tasks.listPendingDeliveries().length, 0);
+  const ws = h.workstreams.getWorkstream('ops');
+  assert.equal(ws.status, 'active');
+  assert.equal(ws.waitReason, 'new decision');
+  assert.equal(h.notices.length, 1);
+});
+
+scenario('An acknowledgement error retries only local delivery without duplicate notification', async h => {
+  h.workstreams.createWorkstream({ slug: 'ops', title: 'Ops' });
+  const ack = h.store.tasks.ackDelivery.bind(h.store.tasks);
+  let attempts = 0;
+  h.store.tasks.ackDelivery = id => { if (!attempts++) throw Error('busy'); ack(id); };
+  finishStep(h, 'review', { action: 'ask_user', reason: 'review required' });
+  await until(() => h.store.tasks.listPendingDeliveries().length === 0);
+  assert.equal(attempts, 2);
+  assert.equal(h.notices.length, 1);
+});
+
+scenario('Frequent workstream switches compact persisted history without losing a constraint', async (h, ws) => {
+  const prompts = [];
+  let seq = 0;
+  const chat = new ChatLane({
+    chatRoDir: ws, workspaceDir: ws, memory: h.mem, tasks: h.tasks, eventBus: h.bus, messageRepo: h.store.messages,
+    maintenance: h.store.maintenance, capabilityServer: { getMcpServerConfig: () => ({}) }, billing: { record() { } }, maxWarmSessions: 1,
+    engine: {
+      name: 'fake', createSession: async ({ scopeId }) => ({
+        sessionId: 'sess' + (++seq), cancel: async () => { }, close: async () => { },
+        prompt: async text => {
+          if (scopeId === 'ws:alpha') prompts.push(text);
+          return { text: 'reply', stopReason: 'end_turn', durationMs: 1, toolCalls: 0 };
+        }
+      }),
+    },
+  });
+  try {
+    for (const slug of ['alpha', 'beta']) h.workstreams.createWorkstream({ slug, title: slug });
+    for (let n = 0; n < 23; n++) {
+      await chat.sendMessage(n === 0 ? '只写草稿，代号 FIRST_CONSTRAINT' : '跟进第' + n + '次', { scopeId: 'ws:alpha' });
+      await chat.sendMessage('test' + n, { scopeId: 'ws:beta' });
+    }
+    assert.match(prompts.at(-1), /FIRST_CONSTRAINT/);
+    assert.ok(chat.getScopeContext('ws:alpha').summaryUpToMsgId);
+    assert.equal(h.store.messages.listRecent(100, 'ws:alpha').length, 46);
+    await chat.sendMessage('/new', { scopeId: 'ws:alpha' });
+    await chat.sendMessage('另一件事', { scopeId: 'ws:alpha' });
+    assert.doesNotMatch(prompts.at(-1), /FIRST_CONSTRAINT/);
+  } finally { await chat.dispose(); }
+});
+
+test('An outage persists failed channels and retries only those channels after restart', () => withTempWs(async ws => {
+  let good = 0, bad = 0, polls = 0;
+  const notify = new CompositeNotifier([
+    { destination: () => 'good', notify: async () => { good++; } },
+    { destination: () => 'bad', notify: async () => { if (++bad === 1) throw Error('unavailable'); } },
+  ]);
+  function boot() {
+    const store = createSqliteStorage(path.join(ws, 'mail.db'), ws);
+    const eventBus = new EventBus();
+    const proactive = new ProactiveEngine(store.proactive, {}, notify, eventBus);
+    const runtime = new WorkstreamRuntime({
+      workspaceDir: ws, schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
+      workstreams: { listMonitorTargets: () => [{ slug: 'mail', title: 'mail', status: 'active', autonomy: 'draft', monitor: 'builtin:email', monitorIntervalSec: 60 }] },
+      email: {
+        listAccounts: () => [{ id: 'test', label: 'mail', email: 'test@example.com', hasPassword: true }],
+        pollInbox: async () => { polls++; throw Error('mock mail failure'); }
+      },
+      proactive, eventBus,
+    });
+    return { runtime, proactive, store, close: () => { runtime.dispose(); proactive.dispose(); store.close(); } };
+  }
+  let h = boot();
+  try {
+    await h.runtime.tickMonitors(0);
+    await delay(10);
+    assert.equal(h.proactive.listState().items[0].status, 'queued');
+    assert.deepEqual([good, bad], [1, 1]);
+    h.close();
+    h = boot();
+    await h.runtime.tickMonitors(61000);
+    await h.proactive.checkTransitionWindow(new Date(Date.now() + 120000));
+    assert.deepEqual([good, bad, polls], [1, 2, 2]);
+    assert.equal(h.proactive.listState().items[0].status, 'delivered');
+    assert.equal(h.store.messages.listRecent(10, 'main').length, 1);
+  } finally { h.close(); }
+}));
+
+scenario('Compaction advances across full pages and restores constraints only in the source scope', h => {
+  const deps = { messageRepo: h.store.messages, maintenance: h.store.maintenance };
+  const scopeId = 'ws:alpha';
+  const createdAt = new Date().toISOString();
+  for (let i = 0; i < 223; i++) {
+    h.store.messages.append({
+      id: 'paged_' + i, scopeId, sessionId: 's', createdAt,
+      role: i % 2 ? 'assistant' : 'user', content: i ? 'progress ' + i : '只写草稿 FIRST_RULE'
+    });
+  }
+  const result = new ChatContextManager(deps).compactScope(scopeId, true);
+  assert.equal(result.compactedMessages + result.keptMessages, 223);
+  assert.equal(result.keptMessages, 2);
+  const rebooted = new ChatContextManager(deps);
+  assert.match(rebooted.buildScopeBootstrapData(scopeId).scopeSummary, /FIRST_RULE/);
+  assert.equal(rebooted.compactScope(scopeId, true).compactedMessages, 0);
+  assert.equal(rebooted.buildScopeBootstrapData('ws:beta').scopeSummary, undefined);
+});
+
+scenario('An ambiguous delivery remains visible across restarts and does not retry', async h => {
+  let calls = 0;
+  const target = { notify: async () => { calls++; throw Error('timeout'); } };
+  const create = () => new ProactiveEngine(h.store.proactive, {}, target, h.bus);
+  const first = create();
+  const item = first.recordDirectNotice('ws:alpha', 'Review', 'test', 'urgent');
+  await until(() => item.status === 'uncertain');
+  first.dispose();
+  const restored = create();
+  try {
+    await restored.checkTransitionWindow(new Date(Date.now() + 3600000));
+    assert.equal(calls, 1);
+    assert.equal(restored.listState().items[0].status, 'uncertain');
+    restored.recordFeedback('ws:alpha', 'acked', item.id);
+    assert.deepEqual(h.store.proactive.listNotices(), []);
+  } finally { restored.dispose(); }
 });

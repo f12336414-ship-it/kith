@@ -1,9 +1,24 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { ProactiveRepo } from '../../contracts/ports.js';
+import type { NoticeJob, ProactiveRepo } from '../../contracts/ports.js';
 import type { ProactiveStateRecord } from '../../contracts/runtime-types.js';
 
 export class SqliteProactiveStore implements ProactiveRepo {
   constructor(private readonly db: DatabaseSync) {}
+
+  saveNotice(job: NoticeJob): void {
+    this.db.prepare(`INSERT INTO notice_deliveries(id,item_json,due_at) VALUES (?,?,?)
+      ON CONFLICT(id) DO UPDATE SET item_json=excluded.item_json, due_at=excluded.due_at`)
+      .run(job.item.id, JSON.stringify(job), job.dueAt);
+  }
+
+  listNotices(): NoticeJob[] {
+    return this.db.prepare('SELECT item_json FROM notice_deliveries ORDER BY due_at')
+      .all().map(r => JSON.parse(String(r.item_json)) as NoticeJob);
+  }
+
+  deleteNotice(id: string): void {
+    this.db.prepare('DELETE FROM notice_deliveries WHERE id=?').run(id);
+  }
 
   getSignalCursor(signalKey: string): string | undefined {
     const value = this.db.prepare('SELECT cursor_value FROM seen_signals WHERE signal_key = ?').get(signalKey)?.cursor_value;

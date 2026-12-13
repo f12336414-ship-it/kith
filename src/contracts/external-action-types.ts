@@ -56,7 +56,7 @@ export interface ExternalActionListQuery {
 
 export interface ExternalActionRepo {
   reserve(entry: Omit<ExternalActionRecord, 'status' | 'externalId' | 'externalUrl' | 'note' | 'createdAt' | 'updatedAt'>): ExternalActionReserveResult;
-  finish(input: ExternalActionFinishInput): ExternalActionRecord | null;
+  finish(input: ExternalActionFinishInput, owner: { taskId: string; scopeId: string }, expected: 'reserved' | 'uncertain'): ExternalActionRecord | null;
   getById(actionId: string): ExternalActionRecord | null;
   listRecent(query?: ExternalActionListQuery): ExternalActionRecord[];
   markTaskReservedUncertain(taskId: string, note: string): ExternalActionRecord[];
