@@ -2,8 +2,7 @@ import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_proces
 import fs from 'node:fs';
 import path from 'node:path';
 import { getCliProvider } from '../../../contracts/cli-providers.js';
-import type { SecretsPort, SettingsPort } from '../../../contracts/ports.js';
-import type { AcpSettings } from '../../../contracts/settings-types.js';
+import type { AcpSettings } from '../../../contracts/model-types.js';
 import type { EffortTier } from '../../../contracts/types.js';
 
 const BASE_ENV_KEYS = [
@@ -12,31 +11,23 @@ const BASE_ENV_KEYS = [
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
 ];
 
-const ALL_PROVIDER_SECRET_KEYS = [
-  'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION',
-  'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_GEMINI_BASE_URL',
-  'OPENAI_API_KEY', 'ANTHROPIC_API_KEY',
-];
-
 const TIER_SUFFIX_RE = /-(low|medium|high|xhigh)$/;
 
-export function buildMinimalChildEnv(secrets?: SecretsPort, settings?: SettingsPort, profileHome?: string): NodeJS.ProcessEnv {
-  const preset = settings?.get().acp.preset ?? 'agy';
-  const provider = getCliProvider(preset);
-  const allowedKeys = provider
-    ? [...BASE_ENV_KEYS, ...provider.apiKeySecrets, ...(provider.extraEnvKeys ?? [])]
-    : [...BASE_ENV_KEYS, ...ALL_PROVIDER_SECRET_KEYS];
-
+export function buildMinimalChildEnv(cfg: AcpSettings, apiKey?: string, profileHome?: string, proxyUrl?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const key of allowedKeys) {
-    const val = secrets?.get(key) ?? process.env[key];
+  const allowed = getCliProvider(cfg.preset)?.apiKeySecrets;
+  const keyName = cfg.apiKeyEnv ?? allowed?.[0];
+  if (apiKey && keyName && allowed?.includes(keyName)) env[keyName] = apiKey;
+  for (const key of BASE_ENV_KEYS) {
+    const val = process.env[key];
     if (val !== undefined) env[key] = val;
   }
   if (profileHome) {
     env.HOME = profileHome;
     env.USERPROFILE = profileHome;
+    env.APPDATA = path.join(profileHome, 'AppData', 'Roaming');
+    env.LOCALAPPDATA = path.join(profileHome, 'AppData', 'Local');
   }
-  const proxyUrl = settings?.get().network?.proxyUrl?.trim();
   if (proxyUrl) {
     env.HTTP_PROXY = proxyUrl;
     env.HTTPS_PROXY = proxyUrl;
@@ -60,14 +51,9 @@ function wrapWindowsCmdShim(command: string, args: string[], usesCmdShim?: boole
   return { command, args };
 }
 
-export function resolveLaunch(acpCfg?: AcpSettings): { command: string; args: string[]; authMethod: string } {
-  if (process.env.KITH_ACP_CMD) {
-    const extra = process.env.KITH_ACP_ARGS ? process.env.KITH_ACP_ARGS.split(' ').filter(Boolean) : ['--acp'];
-    const wrapped = wrapWindowsCmdShim(process.env.KITH_ACP_CMD, extra);
-    return { ...wrapped, authMethod: process.env.KITH_ACP_AUTH_METHOD || '' };
-  }
-  const preset = acpCfg?.preset ?? 'agy';
-  const rawAuthMethod = acpCfg?.authMethod ?? process.env.KITH_ACP_AUTH_METHOD ?? '';
+export function resolveLaunch(acpCfg: AcpSettings): { command: string; args: string[]; authMethod: string } {
+  const preset = acpCfg.preset;
+  const rawAuthMethod = acpCfg.authMethod ?? '';
   if (preset === 'custom' && acpCfg?.customCommand) {
     const wrapped = wrapWindowsCmdShim(acpCfg.customCommand, acpCfg.customArgs ?? ['--acp']);
     return { ...wrapped, authMethod: rawAuthMethod };
@@ -126,9 +112,9 @@ export function resolveEffortModelId(
   configuredModel?: string
 ): string | undefined {
   const pinned = configuredModel?.trim();
-  if (pinned && TIER_SUFFIX_RE.test(pinned)) return pinned;
+  if (pinned) return pinned;
 
-  const base = (pinned || currentModel || '').replace(TIER_SUFFIX_RE, '');
+  const base = (currentModel || '').replace(TIER_SUFFIX_RE, '');
   if (!base) return undefined;
 
   const candidate = `${base}-${tier}`;

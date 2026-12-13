@@ -361,15 +361,6 @@ fieldset.group legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
 .group-details { border: 1px solid var(--border); border-radius: 14px; padding: 12px 16px; background: color-mix(in srgb, var(--bg-canvas) 66%, var(--bg-surface)); }
 .group-details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text-main); }
 .group-details[open] summary { margin-bottom: 10px; }
-.auth-mode-box { border: 1px solid var(--border); border-radius: 10px; padding: 12px; background: var(--bg-canvas); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.inline-code-cmd { background: var(--bg-muted); border: 1px solid var(--border); padding: 2px 7px; border-radius: 6px; font-family: ui-monospace, monospace; font-size: 12px; }
-.cli-row { display: flex; flex-wrap: wrap; gap: 6px; }
-.profile-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.profile-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-surface); flex-wrap: wrap; min-width: 0; }
-.profile-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; min-width: 0; }
-.profile-row.active { border-color: var(--accent); background: var(--accent-soft); }
-.oauth-flow-box { border: 1px dashed var(--accent); border-radius: 10px; padding: 12px; background: var(--bg-surface); display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.oauth-url-preview { font-family: ui-monospace, monospace; font-size: 11px; color: var(--text-muted); background: var(--bg-muted); padding: 6px 8px; border-radius: 6px; max-width: 100%; overflow-wrap: anywhere; word-break: break-all; white-space: normal; max-height: 68px; overflow-y: auto; }
 .row-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 
 .work-tabs-shell { display: flex; flex-direction: column; min-width: 0; }

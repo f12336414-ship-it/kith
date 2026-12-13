@@ -1,3 +1,4 @@
+import type { ModelChoice } from '../../contracts/model-types.js';
 import { z } from 'zod';
 import { DEFAULT_CHAT_SCOPE, normalizeScopeId, type ChatScopeSummary, type CompactScopeResult, type ScopeContextState } from '../../contracts/context-types.js';
 import { CHAT_ATTACHMENT_LIMITS, chatAttachmentByteLength, chatAttachmentMimeType } from '../../contracts/chat-attachment-policy.js';
@@ -27,7 +28,7 @@ export interface ChatRouteService {
 export interface TaskRouteService {
   listTasks(limit?: number): TaskRecord[];
   listProgressTasks?: () => TaskRecord[];
-  dispatchTask(input: DispatchTaskInput): DispatchTaskResult | Promise<DispatchTaskResult>;
+  dispatchTask(input: DispatchTaskInput, once?: ModelChoice): DispatchTaskResult | Promise<DispatchTaskResult>;
   cancelTask(taskId: string): Promise<TaskCancellation>;
   getTaskTrace?: (taskId: string) => TaskTraceView | null;
 }
@@ -59,6 +60,7 @@ const taskOptions = {
   sandboxCommand: z.string().min(1).optional(), skillIds: z.array(z.string()).optional(),
 };
 const taskRequest = z.object({
+  modelChoice: z.strictObject({ connectionId: z.string().min(1), model: z.string().max(160) }).optional(),
   ...taskOptions,
   kind: z.string().trim().min(1), title: z.string().trim().min(1), scopeId: z.string().optional(),
   payload: z.looseObject(taskOptions).default({}), queueProfile: z.enum(['fast', 'workspace', 'heavy']).optional(),
@@ -172,7 +174,7 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
       if (method === 'POST' && p === '/api/tasks') {
         const parsed = taskRequest.safeParse(await readJson());
         if (!parsed.success) throw new HttpError(400, '任务参数无效，请核对类型、标题、队列和执行参数。');
-        const { data } = parsed;
+        const { modelChoice, ...data } = parsed.data;
         if (['workstream-step', 'system-sandbox'].includes(data.kind) || Object.hasOwn(data.payload, 'autonomy')) {
           throw new HttpError(403, '工作自动化须通过工位调度器运行。');
         }
@@ -181,7 +183,7 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         if (data.scopeId || !project) data.scopeId = readScopeId(data.scopeId, deps.chat);
         if (data.kind === 'sandbox') data.sideEffect = true;
         try {
-          sendJson(200, await deps.tasks.dispatchTask(data));
+          sendJson(200, await deps.tasks.dispatchTask(data, modelChoice));
         } catch (error) {
           if (error instanceof Error && 'code' in error) {
             if (error.code === 'TASK_CONFLICT') throw new HttpError(409, error.message);

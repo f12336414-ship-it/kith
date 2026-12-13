@@ -11,7 +11,7 @@ interface SettingsConsumers {
 }
 
 function chatSettings(s: KithSettings) {
-  return [s.chatEngine, s.chatEngine === 'acp' ? s.acp : s.modelProvider, s.network, s.persona];
+  return [s.network, s.persona];
 }
 
 export async function updateRuntimeSettings(patch: Partial<KithSettings>, deps: SettingsConsumers): Promise<KithSettings> {

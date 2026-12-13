@@ -1,14 +1,11 @@
+import type { AcpPreset } from '../../contracts/model-types.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { ExternalMcpPort, LocalToolsPort, SettingsPort } from '../../contracts/ports.js';
 import type { SiteBrowserVerifyReport } from '../../contracts/web-ports.js';
 import type { ExternalMcpConfig } from '../../contracts/runtime-types.js';
 import type {
-  AcpPreset,
   AuthProfileInfo,
   AuthStatusInfo,
-  AuthorizeInput,
-  ConnectionTestResult,
-  DetectedCliInfo,
   KithSettings,
   MaskedSecretInfo,
   OAuthSessionInfo,
@@ -18,23 +15,11 @@ import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface AuthRouteService {
   getAuthStatus(): AuthStatusInfo;
-  authorizeAndTest(input: AuthorizeInput): Promise<{
-    settings: KithSettings;
-    authStatus: AuthStatusInfo;
-    clis: DetectedCliInfo[];
-    secrets: MaskedSecretInfo[];
-    test: ConnectionTestResult;
-  }>;
-  listAuthProfiles(preset?: AcpPreset): AuthProfileInfo[];
-  startOAuthFlow(input: { preset: AcpPreset; label?: string; profileId?: string; proxyUrl?: string }): Promise<OAuthSessionInfo>;
+  listAuthProfiles(preset: AcpPreset): AuthProfileInfo[];
+  startOAuthFlow(input: { preset: AcpPreset; label?: string; proxyUrl?: string }): Promise<OAuthSessionInfo>;
   getOAuthFlow(flowId: string): OAuthSessionInfo | null;
   submitOAuthCode(flowId: string, code: string): Promise<OAuthSessionInfo>;
   cancelOAuthFlow(flowId: string): { cancelled: boolean };
-  selectAuthProfile(preset: AcpPreset, profileId: string): Promise<{
-    settings: KithSettings;
-    authStatus: AuthStatusInfo;
-    profiles: AuthProfileInfo[];
-  }>;
   deleteAuthProfile(preset: AcpPreset, profileId: string): Promise<{ deleted: boolean; profiles: AuthProfileInfo[] }>;
   probeNetwork(proxyUrl?: string): Promise<{ ok: boolean; latencyMs: number; detail: string; actionHint?: string }>;
   listMaskedSecrets(): MaskedSecretInfo[];
@@ -46,19 +31,10 @@ export interface AuthSettingsRoutesDeps {
   settings: SettingsPort;
   updateSettings(patch: Partial<KithSettings>): Promise<KithSettings>;
   auth: AuthRouteService;
-  testEngineConnection(target?: 'chat' | 'task'): Promise<ConnectionTestResult>;
   externalMcps: ExternalMcpPort;
   localTools?: LocalToolsPort;
   onMcpsSaved?: () => void;
   verifyBrowserSites?: (ensureBrowser?: boolean) => Promise<SiteBrowserVerifyReport>;
-}
-
-function validateAcpPatch(acp: unknown): void {
-  if (!acp || typeof acp !== 'object' || Array.isArray(acp)) return;
-  const obj = acp as Record<string, unknown>;
-  if (typeof obj.customCommand === 'string' && /[\0\r\n]/.test(obj.customCommand)) {
-    throw new HttpError(400, 'Invalid customCommand.');
-  }
 }
 
 export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRouteModule {
@@ -72,16 +48,17 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
           settings: s,
           clis: deps.settings.detectAcpClis(),
           authStatus: deps.auth.getAuthStatus(),
-          profiles: deps.auth.listAuthProfiles(s.acp.preset),
         });
         return true;
       }
       if (method === 'PUT' && p === '/api/settings') {
-        const { emails, ...body } = await readJson();
+        const { emails, models, ...body } = await readJson();
         if (emails !== undefined && !isDeepStrictEqual(emails, deps.settings.get().emails ?? [])) {
           throw new HttpError(400, '请通过邮箱管理接口变更账号。');
         }
-        validateAcpPatch(body.acp);
+        if (models !== undefined && !isDeepStrictEqual(models, deps.settings.get().models)) {
+          throw new HttpError(400, '请通过模型与连接页面修改分配。');
+        }
         try {
           sendJson(200, { settings: await deps.updateSettings(body as Partial<KithSettings>) });
         } catch (error) {
@@ -90,22 +67,9 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         }
         return true;
       }
-      if (method === 'POST' && p === '/api/auth/authorize') {
-        const body = await readJson();
-        validateAcpPatch(body.acp);
-        sendJson(200, await deps.auth.authorizeAndTest(body as AuthorizeInput));
-        return true;
-      }
       if (method === 'GET' && p === '/api/auth/profiles') {
-        const preset = (url.searchParams.get('preset') || deps.settings.get().acp.preset) as AcpPreset;
+        const preset = url.searchParams.get('preset') as AcpPreset;
         sendJson(200, { profiles: deps.auth.listAuthProfiles(preset) });
-        return true;
-      }
-      if (method === 'POST' && p === '/api/auth/profiles/select') {
-        const body = await readJson();
-        const preset = String(body.preset ?? deps.settings.get().acp.preset) as AcpPreset;
-        const profileId = String(body.profileId ?? 'default');
-        sendJson(200, await deps.auth.selectAuthProfile(preset, profileId));
         return true;
       }
       if (method === 'DELETE' && /^\/api\/auth\/profiles\/[^/]+\/[^/]+$/.test(p)) {
@@ -115,11 +79,10 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
       }
       if (method === 'POST' && p === '/api/auth/oauth/start') {
         const body = await readJson();
-        const preset = String(body.preset ?? 'gemini') as AcpPreset;
+        const preset = String(body.preset ?? '') as AcpPreset;
         const flow = await deps.auth.startOAuthFlow({
           preset,
           label: typeof body.label === 'string' ? body.label : undefined,
-          profileId: typeof body.profileId === 'string' ? body.profileId : undefined,
           proxyUrl: typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined,
         });
         sendJson(200, { flow });
@@ -160,12 +123,6 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
       if (method === 'DELETE' && /^\/api\/secrets\/[^/]+$/.test(p)) {
         await deps.auth.removeSecret(decodePathParam(p.split('/')[3]));
         sendJson(200, { ok: true, secrets: deps.auth.listMaskedSecrets() });
-        return true;
-      }
-      if (method === 'POST' && p === '/api/engine/test') {
-        const body = await readJson();
-        const target = body.target === 'task' ? 'task' : 'chat';
-        sendJson(200, await deps.testEngineConnection(target));
         return true;
       }
       if (method === 'GET' && p === '/api/mcps') {

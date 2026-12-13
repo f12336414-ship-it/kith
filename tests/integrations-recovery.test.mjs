@@ -18,11 +18,8 @@ const sessionOptions = {
   cwd: '.', mcpServers: [], onPermission: async () => ({ outcome: 'selected', optionId: 'allow' }),
 };
 
-function modelSettings(baseUrl = 'http://127.0.0.1:1/v1', proxyUrl) {
-  return { get: () => ({
-    network: { proxyUrl },
-    modelProvider: { provider: 'openai-compatible', model: 'stub', baseUrl, apiKeySecretName: 'FAKE' },
-  }) };
+function modelSettings(baseUrl = 'http://127.0.0.1:1/v1') {
+  return { provider: 'openai-compatible', model: 'stub', baseUrl, apiKeySecretName: 'FAKE' };
 }
 
 function chunk(delta, finishReason = null) {
@@ -188,7 +185,7 @@ test('probe and inference use the configured HTTP proxy', async (t) => {
     for (const socket of sockets) socket.destroy();
     await Promise.all([proxy, provider].map((server) => new Promise((resolve) => server.close(resolve))));
   });
-  const engine = new ModelProviderEngine(modelSettings('http://' + target + '/v1', 'http://127.0.0.1:' + proxy.address().port), fakeSecrets, []);
+  const engine = new ModelProviderEngine(modelSettings('http://' + target + '/v1'), fakeSecrets, [], 'http://127.0.0.1:' + proxy.address().port);
   t.after(() => engine.dispose());
   assert.equal((await engine.testConnection()).ok, true);
   const session = await engine.createSession(sessionOptions);
@@ -198,11 +195,7 @@ test('probe and inference use the configured HTTP proxy', async (t) => {
 });
 
 test('stalled ACP processes are collected both on the probe deadline and on dispose during initialization', { timeout: 15_000 }, async (t) => {
-  const commandKeys = ['KITH_ACP_CMD', 'KITH_ACP_ARGS', 'KITH_ACP_AUTH_METHOD'];
-  const savedEnv = commandKeys.map((key) => process.env[key]);
-  process.env.KITH_ACP_CMD = process.execPath;
-  process.env.KITH_ACP_ARGS = '--eval=process.stdin.resume()';
-  delete process.env.KITH_ACP_AUTH_METHOD;
+  const stalled = { preset: 'custom', customCommand: process.execPath, customArgs: ['--eval=process.stdin.resume()'] };
   const children = [];
   const spawn = childProcess.spawn;
   childProcess.spawn = (...args) => {
@@ -214,23 +207,19 @@ test('stalled ACP processes are collected both on the probe deadline and on disp
   t.after(() => {
     childProcess.spawn = spawn;
     syncBuiltinESMExports();
-    for (const [index, key] of commandKeys.entries()) {
-      const value = savedEnv[index];
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+
     for (const child of children) {
       if (child.exitCode === null && child.signalCode === null) child.kill();
     }
   });
-  const timeoutEngine = new AcpEngine(undefined, undefined, undefined, 100);
+  const timeoutEngine = new AcpEngine(stalled, undefined, undefined, 100);
   const checked = await timeoutEngine.testConnection();
   assert.equal(checked.ok, false);
   assert.match(checked.detail, /timeout/i);
   assert.equal(children.length, 1);
   assert.ok(children[0].exitCode !== null || children[0].signalCode !== null, 'ACP process still running after cleanup');
 
-  const disposingEngine = new AcpEngine(undefined, undefined, undefined, 10_000);
+  const disposingEngine = new AcpEngine(stalled, undefined, undefined, 10_000);
   const pending = assert.rejects(disposingEngine.createSession(sessionOptions), /session closed/i);
   assert.equal(children.length, 2);
   await disposingEngine.dispose();

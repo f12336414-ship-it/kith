@@ -1,27 +1,8 @@
+import type { AcpPreset, ModelCatalog } from './model-types.js';
 import type { EmailAccountConfig, EmailProviderId } from './email-types.js';
 export type { EmailAccountConfig, EmailProviderId };
 
-export type EngineMode = 'acp' | 'model-provider';
-export type AcpPreset = 'agy' | 'gemini' | 'codex' | 'claude' | 'opencode' | 'custom';
-export type ModelProviderKind = 'google' | 'openai' | 'anthropic' | 'openai-compatible';
-
-export interface AcpSettings {
-  preset: AcpPreset;
-  model?: string;
-  customCommand?: string;
-  customArgs?: string[];
-  authMethod?: string;
-  profileId?: string;
-}
-
-export interface ModelProviderSettings {
-  provider: ModelProviderKind;
-  model: string;
-  baseUrl?: string;
-  apiKeySecretName: string;
-  temperature?: number;
-}
-
+export type EngineMode = 'acp' | 'api';
 export interface SandboxSettings {
   enabled: boolean;
   distro: string;
@@ -161,10 +142,7 @@ export interface SiteBinding {
 }
 
 export interface KithSettings {
-  chatEngine: EngineMode;
-  taskEngine: EngineMode;
-  acp: AcpSettings;
-  modelProvider: ModelProviderSettings;
+  models: ModelCatalog;
   sandbox: SandboxSettings;
   network: NetworkSettings;
   radar: RadarConfig;
@@ -191,16 +169,6 @@ export interface AuthStatusInfo {
   actionHint?: string;
 }
 
-export interface AuthorizeInput {
-  chatEngine?: EngineMode;
-  taskEngine?: EngineMode;
-  acp?: Partial<AcpSettings>;
-  modelProvider?: Partial<ModelProviderSettings>;
-  network?: Partial<NetworkSettings>;
-  observability?: Partial<ObservabilitySettings>;
-  apiKey?: { key: string; value: string };
-}
-
 export interface AuthProfileInfo {
   id: string;
   preset: AcpPreset;
@@ -208,7 +176,6 @@ export interface AuthProfileInfo {
   account?: string;
   loggedIn: boolean;
   isSystem: boolean;
-  active: boolean;
   updatedAt?: string;
 }
 
@@ -236,6 +203,9 @@ export interface DetectedCliInfo {
 }
 
 export interface ConnectionTestResult {
+  models?: string[];
+  httpMcp?: boolean;
+  currentModel?: string;
   ok: boolean;
   engine: string;
   latencyMs: number;

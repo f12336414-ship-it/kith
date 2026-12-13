@@ -7,7 +7,6 @@ import { initWorkInspectorPane } from './work-inspector-pane.js';
 import { initWorkView } from './work-ui.js';
 
 const STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
-const ENGINE_LABELS = { 'acp:agy': 'Antigravity CLI', 'acp:gemini': 'Gemini CLI', 'acp:codex': 'Codex CLI', 'acp:claude': 'Claude CLI' };
 const PERSONA_LABELS = { default: '默认', patrick: '派大星', worker: '打工人', concise: '极简', warm: '温和', custom: '自定义' };
 
 const $ = (id) => document.getElementById(id);
@@ -375,19 +374,23 @@ async function refreshStatus() {
   const toneTxt = PERSONA_LABELS[persona.tonePreset] || '默认';
   const personaBtn = $('btn-composer-persona');
   if (personaBtn) personaBtn.textContent = persona.userName ? `称呼: ${persona.userName} · ${toneTxt}` : `语气: ${toneTxt}`;
-  const label = ENGINE_LABELS[status.engine] || status.engine;
-  const authStatus = settingsRes.authStatus;
-  const authBadge = authStatus ? (authStatus.authorized ? ' · 已授权' : ' · 待授权') : '';
-  $('engine-label').textContent = `${label}${authBadge}`;
-  $('btn-composer-engine').textContent = `引擎: ${label}`;
+  const catalog = settingsRes.settings?.models;
+  const slug = activeScopeId.startsWith('ws:') ? activeScopeId.slice(3) : '';
+  const selection = catalog?.workstreams[slug]?.chat ?? catalog?.defaults.chat;
+  const connection = catalog?.connections.find(c => c.id === selection?.connectionId);
+  const label = connection ? connection.name + ' · ' + (selection.model || '自动') : '选择模型';
+  const authStatus = selection === catalog?.defaults.chat ? settingsRes.authStatus : undefined;
+  $('engine-label').textContent = label;
+  $('btn-composer-engine').textContent = label + ' ▾';
+  $('btn-composer-engine').title = (slug ? '本工位对话 · ' : '全局默认对话 · ') + label;
   const busyHere = composer.isSending(activeScopeId) || (status.busy && isActiveScopeEvent(status.activeScopeId));
   $('status-dot').classList.toggle('busy', busyHere);
   $('status-text').textContent = busyHere ? '思考中...' : '已就绪';
   $('btn-stop').classList.toggle('hidden', !busyHere);
 
   const authBanner = $('auth-banner');
-  if (authBanner && authStatus) {
-    if (authStatus.authorized) {
+  if (authBanner) {
+    if (!authStatus || authStatus.authorized) {
       authBanner.classList.add('hidden');
       authBanner.innerHTML = '';
     } else {
@@ -399,7 +402,7 @@ async function refreshStatus() {
         </div>
         <button type="button" class="btn btn-sm btn-primary" id="btn-banner-auth">立即授权</button>
       `;
-      $('btn-banner-auth')?.addEventListener('click', openSettings);
+      $('btn-banner-auth')?.addEventListener('click', () => openSettings('engines'));
     }
   }
 
@@ -731,7 +734,11 @@ const loginModal = initLoginModal({
   getSites: () => latestSites,
   getScopeId: () => activeScopeId,
 });
-const openSettings = (section) => { $('settings-dialog').showModal(); void settingsModal.render(section); };
+const openSettings = (section, focus) => { $('settings-dialog').showModal(); void settingsModal.render(section, focus); };
+document.addEventListener('click', e => {
+  const target = e.target.closest('[data-model-scope]');
+  if (target) openSettings('engines', { slug: target.dataset.modelScope, lane: 'task' });
+});
 
 document.querySelectorAll('.nav-item').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
 $('btn-open-drawer').addEventListener('click', () => { $('sidebar').classList.add('open'); $('drawer-backdrop').classList.add('open'); });
@@ -740,7 +747,8 @@ $('btn-close-drawer').addEventListener('click', closeDrawer);
 $('drawer-backdrop').addEventListener('click', closeDrawer);
 $('btn-open-settings').addEventListener('click', () => openSettings());
 $('btn-mobile-settings').addEventListener('click', () => openSettings());
-$('btn-composer-engine').addEventListener('click', () => openSettings('engines'));
+$('btn-composer-engine').addEventListener('click', () => openSettings('engines',
+  activeScopeId.startsWith('ws:') ? { slug: activeScopeId.slice(3), lane: 'chat' } : undefined));
 $('btn-composer-persona')?.addEventListener('click', () => openSettings('persona'));
 $('btn-composer-login').addEventListener('click', () => {
   const pending = latestLoginRequests.find((rec) => isActiveScopeEvent(rec.scopeId));

@@ -4,7 +4,7 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { APICallError, type LanguageModel, type UserModelMessage } from 'ai';
 import { ProxyAgent } from 'undici';
-import type { ModelProviderSettings } from '../../../contracts/settings-types.js';
+import type { ModelProviderSettings } from '../../../contracts/model-types.js';
 import type { ChatAttachmentInput } from '../../../contracts/types.js';
 
 const TEXT_ATTACHMENT = /^(?:text\/|application\/(?:json|xml|javascript|x-yaml)$)/i;
@@ -46,21 +46,24 @@ export function createProviderProxy(rawUrl?: string): ProxyAgent | undefined {
 }
 
 export function createLanguageModel(cfg: ModelProviderSettings, apiKey: string, proxy?: ProxyAgent): LanguageModel {
-  const proxyFetch: typeof fetch | undefined = proxy ? (input, init) => {
-    const options = { ...init, dispatcher: proxy };
+  const proxyFetch: typeof fetch = (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (!cfg.apiKeySecretName) headers.delete('authorization');
+    const options: RequestInit & { dispatcher?: ProxyAgent } = { ...init, headers, redirect: 'error' };
+    if (proxy) options.dispatcher = proxy;
     return fetch(input, options);
-  } : undefined;
+  };
   const common = { apiKey, baseURL: cfg.baseUrl || undefined, fetch: proxyFetch };
   if (cfg.provider === 'google') {
-    return createGoogleGenerativeAI(common)(cfg.model || 'gemini-2.5-flash');
+    return createGoogleGenerativeAI(common)(cfg.model);
   }
   if (cfg.provider === 'openai') {
-    return createOpenAI(common)(cfg.model || 'gpt-4o-mini');
+    return createOpenAI(common)(cfg.model);
   }
   if (cfg.provider === 'anthropic') {
-    return createAnthropic(common)(cfg.model || 'claude-sonnet-4-5');
+    return createAnthropic(common)(cfg.model);
   }
   return createOpenAICompatible({
-    ...common, name: 'kith-compatible', baseURL: cfg.baseUrl || 'https://api.openai.com/v1',
-  }).chatModel(cfg.model || 'gpt-4o-mini');
+    ...common, name: 'kith-compatible', baseURL: cfg.baseUrl!,
+  }).chatModel(cfg.model);
 }

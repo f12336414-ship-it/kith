@@ -58,8 +58,9 @@ export class ChatLane {
     this.ctxMgr = deps.contextManager ?? new ChatContextManager({ messageRepo: deps.messageRepo, maintenance: deps.maintenance, slots: this.slots });
     this.pool = new ChatSessionPool({
       maxWarmSessions: deps.maxWarmSessions,
-      createHandle: () => deps.engine.createSession({
-        lane: 'chat', cwd: deps.chatRoDir,
+      getSessionKey: scopeId => deps.engine.sessionKey?.(scopeId),
+      createHandle: (scopeId) => deps.engine.createSession({
+        lane: 'chat', scopeId, cwd: deps.chatRoDir,
         mcpServers: [deps.capabilityServer.getMcpServerConfig('chat'), ...(deps.getChatExternalMcps?.() ?? [])],
         onPermission: (req) => this.handleL0Permission(req),
       }),
@@ -89,25 +90,22 @@ export class ChatLane {
   getStatus(): { engine: string; activeSessionId: string | null; activeScopeId: string; busy: boolean } {
     const activeScopeId = this.pool.listEntries().find((e) => e.busy)?.scopeId ?? this.ctxMgr.getActiveScopeId();
     return {
-      engine: this.deps.engine.name,
+      engine: this.pool.getEntry(activeScopeId)?.handle.engine ?? this.deps.engine.name,
       activeSessionId: this.pool.getPrimaryEntry(activeScopeId)?.handle.sessionId ?? null,
       activeScopeId,
       busy: this.pool.listEntries().some((e) => e.busy),
     };
   }
-
   async startNewTopic(rawScopeId = DEFAULT_CHAT_SCOPE) {
     const res = this.ctxMgr.startNewTopic(rawScopeId);
     await this.pool.resetScope(res.scopeId, 'new topic');
     return res;
   }
-
   async compactScope(rawScopeId?: string, forceAllBeforeLast = true) {
     const res = this.ctxMgr.compactScope(rawScopeId, forceAllBeforeLast);
     if (res.compactedMessages > 0) await this.pool.resetScope(res.scopeId, 'compacted');
     return res;
   }
-
   async sendMessage(rawText: string, options: ChatTurnOptions = {}): Promise<{ messageId: string; scopeId: string; reply: string }> {
     const attachments = sanitizeChatAttachments(options.attachments);
     const cleanInput = redactSecrets(rawText.trim()) || (attachments.length > 0 ? '请查看并分析我发送的图片/附件。' : '');
@@ -128,7 +126,6 @@ export class ChatLane {
     const reply = await job;
     return { messageId: userMsgId, scopeId, reply };
   }
-
   async stopActive(scopeId?: string): Promise<{ stopped: boolean }> {
     const busyEntry = this.pool.listEntries().find((e) => e.busy) ?? this.pool.getPrimaryEntry();
     if (scopeId && (!busyEntry?.busy || busyEntry.scopeId !== scopeId)) return { stopped: false };
@@ -138,7 +135,6 @@ export class ChatLane {
     await busyEntry.handle.cancel();
     return { stopped: true };
   }
-
   async resetSession(reason = 'settings updated', scopeId?: string): Promise<void> {
     if (scopeId) await this.pool.resetScope(normalizeScopeId(scopeId), reason);
     else await this.pool.resetAll(reason);
@@ -188,6 +184,7 @@ export class ChatLane {
     this.turnCancelled = false;
     const sessStartMs = Date.now();
     const { entry, warmReused } = await this.pool.acquire(scopeId);
+    const engine = entry.handle.engine ?? this.deps.engine.name;
     const ensureCurrent = () => {
       if (this.turnCancelled || epoch !== this.cancelEpoch || this.pool.getEntry(scopeId) !== entry) throw new Error('Chat cancelled');
     };
@@ -199,7 +196,7 @@ export class ChatLane {
 
     try {
       ensureCurrent();
-      tracker.recordStep('session', warmReused ? '复用温热会话' : '冷启动 ACP 会话', sessStartMs, `${this.deps.engine.name} · ${scopeId}`);
+      tracker.recordStep('session', warmReused ? '复用温热会话' : '创建模型会话', sessStartMs, `${engine} · ${scopeId}`);
       const { persisted, historySuffix, promptSuffix } = persistChatAttachments(attachments, entry.handle.sessionId, userMsgId, this.deps.maintenance);
       const turnInput = `${cleanInput}${promptSuffix}`;
       const recordContent = systemTrigger ? (historyContent || cleanInput.slice(0, 200)) : `${cleanInput}${historySuffix}`;
@@ -224,7 +221,7 @@ export class ChatLane {
       const switchedModel = await entry.handle.setEffort?.(effort.tier);
       tracker.recordStep('effort', `思考档位: ${effort.tier}`, effortStartMs, [switchedModel, effort.reason].filter(Boolean).join(' · '));
 
-      const inferStartMs = tracker.emitRunning('inference', '引擎推理', this.deps.engine.name);
+      const inferStartMs = tracker.emitRunning('inference', '引擎推理', engine);
       ensureCurrent();
       let result = await entry.handle.prompt(payload, callbacks, persisted);
       ensureCurrent();
@@ -245,11 +242,11 @@ export class ChatLane {
       const safeReply = redactSecrets(incomplete ? '[输出未完成] ' + result.text.trim() : result.text.trim() || `我在 L0 只读对话轨无法执行被拦截的操作（${this.deniedToolsInTurn.join(', ') || '无权限工具'}）。如需操作外部系统或写文件，请让我派发到后台 Task Lane。`);
       const finalReply = saveChatReply(this.deps, entry.handle.sessionId, scopeId, assistantMsgId, safeReply);
       recordUsage(this.deps.billing, {
-        lane: 'chat', engine: this.deps.engine.name, model: result.model, billingMode: this.deps.engine.name.startsWith('acp:') ? 'acp_subscription' : 'api_token',
+        lane: 'chat', engine, model: result.model, billingMode: engine.startsWith('acp:') ? 'acp_subscription' : 'api_token',
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: 1, toolCalls: result.toolCalls, durationMs: result.durationMs,
       }, assistantMsgId);
 
-      const traceUrl = tracker.finalize(this.deps.engine.name, historyContent || cleanInput, finalReply, result, undefined, assembledPrompt);
+      const traceUrl = tracker.finalize(engine, historyContent || cleanInput, finalReply, result, undefined, assembledPrompt);
       this.deps.eventBus.emit('chat.done', {
         sessionId: entry.handle.sessionId, scopeId, taskId, messageId: assistantMsgId, content: finalReply, stopReason: result.stopReason, traceId: tracker.traceId, traceUrl,
         durationMs: result.durationMs, ttftMs: result.ttftMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens, thoughtTokens: result.thoughtTokens, model: result.model,
@@ -272,7 +269,7 @@ export class ChatLane {
       if (this.pool.getEntry(scopeId) === entry) await this.pool.resetScope(scopeId, 'chat failed');
       const message = redactSecrets(err instanceof Error ? err.message : String(err));
       tracker.recordStep('inference', '推理异常', sessStartMs, message, undefined, 'error');
-      tracker.finalize(this.deps.engine.name, cleanInput, '', undefined, message, cleanInput);
+      tracker.finalize(engine, cleanInput, '', undefined, message, cleanInput);
       this.deps.eventBus.emit('chat.error', { sessionId: entry.handle.sessionId, scopeId, error: redactSecrets(message) });
       throw err;
     } finally {

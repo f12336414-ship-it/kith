@@ -1,4 +1,4 @@
-import type { AcpPreset } from './settings-types.js';
+import type { AcpPreset } from './model-types.js';
 
 export type BuiltinAcpPreset = Exclude<AcpPreset, 'custom'>;
 
@@ -14,7 +14,6 @@ export interface CliOAuthSpec {
   credSubdir: string[];
   copyOnlyFiles?: string[];
   extraHomeFiles?: string[];
-  seedGeminiOAuthSettings?: boolean;
 }
 
 export interface CliProviderSpec {
@@ -28,10 +27,9 @@ export interface CliProviderSpec {
   acpArgs: string[];
   loginCmd: string;
   apiKeySecrets: string[];
-  extraEnvKeys?: string[];
   authCheckFiles: string[][];
   accountJson?: { relPath: string[]; field: string };
-  oauthAuthMethod?: string;
+  keyOnly?: boolean;
   onlyApiKeyAuthMethod?: string;
   oauth?: CliOAuthSpec;
 }
@@ -45,8 +43,7 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     winCmd: 'agy.exe',
     acpArgs: ['acp', '--include-default-customizations=false', '--disable-telemetry'],
     loginCmd: 'agy acp --login',
-    apiKeySecrets: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
-    extraEnvKeys: ['GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_GEMINI_BASE_URL'],
+    apiKeySecrets: ['GEMINI_API_KEY'],
     authCheckFiles: [['.gemini', 'antigravity-cli', 'antigravity-oauth-token']],
     accountJson: { relPath: ['meta.json'], field: 'account' },
     onlyApiKeyAuthMethod: 'gemini-api-key',
@@ -72,22 +69,11 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     winNpmEntryJs: '@google/gemini-cli/bundle/gemini.js',
     acpArgs: ['--acp'],
     loginCmd: 'gemini',
-    apiKeySecrets: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
-    extraEnvKeys: ['GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_GEMINI_BASE_URL'],
+    apiKeySecrets: ['GEMINI_API_KEY'],
     authCheckFiles: [['.gemini', 'oauth_creds.json']],
     accountJson: { relPath: ['.gemini', 'google_accounts.json'], field: 'active' },
-    oauthAuthMethod: 'oauth-personal',
-    oauth: {
-      requiresLinuxPty: true,
-      ptyCommand: 'NO_BROWSER=true gemini',
-      urlPattern: 'https:\\/\\/accounts\\.google\\.com\\/o\\/oauth2\\/(?:v2\\/)?auth\\?[^\\s"\'<>]+',
-      lineEnding: '\r',
-      settleMs: 1200,
-      defaultLabel: 'Google 账号授权',
-      accountFallbackLabel: 'Google 账号',
-      credSubdir: ['.gemini'],
-      seedGeminiOAuthSettings: true,
-    },
+    keyOnly: true,
+    onlyApiKeyAuthMethod: 'gemini-api-key',
   },
   {
     id: 'codex',

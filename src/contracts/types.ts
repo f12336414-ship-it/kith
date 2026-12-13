@@ -1,3 +1,4 @@
+import type { ModelPin } from './model-types.js';
 export type ChatRole = 'user' | 'assistant' | 'system';
 
 export type EffortTier = 'low' | 'medium' | 'high';
@@ -30,6 +31,7 @@ export interface PlatformStep {
 }
 
 export interface TaskReceipt {
+  execution?: ModelPin;
   platformIssues?: PlatformStep[];
   scopeId?: string;
   taskId: string;

@@ -26,9 +26,10 @@ import { WeixinChannel } from './adapters/channels/weixin-channel.js';
 import { inspectAuthStatus, probeUpstreamNetwork } from './adapters/config/auth-inspector.js';
 import { OAuthManager } from './adapters/config/oauth-manager.js';
 import { DEFAULT_QQBOT_CONFIG, SettingsStore } from './adapters/config/settings-store.js';
-import { AcpEngine } from './adapters/engines/acp/acp-engine.js';
-import { ModelProviderEngine } from './adapters/engines/llm/model-provider-engine.js';
-import { EngineRegistry, RouterEngine } from './adapters/engines/router-engine.js';
+import { createEngineFactory } from './adapters/engines/engine-factory.js';
+import { createModelRoutes } from './adapters/channels/web-routes-models.js';
+import { ModelRouter, modelAdmission } from './runtime/model-routing.js';
+import { ModelService } from './runtime/model-service.js';
 import { EmailService } from './adapters/email/email-service.js';
 import { LangfuseObserver } from './adapters/observability/langfuse-observer.js';
 import { LangfuseUiAuth } from './adapters/observability/langfuse-ui-auth.js';
@@ -95,7 +96,8 @@ async function bootstrap(): Promise<void> {
   const sandbox = new WslDockerSandbox(() => settings.get().sandbox);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets)]);
   const locks = new ResourceLockManager(storage.locks);
-  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals);
+  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals,
+    (scope, payload, once) => models.pinTask(scope, payload, once));
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, storage.evolution, sandbox, eventBus);
   const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus);
   const workstreamActivity = new WorkstreamActivityTracker({
@@ -113,7 +115,6 @@ async function bootstrap(): Promise<void> {
     schedule: storage.schedule, proactiveRepo: storage.proactive, sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, notifier, eventBus,
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));
-  workstreamRuntime.start();
   const browserLauncher = new LocalBrowserLauncher(WORKSPACE_DIR, undefined, () => settings.get().network.proxyUrl);
   const loginPrompts = new LoginPromptManager(browserLauncher, secrets, notifier, eventBus, undefined, settings);
   const chatContext = new ChatContextManager({
@@ -138,12 +139,11 @@ async function bootstrap(): Promise<void> {
   const observability = new LangfuseObserver(settings, secrets);
   const observabilityUi = new LangfuseUiAuth(settings, secrets);
   const oauthManager = new OAuthManager(WORKSPACE_DIR, settings);
-  const engineRegistry = new EngineRegistry({
-    acp: new AcpEngine(settings, secrets, (p, id) => oauthManager.resolveProfileHome(p, id)),
-    'model-provider': new ModelProviderEngine(settings, secrets, internalToolSpecs),
-  });
-  const chatEngine = new RouterEngine('chat', settings, engineRegistry);
-  const taskEngine = new RouterEngine('task', settings, engineRegistry);
+  const factory = createEngineFactory(oauthManager, secrets.modelKeys, internalToolSpecs);
+  const models = new ModelService({ settings, factory, oauth: oauthManager, keys: secrets.modelKeys, mcps: externalMcps,
+    tasks: storage.tasks, workstreams: storage.workstreams, onChange: () => taskLane.kick() });
+  const chatEngine = new ModelRouter('chat', settings, factory, externalMcps);
+  const taskEngine = new ModelRouter('task', settings, factory, externalMcps);
   const chatLane = new ChatLane({
     chatRoDir, canonicalizePath: canonicalPath, workspaceDir: WORKSPACE_DIR, engine: chatEngine, capabilityServer: mcpServer, memory, tasks, billing,
     messageRepo: storage.messages, maintenance: storage.maintenance, eventBus, contextManager: chatContext,
@@ -154,10 +154,6 @@ async function bootstrap(): Promise<void> {
     getPersona: () => settings.get().persona,
   });
 
-  oauthManager.setOnAuthorized(async () => {
-    await chatLane.resetSession('oauth completed');
-    chatLane.warmUp();
-  });
   const loginResume = new LoginResumeCoordinator({
     eventBus, wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id), hasLoginWaiter: (site, scope) => workstreamRuntime.hasLoginWaiter(site, scope),
     sendChatMessage: (text, scopeId) => chatLane.sendMessage(text, { scopeId }),
@@ -192,16 +188,14 @@ async function bootstrap(): Promise<void> {
   notifier.add(weixinChannel);
   const authService = new AuthService({
     settings, secrets, oauth: oauthManager,
-    inspector: { inspectAuthStatus: (cfg, home) => inspectAuthStatus(cfg, secrets, undefined, home), probeUpstreamNetwork },
-    onSessionReset: (reason) => chatLane.resetSession(reason),
-    onWarmUp: () => chatLane.warmUp(),
-    testChatConnection: () => chatEngine.testConnection!(),
+    inspector: { inspectAuthStatus: (cfg, home) => inspectAuthStatus(cfg, secrets.modelKeys, undefined, home), probeUpstreamNetwork },
     onSecretChanged: (key) => {
       if (key === (settings.get().im.qqBot?.appSecretName || 'QQBOT_APP_SECRET')) void qqBotChannel.reload();
     },
   });
   const taskLane = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
+    admission: (task, active) => modelAdmission(settings.get().models, task, active),
     engine: taskEngine, sandbox, capabilityServer: mcpServer, externalMcps, skills: skillLoader,
     memory, workstreams, messageRepo: storage.messages, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate, observability,
     taskToolNames: listTaskToolNames(internalToolSpecs),
@@ -209,6 +203,7 @@ async function bootstrap(): Promise<void> {
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
     getLocalToolsSummary: () => localTools.formatSummary(),
   });
+  workstreamRuntime.start();
   taskLane.kick();
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => {
@@ -226,7 +221,7 @@ async function bootstrap(): Promise<void> {
       chat: chatLane,
       tasks: {
         listProgressTasks: () => storage.tasks.listProgressTasks(),
-        listTasks: (l) => tasks.listTasks(l), dispatchTask: (i) => tasks.dispatchTask(i),
+        listTasks: (l) => tasks.listTasks(l), dispatchTask: (i, once) => tasks.dispatchTask(i, once),
         cancelTask: (id) => taskLane.cancelTask(id),
         getTaskTrace: (id) => { const t = tasks.inspectTask(id); return t ? workstreamActivity.readTaskTrace(t) : null; },
       },
@@ -250,9 +245,9 @@ async function bootstrap(): Promise<void> {
       proactive, evolution, billing, getStatus, maintenance: storage.maintenance,
       archive: storage.archive, doctor, backup, observability, observabilityUi,
     }),
+    createModelRoutes(models),
     createAuthSettingsRoutes({
       settings, auth: authService, externalMcps, localTools,
-      testEngineConnection: async (t) => (t === 'task' ? taskEngine.testConnection!() : chatEngine.testConnection!()),
       updateSettings: patch => updateRuntimeSettings(patch, { settings, chatLane, signalWatcher, qqBotChannel, weixinChannel }),
       verifyBrowserSites: (ensure) => probeBrowserSiteSessions({ launcher: browserLauncher, settings, secrets, ensureBrowser: ensure }),
       onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },
@@ -281,7 +276,7 @@ async function bootstrap(): Promise<void> {
     for (const unsub of [unsubChatDone, unsubTaskDone]) unsub();
     signalWatcher.stop();
     for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserLauncher]) svc.dispose();
-    await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop(), engineRegistry.disposeAll()]);
+    await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop()]);
     storage.close();
     releaseLease();
     process.exit(0);

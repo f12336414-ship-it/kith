@@ -1,9 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getCliProvider, type CliOAuthSpec } from '../../contracts/cli-providers.js';
-import type { AcpPreset } from '../../contracts/settings-types.js';
+import type { AcpPreset } from '../../contracts/model-types.js';
 
 export const VALID_PROFILE_ID = /^[a-zA-Z0-9_-]{1,48}$/;
 
@@ -22,13 +21,6 @@ export function extractAuthorizationCode(raw: string): string {
     } catch {}
   }
   return trimmed;
-}
-
-export function slugifyAccountId(account?: string): string {
-  const cleaned = (account || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
-  if (!cleaned) return `acct_${crypto.randomUUID().slice(0, 8)}`;
-  const id = `acc_${cleaned}`.slice(0, 44);
-  return VALID_PROFILE_ID.test(id) ? id : `acct_${crypto.randomUUID().slice(0, 8)}`;
 }
 
 export function readProfileMeta(dir: string): { label?: string; account?: string; updatedAt?: string } {

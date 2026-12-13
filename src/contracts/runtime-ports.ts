@@ -1,3 +1,4 @@
+import type { AcpPreset } from './model-types.js';
 import type {
   EvolutionRunRecord,
   LoginRequestInput,
@@ -7,7 +8,6 @@ import type {
   ProactiveWakeupInput,
 } from './runtime-types.js';
 import type {
-  AcpPreset,
   AuthProfileInfo,
   AuthStatusInfo,
   InstalledToolsSnapshot,
@@ -141,8 +141,8 @@ export interface LoginPromptPort {
 
 export interface OAuthPort {
   resolveProfileHome(preset: string, profileId?: string): string;
-  listProfiles(preset: AcpPreset, activeProfileId?: string): AuthProfileInfo[];
-  startFlow(input: { preset: AcpPreset; label?: string; profileId?: string; proxyUrl?: string }): Promise<OAuthSessionInfo>;
+  listProfiles(preset: AcpPreset): AuthProfileInfo[];
+  startFlow(input: { preset: AcpPreset; label?: string; proxyUrl?: string }): Promise<OAuthSessionInfo>;
   getFlow(flowId: string): OAuthSessionInfo | null;
   submitCode(flowId: string, rawCode: string): Promise<OAuthSessionInfo>;
   cancelFlow(flowId: string): { cancelled: boolean };

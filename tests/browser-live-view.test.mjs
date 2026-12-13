@@ -363,7 +363,6 @@ test('probeBrowserSiteSessions clears stale badges, preserves tokens, and wires 
       settings,
       updateSettings: async (p) => settings.update(p),
       auth: {},
-      testEngineConnection: async () => ({ ok: true, detail: 'ok' }),
       externalMcps: { listConfigs: () => [], saveConfigs: () => undefined, getServersForLane: () => [] },
       verifyBrowserSites: (ensure) => probeBrowserSiteSessions({ launcher, settings, secrets, ensureBrowser: ensure }),
     });

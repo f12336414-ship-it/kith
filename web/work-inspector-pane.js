@@ -1,3 +1,4 @@
+import { modelExecutionLabel } from './model-execution.js';
 import { createWorkChat, renderWorkMessage, workChatText } from './work-chat.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { classifyWorkerMood } from './office-desk-scene.js';
@@ -127,6 +128,7 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
                 <strong>${escapeHtml(r.title)}</strong>
                 <span class="badge-pill ${badgeCls}">${RUN_STATUS_LABELS[r.status] || r.status}</span>
               </div>
+              ${modelExecutionLabel(r)}
               ${r.receipt?.summary ? `<div class="muted small">${escapeHtml(r.receipt.summary)}</div>` : ''}
               <span class="field-hint">${escapeHtml(r.id)} · ${escapeHtml(fmtTime(r.updatedAt))}</span>
             </div>
@@ -176,6 +178,7 @@ export function initWorkInspectorPane({ root, api, showToast, openPreview, openW
         <div class="row-actions inspector-actions">
           <button type="button" class="btn btn-sm btn-primary" data-insp-trigger ${isRunning ? 'disabled' : ''}>${isRunning ? '赶工中...' : '立即跑一轮'}</button>
           <button type="button" class="btn btn-sm" data-insp-main-chat>去主对话</button>
+          <button type="button" class="btn btn-sm" data-model-scope="${escapeHtml(ws.slug)}">分配模型</button>
           <button type="button" class="btn btn-sm" data-insp-edit>编辑</button>
           <button type="button" class="btn btn-sm" data-insp-pause>${ws.status === 'paused' ? '恢复' : '暂停'}</button>
           <button type="button" class="btn btn-sm" data-insp-archive>${ws.status === 'archived' ? '取消归档' : '归档'}</button>

@@ -9,6 +9,8 @@ function maskValue(val: string): string {
   return `${val.slice(0, 3)}...${val.slice(-3)}`;
 }
 
+const MODEL_KEY = /^KITH_MODEL_/i;
+
 export class SecretsStore implements SecretsPort {
   private secrets = new Map<string, string>();
   private readonly envPath: string;
@@ -39,7 +41,20 @@ export class SecretsStore implements SecretsPort {
     }
   }
 
+  readonly modelKeys = {
+    get: (name: string) => MODEL_KEY.test(name) ? this.secrets.get(name) : undefined,
+    set: (name: string, value: string) => {
+      if (!/^KITH_MODEL_[A-Z0-9_]+$/.test(name) || !value.trim()) throw new Error('Invalid model key');
+      this.persist(new Map(this.secrets).set(name, value.trim()));
+    },
+    remove: (name: string) => {
+      if (!MODEL_KEY.test(name)) throw new Error('Invalid model key');
+      this.removeStored(name);
+    },
+  };
+
   get(key: string): string | undefined {
+    if (MODEL_KEY.test(key)) return undefined;
     return this.secrets.get(key) ?? process.env[key];
   }
 
@@ -54,7 +69,7 @@ export class SecretsStore implements SecretsPort {
 
   set(key: string, value: string): void {
     const cleanKey = key.trim().replace(/[^A-Za-z0-9_]/g, '');
-    if (!cleanKey) throw new Error('Invalid secret key name.');
+    if (!cleanKey || MODEL_KEY.test(cleanKey)) throw new Error('Invalid secret key name.');
     const cleanVal = value.trim();
     if (!cleanVal) {
       this.remove(cleanKey);
@@ -64,13 +79,18 @@ export class SecretsStore implements SecretsPort {
   }
 
   remove(key: string): void {
+    if (MODEL_KEY.test(key)) throw new Error('Reserved key name');
+    this.removeStored(key);
+  }
+
+  private removeStored(key: string): void {
     const next = new Map(this.secrets);
     if (next.delete(key)) this.persist(next);
   }
 
   listMasked(keys: string[]): MaskedSecretInfo[] {
     const allKeys = [...new Set([...keys, ...this.secrets.keys()])];
-    return allKeys.map((key) => {
+    return allKeys.filter(key => !MODEL_KEY.test(key)).map((key) => {
       const val = this.get(key);
       return {
         key,

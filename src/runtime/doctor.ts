@@ -35,7 +35,7 @@ export class DoctorService {
       actionHint: chatProbe.actionHint,
     });
 
-    if (cfg.taskEngine !== cfg.chatEngine) {
+    if (JSON.stringify(cfg.models.defaults.task) !== JSON.stringify(cfg.models.defaults.chat)) {
       const taskProbe = this.taskEngine.testConnection
         ? await this.taskEngine.testConnection()
         : { ok: true, engine: this.taskEngine.name, latencyMs: 0, detail: 'Engine ready' };
@@ -52,7 +52,7 @@ export class DoctorService {
     checks.push({
       id: 'acp-clis',
       label: 'Installed ACP CLIs',
-      ok: availableClis.length > 0 || cfg.chatEngine === 'model-provider',
+      ok: availableClis.length > 0 || cfg.models.connections.some(c => c.id === cfg.models.defaults.chat?.connectionId && c.kind === 'api'),
       detail: availableClis.length ? availableClis.join(', ') : 'None found in PATH',
       actionHint: availableClis.length ? undefined : 'Install Gemini/Codex/Claude CLI or switch to Model Provider.',
     });

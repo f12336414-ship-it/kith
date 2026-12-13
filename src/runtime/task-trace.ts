@@ -1,3 +1,4 @@
+import { taskPin } from './model-routing.js';
 import type { ObservabilityPort } from '../contracts/ports.js';
 import type { TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
@@ -46,7 +47,7 @@ export function emitTaskTrace(
     thoughtTokens: info.thoughtTokens,
     toolCalls: info.toolCalls ?? [],
     steps: [],
-    metadata: { taskId: task.id, taskKind: task.kind, ...(project ? { project } : {}) },
+    metadata: { selection: taskPin(task), taskId: task.id, taskKind: task.kind, ...(project ? { project } : {}) },
     error: info.error,
   }).then((r) => {
     if (!r.exported && r.error) console.warn('[kith][langfuse] task trace dropped:', r.error);

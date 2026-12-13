@@ -9,9 +9,8 @@ import type {
   AgentPromptCallbacks,
   AgentSessionHandle,
   AgentSessionOptions,
-  SecretsPort,
-  SettingsPort,
 } from '../../../contracts/ports.js';
+import type { AcpSettings } from '../../../contracts/model-types.js';
 import type { ConnectionTestResult } from '../../../contracts/settings-types.js';
 import type { ChatAttachmentInput, EffortTier } from '../../../contracts/types.js';
 import { buildMinimalChildEnv, killProcessTree, resolveEffortModelId, resolveLaunch } from './acp-launch.js';
@@ -48,26 +47,25 @@ export class AcpEngine implements AgentEnginePort {
   private disposed = false;
 
   constructor(
-    private readonly settings?: SettingsPort,
-    private readonly secrets?: SecretsPort,
-    private readonly resolveProfileHome?: (preset: string, profileId?: string) => string | undefined,
+    private readonly cfg: AcpSettings,
+    private readonly apiKey?: string,
+    private readonly profileHome?: string,
     private readonly initTimeoutMs = 12_000,
+    private readonly proxyUrl?: string,
   ) {}
 
   get name(): string {
-    const preset = this.settings?.get().acp.preset ?? 'agy';
-    return `acp:${preset}`;
+    return `acp:${this.cfg.preset}`;
   }
 
   async createSession(options: AgentSessionOptions): Promise<AgentSessionHandle> {
     options.signal?.throwIfAborted();
     if (this.disposed) throw new Error('ACP engine is closed.');
-    const acpCfg = this.settings?.get().acp;
+    const acpCfg = this.cfg;
     const { command, args, authMethod } = resolveLaunch(acpCfg);
-    const profileHome = acpCfg ? this.resolveProfileHome?.(acpCfg.preset, acpCfg.profileId) : undefined;
     const child = spawn(command, args, {
       cwd: options.cwd,
-      env: buildMinimalChildEnv(this.secrets, this.settings, profileHome),
+      env: buildMinimalChildEnv(acpCfg, this.apiKey, this.profileHome, this.proxyUrl),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       detached: process.platform !== 'win32',
@@ -154,6 +152,7 @@ export class AcpEngine implements AgentEnginePort {
       const conn = clientApp.connect(stream);
       closeConnection = (error) => conn.close(error);
       let promptCaps = { image: true, audio: false, embedded: true };
+      let supportsHttpMcp = false;
       const handshake = async () => {
         const initRes = await conn.agent.request<acp.InitializeResponse>('initialize', { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
         const pc = initRes.agentCapabilities?.promptCapabilities;
@@ -163,7 +162,7 @@ export class AcpEngine implements AgentEnginePort {
         if (authMethod) {
           await conn.agent.request('authenticate', { methodId: authMethod });
         }
-        const supportsHttpMcp = Boolean(initRes.agentCapabilities?.mcpCapabilities?.http);
+        supportsHttpMcp = Boolean(initRes.agentCapabilities?.mcpCapabilities?.http);
         return conn.agent.request<acp.NewSessionResponse>('session/new', {
           cwd: options.cwd,
           mcpServers: supportsHttpMcp
@@ -174,32 +173,38 @@ export class AcpEngine implements AgentEnginePort {
       const created = await handshake();
 
       const modelMeta = (created as { models?: { currentModelId?: string; availableModels?: Array<{ modelId: string }> } }).models;
-      let activeModel = modelMeta?.currentModelId;
-      const availableModels = (modelMeta?.availableModels ?? []).map((m) => m.modelId);
-      const desiredModel = acpCfg?.model?.trim();
-      const initialTarget = desiredModel && (availableModels.length === 0 || availableModels.includes(desiredModel))
-        ? desiredModel
-        : undefined;
-      if (initialTarget && initialTarget !== activeModel) {
-        try {
-          await conn.agent.request('session/set_model' as never, { sessionId: created.sessionId, modelId: initialTarget } as never);
-          activeModel = initialTarget;
-        } catch {}
+      const option = created.configOptions?.find(o => o.category === 'model' && o.type === 'select');
+      const select = option?.type === 'select' ? option : undefined;
+      let activeModel = select?.currentValue ?? modelMeta?.currentModelId;
+      const availableModels = select
+        ? select.options.flatMap(m => 'options' in m ? m.options.map(o => o.value) : [m.value])
+        : (modelMeta?.availableModels ?? []).map(m => m.modelId);
+      const setModel = async (modelId: string) => {
+        const sessionId = created.sessionId;
+        const timeout = { cancellationSignal: AbortSignal.timeout(5000), stopWaitingOnCancel: true };
+        if (select) {
+          const result = await conn.agent.request<acp.SetSessionConfigOptionResponse>('session/set_config_option',
+            { sessionId, configId: select.id, value: modelId }, timeout);
+          if (!result.configOptions.some(o => o.id === select.id && o.currentValue === modelId)) throw new Error('ACP model rejected');
+        } else {
+          await conn.agent.request('session/set_model', { sessionId, modelId }, timeout);
+        }
+        activeModel = modelId;
+      };
+      const desiredModel = acpCfg.model?.trim();
+      if (desiredModel && desiredModel !== activeModel) {
+        if (availableModels.length && !availableModels.includes(desiredModel)) throw new Error('ACP model unavailable');
+        await setModel(desiredModel);
       }
-
       if (closeReason) throw closeReason;
       clearTimeout(initTimer);
       return {
         sessionId: created.sessionId,
+        metadata: { models: availableModels, httpMcp: supportsHttpMcp, currentModel: activeModel },
         setEffort: async (tier: EffortTier) => {
-          const target = resolveEffortModelId(activeModel, availableModels, tier, acpCfg?.model);
+          const target = resolveEffortModelId(activeModel, availableModels, tier, acpCfg.model);
           if (!target || target === activeModel) return activeModel;
-          try {
-            await conn.agent.request('session/set_model', { sessionId: created.sessionId, modelId: target }, {
-              cancellationSignal: AbortSignal.timeout(5000), stopWaitingOnCancel: true,
-            });
-            activeModel = target;
-          } catch {}
+          try { await setModel(target); } catch {}
           return activeModel;
         },
         prompt: async (text, callbacks, attachments) => {
@@ -244,6 +249,7 @@ export class AcpEngine implements AgentEnginePort {
       if (/timeout|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|fetch failed/i.test(diagnostic)) {
         throw new Error('ACP initialization timeout or network error.');
       }
+      if (/^Error: ACP model /.test(detail)) throw new Error('ACP 拒绝指定模型，请重新验证连接');
       if (closeReason && detail === closeReason.message) throw closeReason;
       throw new Error(/key|auth/i.test(diagnostic) ? 'ACP authentication failed.' : 'ACP session initialization failed.');
     }
@@ -256,17 +262,16 @@ export class AcpEngine implements AgentEnginePort {
       const s = await this.createSession({
         cwd: tmp, mcpServers: [], onPermission: async () => ({ outcome: 'cancelled', reason: 'probe' }),
       });
-      const sid = s.sessionId;
       await s.close();
-      return { ok: true, engine: this.name, latencyMs: Date.now() - started, detail: `Session established (${sid.slice(0, 8)})` };
+      return { ok: true, engine: this.name, latencyMs: Date.now() - started, detail: 'ACP 会话已建立', ...s.metadata };
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       const actionHint = /no longer supported for Gemini Code Assist|IneligibleTierError/i.test(detail)
-        ? 'Google 已停用旧版 gemini CLI 的个人账号 OAuth，请将「默认 CLI」切换为 agy (Antigravity CLI) 后重新授权，或改用 API Key。'
+        ? 'Google 已停用旧版 gemini CLI 的个人账号 OAuth，请使用 Antigravity CLI 重新授权，或改用 API Key。'
         : /timeout|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|fetch failed/i.test(detail)
           ? '连接超时或无法访问上游服务。如在 WSL2 / 国内网络下使用官方 OAuth/API，请展开下方「网络代理」填写可达代理（宿主机代理需开启允许局域网连接），或切换为国内可直连的 API 中转站。'
           : /key|auth/i.test(detail)
-            ? '当前尚未完成鉴权：请直接在本页粘贴 API Key，或选择本机账号登录后点击「保存并验证授权」。'
+            ? '请检查密钥或重新登录后验证连接。'
             : '请检查所选 ACP CLI 是否已安装并在 PATH 中可用。';
       return { ok: false, engine: this.name, latencyMs: Date.now() - started, detail, actionHint };
     } finally {

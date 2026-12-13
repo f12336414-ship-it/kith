@@ -1,0 +1,213 @@
+import { randomUUID } from 'node:crypto';
+import { CLI_PROVIDERS } from '../contracts/cli-providers.js';
+import { workstreamScopeId } from '../contracts/context-types.js';
+import type { ModelCatalog, ModelChoice, ModelConnection, ModelPin } from '../contracts/model-types.js';
+import type { ExternalMcpPort, ModelEngineFactory, OAuthPort, SettingsPort, TaskRepo } from '../contracts/ports.js';
+import type { WorkstreamRepo } from '../contracts/repo-ports.js';
+import { browserServers, resolveModel, taskPin } from './model-routing.js';
+import { inferWorkstreamMcpTags } from './workstream-protocol.js';
+import {
+  assertUnique, buildCandidate, deleteRequest, editRequest, parse, probeRequest, routeRequest, saveRequest, type ModelKeys,
+} from './model-validation.js';
+
+interface Dependencies {
+  settings: SettingsPort;
+  keys: ModelKeys;
+  factory: ModelEngineFactory;
+  oauth: OAuthPort;
+  mcps: ExternalMcpPort;
+  tasks: Pick<TaskRepo, 'listActive'>;
+  workstreams: Pick<WorkstreamRepo, 'list'>;
+  onChange: () => void;
+}
+
+interface Verified {
+  item: ModelConnection;
+  revision: number;
+  proxy: string;
+  key?: string;
+  timer: NodeJS.Timeout;
+}
+
+function mask(account?: string) {
+  if (!account) return undefined;
+  const [name, host] = account.split('@');
+  return name.slice(0, 2) + '***' + (host ? '@' + host : '');
+}
+
+export class ModelService {
+  private readonly verified = new Map<string, Verified>();
+  private readonly failures = new Map<string, string>();
+  constructor(private readonly deps: Dependencies) {}
+
+  private load(revision: number) {
+    const { models } = this.deps.settings.get();
+    if (models.revision !== revision) throw new Error('配置已更新，请刷新后重试');
+    return models;
+  }
+
+  private commit(models: ModelCatalog) {
+    models.revision++;
+    this.deps.settings.update({ models });
+    return { revision: models.revision };
+  }
+
+  private workstreams() {
+    return this.deps.workstreams.list().map(ws => ({
+      slug: ws.slug, title: ws.title, status: ws.status, requiresBrowser: inferWorkstreamMcpTags(ws).includes('browser'),
+    }));
+  }
+
+  private active(id: string) {
+    return this.deps.tasks.listActive().filter(t => taskPin(t)?.connectionId === id);
+  }
+
+  private profile(c: ModelConnection) {
+    if (c.kind !== 'acp' || c.secretName || c.acp.preset === 'custom') return undefined;
+    return this.deps.oauth.listProfiles(c.acp.preset).find(p => p.id === c.acp.profileId);
+  }
+
+  list() {
+    const { models } = this.deps.settings.get();
+    const clis = this.deps.settings.detectAcpClis();
+    const clients = CLI_PROVIDERS.map(p => ({
+      id: p.id, name: p.displayName, oauth: !!p.oauth, profile: !p.keyOnly, keyTargets: p.apiKeySecrets,
+      available: !!clis.find(c => c.name === p.id)?.available, login: p.loginCmd,
+    }));
+    const active = this.deps.tasks.listActive();
+    const connections = models.connections.map(c => {
+      const { secretName, ...info } = c;
+      const profile = this.profile(c);
+      const missing = secretName ? !this.deps.keys.get(secretName)
+        : c.kind === 'acp' && c.acp.preset !== 'custom' && c.acp.profileId !== 'default' && !profile?.loggedIn;
+      const status = missing ? '需重新授权' : this.failures.get(c.id) ?? (c.verifiedAt ? '已验证' : '未验证');
+      return {
+        ...info, status, account: mask(profile?.account), usesKey: Boolean(secretName),
+        browser: browserServers(this.deps.mcps, c).length > 0,
+        active: active.filter(t => taskPin(t)?.connectionId === c.id).map(t => ({ taskId: t.id, scopeId: t.scopeId, status: t.status, model: taskPin(t)?.model })),
+      };
+    });
+    return { ...models, connections, clients, scopes: this.workstreams() };
+  }
+
+  pinTask(scope: string, payload: Record<string, unknown>, once?: ModelChoice): ModelPin {
+    const { models } = this.deps.settings.get();
+    const pin = resolveModel(models, 'task', scope, once);
+    if (Array.isArray(payload.mcpTags) && payload.mcpTags.some(tag => tag === 'browser' || tag === 'web')) {
+      this.checkBrowser(models, pin, scope);
+      pin.requiresBrowser = true;
+    }
+    return pin;
+  }
+
+  private checkBrowser(models: ModelCatalog, pin: ModelPin, label: string) {
+    const target = models.connections.find(c => c.id === pin.connectionId)!;
+    if (!browserServers(this.deps.mcps, target).length) throw new Error(label + ' 需要浏览器，' + target.name + ' 缺少可用的浏览器 MCP');
+  }
+
+  async probe(body: unknown) {
+    const input = parse(probeRequest, body);
+    const models = this.load(input.revision);
+    const item = buildCandidate(input, models, this.deps.oauth, this.deps.keys);
+    const proxy = this.deps.settings.get().network.proxyUrl;
+    const engine = this.deps.factory(item, input.model, proxy, input.key);
+    const result = await engine.testConnection!().finally(() => engine.dispose());
+    this.load(input.revision);
+    if (!result.ok) {
+      if ('id' in input && !input.key && !input.profileId && (!input.model || item.models.includes(input.model))) {
+        this.failures.set(item.id, /429/.test(result.detail) ? '额度受限' : /401|403|auth/i.test(result.detail) ? '需重新授权' : '验证失败');
+      }
+      return result;
+    }
+    item.httpMcp = Boolean(result.httpMcp);
+    item.verifiedAt = new Date().toISOString();
+    const known = item.kind === 'acp' && result.models?.length ? result.models : item.models;
+    item.models = [...new Set([...known, input.model, result.currentModel].filter((m): m is string => !!m))];
+    const token = randomUUID();
+    const timer = setTimeout(() => this.verified.delete(token), 300_000).unref();
+    this.verified.set(token, { item, revision: models.revision, proxy, key: input.key, timer });
+    return { ...result, token, models: item.models };
+  }
+
+  save(body: unknown) {
+    const { token } = parse(saveRequest, body);
+    const candidate = this.verified.get(token);
+    if (!candidate) throw new Error('验证过期，请重新验证');
+    clearTimeout(candidate.timer);
+    this.verified.delete(token);
+    const { item, revision, key, proxy } = candidate;
+    const models = this.load(revision);
+    if (proxy !== this.deps.settings.get().network.proxyUrl) throw new Error('网络配置已变化，请重新验证');
+    if (item.kind === 'acp' && item.acp.profileId && item.acp.profileId !== 'default' && !item.secretName && !this.profile(item)?.loggedIn) {
+      throw new Error('授权档案已失效');
+    }
+    const old = models.connections.find(c => c.id === item.id);
+    if (old) {
+      if ((old.version !== item.version || old.models.some(m => !item.models.includes(m))) && this.active(item.id).length) {
+        throw new Error('该连接有未结束任务，请在空闲后更新授权');
+      }
+      for (const pair of [models.defaults, ...Object.values(models.workstreams)]) {
+        for (const use of [pair.chat, pair.task]) {
+          if (use?.connectionId === item.id && use.model && !item.models.includes(use.model)) throw new Error('请先改派当前使用的模型');
+        }
+      }
+      models.connections[models.connections.indexOf(old)] = item;
+    } else models.connections.push(item);
+    if (key) this.deps.keys.set(item.secretName!, key);
+    try {
+      this.commit(models);
+    } catch (error) {
+      if (key) this.deps.keys.remove(item.secretName!);
+      throw error;
+    }
+    this.failures.delete(item.id);
+    if (old?.secretName && old.secretName !== item.secretName) this.deps.keys.remove(old.secretName);
+    return { id: item.id, revision: models.revision };
+  }
+
+  edit(body: unknown) {
+    const { revision, id, name, maxTasks } = parse(editRequest, body);
+    const models = this.load(revision);
+    const item = models.connections.find(c => c.id === id);
+    if (!item) throw new Error('连接不存在');
+    Object.assign(item, { name, maxTasks });
+    assertUnique(models, item);
+    const result = this.commit(models);
+    this.deps.onChange();
+    return result;
+  }
+
+  remove(body: unknown) {
+    const { revision, id } = parse(deleteRequest, body);
+    const models = this.load(revision);
+    const item = models.connections.find(c => c.id === id);
+    if (!item) throw new Error('连接不存在');
+    if (this.active(id).length || [models.defaults, ...Object.values(models.workstreams)].some(p =>
+      p.chat?.connectionId === id || p.task?.connectionId === id)) throw new Error('请先改派所有引用该连接的分配，并等待任务结束');
+    models.connections.splice(models.connections.indexOf(item), 1);
+    const result = this.commit(models);
+    if (item.secretName) this.deps.keys.remove(item.secretName);
+    this.failures.delete(id);
+    return result;
+  }
+
+  assign(body: unknown) {
+    const { revision, defaults, workstreams } = parse(routeRequest, body);
+    const models = this.load(revision);
+    const scopes = this.workstreams();
+    models.defaults = defaults;
+    models.workstreams = {};
+    for (const [slug, pair] of Object.entries(workstreams)) {
+      if (!scopes.some(s => s.slug === slug)) throw new Error('工位已变更，请重新加载');
+      if (pair.chat || pair.task) models.workstreams[slug] = pair;
+    }
+    resolveModel(models, 'chat');
+    resolveModel(models, 'task');
+    for (const ws of scopes) {
+      resolveModel(models, 'chat', workstreamScopeId(ws.slug));
+      const task = resolveModel(models, 'task', workstreamScopeId(ws.slug));
+      if (ws.requiresBrowser && !['archived', 'done'].includes(ws.status)) this.checkBrowser(models, task, ws.title);
+    }
+    return this.commit(models);
+  }
+}

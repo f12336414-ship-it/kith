@@ -5,14 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { getCliProvider, type CliOAuthSpec } from '../../contracts/cli-providers.js';
 import type { OAuthPort, SettingsPort } from '../../contracts/ports.js';
-import type { AcpPreset, AuthProfileInfo, OAuthSessionInfo } from '../../contracts/settings-types.js';
+import type { AcpPreset } from '../../contracts/model-types.js';
+import type { AuthProfileInfo, OAuthSessionInfo } from '../../contracts/settings-types.js';
 import { inspectLocalCliAuth } from './auth-inspector.js';
 import {
   VALID_PROFILE_ID,
   copyCredsToProfile,
   extractAuthorizationCode,
   readProfileMeta,
-  slugifyAccountId,
   spawnOAuthProcess,
   stripAnsi,
   writeProfileMeta,
@@ -24,7 +24,6 @@ interface ActiveFlow {
   info: OAuthSessionInfo;
   oauth: CliOAuthSpec;
   stageDir: string;
-  targetProfileId?: string;
   child: ChildProcessWithoutNullStreams | null;
   cleanLog: string;
   timer: ReturnType<typeof setTimeout>;
@@ -37,13 +36,8 @@ export class OAuthManager implements OAuthPort {
 
   constructor(
     private readonly workspaceDir: string,
-    private readonly settings: SettingsPort,
-    private onActivated?: () => Promise<void>
+    private readonly settings: SettingsPort
   ) {}
-
-  setOnAuthorized(cb: () => Promise<void>): void {
-    this.onActivated = cb;
-  }
 
   resolveProfileHome(preset: string, profileId?: string): string {
     if (!profileId || profileId === 'default') return os.homedir();
@@ -51,11 +45,11 @@ export class OAuthManager implements OAuthPort {
     return path.join(this.workspaceDir, 'auth-profiles', preset, profileId);
   }
 
-  listProfiles(preset: AcpPreset, activeProfileId?: string): AuthProfileInfo[] {
+  listProfiles(preset: AcpPreset): AuthProfileInfo[] {
     const sys = inspectLocalCliAuth(os.homedir())[preset];
     const items: AuthProfileInfo[] = [{
       id: 'default', preset, label: '本机默认账号', account: sys?.account,
-      loggedIn: Boolean(sys?.loggedIn), isSystem: true, active: !activeProfileId || activeProfileId === 'default',
+      loggedIn: Boolean(sys?.loggedIn), isSystem: true,
     }];
     const presetDir = path.join(this.workspaceDir, 'auth-profiles', preset);
     if (!fs.existsSync(presetDir)) return items;
@@ -67,46 +61,36 @@ export class OAuthManager implements OAuthPort {
       const acct = local.account || meta.account;
       items.push({
         id: d.name, preset, label: acct || meta.label || d.name, account: acct,
-        loggedIn: true, isSystem: false, active: activeProfileId === d.name, updatedAt: meta.updatedAt,
+        loggedIn: true, isSystem: false, updatedAt: meta.updatedAt,
       });
     }
     return items;
   }
 
-  async startFlow(input: { preset: AcpPreset; label?: string; profileId?: string; proxyUrl?: string }): Promise<OAuthSessionInfo> {
+  async startFlow(input: { preset: AcpPreset; label?: string; proxyUrl?: string }): Promise<OAuthSessionInfo> {
     const { preset } = input;
     const provider = getCliProvider(preset);
     const oauth = provider?.oauth;
     if (!provider || !oauth) {
-      throw new Error(`当前仅支持 agy、claude 与 gemini 的网页 OAuth URL 登录（收到: ${preset}）。`);
+      throw new Error(`当前仅支持 agy 与 claude 的网页 OAuth URL 登录（收到: ${preset}）。`);
     }
     if (oauth.requiresLinuxPty && process.platform !== 'linux') {
       throw new Error('Google 网页授权 URL 生成依赖 Linux/WSL2 终端环境，请在 WSL2 中运行 Kith 服务。');
     }
-    if (input.proxyUrl !== undefined) {
-      const cur = this.settings.get();
-      this.settings.update({ network: { ...cur.network, proxyUrl: input.proxyUrl.trim() } });
-    }
-
-    const targetProfileId = input.profileId && input.profileId !== 'default' && VALID_PROFILE_ID.test(input.profileId) ? input.profileId : undefined;
     const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-oauth-stage-'));
     try { fs.chmodSync(stageDir, 0o700); } catch {}
-    if (oauth.seedGeminiOAuthSettings) {
-      const gemDir = path.join(stageDir, '.gemini');
-      fs.mkdirSync(gemDir, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(path.join(gemDir, 'settings.json'), JSON.stringify({ security: { auth: { selectedType: 'oauth-personal' } } }, null, 2) + '\n', { mode: 0o600 });
-    }
 
-    const proxy = this.settings.get().network?.proxyUrl?.trim();
+    const proxy = input.proxyUrl?.trim() ?? this.settings.get().network.proxyUrl?.trim();
     const env: NodeJS.ProcessEnv = {
-      ...process.env, HOME: stageDir, USERPROFILE: stageDir, NO_BROWSER: 'true', TERM: 'xterm-256color',
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
+      HOME: stageDir, USERPROFILE: stageDir, NO_BROWSER: 'true', TERM: 'xterm-256color',
       ...(proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, https_proxy: proxy, ALL_PROXY: proxy } : {}),
     };
     const child = spawnOAuthProcess(preset, oauth, stageDir, env);
     const flowId = `oauth_${crypto.randomUUID().slice(0, 10)}`;
     const flow: ActiveFlow = {
-      info: { flowId, preset, profileId: targetProfileId || 'pending', label: input.label?.trim() || oauth.defaultLabel, status: 'starting' },
-      oauth, stageDir, targetProfileId, child, cleanLog: '',
+      info: { flowId, preset, profileId: 'pending', label: input.label?.trim() || oauth.defaultLabel, status: 'starting' },
+      oauth, stageDir, child, cleanLog: '',
       timer: setTimeout(() => this.finishFlow(flow, 'cancelled', '授权超时已自动取消'), 5 * 60_000),
     };
     flow.timer.unref();
@@ -154,23 +138,18 @@ export class OAuthManager implements OAuthPort {
     flow.child.stdin.write(`${code}${flow.oauth.lineEnding}`);
 
     const deadline = Date.now() + 25_000;
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && flow.info.status === 'exchanging') {
       if (inspectLocalCliAuth(flow.stageDir)[preset]?.loggedIn) {
         await sleep(flow.oauth.settleMs);
+        if (flow.info.status !== 'exchanging') return { ...flow.info };
         const logEmail = flow.cleanLog.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0];
         const acct = inspectLocalCliAuth(flow.stageDir)[preset]?.account || logEmail;
-        const profileId = flow.targetProfileId || slugifyAccountId(acct);
-        const label = acct || flow.oauth.accountFallbackLabel;
+        const profileId = 'acct_' + crypto.randomUUID();
+        const label = flow.info.label || acct || flow.oauth.accountFallbackLabel;
         const destHome = this.resolveProfileHome(preset, profileId);
         copyCredsToProfile(flow.oauth, flow.stageDir, destHome);
         writeProfileMeta(destHome, label, acct);
 
-        const cur = this.settings.get();
-        this.settings.update({
-          chatEngine: 'acp',
-          acp: { ...cur.acp, preset, profileId, authMethod: getCliProvider(preset)?.oauthAuthMethod ?? '' },
-        });
-        await this.onActivated?.();
         flow.info.profileId = profileId;
         flow.info.label = label;
         flow.info.account = acct;
@@ -181,19 +160,20 @@ export class OAuthManager implements OAuthPort {
         const net = /ETIMEDOUT|ECONNREFUSED|ENOTFOUND|fetch failed/i.test(flow.cleanLog);
         this.finishFlow(flow, 'failed', net
           ? '换取 Token 时网络连接上游失败，请展开下方「网络代理」填写可达的代理地址后重试。'
-          : `授权码无效或已过期，请重新获取授权链接重试。(${flow.cleanLog.slice(-240).trim()})`);
+          : '授权码无效或已过期，请重新获取授权链接重试。');
         return { ...flow.info };
       }
       await sleep(250);
     }
 
+    if (flow.info.status !== 'exchanging') return { ...flow.info };
     this.finishFlow(flow, 'failed', '换取 Token 超时 (25s)：如果使用 WSL2，请确认「网络代理」已配置并可连通上游。');
     return { ...flow.info };
   }
 
   cancelFlow(flowId: string): { cancelled: boolean } {
     const flow = this.flows.get(flowId);
-    if (!flow) return { cancelled: false };
+    if (!flow || !['starting', 'waiting_code', 'exchanging'].includes(flow.info.status)) return { cancelled: false };
     this.finishFlow(flow, 'cancelled', '已取消授权');
     return { cancelled: true };
   }
@@ -203,10 +183,6 @@ export class OAuthManager implements OAuthPort {
     const dir = this.resolveProfileHome(preset, profileId);
     if (!fs.existsSync(dir)) return false;
     fs.rmSync(dir, { recursive: true, force: true });
-    const cur = this.settings.get();
-    if (cur.acp.preset === preset && cur.acp.profileId === profileId) {
-      this.settings.update({ acp: { ...cur.acp, profileId: 'default' } });
-    }
     return true;
   }
 

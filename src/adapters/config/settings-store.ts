@@ -132,19 +132,7 @@ function sanitizeSites(list: SiteBinding[]): SiteBinding[] {
 
 function createDefaultSettings(): KithSettings {
   return {
-    chatEngine: 'acp',
-    taskEngine: 'acp',
-    acp: {
-      preset: 'agy',
-      authMethod: process.env.KITH_ACP_AUTH_METHOD || '',
-    },
-    modelProvider: {
-      provider: 'google',
-      model: 'gemini-2.5-flash',
-      baseUrl: '',
-      apiKeySecretName: 'GEMINI_API_KEY',
-      temperature: 0.4,
-    },
+    models: { revision: 0, connections: [], defaults: {}, workstreams: {} },
     sandbox: sandboxSettings({}, process.env),
     network: {
       proxyUrl: process.env.KITH_PROXY_URL || '',
@@ -180,10 +168,7 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
     throw new SandboxConfigError('Invalid sandbox settings');
   }
   return {
-    chatEngine: patch.chatEngine ?? base.chatEngine,
-    taskEngine: patch.taskEngine ?? base.taskEngine,
-    acp: { ...base.acp, ...(patch.acp ?? {}) },
-    modelProvider: { ...base.modelProvider, ...(patch.modelProvider ?? {}) },
+    models: structuredClone(patch.models ?? base.models),
     sandbox: sandboxSettings({ ...base.sandbox, ...patch.sandbox }),
     network: { ...base.network, ...(patch.network ?? {}) },
     radar: { ...base.radar, ...(patch.radar ?? {}) },

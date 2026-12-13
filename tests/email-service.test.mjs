@@ -439,9 +439,6 @@ test('WebChannel /api/emails supports multi-account bind, default switch, live t
         inspectAuthStatus: () => ({ authorized: true, mode: 'acp', method: 'oauth', summary: 'ok', localCliAuth: {} }),
         probeUpstreamNetwork: async () => ({ ok: true, latencyMs: 1, detail: 'ok' }),
       },
-      onSessionReset: async () => {},
-      onWarmUp: () => {},
-      testChatConnection: async () => ({ ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }),
     });
     const emailSvc = new EmailService(settings, secrets, createMockMailFactory().factory);
 
@@ -452,7 +449,6 @@ test('WebChannel /api/emails supports multi-account bind, default switch, live t
           settings,
           updateSettings: async (p) => settings.update(p),
           auth: authSvc,
-          testEngineConnection: async () => ({ ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }),
           externalMcps: { getServersForLane: () => [], listConfigs: () => [], saveConfigs: () => {} },
         }),
         createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: emailSvc }),

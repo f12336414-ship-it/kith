@@ -208,15 +208,14 @@ test('A late session is closed after reset and cannot displace fresh credentials
   assert.equal(pool.getEntry('main').handle.sessionId, 'new');
   assert.deepEqual(closed, ['old']);
   await pool.dispose();
-  let resets = 0;
-  const settings = { acp: { preset: 'gemini', profileId: 'old' } };
+  const settings = { models: { connections: [{ kind: 'acp', acp: { preset: 'gemini', profileId: 'old' } }] } };
   const auth = new AuthService({
     settings: { get: () => settings },
-    oauth: { deleteProfile: () => { settings.acp.profileId = 'default'; return true; }, listProfiles: () => [] },
-    onSessionReset: async () => { resets++; },
+    oauth: { deleteProfile: () => true, listProfiles: () => [] },
   });
-  await auth.deleteAuthProfile('gemini', 'old');
-  assert.equal(resets, 1);
+  await assert.rejects(auth.deleteAuthProfile('gemini', 'old'), /解除/);
+  settings.models.connections = [];
+  assert.equal((await auth.deleteAuthProfile('gemini', 'old')).deleted, true);
 });
 
 test('A scoped topic reset, compaction watermark, full-text search and long artifact expansion agree', async (t) => {
@@ -406,7 +405,7 @@ function streamingModel(t, getResponse) {
   const requests = [];
   const settings = { modelProvider: { provider: 'openai-compatible', model: 'one', baseUrl: 'http://127.0.0.1:1/v1', apiKeySecretName: 'fake' } };
   let token = 'test-value';
-  const engine = new ModelProviderEngine({ get: () => settings }, { get: () => token }, []);
+  const engine = new ModelProviderEngine(settings.modelProvider, { get: () => token }, []);
   t.after(() => engine.dispose());
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const body = JSON.parse(init.body);

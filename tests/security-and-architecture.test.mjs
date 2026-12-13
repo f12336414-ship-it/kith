@@ -1,3 +1,4 @@
+import { createModelRoutes } from '../dist/adapters/channels/web-routes-models.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -17,7 +18,7 @@ import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { buildMinimalChildEnv, resolveLaunch } from '../dist/adapters/engines/acp/acp-launch.js';
 import { AcpToolCallTracker, normalizeAcpPermissionRequest } from '../dist/adapters/engines/acp/acp-tool-call.js';
 import { buildModelProviderTools } from '../dist/adapters/engines/llm/model-provider-engine.js';
-import { EngineRegistry, RouterEngine } from '../dist/adapters/engines/router-engine.js';
+import { ModelRouter } from '../dist/runtime/model-routing.js';
 import { WslDockerSandbox } from '../dist/adapters/sandbox/wsl-docker-sandbox.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
 import { SignalWatcher } from '../dist/adapters/signals/signal-watcher.js';
@@ -78,9 +79,6 @@ test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSR
         inspectAuthStatus: () => ({ authorized: true, mode: 'acp', method: 'oauth', summary: 'ok', localCliAuth: {} }),
         probeUpstreamNetwork: async () => ({ ok: true, latencyMs: 1, detail: 'ok' }),
       },
-      onSessionReset: async () => {},
-      onWarmUp: () => {},
-      testChatConnection: async () => ({ ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }),
     });
 
     const web = new WebChannel(
@@ -92,11 +90,11 @@ test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSR
           approvals: { listPending: () => [], resolve: async () => null },
           emergencyStopAll: async () => ({ stoppedChat: false, cancelledTasks: 0 }),
         }),
+        createModelRoutes({ probe: async () => ({ ok: true }) }),
         createAuthSettingsRoutes({
           settings,
           updateSettings: async (p) => settings.update(p),
           auth: authSvc,
-          testEngineConnection: async () => ({ ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }),
           externalMcps: { getServersForLane: () => [], listConfigs: () => [], saveConfigs: () => {} },
         }),
       ],
@@ -120,7 +118,7 @@ test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSR
       assert.equal((await fetch(`${base}/api/tasks`)).status, 401);
       assert.equal((await fetch(`${base}/api/events`)).status, 401);
       assert.equal(
-        (await fetch(`${base}/api/auth/authorize`, {
+        (await fetch(`${base}/api/models/probe`, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain' },
           body: JSON.stringify({ acp: { preset: 'custom', customCommand: 'calc.exe' } }),
@@ -147,7 +145,7 @@ test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSR
       // Cross-origin POST with valid cookie blocked with 403
       const csrfOrigin = await rawHttpRequest(port, {
         method: 'POST',
-        path: '/api/auth/authorize',
+        path: '/api/models/probe',
         headers: {
           Host: `127.0.0.1:${port}`,
           Cookie: cookiePair,
@@ -188,10 +186,10 @@ test('WebChannel enforces Host allowlist, session cookie/Bearer auth, Origin/CSR
       assert.equal(badParamRes.status, 400);
 
       // Non-JSON Content-Type rejected with 415
-      const badCt = await fetch(`${base}/api/auth/authorize`, {
+      const badCt = await fetch(`${base}/api/models/probe`, {
         method: 'POST',
         headers: { Cookie: cookiePair, 'Content-Type': 'text/plain' },
-        body: '{"chatEngine":"acp"}',
+        body: '{"kind":"acp"}',
       });
       assert.equal(badCt.status, 415);
 
@@ -442,7 +440,7 @@ test('Permission policy blocks title substring spoofing, sensitive reads, and en
   });
 });
 
-test('Architecture extensions: SQLite schema versioning, single-item Workstream lookup, EngineRegistry, CLI_PROVIDERS, SignalSource, and AuthService single reset', async () => {
+test('Architecture extensions: SQLite schema versioning, single-item Workstream lookup, ModelRouter, CLI_PROVIDERS, SignalSource, and AuthService credential isolation', async () => {
   await withTempWs(async (ws) => {
     // 1. Fresh DB initializes clean v1 baseline schema idempotently
     const dbPath = path.join(ws, 'init.db');
@@ -490,23 +488,19 @@ test('Architecture extensions: SQLite schema versioning, single-item Workstream 
     assert.equal(single?.slug, 'alpha');
     assert.equal(listAllCalls, before, 'getWorkstream(slug) must not call listProjectEntries()');
 
-    // 3. EngineRegistry routes dynamically to registered engines
+    // 3. Route by assignment, not protocol-wide state.
     const settings = new SettingsStore(ws);
-    const reg = new EngineRegistry({
-      acp: { name: 'acp:test', async createSession() { throw new Error('x'); }, async dispose() {} },
-      custom3: { name: 'custom:third', async createSession() { throw new Error('x'); }, async dispose() {} },
-    });
-    settings.update({ chatEngine: 'custom3' });
-    const router = new RouterEngine('chat', settings, reg);
-    assert.equal(router.name, 'custom:third');
+    const target = { id: 'c', name: 'third', kind: 'acp', version: 1, acp: { preset: 'codex', profileId: 'default' }, models: [] };
+    settings.update({ models: { revision: 1, connections: [target], defaults: { chat: { connectionId: 'c', model: '' } }, workstreams: {} } });
+    const router = new ModelRouter('chat', settings, () => { throw new Error('not needed'); });
+    assert.equal(router.name, 'acp:third');
 
     // 4. CLI_PROVIDERS least-privilege env injection & Windows cmd shim wrapping
     assert.ok(CLI_PROVIDERS.length >= 5);
     const secrets = new SecretsStore(ws);
     secrets.set('OPENAI_API_KEY', 'sk-openai-only-test-123456');
     secrets.set('ANTHROPIC_API_KEY', 'sk-anth-only-test-123456');
-    settings.update({ acp: { preset: 'codex' } });
-    const codexEnv = buildMinimalChildEnv(secrets, settings);
+    const codexEnv = buildMinimalChildEnv({ preset: 'codex' }, secrets.get('OPENAI_API_KEY'));
     assert.equal(codexEnv.OPENAI_API_KEY, 'sk-openai-only-test-123456');
     assert.equal(codexEnv.ANTHROPIC_API_KEY, undefined);
     const launchCodex = resolveLaunch({ preset: 'codex', authMethod: '' });
@@ -527,9 +521,7 @@ test('Architecture extensions: SQLite schema versioning, single-item Workstream 
     assert.equal(await watcher.pollOnce(), 1);
     assert.equal(gotSignals[0].signalKey, 'gh:1');
 
-    // 6. AuthService.authorizeAndTest resets session exactly once and warms up once
-    let resetCount = 0;
-    let warmCount = 0;
+    // 6. Other secrets never switch the current model.
     const oauth = new OAuthManager(ws, settings);
     const authSvc = new AuthService({
       settings,
@@ -539,13 +531,10 @@ test('Architecture extensions: SQLite schema versioning, single-item Workstream 
         inspectAuthStatus: () => ({ authorized: true, mode: 'acp', method: 'api-key', summary: 'ok', localCliAuth: {} }),
         probeUpstreamNetwork: async () => ({ ok: true, latencyMs: 1, detail: 'ok' }),
       },
-      onSessionReset: async () => { resetCount += 1; },
-      onWarmUp: () => { warmCount += 1; },
-      testChatConnection: async () => ({ ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }),
     });
-    await authSvc.authorizeAndTest({ chatEngine: 'acp' });
-    assert.equal(resetCount, 1);
-    assert.equal(warmCount, 1);
+    await authSvc.setSecret('ANTHROPIC_API_KEY', 'other');
+    assert.equal(router.name, 'acp:third');
+    assert.deepEqual(authSvc.getAuthStatus().authorized, true);
 
     oauth.dispose();
     proactive.dispose();
@@ -1014,16 +1003,15 @@ test('Runtime settings refresh only the affected services and keep unrelated cha
       weixinChannel: { reload: async () => calls.push('wx') },
     });
     await apply({ sandbox: { pidsLimit: 144 } });
-    await apply({ taskEngine: 'model-provider' });
-    await apply({ modelProvider: { model: 'changed while chat uses ACP' } });
+    await apply({ models: { ...settings.get().models, revision: 1 } });
     assert.deepEqual(calls, []);
     await apply({ radar: { pollIntervalMs: 60000 } });
-    await apply({ chatEngine: 'model-provider' });
-    await apply({ chatEngine: 'model-provider' });
+    await apply({ network: { proxyUrl: 'http://127.0.0.1:8111' } });
+    await apply({ network: { proxyUrl: 'http://127.0.0.1:8111' } });
     await apply({ im: { qqBot: { enabled: true } } });
     assert.deepEqual(calls, ['signals', 'chat', 'qq']);
-    await assert.rejects(apply({ sandbox: { pidsLimit: -1 }, chatEngine: 'acp' }));
-    assert.equal(settings.get().chatEngine, 'model-provider');
+    await assert.rejects(apply({ sandbox: { pidsLimit: -1 }, network: { proxyUrl: '' } }));
+    assert.equal(settings.get().network.proxyUrl, 'http://127.0.0.1:8111');
     assert.deepEqual(calls, ['signals', 'chat', 'qq']);
   });
 });

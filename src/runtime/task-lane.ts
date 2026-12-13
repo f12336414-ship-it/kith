@@ -9,6 +9,7 @@ import { executeSandboxTask, executeWorkerTask, type WorkerServices, type TaskOu
 import { prepareTask } from './workstream-context.js';
 
 interface TaskLaneDeps extends WorkerServices {
+  admission?: (task: TaskRecord, active: Iterable<{ task: TaskRecord }>) => 'ready' | 'wait' | 'review';
   taskRepo: TaskRepo;
   approvalRepo: ApprovalRepo;
   locks: ResourceLockManager;
@@ -17,19 +18,16 @@ interface TaskLaneDeps extends WorkerServices {
   notifier: NotifierPort;
   approvalGate?: TaskApprovalGate;
 }
-
 interface RunningTask extends ActiveTaskContext {
   controller: AbortController;
   completion?: Promise<void>;
   acceptingTools: boolean;
 }
-
 interface SystemSandboxRun {
   request: SandboxExecRequest;
   resolve: (result: SandboxExecResult) => void;
   reject: (error: Error) => void;
 }
-
 const PROFILE_LIMITS: Record<TaskQueueProfile, number> = { fast: 4, workspace: 2, heavy: 1 };
 const TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled']);
 const errorMessage = (err: unknown) => redactSecrets(err instanceof Error ? err.message : String(err));
@@ -44,7 +42,6 @@ export class TaskLaneManager {
   private pauseCount = 0;
   private kicking = false;
   private disposed = false;
-
   constructor(private readonly deps: TaskLaneDeps) {
     this.gate = deps.approvalGate ??
       new TaskApprovalGate(deps.taskRepo, deps.approvalRepo, deps.locks, deps.notifier, deps.eventBus, deps.workspaceDir, deps.canonicalizePath);
@@ -64,7 +61,6 @@ export class TaskLaneManager {
       }
     }, deps.locks.renewalIntervalMs).unref();
   }
-
   reportPlatform(taskId: string, step: PlatformStep): void {
     const attempt = this.running.get(taskId);
     if (!attempt?.acceptingTools || !attempt.platforms) throw new Error('No active workstream task');
@@ -72,10 +68,10 @@ export class TaskLaneManager {
   }
 
   getApprovalGate(): TaskApprovalGate { return this.gate; }
-
   kick(): void {
     if (this.kicking || this.disposed || this.pauseCount) return;
     this.kicking = true;
+
     clearTimeout(this.queueRetry);
     this.queueRetry = undefined;
     const blockedKeys = new Set<string>();
@@ -98,6 +94,14 @@ export class TaskLaneManager {
         if (task === 'defer') continue;
         if (task === 'cancel') {
           void this.cancelTask(queuedTask.id);
+          continue;
+        }
+        const decision = this.deps.admission?.(task, this.running.values());
+        if (decision === 'wait') continue;
+        if (decision === 'review') {
+          this.deps.taskRepo.updateStatus(task.id, 'needs_human_check');
+          this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check',
+            summary: '原模型或凭据版本不可用，请核对任务后再继续' });
           continue;
         }
         const keys = task.resourceKeys?.length ? task.resourceKeys : task.queueProfile === 'heavy' ? ['gpu:default'] : [];
@@ -136,7 +140,6 @@ export class TaskLaneManager {
       this.kicking = false;
     }
   }
-
   async runSystemSandbox(req: SandboxExecRequest, source: 'doctor' | 'monitor'): Promise<SandboxExecResult> {
     if (this.disposed || this.pauseCount) throw new Error('Task lane is stopping.');
     req.signal?.throwIfAborted();
@@ -160,11 +163,9 @@ export class TaskLaneManager {
       this.systemRuns.delete(id);
     }
   }
-
   async resolveApproval(approvalId: string, decision: 'approved' | 'denied', reason?: string): Promise<ApprovalRecord | null> {
     return this.gate.resolve(approvalId, decision, reason);
   }
-
   async cancelTask(taskId: string, caller?: string): Promise<TaskCancellation> {
     const task = this.deps.taskRepo.getById(taskId);
     const attempt = this.running.get(taskId);
@@ -180,7 +181,6 @@ export class TaskLaneManager {
     this.kick();
     return { cancelled: true, task: this.deps.taskRepo.getById(taskId), cleanupPending: self };
   }
-
   async emergencyStopAll(): Promise<number> {
     this.pauseCount += 1;
     clearTimeout(this.queueRetry);
@@ -195,7 +195,6 @@ export class TaskLaneManager {
       this.kick();
     }
   }
-
   async dispose(): Promise<void> {
     this.disposed = true;
     clearInterval(this.heartbeat);
@@ -273,7 +272,7 @@ export class TaskLaneManager {
   private complete(task: TaskRecord, outcome: TaskOutcome, system?: SystemSandboxRun): void {
     const receipt: TaskReceipt = {
       taskId: task.id, scopeId: task.scopeId, status: outcome.ok ? 'done' : 'failed',
-      platformIssues: outcome.platformIssues,
+      platformIssues: outcome.platformIssues, execution: outcome.execution,
       summary: redactSecrets(outcome.summary).slice(0, 600), artifactPath: outcome.artifactPath, finishedAt: new Date().toISOString(),
     };
     if (task.kind !== 'system-sandbox') this.deps.taskRepo.finish(receipt, outcome.rawOutput);

@@ -1,3 +1,4 @@
+import { modelExecutionLabel } from './model-execution.js';
 import { ICONS } from './icons.js';
 import { escapeHtml } from './markdown.js';
 import { MOOD_PALETTE, classifyWorkerMood, renderEmptyDeskSvg, renderHumanDeskScene } from './office-desk-scene.js';
@@ -196,6 +197,7 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
       <div class="work-run-row">
         <div class="work-run-main">
           <div class="work-run-head"><strong>${escapeHtml(r.title)}</strong><span class="badge-pill ${badgeCls}">${RUN_STATUS_LABELS[r.status] || r.status}</span></div>
+          ${modelExecutionLabel(r)}
           ${summaryText}
           <span class="field-hint">${escapeHtml(r.id)} · ${escapeHtml(r.kind)} · ${escapeHtml(formatRelativeTime(r.updatedAt))}</span>
         </div>

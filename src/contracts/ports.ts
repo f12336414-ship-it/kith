@@ -1,3 +1,4 @@
+import type { ModelConnection, ModelPin } from './model-types.js';
 import type {
   AcpMcpServerConfig,
   ChatAttachmentInput,
@@ -58,6 +59,8 @@ export * from './runtime-ports.js';
 export * from './repo-ports.js';
 
 export interface AgentSessionOptions {
+  scopeId?: string;
+  pin?: ModelPin;
   signal?: AbortSignal;
   lane?: 'chat' | 'task';
   taskId?: string;
@@ -128,6 +131,9 @@ export interface ObservabilityPort {
 }
 
 export interface AgentSessionHandle {
+  readonly engine?: string;
+  readonly pin?: ModelPin;
+  readonly metadata?: { models: string[]; httpMcp: boolean; currentModel?: string };
   readonly sessionId: string;
   setEffort?(tier: EffortTier): Promise<string | undefined>;
   prompt(text: string, callbacks?: AgentPromptCallbacks, attachments?: readonly ChatAttachmentInput[]): Promise<AgentPromptResult>;
@@ -135,7 +141,10 @@ export interface AgentSessionHandle {
   close(): Promise<void>;
 }
 
+export type ModelEngineFactory = (target: ModelConnection, model: string, proxy?: string, testKey?: string) => AgentEnginePort;
+
 export interface AgentEnginePort {
+  sessionKey?(scopeId: string): string;
   readonly name: string;
   createSession(options: AgentSessionOptions): Promise<AgentSessionHandle>;
   testConnection?(): Promise<ConnectionTestResult>;

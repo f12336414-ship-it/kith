@@ -106,7 +106,14 @@ flowchart LR
 | 新增外部工具 / 独立脚本（L2） | 在 `workspace/config/mcp.json` 注册 MCP 或在 `workspace/tools/` 添加脚本 | `workspace/config/`、`workspace/tools/` |
 | 新增 Web API 路由模块 | 实现 `WebRouteModule` 接口并在 `src/main.ts` 传入 `WebChannel` 路由列表 | [web-http.ts](../src/adapters/channels/web-http.ts)、`web-routes-*.ts` |
 | 新增 ACP CLI 预设 | 在 `CLI_PROVIDERS` 追加一条声明式配置（命令、参数、密钥白名单、OAuth 规则） | [cli-providers.ts](../src/contracts/cli-providers.ts) |
-| 新增推理引擎实现 | 实现 `AgentEnginePort` 并通过 `EngineRegistry.register(id, engine)` 注册 | [router-engine.ts](../src/adapters/engines/router-engine.ts) |
+| 新增推理引擎实现 | 实现 `AgentEnginePort` 并在连接工厂中根据目标创建实例 | [engine-factory.ts](../src/adapters/engines/engine-factory.ts) |
 | 新增外部雷达信号源 | 实现 `SignalSource` 接口并调用 `SignalWatcher.registerSource(source)` | [signal-sources.ts](../src/adapters/signals/signal-sources.ts)、[signal-watcher.ts](../src/adapters/signals/signal-watcher.ts) |
 | 新增数据库表或列 | 在 `MIGRATIONS` 数组追加新版本号事务迁移脚本 | [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) |
 | 新增可观测性 UI 登录适配 | 实现 `ObservabilityUiPort` 并注入 `createOpsRoutes` | [web-ports.ts](../src/contracts/web-ports.ts)、[langfuse-ui-auth.ts](../src/adapters/observability/langfuse-ui-auth.ts) |
+
+## 模型连接与分配
+
+- [连接服务](../src/runtime/model-service.ts) 管理账号与模型清单、验证和版本。Web 只通过 `GET /api/models` 获取页面数据。`POST /api/models/probe` 验证候选连接，成功后返回五分钟有效的单次凭据。`POST /api/models/connections` 确认保存，`PATCH` 只改名称和并发，`DELETE` 拒绝移除仍被分配或有未结束任务的连接。
+- `PUT /api/models/routes` 按配置修订号一次提交两项默认和稀疏的工位分配。一般设置接口不能改写分配。登录完成只创建独立档案。连接验证、改名和后台分配不会清空其他工位的对话。
+- [运行时路由](../src/runtime/model-routing.ts) 解析单次指定、工位指定和全局默认。仅受信的 Web 任务入口可在顶层提交 `modelChoice`。工具载荷里的 `_model` 由服务端剔除。去重后才生成任务快照并随原任务事务持久化。队列在取得资源锁前检查凭据版本和连接并发，版本失效转为 `needs_human_check`。纯沙箱任务跳过模型分配。
+- 热会话按工位隔离，复用时核对连接、凭据版本、模型和代理。对话仍保持单轮串行。聊天和后台会话各自在关闭时回收引擎。任务回执记录连接名、模型与选择来源。按平台推导的浏览器要求与 MCP 实际传输能力同时满足后才允许执行。

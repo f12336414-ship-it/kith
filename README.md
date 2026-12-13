@@ -4,9 +4,9 @@ Kith 是一个单一入口、可持续演进的长期个人 AI 伙伴运行时�
 
 ## 核心特性
 
-- **双引擎路由与统一 CLI 注册表**
-  - 内置声明式 `CLI_PROVIDERS` 注册表（[src/contracts/cli-providers.ts](src/contracts/cli-providers.ts)），开箱支持 `agy`、`gemini`、`codex`、`claude`、`opencode` 及自定义 ACP CLI，按 preset 最小权限注入 API Key。
-  - 通过 `EngineRegistry` + `RouterEngine` 支持 ACP CLI 与直连模型 API（Google / OpenAI / Anthropic / OpenAI-Compatible）按 Chat / Task 轨独立路由，支持新引擎热插拔注册。
+- **多账号连接与工位分配**
+  - 「模型与设置 → 模型与连接 → 我的连接」可同时保存多个 ACP 档案和多个 API 接口。支持本机 CLI、独立 OAuth 档案、Google、OpenAI、Anthropic 和 OpenAI 兼容接口。一个连接可添加多个模型。
+  - 「工位分配」分别控制对话和后台执行。主对话与普通任务各有一项全局默认。工位可以按列跟随全局或指定连接与模型。切换在下轮对话和新任务生效，保留原工位的历史与发布账号。
 - **双轨并发与资源级细粒度锁**
   - **Chat Lane（L0 只读隔离）**：总对话和各项工作分别保存上下文，按预算轮换热会话，隔离任务专用工具。
   - **Task Lanes（`fast` / `workspace` / `heavy`）**：默认 `heavy=1` 并发、字典序资源锁与 TTL 续期、人工审批暂停自动释放锁、启动崩溃对账（`needs_human_check`）。
@@ -67,6 +67,8 @@ http://127.0.0.1:3190
 
 - 沙箱参数在保存前校验，下一次执行使用新配置。启动时发现无效沙箱参数会禁用执行并保留其他设置。
 - 邮箱绑定统一通过 `/api/emails` 管理。变更已配置凭据的账号或收发服务器时需重新提供密码或授权码。重启后按已发布的账号配置回收未引用的凭据版本。
+- 添加连接时先验证再保存。ACP 只建立测试会话，直连 API 会做一次短推理，可能计费。使用本地免密接口时选择 OpenAI 兼容服务并填写回环地址。网络代理放在「我的连接」底部。
+- 后台浏览器任务需选择可挂载浏览器 MCP 的 ACP 连接。直连 API 可使用 Kith 内置工具。已入队任务固定连接、版本和所选模型，等待审批期间仍占用连接的并发名额。系统不会自动换账号或改用付费接口。
 - 工作会话只加载当前工作的目标、进展与最近回执。上下文超出预算时保留消息首尾和原文引用。核心记忆变化后，下一轮会重新载入。直连模型任务在同一会话中固定模型和地址，凭据变更时停止使用该会话。
 
 ### 常用命令
@@ -91,7 +93,6 @@ http://127.0.0.1:3190
 | `KITH_SANDBOX_IMAGE` | `local/debian:13` | L2 沙箱默认容器镜像 |
 | `KITH_MONITOR_NODE_IMAGE` | `node:24.13.0-bookworm-slim` | Node 监听脚本沙箱镜像 |
 | `KITH_MONITOR_PYTHON_IMAGE` | `python:3.12-slim` | Python 监听脚本沙箱镜像 |
-| `KITH_ACP_CMD` / `KITH_ACP_ARGS` | （空） | 覆盖默认 ACP CLI 启动命令与参数 |
 
 ## 分层架构速览
 

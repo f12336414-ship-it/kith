@@ -15,9 +15,9 @@ import type {
   AgentSessionOptions,
   InternalToolSpec,
   SecretsPort,
-  SettingsPort,
   ToolParamField,
 } from '../../../contracts/ports.js';
+import type { ModelProviderSettings } from '../../../contracts/model-types.js';
 import type { ConnectionTestResult } from '../../../contracts/settings-types.js';
 import { buildUserMessage, createLanguageModel, createProviderProxy, safeModelError } from './model-provider-client.js';
 
@@ -105,13 +105,14 @@ export class ModelProviderEngine implements AgentEnginePort {
   private disposed = false;
 
   constructor(
-    private readonly settings: SettingsPort,
-    private readonly secrets: SecretsPort,
-    private readonly toolSpecs: readonly InternalToolSpec[]
+    private readonly cfg: ModelProviderSettings,
+    private readonly secrets: Pick<SecretsPort, 'get'>,
+    private readonly toolSpecs: readonly InternalToolSpec[],
+    private readonly proxyUrl?: string,
   ) {}
 
   get name(): string {
-    const cfg = this.settings.get().modelProvider;
+    const cfg = this.cfg;
     return `api:${cfg.provider}/${cfg.model}`;
   }
 
@@ -119,11 +120,10 @@ export class ModelProviderEngine implements AgentEnginePort {
     options.signal?.throwIfAborted();
     if (this.disposed) throw new Error('Model provider engine is closed.');
     const sessionId = `api_${randomUUID().slice(0, 12)}`;
-    const settings = this.settings.get();
-    const cfg = { ...settings.modelProvider };
-    const proxyUrl = settings.network?.proxyUrl;
+    const cfg = { ...this.cfg };
+    const proxyUrl = this.proxyUrl;
     const credentialId = (key: string) => createHash('sha256').update(key).digest('hex');
-    const initialCredential = credentialId(this.secrets.get(cfg.apiKeySecretName) ?? '');
+    const initialCredential = credentialId(cfg.apiKeySecretName ? this.secrets.get(cfg.apiKeySecretName) ?? '' : 'local');
     const history: ModelMessage[] = [];
     const tools = buildModelProviderTools(this.toolSpecs, sessionId, options);
     const externalMcps = options.mcpServers.filter((s) => s.name !== 'kith-core').map((s) => s.name);
@@ -141,7 +141,7 @@ export class ModelProviderEngine implements AgentEnginePort {
       prompt: async (text, callbacks, attachments) => {
         if (closed || this.disposed || activeAbort) throw new Error('Model provider session is closed or busy.');
         options.signal?.throwIfAborted();
-        const apiKey = this.secrets.get(cfg.apiKeySecretName) ?? '';
+        const apiKey = cfg.apiKeySecretName ? this.secrets.get(cfg.apiKeySecretName) ?? '' : 'local';
         if (!apiKey) throw new Error('Missing API key secret ' + cfg.apiKeySecretName + ' for ' + cfg.provider + '.');
 
         if (credentialId(apiKey) !== initialCredential) throw new Error('Model credential changed. Start a new session.');
@@ -223,28 +223,28 @@ export class ModelProviderEngine implements AgentEnginePort {
 
   async testConnection(): Promise<ConnectionTestResult> {
     const started = Date.now();
-    const settings = this.settings.get();
-    const cfg = settings.modelProvider;
-    const apiKey = this.secrets.get(cfg.apiKeySecretName) ?? '';
+    const cfg = { ...this.cfg };
+    const apiKey = cfg.apiKeySecretName ? this.secrets.get(cfg.apiKeySecretName) ?? '' : 'local';
     if (!apiKey) {
       return {
         ok: false,
         engine: this.name,
         latencyMs: 0,
-        detail: `未配置密钥 ${cfg.apiKeySecretName}`,
-        actionHint: '请在下方密钥管理中保存对应 API Key 后重试。',
+        detail: '缺少 API 密钥',
+        actionHint: '请重新验证该连接。',
       };
     }
     let proxy: ReturnType<typeof createProviderProxy>;
     try {
-      proxy = createProviderProxy(settings.network?.proxyUrl);
-      const res = await generateText({
+      proxy = createProviderProxy(this.proxyUrl);
+      await generateText({
         model: createLanguageModel(cfg, apiKey, proxy),
         prompt: 'Reply with OK only.',
         maxOutputTokens: 8,
+        maxRetries: 0,
         abortSignal: AbortSignal.timeout(12_000),
       });
-      return { ok: true, engine: this.name, latencyMs: Date.now() - started, detail: `Connected: ${res.text.trim() || 'OK'}` };
+      return { ok: true, engine: this.name, latencyMs: Date.now() - started, detail: 'API 验证成功' };
     } catch (err) {
       return {
         ok: false,

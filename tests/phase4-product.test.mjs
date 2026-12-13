@@ -19,7 +19,9 @@ import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { resolveEffortModelId } from '../dist/adapters/engines/acp/acp-launch.js';
 import { AcpEngine } from '../dist/adapters/engines/acp/acp-engine.js';
 import { ModelProviderEngine } from '../dist/adapters/engines/llm/model-provider-engine.js';
-import { EngineRegistry, RouterEngine } from '../dist/adapters/engines/router-engine.js';
+import { ModelRouter } from '../dist/runtime/model-routing.js';
+import { ModelService } from '../dist/runtime/model-service.js';
+import { createModelRoutes } from '../dist/adapters/channels/web-routes-models.js';
 import { LangfuseObserver } from '../dist/adapters/observability/langfuse-observer.js';
 import { LangfuseUiAuth } from '../dist/adapters/observability/langfuse-ui-auth.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
@@ -61,13 +63,10 @@ function withTempWs(fn) {
 test('SettingsStore, SecretsStore (masked), ExternalMcpManager, and ModelProviderEngine integrate cleanly', async () => {
   await withTempWs(async (ws) => {
     const settings = new SettingsStore(ws);
-    assert.equal(settings.get().chatEngine, 'acp');
-    const updated = settings.update({
-      chatEngine: 'model-provider',
-      modelProvider: { provider: 'openai-compatible', model: 'qwen-test', baseUrl: 'http://127.0.0.1:1/v1', apiKeySecretName: 'CUSTOM_KEY' },
-    });
-    assert.equal(updated.chatEngine, 'model-provider');
-    assert.equal(updated.modelProvider.model, 'qwen-test');
+    assert.deepEqual(settings.get().models.connections, []);
+    const cfg = { provider: 'openai-compatible', model: 'qwen-test', baseUrl: 'http://127.0.0.1:1/v1', apiKeySecretName: 'CUSTOM_KEY' };
+    const updated = settings.update({ models: { ...settings.get().models, revision: 2 } });
+    assert.equal(new SettingsStore(ws).get().models.revision, updated.models.revision);
 
     const clis = settings.detectAcpClis();
     assert.ok(Array.isArray(clis) && clis.length >= 4);
@@ -112,14 +111,13 @@ test('SettingsStore, SecretsStore (masked), ExternalMcpManager, and ModelProvide
     assert.ok(chatCaps.some((c) => c.id === 'kith_request_login'));
     assert.ok(!chatCaps.some((c) => c.id === 'kith_sandbox_exec'));
 
-    const mp = new ModelProviderEngine(settings, secrets, specs);
+    const mp = new ModelProviderEngine(cfg, secrets, specs);
     const probe = await mp.testConnection();
     assert.equal(probe.ok, false);
-    assert.match(probe.detail, /CUSTOM_KEY/);
+    assert.match(probe.detail, /密钥/);
     await mp.dispose();
 
-    settings.update({ acp: { preset: 'custom', customCommand: 'nonexistent-kith-cli-xyz' } });
-    const acp = new AcpEngine(settings, secrets);
+    const acp = new AcpEngine({ preset: 'custom', customCommand: 'nonexistent-kith-cli-xyz' });
     const acpProbe = await acp.testConnection();
     assert.equal(acpProbe.ok, false);
     assert.match(acpProbe.detail, /ENOENT|nonexistent-kith-cli-xyz|exited/i);
@@ -214,22 +212,24 @@ test('WebChannel exposes mature settings, doctor, memory history, and backup end
     const locks = new ResourceLockManager(store.locks);
     const backup = new WorkspaceBackup(ws);
     const stubEngine = { name: 'stub', async createSession() { throw new Error('unused'); }, async testConnection() { return { ok: true, engine: 'stub', latencyMs: 1, detail: 'ok' }; }, async dispose() {} };
-    const router = new RouterEngine('chat', settings, new EngineRegistry({ acp: stubEngine, 'model-provider': stubEngine }));
+    const factory = () => stubEngine;
+    const mcps = { listConfigs: () => [] };
+    const models = new ModelService({ settings, keys: secrets.modelKeys, oauth: oauthMgr, factory, mcps,
+      tasks: store.tasks, workstreams: store.workstreams, onChange() {} });
+    const router = new ModelRouter('chat', settings, factory, mcps);
     const doctor = new DoctorService(settings, router, router, { name: 'stub-sbx', async exec() { return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }; } }, store.maintenance, locks);
     const authSvc = new AuthService({
       settings,
       secrets,
       oauth: oauthMgr,
       inspector: {
-        inspectAuthStatus: (cfg, home) => inspectAuthStatus(cfg, secrets, ws, home),
+        inspectAuthStatus: (cfg, home) => inspectAuthStatus(cfg, secrets.modelKeys, ws, home),
         probeUpstreamNetwork: async (proxyUrl) => ({ ok: false, latencyMs: 1, detail: proxyUrl ? `tested:${proxyUrl}` : 'tested:direct' }),
       },
-      onSessionReset: async () => {},
-      onWarmUp: () => {},
-      testChatConnection: () => router.testConnection(),
     });
 
     const routes = [
+      createModelRoutes(models),
       createKnowledgeRoutes({ memory: mem, skills: { listSkills: () => [], readSkill: () => null }, artifacts: store.artifacts }),
       createOpsRoutes({
         proactive: { listState: () => ({ items: [], topics: store.proactive.listTopics() }), ingestSignal: async () => ({ accepted: false, delivered: false }), recordFeedback: () => {} },
@@ -246,7 +246,6 @@ test('WebChannel exposes mature settings, doctor, memory history, and backup end
         settings,
         updateSettings: async (p) => settings.update(p),
         auth: authSvc,
-        testEngineConnection: async () => router.testConnection(),
         externalMcps: { getServersForLane: () => [], listConfigs: () => [], saveConfigs: () => {} },
       }),
     ];
@@ -259,24 +258,24 @@ test('WebChannel exposes mature settings, doctor, memory history, and backup end
     const setRes = await fetch(`${base}/api/settings`, {
       method: 'PUT',
       headers: { ...auth, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chatEngine: 'model-provider' }),
+      body: JSON.stringify({ network: { proxyUrl: 'http://127.0.0.1:7897' } }),
     });
     assert.equal(setRes.status, 200);
-    assert.equal((await setRes.json()).settings.chatEngine, 'model-provider');
-
-    const authRes = await fetch(`${base}/api/auth/authorize`, {
-      method: 'POST',
-      headers: { ...auth, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chatEngine: 'model-provider',
-        network: { proxyUrl: 'http://127.0.0.1:7897' },
-        apiKey: { key: 'GEMINI_API_KEY', value: 'AIzaInlineAuth98765' },
-      }),
+    assert.equal((await setRes.json()).settings.network.proxyUrl, 'http://127.0.0.1:7897');
+    const send = async (path, body, method = 'POST') => fetch(base + path, {
+      method, headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
-    assert.equal(authRes.status, 200);
-    const authJson = await authRes.json();
+    assert.equal((await send('/api/settings', { models: { revision: 3 } }, 'PUT')).status, 400);
+    const test = await (await send('/api/models/probe', { revision: 0, kind: 'api', name: 'test', maxTasks: 2,
+      provider: 'google', model: 'sample', key: 'AIzaInlineAuth98765' })).json();
+    assert.equal(test.ok, true);
+    assert.doesNotMatch(JSON.stringify(test), /AIzaInlineAuth98765/);
+    const saved = await (await send('/api/models/connections', { token: test.token })).json();
+    const choice = { connectionId: saved.id, model: 'sample' };
+    const assigned = await send('/api/models/routes', { revision: 1, defaults: { chat: choice, task: choice }, workstreams: {} }, 'PUT');
+    assert.equal(assigned.status, 200);
+    const authJson = await (await fetch(base + '/api/settings', { headers: auth })).json();
     assert.equal(authJson.authStatus.authorized, true);
-    assert.equal(authJson.settings.network.proxyUrl, 'http://127.0.0.1:7897');
     assert.doesNotMatch(JSON.stringify(authJson), /AIzaInlineAuth98765/);
 
     const secPut = await fetch(`${base}/api/secrets`, {
@@ -338,7 +337,9 @@ test('inspectAuthStatus detects unconfigured state, local Gemini OAuth, and API 
     assert.equal(stHint.localCliAuth.gemini.account, 'partner@example.com');
     assert.doesNotMatch(JSON.stringify(stHint), /secret-do-not-read/);
 
-    settings.update({ acp: { preset: 'gemini', authMethod: 'oauth-personal' } });
+    const select = connection => settings.update({ models: { revision: 1, defaults: { chat: { connectionId: 'a', model: '' } },
+      connections: [{ id: 'a', name: 'test', ...connection }], workstreams: {} } });
+    select({ kind: 'acp', acp: { preset: 'gemini', authMethod: 'oauth-personal' } });
     const stLegacyOauth = inspectAuthStatus(settings.get(), secrets, fakeHome);
     assert.equal(stLegacyOauth.authorized, false);
     assert.match(stLegacyOauth.summary, /停用/);
@@ -348,13 +349,13 @@ test('inspectAuthStatus detects unconfigured state, local Gemini OAuth, and API 
     fs.mkdirSync(agyCliDir, { recursive: true });
     fs.writeFileSync(path.join(agyCliDir, 'antigravity-oauth-token'), '{"access_token":"secret-agy"}', 'utf8');
     fs.writeFileSync(path.join(fakeHome, 'meta.json'), '{"account":"agy-partner@example.com"}', 'utf8');
-    settings.update({ acp: { preset: 'agy', authMethod: '' } });
+    select({ kind: 'acp', acp: { preset: 'agy', authMethod: '' } });
     const stAgy = inspectAuthStatus(settings.get(), secrets, fakeHome, fakeHome);
     assert.equal(stAgy.authorized, true);
     assert.equal(stAgy.account, 'agy-partner@example.com');
     assert.doesNotMatch(JSON.stringify(stAgy), /secret-agy/);
 
-    settings.update({ chatEngine: 'model-provider', modelProvider: { provider: 'openai', model: 'gpt-4o-mini', apiKeySecretName: 'UNIT_TEST_KEY' } });
+    select({ kind: 'api', provider: 'openai', secretName: 'UNIT_TEST_KEY' });
     assert.equal(inspectAuthStatus(settings.get(), secrets, fakeHome).authorized, false);
     secrets.set('UNIT_TEST_KEY', 'sk-test-token-value');
     assert.equal(inspectAuthStatus(settings.get(), secrets, fakeHome).authorized, true);
@@ -382,13 +383,13 @@ test('extractAuthorizationCode and OAuthManager isolate multi-account profiles s
     const incompleteDir = mgr.resolveProfileHome('gemini', 'incomplete_acct');
     fs.mkdirSync(path.join(incompleteDir, '.gemini'), { recursive: true });
 
-    const list = mgr.listProfiles('gemini', 'work_acct');
+    const list = mgr.listProfiles('gemini');
     const work = list.find((p) => p.id === 'work_acct');
     assert.ok(work);
     assert.equal(work.label, 'work@example.com');
     assert.equal(work.account, 'work@example.com');
     assert.equal(work.loggedIn, true);
-    assert.equal(work.active, true);
+    assert.equal(work.active, undefined);
     assert.equal(list.some((p) => p.id === 'incomplete_acct'), false);
     assert.doesNotMatch(JSON.stringify(list), /hidden/);
 
@@ -401,12 +402,12 @@ test('extractAuthorizationCode and OAuthManager isolate multi-account profiles s
     fs.mkdirSync(path.join(agyDir, '.gemini', 'antigravity-cli'), { recursive: true });
     fs.writeFileSync(path.join(agyDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '{"token":"secret"}', 'utf8');
     fs.writeFileSync(path.join(agyDir, 'meta.json'), '{"label":"agy@example.com","account":"agy@example.com"}', 'utf8');
-    const agyList = mgr.listProfiles('agy', 'acc_agy_user');
+    const agyList = mgr.listProfiles('agy');
     const agyProf = agyList.find((p) => p.id === 'acc_agy_user');
     assert.ok(agyProf);
     assert.equal(agyProf.loggedIn, true);
     assert.equal(agyProf.account, 'agy@example.com');
-    assert.equal(agyProf.active, true);
+    assert.equal(agyProf.active, undefined);
     assert.doesNotMatch(JSON.stringify(agyList), /secret/);
 
     mgr.dispose();
@@ -673,7 +674,7 @@ test('adaptive effort router and resolveEffortModelId scale thinking tier by dif
 
   const available = ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high'];
   assert.equal(resolveEffortModelId('gemini-4-neon-high', available, 'low'), 'gemini-4-neon-low');
-  assert.equal(resolveEffortModelId('gemini-4-neon-low', available, 'high', 'gemini-4-neon'), 'gemini-4-neon-high');
+  assert.equal(resolveEffortModelId('gemini-4-neon-low', available, 'high', 'gemini-4-neon'), 'gemini-4-neon');
   assert.equal(resolveEffortModelId('gemini-4-neon-low', available, 'high', 'gemini-4-neon-medium'), 'gemini-4-neon-medium');
   assert.equal(resolveEffortModelId('claude-opus-5-5-high', ['claude-opus-5-5-low', 'claude-opus-5-5-high'], 'medium'), 'claude-opus-5-5-low');
 });

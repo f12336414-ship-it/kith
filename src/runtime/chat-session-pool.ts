@@ -4,6 +4,7 @@ import type { AgentSessionHandle } from '../contracts/ports.js';
 
 export interface WarmSessionEntry {
   scopeId: string;
+  key?: string;
   handle: AgentSessionHandle;
   seeded: boolean;
   stale?: boolean;
@@ -17,6 +18,7 @@ export interface WarmSessionEntry {
 export interface ChatSessionPoolOptions {
   maxWarmSessions?: number;
   idleTtlMs?: number;
+  getSessionKey?: (scopeId: string) => string | undefined;
   createHandle: (scopeId: string) => Promise<AgentSessionHandle>;
   onEvicted?: (entry: WarmSessionEntry, reason: string) => void;
 }
@@ -78,8 +80,8 @@ export class ChatSessionPool {
   async acquire(scopeId: string): Promise<{ entry: WarmSessionEntry; warmReused: boolean }> {
     if (this.disposed) throw new Error('Chat pool closed');
     const existing = this.entries.get(scopeId);
-    if (existing?.stale && !existing.busy) {
-      await this.resetScope(scopeId, 'memory changed');
+    if (existing && !existing.busy && (existing.stale || existing.key !== this.opts.getSessionKey?.(scopeId))) {
+      await this.resetScope(scopeId, existing.stale ? 'memory changed' : 'model changed');
       return this.acquire(scopeId);
     }
     if (existing) {
@@ -92,6 +94,7 @@ export class ChatSessionPool {
     const pending = this.inflight.get(scopeId);
     if (pending) {
       const entry = await pending;
+      if (entry.key !== this.opts.getSessionKey?.(scopeId)) return this.acquire(scopeId);
       return { entry, warmReused: false };
     }
 
@@ -139,6 +142,7 @@ export class ChatSessionPool {
   }
 
   private async createAndInsert(scopeId: string, current: () => boolean): Promise<WarmSessionEntry> {
+    const key = this.opts.getSessionKey?.(scopeId);
     const handle = await this.opts.createHandle(scopeId);
     while (current() && this.entries.size >= this.maxWarmSessions) {
       const victim = this.findEvictCandidate(scopeId);
@@ -150,7 +154,7 @@ export class ChatSessionPool {
       throw new Error('Chat session superseded or all sessions busy');
     }
     const entry: WarmSessionEntry = {
-      scopeId,
+      scopeId, key,
       handle,
       seeded: false,
       turnsInSession: 0,

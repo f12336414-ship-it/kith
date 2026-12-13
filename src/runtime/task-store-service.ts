@@ -1,3 +1,4 @@
+import type { ModelChoice, ModelPin } from '../contracts/model-types.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { projectSlug as canonicalSlug } from '../kernel/project-slug.js';
 import { normalizeScopeId, parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
@@ -13,7 +14,8 @@ export class TaskStoreService {
     private readonly taskRepo: TaskRepo,
     private readonly eventBus: EventBusPort,
     private readonly breaker = new CircuitBreaker(),
-    private readonly approvalRepo?: ApprovalRepo
+    private readonly approvalRepo?: ApprovalRepo,
+    private readonly pinModel?: (scope: string, payload: Record<string, unknown>, once?: ModelChoice) => ModelPin,
   ) {}
 
   reconcileOnStartup(): { recoveredIds: string[]; needsCheckIds: string[] } {
@@ -56,11 +58,12 @@ export class TaskStoreService {
     return { recoveredIds, needsCheckIds };
   }
 
-  dispatchTask(input: DispatchTaskInput): DispatchTaskResult {
+  dispatchTask(input: DispatchTaskInput, once?: ModelChoice): DispatchTaskResult {
     if (input.kind.trim() === 'system-sandbox') throw new Error('Reserved task kind');
     if (!input.kind.trim() || !input.title.trim()) throw new Error('Task kind and title are required');
     if (input.queueProfile && !['fast', 'workspace', 'heavy'].includes(input.queueProfile)) throw new Error('Invalid queue profile');
     const mergedPayload = { ...input.payload };
+    delete mergedPayload._model;
     for (const key of ['skillIds', 'cwd', 'sandboxCommand', 'allowNetwork'] as const) {
       if (input[key] !== undefined) mergedPayload[key] = input[key];
     }
@@ -79,11 +82,15 @@ export class TaskStoreService {
     if (!input.forceRerun) {
       const existing = this.taskRepo.findByActiveIdempotencyKey(idempotencyKey, scopeId);
       if (existing) {
+        const { _model, ...original } = JSON.parse(existing.payloadJson);
+        if (once && (_model?.connectionId !== once.connectionId || _model?.model !== once.model)) {
+          throw Object.assign(new Error('已有任务使用其他模型，请核对原任务'), { code: 'TASK_CONFLICT' });
+        }
         if (input.idempotencyKey && input.kind !== 'workstream-step' &&
           (existing.kind !== input.kind.trim() || existing.title !== redactSecrets(input.title.trim()) ||
            existing.queueProfile !== (input.queueProfile ?? 'workspace') ||
            stableJson(existing.resourceKeys ?? []) !== stableJson(normalizedKeys ?? []) ||
-           stableJson(JSON.parse(existing.payloadJson)) !== stableJson(JSON.parse(payloadJson)))) {
+           stableJson(original) !== stableJson(JSON.parse(payloadJson)))) {
           throw Object.assign(new Error('Idempotency key already belongs to a different instruction'), { code: 'TASK_CONFLICT' });
         }
         this.eventBus.emit('task.created', {
@@ -97,6 +104,7 @@ export class TaskStoreService {
       }
     }
 
+    const pin = typeof mergedPayload.sandboxCommand === 'string' ? undefined : this.pinModel?.(scopeId, mergedPayload, once);
     this.breaker.checkTaskDispatchQuota();
     const now = new Date().toISOString();
     const task: TaskRecord = {
@@ -107,7 +115,7 @@ export class TaskStoreService {
       status: 'queued',
       idempotencyKey: input.forceRerun ? `${idempotencyKey}:${randomUUID()}` : idempotencyKey,
       sideEffect,
-      payloadJson,
+      payloadJson: pin ? JSON.stringify({ ...JSON.parse(payloadJson), _model: pin }) : payloadJson,
       resourceKeys: normalizedKeys,
       createdAt: now,
       updatedAt: now,

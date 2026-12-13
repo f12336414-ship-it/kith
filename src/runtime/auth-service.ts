@@ -5,11 +5,7 @@ import type {
   SecretsPort,
   SettingsPort,
 } from '../contracts/ports.js';
-import type {
-  AcpPreset,
-  AuthorizeInput,
-  ConnectionTestResult,
-} from '../contracts/settings-types.js';
+import type { AcpPreset } from '../contracts/model-types.js';
 
 const KNOWN_SECRET_KEYS = [
   'GEMINI_API_KEY',
@@ -29,9 +25,6 @@ export interface AuthServiceDeps {
   secrets: SecretsPort;
   oauth: OAuthPort;
   inspector: AuthInspectorPort;
-  onSessionReset: (reason: string) => Promise<void>;
-  onWarmUp: () => void;
-  testChatConnection: () => Promise<ConnectionTestResult>;
   onSecretChanged?: (key: string) => void;
 }
 
@@ -40,74 +33,27 @@ export class AuthService {
 
   private secretKeysFor(cur = this.deps.settings.get()): string[] {
     const emailKeys = (cur.emails ?? []).map((e) => e.secretKey).filter(Boolean);
-    return [...KNOWN_SECRET_KEYS, cur.modelProvider.apiKeySecretName, ...emailKeys];
+    return [...KNOWN_SECRET_KEYS, ...emailKeys];
   }
 
   getAuthStatus() {
     const cur = this.deps.settings.get();
-    const home = this.deps.oauth.resolveProfileHome(cur.acp.preset, cur.acp.profileId);
+    const connection = cur.models.connections.find(c => c.id === cur.models.defaults.chat?.connectionId);
+    const home = connection?.kind === 'acp' ? this.deps.oauth.resolveProfileHome(connection.acp.preset, connection.acp.profileId) : undefined;
     return this.deps.inspector.inspectAuthStatus(cur, home);
   }
 
-  async authorizeAndTest(input: AuthorizeInput) {
-    if (input.apiKey?.key?.trim() && input.apiKey?.value?.trim()) {
-      this.deps.secrets.set(input.apiKey.key.trim(), input.apiKey.value.trim());
-    }
-    const cur = this.deps.settings.get();
-    const updated = this.deps.settings.update({
-      chatEngine: input.chatEngine ?? cur.chatEngine,
-      taskEngine: input.taskEngine ?? cur.taskEngine,
-      acp: input.acp ? { ...cur.acp, ...input.acp } : cur.acp,
-      modelProvider: input.modelProvider ? { ...cur.modelProvider, ...input.modelProvider } : cur.modelProvider,
-      network: input.network ? { ...cur.network, ...input.network } : cur.network,
-      observability: input.observability ? { ...cur.observability, ...input.observability } : cur.observability,
-    });
-    await this.deps.onSessionReset('authorized');
-    const test = await this.deps.testChatConnection();
-    if (test.ok) this.deps.onWarmUp();
-    const home = this.deps.oauth.resolveProfileHome(updated.acp.preset, updated.acp.profileId);
-    return {
-      settings: updated,
-      authStatus: this.deps.inspector.inspectAuthStatus(updated, home),
-      clis: this.deps.settings.detectAcpClis(),
-      secrets: this.deps.secrets.listMasked(this.secretKeysFor(updated)),
-      test,
-    };
-  }
-
-  listAuthProfiles(preset?: AcpPreset) {
-    const cur = this.deps.settings.get();
-    const target = preset ?? cur.acp.preset;
-    const activeId = cur.acp.preset === target ? cur.acp.profileId : 'default';
-    return this.deps.oauth.listProfiles(target, activeId);
-  }
-
-  async selectAuthProfile(preset: AcpPreset, profileId: string) {
-    const cur = this.deps.settings.get();
-    const authMethod = getCliProvider(preset)?.oauthAuthMethod ?? '';
-    const updated = this.deps.settings.update({
-      chatEngine: 'acp',
-      acp: { ...cur.acp, preset, profileId, authMethod },
-    });
-    await this.deps.onSessionReset('profile switched');
-    this.deps.onWarmUp();
-    const home = this.deps.oauth.resolveProfileHome(preset, profileId);
-    return {
-      settings: updated,
-      authStatus: this.deps.inspector.inspectAuthStatus(updated, home),
-      profiles: this.deps.oauth.listProfiles(preset, profileId),
-    };
+  listAuthProfiles(preset: AcpPreset) {
+    if (!getCliProvider(preset)) throw new Error('未知客户端');
+    return this.deps.oauth.listProfiles(preset);
   }
 
   async deleteAuthProfile(preset: AcpPreset, profileId: string) {
-    const cur = this.deps.settings.get();
-    const wasActive = cur.acp.preset === preset && cur.acp.profileId === profileId;
+    const used = this.deps.settings.get().models.connections.some(c =>
+      c.kind === 'acp' && c.acp.preset === preset && c.acp.profileId === profileId);
+    if (used || !getCliProvider(preset)) throw new Error('请先解除该档案的模型连接');
     const deleted = this.deps.oauth.deleteProfile(preset, profileId);
-    if (deleted && wasActive) {
-      await this.deps.onSessionReset('active profile deleted');
-    }
-    const activeId = this.deps.settings.get().acp.preset === preset ? this.deps.settings.get().acp.profileId : 'default';
-    return { deleted, profiles: this.deps.oauth.listProfiles(preset, activeId) };
+    return { deleted, profiles: this.listAuthProfiles(preset) };
   }
 
   probeNetwork(proxyUrl?: string) {
@@ -120,17 +66,15 @@ export class AuthService {
 
   async setSecret(key: string, value: string): Promise<void> {
     this.deps.secrets.set(key, value);
-    await this.deps.onSessionReset('secret updated');
     this.deps.onSecretChanged?.(key);
   }
 
   async removeSecret(key: string): Promise<void> {
     this.deps.secrets.remove(key);
-    await this.deps.onSessionReset('secret removed');
     this.deps.onSecretChanged?.(key);
   }
 
-  startOAuthFlow(input: { preset: AcpPreset; label?: string; profileId?: string; proxyUrl?: string }) {
+  startOAuthFlow(input: { preset: AcpPreset; label?: string; proxyUrl?: string }) {
     return this.deps.oauth.startFlow(input);
   }
 

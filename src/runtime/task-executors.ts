@@ -1,3 +1,4 @@
+import { taskPin } from './model-routing.js';
 import { recordUsage } from '../domain/billing/billing-service.js';
 import { TaskToolBudget } from './task-tool-budget.js';
 import { TaskPlatforms } from './task-platforms.js';
@@ -40,6 +41,7 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
 }
 
 export interface TaskOutcome {
+  execution?: import('../contracts/model-types.js').ModelPin;
   cancelled?: boolean;
   platformIssues?: PlatformStep[];
   ok: boolean;
@@ -136,7 +138,8 @@ export async function executeWorkerTask(
     deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }),
     ...deps.externalMcps.getServersForLane('task', resolveTaskMcpTags(task, payload)),
   ];
-  const engine = deps.engine.name;
+  const pin = taskPin(task);
+  delete payload._model;
   const platforms = new TaskPlatforms(task, task.kind === 'workstream-step' && Array.isArray(payload.platforms) ? payload.platforms : [],
     deps.eventBus, deps.taskRepo, traceEvents, deps.listTaskActions && (() => deps.listTaskActions!(task.id)));
   attempt.platforms = platforms;
@@ -144,7 +147,7 @@ export async function executeWorkerTask(
     deps.gate.extendBudget(attempt, used, extra, platforms.summary()), traceEvents,
     () => controller.abort(new Error('已停止追加工具额度')));
   const session = await deps.engine.createSession({
-    lane: 'task', taskId: task.id, cwd, mcpServers, signal,
+    lane: 'task', taskId: task.id, scopeId: task.scopeId, pin, cwd, mcpServers, signal,
     onPermission: async (req, providerSignal) => {
       platforms.observe(req);
       if (!await budget.permit(req.toolCallId)) return { outcome: 'cancelled', reason: 'Budget paused' };
@@ -152,6 +155,8 @@ export async function executeWorkerTask(
         providerSignal ? AbortSignal.any([signal, providerSignal]) : signal, cwd);
     },
   });
+  const engine = session.engine ?? deps.engine.name;
+  if (pin) traceEvents.push({ step: 'model', ...pin });
   let close: Promise<void> | undefined;
   const closeSession = () => {
     close ??= Promise.resolve().then(() => session.close()).catch(() => undefined);
@@ -273,7 +278,7 @@ export async function executeWorkerTask(
     const issues = platforms.issues();
     const context = failure || issues.length ? platforms.summary() : '';
     return { ok: !failure && !budget.declined, cancelled: budget.declined, platformIssues: issues.length ? issues : undefined,
-      summary: context + (failure ?? summary), artifactPath, rawOutput };
+      execution: pin && { ...pin, model: result.model ?? pin.model }, summary: context + (failure ?? summary), artifactPath, rawOutput };
   } finally {
     signal.removeEventListener('abort', onAbort);
     await closeSession();
