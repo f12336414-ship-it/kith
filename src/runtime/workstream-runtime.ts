@@ -142,7 +142,7 @@ export class WorkstreamRuntime {
       payload: buildTriggerPayload(ws, opts, autonomy, summary),
     }, opts.modelChoice);
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
-    if (ws.waitFor || ws.waitReason) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: '', waitReason: '' });
+    if (ws.waitFor || ws.waitReason) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: '', waitReason: '', ...(!ws.nextWakeup ? { wakeAt: null } : {}) });
     if (opts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
     if (opts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
     if (circuit) this.deps.schedule.clearCircuit(ws.slug);

@@ -341,7 +341,7 @@ test('Clean recovery tasks clear circuit_open live and on startup without alteri
   await withTempDir(async (ws) => {
     const h = makeHarness(ws);
     try {
-      h.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: 稀土掘金\nwaitFor: circuit_open\nwaitReason: 旧失败\n---\n# Blog');
+      h.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: 稀土掘金\nwakeAt: 2026-12-13T10:55:00+08:00\nwaitFor: circuit_open\nwaitReason: 旧失败\n---\n# Blog');
       h.workstreams.syncAllFromMemory();
       const failed = h.tasks.dispatchTask({ kind: 'workstream-step', title: 'Step', project: 'blog-ops', sideEffect: true, payload: { project: 'blog-ops', autonomy: 'full' } }).task;
       h.store.tasks.claim(failed);
@@ -349,7 +349,7 @@ test('Clean recovery tasks clear circuit_open live and on startup without alteri
       h.store.schedule.openCircuit('blog-ops', failed.id, 'failed');
       h.workstreams.updateWorkstream('blog-ops', { waitFor: 'circuit_open', waitReason: '旧失败' });
 
-      // 1. Non-scheduler recovery task in ws:blog-ops succeeds -> clears circuit_open without applying kith-next done
+      // 1. Non-scheduler recovery task in ws:blog-ops succeeds -> clears circuit_open and stale wakeAt without applying kith-next done
       const fixTask = h.tasks.dispatchTask({ kind: 'memory-sync', title: 'Fix sync', project: 'blog-ops', sideEffect: false, payload: {} }).task;
       h.store.tasks.claim(fixTask);
       const fixDoneAt = new Date().toISOString();
@@ -360,8 +360,12 @@ test('Clean recovery tasks clear circuit_open live and on startup without alteri
       });
       await Promise.resolve();
       assert.equal(h.store.schedule.getCircuit('blog-ops'), null);
-      assert.equal(h.workstreams.getWorkstream('blog-ops').waitFor, undefined);
-      assert.equal(h.workstreams.getWorkstream('blog-ops').status, 'active');
+      let curWs = h.workstreams.getWorkstream('blog-ops');
+      assert.equal(curWs.waitFor, undefined);
+      assert.equal(curWs.phase, 'ready');
+      assert.equal(curWs.status, 'active');
+      assert.doesNotMatch(h.mem.readProject('blog-ops') || '', /^wakeAt:/m);
+      assert.equal(h.workstreams.getWorkstreamDetail('blog-ops').workstream.diagnosis, null);
 
       // 2. Startup recovery clears stale circuit_open when latest run is already clean done
       h.store.schedule.openCircuit('blog-ops', failed.id, 'failed');
@@ -369,8 +373,20 @@ test('Clean recovery tasks clear circuit_open live and on startup without alteri
       const recovered = h.runtime.recoverInterruptedOnStartup();
       assert.deepEqual(recovered, ['blog-ops']);
       assert.equal(h.store.schedule.getCircuit('blog-ops'), null);
-      assert.equal(h.workstreams.getWorkstream('blog-ops').waitFor, undefined);
+      curWs = h.workstreams.getWorkstream('blog-ops');
+      assert.equal(curWs.waitFor, undefined);
+      assert.equal(curWs.phase, 'ready');
       assert.doesNotMatch(h.mem.readProject('blog-ops') || '', /waitFor:\s*circuit_open/);
+
+      // 3. Startup recovery also cleans leftover expired wakeAt frontmatter when waitFor is empty and latest run is done
+      h.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: 稀土掘金\nwakeAt: 2026-12-13T10:55:00+08:00\n---\n# Blog');
+      h.workstreams.syncAllFromMemory();
+      assert.equal(h.workstreams.getWorkstreamDetail('blog-ops').workstream.diagnosis?.code, 'missing_timer');
+      const cleaned = h.runtime.recoverInterruptedOnStartup();
+      assert.deepEqual(cleaned, ['blog-ops']);
+      assert.doesNotMatch(h.mem.readProject('blog-ops') || '', /^wakeAt:/m);
+      assert.equal(h.workstreams.getWorkstream('blog-ops').phase, 'ready');
+      assert.equal(h.workstreams.getWorkstreamDetail('blog-ops').workstream.diagnosis, null);
     } finally { h.close(); }
   });
 });

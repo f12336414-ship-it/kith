@@ -1,16 +1,17 @@
 import type { ExternalActionRepo, TaskRepo, WorkstreamScheduleRepo } from '../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
-import type { WorkstreamRecord } from '../contracts/workstream-types.js';
+import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/workstream-types.js';
+import { parseFrontmatter } from '../domain/memory/frontmatter.js';
 import type { WorkstreamActivityTracker } from './workstream-activity.js';
 import { readStep } from './workstream-protocol.js';
 import { pendingScopeActions } from './workstream-recovery.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 import type { WorkstreamService } from './workstream-service.js';
 
-function nextWaitAfterCircuitClear(ws: WorkstreamRecord): { waitFor: string; waitReason: string } {
+function nextWaitAfterCircuitClear(ws: WorkstreamRecord): UpdateWorkstreamInput {
   if (ws.monitor) return { waitFor: 'monitor', waitReason: '等待内置监听检测到新变化' };
   if (ws.nextWakeup) return { waitFor: 'time', waitReason: ws.nextWakeup.note };
-  return { waitFor: '', waitReason: '' };
+  return { waitFor: '', waitReason: '', wakeAt: null };
 }
 
 export function clearCircuitOnWorkstreamRecovery(
@@ -106,6 +107,19 @@ export function recoverInterruptedWorkstreams(deps: {
     deps.workstreams.updateWorkstream(ws.slug, nextWaitAfterCircuitClear(ws));
     deps.activity?.recordRecovery(ws.slug, '启动核对发现工位最新任务已成功完成，自动解除历史熔断', 'ok', latest.id);
     recovered.push(ws.slug);
+  }
+  for (const meta of deps.workstreams.automaticTargets()) {
+    if (meta.waitFor) continue;
+    const ws = deps.workstreams.getWorkstream(meta.slug);
+    if (!ws || ws.status !== 'active' || ws.activeRunCount || ws.nextWakeup) continue;
+    const rawWake = parseFrontmatter(ws.rawContent).meta.wakeAt;
+    const wakeMs = rawWake ? Date.parse(rawWake) : NaN;
+    const latest = ws.recentRuns[0];
+    if (!Number.isFinite(wakeMs) || latest?.status !== 'done' || latest.receipt?.platformIssues?.length) continue;
+    if (wakeMs > Date.parse(latest.updatedAt)) continue;
+    deps.workstreams.updateWorkstream(ws.slug, { wakeAt: null });
+    deps.activity?.recordRecovery(ws.slug, '已清理过期的历史定时标记', 'ok', latest.id);
+    if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
   }
   for (const meta of deps.workstreams.automaticTargets()) {
     const stale = staleBySlug.get(meta.slug);
