@@ -116,16 +116,82 @@ export async function stampProfile(wsUrl: string, expectedSentinel: string): Pro
   }
 }
 
+export async function listCdpPageTabs(cdpUrl: string): Promise<Array<{ id: string; url: string }>> {
+  const res = await fetch(`${cdpUrl}/json/list`, { signal: AbortSignal.timeout(2000) });
+  if (!res.ok) throw new Error('无法读取内置浏览器标签页');
+  const raw = (await res.json()) as Array<{ id?: unknown; type?: unknown; url?: unknown }>;
+  return raw
+    .filter((t) => t.type === 'page' && typeof t.id === 'string' && t.id.length > 0)
+    .map((t) => ({ id: String(t.id), url: typeof t.url === 'string' ? t.url : '' }));
+}
+
+export async function closeCdpTab(cdpUrl: string, targetId: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${cdpUrl}/json/close/${encodeURIComponent(targetId)}`, { signal: AbortSignal.timeout(1500) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function pruneCdpTabs(
+  cdpUrl: string,
+  opts?: { baselineIds?: ReadonlySet<string>; maxIdleTabs?: number }
+): Promise<{ closed: number; remaining: number }> {
+  let tabs: Array<{ id: string; url: string }>;
+  try { tabs = await listCdpPageTabs(cdpUrl); } catch { return { closed: 0, remaining: 0 }; }
+  if (tabs.length <= 1) return { closed: 0, remaining: tabs.length };
+
+  const cap = Math.max(1, opts?.maxIdleTabs ?? 2);
+  const seen = new Set<string>();
+  const toClose: string[] = [];
+  let kept: Array<{ id: string; url: string }> = [];
+
+  for (const tab of tabs) {
+    const isTaskTab = Boolean(opts?.baselineIds && !opts.baselineIds.has(tab.id));
+    const isBlank = !tab.url || tab.url === 'about:blank';
+    const isDup = !isBlank && seen.has(tab.url);
+    if (isTaskTab || isDup) { toClose.push(tab.id); continue; }
+    if (!isBlank) seen.add(tab.url);
+    kept.push(tab);
+  }
+  if (kept.length === 0 && toClose.length > 0) {
+    const rescue = toClose.shift()!;
+    kept.push(tabs.find((t) => t.id === rescue)!);
+  }
+  if (kept.length > cap) {
+    const blanks = kept.filter((t) => !t.url || t.url === 'about:blank');
+    const nonBlanks = kept.filter((t) => t.url && t.url !== 'about:blank');
+    const ordered = [...blanks, ...nonBlanks];
+    for (const extra of ordered.slice(0, kept.length - cap)) toClose.push(extra.id);
+  }
+  let closed = 0;
+  for (const id of toClose) {
+    if (await closeCdpTab(cdpUrl, id)) closed++;
+  }
+  return { closed, remaining: Math.max(1, tabs.length - closed) };
+}
+
+export async function beginCdpTabLease(cdpUrl: string, maxIdleTabs = 2): Promise<() => Promise<void>> {
+  let baselineIds = new Set<string>();
+  try { baselineIds = new Set((await listCdpPageTabs(cdpUrl)).map((t) => t.id)); } catch {}
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    await pruneCdpTabs(cdpUrl, { baselineIds, maxIdleTabs }).catch(() => undefined);
+  };
+}
+
 /** Focus an existing CDP page matching `safeUrl`, or open a new tab. */
 export async function openOrFocusCdpTab(cdpUrl: string, safeUrl: string): Promise<string> {
-  const listRes = await fetch(`${cdpUrl}/json/list`, { signal: AbortSignal.timeout(2000) });
-  if (!listRes.ok) throw new Error('无法读取内置浏览器标签页');
-  const tabs = (await listRes.json()) as Array<{ id?: string; type?: string; url?: string }>;
-  const match = tabs.find((t) => t.type === 'page' && t.id && t.url === safeUrl);
+  const tabs = await listCdpPageTabs(cdpUrl);
+  const match = tabs.find((t) => t.url === safeUrl);
   if (match?.id) {
     const res = await fetch(`${cdpUrl}/json/activate/${encodeURIComponent(match.id)}`, { signal: AbortSignal.timeout(2000) });
     if (res.ok) return match.id;
   }
+  if (tabs.length >= 6) await pruneCdpTabs(cdpUrl, { maxIdleTabs: 4 }).catch(() => undefined);
 
   const url = `${cdpUrl}/json/new?${encodeURIComponent(safeUrl)}`;
   let res = await fetch(url, { method: 'PUT', signal: AbortSignal.timeout(3000) });

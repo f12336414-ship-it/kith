@@ -28,6 +28,15 @@ export function browserForProfile(configs: ExternalMcpConfig[], profile?: string
 type Servers = ReturnType<ExternalMcpPort['getServersForLane']>;
 export type Mounts = { servers: Servers; managedBrowser?: { name: string; server: string } };
 
+export function resolveTaskBrowserCdpUrl(mounts: Mounts): string | undefined {
+  for (const server of mounts.servers) {
+    if (!('env' in server) || !Array.isArray(server.env)) continue;
+    const found = server.env.find((v) => v.name === 'BU_CDP_URL' && /^https?:\/\//i.test(v.value));
+    if (found) return found.value.replace(/\/+$/, '');
+  }
+  return undefined;
+}
+
 export async function connectBrowser(mounts: Mounts, launch?: (profile: string) => Promise<string>) {
   const managed = mounts.managedBrowser;
   if (!managed) return;

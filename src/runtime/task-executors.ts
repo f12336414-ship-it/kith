@@ -1,4 +1,5 @@
-import { connectBrowser, type Mounts } from './task-resources.js';
+import { connectBrowser, resolveTaskBrowserCdpUrl, type Mounts } from './task-resources.js';
+import { WorkerStallWatchdog } from './worker-stall-watchdog.js';
 import { taskPin } from './model-routing.js';
 import { recordUsage } from '../domain/billing/billing-service.js';
 import { TaskToolBudget } from './task-tool-budget.js';
@@ -25,7 +26,7 @@ export interface ExecutionServices {
   workspaceDir: string;
   billing: BillingRecorderPort;
   maintenance: Pick<MaintenancePort, 'offloadArtifact' | 'rewriteInlineImages'>;
-  taskRepo: Pick<TaskRepo, 'updateCheckpoint'>;
+  taskRepo: Pick<TaskRepo, 'updateCheckpoint'> & Partial<Pick<TaskRepo, 'getById'>>;
   eventBus: EventBusPort;
   observability?: ObservabilityPort;
 }
@@ -36,6 +37,8 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
   capabilityServer: CapabilityServerPort;
   externalMcps: ExternalMcpPort;
   launchProfile?: (profile: string) => Promise<string>;
+  beginBrowserLease?: (cdpUrl: string) => Promise<() => Promise<void>>;
+  stallTimeoutMs?: number;
   skills: Pick<SkillLoaderPort, 'readSkill'>;
   memory: Pick<ProjectMemoryPort, 'readCore' | 'listLessons'>;
   taskToolNames?: string[];
@@ -83,6 +86,9 @@ export async function executeWorkerTask(
   const skillIds = Array.isArray(payload.skillIds) ? payload.skillIds.filter((id): id is string => typeof id === 'string') : [];
   const loadedSkills = skillIds.map((id) => deps.skills.readSkill(id)).filter((skill) => skill !== null);
   await connectBrowser(attempt, deps.launchProfile);
+  const cdpUrl = resolveTaskBrowserCdpUrl(attempt);
+  const releaseBrowserTabs = cdpUrl && deps.beginBrowserLease ? await deps.beginBrowserLease(cdpUrl).catch(() => undefined) : undefined;
+  try {
   const mcpServers = [
     deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }),
     ...attempt.servers,
@@ -92,9 +98,12 @@ export async function executeWorkerTask(
   const platforms = new TaskPlatforms(task, task.kind === 'workstream-step' && Array.isArray(payload.platforms) ? payload.platforms : [],
     deps.eventBus, deps.taskRepo, traceEvents, deps.listTaskActions && (() => deps.listTaskActions!(task.id)));
   attempt.platforms = platforms;
-  const budget = new TaskToolBudget(payload.maxToolSteps, (used, extra) =>
-    deps.gate.extendBudget(attempt, used, extra, platforms.summary()), traceEvents,
-    () => controller.abort(new Error('已停止追加工具额度')));
+  let touchWatchdog = () => {};
+  const budget = new TaskToolBudget(payload.maxToolSteps, async (used, extra) => {
+    const ok = await deps.gate.extendBudget(attempt, used, extra, platforms.summary());
+    touchWatchdog();
+    return ok;
+  }, traceEvents, () => controller.abort(new Error('已停止追加工具额度')));
   const session = await deps.engine.createSession({
     lane: 'task', taskId: task.id, scopeId: task.scopeId, pin, cwd, mcpServers, signal,
     onPermission: async (req, providerSignal) => {
@@ -161,9 +170,10 @@ export async function executeWorkerTask(
     let lastThoughtAt = 0;
     let thoughtSteps = 0;
     const callbacks: AgentPromptCallbacks = {
-      onTextDelta: (delta) => { streamedText = (streamedText + delta).slice(0, 128_000); },
+      onTextDelta: (delta) => { touchWatchdog(); streamedText = (streamedText + delta).slice(0, 128_000); },
       onToolUpdate: (id, title, status) => {
         if (signal.aborted) return;
+        touchWatchdog();
         const now = new Date().toISOString();
         const detail = platforms.prefix() + redactSecrets(`${title} (${status})`);
         const callId = id || `tc_${++anonymousCalls}`;
@@ -177,6 +187,7 @@ export async function executeWorkerTask(
       },
       onThoughtDelta: (delta) => {
         if (!delta || signal.aborted) return;
+        touchWatchdog();
         thoughts = (thoughts + delta).slice(-16_000);
         thoughtBuf = (thoughtBuf + delta).slice(-4000);
         const now = Date.now();
@@ -191,10 +202,24 @@ export async function executeWorkerTask(
     };
 
     let onPromptAbort: () => void = () => {};
+    let rejectRun!: (err: Error) => void;
     const interrupted = new Promise<never>((_, reject) => {
+      rejectRun = reject;
       onPromptAbort = () => reject(signal.reason);
       signal.addEventListener('abort', onPromptAbort, { once: true });
     });
+    const watchdog = new WorkerStallWatchdog(
+      deps.stallTimeoutMs ?? 180_000,
+      () => deps.taskRepo.getById?.(task.id)?.status === 'waiting_approval',
+      (elapsed) => {
+        const sec = Math.max(1, Math.round(elapsed / 1000));
+        void Promise.resolve().then(() => session.cancel()).catch(() => undefined);
+        void closeSession();
+        rejectRun(new Error(`Worker stalled (no progress for ${sec}s); aborted to release locks.`));
+      },
+    );
+    touchWatchdog = () => watchdog.touch();
+    watchdog.start();
     let result: AgentPromptResult;
     let recoveryTurns = 0;
     let promptError: string | undefined;
@@ -216,6 +241,7 @@ export async function executeWorkerTask(
         toolCalls: budget.count, durationMs: Date.now() - startedAt,
       };
     } finally {
+      watchdog.stop();
       signal.removeEventListener('abort', onPromptAbort);
     }
     recordUsage(deps.billing, {
@@ -248,5 +274,8 @@ export async function executeWorkerTask(
   } finally {
     signal.removeEventListener('abort', onAbort);
     await closeSession();
+  }
+  } finally {
+    await releaseBrowserTabs?.();
   }
 }

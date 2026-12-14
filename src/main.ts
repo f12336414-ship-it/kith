@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CdpLiveView } from './adapters/browser/cdp-live-view.js';
+import { beginCdpTabLease } from './adapters/browser/cdp-profile.js';
 import { BrowserProfiles } from './adapters/browser/browser-profiles.js';
 import { parseWorkstreamScopeSlug } from './contracts/context-types.js';
 import { probeBrowserSiteSessions } from './adapters/browser/site-session-probe.js';
@@ -216,10 +217,10 @@ async function bootstrap(): Promise<void> {
   const taskLane = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
     launchProfile: async name => {
-      const launcher = browsers.get(name);
-      if (!await launcher.ensureRunning()) throw new Error('独立浏览器未就绪，请核对档案和本机桥接服务');
-      return launcher.cdpUrl;
+      const l = browsers.get(name);
+      if (!await l.ensureRunning()) throw new Error('独立浏览器未就绪，请核对档案和本机桥接服务'); return l.cdpUrl;
     },
+    beginBrowserLease: (cdpUrl) => beginCdpTabLease(cdpUrl, 2),
     admission: (task, active) => modelAdmission(settings.get().models, task, active),
     engine: taskEngine, sandbox, capabilityServer: mcpServer, externalMcps, skills: skillLoader,
     memory, workstreams, messageRepo: storage.messages, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate, observability,
@@ -283,12 +284,10 @@ async function bootstrap(): Promise<void> {
   if (authService.getAuthStatus().authorized) chatLane.warmUp();
   browserLauncher.warmUp();
   const shutdown = async () => {
-    stopJobs();
-    signalWatcher.stop();
+    stopJobs(); signalWatcher.stop();
     for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browsers]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop()]);
-    storage.close();
-    releaseLease();
+    storage.close(); releaseLease();
     process.exit(0);
   };
   process.once('SIGINT', () => void shutdown()); process.once('SIGTERM', () => void shutdown());
