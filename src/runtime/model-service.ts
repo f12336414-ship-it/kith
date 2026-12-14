@@ -32,12 +32,6 @@ interface Verified {
   timer: NodeJS.Timeout;
 }
 
-function mask(account?: string) {
-  if (!account) return undefined;
-  const [name, host] = account.split('@');
-  return name.slice(0, 2) + '***' + (host ? '@' + host : '');
-}
-
 export class ModelService {
   private readonly verified = new Map<string, Verified>();
   private readonly failures = new Map<string, string>();
@@ -88,7 +82,7 @@ export class ModelService {
       const cooling = this.cooldowns.isCoolingDown(c.id);
       const status = missing ? '需重新授权' : cooling ? '冷却中（限流/配额）' : this.failures.get(c.id) ?? (c.verifiedAt ? '已验证' : '未验证');
       return {
-        ...info, status, account: mask(profile?.account), usesKey: Boolean(secretName),
+        ...info, status, account: profile?.account, usesKey: Boolean(secretName),
         browser: browserServers(this.deps.mcps, c).length > 0,
         active: active.filter(t => taskPin(t)?.connectionId === c.id).map(t => ({ taskId: t.id, scopeId: t.scopeId, status: t.status, model: taskPin(t)?.model })),
       };

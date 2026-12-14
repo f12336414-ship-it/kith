@@ -64,6 +64,9 @@ function setup(t) {
 test('two ACP profiles and two API identities coexist; assignments have independent lanes and sparse inheritance', async t => {
   const { svc, add, assign, settings, ws, verify, revision } = setup(t);
   const a = await add(acp('p1')), b = await add(acp('p2'));
+  const listedConns = svc.list().connections;
+  assert.equal(listedConns.find(x => x.id === a)?.account, 'p1@fake.test');
+  assert.equal(listedConns.find(x => x.id === b)?.account, 'p2@fake.test');
   const c = await add(api('writing', 'keyA')), d = await add(api('coding', 'keyB'));
   assert.deepEqual(svc.list().defaults, {});
   await assert.rejects(verify(acp('duplicate')), /已绑定/);
