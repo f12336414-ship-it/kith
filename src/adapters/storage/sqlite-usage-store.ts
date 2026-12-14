@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { ConnectionUsageStats } from '../../contracts/model-types.js';
 import type { UsageRepo } from '../../contracts/ports.js';
 import type { UsageBreakdownItem, UsageDailyPoint, UsageRecord, UsageSummary } from '../../contracts/types.js';
 
@@ -19,13 +20,14 @@ export class SqliteUsageStore implements UsageRepo {
   record(entry: UsageRecord): void {
     this.db
       .prepare(
-        `INSERT INTO usage_ledger (id, lane, task_id, engine, model, billing_mode, input_tokens, output_tokens, turns, tool_calls, duration_ms, cost_usd, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO usage_ledger (id, lane, task_id, connection_id, engine, model, billing_mode, input_tokens, output_tokens, turns, tool_calls, duration_ms, cost_usd, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         entry.id,
         entry.lane,
         entry.taskId ?? null,
+        entry.connectionId ?? null,
         entry.engine,
         entry.model ?? null,
         entry.billingMode,
@@ -37,6 +39,35 @@ export class SqliteUsageStore implements UsageRepo {
         entry.costUsd,
         entry.createdAt
       );
+  }
+
+  summaryByConnection(): Record<string, ConnectionUsageStats> {
+    const rows = this.db
+      .prepare(
+        `SELECT connection_id,
+                COUNT(*) AS calls,
+                COALESCE(SUM(CASE WHEN date(created_at, 'localtime') = date('now', 'localtime') THEN 1 ELSE 0 END), 0) AS today_calls,
+                COALESCE(SUM(input_tokens), 0) AS in_tok,
+                COALESCE(SUM(output_tokens), 0) AS out_tok,
+                COALESCE(SUM(CASE WHEN date(created_at, 'localtime') = date('now', 'localtime') THEN cost_usd ELSE 0 END), 0) AS today_cost,
+                COALESCE(SUM(cost_usd), 0) AS total_cost
+         FROM usage_ledger
+         WHERE connection_id IS NOT NULL AND TRIM(connection_id) != ''
+         GROUP BY connection_id`
+      )
+      .all() as Array<Record<string, unknown>>;
+    const out: Record<string, ConnectionUsageStats> = {};
+    for (const r of rows) {
+      out[String(r.connection_id)] = {
+        calls: Number(r.calls),
+        todayCalls: Number(r.today_calls),
+        inputTokens: Number(r.in_tok),
+        outputTokens: Number(r.out_tok),
+        todayCostUsd: Number(Number(r.today_cost).toFixed(6)),
+        totalCostUsd: Number(Number(r.total_cost).toFixed(6)),
+      };
+    }
+    return out;
   }
 
   summary(): UsageSummary {

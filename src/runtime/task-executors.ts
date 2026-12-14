@@ -249,7 +249,7 @@ export async function executeWorkerTask(
       signal.removeEventListener('abort', onPromptAbort);
     }
     recordUsage(deps.billing, {
-      lane: 'task', taskId: task.id, engine, model: result.model,
+      lane: 'task', taskId: task.id, connectionId: pin?.connectionId, engine, model: result.model ?? pin?.model,
       billingMode: engine.startsWith('acp:') ? 'acp_subscription' : 'api_token',
       inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: budget.turns + recoveryTurns, toolCalls: result.toolCalls,
       durationMs: result.durationMs,

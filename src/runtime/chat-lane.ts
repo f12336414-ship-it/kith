@@ -223,7 +223,7 @@ export class ChatLane {
       const safeReply = redactSecrets(incomplete ? '[输出未完成] ' + result.text.trim() : result.text.trim() || `我在 L0 只读对话轨无法执行被拦截的操作（${this.deniedToolsInTurn.join(', ') || '无权限工具'}）。如需操作外部系统或写文件，请让我派发到后台 Task Lane。`);
       const finalReply = saveChatReply(this.deps, entry.handle.sessionId, scopeId, assistantMsgId, safeReply);
       recordUsage(this.deps.billing, {
-        lane: 'chat', engine, model: result.model, billingMode: engine.startsWith('acp:') ? 'acp_subscription' : 'api_token',
+        lane: 'chat', connectionId: entry.handle.pin?.connectionId, engine, model: result.model, billingMode: engine.startsWith('acp:') ? 'acp_subscription' : 'api_token',
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: 1, toolCalls: result.toolCalls, durationMs: result.durationMs,
       }, assistantMsgId);
 

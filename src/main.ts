@@ -29,6 +29,7 @@ import { inspectAuthStatus, probeUpstreamNetwork } from './adapters/config/auth-
 import { OAuthManager } from './adapters/config/oauth-manager.js';
 import { createImChannels } from './adapters/channels/im-channels.js';
 import { SettingsStore } from './adapters/config/settings-store.js';
+import { probeConnectionQuota } from './adapters/engines/connection-quota.js';
 import { createEngineFactory } from './adapters/engines/engine-factory.js';
 import { createModelRoutes } from './adapters/channels/web-routes-models.js';
 import { ModelRouter, modelAdmission } from './runtime/model-routing.js';
@@ -163,7 +164,7 @@ async function bootstrap(): Promise<void> {
   const oauthManager = new OAuthManager(WORKSPACE_DIR, settings);
   const factory = createEngineFactory(oauthManager, secrets.modelKeys, internalToolSpecs);
   const models = new ModelService({ settings, factory, oauth: oauthManager, keys: secrets.modelKeys, mcps: externalMcps,
-    tasks: storage.tasks, workstreams: storage.workstreams, onChange: () => taskLane.kick() });
+    tasks: storage.tasks, workstreams: storage.workstreams, usage: storage.usage, quotaProbe: probeConnectionQuota, onChange: () => taskLane.kick() });
   const chatEngine = new ModelRouter('chat', settings, factory, externalMcps);
   const taskEngine = new ModelRouter('task', settings, factory, externalMcps);
   const chatLane = new ChatLane({

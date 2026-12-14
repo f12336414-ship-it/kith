@@ -165,6 +165,7 @@ export interface UsageRecord {
   id: string;
   lane: 'chat' | 'task' | 'proactive';
   taskId?: string;
+  connectionId?: string;
   engine: string;
   model?: string;
   billingMode: BillingMode;

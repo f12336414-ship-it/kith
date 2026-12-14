@@ -62,3 +62,47 @@ export interface ModelCatalog {
 export function isLocalModelUrl(baseUrl?: string): boolean {
   return !!baseUrl && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(baseUrl).hostname);
 }
+
+export interface QuotaBucketInfo {
+  id: string;
+  label: string;
+  window: '5h' | 'weekly' | 'other';
+  remainingPct: number;
+  resetAt?: string;
+}
+
+export interface QuotaGroupInfo {
+  name: string;
+  buckets: QuotaBucketInfo[];
+}
+
+export interface ApiBalanceInfo {
+  source: 'upstream' | 'local';
+  currency: string;
+  remaining?: number;
+  limit?: number;
+  used?: number;
+  todayUsd?: number;
+  note?: string;
+}
+
+export interface ConnectionUsageStats {
+  calls: number;
+  todayCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  todayCostUsd: number;
+  totalCostUsd: number;
+}
+
+export interface ConnectionQuotaSnapshot {
+  connectionId: string;
+  kind: 'acp' | 'api';
+  status: 'ok' | 'unsupported' | 'error';
+  fetchedAt: string;
+  detail?: string;
+  groups?: QuotaGroupInfo[];
+  balance?: ApiBalanceInfo;
+  localUsage?: ConnectionUsageStats;
+  cooldownUntil?: string;
+}

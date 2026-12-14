@@ -10,8 +10,63 @@ const identity = (c, clients) => {
   return name + ' · ' + (c.account || (c.usesKey ? '密钥登录' : c.acp.profileId === 'default' ? '本机登录' : '独立档案'));
 };
 
+const fmtTok = n => (n >= 1_000_000 ? (n / 1_000_000).toFixed(1) + 'M' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n || 0));
+const fmtMoney = (n, cur = 'USD') => {
+  const sym = cur === 'CNY' || cur === 'RMB' ? '¥' : '$';
+  const num = Number(n) || 0;
+  return sym + (num > 0 && num < 0.01 ? num.toFixed(4) : num.toFixed(2));
+};
+const fmtReset = iso => {
+  if (!iso) return '';
+  const diffMin = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 60_000));
+  if (!Number.isFinite(diffMin)) return '';
+  if (diffMin < 60) return `${diffMin} 分钟后刷新`;
+  const h = Math.floor(diffMin / 60);
+  if (h < 24) return `${h} 小时 ${diffMin % 60} 分后刷新`;
+  return `${Math.floor(h / 24)} 天 ${h % 24} 小时后刷新`;
+};
+
+function renderQuotaHtml(c, q, loading) {
+  const u = q?.localUsage || c.localUsage || { calls: 0, todayCalls: 0, inputTokens: 0, outputTokens: 0, todayCostUsd: 0, totalCostUsd: 0 };
+  const cdIso = q?.cooldownUntil || c.cooldownUntil;
+  const cdHtml = cdIso ? `<div class="quota-cool">限流冷却至 ${esc(new Date(cdIso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</div>` : '';
+  if (loading && !q) {
+    return `${cdHtml}<div class="model-caption">${c.kind === 'acp' ? '正在读取套餐额度…' : '正在读取余额与金额…'}</div>`;
+  }
+  if (c.kind === 'acp') {
+    const groupsHtml = (q?.groups || []).map(g => `
+      <div class="quota-group"><div class="quota-group-title">${esc(g.name)}</div>
+        ${g.buckets.map(b => {
+          const cls = b.remainingPct >= 50 ? 'quota-ok' : b.remainingPct >= 20 ? 'quota-warn' : 'quota-low';
+          const reset = b.resetAt ? fmtReset(b.resetAt) : '';
+          return `<div class="quota-row">
+            <span class="quota-label">${esc(b.label)}</span>
+            <span class="quota-bar"><span class="quota-fill ${cls}" style="width:${b.remainingPct}%"></span></span>
+            <strong class="quota-pct">${b.remainingPct}%</strong>
+            ${reset ? `<span class="quota-reset">${esc(reset)}</span>` : ''}
+          </div>`;
+        }).join('')}
+      </div>`).join('');
+    const noteHtml = !groupsHtml && q?.detail ? `<div class="model-caption">${esc(q.detail)}</div>` : '';
+    const localHtml = u.calls > 0
+      ? `<div class="quota-meta">本地累计 ${u.calls} 次（今日 ${u.todayCalls} 次）· ${fmtTok(u.inputTokens + u.outputTokens)} tok</div>`
+      : '';
+    return `${cdHtml}${groupsHtml}${noteHtml}${localHtml}`;
+  }
+  const b = q?.balance;
+  const moneyHtml = b?.source === 'upstream' && b.remaining !== undefined
+    ? `<div class="quota-money"><strong>剩余 ${esc(fmtMoney(b.remaining, b.currency))}</strong>` +
+      `${b.used !== undefined ? `<span>已用 ${esc(fmtMoney(b.used, b.currency))}</span>` : ''}` +
+      `<span>今日实计 ${esc(fmtMoney(u.todayCostUsd))}</span></div>`
+    : `<div class="quota-money"><strong>今日 ${esc(fmtMoney(u.todayCostUsd))}</strong>` +
+      `<span>累计 ${esc(fmtMoney(u.totalCostUsd))}</span>` +
+      `<span>${u.calls} 次 · ${fmtTok(u.inputTokens)} 入 / ${fmtTok(u.outputTokens)} 出</span></div>`;
+  const note = b?.note || '本地实时估算金额（支持余额接口的服务商自动显示账户余额）';
+  return `${cdHtml}${moneyHtml}<div class="quota-meta">${esc(note)}</div>`;
+}
+
 export function renderConnectionList(root, ctx) {
-  const { data, send, uses, refresh, openForm, addedId, assign, withBusyButton } = ctx;
+  const { api, data, send, uses, refresh, openForm, addedId, assign, withBusyButton } = ctx;
   const { connections, clients, revision } = data;
   function row(c) {
     const usage = uses(c.id);
@@ -24,11 +79,13 @@ export function renderConnectionList(root, ctx) {
         <span class="model-caption">${c.verifiedAt ? esc(new Date(c.verifiedAt).toLocaleString()) : ''}</span>
       </div>
       <div class="model-caption">${esc(caption.join(' · '))}</div>
+      <div class="model-quota" data-quota>${renderQuotaHtml(c, c.quota, !c.quota)}</div>
       <details><summary>${c.models.length ? '模型 ' + c.models.length + ' 个' : '自动选择模型'} · 分配 ${usage.length} 项 · 未结束任务 ${busy}</summary>
         <p>${esc(detail)}</p>${usage.map(t => `<div>${esc(t)}</div>`).join('')}
         ${c.active.map(t => `<div>${esc(t.scopeId)} · ${esc(t.model || '自动')} · ${esc(t.status)} · ${esc(t.taskId)}</div>`).join('')}
       </details>
       <div class="model-actions">
+        <button class="btn btn-sm" data-quota-refresh>刷新额度</button>
         <button class="btn btn-sm" data-test>验证 / 添加模型</button>
         <button class="btn btn-sm" data-edit>编辑</button>
         <button class="btn btn-sm btn-danger" data-remove ${busy || usage.length ? 'disabled title="请先改派并等任务结束"' : ''}>移除</button>
@@ -62,10 +119,35 @@ export function renderConnectionList(root, ctx) {
         await refresh('connections');
       });
     };
+    card.querySelector('[data-quota-refresh]').onclick = e => withBusyButton(e.currentTarget, '查询中…', async () => {
+      const box = card.querySelector('[data-quota]');
+      try {
+        const res = await api(`/api/models/quotas?id=${encodeURIComponent(id)}&refresh=1`);
+        const snap = res?.quotas?.[id];
+        c.quota = snap;
+        if (box && snap) box.innerHTML = renderQuotaHtml(c, snap, false);
+      } catch (err) {
+        if (box) box.innerHTML = `<div class="model-caption">${esc(err.message || '额度刷新失败')}</div>`;
+      }
+    });
     card.querySelector('[data-test]').onclick = () => openForm(c);
     card.querySelector('[data-edit]').onclick = () => edit(false);
     card.querySelector('[data-remove]').onclick = () => edit(true);
   });
+  if (connections.length && typeof api === 'function') {
+    api('/api/models/quotas').then(res => {
+      const map = res?.quotas || {};
+      root.querySelectorAll('article[data-id]').forEach(card => {
+        const id = card.dataset.id;
+        const c = connections.find(x => x.id === id);
+        const box = card.querySelector('[data-quota]');
+        if (c && box && map[id]) {
+          c.quota = map[id];
+          box.innerHTML = renderQuotaHtml(c, map[id], false);
+        }
+      });
+    }).catch(() => {});
+  }
 }
 
 export function renderConnectionForm(root, ctx, existing) {

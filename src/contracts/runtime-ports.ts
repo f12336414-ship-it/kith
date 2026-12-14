@@ -1,5 +1,5 @@
 import type { InternalToolName } from './permissions.js';
-import type { AcpPreset, ModelChoice } from './model-types.js';
+import type { AcpPreset, ConnectionQuotaSnapshot, ModelChoice, ModelConnection } from './model-types.js';
 import type {
   EvolutionRunRecord,
   LoginRequestInput,
@@ -106,6 +106,7 @@ export interface PromptLoaderPort {
 export interface RecordUsageInput {
   lane: 'chat' | 'task' | 'proactive';
   taskId?: string;
+  connectionId?: string;
   engine: string;
   model?: string;
   billingMode: BillingMode;
@@ -172,3 +173,8 @@ export interface LocalToolsPort {
   invalidate(): void;
   formatSummary(): string;
 }
+
+export type ConnectionQuotaProbe = (
+  connection: ModelConnection,
+  opts: { apiKey?: string; profileHome?: string; proxyUrl?: string }
+) => Promise<Omit<ConnectionQuotaSnapshot, 'connectionId' | 'kind' | 'localUsage' | 'cooldownUntil'>>;

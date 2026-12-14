@@ -2,6 +2,7 @@ import { HttpError, type WebRouteModule } from './web-http.js';
 
 interface ModelRoutes {
   list(): unknown;
+  inspectQuotas?(ids?: string[], force?: boolean): Promise<unknown>;
   probe(input: unknown): Promise<unknown>;
   save(input: unknown): unknown;
   edit(input: unknown): unknown;
@@ -16,6 +17,12 @@ export function createModelRoutes(models: ModelRoutes): WebRouteModule {
       const path = url.pathname;
       if (method === 'GET' && path === '/api/models') {
         sendJson(200, models.list());
+        return true;
+      }
+      if (method === 'GET' && path === '/api/models/quotas' && models.inspectQuotas) {
+        const id = url.searchParams.get('id')?.trim();
+        const refresh = url.searchParams.get('refresh') === '1';
+        sendJson(200, await models.inspectQuotas(id ? [id] : undefined, refresh));
         return true;
       }
       const actions = new Map<string, (body: unknown) => unknown>([

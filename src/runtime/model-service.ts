@@ -3,11 +3,12 @@ import { browserTag } from './platform-catalog.js';
 import { randomUUID } from 'node:crypto';
 import { CLI_PROVIDERS } from '../contracts/cli-providers.js';
 import { parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
-import type { ModelCatalog, ModelChoice, ModelConnection, ModelPin } from '../contracts/model-types.js';
-import type { ExternalMcpPort, ModelEngineFactory, OAuthPort, SettingsPort, TaskRepo } from '../contracts/ports.js';
+import type { ConnectionQuotaSnapshot, ModelCatalog, ModelChoice, ModelConnection, ModelPin } from '../contracts/model-types.js';
+import type { ConnectionQuotaProbe, ExternalMcpPort, ModelEngineFactory, OAuthPort, SettingsPort, TaskRepo, UsageRepo } from '../contracts/ports.js';
 import type { WorkstreamRepo } from '../contracts/repo-ports.js';
 import { browserServers, resolveModel, taskPin } from './model-routing.js';
 import { ModelCooldownTracker } from './model-failover.js';
+import { EMPTY_CONNECTION_USAGE, ModelQuotaCache } from './model-quota-cache.js';
 import { inferWorkstreamMcpTags } from './workstream-protocol.js';
 import {
   assertUnique, buildCandidate, deleteRequest, editRequest, parse, probeRequest, routeRequest, saveRequest, type ModelKeys,
@@ -21,6 +22,8 @@ interface Dependencies {
   mcps: ExternalMcpPort;
   tasks: Pick<TaskRepo, 'listActive'>;
   workstreams: Pick<WorkstreamRepo, 'list' | 'getBySlug'>;
+  usage?: Pick<UsageRepo, 'summaryByConnection'>;
+  quotaProbe?: ConnectionQuotaProbe;
   onChange: () => void;
 }
 
@@ -36,7 +39,10 @@ export class ModelService {
   private readonly verified = new Map<string, Verified>();
   private readonly failures = new Map<string, string>();
   private readonly cooldowns = new ModelCooldownTracker();
-  constructor(private readonly deps: Dependencies) {}
+  private readonly quotaCache: ModelQuotaCache;
+  constructor(private readonly deps: Dependencies) {
+    this.quotaCache = new ModelQuotaCache(deps.quotaProbe);
+  }
 
   private load(revision: number) {
     const { models } = this.deps.settings.get();
@@ -74,20 +80,46 @@ export class ModelService {
       available: !!clis.find(c => c.name === p.id)?.available, login: p.loginCmd,
     }));
     const active = this.deps.tasks.listActive();
+    const usageByConn = this.deps.usage?.summaryByConnection?.() ?? {};
     const connections = models.connections.map(c => {
       const { secretName, ...info } = c;
       const profile = this.profile(c);
       const missing = secretName ? !this.deps.keys.get(secretName)
         : c.kind === 'acp' && c.acp.preset !== 'custom' && c.acp.profileId !== 'default' && !profile?.loggedIn;
-      const cooling = this.cooldowns.isCoolingDown(c.id);
-      const status = missing ? '需重新授权' : cooling ? '冷却中（限流/配额）' : this.failures.get(c.id) ?? (c.verifiedAt ? '已验证' : '未验证');
+      const cooldown = this.cooldowns.getCooldown(c.id);
+      const cooldownUntil = cooldown ? new Date(cooldown.untilMs).toISOString() : undefined;
+      const status = missing ? '需重新授权' : cooldown ? '冷却中（限流/配额）' : this.failures.get(c.id) ?? (c.verifiedAt ? '已验证' : '未验证');
+      const localUsage = usageByConn[c.id] ?? EMPTY_CONNECTION_USAGE;
+      const quota = this.quotaCache.getCached(c, localUsage, cooldownUntil);
       return {
         ...info, status, account: profile?.account, usesKey: Boolean(secretName),
+        localUsage, cooldownUntil, ...(quota ? { quota } : {}),
         browser: browserServers(this.deps.mcps, c).length > 0,
         active: active.filter(t => taskPin(t)?.connectionId === c.id).map(t => ({ taskId: t.id, scopeId: t.scopeId, status: t.status, model: taskPin(t)?.model })),
       };
     });
     return { ...models, connections, clients, scopes: this.workstreams() };
+  }
+
+  async inspectQuotas(ids?: string[], force = false): Promise<{ quotas: Record<string, ConnectionQuotaSnapshot> }> {
+    const settings = this.deps.settings.get();
+    const usageByConn = this.deps.usage?.summaryByConnection?.() ?? {};
+    const targets = ids?.length ? settings.models.connections.filter(c => ids.includes(c.id)) : settings.models.connections;
+    const quotas: Record<string, ConnectionQuotaSnapshot> = {};
+    await Promise.all(targets.map(async (c) => {
+      const cd = this.cooldowns.getCooldown(c.id);
+      const missingAuth = c.secretName ? !this.deps.keys.get(c.secretName)
+        : c.kind === 'acp' && c.acp.preset !== 'custom' && c.acp.profileId !== 'default' && !this.profile(c)?.loggedIn;
+      const apiKey = c.secretName ? this.deps.keys.get(c.secretName) ?? undefined : undefined;
+      const profileHome = c.kind === 'acp' && c.acp.profileId && c.acp.profileId !== 'default'
+        ? this.deps.oauth.resolveProfileHome(c.acp.preset, c.acp.profileId) : undefined;
+      quotas[c.id] = await this.quotaCache.resolve(c, {
+        missingAuth, localUsage: usageByConn[c.id] ?? EMPTY_CONNECTION_USAGE,
+        cooldownUntil: cd ? new Date(cd.untilMs).toISOString() : undefined,
+        apiKey, profileHome, proxyUrl: settings.network.proxyUrl,
+      }, force);
+    }));
+    return { quotas };
   }
 
   pinTask(scope: string, payload: Record<string, unknown>, once?: ModelChoice): ModelPin {

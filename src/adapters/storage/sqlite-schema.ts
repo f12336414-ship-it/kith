@@ -180,6 +180,7 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
   id TEXT PRIMARY KEY,
   lane TEXT NOT NULL,
   task_id TEXT,
+  connection_id TEXT,
   engine TEXT NOT NULL,
   model TEXT,
   billing_mode TEXT NOT NULL,

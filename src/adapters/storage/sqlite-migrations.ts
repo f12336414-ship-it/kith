@@ -232,6 +232,17 @@ const MIGRATIONS: SqliteMigration[] = [
       `);
     },
   },
+  {
+    version: 11,
+    name: 'usage_ledger_connection_id',
+    apply(db) {
+      const cols = db.prepare('PRAGMA table_info(usage_ledger);').all() as Array<Record<string, unknown>>;
+      if (!cols.some((c) => String(c.name) === 'connection_id')) {
+        db.exec('ALTER TABLE usage_ledger ADD COLUMN connection_id TEXT;');
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_usage_connection ON usage_ledger(connection_id, created_at DESC);');
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

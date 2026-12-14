@@ -1,4 +1,5 @@
 import type { ScopeContextState } from './context-types.js';
+import type { ConnectionUsageStats } from './model-types.js';
 import type {
   ChatMessage,
   LessonRecord,
@@ -155,6 +156,7 @@ export interface MemoryIndexRepo {
 export interface UsageRepo {
   record(entry: UsageRecord): void;
   summary(): UsageSummary;
+  summaryByConnection?(): Record<string, ConnectionUsageStats>;
 }
 
 export interface MaintenancePort {
