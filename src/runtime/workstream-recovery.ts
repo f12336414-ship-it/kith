@@ -61,7 +61,7 @@ export function planFailureRecovery(ctx: FailureRecoveryContext): RecoveryDecisi
           recoveryMode: 'reconcile_readonly',
           burstTurn,
           retryCount: 1,
-          summary: `检测到未决外发记录（${ids}）。严禁重复发布或写入！请仅用只读浏览器或只读接口核对线上状态，并调用 kith_action_finish(confirmed|failed_safe|uncertain) 完成台账收口。`,
+          summary: `检测到未决外发记录（${ids}）。严禁重复发布或写入！请仅用只读浏览器或只读接口核对线上状态，并调用 kith_action_reconcile(confirmed|failed_safe) 完成台账收口。`,
         },
       };
     }

@@ -231,7 +231,7 @@ export function buildWorkstreamDiagnosis(
       guide: '防重台账已阻断后续发帖。点下方一键核对，让 Kith 打开线上页面确认是否发布成功。',
       platforms: sites, recoverySummary,
       actions: [
-        { kind: 'ask_fix', label: '让 Kith 核验线上结果', primary: true, prompt: `请只读检查未决外发记录（${ids}）对应的平台线上页面，核实后调用 kith_action_finish 完成收口。` },
+        { kind: 'ask_fix', label: '让 Kith 核验线上结果', primary: true, prompt: `请只读检查未决外发记录（${ids}）对应的平台线上页面，核实后调用 kith_action_reconcile 完成收口。` },
         { kind: 'open_live_browser', label: '打开浏览器自查' },
       ],
     };

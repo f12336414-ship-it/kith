@@ -20,6 +20,7 @@ export interface WeixinChannelDeps {
   secrets: SecretsPort;
   sendMessage: (text: string, requestId: string) => Promise<{ messageId: string; reply: string }>;
   stopActive: () => Promise<{ stopped: boolean }>;
+  tryHandleApproval?: (text: string) => Promise<string | null>;
   qrBaseUrlOverride?: string;
   allowCustomRedirectHosts?: boolean;
   fetchImpl?: typeof fetch;
@@ -265,6 +266,10 @@ export class WeixinChannel implements ChannelPort, NotifierPort {
         const { stopped } = await this.deps.stopActive();
         return stopped ? '已停止当前正在执行的对话。' : '当前没有正在运行的对话。';
       }
+      const approvalReply = this.deps.tryHandleApproval
+        ? await this.deps.tryHandleApproval(job.message.text).catch(() => null)
+        : null;
+      if (approvalReply !== null) return approvalReply;
       const key = createHash('sha256').update(botKey + job.id).digest('hex');
       return (await this.deps.sendMessage(job.message.text, `wx-${key}`)).reply;
     } catch {

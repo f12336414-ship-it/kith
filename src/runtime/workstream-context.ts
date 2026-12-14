@@ -86,7 +86,7 @@ export function workerInstructions(task: TaskRecord, payload: Record<string, unk
   });
   const extraRules: string[] = [];
   if (payload.recoveryMode === 'reconcile_readonly') {
-    extraRules.push('只读核验模式：严禁发帖/写入/提交，只可检查线上页面与历史记录并调用 kith_action_finish 完成台账收口。');
+    extraRules.push('只读核验模式：严禁发帖/写入/提交，只可检查线上页面与历史记录并调用 kith_action_reconcile 完成未决台账收口。');
   }
   if (Array.isArray(payload.targetPlatforms) && payload.targetPlatforms.length > 0 && ws.platforms.length > 0) {
     extraRules.push(`局部自愈模式：本轮仅针对平台 [${ws.platforms.join('、')}] 排查并恢复，其他已完成平台禁止重复执行。`);

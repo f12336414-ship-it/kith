@@ -1,7 +1,7 @@
 import type { ApprovalPolicy, InternalToolName } from '../contracts/permissions.js';
 import { ApprovalTickets } from './approval-tickets.js';
 import { randomUUID } from 'node:crypto';
-import { formatApprovalTitle } from './approval-title.js';
+import { formatApprovalNotification, formatApprovalTitle } from './approval-title.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { EventBusPort } from '../contracts/events.js';
 import type { ApprovalRepo, NotifierPort, TaskRepo } from '../contracts/ports.js';
@@ -51,7 +51,8 @@ export class TaskApprovalGate {
     private readonly workspaceDir?: string,
     private readonly canonicalizePath?: (target: string) => string,
     private readonly getPolicy?: () => ApprovalPolicy | undefined,
-    private readonly senderIdentity?: (selector?: string) => { id: string; email: string }
+    private readonly senderIdentity?: (selector?: string) => { id: string; email: string },
+    private readonly recordChatNotice?: (scopeId: string, content: string) => void
   ) { this.tickets = new ApprovalTickets(workspaceDir); }
 
   bindActiveTaskLookup(lookup: (taskId: string) => ActiveTaskContext | undefined): void {
@@ -249,7 +250,9 @@ export class TaskApprovalGate {
       active.traceEvents.push({ step: 'approval_paused', approvalId, toolName: req.toolName, reason, rule, scopeId: task.scopeId });
       this.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'waiting_approval', summary: `Awaiting approval ${title}` });
       this.eventBus.emit('task.approval_needed', { approvalId, taskId: task.id, toolName: req.toolName, title });
-      void this.notifier.notify('Kith 审批请求', `${task.title}: ${title}`, 'urgent').catch(() => undefined);
+      const notifyBody = formatApprovalNotification(approvalId, task.title, title);
+      void this.notifier.notify('Kith 审批请求', notifyBody, 'urgent').catch(() => undefined);
+      this.recordChatNotice?.('main', `[Kith 审批请求]\n${notifyBody}`);
       active.onLocksReleased();
       const decision = await answer;
       while (this.isAvailable(active)) {

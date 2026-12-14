@@ -6,8 +6,8 @@ import { WeixinChannel, type WeixinChannelDeps } from './weixin-channel.js';
 export function createImChannels(deps: WeixinChannelDeps & {
   sendMessage: (text: string, requestId?: string) => Promise<{ messageId: string; reply: string }>;
 }) {
-  const { settings, secrets, sendMessage, stopActive } = deps;
-  const qqBotChannel = new QqBotChannel({ settings, secrets, sendMessage, stopActive });
+  const { settings, secrets, sendMessage, stopActive, tryHandleApproval } = deps;
+  const qqBotChannel = new QqBotChannel({ settings, secrets, sendMessage, stopActive, tryHandleApproval });
   const qqQrBind = new QqQrBindManager({
     onBound: async (appId, secret) => {
       const cur = settings.get();

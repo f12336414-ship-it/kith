@@ -61,6 +61,7 @@ import { LoginResumeCoordinator } from './runtime/login-resume-coordinator.js';
 import { ProactiveEngine } from './runtime/proactive.js';
 import { ResourceLockManager } from './runtime/resource-lock.js';
 import { TaskApprovalGate } from './runtime/task-approval-gate.js';
+import { createChatNoticeRecorder, createImApprovalHandler } from './runtime/im-approval-reply.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from './runtime/task-completion-coordinator.js';
 import { TaskLaneManager } from './runtime/task-lane.js';
 import { TaskStoreService } from './runtime/task-store-service.js';
@@ -81,13 +82,9 @@ async function bootstrap(): Promise<void> {
   const releaseLease = acquireWorkspaceLease(WORKSPACE_DIR);
   const storage = createSqliteStorage(path.join(WORKSPACE_DIR, 'kith.db'), WORKSPACE_DIR, { sanitize: redactSecrets, projectSlug });
   const backup = new WorkspaceBackup(WORKSPACE_DIR);
-  const memory = new MemoryService(WORKSPACE_DIR, storage.memory, eventBus);
-  memory.init();
-  const prompts = new PromptLoader(WORKSPACE_DIR);
-  prompts.init();
-
-  const chatRoDir = path.join(WORKSPACE_DIR, 'sandbox', 'chat-ro');
-  fs.mkdirSync(chatRoDir, { recursive: true });
+  const memory = new MemoryService(WORKSPACE_DIR, storage.memory, eventBus); memory.init();
+  const prompts = new PromptLoader(WORKSPACE_DIR); prompts.init();
+  const chatRoDir = path.join(WORKSPACE_DIR, 'sandbox', 'chat-ro'); fs.mkdirSync(chatRoDir, { recursive: true });
   const settings = new SettingsStore(WORKSPACE_DIR);
   const secrets = new SecretsStore(WORKSPACE_DIR);
   const billing = new BillingService(storage.usage);
@@ -134,7 +131,12 @@ async function bootstrap(): Promise<void> {
     workstreams,
     findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
   });
-  const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath, () => settings.get().approvals, selector => emailService.senderIdentity(selector));
+  let invalidateChatScope: ((scopeId: string) => void) | undefined;
+  const recordChatNotice = createChatNoticeRecorder(storage.messages, s => invalidateChatScope?.(s));
+  const approvalGate = new TaskApprovalGate(
+    storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath,
+    () => settings.get().approvals, selector => emailService.senderIdentity(selector), recordChatNotice,
+  );
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
   const internalToolSpecs = createInternalToolSpecs(
@@ -169,6 +171,7 @@ async function bootstrap(): Promise<void> {
     getChatExternalMcps: () => externalMcps.getServersForLane('chat'),
     getPersona: () => settings.get().persona,
   });
+  invalidateChatScope = (s) => chatLane.invalidateScope(s);
 
   const loginResume = new LoginResumeCoordinator({
     eventBus, wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id), hasLoginWaiter: (site, scope) => workstreamRuntime.hasLoginWaiter(site, scope),
@@ -189,6 +192,11 @@ async function bootstrap(): Promise<void> {
   const { qqBotChannel, qqQrBind, weixinChannel } = createImChannels({
     workspaceDir: WORKSPACE_DIR, settings, secrets, stopActive: () => chatLane.stopActive('main'),
     sendMessage: (text, requestId) => chatLane.sendMessage(text, { scopeId: 'main', requestId }),
+    tryHandleApproval: createImApprovalHandler({
+      listPending: () => storage.approvals.listPending(),
+      resolveApproval: (id, d, r) => taskLane.resolveApproval(id, d, r),
+      recordChatNotice,
+    }),
   });
   notifier.add(qqBotChannel);
   notifier.add(weixinChannel);
@@ -219,10 +227,7 @@ async function bootstrap(): Promise<void> {
   workstreamRuntime.recoverInterruptedOnStartup();
   taskLane.kick();
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
-  const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => {
-    workstreamRuntime.onExternalSignal(sig);
-    await proactive.ingestSignal(sig);
-  });
+  const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); });
   signalWatcher.start();
   const stopJobs = startBackgroundJobs(eventBus, proactive, workstreamRuntime, storage);
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
@@ -268,8 +273,7 @@ async function bootstrap(): Promise<void> {
     bindImChannelRoutes({ qqBot: qqBotChannel, qqQrBind, weixin: weixinChannel }),
   );
   ready = true;
-  await qqBotChannel.start();
-  await weixinChannel.start();
+  await qqBotChannel.start(); await weixinChannel.start();
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (authService.getAuthStatus().authorized) chatLane.warmUp();
   browserLauncher.warmUp();
@@ -282,8 +286,7 @@ async function bootstrap(): Promise<void> {
     releaseLease();
     process.exit(0);
   };
-  process.once('SIGINT', () => void shutdown());
-  process.once('SIGTERM', () => void shutdown());
+  process.once('SIGINT', () => void shutdown()); process.once('SIGTERM', () => void shutdown());
 }
 
 bootstrap().catch((err) => {

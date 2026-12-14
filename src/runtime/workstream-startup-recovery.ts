@@ -86,7 +86,7 @@ export function recoverInterruptedWorkstreams(deps: {
         source: 'continue',
         recoveryMode: 'reconcile_readonly',
         autonomyLimit: ws.autonomy,
-        summary: `服务重启恢复只读核验：上次任务（${prevStep}${ckpt ? `；检查点：${ckpt}` : ''}）中断，存在未决台账 ${uncertain.map((a) => `${a.id}(${a.platform}${a.targetHint ? `:${a.targetHint}` : ''})`).join('、')}。请先只读核对线上状态并调用 kith_action_finish 收口，再输出下一步计划（严禁重复发帖）。`,
+        summary: `服务重启恢复只读核验：上次任务（${prevStep}${ckpt ? `；检查点：${ckpt}` : ''}）中断，存在未决台账 ${uncertain.map((a) => `${a.id}(${a.platform}${a.targetHint ? `:${a.targetHint}` : ''})`).join('、')}。请先只读核对线上状态并调用 kith_action_reconcile 收口，再输出下一步计划（严禁重复发帖）。`,
       }
       : {
         source: 'continue',

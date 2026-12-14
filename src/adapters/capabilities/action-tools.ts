@@ -52,7 +52,7 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
     const reconcile = handlers.actionReconcile;
     specs.push(defineTool(
       'kith_action_reconcile',
-      'Reconcile an uncertain action in this workstream with verified evidence. Requires explicit approval.',
+      'Reconcile an uncertain action in this workstream with verified evidence (note + optional externalId/externalUrl).',
       {
         actionId: { type: 'string', min: 1, description: 'Uncertain action ID' },
         status: { type: 'enum', values: ['confirmed', 'failed_safe'], description: 'Verified outcome' },

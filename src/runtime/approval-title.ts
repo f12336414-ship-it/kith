@@ -23,3 +23,14 @@ export function formatApprovalTitle(reason: string, req: PermissionRequest, work
   }
   return `[${reason}] ${redactSecrets(label).replace(/\s+/g, ' ').trim().slice(0, 180)}`;
 }
+
+export function formatApprovalNotification(approvalId: string, taskTitle: string, approvalTitle: string): string {
+  const cleanTask = redactSecrets(String(taskTitle ?? '')).replace(/\s+/g, ' ').trim().slice(0, 80);
+  const cleanOp = redactSecrets(String(approvalTitle ?? '')).replace(/\s+/g, ' ').trim().slice(0, 220);
+  return [
+    `审批编号：${approvalId}`,
+    `操作内容：${cleanOp}`,
+    `所属任务：${cleanTask}`,
+    `回复「确认」同意执行，回复「拒绝」取消（多条待审时回复「确认 ${approvalId}」或「拒绝 ${approvalId}」）。`,
+  ].join('\n');
+}

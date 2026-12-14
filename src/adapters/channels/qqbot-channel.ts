@@ -11,6 +11,7 @@ export interface QqBotChannelDeps {
   secrets: SecretsPort;
   sendMessage: (text: string) => Promise<{ messageId: string; reply: string }>;
   stopActive: () => Promise<{ stopped: boolean }>;
+  tryHandleApproval?: (text: string) => Promise<string | null>;
   tokenUrl?: string;
   apiBaseOverride?: string;
   fetchImpl?: typeof fetch;
@@ -229,6 +230,18 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
       try {
         const { stopped } = await this.deps.stopActive();
         await this.replySafely(target, stopped ? '已停止当前正在执行的对话。' : '当前没有正在运行的对话。', msgId, current);
+      } finally {
+        if (privateChat) privateChat.replying = false;
+      }
+      return;
+    }
+
+    const approvalReply = this.deps.tryHandleApproval
+      ? await this.deps.tryHandleApproval(promptText).catch(() => null)
+      : null;
+    if (approvalReply !== null) {
+      try {
+        await this.replySafely(target, approvalReply, msgId, current);
       } finally {
         if (privateChat) privateChat.replying = false;
       }

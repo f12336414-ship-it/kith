@@ -24,7 +24,7 @@ export const INTERNAL_TOOLS = {
   kith_action_list: sharedRead,
   kith_action_reserve: taskAction,
   kith_action_finish: taskAction,
-  kith_action_reconcile: { lane: 'task', access: 'confirm', reason: '核验并变更结果不确定的外发记录' },
+  kith_action_reconcile: taskAction,
   kith_platform_step: taskRead,
   kith_read_public_page: taskRead,
   kith_task_environment: taskRead,
