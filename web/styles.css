@@ -631,3 +631,15 @@ dialog.modal-browser { width: min(960px, 95vw); max-height: 92vh; }
 .activity-item.kind-recovery.status-error { border-left-color: var(--danger); }
 .trace-step-warn { border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--border)); }
 .wake-focus-highlight { border-color: var(--accent) !important; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }
+
+.mon-panel { display: flex; flex-direction: column; gap: 14px; }
+.mon-section { display: flex; flex-direction: column; gap: 8px; }
+.mon-sec-title { font-size: 12px; font-weight: 600; color: var(--text-muted); letter-spacing: 0.02em; }
+.mon-plan-card, .mon-event-row { padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in srgb, var(--bg-canvas) 75%, var(--bg-surface)); display: flex; flex-direction: column; gap: 4px; }
+.mon-plan-head, .mon-event-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.mon-sub-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.mon-err-text { font-size: 11.5px; color: var(--danger); word-break: break-word; }
+.mon-pill-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
+.mon-pill-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+.mon-pill-err { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
+.mon-pill-idle { color: var(--text-muted); }

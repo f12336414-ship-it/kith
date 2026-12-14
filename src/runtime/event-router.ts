@@ -1,0 +1,147 @@
+import type {
+  EventInboxRecord,
+  EventInboxRepo,
+  EventPriority,
+  EventSubscriptionRepo,
+  ExternalActionRepo,
+  IngestEventInput,
+} from '../contracts/ports.js';
+import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
+import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
+
+export interface EventRouterDeps {
+  events: EventInboxRepo;
+  subscriptions: EventSubscriptionRepo;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  enqueueWork: (slug: string, key: string, opts: WorkstreamTriggerOptions, dueAt?: number) => void;
+  notifyUser: (slug: string, title: string, body: string) => void;
+}
+
+const MAX_BATCH_SIZE = 5;
+
+function readEventIds(payloadJson: string): string[] {
+  try {
+    const p = JSON.parse(payloadJson) as { trigger?: { data?: { eventIds?: unknown } } };
+    const ids = p.trigger?.data?.eventIds;
+    return Array.isArray(ids) ? ids.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function buildBatchSummary(batch: readonly EventInboxRecord[]): string {
+  const head = batch[0];
+  if (batch.length === 1) {
+    return `[事件驱动 P${head.priority}] ${head.summary}（eventId=${head.id}${head.businessKey ? `, targetKey=${head.businessKey}` : ''}）。请先只读核对目标状态，再按工位权限执行；外发前必须调用 kith_action_reserve 并填写 targetKey。`;
+  }
+  const lines = batch.map((e, i) => `${i + 1}. [${e.platform ?? e.source}] ${e.title} (${e.businessKey ?? e.rawEventId})`);
+  return `[批量事件 P${head.priority} · ${batch.length} 条 ${head.eventType}]\n${lines.join('\n')}\n请逐条核对线上状态并处理，外发前必须调用 kith_action_reserve（带 targetKey 防重）。`;
+}
+
+export class EventRouter {
+  constructor(private readonly deps: EventRouterDeps) {}
+
+  routeEvent(input: IngestEventInput): { routed: EventInboxRecord[]; deduplicated: number } {
+    const targets = input.targetSlug
+      ? [{ slug: input.targetSlug, priority: input.priority ?? 1 }]
+      : this.deps.subscriptions
+          .findMatchingSubscriptions(input.source, input.eventType, input.platform)
+          .map((s) => ({ slug: s.targetSlug, priority: Math.min(input.priority ?? 1, s.priority) as EventPriority }));
+
+    if (targets.length === 0) {
+      const res = this.deps.events.ingest(input);
+      return { routed: res.deduplicated ? [] : [res.record], deduplicated: res.deduplicated ? 1 : 0 };
+    }
+
+    const routed: EventInboxRecord[] = [];
+    let deduplicated = 0;
+    const touchedSlugs = new Set<string>();
+    for (const target of targets) {
+      const res = this.deps.events.ingest({ ...input, targetSlug: target.slug, priority: target.priority });
+      if (res.deduplicated) {
+        deduplicated += 1;
+      } else {
+        routed.push(res.record);
+        touchedSlugs.add(target.slug);
+      }
+    }
+    for (const slug of touchedSlugs) this.flushWorkstream(slug);
+    return { routed, deduplicated };
+  }
+
+  flushWorkstream(slug: string): boolean {
+    const pending = this.deps.events.listPendingBySlug(slug);
+    const queued = pending.filter((e) => e.status === 'queued');
+    if (queued.length === 0) return false;
+
+    const top = queued[0];
+    const batch = queued
+      .filter((e) => e.eventType === top.eventType && e.priority === top.priority)
+      .slice(0, MAX_BATCH_SIZE);
+    const eventIds = batch.map((e) => e.id);
+    const batchKey = `evt:${slug}:${eventIds.join(',')}`;
+    const priority = Math.min(...batch.map((e) => e.priority)) as EventPriority;
+    this.deps.enqueueWork(slug, batchKey, {
+      source: top.source === 'monitor' ? 'monitor' : 'signal',
+      priority,
+      summary: buildBatchSummary(batch),
+      targetPlatforms: [...new Set(batch.map((e) => e.platform).filter((p): p is string => Boolean(p)))],
+      data: {
+        eventIds,
+        events: batch.map((e) => ({
+          id: e.id, source: e.source, eventType: e.eventType, platform: e.platform,
+          rawEventId: e.rawEventId, businessKey: e.businessKey, title: e.title,
+          summary: e.summary, payload: JSON.parse(e.payloadJson),
+        })),
+      },
+    });
+    return true;
+  }
+
+  hasQueuedEvents(slug: string, eventIds: readonly string[]): boolean {
+    if (!eventIds.length) return false;
+    const queued = new Set(this.deps.events.listPendingBySlug(slug).filter((e) => e.status === 'queued').map((e) => e.id));
+    return eventIds.some((id) => queued.has(id));
+  }
+
+  onTaskDispatched(task: TaskRecord): void {
+    const eventIds = readEventIds(task.payloadJson);
+    if (eventIds.length > 0) this.deps.events.markDispatched(eventIds, task.id);
+  }
+
+  onTaskCompleted(task: TaskRecord, receipt: TaskReceipt): void {
+    const dispatched = this.deps.events.listDispatchedByTask(task.id);
+    if (dispatched.length === 0) return;
+    const slug = dispatched[0].targetSlug || (task.scopeId?.startsWith('ws:') ? task.scopeId.slice(3) : '');
+
+    const uncertain = (this.deps.actionRepo?.listRecent({ taskId: task.id, limit: 20 }) ?? [])
+      .filter((a) => a.status === 'reserved' || a.status === 'uncertain');
+    if (uncertain.length > 0) {
+      this.deps.events.resolveByTask(task.id, 'needs_check', '外发结果未确认，禁止自动重发', uncertain[0].id);
+      return;
+    }
+
+    if (receipt.status === 'done' && !receipt.platformIssues?.length) {
+      this.deps.events.resolveByTask(task.id, 'verified');
+      if (slug) this.flushWorkstream(slug);
+      return;
+    }
+
+    const retryable = dispatched.some((e) => e.attempts < 3);
+    const errText = receipt.summary?.slice(0, 240) || '事件处理失败';
+    if (retryable) {
+      this.deps.events.resolveByTask(task.id, 'queued', errText);
+    } else {
+      this.deps.events.resolveByTask(task.id, 'failed', errText);
+      if (slug) {
+        this.deps.notifyUser(slug, '事件处理多次失败', `连续 ${dispatched[0].attempts} 次处理失败（${dispatched[0].title}）：${errText}`);
+      }
+    }
+  }
+
+  reconcileOnStartup(isTaskActive: (taskId: string) => boolean, slugs: readonly string[]): number {
+    const count = this.deps.events.recoverOrphanedDispatched(isTaskActive);
+    for (const slug of slugs) this.flushWorkstream(slug);
+    return count;
+  }
+}

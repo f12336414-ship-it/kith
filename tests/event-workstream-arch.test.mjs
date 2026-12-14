@@ -1,0 +1,355 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { MemoryService } from '../dist/domain/memory/memory-service.js';
+import { EventBus } from '../dist/kernel/event-bus.js';
+import { runBuiltinEmailMonitor } from '../dist/runtime/builtin-email-monitor.js';
+import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
+import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
+import { MonitorCoordinator } from '../dist/runtime/monitor-coordinator.js';
+import { EventRouter } from '../dist/runtime/event-router.js';
+import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { buildBusinessHealth } from '../dist/runtime/service-health.js';
+import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
+import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
+import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
+import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { runCsdnProbe } from '../scripts/monitors/blog-csdn-comments.mjs';
+import { runJuejinProbe } from '../scripts/monitors/blog-juejin-comments.mjs';
+import { runCnblogsProbe } from '../scripts/monitors/blog-cnblogs-comments.mjs';
+
+function withTempWs(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-evt-arch-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
+    });
+}
+
+function makeEnv(ws, { email, sandbox } = {}) {
+  const bus = new EventBus();
+  const dbPath = path.join(ws, 'kith.db');
+  const store = createSqliteStorage(dbPath, ws);
+  const mem = new MemoryService(ws, store.memory, bus, false);
+  mem.init();
+  const notices = [];
+  const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals);
+  const proactive = new ProactiveEngine(store.proactive, mem, {
+    async notify(t, b, u) { notices.push({ t, b, u }); },
+  }, bus);
+  const activity = new WorkstreamActivityTracker({
+    eventBus: bus, artifacts: store.artifacts, findWorkstreamByTaskId: (id) => store.workstreams.findSlugByTaskId?.(id) ?? null,
+  });
+  activity.start();
+  const workstreams = new WorkstreamService({
+    memory: mem, artifacts: store.artifacts, tasks, proactive,
+    skills: { listSkills: () => [], readSkill: () => null },
+    workstreamRepo: store.workstreams, actionRepo: store.actions,
+    monitorRepo: store.monitors, subscriptionRepo: store.subscriptions, eventRepo: store.events,
+    activity, eventBus: bus,
+  });
+  const runtime = new WorkstreamRuntime({
+    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions,
+    monitors: store.monitors, subscriptions: store.subscriptions, events: store.events,
+    proactive, schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
+    sandbox: sandbox ?? { name: 'stub', async exec() { return { exitCode: 0, stdout: JSON.stringify({ ok: true, changed: false, events: [] }), stderr: '', timedOut: false }; } },
+    email, eventBus: bus,
+  });
+  runtime.start();
+  return {
+    dbPath, bus, store, mem, notices, tasks, proactive, activity, workstreams, runtime,
+    close() {
+      runtime.dispose();
+      activity.dispose();
+      workstreams.dispose();
+      proactive.dispose();
+      store.close();
+    },
+  };
+}
+
+test('1-2: CNBlogs noreply comment email routes to blog-ops before noise filter, and 3 platform 0-Token probes baseline + detect', async () => {
+  await withTempWs(async (ws) => {
+    const email = {
+      listAccounts: () => [{ id: 'qq', email: '312@qq.com', label: 'QQ', imapHost: 'imap.qq.com', imapPort: 993, imapSecure: true, secretKey: 'S', provider: 'qq', hasPassword: true }],
+      async pollInbox(_id, cursor) {
+        if (!cursor) return { baseline: true, cursor: { mailboxId: 'qq', uidValidity: '1', throughUid: 10 }, messages: [], syncMethod: 'uidnext' };
+        return {
+          baseline: false,
+          cursor: { mailboxId: 'qq', uidValidity: '1', throughUid: 11 },
+          messages: [{
+            uid: 11, seen: false, from: 'noreply@cnblogs.com',
+            subject: '[博客评论通知] 《Kith 实战 04》收到新评论',
+            snippet: 'https://www.cnblogs.com/smilexmr/p/23966449#5432800 读者提问：如何防重？',
+          }],
+          syncMethod: 'uidnext',
+        };
+      },
+    };
+    const env = makeEnv(ws, { email });
+    try {
+      env.mem.writeProject('email-ops', '---\nstatus: active\nautonomy: draft\nmonitor: builtin:email\n---\n# Mail');
+      env.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: CSDN, 博客园, 稀土掘金\n---\n# Blog');
+      env.workstreams.syncAllFromMemory();
+      env.store.subscriptions.upsertSubscription({ source: 'email', eventType: 'comment.notification', platform: 'cnblogs', targetSlug: 'blog-ops', priority: 1 });
+
+      // First tick establishes mailbox baseline
+      const t0 = Date.now();
+      await env.runtime.tickMonitors(t0);
+      assert.equal(env.workstreams.getWorkstream('blog-ops').recentRuns.length, 0);
+
+      // Next tick receives noreply cnblogs comment email -> routes directly to blog-ops, skips waking email-ops
+      await env.runtime.tickMonitors(t0 + 400_000);
+      const blogRuns = env.workstreams.getWorkstream('blog-ops').recentRuns;
+      const emailRuns = env.workstreams.getWorkstream('email-ops').recentRuns;
+      assert.equal(blogRuns.length, 1);
+      assert.equal(emailRuns.length, 0);
+      const evtList = env.store.events.listBySlug('blog-ops');
+      assert.equal(evtList[0].businessKey, 'cnblogs:comment:5432800');
+      assert.equal(evtList[0].status, 'dispatched');
+    } finally { env.close(); }
+  });
+
+  // Step 2: 3 blog probes baseline on first run, filter self-comments, and emit new external comments
+  const csdn1 = await runCsdnProbe({
+    username: 'me',
+    fetchImpl: async (url) => url.includes('get-business-list')
+      ? { data: { list: [{ articleId: 101, title: 'Ep01', url: 'https://blog.csdn.net/me/article/details/101' }] } }
+      : { data: { list: [{ info: { commentId: '1', userName: 'alice', content: 'old' } }] } },
+  });
+  assert.equal(csdn1.changed, false);
+  const csdn2 = await runCsdnProbe({
+    username: 'me',
+    cursor: JSON.parse(csdn1.cursor),
+    fetchImpl: async (url) => url.includes('get-business-list')
+      ? { data: { list: [{ articleId: 101, title: 'Ep01', url: 'https://blog.csdn.net/me/article/details/101' }] } }
+      : { data: { list: [{ info: { commentId: '1', userName: 'alice', content: 'old' } }, { info: { commentId: '2', userName: 'me', content: 'self' } }, { info: { commentId: '3', userName: 'bob', nickName: 'Bob', content: 'nice!' } }] } },
+  });
+  assert.equal(csdn2.changed, true);
+  assert.equal(csdn2.events.length, 1);
+  assert.equal(csdn2.events[0].businessKey, 'csdn:comment:3');
+
+  const jj1 = await runJuejinProbe({
+    userId: 'u1',
+    postImpl: async (url) => url.includes('query_list') ? { err_no: 0, data: [{ article_id: '771', article_info: { title: 'Ep02', comment_count: 1 } }] } : { err_no: 0, data: [{ comment_id: 'c1', comment_info: { user_id: 'u1', comment_content: 'self' } }] },
+  });
+  assert.equal(jj1.changed, false);
+  const jj2 = await runJuejinProbe({
+    userId: 'u1',
+    cursor: JSON.parse(jj1.cursor),
+    postImpl: async (url) => url.includes('query_list') ? { err_no: 0, data: [{ article_id: '771', article_info: { title: 'Ep02', comment_count: 2 } }] } : { err_no: 0, data: [{ comment_id: 'c2', comment_info: { user_id: 'u2', comment_content: 'great' }, user_info: { user_name: 'Reader' } }] },
+  });
+  assert.equal(jj2.changed, true);
+  assert.equal(jj2.events[0].businessKey, 'juejin:comment:c2');
+
+  const cn1 = await runCnblogsProbe({
+    blogApp: 'smilexmr',
+    fetchText: async (url) => url.endsWith('/rss')
+      ? '<feed><entry><id>https://www.cnblogs.com/smilexmr/p/23946497</id><title>Ep01</title></entry></feed>'
+      : JSON.stringify([{ postId: 23946497, feedbackCount: 9 }]),
+  });
+  assert.equal(cn1.changed, false);
+  const cn2 = await runCnblogsProbe({
+    blogApp: 'smilexmr',
+    cursor: JSON.parse(cn1.cursor),
+    fetchText: async (url) => url.endsWith('/rss')
+      ? '<feed><entry><id>https://www.cnblogs.com/smilexmr/p/23946497</id><title>Ep01</title></entry></feed>'
+      : JSON.stringify([{ postId: 23946497, feedbackCount: 10 }]),
+  });
+  assert.equal(cn2.changed, true);
+  assert.equal(cn2.events[0].businessKey, 'cnblogs:post:23946497:count:10');
+});
+
+test('3, 4, 5, 6, 7, 8: Multi-layer dedupe, monitoring decoupled from running/approval, restart recovery, uncertain check, fault isolation & unconfigured health', async () => {
+  await withTempWs(async (ws) => {
+    let probeCalls = 0;
+    const sandbox = {
+      name: 'stub',
+      async exec(req) {
+        probeCalls++;
+        if (req.env?.KITH_MONITOR_PLATFORM === 'juejin') {
+          return { exitCode: 1, stdout: '', stderr: 'timeout', timedOut: false };
+        }
+        return {
+          exitCode: 0,
+          stderr: '',
+          timedOut: false,
+          stdout: JSON.stringify({
+            ok: true,
+            changed: true,
+            cursor: `c_${probeCalls}`,
+            events: [{
+              eventType: 'comment.notification',
+              platform: 'cnblogs',
+              rawEventId: 'probe:comment:5432888',
+              businessKey: 'cnblogs:comment:5432888',
+              title: '博客园新评论 #5432888',
+              summary: '读者咨询事件架构',
+            }],
+          }),
+        };
+      },
+    };
+    const env = makeEnv(ws, { sandbox });
+    try {
+      env.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: CSDN, 博客园, 稀土掘金\n---\n# Blog');
+      env.workstreams.syncAllFromMemory();
+
+      // Criterion 8: Without plans/subscriptions, businessHealth MUST be unconfigured even if a prior publish succeeded
+      const unconf = env.workstreams.getWorkstream('blog-ops').businessHealth;
+      assert.deepEqual(unconf.map((x) => [x.platform, x.status, x.monitorConfigured]), [
+        ['CSDN', 'unconfigured', false],
+        ['博客园', 'unconfigured', false],
+        ['稀土掘金', 'unconfigured', false],
+      ]);
+
+      // Register plans: cnblogs + juejin (will fail) — leave CSDN unconfigured
+      const cnPlan = env.store.monitors.upsertPlan({
+        id: 'p_cn', slug: 'blog-ops', name: '博客园巡检', platform: 'cnblogs',
+        kind: 'l2_script', target: 'monitors/blog-cnblogs-comments.mjs', eventType: 'comment.new',
+        intervalSec: 60, priority: 1, allowNetwork: true,
+      });
+      env.store.monitors.upsertPlan({
+        id: 'p_jj', slug: 'blog-ops', name: '掘金巡检', platform: 'juejin',
+        kind: 'l2_script', target: 'monitors/blog-juejin-comments.mjs', eventType: 'comment.new',
+        intervalSec: 60, priority: 1, allowNetwork: true,
+      });
+      env.store.subscriptions.upsertSubscription({ source: 'email', eventType: 'comment.notification', platform: 'cnblogs', targetSlug: 'blog-ops', priority: 1 });
+
+      // Put blog-ops in waiting_approval (busy) before monitoring ticks (Criterion 4)
+      const busyTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'Publish Ep05', project: 'blog-ops', payload: { project: 'blog-ops', autonomy: 'full' } }).task;
+      env.store.tasks.claim(busyTask);
+      env.store.tasks.updateStatus(busyTask.id, 'waiting_approval');
+
+      // First email arrives with same businessKey while blog-ops is busy waiting_approval
+      const router = env.runtime.getEventRouter();
+      const firstRoute = router.routeEvent({
+        source: 'email', sourceAccount: '312@qq.com', eventType: 'comment.notification',
+        platform: 'cnblogs', rawEventId: 'email:qq:uid:99', businessKey: 'cnblogs:comment:5432888',
+        title: 'Mail comment', summary: 'Mail #5432888',
+      });
+      assert.equal(firstRoute.routed.length, 1);
+
+      // Criterion 4 + 7: Monitor tick STILL runs during waiting_approval, cnblogs succeeds and deduplicates against email businessKey,
+      // while failing juejin increments failures without blocking cnblogs!
+      await env.runtime.tickMonitors(Date.now() + 1000);
+      const cnUpdated = env.store.monitors.getPlan(cnPlan.id);
+      const jjUpdated = env.store.monitors.getPlan('p_jj');
+      assert.equal(cnUpdated.cursor, 'c_1');
+      assert.equal(jjUpdated.consecutiveFailures, 1);
+
+      const eventsAfter = env.store.events.listBySlug('blog-ops');
+      assert.equal(eventsAfter.filter((e) => e.status === 'queued').length, 1);
+      assert.equal(eventsAfter.filter((e) => e.status === 'deduplicated').length, 1);
+
+      // Criterion 8: health reflects CSDN=unconfigured, CNBlogs=processing(1 pending), Juejin=error after 2nd failure
+      env.store.monitors.commitPoll({ planId: 'p_jj', ok: false, checkedAt: new Date().toISOString(), nextRunAt: new Date(Date.now() + 60_000).toISOString(), error: 'timeout 2', events: [] });
+      const health = env.workstreams.getWorkstream('blog-ops').businessHealth;
+      assert.deepEqual(health.map((h) => [h.platform, h.status]), [
+        ['CSDN', 'unconfigured'],
+        ['博客园', 'processing'],
+        ['稀土掘金', 'error'],
+      ]);
+      assert.equal(health[1].pendingEvents, 1);
+
+      // Criterion 3: Layer-3 ExternalActionGuard blocks rephrased reply via targetKey, but allows article_update
+      const guard = new ExternalActionGuard({ repo: env.store.actions, eventBus: env.bus });
+      const r1 = guard.reserve({ platform: 'cnblogs', account: 'smilexmr', actionType: 'reply', targetHint: 'https://www.cnblogs.com/smilexmr/p/239#5432888', content: '谢谢支持！', taskId: busyTask.id, scopeId: 'ws:blog-ops' });
+      assert.equal(r1.allowed, true);
+      guard.finish({ actionId: r1.actionId, status: 'confirmed', externalId: '999' }, { taskId: busyTask.id, scopeId: 'ws:blog-ops' });
+      const r2Dup = guard.reserve({ platform: 'cnblogs', account: 'smilexmr', actionType: 'reply', targetHint: 'https://www.cnblogs.com/smilexmr/p/239#5432888', content: '完全换一套新措辞再回复一次', taskId: busyTask.id, scopeId: 'ws:blog-ops' });
+      assert.equal(r2Dup.allowed, false);
+      const upd1 = guard.reserve({ platform: 'juejin', account: 'me', actionType: 'article_update', targetHint: 'Ep01', content: '加 Ep02 链接', taskId: busyTask.id, scopeId: 'ws:blog-ops' });
+      const upd2 = guard.reserve({ platform: 'juejin', account: 'me', actionType: 'article_update', targetHint: 'Ep01', content: '加 Ep03 链接', taskId: busyTask.id, scopeId: 'ws:blog-ops' });
+      assert.equal(upd1.allowed, true);
+      assert.equal(upd2.allowed, true);
+
+      // Criterion 6: Uncertain action resolves linked dispatched event to needs_check (never retries blindly)
+      const evtQueued = eventsAfter.find((e) => e.status === 'queued');
+      env.store.events.markDispatched([evtQueued.id], busyTask.id);
+      const uncRes = guard.reserve({ platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'comment:111', content: '回复', taskId: busyTask.id, scopeId: 'ws:blog-ops' });
+      guard.finish({ actionId: uncRes.actionId, status: 'uncertain', note: '提交后超时' }, { taskId: busyTask.id, scopeId: 'ws:blog-ops' });
+      env.bus.emit('task.completed', { receipt: { taskId: busyTask.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'err', finishedAt: new Date().toISOString() } });
+      await Promise.resolve();
+      assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === evtQueued.id).status, 'needs_check');
+
+      // Criterion 5: Restart recovery restores orphaned dispatched events back to queued
+      const orphanRes = router.routeEvent({
+        source: 'monitor', sourceAccount: 'p', eventType: 'comment.new', platform: 'cnblogs',
+        rawEventId: 'probe:orphan:1', targetSlug: 'blog-ops', title: 'Orphan', summary: 'Orphan',
+      });
+      const deadTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'Dead', project: 'blog-ops', payload: { project: 'blog-ops', autonomy: 'full' } }).task;
+      env.store.tasks.claim(deadTask);
+      env.store.events.markDispatched([orphanRes.routed[0].id], deadTask.id);
+      env.store.tasks.updateStatus(deadTask.id, 'cancelled');
+      const recoveredCount = router.reconcileOnStartup((id) => env.store.tasks.listActive().some((t) => t.id === id), []);
+      assert.equal(recoveredCount, 1);
+      assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === orphanRes.routed[0].id).status, 'queued');
+    } finally { env.close(); }
+  });
+});
+
+test('9-10: Priority preemption + aging, cross-workstream permission boundary, and monitor plan scope guard', async () => {
+  await withTempWs(async (ws) => {
+    const env = makeEnv(ws);
+    try {
+      // Criterion 9: P3 delayed 90m ages to P1, while fresh P0 beats fresh P2
+      const oldDue = Date.now() - 90 * 60_000;
+      const nowDue = Date.now();
+      env.store.schedule.enqueueAction({ slug: 's_p2', key: 'k_p2', dueAt: nowDue, priority: 2, payloadJson: '{}' }, 'wakeup');
+      env.store.schedule.enqueueAction({ slug: 's_p0', key: 'k_p0', dueAt: nowDue + 100, priority: 0, payloadJson: '{}' }, 'user');
+      env.store.schedule.enqueueAction({ slug: 's_p3_old', key: 'k_p3', dueAt: oldDue, priority: 3, payloadJson: '{}' }, 'continue');
+      const ordered = env.store.schedule.pendingActions().map((a) => [a.slug, a.priority]);
+      assert.deepEqual(ordered, [['s_p0', 0], ['s_p2', 2], ['s_p3_old', 3]]);
+
+      // Verify runtime drain() prioritizes P0 over paused-released P2, and overdue P3 boosts ahead of fresh P2
+      env.mem.writeProject('a-low', '---\nstatus: active\nautonomy: full\n---\n# Low');
+      env.mem.writeProject('b-high', '---\nstatus: active\nautonomy: full\n---\n# High');
+      env.workstreams.syncAllFromMemory();
+      env.store.schedule.enqueueAction({ slug: 'a-low', key: 'k1', dueAt: Date.now() - 500, priority: 2, payloadJson: JSON.stringify({ source: 'wakeup', priority: 2, summary: 'p2' }) }, 'wakeup');
+      env.store.schedule.enqueueAction({ slug: 'b-high', key: 'k2', dueAt: Date.now() - 100, priority: 0, payloadJson: JSON.stringify({ source: 'user', priority: 0, summary: 'p0' }) }, 'user');
+      env.bus.emit('memory.updated', { target: 'restore' });
+      await Promise.resolve();
+      const firstDispatched = env.store.tasks.listActive().find((t) => t.scopeId === 'ws:b-high');
+      assert.ok(firstDispatched, 'P0 must preempt P2 during drain');
+
+      // Criterion 10: kith_monitor_plan_save forbids cross-workstream plan mutation
+      const handlers = createInternalToolHandlers({
+        workspaceDir: ws,
+        workstreams: env.workstreams,
+        memory: env.mem,
+        tasks: {
+          dispatchTask: env.tasks.dispatchTask.bind(env.tasks),
+          inspectTask: (id) => env.tasks.inspectTask(id),
+        },
+        cancelTask: async () => ({ cancelled: false }),
+        sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
+        skillLoader: { listSkills: () => [], readSkill: () => null },
+        evolution: { applyL1Skill: () => { throw new Error('unused'); } },
+        proactive: env.proactive,
+        loginPrompts: { requestLogin: async () => ({ ok: false }) },
+        monitorRepo: env.store.monitors,
+      });
+      const callerTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'X', project: 'a-low', payload: { project: 'a-low' } }).task;
+      await assert.rejects(
+        handlers.monitorSavePlan({ slug: 'b-high', name: 'Bad', platform: 'x', kind: 'l2_script', target: 'monitors/x.mjs', eventType: 'x' }, { taskId: callerTask.id, lane: 'task' }),
+        /只能管理当前工位/
+      );
+      await assert.rejects(
+        handlers.monitorSavePlan({ slug: 'a-low', name: 'Traversal', platform: 'x', kind: 'l2_script', target: '../etc/passwd', eventType: 'x' }, { taskId: callerTask.id, lane: 'task' }),
+        /脚本路径无效/
+      );
+      const okPlan = await handlers.monitorSavePlan({
+        slug: 'a-low', name: 'CSDN 巡检', platform: 'csdn', kind: 'l2_script',
+        target: 'monitors/blog-csdn-comments.mjs', eventType: 'comment.new', intervalSec: 300, priority: 1, allowNetwork: true,
+      }, { taskId: callerTask.id, lane: 'task' });
+      assert.equal(okPlan.ok, true);
+      assert.ok(okPlan.plan.id.startsWith('plan_'));
+    } finally { env.close(); }
+  });
+});

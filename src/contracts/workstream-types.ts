@@ -1,5 +1,11 @@
 import type { TaskRecord } from './types.js';
 import type { SkillSummary } from './runtime-types.js';
+import type {
+  BusinessHealthRow,
+  EventInboxRecord,
+  EventSubscriptionRecord,
+  MonitorPlanRecord,
+} from './monitoring-types.js';
 
 export type WorkstreamStatus = 'active' | 'paused' | 'done' | 'archived';
 export type WorkstreamAutonomy = 'full' | 'draft' | 'manual';
@@ -93,6 +99,7 @@ export interface WorkstreamRecord {
   latestActivity?: WorkstreamActivityItem;
   chatMessageCount?: number;
   platformHealth?: WorkstreamPlatformHealth[];
+  businessHealth?: BusinessHealthRow[];
   diagnosis?: WorkstreamDiagnosis | null;
 }
 
@@ -118,6 +125,9 @@ export interface WorkstreamDetailRecord {
   scopeSummaryUpdatedAt?: string;
   activity: WorkstreamActivityItem[];
   lastMonitor?: WorkstreamActivityItem | null;
+  monitorPlans?: MonitorPlanRecord[];
+  subscriptions?: EventSubscriptionRecord[];
+  pendingEvents?: EventInboxRecord[];
 }
 
 interface WorkstreamSettings {

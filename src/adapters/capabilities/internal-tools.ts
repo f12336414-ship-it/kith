@@ -7,6 +7,7 @@ import type { CapabilityDescriptor, LessonFeedbackInput, MemorySaveToolInput } f
 import { createActionToolSpecs } from './action-tools.js';
 import { createContextToolSpecs } from './context-tools.js';
 import { createEmailToolSpecs } from './email-tools.js';
+import { createMonitoringToolSpecs } from './monitoring-tools.js';
 
 export type { InternalToolSpec };
 
@@ -264,6 +265,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
   specs.push(...createEmailToolSpecs(handlers, defineTool));
   specs.push(...createContextToolSpecs(handlers, defineTool));
   specs.push(...createActionToolSpecs(handlers, defineTool));
+  specs.push(...createMonitoringToolSpecs(handlers, defineTool));
   if (handlers.platformStep) {
     const report = handlers.platformStep;
     specs.push(defineTool('kith_platform_step', 'Report the current workstream platform step and any failure or blocker. Never include credentials.', {

@@ -57,6 +57,7 @@ export type { BrowserLauncherPort, ObservabilityUiPort } from './web-ports.js';
 export * from './context-types.js';
 export * from './email-types.js';
 export * from './external-action-types.js';
+export * from './monitoring-types.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
 
@@ -167,6 +168,7 @@ export interface SandboxExecRequest {
   allowNetwork?: boolean;
   image?: string;
   readOnlyMounts?: SandboxMount[];
+  env?: Record<string, string>;
 }
 
 export interface SandboxExecResult {
@@ -229,6 +231,8 @@ export interface InternalToolHandlers {
   actionFinish?: (input: ExternalActionFinishInput, context?: ToolExecutionContext) => Promise<{ updated: boolean; action: ExternalActionRecord | null }>;
   actionReconcile?: InternalToolHandlers['actionFinish'];
   actionList?: (query: ExternalActionListQuery) => Promise<{ actions: ExternalActionRecord[] }>;
+  monitorListPlans?: (input: { slug?: string }) => Promise<{ plans: import('./monitoring-types.js').MonitorPlanRecord[] }>;
+  monitorSavePlan?: (input: import('./monitoring-types.js').UpsertMonitorPlanInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; plan: import('./monitoring-types.js').MonitorPlanRecord }>;
 }
 
 export interface CapabilityServerPort {

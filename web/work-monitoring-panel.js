@@ -1,0 +1,191 @@
+import { escapeHtml } from './markdown.js';
+
+const HEALTH_META = {
+  ok: { dot: '🟢', label: '正常', cls: 'mon-pill-ok' },
+  processing: { dot: '🟡', label: '处理中', cls: 'mon-pill-warn' },
+  error: { dot: '🔴', label: '巡检异常', cls: 'mon-pill-err' },
+  unconfigured: { dot: '⚪', label: '未配置监听', cls: 'mon-pill-idle' },
+  paused: { dot: '⏸', label: '已暂停', cls: 'mon-pill-idle' },
+};
+
+const EVENT_STATUS = {
+  discovered: { label: '已发现', cls: '' },
+  queued: { label: '待调度', cls: 'mon-pill-warn' },
+  dispatched: { label: '执行中', cls: 'mon-pill-warn' },
+  verified: { label: '已核验', cls: 'mon-pill-ok' },
+  deduplicated: { label: '已去重', cls: '' },
+  failed: { label: '失败', cls: 'mon-pill-err' },
+  needs_check: { label: '待核实', cls: 'mon-pill-err' },
+};
+
+function fmtAgo(iso) {
+  if (!iso) return '—';
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms)) return '—';
+  if (ms < 0) {
+    const sec = Math.round(-ms / 1000);
+    if (sec < 60) return `${sec} 秒后`;
+    if (sec < 3600) return `${Math.round(sec / 60)} 分钟后`;
+    return `${Math.round(sec / 3600)} 小时后`;
+  }
+  if (ms < 45_000) return '刚刚';
+  const mins = Math.round(ms / 60_000);
+  if (mins < 60) return `${mins} 分钟前`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `${hrs} 小时前`;
+  return `${Math.round(hrs / 24)} 天前`;
+}
+
+function fmtWait(iso) {
+  if (!iso) return '—';
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  const mins = Math.max(1, Math.round(ms / 60_000));
+  return mins < 60 ? `${mins} 分钟` : `${Math.round(mins / 60)} 小时`;
+}
+
+function fmtInterval(sec) {
+  const s = Number(sec || 300);
+  if (s < 60) return `${s} 秒`;
+  if (s < 3600) return `${Math.round(s / 60)} 分钟`;
+  return `${(s / 3600).toFixed(1).replace(/\.0$/, '')} 小时`;
+}
+
+export function renderMonitoringPanel(detail) {
+  const ws = detail.workstream || {};
+  const health = ws.businessHealth || [];
+  const plans = detail.monitorPlans || [];
+  const subs = detail.subscriptions || [];
+  const events = detail.pendingEvents || [];
+
+  const healthRows = health.length
+    ? health.map((h) => {
+        const meta = HEALTH_META[h.status] || HEALTH_META.unconfigured;
+        return `
+          <tr>
+            <th scope="row">${escapeHtml(h.platform)}</th>
+            <td>${escapeHtml(fmtAgo(h.lastCheckAt))}</td>
+            <td>${h.monitorConfigured ? h.pendingEvents : '未知'}</td>
+            <td>${h.monitorConfigured ? escapeHtml(fmtWait(h.oldestPendingAt)) : '—'}</td>
+            <td title="${escapeHtml(h.detail || '')}">
+              <span class="badge-pill ${meta.cls}">${meta.dot} ${escapeHtml(meta.label)}</span>
+            </td>
+          </tr>`;
+      }).join('')
+    : '<tr><td colspan="5" class="muted small">暂无平台业务配置</td></tr>';
+
+  const planCards = plans.length
+    ? plans.map((p) => {
+        const isPaused = p.status === 'paused' || p.status === 'disabled';
+        const stCls = p.status === 'error' ? 'mon-pill-err' : isPaused ? 'mon-pill-idle' : 'mon-pill-ok';
+        const stTxt = p.status === 'error' ? `异常(${p.consecutiveFailures})` : isPaused ? '已暂停' : '运行中';
+        return `
+          <div class="mon-plan-card">
+            <div class="mon-plan-head">
+              <div>
+                <strong>${escapeHtml(p.name)}</strong>
+                <span class="badge-pill">${escapeHtml(p.platform)}</span>
+                <span class="badge-pill">P${p.priority} · 每 ${escapeHtml(fmtInterval(p.intervalSec))}</span>
+                <span class="badge-pill ${stCls}">${escapeHtml(stTxt)}</span>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn btn-sm" data-plan-run="${escapeHtml(p.id)}">立即巡检</button>
+                <button type="button" class="btn btn-sm" data-plan-toggle="${escapeHtml(p.id)}" data-plan-status="${escapeHtml(p.status)}">${isPaused ? '启用' : '暂停'}</button>
+              </div>
+            </div>
+            <div class="field-hint">ID: ${escapeHtml(p.id)} · 最近巡检 ${escapeHtml(fmtAgo(p.lastCheckAt))} · 下次 ${escapeHtml(fmtAgo(p.nextRunAt))}</div>
+            ${p.lastError ? `<div class="mon-err-text">${escapeHtml(p.lastError)}</div>` : ''}
+          </div>`;
+      }).join('')
+    : '<p class="muted small">尚未注册结构化巡检计划。</p>';
+
+  const subChips = subs.length
+    ? `<div class="mon-sub-list">${subs.map((s) => `<span class="badge-pill">${escapeHtml(s.source)}:${escapeHtml(s.eventType)}${s.platform ? ` (${escapeHtml(s.platform)})` : ''} · P${s.priority}</span>`).join('')}</div>`
+    : '<p class="muted small">暂无跨工位事件订阅。</p>';
+
+  const eventRows = events.length
+    ? events.slice(0, 15).map((e) => {
+        const st = EVENT_STATUS[e.status] || { label: e.status, cls: '' };
+        return `
+          <div class="mon-event-row">
+            <div class="mon-event-head">
+              <span><span class="badge-pill ${st.cls}">${escapeHtml(st.label)}</span> <span class="badge-pill">P${e.priority}</span> <strong>${escapeHtml(e.title)}</strong></span>
+              <span class="field-hint">${escapeHtml(fmtAgo(e.discoveredAt))}</span>
+            </div>
+            <div class="field-hint">${escapeHtml(e.source)} · ${escapeHtml(e.platform || e.eventType)}${e.businessKey ? ` · ${escapeHtml(e.businessKey)}` : ''}${e.taskId ? ` · ${escapeHtml(e.taskId)}` : ''}</div>
+            ${e.lastError ? `<div class="mon-err-text">${escapeHtml(e.lastError)}</div>` : ''}
+          </div>`;
+      }).join('')
+    : '<p class="muted small">近期无事件入库记录。</p>';
+
+  return `
+    <div class="mon-panel">
+      <section class="mon-section">
+        <div class="mon-sec-title">平台业务健康状态</div>
+        <div tabindex="0" role="region" aria-label="平台业务健康表" class="table-wrapper">
+          <table class="usage-table mon-health-table">
+            <thead>
+              <tr>
+                <th scope="col">平台</th>
+                <th scope="col">最近巡检</th>
+                <th scope="col">待处理</th>
+                <th scope="col">最长等待</th>
+                <th scope="col">健康状态</th>
+              </tr>
+            </thead>
+            <tbody>${healthRows}</tbody>
+          </table>
+        </div>
+      </section>
+      <section class="mon-section">
+        <div class="mon-sec-title">监控计划 (${plans.length})</div>
+        <div class="stack-list">${planCards}</div>
+      </section>
+      <section class="mon-section">
+        <div class="mon-sec-title">事件订阅 (${subs.length})</div>
+        ${subChips}
+      </section>
+      <section class="mon-section">
+        <div class="mon-sec-title">近期事件流 (${events.length})</div>
+        <div class="stack-list">${eventRows}</div>
+      </section>
+    </div>`;
+}
+
+export function bindMonitoringPanel(container, { slug, api, showToast, onRefresh }) {
+  container.querySelectorAll('[data-plan-run]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.planRun;
+      btn.disabled = true;
+      btn.textContent = '巡检中...';
+      try {
+        const res = await api(`/api/workstreams/${encodeURIComponent(slug)}/plans/${encodeURIComponent(id)}/run`, { method: 'POST' });
+        if (res.error) showToast?.(`巡检异常：${res.error}`);
+        else showToast?.(`巡检完成：新增事件 ${res.inserted} 条，去重 ${res.deduplicated} 条`);
+        await onRefresh?.();
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-plan-toggle]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.planToggle;
+      const cur = btn.dataset.planStatus;
+      const next = cur === 'paused' || cur === 'disabled' ? 'active' : 'paused';
+      btn.disabled = true;
+      try {
+        await api(`/api/workstreams/${encodeURIComponent(slug)}/plans/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: next }),
+        });
+        showToast?.(next === 'paused' ? '已暂停监控计划' : '已启用监控计划');
+        await onRefresh?.();
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+}

@@ -2,6 +2,7 @@ import { modelExecutionLabel } from './model-execution.js';
 import { createWorkChat, renderWorkMessage, workChatText } from './work-chat.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { classifyWorkerMood } from './office-desk-scene.js';
+import { bindMonitoringPanel, renderMonitoringPanel } from './work-monitoring-panel.js';
 
 const RUN_STATUS_LABELS = {
   queued: '排队中', running: '工位执行中', waiting_approval: '等待确认',
@@ -260,6 +261,7 @@ export function initWorkInspectorPane({
     const isRunning = ws.phase === 'running';
     const tabHtml = currentTab === 'activity' ? renderActivity(latestDetail)
       : currentTab === 'chat' ? renderChat(latestDetail)
+      : currentTab === 'monitoring' ? renderMonitoringPanel(latestDetail)
       : currentTab === 'runs' ? renderRuns(latestDetail) : renderPlan(latestDetail);
 
     const prev = panel.querySelector('.inspector-body[data-chat]');
@@ -291,12 +293,16 @@ export function initWorkInspectorPane({
       ${renderPlatforms(ws, latestDetail.activity || [])}
       <div class="work-tablist drawer-tablist" role="tablist" aria-label="选中打工人详情标签">
         <button type="button" role="tab" class="work-tab" data-insp-tab="activity" aria-selected="${currentTab === 'activity'}">实时动态</button>
+        <button type="button" role="tab" class="work-tab" data-insp-tab="monitoring" aria-selected="${currentTab === 'monitoring'}">监控与事件 (${(latestDetail.monitorPlans || []).length})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="chat" aria-selected="${currentTab === 'chat'}">作业聊天 (${(latestDetail.chatMessages || []).length})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="runs" aria-selected="${currentTab === 'runs'}">执行步骤 (${(ws.recentRuns || []).length})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="plan" aria-selected="${currentTab === 'plan'}">计划与产出</button>
       </div>
       <div class="inspector-body" ${currentTab === 'chat' ? 'data-chat' : ''}>${tabHtml}</div>`;
     chat.syncForm(root, currentTab === 'chat' ? ws : null, latestDetail.chatMessages || []);
+    if (currentTab === 'monitoring') {
+      bindMonitoringPanel(panel, { slug: ws.slug, api, showToast, onRefresh: () => load(ws.slug, false) });
+    }
     const body = panel.querySelector('[data-chat]');
     if (body) body.scrollTop = follow ? body.scrollHeight : scrollTop;
 

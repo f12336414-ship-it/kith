@@ -22,6 +22,8 @@ export const INTERNAL_TOOLS = {
   kith_context_search: sharedRead,
   kith_context_expand: sharedRead,
   kith_action_list: sharedRead,
+  kith_monitor_plan_list: sharedRead,
+  kith_monitor_plan_save: sharedAction,
   kith_action_reserve: { ...taskAction, category: 'publish' },
   kith_action_finish: taskAction,
   kith_action_reconcile: { lane: 'task', access: 'guarded', category: 'receipt' },

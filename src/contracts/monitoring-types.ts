@@ -1,0 +1,172 @@
+export type EventPriority = 0 | 1 | 2 | 3;
+
+export type MonitorPlanKind = 'builtin_email' | 'l2_script' | 'scheduled_task';
+
+export type MonitorPlanStatus = 'active' | 'paused' | 'error' | 'disabled';
+
+export interface MonitorPlanRecord {
+  id: string;
+  slug: string;
+  name: string;
+  platform: string;
+  kind: MonitorPlanKind;
+  target: string;
+  eventType: string;
+  intervalSec: number;
+  priority: EventPriority;
+  allowNetwork: boolean;
+  configJson?: string;
+  status: MonitorPlanStatus;
+  cursor?: string;
+  consecutiveFailures: number;
+  lastCheckAt?: string;
+  lastSuccessAt?: string;
+  lastEventAt?: string;
+  lastError?: string;
+  nextRunAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpsertMonitorPlanInput {
+  id?: string;
+  slug: string;
+  name: string;
+  platform: string;
+  kind: MonitorPlanKind;
+  target: string;
+  eventType: string;
+  intervalSec?: number;
+  priority?: EventPriority;
+  allowNetwork?: boolean;
+  configJson?: string;
+  status?: MonitorPlanStatus;
+  nextRunAt?: string;
+}
+
+export type EventInboxStatus =
+  | 'discovered'
+  | 'queued'
+  | 'dispatched'
+  | 'verified'
+  | 'deduplicated'
+  | 'failed'
+  | 'needs_check';
+
+export interface EventInboxRecord {
+  id: string;
+  source: string;
+  sourceAccount: string;
+  eventType: string;
+  platform?: string;
+  rawEventId: string;
+  businessKey?: string;
+  targetSlug?: string;
+  planId?: string;
+  priority: EventPriority;
+  title: string;
+  summary: string;
+  payloadJson: string;
+  status: EventInboxStatus;
+  taskId?: string;
+  externalActionId?: string;
+  attempts: number;
+  lastError?: string;
+  discoveredAt: string;
+  dispatchedAt?: string;
+  resolvedAt?: string;
+  updatedAt: string;
+}
+
+export interface IngestEventInput {
+  source: string;
+  sourceAccount: string;
+  eventType: string;
+  platform?: string;
+  rawEventId: string;
+  businessKey?: string;
+  targetSlug?: string;
+  planId?: string;
+  priority?: EventPriority;
+  title: string;
+  summary: string;
+  payload?: unknown;
+}
+
+export interface EventSubscriptionRecord {
+  id: string;
+  source: string;
+  eventType: string;
+  platform?: string;
+  matchPattern?: string;
+  targetSlug: string;
+  priority: EventPriority;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpsertSubscriptionInput {
+  id?: string;
+  source: string;
+  eventType: string;
+  platform?: string;
+  matchPattern?: string;
+  targetSlug: string;
+  priority?: EventPriority;
+  enabled?: boolean;
+}
+
+export type BusinessHealthStatus = 'ok' | 'processing' | 'error' | 'unconfigured' | 'paused';
+
+export interface BusinessHealthRow {
+  platform: string;
+  planId?: string;
+  planName?: string;
+  monitorConfigured: boolean;
+  status: BusinessHealthStatus;
+  lastCheckAt?: string;
+  lastSuccessAt?: string;
+  consecutiveFailures: number;
+  pendingEvents: number;
+  oldestPendingAt?: string;
+  detail?: string;
+}
+
+export interface MonitorPollCommitInput {
+  planId: string;
+  ok: boolean;
+  checkedAt: string;
+  nextRunAt: string;
+  cursor?: string;
+  error?: string;
+  events: IngestEventInput[];
+}
+
+export interface MonitorPlanRepo {
+  upsertPlan(input: UpsertMonitorPlanInput): MonitorPlanRecord;
+  getPlan(id: string): MonitorPlanRecord | null;
+  listPlans(slug?: string): MonitorPlanRecord[];
+  listDuePlans(nowIso: string): MonitorPlanRecord[];
+  deletePlan(id: string): boolean;
+  setPlanStatus(id: string, status: MonitorPlanStatus, nextRunAt?: string): MonitorPlanRecord | null;
+  commitPoll(input: MonitorPollCommitInput): { plan: MonitorPlanRecord; inserted: EventInboxRecord[]; deduplicatedCount: number };
+}
+
+export interface EventSubscriptionRepo {
+  upsertSubscription(input: UpsertSubscriptionInput): EventSubscriptionRecord;
+  listSubscriptions(targetSlug?: string): EventSubscriptionRecord[];
+  findMatchingSubscriptions(source: string, eventType: string, platform?: string): EventSubscriptionRecord[];
+  deleteSubscription(id: string): boolean;
+}
+
+export interface EventInboxRepo {
+  ingest(input: IngestEventInput): { record: EventInboxRecord; deduplicated: boolean };
+  listBySlug(slug: string, opts?: { status?: EventInboxStatus; limit?: number }): EventInboxRecord[];
+  listPendingBySlug(slug: string): EventInboxRecord[];
+  listDispatchedByTask(taskId: string): EventInboxRecord[];
+  countPendingByPlatform(slug: string): Array<{ platform: string; count: number; oldestAt: string }>;
+  markDispatched(eventIds: string[], taskId: string): void;
+  resolveByTask(taskId: string, status: 'verified' | 'needs_check' | 'queued' | 'failed', error?: string, externalActionId?: string): number;
+  recoverOrphanedDispatched(isTaskActive: (taskId: string) => boolean): number;
+}

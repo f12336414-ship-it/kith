@@ -1,47 +1,23 @@
 import { createHash } from 'node:crypto';
-import type { ModelChoice, ModelPin } from '../contracts/model-types.js';
-import type { EventBusPort } from '../contracts/events.js';
-import type { EmailPort } from '../contracts/email-types.js';
-import type { ExternalActionRepo, MessageRepo, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, TaskRepo, WorkstreamScheduleRepo } from '../contracts/ports.js';
 import type { ProactiveSignalInput } from '../contracts/runtime-types.js';
 import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/workstream-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
-import { WorkstreamActivityTracker } from './workstream-activity.js';
-import { WorkstreamMonitorRunner } from './workstream-monitor.js';
+import { createMonitoringBridge, type MonitoringBridge, type WorkstreamRuntimeDeps } from './monitoring-bridge.js';
 import { WorkstreamNotices } from './workstream-notices.js';
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import { buildTriggerPayload, isHalfOpenTask, isReconcileTask, matchesLoginWait, pendingScopeActions, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt } from './workstream-recovery.js';
 import { clearCircuitOnWorkstreamRecovery, clearStaleHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
-import type { WorkstreamService } from './workstream-service.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
 
-export interface WorkstreamRuntimeDeps {
-  workspaceDir: string;
-  workstreams: WorkstreamService;
-  activity?: WorkstreamActivityTracker;
-  tasks: TaskDispatchPort;
-  taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'>;
-  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
-  proactive: Pick<ProactivePort, 'recordDirectNotice'>;
-  proactiveRepo: ProactiveRepo;
-  schedule: WorkstreamScheduleRepo;
-  sandbox: SandboxPort;
-  email?: EmailPort;
-  messageRepo: Pick<MessageRepo, 'append' | 'getById'>;
-  eventBus: EventBusPort;
-  failoverModel?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;
-  retryBaseMs?: number;
-  halfOpenDelayMs?: number;
-  defaultWakeFallbackMs?: number;
-}
+export type { WorkstreamRuntimeDeps };
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
 export class WorkstreamRuntime {
   private readonly schedule: WorkstreamSchedule;
   private readonly handledLoginIds = new Set<string>();
-  private readonly monitorRunner: WorkstreamMonitorRunner;
+  private readonly monitorBridge: MonitoringBridge;
   private readonly notices: WorkstreamNotices;
   private readonly retryBaseMs: number;
   private readonly halfOpenDelayMs: number;
@@ -54,10 +30,13 @@ export class WorkstreamRuntime {
     this.halfOpenDelayMs = deps.halfOpenDelayMs ?? 30 * 60_000;
     this.defaultWakeFallbackMs = deps.defaultWakeFallbackMs ?? 4 * 3600_000;
     this.notices = new WorkstreamNotices(deps);
-    this.monitorRunner = new WorkstreamMonitorRunner({
-      workspaceDir: deps.workspaceDir, sandbox: deps.sandbox, proactiveRepo: deps.proactiveRepo, email: deps.email,
-      listMonitorTargets: () => deps.workstreams.listMonitorTargets(),
-      onTrigger: (slug, summary, data) => this.triggerStep(slug, { source: 'monitor', summary, data }).accepted,
+    this.monitorBridge = createMonitoringBridge({
+      workspaceDir: deps.workspaceDir, monitors: deps.monitors, subscriptions: deps.subscriptions, events: deps.events,
+      actionRepo: deps.actionRepo, sandbox: deps.sandbox, proactiveRepo: deps.proactiveRepo, email: deps.email,
+      listWorkstreams: () => deps.workstreams.automaticTargets(),
+      listLegacyTargets: () => deps.workstreams.listMonitorTargets(),
+      enqueueWork: (s, k, o, d) => this.schedule.enqueue(s, k, o, d),
+      triggerStep: (s, o) => this.triggerStep(s, o),
       onDirectNotify: (slug, title, body) => this.notices.send(slug, title, body, 'urgent'),
       onMonitorTick: (slug, info) => deps.activity?.recordMonitorTick(slug, info),
     });
@@ -81,11 +60,15 @@ export class WorkstreamRuntime {
       }),
       this.deps.eventBus.on('task.completed', ({ receipt }) => {
         clearCircuitOnWorkstreamRecovery(receipt, this.deps);
+        const task = this.deps.taskRepo?.getById?.(receipt.taskId);
+        if (task) this.monitorBridge.router?.onTaskCompleted(task, receipt);
       }),
     ];
   }
 
   recoverInterruptedOnStartup(): string[] {
+    const activeSlugs = this.deps.workstreams.automaticTargets().map((w) => w.slug);
+    this.monitorBridge.reconcileOnStartup(this.deps.taskRepo, activeSlugs);
     if (!this.deps.taskRepo) return [];
     return recoverInterruptedWorkstreams({
       taskRepo: this.deps.taskRepo, workstreams: this.deps.workstreams, schedule: this.deps.schedule,
@@ -129,6 +112,10 @@ export class WorkstreamRuntime {
       && clearStaleHumanCheckTasks(this.deps.taskRepo, ws.slug, '用户手动触发重新执行，已清理中断状态。') > 0) ws = this.deps.workstreams.getWorkstream(slug) ?? ws;
     if (ws.activeRunCount) return { accepted: false, reason: 'already_running' };
 
+    const evData = (opts.data as { eventIds?: unknown } | undefined)?.eventIds;
+    if (Array.isArray(evData) && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) {
+      return { accepted: false, reason: 'duplicate_event' };
+    }
     const summary = opts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
     const autonomy = restrictAutonomy(opts.autonomyLimit ?? ws.autonomy, ws.autonomy);
     const { task, deduplicated } = this.deps.tasks.dispatchTask({
@@ -142,6 +129,7 @@ export class WorkstreamRuntime {
       payload: buildTriggerPayload(ws, opts, autonomy, summary),
     }, opts.modelChoice);
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
+    this.monitorBridge.router?.onTaskDispatched(task);
     if (ws.waitFor || ws.waitReason) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: '', waitReason: '', ...(!ws.nextWakeup ? { wakeAt: null } : {}) });
     if (opts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
     if (opts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
@@ -184,8 +172,13 @@ export class WorkstreamRuntime {
   }
   tickMonitors(nowMs?: number): Promise<number> {
     this.notices.retryChatWrites();
-    return this.monitorRunner.tick(nowMs);
+    return this.monitorBridge.tick(nowMs);
   }
+  runMonitorPlanNow(planId: string) {
+    if (!this.monitorBridge.coordinator) throw new Error('Structured monitoring not enabled');
+    return this.monitorBridge.coordinator.runPlanNow(planId);
+  }
+  getEventRouter() { return this.monitorBridge.router; }
 
   updateAndResume(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null {
     const prev = this.deps.workstreams.getWorkstream(slug);

@@ -5,17 +5,11 @@ import { projectSlug } from '../kernel/project-slug.js';
 import { parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type {
-  ArtifactStorePort,
-  ExternalActionRepo,
-  MessageRepo,
-  ProactivePort,
-  ProjectMemoryPort,
-  SkillLoaderPort,
-  TaskQueryPort,
-  WorkstreamMetaRow,
-  WorkstreamRepo,
+  ArtifactStorePort, EventInboxRepo, EventSubscriptionRepo, ExternalActionRepo, MessageRepo,
+  MonitorPlanRepo, ProactivePort, ProjectMemoryPort, SkillLoaderPort, TaskQueryPort, WorkstreamMetaRow, WorkstreamRepo,
 } from '../contracts/ports.js';
 import type { CreateWorkstreamInput, UpdateWorkstreamInput, WorkstreamActivityItem, WorkstreamDetailRecord, WorkstreamRecord } from '../contracts/workstream-types.js';
+import { buildBusinessHealth } from './service-health.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
 import type { WorkstreamContext } from './workstream-context.js';
 import { buildPlatformHealth, buildWorkstreamDiagnosis, extractRecoveryEvents } from './workstream-diagnostics.js';
@@ -35,6 +29,9 @@ export interface WorkstreamServiceDeps {
   skills: SkillLoaderPort;
   workstreamRepo: WorkstreamRepo;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  monitorRepo?: MonitorPlanRepo;
+  subscriptionRepo?: EventSubscriptionRepo;
+  eventRepo?: EventInboxRepo;
   activity?: WorkstreamActivityTracker;
   messageRepo?: MessageRepo;
   eventBus: EventBusPort;
@@ -176,14 +173,14 @@ export class WorkstreamService {
       .slice(0, 60);
     const pending = this.pendingActionsForScope(scopeId);
     const diagnosis = buildWorkstreamDiagnosis(ws, ws.platformHealth ?? [], pending, recovery);
+    const monitorPlans = this.deps.monitorRepo?.listPlans(ws.slug);
+    const subscriptions = this.deps.subscriptionRepo?.listSubscriptions(ws.slug);
+    const pendingEvents = this.deps.eventRepo?.listBySlug(ws.slug, { limit: 30 });
     return {
-      workstream: { ...ws, diagnosis },
-      scopeId,
-      chatMessages,
-      scopeSummary: scopeCtx?.summaryText || undefined,
-      scopeSummaryUpdatedAt: scopeCtx?.updatedAt,
-      activity,
-      lastMonitor: ws.monitor ? (this.deps.activity?.getLastMonitor(ws.slug) ?? null) : null,
+      workstream: { ...ws, diagnosis }, scopeId, chatMessages,
+      scopeSummary: scopeCtx?.summaryText || undefined, scopeSummaryUpdatedAt: scopeCtx?.updatedAt,
+      activity, lastMonitor: ws.monitor ? (this.deps.activity?.getLastMonitor(ws.slug) ?? null) : null,
+      monitorPlans, subscriptions, pendingEvents,
     };
   }
 
@@ -271,8 +268,14 @@ export class WorkstreamService {
     const pending = this.pendingActionsForScope(workstreamScopeId(ws.slug));
     const readTrace = this.deps.activity ? (r: WorkstreamRecord['recentRuns'][number]) => this.deps.activity!.readTaskTrace(r) : undefined;
     const platformHealth = buildPlatformHealth(ws, pending, readTrace);
+    const businessHealth = this.deps.monitorRepo && this.deps.subscriptionRepo && this.deps.eventRepo
+      ? buildBusinessHealth(
+          ws, this.deps.monitorRepo.listPlans(ws.slug), this.deps.subscriptionRepo.listSubscriptions(ws.slug),
+          this.deps.eventRepo.listPendingBySlug(ws.slug), pending,
+        )
+      : undefined;
     const diagnosis = buildWorkstreamDiagnosis(ws, platformHealth, pending, []);
-    return { ...ws, latestActivity: latest, chatMessageCount, platformHealth, diagnosis };
+    return { ...ws, latestActivity: latest, chatMessageCount, platformHealth, businessHealth, diagnosis };
   }
 }
 

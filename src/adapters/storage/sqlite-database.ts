@@ -6,10 +6,13 @@ import type {
   ArchivePort,
   ArtifactStorePort,
   EvolutionRepo,
+  EventInboxRepo,
+  EventSubscriptionRepo,
   ExternalActionRepo,
   MaintenancePort,
   MemoryIndexRepo,
   MessageRepo,
+  MonitorPlanRepo,
   ProactiveRepo,
   ResourceLockRepo,
   TaskRepo,
@@ -21,8 +24,10 @@ import { SqliteActionStore } from './sqlite-action-store.js';
 import { SqliteArtifactStore, readDbStats } from './sqlite-artifacts.js';
 import { rewriteInlineImageLinks } from './inline-media.js';
 import { SqliteChatStore } from './sqlite-chat-store.js';
+import { SqliteEventStore } from './sqlite-event-store.js';
 import { SqliteEvolutionStore } from './sqlite-evolution-store.js';
 import { SqliteMemoryStore } from './sqlite-memory-store.js';
+import { SqliteMonitorStore } from './sqlite-monitor-store.js';
 import { getSchemaVersion, runSqliteMigrations } from './sqlite-migrations.js';
 import { SqliteProactiveStore } from './sqlite-proactive-store.js';
 import { SqliteRuntimeStore } from './sqlite-runtime-store.js';
@@ -45,6 +50,9 @@ export interface SqliteStorageBundle {
   evolution: EvolutionRepo;
   workstreams: WorkstreamRepo;
   schedule: WorkstreamScheduleRepo;
+  monitors: MonitorPlanRepo;
+  subscriptions: EventSubscriptionRepo;
+  events: EventInboxRepo;
   artifacts: ArtifactStorePort;
   archive: ArchivePort;
   maintenance: MaintenancePort;
@@ -116,6 +124,8 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     getDbStats: () => readDbStats(db, dbPath),
   };
 
+  const monitorStore = new SqliteMonitorStore(db);
+  const eventStore = new SqliteEventStore(db);
   return {
     messages: new SqliteChatStore(db),
     tasks: new SqliteTaskStore(db, (scope, key) => archive.findCompleted(scope, key)),
@@ -128,6 +138,9 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     evolution: new SqliteEvolutionStore(db),
     workstreams: new SqliteWorkstreamStore(db),
     schedule: new SqliteWorkstreamSchedule(db),
+    monitors: monitorStore,
+    subscriptions: monitorStore,
+    events: eventStore,
     artifacts,
     archive,
     maintenance,

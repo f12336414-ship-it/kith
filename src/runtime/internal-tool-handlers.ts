@@ -6,6 +6,7 @@ import type {
   InternalToolHandlers,
   LoginPromptPort,
   MemoryToolPort,
+  MonitorPlanRepo,
   ProactivePort,
   ToolExecutionContext,
   SandboxPort,
@@ -21,6 +22,7 @@ import { redactSecrets } from '../kernel/dlp.js';
 import type { PlatformStep } from '../contracts/types.js';
 import type { ExternalActionGuard } from './external-action-guard.js';
 import { resolveSafeSandboxWorkDir } from './permission-paths.js';
+import { resolveMonitorCommand } from './workstream-protocol.js';
 
 export interface ToolHandlerDeps {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;
@@ -37,6 +39,7 @@ export interface ToolHandlerDeps {
   email?: EmailPort;
   contextLookup?: ContextLookupPort;
   actionGuard?: ExternalActionGuard;
+  monitorRepo?: MonitorPlanRepo;
   getActiveWorkstreamSlug?: () => string | undefined;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
     Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void }>;
@@ -216,6 +219,25 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
             return authorized(ctx, 'kith_action_reconcile', input, async () => deps.actionGuard!.finish(input, owner, 'uncertain'));
           },
           actionList: async (query) => deps.actionGuard!.list(query),
+        }
+      : {}),
+    ...(deps.monitorRepo
+      ? {
+          monitorListPlans: async ({ slug }) => ({ plans: deps.monitorRepo!.listPlans(slug) }),
+          monitorSavePlan: async (input, ctx) => {
+            const origin = scope(ctx);
+            const targetSlug = projectSlug(input.slug);
+            if (origin.startsWith('ws:') && workstreamScopeId(targetSlug) !== origin) {
+              throw new Error('只能管理当前工位的监控计划');
+            }
+            if (input.kind === 'l2_script' && !resolveMonitorCommand(input.target)) {
+              throw new Error('巡检脚本路径无效');
+            }
+            if (input.kind === 'builtin_email' && !input.target.startsWith('builtin:email')) {
+              throw new Error('邮箱巡检目标必须以 builtin:email 开头');
+            }
+            return { ok: true, plan: deps.monitorRepo!.upsertPlan({ ...input, slug: targetSlug }) };
+          },
         }
       : {}),
   };

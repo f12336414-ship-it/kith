@@ -83,6 +83,13 @@ export class WslDockerSandbox implements SandboxPort {
       '--cpus', config.cpus, '--memory', config.memory, '--pids-limit', String(config.pidsLimit),
     ];
     if (!req.allowNetwork) createArgs.push('--network=none');
+    if (req.env) {
+      for (const [k, v] of Object.entries(req.env)) {
+        if (/^KITH_MONITOR_[A-Z0-9_]+$/.test(k) && typeof v === 'string') {
+          createArgs.push('-e', `${k}=${v}`);
+        }
+      }
+    }
     if (req.readOnlyMounts?.length) {
       for (const mount of req.readOnlyMounts) {
         if (!SAFE_CONTAINER_DIR_RE.test(mount.containerDir) || mount.containerDir.includes('..')) {

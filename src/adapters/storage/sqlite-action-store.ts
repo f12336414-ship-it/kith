@@ -19,6 +19,7 @@ function mapActionRow(row: Record<string, unknown>): ExternalActionRecord {
     contentHash: String(row.content_hash),
     title: typeof row.title === 'string' ? row.title : undefined,
     targetHint: typeof row.target_hint === 'string' ? row.target_hint : undefined,
+    targetKey: typeof row.target_key === 'string' ? row.target_key : undefined,
     status: String(row.status) as ExternalActionStatus,
     externalId: typeof row.external_id === 'string' ? row.external_id : undefined,
     externalUrl: typeof row.external_url === 'string' ? row.external_url : undefined,
@@ -52,15 +53,24 @@ export class SqliteActionStore implements ExternalActionRepo {
          AND status IN ('reserved', 'uncertain', 'confirmed')
        LIMIT 1`
     );
+    const findTargetStmt = this.db.prepare(
+      `SELECT * FROM external_actions
+       WHERE platform = ? AND account = ? AND action_type = ? AND target_key = ?
+         AND status IN ('reserved', 'uncertain', 'confirmed')
+       LIMIT 1`
+    );
     const insStmt = this.db.prepare(
       `INSERT INTO external_actions
-       (id, task_id, scope_id, platform, account, action_type, content_hash, title, target_hint, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`
+       (id, task_id, scope_id, platform, account, action_type, content_hash, title, target_hint, target_key, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`
     );
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      const active = findStmt.get(entry.platform, entry.account, entry.actionType, entry.contentHash) as Record<string, unknown> | undefined;
+      const targetDup = entry.targetKey
+        ? (findTargetStmt.get(entry.platform, entry.account, entry.actionType, entry.targetKey) as Record<string, unknown> | undefined)
+        : undefined;
+      const active = targetDup ?? (findStmt.get(entry.platform, entry.account, entry.actionType, entry.contentHash) as Record<string, unknown> | undefined);
       if (active) {
         this.db.exec('COMMIT;');
         const existing = mapActionRow(active);
@@ -82,6 +92,7 @@ export class SqliteActionStore implements ExternalActionRepo {
         entry.contentHash,
         entry.title ?? null,
         entry.targetHint ?? null,
+        entry.targetKey ?? null,
         now,
         now
       );

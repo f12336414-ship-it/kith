@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { MIGRATION_V8_INDEXES_SQL, MIGRATION_V8_TABLES_SQL } from './sqlite-monitoring-schema.js';
 import { SCHEMA_SQL, storedTaskScope } from './sqlite-schema.js';
 
 interface MigrationContext {
@@ -176,6 +177,22 @@ const MIGRATIONS: SqliteMigration[] = [
         ALTER TABLE lessons ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE lessons ADD COLUMN last_outcome_at TEXT;
       `);
+    },
+  },
+  {
+    version: 8,
+    name: 'event_driven_workstream_monitoring',
+    apply(db) {
+      db.exec(MIGRATION_V8_TABLES_SQL);
+      const actCols = db.prepare('PRAGMA table_info(workstream_actions);').all() as Array<Record<string, unknown>>;
+      if (!actCols.some((c) => String(c.name) === 'priority')) {
+        db.exec('ALTER TABLE workstream_actions ADD COLUMN priority INTEGER NOT NULL DEFAULT 2;');
+      }
+      const extCols = db.prepare('PRAGMA table_info(external_actions);').all() as Array<Record<string, unknown>>;
+      if (!extCols.some((c) => String(c.name) === 'target_key')) {
+        db.exec('ALTER TABLE external_actions ADD COLUMN target_key TEXT;');
+      }
+      db.exec(MIGRATION_V8_INDEXES_SQL);
     },
   },
 ];

@@ -209,6 +209,7 @@ export interface PendingWorkAction {
   slug: string;
   key: string;
   dueAt: number;
+  priority?: number;
   payloadJson: string;
 }
 

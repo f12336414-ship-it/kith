@@ -1,4 +1,5 @@
 import type { EmailInboxCursor, EmailPort } from '../contracts/email-types.js';
+import type { EventPriority, EventSubscriptionRecord, IngestEventInput } from '../contracts/monitoring-types.js';
 import type { ProactiveRepo } from '../contracts/repo-ports.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
@@ -13,6 +14,7 @@ export interface BuiltinEmailMonitorResult {
   notifyTitle?: string;
   notifyBody?: string;
   acknowledge?: () => void;
+  matchedEvents?: IngestEventInput[];
   data?: {
     accounts: string[];
     newCount: number;
@@ -27,6 +29,85 @@ export interface BuiltinEmailMonitorResult {
       snippet?: string;
     }>;
     errors: string[];
+  };
+}
+
+const BLOG_COMMENT_RE = /\[博客评论通知\]|博客园.*评论|cnblogs.*comment|csdn.*评论|掘金.*评论|juejin.*comment/i;
+const X_INTERACT_RE = /(?:twitter|x\.com|@[\w]+).*(?:replied|mentioned|liked|quoted|回复|提及|点赞)/i;
+const AUTH_ALERT_RE = /(?:登录态失效|重新登录|异地登录|账号安全|session expired|captcha|verify account)/i;
+
+function detectPlatform(text: string): string | undefined {
+  if (/cnblogs|博客园/i.test(text)) return 'cnblogs';
+  if (/csdn/i.test(text)) return 'csdn';
+  if (/juejin|掘金/i.test(text)) return 'juejin';
+  if (/twitter|x\.com/i.test(text)) return 'x';
+  if (/douyin|抖音/i.test(text)) return 'douyin';
+  return undefined;
+}
+
+function extractCommentBusinessKey(platform: string | undefined, text: string): string | undefined {
+  if (!platform) return undefined;
+  const cnblogsAnchor = /cnblogs\.com\/[^/]+\/p\/(\d+)#(\d+)/i.exec(text);
+  if (cnblogsAnchor) return `cnblogs:comment:${cnblogsAnchor[2]}`;
+  const hashComment = /(?:comment[_-]?id|评论\s*id|#)\s*[:=#]?\s*(\d{5,})/i.exec(text);
+  if (hashComment) return `${platform}:comment:${hashComment[1]}`;
+  const postOnly = /(?:post\/|article\/details\/|p\/)(\d{5,})/i.exec(text);
+  if (postOnly) return `${platform}:post:${postOnly[1]}`;
+  return undefined;
+}
+
+export function matchEmailBusinessEvent(
+  msg: { accountId: string; accountEmail: string; uid: number; subject: string; from: string; date?: string; snippet?: string },
+  subscriptions: readonly EventSubscriptionRecord[] = [],
+): IngestEventInput | null {
+  const hay = `${msg.from}\n${msg.subject}\n${msg.snippet ?? ''}`;
+  let eventType: string | undefined;
+  let platform = detectPlatform(hay);
+  let priority: EventPriority = 1;
+
+  if (BLOG_COMMENT_RE.test(hay)) {
+    eventType = 'comment.notification';
+    platform = platform ?? 'cnblogs';
+  } else if (X_INTERACT_RE.test(hay)) {
+    eventType = 'social.interaction';
+    platform = platform ?? 'x';
+  } else if (AUTH_ALERT_RE.test(hay) && platform) {
+    eventType = 'auth.alert';
+    priority = 0;
+  } else {
+    for (const sub of subscriptions) {
+      if (!sub.enabled || sub.source !== 'email' || !sub.matchPattern) continue;
+      try {
+        if (new RegExp(sub.matchPattern, 'i').test(hay)) {
+          eventType = sub.eventType;
+          platform = platform ?? sub.platform;
+          priority = sub.priority;
+          break;
+        }
+      } catch {}
+    }
+  }
+  if (!eventType) return null;
+  const businessKey = eventType === 'comment.notification' ? extractCommentBusinessKey(platform, hay) : undefined;
+  return {
+    source: 'email',
+    sourceAccount: msg.accountEmail,
+    eventType,
+    platform,
+    rawEventId: `email:${msg.accountId}:uid:${msg.uid}`,
+    businessKey,
+    priority,
+    title: msg.subject || `[${eventType}] 邮件事件`,
+    summary: `来自 ${msg.from || '未知发件人'} 的 ${platform ?? '平台'} 通知：${msg.subject || '(无主题)'}`.slice(0, 300),
+    payload: {
+      accountId: msg.accountId,
+      accountEmail: msg.accountEmail,
+      uid: msg.uid,
+      from: msg.from,
+      subject: msg.subject,
+      date: msg.date,
+      snippet: msg.snippet,
+    },
   };
 }
 
@@ -94,7 +175,8 @@ export async function runBuiltinEmailMonitor(
   slug: string,
   monitorSpec: string,
   email: EmailPort | undefined,
-  proactiveRepo: ProactiveRepo
+  proactiveRepo: ProactiveRepo,
+  subscriptions: readonly EventSubscriptionRecord[] = [],
 ): Promise<BuiltinEmailMonitorResult> {
   if (!email) {
     return { ok: false, triggered: false, summary: '邮箱服务未就绪，无法执行原生邮箱巡检' };
@@ -147,14 +229,26 @@ export async function runBuiltinEmailMonitor(
   const accountEmails = configured.map((a) => a.email);
   const note = recovered.length ? '（' + recovered.join('；') + '）' : '';
   if (newMessages.length > 0) {
+    const matchedEvents: IngestEventInput[] = [];
+    let hasUnmatchedHumanMail = false;
+    for (const m of newMessages) {
+      const matched = matchEmailBusinessEvent(m, subscriptions);
+      if (matched) matchedEvents.push(matched);
+      else if (!isLowValueAutomatedEmail(m)) hasUnmatchedHumanMail = true;
+    }
     const preview = newMessages.slice(0, 2).map((m) => `${m.accountEmail}: ${m.subject || '(无主题)'}`).join('；');
-    const shouldWakeWorker = newMessages.some((m) => !isLowValueAutomatedEmail(m));
-    const suffix = shouldWakeWorker ? '' : '（自动/账单类邮件，已 0-Token 直推，免唤醒后台模型）';
+    const shouldWakeWorker = hasUnmatchedHumanMail || (matchedEvents.length > 0 && subscriptions.length === 0);
+    const suffix = matchedEvents.length > 0 && !hasUnmatchedHumanMail
+      ? `（命中 ${matchedEvents.length} 条订阅业务事件，直接路由至目标工位）`
+      : shouldWakeWorker
+        ? ''
+        : '（自动/账单类邮件，已 0-Token 直推，免唤醒后台模型）';
     return {
       ok: !errors.length,
       failedAccounts,
       triggered: true,
       shouldWakeWorker,
+      matchedEvents,
       summary: `发现 ${newMessages.length} 封新邮件（${preview}）${suffix}${note}`,
       notifyTitle: `📧 收到 ${newMessages.length} 封新邮件`,
       notifyBody: formatNotifyBody(newMessages),

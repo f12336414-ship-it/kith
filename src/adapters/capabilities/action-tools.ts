@@ -24,6 +24,7 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
           title: { type: 'string', optional: true, description: 'Optional article title or subject' },
           mediaKeys: { type: 'string_array', min: 1, optional: true, description: 'Optional attached image/media filenames or hashes' },
           targetHint: { type: 'string', optional: true, description: 'Optional target URL/recipient hint' },
+          targetKey: { type: 'string', optional: true, description: 'Business uniqueness key (e.g. comment:5432771) to block duplicate replies' },
         },
         (p, ctx) => fn(p as unknown as ExternalActionReserveInput, ctx)
       )

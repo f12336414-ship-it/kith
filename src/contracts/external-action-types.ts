@@ -10,6 +10,7 @@ export interface ExternalActionRecord {
   contentHash: string;
   title?: string;
   targetHint?: string;
+  targetKey?: string;
   status: ExternalActionStatus;
   externalId?: string;
   externalUrl?: string;
@@ -26,6 +27,7 @@ export interface ExternalActionReserveInput {
   title?: string;
   mediaKeys?: string[];
   targetHint?: string;
+  targetKey?: string;
   taskId?: string;
   scopeId?: string;
 }

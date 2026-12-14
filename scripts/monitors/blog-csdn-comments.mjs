@@ -1,0 +1,104 @@
+#!/usr/bin/env node
+import { pathToFileURL } from 'node:url';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
+
+function parseConfig() {
+  try {
+    return JSON.parse(process.env.KITH_MONITOR_CONFIG || '{}');
+  } catch {
+    return {};
+  }
+}
+
+function parseCursor() {
+  try {
+    const raw = process.env.KITH_MONITOR_CURSOR || '';
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function fetchJson(url, referer) {
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(8000),
+    headers: { 'User-Agent': UA, ...(referer ? { Referer: referer } : {}) },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function runCsdnProbe({ username, cursor = parseCursor(), fetchImpl = fetchJson } = {}) {
+  const cfg = parseConfig();
+  const user = (username || cfg.username || '').trim();
+  if (!user) return { ok: false, error: 'Missing CSDN username in configJson' };
+
+  const listData = await fetchImpl(
+    `https://blog.csdn.net/community/home-api/v1/get-business-list?page=1&size=20&businessType=blog&username=${encodeURIComponent(user)}`,
+    `https://blog.csdn.net/${encodeURIComponent(user)}`
+  );
+  const articles = Array.isArray(listData?.data?.list) ? listData.data.list : [];
+  const seen = new Set(Array.isArray(cursor.seenIds) ? cursor.seenIds.map(String) : []);
+  const initialized = Boolean(cursor.initialized);
+  const nextSeen = new Set(seen);
+  const events = [];
+
+  for (const art of articles.slice(0, 12)) {
+    const articleId = String(art.articleId || '');
+    if (!articleId) continue;
+    const cmtData = await fetchImpl(
+      `https://blog.csdn.net/phoenix/web/v1/comment/list/${encodeURIComponent(articleId)}?page=1&size=20`,
+      art.url || `https://blog.csdn.net/${user}/article/details/${articleId}`
+    );
+    const items = Array.isArray(cmtData?.data?.list) ? cmtData.data.list : [];
+    for (const row of items) {
+      const info = row.info || row;
+      const cid = String(info.commentId || '');
+      if (!cid) continue;
+      nextSeen.add(cid);
+      const author = String(info.userName || '');
+      if (!initialized || seen.has(cid) || author.toLowerCase() === user.toLowerCase()) continue;
+      events.push({
+        eventType: 'comment.new',
+        platform: 'csdn',
+        rawEventId: `csdn:${articleId}:${cid}`,
+        businessKey: `csdn:comment:${cid}`,
+        title: `CSDN 新评论 · ${(art.title || articleId).slice(0, 48)}`,
+        summary: `${info.nickName || author} 在《${art.title || articleId}》评论：${String(info.content || '').slice(0, 160)}`,
+        payload: {
+          articleId,
+          articleTitle: art.title,
+          articleUrl: art.url,
+          commentId: cid,
+          author,
+          nickName: info.nickName,
+          content: info.content,
+          postTime: info.postTime,
+        },
+      });
+    }
+  }
+
+  const nextCursor = JSON.stringify({ initialized: true, seenIds: [...nextSeen].slice(-300) });
+  return {
+    ok: true,
+    changed: events.length > 0,
+    cursor: nextCursor,
+    events,
+    summary: !initialized
+      ? `已建立 CSDN ${articles.length} 篇文章评论基线`
+      : events.length > 0
+        ? `发现 ${events.length} 条 CSDN 新评论`
+        : `CSDN 巡检 ${articles.length} 篇文章，暂无新评论`,
+  };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runCsdnProbe()
+    .then((out) => console.log(JSON.stringify(out)))
+    .catch((err) => {
+      console.log(JSON.stringify({ ok: false, error: err?.message || String(err) }));
+      process.exitCode = 1;
+    });
+}

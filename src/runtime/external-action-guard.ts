@@ -82,6 +82,11 @@ export class ExternalActionGuard {
     if (!platform || !account || !actionType || !input.content.trim()) {
       throw new Error('platform, account, actionType, and non-empty content are required.');
     }
+    let targetKey = input.targetKey?.trim().toLowerCase() || undefined;
+    if (!targetKey && (actionType === 'reply' || actionType === 'comment_reply') && input.targetHint) {
+      const m = /(?:comment[_-]?id[:=]?|#)([a-zA-Z0-9_-]{4,})/i.exec(input.targetHint);
+      if (m) targetKey = `comment:${m[1].toLowerCase()}`;
+    }
     return this.deps.repo.reserve({
       id: `act_${randomUUID().slice(0, 12)}`,
       taskId: input.taskId,
@@ -92,6 +97,7 @@ export class ExternalActionGuard {
       contentHash: computeExternalActionHash(input),
       title: input.title ? redactSecrets(input.title.trim()).slice(0, 200) : undefined,
       targetHint: input.targetHint ? redactSecrets(input.targetHint.trim()).slice(0, 200) : undefined,
+      targetKey,
     });
   }
 

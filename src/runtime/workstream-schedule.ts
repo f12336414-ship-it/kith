@@ -1,5 +1,6 @@
 import type { ModelChoice } from '../contracts/model-types.js';
 import type { EventBusPort } from '../contracts/events.js';
+import type { EventPriority } from '../contracts/monitoring-types.js';
 import type { WorkstreamScheduleRepo } from '../contracts/ports.js';
 import { redactJson } from '../kernel/dlp.js';
 
@@ -13,6 +14,7 @@ export interface WorkstreamTriggerOptions {
   source: WorkstreamTriggerSource;
   summary: string;
   data?: unknown;
+  priority?: EventPriority;
   autonomyLimit?: string;
   burstTurn?: number;
   retryCount?: number;
@@ -21,6 +23,27 @@ export interface WorkstreamTriggerOptions {
   modelChoice?: ModelChoice;
   recoveryMode?: RecoveryMode;
   halfOpenAttempt?: number;
+}
+
+const SOURCE_PRIORITY: Record<WorkstreamTriggerSource, EventPriority> = {
+  user: 0,
+  login: 0,
+  capability: 0,
+  signal: 1,
+  monitor: 1,
+  webhook: 1,
+  retry: 1,
+  continue: 2,
+  wakeup: 2,
+  half_open: 3,
+};
+
+const AGING_WINDOW_MS = 30 * 60_000;
+
+function effectivePriority(priority: number | undefined, dueAt: number, now: number): number {
+  const base = priority ?? 2;
+  const ageSteps = Math.max(0, Math.floor((now - dueAt) / AGING_WINDOW_MS));
+  return Math.max(0, base - Math.min(2, ageSteps));
 }
 
 export class WorkstreamSchedule {
@@ -56,7 +79,8 @@ export class WorkstreamSchedule {
   }
 
   enqueue(slug: string, key: string, options: WorkstreamTriggerOptions, dueAt = Date.now()): void {
-    this.repo.enqueueAction({ slug, key, dueAt, payloadJson: redactJson(options) }, options.source);
+    const priority = options.priority ?? SOURCE_PRIORITY[options.source] ?? 2;
+    this.repo.enqueueAction({ slug, key, dueAt, priority, payloadJson: redactJson(options) }, options.source);
     this.drain();
   }
 
@@ -72,11 +96,13 @@ export class WorkstreamSchedule {
       next = Math.min(next, now + 15_000);
     };
     try {
-      for (const item of this.repo.pendingActions()) {
-        if (item.dueAt > now) {
-          next = Math.min(next, item.dueAt);
-          break;
-        }
+      const pending = this.repo.pendingActions();
+      const futureDue = pending.filter((i) => i.dueAt > now).map((i) => i.dueAt);
+      if (futureDue.length > 0) next = Math.min(next, ...futureDue);
+      const due = pending
+        .filter((i) => i.dueAt <= now)
+        .sort((a, b) => effectivePriority(a.priority, a.dueAt, now) - effectivePriority(b.priority, b.dueAt, now) || a.dueAt - b.dueAt);
+      for (const item of due) {
         if (blocked.has(item.slug)) continue;
         try {
           const opts = JSON.parse(item.payloadJson) as WorkstreamTriggerOptions;

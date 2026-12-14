@@ -23,6 +23,7 @@ import { createChatTaskRoutes } from './adapters/channels/web-routes-chat-tasks.
 import { EmailAccounts } from './adapters/config/email-accounts.js';
 import { createEmailRoutes } from './adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from './adapters/channels/web-routes-knowledge.js';
+import { createMonitoringRoutes } from './adapters/channels/web-routes-monitoring.js';
 import { createOpsRoutes } from './adapters/channels/web-routes-ops.js';
 import { inspectAuthStatus, probeUpstreamNetwork } from './adapters/config/auth-inspector.js';
 import { OAuthManager } from './adapters/config/oauth-manager.js';
@@ -100,20 +101,17 @@ async function bootstrap(): Promise<void> {
     (scope, payload, once) => models.pinTask(scope, payload, once));
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, storage.evolution, sandbox, eventBus);
   const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus);
-  const workstreamActivity = new WorkstreamActivityTracker({
-    eventBus, artifacts: storage.artifacts, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
-  });
+  const workstreamActivity = new WorkstreamActivityTracker({ eventBus, artifacts: storage.artifacts, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null });
   workstreamActivity.start();
-  const workstreams = new WorkstreamService({
-    memory, artifacts: storage.artifacts, tasks, proactive, skills: skillLoader,
-    workstreamRepo: storage.workstreams, actionRepo: storage.actions, activity: workstreamActivity, messageRepo: storage.messages, eventBus,
-  });
+  const workstreams = new WorkstreamService({ memory, artifacts: storage.artifacts, tasks, proactive, skills: skillLoader,
+    workstreamRepo: storage.workstreams, actionRepo: storage.actions, monitorRepo: storage.monitors,
+    subscriptionRepo: storage.subscriptions, eventRepo: storage.events, activity: workstreamActivity, messageRepo: storage.messages, eventBus });
   tasks.reconcileOnStartup();
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime: WorkstreamRuntime = new WorkstreamRuntime({
     workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, taskRepo: storage.tasks, actionRepo: storage.actions,
-    proactive, messageRepo: storage.messages,
-    schedule: storage.schedule, proactiveRepo: storage.proactive,
+    monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events,
+    proactive, messageRepo: storage.messages, schedule: storage.schedule, proactiveRepo: storage.proactive,
     sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, eventBus,
     failoverModel: (pin, reason, scopeId) => models.reportConnectionLimit(pin.connectionId, reason, scopeId, Boolean(pin.requiresBrowser)),
   });
@@ -150,7 +148,7 @@ async function bootstrap(): Promise<void> {
       workspaceDir: WORKSPACE_DIR, workstreams, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller),
       reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
-      email: emailService, contextLookup: chatContext, actionGuard, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
+      email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     }), {
       workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier,
@@ -179,10 +177,8 @@ async function bootstrap(): Promise<void> {
   });
   invalidateChatScope = (s) => chatLane.invalidateScope(s);
 
-  const loginResume = new LoginResumeCoordinator({
-    eventBus, wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id), hasLoginWaiter: (site, scope) => workstreamRuntime.hasLoginWaiter(site, scope),
-    sendChatMessage: (text, scopeId) => chatLane.sendMessage(text, { scopeId }),
-  });
+  const loginResume = new LoginResumeCoordinator({ eventBus, wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id),
+    hasLoginWaiter: (site, scope) => workstreamRuntime.hasLoginWaiter(site, scope), sendChatMessage: (text, scopeId) => chatLane.sendMessage(text, { scopeId }) });
   loginResume.start();
   const taskCompletion = new TaskCompletionCoordinator({
     eventBus, outbox: storage.tasks, readArtifact: (file) => storage.maintenance.readArtifact(file),
@@ -263,6 +259,8 @@ async function bootstrap(): Promise<void> {
     }),
     createOpsRoutes({ proactive, evolution, billing, getStatus, maintenance: storage.maintenance, archive: storage.archive, doctor, backup, observability, observabilityUi }),
     createModelRoutes(models),
+    createMonitoringRoutes({ monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events,
+      getDetail: (s) => workstreams.getWorkstreamDetail(s), runPlanNow: (id) => workstreamRuntime.runMonitorPlanNow(id) }),
     createAuthSettingsRoutes({
       settings, auth: authService, externalMcps, localTools, previewPolicy: (...args) => review.preview(...args),
       updateSettings: patch => updateRuntimeSettings(patch, { settings, chatLane, signalWatcher, qqBotChannel, weixinChannel }),
