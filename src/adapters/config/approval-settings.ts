@@ -33,9 +33,6 @@ const schema = z.strictObject({
       if (!appliesToTarget(key as RuleId, t)) ctx.addIssue({ code: 'custom', message: '规则不适用于该目标' });
     }
   }
-  for (const row of [v.defaults, ...Object.values(v.scopes), ...(v.targets ?? []).filter(t => !t.account).map(t => t.rules)]) {
-    if (row.publish === 'allow' || row.reply === 'allow') ctx.addIssue({ code: 'custom', message: '放行需要指定账号' });
-  }
 });
 
 export function approvalSettings(input: unknown): ApprovalPolicy {

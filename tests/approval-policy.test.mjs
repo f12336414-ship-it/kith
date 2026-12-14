@@ -61,8 +61,10 @@ test('Inspection is side-effect free only for verified inputs. Mandatory control
     assert.notEqual(decideTaskPermission(command(cmd)).decision, 'allow', cmd);
   }
   const ctx = { policy: policy(), fullWorkstream: true };
-  ctx.policy.defaults.unverifiedShell = 'allow';
-  assert.equal(decideTaskPermission(command('custom-script foo'),ctx).decision, 'deny');
+  ctx.policy.defaults.protected = 'allow';
+  assert.equal(decideTaskPermission(command('cat .env'),ctx).decision, 'deny');
+  const allowShell = { ...ctx, policy: { ...policy(), defaults: { ...policy().defaults, unverifiedShell: 'allow' } } };
+  assert.equal(decideTaskPermission(command('custom-script foo'),allowShell).decision, 'allow');
   for (const req of [command('sudo reboot'),command('git push origin master'),command('touch /etc/example'),tool('task_budget'),
     tool('kith_send_email'),tool('kith_register_l2_tool'),tool('kith_sandbox_exec',{command:'ls',allowNetwork:false})]) {
     assert.equal(decideTaskPermission(req,ctx).decision,'ask');
@@ -125,22 +127,25 @@ test('Policy persists, rejects stale saves, invalid scopes, unsafe grants and un
   }
   const {policy:previous,rules}=await request('GET');
   assert.deepEqual(previous,DEFAULT_APPROVALS);
-  assert.ok(!rules.unverifiedShell.choices.includes('allow'));
+  assert.ok(rules.unverifiedShell.choices.includes('allow'));
+  assert.ok(!rules.protected.choices.includes('allow'));
   const next=policy();
   next.scopes['ws:alpha']={workspaceWrite:'deny'};
   assert.deepEqual((await request('PUT',{previous,policy:next})).policy,next);
   assert.deepEqual(new SettingsStore(dir).get().approvals,next);
   await assert.rejects(request('PUT',{previous,policy:previous}),{statusCode:409});
   await assert.rejects(request('PUT',{approvals:previous},'/api/settings'),{statusCode:400});
-  for(const patch of [{defaults:{...next.defaults,unverifiedShell:'allow'}},{scopes:{'ws:../main':{}}},
-    {scopes:{main:{install:'allow'}}},{scopes:{main:{shellRead:'anything'}}},{confirm:'allow'}]){
+  for(const patch of [{defaults:{...next.defaults,protected:'allow'}},{scopes:{'ws:../main':{}}},
+    {scopes:{main:{protected:'allow'}}},{scopes:{main:{shellRead:'anything'}}},{confirm:'allow'}]){
     await assert.rejects(request('PUT',{previous:next,policy:{...next,...patch}}),{statusCode:400});
   }
   assert.deepEqual(settings.get().approvals,next);
   assert.deepEqual(new SettingsStore(dir).get().approvals,next);
-  const douyinAllow={...next,scopes:{...next.scopes,'ws:douyin-ops':{sandbox:'allow'}}};
+  const douyinAllow={...next,scopes:{...next.scopes,'ws:douyin-ops':{sandbox:'allow',unverifiedShell:'allow',install:'allow',mail:'allow',restricted:'allow'}}};
   const savedAllow=(await request('PUT',{previous:next,policy:douyinAllow})).policy;
   assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'fc-list'}),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'allow');
+  assert.equal(decideTaskPermission(tool('kith_register_l2_tool'),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'allow');
+  assert.equal(decideTaskPermission(tool('kith_send_email'),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'allow');
   assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'fc-list'}),{scopeId:'main',policy:savedAllow}).decision,'ask');
   assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'cat .env'}),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'deny');
 });

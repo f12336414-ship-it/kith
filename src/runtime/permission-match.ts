@@ -47,7 +47,7 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
   let source = config?.source ?? (full ? '工位全授权' : '系统默认');
   let decision: PermissionMode = config?.rules?.[key] ?? (full ? 'allow' : RULES[key].initial);
   if (!RULES[key].choices.some(v => v === decision)) return fixed('deny');
-  if (isPublish(key) && decision === 'allow' && (!t.account || !t.platform || t.limited || (config && !config.account))) {
+  if (isPublish(key) && decision === 'allow' && !config && (!t.account || !t.platform || t.limited)) {
     decision = 'ask';
     source = t.limited ? '工位授权限制' : '需指定平台账号';
   }

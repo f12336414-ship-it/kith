@@ -70,10 +70,10 @@ test('Settings and execution share mandatory floors, exact target keys and separ
     assert.notEqual(matchPermissions({scopeId:'main',rules:[key]}, {...p,defaults:{[key]:'allow'}}).decision,'allow');
   }
   for(const patch of [
-    {scopes:{main:{publish:'allow'}}},{notifications:{main:{mail:'never'}}},
+    {defaults:{protected:'allow'}},{notifications:{main:{mail:'never'}}},
     {notifications:{'ws:../alpha':{mail:'push'}}},{targets:[{...target,rules:{sandbox:'deny'}}]},
     {targets:[{...target,rules:{publicRead:'ask'}}]},{targets:[{...target,rules:{}},{...target,rules:{reply:'allow'}}]},
-    {targets:[{...target,account:'@Me',rules:{}}]},{targets:[{...target,account:undefined,rules:{reply:'allow'}}]},
+    {targets:[{...target,account:'@Me',rules:{}}]},
     {targets:[{...target,scopeId:'',rules:{publish:'allow'}}]},{targets:[{...target,rules:{mail:'deny'}}]},
   ])assert.throws(()=>approvalSettings({...p,...patch}));
   p.defaults.publish='deny';
@@ -89,7 +89,8 @@ test('Settings and execution share mandatory floors, exact target keys and separ
   assert.equal(reserve({platform:'cnblogs'}).decision,'ask');
   assert.equal(reserve({}, {scopeId:'ws:beta'}).decision,'deny');
   assert.equal(reserve({actionType:'reply'}).notification,'digest');
-  assert.equal(reserve({}, {limited:true}).decision,'ask');
+  assert.equal(reserve({}, {limited:true}).decision,'allow');
+  assert.equal(reserve({account:'@other'}, {scopeId:'ws:beta',policy:policy(),limited:true,fullWorkstream:false}).decision,'ask');
   assert.equal(reserve({}, {readOnly:true}).decision,'deny');
   assert.equal(reserve({actionType:'other'}).decision,'ask');
   assert.equal(decide(tool('kith_action_reserve',post),{fullWorkstream:true}).decision,'allow');
@@ -163,13 +164,20 @@ test('Scope consent is stored only on the server-selected target. Restricted or 
   assert.deepEqual(next.targets,[{...target,rules:{publish:'allow'}}]);
   assert.equal(decide(tool('kith_action_reserve',{...post,account:'@you'}),{policy:next}).decision,'ask');
   next.defaults.shellRead='ask';h.save(next);
-  for(const op of [command('date && touch x'),tool('task_budget'),tool('kith_send_email'),tool('kith_register_l2_tool')]){
-    const r=h.run(op);await until(h.pending);
+  {
+    const r=h.run(command('date && touch x'));await until(h.pending);
     const id=h.pending().id;
     assert.equal(h.pending().explanation.reusable,false);
     await assert.rejects(h.api('/api/approvals/'+id+'/resolve',{decision:'approved',grant:'scope'}),{statusCode:409});
     h.gate.resolve(id,'denied');
     assert.equal((await r).optionId,'reject_once');
+  }
+  for(const op of [tool('task_budget'),tool('kith_send_email'),tool('kith_register_l2_tool')]){
+    const r=h.run(op);await until(h.pending);
+    const id=h.pending().id;
+    assert.equal(h.pending().explanation.reusable,true);
+    await h.api('/api/approvals/'+id+'/resolve',{decision:'approved',grant:'scope'});
+    assert.equal((await r).optionId,'allow_once');
   }
 });
 
@@ -258,7 +266,8 @@ test('Preview is read-only, reports before/after and corrupt legacy rows, and ne
   assert.equal(h.store.approvals.listAll().length,5);
   await assert.rejects(h.api(endpoint,{...body,previous:next}),{statusCode:409});
   await assert.rejects(h.api(endpoint,{...body,selection:{scopeId:'ws:../alpha'}}),{statusCode:400});
-  await assert.rejects(h.api(endpoint,{...body,policy:{...p,defaults:{unlock:'allow'}}}),{statusCode:400});
+  await assert.rejects(h.api(endpoint,{...body,policy:{...p,defaults:{protected:'allow'}}}),{statusCode:400});
+  assert.equal((await h.api(endpoint,{...body,policy:{...p,defaults:{unlock:'allow'}}})).effective.unlock.decision,'allow');
   const later=h.run(command('date'));await until(h.pending);
   h.gate.resolve(h.pending().id,'denied');await later;
   assert.equal((await h.api(endpoint,body)).suggestions.length,0);
@@ -276,7 +285,8 @@ test('Permission editor drops empty overrides, escapes untrusted summaries and h
   assert.deepEqual(draft,policy());
   const effective={decision:'ask',source:'全局设置',notification:'inbox',notificationSource:'全局设置',choices:RULES.unlock.choices};
   const html=ruleCard('unlock',RULES.unlock,effective,{},true);
-  assert.doesNotMatch(html,/value="allow"/);
+  assert.match(html,/value="allow"/);
+  assert.doesNotMatch(ruleCard('protected',RULES.protected,{...effective,decision:'deny',choices:RULES.protected.choices},{},true),/value="allow"/);
   assert.match(html,/仅留待办/);
   const injection='<img src=x onerror=alert(1)>';
   const prompt={title:injection,id:'appr_test',taskId:'t',explanation:{...target,...effective,label:injection,impact:injection}};

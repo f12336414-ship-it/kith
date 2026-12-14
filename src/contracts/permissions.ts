@@ -44,7 +44,7 @@ export type InternalToolName = keyof typeof INTERNAL_TOOLS;
 export class ApprovalConfigError extends Error {}
 
 const normal = ['allow', 'ask', 'deny'] as const;
-const mandatory = ['ask', 'deny'] as const;
+const shellChoices = ['redirect', 'allow', 'ask', 'deny'] as const;
 export const NOTIFICATIONS = ['push', 'inbox', 'digest'] as const;
 export type NotificationMode = typeof NOTIFICATIONS[number];
 export type PermissionMode = 'allow' | 'ask' | 'deny' | 'redirect';
@@ -63,24 +63,24 @@ export const RULES = {
   shellRead: category(tools, '已验证的只读命令', '查询目录、磁盘、Git 历史等，不写入文件。', normal, 'allow'),
   publicRead: category(tools, '受控公开查询', '读取公开文章、作者资料或公开模型文件列表。', normal, 'allow', true),
   helper: category(tools, '管理授权辅助进程', '仅限受控的云盘授权工具。真实登录仍需本人操作。', normal, 'allow'),
-  unverifiedShell: category(tools, '无法验证的脚本', '换方案会拦截原脚本，引导任务改用受控工具。', ['redirect', 'ask', 'deny'], 'redirect'),
-  externalTool: category(tools, '外部工具执行命令', '第三方工具请求执行命令，或执行范围无法核实。', mandatory, 'ask'),
+  unverifiedShell: category(tools, '无法验证的脚本', '换方案会拦截原脚本，引导任务改用受控工具。', shellChoices, 'redirect'),
+  externalTool: category(tools, '外部工具执行命令', '第三方工具请求执行命令，或执行范围无法核实。', normal, 'ask'),
   workspaceWrite: category(files, '工作区文件写入', '生成或修改草稿、工作产物。也是未单独设置的记忆和技能的上限。', normal, 'allow'),
   progress: category(files, '更新工位进度', '只允许更新本工位档案正文。', normal, 'allow'),
   memory: category(files, '写入记忆与经验', '保存记忆、经验或调整经验反馈。', normal, 'allow'),
   skill: category(files, '保存或更新技能', '会改变后续任务可执行的流程。', normal, 'ask'),
-  deleteFile: category(files, '删除工作区文件', '通过文件工具删除工作区内的文件。', mandatory, 'ask'),
+  deleteFile: category(files, '删除工作区文件', '通过文件工具删除工作区内的文件。', normal, 'ask'),
   receipt: category(external, '核实已发布', '把待核实的旧记录标记为已发布，继续防重。', normal, 'allow', true),
-  unlock: category(external, '解除防重复发布限制', '把待核实记录标为未发出，允许再次尝试。', mandatory, 'ask', true),
-  publish: category(external, '发布新内容', '在发布前申请防重占位。全授权工位默认允许，单独放行需指定账号。', normal, 'ask', true),
+  unlock: category(external, '解除防重复发布限制', '把待核实记录标为未发出，允许再次尝试。', normal, 'ask', true),
+  publish: category(external, '发布新内容', '在发布前申请防重占位。全授权工位默认允许，也可手动放行。', normal, 'ask', true),
   draft: category(external, '保存平台草稿', '在平台草稿箱保存草稿前申请防重占位，不直接公开发布。', normal, 'ask', true),
-  reply: category(external, '回复评论', '在回复前申请防重占位。全授权工位默认允许，单独放行需指定账号。', normal, 'ask', true),
-  mail: category(external, '发送邮件', '使用已绑定的发件账号向外发送邮件。', mandatory, 'ask', true),
-  budget: category(fixed, '追加工具预算', '同意后追加本轮调用次数继续原任务。', mandatory, 'ask'),
+  reply: category(external, '回复评论', '在回复前申请防重占位。全授权工位默认允许，也可手动放行。', normal, 'ask', true),
+  mail: category(external, '发送邮件', '使用已绑定的发件账号向外发送邮件。', normal, 'ask', true),
+  budget: category(fixed, '追加工具预算', '同意后追加本轮调用次数继续原任务。', normal, 'ask'),
   sandbox: category(tools, '沙箱执行', '执行隔离脚本，可能包含网络请求。默认每次确认，可按工位放行。', normal, 'ask'),
-  install: category(fixed, '安装工具', '在沙箱验证并注册新的 L2 工具。', mandatory, 'ask'),
-  outside: category(fixed, '工作区外写入', '写入授权目录之外或无法确认位置的文件。', mandatory, 'ask'),
-  restricted: category(fixed, '危险命令与外部操作', '系统变更、危险命令或高风险工具。', mandatory, 'ask'),
+  install: category(fixed, '安装工具', '在沙箱验证并注册新的 L2 工具。', normal, 'ask'),
+  outside: category(fixed, '工作区外写入', '写入授权目录之外或无法确认位置的文件。', normal, 'ask'),
+  restricted: category(fixed, '危险命令与外部操作', '系统变更、危险命令或高风险工具。', normal, 'ask'),
   protected: category(fixed, '系统保护', '凭据、管理端口、看门狗、跨工位档案等操作不可授权。', ['deny'], 'deny'),
 };
 
