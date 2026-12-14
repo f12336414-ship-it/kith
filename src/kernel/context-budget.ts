@@ -86,7 +86,8 @@ export function buildDeterministicScopeSummary(
   olderMessages: readonly ChatMessage[],
   priorSummary = '',
   maxChars = 1400,
-  supersededIds?: ReadonlySet<string>
+  supersededIds?: ReadonlySet<string>,
+  rewrittenBodies?: ReadonlyMap<string, string>
 ): string {
   if (olderMessages.length === 0) return priorSummary.trim().slice(0, maxChars);
   const firstAt = olderMessages[0].createdAt.slice(0, 16).replace('T', ' ');
@@ -100,7 +101,7 @@ export function buildDeterministicScopeSummary(
     const roleTag = m.role === 'user' ? '用户' : m.role === 'system' ? '回执' : '助手';
     const clean = supersededIds?.has(m.id)
       ? '[旧约束已作废，以最新决定为准]'
-      : m.content.replace(/\s+/g, ' ').trim().slice(0, 110);
+      : rewrittenBodies?.get(m.id) ?? m.content.replace(/\s+/g, ' ').trim().slice(0, 110);
     lines.push(`- [${m.id} | ${roleTag} | ${m.createdAt.slice(5, 16).replace('T', ' ')}] ${clean}`);
   }
   if (priorSummary.trim()) {

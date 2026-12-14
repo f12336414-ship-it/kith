@@ -4,12 +4,13 @@ import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/works
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { createMonitoringBridge, type MonitoringBridge, type WorkstreamRuntimeDeps } from './monitoring-bridge.js';
 import { WorkstreamNotices } from './workstream-notices.js';
-import { extractCarryEventData, readStepRunIndex, type CarryEventData } from './event-router.js';
+import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } from './event-router.js';
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
-import { buildTriggerPayload, isHalfOpenTask, isReconcileTask, matchesLoginWait, pendingScopeActions, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt } from './workstream-recovery.js';
+import { buildTriggerPayload, isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
 import { clearCircuitOnWorkstreamRecovery, clearStaleHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
 import { restrictAutonomy } from './workstream-context.js';
-import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
+import { buildPendingAction, WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
+import { prepareDoneEffect, prepareFailedEffect, type StepCommitEffect } from './workstream-step-commit.js';
 
 export type { WorkstreamRuntimeDeps };
 
@@ -195,99 +196,46 @@ export class WorkstreamRuntime {
     if (!slug || !this.deps.schedule.canApplyStep(slug, task.id)) return;
     const current = this.deps.workstreams.getWorkstream(slug);
     if (!current) return;
-    const settled = this.monitorBridge.router?.onTaskCompleted(task, receipt, rawOutput);
-    const carryData = settled?.carryData ?? extractCarryEventData(task.payloadJson, settled?.retryEventIds);
+    const plan = this.monitorBridge.router?.planTaskCompletion(task, receipt, rawOutput);
+    const carryData = plan?.carryData ?? extractCarryEventData(task.payloadJson, plan?.retryEventIds);
     const runIndex = readStepRunIndex(task.payloadJson);
-    if (['done', 'archived'].includes(current.status)) { this.deps.schedule.markStepApplied(task.id); return; }
+    if (['done', 'archived'].includes(current.status)) { this.commitStep(task.id, slug, plan); return; }
     const reconcile = isReconcileTask(task) && current.autonomy !== 'manual';
     const ws = { ...current, autonomy: reconcile ? current.autonomy : restrictAutonomy(autonomy, current.autonomy) };
-    if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && task.effectStarted)) { this.deps.schedule.markStepApplied(task.id); return; }
+    if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && task.effectStarted)) {
+      this.commitStep(task.id, slug, plan);
+      return;
+    }
     if (current.status === 'paused' && parseWorkstreamNextAction(rawOutput ?? '')?.action !== 'continue') return;
-    if (current.waitFor === 'user') { this.deps.schedule.markStepApplied(task.id); return; }
-    if (receipt.status === 'done') this.handleDoneReceipt(ws, burstTurn, retryCount, rawOutput ?? '', receipt, carryData, runIndex);
-    else if (receipt.status === 'failed') this.handleFailedReceipt(ws, task, receipt, receipt.summary, burstTurn, retryCount, carryData, runIndex);
-    this.deps.schedule.markStepApplied(task.id);
+    if (current.waitFor === 'user') { this.commitStep(task.id, slug, plan); return; }
+
+    const effect = receipt.status === 'done'
+      ? prepareDoneEffect(this.deps, ws, burstTurn, retryCount, rawOutput ?? '', receipt, { retryBaseMs: this.retryBaseMs, defaultWakeFallbackMs: this.defaultWakeFallbackMs, carryData, runIndex })
+      : receipt.status === 'failed'
+        ? prepareFailedEffect(this.deps, ws, task, receipt, receipt.summary, burstTurn, retryCount, { retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, carryData, runIndex })
+        : {};
+    if (effect.notice) this.notices.send(ws.slug, effect.notice.title, effect.notice.body, effect.notice.urgency);
+    this.commitStep(task.id, ws.slug, plan, effect);
+    if (effect.activity) this.deps.activity?.recordRecovery(ws.slug, effect.activity.text, effect.activity.level, task.id);
+    if (effect.patch) this.deps.workstreams.updateWorkstream(ws.slug, effect.patch);
+    if (effect.enqueue) this.schedule.wake();
+    if (plan?.exhaustedNotice) this.notices.send(plan.exhaustedNotice.slug, plan.exhaustedNotice.title, plan.exhaustedNotice.body, 'urgent');
+    if (plan?.shouldFlush && plan.slug) this.monitorBridge.router?.flushWorkstream(plan.slug);
   }
 
-  private enqueueCarry(slug: string, key: string, base: WorkstreamTriggerOptions, dueAt: number, carryData?: CarryEventData, runIndex?: number): void {
-    this.schedule.enqueue(slug, key, { ...base, ...(carryData ? { data: carryData } : {}), ...(runIndex ? { runIndex } : {}) }, dueAt);
-  }
-
-  private handleDoneReceipt(
-    ws: WorkstreamRecord, burstTurn: number, retryCount: number, rawOutput: string, receipt: TaskReceipt, carryData?: CarryEventData, runIndex?: number
-  ): void {
-    const parentId = receipt.taskId;
-    const act = parseWorkstreamNextAction(rawOutput);
-    if (receipt.platformIssues?.length) {
-      const partial = act?.action === 'ask_user' ? null
-        : planPartialPlatformRecovery(ws, receipt, burstTurn, retryCount, pendingScopeActions(this.deps.actionRepo, ws.slug), this.retryBaseMs);
-      if (partial) {
-        this.deps.activity?.recordRecovery(ws.slug, partial.logSummary, 'warn', parentId);
-        this.enqueueCarry(ws.slug, `retry:${parentId}`, partial.options, Date.now() + partial.delayMs, carryData, runIndex);
-        return;
-      }
-      const reason = receipt.platformIssues.map(i => '【' + i.platform + '】' + i.detail).join('，').slice(0, 320);
-      if (act?.action !== 'ask_user') this.notices.send(ws.slug, ws.title + ' 部分平台受阻', reason, 'urgent');
-      if (!act || act.action === 'done') { this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'user', waitReason: reason }); return; }
-      if (act.action === 'wait' || act.action === 'ask_user') act.reason = reason + '。' + act.reason;
-    }
-    if (!act) {
-      if (ws.monitor) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'monitor', waitReason: '等待内置监听检测到新变化' });
-      else if (ws.nextWakeup) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'time', waitReason: ws.nextWakeup.note });
+  private commitStep(taskId: string, slug: string, plan?: EventSettlementPlan, effect?: StepCommitEffect): void {
+    const enqueue = effect?.enqueue
+      ? { action: buildPendingAction(slug, effect.enqueue.key, effect.enqueue.options, Date.now() + effect.enqueue.delayMs), source: effect.enqueue.options.source }
+      : undefined;
+    const openCircuit = effect?.circuit ? { slug, taskId, reason: effect.circuit } : undefined;
+    if (this.deps.schedule.commitStepSettlement) {
+      this.deps.schedule.commitStepSettlement({ taskId, eventOps: plan?.ops, enqueue, openCircuit });
       return;
     }
-    if (act.action === 'continue') {
-      if (burstTurn + 1 < ws.maxTurnsPerBurst) {
-        this.enqueueCarry(ws.slug, `continue:${parentId}`, { source: 'continue', autonomyLimit: ws.autonomy, summary: act.nextGoal, burstTurn: burstTurn + 1 }, Date.now(), carryData, runIndex);
-      } else {
-        const reason = `已连续自主推进 ${ws.maxTurnsPerBurst} 步，达到单轮上限，可点击「立即跑一轮」继续`;
-        this.deps.schedule.openCircuit(ws.slug, parentId, 'burst');
-        this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'circuit_open', waitReason: reason });
-        this.notices.send(ws.slug, ws.title, reason, 'normal');
-      }
-    } else if (act.action === 'wait') {
-      const resolved = resolveWaitWakeAt(act, ws, this.defaultWakeFallbackMs);
-      if (!resolved.ok) {
-        const reason = '定时唤醒未登记，缺少有效时间或时区，已切换人工确认。';
-        this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'time', waitReason: act.reason, wakeAt: null });
-        this.notices.send(ws.slug, ws.title, reason, 'urgent');
-        return;
-      }
-      if (resolved.autoFilled) this.deps.activity?.recordRecovery(ws.slug, '未提供下次唤醒时间，已自动补登兜底定时', 'ok', parentId);
-      this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: act.waitFor, waitReason: act.reason, wakeAt: resolved.wakeAt });
-    } else if (act.action === 'ask_user') {
-      this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'user', waitReason: act.reason });
-      this.notices.send(ws.slug, `${ws.title} 需要你拍板`, act.reason, 'urgent');
-    } else if (act.action === 'done') {
-      this.deps.workstreams.updateWorkstream(ws.slug, { status: 'done', waitFor: '', waitReason: '' });
-      this.notices.send(ws.slug, `${ws.title} 已完成`, act.summary, 'normal');
-    }
-  }
-
-  private handleFailedReceipt(
-    ws: WorkstreamRecord, task: TaskRecord, receipt: TaskReceipt, summary: string, burstTurn: number, retryCount: number, carryData?: CarryEventData, runIndex?: number
-  ): void {
-    const dec = planFailureRecovery({
-      ws, task, receipt, summary, burstTurn, retryCount,
-      pendingActions: pendingScopeActions(this.deps.actionRepo, ws.slug),
-      retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs,
-      isHalfOpenRun: isHalfOpenTask(task), failoverModel: this.deps.failoverModel,
-    });
-    if (dec.action === 'retry') {
-      this.deps.activity?.recordRecovery(ws.slug, dec.logSummary, 'warn', task.id);
-      this.enqueueCarry(ws.slug, `retry:${task.id}`, dec.options, Date.now() + dec.delayMs, carryData, runIndex);
-      return;
-    }
-    this.deps.activity?.recordRecovery(ws.slug, dec.logSummary, 'error', task.id);
-    this.deps.schedule.openCircuit(ws.slug, task.id, dec.cause);
-    this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'circuit_open', waitReason: dec.reason });
-    this.notices.send(ws.slug, `${ws.title} 执行受阻`, dec.reason, 'urgent');
-    if (dec.halfOpenDelayMs) {
-      this.schedule.enqueue(ws.slug, `half_open:${task.id}`, {
-        source: 'half_open', autonomyLimit: ws.autonomy, halfOpenAttempt: 1,
-        summary: '熔断冷却期结束，自动执行半开探活尝试恢复。',
-      }, Date.now() + dec.halfOpenDelayMs);
-    }
+    for (const op of plan?.ops ?? []) this.deps.events?.resolveByIds(op.eventIds, op.status, op.error, op.externalActionId);
+    if (enqueue) this.deps.schedule.enqueueAction(enqueue.action, enqueue.source);
+    if (openCircuit) this.deps.schedule.openCircuit(openCircuit.slug, openCircuit.taskId, openCircuit.reason);
+    this.deps.schedule.markStepApplied(taskId);
   }
   private trackHandledLogin(id: string): void {
     this.handledLoginIds.add(id);

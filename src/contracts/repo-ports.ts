@@ -1,3 +1,4 @@
+import type { EventResolutionOp } from './monitoring-types.js';
 import type { ScopeContextState } from './context-types.js';
 import type { ConnectionUsageStats } from './model-types.js';
 import type {
@@ -223,10 +224,18 @@ export interface PendingWorkAction {
   payloadJson: string;
 }
 
+export interface StepSettlementCommit {
+  taskId: string;
+  eventOps?: EventResolutionOp[];
+  enqueue?: { action: PendingWorkAction; source: string };
+  openCircuit?: { slug: string; taskId: string; reason: CircuitReason };
+}
+
 export interface WorkstreamScheduleRepo {
   canApplyStep(slug: string, id: string): boolean;
   markStepApplied(id: string): void;
   enqueueAction(action: PendingWorkAction, source: string): void;
+  commitStepSettlement?(input: StepSettlementCommit): void;
   pendingActions(): PendingWorkAction[];
   finishAction(slug: string, key: string): void;
   cancelActions(slug?: string, source?: string): void;

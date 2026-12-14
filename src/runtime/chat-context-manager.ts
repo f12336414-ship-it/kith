@@ -162,7 +162,7 @@ export class ChatContextManager implements ContextLookupPort {
       const superseded = new Set(merged.supersededMessageIds);
       const prevSummary = stripSupersededSummaryLines(state.summaryText, superseded);
       state = { ...state, constraints: merged.constraints,
-        summaryText: buildDeterministicScopeSummary(batch, prevSummary, 1400, superseded),
+        summaryText: buildDeterministicScopeSummary(batch, prevSummary, 1400, superseded, merged.rewrittenBodies),
         summaryUpToMsgId: batch[batch.length - 1].id, updatedAt:new Date().toISOString() };
       repo.saveScopeContext?.(state);
       count += batch.length;

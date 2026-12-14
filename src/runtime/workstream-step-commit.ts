@@ -1,0 +1,119 @@
+import type { CircuitReason } from '../contracts/ports.js';
+import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
+import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/workstream-types.js';
+import type { CarryEventData } from './event-settlement.js';
+import { parseWorkstreamNextAction } from './workstream-protocol.js';
+import { isHalfOpenTask, pendingScopeActions, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt } from './workstream-recovery.js';
+import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
+import type { WorkstreamRuntimeDeps } from './monitoring-bridge.js';
+
+export interface StepCommitEffect {
+  patch?: UpdateWorkstreamInput;
+  notice?: { title: string; body: string; urgency: 'normal' | 'urgent' };
+  activity?: { text: string; level: 'ok' | 'warn' | 'error' };
+  enqueue?: { key: string; options: WorkstreamTriggerOptions; delayMs: number };
+  circuit?: CircuitReason;
+}
+
+const carryOpts = (base: WorkstreamTriggerOptions, carryData?: CarryEventData, runIndex?: number): WorkstreamTriggerOptions => ({
+  ...base,
+  ...(carryData ? { data: carryData } : {}),
+  ...(runIndex ? { runIndex } : {}),
+});
+
+export function prepareDoneEffect(
+  deps: Pick<WorkstreamRuntimeDeps, 'actionRepo'>,
+  ws: WorkstreamRecord,
+  burstTurn: number,
+  retryCount: number,
+  rawOutput: string,
+  receipt: TaskReceipt,
+  opts: { retryBaseMs: number; defaultWakeFallbackMs: number; carryData?: CarryEventData; runIndex?: number }
+): StepCommitEffect {
+  const parentId = receipt.taskId;
+  const act = parseWorkstreamNextAction(rawOutput);
+  if (receipt.platformIssues?.length) {
+    const partial = act?.action === 'ask_user' ? null
+      : planPartialPlatformRecovery(ws, receipt, burstTurn, retryCount, pendingScopeActions(deps.actionRepo, ws.slug), opts.retryBaseMs);
+    if (partial) {
+      return {
+        activity: { text: partial.logSummary, level: 'warn' },
+        enqueue: { key: `retry:${parentId}`, options: carryOpts(partial.options, opts.carryData, opts.runIndex), delayMs: partial.delayMs },
+      };
+    }
+    const reason = receipt.platformIssues.map((i) => `【${i.platform}】${i.detail}`).join('，').slice(0, 320);
+    const notice = act?.action !== 'ask_user' ? { title: `${ws.title} 部分平台受阻`, body: reason, urgency: 'urgent' as const } : undefined;
+    if (!act || act.action === 'done') return { notice, patch: { waitFor: 'user', waitReason: reason } };
+    if (act.action === 'wait' || act.action === 'ask_user') act.reason = `${reason}。${act.reason}`;
+    if (notice && act.action === 'wait') return { notice, ...(act.waitFor ? { patch: { waitFor: act.waitFor, waitReason: act.reason } } : {}) };
+  }
+  if (!act) {
+    if (ws.monitor) return { patch: { waitFor: 'monitor', waitReason: '等待内置监听检测到新变化' } };
+    if (ws.nextWakeup) return { patch: { waitFor: 'time', waitReason: ws.nextWakeup.note } };
+    return {};
+  }
+  if (act.action === 'continue') {
+    if (burstTurn + 1 < ws.maxTurnsPerBurst) {
+      const options = carryOpts({ source: 'continue', autonomyLimit: ws.autonomy, summary: act.nextGoal, burstTurn: burstTurn + 1 }, opts.carryData, opts.runIndex);
+      return { enqueue: { key: `continue:${parentId}`, options, delayMs: 0 } };
+    }
+    const reason = `已连续自主推进 ${ws.maxTurnsPerBurst} 步，达到单轮上限，可点击「立即跑一轮」继续`;
+    return { circuit: 'burst', patch: { waitFor: 'circuit_open', waitReason: reason }, notice: { title: ws.title, body: reason, urgency: 'normal' } };
+  }
+  if (act.action === 'wait') {
+    const resolved = resolveWaitWakeAt(act, ws, opts.defaultWakeFallbackMs);
+    if (!resolved.ok) {
+      return {
+        patch: { waitFor: 'time', waitReason: act.reason, wakeAt: null },
+        notice: { title: ws.title, body: '定时唤醒未登记，缺少有效时间或时区，已切换人工确认。', urgency: 'urgent' },
+      };
+    }
+    return {
+      ...(resolved.autoFilled ? { activity: { text: '未提供下次唤醒时间，已自动补登兜底定时', level: 'ok' } } : {}),
+      patch: { waitFor: act.waitFor, waitReason: act.reason, wakeAt: resolved.wakeAt },
+    };
+  }
+  if (act.action === 'ask_user') {
+    return { patch: { waitFor: 'user', waitReason: act.reason }, notice: { title: `${ws.title} 需要你拍板`, body: act.reason, urgency: 'urgent' } };
+  }
+  return { patch: { status: 'done', waitFor: '', waitReason: '' }, notice: { title: `${ws.title} 已完成`, body: act.summary, urgency: 'normal' } };
+}
+
+export function prepareFailedEffect(
+  deps: Pick<WorkstreamRuntimeDeps, 'actionRepo' | 'failoverModel'>,
+  ws: WorkstreamRecord,
+  task: TaskRecord,
+  receipt: TaskReceipt,
+  summary: string,
+  burstTurn: number,
+  retryCount: number,
+  opts: { retryBaseMs: number; halfOpenDelayMs: number; carryData?: CarryEventData; runIndex?: number }
+): StepCommitEffect {
+  const dec = planFailureRecovery({
+    ws, task, receipt, summary, burstTurn, retryCount,
+    pendingActions: pendingScopeActions(deps.actionRepo, ws.slug),
+    retryBaseMs: opts.retryBaseMs, halfOpenDelayMs: opts.halfOpenDelayMs,
+    isHalfOpenRun: isHalfOpenTask(task), failoverModel: deps.failoverModel,
+  });
+  if (dec.action === 'retry') {
+    return {
+      activity: { text: dec.logSummary, level: 'warn' },
+      enqueue: { key: `retry:${task.id}`, options: carryOpts(dec.options, opts.carryData, opts.runIndex), delayMs: dec.delayMs },
+    };
+  }
+  return {
+    activity: { text: dec.logSummary, level: 'error' },
+    circuit: dec.cause,
+    patch: { waitFor: 'circuit_open', waitReason: dec.reason },
+    notice: { title: `${ws.title} 执行受阻`, body: dec.reason, urgency: 'urgent' },
+    ...(dec.halfOpenDelayMs
+      ? {
+          enqueue: {
+            key: `half_open:${task.id}`,
+            options: { source: 'half_open', autonomyLimit: ws.autonomy, halfOpenAttempt: 1, summary: '熔断冷却期结束，自动执行半开探活尝试恢复。' },
+            delayMs: dec.halfOpenDelayMs,
+          },
+        }
+      : {}),
+  };
+}

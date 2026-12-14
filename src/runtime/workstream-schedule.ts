@@ -1,7 +1,7 @@
 import type { ModelChoice } from '../contracts/model-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { EventPriority } from '../contracts/monitoring-types.js';
-import type { WorkstreamScheduleRepo } from '../contracts/ports.js';
+import type { PendingWorkAction, WorkstreamScheduleRepo } from '../contracts/ports.js';
 import { redactJson } from '../kernel/dlp.js';
 
 type WorkstreamTriggerSource =
@@ -40,6 +40,16 @@ const SOURCE_PRIORITY: Record<WorkstreamTriggerSource, EventPriority> = {
 };
 
 const AGING_WINDOW_MS = 30 * 60_000;
+
+export function buildPendingAction(
+  slug: string,
+  key: string,
+  options: WorkstreamTriggerOptions,
+  dueAt = Date.now()
+): PendingWorkAction {
+  const priority = options.priority ?? SOURCE_PRIORITY[options.source] ?? 2;
+  return { slug, key, dueAt, priority, payloadJson: redactJson(options) };
+}
 
 function effectivePriority(priority: number | undefined, dueAt: number, now: number): number {
   const base = priority ?? 2;
@@ -80,8 +90,11 @@ export class WorkstreamSchedule {
   }
 
   enqueue(slug: string, key: string, options: WorkstreamTriggerOptions, dueAt = Date.now()): void {
-    const priority = options.priority ?? SOURCE_PRIORITY[options.source] ?? 2;
-    this.repo.enqueueAction({ slug, key, dueAt, priority, payloadJson: redactJson(options) }, options.source);
+    this.repo.enqueueAction(buildPendingAction(slug, key, options, dueAt), options.source);
+    this.drain();
+  }
+
+  wake(): void {
     this.drain();
   }
 

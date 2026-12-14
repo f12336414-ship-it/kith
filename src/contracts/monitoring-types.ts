@@ -160,6 +160,13 @@ export interface EventSubscriptionRepo {
   deleteSubscription(id: string): boolean;
 }
 
+export interface EventResolutionOp {
+  eventIds: string[];
+  status: 'verified' | 'needs_check' | 'queued' | 'failed';
+  error?: string;
+  externalActionId?: string;
+}
+
 export interface EventInboxRepo {
   ingest(input: IngestEventInput): { record: EventInboxRecord; deduplicated: boolean };
   listBySlug(slug: string, opts?: { status?: EventInboxStatus; limit?: number }): EventInboxRecord[];

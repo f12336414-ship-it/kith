@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { CircuitReason, PendingWorkAction, WorkstreamScheduleRepo } from '../../contracts/ports.js';
+import type { CircuitReason, PendingWorkAction, StepSettlementCommit, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 
 export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
   constructor(private readonly db: DatabaseSync) {}
@@ -13,6 +13,35 @@ export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
 
   markStepApplied(id: string): void {
     this.db.prepare('UPDATE workstream_runs SET applied=1 WHERE task_id=?').run(id);
+  }
+
+  commitStepSettlement(input: StepSettlementCommit): void {
+    const now = new Date().toISOString();
+    const resolveStmt = this.db.prepare(
+      `UPDATE event_inbox
+       SET status = ?,
+           task_id = CASE WHEN ? = 'queued' THEN NULL ELSE task_id END,
+           last_error = COALESCE(?, last_error),
+           external_action_id = COALESCE(?, external_action_id),
+           resolved_at = COALESCE(?, resolved_at), updated_at = ?
+       WHERE id = ? AND status = 'dispatched'`
+    );
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const op of input.eventOps ?? []) {
+        const resolvedAt = op.status === 'verified' || op.status === 'failed' ? now : null;
+        for (const id of op.eventIds) {
+          resolveStmt.run(op.status, op.status, op.error ?? null, op.externalActionId ?? null, resolvedAt, now, id);
+        }
+      }
+      if (input.enqueue) this.enqueueAction(input.enqueue.action, input.enqueue.source);
+      if (input.openCircuit) this.openCircuit(input.openCircuit.slug, input.openCircuit.taskId, input.openCircuit.reason);
+      this.markStepApplied(input.taskId);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
   }
 
   enqueueAction(action: PendingWorkAction, source: string): void {

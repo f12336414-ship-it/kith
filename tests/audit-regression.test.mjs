@@ -157,12 +157,12 @@ test('Bug 1b & 1c: retry carries original eventIds to verified across restart, a
       }, 'task1 active');
       assert.equal(env.store.events.listBySlug('blog-ops')[0].status, 'dispatched');
 
-      // Bug 1c: simulate storage failure while settling events -> delivery MUST remain pending (not acked)
-      const origResolveByIds = env.store.events.resolveByIds.bind(env.store.events);
+      // Bug 1c: simulate storage failure during commitStepSettlement -> delivery MUST remain pending (not acked)
+      const origCommit = env.store.schedule.commitStepSettlement.bind(env.store.schedule);
       let failOnce = true;
-      env.store.events.resolveByIds = (...args) => {
+      env.store.schedule.commitStepSettlement = (...args) => {
         if (failOnce) { failOnce = false; throw new Error('sqlite busy'); }
-        return origResolveByIds(...args);
+        return origCommit(...args);
       };
       const failReceipt = { taskId: task1.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
       env.store.tasks.finish(failReceipt, 'ECONNRESET');
@@ -396,3 +396,174 @@ test('Bug 3b: Same sourceTaskId reporting win twice is deduplicated and cannot p
     store.close();
   });
 });
+
+test('Finding 1: Per-event settlement requires 1-to-1 confirmed evidence (A verified, unconfirmed B becomes needs_check)', async () => {
+  await withTempWs(async (ws) => {
+    const env = makeWorkstreamEnv(ws);
+    env.runtime.start();
+    try {
+      env.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: CSDN\n---\n# Blog');
+      env.workstreams.syncAllFromMemory();
+      const eA = env.store.events.ingest({
+        source: 'monitor', sourceAccount: 'p', eventType: 'comment.new', platform: 'csdn',
+        rawEventId: 'A1', businessKey: 'comment:A1', targetSlug: 'blog-ops', title: '评论 A', summary: '评论 A',
+      }).record;
+      const eB = env.store.events.ingest({
+        source: 'monitor', sourceAccount: 'p', eventType: 'comment.new', platform: 'csdn',
+        rawEventId: 'B2', businessKey: 'comment:B2', targetSlug: 'blog-ops', title: '评论 B', summary: '评论 B',
+      }).record;
+      assert.equal(env.runtime.getEventRouter().flushWorkstream('blog-ops'), true);
+
+      const task = env.store.tasks.listActive().find((t) => t.scopeId === 'ws:blog-ops');
+      assert.ok(task);
+      const guard = new ExternalActionGuard({ repo: env.store.actions, eventBus: env.bus });
+      const revA = guard.reserve({ platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'comment:A1', content: '回复 A', taskId: task.id, scopeId: 'ws:blog-ops' });
+      guard.finish({ actionId: revA.actionId, status: 'confirmed', externalId: 'A1' }, { taskId: task.id, scopeId: 'ws:blog-ops' });
+
+      const raw = '只处理 A\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"已回复 A"}\n```';
+      const receipt = { taskId: task.id, scopeId: 'ws:blog-ops', status: 'done', summary: '只处理 A', finishedAt: new Date().toISOString() };
+      env.store.tasks.finish(receipt, raw);
+      env.runtime.onTaskCompleted(task, receipt, raw);
+
+      const list = env.store.events.listBySlug('blog-ops');
+      assert.equal(list.find((e) => e.id === eA.id).status, 'verified');
+      assert.equal(list.find((e) => e.id === eA.id).externalActionId, revA.actionId);
+      assert.equal(list.find((e) => e.id === eB.id).status, 'needs_check');
+    } finally { env.close(); }
+  });
+});
+
+test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and ask_user replays failed notice cleanly', async () => {
+  await withTempWs(async (ws) => {
+    const env = makeWorkstreamEnv(ws, { retryBaseMs: 10 });
+    env.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: CSDN\n---\n# Blog');
+    env.workstreams.syncAllFromMemory();
+    const coordinator = new TaskCompletionCoordinator({
+      eventBus: env.bus,
+      outbox: env.store.tasks,
+      deliverWorkerReceipt: (task, receipt, raw) => env.runtime.onTaskCompleted(task, receipt, raw),
+      sendSystemFollowup: async () => ({ reply: 'ok' }),
+      deliverFallback: (r, raw) => deliverTaskFallback({ messageRepo: env.store.messages, eventBus: env.bus }, r, raw),
+    });
+    env.runtime.start();
+    coordinator.start();
+
+    try {
+      // 2a: fail enqueueAction inside commitStepSettlement -> SQLite rolls back event_inbox to dispatched
+      const evt1 = env.runtime.getEventRouter().routeEvent({
+        source: 'monitor', sourceAccount: 'csdn', eventType: 'comment.new', platform: 'csdn',
+        rawEventId: 'c_atomic_1', targetSlug: 'blog-ops', title: 'Atomic retry', summary: 'Atomic retry',
+      }).routed[0];
+      let t1;
+      await until(() => { t1 = env.store.tasks.listActive().find((t) => t.scopeId === 'ws:blog-ops'); return Boolean(t1); });
+
+      const origEnqueue = env.store.schedule.enqueueAction.bind(env.store.schedule);
+      let failEnqueue = true;
+      env.store.schedule.enqueueAction = (...args) => {
+        if (failEnqueue) { failEnqueue = false; throw new Error('disk full while writing retry'); }
+        return origEnqueue(...args);
+      };
+      const failReceipt = { taskId: t1.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
+      env.store.tasks.finish(failReceipt, 'ECONNRESET');
+      env.bus.emit('task.completed', { receipt: failReceipt, rawOutput: 'ECONNRESET' });
+
+      // Rolled back cleanly: receipt still pending AND event_inbox NOT orphaned in queued without action
+      assert.equal(env.store.tasks.listPendingDeliveries().some((d) => d.receipt.taskId === t1.id), true);
+      assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === evt1.id).status, 'dispatched');
+
+      // Replay succeeds: retry task t2 carries original eventId and settles to verified
+      let t2;
+      await until(() => { t2 = env.store.tasks.listActive().find((t) => t.id !== t1.id && t.scopeId === 'ws:blog-ops'); return Boolean(t2); });
+      assert.deepEqual(JSON.parse(t2.payloadJson).trigger?.data?.eventIds, [evt1.id]);
+      const okRaw = 'ok\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"done"}\n```';
+      const okReceipt = { taskId: t2.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
+      env.store.tasks.finish(okReceipt, okRaw);
+      env.bus.emit('task.completed', { receipt: okReceipt, rawOutput: okRaw });
+      await until(() => env.store.events.listBySlug('blog-ops').find((e) => e.id === evt1.id).status === 'verified');
+
+      // 2b: ask_user notice write fails -> workstream does NOT prematurely become waitFor=user, replay delivers notice & settles event
+      const evt2 = env.runtime.getEventRouter().routeEvent({
+        source: 'monitor', sourceAccount: 'csdn', eventType: 'comment.new', platform: 'csdn',
+        rawEventId: 'c_ask_1', targetSlug: 'blog-ops', title: 'Ask replay', summary: 'Ask replay',
+      }).routed[0];
+      let t3;
+      await until(() => { t3 = env.store.tasks.listActive().find((t) => t.scopeId === 'ws:blog-ops'); return Boolean(t3); });
+
+      const origNotify = env.proactive.recordDirectNotice.bind(env.proactive);
+      let failNotice = true;
+      env.proactive.recordDirectNotice = (...args) => {
+        if (failNotice) { failNotice = false; throw new Error('notice db busy'); }
+        return origNotify(...args);
+      };
+      const askRaw = '请确认\n```kith-next\n{"action":"ask_user","reason":"请拍板回复内容"}\n```';
+      const askReceipt = { taskId: t3.id, scopeId: 'ws:blog-ops', status: 'done', summary: '请拍板', finishedAt: new Date().toISOString() };
+      env.store.tasks.finish(askReceipt, askRaw);
+      env.bus.emit('task.completed', { receipt: askReceipt, rawOutput: askRaw });
+
+      assert.equal(env.store.tasks.listPendingDeliveries().some((d) => d.receipt.taskId === t3.id), true);
+      assert.notEqual(env.workstreams.getWorkstream('blog-ops').waitFor, 'user');
+      assert.equal(env.notices.length, 0);
+
+      await until(() => env.store.tasks.listPendingDeliveries().length === 0);
+      assert.equal(env.notices.length, 1);
+      assert.equal(env.workstreams.getWorkstream('blog-ops').waitFor, 'user');
+      assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === evt2.id).status, 'needs_check');
+    } finally {
+      coordinator.dispose();
+      env.close();
+    }
+  });
+});
+
+test('Finding 3: Subject-specific constraint replacement preserves unrelated rules and refuses to guess on ambiguous multi-rule revocation', () => {
+  const mkUser = (id, content, offsetSec) => ({
+    id, sessionId: 's1', scopeId: 'main', role: 'user', content,
+    createdAt: new Date(Date.parse('2026-12-14T00:00:00Z') + offsetSec * 1000).toISOString(),
+  });
+
+  // Case A: "日报用甲、工单用甲" -> "工单改用乙" must keep 日报用甲 and replace ONLY 工单
+  const ws1 = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-c3a-'));
+  try {
+    const s = createSqliteStorage(path.join(ws1, 'kith.db'), ws1);
+    const ctx = new ChatContextManager({
+      messageRepo: s.messages, maintenance: s.maintenance,
+      slots: { ...DEFAULT_CONTEXT_SLOTS, recentTailChars: 240, compactTriggerChars: 300 },
+    });
+    s.messages.append(mkUser('u1', '日报用甲、工单用甲', 1));
+    s.messages.append(mkUser('u2', '工单改用乙', 2));
+    for (let i = 1; i <= 7; i += 1) s.messages.append(mkUser(`pad_${i}`, `第 ${i} 轮闲聊确认接口字段细节`, 10 + i));
+    ctx.compactScope('main', true);
+
+    const boot = ctx.buildScopeBootstrapData('main').scopeSummary ?? '';
+    assert.match(boot, /日报用甲/);
+    assert.match(boot, /工单改用乙/);
+    assert.equal(boot.includes('工单用甲'), false);
+    s.close();
+  } finally {
+    try { fs.rmSync(ws1, { recursive: true, force: true }); } catch {}
+  }
+
+  // Case B: two separate rules -> ambiguous "改用乙，旧约定作废" must NOT delete 日报 or 工单
+  const ws2 = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-c3b-'));
+  try {
+    const s = createSqliteStorage(path.join(ws2, 'kith.db'), ws2);
+    const ctx = new ChatContextManager({
+      messageRepo: s.messages, maintenance: s.maintenance,
+      slots: { ...DEFAULT_CONTEXT_SLOTS, recentTailChars: 240, compactTriggerChars: 300 },
+    });
+    s.messages.append(mkUser('r1', '日报必须用甲模板', 1));
+    s.messages.append(mkUser('r2', '工单必须用甲模板', 2));
+    s.messages.append(mkUser('r3', '改用乙，旧约定作废', 3));
+    for (let i = 1; i <= 7; i += 1) s.messages.append(mkUser(`pad2_${i}`, `第 ${i} 轮讨论部署监控流程`, 10 + i));
+    ctx.compactScope('main', true);
+
+    const boot = ctx.buildScopeBootstrapData('main').scopeSummary ?? '';
+    assert.match(boot, /日报必须用甲模板/);
+    assert.match(boot, /工单必须用甲模板/);
+    assert.match(boot, /kith_context_expand/);
+    s.close();
+  } finally {
+    try { fs.rmSync(ws2, { recursive: true, force: true }); } catch {}
+  }
+});
+
