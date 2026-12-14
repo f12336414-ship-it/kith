@@ -4,7 +4,7 @@ import { projectSlug as canonicalSlug } from '../kernel/project-slug.js';
 import { normalizeScopeId, parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { ApprovalRepo, TaskRepo } from '../contracts/ports.js';
-import type { DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../contracts/types.js';
+import type { DispatchTaskInput, DispatchTaskResult, TaskHumanCheckReason, TaskRecord } from '../contracts/types.js';
 import { CircuitBreaker } from '../kernel/circuit-breaker.js';
 import { redactJson, redactSecrets } from '../kernel/dlp.js';
 import { stableJson } from '../kernel/stable-json.js';
@@ -31,7 +31,8 @@ export class TaskStoreService {
       if (task.status !== 'running' && task.status !== 'waiting_approval') continue;
       if (task.sideEffect || task.status === 'waiting_approval') {
         const wasApproval = task.status === 'waiting_approval';
-        this.taskRepo.updateStatus(task.id, 'needs_human_check');
+        const reason: TaskHumanCheckReason = wasApproval ? 'approval_interrupted' : 'crash_interrupted';
+        this.taskRepo.updateStatus(task.id, 'needs_human_check', undefined, reason);
         needsCheckIds.push(task.id);
         this.eventBus.emit('task.updated', {
           taskId: task.id, scopeId: task.scopeId,

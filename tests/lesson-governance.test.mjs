@@ -51,7 +51,7 @@ test('Schema v7 preserves legacy verified lessons, supports new defaults, and ro
 
     const upgraded = createSqliteStorage(dbPath, ws);
     assert.equal(upgraded.getSchemaVersion(), LATEST_SCHEMA_VERSION);
-    assert.equal(LATEST_SCHEMA_VERSION, 8);
+    assert.equal(LATEST_SCHEMA_VERSION, 9);
     const legacyRow = upgraded.memory.getLessonById('lesson_legacy');
     assert.ok(legacyRow);
     assert.equal(legacyRow.status, 'verified');

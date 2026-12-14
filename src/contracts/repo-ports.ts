@@ -5,6 +5,7 @@ import type {
   LessonStatus,
   LessonUpsertInput,
   MemorySearchHit,
+  TaskHumanCheckReason,
   TaskRecord,
   TaskReceipt,
   TaskStatus,
@@ -75,7 +76,7 @@ export interface TaskRepo {
   list(limit?: number): TaskRecord[];
   listActive(): TaskRecord[];
   listProgressTasks(): TaskRecord[];
-  updateStatus(id: string, status: TaskStatus, receiptJson?: string): void;
+  updateStatus(id: string, status: TaskStatus, receiptJson?: string, humanCheckReason?: TaskHumanCheckReason): void;
   updateCheckpoint(id: string, checkpointJson: string): void;
 }
 

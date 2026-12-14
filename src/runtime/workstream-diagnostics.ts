@@ -1,10 +1,14 @@
 import type { ExternalActionRecord } from '../contracts/external-action-types.js';
 import type { TaskTraceView } from '../contracts/runtime-types.js';
-import type { TaskRecord } from '../contracts/types.js';
-import type {
-  WorkstreamActivityItem, WorkstreamDiagnosis, WorkstreamFixAction, WorkstreamPlatformHealth, WorkstreamRecord,
-} from '../contracts/workstream-types.js';
+import type { TaskHumanCheckReason, TaskRecord } from '../contracts/types.js';
+import type { WorkstreamActivityItem, WorkstreamDiagnosis, WorkstreamFixAction, WorkstreamPlatformHealth, WorkstreamRecord } from '../contracts/workstream-types.js';
 import { platformName } from './platform-catalog.js';
+
+const HUMAN_CHECK_COPY: Partial<Record<TaskHumanCheckReason, readonly [title: string, cause: string, guide: string]>> = {
+  approval_interrupted: ['审批因服务重启中断，需重新确认', '上次等待你审批敏感操作时服务重启，已暂停自动续跑。', '请确认是否仍要执行该操作；点「直接重跑一轮」会重新发起流程并在敏感步骤再次请求审批。'],
+  model_review: ['原模型连接或凭据不可用', '任务绑定的模型或凭据版本已失效，已暂停自动重跑。', '请先在「设置 → 模型与连接」核对配置，再手动重跑。'],
+  receipt_unavailable: ['任务结果落盘异常，需核实线上状态', '任务已执行结束但结果未能写入数据库，为防重复外发已暂停。', '请先让 Kith 只读核查线上实际状态，确认后再继续。'],
+};
 
 export type TraceReader = (task: TaskRecord) => TaskTraceView;
 
@@ -151,17 +155,10 @@ export function extractRecoveryEvents(
         hadRecovery = true;
         out.push({ id: `rec-${r.id}-${idx}`, slug, kind: 'recovery', status: 'warn', taskId: r.id, summary: `命令已自动改道至安全工具：${String(ev.toolName || '')}`, at });
       } else if (ev.step === 'platform' && typeof ev.platform === 'string') {
-        out.push({
-          id: `plat-${r.id}-${idx}`, slug, kind: 'tool', platform: platformName(ev.platform),
-          status: mapPlatStatus(ev.status) === 'idle' ? 'running' : (mapPlatStatus(ev.status) as WorkstreamActivityItem['status']),
-          taskId: r.id, summary: `【${platformName(ev.platform)}】${String(ev.detail || ev.status || '')}`, at,
-        });
+        out.push({ id: `plat-${r.id}-${idx}`, slug, kind: 'tool', platform: platformName(ev.platform), status: mapPlatStatus(ev.status) === 'idle' ? 'running' : (mapPlatStatus(ev.status) as WorkstreamActivityItem['status']), taskId: r.id, summary: `【${platformName(ev.platform)}】${String(ev.detail || ev.status || '')}`, at });
       } else if (ev.step === 'lessons') {
         const count = Array.isArray(ev.lessonIds) ? ev.lessonIds.length : 0;
-        out.push({
-          id: `les-${r.id}-${idx}`, slug, kind: 'recovery', status: 'ok', taskId: r.id,
-          summary: ev.cleanBaseline ? '洁净基线对照轮：暂不注入历史套路' : `已按生态位注入 ${count} 条经验规则`, at,
-        });
+        out.push({ id: `les-${r.id}-${idx}`, slug, kind: 'recovery', status: 'ok', taskId: r.id, summary: ev.cleanBaseline ? '洁净基线对照轮：暂不注入历史套路' : `已按生态位注入 ${count} 条经验规则`, at });
       } else if (ev.step === 'error') {
         out.push({ id: `err-${r.id}-${idx}`, slug, kind: 'recovery', status: 'error', taskId: r.id, summary: `执行异常：${String(ev.error || '').slice(0, 140)}`, at });
       } else if (ev.step === 'worker_failed') {
@@ -196,10 +193,11 @@ export function buildWorkstreamDiagnosis(
     };
   }
   if (latestRun?.status === 'needs_human_check') {
+    const custom = latestRun.humanCheckReason ? HUMAN_CHECK_COPY[latestRun.humanCheckReason] : undefined;
     return {
-      code: 'human_check', severity: 'warn', title: '任务曾中断，需核对是否已生效',
-      cause: latestRun.receipt?.summary || latestRun.title,
-      guide: '为防重复外发，系统暂停了自动重试。建议让 Kith 先只读核查线上状态再继续。',
+      code: 'human_check', severity: 'warn', title: custom?.[0] ?? '任务曾中断，需核对是否已生效',
+      cause: custom?.[1] ?? (latestRun.receipt?.summary || latestRun.title),
+      guide: custom?.[2] ?? '为防重复外发，系统暂停了自动重试。建议让 Kith 先只读核查线上状态再继续。',
       platforms: badNames.length ? badNames : undefined, recoverySummary,
       actions: [
         { kind: 'ask_fix', label: '让 Kith 核查并收口', primary: true, prompt: `请只读核查任务 ${latestRun.id} 的外部影响与进度，确认无重复风险后继续推进本工位。` },

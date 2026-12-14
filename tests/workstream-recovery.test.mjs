@@ -287,26 +287,39 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       const { task: tAppr } = h.runtime.triggerStep('approval-ops', { source: 'user', summary: 'Sensitive write' });
       h.store.tasks.claim(tAppr);
       h.store.tasks.markSideEffect(tAppr.id);
+      h.store.tasks.updateStatus(tAppr.id, 'waiting_approval');
 
-      // Simulate process restart reconciliation
+      // 4) Non-crash human-check reasons (model_review, receipt_unavailable, legacy/unknown undefined) MUST fail closed
+      h.workstreams.createWorkstream({ slug: 'model-ops', title: 'Model Ops', autonomy: 'full' });
+      const { task: tModel } = h.runtime.triggerStep('model-ops', { source: 'user', summary: 'Model check' });
+      h.store.tasks.updateStatus(tModel.id, 'needs_human_check', undefined, 'model_review');
+
+      h.workstreams.createWorkstream({ slug: 'receipt-ops', title: 'Receipt Ops', autonomy: 'full' });
+      const { task: tReceipt } = h.runtime.triggerStep('receipt-ops', { source: 'user', summary: 'Receipt write' });
+      h.store.tasks.updateStatus(tReceipt.id, 'needs_human_check', undefined, 'receipt_unavailable');
+
+      h.workstreams.createWorkstream({ slug: 'legacy-ops', title: 'Legacy Ops', autonomy: 'full' });
+      const { task: tLegacy } = h.runtime.triggerStep('legacy-ops', { source: 'user', summary: 'Legacy row' });
+      h.store.tasks.updateStatus(tLegacy.id, 'needs_human_check');
+
+      // Simulate process restart reconciliation (without any manual receipt_json override)
       h.tasks.reconcileOnStartup();
-      h.store.tasks.updateStatus(
-        tAppr.id,
-        'needs_human_check',
-        JSON.stringify({ taskId: tAppr.id, status: 'needs_human_check', summary: 'Approval prompt interrupted during previous run.', finishedAt: new Date().toISOString() }),
-      );
       const guard = new ExternalActionGuard({ repo: h.store.actions, eventBus: h.bus });
       guard.reconcileOnStartup();
 
       assert.equal(h.store.tasks.getById(tSoc.id).status, 'needs_human_check');
+      assert.equal(h.store.tasks.getById(tSoc.id).humanCheckReason, 'crash_interrupted');
       assert.equal(h.store.tasks.getById(tBlog.id).status, 'needs_human_check');
+      assert.equal(h.store.tasks.getById(tBlog.id).humanCheckReason, 'crash_interrupted');
       assert.equal(h.store.tasks.getById(tAppr.id).status, 'needs_human_check');
+      assert.equal(h.store.tasks.getById(tAppr.id).humanCheckReason, 'approval_interrupted');
 
       const recovered = h.runtime.recoverInterruptedOnStartup();
       assert.deepEqual(recovered.sort(), ['blog-ops', 'social-ops']);
 
-      // social-ops recovered to queued full continue run
+      // social-ops recovered to queued full continue run, clearing reason on cancelled stale task
       assert.equal(h.store.tasks.getById(tSoc.id).status, 'cancelled');
+      assert.equal(h.store.tasks.getById(tSoc.id).humanCheckReason, undefined);
       const nextSoc = h.workstreams.getWorkstream('social-ops').recentRuns[0];
       assert.equal(nextSoc.status, 'queued');
       assert.equal(nextSoc.sideEffect, true);
@@ -325,6 +338,11 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       assert.equal(blogPayload.recoveryMode, 'reconcile_readonly');
       assert.match(blogPayload.trigger.summary, /act_82f24943/);
 
+      // Non-crash human_check reasons remain needs_human_check
+      assert.equal(h.store.tasks.getById(tModel.id).status, 'needs_human_check');
+      assert.equal(h.store.tasks.getById(tReceipt.id).status, 'needs_human_check');
+      assert.equal(h.store.tasks.getById(tLegacy.id).status, 'needs_human_check');
+
       // approval-ops kept needs_human_check until user manually clicks re-trigger
       assert.equal(h.store.tasks.getById(tAppr.id).status, 'needs_human_check');
       const autoBlocked = h.runtime.triggerStep('approval-ops', { source: 'monitor', summary: 'auto' });
@@ -333,6 +351,7 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       const userClick = h.runtime.triggerStep('approval-ops', { source: 'user', summary: 'Retry manually' });
       assert.equal(userClick.accepted, true);
       assert.equal(h.store.tasks.getById(tAppr.id).status, 'cancelled');
+      assert.equal(h.store.tasks.getById(tAppr.id).humanCheckReason, undefined);
     } finally { h.close(); }
   });
 });

@@ -24,6 +24,12 @@ export type TaskStatus =
   | 'failed'
   | 'cancelled';
 
+export type TaskHumanCheckReason =
+  | 'approval_interrupted'
+  | 'crash_interrupted'
+  | 'model_review'
+  | 'receipt_unavailable';
+
 export interface PlatformStep {
   platform: string;
   status: 'running' | 'done' | 'failed' | 'blocked';
@@ -49,6 +55,7 @@ export interface TaskRecord {
   title: string;
   queueProfile: TaskQueueProfile;
   status: TaskStatus;
+  humanCheckReason?: TaskHumanCheckReason;
   idempotencyKey: string;
   sideEffect: boolean;
   effectStarted?: boolean;

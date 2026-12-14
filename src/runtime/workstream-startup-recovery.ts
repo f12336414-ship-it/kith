@@ -124,7 +124,7 @@ export function recoverInterruptedWorkstreams(deps: {
   for (const meta of deps.workstreams.automaticTargets()) {
     const stale = staleBySlug.get(meta.slug);
     if (!stale?.length || liveSlugs.has(meta.slug)) continue;
-    if (stale.some((t) => /Approval prompt interrupted/i.test(t.receipt?.summary ?? ''))) continue;
+    if (stale.some((t) => t.humanCheckReason !== 'crash_interrupted')) continue;
 
     const ws = deps.workstreams.getWorkstream(meta.slug);
     if (!ws || ws.status !== 'active' || ws.autonomy === 'manual') continue;

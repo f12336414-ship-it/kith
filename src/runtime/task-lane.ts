@@ -98,7 +98,7 @@ export class TaskLaneManager {
         const decision = this.deps.admission?.(task, this.running.values());
         if (decision === 'wait') continue;
         if (decision === 'review') {
-          this.deps.taskRepo.updateStatus(task.id, 'needs_human_check');
+          this.deps.taskRepo.updateStatus(task.id, 'needs_human_check', undefined, 'model_review');
           this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check',
             summary: '原模型或凭据版本不可用，请核对任务后再继续' });
           continue;

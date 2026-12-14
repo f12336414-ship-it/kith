@@ -195,6 +195,16 @@ const MIGRATIONS: SqliteMigration[] = [
       db.exec(MIGRATION_V8_INDEXES_SQL);
     },
   },
+  {
+    version: 9,
+    name: 'task_human_check_reason',
+    apply(db) {
+      const cols = db.prepare('PRAGMA table_info(tasks);').all() as Array<Record<string, unknown>>;
+      if (!cols.some((c) => String(c.name) === 'human_check_reason')) {
+        db.exec('ALTER TABLE tasks ADD COLUMN human_check_reason TEXT;');
+      }
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

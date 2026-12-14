@@ -31,7 +31,7 @@ export async function persistOutcome(
         try {
           const current = repo.getById(task.id);
           if (current?.receipt) return current.receipt;
-          if (current?.status === 'running') repo.updateStatus(task.id, 'needs_human_check');
+          if (current?.status === 'running') repo.updateStatus(task.id, 'needs_human_check', undefined, 'receipt_unavailable');
           return null;
         } catch { /* The database itself is unavailable. Retain ownership until it recovers. */ }
       }

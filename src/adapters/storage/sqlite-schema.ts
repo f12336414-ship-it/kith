@@ -3,11 +3,19 @@ import type {
   LessonKind,
   LessonRecord,
   LessonStatus,
+  TaskHumanCheckReason,
   TaskQueueProfile,
   TaskReceipt,
   TaskRecord,
   TaskStatus,
 } from '../../contracts/types.js';
+
+const HUMAN_CHECK_REASONS = new Set<TaskHumanCheckReason>([
+  'approval_interrupted',
+  'crash_interrupted',
+  'model_review',
+  'receipt_unavailable',
+]);
 
 export function toFtsQuery(raw: string): string {
   const tokens = raw
@@ -29,6 +37,10 @@ export function storedTaskScope(projectSlug: (name: string) => string, project: 
 
 export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
   const receiptJson = typeof row.receipt_json === 'string' ? row.receipt_json : undefined;
+  const rawReason = typeof row.human_check_reason === 'string' ? row.human_check_reason : undefined;
+  const humanCheckReason = rawReason && HUMAN_CHECK_REASONS.has(rawReason as TaskHumanCheckReason)
+    ? (rawReason as TaskHumanCheckReason)
+    : undefined;
   return {
     id: String(row.id),
     scopeId: String(row.scope_id ?? 'main'),
@@ -37,6 +49,7 @@ export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
     title: String(row.title),
     queueProfile: String(row.queue_profile) as TaskQueueProfile,
     status: String(row.status) as TaskStatus,
+    humanCheckReason,
     idempotencyKey: String(row.idempotency_key),
     effectStarted: Number(row.effect_started) === 1,
     sideEffect: Number(row.side_effect) === 1,

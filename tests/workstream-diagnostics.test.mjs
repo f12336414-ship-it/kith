@@ -263,3 +263,18 @@ test('buildPlatformHealth settles stale running trace on finished runs and build
   assert.doesNotMatch(diag.cause, /纯本地进度同步/);
   assert.equal(diag.actions.find((a) => a.kind === 'open_trace')?.taskId, 't_fail');
 });
+
+test('buildWorkstreamDiagnosis surfaces typed humanCheckReason copy for approval_interrupted and model_review', () => {
+  const mkHc = (humanCheckReason) => ({
+    id: 't_' + humanCheckReason, kind: 'workstream-step', title: 'Step', queueProfile: 'workspace', status: 'needs_human_check',
+    humanCheckReason, idempotencyKey: 'k_' + humanCheckReason, sideEffect: true, payloadJson: '{}',
+    createdAt: '2026-12-14T01:00:00Z', updatedAt: '2026-12-14T01:03:00Z',
+  });
+  const apprDiag = buildWorkstreamDiagnosis({ slug: 'blog-ops', title: 'Blog', status: 'active', phase: 'waiting_user', recentRuns: [mkHc('approval_interrupted')] });
+  assert.equal(apprDiag.code, 'human_check');
+  assert.match(apprDiag.title, /审批.*中断/);
+
+  const modelDiag = buildWorkstreamDiagnosis({ slug: 'blog-ops', title: 'Blog', status: 'active', phase: 'waiting_user', recentRuns: [mkHc('model_review')] });
+  assert.equal(modelDiag.code, 'human_check');
+  assert.match(modelDiag.title, /模型连接/);
+});

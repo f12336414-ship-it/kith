@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { TaskRepo } from '../../contracts/ports.js';
-import type { TaskRecord, TaskStatus, TaskReceipt } from '../../contracts/types.js';
+import type { TaskRecord, TaskStatus, TaskReceipt, TaskHumanCheckReason } from '../../contracts/types.js';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import { mapTaskRow } from './sqlite-schema.js';
 
@@ -36,8 +36,8 @@ export class SqliteTaskStore implements TaskRepo {
   private insertTaskRow(task: TaskRecord): void {
     this.db
       .prepare(
-        `INSERT INTO tasks (id, kind, title, queue_profile, status, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, created_at, updated_at, scope_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO tasks (id, kind, title, queue_profile, status, human_check_reason, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, created_at, updated_at, scope_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         task.id,
@@ -45,6 +45,7 @@ export class SqliteTaskStore implements TaskRepo {
         task.title,
         task.queueProfile,
         task.status,
+        task.humanCheckReason ?? null,
         task.idempotencyKey,
         task.sideEffect ? 1 : 0,
         task.payloadJson,
@@ -75,7 +76,7 @@ export class SqliteTaskStore implements TaskRepo {
   }
 
   claim(task: TaskRecord): boolean {
-    return this.db.prepare(`UPDATE tasks SET status='running', payload_json=?, side_effect=?, updated_at=?
+    return this.db.prepare(`UPDATE tasks SET status='running', human_check_reason=NULL, payload_json=?, side_effect=?, updated_at=?
       WHERE id=? AND status='queued'`)
       .run(task.payloadJson, task.sideEffect ? 1 : 0, new Date().toISOString(), task.id).changes === 1;
   }
@@ -135,14 +136,16 @@ export class SqliteTaskStore implements TaskRepo {
     return rows.map(mapTaskRow);
   }
 
-  updateStatus(id: string, status: TaskStatus, receiptJson?: string): void {
+  updateStatus(id: string, status: TaskStatus, receiptJson?: string, humanCheckReason?: TaskHumanCheckReason): void {
     const now = new Date().toISOString();
+    const reason = status === 'needs_human_check' ? (humanCheckReason ?? null) : null;
     if (receiptJson !== undefined) {
       this.db
-        .prepare('UPDATE tasks SET status = ?, receipt_json = ?, updated_at = ? WHERE id = ?')
-        .run(status, receiptJson, now, id);
+        .prepare('UPDATE tasks SET status = ?, human_check_reason = ?, receipt_json = ?, updated_at = ? WHERE id = ?')
+        .run(status, reason, receiptJson, now, id);
     } else {
-      this.db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(status, now, id);
+      this.db.prepare('UPDATE tasks SET status = ?, human_check_reason = ?, updated_at = ? WHERE id = ?')
+        .run(status, reason, now, id);
     }
   }
 
