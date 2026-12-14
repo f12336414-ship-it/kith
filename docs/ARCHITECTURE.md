@@ -44,7 +44,8 @@ flowchart LR
   - `SqliteTaskStore`（任务与批量 ID 查询）
   - `SqliteMemoryStore`（FTS5 索引与经验库）
   - `SqliteUsageStore`（用量账本）
-  - `SqliteRuntimeStore`（审批与资源锁）
+  - `SqliteRuntimeStore`（待审批请求、人工处理结果与资源锁）
+  - `SqlitePermissionJournal`（独立的 `workspace/kith.db.permissions`，SQLite WAL，独立版本管理。只保存匹配所需的结构化事实和决定，不保存命令、正文与凭据。启动时及每 250 次写入清理超过 90 天或最近 2 万条以外的记录。）
   - `SqliteProactiveStore`（主动触发状态与信号去重）
   - `SqliteEvolutionStore`（演化记录）
   - `SqliteWorkstreamStore`（`workstreams` 与 `workstream_runs` 关联表）
@@ -76,8 +77,10 @@ flowchart LR
 
 - 后台任务每批默认 90 次工具调用，显式 `maxToolSteps` 限定在 10 至 160。相同调用 ID 的权限申请和状态变化只计一次。下一次超额调用需要独立的 `task_budget` 审批。等待时释放资源锁，同意后重新取得锁并追加一批，拒绝则取消任务。预算批准不授予任何其他权限。
 - 可在调用前请求权限的工具等待原请求。只有通知的 ACP 工具超额时取消本轮生成，待其结束并获批后在同一会话提示核对已有产出并继续。通知可能晚于工具启动，不能代替外部操作的幂等校验。审批中重启仍按中断任务转人工核实。
+- 权限中心的分类和可选值由 `contracts/permissions` 声明。`permission-policy` 提取操作事实，`permission-match` 负责匹配规则和通知方式，`permission-session` 管理任务授权。普通工具由入口取得执行锁，需要在最终处理函数核验的工具标记为 `guarded`，每次执行只获取一次锁。人工等待和通知交给 `approval-queue`。
+- `POST /api/approval-policy/preview` 验证策略草稿及原版本，由 `permission-review` 使用同一匹配逻辑回放最近 500 条决策，另以最多 100 条历史审批补充估算。旧记录缺少操作类型和工作目录，无法解析的单列统计。同范围同目标同类操作至少明确同意三次且没有拒绝时，可建议用户修改草稿。旧记录不产生建议。回放和建议不执行工具、不写策略。
 - `full` 工作仅放行可验证的环境变量名称查询。外部发信、沙箱、敏感路径和危险命令仍走原审批规则。手动触发可传 `autonomyLimit` 限制单次权限，不能提高工作本身的授权。
-- 任务工具 `kith_read_public_page` 免审批匿名读取掘金公开主页和文章、CSDN 和博客园文章，仅接受固定 HTTPS 路径。禁止跳转和自定义请求，限时 12 秒，解压后最多 2 MiB。页面文本仅作不可信资料，证据缺失时用浏览器只读核验。工作任务尝试用可识别的 Python、curl、wget 读取这些页面时，门禁拒绝脚本，任务指令要求改用专用工具。
+- 任务工具 `kith_read_public_page` 默认免审批匿名读取掘金公开主页和文章、CSDN 和博客园文章，仅接受固定 HTTPS 路径。禁止跳转和自定义请求，限时 12 秒，解压后最多 2 MiB。页面文本仅作不可信资料，证据缺失时用浏览器只读核验。工作任务尝试用可识别的 Python、curl、wget 读取这些页面时，门禁拒绝脚本，任务指令要求改用专用工具。
 - 作业聊天按工位保存用户可见的回复正文，任务摘要只用作列表与附件预览。超过 4 KiB 的正文通过附件查看，搜索索引保留脱敏正文。旧摘要不回填。
 - 多平台工作通过任务专用 `kith_platform_step` 报告平台、操作和状态。回执保存未解决的平台问题，故障或预算提醒结合本任务的外部操作台账。缺少可靠线索时显示平台未定位，单个平台受阻不会直接关闭整项工作。
 

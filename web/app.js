@@ -1,3 +1,4 @@
+import { approvalCards, bindApprovalCards } from './approval-cards.js';
 import { initChatComposer } from './chat-composer.js';
 import { ICONS } from './icons.js';
 import { initLoginModal } from './login-modal.js';
@@ -418,52 +419,7 @@ async function refreshApprovals() {
   latestLoginRequests = requests;
   const bar = $('approvals-bar');
   bar.classList.toggle('hidden', approvals.length === 0 && requests.length === 0);
-  const approvalHtml = approvals.map((a) => {
-    const m = /^\[([^\]]+)\]\s*(.*)$/.exec(a.title || '');
-    const reason = m ? m[1] : '';
-    const rawSummary = m ? m[2] : (a.title || a.toolName || '');
-    const summary = rawSummary.replace(/\s+/g, ' ').trim();
-    const shortSummary = summary.length > 72 ? `${summary.slice(0, 72)}…` : summary;
-    let rawCmd = a.toolName || '';
-    const metaTags = [];
-    if (a.rawInputJson) {
-      try {
-        const parsed = JSON.parse(a.rawInputJson);
-        if (parsed && typeof parsed === 'object') {
-          rawCmd = JSON.stringify(parsed, null, 2);
-          if (typeof parsed.workDir === 'string' && parsed.workDir) metaTags.push(`workDir: ${parsed.workDir}`);
-          if (typeof parsed.cwd === 'string' && parsed.cwd) metaTags.push(`cwd: ${parsed.cwd}`);
-          if (typeof parsed.path === 'string' && parsed.path) metaTags.push(`path: ${parsed.path}`);
-          if (typeof parsed.file_path === 'string' && parsed.file_path) metaTags.push(`file: ${parsed.file_path}`);
-          if (typeof parsed.allowNetwork === 'boolean') metaTags.push(`网络: ${parsed.allowNetwork ? '允许' : '关闭'}`);
-        } else if (typeof parsed === 'string') {
-          rawCmd = parsed;
-        }
-      } catch {}
-    }
-    const showDetails = Boolean(rawCmd && (rawCmd !== shortSummary || rawCmd.length > 72 || rawCmd.includes('\n') || metaTags.length > 0));
-    const metaHtml = metaTags.length
-      ? `<div class="field-hint">${metaTags.map((t) => escapeHtml(t)).join(' · ')}</div>`
-      : '';
-    return `
-      <div class="approval-item">
-        <div class="approval-main">
-          <div class="approval-head">
-            <strong>需要你确认：</strong>
-            ${reason ? `<span class="badge-pill badge-warn">${escapeHtml(reason)}</span>` : ''}
-            <span>${escapeHtml(shortSummary)}</span>
-            <span class="field-hint">(${escapeHtml(a.taskId)})</span>
-          </div>
-          ${metaHtml}
-          ${showDetails ? `<details class="approval-details"><summary>查看操作参数（已脱敏）</summary><pre class="approval-cmd">${escapeHtml(rawCmd)}</pre></details>` : ''}
-        </div>
-        <div class="row-actions approval-actions">
-          <button type="button" class="btn btn-sm btn-primary" data-ok="${escapeHtml(a.id)}">同意执行</button>
-          <button type="button" class="btn btn-sm btn-danger" data-no="${escapeHtml(a.id)}">拒绝</button>
-        </div>
-      </div>
-    `;
-  }).join('');
+  const approvalHtml = approvalCards(approvals);
   const loginHtml = requests.map((r) => `
     <div class="approval-item">
       <div class="approval-main">
@@ -480,13 +436,8 @@ async function refreshApprovals() {
     </div>
   `).join('');
   bar.innerHTML = approvalHtml + loginHtml;
-  bar.querySelectorAll('[data-ok],[data-no]').forEach((b) => b.addEventListener('click', async () => {
-    await api(`/api/approvals/${encodeURIComponent(b.dataset.ok || b.dataset.no)}/resolve`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ decision: b.dataset.ok ? 'approved' : 'denied' }),
-    });
-    showToast(b.dataset.ok ? '已批准继续执行' : '已拒绝该操作');
-    await Promise.all([refreshApprovals(), workView.refresh(), refreshStatus()]);
-  }));
+  bindApprovalCards(bar, approvals, {api, showToast, locate: detail => openSettings('approvals', detail),
+    onResolved: () => Promise.all([refreshApprovals(), workView.refresh(), refreshStatus()])});
   bar.querySelectorAll('[data-login-open]').forEach((b) => b.addEventListener('click', () => {
     const rec = latestLoginRequests.find((r) => r.id === b.dataset.loginOpen);
     if (rec) loginModal.openRequest(rec);

@@ -100,7 +100,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     { id: 'emails', label: '邮箱绑定', icon: 'mail', title: '多邮箱绑定与直接收发', desc: '可绑定多个常用/企业邮箱（IMAP/SMTP），授权码仅保存在本机 secrets.env；绑定后 Kith 可直接查收、检索与发送邮件' },
     { id: 'secrets', label: '密钥管理', icon: 'key', title: '密钥管理', desc: '所有密钥仅保存在本机 0600 权限文件 secrets.env 中，不进入 Git 与记忆库' },
     { id: 'mcps', label: '工具与插件', icon: 'plug', title: '已安装工具、插件与 MCP', desc: '统一查看本机已装 CLI 工具（如 rclone）、工作区工具/技能与外部 MCP，持久化自动复用' },
-    { id: 'approvals', label: '审批权限', icon: 'shield', title: '后台任务审批权限', desc: '主对话派出的任务和各工位共用全局规则，也可以单独设置。保存后从下一次操作开始生效。' },
+    { id: 'approvals', label: '权限中心', icon: 'shield', title: '统一权限中心', desc: '选择哪些操作需要确认，以及怎样提醒你。主对话只读限制始终有效。' },
     { id: 'sandbox', label: '沙箱与观测', icon: 'shield', title: '沙箱、推送与观测', desc: '管理本地 Langfuse 链路追踪、WSL2 Docker 隔离沙箱与 IM 主动通知' },
     { id: 'health', label: '外观与体检', icon: 'activity', title: '外观主题与系统体检', desc: '切换界面明暗主题、运行全方位健康检查与工作区备份归档' },
   ];
@@ -168,7 +168,10 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
         },
       });
     }
-    if (activeSection === 'approvals') void renderApprovalSettings(contentEl, { api, showToast, withBusyButton });
+    if (activeSection === 'approvals') {
+      void renderApprovalSettings(contentEl, { api, showToast, emails: cachedState.emails, focus: focusModel });
+      focusModel = undefined;
+    }
     if (activeSection === 'sandbox') renderSandboxPane(contentEl, settings, secrets);
     if (activeSection === 'health') renderHealthPane(contentEl, themeChoice, sysIsDark);
 

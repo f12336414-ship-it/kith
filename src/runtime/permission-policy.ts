@@ -1,5 +1,7 @@
 import { targetsLocalControl } from '../kernel/local-control.js';
-import { DEFAULT_APPROVALS, EDITABLE_RULES, INTERNAL_TOOLS, type ApprovalPolicy, type ApprovalRules, type InternalToolName } from '../contracts/permissions.js';
+import { RULES, INTERNAL_TOOLS, type ApprovalPolicy, type Rule, type RuleMatch, type PermissionFacts, type InternalToolName } from '../contracts/permissions.js';
+import { matchPermissions } from './permission-match.js';
+import { operationTarget, reserveRule, type ActionLookup } from './permission-target.js';
 import type { PermissionRequest } from '../contracts/types.js';
 import { projectSlug } from '../kernel/project-slug.js';
 import { isNativeShell, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
@@ -123,66 +125,60 @@ export interface PermissionContext {
   cwd?: string;
   canonicalizePath?: (target: string) => string;
   fullWorkstream?: boolean;
+  limited?: boolean;
+  readOnly?: boolean;
+  lookup?: ActionLookup;
 }
-
-type Rule = keyof ApprovalRules | 'protected' | 'restricted' | 'read' | 'action' | 'confirm' | 'budget';
-export interface PermissionVerdict {
-  decision: 'allow' | 'ask' | 'deny' | 'redirect';
-  rule: Rule;
+export interface PermissionVerdict extends RuleMatch {
   reason: string | null;
+  detail: string;
   effect: boolean;
+  facts: PermissionFacts;
   tool?: InternalToolName;
 }
 
-// Only the three explicitly configurable rules accept policy overrides.
-// No user setting, autonomy mode or provider approval can weaken a fixed rule.
-function verdict(ctx: PermissionContext, rule: Rule, reason: string, tool?: InternalToolName): PermissionVerdict {
-  const policy = ctx.policy ?? DEFAULT_APPROVALS;
-  const scope = policy.scopes[ctx.scopeId ?? 'main'];
-  let decision: PermissionVerdict['decision'];
-  switch (rule) {
-    case 'protected': decision = 'deny'; break;
-    case 'restricted': case 'confirm': case 'budget': decision = 'ask'; break;
-    case 'read': case 'action': decision = 'allow'; break;
-    default: {
-      const value = scope?.[rule] ?? policy.defaults[rule];
-      decision = EDITABLE_RULES[rule].some(choice => choice === value) ? value : 'deny';
-    }
-  }
-  return { rule, decision, reason: decision === 'allow' ? null : reason, tool,
-    effect: rule !== 'read' && rule !== 'shellRead' && rule !== 'budget' };
-}
-
-// A compound command needs every permission. A permitted read cannot hide a
-// write, and an approval for a different segment cannot override a refusal.
-function combine(a: PermissionVerdict, b: PermissionVerdict): PermissionVerdict {
-  const rank = { allow: 0, ask: 1, redirect: 2, deny: 3 };
-  const winner = rank[a.decision] > rank[b.decision] || (a.decision === b.decision && a.effect) ? a : b;
-  return { ...winner, effect: a.effect || b.effect };
-}
-
 export function decideTaskPermission(req: PermissionRequest, ctx: PermissionContext = {}): PermissionVerdict {
-  const decide = (rule: Rule, reason: string, tool?: InternalToolName) => verdict(ctx, rule, reason, tool);
   const tool = internalToolName(req.toolName);
+  const target = operationTarget(ctx.scopeId ?? 'main', tool, req, ctx.lookup);
+  function evaluate(items: { rule: Rule; reason: string }[], effect: boolean, name?: InternalToolName): PermissionVerdict {
+    const facts = { ...target, rules: [...new Set(items.map(row => row.rule))],
+      full: ctx.fullWorkstream, limited: ctx.limited, readOnly: ctx.readOnly };
+    const match = matchPermissions(facts, ctx.policy);
+    const detail = items.find(item => item.rule === match.rule)!.reason;
+    return { ...match, facts, effect, detail, reason: match.decision === 'allow' ? null : detail, tool: name };
+  }
+  function decide(rule: Rule, reason: string, name?: InternalToolName) {
+    const effect = name ? INTERNAL_TOOLS[name].access !== 'read' : !['read', 'shellRead', 'budget'].includes(rule);
+    return evaluate([{ rule, reason }], effect, name);
+  }
   if (tool) {
     const entry = INTERNAL_TOOLS[tool];
+    const raw = req.rawInput as Record<string, unknown> | undefined;
+    let category: Rule = 'category' in entry ? entry.category : entry.access;
+    if (tool === 'kith_action_reserve') {
+      category = reserveRule(raw?.actionType);
+      if (target.platform === 'email') category = 'mail';
+    }
+    if (tool === 'kith_action_reconcile') {
+      if (ctx.lookup && !target.platform) return decide('protected', '回执不存在或不属于当前工位');
+      if (raw?.status === 'failed_safe') category = 'unlock';
+    }
     if (tool === 'kith_memory_save') {
-      const input = req.rawInput as Record<string, unknown> | undefined;
-      if (input?.target === 'project') {
+      if (raw?.target === 'project') {
         let slug: string;
-        try { slug = projectSlug(String(input.projectName ?? '')); }
+        try { slug = projectSlug(String(raw.projectName ?? '')); }
         catch { return decide('protected', '缺少有效的目标工位'); }
+        category = 'progress';
         if (ctx.scopeId !== 'ws:' + slug) return decide('protected', '只能更新当前工位进展');
       }
     }
-    if (entry.access === 'confirm') {
+    if (entry.access === 'guarded' && 'reason' in entry) {
       if (tool === 'kith_sandbox_exec' && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
-      const raw = req.rawInput as Record<string, unknown> | undefined;
       const network = tool === 'kith_sandbox_exec' && raw?.allowNetwork;
-      return decide('confirm', entry.reason + (network ? '（启用网络）' : ''), tool);
+      return decide(category, entry.reason + (network ? '（启用网络）' : ''), tool);
     }
     if (req.kind && MUTATING_KINDS.has(req.kind)) return decide('protected', '工具操作类型不匹配');
-    return decide(entry.access, '保存工作区内容', tool);
+    return decide(category, category === 'read' || category === 'action' ? '内置工具' : RULES[category].label, tool);
   }
   if (targetsLocalControl(JSON.stringify(req.rawInput ?? ''))) return decide('protected', '禁止直接访问本机管理端或浏览器调试端');
   if (reservedTool(req.toolName)) return decide('protected', '未注册的内部工具或错误的工具来源');
@@ -195,13 +191,14 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   const projectOnly = () => decide('protected', '工位档案只能通过工位服务更新正文');
   if (fileChange && extractTargetPathList(req).some(managed)) return projectOnly();
   if (req.toolName === 'task_budget') return decide('budget', '追加工具调用额度');
-  if (!/\s/.test(req.toolName) &&
+  if (req.kind !== 'delete' && !/\s/.test(req.toolName) &&
       /^(?:.*[_-])?(?:publish|delete|remove|drop|destroy|purge|wipe|send_email|send_message|post_tweet|submit_payment|checkout|transfer)(?:[_-].*)?$/i.test(req.toolName)) {
     return decide('restricted', '高风险外部/删除工具');
   }
   const native = isNativeShell(req.toolName);
   const command = extractCommandText(req);
-  const hasCommand = native || req.kind === 'execute' || command !== req.toolName;
+  const inline = !!req.toolName && (req.rawInput as Record<string, unknown> | undefined)?.CommandLine === req.toolName;
+  const hasCommand = native || inline || req.kind === 'execute' || command !== req.toolName;
   if (!hasCommand && (req.kind === 'read' || req.kind === 'search')) {
     return isSensitivePathAccess(req) ? decide('protected', '访问敏感凭据/系统认证文件') : decide('read', '');
   }
@@ -212,16 +209,16 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     const paths = extractTargetPathList(req);
     const targets = paths.join(' ') + ' ' + req.title;
     if (WATCHDOG_PATH_RE.test(targets) || SENSITIVE_PATH_RE.test(targets)) return decide('protected', '修改受保护文件');
-    if (!paths.length || !paths.every(allowedPath)) return decide('restricted', '修改工作区外或受保护目录文件');
-    if (req.kind === 'delete') return decide('restricted', '删除文件/资源操作');
+    if (!paths.length || !paths.every(allowedPath)) return decide('outside', '修改工作区外或受保护目录文件');
+    if (req.kind === 'delete') return decide('deleteFile', '删除文件/资源操作');
   }
   const danger = classifyDangerousShellCommand(command);
   if (danger && (danger.rule === 'protected' || !hasCommand)) return decide(danger.rule, danger.reason);
   if (hasCommand) {
     // A command-shaped argument does not make a third-party MCP a host shell.
     const server = parseToolIdentifier(req.toolName)?.server;
-    if (server) return decide('restricted', '外部工具要求执行命令');
-    const shellRequest = command !== req.toolName && (native || req.kind === 'execute');
+    if (server) return decide('externalTool', '外部工具要求执行命令');
+    const shellRequest = inline || command !== req.toolName && (native || req.kind === 'execute');
     let touchesProject = false;
     const operations = classifyHostShellBoundary(command, target => {
       touchesProject ||= managed(target);
@@ -229,17 +226,12 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     }, ctx.fullWorkstream);
     if (touchesProject) return projectOnly();
     if (fileChange) operations.push({ rule: 'workspaceWrite', reason: '工作区内文件变更' });
-    if (danger) {
-      for (const { rule, reason } of operations) {
-        const restriction = decide(rule, reason);
-        if (rule !== 'unverifiedShell' && restriction.decision === 'deny') return restriction;
-      }
-      return decide(danger.rule, danger.reason);
-    }
-    return operations.map(({ rule, reason }) =>
-      rule === 'unverifiedShell' && !shellRequest
-        ? decide('restricted', '未验证的执行请求') : decide(rule, reason)
-    ).reduce(combine);
+    const checks = operations.filter(row => !danger || row.rule !== 'unverifiedShell')
+      .map(({ rule, reason }): { rule: Rule; reason: string } =>
+        rule === 'unverifiedShell' && !shellRequest
+          ? { rule: 'externalTool', reason: '未验证的执行请求' } : { rule, reason });
+    if (danger) checks.unshift(danger);
+    return evaluate(checks, checks.some(check => check.rule !== 'shellRead'));
   }
   return fileChange ? decide('workspaceWrite', '工作区内文件变更') : decide('action', '');
 }

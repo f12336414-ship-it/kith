@@ -212,7 +212,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
           actionReconcile: async (input, ctx) => {
             if (!ctx?.taskId || !input.note?.trim() || input.status === 'uncertain') throw new Error('核验记录需要有效依据');
             const owner = {taskId:ctx.taskId,scopeId:scope(ctx)};
-            return authorized(ctx,'kith_action_reconcile',input,async () => deps.actionGuard!.finish(input, owner, 'uncertain'));
+            return authorized(ctx, 'kith_action_reconcile', input, async () => deps.actionGuard!.finish(input, owner, 'uncertain'));
           },
           actionList: async (query) => deps.actionGuard!.list(query),
         }

@@ -2,7 +2,7 @@ import { targetsLocalControl } from '../kernel/local-control.js';
 import { SENSITIVE_PATH_RE } from './permission-paths.js';
 
 interface ShellAssessment {
-  rule: 'protected' | 'restricted' | 'shellRead' | 'workspaceWrite' | 'unverifiedShell';
+  rule: 'protected' | 'restricted' | 'outside' | 'shellRead' | 'workspaceWrite' | 'unverifiedShell';
   reason: string;
 }
 
@@ -233,7 +233,7 @@ function classifySegment(text: string, allowsWrite: (target: string) => boolean)
     const paths = args.filter(arg => !arg.startsWith('-'));
     const knownOptions = args.filter(arg => arg.startsWith('-')).every(arg => /^-(?:[afinpRrv]+|-)$/.test(arg));
     if (!knownOptions || !paths.length || !paths.every(target => !/[?*[\]]/.test(target) && allowsWrite(target))) {
-      return { rule: 'restricted', reason: '修改工作区外或无法确认位置的文件' };
+      return { rule: 'outside', reason: '修改工作区外或无法确认位置的文件' };
     }
     return WRITE;
   }

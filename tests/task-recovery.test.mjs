@@ -525,7 +525,7 @@ test('A policy denial cannot leave a successful idempotency key when the user re
   const h = managerFor(t, async req => {
     result = await req.onPermission(nativeCommand('python3 -c "print(42)"'));
     return { ...reply('权限被拒绝，无法执行，任务未完成'), toolCalls: 1 };
-  }, { makeGate: (s, l, b, w) => new TaskApprovalGate(s.tasks, s.approvals, l, { notify: async () => { } }, b, w, canonicalPath, () => policy) });
+  }, { makeGate: (s, l, b, w) => new TaskApprovalGate(s.tasks, s.approvals, l, { notify: async () => { } }, b, w, canonicalPath, { getPolicy: () => policy }) });
   const task = h.dispatch('test block');
   await until(() => h.store.tasks.getById(task.id).receipt);
   policy.defaults.unverifiedShell = 'ask';
@@ -576,6 +576,8 @@ test('An unrelated worker cannot release an active or confirmed reservation', as
   const gate = h.manager.getApprovalGate();
   const handlers = createInternalToolHandlers({ tasks: h.tasks, actionGuard: guard });
   const specs = createInternalToolSpecs(handlers, { workspaceDir: h.ws, run: (...args) => gate.runTaskTool(...args) });
+  const off = h.bus.on('task.approval_needed', ev => gate.resolve(ev.approvalId, 'approved'));
+  t.after(off);
   h.dispatch('first');
   const second = h.dispatch('next');
   await until(() => h.store.tasks.getById(second.id).receipt);

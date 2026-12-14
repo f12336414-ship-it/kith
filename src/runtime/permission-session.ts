@@ -1,0 +1,82 @@
+import {
+  ApprovalConfigError, DEFAULT_APPROVALS, type ApprovalPolicy, type PermissionJournal,
+} from '../contracts/permissions.js';
+import type { PermissionRequest, TaskRecord } from '../contracts/types.js';
+import { stableJson } from '../kernel/stable-json.js';
+import { decideTaskPermission, type PermissionContext, type PermissionVerdict } from './permission-policy.js';
+import { canReuse, targetKey } from './permission-match.js';
+import type { ActionLookup } from './permission-target.js';
+import { restrictAutonomy } from './workstream-context.js';
+
+export interface PermissionServices {
+  getPolicy?: () => ApprovalPolicy | undefined;
+  savePolicy?: (policy: ApprovalPolicy) => void;
+  journal?: PermissionJournal;
+  lookup?: ActionLookup;
+  autonomy?: (scope: string) => string | undefined;
+  senderIdentity?: (selector?: string) => { id: string; email: string };
+  recordChatNotice?: (scope: string, text: string) => void;
+}
+
+export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['autonomy']) {
+  const scopeId = task.scopeId ?? 'main';
+  const work = task.kind === 'workstream-step';
+  const payload = work ? JSON.parse(task.payloadJson) : {};
+  const current = autonomy ? autonomy(scopeId) : payload.autonomy;
+  const full = work && restrictAutonomy(payload.autonomy, current) === 'full';
+  return { scopeId, fullWorkstream: full, limited: work ? !full : scopeId !== 'main' && current !== 'full',
+    readOnly: payload.recoveryMode === 'reconcile_readonly' };
+}
+
+// A settings change invalidates temporary grants even before the task is finished.
+export class PermissionSession {
+  private grants = new Map<string, Map<string, string>>();
+  constructor(private readonly services: PermissionServices) {}
+  private policy() { return this.services.getPolicy?.() ?? DEFAULT_APPROVALS; }
+  clear(id?: string) {
+    if (id) this.grants.delete(id);
+    else this.grants.clear();
+  }
+
+  evaluate(task: TaskRecord, req: PermissionRequest, ctx: PermissionContext) {
+    const policy = this.policy();
+    const v = decideTaskPermission(req, { ...ctx, ...taskLimits(task, this.services.autonomy), lookup: this.services.lookup, policy });
+    if (v.decision === 'ask' && canReuse(v.facts, v.rule)) {
+      const value = this.grants.get(task.id)?.get(targetKey(v.facts) + v.rule);
+      if (value && value === stableJson(policy)) return { ...v, decision: 'allow' as const, reason: null, source: '本任务授权' };
+    }
+    return v;
+  }
+
+  grantCallback(task: TaskRecord, v: PermissionVerdict, stillValid: () => boolean) {
+    const snapshot = stableJson(this.policy());
+    return (duration: 'task' | 'scope') => {
+      const policy = this.policy();
+      if (!canReuse(v.facts, v.rule) || snapshot !== stableJson(policy) || !stillValid()) {
+        throw new ApprovalConfigError('审批条件已变更，请刷新后重新检查。');
+      }
+      const { scopeId, platform, account } = v.facts;
+      if (duration === 'task') {
+        const grants = this.grants.get(task.id) ?? new Map();
+        grants.set(targetKey(v.facts) + v.rule, snapshot);
+        this.grants.set(task.id, grants);
+        return;
+      }
+      if (!this.services.savePolicy) throw new ApprovalConfigError('策略存储不可用');
+      const next = structuredClone(policy);
+      if (platform) {
+        const rows = next.targets ??= [];
+        let row = rows.find(t => targetKey(t) === targetKey(v.facts));
+        if (!row) {
+          row = { scopeId, platform, account, rules: {} };
+          rows.push(row);
+        }
+        Object.assign(row.rules, { [v.rule]: 'allow' });
+      } else {
+        const rules = next.scopes[scopeId] ??= {};
+        Object.assign(rules, { [v.rule]: 'allow' });
+      }
+      this.services.savePolicy(next);
+    };
+  }
+}

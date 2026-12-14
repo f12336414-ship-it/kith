@@ -28,7 +28,7 @@ function withTempDir(fn) {
     });
 }
 
-test('kith_action_reconcile does not prompt human approval in task lane, stays blocked in chat lane, and reconciles uncertain records safely', async () => {
+test('kith_action_reconcile asks only for unlocking in task lane, stays blocked in chat lane, and reconciles uncertain records safely', async () => {
   await withTempDir(async (ws) => {
     const bus = new EventBus();
     const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
@@ -57,10 +57,10 @@ test('kith_action_reconcile does not prompt human approval in task lane, stays b
         proactive,
         loginPrompts: { request: async () => { throw new Error('unused'); } },
         actionGuard: guard,
-        authorizeToolCall: async (_taskId, name) => {
-          const d = decideTaskPermission({ sessionId: 't', toolName: name, title: name, kind: 'other', options: [] }).decision;
+        authorizeToolCall: async (_taskId, name, rawInput) => {
+          const d = decideTaskPermission({ sessionId: 't', toolName: name, title: name, kind: 'other', rawInput, options: [] }).decision;
           if (d === 'ask') promptCount += 1;
-          return { approved: d === 'allow' };
+          return { approved: d === 'allow' || d === 'ask' };
         },
       });
 
@@ -80,6 +80,7 @@ test('kith_action_reconcile does not prompt human approval in task lane, stays b
       const rSafe = await handlers.actionReconcile({
         actionId: resv2.actionId, status: 'failed_safe', note: 'Verified article absent from draft & published lists',
       }, { lane: 'task', taskId: tRec.id, scopeId: 'ws:blog-ops' });
+      assert.equal(promptCount, 1);
       assert.equal(rSafe.updated, true);
       assert.equal(rSafe.action.status, 'failed_safe');
 
@@ -105,7 +106,7 @@ test('Approval notifications never truncate IDs/instructions, persist into main 
       const gate = new TaskApprovalGate(
         store.tasks, store.approvals, locks,
         { async notify(title, body, urgency) { sent.push({ title, body, urgency }); } },
-        bus, ws, undefined, undefined, undefined, recorder
+        bus, ws, undefined, { recordChatNotice: recorder }
       );
       const t = new TaskStoreService(store.tasks, bus).dispatchTask({
         kind: 'workstream-step',

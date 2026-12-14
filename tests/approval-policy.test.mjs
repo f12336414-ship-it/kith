@@ -81,12 +81,12 @@ test('Tool catalog is the single source for lane visibility and permission mode'
   for (const spec of specs) {
     const row = INTERNAL_TOOLS[spec.name];
     assert.equal(spec.lane, row.lane);
-    const req = tool('mcp__kith-core__'+spec.name);
+    const req = tool('mcp__kith-core__'+spec.name, spec.name === 'kith_action_reserve' ? { actionType: 'publish' } : {});
     assert.equal(isL0ChatPermissionAllowed(req), row.lane === 'both', spec.name);
     const result = decideTaskPermission(req);
-    assert.equal(result.rule, row.access, spec.name);
+    assert.equal(result.rule, row.category ?? row.access, spec.name);
     assert.equal(result.effect, row.access !== 'read', spec.name);
-    assert.equal(result.decision, row.access === 'confirm' ? 'ask' : 'allow', spec.name);
+    assert.equal(result.decision, ['sandbox','mail','install','publish','skill'].includes(row.category) ? 'ask' : 'allow', spec.name);
   }
 });
 
@@ -103,7 +103,7 @@ function fixture(t) {
     {create:row=>records.set(row.id,row), getById:id=>records.get(id),
       resolve(id,state){ const row=records.get(id); row.status=state; return row; }},
     {acquire:()=>({acquired:true}),releaseAll(){}}, {notify:async title=>notices.push(title)}, {emit(){}},
-    dir,undefined,()=>settings.get().approvals);
+    dir,undefined,{getPolicy:()=>settings.get().approvals,savePolicy:approvals=>settings.update({approvals})});
   gate.bindActiveTaskLookup(id=>id===active.task.id?active:undefined);
   t.after(()=>gate.dispose());
   const propose=req=>gate.requestPermission(active.task,[],req,active.traceEvents,active.onLocksReleased);
@@ -123,9 +123,9 @@ test('Policy persists, rejects stale saves, invalid scopes, unsafe grants and un
     await endpoint.handle({method,url:{pathname:url},readJson:async()=>body,sendJson:(code,result)=>{assert.equal(code,200);response=result}});
     return response;
   }
-  const {policy:previous,choices}=await request('GET');
+  const {policy:previous,rules}=await request('GET');
   assert.deepEqual(previous,DEFAULT_APPROVALS);
-  assert.ok(!choices.unverifiedShell.includes('allow'));
+  assert.ok(!rules.unverifiedShell.choices.includes('allow'));
   const next=policy();
   next.scopes['ws:alpha']={workspaceWrite:'deny'};
   assert.deepEqual((await request('PUT',{previous,policy:next})).policy,next);

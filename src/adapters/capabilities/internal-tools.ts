@@ -75,8 +75,9 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
       async execute(args, ctx) {
         if (lane === 'task' && ctx?.lane !== 'task') throw new Error('Task required');
         const input = validator.parse(args);
-        // Confirmed operations acquire their lease at the final execution boundary.
-        if (ctx?.lane !== 'task' || access === 'confirm') return handler(input, ctx);
+        // Guarded handlers authorize normalized inputs at the execution boundary.
+        // Never take a second lease for the same task in the outer wrapper.
+        if (ctx?.lane !== 'task' || access === 'guarded') return handler(input, ctx);
         if (!runtime) {
           if (access !== 'read') throw new Error('Task approval gate required');
           return handler(input, ctx);

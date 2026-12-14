@@ -27,6 +27,7 @@ import { getSchemaVersion, runSqliteMigrations } from './sqlite-migrations.js';
 import { SqliteProactiveStore } from './sqlite-proactive-store.js';
 import { SqliteRuntimeStore } from './sqlite-runtime-store.js';
 import { SqliteTaskStore } from './sqlite-task-store.js';
+import { SqlitePermissionJournal } from './sqlite-permission-journal.js';
 import { SqliteUsageStore } from './sqlite-usage-store.js';
 import { SqliteWorkstreamSchedule } from './sqlite-workstream-schedule.js';
 import { SqliteWorkstreamStore } from './sqlite-workstream-store.js';
@@ -37,6 +38,7 @@ export interface SqliteStorageBundle {
   memory: MemoryIndexRepo;
   usage: UsageRepo;
   approvals: ApprovalRepo;
+  journal: SqlitePermissionJournal;
   actions: ExternalActionRepo;
   locks: ResourceLockRepo;
   proactive: ProactiveRepo;
@@ -72,6 +74,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
   const artifacts = new SqliteArtifactStore(dbPath, artifactsDir);
 
   const db = new DatabaseSync(dbPath);
+  let journal: SqlitePermissionJournal;
   let archive: SqliteArchive;
   try {
     if (!db.prepare("SELECT 1 FROM pragma_module_list WHERE name = 'fts5'").get()) {
@@ -89,6 +92,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
       },
     });
     archive = new SqliteArchive(db, workspaceDir, projectSlug);
+    journal = new SqlitePermissionJournal(dbPath === ':memory:' ? dbPath : dbPath + '.permissions');
   } catch (error) {
     db.close();
     throw error;
@@ -117,7 +121,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     tasks: new SqliteTaskStore(db, (scope, key) => archive.findCompleted(scope, key)),
     memory: new SqliteMemoryStore(db),
     usage: new SqliteUsageStore(db),
-    approvals: runtimeStore,
+    approvals: runtimeStore, journal,
     actions: new SqliteActionStore(db),
     locks: runtimeStore,
     proactive: new SqliteProactiveStore(db),
@@ -133,6 +137,8 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
       return row ? Object.values(row)[0] : undefined;
     },
     getSchemaVersion: () => getSchemaVersion(db),
-    close: () => db.close(),
+    close() {
+      try { journal.close(); } finally { db.close(); }
+    },
   };
 }

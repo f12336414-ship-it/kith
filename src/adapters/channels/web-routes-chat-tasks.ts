@@ -1,3 +1,4 @@
+import { ApprovalConfigError, type Grant } from '../../contracts/permissions.js';
 import type { ModelChoice } from '../../contracts/model-types.js';
 import { z } from 'zod';
 import { DEFAULT_CHAT_SCOPE, normalizeScopeId, type ChatScopeSummary, type CompactScopeResult, type ScopeContextState } from '../../contracts/context-types.js';
@@ -35,7 +36,7 @@ export interface TaskRouteService {
 
 export interface ApprovalRouteService {
   listPending(): ApprovalRecord[];
-  resolve(id: string, decision: 'approved' | 'denied', reason?: string): Promise<ApprovalRecord | null>;
+  resolve(id: string, decision: 'approved' | 'denied', reason?: string, grant?: Grant): Promise<ApprovalRecord | null>;
 }
 
 export interface LoginRouteService {
@@ -211,8 +212,16 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
       if (method === 'POST' && /^\/api\/approvals\/[^/]+\/resolve$/.test(p)) {
         const id = decodePathParam(p.split('/')[3]);
         const body = await readJson();
-        const decision = body.decision === 'approved' ? 'approved' : 'denied';
-        sendJson(200, await deps.approvals.resolve(id, decision, typeof body.reason === 'string' ? body.reason : undefined));
+        const parsed = z.strictObject({ decision: z.enum(['approved', 'denied']), grant: z.enum(['once','task','scope']).optional(),
+          reason: z.string().max(500).optional() }).safeParse(body);
+        if (!parsed.success) throw new HttpError(400, '无效的审批请求');
+        const { decision, reason, grant } = parsed.data;
+        try {
+          sendJson(200, await deps.approvals.resolve(id, decision, reason, grant));
+        } catch (error) {
+          if (error instanceof ApprovalConfigError) throw new HttpError(409, error.message);
+          throw error;
+        }
         return true;
       }
       if (method === 'GET' && p === '/api/login-requests') {

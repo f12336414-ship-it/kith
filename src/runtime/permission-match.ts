@@ -1,0 +1,73 @@
+import {
+  DEFAULT_APPROVALS, RULES, PUBLISH_RULES, type ApprovalPolicy, type ApprovalRules, type PermissionFacts,
+  type PermissionMode, type Rule, type RuleId, type RuleMatch, type RuleTarget, type Notifications,
+} from '../contracts/permissions.js';
+
+export const isPublish = (key: Rule) => PUBLISH_RULES.includes(key);
+const rank = { allow: 0, ask: 1, redirect: 2, deny: 3 };
+const system = '系统保护';
+
+export function targetKey(t: RuleTarget) {
+  return JSON.stringify([t.scopeId, t.platform, t.account]);
+}
+
+export function canReuse(facts: PermissionFacts, rule: Rule): rule is RuleId {
+  if (rule === 'read' || rule === 'action' || facts.rules.length !== 1) return false;
+  if (RULES[rule].target && !facts.platform) return false;
+  if (isPublish(rule) && (!facts.account || facts.limited || facts.readOnly)) return false;
+  if (rule === 'receipt' && !facts.account) return false;
+  return RULES[rule].choices.some(v => v === 'allow');
+}
+
+function layers(policy: ApprovalPolicy, t: RuleTarget, key: RuleId) {
+  const levels: { source: string; rules?: ApprovalRules; notices?: Notifications; account?: string }[] = [];
+  const { scopeId } = t;
+  if (RULES[key].target && t.platform) {
+    for (const account of t.account ? [t.account, undefined] : [undefined]) {
+      const row = policy.targets?.find(v => v.scopeId === scopeId && v.platform === t.platform && v.account === account);
+      if (row) levels.push({ account, source: account ? '指定账号' : '指定平台', rules: row.rules, notices: row.notifications });
+    }
+  }
+  if (scopeId) levels.push({ source: scopeId === 'main' ? '主对话' : '当前工位',
+    rules: policy.scopes[scopeId], notices: policy.notifications?.[scopeId] });
+  levels.push({ source: '全局设置', rules: policy.defaults, notices: policy.notifications?.[''] });
+  return levels;
+}
+
+export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy = DEFAULT_APPROVALS): RuleMatch {
+  const fixed = (decision: PermissionMode, source = system): RuleMatch =>
+    ({ rule: key, decision, source, notification: 'push', notificationSource: '系统默认' });
+  if (key === 'protected') return fixed('deny');
+  if (key === 'read' || key === 'action') return fixed('allow', '内置工具');
+  if (t.readOnly && (isPublish(key) || key === 'mail' || key === 'unlock')) return fixed('deny', '只读核验任务');
+  const levels = layers(policy, t, key);
+  const config = levels.find(v => v.rules?.[key]);
+  const notice = levels.find(v => v.notices?.[key]);
+  const full = isPublish(key) && t.full && t.platform && t.account;
+  let source = config?.source ?? (full ? '工位全授权' : '系统默认');
+  let decision: PermissionMode = config?.rules?.[key] ?? (full ? 'allow' : RULES[key].initial);
+  if (!RULES[key].choices.some(v => v === decision)) return fixed('deny');
+  if (isPublish(key) && decision === 'allow' && (!t.account || !t.platform || t.limited || (config && !config.account))) {
+    decision = 'ask';
+    source = t.limited ? '工位授权限制' : '需指定平台账号';
+  }
+  // The original workspace policy also guards skill and memory writes, unless explicitly configured.
+  if (!config && ['memory', 'skill', 'progress'].includes(key)) {
+    const parent = levels.find(v => v.rules?.workspaceWrite);
+    if (parent?.rules?.workspaceWrite && rank[parent.rules.workspaceWrite] > rank[decision]) {
+      source = parent.source + ' · 工作区写入';
+      decision = parent.rules.workspaceWrite;
+    }
+  }
+  return { rule: key, decision, source, notification: notice?.notices?.[key] ?? 'push',
+    notificationSource: notice?.source ?? '系统默认' };
+}
+
+// Each component is required. When equally restrictive, prefer a mandatory operation for the explanation.
+export function matchPermissions(facts: PermissionFacts, policy = DEFAULT_APPROVALS): RuleMatch {
+  return facts.rules.map(key => matchRule(key, facts, policy)).reduce((a, b) => {
+    if (rank[a.decision] !== rank[b.decision]) return rank[a.decision] > rank[b.decision] ? a : b;
+    if (a.rule === 'shellRead' || a.rule === 'workspaceWrite') return b;
+    return a;
+  });
+}

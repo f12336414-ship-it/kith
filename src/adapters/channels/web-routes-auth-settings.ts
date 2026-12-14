@@ -1,4 +1,4 @@
-import { ApprovalConfigError, DEFAULT_APPROVALS, EDITABLE_RULES } from '../../contracts/permissions.js';
+import { ApprovalConfigError, DEFAULT_APPROVALS, RULES, type ApprovalPolicy, type RuleTarget } from '../../contracts/permissions.js';
 import type { AcpPreset } from '../../contracts/model-types.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { ExternalMcpPort, LocalToolsPort, SettingsPort } from '../../contracts/ports.js';
@@ -29,7 +29,10 @@ export interface AuthRouteService {
 }
 
 export interface AuthSettingsRoutesDeps {
-  settings: SettingsPort;
+  settings: SettingsPort & {
+    validateApprovalDraft(policy: unknown, target: unknown): { policy: ApprovalPolicy; selection: RuleTarget };
+  };
+  previewPolicy?: (draft: ApprovalPolicy, selection: RuleTarget, saved: ApprovalPolicy) => unknown;
   updateSettings(patch: Partial<KithSettings>): Promise<KithSettings>;
   auth: AuthRouteService;
   externalMcps: ExternalMcpPort;
@@ -44,7 +47,20 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
     async handle({ method, url, readJson, sendJson }) {
       const p = url.pathname;
       if (p === '/api/approval-policy' && method === 'GET') {
-        sendJson(200, { policy: deps.settings.get().approvals ?? DEFAULT_APPROVALS, choices: EDITABLE_RULES });
+        sendJson(200, { policy: deps.settings.get().approvals ?? DEFAULT_APPROVALS, rules: RULES });
+        return true;
+      }
+      if (p === '/api/approval-policy/preview' && method === 'POST' && deps.previewPolicy) {
+        const body = await readJson();
+        const saved = deps.settings.get().approvals ?? DEFAULT_APPROVALS;
+        if (!isDeepStrictEqual(body.previous, saved)) throw new HttpError(409, '审批策略已更新，请重新加载。');
+        try {
+          const draft = deps.settings.validateApprovalDraft(body.policy, body.selection);
+          sendJson(200, deps.previewPolicy(draft.policy, draft.selection, saved));
+        } catch (error) {
+          if (error instanceof ApprovalConfigError) throw new HttpError(400, error.message);
+          throw error;
+        }
         return true;
       }
       if (p === '/api/approval-policy' && method === 'PUT') {

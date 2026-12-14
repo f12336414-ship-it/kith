@@ -3,6 +3,10 @@ import type { PermissionRequest } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import { extractCommandText, extractTargetPaths, internalToolName } from './permission-policy.js';
 
+export function approvalToolName(req: PermissionRequest): string {
+  return /^[\w.:-]{1,100}$/.test(req.toolName) ? redactSecrets(req.toolName) : 'shell';
+}
+
 export function formatApprovalTitle(reason: string, req: PermissionRequest, workspaceDir?: string): string {
   const tool = internalToolName(req.toolName);
   const raw = req.rawInput as Record<string, unknown> | undefined;

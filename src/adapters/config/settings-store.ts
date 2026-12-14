@@ -1,6 +1,6 @@
 import { DEFAULT_QQBOT_CONFIG } from '../../contracts/settings-types.js';
 import { DEFAULT_APPROVALS } from '../../contracts/permissions.js';
-import { approvalSettings } from './approval-settings.js';
+import { approvalSettings, validateApprovalDraft } from './approval-settings.js';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -181,6 +181,7 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
 }
 
 export class SettingsStore implements SettingsPort {
+  readonly validateApprovalDraft = validateApprovalDraft;
   private readonly settingsPath: string;
   private current: KithSettings;
   private cliSnapshot?: { expires: number; tools: DetectedCliInfo[] };

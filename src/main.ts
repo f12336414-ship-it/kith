@@ -60,6 +60,7 @@ import { LoginPromptManager } from './runtime/login-prompt-manager.js';
 import { LoginResumeCoordinator } from './runtime/login-resume-coordinator.js';
 import { ProactiveEngine } from './runtime/proactive.js';
 import { ResourceLockManager } from './runtime/resource-lock.js';
+import { PermissionReview } from './runtime/permission-review.js';
 import { TaskApprovalGate } from './runtime/task-approval-gate.js';
 import { createChatNoticeRecorder, createImApprovalHandler } from './runtime/im-approval-reply.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from './runtime/task-completion-coordinator.js';
@@ -133,9 +134,13 @@ async function bootstrap(): Promise<void> {
   });
   let invalidateChatScope: ((scopeId: string) => void) | undefined;
   const recordChatNotice = createChatNoticeRecorder(storage.messages, s => invalidateChatScope?.(s));
+  const review = new PermissionReview(storage, WORKSPACE_DIR);
   const approvalGate = new TaskApprovalGate(
     storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath,
-    () => settings.get().approvals, selector => emailService.senderIdentity(selector), recordChatNotice,
+    { getPolicy: () => settings.get().approvals, savePolicy: approvals => settings.update({ approvals }),
+      journal: storage.journal, lookup: id => storage.actions.getById(id),
+      autonomy: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
+      senderIdentity: selector => emailService.senderIdentity(selector), recordChatNotice },
   );
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
@@ -240,7 +245,7 @@ async function bootstrap(): Promise<void> {
         cancelTask: (id) => taskLane.cancelTask(id),
         getTaskTrace: (id) => { const t = tasks.inspectTask(id); return t ? workstreamActivity.readTaskTrace(t) : null; },
       },
-      approvals: { listPending: () => storage.approvals.listPending(), resolve: (id, d, r) => taskLane.resolveApproval(id, d, r) },
+      approvals: { listPending: () => approvalGate.listPending(), resolve: async (...args) => approvalGate.resolve(...args) },
       emergencyStopAll: async () => {
         const [cancelledTasks, chat] = await Promise.all([taskLane.emergencyStopAll(), chatLane.stopActive()]);
         return { stoppedChat: chat.stopped, cancelledTasks };
@@ -262,7 +267,7 @@ async function bootstrap(): Promise<void> {
     }),
     createModelRoutes(models),
     createAuthSettingsRoutes({
-      settings, auth: authService, externalMcps, localTools,
+      settings, auth: authService, externalMcps, localTools, previewPolicy: (...args) => review.preview(...args),
       updateSettings: patch => updateRuntimeSettings(patch, { settings, chatLane, signalWatcher, qqBotChannel, weixinChannel }),
       verifyBrowserSites: (ensure) => probeBrowserSiteSessions({ launcher: browserLauncher, settings, secrets, ensureBrowser: ensure }),
       onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },

@@ -13,6 +13,7 @@ const FORBIDDEN_WORKSPACE_ROOTS = new Set([
   'kith.db',
   'kith.db-wal',
   'kith.db-shm',
+  'kith.db.permissions', 'kith.db.permissions-wal', 'kith.db.permissions-shm',
 ]);
 export const WATCHDOG_PATH_RE = /(?:^|[\\/])src[\\/]watchdog(?:[\\/]|$)/i;
 const SAFE_PATH_CHARS_RE = /^[\p{L}\p{N}._:\\/ -]+$/u;

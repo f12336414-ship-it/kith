@@ -215,7 +215,7 @@ test('kith_send_email hard-enforces ExternalActionGuard, L0 isolates action tool
       // Permission policy matches MCP isolation
       assert.equal(isL0ChatPermissionAllowed({ sessionId: 's', toolName: 'kith_action_list', title: 'list', kind: 'read', options: [] }, DEFAULT_CHAT_INTERNAL_TOOLS), true);
       assert.equal(isL0ChatPermissionAllowed({ sessionId: 's', toolName: 'kith_action_reserve', title: 'res', kind: 'other', options: [] }, DEFAULT_CHAT_INTERNAL_TOOLS), false);
-      assert.equal(decideTaskPermission({ sessionId: 's', toolName: 'kith_action_reserve', title: 'res', kind: 'other', options: [] }).reason, null);
+      assert.equal(decideTaskPermission({ sessionId: 's', toolName: 'kith_action_reserve', title: 'res', kind: 'other', options: [] }).decision, 'ask');
       assert.equal(decideTaskPermission({ sessionId: 's', toolName: 'kith_action_finish', title: 'fin', kind: 'other', options: [] }).reason, null);
 
       // Task MCP kith_send_email physically executes once & blocks duplicate

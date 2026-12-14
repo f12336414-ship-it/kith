@@ -1,19 +1,51 @@
 import { z } from 'zod';
 import { normalizeScopeId } from '../../contracts/context-types.js';
-import { ApprovalConfigError, EDITABLE_RULES, type ApprovalPolicy } from '../../contracts/permissions.js';
+import { ApprovalConfigError, RULES, NOTIFICATIONS, appliesToTarget, type RuleId, type ApprovalPolicy } from '../../contracts/permissions.js';
 
-const rules = z.strictObject({
-  shellRead: z.enum(EDITABLE_RULES.shellRead),
-  workspaceWrite: z.enum(EDITABLE_RULES.workspaceWrite),
-  unverifiedShell: z.enum(EDITABLE_RULES.unverifiedShell),
+const scope = z.string().min(1).refine(id => normalizeScopeId(id) === id);
+const name = z.string().regex(/^[\p{L}\p{N}@+_.-]{1,96}$/u).refine(v => v === v.toLowerCase());
+const selection = z.strictObject({
+  scopeId: z.union([scope, z.literal('')]), platform: name.optional(), account: name.optional(),
+}).refine(v => (!v.account || !!v.platform) && (!v.platform || !!v.scopeId));
+
+function fields(target: boolean, notifications: boolean) {
+  return z.strictObject(Object.fromEntries(Object.entries(RULES)
+    .filter(([, r]) => (!target || r.target) && r.choices.length > 1)
+    .map(([key, r]) => [key, z.enum(notifications ? NOTIFICATIONS : r.choices).optional()])));
+}
+const rules = fields(false, false);
+const notices = fields(false, true);
+const target = z.strictObject({
+  scopeId: scope, platform: name, account: name.optional(),
+  rules: fields(true, false), notifications: fields(true, true).optional(),
 });
 const schema = z.strictObject({
-  defaults: rules,
-  scopes: z.record(z.string().refine(id => normalizeScopeId(id) === id), rules.partial()),
+  defaults: rules, scopes: z.record(scope, rules),
+  notifications: z.record(z.union([scope, z.literal('')]), notices).optional(),
+  targets: z.array(target).max(500).optional(),
+}).superRefine((v, ctx) => {
+  const seen = new Set<string>();
+  for (const t of v.targets ?? []) {
+    const id = JSON.stringify([t.scopeId, t.platform, t.account]);
+    if (seen.has(id)) ctx.addIssue({ code: 'custom', message: '重复的目标' });
+    seen.add(id);
+    for (const key of Object.keys({ ...t.rules, ...t.notifications })) {
+      if (!appliesToTarget(key as RuleId, t)) ctx.addIssue({ code: 'custom', message: '规则不适用于该目标' });
+    }
+  }
+  for (const row of [v.defaults, ...Object.values(v.scopes), ...(v.targets ?? []).filter(t => !t.account).map(t => t.rules)]) {
+    if (row.publish === 'allow' || row.reply === 'allow') ctx.addIssue({ code: 'custom', message: '放行需要指定账号' });
+  }
 });
 
 export function approvalSettings(input: unknown): ApprovalPolicy {
   const parsed = schema.safeParse(input);
-  if (!parsed.success) throw new ApprovalConfigError('无效的审批策略。请检查工作范围和各类操作的可选权限。');
-  return parsed.data;
+  if (!parsed.success) throw new ApprovalConfigError('无效的审批策略。请检查工作范围、平台账号和各类操作的可选权限。');
+  return parsed.data as ApprovalPolicy;
+}
+
+export function validateApprovalDraft(policy: unknown, target: unknown) {
+  const result = selection.safeParse(target);
+  if (!result.success) throw new ApprovalConfigError('请选择有效的工位与平台账号。');
+  return { policy: approvalSettings(policy), selection: result.data };
 }

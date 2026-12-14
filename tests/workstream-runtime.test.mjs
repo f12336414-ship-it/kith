@@ -685,7 +685,7 @@ scenario('Progress writes cannot change control fields, write another workstream
     scopes: { 'ws:alpha': { workspaceWrite: 'allow' } }
   };
   const gate = new TaskApprovalGate(store.tasks, store.approvals, new ResourceLockManager(store.locks),
-    { notify: async () => { } }, bus, ws, undefined, () => policy);
+    { notify: async () => { } }, bus, ws, undefined, { getPolicy: () => policy });
   const handlers = createInternalToolHandlers({ memory: mem, tasks, workstreams, workspaceDir: ws });
   const specs = createInternalToolSpecs(handlers, { workspaceDir: ws, run: (...args) => gate.runTaskTool(...args) });
   const save = specs.find(s => s.name === 'kith_memory_save');
