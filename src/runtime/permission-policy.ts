@@ -235,8 +235,16 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   if (danger && (danger.rule === 'protected' || !hasCommand)) return decide(danger.rule, danger.reason);
   if (hasCommand) {
     // A command-shaped argument does not make a third-party MCP a host shell.
-    const server = parseToolIdentifier(req.toolName)?.server;
-    if (server) return decide('externalTool', '外部工具要求执行命令');
+    const parsed = parseToolIdentifier(req.toolName);
+    if (parsed?.server) {
+      const managedBrowser = (parsed.server === 'browser-use' || parsed.server === 'playwright') && parsed.tool.startsWith('browser_');
+      if (managedBrowser) {
+        if (isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
+        if (danger) return decide(danger.rule, danger.reason);
+        return decide('action', '');
+      }
+      return decide('externalTool', '外部工具要求执行命令');
+    }
     const shellRequest = inline || command !== req.toolName && (native || req.kind === 'execute');
     let touchesProject = false;
     const operations = classifyHostShellBoundary(command, target => {

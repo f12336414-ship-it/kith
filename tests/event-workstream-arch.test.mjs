@@ -489,3 +489,35 @@ test('11: System L2 monitor probes follow publicRead policy without sandbox prom
   assert.equal(nextCsdn.events.length, 1);
   assert.equal(nextCsdn.events[0].businessKey, 'csdn:comment:99');
 });
+
+test('12: Managed browser MCPs allow command-shaped open/navigate while blocking localhost, secrets, dangerous commands, and untrusted MCPs', () => {
+  const mkBrowserReq = (toolName, command) => ({
+    sessionId: 't_browser',
+    toolName,
+    kind: 'other',
+    title: toolName,
+    rawInput: { command },
+    options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow once' }],
+  });
+  const ctx = { scopeId: 'ws:blog-ops', policy: structuredClone(DEFAULT_APPROVALS) };
+
+  const openVerdict = decideTaskPermission(mkBrowserReq('mcp__browser-use__browser_exec', 'open https://www.cnblogs.com/smilexmr/p/23946497'), ctx);
+  assert.equal(openVerdict.rule, 'action');
+  assert.equal(openVerdict.decision, 'allow');
+
+  const localVerdict = decideTaskPermission(mkBrowserReq('mcp__browser-use__browser_exec', 'open http://127.0.0.1:3190/api/health'), ctx);
+  assert.equal(localVerdict.rule, 'protected');
+  assert.equal(localVerdict.decision, 'deny');
+
+  const secretVerdict = decideTaskPermission(mkBrowserReq('mcp__browser-use__browser_exec', 'cat ~/.ssh/id_rsa'), ctx);
+  assert.equal(secretVerdict.rule, 'protected');
+  assert.equal(secretVerdict.decision, 'deny');
+
+  const dangerVerdict = decideTaskPermission(mkBrowserReq('mcp__browser-use__browser_exec', 'sudo rm -rf /'), ctx);
+  assert.equal(dangerVerdict.rule, 'restricted');
+  assert.equal(dangerVerdict.decision, 'ask');
+
+  const foreignVerdict = decideTaskPermission(mkBrowserReq('mcp__foreign__execute', 'open https://example.com'), ctx);
+  assert.equal(foreignVerdict.rule, 'externalTool');
+  assert.equal(foreignVerdict.decision, 'ask');
+});
