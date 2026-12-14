@@ -76,7 +76,7 @@ export const RULES = {
   reply: category(external, '回复评论', '在回复前申请防重占位。全授权工位默认允许，单独放行需指定账号。', normal, 'ask', true),
   mail: category(external, '发送邮件', '使用已绑定的发件账号向外发送邮件。', mandatory, 'ask', true),
   budget: category(fixed, '追加工具预算', '同意后追加本轮调用次数继续原任务。', mandatory, 'ask'),
-  sandbox: category(fixed, '沙箱执行', '执行隔离脚本，可能包含网络请求。', mandatory, 'ask'),
+  sandbox: category(tools, '沙箱执行', '执行隔离脚本，可能包含网络请求。默认每次确认，可按工位放行。', normal, 'ask'),
   install: category(fixed, '安装工具', '在沙箱验证并注册新的 L2 工具。', mandatory, 'ask'),
   outside: category(fixed, '工作区外写入', '写入授权目录之外或无法确认位置的文件。', mandatory, 'ask'),
   restricted: category(fixed, '危险命令与外部操作', '系统变更、危险命令或高风险工具。', mandatory, 'ask'),

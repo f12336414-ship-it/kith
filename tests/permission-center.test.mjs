@@ -163,7 +163,7 @@ test('Scope consent is stored only on the server-selected target. Restricted or 
   assert.deepEqual(next.targets,[{...target,rules:{publish:'allow'}}]);
   assert.equal(decide(tool('kith_action_reserve',{...post,account:'@you'}),{policy:next}).decision,'ask');
   next.defaults.shellRead='ask';h.save(next);
-  for(const op of [command('date && touch x'),tool('task_budget'),tool('kith_send_email'),tool('kith_sandbox_exec',{command:'ls'})]){
+  for(const op of [command('date && touch x'),tool('task_budget'),tool('kith_send_email'),tool('kith_register_l2_tool')]){
     const r=h.run(op);await until(h.pending);
     const id=h.pending().id;
     assert.equal(h.pending().explanation.reusable,false);

@@ -133,11 +133,16 @@ test('Policy persists, rejects stale saves, invalid scopes, unsafe grants and un
   await assert.rejects(request('PUT',{previous,policy:previous}),{statusCode:409});
   await assert.rejects(request('PUT',{approvals:previous},'/api/settings'),{statusCode:400});
   for(const patch of [{defaults:{...next.defaults,unverifiedShell:'allow'}},{scopes:{'ws:../main':{}}},
-    {scopes:{main:{sandbox:'allow'}}},{scopes:{main:{shellRead:'anything'}}},{confirm:'allow'}]){
+    {scopes:{main:{install:'allow'}}},{scopes:{main:{shellRead:'anything'}}},{confirm:'allow'}]){
     await assert.rejects(request('PUT',{previous:next,policy:{...next,...patch}}),{statusCode:400});
   }
   assert.deepEqual(settings.get().approvals,next);
   assert.deepEqual(new SettingsStore(dir).get().approvals,next);
+  const douyinAllow={...next,scopes:{...next.scopes,'ws:douyin-ops':{sandbox:'allow'}}};
+  const savedAllow=(await request('PUT',{previous:next,policy:douyinAllow})).policy;
+  assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'fc-list'}),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'allow');
+  assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'fc-list'}),{scopeId:'main',policy:savedAllow}).decision,'ask');
+  assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'cat .env'}),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'deny');
 });
 
 test('Live policy is checked again before granting a pending operation. Provider-wide trust is never selected',async t=>{
