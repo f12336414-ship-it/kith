@@ -15,7 +15,7 @@ import type {
   ExternalActionRecord, BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
   ObservabilityPort, ProjectMemoryPort, SkillLoaderPort, TaskRepo,
 } from '../contracts/ports.js';
-import { needsShellRecovery, unresolvedRefusal, TASK_TOOL_GUIDANCE } from './task-shell.js';
+import { recoveryPromptForTrace, unresolvedRefusal, TASK_TOOL_GUIDANCE } from './task-shell.js';
 import { combineTurns, isNormalStop, recoverEmptyWorkerReply, workerFailure } from './model-turn.js';
 import { emitTaskTrace } from './task-trace.js';
 import { workerInstructions, type StepContextDeps } from './workstream-context.js';
@@ -229,11 +229,12 @@ export async function executeWorkerTask(
     let promptError: string | undefined;
     try {
       result = await budget.run(session, promptText, callbacks, interrupted, signal);
-      const retry = !budget.declined && isNormalStop(result) && !signal.aborted && needsShellRecovery(traceEvents, result.text);
-      if (retry) {
+      const recoveryPrompt = !budget.declined && isNormalStop(result) && !signal.aborted
+        ? recoveryPromptForTrace(traceEvents, result.text, slug || undefined)
+        : null;
+      if (recoveryPrompt) {
         traceEvents.push({ step: 'shell_recovery' });
-        const prompt = `刚才的宿主命令已自动拦截，没有执行。请核实未完成部分。禁止重试脚本、重复提交或重做已完成的动作。若无法完成，直接说明缺少的能力。\n${TASK_TOOL_GUIDANCE}`;
-        result = combineTurns(result, await budget.run(session, prompt, callbacks, interrupted, signal));
+        result = combineTurns(result, await budget.run(session, recoveryPrompt, callbacks, interrupted, signal));
       } else if (!budget.declined && !result.text.trim() && isNormalStop(result) && !signal.aborted) {
         recoveryTurns++;
         result = await Promise.race([recoverEmptyWorkerReply(session, result, callbacks, traceEvents), interrupted]);

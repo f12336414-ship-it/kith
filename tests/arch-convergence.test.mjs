@@ -26,6 +26,7 @@ import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { buildBusinessHealth } from '../dist/runtime/service-health.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { TASK_TOOL_GUIDANCE, recoveryPromptForTrace, unresolvedRefusal } from '../dist/runtime/task-shell.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
 import { pendingScopeActions } from '../dist/runtime/workstream-recovery.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
@@ -552,5 +553,45 @@ test('Sec 5.1-5.3: Workstream monitor syncs monitor_plans immediately, health fl
     } finally {
       env.close();
     }
+  });
+});
+
+test('Project-file write denial triggers actionable kith_memory_save recovery instead of silent task failure', async () => {
+  await withTempWs(async (ws) => {
+    assert.match(TASK_TOOL_GUIDANCE, /kith_memory_save\(target="project"/);
+    const verdict = decideTaskPermission({
+      toolName: 'write_file',
+      kind: 'edit',
+      title: 'write douyin-ops.md',
+      rawInput: { Path: path.join(ws, 'memory', 'projects', 'douyin-ops.md') },
+    }, { workspaceDir: ws, scopeId: 'ws:douyin-ops', policy: structuredClone(DEFAULT_APPROVALS) });
+    assert.equal(verdict.rule, 'protected');
+    assert.equal(verdict.decision, 'deny');
+    assert.match(verdict.reason, /kith_memory_save/);
+
+    const trace = [{
+      step: 'permission_auto_denied',
+      rule: verdict.rule,
+      decision: verdict.decision,
+      reason: verdict.reason,
+      toolCallId: 'tc_1',
+      toolName: 'write_file',
+    }];
+    const recovery = recoveryPromptForTrace(trace, '写入被系统安全策略拒绝，任务未完成', 'douyin-ops');
+    assert.ok(recovery);
+    assert.match(recovery, /kith_memory_save/);
+    assert.match(recovery, /projectName="douyin-ops"/);
+
+    // Once kith_memory_save executes cleanly, recovery is no longer needed and unresolvedRefusal clears
+    trace.push({ step: 'tool_executed', toolName: 'kith_memory_save' });
+    assert.equal(recoveryPromptForTrace(trace, '已完成档案保存与样片渲染', 'douyin-ops'), null);
+    assert.equal(unresolvedRefusal(trace, '已完成档案保存与样片渲染'), false);
+
+    // Ordinary shell redirect continues using TASK_TOOL_GUIDANCE recovery
+    const shellRecovery = recoveryPromptForTrace([{
+      step: 'permission_auto_denied', rule: 'unverifiedShell', decision: 'redirect', toolCallId: 'tc_2', toolName: 'bash',
+    }], '脚本被拦截');
+    assert.ok(shellRecovery);
+    assert.match(shellRecovery, /刚才的宿主命令已自动拦截/);
   });
 });

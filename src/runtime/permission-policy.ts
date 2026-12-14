@@ -214,7 +214,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   const managed = (target: string) => !!workspaceDir && !!base &&
     managesWorkstreams(target, base, workspaceDir, canonicalizePath);
   const fileChange = req.kind === 'edit' || req.kind === 'move' || req.kind === 'delete';
-  const projectOnly = () => decide('protected', '工位档案只能通过工位服务更新正文');
+  const projectOnly = () => decide('protected', '工位档案禁止直接写文件，请改用 kith_memory_save(target="project") 更新正文');
   if (fileChange && extractTargetPathList(req).some(managed)) return projectOnly();
   if (req.toolName === 'task_budget') return decide('budget', '追加工具调用额度');
   if (req.kind !== 'delete' && !/\s/.test(req.toolName) &&
