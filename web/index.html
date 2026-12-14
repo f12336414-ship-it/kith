@@ -269,75 +269,106 @@
         </div>
       </section>
 
-      <!-- View 4: Ops / Proactive & Growth -->
       <section id="view-ops" class="view" aria-label="动态与成长">
-        <div class="page-wrap">
-          <div class="page-head">
-            <div>
-              <h2>动态与自我成长</h2>
-              <p class="muted">只在真正有价值时主动开口；新的工作流和能力通过 L1/L2/L3 安全演进。</p>
+        <div class="growth-scroll">
+          <div class="growth-page">
+            <header class="growth-top">
+              <div>
+                <h2>动态与成长</h2>
+                <span class="growth-updated" id="growth-updated" role="status">正在加载用量…</span>
+              </div>
+              <div class="growth-controls">
+                <button type="button" id="btn-refresh-ops" class="btn" aria-label="刷新动态与用量" title="刷新动态与用量">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5M20 10a8.3 8.3 0 0 0-14-4M4 14a8.3 8.3 0 0 0 14 4"/></svg>
+                  <span>刷新</span>
+                </button>
+                <button type="button" class="btn btn-primary" id="growth-new-skill">
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2 8h12M8 2v12"/></svg>新增技能
+                </button>
+              </div>
+            </header>
+            <button class="growth-inbox" type="button" id="growth-inbox" hidden></button>
+            <section id="usage-cards" class="growth-stats growth-panel" aria-label="累计用量"></section>
+            <div class="growth-charts">
+              <section class="growth-panel growth-trend" aria-labelledby="growth-trend-title">
+                <header class="growth-heading">
+                  <h3 id="growth-trend-title">近 7 天趋势</h3>
+                  <div class="growth-choice" role="group" aria-label="趋势指标">
+                    <button type="button" data-metric="tokens" aria-pressed="true">Token</button>
+                    <button type="button" data-metric="calls" aria-pressed="false">调用</button>
+                    <button type="button" data-metric="tools" aria-pressed="false">工具</button>
+                  </div>
+                </header>
+                <div id="usage-daily-chart"></div>
+              </section>
+              <section class="growth-panel growth-share" aria-labelledby="growth-share-title">
+                <header class="growth-heading">
+                  <h3 id="growth-share-title">Token 分布</h3>
+                  <div class="growth-choice" role="group" aria-label="分布维度">
+                    <button type="button" data-split="lane" aria-pressed="true">通道</button>
+                    <button type="button" data-split="model" aria-pressed="false">模型</button>
+                  </div>
+                </header>
+                <div id="usage-breakdown"></div>
+                <footer class="growth-share-foot">
+                  <span>累计用量</span>
+                  <button type="button" class="growth-link" id="growth-usage-detail">查看明细 <span aria-hidden="true">→</span></button>
+                </footer>
+              </section>
             </div>
-            <div class="row-actions">
-              <button type="button" id="btn-refresh-ops" class="btn btn-sm">刷新</button>
-            </div>
-          </div>
-
-          <div id="usage-cards" class="stat-grid"></div>
-
-          <div class="growth-analytics-grid">
-            <section class="card">
-              <div class="card-head">
-                <strong>近 7 天 Token 消耗</strong>
-                <span class="muted small">按本地日期汇总</span>
-              </div>
-              <div id="usage-daily-chart"></div>
-            </section>
-            <section class="card">
-              <div class="card-head">
-                <strong>通道与模型分布</strong>
-                <span class="muted small">含订阅与 API 调用</span>
-              </div>
-              <div id="usage-breakdown"></div>
-            </section>
-          </div>
-
-          <div class="growth-bottom-grid">
-            <section class="card">
-              <div class="card-head">
-                <strong>主动建议与反思</strong>
-                <span id="proactive-count" class="badge-pill"></span>
-              </div>
-              <div id="proactive-list" class="stack-list"></div>
-            </section>
-
-            <div class="growth-right-col">
-              <section class="card">
-                <div class="card-head">
-                  <strong>近期成长记录</strong>
-                  <span id="evolution-count" class="badge-pill"></span>
+            <section class="growth-panel growth-feed" id="growth-feed" aria-labelledby="growth-feed-title">
+              <header class="growth-heading">
+                <h3 id="growth-feed-title" tabindex="-1">最近动态</h3>
+                <div class="growth-filters" role="group" aria-label="筛选动态">
+                  <button type="button" data-filter="all" aria-pressed="true">全部</button>
+                  <button type="button" data-filter="pending" aria-pressed="false">待处理 <span id="growth-pending">0</span></button>
+                  <button type="button" data-filter="notice" aria-pressed="false">主动提醒</button>
+                  <button type="button" data-filter="growth" aria-pressed="false">成长记录</button>
                 </div>
-                <div id="evolution-list" class="stack-list"></div>
-              </section>
-
-              <section class="card">
-                <div class="card-head"><strong>教会 Kith 一个新技能 (L1 Skill)</strong></div>
-                <form id="l1-form" class="stack-form">
-                  <div class="field-row">
-                    <div class="field"><label for="l1-name">技能名称</label><input id="l1-name" name="name" type="text" required placeholder="例如: 周报提炼" /></div>
-                    <div class="field"><label for="l1-scope">适用场景</label><input id="l1-scope" name="scope" type="text" placeholder="例如: writing" /></div>
-                  </div>
-                  <div class="field"><label for="l1-body">执行要点 (Markdown)</label><textarea id="l1-body" name="content" rows="3" required placeholder="写下步骤或偏好..."></textarea></div>
-                  <div class="l1-form-actions">
-                    <button type="submit" class="btn btn-primary">保存技能</button>
-                  </div>
-                </form>
-              </section>
-            </div>
+              </header>
+              <div id="growth-feed-list"></div>
+              <button type="button" class="growth-link" id="growth-more" hidden></button>
+            </section>
           </div>
         </div>
       </section>
     </div>
   </div>
+
+  <dialog id="growth-detail" class="modal" closedby="any" aria-labelledby="growth-detail-title">
+    <header class="modal-head">
+      <h2 id="growth-detail-title">累计用量明细</h2>
+      <button class="icon-btn" type="button" data-close data-icon="close" aria-label="关闭明细"></button>
+    </header>
+    <div class="growth-modal-body" id="growth-usage-tables"></div>
+  </dialog>
+
+  <dialog id="growth-skill" class="modal" closedby="any" aria-labelledby="growth-skill-title">
+    <header class="modal-head">
+      <h2 id="growth-skill-title">新增技能</h2>
+      <button type="button" class="icon-btn" data-close data-icon="close" aria-label="关闭技能编辑器"></button>
+    </header>
+    <form id="l1-form" class="growth-modal-body">
+      <div class="field">
+        <label for="l1-name">技能名称</label>
+        <input id="l1-name" name="name" type="text" required autofocus placeholder="例如，提炼项目周报" />
+        <span class="field-hint">同名技能会被覆盖。</span>
+      </div>
+      <div class="field">
+        <label for="l1-scope">适用场景 <span class="field-hint">可选</span></label>
+        <input id="l1-scope" name="scope" type="text" placeholder="留空表示通用" />
+      </div>
+      <div class="field">
+        <label for="l1-body">执行要点 <span class="field-hint">支持 Markdown</span></label>
+        <textarea id="l1-body" name="content" rows="6" required placeholder="写下执行步骤和你希望保留的习惯"></textarea>
+      </div>
+      <div role="alert" id="growth-save-error" hidden></div>
+      <div class="growth-controls">
+        <button class="btn" type="button" data-close>取消</button>
+        <button type="submit" class="btn btn-primary">保存技能</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Settings Modal -->
   <dialog id="settings-dialog" class="modal modal-lg" closedby="any" aria-labelledby="settings-title">

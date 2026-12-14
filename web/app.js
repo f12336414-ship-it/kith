@@ -1,6 +1,6 @@
 import { approvalCards, bindApprovalCards } from './approval-cards.js';
 import { initChatComposer } from './chat-composer.js';
-import { renderEvolutionPanel, renderProactivePanel, renderUsageDashboard } from './growth-view.js';
+import { initGrowthView } from './growth-view.js';
 import { ICONS } from './icons.js';
 import { initLoginModal } from './login-modal.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
@@ -94,6 +94,11 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+function openGrowthDesk(slug) {
+  switchView('work');
+  void workView.selectDesk(slug);
+}
+
 function renderNoticeBar() {
   const bar = $('notice-bar');
   if (!bar) return;
@@ -126,9 +131,7 @@ function renderNoticeBar() {
     renderNoticeBar();
   }));
   bar.querySelectorAll('[data-open-ws]').forEach((b) => b.addEventListener('click', () => {
-    const slug = b.dataset.openWs;
-    switchView('tasks');
-    void workView.selectDesk(slug);
+    openGrowthDesk(b.dataset.openWs);
   }));
   bar.querySelectorAll('[data-ack-notice]').forEach((b) => b.addEventListener('click', async () => {
     const itemId = b.dataset.ackNotice;
@@ -403,7 +406,7 @@ async function refreshStatus() {
     }
   }
 
-  renderUsageDashboard(usage);
+  updateUsage(usage);
 }
 
 let latestLoginRequests = [];
@@ -604,36 +607,16 @@ async function loadSelectedMemoryDoc() {
   $('btn-save-core').classList.toggle('hidden', ed.readOnly);
 }
 
-const visibleNotice = status => ['queued','local','uncertain','delivered'].includes(status);
-async function refreshOps() {
-  const [{ items }, { runs }] = await Promise.all([api('/api/proactive'), api('/api/evolution')]);
-  activeNotices = (items || []).filter((i) => visibleNotice(i.status) && i.urgency === 'urgent');
-  renderNoticeBar();
-  renderProactivePanel(items || [], {
-    onFeedback: async (topicKey, outcome) => {
-      await api('/api/proactive/ack', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ topicKey, outcome }),
-      });
-      showToast('已记录你的偏好反馈');
-      await refreshOps();
-    },
-  });
-  renderEvolutionPanel(runs || [], {
-    onApprove: async (id) => {
-      await api(`/api/evolution/${encodeURIComponent(id)}/approve`, { method: 'POST' });
-      await refreshOps();
-    },
-    onReject: async (id) => {
-      await api(`/api/evolution/${encodeURIComponent(id)}/reject`, { method: 'POST' });
-      await refreshOps();
-    },
-  });
-}
+const { refreshActivity: refreshOps, updateUsage } = initGrowthView({
+  api, showToast, refreshMemory, refreshStatus,
+  onUrgent(items) { activeNotices = items; renderNoticeBar(); },
+  openDesk: openGrowthDesk,
+});
 
 hydrateIcons();
 wireLightDismissFallback($('settings-dialog'));
+wireLightDismissFallback($('growth-detail'));
+wireLightDismissFallback($('growth-skill'));
 wireLightDismissFallback($('preview-dialog'));
 wireLightDismissFallback($('work-dialog'));
 const settingsModal = initSettingsModal(api, refreshStatus, showToast, (rec) => {
@@ -715,7 +698,6 @@ $('btn-composer-login').addEventListener('click', () => {
   else loginModal.openQuickStart();
 });
 $('btn-open-live-browser')?.addEventListener('click', () => loginModal.openLiveBrowser(workView.selectedSlug()));
-$('btn-refresh-ops')?.addEventListener('click', () => Promise.all([refreshStatus(), refreshOps()]));
 $('btn-close-settings').addEventListener('click', () => $('settings-dialog').close());
 $('btn-close-preview').addEventListener('click', () => $('preview-dialog').close());
 $('btn-scope-new')?.addEventListener('click', async () => {
@@ -820,18 +802,6 @@ $('mem-search-form').addEventListener('submit', async (e) => {
   const data = await api(`/api/memory/search?q=${encodeURIComponent(q)}`);
   el.innerHTML = data.memories.map((m) => `<div class="card"><strong>${escapeHtml(m.path)}</strong><div class="muted small">${escapeHtml(m.snippet)}</div></div>`).join('') || '<p class="muted small">无匹配结果</p>';
 });
-$('l1-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const name = $('l1-name').value.trim();
-  const scope = $('l1-scope').value.trim() || 'general';
-  const content = $('l1-body').value.trim();
-  if (!name || !content) return;
-  await api('/api/evolution/l1-skill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, description: name, scope, content }) });
-  $('l1-name').value = ''; $('l1-body').value = '';
-  showToast(`已保存技能「${name}」`);
-  await Promise.all([refreshOps(), refreshMemory()]);
-});
-
 function bindSseStream(stream) {
   stream.addEventListener('chat.route', (e) => {
     const { scopeId, messageId, stage, label, status, durationMs, detail } = JSON.parse(e.data);
