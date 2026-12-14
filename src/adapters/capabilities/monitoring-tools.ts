@@ -3,6 +3,7 @@ import type {
   InternalToolHandlers,
   InternalToolSpec,
   UpsertMonitorPlanInput,
+  UpsertSubscriptionInput,
 } from '../../contracts/ports.js';
 
 export function createMonitoringToolSpecs(handlers: InternalToolHandlers, defineTool: DefineToolFn): InternalToolSpec[] {
@@ -41,6 +42,37 @@ export function createMonitoringToolSpecs(handlers: InternalToolHandlers, define
           status: { type: 'enum', values: ['active', 'paused', 'disabled'], optional: true, description: 'Plan status' },
         },
         (p, ctx) => fn(p as unknown as UpsertMonitorPlanInput, ctx)
+      )
+    );
+  }
+  if (handlers.monitorListSubscriptions) {
+    const fn = handlers.monitorListSubscriptions;
+    specs.push(
+      defineTool(
+        'kith_subscription_list',
+        'List cross-workstream event routing subscriptions.',
+        { targetSlug: { type: 'string', optional: true, description: 'Optional target workstream slug filter' } },
+        (p) => fn({ targetSlug: typeof p.targetSlug === 'string' ? p.targetSlug : undefined })
+      )
+    );
+  }
+  if (handlers.monitorSaveSubscription) {
+    const fn = handlers.monitorSaveSubscription;
+    specs.push(
+      defineTool(
+        'kith_subscription_save',
+        'Create, enable, or disable an event routing subscription between a source/eventType/platform and a target workstream.',
+        {
+          id: { type: 'string', optional: true },
+          source: { type: 'string', min: 1 },
+          eventType: { type: 'string', min: 1 },
+          platform: { type: 'string', optional: true },
+          matchPattern: { type: 'string', optional: true },
+          targetSlug: { type: 'string', min: 1 },
+          priority: { type: 'number', integer: true, min: 0, max: 3, optional: true },
+          enabled: { type: 'boolean', optional: true },
+        },
+        (p, ctx) => fn(p as unknown as UpsertSubscriptionInput, ctx)
       )
     );
   }

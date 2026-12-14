@@ -235,6 +235,9 @@ export interface InternalToolHandlers {
   actionList?: (query: ExternalActionListQuery) => Promise<{ actions: ExternalActionRecord[] }>;
   monitorListPlans?: (input: { slug?: string }) => Promise<{ plans: import('./monitoring-types.js').MonitorPlanRecord[] }>;
   monitorSavePlan?: (input: import('./monitoring-types.js').UpsertMonitorPlanInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; plan: import('./monitoring-types.js').MonitorPlanRecord }>;
+  monitorListSubscriptions?: (input: { targetSlug?: string }) => Promise<{ subscriptions: import('./monitoring-types.js').EventSubscriptionRecord[] }>;
+  monitorSaveSubscription?: (input: import('./monitoring-types.js').UpsertSubscriptionInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; subscription: import('./monitoring-types.js').EventSubscriptionRecord }>;
+  notifyUser?: (input: { title: string; body: string; urgency?: 'normal' | 'urgent' }, context?: ToolExecutionContext) => Promise<{ ok: boolean; noticeId?: string; detail: string }>;
 }
 
 export interface CapabilityServerPort {

@@ -266,6 +266,14 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
   specs.push(...createContextToolSpecs(handlers, defineTool));
   specs.push(...createActionToolSpecs(handlers, defineTool));
   specs.push(...createMonitoringToolSpecs(handlers, defineTool));
+  if (handlers.notifyUser) {
+    const notifyUser = handlers.notifyUser;
+    specs.push(defineTool('kith_notify_user', 'Send a concise proactive QQ/IM notification and main-chat update ONLY after verified external outcomes or blockers (max 2 per task). Never include secrets.', {
+      title: { type: 'string', min: 1, max: 80, description: 'Short notification title' },
+      body: { type: 'string', min: 1, max: 600, description: 'Concise factual summary with confirmed links/IDs' },
+      urgency: { type: 'enum', values: ['normal', 'urgent'], optional: true },
+    }, (p, ctx) => notifyUser(p as unknown as Parameters<typeof notifyUser>[0], ctx)));
+  }
   if (handlers.platformStep) {
     const report = handlers.platformStep;
     specs.push(defineTool('kith_platform_step', 'Report the current workstream platform step and any failure or blocker. Never include credentials.', {

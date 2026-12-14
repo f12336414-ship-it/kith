@@ -70,6 +70,7 @@ export interface TaskRecord {
 
 export interface DispatchTaskInput {
   scopeId?: string;
+  originScopeId?: string;
   kind: string;
   title: string;
   queueProfile?: TaskQueueProfile;

@@ -148,7 +148,7 @@ async function bootstrap(): Promise<void> {
       workspaceDir: WORKSPACE_DIR, workstreams, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller),
       reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
-      email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
+      email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions, recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     }), {
       workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier,
@@ -183,12 +183,14 @@ async function bootstrap(): Promise<void> {
   const taskCompletion = new TaskCompletionCoordinator({
     eventBus, outbox: storage.tasks, readArtifact: (file) => storage.maintenance.readArtifact(file),
     deliverWorkerReceipt: (task, receipt, raw) => {
-      const scope = chatContext.recordTaskReceiptToScope(receipt, raw);
-      if (scope) chatLane.invalidateScope(scope);
+      const s = chatContext.recordTaskReceiptToScope(receipt, raw);
+      if (s) chatLane.invalidateScope(s);
       workstreamRuntime.onTaskCompleted(task, receipt, raw);
     },
+    recordScopeMirror: (receipt, raw) => { const s = chatContext.recordTaskReceiptToScope(receipt, raw); if (s) chatLane.invalidateScope(s); },
     onTaskFinished: () => localTools.invalidate(),
     sendSystemFollowup: (prompt, historyContent, { scopeId, taskId }) => chatLane.sendMessage(prompt, { scopeId, taskId, systemTrigger: true, historyContent }),
+    notifyCompleted: (task, receipt, replyText) => proactive.recordDirectNotice(receipt.scopeId ?? 'main', `任务${receipt.status === 'done' ? '完成' : '异常'} · ${task.title.slice(0, 48)}`, (replyText || receipt.summary).slice(0, 320), receipt.status === 'failed' ? 'urgent' : 'normal'),
     deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus }, receipt, raw),
   });
   const { qqBotChannel, qqQrBind, weixinChannel } = createImChannels({

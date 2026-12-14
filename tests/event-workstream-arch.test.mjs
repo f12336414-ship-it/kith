@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
@@ -18,6 +19,7 @@ import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
 import { buildBusinessHealth } from '../dist/runtime/service-health.js';
 import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
+import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/task-completion-coordinator.js';
 import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
@@ -520,4 +522,105 @@ test('12: Managed browser MCPs allow command-shaped open/navigate while blocking
   const foreignVerdict = decideTaskPermission(mkBrowserReq('mcp__foreign__execute', 'open https://example.com'), ctx);
   assert.equal(foreignVerdict.rule, 'externalTool');
   assert.equal(foreignVerdict.decision, 'ask');
+});
+
+test('13: Origin-scope completion routing, kith_notify_user rate-limited QQ/main broadcast, and kith_subscription_* scope guard', async () => {
+  await withTempWs(async (ws) => {
+    const env = makeEnv(ws);
+    const chatNotices = [];
+    const followups = [];
+    const mirrors = [];
+    const coordinator = new TaskCompletionCoordinator({
+      eventBus: env.bus,
+      outbox: env.store.tasks,
+      deliverWorkerReceipt: () => assert.fail('deliverWorkerReceipt must not run for ad-hoc tasks'),
+      recordScopeMirror: (r) => mirrors.push(r.scopeId),
+      sendSystemFollowup: async (_prompt, _hist, receipt) => {
+        followups.push(receipt.scopeId);
+        return { reply: '已办妥并同步给你汇报！' };
+      },
+      notifyCompleted: (task, receipt, text) => env.proactive.recordDirectNotice(receipt.scopeId ?? 'main', `任务完成 · ${task.title}`, text || receipt.summary, 'normal'),
+      deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: env.store.messages, eventBus: env.bus }, receipt, raw),
+    });
+    coordinator.start();
+
+    try {
+      env.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\n---\n# Blog');
+      env.mem.writeProject('social-ops', '---\nstatus: active\nautonomy: full\n---\n# Social');
+      env.workstreams.syncAllFromMemory();
+
+      const handlers = createInternalToolHandlers({
+        workspaceDir: ws,
+        workstreams: env.workstreams,
+        memory: env.mem,
+        tasks: { dispatchTask: env.tasks.dispatchTask.bind(env.tasks), inspectTask: (id) => env.tasks.inspectTask(id) },
+        cancelTask: async () => ({ cancelled: false }),
+        sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
+        skillLoader: { listSkills: () => [], readSkill: () => null },
+        evolution: { applyL1Skill: () => { throw new Error('unused'); } },
+        proactive: env.proactive,
+        loginPrompts: { requestLogin: async () => ({ ok: false }) },
+        subscriptionRepo: env.store.subscriptions,
+        recordChatNotice: (scopeId, text) => chatNotices.push({ scopeId, text }),
+      });
+      const specs = createInternalToolSpecs(handlers, { workspaceDir: ws });
+      const byName = new Map(specs.map((s) => [s.name, s]));
+
+      // 1. Main chat dispatches project task -> preserves _originScopeId='main', routes completion to main + mirrors ws:blog-ops + pushes notice
+      const dispatched = await byName.get('kith_dispatch_task').execute({
+        kind: 'blog-ops-config',
+        title: '关闭博客园邮件开关',
+        project: 'blog-ops',
+        payload: { project: 'blog-ops' },
+      }, { lane: 'chat' });
+      assert.equal(dispatched.task.scopeId, 'ws:blog-ops');
+      assert.equal(JSON.parse(dispatched.task.payloadJson)._originScopeId, 'main');
+
+      env.store.tasks.claim(dispatched.task);
+      const receipt = { taskId: dispatched.task.id, scopeId: 'ws:blog-ops', status: 'done', summary: '开关已关闭', finishedAt: new Date().toISOString() };
+      env.store.tasks.finish(receipt);
+      env.bus.emit('task.completed', { receipt });
+      await until(() => followups.length === 1 && env.notices.length >= 1);
+      assert.deepEqual(followups, ['main']);
+      assert.deepEqual(mirrors, ['ws:blog-ops']);
+      assert.match(env.notices[0].t, /关闭博客园邮件开关/);
+
+      // 2. kith_notify_user: task-only, rate-limited (<=2), redacts secrets, mirrors main notice
+      await assert.rejects(
+        byName.get('kith_notify_user').execute({ title: 'hi', body: 'chat cannot' }, { lane: 'chat' }),
+        /Task required/
+      );
+      const workerTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'Reply', project: 'blog-ops', payload: { project: 'blog-ops' } }).task;
+      const n1 = await handlers.notifyUser({ title: '回复已上线', body: '已回复 #5432824 token=sk-1234567890abcdef1234567890abcdef' }, { lane: 'task', taskId: workerTask.id });
+      const n2 = await handlers.notifyUser({ title: '第二条播报', body: '汇总完成' }, { lane: 'task', taskId: workerTask.id });
+      const n3 = await handlers.notifyUser({ title: '第三条被限流', body: '超额' }, { lane: 'task', taskId: workerTask.id });
+      assert.equal(n1.ok, true);
+      assert.equal(n2.ok, true);
+      assert.equal(n3.ok, false);
+      assert.match(n3.detail, /限流/);
+      assert.equal(chatNotices.length, 2);
+      assert.equal(chatNotices[0].scopeId, 'main');
+      assert.doesNotMatch(chatNotices[0].text, /sk-1234567890abcdef/);
+      await until(() => env.notices.some((n) => n.t === '回复已上线'));
+
+      // 3. kith_subscription_list & kith_subscription_save: main can disable, cross-workstream blocked
+      const sub = env.store.subscriptions.upsertSubscription({ source: 'email', eventType: 'comment.notification', platform: 'cnblogs', targetSlug: 'blog-ops', priority: 1 });
+      const listed = await byName.get('kith_subscription_list').execute({ targetSlug: 'blog-ops' }, { lane: 'chat' });
+      assert.equal(listed.subscriptions.length, 1);
+
+      const savedMain = await byName.get('kith_subscription_save').execute({
+        id: sub.id, source: 'email', eventType: 'comment.notification', platform: 'cnblogs', targetSlug: 'blog-ops', enabled: false,
+      }, { lane: 'chat' });
+      assert.equal(savedMain.subscription.enabled, false);
+
+      const socialTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'S', project: 'social-ops', payload: { project: 'social-ops' } }).task;
+      await assert.rejects(
+        handlers.monitorSaveSubscription({ source: 'email', eventType: 'comment.notification', targetSlug: 'blog-ops', enabled: true }, { lane: 'task', taskId: socialTask.id }),
+        /只能管理当前工位的事件订阅/
+      );
+    } finally {
+      coordinator.dispose();
+      env.close();
+    }
+  });
 });

@@ -65,11 +65,13 @@ export class TaskStoreService {
     if (input.queueProfile && !['fast', 'workspace', 'heavy'].includes(input.queueProfile)) throw new Error('Invalid queue profile');
     const mergedPayload = { ...input.payload };
     delete mergedPayload._model;
+    delete mergedPayload._originScopeId;
     for (const key of ['skillIds', 'cwd', 'sandboxCommand', 'allowNetwork'] as const) {
       if (input[key] !== undefined) mergedPayload[key] = input[key];
     }
     const project = input.project?.trim() || (typeof mergedPayload.project === 'string' ? mergedPayload.project.trim() : '');
     const scopeId = project ? workstreamScopeId(canonicalSlug(project)) : normalizeScopeId(input.scopeId);
+    const originScopeId = input.originScopeId?.trim() ? normalizeScopeId(input.originScopeId) : undefined;
     const projectSlug = parseWorkstreamScopeSlug(scopeId);
     if (project && !projectSlug) throw new Error('Invalid workstream slug');
     if (input.scopeId && scopeId !== input.scopeId) throw Object.assign(new Error('Task scope does not match project'), { code: 'TASK_CONFLICT' });
@@ -83,7 +85,7 @@ export class TaskStoreService {
     if (!input.forceRerun) {
       const existing = this.taskRepo.findByActiveIdempotencyKey(idempotencyKey, scopeId);
       if (existing) {
-        const { _model, ...original } = JSON.parse(existing.payloadJson);
+        const { _model, _originScopeId, ...original } = JSON.parse(existing.payloadJson);
         if (once && (_model?.connectionId !== once.connectionId || _model?.model !== once.model)) {
           throw Object.assign(new Error('已有任务使用其他模型，请核对原任务'), { code: 'TASK_CONFLICT' });
         }
@@ -108,6 +110,9 @@ export class TaskStoreService {
     const pin = typeof mergedPayload.sandboxCommand === 'string' ? undefined : this.pinModel?.(scopeId, mergedPayload, once);
     this.breaker.checkTaskDispatchQuota();
     const now = new Date().toISOString();
+    const payloadObj = JSON.parse(payloadJson) as Record<string, unknown>;
+    if (pin) payloadObj._model = pin;
+    if (originScopeId && originScopeId !== scopeId) payloadObj._originScopeId = originScopeId;
     const task: TaskRecord = {
       id: `task_${randomUUID()}`, scopeId,
       kind: input.kind.trim(),
@@ -116,7 +121,7 @@ export class TaskStoreService {
       status: 'queued',
       idempotencyKey: input.forceRerun ? `${idempotencyKey}:${randomUUID()}` : idempotencyKey,
       sideEffect,
-      payloadJson: pin ? JSON.stringify({ ...JSON.parse(payloadJson), _model: pin }) : payloadJson,
+      payloadJson: JSON.stringify(payloadObj),
       resourceKeys: normalizedKeys,
       createdAt: now,
       updatedAt: now,

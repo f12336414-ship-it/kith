@@ -8,10 +8,20 @@ export interface TaskCompletionCoordinatorDeps {
   outbox: Pick<TaskRepo, 'getById' | 'listPendingDeliveries' | 'ackDelivery'>;
   readArtifact?: (path: string) => string | null;
   deliverWorkerReceipt: (task: TaskRecord, receipt: TaskReceipt, rawOutput?: string) => void;
+  recordScopeMirror?: (receipt: TaskReceipt, rawOutput?: string) => void;
   sendSystemFollowup: (prompt: string, historyContent: string, receipt: TaskReceipt) => Promise<unknown>;
   deliverFallback: (receipt: TaskReceipt, rawOutput?: string) => void;
+  notifyCompleted?: (task: TaskRecord, receipt: TaskReceipt, replyText?: string) => void;
   onTaskFinished?: () => void;
   maxConsecutiveAutoTurns?: number;
+}
+
+function readOriginScope(task?: TaskRecord | null): string | undefined {
+  if (!task?.payloadJson) return undefined;
+  try {
+    const raw = JSON.parse(task.payloadJson) as { _originScopeId?: unknown };
+    return typeof raw._originScopeId === 'string' && raw._originScopeId.trim() ? raw._originScopeId.trim() : undefined;
+  } catch { return undefined; }
 }
 
 function receiptText(receipt: TaskReceipt, rawOutput?: string): string {
@@ -108,12 +118,25 @@ export class TaskCompletionCoordinator {
       if (oldest) this.handledIds.delete(oldest);
     }
 
+    const originScope = readOriginScope(task);
+    const baseScope = receipt.scopeId ?? 'main';
+    const replyScope = originScope && originScope !== baseScope ? originScope : baseScope;
+    const replyReceipt: TaskReceipt = replyScope !== receipt.scopeId ? { ...receipt, scopeId: replyScope } : receipt;
+
     const ack = () => this.deps.outbox.ackDelivery(receipt.taskId);
+    const pushCompleted = (text?: string) => {
+      if (task && !replay) {
+        try { this.deps.notifyCompleted?.(task, replyReceipt, text); } catch {}
+      }
+    };
     const deliver = (worker?: TaskRecord) => {
       try {
         const body = rawOutput ?? (receipt.artifactPath ? this.deps.readArtifact?.(receipt.artifactPath) ?? undefined : undefined);
         if (worker) this.deps.deliverWorkerReceipt(worker, receipt, body);
-        else this.deps.deliverFallback(receipt, body);
+        else {
+          this.deps.deliverFallback(replyReceipt, body);
+          pushCompleted(receipt.summary);
+        }
         ack();
       } catch {
         this.handledIds.delete(receipt.taskId);
@@ -122,6 +145,9 @@ export class TaskCompletionCoordinator {
       }
     };
     if (task?.kind === 'workstream-step') return deliver(task);
+    if (originScope && receipt.scopeId && originScope !== receipt.scopeId) {
+      try { this.deps.recordScopeMirror?.(receipt, rawOutput); } catch {}
+    }
     const maxAuto = this.deps.maxConsecutiveAutoTurns ?? 5;
     if (replay || this.consecutiveAutoTurns >= maxAuto) {
       deliver();
@@ -141,11 +167,16 @@ export class TaskCompletionCoordinator {
     const historyContent = `[后台任务回执 ${receipt.taskId} | ${receipt.status}] ${shortSummary}`;
 
     void this.deps
-      .sendSystemFollowup(prompt, historyContent, receipt)
+      .sendSystemFollowup(prompt, historyContent, replyReceipt)
       .then((res) => {
-        if (res && typeof res === 'object' && 'reply' in res && !String((res as { reply?: unknown }).reply ?? '').trim()) {
+        const replyText = res && typeof res === 'object' && 'reply' in res
+          ? String((res as { reply?: unknown }).reply ?? '').trim() : '';
+        if (res && typeof res === 'object' && 'reply' in res && !replyText) {
           deliver();
-        } else ack();
+        } else {
+          ack();
+          pushCompleted(replyText || receipt.summary);
+        }
       })
       .catch(() => deliver())
       .finally(() => {

@@ -2,6 +2,7 @@ import { wakeInstant } from '../contracts/wakeup.js';
 import type {
   ContextLookupPort,
   EmailPort,
+  EventSubscriptionRepo,
   EvolutionToolPort,
   InternalToolHandlers,
   LoginPromptPort,
@@ -34,12 +35,14 @@ export interface ToolHandlerDeps {
   sandbox: SandboxPort;
   skillLoader: SkillLoaderPort;
   evolution: EvolutionToolPort;
-  proactive: Pick<ProactivePort, 'scheduleWakeup'>;
+  proactive: Pick<ProactivePort, 'scheduleWakeup'> & Partial<Pick<ProactivePort, 'recordDirectNotice'>>;
   loginPrompts: LoginPromptPort;
   email?: EmailPort;
   contextLookup?: ContextLookupPort;
   actionGuard?: ExternalActionGuard;
   monitorRepo?: MonitorPlanRepo;
+  subscriptionRepo?: EventSubscriptionRepo;
+  recordChatNotice?: (scopeId: string, text: string) => void;
   getActiveWorkstreamSlug?: () => string | undefined;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
     Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void }>;
@@ -47,6 +50,7 @@ export interface ToolHandlerDeps {
 }
 
 export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolHandlers {
+  const notifyCounts = new Map<string, number>();
   function scope(ctx?: ToolExecutionContext): string {
     if (ctx?.taskId) {
       const task = deps.tasks.inspectTask(ctx.taskId);
@@ -143,7 +147,21 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       const origin = scope(ctx);
       const project = input.project || (typeof input.payload?.project === 'string' ? input.payload.project : undefined);
       const scopeId = project && origin === 'main' && !ctx?.taskId ? undefined : origin;
-      return deps.tasks.dispatchTask({ ...input, scopeId });
+      return deps.tasks.dispatchTask({ ...input, scopeId, originScopeId: origin });
+    },
+    notifyUser: async (input, ctx) => {
+      if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
+      const used = notifyCounts.get(ctx.taskId) ?? 0;
+      if (used >= 2) return { ok: false, detail: '单任务最多主动播报 2 次，已限流' };
+      if (!deps.proactive.recordDirectNotice) return { ok: false, detail: '通知通道未配置' };
+      const owner = scope(ctx);
+      const safeTitle = redactSecrets(input.title.trim()).slice(0, 80);
+      const safeBody = redactSecrets(input.body.trim()).slice(0, 600);
+      const item = deps.proactive.recordDirectNotice(owner, safeTitle, safeBody, input.urgency ?? 'normal');
+      if (notifyCounts.size > 200) notifyCounts.delete(notifyCounts.keys().next().value!);
+      notifyCounts.set(ctx.taskId, used + 1);
+      if (owner !== 'main') deps.recordChatNotice?.('main', `[📢 ${safeTitle}]\n${safeBody}`);
+      return { ok: true, noticeId: item.id, detail: '已提交至系统通知通道（QQ/IM）' };
     },
     inspectTask: async (taskId) => deps.tasks.inspectTask(taskId),
     cancelTask: (taskId, ctx) => deps.cancelTask(taskId, ctx?.taskId),
@@ -237,6 +255,19 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
               throw new Error('邮箱巡检目标必须以 builtin:email 开头');
             }
             return { ok: true, plan: deps.monitorRepo!.upsertPlan({ ...input, slug: targetSlug }) };
+          },
+        }
+      : {}),
+    ...(deps.subscriptionRepo
+      ? {
+          monitorListSubscriptions: async ({ targetSlug }) => ({ subscriptions: deps.subscriptionRepo!.listSubscriptions(targetSlug) }),
+          monitorSaveSubscription: async (input, ctx) => {
+            const origin = scope(ctx);
+            const targetSlug = projectSlug(input.targetSlug);
+            if (origin.startsWith('ws:') && workstreamScopeId(targetSlug) !== origin) {
+              throw new Error('只能管理当前工位的事件订阅');
+            }
+            return { ok: true, subscription: deps.subscriptionRepo!.upsertSubscription({ ...input, targetSlug }) };
           },
         }
       : {}),
