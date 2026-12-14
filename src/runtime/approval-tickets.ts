@@ -4,6 +4,24 @@ import { stableJson } from '../kernel/stable-json.js';
 import { internalToolName } from './permission-policy.js';
 import { resolveSafeSandboxWorkDir } from './permission-paths.js';
 
+const SCHEMA_KEYS: Partial<Record<string, readonly string[]>> = {
+  kith_action_reserve: ['platform', 'account', 'actionType', 'content', 'title', 'mediaKeys', 'targetHint', 'targetKey'],
+  kith_action_reconcile: ['actionId', 'status', 'note', 'externalId', 'externalUrl'],
+  kith_sandbox_exec: ['workDir', 'command', 'timeoutMs', 'allowNetwork'],
+  kith_send_email: ['account', 'to', 'cc', 'bcc', 'subject', 'text', 'html', 'replyTo', 'attachments'],
+  kith_register_l2_tool: ['toolName', 'scriptFilename', 'scriptContent', 'testCommand'],
+};
+
+function pickSchemaKeys(tool: string, raw: Record<string, unknown>): Record<string, unknown> {
+  const keys = SCHEMA_KEYS[tool];
+  if (!keys) return raw;
+  const out: Record<string, unknown> = {};
+  for (const k of keys) {
+    if (Object.hasOwn(raw, k) && raw[k] !== undefined) out[k] = raw[k];
+  }
+  return out;
+}
+
 // One provider preflight may authorize exactly one matching internal invocation.
 export class ApprovalTickets {
   private readonly tickets = new Map<string, number[]>();
@@ -20,13 +38,13 @@ export class ApprovalTickets {
     const tool = internalToolName(req.toolName);
     if (!tool || !req.rawInput || typeof req.rawInput !== 'object' || Array.isArray(req.rawInput)) return undefined;
     const raw = req.rawInput as Record<string, unknown>;
-    let input = raw;
+    let input = pickSchemaKeys(tool, raw);
     if (tool === 'kith_sandbox_exec') {
-      const workDir = typeof raw.workDir === 'string' ? raw.workDir : undefined;
+      const workDir = typeof input.workDir === 'string' ? input.workDir : undefined;
       try {
         input = {
-          ...raw, workDir: this.workspaceDir ? resolveSafeSandboxWorkDir(this.workspaceDir, workDir, 'sandbox/tool-exec') : workDir,
-          allowNetwork: Boolean(raw.allowNetwork),
+          ...input, workDir: this.workspaceDir ? resolveSafeSandboxWorkDir(this.workspaceDir, workDir, 'sandbox/tool-exec') : workDir,
+          allowNetwork: Boolean(input.allowNetwork),
         };
       } catch {
         return undefined;

@@ -39,7 +39,7 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
     ({ rule: key, decision, source, notification: 'push', notificationSource: '系统默认' });
   if (key === 'protected') return fixed('deny');
   if (key === 'read' || key === 'action') return fixed('allow', '内置工具');
-  if (t.readOnly && (isPublish(key) || key === 'mail' || key === 'unlock')) return fixed('deny', '只读核验任务');
+  if (t.readOnly && (isPublish(key) || key === 'draft' || key === 'mail' || key === 'unlock')) return fixed('deny', '只读核验任务');
   const levels = layers(policy, t, key);
   const config = levels.find(v => v.rules?.[key]);
   const notice = levels.find(v => v.notices?.[key]);

@@ -17,9 +17,9 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
         'kith_action_reserve',
         'MANDATORY pre-publish idempotency guard: reserve a unique external publish/post before clicking publish or calling external APIs. Blocks duplicate or uncertain re-posts.',
         {
-          platform: { type: 'string', min: 1, description: 'Platform slug, e.g. x, csdn, cnblogs, email' },
-          account: { type: 'string', min: 1, description: 'Account handle or ID, e.g. @MBene99866, smilexmr' },
-          actionType: { type: 'string', min: 1, description: 'Action type, e.g. publish, thread, reply, send' },
+          platform: { type: 'string', min: 1, description: 'Platform slug, e.g. x, douyin, csdn, cnblogs, email' },
+          account: { type: 'string', min: 1, description: 'Required account handle or ID (never omit), e.g. @MBene99866, smilexmr' },
+          actionType: { type: 'string', min: 1, description: 'Action type: publish, draft_save, thread, reply, or send' },
           content: { type: 'string', min: 1, description: 'Full text/body to hash for duplicate detection' },
           title: { type: 'string', optional: true, description: 'Optional article title or subject' },
           mediaKeys: { type: 'string_array', min: 1, optional: true, description: 'Optional attached image/media filenames or hashes' },

@@ -43,6 +43,7 @@ export function operationTarget(scopeId: string, tool: InternalToolName | undefi
 export function reserveRule(actionType: unknown): Rule {
   const type = String(actionType ?? '').toLowerCase().trim();
   if (/^(?:reply|comment|respond|comment_reply|reply_comment)$/.test(type)) return 'reply';
-  if (/^(?:publish|post|thread|article|update|edit|article_publish|article_update|publish_article|update_article|edit_article|post_update)$/.test(type)) return 'publish';
+  if (/^(?:draft|draft_save|save_draft|save_to_draft|draft_upload|video_draft|article_draft)$/.test(type)) return 'draft';
+  if (/^(?:publish|post|thread|article|update|edit|article_publish|article_update|publish_article|update_article|edit_article|post_update|publish_video|video_publish|video_post|post_video|upload_video)$/.test(type)) return 'publish';
   return 'restricted';
 }

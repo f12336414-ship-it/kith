@@ -73,6 +73,7 @@ export const RULES = {
   receipt: category(external, '核实已发布', '把待核实的旧记录标记为已发布，继续防重。', normal, 'allow', true),
   unlock: category(external, '解除防重复发布限制', '把待核实记录标为未发出，允许再次尝试。', mandatory, 'ask', true),
   publish: category(external, '发布新内容', '在发布前申请防重占位。全授权工位默认允许，单独放行需指定账号。', normal, 'ask', true),
+  draft: category(external, '保存平台草稿', '在平台草稿箱保存草稿前申请防重占位，不直接公开发布。', normal, 'ask', true),
   reply: category(external, '回复评论', '在回复前申请防重占位。全授权工位默认允许，单独放行需指定账号。', normal, 'ask', true),
   mail: category(external, '发送邮件', '使用已绑定的发件账号向外发送邮件。', mandatory, 'ask', true),
   budget: category(fixed, '追加工具预算', '同意后追加本轮调用次数继续原任务。', mandatory, 'ask'),
@@ -95,7 +96,7 @@ export function appliesToTarget(rule: RuleId, t: RuleTarget) {
   if (!RULES[rule].target) return false;
   if (rule === 'mail') return t.platform === 'email';
   if (rule === 'publicRead') return !t.account && ['cnblogs','csdn','juejin','huggingface'].includes(t.platform);
-  return t.platform !== 'email' || !PUBLISH_RULES.includes(rule);
+  return t.platform !== 'email' || (!PUBLISH_RULES.includes(rule) && rule !== 'draft');
 }
 export interface TargetPolicy extends RuleTarget {
   platform: string;

@@ -26,6 +26,8 @@ import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { buildBusinessHealth } from '../dist/runtime/service-health.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { ApprovalTickets } from '../dist/runtime/approval-tickets.js';
+import { reserveRule } from '../dist/runtime/permission-target.js';
 import { TASK_TOOL_GUIDANCE, recoveryPromptForTrace, unresolvedRefusal } from '../dist/runtime/task-shell.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
 import { pendingScopeActions } from '../dist/runtime/workstream-recovery.js';
@@ -594,4 +596,55 @@ test('Project-file write denial triggers actionable kith_memory_save recovery in
     assert.ok(shellRecovery);
     assert.match(shellRecovery, /刚才的宿主命令已自动拦截/);
   });
+});
+
+test('draft_save maps to draft rule (allowed in draft autonomy) and ApprovalTickets ignores stripped extra fields', () => {
+  assert.equal(reserveRule('draft_save'), 'draft');
+  assert.equal(reserveRule('save_draft'), 'draft');
+  assert.equal(reserveRule('publish_video'), 'publish');
+  assert.equal(reserveRule('other'), 'restricted');
+
+  const draftAllowed = structuredClone(DEFAULT_APPROVALS);
+  draftAllowed.scopes['ws:douyin-ops'] = { draft: 'allow' };
+  const draftVerdict = decideTaskPermission({
+    toolName: 'mcp__kith-core__kith_action_reserve',
+    kind: 'other',
+    title: 'reserve draft',
+    rawInput: { platform: 'douyin', account: 'kith', actionType: 'draft_save', content: 'v1' },
+  }, { scopeId: 'ws:douyin-ops', limited: true, policy: draftAllowed });
+  assert.equal(draftVerdict.rule, 'draft');
+  assert.equal(draftVerdict.decision, 'allow');
+
+  // Same scope in draft mode STILL asks for public publish
+  const pubVerdict = decideTaskPermission({
+    toolName: 'mcp__kith-core__kith_action_reserve',
+    kind: 'other',
+    title: 'reserve pub',
+    rawInput: { platform: 'douyin', account: 'kith', actionType: 'publish', content: 'v1' },
+  }, { scopeId: 'ws:douyin-ops', limited: true, policy: draftAllowed });
+  assert.equal(pubVerdict.rule, 'publish');
+  assert.equal(pubVerdict.decision, 'ask');
+
+  // ApprovalTickets produces identical key before (provider) and after (execute) Zod strips unknown fields
+  const tickets = new ApprovalTickets();
+  const providerKey = tickets.key('t1', {
+    sessionId: 't1',
+    toolName: 'mcp__kith-core__kith_action_reserve',
+    kind: 'other',
+    title: 't',
+    rawInput: { platform: 'douyin', account: 'kith', actionType: 'draft_save', content: 'v1', dedupeKey: 'extra', targetUrl: 'https://x' },
+    options: [],
+  });
+  const executeKey = tickets.key('t1', {
+    sessionId: 't1',
+    toolName: 'kith_action_reserve',
+    kind: 'other',
+    title: 't',
+    rawInput: { platform: 'douyin', account: 'kith', actionType: 'draft_save', content: 'v1' },
+    options: [],
+  });
+  assert.ok(providerKey && providerKey === executeKey);
+  tickets.issue(providerKey);
+  assert.equal(tickets.consume(executeKey), true);
+  assert.equal(tickets.consume(executeKey), false);
 });
