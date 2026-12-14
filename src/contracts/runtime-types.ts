@@ -144,6 +144,8 @@ export interface BrowserLaunchResult {
 
 export interface LoginRequestInput {
   scopeId?: string;
+  taskId?: string;
+  skipIfLoggedIn?: boolean;
   site: string;
   url: string;
   reason: string;

@@ -23,7 +23,9 @@ export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['auto
   const work = task.kind === 'workstream-step';
   const payload = work ? JSON.parse(task.payloadJson) : {};
   const current = autonomy ? autonomy(scopeId) : payload.autonomy;
-  const full = work && restrictAutonomy(payload.autonomy, current) === 'full';
+  const full = work
+    ? restrictAutonomy(payload.autonomy, current) === 'full'
+    : Boolean(scopeId !== 'main' && autonomy && current === 'full');
   return { scopeId, fullWorkstream: full, limited: work ? !full : scopeId !== 'main' && current !== 'full',
     readOnly: payload.recoveryMode === 'reconcile_readonly' };
 }

@@ -1,47 +1,25 @@
-import { targetsLocalControl } from '../kernel/local-control.js';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_CHAT_SCOPE, normalizeScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { BrowserLauncherPort, NotifierPort, SecretsPort, SettingsPort } from '../contracts/ports.js';
 import type { LoginCompleteInput, LoginRequestInput, LoginRequestRecord, LoginResolveResult } from '../contracts/runtime-types.js';
-import type { SiteBinding } from '../contracts/settings-types.js';
+import { formatBoundSitesSummary, matchesLoginEntry, parseHttpUrl, toSecretPrefix } from './login-prompt-helpers.js';
 
-export function formatBoundSitesSummary(sites: SiteBinding[], hasSecret: (key: string) => boolean): string {
-  if (!sites.length) return 'none';
-  return sites.map((s) => {
-    const hasCred = ['TOKEN', 'COOKIE', 'PASSWORD'].some((suf) => hasSecret(`${s.secretPrefix}_${suf}`));
-    return `${s.name}[${s.authMode}]=${s.url}${hasCred ? '(已存凭据)' : s.lastVerifiedAt ? '(已浏览器登录)' : '(待登录)'}`;
-  }).join('; ');
-}
+export { formatBoundSitesSummary };
 
 interface PendingEntry {
   browser: BrowserLauncherPort;
   record: LoginRequestRecord;
+  taskId?: string;
   waiters: Array<(res: LoginResolveResult) => void>;
   timer?: ReturnType<typeof setTimeout>;
   completing?: boolean;
   launching?: Promise<void>;
 }
 
-function toSecretPrefix(site: string, parsedUrl: URL, override?: string): string {
-  const raw = (override?.trim() || site.trim() || parsedUrl.hostname.split('.')[0] || 'SITE').toUpperCase();
-  const cleaned = raw.replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
-  if (cleaned) return cleaned;
-  const hostSlug = parsedUrl.hostname.split('.')[0]?.toUpperCase().replace(/[^A-Z0-9]+/g, '_').slice(0, 24);
-  return hostSlug || 'SITE';
-}
-
-function parseHttpUrl(raw: string): URL {
-  const parsed = new URL(raw.trim());
-  if (targetsLocalControl(parsed.href)) throw new Error('管理端口不可作为登录地址');
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported login URL protocol: ${parsed.protocol}`);
-  }
-  return parsed;
-}
-
 export class LoginPromptManager {
   private readonly pending = new Map<string, PendingEntry>();
+  private probeSiteLoggedIn?: (cdpUrl: string, siteUrl: string) => Promise<string | null>;
 
   constructor(
     private readonly browser: BrowserLauncherPort | ((scope: string) => BrowserLauncherPort),
@@ -53,11 +31,8 @@ export class LoginPromptManager {
     private readonly hasLoginWaiter?: (site: string) => boolean
   ) {}
 
-  private matchesEntry(record: LoginRequestRecord, match: { origin?: string; secretPrefix?: string; site?: string }): boolean {
-    if (match.origin) { try { if (new URL(record.url).origin === match.origin) return true; } catch {} }
-    if (match.secretPrefix && record.secretPrefix === match.secretPrefix) return true;
-    const s = match.site?.trim().toLowerCase();
-    return Boolean(s && (record.site.toLowerCase().includes(s) || s.includes(record.site.toLowerCase())));
+  setSessionProbe(probe: (cdpUrl: string, siteUrl: string) => Promise<string | null>): void {
+    this.probeSiteLoggedIn = probe;
   }
 
   private resolveMatching(
@@ -68,7 +43,7 @@ export class LoginPromptManager {
   ): number {
     let count = 0;
     for (const entry of [...this.pending.values()]) {
-      if (entry.record.id === excludeId || !this.matchesEntry(entry.record, match)) continue;
+      if (entry.record.id === excludeId || !matchesLoginEntry(entry.record, match)) continue;
       count++;
       this.finish(entry, {
         requestId: entry.record.id, status: 'completed', method,
@@ -78,38 +53,59 @@ export class LoginPromptManager {
     return count;
   }
 
+  hasPendingForTask(taskId: string): boolean { return [...this.pending.values()].some((e) => e.taskId === taskId); }
+  cancelForTask(taskId: string): number {
+    let n = 0;
+    for (const e of [...this.pending.values()]) { if (e.taskId === taskId) { this.cancel(e.record.id); n++; } }
+    return n;
+  }
   browserFor(id: string): BrowserLauncherPort {
     const entry = this.pending.get(id);
     if (!entry) throw new Error('登录请求已关闭');
     return entry.browser;
   }
-
-  listPending(): LoginRequestRecord[] {
-    return [...this.pending.values()].map((e) => ({ ...e.record }));
-  }
+  listPending(): LoginRequestRecord[] { return [...this.pending.values()].map((e) => ({ ...e.record })); }
 
   async request(input: LoginRequestInput): Promise<LoginResolveResult> {
     const parsed = parseHttpUrl(input.url);
     const scopeId = normalizeScopeId(input.scopeId ?? DEFAULT_CHAT_SCOPE);
+    const siteName = input.site.trim() || parsed.hostname;
+    const secretPrefix = toSecretPrefix(input.site, parsed, input.secretPrefix);
+    const resolvedBrowser = typeof this.browser === 'function' ? this.browser(scopeId) : this.browser;
+    if (input.skipIfLoggedIn && this.probeSiteLoggedIn) {
+      const matched = await this.probeSiteLoggedIn(resolvedBrowser.cdpUrl, parsed.toString()).catch(() => null);
+      if (matched) {
+        this.markSiteVerified({
+          id: 'probe', scopeId, site: siteName, url: parsed.toString(), reason: '',
+          secretPrefix, cdpUrl: resolvedBrowser.cdpUrl, browserReady: true,
+          browserMessage: '', status: 'completed', createdAt: new Date().toISOString(),
+        });
+        return {
+          requestId: `already_${randomUUID().slice(0, 8)}`, status: 'completed', method: 'browser',
+          browserConnected: true, savedSecretKeys: [],
+          message: `检测到 ${siteName} 在内置浏览器中已有有效登录态 (${matched})，无需重复弹窗登录，请刷新或切换目标页面继续操作。`,
+        };
+      }
+    }
     let entry = [...this.pending.values()].find((e) =>
       e.record.scopeId === scopeId && new URL(e.record.url).origin === parsed.origin
     ) ?? (scopeId === DEFAULT_CHAT_SCOPE ? [...this.pending.values()].find((e) =>
-      this.matchesEntry(e.record, { origin: parsed.origin, secretPrefix: input.secretPrefix, site: input.site })
+      matchesLoginEntry(e.record, { origin: parsed.origin, secretPrefix: input.secretPrefix, site: input.site })
     ) : undefined);
     const created = !entry;
     if (!entry) {
-      const browser = typeof this.browser === 'function' ? this.browser(scopeId) : this.browser;
       const record: LoginRequestRecord = {
         id: `login_${randomUUID().slice(0, 8)}`, scopeId,
-        site: input.site.trim() || parsed.hostname, url: parsed.toString(),
+        site: siteName, url: parsed.toString(),
         reason: input.reason.trim() || '需要完成网站登录后继续操作',
-        secretPrefix: toSecretPrefix(input.site, parsed, input.secretPrefix),
-        cdpUrl: browser.cdpUrl, browserReady: false, status: 'pending',
+        secretPrefix, cdpUrl: resolvedBrowser.cdpUrl, browserReady: false, status: 'pending',
         browserMessage: '点击「重连 / 切换页面」打开目标站点，或填写可选凭据。',
         createdAt: new Date().toISOString(),
       };
-      entry = { record, browser, waiters: [] };
+      entry = { record, browser: resolvedBrowser, taskId: input.taskId, waiters: [] };
       this.pending.set(record.id, entry);
+    } else if (input.taskId) {
+      entry.taskId = input.taskId;
     }
     const { record } = entry;
     const waited = input.waitForCompletion ? this.waitForEntry(entry, input.timeoutMs) : undefined;
@@ -155,27 +151,19 @@ export class LoginPromptManager {
     try {
       const browserConnected = await entry.browser.isRunning();
       if (this.pending.get(id) !== entry) return null;
-      const fields: Array<[string | undefined, string]> = [
-        [input.username, 'USERNAME'], [input.password, 'PASSWORD'], [input.cookie, 'COOKIE'],
-      ];
+      const fields: Array<[string | undefined, string]> = [[input.username, 'USERNAME'], [input.password, 'PASSWORD'], [input.cookie, 'COOKIE']];
       const saved: Array<{ key: string; prior?: string }> = [];
       try {
         for (const [raw, suffix] of fields) {
           const val = raw?.trim();
           if (!val) continue;
           const key = `${entry.record.secretPrefix}_${suffix}`;
-          saved.push({ key, prior: this.secrets.get(key) });
-          this.secrets.set(key, val);
+          saved.push({ key, prior: this.secrets.get(key) }); this.secrets.set(key, val);
         }
         if (!browserConnected && saved.length === 0) throw new Error('请在内置浏览器完成登录，或提供登录凭据。');
         this.markSiteVerified(entry.record);
       } catch (err) {
-        for (const { key, prior } of saved.reverse()) {
-          try {
-            if (prior === undefined) this.secrets.remove(key);
-            else this.secrets.set(key, prior);
-          } catch {}
-        }
+        for (const { key, prior } of saved.reverse()) { try { if (prior === undefined) this.secrets.remove(key); else this.secrets.set(key, prior); } catch {} }
         throw err;
       }
       const result = {

@@ -12,6 +12,9 @@ import { LoginPromptManager } from '../dist/runtime/login-prompt-manager.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { matchesLoginWait } from '../dist/runtime/workstream-recovery.js';
+import { reserveRule } from '../dist/runtime/permission-target.js';
+import { taskLimits } from '../dist/runtime/permission-session.js';
+import { WorkerStallWatchdog } from '../dist/runtime/worker-stall-watchdog.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
 
@@ -113,6 +116,65 @@ test('LoginPromptManager reuses workstream prompts from Settings, wakes matching
       workstreams.dispose();
       proactive.dispose();
       store.close();
+    }
+  });
+});
+
+test('reserveRule handles article_publish/article_update, taskLimits inherits full autonomy on workstream scope, and kith_request_login skips already-logged-in sessions & pauses stall watchdog', async () => {
+  await withTempDir(async (ws) => {
+    // 1) reserveRule semantic classification
+    assert.equal(reserveRule('article_publish'), 'publish');
+    assert.equal(reserveRule('article_update'), 'publish');
+    assert.equal(reserveRule('edit_article'), 'publish');
+    assert.equal(reserveRule('comment_reply'), 'reply');
+    assert.equal(reserveRule('other'), 'restricted');
+
+    // 2) taskLimits inheritance for non-workstream-step tasks in full-autonomy workstreams
+    const nonStepTask = { id: 't1', scopeId: 'ws:blog-ops', kind: 'blog-publish', payloadJson: '{"autonomy":"full"}' };
+    assert.equal(taskLimits(nonStepTask, () => 'full').fullWorkstream, true);
+    assert.equal(taskLimits(nonStepTask, () => 'draft').fullWorkstream, false);
+    assert.equal(taskLimits(nonStepTask).fullWorkstream, false);
+
+    // 3) skipIfLoggedIn cookie pre-check prevents false login popup banners
+    const bus = new EventBus();
+    let cookieMatch = 'sessionid';
+    const browser = { cdpUrl: 'http://127.0.0.1:9222', isRunning: async () => true, openUrl: async () => ({ launched: true, alreadyRunning: true, cdpUrl: 'http://127.0.0.1:9222', message: 'ok' }) };
+    const secrets = { get: () => undefined, set: () => {}, remove: () => {} };
+    let settingsObj = { sites: [{ id: 'juejin', name: '掘金', url: 'https://juejin.cn/creator/home', authMode: 'browser', secretPrefix: 'JUEJIN' }] };
+    const settings = { get: () => settingsObj, update: (p) => { settingsObj = { ...settingsObj, ...p }; return settingsObj; } };
+    const mgr = new LoginPromptManager(browser, secrets, { async notify() {} }, bus, undefined, settings);
+    mgr.setSessionProbe(async () => cookieMatch);
+
+    try {
+      const skipped = await mgr.request({
+        scopeId: 'ws:blog-ops', taskId: 't_task_1', skipIfLoggedIn: true,
+        site: '稀土掘金', url: 'https://juejin.cn/creator/home', reason: 'Draft check',
+      });
+      assert.equal(skipped.status, 'completed');
+      assert.equal(mgr.listPending().length, 0);
+      assert.ok(settingsObj.sites[0].lastVerifiedAt);
+
+      // When cookie is actually missing, task prompt is created, tracked per task, pauses watchdog, and auto-cleans on cancelForTask
+      cookieMatch = null;
+      const prompted = await mgr.request({
+        scopeId: 'ws:blog-ops', taskId: 't_task_1', skipIfLoggedIn: true,
+        site: '稀土掘金', url: 'https://juejin.cn/creator/home', reason: 'Need login',
+      });
+      assert.equal(prompted.status, 'pending');
+      assert.equal(mgr.hasPendingForTask('t_task_1'), true);
+
+      let stalled = 0;
+      const wd = new WorkerStallWatchdog(30, () => mgr.hasPendingForTask('t_task_1'), () => { stalled++; });
+      wd.start();
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(stalled, 0, 'Watchdog must stay paused while task awaits login');
+      wd.stop();
+
+      assert.equal(mgr.cancelForTask('t_task_1'), 1);
+      assert.equal(mgr.hasPendingForTask('t_task_1'), false);
+      assert.equal(mgr.listPending().length, 0);
+    } finally {
+      mgr.dispose();
     }
   });
 });

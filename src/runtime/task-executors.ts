@@ -39,6 +39,8 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
   launchProfile?: (profile: string) => Promise<string>;
   beginBrowserLease?: (cdpUrl: string) => Promise<() => Promise<void>>;
   stallTimeoutMs?: number;
+  isWaitingLogin?: (taskId: string) => boolean;
+  cancelTaskLogins?: (taskId: string) => void;
   skills: Pick<SkillLoaderPort, 'readSkill'>;
   memory: Pick<ProjectMemoryPort, 'readCore' | 'listLessons'>;
   taskToolNames?: string[];
@@ -210,7 +212,7 @@ export async function executeWorkerTask(
     });
     const watchdog = new WorkerStallWatchdog(
       deps.stallTimeoutMs ?? 180_000,
-      () => deps.taskRepo.getById?.(task.id)?.status === 'waiting_approval',
+      () => deps.taskRepo.getById?.(task.id)?.status === 'waiting_approval' || Boolean(deps.isWaitingLogin?.(task.id)),
       (elapsed) => {
         const sec = Math.max(1, Math.round(elapsed / 1000));
         void Promise.resolve().then(() => session.cancel()).catch(() => undefined);
@@ -276,6 +278,7 @@ export async function executeWorkerTask(
     await closeSession();
   }
   } finally {
+    deps.cancelTaskLogins?.(task.id);
     await releaseBrowserTabs?.();
   }
 }

@@ -162,7 +162,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       deps.proactive.scheduleWakeup({ ...i, topicKey, wakeAtIso });
       return { ok: true, topicKey, wakeAtIso };
     },
-    requestLogin: (i, ctx) => deps.loginPrompts.request({ ...i, scopeId: scope(ctx) }),
+    requestLogin: (i, ctx) => deps.loginPrompts.request({ ...i, scopeId: scope(ctx), taskId: ctx?.taskId, skipIfLoggedIn: Boolean(ctx?.taskId) }),
     ...(deps.email
       ? {
           emailListAccounts: async () => ({ accounts: deps.email!.listAccounts() }),

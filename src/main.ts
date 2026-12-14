@@ -6,7 +6,7 @@ import { CdpLiveView } from './adapters/browser/cdp-live-view.js';
 import { beginCdpTabLease } from './adapters/browser/cdp-profile.js';
 import { BrowserProfiles } from './adapters/browser/browser-profiles.js';
 import { parseWorkstreamScopeSlug } from './contracts/context-types.js';
-import { probeBrowserSiteSessions } from './adapters/browser/site-session-probe.js';
+import { probeBrowserSiteSessions, probeSingleSiteCookie } from './adapters/browser/site-session-probe.js';
 import { createInternalToolSpecs, listTaskToolNames, toCapabilityDescriptors } from './adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
 import { LocalToolsInspector } from './adapters/capabilities/local-tools-inspector.js';
@@ -110,7 +110,7 @@ async function bootstrap(): Promise<void> {
   });
   tasks.reconcileOnStartup();
   const emailService = new EmailService(settings, secrets);
-  const workstreamRuntime = new WorkstreamRuntime({
+  const workstreamRuntime: WorkstreamRuntime = new WorkstreamRuntime({
     workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, taskRepo: storage.tasks, actionRepo: storage.actions,
     proactive, messageRepo: storage.messages,
     schedule: storage.schedule, proactiveRepo: storage.proactive,
@@ -127,7 +127,7 @@ async function bootstrap(): Promise<void> {
     if (!ws) throw new Error('工位不存在');
     return browsers.get(ws.browserProfile);
   };
-  const loginPrompts = new LoginPromptManager(forScope, secrets, notifier, eventBus, undefined, settings, (site) => workstreamRuntime.hasLoginWaiter(site));
+  const loginPrompts: LoginPromptManager = new LoginPromptManager(forScope, secrets, notifier, eventBus, undefined, settings, (site) => workstreamRuntime.hasLoginWaiter(site)); loginPrompts.setSessionProbe(probeSingleSiteCookie);
   const chatContext = new ChatContextManager({
     messageRepo: storage.messages, maintenance: storage.maintenance,
     workstreams,
@@ -219,6 +219,7 @@ async function bootstrap(): Promise<void> {
       if (!await l.ensureRunning()) throw new Error('独立浏览器未就绪，请核对档案和本机桥接服务'); return l.cdpUrl;
     },
     beginBrowserLease: (cdpUrl) => beginCdpTabLease(cdpUrl, 2),
+    isWaitingLogin: (id) => loginPrompts.hasPendingForTask(id), cancelTaskLogins: (id) => loginPrompts.cancelForTask(id),
     admission: (task, active) => modelAdmission(settings.get().models, task, active),
     engine: taskEngine, sandbox, capabilityServer: mcpServer, externalMcps, skills: skillLoader,
     memory, workstreams, messageRepo: storage.messages, billing, maintenance: storage.maintenance, notifier, eventBus, approvalGate, observability,

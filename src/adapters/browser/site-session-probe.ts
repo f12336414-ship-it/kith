@@ -148,6 +148,11 @@ export async function fetchBrowserCookieMeta(cdpUrl: string): Promise<CdpCookieM
   }
 }
 
+export async function probeSingleSiteCookie(cdpUrl: string, siteUrl: string): Promise<string | null> {
+  const cookies = await fetchBrowserCookieMeta(cdpUrl);
+  return cookies ? matchSiteAuthCookie(siteUrl, cookies) : null;
+}
+
 /** Probe configured sites against live browser cookies and update stale lastVerifiedAt badges. */
 export async function probeBrowserSiteSessions(deps: {
   launcher: BrowserLauncherPort;
