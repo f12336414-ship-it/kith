@@ -230,6 +230,7 @@ export class ModelService {
     }
     this.failures.delete(item.id);
     this.cooldowns.clear(item.id);
+    this.quotaCache.invalidate(item.id);
     if (old?.secretName && old.secretName !== item.secretName) this.deps.keys.remove(old.secretName);
     return { id: item.id, revision: models.revision };
   }
@@ -242,6 +243,7 @@ export class ModelService {
     Object.assign(item, { name, maxTasks });
     assertUnique(models, item);
     const result = this.commit(models);
+    this.quotaCache.invalidate(id);
     this.deps.onChange();
     return result;
   }
@@ -257,6 +259,7 @@ export class ModelService {
     const result = this.commit(models);
     if (item.secretName) this.deps.keys.remove(item.secretName);
     this.failures.delete(id);
+    this.quotaCache.invalidate(id);
     return result;
   }
 

@@ -2,7 +2,9 @@ import type { ExternalActionRepo, TaskRepo, WorkstreamScheduleRepo } from '../co
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/workstream-types.js';
 import { parseFrontmatter } from '../domain/memory/frontmatter.js';
+import { extractCarryEventData, readStepRunIndex } from './event-settlement.js';
 import type { WorkstreamActivityTracker } from './workstream-activity.js';
+import { restrictAutonomy } from './workstream-context.js';
 import { readStep } from './workstream-protocol.js';
 import { pendingScopeActions } from './workstream-recovery.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
@@ -132,6 +134,10 @@ export function recoverInterruptedWorkstreams(deps: {
 
     clearStaleHumanCheckTasks(deps.taskRepo, ws.slug, '服务重启后自动接管恢复，已清理中断任务。');
     const latest = stale[0];
+    const prev = readStep(latest.payloadJson);
+    const prevRunIndex = readStepRunIndex(latest.payloadJson);
+    const prevCarry = extractCarryEventData(latest.payloadJson);
+    const autonomyLimit = restrictAutonomy(prev.autonomy, ws.autonomy);
     const prevStep = readPrevSummary(latest);
     const ckpt = readCheckpointDetail(latest);
     const uncertain = pendingScopeActions(deps.actionRepo, ws.slug);
@@ -140,13 +146,17 @@ export function recoverInterruptedWorkstreams(deps: {
       ? {
         source: 'continue',
         recoveryMode: 'reconcile_readonly',
-        autonomyLimit: ws.autonomy,
+        autonomyLimit,
+        ...(prevRunIndex ? { runIndex: prevRunIndex } : {}),
+        ...(prevCarry ? { data: prevCarry } : {}),
         summary: `服务重启恢复只读核验：上次任务（${prevStep}${ckpt ? `；检查点：${ckpt}` : ''}）中断，存在未决台账 ${uncertain.map((a) => `${a.id}(${a.platform}${a.targetHint ? `:${a.targetHint}` : ''})`).join('、')}。请先只读核对线上状态并调用 kith_action_reconcile 收口，再输出下一步计划（严禁重复发帖）。`,
       }
       : {
         source: 'continue',
         recoveryMode: 'transient',
-        autonomyLimit: ws.autonomy,
+        autonomyLimit,
+        ...(prevRunIndex ? { runIndex: prevRunIndex } : {}),
+        ...(prevCarry ? { data: prevCarry } : {}),
         summary: `服务重启自动恢复：上次任务（${prevStep}${ckpt ? `；检查点：${ckpt}` : ''}）中断，当前无未决台账（uncertain=0）。请先核对检查点与近期记录确认是否已生效（避免重复发布），再继续完成当前工作流。`,
       };
 

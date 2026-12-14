@@ -52,6 +52,9 @@ export async function runCnblogsProbe({ blogApp, cursor = parseCursor(), fetchTe
   if (!app) return { ok: false, error: 'Missing CNBlogs blogApp in configJson' };
 
   const xml = await fetchText(`https://www.cnblogs.com/${encodeURIComponent(app)}/rss`);
+  if (typeof xml !== 'string' || (!xml.includes('<feed') && !xml.includes('<rss'))) {
+    return { ok: false, error: '博客园 RSS 返回格式异常' };
+  }
   const posts = parseRssEntries(xml);
   if (posts.length === 0) {
     return { ok: true, changed: false, cursor: JSON.stringify({ initialized: true, counts: {} }), events: [], summary: '博客园 RSS 暂无文章' };
@@ -62,7 +65,13 @@ export async function runCnblogsProbe({ blogApp, cursor = parseCursor(), fetchTe
     headers: { 'Content-Type': 'application/json', Referer: `https://www.cnblogs.com/${encodeURIComponent(app)}/` },
     body: JSON.stringify(posts.map((p) => p.postId)),
   });
-  const stats = JSON.parse(statRaw);
+  let stats;
+  try { stats = JSON.parse(statRaw); } catch {
+    return { ok: false, error: '博客园统计接口返回非 JSON' };
+  }
+  if (!Array.isArray(stats)) {
+    return { ok: false, error: '博客园统计接口返回结构异常' };
+  }
   const titleById = new Map(posts.map((p) => [p.postId, p.title]));
   const prevCounts = cursor.counts && typeof cursor.counts === 'object' ? cursor.counts : {};
   const initialized = Boolean(cursor.initialized);

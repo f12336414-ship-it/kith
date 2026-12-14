@@ -15,6 +15,16 @@ export class SqliteTaskStore implements TaskRepo {
     const cleanSlug = parseWorkstreamScopeSlug(task.scopeId);
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      let stepPayload: Record<string, unknown> | undefined;
+      if (cleanSlug && task.kind === 'workstream-step') {
+        stepPayload = JSON.parse(task.payloadJson) as Record<string, unknown>;
+        if (!(typeof stepPayload.runIndex === 'number' && stepPayload.runIndex > 0)) {
+          this.db.prepare('UPDATE workstreams SET run_seq = run_seq + 1 WHERE lower(slug) = lower(?)').run(cleanSlug);
+          const seqRow = this.db.prepare('SELECT run_seq FROM workstreams WHERE lower(slug) = lower(?)').get(cleanSlug) as { run_seq?: unknown } | undefined;
+          stepPayload.runIndex = Math.max(1, Number(seqRow?.run_seq ?? 1));
+          task.payloadJson = JSON.stringify(stepPayload);
+        }
+      }
       this.insertTaskRow(task);
       if (cleanSlug) {
         this.db
@@ -24,6 +34,20 @@ export class SqliteTaskStore implements TaskRepo {
         if (task.kind === 'workstream-step') {
           this.db.prepare('UPDATE workstream_actions SET payload_json=NULL WHERE slug=? AND action_key=?')
             .run(cleanSlug, task.idempotencyKey);
+          const trigger = stepPayload?.trigger as { data?: { eventIds?: unknown } } | undefined;
+          const evIds = trigger?.data?.eventIds;
+          if (Array.isArray(evIds) && evIds.length > 0) {
+            const disp = this.db.prepare(
+              stepPayload?.recoveryMode
+                ? `UPDATE event_inbox SET status = 'dispatched', task_id = ?, dispatched_at = ?, updated_at = ?
+                   WHERE id = ? AND status IN ('queued', 'dispatched')`
+                : `UPDATE event_inbox SET status = 'dispatched', task_id = ?, attempts = attempts + 1, dispatched_at = ?, updated_at = ?
+                   WHERE id = ? AND status = 'queued'`
+            );
+            for (const eid of evIds) {
+              if (typeof eid === 'string' && eid) disp.run(task.id, task.createdAt, task.createdAt, eid);
+            }
+          }
         }
       }
       this.db.exec('COMMIT;');

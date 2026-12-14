@@ -36,63 +36,78 @@ export async function runJuejinProbe({ userId, cursor = parseCursor(), postImpl 
   const uid = String(userId || cfg.userId || '').trim();
   if (!uid) return { ok: false, error: 'Missing Juejin userId in configJson' };
 
-  const listData = await postImpl('https://api.juejin.cn/content_api/v1/article/query_list', {
-    user_id: uid,
-    sort_type: 2,
-    cursor: '0',
-  });
-  if (listData?.err_no !== 0) {
-    return { ok: false, error: listData?.err_msg || `err_no ${listData?.err_no}` };
+  const articles = [];
+  let artCursor = '0';
+  for (let page = 0; page < 3; page += 1) {
+    const listData = await postImpl('https://api.juejin.cn/content_api/v1/article/query_list', {
+      user_id: uid,
+      sort_type: 2,
+      cursor: artCursor,
+    });
+    if (listData?.err_no !== 0) {
+      return { ok: false, error: listData?.err_msg || `err_no ${listData?.err_no}` };
+    }
+    const batch = Array.isArray(listData?.data) ? listData.data : [];
+    articles.push(...batch);
+    if (!listData?.has_more || !listData?.cursor || listData.cursor === artCursor) break;
+    artCursor = String(listData.cursor);
   }
-  const articles = Array.isArray(listData?.data) ? listData.data : [];
   const seen = new Set(Array.isArray(cursor.seenIds) ? cursor.seenIds.map(String) : []);
   const initialized = Boolean(cursor.initialized);
   const nextSeen = new Set(seen);
   const events = [];
 
-  for (const item of articles.slice(0, 12)) {
+  for (const item of articles) {
     const info = item.article_info || {};
     const articleId = String(item.article_id || info.article_id || '');
     if (!articleId || Number(info.comment_count || 0) <= 0) continue;
-    const cmtRes = await postImpl('https://api.juejin.cn/interact_api/v1/comment/list', {
-      item_id: articleId,
-      item_type: 2,
-      client_type: 2608,
-      cursor: '0',
-      limit: 20,
-      sort: 0,
-    });
-    const list = Array.isArray(cmtRes?.data) ? cmtRes.data : [];
-    for (const c of list) {
-      const ci = c.comment_info || {};
-      const cid = String(c.comment_id || ci.comment_id || '');
-      if (!cid) continue;
-      nextSeen.add(cid);
-      const authorId = String(ci.user_id || c.user_info?.user_id || '');
-      if (!initialized || seen.has(cid) || authorId === uid) continue;
-      const authorName = c.user_info?.user_name || authorId || '读者';
-      events.push({
-        eventType: 'comment.new',
-        platform: 'juejin',
-        rawEventId: `juejin:${articleId}:${cid}`,
-        businessKey: `juejin:comment:${cid}`,
-        title: `掘金新评论 · ${(info.title || articleId).slice(0, 48)}`,
-        summary: `${authorName} 在《${info.title || articleId}》评论：${String(ci.comment_content || '').slice(0, 160)}`,
-        payload: {
-          articleId,
-          articleTitle: info.title,
-          articleUrl: `https://juejin.cn/post/${articleId}`,
-          commentId: cid,
-          authorId,
-          authorName,
-          content: ci.comment_content,
-          ctime: ci.ctime,
-        },
+    let cmtCursor = '0';
+    for (let cPage = 0; cPage < 5; cPage += 1) {
+      const cmtRes = await postImpl('https://api.juejin.cn/interact_api/v1/comment/list', {
+        item_id: articleId,
+        item_type: 2,
+        client_type: 2608,
+        cursor: cmtCursor,
+        limit: 20,
+        sort: 0,
       });
+      if (cmtRes?.err_no !== 0) {
+        return { ok: false, error: cmtRes?.err_msg || `comment err_no ${cmtRes?.err_no}` };
+      }
+      const list = Array.isArray(cmtRes?.data) ? cmtRes.data : [];
+      for (const c of list) {
+        const ci = c.comment_info || {};
+        const cid = String(c.comment_id || ci.comment_id || '');
+        if (!cid) continue;
+        nextSeen.add(cid);
+        const authorId = String(ci.user_id || c.user_info?.user_id || '');
+        if (!initialized || seen.has(cid) || authorId === uid) continue;
+        const authorName = c.user_info?.user_name || authorId || '读者';
+        events.push({
+          eventType: 'comment.new',
+          platform: 'juejin',
+          rawEventId: `juejin:${articleId}:${cid}`,
+          businessKey: `juejin:comment:${cid}`,
+          title: `掘金新评论 · ${(info.title || articleId).slice(0, 48)}`,
+          summary: `${authorName} 在《${info.title || articleId}》评论：${String(ci.comment_content || '').slice(0, 160)}`,
+          payload: {
+            articleId,
+            articleTitle: info.title,
+            articleUrl: `https://juejin.cn/post/${articleId}`,
+            commentId: cid,
+            authorId,
+            authorName,
+            content: ci.comment_content,
+            ctime: ci.ctime,
+          },
+        });
+      }
+      if (!cmtRes?.has_more || !cmtRes?.cursor || cmtRes.cursor === cmtCursor) break;
+      cmtCursor = String(cmtRes.cursor);
     }
   }
 
-  const nextCursor = JSON.stringify({ initialized: true, seenIds: [...nextSeen].slice(-300) });
+  const nextCursor = JSON.stringify({ initialized: true, seenIds: [...nextSeen].slice(-500) });
   return {
     ok: true,
     changed: events.length > 0,

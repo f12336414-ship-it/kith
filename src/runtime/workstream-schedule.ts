@@ -59,6 +59,7 @@ function effectivePriority(priority: number | undefined, dueAt: number, now: num
 
 export class WorkstreamSchedule {
   private timer?: NodeJS.Timeout;
+  private sweepTimer?: NodeJS.Timeout;
   private running = false;
   private draining = false;
   private readonly subscriptions: Array<() => void> = [];
@@ -66,6 +67,7 @@ export class WorkstreamSchedule {
   constructor(
     private readonly repo: WorkstreamScheduleRepo,
     private readonly dispatch: (slug: string, options: WorkstreamTriggerOptions) => { accepted: boolean; reason?: string },
+    private readonly onSweep?: () => void,
   ) {}
 
   start(bus: EventBusPort): void {
@@ -77,15 +79,26 @@ export class WorkstreamSchedule {
       bus.on('memory.updated', ev => { if (ev.target === 'project' || ev.target === 'restore') resume(); }),
       bus.on('system.emergency_stop', () => {
         clearTimeout(this.timer);
+        clearInterval(this.sweepTimer);
+        this.sweepTimer = undefined;
         this.repo.cancelActions();
       }),
     );
+    clearInterval(this.sweepTimer);
+    this.sweepTimer = setInterval(() => {
+      if (!this.running) return;
+      try { this.onSweep?.(); } catch {}
+      this.drain();
+    }, 15_000);
+    this.sweepTimer.unref();
     resume();
   }
 
   dispose(): void {
     this.running = false;
     clearTimeout(this.timer);
+    clearInterval(this.sweepTimer);
+    this.sweepTimer = undefined;
     for (const off of this.subscriptions.splice(0)) off();
   }
 

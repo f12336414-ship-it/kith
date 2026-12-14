@@ -145,6 +145,10 @@ export class SqliteActionStore implements ExternalActionRepo {
       clauses.push('task_id = ?');
       params.push(query.taskId);
     }
+    if (query.scopeId) {
+      clauses.push('scope_id = ?');
+      params.push(query.scopeId);
+    }
     if (query.platform) {
       clauses.push('platform = ?');
       params.push(query.platform.trim().toLowerCase());
@@ -156,6 +160,10 @@ export class SqliteActionStore implements ExternalActionRepo {
     if (query.status) {
       clauses.push('status = ?');
       params.push(query.status);
+    }
+    if (query.statuses?.length) {
+      clauses.push(`status IN (${query.statuses.map(() => '?').join(', ')})`);
+      params.push(...query.statuses);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.min(100, Math.max(1, query.limit ?? 30));

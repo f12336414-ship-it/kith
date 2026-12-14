@@ -36,6 +36,42 @@ export interface ExternalActionGuardDeps {
   notifier?: NotifierPort;
 }
 
+export function normalizeExternalActionType(raw: string): string {
+  const clean = raw.trim().toLowerCase();
+  return clean === 'comment_reply' || clean === 'reply_comment' ? 'reply' : clean;
+}
+
+export function normalizeExternalTargetKey(
+  platform: string,
+  rawActionType: string,
+  rawTargetKey?: string,
+  targetHint?: string
+): string | undefined {
+  const actionType = normalizeExternalActionType(rawActionType);
+  const raw = rawTargetKey?.trim().toLowerCase() || '';
+  const hint = targetHint?.trim().toLowerCase() || '';
+  const plat = platform.trim().toLowerCase();
+  if (actionType === 'reply') {
+    for (const src of [raw, hint]) {
+      if (!src) continue;
+      const hashOrParam = /(?:comment[_-]?id[:=]?|#)([a-z0-9_-]{2,})\b/i.exec(src);
+      if (hashOrParam) return `comment:${hashOrParam[1].toLowerCase()}`;
+      const colonComment = /^(?:[a-z0-9_-]+:)?comment:([a-z0-9_-]{2,})$/i.exec(src);
+      if (colonComment) return `comment:${colonComment[1].toLowerCase()}`;
+      const triple = /^[a-z0-9_-]+:[a-z0-9_-]+:([a-z0-9_-]{2,})$/i.exec(src);
+      if (triple && triple[1] !== 'count') return `comment:${triple[1].toLowerCase()}`;
+      if (plat && src.startsWith(`${plat}:`)) {
+        const rest = src.slice(plat.length + 1);
+        if (/^[a-z0-9_-]{2,}$/i.test(rest)) return `comment:${rest}`;
+      }
+    }
+    if (raw && !raw.includes('://') && /^[a-z0-9_-]{2,}$/i.test(raw)) return `comment:${raw}`;
+  }
+  if (!raw) return undefined;
+  const platPrefix = plat + ':';
+  return raw.startsWith(platPrefix) && raw.includes(':comment:') ? raw.slice(platPrefix.length) : raw;
+}
+
 export class ExternalActionGuard {
   private readonly unsubs: Array<() => void> = [];
 
@@ -78,15 +114,11 @@ export class ExternalActionGuard {
   reserve(input: ExternalActionReserveInput): ExternalActionReserveResult {
     const platform = input.platform.trim().toLowerCase();
     const account = input.account.trim().toLowerCase();
-    const actionType = input.actionType.trim().toLowerCase();
+    const actionType = normalizeExternalActionType(input.actionType);
     if (!platform || !account || !actionType || !input.content.trim()) {
       throw new Error('platform, account, actionType, and non-empty content are required.');
     }
-    let targetKey = input.targetKey?.trim().toLowerCase() || undefined;
-    if (!targetKey && (actionType === 'reply' || actionType === 'comment_reply') && input.targetHint) {
-      const m = /(?:comment[_-]?id[:=]?|#)([a-zA-Z0-9_-]{4,})/i.exec(input.targetHint);
-      if (m) targetKey = `comment:${m[1].toLowerCase()}`;
-    }
+    const targetKey = normalizeExternalTargetKey(platform, actionType, input.targetKey, input.targetHint);
     return this.deps.repo.reserve({
       id: `act_${randomUUID().slice(0, 12)}`,
       taskId: input.taskId,
@@ -94,7 +126,7 @@ export class ExternalActionGuard {
       platform,
       account,
       actionType,
-      contentHash: computeExternalActionHash(input),
+      contentHash: computeExternalActionHash({ ...input, actionType }),
       title: input.title ? redactSecrets(input.title.trim()).slice(0, 200) : undefined,
       targetHint: input.targetHint ? redactSecrets(input.targetHint.trim()).slice(0, 200) : undefined,
       targetKey,

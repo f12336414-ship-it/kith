@@ -87,8 +87,17 @@ export class ProactiveEngine {
     topicKey: string,
     title: string,
     body: string,
-    urgency: 'normal' | 'urgent' = 'normal'
+    urgency: 'normal' | 'urgent' = 'normal',
+    dedupeKey?: string
   ): ProactiveItem {
+    if (dedupeKey && !this.repo.recordSignalIfNew(`notice:${dedupeKey}`, 'direct_notice', topicKey)) {
+      return {
+        id: `dedup_${dedupeKey.slice(0, 16)}`,
+        topicKey, title, body, urgency,
+        createdAt: new Date().toISOString(),
+        status: 'delivered',
+      };
+    }
     const item: ProactiveItem = {
       id: `pro_${randomUUID().slice(0, 8)}`,
       topicKey,

@@ -3,8 +3,9 @@ import { profileName } from '../contracts/browser-profiles.js';
 import { createHash } from 'node:crypto';
 import type { ProactiveStateRecord, SkillSummary } from '../contracts/runtime-types.js';
 import type { UpdateWorkstreamInput, CreateWorkstreamInput, WorkstreamAutonomy, WorkstreamPhase, WorkstreamRecord, WorkstreamStatus } from '../contracts/workstream-types.js';
-import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry, WorkstreamMetaRow, WorkstreamRuns } from '../contracts/ports.js';
+import type { ArtifactStorePort as ArtifactPort, MonitorPlanRepo, ProjectMemoryEntry, WorkstreamMetaRow, WorkstreamRuns } from '../contracts/ports.js';
 import { extractProjectSections, parseFrontmatter, serializeFrontmatter } from '../domain/memory/frontmatter.js';
+import { BUILTIN_EMAIL_PREFIX } from './builtin-email-monitor.js';
 
 const VALID_STATUSES = new Set<WorkstreamStatus>(['active', 'paused', 'done', 'archived']);
 const VALID_AUTONOMY = new Set<WorkstreamAutonomy>(['full', 'draft', 'manual']);
@@ -227,4 +228,44 @@ export function newWorkstreamDocument(input: CreateWorkstreamInput, title: strin
   const next = input.nextStep?.trim() || '1. 在对话中推进首个阶段目标。';
   const body = `# ${title}\n\n## 目标与定位\n${goal}\n\n## 当前进展\n- 已创建长期工作档案，等待启动。\n\n## 下一步\n${next}\n`;
   return serializeFrontmatter(meta, CREATE_FRONTMATTER_ORDER) + body;
+}
+
+export function syncLegacyMonitorPlan(ws: WorkstreamMetaRow, monitors: MonitorPlanRepo, nowIso = new Date().toISOString()): void {
+  const legacyId = `legacy_${ws.slug}`;
+  const existing = monitors.listPlans(ws.slug);
+  const legacy = existing.find((p) => p.id === legacyId);
+  const target = ws.monitor?.trim() ?? '';
+  if (ws.status !== 'active' || !target) {
+    if (legacy) monitors.deletePlan(legacyId, ws.slug);
+    return;
+  }
+  if (!legacy && existing.some((p) => !p.id.startsWith('legacy_'))) return;
+  const isEmail = target.startsWith(BUILTIN_EMAIL_PREFIX);
+  const platform = isEmail ? 'email' : (ws.platforms[0] || 'general');
+  const kind = isEmail ? 'builtin_email' : 'l2_script';
+  const eventType = isEmail ? 'email.message' : 'monitor.signal';
+  const intervalSec = ws.monitorIntervalSec || 300;
+  const allowNetwork = Boolean(ws.monitorNetwork);
+  if (
+    legacy &&
+    legacy.target === target &&
+    legacy.platform === platform &&
+    legacy.kind === kind &&
+    legacy.eventType === eventType &&
+    legacy.intervalSec === intervalSec &&
+    legacy.allowNetwork === allowNetwork
+  ) {
+    return;
+  }
+  monitors.upsertPlan({
+    id: legacyId, slug: ws.slug, name: isEmail ? '邮箱收件箱巡检' : `${ws.title} 巡检`,
+    platform, kind, target, eventType, intervalSec, priority: 1, allowNetwork,
+    nextRunAt: legacy?.nextRunAt ?? nowIso,
+  }, ws.slug);
+}
+
+export function historicalActivityStatus(run: WorkstreamRecord['recentRuns'][number]): 'error' | 'ok' | 'warn' | 'running' {
+  if (run.receipt?.platformIssues?.length || run.status === 'failed') return 'error';
+  if (run.status === 'done') return 'ok';
+  return run.status === 'waiting_approval' || run.status === 'needs_human_check' || run.status === 'cancelled' ? 'warn' : 'running';
 }

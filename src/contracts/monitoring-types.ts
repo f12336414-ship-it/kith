@@ -144,20 +144,20 @@ export interface MonitorPollCommitInput {
 }
 
 export interface MonitorPlanRepo {
-  upsertPlan(input: UpsertMonitorPlanInput): MonitorPlanRecord;
+  upsertPlan(input: UpsertMonitorPlanInput, ownerSlug?: string): MonitorPlanRecord;
   getPlan(id: string): MonitorPlanRecord | null;
   listPlans(slug?: string): MonitorPlanRecord[];
   listDuePlans(nowIso: string): MonitorPlanRecord[];
-  deletePlan(id: string): boolean;
+  deletePlan(id: string, ownerSlug?: string): boolean;
   setPlanStatus(id: string, status: MonitorPlanStatus, nextRunAt?: string): MonitorPlanRecord | null;
   commitPoll(input: MonitorPollCommitInput): { plan: MonitorPlanRecord; inserted: EventInboxRecord[]; deduplicatedCount: number };
 }
 
 export interface EventSubscriptionRepo {
-  upsertSubscription(input: UpsertSubscriptionInput): EventSubscriptionRecord;
+  upsertSubscription(input: UpsertSubscriptionInput, ownerSlug?: string): EventSubscriptionRecord;
   listSubscriptions(targetSlug?: string): EventSubscriptionRecord[];
   findMatchingSubscriptions(source: string, eventType: string, platform?: string): EventSubscriptionRecord[];
-  deleteSubscription(id: string): boolean;
+  deleteSubscription(id: string, ownerSlug?: string): boolean;
 }
 
 export interface EventResolutionOp {

@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS event_inbox (
   updated_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_event_inbox_raw
-  ON event_inbox(source, source_account, raw_event_id);
+  ON event_inbox(source, source_account, raw_event_id, COALESCE(target_slug, ''));
 CREATE INDEX IF NOT EXISTS idx_event_inbox_biz
   ON event_inbox(target_slug, business_key, status);
 CREATE INDEX IF NOT EXISTS idx_event_inbox_queue

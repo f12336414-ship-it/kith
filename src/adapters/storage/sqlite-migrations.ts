@@ -243,6 +243,17 @@ const MIGRATIONS: SqliteMigration[] = [
       db.exec('CREATE INDEX IF NOT EXISTS idx_usage_connection ON usage_ledger(connection_id, created_at DESC);');
     },
   },
+  {
+    version: 12,
+    name: 'event_inbox_per_target_unique',
+    apply(db) {
+      db.exec('DROP INDEX IF EXISTS idx_event_inbox_raw;');
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_event_inbox_raw
+          ON event_inbox(source, source_account, raw_event_id, COALESCE(target_slug, ''));
+      `);
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

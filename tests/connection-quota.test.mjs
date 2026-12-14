@@ -76,13 +76,15 @@ test('Quota parsers decode agy usage --json, TSV fallback, OpenRouter, DeepSeek,
   assert.equal(gwBal?.limit, 20);
   assert.equal(gwBal?.used, 3.5);
   assert.equal(gwBal?.remaining, 16.5);
+  assert.equal(parseGatewayBilling({ hard_limit_usd: 100 }, null), null);
+  assert.equal(parseGatewayBilling({ hard_limit_usd: 100 }, {}), null);
 });
 
-test('SQLite v11 tracks usage_ledger.connection_id, estimates API spend, and serves cached/forced quotas via API route', async () => {
+test('SQLite v12 tracks usage_ledger.connection_id, estimates API spend, and serves cached/forced quotas via API route', async () => {
   await withTempDir(async (ws) => {
     const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     assert.equal(store.getSchemaVersion(), LATEST_SCHEMA_VERSION);
-    assert.equal(LATEST_SCHEMA_VERSION, 11);
+    assert.equal(LATEST_SCHEMA_VERSION, 12);
 
     const billing = new BillingService(store.usage);
     assert.ok(estimateApiCostUsd('gpt-4o-mini', 1_000_000, 1_000_000) > 1.9);

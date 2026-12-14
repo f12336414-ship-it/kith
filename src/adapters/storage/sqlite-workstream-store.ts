@@ -105,7 +105,7 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
   }
 
   recentRuns(slug: string, limit: number) {
-    return this.db.prepare(SELECT_TASKS + ' WHERE scope_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?')
+    return this.db.prepare(SELECT_TASKS + " WHERE scope_id = ? AND kind != 'system-sandbox' ORDER BY updated_at DESC, rowid DESC LIMIT ?")
       .all(workstreamScopeId(slug), limit).map(mapTaskRow);
   }
 
@@ -114,9 +114,9 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
     const counts = this.db.prepare(`SELECT count(*) AS total,
       count(*) FILTER (WHERE status IN ('queued','running','waiting_approval','needs_human_check')) AS active,
       count(*) FILTER (WHERE status IN ('queued','running')) AS running,
-      count(*) FILTER (WHERE status = 'failed') AS failed FROM tasks WHERE scope_id = ?`).get(scope)!;
+      count(*) FILTER (WHERE status = 'failed') AS failed FROM tasks WHERE scope_id = ? AND kind != 'system-sandbox'`).get(scope)!;
     const paths = this.db.prepare(`SELECT json_extract(receipt_json, '$.artifactPath') AS path FROM tasks
-      WHERE scope_id = ? AND path IS NOT NULL ORDER BY updated_at DESC, rowid DESC LIMIT 30`).all(scope);
+      WHERE scope_id = ? AND kind != 'system-sandbox' AND path IS NOT NULL ORDER BY updated_at DESC, rowid DESC LIMIT 30`).all(scope);
     return {
       total: Number(counts.total), failed: Number(counts.failed), active: Number(counts.active), running: Boolean(counts.running),
       recent: this.recentRuns(slug, 15), artifactPaths: paths.map(row => String(row.path)),

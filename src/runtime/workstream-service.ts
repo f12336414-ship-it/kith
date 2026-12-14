@@ -19,6 +19,8 @@ import {
   applyWorkstreamPatchMarkdown,
   buildWorkstreamRecord,
   extractWorkstreamMetaRow,
+  historicalActivityStatus,
+  syncLegacyMonitorPlan,
 } from './workstream-mapper.js';
 
 export interface WorkstreamServiceDeps {
@@ -65,10 +67,12 @@ export class WorkstreamService {
       const row = extractWorkstreamMetaRow(entry);
       present.add(row.slug.toLowerCase());
       this.deps.workstreamRepo.upsert(row);
+      if (this.deps.monitorRepo) syncLegacyMonitorPlan(row, this.deps.monitorRepo);
     }
     for (const existing of this.deps.workstreamRepo.list()) {
       if (!present.has(existing.slug.toLowerCase())) {
         this.deps.workstreamRepo.delete(existing.slug);
+        this.deps.monitorRepo?.deletePlan(`legacy_${existing.slug}`, existing.slug);
       }
     }
   }
@@ -168,7 +172,7 @@ export class WorkstreamService {
       .filter((r) => !seenTasks.has(r.id))
       .map((r) => ({
         id: `hist-${r.id}`, slug: ws.slug, kind: r.receipt ? 'receipt' : 'task_status', taskId: r.id,
-        status: historicalStatus(r),
+        status: historicalActivityStatus(r),
         summary: r.receipt?.summary ? r.receipt.summary.slice(0, 180) : `[${r.status}] ${r.title}`,
         detail: r.receipt?.artifactPath, at: r.receipt?.finishedAt || r.updatedAt,
       }));
@@ -251,11 +255,14 @@ export class WorkstreamService {
   private syncSingleFromMemory(slug: string): void {
     this.invalidateSummaryCache();
     const entry = this.deps.memory.getProjectEntry(slug);
-    if (entry) this.deps.workstreamRepo.upsert(extractWorkstreamMetaRow(entry));
+    if (!entry) return;
+    const row = extractWorkstreamMetaRow(entry);
+    this.deps.workstreamRepo.upsert(row);
+    if (this.deps.monitorRepo) syncLegacyMonitorPlan(row, this.deps.monitorRepo);
   }
 
   private pendingActionsForScope(scopeId: string) {
-    return (this.deps.actionRepo?.listRecent({ limit: 40 }) ?? [])
+    return (this.deps.actionRepo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
       .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
   }
 
@@ -268,7 +275,7 @@ export class WorkstreamService {
         slug: ws.slug,
         kind: r.receipt ? 'receipt' : 'task_status',
         taskId: r.id,
-        status: historicalStatus(r),
+        status: historicalActivityStatus(r),
         summary: r.receipt?.summary ? r.receipt.summary.replace(/\s+/g, ' ').slice(0, 140) : r.title,
         at: r.receipt?.finishedAt || r.updatedAt,
       };
@@ -285,10 +292,4 @@ export class WorkstreamService {
     const diagnosis = buildWorkstreamDiagnosis(ws, platformHealth, pending, []);
     return { ...ws, latestActivity: latest, chatMessageCount, platformHealth, businessHealth, diagnosis };
   }
-}
-
-function historicalStatus(run: WorkstreamRecord['recentRuns'][number]): WorkstreamActivityItem['status'] {
-  if (run.receipt?.platformIssues?.length || run.status === 'failed') return 'error';
-  if (run.status === 'done') return 'ok';
-  return run.status === 'waiting_approval' || run.status === 'needs_human_check' || run.status === 'cancelled' ? 'warn' : 'running';
 }

@@ -12,17 +12,27 @@ interface NoticeDeps {
 
 export class WorkstreamNotices {
   private readonly pendingChat = new Map<string, ChatMessage>();
+  private readonly sentKeys = new Set<string>();
 
   constructor(private readonly deps: NoticeDeps) {}
 
-  send(slug: string, title: string, body: string, urgency: 'normal' | 'urgent'): void {
+  send(slug: string, title: string, body: string, urgency: 'normal' | 'urgent', dedupeKey?: string): void {
+    if (dedupeKey && this.sentKeys.has(dedupeKey)) return;
     const topicKey = `ws:${slug}`;
     title = redactSecrets(title);
     body = redactSecrets(body);
-    const item = this.deps.proactive.recordDirectNotice(topicKey, title, body, urgency);
+    const item = this.deps.proactive.recordDirectNotice(topicKey, title, body, urgency, dedupeKey);
+    if (dedupeKey) {
+      this.sentKeys.add(dedupeKey);
+      if (this.sentKeys.size > 500) {
+        const first = this.sentKeys.values().next().value;
+        if (first) this.sentKeys.delete(first);
+      }
+      if (item.id.startsWith('dedup_')) return;
+    }
     if (urgency === 'urgent') {
       this.saveChat({
-        id: randomUUID(), sessionId: topicKey, scopeId: 'main', role: 'system',
+        id: dedupeKey ? `notice-${dedupeKey}` : randomUUID(), sessionId: topicKey, scopeId: 'main', role: 'system',
         content: `[${title}]\n${body}`, createdAt: new Date().toISOString(),
       });
     }

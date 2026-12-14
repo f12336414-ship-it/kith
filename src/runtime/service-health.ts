@@ -37,8 +37,10 @@ export function buildBusinessHealth(
     const platSubs = subscriptions.filter((s) => s.enabled && normPlat(s.platform) === key);
     const activePlan = platPlans.find((p) => p.status === 'active' || p.status === 'error') ?? platPlans[0];
     const platEvents = pendingEvents.filter((e) => normPlat(e.platform) === key);
+    const needsCheckEvents = platEvents.filter((e) => e.status === 'needs_check');
     const platUncertain = uncertainActions.filter((a) => normPlat(a.platform) === key);
     const oldestPendingAt = platEvents.map((e) => e.discoveredAt).sort()[0];
+    const backlogStaleMin = oldestPendingAt ? Math.floor((nowMs - Date.parse(oldestPendingAt)) / 60_000) : 0;
     const monitorConfigured = platPlans.some((p) => p.status === 'active' || p.status === 'error') || platSubs.length > 0;
 
     let status: BusinessHealthStatus = 'ok';
@@ -56,6 +58,12 @@ export function buildBusinessHealth(
     } else if (activePlan && activePlan.status === 'active' && Date.parse(activePlan.nextRunAt) < nowMs - activePlan.intervalSec * 2500) {
       status = 'error';
       detail = '已错过两次以上巡检周期';
+    } else if (needsCheckEvents.length > 0) {
+      status = 'error';
+      detail = `有 ${needsCheckEvents.length} 条事件待人工核实`;
+    } else if (backlogStaleMin >= 30) {
+      status = 'error';
+      detail = `事件积压已超过 ${backlogStaleMin} 分钟`;
     } else if (platEvents.length > 0 || platUncertain.length > 0) {
       status = 'processing';
       detail = platUncertain.length > 0 ? `有 ${platUncertain.length} 条外发结果待核实` : `待处理事件 ${platEvents.length} 条`;

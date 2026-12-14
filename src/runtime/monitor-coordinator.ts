@@ -14,6 +14,7 @@ import type {
 import { redactSecrets } from '../kernel/dlp.js';
 import { isBuiltinEmailMonitor, runBuiltinEmailMonitor } from './builtin-email-monitor.js';
 import type { EventRouter } from './event-router.js';
+import { syncLegacyMonitorPlan } from './workstream-mapper.js';
 import { parseMonitorOutput, resolveMonitorCommand } from './workstream-protocol.js';
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -95,33 +96,19 @@ function parseJsonEvents(rawStdout: string, plan: MonitorPlanRecord, hashFn: (s:
 
 export class MonitorCoordinator {
   private readonly activePlans = new Set<string>();
-  private syncedLegacy = false;
 
   constructor(private readonly deps: MonitorCoordinatorDeps) {}
 
   syncLegacyPlans(nowMs = Date.now()): void {
-    if (this.syncedLegacy) return;
-    this.syncedLegacy = true;
-    const nowIso = new Date(nowMs).toISOString();
-    const existing = this.deps.monitors.listPlans();
-    for (const ws of this.deps.listWorkstreams()) {
-      if (ws.status !== 'active' || !ws.monitor?.trim()) continue;
-      if (existing.some((p) => p.slug === ws.slug)) continue;
-      const isEmail = isBuiltinEmailMonitor(ws.monitor);
-      this.deps.monitors.upsertPlan({
-        id: `legacy_${ws.slug}`,
-        slug: ws.slug,
-        name: isEmail ? '邮箱收件箱巡检' : `${ws.title} 巡检`,
-        platform: isEmail ? 'email' : (ws.platforms[0] || 'general'),
-        kind: isEmail ? 'builtin_email' : 'l2_script',
-        target: ws.monitor,
-        eventType: isEmail ? 'email.message' : 'monitor.signal',
-        intervalSec: ws.monitorIntervalSec || 300,
-        priority: 1,
-        allowNetwork: Boolean(ws.monitorNetwork),
-        nextRunAt: nowIso,
-      });
+    const rows = this.deps.listWorkstreams();
+    const rowBySlug = new Map(rows.map((w) => [w.slug, w]));
+    for (const plan of this.deps.monitors.listPlans()) {
+      if (plan.id.startsWith('legacy_') && !rowBySlug.has(plan.slug)) {
+        this.deps.monitors.deletePlan(plan.id, plan.slug);
+      }
     }
+    const nowIso = new Date(nowMs).toISOString();
+    for (const ws of rows) syncLegacyMonitorPlan(ws, this.deps.monitors, nowIso);
   }
 
   async tick(nowMs = Date.now()): Promise<number> {

@@ -59,10 +59,16 @@ function mapSubRow(row: Record<string, unknown>): EventSubscriptionRecord {
 export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRepo {
   constructor(private readonly db: DatabaseSync) {}
 
-  upsertPlan(input: UpsertMonitorPlanInput): MonitorPlanRecord {
+  upsertPlan(input: UpsertMonitorPlanInput, ownerSlug?: string): MonitorPlanRecord {
     const now = new Date().toISOString();
     const id = input.id?.trim() || `plan_${randomUUID().slice(0, 10)}`;
     const existing = this.getPlan(id);
+    if (ownerSlug && input.slug !== ownerSlug) {
+      throw new Error('不能跨工位修改监控计划');
+    }
+    if (existing && (existing.slug !== input.slug || (ownerSlug && existing.slug !== ownerSlug))) {
+      throw new Error('不能跨工位修改或劫持其他工位的监控计划');
+    }
     const intervalSec = Math.max(30, Math.round(input.intervalSec ?? existing?.intervalSec ?? 300));
     const priority = input.priority ?? existing?.priority ?? 1;
     const allowNetwork = input.allowNetwork ?? existing?.allowNetwork ?? false;
@@ -114,7 +120,11 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
     ).all(nowIso).map((r) => mapPlanRow(r as Record<string, unknown>));
   }
 
-  deletePlan(id: string): boolean {
+  deletePlan(id: string, ownerSlug?: string): boolean {
+    if (ownerSlug) {
+      const existing = this.getPlan(id);
+      if (existing && existing.slug !== ownerSlug) throw new Error('不能删除其他工位的监控计划');
+    }
     return Number(this.db.prepare(`DELETE FROM monitor_plans WHERE id = ?`).run(id).changes) > 0;
   }
 
@@ -175,12 +185,21 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
     }
   }
 
-  upsertSubscription(input: UpsertSubscriptionInput): EventSubscriptionRecord {
+  upsertSubscription(input: UpsertSubscriptionInput, ownerSlug?: string): EventSubscriptionRecord {
     const now = new Date().toISOString();
+    if (ownerSlug && input.targetSlug !== ownerSlug) {
+      throw new Error('不能跨工位修改事件订阅');
+    }
     const platKey = input.platform?.trim().toLowerCase() ?? '';
-    const existing = this.db.prepare(
+    const byId = input.id?.trim()
+      ? (this.db.prepare(`SELECT * FROM event_subscriptions WHERE id = ? LIMIT 1`).get(input.id.trim()) as Record<string, unknown> | undefined)
+      : undefined;
+    if (byId && (String(byId.target_slug) !== input.targetSlug || (ownerSlug && String(byId.target_slug) !== ownerSlug))) {
+      throw new Error('不能跨工位修改或劫持其他工位的事件订阅');
+    }
+    const existing = byId ?? (this.db.prepare(
       `SELECT * FROM event_subscriptions WHERE source = ? AND event_type = ? AND platform_key = ? AND target_slug = ? LIMIT 1`
-    ).get(input.source, input.eventType, platKey, input.targetSlug) as Record<string, unknown> | undefined;
+    ).get(input.source, input.eventType, platKey, input.targetSlug) as Record<string, unknown> | undefined);
     const id = existing ? String(existing.id) : (input.id?.trim() || `sub_${randomUUID().slice(0, 10)}`);
     if (existing) {
       this.db.prepare(
@@ -217,7 +236,11 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
     ).all(source, eventType, platKey).map((r) => mapSubRow(r as Record<string, unknown>));
   }
 
-  deleteSubscription(id: string): boolean {
+  deleteSubscription(id: string, ownerSlug?: string): boolean {
+    if (ownerSlug) {
+      const existing = this.db.prepare(`SELECT target_slug FROM event_subscriptions WHERE id = ?`).get(id) as { target_slug?: string } | undefined;
+      if (existing && String(existing.target_slug) !== ownerSlug) throw new Error('不能删除其他工位的事件订阅');
+    }
     return Number(this.db.prepare(`DELETE FROM event_subscriptions WHERE id = ?`).run(id).changes) > 0;
   }
 }

@@ -28,6 +28,17 @@ export interface EventRouterDeps {
 
 const MAX_BATCH_SIZE = 5;
 
+function matchesSubscriptionPattern(pattern: string | undefined, input: IngestEventInput): boolean {
+  const clean = pattern?.trim();
+  if (!clean) return true;
+  const hay = `${input.title}\n${input.summary}\n${JSON.stringify(input.payload ?? {})}`;
+  try {
+    return new RegExp(clean, 'i').test(hay);
+  } catch {
+    return hay.toLowerCase().includes(clean.toLowerCase());
+  }
+}
+
 function readEventIds(payloadJson: string): string[] {
   try {
     const p = JSON.parse(payloadJson) as { trigger?: { data?: { eventIds?: unknown } } };
@@ -55,6 +66,7 @@ export class EventRouter {
       ? [{ slug: input.targetSlug, priority: input.priority ?? 1 }]
       : this.deps.subscriptions
           .findMatchingSubscriptions(input.source, input.eventType, input.platform)
+          .filter((s) => matchesSubscriptionPattern(s.matchPattern, input))
           .map((s) => ({ slug: s.targetSlug, priority: Math.min(input.priority ?? 1, s.priority) as EventPriority }));
 
     if (targets.length === 0) {
@@ -80,6 +92,7 @@ export class EventRouter {
 
   flushWorkstream(slug: string): boolean {
     const pending = this.deps.events.listPendingBySlug(slug);
+    if (pending.some((e) => e.status === 'dispatched')) return false;
     const queued = pending.filter((e) => e.status === 'queued');
     if (queued.length === 0) return false;
 
@@ -90,6 +103,7 @@ export class EventRouter {
     const eventIds = batch.map((e) => e.id);
     const batchKey = `evt:${slug}:${eventIds.join(',')}`;
     const priority = Math.min(...batch.map((e) => e.priority)) as EventPriority;
+    const dueAt = Math.min(Date.now(), Date.parse(batch[0].discoveredAt) || Date.now());
     this.deps.enqueueWork(slug, batchKey, {
       source: top.source === 'monitor' ? 'monitor' : 'signal',
       priority,
@@ -103,7 +117,7 @@ export class EventRouter {
           summary: e.summary, payload: JSON.parse(e.payloadJson),
         })),
       },
-    });
+    }, dueAt);
     return true;
   }
 
@@ -135,6 +149,12 @@ export class EventRouter {
     }
     if (plan.shouldFlush && plan.slug) this.flushWorkstream(plan.slug);
     return plan;
+  }
+
+  flushAllPending(slugs: readonly string[]): number {
+    let flushed = 0;
+    for (const slug of slugs) if (this.flushWorkstream(slug)) flushed += 1;
+    return flushed;
   }
 
   reconcileOnStartup(isTaskActive: (taskId: string) => boolean, slugs: readonly string[]): number {

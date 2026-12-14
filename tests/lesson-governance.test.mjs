@@ -51,7 +51,7 @@ test('Schema v7 preserves legacy verified lessons, supports new defaults, and ro
 
     const upgraded = createSqliteStorage(dbPath, ws);
     assert.equal(upgraded.getSchemaVersion(), LATEST_SCHEMA_VERSION);
-    assert.equal(LATEST_SCHEMA_VERSION, 11);
+    assert.equal(LATEST_SCHEMA_VERSION, 12);
     const legacyRow = upgraded.memory.getLessonById('lesson_legacy');
     assert.ok(legacyRow);
     assert.equal(legacyRow.status, 'verified');
@@ -361,11 +361,18 @@ test('kith_lesson_feedback and PATCH /api/lessons/:id enforce scope isolation an
     await byName.get('kith_lesson_feedback').execute({ lessonId: saved.id, outcome: 'win', note: '310 views' }, { lane: 'task', taskId: wsTask2.id });
     assert.equal(mem.getLessonById(saved.id).status, 'verified');
 
-    // Main user-delegated task CAN pin/retire.
-    await byName.get('kith_lesson_feedback').execute({ lessonId: saved.id, pinned: true }, { lane: 'task', taskId: mainTask.id });
-    assert.equal(mem.getLessonById(saved.id).pinned, true);
+    // No agent (including main user-delegated task) can self-promote or self-pin via tool; human pins via API.
+    await assert.rejects(
+      byName.get('kith_lesson_feedback').execute({ lessonId: saved.id, pinned: true }, { lane: 'task', taskId: mainTask.id }),
+      /自封/
+    );
+    await assert.rejects(
+      byName.get('kith_lesson_feedback').execute({ lessonId: saved.id, status: 'verified' }, { lane: 'task', taskId: mainTask.id }),
+      /自封/
+    );
+    assert.equal(mem.getLessonById(saved.id).pinned, false);
 
-    // PATCH /api/lessons/:id backend route calibrates lesson directly.
+    // PATCH /api/lessons/:id backend route calibrates & pins lesson directly.
     const route = createKnowledgeRoutes({
       memory: mem,
       skills: { listSkills: () => [], readSkill: () => null },
@@ -373,6 +380,15 @@ test('kith_lesson_feedback and PATCH /api/lessons/:id enforce scope isolation an
     });
     let status = 0;
     let payload = null;
+    await route.handle({
+      method: 'PATCH',
+      url: new URL(`http://127.0.0.1/api/lessons/${saved.id}`),
+      res: {},
+      readJson: async () => ({ status: 'verified', pinned: true, note: 'pinned via API' }),
+      sendJson: (code, data) => { status = code; payload = data; },
+    });
+    assert.equal(status, 200);
+    assert.equal(payload.lesson.pinned, true);
     const handled = await route.handle({
       method: 'PATCH',
       url: new URL(`http://127.0.0.1/api/lessons/${saved.id}`),

@@ -1,6 +1,7 @@
 import type { ExternalActionRecord } from '../contracts/external-action-types.js';
 import type { EventInboxRecord, EventResolutionOp } from '../contracts/monitoring-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
+import { normalizeExternalTargetKey } from './external-action-guard.js';
 import { platformName } from './platform-catalog.js';
 import { parseWorkstreamNextAction } from './workstream-protocol.js';
 import { LOGIN_REQUIRED_RE } from './workstream-recovery.js';
@@ -20,16 +21,13 @@ export interface EventSettlementPlan {
 }
 
 const normPlat = (p?: string): string => (p ? platformName(p).toLowerCase() : '');
+const GENERIC_SEGMENTS = new Set(['comment', 'post', 'reply', 'csdn', 'juejin', 'cnblogs', 'count', 'new', 'probe', 'email', 'event', 'comment_reply']);
 
 export function readStepRunIndex(payloadJson: string): number | undefined {
   try {
     const p = JSON.parse(payloadJson) as { runIndex?: unknown };
-    return typeof p.runIndex === 'number' && Number.isFinite(p.runIndex) && p.runIndex > 0
-      ? Math.floor(p.runIndex)
-      : undefined;
-  } catch {
-    return undefined;
-  }
+    return typeof p.runIndex === 'number' && Number.isFinite(p.runIndex) && p.runIndex > 0 ? Math.floor(p.runIndex) : undefined;
+  } catch { return undefined; }
 }
 
 export function extractCarryEventData(payloadJson: string, onlyEventIds?: readonly string[]): CarryEventData | undefined {
@@ -45,87 +43,74 @@ export function extractCarryEventData(payloadJson: string, onlyEventIds?: readon
       ? rawEvents.filter((ev) => Boolean(ev && typeof ev === 'object' && (!allowed || allowed.has(String((ev as { id?: unknown }).id ?? '')))))
       : undefined;
     return events?.length ? { eventIds, events } : { eventIds };
-  } catch {
-    return undefined;
-  }
+  } catch { return undefined; }
 }
 
-const splitTokens = (s: string): string[] => s.toLowerCase().split(/[^a-z0-9_\u4e00-\u9fff-]+/).filter(Boolean);
+function canonicalEventTarget(ev: EventInboxRecord): string | undefined {
+  return normalizeExternalTargetKey(ev.platform ?? '', 'reply', ev.businessKey ?? ev.rawEventId);
+}
 
-function eventTargetTokens(ev: EventInboxRecord, includeTitle = false): string[] {
+function eventDistinctIds(ev: EventInboxRecord): string[] {
   const out = new Set<string>();
-  const fields = includeTitle ? [ev.id, ev.businessKey, ev.rawEventId, ev.title] : [ev.id, ev.businessKey, ev.rawEventId];
-  for (const field of fields) {
+  for (const field of [ev.id, ev.businessKey, ev.rawEventId]) {
     if (!field) continue;
     const lower = field.trim().toLowerCase();
-    if (lower.length >= 2) out.add(lower);
-    for (const part of splitTokens(lower)) {
-      if (part.length >= 1) out.add(part);
-    }
+    if (lower && !GENERIC_SEGMENTS.has(lower)) out.add(lower);
+    const tail = lower.split(/[:/#]+/).pop();
+    if (tail && tail.length >= 2 && !GENERIC_SEGMENTS.has(tail)) out.add(tail);
   }
   return [...out];
 }
 
-function fieldContainsToken(fieldLower: string, fieldTokens: ReadonlySet<string>, tok: string): boolean {
-  if (fieldLower === tok || fieldTokens.has(tok)) return true;
-  return tok.length >= 4 && fieldLower.includes(tok);
-}
-
-function matchesEventAction(ev: EventInboxRecord, action: ExternalActionRecord, uniqueTitleToks?: ReadonlySet<string>): boolean {
+function matchesEventAction(ev: EventInboxRecord, action: ExternalActionRecord): boolean {
   if (ev.platform && action.platform && normPlat(ev.platform) !== normPlat(action.platform)) return false;
-  const fields = [action.targetKey, action.targetHint, action.externalId, action.title, action.note]
-    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+  const evCanon = canonicalEventTarget(ev);
+  const actCanon = normalizeExternalTargetKey(action.platform, action.actionType, action.targetKey, action.targetHint);
+  if (evCanon && actCanon) {
+    if (evCanon === actCanon) return true;
+    if (evCanon.startsWith('comment:') && actCanon.startsWith('comment:')) return false;
+  }
+  const exactActFields = [action.targetKey, action.externalId]
+    .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
     .map((v) => v.trim().toLowerCase());
-  if (fields.length === 0) return false;
-  const primaryToks = eventTargetTokens(ev, false);
-  const allToks = uniqueTitleToks ? [...new Set([...primaryToks, ...uniqueTitleToks])] : primaryToks;
-  return fields.some((f) => {
-    const fToks = new Set(splitTokens(f));
-    return allToks.some((tok) => fieldContainsToken(f, fToks, tok));
-  });
-}
-
-function uniqueTokensByEvent(candidates: readonly EventInboxRecord[], includeTitle: boolean): Map<string, Set<string>> {
-  const raw = candidates.map((ev) => ({ id: ev.id, toks: eventTargetTokens(ev, includeTitle) }));
-  const freq = new Map<string, number>();
-  for (const r of raw) {
-    for (const t of new Set(r.toks)) freq.set(t, (freq.get(t) ?? 0) + 1);
+  const distinct = eventDistinctIds(ev);
+  if (exactActFields.some((f) => distinct.includes(f))) return true;
+  if (action.targetHint && !actCanon) {
+    const hintToks = new Set(action.targetHint.toLowerCase().split(/[^a-z0-9_\u4e00-\u9fff-]+/).filter(Boolean));
+    return distinct.some((d) => hintToks.has(d) || (d.length >= 4 && action.targetHint!.toLowerCase().includes(d)));
   }
-  const map = new Map<string, Set<string>>();
-  for (const r of raw) {
-    map.set(r.id, new Set(r.toks.filter((t) => (freq.get(t) ?? 0) < candidates.length)));
-  }
-  return map;
+  return false;
 }
 
 function textVerifiedSubset(candidates: readonly EventInboxRecord[], combinedText: string): Set<string> | null {
   if (candidates.length <= 1 || !combinedText.trim()) return null;
   const lower = combinedText.toLowerCase();
-  const textToks = new Set(splitTokens(lower));
-  const uniqMap = uniqueTokensByEvent(candidates, true);
+  const textToks = new Set(lower.split(/[^a-z0-9_\u4e00-\u9fff-]+/).filter(Boolean));
+  const rawPer = candidates.map((ev) => ({
+    id: ev.id,
+    toks: [...eventDistinctIds(ev), ...(ev.title ? ev.title.toLowerCase().split(/[^a-z0-9_\u4e00-\u9fff-]+/).filter((t) => !GENERIC_SEGMENTS.has(t)) : [])],
+  }));
+  const freq = new Map<string, number>();
+  for (const r of rawPer) for (const t of new Set(r.toks)) freq.set(t, (freq.get(t) ?? 0) + 1);
   const mentioned = new Set<string>();
-  for (const ev of candidates) {
-    const uniq = uniqMap.get(ev.id) ?? new Set<string>();
-    if ([...uniq].some((tok) => fieldContainsToken(lower, textToks, tok))) mentioned.add(ev.id);
+  for (const r of rawPer) {
+    const uniq = r.toks.filter((t) => (freq.get(t) ?? 0) < candidates.length);
+    if (uniq.some((t) => textToks.has(t) || (t.length >= 4 && lower.includes(t)))) mentioned.add(r.id);
   }
   return mentioned.size > 0 && mentioned.size < candidates.length ? mentioned : null;
 }
 
-function planVerifiedOps(
-  candidates: readonly EventInboxRecord[],
-  actions: readonly ExternalActionRecord[],
-  combinedText: string
-): EventResolutionOp[] {
+function planVerifiedOps(candidates: readonly EventInboxRecord[], actions: readonly ExternalActionRecord[], combinedText: string): EventResolutionOp[] {
   const ops: EventResolutionOp[] = [];
   const confirmed = actions.filter((a) => a.status === 'confirmed');
   const used = new Set<string>();
-  const uniqTitle = candidates.length > 1 ? uniqueTokensByEvent(candidates, true) : undefined;
   const noActionsSubset = actions.length === 0 ? textVerifiedSubset(candidates, combinedText) : null;
 
   for (const ev of candidates) {
-    let hit = confirmed.find((a) => !used.has(a.id) && matchesEventAction(ev, a, uniqTitle?.get(ev.id)));
+    let hit = confirmed.find((a) => !used.has(a.id) && matchesEventAction(ev, a));
     if (!hit && candidates.length === 1) {
-      hit = confirmed.find((a) => !used.has(a.id) && !a.targetKey && (!ev.platform || normPlat(a.platform) === normPlat(ev.platform)));
+      const evCanon = canonicalEventTarget(ev);
+      hit = confirmed.find((a) => !used.has(a.id) && (!a.targetKey || !evCanon?.startsWith('comment:')) && (!ev.platform || normPlat(a.platform) === normPlat(ev.platform)));
     }
     if (hit) {
       used.add(hit.id);
@@ -153,15 +138,16 @@ export function planEventSettlement(
   const uncertain = actions.filter((a) => a.status === 'reserved' || a.status === 'uncertain');
   const ops: EventResolutionOp[] = [];
   const handledIds = new Set<string>();
-  const uniqTitle = dispatched.length > 1 ? uniqueTokensByEvent(dispatched, true) : undefined;
 
   for (const actItem of uncertain) {
-    let hits = dispatched.filter((e) => !handledIds.has(e.id) && matchesEventAction(e, actItem, uniqTitle?.get(e.id)));
+    let hits = dispatched.filter((e) => !handledIds.has(e.id) && matchesEventAction(e, actItem));
     if (hits.length === 0 && actItem.platform) {
       const plat = normPlat(actItem.platform);
-      hits = dispatched.filter((e) => !handledIds.has(e.id) && normPlat(e.platform) === plat);
+      hits = dispatched.filter((e) => !handledIds.has(e.id) && normPlat(e.platform) === plat && (!actItem.targetKey || !canonicalEventTarget(e)?.startsWith('comment:')));
     }
-    if (hits.length === 0) hits = dispatched.filter((e) => !handledIds.has(e.id));
+    if (hits.length === 0) {
+      hits = dispatched.filter((e) => !handledIds.has(e.id) && (!actItem.targetKey || !canonicalEventTarget(e)?.startsWith('comment:')));
+    }
     if (hits.length === 0) continue;
     const ids = hits.map((h) => h.id);
     for (const id of ids) handledIds.add(id);

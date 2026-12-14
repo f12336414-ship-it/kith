@@ -99,8 +99,10 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
         deps.memory.appendInbox(input.content, input.reason ?? 'agent draft');
         return { ok: true, detail: 'Appended to inbox.md' };
       }
-      const lessonScope = input.scope ?? (origin === 'main' ? 'general' : origin);
-      if (lessonScope.startsWith('ws:') && lessonScope !== origin) throw new Error('不能修改其他工位的经验');
+      const lessonScope = input.scope?.trim() || (origin === 'main' ? 'general' : origin);
+      if (origin.startsWith('ws:') && lessonScope !== origin && !lessonScope.startsWith(`${origin}:`)) {
+        throw new Error('不能修改其他工位或全局的经验');
+      }
       if (input.replaceLessonId) {
         const prev = deps.memory.getLessonById?.(input.replaceLessonId);
         if (prev && prev.scope !== lessonScope) throw new Error('只能替换当前作用域的经验');
@@ -132,13 +134,10 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       if (origin.startsWith('ws:') && existing.scope !== origin && !existing.scope.startsWith(`${origin}:`)) {
         throw new Error('不能评价其他工位的经验');
       }
-      if (origin.startsWith('ws:')) {
-        if (input.pinned === true || input.status === 'verified') {
-          throw new Error('工位任务不可自封 verified/pinned，请用 outcome 客观结算');
-        }
+      if (input.pinned === true || input.status === 'verified') {
+        throw new Error('任务不可自封 verified/pinned，请用 outcome 客观结算或由人工在界面校准');
       }
-      const byHuman = origin === 'main' && (input.status !== undefined || input.pinned !== undefined);
-      const updated = deps.memory.recordLessonFeedback?.({ ...input, sourceTaskId: ctx.taskId, byHuman });
+      const updated = deps.memory.recordLessonFeedback?.({ ...input, sourceTaskId: ctx.taskId, byHuman: false });
       if (!updated) return { ok: false, detail: 'Lesson feedback unavailable' };
       return { ok: true, lesson: updated, detail: `Lesson ${updated.id}: ${updated.status} (${updated.wins}/${updated.trials} wins)` };
     },
@@ -243,9 +242,11 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       ? {
           monitorListPlans: async ({ slug }) => ({ plans: deps.monitorRepo!.listPlans(slug) }),
           monitorSavePlan: async (input, ctx) => {
+            if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
             const origin = scope(ctx);
             const targetSlug = projectSlug(input.slug);
-            if (origin.startsWith('ws:') && workstreamScopeId(targetSlug) !== origin) {
+            const ownerSlug = origin.startsWith('ws:') ? origin.slice(3) : undefined;
+            if (ownerSlug && workstreamScopeId(targetSlug) !== origin) {
               throw new Error('只能管理当前工位的监控计划');
             }
             if (input.kind === 'l2_script' && !resolveMonitorCommand(input.target)) {
@@ -254,7 +255,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
             if (input.kind === 'builtin_email' && !input.target.startsWith('builtin:email')) {
               throw new Error('邮箱巡检目标必须以 builtin:email 开头');
             }
-            return { ok: true, plan: deps.monitorRepo!.upsertPlan({ ...input, slug: targetSlug }) };
+            return { ok: true, plan: deps.monitorRepo!.upsertPlan({ ...input, slug: targetSlug }, ownerSlug) };
           },
         }
       : {}),
@@ -262,12 +263,14 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       ? {
           monitorListSubscriptions: async ({ targetSlug }) => ({ subscriptions: deps.subscriptionRepo!.listSubscriptions(targetSlug) }),
           monitorSaveSubscription: async (input, ctx) => {
+            if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
             const origin = scope(ctx);
             const targetSlug = projectSlug(input.targetSlug);
-            if (origin.startsWith('ws:') && workstreamScopeId(targetSlug) !== origin) {
+            const ownerSlug = origin.startsWith('ws:') ? origin.slice(3) : undefined;
+            if (ownerSlug && workstreamScopeId(targetSlug) !== origin) {
               throw new Error('只能管理当前工位的事件订阅');
             }
-            return { ok: true, subscription: deps.subscriptionRepo!.upsertSubscription({ ...input, targetSlug }) };
+            return { ok: true, subscription: deps.subscriptionRepo!.upsertSubscription({ ...input, targetSlug }, ownerSlug) };
           },
         }
       : {}),

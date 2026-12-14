@@ -234,7 +234,7 @@ export function planPartialPlatformRecovery(
 }
 
 export function pendingScopeActions(repo: Pick<ExternalActionRepo, 'listRecent'> | undefined, slug: string): ExternalActionRecord[] {
-  return (repo?.listRecent({ limit: 30 }) ?? [])
+  return (repo?.listRecent({ scopeId: `ws:${slug}`, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
     .filter((a) => a.scopeId === `ws:${slug}` && (a.status === 'reserved' || a.status === 'uncertain'));
 }
 

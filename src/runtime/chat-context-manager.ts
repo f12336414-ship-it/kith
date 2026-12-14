@@ -109,7 +109,7 @@ export class ChatContextManager implements ContextLookupPort {
 
     const overview = slug ? '' : this.deps.workstreams?.formatActiveSummary();
     const filtered = filterActiveConstraints(ctxState.constraints ?? [], rawHistory);
-    const cleanSummary = stripSupersededSummaryLines(ctxState.summaryText, filtered.supersededIds);
+    const cleanSummary = stripSupersededSummaryLines(ctxState.summaryText, filtered.supersededIds, filtered.evictedBodies);
     return {
       scopeHeader,
       scopeSummary: [filtered.constraints.join('\n'), cleanSummary].filter(Boolean).join('\n') || undefined,
@@ -160,7 +160,7 @@ export class ChatContextManager implements ContextLookupPort {
       const batch = rows.slice(0,size);
       const merged = mergeActiveConstraints(state.constraints ?? [], batch);
       const superseded = new Set(merged.supersededMessageIds);
-      const prevSummary = stripSupersededSummaryLines(state.summaryText, superseded);
+      const prevSummary = stripSupersededSummaryLines(state.summaryText, superseded, merged.evictedBodies);
       state = { ...state, constraints: merged.constraints,
         summaryText: buildDeterministicScopeSummary(batch, prevSummary, 1400, superseded, merged.rewrittenBodies),
         summaryUpToMsgId: batch[batch.length - 1].id, updatedAt:new Date().toISOString() };

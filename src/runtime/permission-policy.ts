@@ -132,12 +132,17 @@ export interface PermissionContext {
   lookup?: ActionLookup;
 }
 
+const BUILTIN_PUBLIC_MONITORS = new Set([
+  'monitors/blog-csdn-comments.mjs',
+  'monitors/blog-juejin-comments.mjs',
+  'monitors/blog-cnblogs-comments.mjs',
+]);
 const MONITOR_CMD_RE = /^\[ -f "\/work\/tools\/([a-zA-Z0-9._/-]+)" \] && (?:node|python3|sh) "\/work\/tools\/\1"$/;
 function isRegisteredMonitorCommand(req: PermissionRequest): boolean {
   const raw = req.rawInput && typeof req.rawInput === 'object' ? (req.rawInput as Record<string, unknown>) : null;
   if (!raw || typeof raw.command !== 'string') return false;
   const m = MONITOR_CMD_RE.exec(raw.command.trim());
-  return Boolean(m && !m[1].split('/').some((seg) => !seg || seg === '.' || seg === '..'));
+  return Boolean(m && BUILTIN_PUBLIC_MONITORS.has(m[1]));
 }
 export interface PermissionVerdict extends RuleMatch {
   reason: string | null;
@@ -191,6 +196,8 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     if (entry.access === 'guarded' && 'reason' in entry) {
       if (tool === 'kith_sandbox_exec' && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
       if (tool === 'kith_sandbox_exec' && ctx.monitorProbe && isRegisteredMonitorCommand(req)) {
+        const sbxCheck = evaluate([{ rule: 'sandbox', reason: '沙箱策略已禁止执行' }], true, tool);
+        if (sbxCheck.decision === 'deny') return sbxCheck;
         return evaluate([{ rule: 'publicRead', reason: '定时只读巡检脚本' }], false, tool);
       }
       const network = tool === 'kith_sandbox_exec' && raw?.allowNetwork;

@@ -40,13 +40,13 @@ export function ingestEventInTx(
   input: IngestEventInput,
   now = new Date().toISOString()
 ): { record: EventInboxRecord; deduplicated: boolean } {
+  const targetSlug = input.targetSlug?.trim() || undefined;
   const rawHit = db.prepare(
-    `SELECT * FROM event_inbox WHERE source = ? AND source_account = ? AND raw_event_id = ? LIMIT 1`
-  ).get(input.source, input.sourceAccount, input.rawEventId) as Record<string, unknown> | undefined;
+    `SELECT * FROM event_inbox WHERE source = ? AND source_account = ? AND raw_event_id = ? AND COALESCE(target_slug, '') = ? LIMIT 1`
+  ).get(input.source, input.sourceAccount, input.rawEventId, targetSlug ?? '') as Record<string, unknown> | undefined;
   if (rawHit) return { record: mapEventRow(rawHit), deduplicated: true };
 
   const bizKey = input.businessKey?.trim() || undefined;
-  const targetSlug = input.targetSlug?.trim() || undefined;
   const bizDup = bizKey && targetSlug
     ? db.prepare(
         `SELECT * FROM event_inbox
@@ -107,7 +107,7 @@ export class SqliteEventStore implements EventInboxRepo {
   listPendingBySlug(slug: string): EventInboxRecord[] {
     return this.db.prepare(
       `SELECT * FROM event_inbox
-       WHERE target_slug = ? AND status IN ('queued', 'dispatched')
+       WHERE target_slug = ? AND status IN ('queued', 'dispatched', 'needs_check')
        ORDER BY priority ASC, discovered_at ASC`
     ).all(slug).map((r) => mapEventRow(r as Record<string, unknown>));
   }
@@ -129,7 +129,7 @@ export class SqliteEventStore implements EventInboxRepo {
       `SELECT COALESCE(NULLIF(TRIM(platform), ''), 'general') AS platform,
               COUNT(*) AS cnt, MIN(discovered_at) AS oldest_at
        FROM event_inbox
-       WHERE target_slug = ? AND status IN ('queued', 'dispatched')
+       WHERE target_slug = ? AND status IN ('queued', 'dispatched', 'needs_check')
        GROUP BY platform`
     ).all(slug).map((r) => ({
       platform: String(r.platform),

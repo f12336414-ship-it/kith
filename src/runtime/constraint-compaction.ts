@@ -2,15 +2,15 @@ import type { ChatMessage } from '../contracts/types.js';
 
 const CONSTRAINT_RE = /仅限|只写|只能|只允许|未经|不得|不允许|禁止|必须|不要|绝不|先确认|一律|统一用|默认用|以后都|never\b|must\b|only\b|do not\b|don't\b/i;
 const ASSIGN_RULE_RE = /^[\u4e00-\u9fffA-Za-z0-9_-]{2,}(?:统一|默认|必须|一律|都)?用[^\s，。,.;；、]{1,10}$/i;
-const REVISION_RE = /改用|改为|改成|换成|换用|作废|废弃|取消|不再|推翻|撤回|覆盖|旧约定|旧规则|原约定|原规则|不用.*改|instead\b|override|supersede|revoke|no longer/i;
+const REVISION_RE = /改用|改为|改成|换成|换用|作废|废弃|取消|不再|推翻|撤回|覆盖(?:掉|了)?(?:旧|原|之前|前面|上述|该|此)?(?:约定|规则|约束)|旧约定|旧规则|原约定|原规则|不用.*改|instead\b|override\s+(?:the\s+)?(?:previous|old|earlier|former|rule)|supersede|revoke|no longer/i;
 const REPLACEMENT_RE = /改用|改为|改成|换成|换用|以后|必须|只|仅|一律|统一|默认|instead\b|use\b|no longer/i;
-const GLOBAL_REVOKE_RE = /旧约定|旧规则|原约定|原规则|作废|废弃|推翻|撤回|覆盖|earlier|previous|former|supersede|override|revoke/i;
+const GLOBAL_REVOKE_RE = /(?:旧约定|旧规则|原约定|原规则|之前.{0,8}(?:约定|规则|约束)|前面.{0,8}(?:约定|规则|约束)|(?:全部|所有)(?:约定|规则|约束)).{0,8}(?:作废|废弃|取消|推翻|撤回|覆盖)|(?:作废|废弃|推翻|撤回).{0,6}(?:全部|所有|上述)?(?:旧约定|旧规则|原约定|原规则)|(?:earlier|previous|former)\s+rules?\b.{0,12}(?:override|supersede|revoke)|(?:override|supersede|revoke)\s+(?:all|previous|old|earlier|former)\s+rules?/i;
 const AMBIGUOUS_REF_RE = /旧约定|旧规则|原约定|原规则|前面|上述|那个|这个|它|前者|后者|earlier|previous|former|that rule|old rule|改用[^\s，。,.;；]{1,4}(?:$|[，。,.;；])/i;
 const PURE_REVOKE_RE = /^(?:(?:把|将)?(?:之前的?|原来的?|刚才的?|上述)?(?:旧约定|旧规则|原约定|原规则|规定|约定|规则|限制|约束)(?:全部|都)?(?:作废|废弃|取消|撤回|推翻)[，。,.\s]*)+$/i;
 
 const TOPIC_STOP_WORDS = new Set([
   '必须', '不要', '不得', '禁止', '只能', '只写', '只允许', '未经', '不允许', '绝不', '先确认',
-  '改用', '改为', '改成', '换成', '换用', '作废', '废弃', '取消', '不再', '推翻', '撤回', '覆盖',
+  '改用', '改为', '改成', '换成', '换用', '作废', '废弃', '取消', '不再', '推翻', '撤回',
   '约定', '规则', '规定', '限制', '约束', '旧约', '旧规', '原约', '原规', '以后', '现在', '之前',
   '一律', '统一', '默认', '同时', '或者', '并且', '以及',
   'must', 'never', 'only', 'rule', 'use', 'instead', 'override', 'revoke',
@@ -75,16 +75,29 @@ function splitRuleClauses(clean: string): string[] {
 function evictSuperseded(
   active: ParsedConstraint[],
   text: string,
-  evictedIds: Set<string>
+  evictedIds: Set<string>,
+  evictedBodies: Map<string, Set<string>>
 ): { next: ParsedConstraint[]; ambiguous: boolean } {
   if (active.length === 0) return { next: active, ambiguous: false };
   const revTopics = extractSpecificTopics(text);
+  const recordEvicted = (item: ParsedConstraint) => {
+    if (item.msgId) {
+      evictedIds.add(item.msgId);
+      const set = evictedBodies.get(item.msgId) ?? new Set<string>();
+      set.add(item.body);
+      evictedBodies.set(item.msgId, set);
+    } else {
+      const set = evictedBodies.get('*') ?? new Set<string>();
+      set.add(item.body);
+      evictedBodies.set('*', set);
+    }
+  };
 
   if (active.length === 1) {
     const itemTopics = extractSpecificTopics(active[0].body);
     const overlaps = [...revTopics].some((t) => itemTopics.has(t));
     if (!overlaps && !GLOBAL_REVOKE_RE.test(text)) return { next: active, ambiguous: false };
-    if (active[0].msgId) evictedIds.add(active[0].msgId);
+    recordEvicted(active[0]);
     return { next: [], ambiguous: false };
   }
 
@@ -111,15 +124,19 @@ function evictSuperseded(
   }
   const next = active.filter((item, idx) => {
     if (!matched.has(idx)) return true;
-    if (item.msgId) evictedIds.add(item.msgId);
+    recordEvicted(item);
     return false;
   });
   return { next, ambiguous: false };
 }
 
-function applyMessages(initial: readonly string[], messages: readonly ChatMessage[]): { list: ParsedConstraint[]; supersededIds: Set<string> } {
+function applyMessages(
+  initial: readonly string[],
+  messages: readonly ChatMessage[]
+): { list: ParsedConstraint[]; supersededIds: Set<string>; evictedBodies: Map<string, Set<string>> } {
   let active = initial.map(parseConstraint).filter((c) => Boolean(c.body));
   const evictedIds = new Set<string>();
+  const evictedBodies = new Map<string, Set<string>>();
 
   for (const msg of messages) {
     if (msg.role !== 'user') continue;
@@ -133,7 +150,7 @@ function applyMessages(initial: readonly string[], messages: readonly ChatMessag
 
       let ambiguous = false;
       if (isRev) {
-        const res = evictSuperseded(active, clause, evictedIds);
+        const res = evictSuperseded(active, clause, evictedIds, evictedBodies);
         active = res.next;
         ambiguous = res.ambiguous;
       }
@@ -147,14 +164,14 @@ function applyMessages(initial: readonly string[], messages: readonly ChatMessag
 
   const remainingMsgIds = new Set(active.map((a) => a.msgId).filter((x): x is string => Boolean(x)));
   const supersededIds = new Set([...evictedIds].filter((id) => !remainingMsgIds.has(id)));
-  return { list: active.slice(-8), supersededIds };
+  return { list: active.slice(-8), supersededIds, evictedBodies };
 }
 
 export function mergeActiveConstraints(
   existing: readonly string[],
   olderMessages: readonly ChatMessage[]
-): { constraints: string[]; supersededMessageIds: string[]; rewrittenBodies: Map<string, string> } {
-  const { list, supersededIds } = applyMessages(existing, olderMessages);
+): { constraints: string[]; supersededMessageIds: string[]; rewrittenBodies: Map<string, string>; evictedBodies: Map<string, Set<string>> } {
+  const { list, supersededIds, evictedBodies } = applyMessages(existing, olderMessages);
   const rewrittenBodies = new Map<string, string>();
   const byId = new Map<string, string[]>();
   for (const item of list) {
@@ -175,31 +192,50 @@ export function mergeActiveConstraints(
     constraints: list.map((c) => c.raw),
     supersededMessageIds: [...supersededIds],
     rewrittenBodies,
+    evictedBodies,
   };
 }
 
 export function filterActiveConstraints(
   savedConstraints: readonly string[],
   recentMessages: readonly ChatMessage[]
-): { constraints: string[]; supersededIds: Set<string> } {
-  if (savedConstraints.length === 0) return { constraints: [], supersededIds: new Set() };
-  const { list, supersededIds } = applyMessages(savedConstraints, recentMessages);
+): { constraints: string[]; supersededIds: Set<string>; evictedBodies: Map<string, Set<string>> } {
+  if (savedConstraints.length === 0) return { constraints: [], supersededIds: new Set(), evictedBodies: new Map() };
+  const { list, supersededIds, evictedBodies } = applyMessages(savedConstraints, recentMessages);
   const survivingSavedIds = new Set(list.map((c) => c.msgId).filter(Boolean));
   const constraints = savedConstraints.filter((entry) => {
     const id = parseConstraint(entry).msgId;
     return !id || survivingSavedIds.has(id) || !supersededIds.has(id);
   });
-  return { constraints, supersededIds };
+  return { constraints, supersededIds, evictedBodies };
 }
 
-export function stripSupersededSummaryLines(summaryText: string, supersededIds: ReadonlySet<string>): string {
-  if (!summaryText.trim() || supersededIds.size === 0) return summaryText;
+export function stripSupersededSummaryLines(
+  summaryText: string,
+  supersededIds: ReadonlySet<string>,
+  evictedBodies?: ReadonlyMap<string, ReadonlySet<string>>
+): string {
+  if (!summaryText.trim() || (supersededIds.size === 0 && (!evictedBodies || evictedBodies.size === 0))) return summaryText;
+  const allBodies = [...new Set([...(evictedBodies?.values() ?? [])].flatMap((s) => [...s]))].filter((b) => b.length >= 2);
   const lines = summaryText.split(/\r?\n/);
-  const filtered = lines.filter((line) => {
+  const out: string[] = [];
+  for (const rawLine of lines) {
+    let line = rawLine;
+    let dropped = false;
     for (const id of supersededIds) {
-      if (line.includes(`[${id} |`)) return false;
+      if (line.includes(`[${id} |`)) { dropped = true; break; }
     }
-    return true;
-  });
-  return filtered.join('\n').trim();
+    if (dropped) continue;
+    for (const body of allBodies) {
+      if (!line.includes(body)) continue;
+      const esc = body.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      line = line.replace(
+        new RegExp(`(?:([、，,；;])\\s*)?${esc}(?:\\s*([、，,；;]))?`, 'g'),
+        (_m, left: string | undefined, right: string | undefined) => (left && right ? left : '')
+      ).replace(/^(\s*-\s*\[[^\]]+\])\s*[、，,；;]+\s*/, '$1 ').replace(/[、，,；;\s]+$/, '').trim();
+    }
+    if (!line || /^-\s*\[[^\]]+\]\s*$/.test(line) || /^更早背景摘录:\s*$/.test(line)) continue;
+    out.push(line);
+  }
+  return out.join('\n').trim();
 }

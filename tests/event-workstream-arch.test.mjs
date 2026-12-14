@@ -563,7 +563,7 @@ test('13: Origin-scope completion routing, kith_notify_user rate-limited QQ/main
         subscriptionRepo: env.store.subscriptions,
         recordChatNotice: (scopeId, text) => chatNotices.push({ scopeId, text }),
       });
-      const specs = createInternalToolSpecs(handlers, { workspaceDir: ws });
+      const specs = createInternalToolSpecs(handlers, { workspaceDir: ws, run: (_id, _name, _input, fn) => fn(new AbortController().signal) });
       const byName = new Map(specs.map((s) => [s.name, s]));
 
       // 1. Main chat dispatches project task -> preserves _originScopeId='main', routes completion to main + mirrors ws:blog-ops + pushes notice
@@ -608,9 +608,16 @@ test('13: Origin-scope completion routing, kith_notify_user rate-limited QQ/main
       const listed = await byName.get('kith_subscription_list').execute({ targetSlug: 'blog-ops' }, { lane: 'chat' });
       assert.equal(listed.subscriptions.length, 1);
 
+      await assert.rejects(
+        byName.get('kith_subscription_save').execute({
+          id: sub.id, source: 'email', eventType: 'comment.notification', platform: 'cnblogs', targetSlug: 'blog-ops', enabled: false,
+        }, { lane: 'chat' }),
+        /Task required/
+      );
+      const mainTask = env.tasks.dispatchTask({ kind: 'generic', title: 'Manage sub', payload: {} }).task;
       const savedMain = await byName.get('kith_subscription_save').execute({
         id: sub.id, source: 'email', eventType: 'comment.notification', platform: 'cnblogs', targetSlug: 'blog-ops', enabled: false,
-      }, { lane: 'chat' });
+      }, { lane: 'task', taskId: mainTask.id });
       assert.equal(savedMain.subscription.enabled, false);
 
       const socialTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'S', project: 'social-ops', payload: { project: 'social-ops' } }).task;

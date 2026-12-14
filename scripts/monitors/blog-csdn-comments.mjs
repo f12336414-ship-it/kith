@@ -40,61 +40,75 @@ export async function runCsdnProbe({ username, cursor = parseCursor(), fetchImpl
   const user = (username || cfg.username || '').trim();
   if (!user) return { ok: false, error: 'Missing CSDN username in configJson' };
 
-  const listData = await fetchImpl(
-    `https://blog.csdn.net/community/home-api/v1/get-business-list?page=1&size=20&businessType=blog&username=${encodeURIComponent(user)}`,
-    `https://blog.csdn.net/${encodeURIComponent(user)}`
-  );
-  const articles = Array.isArray(listData?.data?.list) ? listData.data.list : [];
+  const articles = [];
+  for (let page = 1; page <= 3; page += 1) {
+    const listData = await fetchImpl(
+      `https://blog.csdn.net/community/home-api/v1/get-business-list?page=${page}&size=20&businessType=blog&username=${encodeURIComponent(user)}`,
+      `https://blog.csdn.net/${encodeURIComponent(user)}`
+    );
+    if (!listData || (listData.code !== undefined && listData.code !== 200) || !Array.isArray(listData?.data?.list)) {
+      return { ok: false, error: listData?.msg || listData?.message || `CSDN list code ${listData?.code}` };
+    }
+    articles.push(...listData.data.list);
+    if (listData.data.list.length < 20) break;
+  }
+
   const seen = new Set(Array.isArray(cursor.seenIds) ? cursor.seenIds.map(String) : []);
   const prevCounts = cursor.counts && typeof cursor.counts === 'object' ? cursor.counts : {};
   const initialized = Boolean(cursor.initialized);
   const nextSeen = new Set(seen);
-  const nextCounts = {};
+  const nextCounts = { ...prevCounts };
   const events = [];
   let commentFetches = 0;
 
-  for (const art of articles.slice(0, 12)) {
+  for (const art of articles) {
     const articleId = String(art.articleId || '');
     if (!articleId) continue;
     const count = typeof art.commentCount === 'number' ? art.commentCount : undefined;
     if (count !== undefined) nextCounts[articleId] = count;
     if (count === 0 || (initialized && count !== undefined && count <= Number(prevCounts[articleId] ?? 0))) continue;
-    if (fetchImpl === fetchJson && commentFetches > 0) await new Promise((r) => setTimeout(r, 300));
-    commentFetches += 1;
-    const cmtData = await fetchImpl(
-      `https://blog.csdn.net/phoenix/web/v1/comment/list/${encodeURIComponent(articleId)}?page=1&size=20`,
-      art.url || `https://blog.csdn.net/${user}/article/details/${articleId}`
-    );
-    const items = Array.isArray(cmtData?.data?.list) ? cmtData.data.list : [];
-    for (const row of items) {
-      const info = row.info || row;
-      const cid = String(info.commentId || '');
-      if (!cid) continue;
-      nextSeen.add(cid);
-      const author = String(info.userName || '');
-      if (!initialized || seen.has(cid) || author.toLowerCase() === user.toLowerCase()) continue;
-      events.push({
-        eventType: 'comment.new',
-        platform: 'csdn',
-        rawEventId: `csdn:${articleId}:${cid}`,
-        businessKey: `csdn:comment:${cid}`,
-        title: `CSDN 新评论 · ${(art.title || articleId).slice(0, 48)}`,
-        summary: `${info.nickName || author} 在《${art.title || articleId}》评论：${String(info.content || '').slice(0, 160)}`,
-        payload: {
-          articleId,
-          articleTitle: art.title,
-          articleUrl: art.url,
-          commentId: cid,
-          author,
-          nickName: info.nickName,
-          content: info.content,
-          postTime: info.postTime,
-        },
-      });
+    for (let cPage = 1; cPage <= 5; cPage += 1) {
+      if (fetchImpl === fetchJson && commentFetches > 0) await new Promise((r) => setTimeout(r, 300));
+      commentFetches += 1;
+      const cmtData = await fetchImpl(
+        `https://blog.csdn.net/phoenix/web/v1/comment/list/${encodeURIComponent(articleId)}?page=${cPage}&size=20`,
+        art.url || `https://blog.csdn.net/${user}/article/details/${articleId}`
+      );
+      if (!cmtData || (cmtData.code !== undefined && cmtData.code !== 200) || !Array.isArray(cmtData?.data?.list)) {
+        return { ok: false, error: cmtData?.msg || cmtData?.message || `CSDN comment code ${cmtData?.code}` };
+      }
+      const items = cmtData.data.list;
+      for (const row of items) {
+        const info = row.info || row;
+        const cid = String(info.commentId || '');
+        if (!cid) continue;
+        nextSeen.add(cid);
+        const author = String(info.userName || '');
+        if (!initialized || seen.has(cid) || author.toLowerCase() === user.toLowerCase()) continue;
+        events.push({
+          eventType: 'comment.new',
+          platform: 'csdn',
+          rawEventId: `csdn:${articleId}:${cid}`,
+          businessKey: `csdn:comment:${cid}`,
+          title: `CSDN 新评论 · ${(art.title || articleId).slice(0, 48)}`,
+          summary: `${info.nickName || author} 在《${art.title || articleId}》评论：${String(info.content || '').slice(0, 160)}`,
+          payload: {
+            articleId,
+            articleTitle: art.title,
+            articleUrl: art.url,
+            commentId: cid,
+            author,
+            nickName: info.nickName,
+            content: info.content,
+            postTime: info.postTime,
+          },
+        });
+      }
+      if (items.length < 20) break;
     }
   }
 
-  const nextCursor = JSON.stringify({ initialized: true, seenIds: [...nextSeen].slice(-300), counts: nextCounts });
+  const nextCursor = JSON.stringify({ initialized: true, seenIds: [...nextSeen].slice(-500), counts: nextCounts });
   return {
     ok: true,
     changed: events.length > 0,

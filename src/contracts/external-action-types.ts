@@ -50,9 +50,11 @@ export interface ExternalActionFinishInput {
 
 export interface ExternalActionListQuery {
   taskId?: string;
+  scopeId?: string;
   platform?: string;
   account?: string;
   status?: ExternalActionStatus;
+  statuses?: ExternalActionStatus[];
   limit?: number;
 }
 

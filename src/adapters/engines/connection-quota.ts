@@ -118,9 +118,11 @@ export function parseGatewayBilling(subJson: unknown, usageJson: unknown): ApiBa
   const sub = subJson as { hard_limit_usd?: unknown; system_hard_limit_usd?: unknown } | null;
   const rawLimit = sub?.hard_limit_usd ?? sub?.system_hard_limit_usd;
   const limit = Number(rawLimit);
-  const rawUsage = Number((usageJson as { total_usage?: unknown } | null)?.total_usage ?? 0);
-  if (!Number.isFinite(limit) || limit <= 0) return null;
-  const used = Number.isFinite(rawUsage) ? rawUsage / 100 : 0;
+  const rawTotalUsage = (usageJson as { total_usage?: unknown } | null)?.total_usage;
+  if (rawTotalUsage === undefined || rawTotalUsage === null || rawTotalUsage === '') return null;
+  const rawUsage = Number(rawTotalUsage);
+  if (!Number.isFinite(limit) || limit <= 0 || !Number.isFinite(rawUsage) || rawUsage < 0) return null;
+  const used = rawUsage / 100;
   return {
     source: 'upstream',
     currency: 'USD',
@@ -153,18 +155,20 @@ async function probeApiBalance(connection: Extract<ModelConnection, { kind: 'api
   if (isLocalModelUrl(connection.baseUrl)) {
     return { status: 'ok' as const, fetchedAt, balance: { source: 'local' as const, currency: 'USD', note: '本地模型服务（无云端计费）' } };
   }
-  const host = connection.baseUrl ? (() => { try { return new URL(connection.baseUrl).hostname.toLowerCase(); } catch { return ''; } })() : '';
-  if (apiKey && host.endsWith('openrouter.ai')) {
+  const parsedUrl = connection.baseUrl ? (() => { try { return new URL(connection.baseUrl); } catch { return null; } })() : null;
+  const host = parsedUrl?.hostname.toLowerCase() ?? '';
+  const isHttps = parsedUrl?.protocol === 'https:';
+  if (apiKey && isHttps && (host === 'openrouter.ai' || host === 'api.openrouter.ai')) {
     const balance = parseOpenRouterCredits(await fetchJsonSafe('https://openrouter.ai/api/v1/credits', apiKey, proxyUrl));
     if (balance) return { status: 'ok' as const, fetchedAt, balance };
   }
-  if (apiKey && host.endsWith('deepseek.com')) {
+  if (apiKey && isHttps && (host === 'api.deepseek.com' || host === 'deepseek.com')) {
     const balance = parseDeepSeekBalance(await fetchJsonSafe('https://api.deepseek.com/user/balance', apiKey, proxyUrl));
     if (balance) return { status: 'ok' as const, fetchedAt, balance };
   }
-  if (apiKey && connection.provider === 'openai-compatible' && connection.baseUrl) {
+  if (apiKey && connection.provider === 'openai-compatible' && parsedUrl) {
     try {
-      const origin = new URL(connection.baseUrl).origin;
+      const origin = parsedUrl.origin;
       const start = new Date(Date.now() - 89 * 86_400_000).toISOString().slice(0, 10);
       const end = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
       const [sub, usage] = await Promise.all([

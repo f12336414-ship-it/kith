@@ -45,6 +45,19 @@ export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
   }
 
   enqueueAction(action: PendingWorkAction, source: string): void {
+    if (action.key.startsWith('evt:')) {
+      this.db.prepare("UPDATE workstream_actions SET payload_json=NULL WHERE slug=? AND action_key LIKE 'evt:%' AND action_key != ? AND payload_json IS NOT NULL")
+        .run(action.slug, action.key);
+      this.db.prepare(`INSERT INTO workstream_actions(slug, action_key, source, due_at, priority, payload_json)
+        VALUES (?,?,?,?,?,?)
+        ON CONFLICT(slug, action_key) DO UPDATE SET
+          source=excluded.source,
+          due_at=MIN(workstream_actions.due_at, excluded.due_at),
+          priority=MIN(workstream_actions.priority, excluded.priority),
+          payload_json=excluded.payload_json`)
+        .run(action.slug, action.key, source, action.dueAt, action.priority ?? 2, action.payloadJson);
+      return;
+    }
     this.db.prepare(`INSERT INTO workstream_actions(slug, action_key, source, due_at, priority, payload_json)
       VALUES (?,?,?,?,?,?) ON CONFLICT(slug, action_key) DO NOTHING`)
       .run(action.slug, action.key, source, action.dueAt, action.priority ?? 2, action.payloadJson);
