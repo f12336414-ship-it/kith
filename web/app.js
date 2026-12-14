@@ -1,5 +1,6 @@
 import { approvalCards, bindApprovalCards } from './approval-cards.js';
 import { initChatComposer } from './chat-composer.js';
+import { renderEvolutionPanel, renderProactivePanel, renderUsageDashboard } from './growth-view.js';
 import { ICONS } from './icons.js';
 import { initLoginModal } from './login-modal.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
@@ -246,6 +247,7 @@ function switchView(name) {
   $(`view-${name}`)?.classList.add('active');
   $('sidebar').classList.remove('open');
   $('drawer-backdrop').classList.remove('open');
+  if (name === 'ops') void Promise.all([refreshStatus(), refreshOps()]);
 }
 
 function openPreview(title, content, mode = 'text') {
@@ -401,21 +403,7 @@ async function refreshStatus() {
     }
   }
 
-  const durSec = ((usage.totalDurationMs || 0) / 1000).toFixed(1);
-  const totalTokens = (usage.totalInputTokens || 0) + (usage.totalOutputTokens || 0);
-  const subTokens = (usage.subscriptionInputTokens || 0) + (usage.subscriptionOutputTokens || 0);
-  const apiTokens = (usage.apiInputTokens || 0) + (usage.apiOutputTokens || 0);
-  $('usage-cards').innerHTML = [
-    { label: '累计对话与任务', val: usage.totalCalls || 0 },
-    { label: '工具调用次数', val: usage.totalToolCalls || 0 },
-    {
-      label: 'Token 消耗',
-      val: totalTokens.toLocaleString(),
-      sub: `订阅 ${subTokens.toLocaleString()} · API ${apiTokens.toLocaleString()}`,
-      title: `输入 ${(usage.totalInputTokens || 0).toLocaleString()} / 输出 ${(usage.totalOutputTokens || 0).toLocaleString()}`,
-    },
-    { label: '累计运行耗时', val: `${durSec}s` },
-  ].map((c) => `<div class="stat-card"${c.title ? ` title="${escapeHtml(c.title)}"` : ''}><span>${c.label}</span><strong>${c.val}</strong>${c.sub ? `<small class="stat-sub">${escapeHtml(c.sub)}</small>` : ''}</div>`).join('');
+  renderUsageDashboard(usage);
 }
 
 let latestLoginRequests = [];
@@ -616,40 +604,32 @@ async function loadSelectedMemoryDoc() {
   $('btn-save-core').classList.toggle('hidden', ed.readOnly);
 }
 
-const noticeStatus = {queued:'待送达', local:'仅本地', uncertain:'送达待确认', delivered:'通道已受理', drafted:'草稿', acked:'已确认', ignored:'已忽略'};
 const visibleNotice = status => ['queued','local','uncertain','delivered'].includes(status);
 async function refreshOps() {
   const [{ items }, { runs }] = await Promise.all([api('/api/proactive'), api('/api/evolution')]);
   activeNotices = (items || []).filter((i) => visibleNotice(i.status) && i.urgency === 'urgent');
   renderNoticeBar();
-  const proEl = $('proactive-list');
-  proEl.innerHTML = items.length ? '' : '<p class="muted small">目前安静待命中（仅在真正发现风险、灵感或到期事项时提醒）。</p>';
-  for (const p of items.slice(0, 10)) {
-    const card = document.createElement('div');
-    card.className = 'card';
-    card.innerHTML = `<div class="card-head"><strong>${escapeHtml(p.title)}</strong><span class="badge-pill">${escapeHtml(noticeStatus[p.status] ?? p.status)}</span></div><div class="muted">${escapeHtml(p.body)}</div>` +
-      (visibleNotice(p.status) ? `<div class="row-actions"><button type="button" class="btn btn-sm" data-ack="${escapeHtml(p.topicKey)}">有帮助</button><button type="button" class="btn btn-sm" data-ign="${escapeHtml(p.topicKey)}">减少提醒</button></div>` : '');
-    proEl.appendChild(card);
-  }
-  proEl.querySelectorAll('[data-ack],[data-ign]').forEach((b) => b.addEventListener('click', async () => {
-    await api('/api/proactive/ack', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topicKey: b.dataset.ack || b.dataset.ign, outcome: b.dataset.ack ? 'acked' : 'ignored' }) });
-    showToast('已记录你的偏好反馈');
-    await refreshOps();
-  }));
-
-  const evoEl = $('evolution-list');
-  evoEl.innerHTML = runs.length ? '' : '<p class="muted small">暂无自我升级记录。</p>';
-  for (const r of runs.slice(0, 8)) {
-    const card = document.createElement('div');
-    card.className = 'card';
-    card.innerHTML = `<div class="card-head"><strong>[${escapeHtml(r.tier)}] ${escapeHtml(r.summary)}</strong><span class="badge-pill">${escapeHtml(r.status)}</span></div>` +
-      (r.status === 'waiting_approval' ? `<div class="row-actions"><button type="button" class="btn btn-sm btn-primary" data-evo-ok="${escapeHtml(r.id)}">批准合并升级</button><button type="button" class="btn btn-sm btn-danger" data-evo-no="${escapeHtml(r.id)}">拒绝</button></div>` : '');
-    evoEl.appendChild(card);
-  }
-  evoEl.querySelectorAll('[data-evo-ok],[data-evo-no]').forEach((b) => b.addEventListener('click', async () => {
-    await api(`/api/evolution/${encodeURIComponent(b.dataset.evoOk || b.dataset.evoNo)}/${b.dataset.evoOk ? 'approve' : 'reject'}`, { method: 'POST' });
-    await refreshOps();
-  }));
+  renderProactivePanel(items || [], {
+    onFeedback: async (topicKey, outcome) => {
+      await api('/api/proactive/ack', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topicKey, outcome }),
+      });
+      showToast('已记录你的偏好反馈');
+      await refreshOps();
+    },
+  });
+  renderEvolutionPanel(runs || [], {
+    onApprove: async (id) => {
+      await api(`/api/evolution/${encodeURIComponent(id)}/approve`, { method: 'POST' });
+      await refreshOps();
+    },
+    onReject: async (id) => {
+      await api(`/api/evolution/${encodeURIComponent(id)}/reject`, { method: 'POST' });
+      await refreshOps();
+    },
+  });
 }
 
 hydrateIcons();
@@ -735,6 +715,7 @@ $('btn-composer-login').addEventListener('click', () => {
   else loginModal.openQuickStart();
 });
 $('btn-open-live-browser')?.addEventListener('click', () => loginModal.openLiveBrowser(workView.selectedSlug()));
+$('btn-refresh-ops')?.addEventListener('click', () => Promise.all([refreshStatus(), refreshOps()]));
 $('btn-close-settings').addEventListener('click', () => $('settings-dialog').close());
 $('btn-close-preview').addEventListener('click', () => $('preview-dialog').close());
 $('btn-scope-new')?.addEventListener('click', async () => {

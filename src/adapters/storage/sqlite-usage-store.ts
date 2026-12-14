@@ -1,6 +1,17 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { UsageRepo } from '../../contracts/ports.js';
-import type { UsageRecord, UsageSummary } from '../../contracts/types.js';
+import type { UsageBreakdownItem, UsageDailyPoint, UsageRecord, UsageSummary } from '../../contracts/types.js';
+
+function mapBreakdownRow(row: Record<string, unknown>): UsageBreakdownItem {
+  return {
+    key: String(row.key ?? 'unknown'),
+    calls: Number(row.calls),
+    inputTokens: Number(row.in_tok),
+    outputTokens: Number(row.out_tok),
+    toolCalls: Number(row.tools),
+    durationMs: Number(row.dur),
+  };
+}
 
 export class SqliteUsageStore implements UsageRepo {
   constructor(private readonly db: DatabaseSync) {}
@@ -56,6 +67,46 @@ export class SqliteUsageStore implements UsageRepo {
       totalToolCalls: Number(row.tools),
       totalDurationMs: Number(row.dur),
       totalCostUsd: Number(row.cost),
+      daily: this.queryDaily(),
+      byLane: this.queryGroup(`lane`),
+      byModel: this.queryGroup(`COALESCE(NULLIF(TRIM(model), ''), engine)`, 8),
     };
+  }
+
+  private queryDaily(): UsageDailyPoint[] {
+    const rows = this.db
+      .prepare(
+        `SELECT day, calls, in_tok, out_tok, tools, dur FROM (
+           SELECT date(created_at, 'localtime') AS day, COUNT(*) AS calls,
+                  COALESCE(SUM(input_tokens), 0) AS in_tok, COALESCE(SUM(output_tokens), 0) AS out_tok,
+                  COALESCE(SUM(tool_calls), 0) AS tools, COALESCE(SUM(duration_ms), 0) AS dur
+           FROM usage_ledger
+           GROUP BY day ORDER BY day DESC LIMIT 7
+         ) ORDER BY day ASC`
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => ({
+      day: String(r.day),
+      calls: Number(r.calls),
+      inputTokens: Number(r.in_tok),
+      outputTokens: Number(r.out_tok),
+      toolCalls: Number(r.tools),
+      durationMs: Number(r.dur),
+    }));
+  }
+
+  private queryGroup(expr: string, limit?: number): UsageBreakdownItem[] {
+    const limitSql = limit ? ` LIMIT ${limit}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT ${expr} AS key, COUNT(*) AS calls,
+                COALESCE(SUM(input_tokens), 0) AS in_tok, COALESCE(SUM(output_tokens), 0) AS out_tok,
+                COALESCE(SUM(tool_calls), 0) AS tools, COALESCE(SUM(duration_ms), 0) AS dur
+         FROM usage_ledger
+         GROUP BY key
+         ORDER BY (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC, calls DESC${limitSql}`
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(mapBreakdownRow);
   }
 }

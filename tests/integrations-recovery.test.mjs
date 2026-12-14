@@ -253,7 +253,7 @@ test('usage summary aggregates all tokens and separates API vs subscription tota
   t.after(() => db.close());
   db.exec(SCHEMA_SQL);
   const usage = new BillingService(new SqliteUsageStore(db));
-  usage.record({ lane: 'chat', engine: 'acp:stub', billingMode: 'acp_subscription', inputTokens: 90, outputTokens: 30, toolCalls: 1, durationMs: 8 });
+  usage.record({ lane: 'chat', engine: 'acp:stub', model: 'gemini-4-neon', billingMode: 'acp_subscription', inputTokens: 90, outputTokens: 30, toolCalls: 1, durationMs: 8 });
   usage.record({ lane: 'chat', engine: 'api:stub', billingMode: 'api_token', inputTokens: 40, outputTokens: 10, toolCalls: 1, durationMs: 12 });
   const totals = usage.summary();
   assert.equal(totals.totalInputTokens, 130);
@@ -265,4 +265,13 @@ test('usage summary aggregates all tokens and separates API vs subscription tota
   assert.equal(totals.totalToolCalls, 2);
   assert.equal(totals.totalCalls, 2);
   assert.equal(totals.totalDurationMs, 20);
+  assert.equal(totals.daily.length, 1);
+  assert.equal(totals.daily[0].calls, 2);
+  assert.equal(totals.daily[0].inputTokens, 130);
+  assert.equal(totals.daily[0].outputTokens, 40);
+  assert.equal(totals.byLane.length, 1);
+  assert.equal(totals.byLane[0].key, 'chat');
+  assert.equal(totals.byLane[0].inputTokens, 130);
+  assert.equal(totals.byModel[0].key, 'gemini-4-neon');
+  assert.equal(totals.byModel[1].key, 'api:stub');
 });

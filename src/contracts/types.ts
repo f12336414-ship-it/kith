@@ -169,6 +169,24 @@ export interface UsageRecord {
   createdAt: string;
 }
 
+export interface UsageDailyPoint {
+  day: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  toolCalls: number;
+  durationMs: number;
+}
+
+export interface UsageBreakdownItem {
+  key: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  toolCalls: number;
+  durationMs: number;
+}
+
 export interface UsageSummary {
   totalCalls: number;
   totalInputTokens: number;
@@ -181,6 +199,9 @@ export interface UsageSummary {
   totalToolCalls: number;
   totalDurationMs: number;
   totalCostUsd: number;
+  daily: UsageDailyPoint[];
+  byLane: UsageBreakdownItem[];
+  byModel: UsageBreakdownItem[];
 }
 
 export interface PermissionOptionInfo {

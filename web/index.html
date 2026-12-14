@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/model-settings.css" />
   <link rel="stylesheet" href="/permission-center.css" />
+  <link rel="stylesheet" href="/growth-view.css" />
 </head>
 <body>
   <div class="app-shell">
@@ -276,28 +277,61 @@
               <h2>动态与自我成长</h2>
               <p class="muted">只在真正有价值时主动开口；新的工作流和能力通过 L1/L2/L3 安全演进。</p>
             </div>
+            <div class="row-actions">
+              <button type="button" id="btn-refresh-ops" class="btn btn-sm">刷新</button>
+            </div>
           </div>
 
           <div id="usage-cards" class="stat-grid"></div>
 
-          <div class="two-col">
-            <div class="card">
-              <div class="card-head"><strong>主动建议与反思</strong></div>
-              <div id="proactive-list" class="stack-list"></div>
-            </div>
+          <div class="growth-analytics-grid">
+            <section class="card">
+              <div class="card-head">
+                <strong>近 7 天 Token 消耗</strong>
+                <span class="muted small">按本地日期汇总</span>
+              </div>
+              <div id="usage-daily-chart"></div>
+            </section>
+            <section class="card">
+              <div class="card-head">
+                <strong>通道与模型分布</strong>
+                <span class="muted small">含订阅与 API 调用</span>
+              </div>
+              <div id="usage-breakdown"></div>
+            </section>
+          </div>
 
-            <div class="card">
-              <div class="card-head"><strong>教会 Kith 一个新技能 (L1 Skill)</strong></div>
-              <form id="l1-form" class="stack-form">
-                <div class="field-row">
-                  <div class="field"><label for="l1-name">技能名称</label><input id="l1-name" name="name" type="text" required placeholder="例如: 周报提炼" /></div>
-                  <div class="field"><label for="l1-scope">适用场景</label><input id="l1-scope" name="scope" type="text" placeholder="例如: writing" /></div>
+          <div class="growth-bottom-grid">
+            <section class="card">
+              <div class="card-head">
+                <strong>主动建议与反思</strong>
+                <span id="proactive-count" class="badge-pill"></span>
+              </div>
+              <div id="proactive-list" class="stack-list"></div>
+            </section>
+
+            <div class="growth-right-col">
+              <section class="card">
+                <div class="card-head">
+                  <strong>近期成长记录</strong>
+                  <span id="evolution-count" class="badge-pill"></span>
                 </div>
-                <div class="field"><label for="l1-body">执行要点 (Markdown)</label><textarea id="l1-body" name="content" rows="3" required placeholder="写下步骤或偏好..."></textarea></div>
-                <button type="submit" class="btn btn-primary">保存技能</button>
-              </form>
-              <div class="card-head" style="margin-top:12px"><strong>近期成长记录</strong></div>
-              <div id="evolution-list" class="stack-list"></div>
+                <div id="evolution-list" class="stack-list"></div>
+              </section>
+
+              <section class="card">
+                <div class="card-head"><strong>教会 Kith 一个新技能 (L1 Skill)</strong></div>
+                <form id="l1-form" class="stack-form">
+                  <div class="field-row">
+                    <div class="field"><label for="l1-name">技能名称</label><input id="l1-name" name="name" type="text" required placeholder="例如: 周报提炼" /></div>
+                    <div class="field"><label for="l1-scope">适用场景</label><input id="l1-scope" name="scope" type="text" placeholder="例如: writing" /></div>
+                  </div>
+                  <div class="field"><label for="l1-body">执行要点 (Markdown)</label><textarea id="l1-body" name="content" rows="3" required placeholder="写下步骤或偏好..."></textarea></div>
+                  <div class="l1-form-actions">
+                    <button type="submit" class="btn btn-primary">保存技能</button>
+                  </div>
+                </form>
+              </section>
             </div>
           </div>
         </div>
