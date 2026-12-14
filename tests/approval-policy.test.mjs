@@ -191,3 +191,11 @@ test('Provider preflight and direct MCP execution converge on one policy and con
   assert.equal(notices.length,2);
   assert.equal(effects.length,1);
 });
+
+test('kith_memory_save defaults omitted projectName inside ws:* scope while blocking main and cross-scope writes', () => {
+  const rules = policy();
+  const saveReq = (rawInput) => tool('mcp__kith-core__kith_memory_save', rawInput);
+  assert.equal(decideTaskPermission(saveReq({ target: 'project', content: 'ok' }), { policy: rules, scopeId: 'ws:blog-ops' }).decision, 'allow');
+  assert.equal(decideTaskPermission(saveReq({ target: 'project', content: 'ok' }), { policy: rules, scopeId: 'main' }).decision, 'deny');
+  assert.equal(decideTaskPermission(saveReq({ target: 'project', projectName: 'other', content: 'bad' }), { policy: rules, scopeId: 'ws:blog-ops' }).decision, 'deny');
+});

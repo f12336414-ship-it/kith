@@ -336,3 +336,41 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
     } finally { h.close(); }
   });
 });
+
+test('Clean recovery tasks clear circuit_open live and on startup without altering workflow status', async () => {
+  await withTempDir(async (ws) => {
+    const h = makeHarness(ws);
+    try {
+      h.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: 稀土掘金\nwaitFor: circuit_open\nwaitReason: 旧失败\n---\n# Blog');
+      h.workstreams.syncAllFromMemory();
+      const failed = h.tasks.dispatchTask({ kind: 'workstream-step', title: 'Step', project: 'blog-ops', sideEffect: true, payload: { project: 'blog-ops', autonomy: 'full' } }).task;
+      h.store.tasks.claim(failed);
+      h.store.tasks.finish({ taskId: failed.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'old fail', finishedAt: new Date().toISOString() });
+      h.store.schedule.openCircuit('blog-ops', failed.id, 'failed');
+      h.workstreams.updateWorkstream('blog-ops', { waitFor: 'circuit_open', waitReason: '旧失败' });
+
+      // 1. Non-scheduler recovery task in ws:blog-ops succeeds -> clears circuit_open without applying kith-next done
+      const fixTask = h.tasks.dispatchTask({ kind: 'memory-sync', title: 'Fix sync', project: 'blog-ops', sideEffect: false, payload: {} }).task;
+      h.store.tasks.claim(fixTask);
+      const fixDoneAt = new Date().toISOString();
+      h.store.tasks.finish({ taskId: fixTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'fixed', finishedAt: fixDoneAt });
+      h.bus.emit('task.completed', {
+        receipt: { taskId: fixTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'fixed', finishedAt: fixDoneAt },
+        rawOutput: '```kith-next\n{"action":"done","summary":"should not close"}\n```',
+      });
+      await Promise.resolve();
+      assert.equal(h.store.schedule.getCircuit('blog-ops'), null);
+      assert.equal(h.workstreams.getWorkstream('blog-ops').waitFor, undefined);
+      assert.equal(h.workstreams.getWorkstream('blog-ops').status, 'active');
+
+      // 2. Startup recovery clears stale circuit_open when latest run is already clean done
+      h.store.schedule.openCircuit('blog-ops', failed.id, 'failed');
+      h.workstreams.updateWorkstream('blog-ops', { waitFor: 'circuit_open', waitReason: '残留熔断' });
+      const recovered = h.runtime.recoverInterruptedOnStartup();
+      assert.deepEqual(recovered, ['blog-ops']);
+      assert.equal(h.store.schedule.getCircuit('blog-ops'), null);
+      assert.equal(h.workstreams.getWorkstream('blog-ops').waitFor, undefined);
+      assert.doesNotMatch(h.mem.readProject('blog-ops') || '', /waitFor:\s*circuit_open/);
+    } finally { h.close(); }
+  });
+});

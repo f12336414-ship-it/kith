@@ -82,7 +82,8 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
         return { ok: true, detail: 'Updated core.md' };
       }
       if (input.target === 'project') {
-        const slug = projectSlug(input.projectName ?? '');
+        const rawName = input.projectName?.trim() || (origin.startsWith('ws:') ? origin.slice(3) : '');
+        const slug = projectSlug(rawName);
         if (workstreamScopeId(slug) !== origin) throw new Error('只能更新当前工位的进展，请将任务派到目标工位');
         if (!deps.workstreams.updateWorkstream(slug, { content: input.content })) throw new Error('目标工位不存在');
         return { ok: true, detail: `Saved project ${slug}` };

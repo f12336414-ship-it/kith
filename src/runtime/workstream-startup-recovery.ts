@@ -1,10 +1,38 @@
 import type { ExternalActionRepo, TaskRepo, WorkstreamScheduleRepo } from '../contracts/ports.js';
-import type { TaskRecord } from '../contracts/types.js';
+import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
+import type { WorkstreamRecord } from '../contracts/workstream-types.js';
 import type { WorkstreamActivityTracker } from './workstream-activity.js';
 import { readStep } from './workstream-protocol.js';
 import { pendingScopeActions } from './workstream-recovery.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 import type { WorkstreamService } from './workstream-service.js';
+
+function nextWaitAfterCircuitClear(ws: WorkstreamRecord): { waitFor: string; waitReason: string } {
+  if (ws.monitor) return { waitFor: 'monitor', waitReason: '等待内置监听检测到新变化' };
+  if (ws.nextWakeup) return { waitFor: 'time', waitReason: ws.nextWakeup.note };
+  return { waitFor: '', waitReason: '' };
+}
+
+export function clearCircuitOnWorkstreamRecovery(
+  receipt: TaskReceipt,
+  deps: {
+    workstreams: WorkstreamService;
+    schedule: WorkstreamScheduleRepo;
+    actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+    activity?: WorkstreamActivityTracker;
+  },
+): boolean {
+  if (receipt.status !== 'done' || receipt.platformIssues?.length || !receipt.scopeId?.startsWith('ws:')) return false;
+  const slug = receipt.scopeId.slice(3);
+  const circuit = deps.schedule.getCircuit(slug);
+  const ws = deps.workstreams.getWorkstream(slug);
+  if (!ws || ws.status !== 'active' || (!circuit && ws.waitFor !== 'circuit_open')) return false;
+  if ((circuit && circuit.taskId === receipt.taskId) || pendingScopeActions(deps.actionRepo, slug).length > 0) return false;
+  if (circuit) deps.schedule.clearCircuit(slug);
+  deps.workstreams.updateWorkstream(slug, nextWaitAfterCircuitClear(ws));
+  deps.activity?.recordRecovery(slug, '工位修复/核验任务已成功完成，自动解除熔断', 'ok', receipt.taskId);
+  return true;
+}
 
 function readPrevSummary(task: TaskRecord): string {
   try {
@@ -66,6 +94,19 @@ export function recoverInterruptedWorkstreams(deps: {
   }
 
   const recovered: string[] = [];
+  for (const meta of deps.workstreams.automaticTargets()) {
+    const circuit = deps.schedule.getCircuit(meta.slug);
+    if (meta.waitFor !== 'circuit_open' && !circuit) continue;
+    const ws = deps.workstreams.getWorkstream(meta.slug);
+    const latest = ws?.recentRuns[0];
+    if (!ws || ws.status !== 'active' || ws.activeRunCount || latest?.status !== 'done') continue;
+    if (latest.receipt?.platformIssues?.length || (circuit && latest.id === circuit.taskId)) continue;
+    if (pendingScopeActions(deps.actionRepo, ws.slug).length > 0) continue;
+    if (circuit) deps.schedule.clearCircuit(ws.slug);
+    deps.workstreams.updateWorkstream(ws.slug, nextWaitAfterCircuitClear(ws));
+    deps.activity?.recordRecovery(ws.slug, '启动核对发现工位最新任务已成功完成，自动解除历史熔断', 'ok', latest.id);
+    recovered.push(ws.slug);
+  }
   for (const meta of deps.workstreams.automaticTargets()) {
     const stale = staleBySlug.get(meta.slug);
     if (!stale?.length || liveSlugs.has(meta.slug)) continue;

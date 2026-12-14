@@ -11,7 +11,7 @@ import { WorkstreamMonitorRunner } from './workstream-monitor.js';
 import { WorkstreamNotices } from './workstream-notices.js';
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import { buildTriggerPayload, isHalfOpenTask, isReconcileTask, matchesLoginWait, pendingScopeActions, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt } from './workstream-recovery.js';
-import { clearStaleHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
+import { clearCircuitOnWorkstreamRecovery, clearStaleHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
@@ -78,6 +78,9 @@ export class WorkstreamRuntime {
             this.triggerStep(ws.slug, { source: 'capability', summary: `新能力 ${ev.summary} 已就绪，继续推进。` });
           }
         }
+      }),
+      this.deps.eventBus.on('task.completed', ({ receipt }) => {
+        clearCircuitOnWorkstreamRecovery(receipt, this.deps);
       }),
     ];
   }

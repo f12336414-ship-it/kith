@@ -165,8 +165,11 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     }
     if (tool === 'kith_memory_save') {
       if (raw?.target === 'project') {
+        const rawName = typeof raw.projectName === 'string' && raw.projectName.trim()
+          ? raw.projectName
+          : (ctx.scopeId?.startsWith('ws:') ? ctx.scopeId.slice(3) : '');
         let slug: string;
-        try { slug = projectSlug(String(raw.projectName ?? '')); }
+        try { slug = projectSlug(rawName); }
         catch { return decide('protected', '缺少有效的目标工位'); }
         category = 'progress';
         if (ctx.scopeId !== 'ws:' + slug) return decide('protected', '只能更新当前工位进展');

@@ -2,21 +2,22 @@ import type { ExternalActionRecord } from '../contracts/external-action-types.js
 import type { TaskTraceView } from '../contracts/runtime-types.js';
 import type { TaskRecord } from '../contracts/types.js';
 import type {
-  WorkstreamActivityItem,
-  WorkstreamDiagnosis,
-  WorkstreamFixAction,
-  WorkstreamPlatformHealth,
-  WorkstreamRecord,
+  WorkstreamActivityItem, WorkstreamDiagnosis, WorkstreamFixAction, WorkstreamPlatformHealth, WorkstreamRecord,
 } from '../contracts/workstream-types.js';
 import { platformName } from './platform-catalog.js';
 
 export type TraceReader = (task: TaskRecord) => TaskTraceView;
 
-function mapPlatStatus(raw: unknown): WorkstreamPlatformHealth['status'] {
+function mapPlatStatus(raw: unknown, runStatus?: TaskRecord['status']): WorkstreamPlatformHealth['status'] {
   if (raw === 'done') return 'ok';
   if (raw === 'failed') return 'error';
   if (raw === 'blocked') return 'warn';
-  if (raw === 'running') return 'running';
+  if (raw === 'running') {
+    if (!runStatus || runStatus === 'running') return 'running';
+    if (runStatus === 'done') return 'ok';
+    if (runStatus === 'failed') return 'error';
+    if (runStatus === 'needs_human_check') return 'warn';
+  }
   return 'idle';
 }
 
@@ -59,7 +60,7 @@ export function buildPlatformHealth(
         const cur = map.get(key);
         if (!cur) continue;
         map.set(key, {
-          platform: cur.platform, status: mapPlatStatus(ev.status),
+          platform: cur.platform, status: mapPlatStatus(ev.status, run.status),
           detail: typeof ev.detail === 'string' ? ev.detail : undefined,
           updatedAt: typeof ev.at === 'string' ? ev.at : run.updatedAt, taskId: run.id,
         });
@@ -104,7 +105,13 @@ export function buildPlatformHealth(
   }
 
   const ckptLower = (latestRun?.checkpointJson ?? '').toLowerCase();
+  const cleanDone = latestRun?.status === 'done' && !latestRun.receipt?.platformIssues?.length
+    && ws.waitFor !== 'circuit_open' && !ws.waitFor?.toLowerCase().startsWith('login:');
   for (const [key, item] of map.entries()) {
+    if (cleanDone && !item.uncertainActionId && item.taskId && item.taskId !== latestRun.id) {
+      map.set(key, { ...item, status: 'ok', detail: '最近一轮已完成', taskId: latestRun.id, updatedAt: latestRun.receipt?.finishedAt ?? latestRun.updatedAt });
+      continue;
+    }
     if (item.status !== 'idle' || !latestRun) continue;
     if (latestRun.status === 'running') {
       map.set(key, { ...item, status: 'running', detail: '本轮执行中', taskId: latestRun.id, updatedAt: latestRun.updatedAt });
@@ -122,22 +129,15 @@ export function buildPlatformHealth(
 }
 
 export function extractRecoveryEvents(
-  slug: string,
-  runs: readonly TaskRecord[],
-  readTrace?: TraceReader
+  slug: string, runs: readonly TaskRecord[], readTrace?: TraceReader
 ): WorkstreamActivityItem[] {
   const out: WorkstreamActivityItem[] = [];
   for (const r of runs.slice(0, 3)) {
     const retryCount = readRetryCount(r);
     if (retryCount > 0) {
       out.push({
-        id: `rec-retry-${r.id}`,
-        slug,
-        kind: 'recovery',
-        status: 'warn',
-        taskId: r.id,
-        summary: `自动退避重试（第 ${retryCount} 次）：${r.title}`,
-        at: r.createdAt,
+        id: `rec-retry-${r.id}`, slug, kind: 'recovery', status: 'warn',
+        taskId: r.id, summary: `自动退避重试（第 ${retryCount} 次）：${r.title}`, at: r.createdAt,
       });
     }
     const events = readTrace?.(r).traceEvents ?? [];
@@ -237,17 +237,20 @@ export function buildWorkstreamDiagnosis(
     };
   }
   if (ws.phase === 'circuit_open' || latestRun?.status === 'failed') {
-    const rawReason = latestRun?.receipt?.summary || ws.waitReason || '最近一次执行失败并触发保护熔断';
+    const failedRun = latestRun?.status === 'failed' ? latestRun : ws.recentRuns.find((r) => r.status === 'failed');
+    const diagRun = failedRun ?? latestRun;
+    const rawReason = (latestRun?.status === 'failed' ? latestRun.receipt?.summary : ws.waitReason)
+      || failedRun?.receipt?.summary || ws.waitReason || '最近一次执行失败并触发保护熔断';
     const isBudget = /budget exhausted|额度/i.test(rawReason);
     const isLogin = /login|登录|验证码|captcha/i.test(rawReason);
     const actions: WorkstreamFixAction[] = [
       {
         kind: 'ask_fix', label: '让 Kith 诊断并修复', primary: true,
-        prompt: `工位当前异常（任务 ${latestRun?.id ?? 'unknown'}${badNames.length ? `，异常平台：${badNames.join('/')}` : ''}，原因：${rawReason.slice(0, 140)}）。请先只读排查断点与原因，不要重复外发已发布内容，修复或给出明确方案。`,
+        prompt: `工位当前异常（任务 ${diagRun?.id ?? 'unknown'}${badNames.length ? `，异常平台：${badNames.join('/')}` : ''}，原因：${rawReason.slice(0, 140)}）。请先只读排查断点与原因，不要重复外发已发布内容，修复或给出明确方案。`,
       },
       ...(isLogin ? [{ kind: 'open_login' as const, label: badNames[0] ? `重登 ${badNames[0]}` : '去网站登录', platform: badNames[0] }] : []),
       { kind: 'retry_now', label: '清除熔断并重跑' },
-      ...(latestRun ? [{ kind: 'open_trace' as const, label: '查看失败日志', taskId: latestRun.id }] : []),
+      ...(diagRun ? [{ kind: 'open_trace' as const, label: '查看失败日志', taskId: diagRun.id }] : []),
     ];
     return {
       code: ws.phase === 'circuit_open' ? 'circuit_open' : 'task_failed', severity: 'error',

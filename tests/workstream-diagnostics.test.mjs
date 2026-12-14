@@ -230,3 +230,36 @@ test('buildPlatformHealth preserves prior platform outcomes across queued retrie
   assert.equal(humanCheck[0].status, 'warn');
   assert.match(humanCheck[0].detail, /核对/);
 });
+
+test('buildPlatformHealth settles stale running trace on finished runs and buildWorkstreamDiagnosis uses failed run for circuit_open', () => {
+  const trace = (task) => task.id === 't_fail'
+    ? { taskId: 't_fail', traceEvents: [{ step: 'platform', platform: '稀土掘金', status: 'running', detail: '发布 Ep02', at: '2026-12-14T04:30:00Z' }] }
+    : { taskId: 't_done', traceEvents: [] };
+  const doneRun = {
+    id: 't_done', kind: 'memory-sync', title: 'Sync', queueProfile: 'workspace', status: 'done',
+    idempotencyKey: 'k_done', sideEffect: false, payloadJson: '{}',
+    createdAt: '2026-12-14T04:54:00Z', updatedAt: '2026-12-14T04:56:00Z',
+    receipt: { taskId: 't_done', status: 'done', summary: '已完成纯本地进度同步', finishedAt: '2026-12-14T04:56:00Z' },
+  };
+  const failedRun = {
+    id: 't_fail', kind: 'workstream-step', title: 'Step', queueProfile: 'workspace', status: 'failed',
+    idempotencyKey: 'k_fail', sideEffect: true, payloadJson: '{}',
+    createdAt: '2026-12-14T04:30:00Z', updatedAt: '2026-12-14T04:32:00Z',
+    receipt: { taskId: 't_fail', status: 'failed', summary: 'python3 命令被策略拦截', finishedAt: '2026-12-14T04:32:00Z' },
+  };
+
+  const settledFail = buildPlatformHealth({ platforms: ['稀土掘金'], waitFor: 'circuit_open', recentRuns: [failedRun] }, [], trace);
+  assert.equal(settledFail[0].status, 'error');
+
+  const upgradedDone = buildPlatformHealth({ platforms: ['CSDN', '稀土掘金'], waitFor: undefined, recentRuns: [doneRun, failedRun] }, [], trace);
+  assert.deepEqual(upgradedDone.map((p) => [p.platform, p.status]), [['CSDN', 'ok'], ['稀土掘金', 'ok']]);
+
+  const diag = buildWorkstreamDiagnosis(
+    { slug: 'blog-ops', title: 'Blog', status: 'active', phase: 'circuit_open', waitFor: 'circuit_open', waitReason: '操作被拒绝：python3', recentRuns: [doneRun, failedRun] },
+    settledFail,
+  );
+  assert.equal(diag.code, 'circuit_open');
+  assert.match(diag.cause, /python3/);
+  assert.doesNotMatch(diag.cause, /纯本地进度同步/);
+  assert.equal(diag.actions.find((a) => a.kind === 'open_trace')?.taskId, 't_fail');
+});
