@@ -231,6 +231,8 @@ export class MonitorCoordinator {
         timeoutMs: 20_000,
         allowNetwork: plan.allowNetwork,
         image: resolved.image,
+        scopeId: 'ws:' + plan.slug,
+        monitorPlatform: plan.platform,
         env: {
           KITH_MONITOR_CONFIG: plan.configJson || '{}',
           KITH_MONITOR_CURSOR: plan.cursor || '',

@@ -20,7 +20,7 @@ export async function executeSandboxTask(
     timeoutMs: typeof payload.timeoutMs === 'number' ? payload.timeoutMs : undefined,
     allowNetwork: Boolean(payload.allowNetwork),
   };
-  const { signal: _callerSignal, ...approvalInput } = request;
+  const { signal: _callerSignal, scopeId: _scopeId, monitorPlatform: _monitorPlatform, ...approvalInput } = request;
   const approval = await deps.gate.authorizeToolCall(task.id, 'kith_sandbox_exec', approvalInput);
   if (!approval.approved) return { ok: false, summary: approval.reason ?? 'Sandbox execution denied.' };
 

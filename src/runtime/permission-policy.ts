@@ -1,7 +1,7 @@
 import { targetsLocalControl } from '../kernel/local-control.js';
 import { RULES, INTERNAL_TOOLS, type ApprovalPolicy, type Rule, type RuleMatch, type PermissionFacts, type InternalToolName } from '../contracts/permissions.js';
 import { matchPermissions } from './permission-match.js';
-import { operationTarget, reserveRule, type ActionLookup } from './permission-target.js';
+import { operationTarget, platformId, reserveRule, type ActionLookup } from './permission-target.js';
 import type { PermissionRequest } from '../contracts/types.js';
 import { projectSlug } from '../kernel/project-slug.js';
 import { isNativeShell, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
@@ -127,7 +127,17 @@ export interface PermissionContext {
   fullWorkstream?: boolean;
   limited?: boolean;
   readOnly?: boolean;
+  monitorProbe?: boolean;
+  monitorPlatform?: string;
   lookup?: ActionLookup;
+}
+
+const MONITOR_CMD_RE = /^\[ -f "\/work\/tools\/([a-zA-Z0-9._/-]+)" \] && (?:node|python3|sh) "\/work\/tools\/\1"$/;
+function isRegisteredMonitorCommand(req: PermissionRequest): boolean {
+  const raw = req.rawInput && typeof req.rawInput === 'object' ? (req.rawInput as Record<string, unknown>) : null;
+  if (!raw || typeof raw.command !== 'string') return false;
+  const m = MONITOR_CMD_RE.exec(raw.command.trim());
+  return Boolean(m && !m[1].split('/').some((seg) => !seg || seg === '.' || seg === '..'));
 }
 export interface PermissionVerdict extends RuleMatch {
   reason: string | null;
@@ -140,6 +150,9 @@ export interface PermissionVerdict extends RuleMatch {
 export function decideTaskPermission(req: PermissionRequest, ctx: PermissionContext = {}): PermissionVerdict {
   const tool = internalToolName(req.toolName);
   const target = operationTarget(ctx.scopeId ?? 'main', tool, req, ctx.lookup);
+  if (tool === 'kith_sandbox_exec' && ctx.monitorProbe && ctx.monitorPlatform && !target.platform) {
+    target.platform = platformId(ctx.monitorPlatform);
+  }
   function evaluate(items: { rule: Rule; reason: string }[], effect: boolean, name?: InternalToolName): PermissionVerdict {
     const facts = { ...target, rules: [...new Set(items.map(row => row.rule))],
       full: ctx.fullWorkstream, limited: ctx.limited, readOnly: ctx.readOnly };
@@ -177,6 +190,9 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     }
     if (entry.access === 'guarded' && 'reason' in entry) {
       if (tool === 'kith_sandbox_exec' && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
+      if (tool === 'kith_sandbox_exec' && ctx.monitorProbe && isRegisteredMonitorCommand(req)) {
+        return evaluate([{ rule: 'publicRead', reason: '定时只读巡检脚本' }], false, tool);
+      }
       const network = tool === 'kith_sandbox_exec' && raw?.allowNetwork;
       return decide(category, entry.reason + (network ? '（启用网络）' : ''), tool);
     }

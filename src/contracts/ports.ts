@@ -169,6 +169,8 @@ export interface SandboxExecRequest {
   image?: string;
   readOnlyMounts?: SandboxMount[];
   env?: Record<string, string>;
+  scopeId?: string;
+  monitorPlatform?: string;
 }
 
 export interface SandboxExecResult {

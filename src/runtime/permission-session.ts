@@ -21,13 +21,20 @@ export interface PermissionServices {
 export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['autonomy']) {
   const scopeId = task.scopeId ?? 'main';
   const work = task.kind === 'workstream-step';
-  const payload = work ? JSON.parse(task.payloadJson) : {};
+  const payload = work || task.kind === 'system-sandbox' ? JSON.parse(task.payloadJson || '{}') : {};
   const current = autonomy ? autonomy(scopeId) : payload.autonomy;
   const full = work
     ? restrictAutonomy(payload.autonomy, current) === 'full'
     : Boolean(scopeId !== 'main' && autonomy && current === 'full');
-  return { scopeId, fullWorkstream: full, limited: work ? !full : scopeId !== 'main' && current !== 'full',
-    readOnly: payload.recoveryMode === 'reconcile_readonly' };
+  const monitorPlatform = typeof payload.monitorPlatform === 'string' && payload.monitorPlatform.trim()
+    ? payload.monitorPlatform.trim()
+    : undefined;
+  return {
+    scopeId, fullWorkstream: full, limited: work ? !full : scopeId !== 'main' && current !== 'full',
+    readOnly: payload.recoveryMode === 'reconcile_readonly',
+    monitorProbe: task.kind === 'system-sandbox' && payload.systemSource === 'monitor',
+    monitorPlatform,
+  };
 }
 
 // A settings change invalidates temporary grants even before the task is finished.

@@ -46,13 +46,21 @@ export async function runCsdnProbe({ username, cursor = parseCursor(), fetchImpl
   );
   const articles = Array.isArray(listData?.data?.list) ? listData.data.list : [];
   const seen = new Set(Array.isArray(cursor.seenIds) ? cursor.seenIds.map(String) : []);
+  const prevCounts = cursor.counts && typeof cursor.counts === 'object' ? cursor.counts : {};
   const initialized = Boolean(cursor.initialized);
   const nextSeen = new Set(seen);
+  const nextCounts = {};
   const events = [];
+  let commentFetches = 0;
 
   for (const art of articles.slice(0, 12)) {
     const articleId = String(art.articleId || '');
     if (!articleId) continue;
+    const count = typeof art.commentCount === 'number' ? art.commentCount : undefined;
+    if (count !== undefined) nextCounts[articleId] = count;
+    if (count === 0 || (initialized && count !== undefined && count <= Number(prevCounts[articleId] ?? 0))) continue;
+    if (fetchImpl === fetchJson && commentFetches > 0) await new Promise((r) => setTimeout(r, 300));
+    commentFetches += 1;
     const cmtData = await fetchImpl(
       `https://blog.csdn.net/phoenix/web/v1/comment/list/${encodeURIComponent(articleId)}?page=1&size=20`,
       art.url || `https://blog.csdn.net/${user}/article/details/${articleId}`
@@ -86,7 +94,7 @@ export async function runCsdnProbe({ username, cursor = parseCursor(), fetchImpl
     }
   }
 
-  const nextCursor = JSON.stringify({ initialized: true, seenIds: [...nextSeen].slice(-300) });
+  const nextCursor = JSON.stringify({ initialized: true, seenIds: [...nextSeen].slice(-300), counts: nextCounts });
   return {
     ok: true,
     changed: events.length > 0,

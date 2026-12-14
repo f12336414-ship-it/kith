@@ -24,7 +24,12 @@ export class SystemSandbox {
     const now = new Date().toISOString();
     const task: TaskRecord = {
       id, kind: 'system-sandbox', title: source === 'doctor' ? 'Sandbox health check' : 'Workstream monitor',
-      status: 'queued', queueProfile: 'workspace', sideEffect: true, payloadJson: '{}',
+      scopeId: req.scopeId,
+      status: 'queued', queueProfile: 'workspace', sideEffect: source !== 'monitor',
+      payloadJson: JSON.stringify({
+        systemSource: source,
+        ...(req.monitorPlatform ? { monitorPlatform: req.monitorPlatform } : {}),
+      }),
       resourceKeys: ['system:sandbox'], idempotencyKey: id, createdAt: now, updatedAt: now,
     };
     const onAbort = () => { void this.cancel(id).catch(() => undefined); };

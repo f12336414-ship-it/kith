@@ -154,6 +154,7 @@ export class WorkstreamMonitorRunner {
       timeoutMs: 15_000,
       allowNetwork: Boolean(ws.monitorNetwork),
       image: resolved.image,
+      scopeId: 'ws:' + ws.slug,
       readOnlyMounts: [
         { hostDir: path.join(workspaceRoot, 'tools'), containerDir: '/work/tools' },
         { hostDir: path.join(workspaceRoot, 'artifacts'), containerDir: '/work/artifacts' },

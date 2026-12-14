@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { SettingsStore } from '../dist/adapters/config/settings-store.js';
+import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { runBuiltinEmailMonitor } from '../dist/runtime/builtin-email-monitor.js';
@@ -11,9 +13,12 @@ import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import { MonitorCoordinator } from '../dist/runtime/monitor-coordinator.js';
 import { EventRouter } from '../dist/runtime/event-router.js';
+import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
 import { buildBusinessHealth } from '../dist/runtime/service-health.js';
 import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
+import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
@@ -21,6 +26,7 @@ import { WorkstreamService } from '../dist/runtime/workstream-service.js';
 import { runCsdnProbe } from '../scripts/monitors/blog-csdn-comments.mjs';
 import { runJuejinProbe } from '../scripts/monitors/blog-juejin-comments.mjs';
 import { runCnblogsProbe } from '../scripts/monitors/blog-cnblogs-comments.mjs';
+import { until } from './wait-for.mjs';
 
 function withTempWs(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-evt-arch-'));
@@ -352,4 +358,134 @@ test('9-10: Priority preemption + aging, cross-workstream permission boundary, a
       assert.ok(okPlan.plan.id.startsWith('plan_'));
     } finally { env.close(); }
   });
+});
+
+test('11: System L2 monitor probes follow publicRead policy without sandbox prompt; non-monitor & LLM sandbox keep sandbox ask', async () => {
+  await withTempWs(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const settings = new SettingsStore(ws);
+    const bus = new EventBus();
+    const locks = new ResourceLockManager(store.locks, 5000);
+    const gate = new TaskApprovalGate(
+      store.tasks, store.approvals, locks, { notify: async () => {} }, bus, ws, undefined,
+      { getPolicy: () => settings.get().approvals, savePolicy: (approvals) => settings.update({ approvals }) }
+    );
+    const sandboxCalls = [];
+    const manager = new TaskLaneManager({
+      workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks, approvalGate: gate,
+      engine: { name: 'stub', async createSession() { throw new Error('unused'); } },
+      sandbox: {
+        name: 'stub-sbx',
+        async exec(req) {
+          sandboxCalls.push(req);
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true, changed: false, events: [] }), stderr: '', timedOut: false };
+        },
+      },
+      capabilityServer: { getMcpServerConfig: () => ({}) },
+      externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
+      skills: { readSkill: () => null },
+      memory: { upsertLesson() {}, listLessons: () => [], readCore: () => '' },
+      billing: { record() {} },
+      maintenance: store.maintenance,
+      notifier: { notify: async () => {} },
+      eventBus: bus,
+    });
+    const validCmd = '[ -f "/work/tools/monitors/blog-juejin-comments.mjs" ] && node "/work/tools/monitors/blog-juejin-comments.mjs"';
+    const baseReq = {
+      workspaceRoot: ws,
+      workDir: path.join(ws, 'sandbox', 'workstreams', 'blog-ops', 'monitor'),
+      command: validCmd,
+      timeoutMs: 20_000,
+      allowNetwork: true,
+      scopeId: 'ws:blog-ops',
+      monitorPlatform: 'juejin',
+    };
+
+    try {
+      // 1. Default publicRead='allow': system monitor runs with 0 pending approvals
+      const okRes = await manager.runSystemSandbox(baseReq, 'monitor');
+      assert.equal(okRes.exitCode, 0);
+      assert.equal(sandboxCalls.length, 1);
+      assert.equal(store.approvals.listPending().length, 0);
+
+      // 2. Target policy publicRead='deny' on ws:blog-ops/juejin denies without prompting
+      const denyPolicy = structuredClone(DEFAULT_APPROVALS);
+      denyPolicy.targets = [{ scopeId: 'ws:blog-ops', platform: 'juejin', rules: { publicRead: 'deny' } }];
+      settings.update({ approvals: denyPolicy });
+      await assert.rejects(manager.runSystemSandbox(baseReq, 'monitor'), /denied/i);
+      assert.equal(sandboxCalls.length, 1);
+      assert.equal(store.approvals.listPending().length, 0);
+
+      // 3. Global publicRead='ask' pauses for human approval with rule='publicRead'
+      const askPolicy = structuredClone(DEFAULT_APPROVALS);
+      askPolicy.defaults.publicRead = 'ask';
+      settings.update({ approvals: askPolicy });
+      const askRun = manager.runSystemSandbox(baseReq, 'monitor');
+      const pendingAsk = () => gate.listPending()[0];
+      await until(pendingAsk);
+      assert.equal(pendingAsk().explanation.rule, 'publicRead');
+      assert.equal(pendingAsk().explanation.scopeId, 'ws:blog-ops');
+      await manager.resolveApproval(pendingAsk().id, 'approved');
+      const askRes = await askRun;
+      assert.equal(askRes.exitCode, 0);
+      assert.equal(sandboxCalls.length, 2);
+
+      // Restore default policy
+      settings.update({ approvals: structuredClone(DEFAULT_APPROVALS) });
+
+      // 4. Non-monitor command via runSystemSandbox(..., 'monitor') MUST still require mandatory 'sandbox' approval
+      for (const badCmd of ['echo hi', `${validCmd}; echo hi`]) {
+        const badRun = manager.runSystemSandbox({ ...baseReq, command: badCmd }, 'monitor');
+        await until(pendingAsk);
+        assert.equal(pendingAsk().explanation.rule, 'sandbox');
+        await manager.resolveApproval(pendingAsk().id, 'denied');
+        await assert.rejects(badRun, /denied/i);
+      }
+
+      // 5. Regular LLM kith_sandbox_exec (even with identical valid monitor command) MUST require mandatory 'sandbox'
+      const llmVerdict = decideTaskPermission({
+        sessionId: 't1',
+        toolName: 'kith_sandbox_exec',
+        kind: 'other',
+        title: 'kith_sandbox_exec',
+        rawInput: { command: validCmd, allowNetwork: true },
+        options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow once' }],
+      }, { scopeId: 'ws:blog-ops', policy: structuredClone(DEFAULT_APPROVALS) });
+      assert.equal(llmVerdict.rule, 'sandbox');
+      assert.equal(llmVerdict.decision, 'ask');
+    } finally {
+      await manager.dispose();
+      store.close();
+    }
+  });
+
+  // 6. runCsdnProbe skips comment list fetches when commentCount === 0, then fetches when count increases to 1
+  const calls0 = [];
+  const baseCsdn = await runCsdnProbe({
+    username: 'me',
+    fetchImpl: async (url) => {
+      calls0.push(url);
+      return { data: { list: [{ articleId: 201, title: 'Zero', commentCount: 0, url: 'https://blog.csdn.net/me/article/details/201' }] } };
+    },
+  });
+  assert.equal(baseCsdn.ok, true);
+  assert.equal(baseCsdn.changed, false);
+  assert.equal(calls0.length, 1);
+
+  const calls1 = [];
+  const nextCsdn = await runCsdnProbe({
+    username: 'me',
+    cursor: JSON.parse(baseCsdn.cursor),
+    fetchImpl: async (url) => {
+      calls1.push(url);
+      if (url.includes('get-business-list')) {
+        return { data: { list: [{ articleId: 201, title: 'Zero', commentCount: 1, url: 'https://blog.csdn.net/me/article/details/201' }] } };
+      }
+      return { data: { list: [{ info: { commentId: '99', userName: 'reader', nickName: 'Reader', content: 'hi!' } }] } };
+    },
+  });
+  assert.equal(calls1.length, 2);
+  assert.equal(nextCsdn.changed, true);
+  assert.equal(nextCsdn.events.length, 1);
+  assert.equal(nextCsdn.events[0].businessKey, 'csdn:comment:99');
 });
