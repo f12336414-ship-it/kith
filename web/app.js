@@ -402,12 +402,20 @@ async function refreshStatus() {
   }
 
   const durSec = ((usage.totalDurationMs || 0) / 1000).toFixed(1);
+  const totalTokens = (usage.totalInputTokens || 0) + (usage.totalOutputTokens || 0);
+  const subTokens = (usage.subscriptionInputTokens || 0) + (usage.subscriptionOutputTokens || 0);
+  const apiTokens = (usage.apiInputTokens || 0) + (usage.apiOutputTokens || 0);
   $('usage-cards').innerHTML = [
     { label: '累计对话与任务', val: usage.totalCalls || 0 },
     { label: '工具调用次数', val: usage.totalToolCalls || 0 },
-    { label: 'Token 消耗 (API)', val: (usage.totalInputTokens || 0) + (usage.totalOutputTokens || 0) },
+    {
+      label: 'Token 消耗',
+      val: totalTokens.toLocaleString(),
+      sub: `订阅 ${subTokens.toLocaleString()} · API ${apiTokens.toLocaleString()}`,
+      title: `输入 ${(usage.totalInputTokens || 0).toLocaleString()} / 输出 ${(usage.totalOutputTokens || 0).toLocaleString()}`,
+    },
     { label: '累计运行耗时', val: `${durSec}s` },
-  ].map((c) => `<div class="stat-card"><span>${c.label}</span><strong>${c.val}</strong></div>`).join('');
+  ].map((c) => `<div class="stat-card"${c.title ? ` title="${escapeHtml(c.title)}"` : ''}><span>${c.label}</span><strong>${c.val}</strong>${c.sub ? `<small class="stat-sub">${escapeHtml(c.sub)}</small>` : ''}</div>`).join('');
 }
 
 let latestLoginRequests = [];

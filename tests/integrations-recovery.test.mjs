@@ -248,7 +248,7 @@ test('Langfuse treats acknowledged, partially rejected and fully rejected trace 
   assert.deepEqual(await observer.recordTurnTrace(trace), { exported: false, error: 'OTLP rejected 2 of 2 spans.' });
 });
 
-test('usage summary counts only API tokens alongside both engines’ execution totals', (t) => {
+test('usage summary aggregates all tokens and separates API vs subscription totals', (t) => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(SCHEMA_SQL);
@@ -256,8 +256,12 @@ test('usage summary counts only API tokens alongside both engines’ execution t
   usage.record({ lane: 'chat', engine: 'acp:stub', billingMode: 'acp_subscription', inputTokens: 90, outputTokens: 30, toolCalls: 1, durationMs: 8 });
   usage.record({ lane: 'chat', engine: 'api:stub', billingMode: 'api_token', inputTokens: 40, outputTokens: 10, toolCalls: 1, durationMs: 12 });
   const totals = usage.summary();
-  assert.equal(totals.totalInputTokens, 40);
-  assert.equal(totals.totalOutputTokens, 10);
+  assert.equal(totals.totalInputTokens, 130);
+  assert.equal(totals.totalOutputTokens, 40);
+  assert.equal(totals.apiInputTokens, 40);
+  assert.equal(totals.apiOutputTokens, 10);
+  assert.equal(totals.subscriptionInputTokens, 90);
+  assert.equal(totals.subscriptionOutputTokens, 30);
   assert.equal(totals.totalToolCalls, 2);
   assert.equal(totals.totalCalls, 2);
   assert.equal(totals.totalDurationMs, 20);

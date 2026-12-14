@@ -173,6 +173,10 @@ export interface UsageSummary {
   totalCalls: number;
   totalInputTokens: number;
   totalOutputTokens: number;
+  apiInputTokens: number;
+  apiOutputTokens: number;
+  subscriptionInputTokens: number;
+  subscriptionOutputTokens: number;
   totalTurns: number;
   totalToolCalls: number;
   totalDurationMs: number;
