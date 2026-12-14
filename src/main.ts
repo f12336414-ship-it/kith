@@ -127,7 +127,7 @@ async function bootstrap(): Promise<void> {
     if (!ws) throw new Error('工位不存在');
     return browsers.get(ws.browserProfile);
   };
-  const loginPrompts = new LoginPromptManager(forScope, secrets, notifier, eventBus, undefined, settings);
+  const loginPrompts = new LoginPromptManager(forScope, secrets, notifier, eventBus, undefined, settings, (site) => workstreamRuntime.hasLoginWaiter(site));
   const chatContext = new ChatContextManager({
     messageRepo: storage.messages, maintenance: storage.maintenance,
     workstreams,
@@ -210,9 +210,7 @@ async function bootstrap(): Promise<void> {
   const authService = new AuthService({
     settings, secrets, oauth: oauthManager,
     inspector: { inspectAuthStatus: (cfg, home) => inspectAuthStatus(cfg, secrets.modelKeys, undefined, home), probeUpstreamNetwork },
-    onSecretChanged: (key) => {
-      if (key === (settings.get().im.qqBot?.appSecretName || 'QQBOT_APP_SECRET')) void qqBotChannel.reload();
-    },
+    onSecretChanged: (key) => { if (key === (settings.get().im.qqBot?.appSecretName || 'QQBOT_APP_SECRET')) void qqBotChannel.reload(); loginPrompts.syncSecretSaved(key); },
   });
   const taskLane = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
@@ -262,15 +260,15 @@ async function bootstrap(): Promise<void> {
         ingestWorkstreamEvent: (slug, input) => workstreamRuntime.ingestEvent(slug, input),
       },
     }),
-    createOpsRoutes({
-      proactive, evolution, billing, getStatus, maintenance: storage.maintenance,
-      archive: storage.archive, doctor, backup, observability, observabilityUi,
-    }),
+    createOpsRoutes({ proactive, evolution, billing, getStatus, maintenance: storage.maintenance, archive: storage.archive, doctor, backup, observability, observabilityUi }),
     createModelRoutes(models),
     createAuthSettingsRoutes({
       settings, auth: authService, externalMcps, localTools, previewPolicy: (...args) => review.preview(...args),
       updateSettings: patch => updateRuntimeSettings(patch, { settings, chatLane, signalWatcher, qqBotChannel, weixinChannel }),
-      verifyBrowserSites: (ensure) => probeBrowserSiteSessions({ launcher: browserLauncher, settings, secrets, ensureBrowser: ensure }),
+      verifyBrowserSites: async (ensure) => {
+        const r = await probeBrowserSiteSessions({ launcher: browserLauncher, settings, secrets, ensureBrowser: ensure });
+        loginPrompts.syncVerifiedSites(r.items); return r;
+      },
       onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },
     }),
     createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: emailService }),

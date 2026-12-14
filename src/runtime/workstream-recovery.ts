@@ -281,14 +281,16 @@ export function resolveWaitWakeAt(
 }
 
 export function matchesLoginWait(ws: WorkstreamMetaRow, site: string, scopeId?: string): boolean {
-  if (scopeId && scopeId !== `ws:${ws.slug}`) return false;
+  if (scopeId && scopeId !== 'main' && scopeId !== `ws:${ws.slug}`) return false;
   if (!ws.waitFor) return false;
   const wf = ws.waitFor.toLowerCase();
   const s = site.toLowerCase();
+  const canonSite = platformName(site).toLowerCase();
   if (wf === 'login') return true;
   if (!wf.startsWith('login')) return false;
   const target = wf.replace(/^login:?/, '').trim();
-  return Boolean(target && (s.includes(target) || target.includes(s)))
+  const canonTarget = target ? platformName(target).toLowerCase() : '';
+  return Boolean(target && (s.includes(target) || target.includes(s) || (canonTarget && canonSite === canonTarget)))
     || ws.keywords.some((k) => s.includes(k))
-    || ws.platforms.some((p) => s.includes(p.toLowerCase()));
+    || ws.platforms.some((p) => { const pl = p.toLowerCase(); return s.includes(pl) || pl === canonSite; });
 }

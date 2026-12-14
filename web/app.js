@@ -701,7 +701,7 @@ const loginModal = initLoginModal({
   closeBtn: $('btn-close-login'),
   api,
   showToast,
-  onChanged: () => Promise.all([refreshApprovals(), workView.refresh(), refreshStatus()]),
+  onChanged: () => Promise.all([refreshApprovals(), workView.refresh(), refreshStatus(), settingsModal.refreshIfOpen?.()]),
   getSites: () => latestSites,
   getScopeId: () => activeScopeId,
 });
@@ -1000,6 +1000,7 @@ function bindSseStream(stream) {
   stream.addEventListener('login.requested', (e) => {
     const rec = JSON.parse(e.data);
     void refreshApprovals();
+    settingsModal.refreshIfOpen?.();
     if (isActiveScopeEvent(rec.scopeId) && !$('settings-dialog').open && !$('preview-dialog').open && !$('login-dialog').open) loginModal.openRequest(rec);
     else showToast(`需要登录 ${rec.site}，请点击顶部横幅`);
   });
@@ -1007,6 +1008,7 @@ function bindSseStream(stream) {
     const d = JSON.parse(e.data);
     loginModal.closeIfMatch(d.id);
     void refreshApprovals();
+    settingsModal.refreshIfOpen?.();
     const label = d.status === 'completed' ? '已完成' : d.status === 'cancelled' ? '已取消' : '已超时';
     showToast(`${d.site} 登录${label}`);
   });

@@ -167,8 +167,8 @@ export async function probeBrowserSiteSessions(deps: {
   const updatedSites = sites.map((site) => {
     const prefix = site.secretPrefix;
     const hasToken = Boolean(deps.secrets.get(`${prefix}_TOKEN`)?.trim());
-    const hasCred = Boolean(deps.secrets.get(`${prefix}_COOKIE`)?.trim() || deps.secrets.get(`${prefix}_PASSWORD`)?.trim());
-    if ((site.authMode === 'token' && hasToken) || hasCred) {
+    const hasCookie = Boolean(deps.secrets.get(`${prefix}_COOKIE`)?.trim());
+    if ((site.authMode === 'token' && hasToken) || hasCookie) {
       items.push({ id: site.id, name: site.name, url: site.url, authMode: site.authMode, status: 'token_configured', loggedIn: true });
       return site;
     }

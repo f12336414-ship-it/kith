@@ -56,19 +56,75 @@ function derivePrefix(name, rawUrl) {
   }
 }
 
-export function renderSitesPane(pane, settings, secrets, { api, showToast, refresh, onOpenLogin }) {
+function canonicalSiteKey(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'cnblogs' || s.includes('博客园')) return 'cnblogs';
+  if (s === 'csdn') return 'csdn';
+  if (s === 'juejin' || s.includes('掘金')) return 'juejin';
+  if (s === 'x' || s === 'twitter') return 'x';
+  if (s === 'douyin' || s.includes('抖音')) return 'douyin';
+  if (s.includes('github')) return 'github';
+  if (s.includes('gitee')) return 'gitee';
+  return s;
+}
+
+function siteMatchesName(site, candidate) {
+  const a = canonicalSiteKey(site.name);
+  const b = canonicalSiteKey(candidate);
+  const id = canonicalSiteKey(site.id);
+  const prefix = canonicalSiteKey(site.secretPrefix);
+  return Boolean(b && (a === b || id === b || prefix === b || a.includes(b) || b.includes(a)));
+}
+
+export function renderSitesPane(pane, settings, secrets, { api, showToast, refresh, onOpenLogin, loginRequests = [], workstreams = [] }) {
   const sites = Array.isArray(settings.sites) ? settings.sites : [];
   const secMap = Object.fromEntries((secrets || []).map((s) => [s.key, s]));
   const existingOrigins = new Set(sites.map((s) => { try { return new URL(s.url).origin; } catch { return ''; } }).filter(Boolean));
   const existingIds = new Set(sites.map((s) => s.id));
 
-  const siteStatus = (s) => {
+  const siteSyncInfo = (s) => {
+    let origin = '';
+    try { origin = new URL(s.url).origin; } catch {}
+    const pendingReq = loginRequests.find((r) => {
+      try { if (origin && new URL(r.url).origin === origin) return true; } catch {}
+      return (s.secretPrefix && r.secretPrefix === s.secretPrefix) || siteMatchesName(s, r.site);
+    }) || null;
+    const blockedWs = workstreams.filter((w) => {
+      if (w.status !== 'active') return false;
+      if (w.waitFor?.toLowerCase().startsWith('login') && siteMatchesName(s, w.waitFor.replace(/^login:?/i, ''))) return true;
+      return w.diagnosis?.code === 'login_required' && (w.diagnosis.platforms || []).some((p) => siteMatchesName(s, p));
+    });
+    return { pendingReq, blockedWs };
+  };
+
+  const siteStatus = (s, { pendingReq, blockedWs }) => {
     const hasTok = secMap[`${s.secretPrefix}_TOKEN`]?.configured;
-    const hasCred = secMap[`${s.secretPrefix}_COOKIE`]?.configured || secMap[`${s.secretPrefix}_PASSWORD`]?.configured;
-    if (hasTok) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Token' };
-    if (hasCred) return { cls: 'badge-ok', icon: ICONS.check, text: '已存凭据' };
-    if (s.lastVerifiedAt) return { cls: 'badge-ok', icon: ICONS.check, text: `已登录 · ${formatShortTime(s.lastVerifiedAt)}` };
-    return { cls: 'badge-warn', icon: ICONS.alert, text: '待登录' };
+    const hasCookie = secMap[`${s.secretPrefix}_COOKIE`]?.configured;
+    const hasPwd = secMap[`${s.secretPrefix}_PASSWORD`]?.configured;
+    if (pendingReq || blockedWs.length > 0) {
+      const wsNames = blockedWs.map((w) => w.title).join('、');
+      const alertReason = pendingReq?.reason || blockedWs[0]?.diagnosis?.cause || blockedWs[0]?.waitReason || '关联工位正在等待重新登录';
+      return {
+        cls: 'badge-danger', icon: ICONS.alert, text: '需重新登录', needAction: true,
+        credTag: hasPwd ? '已存账密' : '',
+        alert: wsNames ? `等待恢复工位：${wsNames} · ${alertReason}` : alertReason,
+      };
+    }
+    if (s.authMode === 'token') {
+      if (hasTok) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Token' };
+      if (hasCookie) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Cookie' };
+      if (s.lastVerifiedAt) return { cls: 'badge-ok', icon: ICONS.check, text: `已登录 · ${formatShortTime(s.lastVerifiedAt)}` };
+      return { cls: 'badge-warn', icon: ICONS.alert, text: '待配置 / 登录', needAction: true };
+    }
+    if (hasCookie) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Cookie' };
+    if (s.lastVerifiedAt) {
+      return { cls: 'badge-ok', icon: ICONS.check, text: `浏览器已登录 · ${formatShortTime(s.lastVerifiedAt)}`, credTag: hasPwd ? '已存账密' : '' };
+    }
+    return {
+      cls: 'badge-warn', icon: ICONS.alert, text: '待浏览器登录', needAction: true,
+      credTag: hasPwd ? '已存账密，需浏览器登录' : '',
+    };
   };
 
   const groups = ['代码托管', '技术 / 图文媒体', '社交 / 视频媒体'];
@@ -89,8 +145,8 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
     `;
   }).join('');
 
-  const needsLoginCount = sites.filter((s) => siteStatus(s).text === '待登录').length;
-  const summaryText = needsLoginCount > 0 ? `共 ${sites.length} 个站点 · 待登录 ${needsLoginCount} 个` : `共 ${sites.length} 个站点`;
+  const needsLoginCount = sites.filter((s) => siteStatus(s, siteSyncInfo(s)).needAction).length;
+  const summaryText = needsLoginCount > 0 ? `共 ${sites.length} 个站点 · 待处理 ${needsLoginCount} 个` : `共 ${sites.length} 个站点`;
 
   pane.innerHTML = `
     <div class="site-card-head">
@@ -99,7 +155,8 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
     </div>
     <div class="site-list">
       ${sites.length === 0 ? '<p class="muted small">尚未配置站点，可从下方模板或自定义表单添加。</p>' : sites.map((s, idx) => {
-        const st = siteStatus(s);
+        const sync = siteSyncInfo(s);
+        const st = siteStatus(s, sync);
         const panelId = `site-cred-panel-${idx}`;
         const tokId = `site-tok-${idx}`;
         const usrId = `site-usr-${idx}`;
@@ -112,14 +169,16 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
                 <strong>${escapeHtml(s.name)}</strong>
                 <span class="badge-pill">${s.authMode === 'token' ? 'Token 优先' : '浏览器登录'}</span>
                 <span class="badge-pill ${st.cls}">${st.icon}<span>${escapeHtml(st.text)}</span></span>
+                ${st.credTag ? `<span class="badge-pill">${escapeHtml(st.credTag)}</span>` : ''}
               </div>
               <div class="row-actions">
-                <button type="button" class="btn btn-sm btn-primary" data-site-open="${escapeHtml(s.id)}">打开 / 登录</button>
+                <button type="button" class="btn btn-sm btn-primary" data-site-open="${escapeHtml(s.id)}">${sync.pendingReq || sync.blockedWs.length ? '立即处理登录' : '打开 / 登录'}</button>
                 <button type="button" class="btn btn-sm" aria-expanded="false" aria-controls="${panelId}" data-site-cred-btn="${panelId}">配 Token / 凭据</button>
                 <button type="button" class="btn btn-sm btn-danger" data-site-del="${escapeHtml(s.id)}">删除</button>
               </div>
             </div>
             <div class="site-url">${escapeHtml(s.url)}</div>
+            ${st.alert ? `<div class="field-hint" style="color:#f87171">${escapeHtml(st.alert)}</div>` : ''}
             ${s.note ? `<div class="field-hint">${escapeHtml(s.note)}</div>` : ''}
             <div id="${panelId}" class="hidden">
               <form class="site-inline-form stack-form" method="POST" action="/api/secrets" aria-label="配置 ${escapeHtml(s.name)} 凭据">
@@ -257,13 +316,20 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
     btn.addEventListener('click', async () => {
       const s = sites.find((item) => item.id === btn.dataset.siteOpen);
       if (!s) return;
+      const sync = siteSyncInfo(s);
+      if (sync.pendingReq) {
+        onOpenLogin?.(sync.pendingReq);
+        return;
+      }
+      const origLabel = btn.textContent;
       btn.disabled = true;
       btn.textContent = '正在拉起...';
       try {
+        const scopeId = sync.blockedWs[0] ? `ws:${sync.blockedWs[0].slug}` : 'main';
         const { result } = await api('/api/login-requests', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ site: s.name, url: s.url, reason: `打开并登录 ${s.name}`, secretPrefix: s.secretPrefix }),
+          body: JSON.stringify({ site: s.name, url: s.url, reason: `打开并登录 ${s.name}`, secretPrefix: s.secretPrefix, scopeId }),
         });
         const listRes = await api('/api/login-requests');
         const found = (listRes.requests || []).find((r) => r.id === result.requestId);
@@ -272,7 +338,7 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
         showToast(`打开失败：${err.message}`);
       } finally {
         btn.disabled = false;
-        btn.textContent = '打开 / 登录';
+        btn.textContent = origLabel || '打开 / 登录';
       }
     });
   });

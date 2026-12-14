@@ -364,7 +364,7 @@ test('probeBrowserSiteSessions clears stale badges, preserves tokens, and wires 
       update: (patch) => { current = { ...current, ...patch }; return current; },
       detectAcpClis: () => [],
     };
-    const secrets = { get: (k) => (k === 'GITHUB_TOKEN' ? 'tok-ok' : undefined), pick: () => ({}), set: () => undefined, remove: () => undefined, listMasked: () => [] };
+    const secrets = { get: (k) => (k === 'GITHUB_TOKEN' ? 'tok-ok' : k === 'X_PASSWORD' ? 'pw-not-session' : undefined), pick: () => ({}), set: () => undefined, remove: () => undefined, listMasked: () => [] };
     const launcher = { cdpUrl: cdp.cdpUrl, isRunning: async () => true, ensureRunning: async () => true, openUrl: async () => ({ launched: true, alreadyRunning: true, cdpUrl: cdp.cdpUrl, message: 'ok' }) };
 
     const report = await probeBrowserSiteSessions({ launcher, settings, secrets });

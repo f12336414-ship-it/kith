@@ -3,23 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { DEFAULT_CHAT_SCOPE, normalizeScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { BrowserLauncherPort, NotifierPort, SecretsPort, SettingsPort } from '../contracts/ports.js';
-import type {
-  LoginCompleteInput,
-  LoginRequestInput,
-  LoginRequestRecord,
-  LoginResolveResult,
-} from '../contracts/runtime-types.js';
+import type { LoginCompleteInput, LoginRequestInput, LoginRequestRecord, LoginResolveResult } from '../contracts/runtime-types.js';
 import type { SiteBinding } from '../contracts/settings-types.js';
 
 export function formatBoundSitesSummary(sites: SiteBinding[], hasSecret: (key: string) => boolean): string {
   if (!sites.length) return 'none';
-  return sites
-    .map((s) => {
-      const hasCred = ['TOKEN', 'COOKIE', 'PASSWORD'].some((suf) => hasSecret(`${s.secretPrefix}_${suf}`));
-      const status = hasCred ? '(已存凭据)' : s.lastVerifiedAt ? '(已浏览器登录)' : '(待登录)';
-      return `${s.name}[${s.authMode}]=${s.url}${status}`;
-    })
-    .join('; ');
+  return sites.map((s) => {
+    const hasCred = ['TOKEN', 'COOKIE', 'PASSWORD'].some((suf) => hasSecret(`${s.secretPrefix}_${suf}`));
+    return `${s.name}[${s.authMode}]=${s.url}${hasCred ? '(已存凭据)' : s.lastVerifiedAt ? '(已浏览器登录)' : '(待登录)'}`;
+  }).join('; ');
 }
 
 interface PendingEntry {
@@ -57,8 +49,34 @@ export class LoginPromptManager {
     private readonly notifier: NotifierPort,
     private readonly eventBus: EventBusPort,
     private readonly onUnawaitedComplete?: (record: LoginRequestRecord, result: LoginResolveResult) => void,
-    private readonly settings?: SettingsPort
+    private readonly settings?: SettingsPort,
+    private readonly hasLoginWaiter?: (site: string) => boolean
   ) {}
+
+  private matchesEntry(record: LoginRequestRecord, match: { origin?: string; secretPrefix?: string; site?: string }): boolean {
+    if (match.origin) { try { if (new URL(record.url).origin === match.origin) return true; } catch {} }
+    if (match.secretPrefix && record.secretPrefix === match.secretPrefix) return true;
+    const s = match.site?.trim().toLowerCase();
+    return Boolean(s && (record.site.toLowerCase().includes(s) || s.includes(record.site.toLowerCase())));
+  }
+
+  private resolveMatching(
+    match: { origin?: string; secretPrefix?: string; site?: string },
+    method: 'browser' | 'credentials',
+    note: string,
+    excludeId?: string
+  ): number {
+    let count = 0;
+    for (const entry of [...this.pending.values()]) {
+      if (entry.record.id === excludeId || !this.matchesEntry(entry.record, match)) continue;
+      count++;
+      this.finish(entry, {
+        requestId: entry.record.id, status: 'completed', method,
+        browserConnected: method === 'browser', savedSecretKeys: [], message: note,
+      });
+    }
+    return count;
+  }
 
   browserFor(id: string): BrowserLauncherPort {
     const entry = this.pending.get(id);
@@ -75,21 +93,19 @@ export class LoginPromptManager {
     const scopeId = normalizeScopeId(input.scopeId ?? DEFAULT_CHAT_SCOPE);
     let entry = [...this.pending.values()].find((e) =>
       e.record.scopeId === scopeId && new URL(e.record.url).origin === parsed.origin
-    );
+    ) ?? (scopeId === DEFAULT_CHAT_SCOPE ? [...this.pending.values()].find((e) =>
+      this.matchesEntry(e.record, { origin: parsed.origin, secretPrefix: input.secretPrefix, site: input.site })
+    ) : undefined);
     const created = !entry;
     if (!entry) {
       const browser = typeof this.browser === 'function' ? this.browser(scopeId) : this.browser;
       const record: LoginRequestRecord = {
-        id: `login_${randomUUID().slice(0, 8)}`,
-        scopeId,
-        site: input.site.trim() || parsed.hostname,
-        url: parsed.toString(),
+        id: `login_${randomUUID().slice(0, 8)}`, scopeId,
+        site: input.site.trim() || parsed.hostname, url: parsed.toString(),
         reason: input.reason.trim() || '需要完成网站登录后继续操作',
         secretPrefix: toSecretPrefix(input.site, parsed, input.secretPrefix),
-        cdpUrl: browser.cdpUrl,
-        browserReady: false,
+        cdpUrl: browser.cdpUrl, browserReady: false, status: 'pending',
         browserMessage: '点击「重连 / 切换页面」打开目标站点，或填写可选凭据。',
-        status: 'pending',
         createdAt: new Date().toISOString(),
       };
       entry = { record, browser, waiters: [] };
@@ -99,15 +115,12 @@ export class LoginPromptManager {
     const waited = input.waitForCompletion ? this.waitForEntry(entry, input.timeoutMs) : undefined;
     if (input.autoLaunch !== false && !record.browserReady) await this.launch(entry);
     if (!this.pending.has(record.id)) return waited ?? { requestId: record.id, status: 'cancelled', message: '登录请求已关闭' };
-
     if (created) {
       this.eventBus.emit('login.requested', { ...record });
       void this.notifier.notify(`需要登录 ${record.site}`, record.reason, 'urgent').catch(() => undefined);
     }
     return waited ?? {
-      requestId: record.id,
-      status: 'pending',
-      browserReady: record.browserReady,
+      requestId: record.id, status: 'pending', browserReady: record.browserReady,
       message: `等待用户完成 ${record.site} 登录确认。`,
     };
   }
@@ -166,15 +179,14 @@ export class LoginPromptManager {
         throw err;
       }
       const result = {
-        requestId: id,
-        status: 'completed' as const,
-        method: saved.length > 0 ? 'credentials' as const : 'browser' as const,
-        browserConnected,
-        savedSecretKeys: saved.map(({ key }) => key),
-        note: input.note?.trim() || undefined,
+        requestId: id, status: 'completed' as const, method: saved.length > 0 ? 'credentials' as const : 'browser' as const,
+        browserConnected, savedSecretKeys: saved.map(({ key }) => key), note: input.note?.trim() || undefined,
         message: `${entry.record.site} 登录已完成`,
       };
       this.finish(entry, result);
+      let origin = '';
+      try { origin = new URL(entry.record.url).origin; } catch {}
+      this.resolveMatching({ origin, secretPrefix: entry.record.secretPrefix, site: entry.record.site }, result.method, result.message, id);
       return result;
     } finally {
       entry.completing = false;
@@ -206,6 +218,49 @@ export class LoginPromptManager {
       awaited: waiters.length > 0,
     });
     if (result.status === 'completed' && waiters.length === 0) this.onUnawaitedComplete?.({ ...entry.record }, result);
+  }
+
+  syncVerifiedSites(items: ReadonlyArray<{ name: string; url: string; loggedIn: boolean; status: string }>): string[] {
+    const resolvedSites: string[] = [];
+    for (const item of items) {
+      if (!item.loggedIn) continue;
+      let origin = '';
+      try { origin = new URL(item.url).origin; } catch {}
+      const method = item.status === 'token_configured' ? 'credentials' : 'browser';
+      const resolved = this.resolveMatching({ origin, site: item.name }, method, `${item.name} 登录状态已核验有效`);
+      if (resolved > 0 || this.hasLoginWaiter?.(item.name)) {
+        resolvedSites.push(item.name);
+        if (resolved === 0) {
+          this.eventBus.emit('login.resolved', {
+            id: `sync_${randomUUID().slice(0, 8)}`, site: item.name, url: item.url, scopeId: DEFAULT_CHAT_SCOPE,
+            status: 'completed', method, savedSecretKeys: [], browserConnected: method === 'browser', awaited: false,
+          });
+        }
+      }
+    }
+    return resolvedSites;
+  }
+
+  syncSecretSaved(secretKey: string): boolean {
+    const sites = this.settings?.get().sites ?? [];
+    const matched = sites.find((s) =>
+      secretKey === `${s.secretPrefix}_TOKEN` || secretKey === `${s.secretPrefix}_COOKIE`
+      || (s.authMode === 'token' && secretKey === `${s.secretPrefix}_PASSWORD`)
+    );
+    if (!matched) return false;
+    let origin = '';
+    try { origin = new URL(matched.url).origin; } catch {}
+    const resolved = this.resolveMatching({ origin, secretPrefix: matched.secretPrefix, site: matched.name }, 'credentials', `已保存 ${matched.name} 凭据`);
+    if (resolved > 0 || this.hasLoginWaiter?.(matched.name)) {
+      if (resolved === 0) {
+        this.eventBus.emit('login.resolved', {
+          id: `sec_${randomUUID().slice(0, 8)}`, site: matched.name, url: matched.url, scopeId: DEFAULT_CHAT_SCOPE,
+          status: 'completed', method: 'credentials', savedSecretKeys: [secretKey], browserConnected: false, awaited: false,
+        });
+      }
+      return true;
+    }
+    return false;
   }
 
   cancel(id: string): LoginRequestRecord | null {

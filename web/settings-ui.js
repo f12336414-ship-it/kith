@@ -109,6 +109,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
   let lastDoctor = null;
   let focusModel;
   let cachedState = null;
+  let sitesVerifiedOnOpen = false;
 
   window.addEventListener('storage', (e) => {
     if (e.key === 'color-scheme') {
@@ -119,7 +120,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
 
   function paint(resetScroll = false) {
     if (!cachedState) return;
-    const { settings, secrets, servers, toolsSnapshot, emails, emailPresets } = cachedState;
+    const { settings, secrets, servers, toolsSnapshot, emails, emailPresets, loginRequests, workstreams } = cachedState;
     const prevScrollTop = resetScroll ? 0 : (root.querySelector('#settings-pane')?.scrollTop ?? 0);
     const sysIsDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
     const themeChoice = getThemeChoice();
@@ -152,7 +153,27 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       focusModel = undefined;
     }
     if (activeSection === 'persona') renderPersonaPane(contentEl, settings);
-    if (activeSection === 'sites') renderSitesPane(contentEl, settings, secrets, { api, showToast, refresh: async () => { await render(); await onSettingsApplied?.(); }, onOpenLogin });
+    if (activeSection === 'sites') {
+      renderSitesPane(contentEl, settings, secrets, {
+        api, showToast, refresh: async () => { await render(); await onSettingsApplied?.(); },
+        onOpenLogin, loginRequests, workstreams,
+      });
+      if (!sitesVerifiedOnOpen) {
+        sitesVerifiedOnOpen = true;
+        void api('/api/sites/verify-browser', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ensureBrowser: false }),
+        }).then(async (res) => {
+          if (!res?.browserRunning || !root.isConnected || activeSection !== 'sites') return;
+          const [lr, ws] = await Promise.all([api('/api/login-requests').catch(() => null), api('/api/workstreams').catch(() => null)]);
+          if (!cachedState) return;
+          if (res.settings) cachedState.settings = res.settings;
+          if (lr?.requests) cachedState.loginRequests = lr.requests;
+          if (ws?.workstreams) cachedState.workstreams = ws.workstreams;
+          paint(false);
+          void onSettingsApplied?.();
+        }).catch(() => undefined);
+      }
+    }
     if (activeSection === 'emails') renderEmailsPane(contentEl, emails, emailPresets, settings, { api, showToast, refresh: async () => { await render(); await onSettingsApplied?.(); } });
     if (activeSection === 'secrets') renderSecretsPane(contentEl, secrets);
     if (activeSection === 'mcps') {
@@ -183,13 +204,18 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     focusModel = modelFocus;
     if (typeof initialSection === 'string' && SECTIONS.some((s) => s.id === initialSection)) {
       activeSection = initialSection;
+      sitesVerifiedOnOpen = false;
+    } else if (initialSection !== undefined) {
+      sitesVerifiedOnOpen = false;
     }
-    const [{ settings }, { secrets }, { servers }, toolsSnapshot, emailRes] = await Promise.all([
+    const [{ settings }, { secrets }, { servers }, toolsSnapshot, emailRes, loginRes, wsRes] = await Promise.all([
       api('/api/settings'),
       api('/api/secrets'),
       api('/api/mcps'),
       api('/api/tools').catch(() => null),
       api('/api/emails').catch(() => ({ accounts: [], presets: [] })),
+      api('/api/login-requests').catch(() => ({ requests: [] })),
+      api('/api/workstreams').catch(() => ({ workstreams: [] })),
     ]);
     cachedState = {
       settings,
@@ -198,6 +224,8 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       toolsSnapshot,
       emails: emailRes.accounts || [],
       emailPresets: emailRes.presets || [],
+      loginRequests: loginRes.requests || [],
+      workstreams: wsRes.workstreams || [],
     };
     paint(false);
   }
@@ -544,5 +572,8 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     });
   }
 
-  return { render };
+  return {
+    render,
+    refreshIfOpen: () => { if (document.getElementById('settings-dialog')?.open) void render(); },
+  };
 }
