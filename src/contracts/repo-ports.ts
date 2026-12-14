@@ -142,6 +142,11 @@ export interface MemoryIndexRepo {
     id: string,
     patch: { status: LessonStatus; trials: number; wins: number; fails: number; pinned: boolean; lastOutcomeAt?: string }
   ): LessonRecord | null;
+  applyLessonFeedbackAtomic?(
+    id: string,
+    patch: { status: LessonStatus; trials: number; wins: number; fails: number; pinned: boolean; lastOutcomeAt?: string },
+    dedupe?: { sourceTaskId: string; outcome: 'win' | 'fail' | 'neutral' }
+  ): { applied: boolean; lesson: LessonRecord | null };
   listLessons(scope?: string): LessonRecord[];
   markLessonSuperseded(id: string, supersededBy: string): void;
   deleteLesson(id: string): boolean;
@@ -201,6 +206,8 @@ export interface WorkstreamRepo {
   findSlugByTaskId?(taskId: string): string | null;
   recentRuns(slug: string, limit: number): TaskRecord[];
   runSummary(slug: string): WorkstreamRuns;
+  nextRunIndex?(slug: string): number;
+  getRunSeq?(slug: string): number;
   delete(slug: string): boolean;
 }
 

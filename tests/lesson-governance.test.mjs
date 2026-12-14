@@ -51,7 +51,7 @@ test('Schema v7 preserves legacy verified lessons, supports new defaults, and ro
 
     const upgraded = createSqliteStorage(dbPath, ws);
     assert.equal(upgraded.getSchemaVersion(), LATEST_SCHEMA_VERSION);
-    assert.equal(LATEST_SCHEMA_VERSION, 9);
+    assert.equal(LATEST_SCHEMA_VERSION, 10);
     const legacyRow = upgraded.memory.getLessonById('lesson_legacy');
     assert.ok(legacyRow);
     assert.equal(legacyRow.status, 'verified');
@@ -116,6 +116,7 @@ test('Schema v7 preserves legacy verified lessons, supports new defaults, and ro
     mem2.recordLessonFeedback({ lessonId: structured.id, status: 'retired', byHuman: true, note: 'manual retire' });
     assert.equal(mem2.getLessonById(structured.id).status, 'retired');
     assert.equal(mem2.search('Diagram hook').lessons.length, 0);
+    assert.equal(mem2.search('Diagram hook').memories.length, 0);
     assert.equal(mem2.revertCommit(mem2.listHistory()[0].hash), true);
     const restored = mem2.listLessons('ws:social-ops').find((l) => l.summary === 'Diagram hook');
     assert.equal(restored.status, 'verified');
@@ -352,9 +353,12 @@ test('kith_lesson_feedback and PATCH /api/lessons/:id enforce scope isolation an
       /其他工位/
     );
 
-    // Objective outcomes settle trial -> verified automatically.
+    // Objective outcomes settle trial -> verified automatically across distinct tasks (duplicate taskId is deduplicated).
+    const wsTask2 = tasks.dispatchTask({ kind: 'workstream-step', title: 'WS2', project: 'social-ops', payload: { project: 'social-ops' } }).task;
     await byName.get('kith_lesson_feedback').execute({ lessonId: saved.id, outcome: 'win', note: '200 views' }, { lane: 'task', taskId: wsTask.id });
-    await byName.get('kith_lesson_feedback').execute({ lessonId: saved.id, outcome: 'win', note: '310 views' }, { lane: 'task', taskId: wsTask.id });
+    await byName.get('kith_lesson_feedback').execute({ lessonId: saved.id, outcome: 'win', note: 'duplicate same task' }, { lane: 'task', taskId: wsTask.id });
+    assert.equal(mem.getLessonById(saved.id).status, 'trial');
+    await byName.get('kith_lesson_feedback').execute({ lessonId: saved.id, outcome: 'win', note: '310 views' }, { lane: 'task', taskId: wsTask2.id });
     assert.equal(mem.getLessonById(saved.id).status, 'verified');
 
     // Main user-delegated task CAN pin/retire.

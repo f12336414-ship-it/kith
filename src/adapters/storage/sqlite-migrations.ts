@@ -205,6 +205,33 @@ const MIGRATIONS: SqliteMigration[] = [
       }
     },
   },
+  {
+    version: 10,
+    name: 'harness_run_seq_and_feedback_dedupe',
+    apply(db) {
+      const wsCols = db.prepare('PRAGMA table_info(workstreams);').all() as Array<Record<string, unknown>>;
+      if (!wsCols.some((c) => String(c.name) === 'run_seq')) {
+        db.exec('ALTER TABLE workstreams ADD COLUMN run_seq INTEGER NOT NULL DEFAULT 0;');
+        db.exec(`
+          UPDATE workstreams SET run_seq = COALESCE((
+            SELECT COUNT(*) FROM workstream_runs wr
+            JOIN tasks t ON t.id = wr.task_id
+            WHERE lower(wr.workstream_slug) = lower(workstreams.slug)
+              AND t.kind = 'workstream-step'
+          ), 0);
+        `);
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS lesson_feedback_events (
+          lesson_id TEXT NOT NULL,
+          source_task_id TEXT NOT NULL,
+          outcome TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (lesson_id, source_task_id)
+        );
+      `);
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

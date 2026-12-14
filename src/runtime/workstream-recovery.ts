@@ -260,6 +260,7 @@ export function buildTriggerPayload(
   return {
     project: ws.slug, autonomy, sandboxDir: `sandbox/workstreams/${ws.slug}`,
     burstTurn: opts.burstTurn ?? 0, retryCount: opts.retryCount ?? 0, artifactDir: ws.artifactDir,
+    ...(opts.runIndex ? { runIndex: opts.runIndex } : {}),
     ...(opts.targetPlatforms?.length ? { targetPlatforms: opts.targetPlatforms } : {}),
     ...(opts.recoveryMode ? { recoveryMode: opts.recoveryMode } : {}),
     ...(opts.halfOpenAttempt ? { halfOpenAttempt: opts.halfOpenAttempt } : {}),

@@ -7,6 +7,9 @@ import type {
   IngestEventInput,
 } from '../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
+import { platformName } from './platform-catalog.js';
+import { parseWorkstreamNextAction } from './workstream-protocol.js';
+import { LOGIN_REQUIRED_RE } from './workstream-recovery.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 
 export interface EventRouterDeps {
@@ -17,7 +20,18 @@ export interface EventRouterDeps {
   notifyUser: (slug: string, title: string, body: string) => void;
 }
 
+export interface CarryEventData {
+  eventIds: string[];
+  events?: unknown[];
+}
+
+export interface EventSettlementResult {
+  retryEventIds: string[];
+  carryData?: CarryEventData;
+}
+
 const MAX_BATCH_SIZE = 5;
+const normPlat = (p?: string): string => (p ? platformName(p).toLowerCase() : '');
 
 function readEventIds(payloadJson: string): string[] {
   try {
@@ -26,6 +40,35 @@ function readEventIds(payloadJson: string): string[] {
     return Array.isArray(ids) ? ids.filter((x): x is string => typeof x === 'string') : [];
   } catch {
     return [];
+  }
+}
+
+export function readStepRunIndex(payloadJson: string): number | undefined {
+  try {
+    const p = JSON.parse(payloadJson) as { runIndex?: unknown };
+    return typeof p.runIndex === 'number' && Number.isFinite(p.runIndex) && p.runIndex > 0
+      ? Math.floor(p.runIndex)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractCarryEventData(payloadJson: string, onlyEventIds?: readonly string[]): CarryEventData | undefined {
+  try {
+    const p = JSON.parse(payloadJson) as { trigger?: { data?: { eventIds?: unknown; events?: unknown } } };
+    const rawIds = p.trigger?.data?.eventIds;
+    if (!Array.isArray(rawIds)) return undefined;
+    const allowed = onlyEventIds ? new Set(onlyEventIds) : null;
+    const eventIds = rawIds.filter((x): x is string => typeof x === 'string' && (!allowed || allowed.has(x)));
+    if (eventIds.length === 0) return undefined;
+    const rawEvents = p.trigger?.data?.events;
+    const events = Array.isArray(rawEvents)
+      ? rawEvents.filter((ev) => Boolean(ev && typeof ev === 'object' && (!allowed || allowed.has(String((ev as { id?: unknown }).id ?? '')))))
+      : undefined;
+    return events?.length ? { eventIds, events } : { eventIds };
+  } catch {
+    return undefined;
   }
 }
 
@@ -109,34 +152,111 @@ export class EventRouter {
     if (eventIds.length > 0) this.deps.events.markDispatched(eventIds, task.id);
   }
 
-  onTaskCompleted(task: TaskRecord, receipt: TaskReceipt): void {
+  private settleVerified(events: readonly EventInboxRecord[], actions: readonly { id: string; status: string; platform: string }[]): void {
+    const confirmed = actions.filter((a) => a.status === 'confirmed');
+    const groups = new Map<string, string[]>();
+    for (const ev of events) {
+      const hit = confirmed.find((a) => !ev.platform || normPlat(a.platform) === normPlat(ev.platform));
+      const key = hit?.id ?? '';
+      const arr = groups.get(key) ?? [];
+      arr.push(ev.id);
+      groups.set(key, arr);
+    }
+    for (const [actionId, ids] of groups) {
+      this.deps.events.resolveByIds(ids, 'verified', undefined, actionId || undefined);
+    }
+  }
+
+  onTaskCompleted(task: TaskRecord, receipt: TaskReceipt, rawOutput?: string): EventSettlementResult {
     const dispatched = this.deps.events.listDispatchedByTask(task.id);
-    if (dispatched.length === 0) return;
+    if (dispatched.length === 0) return { retryEventIds: [] };
     const slug = dispatched[0].targetSlug || (task.scopeId?.startsWith('ws:') ? task.scopeId.slice(3) : '');
+    const actions = this.deps.actionRepo?.listRecent({ taskId: task.id, limit: 20 }) ?? [];
+    const uncertain = actions.filter((a) => a.status === 'reserved' || a.status === 'uncertain');
+    let remaining = dispatched;
 
-    const uncertain = (this.deps.actionRepo?.listRecent({ taskId: task.id, limit: 20 }) ?? [])
-      .filter((a) => a.status === 'reserved' || a.status === 'uncertain');
     if (uncertain.length > 0) {
-      this.deps.events.resolveByTask(task.id, 'needs_check', '外发结果未确认，禁止自动重发', uncertain[0].id);
-      return;
+      const matched = new Map<string, string[]>();
+      let catchAllActionId: string | undefined;
+      for (const actItem of uncertain) {
+        const plat = normPlat(actItem.platform);
+        const hits = plat ? remaining.filter((e) => normPlat(e.platform) === plat) : [];
+        if (hits.length === 0) { catchAllActionId = actItem.id; break; }
+        const list = matched.get(actItem.id) ?? [];
+        for (const h of hits) list.push(h.id);
+        matched.set(actItem.id, list);
+      }
+      if (catchAllActionId) {
+        this.deps.events.resolveByIds(remaining.map((e) => e.id), 'needs_check', '外发结果未确认，禁止自动重发', catchAllActionId);
+        return { retryEventIds: [] };
+      }
+      const handled = new Set<string>();
+      for (const [actId, ids] of matched) {
+        this.deps.events.resolveByIds(ids, 'needs_check', '外发结果未确认，禁止自动重发', actId);
+        for (const id of ids) handled.add(id);
+      }
+      remaining = remaining.filter((e) => !handled.has(e.id));
+      if (remaining.length === 0) return { retryEventIds: [] };
     }
 
-    if (receipt.status === 'done' && !receipt.platformIssues?.length) {
-      this.deps.events.resolveByTask(task.id, 'verified');
+    const act = parseWorkstreamNextAction(rawOutput ?? '');
+    const remIds = remaining.map((e) => e.id);
+    if (receipt.status === 'done') {
+      if (act?.action === 'ask_user') {
+        this.deps.events.resolveByIds(remIds, 'needs_check', `等待人工确认：${act.reason.slice(0, 180)}`);
+        return { retryEventIds: [] };
+      }
+      if (act?.action === 'wait' && act.waitFor === 'user') {
+        this.deps.events.resolveByIds(remIds, 'needs_check', `等待用户回复：${act.reason.slice(0, 180)}`);
+        return { retryEventIds: [] };
+      }
+      if (act?.action === 'wait' && (act.waitFor.startsWith('login') || act.waitFor === 'capability')) {
+        this.deps.events.resolveByIds(remIds, 'queued', `等待环境恢复：${act.reason.slice(0, 180)}`);
+        return { retryEventIds: [] };
+      }
+      if (act?.action === 'continue') {
+        this.deps.events.resolveByIds(remIds, 'queued', `等待下一步续跑：${act.nextGoal.slice(0, 180)}`);
+        return { retryEventIds: remIds, carryData: extractCarryEventData(task.payloadJson, remIds) ?? { eventIds: remIds } };
+      }
+      if (receipt.platformIssues?.length) {
+        const failedPlats = new Set(receipt.platformIssues.map((p) => normPlat(p.platform)).filter(Boolean));
+        const affected = remaining.filter((e) => !e.platform || failedPlats.size === 0 || failedPlats.has(normPlat(e.platform)));
+        const succeeded = remaining.filter((e) => !affected.includes(e));
+        if (succeeded.length > 0) this.settleVerified(succeeded, actions);
+        const loginBlocked = receipt.platformIssues.some((p) => LOGIN_REQUIRED_RE.test(p.detail));
+        const retryable = affected.filter((e) => !loginBlocked && e.attempts < 3);
+        const needCheck = affected.filter((e) => !retryable.includes(e));
+        const issueMsg = receipt.platformIssues.map((p) => `${p.platform}:${p.detail}`).join('；').slice(0, 200);
+        if (needCheck.length > 0) this.deps.events.resolveByIds(needCheck.map((e) => e.id), 'needs_check', issueMsg);
+        if (retryable.length > 0) {
+          const retryIds = retryable.map((e) => e.id);
+          this.deps.events.resolveByIds(retryIds, 'queued', issueMsg);
+          return { retryEventIds: retryIds, carryData: extractCarryEventData(task.payloadJson, retryIds) ?? { eventIds: retryIds } };
+        }
+        return { retryEventIds: [] };
+      }
+      this.settleVerified(remaining, actions);
       if (slug) this.flushWorkstream(slug);
-      return;
+      return { retryEventIds: [] };
     }
 
-    const retryable = dispatched.some((e) => e.attempts < 3);
     const errText = receipt.summary?.slice(0, 240) || '事件处理失败';
-    if (retryable) {
-      this.deps.events.resolveByTask(task.id, 'queued', errText);
-    } else {
-      this.deps.events.resolveByTask(task.id, 'failed', errText);
-      if (slug) {
-        this.deps.notifyUser(slug, '事件处理多次失败', `连续 ${dispatched[0].attempts} 次处理失败（${dispatched[0].title}）：${errText}`);
+    const loginBlocked = LOGIN_REQUIRED_RE.test(errText);
+    const retryable = remaining.filter((e) => !loginBlocked && e.attempts < 3);
+    const exhausted = remaining.filter((e) => !retryable.includes(e));
+    if (exhausted.length > 0) {
+      const termStatus = loginBlocked ? 'needs_check' : 'failed';
+      this.deps.events.resolveByIds(exhausted.map((e) => e.id), termStatus, errText);
+      if (!loginBlocked && slug) {
+        this.deps.notifyUser(slug, '事件处理多次失败', `连续 ${exhausted[0].attempts} 次处理失败（${exhausted[0].title}）：${errText}`);
       }
     }
+    if (retryable.length > 0) {
+      const retryIds = retryable.map((e) => e.id);
+      this.deps.events.resolveByIds(retryIds, 'queued', errText);
+      return { retryEventIds: retryIds, carryData: extractCarryEventData(task.payloadJson, retryIds) ?? { eventIds: retryIds } };
+    }
+    return { retryEventIds: [] };
   }
 
   reconcileOnStartup(isTaskActive: (taskId: string) => boolean, slugs: readonly string[]): number {

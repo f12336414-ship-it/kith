@@ -165,6 +165,31 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
     return Number(res.changes) > 0 ? this.getLessonById(id) : null;
   }
 
+  applyLessonFeedbackAtomic(
+    id: string,
+    patch: { status: LessonStatus; trials: number; wins: number; fails: number; pinned: boolean; lastOutcomeAt?: string },
+    dedupe?: { sourceTaskId: string; outcome: 'win' | 'fail' | 'neutral' }
+  ): { applied: boolean; lesson: LessonRecord | null } {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (dedupe?.sourceTaskId) {
+        const res = this.db
+          .prepare('INSERT OR IGNORE INTO lesson_feedback_events (lesson_id, source_task_id, outcome, created_at) VALUES (?, ?, ?, ?)')
+          .run(id, dedupe.sourceTaskId, dedupe.outcome, new Date().toISOString());
+        if (Number(res.changes) === 0) {
+          this.db.exec('COMMIT;');
+          return { applied: false, lesson: this.getLessonById(id) };
+        }
+      }
+      const lesson = this.updateLessonGovernance(id, patch);
+      this.db.exec('COMMIT;');
+      return { applied: Boolean(lesson), lesson };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
+  }
+
   listLessons(scope?: string): LessonRecord[] {
     const rows = scope
       ? (this.db.prepare('SELECT * FROM lessons WHERE scope = ? ORDER BY hit_count DESC, updated_at DESC').all(scope) as Array<Record<string, unknown>>)

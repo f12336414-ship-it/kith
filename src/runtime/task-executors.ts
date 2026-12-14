@@ -137,7 +137,9 @@ export async function executeWorkerTask(
 
     const localTools = deps.getLocalToolsSummary?.().trim();
     const slug = typeof payload.project === 'string' ? payload.project.trim() : '';
-    const runIndex = slug ? (deps.workstreams?.getWorkContext(slug)?.recentRuns.length ?? 0) : 0;
+    const payloadRun = typeof payload.runIndex === 'number' && Number.isFinite(payload.runIndex) && payload.runIndex > 0
+      ? Math.floor(payload.runIndex) : undefined;
+    const runIndex = slug ? (payloadRun ?? deps.workstreams?.getRunSeq?.(slug) ?? deps.workstreams?.getWorkContext(slug)?.recentRuns.length ?? 0) : 0;
     const selection = slug ? selectScopedLessons(slug, deps.memory.listLessons(), { maxItems: 6, runIndex }) : null;
     const lessons = selection ? formatLessonSelection(selection) : null;
     const appliedLessonIds = selection?.selected.map((l) => l.id) ?? [];

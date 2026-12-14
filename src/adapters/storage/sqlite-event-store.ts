@@ -118,6 +118,12 @@ export class SqliteEventStore implements EventInboxRepo {
     ).all(taskId).map((r) => mapEventRow(r as Record<string, unknown>));
   }
 
+  listByTask(taskId: string): EventInboxRecord[] {
+    return this.db.prepare(
+      `SELECT * FROM event_inbox WHERE task_id = ? ORDER BY priority ASC, discovered_at ASC`
+    ).all(taskId).map((r) => mapEventRow(r as Record<string, unknown>));
+  }
+
   countPendingByPlatform(slug: string): Array<{ platform: string; count: number; oldestAt: string }> {
     return this.db.prepare(
       `SELECT COALESCE(NULLIF(TRIM(platform), ''), 'general') AS platform,
@@ -150,6 +156,38 @@ export class SqliteEventStore implements EventInboxRepo {
     }
   }
 
+  resolveByIds(
+    eventIds: string[],
+    status: 'verified' | 'needs_check' | 'queued' | 'failed',
+    error?: string,
+    externalActionId?: string
+  ): number {
+    if (!eventIds.length) return 0;
+    const now = new Date().toISOString();
+    const resolvedAt = status === 'verified' || status === 'failed' ? now : null;
+    const stmt = this.db.prepare(
+      `UPDATE event_inbox
+       SET status = ?,
+           task_id = CASE WHEN ? = 'queued' THEN NULL ELSE task_id END,
+           last_error = COALESCE(?, last_error),
+           external_action_id = COALESCE(?, external_action_id),
+           resolved_at = COALESCE(?, resolved_at), updated_at = ?
+       WHERE id = ? AND status = 'dispatched'`
+    );
+    this.db.exec('BEGIN IMMEDIATE;');
+    let updated = 0;
+    try {
+      for (const id of eventIds) {
+        updated += Number(stmt.run(status, status, error ?? null, externalActionId ?? null, resolvedAt, now, id).changes);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
+    return updated;
+  }
+
   resolveByTask(
     taskId: string,
     status: 'verified' | 'needs_check' | 'queued' | 'failed',
@@ -160,11 +198,13 @@ export class SqliteEventStore implements EventInboxRepo {
     const resolvedAt = status === 'verified' || status === 'failed' ? now : null;
     const res = this.db.prepare(
       `UPDATE event_inbox
-       SET status = ?, last_error = COALESCE(?, last_error),
+       SET status = ?,
+           task_id = CASE WHEN ? = 'queued' THEN NULL ELSE task_id END,
+           last_error = COALESCE(?, last_error),
            external_action_id = COALESCE(?, external_action_id),
            resolved_at = COALESCE(?, resolved_at), updated_at = ?
        WHERE task_id = ? AND status = 'dispatched'`
-    ).run(status, error ?? null, externalActionId ?? null, resolvedAt, now, taskId);
+    ).run(status, status, error ?? null, externalActionId ?? null, resolvedAt, now, taskId);
     return Number(res.changes);
   }
 

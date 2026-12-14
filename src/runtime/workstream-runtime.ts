@@ -4,6 +4,7 @@ import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/works
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { createMonitoringBridge, type MonitoringBridge, type WorkstreamRuntimeDeps } from './monitoring-bridge.js';
 import { WorkstreamNotices } from './workstream-notices.js';
+import { extractCarryEventData, readStepRunIndex, type CarryEventData } from './event-router.js';
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import { buildTriggerPayload, isHalfOpenTask, isReconcileTask, matchesLoginWait, pendingScopeActions, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt } from './workstream-recovery.js';
 import { clearCircuitOnWorkstreamRecovery, clearStaleHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
@@ -60,8 +61,6 @@ export class WorkstreamRuntime {
       }),
       this.deps.eventBus.on('task.completed', ({ receipt }) => {
         clearCircuitOnWorkstreamRecovery(receipt, this.deps);
-        const task = this.deps.taskRepo?.getById?.(receipt.taskId);
-        if (task) this.monitorBridge.router?.onTaskCompleted(task, receipt);
       }),
     ];
   }
@@ -118,6 +117,7 @@ export class WorkstreamRuntime {
     }
     const summary = opts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
     const autonomy = restrictAutonomy(opts.autonomyLimit ?? ws.autonomy, ws.autonomy);
+    const runIndex = opts.runIndex && opts.runIndex > 0 ? opts.runIndex : this.deps.workstreams.nextRunIndex?.(ws.slug);
     const { task, deduplicated } = this.deps.tasks.dispatchTask({
       kind: 'workstream-step',
       title: `[${ws.title}] ${summary.slice(0, 48)}`,
@@ -126,7 +126,7 @@ export class WorkstreamRuntime {
       sideEffect: opts.recoveryMode === 'reconcile_readonly' ? false : autonomy !== 'manual',
       skillIds: ws.skills.map((s) => s.id),
       forceRerun: !opts.idempotencyKey, idempotencyKey: opts.idempotencyKey,
-      payload: buildTriggerPayload(ws, opts, autonomy, summary),
+      payload: buildTriggerPayload(ws, { ...opts, runIndex }, autonomy, summary),
     }, opts.modelChoice);
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
     this.monitorBridge.router?.onTaskDispatched(task);
@@ -194,19 +194,28 @@ export class WorkstreamRuntime {
     const { slug, burstTurn, retryCount, autonomy } = readStep(task.payloadJson);
     if (!slug || !this.deps.schedule.canApplyStep(slug, task.id)) return;
     const current = this.deps.workstreams.getWorkstream(slug);
-    if (!current || ['done', 'archived'].includes(current.status)) return;
+    if (!current) return;
+    const settled = this.monitorBridge.router?.onTaskCompleted(task, receipt, rawOutput);
+    const carryData = settled?.carryData ?? extractCarryEventData(task.payloadJson, settled?.retryEventIds);
+    const runIndex = readStepRunIndex(task.payloadJson);
+    if (['done', 'archived'].includes(current.status)) { this.deps.schedule.markStepApplied(task.id); return; }
     const reconcile = isReconcileTask(task) && current.autonomy !== 'manual';
     const ws = { ...current, autonomy: reconcile ? current.autonomy : restrictAutonomy(autonomy, current.autonomy) };
-    if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && task.effectStarted)) return;
-
+    if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && task.effectStarted)) { this.deps.schedule.markStepApplied(task.id); return; }
     if (current.status === 'paused' && parseWorkstreamNextAction(rawOutput ?? '')?.action !== 'continue') return;
-    if (current.waitFor === 'user') return;
-    if (receipt.status === 'done') this.handleDoneReceipt(ws, burstTurn, retryCount, rawOutput ?? '', receipt);
-    else if (receipt.status === 'failed') this.handleFailedReceipt(ws, task, receipt, receipt.summary, burstTurn, retryCount);
+    if (current.waitFor === 'user') { this.deps.schedule.markStepApplied(task.id); return; }
+    if (receipt.status === 'done') this.handleDoneReceipt(ws, burstTurn, retryCount, rawOutput ?? '', receipt, carryData, runIndex);
+    else if (receipt.status === 'failed') this.handleFailedReceipt(ws, task, receipt, receipt.summary, burstTurn, retryCount, carryData, runIndex);
     this.deps.schedule.markStepApplied(task.id);
   }
 
-  private handleDoneReceipt(ws: WorkstreamRecord, burstTurn: number, retryCount: number, rawOutput: string, receipt: TaskReceipt): void {
+  private enqueueCarry(slug: string, key: string, base: WorkstreamTriggerOptions, dueAt: number, carryData?: CarryEventData, runIndex?: number): void {
+    this.schedule.enqueue(slug, key, { ...base, ...(carryData ? { data: carryData } : {}), ...(runIndex ? { runIndex } : {}) }, dueAt);
+  }
+
+  private handleDoneReceipt(
+    ws: WorkstreamRecord, burstTurn: number, retryCount: number, rawOutput: string, receipt: TaskReceipt, carryData?: CarryEventData, runIndex?: number
+  ): void {
     const parentId = receipt.taskId;
     const act = parseWorkstreamNextAction(rawOutput);
     if (receipt.platformIssues?.length) {
@@ -214,15 +223,12 @@ export class WorkstreamRuntime {
         : planPartialPlatformRecovery(ws, receipt, burstTurn, retryCount, pendingScopeActions(this.deps.actionRepo, ws.slug), this.retryBaseMs);
       if (partial) {
         this.deps.activity?.recordRecovery(ws.slug, partial.logSummary, 'warn', parentId);
-        this.schedule.enqueue(ws.slug, `retry:${parentId}`, partial.options, Date.now() + partial.delayMs);
+        this.enqueueCarry(ws.slug, `retry:${parentId}`, partial.options, Date.now() + partial.delayMs, carryData, runIndex);
         return;
       }
       const reason = receipt.platformIssues.map(i => '【' + i.platform + '】' + i.detail).join('，').slice(0, 320);
       if (act?.action !== 'ask_user') this.notices.send(ws.slug, ws.title + ' 部分平台受阻', reason, 'urgent');
-      if (!act || act.action === 'done') {
-        this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'user', waitReason: reason });
-        return;
-      }
+      if (!act || act.action === 'done') { this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: 'user', waitReason: reason }); return; }
       if (act.action === 'wait' || act.action === 'ask_user') act.reason = reason + '。' + act.reason;
     }
     if (!act) {
@@ -232,7 +238,7 @@ export class WorkstreamRuntime {
     }
     if (act.action === 'continue') {
       if (burstTurn + 1 < ws.maxTurnsPerBurst) {
-        this.schedule.enqueue(ws.slug, `continue:${parentId}`, { source: 'continue', autonomyLimit: ws.autonomy, summary: act.nextGoal, burstTurn: burstTurn + 1 });
+        this.enqueueCarry(ws.slug, `continue:${parentId}`, { source: 'continue', autonomyLimit: ws.autonomy, summary: act.nextGoal, burstTurn: burstTurn + 1 }, Date.now(), carryData, runIndex);
       } else {
         const reason = `已连续自主推进 ${ws.maxTurnsPerBurst} 步，达到单轮上限，可点击「立即跑一轮」继续`;
         this.deps.schedule.openCircuit(ws.slug, parentId, 'burst');
@@ -259,7 +265,7 @@ export class WorkstreamRuntime {
   }
 
   private handleFailedReceipt(
-    ws: WorkstreamRecord, task: TaskRecord, receipt: TaskReceipt, summary: string, burstTurn: number, retryCount: number
+    ws: WorkstreamRecord, task: TaskRecord, receipt: TaskReceipt, summary: string, burstTurn: number, retryCount: number, carryData?: CarryEventData, runIndex?: number
   ): void {
     const dec = planFailureRecovery({
       ws, task, receipt, summary, burstTurn, retryCount,
@@ -269,7 +275,7 @@ export class WorkstreamRuntime {
     });
     if (dec.action === 'retry') {
       this.deps.activity?.recordRecovery(ws.slug, dec.logSummary, 'warn', task.id);
-      this.schedule.enqueue(ws.slug, `retry:${task.id}`, dec.options, Date.now() + dec.delayMs);
+      this.enqueueCarry(ws.slug, `retry:${task.id}`, dec.options, Date.now() + dec.delayMs, carryData, runIndex);
       return;
     }
     this.deps.activity?.recordRecovery(ws.slug, dec.logSummary, 'error', task.id);

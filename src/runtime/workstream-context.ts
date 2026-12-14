@@ -36,7 +36,7 @@ export function restrictAutonomy(queued: unknown, current: unknown): WorkstreamA
 }
 
 export interface StepContextDeps {
-  workstreams?: { getWorkContext(slug: string): WorkstreamContext | null };
+  workstreams?: { getWorkContext(slug: string): WorkstreamContext | null; getRunSeq?(slug: string): number };
   memory: Pick<ProjectMemoryPort, 'readCore'>;
   messageRepo?: Pick<MessageRepo, 'listRecent' | 'getScopeContext'>;
 }

@@ -85,6 +85,14 @@ export class WorkstreamService {
     return { ...extractWorkstreamMetaRow(entry), recentRuns };
   }
 
+  nextRunIndex(slug: string): number {
+    return this.deps.workstreamRepo.nextRunIndex?.(projectSlug(slug)) ?? 1;
+  }
+
+  getRunSeq(slug: string): number {
+    return this.deps.workstreamRepo.getRunSeq?.(projectSlug(slug)) ?? 0;
+  }
+
   listScopeHeaders() {
     return this.deps.memory.listProjectEntries().map(entry => {
       const { slug, title, updatedAt, status, nextStep } = extractWorkstreamMetaRow(entry);

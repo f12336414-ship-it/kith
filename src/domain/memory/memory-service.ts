@@ -175,8 +175,12 @@ export class MemoryService implements ProjectMemoryPort {
     const existing = this.indexRepo.getLessonById(input.lessonId);
     if (!existing || existing.supersededBy) return null;
     const patch = applyLessonFeedback(existing, input, new Date().toISOString());
-    const updated = this.indexRepo.updateLessonGovernance(existing.id, patch);
-    if (!updated) return null;
+    const taskKey = !input.byHuman && input.outcome ? input.sourceTaskId?.trim() : undefined;
+    const res = taskKey && this.indexRepo.applyLessonFeedbackAtomic
+      ? this.indexRepo.applyLessonFeedbackAtomic(existing.id, patch, { sourceTaskId: taskKey, outcome: input.outcome! })
+      : { applied: true, lesson: this.indexRepo.updateLessonGovernance(existing.id, patch) };
+    if (!res.applied || !res.lesson) return res.lesson;
+    const updated = res.lesson;
     this.syncScopeLessonsMarkdown(updated.scope);
     const note = input.note ? ` (${redactSecrets(input.note).replace(/\s+/g, ' ').slice(0, 40)})` : '';
     this.git.commit(`lesson(feedback:${updated.scope}): ${updated.summary.slice(0, 40)} -> ${updated.status}${note}`);
@@ -260,10 +264,11 @@ export class MemoryService implements ProjectMemoryPort {
   private syncScopeLessonsMarkdown(scope: string): void {
     const items = this.indexRepo.listLessons(scope).filter((l) => !l.supersededBy);
     const filename = `${storageName(scope)}.md`;
-    const filePath = path.join(this.lessonsDir, filename);
-    const content = formatScopeLessonsMarkdown(scope, items);
-    atomicWriteFile(filePath, content);
-    this.indexRepo.upsertDocument(`lessons/${filename}`, `Lessons: ${scope}`, content);
+    atomicWriteFile(path.join(this.lessonsDir, filename), formatScopeLessonsMarkdown(scope, items));
+    const active = items.filter((l) => l.status !== 'retired');
+    const rel = `lessons/${filename}`;
+    if (active.length === 0) this.indexRepo.removeDocument(rel);
+    else this.indexRepo.upsertDocument(rel, `Lessons: ${scope}`, formatScopeLessonsMarkdown(scope, active));
   }
 
   private reindexAll(): void {
@@ -279,10 +284,13 @@ export class MemoryService implements ProjectMemoryPort {
       const file = path.join(this.workspaceDir, rel);
       if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) continue;
       const content = redactSecrets(fs.readFileSync(file, 'utf8'));
-      documents.push({ path: rel, title: path.basename(file), content });
-      if (!rel.startsWith('lessons/')) continue;
+      if (!rel.startsWith('lessons/')) { documents.push({ path: rel, title: path.basename(file), content }); continue; }
       const parsed = parseScopeLessonsMarkdown(content);
-      if (parsed) lessons.push(...parsed.lessons);
+      if (!parsed) continue;
+      lessons.push(...parsed.lessons);
+      const active = parsed.lessons.filter((l) => (l.status ?? 'verified') !== 'retired')
+        .map((l) => ({ kind: 'playbook' as const, status: 'verified' as const, niche: 'default', pinned: false, id: '', createdAt: '', updatedAt: '', ...l }));
+      if (active.length > 0) documents.push({ path: rel, title: path.basename(file), content: formatScopeLessonsMarkdown(parsed.scope, active) });
     }
     this.indexRepo.rebuild(documents, lessons);
   }

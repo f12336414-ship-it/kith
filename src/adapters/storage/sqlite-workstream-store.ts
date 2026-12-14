@@ -123,6 +123,24 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
     };
   }
 
+  nextRunIndex(slug: string): number {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db.prepare('UPDATE workstreams SET run_seq = run_seq + 1 WHERE lower(slug) = lower(?)').run(slug);
+      const row = this.db.prepare('SELECT run_seq FROM workstreams WHERE lower(slug) = lower(?)').get(slug) as { run_seq?: unknown } | undefined;
+      this.db.exec('COMMIT;');
+      return Math.max(1, Number(row?.run_seq ?? 1));
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
+  }
+
+  getRunSeq(slug: string): number {
+    const row = this.db.prepare('SELECT run_seq FROM workstreams WHERE lower(slug) = lower(?)').get(slug) as { run_seq?: unknown } | undefined;
+    return Number(row?.run_seq ?? 0);
+  }
+
   delete(slug: string): boolean {
     const res = this.db.prepare('DELETE FROM workstreams WHERE lower(slug) = lower(?)').run(slug);
     return Number(res.changes) > 0;

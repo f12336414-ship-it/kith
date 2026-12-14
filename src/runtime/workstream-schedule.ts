@@ -18,6 +18,7 @@ export interface WorkstreamTriggerOptions {
   autonomyLimit?: string;
   burstTurn?: number;
   retryCount?: number;
+  runIndex?: number;
   idempotencyKey?: string;
   targetPlatforms?: string[];
   modelChoice?: ModelChoice;

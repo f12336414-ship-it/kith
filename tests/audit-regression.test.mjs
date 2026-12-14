@@ -1,0 +1,398 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { BillingService } from '../dist/domain/billing/billing-service.js';
+import { MemoryService } from '../dist/domain/memory/memory-service.js';
+import { EventBus } from '../dist/kernel/event-bus.js';
+import { DEFAULT_CONTEXT_SLOTS, buildPartnerBootstrapPrompt } from '../dist/kernel/context-budget.js';
+import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
+import { ChatLane } from '../dist/runtime/chat-lane.js';
+import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
+import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
+import { selectScopedLessons } from '../dist/runtime/lesson-selector.js';
+import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
+import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
+import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/task-completion-coordinator.js';
+import { TaskLaneManager } from '../dist/runtime/task-lane.js';
+import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
+import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
+import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { until } from './wait-for.mjs';
+
+function withTempWs(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-audit-reg-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
+    });
+}
+
+function makeWorkstreamEnv(ws, extra = {}) {
+  const bus = new EventBus();
+  const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+  const mem = new MemoryService(ws, store.memory, bus, false);
+  mem.init();
+  const notices = [];
+  const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals);
+  const proactive = {
+    listState: () => ({ items: [], topics: [] }),
+    scheduleWakeup: () => undefined,
+    cancelWakeup: () => undefined,
+    recordDirectNotice(topicKey, title, body, urgency) {
+      const item = { id: `pro_${notices.length + 1}`, topicKey, title, body, urgency, createdAt: new Date().toISOString() };
+      notices.push(item);
+      return item;
+    },
+  };
+  const activity = new WorkstreamActivityTracker({
+    eventBus: bus, artifacts: store.artifacts, findWorkstreamByTaskId: (id) => store.workstreams.findSlugByTaskId?.(id) ?? null,
+  });
+  activity.start();
+  const workstreams = new WorkstreamService({
+    memory: mem, artifacts: store.artifacts, tasks, proactive,
+    skills: { listSkills: () => [], readSkill: () => null },
+    workstreamRepo: store.workstreams, actionRepo: store.actions,
+    monitorRepo: store.monitors, subscriptionRepo: store.subscriptions, eventRepo: store.events,
+    activity, eventBus: bus,
+  });
+  const runtime = new WorkstreamRuntime({
+    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions,
+    monitors: store.monitors, subscriptions: store.subscriptions, events: store.events,
+    proactive, schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
+    sandbox: { name: 'stub', async exec() { return { exitCode: 0, stdout: JSON.stringify({ ok: true, changed: false, events: [] }), stderr: '', timedOut: false }; } },
+    eventBus: bus, retryBaseMs: extra.retryBaseMs ?? 15,
+  });
+  return {
+    bus, store, mem, notices, tasks, proactive, activity, workstreams, runtime,
+    close() {
+      runtime.dispose();
+      activity.dispose();
+      workstreams.dispose();
+      store.close();
+    },
+  };
+}
+
+test('Bug 1a & 1d: ask_user (0 tools) and uncertain external action settle dispatched events to needs_check, never verified', async () => {
+  await withTempWs(async (ws) => {
+    const env = makeWorkstreamEnv(ws);
+    env.runtime.start();
+    try {
+      env.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: CSDN, 博客园\n---\n# Blog');
+      env.workstreams.syncAllFromMemory();
+      const router = env.runtime.getEventRouter();
+      const e1 = env.store.events.ingest({
+        source: 'monitor', sourceAccount: 'p1', eventType: 'comment.new', platform: 'csdn',
+        rawEventId: 'c_1', targetSlug: 'blog-ops', title: 'Comment 1', summary: 'Comment 1',
+      }).record;
+      const e2 = env.store.events.ingest({
+        source: 'monitor', sourceAccount: 'p2', eventType: 'comment.new', platform: 'cnblogs',
+        rawEventId: 'c_2', targetSlug: 'blog-ops', title: 'Comment 2', summary: 'Comment 2',
+      }).record;
+      assert.equal(router.flushWorkstream('blog-ops'), true);
+
+      const dispatched = env.store.tasks.listActive().find((t) => t.scopeId === 'ws:blog-ops');
+      assert.ok(dispatched);
+      const askRaw = '请老板确认后再决定是否回复。\n```kith-next\n{"action":"ask_user","reason":"请老板确认是否回复这两条评论"}\n```';
+      const receipt = { taskId: dispatched.id, scopeId: 'ws:blog-ops', status: 'done', summary: '等待用户确认', finishedAt: new Date().toISOString() };
+      env.store.tasks.finish(receipt, askRaw);
+      env.runtime.onTaskCompleted(dispatched, receipt, askRaw);
+
+      assert.equal(env.workstreams.getWorkstream('blog-ops').waitFor, 'user');
+      const afterAsk = env.store.events.listBySlug('blog-ops');
+      assert.equal(afterAsk.find((e) => e.id === e1.id).status, 'needs_check');
+      assert.equal(afterAsk.find((e) => e.id === e2.id).status, 'needs_check');
+      assert.equal(afterAsk.filter((e) => e.status === 'verified').length, 0);
+
+      // 1d: uncertain action keeps uncertain platform in needs_check on failure without auto-retry
+      const e3 = router.routeEvent({
+        source: 'monitor', sourceAccount: 'p1', eventType: 'comment.new', platform: 'csdn',
+        rawEventId: 'c_3', targetSlug: 'blog-ops', title: 'Comment 3', summary: 'Comment 3',
+      }).routed[0];
+      env.workstreams.updateWorkstream('blog-ops', { waitFor: '', waitReason: '' });
+      const res = env.runtime.triggerStep('blog-ops', { source: 'user', summary: 'manual', data: { eventIds: [e3.id] } });
+      assert.equal(res.accepted, true);
+      const guard = new ExternalActionGuard({ repo: env.store.actions, eventBus: env.bus });
+      const rev = guard.reserve({ platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'c_3', content: 'hi', taskId: res.task.id, scopeId: 'ws:blog-ops' });
+      guard.finish({ actionId: rev.actionId, status: 'uncertain', note: 'network timeout after submit' }, { taskId: res.task.id, scopeId: 'ws:blog-ops' });
+      env.runtime.onTaskCompleted(res.task, { taskId: res.task.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() });
+      assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === e3.id).status, 'needs_check');
+    } finally { env.close(); }
+  });
+});
+
+test('Bug 1b & 1c: retry carries original eventIds to verified across restart, and outbox ack waits for durable event settlement', async () => {
+  await withTempWs(async (ws) => {
+    const env = makeWorkstreamEnv(ws, { retryBaseMs: 10 });
+    env.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: CSDN\n---\n# Blog');
+    env.workstreams.syncAllFromMemory();
+
+    // Wire durable TaskCompletionCoordinator
+    const coordinator = new TaskCompletionCoordinator({
+      eventBus: env.bus,
+      outbox: env.store.tasks,
+      deliverWorkerReceipt: (task, receipt, raw) => env.runtime.onTaskCompleted(task, receipt, raw),
+      sendSystemFollowup: async () => ({ reply: 'ok' }),
+      deliverFallback: (r, raw) => deliverTaskFallback({ messageRepo: env.store.messages, eventBus: env.bus }, r, raw),
+    });
+    env.runtime.start();
+    coordinator.start();
+
+    try {
+      const router = env.runtime.getEventRouter();
+      const evt = router.routeEvent({
+        source: 'monitor', sourceAccount: 'csdn', eventType: 'comment.new', platform: 'csdn',
+        rawEventId: 'c_retry_1', targetSlug: 'blog-ops', title: 'Retry comment', summary: 'Retry comment',
+      }).routed[0];
+
+      let task1;
+      await until(() => {
+        task1 = env.store.tasks.listActive().find((t) => t.scopeId === 'ws:blog-ops');
+        return Boolean(task1);
+      }, 'task1 active');
+      assert.equal(env.store.events.listBySlug('blog-ops')[0].status, 'dispatched');
+
+      // Bug 1c: simulate storage failure while settling events -> delivery MUST remain pending (not acked)
+      const origResolveByIds = env.store.events.resolveByIds.bind(env.store.events);
+      let failOnce = true;
+      env.store.events.resolveByIds = (...args) => {
+        if (failOnce) { failOnce = false; throw new Error('sqlite busy'); }
+        return origResolveByIds(...args);
+      };
+      const failReceipt = { taskId: task1.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
+      env.store.tasks.finish(failReceipt, 'ECONNRESET');
+      env.bus.emit('task.completed', { receipt: failReceipt, rawOutput: 'ECONNRESET' });
+
+      assert.equal(env.store.tasks.listPendingDeliveries().some((d) => d.receipt.taskId === task1.id), true);
+
+      // Replay pending delivery -> settles event to queued, schedules retry task2 carrying original eventIds, acks task1
+      await until(() => env.store.tasks.listPendingDeliveries().length === 0, 'task1 acked after replay');
+      assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === evt.id).status, 'queued');
+
+      let task2;
+      await until(() => {
+        task2 = env.store.tasks.listActive().find((t) => t.id !== task1.id && t.scopeId === 'ws:blog-ops');
+        return Boolean(task2);
+      }, 'task2 retry dispatched');
+      const task2Payload = JSON.parse(task2.payloadJson);
+      assert.deepEqual(task2Payload.trigger?.data?.eventIds, [evt.id]);
+      assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === evt.id).status, 'dispatched');
+
+      // Retry succeeds -> original event settles to verified, and stays verified across restart
+      const okReceipt = { taskId: task2.id, scopeId: 'ws:blog-ops', status: 'done', summary: '已回复', finishedAt: new Date().toISOString() };
+      const okRaw = '已回复\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"done"}\n```';
+      env.store.tasks.finish(okReceipt, okRaw);
+      env.bus.emit('task.completed', { receipt: okReceipt, rawOutput: okRaw });
+      await until(() => env.store.events.listBySlug('blog-ops').find((e) => e.id === evt.id).status === 'verified', 'event verified');
+
+      // Simulate restart recovery
+      env.runtime.recoverInterruptedOnStartup();
+      assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === evt.id).status, 'verified');
+    } finally {
+      coordinator.dispose();
+      env.close();
+    }
+  });
+});
+
+test('Bug 2: Context compaction supersedes revoked constraint across engine switch and excludes retired lessons everywhere', async () => {
+  await withTempWs(async (ws) => {
+    const bus = new EventBus();
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const mem = new MemoryService(ws, store.memory, bus, false);
+    mem.init();
+    const tasks = new TaskStoreService(store.tasks, bus);
+    const billing = new BillingService(store.usage);
+
+    const ctxMgr = new ChatContextManager({
+      messageRepo: store.messages, maintenance: store.maintenance,
+      slots: { ...DEFAULT_CONTEXT_SLOTS, recentTailChars: 240, compactTriggerChars: 300 },
+    });
+
+    const t0 = Date.now() - 30_000;
+    const addMsg = (id, role, content, offsetSec) => store.messages.append({
+      id, sessionId: 's1', scopeId: 'main', role, content, createdAt: new Date(t0 + offsetSec * 1000).toISOString(),
+    });
+    addMsg('m_1', 'user', '工单必须用甲模板', 1);
+    addMsg('m_2', 'assistant', '好的，收到甲模板约定。', 2);
+    addMsg('m_3', 'user', '改用乙，旧约定作废', 3);
+    addMsg('m_4', 'assistant', '明白，改为乙。', 4);
+    for (let i = 1; i <= 7; i += 1) {
+      addMsg(`m_pad_u_${i}`, 'user', `无关闲聊第 ${i} 轮：今天讨论日志格式与目录结构细节。`, 10 + i * 2);
+      addMsg(`m_pad_a_${i}`, 'assistant', `第 ${i} 轮确认无误，已记录相关上下文说明。`, 11 + i * 2);
+    }
+
+    const compacted = ctxMgr.compactScope('main', true);
+    assert.ok(compacted.compactedMessages >= 4);
+
+    // Add both an active lesson and a retired lesson
+    const activeLesson = mem.upsertLesson({ scope: 'main', summary: 'Keep replies concise', detail: 'Active rule', status: 'verified' });
+    const retiredLesson = mem.upsertLesson({ scope: 'main', summary: 'Use template Alpha everywhere', detail: 'Deprecated obsolete advice', status: 'verified' });
+    mem.recordLessonFeedback({ lessonId: retiredLesson.id, status: 'retired', byHuman: true, note: 'obsolete' });
+
+    // 1. Fresh engine switch bootstrap must show m_3 (乙) with [msg:m_3] provenance and MUST NOT treat 甲 as active
+    let firstPrompt = '';
+    const freshEngine = {
+      name: 'fresh-engine',
+      async createSession() {
+        return {
+          sessionId: 'fresh_1',
+          async prompt(text) {
+            firstPrompt = text;
+            return { text: 'ok', stopReason: 'end_turn', toolCalls: 0, durationMs: 2 };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+      async dispose() {},
+    };
+    const chatRoDir = path.join(ws, 'sandbox', 'chat-ro');
+    fs.mkdirSync(chatRoDir, { recursive: true });
+    const mcpStub = { async start() {}, async stop() {}, getMcpServerConfig() { return { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:0/mcp/chat', headers: [] }; } };
+    const chat = new ChatLane({
+      chatRoDir, workspaceDir: ws, engine: freshEngine, capabilityServer: mcpStub,
+      memory: mem, tasks, billing, messageRepo: store.messages, maintenance: store.maintenance, eventBus: bus, contextManager: ctxMgr,
+    });
+    await chat.sendMessage('现在工单用哪个模板？', { scopeId: 'main' });
+
+    assert.match(firstPrompt, /\[msg:m_3\].*改用乙/);
+    assert.match(firstPrompt, /kith_context_expand/);
+    assert.equal(firstPrompt.includes('工单必须用甲模板'), false);
+    assert.equal(firstPrompt.includes('Use template Alpha everywhere'), false);
+    assert.ok(firstPrompt.includes(activeLesson.summary));
+
+    // Original verbatim message remains expandable via kith_context_expand
+    const expanded = await ctxMgr.expandContext({ messageId: 'm_3', scopeId: 'main', around: 1 });
+    assert.equal(expanded.found, true);
+    assert.ok(expanded.target.content.includes('改用乙，旧约定作废'));
+
+    // 2. Unified retired filtering across search (lessons & FTS), bootstrap, and task prompt
+    assert.equal(mem.search('Alpha').lessons.length, 0);
+    assert.equal(mem.search('Alpha').memories.length, 0);
+    const bootDirect = buildPartnerBootstrapPrompt({
+      coreMemory: mem.readCore(), activeTasks: [], capabilities: [], lessons: mem.listLessons('main'),
+    });
+    assert.equal(bootDirect.includes('Use template Alpha everywhere'), false);
+    const taskSel = selectScopedLessons('main', mem.listLessons(), { maxItems: 6, runIndex: 1 });
+    assert.equal(taskSel.selected.some((l) => l.id === retiredLesson.id), false);
+
+    await chat.dispose();
+    store.close();
+  });
+});
+
+test('Bug 3a: Monotonic runIndex triggers Harness2 cleanBaseline on 10th/20th run and preserves runIndex on retry', async () => {
+  await withTempWs(async (ws) => {
+    const env = makeWorkstreamEnv(ws);
+    env.mem.writeProject('social-ops', '---\nstatus: active\nautonomy: full\n---\n# Social');
+    env.workstreams.syncAllFromMemory();
+    env.mem.upsertLesson({ scope: 'ws:social-ops', summary: 'Invariant rule', detail: 'Always cite evidence', kind: 'invariant', status: 'verified' });
+    env.mem.upsertLesson({ scope: 'ws:social-ops', summary: 'Playbook hook', detail: 'Use short lead', kind: 'playbook', status: 'verified' });
+
+    const seenRuns = [];
+    const locks = new ResourceLockManager(env.store.locks);
+    const gate = new TaskApprovalGate(env.store.tasks, env.store.approvals, locks, { async notify() {} }, env.bus, ws);
+    const manager = new TaskLaneManager({
+      workspaceDir: ws, taskRepo: env.store.tasks, approvalRepo: env.store.approvals, locks, approvalGate: gate,
+      engine: {
+        name: 'stub',
+        async createSession() {
+          return {
+            sessionId: 's_h2',
+            async setEffort() { return 'low'; },
+            async prompt(text) {
+              seenRuns.push({ hasCleanMarker: text.includes('[Clean Baseline Run]'), hasPlaybook: text.includes('Playbook hook') });
+              return { text: 'ok\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"ok"}\n```', stopReason: 'end_turn', toolCalls: 0, durationMs: 2 };
+            },
+            async cancel() {},
+            async close() {},
+          };
+        },
+        async dispose() {},
+      },
+      sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
+      capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core', type: 'http', url: 'http://127.0.0.1:1/mcp' }) },
+      externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
+      skills: { listSkills: () => [], readSkill: () => null },
+      memory: env.mem, billing: new BillingService(env.store.usage), maintenance: env.store.maintenance,
+      notifier: { async notify() {} }, eventBus: env.bus, workstreams: env.workstreams,
+    });
+
+    try {
+      for (let i = 1; i <= 21; i += 1) {
+        const doneP = new Promise((resolve) => {
+          const off = env.bus.on('task.completed', (ev) => { off(); resolve(ev); });
+        });
+        const trig = env.runtime.triggerStep('social-ops', { source: 'user', summary: `Run ${i}` });
+        assert.equal(trig.accepted, true);
+        assert.equal(JSON.parse(trig.task.payloadJson).runIndex, i);
+        await doneP;
+        const idx = i - 1;
+        const expectedClean = i % 10 === 0;
+        assert.equal(seenRuns[idx].hasCleanMarker, expectedClean, `Run ${i} cleanBaseline mismatch`);
+        assert.equal(seenRuns[idx].hasPlaybook, !expectedClean, `Run ${i} playbook exclusion mismatch`);
+      }
+
+      // Retry preserves parent runIndex (e.g. runIndex=10 stays 10)
+      const retryTrig = env.runtime.triggerStep('social-ops', { source: 'retry', summary: 'Retry run 10', runIndex: 10 });
+      assert.equal(retryTrig.accepted, true);
+      assert.equal(JSON.parse(retryTrig.task.payloadJson).runIndex, 10);
+      assert.equal(env.workstreams.getRunSeq('social-ops'), 21);
+    } finally {
+      await manager.dispose();
+      env.close();
+    }
+  });
+});
+
+test('Bug 3b: Same sourceTaskId reporting win twice is deduplicated and cannot promote trial to verified', async () => {
+  await withTempWs(async (ws) => {
+    const bus = new EventBus();
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const mem = new MemoryService(ws, store.memory, bus, false);
+    mem.init();
+    const tasks = new TaskStoreService(store.tasks, bus);
+
+    const t1 = tasks.dispatchTask({ kind: 'workstream-step', title: 'T1', project: 'social-ops', payload: { project: 'social-ops' } }).task;
+    const t2 = tasks.dispatchTask({ kind: 'workstream-step', title: 'T2', project: 'social-ops', payload: { project: 'social-ops' } }).task;
+    const handlers = createInternalToolHandlers({
+      workspaceDir: ws, workstreams: { updateWorkstream: () => null }, memory: mem,
+      tasks: { dispatchTask: (i) => tasks.dispatchTask(i), inspectTask: (id) => store.tasks.getById(id) },
+      cancelTask: async () => ({ cancelled: false, task: null }),
+      sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
+      skillLoader: { listSkills: () => [], readSkill: () => null },
+      evolution: { applyL1Skill: () => ({ ok: true }), validateAndRegisterL2Tool: async () => ({ ok: true }) },
+      proactive: { scheduleWakeup: () => {} },
+      loginPrompts: { request: async () => ({ ok: false }) },
+    });
+
+    const lesson = mem.upsertLesson({ scope: 'ws:social-ops', summary: 'Double win guard', detail: 'Needs 2 distinct tasks' });
+    assert.equal(lesson.status, 'trial');
+
+    const res1 = await handlers.lessonFeedback({ lessonId: lesson.id, outcome: 'win', note: 'first' }, { lane: 'task', taskId: t1.id });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.lesson.trials, 1);
+    assert.equal(res1.lesson.wins, 1);
+    assert.equal(res1.lesson.status, 'trial');
+
+    // Duplicate feedback from same task t1 MUST NOT increment or promote
+    const resDup = await handlers.lessonFeedback({ lessonId: lesson.id, outcome: 'win', note: 'duplicate replay' }, { lane: 'task', taskId: t1.id });
+    assert.equal(resDup.lesson.trials, 1);
+    assert.equal(resDup.lesson.wins, 1);
+    assert.equal(resDup.lesson.status, 'trial');
+
+    // Second distinct task t2 promotes trial -> verified
+    const res2 = await handlers.lessonFeedback({ lessonId: lesson.id, outcome: 'win', note: 'second task' }, { lane: 'task', taskId: t2.id });
+    assert.equal(res2.lesson.trials, 2);
+    assert.equal(res2.lesson.wins, 2);
+    assert.equal(res2.lesson.status, 'verified');
+
+    store.close();
+  });
+});

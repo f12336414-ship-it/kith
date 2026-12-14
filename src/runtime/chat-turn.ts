@@ -114,7 +114,7 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
     const bootstrap = buildPartnerBootstrapPrompt({
       identity: promptBundle?.identity, workflows: promptBundle?.workflows, coreMemory: deps.memory.readCore(),
       activeTasks, capabilities: [...(deps.baseCapabilities ?? []), ...dynCaps], lessons: deps.memory.listLessons()
-        .filter((l) => !l.supersededBy && ['general', entry.scopeId, parseWorkstreamScopeSlug(entry.scopeId)].includes(l.scope)),
+        .filter((l) => !l.supersededBy && l.status !== 'retired' && ['general', entry.scopeId, parseWorkstreamScopeSlug(entry.scopeId)].includes(l.scope)),
       ...scopeData, slots, persona,
     });
     entry.seeded = true;

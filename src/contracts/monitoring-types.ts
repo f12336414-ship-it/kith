@@ -165,8 +165,15 @@ export interface EventInboxRepo {
   listBySlug(slug: string, opts?: { status?: EventInboxStatus; limit?: number }): EventInboxRecord[];
   listPendingBySlug(slug: string): EventInboxRecord[];
   listDispatchedByTask(taskId: string): EventInboxRecord[];
+  listByTask(taskId: string): EventInboxRecord[];
   countPendingByPlatform(slug: string): Array<{ platform: string; count: number; oldestAt: string }>;
   markDispatched(eventIds: string[], taskId: string): void;
+  resolveByIds(
+    eventIds: string[],
+    status: 'verified' | 'needs_check' | 'queued' | 'failed',
+    error?: string,
+    externalActionId?: string
+  ): number;
   resolveByTask(taskId: string, status: 'verified' | 'needs_check' | 'queued' | 'failed', error?: string, externalActionId?: string): number;
   recoverOrphanedDispatched(isTaskActive: (taskId: string) => boolean): number;
 }

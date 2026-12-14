@@ -282,7 +282,7 @@ test('3, 4, 5, 6, 7, 8: Multi-layer dedupe, monitoring decoupled from running/ap
       env.store.events.markDispatched([evtQueued.id], busyTask.id);
       const uncRes = guard.reserve({ platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'comment:111', content: '回复', taskId: busyTask.id, scopeId: 'ws:blog-ops' });
       guard.finish({ actionId: uncRes.actionId, status: 'uncertain', note: '提交后超时' }, { taskId: busyTask.id, scopeId: 'ws:blog-ops' });
-      env.bus.emit('task.completed', { receipt: { taskId: busyTask.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'err', finishedAt: new Date().toISOString() } });
+      env.runtime.onTaskCompleted(busyTask, { taskId: busyTask.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'err', finishedAt: new Date().toISOString() });
       await Promise.resolve();
       assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === evtQueued.id).status, 'needs_check');
 

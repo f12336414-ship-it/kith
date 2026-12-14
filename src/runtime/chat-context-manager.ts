@@ -22,6 +22,7 @@ import {
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { stripWorkstreamNextBlock } from './workstream-protocol.js';
 import { runContextExpand, runContextSearch } from './chat-context-lookup.js';
+import { filterActiveConstraints, mergeActiveConstraints, stripSupersededSummaryLines } from './constraint-compaction.js';
 
 const IDLE_SOFT_SPLIT_MS = 2 * 60 * 60 * 1000;
 const SHORT_CONTINUATION_RE = /^(?:再试试|再试一次|重试|继续|好(?:的|呀|耶)?|按第|可以|行|为什么|怎么了|展开|看看|接着|然后呢|没问题|ok|continue|retry)/i;
@@ -107,9 +108,11 @@ export class ChatContextManager implements ContextLookupPort {
         : '## Active Scope: 总对话 (main)\n- 说明: 处理日常对话、一次性提问与全局调度。需要跨工作查旧对话请先指定目标工作。';
 
     const overview = slug ? '' : this.deps.workstreams?.formatActiveSummary();
+    const filtered = filterActiveConstraints(ctxState.constraints ?? [], rawHistory);
+    const cleanSummary = stripSupersededSummaryLines(ctxState.summaryText, filtered.supersededIds);
     return {
       scopeHeader,
-      scopeSummary: [ctxState.constraints?.join('\n'),ctxState.summaryText].filter(Boolean).join('\n') || undefined,
+      scopeSummary: [filtered.constraints.join('\n'), cleanSummary].filter(Boolean).join('\n') || undefined,
       recentConversation: selected,
       recentScopesIndex: overview && overview !== 'none' ? `活跃长期工作: ${overview}` : '',
     };
@@ -155,13 +158,11 @@ export class ChatContextManager implements ContextLookupPort {
         : dropped.length || (mode === 'manual' || over ? Math.max(0, rows.length - min) : 0);
       if (!size) return { state, tail:rows, count };
       const batch = rows.slice(0,size);
-      const constraints = new Set(state.constraints);
-      for (const message of batch) {
-        if (message.role !== 'user' || !/仅限|只写|只能|只允许|未经|不得|不允许|禁止|必须|不要|绝不|先确认|never |must |only /i.test(message.content)) continue;
-        constraints.add(message.content.replace(/\s+/g,' ').trim().slice(0,180));
-      }
-      state = { ...state, constraints: [...constraints].slice(-6),
-        summaryText: buildDeterministicScopeSummary(batch, state.summaryText),
+      const merged = mergeActiveConstraints(state.constraints ?? [], batch);
+      const superseded = new Set(merged.supersededMessageIds);
+      const prevSummary = stripSupersededSummaryLines(state.summaryText, superseded);
+      state = { ...state, constraints: merged.constraints,
+        summaryText: buildDeterministicScopeSummary(batch, prevSummary, 1400, superseded),
         summaryUpToMsgId: batch[batch.length - 1].id, updatedAt:new Date().toISOString() };
       repo.saveScopeContext?.(state);
       count += batch.length;
