@@ -23,7 +23,13 @@ function parseCursor() {
 async function fetchJson(url, referer) {
   const res = await fetch(url, {
     signal: AbortSignal.timeout(8000),
-    headers: { 'User-Agent': UA, ...(referer ? { Referer: referer } : {}) },
+    headers: {
+      'User-Agent': UA,
+      Accept: 'application/json, text/plain, */*',
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      Origin: 'https://blog.csdn.net',
+      ...(referer ? { Referer: referer } : {}),
+    },
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
