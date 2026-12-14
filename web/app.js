@@ -3,6 +3,7 @@ import { initChatComposer } from './chat-composer.js';
 import { initGrowthView } from './growth-view.js';
 import { ICONS } from './icons.js';
 import { initLoginModal } from './login-modal.js';
+import { initMemoryView } from './memory-view.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { initSettingsModal } from './settings-ui.js';
 import { initWorkInspectorPane } from './work-inspector-pane.js';
@@ -17,8 +18,6 @@ const activeChatTasks = new Map();
 const deliveredTasks = new Set();
 let taskSnapshotVersion = 0;
 let historyVersion = 0;
-let memSnapshot = { core: '', inbox: '', projects: [] };
-let activeMemDoc = 'core';
 let activeScopeId = 'main';
 let currentScopeContext = null;
 let chatScopes = [];
@@ -250,6 +249,7 @@ function switchView(name) {
   $(`view-${name}`)?.classList.add('active');
   $('sidebar').classList.remove('open');
   $('drawer-backdrop').classList.remove('open');
+  if (name === 'memory') void refreshMemory();
   if (name === 'ops') void Promise.all([refreshStatus(), refreshOps()]);
 }
 
@@ -471,6 +471,7 @@ function renderScopeBar() {
 async function refreshScopes() {
   const res = await api('/api/chat/scopes').catch(() => ({ scopes: [] }));
   chatScopes = res.scopes || [];
+  memory.setScopes(chatScopes);
   renderScopeBar();
 }
 
@@ -528,85 +529,8 @@ async function refreshHistory() {
   if (scroller && msgs.length > 0) scroller.scrollTop = scroller.scrollHeight;
 }
 
-async function refreshMemory() {
-  const data = await api('/api/memory');
-  memSnapshot = data;
-  const docs = [
-    { id: 'core', label: '核心共识 (core.md)' },
-    { id: 'inbox', label: '灵感草稿箱 (inbox.md)' },
-    ...(data.projects || []).map((p) => ({ id: `proj:${p}`, label: `项目: ${p}` })),
-  ];
-  $('mem-doc-list').innerHTML = docs.map((d) =>
-    `<button type="button" class="doc-btn ${activeMemDoc === d.id ? 'active' : ''}" data-doc="${escapeHtml(d.id)}">${escapeHtml(d.label)}</button>`
-  ).join('');
-  $('mem-doc-list').querySelectorAll('.doc-btn').forEach((b) => b.addEventListener('click', () => {
-    activeMemDoc = b.dataset.doc;
-    void refreshMemory();
-  }));
-  await loadSelectedMemoryDoc();
-
-  const lessonsEl = $('lessons-list');
-  lessonsEl.innerHTML = data.lessons.length ? '' : '<p class="muted small">暂无沉淀的避坑经验。</p>';
-  for (const l of data.lessons) {
-    const row = document.createElement('div');
-    row.className = 'card';
-    row.innerHTML = `<div class="card-head"><strong>[${escapeHtml(l.scope)}] ${escapeHtml(l.summary)}</strong><button type="button" class="btn btn-sm" data-del-lesson="${escapeHtml(l.id)}">移除</button></div><div class="muted small">${escapeHtml(l.detail)} (命中 ${l.hitCount} 次)</div>`;
-    lessonsEl.appendChild(row);
-  }
-  lessonsEl.querySelectorAll('[data-del-lesson]').forEach((b) => b.addEventListener('click', async () => {
-    await api(`/api/lessons/${encodeURIComponent(b.dataset.delLesson)}`, { method: 'DELETE' });
-    showToast('已移除该条经验');
-    await refreshMemory();
-  }));
-
-  $('skills-list').innerHTML = data.skills.length
-    ? data.skills.map((s) => `<div class="card"><strong>${escapeHtml(s.name)}</strong><span class="field-hint">${escapeHtml(s.description)}</span></div>`).join('')
-    : '<p class="muted small">暂无自定义技能</p>';
-
-  const { history } = await api('/api/memory/history');
-  const histEl = $('history-list');
-  histEl.innerHTML = history.length ? '' : '<p class="muted small">暂无历史记录</p>';
-  for (const h of history.slice(0, 10)) {
-    const row = document.createElement('div');
-    row.className = 'card';
-    row.innerHTML = `<div class="card-head"><span><strong>${escapeHtml(h.hash.slice(0, 7))}</strong> ${escapeHtml(h.message)}</span><div class="row-actions"><button type="button" class="btn btn-sm" data-diff="${escapeHtml(h.hash)}">查看变更</button><button type="button" class="btn btn-sm btn-danger" data-rev="${escapeHtml(h.hash)}">撤回</button></div></div>`;
-    histEl.appendChild(row);
-  }
-  histEl.querySelectorAll('[data-diff]').forEach((b) => b.addEventListener('click', async () => {
-    const d = await api(`/api/memory/diff?hash=${encodeURIComponent(b.dataset.diff)}`);
-    openPreview(`记忆变更 ${b.dataset.diff.slice(0, 7)}`, d.diff || '(无文本差异)');
-  }));
-  histEl.querySelectorAll('[data-rev]').forEach((b) => b.addEventListener('click', async () => {
-    await api('/api/memory/revert', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hash: b.dataset.rev }) });
-    showToast('已撤回到选中记忆版本');
-    await refreshMemory();
-  }));
-}
-
-async function loadSelectedMemoryDoc() {
-  const ed = $('core-editor');
-  if (activeMemDoc === 'core') {
-    $('mem-active-title').textContent = '核心共识 (core.md)';
-    ed.value = memSnapshot.core || '';
-    ed.readOnly = false;
-  } else if (activeMemDoc === 'inbox') {
-    $('mem-active-title').textContent = '灵感草稿箱 (inbox.md)';
-    ed.value = memSnapshot.inbox || '';
-    ed.readOnly = true;
-  } else if (activeMemDoc.startsWith('proj:')) {
-    const name = activeMemDoc.slice(5);
-    $('mem-active-title').textContent = `项目笔记 (${name})`;
-    ed.readOnly = true;
-    delete ed.dataset.revision;
-    const {detail} = await api(`/api/workstreams/${encodeURIComponent(name.replace(/\.md$/i, ''))}/detail`);
-    if (activeMemDoc !== 'proj:' + name) return;
-    ed.value = workBody(detail.workstream);
-    ed.dataset.revision = detail.workstream.revision;
-    ed.readOnly = false;
-  }
-  $('btn-save-core').classList.toggle('hidden', ed.readOnly);
-}
-
+const memory = initMemoryView({ api, workBody, showToast, openPreview });
+const refreshMemory = memory.refresh;
 const { refreshActivity: refreshOps, updateUsage } = initGrowthView({
   api, showToast, refreshMemory, refreshStatus,
   onUrgent(items) { activeNotices = items; renderNoticeBar(); },
@@ -615,6 +539,7 @@ const { refreshActivity: refreshOps, updateUsage } = initGrowthView({
 
 hydrateIcons();
 wireLightDismissFallback($('settings-dialog'));
+wireLightDismissFallback($('mem-dialog'));
 wireLightDismissFallback($('growth-detail'));
 wireLightDismissFallback($('growth-skill'));
 wireLightDismissFallback($('preview-dialog'));
@@ -755,10 +680,15 @@ const composer = initChatComposer({
   },
 });
 
-$('chat-log').addEventListener('click', (e) => {
+document.addEventListener('click', async (e) => {
   const btn = e.target.closest('[data-copy-idx]');
   if (!btn) return;
-  navigator.clipboard?.writeText(btn.closest('.code-wrap')?.querySelector('code')?.textContent ?? '');
+  try {
+    await navigator.clipboard.writeText(btn.closest('.code-wrap').querySelector('code').textContent);
+  } catch {
+    showToast('无法复制，请手动选择代码');
+    return;
+  }
   btn.textContent = '已复制';
   setTimeout(() => { btn.textContent = '复制'; }, 1200);
 });
@@ -773,35 +703,7 @@ $('btn-emergency').addEventListener('click', async () => {
   showToast(`已急停对话与 ${r.cancelledTasks} 个后台任务`);
   await Promise.all([workView.refresh(), refreshApprovals(), refreshStatus()]);
 });
-$('btn-toggle-history').addEventListener('click', () => { $('history-drawer').open = !$('history-drawer').open; });
-$('btn-save-core').addEventListener('click', async () => {
-  if (activeMemDoc === 'core') await api('/api/memory/core', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: $('core-editor').value, reason: 'web ui edit' }) });
-  else if (activeMemDoc.startsWith('proj:')) {
-    const ed = $('core-editor');
-    await api('/api/workstreams/' + encodeURIComponent(activeMemDoc.slice(5).replace(/\.md$/i, '')), {
-      method: 'PATCH', body: JSON.stringify({ revision: ed.dataset.revision, content: ed.value }),
-    });
-  }
-  showToast('记忆已保存并记录到 Git 时光机');
-  await refreshMemory();
-});
-$('forget-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const topic = $('forget-topic').value.trim();
-  if (!topic) return;
-  $('forget-topic').value = '';
-  const r = await api('/api/memory/forget', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic }) });
-  showToast(`已遗忘相关条目 (${r.removedCount} 处)`);
-  await refreshMemory();
-});
-$('mem-search-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const q = $('mem-query').value.trim();
-  const el = $('mem-search-results');
-  if (!q) { el.innerHTML = ''; return; }
-  const data = await api(`/api/memory/search?q=${encodeURIComponent(q)}`);
-  el.innerHTML = data.memories.map((m) => `<div class="card"><strong>${escapeHtml(m.path)}</strong><div class="muted small">${escapeHtml(m.snippet)}</div></div>`).join('') || '<p class="muted small">无匹配结果</p>';
-});
+
 function bindSseStream(stream) {
   stream.addEventListener('chat.route', (e) => {
     const { scopeId, messageId, stage, label, status, durationMs, detail } = JSON.parse(e.data);
@@ -996,7 +898,7 @@ document.addEventListener('click', (e) => {
   openPreview(img.dataset.previewTitle || img.alt || '图片预览', img.dataset.previewSrc || img.src, 'image');
 });
 
-Promise.all([refreshHistory(), refreshScopes(), refreshApprovals(), hydrateActiveChatTasks(), workView.refresh(), refreshMemory(), refreshOps(), refreshStatus()])
+Promise.all([refreshHistory(), refreshScopes(), refreshApprovals(), hydrateActiveChatTasks(), workView.refresh(), refreshOps(), refreshStatus()])
   .then(([, , requests]) => {
     if (requests?.length && !$('settings-dialog').open && !$('preview-dialog').open && !$('login-dialog').open) {
       loginModal.openRequest(requests[0]);
