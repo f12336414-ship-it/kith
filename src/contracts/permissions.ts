@@ -28,6 +28,7 @@ export const INTERNAL_TOOLS = {
   kith_subscription_save: taskAction,
   kith_discovery_list: sharedRead,
   kith_discovery_detail: sharedRead,
+  kith_discovery_fetch: { ...taskRead, category: 'publicRead' },
   kith_discovery_save: taskAction,
   kith_discovery_feedback: sharedAction,
   kith_notify_user: taskAction,

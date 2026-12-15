@@ -5,7 +5,7 @@ import type { ToolExecutionContext } from '../../contracts/ports.js';
 const MAX_BYTES = 2 * 1024 * 1024;
 const hidden = new Set(['script', 'style', 'template', 'noscript', 'svg', 'iframe']);
 
-async function extractPage(body: ReadableStream<Uint8Array>) {
+export async function extractPage(body: ReadableStream<Uint8Array>, maxExcerpt = 3500) {
   let title = '';
   let excerpt = '';
   let skip = 0;
@@ -14,7 +14,7 @@ async function extractPage(body: ReadableStream<Uint8Array>) {
     onopentag(name, attrs) {
       if (skip || hidden.has(name) || 'hidden' in attrs || attrs['aria-hidden'] === 'true') skip++;
       else if (name === 'title') inTitle = true;
-      else if (!inTitle && excerpt.length < 3500 && !excerpt.endsWith(' ')) excerpt += ' ';
+      else if (!inTitle && excerpt.length < maxExcerpt && !excerpt.endsWith(' ')) excerpt += ' ';
     },
     onclosetag(name) {
       if (skip) skip--;
@@ -23,7 +23,7 @@ async function extractPage(body: ReadableStream<Uint8Array>) {
     ontext(text) {
       if (skip) return;
       if (inTitle) title = (title + text).slice(0, 320);
-      else if (excerpt.length < 3500) excerpt += text.replace(/\s+/g, ' ').slice(0, 3500 - excerpt.length);
+      else if (excerpt.length < maxExcerpt) excerpt += text.replace(/\s+/g, ' ').slice(0, maxExcerpt - excerpt.length);
     },
   });
   const decoder = new TextDecoder();

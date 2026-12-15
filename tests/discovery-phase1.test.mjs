@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { createDiscoveryRoutes } from '../dist/adapters/channels/web-routes-discovery.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
+import { fetchPublicDiscoveryPage, isPrivateOrReservedIp } from '../dist/adapters/capabilities/discovery-fetch.js';
 import { createDefaultDiscoveryCollectors } from '../dist/adapters/signals/discovery-collectors.js';
+import { stripHtml } from '../dist/adapters/signals/feed-parser.js';
 import { FeedSignalSource } from '../dist/adapters/signals/signal-sources.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js';
@@ -376,6 +378,20 @@ test('ws:discovery enforces strict read-only permissions and HTTP discovery endp
       assert.equal(detail.code, 200);
       assert.deepEqual(detail.payload.discovery.facts, ['Stars verified']);
       await assert.rejects(call('GET', '/api/discovery/missing_id'), (e) => e.statusCode === 404);
+
+      assert.equal(stripHtml('toolchain &#x2F; IDE &#39;ok&#39; &#47; test'), "toolchain / IDE 'ok' / test");
+      for (const ip of ['127.0.0.1', '10.0.0.1', '172.16.5.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '::1', 'fc00::1', 'fe80::1', '::ffff:127.0.0.1']) {
+        assert.equal(isPrivateOrReservedIp(ip), true, `expected private/reserved IP blocked: ${ip}`);
+      }
+      assert.equal(isPrivateOrReservedIp('93.184.216.34'), false);
+      assert.equal(isPrivateOrReservedIp('2606:2800:220:1:248:1893:25c8:1946'), false);
+      await assert.rejects(fetchPublicDiscoveryPage('https://example.com/', { lane: 'chat' }), /Task required/);
+      await assert.rejects(fetchPublicDiscoveryPage('http://example.com/', { lane: 'task', taskId: 't1' }), /HTTPS/);
+      await assert.rejects(fetchPublicDiscoveryPage('https://127.0.0.1/', { lane: 'task', taskId: 't1' }), /blocked/);
+      await assert.rejects(fetchPublicDiscoveryPage('https://localhost/', { lane: 'task', taskId: 't1' }), /blocked/);
+      assert.equal(decideTaskPermission({
+        sessionId: 's', options: [], toolName: 'mcp__kith-core__kith_discovery_fetch', kind: 'read', title: 'fetch discovery', rawInput: { url: 'https://gremlins.dev/0.9/usage/agents/' },
+      }, baseCtx).decision, 'allow');
     } finally {
       store.close();
     }

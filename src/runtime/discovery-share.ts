@@ -185,7 +185,7 @@ export function applyDiscoveryFeedback(
       sideEffect: false, idempotencyKey: `disc-dig:${d.id}:r${d.revision}`,
       payload: {
         maxToolSteps: 12, discoveryId: d.id, urls, openQuestions: d.openQuestions,
-        objective: `对发现 ${d.id}（${d.title}）进行只读深挖：核实来源 ${urls.join(', ')}，解答待确认问题，最后调用 kith_discovery_save 保存事实、作者自述、Kith 判断与待核实清单。`,
+        objective: `对发现 ${d.id}（${d.title}）进行只读深挖：先调用 kith_discovery_detail，再用 kith_discovery_fetch 核实来源 ${urls.join(', ')}（严禁执行 curl/shell/写文件脚本），解答待确认问题，最后务必调用 kith_discovery_save 保存 facts、claims、kithTake、openQuestions、topics，并设置 status="ready" 与 shareEligible。`,
       },
     });
     taskId = res.task.id;
