@@ -595,6 +595,30 @@ test('Project-file write denial triggers actionable kith_memory_save recovery in
     }], '脚本被拦截');
     assert.ok(shellRecovery);
     assert.match(shellRecovery, /刚才的宿主命令已自动拦截/);
+
+    // Recovered unverifiedShell redirect with safety disclaimer or prose "未执行" does not trigger false failure
+    const recoveredRedirectTrace = [
+      { step: 'permission_auto_denied', rule: 'unverifiedShell', decision: 'redirect', toolCallId: 'tc_3', toolName: 'bash' },
+      { step: 'tool', id: 'tc_4', status: 'completed' },
+      { step: 'tool_executed', toolName: 'write_file' },
+    ];
+    const disclaimerReply = '已完成全部只读调研（未执行任何抖音发布或线上账号修改），报告已落盘。上一版因断网未执行配音。';
+    assert.equal(unresolvedRefusal(recoveredRedirectTrace, disclaimerReply), false);
+    assert.equal(recoveryPromptForTrace(recoveredRedirectTrace, disclaimerReply, 'douyin-ops'), null);
+
+    // Genuine failure cases remain caught by unresolvedRefusal
+    assert.equal(unresolvedRefusal(recoveredRedirectTrace, '关键渲染步骤无法完成，任务未完成'), true);
+    assert.equal(unresolvedRefusal(
+      [{ step: 'permission_auto_denied', rule: 'unverifiedShell', decision: 'redirect', toolCallId: 'tc_5', toolName: 'bash' }],
+      '命令未执行，被系统拦截',
+    ), true);
+    assert.equal(unresolvedRefusal(
+      [
+        { step: 'tool_executed', toolName: 'kith_send_email' },
+        { step: 'permission_refused', toolCallId: 'tc_6', toolName: 'kith_send_email' },
+      ],
+      '第二封邮件未执行，已取消',
+    ), true);
   });
 });
 

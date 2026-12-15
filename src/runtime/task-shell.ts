@@ -7,6 +7,13 @@ export const TASK_TOOL_GUIDANCE = [
 ].join('\n');
 
 const BLOCKED = /(?:未完成|未执行|未获授权|拒绝|被拦|阻止|无权限|无法(?:执行|继续|运行|访问|完成|获取)|需要?(?:你|您|用户|人工)?(?:确认|审批|授权|批准)|denied|not allowed|blocked|permission required|requires? approval|等待审批|未获批准|没有权限)/i;
+const SAFETY_DISCLAIMER = /(?:均|并)?未执行(?:任何)?[^，。；;\n）)\]]{0,32}(?:发布|外发|发送|修改|改动|删除|上传|变更|操作|动作)/gi;
+const UNFINISHED = /(?:未完成|未能完成|无法完成|尚未完成|not completed|could not complete)/i;
+const ACTION_UNEXECUTED = /(?:操作|命令|脚本|写入|任务)未执行/i;
+
+function stripComplianceDisclaimers(reply: string): string {
+  return reply.replace(SAFETY_DISCLAIMER, '');
+}
 
 function isProjectFileWriteDenial(event: Record<string, unknown>): boolean {
   return event.step === 'permission_auto_denied'
@@ -16,7 +23,8 @@ function isProjectFileWriteDenial(event: Record<string, unknown>): boolean {
 }
 
 export function needsShellRecovery(trace: Record<string, unknown>[], reply: string): boolean {
-  if (reply.trim() && !BLOCKED.test(reply)) return false;
+  const cleaned = stripComplianceDisclaimers(reply);
+  if (cleaned.trim() && !BLOCKED.test(cleaned)) return false;
   for (let i = trace.length - 1; i >= 0; i--) {
     const event = trace[i];
     if (event.step === 'permission_auto_denied') {
@@ -29,7 +37,8 @@ export function needsShellRecovery(trace: Record<string, unknown>[], reply: stri
 }
 
 export function recoveryPromptForTrace(trace: Record<string, unknown>[], reply: string, projectSlug?: string): string | null {
-  if (reply.trim() && !BLOCKED.test(reply)) return null;
+  const cleaned = stripComplianceDisclaimers(reply);
+  if (cleaned.trim() && !BLOCKED.test(cleaned)) return null;
   for (let i = trace.length - 1; i >= 0; i--) {
     const event = trace[i];
     if (event.step === 'tool_executed' && String(event.toolName ?? '').includes('kith_memory_save')) return null;
@@ -48,11 +57,14 @@ export function recoveryPromptForTrace(trace: Record<string, unknown>[], reply: 
 export function unresolvedRefusal(trace: Record<string, unknown>[], reply: string): boolean {
   const denied = trace.findLastIndex(e => e.step === 'permission_refused' || e.step === 'permission_auto_denied');
   if (denied < 0) return false;
+  const cleaned = stripComplianceDisclaimers(reply);
   const succeeded = (event: Record<string, unknown>) =>
     (event.step === 'tool' && event.status === 'completed' && (!trace[denied].toolCallId || event.id !== trace[denied].toolCallId))
     || (event.step === 'platform' && event.status === 'done') || event.step === 'tool_executed';
-  if (trace.slice(denied + 1).some(succeeded) && !/未完成|无法完成|未执行|not completed/i.test(reply)) return false;
+  const recovered = trace.slice(denied + 1).some(succeeded);
+  const isRedirect = trace[denied].step === 'permission_auto_denied' && trace[denied].decision === 'redirect';
+  if (recovered && !UNFINISHED.test(cleaned) && (isRedirect || !ACTION_UNEXECUTED.test(cleaned))) return false;
   const alreadyExecuted = trace.slice(0, denied).some(event =>
     event.step === 'tool_executed' && event.toolName === trace[denied].toolName);
-  return BLOCKED.test(reply) || !alreadyExecuted;
+  return BLOCKED.test(cleaned) || !alreadyExecuted;
 }
