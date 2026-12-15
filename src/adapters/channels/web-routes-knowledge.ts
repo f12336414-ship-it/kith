@@ -41,7 +41,7 @@ export interface KnowledgeRoutesDeps {
 export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule {
   return {
     name: 'knowledge',
-    async handle({ method, url, res, readJson, sendJson }) {
+    async handle({ method, url, req, res, readJson, sendJson }) {
       const p = url.pathname;
       if (method === 'GET' && p === '/api/memory') {
         sendJson(200, {
@@ -131,10 +131,31 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
             sendJson(404, { error: 'Artifact not found' });
             return true;
           }
-          res.statusCode = 200;
+          const total = bin.data.length;
+          const rangeHeader = req?.headers?.range;
           res.setHeader('Content-Type', bin.contentType);
+          res.setHeader('Accept-Ranges', 'bytes');
           res.setHeader('X-Content-Type-Options', 'nosniff');
           res.setHeader('Cache-Control', 'no-store');
+          if (typeof rangeHeader === 'string' && rangeHeader.trim()) {
+            const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+            const start = match?.[1] ? Number(match[1]) : 0;
+            const end = match?.[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+            if (!match || (!match[1] && !match[2]) || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || start >= total) {
+              res.statusCode = 416;
+              res.setHeader('Content-Range', `bytes */${total}`);
+              res.end();
+              return true;
+            }
+            const chunk = bin.data.subarray(start, end + 1);
+            res.statusCode = 206;
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+            res.setHeader('Content-Length', chunk.length);
+            res.end(chunk);
+            return true;
+          }
+          res.statusCode = 200;
+          res.setHeader('Content-Length', total);
           res.end(bin.data);
           return true;
         }

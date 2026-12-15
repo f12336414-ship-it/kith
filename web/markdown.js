@@ -45,13 +45,49 @@ export function renderMarkdown(raw) {
   return out.join('');
 }
 
+const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v)$/i;
+const DOC_EXT_RE = /\.(?:md|markdown|txt|json|log|yaml|yml|csv)$/i;
+const LEGACY_ART_EXT_RE = /\.(?:mp4|webm|mov|m4v|png|jpg|jpeg|webp|gif|md|markdown|txt|json|pdf|csv|log|yaml|yml|mp3|wav|m4a|ogg)$/i;
+
+function decodeSafe(s) {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
+function artifactRelFromUrl(url) {
+  const m = /^\/api\/artifacts\?path=([^&\s"'<>]+)/.exec(url);
+  return m ? decodeSafe(m[1]).replace(/\\/g, '/').replace(/^\/+/, '') : '';
+}
+
 function inlineFmt(text) {
-  return text
+  const normalized = text.replace(
+    /(!?\[[^\]]*\]\()file:\/\/\/[^)\s"'<>]*?\/workspace\/artifacts\/([^)\s"'<>]+)\)/gi,
+    (full, prefix, rawRel) => {
+      const rel = decodeSafe(rawRel).replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!rel || rel.includes('..') || !LEGACY_ART_EXT_RE.test(rel)) return full;
+      return `${prefix}/api/artifacts?path=${encodeURIComponent('artifacts/' + rel)}&amp;raw=1)`;
+    }
+  );
+  return normalized
     .replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(
-      /!\[([^\]]*)\]\((\/api\/artifacts\?path=[^)\s"'<>]+?(?:&amp;|&)raw=1)\)/g,
-      '<span class="md-img-wrap"><img class="md-inline-img" src="$2" alt="$1" loading="lazy" data-preview-src="$2" data-preview-title="$1" /></span>'
+      /!?\[([^\]]*)\]\((\/api\/artifacts\?path=[^)\s"'<>]+?(?:&amp;|&)raw=1)\)/g,
+      (full, label, url) => {
+        const rel = artifactRelFromUrl(url);
+        if (VIDEO_EXT_RE.test(rel)) {
+          const title = label || rel.split('/').pop() || '视频';
+          return `<span class="md-video-wrap"><video class="md-inline-video" src="${url}" controls preload="metadata" playsinline></video><span class="md-media-bar"><span class="md-media-name">${title}</span><button type="button" class="btn-link" data-preview-video="${url}" data-preview-title="${title}">大屏播放</button><a href="${url}" target="_blank" rel="noopener noreferrer">新标签打开</a></span></span>`;
+        }
+        return full.startsWith('!')
+          ? `<span class="md-img-wrap"><img class="md-inline-img" src="${url}" alt="${label}" loading="lazy" data-preview-src="${url}" data-preview-title="${label}" /></span>`
+          : full;
+      }
     )
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/api\/artifacts\?path=[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/api\/artifacts\?path=[^\s)]+)\)/g, (_full, label, url) => {
+      const rel = artifactRelFromUrl(url);
+      if (rel && DOC_EXT_RE.test(rel)) {
+        return `<a class="md-art-link" href="${url}" data-artifact-preview="${encodeURIComponent(rel)}" data-preview-title="${label}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      }
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    });
 }

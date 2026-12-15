@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createKnowledgeRoutes } from '../dist/adapters/channels/web-routes-knowledge.js';
 import { rewriteInlineImageLinks } from '../dist/adapters/storage/inline-media.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { BillingService } from '../dist/domain/billing/billing-service.js';
@@ -143,6 +144,87 @@ test('ChatLane end-to-end rewrites assistant reply brain screenshots into /api/a
       assert.equal(saved?.content, res.reply);
     } finally {
       await chat.dispose();
+      storage.close();
+    }
+  });
+});
+
+test('Artifact videos serve with video/mp4 + 206 Range support, rewrite links safely, and render inline HTML5 video + doc modal links', async () => {
+  await withTempDir(async (root) => {
+    const ws = path.join(root, 'workspace');
+    const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    try {
+      const mp4Art = path.join(ws, 'artifacts', 'douyin-ops', 'day02.mp4');
+      const mdArt = path.join(ws, 'artifacts', 'douyin-ops', 'day02-copy.md');
+      const cfgMd = path.join(ws, 'config', 'secret.md');
+      for (const f of [mp4Art, mdArt, cfgMd]) {
+        fs.mkdirSync(path.dirname(f), { recursive: true });
+      }
+      const fakeMp4 = Buffer.from('01234567', 'ascii');
+      fs.writeFileSync(mp4Art, fakeMp4);
+      fs.writeFileSync(mdArt, '# Day 2 Copy');
+      fs.writeFileSync(cfgMd, 'secret');
+
+      // 1. rewriteInlineImageLinks embeds workspace/artifacts mp4 as ![]() and .md as clickable artifact []() link; blocks config/
+      const rewritten = rewriteInlineImageLinks(
+        `视频：[day02.mp4](${pathToFileURL(mp4Art).href})\n文案：[day02-copy.md](${pathToFileURL(mdArt).href})\n禁止：[secret.md](${pathToFileURL(cfgMd).href})`,
+        { workspaceDir: ws, artifacts: storage.artifacts, ownerId: 'task_vid_1' }
+      );
+      assert.match(rewritten, /!\[day02\.mp4\]\(\/api\/artifacts\?path=artifacts%2Fdouyin-ops%2Fday02\.mp4&raw=1\)/);
+      assert.match(rewritten, /\[day02-copy\.md\]\(\/api\/artifacts\?path=artifacts%2Fdouyin-ops%2Fday02-copy\.md&raw=1\)/);
+      assert.equal(rewritten.includes('secret.md](/api/artifacts'), false);
+
+      // 2. Binary video serving + 206 Partial Content Range support
+      const bin = storage.artifacts.readArtifactBinary('artifacts/douyin-ops/day02.mp4');
+      assert.equal(bin?.contentType, 'video/mp4');
+      const listed = storage.artifacts.listScopedArtifacts({ explicitDir: 'douyin-ops' });
+      assert.equal(listed.find((a) => a.name === 'day02.mp4')?.kind, 'video');
+
+      const route = createKnowledgeRoutes({
+        memory: {},
+        skills: { listSkills: () => [], readSkill: () => null },
+        artifacts: storage.artifacts,
+      });
+      const callArtifact = async (rangeHeader) => {
+        const headers = {};
+        let body = null;
+        const res = {
+          statusCode: 0,
+          setHeader(k, v) { headers[k.toLowerCase()] = String(v); },
+          end(buf) { body = buf; },
+        };
+        const handled = await route.handle({
+          method: 'GET',
+          url: new URL('http://127.0.0.1/api/artifacts?path=artifacts%2Fdouyin-ops%2Fday02.mp4&raw=1'),
+          req: { headers: rangeHeader ? { range: rangeHeader } : {} },
+          res,
+          readJson: async () => ({}),
+          sendJson: (c, d) => { res.statusCode = c; body = d; },
+        });
+        assert.equal(handled, true);
+        return { statusCode: res.statusCode, headers, body };
+      };
+      const fullRes = await callArtifact();
+      assert.equal(fullRes.statusCode, 200);
+      assert.equal(fullRes.headers['content-type'], 'video/mp4');
+      assert.equal(fullRes.headers['accept-ranges'], 'bytes');
+      assert.deepEqual(fullRes.body, fakeMp4);
+
+      const rangeRes = await callArtifact('bytes=0-3');
+      assert.equal(rangeRes.statusCode, 206);
+      assert.equal(rangeRes.headers['content-range'], 'bytes 0-3/8');
+      assert.deepEqual(rangeRes.body, Buffer.from('0123', 'ascii'));
+
+      const badRange = await callArtifact('bytes=99-120');
+      assert.equal(badRange.statusCode, 416);
+
+      // 3. renderMarkdown renders inline <video> for both rewritten URLs and legacy file:///.../workspace/artifacts/*.mp4
+      const legacyHtml = renderMarkdown('成片：[day02-openai-skydive.mp4](file:///home/fdl/kith/workspace/artifacts/douyin-ops/day02-openai-skydive.mp4)\n文案：[day02-copy.md](file:///home/fdl/kith/workspace/artifacts/douyin-ops/day02-copy.md)');
+      assert.match(legacyHtml, /<video class="md-inline-video" src="\/api\/artifacts\?path=artifacts%2Fdouyin-ops%2Fday02-openai-skydive\.mp4&amp;raw=1" controls/);
+      assert.match(legacyHtml, /data-preview-video="/);
+      assert.match(legacyHtml, /data-artifact-preview="artifacts%2Fdouyin-ops%2Fday02-copy\.md"/);
+      assert.equal(renderMarkdown('![bad](file:///etc/passwd.mp4)').includes('<video'), false);
+    } finally {
       storage.close();
     }
   });

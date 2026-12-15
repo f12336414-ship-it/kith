@@ -398,6 +398,7 @@ fieldset.group legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
 .modal-preview { width: min(820px, 94vw); }
 .preview-md { padding: 18px 22px; overflow: auto; font-size: 14px; line-height: 1.65; }
 .preview-img { display: block; max-width: 100%; max-height: 76vh; object-fit: contain; margin: 12px auto 18px; padding: 0 18px; }
+.preview-video { display: block; max-width: 100%; max-height: 76vh; margin: 12px auto 18px; padding: 0 18px; border-radius: 10px; background: #000; }
 .work-form-body { padding: 18px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
 
 .drawer-tablist { padding: 0 18px; flex-shrink: 0; background: var(--bg-canvas); }
@@ -575,6 +576,12 @@ dialog.modal-browser { width: min(960px, 95vw); max-height: 92vh; }
 @keyframes kithPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.85); } }
 .md-img-wrap { display: block; margin: 8px 0; }
 .md-inline-img { display: block; max-width: min(360px, 100%); max-height: 360px; object-fit: contain; border-radius: 10px; border: 1px solid var(--border); background: #fff; cursor: zoom-in; }
+.md-video-wrap { display: inline-flex; flex-direction: column; gap: 6px; margin: 8px 0; max-width: min(380px, 100%); }
+.md-inline-video { display: block; width: 100%; max-height: 440px; border-radius: 10px; border: 1px solid var(--border); background: #000; }
+.md-media-bar { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-muted); flex-wrap: wrap; }
+.md-media-name { font-weight: 600; color: var(--text-main); max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btn-link { appearance: none; border: 0; background: transparent; color: var(--accent); font: inherit; padding: 0; cursor: pointer; text-decoration: underline; }
+.md-art-link { text-decoration: underline; text-decoration-style: dotted; }
 
 .inspector-more-menu { position: relative; }
 .inspector-more-menu > summary { list-style: none; cursor: pointer; user-select: none; }

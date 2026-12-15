@@ -258,13 +258,24 @@ function openPreview(title, content, mode = 'text') {
   const preEl = $('preview-body');
   const mdEl = $('preview-md');
   const imgEl = $('preview-image');
+  const vidEl = $('preview-video');
   preEl.classList.toggle('hidden', mode !== 'text');
   mdEl.classList.toggle('hidden', mode !== 'markdown');
   imgEl.classList.toggle('hidden', mode !== 'image');
+  vidEl.classList.toggle('hidden', mode !== 'video');
+  if (mode !== 'video') {
+    vidEl.pause();
+    vidEl.removeAttribute('src');
+    vidEl.load();
+  }
   if (mode === 'image') {
     imgEl.src = content;
     imgEl.alt = title;
+  } else if (mode === 'video') {
+    imgEl.removeAttribute('src');
+    vidEl.src = content;
   } else if (mode === 'markdown') {
+    imgEl.removeAttribute('src');
     mdEl.innerHTML = renderMarkdown(content);
   } else {
     imgEl.removeAttribute('src');
@@ -625,6 +636,12 @@ $('btn-composer-login').addEventListener('click', () => {
 $('btn-open-live-browser')?.addEventListener('click', () => loginModal.openLiveBrowser(workView.selectedSlug()));
 $('btn-close-settings').addEventListener('click', () => $('settings-dialog').close());
 $('btn-close-preview').addEventListener('click', () => $('preview-dialog').close());
+$('preview-dialog').addEventListener('close', () => {
+  const vidEl = $('preview-video');
+  vidEl.pause();
+  vidEl.removeAttribute('src');
+  vidEl.load();
+});
 $('btn-scope-new')?.addEventListener('click', async () => {
   await api('/api/chat/new', { method: 'POST', body: JSON.stringify({ scopeId: activeScopeId }) });
   await refreshHistory();
@@ -894,8 +911,24 @@ connectEvents();
 
 document.addEventListener('click', (e) => {
   const img = e.target?.closest?.('img.md-inline-img');
-  if (!img) return;
-  openPreview(img.dataset.previewTitle || img.alt || '图片预览', img.dataset.previewSrc || img.src, 'image');
+  if (img) {
+    openPreview(img.dataset.previewTitle || img.alt || '图片预览', img.dataset.previewSrc || img.src, 'image');
+    return;
+  }
+  const vidBtn = e.target?.closest?.('button[data-preview-video]');
+  if (vidBtn) {
+    openPreview(vidBtn.dataset.previewTitle || '视频预览', vidBtn.dataset.previewVideo, 'video');
+    return;
+  }
+  const docLink = e.target?.closest?.('a[data-artifact-preview]');
+  if (docLink && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    const rel = decodeURIComponent(docLink.dataset.artifactPreview || '');
+    const title = docLink.dataset.previewTitle || rel.split('/').pop() || '文档预览';
+    api(`/api/artifacts?path=${encodeURIComponent(rel)}`)
+      .then((d) => openPreview(title, d.content || '', /\.(?:md|markdown)$/i.test(rel) ? 'markdown' : 'text'))
+      .catch((err) => showToast(err.message || '文档读取失败'));
+  }
 });
 
 Promise.all([refreshHistory(), refreshScopes(), refreshApprovals(), hydrateActiveChatTasks(), workView.refresh(), refreshOps(), refreshStatus()])

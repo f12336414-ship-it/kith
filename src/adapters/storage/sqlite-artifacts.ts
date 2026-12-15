@@ -10,6 +10,10 @@ for (const [mime, extensions] of Object.entries(CHAT_ATTACHMENT_LIMITS.mediaType
   for (const extension of extensions) MIME_BY_EXT.set('.' + extension, served);
 }
 for (const ext of ['.log', '.yaml', '.yml']) MIME_BY_EXT.set(ext, 'text/plain; charset=utf-8');
+MIME_BY_EXT.set('.mp4', 'video/mp4');
+MIME_BY_EXT.set('.m4v', 'video/mp4');
+MIME_BY_EXT.set('.webm', 'video/webm');
+MIME_BY_EXT.set('.mov', 'video/quicktime');
 
 function contained(root: string, file: string): boolean {
   if (!fs.existsSync(file) || fs.lstatSync(root).isSymbolicLink()) return false;
@@ -59,9 +63,9 @@ function readArtifactBinaryFile(
   if (!candidate.startsWith(root + path.sep) || !contained(root, candidate)) return null;
   const st = fs.statSync(candidate);
   const ext = path.extname(candidate).toLowerCase();
-  const mime = st.isFile() && st.size <= 10 * 1024 * 1024
-    ? MIME_BY_EXT.get(ext)
-    : undefined;
+  const rawMime = MIME_BY_EXT.get(ext);
+  const maxBytes = rawMime?.startsWith('video/') ? 100 * 1024 * 1024 : 10 * 1024 * 1024;
+  const mime = st.isFile() && st.size <= maxBytes ? rawMime : undefined;
   return mime ? { contentType: mime, data: fs.readFileSync(candidate) } : null;
 }
 
@@ -87,7 +91,7 @@ function listScopedArtifactFiles(
       sizeBytes: st.size,
       updatedAt: st.mtime.toISOString(),
       mtimeMs: st.mtimeMs,
-      kind: MIME_BY_EXT.get(ext)?.startsWith('image/') ? 'image' : MIME_BY_EXT.get(ext)?.startsWith('text/') ? 'doc' : 'file',
+      kind: MIME_BY_EXT.get(ext)?.startsWith('image/') ? 'image' : MIME_BY_EXT.get(ext)?.startsWith('video/') ? 'video' : MIME_BY_EXT.get(ext)?.startsWith('text/') ? 'doc' : 'file',
     });
   };
 

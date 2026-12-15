@@ -229,7 +229,7 @@ export function initWorkInspectorPane({
   const renderPlan = (detail) => {
     const ws = detail.workstream;
     const skills = ws.skills?.length ? `<div class="work-artifacts">${ws.skills.map((s) => `<button type="button" class="artifact-chip" data-insp-skill="${escapeHtml(s.id)}">SOP: ${escapeHtml(s.name)}</button>`).join('')}</div>` : '';
-    const arts = ws.artifacts?.length ? `<div class="work-artifacts">${ws.artifacts.map((a) => `<button type="button" class="artifact-chip" data-insp-art="${escapeHtml(a.relPath)}" data-insp-kind="${escapeHtml(a.kind)}" data-insp-name="${escapeHtml(a.name)}">${a.kind === 'image' ? '🖼' : '📄'} ${escapeHtml(a.name)}</button>`).join('')}</div>` : '';
+    const arts = ws.artifacts?.length ? `<div class="work-artifacts">${ws.artifacts.map((a) => `<button type="button" class="artifact-chip" data-insp-art="${escapeHtml(a.relPath)}" data-insp-kind="${escapeHtml(a.kind)}" data-insp-name="${escapeHtml(a.name)}">${a.kind === 'image' ? '🖼' : a.kind === 'video' ? '🎬' : '📄'} ${escapeHtml(a.name)}</button>`).join('')}</div>` : '';
     return `${skills}${arts}<div class="work-plan-md md-body">${renderMarkdown(ws.rawContent || '')}</div>`;
   };
 
@@ -338,6 +338,7 @@ export function initWorkInspectorPane({
       const rel = b.dataset.inspArt;
       const name = b.dataset.inspName || rel;
       if (b.dataset.inspKind === 'image') return openPreview(name, `/api/artifacts?path=${encodeURIComponent(rel)}&raw=1`, 'image');
+      if (b.dataset.inspKind === 'video') return openPreview(name, `/api/artifacts?path=${encodeURIComponent(rel)}&raw=1`, 'video');
       const d = await api(`/api/artifacts?path=${encodeURIComponent(rel)}`);
       if (b.hasAttribute('data-insp-chat')) return openPreview('完整回复', workChatText(d.content), 'markdown');
       openPreview(name, d.content, rel.endsWith('.md') ? 'markdown' : 'text');

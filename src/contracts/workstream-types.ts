@@ -14,7 +14,7 @@ export type WorkstreamPhase = 'ready' | 'running' | 'waiting_event' | 'waiting_u
 export interface WorkstreamArtifact {
   name: string;
   relPath: string;
-  kind: 'doc' | 'image' | 'file';
+  kind: 'doc' | 'image' | 'video' | 'file';
   sizeBytes: number;
   updatedAt: string;
 }

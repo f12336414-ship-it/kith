@@ -36,7 +36,7 @@ export interface ScopedArtifactInfo {
   name: string;
   sizeBytes: number;
   updatedAt: string;
-  kind: 'image' | 'doc' | 'file';
+  kind: 'image' | 'video' | 'doc' | 'file';
 }
 
 export interface ArtifactStorePort {
