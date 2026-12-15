@@ -1,3 +1,4 @@
+import { ProxyAgent } from 'undici';
 import type {
   DiscoveryCollectBatch,
   DiscoveryCollectorPort,
@@ -12,14 +13,31 @@ export interface CollectorDeps {
   fetchImpl?: typeof fetch;
   getSecret?: (key: string) => string | undefined;
   isPaidApisEnabled?: () => boolean;
+  getProxyUrl?: () => string | undefined;
 }
 
 const MAX_PER_SOURCE = 30;
 const TIMEOUT_MS = 10_000;
 const boundMax = (cfg: DiscoverySourceConfig) => Math.min(MAX_PER_SOURCE, Math.max(1, cfg.maxItems ?? 15));
 
+async function withProxyFetch<T>(
+  deps: CollectorDeps,
+  url: string,
+  init: RequestInit,
+  consume: (res: Response) => Promise<T>,
+): Promise<T> {
+  if (deps.fetchImpl) return consume(await deps.fetchImpl(url, init));
+  const proxy = deps.getProxyUrl?.()?.trim();
+  const dispatcher = proxy ? new ProxyAgent(proxy) : undefined;
+  try {
+    const reqInit: RequestInit & { dispatcher?: ProxyAgent } = dispatcher ? { ...init, dispatcher } : init;
+    return await consume(await fetch(url, reqInit));
+  } finally {
+    await dispatcher?.close();
+  }
+}
+
 export function createGithubCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
-  const fetchFn = deps.fetchImpl ?? fetch;
   return {
     source: 'github',
     async collect(cfg, state): Promise<DiscoveryCollectBatch> {
@@ -29,44 +47,44 @@ export function createGithubCollector(deps: CollectorDeps = {}): DiscoveryCollec
       const token = deps.getSecret?.('GITHUB_TOKEN')?.trim();
       if (token) headers.Authorization = `Bearer ${token}`;
       if (state?.etag) headers['If-None-Match'] = state.etag;
-      const res = await fetchFn(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
-      if (res.status === 304) return { ok: true, items: [], etag: state?.etag, cursor: state?.cursor };
-      if (!res.ok) return { ok: false, items: [], error: `GitHub HTTP ${res.status}` };
-      const data = await res.json() as { items?: Array<Record<string, unknown>> };
-      const rows = Array.isArray(data.items) ? data.items : [];
-      const items: DiscoverySourceItemInput[] = rows.map((r) => ({
-        source: 'github', accountScope: cfg.accountScope || 'public', rawItemId: String(r.id),
-        url: typeof r.html_url === 'string' ? r.html_url : undefined,
-        title: String(r.full_name || r.name || r.id),
-        author: typeof (r.owner as { login?: unknown })?.login === 'string' ? String((r.owner as { login: string }).login) : undefined,
-        summary: String(r.description || r.full_name || ''),
-        topics: Array.isArray(r.topics) ? r.topics.filter((t): t is string => typeof t === 'string') : [],
-        publishedAt: typeof r.pushed_at === 'string' ? r.pushed_at : typeof r.updated_at === 'string' ? r.updated_at : undefined,
-        rawPayload: { id: r.id, stars: r.stargazers_count, language: r.language, fullName: r.full_name },
-      }));
-      const latestPush = items.map((i) => i.publishedAt).filter(Boolean).sort().at(-1) ?? state?.cursor;
-      return { ok: true, items, cursor: latestPush, etag: res.headers.get('etag') ?? state?.etag };
+      return withProxyFetch(deps, url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) }, async (res) => {
+        if (res.status === 304) return { ok: true, items: [], etag: state?.etag, cursor: state?.cursor };
+        if (!res.ok) return { ok: false, items: [], error: `GitHub HTTP ${res.status}` };
+        const data = await res.json() as { items?: Array<Record<string, unknown>> };
+        const rows = Array.isArray(data.items) ? data.items : [];
+        const items: DiscoverySourceItemInput[] = rows.map((r) => ({
+          source: 'github', accountScope: cfg.accountScope || 'public', rawItemId: String(r.id),
+          url: typeof r.html_url === 'string' ? r.html_url : undefined,
+          title: String(r.full_name || r.name || r.id),
+          author: typeof (r.owner as { login?: unknown })?.login === 'string' ? String((r.owner as { login: string }).login) : undefined,
+          summary: String(r.description || r.full_name || ''),
+          topics: Array.isArray(r.topics) ? r.topics.filter((t): t is string => typeof t === 'string') : [],
+          publishedAt: typeof r.pushed_at === 'string' ? r.pushed_at : typeof r.updated_at === 'string' ? r.updated_at : undefined,
+          rawPayload: { id: r.id, stars: r.stargazers_count, language: r.language, fullName: r.full_name },
+        }));
+        const latestPush = items.map((i) => i.publishedAt).filter(Boolean).sort().at(-1) ?? state?.cursor;
+        return { ok: true, items, cursor: latestPush, etag: res.headers.get('etag') ?? state?.etag };
+      });
     },
   };
 }
 
 export function createHackerNewsCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
-  const fetchFn = deps.fetchImpl ?? fetch;
   return {
     source: 'hackernews',
     async collect(cfg, state): Promise<DiscoveryCollectBatch> {
       const feed = ['topstories', 'newstories', 'showstories', 'beststories'].includes(cfg.query ?? '') ? cfg.query! : 'showstories';
-      const listRes = await fetchFn(`https://hacker-news.firebaseio.com/v0/${feed}.json`, { signal: AbortSignal.timeout(TIMEOUT_MS) });
-      if (!listRes.ok) return { ok: false, items: [], error: `HN list HTTP ${listRes.status}` };
-      const ids = ((await listRes.json()) as number[]).filter((n) => typeof n === 'number').slice(0, boundMax(cfg));
+      const list = await withProxyFetch(deps, `https://hacker-news.firebaseio.com/v0/${feed}.json`, { signal: AbortSignal.timeout(TIMEOUT_MS) }, async (res) => (
+        res.ok ? { ok: true as const, ids: ((await res.json()) as number[]).filter((n) => typeof n === 'number').slice(0, boundMax(cfg)) } : { ok: false as const, status: res.status }
+      ));
+      if (!list.ok) return { ok: false, items: [], error: `HN list HTTP ${list.status}` };
       const lastId = Number(state?.cursor ?? 0);
-      const targetIds = feed === 'newstories' && Number.isFinite(lastId) && lastId > 0 ? ids.filter((id) => id > lastId) : ids;
+      const targetIds = feed === 'newstories' && Number.isFinite(lastId) && lastId > 0 ? list.ids.filter((id) => id > lastId) : list.ids;
       const settled = await Promise.allSettled(
-        targetIds.map(async (id) => {
-          const itemRes = await fetchFn(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+        targetIds.map((id) => withProxyFetch(deps, `https://hacker-news.firebaseio.com/v0/item/${id}.json`, { signal: AbortSignal.timeout(TIMEOUT_MS) }, async (itemRes) => {
           if (!itemRes.ok) throw new Error(`HN item ${id} HTTP ${itemRes.status}`);
           return itemRes.json() as Promise<Record<string, unknown>>;
-        }),
+        })),
       );
       const items: DiscoverySourceItemInput[] = [];
       let maxSeen = lastId;
@@ -91,7 +109,6 @@ export function createHackerNewsCollector(deps: CollectorDeps = {}): DiscoveryCo
 }
 
 export function createRssCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
-  const fetchFn = deps.fetchImpl ?? fetch;
   return {
     source: 'rss',
     async collect(cfg, state): Promise<DiscoveryCollectBatch> {
@@ -99,22 +116,22 @@ export function createRssCollector(deps: CollectorDeps = {}): DiscoveryCollector
       if (!feedUrl) return { ok: false, items: [], error: 'RSS/Forum source missing url' };
       const headers: Record<string, string> = { 'User-Agent': 'Kith-Discovery/1.0' };
       if (state?.etag) headers['If-None-Match'] = state.etag;
-      const res = await fetchFn(feedUrl, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
-      if (res.status === 304) return { ok: true, items: [], etag: state?.etag, cursor: state?.cursor };
-      if (!res.ok) return { ok: false, items: [], error: `Feed HTTP ${res.status}` };
-      const parsed = parseFeedItems(await res.text(), feedUrl).slice(0, boundMax(cfg));
-      const items: DiscoverySourceItemInput[] = parsed.map((p) => ({
-        source: cfg.source, accountScope: cfg.accountScope || 'public', rawItemId: p.id,
-        url: p.url, outboundUrls: p.outboundUrls, title: p.title, author: p.author,
-        summary: p.summary, publishedAt: p.publishedAt, rawPayload: p.raw,
-      }));
-      return { ok: true, items, etag: res.headers.get('etag') ?? state?.etag, cursor: items[0]?.publishedAt ?? state?.cursor };
+      return withProxyFetch(deps, feedUrl, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) }, async (res) => {
+        if (res.status === 304) return { ok: true, items: [], etag: state?.etag, cursor: state?.cursor };
+        if (!res.ok) return { ok: false, items: [], error: `Feed HTTP ${res.status}` };
+        const parsed = parseFeedItems(await res.text(), feedUrl).slice(0, boundMax(cfg));
+        const items: DiscoverySourceItemInput[] = parsed.map((p) => ({
+          source: cfg.source, accountScope: cfg.accountScope || 'public', rawItemId: p.id,
+          url: p.url, outboundUrls: p.outboundUrls, title: p.title, author: p.author,
+          summary: p.summary, publishedAt: p.publishedAt, rawPayload: p.raw,
+        }));
+        return { ok: true, items, etag: res.headers.get('etag') ?? state?.etag, cursor: items[0]?.publishedAt ?? state?.cursor };
+      });
     },
   };
 }
 
 export function createXReadOnlyCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
-  const fetchFn = deps.fetchImpl ?? fetch;
   return {
     source: 'x',
     async collect(cfg, state): Promise<DiscoveryCollectBatch> {
@@ -129,28 +146,29 @@ export function createXReadOnlyCollector(deps: CollectorDeps = {}): DiscoveryCol
         'tweet.fields': 'created_at,author_id,entities',
         ...(state?.cursor ? { since_id: state.cursor } : {}),
       });
-      const res = await fetchFn(`https://api.x.com/2/tweets/search/recent?${params.toString()}`, {
+      return withProxyFetch(deps, `https://api.x.com/2/tweets/search/recent?${params.toString()}`, {
         headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'Kith-Discovery/1.0' },
         signal: AbortSignal.timeout(TIMEOUT_MS),
+      }, async (res) => {
+        if (!res.ok) return { ok: false, items: [], error: `X Search HTTP ${res.status}` };
+        const json = await res.json() as { data?: Array<Record<string, unknown>>; meta?: { newest_id?: string } };
+        const rows = Array.isArray(json.data) ? json.data : [];
+        const items: DiscoverySourceItemInput[] = rows.map((r) => {
+          const urls = Array.isArray((r.entities as { urls?: unknown[] })?.urls)
+            ? (r.entities as { urls: Array<{ expanded_url?: string }> }).urls.map((u) => u.expanded_url).filter((u): u is string => Boolean(u))
+            : [];
+          const text = String(r.text || '');
+          const id = String(r.id);
+          return {
+            source: 'x', accountScope: cfg.accountScope || 'public', rawItemId: id,
+            url: `https://x.com/i/web/status/${id}`, outboundUrls: [...urls, ...extractTextUrls(text)],
+            title: text.split(/\r?\n/)[0].slice(0, 120) || `X #${id}`,
+            author: typeof r.author_id === 'string' ? r.author_id : undefined,
+            summary: text, publishedAt: typeof r.created_at === 'string' ? r.created_at : undefined, rawPayload: r,
+          };
+        });
+        return { ok: true, items, cursor: json.meta?.newest_id ?? state?.cursor };
       });
-      if (!res.ok) return { ok: false, items: [], error: `X Search HTTP ${res.status}` };
-      const json = await res.json() as { data?: Array<Record<string, unknown>>; meta?: { newest_id?: string } };
-      const rows = Array.isArray(json.data) ? json.data : [];
-      const items: DiscoverySourceItemInput[] = rows.map((r) => {
-        const urls = Array.isArray((r.entities as { urls?: unknown[] })?.urls)
-          ? (r.entities as { urls: Array<{ expanded_url?: string }> }).urls.map((u) => u.expanded_url).filter((u): u is string => Boolean(u))
-          : [];
-        const text = String(r.text || '');
-        const id = String(r.id);
-        return {
-          source: 'x', accountScope: cfg.accountScope || 'public', rawItemId: id,
-          url: `https://x.com/i/web/status/${id}`, outboundUrls: [...urls, ...extractTextUrls(text)],
-          title: text.split(/\r?\n/)[0].slice(0, 120) || `X #${id}`,
-          author: typeof r.author_id === 'string' ? r.author_id : undefined,
-          summary: text, publishedAt: typeof r.created_at === 'string' ? r.created_at : undefined, rawPayload: r,
-        };
-      });
-      return { ok: true, items, cursor: json.meta?.newest_id ?? state?.cursor };
     },
   };
 }

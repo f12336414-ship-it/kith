@@ -1,5 +1,6 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { ProxyAgent } from 'undici';
 import type { ToolExecutionContext } from '../../contracts/ports.js';
 import { extractPage } from './public-blog.js';
 
@@ -78,36 +79,42 @@ async function readTextExcerpt(body: ReadableStream<Uint8Array>): Promise<string
   return out.slice(0, MAX_EXCERPT).trim();
 }
 
-export async function fetchPublicDiscoveryPage(url: string, ctx?: ToolExecutionContext) {
+export async function fetchPublicDiscoveryPage(url: string, ctx?: ToolExecutionContext, proxyUrl?: string) {
   if (ctx?.lane !== 'task' || !ctx.taskId) throw new Error('Task required');
   let current = await assertSafePublicUrl(url);
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const timeout = AbortSignal.timeout(12_000);
-    const res = await fetch(current, {
-      method: 'GET', redirect: 'manual', credentials: 'omit', referrerPolicy: 'no-referrer',
-      headers: { Accept: 'text/html, text/markdown, text/plain, application/json;q=0.9', 'User-Agent': 'Mozilla/5.0 (compatible; Kith-Discovery/1.0)' },
-      signal: ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout,
-    });
-    if ([301, 302, 303, 307, 308].includes(res.status)) {
-      await res.body?.cancel();
-      const loc = res.headers.get('location');
-      if (!loc || hop === MAX_REDIRECTS) throw new Error('Too many redirects');
-      current = await assertSafePublicUrl(new URL(loc, current).toString());
-      continue;
+  const dispatcher = proxyUrl?.trim() ? new ProxyAgent(proxyUrl.trim()) : undefined;
+  try {
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const timeout = AbortSignal.timeout(12_000);
+      const init: RequestInit & { dispatcher?: ProxyAgent } = {
+        method: 'GET', redirect: 'manual', credentials: 'omit', referrerPolicy: 'no-referrer', dispatcher,
+        headers: { Accept: 'text/html, text/markdown, text/plain, application/json;q=0.9', 'User-Agent': 'Mozilla/5.0 (compatible; Kith-Discovery/1.0)' },
+        signal: ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout,
+      };
+      const res = await fetch(current, init);
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        await res.body?.cancel();
+        const loc = res.headers.get('location');
+        if (!loc || hop === MAX_REDIRECTS) throw new Error('Too many redirects');
+        current = await assertSafePublicUrl(new URL(loc, current).toString());
+        continue;
+      }
+      const ct = res.headers.get('content-type') ?? '';
+      if (res.status !== 200 || !res.body) {
+        await res.body?.cancel();
+        throw new Error(`Expected HTTP 200, got ${res.status}`);
+      }
+      if (/^text\/html(?:\s*;|$)/i.test(ct)) {
+        return { url: current, contentType: 'text/html', untrustedPage: await extractPage(res.body, MAX_EXCERPT) };
+      }
+      if (TEXT_TYPES.test(ct)) {
+        return { url: current, contentType: ct.split(';')[0].trim(), untrustedPage: { title: '', excerpt: await readTextExcerpt(res.body) } };
+      }
+      await res.body.cancel();
+      throw new Error(`Unsupported content-type: ${ct || 'unknown'}`);
     }
-    const ct = res.headers.get('content-type') ?? '';
-    if (res.status !== 200 || !res.body) {
-      await res.body?.cancel();
-      throw new Error(`Expected HTTP 200, got ${res.status}`);
-    }
-    if (/^text\/html(?:\s*;|$)/i.test(ct)) {
-      return { url: current, contentType: 'text/html', untrustedPage: await extractPage(res.body, MAX_EXCERPT) };
-    }
-    if (TEXT_TYPES.test(ct)) {
-      return { url: current, contentType: ct.split(';')[0].trim(), untrustedPage: { title: '', excerpt: await readTextExcerpt(res.body) } };
-    }
-    await res.body.cancel();
-    throw new Error(`Unsupported content-type: ${ct || 'unknown'}`);
+    throw new Error('Too many redirects');
+  } finally {
+    await dispatcher?.close();
   }
-  throw new Error('Too many redirects');
 }

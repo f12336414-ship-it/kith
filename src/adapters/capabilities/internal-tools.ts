@@ -267,7 +267,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
   specs.push(...createContextToolSpecs(handlers, defineTool));
   specs.push(...createActionToolSpecs(handlers, defineTool));
   specs.push(...createMonitoringToolSpecs(handlers, defineTool));
-  specs.push(...createDiscoveryToolSpecs(handlers, defineTool));
+  specs.push(...createDiscoveryToolSpecs(handlers, defineTool, runtime?.proxyUrl));
   if (handlers.notifyUser) {
     const notifyUser = handlers.notifyUser;
     specs.push(defineTool('kith_notify_user', 'Send a concise proactive QQ/IM notification and main-chat update ONLY after verified external outcomes or blockers (max 2 per task). Never include secrets.', {

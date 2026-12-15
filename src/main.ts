@@ -142,7 +142,7 @@ async function bootstrap(): Promise<void> {
   const discovery = new DiscoveryService({
     repo: storage.discovery,
     getSettings: () => settings.get().discovery ?? DEFAULT_DISCOVERY_SETTINGS,
-    collectors: createDefaultDiscoveryCollectors({ getSecret: (k) => secrets.get(k), isPaidApisEnabled: () => Boolean(settings.get().discovery?.paidApisEnabled) }),
+    collectors: createDefaultDiscoveryCollectors({ getSecret: (k) => secrets.get(k), isPaidApisEnabled: () => Boolean(settings.get().discovery?.paidApisEnabled), getProxyUrl: () => settings.get().network.proxyUrl }),
     messageRepo: storage.messages, eventBus, notifier,
     invalidateChatScope: (s) => invalidateChatScope?.(s), dispatchResearchTask: (input) => tasks.dispatchTask(input),
     getWorkstreamAutonomy: (s) => storage.workstreams.getBySlug(s)?.autonomy,
