@@ -58,23 +58,29 @@ export function handoffDiscoveryToCreation(
   if (!deps.dispatchCreationTask) {
     return { delivery: reserved.record, deduplicated: false };
   }
-  const res = deps.dispatchCreationTask({
-    kind: 'ops',
-    title: `[发现选题] ${brief.title.slice(0, 48)}`,
-    project: targetSlug,
-    queueProfile: 'workspace',
-    sideEffect: false,
-    idempotencyKey: `disc-create:${detail.discovery.id}:${targetSlug}:${angleKey}`,
-    payload: {
-      discoveryId: detail.discovery.id,
-      deliveryId: reserved.record.id,
-      angleKey,
-      autonomyLimit,
-      previewOnly,
-      publicBrief: brief,
-      objective: brief.objective,
-    },
-  });
+  let res: DispatchTaskResult;
+  try {
+    res = deps.dispatchCreationTask({
+      kind: 'ops',
+      title: `[发现选题] ${brief.title.slice(0, 48)}`,
+      project: targetSlug,
+      queueProfile: 'workspace',
+      sideEffect: false,
+      idempotencyKey: `disc-create:${detail.discovery.id}:${targetSlug}:${angleKey}`,
+      payload: {
+        discoveryId: detail.discovery.id,
+        deliveryId: reserved.record.id,
+        angleKey,
+        autonomyLimit,
+        previewOnly,
+        publicBrief: brief,
+        objective: brief.objective,
+      },
+    });
+  } catch (err) {
+    deps.repo.deleteDelivery(reserved.record.id);
+    throw err;
+  }
   const updated = deps.repo.updateDelivery(reserved.record.id, { status: 'pending', taskId: res.task.id }) ?? reserved.record;
   return { delivery: updated, taskId: res.task.id, deduplicated: false };
 }
@@ -97,6 +103,7 @@ export function dispatchAutoCreationHandoffs(deps: CreationDeps): CreationHandof
 export function onCreationTaskCompleted(deps: CreationDeps, receipt: TaskReceipt, rawOutput?: string): boolean {
   const delivery = deps.repo.findDeliveryByTaskId(receipt.taskId);
   if (!delivery || delivery.destinationKind !== 'workstream_creation') return false;
+  if (delivery.decisionStatus && delivery.decisionStatus !== 'awaiting_review') return false;
   if (receipt.status !== 'done') {
     deps.repo.updateDelivery(delivery.id, {
       status: 'failed',
@@ -158,11 +165,17 @@ export function reviewCreationDelivery(
     discoveryId: delivery.discoveryId, scope: 'user', kind: 'make_video', note: `creation_revise: ${reason.slice(0, 180)}`,
   });
   const baseAngle = (delivery.angleKey || 'default').replace(/-rev\d+$/, '');
-  const existingCount = deps.repo.listDeliveries({ discoveryId: delivery.discoveryId, destinationKind: 'workstream_creation' }).length;
+  const revRe = new RegExp(`^${baseAngle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-rev(\\d+)$`);
+  let maxRev = 1;
+  for (const row of deps.repo.listDeliveries({ discoveryId: delivery.discoveryId, destinationKind: 'workstream_creation' })) {
+    if (row.destinationTarget !== delivery.destinationTarget || !row.angleKey) continue;
+    const m = revRe.exec(row.angleKey);
+    if (m) maxRev = Math.max(maxRev, Number(m[1]));
+  }
   const revision = handoffDiscoveryToCreation(deps, {
     discoveryId: delivery.discoveryId,
     targetSlug: delivery.destinationTarget,
-    angleKey: `${baseAngle}-rev${existingCount + 1}`,
+    angleKey: `${baseAngle}-rev${maxRev + 1}`,
     revisionReason: reason,
   });
   return { delivery: updated, revision };

@@ -142,94 +142,103 @@ export function initGrowthDiscovery({ api, showToast, refreshStatus }) {
     root.querySelectorAll('[data-disc-filter]').forEach((b) => {
       b.onclick = () => { state.filter = b.dataset.discFilter; render(); };
     });
+    const runAction = async (fn, btn) => {
+      if (btn) btn.disabled = true;
+      try { await fn(); }
+      catch (err) { showToast(err?.message || '操作失败'); }
+      finally { if (btn) btn.disabled = false; }
+    };
     const collectBtn = document.getElementById('disc-collect-now');
-    if (collectBtn) collectBtn.onclick = async () => {
-      collectBtn.disabled = true;
-      try { await api('/api/discovery/collect', { method: 'POST', body: '{}' }); showToast('已完成一轮只读采集'); await refresh(); }
-      finally { collectBtn.disabled = false; }
-    };
+    if (collectBtn) collectBtn.onclick = () => runAction(async () => {
+      const res = await api('/api/discovery/collect', { method: 'POST', body: '{}' });
+      const rows = Array.isArray(res?.results) ? res.results : [];
+      if (!rows.length) { showToast('暂无启用的信息源，请先在「探索设置」中配置并启用'); }
+      else {
+        const added = rows.reduce((n, r) => n + (r.insertedItems || 0), 0);
+        const errs = rows.filter((r) => !r.ok).length;
+        showToast(errs ? `采集完成：新增 ${added} 条（${errs} 个源异常）` : `采集完成：新增 ${added} 条线索`);
+      }
+      await refresh();
+    }, collectBtn);
     const shareBtn = document.getElementById('disc-share-now');
-    if (shareBtn) shareBtn.onclick = async () => {
-      shareBtn.disabled = true;
-      try {
-        const res = await api('/api/discovery/share', { method: 'POST', body: '{}' });
-        const count = res?.result?.shared?.length ?? 0;
-        showToast(count ? `已推送 ${count} 条精选发现` : '暂无满足门槛的精选（或处于安静时段）');
-        await refresh();
-      } finally { shareBtn.disabled = false; }
-    };
+    if (shareBtn) shareBtn.onclick = () => runAction(async () => {
+      const res = await api('/api/discovery/share', { method: 'POST', body: '{}' });
+      const count = res?.result?.shared?.length ?? 0;
+      showToast(count ? `已推送 ${count} 条精选发现` : '暂无满足门槛的精选（或处于安静时段）');
+      await refresh();
+    }, shareBtn);
     const pcBtn = document.getElementById('disc-pause-collect');
-    if (pcBtn) pcBtn.onclick = async () => {
+    if (pcBtn) pcBtn.onclick = () => runAction(async () => {
       await api('/api/discovery/settings', { method: 'PUT', body: JSON.stringify({ pauseCollect: !s.pauseCollect }) });
       await refresh();
-    };
+    }, pcBtn);
     const psBtn = document.getElementById('disc-pause-share');
-    if (psBtn) psBtn.onclick = async () => {
+    if (psBtn) psBtn.onclick = () => runAction(async () => {
       await api('/api/discovery/settings', { method: 'PUT', body: JSON.stringify({ pauseShare: !s.pauseShare }) });
       await refresh();
-    };
+    }, psBtn);
     const pcrBtn = document.getElementById('disc-pause-create');
-    if (pcrBtn) pcrBtn.onclick = async () => {
+    if (pcrBtn) pcrBtn.onclick = () => runAction(async () => {
       await api('/api/discovery/settings', { method: 'PUT', body: JSON.stringify({ pauseCreate: !s.pauseCreate }) });
       await refresh();
-    };
+    }, pcrBtn);
     const cfgToggle = document.getElementById('disc-toggle-settings');
     if (cfgToggle) cfgToggle.onclick = () => { state.showSettings = !state.showSettings; render(); };
 
     const form = document.getElementById('disc-settings-form');
-    if (form) form.onsubmit = async (e) => {
+    if (form) form.onsubmit = (e) => {
       e.preventDefault();
       let sources = s.sources || [];
       try { sources = JSON.parse(form.sources.value || '[]'); }
       catch { showToast('信息源 JSON 格式有误'); return; }
-      await api('/api/discovery/settings', {
-        method: 'PUT',
-        body: JSON.stringify({
-          enabled: form.enabled.checked,
-          paidApisEnabled: form.paidApisEnabled.checked,
-          maxSharesPerDay: Number(form.maxSharesPerDay.value),
-          maxRoundsPerDay: Number(form.maxRoundsPerDay.value),
-          quietHoursStart: form.quietHoursStart.value,
-          quietHoursEnd: form.quietHoursEnd.value,
-          defaultCreationWorkstream: form.defaultCreationWorkstream.value,
-          privateShareTarget: form.privateShareTarget.value,
-          sources,
-        }),
+      void runAction(async () => {
+        await api('/api/discovery/settings', {
+          method: 'PUT',
+          body: JSON.stringify({
+            enabled: form.enabled.checked,
+            paidApisEnabled: form.paidApisEnabled.checked,
+            maxSharesPerDay: Number(form.maxSharesPerDay.value),
+            maxRoundsPerDay: Number(form.maxRoundsPerDay.value),
+            quietHoursStart: form.quietHoursStart.value,
+            quietHoursEnd: form.quietHoursEnd.value,
+            defaultCreationWorkstream: form.defaultCreationWorkstream.value,
+            privateShareTarget: form.privateShareTarget.value,
+            sources,
+          }),
+        });
+        showToast('已保存探索设置');
+        await refresh();
       });
-      showToast('已保存探索设置');
-      await refresh();
     };
 
     root.querySelectorAll('.disc-card [data-fb]').forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => {
         const id = btn.closest('.disc-card')?.dataset.discId;
         if (!id) return;
-        btn.disabled = true;
-        try {
+        void runAction(async () => {
           const res = await api(`/api/discovery/${encodeURIComponent(id)}/feedback`, {
             method: 'POST', body: JSON.stringify({ kind: btn.dataset.fb }),
           });
           showToast(res?.taskId ? `已派发研究任务 ${res.taskId}` : '已记录反馈偏好');
           await refresh();
-        } finally { btn.disabled = false; }
+        }, btn);
       };
     });
 
     root.querySelectorAll('.disc-card [data-create]').forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => {
         const id = btn.closest('.disc-card')?.dataset.discId;
         if (!id) return;
-        btn.disabled = true;
-        try {
+        void runAction(async () => {
           const res = await api(`/api/discovery/${encodeURIComponent(id)}/create`, { method: 'POST', body: '{}' });
           showToast(res?.deduplicated ? `已存在创作任务 ${res.taskId || ''}（未重复建单）` : `已转交创作工位 (${res?.taskId || 'queued'})`);
           await refresh();
-        } finally { btn.disabled = false; }
+        }, btn);
       };
     });
 
     root.querySelectorAll('.disc-card [data-review]').forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => {
         const deliveryId = btn.dataset.deliveryId;
         const action = btn.dataset.review;
         if (!deliveryId || !action) return;
@@ -238,15 +247,14 @@ export function initGrowthDiscovery({ api, showToast, refreshStatus }) {
           reason = window.prompt(action === 'revise' ? '请输入具体修改意见：' : '请输入拒绝原因（可选）：') ?? '';
           if (action === 'revise' && !reason.trim()) return;
         }
-        btn.disabled = true;
-        try {
+        void runAction(async () => {
           const res = await api(`/api/discovery/deliveries/${encodeURIComponent(deliveryId)}/review`, {
             method: 'POST',
             body: JSON.stringify({ action, reason, expectedSha256: btn.dataset.sha || undefined }),
           });
           showToast(res?.revision?.taskId ? `已按意见派发修订任务 ${res.revision.taskId}` : '已保存审核结果');
           await refresh();
-        } finally { btn.disabled = false; }
+        }, btn);
       };
     });
   };

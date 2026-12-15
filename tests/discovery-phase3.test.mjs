@@ -8,10 +8,12 @@ import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { createDefaultDiscoveryCollectors } from '../dist/adapters/signals/discovery-collectors.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js';
+import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { sanitizePublicText, normalizeAngleKey } from '../dist/domain/discovery/creation.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
+import { PermissionSession } from '../dist/runtime/permission-session.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
@@ -112,7 +114,8 @@ test('Phase 3: Deduplicated single creation task, previewOnly boundary, zero ext
         content: `推荐 [发现编号: ${discId}]`, createdAt: new Date().toISOString(),
       });
       const chatRes = svc.resolveChatContext('做成视频');
-      assert.ok(chatRes && chatRes.includes(first.taskId));
+      assert.ok(chatRes && chatRes.includes(first.taskId) && chatRes.includes('已转交创作任务'));
+      assert.doesNotMatch(chatRes, /深挖任务/);
       assert.equal(store.tasks.list(20).filter((t) => t.title.includes('发现选题')).length, 1);
 
       // Verify strict preview-only & public-only constraints in dispatched task payload, plus zero external actions.
@@ -125,6 +128,19 @@ test('Phase 3: Deduplicated single creation task, previewOnly boundary, zero ext
       assert.doesNotMatch(JSON.stringify(payload.publicBrief), /bob@secret\.org|secrettoken12345|127\.0\.0\.1:3190/);
       assert.match(payload.publicBrief.objective, /https:\/\/github\.com\/foo\/plant-guard/);
       assert.equal(store.actions.listRecent({}).length, 0);
+
+      // Even if target workstream switches to 'full', PermissionSession MUST hard-deny publish/draft on previewOnly task!
+      const permSession = new PermissionSession({ getPolicy: () => DEFAULT_APPROVALS, autonomy: () => 'full' });
+      const pubCheck = permSession.evaluate(task, {
+        sessionId: 's', options: [], toolName: 'mcp__kith-core__kith_action_reserve', kind: 'other', title: 'pub',
+        rawInput: { platform: 'douyin', account: 'kith', actionType: 'publish', content: 'hi' },
+      }, { workspaceDir: ws, cwd: ws, allowedWriteRoots: [ws] });
+      assert.equal(pubCheck.decision, 'deny');
+      const writeCheck = permSession.evaluate(task, {
+        sessionId: 's', options: [], toolName: 'write_file', kind: 'edit', title: 'write preview',
+        rawInput: { path: path.join(ws, 'artifacts', 'douyin-ops', 'script.md') },
+      }, { workspaceDir: ws, cwd: ws, allowedWriteRoots: [ws] });
+      assert.equal(writeCheck.decision, 'allow');
     } finally {
       workstreams.dispose();
       proactive.dispose();
@@ -246,6 +262,85 @@ test('Phase 3: Preview hash consistency, select/revise/reject retention, and HTT
       assert.match(card, /查看本地预览/);
       assert.match(card, /已选定版本/);
       assert.match(card, /画风不合适/);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('Phase 3 hardening: Rollback failed handoff, collision-free revise, multi-source block precision, and force collect', async () => {
+  await withTempWs(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals);
+    const settingsStore = new SettingsStore(ws);
+    settingsStore.update({
+      discovery: {
+        ...DEFAULT_DISCOVERY_SETTINGS, enabled: true,
+        sources: [
+          { key: 'gh_ai', source: 'github', enabled: true, query: 'ai', intervalSec: 3600 },
+          { key: 'gh_rust', source: 'github', enabled: true, query: 'rust', intervalSec: 3600 },
+        ],
+      },
+    });
+    const fakeFetch = async (url) => {
+      const q = new URL(String(url)).searchParams.get('q');
+      const id = q === 'rust' ? 202 : 101;
+      const name = q === 'rust' ? 'rust-org/fast-cli' : 'ai-org/smart-agent';
+      return new Response(JSON.stringify({
+        items: [{ id, full_name: name, html_url: `https://github.com/${name}`, owner: { login: 'o' }, description: q }],
+      }), { status: 200 });
+    };
+
+    try {
+      let shouldFail = true;
+      const svc = new DiscoveryService({
+        repo: store.discovery,
+        getSettings: () => settingsStore.get().discovery,
+        collectors: createDefaultDiscoveryCollectors({ fetchImpl: fakeFetch }),
+        dispatchCreationTask: (input) => {
+          if (shouldFail) throw new Error('Simulated dispatch outage');
+          return tasks.dispatchTask(input);
+        },
+        hashArtifact: (rel) => store.artifacts.hashArtifact?.(rel) ?? null,
+      });
+
+      // Manual force collect bypasses cooldown even immediately after prior collect.
+      const r1 = await svc.collectDueSources(1_797_310_000_000, { force: true });
+      assert.equal(r1.length, 2);
+      const rCooldown = await svc.collectDueSources(1_797_310_001_000);
+      assert.equal(rCooldown.length, 0);
+      const rForceAgain = await svc.collectDueSources(1_797_310_001_000, { force: true });
+      assert.equal(rForceAgain.length, 2);
+
+      // Two GitHub sources stay isolated on block_source (blocking gh_rust must NOT zero out gh_ai).
+      const aiRec = svc.listDiscoveries().find((d) => d.entityKey === 'github:ai-org/smart-agent');
+      const rustRec = svc.listDiscoveries().find((d) => d.entityKey === 'github:rust-org/fast-cli');
+      assert.ok(aiRec && rustRec);
+      svc.recordFeedback({ discoveryId: rustRec.id, scope: 'user', kind: 'block_source' });
+      assert.equal(svc.getDiscovery(rustRec.id).discovery.score, -100);
+      assert.ok(svc.getDiscovery(aiRec.id).discovery.score > 0);
+
+      // Dispatch failure MUST roll back pending delivery so subsequent retry succeeds!
+      assert.throws(() => svc.handoffToCreation({ discoveryId: aiRec.id }), /Simulated dispatch outage/);
+      assert.equal(store.discovery.listDeliveries({ discoveryId: aiRec.id, destinationKind: 'workstream_creation' }).length, 0);
+      shouldFail = false;
+      const okHandoff = svc.handoffToCreation({ discoveryId: aiRec.id });
+      assert.equal(okHandoff.deduplicated, false);
+      assert.ok(okHandoff.taskId);
+
+      // Replay safety: user decision 'selected' is NEVER overwritten by replayed task completion.
+      const rel = store.artifacts.offloadArtifactBinary(okHandoff.taskId, 'demo.mp4', Buffer.from('v1'));
+      svc.onTaskCompleted({ taskId: okHandoff.taskId, scopeId: 'ws:douyin-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() }, `/api/artifacts?path=${encodeURIComponent(rel)}&raw=1`);
+      const sha = svc.getDiscovery(aiRec.id).deliveries[0].previewSha256;
+      svc.reviewCreationDelivery({ deliveryId: okHandoff.delivery.id, action: 'select', expectedSha256: sha });
+      assert.equal(svc.onTaskCompleted({ taskId: okHandoff.taskId, scopeId: 'ws:douyin-ops', status: 'done', summary: 'replay', finishedAt: new Date().toISOString() }, ''), false);
+      assert.equal(svc.getDiscovery(aiRec.id).deliveries[0].decisionStatus, 'selected');
+
+      // Revise numbering avoids collisions when custom angles & earlier revisions coexist.
+      svc.handoffToCreation({ discoveryId: aiRec.id, angleKey: 'default-rev2' });
+      const revRes = svc.reviewCreationDelivery({ deliveryId: okHandoff.delivery.id, action: 'revise', reason: '换个开场' });
+      assert.equal(revRes.revision.delivery.angleKey, 'default-rev3');
     } finally {
       store.close();
     }

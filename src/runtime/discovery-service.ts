@@ -208,13 +208,16 @@ export class DiscoveryService {
     }
   }
 
-  async collectDueSources(nowMs = Date.now(), onlySourceKey?: string): Promise<DiscoveryCollectSummary[]> {
+  async collectDueSources(nowMs = Date.now(), target?: string | { sourceKey?: string; force?: boolean }): Promise<DiscoveryCollectSummary[]> {
+    const onlySourceKey = typeof target === 'string' ? target : target?.sourceKey;
+    const force = typeof target === 'object' && Boolean(target?.force);
     const settings = this.deps.getSettings();
-    if (!onlySourceKey && (!settings.enabled || settings.pauseCollect)) return [];
+    if (!force && !onlySourceKey && (!settings.enabled || settings.pauseCollect)) return [];
     const targets = onlySourceKey
       ? settings.sources.filter((s) => s.key === onlySourceKey)
       : settings.sources.filter((s) => {
           if (!s.enabled) return false;
+          if (force) return true;
           const cursor = this.deps.repo.getCursor(s.key);
           return !cursor || Date.parse(cursor.nextRunAt) <= nowMs;
         });

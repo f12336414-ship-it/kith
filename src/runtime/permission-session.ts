@@ -21,17 +21,20 @@ export interface PermissionServices {
 export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['autonomy']) {
   const scopeId = task.scopeId ?? 'main';
   const work = task.kind === 'workstream-step';
-  const payload = work || task.kind === 'system-sandbox' ? JSON.parse(task.payloadJson || '{}') : {};
+  const payload = work || task.kind === 'system-sandbox' || task.kind === 'ops' ? JSON.parse(task.payloadJson || '{}') : {};
   const current = autonomy ? autonomy(scopeId) : payload.autonomy;
-  const full = work
-    ? restrictAutonomy(payload.autonomy, current) === 'full'
-    : Boolean(scopeId !== 'main' && autonomy && current === 'full');
+  const previewOnly = payload.previewOnly === true;
+  const explicitLimit = typeof payload.autonomyLimit === 'string' ? payload.autonomyLimit : undefined;
+  const effective = explicitLimit
+    ? restrictAutonomy(explicitLimit, current)
+    : (work ? restrictAutonomy(payload.autonomy, current) : current);
+  const full = !previewOnly && (work ? effective === 'full' : Boolean(scopeId !== 'main' && autonomy && effective === 'full'));
   const monitorPlatform = typeof payload.monitorPlatform === 'string' && payload.monitorPlatform.trim()
     ? payload.monitorPlatform.trim()
     : undefined;
   return {
-    scopeId, fullWorkstream: full, limited: work ? !full : scopeId !== 'main' && current !== 'full',
-    readOnly: payload.recoveryMode === 'reconcile_readonly',
+    scopeId, fullWorkstream: full, limited: previewOnly || (work ? !full : scopeId !== 'main' && effective !== 'full'),
+    readOnly: payload.recoveryMode === 'reconcile_readonly' || previewOnly,
     monitorProbe: task.kind === 'system-sandbox' && payload.systemSource === 'monitor',
     monitorPlatform,
   };

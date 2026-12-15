@@ -16,7 +16,7 @@ export interface DiscoveryRoutesDeps {
   getDiscovery(id: string): DiscoveryDetail | null;
   listCursors(): DiscoverySourceCursorRecord[];
   listShareTargets?(): ShareTargetInfo[];
-  collectDueSources(nowMs?: number, sourceKey?: string): Promise<unknown>;
+  collectDueSources(nowMs?: number, target?: string | { sourceKey?: string; force?: boolean }): Promise<unknown>;
   deliverSelectedShares?(nowMs?: number): Promise<unknown>;
   applyFeedback?(input: { discoveryId?: string; kind: DiscoveryFeedbackKind; note?: string; sourceKey?: string }): unknown;
   handoffToCreation?(input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string }): unknown;
@@ -60,7 +60,7 @@ export function createDiscoveryRoutes(deps: DiscoveryRoutesDeps): WebRouteModule
       if (p === '/api/discovery/collect' && method === 'POST') {
         const body = await readJson();
         const sourceKey = typeof body.sourceKey === 'string' && body.sourceKey.trim() ? body.sourceKey.trim() : undefined;
-        const results = await deps.collectDueSources(Date.now(), sourceKey);
+        const results = await deps.collectDueSources(Date.now(), { sourceKey, force: body.force !== false });
         sendJson(200, { ok: true, results });
         return true;
       }

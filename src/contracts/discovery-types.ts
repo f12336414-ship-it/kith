@@ -259,6 +259,7 @@ export interface DiscoveryRepo {
   getDelivery(id: string): DiscoveryDeliveryRecord | null;
   findDeliveryByTaskId(taskId: string): DiscoveryDeliveryRecord | null;
   updateDelivery(id: string, patch: UpdateDeliveryPatch): DiscoveryDeliveryRecord | null;
+  deleteDelivery(id: string): void;
   listDeliveries(opts?: { discoveryId?: string; destinationKind?: DiscoveryDestinationKind; sinceIso?: string; limit?: number }): DiscoveryDeliveryRecord[];
   countSharesSince(sinceIso: string): number;
   findDiscoveryByMessageId(messageId: string): DiscoveryDetail | null;

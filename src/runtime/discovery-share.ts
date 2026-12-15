@@ -57,20 +57,27 @@ export function listVerifiedPrivateShareTargets(notifier?: Pick<NotifierPort, 'n
   return out;
 }
 
+function extractItemSourceKey(repo: DiscoveryRepo, item: DiscoveryDetail['items'][number] | undefined): string | undefined {
+  if (!item) return undefined;
+  try {
+    const raw = JSON.parse(item.rawJson) as { _sourceKey?: unknown };
+    if (typeof raw._sourceKey === 'string' && raw._sourceKey.trim()) return raw._sourceKey.trim();
+  } catch {}
+  return repo.listCursors().find((c) => c.source === item.source && c.accountScope === item.accountScope)?.sourceKey ?? `${item.source}:${item.accountScope}`;
+}
+
 export function recomputeDiscoveryScores(repo: DiscoveryRepo, discoveryIds?: readonly string[], nowMs = Date.now()): void {
   const feedback = [...repo.listFeedback({ scope: 'user', limit: 200 }), ...repo.listFeedback({ scope: 'kith', limit: 100 })];
+  const blocked = new Set(feedback.filter((f) => f.kind === 'block_source' && f.sourceKey).map((f) => f.sourceKey!));
   const targets = discoveryIds?.length ? discoveryIds : repo.listDiscoveries({ limit: 80 }).map((d) => d.id);
   for (const id of targets) {
     const detail = repo.getDiscovery(id);
     if (!detail) continue;
-    const item = detail.items[0];
-    const sourceKey = item ? `${item.source}:${item.accountScope}` : undefined;
-    const matchedCursor = item
-      ? repo.listCursors().find((c) => c.source === item.source && c.accountScope === item.accountScope)?.sourceKey ?? sourceKey
-      : undefined;
+    const keys = detail.items.map((it) => extractItemSourceKey(repo, it)).filter((k): k is string => Boolean(k));
+    const matchedCursor = keys.find((k) => !blocked.has(k)) ?? keys[0];
     const score = scoreDiscoveryCandidate({
       discoveryId: id, sourceKey: matchedCursor, sourceCount: detail.discovery.sourceCount,
-      publishedAt: item?.publishedAt, topics: detail.discovery.topics, feedback, nowMs,
+      publishedAt: detail.items[0]?.publishedAt, topics: detail.discovery.topics, feedback, nowMs,
     });
     repo.upsertResearch({ discoveryId: id, score });
   }
@@ -111,7 +118,12 @@ export async function deliverDiscoveryShares(deps: ShareDeps, nowMs = Date.now()
     const card = formatDiscoveryShareCard(detail);
     if (deps.messageRepo && !deps.messageRepo.getById?.(messageId)) {
       const createdAt = new Date(nowMs).toISOString();
-      deps.messageRepo.append({ id: messageId, sessionId: 'discovery-share', scopeId: 'main', role: 'assistant', content: card.mainChatMarkdown, createdAt }, card.mainChatMarkdown);
+      try {
+        deps.messageRepo.append({ id: messageId, sessionId: 'discovery-share', scopeId: 'main', role: 'assistant', content: card.mainChatMarkdown, createdAt }, card.mainChatMarkdown);
+      } catch (err) {
+        deps.repo.deleteDelivery(mainRes.record.id);
+        throw err;
+      }
       deps.eventBus?.emit('chat.done', { sessionId: 'discovery-share', scopeId: 'main', messageId, content: card.mainChatMarkdown, stopReason: 'end_turn' });
       deps.invalidateChatScope?.('main');
     }
@@ -153,8 +165,7 @@ export function applyDiscoveryFeedback(
   const detail = input.discoveryId ? deps.repo.getDiscovery(input.discoveryId) : null;
   let sourceKey = input.sourceKey;
   if (!sourceKey && input.kind === 'block_source' && detail?.items[0]) {
-    const it = detail.items[0];
-    sourceKey = deps.repo.listCursors().find((c) => c.source === it.source && c.accountScope === it.accountScope)?.sourceKey ?? `${it.source}:${it.accountScope}`;
+    sourceKey = extractItemSourceKey(deps.repo, detail.items[0]);
   }
   const topicNote = input.note || (detail?.discovery.topics[0] && (input.kind === 'more' || input.kind === 'less') ? detail.discovery.topics[0] : undefined);
   const feedback = deps.repo.recordFeedback({
@@ -207,7 +218,10 @@ export function resolveChatDiscoveryContext(deps: ShareDeps, userText: string): 
   const d = detail.discovery;
   if (fb) {
     const res = applyDiscoveryFeedback(deps, { discoveryId: d.id, scope: 'user', kind: fb.kind, note: fb.note });
-    return `[发现系统回执] 已为用户记录反馈 kind=${fb.kind}（discoveryId=${d.id}, title=${d.title}${res.taskId ? `, 已派发深挖任务 ${res.taskId}` : ''}），当前评分 ${res.discovery?.score ?? d.score}。`;
+    const taskNote = res.taskId
+      ? (fb.kind === 'make_video' ? `, 已转交创作任务 ${res.taskId}` : `, 已派发深挖任务 ${res.taskId}`)
+      : '';
+    return `[发现系统回执] 已为用户记录反馈 kind=${fb.kind}（discoveryId=${d.id}, title=${d.title}${taskNote}），当前评分 ${res.discovery?.score ?? d.score}。`;
   }
   if (!isDiscoveryFollowupCue(userText)) return undefined;
   const urls = detail.items.map((i) => `${i.source}: ${i.canonicalUrl ?? i.title}`).slice(0, 4).join(' | ');

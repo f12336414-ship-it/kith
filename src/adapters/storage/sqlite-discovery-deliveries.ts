@@ -99,6 +99,10 @@ export function updateDiscoveryDelivery(
   return getDiscoveryDelivery(db, id);
 }
 
+export function deleteDiscoveryDelivery(db: DatabaseSync, id: string): void {
+  db.prepare(`DELETE FROM discovery_deliveries WHERE id = ?`).run(id);
+}
+
 export function listDiscoveryDeliveries(
   db: DatabaseSync,
   opts: { discoveryId?: string; destinationKind?: DiscoveryDestinationKind; sinceIso?: string; limit?: number } = {},

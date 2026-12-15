@@ -7,7 +7,7 @@ import type {
   ReserveDeliveryInput, UpdateDeliveryPatch, UpsertDiscoveryResearchInput,
 } from '../../contracts/discovery-types.js';
 import {
-  countDiscoverySharesSince, findDiscoveryDeliveryByTaskId, findDiscoveryIdByMessageId,
+  countDiscoverySharesSince, deleteDiscoveryDelivery, findDiscoveryDeliveryByTaskId, findDiscoveryIdByMessageId,
   getDiscoveryDelivery, listDiscoveryDeliveries, mapDeliveryRow, reserveDiscoveryDelivery, updateDiscoveryDelivery,
 } from './sqlite-discovery-deliveries.js';
 
@@ -150,13 +150,18 @@ export class SqliteDiscoveryStore implements DiscoveryRepo {
           ).run(discoveryId, entityKey, item.title.slice(0, 220), item.summary.slice(0, 1000), JSON.stringify((item.topics ?? []).slice(0, 16)), input.checkedAt, input.checkedAt);
           createdDiscoveries += 1;
         }
+        const rawJson = JSON.stringify(
+          item.rawPayload && typeof item.rawPayload === 'object' && !Array.isArray(item.rawPayload)
+            ? { ...(item.rawPayload as Record<string, unknown>), _sourceKey: input.sourceKey }
+            : { value: item.rawPayload ?? null, _sourceKey: input.sourceKey },
+        );
         this.db.prepare(
           `INSERT INTO discovery_items (id, source, account_scope, raw_item_id, canonical_url, entity_key, title, author, summary, published_at, fetched_at, raw_json, discovery_id, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
         ).run(
           `ditm_${randomUUID().slice(0, 12)}`, item.source, item.accountScope, item.rawItemId,
           item.canonicalUrl ?? item.url ?? null, entityKey, item.title.slice(0, 220), item.author ?? null,
-          item.summary.slice(0, 1000), item.publishedAt ?? null, input.checkedAt, JSON.stringify(item.rawPayload ?? {}), discoveryId,
+          item.summary.slice(0, 1000), item.publishedAt ?? null, input.checkedAt, rawJson, discoveryId,
         );
         if (existing) {
           this.db.prepare(
@@ -248,6 +253,9 @@ export class SqliteDiscoveryStore implements DiscoveryRepo {
   }
   updateDelivery(id: string, patch: UpdateDeliveryPatch): DiscoveryDeliveryRecord | null {
     return updateDiscoveryDelivery(this.db, id, patch);
+  }
+  deleteDelivery(id: string): void {
+    deleteDiscoveryDelivery(this.db, id);
   }
   listDeliveries(opts?: { discoveryId?: string; destinationKind?: DiscoveryDestinationKind; sinceIso?: string; limit?: number }): DiscoveryDeliveryRecord[] {
     return listDiscoveryDeliveries(this.db, opts);

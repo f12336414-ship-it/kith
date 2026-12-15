@@ -189,7 +189,7 @@ async function bootstrap(): Promise<void> {
     deliverWorkerReceipt: (task, receipt, raw) => {
       const s = chatContext.recordTaskReceiptToScope(receipt, raw);
       if (s) chatLane.invalidateScope(s);
-      workstreamRuntime.onTaskCompleted(task, receipt, raw);
+      workstreamRuntime.onTaskCompleted(task, receipt, raw); discovery.onTaskCompleted(receipt, raw);
     },
     recordScopeMirror: (receipt, raw) => { const s = chatContext.recordTaskReceiptToScope(receipt, raw); if (s) chatLane.invalidateScope(s); },
     onTaskFinished: () => localTools.invalidate(),

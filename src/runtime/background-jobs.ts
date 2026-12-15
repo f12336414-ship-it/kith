@@ -9,10 +9,7 @@ export function startBackgroundJobs(bus: EventBusPort, proactive: ProactiveEngin
   const check = () => void proactive.checkTransitionWindow().catch(() => console.warn('[kith] Wakeup deferred'));
   const subscriptions = [
     bus.on('chat.done', ev => proactive.onChatTurnFinished(ev.content)),
-    bus.on('task.completed', ({ receipt, rawOutput }) => {
-      check();
-      discovery?.onTaskCompleted(receipt, rawOutput);
-    }),
+    bus.on('task.completed', check),
   ];
   const maintenance = setInterval(() => {
     try {
