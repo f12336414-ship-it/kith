@@ -44,7 +44,9 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
   if (key === 'protected') return fixed('deny');
   if (t.scopeId === 'ws:discovery' && DISCOVERY_DENIED_RULES.has(key)) return fixed('deny', '探索工位只读隔离');
   if (key === 'read' || key === 'action') return fixed('allow', '内置工具');
-  if (t.readOnly && (isPublish(key) || key === 'draft' || key === 'mail' || key === 'unlock')) return fixed('deny', '只读核验任务');
+  if ((t.readOnly || t.denyPlatformWrites) && (isPublish(key) || key === 'draft' || key === 'mail' || key === 'unlock')) {
+    return fixed('deny', t.readOnly ? '只读核验任务' : '仅预览或受限任务禁止平台外发');
+  }
   const levels = layers(policy, t, key);
   const config = levels.find(v => v.rules?.[key]);
   const notice = levels.find(v => v.notices?.[key]);

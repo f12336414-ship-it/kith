@@ -3,26 +3,72 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { NoticeJob, ProactiveRepo } from '../../contracts/ports.js';
 import type { ProactiveStateRecord } from '../../contracts/runtime-types.js';
 
+export function recordSignalInTx(
+  db: DatabaseSync,
+  signalKey: string,
+  source: string,
+  cursorValue?: string,
+  now = new Date().toISOString()
+): boolean {
+  const existing = db
+    .prepare('SELECT cursor_value FROM seen_signals WHERE signal_key = ?')
+    .get(signalKey) as Record<string, unknown> | undefined;
+  if (existing) {
+    if (cursorValue !== undefined && existing.cursor_value !== cursorValue) {
+      db.prepare('UPDATE seen_signals SET cursor_value = ?, updated_at = ? WHERE signal_key = ?')
+        .run(cursorValue, now, signalKey);
+      return true;
+    }
+    return false;
+  }
+  db.prepare('INSERT INTO seen_signals (signal_key, source, cursor_value, salience, updated_at) VALUES (?, ?, ?, 0, ?)')
+    .run(signalKey, source, cursorValue ?? null, now);
+  return true;
+}
+
+export function writeNoticeInTx(db: DatabaseSync, job: NoticeJob): boolean {
+  const json = JSON.stringify(job);
+  if (job.dedupeKey) {
+    const existing = db.prepare('SELECT id FROM notice_deliveries WHERE dedupe_key = ?').get(job.dedupeKey) as { id?: unknown } | undefined;
+    if (existing) {
+      if (String(existing.id) !== job.item.id) return false;
+      db.prepare('UPDATE notice_deliveries SET item_json = ?, due_at = ? WHERE id = ?').run(json, job.dueAt, job.item.id);
+      return true;
+    }
+  }
+  db.prepare(
+    `INSERT INTO notice_deliveries(id, item_json, due_at, dedupe_key) VALUES (?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET item_json = excluded.item_json, due_at = excluded.due_at,
+       dedupe_key = COALESCE(excluded.dedupe_key, notice_deliveries.dedupe_key)`
+  ).run(job.item.id, json, job.dueAt, job.dedupeKey ?? null);
+  return true;
+}
+
+export function saveNoticeInTx(db: DatabaseSync, job: NoticeJob, policy?: Record<string, string>): boolean {
+  const saved = writeNoticeInTx(db, job);
+  if (saved && policy) {
+    const now = new Date().toISOString();
+    for (const [key, value] of Object.entries(policy)) recordSignalInTx(db, key, 'notice-policy', value, now);
+  }
+  return saved;
+}
+
 export class SqliteProactiveStore implements ProactiveRepo {
   constructor(private readonly db: DatabaseSync) {}
 
   saveNotice(job: NoticeJob, policy?: Record<string, string>): void {
-    if (!policy) return this.writeNotice(job);
+    if (!policy) {
+      writeNoticeInTx(this.db, job);
+      return;
+    }
     this.db.exec('SAVEPOINT enqueue_notice');
     try {
-      this.writeNotice(job);
-      for (const [key, value] of Object.entries(policy)) this.recordSignalIfNew(key, 'notice-policy', value);
+      saveNoticeInTx(this.db, job, policy);
       this.db.exec('RELEASE enqueue_notice');
     } catch (error) {
       this.db.exec('ROLLBACK TO enqueue_notice; RELEASE enqueue_notice');
       throw error;
     }
-  }
-
-  private writeNotice(job: NoticeJob): void {
-    this.db.prepare(`INSERT INTO notice_deliveries(id,item_json,due_at) VALUES (?,?,?)
-      ON CONFLICT(id) DO UPDATE SET item_json=excluded.item_json, due_at=excluded.due_at`)
-      .run(job.item.id, JSON.stringify(job), job.dueAt);
   }
 
   listNotices(): NoticeJob[] {
@@ -40,23 +86,7 @@ export class SqliteProactiveStore implements ProactiveRepo {
   }
 
   recordSignalIfNew(signalKey: string, source: string, cursorValue?: string): boolean {
-    const now = new Date().toISOString();
-    const existing = this.db
-      .prepare('SELECT cursor_value FROM seen_signals WHERE signal_key = ?')
-      .get(signalKey) as Record<string, unknown> | undefined;
-    if (existing) {
-      if (cursorValue !== undefined && existing.cursor_value !== cursorValue) {
-        this.db
-          .prepare('UPDATE seen_signals SET cursor_value = ?, updated_at = ? WHERE signal_key = ?')
-          .run(cursorValue, now, signalKey);
-        return true;
-      }
-      return false;
-    }
-    this.db
-      .prepare('INSERT INTO seen_signals (signal_key, source, cursor_value, salience, updated_at) VALUES (?, ?, ?, 0, ?)')
-      .run(signalKey, source, cursorValue ?? null, now);
-    return true;
+    return recordSignalInTx(this.db, signalKey, source, cursorValue);
   }
 
   addSalience(topicKey: string, delta: number): number {

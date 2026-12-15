@@ -146,11 +146,13 @@
             </div>
             <div class="row-actions">
               <button type="button" id="btn-emergency" class="btn btn-danger-outline" title="停止当前对话并取消全部活跃任务">全部急停</button>
+              <button type="button" id="btn-emergency-resume" class="btn btn-primary hidden" title="解除急停，恢复工位与定时自动调度">恢复自动运行</button>
               <button type="button" id="btn-refresh-work" class="btn">刷新</button>
               <button type="button" id="btn-open-live-browser" class="btn">实时浏览器</button>
               <button type="button" id="btn-new-work" class="btn btn-primary">+ 开设工位</button>
             </div>
           </div>
+          <div id="scheduler-stop-banner" class="auth-banner hidden" role="status"></div>
 
           <div class="work-tabs-shell">
             <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="工作视图切换">
@@ -449,8 +451,8 @@
           </select>
         </div>
         <div class="field">
-          <label for="wf-monitor">内置监听能力（可选）</label>
-          <input id="wf-monitor" name="monitor" type="text" placeholder="例如: builtin:email（默认留空，优先由定时或原生能力驱动）" />
+          <label>巡检与订阅</label>
+          <p class="muted small">结构化巡检计划请在工作详情右侧「巡检与订阅」面板管理。</p>
         </div>
       </div>
       <div class="field-row">

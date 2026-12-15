@@ -20,6 +20,8 @@ function mapWorkstreamRow(r: Record<string, unknown>): WorkstreamMetaRow {
     title: String(r.title),
     status: String(r.status),
     autonomy: String(r.autonomy),
+    controlRevision: Number(r.control_revision ?? 1),
+    bodyRevision: typeof r.body_revision === 'string' && r.body_revision ? r.body_revision : undefined,
     waitFor: typeof r.wait_for === 'string' && r.wait_for ? r.wait_for : undefined,
     waitReason: typeof r.wait_reason === 'string' && r.wait_reason ? r.wait_reason : undefined,
     monitor: typeof r.monitor === 'string' && r.monitor ? r.monitor : undefined,
@@ -36,34 +38,66 @@ function mapWorkstreamRow(r: Record<string, unknown>): WorkstreamMetaRow {
   };
 }
 
+export function updateWorkstreamControlInTx(
+  db: DatabaseSync,
+  slug: string,
+  patch: Partial<Pick<WorkstreamMetaRow, 'status' | 'autonomy' | 'waitFor' | 'waitReason' | 'browserProfile' | 'platforms' | 'bodyRevision'>>,
+  now = new Date().toISOString()
+): number {
+  const sets: string[] = [];
+  const params: Array<string | number | null> = [];
+  let bumpsControl = false;
+  const push = (col: string, val: string | number | null, bump = true) => {
+    sets.push(`${col} = ?`);
+    params.push(val);
+    if (bump) bumpsControl = true;
+  };
+  if (patch.status !== undefined) push('status', patch.status);
+  if (patch.autonomy !== undefined) push('autonomy', patch.autonomy);
+  if (patch.waitFor !== undefined) push('wait_for', patch.waitFor || null);
+  if (patch.waitReason !== undefined) push('wait_reason', patch.waitReason || null);
+  if (patch.browserProfile !== undefined) push('browser_profile', patch.browserProfile || null);
+  if (patch.platforms !== undefined) push('platforms_json', JSON.stringify(patch.platforms));
+  if (patch.bodyRevision !== undefined) push('body_revision', patch.bodyRevision || null, false);
+  if (sets.length === 0) return 0;
+  if (bumpsControl) sets.push('control_revision = control_revision + 1');
+  sets.push('updated_at = ?');
+  params.push(now, slug);
+  const res = db.prepare(`UPDATE workstreams SET ${sets.join(', ')} WHERE lower(slug) = lower(?)`).run(...params);
+  return Number(res.changes);
+}
+
 export class SqliteWorkstreamStore implements WorkstreamRepo {
   constructor(private readonly db: DatabaseSync) {}
 
   upsert(row: WorkstreamMetaRow): void {
+    // Only initialize control fields when the workstream does not yet exist; content sync never overrides SQLite control fields.
+    this.upsertRow(row, false);
+  }
+
+  upsertContent(row: WorkstreamMetaRow): void {
+    this.upsertRow(row, true);
+  }
+
+  private upsertRow(row: WorkstreamMetaRow, contentOnly: boolean): void {
     this.db
       .prepare(
         `INSERT INTO workstreams (
            slug, title, status, autonomy, wait_for, wait_reason, monitor,
            monitor_interval_sec, monitor_network, max_turns_per_burst,
-           platforms_json, browser_profile, cadence, artifact_dir, skill_ids_json, keywords_json, updated_at
+           platforms_json, browser_profile, cadence, artifact_dir, skill_ids_json, keywords_json,
+           control_revision, body_revision, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
          ON CONFLICT(slug) DO UPDATE SET
            title = excluded.title,
-           status = excluded.status,
-           autonomy = excluded.autonomy,
-           wait_for = excluded.wait_for,
-           wait_reason = excluded.wait_reason,
-           monitor = excluded.monitor,
-           monitor_interval_sec = excluded.monitor_interval_sec,
-           monitor_network = excluded.monitor_network,
-           max_turns_per_burst = excluded.max_turns_per_burst,
-           platforms_json = excluded.platforms_json,
-           browser_profile = excluded.browser_profile,
+           ${contentOnly ? '' : ''}max_turns_per_burst = excluded.max_turns_per_burst,
+           platforms_json = CASE WHEN workstreams.platforms_json = '[]' THEN excluded.platforms_json ELSE workstreams.platforms_json END,
            cadence = excluded.cadence,
            artifact_dir = excluded.artifact_dir,
            skill_ids_json = excluded.skill_ids_json,
            keywords_json = excluded.keywords_json,
+           body_revision = COALESCE(excluded.body_revision, workstreams.body_revision),
            updated_at = excluded.updated_at`
       )
       .run(
@@ -83,8 +117,17 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
         row.artifactDir ?? null,
         JSON.stringify(row.skillIds),
         JSON.stringify(row.keywords),
+        row.bodyRevision ?? null,
         row.updatedAt
       );
+  }
+
+  updateControl(
+    slug: string,
+    patch: Partial<Pick<WorkstreamMetaRow, 'status' | 'autonomy' | 'waitFor' | 'waitReason' | 'browserProfile' | 'platforms' | 'bodyRevision'>>
+  ): WorkstreamMetaRow | null {
+    updateWorkstreamControlInTx(this.db, slug, patch);
+    return this.getBySlug(slug);
   }
 
   getBySlug(slug: string): WorkstreamMetaRow | null {

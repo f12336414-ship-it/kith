@@ -5,6 +5,9 @@ import type {
   EventInboxRepo,
   EventInboxStatus,
   EventPriority,
+  EventRequiredOutcome,
+  EventResolutionOp,
+  EventVerificationAuditRow,
   IngestEventInput,
 } from '../../contracts/ports.js';
 
@@ -26,6 +29,9 @@ export function mapEventRow(row: Record<string, unknown>): EventInboxRecord {
     status: String(row.status) as EventInboxStatus,
     taskId: typeof row.task_id === 'string' ? row.task_id : undefined,
     externalActionId: typeof row.external_action_id === 'string' ? row.external_action_id : undefined,
+    requiredOutcome: typeof row.required_outcome === 'string' ? (row.required_outcome as EventRequiredOutcome) : 'action_confirmed',
+    attemptVersion: Number(row.attempt_version ?? row.attempts ?? 0),
+    settlementReason: typeof row.settlement_reason === 'string' ? row.settlement_reason : undefined,
     attempts: Number(row.attempts ?? 0),
     lastError: typeof row.last_error === 'string' ? row.last_error : undefined,
     discoveredAt: String(row.discovered_at),
@@ -59,20 +65,59 @@ export function ingestEventInTx(
   const id = `evt_${randomUUID().slice(0, 12)}`;
   const status: EventInboxStatus = bizDup ? 'deduplicated' : targetSlug ? 'queued' : 'discovered';
   const payloadJson = JSON.stringify(input.payload ?? {});
+  const requiredOutcome = input.requiredOutcome ?? 'action_confirmed';
   db.prepare(
     `INSERT INTO event_inbox (
       id, source, source_account, event_type, platform, raw_event_id, business_key,
-      target_slug, plan_id, priority, title, summary, payload_json, status,
-      attempts, discovered_at, resolved_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+      target_slug, plan_id, priority, required_outcome, title, summary, payload_json, status,
+      attempts, attempt_version, discovered_at, resolved_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`
   ).run(
     id, input.source, input.sourceAccount, input.eventType, input.platform ?? null,
     input.rawEventId, bizKey ?? null, targetSlug ?? null, input.planId ?? null,
-    input.priority ?? 1, input.title.slice(0, 200), input.summary.slice(0, 600),
+    input.priority ?? 1, requiredOutcome, input.title.slice(0, 200), input.summary.slice(0, 600),
     payloadJson, status, now, bizDup ? now : null, now
   );
   const created = db.prepare(`SELECT * FROM event_inbox WHERE id = ?`).get(id) as Record<string, unknown>;
   return { record: mapEventRow(created), deduplicated: Boolean(bizDup) };
+}
+
+export function resolveEventOpsInTx(db: DatabaseSync, ops: readonly EventResolutionOp[], now: string): number {
+  const uncondStmt = db.prepare(
+    `UPDATE event_inbox
+     SET status = ?, task_id = CASE WHEN ? = 'queued' THEN NULL ELSE task_id END,
+         last_error = COALESCE(?, last_error), external_action_id = COALESCE(?, external_action_id),
+         settlement_reason = COALESCE(?, settlement_reason),
+         resolved_at = COALESCE(?, resolved_at), updated_at = ?
+     WHERE id = ? AND status = 'dispatched'`
+  );
+  const condStmt = db.prepare(
+    `UPDATE event_inbox
+     SET status = ?, task_id = CASE WHEN ? = 'queued' THEN NULL ELSE task_id END,
+         last_error = COALESCE(?, last_error), external_action_id = COALESCE(?, external_action_id),
+         settlement_reason = COALESCE(?, settlement_reason),
+         resolved_at = COALESCE(?, resolved_at), updated_at = ?
+     WHERE id = ? AND status = 'dispatched' AND task_id = ? AND (? IS NULL OR attempt_version = ?)`
+  );
+  let updated = 0;
+  for (const op of ops) {
+    const resolvedAt = op.status === 'verified' || op.status === 'failed' ? now : null;
+    for (const id of op.eventIds) {
+      if (op.expectedTaskId) {
+        const expAtt = op.expectedAttempts?.[id] ?? null;
+        updated += Number(condStmt.run(
+          op.status, op.status, op.error ?? null, op.externalActionId ?? null,
+          op.settlementReason ?? null, resolvedAt, now, id, op.expectedTaskId, expAtt, expAtt
+        ).changes);
+      } else {
+        updated += Number(uncondStmt.run(
+          op.status, op.status, op.error ?? null, op.externalActionId ?? null,
+          op.settlementReason ?? null, resolvedAt, now, id
+        ).changes);
+      }
+    }
+  }
+  return updated;
 }
 
 export class SqliteEventStore implements EventInboxRepo {
@@ -143,7 +188,7 @@ export class SqliteEventStore implements EventInboxRepo {
     const now = new Date().toISOString();
     const stmt = this.db.prepare(
       `UPDATE event_inbox
-       SET status = 'dispatched', task_id = ?, attempts = attempts + 1, dispatched_at = ?, updated_at = ?
+       SET status = 'dispatched', task_id = ?, attempts = attempts + 1, attempt_version = attempt_version + 1, dispatched_at = ?, updated_at = ?
        WHERE id = ? AND status = 'queued'`
     );
     this.db.exec('BEGIN IMMEDIATE;');
@@ -160,32 +205,25 @@ export class SqliteEventStore implements EventInboxRepo {
     eventIds: string[],
     status: 'verified' | 'needs_check' | 'queued' | 'failed',
     error?: string,
-    externalActionId?: string
+    externalActionId?: string,
+    expected?: { taskId?: string; attempts?: Record<string, number>; settlementReason?: string }
   ): number {
     if (!eventIds.length) return 0;
     const now = new Date().toISOString();
-    const resolvedAt = status === 'verified' || status === 'failed' ? now : null;
-    const stmt = this.db.prepare(
-      `UPDATE event_inbox
-       SET status = ?,
-           task_id = CASE WHEN ? = 'queued' THEN NULL ELSE task_id END,
-           last_error = COALESCE(?, last_error),
-           external_action_id = COALESCE(?, external_action_id),
-           resolved_at = COALESCE(?, resolved_at), updated_at = ?
-       WHERE id = ? AND status = 'dispatched'`
-    );
     this.db.exec('BEGIN IMMEDIATE;');
-    let updated = 0;
     try {
-      for (const id of eventIds) {
-        updated += Number(stmt.run(status, status, error ?? null, externalActionId ?? null, resolvedAt, now, id).changes);
-      }
+      const updated = resolveEventOpsInTx(this.db, [{
+        eventIds, status, error, externalActionId,
+        expectedTaskId: expected?.taskId,
+        expectedAttempts: expected?.attempts,
+        settlementReason: expected?.settlementReason,
+      }], now);
       this.db.exec('COMMIT;');
+      return updated;
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
-    return updated;
   }
 
   resolveByTask(
@@ -223,5 +261,29 @@ export class SqliteEventStore implements EventInboxRepo {
       recovered += Number(reset.run(now, r.task_id).changes);
     }
     return recovered;
+  }
+
+  auditEvents(slug?: string): EventVerificationAuditRow[] {
+    const sql = slug
+      ? `SELECT id, target_slug, platform, title, status, external_action_id, updated_at FROM event_inbox WHERE target_slug = ? AND status IN ('verified', 'needs_check') ORDER BY updated_at DESC LIMIT 100`
+      : `SELECT id, target_slug, platform, title, status, external_action_id, updated_at FROM event_inbox WHERE status IN ('verified', 'needs_check') ORDER BY updated_at DESC LIMIT 100`;
+    const rows = (slug ? this.db.prepare(sql).all(slug) : this.db.prepare(sql).all()) as Array<Record<string, unknown>>;
+    return rows.map((r) => {
+      const status = String(r.status) as EventInboxStatus;
+      const extId = typeof r.external_action_id === 'string' ? r.external_action_id : undefined;
+      const classification = status === 'needs_check'
+        ? 'needs_check'
+        : extId ? 'verified_with_action' : 'missing_action_link';
+      return {
+        eventId: String(r.id),
+        slug: typeof r.target_slug === 'string' ? r.target_slug : undefined,
+        platform: typeof r.platform === 'string' ? r.platform : undefined,
+        title: String(r.title),
+        status,
+        externalActionId: extId,
+        classification,
+        updatedAt: String(r.updated_at),
+      };
+    });
   }
 }

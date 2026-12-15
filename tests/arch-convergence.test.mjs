@@ -207,7 +207,7 @@ test('03 & 04: Reverse-order B-only confirmation leaves A needs_check, and Exter
       assert.equal(opB?.status, 'verified');
       assert.equal(opA?.status, 'needs_check');
 
-      // Coarse count-level CNBlogs event links cleanly when single candidate has a confirmed reply
+      // Coarse count-level CNBlogs event cannot guess verified without matching target evidence -> stays needs_check.
       const rCn = store.events.ingest({
         source: 'monitor', sourceAccount: 'cnblogs', eventType: 'comment.new', platform: 'cnblogs',
         rawEventId: 'cnblogs:99:count:2', businessKey: 'cnblogs:post:99:count:2', targetSlug: 'blog-ops',
@@ -218,7 +218,7 @@ test('03 & 04: Reverse-order B-only confirmation leaves A needs_check, and Exter
         actionType: 'reply', contentHash: 'h', targetKey: 'comment:555',
         status: 'confirmed', createdAt: now, updatedAt: now,
       }], task, { taskId, scopeId: 'ws:blog-ops', status: 'done', summary: 'Done', finishedAt: now });
-      assert.equal(cnPlan.ops[0]?.status, 'verified');
+      assert.equal(cnPlan.ops[0]?.status, 'needs_check');
     } finally {
       store.close();
     }
@@ -478,14 +478,9 @@ test('Sec 5.1-5.3: Workstream monitor syncs monitor_plans immediately, health fl
   await withTempWs(async (ws) => {
     const env = makeEnv(ws);
     try {
-      const created = env.workstreams.createWorkstream({
+      env.workstreams.createWorkstream({
         slug: 'blog-ops', title: 'Blog', goal: 'Ops', platforms: ['csdn'],
-        monitor: 'monitors/blog-csdn-comments.mjs', monitorIntervalSec: 300, monitorNetwork: true,
       });
-      assert.equal(env.store.monitors.listPlans('blog-ops').length, 1);
-      assert.equal(env.store.monitors.listPlans('blog-ops')[0].id, 'legacy_blog-ops');
-
-      env.workstreams.updateWorkstream('blog-ops', { revision: created.revision, monitor: '', platforms: ['csdn'] });
       assert.equal(env.store.monitors.listPlans('blog-ops').length, 0);
 
       env.store.monitors.upsertPlan({
@@ -494,6 +489,7 @@ test('Sec 5.1-5.3: Workstream monitor syncs monitor_plans immediately, health fl
         lastRunAt: new Date(Date.now() - 10_000).toISOString(),
         nextRunAt: new Date(Date.now() + 290_000).toISOString(),
       });
+      assert.equal(env.store.monitors.listPlans('blog-ops').length, 1);
       const needsCheckEvt = env.store.events.ingest({
         source: 'monitor', sourceAccount: 'csdn', eventType: 'comment.new', platform: 'csdn',
         rawEventId: 'nc-1', targetSlug: 'blog-ops', priority: 1, title: 'NC', summary: 'NC', payload: {},

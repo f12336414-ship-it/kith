@@ -150,7 +150,11 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       const origin = scope(ctx);
       const project = input.project || (typeof input.payload?.project === 'string' ? input.payload.project : undefined);
       const scopeId = project && origin === 'main' && !ctx?.taskId ? undefined : origin;
-      return deps.tasks.dispatchTask({ ...input, scopeId, originScopeId: origin });
+      return deps.tasks.dispatchTask(
+        { ...input, scopeId, originScopeId: origin },
+        undefined,
+        { origin: ctx?.taskId ? 'subtask' : 'user_chat', parentTaskId: ctx?.taskId }
+      );
     },
     notifyUser: async (input, ctx) => {
       if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
@@ -232,12 +236,13 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
           actionReserve: async (input, ctx) => deps.actionGuard!.reserve({ ...input, taskId: ctx?.taskId, scopeId: scope(ctx) }),
           actionFinish: async (input, ctx) => {
             if (!ctx?.taskId) throw new Error('Task required');
-            return deps.actionGuard!.finish(input, {taskId:ctx.taskId,scopeId:scope(ctx)});
+            return deps.actionGuard!.finish(input, { taskId: ctx.taskId, scopeId: scope(ctx) }, 'reserved', 'model_reported');
           },
           actionReconcile: async (input, ctx) => {
             if (!ctx?.taskId || !input.note?.trim() || input.status === 'uncertain') throw new Error('核验记录需要有效依据');
-            const owner = {taskId:ctx.taskId,scopeId:scope(ctx)};
-            return authorized(ctx, 'kith_action_reconcile', input, async () => deps.actionGuard!.finish(input, owner, 'uncertain'));
+            const owner = { taskId: ctx.taskId, scopeId: scope(ctx) };
+            return authorized(ctx, 'kith_action_reconcile', input, async () =>
+              deps.actionGuard!.finish(input, owner, 'uncertain', 'user_reconcile'));
           },
           actionList: async (query) => deps.actionGuard!.list(query),
         }

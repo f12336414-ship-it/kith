@@ -3,13 +3,12 @@ import type { EventBusPort } from '../contracts/events.js';
 import type { EmailPort } from '../contracts/email-types.js';
 import type {
   EventInboxRepo, EventSubscriptionRepo, ExternalActionRepo, MessageRepo, MonitorPlanRepo,
-  PendingWorkAction, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, TaskRepo, WorkstreamMetaRow, WorkstreamScheduleRepo,
+  PendingWorkAction, ProactivePort, ProactiveRepo, SandboxPort, SchedulerControlRepo, TaskDispatchPort, TaskRepo, WorkstreamMetaRow, WorkstreamScheduleRepo,
 } from '../contracts/ports.js';
 import type { WorkstreamActivityTracker } from './workstream-activity.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { EventRouter } from './event-router.js';
 import { MonitorCoordinator } from './monitor-coordinator.js';
-import { WorkstreamMonitorRunner, type MonitorTarget } from './workstream-monitor.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 
 export interface WorkstreamRuntimeDeps {
@@ -18,11 +17,13 @@ export interface WorkstreamRuntimeDeps {
   activity?: WorkstreamActivityTracker;
   tasks: TaskDispatchPort;
   taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'> & { getById?: TaskRepo['getById'] };
-  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
-  monitors?: MonitorPlanRepo;
-  subscriptions?: EventSubscriptionRepo;
-  events?: EventInboxRepo;
-  proactive: Pick<ProactivePort, 'recordDirectNotice'>;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'>;
+  monitors: MonitorPlanRepo;
+  subscriptions: EventSubscriptionRepo;
+  events: EventInboxRepo;
+  schedulerControl?: SchedulerControlRepo;
+  readToolScript?: (relPath: string) => { content: string; sha256: string } | null;
+  proactive: Pick<ProactivePort, 'recordDirectNotice'> & { kickDeliveries?: () => void };
   proactiveRepo: ProactiveRepo;
   schedule: WorkstreamScheduleRepo;
   sandbox: SandboxPort;
@@ -36,46 +37,37 @@ export interface WorkstreamRuntimeDeps {
 }
 
 export interface MonitoringBridge {
-  router?: EventRouter;
-  coordinator?: MonitorCoordinator;
+  router: EventRouter;
+  coordinator: MonitorCoordinator;
   tick(nowMs?: number): Promise<number>;
   reconcileOnStartup(taskRepo: Pick<TaskRepo, 'listActive'> | undefined, activeSlugs: string[]): number;
 }
 
 export function createMonitoringBridge(deps: {
   workspaceDir: string;
-  monitors?: MonitorPlanRepo;
-  subscriptions?: EventSubscriptionRepo;
-  events?: EventInboxRepo;
-  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  monitors: MonitorPlanRepo;
+  subscriptions: EventSubscriptionRepo;
+  events: EventInboxRepo;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'>;
   listPendingActions?: () => PendingWorkAction[];
   sandbox: SandboxPort;
   proactiveRepo: ProactiveRepo;
   email?: EmailPort;
+  readToolScript?: (relPath: string) => { content: string; sha256: string } | null;
+  isStopped?: () => boolean;
   listWorkstreams: () => WorkstreamMetaRow[];
-  listLegacyTargets: () => MonitorTarget[];
   enqueueWork: (slug: string, key: string, opts: WorkstreamTriggerOptions, dueAt?: number) => void;
   triggerStep: (slug: string, opts: WorkstreamTriggerOptions) => { accepted: boolean };
-  onDirectNotify: (slug: string, title: string, body: string) => void;
+  onDirectNotify: (slug: string, title: string, body: string, dedupeKey?: string) => void;
   onMonitorTick?: (slug: string, info: { script: string; ok: boolean; triggered: boolean; summary: string; durationMs: number; at: string }) => void;
 }): MonitoringBridge {
-  if (!deps.monitors || !deps.subscriptions || !deps.events) {
-    const legacy = new WorkstreamMonitorRunner({
-      workspaceDir: deps.workspaceDir, sandbox: deps.sandbox, proactiveRepo: deps.proactiveRepo, email: deps.email,
-      listMonitorTargets: deps.listLegacyTargets,
-      onTrigger: (slug, summary, data) => deps.triggerStep(slug, { source: 'monitor', summary, data }).accepted,
-      onDirectNotify: deps.onDirectNotify, onMonitorTick: deps.onMonitorTick,
-    });
-    return { tick: (nowMs) => legacy.tick(nowMs), reconcileOnStartup: () => 0 };
-  }
-
   const router = new EventRouter({
     events: deps.events,
     subscriptions: deps.subscriptions,
     actionRepo: deps.actionRepo,
     listPendingActions: deps.listPendingActions,
     enqueueWork: deps.enqueueWork,
-    notifyUser: deps.onDirectNotify,
+    notifyUser: (slug, title, body) => deps.onDirectNotify(slug, title, body),
   });
 
   const coordinator = new MonitorCoordinator({
@@ -87,6 +79,8 @@ export function createMonitoringBridge(deps: {
     sandbox: deps.sandbox,
     proactiveRepo: deps.proactiveRepo,
     email: deps.email,
+    readToolScript: deps.readToolScript,
+    isStopped: deps.isStopped,
     listWorkstreams: deps.listWorkstreams,
     onTriggerScheduled: (plan) =>
       deps.triggerStep(plan.slug, {
@@ -105,7 +99,6 @@ export function createMonitoringBridge(deps: {
     coordinator,
     tick: (nowMs) => coordinator.tick(nowMs),
     reconcileOnStartup(taskRepo, activeSlugs) {
-      coordinator.syncLegacyPlans();
       const activeIds = new Set((taskRepo?.listActive() ?? []).map((t) => t.id));
       return router.reconcileOnStartup((id) => activeIds.has(id), activeSlugs);
     },

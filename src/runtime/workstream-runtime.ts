@@ -9,8 +9,8 @@ import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import { buildTriggerPayload, isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
 import { clearCircuitOnWorkstreamRecovery, clearStaleHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
 import { restrictAutonomy } from './workstream-context.js';
-import { buildPendingAction, WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
-import { prepareDoneEffect, prepareFailedEffect, type StepCommitEffect } from './workstream-step-commit.js';
+import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
+import { commitWorkstreamStep, prepareDoneEffect, prepareFailedEffect, type StepCommitEffect } from './workstream-step-commit.js';
 
 export type { WorkstreamRuntimeDeps };
 
@@ -31,6 +31,7 @@ export class WorkstreamRuntime {
       deps.schedule,
       (slug, opts) => this.triggerStep(slug, opts),
       () => this.monitorBridge.router?.flushAllPending(this.deps.workstreams.automaticTargets().map((w) => w.slug)),
+      () => this.isStopped(),
     );
     this.retryBaseMs = deps.retryBaseMs ?? 15_000;
     this.halfOpenDelayMs = deps.halfOpenDelayMs ?? 30 * 60_000;
@@ -39,14 +40,22 @@ export class WorkstreamRuntime {
     this.monitorBridge = createMonitoringBridge({
       workspaceDir: deps.workspaceDir, monitors: deps.monitors, subscriptions: deps.subscriptions, events: deps.events,
       actionRepo: deps.actionRepo, sandbox: deps.sandbox, proactiveRepo: deps.proactiveRepo, email: deps.email,
+      readToolScript: deps.readToolScript, isStopped: () => this.isStopped(),
       listPendingActions: () => deps.schedule.pendingActions(),
       listWorkstreams: () => deps.workstreams.automaticTargets(),
-      listLegacyTargets: () => deps.workstreams.listMonitorTargets(),
       enqueueWork: (s, k, o, d) => this.schedule.enqueue(s, k, o, d),
       triggerStep: (s, o) => this.triggerStep(s, o),
       onDirectNotify: (slug, title, body) => this.notices.send(slug, title, body, 'urgent'),
       onMonitorTick: (slug, info) => deps.activity?.recordMonitorTick(slug, info),
     });
+  }
+
+  isStopped(): boolean { return this.deps.schedulerControl?.getControlState().state === 'stopped'; }
+
+  resumeScheduling(): void {
+    if (this.isStopped()) return;
+    this.schedule.resume();
+    this.deps.proactive.kickDeliveries?.();
   }
 
   start(): void {
@@ -58,11 +67,9 @@ export class WorkstreamRuntime {
         if (this.handleLoginResolved(ev.site, ev.scopeId) && ev.id) this.trackHandledLogin(ev.id);
       }),
       this.deps.eventBus.on('evolution.updated', (ev) => {
-        if (ev.status !== 'applied') return;
+        if (ev.status !== 'applied' || this.isStopped()) return;
         for (const ws of this.deps.workstreams.automaticTargets()) {
-          if (ws.waitFor === 'capability') {
-            this.triggerStep(ws.slug, { source: 'capability', summary: `新能力 ${ev.summary} 已就绪，继续推进。` });
-          }
+          if (ws.waitFor === 'capability') this.triggerStep(ws.slug, { source: 'capability', summary: `新能力 ${ev.summary} 已就绪，继续推进。` });
         }
       }),
       this.deps.eventBus.on('task.completed', ({ receipt }) => { clearCircuitOnWorkstreamRecovery(receipt, this.deps); }),
@@ -73,14 +80,12 @@ export class WorkstreamRuntime {
   private handleTaskCancelled(taskId: string): void {
     const task = this.deps.taskRepo?.getById?.(taskId);
     const slug = task ? readStep(task.payloadJson).slug : '';
-    const released = this.deps.events?.resolveByTask(taskId, 'queued', '任务已取消，释放事件占用') ?? 0;
+    this.deps.events?.resolveByTask(taskId, 'queued', '任务已取消，释放事件占用');
     if (slug) this.deps.schedule.markStepApplied(taskId);
-    if (released > 0 && slug && this.deps.workstreams.getWorkstream(slug)?.status === 'active') {
-      this.monitorBridge.router?.flushWorkstream(slug);
-    }
   }
 
   recoverInterruptedOnStartup(): string[] {
+    if (this.isStopped()) return [];
     const activeSlugs = this.deps.workstreams.automaticTargets().map((w) => w.slug);
     this.monitorBridge.reconcileOnStartup(this.deps.taskRepo, []);
     const recovered = this.deps.taskRepo
@@ -108,6 +113,7 @@ export class WorkstreamRuntime {
   }
 
   handleLoginResolved(site: string, scopeId?: string): boolean {
+    if (this.isStopped()) return false;
     let triggered = false;
     for (const ws of this.deps.workstreams.automaticTargets()) {
       if (!matchesLoginWait(ws, site, scopeId)) continue;
@@ -134,6 +140,7 @@ export class WorkstreamRuntime {
     return triggered;
   }
   triggerStep(slug: string, opts: WorkstreamTriggerOptions): { accepted: boolean; reason?: string; task?: TaskRecord } {
+    if (this.isStopped()) return { accepted: false, reason: 'scheduler_stopped' };
     let ws = this.deps.workstreams.getWorkstream(slug);
     if (!ws) return { accepted: false, reason: 'not_found' };
     if (ws.status === 'done' || ws.status === 'archived') return { accepted: false, reason: 'closed' };
@@ -163,7 +170,9 @@ export class WorkstreamRuntime {
       skillIds: ws.skills.map((s) => s.id),
       forceRerun: !opts.idempotencyKey, idempotencyKey: opts.idempotencyKey,
       payload: buildTriggerPayload(ws, opts, autonomy, summary),
-    }, opts.modelChoice);
+    }, opts.modelChoice, {
+      origin: opts.source === 'monitor' ? 'event_router' : opts.recoveryMode ? 'recovery' : 'workstream_schedule',
+    });
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
     this.monitorBridge.router?.onTaskDispatched(task);
     if (ws.waitFor || ws.waitReason) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: '', waitReason: '', ...(!ws.nextWakeup ? { wakeAt: null } : {}) });
@@ -190,7 +199,7 @@ export class WorkstreamRuntime {
     if (!w.topicKey.startsWith('ws:')) return false;
     const hit = this.deps.workstreams.getWorkstreamMeta(w.topicKey.slice(3));
     if (!hit || w.topicKey !== 'ws:' + hit.slug || hit.status === 'done' || hit.status === 'archived') return true;
-    if (hit.status !== 'active' || hit.autonomy === 'manual') return 'defer';
+    if (this.isStopped() || hit.status !== 'active' || hit.autonomy === 'manual') return 'defer';
     const res = this.triggerStep(hit.slug, { source: 'wakeup', idempotencyKey: `wake:${w.topicKey}:${w.wakeAtIso}`, summary: w.note || '定时跟进节点触发' });
     return res.accepted || res.reason === 'duplicate_event' ? true : 'defer';
   }
@@ -208,6 +217,7 @@ export class WorkstreamRuntime {
   }
   tickMonitors(nowMs?: number): Promise<number> {
     this.notices.retryChatWrites();
+    if (this.isStopped()) return Promise.resolve(0);
     return this.monitorBridge.tick(nowMs);
   }
   runMonitorPlanNow(planId: string) {
@@ -219,7 +229,7 @@ export class WorkstreamRuntime {
   updateAndResume(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null {
     const prev = this.deps.workstreams.getWorkstream(slug);
     const next = this.deps.workstreams.updateWorkstream(slug, patch);
-    if (patch.status === 'active' && next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor && !next.nextWakeup) {
+    if (!this.isStopped() && patch.status === 'active' && next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor && !next.nextWakeup) {
       if (this.monitorBridge.router?.flushWorkstream(slug)) return next;
       if (this.deps.schedule.pendingActions().some(a => a.slug === next.slug) || this.deps.schedule.getCircuit(next.slug)) return next;
       this.triggerStep(slug, { source: 'user', summary: '工作已恢复进行，继续当前下一步。' });
@@ -256,28 +266,16 @@ export class WorkstreamRuntime {
       this.commitStep(task.id, slug, plan);
       return;
     }
-    if (effect.notice) this.notices.send(ws.slug, effect.notice.title, effect.notice.body, effect.notice.urgency, `step:${task.id}`);
-    if (effect.patch) this.deps.workstreams.updateWorkstream(ws.slug, effect.patch);
-    this.commitStep(task.id, ws.slug, plan, effect);
+    if (!this.commitStep(task.id, ws.slug, plan, effect)) return;
     if (effect.activity) this.deps.activity?.recordRecovery(ws.slug, effect.activity.text, effect.activity.level, task.id);
-    if (effect.enqueue) this.schedule.wake();
-    if (plan?.exhaustedNotice) this.notices.send(plan.exhaustedNotice.slug, plan.exhaustedNotice.title, plan.exhaustedNotice.body, 'urgent', `evt_exhausted:${task.id}`);
-    if (plan?.shouldFlush && plan.slug) this.monitorBridge.router?.flushWorkstream(plan.slug);
+    if (!this.isStopped()) {
+      if (effect.enqueue) this.schedule.wake();
+      if (plan?.shouldFlush && plan.slug) this.monitorBridge.router?.flushWorkstream(plan.slug);
+    }
   }
 
-  private commitStep(taskId: string, slug: string, plan?: EventSettlementPlan, effect?: StepCommitEffect): void {
-    const enqueue = effect?.enqueue
-      ? { action: buildPendingAction(slug, effect.enqueue.key, effect.enqueue.options, Date.now() + effect.enqueue.delayMs), source: effect.enqueue.options.source }
-      : undefined;
-    const openCircuit = effect?.circuit ? { slug, taskId, reason: effect.circuit } : undefined;
-    if (this.deps.schedule.commitStepSettlement) {
-      this.deps.schedule.commitStepSettlement({ taskId, eventOps: plan?.ops, enqueue, openCircuit });
-      return;
-    }
-    for (const op of plan?.ops ?? []) this.deps.events?.resolveByIds(op.eventIds, op.status, op.error, op.externalActionId);
-    if (enqueue) this.deps.schedule.enqueueAction(enqueue.action, enqueue.source);
-    if (openCircuit) this.deps.schedule.openCircuit(openCircuit.slug, openCircuit.taskId, openCircuit.reason);
-    this.deps.schedule.markStepApplied(taskId);
+  private commitStep(taskId: string, slug: string, plan?: EventSettlementPlan, effect?: StepCommitEffect): boolean {
+    return commitWorkstreamStep(this.deps, this.notices, this.isStopped(), taskId, slug, plan, effect);
   }
   private trackHandledLogin(id: string): void {
     this.handledLoginIds.add(id);

@@ -375,7 +375,32 @@ function renderRouteSteps(entry) {
 }
 
 async function refreshStatus() {
-  const [{ status, usage }, settingsRes] = await Promise.all([api('/api/usage'), api('/api/settings')]);
+  const [{ status, usage }, settingsRes, ctrlRes] = await Promise.all([
+    api('/api/usage'),
+    api('/api/settings'),
+    api('/api/scheduler-control').catch(() => null),
+  ]);
+  const ctrl = ctrlRes?.control;
+  const stopBanner = $('scheduler-stop-banner');
+  const resumeBtn = $('btn-emergency-resume');
+  const stopped = ctrl?.state === 'stopped';
+  if (resumeBtn) resumeBtn.classList.toggle('hidden', !stopped);
+  if (stopBanner) {
+    stopBanner.classList.toggle('hidden', !stopped);
+    if (stopped) {
+      stopBanner.innerHTML = '';
+      const txt = document.createElement('div');
+      txt.className = 'auth-banner-text';
+      const strong = document.createElement('strong');
+      strong.textContent = '调度已急停 · 已阻止新任务';
+      const span = document.createElement('span');
+      span.textContent = `仍在收尾 ${ctrl.finishingCount || 0} 项 · 待核实 ${ctrl.needsCheckCount || 0} 项（重启不自动解除）`;
+      txt.append(strong, span);
+      stopBanner.appendChild(txt);
+    } else {
+      stopBanner.innerHTML = '';
+    }
+  }
   latestSites = settingsRes.settings?.sites || [];
   const persona = settingsRes.settings?.persona || { assistantName: 'Kith', userName: '', tonePreset: 'default' };
   const brandEl = document.querySelector('.brand-name');
@@ -715,9 +740,15 @@ $('btn-stop').addEventListener('click', async () => {
   showToast(result.stopped ? '已停止当前对话' : '当前对话没有运行中的回复');
 });
 $('btn-emergency').addEventListener('click', async () => {
-  if (!window.confirm('确认停止对话并取消全部正在执行和排队的后台任务？')) return;
+  if (!window.confirm('确认停止对话并持久化急停所有后台自动运行？')) return;
   const r = await api('/api/emergency-stop', { method: 'POST' });
-  showToast(`已急停对话与 ${r.cancelledTasks} 个后台任务`);
+  showToast(`已阻止新任务，取消 ${r.cancelledTasks} 个后台任务`);
+  await Promise.all([workView.refresh(), refreshApprovals(), refreshStatus()]);
+});
+$('btn-emergency-resume')?.addEventListener('click', async () => {
+  if (!window.confirm('确认恢复自动运行？仅重新验过的安全待办与新事件将被调度，不会重放旧审批。')) return;
+  await api('/api/emergency-resume', { method: 'POST' });
+  showToast('已恢复自动调度');
   await Promise.all([workView.refresh(), refreshApprovals(), refreshStatus()]);
 });
 

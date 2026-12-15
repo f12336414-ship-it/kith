@@ -1,57 +1,10 @@
 import type { ModelConnection, ModelPin } from './model-types.js';
-import type {
-  AcpMcpServerConfig,
-  ChatAttachmentInput,
-  DispatchTaskInput,
-  DispatchTaskResult,
-  EffortTier,
-  LessonFeedbackInput,
-  LessonRecord,
-  MemorySaveToolInput,
-  MemorySearchHit,
-  PermissionDecision,
-  PermissionRequest,
-  PlatformStep,
-  TaskRecord,
-} from './types.js';
-import type {
-  EvolutionRunRecord,
-  ExternalMcpConfig,
-  LoginRequestInput,
-  LoginResolveResult,
-  SkillDocument,
-  SkillSummary,
-} from './runtime-types.js';
-import type {
-  ConnectionTestResult,
-  DetectedCliInfo,
-  KithSettings,
-  MaskedSecretInfo,
-  RadarConfig,
-} from './settings-types.js';
-
-import type {
-  ContextExpandInput,
-  ContextExpandResult,
-  ContextSearchHit,
-  ContextSearchInput,
-} from './context-types.js';
-import type {
-  EmailAccountSummary,
-  EmailListInput,
-  EmailMessageDetail,
-  EmailMessageSummary,
-  EmailReadInput,
-  EmailSendInput,
-  EmailSendResult,
-} from './email-types.js';
-import type {
-  ExternalActionFinishInput,
-  ExternalActionListQuery,
-  ExternalActionRecord,
-  ExternalActionReserveInput,
-  ExternalActionReserveResult,
-} from './external-action-types.js';
+import type { AcpMcpServerConfig, ChatAttachmentInput, DispatchTaskInput, DispatchTaskResult, EffortTier, LessonFeedbackInput, LessonRecord, MemorySaveToolInput, MemorySearchHit, PermissionDecision, PermissionRequest, PlatformStep, TaskRecord } from './types.js';
+import type { EvolutionRunRecord, ExternalMcpConfig, LoginRequestInput, LoginResolveResult, SkillDocument, SkillSummary } from './runtime-types.js';
+import type { ConnectionTestResult, DetectedCliInfo, KithSettings, MaskedSecretInfo, RadarConfig } from './settings-types.js';
+import type { ContextExpandInput, ContextExpandResult, ContextSearchHit, ContextSearchInput } from './context-types.js';
+import type { EmailAccountSummary, EmailListInput, EmailMessageDetail, EmailMessageSummary, EmailReadInput, EmailSendInput, EmailSendResult } from './email-types.js';
+import type { ExternalActionFinishInput, ExternalActionListQuery, ExternalActionRecord, ExternalActionReserveInput, ExternalActionReserveResult } from './external-action-types.js';
 import type { TaskCancellation, ToolExecutionContext } from './runtime-ports.js';
 export type { BrowserLauncherPort, ObservabilityUiPort } from './web-ports.js';
 export * from './context-types.js';
@@ -61,6 +14,7 @@ export * from './monitoring-types.js';
 export * from './discovery-types.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
+export * from './task-control-types.js';
 
 export interface AgentSessionOptions {
   scopeId?: string;
@@ -172,6 +126,7 @@ export interface SandboxExecRequest {
   env?: Record<string, string>;
   scopeId?: string;
   monitorPlatform?: string;
+  monitorScript?: { path: string; sha256: string; runner: 'node' | 'python3' | 'sh'; content: string };
 }
 
 export interface SandboxExecResult {
@@ -279,6 +234,7 @@ export interface SettingsPort {
 
 export interface NotifierPort {
   destination?(): string | undefined;
+  recipientFingerprint?(): string | undefined;
   targets?(): Map<string, NotifierPort>;
   namedTargets?(): Map<string, NotifierPort>;
   notify(title: string, body: string, urgency?: 'normal' | 'urgent'): Promise<void | 'skipped' | 'uncertain' | 'failed'>;

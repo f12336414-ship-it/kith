@@ -87,6 +87,10 @@ export interface WorkstreamRecord {
   artifactDir?: string;
   skillIds: string[];
   keywords: string[];
+  controlRevision?: number;
+  bodyRevision?: string;
+  frontmatterDiff?: Record<string, { sql: string; file: string }>;
+  projectionPending?: boolean;
   rawContent: string;
   updatedAt: string;
   activeRunCount: number;

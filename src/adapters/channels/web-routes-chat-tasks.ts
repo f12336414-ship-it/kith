@@ -11,7 +11,7 @@ import type {
   LoginResolveResult,
   TaskTraceView,
 } from '../../contracts/runtime-types.js';
-import type { TaskCancellation } from '../../contracts/ports.js';
+import type { SchedulerControlState, TaskCancellation } from '../../contracts/ports.js';
 import type { ChatAttachmentInput, ChatMessage, DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../../contracts/types.js';
 import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
@@ -29,7 +29,7 @@ export interface ChatRouteService {
 export interface TaskRouteService {
   listTasks(limit?: number): TaskRecord[];
   listProgressTasks?: () => TaskRecord[];
-  dispatchTask(input: DispatchTaskInput, once?: ModelChoice): DispatchTaskResult | Promise<DispatchTaskResult>;
+  dispatchTask(input: DispatchTaskInput, once?: ModelChoice, trusted?: { origin: 'user_web' }): DispatchTaskResult | Promise<DispatchTaskResult>;
   cancelTask(taskId: string): Promise<TaskCancellation>;
   getTaskTrace?: (taskId: string) => TaskTraceView | null;
 }
@@ -47,11 +47,19 @@ export interface LoginRouteService {
   cancel(id: string): LoginRequestRecord | null;
 }
 
+export interface SchedulerStatusView extends SchedulerControlState {
+  finishingCount: number;
+  needsCheckCount: number;
+  queuedCount: number;
+}
+
 export interface ChatTaskRoutesDeps {
   chat: ChatRouteService;
   tasks: TaskRouteService;
   approvals: ApprovalRouteService;
-  emergencyStopAll(): Promise<{ stoppedChat: boolean; cancelledTasks: number }>;
+  emergencyStopAll(): Promise<{ stoppedChat: boolean; cancelledTasks: number; stopGeneration?: number; finishingCount?: number; needsCheckCount?: number; state?: 'stopped' }>;
+  resumeScheduler?(): SchedulerStatusView;
+  getSchedulerStatus?(): SchedulerStatusView;
   loginPrompts?: LoginRouteService;
 }
 
@@ -162,8 +170,24 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         sendJson(200, await deps.chat.stopActive(readScopeId(body.scopeId, deps.chat)));
         return true;
       }
+      if (method === 'GET' && p === '/api/scheduler-control') {
+        const active = deps.tasks.listProgressTasks?.() ?? deps.tasks.listTasks(50);
+        const status = deps.getSchedulerStatus?.() ?? {
+          state: 'running' as const, stopGeneration: 0, updatedAt: new Date().toISOString(),
+          finishingCount: active.filter((t) => t.status === 'running').length,
+          needsCheckCount: active.filter((t) => t.status === 'needs_human_check').length,
+          queuedCount: active.filter((t) => t.status === 'queued').length,
+        };
+        sendJson(200, { control: status });
+        return true;
+      }
       if (method === 'POST' && p === '/api/emergency-stop') {
         sendJson(200, await deps.emergencyStopAll());
+        return true;
+      }
+      if (method === 'POST' && p === '/api/emergency-resume') {
+        const control = deps.resumeScheduler ? deps.resumeScheduler() : { state: 'running', stopGeneration: 0, finishingCount: 0, needsCheckCount: 0, queuedCount: 0, updatedAt: new Date().toISOString() };
+        sendJson(200, { ok: true, control });
         return true;
       }
       if (method === 'GET' && p === '/api/tasks') {
@@ -184,10 +208,12 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         if (data.scopeId || !project) data.scopeId = readScopeId(data.scopeId, deps.chat);
         if (data.kind === 'sandbox') data.sideEffect = true;
         try {
-          sendJson(200, await deps.tasks.dispatchTask(data, modelChoice));
+          sendJson(200, await deps.tasks.dispatchTask(data, modelChoice, { origin: 'user_web' }));
         } catch (error) {
           if (error instanceof Error && 'code' in error) {
-            if (error.code === 'TASK_CONFLICT') throw new HttpError(409, error.message);
+            if (error.code === 'TASK_CONFLICT' || error.code === 'SCHEDULER_STOPPED' || error.code === 'WORKSTREAM_INACTIVE' || error.code === 'WORKSTREAM_MANUAL') {
+              throw new HttpError(409, error.message);
+            }
             if (error.code === 'HOURLY_TASK_QUOTA') throw new HttpError(429, error.message);
           }
           throw error;
@@ -205,78 +231,48 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         else sendJson(404, { error: 'Task not found' });
         return true;
       }
-      if (method === 'GET' && p === '/api/approvals') {
-        sendJson(200, { approvals: deps.approvals.listPending() });
-        return true;
-      }
+      if (method === 'GET' && p === '/api/approvals') { sendJson(200, { approvals: deps.approvals.listPending() }); return true; }
       if (method === 'POST' && /^\/api\/approvals\/[^/]+\/resolve$/.test(p)) {
         const id = decodePathParam(p.split('/')[3]);
-        const body = await readJson();
-        const parsed = z.strictObject({ decision: z.enum(['approved', 'denied']), grant: z.enum(['once','task','scope']).optional(),
-          reason: z.string().max(500).optional() }).safeParse(body);
+        const parsed = z.strictObject({ decision: z.enum(['approved', 'denied']), grant: z.enum(['once', 'task', 'scope']).optional(),
+          reason: z.string().max(500).optional() }).safeParse(await readJson());
         if (!parsed.success) throw new HttpError(400, '无效的审批请求');
-        const { decision, reason, grant } = parsed.data;
-        try {
-          sendJson(200, await deps.approvals.resolve(id, decision, reason, grant));
-        } catch (error) {
-          if (error instanceof ApprovalConfigError) throw new HttpError(409, error.message);
-          throw error;
-        }
+        try { sendJson(200, await deps.approvals.resolve(id, parsed.data.decision, parsed.data.reason, parsed.data.grant)); }
+        catch (error) { if (error instanceof ApprovalConfigError) throw new HttpError(409, error.message); throw error; }
         return true;
       }
-      if (method === 'GET' && p === '/api/login-requests') {
-        sendJson(200, { requests: deps.loginPrompts?.listPending() ?? [] });
-        return true;
-      }
+      if (method === 'GET' && p === '/api/login-requests') { sendJson(200, { requests: deps.loginPrompts?.listPending() ?? [] }); return true; }
       if (method === 'POST' && p === '/api/login-requests') {
-        if (!deps.loginPrompts) {
-          sendJson(501, { error: 'Login request handler unavailable' });
-          return true;
-        }
+        if (!deps.loginPrompts) { sendJson(501, { error: 'Login request handler unavailable' }); return true; }
         const body = await readJson();
         try {
           const result = await deps.loginPrompts.request({
-            site: String(body.site ?? ''),
-            url: String(body.url ?? ''),
-            reason: String(body.reason ?? '请完成网站登录'),
+            site: String(body.site ?? ''), url: String(body.url ?? ''), reason: String(body.reason ?? '请完成网站登录'),
             secretPrefix: typeof body.secretPrefix === 'string' ? body.secretPrefix : undefined,
-            scopeId: readScopeId(body.scopeId, deps.chat),
-            waitForCompletion: false,
+            scopeId: readScopeId(body.scopeId, deps.chat), waitForCompletion: false,
             autoLaunch: typeof body.autoLaunch === 'boolean' ? body.autoLaunch : true,
           });
           sendJson(200, { result });
-        } catch (err) {
-          sendJson(400, { error: err instanceof Error ? err.message : String(err) });
-        }
+        } catch (err) { sendJson(400, { error: err instanceof Error ? err.message : String(err) }); }
         return true;
       }
       if (method === 'POST' && /^\/api\/login-requests\/[^/]+\/launch-browser$/.test(p)) {
-        const id = decodePathParam(p.split('/')[3]);
-        const request = deps.loginPrompts ? await deps.loginPrompts.relaunchBrowser(id) : null;
-        if (request) sendJson(200, { request });
-        else sendJson(404, { error: 'Login request not found' });
+        const request = deps.loginPrompts ? await deps.loginPrompts.relaunchBrowser(decodePathParam(p.split('/')[3])) : null;
+        if (request) sendJson(200, { request }); else sendJson(404, { error: 'Login request not found' });
         return true;
       }
       if (method === 'POST' && /^\/api\/login-requests\/[^/]+\/complete$/.test(p)) {
-        const id = decodePathParam(p.split('/')[3]);
-        const body = await readJson();
-        const result = deps.loginPrompts
-          ? await deps.loginPrompts.complete(id, {
-              username: typeof body.username === 'string' ? body.username : undefined,
-              password: typeof body.password === 'string' ? body.password : undefined,
-              cookie: typeof body.cookie === 'string' ? body.cookie : undefined,
-              note: typeof body.note === 'string' ? body.note : undefined,
-            })
-          : null;
-        if (result) sendJson(200, { result });
-        else sendJson(404, { error: 'Login request not found' });
+        const id = decodePathParam(p.split('/')[3]), body = await readJson();
+        const result = deps.loginPrompts ? await deps.loginPrompts.complete(id, {
+          username: typeof body.username === 'string' ? body.username : undefined, password: typeof body.password === 'string' ? body.password : undefined,
+          cookie: typeof body.cookie === 'string' ? body.cookie : undefined, note: typeof body.note === 'string' ? body.note : undefined,
+        }) : null;
+        if (result) sendJson(200, { result }); else sendJson(404, { error: 'Login request not found' });
         return true;
       }
       if (method === 'POST' && /^\/api\/login-requests\/[^/]+\/cancel$/.test(p)) {
-        const id = decodePathParam(p.split('/')[3]);
-        const request = deps.loginPrompts ? deps.loginPrompts.cancel(id) : null;
-        if (request) sendJson(200, { request });
-        else sendJson(404, { error: 'Login request not found' });
+        const request = deps.loginPrompts ? deps.loginPrompts.cancel(decodePathParam(p.split('/')[3])) : null;
+        if (request) sendJson(200, { request }); else sendJson(404, { error: 'Login request not found' });
         return true;
       }
       return false;

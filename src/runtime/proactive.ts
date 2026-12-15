@@ -33,9 +33,10 @@ export class ProactiveEngine {
     notifier: NotifierPort,
     private readonly eventBus: EventBusPort,
     private readonly config: QuietGateConfig = DEFAULT_QUIET_GATE,
-    private onWakeup?: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean | 'defer'> | boolean | 'defer'
+    private onWakeup?: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean | 'defer'> | boolean | 'defer',
+    private readonly isStopped?: () => boolean,
   ) {
-    this.delivery = new NoticeDelivery(repo, notifier);
+    this.delivery = new NoticeDelivery(repo, notifier, isStopped);
     this.pendingTransitionQueue.push(...repo.listNotices().filter(job => job.deferred).map(job => job.item));
     this.items.push(...this.pendingTransitionQueue, ...this.delivery.outstanding());
   }
@@ -90,14 +91,6 @@ export class ProactiveEngine {
     urgency: 'normal' | 'urgent' = 'normal',
     dedupeKey?: string
   ): ProactiveItem {
-    if (dedupeKey && !this.repo.recordSignalIfNew(`notice:${dedupeKey}`, 'direct_notice', topicKey)) {
-      return {
-        id: `dedup_${dedupeKey.slice(0, 16)}`,
-        topicKey, title, body, urgency,
-        createdAt: new Date().toISOString(),
-        status: 'delivered',
-      };
-    }
     const item: ProactiveItem = {
       id: `pro_${randomUUID().slice(0, 8)}`,
       topicKey,
@@ -107,10 +100,43 @@ export class ProactiveEngine {
       createdAt: new Date().toISOString(),
       status: 'queued',
     };
-    void this.delivery.start(item).catch(() => console.warn('[kith] Notice delivery deferred'));
+    void this.delivery.start(item, undefined, dedupeKey).catch(() => console.warn('[kith] Notice delivery deferred'));
     this.items.push(item);
     if (this.items.length > 100) this.items.splice(0, this.items.length - 100);
     return item;
+  }
+
+  /** Persist and deliver a private_share notice strictly pinned to a recipient fingerprint. */
+  async enqueuePrivateNotice(opts: {
+    topicKey: string; title: string; body: string; channelId: string; fingerprint: string; dedupeKey: string;
+  }): Promise<{ id: string; status: string; channelStatus?: string }> {
+    const item: ProactiveItem = {
+      id: `priv_${randomUUID().slice(0, 8)}`,
+      topicKey: opts.topicKey,
+      title: opts.title,
+      body: opts.body,
+      urgency: 'normal',
+      createdAt: new Date().toISOString(),
+      status: 'queued',
+    };
+    const job = await this.delivery.startPrivate(
+      item,
+      { channelId: opts.channelId, fingerprint: opts.fingerprint },
+      opts.dedupeKey,
+    );
+    this.items.push(job.item);
+    if (this.items.length > 100) this.items.splice(0, this.items.length - 100);
+    return { id: job.item.id, status: job.item.status, channelStatus: job.channels[opts.channelId] };
+  }
+
+  /** Pick up notices persisted atomically by Transaction C and initiate delivery unless stopped. */
+  kickDeliveries(): void {
+    for (const item of this.delivery.syncFromRepo()) {
+      if (!this.items.some((existing) => existing.id === item.id)) this.items.push(item);
+    }
+    if (this.items.length > 100) this.items.splice(0, this.items.length - 100);
+    if (this.isStopped?.()) return;
+    void this.delivery.reloadPending().catch(() => console.warn('[kith] Pending notice reload deferred'));
   }
 
   onChatTurnFinished(topicHint: string): void {

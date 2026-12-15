@@ -9,6 +9,7 @@ import type {
   TaskRecord,
   TaskStatus,
 } from '../../contracts/types.js';
+import type { TaskCapabilityCeiling, TaskTrustedOrigin } from '../../contracts/task-control-types.js';
 
 const HUMAN_CHECK_REASONS = new Set<TaskHumanCheckReason>([
   'approval_interrupted',
@@ -41,6 +42,10 @@ export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
   const humanCheckReason = rawReason && HUMAN_CHECK_REASONS.has(rawReason as TaskHumanCheckReason)
     ? (rawReason as TaskHumanCheckReason)
     : undefined;
+  let capabilityCeiling: TaskCapabilityCeiling | undefined;
+  if (typeof row.capability_json === 'string' && row.capability_json) {
+    try { capabilityCeiling = JSON.parse(row.capability_json) as TaskCapabilityCeiling; } catch {}
+  }
   return {
     id: String(row.id),
     scopeId: String(row.scope_id ?? 'main'),
@@ -59,6 +64,10 @@ export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
       : undefined,
     checkpointJson: typeof row.checkpoint_json === 'string' ? row.checkpoint_json : undefined,
     receipt: receiptJson ? (JSON.parse(receiptJson) as TaskReceipt) : undefined,
+    originKind: typeof row.origin_kind === 'string' && row.origin_kind ? (row.origin_kind as TaskTrustedOrigin) : undefined,
+    parentTaskId: typeof row.parent_task_id === 'string' && row.parent_task_id ? row.parent_task_id : undefined,
+    stopGeneration: row.stop_generation !== undefined && row.stop_generation !== null ? Number(row.stop_generation) : 0,
+    capabilityCeiling,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };

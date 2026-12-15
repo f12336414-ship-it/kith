@@ -4,6 +4,8 @@ export type MonitorPlanKind = 'builtin_email' | 'l2_script' | 'scheduled_task';
 
 export type MonitorPlanStatus = 'active' | 'paused' | 'error' | 'disabled';
 
+export type EventRequiredOutcome = 'action_confirmed' | 'read_only' | 'count_check' | 'dismissed';
+
 export interface MonitorPlanRecord {
   id: string;
   slug: string;
@@ -17,6 +19,7 @@ export interface MonitorPlanRecord {
   allowNetwork: boolean;
   configJson?: string;
   status: MonitorPlanStatus;
+  planRevision?: number;
   cursor?: string;
   consecutiveFailures: number;
   lastCheckAt?: string;
@@ -70,6 +73,9 @@ export interface EventInboxRecord {
   status: EventInboxStatus;
   taskId?: string;
   externalActionId?: string;
+  requiredOutcome?: EventRequiredOutcome;
+  attemptVersion?: number;
+  settlementReason?: string;
   attempts: number;
   lastError?: string;
   discoveredAt: string;
@@ -88,6 +94,7 @@ export interface IngestEventInput {
   targetSlug?: string;
   planId?: string;
   priority?: EventPriority;
+  requiredOutcome?: EventRequiredOutcome;
   title: string;
   summary: string;
   payload?: unknown;
@@ -135,12 +142,24 @@ export interface BusinessHealthRow {
 
 export interface MonitorPollCommitInput {
   planId: string;
+  expectedRevision?: number;
   ok: boolean;
   checkedAt: string;
   nextRunAt: string;
   cursor?: string;
   error?: string;
   events: IngestEventInput[];
+}
+
+export interface EventVerificationAuditRow {
+  eventId: string;
+  slug?: string;
+  platform?: string;
+  title: string;
+  status: EventInboxStatus;
+  externalActionId?: string;
+  classification: 'verified_with_action' | 'missing_action_link' | 'needs_check';
+  updatedAt: string;
 }
 
 export interface MonitorPlanRepo {
@@ -150,7 +169,12 @@ export interface MonitorPlanRepo {
   listDuePlans(nowIso: string): MonitorPlanRecord[];
   deletePlan(id: string, ownerSlug?: string): boolean;
   setPlanStatus(id: string, status: MonitorPlanStatus, nextRunAt?: string): MonitorPlanRecord | null;
-  commitPoll(input: MonitorPollCommitInput): { plan: MonitorPlanRecord; inserted: EventInboxRecord[]; deduplicatedCount: number };
+  commitPoll(input: MonitorPollCommitInput): {
+    plan: MonitorPlanRecord;
+    inserted: EventInboxRecord[];
+    deduplicatedCount: number;
+    stale?: boolean;
+  };
 }
 
 export interface EventSubscriptionRepo {
@@ -165,6 +189,9 @@ export interface EventResolutionOp {
   status: 'verified' | 'needs_check' | 'queued' | 'failed';
   error?: string;
   externalActionId?: string;
+  expectedTaskId?: string;
+  expectedAttempts?: Record<string, number>;
+  settlementReason?: string;
 }
 
 export interface EventInboxRepo {
@@ -179,8 +206,10 @@ export interface EventInboxRepo {
     eventIds: string[],
     status: 'verified' | 'needs_check' | 'queued' | 'failed',
     error?: string,
-    externalActionId?: string
+    externalActionId?: string,
+    expected?: { taskId?: string; attempts?: Record<string, number>; settlementReason?: string }
   ): number;
   resolveByTask(taskId: string, status: 'verified' | 'needs_check' | 'queued' | 'failed', error?: string, externalActionId?: string): number;
   recoverOrphanedDispatched(isTaskActive: (taskId: string) => boolean): number;
+  auditEvents?(slug?: string): EventVerificationAuditRow[];
 }

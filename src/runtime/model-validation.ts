@@ -32,9 +32,12 @@ export const probeRequest = z.union([
 export const saveRequest = z.strictObject({ token: z.uuid() });
 export const editRequest = z.strictObject({ revision, id, name, maxTasks });
 export const deleteRequest = z.strictObject({ revision, id });
+const fallbacks = z.array(choice).max(5).optional();
 export const routeRequest = z.strictObject({
-  revision, defaults: z.strictObject({ chat: choice, task: choice }),
-  workstreams: z.record(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/), z.strictObject({ chat: choice.optional(), task: choice.optional() })),
+  revision,
+  defaults: z.strictObject({ chat: choice, task: choice, chatFallbacks: fallbacks, taskFallbacks: fallbacks }),
+  workstreams: z.record(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
+    z.strictObject({ chat: choice.optional(), task: choice.optional(), chatFallbacks: fallbacks, taskFallbacks: fallbacks })),
 });
 
 export function parse<T>(schema: z.ZodType<T>, body: unknown): T {

@@ -20,6 +20,8 @@ function mapActionRow(row: Record<string, unknown>): ExternalActionRecord {
     title: typeof row.title === 'string' ? row.title : undefined,
     targetHint: typeof row.target_hint === 'string' ? row.target_hint : undefined,
     targetKey: typeof row.target_key === 'string' ? row.target_key : undefined,
+    publishIntentId: typeof row.publish_intent_id === 'string' ? row.publish_intent_id : undefined,
+    evidenceSource: typeof row.evidence_source === 'string' ? row.evidence_source : undefined,
     status: String(row.status) as ExternalActionStatus,
     externalId: typeof row.external_id === 'string' ? row.external_id : undefined,
     externalUrl: typeof row.external_url === 'string' ? row.external_url : undefined,
@@ -59,18 +61,27 @@ export class SqliteActionStore implements ExternalActionRepo {
          AND status IN ('reserved', 'uncertain', 'confirmed')
        LIMIT 1`
     );
+    const findIntentStmt = this.db.prepare(
+      `SELECT * FROM external_actions
+       WHERE platform = ? AND account = ? AND action_type = ? AND publish_intent_id = ?
+         AND status IN ('reserved', 'uncertain', 'confirmed')
+       LIMIT 1`
+    );
     const insStmt = this.db.prepare(
       `INSERT INTO external_actions
-       (id, task_id, scope_id, platform, account, action_type, content_hash, title, target_hint, target_key, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`
+       (id, task_id, scope_id, platform, account, action_type, content_hash, title, target_hint, target_key, publish_intent_id, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`
     );
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      const intentDup = entry.publishIntentId
+        ? (findIntentStmt.get(entry.platform, entry.account, entry.actionType, entry.publishIntentId) as Record<string, unknown> | undefined)
+        : undefined;
       const targetDup = entry.targetKey
         ? (findTargetStmt.get(entry.platform, entry.account, entry.actionType, entry.targetKey) as Record<string, unknown> | undefined)
         : undefined;
-      const active = targetDup ?? (findStmt.get(entry.platform, entry.account, entry.actionType, entry.contentHash) as Record<string, unknown> | undefined);
+      const active = intentDup ?? targetDup ?? (findStmt.get(entry.platform, entry.account, entry.actionType, entry.contentHash) as Record<string, unknown> | undefined);
       if (active) {
         this.db.exec('COMMIT;');
         const existing = mapActionRow(active);
@@ -93,6 +104,7 @@ export class SqliteActionStore implements ExternalActionRepo {
         entry.title ?? null,
         entry.targetHint ?? null,
         entry.targetKey ?? null,
+        entry.publishIntentId ?? null,
         now,
         now
       );
@@ -104,7 +116,12 @@ export class SqliteActionStore implements ExternalActionRepo {
     }
   }
 
-  finish(input: ExternalActionFinishInput, owner: { taskId: string; scopeId: string }, expected: 'reserved' | 'uncertain'): ExternalActionRecord | null {
+  finish(
+    input: ExternalActionFinishInput,
+    owner: { taskId: string; scopeId: string },
+    expected: 'reserved' | 'uncertain',
+    evidenceSource?: string
+  ): ExternalActionRecord | null {
     const previous = this.getById(input.actionId);
     if (!previous || previous.scopeId !== owner.scopeId || !owner.taskId) return null;
     if (expected === 'reserved' && previous.taskId !== owner.taskId) return null;
@@ -118,7 +135,7 @@ export class SqliteActionStore implements ExternalActionRepo {
       .prepare(
         `UPDATE external_actions
          SET status = ?, external_id = COALESCE(?, external_id), external_url = COALESCE(?, external_url),
-             note = COALESCE(?, note), updated_at = ?
+             note = COALESCE(?, note), evidence_source = COALESCE(?, evidence_source), updated_at = ?
          WHERE id = ? AND status = ? AND task_id IS ? AND scope_id = ? AND updated_at = ?`
       )
       .run(
@@ -126,6 +143,7 @@ export class SqliteActionStore implements ExternalActionRepo {
         input.externalId ?? null,
         input.externalUrl ?? null,
         input.note ?? null,
+        evidenceSource ?? null,
         now,
         input.actionId, expected, previous.taskId ?? null, owner.scopeId, previous.updatedAt
       );
@@ -171,6 +189,13 @@ export class SqliteActionStore implements ExternalActionRepo {
     return this.db
       .prepare(`SELECT * FROM external_actions ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
       .all(...params)
+      .map((r) => mapActionRow(r as Record<string, unknown>));
+  }
+
+  listByTask(taskId: string): ExternalActionRecord[] {
+    return this.db
+      .prepare(`SELECT * FROM external_actions WHERE task_id = ? ORDER BY created_at ASC, rowid ASC`)
+      .all(taskId)
       .map((r) => mapActionRow(r as Record<string, unknown>));
   }
 

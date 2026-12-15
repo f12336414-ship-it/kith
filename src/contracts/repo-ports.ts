@@ -1,6 +1,7 @@
 import type { EventResolutionOp } from './monitoring-types.js';
 import type { ScopeContextState } from './context-types.js';
 import type { ConnectionUsageStats } from './model-types.js';
+import type { SchedulerControlState } from './task-control-types.js';
 import type {
   ChatMessage,
   LessonRecord,
@@ -99,10 +100,24 @@ export interface ResourceLockRepo {
   purgeExpired(): number;
 }
 
+export type NoticeChannelStatus =
+  | 'pending'
+  | 'sending'
+  | 'accepted'
+  | 'sent'
+  | 'uncertain'
+  | 'skipped'
+  | 'failed'
+  | 'suspended'
+  | 'local';
+
 export interface NoticeJob {
   deferred?: boolean;
+  dedupeKey?: string;
+  audience?: 'system' | 'private_share' | 'main_chat';
+  fixedRecipient?: { channelId: string; fingerprint: string; configVersion?: number };
   item: ProactiveItem;
-  channels: Record<string, 'pending' | 'sending' | 'sent' | 'uncertain' | 'skipped' | 'failed'>;
+  channels: Record<string, NoticeChannelStatus>;
   attempts: number;
   dueAt: number;
 }
@@ -179,6 +194,8 @@ export interface WorkstreamMetaRow {
   title: string;
   status: string;
   autonomy: string;
+  controlRevision?: number;
+  bodyRevision?: string;
   waitFor?: string;
   waitReason?: string;
   monitor?: string;
@@ -205,6 +222,8 @@ export interface WorkstreamRuns {
 
 export interface WorkstreamRepo {
   upsert(row: WorkstreamMetaRow): void;
+  upsertContent?(row: WorkstreamMetaRow): void;
+  updateControl?(slug: string, patch: Partial<Pick<WorkstreamMetaRow, 'status' | 'autonomy' | 'waitFor' | 'waitReason' | 'browserProfile' | 'platforms' | 'bodyRevision'>>): WorkstreamMetaRow | null;
   getBySlug(slug: string): WorkstreamMetaRow | null;
   list(): WorkstreamMetaRow[];
   findSlugByTaskId?(taskId: string): string | null;
@@ -230,13 +249,22 @@ export interface StepSettlementCommit {
   eventOps?: EventResolutionOp[];
   enqueue?: { action: PendingWorkAction; source: string };
   openCircuit?: { slug: string; taskId: string; reason: CircuitReason };
+  clearCircuitSlug?: string;
+  controlPatch?: {
+    slug: string;
+    status?: string;
+    autonomy?: string;
+    waitFor?: string;
+    waitReason?: string;
+  };
+  notices?: Array<{ job: NoticeJob; dedupeKey?: string }>;
 }
 
 export interface WorkstreamScheduleRepo {
   canApplyStep(slug: string, id: string): boolean;
   markStepApplied(id: string): void;
   enqueueAction(action: PendingWorkAction, source: string): void;
-  commitStepSettlement?(input: StepSettlementCommit): void;
+  commitStepSettlement?(input: StepSettlementCommit): boolean | void;
   pendingActions(): PendingWorkAction[];
   finishAction(slug: string, key: string): void;
   cancelActions(slug?: string, source?: string): void;
@@ -244,3 +272,4 @@ export interface WorkstreamScheduleRepo {
   getCircuit(slug: string): { taskId: string; reason: CircuitReason } | null;
   clearCircuit(slug: string): void;
 }
+export type { SchedulerControlRepo, SchedulerControlState } from './task-control-types.js';

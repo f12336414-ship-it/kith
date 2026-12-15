@@ -115,6 +115,12 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
         return true;
       }
 
+      if (method === 'GET' && p === '/api/monitoring/audit') {
+        const slug = url.searchParams.get('slug')?.trim() || undefined;
+        sendJson(200, { items: deps.events.auditEvents?.(slug) ?? [] });
+        return true;
+      }
+
       const subDelMatch = /^\/api\/workstreams\/([^/]+)\/subscriptions\/([^/]+)$/.exec(p);
       if (method === 'DELETE' && subDelMatch) {
         sendJson(200, { deleted: deps.subscriptions.deleteSubscription(decodePathParam(subDelMatch[2])) });

@@ -8,6 +8,7 @@ export interface CooldownEntry {
 }
 
 export interface BackupSelectOptions {
+  allowedFallbacks?: readonly ModelChoice[];
   requiresBrowser: boolean;
   hasBrowser: (conn: ModelConnection) => boolean;
   nowMs?: number;
@@ -52,33 +53,18 @@ export class ModelCooldownTracker {
     failedConnectionId: string,
     opts: BackupSelectOptions
   ): ModelChoice | null {
+    const allowed = opts.allowedFallbacks ?? [];
+    if (allowed.length === 0) return null;
     const nowMs = opts.nowMs ?? Date.now();
-    const failed = catalog.connections.find((c) => c.id === failedConnectionId);
-    const candidates = catalog.connections.filter((c) => {
-      if (c.id === failedConnectionId || !c.verifiedAt) return false;
-      if (this.isCoolingDown(c.id, nowMs)) return false;
-      if (c.kind !== 'acp' && c.models.length === 0) return false;
-      if (opts.requiresBrowser && !opts.hasBrowser(c)) return false;
-      return true;
-    });
-    if (candidates.length === 0) return null;
-
-    const defaultId = catalog.defaults.task?.connectionId;
-    const sameKind = (c: ModelConnection) => (failed ? c.kind === failed.kind : true);
-    candidates.sort((a, b) => {
-      const aDef = a.id === defaultId ? 0 : 1;
-      const bDef = b.id === defaultId ? 0 : 1;
-      if (aDef !== bDef) return aDef - bDef;
-      const aKind = sameKind(a) ? 0 : 1;
-      const bKind = sameKind(b) ? 0 : 1;
-      return aKind - bKind;
-    });
-
-    const picked = candidates[0];
-    const defaultModel = picked.id === defaultId ? catalog.defaults.task?.model : undefined;
-    const model = defaultModel && (picked.models.includes(defaultModel) || picked.kind === 'acp')
-      ? defaultModel
-      : (picked.models[0] ?? '');
-    return { connectionId: picked.id, model };
+    for (const choice of allowed) {
+      if (choice.connectionId === failedConnectionId) continue;
+      const conn = catalog.connections.find((c) => c.id === choice.connectionId);
+      if (!conn || !conn.verifiedAt) continue;
+      if (this.isCoolingDown(conn.id, nowMs)) continue;
+      if (choice.model ? !conn.models.includes(choice.model) : conn.kind !== 'acp') continue;
+      if (opts.requiresBrowser && !opts.hasBrowser(conn)) continue;
+      return { connectionId: conn.id, model: choice.model };
+    }
+    return null;
   }
 }

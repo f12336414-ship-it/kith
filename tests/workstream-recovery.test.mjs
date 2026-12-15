@@ -50,10 +50,13 @@ function makeHarness(ws, opts = {}) {
   activity.start();
   const workstreams = new WorkstreamService({
     memory: mem, artifacts: store.artifacts, tasks, proactive, skills,
-    workstreamRepo: store.workstreams, actionRepo: store.actions, activity, eventBus: bus,
+    workstreamRepo: store.workstreams, actionRepo: store.actions,
+    monitorRepo: store.monitors, subscriptionRepo: store.subscriptions, eventRepo: store.events,
+    activity, eventBus: bus,
   });
   const runtime = new WorkstreamRuntime({
-    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions, proactive,
+    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions,
+    monitors: store.monitors, subscriptions: store.subscriptions, events: store.events, proactive,
     schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
     sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
     eventBus: bus,
@@ -205,9 +208,13 @@ test('P1: ModelService cools down rate-limited connection and fails over to comp
   const c2 = await addAcp('acc2');
   const apiProbe = await svc.probe({ revision: rev(), kind: 'api', provider: 'openai', name: 'api-only', key: 'k-secret', model: 'gpt-4o', maxTasks: 1 });
   const cApi = svc.save({ token: apiProbe.token }).id;
-  svc.assign({ revision: rev(), defaults: { chat: { connectionId: cApi, model: 'gpt-4o' }, task: { connectionId: c1, model: 'm1' } }, workstreams: {} });
+  svc.assign({
+    revision: rev(),
+    defaults: { chat: { connectionId: cApi, model: 'gpt-4o' }, task: { connectionId: c1, model: 'm1' }, taskFallbacks: [{ connectionId: c2, model: 'm1' }, { connectionId: cApi, model: 'gpt-4o' }] },
+    workstreams: {},
+  });
 
-  // Failover requiring browser MUST select ACP backup c2, NEVER api-only cApi.
+  // Failover requiring browser MUST select explicit ACP backup c2, NEVER api-only cApi.
   const backup = svc.reportConnectionLimit(c1, '429 Rate Limit Exceeded', 'ws:x-ops', true);
   assert.deepEqual(backup, { connectionId: c2, model: 'm1' });
   assert.match(svc.list().connections.find((c) => c.id === c1).status, /冷却中/);

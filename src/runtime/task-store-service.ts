@@ -3,11 +3,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { projectSlug as canonicalSlug } from '../kernel/project-slug.js';
 import { normalizeScopeId, parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
-import type { ApprovalRepo, TaskRepo } from '../contracts/ports.js';
+import type { ApprovalRepo, SchedulerControlRepo, TaskRepo, WorkstreamRepo } from '../contracts/ports.js';
+import type { TaskCapabilityCeiling, TaskTrustedContext, TaskTrustedOrigin } from '../contracts/task-control-types.js';
 import type { DispatchTaskInput, DispatchTaskResult, TaskHumanCheckReason, TaskRecord } from '../contracts/types.js';
+import { intersectCapabilityCeilings, isUserInitiatedOrigin, narrowerAutonomy, normalizeAutonomy } from '../domain/permissions/capability-ceiling.js';
 import { CircuitBreaker } from '../kernel/circuit-breaker.js';
 import { redactJson, redactSecrets } from '../kernel/dlp.js';
 import { stableJson } from '../kernel/stable-json.js';
+
+export interface TaskStoreAdmissionOptions {
+  workstreams?: Pick<WorkstreamRepo, 'getBySlug'>;
+  schedulerControl?: SchedulerControlRepo;
+}
+
+const FORGED_PAYLOAD_KEYS = ['_model', '_originScopeId', '_capability', '_parentTaskId', '_stopGeneration', '_origin', '_trusted'] as const;
 
 export class TaskStoreService {
   constructor(
@@ -16,6 +25,7 @@ export class TaskStoreService {
     private readonly breaker = new CircuitBreaker(),
     private readonly approvalRepo?: ApprovalRepo,
     private readonly pinModel?: (scope: string, payload: Record<string, unknown>, once?: ModelChoice) => ModelPin,
+    private readonly admission?: TaskStoreAdmissionOptions,
   ) {}
 
   reconcileOnStartup(): { recoveredIds: string[]; needsCheckIds: string[] } {
@@ -59,13 +69,23 @@ export class TaskStoreService {
     return { recoveredIds, needsCheckIds };
   }
 
-  dispatchTask(input: DispatchTaskInput, once?: ModelChoice): DispatchTaskResult {
-    if (input.kind.trim() === 'system-sandbox') throw new Error('Reserved task kind');
-    if (!input.kind.trim() || !input.title.trim()) throw new Error('Task kind and title are required');
+  dispatchTask(input: DispatchTaskInput, once?: ModelChoice, trusted?: TaskTrustedContext): DispatchTaskResult {
+    const control = this.admission?.schedulerControl?.getControlState();
+    if (control?.state === 'stopped') {
+      throw Object.assign(new Error('系统处于急停状态，已阻止新任务受理；请先在界面恢复自动运行。'), { code: 'SCHEDULER_STOPPED' });
+    }
+    const kind = input.kind.trim();
+    if (kind === 'system-sandbox') throw new Error('Reserved task kind');
+    if (!kind || !input.title.trim()) throw new Error('Task kind and title are required');
     if (input.queueProfile && !['fast', 'workspace', 'heavy'].includes(input.queueProfile)) throw new Error('Invalid queue profile');
+
+    const origin: TaskTrustedOrigin = trusted?.origin ?? (kind === 'workstream-step' ? 'workstream_schedule' : 'system');
     const mergedPayload = { ...input.payload };
-    delete mergedPayload._model;
-    delete mergedPayload._originScopeId;
+    for (const key of FORGED_PAYLOAD_KEYS) delete mergedPayload[key];
+    const externalCaller = origin === 'user_web' || origin === 'user_im' || origin === 'user_chat' || origin === 'subtask';
+    if (externalCaller && (kind === 'workstream-step' || Object.hasOwn(mergedPayload, 'autonomy'))) {
+      throw Object.assign(new Error('工作自动化须通过工位调度器运行'), { code: 'TASK_CONFLICT' });
+    }
     for (const key of ['skillIds', 'cwd', 'sandboxCommand', 'allowNetwork'] as const) {
       if (input[key] !== undefined) mergedPayload[key] = input[key];
     }
@@ -76,35 +96,53 @@ export class TaskStoreService {
     if (project && !projectSlug) throw new Error('Invalid workstream slug');
     if (input.scopeId && scopeId !== input.scopeId) throw Object.assign(new Error('Task scope does not match project'), { code: 'TASK_CONFLICT' });
     if (projectSlug) mergedPayload.project = projectSlug;
+
+    const parent = trusted?.parentTaskId ? this.taskRepo.getById(trusted.parentTaskId) : null;
+    if (trusted?.parentTaskId && !parent) throw Object.assign(new Error('父任务不存在，拒绝委派'), { code: 'TASK_CONFLICT' });
+    if (origin === 'subtask' && parent) {
+      if (parent.scopeId === 'ws:discovery' && scopeId !== 'ws:discovery') {
+        throw Object.assign(new Error('探索工位子任务禁止跨工位升级执行'), { code: 'TASK_CONFLICT' });
+      }
+      if (parent.scopeId?.startsWith('ws:') && scopeId !== parent.scopeId) {
+        throw Object.assign(new Error('子任务禁止越权派发到其他工位'), { code: 'TASK_CONFLICT' });
+      }
+      if (parent.capabilityCeiling?.previewOnly && scopeId !== parent.scopeId) {
+        throw Object.assign(new Error('仅预览子任务禁止扩大作用域'), { code: 'TASK_CONFLICT' });
+      }
+    }
+
+    const ceiling = this.buildCapabilityCeiling(scopeId, projectSlug ?? null, origin, mergedPayload, trusted, parent);
     const normalizedKeys = input.resourceKeys
       ? [...new Set(input.resourceKeys.map((k) => k.trim()).filter(Boolean))].sort()
       : undefined;
-    const sideEffect = Boolean(input.sideEffect || mergedPayload.sandboxCommand);
+    const sideEffect = ceiling.readOnly ? false : Boolean(input.sideEffect || mergedPayload.sandboxCommand);
     const payloadJson = redactJson(mergedPayload);
     const idempotencyKey = input.idempotencyKey?.trim() || this.computeIdempotencyKey({ ...input, resourceKeys: normalizedKeys, sideEffect, payload: mergedPayload });
+
+    const checkExisting = (existing: TaskRecord): DispatchTaskResult => {
+      const { _model, _originScopeId, ...original } = JSON.parse(existing.payloadJson);
+      if (once && (_model?.connectionId !== once.connectionId || _model?.model !== once.model)) {
+        throw Object.assign(new Error('已有任务使用其他模型，请核对原任务'), { code: 'TASK_CONFLICT' });
+      }
+      if (existing.capabilityCeiling?.previewOnly !== ceiling.previewOnly || existing.capabilityCeiling?.readOnly !== ceiling.readOnly) {
+        throw Object.assign(new Error('幂等键与现有任务权限约束不匹配'), { code: 'TASK_CONFLICT' });
+      }
+      if (input.idempotencyKey && kind !== 'workstream-step' &&
+        (existing.kind !== kind || existing.title !== redactSecrets(input.title.trim()) ||
+         existing.queueProfile !== (input.queueProfile ?? 'workspace') ||
+         stableJson(existing.resourceKeys ?? []) !== stableJson(normalizedKeys ?? []) ||
+         stableJson(original) !== stableJson(JSON.parse(payloadJson)))) {
+        throw Object.assign(new Error('Idempotency key already belongs to a different instruction'), { code: 'TASK_CONFLICT' });
+      }
+      this.eventBus.emit('task.created', {
+        taskId: existing.id, scopeId, kind: existing.kind, title: existing.title, queueProfile: existing.queueProfile, deduplicated: true,
+      });
+      return { task: existing, deduplicated: true };
+    };
+
     if (!input.forceRerun) {
       const existing = this.taskRepo.findByActiveIdempotencyKey(idempotencyKey, scopeId);
-      if (existing) {
-        const { _model, _originScopeId, ...original } = JSON.parse(existing.payloadJson);
-        if (once && (_model?.connectionId !== once.connectionId || _model?.model !== once.model)) {
-          throw Object.assign(new Error('已有任务使用其他模型，请核对原任务'), { code: 'TASK_CONFLICT' });
-        }
-        if (input.idempotencyKey && input.kind !== 'workstream-step' &&
-          (existing.kind !== input.kind.trim() || existing.title !== redactSecrets(input.title.trim()) ||
-           existing.queueProfile !== (input.queueProfile ?? 'workspace') ||
-           stableJson(existing.resourceKeys ?? []) !== stableJson(normalizedKeys ?? []) ||
-           stableJson(original) !== stableJson(JSON.parse(payloadJson)))) {
-          throw Object.assign(new Error('Idempotency key already belongs to a different instruction'), { code: 'TASK_CONFLICT' });
-        }
-        this.eventBus.emit('task.created', {
-          taskId: existing.id, scopeId,
-          kind: existing.kind,
-          title: existing.title,
-          queueProfile: existing.queueProfile,
-          deduplicated: true,
-        });
-        return { task: existing, deduplicated: true };
-      }
+      if (existing) return checkExisting(existing);
     }
 
     const pin = typeof mergedPayload.sandboxCommand === 'string' ? undefined : this.pinModel?.(scopeId, mergedPayload, once);
@@ -114,28 +152,78 @@ export class TaskStoreService {
     if (pin) payloadObj._model = pin;
     if (originScopeId && originScopeId !== scopeId) payloadObj._originScopeId = originScopeId;
     const task: TaskRecord = {
-      id: `task_${randomUUID()}`, scopeId,
-      kind: input.kind.trim(),
-      title: redactSecrets(input.title.trim()),
-      queueProfile: input.queueProfile ?? 'workspace',
-      status: 'queued',
+      id: `task_${randomUUID()}`, scopeId, kind, title: redactSecrets(input.title.trim()),
+      queueProfile: input.queueProfile ?? 'workspace', status: 'queued',
       idempotencyKey: input.forceRerun ? `${idempotencyKey}:${randomUUID()}` : idempotencyKey,
-      sideEffect,
-      payloadJson: JSON.stringify(payloadObj),
-      resourceKeys: normalizedKeys,
-      createdAt: now,
-      updatedAt: now,
+      sideEffect, payloadJson: JSON.stringify(payloadObj), resourceKeys: normalizedKeys,
+      originKind: origin, parentTaskId: trusted?.parentTaskId, stopGeneration: control?.stopGeneration ?? 0,
+      capabilityCeiling: ceiling, createdAt: now, updatedAt: now,
     };
 
-    this.taskRepo.create(task);
+    try {
+      this.taskRepo.create(task);
+    } catch (err) {
+      if (!input.forceRerun && err instanceof Error && /UNIQUE/i.test(err.message)) {
+        const raced = this.taskRepo.findByActiveIdempotencyKey(idempotencyKey, scopeId);
+        if (raced) return checkExisting(raced);
+      }
+      throw err;
+    }
     this.eventBus.emit('task.created', {
-      taskId: task.id, scopeId: task.scopeId,
-      kind: task.kind,
-      title: task.title,
-      queueProfile: task.queueProfile,
-      deduplicated: false,
+      taskId: task.id, scopeId: task.scopeId, kind: task.kind, title: task.title, queueProfile: task.queueProfile, deduplicated: false,
     });
     return { task, deduplicated: false };
+  }
+
+  private buildCapabilityCeiling(
+    scopeId: string,
+    projectSlug: string | null,
+    origin: TaskTrustedOrigin,
+    mergedPayload: Record<string, unknown>,
+    trusted?: TaskTrustedContext,
+    parent?: TaskRecord | null,
+  ): TaskCapabilityCeiling {
+    let base: TaskCapabilityCeiling;
+    if (scopeId === 'ws:discovery') {
+      const allowed = origin === 'discovery' || origin === 'recovery' || isUserInitiatedOrigin(origin) || (origin === 'subtask' && parent?.scopeId === 'ws:discovery');
+      if (!allowed) throw Object.assign(new Error('无权访问探索工位只读范围'), { code: 'TASK_CONFLICT' });
+      base = { autonomy: 'manual', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true, origin };
+    } else if (projectSlug) {
+      const ws = this.admission?.workstreams?.getBySlug(projectSlug);
+      if (this.admission?.workstreams) {
+        if (!ws) throw Object.assign(new Error(`工位不存在: ${projectSlug}`), { code: 'TASK_CONFLICT' });
+        if (ws.status === 'done' || ws.status === 'archived' || ws.status === 'paused') {
+          throw Object.assign(new Error(`工位当前状态为 ${ws.status}，已拒绝新任务`), { code: 'TASK_CONFLICT' });
+        }
+        const readOnlyRecovery = mergedPayload.recoveryMode === 'reconcile_readonly';
+        if (ws.autonomy === 'manual' && !isUserInitiatedOrigin(origin) && !readOnlyRecovery && origin !== 'subtask') {
+          throw Object.assign(new Error('手动模式工位仅允许明确本人指令启动'), { code: 'TASK_CONFLICT' });
+        }
+        const requestedAutonomy = mergedPayload.autonomyLimit ?? mergedPayload.autonomy;
+        base = {
+          autonomy: requestedAutonomy ? narrowerAutonomy(requestedAutonomy, ws.autonomy) : normalizeAutonomy(ws.autonomy),
+          ...(readOnlyRecovery ? { readOnly: true, denyPlatformWrites: true } : {}),
+          origin,
+          workstreamControlRevision: ws.controlRevision ?? 1,
+        };
+      } else {
+        base = {
+          autonomy: normalizeAutonomy(mergedPayload.autonomyLimit ?? mergedPayload.autonomy, 'full'),
+          ...(mergedPayload.recoveryMode === 'reconcile_readonly' ? { readOnly: true, denyPlatformWrites: true } : {}),
+          origin,
+        };
+      }
+    } else {
+      base = { autonomy: 'manual', origin };
+    }
+    const narrow = {
+      origin, parentTaskId: trusted?.parentTaskId,
+      previewOnly: trusted?.previewOnly ?? (mergedPayload.previewOnly === true ? true : undefined),
+      readOnly: trusted?.readOnly, denyPlatformWrites: trusted?.denyPlatformWrites,
+      allowDiscoveryReadOnly: trusted?.allowDiscoveryReadOnly, allowedWriteRoots: trusted?.allowedWriteRoots,
+    };
+    const merged = intersectCapabilityCeilings(base, narrow);
+    return parent?.capabilityCeiling ? intersectCapabilityCeilings(parent.capabilityCeiling, merged) : merged;
   }
 
   inspectTask(taskId: string): TaskRecord | null {

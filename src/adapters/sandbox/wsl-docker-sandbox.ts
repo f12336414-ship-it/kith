@@ -106,7 +106,18 @@ export class WslDockerSandbox implements SandboxPort {
       if (!isWindows && uid && gid !== undefined) createArgs.push('--user', uid + ':' + gid);
       createArgs.push('-v', `${isWindows ? toWslPath(host) : host}:/work`);
     }
-    createArgs.push('-w', '/work', image, 'sh', '-s');
+    const monScript = req.monitorScript;
+    if (monScript) {
+      if (monScript.runner === 'node') {
+        createArgs.push('-w', '/work', image, 'node', ...(monScript.path.endsWith('.mjs') ? ['--input-type=module'] : []), '-');
+      } else if (monScript.runner === 'python3') {
+        createArgs.push('-w', '/work', image, 'python3', '-');
+      } else {
+        createArgs.push('-w', '/work', image, 'sh', '-s');
+      }
+    } else {
+      createArgs.push('-w', '/work', image, 'sh', '-s');
+    }
 
     let created = false;
     try {
@@ -114,7 +125,8 @@ export class WslDockerSandbox implements SandboxPort {
       if (create.exitCode !== 0) return { ...create, timedOut: false };
       created = true;
       signal.throwIfAborted();
-      const result = await this.docker(config.distro, ['start', '--attach', '--interactive', containerName], signal, `${req.command}\n`);
+      const stdinPayload = monScript ? `${monScript.content}\n` : `${req.command}\n`;
+      const result = await this.docker(config.distro, ['start', '--attach', '--interactive', containerName], signal, stdinPayload);
       return { ...result, timedOut: false };
     } catch (err) {
       req.signal?.throwIfAborted();

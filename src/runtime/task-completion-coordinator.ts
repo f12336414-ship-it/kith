@@ -25,6 +25,16 @@ function readOriginScope(task?: TaskRecord | null): string | undefined {
   } catch { return undefined; }
 }
 
+/** Filter out internal workstream, discovery, and preview-only tasks from global completion broadcasts. */
+export function shouldBroadcastTaskCompletion(task: TaskRecord | undefined, receipt: TaskReceipt): boolean {
+  if (!task) return false;
+  if (task.kind === 'workstream-step') return false;
+  if (receipt.scopeId === 'ws:discovery' || task.scopeId === 'ws:discovery') return false;
+  if (task.kind.startsWith('discovery-')) return false;
+  if (task.capabilityCeiling?.previewOnly === true) return false;
+  return true;
+}
+
 function receiptText(receipt: TaskReceipt, rawOutput?: string): string {
   const raw = rawOutput?.trim();
   const summary = receipt.summary.trim();
@@ -131,7 +141,7 @@ export class TaskCompletionCoordinator {
       return body;
     };
     const pushCompleted = (text?: string) => {
-      if (task && !replay) {
+      if (task && !replay && shouldBroadcastTaskCompletion(task, replyReceipt)) {
         try { this.deps.notifyCompleted?.(task, replyReceipt, text); } catch {}
       }
     };

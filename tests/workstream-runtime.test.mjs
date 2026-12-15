@@ -59,6 +59,7 @@ function createRuntimeHarness(ws) {
     proactive,
     skills,
     workstreamRepo: store.workstreams,
+    monitorRepo: store.monitors, subscriptionRepo: store.subscriptions, eventRepo: store.events,
     eventBus: bus,
   });
   const sandboxCalls = [];
@@ -78,6 +79,8 @@ function createRuntimeHarness(ws) {
     workspaceDir: ws,
     workstreams,
     tasks,
+    monitors: store.monitors, subscriptions: store.subscriptions, events: store.events,
+    schedulerControl: store.schedulerControl,
     proactive,
     schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
     sandbox,
@@ -207,13 +210,24 @@ test('WorkstreamRuntime auto-retries transient ACP disconnects, deduplicates web
       console.log(JSON.stringify(val === '0' ? { changed: false } : { changed: true, eventKey: 'k-' + val, summary: '发现新评论 #' + val }));
     `, 'utf8');
 
-    workstreams.createWorkstream({ title: '监听与容错测试', slug: 'mon-work', monitor: 'tools/csdn-mon/check.mjs', monitorIntervalSec: 60 });
+    workstreams.createWorkstream({ title: '监听与容错测试', slug: 'mon-work' });
+    store.monitors.upsertPlan({
+      id: 'p_mon_work', slug: 'mon-work', name: 'CSDN Comment', platform: 'csdn',
+      kind: 'l2_script', target: 'tools/csdn-mon/check.mjs', eventType: 'comment.new',
+      intervalSec: 60, allowNetwork: false, configJson: JSON.stringify({ protocol: 'text' }),
+      nextRunAt: new Date(90_000).toISOString(),
+    });
 
     assert.equal(await runtime.tickMonitors(100_000), 0);
     assert.equal(sandboxCalls.length, 1);
     assert.equal(sandboxCalls[0].image, 'node:24.13.0-bookworm-slim');
     assert.equal(sandboxCalls[0].allowNetwork, false);
-    workstreams.updateWorkstream('mon-work', { monitorNetwork: true });
+    store.monitors.upsertPlan({
+      id: 'p_mon_work', slug: 'mon-work', name: 'CSDN Comment', platform: 'csdn',
+      kind: 'l2_script', target: 'tools/csdn-mon/check.mjs', eventType: 'comment.new',
+      intervalSec: 60, allowNetwork: true, configJson: JSON.stringify({ protocol: 'text' }),
+      nextRunAt: new Date(160_000).toISOString(),
+    });
     assert.equal(await runtime.tickMonitors(170_000), 0);
     assert.equal(sandboxCalls[1].allowNetwork, true);
     assert.deepEqual(
@@ -248,7 +262,11 @@ test('WorkstreamRuntime auto-retries transient ACP disconnects, deduplicates web
     const evDup = runtime.ingestEvent('mon-work', { eventId: 'ev-99', summary: '外部 webhook 恢复' });
     assert.equal(evDup.deduplicated, true);
 
-    workstreams.updateWorkstream('mon-work', { monitor: '../secrets.env' });
+    store.monitors.upsertPlan({
+      id: 'p_mon_work', slug: 'mon-work', name: 'Bad Target', platform: 'csdn',
+      kind: 'l2_script', target: '../secrets.env', eventType: 'comment.new',
+      intervalSec: 60, allowNetwork: false, nextRunAt: new Date(800_000).toISOString(),
+    });
     assert.equal(await runtime.tickMonitors(900_000), 0);
 
     runtime.dispose();
@@ -438,8 +456,12 @@ test('Local chat stop preserves unrelated scheduled retries across restart. Glob
       await chat.stopActive('ws:alpha');
       await active;
       assert.equal(store.schedule.pendingActions().length, 1);
-      if (emergency) bus.emit('system.emergency_stop', { reason: 'test' });
-      assert.equal(store.schedule.pendingActions().length, emergency ? 0 : 1);
+      if (emergency) {
+        store.schedulerControl.stopAll('test', 'emergency');
+        bus.emit('system.emergency_stop', { reason: 'test' });
+      }
+      // P0 invariant: emergency stop preserves pending actions in DB without executing them until explicit resume.
+      assert.equal(store.schedule.pendingActions().length, 1);
       runtime.dispose();
       now += 65;
       runtime.start();
@@ -800,11 +822,19 @@ test('An outage persists failed channels and retries only those channels after r
   ]);
   function boot() {
     const store = createSqliteStorage(path.join(ws, 'mail.db'), ws);
+    store.monitors.upsertPlan({
+      id: 'p_mail', slug: 'mail', name: 'Mail', platform: 'email', kind: 'builtin_email',
+      target: 'builtin:email', eventType: 'email.inbound', intervalSec: 60, nextRunAt: new Date(0).toISOString(),
+    });
     const eventBus = new EventBus();
     const proactive = new ProactiveEngine(store.proactive, {}, notify, eventBus);
     const runtime = new WorkstreamRuntime({
       workspaceDir: ws, schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
-      workstreams: { listMonitorTargets: () => [{ slug: 'mail', title: 'mail', status: 'active', autonomy: 'draft', monitor: 'builtin:email', monitorIntervalSec: 60 }] },
+      monitors: store.monitors, subscriptions: store.subscriptions, events: store.events,
+      workstreams: {
+        automaticTargets: () => [{ slug: 'mail', title: 'mail', status: 'active', autonomy: 'draft', monitorIntervalSec: 60 }],
+        listMonitorTargets: () => [{ slug: 'mail', title: 'mail', status: 'active', autonomy: 'draft', monitor: 'builtin:email', monitorIntervalSec: 60 }],
+      },
       email: {
         listAccounts: () => [{ id: 'test', label: 'mail', email: 'test@example.com', hasPassword: true }],
         pollInbox: async () => { polls++; throw Error('mock mail failure'); }

@@ -1,4 +1,6 @@
+import { z } from 'zod';
 import { profileName } from '../contracts/browser-profiles.js';
+import type { EventRequiredOutcome, IngestEventInput, MonitorPlanRecord } from '../contracts/ports.js';
 import { webPlatform } from './platform-catalog.js';
 export { formatScopedLessonsSection } from './lesson-selector.js';
 
@@ -175,4 +177,103 @@ export function readStep(payloadJson: string) {
   } catch {
     return { slug: '', burstTurn: 0, retryCount: 0 };
   }
+}
+
+const EventEntrySchema = z.object({
+  eventType: z.string().min(1).optional(),
+  platform: z.string().min(1).optional(),
+  rawEventId: z.string().min(1).optional(),
+  businessKey: z.string().min(1).optional(),
+  requiredOutcome: z.enum(['action_confirmed', 'read_only', 'count_check', 'dismissed']).optional(),
+  title: z.string().optional(),
+  summary: z.string().optional(),
+  payload: z.unknown().optional(),
+}).passthrough();
+
+const MonitorJsonSchema = z.object({
+  ok: z.boolean().optional(),
+  changed: z.boolean().optional(),
+  error: z.string().optional(),
+  errors: z.array(z.unknown()).optional(),
+  cursor: z.string().optional(),
+  eventKey: z.string().optional(),
+  summary: z.string().optional(),
+  events: z.array(EventEntrySchema).optional(),
+  data: z.unknown().optional(),
+}).passthrough();
+
+export function defaultRequiredOutcome(eventType: string): EventRequiredOutcome {
+  if (/comment|reply|publish|dm/i.test(eventType)) return 'action_confirmed';
+  return 'action_confirmed';
+}
+
+export function parseMonitorScriptOutput(rawStdout: string, plan: MonitorPlanRecord, hashFn: (s: string) => string): {
+  ok: boolean;
+  cursor?: string;
+  error?: string;
+  events: IngestEventInput[];
+  summary: string;
+} {
+  let cfgProtocol: string | undefined;
+  let cfgOutcome: EventRequiredOutcome | undefined;
+  try {
+    const cfg = JSON.parse(plan.configJson || '{}') as { protocol?: unknown; requiredOutcome?: unknown };
+    if (cfg.protocol === 'text') cfgProtocol = 'text';
+    if (cfg.requiredOutcome === 'read_only' || cfg.requiredOutcome === 'action_confirmed') cfgOutcome = cfg.requiredOutcome;
+  } catch {}
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return { ok: true, events: [], summary: '静默巡检完成，暂无新动态' };
+  if (cfgProtocol === 'text' && !trimmed.startsWith('{')) {
+    const fallback = parseMonitorOutput(trimmed, hashFn);
+    if (!fallback) return { ok: true, events: [], summary: '静默巡检完成，暂无新动态' };
+    return {
+      ok: true, cursor: fallback.cursor, summary: fallback.summary,
+      events: [{
+        source: 'monitor', sourceAccount: plan.target, eventType: plan.eventType, platform: plan.platform,
+        rawEventId: `${plan.id}:${fallback.cursor}`, targetSlug: plan.slug, planId: plan.id, priority: plan.priority,
+        requiredOutcome: cfgOutcome ?? defaultRequiredOutcome(plan.eventType),
+        title: `${plan.name} 新变化`, summary: fallback.summary, payload: fallback.data,
+      }],
+    };
+  }
+  let parsedRaw: unknown;
+  try { parsedRaw = JSON.parse(trimmed); } catch {
+    return { ok: false, error: '巡检输出不是有效 JSON', events: [], summary: '巡检输出解析失败（非有效 JSON）' };
+  }
+  const checked = MonitorJsonSchema.safeParse(parsedRaw);
+  if (!checked.success) return { ok: false, error: '巡检输出不满足契约结构', events: [], summary: '巡检输出格式校验失败' };
+  const obj = checked.data;
+  const errStr = obj.error?.trim() || extractMonitorJsonError(trimmed);
+  if (obj.ok === false || errStr || (obj.errors && obj.errors.length > 0)) {
+    const msg = (errStr || (obj.summary ? String(obj.summary) : '巡检脚本返回错误')).slice(0, 180);
+    return { ok: false, error: msg, events: [], summary: msg };
+  }
+  const nextCursor = obj.cursor ?? obj.eventKey;
+  if (Array.isArray(obj.events)) {
+    const events: IngestEventInput[] = obj.events.map((ev, i) => ({
+      source: 'monitor', sourceAccount: plan.target, eventType: ev.eventType ?? plan.eventType, platform: ev.platform ?? plan.platform,
+      rawEventId: ev.rawEventId ?? `${plan.id}:${nextCursor ?? hashFn(JSON.stringify(ev))}:${i}`,
+      businessKey: ev.businessKey,
+      requiredOutcome: ev.requiredOutcome ?? cfgOutcome ?? defaultRequiredOutcome(ev.eventType ?? plan.eventType),
+      targetSlug: plan.slug, planId: plan.id, priority: plan.priority,
+      title: ev.title ?? `${plan.platform} 新事件`,
+      summary: ev.summary ?? String(obj.summary || '发现新事件'),
+      payload: ev.payload ?? ev,
+    }));
+    return { ok: true, cursor: nextCursor, events, summary: String(obj.summary || (events.length ? `发现 ${events.length} 条新事件` : '静默巡检完成')) };
+  }
+  if (obj.changed === true) {
+    const cursor = obj.eventKey ?? obj.cursor ?? hashFn(trimmed);
+    const sum = String(obj.summary || 'Monitor 检测到状态变更');
+    return {
+      ok: true, cursor, summary: sum,
+      events: [{
+        source: 'monitor', sourceAccount: plan.target, eventType: plan.eventType, platform: plan.platform,
+        rawEventId: `${plan.id}:${cursor}`, targetSlug: plan.slug, planId: plan.id, priority: plan.priority,
+        requiredOutcome: cfgOutcome ?? defaultRequiredOutcome(plan.eventType),
+        title: `${plan.name} 新变化`, summary: sum, payload: obj.data ?? obj,
+      }],
+    };
+  }
+  return { ok: true, cursor: nextCursor, events: [], summary: String(obj.summary || '静默巡检完成，暂无新动态') };
 }

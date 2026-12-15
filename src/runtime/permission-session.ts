@@ -14,27 +14,34 @@ export interface PermissionServices {
   journal?: PermissionJournal;
   lookup?: ActionLookup;
   autonomy?: (scope: string) => string | undefined;
+  workstreamStatus?: (scope: string) => string | undefined;
   senderIdentity?: (selector?: string) => { id: string; email: string };
   recordChatNotice?: (scope: string, text: string) => void;
 }
 
-export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['autonomy']) {
+export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['autonomy'], workstreamStatus?: PermissionServices['workstreamStatus']) {
   const scopeId = task.scopeId ?? 'main';
   const work = task.kind === 'workstream-step';
   const payload = work || task.kind === 'system-sandbox' || task.kind === 'ops' ? JSON.parse(task.payloadJson || '{}') : {};
   const current = autonomy ? autonomy(scopeId) : payload.autonomy;
-  const previewOnly = payload.previewOnly === true;
+  const ceiling = task.capabilityCeiling;
+  const previewOnly = Boolean(ceiling?.previewOnly || payload.previewOnly === true);
   const explicitLimit = typeof payload.autonomyLimit === 'string' ? payload.autonomyLimit : undefined;
-  const effective = explicitLimit
+  let effective = explicitLimit
     ? restrictAutonomy(explicitLimit, current)
     : (work ? restrictAutonomy(payload.autonomy, current) : current);
-  const full = !previewOnly && (work ? effective === 'full' : Boolean(scopeId !== 'main' && autonomy && effective === 'full'));
+  if (ceiling?.autonomy) effective = restrictAutonomy(ceiling.autonomy, effective ?? ceiling.autonomy);
+  const wsStatus = scopeId.startsWith('ws:') && scopeId !== 'ws:discovery' ? workstreamStatus?.(scopeId) : undefined;
+  const inactive = wsStatus !== undefined && wsStatus !== 'active';
+  const full = !inactive && !previewOnly && !ceiling?.readOnly && (work ? effective === 'full' : Boolean(scopeId !== 'main' && autonomy && effective === 'full'));
+  const readOnly = Boolean(ceiling?.readOnly || payload.recoveryMode === 'reconcile_readonly' || inactive);
+  const denyPlatformWrites = Boolean(previewOnly || readOnly || ceiling?.denyPlatformWrites || inactive);
   const monitorPlatform = typeof payload.monitorPlatform === 'string' && payload.monitorPlatform.trim()
     ? payload.monitorPlatform.trim()
     : undefined;
   return {
-    scopeId, fullWorkstream: full, limited: previewOnly || (work ? !full : scopeId !== 'main' && effective !== 'full'),
-    readOnly: payload.recoveryMode === 'reconcile_readonly' || previewOnly,
+    scopeId, fullWorkstream: full, limited: inactive || previewOnly || (work ? !full : scopeId !== 'main' && effective !== 'full'),
+    readOnly, denyPlatformWrites,
     monitorProbe: task.kind === 'system-sandbox' && payload.systemSource === 'monitor',
     monitorPlatform,
   };
@@ -52,7 +59,8 @@ export class PermissionSession {
 
   evaluate(task: TaskRecord, req: PermissionRequest, ctx: PermissionContext) {
     const policy = this.policy();
-    const v = decideTaskPermission(req, { ...ctx, ...taskLimits(task, this.services.autonomy), lookup: this.services.lookup, policy });
+    const limits = taskLimits(task, this.services.autonomy, this.services.workstreamStatus);
+    const v = decideTaskPermission(req, { ...ctx, ...limits, lookup: this.services.lookup, policy });
     if (v.decision === 'ask' && canReuse(v.facts, v.rule)) {
       const value = this.grants.get(task.id)?.get(targetKey(v.facts) + v.rule);
       if (value && value === stableJson(policy)) return { ...v, decision: 'allow' as const, reason: null, source: '本任务授权' };

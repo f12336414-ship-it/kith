@@ -11,6 +11,8 @@ export interface ExternalActionRecord {
   title?: string;
   targetHint?: string;
   targetKey?: string;
+  publishIntentId?: string;
+  evidenceSource?: string;
   status: ExternalActionStatus;
   externalId?: string;
   externalUrl?: string;
@@ -28,6 +30,7 @@ export interface ExternalActionReserveInput {
   mediaKeys?: string[];
   targetHint?: string;
   targetKey?: string;
+  publishIntentId?: string;
   taskId?: string;
   scopeId?: string;
 }
@@ -60,9 +63,15 @@ export interface ExternalActionListQuery {
 
 export interface ExternalActionRepo {
   reserve(entry: Omit<ExternalActionRecord, 'status' | 'externalId' | 'externalUrl' | 'note' | 'createdAt' | 'updatedAt'>): ExternalActionReserveResult;
-  finish(input: ExternalActionFinishInput, owner: { taskId: string; scopeId: string }, expected: 'reserved' | 'uncertain'): ExternalActionRecord | null;
+  finish(
+    input: ExternalActionFinishInput,
+    owner: { taskId: string; scopeId: string },
+    expected: 'reserved' | 'uncertain',
+    evidenceSource?: string
+  ): ExternalActionRecord | null;
   getById(actionId: string): ExternalActionRecord | null;
   listRecent(query?: ExternalActionListQuery): ExternalActionRecord[];
+  listByTask?(taskId: string): ExternalActionRecord[];
   markTaskReservedUncertain(taskId: string, note: string): ExternalActionRecord[];
   markAllReservedUncertain(note: string): ExternalActionRecord[];
 }

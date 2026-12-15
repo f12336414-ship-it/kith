@@ -24,7 +24,8 @@ import { TaskLaneManager } from '../dist/runtime/task-lane.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
-import { WorkstreamMonitorRunner } from '../dist/runtime/workstream-monitor.js';
+import { MonitorCoordinator } from '../dist/runtime/monitor-coordinator.js';
+import { EventRouter } from '../dist/runtime/event-router.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
 import { buildWorkstreamWorkerPrompt } from '../dist/runtime/workstream-protocol.js';
 import { detectUpstreamBlockReply } from '../dist/runtime/model-turn.js';
@@ -116,13 +117,20 @@ test('WorkstreamActivityTracker tracks live events, monitor ticks, and reads tra
   });
 });
 
-test('WorkstreamMonitorRunner invokes onMonitorTick for quiet and trigger runs', async () => {
+test('MonitorCoordinator invokes onMonitorTick for quiet and trigger runs', async () => {
   await withTempDir(async (ws) => {
     const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const ticks = [];
     let callCount = 0;
-    const runner = new WorkstreamMonitorRunner({
+    const router = new EventRouter({ events: storage.events, subscriptions: storage.subscriptions, enqueueWork: () => undefined });
+    storage.monitors.upsertPlan({
+      id: 'p_mon_a', slug: 'mon-a', name: 'tools/check.mjs', platform: 'web', kind: 'l2_script',
+      target: 'tools/check.mjs', eventType: 'monitor.change', intervalSec: 60, allowNetwork: false,
+      nextRunAt: new Date(90_000).toISOString(),
+    });
+    const coordinator = new MonitorCoordinator({
       workspaceDir: ws,
+      monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, router,
       proactiveRepo: storage.proactive,
       sandbox: {
         async exec() {
@@ -131,16 +139,18 @@ test('WorkstreamMonitorRunner invokes onMonitorTick for quiet and trigger runs',
           return { exitCode: 0, stdout: JSON.stringify({ changed: true, eventKey: 'c2', summary: '发现新消息' }), stderr: '', timedOut: false, durationMs: 12 };
         },
       },
-      listMonitorTargets: () => [{
+      listWorkstreams: () => [{
         slug: 'mon-a', title: 'Monitor A', status: 'active', autonomy: 'full',
-        monitor: 'tools/check.mjs', monitorIntervalSec: 60, monitorNetwork: false, maxTurnsPerBurst: 3, isRunning: false, updatedAt: new Date().toISOString(),
+        monitorIntervalSec: 60, monitorNetwork: false, maxTurnsPerBurst: 3, updatedAt: new Date().toISOString(),
       }],
-      onTrigger: () => true,
+      onTriggerScheduled: () => true,
+      onWakeMailWorker: () => true,
+      onDirectNotify: () => undefined,
       onMonitorTick: (slug, info) => ticks.push({ slug, ...info }),
     });
 
-    await runner.tick(100_000);
-    await runner.tick(200_000);
+    await coordinator.tick(100_000);
+    await coordinator.tick(200_000);
     assert.equal(ticks.length, 2);
     assert.equal(ticks[0].ok, true);
     assert.equal(ticks[0].triggered, false);
@@ -413,7 +423,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
   });
 });
 
-test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, error and script JSON errors', async () => {
+test('MonitorCoordinator supports builtin:email baseline, notify, dedup, error and script JSON errors', async () => {
   await withTempDir(async (ws) => {
     const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const ticks = [];
@@ -446,32 +456,34 @@ test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, er
       testAccount: async () => { throw new Error('unused'); },
     };
 
-    const runner = new WorkstreamMonitorRunner({
+    const router = new EventRouter({ events: storage.events, subscriptions: storage.subscriptions, enqueueWork: () => undefined });
+    storage.monitors.upsertPlan({
+      id: 'p_email', slug: 'email-ops', name: 'builtin:email', platform: 'email', kind: 'builtin_email',
+      target: 'builtin:email', eventType: 'email.inbound', intervalSec: 10, allowNetwork: true, nextRunAt: new Date(90_000).toISOString(),
+    });
+    storage.monitors.upsertPlan({
+      id: 'p_script', slug: 'script-err', name: 'tools/broken.py', platform: 'web', kind: 'l2_script',
+      target: 'tools/broken.py', eventType: 'monitor.change', intervalSec: 10, allowNetwork: false, nextRunAt: new Date(90_000).toISOString(),
+    });
+    const coordinator = new MonitorCoordinator({
       workspaceDir: ws,
-      proactiveRepo: storage.proactive,
-      email: fakeEmail,
+      monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, router,
+      proactiveRepo: storage.proactive, email: fakeEmail,
       sandbox: {
         async exec() {
           return {
             exitCode: 0,
             stdout: JSON.stringify({ changed: false, errors: [{ email: 'u@163.com', error: 'missing IMAP host or credential' }] }),
-            stderr: '',
-            timedOut: false,
-            durationMs: 15,
+            stderr: '', timedOut: false, durationMs: 15,
           };
         },
       },
-      listMonitorTargets: () => [
-        {
-          slug: 'email-ops', title: '双邮箱运营', status: 'active', autonomy: 'draft',
-          monitor: 'builtin:email', monitorIntervalSec: 10, monitorNetwork: true, maxTurnsPerBurst: 2, isRunning: false, updatedAt: new Date().toISOString(),
-        },
-        {
-          slug: 'script-err', title: '脚本异常', status: 'active', autonomy: 'full',
-          monitor: 'tools/broken.py', monitorIntervalSec: 10, monitorNetwork: false, maxTurnsPerBurst: 2, isRunning: false, updatedAt: new Date().toISOString(),
-        },
+      listWorkstreams: () => [
+        { slug: 'email-ops', title: '双邮箱运营', status: 'active', autonomy: 'draft', monitorIntervalSec: 10, monitorNetwork: true, maxTurnsPerBurst: 2, updatedAt: new Date().toISOString() },
+        { slug: 'script-err', title: '脚本异常', status: 'active', autonomy: 'full', monitorIntervalSec: 10, monitorNetwork: false, maxTurnsPerBurst: 2, updatedAt: new Date().toISOString() },
       ],
-      onTrigger: (slug, summary) => { triggers.push({ slug, summary }); return true; },
+      onTriggerScheduled: () => true,
+      onWakeMailWorker: (slug, summary) => { triggers.push({ slug, summary }); return true; },
       onDirectNotify: (slug, title, body) => {
         if (title.includes('巡检')) health.push({ slug, title, body });
         else notices.push({ slug, title, body });
@@ -479,7 +491,7 @@ test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, er
       onMonitorTick: (slug, info) => ticks.push({ slug, ...info }),
     });
 
-    await runner.tick(100_000);
+    await coordinator.tick(100_000);
     assert.equal(notices.length, 0);
     assert.equal(triggers.length, 0);
     const emailTick1 = ticks.find((t) => t.slug === 'email-ops');
@@ -492,7 +504,7 @@ test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, er
 
     phase = 2;
     ticks.length = 0;
-    await runner.tick(120_000);
+    await coordinator.tick(135_000);
     assert.equal(notices.length, 1);
     assert.ok(notices[0].title.includes('1 封新邮件'));
     assert.ok(notices[0].body.includes('重要合作询盘'));
@@ -501,7 +513,7 @@ test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, er
 
     phase = 3;
     ticks.length = 0;
-    await runner.tick(140_000);
+    await coordinator.tick(170_000);
     assert.equal(notices.length, 1);
     assert.equal(triggers.length, 1);
     assert.equal(ticks.find((t) => t.slug === 'email-ops').ok, true);
@@ -509,7 +521,7 @@ test('WorkstreamMonitorRunner supports builtin:email baseline, notify, dedup, er
 
     phase = 4;
     ticks.length = 0;
-    await runner.tick(160_000);
+    await coordinator.tick(210_000);
     const errTick = ticks.find((t) => t.slug === 'email-ops');
     assert.equal(errTick.ok, false);
     assert.ok(errTick.summary.includes('IMAP auth failed'));
@@ -761,6 +773,9 @@ test('Clearing workstream monitor removes metadata and lastMonitor, and time-wai
       proactive: { listState: () => ({ items: [], topics: [] }), scheduleWakeup: () => undefined },
       skills: { listSkills: () => [], readSkill: () => null },
       workstreamRepo: storage.workstreams,
+      monitorRepo: storage.monitors,
+      subscriptionRepo: storage.subscriptions,
+      eventRepo: storage.events,
       activity,
       messageRepo: storage.messages,
       eventBus: bus,
@@ -769,8 +784,10 @@ test('Clearing workstream monitor removes metadata and lastMonitor, and time-wai
     workstreams.createWorkstream({
       slug: 'ops-clean',
       title: '清理监听测试',
-      monitor: 'old-check.mjs',
-      monitorNetwork: true,
+    });
+    storage.monitors.upsertPlan({
+      id: 'p_clean', slug: 'ops-clean', name: 'old-check.mjs', platform: 'web', kind: 'l2_script',
+      target: 'old-check.mjs', eventType: 'monitor.change', intervalSec: 60, allowNetwork: true,
     });
     activity.recordMonitorTick('ops-clean', {
       script: 'old-check.mjs',
@@ -782,13 +799,18 @@ test('Clearing workstream monitor removes metadata and lastMonitor, and time-wai
     });
     assert.ok(workstreams.getWorkstreamDetail('ops-clean')?.lastMonitor);
 
-    const cleared = workstreams.updateWorkstream('ops-clean', { monitor: '' });
-    assert.equal(cleared?.monitor, undefined);
+    storage.monitors.deletePlan('p_clean');
     assert.equal(workstreams.getWorkstreamDetail('ops-clean')?.lastMonitor, null);
 
     let execCount = 0;
-    const runner = new WorkstreamMonitorRunner({
+    const router = new EventRouter({ events: storage.events, subscriptions: storage.subscriptions, enqueueWork: () => undefined });
+    storage.monitors.upsertPlan({
+      id: 'p_waiter', slug: 'time-waiter', name: 'old.mjs', platform: 'web', kind: 'l2_script',
+      target: 'old.mjs', eventType: 'monitor.change', intervalSec: 60, nextRunAt: new Date(100_000).toISOString(),
+    });
+    const coordinator = new MonitorCoordinator({
       workspaceDir: ws,
+      monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, router,
       proactiveRepo: storage.proactive,
       sandbox: {
         async exec() {
@@ -796,22 +818,22 @@ test('Clearing workstream monitor removes metadata and lastMonitor, and time-wai
           return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 5 };
         },
       },
-      listMonitorTargets: () => [{
+      listWorkstreams: () => [{
         slug: 'time-waiter',
         title: 'Wait time',
-        status: 'active',
+        status: 'paused',
         autonomy: 'full',
         waitFor: 'time',
-        monitor: 'old.mjs',
         monitorIntervalSec: 60,
         monitorNetwork: false,
         maxTurnsPerBurst: 2,
-        isRunning: false,
         updatedAt: new Date().toISOString(),
       }],
-      onTrigger: () => true,
+      onTriggerScheduled: () => true,
+      onWakeMailWorker: () => true,
+      onDirectNotify: () => undefined,
     });
-    await runner.tick(200_000);
+    await coordinator.tick(200_000);
     assert.equal(execCount, 0);
 
     activity.dispose();

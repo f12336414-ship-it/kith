@@ -15,6 +15,7 @@ import type {
   KithSettings,
   OAuthSessionInfo,
 } from './settings-types.js';
+import type { TaskTrustedContext } from './task-control-types.js';
 import type {
   BillingMode,
   DispatchTaskInput,
@@ -129,13 +130,14 @@ export interface MemoryToolPort extends ProjectMemoryPort {
 }
 
 export interface TaskDispatchPort {
-  dispatchTask(input: DispatchTaskInput, once?: ModelChoice): DispatchTaskResult;
+  dispatchTask(input: DispatchTaskInput, once?: ModelChoice, trusted?: TaskTrustedContext): DispatchTaskResult;
 }
 
 export interface TaskCancellation {
   cancelled: boolean;
   task: TaskRecord | null;
   cleanupPending?: boolean;
+  needsCheckCount?: number;
 }
 
 export interface EvolutionToolPort {

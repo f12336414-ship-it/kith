@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   ApprovalRepo, ArchivePort, ArtifactStorePort, DiscoveryRepo, EvolutionRepo, EventInboxRepo, EventSubscriptionRepo,
   ExternalActionRepo, MaintenancePort, MemoryIndexRepo, MessageRepo, MonitorPlanRepo, ProactiveRepo,
-  ResourceLockRepo, TaskRepo, UsageRepo, WorkstreamRepo, WorkstreamScheduleRepo,
+  ResourceLockRepo, SchedulerControlRepo, TaskRepo, UsageRepo, WorkstreamRepo, WorkstreamScheduleRepo,
 } from '../../contracts/ports.js';
 import { SqliteArchive } from './sqlite-archive.js';
 import { SqliteActionStore } from './sqlite-action-store.js';
@@ -19,6 +19,7 @@ import { SqliteMonitorStore } from './sqlite-monitor-store.js';
 import { getSchemaVersion, runSqliteMigrations } from './sqlite-migrations.js';
 import { SqliteProactiveStore } from './sqlite-proactive-store.js';
 import { SqliteRuntimeStore } from './sqlite-runtime-store.js';
+import { SqliteSchedulerControlStore } from './sqlite-scheduler-control.js';
 import { SqliteTaskStore } from './sqlite-task-store.js';
 import { SqlitePermissionJournal } from './sqlite-permission-journal.js';
 import { SqliteUsageStore } from './sqlite-usage-store.js';
@@ -45,6 +46,7 @@ export interface SqliteStorageBundle {
   artifacts: ArtifactStorePort;
   archive: ArchivePort;
   maintenance: MaintenancePort;
+  schedulerControl: SchedulerControlRepo;
   getPragma(name: string): unknown;
   getSchemaVersion(): number;
   close(): void;
@@ -134,6 +136,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     artifacts,
     archive,
     maintenance,
+    schedulerControl: new SqliteSchedulerControlStore(db),
     getPragma(name: string) {
       if (!/^[a-zA-Z0-9_]+$/.test(name)) throw new Error(`Invalid PRAGMA name: ${name}`);
       const row = db.prepare(`PRAGMA ${name};`).get() as Record<string, unknown> | undefined;

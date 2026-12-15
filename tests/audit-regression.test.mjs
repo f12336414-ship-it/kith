@@ -183,7 +183,9 @@ test('Bug 1b & 1c: retry carries original eventIds to verified across restart, a
       assert.deepEqual(task2Payload.trigger?.data?.eventIds, [evt.id]);
       assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === evt.id).status, 'dispatched');
 
-      // Retry succeeds -> original event settles to verified, and stays verified across restart
+      // Retry succeeds (backed by confirmed external_action receipt) -> original event settles to verified across restart
+      const actRetry = env.store.actions.reserve({ id: 'act_retry_1', taskId: task2.id, scopeId: 'ws:blog-ops', platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'c_retry_1', contentHash: 'h_retry_1' });
+      env.store.actions.finish({ actionId: actRetry.actionId, status: 'confirmed' }, { taskId: task2.id, scopeId: 'ws:blog-ops' }, 'reserved', 'platform_api');
       const okReceipt = { taskId: task2.id, scopeId: 'ws:blog-ops', status: 'done', summary: '已回复', finishedAt: new Date().toISOString() };
       const okRaw = '已回复\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"done"}\n```';
       env.store.tasks.finish(okReceipt, okRaw);
@@ -475,6 +477,8 @@ test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and 
       let t2;
       await until(() => { t2 = env.store.tasks.listActive().find((t) => t.id !== t1.id && t.scopeId === 'ws:blog-ops'); return Boolean(t2); });
       assert.deepEqual(JSON.parse(t2.payloadJson).trigger?.data?.eventIds, [evt1.id]);
+      const actAtomic = env.store.actions.reserve({ id: 'act_atomic_1', taskId: t2.id, scopeId: 'ws:blog-ops', platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'c_atomic_1', contentHash: 'h_atomic_1' });
+      env.store.actions.finish({ actionId: actAtomic.actionId, status: 'confirmed' }, { taskId: t2.id, scopeId: 'ws:blog-ops' }, 'reserved', 'platform_api');
       const okRaw = 'ok\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"done"}\n```';
       const okReceipt = { taskId: t2.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
       env.store.tasks.finish(okReceipt, okRaw);
@@ -489,11 +493,14 @@ test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and 
       let t3;
       await until(() => { t3 = env.store.tasks.listActive().find((t) => t.scopeId === 'ws:blog-ops'); return Boolean(t3); });
 
-      const origNotify = env.proactive.recordDirectNotice.bind(env.proactive);
-      let failNotice = true;
-      env.proactive.recordDirectNotice = (...args) => {
-        if (failNotice) { failNotice = false; throw new Error('notice db busy'); }
-        return origNotify(...args);
+      const origCommit2 = env.store.schedule.commitStepSettlement.bind(env.store.schedule);
+      let failNoticeCommit = true;
+      env.store.schedule.commitStepSettlement = (input) => {
+        if (failNoticeCommit && input.notices?.length) {
+          failNoticeCommit = false;
+          throw new Error('notice db busy');
+        }
+        return origCommit2(input);
       };
       const askRaw = '请确认\n```kith-next\n{"action":"ask_user","reason":"请拍板回复内容"}\n```';
       const askReceipt = { taskId: t3.id, scopeId: 'ws:blog-ops', status: 'done', summary: '请拍板', finishedAt: new Date().toISOString() };
@@ -502,10 +509,10 @@ test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and 
 
       assert.equal(env.store.tasks.listPendingDeliveries().some((d) => d.receipt.taskId === t3.id), true);
       assert.notEqual(env.workstreams.getWorkstream('blog-ops').waitFor, 'user');
-      assert.equal(env.notices.length, 0);
+      assert.equal(env.store.proactive.listNotices().length, 0);
 
       await until(() => env.store.tasks.listPendingDeliveries().length === 0);
-      assert.equal(env.notices.length, 1);
+      assert.equal(env.store.proactive.listNotices().length, 1);
       assert.equal(env.workstreams.getWorkstream('blog-ops').waitFor, 'user');
       assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === evt2.id).status, 'needs_check');
     } finally {

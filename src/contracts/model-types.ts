@@ -36,6 +36,8 @@ export interface ModelPin extends ModelChoice {
 export interface ModelAssignment {
   chat?: ModelChoice;
   task?: ModelChoice;
+  chatFallbacks?: ModelChoice[];
+  taskFallbacks?: ModelChoice[];
 }
 
 export type ModelConnection = {

@@ -1,10 +1,11 @@
-import type { CircuitReason } from '../contracts/ports.js';
+import type { CircuitReason, StepSettlementCommit } from '../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/workstream-types.js';
-import type { CarryEventData } from './event-settlement.js';
+import type { CarryEventData, EventSettlementPlan } from './event-settlement.js';
+import { buildWorkstreamNoticeJob, type WorkstreamNotices } from './workstream-notices.js';
 import { parseWorkstreamNextAction } from './workstream-protocol.js';
 import { isHalfOpenTask, pendingScopeActions, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt } from './workstream-recovery.js';
-import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
+import { buildPendingAction, type WorkstreamTriggerOptions } from './workstream-schedule.js';
 import type { WorkstreamRuntimeDeps } from './monitoring-bridge.js';
 
 export interface StepCommitEffect {
@@ -116,4 +117,55 @@ export function prepareFailedEffect(
         }
       : {}),
   };
+}
+
+/** Persist step settlement atomically (Transaction C) and project post-commit Markdown, chat mirror, and delivery kicks. */
+export function commitWorkstreamStep(
+  deps: Pick<WorkstreamRuntimeDeps, 'schedule' | 'workstreams' | 'proactive' | 'events'>,
+  noticesApi: WorkstreamNotices,
+  isStopped: boolean,
+  taskId: string,
+  slug: string,
+  plan?: EventSettlementPlan,
+  effect?: StepCommitEffect,
+): boolean {
+  const enqueue = effect?.enqueue ? { action: buildPendingAction(slug, effect.enqueue.key, effect.enqueue.options, Date.now() + effect.enqueue.delayMs), source: effect.enqueue.options.source } : undefined;
+  const openCircuit = effect?.circuit ? { slug, taskId, reason: effect.circuit } : undefined;
+  const stepNotice = effect?.notice ? buildWorkstreamNoticeJob(slug, effect.notice.title, effect.notice.body, effect.notice.urgency, `step:${taskId}`) : undefined;
+  const exhausted = plan?.exhaustedNotice ? buildWorkstreamNoticeJob(plan.exhaustedNotice.slug, plan.exhaustedNotice.title, plan.exhaustedNotice.body, 'urgent', `evt_exhausted:${taskId}`) : undefined;
+  const noticeJobs: NonNullable<StepSettlementCommit['notices']> = [stepNotice, exhausted].filter((n): n is NonNullable<typeof stepNotice> => Boolean(n));
+  const controlPatch = effect?.patch ? {
+    slug,
+    ...(effect.patch.status ? { status: effect.patch.status } : {}),
+    ...(effect.patch.autonomy ? { autonomy: effect.patch.autonomy } : {}),
+    ...(effect.patch.waitFor !== undefined ? { waitFor: effect.patch.waitFor } : {}),
+    ...(effect.patch.waitReason !== undefined ? { waitReason: effect.patch.waitReason } : {}),
+  } : undefined;
+  if (deps.schedule.commitStepSettlement) {
+    const committed = deps.schedule.commitStepSettlement({
+      taskId, eventOps: plan?.ops, enqueue, openCircuit, controlPatch,
+      notices: noticeJobs.length ? noticeJobs : undefined,
+    });
+    if (committed === false) return false;
+    if (effect?.patch) {
+      if ('wakeAt' in effect.patch && effect.patch.wakeAt !== undefined) {
+        deps.workstreams.updateWorkstream(slug, {
+          wakeAt: effect.patch.wakeAt,
+          ...(effect.patch.waitFor !== undefined ? { waitFor: effect.patch.waitFor, waitReason: effect.patch.waitReason } : {}),
+        });
+      } else deps.workstreams.projectControlMarkdown?.(slug);
+    }
+    if (!isStopped) deps.proactive.kickDeliveries?.();
+    if (effect?.notice) noticesApi.recordChatMirror(slug, effect.notice.title, effect.notice.body, effect.notice.urgency, `step:${taskId}`, stepNotice?.job.item.id);
+    if (plan?.exhaustedNotice) noticesApi.recordChatMirror(plan.exhaustedNotice.slug, plan.exhaustedNotice.title, plan.exhaustedNotice.body, 'urgent', `evt_exhausted:${taskId}`);
+    return true;
+  }
+  if (effect?.notice) noticesApi.send(slug, effect.notice.title, effect.notice.body, effect.notice.urgency, `step:${taskId}`);
+  if (plan?.exhaustedNotice) noticesApi.send(plan.exhaustedNotice.slug, plan.exhaustedNotice.title, plan.exhaustedNotice.body, 'urgent', `evt_exhausted:${taskId}`);
+  if (effect?.patch) deps.workstreams.updateWorkstream(slug, effect.patch);
+  for (const op of plan?.ops ?? []) deps.events?.resolveByIds(op.eventIds, op.status, op.error, op.externalActionId);
+  if (enqueue) deps.schedule.enqueueAction(enqueue.action, enqueue.source);
+  if (openCircuit) deps.schedule.openCircuit(openCircuit.slug, openCircuit.taskId, openCircuit.reason);
+  deps.schedule.markStepApplied(taskId);
+  return true;
 }

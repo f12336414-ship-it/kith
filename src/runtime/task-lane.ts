@@ -1,5 +1,5 @@
 import { SystemSandbox, type SystemSandboxRun } from './system-sandbox.js';
-import type { ApprovalRepo, NotifierPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, TaskRepo, TaskCancellation } from '../contracts/ports.js';
+import type { ApprovalRepo, NotifierPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, SchedulerControlRepo, SchedulerControlState, TaskRepo, TaskCancellation } from '../contracts/ports.js';
 import type { ApprovalRecord } from '../contracts/runtime-types.js';
 import type { TaskQueueProfile, PlatformStep, TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
@@ -7,8 +7,7 @@ import { ResourceLockManager } from './resource-lock.js';
 import { TaskApprovalGate, type ActiveTaskContext } from './task-approval-gate.js';
 import { executeSandboxTask } from './sandbox-executor.js';
 import { executeWorkerTask, type WorkerServices, type TaskOutcome } from './task-executors.js';
-import { isTransientFailureSummary } from './lesson-selector.js';
-import { persistOutcome } from './task-finalization.js';
+import { persistOutcome, settleTrialLessons } from './task-finalization.js';
 import { taskResources } from './task-resources.js';
 import { prepareTask } from './workstream-context.js';
 
@@ -16,11 +15,13 @@ interface TaskLaneDeps extends WorkerServices {
   admission?: (task: TaskRecord, active: Iterable<{ task: TaskRecord }>) => 'ready' | 'wait' | 'review';
   taskRepo: TaskRepo;
   approvalRepo: ApprovalRepo;
+  schedulerControl?: SchedulerControlRepo;
   locks: ResourceLockManager;
   sandbox: SandboxPort;
   memory: Pick<ProjectMemoryPort, 'listLessons' | 'upsertLesson' | 'readCore' | 'recordLessonFeedback' | 'getLessonById'>;
   notifier: NotifierPort;
   approvalGate?: TaskApprovalGate;
+  onResume?: () => void;
 }
 interface RunningTask extends ActiveTaskContext {
   controller: AbortController;
@@ -40,14 +41,16 @@ export class TaskLaneManager {
   private readonly unsubs: Array<() => void>;
   private readonly heartbeat: NodeJS.Timeout;
   private queueRetry?: NodeJS.Timeout;
-  private pauseCount = 0;
+  private stopping = false;
   private kicking = false;
   private disposed = false;
   constructor(private readonly deps: TaskLaneDeps) {
-    this.systemRuns = new SystemSandbox(deps.taskRepo, () => this.kick(), id => this.cancelTask(id));
+    this.systemRuns = new SystemSandbox(deps.taskRepo, () => this.kick(), id => this.cancelTask(id), () => this.controlState().stopGeneration);
     this.gate = deps.approvalGate ??
       new TaskApprovalGate(deps.taskRepo, deps.approvalRepo, deps.locks, deps.notifier, deps.eventBus, deps.workspaceDir, deps.canonicalizePath);
     this.gate.bindActiveTaskLookup((taskId) => this.running.get(taskId));
+    this.gate.bindSchedulerControl?.(() => this.controlState(), () => this.stopping || this.disposed);
+    this.stopping = this.isStopped();
     this.unsubs = [
       deps.eventBus.on('task.created', (ev) => { if (!ev.deduplicated) this.kick(); }),
       deps.eventBus.on('memory.updated', ev => {
@@ -62,14 +65,20 @@ export class TaskLaneManager {
   }
   reportPlatform(taskId: string, step: PlatformStep): void {
     const attempt = this.running.get(taskId);
-    if (!attempt?.acceptingTools || !attempt.platforms) throw new Error('No active workstream task');
+    if (!attempt?.acceptingTools || !attempt.platforms || this.isStopped()) throw new Error('No active workstream task');
     attempt.platforms.report(step);
   }
+  controlState(): SchedulerControlState {
+    if (this.deps.schedulerControl) return this.deps.schedulerControl.getControlState();
+    return { state: this.stopping ? 'stopped' : 'running', stopGeneration: 0, updatedAt: new Date().toISOString() };
+  }
+  isStopped(): boolean { return this.stopping || this.deps.schedulerControl?.getControlState().state === 'stopped'; }
 
   getApprovalGate(): TaskApprovalGate { return this.gate; }
   kick(): void {
-    if (this.kicking || this.disposed || this.pauseCount) return;
+    if (this.kicking || this.disposed || this.isStopped()) return;
     this.kicking = true;
+    const ctrlGen = this.controlState().stopGeneration;
 
     clearTimeout(this.queueRetry);
     this.queueRetry = undefined;
@@ -80,8 +89,9 @@ export class TaskLaneManager {
       const counts: Record<TaskQueueProfile, number> = { fast: 0, workspace: 0, heavy: 0 };
       for (const { task } of this.running.values()) counts[task.queueProfile] += 1;
       for (const queuedTask of queued) {
-        if (this.pauseCount || this.disposed) break;
+        if (this.isStopped() || this.disposed) break;
         if (this.running.has(queuedTask.id) || counts[queuedTask.queueProfile] >= PROFILE_LIMITS[queuedTask.queueProfile]) continue;
+        if ((queuedTask.stopGeneration ?? 0) !== ctrlGen) continue;
         let task;
         try {
           task = prepareTask(queuedTask, this.deps);
@@ -128,8 +138,8 @@ export class TaskLaneManager {
         const controller = new AbortController();
         const attempt: RunningTask = {
           task, servers, managedBrowser: resources.managedBrowser, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
+          allowedWriteRoots: task.capabilityCeiling?.allowedWriteRoots ?? [this.deps.workspaceDir],
           traceEvents: [{ step: 'start', at: new Date().toISOString(), resourceKeys: keys }],
-          allowedWriteRoots: [this.deps.workspaceDir],
           onLocksReleased: () => this.kick(),
         };
         this.running.set(task.id, attempt);
@@ -147,10 +157,11 @@ export class TaskLaneManager {
     }
   }
   async runSystemSandbox(req: SandboxExecRequest, source: 'doctor' | 'monitor'): Promise<SandboxExecResult> {
-    if (this.disposed || this.pauseCount) throw new Error('Task lane is stopping.');
+    if (this.disposed || this.isStopped()) throw new Error('Task lane is stopped.');
     return this.systemRuns.run(req, source);
   }
   async resolveApproval(approvalId: string, decision: 'approved' | 'denied', reason?: string): Promise<ApprovalRecord | null> {
+    if (decision === 'approved' && this.isStopped()) throw new Error('系统处于急停状态，旧审批不可放行；请先恢复自动运行。');
     return this.gate.resolve(approvalId, decision, reason);
   }
   async cancelTask(taskId: string, caller?: string): Promise<TaskCancellation> {
@@ -165,23 +176,29 @@ export class TaskLaneManager {
     this.deps.eventBus.emit('task.cancelled', { taskId });
     this.deps.eventBus.emit('task.updated', { taskId, scopeId: task.scopeId, status: 'cancelled', summary: 'Cancelled.' });
     if (!self) await attempt?.completion;
-    this.kick();
+    if (!this.isStopped()) this.kick();
     return { cancelled: true, task: this.deps.taskRepo.getById(taskId), cleanupPending: self };
   }
-  async emergencyStopAll(): Promise<number> {
-    this.pauseCount += 1;
+  async emergencyStopAll(actor = 'user', reason = 'User stopped all tasks.'): Promise<number> {
+    this.stopping = true;
     clearTimeout(this.queueRetry);
     this.queueRetry = undefined;
-    try {
-      this.deps.eventBus.emit('system.emergency_stop', { reason: 'User stopped all tasks.' });
-      const ids = new Set([...this.running.keys(), ...this.deps.taskRepo.listActive().filter((t) => t.status !== 'needs_human_check').map((task) => task.id)]);
-      const results = await Promise.allSettled([...ids].map((id) => this.cancelTask(id)));
-      return results.filter((r) => r.status === 'fulfilled' && r.value.cancelled).length;
-    } finally {
-      this.pauseCount -= 1;
-      this.kick();
-    }
+    for (const attempt of this.running.values()) attempt.acceptingTools = false;
+    const persisted = this.deps.schedulerControl?.stopAll(actor, reason);
+    const stopGen = persisted?.stopGeneration ?? 0;
+    this.deps.eventBus.emit('system.emergency_stop', { reason, stopGeneration: stopGen });
+    const activeIds = new Set([...this.running.keys(), ...this.deps.taskRepo.listActive().filter((t) => t.status !== 'needs_human_check').map((task) => task.id)]);
+    const results = await Promise.allSettled([...activeIds].map((id) => this.cancelTask(id)));
+    return results.filter((r) => r.status === 'fulfilled' && r.value.cancelled).length;
   }
+  resumeAll(actor = 'user'): SchedulerControlState {
+    const state = this.deps.schedulerControl?.resumeAll(actor) ?? { state: 'running', stopGeneration: 0, actor, updatedAt: new Date().toISOString() };
+    this.stopping = false;
+    this.deps.onResume?.();
+    this.kick();
+    return state;
+  }
+  activeRunCount(): number { return this.running.size; }
   async dispose(): Promise<void> {
     this.disposed = true;
     clearInterval(this.heartbeat);
@@ -203,11 +220,7 @@ export class TaskLaneManager {
     this.gate.cancelForTask(taskId);
   }
   private readonly resumeQueue = (): void => {
-    try {
-      this.kick();
-    } catch (err) {
-      console.error('[kith] Could not resume task queue:', errorMessage(err));
-    }
+    try { this.kick(); } catch (err) { console.error('[kith] Could not resume task queue:', errorMessage(err)); }
   };
   private async runTask(attempt: RunningTask): Promise<void> {
     const { task, traceEvents } = attempt;
@@ -271,23 +284,7 @@ export class TaskLaneManager {
     }
     if (task.kind === 'system-sandbox') return;
     this.deps.eventBus.emit('task.completed', { receipt, rawOutput: outcome.rawOutput });
-    if (!outcome.ok && !outcome.cancelled && outcome.appliedLessonIds?.length &&
-      !isTransientFailureSummary(receipt.summary) && this.deps.memory.recordLessonFeedback) {
-      for (const lessonId of outcome.appliedLessonIds) {
-        try {
-          const existing = this.deps.memory.getLessonById?.(lessonId);
-          if (existing?.status === 'trial') {
-            this.deps.memory.recordLessonFeedback({
-              lessonId,
-              outcome: 'fail',
-              sourceTaskId: task.id,
-              note: `guardrail/execution failed during trial: ${receipt.summary.slice(0, 120)}`,
-            });
-          }
-        } catch (err) {
-          console.warn('[kith] Failed to settle trial lesson:', lessonId, errorMessage(err));
-        }
-      }
-    }
+    settleTrialLessons(this.deps.memory, task, receipt, outcome, (msg) =>
+      console.warn('[kith] Failed to settle trial lesson:', errorMessage(msg)));
   }
 }

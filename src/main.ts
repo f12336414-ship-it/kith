@@ -9,6 +9,7 @@ import { parseWorkstreamScopeSlug } from './contracts/context-types.js';
 import { DEFAULT_DISCOVERY_SETTINGS } from './contracts/discovery-types.js';
 import { createInternalToolSpecs, listTaskToolNames, toCapabilityDescriptors } from './adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
+import { createMonitorScriptReader } from './adapters/capabilities/monitor-script-reader.js';
 import { LocalToolsInspector } from './adapters/capabilities/local-tools-inspector.js';
 import { ExternalMcpManager } from './adapters/capabilities/mcp-manager.js';
 import { SkillLoader } from './adapters/capabilities/skill-loader.js';
@@ -97,9 +98,10 @@ async function bootstrap(): Promise<void> {
   const skillLoader = new SkillLoader(WORKSPACE_DIR, parseFrontmatter), localTools = new LocalToolsInspector(WORKSPACE_DIR, skillLoader);
   const sandbox = new WslDockerSandbox(() => settings.get().sandbox), locks = new ResourceLockManager(storage.locks);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets, 'feishu'), new ImNotifier(settings, secrets, 'telegram')]);
-  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals, (s, p, o) => models.pinTask(s, p, o));
+  const isSchedulerStopped = () => storage.schedulerControl.getControlState().state === 'stopped';
+  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals, (s, p, o) => models.pinTask(s, p, o), { workstreams: storage.workstreams, schedulerControl: storage.schedulerControl });
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, storage.evolution, sandbox, eventBus);
-  const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus);
+  const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus, undefined, undefined, isSchedulerStopped);
   const workstreamActivity = new WorkstreamActivityTracker({ eventBus, artifacts: storage.artifacts, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null });
   workstreamActivity.start();
   const workstreams = new WorkstreamService({ memory, artifacts: storage.artifacts, tasks, proactive, skills: skillLoader, workstreamRepo: storage.workstreams, actionRepo: storage.actions, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions, eventRepo: storage.events, activity: workstreamActivity, messageRepo: storage.messages, eventBus });
@@ -107,7 +109,8 @@ async function bootstrap(): Promise<void> {
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime: WorkstreamRuntime = new WorkstreamRuntime({
     workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, taskRepo: storage.tasks, actionRepo: storage.actions,
-    monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, proactive, messageRepo: storage.messages,
+    monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, schedulerControl: storage.schedulerControl,
+    readToolScript: createMonitorScriptReader(WORKSPACE_DIR), proactive, messageRepo: storage.messages,
     schedule: storage.schedule, proactiveRepo: storage.proactive, email: emailService, eventBus,
     sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') },
     failoverModel: (pin, reason, scopeId) => models.reportConnectionLimit(pin.connectionId, reason, scopeId, Boolean(pin.requiresBrowser)),
@@ -135,6 +138,7 @@ async function bootstrap(): Promise<void> {
     { getPolicy: () => settings.get().approvals, savePolicy: approvals => settings.update({ approvals }),
       journal: storage.journal, lookup: id => storage.actions.getById(id),
       autonomy: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
+      workstreamStatus: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.status,
       senderIdentity: selector => emailService.senderIdentity(selector), recordChatNotice },
   );
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
@@ -143,8 +147,9 @@ async function bootstrap(): Promise<void> {
     repo: storage.discovery,
     getSettings: () => settings.get().discovery ?? DEFAULT_DISCOVERY_SETTINGS,
     collectors: createDefaultDiscoveryCollectors({ getSecret: (k) => secrets.get(k), isPaidApisEnabled: () => Boolean(settings.get().discovery?.paidApisEnabled), getProxyUrl: () => settings.get().network.proxyUrl }),
-    messageRepo: storage.messages, eventBus, notifier,
-    invalidateChatScope: (s) => invalidateChatScope?.(s), dispatchResearchTask: (input) => tasks.dispatchTask(input),
+    messageRepo: storage.messages, eventBus, notifier, enqueuePrivateNotice: (o) => proactive.enqueuePrivateNotice(o),
+    invalidateChatScope: (s) => invalidateChatScope?.(s),
+    dispatchResearchTask: (input) => tasks.dispatchTask(input, undefined, { origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true }),
     getWorkstreamAutonomy: (s) => storage.workstreams.getBySlug(s)?.autonomy, hashArtifact: (rel) => storage.artifacts.hashArtifact?.(rel) ?? null,
     isSystemBusy: () => storage.tasks.listProgressTasks().length > 0 || isChatBusy(),
   });
@@ -213,6 +218,7 @@ async function bootstrap(): Promise<void> {
   });
   const taskLane = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
+    schedulerControl: storage.schedulerControl, onResume: () => workstreamRuntime.resumeScheduling(),
     launchProfile: async name => {
       const l = browsers.get(name);
       if (!await l.ensureRunning()) throw new Error('独立浏览器未就绪，请核对档案和本机桥接服务'); return l.cdpUrl;
@@ -227,8 +233,7 @@ async function bootstrap(): Promise<void> {
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
     getLocalToolsSummary: () => localTools.formatSummary(),
   });
-  workstreamRuntime.start();
-  workstreamRuntime.recoverInterruptedOnStartup();
+  workstreamRuntime.start(); workstreamRuntime.recoverInterruptedOnStartup();
   taskLane.kick();
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); }); signalWatcher.start();
@@ -239,11 +244,13 @@ async function bootstrap(): Promise<void> {
       chat: chatLane, loginPrompts,
       tasks: {
         listProgressTasks: () => storage.tasks.listProgressTasks(), listTasks: (l) => tasks.listTasks(l),
-        dispatchTask: (i, once) => tasks.dispatchTask(i, once), cancelTask: (id) => taskLane.cancelTask(id),
+        dispatchTask: (i, once, trusted) => tasks.dispatchTask(i, once, trusted ?? { origin: 'user_web' }), cancelTask: (id) => taskLane.cancelTask(id),
         getTaskTrace: (id) => { const t = tasks.inspectTask(id); return t ? workstreamActivity.readTaskTrace(t) : null; },
       },
       approvals: { listPending: () => approvalGate.listPending(), resolve: async (...args) => approvalGate.resolve(...args) },
-      emergencyStopAll: async () => { const [cancelledTasks, chat] = await Promise.all([taskLane.emergencyStopAll(), chatLane.stopActive()]); return { stoppedChat: chat.stopped, cancelledTasks }; },
+      getSchedulerStatus: () => ({ ...storage.schedulerControl.getControlState(), finishingCount: storage.tasks.listProgressTasks().filter(t => t.status === 'running').length, needsCheckCount: storage.tasks.listProgressTasks().filter(t => t.status === 'needs_human_check').length, queuedCount: storage.tasks.listProgressTasks().filter(t => t.status === 'queued').length }),
+      resumeScheduler: () => ({ ...taskLane.resumeAll(), finishingCount: 0, needsCheckCount: storage.tasks.listProgressTasks().filter(t => t.status === 'needs_human_check').length, queuedCount: storage.tasks.listProgressTasks().filter(t => t.status === 'queued').length }),
+      emergencyStopAll: async () => { const [cancelledTasks, chat] = await Promise.all([taskLane.emergencyStopAll(), chatLane.stopActive()]); return { stoppedChat: chat.stopped, cancelledTasks, stopGeneration: storage.schedulerControl.getControlState().stopGeneration, finishingCount: taskLane.activeRunCount(), needsCheckCount: storage.tasks.listProgressTasks().filter(t => t.status === 'needs_human_check').length, state: 'stopped' as const }; },
     }),
     createKnowledgeRoutes({
       memory, skills: skillLoader, artifacts: storage.artifacts,
@@ -278,11 +285,9 @@ async function bootstrap(): Promise<void> {
     createBrowserRoutes(params => new CdpLiveView(params.has('login') ? loginPrompts.browserFor(params.get('login')!) : forScope(params.get('scope') || 'main'))),
     bindImChannelRoutes({ qqBot: qqBotChannel, qqQrBind, weixin: weixinChannel }),
   );
-  ready = true;
-  await Promise.all([qqBotChannel.start(), weixinChannel.start()]);
+  ready = true; await Promise.all([qqBotChannel.start(), weixinChannel.start()]);
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
-  if (authService.getAuthStatus().authorized) chatLane.warmUp();
-  browserLauncher.warmUp();
+  if (authService.getAuthStatus().authorized) chatLane.warmUp(); browserLauncher.warmUp();
   const shutdown = async () => {
     stopJobs(); signalWatcher.stop();
     for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browsers]) svc.dispose();
@@ -292,8 +297,4 @@ async function bootstrap(): Promise<void> {
   };
   process.once('SIGINT', () => void shutdown()); process.once('SIGTERM', () => void shutdown());
 }
-
-bootstrap().catch((err) => {
-  console.error('[kith] Fatal startup error:', redactSecrets(err instanceof Error ? err.message : String(err)));
-  process.exit(['EADDRINUSE', 'EBUSY'].includes(err?.code) ? 78 : 1);
-});
+bootstrap().catch((err) => { console.error('[kith] Fatal startup error:', redactSecrets(err instanceof Error ? err.message : String(err))); process.exit(['EADDRINUSE', 'EBUSY'].includes(err?.code) ? 78 : 1); });

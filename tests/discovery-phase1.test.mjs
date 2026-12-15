@@ -253,11 +253,16 @@ test('Event cancellation, pause/resume settlement, retry backoff protection, and
       env.store.tasks.updateStatus(t1.id, 'cancelled', JSON.stringify({ taskId: t1.id, status: 'cancelled', summary: 'cancelled', finishedAt: new Date().toISOString() }));
       env.bus.emit('task.cancelled', { taskId: t1.id });
       await new Promise((r) => setImmediate(r));
+      // P0 invariant: cancellation releases event to queued without infinite auto-requeue loop; explicit flush dispatches cleanly.
+      assert.equal(env.store.events.listPendingBySlug('alpha')[0].status, 'queued');
+      assert.equal(env.runtime.getEventRouter().flushWorkstream('alpha'), true);
       const t2 = env.store.tasks.listActive().find((t) => t.kind === 'workstream-step' && t.id !== t1.id);
-      assert.ok(t2, 'cancelled task must release event and allow immediate re-dispatch');
+      assert.ok(t2, 'cancelled task must release event and allow subsequent flush re-dispatch');
 
-      // 2. While workstream is paused, completing t2 settles event cleanly without wedging, then resume flushes next queued event.
+      // 2. While workstream is paused, completing t2 settles event cleanly (with trusted action receipt), then resume flushes next queued event.
       env.workstreams.updateWorkstream('alpha', { status: 'paused' });
+      const act2 = env.store.actions.reserve({ id: 'act_t2', taskId: t2.id, scopeId: 'ws:alpha', platform: 'github', account: 'gh', actionType: 'reply', targetKey: 'repo:1', contentHash: 'h1' });
+      env.store.actions.finish({ actionId: act2.actionId, status: 'confirmed' }, { taskId: t2.id, scopeId: 'ws:alpha' }, 'reserved', 'platform_api');
       const r2 = { taskId: t2.id, scopeId: 'ws:alpha', status: 'done', summary: 'done t2', finishedAt: new Date().toISOString() };
       env.store.tasks.updateStatus(t2.id, 'done', JSON.stringify(r2));
       env.runtime.onTaskCompleted(env.store.tasks.getById(t2.id), r2, 'done t2');
@@ -326,9 +331,13 @@ test('ws:discovery enforces strict read-only permissions and HTTP discovery endp
       }, baseCtx);
       assert.equal(allowPublic.decision, 'allow');
 
-      // Internal discovery handlers reject non-discovery tasks and accept ws:discovery tasks.
+      // Internal discovery handlers reject non-discovery tasks and accept ws:discovery tasks (when originated from discovery).
       const tasks = new TaskStoreService(store.tasks, new EventBus(), undefined, store.approvals);
-      const discTask = tasks.dispatchTask({ kind: 'workstream-step', title: 'Discover', project: 'discovery', queueProfile: 'workspace' }).task;
+      const discTask = tasks.dispatchTask(
+        { kind: 'discovery-research', title: 'Discover', project: 'discovery', queueProfile: 'workspace' },
+        undefined,
+        { origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true },
+      ).task;
       const otherTask = tasks.dispatchTask({ kind: 'workstream-step', title: 'Douyin', project: 'douyin-ops', queueProfile: 'workspace' }).task;
       const handlers = createInternalToolHandlers({
         workspaceDir: ws, workstreams: { updateWorkstream: () => null },

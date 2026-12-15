@@ -124,6 +124,7 @@ export interface KithEventMap {
   };
   'system.emergency_stop': {
     reason: string;
+    stopGeneration?: number;
   };
   'login.requested': LoginRequestRecord;
   'login.resolved': {

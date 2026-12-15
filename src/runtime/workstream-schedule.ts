@@ -68,30 +68,42 @@ export class WorkstreamSchedule {
     private readonly repo: WorkstreamScheduleRepo,
     private readonly dispatch: (slug: string, options: WorkstreamTriggerOptions) => { accepted: boolean; reason?: string },
     private readonly onSweep?: () => void,
+    private readonly isStopped?: () => boolean,
   ) {}
 
   start(bus: EventBusPort): void {
-    this.running = true;
+    this.running = !this.isStopped?.();
     const resume = () => queueMicrotask(() => this.drain());
     this.subscriptions.push(
       bus.on('task.completed', resume),
       bus.on('task.cancelled', resume),
       bus.on('memory.updated', ev => { if (ev.target === 'project' || ev.target === 'restore') resume(); }),
       bus.on('system.emergency_stop', () => {
+        this.running = false;
         clearTimeout(this.timer);
+        this.timer = undefined;
         clearInterval(this.sweepTimer);
         this.sweepTimer = undefined;
-        this.repo.cancelActions();
       }),
     );
+    this.startSweepTimer();
+    resume();
+  }
+
+  resume(): void {
+    this.running = true;
+    this.startSweepTimer();
+    this.drain();
+  }
+
+  private startSweepTimer(): void {
     clearInterval(this.sweepTimer);
     this.sweepTimer = setInterval(() => {
-      if (!this.running) return;
+      if (!this.running || this.isStopped?.()) return;
       try { this.onSweep?.(); } catch {}
       this.drain();
     }, 15_000);
     this.sweepTimer.unref();
-    resume();
   }
 
   dispose(): void {
@@ -112,7 +124,7 @@ export class WorkstreamSchedule {
   }
 
   private drain(): void {
-    if (this.draining || !this.running) return;
+    if (this.draining || !this.running || this.isStopped?.()) return;
     this.draining = true;
     clearTimeout(this.timer);
     const now = Date.now();
@@ -130,10 +142,12 @@ export class WorkstreamSchedule {
         .filter((i) => i.dueAt <= now)
         .sort((a, b) => effectivePriority(a.priority, a.dueAt, now) - effectivePriority(b.priority, b.dueAt, now) || a.dueAt - b.dueAt);
       for (const item of due) {
+        if (this.isStopped?.()) break;
         if (blocked.has(item.slug)) continue;
         try {
           const opts = JSON.parse(item.payloadJson) as WorkstreamTriggerOptions;
           const result = this.dispatch(item.slug, { ...opts, idempotencyKey: item.key });
+          if (result.reason === 'scheduler_stopped') break;
           if (result.reason === 'duplicate_event' || result.reason === 'not_found' || result.reason === 'closed') {
             this.repo.finishAction(item.slug, item.key);
             continue;
@@ -147,7 +161,9 @@ export class WorkstreamSchedule {
       defer(error);
     } finally {
       this.draining = false;
-      if (Number.isFinite(next) && this.running) this.timer = setTimeout(() => this.drain(), Math.max(1, next - Date.now())).unref();
+      if (Number.isFinite(next) && this.running && !this.isStopped?.()) {
+        this.timer = setTimeout(() => this.drain(), Math.max(1, next - Date.now())).unref();
+      }
     }
   }
 }

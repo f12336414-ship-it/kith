@@ -3,9 +3,8 @@ import { profileName } from '../contracts/browser-profiles.js';
 import { createHash } from 'node:crypto';
 import type { ProactiveStateRecord, SkillSummary } from '../contracts/runtime-types.js';
 import type { UpdateWorkstreamInput, CreateWorkstreamInput, WorkstreamAutonomy, WorkstreamPhase, WorkstreamRecord, WorkstreamStatus } from '../contracts/workstream-types.js';
-import type { ArtifactStorePort as ArtifactPort, MonitorPlanRepo, ProjectMemoryEntry, WorkstreamMetaRow, WorkstreamRuns } from '../contracts/ports.js';
+import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry, WorkstreamMetaRow, WorkstreamRuns } from '../contracts/ports.js';
 import { extractProjectSections, parseFrontmatter, serializeFrontmatter } from '../domain/memory/frontmatter.js';
-import { BUILTIN_EMAIL_PREFIX } from './builtin-email-monitor.js';
 
 const VALID_STATUSES = new Set<WorkstreamStatus>(['active', 'paused', 'done', 'archived']);
 const VALID_AUTONOMY = new Set<WorkstreamAutonomy>(['full', 'draft', 'manual']);
@@ -72,20 +71,9 @@ export function applyWorkstreamPatchMarkdown(rawContent: string, patch: UpdateWo
   if (patch.browserProfile !== undefined) meta.browserProfile = profileName(patch.browserProfile);
   if (patch.cadence !== undefined) meta.cadence = patch.cadence.trim();
   if (patch.artifactDir !== undefined) meta.artifactDir = patch.artifactDir.trim();
-  if (patch.monitor !== undefined) {
-    const mon = patch.monitor.trim();
-    if (mon) meta.monitor = mon;
-    else {
-      delete meta.monitor;
-      delete meta.monitorNetwork;
-    }
-  }
-  if (typeof patch.monitorIntervalSec === 'number' && Number.isFinite(patch.monitorIntervalSec)) {
-    meta.monitorIntervalSec = String(Math.max(60, Math.round(patch.monitorIntervalSec)));
-  }
-  if (typeof patch.monitorNetwork === 'boolean') {
-    meta.monitorNetwork = patch.monitorNetwork ? 'true' : 'false';
-  }
+  delete meta.monitor;
+  delete meta.monitorIntervalSec;
+  delete meta.monitorNetwork;
   if (typeof patch.maxTurnsPerBurst === 'number' && Number.isFinite(patch.maxTurnsPerBurst)) {
     meta.maxTurnsPerBurst = String(Math.min(20, Math.max(1, Math.round(patch.maxTurnsPerBurst))));
   }
@@ -95,6 +83,11 @@ export function applyWorkstreamPatchMarkdown(rawContent: string, patch: UpdateWo
   let body = (patch.content === undefined ? parsed.body : parseFrontmatter(patch.content).body).replace(/^\r?\n+/, '');
   if (patch.title?.trim() && /^#\s+.+/m.test(body)) body = body.replace(/^#\s+.+/m, `# ${patch.title.trim()}`);
   return `${serializeFrontmatter(meta, parsed.order)}${body}`;
+}
+
+export function workstreamBodyHash(content: string): string {
+  const normalized = parseFrontmatter(content).body.replace(/^\r?\n+/, '');
+  return createHash('sha256').update(normalized).digest('hex');
 }
 
 export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry) {
@@ -109,12 +102,15 @@ export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry) {
   const skillIds = splitCsv(meta.skillIds);
   const artifactDir = meta.artifactDir?.trim() || undefined;
   const keywords = extractKeywords(entry.slug, platforms, artifactDir, splitCsv(meta.keywords));
+  const bodyRevision = workstreamBodyHash(entry.content);
 
   return {
     slug: entry.slug,
     ...extractProjectSections(body, entry.slug),
     status,
     autonomy,
+    controlRevision: 1,
+    bodyRevision,
     waitFor: meta.waitFor?.trim() || undefined,
     waitReason: meta.waitReason?.trim() || undefined,
     monitor: meta.monitor?.trim() || undefined,
@@ -131,19 +127,45 @@ export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry) {
   } satisfies WorkstreamMetaRow & ReturnType<typeof extractProjectSections>;
 }
 
+export function computeFrontmatterDiff(fileRow: WorkstreamMetaRow, sqlRow?: WorkstreamMetaRow | null) {
+  if (!sqlRow) return undefined;
+  const diff: Record<string, { sql: string; file: string }> = {};
+  const pairs: Array<[string, string, string]> = [
+    ['status', sqlRow.status, fileRow.status],
+    ['autonomy', sqlRow.autonomy, fileRow.autonomy],
+    ['waitFor', sqlRow.waitFor ?? '', fileRow.waitFor ?? ''],
+    ['browserProfile', sqlRow.browserProfile ?? '', fileRow.browserProfile ?? ''],
+  ];
+  for (const [k, sVal, fVal] of pairs) {
+    if (sVal !== fVal) diff[k] = { sql: sVal, file: fVal };
+  }
+  return Object.keys(diff).length ? diff : undefined;
+}
+
 export function buildWorkstreamRecord(
   entry: ProjectMemoryEntry,
   runs: WorkstreamRuns,
   allSkills: SkillSummary[],
   topics: ProactiveStateRecord[],
-  artifacts: ArtifactPort
+  artifacts: ArtifactPort,
+  sqlRow?: WorkstreamMetaRow | null,
 ): WorkstreamRecord {
-  const row = extractWorkstreamMetaRow(entry);
-  const { title, focus, progress, nextStep, status, autonomy } = row;
+  const fileRow = extractWorkstreamMetaRow(entry);
+  const status = (sqlRow?.status as WorkstreamStatus) ?? fileRow.status;
+  const autonomy = (sqlRow?.autonomy as WorkstreamAutonomy) ?? fileRow.autonomy;
+  const waitFor = sqlRow ? sqlRow.waitFor : fileRow.waitFor;
+  const waitReason = sqlRow ? sqlRow.waitReason : fileRow.waitReason;
+  const browserProfile = sqlRow ? sqlRow.browserProfile : fileRow.browserProfile;
+  const platforms = sqlRow?.platforms?.length ? sqlRow.platforms : fileRow.platforms;
+  const row = { ...fileRow, status, autonomy, waitFor, waitReason, browserProfile, platforms };
+  const frontmatterDiff = computeFrontmatterDiff(fileRow, sqlRow);
+  const projectionPending = Boolean(frontmatterDiff);
+  const { title, focus, progress, nextStep } = row;
 
   const nextWakeup = workstreamTimer(row.slug, topics);
-  const unregistered = !nextWakeup && (row.waitFor === 'time' || !!parseFrontmatter(entry.content).meta.wakeAt);
-  const missingTimer = unregistered && (!row.waitFor || row.waitFor === 'time');
+  const hasWakeFrontmatter = Boolean(parseFrontmatter(entry.content).meta.wakeAt?.trim());
+  const unregistered = !nextWakeup && (row.waitFor === 'time' || hasWakeFrontmatter);
+  const missingTimer = unregistered;
   const phase: WorkstreamPhase =
     status === 'done' || status === 'archived'
       ? 'done'
@@ -164,7 +186,7 @@ export function buildWorkstreamRecord(
     status,
     autonomy,
     phase,
-    waitFor: missingTimer && row.waitFor === 'time' ? 'user' : row.waitFor,
+    waitFor: missingTimer ? 'user' : row.waitFor,
     waitReason: unregistered ? [row.waitReason, '定时未登记，等待 Kith 自动排期。'].filter(Boolean).join(' · ') : row.waitReason,
     monitor: row.monitor,
     monitorIntervalSec: row.monitorIntervalSec,
@@ -179,6 +201,10 @@ export function buildWorkstreamRecord(
     artifactDir: row.artifactDir,
     skillIds: row.skillIds,
     keywords: row.keywords,
+    controlRevision: sqlRow?.controlRevision ?? 1,
+    bodyRevision: fileRow.bodyRevision,
+    ...(frontmatterDiff ? { frontmatterDiff } : {}),
+    ...(projectionPending ? { projectionPending: true } : {}),
     revision: documentRevision(entry, nextWakeup), rawContent: entry.content,
     updatedAt: latestRunAt > entry.updatedAt ? latestRunAt : entry.updatedAt,
     activeRunCount: runs.active,
@@ -199,8 +225,7 @@ export function buildWorkstreamRecord(
 }
 
 const CREATE_FRONTMATTER_ORDER = [
-  'status', 'autonomy', 'platform', 'cadence',
-  'artifactDir', 'monitor', 'monitorIntervalSec', 'monitorNetwork', 'maxTurnsPerBurst',
+  'status', 'autonomy', 'platform', 'cadence', 'artifactDir', 'maxTurnsPerBurst',
 ];
 
 export function newWorkstreamDocument(input: CreateWorkstreamInput, title: string) {
@@ -213,13 +238,6 @@ export function newWorkstreamDocument(input: CreateWorkstreamInput, title: strin
   if (input.browserProfile) meta.browserProfile = profileName(input.browserProfile);
   if (input.cadence?.trim()) meta.cadence = input.cadence.trim();
   if (input.artifactDir?.trim()) meta.artifactDir = input.artifactDir.trim();
-  if (input.monitor?.trim()) meta.monitor = input.monitor.trim();
-  if (typeof input.monitorIntervalSec === 'number' && Number.isFinite(input.monitorIntervalSec)) {
-    meta.monitorIntervalSec = String(Math.max(60, Math.round(input.monitorIntervalSec)));
-  }
-  if (typeof input.monitorNetwork === 'boolean') {
-    meta.monitorNetwork = input.monitorNetwork ? 'true' : 'false';
-  }
   if (typeof input.maxTurnsPerBurst === 'number' && Number.isFinite(input.maxTurnsPerBurst)) {
     meta.maxTurnsPerBurst = String(Math.min(20, Math.max(1, Math.round(input.maxTurnsPerBurst))));
   }
@@ -228,40 +246,6 @@ export function newWorkstreamDocument(input: CreateWorkstreamInput, title: strin
   const next = input.nextStep?.trim() || '1. 在对话中推进首个阶段目标。';
   const body = `# ${title}\n\n## 目标与定位\n${goal}\n\n## 当前进展\n- 已创建长期工作档案，等待启动。\n\n## 下一步\n${next}\n`;
   return serializeFrontmatter(meta, CREATE_FRONTMATTER_ORDER) + body;
-}
-
-export function syncLegacyMonitorPlan(ws: WorkstreamMetaRow, monitors: MonitorPlanRepo, nowIso = new Date().toISOString()): void {
-  const legacyId = `legacy_${ws.slug}`;
-  const existing = monitors.listPlans(ws.slug);
-  const legacy = existing.find((p) => p.id === legacyId);
-  const target = ws.monitor?.trim() ?? '';
-  if (ws.status !== 'active' || !target) {
-    if (legacy) monitors.deletePlan(legacyId, ws.slug);
-    return;
-  }
-  if (!legacy && existing.some((p) => !p.id.startsWith('legacy_'))) return;
-  const isEmail = target.startsWith(BUILTIN_EMAIL_PREFIX);
-  const platform = isEmail ? 'email' : (ws.platforms[0] || 'general');
-  const kind = isEmail ? 'builtin_email' : 'l2_script';
-  const eventType = isEmail ? 'email.message' : 'monitor.signal';
-  const intervalSec = ws.monitorIntervalSec || 300;
-  const allowNetwork = Boolean(ws.monitorNetwork);
-  if (
-    legacy &&
-    legacy.target === target &&
-    legacy.platform === platform &&
-    legacy.kind === kind &&
-    legacy.eventType === eventType &&
-    legacy.intervalSec === intervalSec &&
-    legacy.allowNetwork === allowNetwork
-  ) {
-    return;
-  }
-  monitors.upsertPlan({
-    id: legacyId, slug: ws.slug, name: isEmail ? '邮箱收件箱巡检' : `${ws.title} 巡检`,
-    platform, kind, target, eventType, intervalSec, priority: 1, allowNetwork,
-    nextRunAt: legacy?.nextRunAt ?? nowIso,
-  }, ws.slug);
 }
 
 export function historicalActivityStatus(run: WorkstreamRecord['recentRuns'][number]): 'error' | 'ok' | 'warn' | 'running' {

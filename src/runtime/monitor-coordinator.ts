@@ -4,7 +4,6 @@ import type { EmailPort } from '../contracts/email-types.js';
 import type {
   EventInboxRepo,
   EventSubscriptionRepo,
-  IngestEventInput,
   MonitorPlanRecord,
   MonitorPlanRepo,
   ProactiveRepo,
@@ -14,8 +13,7 @@ import type {
 import { redactSecrets } from '../kernel/dlp.js';
 import { isBuiltinEmailMonitor, runBuiltinEmailMonitor } from './builtin-email-monitor.js';
 import type { EventRouter } from './event-router.js';
-import { syncLegacyMonitorPlan } from './workstream-mapper.js';
-import { parseMonitorOutput, resolveMonitorCommand } from './workstream-protocol.js';
+import { parseMonitorScriptOutput, resolveMonitorCommand } from './workstream-protocol.js';
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
@@ -28,125 +26,79 @@ export interface MonitorCoordinatorDeps {
   sandbox: SandboxPort;
   proactiveRepo: ProactiveRepo;
   email?: EmailPort;
+  readToolScript?: (relPath: string) => { content: string; sha256: string } | null;
+  isStopped?: () => boolean;
   listWorkstreams: () => WorkstreamMetaRow[];
   onTriggerScheduled: (plan: MonitorPlanRecord) => boolean;
   onWakeMailWorker: (slug: string, summary: string, data?: unknown) => boolean;
-  onDirectNotify: (slug: string, title: string, body: string) => void;
+  onDirectNotify: (slug: string, title: string, body: string, dedupeKey?: string) => void;
   onMonitorTick?: (slug: string, info: { script: string; ok: boolean; triggered: boolean; summary: string; durationMs: number; at: string }) => void;
-}
-
-function parseJsonEvents(rawStdout: string, plan: MonitorPlanRecord, hashFn: (s: string) => string): {
-  ok: boolean;
-  cursor?: string;
-  error?: string;
-  events: IngestEventInput[];
-  summary: string;
-} {
-  const trimmed = rawStdout.trim();
-  if (!trimmed) return { ok: true, events: [], summary: '静默巡检完成，暂无新动态' };
-  try {
-    const obj = JSON.parse(trimmed) as Record<string, unknown>;
-    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-      if (obj.ok === false || typeof obj.error === 'string' && obj.error.trim()) {
-        const msg = String(obj.error || obj.summary || '巡检脚本返回错误').slice(0, 180);
-        return { ok: false, error: msg, events: [], summary: msg };
-      }
-      const nextCursor = typeof obj.cursor === 'string' ? obj.cursor
-        : typeof obj.eventKey === 'string' ? obj.eventKey : undefined;
-      if (Array.isArray(obj.events)) {
-        const events = obj.events.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')).map((ev, i) => ({
-          source: 'monitor',
-          sourceAccount: plan.target,
-          eventType: typeof ev.eventType === 'string' ? ev.eventType : plan.eventType,
-          platform: typeof ev.platform === 'string' ? ev.platform : plan.platform,
-          rawEventId: typeof ev.rawEventId === 'string' ? ev.rawEventId : `${plan.id}:${nextCursor ?? hashFn(JSON.stringify(ev))}:${i}`,
-          businessKey: typeof ev.businessKey === 'string' ? ev.businessKey : undefined,
-          targetSlug: plan.slug,
-          planId: plan.id,
-          priority: plan.priority,
-          title: typeof ev.title === 'string' ? ev.title : `${plan.platform} 新事件`,
-          summary: typeof ev.summary === 'string' ? ev.summary : String(obj.summary || '发现新事件'),
-          payload: ev.payload ?? ev,
-        }));
-        return { ok: true, cursor: nextCursor, events, summary: String(obj.summary || (events.length ? `发现 ${events.length} 条新事件` : '静默巡检完成')) };
-      }
-    }
-  } catch {}
-  const fallback = parseMonitorOutput(trimmed, hashFn);
-  if (!fallback) return { ok: true, events: [], summary: '静默巡检完成，暂无新动态' };
-  return {
-    ok: true,
-    cursor: fallback.cursor,
-    summary: fallback.summary,
-    events: [{
-      source: 'monitor',
-      sourceAccount: plan.target,
-      eventType: plan.eventType,
-      platform: plan.platform,
-      rawEventId: `${plan.id}:${fallback.cursor}`,
-      targetSlug: plan.slug,
-      planId: plan.id,
-      priority: plan.priority,
-      title: `${plan.name} 新变化`,
-      summary: fallback.summary,
-      payload: fallback.data,
-    }],
-  };
 }
 
 export class MonitorCoordinator {
   private readonly activePlans = new Set<string>();
+  private readonly nextMonoAt = new Map<string, number>();
+  private readonly alertedSignatures = new Map<string, string>();
 
   constructor(private readonly deps: MonitorCoordinatorDeps) {}
 
-  syncLegacyPlans(nowMs = Date.now()): void {
-    const rows = this.deps.listWorkstreams();
-    const rowBySlug = new Map(rows.map((w) => [w.slug, w]));
-    for (const plan of this.deps.monitors.listPlans()) {
-      if (plan.id.startsWith('legacy_') && !rowBySlug.has(plan.slug)) {
-        this.deps.monitors.deletePlan(plan.id, plan.slug);
-      }
-    }
-    const nowIso = new Date(nowMs).toISOString();
-    for (const ws of rows) syncLegacyMonitorPlan(ws, this.deps.monitors, nowIso);
-  }
-
-  async tick(nowMs = Date.now()): Promise<number> {
-    this.syncLegacyPlans(nowMs);
+  async tick(nowMs?: number): Promise<number> {
+    if (this.deps.isStopped?.()) return 0;
+    const monoNow = performance.now();
+    const effNow = nowMs ?? Date.now();
+    const useMono = nowMs === undefined;
     const activeSlugs = new Set(
       this.deps.listWorkstreams().filter((w) => w.status === 'active').map((w) => w.slug)
     );
-    const due = this.deps.monitors.listDuePlans(new Date(nowMs).toISOString())
-      .filter((p) => activeSlugs.has(p.slug) && !this.activePlans.has(p.id));
+    const candidates = useMono
+      ? this.deps.monitors.listPlans().filter((p) => p.status === 'active' || p.status === 'error')
+      : this.deps.monitors.listDuePlans(new Date(effNow).toISOString());
+    const due = candidates.filter((p) => {
+      if (!activeSlugs.has(p.slug) || this.activePlans.has(p.id)) return false;
+      if (!useMono) { this.nextMonoAt.delete(p.id); return Date.parse(p.nextRunAt) <= effNow; }
+      const monoDue = this.nextMonoAt.get(p.id);
+      return monoDue !== undefined ? monoNow >= monoDue : Date.parse(p.nextRunAt) <= effNow;
+    });
     if (due.length === 0) return 0;
 
     let triggered = 0;
     await Promise.all(due.map(async (plan) => {
-      const res = await this.executePlan(plan, nowMs);
+      const res = await this.executePlan(plan, effNow, useMono);
       if (res.triggered) triggered += 1;
     }));
     return triggered;
   }
 
   async runPlanNow(planId: string): Promise<{ plan: MonitorPlanRecord; inserted: number; deduplicated: number; error?: string }> {
+    if (this.deps.isStopped?.()) throw new Error('系统处于急停状态，禁止立即执行巡检');
     const plan = this.deps.monitors.getPlan(planId);
     if (!plan) throw new Error(`Monitor plan not found: ${planId}`);
-    return this.executePlan(plan, Date.now());
+    const ws = this.deps.listWorkstreams().find((w) => w.slug === plan.slug);
+    if (!ws || ws.status !== 'active') throw new Error(`工位 ${plan.slug} 未处于进行中状态`);
+    return this.executePlan(plan, Date.now(), false);
   }
 
   private async executePlan(
     plan: MonitorPlanRecord,
     nowMs: number,
+    useMono: boolean,
   ): Promise<{ plan: MonitorPlanRecord; inserted: number; deduplicated: number; triggered: boolean; error?: string }> {
-    if (this.activePlans.has(plan.id)) {
+    if (this.activePlans.has(plan.id) || this.deps.isStopped?.()) {
       return { plan, inserted: 0, deduplicated: 0, triggered: false };
     }
     this.activePlans.add(plan.id);
     const startedAt = performance.now();
     try {
-      if (plan.kind === 'builtin_email') return await this.runEmailPlan(plan, nowMs, startedAt);
-      if (plan.kind === 'scheduled_task') return this.runScheduledPlan(plan, nowMs, startedAt);
-      return await this.runL2Plan(plan, nowMs, startedAt);
+      const out = (plan.kind === 'builtin_email' || isBuiltinEmailMonitor(plan.target))
+        ? await this.runEmailPlan(plan, nowMs, startedAt)
+        : plan.kind === 'scheduled_task'
+          ? this.runScheduledPlan(plan, nowMs, startedAt)
+          : await this.runL2Plan(plan, nowMs, startedAt);
+      if (useMono) {
+        const nextDelay = Date.parse(out.plan.nextRunAt) - nowMs;
+        this.nextMonoAt.set(plan.id, startedAt + (Number.isFinite(nextDelay) && nextDelay > 0 ? nextDelay : plan.intervalSec * 1000));
+      }
+      return out;
     } finally {
       this.activePlans.delete(plan.id);
     }
@@ -158,11 +110,25 @@ export class MonitorCoordinator {
     return new Date(nowMs + plan.intervalSec * mult * 1000).toISOString();
   }
 
-  private notifyPlanState(prev: MonitorPlanRecord, next: MonitorPlanRecord, summary: string): void {
-    if (next.consecutiveFailures === 0 && prev.consecutiveFailures >= 2) {
-      this.deps.onDirectNotify(next.slug, `巡检恢复 · ${next.name}`, `${next.platform} 监控已恢复正常。`);
-    } else if (next.consecutiveFailures === 2 || (next.consecutiveFailures > 2 && next.consecutiveFailures % 6 === 0)) {
+  private notifyPlanState(prev: MonitorPlanRecord, next: MonitorPlanRecord, summary: string, failedSignature?: string): void {
+    const prevSig = this.alertedSignatures.get(next.id) ?? (prev.consecutiveFailures >= 1 && prev.lastError?.includes(' · ') ? prev.lastError.split(' · ')[0] : undefined);
+    const hadAlert = Boolean(prevSig) || prev.consecutiveFailures >= 2;
+    if (next.consecutiveFailures === 0) {
+      this.alertedSignatures.delete(next.id);
+      if (hadAlert) {
+        this.deps.onDirectNotify(next.slug, `巡检恢复 · ${next.name}`, `${next.platform} 监控已恢复正常。`, `mon-rec:${next.id}:${next.lastSuccessAt ?? ''}`);
+      }
+      return;
+    }
+    if (!failedSignature && (next.consecutiveFailures === 2 || (next.consecutiveFailures > 2 && next.consecutiveFailures % 6 === 0))) {
       this.deps.onDirectNotify(next.slug, `巡检异常 · ${next.name}`, `${next.platform} 已连续失败 ${next.consecutiveFailures} 次：${summary}`);
+    } else if (failedSignature && next.consecutiveFailures >= 1) {
+      const prevAccts = new Set((prevSig ?? '').split(',').filter(Boolean));
+      const curAccts = failedSignature.split(',').filter(Boolean);
+      if (!prevSig || curAccts.some((a) => !prevAccts.has(a))) {
+        this.alertedSignatures.set(next.id, failedSignature);
+        this.deps.onDirectNotify(next.slug, `巡检异常 · ${next.name}`, `${next.platform} 故障（${failedSignature}）：${summary}`);
+      }
     }
   }
 
@@ -186,16 +152,20 @@ export class MonitorCoordinator {
         if (out.notifyTitle && out.notifyBody) this.deps.onDirectNotify(plan.slug, out.notifyTitle, out.notifyBody);
       }
     }
-    const { plan: updated } = this.deps.monitors.commitPoll({
-      planId: plan.id, ok: out.ok, checkedAt: checkedIso,
-      nextRunAt: this.nextIso(plan, out.ok, nowMs), error: out.ok ? undefined : out.summary, events: [],
+    const sig = out.failedAccounts?.length ? out.failedAccounts.slice().sort().join(',') : undefined;
+    const committed = this.deps.monitors.commitPoll({
+      planId: plan.id, expectedRevision: plan.planRevision ?? 1, ok: out.ok, checkedAt: checkedIso,
+      nextRunAt: this.nextIso(plan, out.ok, nowMs), error: out.ok ? undefined : (sig ? `${sig} · ${out.summary}` : out.summary), events: [],
     });
-    this.notifyPlanState(plan, updated, out.summary);
+    if (!committed.stale) this.notifyPlanState(plan, committed.plan, out.summary, sig);
+    const tickSummary = !out.ok && out.data?.errors?.length && !out.summary.includes(out.data.errors[0])
+      ? `${out.summary}（异常：${out.data.errors.join('；')}）`
+      : out.summary;
     this.deps.onMonitorTick?.(plan.slug, {
       script: plan.name, ok: out.ok, triggered: out.triggered || routedCount > 0,
-      summary: out.summary, durationMs: Math.round(performance.now() - startedAt), at: checkedIso,
+      summary: tickSummary, durationMs: Math.round(performance.now() - startedAt), at: checkedIso,
     });
-    return { plan: updated, inserted: routedCount, deduplicated: dedupCount, triggered: routedCount > 0 || out.triggered, error: out.ok ? undefined : out.summary };
+    return { plan: committed.plan, inserted: routedCount, deduplicated: dedupCount, triggered: routedCount > 0 || out.triggered, error: out.ok ? undefined : tickSummary };
   }
 
   private async runL2Plan(plan: MonitorPlanRecord, nowMs: number, startedAt: number) {
@@ -203,13 +173,14 @@ export class MonitorCoordinator {
     const resolved = resolveMonitorCommand(plan.target);
     if (!resolved) {
       const { plan: updated } = this.deps.monitors.commitPoll({
-        planId: plan.id, ok: false, checkedAt: checkedIso, nextRunAt: this.nextIso(plan, false, nowMs),
-        error: '巡检脚本路径无效', events: [],
+        planId: plan.id, expectedRevision: plan.planRevision ?? 1, ok: false, checkedAt: checkedIso,
+        nextRunAt: this.nextIso(plan, false, nowMs), error: '巡检脚本路径无效', events: [],
       });
       this.notifyPlanState(plan, updated, '巡检脚本路径无效');
       return { plan: updated, inserted: 0, deduplicated: 0, triggered: false, error: '巡检脚本路径无效' };
     }
-    let parsed: ReturnType<typeof parseJsonEvents>;
+    const scriptData = this.deps.readToolScript?.(resolved.relPath) ?? null;
+    let parsed: ReturnType<typeof parseMonitorScriptOutput>;
     try {
       const res = await this.deps.sandbox.exec({
         workspaceRoot: this.deps.workspaceDir,
@@ -220,11 +191,15 @@ export class MonitorCoordinator {
         image: resolved.image,
         scopeId: 'ws:' + plan.slug,
         monitorPlatform: plan.platform,
-        env: {
-          KITH_MONITOR_CONFIG: plan.configJson || '{}',
-          KITH_MONITOR_CURSOR: plan.cursor || '',
-          KITH_MONITOR_PLATFORM: plan.platform,
-        },
+        ...(scriptData ? {
+          monitorScript: {
+            path: resolved.relPath,
+            sha256: scriptData.sha256,
+            runner: resolved.runner as 'node' | 'python3' | 'sh',
+            content: scriptData.content,
+          },
+        } : {}),
+        env: { KITH_MONITOR_CONFIG: plan.configJson || '{}', KITH_MONITOR_CURSOR: plan.cursor || '', KITH_MONITOR_PLATFORM: plan.platform },
         readOnlyMounts: [
           { hostDir: path.join(this.deps.workspaceDir, 'tools'), containerDir: '/work/tools' },
           { hostDir: path.join(this.deps.workspaceDir, 'artifacts'), containerDir: '/work/artifacts' },
@@ -234,16 +209,19 @@ export class MonitorCoordinator {
         const msg = res.timedOut ? '巡检超时' : `退出码 ${res.exitCode}${res.stderr.trim() ? ' · ' + redactSecrets(res.stderr.trim()).slice(0, 100) : ''}`;
         parsed = { ok: false, error: msg, events: [], summary: msg };
       } else {
-        parsed = parseJsonEvents(res.stdout, plan, sha256);
+        parsed = parseMonitorScriptOutput(res.stdout, plan, sha256);
       }
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 140);
       parsed = { ok: false, error: msg, events: [], summary: msg };
     }
     const committed = this.deps.monitors.commitPoll({
-      planId: plan.id, ok: parsed.ok, checkedAt: checkedIso, nextRunAt: this.nextIso(plan, parsed.ok, nowMs),
-      cursor: parsed.cursor, error: parsed.error, events: parsed.events,
+      planId: plan.id, expectedRevision: plan.planRevision ?? 1, ok: parsed.ok, checkedAt: checkedIso,
+      nextRunAt: this.nextIso(plan, parsed.ok, nowMs), cursor: parsed.cursor, error: parsed.error, events: parsed.events,
     });
+    if (committed.stale) {
+      return { plan: committed.plan, inserted: 0, deduplicated: 0, triggered: false, error: '计划运行期间已被修改或暂停，跳过陈旧结果' };
+    }
     if (committed.inserted.length > 0) this.deps.router.flushWorkstream(plan.slug);
     this.notifyPlanState(plan, committed.plan, parsed.summary);
     this.deps.onMonitorTick?.(plan.slug, {
@@ -260,8 +238,8 @@ export class MonitorCoordinator {
     const checkedIso = new Date(nowMs).toISOString();
     const ok = this.deps.onTriggerScheduled(plan);
     const { plan: updated } = this.deps.monitors.commitPoll({
-      planId: plan.id, ok, checkedAt: checkedIso, nextRunAt: this.nextIso(plan, ok, nowMs),
-      error: ok ? undefined : '工位暂无法接收定时任务', events: [],
+      planId: plan.id, expectedRevision: plan.planRevision ?? 1, ok, checkedAt: checkedIso,
+      nextRunAt: this.nextIso(plan, ok, nowMs), error: ok ? undefined : '工位暂无法接收定时任务', events: [],
     });
     this.deps.onMonitorTick?.(plan.slug, {
       script: plan.name, ok, triggered: ok, summary: ok ? `已触发定时计划 ${plan.name}` : '工位忙碌或暂停，顺延',

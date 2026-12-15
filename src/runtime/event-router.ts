@@ -22,7 +22,7 @@ export { extractCarryEventData, readStepRunIndex, type CarryEventData, type Even
 export interface EventRouterDeps {
   events: EventInboxRepo;
   subscriptions: EventSubscriptionRepo;
-  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'>;
   listPendingActions?: () => PendingWorkAction[];
   enqueueWork: (slug: string, key: string, opts: WorkstreamTriggerOptions, dueAt?: number) => void;
   notifyUser: (slug: string, title: string, body: string) => void;
@@ -156,23 +156,25 @@ export class EventRouter {
     if (eventIds.length > 0) this.deps.events.markDispatched(eventIds, task.id);
   }
 
-  onTaskCancelled(taskId: string, slug?: string): number {
-    const released = this.deps.events.resolveByTask(taskId, 'queued', '任务已取消，释放事件占用');
-    if (released > 0 && slug) this.flushWorkstream(slug);
-    return released;
+  onTaskCancelled(taskId: string): number {
+    return this.deps.events.resolveByTask(taskId, 'queued', '任务已取消，释放事件占用');
   }
 
   planTaskCompletion(task: TaskRecord, receipt: TaskReceipt, rawOutput?: string): EventSettlementPlan {
     const dispatched = this.deps.events.listDispatchedByTask(task.id);
     if (dispatched.length === 0) return { slug: '', ops: [], retryEventIds: [], shouldFlush: false };
-    const actions = this.deps.actionRepo?.listRecent({ taskId: task.id, limit: 20 }) ?? [];
+    const actions = this.deps.actionRepo?.listByTask?.(task.id) ?? this.deps.actionRepo?.listRecent({ taskId: task.id, limit: 500 }) ?? [];
     return planEventSettlement(dispatched, actions, task, receipt, rawOutput);
   }
 
   onTaskCompleted(task: TaskRecord, receipt: TaskReceipt, rawOutput?: string): EventSettlementPlan {
     const plan = this.planTaskCompletion(task, receipt, rawOutput);
     for (const op of plan.ops) {
-      this.deps.events.resolveByIds(op.eventIds, op.status, op.error, op.externalActionId);
+      this.deps.events.resolveByIds(op.eventIds, op.status, op.error, op.externalActionId, {
+        taskId: op.expectedTaskId,
+        attempts: op.expectedAttempts,
+        settlementReason: op.settlementReason,
+      });
     }
     if (plan.exhaustedNotice) {
       this.deps.notifyUser(plan.exhaustedNotice.slug, plan.exhaustedNotice.title, plan.exhaustedNotice.body);

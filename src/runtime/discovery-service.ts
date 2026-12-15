@@ -37,6 +37,7 @@ export interface DiscoveryServiceDeps {
   messageRepo?: Pick<MessageRepo, 'append' | 'getById' | 'listRecent'>;
   eventBus?: Pick<EventBusPort, 'emit'>;
   notifier?: Pick<NotifierPort, 'namedTargets'>;
+  enqueuePrivateNotice?: ShareDeps['enqueuePrivateNotice'];
   invalidateChatScope?: (scopeId: string) => void;
   dispatchResearchTask?: (input: DispatchTaskInput) => DispatchTaskResult;
   isSystemBusy?: () => boolean;
@@ -140,7 +141,7 @@ export class DiscoveryService {
   private shareDeps(): ShareDeps {
     return {
       repo: this.deps.repo, getSettings: this.deps.getSettings, messageRepo: this.deps.messageRepo,
-      eventBus: this.deps.eventBus, notifier: this.deps.notifier,
+      eventBus: this.deps.eventBus, notifier: this.deps.notifier, enqueuePrivateNotice: this.deps.enqueuePrivateNotice,
       invalidateChatScope: this.deps.invalidateChatScope, dispatchResearchTask: this.deps.dispatchResearchTask,
       onMakeVideo: (discoveryId, note) => this.handoffToCreation({ discoveryId, customAngle: note }),
     };

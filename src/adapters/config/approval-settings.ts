@@ -23,6 +23,16 @@ const schema = z.strictObject({
   defaults: rules, scopes: z.record(scope, rules),
   notifications: z.record(z.union([scope, z.literal('')]), notices).optional(),
   targets: z.array(target).max(500).optional(),
+  registeredMonitors: z.array(z.strictObject({
+    path: z.string().min(1).max(200),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/i),
+    allowNetwork: z.boolean().optional(),
+    executor: z.enum(['node', 'python3', 'sh']).optional(),
+    runner: z.enum(['node', 'python3', 'sh']).optional(),
+    platform: name.optional(),
+    scopeId: scope.optional(),
+    registeredAt: z.string().max(64).optional(),
+  })).max(200).optional(),
 }).superRefine((v, ctx) => {
   const seen = new Set<string>();
   for (const t of v.targets ?? []) {

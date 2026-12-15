@@ -8,20 +8,18 @@ import type {
   ArtifactStorePort, EventInboxRepo, EventSubscriptionRepo, ExternalActionRepo, MessageRepo,
   MonitorPlanRepo, ProactivePort, ProjectMemoryPort, SkillLoaderPort, TaskQueryPort, WorkstreamMetaRow, WorkstreamRepo,
 } from '../contracts/ports.js';
-import type { CreateWorkstreamInput, UpdateWorkstreamInput, WorkstreamActivityItem, WorkstreamDetailRecord, WorkstreamRecord } from '../contracts/workstream-types.js';
-import { buildBusinessHealth } from './service-health.js';
+import type { CreateWorkstreamInput, UpdateWorkstreamInput, WorkstreamDetailRecord, WorkstreamRecord } from '../contracts/workstream-types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
 import type { WorkstreamContext } from './workstream-context.js';
-import { buildPlatformHealth, buildWorkstreamDiagnosis, extractRecoveryEvents } from './workstream-diagnostics.js';
 import {
   documentRevision, STATUS_ORDER,
   workstreamTimer, newWorkstreamDocument,
   applyWorkstreamPatchMarkdown,
   buildWorkstreamRecord,
   extractWorkstreamMetaRow,
-  historicalActivityStatus,
-  syncLegacyMonitorPlan,
+  workstreamBodyHash,
 } from './workstream-mapper.js';
+import { buildWorkstreamDetailView, enrichWorkstreamView } from './workstream-view.js';
 
 export interface WorkstreamServiceDeps {
   memory: ProjectMemoryPort;
@@ -67,12 +65,10 @@ export class WorkstreamService {
       const row = extractWorkstreamMetaRow(entry);
       present.add(row.slug.toLowerCase());
       this.deps.workstreamRepo.upsert(row);
-      if (this.deps.monitorRepo) syncLegacyMonitorPlan(row, this.deps.monitorRepo);
     }
     for (const existing of this.deps.workstreamRepo.list()) {
       if (!present.has(existing.slug.toLowerCase())) {
         this.deps.workstreamRepo.delete(existing.slug);
-        this.deps.monitorRepo?.deletePlan(`legacy_${existing.slug}`, existing.slug);
       }
     }
   }
@@ -86,7 +82,14 @@ export class WorkstreamService {
     const entry = this.deps.memory.getProjectEntry(projectSlug(slug));
     if (!entry) return null;
     const recentRuns = this.deps.workstreamRepo.recentRuns(entry.slug, 3);
-    return { ...extractWorkstreamMetaRow(entry), recentRuns };
+    const fileRow = extractWorkstreamMetaRow(entry);
+    const sqlRow = this.deps.workstreamRepo.getBySlug(entry.slug);
+    return sqlRow ? {
+      ...fileRow, status: sqlRow.status as typeof fileRow.status, autonomy: sqlRow.autonomy as typeof fileRow.autonomy,
+      waitFor: sqlRow.waitFor, waitReason: sqlRow.waitReason, browserProfile: sqlRow.browserProfile,
+      platforms: sqlRow.platforms.length ? sqlRow.platforms : fileRow.platforms,
+      controlRevision: sqlRow.controlRevision, recentRuns,
+    } : { ...fileRow, recentRuns };
   }
 
   nextRunIndex(slug: string): number {
@@ -130,8 +133,9 @@ export class WorkstreamService {
     return entries
       .map((entry) => {
         const runs = this.deps.workstreamRepo.runSummary(entry.slug);
-        const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts);
-        return this.enrichWorkstream(ws, scopeStats.get(workstreamScopeId(ws.slug)) ?? 0);
+        const sqlRow = this.deps.workstreamRepo.getBySlug(entry.slug);
+        const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts, sqlRow);
+        return enrichWorkstreamView(this.deps, ws, scopeStats.get(workstreamScopeId(ws.slug)) ?? 0);
       })
       .sort(
         (a, b) =>
@@ -147,53 +151,17 @@ export class WorkstreamService {
     if (!entry) return null;
 
     const runs = this.deps.workstreamRepo.runSummary(entry.slug);
+    const sqlRow = this.deps.workstreamRepo.getBySlug(entry.slug);
     const allSkills = this.deps.skills.listSkills();
     const topics = this.deps.proactive.listState().topics;
-    const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts);
+    const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts, sqlRow);
     const stat = this.deps.messageRepo?.listScopeStats?.().find((s) => s.scopeId === workstreamScopeId(ws.slug));
-    return this.enrichWorkstream(ws, stat?.messageCount ?? 0);
+    return enrichWorkstreamView(this.deps, ws, stat?.messageCount ?? 0);
   }
 
   getWorkstreamDetail(slug: string): WorkstreamDetailRecord | null {
     const ws = this.getWorkstream(slug);
-    if (!ws) return null;
-    const scopeId = workstreamScopeId(ws.slug);
-    const chatMessages = (this.deps.messageRepo?.listRecent(60, scopeId) ?? []).map((m) => ({
-      id: m.id,
-      role: m.role,
-      content: m.content,
-      artifactPath: m.artifactPath,
-      createdAt: m.createdAt,
-    }));
-    const scopeCtx = this.deps.messageRepo?.getScopeContext?.(scopeId);
-    const live = this.deps.activity?.listForSlug(ws.slug, 40) ?? [];
-    const seenTasks = new Set(live.filter((a) => a.taskId && a.kind === 'receipt').map((a) => a.taskId));
-    const historical: WorkstreamActivityItem[] = ws.recentRuns
-      .filter((r) => !seenTasks.has(r.id))
-      .map((r) => ({
-        id: `hist-${r.id}`, slug: ws.slug, kind: r.receipt ? 'receipt' : 'task_status', taskId: r.id,
-        status: historicalActivityStatus(r),
-        summary: r.receipt?.summary ? r.receipt.summary.slice(0, 180) : `[${r.status}] ${r.title}`,
-        detail: r.receipt?.artifactPath, at: r.receipt?.finishedAt || r.updatedAt,
-      }));
-    const readTrace = this.deps.activity ? (r: WorkstreamRecord['recentRuns'][number]) => this.deps.activity!.readTaskTrace(r) : undefined;
-    const recovery = extractRecoveryEvents(ws.slug, ws.recentRuns, readTrace);
-    const seenIds = new Set<string>();
-    const activity = [...live, ...recovery, ...historical]
-      .filter((item) => !seenIds.has(item.id) && Boolean(seenIds.add(item.id) || true))
-      .sort((a, b) => b.at.localeCompare(a.at))
-      .slice(0, 60);
-    const pending = this.pendingActionsForScope(scopeId);
-    const diagnosis = buildWorkstreamDiagnosis(ws, ws.platformHealth ?? [], pending, recovery);
-    const monitorPlans = this.deps.monitorRepo?.listPlans(ws.slug);
-    const subscriptions = this.deps.subscriptionRepo?.listSubscriptions(ws.slug);
-    const pendingEvents = this.deps.eventRepo?.listBySlug(ws.slug, { limit: 30 });
-    return {
-      workstream: { ...ws, diagnosis }, scopeId, chatMessages,
-      scopeSummary: scopeCtx?.summaryText || undefined, scopeSummaryUpdatedAt: scopeCtx?.updatedAt,
-      activity, lastMonitor: ws.monitor ? (this.deps.activity?.getLastMonitor(ws.slug) ?? null) : null,
-      monitorPlans, subscriptions, pendingEvents,
-    };
+    return ws ? buildWorkstreamDetailView(this.deps, ws) : null;
   }
 
   createWorkstream(input: CreateWorkstreamInput): WorkstreamRecord {
@@ -224,16 +192,61 @@ export class WorkstreamService {
     }
     const wakeAt = patch.status === 'done' || patch.status === 'archived' ? null :
       patch.wakeAt == null ? patch.wakeAt : wakeInstant(patch.wakeAt);
-    const row = extractWorkstreamMetaRow(entry);
-    const clearWait = wakeAt === null && row.waitFor === 'time' && patch.waitFor === undefined;
-    const nextMd = applyWorkstreamPatchMarkdown(entry.content, clearWait ? { ...patch, waitFor: '', waitReason: '' } : patch);
-    this.deps.memory.writeProject(clean, nextMd);
+    const sqlRow = this.deps.workstreamRepo.getBySlug(clean);
+    const fileRow = extractWorkstreamMetaRow(entry);
+    const currentWaitFor = sqlRow?.waitFor ?? fileRow.waitFor;
+    const clearWait = wakeAt === null && currentWaitFor === 'time' && patch.waitFor === undefined;
+    const effPatch = clearWait ? { ...patch, waitFor: '', waitReason: '' } : patch;
+
+    const currentBodyHash = workstreamBodyHash(entry.content);
+    const nextBodyHash = patch.content !== undefined ? workstreamBodyHash(patch.content) : currentBodyHash;
+    this.deps.workstreamRepo.updateControl?.(clean, {
+      ...(effPatch.status ? { status: effPatch.status } : {}),
+      ...(effPatch.autonomy ? { autonomy: effPatch.autonomy } : {}),
+      ...(effPatch.waitFor !== undefined ? { waitFor: effPatch.waitFor.trim().replace(/[\r\n]+/g, ' ') } : {}),
+      ...(effPatch.waitReason !== undefined ? { waitReason: effPatch.waitReason.trim().replace(/[\r\n]+/g, ' ') } : {}),
+      ...(effPatch.browserProfile !== undefined ? { browserProfile: effPatch.browserProfile } : {}),
+      ...(effPatch.platforms !== undefined ? { platforms: effPatch.platforms } : {}),
+      bodyRevision: nextBodyHash,
+    });
+
+    // Only project control changes to Markdown when the file body has not diverged concurrently.
+    const bodyDiverged = Boolean(patch.content === undefined && sqlRow?.bodyRevision && sqlRow.bodyRevision !== currentBodyHash);
+    if (!bodyDiverged) {
+      const mergedFilePatch = sqlRow ? {
+        status: sqlRow.status as UpdateWorkstreamInput['status'],
+        autonomy: sqlRow.autonomy as UpdateWorkstreamInput['autonomy'],
+        browserProfile: sqlRow.browserProfile, platforms: sqlRow.platforms,
+        ...effPatch,
+      } : effPatch;
+      const nextMd = applyWorkstreamPatchMarkdown(entry.content, mergedFilePatch);
+      try { this.deps.memory.writeProject(clean, nextMd); }
+      catch (err) { console.warn('[kith] Workstream Markdown projection skipped:', err instanceof Error ? err.message : String(err)); }
+    }
+
     const topicKey = 'ws:' + clean;
     if (wakeAt === null && timer) this.deps.proactive.cancelWakeup(topicKey);
     if (wakeAt) this.deps.proactive.scheduleWakeup({ topicKey, wakeAtIso: wakeAt,
-      note: patch.waitReason?.trim() || timer?.note || row.nextStep || '定时跟进' });
-    if (patch.monitor !== undefined && !patch.monitor.trim()) this.deps.activity?.clearLastMonitor(clean);
+      note: patch.waitReason?.trim() || timer?.note || fileRow.nextStep || '定时跟进' });
+    this.invalidateSummaryCache();
     return this.getWorkstream(clean);
+  }
+
+  projectControlMarkdown(slug: string): void {
+    const clean = path.basename(slug.replace(/\.md$/i, ''));
+    const entry = this.deps.memory.getProjectEntry(clean);
+    const sqlRow = this.deps.workstreamRepo.getBySlug(clean);
+    if (!entry || !sqlRow) return;
+    const currentBodyHash = workstreamBodyHash(entry.content);
+    if (sqlRow.bodyRevision && sqlRow.bodyRevision !== currentBodyHash) return;
+    const nextMd = applyWorkstreamPatchMarkdown(entry.content, {
+      status: sqlRow.status as UpdateWorkstreamInput['status'],
+      autonomy: sqlRow.autonomy as UpdateWorkstreamInput['autonomy'],
+      waitFor: sqlRow.waitFor ?? '', waitReason: sqlRow.waitReason ?? '',
+      browserProfile: sqlRow.browserProfile ?? '', platforms: sqlRow.platforms,
+    });
+    try { this.deps.memory.writeProject(clean, nextMd); }
+    catch (err) { console.warn('[kith] Markdown projection deferred:', err instanceof Error ? err.message : String(err)); }
   }
 
   formatActiveSummary(): string {
@@ -258,38 +271,5 @@ export class WorkstreamService {
     if (!entry) return;
     const row = extractWorkstreamMetaRow(entry);
     this.deps.workstreamRepo.upsert(row);
-    if (this.deps.monitorRepo) syncLegacyMonitorPlan(row, this.deps.monitorRepo);
-  }
-
-  private pendingActionsForScope(scopeId: string) {
-    return (this.deps.actionRepo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
-      .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
-  }
-
-  private enrichWorkstream(ws: WorkstreamRecord, chatMessageCount: number): WorkstreamRecord {
-    let latest = this.deps.activity?.getLatest(ws.slug);
-    if (!latest && ws.recentRuns.length > 0) {
-      const r = ws.recentRuns[0];
-      latest = {
-        id: `hist-${r.id}`,
-        slug: ws.slug,
-        kind: r.receipt ? 'receipt' : 'task_status',
-        taskId: r.id,
-        status: historicalActivityStatus(r),
-        summary: r.receipt?.summary ? r.receipt.summary.replace(/\s+/g, ' ').slice(0, 140) : r.title,
-        at: r.receipt?.finishedAt || r.updatedAt,
-      };
-    }
-    const pending = this.pendingActionsForScope(workstreamScopeId(ws.slug));
-    const readTrace = this.deps.activity ? (r: WorkstreamRecord['recentRuns'][number]) => this.deps.activity!.readTaskTrace(r) : undefined;
-    const platformHealth = buildPlatformHealth(ws, pending, readTrace);
-    const businessHealth = this.deps.monitorRepo && this.deps.subscriptionRepo && this.deps.eventRepo
-      ? buildBusinessHealth(
-          ws, this.deps.monitorRepo.listPlans(ws.slug), this.deps.subscriptionRepo.listSubscriptions(ws.slug),
-          this.deps.eventRepo.listPendingBySlug(ws.slug), pending,
-        )
-      : undefined;
-    const diagnosis = buildWorkstreamDiagnosis(ws, platformHealth, pending, []);
-    return { ...ws, latestActivity: latest, chatMessageCount, platformHealth, businessHealth, diagnosis };
   }
 }

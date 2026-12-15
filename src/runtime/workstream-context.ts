@@ -42,15 +42,31 @@ export interface StepContextDeps {
 }
 
 export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord | 'defer' | 'cancel' {
-  if (task.kind !== 'workstream-step') return task;
+  if (task.scopeId === 'ws:discovery') {
+    const ceiling = task.capabilityCeiling;
+    if (ceiling && !ceiling.readOnly && !ceiling.allowDiscoveryReadOnly) return 'cancel';
+    return { ...task, sideEffect: false };
+  }
   const slug = parseWorkstreamScopeSlug(task.scopeId);
-  const ws = slug && deps.workstreams?.getWorkContext(slug);
+  if (!slug) return task;
+  if (task.kind === 'system-sandbox') return task;
+  const ws = deps.workstreams?.getWorkContext(slug);
+  if (task.kind !== 'workstream-step') {
+    if (!deps.workstreams) return task;
+    if (!ws || ws.status === 'done' || ws.status === 'archived') return 'cancel';
+    if (ws.status !== 'active') return 'defer';
+    const ceiling = task.capabilityCeiling;
+    const userOrig = task.originKind === 'user_web' || task.originKind === 'user_im' || task.originKind === 'user_chat';
+    if (ws.autonomy === 'manual' && !userOrig && !ceiling?.readOnly && !ceiling?.previewOnly) return 'cancel';
+    return ceiling?.readOnly ? { ...task, sideEffect: false } : task;
+  }
   if (!ws || ws.status === 'done' || ws.status === 'archived') return 'cancel';
   if (ws.status !== 'active') return 'defer';
   const payload = JSON.parse(task.payloadJson);
   if (payload.project !== slug) return 'cancel';
-  const autonomy = restrictAutonomy(payload.autonomy, ws.autonomy);
-  const readonlyReconcile = payload.recoveryMode === 'reconcile_readonly' && ws.autonomy !== 'manual';
+  const ceilingAutonomy = task.capabilityCeiling?.autonomy ?? payload.autonomy;
+  const autonomy = restrictAutonomy(ceilingAutonomy, ws.autonomy);
+  const readonlyReconcile = (payload.recoveryMode === 'reconcile_readonly' && ws.autonomy !== 'manual') || Boolean(task.capabilityCeiling?.readOnly);
   if (payload.trigger?.source !== 'user') {
     if (autonomy === 'manual' && !readonlyReconcile) return 'cancel';
     if (ws.waitFor === 'user' || ws.waitFor === 'circuit_open') return 'defer';

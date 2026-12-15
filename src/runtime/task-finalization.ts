@@ -1,8 +1,33 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { TaskRepo, NotifierPort } from '../contracts/ports.js';
+import type { TaskRepo, NotifierPort, ProjectMemoryPort } from '../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { redactSecrets } from '../kernel/dlp.js';
+import { isTransientFailureSummary } from './lesson-selector.js';
 import type { TaskOutcome } from './task-executors.js';
+
+export function settleTrialLessons(
+  memory: Pick<ProjectMemoryPort, 'getLessonById' | 'recordLessonFeedback'>,
+  task: TaskRecord,
+  receipt: TaskReceipt,
+  outcome: TaskOutcome,
+  onWarn: (msg: string) => void,
+): void {
+  if (outcome.ok || outcome.cancelled || !outcome.appliedLessonIds?.length) return;
+  if (isTransientFailureSummary(receipt.summary) || !memory.recordLessonFeedback) return;
+  for (const lessonId of outcome.appliedLessonIds) {
+    try {
+      const existing = memory.getLessonById?.(lessonId);
+      if (existing?.status === 'trial') {
+        memory.recordLessonFeedback({
+          lessonId, outcome: 'fail', sourceTaskId: task.id,
+          note: `guardrail/execution failed during trial: ${receipt.summary.slice(0, 120)}`,
+        });
+      }
+    } catch (err) {
+      onWarn(err instanceof Error ? err.message : String(err));
+    }
+  }
+}
 
 // Retry the local commit only. Keep the attempt owned until the database reflects a terminal state.
 export async function persistOutcome(

@@ -12,7 +12,9 @@ import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js
 import { selectCandidatesForResearchRound } from '../dist/domain/discovery/scoring.js';
 import { isQuietHours } from '../dist/domain/discovery/sharing.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
+import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
+import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { discoveryCardHtml, discoverySourceSummary } from '../web/growth-discovery.js';
 
@@ -139,7 +141,10 @@ test('Phase 2: Multi-channel IM isolation (0 leakage), follow-up original eviden
       makeStubNotifier('tg:999', tgLog),
     ]);
     const bus = new EventBus();
+    const mem = new MemoryService(ws, store.memory, bus, false);
+    mem.init();
     const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals);
+    const proactive = new ProactiveEngine(store.proactive, mem, notifier, bus);
 
     try {
       const svc = new DiscoveryService({
@@ -149,7 +154,8 @@ test('Phase 2: Multi-channel IM isolation (0 leakage), follow-up original eviden
         messageRepo: store.messages,
         eventBus: bus,
         notifier,
-        dispatchResearchTask: (input) => tasks.dispatchTask(input),
+        enqueuePrivateNotice: (o) => proactive.enqueuePrivateNotice(o),
+        dispatchResearchTask: (input) => tasks.dispatchTask(input, undefined, { origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true }),
       });
 
       const targets = svc.listShareTargets();
@@ -326,7 +332,7 @@ test('Phase 2 auto-research: enforces 50/30/20 mix, yields when busy, respects d
         repo: store.discovery,
         getSettings: () => ({ ...cfg, sources: [{ key: 'gh', source: 'github', enabled: true, query: 'ai' }] }),
         collectors: createDefaultDiscoveryCollectors({ fetchImpl: fakeFetch }),
-        dispatchResearchTask: (input) => tasks.dispatchTask(input),
+        dispatchResearchTask: (input) => tasks.dispatchTask(input, undefined, { origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true }),
         isSystemBusy: () => busy,
       });
 

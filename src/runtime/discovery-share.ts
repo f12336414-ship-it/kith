@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   DiscoveryDetail,
   DiscoveryFeedbackKind,
@@ -29,6 +30,9 @@ export interface ShareDeps {
   messageRepo?: Pick<MessageRepo, 'append' | 'getById' | 'listRecent'>;
   eventBus?: Pick<EventBusPort, 'emit'>;
   notifier?: Pick<NotifierPort, 'namedTargets'>;
+  enqueuePrivateNotice?: (opts: {
+    topicKey: string; title: string; body: string; channelId: string; fingerprint: string; dedupeKey: string;
+  }) => Promise<{ id: string; status: string; channelStatus?: string }>;
   invalidateChatScope?: (scopeId: string) => void;
   dispatchResearchTask?: (input: DispatchTaskInput) => DispatchTaskResult;
   onMakeVideo?: (discoveryId: string, note?: string) => { taskId?: string; deduplicated?: boolean } | undefined;
@@ -47,12 +51,19 @@ const labelForDestination = (id: string): string => {
   return id;
 };
 
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+
+/** Restrict discovery private_share audience strictly to personal IM destinations (exclude group webhooks / desktop). */
+export function isPersonalImTarget(id: string): boolean {
+  return id.startsWith('qq:') || id.startsWith('wx:') || id.startsWith('tg:');
+}
+
 export function listVerifiedPrivateShareTargets(notifier?: Pick<NotifierPort, 'namedTargets'>): ShareTargetInfo[] {
   const map = notifier?.namedTargets?.();
   if (!map) return [];
   const out: ShareTargetInfo[] = [];
   for (const id of map.keys()) {
-    if (id === 'desktop') continue;
+    if (!isPersonalImTarget(id)) continue;
     out.push({ id, label: labelForDestination(id) });
   }
   return out;
@@ -105,7 +116,7 @@ export async function deliverDiscoveryShares(deps: ShareDeps, nowMs = Date.now()
   if (ready.length === 0) return { skippedReason: 'no_candidates', shared: [] };
 
   const privateTarget = settings.privateShareTarget?.trim();
-  const targetNotifier = privateTarget ? deps.notifier?.namedTargets?.().get(privateTarget) : undefined;
+  const targetNotifier = privateTarget && isPersonalImTarget(privateTarget) ? deps.notifier?.namedTargets?.().get(privateTarget) : undefined;
   const shared: ShareBatchResult['shared'] = [];
 
   for (const detail of ready.slice(0, remaining)) {
@@ -137,19 +148,32 @@ export async function deliverDiscoveryShares(deps: ShareDeps, nowMs = Date.now()
         discoveryId: d.id, revision: d.revision, destinationKind: 'private_im', destinationTarget: privateTarget,
       });
       if (!imRes.deduplicated) {
-        try {
-          const outcome = await targetNotifier.notify(card.title, card.privateImBody, 'normal');
-          if (outcome === 'failed' || outcome === 'skipped') {
-            deps.repo.updateDelivery(imRes.record.id, { status: 'failed', error: String(outcome) });
-            entry.privateError = String(outcome);
-          } else {
-            deps.repo.updateDelivery(imRes.record.id, { status: 'accepted' });
-            entry.privateDelivered = privateTarget;
+        if (!deps.enqueuePrivateNotice) {
+          deps.repo.updateDelivery(imRes.record.id, { status: 'failed', error: 'private notice delivery not configured' });
+          entry.privateError = 'private notice delivery not configured';
+        } else {
+          try {
+            const fp = targetNotifier.recipientFingerprint?.() ?? sha256(privateTarget);
+            const res = await deps.enqueuePrivateNotice({
+              topicKey: `discovery:${d.id}`, title: card.title, body: card.privateImBody,
+              channelId: privateTarget, fingerprint: fp, dedupeKey: `discovery_priv:${d.id}:r${d.revision}:${privateTarget}`,
+            });
+            if (res.status === 'delivered') {
+              deps.repo.updateDelivery(imRes.record.id, { status: 'accepted', messageId: res.id });
+              entry.privateDelivered = privateTarget;
+            } else if (res.status === 'queued' || res.status === 'uncertain') {
+              deps.repo.updateDelivery(imRes.record.id, { status: 'pending', messageId: res.id });
+              entry.privateDelivered = privateTarget;
+            } else {
+              const reason = res.channelStatus || res.status || 'failed';
+              deps.repo.updateDelivery(imRes.record.id, { status: 'failed', error: reason });
+              entry.privateError = reason;
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            deps.repo.updateDelivery(imRes.record.id, { status: 'failed', error: msg.slice(0, 160) });
+            entry.privateError = msg;
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          deps.repo.updateDelivery(imRes.record.id, { status: 'failed', error: msg.slice(0, 160) });
-          entry.privateError = msg;
         }
       }
     }

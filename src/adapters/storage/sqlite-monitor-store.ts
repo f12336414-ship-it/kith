@@ -29,6 +29,7 @@ function mapPlanRow(row: Record<string, unknown>): MonitorPlanRecord {
     allowNetwork: Boolean(row.allow_network),
     configJson: typeof row.config_json === 'string' ? row.config_json : undefined,
     status: String(row.status) as MonitorPlanStatus,
+    planRevision: Number(row.plan_revision ?? 1),
     cursor: typeof row.cursor === 'string' ? row.cursor : undefined,
     consecutiveFailures: Number(row.consecutive_failures ?? 0),
     lastCheckAt: typeof row.last_check_at === 'string' ? row.last_check_at : undefined,
@@ -80,7 +81,7 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
         `UPDATE monitor_plans
          SET slug = ?, name = ?, platform = ?, kind = ?, target = ?, event_type = ?,
              interval_sec = ?, priority = ?, allow_network = ?, config_json = ?,
-             status = ?, next_run_at = ?, updated_at = ?
+             status = ?, next_run_at = ?, plan_revision = plan_revision + 1, updated_at = ?
          WHERE id = ?`
       ).run(
         input.slug, input.name, input.platform, input.kind, input.target, input.eventType,
@@ -91,8 +92,8 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
       this.db.prepare(
         `INSERT INTO monitor_plans (
           id, slug, name, platform, kind, target, event_type, interval_sec, priority,
-          allow_network, config_json, status, consecutive_failures, next_run_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+          allow_network, config_json, status, plan_revision, consecutive_failures, next_run_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)`
       ).run(
         id, input.slug, input.name, input.platform, input.kind, input.target, input.eventType,
         intervalSec, priority, allowNetwork ? 1 : 0, input.configJson ?? null,
@@ -133,7 +134,7 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
     if (!existing) return null;
     const now = new Date().toISOString();
     this.db.prepare(
-      `UPDATE monitor_plans SET status = ?, consecutive_failures = ?, last_error = ?, next_run_at = ?, updated_at = ? WHERE id = ?`
+      `UPDATE monitor_plans SET status = ?, consecutive_failures = ?, last_error = ?, next_run_at = ?, plan_revision = plan_revision + 1, updated_at = ? WHERE id = ?`
     ).run(
       status,
       status === 'active' ? 0 : existing.consecutiveFailures,
@@ -145,11 +146,24 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
     return this.getPlan(id);
   }
 
-  commitPoll(input: MonitorPollCommitInput): { plan: MonitorPlanRecord; inserted: EventInboxRecord[]; deduplicatedCount: number } {
+  commitPoll(input: MonitorPollCommitInput): {
+    plan: MonitorPlanRecord;
+    inserted: EventInboxRecord[];
+    deduplicatedCount: number;
+    stale?: boolean;
+  } {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const prev = this.getPlan(input.planId);
       if (!prev) throw new Error(`Monitor plan not found: ${input.planId}`);
+      if (
+        (input.expectedRevision !== undefined && (prev.planRevision ?? 1) !== input.expectedRevision) ||
+        prev.status === 'paused' ||
+        prev.status === 'disabled'
+      ) {
+        this.db.exec('COMMIT;');
+        return { plan: prev, inserted: [], deduplicatedCount: 0, stale: true };
+      }
       const inserted: EventInboxRecord[] = [];
       let deduplicatedCount = 0;
       for (const ev of input.events) {
@@ -158,23 +172,22 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
         else inserted.push(res.record);
       }
       const failures = input.ok ? 0 : prev.consecutiveFailures + 1;
-      const status: MonitorPlanStatus = prev.status === 'paused' || prev.status === 'disabled'
-        ? prev.status
-        : input.ok
-          ? 'active'
-          : failures >= 2 ? 'error' : 'active';
+      const status: MonitorPlanStatus = input.ok
+        ? 'active'
+        : failures >= 2 ? 'error' : 'active';
       const lastEventAt = inserted.length > 0 ? input.checkedAt : (prev.lastEventAt ?? null);
       this.db.prepare(
         `UPDATE monitor_plans
          SET cursor = COALESCE(?, cursor), status = ?, consecutive_failures = ?,
              last_check_at = ?, last_success_at = COALESCE(?, last_success_at),
              last_event_at = ?, last_error = ?, next_run_at = ?, updated_at = ?
-         WHERE id = ?`
+         WHERE id = ? AND (? IS NULL OR plan_revision = ?)`
       ).run(
         input.cursor ?? null, status, failures, input.checkedAt,
         input.ok ? input.checkedAt : null, lastEventAt,
         input.ok ? null : (input.error?.slice(0, 300) ?? 'Monitor poll failed'),
-        input.nextRunAt, input.checkedAt, prev.id
+        input.nextRunAt, input.checkedAt, prev.id,
+        input.expectedRevision ?? null, input.expectedRevision ?? null
       );
       const updated = this.getPlan(prev.id)!;
       this.db.exec('COMMIT;');

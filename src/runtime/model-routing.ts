@@ -27,6 +27,13 @@ export function resolveModel(catalog: ModelCatalog, lane: Lane, scopeId?: string
   };
 }
 
+export function resolveFallbacks(catalog: ModelCatalog, lane: Lane, scopeId?: string): ModelChoice[] {
+  const slug = parseWorkstreamScopeSlug(scopeId);
+  const key = lane === 'chat' ? 'chatFallbacks' : 'taskFallbacks';
+  const override = slug && Object.hasOwn(catalog.workstreams, slug) ? catalog.workstreams[slug][key] : undefined;
+  return [...(override ?? catalog.defaults[key] ?? [])];
+}
+
 export function browserServers(mcps: ExternalMcpPort, target: ModelConnection) {
   if (target.kind !== 'acp') return [];
   return mcps.listConfigs().filter(s => s.enabled && s.allowedLanes.includes('task') &&

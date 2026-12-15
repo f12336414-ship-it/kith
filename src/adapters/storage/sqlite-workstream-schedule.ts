@@ -1,5 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CircuitReason, PendingWorkAction, StepSettlementCommit, WorkstreamScheduleRepo } from '../../contracts/ports.js';
+import { resolveEventOpsInTx } from './sqlite-event-store.js';
+import { saveNoticeInTx } from './sqlite-proactive-store.js';
+import { updateWorkstreamControlInTx } from './sqlite-workstream-store.js';
 
 export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
   constructor(private readonly db: DatabaseSync) {}
@@ -15,29 +18,28 @@ export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
     this.db.prepare('UPDATE workstream_runs SET applied=1 WHERE task_id=?').run(id);
   }
 
-  commitStepSettlement(input: StepSettlementCommit): void {
+  commitStepSettlement(input: StepSettlementCommit): boolean {
     const now = new Date().toISOString();
-    const resolveStmt = this.db.prepare(
-      `UPDATE event_inbox
-       SET status = ?,
-           task_id = CASE WHEN ? = 'queued' THEN NULL ELSE task_id END,
-           last_error = COALESCE(?, last_error),
-           external_action_id = COALESCE(?, external_action_id),
-           resolved_at = COALESCE(?, resolved_at), updated_at = ?
-       WHERE id = ? AND status = 'dispatched'`
-    );
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      for (const op of input.eventOps ?? []) {
-        const resolvedAt = op.status === 'verified' || op.status === 'failed' ? now : null;
-        for (const id of op.eventIds) {
-          resolveStmt.run(op.status, op.status, op.error ?? null, op.externalActionId ?? null, resolvedAt, now, id);
-        }
+      const claim = this.db.prepare('UPDATE workstream_runs SET applied = 1 WHERE task_id = ? AND applied = 0').run(input.taskId);
+      if (claim.changes === 0) {
+        this.db.exec('COMMIT;');
+        return false;
       }
+      if (input.eventOps?.length) resolveEventOpsInTx(this.db, input.eventOps, now);
       if (input.enqueue) this.enqueueAction(input.enqueue.action, input.enqueue.source);
+      if (input.clearCircuitSlug) this.clearCircuit(input.clearCircuitSlug);
       if (input.openCircuit) this.openCircuit(input.openCircuit.slug, input.openCircuit.taskId, input.openCircuit.reason);
-      this.markStepApplied(input.taskId);
+      if (input.controlPatch) {
+        const { slug, ...patch } = input.controlPatch;
+        updateWorkstreamControlInTx(this.db, slug, patch, now);
+      }
+      for (const n of input.notices ?? []) {
+        saveNoticeInTx(this.db, n.dedupeKey ? { ...n.job, dedupeKey: n.dedupeKey } : n.job);
+      }
       this.db.exec('COMMIT;');
+      return true;
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;

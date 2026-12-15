@@ -108,11 +108,22 @@ export interface TargetPolicy extends RuleTarget {
   rules: ApprovalRules;
   notifications?: Notifications;
 }
+export interface RegisteredMonitorScript {
+  path: string;
+  sha256: string;
+  executor?: 'node' | 'python3' | 'sh';
+  runner?: 'node' | 'python3' | 'sh';
+  platform?: string;
+  scopeId?: string;
+  allowNetwork?: boolean;
+  registeredAt?: string;
+}
 export interface ApprovalPolicy {
   defaults: ApprovalRules;
   scopes: Record<string, ApprovalRules>;
   notifications?: Record<string, Notifications>;
   targets?: TargetPolicy[];
+  registeredMonitors?: RegisteredMonitorScript[];
 }
 export const DEFAULT_APPROVALS: ApprovalPolicy = {
   defaults: { shellRead: 'allow', workspaceWrite: 'allow', unverifiedShell: 'redirect' },
@@ -124,6 +135,7 @@ export interface PermissionFacts extends RuleTarget {
   full?: boolean;
   limited?: boolean;
   readOnly?: boolean;
+  denyPlatformWrites?: boolean;
 }
 export interface RuleMatch {
   rule: Rule;

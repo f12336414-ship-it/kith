@@ -39,9 +39,9 @@ export class SqliteTaskStore implements TaskRepo {
           if (Array.isArray(evIds) && evIds.length > 0) {
             const disp = this.db.prepare(
               stepPayload?.recoveryMode
-                ? `UPDATE event_inbox SET status = 'dispatched', task_id = ?, dispatched_at = ?, updated_at = ?
+                ? `UPDATE event_inbox SET status = 'dispatched', task_id = ?, attempt_version = attempt_version + 1, dispatched_at = ?, updated_at = ?
                    WHERE id = ? AND status IN ('queued', 'dispatched')`
-                : `UPDATE event_inbox SET status = 'dispatched', task_id = ?, attempts = attempts + 1, dispatched_at = ?, updated_at = ?
+                : `UPDATE event_inbox SET status = 'dispatched', task_id = ?, attempts = attempts + 1, attempt_version = attempt_version + 1, dispatched_at = ?, updated_at = ?
                    WHERE id = ? AND status = 'queued'`
             );
             for (const eid of evIds) {
@@ -60,8 +60,8 @@ export class SqliteTaskStore implements TaskRepo {
   private insertTaskRow(task: TaskRecord): void {
     this.db
       .prepare(
-        `INSERT INTO tasks (id, kind, title, queue_profile, status, human_check_reason, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, created_at, updated_at, scope_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO tasks (id, kind, title, queue_profile, status, human_check_reason, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, origin_kind, parent_task_id, stop_generation, capability_json, created_at, updated_at, scope_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         task.id,
@@ -76,6 +76,10 @@ export class SqliteTaskStore implements TaskRepo {
         task.resourceKeys ? JSON.stringify(task.resourceKeys) : null,
         task.checkpointJson ?? null,
         task.receipt ? JSON.stringify(task.receipt) : null,
+        task.originKind ?? null,
+        task.parentTaskId ?? null,
+        task.stopGeneration ?? 0,
+        task.capabilityCeiling ? JSON.stringify(task.capabilityCeiling) : null,
         task.createdAt,
         task.updatedAt,
         task.scopeId ?? 'main'

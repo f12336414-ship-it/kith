@@ -46,13 +46,28 @@ export function extractCarryEventData(payloadJson: string, onlyEventIds?: readon
   } catch { return undefined; }
 }
 
+function extractPayloadField(ev: EventInboxRecord, ...keys: string[]): string | undefined {
+  try {
+    const p = JSON.parse(ev.payloadJson || '{}') as Record<string, unknown>;
+    for (const k of keys) {
+      if (typeof p[k] === 'string' && p[k].trim()) return p[k].trim().toLowerCase();
+    }
+  } catch {}
+  return undefined;
+}
+
 function canonicalEventTarget(ev: EventInboxRecord): string | undefined {
-  return normalizeExternalTargetKey(ev.platform ?? '', 'reply', ev.businessKey ?? ev.rawEventId);
+  const intent = extractPayloadField(ev, 'publishIntentId', 'publish_intent_id');
+  if (intent) return `intent:${intent}`;
+  const hint = ev.businessKey ?? extractPayloadField(ev, 'targetKey', 'commentId') ?? ev.rawEventId;
+  return normalizeExternalTargetKey(ev.platform ?? '', 'reply', hint);
 }
 
 function eventDistinctIds(ev: EventInboxRecord): string[] {
   const out = new Set<string>();
-  for (const field of [ev.id, ev.businessKey, ev.rawEventId]) {
+  const intent = extractPayloadField(ev, 'publishIntentId', 'publish_intent_id');
+  if (intent) out.add(`intent:${intent}`);
+  for (const field of [ev.businessKey, ev.rawEventId]) {
     if (!field) continue;
     const lower = field.trim().toLowerCase();
     if (lower && !GENERIC_SEGMENTS.has(lower)) out.add(lower);
@@ -63,64 +78,49 @@ function eventDistinctIds(ev: EventInboxRecord): string[] {
 }
 
 function matchesEventAction(ev: EventInboxRecord, action: ExternalActionRecord): boolean {
+  if (ev.targetSlug && action.scopeId && action.scopeId !== 'ws:' + ev.targetSlug) return false;
   if (ev.platform && action.platform && normPlat(ev.platform) !== normPlat(action.platform)) return false;
+  const evAccount = extractPayloadField(ev, 'account', 'platformAccount', 'accountHandle');
+  if (evAccount && action.account && evAccount !== action.account.trim().toLowerCase()) return false;
+  if (ev.platform === 'email' && ev.sourceAccount.includes('@') && action.account &&
+      ev.sourceAccount.trim().toLowerCase() !== action.account.trim().toLowerCase()) return false;
   const evCanon = canonicalEventTarget(ev);
-  const actCanon = normalizeExternalTargetKey(action.platform, action.actionType, action.targetKey, action.targetHint);
+  const actCanon = action.publishIntentId
+    ? `intent:${action.publishIntentId.toLowerCase()}`
+    : normalizeExternalTargetKey(action.platform, action.actionType, action.targetKey, action.targetHint);
   if (evCanon && actCanon) {
     if (evCanon === actCanon) return true;
-    if (evCanon.startsWith('comment:') && actCanon.startsWith('comment:')) return false;
+    if ((evCanon.startsWith('comment:') || evCanon.startsWith('intent:')) &&
+        (actCanon.startsWith('comment:') || actCanon.startsWith('intent:'))) return false;
   }
-  const exactActFields = [action.targetKey, action.externalId]
+  const exactActFields = [action.targetKey, action.publishIntentId ? `intent:${action.publishIntentId}` : undefined, action.externalId]
     .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
     .map((v) => v.trim().toLowerCase());
   const distinct = eventDistinctIds(ev);
-  if (exactActFields.some((f) => distinct.includes(f))) return true;
-  if (action.targetHint && !actCanon) {
-    const hintToks = new Set(action.targetHint.toLowerCase().split(/[^a-z0-9_\u4e00-\u9fff-]+/).filter(Boolean));
-    return distinct.some((d) => hintToks.has(d) || (d.length >= 4 && action.targetHint!.toLowerCase().includes(d)));
-  }
-  return false;
+  return exactActFields.some((f) => distinct.includes(f));
 }
 
-function textVerifiedSubset(candidates: readonly EventInboxRecord[], combinedText: string): Set<string> | null {
-  if (candidates.length <= 1 || !combinedText.trim()) return null;
-  const lower = combinedText.toLowerCase();
-  const textToks = new Set(lower.split(/[^a-z0-9_\u4e00-\u9fff-]+/).filter(Boolean));
-  const rawPer = candidates.map((ev) => ({
-    id: ev.id,
-    toks: [...eventDistinctIds(ev), ...(ev.title ? ev.title.toLowerCase().split(/[^a-z0-9_\u4e00-\u9fff-]+/).filter((t) => !GENERIC_SEGMENTS.has(t)) : [])],
-  }));
-  const freq = new Map<string, number>();
-  for (const r of rawPer) for (const t of new Set(r.toks)) freq.set(t, (freq.get(t) ?? 0) + 1);
-  const mentioned = new Set<string>();
-  for (const r of rawPer) {
-    const uniq = r.toks.filter((t) => (freq.get(t) ?? 0) < candidates.length);
-    if (uniq.some((t) => textToks.has(t) || (t.length >= 4 && lower.includes(t)))) mentioned.add(r.id);
-  }
-  return mentioned.size > 0 && mentioned.size < candidates.length ? mentioned : null;
-}
-
-function planVerifiedOps(candidates: readonly EventInboxRecord[], actions: readonly ExternalActionRecord[], combinedText: string): EventResolutionOp[] {
+function planVerifiedOps(candidates: readonly EventInboxRecord[], actions: readonly ExternalActionRecord[]): EventResolutionOp[] {
   const ops: EventResolutionOp[] = [];
   const confirmed = actions.filter((a) => a.status === 'confirmed');
   const used = new Set<string>();
-  const noActionsSubset = actions.length === 0 ? textVerifiedSubset(candidates, combinedText) : null;
 
   for (const ev of candidates) {
-    let hit = confirmed.find((a) => !used.has(a.id) && matchesEventAction(ev, a));
-    if (!hit && candidates.length === 1) {
-      const evCanon = canonicalEventTarget(ev);
-      hit = confirmed.find((a) => !used.has(a.id) && (!a.targetKey || !evCanon?.startsWith('comment:')) && (!ev.platform || normPlat(a.platform) === normPlat(ev.platform)));
+    const reqOutcome = ev.requiredOutcome ?? 'action_confirmed';
+    if (reqOutcome === 'read_only') {
+      ops.push({ eventIds: [ev.id], status: 'verified', settlementReason: 'read_only_checked' });
+      continue;
     }
+    const hit = confirmed.find((a) => !used.has(a.id) && matchesEventAction(ev, a));
     if (hit) {
       used.add(hit.id);
-      ops.push({ eventIds: [ev.id], status: 'verified', externalActionId: hit.id });
-    } else if (actions.length > 0) {
-      ops.push({ eventIds: [ev.id], status: 'needs_check', error: '本轮任务未见该事件的确认凭证，禁止标为已验证' });
-    } else if (noActionsSubset && !noActionsSubset.has(ev.id)) {
-      ops.push({ eventIds: [ev.id], status: 'needs_check', error: '回执仅确认部分事件，其余事件未核实' });
+      ops.push({ eventIds: [ev.id], status: 'verified', externalActionId: hit.id, settlementReason: 'confirmed_action_match' });
     } else {
-      ops.push({ eventIds: [ev.id], status: 'verified' });
+      ops.push({
+        eventIds: [ev.id], status: 'needs_check',
+        settlementReason: actions.length > 0 ? 'no_matching_confirmed_action' : 'no_confirmed_action_evidence',
+        error: actions.length > 0 ? '本轮任务未见匹配该业务目标的确认凭证，禁止标为已验证' : '缺少可信外发确认凭证，禁止凭自然语言标为已验证',
+      });
     }
   }
   return ops;
@@ -138,6 +138,12 @@ export function planEventSettlement(
   const uncertain = actions.filter((a) => a.status === 'reserved' || a.status === 'uncertain');
   const ops: EventResolutionOp[] = [];
   const handledIds = new Set<string>();
+  const attemptMap = new Map(dispatched.map((e) => [e.id, e.attemptVersion ?? e.attempts]));
+  const attachCond = (list: EventResolutionOp[]): EventResolutionOp[] => list.map((op) => ({
+    ...op,
+    expectedTaskId: task.id,
+    expectedAttempts: Object.fromEntries(op.eventIds.map((id) => [id, attemptMap.get(id) ?? 0])),
+  }));
 
   for (const actItem of uncertain) {
     let hits = dispatched.filter((e) => !handledIds.has(e.id) && matchesEventAction(e, actItem));
@@ -151,51 +157,50 @@ export function planEventSettlement(
     if (hits.length === 0) continue;
     const ids = hits.map((h) => h.id);
     for (const id of ids) handledIds.add(id);
-    ops.push({ eventIds: ids, status: 'needs_check', error: '外发结果未确认，禁止自动重发', externalActionId: actItem.id });
+    ops.push({ eventIds: ids, status: 'needs_check', error: '外发结果未确认，禁止自动重发', externalActionId: actItem.id, settlementReason: 'uncertain_external_action' });
   }
 
   const remaining = dispatched.filter((e) => !handledIds.has(e.id));
-  if (remaining.length === 0) return { slug, ops, retryEventIds: [], shouldFlush: false };
+  if (remaining.length === 0) return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
   const act = parseWorkstreamNextAction(rawOutput ?? '');
   const remIds = remaining.map((e) => e.id);
-  const combinedText = `${receipt.summary ?? ''}\n${rawOutput ?? ''}`;
 
   if (receipt.status === 'done') {
     if (act?.action === 'ask_user') {
-      ops.push({ eventIds: remIds, status: 'needs_check', error: `等待人工确认：${act.reason.slice(0, 180)}` });
-      return { slug, ops, retryEventIds: [], shouldFlush: false };
+      ops.push({ eventIds: remIds, status: 'needs_check', error: `等待人工确认：${act.reason.slice(0, 180)}`, settlementReason: 'ask_user' });
+      return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
     }
     if (act?.action === 'wait' && act.waitFor === 'user') {
-      ops.push({ eventIds: remIds, status: 'needs_check', error: `等待用户回复：${act.reason.slice(0, 180)}` });
-      return { slug, ops, retryEventIds: [], shouldFlush: false };
+      ops.push({ eventIds: remIds, status: 'needs_check', error: `等待用户回复：${act.reason.slice(0, 180)}`, settlementReason: 'wait_user' });
+      return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
     }
     if (act?.action === 'wait' && (act.waitFor.startsWith('login') || act.waitFor === 'capability')) {
-      ops.push({ eventIds: remIds, status: 'queued', error: `等待环境恢复：${act.reason.slice(0, 180)}` });
-      return { slug, ops, retryEventIds: [], shouldFlush: false };
+      ops.push({ eventIds: remIds, status: 'queued', error: `等待环境恢复：${act.reason.slice(0, 180)}`, settlementReason: 'wait_env' });
+      return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
     }
     if (act?.action === 'continue') {
-      ops.push({ eventIds: remIds, status: 'queued', error: `等待下一步续跑：${act.nextGoal.slice(0, 180)}` });
-      return { slug, ops, retryEventIds: remIds, carryData: extractCarryEventData(task.payloadJson, remIds) ?? { eventIds: remIds }, shouldFlush: false };
+      ops.push({ eventIds: remIds, status: 'queued', error: `等待下一步续跑：${act.nextGoal.slice(0, 180)}`, settlementReason: 'continue_step' });
+      return { slug, ops: attachCond(ops), retryEventIds: remIds, carryData: extractCarryEventData(task.payloadJson, remIds) ?? { eventIds: remIds }, shouldFlush: false };
     }
     if (receipt.platformIssues?.length) {
       const failedPlats = new Set(receipt.platformIssues.map((p) => normPlat(p.platform)).filter(Boolean));
       const affected = remaining.filter((e) => !e.platform || failedPlats.size === 0 || failedPlats.has(normPlat(e.platform)));
       const succeeded = remaining.filter((e) => !affected.includes(e));
-      if (succeeded.length > 0) ops.push(...planVerifiedOps(succeeded, actions, combinedText));
+      if (succeeded.length > 0) ops.push(...planVerifiedOps(succeeded, actions));
       const loginBlocked = receipt.platformIssues.some((p) => LOGIN_REQUIRED_RE.test(p.detail));
       const retryable = affected.filter((e) => !loginBlocked && e.attempts < 3);
       const needCheck = affected.filter((e) => !retryable.includes(e));
       const issueMsg = receipt.platformIssues.map((p) => `${p.platform}:${p.detail}`).join('；').slice(0, 200);
-      if (needCheck.length > 0) ops.push({ eventIds: needCheck.map((e) => e.id), status: 'needs_check', error: issueMsg });
+      if (needCheck.length > 0) ops.push({ eventIds: needCheck.map((e) => e.id), status: 'needs_check', error: issueMsg, settlementReason: 'platform_issue' });
       if (retryable.length > 0) {
         const retryIds = retryable.map((e) => e.id);
-        ops.push({ eventIds: retryIds, status: 'queued', error: issueMsg });
-        return { slug, ops, retryEventIds: retryIds, carryData: extractCarryEventData(task.payloadJson, retryIds) ?? { eventIds: retryIds }, shouldFlush: false };
+        ops.push({ eventIds: retryIds, status: 'queued', error: issueMsg, settlementReason: 'retry_platform_issue' });
+        return { slug, ops: attachCond(ops), retryEventIds: retryIds, carryData: extractCarryEventData(task.payloadJson, retryIds) ?? { eventIds: retryIds }, shouldFlush: false };
       }
-      return { slug, ops, retryEventIds: [], shouldFlush: false };
+      return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
     }
-    ops.push(...planVerifiedOps(remaining, actions, combinedText));
-    return { slug, ops, retryEventIds: [], shouldFlush: Boolean(slug) };
+    ops.push(...planVerifiedOps(remaining, actions));
+    return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: Boolean(slug) };
   }
 
   const errText = receipt.summary?.slice(0, 240) || '事件处理失败';
@@ -204,15 +209,15 @@ export function planEventSettlement(
   const exhausted = remaining.filter((e) => !retryable.includes(e));
   let exhaustedNotice: EventSettlementPlan['exhaustedNotice'];
   if (exhausted.length > 0) {
-    ops.push({ eventIds: exhausted.map((e) => e.id), status: loginBlocked ? 'needs_check' : 'failed', error: errText });
+    ops.push({ eventIds: exhausted.map((e) => e.id), status: loginBlocked ? 'needs_check' : 'failed', error: errText, settlementReason: loginBlocked ? 'login_required' : 'attempts_exhausted' });
     if (!loginBlocked && slug) {
       exhaustedNotice = { slug, title: '事件处理多次失败', body: `连续 ${exhausted[0].attempts} 次处理失败（${exhausted[0].title}）：${errText}` };
     }
   }
   if (retryable.length > 0) {
     const retryIds = retryable.map((e) => e.id);
-    ops.push({ eventIds: retryIds, status: 'queued', error: errText });
-    return { slug, ops, retryEventIds: retryIds, carryData: extractCarryEventData(task.payloadJson, retryIds) ?? { eventIds: retryIds }, shouldFlush: false, exhaustedNotice };
+    ops.push({ eventIds: retryIds, status: 'queued', error: errText, settlementReason: 'retry_failed_task' });
+    return { slug, ops: attachCond(ops), retryEventIds: retryIds, carryData: extractCarryEventData(task.payloadJson, retryIds) ?? { eventIds: retryIds }, shouldFlush: false, exhaustedNotice };
   }
-  return { slug, ops, retryEventIds: [], shouldFlush: false, exhaustedNotice };
+  return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false, exhaustedNotice };
 }

@@ -112,6 +112,7 @@ function monitorFixture(t, { email, sandbox, targets } = {}) {
   const notifier = new CompositeNotifier([qq]);
   const monitored = targets ?? [{ slug: 'mail', title: '邮箱工作', monitor: 'builtin:email' }];
   const workstreams = {
+    automaticTargets: () => monitored.map(w => ({ ...w, monitorIntervalSec: 60, status: 'active', autonomy: 'draft', platforms: [], keywords: [], skillIds: [], cadence: '', monitorNetwork: false, maxTurnsPerBurst: 3, updatedAt: new Date().toISOString() })),
     listMonitorTargets: () => monitored.map(w => ({ ...w, monitorIntervalSec: 60, status: 'active', autonomy: 'draft', isRunning: false })),
     getWorkstream: slug => ({ ...monitored.find(w => w.slug === slug), status: 'active', autonomy: 'draft', skills: [], platforms: [], keywords: [] }),
   };
@@ -124,12 +125,23 @@ function monitorFixture(t, { email, sandbox, targets } = {}) {
   function reopen() {
     if (state) close();
     const store = createSqliteStorage(path.join(root, 'test.db'), root);
+    for (const w of monitored) {
+      if (store.monitors.getPlan(`p_${w.slug}`)) continue;
+      store.monitors.upsertPlan({
+        id: `p_${w.slug}`, slug: w.slug, name: w.monitor === 'builtin:email' ? w.title : w.monitor,
+        platform: w.monitor === 'builtin:email' ? 'email' : 'web',
+        kind: w.monitor === 'builtin:email' ? 'builtin_email' : 'l2_script',
+        target: w.monitor, eventType: w.monitor === 'builtin:email' ? 'email.inbound' : 'monitor.change',
+        intervalSec: 60, nextRunAt: new Date(0).toISOString(),
+      });
+    }
     const bus = new EventBus();
     bus.on('proactive.notify', e => events.push(e));
     const proactive = new ProactiveEngine(store.proactive, {}, notifier, bus);
     const activity = new WorkstreamActivityTracker({ eventBus: bus, findWorkstreamByTaskId: () => null });
     const runtime = new WorkstreamRuntime({
       workspaceDir: root, workstreams, email, sandbox, activity, notifier, proactive, eventBus: bus,
+      monitors: store.monitors, subscriptions: store.subscriptions, events: store.events,
       schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
       tasks: { dispatchTask: task => { tasks.push(task); return { task: { ...task, id: 't' + tasks.length }, deduplicated: false }; } },
     });
@@ -146,7 +158,7 @@ function monitorFixture(t, { email, sandbox, targets } = {}) {
     qqPosts, events, tasks, reopen,
     tickNow: () => state.runtime.tickMonitors(),
     async tick() {
-      const triggered = await state.runtime.tickMonitors(now += 60_001);
+      const triggered = await state.runtime.tickMonitors(now += 600_000);
       await new Promise(resolve => setImmediate(resolve));
       return triggered;
     },
@@ -346,6 +358,7 @@ test('When main chat storage fails, QQ receives the alarm and the next tick repa
   const messages = h.storage().messages;
   const failure = t.mock.method(messages, 'append', () => { throw Error('busy'); });
   await h.tick();
+  await h.tick();
   assert.equal(h.main().length, 0);
   assert.equal(h.qqPosts.length, 1);
   failure.mock.restore();
@@ -406,10 +419,11 @@ test('Late IMAP transport errors cannot crash the monitor process or log credent
 
 test('A health cursor write failure is retried without sending the same QQ alert again', async t => {
   const h = monitorFixture(t);
-  const broken = t.mock.method(h.storage().proactive, 'recordSignalIfNew', () => { throw Error('storage busy'); });
-  await h.tick();
-  await h.tick();
+  const broken = t.mock.method(h.storage().monitors, 'commitPoll', () => { throw Error('storage busy'); });
+  await assert.rejects(() => h.tick(), /storage busy/);
+  await assert.rejects(() => h.tick(), /storage busy/);
   broken.mock.restore();
+  await h.tick();
   await h.tick();
   h.reopen();
   await h.tick();

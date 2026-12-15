@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -101,9 +102,13 @@ test('1-2: CNBlogs noreply comment email routes to blog-ops before noise filter,
     };
     const env = makeEnv(ws, { email });
     try {
-      env.mem.writeProject('email-ops', '---\nstatus: active\nautonomy: draft\nmonitor: builtin:email\n---\n# Mail');
+      env.mem.writeProject('email-ops', '---\nstatus: active\nautonomy: draft\n---\n# Mail');
       env.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: CSDN, 博客园, 稀土掘金\n---\n# Blog');
       env.workstreams.syncAllFromMemory();
+      env.store.monitors.upsertPlan({
+        id: 'p_mail', slug: 'email-ops', name: 'Mail Inbox', platform: 'email', kind: 'builtin_email',
+        target: 'builtin:email', eventType: 'email.inbound', intervalSec: 300,
+      });
       env.store.subscriptions.upsertSubscription({ source: 'email', eventType: 'comment.notification', platform: 'cnblogs', targetSlug: 'blog-ops', priority: 1 });
 
       // First tick establishes mailbox baseline
@@ -392,6 +397,12 @@ test('11: System L2 monitor probes follow publicRead policy without sandbox prom
       notifier: { notify: async () => {} },
       eventBus: bus,
     });
+    const relScript = 'monitors/blog-juejin-comments.mjs';
+    const scriptContent = 'console.log(JSON.stringify({ ok: true, changed: false, events: [] }));\n';
+    const scriptHash = createHash('sha256').update(scriptContent).digest('hex');
+    const regPolicy = structuredClone(DEFAULT_APPROVALS);
+    regPolicy.registeredMonitors = [{ path: relScript, sha256: scriptHash, allowNetwork: true, runner: 'node', scopeId: 'ws:blog-ops' }];
+    settings.update({ approvals: regPolicy });
     const validCmd = '[ -f "/work/tools/monitors/blog-juejin-comments.mjs" ] && node "/work/tools/monitors/blog-juejin-comments.mjs"';
     const baseReq = {
       workspaceRoot: ws,
@@ -401,17 +412,18 @@ test('11: System L2 monitor probes follow publicRead policy without sandbox prom
       allowNetwork: true,
       scopeId: 'ws:blog-ops',
       monitorPlatform: 'juejin',
+      monitorScript: { path: relScript, sha256: scriptHash, runner: 'node', content: scriptContent },
     };
 
     try {
-      // 1. Default publicRead='allow': system monitor runs with 0 pending approvals
+      // 1. Registered SHA-256 + default publicRead='allow': system monitor runs with 0 pending approvals
       const okRes = await manager.runSystemSandbox(baseReq, 'monitor');
       assert.equal(okRes.exitCode, 0);
       assert.equal(sandboxCalls.length, 1);
       assert.equal(store.approvals.listPending().length, 0);
 
       // 2. Target policy publicRead='deny' on ws:blog-ops/juejin denies without prompting
-      const denyPolicy = structuredClone(DEFAULT_APPROVALS);
+      const denyPolicy = structuredClone(regPolicy);
       denyPolicy.targets = [{ scopeId: 'ws:blog-ops', platform: 'juejin', rules: { publicRead: 'deny' } }];
       settings.update({ approvals: denyPolicy });
       await assert.rejects(manager.runSystemSandbox(baseReq, 'monitor'), /denied/i);
@@ -419,7 +431,7 @@ test('11: System L2 monitor probes follow publicRead policy without sandbox prom
       assert.equal(store.approvals.listPending().length, 0);
 
       // 3. Global publicRead='ask' pauses for human approval with rule='publicRead'
-      const askPolicy = structuredClone(DEFAULT_APPROVALS);
+      const askPolicy = structuredClone(regPolicy);
       askPolicy.defaults.publicRead = 'ask';
       settings.update({ approvals: askPolicy });
       const askRun = manager.runSystemSandbox(baseReq, 'monitor');
@@ -432,8 +444,8 @@ test('11: System L2 monitor probes follow publicRead policy without sandbox prom
       assert.equal(askRes.exitCode, 0);
       assert.equal(sandboxCalls.length, 2);
 
-      // Restore default policy
-      settings.update({ approvals: structuredClone(DEFAULT_APPROVALS) });
+      // Restore registered policy
+      settings.update({ approvals: structuredClone(regPolicy) });
 
       // 4. Non-monitor command via runSystemSandbox(..., 'monitor') MUST still require mandatory 'sandbox' approval
       for (const badCmd of ['echo hi', `${validCmd}; echo hi`]) {

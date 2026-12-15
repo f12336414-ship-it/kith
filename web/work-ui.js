@@ -95,7 +95,6 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     $('wf-platforms').value = ws ? (ws.platforms || []).join(', ') : '';
     $('wf-cadence').value = ws ? (ws.cadence || '') : '';
     $('wf-autonomy').value = ws ? (ws.autonomy || 'full') : 'full';
-    $('wf-monitor').value = ws ? (ws.monitor || '') : '';
     $('wf-artifact-dir').value = ws ? (ws.artifactDir || '') : '';
     $('wf-status').value = ws ? ws.status : 'active';
     $('wf-status-wrap').classList.toggle('hidden', !ws);
@@ -307,19 +306,18 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     const platforms = $('wf-platforms').value.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean);
     const cadence = $('wf-cadence').value.trim();
     const autonomy = $('wf-autonomy').value;
-    const monitor = $('wf-monitor').value.trim();
     const artifactDir = $('wf-artifact-dir').value.trim();
     try {
       if (!editingSlug) {
         const created = await api('/api/workstreams', {
           method: 'POST',
-          body: JSON.stringify({ title: $('wf-title').value.trim(), platforms, browserProfile, wakeAt, cadence, autonomy, monitor, artifactDir, goal: $('wf-goal').value.trim(), nextStep: $('wf-next').value.trim() }),
+          body: JSON.stringify({ title: $('wf-title').value.trim(), platforms, browserProfile, wakeAt, cadence, autonomy, artifactDir, goal: $('wf-goal').value.trim(), nextStep: $('wf-next').value.trim() }),
         });
         if (created.workstream?.slug) selectedSlug = created.workstream.slug;
         showToast('已开设新工位');
       } else {
         await api(`/api/workstreams/${encodeURIComponent(editingSlug)}`, { method: 'PATCH', body: JSON.stringify({
-          revision: editingRevision, content: $('wf-content').value, title: $('wf-title').value.trim(), status: $('wf-status').value, platforms, browserProfile, wakeAt, cadence, autonomy, monitor, artifactDir }) });
+          revision: editingRevision, content: $('wf-content').value, title: $('wf-title').value.trim(), status: $('wf-status').value, platforms, browserProfile, wakeAt, cadence, autonomy, artifactDir }) });
         showToast('工位计划已保存');
       }
       $('work-dialog').close();

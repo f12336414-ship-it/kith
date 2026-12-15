@@ -6,7 +6,7 @@ import { targetKey } from './permission-match.js';
 import { ApprovalTickets } from './approval-tickets.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { EventBusPort } from '../contracts/events.js';
-import type { ApprovalRepo, NotifierPort, TaskRepo } from '../contracts/ports.js';
+import type { ApprovalRepo, NotifierPort, SchedulerControlState, TaskRepo } from '../contracts/ports.js';
 import type { ApprovalRecord } from '../contracts/runtime-types.js';
 import type { PermissionDecision, PermissionRequest, TaskRecord } from '../contracts/types.js';
 import { type PermissionVerdict, internalToolName } from './permission-policy.js';
@@ -37,6 +37,8 @@ export class TaskApprovalGate {
   private readonly turns = new Map<string, Promise<void>>();
   private readonly tickets: ApprovalTickets;
   private activeTaskLookup?: (taskId: string) => ActiveTaskContext | undefined;
+  private getControlState?: () => SchedulerControlState;
+  private isStopping?: () => boolean;
   private disposed = false;
 
   constructor(
@@ -57,6 +59,10 @@ export class TaskApprovalGate {
   bindActiveTaskLookup(lookup: (taskId: string) => ActiveTaskContext | undefined): void {
     this.activeTaskLookup = lookup;
   }
+  bindSchedulerControl(getControlState: () => SchedulerControlState, isStopping: () => boolean): void {
+    this.getControlState = getControlState;
+    this.isStopping = isStopping;
+  }
   getTaskSignal(taskId: string | undefined): AbortSignal | undefined {
     return taskId ? this.activeTaskLookup?.(taskId)?.signal : undefined;
   }
@@ -64,10 +70,11 @@ export class TaskApprovalGate {
   async runTaskTool(id: string, tool: InternalToolName, input: Record<string, unknown>,
     run: (signal: AbortSignal) => Promise<unknown>): Promise<unknown> {
     const signal = this.getTaskSignal(id);
-    if (!signal || signal.aborted) throw new Error('Requires an active task');
+    if (!signal || signal.aborted || this.isStopping?.()) throw new Error('Requires an active task');
     const resultApproval = await this.authorizeToolCall(id, tool, input);
     if (!resultApproval.approved) throw new Error(resultApproval.reason);
     try {
+      if (this.isStopping?.()) throw new Error('Scheduler stopped');
       signal.throwIfAborted();
       const result = await run(signal);
       resultApproval.completed?.();
@@ -131,6 +138,9 @@ export class TaskApprovalGate {
   listPending() { return this.queue.listPending(); }
 
   resolve(id: string, decision: 'approved' | 'denied', reason?: string, grant?: Grant): ApprovalRecord | null {
+    if (decision === 'approved' && (this.isStopping?.() || this.getControlState?.().state === 'stopped')) {
+      throw new Error('系统处于急停状态，旧审批不可放行；请先恢复自动运行。');
+    }
     return this.queue.resolve(id, decision, reason, grant);
   }
 
@@ -160,8 +170,10 @@ export class TaskApprovalGate {
     };
   }
   private isAvailable(active: ActiveTaskContext): boolean {
-    if (this.disposed || active.signal?.aborted || active.acceptingTools === false ||
+    if (this.disposed || this.isStopping?.() || active.signal?.aborted || active.acceptingTools === false ||
         this.activeTaskLookup?.(active.task.id)?.acceptingTools === false) return false;
+    const ctrl = this.getControlState?.();
+    if (ctrl && (ctrl.state === 'stopped' || (active.task.stopGeneration ?? 0) !== ctrl.stopGeneration)) return false;
     const status = this.taskRepo.getById(active.task.id)?.status;
     return status === 'running' || status === 'waiting_approval';
   }

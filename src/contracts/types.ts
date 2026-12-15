@@ -1,4 +1,5 @@
 import type { ModelPin } from './model-types.js';
+import type { TaskCapabilityCeiling, TaskTrustedOrigin } from './task-control-types.js';
 export type ChatRole = 'user' | 'assistant' | 'system';
 
 export type EffortTier = 'low' | 'medium' | 'high';
@@ -64,6 +65,10 @@ export interface TaskRecord {
   checkpointJson?: string;
   deliveryStatus?: 'pending' | 'delivered';
   receipt?: TaskReceipt;
+  originKind?: TaskTrustedOrigin;
+  parentTaskId?: string;
+  stopGeneration?: number;
+  capabilityCeiling?: TaskCapabilityCeiling;
   createdAt: string;
   updatedAt: string;
 }

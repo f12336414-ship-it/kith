@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import { targetsLocalControl } from '../kernel/local-control.js';
 import { RULES, INTERNAL_TOOLS, type ApprovalPolicy, type Rule, type RuleMatch, type PermissionFacts, type InternalToolName } from '../contracts/permissions.js';
 import { matchPermissions } from './permission-match.js';
 import { operationTarget, platformId, reserveRule, type ActionLookup } from './permission-target.js';
+import { resolveMonitorCommand } from './workstream-protocol.js';
 import type { PermissionRequest } from '../contracts/types.js';
 import { projectSlug } from '../kernel/project-slug.js';
 import { isNativeShell, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
@@ -133,22 +135,24 @@ export interface PermissionContext {
   fullWorkstream?: boolean;
   limited?: boolean;
   readOnly?: boolean;
+  denyPlatformWrites?: boolean;
   monitorProbe?: boolean;
   monitorPlatform?: string;
   lookup?: ActionLookup;
 }
 
-const BUILTIN_PUBLIC_MONITORS = new Set([
-  'monitors/blog-csdn-comments.mjs',
-  'monitors/blog-juejin-comments.mjs',
-  'monitors/blog-cnblogs-comments.mjs',
-]);
-const MONITOR_CMD_RE = /^\[ -f "\/work\/tools\/([a-zA-Z0-9._/-]+)" \] && (?:node|python3|sh) "\/work\/tools\/\1"$/;
-function isRegisteredMonitorCommand(req: PermissionRequest): boolean {
+function isVerifiedRegisteredMonitor(req: PermissionRequest, policy?: ApprovalPolicy, scopeId?: string): boolean {
   const raw = req.rawInput && typeof req.rawInput === 'object' ? (req.rawInput as Record<string, unknown>) : null;
-  if (!raw || typeof raw.command !== 'string') return false;
-  const m = MONITOR_CMD_RE.exec(raw.command.trim());
-  return Boolean(m && BUILTIN_PUBLIC_MONITORS.has(m[1]));
+  const mon = raw?.monitorScript as { path?: unknown; sha256?: unknown; content?: unknown } | undefined;
+  if (!mon || typeof mon.path !== 'string' || typeof mon.sha256 !== 'string') return false;
+  const reg = policy?.registeredMonitors?.find((r) => r.path === mon.path && r.sha256 === mon.sha256);
+  if (!reg) return false;
+  if (reg.scopeId && scopeId && reg.scopeId !== scopeId) return false;
+  if (raw?.allowNetwork && !reg.allowNetwork) return false;
+  if (typeof mon.content === 'string' && createHash('sha256').update(mon.content).digest('hex') !== reg.sha256) return false;
+  const cmd = typeof raw?.command === 'string' ? raw.command.trim() : '';
+  const expected = resolveMonitorCommand(mon.path);
+  return Boolean(expected && cmd === expected.command);
 }
 export interface PermissionVerdict extends RuleMatch {
   reason: string | null;
@@ -166,7 +170,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   }
   function evaluate(items: { rule: Rule; reason: string }[], effect: boolean, name?: InternalToolName): PermissionVerdict {
     const facts = { ...target, rules: [...new Set(items.map(row => row.rule))],
-      full: ctx.fullWorkstream, limited: ctx.limited, readOnly: ctx.readOnly };
+      full: ctx.fullWorkstream, limited: ctx.limited, readOnly: ctx.readOnly, denyPlatformWrites: ctx.denyPlatformWrites };
     const match = matchPermissions(facts, ctx.policy);
     const detail = items.find(item => item.rule === match.rule)!.reason;
     return { ...match, facts, effect, detail, reason: match.decision === 'allow' ? null : detail, tool: name };
@@ -201,10 +205,10 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     }
     if (entry.access === 'guarded' && 'reason' in entry) {
       if (tool === 'kith_sandbox_exec' && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
-      if (tool === 'kith_sandbox_exec' && ctx.monitorProbe && isRegisteredMonitorCommand(req)) {
+      if (tool === 'kith_sandbox_exec' && ctx.monitorProbe && isVerifiedRegisteredMonitor(req, ctx.policy, ctx.scopeId)) {
         const sbxCheck = evaluate([{ rule: 'sandbox', reason: '沙箱策略已禁止执行' }], true, tool);
         if (sbxCheck.decision === 'deny') return sbxCheck;
-        return evaluate([{ rule: 'publicRead', reason: '定时只读巡检脚本' }], false, tool);
+        return evaluate([{ rule: 'publicRead', reason: '已登记只读巡检脚本' }], false, tool);
       }
       const network = tool === 'kith_sandbox_exec' && raw?.allowNetwork;
       return decide(category, entry.reason + (network ? '（启用网络）' : ''), tool);
@@ -253,8 +257,8 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
       const managedBrowser = (parsed.server === 'browser-use' || parsed.server === 'playwright') && parsed.tool.startsWith('browser_');
       if (managedBrowser) {
         if (isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
-        if (ctx.scopeId === 'ws:discovery' && !isDiscoveryReadOnlyBrowser(parsed.tool)) {
-          return decide('protected', '探索工位仅允许只读浏览操作');
+        if ((ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites) && !isDiscoveryReadOnlyBrowser(parsed.tool)) {
+          return decide('protected', '仅预览或只读任务禁止页面写入操作');
         }
         if (danger) return decide(danger.rule, danger.reason);
         return decide('action', '');
@@ -277,8 +281,8 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     return evaluate(checks, checks.some(check => check.rule !== 'shellRead'));
   }
   const tailParsed = parseToolIdentifier(req.toolName);
-  if (ctx.scopeId === 'ws:discovery' && tailParsed?.tool.startsWith('browser_') && !isDiscoveryReadOnlyBrowser(tailParsed.tool)) {
-    return decide('protected', '探索工位仅允许只读浏览操作');
+  if ((ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites) && tailParsed?.tool.startsWith('browser_') && !isDiscoveryReadOnlyBrowser(tailParsed.tool)) {
+    return decide('protected', '仅预览或只读任务禁止页面写入操作');
   }
   return fileChange ? decide('workspaceWrite', '工作区内文件变更') : decide('action', '');
 }

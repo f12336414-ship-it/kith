@@ -118,7 +118,8 @@ export class ExternalActionGuard {
     if (!platform || !account || !actionType || !input.content.trim()) {
       throw new Error('platform, account, actionType, and non-empty content are required.');
     }
-    const targetKey = normalizeExternalTargetKey(platform, actionType, input.targetKey, input.targetHint);
+    const publishIntentId = input.publishIntentId?.trim().toLowerCase() || undefined;
+    const targetKey = normalizeExternalTargetKey(platform, actionType, input.targetKey ?? (publishIntentId ? `intent:${publishIntentId}` : undefined), input.targetHint);
     return this.deps.repo.reserve({
       id: `act_${randomUUID().slice(0, 12)}`,
       taskId: input.taskId,
@@ -130,18 +131,33 @@ export class ExternalActionGuard {
       title: input.title ? redactSecrets(input.title.trim()).slice(0, 200) : undefined,
       targetHint: input.targetHint ? redactSecrets(input.targetHint.trim()).slice(0, 200) : undefined,
       targetKey,
+      publishIntentId,
     });
   }
 
-  finish(input: ExternalActionFinishInput, owner: {taskId: string; scopeId: string}, expected: 'reserved' | 'uncertain' = 'reserved') {
+  finish(
+    input: ExternalActionFinishInput,
+    owner: { taskId: string; scopeId: string },
+    expected: 'reserved' | 'uncertain' = 'reserved',
+    evidenceSource = 'runtime'
+  ) {
     const cleanNote = input.note ? redactSecrets(input.note).slice(0, 500) : undefined;
+    const extId = input.externalId?.trim() || undefined;
+    const extUrl = input.externalUrl?.trim() || undefined;
+    let nextStatus = input.status;
+    let effectiveNote = cleanNote;
+    if (evidenceSource === 'model_reported' && input.status === 'confirmed' && !extId && !extUrl) {
+      nextStatus = 'uncertain';
+      effectiveNote = `${cleanNote ? cleanNote + '；' : ''}缺少可核验的外部回执 ID 或链接，已保留待核实`.slice(0, 500);
+    }
     const action = this.deps.repo.finish({
       ...input,
-      externalUrl: input.externalUrl?.trim() || undefined,
-      externalId: input.externalId?.trim() || undefined,
-      note: cleanNote,
-    }, owner, expected);
-    if (action && input.status === 'uncertain') {
+      status: nextStatus,
+      externalUrl: extUrl,
+      externalId: extId,
+      note: effectiveNote,
+    }, owner, expected, evidenceSource);
+    if (action && nextStatus === 'uncertain') {
       void this.deps.notifier?.notify(
         '外部操作结果不确定',
         `${action.platform}:${action.account}${action.title ? `「${action.title.slice(0, 40)}」` : ''} 未能核验发布结果，已锁定防重，请人工检查线上后再处理。`,
@@ -184,11 +200,11 @@ export class ExternalActionGuard {
       sent = await sendFn();
     } catch (err) {
       // SMTP errors may arrive after server acceptance. Never infer safe replay from error text.
-      this.finish({ actionId: resv.actionId, status: 'uncertain', note: 'SMTP 未能核实发送结果' }, owner);
+      this.finish({ actionId: resv.actionId, status: 'uncertain', note: 'SMTP 未能核实发送结果' }, owner, 'reserved', 'adapter');
       throw err;
     }
     const status = sent.rejected?.length ? 'uncertain' : 'confirmed';
-    const result = this.finish({ actionId: resv.actionId, status, externalId: sent.messageId, note: 'SMTP ' + status }, owner);
+    const result = this.finish({ actionId: resv.actionId, status, externalId: sent.messageId, note: 'SMTP ' + status }, owner, 'reserved', 'adapter');
     if (!result.updated || status === 'uncertain') throw new Error('发送结果待核实，请勿重发');
     return sent;
   }

@@ -6,7 +6,7 @@ import { parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/contex
 import type { ConnectionQuotaSnapshot, ModelCatalog, ModelChoice, ModelConnection, ModelPin } from '../contracts/model-types.js';
 import type { ConnectionQuotaProbe, ExternalMcpPort, ModelEngineFactory, OAuthPort, SettingsPort, TaskRepo, UsageRepo } from '../contracts/ports.js';
 import type { WorkstreamRepo } from '../contracts/repo-ports.js';
-import { browserServers, resolveModel, taskPin } from './model-routing.js';
+import { browserServers, resolveFallbacks, resolveModel, taskPin } from './model-routing.js';
 import { ModelCooldownTracker } from './model-failover.js';
 import { EMPTY_CONNECTION_USAGE, ModelQuotaCache } from './model-quota-cache.js';
 import { inferWorkstreamMcpTags } from './workstream-protocol.js';
@@ -130,6 +130,7 @@ export class ModelService {
     let pin = resolveModel(models, 'task', scope, once);
     if (!once && this.cooldowns.isCoolingDown(pin.connectionId)) {
       const backup = this.cooldowns.selectBackupChoice(models, pin.connectionId, {
+        allowedFallbacks: resolveFallbacks(models, 'task', scope),
         requiresBrowser,
         hasBrowser: (c) => browserForProfile(browserServers(this.deps.mcps, c), configured).length > 0,
       });
@@ -155,6 +156,7 @@ export class ModelService {
     const slug = scopeId ? parseWorkstreamScopeSlug(scopeId) : null;
     const browserProfile = (slug && this.deps.workstreams.getBySlug(slug)?.browserProfile) || undefined;
     return this.cooldowns.selectBackupChoice(models, connectionId, {
+      allowedFallbacks: resolveFallbacks(models, 'task', scopeId),
       requiresBrowser,
       hasBrowser: (c) => browserForProfile(browserServers(this.deps.mcps, c), browserProfile).length > 0,
     });
@@ -271,13 +273,16 @@ export class ModelService {
     models.workstreams = {};
     for (const [slug, pair] of Object.entries(workstreams)) {
       if (!scopes.some(s => s.slug === slug)) throw new Error('工位已变更，请重新加载');
-      if (pair.chat || pair.task) models.workstreams[slug] = pair;
+      if (pair.chat || pair.task || pair.chatFallbacks?.length || pair.taskFallbacks?.length) models.workstreams[slug] = pair;
     }
     resolveModel(models, 'chat');
     resolveModel(models, 'task');
+    for (const fb of [...(defaults.chatFallbacks ?? []), ...(defaults.taskFallbacks ?? [])]) resolveModel(models, 'task', undefined, fb);
     for (const ws of scopes) {
-      resolveModel(models, 'chat', workstreamScopeId(ws.slug));
-      const task = resolveModel(models, 'task', workstreamScopeId(ws.slug));
+      const sid = workstreamScopeId(ws.slug);
+      resolveModel(models, 'chat', sid);
+      const task = resolveModel(models, 'task', sid);
+      for (const fb of [...resolveFallbacks(models, 'chat', sid), ...resolveFallbacks(models, 'task', sid)]) resolveModel(models, 'task', sid, fb);
       if (ws.requiresBrowser && !['archived', 'done'].includes(ws.status)) this.checkBrowser(models, task, ws.title, ws.browserProfile);
     }
     return this.commit(models);

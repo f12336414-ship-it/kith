@@ -11,8 +11,12 @@ export interface SystemSandboxRun {
 // Only the durable envelope enters the queue. The caller's signal and script stay in memory.
 export class SystemSandbox {
   private readonly pending = new Map<string, SystemSandboxRun>();
-  constructor(private readonly repo: Pick<TaskRepo, 'create'>, private readonly kick: () => void,
-    private readonly cancel: (id: string) => Promise<unknown>) {}
+  constructor(
+    private readonly repo: Pick<TaskRepo, 'create'>,
+    private readonly kick: () => void,
+    private readonly cancel: (id: string) => Promise<unknown>,
+    private readonly getStopGeneration: () => number = () => 0,
+  ) {}
 
   get(id: string) { return this.pending.get(id); }
   keys() { return this.pending.keys(); }
@@ -26,6 +30,7 @@ export class SystemSandbox {
       id, kind: 'system-sandbox', title: source === 'doctor' ? 'Sandbox health check' : 'Workstream monitor',
       scopeId: req.scopeId,
       status: 'queued', queueProfile: 'workspace', sideEffect: source !== 'monitor',
+      stopGeneration: this.getStopGeneration(),
       payloadJson: JSON.stringify({
         systemSource: source,
         ...(req.monitorPlatform ? { monitorPlatform: req.monitorPlatform } : {}),
