@@ -232,3 +232,26 @@ dialog#growth-detail { width: min(860px,94vw); }
   .growth-modal-body :is(td,th) { border: none; text-align: left; padding: 3px; }
   .growth-modal-body td[data-label]::before { content: attr(data-label) " "; color: var(--text-muted); }
 }
+.growth-discovery[hidden] { display: none; }
+.growth-discovery { display: grid; gap: 14px; }
+.disc-toolbar { padding: 14px 16px; display: grid; gap: 10px; }
+.disc-toolbar-top { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+.disc-sources-bar { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+.disc-source-pill { padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2, rgba(127,127,127,.08)); }
+.disc-source-pill.ok { border-color: color-mix(in srgb, #22c55e 45%, var(--border)); }
+.disc-source-pill.warn { border-color: color-mix(in srgb, #f59e0b 55%, var(--border)); }
+.disc-settings-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12.5px; }
+.disc-settings-form label { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.disc-sources-edit { grid-column: 1 / -1; flex-direction: column; align-items: stretch !important; }
+.disc-sources-edit textarea { width: 100%; font-family: monospace; font-size: 12px; }
+.disc-list { display: grid; gap: 12px; }
+.disc-card { padding: 14px 16px; display: grid; gap: 8px; }
+.disc-card-head { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
+.disc-card-head h4 { margin: 0 0 4px; font-size: 15px; }
+.disc-meta { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--text-muted); align-items: center; }
+.disc-badge, .disc-topic { padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); font-size: 11px; }
+.disc-id { font-size: 11px; color: var(--text-muted); }
+.disc-take, .disc-questions { margin: 0; font-size: 13px; line-height: 1.5; }
+.disc-facts { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--text-muted); }
+.disc-links { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; }
+.disc-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 4px; }

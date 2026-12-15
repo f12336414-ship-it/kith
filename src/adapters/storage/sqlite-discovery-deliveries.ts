@@ -1,0 +1,111 @@
+import { randomUUID } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import type {
+  DiscoveryDeliveryRecord,
+  DiscoveryDestinationKind,
+  ReserveDeliveryInput,
+  UpdateDeliveryPatch,
+} from '../../contracts/discovery-types.js';
+
+type Row = Record<string, unknown>;
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
+
+export function mapDeliveryRow(r: Row): DiscoveryDeliveryRecord {
+  return {
+    id: String(r.id), discoveryId: String(r.discovery_id), revision: Number(r.revision ?? 1),
+    destinationKind: String(r.destination_kind) as DiscoveryDestinationKind,
+    destinationTarget: String(r.destination_target), angleKey: str(r.angle_key),
+    status: String(r.status) as DiscoveryDeliveryRecord['status'],
+    messageId: str(r.message_id), taskId: str(r.task_id), externalId: str(r.external_id),
+    error: str(r.error), createdAt: String(r.created_at), updatedAt: String(r.updated_at),
+  };
+}
+
+export function reserveDiscoveryDelivery(
+  db: DatabaseSync,
+  input: ReserveDeliveryInput,
+): { record: DiscoveryDeliveryRecord; deduplicated: boolean } {
+  const angleKey = input.angleKey?.trim() || 'default';
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const hit = input.destinationKind === 'workstream_creation'
+      ? (db.prepare(
+          `SELECT * FROM discovery_deliveries
+           WHERE discovery_id = ? AND destination_target = ? AND COALESCE(angle_key, 'default') = ?
+             AND destination_kind = 'workstream_creation' LIMIT 1`
+        ).get(input.discoveryId, input.destinationTarget, angleKey) as Row | undefined)
+      : (db.prepare(
+          `SELECT * FROM discovery_deliveries
+           WHERE discovery_id = ? AND revision = ? AND destination_kind = ? AND destination_target = ? LIMIT 1`
+        ).get(input.discoveryId, input.revision, input.destinationKind, input.destinationTarget) as Row | undefined);
+    if (hit) {
+      db.exec('COMMIT;');
+      return { record: mapDeliveryRow(hit), deduplicated: true };
+    }
+    const id = `ddel_${randomUUID().slice(0, 12)}`;
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO discovery_deliveries (
+         id, discovery_id, revision, destination_kind, destination_target, angle_key,
+         status, message_id, task_id, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`
+    ).run(
+      id, input.discoveryId, input.revision, input.destinationKind, input.destinationTarget,
+      input.destinationKind === 'workstream_creation' ? angleKey : (input.angleKey ?? null),
+      input.messageId ?? null, input.taskId ?? null, now, now,
+    );
+    const created = db.prepare(`SELECT * FROM discovery_deliveries WHERE id = ?`).get(id) as Row;
+    db.exec('COMMIT;');
+    return { record: mapDeliveryRow(created), deduplicated: false };
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    throw err;
+  }
+}
+
+export function updateDiscoveryDelivery(
+  db: DatabaseSync,
+  id: string,
+  patch: UpdateDeliveryPatch,
+): DiscoveryDeliveryRecord | null {
+  const now = new Date().toISOString();
+  const res = db.prepare(
+    `UPDATE discovery_deliveries SET
+       status = ?, message_id = COALESCE(?, message_id), task_id = COALESCE(?, task_id),
+       external_id = COALESCE(?, external_id), error = COALESCE(?, error), updated_at = ?
+     WHERE id = ?`
+  ).run(patch.status, patch.messageId ?? null, patch.taskId ?? null, patch.externalId ?? null, patch.error ?? null, now, id);
+  if (Number(res.changes) === 0) return null;
+  const row = db.prepare(`SELECT * FROM discovery_deliveries WHERE id = ?`).get(id) as Row | undefined;
+  return row ? mapDeliveryRow(row) : null;
+}
+
+export function listDiscoveryDeliveries(
+  db: DatabaseSync,
+  opts: { discoveryId?: string; destinationKind?: DiscoveryDestinationKind; sinceIso?: string; limit?: number } = {},
+): DiscoveryDeliveryRecord[] {
+  const limit = Math.min(200, Math.max(1, opts.limit ?? 50));
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+  if (opts.discoveryId) { clauses.push('discovery_id = ?'); params.push(opts.discoveryId); }
+  if (opts.destinationKind) { clauses.push('destination_kind = ?'); params.push(opts.destinationKind); }
+  if (opts.sinceIso) { clauses.push('created_at >= ?'); params.push(opts.sinceIso); }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  params.push(limit);
+  return db.prepare(`SELECT * FROM discovery_deliveries ${where} ORDER BY created_at DESC LIMIT ?`)
+    .all(...params).map((r) => mapDeliveryRow(r as Row));
+}
+
+export function countDiscoverySharesSince(db: DatabaseSync, sinceIso: string): number {
+  const row = db.prepare(
+    `SELECT COUNT(DISTINCT discovery_id || ':' || revision) AS cnt
+     FROM discovery_deliveries
+     WHERE destination_kind = 'main_chat' AND status IN ('pending', 'accepted', 'read') AND created_at >= ?`
+  ).get(sinceIso) as { cnt?: number } | undefined;
+  return Number(row?.cnt ?? 0);
+}
+
+export function findDiscoveryIdByMessageId(db: DatabaseSync, messageId: string): string | null {
+  const row = db.prepare(`SELECT discovery_id FROM discovery_deliveries WHERE message_id = ? LIMIT 1`).get(messageId) as { discovery_id?: string } | undefined;
+  return row?.discovery_id ?? null;
+}

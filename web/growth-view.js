@@ -1,5 +1,6 @@
 import { breakdown, calendarWeek, dayDetail, stats, trend, usageTables } from './growth-usage.js';
 import { activityRequest, activityRow, timeline, visibleNotice } from './growth-feed.js';
+import { initGrowthDiscovery } from './growth-discovery.js';
 
 const $ = id => document.getElementById(id);
 const PAGE_SIZE = 8;
@@ -98,6 +99,16 @@ function setupSkillForm(save, onSaved) {
 }
 
 export function initGrowthView({ api, showToast, onUrgent, openDesk, refreshStatus, refreshMemory }) {
+  const discoveryCtrl = initGrowthDiscovery({ api, showToast, refreshStatus });
+  const overviewEls = [document.getElementById('usage-cards'), document.querySelector('.growth-charts'), document.getElementById('growth-feed')].filter(Boolean);
+  const discoveryEl = document.getElementById('growth-discovery');
+  choose('ops-tab', tab => {
+    const showDisc = tab === 'discovery';
+    if (discoveryEl) discoveryEl.hidden = !showDisc;
+    for (const el of overviewEls) el.hidden = showDisc;
+    if (inbox) inbox.hidden = showDisc || !records.some(r => r.pending);
+    if (showDisc) void discoveryCtrl.refresh();
+  });
   const list = $('growth-feed-list'), inbox = $('growth-inbox'), more = $('growth-more');
   const pending = new Set();
   let records = [], visible = [], filter = 'all', pageSize = PAGE_SIZE, request = 0;
@@ -125,7 +136,7 @@ export function initGrowthView({ api, showToast, onUrgent, openDesk, refreshStat
 
   async function refreshActivity() {
     const version = ++request;
-    const [{ items = [] }, { runs = [] }] = await Promise.all([api('/api/proactive'),api('/api/evolution')]);
+    const [{ items = [] }, { runs = [] }] = await Promise.all([api('/api/proactive'), api('/api/evolution'), discoveryCtrl.refresh().catch(() => null)]);
     if (version !== request) return;
     onUrgent(items.filter(i => visibleNotice(i.status) && i.urgency === 'urgent'));
     records = timeline(items,runs);

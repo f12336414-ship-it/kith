@@ -45,6 +45,7 @@ export interface ToolHandlerDeps {
   monitorRepo?: MonitorPlanRepo;
   subscriptionRepo?: EventSubscriptionRepo;
   discoveryRepo?: DiscoveryRepo;
+  discoveryFeedback?: InternalToolHandlers['discoveryFeedback'];
   recordChatNotice?: (scopeId: string, text: string) => void;
   getActiveWorkstreamSlug?: () => string | undefined;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
@@ -277,6 +278,6 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
           },
         }
       : {}),
-    ...(deps.discoveryRepo ? createDiscoveryToolHandlers(deps.discoveryRepo, scope) : {}),
+    ...(deps.discoveryRepo ? createDiscoveryToolHandlers(deps.discoveryRepo, scope, deps.discoveryFeedback) : {}),
   };
 }

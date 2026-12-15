@@ -20,7 +20,9 @@ export function startBackgroundJobs(bus: EventBusPort, proactive: ProactiveEngin
   const ticks = setInterval(() => {
     check();
     void runtime.tickMonitors().catch(() => console.warn('[kith] Monitor tick deferred'));
-    void discovery?.collectDueSources().catch(() => console.warn('[kith] Discovery collect deferred'));
+    void discovery?.collectDueSources()
+      .then(() => discovery?.deliverSelectedShares())
+      .catch(() => console.warn('[kith] Discovery collect deferred'));
   }, 60_000);
   maintenance.unref();
   ticks.unref();

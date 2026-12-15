@@ -40,6 +40,7 @@ export interface ChatLaneDeps {
   getDynamicCapabilities?: () => CapabilityDescriptor[];
   getChatExternalMcps?: () => AcpMcpServerConfig[];
   getPersona?: () => PersonaSettings | undefined;
+  resolveDiscoveryHint?: (userText: string, scopeId: string) => string | undefined;
 }
 
 export class ChatLane {
@@ -179,7 +180,8 @@ export class ChatLane {
       ensureCurrent();
       tracker.recordStep('session', warmReused ? '复用温热会话' : '创建模型会话', sessStartMs, `${engine} · ${scopeId}`);
       const { persisted, historySuffix, promptSuffix } = persistChatAttachments(attachments, entry.handle.sessionId, userMsgId, this.deps.maintenance);
-      const turnInput = `${cleanInput}${promptSuffix}`;
+      const discoveryHint = !systemTrigger ? this.deps.resolveDiscoveryHint?.(cleanInput, scopeId) : undefined;
+      const turnInput = discoveryHint ? `${cleanInput}${promptSuffix}\n\n${discoveryHint}` : `${cleanInput}${promptSuffix}`;
       const recordContent = systemTrigger ? (historyContent || cleanInput.slice(0, 200)) : `${cleanInput}${historySuffix}`;
       if ((!taskId && !requestId) || !this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, createdAt: new Date().toISOString() });
 

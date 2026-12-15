@@ -51,6 +51,15 @@ export class CompositeNotifier implements NotifierPort {
     return targets;
   }
 
+  namedTargets(): Map<string, NotifierPort> {
+    const targets = new Map<string, NotifierPort>();
+    for (const notifier of this.notifiers) {
+      const id = notifier.destination?.();
+      if (id) targets.set(id, notifier);
+    }
+    return targets;
+  }
+
   async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal'): Promise<void> {
     const results = await Promise.allSettled([...this.targets().values()].map(n=>n.notify(title,body,urgency)));
     if (results.some(r=>r.status === 'rejected' || r.value === 'uncertain' || r.value === 'failed')) console.warn('[kith] Notification not confirmed');

@@ -240,7 +240,9 @@ export interface InternalToolHandlers {
   monitorSaveSubscription?: (input: import('./monitoring-types.js').UpsertSubscriptionInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; subscription: import('./monitoring-types.js').EventSubscriptionRecord }>;
   notifyUser?: (input: { title: string; body: string; urgency?: 'normal' | 'urgent' }, context?: ToolExecutionContext) => Promise<{ ok: boolean; noticeId?: string; detail: string }>;
   discoveryList?: (input: { status?: import('./discovery-types.js').DiscoveryStatus; limit?: number }) => Promise<{ items: import('./discovery-types.js').DiscoveryRecord[] }>;
+  discoveryDetail?: (input: { discoveryId: string }) => Promise<import('./discovery-types.js').DiscoveryDetail | null>;
   discoverySave?: (input: import('./discovery-types.js').UpsertDiscoveryResearchInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; discovery: import('./discovery-types.js').DiscoveryRecord | null }>;
+  discoveryFeedback?: (input: { discoveryId?: string; kind: import('./discovery-types.js').DiscoveryFeedbackKind; note?: string; sourceKey?: string }) => Promise<{ ok: boolean; feedback: import('./discovery-types.js').DiscoveryFeedbackRecord }>;
 }
 
 export interface CapabilityServerPort {
@@ -278,6 +280,7 @@ export interface SettingsPort {
 export interface NotifierPort {
   destination?(): string | undefined;
   targets?(): Map<string, NotifierPort>;
+  namedTargets?(): Map<string, NotifierPort>;
   notify(title: string, body: string, urgency?: 'normal' | 'urgent'): Promise<void | 'skipped' | 'uncertain' | 'failed'>;
 }
 

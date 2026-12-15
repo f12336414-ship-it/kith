@@ -4,9 +4,10 @@ import type {
   InternalToolSpec,
   UpsertDiscoveryResearchInput,
 } from '../../contracts/ports.js';
-import type { DiscoveryStatus } from '../../contracts/discovery-types.js';
+import type { DiscoveryFeedbackKind, DiscoveryStatus } from '../../contracts/discovery-types.js';
 
 const STATUS_VALUES = ['candidate', 'researching', 'ready', 'shared', 'archived', 'dismissed'] as const;
+const FEEDBACK_VALUES = ['more', 'less', 'bookmark', 'dismiss', 'block_source', 'dig_deeper', 'make_video', 'followup'] as const;
 
 export function createDiscoveryToolSpecs(handlers: InternalToolHandlers, defineTool: DefineToolFn): InternalToolSpec[] {
   const specs: InternalToolSpec[] = [];
@@ -23,6 +24,38 @@ export function createDiscoveryToolSpecs(handlers: InternalToolHandlers, defineT
         (p) => fn({
           status: typeof p.status === 'string' ? p.status as DiscoveryStatus : undefined,
           limit: typeof p.limit === 'number' ? p.limit : undefined,
+        }),
+      ),
+    );
+  }
+  if (handlers.discoveryDetail) {
+    const fn = handlers.discoveryDetail;
+    specs.push(
+      defineTool(
+        'kith_discovery_detail',
+        'Fetch full evidence, linked source URLs, facts, claims, and open questions for a discovery ID.',
+        { discoveryId: { type: 'string', min: 1 } },
+        (p) => fn({ discoveryId: String(p.discoveryId) }),
+      ),
+    );
+  }
+  if (handlers.discoveryFeedback) {
+    const fn = handlers.discoveryFeedback;
+    specs.push(
+      defineTool(
+        'kith_discovery_feedback',
+        'Record user preference or trigger follow-up action on a discovery item (more/less/bookmark/dismiss/block_source/dig_deeper).',
+        {
+          discoveryId: { type: 'string', optional: true },
+          kind: { type: 'enum', values: FEEDBACK_VALUES },
+          note: { type: 'string', optional: true },
+          sourceKey: { type: 'string', optional: true },
+        },
+        (p) => fn({
+          discoveryId: typeof p.discoveryId === 'string' ? p.discoveryId : undefined,
+          kind: p.kind as DiscoveryFeedbackKind,
+          note: typeof p.note === 'string' ? p.note : undefined,
+          sourceKey: typeof p.sourceKey === 'string' ? p.sourceKey : undefined,
         }),
       ),
     );

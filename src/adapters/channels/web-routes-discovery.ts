@@ -1,21 +1,30 @@
 import type {
   DiscoveryDetail,
+  DiscoveryFeedbackKind,
   DiscoveryRecord,
   DiscoverySettings,
   DiscoverySourceCursorRecord,
   DiscoveryStatus,
+  ShareTargetInfo,
 } from '../../contracts/discovery-types.js';
 import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface DiscoveryRoutesDeps {
   getSettings(): DiscoverySettings;
+  updateSettings?(patch: Partial<DiscoverySettings>): DiscoverySettings;
   listDiscoveries(query?: { status?: DiscoveryStatus; limit?: number }): DiscoveryRecord[];
   getDiscovery(id: string): DiscoveryDetail | null;
   listCursors(): DiscoverySourceCursorRecord[];
+  listShareTargets?(): ShareTargetInfo[];
   collectDueSources(nowMs?: number, sourceKey?: string): Promise<unknown>;
+  deliverSelectedShares?(nowMs?: number): Promise<unknown>;
+  applyFeedback?(input: { discoveryId?: string; kind: DiscoveryFeedbackKind; note?: string; sourceKey?: string }): unknown;
 }
 
 const VALID_STATUSES = new Set<DiscoveryStatus>(['candidate', 'researching', 'ready', 'shared', 'archived', 'dismissed']);
+const VALID_FEEDBACK = new Set<DiscoveryFeedbackKind>([
+  'more', 'less', 'bookmark', 'dismiss', 'block_source', 'dig_deeper', 'make_video', 'followup',
+]);
 
 export function createDiscoveryRoutes(deps: DiscoveryRoutesDeps): WebRouteModule {
   return {
@@ -33,7 +42,16 @@ export function createDiscoveryRoutes(deps: DiscoveryRoutesDeps): WebRouteModule
           items: deps.listDiscoveries({ status: rawStatus as DiscoveryStatus | undefined, limit }),
           cursors: deps.listCursors(),
           settings: deps.getSettings(),
+          shareTargets: deps.listShareTargets?.() ?? [],
         });
+        return true;
+      }
+
+      if (p === '/api/discovery/settings' && method === 'PUT') {
+        if (!deps.updateSettings) throw new HttpError(404, 'Settings update unavailable');
+        const body = await readJson();
+        const settings = deps.updateSettings(body as Partial<DiscoverySettings>);
+        sendJson(200, { ok: true, settings });
         return true;
       }
 
@@ -42,6 +60,26 @@ export function createDiscoveryRoutes(deps: DiscoveryRoutesDeps): WebRouteModule
         const sourceKey = typeof body.sourceKey === 'string' && body.sourceKey.trim() ? body.sourceKey.trim() : undefined;
         const results = await deps.collectDueSources(Date.now(), sourceKey);
         sendJson(200, { ok: true, results });
+        return true;
+      }
+
+      if (p === '/api/discovery/share' && method === 'POST') {
+        const result = await deps.deliverSelectedShares?.(Date.now()) ?? { shared: [] };
+        sendJson(200, { ok: true, result });
+        return true;
+      }
+
+      const fbMatch = /^\/api\/discovery\/([^/]+)\/feedback$/.exec(p);
+      if (fbMatch && method === 'POST') {
+        if (!deps.applyFeedback) throw new HttpError(404, 'Feedback handler unavailable');
+        const id = decodePathParam(fbMatch[1]);
+        const body = await readJson();
+        const kind = typeof body.kind === 'string' ? body.kind as DiscoveryFeedbackKind : undefined;
+        if (!kind || !VALID_FEEDBACK.has(kind)) throw new HttpError(400, 'Invalid feedback kind');
+        const note = typeof body.note === 'string' ? body.note.slice(0, 200) : undefined;
+        const sourceKey = typeof body.sourceKey === 'string' ? body.sourceKey.slice(0, 80) : undefined;
+        const res = deps.applyFeedback({ discoveryId: id, kind, note, sourceKey });
+        sendJson(200, { ok: true, ...(typeof res === 'object' && res ? res : { result: res }) });
         return true;
       }
 

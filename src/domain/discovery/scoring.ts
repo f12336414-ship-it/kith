@@ -42,17 +42,19 @@ export function scoreDiscoveryCandidate(input: {
   }
 
   const topics = new Set((input.topics ?? []).map((t) => t.toLowerCase()));
+  let prefDelta = 0;
   for (const fb of personal) {
     const matchesItem = Boolean(input.discoveryId && fb.discoveryId === input.discoveryId);
     const matchesTopic = Boolean(fb.note && topics.has(fb.note.trim().toLowerCase()));
     if (!matchesItem && !matchesTopic) continue;
     if (fb.kind === 'bookmark' || fb.kind === 'dig_deeper' || fb.kind === 'make_video' || fb.kind === 'followup') {
-      score += 18;
+      prefDelta += 18;
     } else if (fb.kind === 'more') {
-      score += 12 * Math.max(1, fb.value);
+      prefDelta += 12 * Math.min(3, Math.max(1, fb.value));
     } else if (fb.kind === 'less') {
-      score -= 18 * Math.max(1, fb.value);
+      prefDelta -= 18 * Math.min(2, Math.max(1, fb.value));
     }
   }
+  score += Math.max(-36, Math.min(36, prefDelta));
   return Math.max(-100, Math.min(100, Math.round(score)));
 }

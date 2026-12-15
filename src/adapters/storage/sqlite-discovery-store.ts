@@ -1,21 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
-  CommitDiscoveryBatchInput,
-  CommitDiscoveryBatchResult,
-  DiscoveryDeliveryRecord,
-  DiscoveryDetail,
-  DiscoveryFeedbackKind,
-  DiscoveryFeedbackRecord,
-  DiscoveryFeedbackScope,
-  DiscoveryRecord,
-  DiscoveryRepo,
-  DiscoverySourceCursorRecord,
-  DiscoverySourceItemRecord,
-  DiscoverySourceKind,
-  DiscoveryStatus,
-  UpsertDiscoveryResearchInput,
+  CommitDiscoveryBatchInput, CommitDiscoveryBatchResult, DiscoveryDeliveryRecord, DiscoveryDestinationKind,
+  DiscoveryDetail, DiscoveryFeedbackKind, DiscoveryFeedbackRecord, DiscoveryFeedbackScope, DiscoveryRecord,
+  DiscoveryRepo, DiscoverySourceCursorRecord, DiscoverySourceItemRecord, DiscoverySourceKind, DiscoveryStatus,
+  ReserveDeliveryInput, UpdateDeliveryPatch, UpsertDiscoveryResearchInput,
 } from '../../contracts/discovery-types.js';
+import {
+  countDiscoverySharesSince, findDiscoveryIdByMessageId, listDiscoveryDeliveries,
+  mapDeliveryRow, reserveDiscoveryDelivery, updateDiscoveryDelivery,
+} from './sqlite-discovery-deliveries.js';
 
 type Row = Record<string, unknown>;
 const parseArr = (raw: unknown): string[] => {
@@ -59,17 +53,6 @@ function mapItem(r: Row): DiscoverySourceItemRecord {
     author: str(r.author), summary: String(r.summary), publishedAt: str(r.published_at),
     fetchedAt: String(r.fetched_at), rawJson: String(r.raw_json ?? '{}'),
     discoveryId: String(r.discovery_id), status: (str(r.status) ?? 'active') as 'active' | 'ignored',
-  };
-}
-
-function mapDelivery(r: Row): DiscoveryDeliveryRecord {
-  return {
-    id: String(r.id), discoveryId: String(r.discovery_id), revision: Number(r.revision ?? 1),
-    destinationKind: String(r.destination_kind) as DiscoveryDeliveryRecord['destinationKind'],
-    destinationTarget: String(r.destination_target), angleKey: str(r.angle_key),
-    status: String(r.status) as DiscoveryDeliveryRecord['status'],
-    messageId: str(r.message_id), taskId: str(r.task_id), externalId: str(r.external_id),
-    error: str(r.error), createdAt: String(r.created_at), updatedAt: String(r.updated_at),
   };
 }
 
@@ -206,7 +189,7 @@ export class SqliteDiscoveryStore implements DiscoveryRepo {
     const row = this.db.prepare(`SELECT * FROM discovery_records WHERE id = ?`).get(id) as Row | undefined;
     if (!row) return null;
     const items = this.db.prepare(`SELECT * FROM discovery_items WHERE discovery_id = ? ORDER BY fetched_at DESC`).all(id).map((r) => mapItem(r as Row));
-    const deliveries = this.db.prepare(`SELECT * FROM discovery_deliveries WHERE discovery_id = ? ORDER BY created_at DESC`).all(id).map((r) => mapDelivery(r as Row));
+    const deliveries = this.db.prepare(`SELECT * FROM discovery_deliveries WHERE discovery_id = ? ORDER BY created_at DESC`).all(id).map((r) => mapDeliveryRow(r as Row));
     const feedback = this.db.prepare(`SELECT * FROM discovery_feedback WHERE discovery_id = ? ORDER BY created_at DESC`).all(id).map((r) => mapFeedback(r as Row));
     return { discovery: mapDiscovery(row), items, deliveries, feedback };
   }
@@ -252,5 +235,22 @@ export class SqliteDiscoveryStore implements DiscoveryRepo {
       return this.db.prepare(`SELECT * FROM discovery_feedback WHERE scope = ? ORDER BY created_at DESC LIMIT ?`).all(opts.scope, limit).map((r) => mapFeedback(r as Row));
     }
     return this.db.prepare(`SELECT * FROM discovery_feedback ORDER BY created_at DESC LIMIT ?`).all(limit).map((r) => mapFeedback(r as Row));
+  }
+
+  reserveDelivery(input: ReserveDeliveryInput): { record: DiscoveryDeliveryRecord; deduplicated: boolean } {
+    return reserveDiscoveryDelivery(this.db, input);
+  }
+  updateDelivery(id: string, patch: UpdateDeliveryPatch): DiscoveryDeliveryRecord | null {
+    return updateDiscoveryDelivery(this.db, id, patch);
+  }
+  listDeliveries(opts?: { discoveryId?: string; destinationKind?: DiscoveryDestinationKind; sinceIso?: string; limit?: number }): DiscoveryDeliveryRecord[] {
+    return listDiscoveryDeliveries(this.db, opts);
+  }
+  countSharesSince(sinceIso: string): number {
+    return countDiscoverySharesSince(this.db, sinceIso);
+  }
+  findDiscoveryByMessageId(messageId: string): DiscoveryDetail | null {
+    const id = findDiscoveryIdByMessageId(this.db, messageId);
+    return id ? this.getDiscovery(id) : null;
   }
 }

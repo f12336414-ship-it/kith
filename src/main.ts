@@ -139,18 +139,24 @@ async function bootstrap(): Promise<void> {
   );
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
+  const discovery = new DiscoveryService({
+    repo: storage.discovery,
+    getSettings: () => settings.get().discovery ?? DEFAULT_DISCOVERY_SETTINGS,
+    collectors: createDefaultDiscoveryCollectors({ getSecret: (k) => secrets.get(k), isPaidApisEnabled: () => Boolean(settings.get().discovery?.paidApisEnabled) }),
+    messageRepo: storage.messages, eventBus, notifier,
+    invalidateChatScope: (s) => invalidateChatScope?.(s),
+    dispatchResearchTask: (input) => tasks.dispatchTask(input),
+  });
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
       workspaceDir: WORKSPACE_DIR, workstreams, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
-      cancelTask: (id, caller) => taskLane.cancelTask(id, caller),
-      reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
-      email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions, discoveryRepo: storage.discovery, recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
+      cancelTask: (id, caller) => taskLane.cancelTask(id, caller), reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
+      email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions,
+      discoveryRepo: storage.discovery, discoveryFeedback: (i) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'user' }) }),
+      recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
-    }), {
-      workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier,
-      proxyUrl: () => settings.get().network.proxyUrl,
-      run: (id, tool, input, fn) => approvalGate.runTaskTool(id, tool, input, fn),
-    }
+    }),
+    { workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier, proxyUrl: () => settings.get().network.proxyUrl, run: (id, tool, input, fn) => approvalGate.runTaskTool(id, tool, input, fn) },
   );
   const mcpServer = new KithMcpServer(internalToolSpecs);
   await mcpServer.start();
@@ -170,6 +176,7 @@ async function bootstrap(): Promise<void> {
       buildDynamicCapabilities({ externalMcps, skillLoader, localTools, settings, secrets }),
     getChatExternalMcps: () => externalMcps.getServersForLane('chat'),
     getPersona: () => settings.get().persona,
+    resolveDiscoveryHint: (t, s) => (s === 'main' ? discovery.resolveChatContext(t) : undefined),
   });
   invalidateChatScope = (s) => chatLane.invalidateScope(s);
 
@@ -192,14 +199,9 @@ async function bootstrap(): Promise<void> {
   const { qqBotChannel, qqQrBind, weixinChannel } = createImChannels({
     workspaceDir: WORKSPACE_DIR, settings, secrets, stopActive: () => chatLane.stopActive('main'),
     sendMessage: (text, requestId) => chatLane.sendMessage(text, { scopeId: 'main', requestId }),
-    tryHandleApproval: createImApprovalHandler({
-      listPending: () => storage.approvals.listPending(),
-      resolveApproval: (id, d, r) => taskLane.resolveApproval(id, d, r),
-      recordChatNotice,
-    }),
+    tryHandleApproval: createImApprovalHandler({ listPending: () => storage.approvals.listPending(), resolveApproval: (id, d, r) => taskLane.resolveApproval(id, d, r), recordChatNotice }),
   });
-  notifier.add(qqBotChannel);
-  notifier.add(weixinChannel);
+  notifier.add(qqBotChannel); notifier.add(weixinChannel);
   taskCompletion.start();
   const authService = new AuthService({
     settings, secrets, oauth: oauthManager,
@@ -226,29 +228,19 @@ async function bootstrap(): Promise<void> {
   workstreamRuntime.recoverInterruptedOnStartup();
   taskLane.kick();
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
-  const discovery = new DiscoveryService({
-    repo: storage.discovery,
-    getSettings: () => settings.get().discovery ?? DEFAULT_DISCOVERY_SETTINGS,
-    collectors: createDefaultDiscoveryCollectors({ getSecret: (k) => secrets.get(k), isPaidApisEnabled: () => Boolean(settings.get().discovery?.paidApisEnabled) }),
-  });
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); }); signalWatcher.start();
   const stopJobs = startBackgroundJobs(eventBus, proactive, workstreamRuntime, storage, discovery);
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
   routes.push(
     createChatTaskRoutes({
-      chat: chatLane,
+      chat: chatLane, loginPrompts,
       tasks: {
-        listProgressTasks: () => storage.tasks.listProgressTasks(),
-        listTasks: (l) => tasks.listTasks(l), dispatchTask: (i, once) => tasks.dispatchTask(i, once),
-        cancelTask: (id) => taskLane.cancelTask(id),
+        listProgressTasks: () => storage.tasks.listProgressTasks(), listTasks: (l) => tasks.listTasks(l),
+        dispatchTask: (i, once) => tasks.dispatchTask(i, once), cancelTask: (id) => taskLane.cancelTask(id),
         getTaskTrace: (id) => { const t = tasks.inspectTask(id); return t ? workstreamActivity.readTaskTrace(t) : null; },
       },
       approvals: { listPending: () => approvalGate.listPending(), resolve: async (...args) => approvalGate.resolve(...args) },
-      emergencyStopAll: async () => {
-        const [cancelledTasks, chat] = await Promise.all([taskLane.emergencyStopAll(), chatLane.stopActive()]);
-        return { stoppedChat: chat.stopped, cancelledTasks };
-      },
-      loginPrompts,
+      emergencyStopAll: async () => { const [cancelledTasks, chat] = await Promise.all([taskLane.emergencyStopAll(), chatLane.stopActive()]); return { stoppedChat: chat.stopped, cancelledTasks }; },
     }),
     createKnowledgeRoutes({
       memory, skills: skillLoader, artifacts: storage.artifacts,
@@ -262,7 +254,13 @@ async function bootstrap(): Promise<void> {
     createOpsRoutes({ proactive, evolution, billing, getStatus, maintenance: storage.maintenance, archive: storage.archive, doctor, backup, observability, observabilityUi }),
     createModelRoutes(models),
     createMonitoringRoutes({ monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, getDetail: (s) => workstreams.getWorkstreamDetail(s), runPlanNow: (id) => workstreamRuntime.runMonitorPlanNow(id) }),
-    createDiscoveryRoutes({ getSettings: () => discovery.getSettings(), listDiscoveries: (q) => discovery.listDiscoveries(q), getDiscovery: (id) => discovery.getDiscovery(id), listCursors: () => discovery.listCursors(), collectDueSources: (n, k) => discovery.collectDueSources(n, k) }),
+    createDiscoveryRoutes({
+      getSettings: () => discovery.getSettings(), updateSettings: (patch) => settings.update({ discovery: { ...discovery.getSettings(), ...patch } }).discovery!,
+      listDiscoveries: (q) => discovery.listDiscoveries(q), getDiscovery: (id) => discovery.getDiscovery(id),
+      listCursors: () => discovery.listCursors(), listShareTargets: () => discovery.listShareTargets(),
+      collectDueSources: (n, k) => discovery.collectDueSources(n, k), deliverSelectedShares: (n) => discovery.deliverSelectedShares(n),
+      applyFeedback: (i) => discovery.recordFeedback({ ...i, scope: 'user' }),
+    }),
     createAuthSettingsRoutes({
       settings, auth: authService, externalMcps, localTools, previewPolicy: (...args) => review.preview(...args),
       updateSettings: patch => updateRuntimeSettings(patch, { settings, chatLane, signalWatcher, qqBotChannel, weixinChannel }),

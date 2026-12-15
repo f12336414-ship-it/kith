@@ -6,11 +6,13 @@ import { projectSlug } from '../kernel/project-slug.js';
 export function createDiscoveryToolHandlers(
   discoveryRepo: DiscoveryRepo,
   resolveScope: (ctx?: ToolExecutionContext) => string,
-): Pick<InternalToolHandlers, 'discoveryList' | 'discoverySave'> {
+  applyFeedback?: InternalToolHandlers['discoveryFeedback'],
+): Pick<InternalToolHandlers, 'discoveryList' | 'discoveryDetail' | 'discoverySave' | 'discoveryFeedback'> {
   return {
     discoveryList: async ({ status, limit }) => ({
       items: discoveryRepo.listDiscoveries({ status, limit }),
     }),
+    discoveryDetail: async ({ discoveryId }) => discoveryRepo.getDiscovery(discoveryId),
     discoverySave: async (input, ctx) => {
       if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
       const origin = resolveScope(ctx);
@@ -20,5 +22,6 @@ export function createDiscoveryToolHandlers(
       const discovery = discoveryRepo.upsertResearch(input);
       return { ok: Boolean(discovery), discovery };
     },
+    ...(applyFeedback ? { discoveryFeedback: applyFeedback } : {}),
   };
 }

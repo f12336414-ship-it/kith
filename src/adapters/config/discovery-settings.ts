@@ -32,6 +32,17 @@ function sanitizeSource(raw: unknown, idx: number): DiscoverySourceConfig | null
   };
 }
 
+function validTimezone(raw: unknown, fallback = 'Asia/Shanghai'): string {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  const tz = raw.trim();
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: tz }).format(new Date());
+    return tz;
+  } catch {
+    return fallback;
+  }
+}
+
 export function sanitizeDiscoverySettings(
   base: DiscoverySettings = DEFAULT_DISCOVERY_SETTINGS,
   patch?: Partial<DiscoverySettings>,
@@ -44,6 +55,11 @@ export function sanitizeDiscoverySettings(
   const sources = Array.isArray(patch.sources)
     ? patch.sources.map(sanitizeSource).filter((s): s is DiscoverySourceConfig => Boolean(s)).slice(0, 32)
     : structuredClone(base.sources);
+  const nextPrivateTarget = patch.privateShareTarget === undefined
+    ? base.privateShareTarget
+    : typeof patch.privateShareTarget === 'string' && patch.privateShareTarget.trim()
+      ? patch.privateShareTarget.trim().slice(0, 96)
+      : undefined;
   return {
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
     maxRoundsPerDay: num(patch.maxRoundsPerDay, base.maxRoundsPerDay, 1, 24),
@@ -53,14 +69,13 @@ export function sanitizeDiscoverySettings(
     maxSharesPerDay: num(patch.maxSharesPerDay, base.maxSharesPerDay, 0, 20),
     quietHoursStart: typeof patch.quietHoursStart === 'string' && HHMM_RE.test(patch.quietHoursStart.trim()) ? patch.quietHoursStart.trim() : base.quietHoursStart,
     quietHoursEnd: typeof patch.quietHoursEnd === 'string' && HHMM_RE.test(patch.quietHoursEnd.trim()) ? patch.quietHoursEnd.trim() : base.quietHoursEnd,
+    timezone: validTimezone(patch.timezone, base.timezone ?? 'Asia/Shanghai'),
     paidApisEnabled: patch.paidApisEnabled !== undefined ? Boolean(patch.paidApisEnabled) : base.paidApisEnabled,
     pauseCollect: patch.pauseCollect !== undefined ? Boolean(patch.pauseCollect) : base.pauseCollect,
     pauseShare: patch.pauseShare !== undefined ? Boolean(patch.pauseShare) : base.pauseShare,
     pauseCreate: patch.pauseCreate !== undefined ? Boolean(patch.pauseCreate) : base.pauseCreate,
     pausePublish: patch.pausePublish !== undefined ? Boolean(patch.pausePublish) : base.pausePublish,
-    ...(typeof patch.privateShareTarget === 'string' && patch.privateShareTarget.trim()
-      ? { privateShareTarget: patch.privateShareTarget.trim().slice(0, 64) }
-      : base.privateShareTarget ? { privateShareTarget: base.privateShareTarget } : {}),
+    ...(nextPrivateTarget ? { privateShareTarget: nextPrivateTarget } : {}),
     sources,
   };
 }

@@ -12,15 +12,28 @@ import type {
   DiscoverySourceCursorRecord,
   DiscoverySourceKind,
   DiscoveryStatus,
+  ShareTargetInfo,
   UpsertDiscoveryResearchInput,
 } from '../contracts/discovery-types.js';
+import type { EventBusPort } from '../contracts/events.js';
+import type { MessageRepo, NotifierPort } from '../contracts/ports.js';
+import type { DispatchTaskInput, DispatchTaskResult } from '../contracts/types.js';
 import { canonicalizeUrl, extractEntityKey } from '../domain/discovery/canonicalize.js';
 import { computeExplorationMix, scoreDiscoveryCandidate } from '../domain/discovery/scoring.js';
+import {
+  applyDiscoveryFeedback, deliverDiscoveryShares, listVerifiedPrivateShareTargets,
+  resolveChatDiscoveryContext, type ShareBatchResult, type ShareDeps,
+} from './discovery-share.js';
 
 export interface DiscoveryServiceDeps {
   repo: DiscoveryRepo;
   collectors: Partial<Record<DiscoverySourceKind, DiscoveryCollectorPort>>;
   getSettings: () => DiscoverySettings;
+  messageRepo?: Pick<MessageRepo, 'append' | 'getById' | 'listRecent'>;
+  eventBus?: Pick<EventBusPort, 'emit'>;
+  notifier?: Pick<NotifierPort, 'namedTargets'>;
+  invalidateChatScope?: (scopeId: string) => void;
+  dispatchResearchTask?: (input: DispatchTaskInput) => DispatchTaskResult;
 }
 
 export interface DiscoveryCollectSummary {
@@ -66,13 +79,32 @@ export class DiscoveryService {
 
   recordFeedback(input: {
     discoveryId?: string;
-    scope: DiscoveryFeedbackScope;
+    scope?: DiscoveryFeedbackScope;
     kind: DiscoveryFeedbackKind;
-    value?: number;
     note?: string;
     sourceKey?: string;
-  }): DiscoveryFeedbackRecord {
-    return this.deps.repo.recordFeedback(input);
+  }): { feedback: DiscoveryFeedbackRecord; discovery: DiscoveryRecord | null; taskId?: string } {
+    return applyDiscoveryFeedback(this.shareDeps(), input);
+  }
+
+  listShareTargets(): ShareTargetInfo[] {
+    return listVerifiedPrivateShareTargets(this.deps.notifier);
+  }
+
+  deliverSelectedShares(nowMs = Date.now()): Promise<ShareBatchResult> {
+    return deliverDiscoveryShares(this.shareDeps(), nowMs);
+  }
+
+  resolveChatContext(userText: string): string | undefined {
+    return resolveChatDiscoveryContext(this.shareDeps(), userText);
+  }
+
+  private shareDeps(): ShareDeps {
+    return {
+      repo: this.deps.repo, getSettings: this.deps.getSettings, messageRepo: this.deps.messageRepo,
+      eventBus: this.deps.eventBus, notifier: this.deps.notifier,
+      invalidateChatScope: this.deps.invalidateChatScope, dispatchResearchTask: this.deps.dispatchResearchTask,
+    };
   }
 
   private nextIso(cfg: DiscoverySourceConfig, failures: number, ok: boolean, nowMs: number): string {

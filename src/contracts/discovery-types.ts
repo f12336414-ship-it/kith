@@ -42,6 +42,7 @@ export interface DiscoverySettings {
   maxSharesPerDay: number;
   quietHoursStart: string;
   quietHoursEnd: string;
+  timezone?: string;
   paidApisEnabled: boolean;
   pauseCollect: boolean;
   pauseShare: boolean;
@@ -60,6 +61,7 @@ export const DEFAULT_DISCOVERY_SETTINGS: DiscoverySettings = {
   maxSharesPerDay: 3,
   quietHoursStart: '22:00',
   quietHoursEnd: '08:00',
+  timezone: 'Asia/Shanghai',
   paidApisEnabled: false,
   pauseCollect: false,
   pauseShare: false,
@@ -221,6 +223,29 @@ export interface UpsertDiscoveryResearchInput {
   bumpRevision?: boolean;
 }
 
+export interface ReserveDeliveryInput {
+  discoveryId: string;
+  revision: number;
+  destinationKind: DiscoveryDestinationKind;
+  destinationTarget: string;
+  angleKey?: string;
+  messageId?: string;
+  taskId?: string;
+}
+
+export interface UpdateDeliveryPatch {
+  status: DiscoveryDeliveryRecord['status'];
+  messageId?: string;
+  taskId?: string;
+  externalId?: string;
+  error?: string;
+}
+
+export interface ShareTargetInfo {
+  id: string;
+  label: string;
+}
+
 export interface DiscoveryRepo {
   commitSourceBatch(input: CommitDiscoveryBatchInput): CommitDiscoveryBatchResult;
   listDiscoveries(query?: { status?: DiscoveryStatus; limit?: number }): DiscoveryRecord[];
@@ -231,6 +256,11 @@ export interface DiscoveryRepo {
   getCursor(sourceKey: string): DiscoverySourceCursorRecord | null;
   listCursors(): DiscoverySourceCursorRecord[];
   upsertCursor(input: { sourceKey: string; source: DiscoverySourceKind; accountScope: string; enabled?: boolean; nextRunAt: string; configJson?: string }): DiscoverySourceCursorRecord;
+  reserveDelivery(input: ReserveDeliveryInput): { record: DiscoveryDeliveryRecord; deduplicated: boolean };
+  updateDelivery(id: string, patch: UpdateDeliveryPatch): DiscoveryDeliveryRecord | null;
+  listDeliveries(opts?: { discoveryId?: string; destinationKind?: DiscoveryDestinationKind; sinceIso?: string; limit?: number }): DiscoveryDeliveryRecord[];
+  countSharesSince(sinceIso: string): number;
+  findDiscoveryByMessageId(messageId: string): DiscoveryDetail | null;
 }
 
 export interface DiscoveryCollectorPort {
