@@ -250,7 +250,7 @@ export interface DiscoveryRepo {
   listDiscoveries(query?: { status?: DiscoveryStatus; limit?: number }): DiscoveryRecord[];
   getDiscovery(id: string): DiscoveryDetail | null;
   upsertResearch(input: UpsertDiscoveryResearchInput): DiscoveryRecord | null;
-  recordFeedback(input: { discoveryId?: string; scope: DiscoveryFeedbackScope; kind: DiscoveryFeedbackKind; value?: number; note?: string; sourceKey?: string }): DiscoveryFeedbackRecord;
+  recordFeedback(input: { discoveryId?: string; scope: DiscoveryFeedbackScope; kind: DiscoveryFeedbackKind; value?: number; note?: string; sourceKey?: string; createdAt?: string }): DiscoveryFeedbackRecord;
   listFeedback(opts?: { scope?: string; limit?: number }): DiscoveryFeedbackRecord[];
   getCursor(sourceKey: string): DiscoverySourceCursorRecord | null;
   listCursors(): DiscoverySourceCursorRecord[];

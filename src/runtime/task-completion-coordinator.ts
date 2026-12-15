@@ -8,7 +8,7 @@ export interface TaskCompletionCoordinatorDeps {
   outbox: Pick<TaskRepo, 'getById' | 'listPendingDeliveries' | 'ackDelivery'>;
   readArtifact?: (path: string) => string | null;
   deliverWorkerReceipt: (task: TaskRecord, receipt: TaskReceipt, rawOutput?: string) => void;
-  onReceiptSettled?: (receipt: TaskReceipt, rawOutput?: string) => void;
+  onReceiptSettled?: (receipt: TaskReceipt, rawOutput?: string, taskPayloadJson?: string) => void;
   recordScopeMirror?: (receipt: TaskReceipt, rawOutput?: string) => void;
   sendSystemFollowup: (prompt: string, historyContent: string, receipt: TaskReceipt) => Promise<unknown>;
   deliverFallback: (receipt: TaskReceipt, rawOutput?: string) => void;
@@ -127,7 +127,7 @@ export class TaskCompletionCoordinator {
     const ack = () => this.deps.outbox.ackDelivery(receipt.taskId);
     const settle = () => {
       const body = rawOutput ?? (receipt.artifactPath ? this.deps.readArtifact?.(receipt.artifactPath) ?? undefined : undefined);
-      this.deps.onReceiptSettled?.(receipt, body);
+      this.deps.onReceiptSettled?.(receipt, body, task?.payloadJson);
       return body;
     };
     const pushCompleted = (text?: string) => {

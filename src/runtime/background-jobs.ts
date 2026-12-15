@@ -21,6 +21,7 @@ export function startBackgroundJobs(bus: EventBusPort, proactive: ProactiveEngin
     check();
     void runtime.tickMonitors().catch(() => console.warn('[kith] Monitor tick deferred'));
     void discovery?.collectDueSources()
+      .then(() => discovery?.dispatchAutoResearchRound())
       .then(() => discovery?.deliverSelectedShares())
       .then(() => discovery?.dispatchAutoCreationHandoffs())
       .catch(() => console.warn('[kith] Discovery collect deferred'));

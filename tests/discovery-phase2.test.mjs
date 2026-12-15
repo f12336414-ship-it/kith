@@ -9,6 +9,7 @@ import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { createDefaultDiscoveryCollectors } from '../dist/adapters/signals/discovery-collectors.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js';
+import { selectCandidatesForResearchRound } from '../dist/domain/discovery/scoring.js';
 import { isQuietHours } from '../dist/domain/discovery/sharing.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
@@ -273,6 +274,98 @@ test('Phase 2: HTTP API routes and Growth Discovery UI escaping & controls', asy
       assert.doesNotMatch(gv, /button\.dataset\[attribute\]/);
       assert.ok(gv.indexOf("inbox = $('growth-inbox')") < gv.indexOf("choose('ops-tab'"));
       assert.match(gv, /inbox\.hidden\s*=\s*activeTab\s*===\s*'discovery'\s*\|\|\s*!count;/);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('Phase 2 auto-research: enforces 50/30/20 mix, yields when busy, respects daily caps/cooldowns, and recovers failed research', async () => {
+  await withTempWs(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    try {
+      const mkRec = (id, score, topics, extra = {}) => ({
+        id, entityKey: `url:https://example.com/${id}`, title: id, summary: id,
+        facts: [], claims: [], openQuestions: [], topics, sourceCount: 1, revision: 1, score,
+        status: 'candidate', shareEligible: false, creationEligible: false,
+        createdAt: `2026-12-15T01:0${id.slice(-1)}:00.000Z`, updatedAt: `2026-12-15T01:0${id.slice(-1)}:00.000Z`,
+        ...extra,
+      });
+      const mixPool = [
+        mkRec('k1', 60, ['agents']),
+        mkRec('k2', 55, ['agents']),
+        mkRec('k3', 50, ['agents']),
+        mkRec('l1', 45, ['rust'], { sourceCount: 2 }),
+        mkRec('l2', 42, ['go'], { sourceCount: 2 }),
+        mkRec('s1', 35, ['fpga']),
+        mkRec('s2', 30, ['compilers']),
+      ];
+      const mixPick = selectCandidatesForResearchRound({
+        candidates: mixPool,
+        feedback: [{ id: 'f1', scope: 'user', kind: 'more', value: 1, note: 'agents', createdAt: '2026-12-15T00:00:00.000Z' }],
+        maxCount: 5,
+      });
+      assert.equal(mixPick.length, 5);
+      assert.equal(mixPick.filter((p) => p.bucket === 'known').length, 3);
+      assert.equal(mixPick.filter((p) => p.bucket === 'followLeads').length, 1);
+      assert.equal(mixPick.filter((p) => p.bucket === 'serendipity').length, 1);
+
+      const tasks = new TaskStoreService(store.tasks, new EventBus(), undefined, store.approvals);
+      let busy = true;
+      const now0 = Date.parse('2026-12-15T02:00:00.000Z');
+      const cfg = { ...DEFAULT_DISCOVERY_SETTINGS, enabled: true, maxRoundsPerDay: 2, maxDeepReadPerRound: 2, maxRoundMinutes: 10, timezone: 'UTC' };
+      const fakeFetch = async () => new Response(JSON.stringify({
+        items: [
+          { id: 1, full_name: 'a/one', html_url: 'https://github.com/a/one', description: 'One', topics: ['agents'], pushed_at: '2026-12-15T01:00:00Z' },
+          { id: 2, full_name: 'b/two', html_url: 'https://github.com/b/two', description: 'Two', topics: ['rust'], pushed_at: '2026-12-15T01:10:00Z' },
+          { id: 3, full_name: 'c/three', html_url: 'https://github.com/c/three', description: 'Three', topics: ['go'], pushed_at: '2026-12-15T01:20:00Z' },
+          { id: 4, full_name: 'd/four', html_url: 'https://github.com/d/four', description: 'Four', topics: ['fpga'], pushed_at: '2026-12-15T01:30:00Z' },
+        ],
+      }), { status: 200 });
+      const makeSvc = () => new DiscoveryService({
+        repo: store.discovery,
+        getSettings: () => ({ ...cfg, sources: [{ key: 'gh', source: 'github', enabled: true, query: 'ai' }] }),
+        collectors: createDefaultDiscoveryCollectors({ fetchImpl: fakeFetch }),
+        dispatchResearchTask: (input) => tasks.dispatchTask(input),
+        isSystemBusy: () => busy,
+      });
+
+      const svc1 = makeSvc();
+      await svc1.collectDueSources(now0, { force: true });
+      assert.equal(svc1.dispatchAutoResearchRound(now0).skippedReason, 'busy');
+
+      busy = false;
+      const r1a = svc1.dispatchAutoResearchRound(now0);
+      assert.ok(r1a.dispatched);
+      assert.equal(r1a.dispatched.roundId, 'r1');
+      assert.equal(svc1.getDiscovery(r1a.dispatched.discoveryId).discovery.status, 'researching');
+
+      const r1b = svc1.dispatchAutoResearchRound(now0 + 60_000);
+      assert.ok(r1b.dispatched);
+      assert.equal(r1b.dispatched.roundId, 'r1');
+      assert.notEqual(r1b.dispatched.discoveryId, r1a.dispatched.discoveryId);
+
+      // Cooldown prevents starting r2 right after r1 fills maxDeepReadPerRound=2.
+      assert.equal(svc1.dispatchAutoResearchRound(now0 + 120_000).skippedReason, 'cooldown');
+
+      // Reopen a fresh DiscoveryService (simulating restart) after cooldown -> runs r2.
+      const svcRestarted = makeSvc();
+      const afterGap = now0 + 9 * 3_600_000;
+      const r2a = svcRestarted.dispatchAutoResearchRound(afterGap);
+      assert.equal(r2a.dispatched?.roundId, 'r2');
+
+      // Failed research task reverts stranded 'researching' back to 'candidate', while 24h guard prevents retry storm.
+      const failTask = tasks.inspectTask(r2a.dispatched.taskId);
+      assert.equal(svcRestarted.onTaskCompleted({
+        taskId: failTask.id, scopeId: 'ws:discovery', status: 'failed', summary: 'fetch error', finishedAt: new Date(afterGap + 5000).toISOString(),
+      }, '', failTask.payloadJson), true);
+      assert.equal(svcRestarted.getDiscovery(r2a.dispatched.discoveryId).discovery.status, 'candidate');
+
+      // After filling r2 (maxRoundsPerDay=2), further idle ticks hit daily_cap.
+      const r2b = svcRestarted.dispatchAutoResearchRound(afterGap + 60_000);
+      assert.equal(r2b.dispatched?.roundId, 'r2');
+      assert.notEqual(r2b.dispatched.discoveryId, r2a.dispatched.discoveryId);
+      assert.equal(svcRestarted.dispatchAutoResearchRound(afterGap + 9 * 3_600_000).skippedReason, 'daily_cap');
     } finally {
       store.close();
     }

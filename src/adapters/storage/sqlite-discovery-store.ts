@@ -223,9 +223,9 @@ export class SqliteDiscoveryStore implements DiscoveryRepo {
     return this.getDiscovery(input.discoveryId)?.discovery ?? null;
   }
 
-  recordFeedback(input: { discoveryId?: string; scope: DiscoveryFeedbackScope; kind: DiscoveryFeedbackKind; value?: number; note?: string; sourceKey?: string }): DiscoveryFeedbackRecord {
+  recordFeedback(input: { discoveryId?: string; scope: DiscoveryFeedbackScope; kind: DiscoveryFeedbackKind; value?: number; note?: string; sourceKey?: string; createdAt?: string }): DiscoveryFeedbackRecord {
     const id = `dfb_${randomUUID().slice(0, 12)}`;
-    const now = new Date().toISOString();
+    const now = input.createdAt ?? new Date().toISOString();
     this.db.prepare(
       `INSERT INTO discovery_feedback (id, discovery_id, scope, kind, value, note, source_key, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`

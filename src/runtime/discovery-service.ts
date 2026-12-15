@@ -24,6 +24,7 @@ import {
   dispatchAutoCreationHandoffs, handoffDiscoveryToCreation, onCreationTaskCompleted,
   reconcilePendingCreationDeliveries, reviewCreationDelivery, type CreationDeps, type CreationHandoffResult,
 } from './discovery-creation.js';
+import { dispatchAutoResearchRound, recoverFailedResearchTask, type AutoResearchResult } from './discovery-research.js';
 import {
   applyDiscoveryFeedback, deliverDiscoveryShares, listVerifiedPrivateShareTargets,
   resolveChatDiscoveryContext, type ShareBatchResult, type ShareDeps,
@@ -38,6 +39,7 @@ export interface DiscoveryServiceDeps {
   notifier?: Pick<NotifierPort, 'namedTargets'>;
   invalidateChatScope?: (scopeId: string) => void;
   dispatchResearchTask?: (input: DispatchTaskInput) => DispatchTaskResult;
+  isSystemBusy?: () => boolean;
   getWorkstreamAutonomy?: (slug: string) => string | undefined;
   dispatchCreationTask?: (input: DispatchTaskInput) => DispatchTaskResult;
   hashArtifact?: (relPath: string) => string | null;
@@ -110,12 +112,21 @@ export class DiscoveryService {
     return handoffDiscoveryToCreation(this.creationDeps(), input);
   }
 
+  dispatchAutoResearchRound(nowMs = Date.now()): AutoResearchResult {
+    return dispatchAutoResearchRound({
+      repo: this.deps.repo, getSettings: this.deps.getSettings,
+      dispatchResearchTask: this.deps.dispatchResearchTask, isSystemBusy: this.deps.isSystemBusy,
+    }, nowMs);
+  }
+
   dispatchAutoCreationHandoffs(): CreationHandoffResult[] {
     return dispatchAutoCreationHandoffs(this.creationDeps());
   }
 
-  onTaskCompleted(receipt: TaskReceipt, rawOutput?: string): boolean {
-    return onCreationTaskCompleted(this.creationDeps(), receipt, rawOutput);
+  onTaskCompleted(receipt: TaskReceipt, rawOutput?: string, taskPayloadJson?: string): boolean {
+    const recovered = recoverFailedResearchTask(this.deps.repo, receipt, taskPayloadJson);
+    const created = onCreationTaskCompleted(this.creationDeps(), receipt, rawOutput);
+    return recovered || created;
   }
 
   reviewCreationDelivery(input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string }) {

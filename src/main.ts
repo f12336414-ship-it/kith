@@ -127,7 +127,7 @@ async function bootstrap(): Promise<void> {
     workstreams,
     findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
   });
-  let invalidateChatScope: ((scopeId: string) => void) | undefined;
+  let invalidateChatScope: ((scopeId: string) => void) | undefined, isChatBusy = () => false;
   const recordChatNotice = createChatNoticeRecorder(storage.messages, s => invalidateChatScope?.(s));
   const review = new PermissionReview(storage, WORKSPACE_DIR);
   const approvalGate = new TaskApprovalGate(
@@ -145,8 +145,8 @@ async function bootstrap(): Promise<void> {
     collectors: createDefaultDiscoveryCollectors({ getSecret: (k) => secrets.get(k), isPaidApisEnabled: () => Boolean(settings.get().discovery?.paidApisEnabled), getProxyUrl: () => settings.get().network.proxyUrl }),
     messageRepo: storage.messages, eventBus, notifier,
     invalidateChatScope: (s) => invalidateChatScope?.(s), dispatchResearchTask: (input) => tasks.dispatchTask(input),
-    getWorkstreamAutonomy: (s) => storage.workstreams.getBySlug(s)?.autonomy,
-    hashArtifact: (rel) => storage.artifacts.hashArtifact?.(rel) ?? null,
+    getWorkstreamAutonomy: (s) => storage.workstreams.getBySlug(s)?.autonomy, hashArtifact: (rel) => storage.artifacts.hashArtifact?.(rel) ?? null,
+    isSystemBusy: () => storage.tasks.listProgressTasks().length > 0 || isChatBusy(),
   });
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
@@ -179,7 +179,7 @@ async function bootstrap(): Promise<void> {
     getPersona: () => settings.get().persona,
     resolveDiscoveryHint: (t, s) => (s === 'main' ? discovery.resolveChatContext(t) : undefined),
   });
-  invalidateChatScope = (s) => chatLane.invalidateScope(s);
+  invalidateChatScope = (s) => chatLane.invalidateScope(s); isChatBusy = () => chatLane.getStatus().busy;
 
   const loginResume = new LoginResumeCoordinator({ eventBus, wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id),
     hasLoginWaiter: (site, scope) => workstreamRuntime.hasLoginWaiter(site, scope), sendChatMessage: (text, scopeId) => chatLane.sendMessage(text, { scopeId }) });
@@ -191,7 +191,7 @@ async function bootstrap(): Promise<void> {
       if (s) chatLane.invalidateScope(s);
       workstreamRuntime.onTaskCompleted(task, receipt, raw);
     },
-    onReceiptSettled: (receipt, raw) => { discovery.onTaskCompleted(receipt, raw); },
+    onReceiptSettled: (receipt, raw, payloadJson) => { discovery.onTaskCompleted(receipt, raw, payloadJson); },
     recordScopeMirror: (receipt, raw) => { const s = chatContext.recordTaskReceiptToScope(receipt, raw); if (s) chatLane.invalidateScope(s); },
     onTaskFinished: () => localTools.invalidate(),
     sendSystemFollowup: (prompt, historyContent, { scopeId, taskId }) => chatLane.sendMessage(prompt, { scopeId, taskId, systemTrigger: true, historyContent }),
