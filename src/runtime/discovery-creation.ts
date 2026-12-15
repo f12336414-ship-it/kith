@@ -3,7 +3,7 @@ import type {
   DiscoveryRepo,
   DiscoverySettings,
 } from '../contracts/discovery-types.js';
-import type { DispatchTaskInput, DispatchTaskResult, TaskReceipt } from '../contracts/types.js';
+import type { DispatchTaskInput, DispatchTaskResult, TaskReceipt, TaskRecord } from '../contracts/types.js';
 import {
   buildPublicCreationBrief,
   extractPreviewArtifactPath,
@@ -179,4 +179,28 @@ export function reviewCreationDelivery(
     revisionReason: reason,
   });
   return { delivery: updated, revision };
+}
+
+export function reconcilePendingCreationDeliveries(
+  deps: CreationDeps,
+  lookupTask: (taskId: string) => TaskRecord | null,
+  readArtifact?: (path: string) => string | null,
+): number {
+  let settled = 0;
+  for (const d of deps.repo.listDeliveries({ destinationKind: 'workstream_creation', limit: 100 })) {
+    if (d.status !== 'pending' || !d.taskId) continue;
+    const task = lookupTask(d.taskId);
+    if (!task) {
+      deps.repo.updateDelivery(d.id, { status: 'failed', error: '关联创作任务已不存在' });
+      settled++;
+      continue;
+    }
+    if (task.status !== 'done' && task.status !== 'failed') continue;
+    const receipt: TaskReceipt = task.receipt ?? {
+      taskId: task.id, scopeId: task.scopeId, status: task.status, summary: task.title, finishedAt: task.updatedAt,
+    };
+    const raw = receipt.artifactPath ? (readArtifact?.(receipt.artifactPath) ?? undefined) : undefined;
+    if (onCreationTaskCompleted(deps, receipt, raw)) settled++;
+  }
+  return settled;
 }

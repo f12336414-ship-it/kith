@@ -8,6 +8,7 @@ export interface TaskCompletionCoordinatorDeps {
   outbox: Pick<TaskRepo, 'getById' | 'listPendingDeliveries' | 'ackDelivery'>;
   readArtifact?: (path: string) => string | null;
   deliverWorkerReceipt: (task: TaskRecord, receipt: TaskReceipt, rawOutput?: string) => void;
+  onReceiptSettled?: (receipt: TaskReceipt, rawOutput?: string) => void;
   recordScopeMirror?: (receipt: TaskReceipt, rawOutput?: string) => void;
   sendSystemFollowup: (prompt: string, historyContent: string, receipt: TaskReceipt) => Promise<unknown>;
   deliverFallback: (receipt: TaskReceipt, rawOutput?: string) => void;
@@ -124,6 +125,11 @@ export class TaskCompletionCoordinator {
     const replyReceipt: TaskReceipt = replyScope !== receipt.scopeId ? { ...receipt, scopeId: replyScope } : receipt;
 
     const ack = () => this.deps.outbox.ackDelivery(receipt.taskId);
+    const settle = () => {
+      const body = rawOutput ?? (receipt.artifactPath ? this.deps.readArtifact?.(receipt.artifactPath) ?? undefined : undefined);
+      this.deps.onReceiptSettled?.(receipt, body);
+      return body;
+    };
     const pushCompleted = (text?: string) => {
       if (task && !replay) {
         try { this.deps.notifyCompleted?.(task, replyReceipt, text); } catch {}
@@ -131,7 +137,7 @@ export class TaskCompletionCoordinator {
     };
     const deliver = (worker?: TaskRecord) => {
       try {
-        const body = rawOutput ?? (receipt.artifactPath ? this.deps.readArtifact?.(receipt.artifactPath) ?? undefined : undefined);
+        const body = settle();
         if (worker) this.deps.deliverWorkerReceipt(worker, receipt, body);
         else {
           this.deps.deliverFallback(replyReceipt, body);
@@ -174,7 +180,13 @@ export class TaskCompletionCoordinator {
         if (res && typeof res === 'object' && 'reply' in res && !replyText) {
           deliver();
         } else {
-          ack();
+          try {
+            settle();
+            ack();
+          } catch {
+            deliver();
+            return;
+          }
           pushCompleted(replyText || receipt.summary);
         }
       })

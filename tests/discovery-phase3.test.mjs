@@ -13,6 +13,7 @@ import { sanitizePublicText, normalizeAngleKey } from '../dist/domain/discovery/
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
+import { TaskCompletionCoordinator } from '../dist/runtime/task-completion-coordinator.js';
 import { PermissionSession } from '../dist/runtime/permission-session.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
@@ -341,6 +342,60 @@ test('Phase 3 hardening: Rollback failed handoff, collision-free revise, multi-s
       svc.handoffToCreation({ discoveryId: aiRec.id, angleKey: 'default-rev2' });
       const revRes = svc.reviewCreationDelivery({ deliveryId: okHandoff.delivery.id, action: 'revise', reason: '换个开场' });
       assert.equal(revRes.revision.delivery.angleKey, 'default-rev3');
+
+      // TaskCompletionCoordinator must settle kind='ops' discovery deliveries BEFORE acking outbox.
+      const bus = new EventBus();
+      const coord = new TaskCompletionCoordinator({
+        eventBus: bus,
+        outbox: store.tasks,
+        readArtifact: (relPath) => store.maintenance.readArtifact(relPath),
+        deliverWorkerReceipt: () => {},
+        onReceiptSettled: (receipt, raw) => { svc.onTaskCompleted(receipt, raw); },
+        sendSystemFollowup: async () => ({ reply: '已生成预览版本' }),
+        deliverFallback: () => {},
+      });
+      const opsHandoff = svc.handoffToCreation({ discoveryId: aiRec.id, angleKey: 'ops-flow' });
+      const opsVideo = store.artifacts.offloadArtifactBinary(opsHandoff.taskId, 'ops-preview.mp4', Buffer.from('ops-mp4'));
+      const opsArtifactText = `预览已就绪：/api/artifacts?path=${encodeURIComponent(opsVideo)}&raw=1`;
+      const opsReceipt = {
+        taskId: opsHandoff.taskId, scopeId: 'ws:douyin-ops', status: 'done',
+        summary: opsArtifactText, artifactPath: store.artifacts.offloadArtifact(opsHandoff.taskId, 'receipt.md', opsArtifactText),
+        finishedAt: new Date().toISOString(),
+      };
+      coord.start();
+      store.tasks.finish(opsReceipt, opsArtifactText);
+      bus.emit('task.completed', { receipt: opsReceipt });
+      await new Promise((r) => setTimeout(r, 30));
+      const opsRow = store.discovery.getDelivery(opsHandoff.delivery.id);
+      assert.equal(opsRow.status, 'accepted');
+      assert.equal(opsRow.decisionStatus, 'awaiting_review');
+      assert.equal(opsRow.previewPath, opsVideo);
+      assert.match(opsRow.previewSha256, /^[a-f0-9]{64}$/);
+      assert.equal(store.tasks.listPendingDeliveries().some((d) => d.taskId === opsHandoff.taskId), false);
+      coord.dispose();
+
+      // Startup reconcile settles orphaned pending deliveries, and transient failure retries cleanly without blocking.
+      const retryHandoff = svc.handoffToCreation({ discoveryId: rustRec.id, angleKey: 'default' });
+      assert.equal(retryHandoff.deduplicated, false);
+      store.tasks.updateStatus(retryHandoff.taskId, 'failed', JSON.stringify({
+        taskId: retryHandoff.taskId, scopeId: 'ws:douyin-ops', status: 'failed',
+        summary: 'Worker stalled (no progress for 181s)', finishedAt: new Date().toISOString(),
+      }));
+      assert.equal(svc.reconcilePendingDeliveries((id) => store.tasks.getById(id), (p) => store.maintenance.readArtifact(p)), 1);
+      const failedRow = store.discovery.getDelivery(retryHandoff.delivery.id);
+      assert.equal(failedRow.status, 'failed');
+      assert.match(failedRow.error, /Worker stalled/);
+      const retried = svc.handoffToCreation({ discoveryId: rustRec.id, angleKey: 'default' });
+      assert.equal(retried.deduplicated, false);
+      assert.notEqual(retried.taskId, retryHandoff.taskId);
+      assert.equal(retried.delivery.status, 'pending');
+
+      // Explicit user rejection still prevents auto re-creation on default angle.
+      const rejVideo = store.artifacts.offloadArtifactBinary(retried.taskId, 'rej.mp4', Buffer.from('rej'));
+      svc.onTaskCompleted({ taskId: retried.taskId, scopeId: 'ws:douyin-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() }, rejVideo);
+      svc.reviewCreationDelivery({ deliveryId: retried.delivery.id, action: 'reject', reason: '不合适' });
+      const blockedAfterReject = svc.handoffToCreation({ discoveryId: rustRec.id, angleKey: 'default' });
+      assert.equal(blockedAfterReject.deduplicated, true);
     } finally {
       store.close();
     }

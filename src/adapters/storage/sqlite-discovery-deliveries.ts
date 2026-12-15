@@ -43,6 +43,17 @@ export function reserveDiscoveryDelivery(
            WHERE discovery_id = ? AND revision = ? AND destination_kind = ? AND destination_target = ? LIMIT 1`
         ).get(input.discoveryId, input.revision, input.destinationKind, input.destinationTarget) as Row | undefined);
     if (hit) {
+      if (input.destinationKind === 'workstream_creation' && hit.status === 'failed' && !hit.decision_status) {
+        const now = new Date().toISOString();
+        db.prepare(
+          `UPDATE discovery_deliveries
+           SET status = 'pending', revision = ?, task_id = ?, error = NULL, preview_path = NULL, preview_sha256 = NULL, updated_at = ?
+           WHERE id = ?`
+        ).run(input.revision, input.taskId ?? null, now, String(hit.id));
+        const reset = db.prepare(`SELECT * FROM discovery_deliveries WHERE id = ?`).get(String(hit.id)) as Row;
+        db.exec('COMMIT;');
+        return { record: mapDeliveryRow(reset), deduplicated: false };
+      }
       db.exec('COMMIT;');
       return { record: mapDeliveryRow(hit), deduplicated: true };
     }

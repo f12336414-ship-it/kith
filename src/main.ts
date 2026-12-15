@@ -189,8 +189,9 @@ async function bootstrap(): Promise<void> {
     deliverWorkerReceipt: (task, receipt, raw) => {
       const s = chatContext.recordTaskReceiptToScope(receipt, raw);
       if (s) chatLane.invalidateScope(s);
-      workstreamRuntime.onTaskCompleted(task, receipt, raw); discovery.onTaskCompleted(receipt, raw);
+      workstreamRuntime.onTaskCompleted(task, receipt, raw);
     },
+    onReceiptSettled: (receipt, raw) => { discovery.onTaskCompleted(receipt, raw); },
     recordScopeMirror: (receipt, raw) => { const s = chatContext.recordTaskReceiptToScope(receipt, raw); if (s) chatLane.invalidateScope(s); },
     onTaskFinished: () => localTools.invalidate(),
     sendSystemFollowup: (prompt, historyContent, { scopeId, taskId }) => chatLane.sendMessage(prompt, { scopeId, taskId, systemTrigger: true, historyContent }),
@@ -203,6 +204,7 @@ async function bootstrap(): Promise<void> {
     tryHandleApproval: createImApprovalHandler({ listPending: () => storage.approvals.listPending(), resolveApproval: (id, d, r) => taskLane.resolveApproval(id, d, r), recordChatNotice }),
   });
   notifier.add(qqBotChannel); notifier.add(weixinChannel);
+  discovery.reconcilePendingDeliveries((id) => storage.tasks.getById(id), (p) => storage.maintenance.readArtifact(p));
   taskCompletion.start();
   const authService = new AuthService({
     settings, secrets, oauth: oauthManager,

@@ -17,12 +17,12 @@ import type {
 } from '../contracts/discovery-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { MessageRepo, NotifierPort } from '../contracts/ports.js';
-import type { DispatchTaskInput, DispatchTaskResult, TaskReceipt } from '../contracts/types.js';
+import type { DispatchTaskInput, DispatchTaskResult, TaskReceipt, TaskRecord } from '../contracts/types.js';
 import { canonicalizeUrl, extractEntityKey } from '../domain/discovery/canonicalize.js';
 import { computeExplorationMix, scoreDiscoveryCandidate } from '../domain/discovery/scoring.js';
 import {
   dispatchAutoCreationHandoffs, handoffDiscoveryToCreation, onCreationTaskCompleted,
-  reviewCreationDelivery, type CreationDeps, type CreationHandoffResult,
+  reconcilePendingCreationDeliveries, reviewCreationDelivery, type CreationDeps, type CreationHandoffResult,
 } from './discovery-creation.js';
 import {
   applyDiscoveryFeedback, deliverDiscoveryShares, listVerifiedPrivateShareTargets,
@@ -120,6 +120,10 @@ export class DiscoveryService {
 
   reviewCreationDelivery(input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string }) {
     return reviewCreationDelivery(this.creationDeps(), input);
+  }
+
+  reconcilePendingDeliveries(lookupTask: (taskId: string) => TaskRecord | null, readArtifact?: (path: string) => string | null): number {
+    return reconcilePendingCreationDeliveries(this.creationDeps(), lookupTask, readArtifact);
   }
 
   private shareDeps(): ShareDeps {
