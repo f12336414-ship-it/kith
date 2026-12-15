@@ -2,20 +2,20 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { DiscoveryRepo } from '../../contracts/discovery-repo.js';
 import type {
-  CommitDiscoveryBatchInput, CommitDiscoveryBatchResult, DiscoveryCreationDecision,
+  CommitCreationTaskInput, CommitDiscoveryBatchInput, CommitDiscoveryBatchResult, DiscoveryCreationDecision,
   DiscoveryDeliveryRecord, DiscoveryDestinationKind, DiscoveryDetail, DiscoveryFeedbackKind,
   DiscoveryFeedbackRecord, DiscoveryFeedbackScope, DiscoveryRecord, DiscoveryRoundRecord,
   DiscoverySourceCursorRecord, DiscoverySourceItemRecord, DiscoverySourceKind, DiscoveryStatus,
   ReserveDeliveryInput, UpdateDeliveryPatch, UpsertDiscoveryResearchInput,
 } from '../../contracts/discovery-types.js';
 import {
-  countDiscoverySharesSince, deleteDiscoveryDelivery, findDeliveryByClientKey, findDiscoveryDeliveryByTaskId,
-  findDiscoveryIdByMessageId, getDiscoveryDelivery, listDiscoveryDeliveries, mapDeliveryRow,
-  reserveDiscoveryDelivery, transitionDeliveryDecision, updateDiscoveryDelivery,
+  commitCreationTaskInTx, countDiscoverySharesSince, deleteDiscoveryDelivery, findDeliveryByClientKey,
+  findDeliveryByMessageId, findDiscoveryDeliveryByTaskId, findDiscoveryIdByMessageId, getDiscoveryDelivery,
+  listDiscoveryDeliveries, mapDeliveryRow, reserveDiscoveryDelivery, transitionDeliveryDecision, updateDiscoveryDelivery,
 } from './sqlite-discovery-deliveries.js';
 import {
-  listBlockedSourceKeysQuery, listRoundsByDayQuery, listShareCandidateIdsQuery,
-  releaseExpiredResearchQuery, upsertRoundQuery,
+  listBlockedSourceKeysQuery, listCreationCandidateIdsQuery, listRoundsByDayQuery,
+  listShareCandidateIdsQuery, releaseExpiredResearchQuery, upsertRoundQuery,
 } from './sqlite-discovery-queries.js';
 
 type Row = Record<string, unknown>;
@@ -116,8 +116,11 @@ export class SqliteDiscoveryStore implements DiscoveryRepo {
       const nextCursor = healthy && input.cursor !== undefined ? input.cursor : (prev?.cursor ?? null);
       const nextEtag = healthy && input.etag !== undefined ? input.etag : (prev?.etag ?? null);
       const lastSuccess = healthy ? input.checkedAt : (prev?.lastSuccessAt ?? null);
-      const gapsJson = healthy ? (input.gaps?.length ? JSON.stringify(input.gaps) : null) : (prev?.gaps?.length ? JSON.stringify(prev.gaps) : null);
-      const paginationJson = healthy ? (input.paginationJson !== undefined ? input.paginationJson : null) : (prev?.paginationJson ?? null);
+      const nextGaps = healthy
+        ? (input.gaps?.length ? input.gaps : [])
+        : [...new Set([...(prev?.gaps ?? []), ...(input.gaps ?? [])])].slice(0, 50);
+      const gapsJson = nextGaps.length ? JSON.stringify(nextGaps) : null;
+      const paginationJson = healthy ? (input.paginationJson !== undefined ? input.paginationJson : null) : (input.paginationJson ?? prev?.paginationJson ?? null);
       const gapReason = input.gapReason !== undefined ? input.gapReason : (healthy ? null : (prev?.gapReason ?? null));
       const lastError = input.skipped || input.ok ? null : (input.error ?? '采集失败');
       this.db.prepare(
@@ -262,11 +265,14 @@ export class SqliteDiscoveryStore implements DiscoveryRepo {
   upsertRound(round: DiscoveryRoundRecord): DiscoveryRoundRecord { return upsertRoundQuery(this.db, round); }
   listBlockedSourceKeys(): string[] { return listBlockedSourceKeysQuery(this.db); }
   listShareCandidateIds(opts?: { minScore?: number; limit?: number }): string[] { return listShareCandidateIdsQuery(this.db, opts); }
+  listCreationCandidateIds(opts: { targetSlug: string; minScore?: number; limit?: number }): string[] { return listCreationCandidateIdsQuery(this.db, opts); }
   releaseExpiredResearch(nowIso: string): number { return releaseExpiredResearchQuery(this.db, nowIso); }
   reserveDelivery(input: ReserveDeliveryInput) { return reserveDiscoveryDelivery(this.db, input); }
+  commitCreationTask(input: CommitCreationTaskInput) { return commitCreationTaskInTx(this.db, input); }
   getDelivery(id: string) { return getDiscoveryDelivery(this.db, id); }
   findDeliveryByTaskId(taskId: string) { return findDiscoveryDeliveryByTaskId(this.db, taskId); }
   findDeliveryByClientKey(clientKey: string) { return findDeliveryByClientKey(this.db, clientKey); }
+  findDeliveryByMessageId(messageId: string) { return findDeliveryByMessageId(this.db, messageId); }
   updateDelivery(id: string, patch: UpdateDeliveryPatch) { return updateDiscoveryDelivery(this.db, id, patch); }
   transitionDeliveryDecision(id: string, expectedDecision: DiscoveryCreationDecision | null, patch: UpdateDeliveryPatch) { return transitionDeliveryDecision(this.db, id, expectedDecision, patch); }
   deleteDelivery(id: string): void { deleteDiscoveryDelivery(this.db, id); }

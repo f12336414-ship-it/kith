@@ -97,19 +97,25 @@ export function buildPublicCreationBrief(
   };
 }
 
-function isOwnedCreationArtifact(relPath: string, expectedTaskId?: string): boolean {
+function isOwnedCreationArtifact(relPath: string, expectedTaskId?: string, expectedSlug?: string): boolean {
   const clean = relPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
   if (!clean.startsWith('artifacts/') || clean.includes('..')) return false;
   const base = clean.split('/').pop()?.toLowerCase() ?? '';
   if (!base || base === 'result.md' || base === 'receipt.md') return false;
-  const taskDirMatch = /^artifacts\/\d{4}-\d{2}\/(task_[a-zA-Z0-9_-]+)\//.exec(clean);
-  if (taskDirMatch && expectedTaskId && taskDirMatch[1] !== expectedTaskId) {
-    return false;
+  if (expectedTaskId) {
+    const safeTask = expectedTaskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`^artifacts/\\d{4}-\\d{2}/${safeTask}/`).test(clean)) return true;
   }
-  return true;
+  if (expectedSlug && clean.startsWith(`artifacts/${expectedSlug}/`)) return true;
+  return !expectedTaskId && !expectedSlug;
 }
 
-export function extractPreviewArtifactPath(rawOutput?: string, fallbackArtifactPath?: string, expectedTaskId?: string): string | undefined {
+export function extractPreviewArtifactPath(
+  rawOutput?: string,
+  fallbackArtifactPath?: string,
+  expectedTaskId?: string,
+  expectedSlug?: string,
+): string | undefined {
   const candidates: string[] = [];
   if (rawOutput) {
     const apiRe = /\/api\/artifacts\?[^\s)"']*path=([^&\s)"']+)/gi;
@@ -121,7 +127,7 @@ export function extractPreviewArtifactPath(rawOutput?: string, fallbackArtifactP
     while ((m = relRe.exec(rawOutput)) !== null) candidates.push(m[1]);
   }
   if (fallbackArtifactPath?.trim()) candidates.push(fallbackArtifactPath.trim());
-  const owned = [...new Set(candidates)].filter((p) => isOwnedCreationArtifact(p, expectedTaskId));
+  const owned = [...new Set(candidates)].filter((p) => isOwnedCreationArtifact(p, expectedTaskId, expectedSlug));
   const rank = (p: string): number => {
     const ext = p.toLowerCase().split('.').pop() ?? '';
     if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) return 0;
@@ -137,8 +143,9 @@ export function extractPreviewArtifactPath(rawOutput?: string, fallbackArtifactP
 
 export function verifyPreviewMatch(expectedSha?: string, recordedSha?: string, liveSha?: string): { ok: boolean; reason?: string } {
   if (!recordedSha) return { ok: false, reason: '缺少预览校验指纹，请先生成预览产物' };
+  if (!expectedSha || !expectedSha.trim()) return { ok: false, reason: '缺少已预览版本指纹，请刷新预览后再确认' };
   if (!liveSha) return { ok: false, reason: '预览产物文件不存在或无法读取' };
   if (liveSha !== recordedSha) return { ok: false, reason: '磁盘预览文件已变更，与生成时指纹不一致，请重新预览确认' };
-  if (expectedSha && expectedSha.trim() !== liveSha) return { ok: false, reason: '你看到的预览版本已过期，请刷新预览后再确认' };
+  if (expectedSha.trim() !== liveSha) return { ok: false, reason: '你看到的预览版本已过期，请刷新预览后再确认' };
   return { ok: true };
 }

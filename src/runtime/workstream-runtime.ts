@@ -80,7 +80,7 @@ export class WorkstreamRuntime {
   private handleTaskCancelled(taskId: string): void {
     const task = this.deps.taskRepo?.getById?.(taskId);
     const slug = task ? readStep(task.payloadJson).slug : '';
-    this.deps.events?.resolveByTask(taskId, 'queued', '任务已取消，释放事件占用');
+    this.deps.events?.resolveByTask(taskId, 'needs_check', '任务已取消，已冻结事件等待人工确认或重派', undefined, 'task_cancelled');
     if (slug) this.deps.schedule.markStepApplied(taskId);
   }
 
@@ -145,12 +145,13 @@ export class WorkstreamRuntime {
     if (!ws) return { accepted: false, reason: 'not_found' };
     if (ws.status === 'done' || ws.status === 'archived') return { accepted: false, reason: 'closed' };
     if (ws.status !== 'active') return { accepted: false, reason: 'not_active' };
-    if (opts.source !== 'user' && ws.autonomy === 'manual') return { accepted: false, reason: 'manual_mode' };
+    const humanInitiated = opts.source === 'user' && opts.actor === 'user';
+    if (!humanInitiated && ws.autonomy === 'manual') return { accepted: false, reason: 'manual_mode' };
     const circuit = this.deps.schedule.getCircuit(ws.slug);
     const webhookRecovery = opts.source === 'webhook' && circuit?.reason === 'transient';
     const halfOpenRecovery = opts.source === 'half_open' && circuit?.reason === 'transient';
-    if (opts.source !== 'user' && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery))) return { accepted: false, reason: 'waiting_user' };
-    if (opts.source === 'user' && ws.activeRunCount && this.deps.taskRepo
+    if (!humanInitiated && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery))) return { accepted: false, reason: 'waiting_user' };
+    if (humanInitiated && ws.activeRunCount && this.deps.taskRepo
       && clearStaleHumanCheckTasks(this.deps.taskRepo, ws.slug, '用户手动触发重新执行，已清理中断状态。',
         (id) => this.deps.events?.resolveByTask(id, 'queued', '用户重跑，释放事件占用')) > 0) ws = this.deps.workstreams.getWorkstream(slug) ?? ws;
     if (ws.activeRunCount) return { accepted: false, reason: 'already_running' };
@@ -171,7 +172,7 @@ export class WorkstreamRuntime {
       forceRerun: !opts.idempotencyKey, idempotencyKey: opts.idempotencyKey,
       payload: buildTriggerPayload(ws, opts, autonomy, summary),
     }, opts.modelChoice, {
-      origin: opts.source === 'monitor' ? 'event_router' : opts.recoveryMode ? 'recovery' : 'workstream_schedule',
+      origin: humanInitiated ? 'user_workstream' : opts.source === 'monitor' ? 'event_router' : opts.recoveryMode ? 'recovery' : 'workstream_schedule',
     });
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
     this.monitorBridge.router?.onTaskDispatched(task);
@@ -232,7 +233,7 @@ export class WorkstreamRuntime {
     if (!this.isStopped() && patch.status === 'active' && next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor && !next.nextWakeup) {
       if (this.monitorBridge.router?.flushWorkstream(slug)) return next;
       if (this.deps.schedule.pendingActions().some(a => a.slug === next.slug) || this.deps.schedule.getCircuit(next.slug)) return next;
-      this.triggerStep(slug, { source: 'user', summary: '工作已恢复进行，继续当前下一步。' });
+      this.triggerStep(slug, { source: 'continue', actor: 'system', summary: '工作已恢复进行，继续当前下一步。' });
     }
     return next;
   }

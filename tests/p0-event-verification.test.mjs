@@ -100,7 +100,7 @@ test('T06: publishIntentId deduplication, model_reported URL/ID check, and read-
         note: 'verified live URL in browser',
       }, ctx);
       assert.equal(rec.action?.status, 'confirmed');
-      assert.equal(rec.action?.evidenceSource, 'user_reconcile');
+      assert.equal(rec.action?.evidenceSource, 'model_reconcile');
 
       // 4. Audit route lists verified vs needs_check events read-only.
       const evtVerified = env.store.events.ingest({

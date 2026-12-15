@@ -235,6 +235,7 @@ export interface SettingsPort {
 export interface NotifierPort {
   destination?(): string | undefined;
   recipientFingerprint?(): string | undefined;
+  isVerifiedPersonalTarget?(): boolean;
   targets?(): Map<string, NotifierPort>;
   namedTargets?(): Map<string, NotifierPort>;
   notify(title: string, body: string, urgency?: 'normal' | 'urgent'): Promise<void | 'skipped' | 'uncertain' | 'failed'>;

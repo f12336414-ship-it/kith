@@ -158,7 +158,7 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     assert.equal(afterBurst.phase, 'circuit_open');
     assert.equal(afterBurst.recentRuns.length, 2);
 
-    const t3 = runtime.triggerStep('csdn-auto', { source: 'user', summary: 'Step 3' });
+    const t3 = runtime.triggerStep('csdn-auto', { source: 'user', actor: 'user', summary: 'Step 3' });
     assert.equal(t3.accepted, true);
     store.tasks.updateStatus(t3.task.id, 'done');
     const wakeAtIso = '2026-12-09T23:30:00.000Z';
@@ -350,7 +350,7 @@ test('Webhook recovery remains tied to the tripped step across unrelated tasks a
       runtime.dispose();
       runtime.start();
       assert.equal(runtime.ingestEvent('alpha', { eventId: 'a', summary: 'resume' }).reason, 'waiting_user');
-      assert.equal(runtime.triggerStep('alpha', { source: 'user', summary: 'checked' }).accepted, true);
+      assert.equal(runtime.triggerStep('alpha', { source: 'user', actor: 'user', summary: 'checked' }).accepted, true);
     } finally { runtime.dispose(); store.close(); }
   });
 });
@@ -502,7 +502,7 @@ test('Work steps respect pause, closure and the narrower of queued and current p
       for (const slug of ['alpha', 'beta']) store.messages.append({
         scopeId: 'ws:' + slug, sessionId: 's', id: slug, role: 'user', content: slug + '_RULE', createdAt: new Date().toISOString(),
       });
-      const job = runtime.triggerStep('alpha', { source: 'user', summary: '' }).task;
+      const job = runtime.triggerStep('alpha', { source: 'user', actor: 'user', summary: '' }).task;
       assert.equal(JSON.parse(job.payloadJson).objective, 'STEP_ONLY');
       runtime.updateAndResume('alpha', { status: 'paused' });
       const manager = startWorkers(h, ws, capture);
@@ -532,7 +532,7 @@ test('A completion received during pause preserves the exact next step and origi
     const { runtime, workstreams, store, tasks, bus } = createRuntimeHarness(ws);
     try {
       workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha', autonomy: mode });
-      const task = runtime.triggerStep('alpha', { source: 'user', summary: 'start' }).task;
+      const task = runtime.triggerStep('alpha', { source: 'user', actor: 'user', summary: 'start' }).task;
       runtime.updateAndResume('alpha', { status: 'paused' });
       const receipt = { taskId: task.id, status: 'done', summary: 'ready', finishedAt: new Date().toISOString() };
       store.tasks.finish(receipt);
@@ -946,7 +946,7 @@ scenario('A missing timer cannot silently strand an automatic worker or replay a
   mem.writeProject('legacy', '---\nstatus: active\nautonomy: full\nwakeAt: 2026-01-01T01:00:00+08:00\n---\n# Legacy');
   assert.match(workstreams.getWorkstream('legacy').waitReason, /未登记/);
   assert.equal(store.proactive.listDueWakeups(new Date().toISOString()).length, 0);
-  const { task } = runtime.triggerStep('legacy', { source: 'user', summary: 'review' });
+  const { task } = runtime.triggerStep('legacy', { source: 'user', actor: 'user', summary: 'review' });
   store.tasks.updateStatus(task.id, 'done');
   bus.emit('task.completed', {
     receipt: { taskId: task.id, status: 'done', summary: 'pause', finishedAt: new Date().toISOString() },

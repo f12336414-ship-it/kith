@@ -149,6 +149,7 @@ export interface MonitorPollCommitInput {
   cursor?: string;
   error?: string;
   events: IngestEventInput[];
+  signalCursors?: Array<{ key: string; source: string; previous?: string; next: string }>;
 }
 
 export interface EventVerificationAuditRow {
@@ -209,7 +210,7 @@ export interface EventInboxRepo {
     externalActionId?: string,
     expected?: { taskId?: string; attempts?: Record<string, number>; settlementReason?: string }
   ): number;
-  resolveByTask(taskId: string, status: 'verified' | 'needs_check' | 'queued' | 'failed', error?: string, externalActionId?: string): number;
+  resolveByTask(taskId: string, status: 'verified' | 'needs_check' | 'queued' | 'failed', error?: string, externalActionId?: string, settlementReason?: string): number;
   recoverOrphanedDispatched(isTaskActive: (taskId: string) => boolean): number;
   auditEvents?(slug?: string): EventVerificationAuditRow[];
 }

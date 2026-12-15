@@ -130,6 +130,7 @@ export interface DiscoveryDeliveryRecord {
   previewPath?: string;
   previewSha256?: string;
   previewKind?: 'video' | 'image' | 'script' | 'other';
+  attempt?: number;
   clientKey?: string;
   decisionStatus?: DiscoveryCreationDecision;
   decisionReason?: string;
@@ -267,6 +268,22 @@ export interface UpdateDeliveryPatch {
   decisionStatus?: DiscoveryCreationDecision | null;
   decisionReason?: string | null;
   error?: string | null;
+}
+
+export interface CommitCreationTaskInput {
+  discoveryId: string;
+  revision: number;
+  destinationTarget: string;
+  angleKey: string;
+  clientKey?: string;
+  task: import('./types.js').TaskRecord;
+  parentReview?: {
+    deliveryId: string;
+    expectedDecision: DiscoveryCreationDecision;
+    decisionReason: string;
+    clientKey?: string;
+    feedbackNote: string;
+  };
 }
 
 export interface ShareTargetInfo {

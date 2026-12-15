@@ -53,17 +53,23 @@ const labelForDestination = (id: string): string => {
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
-/** Restrict discovery private_share audience strictly to personal IM destinations (exclude group webhooks / desktop). */
+/** Restrict discovery private_share audience strictly to paired/verified personal IM destinations. */
 function isPersonalImTarget(id: string): boolean {
   return id.startsWith('qq:') || id.startsWith('wx:') || id.startsWith('tg:');
+}
+
+function isTargetVerifiedPersonal(id: string, target: Pick<NotifierPort, 'isVerifiedPersonalTarget'> | undefined): boolean {
+  if (!target || !isPersonalImTarget(id)) return false;
+  if (target.isVerifiedPersonalTarget) return target.isVerifiedPersonalTarget();
+  return id.startsWith('qq:') || id.startsWith('wx:');
 }
 
 export function listVerifiedPrivateShareTargets(notifier?: Pick<NotifierPort, 'namedTargets'>): ShareTargetInfo[] {
   const map = notifier?.namedTargets?.();
   if (!map) return [];
   const out: ShareTargetInfo[] = [];
-  for (const id of map.keys()) {
-    if (!isPersonalImTarget(id)) continue;
+  for (const [id, target] of map.entries()) {
+    if (!isTargetVerifiedPersonal(id, target)) continue;
     out.push({ id, label: labelForDestination(id) });
   }
   return out;
@@ -124,7 +130,8 @@ export async function deliverDiscoveryShares(deps: ShareDeps, nowMs = Date.now()
   if (ready.length === 0) return { skippedReason: 'no_candidates', shared: [] };
 
   const privateTarget = settings.privateShareTarget?.trim();
-  const targetNotifier = privateTarget && isPersonalImTarget(privateTarget) ? deps.notifier?.namedTargets?.().get(privateTarget) : undefined;
+  const rawPrivateNotifier = privateTarget ? deps.notifier?.namedTargets?.().get(privateTarget) : undefined;
+  const targetNotifier = privateTarget && isTargetVerifiedPersonal(privateTarget, rawPrivateNotifier) ? rawPrivateNotifier : undefined;
   const shared: ShareBatchResult['shared'] = [];
 
   for (const detail of ready.slice(0, remaining)) {
@@ -169,9 +176,11 @@ export async function deliverDiscoveryShares(deps: ShareDeps, nowMs = Date.now()
             if (res.status === 'delivered') {
               deps.repo.updateDelivery(imRes.record.id, { status: 'accepted', messageId: res.id });
               entry.privateDelivered = privateTarget;
-            } else if (res.status === 'queued' || res.status === 'uncertain') {
+            } else if (res.status === 'uncertain') {
+              deps.repo.updateDelivery(imRes.record.id, { status: 'pending', messageId: res.id, error: '私享投递结果未知，等待核实' });
+              entry.privateError = 'uncertain';
+            } else if (res.status === 'queued') {
               deps.repo.updateDelivery(imRes.record.id, { status: 'pending', messageId: res.id });
-              entry.privateDelivered = privateTarget;
             } else {
               const reason = res.channelStatus || res.status || 'failed';
               deps.repo.updateDelivery(imRes.record.id, { status: 'failed', error: reason });
@@ -195,6 +204,9 @@ export function applyDiscoveryFeedback(
   input: { discoveryId?: string; scope?: DiscoveryFeedbackScope; kind: DiscoveryFeedbackKind; note?: string; sourceKey?: string },
 ): { feedback: DiscoveryFeedbackRecord; discovery: DiscoveryRecord | null; taskId?: string } {
   const scope = input.scope ?? 'user';
+  if (scope !== 'user' && input.kind === 'block_source') {
+    throw new Error('模型无权修改用户屏蔽来源配置');
+  }
   const detail = input.discoveryId ? deps.repo.getDiscovery(input.discoveryId) : null;
   let sourceKey = input.sourceKey;
   if (!sourceKey && input.kind === 'block_source' && detail?.items[0]) {
@@ -204,7 +216,7 @@ export function applyDiscoveryFeedback(
   const feedback = deps.repo.recordFeedback({
     discoveryId: input.discoveryId, scope, kind: input.kind, value: 1, note: topicNote, sourceKey,
   });
-  if (input.kind === 'dismiss' && input.discoveryId) {
+  if (input.kind === 'dismiss' && input.discoveryId && scope === 'user') {
     deps.repo.upsertResearch({ discoveryId: input.discoveryId, status: 'dismissed', score: -50 });
   } else if (scope === 'user' || scope === 'kith') {
     recomputeDiscoveryScores(deps.repo, input.kind === 'block_source' ? undefined : input.discoveryId ? [input.discoveryId] : undefined);
@@ -215,7 +227,7 @@ export function applyDiscoveryFeedback(
     const res = deps.dispatchResearchTask(buildDiscoveryResearchTaskInput(detail, `disc-dig:${d.id}:r${d.revision}`));
     taskId = res.task.id;
     deps.repo.upsertResearch({ discoveryId: d.id, status: 'researching' });
-  } else if (input.kind === 'make_video' && input.discoveryId && deps.onMakeVideo) {
+  } else if (scope === 'user' && input.kind === 'make_video' && input.discoveryId && deps.onMakeVideo) {
     const created = deps.onMakeVideo(input.discoveryId, input.note);
     taskId = created?.taskId;
   }

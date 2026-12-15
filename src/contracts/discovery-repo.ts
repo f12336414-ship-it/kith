@@ -1,6 +1,7 @@
 import type {
   CommitDiscoveryBatchInput,
   CommitDiscoveryBatchResult,
+  CommitCreationTaskInput,
   DiscoveryCollectBatch,
   DiscoveryCreationDecision,
   DiscoveryDeliveryRecord,
@@ -42,6 +43,7 @@ export interface DiscoveryRepo {
   upsertRound?(round: DiscoveryRoundRecord): DiscoveryRoundRecord;
   listBlockedSourceKeys?(): string[];
   listShareCandidateIds?(opts?: { minScore?: number; limit?: number }): string[];
+  listCreationCandidateIds?(opts: { targetSlug: string; minScore?: number; limit?: number }): string[];
   releaseExpiredResearch?(nowIso: string): number;
   transitionDeliveryDecision?(
     id: string,
@@ -49,6 +51,8 @@ export interface DiscoveryRepo {
     patch: UpdateDeliveryPatch,
   ): DiscoveryDeliveryRecord | null;
   findDeliveryByClientKey?(clientKey: string): DiscoveryDeliveryRecord | null;
+  findDeliveryByMessageId?(messageId: string): DiscoveryDeliveryRecord | null;
+  commitCreationTask?(input: CommitCreationTaskInput): { delivery: DiscoveryDeliveryRecord; deduplicated: boolean };
 }
 
 export interface DiscoveryCollectorPort {

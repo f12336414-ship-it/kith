@@ -12,6 +12,7 @@ export type RecoveryMode =
 
 export interface WorkstreamTriggerOptions {
   source: WorkstreamTriggerSource;
+  actor?: 'user' | 'system';
   summary: string;
   data?: unknown;
   priority?: EventPriority;
@@ -145,8 +146,8 @@ export class WorkstreamSchedule {
         if (this.isStopped?.()) break;
         if (blocked.has(item.slug)) continue;
         try {
-          const opts = JSON.parse(item.payloadJson) as WorkstreamTriggerOptions;
-          const result = this.dispatch(item.slug, { ...opts, idempotencyKey: item.key });
+          const { actor: _discardActor, ...rawOpts } = JSON.parse(item.payloadJson) as WorkstreamTriggerOptions;
+          const result = this.dispatch(item.slug, { ...rawOpts, actor: 'system', idempotencyKey: item.key });
           if (result.reason === 'scheduler_stopped') break;
           if (result.reason === 'duplicate_event' || result.reason === 'not_found' || result.reason === 'closed') {
             this.repo.finishAction(item.slug, item.key);

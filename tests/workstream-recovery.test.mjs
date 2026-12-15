@@ -361,7 +361,7 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       const autoBlocked = h.runtime.triggerStep('approval-ops', { source: 'monitor', summary: 'auto' });
       assert.equal(autoBlocked.accepted, false);
       assert.equal(autoBlocked.reason, 'already_running');
-      const userClick = h.runtime.triggerStep('approval-ops', { source: 'user', summary: 'Retry manually' });
+      const userClick = h.runtime.triggerStep('approval-ops', { source: 'user', actor: 'user', summary: 'Retry manually' });
       assert.equal(userClick.accepted, true);
       assert.equal(h.store.tasks.getById(tAppr.id).status, 'cancelled');
       assert.equal(h.store.tasks.getById(tAppr.id).humanCheckReason, undefined);

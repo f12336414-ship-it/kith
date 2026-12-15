@@ -5,6 +5,13 @@ import { redactSecrets } from '../kernel/dlp.js';
 
 const BUILTIN_EMAIL_PREFIX = 'builtin:email';
 
+export interface EmailCursorUpdate {
+  key: string;
+  source: 'email';
+  previous?: string;
+  next: string;
+}
+
 export interface BuiltinEmailMonitorResult {
   ok: boolean;
   failedAccounts?: string[];
@@ -13,7 +20,7 @@ export interface BuiltinEmailMonitorResult {
   summary: string;
   notifyTitle?: string;
   notifyBody?: string;
-  acknowledge?: () => void;
+  cursorUpdates?: EmailCursorUpdate[];
   matchedEvents?: IngestEventInput[];
   data?: {
     accounts: string[];
@@ -195,7 +202,7 @@ export async function runBuiltinEmailMonitor(
   const failedAccounts: string[] = [];
   const recovered: string[] = [];
   let baselineCount = 0;
-  const unacknowledged: Array<{ key: string; previous?: string; next: string }> = [];
+  const cursorUpdates: EmailCursorUpdate[] = [];
 
   for (const acc of configured) {
     try {
@@ -207,12 +214,8 @@ export async function runBuiltinEmailMonitor(
       if (result.syncMethod === 'last-uid') recovered.push(acc.label + ' 未提供 UIDNEXT，已按最新 UID 同步');
       const next = JSON.stringify(result.cursor);
       if (result.baseline) baselineCount += 1;
-      if (result.messages.length === 0) {
-        if (previous !== next) proactiveRepo.recordSignalIfNew(key, 'email', next);
-        continue;
-      }
-
-      unacknowledged.push({ key, previous, next });
+      if (previous !== next) cursorUpdates.push({ key, source: 'email', previous, next });
+      if (result.messages.length === 0) continue;
       for (const msg of result.messages) {
         newMessages.push({
           accountId: acc.id, accountEmail: acc.email, uid: msg.uid,
@@ -249,14 +252,10 @@ export async function runBuiltinEmailMonitor(
       triggered: true,
       shouldWakeWorker,
       matchedEvents,
+      cursorUpdates,
       summary: `发现 ${newMessages.length} 封新邮件（${preview}）${suffix}${note}`,
       notifyTitle: `📧 收到 ${newMessages.length} 封新邮件`,
       notifyBody: formatNotifyBody(newMessages),
-      acknowledge: () => {
-        for (const { key, previous, next } of unacknowledged) {
-          if (proactiveRepo.getSignalCursor(key) === previous) proactiveRepo.recordSignalIfNew(key, 'email', next);
-        }
-      },
       data: { accounts: accountEmails, newCount: newMessages.length, messages: newMessages, errors },
     };
   }
@@ -265,6 +264,7 @@ export async function runBuiltinEmailMonitor(
       ok: false,
       triggered: false,
       failedAccounts,
+      cursorUpdates,
       summary: `邮箱巡检异常：${errors.join('；')}`,
       data: { accounts: accountEmails, newCount: 0, messages: [], errors },
     };
@@ -273,6 +273,7 @@ export async function runBuiltinEmailMonitor(
     return {
       ok: true,
       triggered: false,
+      cursorUpdates,
       summary: `已为 ${baselineCount} 个邮箱建立基线，等待新邮件到达${note}`,
       data: { accounts: accountEmails, newCount: 0, messages: [], errors: [] },
     };
@@ -280,6 +281,7 @@ export async function runBuiltinEmailMonitor(
   return {
     ok: true,
     triggered: false,
+    cursorUpdates,
     summary: `已巡检 ${configured.length} 个邮箱（${accountEmails.join('、')}），暂无新邮件${note}`,
     data: { accounts: accountEmails, newCount: 0, messages: [], errors: [] },
   };

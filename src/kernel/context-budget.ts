@@ -171,7 +171,7 @@ export function buildPartnerBootstrapPrompt(options: {
   }
   if (options.scopeSummary?.trim()) {
     sections.push(
-      `## Earlier Scope Context Summary (Background Only; Core Memory & Workstream take precedence)\n${truncateToTokenBudget(options.scopeSummary.trim(), 450)}`
+      `## Earlier Scope Context Summary (Background Only; Core Memory & Workstream take precedence)\n${truncateToTokenBudget(options.scopeSummary.trim(), 900)}`
     );
   }
   const recentBlock = options.recentConversation?.length ? formatRecentConversationSection(options.recentConversation) : null;

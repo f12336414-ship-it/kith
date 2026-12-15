@@ -41,7 +41,7 @@ export interface DiscoveryServiceDeps {
   dispatchResearchTask?: (input: DispatchTaskInput) => DispatchTaskResult;
   isSystemBusy?: () => boolean;
   getWorkstreamAutonomy?: (slug: string) => string | undefined;
-  dispatchCreationTask?: (input: DispatchTaskInput) => DispatchTaskResult;
+  dispatchCreationTask?: CreationDeps['dispatchCreationTask'];
   hashArtifact?: (relPath: string) => string | null;
   inspectArtifact?: CreationDeps['inspectArtifact'];
 }
@@ -109,7 +109,7 @@ export class DiscoveryService {
     return resolveChatDiscoveryContext(this.shareDeps(), userText);
   }
 
-  handoffToCreation(input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string; revisionReason?: string; clientKey?: string }): CreationHandoffResult {
+  handoffToCreation(input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string; revisionReason?: string; clientKey?: string; triggeredBy?: 'user' | 'auto' }): CreationHandoffResult {
     return handoffDiscoveryToCreation(this.creationDeps(), input);
   }
 
@@ -143,7 +143,7 @@ export class DiscoveryService {
       repo: this.deps.repo, getSettings: this.deps.getSettings, messageRepo: this.deps.messageRepo,
       eventBus: this.deps.eventBus, notifier: this.deps.notifier, enqueuePrivateNotice: this.deps.enqueuePrivateNotice,
       invalidateChatScope: this.deps.invalidateChatScope, dispatchResearchTask: this.deps.dispatchResearchTask,
-      onMakeVideo: (discoveryId, note) => this.handoffToCreation({ discoveryId, customAngle: note }),
+      onMakeVideo: (discoveryId, note) => this.handoffToCreation({ discoveryId, customAngle: note, triggeredBy: 'user' }),
     };
   }
 
@@ -151,7 +151,7 @@ export class DiscoveryService {
     return {
       repo: this.deps.repo, getSettings: this.deps.getSettings,
       getWorkstreamAutonomy: this.deps.getWorkstreamAutonomy,
-      dispatchCreationTask: this.deps.dispatchCreationTask ?? this.deps.dispatchResearchTask,
+      dispatchCreationTask: this.deps.dispatchCreationTask,
       hashArtifact: this.deps.hashArtifact,
       inspectArtifact: this.deps.inspectArtifact,
     };

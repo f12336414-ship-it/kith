@@ -50,7 +50,7 @@ flowchart LR
   - `SqliteEvolutionStore`（演化记录）
   - `SqliteWorkstreamStore`（`workstreams` 与 `workstream_runs` 关联表）
   - `SqliteArtifactStore` / `SqliteArchive`（产物读写与 90 天冷归档）
-- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行，当前版本为 `LATEST_SCHEMA_VERSION`（`v16`）。v15–v16 补充持久化调度急停与恢复（`scheduler_control`）、外发动作与事件逐条核销归因、监控计划与订阅（`monitor_plans`、`event_inbox`、`event_subscriptions`），以及自主探索与创作审核（`discovery_*`、`discovery_rounds`）。
+- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行，当前版本为 `LATEST_SCHEMA_VERSION`（`v17`）。v15–v17 补充持久化调度急停与恢复（`scheduler_control`）、外发动作与事件逐条核销归因、监控计划与订阅（`monitor_plans`、`event_inbox`、`event_subscriptions`）、持久通知去重台账（`notice_dedupe_ledger`），以及自主探索与创作审核（`discovery_*`、`discovery_rounds`）。
 - 权限契约：[sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 严格拒绝打开高于 `LATEST_SCHEMA_VERSION` 的数据库。
 - 每条业务写入归属明确：仅 `TaskStoreService` 写入任务；仅 `SqliteMonitorStore` / `MonitorCoordinator` 推进 `monitor_plans`；仅 `SqliteEventStore` + `event-settlement` 依据 `external_actions` 逐条核销事件；仅 `SqliteDiscoveryStore` / `DiscoveryService` 写入 `discovery_*`；`TaskApprovalGate` 统一裁决高风险或沙箱/外发操作。
 
@@ -61,7 +61,7 @@ flowchart LR
 | `runtime/chat-lane` | `messages`、`messages_fts`、`scope_contexts` | 对话时间线（超过 90 天归档至月度冷库 `workspace/archive/YYYY-MM.db`） |
 | `runtime/task-lane` | `tasks`、`approvals`、`pending_task_deliveries`、`archived_task_keys` | 任务状态机（`queued/running/waiting_approval/needs_human_check/done/failed/cancelled`）、幂等键去重、检查点、人工审批记录、回执待投递记录与冷归档去重 |
 | `runtime/resource-lock` | `resource_locks` | 字典序细粒度互斥锁（TTL 自动过期、审批暂停自动释放） |
-| `runtime/proactive` | `seen_signals`、`notice_deliveries` | 外部信号游标去重、主题显著性评分、`wake_when` 定时唤醒与静默窗口投递 |
+| `runtime/proactive` | `seen_signals`、`notice_deliveries`、`notice_dedupe_ledger` | 外部信号游标去重、主题显著性评分、`wake_when` 定时唤醒、静默窗口投递与永久去重台账 |
 | `runtime/workstream-*` | `workstreams`、`workstream_runs`、`monitor_plans`、`event_inbox`、`event_subscriptions` | 长期工作流结构化元数据索引、结构化巡检计划游标（单调时钟 + `planRevision`）、外部事件去重队列与跨工位订阅路由 |
 | `runtime/task-lane` | `scheduler_control` | 持久化急停/恢复开关及代数 `stop_generation`（急停仅由人工恢复解除，任务入口全链路继承收敛） |
 | `runtime/discovery-*` | `discovery_source_cursors`、`discovery_records`、`discovery_items`、`discovery_deliveries`、`discovery_feedback`、`discovery_rounds` | 探索采集源游标/缺口、发现记录、多源条目标识（含 `source_key`）、创作预览审核状态、用户/AI 分离偏好及每日研究预算轮次 |

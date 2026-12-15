@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ArtifactInspectResult, ArtifactListQuery, ArtifactStorePort, ScopedArtifactInfo } from '../../contracts/repo-ports.js';
 import { CHAT_ATTACHMENT_LIMITS } from '../../contracts/chat-attachment-policy.js';
+import { validateVideoMedia } from './media-validate.js';
 
 const MIME_BY_EXT = new Map<string, string>();
 for (const [mime, extensions] of Object.entries(CHAT_ATTACHMENT_LIMITS.mediaTypes)) {
@@ -197,13 +198,8 @@ export class SqliteArtifactStore implements ArtifactStorePort {
     const ext = path.extname(candidate).toLowerCase();
     if (buf.length === 0) return { exists: true, sizeBytes: 0, sha256, kind: 'other', validMedia: false, reason: '产物文件为空' };
     if (['.mp4', '.m4v', '.mov', '.webm'].includes(ext)) {
-      const valid = ext === '.webm'
-        ? buf.length >= 16 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3
-        : buf.length >= 16 && (
-          buf.subarray(4, 8).toString('ascii') === 'ftyp' ||
-          (ext === '.mov' && ['moov', 'mdat', 'wide'].includes(buf.subarray(4, 8).toString('ascii')))
-        );
-      return { exists: true, sizeBytes: buf.length, sha256, kind: 'video', validMedia: valid, ...(!valid ? { reason: '视频文件头无效，无法播放' } : {}) };
+      const check = validateVideoMedia(candidate, buf, ext);
+      return { exists: true, sizeBytes: buf.length, sha256, kind: 'video', validMedia: check.valid, ...(check.reason ? { reason: check.reason } : {}) };
     }
     if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
       const valid = ext === '.png'

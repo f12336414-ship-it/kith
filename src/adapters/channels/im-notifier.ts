@@ -13,6 +13,10 @@ export class ImNotifier implements NotifierPort {
     return 'feishu:' + createHash('sha256').update(webhook ?? '').digest('hex');
   }
 
+  isVerifiedPersonalTarget(): boolean {
+    return false;
+  }
+
   async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal') {
     if (!this.destination()) return 'skipped' as const;
     const im = this.settings.get().im;

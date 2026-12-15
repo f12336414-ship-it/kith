@@ -28,6 +28,7 @@ export interface QueuedTurn extends ChatTurnOptions {
   cleanInput: string;
   attachments: ChatAttachmentInput[];
   epoch: number;
+  retriedFailover?: boolean;
 }
 
 const digestCapability = (summary: string) => createHash('sha256').update(summary).digest('hex').slice(0, 16);

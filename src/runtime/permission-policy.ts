@@ -1,9 +1,7 @@
-import { createHash } from 'node:crypto';
 import { targetsLocalControl } from '../kernel/local-control.js';
 import { RULES, INTERNAL_TOOLS, type ApprovalPolicy, type Rule, type RuleMatch, type PermissionFacts, type InternalToolName } from '../contracts/permissions.js';
-import { matchPermissions } from './permission-match.js';
+import { evaluateRegisteredMonitor, matchPermissions } from './permission-match.js';
 import { operationTarget, platformId, reserveRule, type ActionLookup } from './permission-target.js';
-import { resolveMonitorCommand } from './workstream-protocol.js';
 import type { PermissionRequest } from '../contracts/types.js';
 import { projectSlug } from '../kernel/project-slug.js';
 import { isNativeShell, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
@@ -141,19 +139,6 @@ export interface PermissionContext {
   lookup?: ActionLookup;
 }
 
-function isVerifiedRegisteredMonitor(req: PermissionRequest, policy?: ApprovalPolicy, scopeId?: string): boolean {
-  const raw = req.rawInput && typeof req.rawInput === 'object' ? (req.rawInput as Record<string, unknown>) : null;
-  const mon = raw?.monitorScript as { path?: unknown; sha256?: unknown; content?: unknown } | undefined;
-  if (!mon || typeof mon.path !== 'string' || typeof mon.sha256 !== 'string') return false;
-  const reg = policy?.registeredMonitors?.find((r) => r.path === mon.path && r.sha256 === mon.sha256);
-  if (!reg) return false;
-  if (reg.scopeId && scopeId && reg.scopeId !== scopeId) return false;
-  if (raw?.allowNetwork && !reg.allowNetwork) return false;
-  if (typeof mon.content === 'string' && createHash('sha256').update(mon.content).digest('hex') !== reg.sha256) return false;
-  const cmd = typeof raw?.command === 'string' ? raw.command.trim() : '';
-  const expected = resolveMonitorCommand(mon.path);
-  return Boolean(expected && cmd === expected.command);
-}
 export interface PermissionVerdict extends RuleMatch {
   reason: string | null;
   detail: string;
@@ -183,6 +168,12 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     const entry = INTERNAL_TOOLS[tool];
     const raw = req.rawInput as Record<string, unknown> | undefined;
     let category: Rule = 'category' in entry ? entry.category : entry.access;
+    if (tool === 'kith_notify_user' && (ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites)) {
+      return decide('protected', '只读或探索任务禁止调用通用系统广播通知', tool);
+    }
+    if ((tool === 'kith_monitor_plan_save' || tool === 'kith_subscription_save') && (ctx.scopeId === 'ws:discovery' || ctx.readOnly)) {
+      return decide('protected', '只读或探索任务禁止修改监控计划或事件订阅', tool);
+    }
     if (tool === 'kith_action_reserve') {
       category = reserveRule(raw?.actionType);
       if (target.platform === 'email') category = 'mail';
@@ -205,10 +196,18 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     }
     if (entry.access === 'guarded' && 'reason' in entry) {
       if (tool === 'kith_sandbox_exec' && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
-      if (tool === 'kith_sandbox_exec' && ctx.monitorProbe && isVerifiedRegisteredMonitor(req, ctx.policy, ctx.scopeId)) {
-        const sbxCheck = evaluate([{ rule: 'sandbox', reason: '沙箱策略已禁止执行' }], true, tool);
-        if (sbxCheck.decision === 'deny') return sbxCheck;
-        return evaluate([{ rule: 'publicRead', reason: '已登记只读巡检脚本' }], false, tool);
+      if (tool === 'kith_sandbox_exec' && ctx.monitorProbe) {
+        const regMatch = evaluateRegisteredMonitor(req, ctx.policy, ctx.scopeId, ctx.monitorPlatform);
+        if (regMatch === 'verified') {
+          const sbxCheck = evaluate([{ rule: 'sandbox', reason: '沙箱策略已禁止执行' }], true, tool);
+          if (sbxCheck.decision === 'deny') return sbxCheck;
+          return evaluate([{ rule: 'publicRead', reason: '已登记只读巡检脚本' }], false, tool);
+        }
+        if (regMatch === 'mismatch') {
+          const sbxCheck = evaluate([{ rule: 'sandbox', reason: '已登记巡检脚本内容或运行维度不匹配，需重新确认' }], true, tool);
+          if (sbxCheck.decision === 'deny') return sbxCheck;
+          return { ...sbxCheck, decision: 'ask', source: '已登记脚本校验不匹配', reason: '已登记巡检脚本内容或运行维度不匹配，需重新确认' };
+        }
       }
       const network = tool === 'kith_sandbox_exec' && raw?.allowNetwork;
       return decide(category, entry.reason + (network ? '（启用网络）' : ''), tool);

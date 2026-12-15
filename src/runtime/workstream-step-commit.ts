@@ -65,7 +65,7 @@ export function prepareDoneEffect(
     const resolved = resolveWaitWakeAt(act, ws, opts.defaultWakeFallbackMs);
     if (!resolved.ok) {
       return {
-        patch: { waitFor: 'time', waitReason: act.reason, wakeAt: null },
+        patch: { waitFor: 'user', waitReason: act.reason, wakeAt: null },
         notice: { title: ws.title, body: '定时唤醒未登记，缺少有效时间或时区，已切换人工确认。', urgency: 'urgent' },
       };
     }
@@ -142,19 +142,17 @@ export function commitWorkstreamStep(
     ...(effect.patch.waitReason !== undefined ? { waitReason: effect.patch.waitReason } : {}),
   } : undefined;
   if (deps.schedule.commitStepSettlement) {
+    const wakeUp: StepSettlementCommit['wakeUp'] = effect?.patch && 'wakeAt' in effect.patch && effect.patch.wakeAt !== undefined
+      ? (effect.patch.wakeAt
+          ? { topicKey: 'ws:' + slug, note: effect.patch.waitReason || '定时跟进', wakeAtIso: effect.patch.wakeAt }
+          : { topicKey: 'ws:' + slug, clear: true })
+      : undefined;
     const committed = deps.schedule.commitStepSettlement({
-      taskId, eventOps: plan?.ops, enqueue, openCircuit, controlPatch,
+      taskId, eventOps: plan?.ops, enqueue, openCircuit, controlPatch, wakeUp,
       notices: noticeJobs.length ? noticeJobs : undefined,
     });
     if (committed === false) return false;
-    if (effect?.patch) {
-      if ('wakeAt' in effect.patch && effect.patch.wakeAt !== undefined) {
-        deps.workstreams.updateWorkstream(slug, {
-          wakeAt: effect.patch.wakeAt,
-          ...(effect.patch.waitFor !== undefined ? { waitFor: effect.patch.waitFor, waitReason: effect.patch.waitReason } : {}),
-        });
-      } else deps.workstreams.projectControlMarkdown?.(slug);
-    }
+    if (effect?.patch) deps.workstreams.projectControlMarkdown?.(slug);
     if (!isStopped) deps.proactive.kickDeliveries?.();
     if (effect?.notice) noticesApi.recordChatMirror(slug, effect.notice.title, effect.notice.body, effect.notice.urgency, `step:${taskId}`, stepNotice?.job.item.id);
     if (plan?.exhaustedNotice) noticesApi.recordChatMirror(plan.exhaustedNotice.slug, plan.exhaustedNotice.title, plan.exhaustedNotice.body, 'urgent', `evt_exhausted:${taskId}`);

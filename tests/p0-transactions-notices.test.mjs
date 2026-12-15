@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js';
 import { shouldBroadcastTaskCompletion } from '../dist/runtime/task-completion-coordinator.js';
 import { buildWorkstreamNoticeJob } from '../dist/runtime/workstream-notices.js';
 import { bootP0Harness, sha256, withSqliteFault, withTempWs } from './helpers/p0-harness.mjs';
@@ -121,6 +122,13 @@ test('T13: NoticeDelivery private_share excludes webhooks, suspends on fingerpri
       // 1. Excludes desktop & feishu group webhooks from private share targets.
       const targets = env.discovery.listShareTargets();
       assert.deepEqual(targets.map((t) => t.id), ['qq:app1:owner']);
+
+      env.settings.update({
+        discovery: {
+          ...DEFAULT_DISCOVERY_SETTINGS, enabled: true, quietHoursStart: '00:00', quietHoursEnd: '00:00',
+          privateShareTarget: 'qq:app1:owner',
+        },
+      });
 
       // 2. First private share succeeds to fp-owner-v1.
       const res1 = await env.proactive.enqueuePrivateNotice({

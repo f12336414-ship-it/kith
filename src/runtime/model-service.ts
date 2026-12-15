@@ -11,7 +11,7 @@ import { ModelCooldownTracker } from './model-failover.js';
 import { EMPTY_CONNECTION_USAGE, ModelQuotaCache } from './model-quota-cache.js';
 import { inferWorkstreamMcpTags } from './workstream-protocol.js';
 import {
-  assertUnique, buildCandidate, deleteRequest, editRequest, parse, probeRequest, routeRequest, saveRequest, type ModelKeys,
+  assertUnique, buildCandidate, deleteRequest, editRequest, findConnectionReferences, parse, probeRequest, routeRequest, saveRequest, type ModelKeys,
 } from './model-validation.js';
 
 interface Dependencies {
@@ -122,21 +122,30 @@ export class ModelService {
     return { quotas };
   }
 
+  private resolvePin(models: ModelCatalog, lane: 'chat' | 'task', scopeId?: string, once?: ModelChoice, requiresBrowser = false, profile?: string): ModelPin {
+    let pin = resolveModel(models, lane, scopeId, once);
+    if (!once && this.cooldowns.isCoolingDown(pin.connectionId)) {
+      const backup = this.cooldowns.selectBackupChoice(models, pin.connectionId, {
+        allowedFallbacks: resolveFallbacks(models, lane, scopeId),
+        requiresBrowser,
+        hasBrowser: (c) => browserForProfile(browserServers(this.deps.mcps, c), profile).length > 0,
+      });
+      if (backup) pin = resolveModel(models, lane, scopeId, backup);
+    }
+    if (models.connections.find(c => c.id === pin.connectionId)?.kind === 'api') pin.builtInOnly = true;
+    return pin;
+  }
+
+  pinChat(scopeId?: string): ModelPin {
+    return this.resolvePin(this.deps.settings.get().models, 'chat', scopeId);
+  }
+
   pinTask(scope: string, payload: Record<string, unknown>, once?: ModelChoice): ModelPin {
     const { models } = this.deps.settings.get();
     const slug = parseWorkstreamScopeSlug(scope);
     const configured = (slug && this.deps.workstreams.getBySlug(slug)?.browserProfile) || undefined;
     const requiresBrowser = Array.isArray(payload.mcpTags) && payload.mcpTags.some(browserTag);
-    let pin = resolveModel(models, 'task', scope, once);
-    if (!once && this.cooldowns.isCoolingDown(pin.connectionId)) {
-      const backup = this.cooldowns.selectBackupChoice(models, pin.connectionId, {
-        allowedFallbacks: resolveFallbacks(models, 'task', scope),
-        requiresBrowser,
-        hasBrowser: (c) => browserForProfile(browserServers(this.deps.mcps, c), configured).length > 0,
-      });
-      if (backup) pin = resolveModel(models, 'task', scope, backup);
-    }
-    if (models.connections.find(c => c.id === pin.connectionId)?.kind === 'api') pin.builtInOnly = true;
+    const pin = this.resolvePin(models, 'task', scope, once, requiresBrowser, configured);
     if (configured) pin.browserProfile = configured;
     if (requiresBrowser) {
       const requested = (payload.mcpTags as string[]).filter(t => browserTag(t) && t.startsWith('browser:'));
@@ -149,14 +158,14 @@ export class ModelService {
     return pin;
   }
 
-  reportConnectionLimit(connectionId: string, reason: string, scopeId?: string, requiresBrowser = false): ModelChoice | null {
+  reportConnectionLimit(connectionId: string, reason: string, scopeId?: string, requiresBrowser = false, lane: 'chat' | 'task' = 'task'): ModelChoice | null {
     this.cooldowns.markUnhealthy(connectionId, reason);
     this.failures.set(connectionId, /429|Rate Limit|Quota/i.test(reason) ? '额度受限（冷却中）' : '账号校验受限（冷却中）');
     const { models } = this.deps.settings.get();
     const slug = scopeId ? parseWorkstreamScopeSlug(scopeId) : null;
     const browserProfile = (slug && this.deps.workstreams.getBySlug(slug)?.browserProfile) || undefined;
     return this.cooldowns.selectBackupChoice(models, connectionId, {
-      allowedFallbacks: resolveFallbacks(models, 'task', scopeId),
+      allowedFallbacks: resolveFallbacks(models, lane, scopeId),
       requiresBrowser,
       hasBrowser: (c) => browserForProfile(browserServers(this.deps.mcps, c), browserProfile).length > 0,
     });
@@ -216,10 +225,8 @@ export class ModelService {
       if ((old.version !== item.version || old.models.some(m => !item.models.includes(m))) && this.active(item.id).length) {
         throw new Error('该连接有未结束任务，请在空闲后更新授权');
       }
-      for (const pair of [models.defaults, ...Object.values(models.workstreams)]) {
-        for (const use of [pair.chat, pair.task]) {
-          if (use?.connectionId === item.id && use.model && !item.models.includes(use.model)) throw new Error('请先改派当前使用的模型');
-        }
+      if (findConnectionReferences(models, item.id).some(r => r.model && !item.models.includes(r.model))) {
+        throw new Error('请先改派当前使用的模型（含备用分配）');
       }
       models.connections[models.connections.indexOf(old)] = item;
     } else models.connections.push(item);
@@ -255,8 +262,9 @@ export class ModelService {
     const models = this.load(revision);
     const item = models.connections.find(c => c.id === id);
     if (!item) throw new Error('连接不存在');
-    if (this.active(id).length || [models.defaults, ...Object.values(models.workstreams)].some(p =>
-      p.chat?.connectionId === id || p.task?.connectionId === id)) throw new Error('请先改派所有引用该连接的分配，并等待任务结束');
+    if (this.active(id).length || findConnectionReferences(models, id).length > 0) {
+      throw new Error('请先改派所有引用该连接的分配（含备用模型），并等待任务结束');
+    }
     models.connections.splice(models.connections.indexOf(item), 1);
     const result = this.commit(models);
     if (item.secretName) this.deps.keys.remove(item.secretName);

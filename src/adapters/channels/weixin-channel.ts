@@ -140,6 +140,10 @@ export class WeixinChannel implements ChannelPort, NotifierPort {
     return cfg.enabled && cfg.notifyEnabled && cfg.allowedUserIds[0] ? 'wx:' + cfg.botId + ':' + cfg.allowedUserIds[0] : undefined;
   }
 
+  isVerifiedPersonalTarget(): boolean {
+    return Boolean(this.destination());
+  }
+
   async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal') {
     const cfg = this.getConfig();
     const token = this.getToken();

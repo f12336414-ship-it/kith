@@ -8,82 +8,66 @@ export const SELECT_TASKS = `SELECT *, EXISTS (
   SELECT 1 FROM pending_task_deliveries WHERE task_id = tasks.id
 ) AS pending FROM tasks`;
 
+export function insertTaskRowInTx(db: DatabaseSync, task: TaskRecord): void {
+  db.prepare(
+    `INSERT INTO tasks (id, kind, title, queue_profile, status, human_check_reason, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, origin_kind, parent_task_id, stop_generation, capability_json, created_at, updated_at, scope_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    task.id, task.kind, task.title, task.queueProfile, task.status, task.humanCheckReason ?? null,
+    task.idempotencyKey, task.sideEffect ? 1 : 0, task.payloadJson,
+    task.resourceKeys ? JSON.stringify(task.resourceKeys) : null,
+    task.checkpointJson ?? null, task.receipt ? JSON.stringify(task.receipt) : null,
+    task.originKind ?? null, task.parentTaskId ?? null, task.stopGeneration ?? 0,
+    task.capabilityCeiling ? JSON.stringify(task.capabilityCeiling) : null,
+    task.createdAt, task.updatedAt, task.scopeId ?? 'main',
+  );
+}
+
+export function createTaskInTx(db: DatabaseSync, task: TaskRecord): void {
+  const cleanSlug = parseWorkstreamScopeSlug(task.scopeId);
+  let stepPayload: Record<string, unknown> | undefined;
+  if (cleanSlug && task.kind === 'workstream-step') {
+    stepPayload = JSON.parse(task.payloadJson) as Record<string, unknown>;
+    if (!(typeof stepPayload.runIndex === 'number' && stepPayload.runIndex > 0)) {
+      db.prepare('UPDATE workstreams SET run_seq = run_seq + 1 WHERE lower(slug) = lower(?)').run(cleanSlug);
+      const seqRow = db.prepare('SELECT run_seq FROM workstreams WHERE lower(slug) = lower(?)').get(cleanSlug) as { run_seq?: unknown } | undefined;
+      stepPayload.runIndex = Math.max(1, Number(seqRow?.run_seq ?? 1));
+      task.payloadJson = JSON.stringify(stepPayload);
+    }
+  }
+  insertTaskRowInTx(db, task);
+  if (cleanSlug) {
+    db.prepare('INSERT INTO workstream_runs (workstream_slug, task_id, created_at) VALUES (?, ?, ?)').run(cleanSlug, task.id, task.createdAt);
+    if (task.kind === 'workstream-step') {
+      db.prepare('UPDATE workstream_actions SET payload_json=NULL WHERE slug=? AND action_key=?').run(cleanSlug, task.idempotencyKey);
+      const trigger = stepPayload?.trigger as { data?: { eventIds?: unknown } } | undefined;
+      const evIds = trigger?.data?.eventIds;
+      if (Array.isArray(evIds) && evIds.length > 0) {
+        const disp = db.prepare(
+          stepPayload?.recoveryMode
+            ? `UPDATE event_inbox SET status = 'dispatched', task_id = ?, attempt_version = attempt_version + 1, dispatched_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued', 'dispatched')`
+            : `UPDATE event_inbox SET status = 'dispatched', task_id = ?, attempts = attempts + 1, attempt_version = attempt_version + 1, dispatched_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'`
+        );
+        for (const eid of evIds) {
+          if (typeof eid === 'string' && eid) disp.run(task.id, task.createdAt, task.createdAt, eid);
+        }
+      }
+    }
+  }
+}
+
 export class SqliteTaskStore implements TaskRepo {
   constructor(private readonly db: DatabaseSync, private readonly archived?: (scope: string, key: string) => TaskRecord | null) {}
 
   create(task: TaskRecord): void {
-    const cleanSlug = parseWorkstreamScopeSlug(task.scopeId);
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      let stepPayload: Record<string, unknown> | undefined;
-      if (cleanSlug && task.kind === 'workstream-step') {
-        stepPayload = JSON.parse(task.payloadJson) as Record<string, unknown>;
-        if (!(typeof stepPayload.runIndex === 'number' && stepPayload.runIndex > 0)) {
-          this.db.prepare('UPDATE workstreams SET run_seq = run_seq + 1 WHERE lower(slug) = lower(?)').run(cleanSlug);
-          const seqRow = this.db.prepare('SELECT run_seq FROM workstreams WHERE lower(slug) = lower(?)').get(cleanSlug) as { run_seq?: unknown } | undefined;
-          stepPayload.runIndex = Math.max(1, Number(seqRow?.run_seq ?? 1));
-          task.payloadJson = JSON.stringify(stepPayload);
-        }
-      }
-      this.insertTaskRow(task);
-      if (cleanSlug) {
-        this.db
-          .prepare('INSERT INTO workstream_runs (workstream_slug, task_id, created_at) VALUES (?, ?, ?)')
-          .run(cleanSlug, task.id, task.createdAt);
-        // Consume the action in the enqueue transaction, keeping its key for receipt replay.
-        if (task.kind === 'workstream-step') {
-          this.db.prepare('UPDATE workstream_actions SET payload_json=NULL WHERE slug=? AND action_key=?')
-            .run(cleanSlug, task.idempotencyKey);
-          const trigger = stepPayload?.trigger as { data?: { eventIds?: unknown } } | undefined;
-          const evIds = trigger?.data?.eventIds;
-          if (Array.isArray(evIds) && evIds.length > 0) {
-            const disp = this.db.prepare(
-              stepPayload?.recoveryMode
-                ? `UPDATE event_inbox SET status = 'dispatched', task_id = ?, attempt_version = attempt_version + 1, dispatched_at = ?, updated_at = ?
-                   WHERE id = ? AND status IN ('queued', 'dispatched')`
-                : `UPDATE event_inbox SET status = 'dispatched', task_id = ?, attempts = attempts + 1, attempt_version = attempt_version + 1, dispatched_at = ?, updated_at = ?
-                   WHERE id = ? AND status = 'queued'`
-            );
-            for (const eid of evIds) {
-              if (typeof eid === 'string' && eid) disp.run(task.id, task.createdAt, task.createdAt, eid);
-            }
-          }
-        }
-      }
+      createTaskInTx(this.db, task);
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
       throw err;
     }
-  }
-
-  private insertTaskRow(task: TaskRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO tasks (id, kind, title, queue_profile, status, human_check_reason, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, origin_kind, parent_task_id, stop_generation, capability_json, created_at, updated_at, scope_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        task.id,
-        task.kind,
-        task.title,
-        task.queueProfile,
-        task.status,
-        task.humanCheckReason ?? null,
-        task.idempotencyKey,
-        task.sideEffect ? 1 : 0,
-        task.payloadJson,
-        task.resourceKeys ? JSON.stringify(task.resourceKeys) : null,
-        task.checkpointJson ?? null,
-        task.receipt ? JSON.stringify(task.receipt) : null,
-        task.originKind ?? null,
-        task.parentTaskId ?? null,
-        task.stopGeneration ?? 0,
-        task.capabilityCeiling ? JSON.stringify(task.capabilityCeiling) : null,
-        task.createdAt,
-        task.updatedAt,
-        task.scopeId ?? 'main'
-      );
   }
 
   getById(id: string): TaskRecord | null {

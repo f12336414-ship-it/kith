@@ -19,6 +19,7 @@ import { parseFrontmatter } from '../../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../../dist/domain/memory/memory-service.js';
 import { EventBus } from '../../dist/kernel/event-bus.js';
 import { DiscoveryService } from '../../dist/runtime/discovery-service.js';
+import { buildCreationDispatchContext, createPrivateShareDeliveryHooks } from '../../dist/runtime/discovery-wiring.js';
 import { ExternalActionGuard } from '../../dist/runtime/external-action-guard.js';
 import { createInternalToolHandlers } from '../../dist/runtime/internal-tool-handlers.js';
 import { ProactiveEngine } from '../../dist/runtime/proactive.js';
@@ -151,10 +152,12 @@ export function bootP0Harness(ws, opts = {}) {
       dispatchResearchTask: (input) => tasks.dispatchTask(input, undefined, {
         origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true,
       }),
+      dispatchCreationTask: (input, persist) => tasks.dispatchTask(input, undefined, buildCreationDispatchContext(ws, input, persist)),
       getWorkstreamAutonomy: (s) => store.workstreams.getBySlug(s)?.autonomy,
       hashArtifact: (rel) => store.artifacts.hashArtifact?.(rel) ?? null,
       inspectArtifact: (rel) => store.artifacts.inspectArtifact?.(rel) ?? null,
     });
+    proactive.setPrivateDeliveryHooks(createPrivateShareDeliveryHooks({ repo: store.discovery, getSettings: () => discovery.getSettings() }));
 
     const handlers = createInternalToolHandlers({
       workspaceDir: ws, workstreams, memory: mem, tasks, sandbox, skillLoader: skills,

@@ -230,7 +230,8 @@ export class SqliteEventStore implements EventInboxRepo {
     taskId: string,
     status: 'verified' | 'needs_check' | 'queued' | 'failed',
     error?: string,
-    externalActionId?: string
+    externalActionId?: string,
+    settlementReason?: string
   ): number {
     const now = new Date().toISOString();
     const resolvedAt = status === 'verified' || status === 'failed' ? now : null;
@@ -240,9 +241,10 @@ export class SqliteEventStore implements EventInboxRepo {
            task_id = CASE WHEN ? = 'queued' THEN NULL ELSE task_id END,
            last_error = COALESCE(?, last_error),
            external_action_id = COALESCE(?, external_action_id),
+           settlement_reason = COALESCE(?, settlement_reason),
            resolved_at = COALESCE(?, resolved_at), updated_at = ?
        WHERE task_id = ? AND status = 'dispatched'`
-    ).run(status, status, error ?? null, externalActionId ?? null, resolvedAt, now, taskId);
+    ).run(status, status, error ?? null, externalActionId ?? null, settlementReason ?? null, resolvedAt, now, taskId);
     return Number(res.changes);
   }
 

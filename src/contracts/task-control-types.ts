@@ -16,6 +16,7 @@ export interface SchedulerControlRepo {
 
 export type TaskTrustedOrigin =
   | 'user_web'
+  | 'user_workstream'
   | 'user_im'
   | 'user_chat'
   | 'workstream_schedule'
@@ -37,7 +38,7 @@ export interface TaskCapabilityCeiling {
   workstreamControlRevision?: number;
 }
 
-export interface TaskTrustedContext {
+export interface TaskTrustedContext<TTask = unknown> {
   origin: TaskTrustedOrigin;
   parentTaskId?: string;
   previewOnly?: boolean;
@@ -45,4 +46,5 @@ export interface TaskTrustedContext {
   denyPlatformWrites?: boolean;
   allowDiscoveryReadOnly?: boolean;
   allowedWriteRoots?: string[];
+  persistTask?: (task: TTask) => void;
 }

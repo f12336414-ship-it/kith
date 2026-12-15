@@ -59,14 +59,11 @@ import { updateRuntimeSettings } from './runtime/settings.js';
 import { ChatContextManager } from './runtime/chat-context-manager.js';
 import { projectSlug } from './kernel/project-slug.js';
 import { ChatLane } from './runtime/chat-lane.js';
-import { DiscoveryService } from './runtime/discovery-service.js';
-import { DoctorService } from './runtime/doctor.js';
-import { ExternalActionGuard } from './runtime/external-action-guard.js';
+import { DiscoveryService } from './runtime/discovery-service.js'; import { buildCreationDispatchContext, createPrivateShareDeliveryHooks } from './runtime/discovery-wiring.js';
+import { DoctorService } from './runtime/doctor.js'; import { ExternalActionGuard } from './runtime/external-action-guard.js';
 import { createInternalToolHandlers } from './runtime/internal-tool-handlers.js';
-import { LoginPromptManager } from './runtime/login-prompt-manager.js';
-import { LoginResumeCoordinator } from './runtime/login-resume-coordinator.js';
-import { ProactiveEngine } from './runtime/proactive.js';
-import { ResourceLockManager } from './runtime/resource-lock.js';
+import { LoginPromptManager } from './runtime/login-prompt-manager.js'; import { LoginResumeCoordinator } from './runtime/login-resume-coordinator.js';
+import { ProactiveEngine } from './runtime/proactive.js'; import { ResourceLockManager } from './runtime/resource-lock.js';
 import { PermissionReview } from './runtime/permission-review.js';
 import { TaskApprovalGate } from './runtime/task-approval-gate.js';
 import { createChatNoticeRecorder, createImApprovalHandler } from './runtime/im-approval-reply.js';
@@ -150,9 +147,10 @@ async function bootstrap(): Promise<void> {
     messageRepo: storage.messages, eventBus, notifier, enqueuePrivateNotice: (o) => proactive.enqueuePrivateNotice(o),
     invalidateChatScope: (s) => invalidateChatScope?.(s),
     dispatchResearchTask: (input) => tasks.dispatchTask(input, undefined, { origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true }),
+    dispatchCreationTask: (input, persist) => tasks.dispatchTask(input, undefined, buildCreationDispatchContext(WORKSPACE_DIR, input, persist)),
     getWorkstreamAutonomy: (s) => storage.workstreams.getBySlug(s)?.autonomy, hashArtifact: (rel) => storage.artifacts.hashArtifact?.(rel) ?? null, inspectArtifact: (rel) => storage.artifacts.inspectArtifact?.(rel) ?? null,
     isSystemBusy: () => storage.tasks.listProgressTasks().length > 0 || isChatBusy(),
-  });
+  }); proactive.setPrivateDeliveryHooks(createPrivateShareDeliveryHooks({ repo: storage.discovery, getSettings: () => discovery.getSettings() }));
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
       workspaceDir: WORKSPACE_DIR, workstreams, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
@@ -172,7 +170,7 @@ async function bootstrap(): Promise<void> {
   const factory = createEngineFactory(oauthManager, secrets.modelKeys, internalToolSpecs);
   const models = new ModelService({ settings, factory, oauth: oauthManager, keys: secrets.modelKeys, mcps: externalMcps,
     tasks: storage.tasks, workstreams: storage.workstreams, usage: storage.usage, quotaProbe: probeConnectionQuota, onChange: () => taskLane.kick() });
-  const chatEngine = new ModelRouter('chat', settings, factory, externalMcps);
+  const chatEngine = new ModelRouter('chat', settings, factory, externalMcps, { resolveChatPin: (s) => models.pinChat(s), onChatLimit: (p, r, s) => models.reportConnectionLimit(p.connectionId, r, s, false, 'chat') });
   const taskEngine = new ModelRouter('task', settings, factory, externalMcps);
   const chatLane = new ChatLane({
     chatRoDir, canonicalizePath: canonicalPath, workspaceDir: WORKSPACE_DIR, engine: chatEngine, capabilityServer: mcpServer, memory, tasks, billing,
@@ -183,6 +181,7 @@ async function bootstrap(): Promise<void> {
     getChatExternalMcps: () => externalMcps.getServersForLane('chat'),
     getPersona: () => settings.get().persona,
     resolveDiscoveryHint: (t, s) => (s === 'main' ? discovery.resolveChatContext(t) : undefined),
+    onChatFailover: (p, r, s) => models.reportConnectionLimit(p.connectionId, r, s, false, 'chat'),
   });
   invalidateChatScope = (s) => chatLane.invalidateScope(s); isChatBusy = () => chatLane.getStatus().busy;
 
@@ -257,7 +256,7 @@ async function bootstrap(): Promise<void> {
       workstreams: {
         listWorkstreams: () => workstreams.listWorkstreams(), getWorkstreamDetail: (slug) => workstreams.getWorkstreamDetail(slug),
         createWorkstream: (i) => workstreams.createWorkstream(i), updateWorkstream: (slug, patch) => workstreamRuntime.updateAndResume(slug, patch),
-        triggerWorkstream: (slug, note, autonomyLimit) => workstreamRuntime.triggerStep(slug, { source: 'user', summary: note ?? '', autonomyLimit }),
+        triggerWorkstream: (slug, note, autonomyLimit) => workstreamRuntime.triggerStep(slug, { source: 'user', actor: 'user', summary: note ?? '', autonomyLimit }),
         ingestWorkstreamEvent: (slug, input) => workstreamRuntime.ingestEvent(slug, input),
       },
     }),
@@ -270,7 +269,7 @@ async function bootstrap(): Promise<void> {
       listCursors: () => discovery.listCursors(), listShareTargets: () => discovery.listShareTargets(),
       collectDueSources: (n, k) => discovery.collectDueSources(n, k), deliverSelectedShares: (n) => discovery.deliverSelectedShares(n),
       applyFeedback: (i) => discovery.recordFeedback({ ...i, scope: 'user' }),
-      handoffToCreation: (i) => discovery.handoffToCreation(i), reviewCreationDelivery: (i) => discovery.reviewCreationDelivery(i),
+      handoffToCreation: (i) => discovery.handoffToCreation({ ...i, triggeredBy: 'user' }), reviewCreationDelivery: (i) => discovery.reviewCreationDelivery(i),
     }),
     createAuthSettingsRoutes({
       settings, auth: authService, externalMcps, localTools, previewPolicy: (...args) => review.preview(...args),

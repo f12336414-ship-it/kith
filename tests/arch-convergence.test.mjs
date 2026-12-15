@@ -181,7 +181,7 @@ test('03 & 04: Reverse-order B-only confirmation leaves A needs_check, and Exter
         taskId, scopeId: 'ws:blog-ops',
       });
       assert.equal(resvB.allowed, true);
-      guard.finish({ actionId: resvB.actionId, status: 'confirmed', externalId: '222B' }, { taskId, scopeId: 'ws:blog-ops' });
+      guard.finish({ actionId: resvB.actionId, status: 'confirmed', externalId: '222B', externalUrl: 'https://blog.csdn.net/me/article/details/100#222B' }, { taskId, scopeId: 'ws:blog-ops' });
 
       // Canonical dedup blocks second reply to 222B with rewritten text via '#222B' or 'csdn:comment:222B' or 'reply_comment'
       const dup1 = guard.reserve({

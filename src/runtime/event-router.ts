@@ -63,6 +63,23 @@ function buildBatchSummary(batch: readonly EventInboxRecord[]): string {
 export class EventRouter {
   constructor(private readonly deps: EventRouterDeps) {}
 
+  expandEventsForCommit(inputs: readonly IngestEventInput[]): IngestEventInput[] {
+    const out: IngestEventInput[] = [];
+    for (const input of inputs) {
+      if (input.targetSlug) {
+        out.push(input);
+        continue;
+      }
+      const subs = this.deps.subscriptions
+        .findMatchingSubscriptions(input.source, input.eventType, input.platform)
+        .filter((s) => matchesSubscriptionPattern(s.matchPattern, input));
+      for (const s of subs) {
+        out.push({ ...input, targetSlug: s.targetSlug, priority: Math.min(input.priority ?? 1, s.priority) as EventPriority });
+      }
+    }
+    return out;
+  }
+
   routeEvent(input: IngestEventInput): { routed: EventInboxRecord[]; deduplicated: number } {
     const targets = input.targetSlug
       ? [{ slug: input.targetSlug, priority: input.priority ?? 1 }]
@@ -157,7 +174,7 @@ export class EventRouter {
   }
 
   onTaskCancelled(taskId: string): number {
-    return this.deps.events.resolveByTask(taskId, 'queued', '任务已取消，释放事件占用');
+    return this.deps.events.resolveByTask(taskId, 'needs_check', '任务已取消，已冻结事件等待人工确认或重派', undefined, 'task_cancelled');
   }
 
   planTaskCompletion(task: TaskRecord, receipt: TaskReceipt, rawOutput?: string): EventSettlementPlan {

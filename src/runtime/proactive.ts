@@ -8,7 +8,7 @@ import type {
   ProactiveWakeupInput,
   QuietGateConfig,
 } from '../contracts/runtime-types.js';
-import { NoticeDelivery } from './notice-delivery.js';
+import { NoticeDelivery, type NoticeDeliveryHooks } from './notice-delivery.js';
 import { MemoryService } from '../domain/memory/memory-service.js';
 
 const DEFAULT_QUIET_GATE: QuietGateConfig = {
@@ -43,6 +43,10 @@ export class ProactiveEngine {
 
   setWakeupHandler(handler: (w: { topicKey: string; note: string; wakeAtIso: string }) => Promise<boolean | 'defer'> | boolean | 'defer'): void {
     this.onWakeup = handler;
+  }
+
+  setPrivateDeliveryHooks(hooks: NoticeDeliveryHooks): void {
+    this.delivery.setHooks(hooks);
   }
 
   listState(): { items: ProactiveItem[]; topics: ProactiveStateRecord[] } {

@@ -132,7 +132,7 @@ function applyMessages(
 
   const remainingMsgIds = new Set(active.map((a) => a.msgId).filter((x): x is string => Boolean(x)));
   const supersededIds = new Set([...evictedIds].filter((id) => !remainingMsgIds.has(id)));
-  return { list: active.slice(-8), supersededIds, evictedBodies };
+  return { list: active.slice(-200), supersededIds, evictedBodies };
 }
 
 export function mergeActiveConstraints(

@@ -113,7 +113,7 @@ export function createDiscoveryRoutes(deps: DiscoveryRoutesDeps): WebRouteModule
         } catch (err) {
           const code = (err as { code?: string })?.code;
           if (code === 'TARGET_WORKSTREAM_REQUIRED') throw new HttpError(400, (err as Error).message);
-          if (code === 'CONFLICT') throw new HttpError(409, (err as Error).message);
+          if (code === 'CONFLICT' || code === 'CREATION_PAUSED') throw new HttpError(409, (err as Error).message);
           if (/not found/i.test(err instanceof Error ? err.message : '')) throw new HttpError(404, (err as Error).message);
           throw err;
         }

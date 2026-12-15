@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CircuitReason, PendingWorkAction, StepSettlementCommit, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 import { resolveEventOpsInTx } from './sqlite-event-store.js';
-import { saveNoticeInTx } from './sqlite-proactive-store.js';
+import { clearWakeWhenInTx, saveNoticeInTx, setWakeWhenInTx } from './sqlite-proactive-store.js';
 import { updateWorkstreamControlInTx } from './sqlite-workstream-store.js';
 
 export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
@@ -34,6 +34,15 @@ export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
       if (input.controlPatch) {
         const { slug, ...patch } = input.controlPatch;
         updateWorkstreamControlInTx(this.db, slug, patch, now);
+      }
+      if (input.wakeUp) {
+        if ('clear' in input.wakeUp) clearWakeWhenInTx(this.db, input.wakeUp.topicKey);
+        else setWakeWhenInTx(this.db, input.wakeUp.topicKey, input.wakeUp.note, input.wakeUp.wakeAtIso, now);
+      }
+      if (input.controlPatch?.waitFor === 'time') {
+        const wakeRow = this.db.prepare("SELECT wake_when FROM seen_signals WHERE signal_key = ? AND wake_when IS NOT NULL")
+          .get(`topic:ws:${input.controlPatch.slug}`);
+        if (!wakeRow) throw new Error('wait_for=time requires a persisted wakeup timer in seen_signals');
       }
       for (const n of input.notices ?? []) {
         saveNoticeInTx(this.db, n.dedupeKey ? { ...n.job, dedupeKey: n.dedupeKey } : n.job);

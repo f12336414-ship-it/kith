@@ -130,7 +130,7 @@ export interface MemoryToolPort extends ProjectMemoryPort {
 }
 
 export interface TaskDispatchPort {
-  dispatchTask(input: DispatchTaskInput, once?: ModelChoice, trusted?: TaskTrustedContext): DispatchTaskResult;
+  dispatchTask(input: DispatchTaskInput, once?: ModelChoice, trusted?: TaskTrustedContext<TaskRecord>): DispatchTaskResult;
 }
 
 export interface TaskCancellation {

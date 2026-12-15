@@ -8,19 +8,31 @@ type NoticeFixedRecipient = NonNullable<NoticeJob['fixedRecipient']>;
 const MAX_ATTEMPTS = 6;
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
-type Store = Pick<ProactiveRepo, 'saveNotice' | 'listNotices' | 'deleteNotice'>;
+type Store = Pick<ProactiveRepo, 'saveNotice' | 'listNotices' | 'deleteNotice' | 'getSettledNotice' | 'markNoticeSettled'>;
+
+export interface NoticeDeliveryHooks {
+  canDeliverPrivate?: (job: NoticeJob, now: number) => 'allow' | 'defer' | 'suspend';
+  onNoticeSettled?: (job: NoticeJob) => void;
+}
 
 export class NoticeDelivery {
   private readonly jobs = new Map<string, NoticeJob>();
   private readonly sending = new Set<string>();
   private stopped = false;
+  private hooks: NoticeDeliveryHooks = {};
 
   constructor(
     private readonly repo: Store,
     private readonly notifier: NotifierPort,
     private readonly isStopped?: () => boolean,
+    hooks?: NoticeDeliveryHooks,
   ) {
+    if (hooks) this.hooks = hooks;
     for (const job of repo.listNotices()) this.adoptJob(job, true);
+  }
+
+  setHooks(hooks: NoticeDeliveryHooks): void {
+    this.hooks = hooks;
   }
 
   outstanding(): ProactiveItem[] {
@@ -81,7 +93,20 @@ export class NoticeDelivery {
   private findExistingByDedupe(dedupeKey?: string): NoticeJob | undefined {
     if (!dedupeKey) return undefined;
     for (const job of this.jobs.values()) if (job.dedupeKey === dedupeKey) return job;
-    return this.repo.listNotices().find((j) => j.dedupeKey === dedupeKey);
+    const queued = this.repo.listNotices().find((j) => j.dedupeKey === dedupeKey);
+    if (queued) return queued;
+    const settled = this.repo.getSettledNotice?.(dedupeKey);
+    if (!settled) return undefined;
+    return {
+      dedupeKey,
+      channels: settled.recipient ? { [settled.recipient]: 'accepted' } : {},
+      attempts: 1,
+      dueAt: 0,
+      item: {
+        id: settled.noticeId, topicKey: '', title: '', body: '', urgency: 'normal',
+        createdAt: settled.settledAt, status: settled.status as ProactiveItem['status'],
+      },
+    };
   }
 
   start(item: ProactiveItem, policy?: Record<string, string>, dedupeKey?: string): Promise<void> {
@@ -120,7 +145,7 @@ export class NoticeDelivery {
 
   async retry(now: number): Promise<void> {
     if (this.stopped || this.isStopped?.()) return;
-    for (const job of this.jobs.values()) {
+    for (const job of [...this.jobs.values()]) {
       if (job.dueAt <= now && job.item.status === 'queued') await this.deliver(job, now);
     }
   }
@@ -143,8 +168,15 @@ export class NoticeDelivery {
     item.status = statuses.includes('pending') ? 'queued' : statuses.includes('uncertain') ? 'uncertain'
       : statuses.includes('failed') || statuses.includes('suspended') ? 'local'
       : statuses.includes('accepted') || statuses.includes('sent') ? 'delivered' : 'local';
-    if (item.status === 'queued' || item.status === 'uncertain') this.repo.saveNotice(job);
-    else this.dismiss(item.id);
+    if (item.status === 'queued' || item.status === 'uncertain') {
+      this.repo.saveNotice(job);
+      if (item.status === 'uncertain') this.hooks.onNoticeSettled?.(job);
+      return;
+    }
+    if (this.repo.markNoticeSettled) this.repo.markNoticeSettled(item.id, job.dedupeKey, item.status, job.fixedRecipient?.channelId);
+    else this.repo.deleteNotice(item.id);
+    this.jobs.delete(item.id);
+    this.hooks.onNoticeSettled?.(job);
   }
 
   private resolveTarget(job: NoticeJob, key: string): { target?: NotifierPort; status?: 'skipped' | 'suspended' } {
@@ -163,6 +195,19 @@ export class NoticeDelivery {
   private async deliver(job: NoticeJob, now = Date.now()): Promise<void> {
     const { item, channels } = job;
     if (this.sending.has(item.id) || this.stopped || this.isStopped?.()) return;
+    if (job.audience === 'private_share' && this.hooks.canDeliverPrivate) {
+      const gate = this.hooks.canDeliverPrivate(job, now);
+      if (gate === 'defer') {
+        job.dueAt = now + 60_000;
+        this.repo.saveNotice(job);
+        return;
+      }
+      if (gate === 'suspend') {
+        for (const key of Object.keys(channels)) if (channels[key] === 'pending') channels[key] = 'suspended';
+        this.settle(job);
+        return;
+      }
+    }
     this.sending.add(item.id);
     try {
       job.dueAt = now + Math.min(3600000, 60000 * 2 ** job.attempts++);

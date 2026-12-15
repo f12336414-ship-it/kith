@@ -1,21 +1,33 @@
 import type { DiscoveryRepo } from '../contracts/discovery-repo.js';
 import type {
+  CommitCreationTaskInput,
   DiscoveryCreationDecision,
   DiscoveryDeliveryRecord,
   DiscoverySettings,
   UpdateDeliveryPatch,
 } from '../contracts/discovery-types.js';
 import type { ArtifactInspectResult } from '../contracts/repo-ports.js';
-import type { DispatchTaskInput, DispatchTaskResult } from '../contracts/types.js';
+import type { DispatchTaskInput, DispatchTaskResult, TaskRecord } from '../contracts/types.js';
 import { verifyPreviewMatch } from '../domain/discovery/creation.js';
 
 export interface CreationDeps {
   repo: DiscoveryRepo;
   getSettings: () => DiscoverySettings;
   getWorkstreamAutonomy?: (slug: string) => string | undefined;
-  dispatchCreationTask?: (input: DispatchTaskInput) => DispatchTaskResult;
+  dispatchCreationTask?: (input: DispatchTaskInput, persistTask?: (task: TaskRecord) => void) => DispatchTaskResult;
   hashArtifact?: (relPath: string) => string | null;
   inspectArtifact?: (relPath: string) => ArtifactInspectResult | null;
+}
+
+export interface CreationHandoffInput {
+  discoveryId: string;
+  targetSlug?: string;
+  angleKey?: string;
+  customAngle?: string;
+  revisionReason?: string;
+  clientKey?: string;
+  triggeredBy?: 'user' | 'auto';
+  parentReview?: CommitCreationTaskInput['parentReview'];
 }
 
 export interface CreationHandoffResult {
@@ -40,10 +52,7 @@ function transitionDecision(
 
 export function runCreationDeliveryReview(
   deps: CreationDeps,
-  handoff: (
-    deps: CreationDeps,
-    input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string; revisionReason?: string; clientKey?: string },
-  ) => CreationHandoffResult,
+  handoff: (deps: CreationDeps, input: CreationHandoffInput) => CreationHandoffResult,
   input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string; clientKey?: string },
 ): { delivery: DiscoveryDeliveryRecord; revision?: CreationHandoffResult } {
   const delivery = deps.repo.getDelivery(input.deliveryId);
@@ -108,6 +117,26 @@ export function runCreationDeliveryReview(
     if (m) maxRev = Math.max(maxRev, Number(m[1]));
   }
 
+  if (deps.repo.commitCreationTask && deps.dispatchCreationTask) {
+    const revision = handoff(deps, {
+      discoveryId: delivery.discoveryId,
+      targetSlug: delivery.destinationTarget,
+      angleKey: `${baseAngle}-rev${maxRev + 1}`,
+      revisionReason: reason,
+      triggeredBy: 'user',
+      clientKey: input.clientKey ? `${input.clientKey}:rev` : undefined,
+      parentReview: {
+        deliveryId: delivery.id,
+        expectedDecision: 'awaiting_review',
+        decisionReason: reason.slice(0, 240),
+        clientKey: input.clientKey,
+        feedbackNote: `creation_revise: ${reason.slice(0, 180)}`,
+      },
+    });
+    const updatedParent = deps.repo.getDelivery(delivery.id) ?? delivery;
+    return { delivery: updatedParent, revision };
+  }
+
   const claimed = transitionDecision(deps.repo, delivery.id, 'awaiting_review', {
     status: 'read', decisionStatus: 'revision_requested',
     decisionReason: reason.slice(0, 240), clientKey: input.clientKey,
@@ -123,6 +152,7 @@ export function runCreationDeliveryReview(
       targetSlug: delivery.destinationTarget,
       angleKey: `${baseAngle}-rev${maxRev + 1}`,
       revisionReason: reason,
+      triggeredBy: 'user',
       clientKey: input.clientKey ? `${input.clientKey}:rev` : undefined,
     });
   } catch (err) {

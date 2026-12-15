@@ -136,28 +136,41 @@ export class MonitorCoordinator {
     const checkedIso = new Date(nowMs).toISOString();
     const subs = this.deps.subscriptions.listSubscriptions().filter((s) => s.enabled && s.source === 'email');
     const out = await runBuiltinEmailMonitor(plan.slug, plan.target, this.deps.email, this.deps.proactiveRepo, subs);
-    const matched = out.matchedEvents ?? [];
-    let routedCount = 0;
-    let dedupCount = 0;
-    for (const ev of matched) {
-      const r = this.deps.router.routeEvent(ev);
-      routedCount += r.routed.length;
-      dedupCount += r.deduplicated;
+    const expanded = this.deps.router.expandEventsForCommit(out.matchedEvents ?? []);
+    const sig = out.failedAccounts?.length ? out.failedAccounts.slice().sort().join(',') : undefined;
+    const deferCursor = out.triggered && out.shouldWakeWorker !== false && expanded.length === 0 && Boolean(out.cursorUpdates?.length);
+    const committed = this.deps.monitors.commitPoll({
+      planId: plan.id, expectedRevision: plan.planRevision ?? 1, ok: out.ok, checkedAt: checkedIso,
+      nextRunAt: this.nextIso(plan, out.ok, nowMs), error: out.ok ? undefined : (sig ? `${sig} · ${out.summary}` : out.summary),
+      events: expanded, ...(deferCursor ? {} : { signalCursors: out.cursorUpdates }),
+    });
+    if (committed.stale || this.deps.isStopped?.()) {
+      return { plan: committed.plan, inserted: 0, deduplicated: 0, triggered: false, error: '计划运行期间已被修改或暂停，跳过陈旧结果' };
+    }
+    let finalPlan = committed.plan;
+    const routedCount = committed.inserted.length;
+    const dedupCount = committed.deduplicatedCount;
+    for (const targetSlug of new Set(committed.inserted.map((e) => e.targetSlug).filter((s): s is string => Boolean(s)))) {
+      this.deps.router.flushWorkstream(targetSlug);
     }
     if (out.triggered) {
       const wake = out.shouldWakeWorker !== false;
       const accepted = wake ? this.deps.onWakeMailWorker(plan.slug, out.summary, out.data) : true;
-      if (accepted) {
-        out.acknowledge?.();
-        if (out.notifyTitle && out.notifyBody) this.deps.onDirectNotify(plan.slug, out.notifyTitle, out.notifyBody);
+      let notifyAllowed = accepted;
+      if (accepted && deferCursor) {
+        const curCommit = this.deps.monitors.commitPoll({
+          planId: plan.id, expectedRevision: plan.planRevision ?? 1, ok: out.ok, checkedAt: checkedIso,
+          nextRunAt: this.nextIso(plan, out.ok, nowMs), events: [], signalCursors: out.cursorUpdates,
+        });
+        finalPlan = curCommit.plan;
+        if (curCommit.stale || this.deps.isStopped?.()) notifyAllowed = false;
+      }
+      if (notifyAllowed && out.notifyTitle && out.notifyBody) {
+        const uidTail = out.data?.messages.map((m) => `${m.accountId}:${m.uid}`).slice(-3).join(',') || checkedIso;
+        this.deps.onDirectNotify(plan.slug, out.notifyTitle, out.notifyBody, `mail:${plan.id}:${uidTail}`);
       }
     }
-    const sig = out.failedAccounts?.length ? out.failedAccounts.slice().sort().join(',') : undefined;
-    const committed = this.deps.monitors.commitPoll({
-      planId: plan.id, expectedRevision: plan.planRevision ?? 1, ok: out.ok, checkedAt: checkedIso,
-      nextRunAt: this.nextIso(plan, out.ok, nowMs), error: out.ok ? undefined : (sig ? `${sig} · ${out.summary}` : out.summary), events: [],
-    });
-    if (!committed.stale) this.notifyPlanState(plan, committed.plan, out.summary, sig);
+    this.notifyPlanState(plan, finalPlan, out.summary, sig);
     const tickSummary = !out.ok && out.data?.errors?.length && !out.summary.includes(out.data.errors[0])
       ? `${out.summary}（异常：${out.data.errors.join('；')}）`
       : out.summary;
@@ -165,7 +178,7 @@ export class MonitorCoordinator {
       script: plan.name, ok: out.ok, triggered: out.triggered || routedCount > 0,
       summary: tickSummary, durationMs: Math.round(performance.now() - startedAt), at: checkedIso,
     });
-    return { plan: committed.plan, inserted: routedCount, deduplicated: dedupCount, triggered: routedCount > 0 || out.triggered, error: out.ok ? undefined : tickSummary };
+    return { plan: finalPlan, inserted: routedCount, deduplicated: dedupCount, triggered: routedCount > 0 || out.triggered, error: out.ok ? undefined : tickSummary };
   }
 
   private async runL2Plan(plan: MonitorPlanRecord, nowMs: number, startedAt: number) {

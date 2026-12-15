@@ -1,7 +1,7 @@
 import type { ExternalActionRecord } from '../contracts/external-action-types.js';
 import type { EventInboxRecord, EventResolutionOp } from '../contracts/monitoring-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
-import { normalizeExternalTargetKey } from './external-action-guard.js';
+import { isTrustedActionEvidence, normalizeExternalTargetKey } from './external-action-guard.js';
 import { platformName } from './platform-catalog.js';
 import { parseWorkstreamNextAction } from './workstream-protocol.js';
 import { LOGIN_REQUIRED_RE } from './workstream-recovery.js';
@@ -85,9 +85,9 @@ function matchesEventAction(ev: EventInboxRecord, action: ExternalActionRecord):
   if (ev.platform === 'email' && ev.sourceAccount.includes('@') && action.account &&
       ev.sourceAccount.trim().toLowerCase() !== action.account.trim().toLowerCase()) return false;
   const evCanon = canonicalEventTarget(ev);
-  const actCanon = action.publishIntentId
-    ? `intent:${action.publishIntentId.toLowerCase()}`
-    : normalizeExternalTargetKey(action.platform, action.actionType, action.targetKey, action.targetHint);
+  const actTargetCanon = normalizeExternalTargetKey(action.platform, action.actionType, action.targetKey, action.targetHint);
+  const actIntentCanon = action.publishIntentId ? `intent:${action.publishIntentId.toLowerCase()}` : undefined;
+  const actCanon = evCanon?.startsWith('intent:') ? (actIntentCanon ?? actTargetCanon) : (actTargetCanon ?? actIntentCanon);
   if (evCanon && actCanon) {
     if (evCanon === actCanon) return true;
     if ((evCanon.startsWith('comment:') || evCanon.startsWith('intent:')) &&
@@ -100,7 +100,26 @@ function matchesEventAction(ev: EventInboxRecord, action: ExternalActionRecord):
   return exactActFields.some((f) => distinct.includes(f));
 }
 
-function planVerifiedOps(candidates: readonly EventInboxRecord[], actions: readonly ExternalActionRecord[]): EventResolutionOp[] {
+function hasReadOnlyProof(
+  ev: EventInboxRecord,
+  actions: readonly ExternalActionRecord[],
+  receipt: TaskReceipt,
+  rawOutput?: string,
+): boolean {
+  if (actions.some((a) => (a.evidenceSource === 'verified_readonly' || a.evidenceSource === 'adapter') && a.status === 'confirmed' && matchesEventAction(ev, a))) {
+    return true;
+  }
+  if (receipt.artifactPath) return true;
+  const text = (rawOutput ?? '').replace(/```kith-next[\s\S]*?```/g, '').trim();
+  return receipt.status === 'done' && text.length >= 20;
+}
+
+function planVerifiedOps(
+  candidates: readonly EventInboxRecord[],
+  actions: readonly ExternalActionRecord[],
+  receipt: TaskReceipt,
+  rawOutput?: string,
+): EventResolutionOp[] {
   const ops: EventResolutionOp[] = [];
   const confirmed = actions.filter((a) => a.status === 'confirmed');
   const used = new Set<string>();
@@ -108,13 +127,28 @@ function planVerifiedOps(candidates: readonly EventInboxRecord[], actions: reado
   for (const ev of candidates) {
     const reqOutcome = ev.requiredOutcome ?? 'action_confirmed';
     if (reqOutcome === 'read_only') {
-      ops.push({ eventIds: [ev.id], status: 'verified', settlementReason: 'read_only_checked' });
+      if (hasReadOnlyProof(ev, actions, receipt, rawOutput)) {
+        ops.push({ eventIds: [ev.id], status: 'verified', settlementReason: 'read_only_checked' });
+      } else {
+        ops.push({
+          eventIds: [ev.id], status: 'needs_check',
+          settlementReason: 'missing_readonly_evidence',
+          error: '只读核验任务缺少可验证检查证据或产物，保留待核实',
+        });
+      }
       continue;
     }
     const hit = confirmed.find((a) => !used.has(a.id) && matchesEventAction(ev, a));
-    if (hit) {
+    if (hit && isTrustedActionEvidence(hit)) {
       used.add(hit.id);
       ops.push({ eventIds: [ev.id], status: 'verified', externalActionId: hit.id, settlementReason: 'confirmed_action_match' });
+    } else if (hit) {
+      used.add(hit.id);
+      ops.push({
+        eventIds: [ev.id], status: 'needs_check', externalActionId: hit.id,
+        settlementReason: 'unverified_model_evidence',
+        error: '仅存在模型自报本地标识，缺少可核验的外部链接或适配器/人工凭证',
+      });
     } else {
       ops.push({
         eventIds: [ev.id], status: 'needs_check',
@@ -160,8 +194,27 @@ export function planEventSettlement(
     ops.push({ eventIds: ids, status: 'needs_check', error: '外发结果未确认，禁止自动重发', externalActionId: actItem.id, settlementReason: 'uncertain_external_action' });
   }
 
+  const confirmed = actions.filter((a) => a.status === 'confirmed');
+  const usedConfirmed = new Set<string>();
+  for (const ev of dispatched) {
+    if (handledIds.has(ev.id) || (ev.requiredOutcome ?? 'action_confirmed') === 'read_only') continue;
+    const hit = confirmed.find((a) => !usedConfirmed.has(a.id) && matchesEventAction(ev, a));
+    if (!hit) continue;
+    usedConfirmed.add(hit.id);
+    handledIds.add(ev.id);
+    if (isTrustedActionEvidence(hit)) {
+      ops.push({ eventIds: [ev.id], status: 'verified', externalActionId: hit.id, settlementReason: 'confirmed_action_match' });
+    } else {
+      ops.push({
+        eventIds: [ev.id], status: 'needs_check', externalActionId: hit.id,
+        settlementReason: 'unverified_model_evidence',
+        error: '仅存在模型自报本地标识，缺少可核验的外部链接或适配器/人工凭证',
+      });
+    }
+  }
+
   const remaining = dispatched.filter((e) => !handledIds.has(e.id));
-  if (remaining.length === 0) return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
+  if (remaining.length === 0) return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: Boolean(slug && ops.some((o) => o.status === 'verified')) };
   const act = parseWorkstreamNextAction(rawOutput ?? '');
   const remIds = remaining.map((e) => e.id);
 
@@ -186,7 +239,7 @@ export function planEventSettlement(
       const failedPlats = new Set(receipt.platformIssues.map((p) => normPlat(p.platform)).filter(Boolean));
       const affected = remaining.filter((e) => !e.platform || failedPlats.size === 0 || failedPlats.has(normPlat(e.platform)));
       const succeeded = remaining.filter((e) => !affected.includes(e));
-      if (succeeded.length > 0) ops.push(...planVerifiedOps(succeeded, actions));
+      if (succeeded.length > 0) ops.push(...planVerifiedOps(succeeded, actions, receipt, rawOutput));
       const loginBlocked = receipt.platformIssues.some((p) => LOGIN_REQUIRED_RE.test(p.detail));
       const retryable = affected.filter((e) => !loginBlocked && e.attempts < 3);
       const needCheck = affected.filter((e) => !retryable.includes(e));
@@ -199,7 +252,7 @@ export function planEventSettlement(
       }
       return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
     }
-    ops.push(...planVerifiedOps(remaining, actions));
+    ops.push(...planVerifiedOps(remaining, actions, receipt, rawOutput));
     return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: Boolean(slug) };
   }
 

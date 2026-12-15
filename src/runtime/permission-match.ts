@@ -1,7 +1,42 @@
+import { createHash } from 'node:crypto';
 import {
   DEFAULT_APPROVALS, RULES, PUBLISH_RULES, type ApprovalPolicy, type ApprovalRules, type PermissionFacts,
   type PermissionMode, type Rule, type RuleId, type RuleMatch, type RuleTarget, type Notifications,
 } from '../contracts/permissions.js';
+import type { PermissionRequest } from '../contracts/types.js';
+import { resolveMonitorCommand } from './workstream-protocol.js';
+import { platformId } from './permission-target.js';
+
+export type RegisteredMonitorMatch = 'not_registered' | 'verified' | 'mismatch';
+
+export function evaluateRegisteredMonitor(
+  req: PermissionRequest,
+  policy?: ApprovalPolicy,
+  scopeId?: string,
+  monitorPlatform?: string,
+): RegisteredMonitorMatch {
+  const raw = req.rawInput && typeof req.rawInput === 'object' ? (req.rawInput as Record<string, unknown>) : null;
+  const mon = raw?.monitorScript as { path?: unknown; sha256?: unknown; content?: unknown; runner?: unknown } | undefined;
+  if (!mon || typeof mon.path !== 'string' || typeof mon.sha256 !== 'string') return 'not_registered';
+  const samePath = policy?.registeredMonitors?.filter((r) => r.path === mon.path) ?? [];
+  if (samePath.length === 0) return 'not_registered';
+  const expected = resolveMonitorCommand(mon.path);
+  const cmd = typeof raw?.command === 'string' ? raw.command.trim() : '';
+  const actualPlat = monitorPlatform ? platformId(monitorPlatform) : undefined;
+  const ok = samePath.some((reg) => {
+    if (reg.sha256 !== mon.sha256) return false;
+    if (typeof mon.content !== 'string' || createHash('sha256').update(mon.content).digest('hex') !== reg.sha256) return false;
+    if (!expected || cmd !== expected.command) return false;
+    const regRunner = reg.runner ?? reg.executor;
+    if (regRunner && regRunner !== expected.runner) return false;
+    if (typeof mon.runner === 'string' && mon.runner && mon.runner !== expected.runner) return false;
+    if (reg.scopeId && reg.scopeId !== scopeId) return false;
+    if (reg.platform && platformId(reg.platform) !== actualPlat) return false;
+    if (raw?.allowNetwork && !reg.allowNetwork) return false;
+    return true;
+  });
+  return ok ? 'verified' : 'mismatch';
+}
 
 export const isPublish = (key: Rule) => PUBLISH_RULES.includes(key);
 const rank = { allow: 0, ask: 1, redirect: 2, deny: 3 };

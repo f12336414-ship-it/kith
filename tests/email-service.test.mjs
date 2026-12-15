@@ -715,9 +715,10 @@ test('builtin:email suppresses AI wakeup for automated invoice/noreply emails wh
     assert.equal(isLowValueAutomatedEmail({ from: 'microsoft-noreply@microsoft.com', subject: 'Invoice' }), true);
     assert.equal(isLowValueAutomatedEmail({ from: 'alice@partner.com', subject: '项目合作咨询' }), false);
 
-    // First call -> baseline only
+    // First call -> baseline only (read-only collector returns cursorUpdates for coordinator commit)
     const r0 = await runBuiltinEmailMonitor('email-ops', 'builtin:email', mockEmail, store.proactive);
     assert.equal(r0.triggered, false);
+    for (const u of r0.cursorUpdates ?? []) store.proactive.recordSignalIfNew(u.key, u.source, u.next);
 
     // Second call -> automated invoice -> notify triggered, shouldWakeWorker false
     const directNotices = [];

@@ -56,7 +56,7 @@ export function dispatchAutoResearchRound(deps: ResearchRoundDeps, nowMs = Date.
   const dayKey = localDayKey(new Date(nowMs), timezone);
   const rounds = (deps.repo.listRoundsByDay?.(dayKey) ?? []).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
   const last = rounds.at(-1);
-  const roundWindowMs = Math.max(60_000, (settings.maxRoundMinutes || 10) * 60_000 * perRound);
+  const roundWindowMs = Math.max(60_000, (settings.maxRoundMinutes || 10) * 60_000);
 
   let activeRound: DiscoveryRoundRecord | undefined = last &&
     last.status === 'active' &&
@@ -92,7 +92,8 @@ export function dispatchAutoResearchRound(deps: ResearchRoundDeps, nowMs = Date.
     id: `blk_${idx}`, scope: 'user' as const, kind: 'block_source' as const, value: 1, sourceKey, createdAt: nowIso,
   }));
   const allFeedback = [...deps.repo.listFeedback({ scope: 'user', limit: 200 }), ...kithFeedback, ...blockedSynth];
-  const candidates = deps.repo.listDiscoveries({ status: 'candidate', limit: Math.max(80, settings.maxScreenItemsPerRound || 30) });
+  const screenLimit = Math.min(100, Math.max(1, settings.maxScreenItemsPerRound || 30));
+  const candidates = deps.repo.listDiscoveries({ status: 'candidate', limit: screenLimit });
   const selected = selectCandidatesForResearchRound({ candidates, feedback: allFeedback, maxCount: perRound, excludeIds: recentTriedIds });
   if (selected.length === 0) return { skippedReason: 'no_candidates' };
 
@@ -103,7 +104,13 @@ export function dispatchAutoResearchRound(deps: ResearchRoundDeps, nowMs = Date.
   const detail = deps.repo.getDiscovery(pick.record.id);
   if (!detail) return { skippedReason: 'no_candidates' };
 
-  const res = deps.dispatchResearchTask(buildDiscoveryResearchTaskInput(detail, `disc-auto:${detail.discovery.id}:r${detail.discovery.revision}`));
+  const priorAttempts = kithFeedback.filter((f) => f.kind === 'dig_deeper' && f.discoveryId === detail.discovery.id).length;
+  const res = deps.dispatchResearchTask(
+    buildDiscoveryResearchTaskInput(detail, `disc-auto:${detail.discovery.id}:r${detail.discovery.revision}:a${priorAttempts + 1}`),
+  );
+  if (res.deduplicated && !['queued', 'running', 'waiting_approval'].includes(res.task.status)) {
+    return { skippedReason: 'duplicate_completed_task' };
+  }
   const itemDeadline = new Date(nowMs + Math.max(5, settings.maxRoundMinutes || 10) * 60_000).toISOString();
   const nextBuckets: DiscoveryRoundBucket[] = [...activeRound.buckets, pick.bucket];
   const nextCount = activeRound.usedCount + 1;

@@ -9,19 +9,23 @@ import {
 import {
   runCreationDeliveryReview,
   type CreationDeps,
+  type CreationHandoffInput,
   type CreationHandoffResult,
 } from './discovery-review.js';
 
-export type { CreationDeps, CreationHandoffResult };
+export type { CreationDeps, CreationHandoffInput, CreationHandoffResult };
 
 export function handoffDiscoveryToCreation(
   deps: CreationDeps,
-  input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string; revisionReason?: string; clientKey?: string },
+  input: CreationHandoffInput,
 ): CreationHandoffResult {
   const detail = deps.repo.getDiscovery(input.discoveryId);
   if (!detail) throw new Error(`Discovery not found: ${input.discoveryId}`);
 
   const settings = deps.getSettings();
+  if (settings.pauseCreate && input.triggeredBy !== 'user') {
+    throw Object.assign(new Error('创作交接已暂停'), { code: 'CREATION_PAUSED' });
+  }
   const targetSlug = input.targetSlug?.trim() || settings.defaultCreationWorkstream?.trim();
   if (!targetSlug) {
     throw Object.assign(new Error('尚未指定创作工位，请先在探索设置中选择默认创作工位或显式指定目标工位'), {
@@ -30,17 +34,16 @@ export function handoffDiscoveryToCreation(
   }
   const angleKey = normalizeAngleKey(input.angleKey);
 
-  const reserved = deps.repo.reserveDelivery({
-    discoveryId: detail.discovery.id,
-    revision: detail.discovery.revision,
-    destinationKind: 'workstream_creation',
-    destinationTarget: targetSlug,
-    angleKey,
-    clientKey: input.clientKey,
-  });
-  if (reserved.deduplicated) {
-    return { delivery: reserved.record, taskId: reserved.record.taskId, deduplicated: true };
+  const byClient = input.clientKey ? deps.repo.findDeliveryByClientKey?.(input.clientKey) : null;
+  if (byClient && !input.parentReview) {
+    return { delivery: byClient, taskId: byClient.taskId, deduplicated: true };
   }
+  const existing = deps.repo.listDeliveries({ discoveryId: detail.discovery.id, destinationKind: 'workstream_creation', limit: 100 })
+    .find((d) => d.destinationTarget === targetSlug && (d.angleKey || 'default') === angleKey);
+  if (existing && (existing.status !== 'failed' || existing.decisionStatus) && !input.parentReview) {
+    return { delivery: existing, taskId: existing.taskId, deduplicated: true };
+  }
+  const attempt = existing?.status === 'failed' && !existing.decisionStatus ? (existing.attempt ?? 1) + 1 : 1;
 
   const wsAutonomy = deps.getWorkstreamAutonomy?.(targetSlug);
   const previewOnly = settings.pausePublish !== false || wsAutonomy !== 'full';
@@ -50,32 +53,73 @@ export function handoffDiscoveryToCreation(
   });
 
   if (!deps.dispatchCreationTask) {
-    return { delivery: reserved.record, deduplicated: false };
+    const reserved = deps.repo.reserveDelivery({
+      discoveryId: detail.discovery.id, revision: detail.discovery.revision,
+      destinationKind: 'workstream_creation', destinationTarget: targetSlug, angleKey, clientKey: input.clientKey,
+    });
+    return { delivery: reserved.record, taskId: reserved.record.taskId, deduplicated: reserved.deduplicated };
   }
+
+  const taskInput = {
+    kind: 'ops',
+    title: `[发现选题] ${brief.title.slice(0, 48)}`,
+    project: targetSlug,
+    queueProfile: 'workspace' as const,
+    sideEffect: false,
+    idempotencyKey: `disc-create:${detail.discovery.id}:r${detail.discovery.revision}:${targetSlug}:${angleKey}:a${attempt}`,
+    payload: {
+      discoveryId: detail.discovery.id,
+      ...(existing ? { deliveryId: existing.id } : {}),
+      angleKey,
+      attempt,
+      triggeredBy: input.triggeredBy ?? 'auto',
+      autonomyLimit,
+      previewOnly,
+      publicBrief: brief,
+      objective: brief.objective,
+    },
+  };
+
+  if (deps.repo.commitCreationTask) {
+    let committed: { delivery: DiscoveryDeliveryRecord; deduplicated: boolean } | undefined;
+    const res = deps.dispatchCreationTask(taskInput, (task) => {
+      committed = deps.repo.commitCreationTask!({
+        discoveryId: detail.discovery.id, revision: detail.discovery.revision,
+        destinationTarget: targetSlug, angleKey, clientKey: input.clientKey, task, parentReview: input.parentReview,
+      });
+    });
+    if (committed) {
+      return { delivery: committed.delivery, taskId: committed.delivery.taskId ?? res.task.id, deduplicated: committed.deduplicated };
+    }
+    if (input.parentReview) {
+      const pr = input.parentReview;
+      const patch = {
+        status: 'read' as const, decisionStatus: 'revision_requested' as const,
+        decisionReason: pr.decisionReason, clientKey: pr.clientKey,
+      };
+      if (deps.repo.transitionDeliveryDecision) deps.repo.transitionDeliveryDecision(pr.deliveryId, pr.expectedDecision, patch);
+      else deps.repo.updateDelivery(pr.deliveryId, patch);
+      deps.repo.recordFeedback({
+        discoveryId: detail.discovery.id, scope: 'user', kind: 'make_video', note: pr.feedbackNote,
+      });
+    }
+    const reserved = deps.repo.reserveDelivery({
+      discoveryId: detail.discovery.id, revision: detail.discovery.revision,
+      destinationKind: 'workstream_creation', destinationTarget: targetSlug, angleKey, clientKey: input.clientKey,
+    });
+    if (reserved.deduplicated) return { delivery: reserved.record, taskId: reserved.record.taskId, deduplicated: true };
+    const updated = deps.repo.updateDelivery(reserved.record.id, { status: 'pending', taskId: res.task.id }) ?? reserved.record;
+    return { delivery: updated, taskId: res.task.id, deduplicated: false };
+  }
+
+  const reserved = deps.repo.reserveDelivery({
+    discoveryId: detail.discovery.id, revision: detail.discovery.revision,
+    destinationKind: 'workstream_creation', destinationTarget: targetSlug, angleKey, clientKey: input.clientKey,
+  });
+  if (reserved.deduplicated) return { delivery: reserved.record, taskId: reserved.record.taskId, deduplicated: true };
   let res: DispatchTaskResult;
   try {
-    res = deps.dispatchCreationTask({
-      kind: 'ops',
-      title: `[发现选题] ${brief.title.slice(0, 48)}`,
-      project: targetSlug,
-      queueProfile: 'workspace',
-      sideEffect: false,
-      idempotencyKey: `disc-create:${detail.discovery.id}:${targetSlug}:${angleKey}`,
-      payload: {
-        discoveryId: detail.discovery.id,
-        deliveryId: reserved.record.id,
-        angleKey,
-        autonomyLimit,
-        previewOnly,
-        publicBrief: brief,
-        objective: brief.objective,
-      },
-    });
-  } catch (err) {
-    deps.repo.deleteDelivery(reserved.record.id);
-    throw err;
-  }
-  try {
+    res = deps.dispatchCreationTask(taskInput);
     const updated = deps.repo.updateDelivery(reserved.record.id, { status: 'pending', taskId: res.task.id }) ?? reserved.record;
     return { delivery: updated, taskId: res.task.id, deduplicated: false };
   } catch (err) {
@@ -88,12 +132,16 @@ export function dispatchAutoCreationHandoffs(deps: CreationDeps): CreationHandof
   const settings = deps.getSettings();
   const targetSlug = settings.defaultCreationWorkstream?.trim();
   if (!settings.enabled || settings.pauseCreate || !targetSlug) return [];
-  const candidates = deps.repo.listDiscoveries({ limit: 40 }).filter((d) => ['candidate', 'researching', 'ready', 'shared'].includes(d.status));
+  const candidateIds = deps.repo.listCreationCandidateIds
+    ? deps.repo.listCreationCandidateIds({ targetSlug, minScore: 50, limit: 20 })
+    : deps.repo.listDiscoveries({ limit: 40 })
+        .filter((d) => ['candidate', 'researching', 'ready', 'shared'].includes(d.status))
+        .map((d) => d.id);
   const out: CreationHandoffResult[] = [];
-  for (const c of candidates) {
-    const detail = deps.repo.getDiscovery(c.id);
+  for (const id of candidateIds) {
+    const detail = deps.repo.getDiscovery(id);
     if (!detail || !isCreationCandidateReady(detail, targetSlug)) continue;
-    const res = handoffDiscoveryToCreation(deps, { discoveryId: c.id, targetSlug });
+    const res = handoffDiscoveryToCreation(deps, { discoveryId: id, targetSlug, triggeredBy: 'auto' });
     if (res.deduplicated) continue;
     out.push(res);
     break;
@@ -112,7 +160,7 @@ export function onCreationTaskCompleted(deps: CreationDeps, receipt: TaskReceipt
     });
     return true;
   }
-  const previewPath = extractPreviewArtifactPath(rawOutput, receipt.artifactPath, receipt.taskId);
+  const previewPath = extractPreviewArtifactPath(rawOutput, receipt.artifactPath, receipt.taskId, delivery.destinationTarget);
   if (!previewPath) {
     deps.repo.updateDelivery(delivery.id, {
       status: 'failed',

@@ -158,10 +158,15 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     },
     notifyUser: async (input, ctx) => {
       if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
+      const task = deps.tasks.inspectTask(ctx.taskId);
+      if (!task) throw new Error('Unknown task');
+      if (task.scopeId === 'ws:discovery' || task.capabilityCeiling?.readOnly || task.capabilityCeiling?.denyPlatformWrites) {
+        throw new Error('只读或探索任务禁止向通用通知渠道广播');
+      }
       const used = notifyCounts.get(ctx.taskId) ?? 0;
       if (used >= 2) return { ok: false, detail: '单任务最多主动播报 2 次，已限流' };
       if (!deps.proactive.recordDirectNotice) return { ok: false, detail: '通知通道未配置' };
-      const owner = scope(ctx);
+      const owner = task.scopeId ?? 'main';
       const safeTitle = redactSecrets(input.title.trim()).slice(0, 80);
       const safeBody = redactSecrets(input.body.trim()).slice(0, 600);
       const item = deps.proactive.recordDirectNotice(owner, safeTitle, safeBody, input.urgency ?? 'normal');
@@ -242,7 +247,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
             if (!ctx?.taskId || !input.note?.trim() || input.status === 'uncertain') throw new Error('核验记录需要有效依据');
             const owner = { taskId: ctx.taskId, scopeId: scope(ctx) };
             return authorized(ctx, 'kith_action_reconcile', input, async () =>
-              deps.actionGuard!.finish(input, owner, 'uncertain', 'user_reconcile'));
+              deps.actionGuard!.finish(input, owner, 'uncertain', 'model_reconcile'));
           },
           actionList: async (query) => deps.actionGuard!.list(query),
         }

@@ -8,7 +8,7 @@ import type { DiscoveryFeedbackKind, DiscoveryStatus } from '../../contracts/dis
 import { fetchPublicDiscoveryPage } from './discovery-fetch.js';
 
 const STATUS_VALUES = ['candidate', 'researching', 'ready', 'shared', 'archived', 'dismissed'] as const;
-const FEEDBACK_VALUES = ['more', 'less', 'bookmark', 'dismiss', 'block_source', 'dig_deeper', 'make_video', 'followup'] as const;
+const FEEDBACK_VALUES = ['more', 'less', 'bookmark', 'dismiss', 'dig_deeper', 'followup'] as const;
 
 export function createDiscoveryToolSpecs(
   handlers: InternalToolHandlers,

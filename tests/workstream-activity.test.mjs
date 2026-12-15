@@ -135,7 +135,7 @@ test('MonitorCoordinator invokes onMonitorTick for quiet and trigger runs', asyn
       sandbox: {
         async exec() {
           callCount += 1;
-          if (callCount === 1) return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 10 };
+          if (callCount === 1) return { exitCode: 0, stdout: JSON.stringify({ ok: true, changed: false, events: [] }), stderr: '', timedOut: false, durationMs: 10 };
           return { exitCode: 0, stdout: JSON.stringify({ changed: true, eventKey: 'c2', summary: '发现新消息' }), stderr: '', timedOut: false, durationMs: 12 };
         },
       },

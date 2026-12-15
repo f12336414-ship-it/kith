@@ -130,6 +130,9 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
     const cfg = this.getConfig();
     return cfg.enabled && cfg.notifyEnabled && cfg.allowedOpenIds[0] ? 'qq:' + cfg.appId + ':' + cfg.allowedOpenIds[0] : undefined;
   }
+  isVerifiedPersonalTarget(): boolean {
+    return Boolean(this.destination());
+  }
   async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal') {
     const cfg = this.getConfig();
     if (!this.destination()) return 'skipped' as const;

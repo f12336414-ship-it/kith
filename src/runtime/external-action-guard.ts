@@ -13,6 +13,26 @@ import type {
 } from '../contracts/ports.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
+export function isValidPublicHttpUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return Boolean(host) && host !== 'localhost' && host !== '127.0.0.1' && host !== '::1' && !host.endsWith('.local');
+  } catch {
+    return false;
+  }
+}
+
+export function isTrustedActionEvidence(action: ExternalActionRecord): boolean {
+  if (action.status !== 'confirmed') return false;
+  const src = action.evidenceSource;
+  if (src === 'adapter' || src === 'user_reconcile' || src === 'verified_readonly') return true;
+  if (src === 'model_reported' || src === 'model_reconcile') return isValidPublicHttpUrl(action.externalUrl);
+  return isValidPublicHttpUrl(action.externalUrl);
+}
+
 function normalizeText(raw: string | undefined): string {
   return (raw ?? '').replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
 }
@@ -118,7 +138,8 @@ export class ExternalActionGuard {
     if (!platform || !account || !actionType || !input.content.trim()) {
       throw new Error('platform, account, actionType, and non-empty content are required.');
     }
-    const publishIntentId = input.publishIntentId?.trim().toLowerCase() || undefined;
+    const publishIntentId = input.publishIntentId?.trim().toLowerCase()
+      || (actionType === 'reply' && input.targetKey ? `${platform}:${normalizeExternalTargetKey(platform, actionType, input.targetKey, input.targetHint) ?? input.targetKey.trim().toLowerCase()}` : undefined);
     const targetKey = normalizeExternalTargetKey(platform, actionType, input.targetKey ?? (publishIntentId ? `intent:${publishIntentId}` : undefined), input.targetHint);
     return this.deps.repo.reserve({
       id: `act_${randomUUID().slice(0, 12)}`,
@@ -144,6 +165,9 @@ export class ExternalActionGuard {
     const cleanNote = input.note ? redactSecrets(input.note).slice(0, 500) : undefined;
     const extId = input.externalId?.trim() || undefined;
     const extUrl = input.externalUrl?.trim() || undefined;
+    if (evidenceSource === 'model_reconcile' && input.status === 'confirmed' && !isValidPublicHttpUrl(extUrl)) {
+      return { updated: false, action: null };
+    }
     let nextStatus = input.status;
     let effectiveNote = cleanNote;
     if (evidenceSource === 'model_reported' && input.status === 'confirmed' && !extId && !extUrl) {
@@ -165,6 +189,10 @@ export class ExternalActionGuard {
       );
     }
     return { updated: Boolean(action), action };
+  }
+
+  reconcileByUser(input: ExternalActionFinishInput, owner: { taskId: string; scopeId: string }) {
+    return this.finish(input, owner, 'uncertain', 'user_reconcile');
   }
 
   list(query?: ExternalActionListQuery): { actions: ExternalActionRecord[] } {

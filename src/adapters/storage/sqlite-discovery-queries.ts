@@ -104,6 +104,34 @@ export function listShareCandidateIdsQuery(
   ).map((r) => String(r.id));
 }
 
+export function listCreationCandidateIdsQuery(
+  db: DatabaseSync,
+  opts: { targetSlug: string; minScore?: number; limit?: number },
+): string[] {
+  const minScore = opts.minScore ?? 50;
+  const limit = Math.min(200, Math.max(1, opts.limit ?? 20));
+  return (
+    db.prepare(
+      `SELECT r.id
+       FROM discovery_records r
+       WHERE r.status IN ('candidate', 'researching', 'ready', 'shared')
+         AND r.score >= ?
+         AND EXISTS (SELECT 1 FROM discovery_items i WHERE i.discovery_id = r.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM discovery_deliveries d
+           WHERE d.discovery_id = r.id AND d.destination_kind = 'workstream_creation'
+             AND d.destination_target = ? AND COALESCE(d.angle_key, 'default') = 'default'
+         )
+         AND (
+           r.creation_eligible = 1
+           OR (r.source_count >= 2 AND ((r.facts_json != '[]' AND r.facts_json != '') OR (r.kith_take IS NOT NULL AND trim(r.kith_take) != '')))
+         )
+       ORDER BY r.score DESC, r.updated_at DESC
+       LIMIT ?`,
+    ).all(minScore, opts.targetSlug, limit) as Array<{ id?: unknown }>
+  ).map((r) => String(r.id));
+}
+
 export function releaseExpiredResearchQuery(db: DatabaseSync, nowIso: string): number {
   const res = db.prepare(
     `UPDATE discovery_records

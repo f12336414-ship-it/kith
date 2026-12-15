@@ -74,5 +74,5 @@ export function intersectCapabilityCeilings(
 }
 
 export function isUserInitiatedOrigin(origin?: TaskTrustedContext['origin']): boolean {
-  return origin === 'user_web' || origin === 'user_im' || origin === 'user_chat';
+  return origin === 'user_web' || origin === 'user_workstream' || origin === 'user_im' || origin === 'user_chat';
 }

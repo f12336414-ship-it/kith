@@ -159,7 +159,7 @@ test('Phase 2: Multi-channel IM isolation (0 leakage), follow-up original eviden
       });
 
       const targets = svc.listShareTargets();
-      assert.deepEqual(targets.map((t) => t.id), ['qq:app1:me', 'wx:bot1:me', 'tg:999']);
+      assert.deepEqual(targets.map((t) => t.id), ['qq:app1:me', 'wx:bot1:me']);
 
       const id = seedCandidate(store, {
         rawItemId: 'plant-eye', url: 'https://github.com/demo/plant-eye', title: 'Plant Eye',

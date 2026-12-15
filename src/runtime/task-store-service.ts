@@ -32,10 +32,21 @@ export class TaskStoreService {
     const active = this.taskRepo.listActive();
     const recoveredIds: string[] = [];
     const needsCheckIds: string[] = [];
+    const ctrl = this.admission?.schedulerControl?.getControlState();
 
     for (const task of active) {
       if (task.kind === 'system-sandbox' && (task.status === 'queued' || task.status === 'waiting_approval')) {
         this.taskRepo.updateStatus(task.id, 'cancelled');
+        continue;
+      }
+      if (task.status === 'queued' && ctrl && (task.stopGeneration ?? 0) < ctrl.stopGeneration) {
+        this.taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({
+          taskId: task.id, scopeId: task.scopeId, status: 'cancelled',
+          summary: 'Cancelled queued task from superseded stop generation.', finishedAt: new Date().toISOString(),
+        }));
+        this.eventBus.emit('task.updated', {
+          taskId: task.id, scopeId: task.scopeId, status: 'cancelled', summary: 'Cancelled stale queued task after stop generation advance.',
+        });
         continue;
       }
       if (task.status !== 'running' && task.status !== 'waiting_approval') continue;
@@ -69,7 +80,7 @@ export class TaskStoreService {
     return { recoveredIds, needsCheckIds };
   }
 
-  dispatchTask(input: DispatchTaskInput, once?: ModelChoice, trusted?: TaskTrustedContext): DispatchTaskResult {
+  dispatchTask(input: DispatchTaskInput, once?: ModelChoice, trusted?: TaskTrustedContext<TaskRecord>): DispatchTaskResult {
     const control = this.admission?.schedulerControl?.getControlState();
     if (control?.state === 'stopped') {
       throw Object.assign(new Error('系统处于急停状态，已阻止新任务受理；请先在界面恢复自动运行。'), { code: 'SCHEDULER_STOPPED' });
@@ -161,7 +172,8 @@ export class TaskStoreService {
     };
 
     try {
-      this.taskRepo.create(task);
+      if (trusted?.persistTask) trusted.persistTask(task);
+      else this.taskRepo.create(task);
     } catch (err) {
       if (!input.forceRerun && err instanceof Error && /UNIQUE/i.test(err.message)) {
         const raced = this.taskRepo.findByActiveIdempotencyKey(idempotencyKey, scopeId);
@@ -180,7 +192,7 @@ export class TaskStoreService {
     projectSlug: string | null,
     origin: TaskTrustedOrigin,
     mergedPayload: Record<string, unknown>,
-    trusted?: TaskTrustedContext,
+    trusted?: TaskTrustedContext<TaskRecord>,
     parent?: TaskRecord | null,
   ): TaskCapabilityCeiling {
     let base: TaskCapabilityCeiling;

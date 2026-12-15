@@ -14,6 +14,7 @@ import type {
   UpsertSubscriptionInput,
 } from '../../contracts/ports.js';
 import { ingestEventInTx } from './sqlite-event-store.js';
+import { recordSignalIfMatchInTx } from './sqlite-proactive-store.js';
 
 function mapPlanRow(row: Record<string, unknown>): MonitorPlanRecord {
   return {
@@ -166,6 +167,9 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
       }
       const inserted: EventInboxRecord[] = [];
       let deduplicatedCount = 0;
+      for (const cur of input.signalCursors ?? []) {
+        recordSignalIfMatchInTx(this.db, cur.key, cur.source, cur.previous, cur.next, input.checkedAt);
+      }
       for (const ev of input.events) {
         const res = ingestEventInTx(this.db, { ...ev, planId: ev.planId ?? prev.id }, input.checkedAt);
         if (res.deduplicated) deduplicatedCount += 1;

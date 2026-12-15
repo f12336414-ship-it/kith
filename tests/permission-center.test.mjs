@@ -197,7 +197,7 @@ test('Real MCP spec reconciles once with no nested lease. Only unlocking uncerta
   const specs=createInternalToolSpecs(handlers,{workspaceDir:h.dir,run:(...args)=>h.gate.runTaskTool(...args)});
   const reconcile=specs.find(s=>s.name==='kith_action_reconcile');
   const execute=args=>reconcile.execute(args,{lane:'task',taskId:h.task.id});
-  const done={actionId:confirmed,status:'confirmed',externalId:'e1',note:'verified'};
+  const done={actionId:confirmed,status:'confirmed',externalId:'e1',externalUrl:'https://example.org/posts/1',note:'verified'};
   assert.equal((await execute(done)).updated,true);
   assert.equal(h.pending(),undefined);
   await assert.rejects(execute({...done,actionId:other}),/denied/);

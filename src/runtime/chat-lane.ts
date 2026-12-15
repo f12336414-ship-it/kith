@@ -4,6 +4,7 @@ import { recordUsage } from '../domain/billing/billing-service.js';
 import { randomUUID } from 'node:crypto';
 import type { EventBusPort } from '../contracts/events.js';
 import { DEFAULT_CHAT_SCOPE, normalizeScopeId, parseWorkstreamScopeSlug } from '../contracts/context-types.js';
+import type { ModelChoice, ModelPin } from '../contracts/model-types.js';
 import type {
   AgentEnginePort, BillingRecorderPort, CapabilityServerPort, MaintenancePort,
   MessageRepo, ObservabilityPort, ProjectMemoryPort, PromptLoaderPort, TaskQueryPort,
@@ -41,6 +42,7 @@ export interface ChatLaneDeps {
   getChatExternalMcps?: () => AcpMcpServerConfig[];
   getPersona?: () => PersonaSettings | undefined;
   resolveDiscoveryHint?: (userText: string, scopeId: string) => string | undefined;
+  onChatFailover?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;
 }
 
 export class ChatLane {
@@ -251,6 +253,14 @@ export class ChatLane {
     } catch (err) {
       if (this.pool.getEntry(scopeId) === entry) await this.pool.resetScope(scopeId, 'chat failed');
       const message = redactSecrets(err instanceof Error ? err.message : String(err));
+      const failoverHit = !turn.retriedFailover && !this.turnCancelled && epoch === this.cancelEpoch
+        && entry.handle.pin && /429|rate.?limit|quota|limit|401|403|overloaded|unavailable/i.test(message)
+        ? this.deps.onChatFailover?.(entry.handle.pin, message, scopeId)
+        : null;
+      if (failoverHit) {
+        entry.busy = false;
+        return this.executeTurn({ ...turn, retriedFailover: true });
+      }
       tracker.recordStep('inference', '推理异常', sessStartMs, message, undefined, 'error');
       tracker.finalize(engine, cleanInput, '', undefined, message, cleanInput);
       this.deps.eventBus.emit('chat.error', { sessionId: entry.handle.sessionId, scopeId, error: redactSecrets(message) });

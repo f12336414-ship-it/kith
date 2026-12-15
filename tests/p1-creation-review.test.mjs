@@ -13,10 +13,14 @@ import { DiscoveryService } from '../dist/runtime/discovery-service.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { initGrowthDiscovery } from '../web/growth-discovery.js';
 
-const VALID_MP4 = Buffer.from([
+const HEADER_ONLY_24B_MP4 = Buffer.from([
   0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
   0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31,
 ]);
+const VALID_MP4 = Buffer.from(
+  'AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMWbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAACgAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAkB0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAACgAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAEAAAABAAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAAoAAAAAAABAAAAAAG4bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAyAAAAAgBVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABY21pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAASNzdGJsAAAAv3N0c2QAAAAAAAAAAQAAAK9hdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAEAAQABIAAAASAAAAAAAAAABFUxhdmM2Mi4yOC4xMDEgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAANWF2Y0MBZAAK/+EAGGdkAAqs2UQmwEQAAAMABAAAAwDIPEiWWAEABmjr48siwP34+AAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAI7GAAAAAAAAAAYc3R0cwAAAAAAAAABAAAAAQAAAgAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAC2wAAAAEAAAAUc3RjbwAAAAAAAAABAAADRgAAAGJ1ZHRhAAAAWm1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALWlsc3QAAAAlqXRvbwAAAB1kYXRhAAAAAQAAAABMYXZmNjIuMTIuMTAxAAAACGZyZWUAAALjbWRhdAAAAq4GBf//qtxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjUgcjMyMjMgMDQ4MGNiMCAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMjUgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0xIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDM6MHgxMTMgbWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTEgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz0yIGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtZXM9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0yNSBzY2VuZWN1dD00MCBpbnRyYV9yZWZyZXNoPTAgcmNfbG9va2FoZWFkPTQwIHJjPWNyZiBtYnRyZWU9MSBjcmY9MjMuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgaXBfcmF0aW89MS40MCBhcT0xOjEuMDAAgAAAACVliIQAK//+2OfzLKf02rvwrMSZiqXDqy9r4GQm3R0JYLgNYPaJ',
+  'base64',
+);
 
 function withTempWs(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-p1-t20-'));
@@ -69,9 +73,9 @@ test('T20: No hardcoded douyin-ops default, auto-handoff skips blocked slot, ato
         repo: store.discovery,
         getSettings: () => settingsStore.get().discovery,
         collectors: createDefaultDiscoveryCollectors(),
-        dispatchCreationTask: (i) => {
+        dispatchCreationTask: (i, persistTask) => {
           if (failDispatch) throw new Error('Dispatch down');
-          return tasks.dispatchTask(i);
+          return tasks.dispatchTask(i, undefined, { origin: 'discovery', persistTask });
         },
         hashArtifact: (rel) => store.artifacts.hashArtifact?.(rel) ?? null,
         inspectArtifact: (rel) => store.artifacts.inspectArtifact?.(rel) ?? null,
@@ -159,6 +163,7 @@ test('T21: Artifact validation rejects empty output, result.md, foreign-task MP4
         { angle: 'result-only', make: (tid) => store.artifacts.offloadArtifact(tid, 'result.md', '# done'), expectStatus: 'failed', expectDecision: undefined },
         { angle: 'foreign-mp4', make: () => store.artifacts.offloadArtifactBinary('task_other_task_999', 'stolen.mp4', VALID_MP4), expectStatus: 'failed', expectDecision: undefined },
         { angle: 'corrupt-mp4', make: (tid) => store.artifacts.offloadArtifactBinary(tid, 'bad.mp4', Buffer.from('not-a-real-mp4-stream')), expectStatus: 'failed', expectDecision: undefined },
+        { angle: 'header-only-mp4', make: (tid) => store.artifacts.offloadArtifactBinary(tid, 'stub.mp4', HEADER_ONLY_24B_MP4), expectStatus: 'failed', expectDecision: undefined },
         { angle: 'script-md', make: (tid) => store.artifacts.offloadArtifact(tid, 'storyboard.md', '# Shot 1\nHook'), expectStatus: 'accepted', expectDecision: 'script_ready' },
         { angle: 'valid-mp4', make: (tid) => store.artifacts.offloadArtifactBinary(tid, 'final.mp4', VALID_MP4), expectStatus: 'accepted', expectDecision: 'awaiting_review' },
       ];

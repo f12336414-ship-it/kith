@@ -253,20 +253,27 @@ test('Event cancellation, pause/resume settlement, retry backoff protection, and
       env.store.tasks.updateStatus(t1.id, 'cancelled', JSON.stringify({ taskId: t1.id, status: 'cancelled', summary: 'cancelled', finishedAt: new Date().toISOString() }));
       env.bus.emit('task.cancelled', { taskId: t1.id });
       await new Promise((r) => setImmediate(r));
-      // P0 invariant: cancellation releases event to queued without infinite auto-requeue loop; explicit flush dispatches cleanly.
-      assert.equal(env.store.events.listPendingBySlug('alpha')[0].status, 'queued');
+      // Audit #4 invariant: single-task cancellation freezes event in needs_check and refuses automatic flush.
+      assert.equal(env.store.events.listBySlug('alpha')[0].status, 'needs_check');
+      assert.equal(env.runtime.getEventRouter().flushWorkstream('alpha'), false);
+
+      // Routing a fresh event flushes into t2, and completing t2 while paused verifies it cleanly.
+      const ev1b = env.store.events.ingest({
+        source: 'monitor', sourceAccount: 'gh', eventType: 'release.new', platform: 'github',
+        rawEventId: 'r1b', businessKey: 'repo:1b', targetSlug: 'alpha', title: 'R1b', summary: 'Release 1b',
+      }).record;
       assert.equal(env.runtime.getEventRouter().flushWorkstream('alpha'), true);
       const t2 = env.store.tasks.listActive().find((t) => t.kind === 'workstream-step' && t.id !== t1.id);
-      assert.ok(t2, 'cancelled task must release event and allow subsequent flush re-dispatch');
+      assert.ok(t2, 'subsequent event flush must dispatch cleanly');
 
       // 2. While workstream is paused, completing t2 settles event cleanly (with trusted action receipt), then resume flushes next queued event.
       env.workstreams.updateWorkstream('alpha', { status: 'paused' });
-      const act2 = env.store.actions.reserve({ id: 'act_t2', taskId: t2.id, scopeId: 'ws:alpha', platform: 'github', account: 'gh', actionType: 'reply', targetKey: 'repo:1', contentHash: 'h1' });
-      env.store.actions.finish({ actionId: act2.actionId, status: 'confirmed' }, { taskId: t2.id, scopeId: 'ws:alpha' }, 'reserved', 'platform_api');
+      const act2 = env.store.actions.reserve({ id: 'act_t2', taskId: t2.id, scopeId: 'ws:alpha', platform: 'github', account: 'gh', actionType: 'reply', targetKey: 'repo:1b', contentHash: 'h1' });
+      env.store.actions.finish({ actionId: act2.actionId, status: 'confirmed', externalUrl: 'https://github.com/demo/repo/issues/1#1b' }, { taskId: t2.id, scopeId: 'ws:alpha' }, 'reserved', 'adapter');
       const r2 = { taskId: t2.id, scopeId: 'ws:alpha', status: 'done', summary: 'done t2', finishedAt: new Date().toISOString() };
       env.store.tasks.updateStatus(t2.id, 'done', JSON.stringify(r2));
       env.runtime.onTaskCompleted(env.store.tasks.getById(t2.id), r2, 'done t2');
-      assert.equal(env.store.events.listBySlug('alpha')[0].status, 'verified');
+      assert.equal(env.store.events.listBySlug('alpha').find((e) => e.id === ev1b.id).status, 'verified');
 
       env.runtime.getEventRouter().routeEvent({
         source: 'monitor', sourceAccount: 'gh', eventType: 'release.new', platform: 'github',

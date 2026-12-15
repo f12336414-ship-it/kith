@@ -222,44 +222,59 @@ export function parseMonitorScriptOutput(rawStdout: string, plan: MonitorPlanRec
     if (cfg.requiredOutcome === 'read_only' || cfg.requiredOutcome === 'action_confirmed') cfgOutcome = cfg.requiredOutcome;
   } catch {}
   const trimmed = rawStdout.trim();
-  if (!trimmed) return { ok: true, events: [], summary: '静默巡检完成，暂无新动态' };
-  if (cfgProtocol === 'text' && !trimmed.startsWith('{')) {
-    const fallback = parseMonitorOutput(trimmed, hashFn);
-    if (!fallback) return { ok: true, events: [], summary: '静默巡检完成，暂无新动态' };
-    return {
-      ok: true, cursor: fallback.cursor, summary: fallback.summary,
-      events: [{
-        source: 'monitor', sourceAccount: plan.target, eventType: plan.eventType, platform: plan.platform,
-        rawEventId: `${plan.id}:${fallback.cursor}`, targetSlug: plan.slug, planId: plan.id, priority: plan.priority,
-        requiredOutcome: cfgOutcome ?? defaultRequiredOutcome(plan.eventType),
-        title: `${plan.name} 新变化`, summary: fallback.summary, payload: fallback.data,
-      }],
-    };
+  if (cfgProtocol === 'text') {
+    if (!trimmed) return { ok: true, events: [], summary: '静默巡检完成，暂无新动态' };
+    if (!trimmed.startsWith('{')) {
+      const fallback = parseMonitorOutput(trimmed, hashFn);
+      if (!fallback) return { ok: true, events: [], summary: '静默巡检完成，暂无新动态' };
+      return {
+        ok: true, cursor: fallback.cursor, summary: fallback.summary,
+        events: [{
+          source: 'monitor', sourceAccount: plan.target, eventType: plan.eventType, platform: plan.platform,
+          rawEventId: `${plan.id}:${fallback.cursor}`, targetSlug: plan.slug, planId: plan.id, priority: plan.priority,
+          requiredOutcome: cfgOutcome ?? defaultRequiredOutcome(plan.eventType),
+          title: `${plan.name} 新变化`, summary: fallback.summary, payload: fallback.data,
+        }],
+      };
+    }
   }
+  if (!trimmed) return { ok: false, error: '巡检脚本未输出 JSON 结果', events: [], summary: '巡检输出为空' };
   let parsedRaw: unknown;
   try { parsedRaw = JSON.parse(trimmed); } catch {
     return { ok: false, error: '巡检输出不是有效 JSON', events: [], summary: '巡检输出解析失败（非有效 JSON）' };
   }
+  if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+    return { ok: false, error: '巡检输出必须为 JSON 对象', events: [], summary: '巡检输出格式校验失败' };
+  }
   const checked = MonitorJsonSchema.safeParse(parsedRaw);
   if (!checked.success) return { ok: false, error: '巡检输出不满足契约结构', events: [], summary: '巡检输出格式校验失败' };
   const obj = checked.data;
+  const hasExplicitContract = typeof obj.ok === 'boolean' || typeof obj.changed === 'boolean' || Array.isArray(obj.events);
   const errStr = obj.error?.trim() || extractMonitorJsonError(trimmed);
   if (obj.ok === false || errStr || (obj.errors && obj.errors.length > 0)) {
     const msg = (errStr || (obj.summary ? String(obj.summary) : '巡检脚本返回错误')).slice(0, 180);
     return { ok: false, error: msg, events: [], summary: msg };
   }
+  if (!hasExplicitContract) {
+    return { ok: false, error: '巡检输出缺少明确状态字段（ok/changed/events）', events: [], summary: '巡检输出契约不完整' };
+  }
   const nextCursor = obj.cursor ?? obj.eventKey;
   if (Array.isArray(obj.events)) {
-    const events: IngestEventInput[] = obj.events.map((ev, i) => ({
-      source: 'monitor', sourceAccount: plan.target, eventType: ev.eventType ?? plan.eventType, platform: ev.platform ?? plan.platform,
-      rawEventId: ev.rawEventId ?? `${plan.id}:${nextCursor ?? hashFn(JSON.stringify(ev))}:${i}`,
-      businessKey: ev.businessKey,
-      requiredOutcome: ev.requiredOutcome ?? cfgOutcome ?? defaultRequiredOutcome(ev.eventType ?? plan.eventType),
-      targetSlug: plan.slug, planId: plan.id, priority: plan.priority,
-      title: ev.title ?? `${plan.platform} 新事件`,
-      summary: ev.summary ?? String(obj.summary || '发现新事件'),
-      payload: ev.payload ?? ev,
-    }));
+    const events: IngestEventInput[] = obj.events.map((ev, i) => {
+      const eventType = ev.eventType ?? plan.eventType;
+      const planFloor = cfgOutcome ?? defaultRequiredOutcome(eventType);
+      const effectiveOutcome = planFloor === 'action_confirmed' ? 'action_confirmed' : (ev.requiredOutcome ?? planFloor);
+      return {
+        source: 'monitor', sourceAccount: plan.target, eventType, platform: ev.platform ?? plan.platform,
+        rawEventId: ev.rawEventId ?? `${plan.id}:${nextCursor ?? hashFn(JSON.stringify(ev))}:${i}`,
+        businessKey: ev.businessKey,
+        requiredOutcome: effectiveOutcome,
+        targetSlug: plan.slug, planId: plan.id, priority: plan.priority,
+        title: ev.title ?? `${plan.platform} 新事件`,
+        summary: ev.summary ?? String(obj.summary || '发现新事件'),
+        payload: ev.payload ?? ev,
+      };
+    });
     return { ok: true, cursor: nextCursor, events, summary: String(obj.summary || (events.length ? `发现 ${events.length} 条新事件` : '静默巡检完成')) };
   }
   if (obj.changed === true) {

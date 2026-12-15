@@ -4,6 +4,7 @@ import { MIGRATION_V8_INDEXES_SQL, MIGRATION_V8_TABLES_SQL } from './sqlite-moni
 import { SCHEMA_SQL, storedTaskScope } from './sqlite-schema.js';
 import { applyP0V15Migration } from './sqlite-v15-schema.js';
 import { applyDiscoveryV16Migration } from './sqlite-v16-schema.js';
+import { applyReliabilityV17Migration } from './sqlite-v17-schema.js';
 
 interface MigrationContext {
   projectSlug: (name: string) => string;
@@ -261,6 +262,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 14, name: 'discovery_creation_preview_v1', apply(db) { applyDiscoveryV14Migration(db); } },
   { version: 15, name: 'p0_control_verification_delivery', apply(db) { applyP0V15Migration(db); } },
   { version: 16, name: 'discovery_reliability_v2', apply(db) { applyDiscoveryV16Migration(db); } },
+  { version: 17, name: 'reliability_hardening_v17', apply(db) { applyReliabilityV17Migration(db); } },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

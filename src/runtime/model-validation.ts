@@ -133,3 +133,21 @@ export function buildCandidate(input: Candidate, catalog: ModelCatalog, oauth: O
   }
   return item;
 }
+
+export function findConnectionReferences(catalog: ModelCatalog, connectionId: string): Array<{ scope: string; slot: string; model: string }> {
+  const refs: Array<{ scope: string; slot: string; model: string }> = [];
+  const scan = (scope: string, pair: ModelCatalog['defaults']) => {
+    for (const slot of ['chat', 'task'] as const) {
+      const c = pair[slot];
+      if (c?.connectionId === connectionId) refs.push({ scope, slot, model: c.model });
+    }
+    for (const slot of ['chatFallbacks', 'taskFallbacks'] as const) {
+      for (const fb of pair[slot] ?? []) {
+        if (fb.connectionId === connectionId) refs.push({ scope, slot, model: fb.model });
+      }
+    }
+  };
+  scan('defaults', catalog.defaults);
+  for (const [slug, pair] of Object.entries(catalog.workstreams)) scan(`ws:${slug}`, pair);
+  return refs;
+}

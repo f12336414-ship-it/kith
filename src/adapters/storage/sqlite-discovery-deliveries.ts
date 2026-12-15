@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
+  CommitCreationTaskInput,
   DiscoveryCreationDecision,
   DiscoveryDeliveryRecord,
   DiscoveryDestinationKind,
   ReserveDeliveryInput,
   UpdateDeliveryPatch,
 } from '../../contracts/discovery-types.js';
+import { createTaskInTx } from './sqlite-task-store.js';
 
 type Row = Record<string, unknown>;
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
@@ -20,6 +22,7 @@ export function mapDeliveryRow(r: Row): DiscoveryDeliveryRecord {
     messageId: str(r.message_id), taskId: str(r.task_id), externalId: str(r.external_id),
     previewPath: str(r.preview_path), previewSha256: str(r.preview_sha256),
     previewKind: str(r.preview_kind) as DiscoveryDeliveryRecord['previewKind'],
+    attempt: Number(r.attempt ?? 1),
     clientKey: str(r.client_key),
     decisionStatus: str(r.decision_status) as DiscoveryCreationDecision | undefined,
     decisionReason: str(r.decision_reason),
@@ -56,8 +59,9 @@ export function reserveDiscoveryDelivery(
         const now = new Date().toISOString();
         db.prepare(
           `UPDATE discovery_deliveries
-           SET status = 'pending', revision = ?, task_id = ?, error = NULL, preview_path = NULL,
-               preview_sha256 = NULL, preview_kind = NULL, client_key = COALESCE(?, client_key), updated_at = ?
+           SET status = 'pending', revision = ?, task_id = ?, attempt = COALESCE(attempt, 1) + 1,
+               error = NULL, preview_path = NULL, preview_sha256 = NULL, preview_kind = NULL,
+               client_key = COALESCE(?, client_key), updated_at = ?
            WHERE id = ?`,
         ).run(input.revision, input.taskId ?? null, input.clientKey ?? null, now, String(hit.id));
         const reset = db.prepare(`SELECT * FROM discovery_deliveries WHERE id = ?`).get(String(hit.id)) as Row;
@@ -101,6 +105,77 @@ export function findDiscoveryDeliveryByTaskId(db: DatabaseSync, taskId: string):
 export function findDeliveryByClientKey(db: DatabaseSync, clientKey: string): DiscoveryDeliveryRecord | null {
   const row = db.prepare(`SELECT * FROM discovery_deliveries WHERE client_key = ? LIMIT 1`).get(clientKey) as Row | undefined;
   return row ? mapDeliveryRow(row) : null;
+}
+
+export function findDeliveryByMessageId(db: DatabaseSync, messageId: string): DiscoveryDeliveryRecord | null {
+  const row = db.prepare(`SELECT * FROM discovery_deliveries WHERE message_id = ? LIMIT 1`).get(messageId) as Row | undefined;
+  return row ? mapDeliveryRow(row) : null;
+}
+
+export function commitCreationTaskInTx(
+  db: DatabaseSync,
+  input: CommitCreationTaskInput,
+): { delivery: DiscoveryDeliveryRecord; deduplicated: boolean } {
+  const now = new Date().toISOString();
+  const angleKey = input.angleKey?.trim() || 'default';
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    if (input.parentReview) {
+      const pr = input.parentReview;
+      const { sql, args } = buildUpdateSet({
+        status: 'read', decisionStatus: 'revision_requested', decisionReason: pr.decisionReason, clientKey: pr.clientKey,
+      }, now);
+      const upd = db.prepare(`UPDATE discovery_deliveries SET ${sql} WHERE id = ? AND decision_status = ?`)
+        .run(...args, pr.deliveryId, pr.expectedDecision);
+      if (Number(upd.changes) === 0) {
+        throw Object.assign(new Error('该预览已由其他操作提交修改，请刷新'), { code: 'CONFLICT' });
+      }
+      db.prepare(
+        `INSERT INTO discovery_feedback (id, discovery_id, scope, kind, value, note, source_key, created_at)
+         VALUES (?, ?, 'user', 'make_video', 1, ?, NULL, ?)`,
+      ).run(`dfb_${randomUUID().slice(0, 12)}`, input.discoveryId, pr.feedbackNote, now);
+    }
+    if (input.clientKey) {
+      const byClient = db.prepare(`SELECT * FROM discovery_deliveries WHERE client_key = ? LIMIT 1`).get(input.clientKey) as Row | undefined;
+      if (byClient) { db.exec('COMMIT;'); return { delivery: mapDeliveryRow(byClient), deduplicated: true }; }
+    }
+    const hit = db.prepare(
+      `SELECT * FROM discovery_deliveries
+       WHERE discovery_id = ? AND destination_target = ? AND COALESCE(angle_key, 'default') = ?
+         AND destination_kind = 'workstream_creation' LIMIT 1`,
+    ).get(input.discoveryId, input.destinationTarget, angleKey) as Row | undefined;
+    if (hit && !(hit.status === 'failed' && !hit.decision_status)) {
+      db.exec('COMMIT;');
+      return { delivery: mapDeliveryRow(hit), deduplicated: true };
+    }
+    let deliveryId: string;
+    if (hit) {
+      deliveryId = String(hit.id);
+      db.prepare(
+        `UPDATE discovery_deliveries
+         SET status = 'pending', revision = ?, attempt = COALESCE(attempt, 1) + 1,
+             error = NULL, preview_path = NULL, preview_sha256 = NULL, preview_kind = NULL,
+             client_key = COALESCE(?, client_key), updated_at = ?
+         WHERE id = ?`,
+      ).run(input.revision, input.clientKey ?? null, now, deliveryId);
+    } else {
+      deliveryId = `ddel_${randomUUID().slice(0, 12)}`;
+      db.prepare(
+        `INSERT INTO discovery_deliveries (
+           id, discovery_id, revision, destination_kind, destination_target, angle_key,
+           status, attempt, client_key, created_at, updated_at
+         ) VALUES (?, ?, ?, 'workstream_creation', ?, ?, 'pending', 1, ?, ?, ?)`,
+      ).run(deliveryId, input.discoveryId, input.revision, input.destinationTarget, angleKey, input.clientKey ?? null, now, now);
+    }
+    createTaskInTx(db, input.task);
+    db.prepare(`UPDATE discovery_deliveries SET task_id = ?, updated_at = ? WHERE id = ?`).run(input.task.id, now, deliveryId);
+    const saved = db.prepare(`SELECT * FROM discovery_deliveries WHERE id = ?`).get(deliveryId) as Row;
+    db.exec('COMMIT;');
+    return { delivery: mapDeliveryRow(saved), deduplicated: false };
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    throw err;
+  }
 }
 
 function buildUpdateSet(patch: UpdateDeliveryPatch, now: string): { sql: string; args: Array<string | null> } {

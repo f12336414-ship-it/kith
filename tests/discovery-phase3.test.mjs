@@ -64,7 +64,7 @@ test('Phase 3: Deduplicated single creation task, previewOnly boundary, zero ext
     workstreams.createWorkstream({ slug: 'douyin-ops', title: '抖音运营', status: 'active', autonomy: 'draft', goal: 'AI 赛博人生短视频' });
 
     try {
-      assert.equal(store.getSchemaVersion(), 16);
+      assert.equal(store.getSchemaVersion(), 17);
       const batch = store.discovery.commitSourceBatch({
         sourceKey: 'gh_ai', source: 'github', accountScope: 'public', enabled: true, ok: true,
         checkedAt: '2026-12-15T04:00:00.000Z', nextRunAt: '2026-12-15T05:00:00.000Z',

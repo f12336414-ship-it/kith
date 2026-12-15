@@ -135,6 +135,8 @@ export interface ProactiveRepo {
   saveNotice(job: NoticeJob, policy?: Record<string, string>): void;
   listNotices(): NoticeJob[];
   deleteNotice(id: string): void;
+  getSettledNotice?(dedupeKey: string): { noticeId: string; status: string; recipient?: string; settledAt: string } | null;
+  markNoticeSettled?(id: string, dedupeKey: string | undefined, status: string, recipient?: string): void;
   getSignalCursor(signalKey: string): string | undefined;
   recordSignalIfNew(signalKey: string, source: string, cursorValue?: string): boolean;
   addSalience(topicKey: string, delta: number): number;
@@ -266,6 +268,7 @@ export interface StepSettlementCommit {
     waitFor?: string;
     waitReason?: string;
   };
+  wakeUp?: { topicKey: string; note: string; wakeAtIso: string } | { topicKey: string; clear: true };
   notices?: Array<{ job: NoticeJob; dedupeKey?: string }>;
 }
 

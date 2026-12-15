@@ -185,7 +185,7 @@ test('Bug 1b & 1c: retry carries original eventIds to verified across restart, a
 
       // Retry succeeds (backed by confirmed external_action receipt) -> original event settles to verified across restart
       const actRetry = env.store.actions.reserve({ id: 'act_retry_1', taskId: task2.id, scopeId: 'ws:blog-ops', platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'c_retry_1', contentHash: 'h_retry_1' });
-      env.store.actions.finish({ actionId: actRetry.actionId, status: 'confirmed' }, { taskId: task2.id, scopeId: 'ws:blog-ops' }, 'reserved', 'platform_api');
+      env.store.actions.finish({ actionId: actRetry.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/article/details/1#c_retry_1' }, { taskId: task2.id, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
       const okReceipt = { taskId: task2.id, scopeId: 'ws:blog-ops', status: 'done', summary: '已回复', finishedAt: new Date().toISOString() };
       const okRaw = '已回复\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"done"}\n```';
       env.store.tasks.finish(okReceipt, okRaw);
@@ -420,7 +420,7 @@ test('Finding 1: Per-event settlement requires 1-to-1 confirmed evidence (A veri
       assert.ok(task);
       const guard = new ExternalActionGuard({ repo: env.store.actions, eventBus: env.bus });
       const revA = guard.reserve({ platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'comment:A1', content: '回复 A', taskId: task.id, scopeId: 'ws:blog-ops' });
-      guard.finish({ actionId: revA.actionId, status: 'confirmed', externalId: 'A1' }, { taskId: task.id, scopeId: 'ws:blog-ops' });
+      guard.finish({ actionId: revA.actionId, status: 'confirmed', externalId: 'A1', externalUrl: 'https://blog.csdn.net/me/article/details/1#A1' }, { taskId: task.id, scopeId: 'ws:blog-ops' });
 
       const raw = '只处理 A\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"已回复 A"}\n```';
       const receipt = { taskId: task.id, scopeId: 'ws:blog-ops', status: 'done', summary: '只处理 A', finishedAt: new Date().toISOString() };
@@ -478,7 +478,7 @@ test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and 
       await until(() => { t2 = env.store.tasks.listActive().find((t) => t.id !== t1.id && t.scopeId === 'ws:blog-ops'); return Boolean(t2); });
       assert.deepEqual(JSON.parse(t2.payloadJson).trigger?.data?.eventIds, [evt1.id]);
       const actAtomic = env.store.actions.reserve({ id: 'act_atomic_1', taskId: t2.id, scopeId: 'ws:blog-ops', platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'c_atomic_1', contentHash: 'h_atomic_1' });
-      env.store.actions.finish({ actionId: actAtomic.actionId, status: 'confirmed' }, { taskId: t2.id, scopeId: 'ws:blog-ops' }, 'reserved', 'platform_api');
+      env.store.actions.finish({ actionId: actAtomic.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/article/details/1#c_atomic_1' }, { taskId: t2.id, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
       const okRaw = 'ok\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"done"}\n```';
       const okReceipt = { taskId: t2.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
       env.store.tasks.finish(okReceipt, okRaw);
