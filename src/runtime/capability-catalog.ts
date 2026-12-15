@@ -10,7 +10,7 @@ export interface CapabilityCatalogDeps {
   localTools?: Pick<LocalToolsPort, 'formatSummary'>;
 }
 
-export function formatBoundEmailsSummary(emails: EmailAccountConfig[], hasSecret: (key: string) => boolean): string {
+function formatBoundEmailsSummary(emails: EmailAccountConfig[], hasSecret: (key: string) => boolean): string {
   if (!emails.length) return '暂未绑定邮箱（可在设置 → 邮箱绑定中添加）';
   return emails
     .map((e) => {

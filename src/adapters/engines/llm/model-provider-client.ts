@@ -9,7 +9,7 @@ import type { ChatAttachmentInput } from '../../../contracts/types.js';
 
 const TEXT_ATTACHMENT = /^(?:text\/|application\/(?:json|xml|javascript|x-yaml)$)/i;
 
-export class ModelProviderError extends Error {}
+class ModelProviderError extends Error {}
 
 export function safeModelError(error: unknown): ModelProviderError {
   if (error instanceof ModelProviderError) return error;

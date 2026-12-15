@@ -11,7 +11,7 @@ import type {
   IngestEventInput,
 } from '../../contracts/ports.js';
 
-export function mapEventRow(row: Record<string, unknown>): EventInboxRecord {
+function mapEventRow(row: Record<string, unknown>): EventInboxRecord {
   return {
     id: String(row.id),
     source: String(row.source),

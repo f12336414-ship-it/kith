@@ -33,7 +33,7 @@ export function canonicalizeUrl(raw?: string): string | undefined {
   return parsed.toString();
 }
 
-export function extractGithubRepoKey(textOrUrl?: string): string | undefined {
+function extractGithubRepoKey(textOrUrl?: string): string | undefined {
   if (!textOrUrl) return undefined;
   GITHUB_URL_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -46,7 +46,7 @@ export function extractGithubRepoKey(textOrUrl?: string): string | undefined {
   return undefined;
 }
 
-export function extractUrlsFromText(text?: string): string[] {
+function extractUrlsFromText(text?: string): string[] {
   if (!text) return [];
   ANY_URL_RE.lastIndex = 0;
   const out: string[] = [];

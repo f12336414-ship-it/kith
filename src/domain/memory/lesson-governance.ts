@@ -1,6 +1,6 @@
 import type { LessonFeedbackInput, LessonKind, LessonRecord, LessonStatus, LessonUpsertInput } from '../../contracts/types.js';
 
-export const MAX_ACTIVE_LESSONS_PER_SCOPE = 24;
+const MAX_ACTIVE_LESSONS_PER_SCOPE = 24;
 const STALE_PLAYBOOK_MS = 30 * 86_400_000;
 
 export type ParsedScopeLesson = LessonUpsertInput & {

@@ -13,7 +13,7 @@ import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset,
 import { SandboxConfigError, sandboxSettings } from '../../contracts/sandbox-settings.js';
 import { sanitizeEmails } from './email-settings.js';
 
-export const DEFAULT_WEIXIN_CONFIG: WeixinConfig = {
+const DEFAULT_WEIXIN_CONFIG: WeixinConfig = {
   enabled: false,
   baseUrl: 'https://ilinkai.weixin.qq.com',
   botId: '',

@@ -15,7 +15,7 @@ function parseBuckets(raw: unknown): DiscoveryRoundBucket[] {
   }
 }
 
-export function mapRoundRow(r: Row): DiscoveryRoundRecord {
+function mapRoundRow(r: Row): DiscoveryRoundRecord {
   return {
     id: String(r.id),
     dayKey: String(r.day_key),

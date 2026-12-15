@@ -22,7 +22,7 @@ function isProjectFileWriteDenial(event: Record<string, unknown>): boolean {
     && event.reason.includes('kith_memory_save');
 }
 
-export function needsShellRecovery(trace: Record<string, unknown>[], reply: string): boolean {
+function needsShellRecovery(trace: Record<string, unknown>[], reply: string): boolean {
   const cleaned = stripComplianceDisclaimers(reply);
   if (cleaned.trim() && !BLOCKED.test(cleaned)) return false;
   for (let i = trace.length - 1; i >= 0; i--) {

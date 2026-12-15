@@ -118,7 +118,7 @@ async function queryCookiesOnSocket(wsUrl: string, method: 'Storage.getCookies' 
 }
 
 /** Read non-sensitive cookie metadata from running Chrome over CDP without opening tabs. */
-export async function fetchBrowserCookieMeta(cdpUrl: string): Promise<CdpCookieMeta[] | null> {
+async function fetchBrowserCookieMeta(cdpUrl: string): Promise<CdpCookieMeta[] | null> {
   let versionWs = '';
   try {
     const res = await fetch(`${cdpUrl}/json/version`, { signal: AbortSignal.timeout(2000) });

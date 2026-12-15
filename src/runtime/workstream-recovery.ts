@@ -11,9 +11,9 @@ import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 
 export const TRANSIENT_FAILURE_RE =
   /ACP connection closed|Worker stalled|ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket hang up|terminated|502|503|504|Bad Gateway|Service Unavailable|Target closed|CDP|browser.*disconnect|MCP.*closed/i;
-export const MODEL_LIMIT_RE =
+const MODEL_LIMIT_RE =
   /429|Quota Exceeded|Rate Limit|Verification Required|Account\s+(?:Restricted|Suspended|Locked)|Authentication\s+(?:Required|Failed)|上游模型账号触发校验|Invalid\s+token/i;
-export const BUDGET_EXHAUSTED_RE = /Task tool budget exhausted|工具调用额度/i;
+const BUDGET_EXHAUSTED_RE = /Task tool budget exhausted|工具调用额度/i;
 export const LOGIN_REQUIRED_RE = /login|登录|验证码|captcha|qr|扫码/i;
 
 export type RecoveryDecision =

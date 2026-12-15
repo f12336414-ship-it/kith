@@ -15,7 +15,6 @@ export * from './discovery-types.js';
 export * from './discovery-repo.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
-export * from './task-control-types.js';
 
 export interface AgentSessionOptions {
   scopeId?: string;

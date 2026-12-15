@@ -4,7 +4,7 @@ import { taskPin } from './model-routing.js';
 import { recordUsage } from '../domain/billing/billing-service.js';
 import { TaskToolBudget } from './task-tool-budget.js';
 import { TaskPlatforms } from './task-platforms.js';
-import type { PlatformStep, TaskRecord } from '../contracts/types.js';
+import type { PlatformStep } from '../contracts/types.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyTaskEffort } from '../kernel/effort-router.js';
 import { resolveSafeWorkerCwd } from './permission-paths.js';

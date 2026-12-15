@@ -44,7 +44,7 @@ function isPublicGithubRepo(r: Record<string, unknown>, hasToken: boolean): bool
   return true;
 }
 
-export function createGithubCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
+function createGithubCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
   return {
     source: 'github',
     async collect(cfg, state): Promise<DiscoveryCollectBatch> {
@@ -76,7 +76,7 @@ export function createGithubCollector(deps: CollectorDeps = {}): DiscoveryCollec
   };
 }
 
-export function createHackerNewsCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
+function createHackerNewsCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
   return {
     source: 'hackernews',
     async collect(cfg, state): Promise<DiscoveryCollectBatch> {
@@ -138,7 +138,7 @@ export function createHackerNewsCollector(deps: CollectorDeps = {}): DiscoveryCo
   };
 }
 
-export function createRssCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
+function createRssCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
   return {
     source: 'rss',
     async collect(cfg, state): Promise<DiscoveryCollectBatch> {
@@ -174,7 +174,7 @@ function parseXPagination(raw?: string): { nextToken?: string; anchorSinceId?: s
   catch { return {}; }
 }
 
-export function createXReadOnlyCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
+function createXReadOnlyCollector(deps: CollectorDeps = {}): DiscoveryCollectorPort {
   return {
     source: 'x',
     async collect(cfg, state): Promise<DiscoveryCollectBatch> {

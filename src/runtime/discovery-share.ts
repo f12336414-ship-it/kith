@@ -54,7 +54,7 @@ const labelForDestination = (id: string): string => {
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
 /** Restrict discovery private_share audience strictly to personal IM destinations (exclude group webhooks / desktop). */
-export function isPersonalImTarget(id: string): boolean {
+function isPersonalImTarget(id: string): boolean {
   return id.startsWith('qq:') || id.startsWith('wx:') || id.startsWith('tg:');
 }
 
@@ -78,7 +78,7 @@ function extractItemSourceKey(repo: DiscoveryRepo, item: DiscoveryDetail['items'
   return repo.listCursors().find((c) => c.source === item.source && c.accountScope === item.accountScope)?.sourceKey ?? `${item.source}:${item.accountScope}`;
 }
 
-export function recomputeDiscoveryScores(repo: DiscoveryRepo, discoveryIds?: readonly string[], nowMs = Date.now()): void {
+function recomputeDiscoveryScores(repo: DiscoveryRepo, discoveryIds?: readonly string[], nowMs = Date.now()): void {
   const blockedKeys = repo.listBlockedSourceKeys?.() ?? [];
   const synthBlocked = blockedKeys.map((sourceKey, idx) => ({
     id: `blk_${idx}`, scope: 'user' as const, kind: 'block_source' as const, value: 1, sourceKey, createdAt: new Date(nowMs).toISOString(),

@@ -125,7 +125,7 @@ export async function listCdpPageTabs(cdpUrl: string): Promise<Array<{ id: strin
     .map((t) => ({ id: String(t.id), url: typeof t.url === 'string' ? t.url : '' }));
 }
 
-export async function closeCdpTab(cdpUrl: string, targetId: string): Promise<boolean> {
+async function closeCdpTab(cdpUrl: string, targetId: string): Promise<boolean> {
   try {
     const res = await fetch(`${cdpUrl}/json/close/${encodeURIComponent(targetId)}`, { signal: AbortSignal.timeout(1500) });
     return res.ok;

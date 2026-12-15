@@ -17,7 +17,7 @@ import type {
 import type { SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import type { ImapClientLike } from './email-client-factory.js';
 
-export function maskEmailSecret(val: string): string {
+function maskEmailSecret(val: string): string {
   if (val.length <= 6) return '******';
   return `${val.slice(0, 3)}...${val.slice(-3)}`;
 }

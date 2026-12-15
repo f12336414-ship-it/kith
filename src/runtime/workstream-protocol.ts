@@ -109,7 +109,7 @@ export function resolveMonitorCommand(monitor: string, imageOverrides?: MonitorI
   };
 }
 
-export function parseMonitorOutput(
+function parseMonitorOutput(
   stdout: string,
   hashFn: (s: string) => string
 ): { cursor: string; summary: string; data?: unknown } | null {
@@ -144,7 +144,7 @@ function stringifyErrorEntry(entry: unknown): string {
   return '';
 }
 
-export function extractMonitorJsonError(stdout: string): string | null {
+function extractMonitorJsonError(stdout: string): string | null {
   const trimmed = stdout.trim();
   if (!trimmed.startsWith('{')) return null;
   try {
@@ -202,7 +202,7 @@ const MonitorJsonSchema = z.object({
   data: z.unknown().optional(),
 }).passthrough();
 
-export function defaultRequiredOutcome(eventType: string): EventRequiredOutcome {
+function defaultRequiredOutcome(eventType: string): EventRequiredOutcome {
   if (/comment|reply|publish|dm/i.test(eventType)) return 'action_confirmed';
   return 'action_confirmed';
 }

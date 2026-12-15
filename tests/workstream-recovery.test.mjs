@@ -235,7 +235,7 @@ test('P1: ModelService cools down rate-limited connection and fails over to comp
 
 test('P2: circuit_open from transient errors auto-schedules half-open probe after cooldown and recovers cleanly', async () => {
   await withTempDir(async (ws) => {
-    const h = makeHarness(ws, { retryBaseMs: 10, halfOpenDelayMs: 40 });
+    const h = makeHarness(ws, { retryBaseMs: 10, halfOpenDelayMs: 250 });
     try {
       h.workstreams.createWorkstream({ slug: 'net-ws', title: 'Net WS', autonomy: 'full' });
       const { task: t1 } = h.runtime.triggerStep('net-ws', { source: 'user', summary: 'Step 1' });
@@ -245,12 +245,18 @@ test('P2: circuit_open from transient errors auto-schedules half-open probe afte
         const rec = { taskId: cur.id, scopeId: 'ws:net-ws', status: 'failed', summary: 'HTTP 503 Service Unavailable', finishedAt: new Date().toISOString() };
         h.store.tasks.finish(rec);
         h.bus.emit('task.completed', { receipt: rec });
-        if (i < 2) await delay(35);
+        if (i < 2) {
+          for (let w = 0; w < 50 && h.workstreams.getWorkstream('net-ws').recentRuns.length < i + 2; w++) {
+            await delay(10);
+          }
+        }
       }
 
       assert.equal(h.workstreams.getWorkstream('net-ws').phase, 'circuit_open');
-      // Wait for half-open timer (+40ms) to fire automatically!
-      await delay(75);
+      // Wait for half-open timer (+250ms) to fire automatically!
+      for (let w = 0; w < 100 && h.workstreams.getWorkstream('net-ws').recentRuns.length < 4; w++) {
+        await delay(10);
+      }
       const afterHalfOpen = h.workstreams.getWorkstream('net-ws');
       assert.equal(afterHalfOpen.recentRuns.length, 4);
       const probeTask = afterHalfOpen.recentRuns[0];

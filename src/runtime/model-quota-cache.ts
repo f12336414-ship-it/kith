@@ -8,7 +8,7 @@ export const EMPTY_CONNECTION_USAGE: ConnectionUsageStats = {
 
 type RawQuotaSnap = Omit<ConnectionQuotaSnapshot, 'connectionId' | 'kind' | 'localUsage' | 'cooldownUntil'>;
 
-export function decorateConnectionQuota(
+function decorateConnectionQuota(
   c: ModelConnection,
   raw: RawQuotaSnap,
   localUsage: ConnectionUsageStats,

@@ -36,7 +36,7 @@ export interface ExternalActionGuardDeps {
   notifier?: NotifierPort;
 }
 
-export function normalizeExternalActionType(raw: string): string {
+function normalizeExternalActionType(raw: string): string {
   const clean = raw.trim().toLowerCase();
   return clean === 'comment_reply' || clean === 'reply_comment' ? 'reply' : clean;
 }

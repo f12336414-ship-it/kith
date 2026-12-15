@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import type { ConnectionTestResult, QqBotConfig } from '../../contracts/settings-types.js';
 
-export const DEFAULT_QQ_TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken';
-export const QQ_PROD_API_BASE = 'https://api.sgroup.qq.com';
-export const QQ_SANDBOX_API_BASE = 'https://sandbox.api.sgroup.qq.com';
+const DEFAULT_QQ_TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken';
+const QQ_PROD_API_BASE = 'https://api.sgroup.qq.com';
+const QQ_SANDBOX_API_BASE = 'https://sandbox.api.sgroup.qq.com';
 export const QQ_INTENT_GROUP_AND_C2C = 1 << 25;
 
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');

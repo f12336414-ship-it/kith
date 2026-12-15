@@ -20,7 +20,7 @@ export interface WorkstreamViewDeps {
 }
 
 /** Collect unresolved external actions scoped to a single workstream. */
-export function pendingActionsForScope(deps: WorkstreamViewDeps, scopeId: string) {
+function pendingActionsForScope(deps: WorkstreamViewDeps, scopeId: string) {
   return (deps.actionRepo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
     .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
 }

@@ -23,7 +23,7 @@ export interface ChatSessionPoolOptions {
   onEvicted?: (entry: WarmSessionEntry, reason: string) => void;
 }
 
-export function resolveMaxWarmSessions(override?: number): number {
+function resolveMaxWarmSessions(override?: number): number {
   const raw = override ?? Number(process.env.KITH_MAX_WARM_SESSIONS || 1);
   if (!Number.isFinite(raw)) return 1;
   return Math.min(Math.max(Math.trunc(raw), 1), 4);

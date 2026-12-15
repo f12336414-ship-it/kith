@@ -127,7 +127,7 @@ export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry) {
   } satisfies WorkstreamMetaRow & ReturnType<typeof extractProjectSections>;
 }
 
-export function computeFrontmatterDiff(fileRow: WorkstreamMetaRow, sqlRow?: WorkstreamMetaRow | null) {
+function computeFrontmatterDiff(fileRow: WorkstreamMetaRow, sqlRow?: WorkstreamMetaRow | null) {
   if (!sqlRow) return undefined;
   const diff: Record<string, { sql: string; file: string }> = {};
   const pairs: Array<[string, string, string]> = [

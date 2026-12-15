@@ -1,7 +1,6 @@
 import type { EventResolutionOp } from './monitoring-types.js';
 import type { ScopeContextState } from './context-types.js';
 import type { ConnectionUsageStats } from './model-types.js';
-import type { SchedulerControlState } from './task-control-types.js';
 import type {
   ChatMessage,
   LessonRecord,

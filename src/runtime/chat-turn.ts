@@ -30,9 +30,9 @@ export interface QueuedTurn extends ChatTurnOptions {
   epoch: number;
 }
 
-export const digestCapability = (summary: string) => createHash('sha256').update(summary).digest('hex').slice(0, 16);
+const digestCapability = (summary: string) => createHash('sha256').update(summary).digest('hex').slice(0, 16);
 
-export function diffDynCapabilities(prev: Map<string, string>, nextCaps: CapabilityDescriptor[]): string | undefined {
+function diffDynCapabilities(prev: Map<string, string>, nextCaps: CapabilityDescriptor[]): string | undefined {
   const changed: string[] = [];
   for (const c of nextCaps) {
     const h = digestCapability(c.summary);

@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import type { ImQrLoginState } from '../../contracts/settings-types.js';
 
-export const QQ_BIND_BASE = 'https://q.qq.com';
-export const QQ_CONNECT_BASE = 'https://q.qq.com/qqbot/openclaw/connect.html';
+const QQ_BIND_BASE = 'https://q.qq.com';
+const QQ_CONNECT_BASE = 'https://q.qq.com/qqbot/openclaw/connect.html';
 
 export interface QqQrBindOptions {
   onBound: (appId: string, appSecret: string) => Promise<void>;
@@ -31,7 +31,7 @@ export function decryptQqBindSecret(encryptedBase64: string, keyBase64: string):
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
 }
 
-export function buildQqConnectUrl(taskId: string): string {
+function buildQqConnectUrl(taskId: string): string {
   return `${QQ_CONNECT_BASE}?task_id=${encodeURIComponent(taskId)}&_wv=2`;
 }
 

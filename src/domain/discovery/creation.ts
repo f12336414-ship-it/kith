@@ -97,7 +97,7 @@ export function buildPublicCreationBrief(
   };
 }
 
-export function isOwnedCreationArtifact(relPath: string, expectedTaskId?: string): boolean {
+function isOwnedCreationArtifact(relPath: string, expectedTaskId?: string): boolean {
   const clean = relPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
   if (!clean.startsWith('artifacts/') || clean.includes('..')) return false;
   const base = clean.split('/').pop()?.toLowerCase() ?? '';

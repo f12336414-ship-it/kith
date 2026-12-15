@@ -88,7 +88,7 @@ export function isWindowsHostBrowserMode(
 }
 
 /** Resolve a Windows host Chrome/Edge executable accessible from WSL. */
-export function resolveWindowsHostBinary(env: NodeJS.ProcessEnv = process.env): string | null {
+function resolveWindowsHostBinary(env: NodeJS.ProcessEnv = process.env): string | null {
   const explicit = env.KITH_BROWSER_WIN_BIN?.trim();
   if (explicit && fs.existsSync(explicit)) return explicit;
   return WINDOWS_HOST_BINARIES.find((candidate) => fs.existsSync(candidate)) ?? null;

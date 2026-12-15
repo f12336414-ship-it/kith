@@ -1,6 +1,6 @@
 import type { ModelCatalog, ModelChoice, ModelConnection } from '../contracts/model-types.js';
 
-export const DEFAULT_MODEL_COOLDOWN_MS = 15 * 60_000;
+const DEFAULT_MODEL_COOLDOWN_MS = 15 * 60_000;
 
 export interface CooldownEntry {
   untilMs: number;

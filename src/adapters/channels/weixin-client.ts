@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 
 export const DEFAULT_WEIXIN_BASE_URL = 'https://ilinkai.weixin.qq.com';
-export const DEFAULT_WEIXIN_BOT_TYPE = '3';
-export const WEIXIN_APP_ID = 'bot';
-export const WEIXIN_CHANNEL_VERSION = '2.4.10';
-export const WEIXIN_CLIENT_VERSION = (2 << 16) | (4 << 8) | 10;
+const DEFAULT_WEIXIN_BOT_TYPE = '3';
+const WEIXIN_APP_ID = 'bot';
+const WEIXIN_CHANNEL_VERSION = '2.4.10';
+const WEIXIN_CLIENT_VERSION = (2 << 16) | (4 << 8) | 10;
 export const WEIXIN_STALE_TOKEN_ERRCODE = -14;
 
 export interface WeixinQrCodeResp {
@@ -31,12 +31,12 @@ export interface WeixinUpdatesResp {
 
 const LOSSLESS_ID_FIELDS = new Set(['message_id', 'msg_id', 'svr_id']);
 
-export function randomWechatUin(): string {
+function randomWechatUin(): string {
   const uint32 = crypto.randomBytes(4).readUInt32BE(0);
   return Buffer.from(String(uint32), 'utf8').toString('base64');
 }
 
-export function buildCommonWeixinHeaders(): Record<string, string> {
+function buildCommonWeixinHeaders(): Record<string, string> {
   return {
     'iLink-App-Id': WEIXIN_APP_ID,
     'iLink-App-ClientVersion': String(WEIXIN_CLIENT_VERSION),

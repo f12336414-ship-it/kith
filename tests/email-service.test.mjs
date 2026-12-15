@@ -18,7 +18,8 @@ import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { EmailService } from '../dist/adapters/email/email-service.js';
 import { defaultEmailClientFactory } from '../dist/adapters/email/email-client-factory.js';
 import { MAX_EMAIL_ACCOUNTS } from '../dist/contracts/email-types.js';
-import { WorkstreamMonitorRunner } from '../dist/runtime/workstream-monitor.js';
+import { EventRouter } from '../dist/runtime/event-router.js';
+import { MonitorCoordinator } from '../dist/runtime/monitor-coordinator.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
@@ -607,35 +608,53 @@ test('email monitor pages all new UIDs, retries unacknowledged results after res
     });
     const dbName = path.join(workspace, 'isolated.db');
     let store = createSqliteStorage(dbName, workspace);
+    store.monitors.upsertPlan({
+      id: 'plan_email', slug: 'inbox-watch', name: 'Email Monitor', platform: 'email',
+      kind: 'builtin_email', target: 'builtin:email', eventType: 'email', intervalSec: 30, status: 'active',
+    });
+    const t0 = Date.now() + 60_000;
     let accept = false;
     const delivered = [];
     const notices = [];
     const health = [];
-    const createRunner = () => new WorkstreamMonitorRunner({
-      workspaceDir: workspace, sandbox: {}, proactiveRepo: store.proactive, email: service,
-      listMonitorTargets: () => [{
-        slug: 'inbox-watch', status: 'active', autonomy: 'full', monitor: 'builtin:email', monitorIntervalSec: 1, isRunning: false,
-      }],
-      onTrigger: (_slug, _summary, data) => {
-        if (accept) delivered.push(data.messages.map(({ uid }) => uid));
-        return accept;
-      },
-      onDirectNotify: (_slug, title, body) => {
-        if (title.includes('巡检')) health.push(title);
-        else notices.push(body);
-      },
-    });
+    const createRunner = () => {
+      const router = new EventRouter({
+        subscriptions: store.subscriptions, events: store.events,
+        onScheduleWorkstream: () => {},
+      });
+      return new MonitorCoordinator({
+        workspaceDir: workspace,
+        monitors: store.monitors,
+        subscriptions: store.subscriptions,
+        events: store.events,
+        router,
+        sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
+        proactiveRepo: store.proactive,
+        email: service,
+        listWorkstreams: () => [{ slug: 'inbox-watch', status: 'active', autonomy: 'full' }],
+        onTriggerScheduled: () => false,
+        onWakeMailWorker: (_slug, _summary, data) => {
+          if (accept) delivered.push(data.messages.map(({ uid }) => uid));
+          return accept;
+        },
+        onDirectNotify: (_slug, title, body) => {
+          if (title.includes('巡检')) health.push(title);
+          else notices.push(body);
+        },
+      });
+    };
     try {
       let runner = createRunner();
-      assert.equal(await runner.tick(0), 0);
+      assert.equal(await runner.tick(t0), 0);
       assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).throughUid, 80);
       uids.push(...Array.from({ length: 105 }, (_, i) => 81 + i));
       uidNext = 186;
       failedPage = true;
-      assert.equal(await runner.tick(1000), 0);
+      assert.equal(await runner.tick(t0 + 35_000), 0);
       assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).throughUid, 80);
       failedPage = false;
-      assert.equal(await runner.tick(2000), 0);
+      assert.equal(await runner.tick(t0 + 110_000), 1);
+      assert.equal(delivered.length, 0);
       assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).throughUid, 80);
       assert.deepEqual(fetched.slice(-3).map((batch) => batch.length), [50, 50, 5]);
       assert.equal(health.length, 2);
@@ -647,22 +666,22 @@ test('email monitor pages all new UIDs, retries unacknowledged results after res
       store = createSqliteStorage(dbName, workspace);
       runner = createRunner();
       accept = true;
-      assert.equal(await runner.tick(3000), 1);
+      assert.equal(await runner.tick(t0 + 150_000), 1);
       assert.deepEqual(delivered[0], Array.from({ length: 105 }, (_, i) => 81 + i));
       assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).throughUid, 185);
       assert.equal(notices.length, 1);
       uids = uids.filter((uid) => uid < 178);
-      assert.equal(await runner.tick(4000), 0);
+      assert.equal(await runner.tick(t0 + 190_000), 0);
       assert.equal(notices.length, 1);
 
       uidValidity = 2n;
       uids = [1, 2];
       uidNext = 3;
-      assert.equal(await runner.tick(5000), 0);
+      assert.equal(await runner.tick(t0 + 230_000), 0);
       assert.equal(JSON.parse(store.proactive.getSignalCursor(key)).uidValidity, '2');
       uids.push(3);
       uidNext = 4;
-      assert.equal(await runner.tick(6000), 1);
+      assert.equal(await runner.tick(t0 + 270_000), 1);
       assert.deepEqual(delivered[1], [3]);
     } finally {
       store.close();
@@ -703,23 +722,35 @@ test('builtin:email suppresses AI wakeup for automated invoice/noreply emails wh
     // Second call -> automated invoice -> notify triggered, shouldWakeWorker false
     const directNotices = [];
     const taskTriggers = [];
-    const runner = new WorkstreamMonitorRunner({
+    store.monitors.upsertPlan({
+      id: 'plan_email_ops', slug: 'email-ops', name: 'Email Ops', platform: 'email',
+      kind: 'builtin_email', target: 'builtin:email', eventType: 'email', intervalSec: 30, status: 'active',
+    });
+    const t0 = Date.now() + 60_000;
+    const router = new EventRouter({
+      subscriptions: store.subscriptions, events: store.events, onScheduleWorkstream: () => {},
+    });
+    const runner = new MonitorCoordinator({
       workspaceDir: tmp,
+      monitors: store.monitors,
+      subscriptions: store.subscriptions,
+      events: store.events,
+      router,
       sandbox: { name: 'noop', exec: async () => ({ exitCode: 0, stdout: '', stderr: '', timedOut: false }) },
       proactiveRepo: store.proactive,
       email: mockEmail,
-      listMonitorTargets: () => [{ slug: 'email-ops', title: 'Email', status: 'active', autonomy: 'full', monitor: 'builtin:email', monitorIntervalSec: 1, isRunning: false }],
-      onTrigger: (slug, summary) => { taskTriggers.push({ slug, summary }); return true; },
+      listWorkstreams: () => [{ slug: 'email-ops', title: 'Email', status: 'active', autonomy: 'full' }],
+      onTriggerScheduled: () => false,
+      onWakeMailWorker: (slug, summary) => { taskTriggers.push({ slug, summary }); return true; },
       onDirectNotify: (slug, title, body) => directNotices.push({ slug, title, body }),
     });
-    const woke1 = await runner.tick(100_000);
-    assert.equal(woke1, 0);
+    await runner.tick(t0);
     assert.equal(directNotices.length, 1);
     assert.match(directNotices[0].body, /Microsoft invoice/);
     assert.equal(taskTriggers.length, 0);
 
     // Third call -> human email -> notifies AND wakes worker
-    const woke2 = await runner.tick(200_000);
+    const woke2 = await runner.tick(t0 + 40_000);
     assert.equal(woke2, 1);
     assert.equal(directNotices.length, 2);
     assert.equal(taskTriggers.length, 1);

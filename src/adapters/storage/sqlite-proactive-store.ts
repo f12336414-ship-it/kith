@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { NoticeJob, ProactiveRepo } from '../../contracts/ports.js';
 import type { ProactiveStateRecord } from '../../contracts/runtime-types.js';
 
-export function recordSignalInTx(
+function recordSignalInTx(
   db: DatabaseSync,
   signalKey: string,
   source: string,
@@ -26,7 +26,7 @@ export function recordSignalInTx(
   return true;
 }
 
-export function writeNoticeInTx(db: DatabaseSync, job: NoticeJob): boolean {
+function writeNoticeInTx(db: DatabaseSync, job: NoticeJob): boolean {
   const json = JSON.stringify(job);
   if (job.dedupeKey) {
     const existing = db.prepare('SELECT id FROM notice_deliveries WHERE dedupe_key = ?').get(job.dedupeKey) as { id?: unknown } | undefined;

@@ -3,7 +3,7 @@ import type { EventPriority, EventSubscriptionRecord, IngestEventInput } from '.
 import type { ProactiveRepo } from '../contracts/repo-ports.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
-export const BUILTIN_EMAIL_PREFIX = 'builtin:email';
+const BUILTIN_EMAIL_PREFIX = 'builtin:email';
 
 export interface BuiltinEmailMonitorResult {
   ok: boolean;
@@ -56,7 +56,7 @@ function extractCommentBusinessKey(platform: string | undefined, text: string): 
   return undefined;
 }
 
-export function matchEmailBusinessEvent(
+function matchEmailBusinessEvent(
   msg: { accountId: string; accountEmail: string; uid: number; subject: string; from: string; date?: string; snippet?: string },
   subscriptions: readonly EventSubscriptionRecord[] = [],
 ): IngestEventInput | null {
