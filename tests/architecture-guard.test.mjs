@@ -183,3 +183,26 @@ test('Architecture checks parse literal imports, including dynamic imports, and 
   }, checkArchitecture);
   assert.deepEqual(result.violations.map(v => v.file), ['src/runtime/invalid.ts']);
 });
+
+test('AST boundaries flag raw taskRepo.create, direct IM Notifier in domain/business modules, and hardcoded ops/test literals', () => {
+  const clean = withTempRepo({
+    'src/contracts/ports.ts': 'export interface NotifierPort { notify(): void }\n',
+    'src/runtime/task-store-service.ts': 'export function admit(taskRepo: { create: (t: unknown) => void }, t: unknown) { taskRepo.create(t); }\n',
+    'src/runtime/good.ts': 'export function dispatch(tasks: { dispatchTask: () => void }) { tasks.dispatchTask(); }\n',
+    'src/domain/memory/good.ts': 'export const rule = "clean";\n',
+    'src/runtime/permission-policy.ts': 'export const ok = "registered";\n',
+  }, checkArchitecture);
+  assert.equal(clean.ok, true, JSON.stringify(clean.violations));
+
+  const bad = withTempRepo({
+    'src/contracts/ports.ts': 'export interface NotifierPort { notify(): void }\n',
+    'src/runtime/bypass.ts': 'export function bad(deps: { taskRepo: { create: (t: unknown) => void } }) { deps.taskRepo.create({}); }\n',
+    'src/domain/memory/bad.ts': "import type { NotifierPort } from '../../contracts/ports.js';\nexport function send(n: NotifierPort) { n.notify(); }\n",
+    'src/runtime/discovery-creation.ts': "export const target = 'douyin-ops';\n",
+  }, checkArchitecture);
+  assert.equal(bad.ok, false);
+  const rules = bad.violations.map((v) => v.rule);
+  assert.ok(rules.includes('no-raw-task-create'));
+  assert.ok(rules.includes('no-im-notifier-in-business'));
+  assert.ok(rules.includes('no-hardcoded-ops-in-core'));
+});

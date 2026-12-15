@@ -9,6 +9,21 @@ const MAX_KERNEL_LINES = 800;
 const MAX_WATCHDOG_LINES = 80;
 const MAX_SIBLING_STATEMENTS_PER_LINE = 2;
 const RUNTIME_FS_ALLOWLIST = new Set(['runtime/doctor.ts']);
+const NO_NOTIFIER_BUSINESS_MODULES = new Set([
+  'runtime/discovery-creation.ts',
+  'runtime/discovery-research.ts',
+  'runtime/discovery-review.ts',
+  'runtime/event-router.ts',
+  'runtime/event-settlement.ts',
+  'runtime/monitor-coordinator.ts',
+]);
+const NO_HARDCODED_OPS_MODULES = new Set([
+  'runtime/permission-policy.ts',
+  'runtime/constraint-compaction.ts',
+  'runtime/constraint-parser.ts',
+  'runtime/discovery-creation.ts',
+]);
+const BANNED_OPS_LITERALS_RE = /blog-csdn-comments|blog-cnblogs-comments|blog-juejin-comments|\bdouyin-ops\b|甲模|乙模|用甲|用乙/i;
 
 function toPosix(p) {
   return p.split(path.sep).join('/');
@@ -239,10 +254,47 @@ export function checkArchitecture(rootDir = process.cwd()) {
       }
     }
 
+    const relPosix = toPosix(rel);
     const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
     const visit = (node) => {
       const spec = importedModule(node);
       if (spec && ts.isStringLiteralLike(spec)) checkImport(spec.text);
+      if (info.layer === 'runtime' && relPosix !== 'runtime/task-store-service.ts' &&
+          ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === 'create') {
+        const recv = node.expression.expression;
+        const propName = ts.isPropertyAccessExpression(recv) ? recv.name.text : ts.isIdentifier(recv) ? recv.text : '';
+        if (propName === 'taskRepo' || propName === 'tasksRepo') {
+          violations.push({
+            file: `src/${rel}`,
+            rule: 'no-raw-task-create',
+            message: 'runtime/ must admit tasks via TaskStoreService.dispatchTask instead of raw taskRepo.create()',
+          });
+        }
+      }
+      if (info.layer === 'domain' || NO_NOTIFIER_BUSINESS_MODULES.has(relPosix)) {
+        if (ts.isImportSpecifier(node) && node.name.text === 'NotifierPort') {
+          violations.push({
+            file: `src/${rel}`,
+            rule: 'no-im-notifier-in-business',
+            message: 'business module must not import NotifierPort directly (use NoticeDelivery / ProactiveEngine)',
+          });
+        }
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'notify') {
+          violations.push({
+            file: `src/${rel}`,
+            rule: 'no-im-notifier-in-business',
+            message: 'business module must not call .notify() directly (use NoticeDelivery / ProactiveEngine)',
+          });
+        }
+      }
+      if (NO_HARDCODED_OPS_MODULES.has(relPosix) && ts.isStringLiteralLike(node) && BANNED_OPS_LITERALS_RE.test(node.text)) {
+        violations.push({
+          file: `src/${rel}`,
+          rule: 'no-hardcoded-ops-in-core',
+          message: `forbidden hardcoded operational/test literal "${node.text}" in core module`,
+        });
+      }
       if (ts.isBlock(node) || ts.isSourceFile(node) || ts.isCaseClause(node) || ts.isDefaultClause(node)) {
         const byLine = new Map();
         for (const st of node.statements) {

@@ -45,8 +45,17 @@ function renderCreationDeliveries(deliveries = []) {
 export function discoverySourceSummary(cursors = []) {
   if (!cursors.length) return '<span class="muted">暂无配置信息源，可在下方「探索设置」启用 GitHub / Hacker News / RSS。</span>';
   return cursors.map((c) => {
-    const tone = c.consecutiveFailures > 0 ? 'warn' : c.enabled ? 'ok' : 'idle';
-    const tip = c.lastError ? ` · 异常: ${esc(c.lastError)}` : c.lastCheckedAt ? ` · 已检` : '';
+    const hasGap = Boolean(c.gapReason || (Array.isArray(c.gaps) && c.gaps.length > 0));
+    const tone = c.consecutiveFailures > 0 || hasGap ? 'warn' : c.enabled ? 'ok' : 'idle';
+    const tip = c.lastError
+      ? ` · 异常: ${esc(c.lastError)}`
+      : c.gapReason
+        ? ` · 缺口: ${esc(c.gapReason)}`
+        : Array.isArray(c.gaps) && c.gaps.length
+          ? ` · 待补抓 ${c.gaps.length} 项`
+          : c.lastCheckedAt
+            ? ' · 已检'
+            : '';
     return `<span class="disc-source-pill ${tone}">${esc(c.sourceKey)} (${esc(c.source)}${tip})</span>`;
   }).join('');
 }

@@ -270,11 +270,15 @@ export function getSchemaVersion(db: DatabaseSync): number {
   return row ? Number(Object.values(row)[0] ?? 0) : 0;
 }
 
-export function runSqliteMigrations(db: DatabaseSync, context: MigrationContext = { projectSlug: String }): number {
+export function runSqliteMigrations(
+  db: DatabaseSync,
+  context: MigrationContext = { projectSlug: String },
+  maxVersion = LATEST_SCHEMA_VERSION,
+): number {
   let current = getSchemaVersion(db);
   if (current > LATEST_SCHEMA_VERSION) throw new Error(`Unsupported SQLite schema version ${current}`);
   for (const m of MIGRATIONS) {
-    if (m.version <= current) continue;
+    if (m.version <= current || m.version > maxVersion) continue;
     db.exec('BEGIN IMMEDIATE;');
     try {
       m.apply(db, context);

@@ -122,7 +122,11 @@ export class TaskCompletionCoordinator {
     if (this.handledIds.has(receipt.taskId)) return;
     let task;
     try { task = this.deps.outbox.getById(receipt.taskId); }
-    catch { this.retryLater(); return; }
+    catch (err) {
+      this.retryLater();
+      console.warn('[kith] Outbox read transient failure; retry scheduled', receipt.taskId, err instanceof Error ? err.message.slice(0, 80) : '');
+      return;
+    }
     this.handledIds.add(receipt.taskId);
     if (this.handledIds.size > 200) {
       const oldest = this.handledIds.values().next().value;
@@ -142,7 +146,10 @@ export class TaskCompletionCoordinator {
     };
     const pushCompleted = (text?: string) => {
       if (task && !replay && shouldBroadcastTaskCompletion(task, replyReceipt)) {
-        try { this.deps.notifyCompleted?.(task, replyReceipt, text); } catch {}
+        try { this.deps.notifyCompleted?.(task, replyReceipt, text); }
+        catch (err) {
+          console.warn('[kith] Non-critical completion notice warning', receipt.taskId, err instanceof Error ? err.message.slice(0, 80) : '');
+        }
       }
     };
     const deliver = (worker?: TaskRecord) => {
@@ -154,15 +161,18 @@ export class TaskCompletionCoordinator {
           pushCompleted(receipt.summary);
         }
         ack();
-      } catch {
+      } catch (err) {
         this.handledIds.delete(receipt.taskId);
         this.retryLater();
-        console.warn('[kith] Task receipt pending delivery', receipt.taskId);
+        console.warn('[kith] Task receipt delivery failed; pending retry preserved', receipt.taskId, err instanceof Error ? err.message.slice(0, 80) : '');
       }
     };
     if (task?.kind === 'workstream-step') return deliver(task);
     if (originScope && receipt.scopeId && originScope !== receipt.scopeId) {
-      try { this.deps.recordScopeMirror?.(receipt, rawOutput); } catch {}
+      try { this.deps.recordScopeMirror?.(receipt, rawOutput); }
+      catch (err) {
+        console.warn('[kith] Non-critical scope mirror warning', receipt.taskId, err instanceof Error ? err.message.slice(0, 80) : '');
+      }
     }
     const maxAuto = this.deps.maxConsecutiveAutoTurns ?? 5;
     if (replay || this.consecutiveAutoTurns >= maxAuto) {

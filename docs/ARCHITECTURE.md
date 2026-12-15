@@ -50,7 +50,9 @@ flowchart LR
   - `SqliteEvolutionStore`（演化记录）
   - `SqliteWorkstreamStore`（`workstreams` 与 `workstream_runs` 关联表）
   - `SqliteArtifactStore` / `SqliteArchive`（产物读写与 90 天冷归档）
-- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行，当前版本为 `v6`。第六版增加工位浏览器档案、回执应用标记、范围约束与通知投递表。
+- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行，当前版本为 `LATEST_SCHEMA_VERSION`（`v16`）。v15–v16 补充持久化调度急停与恢复（`scheduler_control`）、外发动作与事件逐条核销归因、监控计划与订阅（`monitor_plans`、`event_inbox`、`event_subscriptions`），以及自主探索与创作审核（`discovery_*`、`discovery_rounds`）。
+- 权限契约：[sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 严格拒绝打开高于 `LATEST_SCHEMA_VERSION` 的数据库。
+- 每条业务写入归属明确：仅 `TaskStoreService` 写入任务；仅 `SqliteMonitorStore` / `MonitorCoordinator` 推进 `monitor_plans`；仅 `SqliteEventStore` + `event-settlement` 依据 `external_actions` 逐条核销事件；仅 `SqliteDiscoveryStore` / `DiscoveryService` 写入 `discovery_*`；`TaskApprovalGate` 统一裁决高风险或沙箱/外发操作。
 
 ### 数据表归属（单职责表所有权）
 
@@ -60,7 +62,9 @@ flowchart LR
 | `runtime/task-lane` | `tasks`、`approvals`、`pending_task_deliveries`、`archived_task_keys` | 任务状态机（`queued/running/waiting_approval/needs_human_check/done/failed/cancelled`）、幂等键去重、检查点、人工审批记录、回执待投递记录与冷归档去重 |
 | `runtime/resource-lock` | `resource_locks` | 字典序细粒度互斥锁（TTL 自动过期、审批暂停自动释放） |
 | `runtime/proactive` | `seen_signals`、`notice_deliveries` | 外部信号游标去重、主题显著性评分、`wake_when` 定时唤醒与静默窗口投递 |
-| `runtime/workstream-*` | `workstreams`, `workstream_runs` | 长期工作流结构化元数据索引与 `task_id` 显式关联表（消除全盘扫描与读时写库） |
+| `runtime/workstream-*` | `workstreams`、`workstream_runs`、`monitor_plans`、`event_inbox`、`event_subscriptions` | 长期工作流结构化元数据索引、结构化巡检计划游标（单调时钟 + `planRevision`）、外部事件去重队列与跨工位订阅路由 |
+| `runtime/task-lane` | `scheduler_control` | 持久化急停/恢复开关及代数 `stop_generation`（急停仅由人工恢复解除，任务入口全链路继承收敛） |
+| `runtime/discovery-*` | `discovery_source_cursors`、`discovery_records`、`discovery_items`、`discovery_deliveries`、`discovery_feedback`、`discovery_rounds` | 探索采集源游标/缺口、发现记录、多源条目标识（含 `source_key`）、创作预览审核状态、用户/AI 分离偏好及每日研究预算轮次 |
 | `domain/memory` | `memory_fts`, `lessons` | `workspace/memory/*.md` 的 FTS5 检索索引 + 经验库（含溯源 `source_task_id`、`superseded`、`hit_count` upsert） |
 | `domain/billing` | `usage_ledger` | API Token 与 ACP 步数/耗时双模账本 |
 | `domain/evolution` | `evolution_runs` | L1/L2/L3 演化记录、Worktree 门禁校验与人工批准记录 |
@@ -89,17 +93,17 @@ flowchart LR
 - 调度器以进程单调时钟计算巡检间隔和执行耗时，活动记录仍使用系统时间。系统校时不会跳过到期的巡检或提前触发下一次巡检。
 - [邮箱适配器](../src/adapters/email/email-inbox.ts) 只读打开收件箱。服务器未提供有效的 `UIDNEXT` 时，仅查询最新邮件的 UID。首次连接或 `UIDVALIDITY` 改变时建立基线，不把历史邮件重发。删信不回退同步位置。邮箱标识不可信、分页不完整或读取失败时保留原进度。
 - 内置邮箱巡检遇到暂时性连接错误，会从同一进度重新连接一次。认证错误直接告警。每个邮箱独立读取，其他邮箱有新邮件时仍报告失败账号。脚本巡检按原计划和审批规则重查，不在同一轮重复执行。
-- [巡检调度器](../src/runtime/workstream-monitor.ts) 用 `seen_signals` 的 `monitor-health:<slug>` 记录故障对象的摘要，独立于业务游标。首次故障和新增故障触发告警，故障持续期间不重复发送，全部恢复后通知一次。告警无需创建模型任务，经 [工作通知模块](../src/runtime/workstream-notices.ts) 写入主对话并推送到已启用的通知渠道。主对话暂时写入失败时，本进程下一轮只补写缺失记录。
+- [监控协调器](../src/runtime/monitor-coordinator.ts) 用 `seen_signals` 的 `monitor-health:<slug>` 记录故障对象的摘要，独立于业务游标。首次故障和新增故障触发告警，故障持续期间不重复发送，全部恢复后通知一次。告警无需创建模型任务，经 [工作通知模块](../src/runtime/workstream-notices.ts) 写入主对话并推送到已启用的通知渠道。主对话暂时写入失败时，本进程下一轮只补写缺失记录。
 - [通知投递](../src/runtime/notice-delivery.ts) 按接收端指纹持久化投递进度。缺少凭据、永久拒绝或达到 6 次尝试时转为本地展示，429 和暂时性错误指数退避。已成功的通道不会重发。超时或中途重启造成的未知结果保留待确认。静默时段的待发项持久化，投递入队时同时保存 24 小时冷却和 UTC 每日普通信号配额。
-- 工位定时以 `seen_signals` 的 `topic:ws:<slug>` 记录为准。显式时区转换为 UTC，按毫秒判断到期。暂停或手动模式保留定时，完成或归档取消定时。旧 Markdown 的 `wakeAt` 只提示未登记，避免补跑历史操作。
+- 工位定时以 `monitor_plans` 与 `seen_signals` 的 `topic:ws:<slug>` 记录为准。显式时区转换为 UTC，按毫秒判断到期。暂停或手动模式保留定时，完成或归档取消定时。未在 `monitor_plans` 登记的旧 Markdown `wakeAt` 只做未登记提示，不自动补跑历史操作。
 
 ### 2.3 任务执行与工具契约
-- 内部工具参数采用强类型 `ToolParamField`（[src/contracts/runtime-ports.ts](../src/contracts/runtime-ports.ts)），在 `adapters/capabilities/internal-tools.ts` 转为 Zod Schema 供 MCP 使用，在 `adapters/engines/llm/model-provider-engine.ts` 转为 `jsonSchema()` 供 Vercel AI SDK 使用，零 `as` 强转、零跨层泄漏。
+- 内部工具参数采用强类型 `ToolParamField`（[src/contracts/runtime-ports.ts](../src/contracts/runtime-ports.ts)），在 `adapters/capabilities/internal-tools.ts` 转为 Zod Schema 供 MCP 使用（含 [action-tools.ts](../src/adapters/capabilities/action-tools.ts) 显式参数提取，零 `as unknown as` 强转），在 `adapters/engines/llm/model-provider-engine.ts` 转为 `jsonSchema()` 供 Vercel AI SDK 使用，零跨层泄漏。
 - `TaskLaneManager` 通过对象注入 Port 组合 `TaskApprovalGate` 与 `task-executors.ts`；取消或急停时对会话关闭做异常隔离，确保终态保护、锁释放与剩余任务取消不被单点异常打断。
 
 ### 2.4 会话恢复与任务交付
 
-- `main` 和 `ws:<slug>` 分别保存消息、摘要、压缩位置和话题起点。冷启动按范围从已整理位置向后分页，按轮次和字符预算整理，保留最近六条命中约束词的用户原文摘录。热会话按最近使用时间淘汰，切换或回收进程不会清零整理进度。工作状态、有效经验和任务回执独立于对话摘要。
+- `main` 和 `ws:<slug>` 分别保存消息、摘要、压缩位置和话题起点。冷启动按范围从已整理位置向后分页，按轮次和字符预算整理，通过结构化约束解析（对象/属性归属与版本替代）保留有效约束；主对话探索提示函数保持严格只读，模型工具反馈固定记录为 `kith` 作用域。热会话按最近使用时间淘汰，切换或回收进程不会清零整理进度。工作状态、有效经验和任务回执独立于对话摘要。
 - 检索默认限定当前会话。三个字符及以上使用 FTS5 trigram，短词只过滤时间游标之前最近的 512 条候选。长回复按消息 ID 读取原文，可分段展开。
 - 派发按会话去重。只有调度器的 `workstream-step` 能推进工作状态。等待审批或人工核实期间，监控和定时唤醒保留待处理事件。
 - 完成或失败与待投递记录一起提交。写入对应会话后才确认投递。进程内退避重试和重启补投都按任务 ID 去重。历史回执可补录聊天，只有当前工位最新且尚未应用的工作步骤可推进状态。

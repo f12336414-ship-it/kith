@@ -1,11 +1,14 @@
 import type {
   DefineToolFn,
-  ExternalActionFinishInput,
-  ExternalActionListQuery,
-  ExternalActionReserveInput,
+  ExternalActionStatus,
   InternalToolHandlers,
   InternalToolSpec,
 } from '../../contracts/ports.js';
+
+const optStr = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
+const optStrArray = (v: unknown): string[] | undefined => (
+  Array.isArray(v) && v.every((item) => typeof item === 'string') ? v : undefined
+);
 
 export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool: DefineToolFn): InternalToolSpec[] {
   const specs: InternalToolSpec[] = [];
@@ -27,8 +30,18 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
           targetKey: { type: 'string', optional: true, description: 'Business uniqueness key (e.g. comment:5432771) to block duplicate replies' },
           publishIntentId: { type: 'string', optional: true, description: 'Stable publish intent key across retries/copy revisions' },
         },
-        (p, ctx) => fn(p as unknown as ExternalActionReserveInput, ctx)
-      )
+        (p, ctx) => fn({
+          platform: String(p.platform),
+          account: String(p.account),
+          actionType: String(p.actionType),
+          content: String(p.content),
+          title: optStr(p.title),
+          mediaKeys: optStrArray(p.mediaKeys),
+          targetHint: optStr(p.targetHint),
+          targetKey: optStr(p.targetKey),
+          publishIntentId: optStr(p.publishIntentId),
+        }, ctx),
+      ),
     );
   }
 
@@ -45,8 +58,14 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
           externalUrl: { type: 'string', optional: true, description: 'Confirmed live URL on the platform' },
           note: { type: 'string', optional: true, description: 'Verification details or ambiguity reason' },
         },
-        (p, ctx) => fn(p as unknown as ExternalActionFinishInput, ctx)
-      )
+        (p, ctx) => fn({
+          actionId: String(p.actionId),
+          status: p.status === 'confirmed' || p.status === 'uncertain' || p.status === 'failed_safe' ? p.status : 'uncertain',
+          externalId: optStr(p.externalId),
+          externalUrl: optStr(p.externalUrl),
+          note: optStr(p.note),
+        }, ctx),
+      ),
     );
   }
 
@@ -59,10 +78,16 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
         actionId: { type: 'string', min: 1, description: 'Uncertain action ID' },
         status: { type: 'enum', values: ['confirmed', 'failed_safe'], description: 'Verified outcome' },
         note: { type: 'string', min: 1, description: 'Verification evidence' },
-        externalId: { type:'string', optional:true, description:'Verified external ID' },
-        externalUrl: { type:'string', optional:true, description:'Verified URL' },
+        externalId: { type: 'string', optional: true, description: 'Verified external ID' },
+        externalUrl: { type: 'string', optional: true, description: 'Verified URL' },
       },
-      (args,ctx) => reconcile(args as unknown as ExternalActionFinishInput,ctx)
+      (args, ctx) => reconcile({
+        actionId: String(args.actionId),
+        status: args.status === 'confirmed' ? 'confirmed' : 'failed_safe',
+        note: String(args.note),
+        externalId: optStr(args.externalId),
+        externalUrl: optStr(args.externalUrl),
+      }, ctx),
     ));
   }
 
@@ -78,8 +103,13 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
           status: { type: 'enum', values: ['reserved', 'uncertain', 'confirmed', 'failed_safe'], optional: true, description: 'Filter by state' },
           limit: { type: 'number', integer: true, min: 1, max: 50, optional: true, description: 'Max records to return (default 20)' },
         },
-        (p) => fn(p as unknown as ExternalActionListQuery)
-      )
+        (p) => fn({
+          platform: optStr(p.platform),
+          account: optStr(p.account),
+          status: optStr(p.status) as ExternalActionStatus | undefined,
+          limit: typeof p.limit === 'number' ? p.limit : undefined,
+        }),
+      ),
     );
   }
 
