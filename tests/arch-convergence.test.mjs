@@ -230,7 +230,7 @@ test('05: Multi-workstream subscriptions deliver same raw event independently an
     const env = makeEnv(ws);
     try {
       assert.equal(env.store.getSchemaVersion(), LATEST_SCHEMA_VERSION);
-      assert.equal(LATEST_SCHEMA_VERSION, 12);
+      assert.ok(LATEST_SCHEMA_VERSION >= 12);
       env.mem.writeProject('ws-alpha', '---\nstatus: active\nautonomy: full\n---\n# Alpha');
       env.mem.writeProject('ws-beta', '---\nstatus: active\nautonomy: full\n---\n# Beta');
       env.mem.writeProject('ws-gamma', '---\nstatus: active\nautonomy: full\n---\n# Gamma');

@@ -1,4 +1,6 @@
 import { DEFAULT_QQBOT_CONFIG } from '../../contracts/settings-types.js';
+import { DEFAULT_DISCOVERY_SETTINGS } from '../../contracts/discovery-types.js';
+import { sanitizeDiscoverySettings } from './discovery-settings.js';
 import { DEFAULT_APPROVALS } from '../../contracts/permissions.js';
 import { approvalSettings, validateApprovalDraft } from './approval-settings.js';
 import { execFileSync } from 'node:child_process';
@@ -154,6 +156,7 @@ function createDefaultSettings(): KithSettings {
     sites: structuredClone(DEFAULT_SITE_BINDINGS),
     emails: [],
     persona: structuredClone(DEFAULT_PERSONA),
+    discovery: structuredClone(DEFAULT_DISCOVERY_SETTINGS),
   };
 }
 
@@ -177,6 +180,7 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
     sites: Array.isArray(patch.sites) ? sanitizeSites(patch.sites) : base.sites,
     emails: Array.isArray(patch.emails) ? sanitizeEmails(patch.emails) : (base.emails ?? []),
     persona: sanitizePersona(base.persona ?? DEFAULT_PERSONA, patch.persona),
+    discovery: sanitizeDiscoverySettings(base.discovery ?? DEFAULT_DISCOVERY_SETTINGS, patch.discovery),
   };
 }
 

@@ -1,0 +1,168 @@
+import type {
+  DiscoveryCollectBatch,
+  DiscoveryCollectorPort,
+  DiscoveryDetail,
+  DiscoveryFeedbackKind,
+  DiscoveryFeedbackRecord,
+  DiscoveryFeedbackScope,
+  DiscoveryRecord,
+  DiscoveryRepo,
+  DiscoverySettings,
+  DiscoverySourceConfig,
+  DiscoverySourceCursorRecord,
+  DiscoverySourceKind,
+  DiscoveryStatus,
+  UpsertDiscoveryResearchInput,
+} from '../contracts/discovery-types.js';
+import { canonicalizeUrl, extractEntityKey } from '../domain/discovery/canonicalize.js';
+import { computeExplorationMix, scoreDiscoveryCandidate } from '../domain/discovery/scoring.js';
+
+export interface DiscoveryServiceDeps {
+  repo: DiscoveryRepo;
+  collectors: Partial<Record<DiscoverySourceKind, DiscoveryCollectorPort>>;
+  getSettings: () => DiscoverySettings;
+}
+
+export interface DiscoveryCollectSummary {
+  sourceKey: string;
+  source: DiscoverySourceKind;
+  ok: boolean;
+  insertedItems: number;
+  deduplicatedItems: number;
+  createdDiscoveries: number;
+  mergedDiscoveries: number;
+  gap?: string;
+  error?: string;
+}
+
+export class DiscoveryService {
+  private readonly activeKeys = new Set<string>();
+
+  constructor(private readonly deps: DiscoveryServiceDeps) {}
+
+  getSettings(): DiscoverySettings {
+    return this.deps.getSettings();
+  }
+
+  listDiscoveries(query?: { status?: DiscoveryStatus; limit?: number }): DiscoveryRecord[] {
+    return this.deps.repo.listDiscoveries(query);
+  }
+
+  getDiscovery(id: string): DiscoveryDetail | null {
+    return this.deps.repo.getDiscovery(id);
+  }
+
+  listCursors(): DiscoverySourceCursorRecord[] {
+    return this.deps.repo.listCursors();
+  }
+
+  getExplorationBudget(total: number) {
+    return computeExplorationMix(total);
+  }
+
+  saveResearch(input: UpsertDiscoveryResearchInput): DiscoveryRecord | null {
+    return this.deps.repo.upsertResearch(input);
+  }
+
+  recordFeedback(input: {
+    discoveryId?: string;
+    scope: DiscoveryFeedbackScope;
+    kind: DiscoveryFeedbackKind;
+    value?: number;
+    note?: string;
+    sourceKey?: string;
+  }): DiscoveryFeedbackRecord {
+    return this.deps.repo.recordFeedback(input);
+  }
+
+  private nextIso(cfg: DiscoverySourceConfig, failures: number, ok: boolean, nowMs: number): string {
+    const baseSec = Math.max(60, cfg.intervalSec ?? 3600);
+    if (ok) return new Date(nowMs + baseSec * 1000).toISOString();
+    const mult = Math.min(4, 2 ** Math.min(3, failures));
+    return new Date(nowMs + baseSec * mult * 1000).toISOString();
+  }
+
+  async collectSource(cfg: DiscoverySourceConfig, nowMs = Date.now()): Promise<DiscoveryCollectSummary> {
+    if (this.activeKeys.has(cfg.key)) {
+      return { sourceKey: cfg.key, source: cfg.source, ok: true, insertedItems: 0, deduplicatedItems: 0, createdDiscoveries: 0, mergedDiscoveries: 0 };
+    }
+    const collector = this.deps.collectors[cfg.source];
+    if (!collector) {
+      return { sourceKey: cfg.key, source: cfg.source, ok: false, insertedItems: 0, deduplicatedItems: 0, createdDiscoveries: 0, mergedDiscoveries: 0, error: `Unsupported source: ${cfg.source}` };
+    }
+    this.activeKeys.add(cfg.key);
+    try {
+      const state = this.deps.repo.getCursor(cfg.key);
+      const accountScope = cfg.accountScope || 'public';
+      let batch: DiscoveryCollectBatch;
+      try {
+        batch = await collector.collect(cfg, state);
+      } catch (err) {
+        batch = { ok: false, items: [], error: err instanceof Error ? err.message : String(err) };
+      }
+
+      const checkedAt = new Date(nowMs).toISOString();
+      const failures = batch.ok ? 0 : (state?.consecutiveFailures ?? 0) + 1;
+      const limit = Math.max(1, this.deps.getSettings().maxScreenItemsPerRound || 30);
+      const enriched = batch.items.slice(0, limit).map((item) => ({
+        ...item,
+        accountScope: item.accountScope || accountScope,
+        canonicalUrl: item.canonicalUrl ?? canonicalizeUrl(item.url),
+        entityKey: item.entityKey ?? extractEntityKey(item),
+      }));
+
+      const committed = this.deps.repo.commitSourceBatch({
+        sourceKey: cfg.key, source: cfg.source, accountScope, enabled: cfg.enabled,
+        configJson: JSON.stringify(cfg), ok: batch.ok, checkedAt,
+        nextRunAt: this.nextIso(cfg, failures, batch.ok, nowMs),
+        cursor: batch.cursor, etag: batch.etag, error: batch.error, items: enriched,
+      });
+
+      if (committed.affectedDiscoveryIds.length > 0) {
+        const personalFeedback = [...this.deps.repo.listFeedback({ scope: 'user', limit: 200 }), ...this.deps.repo.listFeedback({ scope: 'kith', limit: 100 })];
+        for (const id of committed.affectedDiscoveryIds) {
+          const detail = this.deps.repo.getDiscovery(id);
+          if (!detail) continue;
+          const score = scoreDiscoveryCandidate({
+            discoveryId: id, sourceKey: cfg.key, sourceCount: detail.discovery.sourceCount,
+            publishedAt: detail.items[0]?.publishedAt, topics: detail.discovery.topics,
+            feedback: personalFeedback, nowMs,
+          });
+          this.deps.repo.upsertResearch({ discoveryId: id, score });
+        }
+      }
+
+      return {
+        sourceKey: cfg.key, source: cfg.source, ok: batch.ok,
+        insertedItems: committed.insertedItems, deduplicatedItems: committed.deduplicatedItems,
+        createdDiscoveries: committed.createdDiscoveries, mergedDiscoveries: committed.mergedDiscoveries,
+        gap: batch.gap, error: batch.error,
+      };
+    } finally {
+      this.activeKeys.delete(cfg.key);
+    }
+  }
+
+  async collectDueSources(nowMs = Date.now(), onlySourceKey?: string): Promise<DiscoveryCollectSummary[]> {
+    const settings = this.deps.getSettings();
+    if (!onlySourceKey && (!settings.enabled || settings.pauseCollect)) return [];
+    const targets = onlySourceKey
+      ? settings.sources.filter((s) => s.key === onlySourceKey)
+      : settings.sources.filter((s) => {
+          if (!s.enabled) return false;
+          const cursor = this.deps.repo.getCursor(s.key);
+          return !cursor || Date.parse(cursor.nextRunAt) <= nowMs;
+        });
+    if (targets.length === 0) return [];
+    const settled = await Promise.allSettled(targets.map((cfg) => this.collectSource(cfg, nowMs)));
+    return settled.map((res, idx) =>
+      res.status === 'fulfilled'
+        ? res.value
+        : {
+            sourceKey: targets[idx].key, source: targets[idx].source, ok: false,
+            insertedItems: 0, deduplicatedItems: 0, createdDiscoveries: 0, mergedDiscoveries: 0,
+            error: res.reason instanceof Error ? res.reason.message : String(res.reason),
+          },
+    );
+  }
+}

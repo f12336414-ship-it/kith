@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ProactiveSignalInput } from '../../contracts/runtime-types.js';
 import type { RadarConfig } from '../../contracts/settings-types.js';
+import { parseFeedItems } from './feed-parser.js';
 
 export interface SignalSource {
   readonly name: string;
@@ -56,19 +57,36 @@ export class FeedSignalSource implements SignalSource {
         if (res.status === 304 || !res.ok) continue;
         const nextEtag = res.headers.get('etag');
         const text = await res.text();
-        const title = extractFeedTitle(text) || feed.url;
-        await emit({
-          signalKey: `feed:${feed.id}`,
-          source: 'feed_watch',
-          topicKey: feed.topicKey,
-          title: `订阅更新: ${title.slice(0, 80)}`,
-          detail: `来自 ${feed.url} 的新动态`,
-          cursorValue: nextEtag ?? text.slice(0, 120),
-          urgency: 'normal',
-          salienceDelta: 35,
-        });
+        const items = parseFeedItems(text, feed.url).slice(0, 20);
+        if (items.length > 0) {
+          for (const item of items) {
+            await emit({
+              signalKey: `feed:${feed.id}:${item.id}`,
+              source: 'feed_watch',
+              topicKey: feed.topicKey,
+              title: item.title.slice(0, 120),
+              detail: `${item.url ? item.url + ' — ' : ''}${item.summary}`.slice(0, 260),
+              cursorValue: nextEtag ?? item.publishedAt ?? item.id,
+              urgency: 'normal',
+              salienceDelta: 35,
+            });
+            emitted += 1;
+          }
+        } else {
+          const title = extractFeedTitle(text) || feed.url;
+          await emit({
+            signalKey: `feed:${feed.id}`,
+            source: 'feed_watch',
+            topicKey: feed.topicKey,
+            title: `订阅更新: ${title.slice(0, 80)}`,
+            detail: `来自 ${feed.url} 的新动态`,
+            cursorValue: nextEtag ?? text.slice(0, 120),
+            urgency: 'normal',
+            salienceDelta: 35,
+          });
+          emitted += 1;
+        }
         if (nextEtag) this.etags.set(feed.id, nextEtag);
-        emitted += 1;
       } catch {
         // Network failures in background watchers must never crash runtime.
       }

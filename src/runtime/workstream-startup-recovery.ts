@@ -60,6 +60,7 @@ export function clearStaleHumanCheckTasks(
   taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>,
   slug: string,
   reason: string,
+  onCancelledTask?: (taskId: string) => void,
 ): number {
   let cleared = 0;
   const now = new Date().toISOString();
@@ -69,6 +70,7 @@ export function clearStaleHumanCheckTasks(
     taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({
       taskId: task.id, status: 'cancelled', summary: reason, finishedAt: now,
     }));
+    onCancelledTask?.(task.id);
     cleared++;
   }
   return cleared;
@@ -80,6 +82,7 @@ export function recoverInterruptedWorkstreams(deps: {
   schedule: WorkstreamScheduleRepo;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
   activity?: WorkstreamActivityTracker;
+  onCancelledTask?: (taskId: string) => void;
   triggerStep: (slug: string, opts: WorkstreamTriggerOptions) => { accepted: boolean; task?: TaskRecord };
 }): string[] {
   const staleBySlug = new Map<string, TaskRecord[]>();
@@ -132,7 +135,7 @@ export function recoverInterruptedWorkstreams(deps: {
     if (!ws || ws.status !== 'active' || ws.autonomy === 'manual') continue;
     if (ws.waitFor === 'user' || ws.waitFor === 'circuit_open' || deps.schedule.getCircuit(ws.slug)) continue;
 
-    clearStaleHumanCheckTasks(deps.taskRepo, ws.slug, '服务重启后自动接管恢复，已清理中断任务。');
+    clearStaleHumanCheckTasks(deps.taskRepo, ws.slug, '服务重启后自动接管恢复，已清理中断任务。', deps.onCancelledTask);
     const latest = stale[0];
     const prev = readStep(latest.payloadJson);
     const prevRunIndex = readStepRunIndex(latest.payloadJson);

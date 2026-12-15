@@ -1,12 +1,12 @@
-import { startBackgroundJobs } from './runtime/background-jobs.js';
-import fs from 'node:fs';
-import path from 'node:path';
+import fs from 'node:fs'; import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { startBackgroundJobs } from './runtime/background-jobs.js';
 import { CdpLiveView } from './adapters/browser/cdp-live-view.js';
 import { beginCdpTabLease } from './adapters/browser/cdp-profile.js';
 import { BrowserProfiles } from './adapters/browser/browser-profiles.js';
-import { parseWorkstreamScopeSlug } from './contracts/context-types.js';
 import { probeBrowserSiteSessions, probeSingleSiteCookie } from './adapters/browser/site-session-probe.js';
+import { parseWorkstreamScopeSlug } from './contracts/context-types.js';
+import { DEFAULT_DISCOVERY_SETTINGS } from './contracts/discovery-types.js';
 import { createInternalToolSpecs, listTaskToolNames, toCapabilityDescriptors } from './adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
 import { LocalToolsInspector } from './adapters/capabilities/local-tools-inspector.js';
@@ -20,11 +20,12 @@ import { WebChannel } from './adapters/channels/web-channel.js';
 import { createAuthSettingsRoutes } from './adapters/channels/web-routes-auth-settings.js';
 import { createBrowserRoutes } from './adapters/channels/web-routes-browser.js';
 import { createChatTaskRoutes } from './adapters/channels/web-routes-chat-tasks.js';
-import { EmailAccounts } from './adapters/config/email-accounts.js';
+import { createDiscoveryRoutes } from './adapters/channels/web-routes-discovery.js';
 import { createEmailRoutes } from './adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from './adapters/channels/web-routes-knowledge.js';
 import { createMonitoringRoutes } from './adapters/channels/web-routes-monitoring.js';
 import { createOpsRoutes } from './adapters/channels/web-routes-ops.js';
+import { EmailAccounts } from './adapters/config/email-accounts.js';
 import { inspectAuthStatus, probeUpstreamNetwork } from './adapters/config/auth-inspector.js';
 import { OAuthManager } from './adapters/config/oauth-manager.js';
 import { createImChannels } from './adapters/channels/im-channels.js';
@@ -39,6 +40,7 @@ import { LangfuseObserver } from './adapters/observability/langfuse-observer.js'
 import { LangfuseUiAuth } from './adapters/observability/langfuse-ui-auth.js';
 import { WslDockerSandbox } from './adapters/sandbox/wsl-docker-sandbox.js';
 import { SecretsStore } from './adapters/secrets/secrets-store.js';
+import { createDefaultDiscoveryCollectors } from './adapters/signals/discovery-collectors.js';
 import { SignalWatcher } from './adapters/signals/signal-watcher.js';
 import { canonicalPath } from './adapters/storage/canonical-path.js';
 import { redactSecrets } from './kernel/dlp.js';
@@ -56,6 +58,7 @@ import { updateRuntimeSettings } from './runtime/settings.js';
 import { ChatContextManager } from './runtime/chat-context-manager.js';
 import { projectSlug } from './kernel/project-slug.js';
 import { ChatLane } from './runtime/chat-lane.js';
+import { DiscoveryService } from './runtime/discovery-service.js';
 import { DoctorService } from './runtime/doctor.js';
 import { ExternalActionGuard } from './runtime/external-action-guard.js';
 import { createInternalToolHandlers } from './runtime/internal-tool-handlers.js';
@@ -89,36 +92,28 @@ async function bootstrap(): Promise<void> {
   const memory = new MemoryService(WORKSPACE_DIR, storage.memory, eventBus); memory.init();
   const prompts = new PromptLoader(WORKSPACE_DIR); prompts.init();
   const chatRoDir = path.join(WORKSPACE_DIR, 'sandbox', 'chat-ro'); fs.mkdirSync(chatRoDir, { recursive: true });
-  const settings = new SettingsStore(WORKSPACE_DIR);
-  const secrets = new SecretsStore(WORKSPACE_DIR);
-  const billing = new BillingService(storage.usage);
-  const externalMcps = new ExternalMcpManager(WORKSPACE_DIR, secrets);
-  const skillLoader = new SkillLoader(WORKSPACE_DIR, parseFrontmatter);
-  const localTools = new LocalToolsInspector(WORKSPACE_DIR, skillLoader);
-  const sandbox = new WslDockerSandbox(() => settings.get().sandbox);
+  const settings = new SettingsStore(WORKSPACE_DIR), secrets = new SecretsStore(WORKSPACE_DIR);
+  const billing = new BillingService(storage.usage), externalMcps = new ExternalMcpManager(WORKSPACE_DIR, secrets);
+  const skillLoader = new SkillLoader(WORKSPACE_DIR, parseFrontmatter), localTools = new LocalToolsInspector(WORKSPACE_DIR, skillLoader);
+  const sandbox = new WslDockerSandbox(() => settings.get().sandbox), locks = new ResourceLockManager(storage.locks);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets, 'feishu'), new ImNotifier(settings, secrets, 'telegram')]);
-  const locks = new ResourceLockManager(storage.locks);
-  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals,
-    (scope, payload, once) => models.pinTask(scope, payload, once));
+  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals, (s, p, o) => models.pinTask(s, p, o));
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, storage.evolution, sandbox, eventBus);
   const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus);
   const workstreamActivity = new WorkstreamActivityTracker({ eventBus, artifacts: storage.artifacts, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null });
   workstreamActivity.start();
-  const workstreams = new WorkstreamService({ memory, artifacts: storage.artifacts, tasks, proactive, skills: skillLoader,
-    workstreamRepo: storage.workstreams, actionRepo: storage.actions, monitorRepo: storage.monitors,
-    subscriptionRepo: storage.subscriptions, eventRepo: storage.events, activity: workstreamActivity, messageRepo: storage.messages, eventBus });
+  const workstreams = new WorkstreamService({ memory, artifacts: storage.artifacts, tasks, proactive, skills: skillLoader, workstreamRepo: storage.workstreams, actionRepo: storage.actions, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions, eventRepo: storage.events, activity: workstreamActivity, messageRepo: storage.messages, eventBus });
   tasks.reconcileOnStartup();
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime: WorkstreamRuntime = new WorkstreamRuntime({
     workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, taskRepo: storage.tasks, actionRepo: storage.actions,
-    monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events,
-    proactive, messageRepo: storage.messages, schedule: storage.schedule, proactiveRepo: storage.proactive,
-    sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') }, email: emailService, eventBus,
+    monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, proactive, messageRepo: storage.messages,
+    schedule: storage.schedule, proactiveRepo: storage.proactive, email: emailService, eventBus,
+    sandbox: { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'monitor') },
     failoverModel: (pin, reason, scopeId) => models.reportConnectionLimit(pin.connectionId, reason, scopeId, Boolean(pin.requiresBrowser)),
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));
-  const browsers = new BrowserProfiles(WORKSPACE_DIR, () => settings.get().network.proxyUrl);
-  const browserLauncher = browsers.get();
+  const browsers = new BrowserProfiles(WORKSPACE_DIR, () => settings.get().network.proxyUrl), browserLauncher = browsers.get();
   const forScope = (scope: string) => {
     const slug = parseWorkstreamScopeSlug(scope);
     if (!slug) return browserLauncher;
@@ -149,7 +144,7 @@ async function bootstrap(): Promise<void> {
       workspaceDir: WORKSPACE_DIR, workstreams, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller),
       reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
-      email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions, recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
+      email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions, discoveryRepo: storage.discovery, recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     }), {
       workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier,
@@ -231,9 +226,13 @@ async function bootstrap(): Promise<void> {
   workstreamRuntime.recoverInterruptedOnStartup();
   taskLane.kick();
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
-  const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); });
-  signalWatcher.start();
-  const stopJobs = startBackgroundJobs(eventBus, proactive, workstreamRuntime, storage);
+  const discovery = new DiscoveryService({
+    repo: storage.discovery,
+    getSettings: () => settings.get().discovery ?? DEFAULT_DISCOVERY_SETTINGS,
+    collectors: createDefaultDiscoveryCollectors({ getSecret: (k) => secrets.get(k), isPaidApisEnabled: () => Boolean(settings.get().discovery?.paidApisEnabled) }),
+  });
+  const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); }); signalWatcher.start();
+  const stopJobs = startBackgroundJobs(eventBus, proactive, workstreamRuntime, storage, discovery);
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
   routes.push(
     createChatTaskRoutes({
@@ -262,8 +261,8 @@ async function bootstrap(): Promise<void> {
     }),
     createOpsRoutes({ proactive, evolution, billing, getStatus, maintenance: storage.maintenance, archive: storage.archive, doctor, backup, observability, observabilityUi }),
     createModelRoutes(models),
-    createMonitoringRoutes({ monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events,
-      getDetail: (s) => workstreams.getWorkstreamDetail(s), runPlanNow: (id) => workstreamRuntime.runMonitorPlanNow(id) }),
+    createMonitoringRoutes({ monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, getDetail: (s) => workstreams.getWorkstreamDetail(s), runPlanNow: (id) => workstreamRuntime.runMonitorPlanNow(id) }),
+    createDiscoveryRoutes({ getSettings: () => discovery.getSettings(), listDiscoveries: (q) => discovery.listDiscoveries(q), getDiscovery: (id) => discovery.getDiscovery(id), listCursors: () => discovery.listCursors(), collectDueSources: (n, k) => discovery.collectDueSources(n, k) }),
     createAuthSettingsRoutes({
       settings, auth: authService, externalMcps, localTools, previewPolicy: (...args) => review.preview(...args),
       updateSettings: patch => updateRuntimeSettings(patch, { settings, chatLane, signalWatcher, qqBotChannel, weixinChannel }),
@@ -274,12 +273,11 @@ async function bootstrap(): Promise<void> {
       onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },
     }),
     createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: emailService }),
-    createBrowserRoutes(params => new CdpLiveView(params.has('login')
-      ? loginPrompts.browserFor(params.get('login')!) : forScope(params.get('scope') || 'main'))),
+    createBrowserRoutes(params => new CdpLiveView(params.has('login') ? loginPrompts.browserFor(params.get('login')!) : forScope(params.get('scope') || 'main'))),
     bindImChannelRoutes({ qqBot: qqBotChannel, qqQrBind, weixin: weixinChannel }),
   );
   ready = true;
-  await qqBotChannel.start(); await weixinChannel.start();
+  await Promise.all([qqBotChannel.start(), weixinChannel.start()]);
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (authService.getAuthStatus().authorized) chatLane.warmUp();
   browserLauncher.warmUp();

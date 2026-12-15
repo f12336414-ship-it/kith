@@ -1,10 +1,11 @@
 import type { EventBusPort } from '../contracts/events.js';
 import type { ArchivePort, MaintenancePort } from '../contracts/repo-ports.js';
+import type { DiscoveryService } from './discovery-service.js';
 import type { ProactiveEngine } from './proactive.js';
 import type { WorkstreamRuntime } from './workstream-runtime.js';
 
 export function startBackgroundJobs(bus: EventBusPort, proactive: ProactiveEngine, runtime: WorkstreamRuntime,
-  storage: { maintenance: MaintenancePort; archive: ArchivePort }) {
+  storage: { maintenance: MaintenancePort; archive: ArchivePort }, discovery?: DiscoveryService) {
   const check = () => void proactive.checkTransitionWindow().catch(() => console.warn('[kith] Wakeup deferred'));
   const subscriptions = [
     bus.on('chat.done', ev => proactive.onChatTurnFinished(ev.content)),
@@ -19,6 +20,7 @@ export function startBackgroundJobs(bus: EventBusPort, proactive: ProactiveEngin
   const ticks = setInterval(() => {
     check();
     void runtime.tickMonitors().catch(() => console.warn('[kith] Monitor tick deferred'));
+    void discovery?.collectDueSources().catch(() => console.warn('[kith] Discovery collect deferred'));
   }, 60_000);
   maintenance.unref();
   ticks.unref();

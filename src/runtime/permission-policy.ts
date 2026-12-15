@@ -12,6 +12,12 @@ export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
 );
 const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
 const VALID_TOOL_ID_RE = /^[a-zA-Z0-9._:/-]+$/;
+const DISCOVERY_READONLY_BROWSER_TOOLS = new Set([
+  'browser_navigate', 'browser_go_back', 'browser_scroll', 'browser_extract',
+  'browser_get_state', 'browser_screenshot', 'browser_snapshot', 'browser_tabs', 'browser_wait',
+]);
+const isDiscoveryReadOnlyBrowser = (tool: string) =>
+  DISCOVERY_READONLY_BROWSER_TOOLS.has(tool) || tool.startsWith('browser_read');
 const PATH_INPUT_KEY_SET = new Set([
   'path', 'file_path', 'filepath', 'target', 'targetfile', 'targetpath',
   'destination', 'absolutepath', 'workdir', 'cwd', 'dir', 'directory', 'searchpath',
@@ -247,6 +253,9 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
       const managedBrowser = (parsed.server === 'browser-use' || parsed.server === 'playwright') && parsed.tool.startsWith('browser_');
       if (managedBrowser) {
         if (isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
+        if (ctx.scopeId === 'ws:discovery' && !isDiscoveryReadOnlyBrowser(parsed.tool)) {
+          return decide('protected', '探索工位仅允许只读浏览操作');
+        }
         if (danger) return decide(danger.rule, danger.reason);
         return decide('action', '');
       }
@@ -266,6 +275,10 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
           ? { rule: 'externalTool', reason: '未验证的执行请求' } : { rule, reason });
     if (danger) checks.unshift(danger);
     return evaluate(checks, checks.some(check => check.rule !== 'shellRead'));
+  }
+  const tailParsed = parseToolIdentifier(req.toolName);
+  if (ctx.scopeId === 'ws:discovery' && tailParsed?.tool.startsWith('browser_') && !isDiscoveryReadOnlyBrowser(tailParsed.tool)) {
+    return decide('protected', '探索工位仅允许只读浏览操作');
   }
   return fileChange ? decide('workspaceWrite', '工作区内文件变更') : decide('action', '');
 }

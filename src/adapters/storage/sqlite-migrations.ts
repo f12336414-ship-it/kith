@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { MIGRATION_V13_DISCOVERY_SQL } from './sqlite-discovery-schema.js';
 import { MIGRATION_V8_INDEXES_SQL, MIGRATION_V8_TABLES_SQL } from './sqlite-monitoring-schema.js';
 import { SCHEMA_SQL, storedTaskScope } from './sqlite-schema.js';
 
@@ -252,6 +253,13 @@ const MIGRATIONS: SqliteMigration[] = [
         CREATE UNIQUE INDEX IF NOT EXISTS idx_event_inbox_raw
           ON event_inbox(source, source_account, raw_event_id, COALESCE(target_slug, ''));
       `);
+    },
+  },
+  {
+    version: 13,
+    name: 'discovery_library_v1',
+    apply(db) {
+      db.exec(MIGRATION_V13_DISCOVERY_SQL);
     },
   },
 ];

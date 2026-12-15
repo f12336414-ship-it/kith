@@ -6,6 +6,10 @@ import {
 export const isPublish = (key: Rule) => PUBLISH_RULES.includes(key);
 const rank = { allow: 0, ask: 1, redirect: 2, deny: 3 };
 const system = '系统保护';
+const DISCOVERY_DENIED_RULES = new Set<Rule>([
+  'publish', 'reply', 'draft', 'mail', 'unlock', 'memory', 'skill',
+  'sandbox', 'install', 'deleteFile', 'outside', 'unverifiedShell', 'restricted',
+]);
 
 export function targetKey(t: RuleTarget) {
   return JSON.stringify([t.scopeId, t.platform, t.account]);
@@ -38,6 +42,7 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
   const fixed = (decision: PermissionMode, source = system): RuleMatch =>
     ({ rule: key, decision, source, notification: 'push', notificationSource: '系统默认' });
   if (key === 'protected') return fixed('deny');
+  if (t.scopeId === 'ws:discovery' && DISCOVERY_DENIED_RULES.has(key)) return fixed('deny', '探索工位只读隔离');
   if (key === 'read' || key === 'action') return fixed('allow', '内置工具');
   if (t.readOnly && (isPublish(key) || key === 'draft' || key === 'mail' || key === 'unlock')) return fixed('deny', '只读核验任务');
   const levels = layers(policy, t, key);

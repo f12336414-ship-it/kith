@@ -58,6 +58,7 @@ export * from './context-types.js';
 export * from './email-types.js';
 export * from './external-action-types.js';
 export * from './monitoring-types.js';
+export * from './discovery-types.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
 
@@ -238,6 +239,8 @@ export interface InternalToolHandlers {
   monitorListSubscriptions?: (input: { targetSlug?: string }) => Promise<{ subscriptions: import('./monitoring-types.js').EventSubscriptionRecord[] }>;
   monitorSaveSubscription?: (input: import('./monitoring-types.js').UpsertSubscriptionInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; subscription: import('./monitoring-types.js').EventSubscriptionRecord }>;
   notifyUser?: (input: { title: string; body: string; urgency?: 'normal' | 'urgent' }, context?: ToolExecutionContext) => Promise<{ ok: boolean; noticeId?: string; detail: string }>;
+  discoveryList?: (input: { status?: import('./discovery-types.js').DiscoveryStatus; limit?: number }) => Promise<{ items: import('./discovery-types.js').DiscoveryRecord[] }>;
+  discoverySave?: (input: import('./discovery-types.js').UpsertDiscoveryResearchInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; discovery: import('./discovery-types.js').DiscoveryRecord | null }>;
 }
 
 export interface CapabilityServerPort {

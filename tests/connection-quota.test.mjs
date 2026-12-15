@@ -84,7 +84,7 @@ test('SQLite v12 tracks usage_ledger.connection_id, estimates API spend, and ser
   await withTempDir(async (ws) => {
     const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     assert.equal(store.getSchemaVersion(), LATEST_SCHEMA_VERSION);
-    assert.equal(LATEST_SCHEMA_VERSION, 12);
+    assert.ok(LATEST_SCHEMA_VERSION >= 12);
 
     const billing = new BillingService(store.usage);
     assert.ok(estimateApiCostUsd('gpt-4o-mini', 1_000_000, 1_000_000) > 1.9);

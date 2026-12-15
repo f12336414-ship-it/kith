@@ -5,6 +5,7 @@ import type {
   EventSubscriptionRepo,
   ExternalActionRepo,
   IngestEventInput,
+  PendingWorkAction,
 } from '../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import {
@@ -22,6 +23,7 @@ export interface EventRouterDeps {
   events: EventInboxRepo;
   subscriptions: EventSubscriptionRepo;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  listPendingActions?: () => PendingWorkAction[];
   enqueueWork: (slug: string, key: string, opts: WorkstreamTriggerOptions, dueAt?: number) => void;
   notifyUser: (slug: string, title: string, body: string) => void;
 }
@@ -41,8 +43,8 @@ function matchesSubscriptionPattern(pattern: string | undefined, input: IngestEv
 
 function readEventIds(payloadJson: string): string[] {
   try {
-    const p = JSON.parse(payloadJson) as { trigger?: { data?: { eventIds?: unknown } } };
-    const ids = p.trigger?.data?.eventIds;
+    const p = JSON.parse(payloadJson) as { data?: { eventIds?: unknown }; trigger?: { data?: { eventIds?: unknown } } };
+    const ids = p.trigger?.data?.eventIds ?? p.data?.eventIds;
     return Array.isArray(ids) ? ids.filter((x): x is string => typeof x === 'string') : [];
   } catch {
     return [];
@@ -90,13 +92,35 @@ export class EventRouter {
     return { routed, deduplicated };
   }
 
+  private ownedEventIdsForSlug(slug: string): Set<string> {
+    const owned = new Set<string>();
+    const pending = this.deps.listPendingActions?.() ?? [];
+    for (const item of pending) {
+      if (item.slug !== slug || item.key.startsWith('evt:')) continue;
+      for (const id of readEventIds(item.payloadJson)) owned.add(id);
+    }
+    return owned;
+  }
+
+  private hasDelayedRetryForSlug(slug: string, eventType: string, now: number): boolean {
+    const pending = this.deps.listPendingActions?.() ?? [];
+    return pending.some((item) => {
+      if (item.slug !== slug || !item.key.startsWith('retry:') || item.dueAt <= now) return false;
+      const ids = readEventIds(item.payloadJson);
+      if (ids.length === 0) return true;
+      return this.deps.events.listPendingBySlug(slug).some((e) => ids.includes(e.id) && e.eventType === eventType);
+    });
+  }
+
   flushWorkstream(slug: string): boolean {
     const pending = this.deps.events.listPendingBySlug(slug);
     if (pending.some((e) => e.status === 'dispatched')) return false;
-    const queued = pending.filter((e) => e.status === 'queued');
+    const owned = this.ownedEventIdsForSlug(slug);
+    const queued = pending.filter((e) => e.status === 'queued' && !owned.has(e.id));
     if (queued.length === 0) return false;
 
     const top = queued[0];
+    if (this.hasDelayedRetryForSlug(slug, top.eventType, Date.now())) return false;
     const batch = queued
       .filter((e) => e.eventType === top.eventType && e.priority === top.priority)
       .slice(0, MAX_BATCH_SIZE);
@@ -130,6 +154,12 @@ export class EventRouter {
   onTaskDispatched(task: TaskRecord): void {
     const eventIds = readEventIds(task.payloadJson);
     if (eventIds.length > 0) this.deps.events.markDispatched(eventIds, task.id);
+  }
+
+  onTaskCancelled(taskId: string, slug?: string): number {
+    const released = this.deps.events.resolveByTask(taskId, 'queued', '任务已取消，释放事件占用');
+    if (released > 0 && slug) this.flushWorkstream(slug);
+    return released;
   }
 
   planTaskCompletion(task: TaskRecord, receipt: TaskReceipt, rawOutput?: string): EventSettlementPlan {

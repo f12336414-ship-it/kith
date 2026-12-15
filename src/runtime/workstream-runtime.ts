@@ -39,6 +39,7 @@ export class WorkstreamRuntime {
     this.monitorBridge = createMonitoringBridge({
       workspaceDir: deps.workspaceDir, monitors: deps.monitors, subscriptions: deps.subscriptions, events: deps.events,
       actionRepo: deps.actionRepo, sandbox: deps.sandbox, proactiveRepo: deps.proactiveRepo, email: deps.email,
+      listPendingActions: () => deps.schedule.pendingActions(),
       listWorkstreams: () => deps.workstreams.automaticTargets(),
       listLegacyTargets: () => deps.workstreams.listMonitorTargets(),
       enqueueWork: (s, k, o, d) => this.schedule.enqueue(s, k, o, d),
@@ -64,10 +65,19 @@ export class WorkstreamRuntime {
           }
         }
       }),
-      this.deps.eventBus.on('task.completed', ({ receipt }) => {
-        clearCircuitOnWorkstreamRecovery(receipt, this.deps);
-      }),
+      this.deps.eventBus.on('task.completed', ({ receipt }) => { clearCircuitOnWorkstreamRecovery(receipt, this.deps); }),
+      this.deps.eventBus.on('task.cancelled', ({ taskId }) => { this.handleTaskCancelled(taskId); }),
     ];
+  }
+
+  private handleTaskCancelled(taskId: string): void {
+    const task = this.deps.taskRepo?.getById?.(taskId);
+    const slug = task ? readStep(task.payloadJson).slug : '';
+    const released = this.deps.events?.resolveByTask(taskId, 'queued', '任务已取消，释放事件占用') ?? 0;
+    if (slug) this.deps.schedule.markStepApplied(taskId);
+    if (released > 0 && slug && this.deps.workstreams.getWorkstream(slug)?.status === 'active') {
+      this.monitorBridge.router?.flushWorkstream(slug);
+    }
   }
 
   recoverInterruptedOnStartup(): string[] {
@@ -77,6 +87,7 @@ export class WorkstreamRuntime {
       ? recoverInterruptedWorkstreams({
           taskRepo: this.deps.taskRepo, workstreams: this.deps.workstreams, schedule: this.deps.schedule,
           actionRepo: this.deps.actionRepo, activity: this.deps.activity, triggerStep: (s, o) => this.triggerStep(s, o),
+          onCancelledTask: (id) => this.deps.events?.resolveByTask(id, 'queued', '已清理中断任务，释放事件占用'),
         })
       : [];
     this.monitorBridge.router?.flushAllPending(activeSlugs);
@@ -100,7 +111,24 @@ export class WorkstreamRuntime {
     let triggered = false;
     for (const ws of this.deps.workstreams.automaticTargets()) {
       if (!matchesLoginWait(ws, site, scopeId)) continue;
-      const res = this.triggerStep(ws.slug, { source: 'login', summary: `已完成 ${site} 登录，立即继续原工作。` });
+      const latestTask = this.deps.workstreams.getWorkstream(ws.slug)?.recentRuns.find((r) => r.kind === 'workstream-step');
+      const prevAutonomy = latestTask ? readStep(latestTask.payloadJson).autonomy : undefined;
+      const runIndex = latestTask ? readStepRunIndex(latestTask.payloadJson) : undefined;
+      let carry = latestTask ? extractCarryEventData(latestTask.payloadJson) : undefined;
+      if (carry && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, carry.eventIds)) {
+        carry = undefined;
+      }
+      if (!carry && this.deps.events) {
+        const queued = this.deps.events.listPendingBySlug(ws.slug).filter((e) => e.status === 'queued').slice(0, 5);
+        if (queued.length > 0) {
+          carry = { eventIds: queued.map((e) => e.id), events: queued.map((e) => ({ id: e.id, source: e.source, eventType: e.eventType, platform: e.platform, rawEventId: e.rawEventId, businessKey: e.businessKey, title: e.title, summary: e.summary, payload: JSON.parse(e.payloadJson) })) };
+        }
+      }
+      const res = this.triggerStep(ws.slug, {
+        source: 'login', summary: `已完成 ${site} 登录，立即继续原工作。`,
+        autonomyLimit: prevAutonomy ? restrictAutonomy(prevAutonomy, ws.autonomy) : ws.autonomy,
+        ...(runIndex ? { runIndex } : {}), ...(carry ? { data: carry } : {}),
+      });
       if (res.accepted || res.reason === 'already_running') triggered = true;
     }
     return triggered;
@@ -116,7 +144,8 @@ export class WorkstreamRuntime {
     const halfOpenRecovery = opts.source === 'half_open' && circuit?.reason === 'transient';
     if (opts.source !== 'user' && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery))) return { accepted: false, reason: 'waiting_user' };
     if (opts.source === 'user' && ws.activeRunCount && this.deps.taskRepo
-      && clearStaleHumanCheckTasks(this.deps.taskRepo, ws.slug, '用户手动触发重新执行，已清理中断状态。') > 0) ws = this.deps.workstreams.getWorkstream(slug) ?? ws;
+      && clearStaleHumanCheckTasks(this.deps.taskRepo, ws.slug, '用户手动触发重新执行，已清理中断状态。',
+        (id) => this.deps.events?.resolveByTask(id, 'queued', '用户重跑，释放事件占用')) > 0) ws = this.deps.workstreams.getWorkstream(slug) ?? ws;
     if (ws.activeRunCount) return { accepted: false, reason: 'already_running' };
 
     const evData = (opts.data as { eventIds?: unknown } | undefined)?.eventIds;
@@ -191,6 +220,7 @@ export class WorkstreamRuntime {
     const prev = this.deps.workstreams.getWorkstream(slug);
     const next = this.deps.workstreams.updateWorkstream(slug, patch);
     if (patch.status === 'active' && next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor && !next.nextWakeup) {
+      if (this.monitorBridge.router?.flushWorkstream(slug)) return next;
       if (this.deps.schedule.pendingActions().some(a => a.slug === next.slug) || this.deps.schedule.getCircuit(next.slug)) return next;
       this.triggerStep(slug, { source: 'user', summary: '工作已恢复进行，继续当前下一步。' });
     }
@@ -212,7 +242,10 @@ export class WorkstreamRuntime {
       this.commitStep(task.id, slug, plan);
       return;
     }
-    if (current.status === 'paused' && parseWorkstreamNextAction(rawOutput ?? '')?.action !== 'continue') return;
+    if (current.status === 'paused' && parseWorkstreamNextAction(rawOutput ?? '')?.action !== 'continue') {
+      this.commitStep(task.id, slug, plan);
+      return;
+    }
     const effect = receipt.status === 'done'
       ? prepareDoneEffect(this.deps, ws, burstTurn, retryCount, rawOutput ?? '', receipt, { retryBaseMs: this.retryBaseMs, defaultWakeFallbackMs: this.defaultWakeFallbackMs, carryData, runIndex })
       : receipt.status === 'failed'

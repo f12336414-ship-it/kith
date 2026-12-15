@@ -26,6 +26,8 @@ export const INTERNAL_TOOLS = {
   kith_monitor_plan_save: taskAction,
   kith_subscription_list: sharedRead,
   kith_subscription_save: taskAction,
+  kith_discovery_list: sharedRead,
+  kith_discovery_save: taskAction,
   kith_notify_user: taskAction,
   kith_action_reserve: { ...taskAction, category: 'publish' },
   kith_action_finish: taskAction,
@@ -95,7 +97,7 @@ export function appliesToTarget(rule: RuleId, t: RuleTarget) {
   if (!t.platform) return true;
   if (!RULES[rule].target) return false;
   if (rule === 'mail') return t.platform === 'email';
-  if (rule === 'publicRead') return !t.account && ['cnblogs','csdn','juejin','huggingface'].includes(t.platform);
+  if (rule === 'publicRead') return !t.account && ['cnblogs', 'csdn', 'juejin', 'huggingface', 'github', 'hackernews', 'rss', 'x'].includes(t.platform);
   return t.platform !== 'email' || (!PUBLISH_RULES.includes(rule) && rule !== 'draft');
 }
 export interface TargetPolicy extends RuleTarget {

@@ -1,5 +1,6 @@
 import type { ApprovalPolicy } from './permissions.js';
 import type { AcpPreset, ModelCatalog } from './model-types.js';
+import type { DiscoverySettings } from './discovery-types.js';
 import type { EmailAccountConfig, EmailProviderId } from './email-types.js';
 export type { EmailAccountConfig, EmailProviderId };
 
@@ -164,6 +165,7 @@ export interface KithSettings {
   sites?: SiteBinding[];
   emails?: EmailAccountConfig[];
   persona?: PersonaSettings;
+  discovery?: DiscoverySettings;
 }
 
 export interface LocalCliAuthInfo {

@@ -2,28 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
-  ApprovalRepo,
-  ArchivePort,
-  ArtifactStorePort,
-  EvolutionRepo,
-  EventInboxRepo,
-  EventSubscriptionRepo,
-  ExternalActionRepo,
-  MaintenancePort,
-  MemoryIndexRepo,
-  MessageRepo,
-  MonitorPlanRepo,
-  ProactiveRepo,
-  ResourceLockRepo,
-  TaskRepo,
-  UsageRepo,
-  WorkstreamRepo, WorkstreamScheduleRepo,
+  ApprovalRepo, ArchivePort, ArtifactStorePort, DiscoveryRepo, EvolutionRepo, EventInboxRepo, EventSubscriptionRepo,
+  ExternalActionRepo, MaintenancePort, MemoryIndexRepo, MessageRepo, MonitorPlanRepo, ProactiveRepo,
+  ResourceLockRepo, TaskRepo, UsageRepo, WorkstreamRepo, WorkstreamScheduleRepo,
 } from '../../contracts/ports.js';
 import { SqliteArchive } from './sqlite-archive.js';
 import { SqliteActionStore } from './sqlite-action-store.js';
 import { SqliteArtifactStore, readDbStats } from './sqlite-artifacts.js';
 import { rewriteInlineImageLinks } from './inline-media.js';
 import { SqliteChatStore } from './sqlite-chat-store.js';
+import { SqliteDiscoveryStore } from './sqlite-discovery-store.js';
 import { SqliteEventStore } from './sqlite-event-store.js';
 import { SqliteEvolutionStore } from './sqlite-evolution-store.js';
 import { SqliteMemoryStore } from './sqlite-memory-store.js';
@@ -53,6 +41,7 @@ export interface SqliteStorageBundle {
   monitors: MonitorPlanRepo;
   subscriptions: EventSubscriptionRepo;
   events: EventInboxRepo;
+  discovery: DiscoveryRepo;
   artifacts: ArtifactStorePort;
   archive: ArchivePort;
   maintenance: MaintenancePort;
@@ -141,6 +130,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     monitors: monitorStore,
     subscriptions: monitorStore,
     events: eventStore,
+    discovery: new SqliteDiscoveryStore(db),
     artifacts,
     archive,
     maintenance,

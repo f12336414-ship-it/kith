@@ -1,6 +1,7 @@
 import { wakeInstant } from '../contracts/wakeup.js';
 import type {
   ContextLookupPort,
+  DiscoveryRepo,
   EmailPort,
   EventSubscriptionRepo,
   EvolutionToolPort,
@@ -24,6 +25,7 @@ import type { PlatformStep } from '../contracts/types.js';
 import type { ExternalActionGuard } from './external-action-guard.js';
 import { resolveSafeSandboxWorkDir } from './permission-paths.js';
 import { resolveMonitorCommand } from './workstream-protocol.js';
+import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
 
 export interface ToolHandlerDeps {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;
@@ -42,6 +44,7 @@ export interface ToolHandlerDeps {
   actionGuard?: ExternalActionGuard;
   monitorRepo?: MonitorPlanRepo;
   subscriptionRepo?: EventSubscriptionRepo;
+  discoveryRepo?: DiscoveryRepo;
   recordChatNotice?: (scopeId: string, text: string) => void;
   getActiveWorkstreamSlug?: () => string | undefined;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
@@ -274,5 +277,6 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
           },
         }
       : {}),
+    ...(deps.discoveryRepo ? createDiscoveryToolHandlers(deps.discoveryRepo, scope) : {}),
   };
 }

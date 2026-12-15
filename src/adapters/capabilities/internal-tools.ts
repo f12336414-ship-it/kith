@@ -6,6 +6,7 @@ import type { DefineToolFn, InternalToolHandlers, InternalToolSpec, ToolParamFie
 import type { CapabilityDescriptor, LessonFeedbackInput, MemorySaveToolInput } from '../../contracts/types.js';
 import { createActionToolSpecs } from './action-tools.js';
 import { createContextToolSpecs } from './context-tools.js';
+import { createDiscoveryToolSpecs } from './discovery-tools.js';
 import { createEmailToolSpecs } from './email-tools.js';
 import { createMonitoringToolSpecs } from './monitoring-tools.js';
 
@@ -266,6 +267,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
   specs.push(...createContextToolSpecs(handlers, defineTool));
   specs.push(...createActionToolSpecs(handlers, defineTool));
   specs.push(...createMonitoringToolSpecs(handlers, defineTool));
+  specs.push(...createDiscoveryToolSpecs(handlers, defineTool));
   if (handlers.notifyUser) {
     const notifyUser = handlers.notifyUser;
     specs.push(defineTool('kith_notify_user', 'Send a concise proactive QQ/IM notification and main-chat update ONLY after verified external outcomes or blockers (max 2 per task). Never include secrets.', {

@@ -3,7 +3,7 @@ import type { EventBusPort } from '../contracts/events.js';
 import type { EmailPort } from '../contracts/email-types.js';
 import type {
   EventInboxRepo, EventSubscriptionRepo, ExternalActionRepo, MessageRepo, MonitorPlanRepo,
-  ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, TaskRepo, WorkstreamMetaRow, WorkstreamScheduleRepo,
+  PendingWorkAction, ProactivePort, ProactiveRepo, SandboxPort, TaskDispatchPort, TaskRepo, WorkstreamMetaRow, WorkstreamScheduleRepo,
 } from '../contracts/ports.js';
 import type { WorkstreamActivityTracker } from './workstream-activity.js';
 import type { WorkstreamService } from './workstream-service.js';
@@ -48,6 +48,7 @@ export function createMonitoringBridge(deps: {
   subscriptions?: EventSubscriptionRepo;
   events?: EventInboxRepo;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  listPendingActions?: () => PendingWorkAction[];
   sandbox: SandboxPort;
   proactiveRepo: ProactiveRepo;
   email?: EmailPort;
@@ -72,6 +73,7 @@ export function createMonitoringBridge(deps: {
     events: deps.events,
     subscriptions: deps.subscriptions,
     actionRepo: deps.actionRepo,
+    listPendingActions: deps.listPendingActions,
     enqueueWork: deps.enqueueWork,
     notifyUser: deps.onDirectNotify,
   });
