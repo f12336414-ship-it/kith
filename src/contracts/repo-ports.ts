@@ -44,6 +44,7 @@ export interface ArtifactStorePort {
   readArtifact(relPath: string): string | null;
   listScopedArtifacts(query: ArtifactListQuery): ScopedArtifactInfo[];
   readArtifactBinary(relPath: string): { contentType: string; data: Buffer } | null;
+  hashArtifact?(relPath: string): string | null;
 }
 
 export interface MessageSearchInput {

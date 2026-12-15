@@ -19,6 +19,8 @@ export interface DiscoveryRoutesDeps {
   collectDueSources(nowMs?: number, sourceKey?: string): Promise<unknown>;
   deliverSelectedShares?(nowMs?: number): Promise<unknown>;
   applyFeedback?(input: { discoveryId?: string; kind: DiscoveryFeedbackKind; note?: string; sourceKey?: string }): unknown;
+  handoffToCreation?(input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string }): unknown;
+  reviewCreationDelivery?(input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string }): unknown;
 }
 
 const VALID_STATUSES = new Set<DiscoveryStatus>(['candidate', 'researching', 'ready', 'shared', 'archived', 'dismissed']);
@@ -66,6 +68,50 @@ export function createDiscoveryRoutes(deps: DiscoveryRoutesDeps): WebRouteModule
       if (p === '/api/discovery/share' && method === 'POST') {
         const result = await deps.deliverSelectedShares?.(Date.now()) ?? { shared: [] };
         sendJson(200, { ok: true, result });
+        return true;
+      }
+
+      const reviewMatch = /^\/api\/discovery\/deliveries\/([^/]+)\/review$/.exec(p);
+      if (reviewMatch && method === 'POST') {
+        if (!deps.reviewCreationDelivery) throw new HttpError(404, 'Review handler unavailable');
+        const deliveryId = decodePathParam(reviewMatch[1]);
+        const body = await readJson();
+        const action = typeof body.action === 'string' ? body.action : '';
+        if (!['select', 'revise', 'reject'].includes(action)) throw new HttpError(400, 'Invalid review action');
+        try {
+          const res = deps.reviewCreationDelivery({
+            deliveryId, action: action as 'select' | 'revise' | 'reject',
+            reason: typeof body.reason === 'string' ? body.reason : undefined,
+            expectedSha256: typeof body.expectedSha256 === 'string' ? body.expectedSha256 : undefined,
+          });
+          sendJson(200, { ok: true, ...(typeof res === 'object' && res ? res : {}) });
+        } catch (err) {
+          const code = (err as { code?: string })?.code;
+          if (code === 'PREVIEW_MISMATCH') throw new HttpError(409, (err as Error).message);
+          if (code === 'REASON_REQUIRED') throw new HttpError(400, (err as Error).message);
+          if (/not found/i.test(err instanceof Error ? err.message : '')) throw new HttpError(404, (err as Error).message);
+          throw err;
+        }
+        return true;
+      }
+
+      const createMatch = /^\/api\/discovery\/([^/]+)\/create$/.exec(p);
+      if (createMatch && method === 'POST') {
+        if (!deps.handoffToCreation) throw new HttpError(404, 'Creation handler unavailable');
+        const discoveryId = decodePathParam(createMatch[1]);
+        const body = await readJson();
+        try {
+          const res = deps.handoffToCreation({
+            discoveryId,
+            targetSlug: typeof body.targetSlug === 'string' ? body.targetSlug : undefined,
+            angleKey: typeof body.angleKey === 'string' ? body.angleKey : undefined,
+            customAngle: typeof body.customAngle === 'string' ? body.customAngle : undefined,
+          });
+          sendJson(200, { ok: true, ...(typeof res === 'object' && res ? res : {}) });
+        } catch (err) {
+          if (/not found/i.test(err instanceof Error ? err.message : '')) throw new HttpError(404, (err as Error).message);
+          throw err;
+        }
         return true;
       }
 

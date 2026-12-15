@@ -30,6 +30,7 @@ export interface ShareDeps {
   notifier?: Pick<NotifierPort, 'namedTargets'>;
   invalidateChatScope?: (scopeId: string) => void;
   dispatchResearchTask?: (input: DispatchTaskInput) => DispatchTaskResult;
+  onMakeVideo?: (discoveryId: string, note?: string) => { taskId?: string; deduplicated?: boolean } | undefined;
 }
 
 export interface ShareBatchResult {
@@ -178,6 +179,9 @@ export function applyDiscoveryFeedback(
     });
     taskId = res.task.id;
     deps.repo.upsertResearch({ discoveryId: d.id, status: 'researching' });
+  } else if (input.kind === 'make_video' && input.discoveryId && deps.onMakeVideo) {
+    const created = deps.onMakeVideo(input.discoveryId, input.note);
+    taskId = created?.taskId;
   }
   return { feedback, discovery: input.discoveryId ? (deps.repo.getDiscovery(input.discoveryId)?.discovery ?? null) : null, taskId };
 }

@@ -87,7 +87,7 @@ test('Canonicalization & cross-source 3-to-1 merge without false title merging',
   await withTempWs(async (ws) => {
     const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     try {
-      assert.equal(store.getSchemaVersion(), 13);
+      assert.ok(store.getSchemaVersion() >= 13);
       let paidCalls = 0;
       const fakeFetch = async (url) => {
         const s = String(url);

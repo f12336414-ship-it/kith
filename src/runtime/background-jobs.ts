@@ -9,7 +9,10 @@ export function startBackgroundJobs(bus: EventBusPort, proactive: ProactiveEngin
   const check = () => void proactive.checkTransitionWindow().catch(() => console.warn('[kith] Wakeup deferred'));
   const subscriptions = [
     bus.on('chat.done', ev => proactive.onChatTurnFinished(ev.content)),
-    bus.on('task.completed', check),
+    bus.on('task.completed', ({ receipt, rawOutput }) => {
+      check();
+      discovery?.onTaskCompleted(receipt, rawOutput);
+    }),
   ];
   const maintenance = setInterval(() => {
     try {
@@ -22,6 +25,7 @@ export function startBackgroundJobs(bus: EventBusPort, proactive: ProactiveEngin
     void runtime.tickMonitors().catch(() => console.warn('[kith] Monitor tick deferred'));
     void discovery?.collectDueSources()
       .then(() => discovery?.deliverSelectedShares())
+      .then(() => discovery?.dispatchAutoCreationHandoffs())
       .catch(() => console.warn('[kith] Discovery collect deferred'));
   }, 60_000);
   maintenance.unref();

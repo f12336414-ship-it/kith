@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
+  DiscoveryCreationDecision,
   DiscoveryDeliveryRecord,
   DiscoveryDestinationKind,
   ReserveDeliveryInput,
@@ -17,6 +18,9 @@ export function mapDeliveryRow(r: Row): DiscoveryDeliveryRecord {
     destinationTarget: String(r.destination_target), angleKey: str(r.angle_key),
     status: String(r.status) as DiscoveryDeliveryRecord['status'],
     messageId: str(r.message_id), taskId: str(r.task_id), externalId: str(r.external_id),
+    previewPath: str(r.preview_path), previewSha256: str(r.preview_sha256),
+    decisionStatus: str(r.decision_status) as DiscoveryCreationDecision | undefined,
+    decisionReason: str(r.decision_reason),
     error: str(r.error), createdAt: String(r.created_at), updatedAt: String(r.updated_at),
   };
 }
@@ -63,6 +67,16 @@ export function reserveDiscoveryDelivery(
   }
 }
 
+export function getDiscoveryDelivery(db: DatabaseSync, id: string): DiscoveryDeliveryRecord | null {
+  const row = db.prepare(`SELECT * FROM discovery_deliveries WHERE id = ?`).get(id) as Row | undefined;
+  return row ? mapDeliveryRow(row) : null;
+}
+
+export function findDiscoveryDeliveryByTaskId(db: DatabaseSync, taskId: string): DiscoveryDeliveryRecord | null {
+  const row = db.prepare(`SELECT * FROM discovery_deliveries WHERE task_id = ? LIMIT 1`).get(taskId) as Row | undefined;
+  return row ? mapDeliveryRow(row) : null;
+}
+
 export function updateDiscoveryDelivery(
   db: DatabaseSync,
   id: string,
@@ -72,12 +86,17 @@ export function updateDiscoveryDelivery(
   const res = db.prepare(
     `UPDATE discovery_deliveries SET
        status = ?, message_id = COALESCE(?, message_id), task_id = COALESCE(?, task_id),
-       external_id = COALESCE(?, external_id), error = COALESCE(?, error), updated_at = ?
+       external_id = COALESCE(?, external_id), preview_path = COALESCE(?, preview_path),
+       preview_sha256 = COALESCE(?, preview_sha256), decision_status = COALESCE(?, decision_status),
+       decision_reason = COALESCE(?, decision_reason), error = COALESCE(?, error), updated_at = ?
      WHERE id = ?`
-  ).run(patch.status, patch.messageId ?? null, patch.taskId ?? null, patch.externalId ?? null, patch.error ?? null, now, id);
+  ).run(
+    patch.status, patch.messageId ?? null, patch.taskId ?? null, patch.externalId ?? null,
+    patch.previewPath ?? null, patch.previewSha256 ?? null, patch.decisionStatus ?? null,
+    patch.decisionReason ?? null, patch.error ?? null, now, id,
+  );
   if (Number(res.changes) === 0) return null;
-  const row = db.prepare(`SELECT * FROM discovery_deliveries WHERE id = ?`).get(id) as Row | undefined;
-  return row ? mapDeliveryRow(row) : null;
+  return getDiscoveryDelivery(db, id);
 }
 
 export function listDiscoveryDeliveries(

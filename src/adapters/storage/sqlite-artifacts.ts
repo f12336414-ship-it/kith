@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -175,5 +176,12 @@ export class SqliteArtifactStore implements ArtifactStorePort {
 
   listScopedArtifacts(query: ArtifactListQuery): ScopedArtifactInfo[] {
     return listScopedArtifactFiles(this.dbPath, this.artifactsDir, query);
+  }
+
+  hashArtifact(relPath: string): string | null {
+    const bin = this.readArtifactBinary(relPath);
+    if (bin) return createHash('sha256').update(bin.data).digest('hex');
+    const txt = this.readArtifact(relPath);
+    return txt !== null ? createHash('sha256').update(txt).digest('hex') : null;
   }
 }

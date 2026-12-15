@@ -144,8 +144,9 @@ async function bootstrap(): Promise<void> {
     getSettings: () => settings.get().discovery ?? DEFAULT_DISCOVERY_SETTINGS,
     collectors: createDefaultDiscoveryCollectors({ getSecret: (k) => secrets.get(k), isPaidApisEnabled: () => Boolean(settings.get().discovery?.paidApisEnabled) }),
     messageRepo: storage.messages, eventBus, notifier,
-    invalidateChatScope: (s) => invalidateChatScope?.(s),
-    dispatchResearchTask: (input) => tasks.dispatchTask(input),
+    invalidateChatScope: (s) => invalidateChatScope?.(s), dispatchResearchTask: (input) => tasks.dispatchTask(input),
+    getWorkstreamAutonomy: (s) => storage.workstreams.getBySlug(s)?.autonomy,
+    hashArtifact: (rel) => storage.artifacts.hashArtifact?.(rel) ?? null,
   });
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
@@ -260,6 +261,7 @@ async function bootstrap(): Promise<void> {
       listCursors: () => discovery.listCursors(), listShareTargets: () => discovery.listShareTargets(),
       collectDueSources: (n, k) => discovery.collectDueSources(n, k), deliverSelectedShares: (n) => discovery.deliverSelectedShares(n),
       applyFeedback: (i) => discovery.recordFeedback({ ...i, scope: 'user' }),
+      handoffToCreation: (i) => discovery.handoffToCreation(i), reviewCreationDelivery: (i) => discovery.reviewCreationDelivery(i),
     }),
     createAuthSettingsRoutes({
       settings, auth: authService, externalMcps, localTools, previewPolicy: (...args) => review.preview(...args),

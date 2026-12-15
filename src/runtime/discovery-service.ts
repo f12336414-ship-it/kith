@@ -17,9 +17,13 @@ import type {
 } from '../contracts/discovery-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { MessageRepo, NotifierPort } from '../contracts/ports.js';
-import type { DispatchTaskInput, DispatchTaskResult } from '../contracts/types.js';
+import type { DispatchTaskInput, DispatchTaskResult, TaskReceipt } from '../contracts/types.js';
 import { canonicalizeUrl, extractEntityKey } from '../domain/discovery/canonicalize.js';
 import { computeExplorationMix, scoreDiscoveryCandidate } from '../domain/discovery/scoring.js';
+import {
+  dispatchAutoCreationHandoffs, handoffDiscoveryToCreation, onCreationTaskCompleted,
+  reviewCreationDelivery, type CreationDeps, type CreationHandoffResult,
+} from './discovery-creation.js';
 import {
   applyDiscoveryFeedback, deliverDiscoveryShares, listVerifiedPrivateShareTargets,
   resolveChatDiscoveryContext, type ShareBatchResult, type ShareDeps,
@@ -34,6 +38,9 @@ export interface DiscoveryServiceDeps {
   notifier?: Pick<NotifierPort, 'namedTargets'>;
   invalidateChatScope?: (scopeId: string) => void;
   dispatchResearchTask?: (input: DispatchTaskInput) => DispatchTaskResult;
+  getWorkstreamAutonomy?: (slug: string) => string | undefined;
+  dispatchCreationTask?: (input: DispatchTaskInput) => DispatchTaskResult;
+  hashArtifact?: (relPath: string) => string | null;
 }
 
 export interface DiscoveryCollectSummary {
@@ -99,11 +106,37 @@ export class DiscoveryService {
     return resolveChatDiscoveryContext(this.shareDeps(), userText);
   }
 
+  handoffToCreation(input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string; revisionReason?: string }): CreationHandoffResult {
+    return handoffDiscoveryToCreation(this.creationDeps(), input);
+  }
+
+  dispatchAutoCreationHandoffs(): CreationHandoffResult[] {
+    return dispatchAutoCreationHandoffs(this.creationDeps());
+  }
+
+  onTaskCompleted(receipt: TaskReceipt, rawOutput?: string): boolean {
+    return onCreationTaskCompleted(this.creationDeps(), receipt, rawOutput);
+  }
+
+  reviewCreationDelivery(input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string }) {
+    return reviewCreationDelivery(this.creationDeps(), input);
+  }
+
   private shareDeps(): ShareDeps {
     return {
       repo: this.deps.repo, getSettings: this.deps.getSettings, messageRepo: this.deps.messageRepo,
       eventBus: this.deps.eventBus, notifier: this.deps.notifier,
       invalidateChatScope: this.deps.invalidateChatScope, dispatchResearchTask: this.deps.dispatchResearchTask,
+      onMakeVideo: (discoveryId, note) => this.handoffToCreation({ discoveryId, customAngle: note }),
+    };
+  }
+
+  private creationDeps(): CreationDeps {
+    return {
+      repo: this.deps.repo, getSettings: this.deps.getSettings,
+      getWorkstreamAutonomy: this.deps.getWorkstreamAutonomy,
+      dispatchCreationTask: this.deps.dispatchCreationTask ?? this.deps.dispatchResearchTask,
+      hashArtifact: this.deps.hashArtifact,
     };
   }
 

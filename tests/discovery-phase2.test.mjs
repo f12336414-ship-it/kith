@@ -263,7 +263,7 @@ test('Phase 2: HTTP API routes and Growth Discovery UI escaping & controls', asy
       assert.doesNotMatch(html, /<script>|<img /);
       assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
       assert.match(html, /data-fb="dig_deeper"/);
-      assert.match(html, /data-fb="make_video"/);
+      assert.match(html, /data-create="make_video"/);
       assert.match(html, /data-fb="block_source"/);
       assert.match(html, /href="https:\/\/github\.com\/demo\/xss-1"/);
       assert.match(discoverySourceSummary([{ sourceKey: 'gh_ai', source: 'github', enabled: true, consecutiveFailures: 0 }]), /gh_ai/);

@@ -7,8 +7,8 @@ import type {
   ReserveDeliveryInput, UpdateDeliveryPatch, UpsertDiscoveryResearchInput,
 } from '../../contracts/discovery-types.js';
 import {
-  countDiscoverySharesSince, findDiscoveryIdByMessageId, listDiscoveryDeliveries,
-  mapDeliveryRow, reserveDiscoveryDelivery, updateDiscoveryDelivery,
+  countDiscoverySharesSince, findDiscoveryDeliveryByTaskId, findDiscoveryIdByMessageId,
+  getDiscoveryDelivery, listDiscoveryDeliveries, mapDeliveryRow, reserveDiscoveryDelivery, updateDiscoveryDelivery,
 } from './sqlite-discovery-deliveries.js';
 
 type Row = Record<string, unknown>;
@@ -239,6 +239,12 @@ export class SqliteDiscoveryStore implements DiscoveryRepo {
 
   reserveDelivery(input: ReserveDeliveryInput): { record: DiscoveryDeliveryRecord; deduplicated: boolean } {
     return reserveDiscoveryDelivery(this.db, input);
+  }
+  getDelivery(id: string): DiscoveryDeliveryRecord | null {
+    return getDiscoveryDelivery(this.db, id);
+  }
+  findDeliveryByTaskId(taskId: string): DiscoveryDeliveryRecord | null {
+    return findDiscoveryDeliveryByTaskId(this.db, taskId);
   }
   updateDelivery(id: string, patch: UpdateDeliveryPatch): DiscoveryDeliveryRecord | null {
     return updateDiscoveryDelivery(this.db, id, patch);

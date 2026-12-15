@@ -60,6 +60,9 @@ export function sanitizeDiscoverySettings(
     : typeof patch.privateShareTarget === 'string' && patch.privateShareTarget.trim()
       ? patch.privateShareTarget.trim().slice(0, 96)
       : undefined;
+  const nextCreationWs = typeof patch.defaultCreationWorkstream === 'string' && /^[a-z0-9][a-z0-9_-]{0,48}$/i.test(patch.defaultCreationWorkstream.trim())
+    ? patch.defaultCreationWorkstream.trim().toLowerCase()
+    : (base.defaultCreationWorkstream ?? 'douyin-ops');
   return {
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
     maxRoundsPerDay: num(patch.maxRoundsPerDay, base.maxRoundsPerDay, 1, 24),
@@ -75,6 +78,7 @@ export function sanitizeDiscoverySettings(
     pauseShare: patch.pauseShare !== undefined ? Boolean(patch.pauseShare) : base.pauseShare,
     pauseCreate: patch.pauseCreate !== undefined ? Boolean(patch.pauseCreate) : base.pauseCreate,
     pausePublish: patch.pausePublish !== undefined ? Boolean(patch.pausePublish) : base.pausePublish,
+    defaultCreationWorkstream: nextCreationWs,
     ...(nextPrivateTarget ? { privateShareTarget: nextPrivateTarget } : {}),
     sources,
   };

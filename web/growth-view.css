@@ -254,4 +254,8 @@ dialog#growth-detail { width: min(860px,94vw); }
 .disc-take, .disc-questions { margin: 0; font-size: 13px; line-height: 1.5; }
 .disc-facts { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--text-muted); }
 .disc-links { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; }
+.disc-creations { display: grid; gap: 6px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2, rgba(127,127,127,.07)); }
+.disc-creation-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+.disc-reason { color: var(--text-muted); }
+.disc-review-actions { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 .disc-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 4px; }

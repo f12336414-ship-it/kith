@@ -1,3 +1,5 @@
+import type { DatabaseSync } from 'node:sqlite';
+
 export const MIGRATION_V13_DISCOVERY_SQL = `
 CREATE TABLE IF NOT EXISTS discovery_source_cursors (
   source_key TEXT PRIMARY KEY,
@@ -102,3 +104,13 @@ CREATE TABLE IF NOT EXISTS discovery_feedback (
 CREATE INDEX IF NOT EXISTS idx_discovery_feedback_scope
   ON discovery_feedback(scope, created_at DESC);
 `;
+
+export function applyDiscoveryV14Migration(db: DatabaseSync): void {
+  const cols = new Set(
+    (db.prepare('PRAGMA table_info(discovery_deliveries);').all() as Array<{ name?: unknown }>).map((c) => String(c.name)),
+  );
+  for (const col of ['preview_path', 'preview_sha256', 'decision_status', 'decision_reason']) {
+    if (!cols.has(col)) db.exec(`ALTER TABLE discovery_deliveries ADD COLUMN ${col} TEXT;`);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_discovery_deliveries_task ON discovery_deliveries(task_id);`);
+}

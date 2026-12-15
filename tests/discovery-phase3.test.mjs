@@ -1,0 +1,253 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createDiscoveryRoutes } from '../dist/adapters/channels/web-routes-discovery.js';
+import { SettingsStore } from '../dist/adapters/config/settings-store.js';
+import { createDefaultDiscoveryCollectors } from '../dist/adapters/signals/discovery-collectors.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js';
+import { sanitizePublicText, normalizeAngleKey } from '../dist/domain/discovery/creation.js';
+import { MemoryService } from '../dist/domain/memory/memory-service.js';
+import { EventBus } from '../dist/kernel/event-bus.js';
+import { DiscoveryService } from '../dist/runtime/discovery-service.js';
+import { ProactiveEngine } from '../dist/runtime/proactive.js';
+import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { discoveryCardHtml } from '../web/growth-discovery.js';
+
+function withTempWs(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-disc-p3-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
+    });
+}
+
+test('Phase 3: Sanitization & normalization block secret/private leaks and deduplicate cosmetic angle changes', () => {
+  assert.equal(normalizeAngleKey('  Day2 · Demo! '), 'day2-demo');
+  assert.equal(normalizeAngleKey(''), 'default');
+
+  const dirty = '联系 alice@private.com 或 http://127.0.0.1:3190 读取 /home/fdl/kith/.env token=sk-secret123456789012 Bearer abcdefghij1234';
+  const clean = sanitizePublicText(dirty);
+  assert.doesNotMatch(clean, /alice@private\.com|127\.0\.0\.1:3190|\/home\/fdl|sk-secret123456|abcdefghij1234/);
+});
+
+test('Phase 3: Deduplicated single creation task, previewOnly boundary, zero external writes, and natural chat handoff', async () => {
+  await withTempWs(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store.memory, bus, false);
+    mem.init();
+    const settingsStore = new SettingsStore(ws);
+    settingsStore.update({
+      discovery: { ...DEFAULT_DISCOVERY_SETTINGS, enabled: true, pausePublish: true, defaultCreationWorkstream: 'douyin-ops' },
+    });
+    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals);
+    const proactive = new ProactiveEngine(store.proactive, mem, { async notify() {} }, bus);
+    const workstreams = new WorkstreamService({
+      memory: mem, artifacts: store.artifacts, tasks, proactive,
+      skills: { listSkills: () => [], readSkill: () => null },
+      workstreamRepo: store.workstreams, actionRepo: store.actions,
+      monitorRepo: store.monitors, subscriptionRepo: store.subscriptions, eventRepo: store.events,
+      eventBus: bus,
+    });
+    // Markdown says full mode, structured record starts as draft; pausePublish=true still restricts creation.
+    workstreams.createWorkstream({ slug: 'douyin-ops', title: '抖音运营', status: 'active', autonomy: 'draft', goal: 'AI 赛博人生短视频' });
+
+    try {
+      assert.equal(store.getSchemaVersion(), 14);
+      const batch = store.discovery.commitSourceBatch({
+        sourceKey: 'gh_ai', source: 'github', accountScope: 'public', enabled: true, ok: true,
+        checkedAt: '2026-12-15T04:00:00.000Z', nextRunAt: '2026-12-15T05:00:00.000Z',
+        items: [
+          {
+            source: 'github', accountScope: 'public', rawItemId: 'gh-7',
+            url: 'https://github.com/foo/plant-guard', canonicalUrl: 'https://github.com/foo/plant-guard',
+            entityKey: 'github:foo/plant-guard', title: 'foo/plant-guard', summary: 'Timelapse plant guard',
+            publishedAt: '2026-12-15T03:00:00.000Z',
+          },
+          {
+            source: 'hackernews', accountScope: 'public', rawItemId: 'hn-8',
+            url: 'https://github.com/foo/plant-guard', canonicalUrl: 'https://github.com/foo/plant-guard',
+            entityKey: 'github:foo/plant-guard', title: 'Show HN: Plant Guard', summary: 'HN discussion',
+            publishedAt: '2026-12-15T03:30:00.000Z',
+          },
+        ],
+      });
+      const discId = batch.affectedDiscoveryIds[0];
+      store.discovery.upsertResearch({
+        discoveryId: discId, score: 85, creationEligible: true,
+        kithTake: '当一天赛博园丁，测试夜间缺水抗议动画。联系 bob@secret.org Bearer secrettoken12345',
+        facts: ['支持定时拍延时 + 叶片识别', '私聊地址 http://127.0.0.1:3190/admin 不可泄露'],
+        openQuestions: ['夜间低光照误判未见作者实测'],
+      });
+
+      const svc = new DiscoveryService({
+        repo: store.discovery,
+        getSettings: () => settingsStore.get().discovery,
+        collectors: createDefaultDiscoveryCollectors(),
+        messageRepo: store.messages,
+        eventBus: bus,
+        getWorkstreamAutonomy: (s) => store.workstreams.getBySlug(s)?.autonomy,
+        dispatchCreationTask: (input) => tasks.dispatchTask(input),
+        hashArtifact: (rel) => store.artifacts.hashArtifact?.(rel) ?? null,
+      });
+
+      // Clicking/calling twice + auto-handoff creates ONLY 1 task and 1 delivery.
+      const first = svc.handoffToCreation({ discoveryId: discId });
+      const second = svc.handoffToCreation({ discoveryId: discId });
+      const auto = svc.dispatchAutoCreationHandoffs();
+      assert.equal(first.deduplicated, false);
+      assert.equal(second.deduplicated, true);
+      assert.equal(second.taskId, first.taskId);
+      assert.equal(auto.length, 0, 'already created for (discId, douyin-ops), auto sweep skips');
+      assert.equal(store.discovery.listDeliveries({ discoveryId: discId, destinationKind: 'workstream_creation' }).length, 1);
+
+      // Even natural-language "做成视频" hits same dedupe key instead of duplicating.
+      store.messages.append({
+        id: 'discovery-share-1', sessionId: 's', scopeId: 'main', role: 'assistant',
+        content: `推荐 [发现编号: ${discId}]`, createdAt: new Date().toISOString(),
+      });
+      const chatRes = svc.resolveChatContext('做成视频');
+      assert.ok(chatRes && chatRes.includes(first.taskId));
+      assert.equal(store.tasks.list(20).filter((t) => t.title.includes('发现选题')).length, 1);
+
+      // Verify strict preview-only & public-only constraints in dispatched task payload, plus zero external actions.
+      const task = store.tasks.getById(first.taskId);
+      assert.equal(task.sideEffect, false);
+      assert.equal(task.scopeId, 'ws:douyin-ops');
+      const payload = JSON.parse(task.payloadJson);
+      assert.equal(payload.autonomyLimit, 'draft');
+      assert.equal(payload.previewOnly, true);
+      assert.doesNotMatch(JSON.stringify(payload.publicBrief), /bob@secret\.org|secrettoken12345|127\.0\.0\.1:3190/);
+      assert.match(payload.publicBrief.objective, /https:\/\/github\.com\/foo\/plant-guard/);
+      assert.equal(store.actions.listRecent({}).length, 0);
+    } finally {
+      workstreams.dispose();
+      proactive.dispose();
+      store.close();
+    }
+  });
+});
+
+test('Phase 3: Preview hash consistency, select/revise/reject retention, and HTTP review endpoint', async () => {
+  await withTempWs(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals);
+    const settingsStore = new SettingsStore(ws);
+
+    try {
+      const batch = store.discovery.commitSourceBatch({
+        sourceKey: 'gh_ai', source: 'github', accountScope: 'public', enabled: true, ok: true,
+        checkedAt: '2026-12-15T04:00:00.000Z', nextRunAt: '2026-12-15T05:00:00.000Z',
+        items: [{
+          source: 'github', accountScope: 'public', rawItemId: 'vid-1',
+          url: 'https://github.com/demo/vid-1', canonicalUrl: 'https://github.com/demo/vid-1',
+          entityKey: 'github:demo/vid-1', title: 'Demo Video Topic', summary: 'Visual repo',
+        }],
+      });
+      const discId = batch.affectedDiscoveryIds[0];
+      store.discovery.upsertResearch({ discoveryId: discId, score: 80, creationEligible: true, facts: ['Verified demo'] });
+
+      const svc = new DiscoveryService({
+        repo: store.discovery,
+        getSettings: () => settingsStore.get().discovery,
+        collectors: createDefaultDiscoveryCollectors(),
+        getWorkstreamAutonomy: () => 'draft',
+        dispatchCreationTask: (input) => tasks.dispatchTask(input),
+        hashArtifact: (rel) => store.artifacts.hashArtifact?.(rel) ?? null,
+      });
+      const routes = createDiscoveryRoutes({
+        getSettings: () => svc.getSettings(),
+        listDiscoveries: (q) => svc.listDiscoveries(q),
+        getDiscovery: (x) => svc.getDiscovery(x),
+        listCursors: () => svc.listCursors(),
+        collectDueSources: (n, k) => svc.collectDueSources(n, k),
+        handoffToCreation: (i) => svc.handoffToCreation(i),
+        reviewCreationDelivery: (i) => svc.reviewCreationDelivery(i),
+      });
+      const call = async (method, urlPath, body) => {
+        let code = 0, payload;
+        await routes.handle({
+          method, url: new URL(`http://127.0.0.1:3190${urlPath}`),
+          readJson: async () => body ?? {}, sendJson: (s, d) => { code = s; payload = d; },
+        });
+        return { code, payload };
+      };
+
+      const created = await call('POST', `/api/discovery/${discId}/create`, {});
+      assert.equal(created.code, 200);
+      const del1 = created.payload.delivery;
+      const task1Id = created.payload.taskId;
+
+      // Simulate creation worker producing a local preview video + markdown script.
+      const relVideo = store.artifacts.offloadArtifactBinary(task1Id, 'preview.mp4', Buffer.from('video-bytes-v1'));
+      const receipt1 = {
+        taskId: task1Id, scopeId: 'ws:douyin-ops', status: 'done',
+        summary: '本地预览已完成', finishedAt: new Date().toISOString(),
+      };
+      const rawOut = `成片预览：[preview.mp4](/api/artifacts?path=${encodeURIComponent(relVideo)}&raw=1)`;
+      assert.equal(svc.onTaskCompleted(receipt1, rawOut), true);
+
+      const detail1 = svc.getDiscovery(discId);
+      const dRow1 = detail1.deliveries[0];
+      assert.equal(dRow1.decisionStatus, 'awaiting_review');
+      assert.equal(dRow1.previewPath, relVideo);
+      assert.ok(dRow1.previewSha256 && dRow1.previewSha256.length === 64);
+
+      // Mismatched expectedSha256 MUST fail with HTTP 409.
+      await assert.rejects(
+        call('POST', `/api/discovery/deliveries/${del1.id}/review`, { action: 'select', expectedSha256: 'deadbeef' }),
+        (e) => e.statusCode === 409,
+      );
+
+      // Request revision with reason -> preserves reason + spawns new rev2 task carrying that reason!
+      const rev = await call('POST', `/api/discovery/deliveries/${del1.id}/review`, {
+        action: 'revise', reason: '开头前3秒节奏太慢，直接上实机画面 <script>1</script>',
+      });
+      assert.equal(rev.code, 200);
+      assert.equal(rev.payload.delivery.decisionStatus, 'revision_requested');
+      assert.match(rev.payload.delivery.decisionReason, /节奏太慢/);
+      assert.ok(rev.payload.revision?.taskId && rev.payload.revision.taskId !== task1Id);
+
+      const task2 = store.tasks.getById(rev.payload.revision.taskId);
+      assert.match(JSON.parse(task2.payloadJson).publicBrief.revisionReason, /节奏太慢/);
+
+      // Complete rev2, select matching SHA -> succeeds; then verify UI card renders safely.
+      const del2 = rev.payload.revision.delivery;
+      const relVid2 = store.artifacts.offloadArtifactBinary(task2.id, 'preview-v2.mp4', Buffer.from('video-bytes-v2'));
+      svc.onTaskCompleted(
+        { taskId: task2.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'v2 ok', finishedAt: new Date().toISOString() },
+        `预览 /api/artifacts?path=${encodeURIComponent(relVid2)}&raw=1`,
+      );
+      const sha2 = svc.getDiscovery(discId).deliveries.find((x) => x.id === del2.id).previewSha256;
+      const sel = await call('POST', `/api/discovery/deliveries/${del2.id}/review`, {
+        action: 'select', expectedSha256: sha2,
+      });
+      assert.equal(sel.code, 200);
+      assert.equal(sel.payload.delivery.decisionStatus, 'selected');
+
+      // Also test reject preserves decisionStatus='rejected' and reason.
+      const third = svc.handoffToCreation({ discoveryId: discId, angleKey: 'alt-angle' });
+      const rej = await call('POST', `/api/discovery/deliveries/${third.delivery.id}/review`, {
+        action: 'reject', reason: '画风不合适',
+      });
+      assert.equal(rej.code, 200);
+      assert.equal(rej.payload.delivery.decisionStatus, 'rejected');
+      assert.equal(rej.payload.delivery.decisionReason, '画风不合适');
+
+      // UI card escapes decisionReason and renders preview link + SHA.
+      const card = discoveryCardHtml(svc.getDiscovery(discId), 0);
+      assert.doesNotMatch(card, /<script>/);
+      assert.match(card, /查看本地预览/);
+      assert.match(card, /已选定版本/);
+      assert.match(card, /画风不合适/);
+    } finally {
+      store.close();
+    }
+  });
+});

@@ -9,6 +9,7 @@ export type DiscoveryStatus =
   | 'dismissed';
 
 export type DiscoveryDestinationKind = 'main_chat' | 'private_im' | 'workstream_creation';
+export type DiscoveryCreationDecision = 'awaiting_review' | 'selected' | 'revision_requested' | 'rejected';
 
 export type DiscoveryFeedbackScope = 'user' | 'kith' | 'audience:douyin' | 'audience:x' | (string & {});
 
@@ -49,25 +50,15 @@ export interface DiscoverySettings {
   pauseCreate: boolean;
   pausePublish: boolean;
   privateShareTarget?: string;
+  defaultCreationWorkstream?: string;
   sources: DiscoverySourceConfig[];
 }
 
 export const DEFAULT_DISCOVERY_SETTINGS: DiscoverySettings = {
-  enabled: false,
-  maxRoundsPerDay: 4,
-  maxRoundMinutes: 10,
-  maxScreenItemsPerRound: 30,
-  maxDeepReadPerRound: 3,
-  maxSharesPerDay: 3,
-  quietHoursStart: '22:00',
-  quietHoursEnd: '08:00',
-  timezone: 'Asia/Shanghai',
-  paidApisEnabled: false,
-  pauseCollect: false,
-  pauseShare: false,
-  pauseCreate: false,
-  pausePublish: true,
-  sources: [],
+  enabled: false, maxRoundsPerDay: 4, maxRoundMinutes: 10, maxScreenItemsPerRound: 30,
+  maxDeepReadPerRound: 3, maxSharesPerDay: 3, quietHoursStart: '22:00', quietHoursEnd: '08:00',
+  timezone: 'Asia/Shanghai', paidApisEnabled: false, pauseCollect: false, pauseShare: false,
+  pauseCreate: false, pausePublish: true, defaultCreationWorkstream: 'douyin-ops', sources: [],
 };
 
 export interface DiscoverySourceItemInput {
@@ -135,6 +126,10 @@ export interface DiscoveryDeliveryRecord {
   messageId?: string;
   taskId?: string;
   externalId?: string;
+  previewPath?: string;
+  previewSha256?: string;
+  decisionStatus?: DiscoveryCreationDecision;
+  decisionReason?: string;
   error?: string;
   createdAt: string;
   updatedAt: string;
@@ -238,6 +233,10 @@ export interface UpdateDeliveryPatch {
   messageId?: string;
   taskId?: string;
   externalId?: string;
+  previewPath?: string;
+  previewSha256?: string;
+  decisionStatus?: DiscoveryCreationDecision;
+  decisionReason?: string;
   error?: string;
 }
 
@@ -257,6 +256,8 @@ export interface DiscoveryRepo {
   listCursors(): DiscoverySourceCursorRecord[];
   upsertCursor(input: { sourceKey: string; source: DiscoverySourceKind; accountScope: string; enabled?: boolean; nextRunAt: string; configJson?: string }): DiscoverySourceCursorRecord;
   reserveDelivery(input: ReserveDeliveryInput): { record: DiscoveryDeliveryRecord; deduplicated: boolean };
+  getDelivery(id: string): DiscoveryDeliveryRecord | null;
+  findDeliveryByTaskId(taskId: string): DiscoveryDeliveryRecord | null;
   updateDelivery(id: string, patch: UpdateDeliveryPatch): DiscoveryDeliveryRecord | null;
   listDeliveries(opts?: { discoveryId?: string; destinationKind?: DiscoveryDestinationKind; sinceIso?: string; limit?: number }): DiscoveryDeliveryRecord[];
   countSharesSince(sinceIso: string): number;

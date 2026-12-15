@@ -13,6 +13,34 @@ const STATUS_LABEL = {
   candidate: '候选', researching: '研究中', ready: '已就绪',
   shared: '已精选', archived: '已归档', dismissed: '已忽略',
 };
+const CREATION_STATUS = {
+  awaiting_review: '待审预览', selected: '已选定版本', revision_requested: '已要求修改', rejected: '已拒绝',
+};
+
+function renderCreationDeliveries(deliveries = []) {
+  const list = deliveries.filter((del) => del.destinationKind === 'workstream_creation');
+  if (!list.length) return '';
+  return `<div class="disc-creations">${list.map((del) => {
+    const label = CREATION_STATUS[del.decisionStatus] || (del.status === 'failed' ? '失败' : '制作中');
+    const previewHref = del.previewPath ? `/api/artifacts?path=${encodeURIComponent(del.previewPath)}&raw=1` : '';
+    const shortSha = del.previewSha256 ? del.previewSha256.slice(0, 8) : '';
+    const reasonHtml = del.decisionReason ? `<span class="disc-reason">理由：${esc(del.decisionReason)}</span>` : '';
+    const errHtml = !del.decisionReason && del.error ? `<span class="disc-reason">异常：${esc(del.error)}</span>` : '';
+    const reviewBtns = del.decisionStatus === 'awaiting_review'
+      ? `<span class="disc-review-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-review="select" data-delivery-id="${esc(del.id)}" data-sha="${esc(del.previewSha256 || '')}">选定此预览</button>
+          <button type="button" class="btn btn-sm" data-review="revise" data-delivery-id="${esc(del.id)}">提修改意见</button>
+          <button type="button" class="btn btn-sm" data-review="reject" data-delivery-id="${esc(del.id)}">拒绝</button>
+        </span>` : '';
+    return `<div class="disc-creation-row">
+      <span class="disc-badge">${esc(del.destinationTarget)} · ${esc(label)}</span>
+      ${del.angleKey ? `<small class="muted">角度:${esc(del.angleKey)}</small>` : ''}
+      ${previewHref ? `<a href="${previewHref}" target="_blank" rel="noopener noreferrer">查看本地预览 ↗</a>` : ''}
+      ${shortSha ? `<code class="disc-id">#${esc(shortSha)}</code>` : ''}
+      ${reasonHtml}${errHtml}${reviewBtns}
+    </div>`;
+  }).join('')}</div>`;
+}
 
 export function discoverySourceSummary(cursors = []) {
   if (!cursors.length) return '<span class="muted">暂无配置信息源，可在下方「探索设置」启用 GitHub / Hacker News / RSS。</span>';
@@ -26,6 +54,7 @@ export function discoverySourceSummary(cursors = []) {
 export function discoveryCardHtml(detail, index = 0) {
   const d = detail?.discovery ?? detail ?? {};
   const items = Array.isArray(detail?.items) ? detail.items : [];
+  const deliveries = Array.isArray(detail?.deliveries) ? detail.deliveries : [];
   const links = items.map((i) => ({ label: i.source || 'link', url: safeUrl(i.canonicalUrl || i.url) })).filter((l) => l.url);
   const facts = Array.isArray(d.facts) ? d.facts : [];
   const questions = Array.isArray(d.openQuestions) ? d.openQuestions : [];
@@ -49,9 +78,10 @@ export function discoveryCardHtml(detail, index = 0) {
     ${facts.length ? `<ul class="disc-facts">${facts.slice(0, 3).map((f) => `<li>${esc(f)}</li>`).join('')}</ul>` : ''}
     ${questions.length ? `<p class="disc-questions">待核实：${esc(questions.slice(0, 2).join('；'))}</p>` : ''}
     ${links.length ? `<div class="disc-links">${links.slice(0, 4).map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.label.toUpperCase())} 原链 ↗</a>`).join('')}</div>` : ''}
+    ${renderCreationDeliveries(deliveries)}
     <div class="disc-actions">
       <button type="button" class="btn btn-sm" data-fb="dig_deeper">继续挖</button>
-      <button type="button" class="btn btn-sm" data-fb="make_video">做成视频</button>
+      <button type="button" class="btn btn-sm" data-create="make_video">做成视频</button>
       <button type="button" class="btn btn-sm" data-fb="bookmark">收藏</button>
       <button type="button" class="btn btn-sm" data-fb="more">多看这类</button>
       <button type="button" class="btn btn-sm" data-fb="less">少看这类</button>
@@ -87,6 +117,7 @@ export function initGrowthDiscovery({ api, showToast, refreshStatus }) {
             <button type="button" class="btn btn-sm" id="disc-share-now">精选推荐</button>
             <button type="button" class="btn btn-sm" id="disc-pause-collect">${s.pauseCollect ? '恢复采集' : '暂停采集'}</button>
             <button type="button" class="btn btn-sm" id="disc-pause-share">${s.pauseShare ? '恢复私享' : '暂停私享'}</button>
+            <button type="button" class="btn btn-sm" id="disc-pause-create">${s.pauseCreate ? '恢复创作' : '暂停创作'}</button>
             <button type="button" class="btn btn-sm" id="disc-toggle-settings">${state.showSettings ? '收起设置' : '探索设置'}</button>
           </div>
         </div>
@@ -98,6 +129,7 @@ export function initGrowthDiscovery({ api, showToast, refreshStatus }) {
           <label>每日最多轮次 <input type="number" name="maxRoundsPerDay" min="1" max="24" value="${Number(s.maxRoundsPerDay ?? 4)}" /></label>
           <label>安静开始 <input type="time" name="quietHoursStart" value="${esc(s.quietHoursStart || '22:00')}" /></label>
           <label>安静结束 <input type="time" name="quietHoursEnd" value="${esc(s.quietHoursEnd || '08:00')}" /></label>
+          <label>默认创作工位 <input type="text" name="defaultCreationWorkstream" value="${esc(s.defaultCreationWorkstream || 'douyin-ops')}" /></label>
           <label>本人私聊渠道 <select name="privateShareTarget">${targetOpts}</select></label>
           <label class="disc-sources-edit">信息源 JSON <textarea name="sources" rows="3" spellcheck="false">${esc(JSON.stringify(s.sources || [], null, 2))}</textarea></label>
           <div><button type="submit" class="btn btn-primary btn-sm">保存探索设置</button></div>
@@ -136,6 +168,11 @@ export function initGrowthDiscovery({ api, showToast, refreshStatus }) {
       await api('/api/discovery/settings', { method: 'PUT', body: JSON.stringify({ pauseShare: !s.pauseShare }) });
       await refresh();
     };
+    const pcrBtn = document.getElementById('disc-pause-create');
+    if (pcrBtn) pcrBtn.onclick = async () => {
+      await api('/api/discovery/settings', { method: 'PUT', body: JSON.stringify({ pauseCreate: !s.pauseCreate }) });
+      await refresh();
+    };
     const cfgToggle = document.getElementById('disc-toggle-settings');
     if (cfgToggle) cfgToggle.onclick = () => { state.showSettings = !state.showSettings; render(); };
 
@@ -154,6 +191,7 @@ export function initGrowthDiscovery({ api, showToast, refreshStatus }) {
           maxRoundsPerDay: Number(form.maxRoundsPerDay.value),
           quietHoursStart: form.quietHoursStart.value,
           quietHoursEnd: form.quietHoursEnd.value,
+          defaultCreationWorkstream: form.defaultCreationWorkstream.value,
           privateShareTarget: form.privateShareTarget.value,
           sources,
         }),
@@ -172,6 +210,41 @@ export function initGrowthDiscovery({ api, showToast, refreshStatus }) {
             method: 'POST', body: JSON.stringify({ kind: btn.dataset.fb }),
           });
           showToast(res?.taskId ? `已派发研究任务 ${res.taskId}` : '已记录反馈偏好');
+          await refresh();
+        } finally { btn.disabled = false; }
+      };
+    });
+
+    root.querySelectorAll('.disc-card [data-create]').forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.closest('.disc-card')?.dataset.discId;
+        if (!id) return;
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/discovery/${encodeURIComponent(id)}/create`, { method: 'POST', body: '{}' });
+          showToast(res?.deduplicated ? `已存在创作任务 ${res.taskId || ''}（未重复建单）` : `已转交创作工位 (${res?.taskId || 'queued'})`);
+          await refresh();
+        } finally { btn.disabled = false; }
+      };
+    });
+
+    root.querySelectorAll('.disc-card [data-review]').forEach((btn) => {
+      btn.onclick = async () => {
+        const deliveryId = btn.dataset.deliveryId;
+        const action = btn.dataset.review;
+        if (!deliveryId || !action) return;
+        let reason;
+        if (action === 'revise' || action === 'reject') {
+          reason = window.prompt(action === 'revise' ? '请输入具体修改意见：' : '请输入拒绝原因（可选）：') ?? '';
+          if (action === 'revise' && !reason.trim()) return;
+        }
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/discovery/deliveries/${encodeURIComponent(deliveryId)}/review`, {
+            method: 'POST',
+            body: JSON.stringify({ action, reason, expectedSha256: btn.dataset.sha || undefined }),
+          });
+          showToast(res?.revision?.taskId ? `已按意见派发修订任务 ${res.revision.taskId}` : '已保存审核结果');
           await refresh();
         } finally { btn.disabled = false; }
       };
