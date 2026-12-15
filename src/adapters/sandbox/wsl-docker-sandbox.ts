@@ -108,13 +108,11 @@ export class WslDockerSandbox implements SandboxPort {
     }
     const monScript = req.monitorScript;
     if (monScript) {
-      if (monScript.runner === 'node') {
-        createArgs.push('-w', '/work', image, 'node', ...(monScript.path.endsWith('.mjs') ? ['--input-type=module'] : []), '-');
-      } else if (monScript.runner === 'python3') {
-        createArgs.push('-w', '/work', image, 'python3', '-');
-      } else {
-        createArgs.push('-w', '/work', image, 'sh', '-s');
-      }
+      const runner = monScript.runner === 'python3' ? 'python3' : monScript.runner === 'sh' ? 'sh' : 'node';
+      const ext = runner === 'python3' ? 'py' : runner === 'sh' ? 'sh'
+        : monScript.path.endsWith('.mjs') ? 'mjs' : monScript.path.endsWith('.cjs') ? 'cjs' : 'js';
+      const tmpFile = `/tmp/kith-mon.${ext}`;
+      createArgs.push('-w', '/work', image, 'sh', '-c', `cat > ${tmpFile} && exec ${runner} ${tmpFile}`);
     } else {
       createArgs.push('-w', '/work', image, 'sh', '-s');
     }

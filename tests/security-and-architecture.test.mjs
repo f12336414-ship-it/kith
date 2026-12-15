@@ -3,6 +3,7 @@ import { createModelRoutes } from '../dist/adapters/channels/web-routes-models.j
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -301,6 +302,35 @@ test('WslDockerSandbox passes command via stdin without WSL host shell expansion
     assert.throws(() => resolveSafeSandboxWorkDir(ws, path.join(ws, 'secrets.env')), /sensitive/);
     assert.throws(() => resolveSafeSandboxWorkDir(ws, path.join(ws, 'kith.db')), /sensitive/);
     assert.equal(resolveSafeSandboxWorkDir(ws, 'tools/demo'), path.join(ws, 'tools', 'demo'));
+  });
+});
+
+test('WslDockerSandbox executes monitorScript via /tmp file so ESM entry guards trigger and stdout is emitted', async () => {
+  await withTempWs(async (ws) => {
+    const seen = [];
+    const sbx = new WslDockerSandbox();
+    sbx.docker = async (_distro, args, _signal, input = '') => {
+      seen.push({ args, input });
+      return { exitCode: 0, stdout: '{"ok":true,"events":[]}\n', stderr: '' };
+    };
+    const esmContent = "import { pathToFileURL } from 'node:url';\nif (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) console.log(JSON.stringify({ ok: true, events: [] }));\n";
+    for (const [ext, runner] of [['mjs', 'node'], ['py', 'python3'], ['sh', 'sh']]) {
+      seen.length = 0;
+      await sbx.exec({
+        workDir: ws,
+        command: `node monitors/test.${ext}`,
+        allowNetwork: false,
+        monitorScript: { path: `monitors/test.${ext}`, sha256: 'abc', runner, content: esmContent },
+      });
+      const createCall = seen[0].args;
+      assert.equal(createCall.includes('--input-type=module'), false);
+      assert.deepEqual(createCall.slice(-3), ['sh', '-c', `cat > /tmp/kith-mon.${ext} && exec ${runner} /tmp/kith-mon.${ext}`]);
+      assert.equal(seen[1].input, `${esmContent}\n`);
+    }
+    const tmpMjs = path.join(ws, 'entry-guard.mjs');
+    fs.writeFileSync(tmpMjs, esmContent);
+    const out = execFileSync(process.execPath, [tmpMjs], { encoding: 'utf8' }).trim();
+    assert.equal(out, '{"ok":true,"events":[]}');
   });
 });
 
