@@ -1,5 +1,5 @@
 import type { InternalToolHandlers, ToolExecutionContext } from '../contracts/ports.js';
-import type { DiscoveryRepo } from '../contracts/discovery-types.js';
+import type { DiscoveryRepo } from '../contracts/discovery-repo.js';
 import { workstreamScopeId } from '../contracts/context-types.js';
 import { projectSlug } from '../kernel/project-slug.js';
 
@@ -22,6 +22,11 @@ export function createDiscoveryToolHandlers(
       const discovery = discoveryRepo.upsertResearch(input);
       return { ok: Boolean(discovery), discovery };
     },
-    ...(applyFeedback ? { discoveryFeedback: applyFeedback } : {}),
+    ...(applyFeedback
+      ? {
+          // Model/MCP tool invocations must NEVER forge human 'user' feedback scope; force 'kith'.
+          discoveryFeedback: (input, ctx) => applyFeedback({ ...input, scope: 'kith' }, ctx),
+        }
+      : {}),
   };
 }

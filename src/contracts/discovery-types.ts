@@ -9,7 +9,8 @@ export type DiscoveryStatus =
   | 'dismissed';
 
 export type DiscoveryDestinationKind = 'main_chat' | 'private_im' | 'workstream_creation';
-export type DiscoveryCreationDecision = 'awaiting_review' | 'selected' | 'revision_requested' | 'rejected';
+export type DiscoveryCreationDecision = 'awaiting_review' | 'script_ready' | 'selected' | 'revision_requested' | 'rejected';
+export type DiscoveryRoundBucket = 'known' | 'followLeads' | 'serendipity';
 
 export type DiscoveryFeedbackScope = 'user' | 'kith' | 'audience:douyin' | 'audience:x' | (string & {});
 
@@ -58,7 +59,7 @@ export const DEFAULT_DISCOVERY_SETTINGS: DiscoverySettings = {
   enabled: false, maxRoundsPerDay: 4, maxRoundMinutes: 10, maxScreenItemsPerRound: 30,
   maxDeepReadPerRound: 3, maxSharesPerDay: 3, quietHoursStart: '22:00', quietHoursEnd: '08:00',
   timezone: 'Asia/Shanghai', paidApisEnabled: false, pauseCollect: false, pauseShare: false,
-  pauseCreate: false, pausePublish: true, defaultCreationWorkstream: 'douyin-ops', sources: [],
+  pauseCreate: false, pausePublish: true, sources: [],
 };
 
 export interface DiscoverySourceItemInput {
@@ -128,6 +129,8 @@ export interface DiscoveryDeliveryRecord {
   externalId?: string;
   previewPath?: string;
   previewSha256?: string;
+  previewKind?: 'video' | 'image' | 'script' | 'other';
+  clientKey?: string;
   decisionStatus?: DiscoveryCreationDecision;
   decisionReason?: string;
   error?: string;
@@ -165,15 +168,21 @@ export interface DiscoverySourceCursorRecord {
   lastCheckedAt?: string;
   lastSuccessAt?: string;
   lastError?: string;
+  gaps?: string[];
+  paginationJson?: string;
+  gapReason?: string;
   nextRunAt: string;
   updatedAt: string;
 }
 
 export interface DiscoveryCollectBatch {
   ok: boolean;
+  skipped?: boolean;
   items: DiscoverySourceItemInput[];
   cursor?: string;
   etag?: string;
+  gaps?: string[];
+  paginationJson?: string;
   gap?: string;
   error?: string;
 }
@@ -185,12 +194,28 @@ export interface CommitDiscoveryBatchInput {
   enabled?: boolean;
   configJson?: string;
   ok: boolean;
+  skipped?: boolean;
   checkedAt: string;
   nextRunAt: string;
   cursor?: string;
   etag?: string;
+  gaps?: string[];
+  paginationJson?: string | null;
+  gapReason?: string | null;
   error?: string;
   items: DiscoverySourceItemInput[];
+}
+
+export interface DiscoveryRoundRecord {
+  id: string;
+  dayKey: string;
+  timezone: string;
+  startedAt: string;
+  deadlineAt: string;
+  usedCount: number;
+  buckets: DiscoveryRoundBucket[];
+  status: 'active' | 'completed' | 'expired';
+  updatedAt: string;
 }
 
 export interface CommitDiscoveryBatchResult {
@@ -215,6 +240,7 @@ export interface UpsertDiscoveryResearchInput {
   status?: DiscoveryStatus;
   shareEligible?: boolean;
   creationEligible?: boolean;
+  researchDeadlineAt?: string | null;
   bumpRevision?: boolean;
 }
 
@@ -226,6 +252,7 @@ export interface ReserveDeliveryInput {
   angleKey?: string;
   messageId?: string;
   taskId?: string;
+  clientKey?: string;
 }
 
 export interface UpdateDeliveryPatch {
@@ -235,37 +262,14 @@ export interface UpdateDeliveryPatch {
   externalId?: string;
   previewPath?: string;
   previewSha256?: string;
-  decisionStatus?: DiscoveryCreationDecision;
-  decisionReason?: string;
-  error?: string;
+  previewKind?: 'video' | 'image' | 'script' | 'other';
+  clientKey?: string | null;
+  decisionStatus?: DiscoveryCreationDecision | null;
+  decisionReason?: string | null;
+  error?: string | null;
 }
 
 export interface ShareTargetInfo {
   id: string;
   label: string;
-}
-
-export interface DiscoveryRepo {
-  commitSourceBatch(input: CommitDiscoveryBatchInput): CommitDiscoveryBatchResult;
-  listDiscoveries(query?: { status?: DiscoveryStatus; limit?: number }): DiscoveryRecord[];
-  getDiscovery(id: string): DiscoveryDetail | null;
-  upsertResearch(input: UpsertDiscoveryResearchInput): DiscoveryRecord | null;
-  recordFeedback(input: { discoveryId?: string; scope: DiscoveryFeedbackScope; kind: DiscoveryFeedbackKind; value?: number; note?: string; sourceKey?: string; createdAt?: string }): DiscoveryFeedbackRecord;
-  listFeedback(opts?: { scope?: string; limit?: number }): DiscoveryFeedbackRecord[];
-  getCursor(sourceKey: string): DiscoverySourceCursorRecord | null;
-  listCursors(): DiscoverySourceCursorRecord[];
-  upsertCursor(input: { sourceKey: string; source: DiscoverySourceKind; accountScope: string; enabled?: boolean; nextRunAt: string; configJson?: string }): DiscoverySourceCursorRecord;
-  reserveDelivery(input: ReserveDeliveryInput): { record: DiscoveryDeliveryRecord; deduplicated: boolean };
-  getDelivery(id: string): DiscoveryDeliveryRecord | null;
-  findDeliveryByTaskId(taskId: string): DiscoveryDeliveryRecord | null;
-  updateDelivery(id: string, patch: UpdateDeliveryPatch): DiscoveryDeliveryRecord | null;
-  deleteDelivery(id: string): void;
-  listDeliveries(opts?: { discoveryId?: string; destinationKind?: DiscoveryDestinationKind; sinceIso?: string; limit?: number }): DiscoveryDeliveryRecord[];
-  countSharesSince(sinceIso: string): number;
-  findDiscoveryByMessageId(messageId: string): DiscoveryDetail | null;
-}
-
-export interface DiscoveryCollectorPort {
-  readonly source: DiscoverySourceKind;
-  collect(config: DiscoverySourceConfig, state: DiscoverySourceCursorRecord | null): Promise<DiscoveryCollectBatch>;
 }

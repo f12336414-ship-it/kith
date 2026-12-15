@@ -55,10 +55,12 @@ export function isCreationCandidateReady(detail: DiscoveryDetail, targetSlug: st
   const d = detail.discovery;
   if (d.status === 'dismissed' || d.status === 'archived') return false;
   if (detail.items.length === 0 || d.score < minScore) return false;
-  const alreadyTargeted = detail.deliveries.some(
-    (del) => del.destinationKind === 'workstream_creation' && del.destinationTarget === targetSlug && del.decisionStatus !== 'rejected',
+  const alreadyTargetedDefault = detail.deliveries.some(
+    (del) => del.destinationKind === 'workstream_creation'
+      && del.destinationTarget === targetSlug
+      && (del.angleKey || 'default') === 'default',
   );
-  if (alreadyTargeted) return false;
+  if (alreadyTargetedDefault) return false;
   return Boolean(d.creationEligible || (d.sourceCount >= 2 && (d.facts.length > 0 || d.kithTake?.trim())));
 }
 
@@ -95,7 +97,19 @@ export function buildPublicCreationBrief(
   };
 }
 
-export function extractPreviewArtifactPath(rawOutput?: string, fallbackArtifactPath?: string): string | undefined {
+export function isOwnedCreationArtifact(relPath: string, expectedTaskId?: string): boolean {
+  const clean = relPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+  if (!clean.startsWith('artifacts/') || clean.includes('..')) return false;
+  const base = clean.split('/').pop()?.toLowerCase() ?? '';
+  if (!base || base === 'result.md' || base === 'receipt.md') return false;
+  const taskDirMatch = /^artifacts\/\d{4}-\d{2}\/(task_[a-zA-Z0-9_-]+)\//.exec(clean);
+  if (taskDirMatch && expectedTaskId && taskDirMatch[1] !== expectedTaskId) {
+    return false;
+  }
+  return true;
+}
+
+export function extractPreviewArtifactPath(rawOutput?: string, fallbackArtifactPath?: string, expectedTaskId?: string): string | undefined {
   const candidates: string[] = [];
   if (rawOutput) {
     const apiRe = /\/api\/artifacts\?[^\s)"']*path=([^&\s)"']+)/gi;
@@ -106,6 +120,8 @@ export function extractPreviewArtifactPath(rawOutput?: string, fallbackArtifactP
     const relRe = /\b(artifacts\/[a-zA-Z0-9._\u4e00-\u9fa5/-]+\.(?:mp4|webm|mov|m4v|png|jpg|jpeg|webp|md))\b/gi;
     while ((m = relRe.exec(rawOutput)) !== null) candidates.push(m[1]);
   }
+  if (fallbackArtifactPath?.trim()) candidates.push(fallbackArtifactPath.trim());
+  const owned = [...new Set(candidates)].filter((p) => isOwnedCreationArtifact(p, expectedTaskId));
   const rank = (p: string): number => {
     const ext = p.toLowerCase().split('.').pop() ?? '';
     if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) return 0;
@@ -113,10 +129,10 @@ export function extractPreviewArtifactPath(rawOutput?: string, fallbackArtifactP
     if (ext === 'md') return 2;
     return 3;
   };
-  if (candidates.length > 0) {
-    return candidates.sort((a, b) => rank(a) - rank(b))[0];
+  if (owned.length > 0) {
+    return owned.sort((a, b) => rank(a) - rank(b))[0];
   }
-  return fallbackArtifactPath?.trim() || undefined;
+  return undefined;
 }
 
 export function verifyPreviewMatch(expectedSha?: string, recordedSha?: string, liveSha?: string): { ok: boolean; reason?: string } {

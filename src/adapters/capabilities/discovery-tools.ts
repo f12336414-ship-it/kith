@@ -57,19 +57,19 @@ export function createDiscoveryToolSpecs(
     specs.push(
       defineTool(
         'kith_discovery_feedback',
-        'Record user preference or trigger follow-up action on a discovery item (more/less/bookmark/dismiss/block_source/dig_deeper).',
+        'Record agent (kith-scope) preference or trigger follow-up action on a discovery item (more/less/bookmark/dismiss/block_source/dig_deeper).',
         {
           discoveryId: { type: 'string', optional: true },
           kind: { type: 'enum', values: FEEDBACK_VALUES },
           note: { type: 'string', optional: true },
           sourceKey: { type: 'string', optional: true },
         },
-        (p) => fn({
+        (p, ctx) => fn({
           discoveryId: typeof p.discoveryId === 'string' ? p.discoveryId : undefined,
           kind: p.kind as DiscoveryFeedbackKind,
           note: typeof p.note === 'string' ? p.note : undefined,
           sourceKey: typeof p.sourceKey === 'string' ? p.sourceKey : undefined,
-        }),
+        }, ctx),
       ),
     );
   }

@@ -40,12 +40,22 @@ export interface ScopedArtifactInfo {
   kind: 'image' | 'video' | 'doc' | 'file';
 }
 
+export interface ArtifactInspectResult {
+  exists: boolean;
+  sizeBytes: number;
+  sha256: string;
+  kind: 'video' | 'image' | 'script' | 'other';
+  validMedia: boolean;
+  reason?: string;
+}
+
 export interface ArtifactStorePort {
   offloadArtifact(taskOrSessionId: string, filename: string, content: string): string;
   readArtifact(relPath: string): string | null;
   listScopedArtifacts(query: ArtifactListQuery): ScopedArtifactInfo[];
   readArtifactBinary(relPath: string): { contentType: string; data: Buffer } | null;
   hashArtifact?(relPath: string): string | null;
+  inspectArtifact?(relPath: string): ArtifactInspectResult | null;
 }
 
 export interface MessageSearchInput {

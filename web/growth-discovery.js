@@ -14,7 +14,7 @@ const STATUS_LABEL = {
   shared: '已精选', archived: '已归档', dismissed: '已忽略',
 };
 const CREATION_STATUS = {
-  awaiting_review: '待审预览', selected: '已选定版本', revision_requested: '已要求修改', rejected: '已拒绝',
+  awaiting_review: '待审预览', script_ready: '脚本就绪（待渲染预览）', selected: '已选定版本', revision_requested: '已要求修改', rejected: '已拒绝',
 };
 
 function renderCreationDeliveries(deliveries = []) {
@@ -129,7 +129,7 @@ export function initGrowthDiscovery({ api, showToast, refreshStatus }) {
           <label>每日最多轮次 <input type="number" name="maxRoundsPerDay" min="1" max="24" value="${Number(s.maxRoundsPerDay ?? 4)}" /></label>
           <label>安静开始 <input type="time" name="quietHoursStart" value="${esc(s.quietHoursStart || '22:00')}" /></label>
           <label>安静结束 <input type="time" name="quietHoursEnd" value="${esc(s.quietHoursEnd || '08:00')}" /></label>
-          <label>默认创作工位 <input type="text" name="defaultCreationWorkstream" value="${esc(s.defaultCreationWorkstream || 'douyin-ops')}" /></label>
+          <label>默认创作工位 <input type="text" name="defaultCreationWorkstream" value="${esc(s.defaultCreationWorkstream || '')}" placeholder="请填写目标创作工位 slug" /></label>
           <label>本人私聊渠道 <select name="privateShareTarget">${targetOpts}</select></label>
           <label class="disc-sources-edit">信息源 JSON <textarea name="sources" rows="3" spellcheck="false">${esc(JSON.stringify(s.sources || [], null, 2))}</textarea></label>
           <div><button type="submit" class="btn btn-primary btn-sm">保存探索设置</button></div>
@@ -241,20 +241,38 @@ export function initGrowthDiscovery({ api, showToast, refreshStatus }) {
       btn.onclick = () => {
         const deliveryId = btn.dataset.deliveryId;
         const action = btn.dataset.review;
-        if (!deliveryId || !action) return;
+        if (!deliveryId || !action || btn.disabled) return;
         let reason;
         if (action === 'revise' || action === 'reject') {
-          reason = window.prompt(action === 'revise' ? '请输入具体修改意见：' : '请输入拒绝原因（可选）：') ?? '';
-          if (action === 'revise' && !reason.trim()) return;
+          const entered = window.prompt(action === 'revise' ? '请输入具体修改意见：' : '请输入拒绝原因（可选）：');
+          if (entered === null) return;
+          reason = entered.trim();
+          if (action === 'revise' && !reason) {
+            showToast('请输入具体修改意见');
+            return;
+          }
         }
-        void runAction(async () => {
-          const res = await api(`/api/discovery/deliveries/${encodeURIComponent(deliveryId)}/review`, {
-            method: 'POST',
-            body: JSON.stringify({ action, reason, expectedSha256: btn.dataset.sha || undefined }),
-          });
-          showToast(res?.revision?.taskId ? `已按意见派发修订任务 ${res.revision.taskId}` : '已保存审核结果');
-          await refresh();
-        }, btn);
+        const row = btn.closest('.disc-creation-row');
+        const siblings = row ? [...row.querySelectorAll('[data-review]')] : [btn];
+        const clientKey = `${deliveryId}:${action}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+        void (async () => {
+          siblings.forEach((b) => { b.disabled = true; });
+          try {
+            const res = await api(`/api/discovery/deliveries/${encodeURIComponent(deliveryId)}/review`, {
+              method: 'POST',
+              body: JSON.stringify({ action, reason, expectedSha256: btn.dataset.sha || undefined, clientKey }),
+            });
+            showToast(res?.revision?.taskId ? `已按意见派发修订任务 ${res.revision.taskId}` : '已保存审核结果');
+            await refresh();
+          } catch (err) {
+            showToast(err?.message || '操作失败');
+            if (err?.status === 409 || /已处理|过期|冲突|刷新/.test(err?.message || '')) {
+              await refresh().catch(() => {});
+            }
+          } finally {
+            siblings.forEach((b) => { b.disabled = false; });
+          }
+        })();
       };
     });
   };

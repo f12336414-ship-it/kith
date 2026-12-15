@@ -150,7 +150,7 @@ async function bootstrap(): Promise<void> {
     messageRepo: storage.messages, eventBus, notifier, enqueuePrivateNotice: (o) => proactive.enqueuePrivateNotice(o),
     invalidateChatScope: (s) => invalidateChatScope?.(s),
     dispatchResearchTask: (input) => tasks.dispatchTask(input, undefined, { origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true }),
-    getWorkstreamAutonomy: (s) => storage.workstreams.getBySlug(s)?.autonomy, hashArtifact: (rel) => storage.artifacts.hashArtifact?.(rel) ?? null,
+    getWorkstreamAutonomy: (s) => storage.workstreams.getBySlug(s)?.autonomy, hashArtifact: (rel) => storage.artifacts.hashArtifact?.(rel) ?? null, inspectArtifact: (rel) => storage.artifacts.inspectArtifact?.(rel) ?? null,
     isSystemBusy: () => storage.tasks.listProgressTasks().length > 0 || isChatBusy(),
   });
   const internalToolSpecs = createInternalToolSpecs(
@@ -158,7 +158,7 @@ async function bootstrap(): Promise<void> {
       workspaceDir: WORKSPACE_DIR, workstreams, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller), reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
       email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions,
-      discoveryRepo: storage.discovery, discoveryFeedback: (i) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'user' }) }),
+      discoveryRepo: storage.discovery, discoveryFeedback: (i, _ctx) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'kith' }) }),
       recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     }),
@@ -237,7 +237,7 @@ async function bootstrap(): Promise<void> {
   taskLane.kick();
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); }); signalWatcher.start();
-  const stopJobs = startBackgroundJobs(eventBus, proactive, workstreamRuntime, storage, discovery);
+  const stopJobs = startBackgroundJobs(eventBus, proactive, workstreamRuntime, storage, discovery, () => storage.schedulerControl.getControlState().state === 'stopped');
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
   routes.push(
     createChatTaskRoutes({

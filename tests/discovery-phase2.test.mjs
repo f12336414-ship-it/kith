@@ -192,10 +192,12 @@ test('Phase 2: Multi-channel IM isolation (0 leakage), follow-up original eviden
       assert.match(hint, /MobileNetV3/);
       assert.match(hint, /https:\/\/github\.com\/demo\/plant-eye/);
 
-      // Single "少看这类" lowers score moderately (not -100 permanent lockout).
+      // Single "少看这类" in chat context is strictly read-only; explicit user feedback lowers score moderately (not -100 lockout).
       const beforeScore = svc.getDiscovery(id).discovery.score;
-      const lessReceipt = svc.resolveChatContext('少看这类');
-      assert.match(lessReceipt ?? '', /kind=less/);
+      const lessHint = svc.resolveChatContext('少看这类');
+      assert.match(lessHint ?? '', /只读意图提示/);
+      assert.equal(svc.getDiscovery(id).discovery.score, beforeScore);
+      svc.recordFeedback({ discoveryId: id, scope: 'user', kind: 'less' });
       const afterLess = svc.getDiscovery(id).discovery.score;
       assert.ok(afterLess < beforeScore && afterLess > -100);
 

@@ -222,7 +222,7 @@ async function api(url, opts = {}) {
   const res = await send();
   if (res.status === 401) await checkSession();
   const data = await parseJsonSafe(res);
-  if (!res.ok) throw new Error(data.error || res.statusText || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data.error || res.statusText || `HTTP ${res.status}`), { status: res.status });
   return data;
 }
 

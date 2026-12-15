@@ -60,9 +60,11 @@ export function sanitizeDiscoverySettings(
     : typeof patch.privateShareTarget === 'string' && patch.privateShareTarget.trim()
       ? patch.privateShareTarget.trim().slice(0, 96)
       : undefined;
-  const nextCreationWs = typeof patch.defaultCreationWorkstream === 'string' && /^[a-z0-9][a-z0-9_-]{0,48}$/i.test(patch.defaultCreationWorkstream.trim())
-    ? patch.defaultCreationWorkstream.trim().toLowerCase()
-    : (base.defaultCreationWorkstream ?? 'douyin-ops');
+  const nextCreationWs = patch.defaultCreationWorkstream === undefined
+    ? base.defaultCreationWorkstream
+    : typeof patch.defaultCreationWorkstream === 'string' && /^[a-z0-9][a-z0-9_-]{0,48}$/i.test(patch.defaultCreationWorkstream.trim())
+      ? patch.defaultCreationWorkstream.trim().toLowerCase()
+      : undefined;
   return {
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
     maxRoundsPerDay: num(patch.maxRoundsPerDay, base.maxRoundsPerDay, 1, 24),

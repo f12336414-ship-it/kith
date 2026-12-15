@@ -4,13 +4,52 @@ import type { DiscoveryService } from './discovery-service.js';
 import type { ProactiveEngine } from './proactive.js';
 import type { WorkstreamRuntime } from './workstream-runtime.js';
 
-export function startBackgroundJobs(bus: EventBusPort, proactive: ProactiveEngine, runtime: WorkstreamRuntime,
-  storage: { maintenance: MaintenancePort; archive: ArchivePort }, discovery?: DiscoveryService) {
+export type DiscoveryStageName = 'collect' | 'research' | 'share' | 'create';
+
+export function createDiscoveryTickRunner(
+  discovery: Pick<DiscoveryService, 'collectDueSources' | 'dispatchAutoResearchRound' | 'deliverSelectedShares' | 'dispatchAutoCreationHandoffs'>,
+  isStopped?: () => boolean,
+): () => Promise<Record<DiscoveryStageName, 'ok' | 'error' | 'skipped'>> {
+  const inFlight = new Set<DiscoveryStageName>();
+  const runStage = async (
+    stage: DiscoveryStageName,
+    fn: () => unknown,
+  ): Promise<'ok' | 'error' | 'skipped'> => {
+    if (isStopped?.() || inFlight.has(stage)) return 'skipped';
+    inFlight.add(stage);
+    try {
+      await fn();
+      return 'ok';
+    } catch {
+      console.warn(`[kith] Discovery stage "${stage}" deferred`);
+      return 'error';
+    } finally {
+      inFlight.delete(stage);
+    }
+  };
+  return async () => {
+    const collect = await runStage('collect', () => discovery.collectDueSources());
+    const research = await runStage('research', () => discovery.dispatchAutoResearchRound());
+    const share = await runStage('share', () => discovery.deliverSelectedShares());
+    const create = await runStage('create', () => discovery.dispatchAutoCreationHandoffs());
+    return { collect, research, share, create };
+  };
+}
+
+export function startBackgroundJobs(
+  bus: EventBusPort,
+  proactive: ProactiveEngine,
+  runtime: WorkstreamRuntime,
+  storage: { maintenance: MaintenancePort; archive: ArchivePort },
+  discovery?: DiscoveryService,
+  isStopped?: () => boolean,
+) {
   const check = () => void proactive.checkTransitionWindow().catch(() => console.warn('[kith] Wakeup deferred'));
   const subscriptions = [
-    bus.on('chat.done', ev => proactive.onChatTurnFinished(ev.content)),
+    bus.on('chat.done', (ev) => proactive.onChatTurnFinished(ev.content)),
     bus.on('task.completed', check),
   ];
+  const runDiscoveryTick = discovery ? createDiscoveryTickRunner(discovery, isStopped) : undefined;
   const maintenance = setInterval(() => {
     try {
       storage.maintenance.runMaintenance();
@@ -20,11 +59,7 @@ export function startBackgroundJobs(bus: EventBusPort, proactive: ProactiveEngin
   const ticks = setInterval(() => {
     check();
     void runtime.tickMonitors().catch(() => console.warn('[kith] Monitor tick deferred'));
-    void discovery?.collectDueSources()
-      .then(() => discovery?.dispatchAutoResearchRound())
-      .then(() => discovery?.deliverSelectedShares())
-      .then(() => discovery?.dispatchAutoCreationHandoffs())
-      .catch(() => console.warn('[kith] Discovery collect deferred'));
+    if (runDiscoveryTick) void runDiscoveryTick();
   }, 60_000);
   maintenance.unref();
   ticks.unref();

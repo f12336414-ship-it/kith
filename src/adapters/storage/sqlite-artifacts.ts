@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import type { ArtifactListQuery, ArtifactStorePort, ScopedArtifactInfo } from '../../contracts/ports.js';
+import type { ArtifactInspectResult, ArtifactListQuery, ArtifactStorePort, ScopedArtifactInfo } from '../../contracts/repo-ports.js';
 import { CHAT_ATTACHMENT_LIMITS } from '../../contracts/chat-attachment-policy.js';
 
 const MIME_BY_EXT = new Map<string, string>();
@@ -183,5 +183,39 @@ export class SqliteArtifactStore implements ArtifactStorePort {
     if (bin) return createHash('sha256').update(bin.data).digest('hex');
     const txt = this.readArtifact(relPath);
     return txt !== null ? createHash('sha256').update(txt).digest('hex') : null;
+  }
+
+  inspectArtifact(relPath: string): ArtifactInspectResult | null {
+    const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const candidate = path.resolve(path.dirname(this.dbPath), cleaned);
+    const root = path.resolve(this.artifactsDir);
+    if (!candidate.startsWith(root + path.sep) || !contained(root, candidate)) return null;
+    const st = fs.statSync(candidate);
+    if (!st.isFile()) return null;
+    const buf = fs.readFileSync(candidate);
+    const sha256 = createHash('sha256').update(buf).digest('hex');
+    const ext = path.extname(candidate).toLowerCase();
+    if (buf.length === 0) return { exists: true, sizeBytes: 0, sha256, kind: 'other', validMedia: false, reason: '产物文件为空' };
+    if (['.mp4', '.m4v', '.mov', '.webm'].includes(ext)) {
+      const valid = ext === '.webm'
+        ? buf.length >= 16 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3
+        : buf.length >= 16 && (
+          buf.subarray(4, 8).toString('ascii') === 'ftyp' ||
+          (ext === '.mov' && ['moov', 'mdat', 'wide'].includes(buf.subarray(4, 8).toString('ascii')))
+        );
+      return { exists: true, sizeBytes: buf.length, sha256, kind: 'video', validMedia: valid, ...(!valid ? { reason: '视频文件头无效，无法播放' } : {}) };
+    }
+    if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
+      const valid = ext === '.png'
+        ? buf.length >= 24 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+        : ext === '.webp'
+          ? buf.length >= 16 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP'
+          : buf.length >= 16 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+      return { exists: true, sizeBytes: buf.length, sha256, kind: 'image', validMedia: valid, ...(!valid ? { reason: '图片文件头无效' } : {}) };
+    }
+    if (ext === '.md' || ext === '.txt') {
+      return { exists: true, sizeBytes: buf.length, sha256, kind: 'script', validMedia: false };
+    }
+    return { exists: true, sizeBytes: buf.length, sha256, kind: 'other', validMedia: false, reason: '不支持作为预览媒体格式' };
   }
 }

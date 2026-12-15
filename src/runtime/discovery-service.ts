@@ -1,12 +1,11 @@
+import type { DiscoveryCollectorPort, DiscoveryRepo } from '../contracts/discovery-repo.js';
 import type {
   DiscoveryCollectBatch,
-  DiscoveryCollectorPort,
   DiscoveryDetail,
   DiscoveryFeedbackKind,
   DiscoveryFeedbackRecord,
   DiscoveryFeedbackScope,
   DiscoveryRecord,
-  DiscoveryRepo,
   DiscoverySettings,
   DiscoverySourceConfig,
   DiscoverySourceCursorRecord,
@@ -44,6 +43,7 @@ export interface DiscoveryServiceDeps {
   getWorkstreamAutonomy?: (slug: string) => string | undefined;
   dispatchCreationTask?: (input: DispatchTaskInput) => DispatchTaskResult;
   hashArtifact?: (relPath: string) => string | null;
+  inspectArtifact?: CreationDeps['inspectArtifact'];
 }
 
 export interface DiscoveryCollectSummary {
@@ -109,7 +109,7 @@ export class DiscoveryService {
     return resolveChatDiscoveryContext(this.shareDeps(), userText);
   }
 
-  handoffToCreation(input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string; revisionReason?: string }): CreationHandoffResult {
+  handoffToCreation(input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string; revisionReason?: string; clientKey?: string }): CreationHandoffResult {
     return handoffDiscoveryToCreation(this.creationDeps(), input);
   }
 
@@ -130,7 +130,7 @@ export class DiscoveryService {
     return recovered || created;
   }
 
-  reviewCreationDelivery(input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string }) {
+  reviewCreationDelivery(input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string; clientKey?: string }) {
     return reviewCreationDelivery(this.creationDeps(), input);
   }
 
@@ -153,6 +153,7 @@ export class DiscoveryService {
       getWorkstreamAutonomy: this.deps.getWorkstreamAutonomy,
       dispatchCreationTask: this.deps.dispatchCreationTask ?? this.deps.dispatchResearchTask,
       hashArtifact: this.deps.hashArtifact,
+      inspectArtifact: this.deps.inspectArtifact,
     };
   }
 
@@ -183,9 +184,8 @@ export class DiscoveryService {
       }
 
       const checkedAt = new Date(nowMs).toISOString();
-      const failures = batch.ok ? 0 : (state?.consecutiveFailures ?? 0) + 1;
-      const limit = Math.max(1, this.deps.getSettings().maxScreenItemsPerRound || 30);
-      const enriched = batch.items.slice(0, limit).map((item) => ({
+      const failures = batch.skipped ? (state?.consecutiveFailures ?? 0) : batch.ok ? 0 : (state?.consecutiveFailures ?? 0) + 1;
+      const enriched = batch.items.map((item) => ({
         ...item,
         accountScope: item.accountScope || accountScope,
         canonicalUrl: item.canonicalUrl ?? canonicalizeUrl(item.url),
@@ -194,13 +194,18 @@ export class DiscoveryService {
 
       const committed = this.deps.repo.commitSourceBatch({
         sourceKey: cfg.key, source: cfg.source, accountScope, enabled: cfg.enabled,
-        configJson: JSON.stringify(cfg), ok: batch.ok, checkedAt,
+        configJson: JSON.stringify(cfg), ok: batch.ok, skipped: batch.skipped, checkedAt,
         nextRunAt: this.nextIso(cfg, failures, batch.ok, nowMs),
-        cursor: batch.cursor, etag: batch.etag, error: batch.error, items: enriched,
+        cursor: batch.cursor, etag: batch.etag, gaps: batch.gaps,
+        paginationJson: batch.paginationJson ?? null, gapReason: batch.gap ?? null,
+        error: batch.error, items: enriched,
       });
 
       if (committed.affectedDiscoveryIds.length > 0) {
-        const personalFeedback = [...this.deps.repo.listFeedback({ scope: 'user', limit: 200 }), ...this.deps.repo.listFeedback({ scope: 'kith', limit: 100 })];
+        const blockedSynth = (this.deps.repo.listBlockedSourceKeys?.() ?? []).map((sourceKey, idx) => ({
+          id: `blk_${idx}`, scope: 'user' as const, kind: 'block_source' as const, value: 1, sourceKey, createdAt: checkedAt,
+        }));
+        const personalFeedback = [...this.deps.repo.listFeedback({ scope: 'user', limit: 200 }), ...this.deps.repo.listFeedback({ scope: 'kith', limit: 100 }), ...blockedSynth];
         for (const id of committed.affectedDiscoveryIds) {
           const detail = this.deps.repo.getDiscovery(id);
           if (!detail) continue;

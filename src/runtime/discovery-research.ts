@@ -1,7 +1,13 @@
-import type { DiscoveryDetail, DiscoveryRepo, DiscoverySettings } from '../contracts/discovery-types.js';
+import type { DiscoveryRepo } from '../contracts/discovery-repo.js';
+import type {
+  DiscoveryDetail,
+  DiscoveryRoundBucket,
+  DiscoveryRoundRecord,
+  DiscoverySettings,
+} from '../contracts/discovery-types.js';
 import type { DispatchTaskInput, DispatchTaskResult, TaskReceipt } from '../contracts/types.js';
 import { computeExplorationMix, selectCandidatesForResearchRound, type ExplorationBucket } from '../domain/discovery/scoring.js';
-import { localDayStartIso } from '../domain/discovery/sharing.js';
+import { localDayKey } from '../domain/discovery/sharing.js';
 
 export interface ResearchRoundDeps {
   repo: DiscoveryRepo;
@@ -41,70 +47,85 @@ export function dispatchAutoResearchRound(deps: ResearchRoundDeps, nowMs = Date.
   if (!deps.dispatchResearchTask) return { skippedReason: 'no_dispatcher' };
   if (deps.isSystemBusy?.()) return { skippedReason: 'busy' };
 
+  const nowIso = new Date(nowMs).toISOString();
+  deps.repo.releaseExpiredResearch?.(nowIso);
+
   const perRound = Math.max(1, settings.maxDeepReadPerRound || 3);
   const maxRounds = Math.max(1, settings.maxRoundsPerDay || 4);
-  const dayStartIso = localDayStartIso(new Date(nowMs), settings.timezone);
-  const cutoffIso = new Date(nowMs - 24 * 3_600_000).toISOString();
-  const feedback = deps.repo.listFeedback({ scope: 'kith', limit: 200 }).filter((f) => f.kind === 'dig_deeper');
-
-  const recentTriedIds = new Set(feedback.filter((f) => f.createdAt >= cutoffIso && f.discoveryId).map((f) => f.discoveryId!));
-  const rounds: Array<{ id: string; earliestMs: number; latestMs: number; buckets: ExplorationBucket[]; count: number }> = [];
-  const byRound = new Map<string, (typeof rounds)[number]>();
-
-  const autoSorted = [...feedback]
-    .filter((f) => f.createdAt >= dayStartIso && f.note?.startsWith('auto_round:'))
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-
-  for (const fb of autoSorted) {
-    const [, roundId = 'r1', rawBucket = 'known'] = fb.note!.split(':');
-    const bucket = (['known', 'followLeads', 'serendipity'].includes(rawBucket) ? rawBucket : 'known') as ExplorationBucket;
-    const ms = Date.parse(fb.createdAt) || nowMs;
-    let entry = byRound.get(roundId);
-    if (!entry) {
-      entry = { id: roundId, earliestMs: ms, latestMs: ms, buckets: [], count: 0 };
-      byRound.set(roundId, entry);
-      rounds.push(entry);
-    }
-    entry.earliestMs = Math.min(entry.earliestMs, ms);
-    entry.latestMs = Math.max(entry.latestMs, ms);
-    entry.buckets.push(bucket);
-    entry.count++;
-  }
-
+  const timezone = settings.timezone || 'Asia/Shanghai';
+  const dayKey = localDayKey(new Date(nowMs), timezone);
+  const rounds = (deps.repo.listRoundsByDay?.(dayKey) ?? []).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
   const last = rounds.at(-1);
-  const windowMs = Math.max(30 * 60_000, (settings.maxRoundMinutes || 10) * 60_000 * perRound);
-  let activeRound = last && last.count < perRound && nowMs - last.earliestMs <= windowMs ? last : undefined;
-  let roundId = activeRound?.id;
-  if (!roundId) {
+  const roundWindowMs = Math.max(60_000, (settings.maxRoundMinutes || 10) * 60_000 * perRound);
+
+  let activeRound: DiscoveryRoundRecord | undefined = last &&
+    last.status === 'active' &&
+    last.usedCount < perRound &&
+    Date.parse(last.deadlineAt) > nowMs
+    ? last
+    : undefined;
+
+  if (!activeRound) {
     if (rounds.length >= maxRounds) return { skippedReason: 'daily_cap' };
     const minGapMs = Math.floor((16 * 3_600_000) / maxRounds);
-    if (last && nowMs - last.latestMs < minGapMs) return { skippedReason: 'cooldown' };
-    roundId = `r${rounds.length + 1}`;
+    if (last && nowMs - Date.parse(last.updatedAt) < minGapMs) return { skippedReason: 'cooldown' };
+    const roundSeq = rounds.length + 1;
+    activeRound = {
+      id: `${dayKey}:r${roundSeq}`,
+      dayKey,
+      timezone,
+      startedAt: nowIso,
+      deadlineAt: new Date(nowMs + roundWindowMs).toISOString(),
+      usedCount: 0,
+      buckets: [],
+      status: 'active',
+      updatedAt: nowIso,
+    };
   }
 
-  const allFeedback = [...deps.repo.listFeedback({ scope: 'user', limit: 200 }), ...feedback];
-  const candidates = deps.repo.listDiscoveries({ status: 'candidate', limit: Math.max(40, settings.maxScreenItemsPerRound || 30) });
+  const cutoffIso = new Date(nowMs - 24 * 3_600_000).toISOString();
+  const kithFeedback = deps.repo.listFeedback({ scope: 'kith', limit: 200 });
+  const recentTriedIds = new Set(
+    kithFeedback.filter((f) => f.kind === 'dig_deeper' && f.createdAt >= cutoffIso && f.discoveryId).map((f) => f.discoveryId!),
+  );
+  const blockedSynth = (deps.repo.listBlockedSourceKeys?.() ?? []).map((sourceKey, idx) => ({
+    id: `blk_${idx}`, scope: 'user' as const, kind: 'block_source' as const, value: 1, sourceKey, createdAt: nowIso,
+  }));
+  const allFeedback = [...deps.repo.listFeedback({ scope: 'user', limit: 200 }), ...kithFeedback, ...blockedSynth];
+  const candidates = deps.repo.listDiscoveries({ status: 'candidate', limit: Math.max(80, settings.maxScreenItemsPerRound || 30) });
   const selected = selectCandidatesForResearchRound({ candidates, feedback: allFeedback, maxCount: perRound, excludeIds: recentTriedIds });
   if (selected.length === 0) return { skippedReason: 'no_candidates' };
 
   const mix = computeExplorationMix(perRound);
   const used = { known: 0, followLeads: 0, serendipity: 0 };
-  for (const b of activeRound?.buckets ?? []) used[b]++;
+  for (const b of activeRound.buckets) used[b]++;
   const pick = selected.find((s) => used[s.bucket] < mix[s.bucket]) ?? selected[0];
   const detail = deps.repo.getDiscovery(pick.record.id);
   if (!detail) return { skippedReason: 'no_candidates' };
 
   const res = deps.dispatchResearchTask(buildDiscoveryResearchTaskInput(detail, `disc-auto:${detail.discovery.id}:r${detail.discovery.revision}`));
+  const itemDeadline = new Date(nowMs + Math.max(5, settings.maxRoundMinutes || 10) * 60_000).toISOString();
+  const nextBuckets: DiscoveryRoundBucket[] = [...activeRound.buckets, pick.bucket];
+  const nextCount = activeRound.usedCount + 1;
+  deps.repo.upsertRound?.({
+    ...activeRound,
+    usedCount: nextCount,
+    buckets: nextBuckets,
+    status: nextCount >= perRound ? 'completed' : 'active',
+    updatedAt: nowIso,
+  });
   deps.repo.recordFeedback({
     discoveryId: detail.discovery.id, scope: 'kith', kind: 'dig_deeper', value: 1,
-    note: `auto_round:${roundId}:${pick.bucket}`, createdAt: new Date(nowMs).toISOString(),
+    note: `auto_round:${activeRound.id}:${pick.bucket}`, createdAt: nowIso,
   });
-  deps.repo.upsertResearch({ discoveryId: detail.discovery.id, status: 'researching' });
-  return { dispatched: { discoveryId: detail.discovery.id, taskId: res.task.id, roundId, bucket: pick.bucket } };
+  deps.repo.upsertResearch({ discoveryId: detail.discovery.id, status: 'researching', researchDeadlineAt: itemDeadline });
+  const shortRoundId = activeRound.id.split(':').pop() ?? activeRound.id;
+  return { dispatched: { discoveryId: detail.discovery.id, taskId: res.task.id, roundId: shortRoundId, bucket: pick.bucket } };
 }
 
 export function recoverFailedResearchTask(repo: DiscoveryRepo, receipt: TaskReceipt, taskPayloadJson?: string): boolean {
-  if (receipt.scopeId !== 'ws:discovery' || receipt.status !== 'failed' || !taskPayloadJson) return false;
+  if (receipt.scopeId !== 'ws:discovery' || !taskPayloadJson) return false;
+  if (receipt.status !== 'failed' && receipt.status !== 'cancelled' && receipt.status !== 'done') return false;
   let discoveryId: string | undefined;
   try {
     const parsed = JSON.parse(taskPayloadJson) as { discoveryId?: unknown };
@@ -114,7 +135,7 @@ export function recoverFailedResearchTask(repo: DiscoveryRepo, receipt: TaskRece
   const detail = repo.getDiscovery(discoveryId);
   if (!detail) return false;
   if (detail.discovery.status === 'researching' && detail.discovery.facts.length === 0 && !detail.discovery.kithTake?.trim()) {
-    repo.upsertResearch({ discoveryId, status: 'candidate' });
+    repo.upsertResearch({ discoveryId, status: 'candidate', researchDeadlineAt: null });
     return true;
   }
   return false;

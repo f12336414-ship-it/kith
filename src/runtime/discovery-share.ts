@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
+import type { DiscoveryRepo } from '../contracts/discovery-repo.js';
 import type {
   DiscoveryDetail,
   DiscoveryFeedbackKind,
   DiscoveryFeedbackRecord,
   DiscoveryFeedbackScope,
   DiscoveryRecord,
-  DiscoveryRepo,
   DiscoverySettings,
   ShareTargetInfo,
 } from '../contracts/discovery-types.js';
@@ -79,8 +79,12 @@ function extractItemSourceKey(repo: DiscoveryRepo, item: DiscoveryDetail['items'
 }
 
 export function recomputeDiscoveryScores(repo: DiscoveryRepo, discoveryIds?: readonly string[], nowMs = Date.now()): void {
-  const feedback = [...repo.listFeedback({ scope: 'user', limit: 200 }), ...repo.listFeedback({ scope: 'kith', limit: 100 })];
-  const blocked = new Set(feedback.filter((f) => f.kind === 'block_source' && f.sourceKey).map((f) => f.sourceKey!));
+  const blockedKeys = repo.listBlockedSourceKeys?.() ?? [];
+  const synthBlocked = blockedKeys.map((sourceKey, idx) => ({
+    id: `blk_${idx}`, scope: 'user' as const, kind: 'block_source' as const, value: 1, sourceKey, createdAt: new Date(nowMs).toISOString(),
+  }));
+  const feedback = [...repo.listFeedback({ scope: 'user', limit: 200 }), ...repo.listFeedback({ scope: 'kith', limit: 100 }), ...synthBlocked];
+  const blocked = new Set([...blockedKeys, ...feedback.filter((f) => f.kind === 'block_source' && f.sourceKey).map((f) => f.sourceKey!)]);
   const targets = discoveryIds?.length ? discoveryIds : repo.listDiscoveries({ limit: 80 }).map((d) => d.id);
   for (const id of targets) {
     const detail = repo.getDiscovery(id);
@@ -107,11 +111,15 @@ export async function deliverDiscoveryShares(deps: ShareDeps, nowMs = Date.now()
   const remaining = Math.max(0, settings.maxSharesPerDay - used);
   if (remaining === 0) return { skippedReason: 'daily_cap', shared: [] };
 
-  const candidates = deps.repo.listDiscoveries({ limit: 50 }).filter((d) => ['candidate', 'researching', 'ready', 'shared'].includes(d.status));
+  const candidateIds = deps.repo.listShareCandidateIds
+    ? deps.repo.listShareCandidateIds({ minScore: 35, limit: Math.max(remaining * 4, 20) })
+    : deps.repo.listDiscoveries({ limit: 50 })
+        .filter((d) => ['candidate', 'researching', 'ready', 'shared'].includes(d.status))
+        .map((d) => d.id);
   const ready: DiscoveryDetail[] = [];
-  for (const rec of candidates) {
-    const detail = deps.repo.getDiscovery(rec.id);
-    if (detail && isShareCandidateReady(detail, rec.score)) ready.push(detail);
+  for (const id of candidateIds) {
+    const detail = deps.repo.getDiscovery(id);
+    if (detail && isShareCandidateReady(detail, detail.discovery.score)) ready.push(detail);
   }
   if (ready.length === 0) return { skippedReason: 'no_candidates', shared: [] };
 
@@ -215,10 +223,21 @@ export function applyDiscoveryFeedback(
 }
 
 export function resolveChatDiscoveryContext(deps: ShareDeps, userText: string): string | undefined {
-  const fb = parseNaturalDiscoveryFeedback(userText);
   const explicitId = extractDiscoveryIdFromText(userText);
-  let detail = explicitId ? deps.repo.getDiscovery(explicitId) : null;
-  if (!detail && deps.messageRepo) {
+  let detail: DiscoveryDetail | null = null;
+  if (explicitId) {
+    detail = deps.repo.getDiscovery(explicitId);
+    if (!detail) {
+      const recentIds: string[] = [];
+      for (const msg of deps.messageRepo?.listRecent(10, 'main').reverse() ?? []) {
+        const hit = msg.id.startsWith('discovery-share-')
+          ? deps.repo.findDiscoveryByMessageId(msg.id)?.discovery.id
+          : extractDiscoveryIdFromText(msg.content);
+        if (hit && !recentIds.includes(hit)) recentIds.push(hit);
+      }
+      return `[发现上下文提示] 未找到编号 ${explicitId}，禁止代操作或回退到其他发现${recentIds.length ? `（近期对话编号：${recentIds.slice(0, 3).join(', ')}）` : ''}。`;
+    }
+  } else if (deps.messageRepo) {
     for (const msg of deps.messageRepo.listRecent(10, 'main').reverse()) {
       if (msg.id.startsWith('discovery-share-')) {
         detail = deps.repo.findDiscoveryByMessageId(msg.id);
@@ -233,16 +252,13 @@ export function resolveChatDiscoveryContext(deps: ShareDeps, userText: string): 
   }
   if (!detail) return undefined;
   const d = detail.discovery;
-  if (fb) {
-    const res = applyDiscoveryFeedback(deps, { discoveryId: d.id, scope: 'user', kind: fb.kind, note: fb.note });
-    const taskNote = res.taskId
-      ? (fb.kind === 'make_video' ? `, 已转交创作任务 ${res.taskId}` : `, 已派发深挖任务 ${res.taskId}`)
-      : '';
-    return `[发现系统回执] 已为用户记录反馈 kind=${fb.kind}（discoveryId=${d.id}, title=${d.title}${taskNote}），当前评分 ${res.discovery?.score ?? d.score}。`;
-  }
-  if (!isDiscoveryFollowupCue(userText)) return undefined;
+  const fb = parseNaturalDiscoveryFeedback(userText);
   const urls = detail.items.map((i) => `${i.source}: ${i.canonicalUrl ?? i.title}`).slice(0, 4).join(' | ');
   const facts = d.facts.length ? d.facts.join('；') : d.summary;
   const open = d.openQuestions.length ? ` | 待核实: ${d.openQuestions.join('；')}` : '';
+  if (fb) {
+    return `[发现只读意图提示 ${d.id}] 识别到可能操作 kind=${fb.kind}（标题: ${d.title}），上下文装配阶段未写入数据库也未派单；若用户确认执行，请通过界面按钮或明确指令提交。 | 核实依据: ${facts} | 原始出处: ${urls}`;
+  }
+  if (!explicitId && !isDiscoveryFollowupCue(userText)) return undefined;
   return `[发现原证上下文 ${d.id}] 标题: ${d.title} | 核实依据: ${facts}${open} | 原始出处: ${urls}（请直接结合上述证据用中文回答追问，无需让用户重新发链接）`;
 }

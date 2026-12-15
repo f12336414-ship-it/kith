@@ -12,6 +12,7 @@ export * from './email-types.js';
 export * from './external-action-types.js';
 export * from './monitoring-types.js';
 export * from './discovery-types.js';
+export * from './discovery-repo.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
 export * from './task-control-types.js';
@@ -197,7 +198,7 @@ export interface InternalToolHandlers {
   discoveryList?: (input: { status?: import('./discovery-types.js').DiscoveryStatus; limit?: number }) => Promise<{ items: import('./discovery-types.js').DiscoveryRecord[] }>;
   discoveryDetail?: (input: { discoveryId: string }) => Promise<import('./discovery-types.js').DiscoveryDetail | null>;
   discoverySave?: (input: import('./discovery-types.js').UpsertDiscoveryResearchInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; discovery: import('./discovery-types.js').DiscoveryRecord | null }>;
-  discoveryFeedback?: (input: { discoveryId?: string; kind: import('./discovery-types.js').DiscoveryFeedbackKind; note?: string; sourceKey?: string }) => Promise<{ ok: boolean; feedback: import('./discovery-types.js').DiscoveryFeedbackRecord }>;
+  discoveryFeedback?: (input: { discoveryId?: string; kind: import('./discovery-types.js').DiscoveryFeedbackKind; note?: string; sourceKey?: string; scope?: import('./discovery-types.js').DiscoveryFeedbackScope }, context?: ToolExecutionContext) => Promise<{ ok: boolean; feedback: import('./discovery-types.js').DiscoveryFeedbackRecord }>;
 }
 
 export interface CapabilityServerPort {

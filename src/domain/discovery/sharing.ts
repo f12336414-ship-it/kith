@@ -47,6 +47,12 @@ export function localDayStartIso(now: Date, timezone?: string): string {
   return new Date(Date.UTC(p.year, p.month - 1, p.day, 0, 0, 0) - offsetMs).toISOString();
 }
 
+export function localDayKey(now: Date, timezone?: string): string {
+  const p = zonedParts(now, timezone);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${p.year}-${pad(p.month)}-${pad(p.day)}`;
+}
+
 export function isShareCandidateReady(detail: DiscoveryDetail, score: number, minScore = 35): boolean {
   const d = detail.discovery;
   if (d.status === 'dismissed' || d.status === 'archived') return false;
@@ -99,16 +105,38 @@ export function extractDiscoveryIdFromText(text: string): string | undefined {
   return m?.[1];
 }
 
+const QUOTED_SEGMENT_RE = /"[^"\r\n]*"|'[^'\r\n]*'|「[^」\r\n]*」|『[^』\r\n]*』|`[^`\r\n]*`|“[^”\r\n]*”|‘[^’\r\n]*’/g;
+const QUESTION_OR_HYPOTHETICAL_RE = /[?？]\s*$|(?:要不要|值不值得|是不是|能不能|好不好|可以吗|需要吗|值得吗|合适吗|行不行|如果.{0,12}(?:的话|呢)|假设|吗|么)\s*$|\b(?:should we|can we|would it|do you think)\b/i;
+const CLAUSE_NEGATION_RE = /(?:不要|别|先别|暂不|不用|不必|不想|不打算|不是要|并非|无需|禁止|勿|\b(?:don't|do not|never|not to)\b)/i;
+
+const NATURAL_FEEDBACK_RULES: Array<{ kind: DiscoveryFeedbackKind; re: RegExp }> = [
+  { kind: 'block_source', re: /(?:屏蔽|拉黑|别看).{0,8}(?:来源|站点|源|仓库|这个号)|block_source/i },
+  { kind: 'less', re: /(?:少看|少推|别推|减少).{0,6}(?:这类|这种|类似|这个方向)/i },
+  { kind: 'more', re: /(?:多看|多推|继续推).{0,6}(?:这类|这种|类似|这个方向)/i },
+  { kind: 'dig_deeper', re: /(?:继续挖|深挖|再研究|进一步查|查深一点)/i },
+  { kind: 'make_video', re: /(?:做成视频|拍成视频|做一期|做抖音|拍一条)/i },
+  { kind: 'dismiss', re: /(?:忽略这条|不感兴趣|跳过这条)/i },
+  { kind: 'bookmark', re: /(?:^|[，,；;\s])(?:收藏|存下来|先留着|加入收藏|帮我收藏|mark\b|bookmark\b)/i },
+];
+
 export function parseNaturalDiscoveryFeedback(text: string): { kind: DiscoveryFeedbackKind; note?: string } | null {
   const s = text.trim();
   if (!s) return null;
-  if (/(?:屏蔽|拉黑|别看).{0,8}(?:来源|站点|源|仓库|这个号)|block_source/i.test(s)) return { kind: 'block_source', note: s.slice(0, 80) };
-  if (/(?:少看|少推|别推|减少).{0,6}(?:这类|这种|类似|这个方向)/i.test(s)) return { kind: 'less', note: s.slice(0, 80) };
-  if (/(?:多看|多推|继续推).{0,6}(?:这类|这种|类似|这个方向)/i.test(s)) return { kind: 'more', note: s.slice(0, 80) };
-  if (/(?:继续挖|深挖|再研究|进一步查|查深一点)/i.test(s)) return { kind: 'dig_deeper', note: s.slice(0, 80) };
-  if (/(?:做成视频|拍成视频|做一期|做抖音|拍一条)/i.test(s)) return { kind: 'make_video', note: s.slice(0, 80) };
-  if (/(?:忽略这条|不感兴趣|跳过这条)/i.test(s)) return { kind: 'dismiss', note: s.slice(0, 80) };
-  if (/^(?:收藏|存下来|先留着|mark|bookmark)/i.test(s) || /(?:加入收藏|帮我收藏)/i.test(s)) return { kind: 'bookmark', note: s.slice(0, 80) };
+  const unquoted = s.replace(QUOTED_SEGMENT_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (!unquoted || QUESTION_OR_HYPOTHETICAL_RE.test(unquoted)) return null;
+
+  for (const clause of unquoted.split(/[，,；;。\n!！]+/).map((c) => c.trim()).filter(Boolean)) {
+    for (const rule of NATURAL_FEEDBACK_RULES) {
+      const m = rule.re.exec(clause);
+      if (!m) continue;
+      // If the user explicitly asks to "别推/别看", that's the positive intent unless preceded by meta-negation like "先别" or "不要".
+      const prefix = clause.slice(0, m.index);
+      if (CLAUSE_NEGATION_RE.test(prefix) || (rule.kind !== 'less' && rule.kind !== 'block_source' && CLAUSE_NEGATION_RE.test(clause))) {
+        return null;
+      }
+      return { kind: rule.kind, note: s.slice(0, 80) };
+    }
+  }
   return null;
 }
 

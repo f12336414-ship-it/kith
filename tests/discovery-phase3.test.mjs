@@ -46,6 +46,9 @@ test('Phase 3: Deduplicated single creation task, previewOnly boundary, zero ext
     mem.init();
     const settingsStore = new SettingsStore(ws);
     settingsStore.update({
+      discovery: { ...DEFAULT_DISCOVERY_SETTINGS, defaultCreationWorkstream: 'douyin-ops' },
+    });
+    settingsStore.update({
       discovery: { ...DEFAULT_DISCOVERY_SETTINGS, enabled: true, pausePublish: true, defaultCreationWorkstream: 'douyin-ops' },
     });
     const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals);
@@ -61,7 +64,7 @@ test('Phase 3: Deduplicated single creation task, previewOnly boundary, zero ext
     workstreams.createWorkstream({ slug: 'douyin-ops', title: '抖音运营', status: 'active', autonomy: 'draft', goal: 'AI 赛博人生短视频' });
 
     try {
-      assert.equal(store.getSchemaVersion(), 15);
+      assert.equal(store.getSchemaVersion(), 16);
       const batch = store.discovery.commitSourceBatch({
         sourceKey: 'gh_ai', source: 'github', accountScope: 'public', enabled: true, ok: true,
         checkedAt: '2026-12-15T04:00:00.000Z', nextRunAt: '2026-12-15T05:00:00.000Z',
@@ -109,14 +112,13 @@ test('Phase 3: Deduplicated single creation task, previewOnly boundary, zero ext
       assert.equal(auto.length, 0, 'already created for (discId, douyin-ops), auto sweep skips');
       assert.equal(store.discovery.listDeliveries({ discoveryId: discId, destinationKind: 'workstream_creation' }).length, 1);
 
-      // Even natural-language "做成视频" hits same dedupe key instead of duplicating.
+      // Natural-language "做成视频" in chat context assembly is strictly read-only (0 auto-dispatches).
       store.messages.append({
         id: 'discovery-share-1', sessionId: 's', scopeId: 'main', role: 'assistant',
         content: `推荐 [发现编号: ${discId}]`, createdAt: new Date().toISOString(),
       });
       const chatRes = svc.resolveChatContext('做成视频');
-      assert.ok(chatRes && chatRes.includes(first.taskId) && chatRes.includes('已转交创作任务'));
-      assert.doesNotMatch(chatRes, /深挖任务/);
+      assert.ok(chatRes && chatRes.includes(discId) && chatRes.includes('只读意图提示'));
       assert.equal(store.tasks.list(20).filter((t) => t.title.includes('发现选题')).length, 1);
 
       // Verify strict preview-only & public-only constraints in dispatched task payload, plus zero external actions.
@@ -156,6 +158,9 @@ test('Phase 3: Preview hash consistency, select/revise/reject retention, and HTT
     const bus = new EventBus();
     const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals);
     const settingsStore = new SettingsStore(ws);
+    settingsStore.update({
+      discovery: { ...DEFAULT_DISCOVERY_SETTINGS, defaultCreationWorkstream: 'douyin-ops' },
+    });
 
     try {
       const batch = store.discovery.commitSourceBatch({
@@ -276,8 +281,11 @@ test('Phase 3 hardening: Rollback failed handoff, collision-free revise, multi-s
     const tasks = new TaskStoreService(store.tasks, bus, undefined, store.approvals);
     const settingsStore = new SettingsStore(ws);
     settingsStore.update({
+      discovery: { ...DEFAULT_DISCOVERY_SETTINGS, defaultCreationWorkstream: 'douyin-ops' },
+    });
+    settingsStore.update({
       discovery: {
-        ...DEFAULT_DISCOVERY_SETTINGS, enabled: true,
+        ...DEFAULT_DISCOVERY_SETTINGS, enabled: true, defaultCreationWorkstream: 'douyin-ops',
         sources: [
           { key: 'gh_ai', source: 'github', enabled: true, query: 'ai', intervalSec: 3600 },
           { key: 'gh_rust', source: 'github', enabled: true, query: 'rust', intervalSec: 3600 },
@@ -338,9 +346,15 @@ test('Phase 3 hardening: Rollback failed handoff, collision-free revise, multi-s
       assert.equal(svc.onTaskCompleted({ taskId: okHandoff.taskId, scopeId: 'ws:douyin-ops', status: 'done', summary: 'replay', finishedAt: new Date().toISOString() }, ''), false);
       assert.equal(svc.getDiscovery(aiRec.id).deliveries[0].decisionStatus, 'selected');
 
-      // Revise numbering avoids collisions when custom angles & earlier revisions coexist.
-      svc.handoffToCreation({ discoveryId: aiRec.id, angleKey: 'default-rev2' });
-      const revRes = svc.reviewCreationDelivery({ deliveryId: okHandoff.delivery.id, action: 'revise', reason: '换个开场' });
+      // Already selected delivery rejects subsequent revise with CONFLICT; awaiting delivery avoids rev2 collision.
+      assert.throws(
+        () => svc.reviewCreationDelivery({ deliveryId: okHandoff.delivery.id, action: 'revise', reason: '换个开场' }),
+        (e) => e.code === 'CONFLICT',
+      );
+      const rev2Seed = svc.handoffToCreation({ discoveryId: aiRec.id, angleKey: 'default-rev2' });
+      const rel2 = store.artifacts.offloadArtifactBinary(rev2Seed.taskId, 'demo-r2.mp4', Buffer.from('v2'));
+      svc.onTaskCompleted({ taskId: rev2Seed.taskId, scopeId: 'ws:douyin-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() }, `/api/artifacts?path=${encodeURIComponent(rel2)}&raw=1`);
+      const revRes = svc.reviewCreationDelivery({ deliveryId: rev2Seed.delivery.id, action: 'revise', reason: '换个开场' });
       assert.equal(revRes.revision.delivery.angleKey, 'default-rev3');
 
       // TaskCompletionCoordinator must settle kind='ops' discovery deliveries BEFORE acking outbox.

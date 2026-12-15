@@ -1,40 +1,33 @@
-import type {
-  DiscoveryDeliveryRecord,
-  DiscoveryRepo,
-  DiscoverySettings,
-} from '../contracts/discovery-types.js';
-import type { DispatchTaskInput, DispatchTaskResult, TaskReceipt, TaskRecord } from '../contracts/types.js';
+import type { DiscoveryDeliveryRecord } from '../contracts/discovery-types.js';
+import type { DispatchTaskResult, TaskReceipt, TaskRecord } from '../contracts/types.js';
 import {
   buildPublicCreationBrief,
   extractPreviewArtifactPath,
   isCreationCandidateReady,
   normalizeAngleKey,
-  verifyPreviewMatch,
 } from '../domain/discovery/creation.js';
+import {
+  runCreationDeliveryReview,
+  type CreationDeps,
+  type CreationHandoffResult,
+} from './discovery-review.js';
 
-export interface CreationDeps {
-  repo: DiscoveryRepo;
-  getSettings: () => DiscoverySettings;
-  getWorkstreamAutonomy?: (slug: string) => string | undefined;
-  dispatchCreationTask?: (input: DispatchTaskInput) => DispatchTaskResult;
-  hashArtifact?: (relPath: string) => string | null;
-}
-
-export interface CreationHandoffResult {
-  delivery: DiscoveryDeliveryRecord;
-  taskId?: string;
-  deduplicated: boolean;
-}
+export type { CreationDeps, CreationHandoffResult };
 
 export function handoffDiscoveryToCreation(
   deps: CreationDeps,
-  input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string; revisionReason?: string },
+  input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string; revisionReason?: string; clientKey?: string },
 ): CreationHandoffResult {
   const detail = deps.repo.getDiscovery(input.discoveryId);
   if (!detail) throw new Error(`Discovery not found: ${input.discoveryId}`);
 
   const settings = deps.getSettings();
-  const targetSlug = input.targetSlug?.trim() || settings.defaultCreationWorkstream || 'douyin-ops';
+  const targetSlug = input.targetSlug?.trim() || settings.defaultCreationWorkstream?.trim();
+  if (!targetSlug) {
+    throw Object.assign(new Error('尚未指定创作工位，请先在探索设置中选择默认创作工位或显式指定目标工位'), {
+      code: 'TARGET_WORKSTREAM_REQUIRED',
+    });
+  }
   const angleKey = normalizeAngleKey(input.angleKey);
 
   const reserved = deps.repo.reserveDelivery({
@@ -43,6 +36,7 @@ export function handoffDiscoveryToCreation(
     destinationKind: 'workstream_creation',
     destinationTarget: targetSlug,
     angleKey,
+    clientKey: input.clientKey,
   });
   if (reserved.deduplicated) {
     return { delivery: reserved.record, taskId: reserved.record.taskId, deduplicated: true };
@@ -81,20 +75,27 @@ export function handoffDiscoveryToCreation(
     deps.repo.deleteDelivery(reserved.record.id);
     throw err;
   }
-  const updated = deps.repo.updateDelivery(reserved.record.id, { status: 'pending', taskId: res.task.id }) ?? reserved.record;
-  return { delivery: updated, taskId: res.task.id, deduplicated: false };
+  try {
+    const updated = deps.repo.updateDelivery(reserved.record.id, { status: 'pending', taskId: res.task.id }) ?? reserved.record;
+    return { delivery: updated, taskId: res.task.id, deduplicated: false };
+  } catch (err) {
+    deps.repo.deleteDelivery(reserved.record.id);
+    throw err;
+  }
 }
 
 export function dispatchAutoCreationHandoffs(deps: CreationDeps): CreationHandoffResult[] {
   const settings = deps.getSettings();
-  if (!settings.enabled || settings.pauseCreate) return [];
-  const targetSlug = settings.defaultCreationWorkstream || 'douyin-ops';
+  const targetSlug = settings.defaultCreationWorkstream?.trim();
+  if (!settings.enabled || settings.pauseCreate || !targetSlug) return [];
   const candidates = deps.repo.listDiscoveries({ limit: 40 }).filter((d) => ['candidate', 'researching', 'ready', 'shared'].includes(d.status));
   const out: CreationHandoffResult[] = [];
   for (const c of candidates) {
     const detail = deps.repo.getDiscovery(c.id);
     if (!detail || !isCreationCandidateReady(detail, targetSlug)) continue;
-    out.push(handoffDiscoveryToCreation(deps, { discoveryId: c.id, targetSlug }));
+    const res = handoffDiscoveryToCreation(deps, { discoveryId: c.id, targetSlug });
+    if (res.deduplicated) continue;
+    out.push(res);
     break;
   }
   return out;
@@ -103,7 +104,7 @@ export function dispatchAutoCreationHandoffs(deps: CreationDeps): CreationHandof
 export function onCreationTaskCompleted(deps: CreationDeps, receipt: TaskReceipt, rawOutput?: string): boolean {
   const delivery = deps.repo.findDeliveryByTaskId(receipt.taskId);
   if (!delivery || delivery.destinationKind !== 'workstream_creation') return false;
-  if (delivery.decisionStatus && delivery.decisionStatus !== 'awaiting_review') return false;
+  if (delivery.decisionStatus && delivery.decisionStatus !== 'awaiting_review' && delivery.decisionStatus !== 'script_ready') return false;
   if (receipt.status !== 'done') {
     deps.repo.updateDelivery(delivery.id, {
       status: 'failed',
@@ -111,74 +112,61 @@ export function onCreationTaskCompleted(deps: CreationDeps, receipt: TaskReceipt
     });
     return true;
   }
-  const previewPath = extractPreviewArtifactPath(rawOutput, receipt.artifactPath);
-  const previewSha256 = previewPath ? (deps.hashArtifact?.(previewPath) ?? undefined) : undefined;
+  const previewPath = extractPreviewArtifactPath(rawOutput, receipt.artifactPath, receipt.taskId);
+  if (!previewPath) {
+    deps.repo.updateDelivery(delivery.id, {
+      status: 'failed',
+      error: '未产出本任务的本地创作预览文件（空输出、仅回执或跨任务路径已拦截）',
+    });
+    return true;
+  }
+
+  const info = deps.inspectArtifact?.(previewPath);
+  if (info) {
+    if (!info.exists || info.sizeBytes === 0) {
+      deps.repo.updateDelivery(delivery.id, { status: 'failed', error: info.reason || '预览文件为空或不存在' });
+      return true;
+    }
+    if (info.kind === 'video' || info.kind === 'image') {
+      if (!info.validMedia) {
+        deps.repo.updateDelivery(delivery.id, { status: 'failed', error: info.reason || '预览媒体文件损坏或格式无效' });
+        return true;
+      }
+      deps.repo.updateDelivery(delivery.id, {
+        status: 'accepted', previewPath, previewSha256: info.sha256, previewKind: info.kind, decisionStatus: 'awaiting_review', error: null,
+      });
+      return true;
+    }
+    if (info.kind === 'script') {
+      deps.repo.updateDelivery(delivery.id, {
+        status: 'accepted', previewPath, previewSha256: info.sha256, previewKind: 'script', decisionStatus: 'script_ready', error: null,
+      });
+      return true;
+    }
+    deps.repo.updateDelivery(delivery.id, { status: 'failed', error: '产物不是可预览的媒体或脚本文件' });
+    return true;
+  }
+
+  const previewSha256 = deps.hashArtifact?.(previewPath) ?? undefined;
+  if (deps.hashArtifact && !previewSha256) {
+    deps.repo.updateDelivery(delivery.id, { status: 'failed', error: '无法读取本地预览文件或计算校验指纹' });
+    return true;
+  }
+  const isScript = /\.(?:md|txt)$/i.test(previewPath);
   deps.repo.updateDelivery(delivery.id, {
-    status: 'accepted',
-    previewPath,
-    previewSha256,
-    decisionStatus: 'awaiting_review',
+    status: 'accepted', previewPath, previewSha256,
+    previewKind: isScript ? 'script' : 'video',
+    decisionStatus: isScript ? 'script_ready' : 'awaiting_review',
+    error: null,
   });
   return true;
 }
 
 export function reviewCreationDelivery(
   deps: CreationDeps,
-  input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string },
+  input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string; clientKey?: string },
 ): { delivery: DiscoveryDeliveryRecord; revision?: CreationHandoffResult } {
-  const delivery = deps.repo.getDelivery(input.deliveryId);
-  if (!delivery || delivery.destinationKind !== 'workstream_creation') {
-    throw new Error(`Creation delivery not found: ${input.deliveryId}`);
-  }
-  if (input.action === 'select') {
-    const liveSha = delivery.previewPath ? (deps.hashArtifact?.(delivery.previewPath) ?? undefined) : undefined;
-    const check = verifyPreviewMatch(input.expectedSha256, delivery.previewSha256, liveSha);
-    if (!check.ok) throw Object.assign(new Error(check.reason || '预览一致性校验失败'), { code: 'PREVIEW_MISMATCH' });
-    const updated = deps.repo.updateDelivery(delivery.id, {
-      status: 'read',
-      decisionStatus: 'selected',
-      decisionReason: input.reason?.trim() || '已确认并选定当前预览版本',
-    })!;
-    return { delivery: updated };
-  }
-  const reason = input.reason?.trim() || (input.action === 'reject' ? '用户拒绝当前选题方案' : '');
-  if (!reason) throw Object.assign(new Error('请提供具体修改理由'), { code: 'REASON_REQUIRED' });
-
-  if (input.action === 'reject') {
-    const updated = deps.repo.updateDelivery(delivery.id, {
-      status: 'failed',
-      decisionStatus: 'rejected',
-      decisionReason: reason.slice(0, 240),
-    })!;
-    deps.repo.recordFeedback({
-      discoveryId: delivery.discoveryId, scope: 'user', kind: 'dismiss', note: `creation_reject: ${reason.slice(0, 180)}`,
-    });
-    return { delivery: updated };
-  }
-
-  const updated = deps.repo.updateDelivery(delivery.id, {
-    status: 'read',
-    decisionStatus: 'revision_requested',
-    decisionReason: reason.slice(0, 240),
-  })!;
-  deps.repo.recordFeedback({
-    discoveryId: delivery.discoveryId, scope: 'user', kind: 'make_video', note: `creation_revise: ${reason.slice(0, 180)}`,
-  });
-  const baseAngle = (delivery.angleKey || 'default').replace(/-rev\d+$/, '');
-  const revRe = new RegExp(`^${baseAngle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-rev(\\d+)$`);
-  let maxRev = 1;
-  for (const row of deps.repo.listDeliveries({ discoveryId: delivery.discoveryId, destinationKind: 'workstream_creation' })) {
-    if (row.destinationTarget !== delivery.destinationTarget || !row.angleKey) continue;
-    const m = revRe.exec(row.angleKey);
-    if (m) maxRev = Math.max(maxRev, Number(m[1]));
-  }
-  const revision = handoffDiscoveryToCreation(deps, {
-    discoveryId: delivery.discoveryId,
-    targetSlug: delivery.destinationTarget,
-    angleKey: `${baseAngle}-rev${maxRev + 1}`,
-    revisionReason: reason,
-  });
-  return { delivery: updated, revision };
+  return runCreationDeliveryReview(deps, handoffDiscoveryToCreation, input);
 }
 
 export function reconcilePendingCreationDeliveries(

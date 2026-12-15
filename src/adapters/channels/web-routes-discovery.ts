@@ -19,8 +19,8 @@ export interface DiscoveryRoutesDeps {
   collectDueSources(nowMs?: number, target?: string | { sourceKey?: string; force?: boolean }): Promise<unknown>;
   deliverSelectedShares?(nowMs?: number): Promise<unknown>;
   applyFeedback?(input: { discoveryId?: string; kind: DiscoveryFeedbackKind; note?: string; sourceKey?: string }): unknown;
-  handoffToCreation?(input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string }): unknown;
-  reviewCreationDelivery?(input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string }): unknown;
+  handoffToCreation?(input: { discoveryId: string; targetSlug?: string; angleKey?: string; customAngle?: string; clientKey?: string }): unknown;
+  reviewCreationDelivery?(input: { deliveryId: string; action: 'select' | 'revise' | 'reject'; reason?: string; expectedSha256?: string; clientKey?: string }): unknown;
 }
 
 const VALID_STATUSES = new Set<DiscoveryStatus>(['candidate', 'researching', 'ready', 'shared', 'archived', 'dismissed']);
@@ -83,12 +83,13 @@ export function createDiscoveryRoutes(deps: DiscoveryRoutesDeps): WebRouteModule
             deliveryId, action: action as 'select' | 'revise' | 'reject',
             reason: typeof body.reason === 'string' ? body.reason : undefined,
             expectedSha256: typeof body.expectedSha256 === 'string' ? body.expectedSha256 : undefined,
+            clientKey: typeof body.clientKey === 'string' ? body.clientKey : undefined,
           });
           sendJson(200, { ok: true, ...(typeof res === 'object' && res ? res : {}) });
         } catch (err) {
           const code = (err as { code?: string })?.code;
-          if (code === 'PREVIEW_MISMATCH') throw new HttpError(409, (err as Error).message);
-          if (code === 'REASON_REQUIRED') throw new HttpError(400, (err as Error).message);
+          if (code === 'PREVIEW_MISMATCH' || code === 'CONFLICT') throw new HttpError(409, (err as Error).message);
+          if (code === 'REASON_REQUIRED' || code === 'TARGET_WORKSTREAM_REQUIRED') throw new HttpError(400, (err as Error).message);
           if (/not found/i.test(err instanceof Error ? err.message : '')) throw new HttpError(404, (err as Error).message);
           throw err;
         }
@@ -106,9 +107,13 @@ export function createDiscoveryRoutes(deps: DiscoveryRoutesDeps): WebRouteModule
             targetSlug: typeof body.targetSlug === 'string' ? body.targetSlug : undefined,
             angleKey: typeof body.angleKey === 'string' ? body.angleKey : undefined,
             customAngle: typeof body.customAngle === 'string' ? body.customAngle : undefined,
+            clientKey: typeof body.clientKey === 'string' ? body.clientKey : undefined,
           });
           sendJson(200, { ok: true, ...(typeof res === 'object' && res ? res : {}) });
         } catch (err) {
+          const code = (err as { code?: string })?.code;
+          if (code === 'TARGET_WORKSTREAM_REQUIRED') throw new HttpError(400, (err as Error).message);
+          if (code === 'CONFLICT') throw new HttpError(409, (err as Error).message);
           if (/not found/i.test(err instanceof Error ? err.message : '')) throw new HttpError(404, (err as Error).message);
           throw err;
         }

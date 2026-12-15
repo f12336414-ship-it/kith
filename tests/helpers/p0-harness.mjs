@@ -153,6 +153,7 @@ export function bootP0Harness(ws, opts = {}) {
       }),
       getWorkstreamAutonomy: (s) => store.workstreams.getBySlug(s)?.autonomy,
       hashArtifact: (rel) => store.artifacts.hashArtifact?.(rel) ?? null,
+      inspectArtifact: (rel) => store.artifacts.inspectArtifact?.(rel) ?? null,
     });
 
     const handlers = createInternalToolHandlers({
