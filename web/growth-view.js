@@ -9,7 +9,7 @@ function choose(attribute, select) {
   const buttons = document.querySelectorAll(`#view-ops [data-${attribute}]`);
   for (const button of buttons) button.onclick = () => {
     for (const other of buttons) other.setAttribute('aria-pressed', String(other === button));
-    select(button.dataset[attribute]);
+    select(button.getAttribute(`data-${attribute}`));
   };
 }
 
@@ -102,22 +102,23 @@ export function initGrowthView({ api, showToast, onUrgent, openDesk, refreshStat
   const discoveryCtrl = initGrowthDiscovery({ api, showToast, refreshStatus });
   const overviewEls = [document.getElementById('usage-cards'), document.querySelector('.growth-charts'), document.getElementById('growth-feed')].filter(Boolean);
   const discoveryEl = document.getElementById('growth-discovery');
+  const list = $('growth-feed-list'), inbox = $('growth-inbox'), more = $('growth-more');
+  const pending = new Set();
+  let records = [], visible = [], filter = 'all', activeTab = 'overview', pageSize = PAGE_SIZE, request = 0;
   choose('ops-tab', tab => {
-    const showDisc = tab === 'discovery';
+    activeTab = tab === 'discovery' ? 'discovery' : 'overview';
+    const showDisc = activeTab === 'discovery';
     if (discoveryEl) discoveryEl.hidden = !showDisc;
     for (const el of overviewEls) el.hidden = showDisc;
     if (inbox) inbox.hidden = showDisc || !records.some(r => r.pending);
-    if (showDisc) void discoveryCtrl.refresh();
+    if (showDisc) void discoveryCtrl.refresh().catch(err => showToast(err?.message || '加载发现失败'));
   });
-  const list = $('growth-feed-list'), inbox = $('growth-inbox'), more = $('growth-more');
-  const pending = new Set();
-  let records = [], visible = [], filter = 'all', pageSize = PAGE_SIZE, request = 0;
   const post = (url, body) => api(url,{ method:'POST', body:body && JSON.stringify(body) });
 
   function renderFeed() {
     const count = records.filter(r=>r.pending).length;
     $('growth-pending').textContent = count;
-    inbox.hidden = !count;
+    inbox.hidden = activeTab === 'discovery' || !count;
     inbox.innerHTML = `<span>${count} 条动态待处理</span><span>查看动态 ↓</span>`;
     visible = records.filter(r => filter === 'all' || (filter === 'pending' ? r.pending : r.type === filter));
     const open = new Set([...list.querySelectorAll('details[open]')].map(el => el.closest('article').dataset.key));

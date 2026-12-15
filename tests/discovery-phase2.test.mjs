@@ -267,6 +267,12 @@ test('Phase 2: HTTP API routes and Growth Discovery UI escaping & controls', asy
       assert.match(html, /data-fb="block_source"/);
       assert.match(html, /href="https:\/\/github\.com\/demo\/xss-1"/);
       assert.match(discoverySourceSummary([{ sourceKey: 'gh_ai', source: 'github', enabled: true, consecutiveFailures: 0 }]), /gh_ai/);
+
+      const gv = fs.readFileSync(path.resolve('web/growth-view.js'), 'utf8');
+      assert.match(gv, /button\.getAttribute\(`data-\$\{attribute\}`\)/);
+      assert.doesNotMatch(gv, /button\.dataset\[attribute\]/);
+      assert.ok(gv.indexOf("inbox = $('growth-inbox')") < gv.indexOf("choose('ops-tab'"));
+      assert.match(gv, /inbox\.hidden\s*=\s*activeTab\s*===\s*'discovery'\s*\|\|\s*!count;/);
     } finally {
       store.close();
     }
