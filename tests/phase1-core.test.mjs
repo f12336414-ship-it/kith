@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
@@ -80,8 +81,33 @@ test('SqliteStorage configures WAL + incremental vacuum, dedupes tasks, offloads
     const rel = store.artifacts.offloadArtifact(first.task.id, 'output.txt', large);
     assert.ok(fs.existsSync(path.join(ws, rel)));
 
-    const maint = store.maintenance.runMaintenance();
-    assert.deepEqual(maint, { checkpointed: true, vacuumed: true, optimized: true });
+    const oldIso = new Date(Date.now() - 48 * 3600_000).toISOString();
+    const nowIso = new Date().toISOString();
+    store.workstreams.upsert({ slug: 'blog-ops', title: 'Blog', status: 'active', autonomy: 'full', monitorIntervalSec: 300, monitorNetwork: false, maxTurnsPerBurst: 8, platforms: [], cadence: '', skillIds: [], keywords: [], updatedAt: oldIso });
+    const seedSys = (id, status, updatedAt) => store.tasks.create({
+      id, kind: 'system-sandbox', title: id, queueProfile: 'fast', status,
+      idempotencyKey: id, scopeId: 'ws:blog-ops', sideEffect: false, payloadJson: '{}',
+      createdAt: updatedAt, updatedAt,
+    });
+    seedSys('sys_old_clean', 'done', oldIso);
+    seedSys('sys_old_appr', 'done', oldIso);
+    store.approvals.create({ id: 'appr_keep', taskId: 'sys_old_appr', toolName: 'kith_sandbox_exec', title: 'keep', status: 'approved', createdAt: oldIso });
+    seedSys('sys_old_fail', 'failed', oldIso);
+    seedSys('sys_fresh', 'done', nowIso);
+    const wsOld = tasks.dispatchTask({ kind: 'workstream-step', project: 'blog-ops', title: 'ws old', payload: { project: 'blog-ops' } }).task;
+    store.tasks.claim(wsOld);
+    store.tasks.finish({ taskId: wsOld.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: oldIso });
+
+    const maint0 = store.maintenance.runMaintenance();
+    assert.deepEqual(maint0, { checkpointed: true, vacuumed: true, optimized: true, prunedSystemTasks: 1 });
+    assert.equal(store.tasks.getById('sys_old_clean'), null);
+    assert.ok(store.tasks.getById('sys_old_appr'), 'Approval-referenced system-sandbox kept');
+    assert.ok(store.tasks.getById('sys_old_fail'), 'Failed system-sandbox kept');
+    assert.ok(store.tasks.getById('sys_fresh'), 'Recent system-sandbox kept');
+    assert.ok(store.tasks.getById(wsOld.id), 'Workstream task kept');
+    const rawDb = new DatabaseSync(path.join(ws, 'kith.db'));
+    assert.equal(rawDb.prepare('SELECT COUNT(*) as c FROM workstream_runs WHERE task_id = ?').get('sys_old_clean').c, 0);
+    rawDb.close();
     store.close();
   });
 });

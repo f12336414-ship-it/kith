@@ -99,6 +99,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
   const runtimeStore = new SqliteRuntimeStore(db);
   const maintenance: MaintenancePort = {
     runMaintenance() {
+      const prunedSystemTasks = pruneOldSystemSandboxTasks(db, 24);
       db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       db.exec('PRAGMA incremental_vacuum(200);');
       db.exec('PRAGMA optimize;');
@@ -106,7 +107,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
       try {
         db.exec("INSERT INTO messages_fts(messages_fts) VALUES('optimize');");
       } catch {}
-      return { checkpointed: true, vacuumed: true, optimized: true };
+      return { checkpointed: true, vacuumed: true, optimized: true, prunedSystemTasks };
     },
     offloadArtifact: (id, filename, content) => artifacts.offloadArtifact(id, filename, content),
     offloadArtifactBinary: (id, filename, data) => artifacts.offloadArtifactBinary(id, filename, data),
@@ -147,4 +148,35 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
       try { journal.close(); } finally { db.close(); }
     },
   };
+}
+
+function pruneOldSystemSandboxTasks(db: DatabaseSync, retentionHours = 24): number {
+  const cutoffIso = new Date(Date.now() - retentionHours * 3600_000).toISOString();
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const ids = db.prepare(
+      `SELECT id FROM tasks
+       WHERE kind = 'system-sandbox' AND status IN ('done', 'cancelled') AND updated_at < ?
+         AND NOT EXISTS (SELECT 1 FROM approvals WHERE task_id = tasks.id)
+         AND NOT EXISTS (SELECT 1 FROM external_actions WHERE task_id = tasks.id)
+         AND NOT EXISTS (SELECT 1 FROM event_inbox WHERE task_id = tasks.id)
+         AND NOT EXISTS (SELECT 1 FROM pending_task_deliveries WHERE task_id = tasks.id)
+         AND NOT EXISTS (SELECT 1 FROM workstream_circuits WHERE task_id = tasks.id)
+       LIMIT 2000`
+    ).all(cutoffIso) as Array<{ id: string }>;
+    let deleted = 0;
+    if (ids.length > 0) {
+      const delRun = db.prepare('DELETE FROM workstream_runs WHERE task_id = ?');
+      const delTask = db.prepare('DELETE FROM tasks WHERE id = ?');
+      for (const { id } of ids) {
+        delRun.run(id);
+        deleted += Number(delTask.run(id).changes);
+      }
+    }
+    db.exec('COMMIT;');
+    return deleted;
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    throw err;
+  }
 }

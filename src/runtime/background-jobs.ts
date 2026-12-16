@@ -50,20 +50,24 @@ export function startBackgroundJobs(
     bus.on('task.completed', check),
   ];
   const runDiscoveryTick = discovery ? createDiscoveryTickRunner(discovery, isStopped) : undefined;
-  const maintenance = setInterval(() => {
+  const runMaint = () => {
     try {
       storage.maintenance.runMaintenance();
       storage.archive.archiveOlderThan(90);
     } catch { console.warn('[kith] Maintenance deferred'); }
-  }, 12 * 60 * 60 * 1000);
+  };
+  const initialMaint = setTimeout(runMaint, 15_000);
+  const maintenance = setInterval(runMaint, 12 * 60 * 60 * 1000);
   const ticks = setInterval(() => {
     check();
     void runtime.tickMonitors().catch(() => console.warn('[kith] Monitor tick deferred'));
     if (runDiscoveryTick) void runDiscoveryTick();
   }, 60_000);
+  initialMaint.unref();
   maintenance.unref();
   ticks.unref();
   return () => {
+    clearTimeout(initialMaint);
     clearInterval(maintenance);
     clearInterval(ticks);
     for (const unsub of subscriptions) unsub();

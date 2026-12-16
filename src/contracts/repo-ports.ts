@@ -188,7 +188,7 @@ export interface UsageRepo {
 }
 
 export interface MaintenancePort {
-  runMaintenance(): { checkpointed: boolean; vacuumed: boolean; optimized: boolean };
+  runMaintenance(): { checkpointed: boolean; vacuumed: boolean; optimized: boolean; prunedSystemTasks?: number };
   offloadArtifact(taskOrSessionId: string, filename: string, content: string): string;
   offloadArtifactBinary?(taskOrSessionId: string, filename: string, data: Uint8Array): string;
   rewriteInlineImages?(text: string, ownerId: string): string;

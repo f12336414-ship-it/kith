@@ -146,7 +146,7 @@ function registrableHost(hostname: string): string {
   return TWO_LEVEL_TLDS.has(tail2) && parts.length >= 3 ? parts.slice(-3).join('.') : tail2;
 }
 
-export function sameSiteDomain(urlA: string, urlB: string): boolean {
+function sameSiteDomain(urlA: string, urlB: string): boolean {
   try {
     const a = new URL(urlA);
     const b = new URL(urlB);

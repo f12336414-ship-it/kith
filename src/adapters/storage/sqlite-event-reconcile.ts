@@ -23,7 +23,7 @@ function readCountDelta(payloadJson: string): number {
  * Reconcile stuck post-count `needs_check` rows when a trusted confirmed reply
  * exists for the exact post after discovery OR accounts for a self-echo increment.
  */
-export function reconcilePostCountNeedsCheckInTx(db: DatabaseSync, now = new Date().toISOString()): number {
+function reconcilePostCountNeedsCheckInTx(db: DatabaseSync, now = new Date().toISOString()): number {
   const pending = db.prepare(
     `SELECT id, target_slug, platform, business_key, payload_json, discovered_at FROM event_inbox
      WHERE target_slug IS NOT NULL AND status = 'needs_check' AND business_key LIKE '%:post:%:count:%'`

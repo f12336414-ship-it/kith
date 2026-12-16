@@ -13,7 +13,7 @@ import type {
 } from '../contracts/ports.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
-export function isValidPublicHttpUrl(raw?: string): boolean {
+function isValidPublicHttpUrl(raw?: string): boolean {
   if (!raw) return false;
   try {
     const u = new URL(raw.trim());

@@ -8,7 +8,7 @@ export const SELECT_TASKS = `SELECT *, EXISTS (
   SELECT 1 FROM pending_task_deliveries WHERE task_id = tasks.id
 ) AS pending FROM tasks`;
 
-export function insertTaskRowInTx(db: DatabaseSync, task: TaskRecord): void {
+function insertTaskRowInTx(db: DatabaseSync, task: TaskRecord): void {
   db.prepare(
     `INSERT INTO tasks (id, kind, title, queue_profile, status, human_check_reason, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, origin_kind, parent_task_id, stop_generation, capability_json, created_at, updated_at, scope_id)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`

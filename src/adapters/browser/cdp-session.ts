@@ -36,7 +36,7 @@ export function decodeHtmlEntities(text: string): string {
   });
 }
 
-export function clampCoord(val: number): number {
+function clampCoord(val: number): number {
   if (!Number.isFinite(val)) throw new Error('Invalid mouse coordinate.');
   return Math.max(0, Math.min(4000, Math.round(val)));
 }
@@ -49,7 +49,7 @@ export function validateHttpUrl(raw: string): string {
   return parsed.toString();
 }
 
-export function resolveKeySpec(rawKey: string): { key: string; code: string; vk: number; text?: string } {
+function resolveKeySpec(rawKey: string): { key: string; code: string; vk: number; text?: string } {
   const key = rawKey.trim();
   if (!key || key.length > 24) throw new Error('Invalid key.');
   const preset = KEY_DEFS[key];
