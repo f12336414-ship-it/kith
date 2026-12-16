@@ -185,7 +185,12 @@ test('Kernel DLP, 4-slot context budget, and circuit breaker enforce hard limits
     assert.ok(identityPart.includes('do not expose internal tool names or architecture jargon unless asked.'));
     assert.match(fullBoot, /## Operating Guardrails/);
     assert.match(fullBoot, /kith_request_login/);
-    assert.ok(DEFAULT_IDENTITY_PROMPT.length < 500 && DEFAULT_WORKFLOWS_PROMPT.length > 0);
+    const guardrailsPart = fullBoot.split('## Operating Guardrails')[1]?.split('\n\n## ')[0] ?? '';
+    assert.ok(!guardrailsPart.includes('...[truncated]'), 'Operating Guardrails slot must not be truncated');
+    assert.match(DEFAULT_WORKFLOWS_PROMPT, /sideEffect:\s*false/);
+    assert.match(DEFAULT_WORKFLOWS_PROMPT, /never claim you changed `autonomy` via Markdown or `kith_memory_save`/i);
+    assert.ok(!/YAML frontmatter/i.test(DEFAULT_WORKFLOWS_PROMPT), 'DEFAULT_WORKFLOWS_PROMPT must not contain obsolete YAML frontmatter instructions');
+    assert.ok(DEFAULT_IDENTITY_PROMPT.length < 500 && DEFAULT_WORKFLOWS_PROMPT.length > 0 && DEFAULT_WORKFLOWS_PROMPT.length <= 2200);
   } finally {
     fs.rmSync(tmpPrompts, { recursive: true, force: true });
   }
