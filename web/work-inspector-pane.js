@@ -1,21 +1,15 @@
 import { modelExecutionLabel } from './model-execution.js';
 import { createWorkChat, renderWorkMessage, workChatText } from './work-chat.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
-import { classifyWorkerMood } from './office-desk-scene.js';
 import { bindMonitoringPanel, renderMonitoringPanel } from './work-monitoring-panel.js';
+import { createWorkStore } from './work-store.js';
+import {
+  RUN_STATUS_LABELS,
+  TRACE_PLATFORM_STATUS_LABELS,
+  cleanSummaryText,
+  deriveWorkstreamViewModel,
+} from './work-view-model.js';
 
-const RUN_STATUS_LABELS = {
-  queued: '排队中', running: '工位执行中', waiting_approval: '等待确认',
-  needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消',
-};
-const MOOD_META = {
-  working: { label: '干活中', cls: 'badge-mood-working' },
-  attention: { label: '待确认', cls: 'badge-mood-attention' },
-  slacking: { label: '摸鱼中', cls: 'badge-mood-slacking' },
-  sick: { label: '生病了', cls: 'badge-mood-sick' },
-};
-const PLAT_STATUS_LABELS = { ok: '正常', running: '进行中', warn: '待核实', error: '异常', idle: '待命' };
-const cleanText = (s) => String(s || '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[*`#>]+/g, '').replace(/\s+/g, ' ').trim();
 function matchesPlatformActivity(a, platform) {
   const target = String(platform || '').trim().toLowerCase();
   if (!target) return false;
@@ -32,7 +26,7 @@ function fmtTime(iso) {
   return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
-function formatTraceStep(ev) {
+export function formatTraceStep(ev) {
   const at = ev.at ? `<span class="field-hint">${escapeHtml(fmtTime(ev.at))}</span>` : '';
   const row = (tag, body, cls = '') =>
     `<div class="trace-step-row ${cls}"><span class="trace-step-tag">${tag}</span><div class="trace-step-body">${body}</div>${at}</div>`;
@@ -43,7 +37,8 @@ function formatTraceStep(ev) {
   if (ev.step === 'model') return row('🧠 模型', `${escapeHtml(String(ev.engine || ''))}${ev.model ? ` · ${escapeHtml(String(ev.model))}` : ''}`);
   if (ev.step === 'platform') {
     const cls = ev.status === 'failed' || ev.status === 'blocked' ? 'trace-step-err' : '';
-    return row('🌐 平台', `<strong>${escapeHtml(String(ev.platform || ''))}</strong> <span class="badge-pill">${escapeHtml(PLAT_STATUS_LABELS[ev.status] || String(ev.status || ''))}</span> ${escapeHtml(String(ev.detail || ''))}`, cls);
+    const statusText = TRACE_PLATFORM_STATUS_LABELS[String(ev.status || '')] || String(ev.status || '');
+    return row('🌐 平台', `<strong>${escapeHtml(String(ev.platform || ''))}</strong> <span class="badge-pill">${escapeHtml(statusText)}</span> ${escapeHtml(String(ev.detail || ''))}`, cls);
   }
   if (ev.step === 'shell_recovery') return row('🩹 自愈', '宿主机命令被拦截，已自动切换内置工具方案继续执行', 'trace-step-warn');
   if (ev.step === 'lessons') {
@@ -63,23 +58,24 @@ function formatTraceStep(ev) {
 }
 
 export function initWorkInspectorPane({
-  root, api, showToast, openPreview, openWorkInChat,
+  root, api, workStore = createWorkStore({ api }), showToast, openPreview, openWorkInChat,
   onTrigger, onEdit, onEditWake, onClearWait, onTogglePause, onToggleArchive,
   onOpenLogin, onOpenLiveBrowser, onOpenApprovals,
 }) {
-  let currentSlug = null;
   let currentTab = 'activity';
   let activityFilter = 'all';
-  let selectedPlatform = null;
-  let latestDetail = null;
+  /** @type {string | null} */
+  let lastSlug = null;
   const traceCache = new Map();
-  let loadVersion = 0;
   const panel = document.createElement('div');
   panel.className = 'inspector-content';
   root.replaceChildren(panel);
+
   const chat = createWorkChat({
-    api, showToast, render: () => { if (currentTab === 'chat' && latestDetail) render(); },
-    refresh: (slug) => slug === currentSlug && load(slug),
+    api,
+    showToast,
+    render: () => { if (currentTab === 'chat' && workStore.getDetail(workStore.getSelectedSlug())) render(); },
+    refresh: (slug) => slug === workStore.getSelectedSlug() && workStore.loadDetail(slug, { force: true }),
   });
 
   const renderEmpty = () => {
@@ -87,79 +83,74 @@ export function initWorkInspectorPane({
     panel.innerHTML = '<div class="inspector-empty"><strong>👈 选中左侧任意打工人</strong><p class="muted small">右侧会展示故障修复引导、多平台状态、异常自愈日志与专属聊天。</p></div>';
   };
 
-  const renderDiagnosis = (ws) => {
-    const d = ws.diagnosis;
-    if (d) {
-      const plats = d.platforms?.length
-        ? `<div class="diag-plat-tags">${d.platforms.map((p) => `<span class="badge-pill badge-warn">${escapeHtml(p)}</span>`).join('')}</div>` : '';
-      const rec = d.recoverySummary ? `<span class="diag-recovery-tag">${escapeHtml(d.recoverySummary)}</span>` : '';
-      const btns = (d.actions || []).map((a, idx) =>
-        `<button type="button" class="btn btn-sm ${a.primary ? 'btn-primary' : ''}" data-diag-idx="${idx}">${escapeHtml(a.label)}</button>`
-      ).join('');
-      return `
-        <section class="work-diag-card diag-${escapeHtml(d.severity)}" aria-label="故障诊断与修复引导">
-          <div class="diag-head">
-            <div class="diag-title-group">
-              <strong>${d.severity === 'error' ? '🩺 故障诊断' : '⚠ 需要注意'}：${escapeHtml(d.title)}</strong>
-              ${rec}
-            </div>
-            ${plats}
-          </div>
-          <p class="diag-cause">${escapeHtml(d.cause)}</p>
-          <p class="diag-guide">处理指引：${escapeHtml(d.guide)}</p>
-          ${btns ? `<div class="row-actions diag-actions">${btns}</div>` : ''}
-        </section>`;
+  /** @param {ReturnType<typeof deriveWorkstreamViewModel>} vm */
+  const renderDiagnosis = (vm) => {
+    const b = vm.banner;
+    if (!b) return '';
+    if (b.mode === 'wait') {
+      return `<div class="work-wait-banner inspector-banner"><strong>当前状态 (${escapeHtml(b.waitFor)})：</strong><span>${escapeHtml(b.waitReason)}</span></div>`;
     }
-    return ws.waitReason
-      ? `<div class="work-wait-banner inspector-banner"><strong>当前状态 (${escapeHtml(ws.waitFor || ws.phase)})：</strong><span>${escapeHtml(ws.waitReason)}</span></div>` : '';
+    const plats = b.platforms.length
+      ? `<div class="diag-plat-tags">${b.platforms.map((p) => `<span class="badge-pill badge-warn">${escapeHtml(p)}</span>`).join('')}</div>` : '';
+    const rec = b.recoverySummary ? `<span class="diag-recovery-tag">${escapeHtml(b.recoverySummary)}</span>` : '';
+    const btns = b.actions.map((a, idx) =>
+      `<button type="button" class="btn btn-sm ${a.primary ? 'btn-primary' : ''}" data-diag-idx="${idx}" ${a.disabled ? 'disabled' : ''}${a.disabledReason ? ` title="${escapeHtml(a.disabledReason)}"` : ''}>${escapeHtml(a.label)}</button>`
+    ).join('');
+    return `
+      <section class="work-diag-card diag-${escapeHtml(b.mode)}" aria-label="故障诊断与修复引导">
+        <div class="diag-head">
+          <div class="diag-title-group">
+            <strong>${b.headingPrefix}：${escapeHtml(b.title)}</strong>
+            ${rec}
+          </div>
+          ${plats}
+        </div>
+        <p class="diag-cause">${escapeHtml(b.cause)}</p>
+        <p class="diag-guide">处理指引：${escapeHtml(b.guide)}</p>
+        ${b.guardNotice ? `<p class="diag-guard-note">${escapeHtml(b.guardNotice)}</p>` : ''}
+        ${btns ? `<div class="row-actions diag-actions">${btns}</div>` : ''}
+      </section>`;
   };
 
-  const renderPlatforms = (ws, activityList = []) => {
-    const health = ws.platformHealth || [];
-    if (!health.length) return '';
-    const activeItem = health.find((p) => p.platform === selectedPlatform) || null;
-    const chips = health.map((p) => `
-      <button type="button" class="platform-chip plat-${escapeHtml(p.status)}" data-plat-select="${escapeHtml(p.platform)}" aria-pressed="${selectedPlatform === p.platform}" title="${escapeHtml(p.detail || PLAT_STATUS_LABELS[p.status] || p.status)}">
+  /** @param {ReturnType<typeof deriveWorkstreamViewModel>} vm @param {any[]} activityList */
+  const renderPlatforms = (vm, activityList = []) => {
+    if (!vm.platforms.length) return '';
+    const selectedPlatform = workStore.getSelectedPlatform();
+    const activeItem = vm.platforms.find((p) => p.platform === selectedPlatform) || null;
+    const chips = vm.platforms.map((p) => `
+      <button type="button" class="platform-chip plat-${escapeHtml(p.status)}" data-plat-select="${escapeHtml(p.platform)}" aria-pressed="${selectedPlatform === p.platform}" title="${escapeHtml(p.tip)}">
         <span class="plat-dot"></span>
         <span>${escapeHtml(p.platform)}</span>
-        <span class="plat-state-text">${escapeHtml(PLAT_STATUS_LABELS[p.status] || p.status)}</span>
+        <span class="plat-state-text">${escapeHtml(p.label)}</span>
       </button>`).join('');
     const matched = activeItem
       ? activityList.filter((a) => matchesPlatformActivity(a, activeItem.platform)).slice(0, 3)
       : [];
     const recentHtml = activeItem
       ? matched.length
-        ? `<div class="platform-detail-events">${matched.map((a) => `<div class="platform-detail-ev"><span>${escapeHtml(cleanText(a.summary))}</span><span class="field-hint">${escapeHtml(fmtTime(a.at))}</span></div>`).join('')}</div>`
+        ? `<div class="platform-detail-events">${matched.map((a) => `<div class="platform-detail-ev"><span>${escapeHtml(cleanSummaryText(a.summary))}</span><span class="field-hint">${escapeHtml(fmtTime(a.at))}</span></div>`).join('')}</div>`
         : '<div class="field-hint">暂无该平台近期步骤记录</div>'
       : '';
-    const isLoginWait = activeItem && (ws.waitFor || '').toLowerCase() === `login:${activeItem.platform.toLowerCase()}`;
-    const actionBtns = activeItem ? (
-      activeItem.uncertainActionId
-        ? `<button type="button" class="btn btn-sm btn-primary" data-plat-reconcile="${escapeHtml(activeItem.platform)}" data-action-id="${escapeHtml(activeItem.uncertainActionId)}">核验未决台账</button>
-           <button type="button" class="btn btn-sm" data-plat-login="${escapeHtml(activeItem.platform)}">查看登录态</button>`
-        : isLoginWait
-          ? `<button type="button" class="btn btn-sm btn-primary" data-plat-login="${escapeHtml(activeItem.platform)}">去登录 ${escapeHtml(activeItem.platform)}</button>
-             <button type="button" class="btn btn-sm" data-plat-diagnose="${escapeHtml(activeItem.platform)}">排查 ${escapeHtml(activeItem.platform)}</button>`
-          : `<button type="button" class="btn btn-sm" data-plat-diagnose="${escapeHtml(activeItem.platform)}">排查 ${escapeHtml(activeItem.platform)}</button>
-             <button type="button" class="btn btn-sm" data-plat-login="${escapeHtml(activeItem.platform)}">查看登录态</button>`
-    ) : '';
+    const actionBtns = activeItem
+      ? activeItem.actions.map((a, idx) =>
+          `<button type="button" class="btn btn-sm ${a.primary ? 'btn-primary' : ''}" data-plat-act="${idx}" ${a.disabled ? 'disabled' : ''}${a.disabledReason ? ` title="${escapeHtml(a.disabledReason)}"` : ''}>${escapeHtml(a.label)}</button>`
+        ).join('')
+      : '';
     const detailHtml = activeItem ? `
       <div class="platform-detail-box">
         <div class="platform-detail-main">
-          <strong>${escapeHtml(activeItem.platform)} · ${escapeHtml(PLAT_STATUS_LABELS[activeItem.status] || activeItem.status)}</strong>
+          <strong>${escapeHtml(activeItem.platform)} · ${escapeHtml(activeItem.label)}</strong>
           <span>${escapeHtml(activeItem.detail || '暂无详细说明')}${activeItem.uncertainActionId ? ` · 未决台账 ${escapeHtml(activeItem.uncertainActionId)}` : ''}</span>
           ${activeItem.updatedAt ? `<span class="field-hint">${escapeHtml(fmtTime(activeItem.updatedAt))}</span>` : ''}
           ${recentHtml}
         </div>
-        <div class="row-actions">
-          ${actionBtns}
-          ${activeItem.taskId ? `<button type="button" class="btn btn-sm" data-jump-trace="${escapeHtml(activeItem.taskId)}">查看相关步骤</button>` : ''}
-        </div>
+        <div class="row-actions">${actionBtns}</div>
       </div>` : '';
     return `<div class="platform-health-wrap"><div class="platform-health-bar">${chips}</div>${detailHtml}</div>`;
   };
 
   const renderActivity = (detail) => {
+    const selectedPlatform = workStore.getSelectedPlatform();
     const mon = detail.lastMonitor
       ? `<div class="work-kv"><strong>最近盯哨巡检：${escapeHtml(detail.lastMonitor.summary)}</strong><span class="field-hint">${escapeHtml(detail.lastMonitor.detail || '')} · ${escapeHtml(fmtTime(detail.lastMonitor.at))}</span></div>` : '';
     const all = detail.activity || [];
@@ -189,7 +180,7 @@ export function initWorkInspectorPane({
         <span class="activity-dot" aria-hidden="true">${KIND_ICON[a.kind] || '•'}</span>
         <div class="activity-content">
           <div class="activity-head">
-            <span class="activity-summary">${a.platform ? `<span class="badge-pill">${escapeHtml(a.platform)}</span> ` : ''}${escapeHtml(cleanText(a.summary))}</span>
+            <span class="activity-summary">${a.platform ? `<span class="badge-pill">${escapeHtml(a.platform)}</span> ` : ''}${escapeHtml(cleanSummaryText(a.summary))}</span>
             <span class="field-hint">${escapeHtml(fmtTime(a.at))}</span>
           </div>
           ${a.detail ? `<div class="field-hint">${escapeHtml(a.detail)}</div>` : ''}
@@ -200,10 +191,11 @@ export function initWorkInspectorPane({
   };
 
   const renderChat = (detail) => {
+    const slug = workStore.getSelectedSlug();
     const msgs = detail.chatMessages || [];
     const summaryHtml = detail.scopeSummary
       ? `<details class="work-details"><summary>较早对话压缩摘要 (${escapeHtml(fmtTime(detail.scopeSummaryUpdatedAt))})</summary><div class="work-details-body"><pre class="trace-raw">${escapeHtml(detail.scopeSummary)}</pre></div></details>` : '';
-    const pending = chat.pendingHtml(currentSlug, msgs);
+    const pending = chat.pendingHtml(slug, msgs);
     if (!msgs.length && !pending) {
       return `${summaryHtml}<p class="muted small">这个打工人还没和你在工位单独聊过。直接在下方发一句消息，以后都会存在这里。</p>`;
     }
@@ -222,7 +214,7 @@ export function initWorkInspectorPane({
         <div class="card work-run-detail-card">
           <div class="work-run-row">
             <div class="work-run-main">
-              <div class="work-run-head"><strong>${escapeHtml(r.title)}</strong><span class="badge-pill ${badgeCls}">${RUN_STATUS_LABELS[r.status] || r.status}</span></div>
+              <div class="work-run-head"><strong>${escapeHtml(r.title)}</strong><span class="badge-pill ${badgeCls}">${escapeHtml(RUN_STATUS_LABELS[r.status] || r.status)}</span></div>
               ${modelExecutionLabel(r)}
               ${r.receipt?.summary ? `<div class="muted small">${escapeHtml(r.receipt.summary)}</div>` : ''}
               <span class="field-hint">${escapeHtml(r.id)} · ${escapeHtml(fmtTime(r.updatedAt))}</span>
@@ -244,8 +236,8 @@ export function initWorkInspectorPane({
     return `${skills}${arts}<div class="work-plan-md md-body">${renderMarkdown(ws.rawContent || '')}</div>`;
   };
 
-  const runDiagnosisAction = async (ws, action) => {
-    if (!action) return;
+  const runDiagnosisAction = async (ws, action, detail) => {
+    if (!action || action.disabled) return;
     if (action.kind === 'set_wakeup') return onEditWake?.(ws);
     if (action.kind === 'clear_wait') return onClearWait?.(ws);
     if (action.kind === 'open_login') return onOpenLogin?.(ws, action.platform);
@@ -261,20 +253,40 @@ export function initWorkInspectorPane({
     if (action.kind === 'ask_fix') {
       currentTab = 'chat';
       render();
-      if (action.prompt) return chat.sendQuick(ws.slug, action.prompt, latestDetail?.chatMessages || []);
+      if (action.prompt) return chat.sendQuick(ws.slug, action.prompt, detail?.chatMessages || []);
       return chat.focusInput(root);
     }
   };
 
+  const runPlatformAction = async (ws, action, detail) => {
+    if (!action || action.disabled) return;
+    if (action.kind === 'login') return onOpenLogin?.(ws, action.platform);
+    if (action.kind === 'jump_trace' && action.taskId) {
+      currentTab = 'runs';
+      return toggleTrace(action.taskId, true);
+    }
+    if (action.kind === 'reconcile') {
+      currentTab = 'chat';
+      render();
+      return chat.sendQuick(ws.slug, `请只读检查未决外发记录（${action.platform}:${action.actionId}）对应的平台线上页面，核实后调用 kith_action_reconcile 完成收口。`, detail?.chatMessages || []);
+    }
+    if (action.kind === 'diagnose') {
+      currentTab = 'chat';
+      render();
+      return chat.sendQuick(ws.slug, `请只读排查平台「${action.platform}」的当前阻塞或失败原因，不要影响已完成的平台，检查后给出或执行修复方案。`, detail?.chatMessages || []);
+    }
+  };
+
   const render = () => {
-    if (!latestDetail) return renderEmpty();
-    const ws = latestDetail.workstream;
-    const moodMeta = MOOD_META[classifyWorkerMood(ws)];
-    const isRunning = ws.phase === 'running';
-    const tabHtml = currentTab === 'activity' ? renderActivity(latestDetail)
-      : currentTab === 'chat' ? renderChat(latestDetail)
-      : currentTab === 'monitoring' ? renderMonitoringPanel(latestDetail)
-      : currentTab === 'runs' ? renderRuns(latestDetail) : renderPlan(latestDetail);
+    const slug = workStore.getSelectedSlug();
+    const detail = workStore.getDetail(slug);
+    if (!slug || !detail) return renderEmpty();
+    const ws = detail.workstream;
+    const vm = deriveWorkstreamViewModel(ws, detail);
+    const tabHtml = currentTab === 'activity' ? renderActivity(detail)
+      : currentTab === 'chat' ? renderChat(detail)
+      : currentTab === 'monitoring' ? renderMonitoringPanel(detail)
+      : currentTab === 'runs' ? renderRuns(detail) : renderPlan(detail);
 
     const prev = panel.querySelector('.inspector-body[data-chat]');
     const scrollTop = prev?.scrollTop ?? 0;
@@ -282,11 +294,11 @@ export function initWorkInspectorPane({
     panel.innerHTML = `
       <div class="inspector-head">
         <div class="inspector-title-wrap">
-          <div class="work-title-row"><h3>${escapeHtml(ws.title)}</h3><span class="badge-pill ${moodMeta.cls}">${moodMeta.label}</span></div>
-          <div class="muted small">工位 ${escapeHtml(ws.slug)} · 聊天 ${(latestDetail.chatMessages || []).length} 条 · 动态 ${(latestDetail.activity || []).length} 条</div>
+          <div class="work-title-row"><h3>${escapeHtml(ws.title)}</h3><span class="badge-pill ${vm.moodMeta.cls}">${escapeHtml(vm.statusLabel)}</span></div>
+          <div class="muted small">工位 ${escapeHtml(ws.slug)} · 聊天 ${(detail.chatMessages || []).length} 条 · 动态 ${(detail.activity || []).length} 条</div>
         </div>
         <div class="row-actions inspector-actions">
-          <button type="button" class="btn btn-sm btn-primary" data-insp-trigger ${isRunning ? 'disabled' : ''}>${isRunning ? '赶工中...' : '立即跑一轮'}</button>
+          <button type="button" class="btn btn-sm btn-primary" data-insp-trigger ${vm.triggerCta.disabled ? 'disabled' : ''}${vm.triggerCta.title ? ` title="${escapeHtml(vm.triggerCta.title)}"` : ''}>${escapeHtml(vm.triggerCta.label)}</button>
           <button type="button" class="btn btn-sm" data-insp-refresh>刷新</button>
           <details class="inspector-more-menu">
             <summary class="btn btn-sm">更多 ▾</summary>
@@ -300,20 +312,20 @@ export function initWorkInspectorPane({
           </details>
         </div>
       </div>
-      ${renderDiagnosis(ws)}
+      ${renderDiagnosis(vm)}
       ${ws.nextWakeup ? `<div class="work-wait-banner inspector-banner"><strong>下次唤醒</strong><time>${escapeHtml(new Date(ws.nextWakeup.wakeAtIso).toLocaleString())}</time></div>` : ''}
-      ${renderPlatforms(ws, latestDetail.activity || [])}
+      ${renderPlatforms(vm, detail.activity || [])}
       <div class="work-tablist drawer-tablist" role="tablist" aria-label="选中打工人详情标签">
         <button type="button" role="tab" class="work-tab" data-insp-tab="activity" aria-selected="${currentTab === 'activity'}">实时动态</button>
-        <button type="button" role="tab" class="work-tab" data-insp-tab="monitoring" aria-selected="${currentTab === 'monitoring'}">监控与事件 (${(latestDetail.monitorPlans || []).length})</button>
-        <button type="button" role="tab" class="work-tab" data-insp-tab="chat" aria-selected="${currentTab === 'chat'}">作业聊天 (${(latestDetail.chatMessages || []).length})</button>
+        <button type="button" role="tab" class="work-tab" data-insp-tab="monitoring" aria-selected="${currentTab === 'monitoring'}">监控与事件 (${(detail.monitorPlans || []).length})</button>
+        <button type="button" role="tab" class="work-tab" data-insp-tab="chat" aria-selected="${currentTab === 'chat'}">作业聊天 (${(detail.chatMessages || []).length})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="runs" aria-selected="${currentTab === 'runs'}">执行步骤 (${(ws.recentRuns || []).length})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="plan" aria-selected="${currentTab === 'plan'}">计划与产出</button>
       </div>
       <div class="inspector-body" ${currentTab === 'chat' ? 'data-chat' : ''}>${tabHtml}</div>`;
-    chat.syncForm(root, currentTab === 'chat' ? ws : null, latestDetail.chatMessages || []);
+    chat.syncForm(root, currentTab === 'chat' ? ws : null, detail.chatMessages || []);
     if (currentTab === 'monitoring') {
-      bindMonitoringPanel(panel, { slug: ws.slug, api, showToast, onRefresh: () => load(ws.slug, false) });
+      bindMonitoringPanel(panel, { slug: ws.slug, api, showToast, onRefresh: () => workStore.loadDetail(ws.slug, { force: true }) });
     }
     const body = panel.querySelector('[data-chat]');
     if (body) body.scrollTop = follow ? body.scrollHeight : scrollTop;
@@ -321,31 +333,21 @@ export function initWorkInspectorPane({
     const closeMore = () => root.querySelector('.inspector-more-menu')?.removeAttribute('open');
     root.querySelectorAll('[data-insp-tab]').forEach((b) => b.addEventListener('click', () => { currentTab = b.dataset.inspTab; render(); }));
     root.querySelectorAll('[data-act-filter]').forEach((b) => b.addEventListener('click', () => { activityFilter = b.dataset.actFilter; render(); }));
+    const bannerActions = vm.banner && vm.banner.mode !== 'wait' ? vm.banner.actions : [];
     root.querySelectorAll('[data-diag-idx]').forEach((b) => b.addEventListener('click', () => {
-      void runDiagnosisAction(ws, ws.diagnosis?.actions?.[Number(b.dataset.diagIdx)]);
+      void runDiagnosisAction(ws, bannerActions[Number(b.dataset.diagIdx)], detail);
     }));
     root.querySelectorAll('[data-plat-select]').forEach((b) => b.addEventListener('click', () => {
-      const p = b.dataset.platSelect;
-      selectedPlatform = selectedPlatform === p ? null : p;
-      if (!selectedPlatform && activityFilter === 'selected_platform') activityFilter = 'all';
-      render();
+      workStore.setSelectedPlatform(b.dataset.platSelect || null);
     }));
-    root.querySelector('[data-plat-reconcile]')?.addEventListener('click', (e) => {
-      const p = e.currentTarget.dataset.platReconcile;
-      const aid = e.currentTarget.dataset.actionId;
-      currentTab = 'chat';
-      render();
-      void chat.sendQuick(ws.slug, `请只读检查未决外发记录（${p}:${aid}）对应的平台线上页面，核实后调用 kith_action_reconcile 完成收口。`, latestDetail?.chatMessages || []);
+    const activePlatItem = vm.platforms.find((p) => p.platform === workStore.getSelectedPlatform()) || null;
+    root.querySelectorAll('[data-plat-act]').forEach((b) => b.addEventListener('click', () => {
+      void runPlatformAction(ws, activePlatItem?.actions?.[Number(b.dataset.platAct)], detail);
+    }));
+    root.querySelector('[data-insp-refresh]')?.addEventListener('click', () => {
+      if (slug) void workStore.loadDetail(slug, { force: true });
     });
-    root.querySelector('[data-plat-diagnose]')?.addEventListener('click', (e) => {
-      const p = e.currentTarget.dataset.platDiagnose;
-      currentTab = 'chat';
-      render();
-      void chat.sendQuick(ws.slug, `请只读排查平台「${p}」的当前阻塞或失败原因，不要影响已完成的平台，检查后给出或执行修复方案。`, latestDetail?.chatMessages || []);
-    });
-    root.querySelector('[data-plat-login]')?.addEventListener('click', (e) => onOpenLogin?.(ws, e.currentTarget.dataset.platLogin));
-    root.querySelector('[data-insp-refresh]')?.addEventListener('click', () => { if (currentSlug) void load(currentSlug); });
-    root.querySelector('[data-insp-trigger]')?.addEventListener('click', () => onTrigger?.(ws));
+    root.querySelector('[data-insp-trigger]')?.addEventListener('click', () => { if (!vm.isRunning) onTrigger?.(ws); });
     root.querySelector('[data-insp-main-chat]')?.addEventListener('click', () => { closeMore(); openWorkInChat?.(ws); });
     root.querySelector('[data-insp-edit]')?.addEventListener('click', () => { closeMore(); onEdit?.(ws); });
     root.querySelector('[data-insp-pause]')?.addEventListener('click', () => { closeMore(); onTogglePause?.(ws); });
@@ -375,56 +377,43 @@ export function initWorkInspectorPane({
     render();
   }
 
-  async function load(slug, isSlugSwitch = false, forcedPlatform = null) {
-    const version = ++loadVersion;
-    const { detail } = await api(`/api/workstreams/${encodeURIComponent(slug)}/detail`);
-    if (currentSlug !== slug || loadVersion !== version) return;
-    latestDetail = detail;
-    if (forcedPlatform) {
-      selectedPlatform = forcedPlatform;
-    } else if (isSlugSwitch || !selectedPlatform) {
-      const bad = (detail.workstream?.platformHealth || []).find((p) => p.status === 'error' || p.status === 'warn');
-      selectedPlatform = bad ? bad.platform : null;
+  workStore.subscribe(({ reason, slug }) => {
+    const selectedSlug = workStore.getSelectedSlug();
+    const slugChanged = selectedSlug !== lastSlug;
+    if (slugChanged) {
+      lastSlug = selectedSlug;
+      traceCache.clear();
+      activityFilter = 'all';
+      if (!selectedSlug) return renderEmpty();
+      if (workStore.getDetail(selectedSlug)) return render();
+      chat.syncForm(root, null);
+      panel.innerHTML = '<div class="inspector-empty" role="status">正在加载工位…</div>';
+      return;
     }
-    render();
-  }
+    if (!selectedSlug) return;
+    if (reason === 'platform' || reason === 'selection') {
+      if (!workStore.getSelectedPlatform() && activityFilter === 'selected_platform') activityFilter = 'all';
+      if (workStore.getDetail(selectedSlug)) render();
+      return;
+    }
+    if (reason === 'detail' && slug === selectedSlug) return render();
+    if (reason === 'refresh' && workStore.getDetail(selectedSlug)) return render();
+    if (reason === 'activity' && slug === selectedSlug && currentTab === 'activity' && workStore.getDetail(selectedSlug)) return render();
+  });
 
   renderEmpty();
 
   return {
-    getSelectedSlug: () => currentSlug,
-    getSelectedPlatform: () => selectedPlatform,
+    setTab(tab) { if (tab) currentTab = tab; },
+    getSelectedSlug: () => workStore.getSelectedSlug(),
+    getSelectedPlatform: () => workStore.getSelectedPlatform(),
     async select(slug, tab = null, platform = null) {
-      const changed = currentSlug !== slug;
-      currentSlug = slug;
       if (tab) currentTab = tab;
-      if (platform) {
-        selectedPlatform = platform;
-        if (!tab) currentTab = 'activity';
-      }
-      if (!changed && latestDetail) {
-        render();
-        if (!slug) return;
-        return load(slug, false, platform);
-      }
-      if (changed) {
-        traceCache.clear();
-        selectedPlatform = platform || null;
-        activityFilter = 'all';
-        latestDetail = null;
-        chat.syncForm(root, null);
-        panel.innerHTML = '<div class="inspector-empty" role="status">正在加载工位…</div>';
-      }
-      if (!slug) { latestDetail = null; return renderEmpty(); }
-      await load(slug, changed, platform);
+      else if (platform) currentTab = 'activity';
+      await workStore.selectDesk(slug, { platform });
     },
-    clear() { currentSlug = null; selectedPlatform = null; latestDetail = null; renderEmpty(); },
-    onActivityEvent(ev) {
-      if (!latestDetail || ev.slug !== currentSlug) return;
-      latestDetail.activity = [ev.item, ...(latestDetail.activity || [])].slice(0, 60);
-      if (ev.item.kind === 'monitor') latestDetail.lastMonitor = ev.item;
-      if (currentTab === 'activity') render();
-    },
-    refreshIfSelected(slug) { if (currentSlug && (!slug || slug === currentSlug)) void load(currentSlug, false); },
+    clear: () => workStore.clearSelection(),
+    onActivityEvent: (ev) => workStore.applyLiveActivity(ev),
+    refreshIfSelected: (slug) => workStore.refreshDetailIfSelected(slug),
   };
 }

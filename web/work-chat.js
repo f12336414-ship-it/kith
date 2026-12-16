@@ -1,6 +1,9 @@
 import { escapeHtml, renderMarkdown } from './markdown.js';
+import { RUN_STATUS_LABELS } from './work-view-model.js';
 
-const statuses = { done: '已完成', failed: '执行失败', cancelled: '已取消', needs_human_check: '需人工确认' };
+function createRequestId() {
+  return globalThis.crypto?.randomUUID?.() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export function workChatText(text) {
   return String(text ?? '')
@@ -15,7 +18,7 @@ export function renderWorkMessage(m, time) {
   const match = m.role === 'system' && /^\[后台任务回执 ([\w-]+) \| (done|failed|cancelled|needs_human_check)\]( |\n\n)([\s\S]*)$/.exec(m.content);
   const receipt = match && m.id === 'task-receipt-' + match[1] ? match : null;
   const failed = receipt && receipt[2] !== 'done';
-  const label = user ? '老板' : receipt ? '工位回执 · ' + statuses[receipt[2]] : m.role === 'assistant' ? '打工人回复' : '系统消息';
+  const label = user ? '老板' : receipt ? '工位回执 · ' + (RUN_STATUS_LABELS[receipt[2]] || receipt[2]) : m.role === 'assistant' ? '打工人回复' : '系统消息';
   let text = receipt ? receipt[4] : m.content;
   const short = receipt && receipt[3] === ' ' && text.length === 600 && !m.artifactPath;
   if (receipt && failed && text === 'Task tool budget exhausted.') text = '工具调用额度已用完，本次任务已停止。';
@@ -38,14 +41,14 @@ export function createWorkChat({ api, showToast, refresh, render }) {
   const drafts = new Map();
   const pending = new Map();
 
-  async function send(slug, text, messages) {
+  async function send(slug, text, _messages) {
     if (!text || pending.has(slug)) return;
-    const lastId = messages.at(-1)?.id;
-    pending.set(slug, { text, lastId });
+    const requestId = createRequestId();
+    pending.set(slug, { text, requestId });
     drafts.delete(slug);
     render();
     try {
-      await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ text, scopeId: 'ws:' + slug }) });
+      await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ text, scopeId: 'ws:' + slug, requestId }) });
     } catch (error) {
       drafts.set(slug, text);
       showToast('发送出错，已保留原文。请核对聊天后再重试。' + error.message);
@@ -60,8 +63,7 @@ export function createWorkChat({ api, showToast, refresh, render }) {
   function pendingHtml(slug, messages) {
     const turn = pending.get(slug);
     if (!turn) return '';
-    const saved = messages.slice(messages.findIndex(m => m.id === turn.lastId) + 1)
-      .some(m => m.role === 'user' && m.content === turn.text);
+    const saved = (messages || []).some(m => m.id === turn.requestId);
     return (saved ? '' : renderWorkMessage({ role: 'user', content: turn.text }, '发送中'))
       + '<div role="status" class="field-hint">正在等待工位回复…</div>';
   }

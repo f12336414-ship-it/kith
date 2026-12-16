@@ -24,7 +24,8 @@ import {
   extractRecoveryEvents,
 } from '../dist/runtime/workstream-diagnostics.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
-import { classifyWorkerMood } from '../web/office-desk-scene.js';
+import { partitionPendingActions } from '../dist/runtime/workstream-state-machine.js';
+import { classifyWorkerMood } from '../web/work-view-model.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-diag-'));
@@ -403,4 +404,80 @@ test('parsePlatformList + monitor health merge unifies desk mood, platform pills
     service.dispose();
     store.close();
   });
+});
+
+test('partitionPendingActions, inFlight platformHealth, typed unresolvedActionCount merge, and multi-run diagnosis scan', () => {
+  const mkAct = (id, status, taskId) => ({
+    id, taskId, scopeId: 'ws:dy', platform: 'douyin', account: 'acc', actionType: 'publish',
+    contentHash: id, status, createdAt: '2026-12-16T14:00:00Z', updatedAt: '2026-12-16T14:01:00Z',
+  });
+  const part = partitionPendingActions(
+    [
+      mkAct('act_live', 'reserved', 't_run'),
+      mkAct('act_orphan_done', 'reserved', 't_done'),
+      mkAct('act_orphan_no_task', 'reserved', undefined),
+      mkAct('act_unc', 'uncertain', 't_run'),
+    ],
+    new Set(['t_run']),
+  );
+  assert.deepEqual(part.inFlightActions.map((a) => a.id), ['act_live']);
+  assert.deepEqual(part.unresolvedActions.map((a) => a.id), ['act_orphan_done', 'act_orphan_no_task', 'act_unc']);
+
+  // inFlightActions produce status='running', no uncertainActionId
+  const platHealth = buildPlatformHealth(
+    { platforms: ['抖音'], waitFor: undefined, recentRuns: [] },
+    [],
+    undefined,
+    part.inFlightActions,
+  );
+  assert.equal(platHealth[0].status, 'running');
+  assert.equal(platHealth[0].detail, '外发执行中 (act_live)');
+  assert.equal(platHealth[0].uncertainActionId, undefined);
+
+  // Stale failed trace from an earlier run must NOT mask a live in-flight reserved action on retry
+  const retryHealth = buildPlatformHealth(
+    {
+      platforms: ['抖音'], waitFor: undefined, recentRuns: [
+        { id: 't_run', kind: 'workstream-step', title: 'Retry publish', queueProfile: 'workspace', status: 'running', idempotencyKey: 'kr2', sideEffect: true, payloadJson: '{}', createdAt: '2026-12-16T14:05:00Z', updatedAt: '2026-12-16T14:06:00Z' },
+        { id: 't_fail', kind: 'workstream-step', title: 'Failed publish', queueProfile: 'workspace', status: 'failed', idempotencyKey: 'kr1', sideEffect: true, payloadJson: '{}', createdAt: '2026-12-16T14:00:00Z', updatedAt: '2026-12-16T14:01:00Z' },
+      ],
+    },
+    [],
+    (t) => t.id === 't_fail'
+      ? { taskId: 't_fail', traceEvents: [{ step: 'platform', platform: '抖音', status: 'failed', detail: 'network timeout', at: '2026-12-16T14:01:00Z' }] }
+      : { taskId: 't_run', traceEvents: [] },
+    part.inFlightActions,
+  );
+  assert.equal(retryHealth[0].status, 'running');
+  assert.equal(retryHealth[0].detail, '外发执行中 (act_live)');
+  assert.equal(retryHealth[0].uncertainActionId, undefined);
+
+  // mergeBusinessHealthIntoPlatformHealth uses typed unresolvedActionCount instead of Chinese substring match
+  const mergedProcessing = mergeBusinessHealthIntoPlatformHealth(
+    [{ platform: '抖音', status: 'idle' }],
+    [{
+      platform: '抖音', monitorConfigured: true, status: 'processing', consecutiveFailures: 0,
+      pendingEvents: 1, unresolvedActionCount: 0, detail: '包含外发关键词的普通待处理事件',
+    }],
+  );
+  assert.equal(mergedProcessing[0].status, 'running');
+
+  const mergedUnresolved = mergeBusinessHealthIntoPlatformHealth(
+    [{ platform: '抖音', status: 'idle' }],
+    [{
+      platform: '抖音', monitorConfigured: true, status: 'processing', consecutiveFailures: 0,
+      pendingEvents: 0, unresolvedActionCount: 1, detail: 'custom detail without keyword',
+    }],
+  );
+  assert.equal(mergedUnresolved[0].status, 'warn');
+
+  // buildWorkstreamDiagnosis scans ALL recentRuns for waiting_approval (even if not recentRuns[0])
+  const diag = buildWorkstreamDiagnosis({
+    slug: 'dy', title: '抖音', status: 'active', phase: 'running', recentRuns: [
+      { id: 't_run', kind: 'media', title: 'Render', queueProfile: 'heavy', status: 'running', idempotencyKey: 'k1', sideEffect: false, payloadJson: '{}', createdAt: '2026-12-16T14:00:00Z', updatedAt: '2026-12-16T14:02:00Z' },
+      { id: 't_wait', kind: 'workstream-step', title: 'Approve Publish', queueProfile: 'workspace', status: 'waiting_approval', idempotencyKey: 'k2', sideEffect: true, payloadJson: '{}', createdAt: '2026-12-16T14:00:00Z', updatedAt: '2026-12-16T14:01:00Z' },
+    ],
+  });
+  assert.equal(diag?.code, 'approval_pending');
+  assert.equal(diag?.actions.find((a) => a.kind === 'open_trace')?.taskId, 't_wait');
 });

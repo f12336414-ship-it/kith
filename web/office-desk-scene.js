@@ -1,33 +1,13 @@
+import { MOOD_META, deriveWorkstreamViewModel } from './work-view-model.js';
+
 const HAIR_COLORS = ['#1e293b', '#3f2a1d', '#111827', '#4a3728', '#2d3748'];
 const SKIN_TONE = '#ffd7ba';
 const SKIN_SHADOW = '#f3bfa0';
-
-const SICK_RUN_STATUS = new Set(['failed', 'needs_human_check', 'waiting_approval']);
-
-export const MOOD_PALETTE = {
-  sick: { body: '#ef4444', shade: '#b91c1c', glow: 'rgba(239,68,68,0.22)', screen: '#2a1215', label: '生病' },
-  attention: { body: '#eab308', shade: '#a16207', glow: 'rgba(234,179,8,0.22)', screen: '#26210f', label: '待确认' },
-  working: { body: '#f97316', shade: '#c2410c', glow: 'rgba(249,115,22,0.22)', screen: '#1f1712', label: '干活中' },
-  slacking: { body: '#22c55e', shade: '#15803d', glow: 'rgba(34,197,94,0.20)', screen: '#112218', label: '摸鱼中' },
-};
 
 /**
  * @typedef {import('../src/contracts/workstream-types.js').WorkstreamRecord} WorkstreamRecord
  * @typedef {import('../src/contracts/workstream-types.js').WorkstreamMood} WorkstreamMood
  */
-
-/**
- * Resolve authoritative UI mood from backend workstream record.
- * @param {Partial<WorkstreamRecord> | null | undefined} ws
- * @returns {WorkstreamMood}
- */
-export function classifyWorkerMood(ws) {
-  if (ws?.mood && Object.hasOwn(MOOD_PALETTE, ws.mood)) return ws.mood;
-  if (ws?.phase === 'circuit_open' || ws?.waitFor?.toLowerCase?.().startsWith('login:') || ws?.recentRuns?.[0]?.status === 'failed') return 'sick';
-  if (ws?.phase === 'waiting_user' || ['waiting_approval', 'needs_human_check'].includes(ws?.recentRuns?.[0]?.status)) return 'attention';
-  if (ws?.status === 'active' && ws?.phase === 'running') return 'working';
-  return 'slacking';
-}
 
 function hashStr(s) {
   let h = 2166136261;
@@ -132,14 +112,20 @@ function renderHumanArms(mood, pal) {
     <rect x="156" y="100" width="7" height="10" rx="1.2" fill="${pal.body}" opacity="0.45"/>`;
 }
 
-export function renderHumanDeskScene(ws, opts = {}) {
+/**
+ * Render pure SVG desk scene for a derived view-model or workstream record.
+ * @param {({ slug?: string; mood: WorkstreamMood; moodMeta: (typeof MOOD_META)[WorkstreamMood] }) | Partial<WorkstreamRecord>} wsOrVm
+ * @param {{ hideMonitor?: boolean }} [opts]
+ */
+export function renderHumanDeskScene(wsOrVm, opts = {}) {
   const hideMonitor = Boolean(opts.hideMonitor);
-  const seed = hashStr(ws.slug || 'work');
+  const vm = wsOrVm && 'moodMeta' in wsOrVm && wsOrVm.moodMeta ? wsOrVm : deriveWorkstreamViewModel(wsOrVm);
+  const seed = hashStr(vm.slug || 'work');
   const hairColor = HAIR_COLORS[(seed >> 2) % HAIR_COLORS.length];
   const hairStyle = (seed >> 4) % 5;
   const hasGlasses = (seed >> 3) % 2 === 0;
-  const mood = classifyWorkerMood(ws);
-  const pal = MOOD_PALETTE[mood];
+  const mood = vm.mood;
+  const pal = vm.moodMeta || MOOD_META[mood];
 
   const eyes = mood === 'sick'
     ? '<path d="M147 59l7 4M154 59l-7 4M166 59l7 4M173 59l-7 4" fill="none" stroke="#1e293b" stroke-width="1.6" stroke-linecap="round"/>'

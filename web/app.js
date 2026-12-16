@@ -7,9 +7,10 @@ import { initMemoryView } from './memory-view.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { initSettingsModal } from './settings-ui.js';
 import { initWorkInspectorPane } from './work-inspector-pane.js';
+import { createWorkStore } from './work-store.js';
 import { initWorkView, workBody } from './work-ui.js';
+import { RUN_STATUS_LABELS } from './work-view-model.js';
 
-const STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
 const PERSONA_LABELS = { default: '默认', patrick: '派大星', worker: '打工人', concise: '极简', warm: '温和', custom: '自定义' };
 
 const $ = (id) => document.getElementById(id);
@@ -36,7 +37,7 @@ function renderActiveChatTasks() {
   }
   box.classList.remove('hidden');
   box.innerHTML = tasks.map((t) => {
-    const st = t.status === 'summarizing' ? '整理结果中' : (STATUS_LABELS[t.status] || t.status || '执行中');
+    const st = RUN_STATUS_LABELS[t.status] || t.status || '执行中';
     const detail = String(t.detail || '后台处理中...').replace(/\s+/g, ' ').trim();
     return `
       <div class="chat-task-row" data-task-id="${escapeHtml(t.id)}">
@@ -534,7 +535,7 @@ async function refreshHistory() {
   const msgs = data.messages || [];
   const savedIds = new Set(msgs.map((m) => m.id));
   const live = [...activeBubbles].filter(([id, entry]) => entry.live && !savedIds.has(id));
-  const pending = [...logEl.querySelectorAll('[data-pending-chat]')];
+  const pending = [...logEl.querySelectorAll('[data-pending-chat]')].filter((el) => !savedIds.has(el.dataset.pendingChat));
   activeBubbles.clear();
   logEl.replaceChildren();
   const winStart = currentScopeContext?.windowStartAt;
@@ -590,9 +591,11 @@ const openWorkInChat = async (ws) => {
   await switchChatScope(`ws:${ws.slug}`);
   $('chat-input').focus();
 };
+const workStore = createWorkStore({ api });
 const inspectorPane = initWorkInspectorPane({
   root: $('work-inspector-pane'),
   api,
+  workStore,
   showToast,
   openPreview,
   openWorkInChat,
@@ -623,6 +626,7 @@ const inspectorPane = initWorkInspectorPane({
 });
 const workView = initWorkView({
   api,
+  workStore,
   showToast,
   openPreview,
   inspectorPane,
@@ -701,9 +705,9 @@ document.querySelectorAll('.starter-card').forEach((card) => card.addEventListen
 const composer = initChatComposer({
   api,
   showToast,
-  appendPending(text, attachments) {
+  appendPending(text, attachments, requestId) {
     const bubble = appendBubble('user', text || '请查看我发送的图片/附件。', undefined, attachments);
-    bubble.dataset.pendingChat = 'true';
+    bubble.dataset.pendingChat = requestId || 'true';
     return bubble;
   },
   onStart(scopeId) {
@@ -801,7 +805,7 @@ function bindSseStream(stream) {
   stream.addEventListener('chat.done', (e) => {
     const { scopeId, taskId, messageId, content, traceUrl, durationMs, ttftMs, inputTokens, outputTokens, thoughtTokens, model } = JSON.parse(e.data);
     markTaskDelivered(taskId);
-    if (scopeId?.startsWith('ws:')) inspectorPane.refreshIfSelected(scopeId.slice(3));
+    if (scopeId?.startsWith('ws:')) void workStore.refreshDetailIfSelected(scopeId.slice(3));
     if (!isActiveScopeEvent(scopeId)) { void refreshScopes(); return; }
     const entry = ensureAssistantBubble(messageId);
     if (entry) {
@@ -859,11 +863,9 @@ function bindSseStream(stream) {
       renderActiveChatTasks();
     }
   });
-  stream.addEventListener('task.updated', (e) => {
-    const d = JSON.parse(e.data);
-    if (d.scopeId?.startsWith('ws:')) inspectorPane.refreshIfSelected(d.scopeId.slice(3));
+  stream.addEventListener('task.updated', () => {
     void Promise.all([hydrateActiveChatTasks(), refreshStatus()]);
-    workView.scheduleRefresh();
+    workStore.scheduleRefresh(120);
   });
   stream.addEventListener('task.cancelled', (e) => {
     markTaskDelivered(JSON.parse(e.data).taskId);
@@ -871,7 +873,7 @@ function bindSseStream(stream) {
   stream.addEventListener('task.completed', (e) => {
     const { receipt } = JSON.parse(e.data);
     void hydrateActiveChatTasks();
-    const stText = STATUS_LABELS[receipt.status] || receipt.status;
+    const stText = RUN_STATUS_LABELS[receipt.status] || receipt.status;
     if (isActiveScopeEvent(receipt.scopeId) && !deliveredTasks.has(receipt.taskId)) {
       const msg = `后台任务 ${receipt.taskId} ${stText}：${receipt.summary.slice(0, 100)}`;
       const pill = appendBubble('meta', msg);

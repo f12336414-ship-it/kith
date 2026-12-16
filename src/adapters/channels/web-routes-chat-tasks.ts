@@ -17,7 +17,7 @@ import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface ChatRouteService {
   getHistory(limit?: number, scopeId?: string): ChatMessage[];
-  sendMessage(text: string, options?: { scopeId?: string; attachments?: ChatAttachmentInput[] }): Promise<{ messageId: string; scopeId?: string }>;
+  sendMessage(text: string, options?: { scopeId?: string; attachments?: ChatAttachmentInput[]; requestId?: string }): Promise<{ messageId: string; scopeId?: string }>;
   stopActive(scopeId?: string): Promise<{ stopped: boolean }>;
   listScopes?(): ChatScopeSummary[];
   getScopeContext?(scopeId?: string): ScopeContextState | null;
@@ -86,6 +86,14 @@ function readScopeId(value: unknown, chat: ChatRouteService): string {
     throw new HttpError(404, '找不到指定的工作会话。');
   }
   return normalized;
+}
+
+function readRequestId(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string') throw new HttpError(400, 'requestId 格式无效。');
+  const clean = value.trim();
+  if (!clean || clean.length > 80 || !/^[a-zA-Z0-9._:-]+$/.test(clean)) throw new HttpError(400, 'requestId 格式无效。');
+  return clean;
 }
 
 function readAttachments(value: unknown): ChatAttachmentInput[] | undefined {
@@ -160,8 +168,9 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         const scopeId = readScopeId(body.scopeId, deps.chat);
         const text = typeof body.text === 'string' ? body.text : '';
         const attachments = readAttachments(body.attachments);
+        const requestId = readRequestId(body.requestId);
         if (!text.trim() && !attachments?.length) throw new HttpError(400, '请输入消息或添加附件。');
-        const res = await deps.chat.sendMessage(text, { scopeId, attachments });
+        const res = await deps.chat.sendMessage(text, { scopeId, attachments, requestId });
         sendJson(200, { messageId: res.messageId, scopeId: res.scopeId ?? scopeId });
         return true;
       }

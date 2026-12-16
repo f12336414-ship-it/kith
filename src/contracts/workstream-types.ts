@@ -108,6 +108,7 @@ export interface WorkstreamRecord {
   businessHealth?: BusinessHealthRow[];
   diagnosis?: WorkstreamDiagnosis | null;
   mood?: WorkstreamMood;
+  statusLabel?: string;
 }
 
 export type WorkstreamActivityKind = 'monitor' | 'trigger' | 'tool' | 'task_status' | 'receipt' | 'chat' | 'recovery';

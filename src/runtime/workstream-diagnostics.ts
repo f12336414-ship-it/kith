@@ -29,17 +29,18 @@ function readRetryCount(task: TaskRecord): number {
   try {
     const parsed = JSON.parse(task.payloadJson) as Record<string, unknown>;
     return typeof parsed.retryCount === 'number' ? parsed.retryCount : 0;
-  } catch {
-    return 0;
-  }
+  } catch { return 0; }
 }
 
 export function buildPlatformHealth(
   ws: Pick<WorkstreamRecord, 'platforms' | 'waitFor' | 'recentRuns'>,
-  uncertainActions: readonly ExternalActionRecord[] = [],
-  readTrace?: TraceReader
+  unresolvedActions: readonly ExternalActionRecord[] = [],
+  readTrace?: TraceReader,
+  inFlightActions: readonly ExternalActionRecord[] = [],
 ): WorkstreamPlatformHealth[] {
   const latestRun = ws.recentRuns[0];
+  const runningRun = ws.recentRuns.find((r) => r.status === 'running');
+  const humanCheckRun = ws.recentRuns.find((r) => r.status === 'needs_human_check');
   const ordered: string[] = [];
   const addName = (raw?: string) => {
     const name = raw ? platformName(raw) : '';
@@ -47,7 +48,8 @@ export function buildPlatformHealth(
   };
   for (const p of ws.platforms) addName(p);
   for (const i of latestRun?.receipt?.platformIssues ?? []) addName(i.platform);
-  for (const a of uncertainActions) addName(a.platform);
+  for (const a of inFlightActions) addName(a.platform);
+  for (const a of unresolvedActions) addName(a.platform);
   if (ordered.length === 0) return [];
 
   const map = new Map<string, WorkstreamPlatformHealth>();
@@ -75,41 +77,37 @@ export function buildPlatformHealth(
   for (const issue of latestRun?.receipt?.platformIssues ?? []) {
     const name = platformName(issue.platform);
     const key = name.toLowerCase();
-    const cur = map.get(key);
     map.set(key, {
-      platform: cur?.platform ?? name,
-      status: issue.status === 'failed' ? 'error' : 'warn',
-      detail: issue.detail,
-      updatedAt: latestRun?.receipt?.finishedAt ?? latestRun?.updatedAt,
-      taskId: latestRun?.id,
+      platform: map.get(key)?.platform ?? name, status: issue.status === 'failed' ? 'error' : 'warn',
+      detail: issue.detail, updatedAt: latestRun?.receipt?.finishedAt ?? latestRun?.updatedAt, taskId: latestRun?.id,
     });
   }
 
-  for (const act of uncertainActions) {
-    const name = platformName(act.platform);
-    const key = name.toLowerCase();
-    const cur = map.get(key);
-    if (cur?.status === 'error') continue;
-    map.set(key, {
-      platform: cur?.platform ?? name,
-      status: 'warn',
-      detail: `外发结果待核实 (${act.id})`,
-      updatedAt: act.updatedAt,
-      taskId: act.taskId ?? latestRun?.id,
-      uncertainActionId: act.id,
-    });
-  }
+  const applyActions = (actions: readonly ExternalActionRecord[], status: 'running' | 'warn', fallbackTaskId?: string) => {
+    for (const act of actions) {
+      const name = platformName(act.platform);
+      const key = name.toLowerCase();
+      const cur = map.get(key);
+      if (status === 'warn' && cur?.status === 'error') continue;
+      map.set(key, {
+        platform: cur?.platform ?? name, status,
+        detail: status === 'running' ? `外发执行中 (${act.id})` : `外发结果待核实 (${act.id})`,
+        updatedAt: act.updatedAt, taskId: act.taskId ?? fallbackTaskId,
+        ...(status === 'warn' ? { uncertainActionId: act.id } : {}),
+      });
+    }
+  };
+  applyActions(inFlightActions, 'running', runningRun?.id ?? latestRun?.id);
+  applyActions(unresolvedActions, 'warn', latestRun?.id);
 
   if (ws.waitFor?.toLowerCase().startsWith('login:')) {
     const loginTarget = platformName(ws.waitFor.slice(6)).toLowerCase();
     const cur = map.get(loginTarget);
-    if (cur) {
-      map.set(loginTarget, { ...cur, status: 'error', detail: '登录态失效，需要重新扫码或确认登录' });
-    }
+    if (cur) map.set(loginTarget, { ...cur, status: 'error', detail: '登录态失效，需要重新扫码或确认登录' });
   }
 
-  const ckptLower = (latestRun?.checkpointJson ?? '').toLowerCase();
-  const cleanDone = latestRun?.status === 'done' && !latestRun.receipt?.platformIssues?.length
+  const ckptLower = ((humanCheckRun ?? latestRun)?.checkpointJson ?? '').toLowerCase();
+  const cleanDone = !runningRun && latestRun?.status === 'done' && !latestRun.receipt?.platformIssues?.length
     && ws.waitFor !== 'circuit_open' && !ws.waitFor?.toLowerCase().startsWith('login:');
   for (const [key, item] of map.entries()) {
     if (cleanDone && !item.uncertainActionId && item.taskId && item.taskId !== latestRun.id) {
@@ -117,14 +115,14 @@ export function buildPlatformHealth(
       continue;
     }
     if (item.status !== 'idle' || !latestRun) continue;
-    if (latestRun.status === 'running') {
-      map.set(key, { ...item, status: 'running', detail: '本轮执行中', taskId: latestRun.id, updatedAt: latestRun.updatedAt });
+    if (runningRun) {
+      map.set(key, { ...item, status: 'running', detail: '本轮执行中', taskId: runningRun.id, updatedAt: runningRun.updatedAt });
     } else if (latestRun.status === 'done') {
       map.set(key, { ...item, status: 'ok', detail: '最近一轮已完成', taskId: latestRun.id, updatedAt: latestRun.receipt?.finishedAt ?? latestRun.updatedAt });
     } else if (latestRun.status === 'failed' && ordered.length === 1) {
       map.set(key, { ...item, status: 'error', detail: latestRun.receipt?.summary?.replace(/\s+/g, ' ').slice(0, 100) || '最近一轮执行失败', taskId: latestRun.id, updatedAt: latestRun.updatedAt });
-    } else if (latestRun.status === 'needs_human_check' && (ordered.length === 1 || ckptLower.includes(item.platform.toLowerCase()))) {
-      map.set(key, { ...item, status: 'warn', detail: '任务曾中断，需核对是否已生效', taskId: latestRun.id, updatedAt: latestRun.updatedAt });
+    } else if (humanCheckRun && (ordered.length === 1 || ckptLower.includes(item.platform.toLowerCase()))) {
+      map.set(key, { ...item, status: 'warn', detail: '任务曾中断，需核对是否已生效', taskId: humanCheckRun.id, updatedAt: humanCheckRun.updatedAt });
     } else if (latestRun.status === 'queued' && ordered.length === 1) {
       map.set(key, { ...item, detail: '已排队等待恢复执行', taskId: latestRun.id, updatedAt: latestRun.updatedAt });
     }
@@ -174,34 +172,37 @@ export function extractRecoveryEvents(
 export function buildWorkstreamDiagnosis(
   ws: Pick<WorkstreamRecord, 'slug' | 'title' | 'status' | 'phase' | 'waitFor' | 'waitReason' | 'recentRuns'>,
   platformHealth: readonly WorkstreamPlatformHealth[] = [],
-  uncertainActions: readonly ExternalActionRecord[] = [],
+  unresolvedActions: readonly ExternalActionRecord[] = [],
   recoveryEvents: readonly WorkstreamActivityItem[] = []
 ): WorkstreamDiagnosis | null {
   if (ws.status === 'done' || ws.status === 'archived') return null;
   const latestRun = ws.recentRuns[0];
+  const waitingApprovalRun = ws.recentRuns.find((r) => r.status === 'waiting_approval');
+  const humanCheckRun = ws.recentRuns.find((r) => r.status === 'needs_human_check');
+  const isRunning = ws.phase === 'running' || ws.recentRuns.some((r) => r.status === 'running');
   const recoveryCount = recoveryEvents.filter((e) => e.kind === 'recovery').length;
   const recoverySummary = recoveryCount > 0 ? `已采集 ${recoveryCount} 条异常与自动恢复记录` : undefined;
   const badPlatforms = platformHealth.filter((p) => p.status === 'error' || p.status === 'warn');
   const badNames = badPlatforms.map((p) => p.platform);
 
-  if (latestRun?.status === 'waiting_approval') {
+  if (waitingApprovalRun) {
     return {
       code: 'approval_pending', severity: 'warn', title: '等待你审批敏感操作',
-      cause: latestRun.title, guide: '打工人正在等你放行顶部审批条里的高风险操作，确认后会自动继续。',
+      cause: waitingApprovalRun.title, guide: '打工人正在等你放行顶部审批条里的高风险操作，确认后会自动继续。',
       platforms: badNames.length ? badNames : undefined, recoverySummary,
-      actions: [{ kind: 'open_approvals', label: '定位到顶部审批条', primary: true }, { kind: 'open_trace', label: '查看卡住步骤', taskId: latestRun.id }],
+      actions: [{ kind: 'open_approvals', label: '定位到顶部审批条', primary: true }, { kind: 'open_trace', label: '查看卡住步骤', taskId: waitingApprovalRun.id }],
     };
   }
-  if (latestRun?.status === 'needs_human_check') {
-    const custom = latestRun.humanCheckReason ? HUMAN_CHECK_COPY[latestRun.humanCheckReason] : undefined;
+  if (humanCheckRun) {
+    const custom = humanCheckRun.humanCheckReason ? HUMAN_CHECK_COPY[humanCheckRun.humanCheckReason] : undefined;
     return {
       code: 'human_check', severity: 'warn', title: custom?.[0] ?? '任务曾中断，需核对是否已生效',
-      cause: custom?.[1] ?? (latestRun.receipt?.summary || latestRun.title),
+      cause: custom?.[1] ?? (humanCheckRun.receipt?.summary || humanCheckRun.title),
       guide: custom?.[2] ?? '为防重复外发，系统暂停了自动重试。建议让 Kith 先只读核查线上状态再继续。',
       platforms: badNames.length ? badNames : undefined, recoverySummary,
       actions: [
-        { kind: 'ask_fix', label: '让 Kith 核查并收口', primary: true, prompt: `请只读核查任务 ${latestRun.id} 的外部影响与进度，确认无重复风险后继续推进本工位。` },
-        { kind: 'open_trace', label: '查看步骤', taskId: latestRun.id },
+        { kind: 'ask_fix', label: '让 Kith 核查并收口', primary: true, prompt: `请只读核查任务 ${humanCheckRun.id} 的外部影响与进度，确认无重复风险后继续推进本工位。` },
+        { kind: 'open_trace', label: '查看步骤', taskId: humanCheckRun.id },
         { kind: 'retry_now', label: '直接重跑一轮' },
       ],
     };
@@ -220,11 +221,11 @@ export function buildWorkstreamDiagnosis(
       ],
     };
   }
-  if (uncertainActions.length > 0) {
-    const sites = [...new Set(uncertainActions.map((a) => platformName(a.platform)))];
-    const ids = uncertainActions.map((a) => `${platformName(a.platform)}:${a.id}`).join(', ');
+  if (unresolvedActions.length > 0) {
+    const sites = [...new Set(unresolvedActions.map((a) => platformName(a.platform)))];
+    const ids = unresolvedActions.map((a) => `${platformName(a.platform)}:${a.id}`).join(', ');
     return {
-      code: 'uncertain_action', severity: 'warn', title: `有 ${uncertainActions.length} 条外发结果待核实`,
+      code: 'uncertain_action', severity: 'warn', title: `有 ${unresolvedActions.length} 条外发结果待核实`,
       cause: `未决记录：${ids}`,
       guide: '防重台账已阻断后续发帖。点下方一键核对，让 Kith 打开线上页面确认是否发布成功。',
       platforms: sites, recoverySummary,
@@ -234,7 +235,7 @@ export function buildWorkstreamDiagnosis(
       ],
     };
   }
-  if (ws.phase === 'circuit_open' || latestRun?.status === 'failed') {
+  if (ws.phase === 'circuit_open' || (!isRunning && latestRun?.status === 'failed')) {
     const failedRun = latestRun?.status === 'failed' ? latestRun : ws.recentRuns.find((r) => r.status === 'failed');
     const diagRun = failedRun ?? latestRun;
     const rawReason = (latestRun?.status === 'failed' ? latestRun.receipt?.summary : ws.waitReason)
@@ -258,7 +259,7 @@ export function buildWorkstreamDiagnosis(
       platforms: badNames.length ? badNames : undefined, recoverySummary, actions,
     };
   }
-  if (ws.phase !== 'running' && ws.waitReason?.includes('定时未登记')) {
+  if (!isRunning && ws.waitReason?.includes('定时未登记')) {
     return {
       code: 'missing_timer', severity: 'warn', title: '定时唤醒未登记', cause: ws.waitReason,
       guide: '该工位当前没有生效的系统定时器，不会自动唤醒。点「让 Kith 自动排期」或「立即跑一轮」即可由 Kith 自行重新登记。',

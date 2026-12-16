@@ -185,7 +185,7 @@ export class ChatLane {
       const discoveryHint = !systemTrigger ? this.deps.resolveDiscoveryHint?.(cleanInput, scopeId) : undefined;
       const turnInput = discoveryHint ? `${cleanInput}${promptSuffix}\n\n${discoveryHint}` : `${cleanInput}${promptSuffix}`;
       const recordContent = systemTrigger ? (historyContent || cleanInput.slice(0, 200)) : `${cleanInput}${historySuffix}`;
-      if ((!taskId && !requestId) || !this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, createdAt: new Date().toISOString() });
+      if (!this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, createdAt: new Date().toISOString() });
 
       const ctxStartMs = Date.now();
       const activeTasks = this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId);

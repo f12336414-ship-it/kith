@@ -92,6 +92,7 @@ export function buildBusinessHealth(
       lastSuccessAt: activePlan?.lastSuccessAt,
       consecutiveFailures: activePlan?.consecutiveFailures ?? 0,
       pendingEvents: platEvents.length,
+      unresolvedActionCount: platUncertain.length,
       oldestPendingAt,
       detail,
     };
@@ -125,7 +126,7 @@ export function mergeBusinessHealthIntoPlatformHealth(
       }
     } else if (bh.status === 'processing') {
       if (cur.status === 'idle' || cur.status === 'ok') {
-        const nextStatus = cur.uncertainActionId || bh.detail?.includes('外发') ? 'warn' : 'running';
+        const nextStatus = cur.uncertainActionId || (bh.unresolvedActionCount ?? 0) > 0 ? 'warn' : 'running';
         map.set(k, { ...cur, status: nextStatus, detail: bh.detail || cur.detail, updatedAt: bh.lastCheckAt || cur.updatedAt });
       }
     } else if (bh.status === 'ok' && (bh.lastCheckAt || bh.lastSuccessAt || bh.monitorConfigured)) {

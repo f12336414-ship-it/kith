@@ -62,7 +62,8 @@ export function clearCircuitOnWorkstreamRecovery(
   const slug = receipt.scopeId.slice(3);
   const circuit = deps.schedule.getCircuit(slug);
   const ws = deps.workstreams.getWorkstream(slug);
-  if (!ws || ws.status !== 'active' || pendingScopeActions(deps.actionRepo, slug).length > 0) return false;
+  const activeTasks = deps.taskRepo?.listActive() ?? ws?.recentRuns;
+  if (!ws || ws.status !== 'active' || pendingScopeActions(deps.actionRepo, slug, activeTasks, receipt.taskId).length > 0) return false;
   const task = deps.taskRepo?.getById?.(receipt.taskId);
   const isUserTask = Boolean(task && task.kind !== 'workstream-step' && task.kind !== 'system-sandbox');
   let recovered = false;
@@ -170,7 +171,8 @@ export function recoverInterruptedWorkstreams(deps: {
 }): string[] {
   const staleBySlug = new Map<string, TaskRecord[]>();
   const liveSlugs = new Set<string>();
-  for (const task of deps.taskRepo.listActive()) {
+  const activeTasks = deps.taskRepo.listActive();
+  for (const task of activeTasks) {
     const slug = readStep(task.payloadJson).slug || parseWorkstreamScopeSlug(task.scopeId);
     if (!slug) continue;
     if (task.status === 'needs_human_check') {
@@ -190,7 +192,7 @@ export function recoverInterruptedWorkstreams(deps: {
     const latest = ws?.recentRuns[0];
     if (!ws || ws.status !== 'active' || ws.activeRunCount || latest?.status !== 'done') continue;
     if (latest.receipt?.platformIssues?.length || (circuit && latest.id === circuit.taskId)) continue;
-    if (pendingScopeActions(deps.actionRepo, ws.slug).length > 0) continue;
+    if (pendingScopeActions(deps.actionRepo, ws.slug, activeTasks).length > 0) continue;
     if (circuit) deps.schedule.clearCircuit(ws.slug);
     transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'circuit_cleared', ws });
     deps.activity?.recordRecovery(ws.slug, '启动核对发现工位最新任务已成功完成，自动解除历史熔断', 'ok', latest.id);
@@ -201,7 +203,7 @@ export function recoverInterruptedWorkstreams(deps: {
     const ws = deps.workstreams.getWorkstream(meta.slug);
     const latest = ws?.recentRuns[0];
     if (!ws || ws.status !== 'active' || latest?.status !== 'done') continue;
-    if (latest.receipt?.platformIssues?.length || pendingScopeActions(deps.actionRepo, ws.slug).length > 0) continue;
+    if (latest.receipt?.platformIssues?.length || pendingScopeActions(deps.actionRepo, ws.slug, activeTasks).length > 0) continue;
     const staleList = staleBySlug.get(meta.slug) ?? [];
     if (staleList.some((t) => t.createdAt < latest.createdAt)) {
       const cancelled = clearStaleHumanCheckTasksWithRecords(deps.taskRepo, ws.slug, '启动核对发现后续任务已完成，自动清理过期中断任务。', deps.onCancelledTask, latest.createdAt);
@@ -238,7 +240,7 @@ export function recoverInterruptedWorkstreams(deps: {
 
     const ws = deps.workstreams.getWorkstream(meta.slug);
     if (!ws || ws.status !== 'active' || ws.autonomy === 'manual') continue;
-    const uncertain = pendingScopeActions(deps.actionRepo, ws.slug);
+    const uncertain = pendingScopeActions(deps.actionRepo, ws.slug, activeTasks);
     const readOnlyReconcile = stale.every(isReadOnlyReconcileTask) && uncertain.length > 0;
     if (ws.waitFor === 'user' || ((ws.waitFor === 'circuit_open' || deps.schedule.getCircuit(ws.slug)) && !readOnlyReconcile)) continue;
 

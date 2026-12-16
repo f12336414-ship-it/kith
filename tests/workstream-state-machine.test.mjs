@@ -15,7 +15,8 @@ import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
-import { classifyWorkerMood } from '../web/office-desk-scene.js';
+import { pendingScopeActions } from '../dist/runtime/workstream-recovery.js';
+import { classifyWorkerMood } from '../web/work-view-model.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-sm-'));
@@ -191,6 +192,88 @@ test('State matrix: cross-session 1-line bridge delivers ONCE to main on live co
       assert.ok(h.store.messages.getById(blogBridgeId));
       assert.equal(chatDones.filter((e) => e.messageId === blogBridgeId).length, 1);
       assert.equal(h.workstreams.getWorkstream('blog-ops').mood, 'slacking');
+    } finally { h.close(); }
+  });
+});
+
+test('SSOT projection: live reserved lock stays working/running, concurrent sibling failure ignores live lock, and waiting_approval beats running', async () => {
+  await withTempDir(async (wsDir) => {
+    const h = makeHarness(wsDir);
+    try {
+      const wakeAt = new Date(Date.now() + 3600_000).toISOString();
+      h.workstreams.createWorkstream({ slug: 'douyin-ops', title: '抖音运营', autonomy: 'full', platforms: ['抖音'], wakeAt });
+
+      // Two concurrent tasks on ws:douyin-ops: taskA (workspace, holds reserved lock) + taskB (heavy)
+      const taskA = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: '发布 Day 4 视频', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
+        queueProfile: 'workspace', sideEffect: true, payload: { project: 'douyin-ops' },
+      }).task;
+      const taskB = h.tasks.dispatchTask({
+        kind: 'media-render', title: '制作模板 2', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
+        queueProfile: 'heavy', sideEffect: false, payload: { project: 'douyin-ops' },
+      }).task;
+      h.store.tasks.claim(taskA);
+      h.store.tasks.claim(taskB);
+
+      // Live reserved action owned by running taskA
+      h.store.actions.reserve({
+        id: 'act_live_dy', taskId: taskA.id, platform: 'douyin', account: 'dy-main',
+        actionType: 'publish', contentHash: 'h_live', scopeId: 'ws:douyin-ops',
+      });
+
+      const wsLive = h.workstreams.getWorkstream('douyin-ops');
+      const detailLive = h.workstreams.getWorkstreamDetail('douyin-ops');
+      assert.equal(wsLive.mood, 'working');
+      assert.equal(wsLive.statusLabel, '干活中');
+      assert.equal(wsLive.diagnosis, null);
+      assert.equal(detailLive.workstream.mood, 'working');
+      assert.equal(detailLive.workstream.diagnosis, null);
+      assert.equal(wsLive.platformHealth[0].status, 'running');
+      assert.match(wsLive.platformHealth[0].detail, /外发执行中 \(act_live_dy\)/);
+      assert.equal(wsLive.platformHealth[0].uncertainActionId, undefined);
+
+      // Sibling taskB finishes while taskA still holds healthy reserved lock -> pendingScopeActions ignores taskA's live lock
+      h.store.tasks.finish({ taskId: taskB.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'render done', finishedAt: new Date().toISOString() });
+      const activeTasks = h.store.tasks.listActive();
+      assert.deepEqual(pendingScopeActions(h.store.actions, 'douyin-ops', activeTasks, taskB.id), []);
+
+      // Concurrent waiting_approval beats running regardless of recentRuns ordering
+      const taskC = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: '待审批外发', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
+        queueProfile: 'fast', sideEffect: true, payload: { project: 'douyin-ops' },
+      }).task;
+      h.store.tasks.updateStatus(taskC.id, 'waiting_approval');
+      const wsApproval = h.workstreams.getWorkstream('douyin-ops');
+      assert.equal(wsApproval.mood, 'attention');
+      assert.equal(wsApproval.statusLabel, '待审批');
+      assert.equal(wsApproval.diagnosis?.code, 'approval_pending');
+      h.store.tasks.updateStatus(taskC.id, 'cancelled');
+
+      // Even if an older orphaned uncertain action exists while taskA is actively running, mood stays 'working'
+      h.store.actions.reserve({
+        id: 'act_old_unc', taskId: taskB.id, platform: 'douyin', account: 'dy-main',
+        actionType: 'publish', contentHash: 'h_old', scopeId: 'ws:douyin-ops',
+      });
+      h.store.actions.finish({ actionId: 'act_old_unc', status: 'uncertain', note: 'old timeout' }, { taskId: taskB.id, scopeId: 'ws:douyin-ops' }, 'reserved');
+      const wsRunningWithOldUncertain = h.workstreams.getWorkstream('douyin-ops');
+      assert.equal(wsRunningWithOldUncertain.mood, 'working');
+      assert.equal(wsRunningWithOldUncertain.statusLabel, '干活中');
+
+      // Pausing while taskA is still mid-flight keeps backend and frontend mood aligned ('working')
+      const wsPausedRunning = h.workstreams.updateWorkstream('douyin-ops', { status: 'paused' });
+      assert.equal(wsPausedRunning.mood, 'working');
+      assert.equal(classifyWorkerMood(wsPausedRunning), 'working');
+      h.workstreams.updateWorkstream('douyin-ops', { status: 'active' });
+
+      // Once taskA finishes and only real uncertain action remains -> attention with unified label '待核实'
+      h.store.actions.finish({ actionId: 'act_live_dy', status: 'confirmed', note: 'published' }, { taskId: taskA.id, scopeId: 'ws:douyin-ops' }, 'reserved');
+      h.store.tasks.finish({ taskId: taskA.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'published', finishedAt: new Date().toISOString() });
+      const wsIdleUncertain = h.workstreams.getWorkstream('douyin-ops');
+      assert.equal(wsIdleUncertain.mood, 'attention');
+      assert.equal(wsIdleUncertain.statusLabel, '待核实');
+      assert.equal(wsIdleUncertain.diagnosis?.code, 'uncertain_action');
+      assert.equal(wsIdleUncertain.platformHealth[0].status, 'warn');
+      assert.equal(wsIdleUncertain.platformHealth[0].uncertainActionId, 'act_old_unc');
     } finally { h.close(); }
   });
 });

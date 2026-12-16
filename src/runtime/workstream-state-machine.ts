@@ -1,4 +1,6 @@
+import type { ExternalActionRecord } from '../contracts/external-action-types.js';
 import type { BusinessHealthRow } from '../contracts/monitoring-types.js';
+import type { TaskRecord } from '../contracts/types.js';
 import type {
   UpdateWorkstreamInput,
   WorkstreamDiagnosis,
@@ -13,6 +15,40 @@ export type WorkstreamTransitionEvent =
   | { type: 'user_wait_resolved'; ws: Pick<WorkstreamRecord, 'monitor' | 'nextWakeup'> }
   | { type: 'stale_wake_cleaned' };
 
+const LIVE_TASK_STATUSES = new Set<TaskRecord['status']>(['running', 'queued', 'waiting_approval']);
+
+/** Collect IDs of tasks in scope that are currently live (running, queued, or waiting approval). */
+export function collectLiveTaskIds(
+  tasks?: readonly Pick<TaskRecord, 'id' | 'status' | 'scopeId'>[],
+  scopeId?: string,
+  excludeTaskId?: string,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const t of tasks ?? []) {
+    if (excludeTaskId && t.id === excludeTaskId) continue;
+    if (scopeId && t.scopeId && t.scopeId !== scopeId) continue;
+    if (LIVE_TASK_STATUSES.has(t.status)) ids.add(t.id);
+  }
+  return ids;
+}
+
+/** Partition pending external actions into live in-flight locks vs. truly unresolved actions. */
+export function partitionPendingActions(
+  actions: readonly ExternalActionRecord[],
+  liveTaskIds: ReadonlySet<string>,
+): { inFlightActions: ExternalActionRecord[]; unresolvedActions: ExternalActionRecord[] } {
+  const inFlightActions: ExternalActionRecord[] = [];
+  const unresolvedActions: ExternalActionRecord[] = [];
+  for (const action of actions) {
+    if (action.status === 'reserved' && action.taskId && liveTaskIds.has(action.taskId)) {
+      inFlightActions.push(action);
+    } else if (action.status === 'uncertain' || action.status === 'reserved') {
+      unresolvedActions.push(action);
+    }
+  }
+  return { inFlightActions, unresolvedActions };
+}
+
 /** Compute the single authoritative UI mood for a workstream from backend state and health signals. */
 export function classifyWorkstreamMood(
   ws: Pick<WorkstreamRecord, 'status' | 'phase' | 'waitFor' | 'recentRuns'>,
@@ -20,33 +56,47 @@ export function classifyWorkstreamMood(
   businessHealth: readonly BusinessHealthRow[] = [],
   diagnosis?: WorkstreamDiagnosis | null,
 ): WorkstreamMood {
-  const latestStatus = ws.recentRuns?.[0]?.status;
+  const runs = ws.recentRuns ?? [];
+  const hasWaitingApproval = runs.some((r) => r.status === 'waiting_approval') || diagnosis?.code === 'approval_pending';
+  if (hasWaitingApproval) return 'attention';
+
+  const hasRunningTask = ws.phase === 'running' || runs.some((r) => r.status === 'running');
+  if (ws.status !== 'done' && ws.status !== 'archived' && hasRunningTask) return 'working';
+
   if (
-    ws.phase === 'circuit_open'
-    || ws.waitFor?.toLowerCase().startsWith('login:')
-    || latestStatus === 'failed'
-    || diagnosis?.severity === 'error'
-    || diagnosis?.code === 'missing_timer'
-    || platformHealth.some((p) => p.status === 'error')
+    diagnosis?.severity === 'error'
     || businessHealth.some((b) => b.status === 'error')
+    || ws.phase === 'circuit_open'
+    || ws.waitFor?.toLowerCase().startsWith('login:')
+    || runs[0]?.status === 'failed'
+    || platformHealth.some((p) => p.status === 'error')
   ) {
     return 'sick';
   }
   if (
-    ws.phase === 'waiting_user'
-    || latestStatus === 'waiting_approval'
-    || latestStatus === 'needs_human_check'
-    || diagnosis?.code === 'approval_pending'
-    || diagnosis?.code === 'human_check'
-    || diagnosis?.code === 'uncertain_action'
+    diagnosis?.severity === 'warn'
+    || ws.phase === 'waiting_user'
+    || runs.some((r) => r.status === 'needs_human_check')
     || platformHealth.some((p) => p.status === 'warn')
   ) {
     return 'attention';
   }
-  if (ws.status === 'active' && ws.phase === 'running') {
-    return 'working';
-  }
   return 'slacking';
+}
+
+/** Resolve one canonical status label aligned across desk card, inspector header, and platform badges. */
+export function resolveWorkstreamStatusLabel(
+  mood: WorkstreamMood,
+  diagnosis?: WorkstreamDiagnosis | null,
+  platformHealth: readonly WorkstreamPlatformHealth[] = [],
+): string {
+  if (mood === 'working') return '干活中';
+  if (mood === 'sick') return '生病';
+  if (mood === 'slacking') return '摸鱼中';
+  if (diagnosis?.code === 'approval_pending') return '待审批';
+  if (diagnosis?.code === 'uncertain_action' || platformHealth.some((p) => p.status === 'warn')) return '待核实';
+  if (diagnosis?.code === 'missing_timer') return '待排期';
+  return '待确认';
 }
 
 /** Build the idle wait patch once an execution blocker (circuit or user wait) is resolved. */

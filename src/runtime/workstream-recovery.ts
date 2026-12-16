@@ -8,6 +8,7 @@ import { taskPin } from './model-routing.js';
 import { platformName } from './platform-catalog.js';
 import { inferWorkstreamMcpTags } from './workstream-protocol.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
+import { collectLiveTaskIds, partitionPendingActions } from './workstream-state-machine.js';
 
 export const TRANSIENT_FAILURE_RE =
   /ACP connection closed|Worker stalled|ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket hang up|terminated|502|503|504|Bad Gateway|Service Unavailable|Target closed|CDP|browser.*disconnect|MCP.*closed/i;
@@ -233,25 +234,26 @@ export function planPartialPlatformRecovery(
   };
 }
 
-export function pendingScopeActions(repo: Pick<ExternalActionRepo, 'listRecent'> | undefined, slug: string): ExternalActionRecord[] {
-  return (repo?.listRecent({ scopeId: `ws:${slug}`, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
-    .filter((a) => a.scopeId === `ws:${slug}` && (a.status === 'reserved' || a.status === 'uncertain'));
+export function pendingScopeActions(
+  repo: Pick<ExternalActionRepo, 'listRecent'> | undefined,
+  slug: string,
+  liveTasks?: readonly Pick<TaskRecord, 'id' | 'status' | 'scopeId'>[],
+  excludeTaskId?: string,
+): ExternalActionRecord[] {
+  const scopeId = `ws:${slug}`;
+  const raw = (repo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
+    .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
+  return partitionPendingActions(raw, collectLiveTaskIds(liveTasks, scopeId, excludeTaskId)).unresolvedActions;
 }
 
 export function isHalfOpenTask(task: TaskRecord): boolean {
-  try {
-    return (JSON.parse(task.payloadJson) as { trigger?: { source?: string } }).trigger?.source === 'half_open';
-  } catch {
-    return false;
-  }
+  try { return (JSON.parse(task.payloadJson) as { trigger?: { source?: string } }).trigger?.source === 'half_open'; }
+  catch { return false; }
 }
 
 export function isReconcileTask(task: TaskRecord): boolean {
-  try {
-    return (JSON.parse(task.payloadJson) as { recoveryMode?: string }).recoveryMode === 'reconcile_readonly';
-  } catch {
-    return false;
-  }
+  try { return (JSON.parse(task.payloadJson) as { recoveryMode?: string }).recoveryMode === 'reconcile_readonly'; }
+  catch { return false; }
 }
 
 export function buildTriggerPayload(

@@ -89,7 +89,11 @@ test('A pending send stays bound to its desk and an error restores the draft wit
   bind();
   input.value='小窗消息';
   for(let i=0;i<2;i++) form.onsubmit({preventDefault(){}});
-  assert.deepEqual(sent,[{text:'小窗消息',scopeId:'ws:blog'}]);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, '小窗消息');
+  assert.equal(sent[0].scopeId, 'ws:blog');
+  assert.equal(typeof sent[0].requestId, 'string');
+  assert.ok(sent[0].requestId.length > 0);
   assert.match(chat.pendingHtml('blog',[]),/小窗消息/);
   assert.equal(chat.pendingHtml('other',[]),'');
   bind();

@@ -169,10 +169,11 @@ export function initChatComposer({ api, showToast, appendPending, onStart, onCom
     let bubble;
     try {
       const limits = await loadLimits();
+      const requestId = globalThis.crypto?.randomUUID?.() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const attachments = prevFiles.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }));
-      const body = JSON.stringify({ text, scopeId: destination, ...(attachments.length ? { attachments } : {}) });
+      const body = JSON.stringify({ text, scopeId: destination, requestId, ...(attachments.length ? { attachments } : {}) });
       if (new TextEncoder().encode(body).byteLength > limits.maxBodyBytes) throw new Error('消息和附件合计超过请求上限。');
-      if (destination === scopeId) bubble = appendPending(text, prevFiles);
+      if (destination === scopeId) bubble = appendPending(text, prevFiles, requestId);
       onStart(destination);
       draft.text = '';
       draft.files = [];

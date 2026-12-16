@@ -147,7 +147,7 @@ export class WorkstreamService {
       );
   }
 
-  getWorkstream(slug: string): WorkstreamRecord | null {
+  private loadBaseWorkstream(slug: string): { ws: WorkstreamRecord; chatMessageCount: number } | null {
     const clean = path.basename(slug.replace(/\.md$/i, ''));
     const entry = this.deps.memory.getProjectEntry(clean);
     if (!entry) return null;
@@ -158,12 +158,17 @@ export class WorkstreamService {
     const topics = this.deps.proactive.listState().topics;
     const ws = buildWorkstreamRecord(entry, runs, allSkills, topics, this.deps.artifacts, sqlRow);
     const stat = this.deps.messageRepo?.listScopeStats?.().find((s) => s.scopeId === workstreamScopeId(ws.slug));
-    return enrichWorkstreamView(this.deps, ws, stat?.messageCount ?? 0);
+    return { ws, chatMessageCount: stat?.messageCount ?? 0 };
+  }
+
+  getWorkstream(slug: string): WorkstreamRecord | null {
+    const base = this.loadBaseWorkstream(slug);
+    return base ? enrichWorkstreamView(this.deps, base.ws, base.chatMessageCount) : null;
   }
 
   getWorkstreamDetail(slug: string): WorkstreamDetailRecord | null {
-    const ws = this.getWorkstream(slug);
-    return ws ? buildWorkstreamDetailView(this.deps, ws) : null;
+    const base = this.loadBaseWorkstream(slug);
+    return base ? buildWorkstreamDetailView(this.deps, base.ws, base.chatMessageCount) : null;
   }
 
   createWorkstream(input: CreateWorkstreamInput): WorkstreamRecord {

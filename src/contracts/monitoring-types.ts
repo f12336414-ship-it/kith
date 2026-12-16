@@ -136,6 +136,7 @@ export interface BusinessHealthRow {
   lastSuccessAt?: string;
   consecutiveFailures: number;
   pendingEvents: number;
+  unresolvedActionCount?: number;
   oldestPendingAt?: string;
   detail?: string;
 }

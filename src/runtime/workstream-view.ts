@@ -1,6 +1,6 @@
 import { workstreamScopeId } from '../contracts/context-types.js';
 import type {
-  EventInboxRepo, EventSubscriptionRepo, ExternalActionRepo, MessageRepo, MonitorPlanRepo,
+  EventInboxRepo, EventSubscriptionRepo, ExternalActionRepo, MessageRepo, MonitorPlanRepo, TaskQueryPort,
 } from '../contracts/ports.js';
 import type {
   WorkstreamActivityItem, WorkstreamDetailRecord, WorkstreamRecord,
@@ -9,9 +9,15 @@ import { buildBusinessHealth, mergeBusinessHealthIntoPlatformHealth } from './se
 import type { WorkstreamActivityTracker } from './workstream-activity.js';
 import { buildPlatformHealth, buildWorkstreamDiagnosis, extractRecoveryEvents } from './workstream-diagnostics.js';
 import { historicalActivityStatus } from './workstream-mapper.js';
-import { classifyWorkstreamMood } from './workstream-state-machine.js';
+import {
+  classifyWorkstreamMood,
+  collectLiveTaskIds,
+  partitionPendingActions,
+  resolveWorkstreamStatusLabel,
+} from './workstream-state-machine.js';
 
 export interface WorkstreamViewDeps {
+  tasks?: Pick<TaskQueryPort, 'listActiveTasks'>;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
   monitorRepo?: MonitorPlanRepo;
   subscriptionRepo?: EventSubscriptionRepo;
@@ -20,14 +26,22 @@ export interface WorkstreamViewDeps {
   messageRepo?: MessageRepo;
 }
 
-/** Collect unresolved external actions scoped to a single workstream. */
-function pendingActionsForScope(deps: WorkstreamViewDeps, scopeId: string) {
-  return (deps.actionRepo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
+/** Partition scoped pending external actions into live in-flight locks vs. unresolved records. */
+function partitionScopeActions(deps: WorkstreamViewDeps, ws: Pick<WorkstreamRecord, 'slug' | 'recentRuns'>) {
+  const scopeId = workstreamScopeId(ws.slug);
+  const raw = (deps.actionRepo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
     .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
+  const liveTaskIds = collectLiveTaskIds([...(deps.tasks?.listActiveTasks() ?? []), ...ws.recentRuns], scopeId);
+  return partitionPendingActions(raw, liveTaskIds);
 }
 
-/** Enrich a projected workstream record with latest activity, platform/business health, and diagnosis. */
-export function enrichWorkstreamView(deps: WorkstreamViewDeps, ws: WorkstreamRecord, chatMessageCount: number): WorkstreamRecord {
+/** Enrich a projected workstream record in one single pass (health, diagnosis, mood, canonical label). */
+export function enrichWorkstreamView(
+  deps: WorkstreamViewDeps,
+  ws: WorkstreamRecord,
+  chatMessageCount: number,
+  recoveryEvents: readonly WorkstreamActivityItem[] = [],
+): WorkstreamRecord {
   let latest = deps.activity?.getLatest(ws.slug);
   if (!latest && ws.recentRuns.length > 0) {
     const r = ws.recentRuns[0];
@@ -38,22 +52,30 @@ export function enrichWorkstreamView(deps: WorkstreamViewDeps, ws: WorkstreamRec
       at: r.receipt?.finishedAt || r.updatedAt,
     };
   }
-  const pending = pendingActionsForScope(deps, workstreamScopeId(ws.slug));
+  const { inFlightActions, unresolvedActions } = partitionScopeActions(deps, ws);
   const readTrace = deps.activity ? (r: WorkstreamRecord['recentRuns'][number]) => deps.activity!.readTaskTrace(r) : undefined;
   const businessHealth = deps.monitorRepo && deps.subscriptionRepo && deps.eventRepo
     ? buildBusinessHealth(
         ws, deps.monitorRepo.listPlans(ws.slug), deps.subscriptionRepo.listSubscriptions(ws.slug),
-        deps.eventRepo.listPendingBySlug(ws.slug), pending,
+        deps.eventRepo.listPendingBySlug(ws.slug), unresolvedActions,
       )
     : undefined;
-  const platformHealth = mergeBusinessHealthIntoPlatformHealth(buildPlatformHealth(ws, pending, readTrace), businessHealth);
-  const diagnosis = buildWorkstreamDiagnosis(ws, platformHealth, pending, []);
+  const platformHealth = mergeBusinessHealthIntoPlatformHealth(
+    buildPlatformHealth(ws, unresolvedActions, readTrace, inFlightActions),
+    businessHealth,
+  );
+  const diagnosis = buildWorkstreamDiagnosis(ws, platformHealth, unresolvedActions, recoveryEvents);
   const mood = classifyWorkstreamMood(ws, platformHealth, businessHealth, diagnosis);
-  return { ...ws, latestActivity: latest, chatMessageCount, platformHealth, businessHealth, diagnosis, mood };
+  const statusLabel = resolveWorkstreamStatusLabel(mood, diagnosis, platformHealth);
+  return { ...ws, latestActivity: latest, chatMessageCount, platformHealth, businessHealth, diagnosis, mood, statusLabel };
 }
 
-/** Assemble the full detail view (messages, activity timeline, monitor plans, events) for one workstream. */
-export function buildWorkstreamDetailView(deps: WorkstreamViewDeps, ws: WorkstreamRecord): WorkstreamDetailRecord {
+/** Assemble the full detail view (messages, activity timeline, monitor plans, events) in one projection pass. */
+export function buildWorkstreamDetailView(
+  deps: WorkstreamViewDeps,
+  ws: WorkstreamRecord,
+  chatMessageCount = ws.chatMessageCount ?? 0,
+): WorkstreamDetailRecord {
   const scopeId = workstreamScopeId(ws.slug);
   const chatMessages = (deps.messageRepo?.listRecent(60, scopeId) ?? []).map((m) => ({
     id: m.id, role: m.role, content: m.content, artifactPath: m.artifactPath, createdAt: m.createdAt,
@@ -76,14 +98,12 @@ export function buildWorkstreamDetailView(deps: WorkstreamViewDeps, ws: Workstre
     .filter((item) => !seenIds.has(item.id) && Boolean(seenIds.add(item.id) || true))
     .sort((a, b) => b.at.localeCompare(a.at))
     .slice(0, 60);
-  const pending = pendingActionsForScope(deps, scopeId);
-  const diagnosis = buildWorkstreamDiagnosis(ws, ws.platformHealth ?? [], pending, recovery);
-  const mood = classifyWorkstreamMood(ws, ws.platformHealth ?? [], ws.businessHealth ?? [], diagnosis);
+  const enriched = enrichWorkstreamView(deps, ws, chatMessageCount, recovery);
   const monitorPlans = deps.monitorRepo?.listPlans(ws.slug);
   const subscriptions = deps.subscriptionRepo?.listSubscriptions(ws.slug);
   const pendingEvents = deps.eventRepo?.listBySlug(ws.slug, { limit: 30 });
   return {
-    workstream: { ...ws, diagnosis, mood }, scopeId, chatMessages,
+    workstream: enriched, scopeId, chatMessages,
     scopeSummary: scopeCtx?.summaryText || undefined, scopeSummaryUpdatedAt: scopeCtx?.updatedAt,
     activity, lastMonitor: monitorPlans?.length ? (deps.activity?.getLastMonitor(ws.slug) ?? null) : null,
     monitorPlans, subscriptions, pendingEvents,

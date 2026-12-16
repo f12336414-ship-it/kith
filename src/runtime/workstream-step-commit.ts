@@ -23,7 +23,7 @@ const carryOpts = (base: WorkstreamTriggerOptions, carryData?: CarryEventData, r
 });
 
 export function prepareDoneEffect(
-  deps: Pick<WorkstreamRuntimeDeps, 'actionRepo'>,
+  deps: Pick<WorkstreamRuntimeDeps, 'actionRepo' | 'taskRepo'>,
   ws: WorkstreamRecord,
   burstTurn: number,
   retryCount: number,
@@ -34,8 +34,9 @@ export function prepareDoneEffect(
   const parentId = receipt.taskId;
   const act = parseWorkstreamNextAction(rawOutput);
   if (receipt.platformIssues?.length) {
+    const liveTasks = deps.taskRepo?.listActive() ?? ws.recentRuns;
     const partial = act?.action === 'ask_user' ? null
-      : planPartialPlatformRecovery(ws, receipt, burstTurn, retryCount, pendingScopeActions(deps.actionRepo, ws.slug), opts.retryBaseMs);
+      : planPartialPlatformRecovery(ws, receipt, burstTurn, retryCount, pendingScopeActions(deps.actionRepo, ws.slug, liveTasks, parentId), opts.retryBaseMs);
     if (partial) {
       return {
         activity: { text: partial.logSummary, level: 'warn' },
@@ -81,7 +82,7 @@ export function prepareDoneEffect(
 }
 
 export function prepareFailedEffect(
-  deps: Pick<WorkstreamRuntimeDeps, 'actionRepo' | 'failoverModel'>,
+  deps: Pick<WorkstreamRuntimeDeps, 'actionRepo' | 'failoverModel' | 'taskRepo'>,
   ws: WorkstreamRecord,
   task: TaskRecord,
   receipt: TaskReceipt,
@@ -90,9 +91,10 @@ export function prepareFailedEffect(
   retryCount: number,
   opts: { retryBaseMs: number; halfOpenDelayMs: number; carryData?: CarryEventData; runIndex?: number }
 ): StepCommitEffect {
+  const liveTasks = deps.taskRepo?.listActive() ?? ws.recentRuns;
   const dec = planFailureRecovery({
     ws, task, receipt, summary, burstTurn, retryCount,
-    pendingActions: pendingScopeActions(deps.actionRepo, ws.slug),
+    pendingActions: pendingScopeActions(deps.actionRepo, ws.slug, liveTasks, task.id),
     retryBaseMs: opts.retryBaseMs, halfOpenDelayMs: opts.halfOpenDelayMs,
     isHalfOpenRun: isHalfOpenTask(task), failoverModel: deps.failoverModel,
   });
