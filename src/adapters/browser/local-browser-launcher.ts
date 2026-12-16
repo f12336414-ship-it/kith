@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { BrowserLauncherPort } from '../../contracts/ports.js';
 import type { BrowserLaunchResult } from '../../contracts/runtime-types.js';
-import type { BrowserLaunchMode } from '../../contracts/web-ports.js';
+import type { BrowserLaunchMode, BrowserSessionCoordinatorPort } from '../../contracts/web-ports.js';
 import {
   buildBrowserLaunchArgs,
   hasLinuxBinary,
@@ -41,11 +41,14 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     workspaceDir: string,
     private readonly cdpPort = Number(process.env.KITH_BROWSER_CDP_PORT || 9222),
     private readonly getProxyUrl?: () => string | undefined,
-    private readonly profile = '', private readonly ensureBridge?: () => void
+    private readonly profile = '', private readonly ensureBridge?: () => void,
+    private readonly coordinator?: BrowserSessionCoordinatorPort
   ) {
     this.profileDir = profile ? path.join(workspaceDir, 'browser-profiles', profile) : path.join(workspaceDir, 'browser-profile');
     this.cdpUrl = `http://127.0.0.1:${this.cdpPort}`;
   }
+
+  get profileName(): string { return this.profile || 'default'; }
 
   dispose(): void {
     if (this.xvfbChild) {
@@ -111,7 +114,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
         while (Date.now() < stopAt && (await this.isRunning())) await new Promise((r) => setTimeout(r, 150));
         this.launchedPid = null;
       } else {
-        const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl);
+        const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl, { protectedIds: this.coordinator?.getProtectedTargetIds(this.cdpUrl) });
         const message = this.mode === 'desktop'
           ? '已在专用浏览器窗口中打开登录页'
           : '已在 Kith 内置浏览器中打开目标页面';
@@ -123,7 +126,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     if (!started.ok) {
       return { launched: false, alreadyRunning: false, cdpUrl: this.cdpUrl, message: started.error! };
     }
-    const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl);
+    const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl, { protectedIds: this.coordinator?.getProtectedTargetIds(this.cdpUrl) });
     const message = this.mode === 'desktop'
       ? '已自动弹出专用登录浏览器，完成后点击下方确认（登录态将持久保留）'
       : '内置浏览器已在后台就绪，可直接在下方实时窗口操作登录（登录态将持久保留）';
@@ -156,8 +159,9 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
   }
 
   private async openWindowsHostUrl(safeUrl: string): Promise<BrowserLaunchResult> {
+    const protectedIds = this.coordinator?.getProtectedTargetIds(this.cdpUrl);
     if (await this.isRunning()) {
-      const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl);
+      const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl, { protectedIds });
       const message = this.mode === 'headless'
         ? '已在 Windows 后台 Chrome 中打开目标页面'
         : '已在 Windows 桌面浏览器中打开目标页面';
@@ -167,7 +171,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     if (!started.ok) {
       return { launched: false, alreadyRunning: false, cdpUrl: this.cdpUrl, message: started.error! };
     }
-    const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl);
+    const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl, { protectedIds });
     const message = this.mode === 'headless'
       ? 'Windows 后台 Chrome 已就绪，可直接在下方实时窗口操作登录（登录态将持久保留）'
       : '已自动启动 Windows 原生 Chrome，可直接操作或在下方实时窗口登录（登录态将持久保留）';

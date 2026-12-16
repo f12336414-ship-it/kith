@@ -2,7 +2,7 @@ import fs from 'node:fs'; import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startBackgroundJobs } from './runtime/background-jobs.js';
 import { CdpLiveView } from './adapters/browser/cdp-live-view.js';
-import { beginCdpTabLease } from './adapters/browser/cdp-profile.js';
+import { BrowserSessionCoordinator } from './adapters/browser/browser-session-coordinator.js';
 import { BrowserProfiles } from './adapters/browser/browser-profiles.js';
 import { probeBrowserSiteSessions, probeSingleSiteCookie } from './adapters/browser/site-session-probe.js';
 import { parseWorkstreamScopeSlug } from './contracts/context-types.js';
@@ -113,7 +113,8 @@ async function bootstrap(): Promise<void> {
     failoverModel: (pin, reason, scopeId) => models.reportConnectionLimit(pin.connectionId, reason, scopeId, Boolean(pin.requiresBrowser)),
   });
   proactive.setWakeupHandler((w) => workstreamRuntime.onWakeup(w));
-  const browsers = new BrowserProfiles(WORKSPACE_DIR, () => settings.get().network.proxyUrl), browserLauncher = browsers.get();
+  const browserCoordinator = new BrowserSessionCoordinator({ locks, onLockReleased: () => taskLane.kick() });
+  const browsers = new BrowserProfiles(WORKSPACE_DIR, () => settings.get().network.proxyUrl, browserCoordinator), browserLauncher = browsers.get();
   const forScope = (scope: string) => {
     const slug = parseWorkstreamScopeSlug(scope);
     if (!slug) return browserLauncher;
@@ -121,7 +122,7 @@ async function bootstrap(): Promise<void> {
     if (!ws) throw new Error('工位不存在');
     return browsers.get(ws.browserProfile);
   };
-  const loginPrompts: LoginPromptManager = new LoginPromptManager(forScope, secrets, notifier, eventBus, undefined, settings, (site) => workstreamRuntime.hasLoginWaiter(site)); loginPrompts.setSessionProbe(probeSingleSiteCookie);
+  const loginPrompts: LoginPromptManager = new LoginPromptManager(forScope, secrets, notifier, eventBus, undefined, settings, (site) => workstreamRuntime.hasLoginWaiter(site), browserCoordinator); loginPrompts.setSessionProbe(probeSingleSiteCookie);
   const chatContext = new ChatContextManager({
     messageRepo: storage.messages, maintenance: storage.maintenance,
     workstreams,
@@ -222,7 +223,7 @@ async function bootstrap(): Promise<void> {
       const l = browsers.get(name);
       if (!await l.ensureRunning()) throw new Error('独立浏览器未就绪，请核对档案和本机桥接服务'); return l.cdpUrl;
     },
-    beginBrowserLease: (cdpUrl) => beginCdpTabLease(cdpUrl, 2),
+    beginBrowserLease: (cdpUrl) => browserCoordinator.beginTaskLease(cdpUrl, 2),
     isWaitingLogin: (id) => loginPrompts.hasPendingForTask(id), cancelTaskLogins: (id) => loginPrompts.cancelForTask(id),
     admission: (task, active) => modelAdmission(settings.get().models, task, active),
     engine: taskEngine, sandbox, capabilityServer: mcpServer, externalMcps, skills: skillLoader,
@@ -281,7 +282,7 @@ async function bootstrap(): Promise<void> {
       onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },
     }),
     createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: emailService }),
-    createBrowserRoutes(params => new CdpLiveView(params.has('login') ? loginPrompts.browserFor(params.get('login')!) : forScope(params.get('scope') || 'main'))),
+    createBrowserRoutes(params => CdpLiveView.forRequest(params, { coordinator: browserCoordinator, forScope, getLoginSession: id => loginPrompts.getSessionContext(id) })),
     bindImChannelRoutes({ qqBot: qqBotChannel, qqQrBind, weixin: weixinChannel }),
   );
   ready = true; await Promise.all([qqBotChannel.start(), weixinChannel.start()]);
@@ -289,7 +290,7 @@ async function bootstrap(): Promise<void> {
   if (authService.getAuthStatus().authorized) chatLane.warmUp(); browserLauncher.warmUp();
   const shutdown = async () => {
     stopJobs(); signalWatcher.stop();
-    for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browsers]) svc.dispose();
+    for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserCoordinator, browsers]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop()]);
     storage.close(); releaseLease();
     process.exit(0);

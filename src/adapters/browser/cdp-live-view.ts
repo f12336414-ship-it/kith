@@ -1,12 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import type {
-  BrowserLauncherPort,
-  BrowserLiveAction,
-  BrowserLiveEvent,
-  BrowserLiveState,
-  BrowserLiveViewPort,
-  BrowserTabInfo,
+  BrowserEnsureOptions, BrowserLauncherPort, BrowserLiveAction, BrowserLiveEvent, BrowserLiveState,
+  BrowserLiveViewPort, BrowserSessionCoordinatorPort, BrowserSessionPhase, BrowserSubscribeOptions, BrowserTabInfo,
 } from '../../contracts/web-ports.js';
-import { CdpSessionClient, clampCoord, resolveKeySpec, validateHttpUrl } from './cdp-session.js';
+import { CdpSessionClient, decodeHtmlEntities, dispatchCdpAction, validateHttpUrl } from './cdp-session.js';
 
 interface CdpListEntry {
   id: string;
@@ -16,18 +13,68 @@ interface CdpListEntry {
   webSocketDebuggerUrl?: string;
 }
 
+export interface CdpLiveSessionContext {
+  ownerId?: string;
+  desiredUrl?: string;
+  targetId?: string;
+  onTargetBound?: (targetId: string) => void;
+}
+
 export class CdpLiveView implements BrowserLiveViewPort {
-  constructor(private readonly launcher: BrowserLauncherPort) {}
+  private readonly coordinator?: BrowserSessionCoordinatorPort;
+  private readonly session?: CdpLiveSessionContext;
+
+  constructor(
+    private readonly launcher: BrowserLauncherPort,
+    options?: { coordinator?: BrowserSessionCoordinatorPort; session?: CdpLiveSessionContext }
+  ) {
+    this.coordinator = options?.coordinator;
+    this.session = options?.session;
+  }
+
+  static forRequest(
+    params: URLSearchParams,
+    deps: {
+      coordinator?: BrowserSessionCoordinatorPort;
+      forScope: (scope: string) => BrowserLauncherPort;
+      getLoginSession: (id: string) => CdpLiveSessionContext & { browser: BrowserLauncherPort };
+    }
+  ): CdpLiveView {
+    if (!params.has('login')) {
+      return new CdpLiveView(deps.forScope(params.get('scope') || 'main'), { coordinator: deps.coordinator });
+    }
+    const ctx = deps.getLoginSession(params.get('login')!);
+    return new CdpLiveView(ctx.browser, { coordinator: deps.coordinator, session: ctx });
+  }
 
   async getState(targetId?: string): Promise<BrowserLiveState> {
-    return this.describe(await this.fetchTargets(), targetId);
+    return this.describe(await this.fetchTargets(), targetId, { desiredUrl: this.safeUrl(this.session?.desiredUrl) });
   }
 
   async open(url?: string): Promise<BrowserLiveState> {
-    if (!url?.trim() && await this.launcher.isRunning()) return this.getState();
-    const launched = await this.launcher.openUrl(url?.trim() ? validateHttpUrl(url) : 'https://x.com/');
-    if (!launched.launched || !launched.targetId) throw new Error(launched.message);
-    return this.requireTarget(launched.targetId);
+    const safeUrl = url?.trim() ? validateHttpUrl(url) : undefined;
+    const state = await this.ensureTarget({ desiredUrl: safeUrl });
+    if (state.phase === 'failed') throw new Error(state.message || '内置浏览器启动失败');
+    return state;
+  }
+
+  async ensureTarget(opts?: BrowserEnsureOptions): Promise<BrowserLiveState> {
+    const wantedId = opts?.targetId?.trim() || this.session?.targetId;
+    const rawUrl = opts?.desiredUrl?.trim() || this.session?.desiredUrl;
+    const desiredUrl = rawUrl ? validateHttpUrl(rawUrl) : undefined;
+    const targets = await this.fetchTargets();
+
+    if (wantedId && targets.some((t) => t.id === wantedId)) {
+      await fetch(`${this.launcher.cdpUrl}/json/activate/${encodeURIComponent(wantedId)}`, { signal: AbortSignal.timeout(2000) }).catch(() => undefined);
+      this.session?.onTargetBound?.(wantedId);
+      return this.describe(targets, wantedId, { desiredUrl });
+    }
+    if (desiredUrl) return this.launchUrlAndDescribe(desiredUrl);
+    if (targets.length > 0) return this.describe(targets, targets[0].id);
+    if (await this.launcher.isRunning()) {
+      return this.describe([], undefined, { phase: 'offline', message: '浏览器已运行，但当前没有打开的标签页' });
+    }
+    return this.launchUrlAndDescribe('https://x.com/');
   }
 
   async dispatchAction(input: BrowserLiveAction): Promise<BrowserLiveState> {
@@ -53,21 +100,40 @@ export class CdpLiveView implements BrowserLiveViewPort {
 
     const cdp = await CdpSessionClient.connect(target.webSocketDebuggerUrl);
     try {
-      await this.runCdpAction(cdp, input);
+      await dispatchCdpAction(cdp, input);
     } finally {
       cdp.close();
     }
     return this.requireTarget(target.id);
   }
 
-  subscribe(targetId: string | undefined, onEvent: (ev: BrowserLiveEvent) => void): () => void {
-    let closed = false;
-    let updating = false;
-    let ws: WebSocket | null = null;
-    let streamTarget = targetId;
-    let lastTabsKey = '';
-    let nextId = 1;
+  subscribe(target: string | BrowserSubscribeOptions | undefined, onEvent: (ev: BrowserLiveEvent) => void): () => void {
+    const opts = typeof target === 'string' ? { targetId: target } : (target ?? {});
+    const desiredUrl = this.safeUrl(opts.desiredUrl || this.session?.desiredUrl);
+    let closed = false, updating = false, ws: WebSocket | null = null;
+    let streamTarget = opts.targetId?.trim() || this.session?.targetId;
+    let lastTabsKey = '', nextId = 1, recoveryAttempts = 0;
 
+    const lease = this.coordinator?.acquireHumanLease({
+      ownerId: `stream:${randomUUID().slice(0, 8)}`,
+      cdpUrl: this.launcher.cdpUrl,
+      profileName: this.launcher.profileName,
+      skipLock: true,
+      targetId: streamTarget,
+    });
+    const bindTarget = (nextId?: string) => {
+      if (streamTarget && streamTarget !== nextId) lease?.unpinTarget(streamTarget);
+      streamTarget = nextId;
+      if (!nextId) return;
+      lease?.pinTarget(nextId);
+      this.session?.onTargetBound?.(nextId);
+    };
+    const emitTabs = (state: BrowserLiveState) => {
+      const key = JSON.stringify(state);
+      if (key === lastTabsKey) return;
+      lastTabsKey = key;
+      onEvent({ event: 'tabs', data: state });
+    };
     const closeSocket = () => {
       const socket = ws;
       ws = null;
@@ -77,7 +143,6 @@ export class CdpLiveView implements BrowserLiveViewPort {
       }
       try { socket.close(); } catch {}
     };
-
     const connect = (chosen: CdpListEntry) => {
       const socket = new WebSocket(chosen.webSocketDebuggerUrl!);
       ws = socket;
@@ -85,10 +150,7 @@ export class CdpLiveView implements BrowserLiveViewPort {
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id: nextId++, method, params }));
       };
       socket.addEventListener('open', () => {
-        if (closed || socket !== ws) {
-          socket.close();
-          return;
-        }
+        if (closed || socket !== ws) { socket.close(); return; }
         send('Page.enable');
         send('Page.captureScreenshot', { format: 'jpeg', quality: 80 });
         send('Page.startScreencast', { format: 'jpeg', quality: 80, maxWidth: 1180, maxHeight: 820, everyNthFrame: 1 });
@@ -105,15 +167,11 @@ export class CdpLiveView implements BrowserLiveViewPort {
           if (frame) send('Page.screencastFrameAck', { sessionId: frame.sessionId });
           const dataBase64 = frame?.data ?? msg.result?.data;
           if (!dataBase64) return;
-          onEvent({
-            event: 'frame',
-            data: {
-              targetId: chosen.id, dataBase64,
-              width: frame?.metadata?.deviceWidth || 1180,
-              height: frame?.metadata?.deviceHeight || 820,
-              at: new Date().toISOString(),
-            },
-          });
+          onEvent({ event: 'frame', data: {
+            targetId: chosen.id, dataBase64,
+            width: frame?.metadata?.deviceWidth || 1180, height: frame?.metadata?.deviceHeight || 820,
+            at: new Date().toISOString(),
+          } });
         } catch {}
       });
       socket.addEventListener('error', () => {
@@ -126,17 +184,40 @@ export class CdpLiveView implements BrowserLiveViewPort {
       updating = true;
       try {
         const targets = await this.fetchTargets();
-        const state = await this.describe(targets, streamTarget);
+        const chosen = streamTarget ? targets.find((t) => t.id === streamTarget) : (!desiredUrl ? targets[0] : undefined);
         if (closed) return;
-        const key = JSON.stringify(state);
-        if (key !== lastTabsKey) onEvent({ event: 'tabs', data: state });
-        lastTabsKey = key;
-        const target = targets.find((t) => t.id === state.activeTargetId);
-        if (!target) closeSocket();
-        else if (!ws || ws.readyState === WebSocket.CLOSED) {
-          streamTarget = target.id;
-          connect(target);
+        if (chosen) {
+          recoveryAttempts = 0;
+          bindTarget(chosen.id);
+          emitTabs(await this.describe(targets, chosen.id, { desiredUrl }));
+          if (!ws || ws.readyState === WebSocket.CLOSED) connect(chosen);
+          return;
         }
+        closeSocket();
+        if (desiredUrl && recoveryAttempts < 2) {
+          recoveryAttempts += 1;
+          emitTabs(await this.describe(targets, undefined, {
+            desiredUrl, phase: 'recovering', message: '目标标签已关闭，正在自动重新打开...',
+          }));
+          const recovered = await this.ensureTarget({ desiredUrl });
+          if (closed) return;
+          if (recovered.phase === 'attached' && recovered.activeTargetId) {
+            bindTarget(recovered.activeTargetId);
+            emitTabs(recovered);
+            const recTarget = (await this.fetchTargets()).find((t) => t.id === recovered.activeTargetId);
+            if (!closed && recTarget) connect(recTarget);
+          } else {
+            emitTabs({ ...recovered, phase: 'failed', activeTargetId: null, message: recovered.message || '自动恢复目标标签失败，请点击「启动/重连」' });
+          }
+          return;
+        }
+        if (!desiredUrl && targets.length > 0) {
+          bindTarget(targets[0].id);
+          emitTabs(await this.describe(targets, targets[0].id));
+          connect(targets[0]);
+          return;
+        }
+        emitTabs(await this.describe(targets, undefined, { desiredUrl, phase: targets.length > 0 ? 'failed' : undefined }));
       } catch (err) {
         if (!closed) onEvent({ event: 'error', data: { message: err instanceof Error ? err.message : String(err) } });
       } finally {
@@ -151,20 +232,48 @@ export class CdpLiveView implements BrowserLiveViewPort {
       closed = true;
       clearInterval(timer);
       closeSocket();
+      lease?.release();
     };
   }
 
-  private async describe(targets: CdpListEntry[], preferredTargetId?: string): Promise<BrowserLiveState> {
+  private async launchUrlAndDescribe(safeUrl: string): Promise<BrowserLiveState> {
+    const launched = await this.launcher.openUrl(safeUrl);
+    const targets = await this.fetchTargets();
+    if (!launched.launched || !launched.targetId) {
+      return this.describe(targets, undefined, { desiredUrl: safeUrl, phase: 'failed', message: launched.message });
+    }
+    this.session?.onTargetBound?.(launched.targetId);
+    return this.describe(targets, launched.targetId, { desiredUrl: safeUrl });
+  }
+
+  private safeUrl(raw?: string): string | undefined {
+    const trimmed = raw?.trim();
+    if (!trimmed) return undefined;
+    try { return validateHttpUrl(trimmed); } catch { return undefined; }
+  }
+
+  private async describe(
+    targets: CdpListEntry[],
+    preferredTargetId?: string,
+    meta?: { desiredUrl?: string; phase?: BrowserSessionPhase; message?: string }
+  ): Promise<BrowserLiveState> {
     const chosen = preferredTargetId ? targets.find((t) => t.id === preferredTargetId) : targets[0];
-    const activeTargetId = chosen?.id ?? null;
+    const activeTargetId = meta?.phase === 'recovering' || meta?.phase === 'failed' ? null : (chosen?.id ?? null);
+    const running = targets.length > 0 || await this.launcher.isRunning();
+    const phase: BrowserSessionPhase = meta?.phase ?? (activeTargetId ? 'attached' : 'offline');
     return {
-      running: targets.length > 0 || await this.launcher.isRunning(),
+      running,
       mode: this.launcher.mode ?? 'headless',
+      phase,
       tabs: targets.map((t): BrowserTabInfo => ({
-        id: t.id, title: (t.title || t.url || '新标签页').slice(0, 80),
-        url: t.url || 'about:blank', active: t.id === activeTargetId,
+        id: t.id,
+        title: decodeHtmlEntities(t.title || t.url || '新标签页').slice(0, 80),
+        url: t.url || 'about:blank',
+        active: t.id === activeTargetId,
       })),
       activeTargetId,
+      ...(meta?.desiredUrl ? { desiredUrl: meta.desiredUrl } : {}),
+      ...(meta?.message ? { message: meta.message } : {}),
     };
   }
 
@@ -172,53 +281,6 @@ export class CdpLiveView implements BrowserLiveViewPort {
     const state = await this.getState(targetId);
     if (state.activeTargetId !== targetId) throw new Error('目标标签页已关闭或不可用，请重新选择。');
     return state;
-  }
-
-  private async runCdpAction(cdp: CdpSessionClient, input: BrowserLiveAction): Promise<void> {
-    if (input.action === 'click') {
-      const x = clampCoord(input.x), y = clampCoord(input.y), button = input.button ?? 'left', clickCount = input.clickCount ?? 1;
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount, buttons: 1 });
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount, buttons: 0 });
-      return;
-    }
-    if (input.action === 'mouse_down' || input.action === 'mouse_up' || input.action === 'mouse_move') {
-      const x = clampCoord(input.x), y = clampCoord(input.y);
-      const type = input.action === 'mouse_down' ? 'mousePressed' : input.action === 'mouse_up' ? 'mouseReleased' : 'mouseMoved';
-      const button = input.action === 'mouse_move' ? 'none' : (input.button ?? 'left');
-      const buttons = input.action === 'mouse_move' ? (input.buttons ?? 0) : input.action === 'mouse_down' ? 1 : 0;
-      await cdp.send('Input.dispatchMouseEvent', { type, x, y, button, buttons, clickCount: 1 });
-      return;
-    }
-    if (input.action === 'wheel') {
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: clampCoord(input.x), y: clampCoord(input.y), deltaX: Math.round(input.deltaX ?? 0), deltaY: Math.round(input.deltaY) });
-      return;
-    }
-    if (input.action === 'text') {
-      await cdp.send('Input.insertText', { text: input.text.slice(0, 4000) });
-      return;
-    }
-    if (input.action === 'key') {
-      const k = resolveKeySpec(input.key);
-      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk });
-      if (k.text) await cdp.send('Input.dispatchKeyEvent', { type: 'char', key: k.key, text: k.text, unmodifiedText: k.text });
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk });
-      return;
-    }
-    if (input.action === 'navigate') {
-      await cdp.send('Page.navigate', { url: validateHttpUrl(input.url) });
-      return;
-    }
-    if (input.action === 'reload') {
-      await cdp.send('Page.reload', { ignoreCache: false });
-      return;
-    }
-    if (input.action === 'back' || input.action === 'forward') {
-      const hist = (await cdp.send('Page.getNavigationHistory')) as { currentIndex?: number; entries?: Array<{ id: number }> };
-      const idx = (hist?.currentIndex ?? 0) + (input.action === 'back' ? -1 : 1);
-      const entry = hist?.entries?.[idx];
-      if (entry) await cdp.send('Page.navigateToHistoryEntry', { entryId: entry.id });
-    }
   }
 
   private async fetchTargets(): Promise<CdpListEntry[]> {

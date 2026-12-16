@@ -1,3 +1,4 @@
+import type { SettingsPort } from '../contracts/ports.js';
 import type { LoginRequestRecord } from '../contracts/runtime-types.js';
 import type { SiteBinding } from '../contracts/settings-types.js';
 import { targetsLocalControl } from '../kernel/local-control.js';
@@ -35,4 +36,17 @@ export function matchesLoginEntry(
   if (match.secretPrefix && record.secretPrefix === match.secretPrefix) return true;
   const s = match.site?.trim().toLowerCase();
   return Boolean(s && (record.site.toLowerCase().includes(s) || s.includes(record.site.toLowerCase())));
+}
+
+export function markSiteVerifiedInSettings(settings: SettingsPort | undefined, record: LoginRequestRecord): void {
+  if (!settings) return;
+  const origin = new URL(record.url).origin;
+  const nowIso = new Date().toISOString();
+  let changed = false;
+  const sites = (settings.get().sites ?? []).map((site) => {
+    if (site.secretPrefix !== record.secretPrefix && new URL(site.url).origin !== origin) return site;
+    changed = true;
+    return { ...site, lastVerifiedAt: nowIso };
+  });
+  if (changed) settings.update({ sites });
 }

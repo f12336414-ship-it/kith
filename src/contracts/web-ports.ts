@@ -1,6 +1,7 @@
 import type { BrowserLaunchResult } from './runtime-types.js';
 
 export type BrowserLaunchMode = 'xvfb' | 'headless' | 'desktop';
+export type BrowserSessionPhase = 'connecting' | 'attached' | 'recovering' | 'offline' | 'failed';
 
 export interface BrowserTabInfo {
   id: string;
@@ -12,8 +13,21 @@ export interface BrowserTabInfo {
 export interface BrowserLiveState {
   running: boolean;
   mode: BrowserLaunchMode;
+  phase: BrowserSessionPhase;
   tabs: BrowserTabInfo[];
   activeTargetId: string | null;
+  desiredUrl?: string;
+  message?: string;
+}
+
+export interface BrowserEnsureOptions {
+  targetId?: string;
+  desiredUrl?: string;
+}
+
+export interface BrowserSubscribeOptions {
+  targetId?: string;
+  desiredUrl?: string;
 }
 
 export interface BrowserLiveFrame {
@@ -48,17 +62,48 @@ export type BrowserLiveAction =
 export interface BrowserLiveViewPort {
   getState(preferredTargetId?: string): Promise<BrowserLiveState>;
   open(url?: string): Promise<BrowserLiveState>;
+  ensureTarget(opts?: BrowserEnsureOptions): Promise<BrowserLiveState>;
   dispatchAction(input: BrowserLiveAction): Promise<BrowserLiveState>;
-  subscribe(targetId: string | undefined, onEvent: (ev: BrowserLiveEvent) => void): () => void;
+  subscribe(target: string | BrowserSubscribeOptions | undefined, onEvent: (ev: BrowserLiveEvent) => void): () => void;
 }
 
 export interface BrowserLauncherPort {
   readonly cdpUrl: string;
   readonly mode?: BrowserLaunchMode;
+  readonly profileName?: string;
   isRunning(): Promise<boolean>;
   ensureRunning?(): Promise<boolean>;
   openUrl(url: string): Promise<BrowserLaunchResult>;
   dispose?(): void;
+}
+
+export interface BrowserLockPort {
+  acquire(ownerId: string, keys: string[], ttlMs?: number): { acquired: boolean };
+  renewHeld(): void;
+  releaseAll(ownerId: string): number;
+  readonly renewalIntervalMs?: number;
+}
+
+export interface HumanBrowserLease {
+  readonly ownerId: string;
+  readonly cdpUrl: string;
+  readonly lockAcquired: boolean;
+  pinTarget(targetId: string): void;
+  unpinTarget(targetId: string): void;
+  release(): void;
+}
+
+export interface BrowserSessionCoordinatorPort {
+  acquireHumanLease(input: {
+    ownerId: string;
+    cdpUrl: string;
+    profileName?: string;
+    skipLock?: boolean;
+    targetId?: string;
+  }): HumanBrowserLease;
+  beginTaskLease(cdpUrl: string, maxIdleTabs?: number): Promise<() => Promise<void>>;
+  getProtectedTargetIds(cdpUrl: string): ReadonlySet<string>;
+  dispose(): void;
 }
 
 export interface SiteBrowserVerifyItem {

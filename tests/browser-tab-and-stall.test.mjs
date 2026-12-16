@@ -11,6 +11,7 @@ import {
   openOrFocusCdpTab,
   pruneCdpTabs,
 } from '../dist/adapters/browser/cdp-profile.js';
+import { BrowserSessionCoordinator } from '../dist/adapters/browser/browser-session-coordinator.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
@@ -194,6 +195,58 @@ test('WorkerStallWatchdog pauses during waiting_approval and aborts hung worker 
     } finally {
       await manager.dispose();
       proactive.dispose();
+      store.close();
+      await cdp.close();
+    }
+  });
+});
+
+test('BrowserSessionCoordinator protects human-pinned tabs, coordinates browser profile locks, and reuses redirected site tabs', async () => {
+  await withTempDir(async (ws) => {
+    const cdp = await startMockCdp(['https://juejin.cn/', 'https://x.com/home']);
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const locks = new ResourceLockManager(store.locks);
+    let kicked = 0;
+    const coordinator = new BrowserSessionCoordinator({ locks, onLockReleased: () => { kicked++; } });
+    try {
+      const releaseTask = await coordinator.beginTaskLease(cdp.cdpUrl, 2);
+      const taskTab = cdp.open('https://juejin.cn/editor');
+
+      // Concurrent human login opens CSDN AFTER task start and gets redirected to passport.csdn.net
+      const humanLease = coordinator.acquireHumanLease({ ownerId: 'login_csdn', cdpUrl: cdp.cdpUrl, profileName: 'default' });
+      assert.equal(humanLease.lockAcquired, true);
+      const csdnTab = cdp.open('https://passport.csdn.net/login');
+      humanLease.pinTarget(csdnTab.id);
+
+      // Background task cannot claim browser:default while human login holds it
+      assert.equal(locks.acquire('task_blocked', ['browser:default']).acquired, false);
+
+      // Task lease release must close taskTab, trim excess, and NEVER close human-pinned csdnTab
+      await releaseTask();
+      const remaining = await listCdpPageTabs(cdp.cdpUrl);
+      assert.equal(remaining.some((t) => t.id === csdnTab.id), true, 'Human-pinned tab survived task pruning');
+      assert.equal(remaining.some((t) => t.id === taskTab.id), false, 'Unpinned task tab was pruned');
+
+      // openOrFocusCdpTab focuses redirected passport.csdn.net for mp.csdn.net instead of opening a duplicate
+      const matchedCsdn = await openOrFocusCdpTab(cdp.cdpUrl, 'https://mp.csdn.net/', {
+        protectedIds: coordinator.getProtectedTargetIds(cdp.cdpUrl),
+      });
+      assert.equal(matchedCsdn, csdnTab.id);
+
+      // Releasing human lease frees resource lock and kicks queued tasks; skipLock does not contend with task lock
+      humanLease.release();
+      assert.equal(kicked, 1);
+      assert.equal(locks.listActive().length, 0);
+      assert.equal(locks.acquire('task_holder', ['browser:default']).acquired, true);
+      const taskPromptLease = coordinator.acquireHumanLease({
+        ownerId: 'task_login', cdpUrl: cdp.cdpUrl, profileName: 'default', skipLock: true, targetId: csdnTab.id,
+      });
+      assert.equal(taskPromptLease.lockAcquired, false);
+      assert.equal(coordinator.getProtectedTargetIds(cdp.cdpUrl).has(csdnTab.id), true);
+      taskPromptLease.release();
+      locks.releaseAll('task_holder');
+    } finally {
+      coordinator.dispose();
       store.close();
       await cdp.close();
     }

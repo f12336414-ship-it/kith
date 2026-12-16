@@ -6,7 +6,7 @@ import type { ContextExpandInput, ContextExpandResult, ContextSearchHit, Context
 import type { EmailAccountSummary, EmailListInput, EmailMessageDetail, EmailMessageSummary, EmailReadInput, EmailSendInput, EmailSendResult } from './email-types.js';
 import type { ExternalActionFinishInput, ExternalActionListQuery, ExternalActionRecord, ExternalActionReserveInput, ExternalActionReserveResult } from './external-action-types.js';
 import type { TaskCancellation, ToolExecutionContext } from './runtime-ports.js';
-export type { BrowserLauncherPort, ObservabilityUiPort } from './web-ports.js';
+export type { BrowserLauncherPort, BrowserSessionCoordinatorPort, HumanBrowserLease, ObservabilityUiPort } from './web-ports.js';
 export * from './context-types.js';
 export * from './email-types.js';
 export * from './external-action-types.js';

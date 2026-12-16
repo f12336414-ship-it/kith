@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
+import type { BrowserSessionCoordinatorPort } from '../../contracts/web-ports.js';
 import { profileName, PROFILE_PORT_START, PROFILE_PORT_END } from '../../contracts/browser-profiles.js';
 import { isWindowsHostBrowserMode } from './browser-launch-config.js';
 import { LocalBrowserLauncher } from './local-browser-launcher.js';
@@ -15,7 +16,11 @@ function firstPort(name: string): number {
 export class BrowserProfiles {
   private readonly launchers = new Map<string, LocalBrowserLauncher>();
   private readonly bridges = new Map<number, ChildProcess>();
-  constructor(private readonly workspace: string, private readonly proxy: () => string | undefined) {}
+  constructor(
+    private readonly workspace: string,
+    private readonly proxy: () => string | undefined,
+    private readonly coordinator?: BrowserSessionCoordinatorPort
+  ) {}
 
   get(raw = ''): LocalBrowserLauncher {
     const name = profileName(raw);
@@ -31,7 +36,7 @@ export class BrowserProfiles {
       }
     }
     const bridge = name && isWindowsHostBrowserMode() ? () => this.bridge(port) : undefined;
-    const launcher = new LocalBrowserLauncher(this.workspace, port, this.proxy, name, bridge);
+    const launcher = new LocalBrowserLauncher(this.workspace, port, this.proxy, name, bridge, this.coordinator);
     this.launchers.set(name, launcher);
     return launcher;
   }

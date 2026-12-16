@@ -38,8 +38,10 @@ export function createBrowserRoutes(view: BrowserLiveViewPort | ((params: URLSea
       if (method === 'POST' && p === '/api/browser/open') {
         const body = await readJson();
         const rawUrl = typeof body.url === 'string' ? body.url.trim() : undefined;
+        const targetId = typeof body.targetId === 'string' ? body.targetId.trim() : undefined;
         try {
-          sendJson(200, { state: await liveView.open(rawUrl) });
+          const state = await liveView.ensureTarget({ targetId, desiredUrl: rawUrl });
+          sendJson(state.phase === 'failed' ? 400 : 200, state.phase === 'failed' ? { error: state.message || '启动浏览器失败', state } : { state });
         } catch (err) {
           sendJson(400, { error: err instanceof Error ? err.message : String(err) });
         }
@@ -61,7 +63,8 @@ export function createBrowserRoutes(view: BrowserLiveViewPort | ((params: URLSea
       }
       if (method === 'GET' && p === '/api/browser/stream') {
         const targetId = url.searchParams.get('targetId')?.trim() || undefined;
-        openEventStream((write) => liveView.subscribe(targetId, (ev) => write(ev.event, ev.data)));
+        const desiredUrl = url.searchParams.get('desiredUrl')?.trim() || undefined;
+        openEventStream((write) => liveView.subscribe({ targetId, desiredUrl }, (ev) => write(ev.event, ev.data)));
         return true;
       }
       return false;

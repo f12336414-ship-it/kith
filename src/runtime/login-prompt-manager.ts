@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_CHAT_SCOPE, normalizeScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
-import type { BrowserLauncherPort, NotifierPort, SecretsPort, SettingsPort } from '../contracts/ports.js';
+import type {
+  BrowserLauncherPort, BrowserSessionCoordinatorPort, HumanBrowserLease, NotifierPort, SecretsPort, SettingsPort,
+} from '../contracts/ports.js';
 import type { LoginCompleteInput, LoginRequestInput, LoginRequestRecord, LoginResolveResult } from '../contracts/runtime-types.js';
-import { formatBoundSitesSummary, matchesLoginEntry, parseHttpUrl, toSecretPrefix } from './login-prompt-helpers.js';
+import {
+  formatBoundSitesSummary, markSiteVerifiedInSettings, matchesLoginEntry, parseHttpUrl, toSecretPrefix,
+} from './login-prompt-helpers.js';
 
 export { formatBoundSitesSummary };
 
@@ -11,6 +15,7 @@ interface PendingEntry {
   browser: BrowserLauncherPort;
   record: LoginRequestRecord;
   taskId?: string;
+  humanLease?: HumanBrowserLease;
   waiters: Array<(res: LoginResolveResult) => void>;
   timer?: ReturnType<typeof setTimeout>;
   completing?: boolean;
@@ -28,7 +33,8 @@ export class LoginPromptManager {
     private readonly eventBus: EventBusPort,
     private readonly onUnawaitedComplete?: (record: LoginRequestRecord, result: LoginResolveResult) => void,
     private readonly settings?: SettingsPort,
-    private readonly hasLoginWaiter?: (site: string) => boolean
+    private readonly hasLoginWaiter?: (site: string) => boolean,
+    private readonly coordinator?: BrowserSessionCoordinatorPort
   ) {}
 
   setSessionProbe(probe: (cdpUrl: string, siteUrl: string) => Promise<string | null>): void {
@@ -64,6 +70,20 @@ export class LoginPromptManager {
     if (!entry) throw new Error('登录请求已关闭');
     return entry.browser;
   }
+  getSessionContext(id: string): {
+    browser: BrowserLauncherPort; ownerId: string; desiredUrl: string; targetId?: string; onTargetBound: (targetId: string) => void;
+  } {
+    const entry = this.pending.get(id);
+    if (!entry) throw new Error('登录请求已关闭');
+    return {
+      browser: entry.browser, ownerId: id, desiredUrl: entry.record.url, targetId: entry.record.browserTargetId,
+      onTargetBound: (targetId: string) => {
+        if (entry.record.browserTargetId && entry.record.browserTargetId !== targetId) entry.humanLease?.unpinTarget(entry.record.browserTargetId);
+        entry.record.browserTargetId = targetId;
+        entry.humanLease?.pinTarget(targetId);
+      },
+    };
+  }
   listPending(): LoginRequestRecord[] { return [...this.pending.values()].map((e) => ({ ...e.record })); }
 
   async request(input: LoginRequestInput): Promise<LoginResolveResult> {
@@ -75,7 +95,7 @@ export class LoginPromptManager {
     if (input.skipIfLoggedIn && this.probeSiteLoggedIn) {
       const matched = await this.probeSiteLoggedIn(resolvedBrowser.cdpUrl, parsed.toString()).catch(() => null);
       if (matched) {
-        this.markSiteVerified({
+        markSiteVerifiedInSettings(this.settings, {
           id: 'probe', scopeId, site: siteName, url: parsed.toString(), reason: '',
           secretPrefix, cdpUrl: resolvedBrowser.cdpUrl, browserReady: true,
           browserMessage: '', status: 'completed', createdAt: new Date().toISOString(),
@@ -102,7 +122,10 @@ export class LoginPromptManager {
         browserMessage: '点击「重连 / 切换页面」打开目标站点，或填写可选凭据。',
         createdAt: new Date().toISOString(),
       };
-      entry = { record, browser: resolvedBrowser, taskId: input.taskId, waiters: [] };
+      const humanLease = this.coordinator?.acquireHumanLease({
+        ownerId: record.id, cdpUrl: resolvedBrowser.cdpUrl, profileName: resolvedBrowser.profileName, skipLock: Boolean(input.taskId),
+      });
+      entry = { record, browser: resolvedBrowser, taskId: input.taskId, humanLease, waiters: [] };
       this.pending.set(record.id, entry);
     } else if (input.taskId) {
       entry.taskId = input.taskId;
@@ -127,6 +150,7 @@ export class LoginPromptManager {
         entry.record.browserReady = launch.launched;
         entry.record.browserMessage = launch.message;
         entry.record.browserTargetId = launch.targetId;
+        if (launch.targetId) entry.humanLease?.pinTarget(launch.targetId);
       }, () => {
         entry.record.browserReady = false;
         entry.record.browserTargetId = undefined;
@@ -161,7 +185,7 @@ export class LoginPromptManager {
           saved.push({ key, prior: this.secrets.get(key) }); this.secrets.set(key, val);
         }
         if (!browserConnected && saved.length === 0) throw new Error('请在内置浏览器完成登录，或提供登录凭据。');
-        this.markSiteVerified(entry.record);
+        markSiteVerifiedInSettings(this.settings, entry.record);
       } catch (err) {
         for (const { key, prior } of saved.reverse()) { try { if (prior === undefined) this.secrets.remove(key); else this.secrets.set(key, prior); } catch {} }
         throw err;
@@ -181,23 +205,11 @@ export class LoginPromptManager {
     }
   }
 
-  private markSiteVerified(record: LoginRequestRecord): void {
-    if (!this.settings) return;
-    const origin = new URL(record.url).origin;
-    const nowIso = new Date().toISOString();
-    let changed = false;
-    const sites = (this.settings.get().sites ?? []).map((site) => {
-      if (site.secretPrefix !== record.secretPrefix && new URL(site.url).origin !== origin) return site;
-      changed = true;
-      return { ...site, lastVerifiedAt: nowIso };
-    });
-    if (changed) this.settings.update({ sites });
-  }
-
   private finish(entry: PendingEntry, result: LoginResolveResult & { status: 'completed' | 'cancelled' | 'timed_out' }): void {
     const { id, site, url, scopeId } = entry.record;
     this.pending.delete(id);
     if (entry.timer) clearTimeout(entry.timer);
+    entry.humanLease?.release();
     const waiters = entry.waiters.splice(0);
     for (const resolve of waiters) resolve(result);
     this.eventBus.emit('login.resolved', {

@@ -7,9 +7,10 @@ const PASSTHROUGH_KEYS = new Set([
 
 const MODE_LABEL = { xvfb: 'Xvfb 后台渲染', headless: '无头后台引擎', desktop: '桌面渲染窗口' };
 
-export function mountBrowserViewport(container, { api: request, scope = 'main', loginId, initialUrl = '', initialTargetId, showToast, autoStart = true }) {
+export function mountBrowserViewport(container, { api: request, scope = 'main', loginId, initialUrl = '', initialTargetId, showToast, autoStart = true, onStatusChange }) {
   const route = (url) => url + (url.includes('?') ? '&' : '?') + new URLSearchParams(loginId ? { login: loginId } : { scope });
   const api = (url, options) => request(route(url), options);
+  const emitStatus = (status) => { try { onStatusChange?.(status); } catch {} };
   let destroyed = false;
   let es = null;
   let currentTargetId = null;
@@ -95,15 +96,24 @@ export function mountBrowserViewport(container, { api: request, scope = 'main', 
 
   function renderState(state) {
     if (destroyed || !state) return;
+    const phase = state.phase || (state.activeTargetId ? 'attached' : 'offline');
     modeEl.textContent = state.running ? (MODE_LABEL[state.mode] || '后台运行中') : '未启动';
     modeEl.classList.toggle('ok', Boolean(state.running));
-    if (!state.running) {
-      overlayEl.textContent = '内置浏览器未启动，点击「启动/重连」开启';
-      overlayEl.classList.remove('hidden');
+    currentTargetId = phase === 'attached' ? (state.activeTargetId || null) : null;
+    const activeTab = currentTargetId ? ((state.tabs || []).find((t) => t.id === currentTargetId) || null) : null;
+    if (document.activeElement !== urlInput) {
+      urlInput.value = activeTab?.url || state.desiredUrl || initialUrl || '';
     }
-    currentTargetId = state.activeTargetId || null;
-    const activeTab = (state.tabs || []).find((t) => t.active) || state.tabs?.[0];
-    if (activeTab && document.activeElement !== urlInput) urlInput.value = activeTab.url || '';
+    if (phase === 'recovering') {
+      clearFrame(state.message || '目标标签已关闭，正在自动重新打开...');
+    } else if (phase !== 'attached') {
+      const msg = state.message || (!state.running ? '内置浏览器未启动，点击「启动/重连」开启' : '没有可操作的目标标签，请启动浏览器或重新选择');
+      clearFrame(msg);
+    }
+
+    const modeName = MODE_LABEL[state.mode] || '后台浏览器';
+    const statusMessage = state.message || (activeTab ? `已连接 ${modeName} · ${activeTab.title || activeTab.url}` : (!state.running ? '内置浏览器未启动' : '等待绑定目标标签页'));
+    emitStatus({ phase, ready: phase === 'attached', message: statusMessage, activeTab, running: Boolean(state.running), mode: state.mode });
 
     tabsEl.innerHTML = (state.tabs || []).map((t) => `
       <div class="bv-tab ${t.active ? 'active' : ''}" data-tab-id="${escapeHtml(t.id)}">
@@ -139,17 +149,29 @@ export function mountBrowserViewport(container, { api: request, scope = 'main', 
   function connectStream(targetId) {
     if (destroyed) return;
     closeStream();
-    if (!targetId) {
+    if (!targetId && !initialUrl) {
       clearFrame('没有可操作的目标标签，请启动浏览器或重新选择');
+      emitStatus({ phase: 'offline', ready: false, message: '没有可操作的目标标签，请点击「启动/重连」' });
       return;
     }
-    const stream = new EventSource(route(`/api/browser/stream?targetId=${encodeURIComponent(targetId)}`), { withCredentials: true });
+    let boundTargetId = targetId || null;
+    const qs = new URLSearchParams();
+    if (targetId) qs.set('targetId', targetId);
+    if (initialUrl) qs.set('desiredUrl', initialUrl);
+    const query = qs.toString();
+    const stream = new EventSource(route(`/api/browser/stream${query ? `?${query}` : ''}`), { withCredentials: true });
     es = stream;
     stream.addEventListener('tabs', (e) => {
       if (es !== stream) return;
       try {
         const state = JSON.parse(e.data);
-        if (state.activeTargetId !== targetId) clearFrame('目标标签已关闭，请重新选择');
+        const phase = state.phase || (state.activeTargetId ? 'attached' : 'offline');
+        if (phase === 'attached' && state.activeTargetId && state.activeTargetId !== boundTargetId) {
+          boundTargetId = state.activeTargetId;
+          clearFrame('已切换或恢复目标页面，正在加载画面...');
+        } else if (phase !== 'attached') {
+          boundTargetId = null;
+        }
         renderState(state);
       } catch {}
     });
@@ -164,6 +186,7 @@ export function mountBrowserViewport(container, { api: request, scope = 'main', 
         try { text = JSON.parse(e.data).message || text; } catch {}
       }
       clearFrame(text);
+      emitStatus({ phase: 'recovering', ready: false, message: text });
     });
   }
 
@@ -220,17 +243,18 @@ export function mountBrowserViewport(container, { api: request, scope = 'main', 
   async function launchOrReconnect(targetId) {
     if (destroyed) return;
     const version = beginSelection('正在启动或连接 Kith 内置浏览器...');
+    emitStatus({ phase: 'connecting', ready: false, message: '正在连接内置浏览器并打开目标页面...' });
     try {
       const url = initialUrl || urlInput.value.trim();
-      const { state } = targetId
-        ? await api(`/api/browser/state?targetId=${encodeURIComponent(targetId)}`)
-        : await api('/api/browser/open', { method: 'POST', body: JSON.stringify(url ? { url } : {}) });
+      const body = { ...(targetId ? { targetId } : {}), ...(url ? { url } : {}) };
+      const { state } = await api('/api/browser/open', { method: 'POST', body: JSON.stringify(body) });
       finishSelection(version, state);
     } catch (err) {
       if (destroyed || version !== selectionVersion) return;
       selecting = false;
       currentTargetId = null;
       clearFrame(`启动失败：${err.message}`);
+      emitStatus({ phase: 'failed', ready: false, message: `连接内置浏览器失败：${err.message}` });
       showToast?.(`启动浏览器失败：${err.message}`);
     }
   }

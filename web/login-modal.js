@@ -38,9 +38,18 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
 
   closeBtn.addEventListener('click', () => dialog.close('dismiss'));
 
-  function renderBrowserStatus(box, ready, msg) {
-    box.className = `login-status-pill ${ready ? 'ok' : 'warn'}`;
-    box.innerHTML = `${ready ? ICONS.check : ICONS.alert}<span>${escapeHtml(msg)}</span>`;
+  function renderBrowserStatus(box, status) {
+    const phase = status?.phase || (status?.ready ? 'attached' : 'connecting');
+    if (phase === 'attached') {
+      box.className = 'login-status-pill ok';
+      box.innerHTML = `${ICONS.check}<span>${escapeHtml(status?.message || '已连接内置浏览器并打开目标页面')}</span>`;
+    } else if (phase === 'connecting' || phase === 'recovering') {
+      box.className = 'login-status-pill';
+      box.innerHTML = `<span>⏳ ${escapeHtml(status?.message || '正在连接内置浏览器并打开目标页面...')}</span>`;
+    } else {
+      box.className = 'login-status-pill warn';
+      box.innerHTML = `${ICONS.alert}<span>${escapeHtml(status?.message || '内置浏览器尚未就绪，请点击「重连 / 切换页面」')}</span>`;
+    }
   }
 
   function openRequest(rec) {
@@ -98,9 +107,10 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
     `;
 
     const statusEl = body.querySelector('#login-browser-status');
-    renderBrowserStatus(statusEl, rec.browserReady, rec.browserMessage);
+    renderBrowserStatus(statusEl, { phase: 'connecting', message: '正在连接内置浏览器并打开目标页面...' });
     activeViewport = mountBrowserViewport(body.querySelector('#login-live-viewport'), {
       api, loginId: rec.id, initialUrl: rec.url, initialTargetId: rec.browserTargetId, showToast, autoStart: true,
+      onStatusChange: (status) => renderBrowserStatus(statusEl, status),
     });
 
     const passInput = body.querySelector('#lf-site-pass');
@@ -119,7 +129,6 @@ export function initLoginModal({ dialog, body, closeBtn, api, showToast, onChang
       btn.textContent = '正在拉起...';
       try {
         const res = await api(`/api/login-requests/${encodeURIComponent(rec.id)}/launch-browser`, { method: 'POST' });
-        if (res.request) renderBrowserStatus(statusEl, res.request.browserReady, res.request.browserMessage);
         await activeViewport?.launch(res.request?.browserTargetId);
       } catch (err) {
         showToast(`连接浏览器失败：${err.message}`);

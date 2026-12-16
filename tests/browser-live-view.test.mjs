@@ -6,6 +6,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CdpLiveView } from '../dist/adapters/browser/cdp-live-view.js';
+import { BrowserSessionCoordinator } from '../dist/adapters/browser/browser-session-coordinator.js';
+import { LoginPromptManager } from '../dist/runtime/login-prompt-manager.js';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
 import {
   buildBrowserLaunchArgs,
   LocalBrowserLauncher,
@@ -425,5 +429,133 @@ test('Isolated browser profiles verify via sentinel cookie, fail closed on forei
   } finally {
     await cdp.close();
     fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('CdpLiveView ensureTarget reconciles dead targets, decodes HTML entity titles, self-heals streams, and binds LoginPromptManager leases', async () => {
+  let seq = 1;
+  let running = true;
+  const tabs = [
+    { id: 'tab_juejin', type: 'page', title: '文章管理 - 创作者中心', url: 'https://juejin.cn/creator/content/article/essays?status=all' },
+    { id: 'tab_x', type: 'page', title: 'MikhaelBene on X: &quot;Ship it!&quot; &amp; More', url: 'https://x.com/MBene99866' },
+  ];
+  let port = 0;
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === '/json/version') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Browser: 'MockChrome/130' }));
+      return;
+    }
+    if (u.pathname === '/json/list') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(tabs.map((t) => ({ ...t, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${t.id}` }))));
+      return;
+    }
+    if (u.pathname.startsWith('/json/activate/') || u.pathname.startsWith('/json/close/')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.on('upgrade', (req, socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    const key = String(req.headers['sec-websocket-key'] || '');
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.on('data', () => {});
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  port = server.address().port;
+  const cdpUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-lv-rec-'));
+
+  try {
+    const store = createSqliteStorage(path.join(tmpDir, 'kith.db'), tmpDir);
+    const locks = new ResourceLockManager(store.locks);
+    const coordinator = new BrowserSessionCoordinator({ locks });
+    let openCalls = 0;
+    const launcher = {
+      cdpUrl,
+      mode: 'headless',
+      profileName: 'default',
+      isRunning: async () => running,
+      openUrl: async (targetUrl) => {
+        openCalls++;
+        const id = `tab_csdn_${seq++}`;
+        tabs.push({ id, type: 'page', title: 'CSDN 登录', url: targetUrl });
+        return { launched: true, alreadyRunning: true, cdpUrl, targetId: id, message: 'ok' };
+      },
+    };
+    const bus = new EventBus();
+    const secrets = { get: () => undefined, pick: () => ({}), set: () => {}, remove: () => {}, listMasked: () => [] };
+    const loginPrompts = new LoginPromptManager(launcher, secrets, { async notify() {} }, bus, undefined, undefined, undefined, coordinator);
+
+    // 1) User-initiated login holds browser:default lock and pins targetId
+    const res = await loginPrompts.request({ site: 'CSDN', url: 'https://mp.csdn.net/', reason: 'login', waitForCompletion: false });
+    const ctx = loginPrompts.getSessionContext(res.requestId);
+    assert.equal(Boolean(ctx.targetId), true);
+    assert.equal(locks.listActive().some((l) => l.resourceKey === 'browser:default'), true);
+
+    // 2) Live view decodes HTML entities and reconciles stale/dead targetId back to desiredUrl
+    const web = new WebChannel(tmpDir, [createBrowserRoutes(() => {
+      const s = loginPrompts.getSessionContext(res.requestId);
+      return new CdpLiveView(s.browser, { coordinator, session: s });
+    })], bus, { port: 0, authToken: 'tok-lv' });
+    fs.writeFileSync(path.join(tmpDir, 'index.html'), '<html></html>');
+    await web.start();
+
+    const headers = { Authorization: 'Bearer tok-lv', 'Content-Type': 'application/json' };
+    const base = `http://127.0.0.1:${web.getPort()}`;
+    const openDeadRes = await fetch(`${base}/api/browser/open?login=${encodeURIComponent(res.requestId)}`, {
+      method: 'POST', headers, body: JSON.stringify({ targetId: 'dead_target_id', url: 'https://mp.csdn.net/' }),
+    });
+    assert.equal(openDeadRes.status, 200);
+    const openJson = await openDeadRes.json();
+    assert.equal(openJson.state.phase, 'attached');
+    assert.equal(openJson.state.desiredUrl, 'https://mp.csdn.net/');
+    assert.equal(openJson.state.tabs.find((t) => t.id === 'tab_x').title, 'MikhaelBene on X: "Ship it!" & More');
+    assert.equal(openJson.state.tabs.find((t) => t.id === openJson.state.activeTargetId)?.url, 'https://mp.csdn.net/');
+
+    // 3) Self-healing stream recovers externally closed target
+    const liveView = new CdpLiveView(launcher, { coordinator, session: loginPrompts.getSessionContext(res.requestId) });
+    const events = [];
+    const beforeId = loginPrompts.getSessionContext(res.requestId).targetId;
+    const csdnIdx = tabs.findIndex((t) => t.id === beforeId);
+    if (csdnIdx >= 0) tabs.splice(csdnIdx, 1);
+    const unsub = liveView.subscribe({ targetId: beforeId, desiredUrl: 'https://mp.csdn.net/' }, (ev) => events.push(ev));
+    for (let i = 0; i < 30; i++) {
+      if (events.some((e) => e.event === 'tabs' && e.data.phase === 'attached' && e.data.activeTargetId !== beforeId)) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    unsub();
+    assert.equal(events.some((e) => e.event === 'tabs' && e.data.phase === 'recovering'), true);
+    const healed = events.find((e) => e.event === 'tabs' && e.data.phase === 'attached' && e.data.activeTargetId !== beforeId);
+    assert.ok(healed, 'Stream self-healed to a fresh attached target');
+    assert.ok(openCalls >= 2);
+
+    // 4) Cancel releases human lock
+    loginPrompts.cancel(res.requestId);
+    assert.equal(locks.listActive().length, 0);
+
+    // 5) Task-initiated login does NOT deadlock on existing browser:default lock
+    assert.equal(locks.acquire('task_running', ['browser:default']).acquired, true);
+    const taskLogin = await loginPrompts.request({ site: 'CSDN', url: 'https://mp.csdn.net/', reason: 'task', taskId: 'task_running', waitForCompletion: false });
+    assert.equal(taskLogin.status, 'pending');
+    loginPrompts.cancel(taskLogin.requestId);
+    locks.releaseAll('task_running');
+
+    await web.stop();
+    loginPrompts.dispose();
+    coordinator.dispose();
+    store.close();
+  } finally {
+    for (const s of sockets) s.destroy();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
