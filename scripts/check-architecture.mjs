@@ -90,7 +90,7 @@ function classifySrcPath(relPosix) {
     return { layer: 'main', sub: null, parts };
   }
   const top = parts[0];
-  if (['contracts', 'kernel', 'domain', 'runtime', 'adapters', 'watchdog'].includes(top)) {
+  if (['contracts', 'kernel', 'domain', 'runtime', 'adapters', 'wiring', 'watchdog'].includes(top)) {
     return { layer: top, sub: parts[1] ?? null, parts };
   }
   return { layer: 'unknown', sub: null, parts };
@@ -150,8 +150,8 @@ function isAllowedDependency(sourceInfo, sourceRel, target) {
       if (pkg === 'zod' || pkg.startsWith('zod/')) return null;
       return `${sourceInfo.layer}/ must not import third-party SDK '${pkg}'`;
     }
-    if (sourceInfo.layer === 'main') {
-      return `main.ts should only wire src/ layers and node:* (found '${pkg}')`;
+    if (sourceInfo.layer === 'main' || sourceInfo.layer === 'wiring') {
+      return `${sourceInfo.layer}/ should only wire src/ layers and node:* (found '${pkg}')`;
     }
     return null;
   }
@@ -182,6 +182,8 @@ function isAllowedDependency(sourceInfo, sourceRel, target) {
   switch (sourceInfo.layer) {
     case 'main':
       return null;
+    case 'wiring':
+      return t.layer === 'watchdog' ? `wiring/ cannot import ${t.layer}/` : null;
     case 'contracts':
       return t.layer === 'contracts' ? null : `contracts/ cannot import ${t.layer}/`;
     case 'kernel':

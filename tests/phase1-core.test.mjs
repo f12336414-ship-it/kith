@@ -191,6 +191,18 @@ test('Kernel DLP, 4-slot context budget, and circuit breaker enforce hard limits
     assert.match(DEFAULT_WORKFLOWS_PROMPT, /never claim you changed `autonomy` via Markdown or `kith_memory_save`/i);
     assert.ok(!/YAML frontmatter/i.test(DEFAULT_WORKFLOWS_PROMPT), 'DEFAULT_WORKFLOWS_PROMPT must not contain obsolete YAML frontmatter instructions');
     assert.ok(DEFAULT_IDENTITY_PROMPT.length < 500 && DEFAULT_WORKFLOWS_PROMPT.length > 0 && DEFAULT_WORKFLOWS_PROMPT.length <= 2200);
+
+    // Layered PromptLoader upgrades stale stock files to live defaults while merging optional *.override.md customizations.
+    fs.writeFileSync(
+      path.join(tmpPrompts, 'prompts', 'workflows.md'),
+      'The user only states high-level goals in plain language.\nLegacy YAML frontmatter clause.',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(tmpPrompts, 'prompts', 'workflows.override.md'), 'User custom rule: always cite figures.', 'utf8');
+    const upgraded = loader.load();
+    assert.ok(!/YAML frontmatter/i.test(upgraded.workflows));
+    assert.match(upgraded.workflows, /sideEffect:\s*false/);
+    assert.match(upgraded.workflows, /User custom rule: always cite figures\./);
   } finally {
     fs.rmSync(tmpPrompts, { recursive: true, force: true });
   }

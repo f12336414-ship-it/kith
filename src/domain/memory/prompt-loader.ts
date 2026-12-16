@@ -19,6 +19,10 @@ export const DEFAULT_WORKFLOWS_PROMPT = [
   'ONLY after confirming the task genuinely requires browser interaction (and no better API/CLI/OAuth path applies), call `kith_request_login` (with `waitForCompletion: false` in Chat Lane) when a website needs QR scan, SMS code, CAPTCHA, or web sign-in—never tell the user to run manual Chrome debugging commands.',
 ].join('\n');
 
+const STOCK_IDENTITY_PREFIX = 'You are Kith: a single continuous, long-term AI partner';
+const STOCK_WORKFLOWS_PREFIX = 'The user only states high-level goals in plain language';
+const CUSTOM_MARKER = '<!-- custom -->';
+
 interface CachedPrompt {
   mtimeMs: number;
   content: string;
@@ -28,12 +32,16 @@ export class PromptLoader implements PromptLoaderPort {
   private readonly promptsDir: string;
   private readonly identityPath: string;
   private readonly workflowsPath: string;
+  private readonly identityOverridePath: string;
+  private readonly workflowsOverridePath: string;
   private cache = new Map<string, CachedPrompt>();
 
   constructor(workspaceDir: string) {
     this.promptsDir = path.join(workspaceDir, 'prompts');
     this.identityPath = path.join(this.promptsDir, 'identity.md');
     this.workflowsPath = path.join(this.promptsDir, 'workflows.md');
+    this.identityOverridePath = path.join(this.promptsDir, 'identity.override.md');
+    this.workflowsOverridePath = path.join(this.promptsDir, 'workflows.override.md');
   }
 
   init(): void {
@@ -47,24 +55,34 @@ export class PromptLoader implements PromptLoaderPort {
   }
 
   load(): PromptBundle {
+    const baseIdentity = this.readLayered(this.identityPath, DEFAULT_IDENTITY_PROMPT, STOCK_IDENTITY_PREFIX);
+    const baseWorkflows = this.readLayered(this.workflowsPath, DEFAULT_WORKFLOWS_PROMPT, STOCK_WORKFLOWS_PREFIX);
+    const idOver = this.readOptional(this.identityOverridePath);
+    const wfOver = this.readOptional(this.workflowsOverridePath);
     return {
-      identity: this.readCached(this.identityPath, DEFAULT_IDENTITY_PROMPT),
-      workflows: this.readCached(this.workflowsPath, DEFAULT_WORKFLOWS_PROMPT),
+      identity: idOver ? `${baseIdentity}\n\n${idOver}` : baseIdentity,
+      workflows: wfOver ? `${baseWorkflows}\n\n${wfOver}` : baseWorkflows,
     };
   }
 
-  private readCached(filePath: string, fallback: string): string {
+  private readLayered(filePath: string, fallback: string, stockPrefix: string): string {
+    const raw = this.readOptional(filePath);
+    if (!raw) return fallback;
+    if (raw.startsWith(stockPrefix) && !raw.includes(CUSTOM_MARKER)) return fallback;
+    return raw;
+  }
+
+  private readOptional(filePath: string): string {
     try {
       const stat = fs.statSync(filePath);
       const cached = this.cache.get(filePath);
-      if (cached && cached.mtimeMs === stat.mtimeMs) {
-        return cached.content;
-      }
-      const content = fs.readFileSync(filePath, 'utf8').trim() || fallback;
+      if (cached && cached.mtimeMs === stat.mtimeMs) return cached.content;
+      const content = fs.readFileSync(filePath, 'utf8').trim();
       this.cache.set(filePath, { mtimeMs: stat.mtimeMs, content });
       return content;
     } catch {
-      return fallback;
+      this.cache.delete(filePath);
+      return '';
     }
   }
 }

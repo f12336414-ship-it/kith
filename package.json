@@ -8,7 +8,8 @@
   },
   "scripts": {
     "check:arch": "node scripts/check-architecture.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json",
+    "typecheck:web": "tsc -p tsconfig.web.json",
     "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc",
     "start": "node dist/main.js",
     "pair": "node scripts/pair-web.mjs",

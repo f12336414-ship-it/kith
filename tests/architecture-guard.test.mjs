@@ -197,12 +197,16 @@ test('AST boundaries flag raw taskRepo.create, direct IM Notifier in domain/busi
   const bad = withTempRepo({
     'src/contracts/ports.ts': 'export interface NotifierPort { notify(): void }\n',
     'src/runtime/bypass.ts': 'export function bad(deps: { taskRepo: { create: (t: unknown) => void } }) { deps.taskRepo.create({}); }\n',
+    'src/runtime/scatter.ts': 'export function badWait(ws: { updateWorkstream: (s: string, p: Record<string, unknown>) => void }) { ws.updateWorkstream("x", { waitFor: "user" }); }\n',
+    'src/wiring/web.ts': "import { bad } from '../runtime/bypass.js';\nexport const w = bad;\n",
     'src/domain/memory/bad.ts': "import type { NotifierPort } from '../../contracts/ports.js';\nexport function send(n: NotifierPort) { n.notify(); }\n",
     'src/runtime/discovery-creation.ts': "export const target = 'douyin-ops';\n",
   }, checkArchitecture);
   assert.equal(bad.ok, false);
   const rules = bad.violations.map((v) => v.rule);
   assert.ok(rules.includes('no-raw-task-create'));
+  assert.ok(rules.includes('no-scattered-workstream-wait-write'));
   assert.ok(rules.includes('no-im-notifier-in-business'));
   assert.ok(rules.includes('no-hardcoded-ops-in-core'));
+  assert.equal(bad.violations.some((v) => v.file === 'src/wiring/web.ts'), false);
 });

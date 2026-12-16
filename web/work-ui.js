@@ -7,7 +7,10 @@ import { MOOD_PALETTE, classifyWorkerMood, renderEmptyDeskSvg, renderHumanDeskSc
 const RUN_STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
 const PLAT_SHORT_LABELS = { ok: '正常', running: '干活', warn: '待核实', error: '异常', idle: '待命' };
 const ACTIVE_RUN_SET = new Set(['queued', 'running', 'waiting_approval', 'needs_human_check']);
+/** @type {(id: string) => any} */
 const $ = (id) => document.getElementById(id);
+/** @param {ParentNode} root @param {string} sel @returns {HTMLElement[]} */
+const qAll = (root, sel) => Array.from(root.querySelectorAll(sel));
 
 function cleanSummaryText(raw) {
   return String(raw || '')
@@ -62,7 +65,7 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
         panel.tabIndex = 0;
         if (focusTab) tab.focus();
       } else {
-        panel.hidden = 'until-found';
+        /** @type {any} */ (panel).hidden = 'until-found';
         panel.removeAttribute('tabindex');
       }
     }
@@ -114,10 +117,10 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
 
   async function selectDesk(slug, tab = null, platform = null) {
     selectedSlug = slug;
-    document.querySelectorAll('.office-desk[data-work-slug]').forEach((el) => {
+    qAll(document, '.office-desk[data-work-slug]').forEach((el) => {
       const isDesk = el.dataset.workSlug === slug;
       el.setAttribute('data-selected', String(isDesk));
-      el.querySelectorAll('.desk-plat-item[data-desk-platform]').forEach((btn) => {
+      qAll(el, '.desk-plat-item[data-desk-platform]').forEach((btn) => {
         btn.setAttribute('data-plat-active', String(isDesk && Boolean(platform) && btn.dataset.deskPlatform === platform));
       });
     });
@@ -161,6 +164,7 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     }
   }
 
+  /** @param {import('../src/contracts/workstream-types.js').WorkstreamRecord} ws */
   const renderOfficeDeskCard = (ws) => {
     const mood = classifyWorkerMood(ws);
     const pal = MOOD_PALETTE[mood];
@@ -231,7 +235,7 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     box.innerHTML = filtered.length
       ? `<div class="office-desk-grid">${filtered.map(renderOfficeDeskCard).join('')}</div>`
       : '<p class="office-zone-empty">当前筛选状态下暂无工位。</p>';
-    box.querySelectorAll('[data-desk-select]').forEach((b) => b.addEventListener('click', (e) => {
+    qAll(box, '[data-desk-select]').forEach((b) => b.addEventListener('click', (e) => {
       if (b.classList.contains('desk-plat-item')) e.stopPropagation();
       void selectDesk(b.dataset.deskSelect, b.dataset.deskTab || null, b.dataset.deskPlatform || null);
     }));
@@ -268,16 +272,16 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     });
     const list = $('tasks-list');
     list.innerHTML = filtered.length ? filtered.map((t) => `<div class="card">${renderRunRow(t)}</div>`).join('') : '<div class="card"><p class="muted">当前筛选下没有执行记录。</p></div>';
-    list.querySelectorAll('[data-cancel]').forEach((b) => b.addEventListener('click', async () => {
+    qAll(list, '[data-cancel]').forEach((b) => b.addEventListener('click', async () => {
       await api(`/api/tasks/${encodeURIComponent(b.dataset.cancel)}/cancel`, { method: 'POST' });
       showToast('已取消该执行任务');
       await refresh();
     }));
-    list.querySelectorAll('[data-art]').forEach((b) => b.addEventListener('click', async () => {
+    qAll(list, '[data-art]').forEach((b) => b.addEventListener('click', async () => {
       const d = await api(`/api/artifacts?path=${encodeURIComponent(b.dataset.art)}`);
       openPreview(d.path, d.content, d.path.endsWith('.md') ? 'markdown' : 'text');
     }));
-    list.querySelectorAll('[data-trace]').forEach((b) => b.addEventListener('click', async () => {
+    qAll(list, '[data-trace]').forEach((b) => b.addEventListener('click', async () => {
       const { trace } = await api(`/api/tasks/${encodeURIComponent(b.dataset.trace)}/trace`);
       const lines = (trace.traceEvents || []).map((ev) => `${ev.at || ''} [${ev.step || 'step'}] ${ev.title || ev.detail || ev.error || JSON.stringify(ev)}`);
       openPreview(`执行步骤 (${b.dataset.trace})`, lines.join('\n') || '暂无步骤记录。', 'text');
@@ -298,14 +302,14 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
   $('btn-cancel-work-dialog').addEventListener('click', () => $('work-dialog').close());
   $('btn-refresh-work').addEventListener('click', refresh);
   $('btn-new-work').addEventListener('click', () => openWorkDialog());
-  $('chk-show-archived').addEventListener('change', (e) => { showArchived = e.target.checked; renderWorkstreams(); });
-  document.querySelectorAll('[data-mood-filter]').forEach((btn) => btn.addEventListener('click', () => {
+  $('chk-show-archived').addEventListener('change', (e) => { showArchived = /** @type {HTMLInputElement} */ (e.target).checked; renderWorkstreams(); });
+  qAll(document, '[data-mood-filter]').forEach((btn) => btn.addEventListener('click', () => {
     moodFilter = btn.dataset.moodFilter || 'all';
     document.querySelectorAll('[data-mood-filter]').forEach((b) => b.classList.toggle('active', b === btn));
     renderWorkstreams();
   }));
-  $('chk-show-sandbox').addEventListener('change', (e) => { showSandbox = e.target.checked; renderRunsTab(); });
-  document.querySelectorAll('[data-run-filter]').forEach((btn) => btn.addEventListener('click', () => {
+  $('chk-show-sandbox').addEventListener('change', (e) => { showSandbox = /** @type {HTMLInputElement} */ (e.target).checked; renderRunsTab(); });
+  qAll(document, '[data-run-filter]').forEach((btn) => btn.addEventListener('click', () => {
     runFilter = btn.dataset.runFilter;
     document.querySelectorAll('[data-run-filter]').forEach((b) => b.classList.toggle('active', b === btn));
     renderRunsTab();

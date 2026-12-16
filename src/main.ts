@@ -1,10 +1,9 @@
 import fs from 'node:fs'; import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startBackgroundJobs } from './runtime/background-jobs.js';
-import { CdpLiveView } from './adapters/browser/cdp-live-view.js';
 import { BrowserSessionCoordinator } from './adapters/browser/browser-session-coordinator.js';
 import { BrowserProfiles } from './adapters/browser/browser-profiles.js';
-import { probeBrowserSiteSessions, probeSingleSiteCookie } from './adapters/browser/site-session-probe.js';
+import { probeSingleSiteCookie } from './adapters/browser/site-session-probe.js';
 import { parseWorkstreamScopeSlug } from './contracts/context-types.js';
 import { DEFAULT_DISCOVERY_SETTINGS } from './contracts/discovery-types.js';
 import { createInternalToolSpecs, listTaskToolNames, toCapabilityDescriptors } from './adapters/capabilities/internal-tools.js';
@@ -14,26 +13,15 @@ import { LocalToolsInspector } from './adapters/capabilities/local-tools-inspect
 import { ExternalMcpManager } from './adapters/capabilities/mcp-manager.js';
 import { SkillLoader } from './adapters/capabilities/skill-loader.js';
 import { CompositeNotifier, ImNotifier } from './adapters/channels/im-notifier.js';
-import { bindImChannelRoutes } from './adapters/channels/im-routes.js';
 import { ToastNotifier } from './adapters/channels/toast-notifier.js';
 import { WebSessions } from './adapters/channels/web-sessions.js';
 import { WebChannel } from './adapters/channels/web-channel.js';
-import { createAuthSettingsRoutes } from './adapters/channels/web-routes-auth-settings.js';
-import { createBrowserRoutes } from './adapters/channels/web-routes-browser.js';
-import { createChatTaskRoutes } from './adapters/channels/web-routes-chat-tasks.js';
-import { createDiscoveryRoutes } from './adapters/channels/web-routes-discovery.js';
-import { createEmailRoutes } from './adapters/channels/web-routes-emails.js';
-import { createKnowledgeRoutes } from './adapters/channels/web-routes-knowledge.js';
-import { createMonitoringRoutes } from './adapters/channels/web-routes-monitoring.js';
-import { createOpsRoutes } from './adapters/channels/web-routes-ops.js';
-import { EmailAccounts } from './adapters/config/email-accounts.js';
 import { inspectAuthStatus, probeUpstreamNetwork } from './adapters/config/auth-inspector.js';
 import { OAuthManager } from './adapters/config/oauth-manager.js';
 import { createImChannels } from './adapters/channels/im-channels.js';
 import { SettingsStore } from './adapters/config/settings-store.js';
 import { probeConnectionQuota } from './adapters/engines/connection-quota.js';
 import { createEngineFactory } from './adapters/engines/engine-factory.js';
-import { createModelRoutes } from './adapters/channels/web-routes-models.js';
 import { ModelRouter, modelAdmission } from './runtime/model-routing.js';
 import { ModelService } from './runtime/model-service.js';
 import { EmailService } from './adapters/email/email-service.js';
@@ -55,9 +43,9 @@ import { PromptLoader } from './domain/memory/prompt-loader.js';
 import { EventBus } from './kernel/event-bus.js';
 import { AuthService } from './runtime/auth-service.js';
 import { buildDynamicCapabilities } from './runtime/capability-catalog.js';
-import { updateRuntimeSettings } from './runtime/settings.js';
 import { ChatContextManager } from './runtime/chat-context-manager.js';
 import { projectSlug } from './kernel/project-slug.js';
+import { registerWebRoutes } from './wiring/web-routes.js';
 import { ChatLane } from './runtime/chat-lane.js';
 import { DiscoveryService } from './runtime/discovery-service.js'; import { buildCreationDispatchContext, createPrivateShareDeliveryHooks } from './runtime/discovery-wiring.js';
 import { DoctorService } from './runtime/doctor.js'; import { ExternalActionGuard } from './runtime/external-action-guard.js';
@@ -238,52 +226,13 @@ async function bootstrap(): Promise<void> {
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); }); signalWatcher.start();
   const stopJobs = startBackgroundJobs(eventBus, proactive, workstreamRuntime, storage, discovery, () => storage.schedulerControl.getControlState().state === 'stopped');
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
-  routes.push(
-    createChatTaskRoutes({
-      chat: chatLane, loginPrompts,
-      tasks: {
-        listProgressTasks: () => storage.tasks.listProgressTasks(), listTasks: (l) => tasks.listTasks(l),
-        dispatchTask: (i, once, trusted) => tasks.dispatchTask(i, once, trusted ?? { origin: 'user_web' }), cancelTask: (id) => taskLane.cancelTask(id),
-        getTaskTrace: (id) => { const t = tasks.inspectTask(id); return t ? workstreamActivity.readTaskTrace(t) : null; },
-      },
-      approvals: { listPending: () => approvalGate.listPending(), resolve: async (...args) => approvalGate.resolve(...args) },
-      getSchedulerStatus: () => ({ ...storage.schedulerControl.getControlState(), finishingCount: storage.tasks.listProgressTasks().filter(t => t.status === 'running').length, needsCheckCount: storage.tasks.listProgressTasks().filter(t => t.status === 'needs_human_check').length, queuedCount: storage.tasks.listProgressTasks().filter(t => t.status === 'queued').length }),
-      resumeScheduler: () => ({ ...taskLane.resumeAll(), finishingCount: 0, needsCheckCount: storage.tasks.listProgressTasks().filter(t => t.status === 'needs_human_check').length, queuedCount: storage.tasks.listProgressTasks().filter(t => t.status === 'queued').length }),
-      emergencyStopAll: async () => { const [cancelledTasks, chat] = await Promise.all([taskLane.emergencyStopAll(), chatLane.stopActive()]); return { stoppedChat: chat.stopped, cancelledTasks, stopGeneration: storage.schedulerControl.getControlState().stopGeneration, finishingCount: taskLane.activeRunCount(), needsCheckCount: storage.tasks.listProgressTasks().filter(t => t.status === 'needs_human_check').length, state: 'stopped' as const }; },
-    }),
-    createKnowledgeRoutes({
-      memory, skills: skillLoader, artifacts: storage.artifacts,
-      workstreams: {
-        listWorkstreams: () => workstreams.listWorkstreams(), getWorkstreamDetail: (slug) => workstreams.getWorkstreamDetail(slug),
-        createWorkstream: (i) => workstreams.createWorkstream(i), updateWorkstream: (slug, patch) => workstreamRuntime.updateAndResume(slug, patch),
-        triggerWorkstream: (slug, note, autonomyLimit) => workstreamRuntime.triggerStep(slug, { source: 'user', actor: 'user', summary: note ?? '', autonomyLimit }),
-        ingestWorkstreamEvent: (slug, input) => workstreamRuntime.ingestEvent(slug, input),
-      },
-    }),
-    createOpsRoutes({ proactive, evolution, billing, getStatus, maintenance: storage.maintenance, archive: storage.archive, doctor, backup, observability, observabilityUi }),
-    createModelRoutes(models),
-    createMonitoringRoutes({ monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, getDetail: (s) => workstreams.getWorkstreamDetail(s), runPlanNow: (id) => workstreamRuntime.runMonitorPlanNow(id) }),
-    createDiscoveryRoutes({
-      getSettings: () => discovery.getSettings(), updateSettings: (patch) => settings.update({ discovery: { ...discovery.getSettings(), ...patch } }).discovery!,
-      listDiscoveries: (q) => discovery.listDiscoveries(q), getDiscovery: (id) => discovery.getDiscovery(id),
-      listCursors: () => discovery.listCursors(), listShareTargets: () => discovery.listShareTargets(),
-      collectDueSources: (n, k) => discovery.collectDueSources(n, k), deliverSelectedShares: (n) => discovery.deliverSelectedShares(n),
-      applyFeedback: (i) => discovery.recordFeedback({ ...i, scope: 'user' }),
-      handoffToCreation: (i) => discovery.handoffToCreation({ ...i, triggeredBy: 'user' }), reviewCreationDelivery: (i) => discovery.reviewCreationDelivery(i),
-    }),
-    createAuthSettingsRoutes({
-      settings, auth: authService, externalMcps, localTools, previewPolicy: (...args) => review.preview(...args),
-      updateSettings: patch => updateRuntimeSettings(patch, { settings, chatLane, signalWatcher, qqBotChannel, weixinChannel }),
-      verifyBrowserSites: async (ensure) => {
-        const r = await probeBrowserSiteSessions({ launcher: browserLauncher, settings, secrets, ensureBrowser: ensure });
-        loginPrompts.syncVerifiedSites(r.items); return r;
-      },
-      onMcpsSaved: () => { void chatLane.resetSession('mcp updated').then(() => chatLane.warmUp()); },
-    }),
-    createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: emailService }),
-    createBrowserRoutes(params => CdpLiveView.forRequest(params, { coordinator: browserCoordinator, forScope, getLoginSession: id => loginPrompts.getSessionContext(id) })),
-    bindImChannelRoutes({ qqBot: qqBotChannel, qqQrBind, weixin: weixinChannel }),
-  );
+  registerWebRoutes({
+    routes, storage, settings, secrets, memory, skillLoader, localTools, externalMcps, billing, evolution,
+    proactive, doctor, backup, observability, observabilityUi, authService, models, review, discovery,
+    chatLane, taskLane, tasks, approvalGate, locks, workstreams, workstreamActivity, workstreamRuntime,
+    loginPrompts, emailService, browserCoordinator, browserLauncher, forScope, signalWatcher,
+    qqBotChannel, qqQrBind, weixinChannel,
+  });
   ready = true; await Promise.all([qqBotChannel.start(), weixinChannel.start()]);
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (authService.getAuthStatus().authorized) chatLane.warmUp(); browserLauncher.warmUp();

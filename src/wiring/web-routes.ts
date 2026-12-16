@@ -1,0 +1,168 @@
+import type { WebRouteModule } from '../adapters/channels/web-http.js';
+import { CdpLiveView } from '../adapters/browser/cdp-live-view.js';
+import type { BrowserSessionCoordinator } from '../adapters/browser/browser-session-coordinator.js';
+import type { LocalBrowserLauncher } from '../adapters/browser/local-browser-launcher.js';
+import { probeBrowserSiteSessions } from '../adapters/browser/site-session-probe.js';
+import type { ExternalMcpManager } from '../adapters/capabilities/mcp-manager.js';
+import type { LocalToolsInspector } from '../adapters/capabilities/local-tools-inspector.js';
+import type { SkillLoader } from '../adapters/capabilities/skill-loader.js';
+import type { createImChannels } from '../adapters/channels/im-channels.js';
+import { bindImChannelRoutes } from '../adapters/channels/im-routes.js';
+import { createAuthSettingsRoutes } from '../adapters/channels/web-routes-auth-settings.js';
+import { createBrowserRoutes } from '../adapters/channels/web-routes-browser.js';
+import { createChatTaskRoutes } from '../adapters/channels/web-routes-chat-tasks.js';
+import { createDiscoveryRoutes } from '../adapters/channels/web-routes-discovery.js';
+import { createEmailRoutes } from '../adapters/channels/web-routes-emails.js';
+import { createKnowledgeRoutes } from '../adapters/channels/web-routes-knowledge.js';
+import { createModelRoutes } from '../adapters/channels/web-routes-models.js';
+import { createMonitoringRoutes } from '../adapters/channels/web-routes-monitoring.js';
+import { createOpsRoutes } from '../adapters/channels/web-routes-ops.js';
+import { EmailAccounts } from '../adapters/config/email-accounts.js';
+import type { SettingsStore } from '../adapters/config/settings-store.js';
+import type { EmailService } from '../adapters/email/email-service.js';
+import type { LangfuseObserver } from '../adapters/observability/langfuse-observer.js';
+import type { LangfuseUiAuth } from '../adapters/observability/langfuse-ui-auth.js';
+import type { SecretsStore } from '../adapters/secrets/secrets-store.js';
+import type { createSqliteStorage } from '../adapters/storage/sqlite-database.js';
+import type { WorkspaceBackup } from '../adapters/storage/workspace-backup.js';
+import type { BillingService } from '../domain/billing/billing-service.js';
+import type { EvolutionService } from '../domain/evolution/evolution-service.js';
+import type { MemoryService } from '../domain/memory/memory-service.js';
+import type { AuthService } from '../runtime/auth-service.js';
+import type { ChatLane } from '../runtime/chat-lane.js';
+import type { DiscoveryService } from '../runtime/discovery-service.js';
+import type { DoctorService } from '../runtime/doctor.js';
+import type { LoginPromptManager } from '../runtime/login-prompt-manager.js';
+import type { ModelService } from '../runtime/model-service.js';
+import type { PermissionReview } from '../runtime/permission-review.js';
+import type { ProactiveEngine } from '../runtime/proactive.js';
+import type { ResourceLockManager } from '../runtime/resource-lock.js';
+import { updateRuntimeSettings } from '../runtime/settings.js';
+import type { TaskApprovalGate } from '../runtime/task-approval-gate.js';
+import type { TaskLaneManager } from '../runtime/task-lane.js';
+import type { TaskStoreService } from '../runtime/task-store-service.js';
+import type { WorkstreamActivityTracker } from '../runtime/workstream-activity.js';
+import type { WorkstreamRuntime } from '../runtime/workstream-runtime.js';
+import type { WorkstreamService } from '../runtime/workstream-service.js';
+
+export interface WebRouteWiringDeps {
+  routes: WebRouteModule[];
+  storage: ReturnType<typeof createSqliteStorage>;
+  settings: SettingsStore;
+  secrets: SecretsStore;
+  memory: MemoryService;
+  skillLoader: SkillLoader;
+  localTools: LocalToolsInspector;
+  externalMcps: ExternalMcpManager;
+  billing: BillingService;
+  evolution: EvolutionService;
+  proactive: ProactiveEngine;
+  doctor: DoctorService;
+  backup: WorkspaceBackup;
+  observability: LangfuseObserver;
+  observabilityUi: LangfuseUiAuth;
+  authService: AuthService;
+  models: ModelService;
+  review: PermissionReview;
+  discovery: DiscoveryService;
+  chatLane: ChatLane;
+  taskLane: TaskLaneManager;
+  tasks: TaskStoreService;
+  approvalGate: TaskApprovalGate;
+  locks: ResourceLockManager;
+  workstreams: WorkstreamService;
+  workstreamActivity: WorkstreamActivityTracker;
+  workstreamRuntime: WorkstreamRuntime;
+  loginPrompts: LoginPromptManager;
+  emailService: EmailService;
+  browserCoordinator: BrowserSessionCoordinator;
+  browserLauncher: LocalBrowserLauncher;
+  forScope: (scope: string) => LocalBrowserLauncher;
+  signalWatcher: Parameters<typeof updateRuntimeSettings>[1]['signalWatcher'];
+  qqBotChannel: ReturnType<typeof createImChannels>['qqBotChannel'];
+  qqQrBind: ReturnType<typeof createImChannels>['qqQrBind'];
+  weixinChannel: ReturnType<typeof createImChannels>['weixinChannel'];
+}
+
+/** Register all Web UI and IM channel HTTP routes onto the shared route table. */
+export function registerWebRoutes(d: WebRouteWiringDeps): void {
+  const counts = () => {
+    const active = d.storage.tasks.listProgressTasks();
+    return {
+      finishingCount: active.filter((t) => t.status === 'running').length,
+      needsCheckCount: active.filter((t) => t.status === 'needs_human_check').length,
+      queuedCount: active.filter((t) => t.status === 'queued').length,
+    };
+  };
+  const getStatus = () => ({ ...d.chatLane.getStatus(), activeLocks: d.locks.listActive() });
+
+  d.routes.push(
+    createChatTaskRoutes({
+      chat: d.chatLane, loginPrompts: d.loginPrompts,
+      tasks: {
+        listProgressTasks: () => d.storage.tasks.listProgressTasks(),
+        listTasks: (l) => d.tasks.listTasks(l),
+        dispatchTask: (i, once, trusted) => d.tasks.dispatchTask(i, once, trusted ?? { origin: 'user_web' }),
+        cancelTask: (id) => d.taskLane.cancelTask(id),
+        getTaskTrace: (id) => { const t = d.tasks.inspectTask(id); return t ? d.workstreamActivity.readTaskTrace(t) : null; },
+      },
+      approvals: { listPending: () => d.approvalGate.listPending(), resolve: async (...args) => d.approvalGate.resolve(...args) },
+      getSchedulerStatus: () => ({ ...d.storage.schedulerControl.getControlState(), ...counts() }),
+      resumeScheduler: () => ({ ...d.taskLane.resumeAll(), ...counts(), finishingCount: 0 }),
+      emergencyStopAll: async () => {
+        const [cancelledTasks, chat] = await Promise.all([d.taskLane.emergencyStopAll(), d.chatLane.stopActive()]);
+        return {
+          stoppedChat: chat.stopped, cancelledTasks,
+          stopGeneration: d.storage.schedulerControl.getControlState().stopGeneration,
+          ...counts(), finishingCount: d.taskLane.activeRunCount(), state: 'stopped' as const,
+        };
+      },
+    }),
+    createKnowledgeRoutes({
+      memory: d.memory, skills: d.skillLoader, artifacts: d.storage.artifacts,
+      workstreams: {
+        listWorkstreams: () => d.workstreams.listWorkstreams(),
+        getWorkstreamDetail: (slug) => d.workstreams.getWorkstreamDetail(slug),
+        createWorkstream: (i) => d.workstreams.createWorkstream(i),
+        updateWorkstream: (slug, patch) => d.workstreamRuntime.updateAndResume(slug, patch),
+        triggerWorkstream: (slug, note, autonomyLimit) => d.workstreamRuntime.triggerStep(slug, { source: 'user', actor: 'user', summary: note ?? '', autonomyLimit }),
+        ingestWorkstreamEvent: (slug, input) => d.workstreamRuntime.ingestEvent(slug, input),
+      },
+    }),
+    createOpsRoutes({
+      proactive: d.proactive, evolution: d.evolution, billing: d.billing, getStatus,
+      maintenance: d.storage.maintenance, archive: d.storage.archive, doctor: d.doctor,
+      backup: d.backup, observability: d.observability, observabilityUi: d.observabilityUi,
+    }),
+    createModelRoutes(d.models),
+    createMonitoringRoutes({
+      monitors: d.storage.monitors, subscriptions: d.storage.subscriptions, events: d.storage.events,
+      getDetail: (s) => d.workstreams.getWorkstreamDetail(s), runPlanNow: (id) => d.workstreamRuntime.runMonitorPlanNow(id),
+    }),
+    createDiscoveryRoutes({
+      getSettings: () => d.discovery.getSettings(),
+      updateSettings: (patch) => d.settings.update({ discovery: { ...d.discovery.getSettings(), ...patch } }).discovery!,
+      listDiscoveries: (q) => d.discovery.listDiscoveries(q), getDiscovery: (id) => d.discovery.getDiscovery(id),
+      listCursors: () => d.discovery.listCursors(), listShareTargets: () => d.discovery.listShareTargets(),
+      collectDueSources: (n, k) => d.discovery.collectDueSources(n, k),
+      deliverSelectedShares: (n) => d.discovery.deliverSelectedShares(n),
+      applyFeedback: (i) => d.discovery.recordFeedback({ ...i, scope: 'user' }),
+      handoffToCreation: (i) => d.discovery.handoffToCreation({ ...i, triggeredBy: 'user' }),
+      reviewCreationDelivery: (i) => d.discovery.reviewCreationDelivery(i),
+    }),
+    createAuthSettingsRoutes({
+      settings: d.settings, auth: d.authService, externalMcps: d.externalMcps, localTools: d.localTools,
+      previewPolicy: (...args) => d.review.preview(...args),
+      updateSettings: (patch) => updateRuntimeSettings(patch, { settings: d.settings, chatLane: d.chatLane, signalWatcher: d.signalWatcher, qqBotChannel: d.qqBotChannel, weixinChannel: d.weixinChannel }),
+      verifyBrowserSites: async (ensure) => {
+        const r = await probeBrowserSiteSessions({ launcher: d.browserLauncher, settings: d.settings, secrets: d.secrets, ensureBrowser: ensure });
+        d.loginPrompts.syncVerifiedSites(r.items);
+        return r;
+      },
+      onMcpsSaved: () => { void d.chatLane.resetSession('mcp updated').then(() => d.chatLane.warmUp()); },
+    }),
+    createEmailRoutes({ bindings: new EmailAccounts(d.settings, d.secrets), email: d.emailService }),
+    createBrowserRoutes((params) => CdpLiveView.forRequest(params, { coordinator: d.browserCoordinator, forScope: d.forScope, getLoginSession: (id) => d.loginPrompts.getSessionContext(id) })),
+    bindImChannelRoutes({ qqBot: d.qqBotChannel, qqQrBind: d.qqQrBind, weixin: d.weixinChannel }),
+  );
+}
