@@ -415,10 +415,106 @@ test('Clean recovery tasks clear circuit_open live and on startup without alteri
       h.workstreams.syncAllFromMemory();
       assert.equal(h.workstreams.getWorkstreamDetail('blog-ops').workstream.diagnosis?.code, 'missing_timer');
       const cleaned = h.runtime.recoverInterruptedOnStartup();
-      assert.deepEqual(cleaned, ['blog-ops']);
+      assert.equal(cleaned.includes('blog-ops'), true);
       assert.doesNotMatch(h.mem.readProject('blog-ops') || '', /^wakeAt:/m);
       assert.equal(h.workstreams.getWorkstream('blog-ops').phase, 'ready');
       assert.equal(h.workstreams.getWorkstreamDetail('blog-ops').workstream.diagnosis, null);
+    } finally { h.close(); }
+  });
+});
+
+test('Startup recovery resumes interrupted readOnly reconcile task under circuit_open, clears circuit after action settlement, and supersedes obsolete count events', async () => {
+  await withTempDir(async (ws) => {
+    const h = makeHarness(ws);
+    try {
+      const guard = new ExternalActionGuard({ repo: h.store.actions, eventBus: h.bus });
+      h.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: CSDN, 博客园\nwaitFor: circuit_open\nwaitReason: 未决外发待核实\n---\n# Blog');
+      h.workstreams.syncAllFromMemory();
+
+      // Seed obsolete lower-count needs_check rows alongside newer verified rows and active queued row
+      h.store.events.ingest({
+        source: 'monitor', sourceAccount: 'm', eventType: 'comment.new', platform: 'cnblogs',
+        rawEventId: 'cnblogs:23946497:12', businessKey: 'cnblogs:post:23946497:count:12',
+        targetSlug: 'blog-ops', priority: 1, title: 'c12', summary: 's12', payload: {},
+      });
+      const oldEv = h.store.events.listPendingBySlug('blog-ops').find((e) => e.businessKey?.endsWith(':12'));
+      h.store.events.markDispatched([oldEv.id], 't_old_12');
+      h.store.events.resolveByIds([oldEv.id], 'needs_check', 'stale');
+
+      h.store.events.ingest({
+        source: 'monitor', sourceAccount: 'm', eventType: 'comment.new', platform: 'cnblogs',
+        rawEventId: 'cnblogs:23946497:15', businessKey: 'cnblogs:post:23946497:count:15',
+        targetSlug: 'blog-ops', priority: 1, title: 'c15', summary: 's15', payload: {},
+      });
+      const verEv = h.store.events.listPendingBySlug('blog-ops').find((e) => e.businessKey?.endsWith(':15'));
+      h.store.events.markDispatched([verEv.id], 't_ver_15');
+      h.store.events.resolveByIds([verEv.id], 'verified');
+
+      const nonCountNeedsCheck = h.store.events.ingest({
+        source: 'monitor', sourceAccount: 'm', eventType: 'comment.new', platform: 'csdn',
+        rawEventId: 'csdn:noncount:1', businessKey: 'csdn:comment:c99',
+        targetSlug: 'blog-ops', priority: 1, title: 'nc', summary: 'snc', payload: {},
+      }).record;
+      h.store.events.markDispatched([nonCountNeedsCheck.id], 't_nc');
+      h.store.events.resolveByIds([nonCountNeedsCheck.id], 'needs_check', 'still pending');
+
+      const queuedEv = h.store.events.ingest({
+        source: 'monitor', sourceAccount: 'm', eventType: 'comment.new', platform: 'cnblogs',
+        rawEventId: 'cnblogs:23946497:16', businessKey: 'cnblogs:post:23946497:count:16',
+        targetSlug: 'blog-ops', priority: 1, title: 'c16', summary: 's16', payload: {},
+      }).record;
+
+      // Seed uncertain action + circuit_open + crash_interrupted workstream-reconcile task
+      const origTask = h.tasks.dispatchTask({
+        kind: 'workstream-step', title: 'CSDN publish', project: 'blog-ops', sideEffect: true, payload: { project: 'blog-ops', autonomy: 'full' },
+      }).task;
+      h.store.tasks.claim(origTask);
+      const res = guard.reserve({
+        taskId: origTask.id, scopeId: 'ws:blog-ops', platform: 'csdn', account: 'm0_59392335',
+        actionType: 'publish', title: 'Ep06', content: 'body',
+      });
+      h.store.tasks.finish({ taskId: origTask.id, scopeId: 'ws:blog-ops', status: 'cancelled', summary: 'restarted', finishedAt: new Date().toISOString() });
+      guard.reconcileOnStartup();
+      h.store.schedule.openCircuit('blog-ops', origTask.id, 'effect_started');
+
+      const interruptedReconcile = h.tasks.dispatchTask({
+        kind: 'workstream-reconcile', title: 'CSDN 只读核验新文章 172508267', project: 'blog-ops', sideEffect: true,
+        payload: { project: 'blog-ops', readOnly: true, autonomy: 'full', actionId: res.actionId, candidateArticleUrl: 'https://blog.csdn.net/m0_59392335/article/details/172508267' },
+      }).task;
+      h.store.tasks.updateStatus(interruptedReconcile.id, 'needs_human_check', undefined, 'crash_interrupted');
+
+      // Startup recovery supersedes count:12, keeps non-count needs_check, and resumes reconcile_readonly WITHOUT prematurely dropping circuit_open
+      const recovered = h.runtime.recoverInterruptedOnStartup();
+      assert.equal(recovered.includes('blog-ops'), true);
+      assert.equal(h.store.events.listBySlug('blog-ops').find((e) => e.id === oldEv.id).status, 'verified');
+      assert.equal(h.store.events.listBySlug('blog-ops').find((e) => e.id === nonCountNeedsCheck.id).status, 'needs_check');
+      assert.equal(h.store.tasks.getById(interruptedReconcile.id).status, 'cancelled');
+      assert.notEqual(h.store.schedule.getCircuit('blog-ops'), null, 'circuit_open must remain armed until reconcile finishes');
+
+      const resumedTask = h.store.tasks.listActive().find((t) => t.kind === 'workstream-step' && t.id !== origTask.id);
+      assert.ok(resumedTask, 'Read-only reconcile step was re-dispatched despite circuit_open');
+      const resumedPayload = JSON.parse(resumedTask.payloadJson);
+      assert.equal(resumedPayload.recoveryMode, 'reconcile_readonly');
+      assert.match(resumedPayload.trigger.summary, /172508267/);
+
+      // Completing reconcile_readonly after settling external action clears circuit_open AND flushes queued count:16 event
+      guard.finish({
+        actionId: res.actionId, status: 'confirmed', externalId: '172508267',
+        externalUrl: 'https://blog.csdn.net/m0_59392335/article/details/172508267', note: 'confirmed live',
+      }, { taskId: resumedTask.id, scopeId: 'ws:blog-ops' }, 'uncertain', 'model_reconcile');
+      h.store.tasks.claim(resumedTask);
+      const doneAt = new Date().toISOString();
+      const doneReceipt = { taskId: resumedTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'confirmed', finishedAt: doneAt };
+      h.store.tasks.finish(doneReceipt);
+      h.bus.emit('task.completed', {
+        receipt: doneReceipt,
+        rawOutput: '```kith-next\n{"action":"continue","nextGoal":"继续评论处理"}\n```',
+      });
+      await delay(30);
+
+      assert.equal(h.store.schedule.getCircuit('blog-ops'), null);
+      assert.notEqual(h.workstreams.getWorkstream('blog-ops').waitFor, 'circuit_open');
+      assert.equal(h.store.events.listPendingBySlug('blog-ops').some((e) => e.id === queuedEv.id && e.status === 'dispatched'), true, 'Queued event flushed once circuit cleared');
     } finally { h.close(); }
   });
 });

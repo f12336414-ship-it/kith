@@ -298,3 +298,33 @@ test('Permission editor drops empty overrides, escapes untrusted summaries and h
     before:effective,after:effective,reason:injection};
   assert.doesNotMatch(reviewRows({rows:[event],suggestions:[]},RULES,new Map(),5),/<img/);
 });
+
+test('Read-only and reconcile modes permit strictly read-only browser_exec verbs while denying writes and control targets', () => {
+  const exec = (cmd) => ({ toolName: 'mcp__browser-use__browser_exec', kind: 'other', rawInput: { command: cmd }, title: cmd, options });
+  for (const ctx of [{ readOnly: true }, { denyPlatformWrites: true }]) {
+    for (const cmd of [
+      'open https://mp.csdn.net/mp_blog/manage/article',
+      'state',
+      'tabs',
+      'back',
+      'scroll down 300',
+      'get title',
+      'screenshot workspace/artifacts/csdn/check.png',
+    ]) {
+      assert.equal(decide(exec(cmd), ctx).decision, 'allow', `${cmd} should be allowed`);
+    }
+    for (const blocked of [
+      'click 5',
+      'input 5 "hello"',
+      'eval "1+1"',
+      'cookies',
+      'open http://127.0.0.1:3190/',
+      'state && click 1',
+      'screenshot secrets.env',
+    ]) {
+      const res = decide(exec(blocked), ctx);
+      assert.equal(res.decision, 'deny', `${blocked} must be denied in read-only mode`);
+      assert.equal(res.rule, 'protected');
+    }
+  }
+});

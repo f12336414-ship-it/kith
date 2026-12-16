@@ -5,7 +5,9 @@ import { operationTarget, platformId, reserveRule, type ActionLookup } from './p
 import type { PermissionRequest } from '../contracts/types.js';
 import { projectSlug } from '../kernel/project-slug.js';
 import { isNativeShell, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
-import { isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, managesWorkstreams, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE } from './permission-paths.js';
+import {
+  isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, isReadOnlyBrowserExec, managesWorkstreams, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE,
+} from './permission-paths.js';
 
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
   Object.entries(INTERNAL_TOOLS).filter(([, tool]) => tool.lane === 'both').map(([name]) => name)
@@ -16,8 +18,10 @@ const DISCOVERY_READONLY_BROWSER_TOOLS = new Set([
   'browser_navigate', 'browser_go_back', 'browser_scroll', 'browser_extract',
   'browser_get_state', 'browser_screenshot', 'browser_snapshot', 'browser_tabs', 'browser_wait',
 ]);
-const isDiscoveryReadOnlyBrowser = (tool: string) =>
-  DISCOVERY_READONLY_BROWSER_TOOLS.has(tool) || tool.startsWith('browser_read');
+const isDiscoveryReadOnlyBrowser = (tool: string, command?: string) =>
+  DISCOVERY_READONLY_BROWSER_TOOLS.has(tool)
+  || tool.startsWith('browser_read')
+  || (tool === 'browser_exec' && typeof command === 'string' && isReadOnlyBrowserExec(command));
 const PATH_INPUT_KEY_SET = new Set([
   'path', 'file_path', 'filepath', 'target', 'targetfile', 'targetpath',
   'destination', 'absolutepath', 'workdir', 'cwd', 'dir', 'directory', 'searchpath',
@@ -256,7 +260,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
       const managedBrowser = (parsed.server === 'browser-use' || parsed.server === 'playwright') && parsed.tool.startsWith('browser_');
       if (managedBrowser) {
         if (isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
-        if ((ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites) && !isDiscoveryReadOnlyBrowser(parsed.tool)) {
+        if ((ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites) && !isDiscoveryReadOnlyBrowser(parsed.tool, command)) {
           return decide('protected', '仅预览或只读任务禁止页面写入操作');
         }
         if (danger) return decide(danger.rule, danger.reason);
@@ -280,7 +284,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     return evaluate(checks, checks.some(check => check.rule !== 'shellRead'));
   }
   const tailParsed = parseToolIdentifier(req.toolName);
-  if ((ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites) && tailParsed?.tool.startsWith('browser_') && !isDiscoveryReadOnlyBrowser(tailParsed.tool)) {
+  if ((ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites) && tailParsed?.tool.startsWith('browser_') && !isDiscoveryReadOnlyBrowser(tailParsed.tool, command)) {
     return decide('protected', '仅预览或只读任务禁止页面写入操作');
   }
   return fileChange ? decide('workspaceWrite', '工作区内文件变更') : decide('action', '');

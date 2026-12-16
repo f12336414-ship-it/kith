@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { targetsLocalControl } from '../kernel/local-control.js';
 
 export const SENSITIVE_PATH_RE =
   /(?:^|[\s"'/:\\])(?:(?:web-admin|browser-?profiles?|KithBrowserProfiles?|wsl_proxy_bridge\.py|wsl-cdp-bridge(?:@[\w-]+)?\.service)\b|\.ssh[\\/](?:id_[^\\/\s]+|authorized_keys|config)\b|secrets\.env\b|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'/:\\])|auth-profiles(?:[\\/]|$)|antigravity-oauth-token\b|oauth_creds\.json\b|application_default_credentials\.json\b|rclone\.conf\b|colab-cli[\\/]sessions\.json\b|huggingface[\\/](?:stored_tokens|token)\b|\.credentials\.json\b|\.aws[\\/](?:credentials|config)\b|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.docker[\\/]config\.json\b|gh[\\/]hosts\.yml\b|\.kube[\\/]config\b|kith\.db(?:-(?:wal|shm))?\b|\/etc\/(?:shadow|sudoers)\b)/i;
@@ -131,4 +132,25 @@ export function resolveSafeWorkerCwd(
     if (isInsideRoot(target, allowed, allowed === root) && isInsideRoot(actual, actualRoot, allowed === root)) return actual;
   }
   throw new Error(`Worker cwd must stay inside workspace or allowed worktree: ${raw}`);
+}
+
+export function isReadOnlyBrowserExec(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.length > 1000 || /[\r\n;|&$`<>]/.test(trimmed)) return false;
+  const sp = trimmed.search(/\s/);
+  const verb = (sp === -1 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
+  const rest = sp === -1 ? '' : trimmed.slice(sp + 1).trim();
+  if (verb === 'open') {
+    const clean = (rest.startsWith('"') && rest.endsWith('"')) || (rest.startsWith("'") && rest.endsWith("'"))
+      ? rest.slice(1, -1).trim() : rest;
+    if (!clean || /\s/.test(clean) || targetsLocalControl(clean)) return false;
+    try { const u = new URL(clean); return u.protocol === 'http:' || u.protocol === 'https:'; } catch { return false; }
+  }
+  if (verb === 'state' || verb === 'tabs' || verb === 'back') return !rest || /^--[a-z-]+$/.test(rest);
+  if (verb === 'scroll') return /^(?:up|down)(?:\s+\d{1,5})?$/i.test(rest);
+  if (verb === 'wait') return /^\d{1,4}$/.test(rest);
+  if (verb === 'switch') return /^\d{1,3}$/.test(rest);
+  if (verb === 'get') return /^(?:title|url|html|text)(?:\s+\d{1,4})?$/i.test(rest);
+  if (verb === 'screenshot') return !rest || (/^[a-zA-Z0-9._:/\\-]+$/.test(rest) && !SENSITIVE_PATH_RE.test(rest) && !WATCHDOG_PATH_RE.test(rest));
+  return false;
 }

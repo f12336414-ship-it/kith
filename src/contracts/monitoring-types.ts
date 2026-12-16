@@ -212,5 +212,6 @@ export interface EventInboxRepo {
   ): number;
   resolveByTask(taskId: string, status: 'verified' | 'needs_check' | 'queued' | 'failed', error?: string, externalActionId?: string, settlementReason?: string): number;
   recoverOrphanedDispatched(isTaskActive: (taskId: string) => boolean): number;
+  supersedeStaleCountEvents?(): number;
   auditEvents?(slug?: string): EventVerificationAuditRow[];
 }

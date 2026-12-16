@@ -37,11 +37,24 @@ export function clearCircuitOnWorkstreamRecovery(
   return true;
 }
 
+function isReadOnlyReconcileTask(task: TaskRecord): boolean {
+  if (task.kind === 'workstream-reconcile') return true;
+  try {
+    const parsed = JSON.parse(task.payloadJson) as { readOnly?: unknown; trigger?: { recoveryMode?: unknown } };
+    return parsed.readOnly === true || parsed.trigger?.recoveryMode === 'reconcile_readonly';
+  } catch {
+    return false;
+  }
+}
+
 function readPrevSummary(task: TaskRecord): string {
   try {
-    const parsed = JSON.parse(task.payloadJson) as { trigger?: { summary?: unknown } };
+    const parsed = JSON.parse(task.payloadJson) as { trigger?: { summary?: unknown }; candidateArticleUrl?: unknown };
     if (typeof parsed.trigger?.summary === 'string' && parsed.trigger.summary.trim()) {
       return parsed.trigger.summary.trim().slice(0, 140);
+    }
+    if (typeof parsed.candidateArticleUrl === 'string' && parsed.candidateArticleUrl.trim()) {
+      return `${task.title.slice(0, 90)} (${parsed.candidateArticleUrl.trim()})`;
     }
   } catch {}
   return task.title.slice(0, 140);
@@ -133,7 +146,9 @@ export function recoverInterruptedWorkstreams(deps: {
 
     const ws = deps.workstreams.getWorkstream(meta.slug);
     if (!ws || ws.status !== 'active' || ws.autonomy === 'manual') continue;
-    if (ws.waitFor === 'user' || ws.waitFor === 'circuit_open' || deps.schedule.getCircuit(ws.slug)) continue;
+    const uncertain = pendingScopeActions(deps.actionRepo, ws.slug);
+    const readOnlyReconcile = stale.every(isReadOnlyReconcileTask) && uncertain.length > 0;
+    if (ws.waitFor === 'user' || ((ws.waitFor === 'circuit_open' || deps.schedule.getCircuit(ws.slug)) && !readOnlyReconcile)) continue;
 
     clearStaleHumanCheckTasks(deps.taskRepo, ws.slug, '服务重启后自动接管恢复，已清理中断任务。', deps.onCancelledTask);
     const latest = stale[0];
@@ -143,7 +158,6 @@ export function recoverInterruptedWorkstreams(deps: {
     const autonomyLimit = restrictAutonomy(prev.autonomy, ws.autonomy);
     const prevStep = readPrevSummary(latest);
     const ckpt = readCheckpointDetail(latest);
-    const uncertain = pendingScopeActions(deps.actionRepo, ws.slug);
 
     const opts: WorkstreamTriggerOptions = uncertain.length > 0
       ? {

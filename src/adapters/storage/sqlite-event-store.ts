@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { supersedeStaleCountEventsInTx } from './sqlite-event-reconcile.js';
 import type {
   EventInboxRecord,
   EventInboxRepo,
@@ -117,6 +118,7 @@ export function resolveEventOpsInTx(db: DatabaseSync, ops: readonly EventResolut
       }
     }
   }
+  if (updated > 0 && ops.some((op) => op.status === 'verified')) supersedeStaleCountEventsInTx(db, now);
   return updated;
 }
 
@@ -264,6 +266,8 @@ export class SqliteEventStore implements EventInboxRepo {
     }
     return recovered;
   }
+
+  supersedeStaleCountEvents(): number { return supersedeStaleCountEventsInTx(this.db); }
 
   auditEvents(slug?: string): EventVerificationAuditRow[] {
     const sql = slug

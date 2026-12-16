@@ -131,6 +131,17 @@ export function initWorkInspectorPane({
         ? `<div class="platform-detail-events">${matched.map((a) => `<div class="platform-detail-ev"><span>${escapeHtml(cleanText(a.summary))}</span><span class="field-hint">${escapeHtml(fmtTime(a.at))}</span></div>`).join('')}</div>`
         : '<div class="field-hint">暂无该平台近期步骤记录</div>'
       : '';
+    const isLoginWait = activeItem && (ws.waitFor || '').toLowerCase() === `login:${activeItem.platform.toLowerCase()}`;
+    const actionBtns = activeItem ? (
+      activeItem.uncertainActionId
+        ? `<button type="button" class="btn btn-sm btn-primary" data-plat-reconcile="${escapeHtml(activeItem.platform)}" data-action-id="${escapeHtml(activeItem.uncertainActionId)}">核验未决台账</button>
+           <button type="button" class="btn btn-sm" data-plat-login="${escapeHtml(activeItem.platform)}">查看登录态</button>`
+        : isLoginWait
+          ? `<button type="button" class="btn btn-sm btn-primary" data-plat-login="${escapeHtml(activeItem.platform)}">去登录 ${escapeHtml(activeItem.platform)}</button>
+             <button type="button" class="btn btn-sm" data-plat-diagnose="${escapeHtml(activeItem.platform)}">排查 ${escapeHtml(activeItem.platform)}</button>`
+          : `<button type="button" class="btn btn-sm" data-plat-diagnose="${escapeHtml(activeItem.platform)}">排查 ${escapeHtml(activeItem.platform)}</button>
+             <button type="button" class="btn btn-sm" data-plat-login="${escapeHtml(activeItem.platform)}">查看登录态</button>`
+    ) : '';
     const detailHtml = activeItem ? `
       <div class="platform-detail-box">
         <div class="platform-detail-main">
@@ -140,8 +151,7 @@ export function initWorkInspectorPane({
           ${recentHtml}
         </div>
         <div class="row-actions">
-          <button type="button" class="btn btn-sm" data-plat-diagnose="${escapeHtml(activeItem.platform)}">排查 ${escapeHtml(activeItem.platform)}</button>
-          <button type="button" class="btn btn-sm" data-plat-login="${escapeHtml(activeItem.platform)}">登录/核对</button>
+          ${actionBtns}
           ${activeItem.taskId ? `<button type="button" class="btn btn-sm" data-jump-trace="${escapeHtml(activeItem.taskId)}">查看相关步骤</button>` : ''}
         </div>
       </div>` : '';
@@ -318,6 +328,13 @@ export function initWorkInspectorPane({
       if (!selectedPlatform && activityFilter === 'selected_platform') activityFilter = 'all';
       render();
     }));
+    root.querySelector('[data-plat-reconcile]')?.addEventListener('click', (e) => {
+      const p = e.currentTarget.dataset.platReconcile;
+      const aid = e.currentTarget.dataset.actionId;
+      currentTab = 'chat';
+      render();
+      void chat.sendQuick(ws.slug, `请只读检查未决外发记录（${p}:${aid}）对应的平台线上页面，核实后调用 kith_action_reconcile 完成收口。`, latestDetail?.chatMessages || []);
+    });
     root.querySelector('[data-plat-diagnose]')?.addEventListener('click', (e) => {
       const p = e.currentTarget.dataset.platDiagnose;
       currentTab = 'chat';

@@ -72,7 +72,11 @@ export class WorkstreamRuntime {
           if (ws.waitFor === 'capability') this.triggerStep(ws.slug, { source: 'capability', summary: `新能力 ${ev.summary} 已就绪，继续推进。` });
         }
       }),
-      this.deps.eventBus.on('task.completed', ({ receipt }) => { clearCircuitOnWorkstreamRecovery(receipt, this.deps); }),
+      this.deps.eventBus.on('task.completed', ({ receipt }) => {
+        if (clearCircuitOnWorkstreamRecovery(receipt, this.deps) && receipt.scopeId?.startsWith('ws:')) {
+          this.monitorBridge.router?.flushWorkstream(receipt.scopeId.slice(3));
+        }
+      }),
       this.deps.eventBus.on('task.cancelled', ({ taskId }) => { this.handleTaskCancelled(taskId); }),
     ];
   }
@@ -87,6 +91,7 @@ export class WorkstreamRuntime {
   recoverInterruptedOnStartup(): string[] {
     if (this.isStopped()) return [];
     const activeSlugs = this.deps.workstreams.automaticTargets().map((w) => w.slug);
+    this.deps.events?.supersedeStaleCountEvents?.();
     this.monitorBridge.reconcileOnStartup(this.deps.taskRepo, []);
     const recovered = this.deps.taskRepo
       ? recoverInterruptedWorkstreams({
@@ -150,7 +155,8 @@ export class WorkstreamRuntime {
     const circuit = this.deps.schedule.getCircuit(ws.slug);
     const webhookRecovery = opts.source === 'webhook' && circuit?.reason === 'transient';
     const halfOpenRecovery = opts.source === 'half_open' && circuit?.reason === 'transient';
-    if (!humanInitiated && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery))) return { accepted: false, reason: 'waiting_user' };
+    const reconcileRecovery = opts.recoveryMode === 'reconcile_readonly';
+    if (!humanInitiated && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery && !reconcileRecovery))) return { accepted: false, reason: 'waiting_user' };
     if (humanInitiated && ws.activeRunCount && this.deps.taskRepo
       && clearStaleHumanCheckTasks(this.deps.taskRepo, ws.slug, '用户手动触发重新执行，已清理中断状态。',
         (id) => this.deps.events?.resolveByTask(id, 'queued', '用户重跑，释放事件占用')) > 0) ws = this.deps.workstreams.getWorkstream(slug) ?? ws;
@@ -176,10 +182,10 @@ export class WorkstreamRuntime {
     });
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
     this.monitorBridge.router?.onTaskDispatched(task);
-    if (ws.waitFor || ws.waitReason) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: '', waitReason: '', ...(!ws.nextWakeup ? { wakeAt: null } : {}) });
+    if (!reconcileRecovery && (ws.waitFor || ws.waitReason)) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: '', waitReason: '', ...(!ws.nextWakeup ? { wakeAt: null } : {}) });
     if (opts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
     if (opts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
-    if (circuit) this.deps.schedule.clearCircuit(ws.slug);
+    if (circuit && !reconcileRecovery) this.deps.schedule.clearCircuit(ws.slug);
     this.deps.activity?.recordTrigger(ws.slug, opts.source, summary, task.id);
     return { accepted: true, task };
   }
