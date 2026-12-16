@@ -11,6 +11,16 @@ export const MOOD_PALETTE = {
   slacking: { body: '#22c55e', shade: '#15803d', glow: 'rgba(34,197,94,0.20)', screen: '#112218', label: '摸鱼中' },
 };
 
+/**
+ * @typedef {import('../src/contracts/workstream-types.js').WorkstreamRecord} WorkstreamRecord
+ * @typedef {import('../src/contracts/workstream-types.js').WorkstreamMood} WorkstreamMood
+ */
+
+/**
+ * Resolve authoritative UI mood from backend workstream record.
+ * @param {Partial<WorkstreamRecord> | null | undefined} ws
+ * @returns {WorkstreamMood}
+ */
 export function classifyWorkerMood(ws) {
   if (ws?.mood && Object.hasOwn(MOOD_PALETTE, ws.mood)) return ws.mood;
   if (ws?.phase === 'circuit_open' || ws?.waitFor?.toLowerCase?.().startsWith('login:') || ws?.recentRuns?.[0]?.status === 'failed') return 'sick';
