@@ -156,3 +156,77 @@ test('T10: SHA-256 registeredMonitors governance passes content via stdin and re
     }
   });
 });
+
+test('T11: MonitorCoordinator suppresses own confirmed-reply count echoes while preserving real concurrent reader comments', async () => {
+  await withTempWs(async (ws) => {
+    const rel = 'monitors/cnblogs.mjs';
+    const full = path.join(ws, 'tools', rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    const scriptBody = 'console.log("{}");\n';
+    fs.writeFileSync(full, scriptBody, 'utf8');
+    const policy = structuredClone(DEFAULT_APPROVALS);
+    policy.registeredMonitors = [{ path: rel, sha256: sha256(scriptBody), allowNetwork: true, runner: 'node', scopeId: 'ws:blog-ops' }];
+    let pollRound = 0;
+    const h = bootP0Harness(ws, {
+      approvals: policy,
+      onSandboxExec: async () => {
+        pollRound += 1;
+        if (pollRound === 1) {
+          return {
+            exitCode: 0, stderr: '', timedOut: false,
+            stdout: JSON.stringify({
+              ok: true, changed: true, cursor: JSON.stringify({ initialized: true, counts: { 23946497: 17 } }),
+              events: [{
+                eventType: 'comment.new', platform: 'cnblogs',
+                rawEventId: 'cnblogs:23946497:count:17', businessKey: 'cnblogs:post:23946497:count:17',
+                title: 'Ep01 +1 echo', summary: 'count 16->17',
+                payload: { postId: 23946497, previousCount: 16, feedbackCount: 17 },
+              }],
+            }),
+          };
+        }
+        return {
+          exitCode: 0, stderr: '', timedOut: false,
+          stdout: JSON.stringify({
+            ok: true, changed: true, cursor: JSON.stringify({ initialized: true, counts: { 23946497: 19 } }),
+            events: [{
+              eventType: 'comment.new', platform: 'cnblogs',
+              rawEventId: 'cnblogs:23946497:count:19', businessKey: 'cnblogs:post:23946497:count:19',
+              title: 'Ep01 +2 real comment', summary: 'count 17->19',
+              payload: { postId: 23946497, previousCount: 17, feedbackCount: 19 },
+            }],
+          }),
+        };
+      },
+    });
+    try {
+      const env = h.env;
+      env.workstreams.createWorkstream({ slug: 'blog-ops', title: 'Blog', status: 'active', autonomy: 'full' });
+      const plan = env.store.monitors.upsertPlan({
+        id: 'p_echo', slug: 'blog-ops', name: 'Cnblogs Poll', platform: 'cnblogs', kind: 'l2_script',
+        target: rel, eventType: 'comment.new', intervalSec: 60, allowNetwork: true, nextRunAt: new Date(1000).toISOString(),
+      });
+      const act = env.actionGuard.reserve({
+        platform: 'cnblogs', account: 'smilexmr', actionType: 'reply', targetKey: 'comment:5432937', content: 'own reply',
+        taskId: 't_rep', scopeId: 'ws:blog-ops',
+      });
+      env.actionGuard.finish({
+        actionId: act.actionId, status: 'confirmed', externalId: '5432946',
+        externalUrl: 'https://www.cnblogs.com/smilexmr/p/23946497#5432946', note: 'posted',
+      }, { taskId: 't_rep', scopeId: 'ws:blog-ops' });
+
+      // Round 1: +1 increment matches our 1 confirmed reply -> suppressed while cursor advances to 17
+      await env.runtime.tickMonitors();
+      assert.equal(env.store.events.listBySlug('blog-ops').length, 0);
+      assert.match(env.store.monitors.getPlan(plan.id).cursor, /"23946497":17/);
+
+      // Round 2: +2 increment exceeds 1 recent reply -> emits real reader event cleanly
+      await env.runtime.tickMonitors(Date.now() + 120_000);
+      const emitted = env.store.events.listBySlug('blog-ops');
+      assert.equal(emitted.length, 1);
+      assert.equal(emitted[0].businessKey, 'cnblogs:post:23946497:count:19');
+    } finally {
+      await h.close();
+    }
+  });
+});

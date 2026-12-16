@@ -4,6 +4,8 @@ import type { EmailPort } from '../contracts/email-types.js';
 import type {
   EventInboxRepo,
   EventSubscriptionRepo,
+  ExternalActionRepo,
+  IngestEventInput,
   MonitorPlanRecord,
   MonitorPlanRepo,
   ProactiveRepo,
@@ -12,6 +14,7 @@ import type {
 } from '../contracts/ports.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import { isBuiltinEmailMonitor, runBuiltinEmailMonitor } from './builtin-email-monitor.js';
+import { actionReferencesPost, isReplyActionType, parsePostCountKey } from './event-settlement.js';
 import type { EventRouter } from './event-router.js';
 import { parseMonitorScriptOutput, resolveMonitorCommand } from './workstream-protocol.js';
 
@@ -22,6 +25,7 @@ export interface MonitorCoordinatorDeps {
   monitors: MonitorPlanRepo;
   subscriptions: EventSubscriptionRepo;
   events: EventInboxRepo;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
   router: EventRouter;
   sandbox: SandboxPort;
   proactiveRepo: ProactiveRepo;
@@ -228,6 +232,7 @@ export class MonitorCoordinator {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 140);
       parsed = { ok: false, error: msg, events: [], summary: msg };
     }
+    parsed = parsed.ok && parsed.events.length > 0 ? this.filterOwnReplyEchoes(plan, parsed, nowMs) : parsed;
     const committed = this.deps.monitors.commitPoll({
       planId: plan.id, expectedRevision: plan.planRevision ?? 1, ok: parsed.ok, checkedAt: checkedIso,
       nextRunAt: this.nextIso(plan, parsed.ok, nowMs), cursor: parsed.cursor, error: parsed.error, events: parsed.events,
@@ -259,5 +264,33 @@ export class MonitorCoordinator {
       durationMs: Math.round(performance.now() - startedAt), at: checkedIso,
     });
     return { plan: updated, inserted: 0, deduplicated: 0, triggered: ok };
+  }
+
+  private filterOwnReplyEchoes(
+    plan: MonitorPlanRecord,
+    parsed: ReturnType<typeof parseMonitorScriptOutput>,
+    nowMs: number,
+  ): ReturnType<typeof parseMonitorScriptOutput> {
+    if (!this.deps.actionRepo) return parsed;
+    const actions = this.deps.actionRepo.listRecent({ scopeId: 'ws:' + plan.slug, platform: plan.platform, limit: 30 })
+      .filter((a) => a.status === 'confirmed' && isReplyActionType(a.actionType));
+    if (actions.length === 0) return parsed;
+    const sinceMs = (plan.lastSuccessAt ? Date.parse(plan.lastSuccessAt) : nowMs - 15 * 60_000) - 120_000;
+    const kept: IngestEventInput[] = [];
+    let suppressed = 0;
+    for (const ev of parsed.events) {
+      const post = ev.eventType === 'comment.new' ? parsePostCountKey(ev.businessKey) : null;
+      const p = ev.payload as { previousCount?: unknown; feedbackCount?: unknown } | undefined;
+      const delta = post && typeof p?.previousCount === 'number' && typeof p?.feedbackCount === 'number'
+        ? p.feedbackCount - p.previousCount : 0;
+      const echoes = post && delta > 0 ? actions.filter((a) => {
+        const at = Date.parse(a.updatedAt || a.createdAt);
+        return Number.isFinite(at) && at >= sinceMs && at <= nowMs + 5_000 && actionReferencesPost(a, post.postId);
+      }) : [];
+      if (echoes.length > 0 && delta <= echoes.length) suppressed++;
+      else kept.push(ev);
+    }
+    if (suppressed === 0) return parsed;
+    return { ...parsed, events: kept, summary: kept.length > 0 ? parsed.summary : `已忽略 ${suppressed} 条自身回复回声，暂无新读者评论` };
   }
 }

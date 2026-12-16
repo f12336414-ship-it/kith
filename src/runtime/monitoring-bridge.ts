@@ -75,6 +75,7 @@ export function createMonitoringBridge(deps: {
     monitors: deps.monitors,
     subscriptions: deps.subscriptions,
     events: deps.events,
+    actionRepo: deps.actionRepo,
     router,
     sandbox: deps.sandbox,
     proactiveRepo: deps.proactiveRepo,

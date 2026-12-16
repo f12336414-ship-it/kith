@@ -22,6 +22,25 @@ export interface EventSettlementPlan {
 
 const normPlat = (p?: string): string => (p ? platformName(p).toLowerCase() : '');
 const GENERIC_SEGMENTS = new Set(['comment', 'post', 'reply', 'csdn', 'juejin', 'cnblogs', 'count', 'new', 'probe', 'email', 'event', 'comment_reply']);
+const POST_COUNT_KEY_RE = /^([^:]+):post:([^:]+):count:(\d+)$/i;
+
+export function parsePostCountKey(businessKey?: string): { platform: string; postId: string; count: number } | null {
+  const m = businessKey ? POST_COUNT_KEY_RE.exec(businessKey.trim()) : null;
+  if (!m) return null;
+  const count = Number.parseInt(m[3], 10);
+  return Number.isFinite(count) ? { platform: m[1].toLowerCase(), postId: m[2], count } : null;
+}
+
+export function isReplyActionType(actionType?: string): boolean {
+  const clean = (actionType ?? '').trim().toLowerCase();
+  return clean === 'reply' || clean === 'comment_reply' || clean === 'reply_comment';
+}
+
+export function actionReferencesPost(action: Pick<ExternalActionRecord, 'externalUrl' | 'targetHint'>, postId: string): boolean {
+  const esc = postId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?:^|[/#?=&:])${esc}(?:$|[/#?=&:.])`);
+  return [action.externalUrl, action.targetHint].some((v) => typeof v === 'string' && re.test(v));
+}
 
 export function readStepRunIndex(payloadJson: string): number | undefined {
   try {
@@ -97,7 +116,9 @@ function matchesEventAction(ev: EventInboxRecord, action: ExternalActionRecord):
     .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
     .map((v) => v.trim().toLowerCase());
   const distinct = eventDistinctIds(ev);
-  return exactActFields.some((f) => distinct.includes(f));
+  if (exactActFields.some((f) => distinct.includes(f))) return true;
+  const postTarget = parsePostCountKey(ev.businessKey);
+  return Boolean(postTarget && isReplyActionType(action.actionType) && actionReferencesPost(action, postTarget.postId));
 }
 
 function hasReadOnlyProof(

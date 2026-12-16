@@ -159,3 +159,90 @@ test('T07: ActionGuard reconciliation blocks duplicate external send across retr
     }
   });
 });
+
+test('T07b: post-count events match confirmed replies by post ID and reconcile stuck count needs_check rows', async () => {
+  await withTempWs(async (ws) => {
+    const h = bootP0Harness(ws);
+    try {
+      const env = h.env;
+      env.workstreams.createWorkstream({ slug: 'blog-ops', title: 'Blog', status: 'active', autonomy: 'full' });
+      const now = new Date().toISOString();
+
+      // 1) planEventSettlement matches post-count events 1-to-1 to their own post replies while keeping strict comment-ID isolation
+      const evA = env.store.events.ingest({
+        source: 'monitor', sourceAccount: 'm', eventType: 'comment.new', platform: 'cnblogs',
+        rawEventId: 'cnblogs:23946497:16', businessKey: 'cnblogs:post:23946497:count:16',
+        targetSlug: 'blog-ops', priority: 1, title: 'Ep01', summary: 'c16',
+        payload: { postId: 23946497, previousCount: 15, feedbackCount: 16 },
+      }).record;
+      const evB = env.store.events.ingest({
+        source: 'monitor', sourceAccount: 'm', eventType: 'comment.new', platform: 'cnblogs',
+        rawEventId: 'cnblogs:23954514:5', businessKey: 'cnblogs:post:23954514:count:5',
+        targetSlug: 'blog-ops', priority: 1, title: 'Ep03', summary: 'c5',
+        payload: { postId: 23954514, previousCount: 4, feedbackCount: 5 },
+      }).record;
+      const tBatch = env.tasks.dispatchTask({
+        kind: 'workstream-step', title: 'Reply batch', project: 'blog-ops', sideEffect: true,
+        payload: { project: 'blog-ops', autonomy: 'full', trigger: { source: 'monitor', summary: 'reply', data: { eventIds: [evA.id, evB.id] } } },
+      }).task;
+      env.store.events.markDispatched([evA.id, evB.id], tBatch.id);
+
+      const actA = env.actionGuard.reserve({
+        platform: 'cnblogs', account: 'smilexmr', actionType: 'reply', targetKey: 'comment:5432937', content: 're A',
+        taskId: tBatch.id, scopeId: 'ws:blog-ops',
+      });
+      env.actionGuard.finish({
+        actionId: actA.actionId, status: 'confirmed', externalId: '5432946',
+        externalUrl: 'https://www.cnblogs.com/smilexmr/p/23946497#5432946', note: 'done A',
+      }, { taskId: tBatch.id, scopeId: 'ws:blog-ops' });
+
+      // Single reply on post 23946497 settles ONLY evA -> verified; evB stays needs_check (wrong post!)
+      const dispatched = env.store.events.listDispatchedByTask(tBatch.id);
+      const settle = planEventSettlement(dispatched, env.store.actions.listByTask(tBatch.id), tBatch, {
+        taskId: tBatch.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'replied A', finishedAt: now,
+      });
+      assert.equal(settle.ops.find((o) => o.eventIds.includes(evA.id))?.status, 'verified');
+      assert.equal(settle.ops.find((o) => o.eventIds.includes(evB.id))?.status, 'needs_check');
+
+      // 2) Reconcile stuck post-count + echo needs_check rows on supersedeStaleCountEvents()
+      env.store.events.resolveByIds([evA.id], 'needs_check', 'legacy mismatch');
+      env.store.events.resolveByIds([evB.id], 'needs_check', 'pending B');
+      const actB = env.actionGuard.reserve({
+        platform: 'cnblogs', account: 'smilexmr', actionType: 'reply', targetKey: 'comment:5432939', content: 're B',
+        taskId: tBatch.id, scopeId: 'ws:blog-ops',
+      });
+      env.actionGuard.finish({
+        actionId: actB.actionId, status: 'confirmed', externalId: '5432948',
+        externalUrl: 'https://www.cnblogs.com/smilexmr/p/23954514#5432948', note: 'done B',
+      }, { taskId: tBatch.id, scopeId: 'ws:blog-ops' });
+
+      const echoA = env.store.events.ingest({
+        source: 'monitor', sourceAccount: 'm', eventType: 'comment.new', platform: 'cnblogs',
+        rawEventId: 'cnblogs:23946497:17', businessKey: 'cnblogs:post:23946497:count:17',
+        targetSlug: 'blog-ops', priority: 1, title: 'Ep01 echo', summary: 'c17',
+        payload: { postId: 23946497, previousCount: 16, feedbackCount: 17 },
+      }).record;
+      env.store.events.markDispatched([echoA.id], 't_echo_a');
+      env.store.events.resolveByIds([echoA.id], 'needs_check', 'self-echo');
+
+      const nonCount = env.store.events.ingest({
+        source: 'monitor', sourceAccount: 'm', eventType: 'comment.new', platform: 'csdn',
+        rawEventId: 'csdn:c999', businessKey: 'csdn:comment:c999',
+        targetSlug: 'blog-ops', priority: 1, title: 'Unrelated', summary: 'u', payload: {},
+      }).record;
+      env.store.events.markDispatched([nonCount.id], 't_nc');
+      env.store.events.resolveByIds([nonCount.id], 'needs_check', 'real unconfirmed');
+
+      const fixed = env.store.events.supersedeStaleCountEvents();
+      assert.equal(fixed, 3);
+      const rows = env.store.events.listBySlug('blog-ops');
+      assert.equal(rows.find((r) => r.id === evA.id).status, 'verified');
+      assert.equal(rows.find((r) => r.id === evB.id).status, 'verified');
+      assert.equal(rows.find((r) => r.id === echoA.id).status, 'verified');
+      assert.equal(rows.find((r) => r.id === echoA.id).externalActionId, actA.actionId);
+      assert.equal(rows.find((r) => r.id === nonCount.id).status, 'needs_check');
+    } finally {
+      await h.close();
+    }
+  });
+});
