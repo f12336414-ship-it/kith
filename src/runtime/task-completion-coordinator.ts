@@ -142,6 +142,10 @@ export class TaskCompletionCoordinator {
     try { task = this.deps.outbox.getById(taskId); }
     catch { return; }
     if (!shouldDeliverLifecycleNotice(task)) return;
+    if (task.kind === 'temp-worker' || task.kind === 'mission-step') {
+      this.deps.handleMissionNonTerminal?.(taskId, status);
+      this.notifiedExits.add(key); return;
+    }
     if (this.deps.handleMissionNonTerminal?.(taskId, status)) { this.notifiedExits.add(key); return; }
     if (status === 'cancelled' && /自动清理过期中断任务|已清理中断状态/.test(task.receipt?.summary ?? '')) return;
     this.notifiedExits.add(key);
@@ -229,8 +233,8 @@ export class TaskCompletionCoordinator {
     const deliver = (worker?: TaskRecord, mission?: boolean) => {
       try {
         const body = settle();
-        if (mission && task && this.deps.handleMissionCompleted?.(task, receipt, body)) { ack(); return; }
-        if (worker) this.deps.deliverWorkerReceipt(worker, receipt, body);
+        if (mission && task) this.deps.handleMissionCompleted?.(task, receipt, body);
+        else if (worker) this.deps.deliverWorkerReceipt(worker, receipt, body);
         else {
           this.deps.deliverFallback(replyReceipt, body);
           pushCompleted(receipt.summary);

@@ -4,8 +4,43 @@ import {
   type PermissionMode, type Rule, type RuleId, type RuleMatch, type RuleTarget, type Notifications,
 } from '../contracts/permissions.js';
 import type { PermissionRequest } from '../contracts/types.js';
+import { isReadOnlyBrowserExec } from './permission-paths.js';
 import { resolveMonitorCommand } from './workstream-protocol.js';
 import { platformId } from './permission-target.js';
+
+const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
+const VALID_TOOL_ID_RE = /^[a-zA-Z0-9._:/-]+$/;
+const DISCOVERY_READONLY_BROWSER_TOOLS = new Set([
+  'browser_navigate', 'browser_go_back', 'browser_scroll', 'browser_extract',
+  'browser_get_state', 'browser_screenshot', 'browser_snapshot', 'browser_tabs', 'browser_wait',
+]);
+
+export const isDiscoveryReadOnlyBrowser = (tool: string, command?: string): boolean =>
+  DISCOVERY_READONLY_BROWSER_TOOLS.has(tool)
+  || tool.startsWith('browser_read')
+  || (tool === 'browser_exec' && typeof command === 'string' && isReadOnlyBrowserExec(command));
+
+export function parseToolIdentifier(rawToolName: string): { server: string | null; tool: string } | null {
+  const trimmed = rawToolName.trim();
+  if (!trimmed || !VALID_TOOL_ID_RE.test(trimmed)) return null;
+  const mcpMatch = /^mcp__([a-zA-Z0-9._-]+)__([a-zA-Z0-9._-]+)$/.exec(trimmed);
+  if (mcpMatch) return { server: mcpMatch[1].toLowerCase(), tool: mcpMatch[2].toLowerCase() };
+  const sepMatch = /^([a-zA-Z0-9._-]+)(?:__|:|\/)([a-zA-Z0-9._-]+)$/.exec(trimmed);
+  if (sepMatch) return { server: sepMatch[1].toLowerCase(), tool: sepMatch[2].toLowerCase() };
+  return { server: null, tool: trimmed.toLowerCase() };
+}
+
+export function isExactExternalMcpTool(req: PermissionRequest, allowedServers: ReadonlySet<string>): boolean {
+  if (allowedServers.size === 0) return false;
+  if (req.kind && MUTATING_KINDS.has(req.kind)) return false;
+  const parsed = parseToolIdentifier(req.toolName);
+  if (!parsed) return false;
+  if (parsed.server && allowedServers.has(parsed.server)) return true;
+  if (!parsed.server && parsed.tool.startsWith('browser_')) {
+    return allowedServers.has('browser-use') || allowedServers.has('playwright');
+  }
+  return false;
+}
 
 export type RegisteredMonitorMatch = 'not_registered' | 'verified' | 'mismatch';
 
@@ -45,21 +80,21 @@ const DISCOVERY_DENIED_RULES = new Set<Rule>([
   'publish', 'reply', 'draft', 'mail', 'unlock', 'memory', 'skill',
   'sandbox', 'install', 'deleteFile', 'outside', 'unverifiedShell', 'restricted',
 ]);
-const TEMP_WORKER_DENIED_RULES = new Set<Rule>([
-  'publish', 'reply', 'draft', 'mail', 'unlock', 'memory', 'skill',
-  'install', 'outside', 'restricted',
-]);
 const TEMP_WORKER_ALLOWED_RULES = new Set<Rule>([
-  'sandbox', 'publicRead', 'workspaceWrite', 'shellRead', 'read', 'action',
+  'sandbox', 'publicRead', 'workspaceWrite', 'read',
 ]);
-const TEMP_WORKER_DENIED_TOOLS = new Set<string>([
-  'kith_notify_user', 'kith_monitor_plan_save', 'kith_subscription_save',
-  'kith_request_login', 'kith_schedule_wakeup', 'kith_send_email',
-  'kith_action_reserve', 'kith_action_finish', 'kith_action_reconcile',
-  'kith_memory_save', 'kith_lesson_feedback', 'kith_save_skill', 'kith_register_l2_tool',
-  'kith_mission_create', 'kith_summon_temp_worker', 'kith_promote_temp_role',
+const TEMP_WORKER_ALLOWED_TOOLS = new Set<string>([
+  'kith_sandbox_exec', 'kith_read_public_page', 'kith_discovery_fetch', 'kith_hf_files',
 ]);
-export const isTempWorkerDeniedTool = (tool: string): boolean => TEMP_WORKER_DENIED_TOOLS.has(tool);
+const RESTRICTED_ORCHESTRATION_TOOLS = new Set<string>([
+  'kith_mission_create', 'kith_mission_cancel', 'kith_summon_temp_worker', 'kith_promote_temp_role',
+]);
+export const isTempWorkerAllowedTool = (tool: string): boolean => TEMP_WORKER_ALLOWED_TOOLS.has(tool);
+export const isRestrictedOrchestrationTool = (
+  tool: string,
+  ctx: { scopeId?: string; readOnly?: boolean; denyPlatformWrites?: boolean },
+): boolean => RESTRICTED_ORCHESTRATION_TOOLS.has(tool)
+  && Boolean(ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites);
 
 export function targetKey(t: RuleTarget) {
   return JSON.stringify([t.scopeId, t.platform, t.account]);
@@ -93,8 +128,17 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
     ({ rule: key, decision, source, notification: 'push', notificationSource: '系统默认' });
   if (key === 'protected') return fixed('deny');
   if (t.ephemeralWorker) {
-    if (TEMP_WORKER_DENIED_RULES.has(key)) return fixed('deny', '外包临时工权限隔离（禁止外发/改长期记忆/越界）');
-    if (TEMP_WORKER_ALLOWED_RULES.has(key)) return fixed('allow', '外包隔离沙箱与交付区自动放行');
+    if (key !== 'budget' && !TEMP_WORKER_ALLOWED_RULES.has(key)) {
+      return fixed('deny', '外包临时工权限隔离（仅允许隔离沙箱与授权目录读写）');
+    }
+    if (key !== 'read' && key !== 'action' && key !== 'budget') {
+      const explicit = layers(policy, t, key).find((v) => v.rules?.[key]);
+      if (explicit?.rules?.[key] === 'deny') {
+        return fixed('deny', explicit.source);
+      }
+      return fixed('allow', '外包隔离沙箱与交付区自动放行');
+    }
+    if (key === 'read') return fixed('allow', '外包授权目录读取');
   }
   if (t.scopeId === 'ws:discovery' && DISCOVERY_DENIED_RULES.has(key)) return fixed('deny', '探索工位只读隔离');
   if (key === 'read' || key === 'action') return fixed('allow', '内置工具');

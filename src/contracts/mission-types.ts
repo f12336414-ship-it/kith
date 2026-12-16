@@ -32,8 +32,6 @@ export interface SummonTempWorkerInput {
   title: string;
   tempRole: string;
   objective: string;
-  allowNetwork?: boolean;
-  sandboxCommand?: string;
 }
 
 export interface PromoteTempRoleInput {
@@ -121,8 +119,11 @@ export interface TempRoleRunEntry {
 export interface MissionRepo {
   createMissionWithNodes(mission: MissionRecord, nodes: readonly MissionNodeRecord[]): void;
   bindNodeTaskInTx(nodeId: string, attempt: number, task: TaskRecord): MissionNodeRecord | null;
+  bindExistingNodeTask(nodeId: string, attempt: number, taskId: string): MissionNodeRecord | null;
+  markNodeDispatchFailed(nodeId: string, errorMessage: string, finishedAt?: string): MissionNodeRecord | null;
   settleNodeAttempt(input: {
     nodeId: string;
+    expectedTaskId?: string;
     status: MissionNodeStatus;
     outputSummary?: string;
     outputArtifacts?: string[];
@@ -140,7 +141,17 @@ export interface MissionRepo {
     patch?: { summary?: string; failureReason?: string; finishedAt?: string }
   ): MissionRecord | null;
   resetNodeForRetry(nodeId: string, errorMessage?: string): MissionNodeRecord | null;
+  retryNodeAtomic(
+    missionId: string,
+    nodeId: string,
+    errorMessage?: string,
+    allowRunning?: boolean
+  ): { mission: MissionRecord; node: MissionNodeRecord; previousTaskId?: string } | null;
   cancelPendingNodes(missionId: string, reason?: string): number;
+  cancelMissionAtomic(
+    missionId: string,
+    reason?: string
+  ): { mission: MissionRecord; transitioned: boolean; runningTaskIds: string[] } | null;
   listTempRoleStats(): TempRoleStatsRecord[];
   markTempRolePromoted(roleSlug: string, promotedSlug: string): void;
 }

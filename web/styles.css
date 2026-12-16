@@ -644,6 +644,7 @@ dialog.modal-browser { width: min(960px, 95vw); max-height: 92vh; }
 .mon-panel { display: flex; flex-direction: column; gap: 14px; }
 .mon-section { display: flex; flex-direction: column; gap: 8px; }
 .mon-sec-title { font-size: 12px; font-weight: 600; color: var(--text-muted); letter-spacing: 0.02em; }
+.mon-sec-title-spaced { margin-top: 16px; }
 .mon-plan-card, .mon-event-row { padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in srgb, var(--bg-canvas) 75%, var(--bg-surface)); display: flex; flex-direction: column; gap: 4px; }
 .mon-plan-head, .mon-event-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .mon-sub-list { display: flex; flex-wrap: wrap; gap: 6px; }

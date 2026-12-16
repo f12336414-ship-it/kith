@@ -57,5 +57,16 @@ export function applyMissionV18Migration(db: DatabaseSync): void {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_temp_role_slug ON temp_role_history(role_slug, created_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_temp_role_node_task ON temp_role_history(node_id, task_id);
+  `);
+}
+
+export function applyMissionV19Migration(db: DatabaseSync): void {
+  db.exec(`
+    DELETE FROM temp_role_history
+    WHERE rowid NOT IN (
+      SELECT MIN(rowid) FROM temp_role_history GROUP BY node_id, task_id
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_temp_role_node_task ON temp_role_history(node_id, task_id);
   `);
 }

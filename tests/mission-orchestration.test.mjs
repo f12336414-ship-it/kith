@@ -3,21 +3,30 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { canonicalPath } from '../dist/adapters/storage/canonical-path.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
-import { LATEST_SCHEMA_VERSION } from '../dist/adapters/storage/sqlite-migrations.js';
+import { LATEST_SCHEMA_VERSION, runSqliteMigrations } from '../dist/adapters/storage/sqlite-migrations.js';
+import { createMissionRoutes } from '../dist/adapters/channels/web-routes-missions.js';
+import { HttpError } from '../dist/adapters/channels/web-http.js';
 import { validateMissionPlan } from '../dist/domain/missions/mission-graph.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { projectSlug } from '../dist/kernel/project-slug.js';
+import { extractMissionArtifacts } from '../dist/runtime/mission-dispatch.js';
 import { MissionOrchestrator } from '../dist/runtime/mission-orchestrator.js';
 import { MissionPromotionService } from '../dist/runtime/mission-promotion.js';
-import { resolveTaskSandboxWorkDir } from '../dist/runtime/mission-tool-handlers.js';
+import { createMissionToolHandlers, resolveTaskSandboxMount, resolveTaskSandboxWorkDir } from '../dist/runtime/mission-tool-handlers.js';
+import { isPathAllowedWithinRoots } from '../dist/runtime/permission-paths.js';
+import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
 import { PermissionSession } from '../dist/runtime/permission-session.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/task-completion-coordinator.js';
 import { taskResources } from '../dist/runtime/task-resources.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { prepareTask } from '../dist/runtime/workstream-context.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { renderMarkdown } from '../web/markdown.js';
 
 function withTempWs(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-mission-'));
@@ -387,7 +396,25 @@ test('Temp-to-perm promotion enforces draft autonomy, seeds SOP lesson, and resp
       assert.equal(wsLessons.length, 1);
       assert.equal(h.promotion.listTempRoleCandidates().find((c) => c.roleSlug === 'competitor-tracker').promotedSlug, res.workstream.slug);
 
-      // Fill remaining active workstreams up to 8, then verify 9th promotion is rejected
+      // Reject unverified (0-win) and duplicate promotion
+      assert.throws(() => h.promotion.promoteTempRole({
+        roleSlug: 'never-ran-role',
+        title: '空角色',
+        goal: 'g',
+      }), /尚无成功交付记录/);
+      assert.throws(() => h.promotion.promoteTempRole({
+        roleSlug: 'competitor-tracker',
+        title: '重复转正',
+        goal: 'g',
+      }), /禁止重复转正/);
+
+      // Give another-role 1 win so it passes verification, then verify 9th active workstream cap
+      const dExtra = h.missions.createMission({
+        title: '验证候选',
+        goal: 'g',
+        steps: [{ nodeKey: 'ok', title: 'OK', objective: 'ok', workerType: 'temp', tempRole: 'another-role' }],
+      });
+      h.finishTask(dExtra.nodes[0].taskId, 'done', 'good');
       for (let i = 2; i <= 8; i += 1) {
         h.workstreams.createWorkstream({ slug: `extra-${i}`, title: `Extra ${i}`, status: 'active', autonomy: 'draft', goal: 'g' });
       }
@@ -401,4 +428,387 @@ test('Temp-to-perm promotion enforces draft autonomy, seeds SOP lesson, and resp
       h.store.close();
     }
   });
+});
+
+test('Regression P0-1 & P0-2: mid-mission dispatch throw isolates cleanly, onTaskSettled is idempotent, v18->v19 dedupes history, and no fallback chat leaks', async () => {
+  await withTempWs(async (ws) => {
+    const h = createHarness(ws);
+    try {
+      h.workstreams.createWorkstream({ slug: 'target-ws', title: '目标工位', status: 'active', autonomy: 'draft', goal: 'g' });
+      const m = h.missions.createMission({
+        title: '中途暂停工位容错',
+        goal: 'step1 完成后 target-ws 已暂停，不应抛异常卡死 outbox',
+        steps: [
+          { nodeKey: 's1', title: 'S1', objective: 's1', workerType: 'temp', tempRole: 'scout' },
+          { nodeKey: 's2', title: 'S2', objective: 's2', workerType: 'workstream', targetSlug: 'target-ws', dependsOn: ['s1'] },
+        ],
+      });
+      // Pause target-ws mid-mission so s2 dispatchTask throws
+      h.workstreams.updateWorkstream('target-ws', { status: 'paused' });
+      const s1TaskId = m.nodes.find((n) => n.nodeKey === 's1').taskId;
+      h.finishTask(s1TaskId, 'done', 's1 done');
+
+      // Outbox must be acked (no infinite loop), s2 failed, mission converged to failed
+      assert.equal(h.store.tasks.listPendingDeliveries().length, 0);
+      const after = h.missions.getMissionDetail(m.mission.id);
+      assert.equal(after.nodes.find((n) => n.nodeKey === 's2').status, 'failed');
+      assert.equal(after.mission.status, 'failed');
+      assert.doesNotThrow(() => h.missions.reconcileOnStartup());
+
+      // Idempotent onTaskSettled + temp_role_history dedupe across duplicate replay
+      const m2 = h.missions.createMission({
+        title: '幂等回放',
+        goal: '重复 onTaskSettled 不得双计 runs/wins',
+        steps: [{ nodeKey: 'only', title: 'A-Title', objective: 'o', workerType: 'temp', tempRole: 'dedupe-role' }],
+      });
+      const t2Id = m2.nodes[0].taskId;
+      const receipt2 = { taskId: t2Id, scopeId: h.store.tasks.getById(t2Id).scopeId, status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(receipt2, 'ok');
+      // First settle via reconcileOnStartup, then drain via TaskCompletionCoordinator replay
+      h.missions.reconcileOnStartup();
+      h.missions.onTaskSettled(h.store.tasks.getById(t2Id), receipt2, 'ok');
+      const stats = h.promotion.listTempRoleCandidates().find((r) => r.roleSlug === 'dedupe-role');
+      assert.equal(stats.runs, 1);
+      assert.equal(stats.wins, 1);
+
+      // Verify latest_title uses chronological latest, not alphabetical MAX
+      const m3 = h.missions.createMission({
+        title: '标题排序验证',
+        goal: 'g',
+        steps: [{ nodeKey: 'n1', title: 'Z-Earlier', objective: 'o', workerType: 'temp', tempRole: 'title-role' }],
+      });
+      h.finishTask(m3.nodes[0].taskId, 'done', 'first');
+      const m4 = h.missions.createMission({
+        title: '标题排序验证2',
+        goal: 'g',
+        steps: [{ nodeKey: 'n1', title: 'A-Latest', objective: 'o', workerType: 'temp', tempRole: 'title-role' }],
+      });
+      const t4Id = m4.nodes[0].taskId;
+      const laterIso = new Date(Date.now() + 5000).toISOString();
+      const r4 = { taskId: t4Id, scopeId: h.store.tasks.getById(t4Id).scopeId, status: 'done', summary: 'second', finishedAt: laterIso };
+      h.store.tasks.finish(r4, 'second');
+      h.bus.emit('task.completed', { receipt: r4, rawOutput: 'second' });
+      assert.equal(h.promotion.listTempRoleCandidates().find((r) => r.roleSlug === 'title-role').latestTitle, 'A-Latest');
+
+      // Stale failed temp-worker delivery after retry must NEVER leak to deliverFallback chat
+      const msgsBefore = h.store.messages.listRecent(50, 'main').length;
+      const m5 = h.missions.createMission({
+        title: '防泄漏回放',
+        goal: 'g',
+        maxRetries: 1,
+        steps: [{ nodeKey: 'x', title: 'X', objective: 'o', workerType: 'temp', tempRole: 'noleak' }],
+      });
+      const oldTaskId = m5.nodes[0].taskId;
+      const failReceipt = { taskId: oldTaskId, scopeId: h.store.tasks.getById(oldTaskId).scopeId, status: 'failed', summary: 'internal failure', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(failReceipt, 'internal failure');
+      // Reconcile retries node -> node.taskId replaced; then coordinator drains stale pending delivery
+      h.missions.reconcileOnStartup();
+      h.coordinator.dispose();
+      const coord2 = new TaskCompletionCoordinator({
+        eventBus: h.bus,
+        outbox: h.store.tasks,
+        deliverWorkerReceipt: () => {},
+        handleMissionCompleted: (task, rec, raw) => h.missions.onTaskSettled(task, rec, raw),
+        handleMissionNonTerminal: (id, st) => h.missions.onTaskNonTerminal(id, st),
+        sendSystemFollowup: async () => ({ reply: 'ok' }),
+        deliverFallback: (rec, raw) => deliverTaskFallback({ messageRepo: h.store.messages, eventBus: h.bus }, rec, raw),
+      });
+      coord2.start();
+      assert.equal(h.store.tasks.listPendingDeliveries().length, 0);
+      assert.equal(h.store.messages.listRecent(50, 'main').length, msgsBefore);
+      coord2.dispose();
+    } finally {
+      h.coordinator.dispose();
+      h.store.close();
+    }
+  });
+
+  // v18 -> v19 migration deduplicates pre-existing duplicate temp_role_history rows
+  await withTempWs(async (ws) => {
+    const dbPath = path.join(ws, 'v18.db');
+    const raw = new DatabaseSync(dbPath);
+    try {
+      runSqliteMigrations(raw, { projectSlug }, 18);
+      raw.exec('DROP INDEX IF EXISTS idx_temp_role_node_task;');
+      raw.prepare(
+        `INSERT INTO temp_role_history (id, role_slug, role_title, mission_id, node_id, task_id, status, summary, artifacts_json, promoted_slug, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, ?)`,
+      ).run('trh_dup1', 'r1', 'T1', 'mis_1', 'mnd_1', 'task_1', 'done', 'ok', '2026-01-01T00:00:00Z');
+      raw.prepare(
+        `INSERT INTO temp_role_history (id, role_slug, role_title, mission_id, node_id, task_id, status, summary, artifacts_json, promoted_slug, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, ?)`,
+      ).run('trh_dup2', 'r1', 'T1', 'mis_1', 'mnd_1', 'task_1', 'done', 'ok', '2026-01-01T00:00:01Z');
+      assert.equal(runSqliteMigrations(raw, { projectSlug }), LATEST_SCHEMA_VERSION);
+      const count = raw.prepare('SELECT COUNT(*) AS c FROM temp_role_history').get().c;
+      assert.equal(count, 1);
+    } finally {
+      raw.close();
+    }
+  });
+});
+
+test('Regression P0-3, P1-1, P1-2: partial cancel converges, paused needs_human_check recovers via retryNode, cancelled/unmet-dep/stopped guards hold', async () => {
+  await withTempWs(async (ws) => {
+    const h = createHarness(ws);
+    try {
+      // Partial cancel: A cancelled -> downstream B cancelled & mission converges to cancelled
+      const m1 = h.missions.createMission({
+        title: '部分取消收敛',
+        goal: 'g',
+        steps: [
+          { nodeKey: 'a', title: 'A', objective: 'a', workerType: 'temp', tempRole: 'r1' },
+          { nodeKey: 'b', title: 'B', objective: 'b', workerType: 'temp', tempRole: 'r2', dependsOn: ['a'] },
+        ],
+      });
+      const nodeA = m1.nodes.find((n) => n.nodeKey === 'a');
+      const nodeB = m1.nodes.find((n) => n.nodeKey === 'b');
+      h.store.tasks.updateStatus(nodeA.taskId, 'cancelled');
+      h.bus.emit('task.cancelled', { taskId: nodeA.taskId });
+      const d1 = h.missions.getMissionDetail(m1.mission.id);
+      assert.equal(d1.mission.status, 'cancelled');
+      assert.equal(d1.nodes.find((n) => n.nodeKey === 'b').status, 'cancelled');
+
+      // Cancelled mission must reject retryNode (no stranding active with 0 tasks!)
+      assert.throws(() => h.missions.retryNode(m1.mission.id, nodeB.id), /已取消的协作单不支持单步重跑/);
+
+      // Paused (needs_human_check) recovery via retryNode on running node
+      const m2 = h.missions.createMission({
+        title: '暂停恢复',
+        goal: 'g',
+        steps: [{ nodeKey: 's1', title: 'S1', objective: 'o', workerType: 'temp', tempRole: 'r1' }],
+      });
+      const s1 = m2.nodes[0];
+      h.store.tasks.updateStatus(s1.taskId, 'needs_human_check', undefined, 'crash_interrupted');
+      h.bus.emit('task.updated', { taskId: s1.taskId, scopeId: h.store.tasks.getById(s1.taskId).scopeId, status: 'needs_human_check', summary: 'interrupted' });
+      assert.equal(h.missions.getMissionDetail(m2.mission.id).mission.status, 'paused');
+
+      const recovered = h.missions.retryNode(m2.mission.id, s1.id);
+      assert.equal(recovered.mission.status, 'active');
+      assert.equal(recovered.nodes[0].attempt, 2);
+      assert.notEqual(recovered.nodes[0].taskId, s1.taskId);
+      h.finishTask(recovered.nodes[0].taskId, 'done', 'recovered ok');
+      const doneM2 = h.missions.getMissionDetail(m2.mission.id);
+      assert.equal(doneM2.mission.status, 'done');
+
+      // cancelMission on already-done mission must NOT overwrite terminal status
+      const cancelDone = await h.missions.cancelMission(m2.mission.id, 'too late');
+      assert.equal(cancelDone.status, 'done');
+
+      // Unmet upstream dep retry rejected
+      const m3 = h.missions.createMission({
+        title: '依赖未完成拒绝重跑',
+        goal: 'g',
+        maxRetries: 0,
+        steps: [
+          { nodeKey: 'u1', title: 'U1', objective: 'o', workerType: 'temp', tempRole: 'r1' },
+          { nodeKey: 'u2', title: 'U2', objective: 'o', workerType: 'temp', tempRole: 'r2', dependsOn: ['u1'] },
+        ],
+      });
+      h.finishTask(m3.nodes.find((n) => n.nodeKey === 'u1').taskId, 'failed', 'u1 failed');
+      const u2Id = m3.nodes.find((n) => n.nodeKey === 'u2').id;
+      h.store.missions.settleNodeAttempt({ nodeId: u2Id, status: 'failed', errorMessage: 'synthetic' });
+      assert.throws(() => h.missions.retryNode(m3.mission.id, u2Id), /上游依赖未完成/);
+
+      // Scheduler stopped blocks createMission / retryNode
+      h.store.schedulerControl.stopAll('test', 'emergency');
+      assert.throws(() => h.missions.createMission({
+        title: '急停拒单',
+        goal: 'g',
+        steps: [{ nodeKey: 's1', title: 'S1', objective: 'o', workerType: 'temp', tempRole: 'r' }],
+      }), /急停/);
+      assert.throws(() => h.missions.retryNode(m3.mission.id, m3.nodes.find((n) => n.nodeKey === 'u1').id), /急停/);
+      h.store.schedulerControl.resumeAll('test');
+    } finally {
+      h.coordinator.dispose();
+      h.store.close();
+    }
+  });
+});
+
+test('Regression Sec P0-1, P0-2, P0-3 & Arch P1-3: symlink escape, network/policy deny, temp allowlists, shell glob, ws:discovery/manual/recursion blocks', async () => {
+  await withTempWs(async (ws) => {
+    const h = createHarness(ws);
+    try {
+      h.workstreams.createWorkstream({ slug: 'manual-ws', title: '手动工位', status: 'active', autonomy: 'manual', goal: 'g' });
+      h.workstreams.createWorkstream({ slug: 'full-ws', title: '全权工位', status: 'active', autonomy: 'full', goal: 'g' });
+
+      // Temp worker strict sandbox, symlink, network, policy, tool, read & shell isolation
+      const m = h.missions.createMission({
+        title: '安全隔离回归',
+        goal: 'g',
+        steps: [{ nodeKey: 'eval', title: 'Eval', objective: 'o', workerType: 'temp', tempRole: 'sec-eval' }],
+      });
+      const evalNode = m.nodes[0];
+      const tempTask = h.store.tasks.getById(evalNode.taskId);
+      const allowedRoots = tempTask.capabilityCeiling.allowedWriteRoots;
+
+      // Symlink escape inside sandbox/temp/<nodeId>/m -> workspace/memory
+      fs.mkdirSync(path.join(ws, 'memory'), { recursive: true });
+      const linkPath = path.join(ws, 'sandbox', 'temp', evalNode.id, 'm');
+      try {
+        fs.symlinkSync(path.join(ws, 'memory'), linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+        assert.throws(() => resolveTaskSandboxMount(ws, `sandbox/temp/${evalNode.id}/m`, tempTask, canonicalPath), /禁止越界/);
+      } catch (err) {
+        if (err && typeof err === 'object' && 'code' in err && err.code === 'EPERM') {
+          // Windows without symlink privilege — still test canonicalized non-symlink path mount root scoping
+        } else if (err instanceof assert.AssertionError) {
+          throw err;
+        }
+      }
+      const mount = resolveTaskSandboxMount(ws, `sandbox/temp/${evalNode.id}/sub`, tempTask, canonicalPath);
+      assert.equal(mount.workspaceRoot, path.resolve(ws, 'sandbox', 'temp', evalNode.id));
+
+      // Temp worker sandbox allowNetwork=true denied; explicit sandbox:'deny' policy respected
+      const permDefault = new PermissionSession({});
+      assert.equal(
+        permDefault.evaluate(tempTask, { sessionId: 's', toolName: 'kith_sandbox_exec', title: 'sbx', rawInput: { command: 'curl x', allowNetwork: true }, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] }).decision,
+        'deny',
+      );
+      const permDenySbx = new PermissionSession({ getPolicy: () => ({ defaults: { sandbox: 'deny' }, scopes: {} }) });
+      assert.equal(
+        permDenySbx.evaluate(tempTask, { sessionId: 's', toolName: 'kith_sandbox_exec', title: 'sbx', rawInput: { command: 'echo ok' }, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] }).decision,
+        'deny',
+      );
+
+      // Temp worker strict tool allowlist & host shellRead denied & host read_file outside allowed roots denied
+      for (const blocked of ['kith_email_accounts', 'kith_email_list', 'kith_email_read', 'kith_context_search', 'kith_context_expand', 'kith_memory_search', 'kith_cancel_task', 'kith_mission_cancel', 'kith_drive_connect', 'kith_discovery_feedback', 'kith_dispatch_task', 'kith_read_skill', 'kith_inspect_task', 'kith_mission_status']) {
+        assert.equal(
+          permDefault.evaluate(tempTask, { sessionId: 's', toolName: blocked, title: blocked, rawInput: {}, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] }).decision,
+          'deny',
+          `temp worker must be denied ${blocked}`,
+        );
+      }
+      assert.equal(
+        permDefault.evaluate(tempTask, { sessionId: 's', toolName: 'run_command', kind: 'execute', title: 'ls', rawInput: { CommandLine: 'ls -la' }, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] }).decision,
+        'deny',
+      );
+      assert.equal(
+        permDefault.evaluate(tempTask, { sessionId: 's', toolName: 'read_file', kind: 'read', title: 'read core', rawInput: { Path: path.join(ws, 'memory', 'core.md') }, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] }).decision,
+        'deny',
+      );
+      assert.equal(
+        permDefault.evaluate(tempTask, { sessionId: 's', toolName: 'read_file', kind: 'read', title: 'read mission artifact', rawInput: { Path: path.join(ws, 'artifacts', 'missions', m.mission.id, 'eval', 'out.md') }, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] }).decision,
+        'allow',
+      );
+
+      // Shell glob bypass (cat workspace/sec*ets.env) must NOT be auto-allowed as shellRead
+      assert.notEqual(
+        decideTaskPermission({ sessionId: 's', toolName: 'run_command', kind: 'execute', title: 'glob', rawInput: { CommandLine: 'cat workspace/sec*ets.env' }, options: [] }).decision,
+        'allow',
+      );
+
+      // Windows case-mismatched workspace root still blocks FORBIDDEN_WORKSPACE_ROOTS (config/settings.json)
+      const caseWs = process.platform === 'win32'
+        ? (ws[0] === ws[0].toLowerCase() ? ws[0].toUpperCase() + ws.slice(1) : ws[0].toLowerCase() + ws.slice(1))
+        : ws;
+      assert.equal(isPathAllowedWithinRoots(path.join(ws, 'config', 'settings.json'), ws, [caseWs], ws), false);
+
+      // ws:discovery & task-lane callers cannot escalate via mission tools or manual workstream
+      const { task: discTask } = h.tasks.dispatchTask({ scopeId: 'ws:discovery', kind: 'discovery-collect', title: 'disc', payload: {} }, undefined, { origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true });
+      for (const tool of ['kith_mission_create', 'kith_mission_cancel', 'kith_summon_temp_worker', 'kith_promote_temp_role']) {
+        assert.equal(
+          permDefault.evaluate(discTask, { sessionId: 's', toolName: tool, title: tool, rawInput: {}, options: [] }, { workspaceDir: ws }).decision,
+          'deny',
+        );
+      }
+      assert.throws(() => h.missions.summonTempWorker({ title: 'x', tempRole: 'r', objective: 'o' }, discTask.id), /探索任务禁止/);
+      assert.throws(() => h.missions.createMission({ title: 'x', goal: 'g', steps: [{ nodeKey: 'a', title: 'A', objective: 'o', workerType: 'workstream', targetSlug: 'manual-ws' }] }, 'ws:discovery', discTask.id), /探索任务禁止/);
+
+      // Tool handler boundary blocks Task Lane from missionCreate / missionCancel / promoteTempRole
+      const toolHandlers = createMissionToolHandlers(h.missions, h.promotion, () => 'main');
+      await assert.rejects(() => toolHandlers.missionCreate({ title: 'x', goal: 'g', steps: [] }, { lane: 'task', taskId: discTask.id }), /仅主管对话通道/);
+      await assert.rejects(() => toolHandlers.missionCancel({ missionId: m.mission.id }, { lane: 'task', taskId: discTask.id }), /仅主管对话通道/);
+      await assert.rejects(() => toolHandlers.promoteTempRole({ roleSlug: 'r', title: 't', goal: 'g' }, { lane: 'task', taskId: discTask.id }), /仅主管对话通道/);
+
+      // mission-step gets delegationDepth: 1 (no recursive missions) and clamps live autonomy in prepareTask
+      const mWs = h.missions.createMission({
+        title: '正式工位步骤',
+        goal: 'g',
+        steps: [{ nodeKey: 'run', title: 'Run', objective: 'o', workerType: 'workstream', targetSlug: 'full-ws' }],
+      });
+      const stepTask = h.store.tasks.getById(mWs.nodes[0].taskId);
+      assert.equal(stepTask.capabilityCeiling.delegationDepth, 1);
+      assert.throws(() => h.missions.createMission({
+        title: '递归炸弹',
+        goal: 'g',
+        steps: [{ nodeKey: 'r', title: 'R', objective: 'o', workerType: 'temp', tempRole: 'r' }],
+      }, 'ws:full-ws', stepTask.id), /禁止创建新协作单/);
+
+      h.workstreams.updateWorkstream('full-ws', { autonomy: 'draft' });
+      const clampedTask = prepareTask(stepTask, { workstreams: h.workstreams, memory: h.mem });
+      assert.equal(typeof clampedTask, 'object');
+      assert.equal(clampedTask.capabilityCeiling.autonomy, 'draft');
+
+      h.workstreams.updateWorkstream('full-ws', { autonomy: 'manual' });
+      assert.equal(prepareTask(stepTask, { workstreams: h.workstreams, memory: h.mem }), 'cancel');
+    } finally {
+      h.coordinator.dispose();
+      h.store.close();
+    }
+  });
+});
+
+test('Regression Sec P1-1, P1-2, P1-3 & P2-1: step type validation, web route readJson CSRF/bounds, markdown attr safety, artifact scoping', async () => {
+  // P1-1: malformed steps throw clean Error (never raw TypeError)
+  for (const badSteps of [[{}], [{ nodeKey: 123, title: 't', objective: 'o', workerType: 'temp', tempRole: 'r' }], [{ nodeKey: 'a', title: 't', objective: 'x'.repeat(2001), workerType: 'temp', tempRole: 'r' }], [{ nodeKey: 'a', title: 't', objective: 'o', workerType: 'temp', tempRole: 'r', dependsOn: [123] }]]) {
+    assert.throws(() => validateMissionPlan({ title: 'T', goal: 'G', steps: badSteps }), (err) => err instanceof Error && !(err instanceof TypeError));
+  }
+
+  // P2-1: extractMissionArtifacts scopes rawOutput to current missionId and rejects '..'
+  const scopedArts = extractMissionArtifacts(
+    { taskId: 't1', status: 'done', summary: 'ok', artifactPath: 'artifacts/missions/mis_ok/s1/../../secrets.env', finishedAt: new Date().toISOString() },
+    'See artifacts/missions/mis_ok/s1/report.md and artifacts/missions/mis_other/s1/leak.md and artifacts/missions/mis_ok/../secrets.env',
+    'mis_ok',
+  );
+  assert.deepEqual(scopedArts, ['artifacts/missions/mis_ok/s1/report.md']);
+
+  // P1-3: markdown.js inline code inside image/link label cannot inject raw quotes/tags into HTML attributes
+  const imgHtml = renderMarkdown('![a `b` c](/api/artifacts?path=artifacts/x.png&raw=1)');
+  assert.match(imgHtml, /alt="a b c"/);
+  assert.match(imgHtml, /data-preview-title="a b c"/);
+  assert.doesNotMatch(imgHtml, /alt="[^"]*<code/);
+
+  // P1-2: web-routes-missions preserves 415/400 from readJson, enforces bounds, forwards platforms, defaults empty ?limit=
+  let capturedLimit = -1;
+  let capturedPromote = null;
+  const routes = createMissionRoutes({
+    listMissions: (limit) => { capturedLimit = limit; return []; },
+    getMissionDetail: () => null,
+    cancelMission: async () => null,
+    retryNode: () => null,
+    listTempRoleCandidates: () => [],
+    promoteTempRole: (input) => { capturedPromote = input; return { ok: true, workstream: {}, notice: 'ok' }; },
+  });
+  let statusOut = 0;
+  await routes.handle({
+    method: 'GET',
+    url: new URL('http://127.0.0.1/api/missions?limit='),
+    readJson: async () => ({}),
+    sendJson: (s) => { statusOut = s; },
+  });
+  assert.equal(statusOut, 200);
+  assert.equal(capturedLimit, 30);
+
+  await assert.rejects(() => routes.handle({
+    method: 'POST',
+    url: new URL('http://127.0.0.1/api/missions/mis_1/cancel'),
+    readJson: async () => { throw new HttpError(415, 'Content-Type must be application/json.'); },
+    sendJson: () => {},
+  }), (err) => err instanceof HttpError && err.statusCode === 415);
+
+  await assert.rejects(() => routes.handle({
+    method: 'POST',
+    url: new URL('http://127.0.0.1/api/missions/mis_1/nodes/mnd_1/retry'),
+    readJson: async () => { throw new HttpError(415, 'Content-Type must be application/json.'); },
+    sendJson: () => {},
+  }), (err) => err instanceof HttpError && err.statusCode === 415);
+
+  await routes.handle({
+    method: 'POST',
+    url: new URL('http://127.0.0.1/api/missions/temp-roles/r1/promote'),
+    readJson: async () => ({ title: 'Role 1', goal: 'Goal 1', platforms: ['juejin', 'csdn'] }),
+    sendJson: (s) => { statusOut = s; },
+  });
+  assert.equal(statusOut, 200);
+  assert.deepEqual(capturedPromote.platforms, ['juejin', 'csdn']);
 });

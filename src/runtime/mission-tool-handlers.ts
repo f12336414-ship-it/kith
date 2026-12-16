@@ -3,27 +3,41 @@ import type { InternalToolHandlers, ToolExecutionContext } from '../contracts/po
 import type { TaskRecord } from '../contracts/types.js';
 import type { MissionOrchestrator } from './mission-orchestrator.js';
 import type { MissionPromotionService } from './mission-promotion.js';
-import { resolveSafeSandboxWorkDir } from './permission-paths.js';
+import { isPathAllowedWithinRoots, resolveSafeSandboxWorkDir } from './permission-paths.js';
+
+export function resolveTaskSandboxMount(
+  workspaceDir: string,
+  requestedDir: string | undefined,
+  task: TaskRecord | null,
+  canonicalizePath?: (target: string) => string,
+): { workDir: string; workspaceRoot: string } {
+  const roots = task?.capabilityCeiling?.ephemeralWorker ? task.capabilityCeiling.allowedWriteRoots : undefined;
+  const fallback = roots?.find((r) => r.includes(`${path.sep}sandbox${path.sep}`)) ?? roots?.[0] ?? 'sandbox/tool-exec';
+  const safeDir = resolveSafeSandboxWorkDir(workspaceDir, requestedDir, fallback);
+  if (roots?.length) {
+    const matchedRoot = roots.find((root) =>
+      isPathAllowedWithinRoots(safeDir, path.resolve(root), [root], workspaceDir, canonicalizePath),
+    );
+    if (!matchedRoot) {
+      throw new Error('外包沙箱工作目录禁止越界访问其他工位或记忆目录');
+    }
+    return { workDir: safeDir, workspaceRoot: path.resolve(matchedRoot) };
+  }
+  if (canonicalizePath) {
+    if (!isPathAllowedWithinRoots(safeDir, workspaceDir, [workspaceDir], workspaceDir, canonicalizePath)) {
+      throw new Error('沙箱工作目录禁止通过符号链接越界访问受保护目录');
+    }
+  }
+  return { workDir: safeDir, workspaceRoot: path.resolve(workspaceDir) };
+}
 
 export function resolveTaskSandboxWorkDir(
   workspaceDir: string,
   requestedDir: string | undefined,
   task: TaskRecord | null,
+  canonicalizePath?: (target: string) => string,
 ): string {
-  const roots = task?.capabilityCeiling?.ephemeralWorker ? task.capabilityCeiling.allowedWriteRoots : undefined;
-  const fallback = roots?.find((r) => r.includes(`${path.sep}sandbox${path.sep}`)) ?? roots?.[0] ?? 'sandbox/tool-exec';
-  const safeDir = resolveSafeSandboxWorkDir(workspaceDir, requestedDir, fallback);
-  if (roots?.length) {
-    const inside = roots.some((root) => {
-      const abs = path.resolve(root);
-      const rel = path.relative(abs, safeDir);
-      return !rel.startsWith('..') && !path.isAbsolute(rel);
-    });
-    if (!inside) {
-      throw new Error('外包沙箱工作目录禁止越界访问其他工位或记忆目录');
-    }
-  }
-  return safeDir;
+  return resolveTaskSandboxMount(workspaceDir, requestedDir, task, canonicalizePath).workDir;
 }
 
 export function createMissionToolHandlers(
@@ -32,7 +46,12 @@ export function createMissionToolHandlers(
   resolveScope: (ctx?: ToolExecutionContext) => string,
 ): Pick<InternalToolHandlers, 'missionCreate' | 'missionStatus' | 'missionCancel' | 'summonTempWorker' | 'promoteTempRole'> {
   return {
-    missionCreate: async (input, ctx) => orchestrator.createMission(input, resolveScope(ctx), ctx?.taskId),
+    missionCreate: async (input, ctx) => {
+      if (ctx?.taskId || ctx?.lane === 'task') {
+        throw new Error('仅主管对话通道可创建多步骤协作单，正式员工请使用 kith_summon_temp_worker 召唤单跳外包');
+      }
+      return orchestrator.createMission(input, resolveScope(ctx));
+    },
     missionStatus: async ({ missionId, limit }) => {
       if (missionId) return orchestrator.getMissionDetail(missionId);
       return {
@@ -40,17 +59,22 @@ export function createMissionToolHandlers(
         tempRoles: promotion.listTempRoleCandidates(),
       };
     },
-    missionCancel: async ({ missionId, reason }) => ({
-      ok: true,
-      mission: await orchestrator.cancelMission(missionId, reason),
-    }),
+    missionCancel: async ({ missionId, reason }, ctx) => {
+      if (ctx?.taskId || ctx?.lane === 'task') {
+        throw new Error('仅主管对话通道或管理台可取消协作单');
+      }
+      return {
+        ok: true,
+        mission: await orchestrator.cancelMission(missionId, reason),
+      };
+    },
     summonTempWorker: async (input, ctx) => {
       if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
       return orchestrator.summonTempWorker(input, ctx.taskId);
     },
     promoteTempRole: async (input, ctx) => {
-      if (ctx?.taskId && orchestrator.isTempTask(ctx.taskId)) {
-        throw new Error('外包临时工无权审批转正');
+      if (ctx?.taskId || ctx?.lane === 'task') {
+        throw new Error('仅主管对话通道或管理台可审批外包转正');
       }
       return promotion.promoteTempRole(input);
     },

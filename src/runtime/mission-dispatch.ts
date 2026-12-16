@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { normalizeScopeId, tempWorkerScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
@@ -6,7 +5,7 @@ import type { MissionDetailRecord, MissionNodeRecord, MissionRecord, MissionRepo
 import type { MessageRepo, ProactivePort, SchedulerControlRepo, TaskDispatchPort, TaskQueryPort } from '../contracts/ports.js';
 import type { TaskTrustedContext } from '../contracts/task-control-types.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
-import { buildUpstreamDeliverables, findReadyNodes } from '../domain/missions/mission-graph.js';
+import { buildUpstreamDeliverables, evaluateMissionState, findReadyNodes } from '../domain/missions/mission-graph.js';
 
 export interface MissionDispatchDeps {
   workspaceDir: string;
@@ -16,17 +15,33 @@ export interface MissionDispatchDeps {
   proactive: Pick<ProactivePort, 'recordDirectNotice'>;
   eventBus: EventBusPort;
   schedulerControl?: SchedulerControlRepo;
+  readArtifact?: (artifactPath: string) => string | null;
+  ackTaskDelivery?: (taskId: string) => void;
   invalidateChatScope?: (scopeId: string) => void;
   ensureDir?: (absDir: string) => void;
 }
 
-const ARTIFACT_PATH_RE = /artifacts\/missions\/[a-zA-Z0-9._/-]+/g;
+const ARTIFACT_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
 
-export function extractMissionArtifacts(receipt: TaskReceipt, rawOutput?: string): string[] {
+function isSafeArtifactRel(rel: string, missionId?: string): boolean {
+  if (!rel || rel.includes('\\') || rel.includes('..') || rel.startsWith('/')) return false;
+  const parts = rel.split('/');
+  if (parts.some((seg) => !seg || seg === '.' || seg === '..' || !ARTIFACT_SEGMENT_RE.test(seg))) return false;
+  if (missionId && parts[0] === 'artifacts' && parts[1] === 'missions' && parts[2] !== missionId) return false;
+  return true;
+}
+
+export function extractMissionArtifacts(receipt: TaskReceipt, rawOutput?: string, missionId?: string): string[] {
   const out = new Set<string>();
-  if (receipt.artifactPath?.trim()) out.add(receipt.artifactPath.trim());
-  if (rawOutput) {
-    for (const match of rawOutput.match(ARTIFACT_PATH_RE) ?? []) out.add(match);
+  const receiptPath = receipt.artifactPath?.trim();
+  if (receiptPath && isSafeArtifactRel(receiptPath)) out.add(receiptPath);
+  if (rawOutput && missionId) {
+    const escaped = missionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const scopedRe = new RegExp(`artifacts/missions/${escaped}/[a-zA-Z0-9._/-]+`, 'g');
+    for (const match of rawOutput.match(scopedRe) ?? []) {
+      const cleaned = match.replace(/[.,;:!?)]+$/, '');
+      if (isSafeArtifactRel(cleaned, missionId)) out.add(cleaned);
+    }
   }
   return [...out].slice(0, 12);
 }
@@ -35,10 +50,17 @@ export function summarizeMissionReceipt(receipt: TaskReceipt, rawOutput?: string
   return (rawOutput || receipt.summary || '').replace(/\s+/g, ' ').trim().slice(0, 1500);
 }
 
-export function buildTempRoleRunEntry(node: MissionNodeRecord, taskId: string, status: 'done' | 'failed', summary: string, artifacts: string[], createdAt: string) {
+export function buildTempRoleRunEntry(
+  node: MissionNodeRecord,
+  taskId: string,
+  status: 'done' | 'failed',
+  summary: string,
+  artifacts: string[],
+  createdAt: string,
+) {
   if (node.workerType !== 'temp') return undefined;
   return {
-    id: `trh_${randomUUID().slice(0, 12)}`,
+    id: `trh_${taskId}`,
     roleSlug: node.tempRole || 'temp-specialist',
     roleTitle: node.title,
     missionId: node.missionId,
@@ -81,70 +103,153 @@ export function deliverMissionNotice(
   deps.proactive.recordDirectNotice(scopeId, title, content.slice(0, 480), urgent ? 'urgent' : 'normal', messageId);
 }
 
+export function convergeMissionState(
+  deps: MissionDispatchDeps,
+  missionId: string,
+  now = new Date().toISOString(),
+): 'active' | 'paused' | 'done' | 'failed' | 'cancelled' {
+  let detail = deps.missionRepo.getMissionDetail(missionId);
+  if (!detail) return 'cancelled';
+  if (detail.mission.status === 'done' || detail.mission.status === 'failed' || detail.mission.status === 'cancelled') {
+    return detail.mission.status;
+  }
+  if (detail.mission.status === 'paused') {
+    const stillNeedsCheck = detail.nodes.some(
+      (n) => n.status === 'running' && n.taskId && deps.tasks.inspectTask(n.taskId)?.status === 'needs_human_check',
+    );
+    if (stillNeedsCheck) return 'paused';
+    deps.missionRepo.updateMissionStatus(missionId, 'active');
+    detail = deps.missionRepo.getMissionDetail(missionId);
+    if (!detail) return 'cancelled';
+  }
+  const nextState = evaluateMissionState(detail.nodes);
+  if (nextState === 'done') {
+    const report = buildConsolidatedMissionReport(detail, deps.missionRepo);
+    deps.missionRepo.updateMissionStatus(detail.mission.id, 'done', { summary: report, finishedAt: now });
+    deliverMissionNotice(deps, detail.mission, `mission-done-${detail.mission.id}`, `协作任务完成 · ${detail.mission.title}`, report, false);
+    deps.eventBus.emit('mission.updated', { missionId: detail.mission.id, status: 'done', summary: detail.mission.title });
+    return 'done';
+  }
+  if (nextState === 'failed') {
+    const failed = detail.nodes.find((n) => n.status === 'failed');
+    const reason = failed
+      ? `步骤 [${failed.nodeKey}] ${failed.title} 执行失败（已尝试 ${failed.attempt} 次）：${(failed.errorMessage ?? '').slice(0, 240)}`
+      : '协作任务存在失败步骤';
+    deps.missionRepo.updateMissionStatus(detail.mission.id, 'failed', { failureReason: reason, finishedAt: now });
+    deliverMissionNotice(
+      deps, detail.mission, `mission-failed-${detail.mission.id}`,
+      `协作任务异常 · ${detail.mission.title}`,
+      `${reason}\n可在「工作 → 协作单」中单独重跑该步骤，无需重做已完成节点。`,
+      true,
+    );
+    deps.eventBus.emit('mission.updated', { missionId: detail.mission.id, status: 'failed', summary: reason });
+    return 'failed';
+  }
+  if (nextState === 'cancelled') {
+    const reason = '存在已取消步骤，后续协作节点已停止';
+    const res = deps.missionRepo.cancelMissionAtomic(detail.mission.id, reason);
+    if (res?.transitioned) {
+      deps.eventBus.emit('mission.updated', { missionId: detail.mission.id, status: 'cancelled', summary: reason });
+    }
+    return 'cancelled';
+  }
+  return 'active';
+}
+
 export function dispatchReadyMissionNodes(deps: MissionDispatchDeps, missionId: string): number {
   if (deps.schedulerControl?.getControlState().state === 'stopped') return 0;
-  const detail = deps.missionRepo.getMissionDetail(missionId);
-  if (!detail || detail.mission.status !== 'active') return 0;
+  const initial = deps.missionRepo.getMissionDetail(missionId);
+  if (!initial || initial.mission.status !== 'active') return 0;
   let launched = 0;
-  for (const node of findReadyNodes(detail.nodes)) {
-    const upstreamDeliverables = buildUpstreamDeliverables(node, detail.nodes);
-    const nextAttempt = node.attempt + 1;
+  let hadDispatchFailure = false;
+  for (const node of findReadyNodes(initial.nodes)) {
+    if (deps.schedulerControl?.getControlState().state === 'stopped') break;
+    const live = deps.missionRepo.getMissionDetail(missionId);
+    if (!live || live.mission.status !== 'active') break;
+    const liveNode = live.nodes.find((n) => n.id === node.id);
+    if (!liveNode || liveNode.status !== 'pending') continue;
+    const upstreamDeliverables = buildUpstreamDeliverables(liveNode, live.nodes);
+    const nextAttempt = liveNode.attempt + 1;
+    let bound = false;
     const persistTask = (task: TaskRecord) => {
-      if (!deps.missionRepo.bindNodeTaskInTx(node.id, nextAttempt, task)) {
-        throw new Error(`Mission node ${node.nodeKey} is no longer pending`);
+      if (!deps.missionRepo.bindNodeTaskInTx(liveNode.id, nextAttempt, task)) {
+        throw new Error(`Mission node ${liveNode.nodeKey} is no longer pending or mission is inactive`);
       }
+      bound = true;
     };
     const commonPayload = {
-      missionId: detail.mission.id,
-      missionNodeId: node.id,
-      nodeKey: node.nodeKey,
-      objective: node.objective,
+      missionId: live.mission.id,
+      missionNodeId: liveNode.id,
+      nodeKey: liveNode.nodeKey,
+      objective: liveNode.objective,
       upstreamDeliverables,
-      ...(node.errorMessage ? { previousError: node.errorMessage } : {}),
+      ...(liveNode.errorMessage ? { previousError: liveNode.errorMessage } : {}),
     };
-    if (node.workerType === 'temp') {
-      const deliverableRel = `artifacts/missions/${detail.mission.id}/${node.nodeKey}`;
-      const sandboxRel = `sandbox/temp/${node.id}`;
-      const allowedWriteRoots = [
-        path.resolve(deps.workspaceDir, deliverableRel),
-        path.resolve(deps.workspaceDir, sandboxRel),
-      ];
-      for (const dir of allowedWriteRoots) deps.ensureDir?.(dir);
-      const trusted: TaskTrustedContext<TaskRecord> = {
-        origin: 'mission',
-        ephemeralWorker: true,
-        denyPlatformWrites: true,
-        allowedWriteRoots,
-        missionId: detail.mission.id,
-        missionNodeId: node.id,
-        tempRole: node.tempRole,
-        delegationDepth: 1,
-        persistTask,
-      };
-      deps.tasks.dispatchTask({
-        scopeId: tempWorkerScopeId(node.id),
-        originScopeId: detail.mission.originScopeId,
-        kind: 'temp-worker',
-        title: `[外包·${node.tempRole}] ${node.title}`.slice(0, 80),
-        queueProfile: 'workspace',
-        sideEffect: false,
-        idempotencyKey: `mis:${detail.mission.id}:${node.nodeKey}:a${nextAttempt}`,
-        payload: { ...commonPayload, tempRole: node.tempRole, deliverableDir: deliverableRel, sandboxDir: sandboxRel },
-      }, undefined, trusted);
-      launched += 1;
-    } else if (node.targetSlug) {
-      deps.tasks.dispatchTask({
-        project: node.targetSlug,
-        originScopeId: detail.mission.originScopeId,
-        kind: 'mission-step',
-        title: `[协作·${node.nodeKey}] ${node.title}`.slice(0, 80),
-        queueProfile: 'workspace',
-        sideEffect: false,
-        idempotencyKey: `mis:${detail.mission.id}:${node.nodeKey}:a${nextAttempt}`,
-        payload: commonPayload,
-      }, undefined, { origin: 'mission', missionId: detail.mission.id, missionNodeId: node.id, delegationDepth: 0, persistTask });
-      launched += 1;
+    try {
+      let dispatched: { task: TaskRecord; deduplicated: boolean } | undefined;
+      if (liveNode.workerType === 'temp') {
+        const deliverableRel = `artifacts/missions/${live.mission.id}/${liveNode.nodeKey}`;
+        const sandboxRel = `sandbox/temp/${liveNode.id}`;
+        const allowedWriteRoots = [
+          path.resolve(deps.workspaceDir, deliverableRel),
+          path.resolve(deps.workspaceDir, sandboxRel),
+        ];
+        for (const dir of allowedWriteRoots) deps.ensureDir?.(dir);
+        const trusted: TaskTrustedContext<TaskRecord> = {
+          origin: 'mission',
+          ephemeralWorker: true,
+          denyPlatformWrites: true,
+          allowedWriteRoots,
+          missionId: live.mission.id,
+          missionNodeId: liveNode.id,
+          tempRole: liveNode.tempRole,
+          delegationDepth: 1,
+          persistTask,
+        };
+        dispatched = deps.tasks.dispatchTask({
+          scopeId: tempWorkerScopeId(liveNode.id),
+          originScopeId: live.mission.originScopeId,
+          kind: 'temp-worker',
+          title: `[外包·${liveNode.tempRole}] ${liveNode.title}`.slice(0, 80),
+          queueProfile: 'workspace',
+          sideEffect: false,
+          idempotencyKey: `mis:${live.mission.id}:${liveNode.nodeKey}:a${nextAttempt}`,
+          payload: { ...commonPayload, tempRole: liveNode.tempRole, deliverableDir: deliverableRel, sandboxDir: sandboxRel },
+        }, undefined, trusted);
+      } else if (liveNode.targetSlug) {
+        dispatched = deps.tasks.dispatchTask({
+          project: liveNode.targetSlug,
+          originScopeId: live.mission.originScopeId,
+          kind: 'mission-step',
+          title: `[协作·${liveNode.nodeKey}] ${liveNode.title}`.slice(0, 80),
+          queueProfile: 'workspace',
+          sideEffect: false,
+          idempotencyKey: `mis:${live.mission.id}:${liveNode.nodeKey}:a${nextAttempt}`,
+          payload: commonPayload,
+        }, undefined, {
+          origin: 'mission',
+          missionId: live.mission.id,
+          missionNodeId: liveNode.id,
+          delegationDepth: 1,
+          userInitiated: true,
+          persistTask,
+        });
+      }
+      if (dispatched?.deduplicated && !bound) {
+        if (!deps.missionRepo.bindExistingNodeTask(liveNode.id, nextAttempt, dispatched.task.id)) {
+          throw new Error(`Deduplicated task ${dispatched.task.id} could not be bound to node ${liveNode.nodeKey}`);
+        }
+      }
+      if (dispatched) launched += 1;
+    } catch (err) {
+      if ((err as { code?: string })?.code === 'SCHEDULER_STOPPED') break;
+      const msg = err instanceof Error ? err.message : String(err);
+      deps.missionRepo.markNodeDispatchFailed(liveNode.id, msg);
+      hadDispatchFailure = true;
     }
+  }
+  if (hadDispatchFailure) {
+    convergeMissionState(deps, missionId);
   }
   return launched;
 }

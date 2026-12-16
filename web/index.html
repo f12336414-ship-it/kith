@@ -156,9 +156,9 @@
 
           <div class="work-tabs-shell">
             <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="工作视图切换">
-              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" focusgroupstart>工位 <span id="count-work-streams" class="tab-count">0</span></button>
-              <button type="button" role="tab" id="work-tab-missions" class="work-tab" aria-selected="false">协作单 <span id="count-work-missions" class="tab-count">0</span></button>
-              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false">执行记录 <span id="count-work-runs" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" aria-controls="work-panel-streams" focusgroupstart>工位 <span id="count-work-streams" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-missions" class="work-tab" aria-selected="false" aria-controls="work-panel-missions">协作单 <span id="count-work-missions" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false" aria-controls="work-panel-runs">执行记录 <span id="count-work-runs" class="tab-count">0</span></button>
             </div>
 
             <div class="work-panels">
@@ -190,7 +190,7 @@
                 <div class="work-panel-inner">
                   <div class="mon-sec-title">协作单流水线（正式工位 + 外包临时工）</div>
                   <div id="missions-list" class="stack-list"></div>
-                  <div class="mon-sec-title" style="margin-top:16px">外包人才库 / 转正候选（主管审批后以草稿工位入职）</div>
+                  <div class="mon-sec-title mon-sec-title-spaced">外包人才库 / 转正候选（主管审批后以草稿工位入职）</div>
                   <div id="temp-roles-list" class="stack-list"></div>
                 </div>
               </div>

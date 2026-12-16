@@ -10,69 +10,10 @@ import type {
   TempRoleStatsRecord,
 } from '../../contracts/mission-types.js';
 import type { TaskRecord } from '../../contracts/types.js';
+import { mapMissionRow, mapNodeRow, queryTempRoleStats, SELECT_MISSION_COUNTS, setTempRolePromoted } from './sqlite-mission-rows.js';
 import { createTaskInTx } from './sqlite-task-store.js';
 
-function parseStringArray(raw: unknown): string[] {
-  if (typeof raw !== 'string' || !raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-function mapMissionRow(row: Record<string, unknown>): MissionRecord {
-  return {
-    id: String(row.id),
-    title: String(row.title),
-    goal: String(row.goal),
-    originScopeId: String(row.origin_scope_id || 'main'),
-    status: String(row.status) as MissionStatus,
-    maxNodes: Number(row.max_nodes ?? 8),
-    maxRetries: Number(row.max_retries ?? 2),
-    ...(row.summary != null ? { summary: String(row.summary) } : {}),
-    ...(row.failure_reason != null ? { failureReason: String(row.failure_reason) } : {}),
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
-    ...(row.finished_at != null ? { finishedAt: String(row.finished_at) } : {}),
-    ...(row.node_count != null ? { nodeCount: Number(row.node_count) } : {}),
-    ...(row.done_count != null ? { doneCount: Number(row.done_count) } : {}),
-    ...(row.running_count != null ? { runningCount: Number(row.running_count) } : {}),
-    ...(row.failed_count != null ? { failedCount: Number(row.failed_count) } : {}),
-  };
-}
-
-function mapNodeRow(row: Record<string, unknown>): MissionNodeRecord {
-  return {
-    id: String(row.id),
-    missionId: String(row.mission_id),
-    nodeKey: String(row.node_key),
-    title: String(row.title),
-    objective: String(row.objective),
-    workerType: String(row.worker_type) as 'workstream' | 'temp',
-    ...(row.target_slug != null ? { targetSlug: String(row.target_slug) } : {}),
-    ...(row.temp_role != null ? { tempRole: String(row.temp_role) } : {}),
-    dependsOn: parseStringArray(row.depends_on_json),
-    status: String(row.status) as MissionNodeStatus,
-    ...(row.task_id != null ? { taskId: String(row.task_id) } : {}),
-    attempt: Number(row.attempt ?? 0),
-    maxRetries: Number(row.max_retries ?? 2),
-    ...(row.output_summary != null ? { outputSummary: String(row.output_summary) } : {}),
-    outputArtifacts: parseStringArray(row.output_artifacts_json),
-    ...(row.error_message != null ? { errorMessage: String(row.error_message) } : {}),
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
-    ...(row.finished_at != null ? { finishedAt: String(row.finished_at) } : {}),
-  };
-}
-
-const SELECT_MISSION_COUNTS = `SELECT m.*,
-  (SELECT COUNT(*) FROM mission_nodes n WHERE n.mission_id = m.id) AS node_count,
-  (SELECT COUNT(*) FROM mission_nodes n WHERE n.mission_id = m.id AND n.status = 'done') AS done_count,
-  (SELECT COUNT(*) FROM mission_nodes n WHERE n.mission_id = m.id AND n.status = 'running') AS running_count,
-  (SELECT COUNT(*) FROM mission_nodes n WHERE n.mission_id = m.id AND n.status = 'failed') AS failed_count
-  FROM missions m`;
+const TERMINAL_MISSION_STATUSES = new Set(['done', 'failed', 'cancelled']);
 
 export class SqliteMissionStore implements MissionRepo {
   constructor(private readonly db: DatabaseSync) {}
@@ -84,7 +25,7 @@ export class SqliteMissionStore implements MissionRepo {
       this.db.exec('COMMIT;');
       return res;
     } catch (err) {
-      this.db.exec('ROLLBACK;');
+      try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
   }
@@ -114,15 +55,43 @@ export class SqliteMissionStore implements MissionRepo {
     });
   }
 
+  private bindPendingNodeInTx(nodeId: string, attempt: number, taskId: string, insertTask?: () => void): MissionNodeRecord | null {
+    const existing = this.db.prepare(
+      `SELECT n.*, m.status AS mission_status
+       FROM mission_nodes n
+       JOIN missions m ON m.id = n.mission_id
+       WHERE n.id = ?`,
+    ).get(nodeId) as Record<string, unknown> | undefined;
+    if (!existing || String(existing.status) !== 'pending' || String(existing.mission_status) !== 'active') return null;
+    if (Number(existing.attempt ?? 0) + 1 !== attempt) return null;
+    insertTask?.();
+    const now = new Date().toISOString();
+    const res = this.db.prepare(
+      `UPDATE mission_nodes SET status = 'running', task_id = ?, attempt = ?, error_message = NULL, finished_at = NULL, updated_at = ?
+       WHERE id = ? AND status = 'pending' AND attempt = ?`,
+    ).run(taskId, attempt, now, nodeId, attempt - 1);
+    if (Number(res.changes ?? 0) !== 1) return null;
+    const updated = this.db.prepare('SELECT * FROM mission_nodes WHERE id = ?').get(nodeId) as Record<string, unknown> | undefined;
+    return updated ? mapNodeRow(updated) : null;
+  }
+
   bindNodeTaskInTx(nodeId: string, attempt: number, task: TaskRecord): MissionNodeRecord | null {
+    return this.tx(() => this.bindPendingNodeInTx(nodeId, attempt, task.id, () => createTaskInTx(this.db, task)));
+  }
+
+  bindExistingNodeTask(nodeId: string, attempt: number, taskId: string): MissionNodeRecord | null {
+    return this.tx(() => this.bindPendingNodeInTx(nodeId, attempt, taskId));
+  }
+
+  markNodeDispatchFailed(nodeId: string, errorMessage: string, finishedAt?: string): MissionNodeRecord | null {
     return this.tx(() => {
-      const existing = this.db.prepare('SELECT * FROM mission_nodes WHERE id = ?').get(nodeId) as Record<string, unknown> | undefined;
-      if (!existing || String(existing.status) !== 'pending') return null;
-      createTaskInTx(this.db, task);
-      const now = new Date().toISOString();
-      this.db.prepare(
-        `UPDATE mission_nodes SET status = 'running', task_id = ?, attempt = ?, error_message = NULL, updated_at = ? WHERE id = ? AND status = 'pending'`,
-      ).run(task.id, attempt, now, nodeId);
+      const now = finishedAt ?? new Date().toISOString();
+      const res = this.db.prepare(
+        `UPDATE mission_nodes
+         SET status = 'failed', task_id = NULL, error_message = ?, finished_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      ).run(errorMessage.slice(0, 400), now, now, nodeId);
+      if (Number(res.changes ?? 0) !== 1) return null;
       const updated = this.db.prepare('SELECT * FROM mission_nodes WHERE id = ?').get(nodeId) as Record<string, unknown> | undefined;
       return updated ? mapNodeRow(updated) : null;
     });
@@ -130,6 +99,7 @@ export class SqliteMissionStore implements MissionRepo {
 
   settleNodeAttempt(input: {
     nodeId: string;
+    expectedTaskId?: string;
     status: MissionNodeStatus;
     outputSummary?: string;
     outputArtifacts?: string[];
@@ -139,23 +109,28 @@ export class SqliteMissionStore implements MissionRepo {
   }): MissionNodeRecord | null {
     return this.tx(() => {
       const now = new Date().toISOString();
-      const finished = input.status === 'done' || input.status === 'failed' || input.status === 'cancelled' || input.status === 'skipped'
-        ? (input.finishedAt ?? now)
-        : null;
-      this.db.prepare(
-        `UPDATE mission_nodes
-         SET status = ?, output_summary = COALESCE(?, output_summary), output_artifacts_json = COALESCE(?, output_artifacts_json),
-             error_message = ?, finished_at = COALESCE(?, finished_at), updated_at = ?
-         WHERE id = ?`,
-      ).run(
+      const isPending = input.status === 'pending';
+      const isTerminal = input.status === 'done' || input.status === 'failed' || input.status === 'cancelled' || input.status === 'skipped';
+      const finished = isTerminal ? (input.finishedAt ?? now) : null;
+      const whereGuard = input.expectedTaskId ? " AND status = 'running' AND task_id = ?" : '';
+      const taskSet = isPending ? 'task_id = NULL, finished_at = NULL,' : 'finished_at = COALESCE(?, finished_at),';
+      const sql = `UPDATE mission_nodes
+         SET status = ?, output_summary = COALESCE(?, output_summary),
+             output_artifacts_json = COALESCE(?, output_artifacts_json),
+             error_message = ?, ${taskSet} updated_at = ?
+         WHERE id = ?${whereGuard}`;
+      const params = [
         input.status,
         input.outputSummary ?? null,
         input.outputArtifacts ? JSON.stringify(input.outputArtifacts) : null,
         input.errorMessage ?? null,
-        finished,
+        ...(isPending ? [] : [finished]),
         now,
         input.nodeId,
-      );
+        ...(input.expectedTaskId ? [input.expectedTaskId] : []),
+      ];
+      const res = this.db.prepare(sql).run(...params);
+      if (Number(res.changes ?? 0) !== 1) return null;
       if (input.tempRoleRecord) {
         const rec = input.tempRoleRecord;
         this.db.prepare(
@@ -214,11 +189,59 @@ export class SqliteMissionStore implements MissionRepo {
 
   resetNodeForRetry(nodeId: string, errorMessage?: string): MissionNodeRecord | null {
     const now = new Date().toISOString();
-    this.db.prepare(
-      `UPDATE mission_nodes SET status = 'pending', task_id = NULL, error_message = ?, finished_at = NULL, updated_at = ? WHERE id = ?`,
+    const res = this.db.prepare(
+      `UPDATE mission_nodes SET status = 'pending', task_id = NULL, error_message = ?, finished_at = NULL, updated_at = ?
+       WHERE id = ? AND status IN ('failed', 'cancelled', 'running')`,
     ).run(errorMessage ?? null, now, nodeId);
+    if (Number(res.changes ?? 0) !== 1) return null;
     const row = this.db.prepare('SELECT * FROM mission_nodes WHERE id = ?').get(nodeId) as Record<string, unknown> | undefined;
     return row ? mapNodeRow(row) : null;
+  }
+
+  retryNodeAtomic(
+    missionId: string,
+    nodeId: string,
+    errorMessage = 'Manual retry requested',
+    allowRunning = false,
+  ): { mission: MissionRecord; node: MissionNodeRecord; previousTaskId?: string } | null {
+    return this.tx(() => {
+      const mRow = this.db.prepare('SELECT * FROM missions WHERE id = ?').get(missionId) as Record<string, unknown> | undefined;
+      if (!mRow) return null;
+      if (String(mRow.status) === 'cancelled') {
+        throw new Error('已取消的协作单不支持单步重跑');
+      }
+      const nRows = this.db.prepare('SELECT * FROM mission_nodes WHERE mission_id = ?').all(missionId) as Array<Record<string, unknown>>;
+      const nodes = nRows.map(mapNodeRow);
+      const target = nodes.find((n) => n.id === nodeId);
+      const retryable = target && (target.status === 'failed' || target.status === 'cancelled' || (allowRunning && target.status === 'running'));
+      if (!retryable) {
+        throw new Error('仅支持重跑已失败、已取消或待人工核对的节点');
+      }
+      const statusByKey = new Map(nodes.map((n) => [n.nodeKey, n.status]));
+      const unmet = target.dependsOn.filter((dep) => statusByKey.get(dep) !== 'done');
+      if (unmet.length > 0) {
+        throw new Error(`上游依赖未完成（${unmet.join(', ')}），无法重跑该节点`);
+      }
+      const now = new Date().toISOString();
+      const res = this.db.prepare(
+        `UPDATE mission_nodes
+         SET status = 'pending', task_id = NULL, error_message = ?, finished_at = NULL, updated_at = ?
+         WHERE id = ? AND mission_id = ? AND status = ?`,
+      ).run(errorMessage, now, nodeId, missionId, target.status);
+      if (Number(res.changes ?? 0) !== 1) {
+        throw new Error('节点状态已变更，请刷新后重试');
+      }
+      this.db.prepare(
+        `UPDATE missions SET status = 'active', failure_reason = NULL, finished_at = NULL, updated_at = ? WHERE id = ?`,
+      ).run(now, missionId);
+      const updatedMission = this.db.prepare(`${SELECT_MISSION_COUNTS} WHERE m.id = ?`).get(missionId) as Record<string, unknown>;
+      const updatedNode = this.db.prepare('SELECT * FROM mission_nodes WHERE id = ?').get(nodeId) as Record<string, unknown>;
+      return {
+        mission: mapMissionRow(updatedMission),
+        node: mapNodeRow(updatedNode),
+        ...(target.taskId ? { previousTaskId: target.taskId } : {}),
+      };
+    });
   }
 
   cancelPendingNodes(missionId: string, reason = 'Mission cancelled'): number {
@@ -229,38 +252,38 @@ export class SqliteMissionStore implements MissionRepo {
     ).run(reason, now, now, missionId).changes ?? 0);
   }
 
-  listTempRoleStats(): TempRoleStatsRecord[] {
-    const rows = this.db.prepare(
-      `SELECT role_slug,
-              MAX(role_title) AS latest_title,
-              COUNT(*) AS runs,
-              SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS wins,
-              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS fails,
-              MAX(promoted_slug) AS promoted_slug,
-              MAX(created_at) AS last_run_at,
-              (SELECT h2.summary FROM temp_role_history h2 WHERE h2.role_slug = h.role_slug AND h2.summary IS NOT NULL ORDER BY h2.created_at DESC LIMIT 1) AS latest_summary
-       FROM temp_role_history h
-       GROUP BY role_slug
-       ORDER BY wins DESC, last_run_at DESC`,
-    ).all() as Array<Record<string, unknown>>;
-    return rows.map((r) => {
-      const wins = Number(r.wins ?? 0);
-      const promotedSlug = r.promoted_slug != null ? String(r.promoted_slug) : undefined;
-      return {
-        roleSlug: String(r.role_slug),
-        latestTitle: String(r.latest_title ?? r.role_slug),
-        runs: Number(r.runs ?? 0),
-        wins,
-        fails: Number(r.fails ?? 0),
-        ...(r.latest_summary != null ? { latestSummary: String(r.latest_summary) } : {}),
-        ...(promotedSlug ? { promotedSlug } : {}),
-        lastRunAt: String(r.last_run_at ?? ''),
-        suggestedPromotion: wins >= 3 && !promotedSlug,
-      };
+  cancelMissionAtomic(
+    missionId: string,
+    reason = 'Mission cancelled',
+  ): { mission: MissionRecord; transitioned: boolean; runningTaskIds: string[] } | null {
+    return this.tx(() => {
+      const mRow = this.db.prepare(`${SELECT_MISSION_COUNTS} WHERE m.id = ?`).get(missionId) as Record<string, unknown> | undefined;
+      if (!mRow) return null;
+      if (TERMINAL_MISSION_STATUSES.has(String(mRow.status))) {
+        return { mission: mapMissionRow(mRow), transitioned: false, runningTaskIds: [] };
+      }
+      const runningRows = this.db.prepare(
+        `SELECT task_id FROM mission_nodes WHERE mission_id = ? AND status = 'running' AND task_id IS NOT NULL`,
+      ).all(missionId) as Array<Record<string, unknown>>;
+      const runningTaskIds = runningRows.map((r) => String(r.task_id)).filter(Boolean);
+      const now = new Date().toISOString();
+      this.db.prepare(
+        `UPDATE mission_nodes SET status = 'cancelled', error_message = COALESCE(error_message, ?), finished_at = ?, updated_at = ?
+         WHERE mission_id = ? AND status IN ('pending', 'running')`,
+      ).run(reason, now, now, missionId);
+      this.db.prepare(
+        `UPDATE missions SET status = 'cancelled', failure_reason = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+      ).run(reason, now, now, missionId);
+      const updated = this.db.prepare(`${SELECT_MISSION_COUNTS} WHERE m.id = ?`).get(missionId) as Record<string, unknown>;
+      return { mission: mapMissionRow(updated), transitioned: true, runningTaskIds };
     });
   }
 
+  listTempRoleStats(): TempRoleStatsRecord[] {
+    return queryTempRoleStats(this.db);
+  }
+
   markTempRolePromoted(roleSlug: string, promotedSlug: string): void {
-    this.db.prepare('UPDATE temp_role_history SET promoted_slug = ? WHERE role_slug = ?').run(promotedSlug, roleSlug);
+    setTempRolePromoted(this.db, roleSlug, promotedSlug);
   }
 }

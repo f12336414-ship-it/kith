@@ -117,6 +117,11 @@ export class SqliteArchive implements ArchivePort {
            AND NOT EXISTS (
              SELECT 1 FROM discovery_deliveries
              WHERE task_id = tasks.id AND (status IN ('reserved', 'pending') OR decision_status IN ('awaiting_review', 'script_ready'))
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM mission_nodes mn
+             JOIN missions m ON m.id = mn.mission_id
+             WHERE mn.task_id = tasks.id AND m.status IN ('active', 'paused')
            )`
       )
       .all(cutoffIso) as Array<Record<string, unknown>>;

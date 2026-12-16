@@ -23,13 +23,14 @@ import { workstreamScopeId } from '../contracts/context-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import type { PlatformStep } from '../contracts/types.js';
 import type { ExternalActionGuard } from './external-action-guard.js';
-import { resolveTaskSandboxWorkDir } from './mission-tool-handlers.js';
+import { resolveTaskSandboxMount } from './mission-tool-handlers.js';
 import { resolveMonitorCommand } from './workstream-protocol.js';
 import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
 
 export interface ToolHandlerDeps {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;
   workspaceDir: string;
+  canonicalizePath?: (target: string) => string;
   workstreams: Pick<WorkstreamService, 'updateWorkstream'>;
   memory: MemoryToolPort;
   tasks: TaskDispatchPort & Pick<TaskQueryPort, 'inspectTask'>;
@@ -179,9 +180,9 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     inspectTask: async (taskId) => deps.tasks.inspectTask(taskId),
     cancelTask: (taskId, ctx) => deps.cancelTask(taskId, ctx?.taskId),
     sandboxExec: async (req, ctx) => {
-      const safeDir = resolveTaskSandboxWorkDir(deps.workspaceDir, req.workDir, ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId) : null);
+      const mount = resolveTaskSandboxMount(deps.workspaceDir, req.workDir, ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId) : null, deps.canonicalizePath);
       return authorized(ctx, 'kith_sandbox_exec', req, (signal) => deps.sandbox.exec({
-        ...req, workDir: safeDir, workspaceRoot: deps.workspaceDir, signal,
+        ...req, workDir: mount.workDir, workspaceRoot: mount.workspaceRoot, signal,
       }));
     },
     skillRead: async (id) => deps.skillLoader.readSkill(id),

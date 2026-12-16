@@ -291,14 +291,31 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
   };
 
   const missionsUi = initMissionsUi({ api, showToast, openPreview, onPromoted: async () => { await refresh(); await onAfterMemoryChange?.(); } });
+  let refreshVersion = 0;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let refreshTimer = null;
 
   async function refresh() {
-    const [wsRes, taskRes] = await Promise.all([api('/api/workstreams'), api('/api/tasks'), missionsUi.refresh()]);
+    const version = ++refreshVersion;
+    const [wsRes, taskRes] = await Promise.all([
+      api('/api/workstreams'),
+      api('/api/tasks'),
+      missionsUi.refresh().catch(() => undefined),
+    ]);
+    if (version !== refreshVersion) return;
     latestWorkstreams = wsRes.workstreams || [];
     latestTasks = taskRes.tasks || [];
     renderWorkstreams();
     renderRunsTab();
     if (selectedSlug) void inspectorPane?.select(selectedSlug);
+  }
+
+  function scheduleRefresh(delayMs = 150) {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      void refresh();
+    }, delayMs);
   }
 
   $('btn-close-work-dialog').innerHTML = ICONS.close;
@@ -375,5 +392,14 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     inspectorPane?.onActivityEvent(ev);
   }
 
-  return { refresh, selectTab, selectDesk, runAction, handleLiveActivity, selectedSlug: () => selectedSlug };
+  return {
+    refresh,
+    scheduleRefresh,
+    scheduleMissionsRefresh: () => missionsUi.scheduleRefresh(),
+    selectTab,
+    selectDesk,
+    runAction,
+    handleLiveActivity,
+    selectedSlug: () => selectedSlug,
+  };
 }

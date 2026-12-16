@@ -36,6 +36,16 @@ export class MissionPromotionService {
     if (!title || !goal) {
       throw new Error('转正需要提供工位标题和长期职责目标');
     }
+    if (title.length > 80 || goal.length > 800) {
+      throw new Error('工位标题或目标超出长度限制');
+    }
+    const stats = this.deps.missionRepo.listTempRoleStats().find((s) => s.roleSlug === roleSlug);
+    if (!stats || stats.wins < 1) {
+      throw new Error(`外包角色「${roleSlug}」尚无成功交付记录，无法转正`);
+    }
+    if (stats.promotedSlug) {
+      throw new Error(`外包角色「${roleSlug}」已转正为工位 ${stats.promotedSlug}，禁止重复转正`);
+    }
     const targetSlug = projectSlug(input.targetSlug?.trim() || roleSlug);
     const activeCount = this.deps.workstreamRepo.list().filter((w) => w.status === 'active').length;
     if (activeCount >= MAX_ACTIVE_WORKSTREAMS_FOR_PROMOTION) {
@@ -56,7 +66,6 @@ export class MissionPromotionService {
       platforms: input.platforms,
     });
 
-    const stats = this.deps.missionRepo.listTempRoleStats().find((s) => s.roleSlug === roleSlug);
     const sopText = [
       input.sop?.trim(),
       stats?.latestSummary ? `最近交付经验：${stats.latestSummary}` : '',

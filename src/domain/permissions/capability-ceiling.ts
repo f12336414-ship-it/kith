@@ -59,6 +59,11 @@ export function intersectCapabilityCeilings(
   const allowDiscoveryReadOnly = Boolean(base.allowDiscoveryReadOnly && (narrow.allowDiscoveryReadOnly ?? true));
   const ephemeralWorker = Boolean(base.ephemeralWorker || narrow.ephemeralWorker);
   const delegationDepth = Math.max(base.delegationDepth ?? 0, narrow.delegationDepth ?? 0);
+  const userInitiated = base.userInitiated !== undefined && narrow.userInitiated !== undefined
+    ? Boolean(base.userInitiated && narrow.userInitiated)
+    : (base.userInitiated === false || narrow.userInitiated === false)
+      ? false
+      : (base.userInitiated || narrow.userInitiated || undefined);
   const allowedWriteRoots = intersectWriteRoots(base.allowedWriteRoots, narrow.allowedWriteRoots);
   return {
     autonomy,
@@ -68,6 +73,7 @@ export function intersectCapabilityCeilings(
     ...(allowDiscoveryReadOnly ? { allowDiscoveryReadOnly: true } : {}),
     ...(ephemeralWorker ? { ephemeralWorker: true } : {}),
     ...(delegationDepth > 0 ? { delegationDepth } : {}),
+    ...(userInitiated ? { userInitiated: true } : {}),
     ...(allowedWriteRoots !== undefined ? { allowedWriteRoots } : {}),
     origin: narrow.origin ?? base.origin,
     ...(narrow.parentTaskId ?? base.parentTaskId ? { parentTaskId: narrow.parentTaskId ?? base.parentTaskId } : {}),

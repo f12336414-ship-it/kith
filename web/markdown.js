@@ -58,6 +58,13 @@ function artifactRelFromUrl(url) {
   return m ? decodeSafe(m[1]).replace(/\\/g, '/').replace(/^\/+/, '') : '';
 }
 
+function safeAttrText(htmlLabel) {
+  return String(htmlLabel ?? '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/"/g, '&quot;')
+    .replace(/[<>]/g, '');
+}
+
 function inlineFmt(text) {
   const normalized = text.replace(
     /(!?\[[^\]]*\]\()file:\/\/\/[^)\s"'<>]*?\/workspace\/artifacts\/([^)\s"'<>]+)\)/gi,
@@ -74,19 +81,22 @@ function inlineFmt(text) {
       /!?\[([^\]]*)\]\((\/api\/artifacts\?path=[^)\s"'<>]+?(?:&amp;|&)raw=1)\)/g,
       (full, label, url) => {
         const rel = artifactRelFromUrl(url);
+        const attrLabel = safeAttrText(label);
         if (VIDEO_EXT_RE.test(rel)) {
-          const title = label || rel.split('/').pop() || '视频';
-          return `<span class="md-video-wrap"><video class="md-inline-video" src="${url}" controls preload="metadata" playsinline></video><span class="md-media-bar"><span class="md-media-name">${title}</span><button type="button" class="btn-link" data-preview-video="${url}" data-preview-title="${title}">大屏播放</button><a href="${url}" target="_blank" rel="noopener noreferrer">新标签打开</a></span></span>`;
+          const title = label || escapeHtml(rel.split('/').pop() || '视频');
+          const attrTitle = attrLabel || escapeHtml(rel.split('/').pop() || '视频');
+          return `<span class="md-video-wrap"><video class="md-inline-video" src="${url}" controls preload="metadata" playsinline></video><span class="md-media-bar"><span class="md-media-name">${title}</span><button type="button" class="btn-link" data-preview-video="${url}" data-preview-title="${attrTitle}">大屏播放</button><a href="${url}" target="_blank" rel="noopener noreferrer">新标签打开</a></span></span>`;
         }
         return full.startsWith('!')
-          ? `<span class="md-img-wrap"><img class="md-inline-img" src="${url}" alt="${label}" loading="lazy" data-preview-src="${url}" data-preview-title="${label}" /></span>`
+          ? `<span class="md-img-wrap"><img class="md-inline-img" src="${url}" alt="${attrLabel}" loading="lazy" data-preview-src="${url}" data-preview-title="${attrLabel}" /></span>`
           : full;
       }
     )
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/api\/artifacts\?path=[^\s)]+)\)/g, (_full, label, url) => {
       const rel = artifactRelFromUrl(url);
       if (rel && DOC_EXT_RE.test(rel)) {
-        return `<a class="md-art-link" href="${url}" data-artifact-preview="${encodeURIComponent(rel)}" data-preview-title="${label}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+        const attrLabel = safeAttrText(label);
+        return `<a class="md-art-link" href="${url}" data-artifact-preview="${encodeURIComponent(rel)}" data-preview-title="${attrLabel}" target="_blank" rel="noopener noreferrer">${label}</a>`;
       }
       return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     });

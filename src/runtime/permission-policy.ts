@@ -1,54 +1,26 @@
 import { targetsLocalControl } from '../kernel/local-control.js';
 import { RULES, INTERNAL_TOOLS, type ApprovalPolicy, type Rule, type RuleMatch, type PermissionFacts, type InternalToolName } from '../contracts/permissions.js';
-import { evaluateRegisteredMonitor, isTempWorkerDeniedTool, matchPermissions } from './permission-match.js';
+import {
+  evaluateRegisteredMonitor, isDiscoveryReadOnlyBrowser, isExactExternalMcpTool,
+  isRestrictedOrchestrationTool, isTempWorkerAllowedTool, matchPermissions, parseToolIdentifier,
+} from './permission-match.js';
 import { operationTarget, platformId, reserveRule, type ActionLookup } from './permission-target.js';
 import type { PermissionRequest } from '../contracts/types.js';
 import { projectSlug } from '../kernel/project-slug.js';
 import { isNativeShell, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
 import {
-  isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, isReadOnlyBrowserExec, managesWorkstreams, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE,
+  isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, managesWorkstreams, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE,
 } from './permission-paths.js';
 
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
   Object.entries(INTERNAL_TOOLS).filter(([, tool]) => tool.lane === 'both').map(([name]) => name)
 );
 const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
-const VALID_TOOL_ID_RE = /^[a-zA-Z0-9._:/-]+$/;
-const DISCOVERY_READONLY_BROWSER_TOOLS = new Set([
-  'browser_navigate', 'browser_go_back', 'browser_scroll', 'browser_extract',
-  'browser_get_state', 'browser_screenshot', 'browser_snapshot', 'browser_tabs', 'browser_wait',
-]);
-const isDiscoveryReadOnlyBrowser = (tool: string, command?: string) =>
-  DISCOVERY_READONLY_BROWSER_TOOLS.has(tool)
-  || tool.startsWith('browser_read')
-  || (tool === 'browser_exec' && typeof command === 'string' && isReadOnlyBrowserExec(command));
 const PATH_INPUT_KEY_SET = new Set([
   'path', 'file_path', 'filepath', 'target', 'targetfile', 'targetpath',
   'destination', 'absolutepath', 'workdir', 'cwd', 'dir', 'directory', 'searchpath',
   'paths', 'files', 'source', 'src', 'dest', 'old_path', 'new_path', 'oldpath', 'newpath',
 ]);
-
-function parseToolIdentifier(rawToolName: string): { server: string | null; tool: string } | null {
-  const trimmed = rawToolName.trim();
-  if (!trimmed || !VALID_TOOL_ID_RE.test(trimmed)) return null;
-  const mcpMatch = /^mcp__([a-zA-Z0-9._-]+)__([a-zA-Z0-9._-]+)$/.exec(trimmed);
-  if (mcpMatch) return { server: mcpMatch[1].toLowerCase(), tool: mcpMatch[2].toLowerCase() };
-  const sepMatch = /^([a-zA-Z0-9._-]+)(?:__|:|\/)([a-zA-Z0-9._-]+)$/.exec(trimmed);
-  if (sepMatch) return { server: sepMatch[1].toLowerCase(), tool: sepMatch[2].toLowerCase() };
-  return { server: null, tool: trimmed.toLowerCase() };
-}
-
-function isExactExternalMcpTool(req: PermissionRequest, allowedServers: ReadonlySet<string>): boolean {
-  if (allowedServers.size === 0) return false;
-  if (req.kind && MUTATING_KINDS.has(req.kind)) return false;
-  const parsed = parseToolIdentifier(req.toolName);
-  if (!parsed) return false;
-  if (parsed.server && allowedServers.has(parsed.server)) return true;
-  if (!parsed.server && parsed.tool.startsWith('browser_')) {
-    return allowedServers.has('browser-use') || allowedServers.has('playwright');
-  }
-  return false;
-}
 
 export function extractCommandText(req: PermissionRequest): string {
   if (typeof req.rawInput === 'string') return req.rawInput;
@@ -131,6 +103,7 @@ export interface PermissionContext {
   scopeId?: string;
   policy?: ApprovalPolicy;
   allowedWriteRoots?: readonly string[];
+  allowedReadRoots?: readonly string[];
   workspaceDir?: string;
   cwd?: string;
   canonicalizePath?: (target: string) => string;
@@ -173,8 +146,11 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     const entry = INTERNAL_TOOLS[tool];
     const raw = req.rawInput as Record<string, unknown> | undefined;
     let category: Rule = 'category' in entry ? entry.category : entry.access;
-    if (ctx.ephemeralWorker && isTempWorkerDeniedTool(tool)) {
-      return decide('protected', '外包临时工禁止调用账号/通知/监控/记忆/转包工具', tool);
+    if (ctx.ephemeralWorker && !isTempWorkerAllowedTool(tool)) {
+      return decide('protected', '外包临时工仅允许调用隔离沙箱与公开读取工具', tool);
+    }
+    if (isRestrictedOrchestrationTool(tool, ctx)) {
+      return decide('protected', '只读、仅预览或探索任务禁止调用协作编排与外包工具', tool);
     }
     if (tool === 'kith_notify_user' && (ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites)) {
       return decide('protected', '只读或探索任务禁止调用通用系统广播通知', tool);
@@ -217,6 +193,9 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
           return { ...sbxCheck, decision: 'ask', source: '已登记脚本校验不匹配', reason: '已登记巡检脚本内容或运行维度不匹配，需重新确认' };
         }
       }
+      if (tool === 'kith_sandbox_exec' && ctx.ephemeralWorker && raw?.allowNetwork === true) {
+        return decide('protected', '外包临时工禁止启用沙箱网络访问', tool);
+      }
       const network = tool === 'kith_sandbox_exec' && raw?.allowNetwork;
       return decide(category, entry.reason + (network ? '（启用网络）' : ''), tool);
     }
@@ -243,7 +222,16 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   const inline = !!req.toolName && (req.rawInput as Record<string, unknown> | undefined)?.CommandLine === req.toolName;
   const hasCommand = native || inline || req.kind === 'execute' || command !== req.toolName;
   if (!hasCommand && (req.kind === 'read' || req.kind === 'search')) {
-    return isSensitivePathAccess(req) ? decide('protected', '访问敏感凭据/系统认证文件') : decide('read', '');
+    if (isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
+    if (ctx.ephemeralWorker) {
+      const readRoots = ctx.allowedReadRoots ?? roots;
+      const paths = extractTargetPathList(req);
+      const ok = Boolean(base && readRoots.length) && (paths.length > 0
+        ? paths.every((p) => isPathAllowedWithinRoots(p, base, readRoots, workspaceDir, canonicalizePath))
+        : isPathAllowedWithinRoots(base!, base!, readRoots, workspaceDir, canonicalizePath));
+      if (!ok) return decide('protected', '外包临时工禁止读取授权目录之外的文件');
+    }
+    return decide('read', '');
   }
   const allowedPath = (target: string) => base
     ? isPathAllowedWithinRoots(target, base, roots, workspaceDir, canonicalizePath)

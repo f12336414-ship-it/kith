@@ -7,7 +7,7 @@ import { TaskPlatforms } from './task-platforms.js';
 import type { PlatformStep } from '../contracts/types.js';
 import { redactSecrets, shouldOffloadArtifact } from '../kernel/dlp.js';
 import { classifyTaskEffort } from '../kernel/effort-router.js';
-import { resolveSafeWorkerCwd } from './permission-paths.js';
+import { resolveSafeWorkerCwd, samePath } from './permission-paths.js';
 import type { ActiveTaskContext, TaskApprovalGate } from './task-approval-gate.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type {
@@ -86,7 +86,7 @@ export async function executeWorkerTask(
     : resolveSafeWorkerCwd(deps.workspaceDir, requestedCwd, deps.extraAllowedCwdRoots, deps.canonicalizePath);
   const allowedWriteRoots = restrictedRoots?.length
     ? [...restrictedRoots]
-    : (cwd === deps.workspaceDir ? [cwd] : [deps.workspaceDir, cwd]);
+    : (samePath(cwd, deps.workspaceDir) ? [cwd] : [deps.workspaceDir, cwd]);
   attempt.allowedWriteRoots = allowedWriteRoots;
   attempt.cwd = cwd;
 

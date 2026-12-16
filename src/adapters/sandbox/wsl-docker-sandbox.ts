@@ -8,6 +8,27 @@ import type { SandboxExecRequest, SandboxExecResult, SandboxPort } from '../../c
 
 const SAFE_CONTAINER_DIR_RE = /^\/[a-zA-Z0-9._/-]+$/;
 const SAFE_HOST_PATH_RE = /^[\p{L}\p{N}._:\\/ -]+$/u;
+const FORBIDDEN_MOUNT_SEGMENTS = new Set([
+  'config', 'auth-profiles', 'browser-profile', 'browser-profiles', 'web-admin',
+  '.git', 'archive', 'channels', 'secrets.env', 'kith.db', 'kith.db-wal', 'kith.db-shm',
+]);
+const SENSITIVE_MOUNT_RE =
+  /(?:^|[\\/])(?:\.ssh|\.aws|\.kube|\.docker|\.env(?:\.[a-z0-9_-]+)?|secrets\.env|auth-profiles|browser-?profiles?|web-admin|kith\.db(?:-(?:wal|shm))?|src[\\/]watchdog)(?:[\\/]|$)/i;
+
+function assertNotSensitiveMount(realPath: string, realRoot?: string): void {
+  if (SENSITIVE_MOUNT_RE.test(realPath)) {
+    throw new Error('Sandbox mount cannot access sensitive or protected directories.');
+  }
+  if (!realRoot) return;
+  const rel = path.relative(realRoot, realPath);
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    throw new Error('Sandbox mount must resolve within its workspace root.');
+  }
+  const topSeg = rel.split(/[\\/]/)[0]?.toLowerCase() ?? '';
+  if (topSeg && FORBIDDEN_MOUNT_SEGMENTS.has(topSeg)) {
+    throw new Error(`Sandbox mount cannot access protected workspace folder '${topSeg}'.`);
+  }
+}
 
 export function toWslPath(winPath: string): string {
   const normalized = winPath.trim();
@@ -39,21 +60,21 @@ function resolveMount(raw: string, label: string, workspaceRoot?: string): strin
   const target = path.resolve(assertSafeHostPath(raw, label));
   if (!workspaceRoot) {
     fs.mkdirSync(target, { recursive: true });
-    return fs.realpathSync(target);
+    const resolved = fs.realpathSync(target);
+    assertNotSensitiveMount(resolved);
+    return resolved;
   }
   const root = fs.realpathSync(workspaceRoot);
   const check = (candidate: string) => {
-    const rel = path.relative(root, fs.realpathSync(candidate));
-    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
-      throw new Error('Sandbox mount must resolve within its workspace root.');
-    }
+    const resolved = fs.realpathSync(candidate);
+    assertNotSensitiveMount(resolved, root);
+    return resolved;
   };
   let parent = target;
   while (!fs.existsSync(parent)) parent = path.dirname(parent);
   check(parent);
   fs.mkdirSync(target, { recursive: true });
-  check(target);
-  return fs.realpathSync(target);
+  return check(target);
 }
 export class WslDockerSandbox implements SandboxPort {
   readonly name = 'wsl-docker';

@@ -2,7 +2,6 @@ import {
   DEFAULT_MAX_MISSION_NODES,
   DEFAULT_MAX_NODE_RETRIES,
   type CreateMissionInput,
-  type MissionNodeInput,
   type MissionNodeRecord,
   type MissionStatus,
 } from '../../contracts/mission-types.js';
@@ -45,15 +44,31 @@ function clampRetries(value: unknown, fallback: number): number {
   return Math.max(0, Math.min(DEFAULT_MAX_NODE_RETRIES, Math.trunc(value)));
 }
 
-function normalizeStep(raw: MissionNodeInput, defaultRetries: number): NormalizedMissionStep {
+function normalizeStep(rawInput: unknown, defaultRetries: number): NormalizedMissionStep {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    throw new Error('Each mission step must be an object');
+  }
+  const raw = rawInput as Record<string, unknown>;
+  if (typeof raw.nodeKey !== 'string') {
+    throw new Error('Mission step requires string nodeKey');
+  }
   const nodeKey = raw.nodeKey.trim().toLowerCase();
   if (!NODE_KEY_RE.test(nodeKey)) {
     throw new Error(`Invalid mission nodeKey "${raw.nodeKey}": expected [a-z0-9][a-z0-9_-]{0,31}`);
+  }
+  if (typeof raw.title !== 'string' || typeof raw.objective !== 'string') {
+    throw new Error(`Mission step "${nodeKey}" requires string title and objective`);
   }
   const title = raw.title.trim();
   const objective = raw.objective.trim();
   if (!title || !objective) {
     throw new Error(`Mission step "${nodeKey}" requires non-empty title and objective`);
+  }
+  if (title.length > 100) {
+    throw new Error(`Mission step "${nodeKey}" title exceeds 100 characters`);
+  }
+  if (objective.length > 2000) {
+    throw new Error(`Mission step "${nodeKey}" objective exceeds 2000 characters`);
   }
   if (raw.workerType !== 'workstream' && raw.workerType !== 'temp') {
     throw new Error(`Mission step "${nodeKey}" has invalid workerType`);
@@ -61,15 +76,24 @@ function normalizeStep(raw: MissionNodeInput, defaultRetries: number): Normalize
   let targetSlug: string | undefined;
   let tempRole: string | undefined;
   if (raw.workerType === 'workstream') {
-    const slugRaw = raw.targetSlug?.trim() ?? '';
-    if (!slugRaw) throw new Error(`Workstream step "${nodeKey}" requires targetSlug`);
+    if (typeof raw.targetSlug !== 'string' || !raw.targetSlug.trim()) {
+      throw new Error(`Workstream step "${nodeKey}" requires targetSlug`);
+    }
+    const slugRaw = raw.targetSlug.trim();
+    if (slugRaw.length > 64) throw new Error(`Workstream step "${nodeKey}" targetSlug exceeds 64 characters`);
     targetSlug = projectSlug(slugRaw);
   } else {
-    const roleRaw = raw.tempRole?.trim() ?? '';
-    if (!roleRaw) throw new Error(`Temp worker step "${nodeKey}" requires tempRole`);
+    if (typeof raw.tempRole !== 'string' || !raw.tempRole.trim()) {
+      throw new Error(`Temp worker step "${nodeKey}" requires tempRole`);
+    }
+    const roleRaw = raw.tempRole.trim();
+    if (roleRaw.length > 64) throw new Error(`Temp worker step "${nodeKey}" tempRole exceeds 64 characters`);
     tempRole = normalizeRoleSlug(roleRaw);
   }
-  const dependsOn = [...new Set((raw.dependsOn ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean))];
+  if (raw.dependsOn !== undefined && (!Array.isArray(raw.dependsOn) || !raw.dependsOn.every((d) => typeof d === 'string'))) {
+    throw new Error(`Mission step "${nodeKey}" dependsOn must be an array of strings`);
+  }
+  const dependsOn = [...new Set(((raw.dependsOn as string[] | undefined) ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean))];
   return {
     nodeKey,
     title,
@@ -86,9 +110,15 @@ export function validateMissionPlan(
   input: CreateMissionInput,
   maxNodes = DEFAULT_MAX_MISSION_NODES,
 ): { title: string; goal: string; maxRetries: number; steps: NormalizedMissionStep[] } {
+  if (!input || typeof input !== 'object') throw new Error('Mission input must be an object');
+  if (typeof input.title !== 'string' || typeof input.goal !== 'string') {
+    throw new Error('Mission requires string title and goal');
+  }
   const title = input.title.trim();
   const goal = input.goal.trim();
   if (!title || !goal) throw new Error('Mission requires non-empty title and goal');
+  if (title.length > 100) throw new Error('Mission title exceeds 100 characters');
+  if (goal.length > 1000) throw new Error('Mission goal exceeds 1000 characters');
   if (!Array.isArray(input.steps) || input.steps.length === 0) {
     throw new Error('Mission requires at least one step');
   }
@@ -145,11 +175,11 @@ export function evaluateMissionState(nodes: readonly MissionNodeRecord[]): Extra
   if (nodes.some((n) => n.status === 'done') && nodes.every((n) => n.status === 'done' || n.status === 'skipped')) {
     return 'done';
   }
-  const hasRunning = nodes.some((n) => n.status === 'running');
-  if (!hasRunning && nodes.some((n) => n.status === 'failed')) {
-    return 'failed';
-  }
-  return 'active';
+  if (nodes.some((n) => n.status === 'running')) return 'active';
+  if (findReadyNodes(nodes).length > 0) return 'active';
+  if (nodes.some((n) => n.status === 'failed')) return 'failed';
+  if (nodes.some((n) => n.status === 'cancelled')) return 'cancelled';
+  return 'failed';
 }
 
 export function buildUpstreamDeliverables(

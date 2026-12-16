@@ -228,7 +228,7 @@ function classifySegment(text: string, allowsWrite: (target: string) => boolean)
   if (tool === 'echo' || tool === 'printf') return READ;
   if (tool === 'git' && /^(?:status|log|show|diff|rev-parse|ls-files)$/.test(args[0] ?? '') &&
       !args.some(arg => UNSAFE_OPTION.test(arg) || arg === '-c')) return READ;
-  if (READ_ONLY_SHELL_TOOLS.has(tool) && !args.some(arg => UNSAFE_OPTION.test(arg))) return READ;
+  if (READ_ONLY_SHELL_TOOLS.has(tool) && !args.some(arg => UNSAFE_OPTION.test(arg) || (!arg.startsWith('-') && /[?*[\]]/.test(arg)))) return READ;
   if (LOCAL_WRITE_TOOLS.has(tool)) {
     const paths = args.filter(arg => !arg.startsWith('-'));
     const knownOptions = args.filter(arg => arg.startsWith('-')).every(arg => /^-(?:[afinpRrv]+|-)$/.test(arg));

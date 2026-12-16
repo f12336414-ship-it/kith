@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   ApprovalConfigError, DEFAULT_APPROVALS, type ApprovalPolicy, type PermissionJournal,
 } from '../contracts/permissions.js';
@@ -61,7 +62,15 @@ export class PermissionSession {
   evaluate(task: TaskRecord, req: PermissionRequest, ctx: PermissionContext) {
     const policy = this.policy();
     const limits = taskLimits(task, this.services.autonomy, this.services.workstreamStatus);
-    const v = decideTaskPermission(req, { ...ctx, ...limits, lookup: this.services.lookup, policy });
+    let allowedReadRoots = ctx.allowedReadRoots;
+    if (limits.ephemeralWorker && !allowedReadRoots) {
+      const baseRoots = [...(ctx.allowedWriteRoots ?? task.capabilityCeiling?.allowedWriteRoots ?? [])];
+      if (ctx.workspaceDir && task.capabilityCeiling?.missionId) {
+        baseRoots.push(path.resolve(ctx.workspaceDir, 'artifacts', 'missions', task.capabilityCeiling.missionId));
+      }
+      allowedReadRoots = baseRoots;
+    }
+    const v = decideTaskPermission(req, { ...ctx, ...limits, allowedReadRoots, lookup: this.services.lookup, policy });
     if (v.decision === 'ask' && canReuse(v.facts, v.rule)) {
       const value = this.grants.get(task.id)?.get(targetKey(v.facts) + v.rule);
       if (value && value === stableJson(policy)) return { ...v, decision: 'allow' as const, reason: null, source: '本任务授权' };

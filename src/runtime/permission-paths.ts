@@ -19,6 +19,12 @@ const FORBIDDEN_WORKSPACE_ROOTS = new Set([
 export const WATCHDOG_PATH_RE = /(?:^|[\\/])src[\\/]watchdog(?:[\\/]|$)/i;
 const SAFE_PATH_CHARS_RE = /^[\p{L}\p{N}._:\\/ -]+$/u;
 
+export function samePath(a: string, b: string): boolean {
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  return process.platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+}
+
 export function isExternalAbsoluteOrHomePath(raw: string): boolean {
   return raw.startsWith('~') || raw.startsWith('/') || raw.startsWith('\\') || /^[a-zA-Z]:[\\/]/.test(raw);
 }
@@ -53,7 +59,7 @@ export function isPathAllowedWithinRoots(
   const absWs = workspaceDir ? path.resolve(workspaceDir) : undefined;
   return allowedRoots.some((root) => {
     const absRoot = path.resolve(root);
-    const forbidTop = Boolean(absWs && absRoot === absWs);
+    const forbidTop = Boolean(absWs && samePath(absRoot, absWs));
     if (!isInsideRoot(resolved, absRoot, forbidTop)) return false;
     try {
       const actual = canonicalizePath?.(resolved) ?? resolved;
@@ -129,7 +135,8 @@ export function resolveSafeWorkerCwd(
   const actual = canonicalizePath?.(target) ?? target;
   for (const allowed of [root, ...extraAllowedRoots]) {
     const actualRoot = canonicalizePath?.(allowed) ?? allowed;
-    if (isInsideRoot(target, allowed, allowed === root) && isInsideRoot(actual, actualRoot, allowed === root)) return actual;
+    const isWs = samePath(allowed, root);
+    if (isInsideRoot(target, allowed, isWs) && isInsideRoot(actual, actualRoot, isWs)) return actual;
   }
   throw new Error(`Worker cwd must stay inside workspace or allowed worktree: ${raw}`);
 }

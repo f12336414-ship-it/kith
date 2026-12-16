@@ -10,10 +10,10 @@ import {
 } from '../contracts/mission-types.js';
 import type { TaskCancellation, WorkstreamRepo } from '../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
-import { evaluateMissionState, normalizeRoleSlug, validateMissionPlan } from '../domain/missions/mission-graph.js';
+import { normalizeRoleSlug, validateMissionPlan } from '../domain/missions/mission-graph.js';
 import {
-  buildConsolidatedMissionReport,
   buildTempRoleRunEntry,
+  convergeMissionState,
   deliverMissionNotice,
   dispatchReadyMissionNodes,
   extractMissionArtifacts,
@@ -33,6 +33,22 @@ export class MissionOrchestrator {
     this.deps.eventBus.emit('mission.updated', { missionId, status, summary });
   }
 
+  private assertSchedulerRunning(): void {
+    if (this.deps.schedulerControl?.getControlState().state === 'stopped') {
+      throw Object.assign(new Error('系统处于急停状态，已阻止新任务受理；请先在界面恢复自动运行。'), { code: 'SCHEDULER_STOPPED' });
+    }
+  }
+
+  private assertCallerAllowed(caller: TaskRecord, actionLabel: string): void {
+    const c = caller.capabilityCeiling;
+    if (c?.ephemeralWorker || (c?.delegationDepth ?? 0) >= 1) {
+      throw Object.assign(new Error(`外包临时工或协作子节点禁止${actionLabel}`), { code: 'TASK_CONFLICT' });
+    }
+    if (caller.scopeId === 'ws:discovery' || c?.readOnly || c?.previewOnly || c?.denyPlatformWrites) {
+      throw Object.assign(new Error(`只读、仅预览或探索任务禁止${actionLabel}`), { code: 'TASK_CONFLICT' });
+    }
+  }
+
   listMissions(limit = 30): MissionRecord[] {
     return this.deps.missionRepo.listMissions(limit);
   }
@@ -46,9 +62,13 @@ export class MissionOrchestrator {
   }
 
   createMission(input: CreateMissionInput, originScopeId = 'main', callerTaskId?: string): MissionDetailRecord {
+    this.assertSchedulerRunning();
     const caller = callerTaskId ? this.deps.tasks.inspectTask(callerTaskId) : null;
-    if (caller?.capabilityCeiling?.ephemeralWorker || (caller?.capabilityCeiling?.delegationDepth ?? 0) >= 1) {
-      throw Object.assign(new Error('外包临时工禁止创建新协作单或二次转包'), { code: 'TASK_CONFLICT' });
+    if (callerTaskId && !caller) {
+      throw Object.assign(new Error('未知调用任务，拒绝创建协作单'), { code: 'TASK_CONFLICT' });
+    }
+    if (caller) {
+      this.assertCallerAllowed(caller, '创建新协作单或二次转包');
     }
     const plan = validateMissionPlan(input, DEFAULT_MAX_MISSION_NODES);
     for (const step of plan.steps) {
@@ -56,6 +76,14 @@ export class MissionOrchestrator {
         const ws = this.deps.workstreams.getBySlug(step.targetSlug);
         if (!ws) throw Object.assign(new Error(`目标工位不存在: ${step.targetSlug}`), { code: 'TASK_CONFLICT' });
         if (ws.status !== 'active') throw Object.assign(new Error(`工位 ${step.targetSlug} 当前状态为 ${ws.status}，无法派发`), { code: 'TASK_CONFLICT' });
+        if (caller) {
+          if (ws.autonomy === 'manual') {
+            throw Object.assign(new Error(`手动模式工位 ${step.targetSlug} 仅允许主管对话直接派发`), { code: 'TASK_CONFLICT' });
+          }
+          if (`ws:${step.targetSlug}` !== caller.scopeId) {
+            throw Object.assign(new Error(`后台任务禁止跨工位派发到 ${step.targetSlug}`), { code: 'TASK_CONFLICT' });
+          }
+        }
       }
     }
     const now = new Date().toISOString();
@@ -97,11 +125,10 @@ export class MissionOrchestrator {
   summonTempWorker(input: SummonTempWorkerInput, callerTaskId?: string): {
     ok: boolean; missionId: string; nodeId: string; taskId: string; deliverableDir: string;
   } {
+    this.assertSchedulerRunning();
     const caller = callerTaskId ? this.deps.tasks.inspectTask(callerTaskId) : null;
     if (!caller) throw new Error('只能在运行中的任务内召唤外包临时工');
-    if (caller.capabilityCeiling?.ephemeralWorker || (caller.capabilityCeiling?.delegationDepth ?? 0) >= 1) {
-      throw new Error('外包临时工禁止再次召唤外包');
-    }
+    this.assertCallerAllowed(caller, '再次召唤外包');
     const role = normalizeRoleSlug(input.tempRole);
     const detail = this.createMission({
       title: `[外包协助] ${input.title.trim().slice(0, 60)}`,
@@ -117,11 +144,14 @@ export class MissionOrchestrator {
       }],
     }, caller.scopeId ?? 'main', callerTaskId);
     const node = detail.nodes[0];
+    if (!node?.taskId) {
+      throw new Error(node?.errorMessage || '外包临时工派发失败');
+    }
     return {
       ok: true,
       missionId: detail.mission.id,
       nodeId: node.id,
-      taskId: node.taskId ?? '',
+      taskId: node.taskId,
       deliverableDir: `artifacts/missions/${detail.mission.id}/${node.nodeKey}`,
     };
   }
@@ -137,60 +167,44 @@ export class MissionOrchestrator {
     if (!detailBefore || detailBefore.mission.status === 'cancelled') return true;
     const now = receipt.finishedAt || new Date().toISOString();
     const summary = summarizeMissionReceipt(receipt, rawOutput);
-    const artifacts = extractMissionArtifacts(receipt, rawOutput);
+    const artifacts = extractMissionArtifacts(receipt, rawOutput, node.missionId);
     const tempRoleRecord = buildTempRoleRunEntry(
       node, task.id, receipt.status === 'done' ? 'done' : 'failed', summary, artifacts, now,
     );
 
     if (receipt.status === 'done') {
-      this.deps.missionRepo.settleNodeAttempt({
-        nodeId: node.id, status: 'done', outputSummary: summary, outputArtifacts: artifacts, finishedAt: now, tempRoleRecord,
+      const settled = this.deps.missionRepo.settleNodeAttempt({
+        nodeId: node.id, expectedTaskId: task.id, status: 'done',
+        outputSummary: summary, outputArtifacts: artifacts, finishedAt: now, tempRoleRecord,
       });
-      const updated = this.deps.missionRepo.getMissionDetail(node.missionId);
-      if (updated) {
-        const nextState = evaluateMissionState(updated.nodes);
-        if (nextState === 'done') {
-          const report = buildConsolidatedMissionReport(updated, this.deps.missionRepo);
-          this.deps.missionRepo.updateMissionStatus(updated.mission.id, 'done', { summary: report, finishedAt: now });
-          deliverMissionNotice(this.deps, updated.mission, `mission-done-${updated.mission.id}`, `协作任务完成 · ${updated.mission.title}`, report, false);
-          this.emitUpdated(updated.mission.id, 'done', updated.mission.title);
-        } else if (nextState === 'failed') {
-          const failed = updated.nodes.find((n) => n.status === 'failed');
-          const reason = failed
-            ? `步骤 [${failed.nodeKey}] ${failed.title} 连续失败（已尝试 ${failed.attempt} 次）：${(failed.errorMessage ?? '').slice(0, 240)}`
-            : '协作任务存在失败步骤';
-          this.deps.missionRepo.updateMissionStatus(updated.mission.id, 'failed', { failureReason: reason, finishedAt: now });
-          deliverMissionNotice(this.deps, updated.mission, `mission-failed-${updated.mission.id}`, `协作任务异常 · ${updated.mission.title}`, `${reason}\n可在「工作 → 协作单」中单独重跑该步骤，无需重做已完成节点。`, true);
-          this.emitUpdated(updated.mission.id, 'failed', reason);
-        } else {
-          this.emitUpdated(updated.mission.id, 'active', `${node.nodeKey} 完成`);
-          this.dispatchReadyNodes(updated.mission.id);
-        }
+      if (!settled) return true;
+      const state = convergeMissionState(this.deps, node.missionId, now);
+      if (state === 'active') {
+        this.emitUpdated(node.missionId, 'active', `${node.nodeKey} 完成`);
+        this.dispatchReadyNodes(node.missionId);
+      } else if (state === 'paused') {
+        this.emitUpdated(node.missionId, 'paused', `${node.nodeKey} 完成`);
       }
       return true;
     }
 
     const errMsg = receipt.summary?.trim() || 'Execution failed';
-    if (node.attempt <= node.maxRetries && detailBefore.mission.status === 'active') {
-      this.deps.missionRepo.settleNodeAttempt({ nodeId: node.id, status: 'pending', errorMessage: errMsg.slice(0, 400), tempRoleRecord });
-      this.deps.missionRepo.resetNodeForRetry(node.id, errMsg.slice(0, 400));
-      this.emitUpdated(node.missionId, 'active', `${node.nodeKey} 重试中`);
-      this.dispatchReadyNodes(node.missionId);
+    if (node.attempt <= node.maxRetries && (detailBefore.mission.status === 'active' || detailBefore.mission.status === 'paused')) {
+      const settled = this.deps.missionRepo.settleNodeAttempt({
+        nodeId: node.id, expectedTaskId: task.id, status: 'pending', errorMessage: errMsg.slice(0, 400), tempRoleRecord,
+      });
+      if (!settled) return true;
+      const state = convergeMissionState(this.deps, node.missionId, now);
+      this.emitUpdated(node.missionId, state, `${node.nodeKey} 重试中`);
+      if (state === 'active') this.dispatchReadyNodes(node.missionId);
       return true;
     }
 
-    this.deps.missionRepo.settleNodeAttempt({ nodeId: node.id, status: 'failed', errorMessage: errMsg.slice(0, 400), finishedAt: now, tempRoleRecord });
-    const updated = this.deps.missionRepo.getMissionDetail(node.missionId);
-    if (updated && evaluateMissionState(updated.nodes) === 'failed') {
-      const reason = `步骤 [${node.nodeKey}] ${node.title} 连续失败（已尝试 ${node.attempt} 次）：${errMsg.slice(0, 240)}`;
-      this.deps.missionRepo.updateMissionStatus(updated.mission.id, 'failed', { failureReason: reason, finishedAt: now });
-      deliverMissionNotice(
-        this.deps, updated.mission, `mission-failed-${updated.mission.id}`,
-        `协作任务异常 · ${updated.mission.title}`,
-        `${reason}\n可在「工作 → 协作单」中单独重跑该步骤，无需重做已完成节点。`, true,
-      );
-      this.emitUpdated(updated.mission.id, 'failed', reason);
-    }
+    const settled = this.deps.missionRepo.settleNodeAttempt({
+      nodeId: node.id, expectedTaskId: task.id, status: 'failed', errorMessage: errMsg.slice(0, 400), finishedAt: now, tempRoleRecord,
+    });
+    if (!settled) return true;
+    convergeMissionState(this.deps, node.missionId, now);
     return true;
   }
 
@@ -198,70 +212,81 @@ export class MissionOrchestrator {
     const node = this.deps.missionRepo.findNodeByTaskId(taskId);
     if (!node) return false;
     const detail = this.deps.missionRepo.getMissionDetail(node.missionId);
-    if (!detail || detail.mission.status !== 'active') return true;
+    if (!detail || (detail.mission.status !== 'active' && detail.mission.status !== 'paused')) return true;
     if (status === 'needs_human_check') {
       const reason = `步骤 [${node.nodeKey}] ${node.title} 因中断或待核对已暂停`;
       this.deps.missionRepo.updateMissionStatus(detail.mission.id, 'paused', { failureReason: reason });
       deliverMissionNotice(this.deps, detail.mission, `mission-paused-${detail.mission.id}-${node.id}`, `协作任务暂停 · ${detail.mission.title}`, reason, true);
       this.emitUpdated(detail.mission.id, 'paused', reason);
     } else {
-      this.deps.missionRepo.settleNodeAttempt({ nodeId: node.id, status: 'cancelled', errorMessage: 'Task cancelled' });
-      const after = this.deps.missionRepo.getMissionDetail(detail.mission.id);
-      if (after && evaluateMissionState(after.nodes) === 'cancelled') {
-        this.deps.missionRepo.updateMissionStatus(after.mission.id, 'cancelled', { failureReason: '任务已取消' });
-        this.emitUpdated(after.mission.id, 'cancelled');
-      }
+      const settled = this.deps.missionRepo.settleNodeAttempt({
+        nodeId: node.id, expectedTaskId: taskId, status: 'cancelled', errorMessage: 'Task cancelled',
+      });
+      if (!settled) return true;
+      const state = convergeMissionState(this.deps, detail.mission.id);
+      if (state === 'active') this.dispatchReadyNodes(detail.mission.id);
     }
     return true;
   }
 
   async cancelMission(missionId: string, reason = '已取消协作任务'): Promise<MissionRecord | null> {
-    const detail = this.deps.missionRepo.getMissionDetail(missionId);
-    if (!detail) return null;
-    this.deps.missionRepo.cancelPendingNodes(missionId, reason);
-    const updated = this.deps.missionRepo.updateMissionStatus(missionId, 'cancelled', { failureReason: reason });
-    for (const node of detail.nodes) {
-      if (node.status === 'running' && node.taskId) {
-        await this.deps.cancelTask(node.taskId, `mission:${missionId}`).catch(() => undefined);
+    const res = this.deps.missionRepo.cancelMissionAtomic(missionId, reason);
+    if (!res) return null;
+    if (res.transitioned) {
+      this.emitUpdated(missionId, 'cancelled', reason);
+      for (const taskId of res.runningTaskIds) {
+        await this.deps.cancelTask(taskId, `mission:${missionId}`).catch(() => undefined);
       }
     }
-    this.emitUpdated(missionId, 'cancelled', reason);
-    return updated;
+    return res.mission;
   }
 
   retryNode(missionId: string, nodeId: string): MissionDetailRecord | null {
+    this.assertSchedulerRunning();
     const detail = this.deps.missionRepo.getMissionDetail(missionId);
     if (!detail) return null;
     const node = detail.nodes.find((n) => n.id === nodeId);
-    if (!node || (node.status !== 'failed' && node.status !== 'cancelled')) {
-      throw new Error('仅支持重跑已失败或已取消的节点');
+    const allowRunning = Boolean(
+      node?.status === 'running' && node.taskId && this.deps.tasks.inspectTask(node.taskId)?.status === 'needs_human_check',
+    );
+    const retried = this.deps.missionRepo.retryNodeAtomic(missionId, nodeId, 'Manual retry requested', allowRunning);
+    if (!retried) return null;
+    if (allowRunning && retried.previousTaskId) {
+      void this.deps.cancelTask(retried.previousTaskId, `mission-retry:${missionId}`).catch(() => undefined);
     }
-    this.deps.missionRepo.resetNodeForRetry(nodeId, 'Manual retry requested');
-    this.deps.missionRepo.updateMissionStatus(missionId, 'active');
     this.dispatchReadyNodes(missionId);
-    this.emitUpdated(missionId, 'active', `重跑 ${node.nodeKey}`);
-    return this.deps.missionRepo.getMissionDetail(missionId);
+    const latest = this.deps.missionRepo.getMissionDetail(missionId);
+    this.emitUpdated(missionId, latest?.mission.status ?? 'active', `重跑 ${retried.node.nodeKey}`);
+    return latest;
   }
 
   reconcileOnStartup(): void {
     for (const mission of this.deps.missionRepo.listActiveMissions()) {
-      const detail = this.deps.missionRepo.getMissionDetail(mission.id);
-      if (!detail || detail.mission.status !== 'active') continue;
-      for (const node of detail.nodes) {
-        if (node.status !== 'running' || !node.taskId) continue;
-        const task = this.deps.tasks.inspectTask(node.taskId);
-        if (!task) {
-          this.deps.missionRepo.resetNodeForRetry(node.id, 'Task missing after restart');
-        } else if (task.status === 'done' || task.status === 'failed') {
-          this.onTaskSettled(task, task.receipt ?? {
-            taskId: task.id, scopeId: task.scopeId, status: task.status,
-            summary: task.status === 'done' ? 'Completed' : 'Failed', finishedAt: task.updatedAt,
-          });
-        } else if (task.status === 'needs_human_check' || task.status === 'cancelled') {
-          this.onTaskNonTerminal(task.id, task.status);
+      try {
+        const detail = this.deps.missionRepo.getMissionDetail(mission.id);
+        if (!detail || (detail.mission.status !== 'active' && detail.mission.status !== 'paused')) continue;
+        for (const node of detail.nodes) {
+          if (node.status !== 'running' || !node.taskId) continue;
+          const task = this.deps.tasks.inspectTask(node.taskId);
+          if (!task) {
+            this.deps.missionRepo.resetNodeForRetry(node.id, 'Task missing after restart');
+          } else if (task.status === 'done' || task.status === 'failed') {
+            const receipt = task.receipt ?? {
+              taskId: task.id, scopeId: task.scopeId, status: task.status,
+              summary: task.status === 'done' ? 'Completed' : 'Failed', finishedAt: task.updatedAt,
+            };
+            const rawOutput = receipt.artifactPath ? this.deps.readArtifact?.(receipt.artifactPath) ?? undefined : undefined;
+            this.onTaskSettled(task, receipt, rawOutput);
+            this.deps.ackTaskDelivery?.(task.id);
+          } else if (task.status === 'needs_human_check' || task.status === 'cancelled') {
+            this.onTaskNonTerminal(task.id, task.status);
+          }
         }
+        const state = convergeMissionState(this.deps, mission.id);
+        if (state === 'active') this.dispatchReadyNodes(mission.id);
+      } catch (err) {
+        console.warn('[kith] Mission startup reconcile warning:', mission.id, err instanceof Error ? err.message.slice(0, 120) : '');
       }
-      this.dispatchReadyNodes(mission.id);
     }
   }
 }

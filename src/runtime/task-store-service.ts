@@ -226,7 +226,8 @@ export class TaskStoreService {
           throw Object.assign(new Error(`工位当前状态为 ${ws.status}，已拒绝新任务`), { code: 'TASK_CONFLICT' });
         }
         const readOnlyRecovery = mergedPayload.recoveryMode === 'reconcile_readonly';
-        if (ws.autonomy === 'manual' && !isUserInitiatedOrigin(origin) && !readOnlyRecovery && origin !== 'subtask' && origin !== 'mission') {
+        const missionUser = origin === 'mission' && trusted?.userInitiated === true;
+        if (ws.autonomy === 'manual' && !isUserInitiatedOrigin(origin) && !readOnlyRecovery && origin !== 'subtask' && !missionUser) {
           throw Object.assign(new Error('手动模式工位仅允许明确本人指令启动'), { code: 'TASK_CONFLICT' });
         }
         const requestedAutonomy = mergedPayload.autonomyLimit ?? mergedPayload.autonomy;
@@ -253,7 +254,7 @@ export class TaskStoreService {
       allowDiscoveryReadOnly: trusted?.allowDiscoveryReadOnly, ephemeralWorker: trusted?.ephemeralWorker,
       allowedWriteRoots: trusted?.allowedWriteRoots,
       missionId: trusted?.missionId, missionNodeId: trusted?.missionNodeId,
-      tempRole: trusted?.tempRole, delegationDepth: trusted?.delegationDepth,
+      tempRole: trusted?.tempRole, delegationDepth: trusted?.delegationDepth, userInitiated: trusted?.userInitiated,
     };
     const merged = intersectCapabilityCeilings(base, narrow);
     return parent?.capabilityCeiling ? intersectCapabilityCeilings(parent.capabilityCeiling, merged) : merged;

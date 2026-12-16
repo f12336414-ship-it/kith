@@ -41,6 +41,7 @@ export interface TaskCapabilityCeiling {
   missionNodeId?: string;
   tempRole?: string;
   delegationDepth?: number;
+  userInitiated?: boolean;
   workstreamControlRevision?: number;
 }
 
@@ -57,5 +58,6 @@ export interface TaskTrustedContext<TTask = unknown> {
   missionNodeId?: string;
   tempRole?: string;
   delegationDepth?: number;
+  userInitiated?: boolean;
   persistTask?: (task: TTask) => void;
 }

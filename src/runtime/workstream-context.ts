@@ -56,8 +56,15 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
     if (!ws || ws.status === 'done' || ws.status === 'archived') return 'cancel';
     if (ws.status !== 'active') return 'defer';
     const ceiling = task.capabilityCeiling;
-    const userOrig = task.originKind === 'user_web' || task.originKind === 'user_im' || task.originKind === 'user_chat' || task.originKind === 'mission';
+    const userOrig = task.originKind === 'user_web' || task.originKind === 'user_im' || task.originKind === 'user_chat'
+      || (task.originKind === 'mission' && ceiling?.userInitiated === true);
     if (ws.autonomy === 'manual' && !userOrig && !ceiling?.readOnly && !ceiling?.previewOnly) return 'cancel';
+    if (task.kind === 'mission-step' && ceiling) {
+      if (ws.autonomy === 'manual' && ceiling.autonomy !== 'manual') return 'cancel';
+      const clamped = restrictAutonomy(ceiling.autonomy, ws.autonomy);
+      const nextCeiling = clamped !== ceiling.autonomy ? { ...ceiling, autonomy: clamped } : ceiling;
+      return { ...task, capabilityCeiling: nextCeiling, ...(nextCeiling.readOnly ? { sideEffect: false } : {}) };
+    }
     return ceiling?.readOnly ? { ...task, sideEffect: false } : task;
   }
   if (!ws || ws.status === 'done' || ws.status === 'archived') return 'cancel';

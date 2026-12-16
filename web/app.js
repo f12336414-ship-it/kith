@@ -841,11 +841,15 @@ function bindSseStream(stream) {
   stream.addEventListener('workstream.activity', (e) => {
     workView.handleLiveActivity(JSON.parse(e.data));
   });
-  stream.addEventListener('mission.updated', () => {
-    void workView.refresh();
+  stream.addEventListener('mission.updated', (e) => {
+    let status = '';
+    try { status = JSON.parse(e.data)?.status || ''; } catch {}
+    if (status === 'promoted') workView.scheduleRefresh();
+    else workView.scheduleMissionsRefresh();
   });
   stream.addEventListener('task.created', () => {
-    void Promise.all([hydrateActiveChatTasks(), workView.refresh()]);
+    void hydrateActiveChatTasks();
+    workView.scheduleRefresh();
   });
   stream.addEventListener('task.progress', (e) => {
     const d = JSON.parse(e.data);
@@ -858,7 +862,8 @@ function bindSseStream(stream) {
   stream.addEventListener('task.updated', (e) => {
     const d = JSON.parse(e.data);
     if (d.scopeId?.startsWith('ws:')) inspectorPane.refreshIfSelected(d.scopeId.slice(3));
-    void Promise.all([hydrateActiveChatTasks(), workView.refresh(), refreshStatus()]);
+    void Promise.all([hydrateActiveChatTasks(), refreshStatus()]);
+    workView.scheduleRefresh();
   });
   stream.addEventListener('task.cancelled', (e) => {
     markTaskDelivered(JSON.parse(e.data).taskId);
@@ -883,11 +888,15 @@ function bindSseStream(stream) {
         pill.appendChild(btn);
       }
     }
-    void Promise.all([workView.refresh(), refreshScopes()]);
+    void refreshScopes();
+    workView.scheduleRefresh();
   });
   stream.addEventListener('task.approval_needed', refreshApprovals);
   stream.addEventListener('task.approval_resolved', refreshApprovals);
-  stream.addEventListener('memory.updated', () => Promise.all([refreshMemory(), workView.refresh(), refreshScopes()]));
+  stream.addEventListener('memory.updated', () => {
+    void Promise.all([refreshMemory(), refreshScopes()]);
+    workView.scheduleRefresh();
+  });
   stream.addEventListener('proactive.notify', (e) => {
     const d = JSON.parse(e.data);
     activeNotices = [
@@ -907,7 +916,8 @@ function bindSseStream(stream) {
       unreadNoticeCount += 1;
       document.title = `(${unreadNoticeCount}条新消息) ${BASE_TITLE}`;
     }
-    void Promise.all([refreshOps(), workView.refresh()]);
+    void refreshOps();
+    workView.scheduleRefresh();
   });
   stream.addEventListener('evolution.updated', refreshOps);
   stream.addEventListener('login.requested', (e) => {
