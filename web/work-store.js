@@ -48,10 +48,17 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
   let showArchived = false;
   let refreshVersion = 0;
   let detailVersion = 0;
+  let platformVersion = 0;
   /** @type {ReturnType<typeof setTimeout> | null} */
   let refreshTimer = null;
   /** @type {Map<string, Promise<WorkstreamDetailRecord | null>>} */
   const inFlightDetails = new Map();
+
+  /** @param {string | null} next */
+  function assignPlatform(next) {
+    selectedPlatform = next;
+    platformVersion += 1;
+  }
 
   /** @param {string} reason @param {string | null} [slug] */
   function emit(reason, slug = null) {
@@ -86,6 +93,7 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
       return inFlightDetails.get(slug);
     }
     const version = ++detailVersion;
+    const platVer = platformVersion;
     const job = (async () => {
       const { detail } = await api(`/api/workstreams/${encodeURIComponent(slug)}/detail`);
       if (detailVersion !== version) return null;
@@ -98,11 +106,15 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
         if (selectedSlug === slug) {
           const health = detail.workstream?.platformHealth || [];
           const vm = deriveWorkstreamViewModel(detail.workstream, detail);
-          if (forcedPlatform) {
-            selectedPlatform = forcedPlatform;
-          } else if (isSlugSwitch || (selectedPlatform && !health.some((p) => p.platform === selectedPlatform))) {
-            const bad = !vm.isRunning ? health.find((p) => p.status === 'error' || p.status === 'warn') : null;
-            selectedPlatform = bad ? bad.platform : null;
+          if (platVer === platformVersion) {
+            if (forcedPlatform) {
+              selectedPlatform = health.some((p) => p.platform === forcedPlatform) ? forcedPlatform : null;
+            } else if (isSlugSwitch || (selectedPlatform && !health.some((p) => p.platform === selectedPlatform))) {
+              const bad = !vm.isRunning ? health.find((p) => p.status === 'error' || p.status === 'warn') : null;
+              selectedPlatform = bad ? bad.platform : null;
+            }
+          } else if (selectedPlatform && !health.some((p) => p.platform === selectedPlatform)) {
+            selectedPlatform = null;
           }
         }
         emit('detail', slug);
@@ -124,8 +136,8 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
     const changed = selectedSlug !== slug;
     const platform = opts.platform ?? null;
     selectedSlug = slug;
-    if (platform) selectedPlatform = platform;
-    else if (changed) selectedPlatform = null;
+    if (platform) assignPlatform(platform);
+    else if (changed) assignPlatform(null);
     emit('selection', slug);
     if (!slug) return null;
     return loadDetail(slug, { isSlugSwitch: changed, forcedPlatform: platform, force: Boolean(opts.forceReload) });
@@ -135,7 +147,7 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
   function setSelectedPlatform(platform) {
     const next = selectedPlatform === platform ? null : platform;
     if (next === selectedPlatform) return;
-    selectedPlatform = next;
+    assignPlatform(next);
     emit('platform', selectedSlug);
   }
 
@@ -152,7 +164,7 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
     let switched = false;
     if (selectedSlug && !visible.some((w) => w.slug === selectedSlug)) {
       selectedSlug = orderByMood(visible)[0]?.slug ?? null;
-      selectedPlatform = null;
+      assignPlatform(null);
       switched = true;
     }
     emit('filter', selectedSlug);
@@ -191,10 +203,10 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
     const ordered = orderByMood(visible);
     if (ordered.length === 0) {
       selectedSlug = null;
-      selectedPlatform = null;
+      assignPlatform(null);
     } else if (!selectedSlug || !visible.some((w) => w.slug === selectedSlug)) {
       selectedSlug = ordered[0].slug;
-      selectedPlatform = null;
+      assignPlatform(null);
     }
 
     emit('refresh', selectedSlug);
@@ -263,7 +275,7 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
     setMoodFilter,
     setShowArchived,
     selectDesk,
-    clearSelection: () => { selectedSlug = null; selectedPlatform = null; emit('selection', null); },
+    clearSelection: () => { selectedSlug = null; assignPlatform(null); emit('selection', null); },
     loadDetail,
     refreshAll,
     scheduleRefresh,

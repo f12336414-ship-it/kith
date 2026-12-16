@@ -210,6 +210,65 @@ test('work-store: loadDetail atomically syncs detail.workstream into workstreams
   store2.subscribe((e) => selEvents.push(e));
   void store2.selectDesk('active-ws', { platform: '抖音' });
   assert.ok(selEvents.some((e) => e.reason === 'selection' && e.slug === 'active-ws'));
+
+  // Race regression (#38): switching back to a cached desk and clicking a platform chip while
+  // background loadDetail(..., { isSlugSwitch: true }) is still in-flight MUST preserve the clicked platform!
+  let resolveSocialDetail;
+  const socialWs = {
+    slug: 'social-ops', title: 'Social', status: 'active', phase: 'ready', mood: 'slacking',
+    platformHealth: [{ platform: 'X', status: 'ok' }, { platform: '小红书', status: 'ok' }],
+  };
+  const otherWs = { slug: 'other-ops', title: 'Other', status: 'active', phase: 'ready', mood: 'slacking', platformHealth: [] };
+  let deferSocial = false;
+  const storeRace = createWorkStore({
+    api: async (url) => {
+      if (url === '/api/workstreams') return { workstreams: [socialWs, otherWs] };
+      if (url === '/api/tasks') return { tasks: [] };
+      if (url === '/api/workstreams/social-ops/detail') {
+        const res = { detail: { scopeId: 'ws:social-ops', workstream: socialWs, activity: [], chatMessages: [] } };
+        if (!deferSocial) return res;
+        return new Promise((r) => { resolveSocialDetail = () => r(res); });
+      }
+      if (url === '/api/workstreams/other-ops/detail') {
+        return { detail: { scopeId: 'ws:other-ops', workstream: otherWs, activity: [], chatMessages: [] } };
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+  await storeRace.refreshAll({ includeDetail: false });
+  await storeRace.selectDesk('social-ops');
+  await storeRace.selectDesk('other-ops');
+  deferSocial = true;
+  const switchBackPromise = storeRace.selectDesk('social-ops');
+  // User immediately clicks platform chip 'X' before in-flight loadDetail resolves
+  storeRace.setSelectedPlatform('X');
+  assert.equal(storeRace.getSelectedPlatform(), 'X');
+  resolveSocialDetail();
+  await switchBackPromise;
+  // Must still be 'X', NOT clobbered back to null!
+  assert.equal(storeRace.getSelectedPlatform(), 'X');
+
+  // If the user explicitly clicked a platform that disappears in the fresh detail payload, clear safely to null
+  let resolveRemovedPlat;
+  deferSocial = true;
+  await storeRace.selectDesk('other-ops');
+  const storeRace2 = createWorkStore({
+    api: async (url) => {
+      if (url === '/api/workstreams/social-ops/detail') {
+        return new Promise((r) => {
+          resolveRemovedPlat = () => r({
+            detail: { scopeId: 'ws:social-ops', workstream: { ...socialWs, platformHealth: [{ platform: '小红书', status: 'ok' }] }, activity: [], chatMessages: [] },
+          });
+        });
+      }
+      return {};
+    },
+  });
+  const pRemoved = storeRace2.selectDesk('social-ops');
+  storeRace2.setSelectedPlatform('X');
+  resolveRemovedPlat();
+  await pRemoved;
+  assert.equal(storeRace2.getSelectedPlatform(), null);
 });
 
 test('requestId validation in web-routes-chat-tasks + ChatLane failover dedupe + work-chat & main refreshHistory dedupe', async () => {
