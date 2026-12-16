@@ -493,6 +493,10 @@ test('Startup recovery resumes interrupted readOnly reconcile task under circuit
 
       const resumedTask = h.store.tasks.listActive().find((t) => t.kind === 'workstream-step' && t.id !== origTask.id);
       assert.ok(resumedTask, 'Read-only reconcile step was re-dispatched despite circuit_open');
+      const prepared = prepareTask(resumedTask, { workstreams: h.workstreams, memory: h.mem });
+      assert.notEqual(prepared, 'defer');
+      assert.notEqual(prepared, 'cancel');
+      assert.equal(prepared.sideEffect, false);
       const resumedPayload = JSON.parse(resumedTask.payloadJson);
       assert.equal(resumedPayload.recoveryMode, 'reconcile_readonly');
       assert.match(resumedPayload.trigger.summary, /172508267/);

@@ -69,7 +69,7 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
   const readonlyReconcile = (payload.recoveryMode === 'reconcile_readonly' && ws.autonomy !== 'manual') || Boolean(task.capabilityCeiling?.readOnly);
   if (payload.trigger?.source !== 'user') {
     if (autonomy === 'manual' && !readonlyReconcile) return 'cancel';
-    if (ws.waitFor === 'user' || ws.waitFor === 'circuit_open') return 'defer';
+    if (ws.waitFor === 'user' || (ws.waitFor === 'circuit_open' && !readonlyReconcile)) return 'defer';
   }
   const targets = Array.isArray(payload.targetPlatforms)
     ? payload.targetPlatforms.map((p: unknown) => platformName(String(p)).toLowerCase()).filter(Boolean) : [];
