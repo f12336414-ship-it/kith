@@ -10,11 +10,21 @@ import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
 import {
+  isEmailPlatform,
+  matchesEmailAccountError,
+  parsePlatformList,
+} from '../dist/runtime/platform-catalog.js';
+import {
+  buildBusinessHealth,
+  mergeBusinessHealthIntoPlatformHealth,
+} from '../dist/runtime/service-health.js';
+import {
   buildPlatformHealth,
   buildWorkstreamDiagnosis,
   extractRecoveryEvents,
 } from '../dist/runtime/workstream-diagnostics.js';
 import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { classifyWorkerMood } from '../web/office-desk-scene.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-diag-'));
@@ -277,4 +287,102 @@ test('buildWorkstreamDiagnosis surfaces typed humanCheckReason copy for approval
   const modelDiag = buildWorkstreamDiagnosis({ slug: 'blog-ops', title: 'Blog', status: 'active', phase: 'waiting_user', recentRuns: [mkHc('model_review')] });
   assert.equal(modelDiag.code, 'human_check');
   assert.match(modelDiag.title, /模型连接/);
+});
+
+test('parsePlatformList + monitor health merge unifies desk mood, platform pills, and diagnosis across email and blog monitors', async () => {
+  assert.deepEqual(parsePlatformList('email (163, qq, gmail)'), ['163 邮箱', 'QQ 邮箱', 'Gmail']);
+  assert.deepEqual(parsePlatformList('CSDN, 博客园, 稀土掘金'), ['CSDN', '博客园', '稀土掘金']);
+  assert.equal(isEmailPlatform('163 邮箱'), true);
+  assert.equal(matchesEmailAccountError('Gmail', 'benemikhael78_gmail_com · benemikhael78@gmail.com: Unexpected close'), true);
+  assert.equal(matchesEmailAccountError('163 邮箱', 'benemikhael78_gmail_com · benemikhael78@gmail.com: Unexpected close'), false);
+  assert.equal(matchesEmailAccountError('163 邮箱', 'Network timeout'), true);
+
+  await withTempDir(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const mem = new MemoryService(ws, store.memory, bus, false);
+    mem.init();
+    const tasks = new TaskStoreService(store.tasks, bus);
+    const proactive = new ProactiveEngine(store.proactive, mem, { async notify() {} }, bus);
+    const activity = new WorkstreamActivityTracker(store.tasks, store.maintenance, proactive, store.workstreams, bus);
+    const service = new WorkstreamService({
+      memory: mem, artifacts: store.artifacts, tasks, proactive, activity,
+      skills: { listSkills: () => [], readSkill: () => null },
+      workstreamRepo: store.workstreams, actionRepo: store.actions,
+      monitorRepo: store.monitors, subscriptionRepo: store.subscriptions, eventRepo: store.events,
+      eventBus: bus,
+    });
+
+    // 1. email (163, qq, gmail) with single-failure gmail error -> Gmail=error, 163/QQ=ok, diagnosis=platform_issue (no website login btn), mood=sick
+    service.createWorkstream({ slug: 'email-ops', title: 'Email', autonomy: 'draft', status: 'active', platforms: parsePlatformList('email (163, qq, gmail)') });
+    const nowIso = new Date().toISOString();
+    const nextIso = new Date(Date.now() + 60_000).toISOString();
+    store.monitors.upsertPlan({
+      id: 'mon_email', slug: 'email-ops', name: '邮箱巡检', platform: 'email', kind: 'builtin_email',
+      target: 'builtin:email', eventType: 'email.message', intervalSec: 60, allowNetwork: true, nextRunAt: nextIso,
+    });
+    store.monitors.commitPoll({
+      planId: 'mon_email', ok: false, checkedAt: nowIso, nextRunAt: nextIso,
+      error: 'benemikhael78_gmail_com · benemikhael78@gmail.com: Unexpected close', events: [],
+    });
+
+    const emailErrWs = service.getWorkstream('email-ops');
+    assert.deepEqual(emailErrWs.platforms, ['163 邮箱', 'QQ 邮箱', 'Gmail']);
+    assert.deepEqual(emailErrWs.platformHealth.map((p) => [p.platform, p.status]), [
+      ['163 邮箱', 'ok'],
+      ['QQ 邮箱', 'ok'],
+      ['Gmail', 'error'],
+    ]);
+    assert.equal(emailErrWs.diagnosis.code, 'platform_issue');
+    assert.equal(emailErrWs.diagnosis.actions.some((a) => a.kind === 'open_login'), false);
+    assert.equal(classifyWorkerMood(emailErrWs), 'sick');
+
+    // 2. Email monitor recovers -> all 3 pills ok, diagnosis null, mood=slacking even with stale historical error activity
+    store.monitors.commitPoll({ planId: 'mon_email', ok: true, checkedAt: new Date(Date.now() + 1000).toISOString(), nextRunAt: nextIso, events: [] });
+    const emailOkWs = service.getWorkstream('email-ops');
+    assert.deepEqual(emailOkWs.platformHealth.map((p) => p.status), ['ok', 'ok', 'ok']);
+    assert.equal(emailOkWs.diagnosis, null);
+    assert.equal(classifyWorkerMood({ ...emailOkWs, latestActivity: { status: 'error', summary: 'old error' } }), 'slacking');
+
+    // 3. blog-ops: active healthy Juejin monitor upgrades idle -> ok, needs_check CNBlogs event escalates idle -> error, merge preserves run statuses
+    service.createWorkstream({ slug: 'blog-ops', title: 'Blog', autonomy: 'full', status: 'active', platforms: ['CSDN', '博客园', '稀土掘金'] });
+    store.monitors.upsertPlan({
+      id: 'mon_jj', slug: 'blog-ops', name: '掘金巡检', platform: 'juejin', kind: 'l2_script',
+      target: 'monitors/blog-juejin-comments.mjs', eventType: 'comment.new', intervalSec: 300, allowNetwork: true, nextRunAt: new Date(Date.now() + 300_000).toISOString(),
+    });
+    store.monitors.commitPoll({ planId: 'mon_jj', ok: true, checkedAt: nowIso, nextRunAt: new Date(Date.now() + 300_000).toISOString(), events: [] });
+    store.monitors.upsertPlan({
+      id: 'mon_cn', slug: 'blog-ops', name: '博客园巡检', platform: 'cnblogs', kind: 'l2_script',
+      target: 'monitors/blog-cnblogs-comments.mjs', eventType: 'comment.new', intervalSec: 300, allowNetwork: true, nextRunAt: new Date(Date.now() + 300_000).toISOString(),
+    });
+    const ncEvt = store.events.ingest({
+      source: 'monitor', sourceAccount: 'cnblogs', eventType: 'comment.new', platform: 'cnblogs',
+      rawEventId: 'cn-nc-1', targetSlug: 'blog-ops', priority: 1, title: 'NC', summary: 'NC', payload: {},
+    }).record;
+    store.events.markDispatched([ncEvt.id], 'task-none');
+    store.events.resolveByIds([ncEvt.id], 'needs_check', 'needs verify');
+
+    const blogWs = service.getWorkstream('blog-ops');
+    assert.deepEqual(blogWs.platformHealth.map((p) => [p.platform, p.status]), [
+      ['CSDN', 'idle'],
+      ['博客园', 'error'],
+      ['稀土掘金', 'ok'],
+    ]);
+    assert.equal(classifyWorkerMood(blogWs), 'sick');
+
+    // Also test direct mergeBusinessHealthIntoPlatformHealth boundary for unconfigured platforms
+    const merged = mergeBusinessHealthIntoPlatformHealth(
+      [{ platform: 'CSDN', status: 'ok' }, { platform: '稀土掘金', status: 'idle' }],
+      buildBusinessHealth(
+        { slug: 'blog-ops', platforms: ['CSDN', '稀土掘金'], status: 'active' },
+        [],
+        [],
+        [],
+      ),
+    );
+    assert.deepEqual(merged.map((m) => [m.platform, m.status]), [['CSDN', 'ok'], ['稀土掘金', 'idle']]);
+
+    service.dispose();
+    store.close();
+  });
 });

@@ -5,6 +5,7 @@ import type { ProactiveStateRecord, SkillSummary } from '../contracts/runtime-ty
 import type { UpdateWorkstreamInput, CreateWorkstreamInput, WorkstreamAutonomy, WorkstreamPhase, WorkstreamRecord, WorkstreamStatus } from '../contracts/workstream-types.js';
 import type { ArtifactStorePort as ArtifactPort, ProjectMemoryEntry, WorkstreamMetaRow, WorkstreamRuns } from '../contracts/ports.js';
 import { extractProjectSections, parseFrontmatter, serializeFrontmatter } from '../domain/memory/frontmatter.js';
+import { parsePlatformList } from './platform-catalog.js';
 
 const VALID_STATUSES = new Set<WorkstreamStatus>(['active', 'paused', 'done', 'archived']);
 const VALID_AUTONOMY = new Set<WorkstreamAutonomy>(['full', 'draft', 'manual']);
@@ -98,7 +99,7 @@ export function extractWorkstreamMetaRow(entry: ProjectMemoryEntry) {
   const autonomy: WorkstreamAutonomy = VALID_AUTONOMY.has(rawAutonomy) ? rawAutonomy : 'manual';
   const rawInt = Number.parseInt(meta.monitorIntervalSec ?? '', 10);
   const rawBurst = Number.parseInt(meta.maxTurnsPerBurst ?? '', 10);
-  const platforms = splitCsv(meta.platform || meta.platforms);
+  const platforms = parsePlatformList(meta.platform || meta.platforms);
   const skillIds = splitCsv(meta.skillIds);
   const artifactDir = meta.artifactDir?.trim() || undefined;
   const keywords = extractKeywords(entry.slug, platforms, artifactDir, splitCsv(meta.keywords));

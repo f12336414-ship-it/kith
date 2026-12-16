@@ -14,7 +14,9 @@ export function classifyWorkerMood(ws) {
   if (
     ws.phase === 'circuit_open' ||
     ws.phase === 'waiting_user' ||
-    ws.latestActivity?.status === 'error' ||
+    (ws.platformHealth || []).some((p) => p.status === 'error' || p.status === 'warn') ||
+    (ws.businessHealth || []).some((b) => b.status === 'error') ||
+    Boolean(ws.diagnosis && (ws.diagnosis.severity === 'error' || ws.diagnosis.severity === 'warn')) ||
     SICK_RUN_STATUS.has(ws.recentRuns?.[0]?.status)
   ) {
     return 'sick';

@@ -77,8 +77,9 @@ export function renderMonitoringPanel(detail) {
   const planCards = plans.length
     ? plans.map((p) => {
         const isPaused = p.status === 'paused' || p.status === 'disabled';
-        const stCls = p.status === 'error' ? 'mon-pill-err' : isPaused ? 'mon-pill-idle' : 'mon-pill-ok';
-        const stTxt = p.status === 'error' ? `异常(${p.consecutiveFailures})` : isPaused ? '已暂停' : '运行中';
+        const isErr = p.status === 'error' || (Number(p.consecutiveFailures || 0) > 0 && Boolean(p.lastError));
+        const stCls = isErr ? 'mon-pill-err' : isPaused ? 'mon-pill-idle' : 'mon-pill-ok';
+        const stTxt = isErr ? `异常(${p.consecutiveFailures || 1})` : isPaused ? '已暂停' : '运行中';
         return `
           <div class="mon-plan-card">
             <div class="mon-plan-head">

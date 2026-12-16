@@ -5,7 +5,7 @@ import type {
 import type {
   WorkstreamActivityItem, WorkstreamDetailRecord, WorkstreamRecord,
 } from '../contracts/workstream-types.js';
-import { buildBusinessHealth } from './service-health.js';
+import { buildBusinessHealth, mergeBusinessHealthIntoPlatformHealth } from './service-health.js';
 import type { WorkstreamActivityTracker } from './workstream-activity.js';
 import { buildPlatformHealth, buildWorkstreamDiagnosis, extractRecoveryEvents } from './workstream-diagnostics.js';
 import { historicalActivityStatus } from './workstream-mapper.js';
@@ -39,13 +39,13 @@ export function enrichWorkstreamView(deps: WorkstreamViewDeps, ws: WorkstreamRec
   }
   const pending = pendingActionsForScope(deps, workstreamScopeId(ws.slug));
   const readTrace = deps.activity ? (r: WorkstreamRecord['recentRuns'][number]) => deps.activity!.readTaskTrace(r) : undefined;
-  const platformHealth = buildPlatformHealth(ws, pending, readTrace);
   const businessHealth = deps.monitorRepo && deps.subscriptionRepo && deps.eventRepo
     ? buildBusinessHealth(
         ws, deps.monitorRepo.listPlans(ws.slug), deps.subscriptionRepo.listSubscriptions(ws.slug),
         deps.eventRepo.listPendingBySlug(ws.slug), pending,
       )
     : undefined;
+  const platformHealth = mergeBusinessHealthIntoPlatformHealth(buildPlatformHealth(ws, pending, readTrace), businessHealth);
   const diagnosis = buildWorkstreamDiagnosis(ws, platformHealth, pending, []);
   return { ...ws, latestActivity: latest, chatMessageCount, platformHealth, businessHealth, diagnosis };
 }

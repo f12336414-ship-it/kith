@@ -2,7 +2,7 @@ import type { ExternalActionRecord } from '../contracts/external-action-types.js
 import type { TaskTraceView } from '../contracts/runtime-types.js';
 import type { TaskHumanCheckReason, TaskRecord } from '../contracts/types.js';
 import type { WorkstreamActivityItem, WorkstreamDiagnosis, WorkstreamFixAction, WorkstreamPlatformHealth, WorkstreamRecord } from '../contracts/workstream-types.js';
-import { platformName } from './platform-catalog.js';
+import { platformName, webPlatform } from './platform-catalog.js';
 
 const HUMAN_CHECK_COPY: Partial<Record<TaskHumanCheckReason, readonly [title: string, cause: string, guide: string]>> = {
   approval_interrupted: ['审批因服务重启中断，需重新确认', '上次等待你审批敏感操作时服务重启，已暂停自动续跑。', '请确认是否仍要执行该操作；点「直接重跑一轮」会重新发起流程并在敏感步骤再次请求审批。'],
@@ -278,14 +278,15 @@ export function buildWorkstreamDiagnosis(
     };
   }
   if (badPlatforms.length > 0) {
+    const severity = badPlatforms.some((p) => p.status === 'error') ? 'error' : 'warn';
     return {
-      code: 'platform_issue', severity: 'warn', title: `部分平台异常（${badNames.join(' / ')}）`,
+      code: 'platform_issue', severity, title: `部分平台异常（${badNames.join(' / ')}）`,
       cause: badPlatforms.map((p) => `${p.platform}：${p.detail || p.status}`).join('；'),
-      guide: '其他平台不受影响，可单独排查受阻平台或重新登录。',
+      guide: '其他平台不受影响，可单独排查受阻平台或核验配置。',
       platforms: badNames, recoverySummary,
       actions: [
         { kind: 'ask_fix', label: `只排查 ${badNames[0]}`, primary: true, prompt: `请只检查并恢复 ${badNames.join('、')} 平台的阻塞问题，已完成平台保持不动。` },
-        { kind: 'open_login', label: `检查 ${badNames[0]} 登录`, platform: badNames[0] },
+        ...(webPlatform(badNames[0]) ? [{ kind: 'open_login' as const, label: `检查 ${badNames[0]} 登录`, platform: badNames[0] }] : []),
         ...(latestRun ? [{ kind: 'open_trace' as const, label: '查看执行步骤', taskId: latestRun.id }] : []),
       ],
     };
