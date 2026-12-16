@@ -63,7 +63,7 @@ function formatTraceStep(ev) {
 
 export function initWorkInspectorPane({
   root, api, showToast, openPreview, openWorkInChat,
-  onTrigger, onEdit, onEditWake, onTogglePause, onToggleArchive,
+  onTrigger, onEdit, onEditWake, onClearWait, onTogglePause, onToggleArchive,
   onOpenLogin, onOpenLiveBrowser, onOpenApprovals,
 }) {
   let currentSlug = null;
@@ -246,6 +246,7 @@ export function initWorkInspectorPane({
   const runDiagnosisAction = async (ws, action) => {
     if (!action) return;
     if (action.kind === 'set_wakeup') return onEditWake?.(ws);
+    if (action.kind === 'clear_wait') return onClearWait?.(ws);
     if (action.kind === 'open_login') return onOpenLogin?.(ws, action.platform);
     if (action.kind === 'open_live_browser') return onOpenLiveBrowser?.(ws);
     if (action.kind === 'retry_now') return onTrigger?.(ws);

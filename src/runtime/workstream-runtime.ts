@@ -236,10 +236,13 @@ export class WorkstreamRuntime {
   updateAndResume(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null {
     const prev = this.deps.workstreams.getWorkstream(slug);
     const next = this.deps.workstreams.updateWorkstream(slug, patch);
-    if (!this.isStopped() && patch.status === 'active' && next && prev?.status === 'paused' && next.status === 'active' && next.autonomy !== 'manual' && !next.waitFor && !next.nextWakeup) {
-      if (this.monitorBridge.router?.flushWorkstream(slug)) return next;
-      if (this.deps.schedule.pendingActions().some(a => a.slug === next.slug) || this.deps.schedule.getCircuit(next.slug)) return next;
-      this.triggerStep(slug, { source: 'continue', actor: 'system', summary: '工作已恢复进行，继续当前下一步。' });
+    if (!this.isStopped() && next && next.status === 'active' && next.autonomy !== 'manual') {
+      if (prev?.waitFor === 'user' && next.waitFor !== 'user') this.monitorBridge.router?.flushWorkstream(slug);
+      if (patch.status === 'active' && prev?.status === 'paused' && !next.waitFor && !next.nextWakeup) {
+        if (this.monitorBridge.router?.flushWorkstream(slug)) return next;
+        if (this.deps.schedule.pendingActions().some(a => a.slug === next.slug) || this.deps.schedule.getCircuit(next.slug)) return next;
+        this.triggerStep(slug, { source: 'continue', actor: 'system', summary: '工作已恢复进行，继续当前下一步。' });
+      }
     }
     return next;
   }

@@ -522,3 +522,72 @@ test('Startup recovery resumes interrupted readOnly reconcile task under circuit
     } finally { h.close(); }
   });
 });
+
+test('Autonomy full upgrade, non-step user task completion, and startup reconciliation clear stale wait_for=user and superseded needs_human_check', async () => {
+  await withTempDir(async (ws) => {
+    const h = makeHarness(ws);
+    try {
+      const wakeAt = new Date(Date.now() + 3600_000).toISOString();
+      h.workstreams.createWorkstream({ slug: 'douyin-ops', title: 'Douyin', autonomy: 'draft', platforms: ['抖音'], wakeAt });
+      h.workstreams.updateWorkstream('douyin-ops', { waitFor: 'user', waitReason: 'draft 确认' });
+      assert.equal(h.workstreams.getWorkstream('douyin-ops').waitFor, 'user');
+
+      // 1. Upgrading autonomy draft -> full transitions waitFor='user' to 'time' (since wakeup exists), while preserving login:/circuit_open.
+      const upgraded = h.workstreams.updateWorkstream('douyin-ops', { autonomy: 'full' });
+      assert.equal(upgraded.autonomy, 'full');
+      assert.equal(upgraded.waitFor, 'time');
+
+      h.workstreams.createWorkstream({ slug: 'login-ws', title: 'Login', autonomy: 'draft', platforms: ['X'] });
+      h.workstreams.updateWorkstream('login-ws', { waitFor: 'login:x', waitReason: '需要登录' });
+      assert.equal(h.workstreams.updateWorkstream('login-ws', { autonomy: 'full' }).waitFor, 'login:x');
+
+      // 2. Completing a clean non-workstream-step user task clears waitFor='user' and cancels older needs_human_check, while ask_user workstream-step keeps waitFor='user'.
+      h.workstreams.updateWorkstream('douyin-ops', { waitFor: 'user', waitReason: '待确认旧方案' });
+      const oldStale = h.tasks.dispatchTask({
+        kind: 'research', title: '旧归因任务', project: 'douyin-ops', sideEffect: false, payload: { project: 'douyin-ops' },
+      }, undefined, { origin: 'user_chat' }).task;
+      h.store.tasks.updateStatus(oldStale.id, 'needs_human_check', undefined, 'crash_interrupted');
+      await delay(10);
+      const userTask = h.tasks.dispatchTask({
+        kind: 'research', title: '新归因分析', project: 'douyin-ops', sideEffect: false, payload: { project: 'douyin-ops' },
+      }, undefined, { origin: 'user_chat' }).task;
+      h.store.tasks.claim(userTask);
+      const userReceipt = { taskId: userTask.id, scopeId: 'ws:douyin-ops', status: 'done', summary: '归因完成', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(userReceipt);
+      h.bus.emit('task.completed', { receipt: userReceipt, rawOutput: 'done' });
+      await delay(20);
+
+      assert.equal(h.store.tasks.getById(oldStale.id).status, 'cancelled');
+      assert.equal(h.workstreams.getWorkstream('douyin-ops').waitFor, 'time');
+
+      const { task: askStep } = h.runtime.triggerStep('douyin-ops', { source: 'user', actor: 'user', summary: 'step ask' });
+      h.store.tasks.claim(askStep);
+      const askRaw = '请确认\n```kith-next\n{"action":"ask_user","reason":"请拍板发布时间"}\n```';
+      const askReceipt = { taskId: askStep.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'waiting', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(askReceipt, askRaw);
+      h.bus.emit('task.completed', { receipt: askReceipt, rawOutput: askRaw });
+      await delay(20);
+      assert.equal(h.workstreams.getWorkstream('douyin-ops').waitFor, 'user');
+
+      // 3. Startup recovery self-heals waitFor='user' + older needs_human_check when recentRuns[0] is a newer clean done non-workstream-step task.
+      const legacyWsSlug = 'startup-heal';
+      h.workstreams.createWorkstream({ slug: legacyWsSlug, title: 'Heal', autonomy: 'full', platforms: ['抖音'] });
+      h.workstreams.updateWorkstream(legacyWsSlug, { waitFor: 'user', waitReason: '历史 draft 请示' });
+      const legacyStale = h.tasks.dispatchTask({
+        kind: 'social-interact', title: '旧中断评论', project: legacyWsSlug, sideEffect: true, payload: { project: legacyWsSlug },
+      }, undefined, { origin: 'user_chat' }).task;
+      h.store.tasks.updateStatus(legacyStale.id, 'needs_human_check', undefined, 'approval_interrupted');
+      await delay(10);
+      const newerDone = h.tasks.dispatchTask({
+        kind: 'research', title: '后续研究已完成', project: legacyWsSlug, sideEffect: false, payload: { project: legacyWsSlug },
+      }, undefined, { origin: 'user_chat' }).task;
+      h.store.tasks.claim(newerDone);
+      h.store.tasks.finish({ taskId: newerDone.id, scopeId: `ws:${legacyWsSlug}`, status: 'done', summary: 'ok', finishedAt: new Date().toISOString() });
+
+      const rec = h.runtime.recoverInterruptedOnStartup();
+      assert.equal(rec.includes(legacyWsSlug), true);
+      assert.equal(h.store.tasks.getById(legacyStale.id).status, 'cancelled');
+      assert.equal(h.workstreams.getWorkstream(legacyWsSlug).waitFor, undefined);
+    } finally { h.close(); }
+  });
+});

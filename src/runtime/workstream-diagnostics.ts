@@ -272,9 +272,9 @@ export function buildWorkstreamDiagnosis(
   if (ws.phase === 'waiting_user') {
     return {
       code: 'human_check', severity: 'warn', title: '等待你的确认后继续',
-      cause: ws.waitReason || '工位暂停并等待人工决策。', guide: '可在下方「作业聊天」回复要求，或直接点击「立即跑一轮」。',
+      cause: ws.waitReason || '工位暂停并等待人工决策。', guide: '已完成确认可点「确认并解除等待」恢复正常排期；需要马上执行则点「立即跑一轮」。',
       recoverySummary,
-      actions: [{ kind: 'ask_fix', label: '在作业聊天回复', primary: true }, { kind: 'retry_now', label: '立即跑一轮' }],
+      actions: [{ kind: 'clear_wait', label: '确认并解除等待', primary: true }, { kind: 'retry_now', label: '立即跑一轮' }, { kind: 'ask_fix', label: '在作业聊天回复' }],
     };
   }
   if (badPlatforms.length > 0) {

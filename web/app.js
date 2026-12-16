@@ -599,6 +599,7 @@ const inspectorPane = initWorkInspectorPane({
   onTrigger: (ws) => workView.runAction('trigger', ws),
   onEdit: (ws) => workView.runAction('edit', ws),
   onEditWake: (ws) => workView.runAction('edit-wake', ws),
+  onClearWait: (ws) => workView.runAction('clear-wait', ws),
   onTogglePause: (ws) => workView.runAction('pause', ws),
   onToggleArchive: (ws) => workView.runAction('archive', ws),
   onOpenLogin: (ws, platform) => {

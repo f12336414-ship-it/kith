@@ -125,6 +125,15 @@ test('buildWorkstreamDiagnosis produces structured guides and one-click actions 
   assert.match(budgetErr.recoverySummary, /1 条/);
   assert.equal(budgetErr.actions[0].kind, 'ask_fix');
 
+  const waitingUser = buildWorkstreamDiagnosis({
+    slug: 'douyin-ops', title: 'Douyin', status: 'active', phase: 'waiting_user',
+    waitFor: 'user', waitReason: '因本次运行为 draft 模式，请确认后续动作。', recentRuns: [],
+  });
+  assert.equal(waitingUser.code, 'human_check');
+  assert.equal(waitingUser.actions[0].kind, 'clear_wait');
+  assert.equal(waitingUser.actions[0].label, '确认并解除等待');
+  assert.equal(waitingUser.actions[0].primary, true);
+
   const healthy = buildWorkstreamDiagnosis(
     { slug: 'ok-ws', title: 'OK', status: 'active', phase: 'ready', recentRuns: [] },
     [{ platform: 'CSDN', status: 'ok' }]

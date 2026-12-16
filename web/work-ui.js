@@ -134,6 +134,18 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
       openWorkDialog(ws);
     } else if (action === 'edit-wake') {
       openWorkDialog(ws, { focusWake: true });
+    } else if (action === 'clear-wait') {
+      await api(`/api/workstreams/${encodeURIComponent(ws.slug)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          revision: ws.revision,
+          waitFor: ws.nextWakeup ? 'time' : '',
+          waitReason: ws.nextWakeup ? (ws.nextWakeup.note || '') : '',
+        }),
+      });
+      showToast('已确认并解除等待状态');
+      await refresh();
+      await onAfterMemoryChange?.();
     } else if (action === 'pause') {
       const nextStatus = ws.status === 'paused' ? 'active' : 'paused';
       await api(`/api/workstreams/${encodeURIComponent(ws.slug)}`, { method: 'PATCH', body: JSON.stringify({ status: nextStatus, revision: ws.revision }) });

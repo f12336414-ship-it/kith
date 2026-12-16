@@ -1,4 +1,5 @@
-import type { ExternalActionRepo, TaskRepo, WorkstreamScheduleRepo } from '../contracts/ports.js';
+import { parseWorkstreamScopeSlug } from '../contracts/context-types.js';
+import type { EventInboxRepo, ExternalActionRepo, TaskRepo, WorkstreamScheduleRepo } from '../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
 import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/workstream-types.js';
 import { parseFrontmatter } from '../domain/memory/frontmatter.js';
@@ -22,6 +23,8 @@ export function clearCircuitOnWorkstreamRecovery(
     workstreams: WorkstreamService;
     schedule: WorkstreamScheduleRepo;
     actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+    taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'> & { getById?: TaskRepo['getById'] };
+    events?: Pick<EventInboxRepo, 'resolveByTask'>;
     activity?: WorkstreamActivityTracker;
   },
 ): boolean {
@@ -29,12 +32,33 @@ export function clearCircuitOnWorkstreamRecovery(
   const slug = receipt.scopeId.slice(3);
   const circuit = deps.schedule.getCircuit(slug);
   const ws = deps.workstreams.getWorkstream(slug);
-  if (!ws || ws.status !== 'active' || (!circuit && ws.waitFor !== 'circuit_open')) return false;
-  if ((circuit && circuit.taskId === receipt.taskId) || pendingScopeActions(deps.actionRepo, slug).length > 0) return false;
-  if (circuit) deps.schedule.clearCircuit(slug);
-  deps.workstreams.updateWorkstream(slug, nextWaitAfterCircuitClear(ws));
-  deps.activity?.recordRecovery(slug, '工位修复/核验任务已成功完成，自动解除熔断', 'ok', receipt.taskId);
-  return true;
+  if (!ws || ws.status !== 'active' || pendingScopeActions(deps.actionRepo, slug).length > 0) return false;
+  const task = deps.taskRepo?.getById?.(receipt.taskId);
+  const isUserTask = Boolean(task && task.kind !== 'workstream-step' && task.kind !== 'system-sandbox');
+  let recovered = false;
+  if (circuit || ws.waitFor === 'circuit_open') {
+    if (circuit && circuit.taskId === receipt.taskId) return false;
+    if (circuit) deps.schedule.clearCircuit(slug);
+    deps.workstreams.updateWorkstream(slug, nextWaitAfterCircuitClear(ws));
+    deps.activity?.recordRecovery(slug, '工位修复/核验任务已成功完成，自动解除熔断', 'ok', receipt.taskId);
+    recovered = true;
+  }
+  if (isUserTask && task && deps.taskRepo) {
+    const cleared = clearStaleHumanCheckTasks(
+      deps.taskRepo, slug, '后续任务已完成，自动清理过期中断任务。',
+      (id) => deps.events?.resolveByTask(id, 'queued', '后续任务已完成，释放事件占用'),
+      task.createdAt,
+    );
+    const latestWs = recovered ? deps.workstreams.getWorkstream(slug) : ws;
+    if (latestWs?.waitFor === 'user' && !latestWs.waitReason?.includes('定时未登记')) {
+      deps.workstreams.updateWorkstream(slug, nextWaitAfterCircuitClear(latestWs));
+      deps.activity?.recordRecovery(slug, '工位后续任务已完成，自动解除等待确认状态', 'ok', receipt.taskId);
+      recovered = true;
+    } else if (cleared > 0) {
+      recovered = true;
+    }
+  }
+  return recovered;
 }
 
 function isReadOnlyReconcileTask(task: TaskRecord): boolean {
@@ -74,12 +98,15 @@ export function clearStaleHumanCheckTasks(
   slug: string,
   reason: string,
   onCancelledTask?: (taskId: string) => void,
+  beforeIso?: string,
 ): number {
   let cleared = 0;
   const now = new Date().toISOString();
   for (const task of taskRepo.listActive()) {
     if (task.status !== 'needs_human_check') continue;
-    if (readStep(task.payloadJson).slug !== slug) continue;
+    const taskSlug = readStep(task.payloadJson).slug || parseWorkstreamScopeSlug(task.scopeId);
+    if (taskSlug !== slug) continue;
+    if (beforeIso && task.createdAt >= beforeIso) continue;
     taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({
       taskId: task.id, status: 'cancelled', summary: reason, finishedAt: now,
     }));
@@ -125,6 +152,27 @@ export function recoverInterruptedWorkstreams(deps: {
     deps.workstreams.updateWorkstream(ws.slug, nextWaitAfterCircuitClear(ws));
     deps.activity?.recordRecovery(ws.slug, '启动核对发现工位最新任务已成功完成，自动解除历史熔断', 'ok', latest.id);
     recovered.push(ws.slug);
+  }
+  for (const meta of deps.workstreams.automaticTargets()) {
+    if (liveSlugs.has(meta.slug)) continue;
+    const ws = deps.workstreams.getWorkstream(meta.slug);
+    const latest = ws?.recentRuns[0];
+    if (!ws || ws.status !== 'active' || latest?.status !== 'done') continue;
+    if (latest.receipt?.platformIssues?.length || pendingScopeActions(deps.actionRepo, ws.slug).length > 0) continue;
+    const staleList = staleBySlug.get(meta.slug) ?? [];
+    if (staleList.some((t) => t.createdAt < latest.createdAt)) {
+      clearStaleHumanCheckTasks(deps.taskRepo, ws.slug, '启动核对发现后续任务已完成，自动清理过期中断任务。', deps.onCancelledTask, latest.createdAt);
+      const remaining = staleList.filter((t) => t.createdAt >= latest.createdAt);
+      if (remaining.length > 0) staleBySlug.set(meta.slug, remaining);
+      else staleBySlug.delete(meta.slug);
+      if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
+    }
+    const freshWs = deps.workstreams.getWorkstream(ws.slug) ?? ws;
+    if (freshWs.waitFor === 'user' && !freshWs.waitReason?.includes('定时未登记') && latest.kind !== 'workstream-step' && latest.kind !== 'system-sandbox') {
+      deps.workstreams.updateWorkstream(ws.slug, nextWaitAfterCircuitClear(freshWs));
+      deps.activity?.recordRecovery(ws.slug, '启动核对发现工位后续任务已完成，自动解除历史等待确认状态', 'ok', latest.id);
+      if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
+    }
   }
   for (const meta of deps.workstreams.automaticTargets()) {
     if (meta.waitFor) continue;

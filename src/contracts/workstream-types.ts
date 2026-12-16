@@ -30,6 +30,7 @@ export interface WorkstreamPlatformHealth {
 
 export type WorkstreamFixActionKind =
   | 'set_wakeup'
+  | 'clear_wait'
   | 'open_login'
   | 'open_live_browser'
   | 'retry_now'
