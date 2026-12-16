@@ -97,7 +97,8 @@ export class WorkstreamRuntime {
     const recovered = this.deps.taskRepo
       ? recoverInterruptedWorkstreams({
           taskRepo: this.deps.taskRepo, workstreams: this.deps.workstreams, schedule: this.deps.schedule,
-          actionRepo: this.deps.actionRepo, activity: this.deps.activity, triggerStep: (s, o) => this.triggerStep(s, o),
+          actionRepo: this.deps.actionRepo, messageRepo: this.deps.messageRepo, eventBus: this.deps.eventBus,
+          activity: this.deps.activity, triggerStep: (s, o) => this.triggerStep(s, o),
           onCancelledTask: (id) => this.deps.events?.resolveByTask(id, 'queued', '已清理中断任务，释放事件占用'),
         })
       : [];

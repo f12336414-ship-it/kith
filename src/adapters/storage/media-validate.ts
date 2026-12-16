@@ -94,15 +94,19 @@ function probeWithFfprobe(filePath: string): { checked: boolean; valid: boolean;
     const stdout = execFileSync(
       'ffprobe',
       ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_type,width,height', '-of', 'json', filePath],
-      { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'pipe'] },
+      { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     ffprobeAvailable = true;
     const parsed = JSON.parse(stdout || '{}') as { streams?: Array<{ codec_type?: string; width?: number; height?: number }> };
     const stream = parsed.streams?.find((s) => s.codec_type === 'video' && Number(s.width) > 0 && Number(s.height) > 0);
     return stream ? { checked: true, valid: true } : { checked: true, valid: false, reason: 'ffprobe 未检测到有效视频流或宽高' };
   } catch (err) {
-    if (err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'ENOENT') {
+    const info = err && typeof err === 'object' ? (err as { code?: unknown; killed?: unknown }) : {};
+    if (info.code === 'ENOENT') {
       ffprobeAvailable = false;
+      return { checked: false, valid: true };
+    }
+    if (info.code === 'ETIMEDOUT' || info.killed === true) {
       return { checked: false, valid: true };
     }
     ffprobeAvailable = true;

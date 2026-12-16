@@ -1,7 +1,8 @@
-import { parseWorkstreamScopeSlug } from '../contracts/context-types.js';
-import type { EventInboxRepo, ExternalActionRepo, TaskRepo, WorkstreamScheduleRepo } from '../contracts/ports.js';
+import { parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
+import type { EventBusPort } from '../contracts/events.js';
+import type { EventInboxRepo, ExternalActionRepo, MessageRepo, TaskRepo, WorkstreamScheduleRepo } from '../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../contracts/types.js';
-import type { UpdateWorkstreamInput, WorkstreamRecord } from '../contracts/workstream-types.js';
+import type { WorkstreamRecord } from '../contracts/workstream-types.js';
 import { parseFrontmatter } from '../domain/memory/frontmatter.js';
 import { extractCarryEventData, readStepRunIndex } from './event-settlement.js';
 import type { WorkstreamActivityTracker } from './workstream-activity.js';
@@ -12,6 +13,38 @@ import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 
+function readOriginScopeId(task: TaskRecord): string | undefined {
+  try {
+    const raw = JSON.parse(task.payloadJson) as { _originScopeId?: unknown };
+    return typeof raw._originScopeId === 'string' && raw._originScopeId.trim() ? raw._originScopeId.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function notifyCrossScopeSuperseded(
+  deps: { messageRepo?: Pick<MessageRepo, 'append' | 'getById'>; eventBus?: Pick<EventBusPort, 'emit'> },
+  ws: Pick<WorkstreamRecord, 'slug' | 'title'>,
+  doneTask: Pick<TaskRecord, 'id' | 'title' | 'updatedAt'>,
+  cancelledTasks: readonly TaskRecord[],
+): void {
+  if (!deps.messageRepo || cancelledTasks.length === 0) return;
+  const wsScope = workstreamScopeId(ws.slug);
+  const doneOrigin = 'id' in doneTask && 'payloadJson' in doneTask ? readOriginScopeId(doneTask as TaskRecord) : undefined;
+  const notifiedScopes = new Set<string>();
+  for (const oldTask of cancelledTasks) {
+    const originScope = readOriginScopeId(oldTask);
+    if (!originScope || originScope === wsScope || originScope === doneOrigin || notifiedScopes.has(originScope)) continue;
+    notifiedScopes.add(originScope);
+    const messageId = `ws-bridge-${doneTask.id}-${originScope}`;
+    if (deps.messageRepo.getById?.(messageId)) continue;
+    const content = `[工位进展] ${ws.title} 已完成「${doneTask.title}」，已接替此前中断的「${oldTask.title}」（完整报告请前往「工作 → ${ws.title} → 作业聊天」查看）。`;
+    const createdAt = doneTask.updatedAt || new Date().toISOString();
+    deps.messageRepo.append({ id: messageId, sessionId: 'workstream-bridge', scopeId: originScope, role: 'assistant', content, createdAt }, content);
+    deps.eventBus?.emit('chat.done', { sessionId: 'workstream-bridge', scopeId: originScope, taskId: doneTask.id, messageId, content, stopReason: 'end_turn' });
+  }
+}
+
 export function clearCircuitOnWorkstreamRecovery(
   receipt: TaskReceipt,
   deps: {
@@ -20,6 +53,8 @@ export function clearCircuitOnWorkstreamRecovery(
     actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
     taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'> & { getById?: TaskRepo['getById'] };
     events?: Pick<EventInboxRepo, 'resolveByTask'>;
+    messageRepo?: Pick<MessageRepo, 'append' | 'getById'>;
+    eventBus?: Pick<EventBusPort, 'emit'>;
     activity?: WorkstreamActivityTracker;
   },
 ): boolean {
@@ -39,17 +74,18 @@ export function clearCircuitOnWorkstreamRecovery(
     recovered = true;
   }
   if (isUserTask && task && deps.taskRepo) {
-    const cleared = clearStaleHumanCheckTasks(
+    const cancelled = clearStaleHumanCheckTasksWithRecords(
       deps.taskRepo, slug, '后续任务已完成，自动清理过期中断任务。',
       (id) => deps.events?.resolveByTask(id, 'queued', '后续任务已完成，释放事件占用'),
       task.createdAt,
     );
+    notifyCrossScopeSuperseded(deps, ws, task, cancelled);
     const latestWs = recovered ? deps.workstreams.getWorkstream(slug) : ws;
     if (latestWs?.waitFor === 'user' && !latestWs.waitReason?.includes('定时未登记')) {
       transitionWorkstreamWait(deps.workstreams, slug, { type: 'user_wait_resolved', ws: latestWs });
       deps.activity?.recordRecovery(slug, '工位后续任务已完成，自动解除等待确认状态', 'ok', receipt.taskId);
       recovered = true;
-    } else if (cleared > 0) {
+    } else if (cancelled.length > 0) {
       recovered = true;
     }
   }
@@ -88,14 +124,14 @@ function readCheckpointDetail(task: TaskRecord): string {
   return task.checkpointJson.trim().slice(0, 180);
 }
 
-export function clearStaleHumanCheckTasks(
+export function clearStaleHumanCheckTasksWithRecords(
   taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>,
   slug: string,
   reason: string,
   onCancelledTask?: (taskId: string) => void,
   beforeIso?: string,
-): number {
-  let cleared = 0;
+): TaskRecord[] {
+  const cancelled: TaskRecord[] = [];
   const now = new Date().toISOString();
   for (const task of taskRepo.listActive()) {
     if (task.status !== 'needs_human_check') continue;
@@ -106,9 +142,19 @@ export function clearStaleHumanCheckTasks(
       taskId: task.id, status: 'cancelled', summary: reason, finishedAt: now,
     }));
     onCancelledTask?.(task.id);
-    cleared++;
+    cancelled.push(task);
   }
-  return cleared;
+  return cancelled;
+}
+
+export function clearStaleHumanCheckTasks(
+  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>,
+  slug: string,
+  reason: string,
+  onCancelledTask?: (taskId: string) => void,
+  beforeIso?: string,
+): number {
+  return clearStaleHumanCheckTasksWithRecords(taskRepo, slug, reason, onCancelledTask, beforeIso).length;
 }
 
 export function recoverInterruptedWorkstreams(deps: {
@@ -116,6 +162,8 @@ export function recoverInterruptedWorkstreams(deps: {
   workstreams: WorkstreamService;
   schedule: WorkstreamScheduleRepo;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  messageRepo?: Pick<MessageRepo, 'append' | 'getById'>;
+  eventBus?: Pick<EventBusPort, 'emit'>;
   activity?: WorkstreamActivityTracker;
   onCancelledTask?: (taskId: string) => void;
   triggerStep: (slug: string, opts: WorkstreamTriggerOptions) => { accepted: boolean; task?: TaskRecord };
@@ -123,7 +171,7 @@ export function recoverInterruptedWorkstreams(deps: {
   const staleBySlug = new Map<string, TaskRecord[]>();
   const liveSlugs = new Set<string>();
   for (const task of deps.taskRepo.listActive()) {
-    const slug = readStep(task.payloadJson).slug;
+    const slug = readStep(task.payloadJson).slug || parseWorkstreamScopeSlug(task.scopeId);
     if (!slug) continue;
     if (task.status === 'needs_human_check') {
       const list = staleBySlug.get(slug) ?? [];
@@ -156,7 +204,8 @@ export function recoverInterruptedWorkstreams(deps: {
     if (latest.receipt?.platformIssues?.length || pendingScopeActions(deps.actionRepo, ws.slug).length > 0) continue;
     const staleList = staleBySlug.get(meta.slug) ?? [];
     if (staleList.some((t) => t.createdAt < latest.createdAt)) {
-      clearStaleHumanCheckTasks(deps.taskRepo, ws.slug, '启动核对发现后续任务已完成，自动清理过期中断任务。', deps.onCancelledTask, latest.createdAt);
+      const cancelled = clearStaleHumanCheckTasksWithRecords(deps.taskRepo, ws.slug, '启动核对发现后续任务已完成，自动清理过期中断任务。', deps.onCancelledTask, latest.createdAt);
+      notifyCrossScopeSuperseded(deps, ws, latest, cancelled);
       const remaining = staleList.filter((t) => t.createdAt >= latest.createdAt);
       if (remaining.length > 0) staleBySlug.set(meta.slug, remaining);
       else staleBySlug.delete(meta.slug);
