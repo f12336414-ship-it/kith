@@ -157,7 +157,8 @@ export function buildWorkstreamRecord(
   const waitFor = sqlRow ? sqlRow.waitFor : fileRow.waitFor;
   const waitReason = sqlRow ? sqlRow.waitReason : fileRow.waitReason;
   const browserProfile = sqlRow ? sqlRow.browserProfile : fileRow.browserProfile;
-  const platforms = sqlRow?.platforms?.length ? sqlRow.platforms : fileRow.platforms;
+  const rawPlatforms = sqlRow?.platforms?.length ? sqlRow.platforms : fileRow.platforms;
+  const platforms = parsePlatformList(rawPlatforms.join(', '));
   const row = { ...fileRow, status, autonomy, waitFor, waitReason, browserProfile, platforms };
   const frontmatterDiff = computeFrontmatterDiff(fileRow, sqlRow);
   const projectionPending = Boolean(frontmatterDiff);

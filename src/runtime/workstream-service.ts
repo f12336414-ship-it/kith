@@ -11,6 +11,7 @@ import type {
 import type { CreateWorkstreamInput, UpdateWorkstreamInput, WorkstreamDetailRecord, WorkstreamRecord } from '../contracts/workstream-types.js';
 import { WorkstreamActivityTracker } from './workstream-activity.js';
 import type { WorkstreamContext } from './workstream-context.js';
+import { parsePlatformList } from './platform-catalog.js';
 import {
   documentRevision, STATUS_ORDER,
   workstreamTimer, newWorkstreamDocument,
@@ -87,7 +88,7 @@ export class WorkstreamService {
     return sqlRow ? {
       ...fileRow, status: sqlRow.status as typeof fileRow.status, autonomy: sqlRow.autonomy as typeof fileRow.autonomy,
       waitFor: sqlRow.waitFor, waitReason: sqlRow.waitReason, browserProfile: sqlRow.browserProfile,
-      platforms: sqlRow.platforms.length ? sqlRow.platforms : fileRow.platforms,
+      platforms: parsePlatformList((sqlRow.platforms.length ? sqlRow.platforms : fileRow.platforms).join(', ')),
       controlRevision: sqlRow.controlRevision, recentRuns,
     } : { ...fileRow, recentRuns };
   }
@@ -177,7 +178,8 @@ export class WorkstreamService {
     }
 
     const wakeAt = input.wakeAt == null ? null : wakeInstant(input.wakeAt);
-    this.deps.memory.writeProject(slug, newWorkstreamDocument(input, title));
+    const normInput = input.platforms ? { ...input, platforms: parsePlatformList(input.platforms.join(', ')) } : input;
+    this.deps.memory.writeProject(slug, newWorkstreamDocument(normInput, title));
     if (wakeAt) this.deps.proactive.scheduleWakeup({ topicKey: 'ws:' + slug, wakeAtIso: wakeAt, note: input.nextStep?.trim() || title });
     return this.getWorkstream(slug)!;
   }
@@ -196,7 +198,8 @@ export class WorkstreamService {
     const fileRow = extractWorkstreamMetaRow(entry);
     const currentWaitFor = sqlRow?.waitFor ?? fileRow.waitFor;
     const clearWait = wakeAt === null && currentWaitFor === 'time' && patch.waitFor === undefined;
-    const effPatch = clearWait ? { ...patch, waitFor: '', waitReason: '' } : patch;
+    const normPlatforms = patch.platforms !== undefined ? parsePlatformList(patch.platforms.join(', ')) : undefined;
+    const effPatch = { ...patch, ...(clearWait ? { waitFor: '', waitReason: '' } : {}), ...(normPlatforms !== undefined ? { platforms: normPlatforms } : {}) };
 
     const currentBodyHash = workstreamBodyHash(entry.content);
     const nextBodyHash = patch.content !== undefined ? workstreamBodyHash(patch.content) : currentBodyHash;

@@ -328,6 +328,15 @@ test('parsePlatformList + monitor health merge unifies desk mood, platform pills
 
     const emailErrWs = service.getWorkstream('email-ops');
     assert.deepEqual(emailErrWs.platforms, ['163 邮箱', 'QQ 邮箱', 'Gmail']);
+    // Even if SQLite holds a legacy naive-comma-split platforms_json, read projection normalizes it automatically.
+    store.workstreams.updateControl('email-ops', { platforms: ['email (163', 'qq', 'gmail)'] });
+    const legacyEmailWs = service.getWorkstream('email-ops');
+    assert.deepEqual(legacyEmailWs.platforms, ['163 邮箱', 'QQ 邮箱', 'Gmail']);
+    assert.deepEqual(legacyEmailWs.platformHealth.map((p) => [p.platform, p.status]), [
+      ['163 邮箱', 'ok'],
+      ['QQ 邮箱', 'ok'],
+      ['Gmail', 'error'],
+    ]);
     assert.deepEqual(emailErrWs.platformHealth.map((p) => [p.platform, p.status]), [
       ['163 邮箱', 'ok'],
       ['QQ 邮箱', 'ok'],

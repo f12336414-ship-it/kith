@@ -303,7 +303,7 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     try { wakeAt = wakeChange(originalWake, $('wf-wake').value); }
     catch (error) { showToast(error.message); return; }
     const browserProfile = $('wf-browser').value.trim();
-    const platforms = $('wf-platforms').value.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean);
+    const platforms = ($('wf-platforms').value.match(/[^,，、()（）]+(?:\([^)]*\)|（[^）]*）)?/g) || []).map((s) => s.trim()).filter(Boolean);
     const cadence = $('wf-cadence').value.trim();
     const autonomy = $('wf-autonomy').value;
     const artifactDir = $('wf-artifact-dir').value.trim();
