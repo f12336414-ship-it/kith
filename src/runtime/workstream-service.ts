@@ -20,6 +20,7 @@ import {
   extractWorkstreamMetaRow,
   workstreamBodyHash,
 } from './workstream-mapper.js';
+import { resolveUpdateWaitPatch } from './workstream-state-machine.js';
 import { buildWorkstreamDetailView, enrichWorkstreamView } from './workstream-view.js';
 
 export interface WorkstreamServiceDeps {
@@ -198,14 +199,13 @@ export class WorkstreamService {
     const fileRow = extractWorkstreamMetaRow(entry);
     const prevAutonomy = sqlRow?.autonomy ?? fileRow.autonomy;
     const currentWaitFor = sqlRow?.waitFor ?? fileRow.waitFor;
-    const clearWait = wakeAt === null && currentWaitFor === 'time' && patch.waitFor === undefined;
     const hasWakeAfter = wakeAt === undefined ? Boolean(timer) : Boolean(wakeAt);
-    const clearWaitOnFull = patch.autonomy === 'full' && prevAutonomy !== 'full' && currentWaitFor === 'user' && patch.waitFor === undefined;
-    const fullWaitPatch = clearWaitOnFull
-      ? (hasWakeAfter ? { waitFor: 'time', waitReason: timer?.note ?? '' } : { waitFor: '', waitReason: '' })
-      : {};
+    const waitPatch = resolveUpdateWaitPatch({ autonomy: prevAutonomy, waitFor: currentWaitFor }, patch, {
+      hasWakeAfter,
+      wakeNote: timer?.note,
+    });
     const normPlatforms = patch.platforms !== undefined ? parsePlatformList(patch.platforms.join(', ')) : undefined;
-    const effPatch = { ...patch, ...(clearWait ? { waitFor: '', waitReason: '' } : {}), ...fullWaitPatch, ...(normPlatforms !== undefined ? { platforms: normPlatforms } : {}) };
+    const effPatch = { ...patch, ...waitPatch, ...(normPlatforms !== undefined ? { platforms: normPlatforms } : {}) };
 
     const currentBodyHash = workstreamBodyHash(entry.content);
     const nextBodyHash = patch.content !== undefined ? workstreamBodyHash(patch.content) : currentBodyHash;

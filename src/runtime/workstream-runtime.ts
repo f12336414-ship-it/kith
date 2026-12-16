@@ -8,6 +8,7 @@ import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } fro
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import { buildTriggerPayload, isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
 import { clearCircuitOnWorkstreamRecovery, clearStaleHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
+import { transitionWorkstreamWait } from './workstream-state-machine.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
 import { commitWorkstreamStep, prepareDoneEffect, prepareFailedEffect, type StepCommitEffect } from './workstream-step-commit.js';
@@ -182,7 +183,7 @@ export class WorkstreamRuntime {
     });
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
     this.monitorBridge.router?.onTaskDispatched(task);
-    if (!reconcileRecovery && (ws.waitFor || ws.waitReason)) this.deps.workstreams.updateWorkstream(ws.slug, { waitFor: '', waitReason: '', ...(!ws.nextWakeup ? { wakeAt: null } : {}) });
+    if (!reconcileRecovery && (ws.waitFor || ws.waitReason)) transitionWorkstreamWait(this.deps.workstreams, ws.slug, { type: 'trigger_started', hasWakeup: Boolean(ws.nextWakeup) });
     if (opts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
     if (opts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
     if (circuit && !reconcileRecovery) this.deps.schedule.clearCircuit(ws.slug);

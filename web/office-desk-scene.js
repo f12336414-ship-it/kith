@@ -6,24 +6,16 @@ const SICK_RUN_STATUS = new Set(['failed', 'needs_human_check', 'waiting_approva
 
 export const MOOD_PALETTE = {
   sick: { body: '#ef4444', shade: '#b91c1c', glow: 'rgba(239,68,68,0.22)', screen: '#2a1215', label: '生病' },
+  attention: { body: '#eab308', shade: '#a16207', glow: 'rgba(234,179,8,0.22)', screen: '#26210f', label: '待确认' },
   working: { body: '#f97316', shade: '#c2410c', glow: 'rgba(249,115,22,0.22)', screen: '#1f1712', label: '干活中' },
   slacking: { body: '#22c55e', shade: '#15803d', glow: 'rgba(34,197,94,0.20)', screen: '#112218', label: '摸鱼中' },
 };
 
 export function classifyWorkerMood(ws) {
-  if (
-    ws.phase === 'circuit_open' ||
-    ws.phase === 'waiting_user' ||
-    (ws.platformHealth || []).some((p) => p.status === 'error' || p.status === 'warn') ||
-    (ws.businessHealth || []).some((b) => b.status === 'error') ||
-    Boolean(ws.diagnosis && (ws.diagnosis.severity === 'error' || ws.diagnosis.severity === 'warn')) ||
-    SICK_RUN_STATUS.has(ws.recentRuns?.[0]?.status)
-  ) {
-    return 'sick';
-  }
-  if (ws.status === 'active' && ws.phase === 'running') {
-    return 'working';
-  }
+  if (ws?.mood && Object.hasOwn(MOOD_PALETTE, ws.mood)) return ws.mood;
+  if (ws?.phase === 'circuit_open' || ws?.waitFor?.toLowerCase?.().startsWith('login:') || ws?.recentRuns?.[0]?.status === 'failed') return 'sick';
+  if (ws?.phase === 'waiting_user' || ['waiting_approval', 'needs_human_check'].includes(ws?.recentRuns?.[0]?.status)) return 'attention';
+  if (ws?.status === 'active' && ws?.phase === 'running') return 'working';
   return 'slacking';
 }
 
@@ -60,6 +52,15 @@ function renderScreenContent(mood, pal) {
       <circle cx="92" cy="43" r="5" fill="${pal.body}"/>
       <text x="92" y="46.5" text-anchor="middle" font-size="8.5" font-weight="700" fill="#fff">!</text>`;
   }
+  if (mood === 'attention') {
+    return `
+      <rect x="34" y="34" width="68" height="42" rx="4" fill="${pal.screen}"/>
+      <rect x="41" y="43" width="34" height="4.5" rx="2" fill="${pal.body}" opacity="0.85"/>
+      <rect x="41" y="53" width="44" height="4" rx="2" fill="#fde047" opacity="0.55"/>
+      <rect x="41" y="63" width="26" height="4" rx="2" fill="#64748b"/>
+      <circle cx="92" cy="43" r="5.5" fill="${pal.body}"/>
+      <text x="92" y="46.5" text-anchor="middle" font-size="8.5" font-weight="700" fill="#0f172a">?</text>`;
+  }
   if (mood === 'working') {
     return `
       <rect x="34" y="34" width="68" height="42" rx="4" fill="${pal.screen}"/>
@@ -88,6 +89,17 @@ function renderHumanArms(mood, pal) {
         <circle cx="195" cy="55" r="5.2" fill="${SKIN_TONE}"/>
         <circle cx="205" cy="45" r="6.5" fill="${pal.body}"/>
         <text x="205" y="48.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fff">!</text>
+      </g>`;
+  }
+  if (mood === 'attention') {
+    return `
+      <path d="M137 89q-11 12-4 23" fill="none" stroke="${pal.body}" stroke-width="11" stroke-linecap="round"/>
+      <circle cx="135" cy="113" r="4.8" fill="${SKIN_TONE}"/>
+      <g class="desk-hand-wave">
+        <path d="M182 89q14-12 12-28" fill="none" stroke="${pal.body}" stroke-width="11" stroke-linecap="round"/>
+        <circle cx="194" cy="59" r="5.2" fill="${SKIN_TONE}"/>
+        <circle cx="205" cy="47" r="6.5" fill="${pal.body}"/>
+        <text x="205" y="50.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">?</text>
       </g>`;
   }
   if (mood === 'working') {
@@ -126,9 +138,11 @@ export function renderHumanDeskScene(ws, opts = {}) {
       : '<circle cx="151" cy="61" r="2.2" fill="#1e293b"/><circle cx="169" cy="61" r="2.2" fill="#1e293b"/>';
   const mouth = mood === 'sick'
     ? '<path d="M154 71q6-4 12 0" fill="none" stroke="#b91c1c" stroke-width="1.8" stroke-linecap="round"/>'
-    : mood === 'working'
-      ? '<path d="M156 70h8" fill="none" stroke="#b45309" stroke-width="1.7" stroke-linecap="round"/>'
-      : '<path d="M154 69q6 5 12 0" fill="none" stroke="#15803d" stroke-width="1.8" stroke-linecap="round"/>';
+    : mood === 'attention'
+      ? '<path d="M155 70q5 2 10 0" fill="none" stroke="#a16207" stroke-width="1.7" stroke-linecap="round"/>'
+      : mood === 'working'
+        ? '<path d="M156 70h8" fill="none" stroke="#b45309" stroke-width="1.7" stroke-linecap="round"/>'
+        : '<path d="M154 69q6 5 12 0" fill="none" stroke="#15803d" stroke-width="1.8" stroke-linecap="round"/>';
   const glasses = hasGlasses && mood !== 'sick'
     ? '<rect x="145" y="56" width="12" height="9" rx="3" fill="none" stroke="#334155" stroke-width="1.4"/><rect x="163" y="56" width="12" height="9" rx="3" fill="none" stroke="#334155" stroke-width="1.4"/><path d="M157 60h6" stroke="#334155" stroke-width="1.3"/>'
     : '';

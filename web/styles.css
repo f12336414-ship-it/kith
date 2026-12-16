@@ -455,9 +455,11 @@ fieldset.group legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
 
 .mood-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: middle; flex-shrink: 0; }
 .dot-working { background: #f97316; }
+.dot-attention { background: #eab308; }
 .dot-slacking { background: #22c55e; }
 .dot-sick { background: #ef4444; }
 .badge-mood-working { color: #f97316; background: rgba(249, 115, 22, 0.12); border-color: rgba(249, 115, 22, 0.35); }
+.badge-mood-attention { color: #eab308; background: rgba(234, 179, 8, 0.14); border-color: rgba(234, 179, 8, 0.4); }
 .badge-mood-slacking { color: #22c55e; background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.35); }
 .badge-mood-sick { color: #ef4444; background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.35); }
 

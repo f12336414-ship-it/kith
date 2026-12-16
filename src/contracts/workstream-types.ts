@@ -10,6 +10,7 @@ import type {
 export type WorkstreamStatus = 'active' | 'paused' | 'done' | 'archived';
 export type WorkstreamAutonomy = 'full' | 'draft' | 'manual';
 export type WorkstreamPhase = 'ready' | 'running' | 'waiting_event' | 'waiting_user' | 'circuit_open' | 'done';
+export type WorkstreamMood = 'working' | 'attention' | 'slacking' | 'sick';
 
 export interface WorkstreamArtifact {
   name: string;
@@ -106,6 +107,7 @@ export interface WorkstreamRecord {
   platformHealth?: WorkstreamPlatformHealth[];
   businessHealth?: BusinessHealthRow[];
   diagnosis?: WorkstreamDiagnosis | null;
+  mood?: WorkstreamMood;
 }
 
 export type WorkstreamActivityKind = 'monitor' | 'trigger' | 'tool' | 'task_status' | 'receipt' | 'chat' | 'recovery';

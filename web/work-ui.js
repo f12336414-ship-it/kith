@@ -204,15 +204,16 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     $('badge-work').classList.toggle('hidden', activeCount === 0);
     $('count-work-streams').textContent = String(visible.length);
 
-    const grouped = { sick: [], working: [], slacking: [] };
-    visible.forEach((ws) => grouped[classifyWorkerMood(ws)].push(ws));
+    const grouped = { sick: [], attention: [], working: [], slacking: [] };
+    visible.forEach((ws) => (grouped[classifyWorkerMood(ws)] || grouped.slacking).push(ws));
 
     $('mood-cnt-all').textContent = String(visible.length);
     $('mood-cnt-working').textContent = String(grouped.working.length);
+    $('mood-cnt-attention').textContent = String(grouped.attention.length);
     $('mood-cnt-slacking').textContent = String(grouped.slacking.length);
     $('mood-cnt-sick').textContent = String(grouped.sick.length);
 
-    const ordered = [...grouped.sick, ...grouped.working, ...grouped.slacking];
+    const ordered = [...grouped.sick, ...grouped.attention, ...grouped.working, ...grouped.slacking];
     if (ordered.length === 0) {
       selectedSlug = null;
       inspectorPane?.clear();

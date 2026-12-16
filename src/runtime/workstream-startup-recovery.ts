@@ -10,12 +10,7 @@ import { readStep } from './workstream-protocol.js';
 import { pendingScopeActions } from './workstream-recovery.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 import type { WorkstreamService } from './workstream-service.js';
-
-function nextWaitAfterCircuitClear(ws: WorkstreamRecord): UpdateWorkstreamInput {
-  if (ws.monitor) return { waitFor: 'monitor', waitReason: '等待内置监听检测到新变化' };
-  if (ws.nextWakeup) return { waitFor: 'time', waitReason: ws.nextWakeup.note };
-  return { waitFor: '', waitReason: '', wakeAt: null };
-}
+import { transitionWorkstreamWait } from './workstream-state-machine.js';
 
 export function clearCircuitOnWorkstreamRecovery(
   receipt: TaskReceipt,
@@ -39,7 +34,7 @@ export function clearCircuitOnWorkstreamRecovery(
   if (circuit || ws.waitFor === 'circuit_open') {
     if (circuit && circuit.taskId === receipt.taskId) return false;
     if (circuit) deps.schedule.clearCircuit(slug);
-    deps.workstreams.updateWorkstream(slug, nextWaitAfterCircuitClear(ws));
+    transitionWorkstreamWait(deps.workstreams, slug, { type: 'circuit_cleared', ws });
     deps.activity?.recordRecovery(slug, '工位修复/核验任务已成功完成，自动解除熔断', 'ok', receipt.taskId);
     recovered = true;
   }
@@ -51,7 +46,7 @@ export function clearCircuitOnWorkstreamRecovery(
     );
     const latestWs = recovered ? deps.workstreams.getWorkstream(slug) : ws;
     if (latestWs?.waitFor === 'user' && !latestWs.waitReason?.includes('定时未登记')) {
-      deps.workstreams.updateWorkstream(slug, nextWaitAfterCircuitClear(latestWs));
+      transitionWorkstreamWait(deps.workstreams, slug, { type: 'user_wait_resolved', ws: latestWs });
       deps.activity?.recordRecovery(slug, '工位后续任务已完成，自动解除等待确认状态', 'ok', receipt.taskId);
       recovered = true;
     } else if (cleared > 0) {
@@ -149,7 +144,7 @@ export function recoverInterruptedWorkstreams(deps: {
     if (latest.receipt?.platformIssues?.length || (circuit && latest.id === circuit.taskId)) continue;
     if (pendingScopeActions(deps.actionRepo, ws.slug).length > 0) continue;
     if (circuit) deps.schedule.clearCircuit(ws.slug);
-    deps.workstreams.updateWorkstream(ws.slug, nextWaitAfterCircuitClear(ws));
+    transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'circuit_cleared', ws });
     deps.activity?.recordRecovery(ws.slug, '启动核对发现工位最新任务已成功完成，自动解除历史熔断', 'ok', latest.id);
     recovered.push(ws.slug);
   }
@@ -169,7 +164,7 @@ export function recoverInterruptedWorkstreams(deps: {
     }
     const freshWs = deps.workstreams.getWorkstream(ws.slug) ?? ws;
     if (freshWs.waitFor === 'user' && !freshWs.waitReason?.includes('定时未登记') && latest.kind !== 'workstream-step' && latest.kind !== 'system-sandbox') {
-      deps.workstreams.updateWorkstream(ws.slug, nextWaitAfterCircuitClear(freshWs));
+      transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'user_wait_resolved', ws: freshWs });
       deps.activity?.recordRecovery(ws.slug, '启动核对发现工位后续任务已完成，自动解除历史等待确认状态', 'ok', latest.id);
       if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
     }
@@ -183,7 +178,7 @@ export function recoverInterruptedWorkstreams(deps: {
     const latest = ws.recentRuns[0];
     if (!Number.isFinite(wakeMs) || latest?.status !== 'done' || latest.receipt?.platformIssues?.length) continue;
     if (wakeMs > Date.parse(latest.updatedAt)) continue;
-    deps.workstreams.updateWorkstream(ws.slug, { wakeAt: null });
+    transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'stale_wake_cleaned' });
     deps.activity?.recordRecovery(ws.slug, '已清理过期的历史定时标记', 'ok', latest.id);
     if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
   }

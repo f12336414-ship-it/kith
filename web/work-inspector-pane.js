@@ -10,6 +10,7 @@ const RUN_STATUS_LABELS = {
 };
 const MOOD_META = {
   working: { label: '干活中', cls: 'badge-mood-working' },
+  attention: { label: '待确认', cls: 'badge-mood-attention' },
   slacking: { label: '摸鱼中', cls: 'badge-mood-slacking' },
   sick: { label: '生病了', cls: 'badge-mood-sick' },
 };

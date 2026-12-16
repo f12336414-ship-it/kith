@@ -23,6 +23,13 @@ const NO_HARDCODED_OPS_MODULES = new Set([
   'runtime/constraint-parser.ts',
   'runtime/discovery-creation.ts',
 ]);
+const WAIT_WRITE_ALLOWLIST = new Set([
+  'runtime/workstream-state-machine.ts',
+  'runtime/workstream-step-commit.ts',
+  'runtime/workstream-service.ts',
+  'runtime/workstream-mapper.ts',
+  'runtime/workstream-protocol.ts',
+]);
 const BANNED_OPS_LITERALS_RE = /blog-csdn-comments|blog-cnblogs-comments|blog-juejin-comments|\bdouyin-ops\b|甲模|乙模|用甲|用乙/i;
 
 function toPosix(p) {
@@ -287,6 +294,15 @@ export function checkArchitecture(rootDir = process.cwd()) {
             message: 'business module must not call .notify() directly (use NoticeDelivery / ProactiveEngine)',
           });
         }
+      }
+      if (info.layer === 'runtime' && !WAIT_WRITE_ALLOWLIST.has(relPosix) &&
+          ((ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && node.name.text === 'waitFor') ||
+            (ts.isShorthandPropertyAssignment(node) && node.name.text === 'waitFor'))) {
+        violations.push({
+          file: `src/${rel}`,
+          rule: 'no-scattered-workstream-wait-write',
+          message: 'runtime/ must mutate workstream waitFor via workstream-state-machine.ts',
+        });
       }
       if (NO_HARDCODED_OPS_MODULES.has(relPosix) && ts.isStringLiteralLike(node) && BANNED_OPS_LITERALS_RE.test(node.text)) {
         violations.push({
