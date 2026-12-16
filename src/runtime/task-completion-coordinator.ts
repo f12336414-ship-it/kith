@@ -5,7 +5,7 @@ import { redactSecrets } from '../kernel/dlp.js';
 
 export interface TaskCompletionCoordinatorDeps {
   eventBus: EventBusPort;
-  outbox: Pick<TaskRepo, 'getById' | 'listPendingDeliveries' | 'ackDelivery'>;
+  outbox: Pick<TaskRepo, 'getById' | 'listPendingDeliveries' | 'ackDelivery'> & Partial<Pick<TaskRepo, 'listActive'>>;
   readArtifact?: (path: string) => string | null;
   deliverWorkerReceipt: (task: TaskRecord, receipt: TaskReceipt, rawOutput?: string) => void;
   onReceiptSettled?: (receipt: TaskReceipt, rawOutput?: string, taskPayloadJson?: string) => void;
@@ -35,6 +35,27 @@ export function shouldBroadcastTaskCompletion(task: TaskRecord | undefined, rece
   return true;
 }
 
+export function shouldDeliverLifecycleNotice(task?: TaskRecord | null): task is TaskRecord {
+  if (!task) return false;
+  if (task.kind === 'workstream-step' || task.kind === 'system-sandbox') return false;
+  if (task.kind.startsWith('discovery-') || task.scopeId === 'ws:discovery') return false;
+  return true;
+}
+
+const INTERRUPT_REASON_COPY: Record<string, string> = {
+  approval_interrupted: '等待你审批敏感操作时服务重启，已暂停自动续跑。',
+  model_review: '原绑定模型或凭据不可用，已暂停自动执行。',
+  receipt_unavailable: '任务结果落盘异常，为防重复外发已暂停。',
+  crash_interrupted: '服务重启导致任务中断（因任务可能存在副作用，为防重复操作未自动重跑）。',
+};
+
+function formatInterruptedNotice(task: TaskRecord, fallbackSummary?: string): string {
+  const detail = (task.humanCheckReason && INTERRUPT_REASON_COPY[task.humanCheckReason]) || INTERRUPT_REASON_COPY.crash_interrupted;
+  const note = fallbackSummary?.trim();
+  const fallbackNote = note && !note.includes('awaiting human check') ? `（${note}）` : '';
+  return `任务「${task.title}」已暂停：${detail}${fallbackNote}\n请核对实际状态后在对话或对应工位决定是否重跑。`;
+}
+
 function receiptText(receipt: TaskReceipt, rawOutput?: string): string {
   const raw = rawOutput?.trim();
   const summary = receipt.summary.trim();
@@ -49,8 +70,16 @@ export function deliverTaskFallback(
 ): void {
   const raw = receiptText(receipt, rawOutput);
   const body = receipt.artifactPath && raw.length > 3600 ? `${raw.slice(0, 3600)}\n\n…（完整内容见 ${receipt.artifactPath || '任务日志'}）` : raw;
-  const content = `后台任务 ${receipt.taskId} 已${receipt.status === 'done' ? '完成' : '结束'}：\n\n${body || '(无文本输出)'}`;
-  const messageId = `task-result-${receipt.taskId}`;
+  const content = receipt.status === 'needs_human_check'
+    ? `后台任务 ${receipt.taskId} 已暂停（需人工核对）：\n\n${body || '(无详情)'}`
+    : receipt.status === 'cancelled'
+      ? `后台任务 ${receipt.taskId} 已取消：\n\n${body || '(任务已取消)'}`
+      : `后台任务 ${receipt.taskId} 已${receipt.status === 'done' ? '完成' : '结束'}：\n\n${body || '(无文本输出)'}`;
+  const messageId = receipt.status === 'needs_human_check'
+    ? `task-interrupted-${receipt.taskId}`
+    : receipt.status === 'cancelled'
+      ? `task-cancelled-${receipt.taskId}`
+      : `task-result-${receipt.taskId}`;
   if (deps.messageRepo.getById?.(messageId)) return;
   const scopeId = receipt.scopeId ?? 'main';
   deps.messageRepo.append({
@@ -73,6 +102,7 @@ export function deliverTaskFallback(
 
 export class TaskCompletionCoordinator {
   private readonly handledIds = new Set<string>();
+  private readonly notifiedExits = new Set<string>();
   private readonly unsubs: Array<() => void> = [];
   private retry?: NodeJS.Timeout;
   private backoff = 250;
@@ -85,11 +115,52 @@ export class TaskCompletionCoordinator {
     if (this.unsubs.length > 0) return;
     this.unsubs.push(
       this.deps.eventBus.on('task.completed', ({ receipt, rawOutput }) => this.handleCompleted(receipt, rawOutput)),
+      this.deps.eventBus.on('task.updated', (ev) => {
+        if (ev.status === 'needs_human_check') this.handleNonTerminalExit(ev.taskId, 'needs_human_check', ev.summary);
+      }),
+      this.deps.eventBus.on('task.cancelled', ({ taskId }) => { this.handleNonTerminalExit(taskId, 'cancelled'); }),
       this.deps.eventBus.on('chat.done', (ev) => {
         if (this.inFlightAutoCount === 0 && ev.sessionId !== 'task-fallback') this.consecutiveAutoTurns = 0;
       })
     );
     this.drain();
+    this.notifyInterruptedTasks();
+  }
+
+  private notifyInterruptedTasks(): void {
+    for (const task of this.deps.outbox.listActive?.() ?? []) {
+      if (task.status === 'needs_human_check') this.handleNonTerminalExit(task.id, 'needs_human_check');
+    }
+  }
+
+  private handleNonTerminalExit(taskId: string, status: 'needs_human_check' | 'cancelled', summary?: string): void {
+    const key = `${status}:${taskId}`;
+    if (this.notifiedExits.has(key)) return;
+    let task: TaskRecord | null = null;
+    try { task = this.deps.outbox.getById(taskId); }
+    catch { return; }
+    if (!shouldDeliverLifecycleNotice(task)) return;
+    if (status === 'cancelled' && /自动清理过期中断任务|已清理中断状态/.test(task.receipt?.summary ?? '')) return;
+    this.notifiedExits.add(key);
+    if (this.notifiedExits.size > 200) {
+      const oldest = this.notifiedExits.values().next().value;
+      if (oldest) this.notifiedExits.delete(oldest);
+    }
+    const originScope = readOriginScope(task);
+    const baseScope = task.scopeId ?? 'main';
+    const replyScope = originScope && originScope !== baseScope ? originScope : baseScope;
+    const note = summary?.trim();
+    const detail = status === 'needs_human_check'
+      ? formatInterruptedNotice(task, summary)
+      : `任务「${task.title}」已取消。${note && note !== 'Cancelled.' ? note : ''}`;
+    try {
+      this.deps.deliverFallback({
+        taskId: task.id, scopeId: replyScope, status, summary: detail, finishedAt: task.updatedAt || new Date().toISOString(),
+      }, detail);
+    } catch (err) {
+      this.notifiedExits.delete(key);
+      console.warn('[kith] Non-terminal exit notice failed', taskId, err instanceof Error ? err.message.slice(0, 80) : '');
+    }
   }
 
   private drain(): void {

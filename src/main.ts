@@ -210,7 +210,6 @@ async function bootstrap(): Promise<void> {
   });
   notifier.add(qqBotChannel); notifier.add(weixinChannel);
   discovery.reconcilePendingDeliveries((id) => storage.tasks.getById(id), (p) => storage.maintenance.readArtifact(p));
-  taskCompletion.start();
   const authService = new AuthService({
     settings, secrets, oauth: oauthManager,
     inspector: { inspectAuthStatus: (cfg, home) => inspectAuthStatus(cfg, secrets.modelKeys, undefined, home), probeUpstreamNetwork },
@@ -234,7 +233,7 @@ async function bootstrap(): Promise<void> {
     getLocalToolsSummary: () => localTools.formatSummary(),
   });
   workstreamRuntime.start(); workstreamRuntime.recoverInterruptedOnStartup();
-  taskLane.kick();
+  taskCompletion.start(); taskLane.kick();
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); }); signalWatcher.start();
   const stopJobs = startBackgroundJobs(eventBus, proactive, workstreamRuntime, storage, discovery, () => storage.schedulerControl.getControlState().state === 'stopped');

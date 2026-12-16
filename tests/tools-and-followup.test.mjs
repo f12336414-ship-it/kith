@@ -372,3 +372,96 @@ test('TaskCompletionCoordinator delivers guaranteed fallback assistant message o
     storage.close();
   });
 });
+
+test('TaskCompletionCoordinator delivers needs_human_check and cancelled notices to originating chat once without spamming internal tasks', async () => {
+  await withTempDir(async (ws) => {
+    const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    const bus = new EventBus();
+    const emittedDone = [];
+    bus.on('chat.done', (e) => emittedDone.push(e));
+    const tasks = new TaskStoreService(storage.tasks, bus);
+
+    const coord = new TaskCompletionCoordinator({
+      eventBus: bus,
+      outbox: storage.tasks,
+      sendSystemFollowup: async () => ({ reply: 'ok' }),
+      deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus: bus }, receipt, raw),
+    });
+    coord.start();
+
+    // 1. User-facing task dispatched from main into ws:douyin-ops entering needs_human_check delivers ONCE to main.
+    const tUser = tasks.dispatchTask({
+      kind: 'research', title: '抖音归因分析', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
+      originScopeId: 'main', sideEffect: true, payload: { project: 'douyin-ops' },
+    }).task;
+    storage.tasks.updateStatus(tUser.id, 'needs_human_check', undefined, 'crash_interrupted');
+    bus.emit('task.updated', { taskId: tUser.id, scopeId: tUser.scopeId, status: 'needs_human_check', summary: 'awaiting human check' });
+    assert.equal(emittedDone.filter((e) => e.taskId === tUser.id).length, 1);
+    assert.equal(emittedDone.find((e) => e.taskId === tUser.id)?.scopeId, 'main');
+    const interruptedMsg = storage.messages.getById(`task-interrupted-${tUser.id}`);
+    assert.ok(interruptedMsg);
+    assert.equal(interruptedMsg.scopeId, 'main');
+    assert.match(interruptedMsg.content, /任务「抖音归因分析」已暂停/);
+
+    // 2. Restart replay (new coordinator start()) stays idempotent for already-notified task,
+    // skips workstream-step / system-sandbox / discovery-*, and notifies unnotified stranded task once.
+    coord.dispose();
+    const tStranded = tasks.dispatchTask({
+      kind: 'research', title: '重启遗留诊断', scopeId: 'main', sideEffect: true, payload: {},
+    }).task;
+    storage.tasks.updateStatus(tStranded.id, 'needs_human_check', undefined, 'approval_interrupted');
+    const tStep = tasks.dispatchTask({
+      kind: 'workstream-step', title: '内部巡检步', project: 'douyin-ops', scopeId: 'ws:douyin-ops', payload: { project: 'douyin-ops' },
+    }).task;
+    storage.tasks.updateStatus(tStep.id, 'needs_human_check', undefined, 'crash_interrupted');
+    const tDisc = tasks.dispatchTask({
+      kind: 'discovery-collect', title: '内部发现采集', scopeId: 'ws:discovery', payload: {},
+    }, undefined, { origin: 'discovery' }).task;
+    storage.tasks.updateStatus(tDisc.id, 'needs_human_check', undefined, 'crash_interrupted');
+
+    const coord2 = new TaskCompletionCoordinator({
+      eventBus: bus,
+      outbox: storage.tasks,
+      sendSystemFollowup: async () => ({ reply: 'ok' }),
+      deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus: bus }, receipt, raw),
+    });
+    coord2.start();
+    coord2.dispose();
+    const coord3 = new TaskCompletionCoordinator({
+      eventBus: bus,
+      outbox: storage.tasks,
+      sendSystemFollowup: async () => ({ reply: 'ok' }),
+      deliverFallback: (receipt, raw) => deliverTaskFallback({ messageRepo: storage.messages, eventBus: bus }, receipt, raw),
+    });
+    coord3.start();
+
+    assert.equal(emittedDone.filter((e) => e.taskId === tUser.id).length, 1);
+    assert.equal(emittedDone.filter((e) => e.taskId === tStranded.id).length, 1);
+    assert.ok(storage.messages.getById(`task-interrupted-${tStranded.id}`));
+    assert.equal(storage.messages.getById(`task-interrupted-${tStep.id}`), null);
+    assert.equal(storage.messages.getById(`task-interrupted-${tDisc.id}`), null);
+
+    // 3. Live task.cancelled delivers to _originScopeId ('main'), while superseded auto-cleanup stays silent.
+    const tCancel = tasks.dispatchTask({
+      kind: 'research', title: '主动取消的分析', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
+      originScopeId: 'main', sideEffect: false, payload: { project: 'douyin-ops' },
+    }).task;
+    storage.tasks.updateStatus(tCancel.id, 'cancelled');
+    bus.emit('task.cancelled', { taskId: tCancel.id });
+    assert.ok(storage.messages.getById(`task-cancelled-${tCancel.id}`));
+    assert.equal(storage.messages.getById(`task-cancelled-${tCancel.id}`).scopeId, 'main');
+
+    const tCleanup = tasks.dispatchTask({
+      kind: 'research', title: '被新任务覆盖的旧任务', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
+      originScopeId: 'main', sideEffect: false, payload: { project: 'douyin-ops' }, forceRerun: true,
+    }).task;
+    storage.tasks.updateStatus(tCleanup.id, 'cancelled', JSON.stringify({
+      taskId: tCleanup.id, status: 'cancelled', summary: '启动核对发现后续任务已完成，自动清理过期中断任务。', finishedAt: new Date().toISOString(),
+    }));
+    bus.emit('task.cancelled', { taskId: tCleanup.id });
+    assert.equal(storage.messages.getById(`task-cancelled-${tCleanup.id}`), null);
+
+    coord3.dispose();
+    storage.close();
+  });
+});
