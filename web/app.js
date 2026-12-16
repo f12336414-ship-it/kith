@@ -841,6 +841,9 @@ function bindSseStream(stream) {
   stream.addEventListener('workstream.activity', (e) => {
     workView.handleLiveActivity(JSON.parse(e.data));
   });
+  stream.addEventListener('mission.updated', () => {
+    void workView.refresh();
+  });
   stream.addEventListener('task.created', () => {
     void Promise.all([hydrateActiveChatTasks(), workView.refresh()]);
   });

@@ -5,6 +5,7 @@ import { SCHEMA_SQL, storedTaskScope } from './sqlite-schema.js';
 import { applyP0V15Migration } from './sqlite-v15-schema.js';
 import { applyDiscoveryV16Migration } from './sqlite-v16-schema.js';
 import { applyReliabilityV17Migration } from './sqlite-v17-schema.js';
+import { applyMissionV18Migration } from './sqlite-v18-schema.js';
 
 interface MigrationContext {
   projectSlug: (name: string) => string;
@@ -263,6 +264,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 15, name: 'p0_control_verification_delivery', apply(db) { applyP0V15Migration(db); } },
   { version: 16, name: 'discovery_reliability_v2', apply(db) { applyDiscoveryV16Migration(db); } },
   { version: 17, name: 'reliability_hardening_v17', apply(db) { applyReliabilityV17Migration(db); } },
+  { version: 18, name: 'company_missions_and_temp_workers', apply(db) { applyMissionV18Migration(db); } },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

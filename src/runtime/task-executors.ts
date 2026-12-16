@@ -79,9 +79,14 @@ export async function executeWorkerTask(
 ): Promise<TaskOutcome> {
   const { task, traceEvents, controller } = attempt;
   const { signal } = controller;
+  const restrictedRoots = task.capabilityCeiling?.allowedWriteRoots;
   const requestedCwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : undefined;
-  const cwd = resolveSafeWorkerCwd(deps.workspaceDir, requestedCwd, deps.extraAllowedCwdRoots, deps.canonicalizePath);
-  const allowedWriteRoots = cwd === deps.workspaceDir ? [cwd] : [deps.workspaceDir, cwd];
+  const cwd = restrictedRoots?.length
+    ? resolveSafeWorkerCwd(restrictedRoots[0], requestedCwd, restrictedRoots, deps.canonicalizePath)
+    : resolveSafeWorkerCwd(deps.workspaceDir, requestedCwd, deps.extraAllowedCwdRoots, deps.canonicalizePath);
+  const allowedWriteRoots = restrictedRoots?.length
+    ? [...restrictedRoots]
+    : (cwd === deps.workspaceDir ? [cwd] : [deps.workspaceDir, cwd]);
   attempt.allowedWriteRoots = allowedWriteRoots;
   attempt.cwd = cwd;
 

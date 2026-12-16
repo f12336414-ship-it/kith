@@ -652,3 +652,17 @@ dialog.modal-browser { width: min(960px, 95vw); max-height: 92vh; }
 .mon-pill-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
 .mon-pill-err { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
 .mon-pill-idle { color: var(--text-muted); }
+
+.mission-card { display: flex; flex-direction: column; gap: 10px; }
+.mission-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.mission-goal { margin: 4px 0 0; }
+.mission-node-list { display: flex; flex-direction: column; gap: 8px; }
+.mission-node-row, .temp-role-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-canvas); }
+.mission-node-main, .temp-role-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.mission-node-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mission-node-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.worker-chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); }
+.worker-chip-perm { background: color-mix(in srgb, var(--accent) 14%, var(--bg-surface)); color: var(--text-main); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+.worker-chip-temp { background: color-mix(in srgb, var(--warn) 14%, var(--bg-surface)); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+.badge-working { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); color: var(--warn); }
+.badge-danger { border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); color: var(--danger); }

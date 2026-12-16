@@ -15,6 +15,7 @@ import { createDiscoveryRoutes } from '../adapters/channels/web-routes-discovery
 import { createEmailRoutes } from '../adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from '../adapters/channels/web-routes-knowledge.js';
 import { createModelRoutes } from '../adapters/channels/web-routes-models.js';
+import { createMissionRoutes } from '../adapters/channels/web-routes-missions.js';
 import { createMonitoringRoutes } from '../adapters/channels/web-routes-monitoring.js';
 import { createOpsRoutes } from '../adapters/channels/web-routes-ops.js';
 import { EmailAccounts } from '../adapters/config/email-accounts.js';
@@ -31,6 +32,8 @@ import type { MemoryService } from '../domain/memory/memory-service.js';
 import type { AuthService } from '../runtime/auth-service.js';
 import type { ChatLane } from '../runtime/chat-lane.js';
 import type { DiscoveryService } from '../runtime/discovery-service.js';
+import type { MissionOrchestrator } from '../runtime/mission-orchestrator.js';
+import type { MissionPromotionService } from '../runtime/mission-promotion.js';
 import type { DoctorService } from '../runtime/doctor.js';
 import type { LoginPromptManager } from '../runtime/login-prompt-manager.js';
 import type { ModelService } from '../runtime/model-service.js';
@@ -65,6 +68,8 @@ export interface WebRouteWiringDeps {
   models: ModelService;
   review: PermissionReview;
   discovery: DiscoveryService;
+  missions: MissionOrchestrator;
+  missionPromotion: MissionPromotionService;
   chatLane: ChatLane;
   taskLane: TaskLaneManager;
   tasks: TaskStoreService;
@@ -135,6 +140,14 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       backup: d.backup, observability: d.observability, observabilityUi: d.observabilityUi,
     }),
     createModelRoutes(d.models),
+    createMissionRoutes({
+      listMissions: (l) => d.missions.listMissions(l),
+      getMissionDetail: (id) => d.missions.getMissionDetail(id),
+      cancelMission: (id, r) => d.missions.cancelMission(id, r),
+      retryNode: (mid, nid) => d.missions.retryNode(mid, nid),
+      listTempRoleCandidates: () => d.missionPromotion.listTempRoleCandidates(),
+      promoteTempRole: (i) => d.missionPromotion.promoteTempRole(i),
+    }),
     createMonitoringRoutes({
       monitors: d.storage.monitors, subscriptions: d.storage.subscriptions, events: d.storage.events,
       getDetail: (s) => d.workstreams.getWorkstreamDetail(s), runPlanNow: (id) => d.workstreamRuntime.runMonitorPlanNow(id),

@@ -22,6 +22,7 @@ export type TaskTrustedOrigin =
   | 'workstream_schedule'
   | 'event_router'
   | 'discovery'
+  | 'mission'
   | 'recovery'
   | 'subtask'
   | 'system';
@@ -32,9 +33,14 @@ export interface TaskCapabilityCeiling {
   readOnly?: boolean;
   denyPlatformWrites?: boolean;
   allowDiscoveryReadOnly?: boolean;
+  ephemeralWorker?: boolean;
   allowedWriteRoots?: string[];
   origin: TaskTrustedOrigin;
   parentTaskId?: string;
+  missionId?: string;
+  missionNodeId?: string;
+  tempRole?: string;
+  delegationDepth?: number;
   workstreamControlRevision?: number;
 }
 
@@ -45,6 +51,11 @@ export interface TaskTrustedContext<TTask = unknown> {
   readOnly?: boolean;
   denyPlatformWrites?: boolean;
   allowDiscoveryReadOnly?: boolean;
+  ephemeralWorker?: boolean;
   allowedWriteRoots?: string[];
+  missionId?: string;
+  missionNodeId?: string;
+  tempRole?: string;
+  delegationDepth?: number;
   persistTask?: (task: TTask) => void;
 }

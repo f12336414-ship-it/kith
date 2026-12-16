@@ -1,6 +1,16 @@
 export const DEFAULT_CHAT_SCOPE = 'main';
 
 const VALID_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const VALID_TEMP_SCOPE_RE = /^tmp:[a-z0-9._-]{1,64}$/i;
+
+export function tempWorkerScopeId(nodeId: string): string {
+  const clean = nodeId.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 60);
+  return clean ? `tmp:${clean}` : DEFAULT_CHAT_SCOPE;
+}
+
+export function isTempScopeId(scopeId?: string): boolean {
+  return typeof scopeId === 'string' && VALID_TEMP_SCOPE_RE.test(scopeId.trim());
+}
 
 export function workstreamScopeId(slug: string): string {
   const clean = slug.trim().replace(/\.md$/i, '').toLowerCase();
@@ -21,6 +31,7 @@ export function normalizeScopeId(raw?: string): string {
   if (!trimmed || trimmed.toLowerCase() === DEFAULT_CHAT_SCOPE) return DEFAULT_CHAT_SCOPE;
   const wsSlug = parseWorkstreamScopeSlug(trimmed);
   if (wsSlug) return `ws:${wsSlug}`;
+  if (isTempScopeId(trimmed)) return trimmed.toLowerCase();
   return DEFAULT_CHAT_SCOPE;
 }
 

@@ -1,6 +1,6 @@
 import { targetsLocalControl } from '../kernel/local-control.js';
 import { RULES, INTERNAL_TOOLS, type ApprovalPolicy, type Rule, type RuleMatch, type PermissionFacts, type InternalToolName } from '../contracts/permissions.js';
-import { evaluateRegisteredMonitor, matchPermissions } from './permission-match.js';
+import { evaluateRegisteredMonitor, isTempWorkerDeniedTool, matchPermissions } from './permission-match.js';
 import { operationTarget, platformId, reserveRule, type ActionLookup } from './permission-target.js';
 import type { PermissionRequest } from '../contracts/types.js';
 import { projectSlug } from '../kernel/project-slug.js';
@@ -138,6 +138,7 @@ export interface PermissionContext {
   limited?: boolean;
   readOnly?: boolean;
   denyPlatformWrites?: boolean;
+  ephemeralWorker?: boolean;
   monitorProbe?: boolean;
   monitorPlatform?: string;
   lookup?: ActionLookup;
@@ -159,7 +160,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   }
   function evaluate(items: { rule: Rule; reason: string }[], effect: boolean, name?: InternalToolName): PermissionVerdict {
     const facts = { ...target, rules: [...new Set(items.map(row => row.rule))],
-      full: ctx.fullWorkstream, limited: ctx.limited, readOnly: ctx.readOnly, denyPlatformWrites: ctx.denyPlatformWrites };
+      full: ctx.fullWorkstream, limited: ctx.limited, readOnly: ctx.readOnly, denyPlatformWrites: ctx.denyPlatformWrites, ephemeralWorker: ctx.ephemeralWorker };
     const match = matchPermissions(facts, ctx.policy);
     const detail = items.find(item => item.rule === match.rule)!.reason;
     return { ...match, facts, effect, detail, reason: match.decision === 'allow' ? null : detail, tool: name };
@@ -172,6 +173,9 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     const entry = INTERNAL_TOOLS[tool];
     const raw = req.rawInput as Record<string, unknown> | undefined;
     let category: Rule = 'category' in entry ? entry.category : entry.access;
+    if (ctx.ephemeralWorker && isTempWorkerDeniedTool(tool)) {
+      return decide('protected', '外包临时工禁止调用账号/通知/监控/记忆/转包工具', tool);
+    }
     if (tool === 'kith_notify_user' && (ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites)) {
       return decide('protected', '只读或探索任务禁止调用通用系统广播通知', tool);
     }

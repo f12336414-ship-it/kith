@@ -142,6 +142,11 @@ export interface KithEventMap {
     slug: string;
     item: WorkstreamActivityItem;
   };
+  'mission.updated': {
+    missionId: string;
+    status: string;
+    summary?: string;
+  };
 }
 
 export type KithEventName = keyof KithEventMap;

@@ -57,6 +57,8 @@ export function intersectCapabilityCeilings(
   const readOnly = Boolean(base.readOnly || narrow.readOnly);
   const denyPlatformWrites = Boolean(base.denyPlatformWrites || narrow.denyPlatformWrites || previewOnly || readOnly);
   const allowDiscoveryReadOnly = Boolean(base.allowDiscoveryReadOnly && (narrow.allowDiscoveryReadOnly ?? true));
+  const ephemeralWorker = Boolean(base.ephemeralWorker || narrow.ephemeralWorker);
+  const delegationDepth = Math.max(base.delegationDepth ?? 0, narrow.delegationDepth ?? 0);
   const allowedWriteRoots = intersectWriteRoots(base.allowedWriteRoots, narrow.allowedWriteRoots);
   return {
     autonomy,
@@ -64,9 +66,14 @@ export function intersectCapabilityCeilings(
     ...(readOnly ? { readOnly: true } : {}),
     ...(denyPlatformWrites ? { denyPlatformWrites: true } : {}),
     ...(allowDiscoveryReadOnly ? { allowDiscoveryReadOnly: true } : {}),
+    ...(ephemeralWorker ? { ephemeralWorker: true } : {}),
+    ...(delegationDepth > 0 ? { delegationDepth } : {}),
     ...(allowedWriteRoots !== undefined ? { allowedWriteRoots } : {}),
     origin: narrow.origin ?? base.origin,
     ...(narrow.parentTaskId ?? base.parentTaskId ? { parentTaskId: narrow.parentTaskId ?? base.parentTaskId } : {}),
+    ...(narrow.missionId ?? base.missionId ? { missionId: narrow.missionId ?? base.missionId } : {}),
+    ...(narrow.missionNodeId ?? base.missionNodeId ? { missionNodeId: narrow.missionNodeId ?? base.missionNodeId } : {}),
+    ...(narrow.tempRole ?? base.tempRole ? { tempRole: narrow.tempRole ?? base.tempRole } : {}),
     ...(narrow.workstreamControlRevision ?? base.workstreamControlRevision !== undefined
       ? { workstreamControlRevision: narrow.workstreamControlRevision ?? base.workstreamControlRevision }
       : {}),

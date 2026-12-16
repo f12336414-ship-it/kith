@@ -25,6 +25,7 @@ export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['auto
   const payload = work || task.kind === 'system-sandbox' || task.kind === 'ops' ? JSON.parse(task.payloadJson || '{}') : {};
   const current = autonomy ? autonomy(scopeId) : payload.autonomy;
   const ceiling = task.capabilityCeiling;
+  const ephemeralWorker = Boolean(ceiling?.ephemeralWorker);
   const previewOnly = Boolean(ceiling?.previewOnly || payload.previewOnly === true);
   const explicitLimit = typeof payload.autonomyLimit === 'string' ? payload.autonomyLimit : undefined;
   let effective = explicitLimit
@@ -33,15 +34,15 @@ export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['auto
   if (ceiling?.autonomy) effective = restrictAutonomy(ceiling.autonomy, effective ?? ceiling.autonomy);
   const wsStatus = scopeId.startsWith('ws:') && scopeId !== 'ws:discovery' ? workstreamStatus?.(scopeId) : undefined;
   const inactive = wsStatus !== undefined && wsStatus !== 'active';
-  const full = !inactive && !previewOnly && !ceiling?.readOnly && (work ? effective === 'full' : Boolean(scopeId !== 'main' && autonomy && effective === 'full'));
+  const full = !ephemeralWorker && !inactive && !previewOnly && !ceiling?.readOnly && (work ? effective === 'full' : Boolean(scopeId !== 'main' && autonomy && effective === 'full'));
   const readOnly = Boolean(ceiling?.readOnly || payload.recoveryMode === 'reconcile_readonly' || inactive);
-  const denyPlatformWrites = Boolean(previewOnly || readOnly || ceiling?.denyPlatformWrites || inactive);
+  const denyPlatformWrites = Boolean(ephemeralWorker || previewOnly || readOnly || ceiling?.denyPlatformWrites || inactive);
   const monitorPlatform = typeof payload.monitorPlatform === 'string' && payload.monitorPlatform.trim()
     ? payload.monitorPlatform.trim()
     : undefined;
   return {
-    scopeId, fullWorkstream: full, limited: inactive || previewOnly || (work ? !full : scopeId !== 'main' && effective !== 'full'),
-    readOnly, denyPlatformWrites,
+    scopeId, fullWorkstream: full, limited: ephemeralWorker || inactive || previewOnly || (work ? !full : scopeId !== 'main' && effective !== 'full'),
+    readOnly, denyPlatformWrites, ephemeralWorker,
     monitorProbe: task.kind === 'system-sandbox' && payload.systemSource === 'monitor',
     monitorPlatform,
   };

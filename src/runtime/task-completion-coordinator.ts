@@ -13,6 +13,8 @@ export interface TaskCompletionCoordinatorDeps {
   sendSystemFollowup: (prompt: string, historyContent: string, receipt: TaskReceipt) => Promise<unknown>;
   deliverFallback: (receipt: TaskReceipt, rawOutput?: string) => void;
   notifyCompleted?: (task: TaskRecord, receipt: TaskReceipt, replyText?: string) => void;
+  handleMissionCompleted?: (task: TaskRecord, receipt: TaskReceipt, rawOutput?: string) => boolean;
+  handleMissionNonTerminal?: (taskId: string, status: 'needs_human_check' | 'cancelled') => boolean;
   onTaskFinished?: () => void;
   maxConsecutiveAutoTurns?: number;
 }
@@ -28,7 +30,7 @@ function readOriginScope(task?: TaskRecord | null): string | undefined {
 /** Filter out internal workstream, discovery, and preview-only tasks from global completion broadcasts. */
 export function shouldBroadcastTaskCompletion(task: TaskRecord | undefined, receipt: TaskReceipt): boolean {
   if (!task) return false;
-  if (task.kind === 'workstream-step') return false;
+  if (task.kind === 'workstream-step' || task.kind === 'temp-worker' || task.kind === 'mission-step') return false;
   if (receipt.scopeId === 'ws:discovery' || task.scopeId === 'ws:discovery') return false;
   if (task.kind.startsWith('discovery-')) return false;
   if (task.capabilityCeiling?.previewOnly === true) return false;
@@ -140,6 +142,7 @@ export class TaskCompletionCoordinator {
     try { task = this.deps.outbox.getById(taskId); }
     catch { return; }
     if (!shouldDeliverLifecycleNotice(task)) return;
+    if (this.deps.handleMissionNonTerminal?.(taskId, status)) { this.notifiedExits.add(key); return; }
     if (status === 'cancelled' && /自动清理过期中断任务|已清理中断状态/.test(task.receipt?.summary ?? '')) return;
     this.notifiedExits.add(key);
     if (this.notifiedExits.size > 200) {
@@ -223,9 +226,10 @@ export class TaskCompletionCoordinator {
         }
       }
     };
-    const deliver = (worker?: TaskRecord) => {
+    const deliver = (worker?: TaskRecord, mission?: boolean) => {
       try {
         const body = settle();
+        if (mission && task && this.deps.handleMissionCompleted?.(task, receipt, body)) { ack(); return; }
         if (worker) this.deps.deliverWorkerReceipt(worker, receipt, body);
         else {
           this.deps.deliverFallback(replyReceipt, body);
@@ -239,6 +243,9 @@ export class TaskCompletionCoordinator {
       }
     };
     if (task?.kind === 'workstream-step') return deliver(task);
+    if (task && (task.kind === 'temp-worker' || task.kind === 'mission-step') && this.deps.handleMissionCompleted) {
+      return deliver(undefined, true);
+    }
     if (originScope && receipt.scopeId && originScope !== receipt.scopeId) {
       try { this.deps.recordScopeMirror?.(receipt, rawOutput); }
       catch (err) {

@@ -29,7 +29,7 @@ import type {
 } from './types.js';
 
 export interface ToolParamField {
-  type: 'string' | 'number' | 'boolean' | 'enum' | 'record' | 'string_array';
+  type: 'string' | 'number' | 'boolean' | 'enum' | 'record' | 'string_array' | 'record_array';
   description?: string;
   optional?: boolean;
   min?: number;

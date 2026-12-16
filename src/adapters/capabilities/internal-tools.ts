@@ -8,6 +8,7 @@ import { createActionToolSpecs } from './action-tools.js';
 import { createContextToolSpecs } from './context-tools.js';
 import { createDiscoveryToolSpecs } from './discovery-tools.js';
 import { createEmailToolSpecs } from './email-tools.js';
+import { createMissionToolSpecs } from './mission-tools.js';
 import { createMonitoringToolSpecs } from './monitoring-tools.js';
 
 export type { InternalToolSpec };
@@ -34,6 +35,8 @@ function fieldToZod(field: ToolParamField): z.ZodTypeAny {
     let item = z.string();
     if (field.min !== undefined) item = item.min(field.min);
     schema = z.array(item);
+  } else if (field.type === 'record_array') {
+    schema = z.array(z.record(z.string(), z.unknown()));
   } else {
     schema = z.record(z.string(), z.unknown());
   }
@@ -268,6 +271,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
   specs.push(...createActionToolSpecs(handlers, defineTool));
   specs.push(...createMonitoringToolSpecs(handlers, defineTool));
   specs.push(...createDiscoveryToolSpecs(handlers, defineTool, runtime?.proxyUrl));
+  specs.push(...createMissionToolSpecs(handlers, defineTool));
   if (handlers.notifyUser) {
     const notifyUser = handlers.notifyUser;
     specs.push(defineTool('kith_notify_user', 'Send a concise proactive QQ/IM notification and main-chat update ONLY after verified external outcomes or blockers (max 2 per task). Never include secrets.', {

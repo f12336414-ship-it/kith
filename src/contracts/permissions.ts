@@ -12,6 +12,11 @@ export const INTERNAL_TOOLS = {
   kith_dispatch_task: sharedAction,
   kith_inspect_task: sharedRead,
   kith_cancel_task: sharedAction,
+  kith_mission_create: sharedAction,
+  kith_mission_status: sharedRead,
+  kith_mission_cancel: sharedAction,
+  kith_summon_temp_worker: taskAction,
+  kith_promote_temp_role: sharedAction,
   kith_read_skill: sharedRead,
   kith_save_skill: { ...taskWrite, category: 'skill' },
   kith_schedule_wakeup: sharedAction,
@@ -136,6 +141,7 @@ export interface PermissionFacts extends RuleTarget {
   limited?: boolean;
   readOnly?: boolean;
   denyPlatformWrites?: boolean;
+  ephemeralWorker?: boolean;
 }
 export interface RuleMatch {
   rule: Rule;

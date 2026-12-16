@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   ApprovalRepo, ArchivePort, ArtifactStorePort, DiscoveryRepo, EvolutionRepo, EventInboxRepo, EventSubscriptionRepo,
-  ExternalActionRepo, MaintenancePort, MemoryIndexRepo, MessageRepo, MonitorPlanRepo, ProactiveRepo,
+  ExternalActionRepo, MaintenancePort, MemoryIndexRepo, MessageRepo, MissionRepo, MonitorPlanRepo, ProactiveRepo,
   ResourceLockRepo, SchedulerControlRepo, TaskRepo, UsageRepo, WorkstreamRepo, WorkstreamScheduleRepo,
 } from '../../contracts/ports.js';
 import { SqliteArchive } from './sqlite-archive.js';
@@ -25,6 +25,7 @@ import { SqlitePermissionJournal } from './sqlite-permission-journal.js';
 import { SqliteUsageStore } from './sqlite-usage-store.js';
 import { SqliteWorkstreamSchedule } from './sqlite-workstream-schedule.js';
 import { SqliteWorkstreamStore } from './sqlite-workstream-store.js';
+import { SqliteMissionStore } from './sqlite-mission-store.js';
 
 export interface SqliteStorageBundle {
   messages: MessageRepo;
@@ -43,6 +44,7 @@ export interface SqliteStorageBundle {
   subscriptions: EventSubscriptionRepo;
   events: EventInboxRepo;
   discovery: DiscoveryRepo;
+  missions: MissionRepo;
   artifacts: ArtifactStorePort;
   archive: ArchivePort;
   maintenance: MaintenancePort;
@@ -134,6 +136,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     subscriptions: monitorStore,
     events: eventStore,
     discovery: new SqliteDiscoveryStore(db),
+    missions: new SqliteMissionStore(db),
     artifacts,
     archive,
     maintenance,

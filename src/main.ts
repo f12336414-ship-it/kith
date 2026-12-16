@@ -51,6 +51,8 @@ import { DiscoveryService } from './runtime/discovery-service.js'; import { buil
 import { DoctorService } from './runtime/doctor.js'; import { ExternalActionGuard } from './runtime/external-action-guard.js';
 import { createInternalToolHandlers } from './runtime/internal-tool-handlers.js';
 import { LoginPromptManager } from './runtime/login-prompt-manager.js'; import { LoginResumeCoordinator } from './runtime/login-resume-coordinator.js';
+import { MissionOrchestrator } from './runtime/mission-orchestrator.js'; import { MissionPromotionService } from './runtime/mission-promotion.js';
+import { createMissionToolHandlers } from './runtime/mission-tool-handlers.js';
 import { ProactiveEngine } from './runtime/proactive.js'; import { ResourceLockManager } from './runtime/resource-lock.js';
 import { PermissionReview } from './runtime/permission-review.js';
 import { TaskApprovalGate } from './runtime/task-approval-gate.js';
@@ -129,6 +131,8 @@ async function bootstrap(): Promise<void> {
   );
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
+  const missions = new MissionOrchestrator({ workspaceDir: WORKSPACE_DIR, missionRepo: storage.missions, tasks, cancelTask: (id, caller) => taskLane.cancelTask(id, caller), workstreams: storage.workstreams, messageRepo: storage.messages, proactive, eventBus, schedulerControl: storage.schedulerControl, invalidateChatScope: (s) => invalidateChatScope?.(s), ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }) });
+  const missionPromotion = new MissionPromotionService({ missionRepo: storage.missions, workstreamRepo: storage.workstreams, workstreams, memory, messageRepo: storage.messages, proactive, eventBus, invalidateChatScope: (s) => invalidateChatScope?.(s) });
   const discovery = new DiscoveryService({
     repo: storage.discovery,
     getSettings: () => settings.get().discovery ?? DEFAULT_DISCOVERY_SETTINGS,
@@ -147,6 +151,7 @@ async function bootstrap(): Promise<void> {
       email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions,
       discoveryRepo: storage.discovery, discoveryFeedback: (i, _ctx) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'kith' }) }),
       recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
+      missionHandlers: createMissionToolHandlers(missions, missionPromotion, (ctx) => ctx?.taskId ? (tasks.inspectTask(ctx.taskId)?.scopeId ?? 'main') : workstreams ? (chatContext.getActiveWorkstreamSlug() ? `ws:${chatContext.getActiveWorkstreamSlug()}` : 'main') : 'main'),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     }),
     { workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier, proxyUrl: () => settings.get().network.proxyUrl, run: (id, tool, input, fn) => approvalGate.runTaskTool(id, tool, input, fn) },
@@ -185,6 +190,8 @@ async function bootstrap(): Promise<void> {
       workstreamRuntime.onTaskCompleted(task, receipt, raw);
     },
     onReceiptSettled: (receipt, raw, payloadJson) => { discovery.onTaskCompleted(receipt, raw, payloadJson); },
+    handleMissionCompleted: (task, receipt, raw) => missions.onTaskSettled(task, receipt, raw),
+    handleMissionNonTerminal: (taskId, status) => missions.onTaskNonTerminal(taskId, status),
     recordScopeMirror: (receipt, raw) => { const s = chatContext.recordTaskReceiptToScope(receipt, raw); if (s) chatLane.invalidateScope(s); },
     onTaskFinished: () => localTools.invalidate(),
     sendSystemFollowup: (prompt, historyContent, { scopeId, taskId }) => chatLane.sendMessage(prompt, { scopeId, taskId, systemTrigger: true, historyContent }),
@@ -205,7 +212,7 @@ async function bootstrap(): Promise<void> {
   });
   const taskLane = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
-    schedulerControl: storage.schedulerControl, onResume: () => workstreamRuntime.resumeScheduling(),
+    schedulerControl: storage.schedulerControl, onResume: () => { workstreamRuntime.resumeScheduling(); missions.reconcileOnStartup(); },
     launchProfile: async name => {
       const l = browsers.get(name);
       if (!await l.ensureRunning()) throw new Error('独立浏览器未就绪，请核对档案和本机桥接服务'); return l.cdpUrl;
@@ -221,6 +228,7 @@ async function bootstrap(): Promise<void> {
     getLocalToolsSummary: () => localTools.formatSummary(),
   });
   workstreamRuntime.start(); workstreamRuntime.recoverInterruptedOnStartup();
+  missions.reconcileOnStartup();
   taskCompletion.start(); taskLane.kick();
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); }); signalWatcher.start();
@@ -230,7 +238,7 @@ async function bootstrap(): Promise<void> {
     routes, storage, settings, secrets, memory, skillLoader, localTools, externalMcps, billing, evolution,
     proactive, doctor, backup, observability, observabilityUi, authService, models, review, discovery,
     chatLane, taskLane, tasks, approvalGate, locks, workstreams, workstreamActivity, workstreamRuntime,
-    loginPrompts, emailService, browserCoordinator, browserLauncher, forScope, signalWatcher,
+    missions, missionPromotion, loginPrompts, emailService, browserCoordinator, browserLauncher, forScope, signalWatcher,
     qqBotChannel, qqQrBind, weixinChannel,
   });
   ready = true; await Promise.all([qqBotChannel.start(), weixinChannel.start()]);

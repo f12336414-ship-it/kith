@@ -1,7 +1,7 @@
 import type { ModelChoice, ModelPin } from '../contracts/model-types.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { projectSlug as canonicalSlug } from '../kernel/project-slug.js';
-import { normalizeScopeId, parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
+import { isTempScopeId, normalizeScopeId, parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { ApprovalRepo, SchedulerControlRepo, TaskRepo, WorkstreamRepo } from '../contracts/ports.js';
 import type { TaskCapabilityCeiling, TaskTrustedContext, TaskTrustedOrigin } from '../contracts/task-control-types.js';
@@ -111,6 +111,9 @@ export class TaskStoreService {
     const parent = trusted?.parentTaskId ? this.taskRepo.getById(trusted.parentTaskId) : null;
     if (trusted?.parentTaskId && !parent) throw Object.assign(new Error('父任务不存在，拒绝委派'), { code: 'TASK_CONFLICT' });
     if (origin === 'subtask' && parent) {
+      if (parent.capabilityCeiling?.ephemeralWorker || (parent.capabilityCeiling?.delegationDepth ?? 0) >= 1) {
+        throw Object.assign(new Error('外包临时工禁止二次转包或派发子任务'), { code: 'TASK_CONFLICT' });
+      }
       if (parent.scopeId === 'ws:discovery' && scopeId !== 'ws:discovery') {
         throw Object.assign(new Error('探索工位子任务禁止跨工位升级执行'), { code: 'TASK_CONFLICT' });
       }
@@ -120,6 +123,9 @@ export class TaskStoreService {
       if (parent.capabilityCeiling?.previewOnly && scopeId !== parent.scopeId) {
         throw Object.assign(new Error('仅预览子任务禁止扩大作用域'), { code: 'TASK_CONFLICT' });
       }
+    }
+    if (isTempScopeId(scopeId) && (!trusted?.ephemeralWorker || origin !== 'mission')) {
+      throw Object.assign(new Error('临时外包作用域仅允许通过协作编排器签发'), { code: 'TASK_CONFLICT' });
     }
 
     const ceiling = this.buildCapabilityCeiling(scopeId, projectSlug ?? null, origin, mergedPayload, trusted, parent);
@@ -196,7 +202,19 @@ export class TaskStoreService {
     parent?: TaskRecord | null,
   ): TaskCapabilityCeiling {
     let base: TaskCapabilityCeiling;
-    if (scopeId === 'ws:discovery') {
+    if (isTempScopeId(scopeId)) {
+      base = {
+        autonomy: 'manual',
+        ephemeralWorker: true,
+        denyPlatformWrites: true,
+        allowedWriteRoots: trusted?.allowedWriteRoots ?? [],
+        origin,
+        missionId: trusted?.missionId,
+        missionNodeId: trusted?.missionNodeId,
+        tempRole: trusted?.tempRole,
+        delegationDepth: trusted?.delegationDepth ?? 1,
+      };
+    } else if (scopeId === 'ws:discovery') {
       const allowed = origin === 'discovery' || origin === 'recovery' || isUserInitiatedOrigin(origin) || (origin === 'subtask' && parent?.scopeId === 'ws:discovery');
       if (!allowed) throw Object.assign(new Error('无权访问探索工位只读范围'), { code: 'TASK_CONFLICT' });
       base = { autonomy: 'manual', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true, origin };
@@ -208,7 +226,7 @@ export class TaskStoreService {
           throw Object.assign(new Error(`工位当前状态为 ${ws.status}，已拒绝新任务`), { code: 'TASK_CONFLICT' });
         }
         const readOnlyRecovery = mergedPayload.recoveryMode === 'reconcile_readonly';
-        if (ws.autonomy === 'manual' && !isUserInitiatedOrigin(origin) && !readOnlyRecovery && origin !== 'subtask') {
+        if (ws.autonomy === 'manual' && !isUserInitiatedOrigin(origin) && !readOnlyRecovery && origin !== 'subtask' && origin !== 'mission') {
           throw Object.assign(new Error('手动模式工位仅允许明确本人指令启动'), { code: 'TASK_CONFLICT' });
         }
         const requestedAutonomy = mergedPayload.autonomyLimit ?? mergedPayload.autonomy;
@@ -232,7 +250,10 @@ export class TaskStoreService {
       origin, parentTaskId: trusted?.parentTaskId,
       previewOnly: trusted?.previewOnly ?? (mergedPayload.previewOnly === true ? true : undefined),
       readOnly: trusted?.readOnly, denyPlatformWrites: trusted?.denyPlatformWrites,
-      allowDiscoveryReadOnly: trusted?.allowDiscoveryReadOnly, allowedWriteRoots: trusted?.allowedWriteRoots,
+      allowDiscoveryReadOnly: trusted?.allowDiscoveryReadOnly, ephemeralWorker: trusted?.ephemeralWorker,
+      allowedWriteRoots: trusted?.allowedWriteRoots,
+      missionId: trusted?.missionId, missionNodeId: trusted?.missionNodeId,
+      tempRole: trusted?.tempRole, delegationDepth: trusted?.delegationDepth,
     };
     const merged = intersectCapabilityCeilings(base, narrow);
     return parent?.capabilityCeiling ? intersectCapabilityCeilings(parent.capabilityCeiling, merged) : merged;

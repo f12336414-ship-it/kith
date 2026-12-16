@@ -39,6 +39,9 @@ function fieldToJsonSchema(field: ToolParamField): JSONSchema7 {
   } else if (field.type === 'string_array') {
     base.type = 'array';
     base.items = field.min !== undefined ? { type: 'string', minLength: field.min } : { type: 'string' };
+  } else if (field.type === 'record_array') {
+    base.type = 'array';
+    base.items = { type: 'object', additionalProperties: true };
   } else {
     base.type = 'object';
     base.additionalProperties = true;

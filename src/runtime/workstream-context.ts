@@ -56,7 +56,7 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
     if (!ws || ws.status === 'done' || ws.status === 'archived') return 'cancel';
     if (ws.status !== 'active') return 'defer';
     const ceiling = task.capabilityCeiling;
-    const userOrig = task.originKind === 'user_web' || task.originKind === 'user_im' || task.originKind === 'user_chat';
+    const userOrig = task.originKind === 'user_web' || task.originKind === 'user_im' || task.originKind === 'user_chat' || task.originKind === 'mission';
     if (ws.autonomy === 'manual' && !userOrig && !ceiling?.readOnly && !ceiling?.previewOnly) return 'cancel';
     return ceiling?.readOnly ? { ...task, sideEffect: false } : task;
   }
@@ -87,6 +87,31 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
 }
 
 export function workerInstructions(task: TaskRecord, payload: Record<string, unknown>, deps: StepContextDeps): string[] {
+  if (task.capabilityCeiling?.ephemeralWorker || task.kind === 'temp-worker') {
+    const upstream = Array.isArray(payload.upstreamDeliverables) && payload.upstreamDeliverables.length > 0
+      ? `Upstream deliverables:\n${JSON.stringify(payload.upstreamDeliverables)}`
+      : null;
+    return [
+      `Ephemeral Outsourced Specialist Role: "${task.capabilityCeiling?.tempRole ?? payload.tempRole ?? 'specialist'}" (one-off worker, physically isolated from external accounts & long-term memory).`,
+      `Write all deliverables strictly inside "${String(payload.deliverableDir ?? '')}" and run any isolated shell/code/test commands inside L2 sandbox workDir "${String(payload.sandboxDir ?? '')}".`,
+      'Never attempt to access secrets, browser cookies, external publishing, emails, IM broadcast, or persistent memory/lessons. End with a clear structured summary and exact output file paths.',
+      ...(payload.previousError ? [`Previous attempt failed: ${String(payload.previousError)}. Fix the root cause cleanly.`] : []),
+      ...(upstream ? [upstream] : []),
+    ];
+  }
+  if (task.kind === 'mission-step') {
+    const slug = parseWorkstreamScopeSlug(task.scopeId);
+    const ws = slug ? deps.workstreams?.getWorkContext(slug) : null;
+    const upstream = Array.isArray(payload.upstreamDeliverables) && payload.upstreamDeliverables.length > 0
+      ? `Upstream deliverables:\n${JSON.stringify(payload.upstreamDeliverables)}`
+      : null;
+    return [
+      ...(ws ? [formatWorkstreamHeader(ws)] : []),
+      `Collaborative Mission Step [${String(payload.nodeKey ?? '')}]: ${String(payload.objective ?? task.title)}`,
+      ...(payload.previousError ? [`Previous attempt failed: ${String(payload.previousError)}. Fix the root cause cleanly.`] : []),
+      ...(upstream ? [upstream] : []),
+    ];
+  }
   if (task.kind !== 'workstream-step') return [];
   const scopeId = task.scopeId;
   const slug = parseWorkstreamScopeSlug(scopeId);

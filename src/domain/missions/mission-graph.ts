@@ -1,0 +1,174 @@
+import {
+  DEFAULT_MAX_MISSION_NODES,
+  DEFAULT_MAX_NODE_RETRIES,
+  type CreateMissionInput,
+  type MissionNodeInput,
+  type MissionNodeRecord,
+  type MissionStatus,
+} from '../../contracts/mission-types.js';
+import { projectSlug } from '../../kernel/project-slug.js';
+
+const NODE_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export interface NormalizedMissionStep {
+  nodeKey: string;
+  title: string;
+  objective: string;
+  workerType: 'workstream' | 'temp';
+  targetSlug?: string;
+  tempRole?: string;
+  dependsOn: string[];
+  maxRetries: number;
+}
+
+export interface UpstreamDeliverable {
+  nodeKey: string;
+  title: string;
+  workerType: 'workstream' | 'temp';
+  owner: string;
+  summary: string;
+  artifacts: string[];
+}
+
+export function normalizeRoleSlug(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return cleaned || 'temp-specialist';
+}
+
+function clampRetries(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.min(DEFAULT_MAX_NODE_RETRIES, Math.trunc(value)));
+}
+
+function normalizeStep(raw: MissionNodeInput, defaultRetries: number): NormalizedMissionStep {
+  const nodeKey = raw.nodeKey.trim().toLowerCase();
+  if (!NODE_KEY_RE.test(nodeKey)) {
+    throw new Error(`Invalid mission nodeKey "${raw.nodeKey}": expected [a-z0-9][a-z0-9_-]{0,31}`);
+  }
+  const title = raw.title.trim();
+  const objective = raw.objective.trim();
+  if (!title || !objective) {
+    throw new Error(`Mission step "${nodeKey}" requires non-empty title and objective`);
+  }
+  if (raw.workerType !== 'workstream' && raw.workerType !== 'temp') {
+    throw new Error(`Mission step "${nodeKey}" has invalid workerType`);
+  }
+  let targetSlug: string | undefined;
+  let tempRole: string | undefined;
+  if (raw.workerType === 'workstream') {
+    const slugRaw = raw.targetSlug?.trim() ?? '';
+    if (!slugRaw) throw new Error(`Workstream step "${nodeKey}" requires targetSlug`);
+    targetSlug = projectSlug(slugRaw);
+  } else {
+    const roleRaw = raw.tempRole?.trim() ?? '';
+    if (!roleRaw) throw new Error(`Temp worker step "${nodeKey}" requires tempRole`);
+    tempRole = normalizeRoleSlug(roleRaw);
+  }
+  const dependsOn = [...new Set((raw.dependsOn ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean))];
+  return {
+    nodeKey,
+    title,
+    objective,
+    workerType: raw.workerType,
+    targetSlug,
+    tempRole,
+    dependsOn,
+    maxRetries: clampRetries(raw.maxRetries, defaultRetries),
+  };
+}
+
+export function validateMissionPlan(
+  input: CreateMissionInput,
+  maxNodes = DEFAULT_MAX_MISSION_NODES,
+): { title: string; goal: string; maxRetries: number; steps: NormalizedMissionStep[] } {
+  const title = input.title.trim();
+  const goal = input.goal.trim();
+  if (!title || !goal) throw new Error('Mission requires non-empty title and goal');
+  if (!Array.isArray(input.steps) || input.steps.length === 0) {
+    throw new Error('Mission requires at least one step');
+  }
+  if (input.steps.length > maxNodes) {
+    throw new Error(`Mission exceeds limit of ${maxNodes} steps (got ${input.steps.length})`);
+  }
+  const maxRetries = clampRetries(input.maxRetries, DEFAULT_MAX_NODE_RETRIES);
+  const steps = input.steps.map((s) => normalizeStep(s, maxRetries));
+  const byKey = new Map<string, NormalizedMissionStep>();
+  for (const step of steps) {
+    if (byKey.has(step.nodeKey)) throw new Error(`Duplicate mission nodeKey: ${step.nodeKey}`);
+    byKey.set(step.nodeKey, step);
+  }
+  const inDegree = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const step of steps) {
+    inDegree.set(step.nodeKey, step.dependsOn.length);
+    for (const dep of step.dependsOn) {
+      if (dep === step.nodeKey) throw new Error(`Mission step "${step.nodeKey}" cannot depend on itself`);
+      if (!byKey.has(dep)) throw new Error(`Mission step "${step.nodeKey}" references unknown dependency "${dep}"`);
+      const list = dependents.get(dep) ?? [];
+      list.push(step.nodeKey);
+      dependents.set(dep, list);
+    }
+  }
+  const queue = steps.filter((s) => (inDegree.get(s.nodeKey) ?? 0) === 0).map((s) => s.nodeKey);
+  let visited = 0;
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    visited += 1;
+    for (const next of dependents.get(cur) ?? []) {
+      const deg = (inDegree.get(next) ?? 0) - 1;
+      inDegree.set(next, deg);
+      if (deg === 0) queue.push(next);
+    }
+  }
+  if (visited !== steps.length) {
+    throw new Error('Mission dependency graph contains a cycle');
+  }
+  return { title, goal, maxRetries, steps };
+}
+
+export function findReadyNodes(nodes: readonly MissionNodeRecord[]): MissionNodeRecord[] {
+  const statusByKey = new Map(nodes.map((n) => [n.nodeKey, n.status]));
+  return nodes.filter((node) => {
+    if (node.status !== 'pending') return false;
+    return node.dependsOn.every((dep) => statusByKey.get(dep) === 'done');
+  });
+}
+
+export function evaluateMissionState(nodes: readonly MissionNodeRecord[]): Extract<MissionStatus, 'active' | 'done' | 'failed' | 'cancelled'> {
+  if (nodes.length === 0) return 'done';
+  if (nodes.every((n) => n.status === 'cancelled')) return 'cancelled';
+  if (nodes.some((n) => n.status === 'done') && nodes.every((n) => n.status === 'done' || n.status === 'skipped')) {
+    return 'done';
+  }
+  const hasRunning = nodes.some((n) => n.status === 'running');
+  if (!hasRunning && nodes.some((n) => n.status === 'failed')) {
+    return 'failed';
+  }
+  return 'active';
+}
+
+export function buildUpstreamDeliverables(
+  node: MissionNodeRecord,
+  allNodes: readonly MissionNodeRecord[],
+): UpstreamDeliverable[] {
+  const byKey = new Map(allNodes.map((n) => [n.nodeKey, n]));
+  const deliverables: UpstreamDeliverable[] = [];
+  for (const depKey of node.dependsOn) {
+    const dep = byKey.get(depKey);
+    if (!dep || dep.status !== 'done') continue;
+    deliverables.push({
+      nodeKey: dep.nodeKey,
+      title: dep.title,
+      workerType: dep.workerType,
+      owner: dep.workerType === 'workstream' ? `ws:${dep.targetSlug}` : `temp:${dep.tempRole}`,
+      summary: (dep.outputSummary ?? '').slice(0, 2000),
+      artifacts: [...dep.outputArtifacts],
+    });
+  }
+  return deliverables;
+}

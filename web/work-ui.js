@@ -2,6 +2,7 @@ import { localWakeValue, wakeChange } from './work-time.js';
 import { modelExecutionLabel } from './model-execution.js';
 import { ICONS } from './icons.js';
 import { escapeHtml } from './markdown.js';
+import { initMissionsUi } from './missions-ui.js';
 import { MOOD_PALETTE, classifyWorkerMood, renderEmptyDeskSvg, renderHumanDeskScene } from './office-desk-scene.js';
 
 const RUN_STATUS_LABELS = { queued: '排队中', running: '执行中', waiting_approval: '等待确认', needs_human_check: '需人工确认', done: '已完成', failed: '执行失败', cancelled: '已取消' };
@@ -49,13 +50,14 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
   let editingRevision;
   let originalWake = '';
 
-  const tabs = [$('work-tab-streams'), $('work-tab-runs')];
-  const panels = { streams: $('work-panel-streams'), runs: $('work-panel-runs') };
+  const tabs = [$('work-tab-streams'), $('work-tab-missions'), $('work-tab-runs')];
+  const tabKeys = ['streams', 'missions', 'runs'];
+  const panels = { streams: $('work-panel-streams'), missions: $('work-panel-missions'), runs: $('work-panel-runs') };
 
   const selectTab = (name, focusTab = false) => {
-    activeTab = name === 'runs' ? 'runs' : 'streams';
+    activeTab = tabKeys.includes(name) ? name : 'streams';
     for (const [key, panel] of Object.entries(panels)) {
-      const tab = tabs[key === 'streams' ? 0 : 1];
+      const tab = tabs[tabKeys.indexOf(key)];
       const selected = key === activeTab;
       tab.ariaSelected = String(selected);
       tab.toggleAttribute('focusgroupstart', selected);
@@ -72,7 +74,7 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
   };
 
   for (const [idx, tab] of tabs.entries()) {
-    const key = idx === 0 ? 'streams' : 'runs';
+    const key = tabKeys[idx];
     tab.addEventListener('click', () => selectTab(key));
     tab.addEventListener('focus', () => selectTab(key));
   }
@@ -81,8 +83,8 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     tabs.forEach((tab, idx) => {
       tab.tabIndex = idx === 0 ? 0 : -1;
       tab.addEventListener('keydown', (e) => {
-        const nextIdx = (e.key === 'ArrowRight' || e.key === 'ArrowLeft') ? (idx + 1) % 2 : e.key === 'Home' ? 0 : e.key === 'End' ? 1 : -1;
-        if (nextIdx >= 0) { e.preventDefault(); selectTab(nextIdx === 0 ? 'streams' : 'runs', true); }
+        const nextIdx = e.key === 'ArrowRight' ? (idx + 1) % tabs.length : e.key === 'ArrowLeft' ? (idx + tabs.length - 1) % tabs.length : e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : -1;
+        if (nextIdx >= 0) { e.preventDefault(); selectTab(tabKeys[nextIdx], true); }
       });
     });
   }
@@ -288,8 +290,10 @@ export function initWorkView({ api, showToast, openPreview, onAfterMemoryChange,
     }));
   };
 
+  const missionsUi = initMissionsUi({ api, showToast, openPreview, onPromoted: async () => { await refresh(); await onAfterMemoryChange?.(); } });
+
   async function refresh() {
-    const [wsRes, taskRes] = await Promise.all([api('/api/workstreams'), api('/api/tasks')]);
+    const [wsRes, taskRes] = await Promise.all([api('/api/workstreams'), api('/api/tasks'), missionsUi.refresh()]);
     latestWorkstreams = wsRes.workstreams || [];
     latestTasks = taskRes.tasks || [];
     renderWorkstreams();

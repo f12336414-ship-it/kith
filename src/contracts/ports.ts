@@ -13,6 +13,7 @@ export * from './external-action-types.js';
 export * from './monitoring-types.js';
 export * from './discovery-types.js';
 export * from './discovery-repo.js';
+export * from './mission-types.js';
 export * from './runtime-ports.js';
 export * from './repo-ports.js';
 
@@ -198,6 +199,11 @@ export interface InternalToolHandlers {
   discoveryDetail?: (input: { discoveryId: string }) => Promise<import('./discovery-types.js').DiscoveryDetail | null>;
   discoverySave?: (input: import('./discovery-types.js').UpsertDiscoveryResearchInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; discovery: import('./discovery-types.js').DiscoveryRecord | null }>;
   discoveryFeedback?: (input: { discoveryId?: string; kind: import('./discovery-types.js').DiscoveryFeedbackKind; note?: string; sourceKey?: string; scope?: import('./discovery-types.js').DiscoveryFeedbackScope }, context?: ToolExecutionContext) => Promise<{ ok: boolean; feedback: import('./discovery-types.js').DiscoveryFeedbackRecord }>;
+  missionCreate?: (input: import('./mission-types.js').CreateMissionInput, context?: ToolExecutionContext) => Promise<import('./mission-types.js').MissionDetailRecord>;
+  missionStatus?: (input: { missionId?: string; limit?: number }) => Promise<import('./mission-types.js').MissionDetailRecord | { missions: import('./mission-types.js').MissionRecord[]; tempRoles: import('./mission-types.js').TempRoleStatsRecord[] } | null>;
+  missionCancel?: (input: { missionId: string; reason?: string }, context?: ToolExecutionContext) => Promise<{ ok: boolean; mission: import('./mission-types.js').MissionRecord | null }>;
+  summonTempWorker?: (input: import('./mission-types.js').SummonTempWorkerInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; missionId: string; nodeId: string; taskId: string; deliverableDir: string }>;
+  promoteTempRole?: (input: import('./mission-types.js').PromoteTempRoleInput, context?: ToolExecutionContext) => Promise<import('./mission-types.js').PromoteTempRoleResult>;
 }
 
 export interface CapabilityServerPort {

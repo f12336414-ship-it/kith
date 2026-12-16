@@ -23,7 +23,7 @@ import { workstreamScopeId } from '../contracts/context-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import type { PlatformStep } from '../contracts/types.js';
 import type { ExternalActionGuard } from './external-action-guard.js';
-import { resolveSafeSandboxWorkDir } from './permission-paths.js';
+import { resolveTaskSandboxWorkDir } from './mission-tool-handlers.js';
 import { resolveMonitorCommand } from './workstream-protocol.js';
 import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
 
@@ -46,6 +46,7 @@ export interface ToolHandlerDeps {
   subscriptionRepo?: EventSubscriptionRepo;
   discoveryRepo?: DiscoveryRepo;
   discoveryFeedback?: InternalToolHandlers['discoveryFeedback'];
+  missionHandlers?: Partial<Pick<InternalToolHandlers, 'missionCreate' | 'missionStatus' | 'missionCancel' | 'summonTempWorker' | 'promoteTempRole'>>;
   recordChatNotice?: (scopeId: string, text: string) => void;
   getActiveWorkstreamSlug?: () => string | undefined;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
@@ -178,7 +179,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     inspectTask: async (taskId) => deps.tasks.inspectTask(taskId),
     cancelTask: (taskId, ctx) => deps.cancelTask(taskId, ctx?.taskId),
     sandboxExec: async (req, ctx) => {
-      const safeDir = resolveSafeSandboxWorkDir(deps.workspaceDir, req.workDir, 'sandbox/tool-exec');
+      const safeDir = resolveTaskSandboxWorkDir(deps.workspaceDir, req.workDir, ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId) : null);
       return authorized(ctx, 'kith_sandbox_exec', req, (signal) => deps.sandbox.exec({
         ...req, workDir: safeDir, workspaceRoot: deps.workspaceDir, signal,
       }));
@@ -289,5 +290,6 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
         }
       : {}),
     ...(deps.discoveryRepo ? createDiscoveryToolHandlers(deps.discoveryRepo, scope, deps.discoveryFeedback) : {}),
+    ...(deps.missionHandlers ?? {}),
   };
 }

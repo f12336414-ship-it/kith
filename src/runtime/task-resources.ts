@@ -59,7 +59,7 @@ export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts &
   const payload = JSON.parse(task.payloadJson);
   const keys = new Set(task.resourceKeys?.length ? task.resourceKeys : task.queueProfile === 'heavy' ? ['gpu:default'] : []);
   const tags = resolveTaskMcpTags(task, payload);
-  if (task.kind === 'system-sandbox' || typeof payload.sandboxCommand === 'string' ||
+  if (task.kind === 'system-sandbox' || task.capabilityCeiling?.ephemeralWorker === true || typeof payload.sandboxCommand === 'string' ||
     payload._model?.builtInOnly || tags?.length === 0) {
     return { keys: [...keys].sort(), servers: [] };
   }

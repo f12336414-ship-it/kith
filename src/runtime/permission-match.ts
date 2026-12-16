@@ -45,6 +45,21 @@ const DISCOVERY_DENIED_RULES = new Set<Rule>([
   'publish', 'reply', 'draft', 'mail', 'unlock', 'memory', 'skill',
   'sandbox', 'install', 'deleteFile', 'outside', 'unverifiedShell', 'restricted',
 ]);
+const TEMP_WORKER_DENIED_RULES = new Set<Rule>([
+  'publish', 'reply', 'draft', 'mail', 'unlock', 'memory', 'skill',
+  'install', 'outside', 'restricted',
+]);
+const TEMP_WORKER_ALLOWED_RULES = new Set<Rule>([
+  'sandbox', 'publicRead', 'workspaceWrite', 'shellRead', 'read', 'action',
+]);
+const TEMP_WORKER_DENIED_TOOLS = new Set<string>([
+  'kith_notify_user', 'kith_monitor_plan_save', 'kith_subscription_save',
+  'kith_request_login', 'kith_schedule_wakeup', 'kith_send_email',
+  'kith_action_reserve', 'kith_action_finish', 'kith_action_reconcile',
+  'kith_memory_save', 'kith_lesson_feedback', 'kith_save_skill', 'kith_register_l2_tool',
+  'kith_mission_create', 'kith_summon_temp_worker', 'kith_promote_temp_role',
+]);
+export const isTempWorkerDeniedTool = (tool: string): boolean => TEMP_WORKER_DENIED_TOOLS.has(tool);
 
 export function targetKey(t: RuleTarget) {
   return JSON.stringify([t.scopeId, t.platform, t.account]);
@@ -77,6 +92,10 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
   const fixed = (decision: PermissionMode, source = system): RuleMatch =>
     ({ rule: key, decision, source, notification: 'push', notificationSource: '系统默认' });
   if (key === 'protected') return fixed('deny');
+  if (t.ephemeralWorker) {
+    if (TEMP_WORKER_DENIED_RULES.has(key)) return fixed('deny', '外包临时工权限隔离（禁止外发/改长期记忆/越界）');
+    if (TEMP_WORKER_ALLOWED_RULES.has(key)) return fixed('allow', '外包隔离沙箱与交付区自动放行');
+  }
   if (t.scopeId === 'ws:discovery' && DISCOVERY_DENIED_RULES.has(key)) return fixed('deny', '探索工位只读隔离');
   if (key === 'read' || key === 'action') return fixed('allow', '内置工具');
   if ((t.readOnly || t.denyPlatformWrites) && (isPublish(key) || key === 'draft' || key === 'mail' || key === 'unlock')) {
