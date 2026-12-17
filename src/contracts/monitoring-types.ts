@@ -125,6 +125,7 @@ export interface UpsertSubscriptionInput {
 }
 
 export type BusinessHealthStatus = 'ok' | 'processing' | 'error' | 'unconfigured' | 'paused';
+export type HumanEventDecision = 'verified' | 'queued' | 'dismissed';
 
 export interface BusinessHealthRow {
   platform: string;
@@ -136,6 +137,7 @@ export interface BusinessHealthRow {
   lastSuccessAt?: string;
   consecutiveFailures: number;
   pendingEvents: number;
+  needsCheckCount?: number;
   unresolvedActionCount?: number;
   oldestPendingAt?: string;
   detail?: string;
@@ -215,4 +217,5 @@ export interface EventInboxRepo {
   recoverOrphanedDispatched(isTaskActive: (taskId: string) => boolean): number;
   supersedeStaleCountEvents?(): number;
   auditEvents?(slug?: string): EventVerificationAuditRow[];
+  resolveHumanCheck?(slug: string, eventId: string, decision: HumanEventDecision, note?: string): EventInboxRecord | null;
 }

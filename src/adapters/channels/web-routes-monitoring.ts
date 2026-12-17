@@ -1,6 +1,7 @@
 import type {
   EventInboxRepo,
   EventSubscriptionRepo,
+  HumanEventDecision,
   MonitorPlanRecord,
   MonitorPlanRepo,
   MonitorPlanStatus,
@@ -16,10 +17,12 @@ export interface MonitoringRoutesDeps {
   events: EventInboxRepo;
   getDetail(slug: string): WorkstreamDetailRecord | null;
   runPlanNow(planId: string): Promise<{ plan: MonitorPlanRecord; inserted: number; deduplicated: number; error?: string }>;
+  onEventRequeued?(slug: string): void;
 }
 
 const VALID_KINDS = new Set(['builtin_email', 'l2_script', 'scheduled_task']);
 const VALID_STATUSES = new Set<MonitorPlanStatus>(['active', 'paused', 'error', 'disabled']);
+const VALID_HUMAN_DECISIONS = new Set<HumanEventDecision>(['verified', 'queued', 'dismissed']);
 
 export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModule {
   return {
@@ -118,6 +121,21 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
       if (method === 'GET' && p === '/api/monitoring/audit') {
         const slug = url.searchParams.get('slug')?.trim() || undefined;
         sendJson(200, { items: deps.events.auditEvents?.(slug) ?? [] });
+        return true;
+      }
+
+      const eventResolveMatch = /^\/api\/workstreams\/([^/]+)\/events\/([^/]+)\/resolve$/.exec(p);
+      if (method === 'POST' && eventResolveMatch) {
+        const slug = decodePathParam(eventResolveMatch[1]);
+        const eventId = decodePathParam(eventResolveMatch[2]);
+        const body = await readJson();
+        const decision = String(body.decision ?? '').trim() as HumanEventDecision;
+        if (!VALID_HUMAN_DECISIONS.has(decision)) throw new HttpError(400, 'Invalid decision (expected verified|queued|dismissed)');
+        const note = typeof body.note === 'string' ? body.note.trim().slice(0, 240) : undefined;
+        const resolved = deps.events.resolveHumanCheck?.(slug, eventId, decision, note);
+        if (!resolved) throw new HttpError(404, 'Pending needs_check event not found');
+        if (decision === 'queued') deps.onEventRequeued?.(slug);
+        sendJson(200, { event: resolved });
         return true;
       }
 

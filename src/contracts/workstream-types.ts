@@ -34,6 +34,7 @@ export type WorkstreamFixActionKind =
   | 'clear_wait'
   | 'open_login'
   | 'open_live_browser'
+  | 'open_monitoring'
   | 'retry_now'
   | 'ask_fix'
   | 'open_approvals'

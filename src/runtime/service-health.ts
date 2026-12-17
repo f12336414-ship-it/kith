@@ -55,7 +55,10 @@ export function buildBusinessHealth(
     let status: BusinessHealthStatus = 'ok';
     let detail: string | undefined;
 
-    if (!activePlan && platSubs.length === 0) {
+    if (ws.status === 'paused' || ws.status === 'done' || ws.status === 'archived') {
+      status = 'paused';
+      detail = '工位已暂停';
+    } else if (!activePlan && platSubs.length === 0) {
       status = 'unconfigured';
       detail = '未配置巡检计划或事件订阅';
     } else if (platPlans.length > 0 && platPlans.every((p) => p.status === 'paused' || p.status === 'disabled') && platSubs.length === 0) {
@@ -92,6 +95,7 @@ export function buildBusinessHealth(
       lastSuccessAt: activePlan?.lastSuccessAt,
       consecutiveFailures: activePlan?.consecutiveFailures ?? 0,
       pendingEvents: platEvents.length,
+      needsCheckCount: needsCheckEvents.length,
       unresolvedActionCount: platUncertain.length,
       oldestPendingAt,
       detail,

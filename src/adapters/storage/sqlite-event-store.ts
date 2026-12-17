@@ -1,15 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { supersedeStaleCountEventsInTx } from './sqlite-event-reconcile.js';
+import { resolveHumanCheckInTx, supersedeStaleCountEventsInTx } from './sqlite-event-reconcile.js';
 import type {
-  EventInboxRecord,
-  EventInboxRepo,
-  EventInboxStatus,
-  EventPriority,
-  EventRequiredOutcome,
-  EventResolutionOp,
-  EventVerificationAuditRow,
-  IngestEventInput,
+  EventInboxRecord, EventInboxRepo, EventInboxStatus, EventPriority, EventRequiredOutcome,
+  EventResolutionOp, EventVerificationAuditRow, HumanEventDecision, IngestEventInput,
 } from '../../contracts/ports.js';
 
 function mapEventRow(row: Record<string, unknown>): EventInboxRecord {
@@ -268,6 +262,11 @@ export class SqliteEventStore implements EventInboxRepo {
   }
 
   supersedeStaleCountEvents(): number { return supersedeStaleCountEventsInTx(this.db); }
+
+  resolveHumanCheck(slug: string, eventId: string, decision: HumanEventDecision, note?: string): EventInboxRecord | null {
+    const row = resolveHumanCheckInTx(this.db, slug, eventId, decision, note);
+    return row ? mapEventRow(row) : null;
+  }
 
   auditEvents(slug?: string): EventVerificationAuditRow[] {
     const sql = slug

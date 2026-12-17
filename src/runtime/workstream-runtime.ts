@@ -58,6 +58,7 @@ export class WorkstreamRuntime {
     this.schedule.resume();
     this.deps.proactive.kickDeliveries?.();
   }
+  flushEvents(slug: string): void { if (!this.isStopped()) this.monitorBridge.router?.flushWorkstream(slug); }
 
   start(): void {
     if (this.unsubs.length) return;

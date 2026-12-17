@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { HumanEventDecision } from '../../contracts/monitoring-types.js';
 
 const COUNT_KEY_RE = /^(.+):count:(\d+)$/;
 const POST_COUNT_KEY_RE = /^([^:]+):post:([^:]+):count:(\d+)$/i;
@@ -111,4 +112,52 @@ export function supersedeStaleCountEventsInTx(db: DatabaseSync, now = new Date()
     }
   }
   return updated;
+}
+
+export function resolveHumanCheckInTx(
+  db: DatabaseSync,
+  slug: string,
+  eventId: string,
+  decision: HumanEventDecision,
+  note?: string,
+  now = new Date().toISOString(),
+): Record<string, unknown> | null {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const row = db.prepare(
+      `SELECT id FROM event_inbox WHERE id = ? AND lower(target_slug) = lower(?) AND status = 'needs_check'`,
+    ).get(eventId, slug) as { id?: string } | undefined;
+    if (!row?.id) {
+      db.exec('COMMIT;');
+      return null;
+    }
+    const cleanNote = note?.trim().slice(0, 240) || undefined;
+    if (decision === 'queued') {
+      db.prepare(
+        `UPDATE event_inbox
+         SET status = 'queued', task_id = NULL, last_error = NULL, settlement_reason = 'human_requeued', resolved_at = NULL, updated_at = ?
+         WHERE id = ? AND status = 'needs_check'`,
+      ).run(now, eventId);
+    } else if (decision === 'verified') {
+      db.prepare(
+        `UPDATE event_inbox
+         SET status = 'verified', last_error = NULL, settlement_reason = 'human_verified', resolved_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'needs_check'`,
+      ).run(now, now, eventId);
+      supersedeStaleCountEventsInTx(db, now);
+    } else {
+      db.prepare(
+        `UPDATE event_inbox
+         SET status = 'failed', last_error = ?, settlement_reason = 'human_dismissed', resolved_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'needs_check'`,
+      ).run(cleanNote || '人工核实后忽略', now, now, eventId);
+      supersedeStaleCountEventsInTx(db, now);
+    }
+    const updated = db.prepare(`SELECT * FROM event_inbox WHERE id = ?`).get(eventId) as Record<string, unknown> | undefined;
+    db.exec('COMMIT;');
+    return updated ?? null;
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    throw err;
+  }
 }

@@ -240,8 +240,19 @@ export function deriveWorkstreamViewModel(ws, detail = null) {
       && diag.actions?.some((a) => a.kind === 'open_login')
     );
 
-    /** @type {Array<{ kind: 'reconcile' | 'diagnose' | 'login' | 'jump_trace'; label: string; primary: boolean; disabled: boolean; disabledReason: string; platform?: string; actionId?: string; taskId?: string }>} */
+    /** @type {Array<{ kind: 'reconcile' | 'diagnose' | 'login' | 'jump_trace' | 'open_monitoring'; label: string; primary: boolean; disabled: boolean; disabledReason: string; platform?: string; actionId?: string; taskId?: string }>} */
     const actions = [];
+    const hasNeedsCheck = String(p.detail || '').includes('待人工核实');
+    if (hasNeedsCheck) {
+      actions.push({
+        kind: 'open_monitoring',
+        label: '去核实事件',
+        primary: !banner?.actions?.some((a) => a.kind === 'open_monitoring'),
+        disabled: false,
+        disabledReason: '',
+        platform: p.platform,
+      });
+    }
     if (p.uncertainActionId) {
       if (!bannerCoversUncertain) {
         actions.push({

@@ -244,6 +244,12 @@ export function initWorkInspectorPane({
     if (action.kind === 'open_live_browser') return onOpenLiveBrowser?.(ws);
     if (action.kind === 'retry_now') return onTrigger?.(ws);
     if (action.kind === 'open_approvals') return onOpenApprovals?.();
+    if (action.kind === 'open_monitoring') {
+      currentTab = 'monitoring';
+      render();
+      panel.querySelector('[data-event-needs-check]')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
     if (action.kind === 'open_trace') {
       currentTab = 'runs';
       const id = action.taskId || ws.recentRuns?.[0]?.id;
@@ -261,6 +267,12 @@ export function initWorkInspectorPane({
   const runPlatformAction = async (ws, action, detail) => {
     if (!action || action.disabled) return;
     if (action.kind === 'login') return onOpenLogin?.(ws, action.platform);
+    if (action.kind === 'open_monitoring') {
+      currentTab = 'monitoring';
+      render();
+      panel.querySelector('[data-event-needs-check]')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
     if (action.kind === 'jump_trace' && action.taskId) {
       currentTab = 'runs';
       return toggleTrace(action.taskId, true);

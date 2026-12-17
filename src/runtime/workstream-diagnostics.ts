@@ -279,14 +279,16 @@ export function buildWorkstreamDiagnosis(
     };
   }
   if (badPlatforms.length > 0) {
+    const hasNeedsCheck = badPlatforms.some((p) => p.detail?.includes('待人工核实'));
     const severity = badPlatforms.some((p) => p.status === 'error') ? 'error' : 'warn';
     return {
       code: 'platform_issue', severity, title: `部分平台异常（${badNames.join(' / ')}）`,
       cause: badPlatforms.map((p) => `${p.platform}：${p.detail || p.status}`).join('；'),
-      guide: '其他平台不受影响，可单独排查受阻平台或核验配置。',
+      guide: hasNeedsCheck ? '有事件待人工核实，点「去核实事件」直接确认已处理、重新派发或忽略。' : '其他平台不受影响，可单独排查受阻平台或核验配置。',
       platforms: badNames, recoverySummary,
       actions: [
-        { kind: 'ask_fix', label: `只排查 ${badNames[0]}`, primary: true, prompt: `请只检查并恢复 ${badNames.join('、')} 平台的阻塞问题，已完成平台保持不动。` },
+        ...(hasNeedsCheck ? [{ kind: 'open_monitoring' as const, label: '去核实事件', primary: true }] : []),
+        { kind: 'ask_fix', label: `只排查 ${badNames[0]}`, ...(!hasNeedsCheck ? { primary: true } : {}), prompt: `请只检查并恢复 ${badNames.join('、')} 平台的阻塞问题，已完成平台保持不动。` },
         ...(webPlatform(badNames[0]) ? [{ kind: 'open_login' as const, label: `检查 ${badNames[0]} 登录`, platform: badNames[0] }] : []),
         ...(latestRun ? [{ kind: 'open_trace' as const, label: '查看执行步骤', taskId: latestRun.id }] : []),
       ],

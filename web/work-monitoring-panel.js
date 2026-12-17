@@ -18,6 +18,17 @@ const EVENT_STATUS = {
   needs_check: { label: '待核实', cls: 'mon-pill-err' },
 };
 
+function extractEventUrl(payloadJson) {
+  if (typeof payloadJson !== 'string' || !payloadJson) return '';
+  try {
+    const parsed = JSON.parse(payloadJson);
+    const url = typeof parsed?.url === 'string' ? parsed.url.trim() : '';
+    return /^https?:\/\//i.test(url) ? url : '';
+  } catch {
+    return '';
+  }
+}
+
 function fmtAgo(iso) {
   if (!iso) return '—';
   const ms = Date.now() - Date.parse(iso);
@@ -107,14 +118,26 @@ export function renderMonitoringPanel(detail) {
   const eventRows = events.length
     ? events.slice(0, 15).map((e) => {
         const st = EVENT_STATUS[e.status] || { label: e.status, cls: '' };
+        const needsCheck = e.status === 'needs_check';
+        const link = extractEventUrl(e.payloadJson);
+        const actionsHtml = needsCheck
+          ? `<div class="row-actions" style="margin-top:6px">
+               <button type="button" class="btn btn-sm btn-primary" data-event-resolve="${escapeHtml(e.id)}" data-decision="verified">确认已处理</button>
+               <button type="button" class="btn btn-sm" data-event-resolve="${escapeHtml(e.id)}" data-decision="queued">重新派发</button>
+               <button type="button" class="btn btn-sm" data-event-resolve="${escapeHtml(e.id)}" data-decision="dismissed">忽略关闭</button>
+               ${link ? `<a class="btn btn-sm" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">打开原页面 ↗</a>` : ''}
+             </div>`
+          : (link ? `<div class="row-actions" style="margin-top:4px"><a class="btn btn-sm" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">打开原页面 ↗</a></div>` : '');
         return `
-          <div class="mon-event-row">
+          <div class="mon-event-row" ${needsCheck ? 'data-event-needs-check="true"' : ''}>
             <div class="mon-event-head">
               <span><span class="badge-pill ${st.cls}">${escapeHtml(st.label)}</span> <span class="badge-pill">P${e.priority}</span> <strong>${escapeHtml(e.title)}</strong></span>
               <span class="field-hint">${escapeHtml(fmtAgo(e.discoveredAt))}</span>
             </div>
+            ${needsCheck && e.summary ? `<div class="muted small">${escapeHtml(e.summary)}</div>` : ''}
             <div class="field-hint">${escapeHtml(e.source)} · ${escapeHtml(e.platform || e.eventType)}${e.businessKey ? ` · ${escapeHtml(e.businessKey)}` : ''}${e.taskId ? ` · ${escapeHtml(e.taskId)}` : ''}</div>
             ${e.lastError ? `<div class="mon-err-text">${escapeHtml(e.lastError)}</div>` : ''}
+            ${actionsHtml}
           </div>`;
       }).join('')
     : '<p class="muted small">近期无事件入库记录。</p>';
@@ -186,6 +209,29 @@ export function bindMonitoringPanel(container, { slug, api, showToast, onRefresh
         await onRefresh?.();
       } finally {
         btn.disabled = false;
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-event-resolve]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const eventId = btn.dataset.eventResolve;
+      const decision = btn.dataset.decision;
+      if (!eventId || !decision) return;
+      const siblingBtns = [...container.querySelectorAll(`[data-event-resolve="${CSS.escape(eventId)}"]`)];
+      siblingBtns.forEach((b) => { /** @type {HTMLButtonElement} */ (b).disabled = true; });
+      try {
+        await api(`/api/workstreams/${encodeURIComponent(slug)}/events/${encodeURIComponent(eventId)}/resolve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ decision }),
+        });
+        const label = decision === 'verified' ? '已确认事件处理完成' : decision === 'queued' ? '已重新派发处理' : '已忽略并关闭该事件';
+        showToast?.(label);
+        await onRefresh?.();
+      } catch (err) {
+        showToast?.(err instanceof Error ? err.message : '操作失败');
+        siblingBtns.forEach((b) => { /** @type {HTMLButtonElement} */ (b).disabled = false; });
       }
     });
   });

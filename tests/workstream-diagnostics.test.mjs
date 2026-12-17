@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createMonitoringRoutes } from '../dist/adapters/channels/web-routes-monitoring.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
@@ -480,4 +481,101 @@ test('partitionPendingActions, inFlight platformHealth, typed unresolvedActionCo
   });
   assert.equal(diag?.code, 'approval_pending');
   assert.equal(diag?.actions.find((a) => a.kind === 'open_trace')?.taskId, 't_wait');
+});
+
+test('Human verification flow resolves needs_check events (verified/queued/dismissed) and paused workstreams avoid false stale-monitor errors', async () => {
+  await withTempDir(async (ws) => {
+    const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    try {
+      const pausedHealth = buildBusinessHealth(
+        { slug: 'dy', platforms: ['抖音'], status: 'paused' },
+        [{
+          id: 'p_dy', slug: 'dy', name: '抖音', platform: 'douyin', kind: 'l2_script', target: 'monitors/dy.mjs',
+          eventType: 'comment.new', intervalSec: 300, consecutiveFailures: 0, status: 'active',
+          nextRunAt: '2020-01-01T00:00:00.000Z', createdAt: '2020-01-01T00:00:00.000Z', updatedAt: '2020-01-01T00:00:00.000Z',
+        }],
+        [], [], [],
+      );
+      assert.equal(pausedHealth[0].status, 'paused');
+      assert.equal(pausedHealth[0].detail, '工位已暂停');
+
+      const diagCheck = buildWorkstreamDiagnosis(
+        { slug: 'blog-ops', title: '博客', status: 'active', phase: 'ready', recentRuns: [] },
+        [{ platform: '博客园', status: 'error', detail: '有 1 条事件待人工核实' }],
+      );
+      assert.equal(diagCheck?.actions[0].kind, 'open_monitoring');
+      assert.equal(diagCheck?.actions[0].primary, true);
+      assert.equal(diagCheck?.actions.find((a) => a.kind === 'ask_fix')?.primary, undefined);
+
+      const ev1 = store.events.ingest({
+        source: 'monitor', sourceAccount: 'cnblogs', eventType: 'comment.new', platform: 'cnblogs',
+        rawEventId: 'cb:1:20', businessKey: 'cnblogs:post:1:count:20', targetSlug: 'blog-ops',
+        priority: 1, title: 'Evt1', summary: 'Count 19->20', payload: { url: 'https://www.cnblogs.com/test/p/1' },
+      }).record;
+      store.events.markDispatched([ev1.id], 'task_1');
+      store.events.resolveByIds([ev1.id], 'needs_check', '缺少确认凭证');
+
+      assert.equal(store.events.resolveHumanCheck('other-ws', ev1.id, 'verified'), null);
+
+      const requeuedSlugs = [];
+      const route = createMonitoringRoutes({
+        monitors: store.monitors,
+        subscriptions: store.subscriptions,
+        events: store.events,
+        getDetail: () => null,
+        runPlanNow: async () => { throw new Error('unused'); },
+        onEventRequeued: (s) => requeuedSlugs.push(s),
+      });
+
+      const sendReq = async (pathname, body) => {
+        let status = 0;
+        let json;
+        await route.handle({
+          method: 'POST',
+          url: new URL(`http://127.0.0.1${pathname}`),
+          readJson: async () => body,
+          sendJson: (s, d) => { status = s; json = d; },
+        });
+        return { status, json };
+      };
+
+      const resQueued = await sendReq(`/api/workstreams/blog-ops/events/${ev1.id}/resolve`, { decision: 'queued' });
+      assert.equal(resQueued.status, 200);
+      assert.equal(resQueued.json.event.status, 'queued');
+      assert.deepEqual(requeuedSlugs, ['blog-ops']);
+
+      // Re-enter needs_check and test 'verified' & 404 on second attempt
+      store.events.markDispatched([ev1.id], 'task_2');
+      store.events.resolveByIds([ev1.id], 'needs_check', 'check again');
+      const resVerified = await sendReq(`/api/workstreams/blog-ops/events/${ev1.id}/resolve`, { decision: 'verified' });
+      assert.equal(resVerified.status, 200);
+      assert.equal(resVerified.json.event.status, 'verified');
+      assert.equal(resVerified.json.event.settlementReason, 'human_verified');
+
+      await assert.rejects(
+        () => sendReq(`/api/workstreams/blog-ops/events/${ev1.id}/resolve`, { decision: 'dismissed' }),
+        /Pending needs_check event not found/,
+      );
+      await assert.rejects(
+        () => sendReq(`/api/workstreams/blog-ops/events/${ev1.id}/resolve`, { decision: 'bad' }),
+        /Invalid decision/,
+      );
+
+      // Test 'dismissed' on a fresh event
+      const ev2 = store.events.ingest({
+        source: 'monitor', sourceAccount: 'cnblogs', eventType: 'comment.new', platform: 'cnblogs',
+        rawEventId: 'cb:2:5', businessKey: 'cnblogs:post:2:count:5', targetSlug: 'blog-ops',
+        priority: 1, title: 'Evt2', summary: 'Count 4->5', payload: {},
+      }).record;
+      store.events.markDispatched([ev2.id], 'task_3');
+      store.events.resolveByIds([ev2.id], 'needs_check', 'check');
+      const resDismiss = await sendReq(`/api/workstreams/blog-ops/events/${ev2.id}/resolve`, { decision: 'dismissed', note: '博主自评' });
+      assert.equal(resDismiss.status, 200);
+      assert.equal(resDismiss.json.event.status, 'failed');
+      assert.equal(resDismiss.json.event.settlementReason, 'human_dismissed');
+      assert.equal(resDismiss.json.event.lastError, '博主自评');
+    } finally {
+      store.close();
+    }
+  });
 });
