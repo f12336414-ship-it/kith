@@ -17,12 +17,40 @@ function portFree(): Promise<boolean> {
   });
 }
 
-function rcloneBinary(): string | undefined {
-  if (process.platform !== 'linux') return;
-  for (const file of ['/usr/bin/rclone', '/usr/local/bin/rclone', path.join(os.homedir(), '.local/bin/rclone')]) {
+function isTrustedExecutable(stat: fs.Stats, uid: number | undefined): boolean {
+  return stat.isFile()
+    && (stat.uid === 0 || (uid !== undefined && stat.uid === uid))
+    && !(stat.mode & 0o022)
+    && Boolean(stat.mode & 0o100);
+}
+
+export function resolveRcloneBinary(
+  platform: NodeJS.Platform = process.platform,
+  homeDir = os.homedir(),
+  options?: { uid?: number; candidates?: readonly string[]; symlinkDirs?: readonly string[]; trustedSymlinkRoots?: readonly string[] }
+): string | undefined {
+  if (platform !== 'linux' && platform !== 'darwin') return;
+  const uid = options?.uid ?? process.getuid?.();
+  const candidates = options?.candidates ?? (platform === 'darwin'
+    ? ['/opt/homebrew/bin/rclone', '/usr/local/bin/rclone', '/usr/bin/rclone', path.join(homeDir, '.local/bin/rclone')]
+    : ['/usr/bin/rclone', '/usr/local/bin/rclone', path.join(homeDir, '.local/bin/rclone')]);
+  const symlinkDirs = options?.symlinkDirs ?? (platform === 'darwin' ? ['/opt/homebrew/bin', '/usr/local/bin'] : []);
+  const trustedRoots = options?.trustedSymlinkRoots ?? (platform === 'darwin' ? ['/opt/homebrew/Cellar/rclone/', '/usr/local/Cellar/rclone/'] : []);
+
+  for (const file of candidates) {
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (stat?.isFile() && (stat.uid === 0 || stat.uid === process.getuid?.()) &&
-        !(stat.mode & 0o022) && (stat.mode & 0o100) && fs.realpathSync(file) === file) return file;
+    if (!stat) continue;
+    try {
+      if (isTrustedExecutable(stat, uid) && fs.realpathSync(file) === file) return file;
+      if (platform === 'darwin' && stat.isSymbolicLink() && (stat.uid === 0 || (uid !== undefined && stat.uid === uid)) && symlinkDirs.includes(path.dirname(file))) {
+        const real = fs.realpathSync(file);
+        if (!trustedRoots.some((root) => real.startsWith(root))) continue;
+        const realStat = fs.lstatSync(real, { throwIfNoEntry: false });
+        if (realStat && isTrustedExecutable(realStat, uid)) return real;
+      }
+    } catch {
+      continue;
+    }
   }
 }
 
@@ -51,7 +79,7 @@ export class DriveAuthorization {
   }
 
   async status() {
-    return { available: !!rcloneBinary(), managedConfigPresent: fs.existsSync(this.config),
+    return { available: !!resolveRcloneBinary(), managedConfigPresent: fs.existsSync(this.config),
       authorizing: this.busy, callbackPortFree: !this.busy && await portFree() };
   }
 
@@ -60,7 +88,7 @@ export class DriveAuthorization {
     if (this.busy) return { status: 'already_authorizing' };
     if (fs.existsSync(this.config)) return { status: 'already_configured', remote };
     if (this.attempts.has(task)) return { status: 'already_attempted', retry: false };
-    const bin = rcloneBinary();
+    const bin = resolveRcloneBinary();
     if (!bin) return { status: 'rclone_unavailable' };
     this.busy = true;
     let tmp: string | undefined;

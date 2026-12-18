@@ -3,8 +3,8 @@ import type { AcpPreset } from './model-types.js';
 export type BuiltinAcpPreset = Exclude<AcpPreset, 'custom'>;
 
 export interface CliOAuthSpec {
-  requiresLinuxPty?: boolean;
-  ptyCommand?: string;
+  requiresUnixPty?: boolean;
+  ptyArgs?: string[];
   directArgs?: string[];
   urlPattern: string;
   lineEnding: '\r' | '\n';
@@ -48,8 +48,8 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     accountJson: { relPath: ['meta.json'], field: 'account' },
     onlyApiKeyAuthMethod: 'gemini-api-key',
     oauth: {
-      requiresLinuxPty: true,
-      ptyCommand: 'agy acp --login',
+      requiresUnixPty: true,
+      ptyArgs: ['agy', 'acp', '--login'],
       urlPattern: 'https:\\/\\/accounts\\.google\\.com\\/o\\/oauth2\\/(?:v2\\/)?auth\\?[^\\s"\'<>]+',
       lineEnding: '\r',
       settleMs: 400,

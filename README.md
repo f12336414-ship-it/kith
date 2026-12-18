@@ -34,8 +34,10 @@ Kith 是一个单一入口、可持续演进的长期个人 AI 伙伴运行时�
 
 ### 环境要求
 
+- **操作系统**：支持 **macOS**（Apple Silicon / Intel）、Linux 与 Windows（WSL2）。
 - **Node.js**：使用 22.16 及以上的 22.x 或 24 及以上版本，内置 `node:sqlite` 需支持 FTS5 全文检索。
-- **可选 L2 沙箱**：Windows 需 WSL2 + Ubuntu + Docker（默认镜像 `local/debian:13`，可通过环境变量覆盖）；Linux 直接调用本机 `docker`
+- **可选 L2 沙箱**：Windows 需 WSL2 + Ubuntu + Docker（默认镜像 `local/debian:13`，可通过 `KITH_SANDBOX_IMAGE` 覆盖）；Linux 直接调用本机 `docker`；macOS 需 Docker Desktop / OrbStack / Colima（首次可运行 `docker pull debian:13-slim && docker tag debian:13-slim local/debian:13` 或设置 `KITH_SANDBOX_IMAGE`）。
+- **macOS 专项能力**：自动发现 `/Applications` 与 Playwright 缓存目录中的 Chrome/Chromium（也可选配 `KITH_BROWSER_BIN` 或 `KITH_BROWSER_MODE=desktop` 打开独立桌面登录窗口）；通过 `python3` PTY 桥接支持 `agy` 网页 OAuth 授权、Homebrew `rclone` 支持 Google Drive 授权，以及系统通知中心弹窗（`osascript`）。
 
 ### 安装与启动
 

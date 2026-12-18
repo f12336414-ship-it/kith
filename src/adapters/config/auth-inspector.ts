@@ -55,6 +55,8 @@ export async function probeUpstreamNetwork(
 ): Promise<{ ok: boolean; latencyMs: number; detail: string; actionHint?: string }> {
   const started = Date.now();
   const proxy = proxyUrl?.trim() || '';
+  const isWsl = process.platform === 'linux' && (Boolean(process.env.WSL_DISTRO_NAME) || fs.existsSync('/mnt/c/Windows'));
+  const hostLabel = isWsl ? 'WSL2' : '本机';
   const args = [
     ...(proxy ? ['-x', proxy] : []),
     '-sS',
@@ -74,18 +76,22 @@ export async function probeUpstreamNetwork(
         resolve({
           ok: true,
           latencyMs,
-          detail: `WSL2 已成功连通 Google OAuth 服务 (HTTP ${code}${proxy ? ` · 经由代理 ${proxy}` : ' · 直连'})`,
+          detail: `${hostLabel}已成功连通 Google OAuth 服务 (HTTP ${code}${proxy ? ` · 经由代理 ${proxy}` : ' · 直连'})`,
         });
         return;
       }
       const errMsg = (stderr || err?.message || '连接超时').trim();
+      const noProxyHint = isWsl
+        ? '请在下方代理框填写 Windows 宿主机可达代理（如 http://172.25.192.1:7897 并开启 Allow LAN），或切换「API / 中转站」。'
+        : '请在下方代理框填写本机可达代理（如 http://127.0.0.1:7890），或切换「API / 中转站」。';
+      const failedProxyHint = isWsl
+        ? `代理 ${proxy} 未连通：请确认宿主机代理软件已开启「允许局域网连接 (Allow LAN)」，且 Windows 防火墙放行该端口。`
+        : `代理 ${proxy} 未连通：请确认本地代理服务已启动且端口配置正确。`;
       resolve({
         ok: false,
         latencyMs,
-        detail: `无法从 WSL2 访问 Google OAuth (${errMsg || 'HTTP 000'})`,
-        actionHint: proxy
-          ? `代理 ${proxy} 未连通：请确认宿主机代理软件已开启「允许局域网连接 (Allow LAN)」，且 Windows 防火墙放行该端口。`
-          : '请在下方代理框填写 Windows 宿主机可达代理（如 http://172.25.192.1:7897 并开启 Allow LAN），或切换「API / 中转站」。',
+        detail: `无法从${hostLabel}访问 Google OAuth (${errMsg || 'HTTP 000'})`,
+        actionHint: proxy ? failedProxyHint : noProxyHint,
       });
     });
   });

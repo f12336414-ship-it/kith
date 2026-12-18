@@ -17,12 +17,12 @@ const FORBIDDEN_WORKSPACE_ROOTS = new Set([
   'kith.db.permissions', 'kith.db.permissions-wal', 'kith.db.permissions-shm',
 ]);
 export const WATCHDOG_PATH_RE = /(?:^|[\\/])src[\\/]watchdog(?:[\\/]|$)/i;
-const SAFE_PATH_CHARS_RE = /^[\p{L}\p{N}._:\\/ -]+$/u;
+const SAFE_PATH_CHARS_RE = /^[\p{L}\p{N}._:+\\/ -]+$/u;
 
-export function samePath(a: string, b: string): boolean {
+export function samePath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
   const pa = path.resolve(a);
   const pb = path.resolve(b);
-  return process.platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+  return platform === 'win32' || platform === 'darwin' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
 }
 
 export function isExternalAbsoluteOrHomePath(raw: string): boolean {

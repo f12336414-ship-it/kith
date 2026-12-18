@@ -158,20 +158,36 @@ export async function startXvfbDisplay(): Promise<{ child: ChildProcess; display
 /** Resolve local Playwright or system Chromium/Chrome binary for same-OS browser mode. */
 export function resolveLocalBrowserBinary(
   env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  opts?: { arch?: string; homeDir?: string; systemApps?: readonly string[] }
 ): string | null {
   const explicit = env.KITH_BROWSER_BIN?.trim();
   if (explicit && fs.existsSync(explicit)) return explicit;
 
-  const pwRoot = env.PLAYWRIGHT_BROWSERS_PATH?.trim() || path.join(os.homedir(), '.cache', 'ms-playwright');
-  if (fs.existsSync(pwRoot)) {
+  const homeDir = opts?.homeDir ?? os.homedir();
+  const arch = opts?.arch ?? process.arch;
+  const explicitPw = env.PLAYWRIGHT_BROWSERS_PATH?.trim();
+  const pwRoots = explicitPw
+    ? [explicitPw]
+    : platform === 'darwin'
+      ? [path.join(homeDir, 'Library', 'Caches', 'ms-playwright'), path.join(homeDir, '.cache', 'ms-playwright')]
+      : [path.join(homeDir, '.cache', 'ms-playwright')];
+
+  for (const pwRoot of pwRoots) {
+    if (!fs.existsSync(pwRoot)) continue;
     const dirs = fs.readdirSync(pwRoot)
       .filter((d) => /^chromium-\d+$/.test(d))
       .sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
     for (const dir of dirs) {
       const candidates = platform === 'win32'
         ? [path.join(pwRoot, dir, 'chrome-win', 'chrome.exe'), path.join(pwRoot, dir, 'chrome-linux64', 'chrome')]
-        : [path.join(pwRoot, dir, 'chrome-linux64', 'chrome'), path.join(pwRoot, dir, 'chrome-linux', 'chrome')];
+        : platform === 'darwin'
+          ? (arch === 'arm64' ? ['chrome-mac-arm64', 'chrome-mac', 'chrome-mac-x64'] : ['chrome-mac-x64', 'chrome-mac', 'chrome-mac-arm64'])
+            .flatMap((sub) => [
+              path.join(pwRoot, dir, sub, 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
+              path.join(pwRoot, dir, sub, 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+            ])
+          : [path.join(pwRoot, dir, 'chrome-linux64', 'chrome'), path.join(pwRoot, dir, 'chrome-linux', 'chrome')];
       for (const c of candidates) {
         if (fs.existsSync(c)) return c;
       }
@@ -184,6 +200,19 @@ export function resolveLocalBrowserBinary(
       path.join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'),
     ];
     return winCandidates.find((c) => fs.existsSync(c)) ?? null;
+  }
+
+  if (platform === 'darwin') {
+    const macApps = opts?.systemApps ?? [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      path.join(homeDir, 'Applications', 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'),
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      path.join(homeDir, 'Applications', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    ];
+    const foundApp = macApps.find((c) => fs.existsSync(c));
+    if (foundApp) return foundApp;
   }
 
   for (const cmd of ['google-chrome', 'chromium', 'chromium-browser']) {

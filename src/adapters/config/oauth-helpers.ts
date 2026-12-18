@@ -64,14 +64,71 @@ export function copyCredsToProfile(oauth: CliOAuthSpec, stageDir: string, destHo
   }
 }
 
+const DARWIN_PTY_BRIDGE = [
+  'import errno,os,pty,select,sys',
+  'pid,fd=pty.fork()',
+  'if pid==0: os.execvp(sys.argv[1],sys.argv[1:])',
+  'in_open=True; status=None',
+  'while True:',
+  ' r,_,_=select.select([fd]+([0] if in_open else []),[],[],0.1)',
+  ' if 0 in r:',
+  '  d=os.read(0,4096)',
+  '  if d:',
+  '   try: os.write(fd,d)',
+  '   except OSError: in_open=False',
+  '  else: in_open=False',
+  ' if fd in r:',
+  '  try: o=os.read(fd,4096)',
+  '  except OSError as e:',
+  '   if e.errno==errno.EIO: break',
+  '   raise',
+  '  if not o: break',
+  '  os.write(1,o)',
+  ' if status is None:',
+  '  w,s=os.waitpid(pid,os.WNOHANG)',
+  '  if w==pid: status=s',
+  ' elif not r: break',
+  'if status is None: _,status=os.waitpid(pid,0)',
+  'sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)',
+].join('\n');
+
+function resolveDarwinPython3(
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (p: string) => boolean = fs.existsSync
+): string {
+  for (const rawDir of (env.PATH || '').split(':')) {
+    const dir = rawDir.trim();
+    if (!dir) continue;
+    const candidate = path.posix.join(dir, 'python3');
+    if (candidate !== '/usr/bin/python3' && exists(candidate)) return candidate;
+  }
+  for (const fallback of ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3']) {
+    if (exists(fallback)) return fallback;
+  }
+  return 'python3';
+}
+
+export function buildPtySpawnSpec(
+  ptyArgs: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (p: string) => boolean = fs.existsSync
+): { command: string; args: string[] } {
+  if (platform === 'darwin') {
+    return { command: resolveDarwinPython3(env, exists), args: ['-u', '-c', DARWIN_PTY_BRIDGE, ...ptyArgs] };
+  }
+  return { command: 'script', args: ['-q', '-e', '-c', ptyArgs.join(' '), '/dev/null'] };
+}
+
 export function spawnOAuthProcess(
   preset: AcpPreset,
   oauth: CliOAuthSpec,
   stageDir: string,
   env: NodeJS.ProcessEnv
 ): ChildProcessWithoutNullStreams {
-  if (oauth.ptyCommand) {
-    return spawn('script', ['-q', '-e', '-c', oauth.ptyCommand, '/dev/null'], { cwd: stageDir, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  if (oauth.ptyArgs?.length) {
+    const spec = buildPtySpawnSpec(oauth.ptyArgs, process.platform, env);
+    return spawn(spec.command, spec.args, { cwd: stageDir, env, stdio: ['pipe', 'pipe', 'pipe'] });
   }
   const provider = getCliProvider(preset);
   const rawCmd = process.platform === 'win32' ? (provider?.winCmd ?? `${preset}.cmd`) : (provider?.unixCmd ?? preset);

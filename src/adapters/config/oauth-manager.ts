@@ -74,8 +74,8 @@ export class OAuthManager implements OAuthPort {
     if (!provider || !oauth) {
       throw new Error(`当前仅支持 agy 与 claude 的网页 OAuth URL 登录（收到: ${preset}）。`);
     }
-    if (oauth.requiresLinuxPty && process.platform !== 'linux') {
-      throw new Error('Google 网页授权 URL 生成依赖 Linux/WSL2 终端环境，请在 WSL2 中运行 Kith 服务。');
+    if (oauth.requiresUnixPty && process.platform !== 'linux' && process.platform !== 'darwin') {
+      throw new Error('Google 网页授权 URL 生成依赖 macOS/Linux/WSL2 终端环境，请在 macOS、Linux 或 WSL2 中运行 Kith 服务。');
     }
     const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-oauth-stage-'));
     try { fs.chmodSync(stageDir, 0o700); } catch {}
@@ -167,7 +167,7 @@ export class OAuthManager implements OAuthPort {
     }
 
     if (flow.info.status !== 'exchanging') return { ...flow.info };
-    this.finishFlow(flow, 'failed', '换取 Token 超时 (25s)：如果使用 WSL2，请确认「网络代理」已配置并可连通上游。');
+    this.finishFlow(flow, 'failed', '换取 Token 超时 (25s)：请确认「网络代理」已配置并可连通上游。');
     return { ...flow.info };
   }
 

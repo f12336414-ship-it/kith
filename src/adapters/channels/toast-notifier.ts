@@ -4,6 +4,7 @@ import type { NotifierPort } from '../../contracts/ports.js';
 
 const WSL_POWERSHELL = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe';
 const WIN_APP_ID = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';
+const MACOS_OSASCRIPT = '/usr/bin/osascript';
 
 export function resolveToastPowershellBin(
   platform: NodeJS.Platform = process.platform,
@@ -14,6 +15,26 @@ export function resolveToastPowershellBin(
   if (platform === 'win32') return 'powershell';
   if (platform === 'linux' && exists(WSL_POWERSHELL)) return WSL_POWERSHELL;
   return null;
+}
+
+export function resolveToastBackend(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (p: string) => boolean = fs.existsSync
+): { kind: 'osascript' | 'powershell'; bin: string } | null {
+  if (env.KITH_DISABLE_TOAST === '1' || env.NODE_TEST_CONTEXT) return null;
+  if (platform === 'darwin' && exists(MACOS_OSASCRIPT)) return { kind: 'osascript', bin: MACOS_OSASCRIPT };
+  const psBin = resolveToastPowershellBin(platform, env, exists);
+  return psBin ? { kind: 'powershell', bin: psBin } : null;
+}
+
+export function buildMacOsToastArgs(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal'): string[] {
+  const cleanTitle = title.replace(/[\r\n]+/g, ' ').trim().slice(0, 90);
+  const cleanBody = body.replace(/[\r\n]+/g, ' | ').trim().slice(0, 220);
+  const cmd = urgency === 'urgent'
+    ? 'display notification (item 2 of argv) with title (item 1 of argv) sound name "default"'
+    : 'display notification (item 2 of argv) with title (item 1 of argv)';
+  return ['-e', 'on run argv', '-e', cmd, '-e', 'end run', '--', cleanTitle, cleanBody];
 }
 
 export function buildToastEncodedCommand(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal'): string {
@@ -49,15 +70,17 @@ export function buildToastEncodedCommand(title: string, body: string, urgency: '
 }
 
 export class ToastNotifier implements NotifierPort {
-  destination() { return resolveToastPowershellBin() ? 'desktop' : undefined; }
+  destination() { return resolveToastBackend() ? 'desktop' : undefined; }
 
   async notify(title: string, body: string, urgency: 'normal' | 'urgent' = 'normal') {
     if (urgency !== 'urgent' && process.env.KITH_ENABLE_TOAST !== '1') return 'skipped' as const;
-    const psBin = resolveToastPowershellBin();
-    if (!psBin) return 'skipped' as const;
+    const backend = resolveToastBackend();
+    if (!backend) return 'skipped' as const;
 
-    const encoded = buildToastEncodedCommand(title, body, urgency);
-    const child = spawn(psBin, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+    const args = backend.kind === 'osascript'
+      ? buildMacOsToastArgs(title, body, urgency)
+      : ['-NoProfile', '-NonInteractive', '-EncodedCommand', buildToastEncodedCommand(title, body, urgency)];
+    const child = spawn(backend.bin, args, {
       stdio: 'ignore',
       detached: true,
       windowsHide: true,

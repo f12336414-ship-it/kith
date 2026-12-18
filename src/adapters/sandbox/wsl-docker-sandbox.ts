@@ -7,13 +7,34 @@ import path from 'node:path';
 import type { SandboxExecRequest, SandboxExecResult, SandboxPort } from '../../contracts/ports.js';
 
 const SAFE_CONTAINER_DIR_RE = /^\/[a-zA-Z0-9._/-]+$/;
-const SAFE_HOST_PATH_RE = /^[\p{L}\p{N}._:\\/ -]+$/u;
+const SAFE_HOST_PATH_RE = /^[\p{L}\p{N}._:+\\/ -]+$/u;
 const FORBIDDEN_MOUNT_SEGMENTS = new Set([
   'config', 'auth-profiles', 'browser-profile', 'browser-profiles', 'web-admin',
   '.git', 'archive', 'channels', 'secrets.env', 'kith.db', 'kith.db-wal', 'kith.db-shm',
 ]);
 const SENSITIVE_MOUNT_RE =
   /(?:^|[\\/])(?:\.ssh|\.aws|\.kube|\.docker|\.env(?:\.[a-z0-9_-]+)?|secrets\.env|auth-profiles|browser-?profiles?|web-admin|kith\.db(?:-(?:wal|shm))?|src[\\/]watchdog)(?:[\\/]|$)/i;
+
+export function shouldPassHostUser(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'linux';
+}
+
+export function resolveDockerCommand(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (p: string) => boolean = fs.existsSync
+): string {
+  if (platform === 'win32') return 'wsl';
+  if (platform === 'darwin') {
+    for (const rawDir of (env.PATH || '').split(':')) {
+      const dir = rawDir.trim();
+      if (dir && exists(path.posix.join(dir, 'docker'))) return 'docker';
+    }
+    const fallbacks = ['/usr/local/bin/docker', '/opt/homebrew/bin/docker', '/Applications/Docker.app/Contents/Resources/bin/docker'];
+    return fallbacks.find((p) => exists(p)) ?? 'docker';
+  }
+  return 'docker';
+}
 
 function assertNotSensitiveMount(realPath: string, realRoot?: string): void {
   if (SENSITIVE_MOUNT_RE.test(realPath)) {
@@ -124,7 +145,7 @@ export class WslDockerSandbox implements SandboxPort {
       // With all capabilities dropped, container root cannot access a private host directory.
       const uid = process.getuid?.();
       const gid = process.getgid?.();
-      if (!isWindows && uid && gid !== undefined) createArgs.push('--user', uid + ':' + gid);
+      if (shouldPassHostUser() && uid && gid !== undefined) createArgs.push('--user', uid + ':' + gid);
       createArgs.push('-v', `${isWindows ? toWslPath(host) : host}:/work`);
     }
     const monScript = req.monitorScript;
@@ -165,7 +186,7 @@ export class WslDockerSandbox implements SandboxPort {
   private docker(distro: string, args: string[], signal: AbortSignal, input = ''): Promise<Omit<SandboxExecResult, 'timedOut'>> {
     signal.throwIfAborted();
     const isWindows = process.platform === 'win32';
-    const cmd = isWindows ? 'wsl' : 'docker';
+    const cmd = resolveDockerCommand();
     const argv = isWindows ? ['-d', distro, '--exec', 'docker', ...args] : args;
     return new Promise((resolve, reject) => {
       const child = spawn(cmd, argv, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, signal, killSignal: 'SIGKILL' });

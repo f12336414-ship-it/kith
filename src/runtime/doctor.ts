@@ -58,6 +58,16 @@ export class DoctorService {
     });
 
     const tmpSbx = fs.mkdtempSync(`${os.tmpdir()}/kith-doc-`);
+    const sbxHint = process.platform === 'win32'
+      ? 'Check WSL2 Ubuntu Docker daemon and sandbox image.'
+      : process.platform === 'darwin'
+        ? 'Check Docker Desktop / OrbStack / Colima daemon and sandbox image.'
+        : 'Check local Docker daemon and sandbox image.';
+    const sbxDownHint = process.platform === 'win32'
+      ? 'Ensure Docker is running inside WSL2 Ubuntu.'
+      : process.platform === 'darwin'
+        ? 'Ensure Docker Desktop / OrbStack / Colima is running.'
+        : 'Ensure local Docker daemon is running.';
     try {
       const sbxRes = await this.sandbox.exec({ workDir: tmpSbx, workspaceRoot: tmpSbx, command: 'echo doctor-ok', timeoutMs: 10_000, allowNetwork: false });
       checks.push({
@@ -65,7 +75,7 @@ export class DoctorService {
         label: `Sandbox (${this.sandbox.name})`,
         ok: sbxRes.exitCode === 0 && !sbxRes.timedOut,
         detail: sbxRes.exitCode === 0 ? 'Docker container isolation healthy' : sbxRes.stderr.slice(0, 200),
-        actionHint: sbxRes.exitCode === 0 ? undefined : 'Check WSL2 Ubuntu Docker daemon and sandbox image.',
+        actionHint: sbxRes.exitCode === 0 ? undefined : sbxHint,
       });
     } catch (err) {
       checks.push({
@@ -73,7 +83,7 @@ export class DoctorService {
         label: `Sandbox (${this.sandbox.name})`,
         ok: false,
         detail: err instanceof Error ? err.message : String(err),
-        actionHint: 'Ensure Docker is running inside WSL2 Ubuntu.',
+        actionHint: sbxDownHint,
       });
     } finally {
       fs.rmSync(tmpSbx, { recursive: true, force: true });

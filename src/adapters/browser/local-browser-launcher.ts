@@ -149,7 +149,14 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       env.all_proxy = proxyUrl;
     }
     const headless = await this.configureDisplayMode(env);
-    const args = buildBrowserLaunchArgs({ cdpPort: this.cdpPort, profileDir: this.profileDir, url: 'about:blank', proxyUrl, headless });
+    const args = buildBrowserLaunchArgs({
+      cdpPort: this.cdpPort,
+      profileDir: this.profileDir,
+      url: 'about:blank',
+      proxyUrl,
+      headless,
+      disableDevShm: process.platform === 'linux',
+    });
     const ok = await this.spawnAndWaitForCdp(bin, args, env, proxyUrl ?? '', 8000);
     if (ok) return { ok: true };
     const msg = this.profile
@@ -253,14 +260,16 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     }
     const desired = (process.env.KITH_BROWSER_MODE || 'embedded').trim().toLowerCase();
     if (desired === 'desktop') {
-      if (!env.DISPLAY && fs.existsSync('/tmp/.X11-unix/X0')) env.DISPLAY = ':0';
-      if (!env.WAYLAND_DISPLAY && fs.existsSync('/mnt/wslg/runtime-dir/wayland-0')) env.WAYLAND_DISPLAY = 'wayland-0';
+      if (process.platform === 'linux') {
+        if (!env.DISPLAY && fs.existsSync('/tmp/.X11-unix/X0')) env.DISPLAY = ':0';
+        if (!env.WAYLAND_DISPLAY && fs.existsSync('/mnt/wslg/runtime-dir/wayland-0')) env.WAYLAND_DISPLAY = 'wayland-0';
+      }
       this.mode = 'desktop';
       return false;
     }
     delete env.DISPLAY;
     delete env.WAYLAND_DISPLAY;
-    if (desired !== 'headless' && hasLinuxBinary('Xvfb')) {
+    if (process.platform === 'linux' && desired !== 'headless' && hasLinuxBinary('Xvfb')) {
       const display = await this.ensureXvfb();
       if (display) {
         env.DISPLAY = display;
