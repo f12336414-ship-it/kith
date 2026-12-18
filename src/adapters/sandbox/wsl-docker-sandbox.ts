@@ -3,6 +3,7 @@ import type { SandboxSettings } from '../../contracts/settings-types.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { SandboxExecRequest, SandboxExecResult, SandboxPort } from '../../contracts/ports.js';
 
@@ -30,7 +31,14 @@ export function resolveDockerCommand(
       const dir = rawDir.trim();
       if (dir && exists(path.posix.join(dir, 'docker'))) return 'docker';
     }
-    const fallbacks = ['/usr/local/bin/docker', '/opt/homebrew/bin/docker', '/Applications/Docker.app/Contents/Resources/bin/docker'];
+    const homeDir = env.HOME?.trim() || os.homedir();
+    const fallbacks = [
+      path.posix.join(homeDir, '.orbstack/bin/docker'),
+      '/usr/local/bin/docker',
+      '/opt/homebrew/bin/docker',
+      '/Applications/OrbStack.app/Contents/MacOS/xbin/docker',
+      '/Applications/Docker.app/Contents/Resources/bin/docker',
+    ];
     return fallbacks.find((p) => exists(p)) ?? 'docker';
   }
   return 'docker';

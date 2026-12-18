@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { resolveLocalBrowserBinary } from '../dist/adapters/browser/browser-launch-config.js';
 import { buildPtySpawnSpec } from '../dist/adapters/config/oauth-helpers.js';
 import { resolveRcloneBinary } from '../dist/adapters/capabilities/drive-authorization.js';
@@ -198,7 +199,27 @@ test('samePath, macOS temp paths with +, shouldPassHostUser, and resolveDockerCo
     'docker'
   );
   assert.equal(
-    resolveDockerCommand('darwin', { PATH: '/usr/bin' }, (p) => p === '/Applications/Docker.app/Contents/Resources/bin/docker'),
+    resolveDockerCommand(
+      'darwin',
+      { PATH: '/usr/bin', HOME: '/Users/alice' },
+      (p) => p === '/Users/alice/.orbstack/bin/docker' || p === '/Applications/Docker.app/Contents/Resources/bin/docker'
+    ),
+    '/Users/alice/.orbstack/bin/docker'
+  );
+  assert.equal(
+    resolveDockerCommand(
+      'darwin',
+      { PATH: '/usr/bin', HOME: '/Users/alice' },
+      (p) => p === '/Applications/OrbStack.app/Contents/MacOS/xbin/docker'
+    ),
+    '/Applications/OrbStack.app/Contents/MacOS/xbin/docker'
+  );
+  assert.equal(
+    resolveDockerCommand(
+      'darwin',
+      { PATH: '/usr/bin', HOME: '/Users/alice' },
+      (p) => p === '/Applications/Docker.app/Contents/Resources/bin/docker'
+    ),
     '/Applications/Docker.app/Contents/Resources/bin/docker'
   );
 
@@ -217,4 +238,32 @@ test('samePath, macOS temp paths with +, shouldPassHostUser, and resolveDockerCo
     await assert.rejects(() => sbx.exec({ workDir: path.join(plusWs, 'bad$(id)'), command: 'echo 1' }), /Invalid workDir/);
     await assert.rejects(() => sbx.exec({ workDir: path.join(plusWs, 'bad:rw'), command: 'echo 1' }), /Invalid workDir/);
   });
+});
+
+test('scripts/setup-macos.sh passes bash syntax check, is executable, and renders escaped launchd plist', () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const scriptPath = path.join(rootDir, 'scripts', 'setup-macos.sh');
+  assert.notEqual(fs.statSync(scriptPath).mode & 0o111, 0);
+  execFileSync('bash', ['-n', scriptPath], { stdio: 'ignore' });
+
+  const helpOut = execFileSync('bash', [scriptPath, '--help'], { encoding: 'utf8' });
+  assert.match(helpOut, /--no-sandbox/);
+  assert.match(helpOut, /--no-launchd/);
+  assert.match(helpOut, /--print-plist/);
+
+  const plistOut = execFileSync('bash', [scriptPath, '--print-plist'], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      KITH_PORT: '3199',
+      KITH_SANDBOX_IMAGE: 'local/debian:13',
+      KITH_WORKSPACE_DIR: '/tmp/a&b<c>"d"\'e',
+    },
+  });
+  assert.match(plistOut, /<string>com\.kith\.agent<\/string>/);
+  assert.match(plistOut, /<string>dist\/watchdog\/supervisor\.js<\/string>/);
+  assert.match(plistOut, /\/\.orbstack\/bin/);
+  assert.match(plistOut, /<key>KITH_PORT<\/key>\s*<string>3199<\/string>/);
+  assert.match(plistOut, /<key>KITH_SANDBOX_IMAGE<\/key>\s*<string>local\/debian:13<\/string>/);
+  assert.match(plistOut, /<string>\/tmp\/a&amp;b&lt;c&gt;&quot;d&quot;&apos;e<\/string>/);
 });

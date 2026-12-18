@@ -54,6 +54,12 @@ npm run build
 npm run start:supervised
 ```
 
+macOS 可直接使用一键部署与自检脚本（自动校验 Node、构建、配置 OrbStack 沙箱并注册 `launchd` 开机自启；支持 `--no-sandbox` / `--no-launchd`）：
+
+```bash
+bash scripts/setup-macos.sh
+```
+
 启动后在浏览器访问：
 
 ```text
