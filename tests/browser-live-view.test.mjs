@@ -559,3 +559,12 @@ test('CdpLiveView ensureTarget reconciles dead targets, decodes HTML entity titl
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('macOS embedded uses a hidden desktop, respecting explicit modes', async () => {
+  const { macBackground } = await import('../dist/adapters/browser/mac-background.js');
+  assert.equal(macBackground('darwin', ''), true);
+  assert.equal(macBackground('darwin', ' Embedded '), true);
+  assert.equal(macBackground('darwin', 'desktop'), false);
+  assert.equal(macBackground('darwin', 'headless'), false);
+  assert.equal(macBackground('linux', 'embedded'), false);
+});

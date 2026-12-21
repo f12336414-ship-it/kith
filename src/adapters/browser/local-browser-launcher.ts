@@ -1,3 +1,4 @@
+import { hideMacBrowser, macBackground } from './mac-background.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,7 +30,7 @@ export { buildBrowserLaunchArgs, resolveBrowserProxyUrl, resolveWindowsProfileDi
 export class LocalBrowserLauncher implements BrowserLauncherPort {
   private readonly profileDir: string;
   readonly cdpUrl: string;
-  mode: BrowserLaunchMode = process.platform === 'win32'
+  mode: BrowserLaunchMode = process.platform === 'win32' || macBackground()
     ? 'desktop'
     : (isWindowsHostBrowserMode() && !resolveWindowsHostConfig().background ? 'desktop' : 'headless');
   private launchedPid: number | null = null;
@@ -158,6 +159,10 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       disableDevShm: process.platform === 'linux',
     });
     const ok = await this.spawnAndWaitForCdp(bin, args, env, proxyUrl ?? '', 8000);
+    if (ok && macBackground() && this.launchedPid) {
+      try { await hideMacBrowser(this.launchedPid); }
+      catch { return { ok: false, error: 'Chrome 已启动，但未能隐藏独立窗口' }; }
+    }
     if (ok) return { ok: true };
     const msg = this.profile
       ? '独立浏览器档案未能启动，或目标 CDP 端口已被其他浏览器占用'
@@ -259,7 +264,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       return false;
     }
     const desired = (process.env.KITH_BROWSER_MODE || 'embedded').trim().toLowerCase();
-    if (desired === 'desktop') {
+    if (desired === 'desktop' || macBackground()) {
       if (process.platform === 'linux') {
         if (!env.DISPLAY && fs.existsSync('/tmp/.X11-unix/X0')) env.DISPLAY = ':0';
         if (!env.WAYLAND_DISPLAY && fs.existsSync('/mnt/wslg/runtime-dir/wayland-0')) env.WAYLAND_DISPLAY = 'wayland-0';
