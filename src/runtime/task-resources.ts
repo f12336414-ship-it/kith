@@ -1,3 +1,5 @@
+import { desktopTag } from '../contracts/runtime-types.js';
+import { taskLimits } from './permission-session.js';
 import { profileName } from '../contracts/browser-profiles.js';
 import type { ExternalMcpConfig } from '../contracts/runtime-types.js';
 import type { ExternalMcpPort } from '../contracts/ports.js';
@@ -26,7 +28,7 @@ export function browserForProfile(configs: ExternalMcpConfig[], profile?: string
 }
 
 type Servers = ReturnType<ExternalMcpPort['getServersForLane']>;
-export type Mounts = { servers: Servers; managedBrowser?: { name: string; server: string } };
+export type Mounts = { servers: Servers; desktopServers?: string[]; managedBrowser?: { name: string; server: string } };
 
 export function resolveTaskBrowserCdpUrl(mounts: Mounts): string | undefined {
   for (const server of mounts.servers) {
@@ -67,10 +69,27 @@ export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts &
   const requested = tags?.find(t => t.startsWith('browser:'))?.slice(8);
   const profile = profileName(payload._model?.browserProfile ?? requested ?? '');
   const all = mcps.listConfigs();
-  const selected = browserForProfile(all, profile);
-  const configs = all.filter(c => !c.tags.some(browserTag) || selected.includes(c));
+  const limits = taskLimits(task);
+  const desktopAllowed = task.sideEffect === true && !limits.readOnly && !limits.denyPlatformWrites &&
+    !limits.limited && task.scopeId !== 'ws:discovery' && !payload.readOnly && !payload.previewOnly &&
+    payload.recoveryMode !== 'reconcile_readonly';
+  const eligible = all.filter(c => {
+    const tag = desktopTag(c);
+    return !tag || (desktopAllowed && tags?.includes(tag) && c.tags.includes(tag));
+  });
+  const selected = browserForProfile(eligible, profile);
+  const configs = eligible.filter(c => !c.tags.some(browserTag) || selected.includes(c));
   if (tags?.some(browserTag)) tags.push(...selected.flatMap(c => c.tags.filter(browserTag)));
   const servers = mcps.getServersForLane('task', tags, configs);
+  const desktopServers: string[] = [];
+  for (const config of configs) {
+    if (!config.enabled || !servers.some(s => s.name === config.name)) continue;
+    if (!config.tags.some(browserTag) && config.lockKey?.trim()) keys.add(config.lockKey.trim());
+    if (desktopTag(config)) {
+      keys.add('desktop:default');
+      desktopServers.push(config.name);
+    }
+  }
   let managedBrowser;
   for (const config of selected) {
     if (!servers.some(s => s.name === config.name)) continue;
@@ -82,5 +101,5 @@ export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts &
       if (config.lockKey) keys.add(config.lockKey);
     }
   }
-  return { keys: [...keys].sort(), servers, ...(managedBrowser && { managedBrowser }) };
+  return { keys: [...keys].sort(), servers, ...(desktopServers.length && { desktopServers }), ...(managedBrowser && { managedBrowser }) };
 }

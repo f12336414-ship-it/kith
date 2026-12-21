@@ -1,3 +1,4 @@
+import { desktopTag } from '../contracts/runtime-types.js';
 import type { EmailAccountConfig, ExternalMcpPort, LocalToolsPort, SecretsPort, SettingsPort, SkillLoaderPort } from '../contracts/ports.js';
 import type { CapabilityDescriptor } from '../contracts/types.js';
 import { formatBoundSitesSummary } from './login-prompt-manager.js';
@@ -27,7 +28,8 @@ export function buildDynamicCapabilities(deps: CapabilityCatalogDeps): Capabilit
     ? mcps
         .map(
           (m) =>
-            `${m.name} (${m.transport}, ${m.enabled ? 'enabled' : 'disabled'}, ${m.transport === 'stdio' ? m.command : m.url})`
+            `${m.name} (${m.transport}, ${m.enabled ? 'enabled' : 'disabled'}, ${m.transport === 'stdio' ? m.command : m.url})` +
+            (desktopTag(m) ? ` 仅明确请求桌面控制时派发 sideEffect=true, payload.mcpTags=["${desktopTag(m)}"]，需用户审批` : '')
         )
         .join('; ')
     : '暂未配置任何外部 MCP（未接入 browser-use / playwright 等外部浏览器工具）';

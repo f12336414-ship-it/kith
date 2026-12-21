@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getCliProvider, type CliOAuthSpec } from '../../contracts/cli-providers.js';
+import { profileEnv, getCliProvider, type CliOAuthSpec } from '../../contracts/cli-providers.js';
 import type { OAuthPort, SettingsPort } from '../../contracts/ports.js';
 import type { AcpPreset } from '../../contracts/model-types.js';
 import type { AuthProfileInfo, OAuthSessionInfo } from '../../contracts/settings-types.js';
@@ -83,7 +83,7 @@ export class OAuthManager implements OAuthPort {
     const proxy = input.proxyUrl?.trim() ?? this.settings.get().network.proxyUrl?.trim();
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
-      HOME: stageDir, USERPROFILE: stageDir, NO_BROWSER: 'true', TERM: 'xterm-256color',
+      ...profileEnv(preset, stageDir, process.platform), NO_BROWSER: 'true', TERM: 'xterm-256color',
       ...(proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, https_proxy: proxy, ALL_PROXY: proxy } : {}),
     };
     const child = spawnOAuthProcess(preset, oauth, stageDir, env);

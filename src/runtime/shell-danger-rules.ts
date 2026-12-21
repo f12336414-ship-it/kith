@@ -225,6 +225,8 @@ function classifySegment(text: string, allowsWrite: (target: string) => boolean)
   const tool = words[0] ?? '';
   const args = words.slice(1).map(arg => arg.replace(/^(['"])(.*)\1$/, '$2'));
   if (/^command\s+-[vV]\s+[\w.-]+(?:\s+[\w.-]+)*$/.test(clean)) return READ;
+  if (/^sw_vers(?: +-(?:productVersion|buildVersion|productName))?$/.test(clean)) return READ;
+  if (/^sysctl +-n +(?:machdep\.cpu\.brand_string|hw\.(?:memsize|ncpu|optional\.arm64))$/.test(clean)) return READ;
   if (tool === 'echo' || tool === 'printf') return READ;
   if (tool === 'git' && /^(?:status|log|show|diff|rev-parse|ls-files)$/.test(args[0] ?? '') &&
       !args.some(arg => UNSAFE_OPTION.test(arg) || arg === '-c')) return READ;

@@ -1,7 +1,7 @@
 import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getCliProvider } from '../../../contracts/cli-providers.js';
+import { profileEnv, getCliProvider } from '../../../contracts/cli-providers.js';
 import type { AcpSettings } from '../../../contracts/model-types.js';
 import type { EffortTier } from '../../../contracts/types.js';
 
@@ -23,8 +23,7 @@ export function buildMinimalChildEnv(cfg: AcpSettings, apiKey?: string, profileH
     if (val !== undefined) env[key] = val;
   }
   if (profileHome) {
-    env.HOME = profileHome;
-    env.USERPROFILE = profileHome;
+    Object.assign(env, profileEnv(cfg.preset, profileHome, process.platform));
     env.APPDATA = path.join(profileHome, 'AppData', 'Roaming');
     env.LOCALAPPDATA = path.join(profileHome, 'AppData', 'Local');
   }

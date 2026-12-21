@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { desktopTag } from '../../contracts/runtime-types.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ExternalMcpPort, SecretsPort } from '../../contracts/ports.js';
@@ -41,6 +43,8 @@ export class ExternalMcpManager implements ExternalMcpPort {
 
     for (const cfg of configs) {
       if (!cfg.enabled) continue;
+      const desktop = desktopTag(cfg);
+      if (desktop && (lane !== 'task' || !tagSet?.has(desktop) || !cfg.tags.includes(desktop))) continue;
       if (!cfg.allowedLanes.includes(lane)) continue;
       if (tagSet && cfg.tags.length > 0 && !cfg.tags.some((t) => tagSet.has(t))) continue;
 
@@ -61,6 +65,7 @@ export class ExternalMcpManager implements ExternalMcpPort {
             if (val) envMap[envName] = val;
           }
         }
+        if (cfg.useHostHome === true && lane === 'task' && desktop) envMap.HOME = homedir();
         const env = Object.entries(envMap).map(([name, value]) => ({ name, value }));
         out.push({ name: cfg.name, command: cfg.command, args: cfg.args ?? [], env });
       }

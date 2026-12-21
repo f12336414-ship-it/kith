@@ -26,6 +26,7 @@ interface TaskLaneDeps extends WorkerServices {
 interface RunningTask extends ActiveTaskContext {
   controller: AbortController;
   servers: ReturnType<typeof taskResources>['servers'];
+  desktopServers?: string[];
   managedBrowser?: ReturnType<typeof taskResources>['managedBrowser'];
   completion?: Promise<void>;
   acceptingTools: boolean;
@@ -137,7 +138,7 @@ export class TaskLaneManager {
         }
         const controller = new AbortController();
         const attempt: RunningTask = {
-          task, servers, managedBrowser: resources.managedBrowser, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
+          task, servers, desktopServers: resources.desktopServers, managedBrowser: resources.managedBrowser, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
           allowedWriteRoots: task.capabilityCeiling?.allowedWriteRoots ?? [this.deps.workspaceDir],
           traceEvents: [{ step: 'start', at: new Date().toISOString(), resourceKeys: keys }],
           onLocksReleased: () => this.kick(),
@@ -232,6 +233,9 @@ export class TaskLaneManager {
         attempt.controller.signal.throwIfAborted();
         const payload = JSON.parse(task.payloadJson) as Record<string, unknown>;
         const deps = { ...this.deps, gate: this.gate };
+        if (attempt.desktopServers?.length && !await this.gate.approveDesktop(attempt, attempt.desktopServers)) {
+          throw new Error('桌面控制未获批准，未启动桌面 MCP。');
+        }
         if (task.kind === 'system-sandbox' && !system) throw new Error('System sandbox request did not survive restart.');
         outcome = system || typeof payload.sandboxCommand === 'string'
           ? await executeSandboxTask(deps, attempt, payload, system?.request)

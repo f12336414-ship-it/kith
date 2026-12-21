@@ -22,6 +22,12 @@ export interface LockAcquireResult {
   blockedBy?: { resourceKey: string; ownerTaskId: string };
 }
 
+export function desktopTag(server: ExternalMcpConfig): string | undefined {
+  if (server.name.toLowerCase() === 'freefall') return 'desktop:freefall';
+  return server.tags.find(tag => tag.startsWith('desktop:')) ??
+    (server.tags.includes('desktop') ? 'desktop:' + server.name : undefined);
+}
+
 export interface ExternalMcpConfig {
   name: string;
   transport: 'http' | 'stdio';
@@ -34,6 +40,7 @@ export interface ExternalMcpConfig {
   tags: string[];
   riskLevel: 'low' | 'medium' | 'high';
   lockKey?: string;
+  useHostHome?: boolean;
   enabled: boolean;
   headerSecrets?: Record<string, string>;
 }

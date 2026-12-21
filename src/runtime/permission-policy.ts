@@ -212,6 +212,15 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   const fileChange = req.kind === 'edit' || req.kind === 'move' || req.kind === 'delete';
   const projectOnly = () => decide('protected', '工位档案禁止直接写文件，请改用 kith_memory_save(target="project") 更新正文');
   if (fileChange && extractTargetPathList(req).some(managed)) return projectOnly();
+  if (req.toolName === 'desktop_mcp_mount') {
+    if (ctx.readOnly || ctx.denyPlatformWrites || ctx.limited || ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery') {
+      return decide('protected', '受限任务禁止控制桌面');
+    }
+    return evaluate([
+      { rule: 'desktopControl', reason: '桌面控制需要确认' },
+      { rule: 'externalTool', reason: '外部工具执行限制' },
+    ], true);
+  }
   if (req.toolName === 'task_budget') return decide('budget', '追加工具调用额度');
   if (req.kind !== 'delete' && !/\s/.test(req.toolName) &&
       /^(?:.*[_-])?(?:publish|delete|remove|drop|destroy|purge|wipe|send_email|send_message|post_tweet|submit_payment|checkout|transfer)(?:[_-].*)?$/i.test(req.toolName)) {

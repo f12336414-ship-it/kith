@@ -84,6 +84,15 @@ export class TaskApprovalGate {
 
   async waitForTaskTools(taskId: string): Promise<void> { await this.turns.get(taskId); }
 
+  async approveDesktop(active: ActiveTaskContext, servers: string[]): Promise<boolean> {
+    if (!this.isAvailable(active) || !active.task.sideEffect) return false;
+    const req: PermissionRequest = {
+      sessionId: active.task.id, toolName: 'desktop_mcp_mount', title: '授权本次任务查看和操作桌面',
+      rawInput: { servers }, options: ALLOW_OPTIONS,
+    };
+    return this.admit(active, req, 'execute', '允许本次任务通过 ' + servers.join(', ') + ' 读取屏幕并操作鼠标和键盘？');
+  }
+
   async extendBudget(active: ActiveTaskContext, used: number, extra: number, context: string): Promise<boolean> {
     const release = await this.enter(active.task.id);
     try {

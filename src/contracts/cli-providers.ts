@@ -130,3 +130,9 @@ const PROVIDER_MAP = new Map<string, CliProviderSpec>(CLI_PROVIDERS.map((p) => [
 export function getCliProvider(preset: string): CliProviderSpec | undefined {
   return PROVIDER_MAP.get(preset);
 }
+
+// Select agy 1.6.1's file fallback inside isolated homes without a login keychain.
+export function profileEnv(preset: AcpPreset, home: string, platform: string): Record<string, string> {
+  return { HOME: home, USERPROFILE: home,
+    ...(platform === 'darwin' && preset === 'agy' ? { SSH_TTY: '/dev/null' } : {}) };
+}
