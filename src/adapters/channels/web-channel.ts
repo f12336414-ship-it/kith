@@ -149,6 +149,7 @@ export class WebChannel implements ChannelPort {
       cleanup();
       client.destroy();
     }
+    server?.closeAllConnections();
     await closed;
   }
 
