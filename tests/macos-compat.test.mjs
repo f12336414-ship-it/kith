@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveLocalBrowserBinary } from '../dist/adapters/browser/browser-launch-config.js';
+import { mountedChrome, resolveLocalBrowserBinary } from '../dist/adapters/browser/browser-launch-config.js';
 import { buildPtySpawnSpec } from '../dist/adapters/config/oauth-helpers.js';
 import { resolveRcloneBinary } from '../dist/adapters/capabilities/drive-authorization.js';
 import { buildMacOsToastArgs, resolveToastBackend } from '../dist/adapters/channels/toast-notifier.js';
@@ -267,3 +267,21 @@ test('scripts/setup-macos.sh passes bash syntax check, is executable, and render
   assert.match(plistOut, /<key>KITH_SANDBOX_IMAGE<\/key>\s*<string>local\/debian:13<\/string>/);
   assert.match(plistOut, /<string>\/tmp\/a&amp;b&lt;c&gt;&quot;d&quot;&apos;e<\/string>/);
 });
+
+test('mounted Chrome requires a real executable and a verified Google signature', () => withTempDir(root => {
+  const bundle = path.join(root, 'Work SSD', 'Applications', 'Google Chrome.app');
+  const bin = path.join(bundle, 'Contents', 'MacOS', 'Google Chrome');
+  assert.equal(mountedChrome(root, () => true), null);
+  fs.mkdirSync(path.dirname(bin), {recursive:true});
+  fs.writeFileSync(bin, 'fake', {mode:0o600});
+  if (process.platform !== 'win32') assert.equal(mountedChrome(root, () => true), null);
+  fs.chmodSync(bin, 0o755);
+  assert.equal(mountedChrome(root, () => false), null);
+  assert.equal(mountedChrome(root, app => app === bundle), bin);
+  assert.equal(mountedChrome(root), null);
+  if (process.platform !== 'win32') {
+    fs.renameSync(bin, bin + '.real');
+    fs.symlinkSync(bin + '.real', bin);
+    assert.equal(mountedChrome(root, () => true), null);
+  }
+}));

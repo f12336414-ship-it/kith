@@ -155,11 +155,39 @@ export async function startXvfbDisplay(): Promise<{ child: ChildProcess; display
   return null;
 }
 
+function signedChrome(bundle: string): boolean {
+  try {
+    execFileSync('/usr/bin/codesign', [
+      '--verify', '-R=anchor apple generic and identifier "com.google.Chrome" and certificate leaf[subject.OU] = "EQHXZ8M8AV"',
+      bundle,
+    ], { stdio: 'ignore', timeout: 3000 });
+    return true;
+  } catch { return false; }
+}
+
+// A removable disk may contain an unrelated executable named Google Chrome.
+export function mountedChrome(root = '/Volumes', verify = signedChrome): string | null {
+  let volumes: fs.Dirent[];
+  try { volumes = fs.readdirSync(root, { withFileTypes: true }); }
+  catch { return null; }
+  for (const volume of volumes) {
+    if (!volume.isDirectory() || volume.name.startsWith('.')) continue;
+    const bundle = path.join(root, volume.name, 'Applications', 'Google Chrome.app');
+    const bin = path.join(bundle, 'Contents', 'MacOS', 'Google Chrome');
+    try {
+      if (!fs.lstatSync(bin).isFile() || fs.realpathSync(bin) !== bin) continue;
+      fs.accessSync(bin, fs.constants.X_OK);
+      if (verify(bundle)) return bin;
+    } catch { continue; } // Inaccessible or unmounted during discovery.
+  }
+  return null;
+}
+
 /** Resolve local Playwright or system Chromium/Chrome binary for same-OS browser mode. */
 export function resolveLocalBrowserBinary(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-  opts?: { arch?: string; homeDir?: string; systemApps?: readonly string[] }
+  opts?: { arch?: string; homeDir?: string; systemApps?: readonly string[]; volumesDir?: string }
 ): string | null {
   const explicit = env.KITH_BROWSER_BIN?.trim();
   if (explicit && fs.existsSync(explicit)) return explicit;
@@ -213,6 +241,8 @@ export function resolveLocalBrowserBinary(
     ];
     const foundApp = macApps.find((c) => fs.existsSync(c));
     if (foundApp) return foundApp;
+    const external = mountedChrome(opts?.volumesDir);
+    if (external) return external;
   }
 
   for (const cmd of ['google-chrome', 'chromium', 'chromium-browser']) {
