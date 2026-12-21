@@ -1,4 +1,4 @@
-import { hideMacBrowser, macBackground } from './mac-background.js';
+import { hideProfileWindow, macBackground } from './mac-background.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -49,6 +49,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     this.cdpUrl = `http://127.0.0.1:${this.cdpPort}`;
   }
 
+  hideWindow() { return hideProfileWindow(this.profileDir, this.cdpPort); }
   get profileName(): string { return this.profile || 'default'; }
 
   dispose(): void {
@@ -63,7 +64,6 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     const cfg = resolveWindowsHostConfig();
     return this.profile ? { ...cfg, profileDir: resolveWindowsProfileDir(cfg.profileDir, this.profile), cdpPort: this.cdpPort + 1 } : cfg;
   }
-
   private async fetchVersionWs(): Promise<string | null> {
     this.ensureBridge?.();
     try {
@@ -116,7 +116,8 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
         this.launchedPid = null;
       } else {
         const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl, { protectedIds: this.coordinator?.getProtectedTargetIds(this.cdpUrl) });
-        const message = this.mode === 'desktop'
+        await this.hideWindow();
+        const message = this.mode === 'desktop' && !macBackground()
           ? '已在专用浏览器窗口中打开登录页'
           : '已在 Kith 内置浏览器中打开目标页面';
         return { launched: true, alreadyRunning: true, cdpUrl: this.cdpUrl, targetId, message };
@@ -128,12 +129,12 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       return { launched: false, alreadyRunning: false, cdpUrl: this.cdpUrl, message: started.error! };
     }
     const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl, { protectedIds: this.coordinator?.getProtectedTargetIds(this.cdpUrl) });
-    const message = this.mode === 'desktop'
+    await this.hideWindow();
+    const message = this.mode === 'desktop' && !macBackground()
       ? '已自动弹出专用登录浏览器，完成后点击下方确认（登录态将持久保留）'
       : '内置浏览器已在后台就绪，可直接在下方实时窗口操作登录（登录态将持久保留）';
     return { launched: true, alreadyRunning: false, cdpUrl: this.cdpUrl, targetId, message };
   }
-
   private async spawnLocalBrowser(proxyUrl?: string): Promise<{ ok: boolean; error?: string }> {
     const bin = resolveLocalBrowserBinary();
     if (!bin) {
@@ -160,7 +161,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     });
     const ok = await this.spawnAndWaitForCdp(bin, args, env, proxyUrl ?? '', 8000);
     if (ok && macBackground() && this.launchedPid) {
-      try { await hideMacBrowser(this.launchedPid); }
+      try { await this.hideWindow(); }
       catch { return { ok: false, error: 'Chrome 已启动，但未能隐藏独立窗口' }; }
     }
     if (ok) return { ok: true };
@@ -169,7 +170,6 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       : '浏览器已拉起但调试端口暂未就绪，请稍候点击「重新连接」';
     return { ok: false, error: msg };
   }
-
   private async openWindowsHostUrl(safeUrl: string): Promise<BrowserLaunchResult> {
     const protectedIds = this.coordinator?.getProtectedTargetIds(this.cdpUrl);
     if (await this.isRunning()) {
@@ -195,7 +195,6 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       message,
     };
   }
-
   private async spawnWindowsHost(): Promise<{ ok: boolean; error?: string; cdpPort: number }> {
     const cfg = this.windowsConfig();
     if (!cfg.bin) {
@@ -219,7 +218,6 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       : `Windows Chrome 已拉起但未能通过 wsl-cdp-bridge 连接到端口 ${cfg.cdpPort}，请检查 wsl-cdp-bridge 服务状态`;
     return { ok: false, cdpPort: cfg.cdpPort, error: msg };
   }
-
   private async spawnAndWaitForCdp(
     bin: string,
     args: string[],
@@ -257,7 +255,6 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     }
     return false;
   }
-
   private async configureDisplayMode(env: NodeJS.ProcessEnv): Promise<boolean> {
     if (process.platform === 'win32') {
       this.mode = 'desktop';
@@ -285,7 +282,6 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     this.mode = 'headless';
     return true;
   }
-
   private async ensureXvfb(): Promise<string | null> {
     if (this.xvfbChild && !this.xvfbChild.killed && this.xvfbDisplay) return this.xvfbDisplay;
     const started = await startXvfbDisplay();

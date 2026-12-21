@@ -68,6 +68,7 @@ export interface BrowserLiveViewPort {
 }
 
 export interface BrowserLauncherPort {
+  hideWindow?(): Promise<void>;
   readonly cdpUrl: string;
   readonly mode?: BrowserLaunchMode;
   readonly profileName?: string;

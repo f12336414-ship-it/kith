@@ -66,6 +66,7 @@ export class CdpLiveView implements BrowserLiveViewPort {
 
     if (wantedId && targets.some((t) => t.id === wantedId)) {
       await fetch(`${this.launcher.cdpUrl}/json/activate/${encodeURIComponent(wantedId)}`, { signal: AbortSignal.timeout(2000) }).catch(() => undefined);
+      await this.launcher.hideWindow?.();
       this.session?.onTargetBound?.(wantedId);
       return this.describe(targets, wantedId, { desiredUrl });
     }
@@ -86,6 +87,7 @@ export class CdpLiveView implements BrowserLiveViewPort {
       if (!res.ok) throw new Error('无法新建内置浏览器标签页');
       const created = await res.json() as CdpListEntry;
       if (!created?.id) throw new Error('内置浏览器未返回新标签');
+      await this.launcher.hideWindow?.();
       return this.requireTarget(created.id);
     }
 
@@ -95,6 +97,7 @@ export class CdpLiveView implements BrowserLiveViewPort {
       const command = input.action === 'switch_tab' ? 'activate' : 'close';
       const res = await fetch(`${this.launcher.cdpUrl}/json/${command}/${encodeURIComponent(target.id)}`, { signal: AbortSignal.timeout(2000) });
       if (!res.ok) throw new Error('目标标签页操作失败，请重新选择。');
+      await this.launcher.hideWindow?.();
       return command === 'activate' ? this.requireTarget(target.id) : this.getState();
     }
 
