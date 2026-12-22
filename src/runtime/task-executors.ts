@@ -37,6 +37,7 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
   capabilityServer: CapabilityServerPort;
   externalMcps: ExternalMcpPort;
   launchProfile?: (profile: string) => Promise<string>;
+  ensureBrowserRunning?: (cdpUrl: string) => Promise<void>;
   beginBrowserLease?: (cdpUrl: string) => Promise<() => Promise<void>>;
   stallTimeoutMs?: number;
   isWaitingLogin?: (taskId: string) => boolean;
@@ -94,6 +95,7 @@ export async function executeWorkerTask(
   const loadedSkills = skillIds.map((id) => deps.skills.readSkill(id)).filter((skill) => skill !== null);
   await connectBrowser(attempt, deps.launchProfile);
   const cdpUrl = resolveTaskBrowserCdpUrl(attempt);
+  if (cdpUrl && !attempt.managedBrowser) await deps.ensureBrowserRunning?.(cdpUrl);
   const releaseBrowserTabs = cdpUrl && deps.beginBrowserLease ? await deps.beginBrowserLease(cdpUrl).catch(() => undefined) : undefined;
   try {
   const mcpServers = [

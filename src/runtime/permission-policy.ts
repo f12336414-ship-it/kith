@@ -2,7 +2,7 @@ import { targetsLocalControl } from '../kernel/local-control.js';
 import { RULES, INTERNAL_TOOLS, type ApprovalPolicy, type Rule, type RuleMatch, type PermissionFacts, type InternalToolName } from '../contracts/permissions.js';
 import {
   evaluateRegisteredMonitor, isDiscoveryReadOnlyBrowser, isExactExternalMcpTool,
-  isRestrictedOrchestrationTool, isTempWorkerAllowedTool, matchPermissions, parseToolIdentifier,
+  isRestrictedOrchestrationTool, isTempWorkerAllowedTool, MANAGED_BROWSER_SERVERS, matchPermissions, parseToolIdentifier,
 } from './permission-match.js';
 import { operationTarget, platformId, reserveRule, type ActionLookup } from './permission-target.js';
 import type { PermissionRequest } from '../contracts/types.js';
@@ -47,8 +47,9 @@ function extractTargetPathList(req: PermissionRequest): string[] {
     // ACP edit_file uses Target for the old text, not a second destination.
     if (key === 'Target' && req.toolName === 'edit_file' && req.kind === 'edit' &&
         typeof raw.Path === 'string' && raw.Path.trim() && typeof raw.Replacement === 'string') continue;
-    if (PATH_INPUT_KEY_SET.has(key.toLowerCase()) && typeof val === 'string' && val.trim()) {
-      out.push(val.trim());
+    if (PATH_INPUT_KEY_SET.has(key.toLowerCase())) {
+      if (typeof val === 'string' && val.trim()) out.push(val.trim());
+      else if (Array.isArray(val)) out.push(...val.filter((s): s is string => typeof s === 'string' && !!s.trim()).map((s) => s.trim()));
     }
   }
   return out;
@@ -258,7 +259,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     // A command-shaped argument does not make a third-party MCP a host shell.
     const parsed = parseToolIdentifier(req.toolName);
     if (parsed?.server) {
-      const managedBrowser = (parsed.server === 'browser-use' || parsed.server === 'playwright') && parsed.tool.startsWith('browser_');
+      const managedBrowser = MANAGED_BROWSER_SERVERS.has(parsed.server) && parsed.tool.startsWith('browser_');
       if (managedBrowser) {
         if (isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
         if ((ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites) && !isDiscoveryReadOnlyBrowser(parsed.tool, command)) {
@@ -285,6 +286,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     return evaluate(checks, checks.some(check => check.rule !== 'shellRead'));
   }
   const tailParsed = parseToolIdentifier(req.toolName);
+  if (tailParsed?.tool.startsWith('browser_') && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
   if ((ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites) && tailParsed?.tool.startsWith('browser_') && !isDiscoveryReadOnlyBrowser(tailParsed.tool, command)) {
     return decide('protected', '仅预览或只读任务禁止页面写入操作');
   }

@@ -36,6 +36,50 @@ export class ExternalMcpManager implements ExternalMcpPort {
     fs.renameSync(tmp, this.configPath);
   }
 
+  ensureBuiltinBrowser(opts: { command: string; scriptPath: string; cdpUrl: string; workspaceDir: string }): void {
+    const configs = this.listConfigs();
+    const isBrowserTag = (t: string) => t === 'browser' || t === 'web' || /^browser:[\w.-]{1,64}$/.test(t);
+    const existing = configs.find((c) => c.name === 'kith-browser');
+    if (existing) {
+      const env = existing.env ?? {};
+      const needsUpdate =
+        existing.command !== opts.command ||
+        existing.args?.[0] !== opts.scriptPath ||
+        env.KITH_WORKSPACE_DIR !== opts.workspaceDir ||
+        !env.NO_PROXY?.includes('127.0.0.1') ||
+        !env.no_proxy?.includes('127.0.0.1');
+      if (!needsUpdate) return;
+      existing.command = opts.command;
+      existing.args = [opts.scriptPath];
+      existing.env = {
+        ...env,
+        KITH_WORKSPACE_DIR: opts.workspaceDir,
+        NO_PROXY: env.NO_PROXY?.includes('127.0.0.1') ? env.NO_PROXY : '127.0.0.1,localhost',
+        no_proxy: env.no_proxy?.includes('127.0.0.1') ? env.no_proxy : '127.0.0.1,localhost',
+      };
+      this.saveConfigs(configs);
+      return;
+    }
+    if (configs.some((c) => c.tags.some(isBrowserTag))) return;
+    configs.push({
+      name: 'kith-browser',
+      transport: 'stdio',
+      command: opts.command,
+      args: [opts.scriptPath],
+      env: {
+        BU_CDP_URL: opts.cdpUrl,
+        KITH_WORKSPACE_DIR: opts.workspaceDir,
+        NO_PROXY: '127.0.0.1,localhost',
+        no_proxy: '127.0.0.1,localhost',
+      },
+      allowedLanes: ['task'],
+      tags: ['browser', 'web'],
+      riskLevel: 'medium',
+      enabled: true,
+    });
+    this.saveConfigs(configs);
+  }
+
   getServersForLane(lane: 'chat' | 'task', tags?: string[], configs = this.listConfigs()): AcpMcpServerConfig[] {
     if (tags !== undefined && tags.length === 0) return [];
     const tagSet = tags && tags.length > 0 ? new Set(tags) : null;

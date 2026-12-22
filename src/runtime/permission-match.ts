@@ -8,6 +8,8 @@ import { isReadOnlyBrowserExec } from './permission-paths.js';
 import { resolveMonitorCommand } from './workstream-protocol.js';
 import { platformId } from './permission-target.js';
 
+export const MANAGED_BROWSER_SERVERS = new Set(['browser-use', 'playwright', 'kith-browser']);
+
 const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
 const VALID_TOOL_ID_RE = /^[a-zA-Z0-9._:/-]+$/;
 const DISCOVERY_READONLY_BROWSER_TOOLS = new Set([
@@ -37,7 +39,7 @@ export function isExactExternalMcpTool(req: PermissionRequest, allowedServers: R
   if (!parsed) return false;
   if (parsed.server && allowedServers.has(parsed.server)) return true;
   if (!parsed.server && parsed.tool.startsWith('browser_')) {
-    return allowedServers.has('browser-use') || allowedServers.has('playwright');
+    return [...MANAGED_BROWSER_SERVERS].some((s) => allowedServers.has(s));
   }
   return false;
 }
