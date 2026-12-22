@@ -203,6 +203,8 @@ export interface InternalToolHandlers {
   missionStatus?: (input: { missionId?: string; limit?: number }) => Promise<import('./mission-types.js').MissionDetailRecord | { missions: import('./mission-types.js').MissionRecord[]; tempRoles: import('./mission-types.js').TempRoleStatsRecord[] } | null>;
   missionCancel?: (input: { missionId: string; reason?: string }, context?: ToolExecutionContext) => Promise<{ ok: boolean; mission: import('./mission-types.js').MissionRecord | null }>;
   summonTempWorker?: (input: import('./mission-types.js').SummonTempWorkerInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; missionId: string; nodeId: string; taskId: string; deliverableDir: string }>;
+  createWorkstream?: (input: Pick<import('./workstream-types.js').CreateWorkstreamInput,
+    'title' | 'slug' | 'goal' | 'nextStep' | 'platforms' | 'cadence' | 'wakeAt' | 'autonomy'>) => Promise<unknown>;
   promoteTempRole?: (input: import('./mission-types.js').PromoteTempRoleInput, context?: ToolExecutionContext) => Promise<import('./mission-types.js').PromoteTempRoleResult>;
 }
 

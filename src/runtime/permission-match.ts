@@ -89,7 +89,7 @@ const TEMP_WORKER_ALLOWED_TOOLS = new Set<string>([
   'kith_sandbox_exec', 'kith_read_public_page', 'kith_discovery_fetch', 'kith_hf_files',
 ]);
 const RESTRICTED_ORCHESTRATION_TOOLS = new Set<string>([
-  'kith_mission_create', 'kith_mission_cancel', 'kith_summon_temp_worker', 'kith_promote_temp_role',
+  'kith_mission_create', 'kith_mission_cancel', 'kith_summon_temp_worker', 'kith_workstream_create', 'kith_promote_temp_role',
 ]);
 export const isTempWorkerAllowedTool = (tool: string): boolean => TEMP_WORKER_ALLOWED_TOOLS.has(tool);
 export const isRestrictedOrchestrationTool = (

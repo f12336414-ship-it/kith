@@ -167,6 +167,11 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
       if (ctx.lookup && !target.platform) return decide('protected', '回执不存在或不属于当前工位');
       if (raw?.status === 'failed_safe') category = 'unlock';
     }
+    if (tool === 'kith_workstream_create' && raw?.autonomy === 'full') {
+      const verdict = decide('memory', '创建完全自治工位', tool);
+      if (verdict.decision !== 'allow') return verdict;
+      return { ...verdict, decision: 'ask', reason: '创建完全自治工位需确认' };
+    }
     if (tool === 'kith_memory_save') {
       if (raw?.target === 'project') {
         const rawName = typeof raw.projectName === 'string' && raw.projectName.trim()

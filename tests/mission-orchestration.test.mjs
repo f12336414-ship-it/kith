@@ -232,7 +232,7 @@ test('Temp workers are physically isolated from browser cookies, external action
       const writeInside = permSession.evaluate(tempTask, { sessionId: 's1', toolName: 'write_file', title: 'write', kind: 'edit', rawInput: { Path: deliverableFile, Content: 'ok' }, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] });
       assert.equal(writeInside.decision, 'allow');
 
-      for (const blockedTool of ['kith_action_reserve', 'kith_send_email', 'kith_memory_save', 'kith_save_skill', 'kith_notify_user', 'kith_request_login', 'kith_summon_temp_worker', 'kith_mission_create', 'kith_promote_temp_role']) {
+      for (const blockedTool of ['kith_action_reserve', 'kith_send_email', 'kith_memory_save', 'kith_save_skill', 'kith_notify_user', 'kith_request_login', 'kith_summon_temp_worker', 'kith_mission_create', 'kith_workstream_create', 'kith_promote_temp_role']) {
         const verdict = permSession.evaluate(tempTask, { sessionId: 's1', toolName: blockedTool, title: blockedTool, rawInput: { platform: 'csdn', actionType: 'publish_post', content: 'hi', target: 'core' }, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] });
         assert.equal(verdict.decision, 'deny', `${blockedTool} must be denied for temp worker`);
       }
@@ -705,7 +705,7 @@ test('Regression Sec P0-1, P0-2, P0-3 & Arch P1-3: symlink escape, network/polic
 
       // ws:discovery & task-lane callers cannot escalate via mission tools or manual workstream
       const { task: discTask } = h.tasks.dispatchTask({ scopeId: 'ws:discovery', kind: 'discovery-collect', title: 'disc', payload: {} }, undefined, { origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true });
-      for (const tool of ['kith_mission_create', 'kith_mission_cancel', 'kith_summon_temp_worker', 'kith_promote_temp_role']) {
+      for (const tool of ['kith_mission_create', 'kith_mission_cancel', 'kith_summon_temp_worker', 'kith_workstream_create', 'kith_promote_temp_role']) {
         assert.equal(
           permDefault.evaluate(discTask, { sessionId: 's', toolName: tool, title: tool, rawInput: {}, options: [] }, { workspaceDir: ws }).decision,
           'deny',

@@ -31,7 +31,7 @@ export interface ToolHandlerDeps {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;
   workspaceDir: string;
   canonicalizePath?: (target: string) => string;
-  workstreams: Pick<WorkstreamService, 'updateWorkstream'>;
+  workstreams: Pick<WorkstreamService, 'createWorkstream' | 'updateWorkstream'>;
   memory: MemoryToolPort;
   tasks: TaskDispatchPort & Pick<TaskQueryPort, 'inspectTask'>;
   cancelTask: (id: string, caller?: string) => Promise<TaskCancellation>;
@@ -291,6 +291,10 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
         }
       : {}),
     ...(deps.discoveryRepo ? createDiscoveryToolHandlers(deps.discoveryRepo, scope, deps.discoveryFeedback) : {}),
+    createWorkstream: async input => {
+      if (!input.goal?.trim() || !input.slug?.trim()) throw new Error('工位标识和目标不能为空');
+      return deps.workstreams.createWorkstream({ ...input, autonomy: input.autonomy ?? 'draft' });
+    },
     ...(deps.missionHandlers ?? {}),
   };
 }

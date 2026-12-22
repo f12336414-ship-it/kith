@@ -6,6 +6,24 @@ export function createMissionToolSpecs(
   defineTool: DefineToolFn,
 ): InternalToolSpec[] {
   const specs: InternalToolSpec[] = [];
+  if (handlers.createWorkstream) {
+    const create = handlers.createWorkstream;
+    specs.push(defineTool(
+      'kith_workstream_create',
+      'Create a permanent workstream on explicit user request. Defaults to draft. Return persisted settings. Never use to update an existing workstream.',
+      {
+        slug: { type: 'string', min: 1, max: 64 },
+        title: { type: 'string', min: 1, max: 80 },
+        goal: { type: 'string', min: 1, max: 3000, description: 'Long-term responsibilities and operating instructions' },
+        nextStep: { type: 'string', max: 500, optional: true },
+        platforms: { type: 'string_array', optional: true },
+        autonomy: { type: 'enum', values: ['manual', 'draft', 'full'], optional: true },
+        cadence: { type: 'string', max: 120, optional: true, description: 'Descriptive cadence only' },
+        wakeAt: { type: 'string', min: 1, max: 64, optional: true, description: 'One wakeup at an ISO timestamp' },
+      },
+      p => create(p as Parameters<typeof create>[0]),
+    ));
+  }
   if (handlers.missionCreate) {
     const fn = handlers.missionCreate;
     specs.push(

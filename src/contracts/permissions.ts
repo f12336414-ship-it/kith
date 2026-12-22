@@ -16,6 +16,7 @@ export const INTERNAL_TOOLS = {
   kith_mission_status: sharedRead,
   kith_mission_cancel: sharedAction,
   kith_summon_temp_worker: taskAction,
+  kith_workstream_create: { ...taskWrite, category: 'memory' },
   kith_promote_temp_role: sharedAction,
   kith_read_skill: sharedRead,
   kith_save_skill: { ...taskWrite, category: 'skill' },
