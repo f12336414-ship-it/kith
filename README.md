@@ -133,6 +133,6 @@ src/
 ## 延伸文档
 
 - [架构与扩展指南 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) — 分层约束、存储拆分、路由/引擎/信号/CLI 扩展点说明
-- [独立长期记忆系统设计（评审稿）](docs/MEMORY.md) — 共享时间线、分工位上下文、PostgreSQL 存储、可替换引擎与 MCP 接入
+- [独立长期记忆系统设计（v0.2 草案）](docs/MEMORY.md) — 共享时间线、分工位上下文、SQLite 主库、可选 Hindsight 引擎、MCP 与 HTTP 接入
 - [安全与隔离模型 (docs/SECURITY.md)](docs/SECURITY.md) — Web 鉴权与 CSRF 防护、Chat/Task 物理工具隔离、L0/L1/L2 权限边界与 WSL2 Docker 沙箱加固
 - [工程与自演化规范 (AGENTS.md)](AGENTS.md) — 面向人类与编码 Agent 的硬性架构约束与预算规范
