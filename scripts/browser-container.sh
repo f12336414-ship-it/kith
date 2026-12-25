@@ -11,8 +11,37 @@ NOVNC_PORT="${KITH_BROWSER_NOVNC_PORT:-6080}"
 VNC_PASSWORD="${KITH_BROWSER_VNC_PASSWORD:-}"
 MEMORY_LIMIT="${KITH_BROWSER_MEMORY:-2g}"
 CPU_LIMIT="${KITH_BROWSER_CPUS:-2}"
-PROXY_URL="${KITH_CONTAINER_BROWSER_PROXY:-}"
 NOVNC_URL="http://127.0.0.1:${NOVNC_PORT}/vnc.html?autoconnect=true&resize=scale"
+
+resolve_proxy_url() {
+  local raw="${KITH_CONTAINER_BROWSER_PROXY:-}"
+  if [ "$raw" = "none" ] || [ "$raw" = "direct" ]; then
+    return 0
+  fi
+  if [ -n "$raw" ]; then
+    printf '%s\n' "$raw"
+    return 0
+  fi
+  if [ "$(uname -s)" = "Darwin" ] && command -v scutil >/dev/null 2>&1; then
+    scutil --proxy 2>/dev/null | python3 -c '
+import re, sys
+data = dict(re.findall(r"^\s*([A-Za-z0-9_]+)\s*:\s*(\S+)\s*$", sys.stdin.read(), re.M))
+def fmt(scheme, host_key, port_key):
+    h, p = data.get(host_key), data.get(port_key)
+    if not h or not p:
+        return ""
+    if h in ("127.0.0.1", "localhost", "::1", "[::1]"):
+        h = "host.docker.internal"
+    return f"{scheme}://{h}:{p}"
+if data.get("HTTPEnable") == "1":
+    print(fmt("http", "HTTPProxy", "HTTPPort"))
+elif data.get("HTTPSEnable") == "1":
+    print(fmt("http", "HTTPSProxy", "HTTPSPort"))
+elif data.get("SOCKSEnable") == "1":
+    print(fmt("socks5", "SOCKSProxy", "SOCKSPort"))
+' 2>/dev/null || true
+  fi
+}
 
 resolve_workspace_real() {
   local raw="${KITH_WORKSPACE_DIR:-$ROOT_REAL/workspace}"
@@ -70,7 +99,7 @@ Environment variables:
   KITH_BROWSER_VNC_PASSWORD     Optional VNC password for x11vnc
   KITH_BROWSER_MEMORY           Memory limit (default: 2g)
   KITH_BROWSER_CPUS             CPU limit (default: 2)
-  KITH_CONTAINER_BROWSER_PROXY  Optional proxy URL (e.g. http://host.docker.internal:7897)
+  KITH_CONTAINER_BROWSER_PROXY  Optional proxy URL; auto-detects macOS proxy (set "none" for direct)
   KITH_WORKSPACE_DIR            Workspace directory (default: ./workspace)
 EOF
 }
@@ -97,6 +126,7 @@ case "$cmd" in
     fi
 
     WORKSPACE_REAL="$(resolve_workspace_real)"
+    ACTIVE_PROXY="$(resolve_proxy_url)"
     PROFILE_DIR="${WORKSPACE_REAL}/browser-profiles/container"
     ARTIFACTS_DIR="${WORKSPACE_REAL}/artifacts"
     SANDBOX_DIR="${WORKSPACE_REAL}/sandbox"
@@ -121,8 +151,8 @@ case "$cmd" in
       -v "${ARTIFACTS_DIR}:${ARTIFACTS_DIR}:ro"
       -v "${SANDBOX_DIR}:${SANDBOX_DIR}:ro"
     )
-    if [ -n "$PROXY_URL" ]; then
-      run_args+=(-e "BROWSER_PROXY_URL=${PROXY_URL}")
+    if [ -n "$ACTIVE_PROXY" ]; then
+      run_args+=(-e "BROWSER_PROXY_URL=${ACTIVE_PROXY}")
     fi
     if [ -n "$VNC_PASSWORD" ]; then
       run_args+=(-e "VNC_PASSWORD=${VNC_PASSWORD}")
@@ -131,7 +161,7 @@ case "$cmd" in
     docker run "${run_args[@]}" "$IMAGE_NAME" >/dev/null
 
     if wait_for_ready; then
-      echo "Browser container ready on http://127.0.0.1:${CDP_PORT}"
+      echo "Browser container ready on http://127.0.0.1:${CDP_PORT} (proxy: ${ACTIVE_PROXY:-direct})"
       print_status
     else
       echo "Browser container failed to expose CDP/noVNC on 127.0.0.1:${CDP_PORT}/${NOVNC_PORT}" >&2
