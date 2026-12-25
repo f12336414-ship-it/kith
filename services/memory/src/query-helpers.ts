@@ -1,0 +1,193 @@
+import type { MemoryCoreStore } from './store.js';
+import { sha256Hex, stableStringify } from './tokenizer.js';
+import {
+  type AuthContext, type EngineState, type EntityKind, type EventRecord,
+  MemoryError, type MemoryRecord, type RecallItem, type TimelineRequest,
+} from './types.js';
+
+export const PLAYBOOK_EVENT_PREFIX = 'playbook_';
+export const isPlaybookKind = (kind: string): boolean => kind.startsWith(PLAYBOOK_EVENT_PREFIX);
+export const lifecycleStatusForKind = (kind: string): string | undefined => (
+  isPlaybookKind(kind) ? kind.slice(PLAYBOOK_EVENT_PREFIX.length) : undefined
+);
+
+export interface TimelineCursor {
+  snapshotSeq: number;
+  occurredAt: string;
+  eventId: string;
+  filterHash: string;
+}
+
+export interface ReflectRequest {
+  query: string;
+  workHint?: string;
+  asOf?: string;
+  knownAt?: string;
+  limit?: number;
+  maxChars?: number;
+  includePlaybookHistory?: boolean;
+}
+
+export interface ReflectResponse {
+  summary: string;
+  basis: 'model_inferred';
+  saved: false;
+  citations: RecallItem[];
+  recentUnextractedEvents: RecallItem[];
+  suppressedStaleMemoryIds: string[];
+  engineStatus: EngineState['engineStatus'];
+  degraded: boolean;
+}
+
+export function canReadWork(auth: AuthContext, scope: string | undefined | null): boolean {
+  if (auth.restrictedNoPrivate) return false;
+  if (auth.role === 'supervisor-reader' || auth.role === 'admin' || auth.role === 'mutator') return true;
+  return !scope || scope === 'global' || Boolean(auth.workId && scope === auth.workId);
+}
+
+export function canReadEvent(auth: AuthContext, eventId: string, workId: string | undefined | null): boolean {
+  return !auth.restrictedNoPrivate && (Boolean(auth.grantedEventIds?.includes(eventId)) || canReadWork(auth, workId));
+}
+
+export function canReadArtifact(auth: AuthContext, artifactId: string, ownerId: string, store: MemoryCoreStore): boolean {
+  if (auth.restrictedNoPrivate) return false;
+  if (auth.role === 'supervisor-reader' || auth.role === 'admin' || auth.role === 'mutator') return true;
+  if (auth.grantedArtifactIds?.includes(artifactId)) return true;
+  const linked = store.db.prepare(
+    `SELECT e.event_id, c.work_id FROM relations r
+     JOIN events e ON r.from_kind = 'event' AND e.event_id = r.from_id AND e.deleted_at IS NULL
+     LEFT JOIN event_context c ON c.event_id = e.event_id
+     WHERE r.owner_id = ? AND r.to_kind = 'artifact' AND r.to_id = ?`
+  ).all(ownerId, artifactId) as Array<{ event_id: string; work_id: string | null }>;
+  return linked.some((l) => canReadEvent(auth, l.event_id, l.work_id));
+}
+
+export function memoryToItem(m: MemoryRecord, source: RecallItem['source']): RecallItem {
+  return {
+    targetKind: 'memory', id: m.memoryId, revision: m.revision, kind: m.kind,
+    text: `${m.subject}: ${m.value}`, basis: m.basis, historicalOnly: false,
+    sourceEventIds: m.sourceEventIds, artifactIds: m.artifactIds, occurredAt: m.validFrom, source,
+  };
+}
+
+export function eventToItem(e: EventRecord, source: RecallItem['source']): RecallItem {
+  const playbook = isPlaybookKind(e.kind);
+  const metaStatus = typeof e.metadata?.lifecycleStatus === 'string'
+    ? e.metadata.lifecycleStatus : lifecycleStatusForKind(e.kind);
+  return {
+    targetKind: 'event', id: e.eventId, kind: e.kind,
+    text: e.body ?? '', basis: 'event_record', historicalOnly: playbook,
+    ...(playbook && metaStatus ? { lifecycleStatus: metaStatus } : {}),
+    sourceEventIds: [e.eventId], artifactIds: [], occurredAt: e.occurredAt, source,
+  };
+}
+
+export function applyBudget(items: RecallItem[], limit: number, maxChars: number): RecallItem[] {
+  const out: RecallItem[] = [];
+  let used = 0;
+  for (const item of items) {
+    if (out.length >= limit) break;
+    const cost = item.text.length + item.id.length + 24;
+    if (out.length > 0 && used + cost > maxChars) continue;
+    out.push(item);
+    used += cost;
+  }
+  return out;
+}
+
+export function computeTimelineFilterHash(
+  auth: AuthContext, req: TimelineRequest, order: 'ASC' | 'DESC', allowPlaybooks: boolean
+): string {
+  return sha256Hex(stableStringify({
+    ownerId: auth.ownerId, role: auth.role, workId: auth.workId ?? null,
+    workHint: req.workHint ?? null, conversationId: req.conversationId ?? null,
+    fromIso: req.fromIso ?? null, toIso: req.toIso ?? null,
+    order, includePlaybookHistory: allowPlaybooks,
+  }));
+}
+
+export function encodeTimelineCursor(cursor: TimelineCursor): string {
+  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+}
+
+export function decodeTimelineCursor(raw: string, expectedFilterHash: string): TimelineCursor {
+  let parsed: unknown;
+  try { parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')); }
+  catch { throw new MemoryError('INVALID_CURSOR', 'Malformed timeline cursor', 400); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new MemoryError('INVALID_CURSOR', 'Invalid timeline cursor payload', 400);
+  }
+  const c = parsed as Record<string, unknown>;
+  if (
+    typeof c.snapshotSeq !== 'number' || !Number.isInteger(c.snapshotSeq) || c.snapshotSeq < 0 ||
+    typeof c.occurredAt !== 'string' || !c.occurredAt ||
+    typeof c.eventId !== 'string' || !c.eventId ||
+    typeof c.filterHash !== 'string' || !c.filterHash
+  ) {
+    throw new MemoryError('INVALID_CURSOR', 'Timeline cursor missing required fields', 400);
+  }
+  if (c.filterHash !== expectedFilterHash) {
+    throw new MemoryError('INVALID_CURSOR', 'Timeline cursor does not match query filters', 400);
+  }
+  return { snapshotSeq: c.snapshotSeq, occurredAt: c.occurredAt, eventId: c.eventId, filterHash: c.filterHash };
+}
+
+export function synthesizeLocalReflection(
+  items: readonly RecallItem[], directives: readonly RecallItem[], maxChars: number
+): string {
+  const lines: string[] = [];
+  if (directives.length > 0) {
+    lines.push('Pending directives:');
+    for (const d of directives.slice(0, 4)) lines.push(`- [${d.id}] ${d.text.slice(0, 200)}`);
+  }
+  if (items.length > 0) {
+    lines.push('Evidence synthesis:');
+    for (const it of items) {
+      lines.push(`- [${it.revision ? `${it.id}@r${it.revision}` : it.id}] ${it.text.slice(0, 280)}`);
+    }
+  } else if (directives.length === 0) {
+    return 'No authorized canonical evidence matched the query.';
+  }
+  return lines.join('\n').slice(0, maxChars);
+}
+
+export function traceProvenanceFromStore(store: MemoryCoreStore, ownerId: string, startKind: EntityKind, startId: string, maxDepth = 6) {
+  const visited = new Set<string>([`${startKind}:${startId}`]);
+  const edges: Array<{ fromKind: string; fromId: string; type: string; toKind: string; toId: string }> = [];
+  let frontier: Array<{ kind: EntityKind; id: string }> = [{ kind: startKind, id: startId }];
+  for (let depth = 0; depth < maxDepth && frontier.length > 0; depth += 1) {
+    const next: Array<{ kind: EntityKind; id: string }> = [];
+    for (const node of frontier) {
+      const rows = store.db.prepare(`SELECT from_kind, from_id, type, to_kind, to_id FROM relations WHERE owner_id = ? AND from_kind = ? AND from_id = ?`)
+        .all(ownerId, node.kind, node.id) as Array<{ from_kind: EntityKind; from_id: string; type: string; to_kind: EntityKind; to_id: string }>;
+      for (const r of rows) {
+        edges.push({ fromKind: r.from_kind, fromId: r.from_id, type: r.type, toKind: r.to_kind, toId: r.to_id });
+        const key = `${r.to_kind}:${r.to_id}`;
+        if (!visited.has(key)) { visited.add(key); next.push({ kind: r.to_kind, id: r.to_id }); }
+      }
+    }
+    frontier = next;
+  }
+  return { root: `${startKind}:${startId}`, nodes: [...visited], edges };
+}
+
+export function safeFtsMemoriesQuery(store: MemoryCoreStore, ownerId: string, expr: string, limit: number, mapper: (r: Record<string, unknown>) => MemoryRecord) {
+  try {
+    const rows = store.db.prepare(
+      `SELECT m.* FROM memories_fts f JOIN memories m ON m.memory_id = f.memory_id AND m.revision = f.revision
+       WHERE memories_fts MATCH ? AND m.owner_id = ? ORDER BY bm25(memories_fts) LIMIT ?`
+    ).all(expr, ownerId, limit) as Array<Record<string, unknown>>;
+    return rows.map(mapper);
+  } catch { return []; }
+}
+
+export function safeFtsEventsQuery(store: MemoryCoreStore, ownerId: string, expr: string, limit: number, mapper: (r: Record<string, unknown>) => EventRecord) {
+  try {
+    const rows = store.db.prepare(
+      `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
+       FROM events_fts f JOIN events e ON e.event_id = f.event_id LEFT JOIN event_context c ON c.event_id = e.event_id
+       WHERE events_fts MATCH ? AND e.owner_id = ? ORDER BY bm25(events_fts) LIMIT ?`
+    ).all(expr, ownerId, limit) as Array<Record<string, unknown>>;
+    return rows.map(mapper);
+  } catch { return []; }
+}

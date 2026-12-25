@@ -1,67 +1,23 @@
 import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap } from './directives.js';
+import {
+  applyBudget, canReadArtifact, canReadEvent, canReadWork,
+  computeTimelineFilterHash, decodeTimelineCursor, encodeTimelineCursor,
+  eventToItem, isPlaybookKind, lifecycleStatusForKind, memoryToItem,
+  type ReflectRequest, type ReflectResponse,
+  safeFtsEventsQuery, safeFtsMemoriesQuery, synthesizeLocalReflection, traceProvenanceFromStore,
+} from './query-helpers.js';
+import type { SidecarEngineAdapter } from './sidecar.js';
 import { mapEventRow, mapMemoryRow, type MemoryCoreStore } from './store.js';
 import { buildFtsMatchQuery, buildFtsOrQuery, matchesExactQueryTerms } from './tokenizer.js';
 import {
-  type AuthContext, type EntityKind, type EventRecord, MemoryError, type MemoryRecord,
-  type RecallItem, type RecallRequest, type RecallResponse, type SidecarCandidate,
-  type SourceRequest, type TimelineRequest,
+  type AuthContext, type EntityKind, type EventRecord, MemoryError,
+  type MemoryRecord, type RecallItem, type RecallRequest, type RecallResponse,
+  type SidecarCandidate, type SourceRequest, type TimelineRequest,
 } from './types.js';
 
+export type { ReflectRequest, ReflectResponse } from './query-helpers.js';
+
 const MAX_TAIL_LAG_SEQ = 2000;
-const PLAYBOOK_EVENT_PREFIX = 'playbook_';
-const isPlaybookKind = (kind: string) => kind.startsWith(PLAYBOOK_EVENT_PREFIX);
-const lifecycleStatusForKind = (kind: string) => (isPlaybookKind(kind) ? kind.slice(PLAYBOOK_EVENT_PREFIX.length) : undefined);
-
-function canReadWork(auth: AuthContext, scope: string | undefined | null): boolean {
-  if (auth.restrictedNoPrivate) return false;
-  if (auth.role === 'supervisor-reader' || auth.role === 'admin' || auth.role === 'mutator') return true;
-  return !scope || scope === 'global' || Boolean(auth.workId && scope === auth.workId);
-}
-function canReadEvent(auth: AuthContext, eventId: string, workId: string | undefined | null): boolean {
-  return !auth.restrictedNoPrivate && (Boolean(auth.grantedEventIds?.includes(eventId)) || canReadWork(auth, workId));
-}
-function canReadArtifact(auth: AuthContext, artifactId: string, ownerId: string, store: MemoryCoreStore): boolean {
-  if (auth.restrictedNoPrivate) return false;
-  if (auth.role === 'supervisor-reader' || auth.role === 'admin' || auth.role === 'mutator') return true;
-  if (auth.grantedArtifactIds?.includes(artifactId)) return true;
-  const linked = store.db.prepare(
-    `SELECT e.event_id, c.work_id FROM relations r
-     JOIN events e ON r.from_kind = 'event' AND e.event_id = r.from_id AND e.deleted_at IS NULL
-     LEFT JOIN event_context c ON c.event_id = e.event_id
-     WHERE r.owner_id = ? AND r.to_kind = 'artifact' AND r.to_id = ?`
-  ).all(ownerId, artifactId) as Array<{ event_id: string; work_id: string | null }>;
-  return linked.some((l) => canReadEvent(auth, l.event_id, l.work_id));
-}
-
-function memoryToItem(m: MemoryRecord, source: RecallItem['source']): RecallItem {
-  return {
-    targetKind: 'memory', id: m.memoryId, revision: m.revision, kind: m.kind,
-    text: `${m.subject}: ${m.value}`, basis: m.basis, historicalOnly: false,
-    sourceEventIds: m.sourceEventIds, artifactIds: m.artifactIds, occurredAt: m.validFrom, source,
-  };
-}
-function eventToItem(e: EventRecord, source: RecallItem['source']): RecallItem {
-  const playbook = isPlaybookKind(e.kind);
-  const metaStatus = typeof e.metadata?.lifecycleStatus === 'string' ? e.metadata.lifecycleStatus : lifecycleStatusForKind(e.kind);
-  return {
-    targetKind: 'event', id: e.eventId, kind: e.kind,
-    text: e.body ?? '', basis: 'event_record', historicalOnly: playbook,
-    ...(playbook && metaStatus ? { lifecycleStatus: metaStatus } : {}),
-    sourceEventIds: [e.eventId], artifactIds: [], occurredAt: e.occurredAt, source,
-  };
-}
-function applyBudget(items: RecallItem[], limit: number, maxChars: number): RecallItem[] {
-  const out: RecallItem[] = [];
-  let used = 0;
-  for (const item of items) {
-    if (out.length >= limit) break;
-    const cost = item.text.length + item.id.length + 24;
-    if (out.length > 0 && used + cost > maxChars) continue;
-    out.push(item);
-    used += cost;
-  }
-  return out;
-}
 
 export class MemoryQueryEngine {
   constructor(private readonly store: MemoryCoreStore) {}
@@ -74,7 +30,13 @@ export class MemoryQueryEngine {
     const tailScanned = indexLagSeq <= MAX_TAIL_LAG_SEQ;
     const degraded = state.engineStatus === 'offline' || state.engineStatus === 'quarantined' || !tailScanned;
     const engineStatus = indexLagSeq > 0 && state.engineStatus === 'ok' ? 'lagging' : state.engineStatus;
-    if (auth.restrictedNoPrivate) return { items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [], committedSeq, indexedThrough: state.indexedThrough, extractedThrough: state.extractedThrough, indexLagSeq, tailScanned: true, engineStatus, degraded };
+    if (auth.restrictedNoPrivate) {
+      return {
+        items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [],
+        committedSeq, indexedThrough: state.indexedThrough, extractedThrough: state.extractedThrough,
+        indexLagSeq, tailScanned: true, engineStatus, degraded,
+      };
+    }
 
     const workHint = req.workHint?.trim() || undefined;
     const allowPlaybooks = req.includePlaybookHistory === true && auth.role !== 'work-scoped-reader';
@@ -94,7 +56,6 @@ export class MemoryQueryEngine {
     };
     const scopeMatchesHint = (scope: string | undefined | null) => !workHint || scope === workHint || scope === 'global';
 
-    // 1. Verify optional sidecar candidates against canonical SQLite state & ACL.
     if (state.engineStatus !== 'quarantined' && state.engineStatus !== 'offline') {
       for (const cand of sidecarCandidates) {
         if (cand.targetKind === 'memory') {
@@ -110,16 +71,15 @@ export class MemoryQueryEngine {
       }
     }
 
-    // 2. Canonical SQLite FTS5 search + exact contiguous CJK/word-boundary verification.
     const matchExpr = buildFtsMatchQuery(req.query) || buildFtsOrQuery(req.query);
     if (matchExpr) {
       const scanLimit = Math.max(limit * 10, 50);
-      for (const m of this.safeFtsMemories(ownerId, matchExpr, scanLimit)) {
+      for (const m of safeFtsMemoriesQuery(this.store, ownerId, matchExpr, scanLimit, mapMemoryRow)) {
         if (!matchesMemoryTemporal(m) || !canReadWork(auth, m.appliesTo) || !scopeMatchesHint(m.appliesTo)) continue;
         if (!matchesExactQueryTerms(`${m.subject} ${m.value}`, req.query)) continue;
         push(memoryToItem(m, m.seq > state.indexedThrough ? 'tail_fts' : 'primary'), m);
       }
-      for (const ev of this.safeFtsEvents(ownerId, matchExpr, scanLimit)) {
+      for (const ev of safeFtsEventsQuery(this.store, ownerId, matchExpr, scanLimit, mapEventRow)) {
         if (ev.deletedAt || !ev.body || (!allowPlaybooks && isPlaybookKind(ev.kind))) continue;
         if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
         if (workHint && ev.context?.workId !== workHint && !auth.grantedEventIds?.includes(ev.eventId)) continue;
@@ -128,50 +88,13 @@ export class MemoryQueryEngine {
       }
     }
 
-    // 3. Un-extracted tail: directives NEVER evicted by unrelated chitchat; suppress stale permissive memories.
-    const recentUnextractedEvents: RecallItem[] = [];
-    const activeDirectives: EventRecord[] = [];
-    if (committedSeq > state.extractedThrough) {
-      const dirRows = this.store.db.prepare(
-        `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
-         FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
-         WHERE e.owner_id = ? AND e.seq > ? AND e.is_directive = 1 AND e.deleted_at IS NULL AND e.body IS NOT NULL
-         ORDER BY e.seq DESC LIMIT 200`
-      ).all(ownerId, state.extractedThrough) as Array<Record<string, unknown>>;
-      const seenTopicSets: Array<{ scope: string; tokens: Set<string> }> = [];
-      for (const row of dirRows) {
-        const ev = mapEventRow(row);
-        if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
-        if (workHint && ev.context?.workId && ev.context.workId !== workHint && ev.context.workId !== 'global') continue;
-        const scope = ev.context?.workId ?? 'global';
-        const tokens = extractTopicTokens(ev.body ?? '');
-        const overridden = seenTopicSets.some((s) => (s.scope === scope || s.scope === 'global' || scope === 'global') && hasTopicOverlap(s.tokens, tokens));
-        if (overridden) continue;
-        if (tokens.size > 0) seenTopicSets.push({ scope, tokens });
-        activeDirectives.push(ev);
-        if (recentUnextractedEvents.length < 16) recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
-      }
-      const chatRows = this.store.db.prepare(
-        `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
-         FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
-         WHERE e.owner_id = ? AND e.seq > ? AND e.is_directive = 0 AND e.kind = 'user_message' AND e.deleted_at IS NULL AND e.body IS NOT NULL
-         ORDER BY e.seq DESC LIMIT 8`
-      ).all(ownerId, state.extractedThrough) as Array<Record<string, unknown>>;
-      let chatAdded = 0;
-      for (const row of chatRows) {
-        const ev = mapEventRow(row);
-        if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
-        if (workHint && ev.context?.workId && ev.context.workId !== workHint && ev.context.workId !== 'global') continue;
-        recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
-        if (++chatAdded >= 4) break;
-      }
-    }
-
+    const { recentUnextractedEvents, activeDirectives } = this.collectUnextractedTail(ownerId, state.extractedThrough, committedSeq, auth, workHint);
     const suppressedStaleMemoryIds: string[] = [];
     const filteredItems: RecallItem[] = [];
     for (const entry of collected) {
       if (entry.memory && !req.asOf && activeDirectives.some((d) => directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.seq, entry.memory!))) {
-        suppressedStaleMemoryIds.push(entry.memory.memoryId); continue;
+        suppressedStaleMemoryIds.push(entry.memory.memoryId);
+        continue;
       }
       filteredItems.push(entry.item);
     }
@@ -183,50 +106,115 @@ export class MemoryQueryEngine {
     };
   }
 
-  private safeFtsMemories(ownerId: string, expr: string, limit: number) {
-    try {
-      const rows = this.store.db.prepare(
-        `SELECT m.* FROM memories_fts f JOIN memories m ON m.memory_id = f.memory_id AND m.revision = f.revision
-         WHERE memories_fts MATCH ? AND m.owner_id = ? ORDER BY bm25(memories_fts) LIMIT ?`
-      ).all(expr, ownerId, limit) as Array<Record<string, unknown>>;
-      return rows.map(mapMemoryRow);
-    } catch { return []; }
+  private collectUnextractedTail(
+    ownerId: string, extractedThrough: number, committedSeq: number, auth: AuthContext, workHint?: string
+  ): { recentUnextractedEvents: RecallItem[]; activeDirectives: EventRecord[] } {
+    const recentUnextractedEvents: RecallItem[] = [];
+    const activeDirectives: EventRecord[] = [];
+    if (committedSeq <= extractedThrough) return { recentUnextractedEvents, activeDirectives };
+    const baseSql = `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq > ? AND e.deleted_at IS NULL AND e.body IS NOT NULL`;
+    const dirRows = this.store.db.prepare(`${baseSql} AND e.is_directive = 1 ORDER BY e.seq DESC LIMIT 200`).all(ownerId, extractedThrough) as Array<Record<string, unknown>>;
+    const seenTopicSets: Array<{ scope: string; tokens: Set<string> }> = [];
+    for (const row of dirRows) {
+      const ev = mapEventRow(row);
+      if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
+      if (workHint && ev.context?.workId && ev.context.workId !== workHint && ev.context.workId !== 'global') continue;
+      const scope = ev.context?.workId ?? 'global';
+      const tokens = extractTopicTokens(ev.body ?? '');
+      if (seenTopicSets.some((s) => (s.scope === scope || s.scope === 'global' || scope === 'global') && hasTopicOverlap(s.tokens, tokens))) continue;
+      if (tokens.size > 0) seenTopicSets.push({ scope, tokens });
+      activeDirectives.push(ev);
+      if (recentUnextractedEvents.length < 16) recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
+    }
+    const chatRows = this.store.db.prepare(`${baseSql} AND e.is_directive = 0 AND e.kind = 'user_message' ORDER BY e.seq DESC LIMIT 8`).all(ownerId, extractedThrough) as Array<Record<string, unknown>>;
+    let chatAdded = 0;
+    for (const row of chatRows) {
+      const ev = mapEventRow(row);
+      if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
+      if (workHint && ev.context?.workId && ev.context.workId !== workHint && ev.context.workId !== 'global') continue;
+      recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
+      if (++chatAdded >= 4) break;
+    }
+    return { recentUnextractedEvents, activeDirectives };
   }
-  private safeFtsEvents(ownerId: string, expr: string, limit: number) {
-    try {
-      const rows = this.store.db.prepare(
-        `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
-         FROM events_fts f JOIN events e ON e.event_id = f.event_id LEFT JOIN event_context c ON c.event_id = e.event_id
-         WHERE events_fts MATCH ? AND e.owner_id = ? ORDER BY bm25(events_fts) LIMIT ?`
-      ).all(expr, ownerId, limit) as Array<Record<string, unknown>>;
-      return rows.map(mapEventRow);
-    } catch { return []; }
+
+  async reflect(req: ReflectRequest, auth: AuthContext, sidecar?: SidecarEngineAdapter): Promise<ReflectResponse> {
+    if (auth.restrictedNoPrivate || auth.role === 'work-scoped-reader') {
+      throw new MemoryError('FORBIDDEN', 'memory_reflect requires supervisor-reader, mutator, or admin role', 403);
+    }
+    const maxChars = Math.max(100, Math.min(16_000, Math.trunc(req.maxChars ?? 2000)));
+    const recalled = this.recall({
+      query: req.query, workHint: req.workHint, asOf: req.asOf, knownAt: req.knownAt,
+      limit: Math.max(1, Math.min(20, Math.trunc(req.limit ?? 8))), maxChars,
+      includePlaybookHistory: req.includePlaybookHistory,
+    }, auth);
+    const allowedIds = new Set<string>([...recalled.items.map((i) => i.id), ...recalled.recentUnextractedEvents.map((i) => i.id)]);
+    let summary = synthesizeLocalReflection(recalled.items, recalled.recentUnextractedEvents, maxChars);
+    let degraded = recalled.degraded;
+    if (sidecar && recalled.engineStatus !== 'quarantined' && recalled.engineStatus !== 'offline' && allowedIds.size > 0) {
+      try {
+        const res = await sidecar.reflect(auth.ownerId, req.query, maxChars);
+        if (res?.text && res.citedIds.length > 0 && res.citedIds.every((cid) => allowedIds.has(cid))) {
+          summary = res.text.slice(0, maxChars);
+        }
+      } catch { degraded = true; }
+    }
+    return {
+      summary, basis: 'model_inferred', saved: false, citations: recalled.items,
+      recentUnextractedEvents: recalled.recentUnextractedEvents,
+      suppressedStaleMemoryIds: recalled.suppressedStaleMemoryIds,
+      engineStatus: recalled.engineStatus, degraded,
+    };
   }
 
   timeline(req: TimelineRequest, auth: AuthContext) {
     if (auth.restrictedNoPrivate) return { events: [], nextCursor: null, snapshotSeq: this.store.currentSeq(auth.ownerId) };
     const limit = Math.max(1, Math.min(100, Math.trunc(req.limit ?? 30)));
-    const order = req.order === 'asc' ? 'ASC' : 'DESC';
-    const snapshotSeq = this.store.currentSeq(auth.ownerId);
+    const order: 'ASC' | 'DESC' = req.order === 'asc' ? 'ASC' : 'DESC';
     const allowPlaybooks = req.includePlaybookHistory === true && auth.role !== 'work-scoped-reader';
-    const rows = this.store.db.prepare(
+    const filterHash = computeTimelineFilterHash(auth, req, order, allowPlaybooks);
+    const parsedCursor = req.cursor ? decodeTimelineCursor(req.cursor, filterHash) : null;
+    const snapshotSeq = parsedCursor ? parsedCursor.snapshotSeq : this.store.currentSeq(auth.ownerId);
+    const events: EventRecord[] = [];
+    const batchSize = Math.max(limit * 2, 50);
+    let anchorAt = parsedCursor?.occurredAt ?? null;
+    let anchorId = parsedCursor?.eventId ?? null;
+    const cmp = order === 'ASC' ? '>' : '<';
+    const stmt = this.store.db.prepare(
       `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
        FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
        WHERE e.owner_id = ? AND e.deleted_at IS NULL AND e.seq <= ?
          AND (? IS NULL OR e.occurred_at >= ?) AND (? IS NULL OR e.occurred_at <= ?)
          AND (? IS NULL OR c.conversation_id = ?)
+         AND (? IS NULL OR e.occurred_at ${cmp} ? OR (e.occurred_at = ? AND e.event_id ${cmp} ?))
        ORDER BY e.occurred_at ${order}, e.event_id ${order} LIMIT ?`
-    ).all(auth.ownerId, snapshotSeq, req.fromIso ?? null, req.fromIso ?? null, req.toIso ?? null, req.toIso ?? null, req.conversationId ?? null, req.conversationId ?? null, limit * 3) as Array<Record<string, unknown>>;
-    const events = [];
-    for (const row of rows) {
-      const ev = mapEventRow(row);
-      if (!allowPlaybooks && isPlaybookKind(ev.kind)) continue;
-      if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
-      if (req.workHint && ev.context?.workId !== req.workHint && !auth.grantedEventIds?.includes(ev.eventId)) continue;
-      events.push(ev);
-      if (events.length >= limit) break;
+    );
+    while (events.length <= limit) {
+      const rows = stmt.all(
+        auth.ownerId, snapshotSeq, req.fromIso ?? null, req.fromIso ?? null, req.toIso ?? null, req.toIso ?? null,
+        req.conversationId ?? null, req.conversationId ?? null,
+        anchorAt, anchorAt, anchorAt, anchorId, batchSize
+      ) as Array<Record<string, unknown>>;
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const ev = mapEventRow(row);
+        if (!allowPlaybooks && isPlaybookKind(ev.kind)) continue;
+        if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
+        if (req.workHint && ev.context?.workId !== req.workHint && !auth.grantedEventIds?.includes(ev.eventId)) continue;
+        events.push(ev);
+        if (events.length > limit) break;
+      }
+      const lastRaw = rows[rows.length - 1];
+      anchorAt = String(lastRaw.occurred_at);
+      anchorId = String(lastRaw.event_id);
+      if (rows.length < batchSize) break;
     }
-    return { events, snapshotSeq, nextCursor: null };
+    const hasMore = events.length > limit;
+    const page = hasMore ? events.slice(0, limit) : events;
+    const last = page[page.length - 1];
+    const nextCursor = hasMore && last
+      ? encodeTimelineCursor({ snapshotSeq, occurredAt: last.occurredAt, eventId: last.eventId, filterHash }) : null;
+    return { events: page, snapshotSeq, nextCursor };
   }
 
   source(req: SourceRequest, auth: AuthContext) {
@@ -234,9 +222,7 @@ export class MemoryQueryEngine {
     if (req.targetKind === 'event') {
       const ev = this.store.getEventById(auth.ownerId, req.targetId);
       if (!ev || ev.deletedAt) throw new MemoryError('NOT_FOUND', 'Event not found or deleted', 404);
-      if (auth.role === 'work-scoped-reader' && isPlaybookKind(ev.kind)) {
-        throw new MemoryError('FORBIDDEN', 'Active workers cannot read playbook lifecycle events', 403);
-      }
+      if (auth.role === 'work-scoped-reader' && isPlaybookKind(ev.kind)) throw new MemoryError('FORBIDDEN', 'Active workers cannot read playbook lifecycle events', 403);
       if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) throw new MemoryError('FORBIDDEN', 'Access denied', 403);
       const offset = Math.max(0, Math.trunc(req.offset ?? 0));
       const maxChars = Math.max(100, Math.min(16_000, Math.trunc(req.maxChars ?? 4000)));
@@ -247,8 +233,7 @@ export class MemoryQueryEngine {
       if (auth.role === 'work-scoped-reader') {
         rels = rels.filter((r) => {
           const otherId = r.from_kind === 'event' && r.from_id === ev.eventId ? (r.to_kind === 'event' ? r.to_id : null) : (r.from_kind === 'event' ? r.from_id : null);
-          if (!otherId) return true;
-          const other = this.store.getEventById(auth.ownerId, otherId);
+          const other = otherId ? this.store.getEventById(auth.ownerId, otherId) : null;
           return !other || !isPlaybookKind(other.kind);
         });
       }
@@ -273,22 +258,6 @@ export class MemoryQueryEngine {
   }
 
   traceProvenance(ownerId: string, startKind: EntityKind, startId: string, maxDepth = 6) {
-    const visited = new Set<string>([`${startKind}:${startId}`]);
-    const edges: Array<{ fromKind: string; fromId: string; type: string; toKind: string; toId: string }> = [];
-    let frontier: Array<{ kind: EntityKind; id: string }> = [{ kind: startKind, id: startId }];
-    for (let depth = 0; depth < maxDepth && frontier.length > 0; depth += 1) {
-      const next: Array<{ kind: EntityKind; id: string }> = [];
-      for (const node of frontier) {
-        const rows = this.store.db.prepare(`SELECT from_kind, from_id, type, to_kind, to_id FROM relations WHERE owner_id = ? AND from_kind = ? AND from_id = ?`)
-          .all(ownerId, node.kind, node.id) as Array<{ from_kind: EntityKind; from_id: string; type: string; to_kind: EntityKind; to_id: string }>;
-        for (const r of rows) {
-          edges.push({ fromKind: r.from_kind, fromId: r.from_id, type: r.type, toKind: r.to_kind, toId: r.to_id });
-          const key = `${r.to_kind}:${r.to_id}`;
-          if (!visited.has(key)) { visited.add(key); next.push({ kind: r.to_kind, id: r.to_id }); }
-        }
-      }
-      frontier = next;
-    }
-    return { root: `${startKind}:${startId}`, nodes: [...visited], edges };
+    return traceProvenanceFromStore(this.store, ownerId, startKind, startId, maxDepth);
   }
 }

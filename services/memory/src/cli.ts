@@ -1,12 +1,17 @@
-import { exportArchive, importArchive, verifyArchive } from './archive.js';
+import path from 'node:path';
+import { exportArchive, exportTombstoneLog, importArchive, verifyArchive } from './archive.js';
+import { AuthStore } from './auth-store.js';
+import { importKithWorkspace } from './kith-importer.js';
 import { MemoryQueryEngine } from './query.js';
 import { MemoryCoreStore } from './store.js';
-import type { EntityKind } from './types.js';
+import type { EntityKind, Role } from './types.js';
 
 function flagValue(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
 }
+
+const VALID_ROLES: readonly Role[] = ['sync-writer', 'supervisor-reader', 'work-scoped-reader', 'mutator', 'admin'];
 
 async function main(): Promise<void> {
   const [, , cmd, ...args] = process.argv;
@@ -26,6 +31,16 @@ async function main(): Promise<void> {
     }
     return;
   }
+  if (cmd === 'export-tombstones' && args[0] && args[1]) {
+    const store = new MemoryCoreStore(args[0]);
+    try {
+      const count = exportTombstoneLog(store, args[1]);
+      console.log(JSON.stringify({ ok: true, count, outPath: path.resolve(args[1]) }, null, 2));
+    } finally {
+      store.close();
+    }
+    return;
+  }
   if (cmd === 'import' && args[0] && args[1]) {
     const by = flagValue(args, '--break-glass-by');
     const reason = flagValue(args, '--break-glass-reason');
@@ -35,6 +50,36 @@ async function main(): Promise<void> {
       breakGlass: by && reason ? { by, reason } : undefined,
     });
     console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  if (cmd === 'import-kith' && args[0] && args[1]) {
+    const ownerId = flagValue(args, '--owner') ?? 'owner_default';
+    const sourceId = flagValue(args, '--source') ?? 'kith_local';
+    const store = new MemoryCoreStore(args[1]);
+    try {
+      const res = await importKithWorkspace({ kithWorkspaceDir: args[0], memoryStore: store, ownerId, sourceId });
+      console.log(JSON.stringify(res, null, 2));
+    } finally {
+      store.close();
+    }
+    return;
+  }
+  if (cmd === 'token-issue' && args[0] && args[1] && args[2]) {
+    const role = args[2] as Role;
+    if (!VALID_ROLES.includes(role)) {
+      console.error(`Invalid role "${role}". Must be one of: ${VALID_ROLES.join(', ')}`);
+      process.exitCode = 1;
+      return;
+    }
+    const authStore = new AuthStore(flagValue(args, '--tokens-file') ?? path.join(args[0], 'tokens.json'));
+    const issued = authStore.issueToken({
+      ownerId: args[1],
+      role,
+      workId: flagValue(args, '--work-id'),
+      sourceId: flagValue(args, '--source-id'),
+      restrictedNoPrivate: args.includes('--restricted'),
+    }, flagValue(args, '--label'));
+    console.log(JSON.stringify(issued, null, 2));
     return;
   }
   if (cmd === 'query' && args[0] && args[1] && args[2]) {
@@ -62,7 +107,7 @@ async function main(): Promise<void> {
     }
     return;
   }
-  console.error('Usage: cli.js <verify|export|import|query|trace> ...');
+  console.error('Usage: cli.js <verify|export|export-tombstones|import|import-kith|token-issue|query|trace> ...');
   process.exitCode = 1;
 }
 

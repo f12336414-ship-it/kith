@@ -1,12 +1,16 @@
 import { timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { exportArchive, verifyArchive } from './archive.js';
+import type { AuthStore } from './auth-store.js';
+import { buildMcpTools, McpParamError } from './mcp-tools.js';
 import type { MemoryQueryEngine } from './query.js';
+import type { SidecarEngineAdapter } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
 import {
-  type AuthContext,
   type ArtifactInput,
+  type AuthContext,
   type EventInput,
+  type ForgetResult,
   MemoryError,
 } from './types.js';
 
@@ -39,92 +43,29 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(data);
 }
 
-interface McpToolDef {
-  name: string;
-  description: string;
-  roles: readonly AuthContext['role'][];
-  run: (args: Record<string, unknown>, auth: AuthContext) => unknown;
-}
-
 export interface MemoryServerOptions {
   store: MemoryCoreStore;
   query: MemoryQueryEngine;
-  tokens: ReadonlyMap<string, AuthContext>;
+  tokens?: ReadonlyMap<string, AuthContext>;
+  authStore?: AuthStore;
+  sidecar?: SidecarEngineAdapter;
+  onForget?: (ownerId: string, result: ForgetResult) => void | Promise<void>;
 }
 
 export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
-  const { store, query, tokens } = opts;
-
-  const mcpTools: McpToolDef[] = [
-    {
-      name: 'memory_recall',
-      description: 'Search authorized long-term memories and evidence with bitemporal filtering and lag tail merge.',
-      roles: ['supervisor-reader', 'work-scoped-reader', 'mutator', 'admin'],
-      run: (args, auth) => query.recall({
-        query: String(args.query ?? ''),
-        workHint: typeof args.work_hint === 'string' ? args.work_hint : undefined,
-        asOf: typeof args.as_of === 'string' ? args.as_of : undefined,
-        knownAt: typeof args.known_at === 'string' ? args.known_at : undefined,
-        limit: typeof args.limit === 'number' ? args.limit : undefined,
-        maxChars: typeof args.max_chars === 'number' ? args.max_chars : undefined,
-        includePlaybookHistory: args.include_playbook_history === true,
-      }, auth),
-    },
-    {
-      name: 'memory_timeline',
-      description: 'Browse authorized events by occurred_at timeline order.',
-      roles: ['supervisor-reader', 'work-scoped-reader', 'mutator', 'admin'],
-      run: (args, auth) => query.timeline({
-        workHint: typeof args.work_hint === 'string' ? args.work_hint : undefined,
-        conversationId: typeof args.conversation_id === 'string' ? args.conversation_id : undefined,
-        fromIso: typeof args.from_iso === 'string' ? args.from_iso : undefined,
-        toIso: typeof args.to_iso === 'string' ? args.to_iso : undefined,
-        order: args.order === 'asc' ? 'asc' : 'desc',
-        limit: typeof args.limit === 'number' ? args.limit : undefined,
-        includePlaybookHistory: args.include_playbook_history === true,
-      }, auth),
-    },
-    {
-      name: 'memory_source',
-      description: 'Read authorized verbatim event, memory, or artifact metadata.',
-      roles: ['supervisor-reader', 'work-scoped-reader', 'mutator', 'admin'],
-      run: (args, auth) => query.source({
-        targetKind: String(args.target_kind ?? 'event') as 'event' | 'memory' | 'artifact',
-        targetId: String(args.target_id ?? ''),
-        offset: typeof args.offset === 'number' ? args.offset : undefined,
-        maxChars: typeof args.max_chars === 'number' ? args.max_chars : undefined,
-      }, auth),
-    },
-    {
-      name: 'memory_correct',
-      description: 'Create a new revision superseding an existing memory.',
-      roles: ['mutator', 'admin'],
-      run: (args, auth) => store.correctMemory(auth.ownerId, {
-        memoryId: String(args.memory_id),
-        expectedRevision: Number(args.expected_revision),
-        value: String(args.value),
-        basis: String(args.basis ?? 'user_explicit') as 'user_explicit' | 'verified_receipt' | 'model_inferred',
-        effectiveFrom: String(args.effective_from ?? new Date().toISOString()),
-        retroactive: args.retroactive === true,
-        sourceEventIds: Array.isArray(args.source_event_ids) ? args.source_event_ids.map(String) : [],
-      }),
-    },
-    {
-      name: 'memory_forget',
-      description: 'Delete/tombstone a source event, memory, or artifact with cascade cleanup.',
-      roles: ['mutator', 'admin'],
-      run: (args, auth) => store.forgetSource(auth.ownerId, {
-        targetKind: String(args.target_kind) as 'event' | 'memory' | 'artifact',
-        targetId: String(args.target_id),
-        operationId: String(args.operation_id),
-        reason: typeof args.reason === 'string' ? args.reason : undefined,
-      }),
-    },
-  ];
+  const { store, query, tokens, authStore, sidecar, onForget } = opts;
+  const mcpTools = buildMcpTools({ store, query, sidecar, onForget });
 
   const resolveAuth = (req: http.IncomingMessage): AuthContext | null => {
-    for (const [token, ctx] of tokens.entries()) {
-      if (tokenMatch(req.headers.authorization, token)) return ctx;
+    const header = req.headers.authorization;
+    if (authStore) {
+      const resolved = authStore.resolveBearer(header);
+      if (resolved) return resolved;
+    }
+    if (tokens) {
+      for (const [token, ctx] of tokens.entries()) {
+        if (tokenMatch(header, token)) return ctx;
+      }
     }
     return null;
   };
@@ -238,21 +179,35 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
           return;
         }
         if (rpcMethod === 'tools/list') {
-          const allowed = mcpTools.filter((t) => t.roles.includes(auth.role)).map((t) => ({ name: t.name, description: t.description, inputSchema: { type: 'object' } }));
+          const allowed = mcpTools
+            .filter((t) => t.roles.includes(auth.role))
+            .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
           sendJson(res, 200, { jsonrpc: '2.0', id, result: { tools: allowed } });
           return;
         }
         if (rpcMethod === 'tools/call') {
-          const params = (rpc.params ?? {}) as Record<string, unknown>;
-          const toolName = String(params.name ?? '');
+          const params = (rpc.params && typeof rpc.params === 'object' ? rpc.params : {}) as Record<string, unknown>;
+          const toolName = typeof params.name === 'string' ? params.name : '';
+          if (params.arguments !== undefined && (params.arguments === null || typeof params.arguments !== 'object' || Array.isArray(params.arguments))) {
+            sendJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32602, message: 'Tool arguments must be an object' } });
+            return;
+          }
           const args = (params.arguments ?? {}) as Record<string, unknown>;
           const tool = mcpTools.find((t) => t.name === toolName);
           if (!tool || !tool.roles.includes(auth.role)) {
             sendJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32601, message: `Tool not available for role ${auth.role}: ${toolName}` } });
             return;
           }
-          const out = tool.run(args, auth);
-          sendJson(res, 200, { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(out) }] } });
+          try {
+            const out = await tool.run(args, auth);
+            sendJson(res, 200, { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(out) }] } });
+          } catch (toolErr) {
+            if (toolErr instanceof McpParamError) {
+              sendJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32602, message: toolErr.message } });
+            } else {
+              throw toolErr;
+            }
+          }
           return;
         }
         sendJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported method: ${rpcMethod}` } });

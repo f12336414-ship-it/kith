@@ -120,7 +120,7 @@ test('HTTP REST streaming blobs, ACL isolation, Host/Origin guards, MCP role sep
 
     // 7. MCP tools/list separates read vs mutate and NEVER exposes memory_append!
     const supTools = (await rpc(base, 'tok_sup', 'tools/list')).result.tools.map((t) => t.name);
-    assert.deepEqual(supTools.sort(), ['memory_recall', 'memory_source', 'memory_timeline']);
+    assert.deepEqual(supTools.sort(), ['memory_recall', 'memory_reflect', 'memory_source', 'memory_timeline']);
     const deniedMut = await rpc(base, 'tok_sup', 'tools/call', { name: 'memory_forget', arguments: {} });
     assert.ok(deniedMut.error, 'supervisor-reader must not call memory_forget');
     const mutTools = (await rpc(base, 'tok_mut', 'tools/list')).result.tools.map((t) => t.name);
