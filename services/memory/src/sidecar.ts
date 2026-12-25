@@ -44,19 +44,85 @@ export function sidecarDocId(targetKind: 'event' | 'memory', targetId: string, r
 
 function parseDocRef(raw: unknown): { targetKind: 'event' | 'memory'; targetId: string; revision?: number } | null {
   if (typeof raw !== 'string') return null;
-  const m = /^(event|memory):([^:]+)(?::r(\d+))?$/.exec(raw);
+  const m = /^(event|memory):(.+?)(?::r(\d+))?$/.exec(raw);
   return m ? { targetKind: m[1] as 'event' | 'memory', targetId: m[2], ...(m[3] !== undefined ? { revision: Number(m[3]) } : {}) } : null;
 }
 
-const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+function parseRevision(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) return raw;
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) return Number(raw);
+  return undefined;
+}
+
+function stringifyMetadata(meta: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (v === undefined || v === null) continue;
+    if (typeof v === 'string') out[k] = v;
+    else if (typeof v === 'object') out[k] = JSON.stringify(v);
+    else out[k] = String(v);
+  }
+  return out;
+}
+
+function extractScore(row: Record<string, unknown>): number {
+  const scores = row.scores && typeof row.scores === 'object' ? (row.scores as Record<string, unknown>) : null;
+  if (scores && typeof scores.final === 'number') return scores.final;
+  return typeof row.score === 'number' ? row.score : 0.5;
+}
+
+function extractCitedIds(data: Record<string, unknown>): string[] {
+  const entries: unknown[] = [];
+  const basedOn = data.based_on;
+  if (basedOn && typeof basedOn === 'object' && !Array.isArray(basedOn)) {
+    const bo = basedOn as Record<string, unknown>;
+    for (const key of ['memories', 'mental_models', 'directives']) {
+      if (Array.isArray(bo[key])) entries.push(...bo[key]);
+    }
+  } else if (Array.isArray(basedOn)) {
+    entries.push(...basedOn);
+  }
+  if (entries.length === 0) {
+    const fallback = data.cited_ids ?? data.citations;
+    if (Array.isArray(fallback)) entries.push(...fallback);
+  }
+  const citedIds: string[] = [];
+  for (const entry of entries) {
+    let id: unknown;
+    if (typeof entry === 'string') id = entry;
+    else if (entry && typeof entry === 'object') {
+      const rec = entry as Record<string, unknown>;
+      const meta = (rec.metadata && typeof rec.metadata === 'object' ? rec.metadata : {}) as Record<string, unknown>;
+      const ref = parseDocRef(rec.document_id ?? meta.document_id);
+      id = meta.target_id ?? rec.target_id ?? ref?.targetId ?? rec.document_id ?? rec.id;
+    }
+    if (typeof id === 'string' && id && !citedIds.includes(id)) citedIds.push(id);
+  }
+  return citedIds;
+}
+
+function strArr(v: unknown): string[] {
+  if (Array.isArray(v)) return v.filter((x): x is string => typeof x === 'string');
+  if (typeof v === 'string' && v.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(v);
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch { return []; }
+  }
+  return [];
+}
 
 function itemReferencesTarget(item: Record<string, unknown>, targetKind: 'event' | 'memory', targetId: string, docId: string): boolean {
   const meta = (item.metadata && typeof item.metadata === 'object' ? item.metadata : {}) as Record<string, unknown>;
   const ids = [item.document_id, item.doc_id, item.id, item.target_id, meta.document_id, meta.target_id, meta.source_id, meta.source_event_id, meta.source_memory_id]
     .filter((v): v is string => typeof v === 'string');
-  if (ids.some((c) => c === docId || c === targetId || c.startsWith(`${docId}:`) || c.startsWith(`${targetKind}:${targetId}`))) return true;
-  const refs = [...strArr(item.source_ids), ...strArr(item.source_event_ids), ...strArr(item.derived_from), ...strArr(meta.source_event_ids), ...strArr(meta.source_memory_ids), ...strArr(meta.derived_from)];
-  if (refs.some((r) => r === docId || r === targetId)) return true;
+  const baseDocId = `${targetKind}:${targetId}`;
+  if (ids.some((c) => c === docId || c === targetId || c === baseDocId || c.startsWith(`${docId}:`) || c.startsWith(`${baseDocId}:`))) return true;
+  const refs = [
+    ...strArr(item.source_ids), ...strArr(item.source_event_ids), ...strArr(item.source_fact_ids), ...strArr(item.derived_from),
+    ...strArr(meta.source_event_ids), ...strArr(meta.source_memory_ids), ...strArr(meta.source_fact_ids), ...strArr(meta.derived_from),
+  ];
+  if (refs.some((r) => r === docId || r === targetId || r === baseDocId)) return true;
   const text = typeof item.text === 'string' ? item.text : (typeof item.content === 'string' ? item.content : '');
   return text.includes(docId) || text.includes(targetId);
 }
@@ -112,19 +178,22 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
     await this.request('POST', `${this.bankPath(ownerId)}/memories`, {
       items: [{
         document_id: docId, content: item.text, timestamp: item.occurredAt,
-        metadata: {
+        metadata: stringifyMetadata({
           ...(item.metadata ?? {}), owner_id: ownerId, target_kind: item.targetKind, target_id: item.targetId,
           ...(item.revision !== undefined ? { revision: item.revision } : {}),
           ...(item.workId ? { work_id: item.workId } : {}),
-        },
+        }),
       }],
     });
     return { docId };
   }
 
   async recall(ownerId: string, query: string, limit = 10): Promise<SidecarCandidate[]> {
-    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/recall`, { query, limit, max_tokens: limit * 256 });
-    const raw = (data?.results ?? data?.memories ?? data?.items ?? []) as Array<Record<string, unknown>>;
+    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/memories/recall`, {
+      query, max_tokens: Math.max(256, limit * 256),
+    }, true);
+    if (!data) return [];
+    const raw = (data.results ?? data.memories ?? data.items ?? []) as Array<Record<string, unknown>>;
     const out: SidecarCandidate[] = [];
     for (const row of Array.isArray(raw) ? raw : []) {
       const meta = (row.metadata && typeof row.metadata === 'object' ? row.metadata : {}) as Record<string, unknown>;
@@ -132,27 +201,21 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
       const targetKind = (meta.target_kind ?? row.target_kind ?? ref?.targetKind) as 'event' | 'memory' | undefined;
       const targetId = String(meta.target_id ?? row.target_id ?? ref?.targetId ?? '');
       if ((targetKind !== 'event' && targetKind !== 'memory') || !targetId) continue;
-      const revRaw = meta.revision ?? row.revision ?? ref?.revision;
-      out.push({ targetKind, targetId, ...(typeof revRaw === 'number' ? { revision: revRaw } : {}), score: typeof row.score === 'number' ? row.score : 0.5 });
+      const revision = parseRevision(meta.revision ?? row.revision ?? ref?.revision);
+      out.push({ targetKind, targetId, ...(revision !== undefined ? { revision } : {}), score: extractScore(row) });
+      if (out.length >= limit) break;
     }
     return out;
   }
 
   async reflect(ownerId: string, query: string, maxChars = 2000): Promise<SidecarReflectResult | null> {
-    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/reflect`, { query, max_chars: maxChars });
-    const text = typeof data?.text === 'string' ? data.text : (typeof data?.summary === 'string' ? data.summary : '');
+    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/reflect`, {
+      query, max_tokens: Math.max(256, Math.ceil(maxChars / 4)), include: { facts: {} },
+    }, true);
+    if (!data) return null;
+    const text = typeof data.text === 'string' ? data.text : (typeof data.summary === 'string' ? data.summary : '');
     if (!text) return null;
-    const rawCited = data?.cited_ids ?? data?.citations ?? data?.based_on ?? [];
-    const citedIds: string[] = [];
-    for (const entry of Array.isArray(rawCited) ? rawCited : []) {
-      if (typeof entry === 'string') citedIds.push(entry);
-      else if (entry && typeof entry === 'object') {
-        const rec = entry as Record<string, unknown>;
-        const id = rec.target_id ?? rec.id ?? rec.document_id;
-        if (typeof id === 'string') citedIds.push(id);
-      }
-    }
-    return { text: text.slice(0, maxChars), citedIds };
+    return { text: text.slice(0, maxChars), citedIds: extractCitedIds(data) };
   }
 
   async remove(ownerId: string, targetKind: 'event' | 'memory', targetId: string, revision?: number): Promise<void> {
@@ -165,7 +228,9 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
     const residualIds: string[] = [];
     const docCheck = await this.request('GET', `${this.bankPath(ownerId)}/documents/${encodeURIComponent(docId)}`, undefined, true);
     if (docCheck.status === 200) residualIds.push(docId);
-    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/recall`, { query: targetId, limit: 50 });
+    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/memories/recall`, {
+      query: targetId, max_tokens: 4096, include: { source_facts: {} },
+    }, true);
     const raw = (data?.results ?? data?.memories ?? data?.items ?? []) as Array<Record<string, unknown>>;
     for (const row of Array.isArray(raw) ? raw : []) {
       if (itemReferencesTarget(row, targetKind, targetId, docId)) {

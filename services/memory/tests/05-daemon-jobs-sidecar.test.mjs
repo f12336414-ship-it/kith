@@ -26,6 +26,7 @@ async function rpc(baseUrl, token, method, params, id = 1) {
 
 function startMockHindsight() {
   const docs = new Map();
+  const createdBanks = new Set();
   const leakedObservations = new Map();
   let leakNextDelete = false;
   let bankDeleteCount = 0;
@@ -43,29 +44,50 @@ function startMockHindsight() {
 
     const memMatch = /^\/v1\/default\/banks\/([^/]+)\/memories$/.exec(p);
     if (req.method === 'POST' && memMatch) {
-      for (const item of body.items ?? []) docs.set(item.document_id, item);
+      const bankId = decodeURIComponent(memMatch[1]);
+      for (const [idx, item] of (body.items ?? []).entries()) {
+        if (item.metadata && typeof item.metadata === 'object') {
+          for (const [mk, mv] of Object.entries(item.metadata)) {
+            if (typeof mv !== 'string') {
+              return send(422, { detail: [{ type: 'string_type', loc: ['body', 'items', idx, 'metadata', mk] }] });
+            }
+          }
+        }
+        docs.set(item.document_id, { ...item, bankId });
+      }
+      createdBanks.add(bankId);
       return send(200, { ok: true, count: (body.items ?? []).length });
     }
-    const recallMatch = /^\/v1\/default\/banks\/([^/]+)\/recall$/.exec(p);
+    const recallMatch = /^\/v1\/default\/banks\/([^/]+)\/memories\/recall$/.exec(p);
     if (req.method === 'POST' && recallMatch) {
+      const bankId = decodeURIComponent(recallMatch[1]);
+      if (!createdBanks.has(bankId)) return send(404, { detail: `Bank '${bankId}' not found` });
+      if ('limit' in body) return send(400, { error: 'Unexpected deprecated limit param' });
+      if (typeof body.max_tokens !== 'number') return send(400, { error: 'Missing max_tokens' });
       const q = String(body.query ?? '').toLowerCase();
       const results = [];
       for (const item of docs.values()) {
         if (!q || String(item.content).toLowerCase().includes(q) || String(item.document_id).toLowerCase().includes(q)) {
-          results.push({ document_id: item.document_id, content: item.content, metadata: item.metadata, score: 0.9 });
+          results.push({ document_id: item.document_id, content: item.content, metadata: item.metadata, scores: { final: 0.91, semantic: 0.9, keyword: 0.8 } });
         }
       }
       for (const obs of leakedObservations.values()) {
         if (!q || obs.content.toLowerCase().includes(q) || obs.source_id.toLowerCase().includes(q)) {
-          results.push({ id: obs.id, content: obs.content, metadata: { derived_from: [obs.source_id] }, score: 0.8 });
+          results.push({ id: obs.id, content: obs.content, source_fact_ids: [obs.source_id], metadata: { derived_from: JSON.stringify([obs.source_id]) }, scores: { final: 0.8 } });
         }
       }
       return send(200, { results });
     }
     const reflectMatch = /^\/v1\/default\/banks\/([^/]+)\/reflect$/.exec(p);
     if (req.method === 'POST' && reflectMatch) {
-      const cited = body.query.includes('leak') ? ['unauthorized_secret_id'] : [...docs.values()].map((d) => d.metadata?.target_id).filter(Boolean);
-      return send(200, { text: `Hindsight synthesis for: ${body.query}`, cited_ids: cited });
+      const bankId = decodeURIComponent(reflectMatch[1]);
+      if (!createdBanks.has(bankId)) return send(404, { detail: `Bank '${bankId}' not found` });
+      if ('max_chars' in body) return send(400, { error: 'Unexpected deprecated max_chars param' });
+      if (!body.include?.facts || typeof body.max_tokens !== 'number') return send(400, { error: 'Missing include.facts or max_tokens' });
+      const memories = body.query.includes('leak')
+        ? [{ id: 'hs-uuid-leak', metadata: { target_id: 'unauthorized_secret_id' } }]
+        : [...docs.values()].map((d, i) => ({ id: `hs-uuid-${i}`, document_id: d.document_id, metadata: d.metadata }));
+      return send(200, { text: `Hindsight synthesis for: ${body.query}`, based_on: { memories, mental_models: [], directives: [] } });
     }
     const docMatch = /^\/v1\/default\/banks\/([^/]+)\/documents\/([^/]+)$/.exec(p);
     if (docMatch) {
@@ -90,7 +112,9 @@ function startMockHindsight() {
     }
     const bankMatch = /^\/v1\/default\/banks\/([^/]+)$/.exec(p);
     if (req.method === 'DELETE' && bankMatch) {
+      const bankId = decodeURIComponent(bankMatch[1]);
       docs.clear();
+      createdBanks.delete(bankId);
       leakedObservations.clear();
       bankDeleteCount += 1;
       return send(200, { ok: true });
@@ -317,17 +341,42 @@ test('Job worker monotonic watermarks, dead-letter isolation, and Hindsight resi
     assert.equal(deadTick.dead, 1);
     assert.equal(store.db.prepare(`SELECT state FROM jobs WHERE target_id = ?`).get(e4.eventId).state, 'dead');
 
-    // Part B: Hindsight HTTP adapter end-to-end + residual derived observation -> auto-quarantine -> rebuild recovery.
+    // Part B: Hindsight HTTP adapter end-to-end (v1.4.1 wire protocol) + residual derived observation -> auto-quarantine -> rebuild recovery.
     const adapter = new HindsightHttpAdapter({ baseUrl: mockUrl, timeoutMs: 2000 });
+    assert.deepEqual(await adapter.recall('missing_bank_owner', 'Alpha'), []);
+    assert.deepEqual(await adapter.verifyRemoval('missing_bank_owner', 'event', 'e_missing'), { clean: true, residualIds: [] });
+
     const worker = new MemoryJobWorker({ store, sidecar: adapter, maxAttempts: 3 });
     const [ev] = store.appendEvents(owner, 'kith_1', [
       { sourceEventId: 'hs:1', kind: 'user_message', actor: 'user', body: 'Hindsight 集成验证文档 Alpha', occurredAt: '2026-12-25T09:10:00Z' },
     ]);
-    await adapter.ingest(owner, { targetKind: 'event', targetId: ev.eventId, text: 'Hindsight 集成验证文档 Alpha' });
+    await adapter.ingest(owner, {
+      targetKind: 'event', targetId: ev.eventId,
+      text: 'Hindsight 集成验证文档 Alpha',
+      metadata: { seq: 1, source_event_ids: ['e:1', 'e:2'], ignored: null },
+    });
     const recalled = await adapter.recall(owner, 'Alpha');
-    assert.ok(recalled.some((c) => c.targetId === ev.eventId));
+    const alphaHit = recalled.find((c) => c.targetId === ev.eventId);
+    assert.ok(alphaHit);
+    assert.equal(alphaHit.score, 0.91);
 
-    // reflect blocks leaked unauthorized citations.
+    // Colon-containing targetId survives parseDocRef and metadata stringification round-trip.
+    await adapter.ingest(owner, { targetKind: 'memory', targetId: 'mem:ns:1', revision: 3, text: 'ColonTargetBeta', metadata: { seq: 7 } });
+    const colonDoc = mock.docs.get('memory:mem:ns:1:r3');
+    assert.equal(colonDoc.metadata.revision, '3');
+    assert.equal(colonDoc.metadata.seq, '7');
+    const colonHit = (await adapter.recall(owner, 'ColonTargetBeta')).find((c) => c.targetId === 'mem:ns:1');
+    assert.ok(colonHit);
+    assert.equal(colonHit.revision, 3);
+    // Also verify parseDocRef fallback when metadata omits target_kind/target_id/revision.
+    const savedMeta = colonDoc.metadata;
+    colonDoc.metadata = {};
+    const colonRefFallback = (await adapter.recall(owner, 'ColonTargetBeta')).find((c) => c.targetId === 'mem:ns:1');
+    assert.deepEqual(colonRefFallback, { targetKind: 'memory', targetId: 'mem:ns:1', revision: 3, score: 0.91 });
+    colonDoc.metadata = savedMeta;
+    await adapter.remove(owner, 'memory', 'mem:ns:1', 3);
+
+    // reflect parses based_on.memories and blocks leaked unauthorized citations.
     const safeRefl = await query.reflect({ query: 'Alpha' }, { ownerId: owner, role: 'supervisor-reader' }, adapter);
     assert.equal(safeRefl.summary.includes('Hindsight synthesis'), true);
     const leakedRefl = await query.reflect({ query: 'Alpha leak' }, { ownerId: owner, role: 'supervisor-reader' }, adapter);
