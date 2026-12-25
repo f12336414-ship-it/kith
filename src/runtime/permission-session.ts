@@ -2,6 +2,7 @@ import path from 'node:path';
 import {
   ApprovalConfigError, DEFAULT_APPROVALS, type ApprovalPolicy, type PermissionJournal,
 } from '../contracts/permissions.js';
+import type { MemoryConstraintCheckInput, MemoryConstraintCheckResult } from '../contracts/memory-constraints.js';
 import type { PermissionRequest, TaskRecord } from '../contracts/types.js';
 import { stableJson } from '../kernel/stable-json.js';
 import { decideTaskPermission, type PermissionContext, type PermissionVerdict } from './permission-policy.js';
@@ -18,6 +19,9 @@ export interface PermissionServices {
   workstreamStatus?: (scope: string) => string | undefined;
   senderIdentity?: (selector?: string) => { id: string; email: string };
   recordChatNotice?: (scope: string, text: string) => void;
+  resolveWorkId?: (slug: string) => string | undefined;
+  checkMemoryConstraint?: (input: MemoryConstraintCheckInput) => MemoryConstraintCheckResult | null;
+  refreshMemoryConstraints?: () => Promise<void>;
 }
 
 export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['autonomy'], workstreamStatus?: PermissionServices['workstreamStatus']) {
@@ -70,10 +74,27 @@ export class PermissionSession {
       }
       allowedReadRoots = baseRoots;
     }
-    const v = decideTaskPermission(req, { ...ctx, ...limits, allowedReadRoots, lookup: this.services.lookup, policy });
+    let v = decideTaskPermission(req, { ...ctx, ...limits, allowedReadRoots, lookup: this.services.lookup, policy });
     if (v.decision === 'ask' && canReuse(v.facts, v.rule)) {
       const value = this.grants.get(task.id)?.get(targetKey(v.facts) + v.rule);
-      if (value && value === stableJson(policy)) return { ...v, decision: 'allow' as const, reason: null, source: '本任务授权' };
+      if (value && value === stableJson(policy)) v = { ...v, decision: 'allow' as const, reason: null, source: '本任务授权' };
+    }
+    if (v.decision !== 'deny' && this.services.checkMemoryConstraint) {
+      const slug = limits.scopeId.startsWith('ws:') ? limits.scopeId.slice(3) : undefined;
+      const hit = this.services.checkMemoryConstraint({
+        scopeId: limits.scopeId,
+        workId: slug ? this.services.resolveWorkId?.(slug) : undefined,
+        rule: v.rule,
+        toolName: req.toolName,
+        platform: v.facts.platform,
+        rawInput: req.rawInput,
+      });
+      if (hit?.decision === 'deny') {
+        return { ...v, decision: 'deny' as const, source: '长期记忆约束', reason: hit.reason, detail: hit.reason };
+      }
+      if (hit?.decision === 'ask' && v.decision === 'allow') {
+        return { ...v, decision: 'ask' as const, source: '长期记忆约束', reason: hit.reason, detail: hit.reason };
+      }
     }
     return v;
   }
@@ -81,6 +102,9 @@ export class PermissionSession {
   grantCallback(task: TaskRecord, v: PermissionVerdict, stillValid: () => boolean) {
     const snapshot = stableJson(this.policy());
     return (duration: 'task' | 'scope') => {
+      if (v.source === '长期记忆约束') {
+        throw new ApprovalConfigError('长期记忆约束不可通过扩大授权绕过，请修订或撤销该约束。');
+      }
       const policy = this.policy();
       if (!canReuse(v.facts, v.rule) || snapshot !== stableJson(policy) || !stillValid()) {
         throw new ApprovalConfigError('审批条件已变更，请刷新后重新检查。');

@@ -2,6 +2,8 @@ import { timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { exportArchive, verifyArchive } from './archive.js';
 import type { AuthStore } from './auth-store.js';
+import { listApplicableActiveConstraints } from './constraints.js';
+import type { MemoryJobWorker } from './job-worker.js';
 import { buildMcpTools, McpParamError } from './mcp-tools.js';
 import type { MemoryQueryEngine } from './query.js';
 import type { SidecarEngineAdapter } from './sidecar.js';
@@ -49,11 +51,12 @@ export interface MemoryServerOptions {
   tokens?: ReadonlyMap<string, AuthContext>;
   authStore?: AuthStore;
   sidecar?: SidecarEngineAdapter;
+  worker?: MemoryJobWorker;
   onForget?: (ownerId: string, result: ForgetResult) => void | Promise<void>;
 }
 
 export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
-  const { store, query, tokens, authStore, sidecar, onForget } = opts;
+  const { store, query, tokens, authStore, sidecar, worker, onForget } = opts;
   const mcpTools = buildMcpTools({ store, query, sidecar, onForget });
 
   const resolveAuth = (req: http.IncomingMessage): AuthContext | null => {
@@ -155,6 +158,23 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         const afterSeq = Number(url.searchParams.get('after_seq') ?? 0);
         const limit = Number(url.searchParams.get('limit') ?? 100);
         sendJson(res, 200, { committedSeq: store.currentSeq(auth.ownerId), changes: store.listChanges(auth.ownerId, afterSeq, limit) });
+        return;
+      }
+
+      if (method === 'GET' && p === '/v1/constraints/active') {
+        const workHint = url.searchParams.get('work_hint')?.trim() || undefined;
+        const constraints = listApplicableActiveConstraints(store, auth.ownerId, auth, workHint);
+        sendJson(res, 200, { committedSeq: store.currentSeq(auth.ownerId), constraints });
+        return;
+      }
+
+      if (method === 'POST' && p === '/v1/admin/extract') {
+        if (auth.role !== 'admin') throw new MemoryError('FORBIDDEN', 'admin required', 403);
+        if (!worker) throw new MemoryError('EXTRACTOR_DISABLED', 'Extraction worker not configured', 400);
+        const body = await readJsonBody(req);
+        const limit = Number.isFinite(Number(body.limit)) ? Number(body.limit) : 100;
+        const r = await worker.extractPendingForOwner(auth.ownerId, limit);
+        sendJson(res, 200, { ok: true, ...r });
         return;
       }
 

@@ -223,10 +223,15 @@ export interface RecallResponse {
   degraded: boolean;
 }
 
+export type ConstraintActionCategory =
+  | 'publish' | 'draft' | 'reply' | 'mail' | 'delete' | 'sandbox' | 'external_write' | 'general';
+export type ConstraintEnforcement = 'forbid' | 'require_approval' | 'allow';
+
 export interface ConstraintRecord {
   constraintId: string; ownerId: string; sourceEventId: string; originWorkId: string | null;
-  appliesTo: string; actionKey: string; polarity: 'forbid' | 'allow'; summary: string;
-  status: 'active' | 'superseded' | 'withdrawn'; version: number; seq: number;
+  appliesTo: string; actionKey: string; actionCategory: ConstraintActionCategory;
+  polarity: 'forbid' | 'allow'; enforcement: ConstraintEnforcement; excludedScopes: string[];
+  summary: string; status: 'active' | 'superseded' | 'withdrawn'; version: number; seq: number;
   occurredAt: string; recordedAt: string;
 }
 export interface TombstoneCheckpoint {

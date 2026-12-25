@@ -140,7 +140,9 @@ async function bootstrap(): Promise<void> {
       journal: storage.journal, lookup: id => storage.actions.getById(id),
       autonomy: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
       workstreamStatus: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.status,
-      senderIdentity: selector => emailService.senderIdentity(selector), recordChatNotice },
+      senderIdentity: selector => emailService.senderIdentity(selector), recordChatNotice, resolveWorkId,
+      checkMemoryConstraint: i => memoryService.constraintGuard?.checkAction(i) ?? null,
+      refreshMemoryConstraints: memoryService.constraintGuard ? () => memoryService.constraintGuard!.refresh() : undefined },
   );
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();

@@ -182,7 +182,10 @@ CREATE TABLE IF NOT EXISTS constraints (
   origin_work_id TEXT,
   applies_to TEXT NOT NULL,
   action_key TEXT NOT NULL,
+  action_category TEXT NOT NULL DEFAULT 'general',
   polarity TEXT NOT NULL,
+  enforcement TEXT NOT NULL DEFAULT 'forbid',
+  excluded_scopes_json TEXT NOT NULL DEFAULT '[]',
   summary TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active',
   version INTEGER NOT NULL DEFAULT 1,
@@ -249,6 +252,16 @@ export function initDatabase(dbPath: string): DatabaseSync {
   const evCols = (db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).map((c) => c.name);
   if (!evCols.includes('is_directive')) {
     db.exec('ALTER TABLE events ADD COLUMN is_directive INTEGER NOT NULL DEFAULT 0;');
+  }
+  const cstCols = (db.prepare('PRAGMA table_info(constraints)').all() as Array<{ name: string }>).map((c) => c.name);
+  if (!cstCols.includes('action_category')) {
+    db.exec("ALTER TABLE constraints ADD COLUMN action_category TEXT NOT NULL DEFAULT 'general';");
+  }
+  if (!cstCols.includes('enforcement')) {
+    db.exec("ALTER TABLE constraints ADD COLUMN enforcement TEXT NOT NULL DEFAULT 'forbid';");
+  }
+  if (!cstCols.includes('excluded_scopes_json')) {
+    db.exec("ALTER TABLE constraints ADD COLUMN excluded_scopes_json TEXT NOT NULL DEFAULT '[]';");
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_events_owner_directive ON events(owner_id, is_directive, seq DESC);');
   db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION));

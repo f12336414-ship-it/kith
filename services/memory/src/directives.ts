@@ -1,22 +1,95 @@
-const DIRECTIVE_CUE_RE = /(?:以后|今后|从此|从现在起|不要|别再|别发|禁止|严禁|不准|不得|必须|务必|一律|先审|改为|改成|取消|暂停|停止|不再|永远不|允许|恢复允许|可以自动|\b(?:never|do\s+not|don't|must\s+not|forbid|disable|always)\b)/i;
+import type { ConstraintActionCategory, ConstraintEnforcement } from './types.js';
 
-const RESTRICTIVE_RE = /(?:不要|别再|别发|禁止|严禁|不准|不得|不再|永远不|取消|暂停|停止|先审|必须先|\b(?:never|do\s+not|don't|must\s+not|forbid|disable)\b)/i;
+const DIRECTIVE_CUE_RE = /(?:以后|今后|从此|从现在起|不要|别再|别发|禁止|严禁|不准|不得|必须|务必|一律|先审|先确认|改为|改成|取消|暂停|停止|不再|永远不|允许|恢复允许|可以自动|可以发|\b(?:never|do\s+not|don't|must\s+not|forbid|disable|always|allow)\b)/i;
+
+const RESTRICTIVE_RE = /(?:不要|别再|别发|禁止|严禁|不准|不得|不再|永远不|取消|暂停|停止|先审|必须先|先确认|人工确认|让我确认|\b(?:never|do\s+not|don't|must\s+not|forbid|disable|confirm\s+before)\b)/i;
 
 const PERMISSIVE_RE = /(?:允许|恢复允许|可以|直接|自动|开启|放行|\b(?:allow|auto|enable|permit)\b)/i;
 
-const NEGATION_RE = /(?:禁止|不要|别再|别发|严禁|不得|不准|不再|永远不|\b(?:never|do\s+not|don't|must\s+not|forbid|disable)\b)/i;
+const NEGATION_RE = /(?:禁止|不要|别再|别发|严禁|不得|不准|不再|永远不|先审|先确认|人工确认|\b(?:never|do\s+not|don't|must\s+not|forbid|disable)\b)/i;
+
+const AUTO_GATE_RE = /(?:不要自动|别自动|别直接|不要直接|先审|先确认|让我确认|需确认|人工确认|不要无人值守|\b(?:no\s+auto|confirm\s+before|ask\s+first|manual)\b)/i;
+const HARD_BAN_RE = /(?:严禁|永远不要|永远不|彻底禁止|一律禁止|绝对不准|禁止发布|禁止发帖|禁止发送|禁止删除|禁止外发|禁止执行|\b(?:strictly\s+forbid|never\s+publish|ban)\b)/i;
+const GLOBAL_SCOPE_RE = /(?:所有平台|全部平台|所有工位|全部工位|所有渠道|全部渠道|全局|一律|任何平台|\ball\s+platforms\b|\bglobally\b)/i;
 
 const STOP_BIGRAMS = new Set([
   '以后', '今后', '从此', '从现', '现在', '在起', '不要', '别再', '禁止', '严禁',
   '不准', '不得', '必须', '务必', '一律', '改为', '改成', '不再', '永远', '远不',
   '允许', '恢复', '可以', '直接', '一下', '这个', '那个', '就是', '策略', '设置',
   '规则', '要求', '注意', '记得', '默认', '所有', '平台', '请把', '帮我', '目前',
+  '除了', '其他', '其余', '全部', '工位', '渠道',
 ]);
 
-const STOP_ASCII = new Set(['the', 'and', 'for', 'not', 'don', 'must', 'all', 'now', 'from', 'with', 'this', 'that']);
+const STOP_ASCII = new Set(['the', 'and', 'for', 'not', 'don', 'must', 'all', 'now', 'from', 'with', 'this', 'that', 'except']);
 
 const CJK_RUN_RE = /[\u3400-\u9fff\uf900-\ufaff]+/g;
 const ASCII_TOKEN_RE = /[a-z0-9][a-z0-9_-]*/gi;
+const ASCII_ALIAS_RE = /^[a-z0-9_-]+$/i;
+
+export const PLATFORM_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  x: ['x', 'twitter', '推特', '推文'],
+  csdn: ['csdn'],
+  cnblogs: ['cnblogs', '博客园'],
+  juejin: ['juejin', '掘金'],
+  douyin: ['douyin', '抖音'],
+  zhihu: ['zhihu', '知乎'],
+  email: ['email', 'mail', '邮件', '邮箱', '发信'],
+  github: ['github'],
+};
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function textMentionsAlias(text: string, alias: string): boolean {
+  const clean = alias.trim().toLowerCase();
+  if (!clean) return false;
+  const lower = text.toLowerCase();
+  if (ASCII_ALIAS_RE.test(clean)) {
+    const re = new RegExp(`(?<![a-z0-9_])${escapeRegExp(clean)}(?![a-z0-9_])`, 'i');
+    return re.test(lower);
+  }
+  return lower.includes(clean);
+}
+
+export function isGlobalScopeStatement(text: string): boolean {
+  return GLOBAL_SCOPE_RE.test(text);
+}
+
+export function splitExclusionClause(text: string): { excludedText: string | null; mainText: string } {
+  const zh = /除了?([^，,。；;！!\n]+?)(?:之外|以外|外)?(?=[，,。；;\s]|其他|其余|别|都)/i.exec(text);
+  if (zh) {
+    const excludedText = zh[1].trim();
+    const mainText = (text.slice(0, zh.index) + ' ' + text.slice(zh.index + zh[0].length)).trim();
+    return { excludedText: excludedText || null, mainText: mainText || text };
+  }
+  const en = /\bexcept(?:\s+for)?\s+([^,.;!\n]+)/i.exec(text);
+  if (en) {
+    const excludedText = en[1].trim();
+    const mainText = (text.slice(0, en.index) + ' ' + text.slice(en.index + en[0].length)).trim();
+    return { excludedText: excludedText || null, mainText: mainText || text };
+  }
+  return { excludedText: null, mainText: text };
+}
+
+export function classifyActionCategory(text: string): ConstraintActionCategory {
+  if (/草稿|存草稿|\bdraft\b/i.test(text) && !/发布|发文|发帖|发表|\bpublish\b/i.test(text)) return 'draft';
+  if (/邮件|邮箱|发信|\b(?:email|mail)\b/i.test(text)) return 'mail';
+  if (/删除|删稿|删文|删帖|清空|\b(?:delete|remove|purge|wipe)\b/i.test(text)) return 'delete';
+  if (/沙箱|执行脚本|跑脚本|\bsandbox\b/i.test(text)) return 'sandbox';
+  if (/回复|评论|\b(?:reply|comment)\b/i.test(text)) return 'reply';
+  if (/发布|发文|发帖|推送|公开|发表|群发|\b(?:publish|post)\b/i.test(text)) return 'publish';
+  if (/外发|投放|流量券|线上写入|写线上|\bexternal\b/i.test(text)) return 'external_write';
+  if (/草稿|\bdraft\b/i.test(text)) return 'draft';
+  return 'general';
+}
+
+export function classifyEnforcement(text: string, polarity: 'forbid' | 'allow'): ConstraintEnforcement {
+  if (polarity === 'allow') return 'allow';
+  if (AUTO_GATE_RE.test(text)) return 'require_approval';
+  if (HARD_BAN_RE.test(text)) return 'forbid';
+  return 'forbid';
+}
 
 export function isDirectiveEvent(kind: string, body: string): boolean {
   if (kind === 'constraint' || kind === 'decision') return true;
@@ -37,7 +110,7 @@ export function extractTopicTokens(text: string): Set<string> {
   const lower = text.toLowerCase();
   for (const match of lower.matchAll(ASCII_TOKEN_RE)) {
     const tok = match[0];
-    if (tok.length >= 2 && !STOP_ASCII.has(tok)) out.add(tok);
+    if (tok.length >= 1 && !STOP_ASCII.has(tok) && (tok.length >= 2 || tok === 'x')) out.add(tok);
   }
   for (const match of lower.matchAll(CJK_RUN_RE)) {
     const chars = Array.from(match[0]);

@@ -8,6 +8,7 @@ import type {
   SecretsPort,
 } from '../contracts/ports.js';
 import { DEFAULT_MEMORY_SERVICE_SETTINGS, type MemoryServiceSettings } from '../contracts/settings-types.js';
+import { MemoryConstraintGuard } from '../runtime/memory-constraint-guard.js';
 import { MemoryRecallBridge, type MemoryRecallClientLike } from '../runtime/memory-recall-bridge.js';
 import { MemorySyncWorker } from '../runtime/memory-sync-worker.js';
 
@@ -31,6 +32,7 @@ export interface MemoryServiceWiring {
   readonly client: MemoryServiceClientPort | undefined;
   readonly syncWorker: MemorySyncWorker | undefined;
   readonly recallBridge: MemoryRecallBridge | undefined;
+  readonly constraintGuard: MemoryConstraintGuard | undefined;
   syncNow(): Promise<unknown>;
   getOutboxStats(): MemorySyncStats;
   isLegacyCoreCutover(): boolean;
@@ -52,6 +54,7 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
       client: undefined,
       syncWorker: undefined,
       recallBridge: undefined,
+      constraintGuard: undefined,
       syncNow: async () => ({ enabled: false }),
       getOutboxStats: () => deps.outbox.getStats(),
       isLegacyCoreCutover: () => false,
@@ -78,12 +81,17 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
     getSettings: resolveSettings,
   });
 
+  const constraintGuard = new MemoryConstraintGuard({
+    fetchActive: client.listActiveConstraints ? () => client.listActiveConstraints!({ role: 'sync' }) : undefined,
+  });
+
   const syncWorker = new MemorySyncWorker({
     outbox: deps.outbox,
     client,
     artifacts: deps.artifacts,
     sourceId: initial.sourceId,
     isEnabled,
+    onConstraintsSynced: (list, seq) => constraintGuard.update(list, seq),
     onRemoteChange: async (changes, committedSeq) => {
       const invalidating = changes.filter((c) => INVALIDATING_OPS.has(c.operation));
       if (invalidating.length === 0) return;
@@ -102,6 +110,7 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
     client,
     syncWorker,
     recallBridge,
+    constraintGuard,
     syncNow: async () => (
       isEnabled()
         ? syncWorker.tick()

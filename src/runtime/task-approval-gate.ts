@@ -201,6 +201,10 @@ export class TaskApprovalGate {
       const sender = this.services.senderIdentity(typeof input?.account === 'string' ? input.account : undefined);
       req = { ...req, rawInput: { ...input, account: sender.email, accountId: sender.id } };
     }
+    if (this.services.refreshMemoryConstraints && (phase === 'execute' || req.kind === 'delete' ||
+        ['kith_action_reserve', 'kith_send_email', 'kith_sandbox_exec', 'kith_action_reconcile'].includes(internalToolName(req.toolName) ?? ''))) {
+      await this.services.refreshMemoryConstraints().catch(() => undefined);
+    }
     const verdict = this.evaluate(active, req);
     const { decision, rule, reason, effect, tool, source } = verdict;
     if (rule !== 'read' && rule !== 'action' && decision !== 'ask' && !(decision === 'allow' && phase === 'provider' && tool)) {

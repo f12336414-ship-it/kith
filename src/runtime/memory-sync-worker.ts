@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
+  MemoryActiveConstraintDto,
   MemoryChangeEvent,
   MemoryOutboxArtifactRef,
   MemoryOutboxItem,
@@ -23,6 +24,7 @@ export interface MemorySyncWorkerOptions {
   cursorKey?: string;
   now?: () => number;
   onRemoteChange?: (changes: MemoryChangeEvent[], committedSeq: number) => void | Promise<void>;
+  onConstraintsSynced?: (constraints: MemoryActiveConstraintDto[], committedSeq: number) => void;
   onError?: (err: unknown) => void;
 }
 
@@ -51,6 +53,7 @@ export class MemorySyncWorker {
   private readonly now: () => number;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private constraintsBootstrapped = false;
 
   constructor(private readonly opts: MemorySyncWorkerOptions) {
     this.batchSize = Math.max(1, Math.min(200, opts.batchSize ?? 50));
@@ -198,6 +201,14 @@ export class MemorySyncWorker {
     return { received: res.changes.length, cursorSeq: maxSeq, committedSeq: res.committedSeq };
   }
 
+  async syncActiveConstraintsOnce(): Promise<number> {
+    if (!this.enabled() || !this.opts.client.listActiveConstraints) return 0;
+    const res = await this.opts.client.listActiveConstraints({ role: 'sync' });
+    this.opts.onConstraintsSynced?.(res.constraints, res.committedSeq);
+    this.constraintsBootstrapped = true;
+    return res.constraints.length;
+  }
+
   async tick(): Promise<{ drain: MemoryDrainResult; poll: MemoryPollResult | null }> {
     if (this.running || !this.enabled()) {
       return {
@@ -209,10 +220,16 @@ export class MemorySyncWorker {
     try {
       const drain = await this.drainOnce();
       let poll: MemoryPollResult | null = null;
+      let shouldRefreshConstraints = !this.constraintsBootstrapped || drain.acked > 0;
       try {
+        const curBefore = this.opts.outbox.getCursor(this.cursorKey);
         poll = await this.pollChangesOnce();
+        if (poll && poll.cursorSeq > curBefore) shouldRefreshConstraints = true;
       } catch (err) {
         this.opts.onError?.(err);
+      }
+      if (shouldRefreshConstraints) {
+        try { await this.syncActiveConstraintsOnce(); } catch (err) { this.opts.onError?.(err); }
       }
       return { drain, poll };
     } finally {

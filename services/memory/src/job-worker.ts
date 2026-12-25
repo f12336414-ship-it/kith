@@ -1,5 +1,6 @@
+import { consolidateExtractedCandidates, type MemoryExtractorAdapter } from './extractor.js';
 import type { SidecarEngineAdapter, SidecarIngestItem } from './sidecar.js';
-import type { MemoryCoreStore } from './store.js';
+import { mapEventRow, type MemoryCoreStore } from './store.js';
 
 export interface JobRow {
   job_id: string;
@@ -18,6 +19,7 @@ export interface JobRow {
 export interface JobWorkerOptions {
   store: MemoryCoreStore;
   sidecar?: SidecarEngineAdapter;
+  extractor?: MemoryExtractorAdapter;
   pollIntervalMs?: number;
   batchSize?: number;
   leaseMs?: number;
@@ -32,17 +34,22 @@ export interface JobTickSummary {
   retried: number;
   dead: number;
   quarantinedOwners: string[];
+  extractedEvents?: number;
+  memoriesCreated?: number;
+  memoriesEvolved?: number;
 }
 
 export class MemoryJobWorker {
   private readonly store: MemoryCoreStore;
   private readonly sidecar?: SidecarEngineAdapter;
+  private readonly extractor?: MemoryExtractorAdapter;
   private readonly pollIntervalMs: number;
   private readonly batchSize: number;
   private readonly leaseMs: number;
   private readonly maxAttempts: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
+  private readonly extractRetry = new Map<string, { attempts: number; nextRunMs: number; deadSeq?: number }>();
   private timer: NodeJS.Timeout | null = null;
   private runningTick: Promise<JobTickSummary> | null = null;
   private stopped = false;
@@ -50,6 +57,7 @@ export class MemoryJobWorker {
   constructor(opts: JobWorkerOptions) {
     this.store = opts.store;
     this.sidecar = opts.sidecar;
+    this.extractor = opts.extractor;
     this.pollIntervalMs = Math.max(20, opts.pollIntervalMs ?? 250);
     this.batchSize = Math.max(1, Math.min(100, opts.batchSize ?? 20));
     this.leaseMs = Math.max(1000, opts.leaseMs ?? 30_000);
@@ -91,8 +99,100 @@ export class MemoryJobWorker {
     });
   }
 
+  async extractPendingForOwner(
+    ownerId: string,
+    limit = this.batchSize,
+    nowMs = Date.now()
+  ): Promise<{ extractedEvents: number; memoriesCreated: number; memoriesEvolved: number; extractedThrough: number }> {
+    const state = this.store.getEngineState(ownerId);
+    if (!this.extractor) {
+      return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0, extractedThrough: state.extractedThrough };
+    }
+    const retry = this.extractRetry.get(ownerId);
+    if (retry && retry.deadSeq !== undefined && retry.deadSeq > state.extractedThrough) {
+      return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0, extractedThrough: state.extractedThrough };
+    }
+    if (retry && retry.nextRunMs > nowMs) {
+      return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0, extractedThrough: state.extractedThrough };
+    }
+
+    const rows = this.store.db.prepare(
+      `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
+       FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
+       WHERE e.owner_id = ? AND e.seq > ? ORDER BY e.seq ASC LIMIT ?`
+    ).all(ownerId, state.extractedThrough, Math.max(1, Math.min(200, limit))) as Array<Record<string, unknown>>;
+
+    let extractedEvents = 0;
+    let memoriesCreated = 0;
+    let memoriesEvolved = 0;
+    let curSeq = state.extractedThrough;
+
+    for (const row of rows) {
+      const ev = mapEventRow(row);
+      if (ev.deletedAt || !ev.body) {
+        curSeq = ev.seq;
+        this.store.setEngineState(ownerId, { extractedThrough: curSeq });
+        extractedEvents += 1;
+        this.extractRetry.delete(ownerId);
+        continue;
+      }
+      try {
+        const candidates = await this.extractor.extract(ev, { store: this.store, ownerId });
+        const stats = consolidateExtractedCandidates(this.store, ownerId, ev, candidates);
+        this.store.setEngineState(ownerId, { extractedThrough: ev.seq });
+        curSeq = ev.seq;
+        extractedEvents += 1;
+        memoriesCreated += stats.created;
+        memoriesEvolved += stats.evolved;
+        this.extractRetry.delete(ownerId);
+      } catch (err) {
+        const prevAttempts = this.extractRetry.get(ownerId)?.attempts ?? 0;
+        const attempts = prevAttempts + 1;
+        const isDead = attempts >= this.maxAttempts;
+        const backoff = Math.min(this.maxBackoffMs, this.baseBackoffMs * (2 ** Math.max(0, attempts - 1)));
+        this.extractRetry.set(ownerId, {
+          attempts,
+          nextRunMs: nowMs + backoff,
+          ...(isDead ? { deadSeq: ev.seq } : {}),
+        });
+        if (isDead) {
+          this.store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
+            .run(ownerId, 'extract_dead', JSON.stringify({ eventId: ev.eventId, seq: ev.seq, attempts, error: err instanceof Error ? err.message : String(err) }), new Date(nowMs).toISOString());
+        }
+        break;
+      }
+    }
+    return { extractedEvents, memoriesCreated, memoriesEvolved, extractedThrough: curSeq };
+  }
+
+  async extractAllPending(nowMs = Date.now()): Promise<{ extractedEvents: number; memoriesCreated: number; memoriesEvolved: number }> {
+    if (!this.extractor) return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0 };
+    const owners = this.store.db.prepare(
+      `SELECT DISTINCT os.owner_id FROM owner_seq os
+       LEFT JOIN engine_state es ON es.owner_id = os.owner_id
+       WHERE os.last_seq > COALESCE(es.extracted_through, 0)`
+    ).all() as Array<{ owner_id: string }>;
+    let extractedEvents = 0;
+    let memoriesCreated = 0;
+    let memoriesEvolved = 0;
+    for (const row of owners) {
+      const r = await this.extractPendingForOwner(row.owner_id, this.batchSize, nowMs);
+      extractedEvents += r.extractedEvents;
+      memoriesCreated += r.memoriesCreated;
+      memoriesEvolved += r.memoriesEvolved;
+    }
+    return { extractedEvents, memoriesCreated, memoriesEvolved };
+  }
+
   async tick(nowIso = new Date().toISOString()): Promise<JobTickSummary> {
     const summary: JobTickSummary = { claimed: 0, completed: 0, retried: 0, dead: 0, quarantinedOwners: [] };
+    if (this.extractor) {
+      const parsedMs = Date.parse(nowIso);
+      const ex = await this.extractAllPending(Number.isFinite(parsedMs) ? parsedMs : Date.now());
+      summary.extractedEvents = ex.extractedEvents;
+      summary.memoriesCreated = ex.memoriesCreated;
+      summary.memoriesEvolved = ex.memoriesEvolved;
+    }
     if (!this.sidecar) return summary;
     const claimed = this.claimBatch(nowIso);
     summary.claimed = claimed.length;

@@ -267,8 +267,17 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
       }
       for (const cst of readJsonl<Record<string, unknown>>(path.join(resolved, 'constraints.jsonl'))) {
         const blocked = deletedEventIds.has(String(cst.source_event_id));
-        store.db.prepare('INSERT OR REPLACE INTO constraints VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(String(cst.constraint_id), String(cst.owner_id), String(cst.source_event_id), cst.origin_work_id as string | null, String(cst.applies_to), String(cst.action_key), String(cst.polarity), blocked ? '[deleted]' : String(cst.summary), blocked ? 'withdrawn' : String(cst.status), Number(cst.version), Number(cst.seq), String(cst.occurred_at), String(cst.recorded_at));
+        const polarity = cst.polarity === 'allow' ? 'allow' : 'forbid';
+        store.db.prepare('INSERT OR REPLACE INTO constraints (constraint_id, owner_id, source_event_id, origin_work_id, applies_to, action_key, action_category, polarity, enforcement, excluded_scopes_json, summary, status, version, seq, occurred_at, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(
+            String(cst.constraint_id), String(cst.owner_id), String(cst.source_event_id),
+            cst.origin_work_id as string | null, String(cst.applies_to), String(cst.action_key),
+            String(cst.action_category ?? 'general'), polarity,
+            String(cst.enforcement ?? (polarity === 'allow' ? 'allow' : 'forbid')),
+            String(cst.excluded_scopes_json ?? '[]'),
+            blocked ? '[deleted]' : String(cst.summary), blocked ? 'withdrawn' : String(cst.status),
+            Number(cst.version), Number(cst.seq), String(cst.occurred_at), String(cst.recorded_at)
+          );
       }
       for (const r of readJsonl<Record<string, unknown>>(path.join(resolved, 'relations.jsonl'))) {
         store.db.prepare('INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')

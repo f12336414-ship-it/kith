@@ -1,5 +1,5 @@
 import type {
-  MemoryChangeEvent, MemoryEventBatchItem, MemoryOutboxArtifactRef, MemoryRecallResultDto, MemoryReflectResultDto,
+  MemoryActiveConstraintDto, MemoryChangeEvent, MemoryEventBatchItem, MemoryOutboxArtifactRef, MemoryRecallResultDto, MemoryReflectResultDto,
   MemoryServiceClientAuth, MemoryServiceClientPort, MemorySourceResultDto, MemorySyncEventsResponse, MemoryTimelineResultDto,
 } from '../../contracts/memory-service-ports.js';
 import type { SecretsPort } from '../../contracts/ports.js';
@@ -146,6 +146,12 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
     return this.requestJson<{ committedSeq: number; changes: MemoryChangeEvent[] }>(
       'GET', `/v1/sync/changes?after_seq=${safeAfter}&limit=${safeLimit}`, auth
+    );
+  }
+
+  listActiveConstraints(auth: MemoryServiceClientAuth = { role: 'sync' }) {
+    return this.requestJson<{ committedSeq: number; constraints: MemoryActiveConstraintDto[] }>(
+      'GET', '/v1/constraints/active', auth
     );
   }
 

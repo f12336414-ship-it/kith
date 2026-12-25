@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { exportTombstoneCheckpoint } from './archive-helpers.js';
 import { AuthStore } from './auth-store.js';
+import { type MemoryExtractorAdapter, RuleBasedMemoryExtractor } from './extractor.js';
 import { MemoryJobWorker } from './job-worker.js';
 import { MemoryQueryEngine } from './query.js';
 import { createMemoryHttpServer } from './server.js';
@@ -22,6 +23,8 @@ export interface MemoryDaemonOptions {
   sidecarUrl?: string;
   sidecarApiKey?: string;
   sidecarTimeoutMs?: number;
+  extractor?: MemoryExtractorAdapter;
+  disableAutoExtract?: boolean;
   pollIntervalMs?: number;
   registerSignalHandlers?: boolean;
 }
@@ -105,9 +108,11 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
         })
       : undefined);
 
+    const extractor = opts.disableAutoExtract ? undefined : (opts.extractor ?? new RuleBasedMemoryExtractor());
     worker = new MemoryJobWorker({
       store,
       sidecar,
+      extractor,
       pollIntervalMs: opts.pollIntervalMs,
     });
 
@@ -121,6 +126,7 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
       query,
       authStore,
       sidecar,
+      worker,
       onForget: () => { backupTombstones(); },
     });
 

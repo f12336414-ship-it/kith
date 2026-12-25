@@ -1,3 +1,5 @@
+import type { MemoryActiveConstraintDto } from './memory-constraints.js';
+export type { MemoryActiveConstraintDto } from './memory-constraints.js';
 export type MemoryOutboxStatus = 'pending' | 'sending' | 'acked' | 'conflict' | 'failed';
 export type MemoryOutboxEntityKind = 'message' | 'task' | 'mission' | 'mission_node' | 'playbook';
 export type MemoryArtifactCategory = 'user_attachment' | 'deliverable' | 'ephemeral_ui';
@@ -170,6 +172,7 @@ export interface MemoryServiceClientPort {
     auth?: MemoryServiceClientAuth
   ): Promise<MemorySyncEventsResponse>;
   listChanges(afterSeq: number, limit?: number, auth?: MemoryServiceClientAuth): Promise<{ committedSeq: number; changes: MemoryChangeEvent[] }>;
+  listActiveConstraints?(auth?: MemoryServiceClientAuth): Promise<{ committedSeq: number; constraints: MemoryActiveConstraintDto[] }>;
   recall(
     input: { query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean },
     auth?: MemoryServiceClientAuth,
