@@ -14,7 +14,8 @@
     "start": "node dist/main.js",
     "pair": "node scripts/pair-web.mjs",
     "start:supervised": "node dist/watchdog/supervisor.js",
-    "test": "npm run build && node --test tests/*.test.mjs"
+    "test:memory": "npm --prefix services/memory test",
+    "test": "npm run build && node --test tests/*.test.mjs && npm run test:memory"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.13.2",

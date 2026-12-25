@@ -1,0 +1,14 @@
+{
+  "name": "@kith/memory-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "typecheck": "../../node_modules/.bin/tsc -p tsconfig.json --noEmit",
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && ../../node_modules/.bin/tsc -p tsconfig.json",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  }
+}

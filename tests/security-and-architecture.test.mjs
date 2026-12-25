@@ -329,7 +329,7 @@ test('WslDockerSandbox executes monitorScript via /tmp file so ESM entry guards 
     }
     const tmpMjs = path.join(ws, 'entry-guard.mjs');
     fs.writeFileSync(tmpMjs, esmContent);
-    const out = execFileSync(process.execPath, [tmpMjs], { encoding: 'utf8' }).trim();
+    const out = execFileSync(process.execPath, [fs.realpathSync(tmpMjs)], { encoding: 'utf8' }).trim();
     assert.equal(out, '{"ok":true,"events":[]}');
   });
 });
