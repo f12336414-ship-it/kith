@@ -10,9 +10,13 @@ Kith 是一个单一入口、可持续演进的长期个人 AI 伙伴运行时�
 - **双轨并发与资源级细粒度锁**
   - **Chat Lane（L0 只读隔离）**：总对话和各项工作分别保存上下文，按预算轮换热会话，隔离任务专用工具。
   - **Task Lanes（`fast` / `workspace` / `heavy`）**：默认 `heavy=1` 并发、字典序资源锁与 TTL 续期、人工审批暂停自动释放锁、启动崩溃对账（`needs_human_check`）。
-- **可追溯记忆与 Git 时光机**
-  - `workspace/memory/` 使用原子写（`tmp -> fsync -> rename`）与独立 Git 仓库管理 `core.md`、`inbox.md`、`projects/*.md`，支持历史查看、Diff 与回滚。
-  - SQLite WAL 单写者 + `PRAGMA user_version` 事务迁移基线 + FTS5 全文检索 + 4KB 大输出自动卸载至 `workspace/artifacts/` + 90 天热数据归档至月度冷库。
+- **可追溯记忆与独立长期记忆服务**
+  - `workspace/memory/` 使用原子写（`tmp -> fsync -> rename`）与独立 Git 仓库管理工作文档、`projects/*.md` 等本地资料，支持历史查看、Diff 与回滚。
+  - SQLite WAL 单写者 + `PRAGMA user_version` 事务迁移（当前 `v21`，已移除旧 `memory_fts`/`memory_docs`）+ 会话 `messages_fts` + 4KB 大输出自动卸载至 `workspace/artifacts/` + 90 天热数据归档至月度冷库。
+  - 独立长期记忆守护进程（[`services/memory/`](services/memory/)，`127.0.0.1:3195`）独占 SQLite WAL + 零扩展中文 FTS5 与内容寻址附件库，旁挂 **Hindsight v1.4.1 + `pgvector:pg17` + 本地 `harrier-oss-v1-0.6b` 向量模型** 提供异步混合召回，并通过 Web `/api/memory/v2/*` 暴露健康、时间线、原文与同步管理。
+- **MCP 网关与多引擎工具桥接**
+  - 支持通过 `agentgateway` Hub（`127.0.0.1:3000`）+ 原生 macOS Spoke Edge（`127.0.0.1:3101`）+ `lock-wrapper` 统一收敛外部 MCP 与按角色/按工位隔离的记忆 MCP 路由（`/supervisor`、`/mutator`、`/work/<slug>`）；REST 同步与管理接口保留在 `127.0.0.1:3195`。
+  - 非 HTTP ACP 客户端自动经由 [`mcp-stdio-shim.ts`](src/adapters/capabilities/mcp-stdio-shim.ts) 桥接回环 HTTP；直连 API 引擎（`ModelProviderEngine`）通过 [`mcp-tool-bridge.ts`](src/adapters/engines/llm/mcp-tool-bridge.ts) 接入 `stdio` / Streamable HTTP 外部 MCP 工具并统一受 `onPermission` 审批约束。
 - **长期工作流（Workstreams）与 0-Token 监听**
   - `workstreams` 与 `workstream_runs` 落表持久化，摘要与 60s 监听轮询直接读取 SQLite 索引，避免全量扫描产物目录。
   - 编辑工位时，正文和配置一次保存。若后台任务已更新进度，刷新后核对最新内容再提交。任务只可保存所属工位正文。
@@ -74,7 +78,7 @@ http://127.0.0.1:3190
 - 总对话使用 `main`，每项工作使用独立的 `ws:<slug>`。切换工作时，当前页面分别保留草稿和附件。后台任务的回执会回到派发时确定的会话。
 - `/new` 在当前会话开启新话题，旧消息仍可查看。`/compact` 整理较早的对话，保留近期原文、结构化约束条款和工作状态。普通停止只影响当前回复；持久化急停（`/api/emergency-stop` / `/api/emergency-resume`）会阻止新入队并在显式恢复前保持只读。
 - QQ 与微信的普通消息默认进入总对话。QQ 扫码后，如果还没有授权用户，请在本地设置页点击“生成私聊配对码”，在 5 分钟内向机器人私聊发送 `/pair 配对码`。
-- 每个工作区同时只允许一个服务实例。首次用新版启动会自动升级 SQLite 至当前版本（见 [sqlite-migrations.ts](src/adapters/storage/sqlite-migrations.ts)，当前为 `v20`），建议升级前在服务停止时备份整个 `workspace/`（高版本数据库不会被旧版本程序强行打开）。控制台的导出只包括记忆、技能、工具和部分配置，不含数据库、附件或凭据。
+- 每个工作区同时只允许一个服务实例。首次用新版启动会自动升级 SQLite 至当前版本（见 [sqlite-migrations.ts](src/adapters/storage/sqlite-migrations.ts)，当前为 `v21`，已移除旧 `memory_fts`/`memory_docs`），建议升级前在服务停止时备份整个 `workspace/`（高版本数据库不会被旧版本程序强行打开）。控制台的导出只包括记忆、技能、工具和部分配置，不含数据库、附件或凭据。
 
 ### 后端配置与会话
 
@@ -87,7 +91,7 @@ http://127.0.0.1:3190
 - 在「决策记录」查看命中规则、来源和原因。调整草稿时会回放历史决定并估算影响，不执行工具。保存后从下一次操作生效。可撤销草稿、恢复继承，或在本次设置页中恢复上次保存前的规则后重新保存。
 - 真实登录、沙箱执行、发送邮件、越界写入和高风险操作仍需本人确认。禁止直接访问受保护凭据。全授权工位同样遵守这些边界。
 - 工作会话只加载当前工作的目标、进展与最近回执。上下文超出预算时保留消息首尾和原文引用。核心记忆变化后，下一轮会重新载入。直连模型任务在同一会话中固定模型和地址，凭据变更时停止使用该会话。
-- 「共同记忆」按目录查看核心共识、只读灵感草稿箱和项目笔记。按 `/` 搜索文档、经验或技能，可按范围筛选经验，展开后阅读详情。点击「修改历史」查看最近 30 次变更，撤销会对所选提交生成反向修改。
+- 「共同记忆」展示本地文档、经验与技能，并接入 `/api/memory/v2/*` 查看独立长期记忆状态、时间线、原文与手动同步。按 `/` 搜索文档、经验或技能，可按范围筛选经验，展开后阅读详情。点击「修改历史」查看最近 30 次变更，撤销会对所选提交生成反向修改。
 - 编辑时可按 `Ctrl+S` 或 `⌘+S` 保存。切换文档会保留当前页面内的草稿，刷新或关闭页面会丢失草稿。项目笔记按版本保存，核心共识在提交前会重新读取原文进行比对。
 - 「动态与成长」展示累计用量和近 7 个自然日的趋势，可切换 Token、调用次数和工具调用次数，按通道或模型查看分布。点击「查看明细」对照计费来源、通道和用量最高的 8 个模型。
 - 「最近动态」优先显示待处理的提醒和升级申请，可按类型筛选。反馈只确认选中的提醒，「减少提醒」会降低该主题后续提醒的优先级。点击「新增技能」可编辑并保存技能。
@@ -96,10 +100,11 @@ http://127.0.0.1:3190
 
 | 命令 | 说明 |
 | --- | --- |
-| `npm run check:arch` | 检查分层、依赖方向、循环依赖（含类型导入）和行数预算 |
+| `npm run check:arch` | 检查 `src/` 与 `services/memory/src/` 分层、依赖方向、循环依赖（含类型导入）和行数预算 |
 | `npm run typecheck` | TypeScript 严格类型检查（`tsc --noEmit`） |
 | `npm run build` | 编译输出至 `dist/` |
 | `npm test` | 编译并执行全部自动化测试套件（含架构门禁、安全回归、真实 WSL2 容器测试） |
+| `npm run test:memory` | 编译并执行独立长期记忆服务 `services/memory/` 测试套件 |
 | `npm start` | 直接启动主服务 `dist/main.js` |
 | `npm run pair` | 在交互式终端生成一次性配对码 |
 | `npm run start:supervised` | 通过 `dist/watchdog/supervisor.js` 托管启动并启用崩溃自动回滚 |
@@ -134,6 +139,6 @@ src/
 ## 延伸文档
 
 - [架构与扩展指南 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) — 分层约束、存储拆分、路由/引擎/信号/CLI 扩展点说明
-- [独立长期记忆系统（v0.3，Stage 1–3 与全栈闭环已验证）](docs/MEMORY.md) — 共享时间线、分工位上下文、SQLite 主库 + Daemon、REST/MCP 接入、历史迁移器与离线 CLI（真实 Hindsight+PG 容器调优为可选 Stage 4）
+- [独立长期记忆系统 (docs/MEMORY.md)](docs/MEMORY.md) — 共享时间线、SQLite v21 移除旧表、独立 Daemon + 零扩展中文 FTS5、Hindsight v1.4.1 + `pgvector:pg17` + `harrier-oss-v1-0.6b` 实机混合召回、`mcp-gateway` 路由与离线可移植验收
 - [安全与隔离模型 (docs/SECURITY.md)](docs/SECURITY.md) — Web 鉴权与 CSRF 防护、Chat/Task 物理工具隔离、L0/L1/L2 权限边界与 WSL2 Docker 沙箱加固
 - [工程与自演化规范 (AGENTS.md)](AGENTS.md) — 面向人类与编码 Agent 的硬性架构约束与预算规范

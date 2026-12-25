@@ -34,7 +34,8 @@ flowchart LR
 - `src/runtime/`：禁止导入 `adapters/`、`watchdog/`、`node:child_process` 以及 `node:fs`（`doctor.ts` 诊断模块除外），所有外部交互必须通过 Port 与 `EventBus`。
 - `src/adapters/`：唯一允许引入第三方 SDK 的层；`node:sqlite` 仅允许在 `src/adapters/storage/` 使用；`adapters/engines/acp/` 禁止直接导入 `adapters/sandbox/`。
 - `src/watchdog/`：总行数 `<= 80`，仅允许导入 `node:*`，且严禁 Kith L3 自演化修改。
-- **体积与可读性门禁**：单文件 `<= 300` 行，单行同级语句 `<= 2`。
+- `services/memory/src/`：独立记忆服务零外部依赖边界——单文件 `<= 300` 行，单行同级语句 `<= 2`，仅允许 `node:*` 与包内相对导入，禁止外部 npm 包和循环依赖。
+- **体积与可读性门禁**：`src/` 与 `services/memory/src/` 单文件 `<= 300` 行，单行同级语句 `<= 2`。
 
 ## 2. 核心子系统设计
 
@@ -42,7 +43,8 @@ flowchart LR
 - 入口工厂 [sqlite-database.ts](../src/adapters/storage/sqlite-database.ts) 创建单一 WAL 连接（`auto_vacuum = INCREMENTAL`、`foreign_keys = ON`），不暴露 `getRawDb()`，对外返回按仓储职责拆分的独立实例：
   - `SqliteChatStore`（消息）
   - `SqliteTaskStore`（任务与批量 ID 查询）
-  - `SqliteMemoryStore`（FTS5 索引与经验库）
+  - `SqliteMemoryStore`（经验库 `lessons`，含单调 `version` 与单事务自动淘汰）
+  - `SqliteMemoryOutbox`（`memory_outbox` 与 `memory_sync_state`，事务内追加待同步事件与附件摘要）
   - `SqliteUsageStore`（用量账本）
   - `SqliteRuntimeStore`（待审批请求、人工处理结果与资源锁）
   - `SqlitePermissionJournal`（独立的 `workspace/kith.db.permissions`，SQLite WAL，独立版本管理。只保存匹配所需的结构化事实和决定，不保存命令、正文与凭据。启动时及每 250 次写入清理超过 90 天或最近 2 万条以外的记录。）
@@ -50,7 +52,7 @@ flowchart LR
   - `SqliteEvolutionStore`（演化记录）
   - `SqliteWorkstreamStore`（`workstreams` 与 `workstream_runs` 关联表）
   - `SqliteArtifactStore` / `SqliteArchive`（产物读写与 90 天冷归档）
-- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行，当前版本为 `LATEST_SCHEMA_VERSION`（`v17`）。v15–v17 补充持久化调度急停与恢复（`scheduler_control`）、外发动作与事件逐条核销归因、监控计划与订阅（`monitor_plans`、`event_inbox`、`event_subscriptions`）、持久通知去重台账（`notice_dedupe_ledger`），以及自主探索与创作审核（`discovery_*`、`discovery_rounds`）。
+- Schema 演进由 [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 基于 `PRAGMA user_version` 在事务（`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`）内顺序执行，当前版本为 `LATEST_SCHEMA_VERSION`（`v21`）。v15–v17 补充持久化调度急停与恢复（`scheduler_control`）、外发动作与事件逐条核销归因、监控计划与订阅、持久通知去重台账与自主探索审核表；v18–v19 引入协作任务与临时角色去重；v20（[sqlite-v20-schema.ts](../src/adapters/storage/sqlite-v20-schema.ts)）新增 `messages.turn_id`、`tasks.origin_message_id`、`workstreams.work_id`、`lessons.version`、`memory_outbox` 与 `memory_sync_state`；v21（`drop_legacy_memory_fts_and_docs`）物理删除旧版 `memory_fts` 与 `memory_docs`。
 - 权限契约：[sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) 严格拒绝打开高于 `LATEST_SCHEMA_VERSION` 的数据库。
 - 每条业务写入归属明确：仅 `TaskStoreService` 写入任务；仅 `SqliteMonitorStore` / `MonitorCoordinator` 推进 `monitor_plans`；仅 `SqliteEventStore` + `event-settlement` 依据 `external_actions` 逐条核销事件；仅 `SqliteDiscoveryStore` / `DiscoveryService` 写入 `discovery_*`；`TaskApprovalGate` 统一裁决高风险或沙箱/外发操作。
 
@@ -65,7 +67,8 @@ flowchart LR
 | `runtime/workstream-*` | `workstreams`、`workstream_runs`、`monitor_plans`、`event_inbox`、`event_subscriptions` | 长期工作流结构化元数据索引、结构化巡检计划游标（单调时钟 + `planRevision`）、外部事件去重队列与跨工位订阅路由 |
 | `runtime/task-lane` | `scheduler_control` | 持久化急停/恢复开关及代数 `stop_generation`（急停仅由人工恢复解除，任务入口全链路继承收敛） |
 | `runtime/discovery-*` | `discovery_source_cursors`、`discovery_records`、`discovery_items`、`discovery_deliveries`、`discovery_feedback`、`discovery_rounds` | 探索采集源游标/缺口、发现记录、多源条目标识（含 `source_key`）、创作预览审核状态、用户/AI 分离偏好及每日研究预算轮次 |
-| `domain/memory` | `memory_fts`, `lessons` | `workspace/memory/*.md` 的 FTS5 检索索引 + 经验库（含溯源 `source_task_id`、`superseded`、`hit_count` upsert） |
+| `domain/memory` | `lessons` | 经验库与工位策略治理（含溯源 `source_task_id`、`superseded`、`hit_count` 与单调 `version` 事务淘汰）；旧版 `memory_fts`/`memory_docs` 已于 v21 删除 |
+| `adapters/storage` / `runtime/memory-sync-worker` | `memory_outbox`、`memory_sync_state` | 独立记忆服务事务发件箱、附件固定引用与远程变更拉取游标 |
 | `domain/billing` | `usage_ledger` | API Token 与 ACP 步数/耗时双模账本 |
 | `domain/evolution` | `evolution_runs` | L1/L2/L3 演化记录、Worktree 门禁校验与人工批准记录 |
 
@@ -100,6 +103,17 @@ flowchart LR
 ### 2.3 任务执行与工具契约
 - 内部工具参数采用强类型 `ToolParamField`（[src/contracts/runtime-ports.ts](../src/contracts/runtime-ports.ts)），在 `adapters/capabilities/internal-tools.ts` 转为 Zod Schema 供 MCP 使用（含 [action-tools.ts](../src/adapters/capabilities/action-tools.ts) 显式参数提取，零 `as unknown as` 强转），在 `adapters/engines/llm/model-provider-engine.ts` 转为 `jsonSchema()` 供 Vercel AI SDK 使用，零跨层泄漏。
 - `TaskLaneManager` 通过对象注入 Port 组合 `TaskApprovalGate` 与 `task-executors.ts`；取消或急停时对会话关闭做异常隔离，确保终态保护、锁释放与剩余任务取消不被单点异常打断。
+- 直连 API 引擎（`ModelProviderEngine`）通过 [mcp-tool-bridge.ts](../src/adapters/engines/llm/mcp-tool-bridge.ts) 接入 `stdio` 与 Streamable HTTP 外部 MCP 工具（默认跳过 `kith-core`），每次远端工具调用均经由 `options.onPermission` 审批门禁。
+
+### 2.5 独立长期记忆守护进程 (`services/memory/`)
+- **独立主库**：[`services/memory/`](../services/memory/) 为零外部 npm 依赖的 Node.js 24 守护进程（默认监听 `127.0.0.1:3195`），独占 SQLite WAL + 零扩展中文 FTS5（CJK 1-gram/2-gram + 短语精校）与内容寻址附件库；`daemon.ts` 持有独占数据库租约与原子外部墓碑备份，`auth-store.ts` 持久化 SHA-256 哈希 Bearer Token，`job-worker.ts` 单调推进索引与抽取游标。
+- **可替换旁挂侧车**：默认对接实机部署的 **Hindsight v1.4.1**（`127.0.0.1:8888`），底层使用 **`pgvector:pg17`** 与本地 **`harrier-oss-v1-0.6b`** 嵌入模型（`llama-swap`，`127.0.0.1:8080`）。旁挂引擎始终位于异步非关键路径，提供语义候选、阈值门控 + 精确 FTS5 优先融合、`POST /v1/admin/rebuild-sidecar` 并发安全重建与侧车离线自动降级。
+- **Kith 侧接线**：由 [memory-wiring.ts](../src/wiring/memory-wiring.ts) 装配 `MemoryHttpClient`、`MemorySyncWorker`、`MemoryRecallBridge`、`MemoryConstraintGuard`，并经 [web-routes-memory-service.ts](../src/adapters/channels/web-routes-memory-service.ts) 暴露 `/api/memory/v2/{health,timeline,recall,source,correct,forget,sync-now}`（完整设计见 [docs/MEMORY.md](MEMORY.md)）。
+
+### 2.6 MCP 网关路由与传输桥接 (`mcp-gateway`)
+- **Hub + Spoke 拓扑**：本机部署 `mcp-gateway`（`agentgateway` Hub 监听 `127.0.0.1:3000`，原生 macOS Spoke Edge 监听 `127.0.0.1:3101`，配合 `lock-wrapper` 串行化本机共享工具进程），统一汇聚外部 MCP 与记忆 MCP 入口。
+- **记忆服务双路径**：配置 `memoryService.mcpGatewayUrl` 后，[memory-http-client.ts](../src/adapters/memory/memory-http-client.ts) 将 MCP 工具调用按角色/工位路由至网关（`/supervisor`、`/mutator`、`/work/<slug>`，凭据取自 `GW_KEY_KITH_MEM_*`），同步、Blob、健康、约束与管理 REST API 继续直连 `127.0.0.1:3195`。
+- **ACP 传输兼容**：[acp-engine.ts](../src/adapters/engines/acp/acp-engine.ts) 根据握手声明的 `mcpCapabilities.http` 决定直传 Streamable HTTP，或由 `bridgeHttpMcpServers`（[acp-launch.ts](../src/adapters/engines/acp/acp-launch.ts)）拉起 [mcp-stdio-shim.ts](../src/adapters/capabilities/mcp-stdio-shim.ts) 将 `stdio` JSON-RPC 转发至网关 HTTP/SSE 端点。
 
 ### 2.4 会话恢复与任务交付
 
