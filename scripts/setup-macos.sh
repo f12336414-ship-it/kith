@@ -106,6 +106,9 @@ EOF
   if [ -n "${KITH_BROWSER_MODE:-}" ]; then
     printf '    <key>KITH_BROWSER_MODE</key>\n    <string>%s</string>\n' "$(xml_escape "$KITH_BROWSER_MODE")"
   fi
+  if [ -n "${KITH_DISABLE_TOAST:-}" ]; then
+    printf '    <key>KITH_DISABLE_TOAST</key>\n    <string>%s</string>\n' "$(xml_escape "$KITH_DISABLE_TOAST")"
+  fi
 
   cat <<EOF
   </dict>
