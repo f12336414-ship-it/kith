@@ -65,7 +65,9 @@ function writeTombstoneBackupAtomic(store: MemoryCoreStore, backupPath: string):
   const resolved = path.resolve(backupPath);
   fs.mkdirSync(path.dirname(resolved), { recursive: true });
   const tmp = `${resolved}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try { fs.writeFileSync(fd, content, 'utf8'); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
   fs.renameSync(tmp, resolved);
   return rows.length;
 }

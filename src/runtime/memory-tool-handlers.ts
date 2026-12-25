@@ -105,10 +105,13 @@ export function createMemoryToolHandlers(
 
     memoryReflect: async (input, ctx) => {
       const caller = resolveCaller(ctx);
+      if (caller.isWork) {
+        throw new Error('Forbidden: work-scoped tasks cannot invoke kith_memory_reflect');
+      }
       return deps.client.reflect(
         {
           query: input.query,
-          workHint: caller.isWork ? caller.workId : input.workHint,
+          workHint: input.workHint,
           maxChars: input.maxChars,
         },
         caller.auth,
@@ -119,7 +122,10 @@ export function createMemoryToolHandlers(
       if (!ctx?.taskId || ctx.lane !== 'task') {
         throw new Error('Forbidden: kith_memory_correct requires an approved Task Lane execution');
       }
-      resolveCaller(ctx);
+      const caller = resolveCaller(ctx);
+      if (caller.isWork) {
+        throw new Error('Forbidden: work-scoped tasks cannot mutate global long-term memories');
+      }
       return deps.authorized(ctx, 'kith_memory_correct', input, async () =>
         deps.client.correct(
           {
@@ -140,7 +146,10 @@ export function createMemoryToolHandlers(
       if (!ctx?.taskId || ctx.lane !== 'task') {
         throw new Error('Forbidden: kith_memory_forget requires an approved Task Lane execution');
       }
-      resolveCaller(ctx);
+      const caller = resolveCaller(ctx);
+      if (caller.isWork) {
+        throw new Error('Forbidden: work-scoped tasks cannot delete global long-term memories');
+      }
       return deps.authorized(ctx, 'kith_memory_forget', input, async () =>
         deps.client.forget(
           {

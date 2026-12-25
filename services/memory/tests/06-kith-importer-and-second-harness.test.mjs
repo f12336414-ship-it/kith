@@ -160,12 +160,23 @@ test('Kith historical workspace importer, idempotency, second independent MCP ha
       assert.equal(reflBody.saved, false);
       assert.ok(reflBody.citations.length >= 1);
 
-      // Worker in ws:other cannot read x-ops private records or memory_reflect.
+      // Worker in ws:other cannot read x-ops private records, main private records, or memory_reflect.
       const crossWork = await rpc(daemon.url, workerIssued.token, 'tools/call', {
         name: 'memory_recall',
         arguments: { query: '发布草稿', work_hint: 'ws:x-ops' },
       });
       assert.equal(JSON.parse(crossWork.result.content[0].text).items.length, 0);
+      const mainLeakRecall = await rpc(daemon.url, workerIssued.token, 'tools/call', {
+        name: 'memory_recall',
+        arguments: { query: '冷归档历史决策' },
+      });
+      assert.equal(JSON.parse(mainLeakRecall.result.content[0].text).items.length, 0);
+      const mainLeakTl = await rpc(daemon.url, workerIssued.token, 'tools/call', {
+        name: 'memory_timeline',
+        arguments: { limit: 50 },
+      });
+      const leakedBodies = JSON.parse(mainLeakTl.result.content[0].text).events.map((e) => e.body);
+      assert.equal(leakedBodies.some((b) => b.includes('冷归档历史决策') || b.includes('安全拦截测试')), false);
       const workerRefl = await rpc(daemon.url, workerIssued.token, 'tools/call', {
         name: 'memory_reflect',
         arguments: { query: '核心原则' },

@@ -171,7 +171,8 @@ export function forgetSourceInTx(store: MemoryCoreStore, ownerId: string, req: F
           store.enqueueJob(ownerId, 'event', eid, null, 'remove_event', now);
         }
         const affectedSet = new Set(affectedEventIds);
-        const mems = store.db.prepare(`SELECT * FROM memories WHERE owner_id = ? AND status = 'active'`).all(ownerId) as Array<Record<string, unknown>>;
+        const mems = store.db.prepare(`SELECT * FROM memories WHERE owner_id = ? AND status IN ('active', 'superseded')`).all(ownerId) as Array<Record<string, unknown>>;
+        const withdrawnByMem = new Map<string, number[]>();
         for (const m of mems) {
           const sources = JSON.parse(String(m.source_event_ids_json)) as string[];
           if (!sources.some((s) => affectedSet.has(s))) continue;
@@ -179,20 +180,37 @@ export function forgetSourceInTx(store: MemoryCoreStore, ownerId: string, req: F
           const mid = String(m.memory_id);
           const rev = Number(m.revision);
           if (remaining.length === 0) {
-            revokedMemoryIds.push(mid);
-            const memKeyHash = sha256Hex(`${ownerId}|memory|${mid}`);
-            tombstoneHashes.push(memKeyHash);
+            if (!revokedMemoryIds.includes(mid)) revokedMemoryIds.push(mid);
             store.db.prepare(`UPDATE memories SET status = 'withdrawn', value = '[deleted]', source_event_ids_json = '[]' WHERE owner_id = ? AND memory_id = ? AND revision = ?`).run(ownerId, mid, rev);
-            store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ?').run(ownerId, mid);
+            store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = ?').run(ownerId, mid, rev);
+            const list = withdrawnByMem.get(mid) ?? [];
+            list.push(rev);
+            withdrawnByMem.set(mid, list);
+            store.enqueueJob(ownerId, 'memory', mid, rev, 'remove_memory', now);
+          } else {
+            if (!updatedMemoryIds.includes(mid)) updatedMemoryIds.push(mid);
+            store.db.prepare('UPDATE memories SET source_event_ids_json = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?').run(JSON.stringify(remaining), ownerId, mid, rev);
+            store.enqueueJob(ownerId, 'memory', mid, rev, 'regenerate_memory', now);
+          }
+        }
+        for (const [mid, revs] of withdrawnByMem) {
+          const alive = store.db.prepare(`SELECT COUNT(*) AS cnt FROM memories WHERE owner_id = ? AND memory_id = ? AND status != 'withdrawn'`).get(ownerId, mid) as { cnt: number };
+          if (Number(alive.cnt) === 0) {
+            const memKeyHash = sha256Hex(`${ownerId}|memory|${mid}`);
+            if (!tombstoneHashes.includes(memKeyHash)) tombstoneHashes.push(memKeyHash);
             store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)')
               .run(ownerId, memKeyHash, 'memory', mid, req.operationId, now);
             const seq = store.nextSeq(ownerId);
-            store.recordChange(ownerId, seq, 'memory', mid, 'memory_deleted', rev, memKeyHash, now);
-            store.enqueueJob(ownerId, 'memory', mid, rev, 'remove_memory', now);
+            store.recordChange(ownerId, seq, 'memory', mid, 'memory_deleted', Math.max(...revs), memKeyHash, now);
           } else {
-            updatedMemoryIds.push(mid);
-            store.db.prepare('UPDATE memories SET source_event_ids_json = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?').run(JSON.stringify(remaining), ownerId, mid, rev);
-            store.enqueueJob(ownerId, 'memory', mid, rev, 'regenerate_memory', now);
+            for (const rev of revs) {
+              const revKeyHash = sha256Hex(`${ownerId}|memory|${mid}|r${rev}`);
+              if (!tombstoneHashes.includes(revKeyHash)) tombstoneHashes.push(revKeyHash);
+              store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)')
+                .run(ownerId, revKeyHash, 'memory', `${mid}@r${rev}`, req.operationId, now);
+              const seq = store.nextSeq(ownerId);
+              store.recordChange(ownerId, seq, 'memory', mid, 'memory_deleted', rev, revKeyHash, now);
+            }
           }
         }
         for (const eid of affectedSet) {

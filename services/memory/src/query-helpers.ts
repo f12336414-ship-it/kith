@@ -6,10 +6,13 @@ import {
 } from './types.js';
 
 export const PLAYBOOK_EVENT_PREFIX = 'playbook_';
-export const isPlaybookKind = (kind: string): boolean => kind.startsWith(PLAYBOOK_EVENT_PREFIX);
-export const lifecycleStatusForKind = (kind: string): string | undefined => (
-  isPlaybookKind(kind) ? kind.slice(PLAYBOOK_EVENT_PREFIX.length) : undefined
+export const isPlaybookKind = (kind: string): boolean => (
+  kind.startsWith('playbook_') || kind.startsWith('playbook.')
 );
+export const lifecycleStatusForKind = (kind: string): string | undefined => {
+  if (kind.startsWith('playbook_') || kind.startsWith('playbook.')) return kind.slice(9);
+  return undefined;
+};
 
 export interface TimelineCursor {
   snapshotSeq: number;
@@ -42,7 +45,8 @@ export interface ReflectResponse {
 export function canReadWork(auth: AuthContext, scope: string | undefined | null): boolean {
   if (auth.restrictedNoPrivate) return false;
   if (auth.role === 'supervisor-reader' || auth.role === 'admin' || auth.role === 'mutator') return true;
-  return !scope || scope === 'global' || Boolean(auth.workId && scope === auth.workId);
+  if (!scope || scope === 'main') return false;
+  return scope === 'global' || Boolean(auth.workId && scope === auth.workId);
 }
 
 export function canReadEvent(auth: AuthContext, eventId: string, workId: string | undefined | null): boolean {

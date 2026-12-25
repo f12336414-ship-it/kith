@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -756,44 +757,57 @@ test('Multimodal chat attachments sanitize cleanly, map to ACP ContentBlocks, pe
       { port: 0, authToken: 'mm-test-token' }
     );
     await web.start();
-    const base = `http://127.0.0.1:${web.getPort()}`;
-    const headers = { Authorization: 'Bearer mm-test-token', 'Content-Type': 'application/json' };
+    try {
+      const base = `http://127.0.0.1:${web.getPort()}`;
+      const headers = { Authorization: 'Bearer mm-test-token', 'Content-Type': 'application/json' };
 
-    // Send image attachment via /api/chat/send with empty text
-    const sendRes = await fetch(`${base}/api/chat/send`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        text: '',
-        scopeId: 'main',
-        attachments: [{ name: 'pixel.png', mimeType: 'image/png', dataBase64: pngB64 }],
-      }),
-    });
-    assert.equal(sendRes.status, 200);
-    assert.equal(receivedAttachments.length, 1);
-    assert.ok(receivedAttachments[0].savedRelPath);
+      // Send image attachment via /api/chat/send with empty text
+      const sendRes = await fetch(`${base}/api/chat/send`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          text: '',
+          scopeId: 'main',
+          attachments: [{ name: 'pixel.png', mimeType: 'image/png', dataBase64: pngB64 }],
+        }),
+      });
+      assert.equal(sendRes.status, 200);
+      assert.equal(receivedAttachments.length, 1);
+      assert.ok(receivedAttachments[0].savedRelPath);
 
-    const hist = await (await fetch(`${base}/api/chat/history?scopeId=main&limit=10`, { headers: { Authorization: 'Bearer mm-test-token' } })).json();
-    const userMsg = hist.messages.find((m) => m.role === 'user');
-    assert.match(userMsg.content, /!\[pixel\.png\]\(\/api\/artifacts\?path=/);
+      const hist = await (await fetch(`${base}/api/chat/history?scopeId=main&limit=10`, { headers: { Authorization: 'Bearer mm-test-token' } })).json();
+      const userMsg = hist.messages.find((m) => m.role === 'user');
+      assert.match(userMsg.content, /!\[pixel\.png\]\(\/api\/artifacts\?path=/);
 
-    const artRes = await fetch(`${base}/api/artifacts?path=${encodeURIComponent(receivedAttachments[0].savedRelPath)}&raw=1`, {
-      headers: { Authorization: 'Bearer mm-test-token' },
-    });
-    assert.equal(artRes.status, 200);
-    assert.equal(artRes.headers.get('content-type'), 'image/png');
-    assert.equal(Buffer.from(await artRes.arrayBuffer()).toString('base64'), pngB64);
+      const artRes = await fetch(`${base}/api/artifacts?path=${encodeURIComponent(receivedAttachments[0].savedRelPath)}&raw=1`, {
+        headers: { Authorization: 'Bearer mm-test-token' },
+      });
+      assert.equal(artRes.status, 200);
+      assert.equal(artRes.headers.get('content-type'), 'image/png');
+      assert.equal(Buffer.from(await artRes.arrayBuffer()).toString('base64'), pngB64);
 
-    // Other endpoints still reject >1MB payloads, while /api/chat/send allows up to 16MB
-    const bigPayload = JSON.stringify({ text: 'ok', pad: 'x'.repeat(1_200_000) });
-    const blockedBig = await fetch(`${base}/api/chat/compact`, { method: 'POST', headers, body: bigPayload });
-    assert.equal(blockedBig.status, 413);
-    const allowedBig = await fetch(`${base}/api/chat/send`, { method: 'POST', headers, body: bigPayload });
-    assert.equal(allowedBig.status, 200);
-
-    await web.stop();
-    await chat.dispose();
-    storage.close();
+      // Other endpoints still reject >1MB payloads, while /api/chat/send allows up to 16MB
+      const bigPayload = JSON.stringify({ text: 'ok', pad: 'x'.repeat(1_200_000) });
+      const blockedStatus = await new Promise((resolve, reject) => {
+        const req = http.request(`${base}/api/chat/compact`, {
+          method: 'POST',
+          headers: { ...headers, 'Content-Length': String(Buffer.byteLength(bigPayload)) },
+        }, (res) => {
+          res.resume();
+          resolve(res.statusCode);
+          req.destroy();
+        });
+        req.on('error', reject);
+        req.flushHeaders();
+      });
+      assert.equal(blockedStatus, 413);
+      const allowedBig = await fetch(`${base}/api/chat/send`, { method: 'POST', headers, body: bigPayload });
+      assert.equal(allowedBig.status, 200);
+    } finally {
+      await web.stop();
+      await chat.dispose();
+      storage.close();
+    }
   });
 });
 

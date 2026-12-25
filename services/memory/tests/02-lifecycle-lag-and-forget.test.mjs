@@ -131,7 +131,7 @@ test('Playbook lifecycle events: excluded from active workers, historical_only f
   const owner = 'owner_pb';
 
   try {
-    const [pbCreated, pbRetired] = store.appendEvents(owner, 'kith', [
+    const [pbCreated, pbRetired, pbDotRetired] = store.appendEvents(owner, 'kith', [
       {
         sourceEventId: 'playbook:lesson_01:v1', kind: 'playbook_created', actor: 'kith-playbooks',
         body: '标题使用夸张悬念句式提高点击', occurredAt: '2026-10-01T00:00:00.000Z',
@@ -145,21 +145,36 @@ test('Playbook lifecycle events: excluded from active workers, historical_only f
         context: { workId: 'work_csdn', taskId: 'task_3' },
         metadata: { version: 2, lifecycleStatus: 'retired', wins: 0, trials: 2 },
       },
+      {
+        sourceEventId: 'playbook:lesson_02:v2', kind: 'playbook.retired', actor: 'system',
+        body: '标题使用夸张悬念旧规则点号格式',
+        occurredAt: '2026-10-16T00:00:00.000Z',
+        context: { workId: 'work_csdn', taskId: 'task_4' },
+        metadata: { version: 2, lifecycleStatus: 'retired' },
+      },
     ]);
-    assert.ok(pbCreated.eventId && pbRetired.eventId);
+    assert.ok(pbCreated.eventId && pbRetired.eventId && pbDotRetired.eventId);
 
     const workerAuth = { ownerId: owner, role: 'work-scoped-reader', workId: 'work_csdn' };
     const workerRes = query.recall(
       { query: '标题 悬念', workHint: 'work_csdn', includePlaybookHistory: true },
       workerAuth
     );
-    assert.equal(workerRes.items.length, 0, 'Active worker must NOT receive playbook lifecycle events');
+    assert.equal(workerRes.items.length, 0, 'Active worker must NOT receive playbook_ or playbook. lifecycle events');
 
-    // Regression: memory_source must also block active workers from reading retired playbook events!
-    assert.throws(
-      () => query.source({ targetKind: 'event', targetId: pbRetired.eventId }, workerAuth),
-      (err) => err.code === 'FORBIDDEN' && err.statusCode === 403
+    const workerTl = query.timeline(
+      { workHint: 'work_csdn', includePlaybookHistory: true },
+      workerAuth
     );
+    assert.equal(workerTl.events.length, 0, 'Active worker timeline must exclude playbook_ and playbook. events');
+
+    // Regression: memory_source must block active workers from reading both playbook_ and playbook. retired events!
+    for (const evId of [pbRetired.eventId, pbDotRetired.eventId]) {
+      assert.throws(
+        () => query.source({ targetKind: 'event', targetId: evId }, workerAuth),
+        (err) => err.code === 'FORBIDDEN' && err.statusCode === 403
+      );
+    }
 
     const supRes = query.recall(
       { query: '标题 悬念', includePlaybookHistory: true },
@@ -172,6 +187,90 @@ test('Playbook lifecycle events: excluded from active workers, historical_only f
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Scope isolation (P0 #1): work-scoped-reader cannot read main or NULL workId events', () => {
+  const dir = tmpDir('kith-mem-scope-');
+  const store = new MemoryCoreStore(dir);
+  const query = new MemoryQueryEngine(store);
+  const owner = 'owner_scope';
+  try {
+    store.appendEvents(owner, 'kith', [
+      { sourceEventId: 'm:main', kind: 'chat.user', actor: 'user', body: 'PRIVATE_MAIN_NEEDLE', occurredAt: '2026-12-01T00:00:00.000Z', context: { workId: 'main' } },
+      { sourceEventId: 'm:null', kind: 'chat.user', actor: 'user', body: 'PRIVATE_NULL_NEEDLE', occurredAt: '2026-12-01T00:01:00.000Z' },
+      { sourceEventId: 'm:work', kind: 'chat.user', actor: 'user', body: 'OWN_WORK_NEEDLE', occurredAt: '2026-12-01T00:02:00.000Z', context: { workId: 'work_csdn' } },
+    ]);
+    const [eGlobal] = store.appendEvents(owner, 'kith', [
+      { sourceEventId: 'm:glob', kind: 'chat.user', actor: 'user', body: 'GLOBAL_PREF_SRC', occurredAt: '2026-12-01T00:03:00.000Z', context: { workId: 'global' } },
+    ]);
+    store.createMemory(owner, {
+      memoryId: 'mem_glob', kind: 'preference', subjectKey: 'global:style',
+      subject: 'GLOBAL_PREF', value: 'GLOBAL_PREF_VALUE', appliesTo: 'global',
+      basis: 'user_explicit', generatorVersion: 'v1', validFrom: '2026-12-01T00:00:00.000Z', sourceEventIds: [eGlobal.eventId],
+    });
+    const workerAuth = { ownerId: owner, role: 'work-scoped-reader', workId: 'work_csdn' };
+    assert.equal(query.recall({ query: 'PRIVATE_MAIN_NEEDLE' }, workerAuth).items.length, 0);
+    assert.equal(query.recall({ query: 'PRIVATE_NULL_NEEDLE' }, workerAuth).items.length, 0);
+    assert.equal(query.recall({ query: 'OWN_WORK_NEEDLE' }, workerAuth).items.length, 1);
+    assert.equal(query.recall({ query: 'GLOBAL_PREF_VALUE' }, workerAuth).items.length, 1);
+    const tlBodies = query.timeline({}, workerAuth).events.map((e) => e.body);
+    assert.equal(tlBodies.some((b) => b.includes('PRIVATE_MAIN_NEEDLE') || b.includes('PRIVATE_NULL_NEEDLE')), false);
+    assert.equal(tlBodies.some((b) => b.includes('OWN_WORK_NEEDLE')), true);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Forget event cascades to superseded memory revisions without killing newer active revision (P0 #3)', async () => {
+  const dir = tmpDir('kith-mem-sup-fg-');
+  const oldArc = tmpDir('kith-mem-sup-arc-');
+  const tombPath = path.join(tmpDir('kith-mem-sup-tomb-'), 'tombstones.jsonl');
+  const restoredDir = tmpDir('kith-mem-sup-restored-');
+  const store = new MemoryCoreStore(dir);
+  const query = new MemoryQueryEngine(store);
+  const owner = 'owner_sup_fg';
+  try {
+    const [e1] = store.appendEvents(owner, 'kith', [{
+      sourceEventId: 'm:rev1', kind: 'chat.user', actor: 'user', body: 'SECRET_V1', occurredAt: '2025-01-01T00:00:00.000Z', context: { workId: 'main' },
+    }]);
+    const [e2] = store.appendEvents(owner, 'kith', [{
+      sourceEventId: 'm:rev2', kind: 'chat.user', actor: 'user', body: 'SAFE_V2', occurredAt: '2025-06-01T00:00:00.000Z', context: { workId: 'main' },
+    }]);
+    store.createMemory(owner, {
+      memoryId: 'mem_hist', kind: 'fact', subjectKey: 'hist:k', subject: '历史记录',
+      value: 'SECRET_V1', appliesTo: 'main', basis: 'user_explicit', generatorVersion: 'v1',
+      validFrom: '2025-01-01T00:00:00.000Z', sourceEventIds: [e1.eventId],
+    });
+    store.correctMemory(owner, {
+      memoryId: 'mem_hist', expectedRevision: 1, value: 'SAFE_V2',
+      basis: 'user_explicit', effectiveFrom: '2025-06-01T00:00:00.000Z', sourceEventIds: [e2.eventId],
+    });
+
+    await exportArchive(store, oldArc);
+    store.forgetSource(owner, { targetKind: 'event', targetId: e1.eventId, operationId: 'op_sup_1' });
+
+    const sup = { ownerId: owner, role: 'supervisor-reader' };
+    assert.equal(query.recall({ query: 'SECRET_V1', asOf: '2025-03-01T00:00:00.000Z' }, sup).items.length, 0);
+    assert.equal(
+      Number(store.db.prepare('SELECT COUNT(*) AS c FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = 1').get(owner, 'mem_hist').c),
+      0
+    );
+    const active = query.recall({ query: 'SAFE_V2' }, sup);
+    assert.equal(active.items.some((i) => i.id === 'mem_hist' && i.revision === 2 && i.text.includes('SAFE_V2')), true);
+
+    exportTombstoneLog(store, tombPath);
+    importArchive(oldArc, restoredDir, { tombstoneLogPath: tombPath });
+    const restored = new MemoryCoreStore(restoredDir);
+    try {
+      const rq = new MemoryQueryEngine(restored);
+      assert.equal(rq.recall({ query: 'SECRET_V1', asOf: '2025-03-01T00:00:00.000Z' }, sup).items.length, 0);
+      assert.equal(rq.recall({ query: 'SAFE_V2' }, sup).items.some((i) => i.id === 'mem_hist' && i.revision === 2), true);
+    } finally { restored.close(); }
+  } finally {
+    store.close();
+    for (const d of [dir, oldArc, path.dirname(tombPath), restoredDir]) fs.rmSync(d, { recursive: true, force: true });
   }
 });
 

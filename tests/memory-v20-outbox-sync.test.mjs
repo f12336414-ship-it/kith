@@ -12,6 +12,7 @@ import { MemorySyncWorker } from '../dist/runtime/memory-sync-worker.js';
 import { MemoryCoreStore } from '../services/memory/dist/store.js';
 import { MemoryQueryEngine } from '../services/memory/dist/query.js';
 import { createMemoryHttpServer } from '../services/memory/dist/server.js';
+import { importKithWorkspace } from '../services/memory/dist/kith-importer.js';
 
 function makeTmpDir(prefix = 'kith-v20-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -171,6 +172,15 @@ test('archiveOlderThan blocks unacked messages and tasks, then archives after ma
     const r2 = store.archive.archiveOlderThan(90, now);
     assert.equal(r2.archivedMessages, 0);
     assert.equal(r2.archivedTasks, 0);
+
+    // 'conflict' and 'failed' -> still blocked (P2 #9)
+    store.outbox.markConflict(claimed[0].id, 'sim conflict');
+    store.outbox.markRetry(claimed[1].id, 'sim permanent', now.toISOString(), true);
+    assert.equal(store.outbox.hasUnackedForEntity(claimed[0].entityKind, claimed[0].entityId), true);
+    assert.equal(store.outbox.hasUnackedForEntity(claimed[1].entityKind, claimed[1].entityId), true);
+    const r2b = store.archive.archiveOlderThan(90, now);
+    assert.equal(r2b.archivedMessages, 0);
+    assert.equal(r2b.archivedTasks, 0);
 
     // Acked -> archived cleanly
     store.outbox.markAcked(claimed.map((c) => c.id));
@@ -404,7 +414,7 @@ test('MemorySyncWorker end-to-end HTTP sync with live services/memory server', a
         actor: 'user',
         body: `hello e2e [ok](/api/artifacts?path=${encodeURIComponent(deliverableRel)}) [qr](/api/artifacts?path=${encodeURIComponent(qrRel)})`,
         occurredAt: '2026-01-05T10:00:00.000Z',
-        context: { conversationId: 's_e2e', originScope: 'main', originMessageId: 'm_e2e_1', turnId: 'turn_e2e' },
+        context: { conversationId: 's_e2e', originScope: 'main', originMessageId: 'm_e2e_1', turnId: 'turn_e2e', workId: 'main' },
       }],
     });
     assert.equal(dupRes.results[0].status, 'deduplicated');
@@ -430,6 +440,57 @@ test('MemorySyncWorker end-to-end HTTP sync with live services/memory server', a
     });
     await assert.rejects(() => failWorker.pollChangesOnce(), /callback boom/);
     assert.equal(store.outbox.getCursor(), beforeCursor);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    memStore.close();
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Live outbox sync + importKithWorkspace under same sourceId deduplicates with 0 conflicts (P1 #7)', async () => {
+  const tmp = makeTmpDir('kith-align-');
+  const kithDir = path.join(tmp, 'kith');
+  const memDir = path.join(tmp, 'mem');
+  fs.mkdirSync(kithDir, { recursive: true });
+  fs.mkdirSync(memDir, { recursive: true });
+
+  const store = createSqliteStorage(path.join(kithDir, 'kith.db'), kithDir);
+  const memStore = new MemoryCoreStore(memDir);
+  const memQuery = new MemoryQueryEngine(memStore);
+  const tokens = new Map([['sync-tok', { ownerId: 'owner-align', role: 'sync-writer', sourceId: 'kith-same' }]]);
+  const server = createMemoryHttpServer({ store: memStore, query: memQuery, tokens });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const now = '2026-12-20T10:00:00.000Z';
+    store.workstreams.upsert({
+      slug: 'ops', title: 'Ops', status: 'active', autonomy: 'draft', controlRevision: 1,
+      monitorIntervalSec: 300, monitorNetwork: false, maxTurnsPerBurst: 4, platforms: [], cadence: 'daily',
+      skillIds: [], keywords: [], updatedAt: now,
+    });
+    store.messages.append({ id: 'm_a1', sessionId: 's1', scopeId: 'main', role: 'user', turnId: 't1', content: 'main align msg', createdAt: now });
+    store.messages.append({ id: 'm_a2', sessionId: 's2', scopeId: 'ws:ops', role: 'assistant', turnId: 't2', content: 'ops align msg', createdAt: now });
+    store.tasks.create(makeTask({ id: 't_a1', scopeId: 'ws:ops', idempotencyKey: 'idem_a1', createdAt: now, updatedAt: now }));
+    store.tasks.finish({ taskId: 't_a1', status: 'done', summary: 'done summary', finishedAt: '2026-12-20T10:05:00.000Z' });
+    store.missions.createMissionWithNodes(
+      { id: 'mis_a1', title: 'Align Mission', goal: 'Test', originScopeId: 'ws:ops', status: 'active', maxNodes: 2, maxRetries: 1, createdAt: now, updatedAt: now },
+      [{ id: 'node_a1', missionId: 'mis_a1', nodeKey: 'n1', title: 'Node 1', objective: 'Obj', workerType: 'workstream', targetSlug: 'ops', dependsOn: [], status: 'pending', attempt: 0, maxRetries: 1, outputArtifacts: [], createdAt: now, updatedAt: now }]
+    );
+    store.missions.settleNodeAttempt({ nodeId: 'node_a1', status: 'done', outputSummary: 'node ok', finishedAt: now });
+    store.missions.updateMissionStatus('mis_a1', 'done', { summary: 'mission ok' });
+    store.memory.upsertLesson({ scope: 'ws:ops', summary: 'Rule Align', detail: 'Align detail' });
+
+    const client = new MemoryHttpClient({ baseUrl, secrets: makeSecrets({ MEMORY_SYNC_TOKEN: 'sync-tok' }) });
+    const worker = new MemorySyncWorker({ outbox: store.outbox, client, artifacts: store.artifacts, sourceId: 'kith-same' });
+    const drained = await worker.drainOnce();
+    assert.ok(drained.acked >= 7);
+    assert.equal(drained.conflicts, 0);
+
+    const imp = await importKithWorkspace({ kithWorkspaceDir: kithDir, memoryStore: memStore, ownerId: 'owner-align', sourceId: 'kith-same' });
+    assert.equal(imp.conflicts, 0, 'canonical alignment must yield 0 conflicts on same-sourceId re-import');
+    assert.ok(imp.deduplicated >= 7, `expected >= 7 deduplicated events, got ${imp.deduplicated}`);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     memStore.close();

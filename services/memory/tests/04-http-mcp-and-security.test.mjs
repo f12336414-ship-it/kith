@@ -46,11 +46,19 @@ test('HTTP REST streaming blobs, ACL isolation, Host/Origin guards, MCP role sep
   const base = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Origin guard rejects non-loopback Origin.
+    // 1. Origin guard rejects non-loopback Origin and cross-port loopback Origin; allows matching port.
     const badOrigin = await fetch(`${base}/v1/health`, {
       headers: { Authorization: 'Bearer tok_sup', Origin: 'https://evil.example' },
     });
     assert.equal(badOrigin.status, 403);
+    const crossPortOrigin = await fetch(`${base}/v1/health`, {
+      headers: { Authorization: 'Bearer tok_sup', Origin: `http://127.0.0.1:${port + 1}` },
+    });
+    assert.equal(crossPortOrigin.status, 403);
+    const samePortOrigin = await fetch(`${base}/v1/health`, {
+      headers: { Authorization: 'Bearer tok_sup', Origin: `http://127.0.0.1:${port}` },
+    });
+    assert.equal(samePortOrigin.status, 200);
 
     // 2. Streaming PUT /v1/blobs/:sha256 for 2 MiB binary payload + Range GET.
     const payload = Buffer.alloc(2 * 1024 * 1024, 0x42);
@@ -90,12 +98,22 @@ test('HTTP REST streaming blobs, ACL isolation, Host/Origin guards, MCP role sep
     const syncBody = await syncRes.json();
     assert.equal(syncBody.results.length, 2);
 
-    // Range GET works on raw bytes.
+    // Range GET works on raw bytes (including suffix Range: bytes=-16 and invalid bytes=-0).
     const rangeRes = await fetch(`${base}/v1/blobs/${digest}`, {
       headers: { Authorization: 'Bearer tok_sup', Range: 'bytes=0-1023' },
     });
     assert.equal(rangeRes.status, 206);
     assert.equal((await rangeRes.arrayBuffer()).byteLength, 1024);
+    const suffixRes = await fetch(`${base}/v1/blobs/${digest}`, {
+      headers: { Authorization: 'Bearer tok_sup', Range: 'bytes=-16' },
+    });
+    assert.equal(suffixRes.status, 206);
+    assert.equal(suffixRes.headers.get('content-range'), `bytes ${payload.byteLength - 16}-${payload.byteLength - 1}/${payload.byteLength}`);
+    assert.equal((await suffixRes.arrayBuffer()).byteLength, 16);
+    const badSuffix = await fetch(`${base}/v1/blobs/${digest}`, {
+      headers: { Authorization: 'Bearer tok_sup', Range: 'bytes=-0' },
+    });
+    assert.equal(badSuffix.status, 416);
 
     // 5. Changes pagination works for sync-writer only.
     const changesDenied = await fetch(`${base}/v1/sync/changes`, { headers: { Authorization: 'Bearer tok_csdn' } });

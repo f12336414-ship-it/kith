@@ -173,7 +173,7 @@ export class MemoryJobWorker {
       `SELECT MIN(COALESCE(e.seq, m.seq)) AS min_seq FROM jobs j
        LEFT JOIN events e ON j.target_kind = 'event' AND e.owner_id = j.owner_id AND e.event_id = j.target_id
        LEFT JOIN memories m ON j.target_kind = 'memory' AND m.owner_id = j.owner_id AND m.memory_id = j.target_id AND (j.revision IS NULL OR m.revision = j.revision)
-       WHERE j.owner_id = ? AND j.state IN ('pending', 'running', 'failed')`
+       WHERE j.owner_id = ? AND j.state IN ('pending', 'running', 'failed', 'dead')`
     ).get(ownerId) as { min_seq: number | null };
     const safeCap = unfinished.min_seq !== null ? Math.max(0, Number(unfinished.min_seq) - 1) : committedSeq;
     const nextIndexed = Math.max(state.indexedThrough, Math.min(committedSeq, safeCap));
@@ -186,19 +186,31 @@ export class MemoryJobWorker {
   async rebuildSidecarBank(ownerId: string): Promise<{ rebuiltCount: number; engineStatus: string }> {
     if (!this.sidecar) throw new Error('Sidecar adapter is not configured');
     const cutoffIso = new Date().toISOString();
+    const snapshotSeq = this.store.currentSeq(ownerId);
     const items: SidecarIngestItem[] = [];
-    for (const r of this.store.db.prepare(`SELECT e.event_id, e.body, e.occurred_at, e.kind, e.actor, e.seq, c.work_id FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.deleted_at IS NULL AND e.body IS NOT NULL ORDER BY e.seq ASC`).all(ownerId) as Array<Record<string, unknown>>) {
+    for (const r of this.store.db.prepare(`SELECT e.event_id, e.body, e.occurred_at, e.kind, e.actor, e.seq, c.work_id FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq <= ? AND e.deleted_at IS NULL AND e.body IS NOT NULL ORDER BY e.seq ASC`).all(ownerId, snapshotSeq) as Array<Record<string, unknown>>) {
       items.push({ targetKind: 'event', targetId: String(r.event_id), text: String(r.body), occurredAt: String(r.occurred_at), workId: typeof r.work_id === 'string' ? r.work_id : undefined, metadata: { kind: String(r.kind), actor: String(r.actor), seq: Number(r.seq) } });
     }
-    for (const r of this.store.db.prepare(`SELECT * FROM memories WHERE owner_id = ? AND status = 'active' ORDER BY seq ASC`).all(ownerId) as Array<Record<string, unknown>>) {
+    for (const r of this.store.db.prepare(`SELECT * FROM memories WHERE owner_id = ? AND seq <= ? AND status = 'active' ORDER BY seq ASC`).all(ownerId, snapshotSeq) as Array<Record<string, unknown>>) {
       items.push({ targetKind: 'memory', targetId: String(r.memory_id), revision: Number(r.revision), text: `${r.subject}: ${r.value}`, occurredAt: String(r.valid_from), workId: String(r.applies_to), metadata: { kind: String(r.kind), basis: String(r.basis), seq: Number(r.seq), source_event_ids: JSON.parse(String(r.source_event_ids_json)) } });
     }
     const { rebuiltCount } = await this.sidecar.rebuildBank(ownerId, items);
-    const committedSeq = this.store.currentSeq(ownerId);
     this.store.tx(() => {
-      this.store.db.prepare(`UPDATE jobs SET state = 'done', lease_until = NULL, updated_at = ? WHERE owner_id = ? AND state IN ('pending', 'failed', 'dead') AND updated_at <= ?`).run(new Date().toISOString(), ownerId, cutoffIso);
-      this.store.setEngineState(ownerId, { engineStatus: 'ok', indexedThrough: committedSeq, extractedThrough: committedSeq });
-      this.store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)').run(ownerId, 'sidecar_rebuilt', JSON.stringify({ rebuiltCount, committedSeq }), new Date().toISOString());
+      this.store.db.prepare(
+        `UPDATE jobs SET state = 'done', lease_until = NULL, updated_at = ?
+         WHERE owner_id = ? AND state IN ('pending', 'failed', 'dead')
+           AND (
+             (action IN ('remove_event', 'remove_memory') AND updated_at <= ?)
+             OR (target_kind = 'event' AND EXISTS (
+               SELECT 1 FROM events e WHERE e.owner_id = jobs.owner_id AND e.event_id = jobs.target_id AND e.seq <= ?
+             ))
+             OR (target_kind = 'memory' AND EXISTS (
+               SELECT 1 FROM memories m WHERE m.owner_id = jobs.owner_id AND m.memory_id = jobs.target_id AND (jobs.revision IS NULL OR m.revision = jobs.revision) AND m.seq <= ?
+             ))
+           )`
+      ).run(new Date().toISOString(), ownerId, cutoffIso, snapshotSeq, snapshotSeq);
+      this.store.setEngineState(ownerId, { engineStatus: 'ok', indexedThrough: snapshotSeq, extractedThrough: snapshotSeq });
+      this.store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)').run(ownerId, 'sidecar_rebuilt', JSON.stringify({ rebuiltCount, snapshotSeq }), new Date().toISOString());
     });
     return { rebuiltCount, engineStatus: 'ok' };
   }

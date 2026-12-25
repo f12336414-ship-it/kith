@@ -32,6 +32,7 @@ export interface RecallQueryInput {
   limit?: number;
   maxChars?: number;
   includePlaybookHistory?: boolean;
+  callerScopeId?: string;
 }
 
 export interface MemoryRecallClientLike {
@@ -146,6 +147,7 @@ export class MemoryRecallBridge {
           workHint: workHintFrom(req.scopeId, req.workId),
           limit: settings.maxItemsPerTurn,
           maxChars: settings.maxCharsPerTurn,
+          callerScopeId: req.scopeId,
         },
         { signal },
       ),
@@ -193,6 +195,7 @@ export class MemoryRecallBridge {
           limit: settings.maxItemsPerTurn,
           maxChars: settings.maxCharsPerTurn,
           includePlaybookHistory: false,
+          callerScopeId: req.scopeId,
         },
         { signal },
       ),

@@ -170,7 +170,8 @@ export interface MemoryServiceClientPort {
   listChanges(afterSeq: number, limit?: number, auth?: MemoryServiceClientAuth): Promise<{ committedSeq: number; changes: MemoryChangeEvent[] }>;
   recall(
     input: { query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean },
-    auth?: MemoryServiceClientAuth
+    auth?: MemoryServiceClientAuth,
+    opts?: { signal?: AbortSignal }
   ): Promise<MemoryRecallResultDto>;
   timeline(
     input: { workHint?: string; conversationId?: string; fromIso?: string; toIso?: string; order?: 'asc' | 'desc'; limit?: number; cursor?: string; includePlaybookHistory?: boolean },

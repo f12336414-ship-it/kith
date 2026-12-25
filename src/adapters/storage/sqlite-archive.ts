@@ -108,7 +108,7 @@ export class SqliteArchive implements ArchivePort {
          WHERE created_at < ?
            AND NOT EXISTS (
              SELECT 1 FROM memory_outbox
-             WHERE entity_kind = 'message' AND entity_id = messages.id AND status IN ('pending', 'sending')
+             WHERE entity_kind = 'message' AND entity_id = messages.id AND status IN ('pending', 'sending', 'conflict', 'failed')
            )`
       )
       .all(cutoffIso) as Array<Record<string, unknown>>;
@@ -132,7 +132,7 @@ export class SqliteArchive implements ArchivePort {
            )
            AND NOT EXISTS (
              SELECT 1 FROM memory_outbox
-             WHERE entity_kind = 'task' AND entity_id = tasks.id AND status IN ('pending', 'sending')
+             WHERE entity_kind = 'task' AND entity_id = tasks.id AND status IN ('pending', 'sending', 'conflict', 'failed')
            )`
       )
       .all(cutoffIso) as Array<Record<string, unknown>>;
@@ -204,18 +204,27 @@ export class SqliteArchive implements ArchivePort {
       }
     }
 
+    let archivedMessages = 0;
+    let archivedTasks = 0;
     this.hotDb.exec('BEGIN IMMEDIATE;');
     try {
+      const hasUnacked = this.hotDb.prepare(
+        "SELECT 1 FROM memory_outbox WHERE entity_kind = ? AND entity_id = ? AND status IN ('pending', 'sending', 'conflict', 'failed') LIMIT 1"
+      );
       const delMsg = this.hotDb.prepare('DELETE FROM messages WHERE id = ?');
       const delFts = this.hotDb.prepare('DELETE FROM messages_fts WHERE rowid = (SELECT rowid FROM messages WHERE id = ?)');
       for (const m of oldMessages) {
-        delFts.run(String(m.id));
-        delMsg.run(String(m.id));
+        const mid = String(m.id);
+        if (hasUnacked.get('message', mid)) continue;
+        delFts.run(mid);
+        if (Number(delMsg.run(mid).changes) > 0) archivedMessages += 1;
       }
       const delTask = this.hotDb.prepare('DELETE FROM tasks WHERE id = ?');
       for (const t of oldTasks) {
+        const tid = String(t.id);
+        if (hasUnacked.get('task', tid)) continue;
         if (t.status === 'done') this.indexKey(t, String(t.updated_at).slice(0, 7));
-        delTask.run(String(t.id));
+        if (Number(delTask.run(tid).changes) > 0) archivedTasks += 1;
       }
       this.hotDb.exec('COMMIT;');
     } catch (err) {
@@ -225,8 +234,8 @@ export class SqliteArchive implements ArchivePort {
 
     this.hotDb.exec('PRAGMA incremental_vacuum(200);');
     return {
-      archivedMessages: oldMessages.length,
-      archivedTasks: oldTasks.length,
+      archivedMessages,
+      archivedTasks,
       archivePaths,
     };
   }

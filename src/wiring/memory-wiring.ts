@@ -58,7 +58,13 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
   });
 
   const recallClient: MemoryRecallClientLike = {
-    recall: (req) => client.recall(req, { role: 'supervisor' }),
+    recall: (req, opts) => {
+      const { callerScopeId, ...rest } = req;
+      const auth = callerScopeId && callerScopeId.startsWith('ws:') && callerScopeId.length > 3
+        ? { role: 'work' as const, workSlug: callerScopeId.slice(3) }
+        : { role: 'supervisor' as const };
+      return client.recall(rest, auth, opts);
+    },
   };
   const recallBridge = new MemoryRecallBridge({
     client: recallClient,

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_MEMORY_SERVICE_SETTINGS } from '../dist/contracts/settings-types.js';
@@ -14,6 +15,8 @@ import { MEMORY_PROXY_TOOLS, isMemoryProxyToolDenied } from '../dist/runtime/per
 import { createMemoryToolSpecs } from '../dist/adapters/capabilities/memory-tools.js';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
 import { MEMORY_REFERENCE_HEADER, MemoryRecallBridge } from '../dist/runtime/memory-recall-bridge.js';
+import { createMemoryToolHandlers } from '../dist/runtime/memory-tool-handlers.js';
+import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
 import {
   computePlaybookEventId,
   formatPlaybookTransitionBody,
@@ -238,4 +241,63 @@ test('workstream-playbooks pure helpers validate and format lifecycle events', (
   assert.ok(body.includes('status: superseded'));
   assert.ok(body.includes('supersededBy: lesson_cd34'));
   assert.ok(body.includes('Wait for platform ID before sending notice.'));
+});
+
+test('createMemoryToolHandlers blocks ws:* from correct/forget/reflect (P1 #4 & P2 #10) and wiring scopes worker recall + AbortSignal (P1 #5)', async () => {
+  let called = 0;
+  const fakeClient = {
+    recall: async () => { called += 1; return { items: [] }; },
+    timeline: async () => { called += 1; return { events: [] }; },
+    source: async () => { called += 1; return {}; },
+    reflect: async () => { called += 1; return { summary: '' }; },
+    correct: async () => { called += 1; return {}; },
+    forget: async () => { called += 1; return {}; },
+  };
+  const handlers = createMemoryToolHandlers({
+    client: fakeClient,
+    resolveScope: (ctx) => ctx?.taskId === 't_ws' ? 'ws:alpha' : 'main',
+    inspectTask: (id) => ({ id, scopeId: 'ws:alpha', status: 'running' }),
+    resolveWorkId: () => 'work_alpha',
+    authorized: async (_ctx, _name, _input, fn) => { called += 1; return fn(); },
+  });
+
+  await assert.rejects(() => handlers.memoryReflect({ query: 'x' }, { lane: 'task', taskId: 't_ws' }), /Forbidden/);
+  await assert.rejects(() => handlers.memoryCorrect({ memoryId: 'm1', expectedRevision: 1, value: 'v' }, { lane: 'task', taskId: 't_ws' }), /Forbidden/);
+  await assert.rejects(() => handlers.memoryForget({ targetKind: 'memory', targetId: 'm1', operationId: 'op1' }, { lane: 'task', taskId: 't_ws' }), /Forbidden/);
+  assert.equal(called, 0, 'must fail fast before calling client or authorized');
+
+  // Wiring must use MEMORY_WORK_ALPHA_TOKEN (not MEMORY_SUPERVISOR_TOKEN) and abort slow HTTP call on timeout.
+  const seenAuth = [];
+  let clientClosed = false;
+  const slowSrv = http.createServer((req, res) => {
+    seenAuth.push(req.headers.authorization);
+    req.on('close', () => { if (!res.writableEnded) clientClosed = true; });
+  });
+  await new Promise((r) => slowSrv.listen(0, '127.0.0.1', r));
+  const slowUrl = `http://127.0.0.1:${slowSrv.address().port}`;
+  const wiring = createMemoryServiceWiring({
+    getSettings: () => ({
+      ...DEFAULT_MEMORY_SERVICE_SETTINGS,
+      enabled: true,
+      autoRecall: true,
+      baseUrl: slowUrl,
+      primaryTimeoutMs: 25,
+      semanticTimeoutMs: 35,
+    }),
+    secrets: { get: (k) => (k === 'MEMORY_WORK_ALPHA_TOKEN' ? 'tok_ws_alpha' : k === 'MEMORY_SUPERVISOR_TOKEN' ? 'tok_sup' : undefined) },
+    outbox: { claimPending: () => [], markAcked: () => {}, markConflict: () => {}, markRetry: () => {}, getStats: () => ({ pending: 0, sending: 0, acked: 0, conflict: 0, failed: 0, lastCursorSeq: 0 }), getCursor: () => 0, setCursor: () => {}, hasUnackedForEntity: () => false },
+    artifacts: { readArtifactBinary: () => null },
+    startWorker: false,
+  });
+  try {
+    const out = await wiring.recallBridge.recallForWorkerTask({ scopeId: 'ws:alpha', workId: 'work_alpha', query: 'slow' });
+    assert.equal(out, null);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(seenAuth[0], 'Bearer tok_ws_alpha', 'worker auto-recall must use work-scoped token, not supervisor');
+    assert.equal(clientClosed, true, 'AbortSignal must abort slow HTTP request on timeout');
+  } finally {
+    wiring.dispose();
+    slowSrv.closeAllConnections?.();
+    await new Promise((r) => slowSrv.close(r));
+  }
 });

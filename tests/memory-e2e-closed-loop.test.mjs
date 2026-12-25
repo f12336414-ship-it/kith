@@ -287,9 +287,14 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     });
     await memoryWiring.syncNow();
 
-    // Cross-work isolation: CSDN cannot read X's private report; ws:discovery/ephemeralWorker denied.
+    // Cross-work & main-scope isolation: CSDN cannot read X's report or main private chat, nor mutate/reflect.
     const csdnRecall = await toolHandlers.memoryRecall({ query: 'X 调研 报告', workHint: 'work_x_ops' }, { lane: 'task', taskId: dispatched.task.id });
     assert.equal(csdnRecall.items.some((i) => i.text.includes('https://x.example/post/42')), false);
+    const csdnMainLeak = await toolHandlers.memoryRecall({ query: '把上周 X 调研里那张图' }, { lane: 'task', taskId: dispatched.task.id });
+    assert.equal(csdnMainLeak.items.length, 0);
+    await assert.rejects(() => toolHandlers.memoryCorrect({ memoryId: 'm_x', expectedRevision: 1, value: 'bad' }, { lane: 'task', taskId: dispatched.task.id }), /Forbidden/i);
+    await assert.rejects(() => toolHandlers.memoryForget({ targetKind: 'memory', targetId: 'm_x', operationId: 'op_bad' }, { lane: 'task', taskId: dispatched.task.id }), /Forbidden/i);
+    await assert.rejects(() => toolHandlers.memoryReflect({ query: 'X 调研' }, { lane: 'task', taskId: dispatched.task.id }), /Forbidden/i);
 
     const discTask = taskStore.dispatchTask({ kind: 'research', title: 'Discovery', scopeId: 'ws:discovery', payload: {} }, undefined, { origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true });
     await assert.rejects(() => toolHandlers.memoryRecall({ query: 'X 调研' }, { lane: 'task', taskId: discTask.task.id }), /Forbidden/i);

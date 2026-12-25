@@ -82,10 +82,12 @@ export function extractArtifactRefs(
 }
 
 function resolveWorkIdInTx(db: DatabaseSync, scopeId?: string): string | undefined {
+  if (!scopeId || scopeId === 'main') return 'main';
+  if (scopeId === 'global') return 'global';
   const slug = parseWorkstreamScopeSlug(scopeId);
   if (!slug) return undefined;
   const row = db.prepare('SELECT work_id FROM workstreams WHERE lower(slug) = lower(?) LIMIT 1').get(slug) as { work_id?: unknown } | undefined;
-  return typeof row?.work_id === 'string' && row.work_id ? row.work_id : undefined;
+  return typeof row?.work_id === 'string' && row.work_id ? row.work_id : `ws:${slug}`;
 }
 
 function insertOutboxInTx(
@@ -143,11 +145,11 @@ export function enqueueTaskOutboxInTx(
       ...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
       ...(workId ? { workId } : {}),
     },
-    metadata: {
-      taskKind: task.kind, status: task.status,
-      ...(task.humanCheckReason ? { humanCheckReason: task.humanCheckReason } : {}),
-      ...(task.receipt?.artifactPath ? { artifactPath: task.receipt.artifactPath } : {}),
-    },
+    metadata: eventKind === 'created'
+      ? { taskKind: task.kind }
+      : eventKind === 'receipt'
+        ? { taskKind: task.kind, status: task.status, ...(task.receipt?.artifactPath ? { artifactPath: task.receipt.artifactPath } : {}) }
+        : { taskKind: task.kind, status: task.status, ...(task.humanCheckReason ? { humanCheckReason: task.humanCheckReason } : {}) },
   }, attachments, occurredAt);
 }
 
@@ -200,7 +202,7 @@ export function enqueuePlaybookOutboxInTx(
     ...(extra?.note ? { note: extra.note } : {}),
   };
   insertOutboxInTx(db, 'playbook', lesson.id, {
-    sourceEventId: `playbook:${lesson.id}:v${version}`, kind: `playbook.${transition}`, actor: 'system',
+    sourceEventId: `playbook:${lesson.id}:v${version}`, kind: `playbook_${transition}`, actor: 'system',
     body: `${lesson.summary}\n${lesson.detail}`, occurredAt,
     context: { originScope: lesson.scope, ...(lesson.sourceTaskId ? { taskId: lesson.sourceTaskId } : {}), ...(workId ? { workId } : {}) },
     metadata: evt as unknown as Record<string, unknown>,
@@ -280,7 +282,7 @@ export class SqliteMemoryOutbox implements MemoryOutboxRepo {
 
   hasUnackedForEntity(entityKind: MemoryOutboxEntityKind, entityId: string): boolean {
     return Boolean(this.db.prepare(
-      "SELECT 1 FROM memory_outbox WHERE entity_kind = ? AND entity_id = ? AND status IN ('pending', 'sending') LIMIT 1"
+      "SELECT 1 FROM memory_outbox WHERE entity_kind = ? AND entity_id = ? AND status IN ('pending', 'sending', 'conflict', 'failed') LIMIT 1"
     ).get(entityKind, entityId));
   }
 }

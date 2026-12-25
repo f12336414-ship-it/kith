@@ -352,6 +352,71 @@ test('Job worker monotonic watermarks, dead-letter isolation, and Hindsight resi
     assert.equal(mock.getBankDeleteCount(), 1);
     assert.equal(mock.leakedObservations.size, 0);
     assert.equal(store.getEngineState(owner).engineStatus, 'ok');
+
+    // Part C (P1 #6): dead directive job must cap extractedThrough and keep stale-memory suppression active.
+    const dirOwner = 'owner_dead_dir';
+    const [oldEv] = store.appendEvents(dirOwner, 'kith_1', [
+      { sourceEventId: 'd:old', kind: 'chat.user', actor: 'user', body: '允许自动发布到CSDN', occurredAt: '2026-12-01T00:00:00Z', context: { workId: 'main' } },
+    ]);
+    const permMem = store.createMemory(dirOwner, {
+      memoryId: 'mem_perm_csdn', kind: 'preference', subjectKey: 'csdn:pub', subject: 'CSDN发布',
+      value: '允许自动发布到CSDN', appliesTo: 'main', basis: 'user_explicit', generatorVersion: 'v1',
+      validFrom: '2026-12-01T00:00:00Z', sourceEventIds: [oldEv.eventId],
+    });
+    const baseSeq = store.currentSeq(dirOwner);
+    store.setEngineState(dirOwner, { indexedThrough: baseSeq, extractedThrough: baseSeq, engineStatus: 'ok' });
+    const [dirEv] = store.appendEvents(dirOwner, 'kith_1', [
+      { sourceEventId: 'd:rev', kind: 'chat.user', actor: 'user', body: '以后不要自动发布到CSDN', occurredAt: '2026-12-25T12:00:00Z', context: { workId: 'main' } },
+    ]);
+    let failId = dirEv.eventId;
+    const dirFlaky = {
+      name: 'dir-flaky',
+      async ingest(_o, item) {
+        if (item.targetId === failId) throw new Error('boom');
+        return { docId: `event:${item.targetId}` };
+      },
+      async recall() { return []; },
+      async reflect() { return null; },
+      async remove() {},
+      async verifyRemoval() { return { clean: true, residualIds: [] }; },
+      async rebuildBank(_o, items) { return { rebuiltCount: items.length }; },
+    };
+    const dirWorker = new MemoryJobWorker({ store, sidecar: dirFlaky, maxAttempts: 1, baseBackoffMs: 100 });
+    await dirWorker.tick();
+    assert.equal(store.db.prepare(`SELECT state FROM jobs WHERE owner_id = ? AND target_id = ?`).get(dirOwner, dirEv.eventId).state, 'dead');
+    assert.ok(store.getEngineState(dirOwner).extractedThrough < dirEv.seq, 'dead directive job must block extractedThrough');
+    const dirRecall = query.recall({ query: '自动发布' }, { ownerId: dirOwner, role: 'supervisor-reader' });
+    assert.ok(dirRecall.suppressedStaleMemoryIds.includes(permMem.memoryId));
+    assert.equal(dirRecall.items.some((i) => i.id === permMem.memoryId), false);
+
+    // Part D (P2 #8): rebuildSidecarBank captures snapshotSeq before scanning so mid-rebuild events are not skipped.
+    const raceOwner = 'owner_rebuild_race';
+    const [r1] = store.appendEvents(raceOwner, 'kith_1', [
+      { sourceEventId: 'rc:1', kind: 'chat.user', actor: 'user', body: '快照前事件', occurredAt: '2026-12-25T13:00:00Z' },
+    ]);
+    let midEvent = null;
+    const raceIndexed = [];
+    const raceSidecar = {
+      name: 'race-sidecar',
+      async ingest(_o, item) { raceIndexed.push(item.targetId); return { docId: item.targetId }; },
+      async recall() { return []; },
+      async reflect() { return null; },
+      async remove() {},
+      async verifyRemoval() { return { clean: true, residualIds: [] }; },
+      async rebuildBank(_o, items) {
+        [midEvent] = store.appendEvents(raceOwner, 'kith_1', [
+          { sourceEventId: 'rc:mid', kind: 'chat.user', actor: 'user', body: '重建期间新事件', occurredAt: '2026-12-25T13:01:00Z' },
+        ]);
+        return { rebuiltCount: items.length };
+      },
+    };
+    const raceWorker = new MemoryJobWorker({ store, sidecar: raceSidecar, maxAttempts: 2 });
+    await raceWorker.rebuildSidecarBank(raceOwner);
+    assert.ok(midEvent && midEvent.seq > r1.seq);
+    assert.equal(store.getEngineState(raceOwner).indexedThrough, r1.seq, 'watermark must stop at snapshotSeq');
+    await raceWorker.tick();
+    assert.ok(raceIndexed.includes(midEvent.eventId), 'mid-rebuild event must still be indexed');
+    assert.equal(store.getEngineState(raceOwner).indexedThrough, midEvent.seq);
   } finally {
     store.close();
     await new Promise((r) => mock.server.close(r));

@@ -72,17 +72,18 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     method: 'GET' | 'POST' | 'PUT',
     urlPath: string,
     auth: MemoryServiceClientAuth,
-    opts?: { body?: BodyInit; contentType?: string }
+    opts?: { body?: BodyInit; contentType?: string; signal?: AbortSignal }
   ): Promise<T> {
     const token = this.resolveToken(auth);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref?.();
+    const signal = opts?.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller.signal;
     const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
     if (opts?.contentType) headers['Content-Type'] = opts.contentType;
     let res: Response;
     try {
-      res = await this.fetchImpl(`${this.baseUrl}${urlPath}`, { method, headers, body: opts?.body, signal: controller.signal });
+      res = await this.fetchImpl(`${this.baseUrl}${urlPath}`, { method, headers, body: opts?.body, signal });
     } catch (err) {
       throw new MemoryHttpError(`Memory service request failed: ${err instanceof Error ? err.message : String(err)}`, 0, 'NETWORK_ERROR');
     } finally {
@@ -106,7 +107,7 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     return parsed as T;
   }
 
-  private async callMcpTool<T>(name: string, args: Record<string, unknown>, auth: MemoryServiceClientAuth): Promise<T> {
+  private async callMcpTool<T>(name: string, args: Record<string, unknown>, auth: MemoryServiceClientAuth, signal?: AbortSignal): Promise<T> {
     const id = ++this.rpcSeq;
     const rpc = await this.requestJson<{
       error?: { code?: number; message?: string };
@@ -114,6 +115,7 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     }>('POST', '/mcp', auth, {
       contentType: 'application/json',
       body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+      signal,
     });
     if (rpc.error) throw new MemoryHttpError(rpc.error.message ?? `MCP tool error: ${name}`, 400, 'MCP_ERROR');
     const text = rpc.result?.content?.[0]?.text;
@@ -149,7 +151,8 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
 
   recall(
     input: { query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean },
-    auth: MemoryServiceClientAuth = { role: 'supervisor' }
+    auth: MemoryServiceClientAuth = { role: 'supervisor' },
+    opts?: { signal?: AbortSignal }
   ): Promise<MemoryRecallResultDto> {
     return this.callMcpTool<MemoryRecallResultDto>('memory_recall', {
       query: input.query,
@@ -159,7 +162,7 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
       ...(input.limit !== undefined ? { limit: input.limit } : {}),
       ...(input.maxChars !== undefined ? { max_chars: input.maxChars } : {}),
       ...(input.includePlaybookHistory ? { include_playbook_history: true } : {}),
-    }, auth);
+    }, auth, opts?.signal);
   }
 
   timeline(

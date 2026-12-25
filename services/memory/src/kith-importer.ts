@@ -49,6 +49,7 @@ export async function importKithWorkspace(opts: ImportKithWorkspaceOptions): Pro
   const gaps: ImporterGaps = { missingFiles: [], missingColumns: [], missingTables: [], rejectedPaths: [] };
   const collected: PendingEventItem[] = [];
   const works: Array<{ workId: string; alias: string; title: string }> = [];
+  const workIdBySlug = new Map<string, string>();
   const coldArchivesScanned: string[] = [];
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-mem-imp-'));
 
@@ -56,7 +57,7 @@ export async function importKithWorkspace(opts: ImportKithWorkspaceOptions): Pro
     const hotPath = path.join(workspaceDir, 'kith.db');
     if (fs.existsSync(hotPath)) {
       const hot = await openFrozenCopy(hotPath, tmpDir, 'hot');
-      try { collectFromKithDb(hot, 'kith.db', false, sourceId, gaps, collected, works); } finally { hot.close(); }
+      try { collectFromKithDb(hot, 'kith.db', false, sourceId, gaps, collected, works, workIdBySlug); } finally { hot.close(); }
     } else {
       gaps.missingFiles.push({ path: 'kith.db', sourceEventId: 'workspace' });
     }
@@ -67,7 +68,7 @@ export async function importKithWorkspace(opts: ImportKithWorkspaceOptions): Pro
         if (!/^\d{4}-\d{2}\.db$/.test(file)) continue;
         coldArchivesScanned.push(file);
         const cold = await openFrozenCopy(path.join(archiveDir, file), tmpDir, `cold_${file}`);
-        try { collectFromKithDb(cold, `archive/${file}`, true, sourceId, gaps, collected, works); } finally { cold.close(); }
+        try { collectFromKithDb(cold, `archive/${file}`, true, sourceId, gaps, collected, works, workIdBySlug); } finally { cold.close(); }
       }
     }
 
@@ -76,7 +77,7 @@ export async function importKithWorkspace(opts: ImportKithWorkspaceOptions): Pro
         event: {
           sourceEventId: doc.sourceEventId, kind: 'memory_doc', actor: 'kith-memory-doc',
           body: doc.body, occurredAt: doc.occurredAt,
-          context: { workId: doc.slug ? `ws:${doc.slug}` : 'global' },
+          context: { workId: doc.slug ? (workIdBySlug.get(doc.slug.toLowerCase()) ?? `ws:${doc.slug}`) : 'global' },
           metadata: { relPath: doc.relPath, frontmatterStripped: doc.frontmatterStripped },
         },
         artifactRefs: extractAttachmentRefs(doc.body),

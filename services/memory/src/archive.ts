@@ -262,8 +262,9 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
         if (!deleted) importedEvents += 1;
       }
       for (const m of readJsonl<Record<string, unknown>>(path.join(resolved, 'memories.jsonl'))) {
-        const tombKey = `${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}`)}`;
-        const blocked = tombSet.has(tombKey);
+        const wholeTomb = `${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}`)}`;
+        const revTomb = `${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}|r${Number(m.revision)}`)}`;
+        const blocked = tombSet.has(wholeTomb) || tombSet.has(revTomb);
         if (blocked) suppressedTombstones += 1;
         store.db.prepare('INSERT OR REPLACE INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(String(m.memory_id), Number(m.revision), String(m.owner_id), String(m.kind), String(m.subject_key), String(m.subject), blocked ? '[deleted]' : String(m.value), String(m.applies_to), String(m.basis), blocked ? 'withdrawn' : String(m.status), String(m.generator_version), String(m.valid_from), m.valid_to as string | null, String(m.recorded_at), Number(m.seq), String(m.source_event_ids_json), String(m.artifact_ids_json));

@@ -19,10 +19,34 @@ const safeJsonParse = (raw: unknown): unknown => {
   if (typeof raw !== 'string' || !raw) return null;
   try { return JSON.parse(raw); } catch { return null; }
 };
-const normalizeScope = (raw: unknown): string => (
-  typeof raw === 'string' && raw.trim() && raw.trim() !== 'main' ? raw.trim() : 'global'
-);
 const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
+const optStr = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
+
+function resolveScopeWorkId(scopeId: string, workIdBySlug: Map<string, string>, allowBareSlug = false): string | undefined {
+  if (scopeId === 'main') return 'main';
+  if (scopeId === 'global') return 'global';
+  if (scopeId.toLowerCase().startsWith('ws:') && scopeId.length > 3) {
+    const slug = scopeId.slice(3);
+    return workIdBySlug.get(slug.toLowerCase()) ?? `ws:${slug}`;
+  }
+  if (allowBareSlug && scopeId) {
+    return workIdBySlug.get(scopeId.toLowerCase()) ?? `ws:${scopeId}`;
+  }
+  return undefined;
+}
+
+function loadOutboxPayloads(db: DatabaseSync, tables: Set<string>): Map<string, EventInput> {
+  const map = new Map<string, EventInput>();
+  if (!tables.has('memory_outbox')) return map;
+  for (const r of db.prepare('SELECT source_event_id, payload_json FROM memory_outbox').all() as Array<Record<string, unknown>>) {
+    const key = optStr(r.source_event_id);
+    const parsed = safeJsonParse(r.payload_json);
+    if (key && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      map.set(key, parsed as EventInput);
+    }
+  }
+  return map;
+}
 
 export function collectFromKithDb(
   db: DatabaseSync,
@@ -31,9 +55,11 @@ export function collectFromKithDb(
   sourceId: string,
   gaps: ImporterGaps,
   out: PendingEventItem[],
-  works: Array<{ workId: string; alias: string; title: string }>
+  works: Array<{ workId: string; alias: string; title: string }>,
+  workIdBySlug: Map<string, string> = new Map()
 ): void {
   const tables = tableNames(db);
+  const outboxPayloadByKey = loadOutboxPayloads(db, tables);
   const needTable = (name: string): boolean => {
     if (tables.has(name)) return true;
     if (!isCold) gaps.missingTables.push({ db: dbLabel, table: name });
@@ -41,11 +67,14 @@ export function collectFromKithDb(
   };
 
   if (needTable('workstreams')) {
+    const wsCols = tableColumns(db, 'workstreams');
     for (const r of db.prepare('SELECT * FROM workstreams ORDER BY slug ASC').all() as Array<Record<string, unknown>>) {
       const slug = str(r.slug);
       if (!slug) continue;
       const title = str(r.title, slug);
-      const workId = slug.startsWith('ws:') ? slug : `ws:${slug}`;
+      const rawWorkId = wsCols.has('work_id') && typeof r.work_id === 'string' ? r.work_id.trim() : '';
+      const workId = rawWorkId || (slug.startsWith('ws:') ? slug : `ws:${slug}`);
+      workIdBySlug.set(slug.toLowerCase(), workId);
       works.push({ workId, alias: slug, title });
       out.push({
         event: {
@@ -61,20 +90,27 @@ export function collectFromKithDb(
   }
 
   if (needTable('messages')) {
+    const msgCols = tableColumns(db, 'messages');
     for (const r of db.prepare('SELECT * FROM messages ORDER BY created_at ASC, id ASC').all() as Array<Record<string, unknown>>) {
       const id = str(r.id);
       if (!id) continue;
       const role = str(r.role, 'user');
       const content = str(r.content);
+      const scopeId = str(r.scope_id).trim() || 'main';
+      const workId = resolveScopeWorkId(scopeId, workIdBySlug);
+      const turnId = msgCols.has('turn_id') ? optStr(r.turn_id) : undefined;
+      const artifactPath = optStr(r.artifact_path);
       const artRefs = extractAttachmentRefs(content);
-      if (typeof r.artifact_path === 'string' && r.artifact_path) artRefs.push(r.artifact_path);
+      if (artifactPath) artRefs.push(artifactPath);
       out.push({
         event: {
-          sourceEventId: `message:${id}`,
-          kind: role === 'user' ? 'user_message' : (role === 'assistant' ? 'assistant_message' : 'system_message'),
-          actor: role, body: content, occurredAt: str(r.created_at, '1970-01-01T00:00:00.000Z'),
-          context: { conversationId: str(r.session_id, 'default'), workId: normalizeScope(r.scope_id) },
-          metadata: { originDb: dbLabel },
+          sourceEventId: `message:${id}`, kind: `chat.${role}`, actor: role, body: content,
+          occurredAt: str(r.created_at, '1970-01-01T00:00:00.000Z'),
+          context: {
+            conversationId: str(r.session_id, 'default'), originScope: scopeId, originMessageId: id,
+            ...(turnId ? { turnId } : {}), ...(workId ? { workId } : {}),
+          },
+          ...(artifactPath ? { metadata: { artifactPath } } : {}),
         },
         artifactRefs: [...new Set(artRefs)],
       });
@@ -92,39 +128,47 @@ export function collectFromKithDb(
       const id = str(r.id);
       if (!id) continue;
       const title = str(r.title, id);
-      const workId = normalizeScope(r.scope_id);
+      const taskKind = str(r.kind, 'task');
+      const scopeId = str(r.scope_id).trim() || 'main';
+      const workId = resolveScopeWorkId(scopeId, workIdBySlug);
       const payload = str(r.payload_json);
-      const parentTaskId = cols.has('parent_task_id') && typeof r.parent_task_id === 'string' ? r.parent_task_id : undefined;
-      const originKind = cols.has('origin_kind') && typeof r.origin_kind === 'string' ? r.origin_kind : undefined;
-      const humanCheckReason = cols.has('human_check_reason') && typeof r.human_check_reason === 'string' ? r.human_check_reason : undefined;
-      const stopGeneration = cols.has('stop_generation') && typeof r.stop_generation === 'number' ? r.stop_generation : undefined;
+      const originMessageId = cols.has('origin_message_id') ? optStr(r.origin_message_id) : undefined;
+      const parentTaskId = cols.has('parent_task_id') ? optStr(r.parent_task_id) : undefined;
+      const baseCtx = {
+        originScope: scopeId, taskId: id,
+        ...(originMessageId ? { originMessageId } : {}),
+        ...(parentTaskId ? { parentTaskId } : {}),
+        ...(workId ? { workId } : {}),
+      };
       out.push({
         event: {
-          sourceEventId: `task:${id}:created`, kind: 'task_created', actor: str(r.kind, 'task'),
-          body: `${title}${payload ? `\n${payload.slice(0, 2000)}` : ''}`,
+          sourceEventId: `task:${id}:created`, kind: 'task.created', actor: 'system',
+          body: `[${taskKind}] ${title}`,
           occurredAt: str(r.created_at, '1970-01-01T00:00:00.000Z'),
-          context: { workId, taskId: id, ...(parentTaskId ? { parentTaskId } : {}) },
-          metadata: {
-            originDb: dbLabel, status: str(r.status),
-            ...(originKind ? { originKind } : {}),
-            ...(humanCheckReason ? { humanCheckReason } : {}),
-            ...(stopGeneration !== undefined ? { stopGeneration } : {}),
-          },
+          context: baseCtx,
+          metadata: { taskKind },
         },
         artifactRefs: extractAttachmentRefs(payload),
       });
       const receipt = str(r.receipt_json);
       if (receipt) {
+        const parsed = safeJsonParse(receipt);
+        const recObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>) : null;
+        const summary = optStr(recObj?.summary) ?? receipt.slice(0, 4000);
+        const recArtifact = optStr(recObj?.artifactPath);
+        const recStatus = optStr(recObj?.status) ?? str(r.status);
+        const recAt = optStr(recObj?.finishedAt) ?? str(r.updated_at, str(r.created_at, '1970-01-01T00:00:00.000Z'));
+        const recRefs = extractAttachmentRefs(receipt);
+        if (recArtifact) recRefs.push(recArtifact);
         out.push({
           event: {
-            sourceEventId: `task:${id}:receipt`, kind: 'task_receipt', actor: str(r.kind, 'task'),
-            body: `${title}: ${receipt.slice(0, 4000)}`,
-            occurredAt: str(r.updated_at, str(r.created_at, '1970-01-01T00:00:00.000Z')),
-            context: { workId, taskId: id, ...(parentTaskId ? { parentTaskId } : {}) },
+            sourceEventId: `task:${id}:receipt`, kind: 'task.receipt', actor: 'system',
+            body: summary, occurredAt: recAt, context: baseCtx,
             relations: [{ type: 'derived_from', toKind: 'event', targetSourceId: sourceId, targetSourceEventId: `task:${id}:created` }],
-            metadata: { originDb: dbLabel, status: str(r.status) },
+            metadata: { taskKind, status: recStatus, ...(recArtifact ? { artifactPath: recArtifact } : {}) },
           },
-          artifactRefs: extractAttachmentRefs(receipt),
+          artifactRefs: [...new Set(recRefs)],
         });
       }
     }
@@ -134,13 +178,17 @@ export function collectFromKithDb(
     for (const r of db.prepare('SELECT * FROM missions ORDER BY created_at ASC, id ASC').all() as Array<Record<string, unknown>>) {
       const id = str(r.id);
       if (!id) continue;
+      const scopeId = str(r.origin_scope_id).trim() || 'main';
+      const workId = resolveScopeWorkId(scopeId, workIdBySlug);
+      const status = str(r.status);
+      const title = str(r.title, id);
+      const body = optStr(r.summary) ?? optStr(r.failure_reason) ?? `${title} -> ${status}`;
       out.push({
         event: {
-          sourceEventId: `mission:${id}`, kind: 'mission_summary', actor: 'kith-mission',
-          body: `${str(r.title, id)}\n${str(r.goal)}${r.summary ? `\n${str(r.summary)}` : ''}`,
-          occurredAt: str(r.created_at, '1970-01-01T00:00:00.000Z'),
-          context: { workId: normalizeScope(r.origin_scope_id), missionId: id },
-          metadata: { originDb: dbLabel, status: str(r.status) },
+          sourceEventId: `mission:${id}:${status}`, kind: 'mission.status', actor: 'system',
+          body, occurredAt: str(r.updated_at, str(r.created_at, '1970-01-01T00:00:00.000Z')),
+          context: { originScope: scopeId, missionId: id, ...(workId ? { workId } : {}) },
+          metadata: { status, title },
         },
         artifactRefs: extractAttachmentRefs(str(r.summary)),
       });
@@ -151,21 +199,21 @@ export function collectFromKithDb(
     for (const r of db.prepare('SELECT * FROM mission_nodes ORDER BY created_at ASC, id ASC').all() as Array<Record<string, unknown>>) {
       const id = str(r.id);
       if (!id) continue;
+      const nodeKey = str(r.node_key, id);
+      const title = str(r.title, id);
+      const attempt = typeof r.attempt === 'number' ? r.attempt : 0;
+      const status = str(r.status);
       const outArtsRaw = safeJsonParse(r.output_artifacts_json);
       const artRefs = Array.isArray(outArtsRaw) ? outArtsRaw.filter((v): v is string => typeof v === 'string') : [];
       const summary = str(r.output_summary);
+      const taskId = optStr(r.task_id);
+      const body = optStr(r.output_summary) ?? optStr(r.error_message) ?? `${nodeKey} (${title}) -> ${status}`;
       out.push({
         event: {
-          sourceEventId: `mission_node:${id}`, kind: 'mission_node', actor: str(r.worker_type, 'worker'),
-          body: `${str(r.title, id)}\n${str(r.objective)}${summary ? `\n${summary}` : ''}`,
-          occurredAt: str(r.created_at, '1970-01-01T00:00:00.000Z'),
-          context: {
-            missionId: str(r.mission_id), nodeId: id,
-            ...(typeof r.task_id === 'string' && r.task_id ? { taskId: r.task_id } : {}),
-            ...(typeof r.target_slug === 'string' && r.target_slug ? { workId: `ws:${r.target_slug}` } : {}),
-            attempt: typeof r.attempt === 'number' ? r.attempt : undefined,
-          },
-          metadata: { originDb: dbLabel, status: str(r.status) },
+          sourceEventId: `mission_node:${id}:a${attempt}:${status}`, kind: 'mission.node_status', actor: 'system',
+          body, occurredAt: str(r.updated_at, str(r.created_at, '1970-01-01T00:00:00.000Z')),
+          context: { missionId: str(r.mission_id), nodeId: id, attempt, ...(taskId ? { taskId } : {}) },
+          metadata: { nodeKey, status },
         },
         artifactRefs: [...new Set([...artRefs, ...extractAttachmentRefs(summary)])],
       });
@@ -178,22 +226,44 @@ export function collectFromKithDb(
       const id = str(r.id);
       if (!id) continue;
       const version = cols.has('version') && typeof r.version === 'number' ? r.version : 1;
-      const superseded = typeof r.superseded_by === 'string' && r.superseded_by.length > 0;
-      const status = superseded ? 'retired' : (cols.has('status') && typeof r.status === 'string' ? r.status : 'verified');
+      const sourceEventId = `playbook:${id}:v${version}`;
+      const fromOutbox = outboxPayloadByKey.get(sourceEventId);
+      if (fromOutbox) {
+        out.push({ event: fromOutbox, artifactRefs: extractAttachmentRefs(str(r.detail)) });
+        continue;
+      }
+      const supersededBy = optStr(r.superseded_by);
+      const rawStatus = cols.has('status') ? optStr(r.status) : undefined;
+      const status = supersededBy ? 'retired' : (rawStatus ?? 'verified');
+      const trials = Number(r.trials ?? 0);
+      const transition = status === 'retired' ? 'retired' : (version === 1 && trials === 0 ? 'created' : status);
       const scope = str(r.scope, 'global');
+      const workId = resolveScopeWorkId(scope, workIdBySlug, true);
+      const sourceTaskId = optStr(r.source_task_id);
+      const avoidWhen = optStr(r.avoid_when);
+      const occurredAt = str(r.updated_at, str(r.created_at, '1970-01-01T00:00:00.000Z'));
+      const summary = str(r.summary);
+      const detail = str(r.detail);
       out.push({
         event: {
-          sourceEventId: `playbook:${id}:v${version}`,
-          kind: `playbook_${status}`, actor: 'kith-playbooks',
-          body: `${str(r.summary)}\n${str(r.detail)}`.trim(),
-          occurredAt: str(r.updated_at, str(r.created_at, '1970-01-01T00:00:00.000Z')),
+          sourceEventId, kind: `playbook_${transition}`, actor: 'system',
+          body: `${summary}\n${detail}`, occurredAt,
           context: {
-            workId: scope === 'global' ? 'global' : (scope.startsWith('ws:') ? scope : `ws:${scope}`),
-            ...(typeof r.source_task_id === 'string' && r.source_task_id ? { taskId: r.source_task_id } : {}),
+            originScope: scope,
+            ...(sourceTaskId ? { taskId: sourceTaskId } : {}),
+            ...(workId ? { workId } : {}),
           },
-          metadata: { originDb: dbLabel, version, lifecycleStatus: status, hitCount: Number(r.hit_count ?? 1) },
+          metadata: {
+            lessonId: id, version, transition, scope, kind: str(r.kind, 'playbook'), status,
+            niche: str(r.niche, 'default'), summary, detail, pinned: Boolean(r.pinned),
+            trials, wins: Number(r.wins ?? 0), fails: Number(r.fails ?? 0), occurredAt,
+            lifecycleStatus: status,
+            ...(sourceTaskId ? { sourceTaskId } : {}),
+            ...(supersededBy ? { supersededBy } : {}),
+            ...(avoidWhen ? { avoidWhen } : {}),
+          },
         },
-        artifactRefs: extractAttachmentRefs(str(r.detail)),
+        artifactRefs: extractAttachmentRefs(detail),
       });
     }
   }
