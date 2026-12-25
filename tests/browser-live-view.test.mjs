@@ -568,3 +568,16 @@ test('macOS embedded uses a hidden desktop, respecting explicit modes', async ()
   assert.equal(macBackground('darwin', 'headless'), false);
   assert.equal(macBackground('linux', 'embedded'), false);
 });
+
+test('LocalBrowserLauncher initializes mode to xvfb when KITH_BROWSER_MODE=xvfb', async () => {
+  const { LocalBrowserLauncher } = await import('../dist/adapters/browser/local-browser-launcher.js');
+  const prev = process.env.KITH_BROWSER_MODE;
+  process.env.KITH_BROWSER_MODE = 'xvfb';
+  try {
+    const launcher = new LocalBrowserLauncher(os.tmpdir(), 9222);
+    assert.equal(launcher.mode, 'xvfb');
+  } finally {
+    if (prev === undefined) delete process.env.KITH_BROWSER_MODE;
+    else process.env.KITH_BROWSER_MODE = prev;
+  }
+});

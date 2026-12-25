@@ -32,7 +32,9 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
   readonly cdpUrl: string;
   mode: BrowserLaunchMode = process.platform === 'win32' || macBackground()
     ? 'desktop'
-    : (isWindowsHostBrowserMode() && !resolveWindowsHostConfig().background ? 'desktop' : 'headless');
+    : (process.env.KITH_BROWSER_MODE || '').trim().toLowerCase() === 'xvfb'
+      ? 'xvfb'
+      : (isWindowsHostBrowserMode() && !resolveWindowsHostConfig().background ? 'desktop' : 'headless');
   private launchedPid: number | null = null;
   private launchedProxyUrl: string | null = null;
   private xvfbChild: ChildProcess | null = null;

@@ -8,6 +8,9 @@ mkdir -p "$PROFILE_DIR"
 rm -f "$PROFILE_DIR/SingletonLock" "$PROFILE_DIR/SingletonSocket" "$PROFILE_DIR/SingletonCookie"
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
 
+export DISPLAY=:99
+export DBUS_SESSION_BUS_ADDRESS=/dev/null
+
 Xvfb :99 -screen 0 1280x860x24 -nolisten tcp &
 xvfb_pid=$!
 
@@ -25,9 +28,16 @@ while [ ! -S /tmp/.X11-unix/X99 ]; do
   sleep 0.1
 done
 
-socat TCP-LISTEN:9222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9223 &
+openbox &
 
-export DISPLAY=:99
+if [ -n "${VNC_PASSWORD:-}" ]; then
+  x11vnc -display :99 -localhost -rfbport 5900 -forever -shared -noxdamage -quiet -passwd "$VNC_PASSWORD" &
+else
+  x11vnc -display :99 -localhost -rfbport 5900 -forever -shared -noxdamage -quiet -nopw &
+fi
+
+websockify --web=/usr/share/novnc 0.0.0.0:6080 127.0.0.1:5900 &
+socat TCP-LISTEN:9222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9223 &
 
 set -- chromium \
   --no-sandbox \
@@ -42,6 +52,7 @@ set -- chromium \
   --no-default-browser-check \
   --window-size=1280,860 \
   --window-position=0,0 \
+  --start-maximized \
   --lang=zh-CN
 
 if [ -n "${BROWSER_PROXY_URL:-}" ]; then

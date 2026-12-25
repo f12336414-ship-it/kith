@@ -38,7 +38,7 @@ Kith 是一个单一入口、可持续演进的长期个人 AI 伙伴运行时�
 - **Node.js**：使用 22.16 及以上的 22.x 或 24 及以上版本，内置 `node:sqlite` 需支持 FTS5 全文检索。
 - **可选 L2 沙箱**：Windows 需 WSL2 + Ubuntu + Docker（默认镜像 `local/debian:13`，可通过 `KITH_SANDBOX_IMAGE` 覆盖）；Linux 直接调用本机 `docker`；macOS 需 Docker Desktop / OrbStack / Colima（首次可运行 `docker pull debian:13-slim && docker tag debian:13-slim local/debian:13` 或设置 `KITH_SANDBOX_IMAGE`）。
 - **macOS 专项能力**：自动发现 `/Applications` 与 Playwright 缓存目录中的 Chrome/Chromium，也会在已挂载卷的 Applications 目录中查找并验证 Google Chrome 的签名（也可选配 `KITH_BROWSER_BIN` 或 `KITH_BROWSER_MODE=desktop` 打开独立桌面登录窗口）；通过 `python3` PTY 桥接支持 `agy` 网页 OAuth 授权、Homebrew `rclone` 支持 Google Drive 授权，以及系统通知中心弹窗（`osascript`，可设 `KITH_DISABLE_TOAST=1` 关闭）。
-- **零打扰容器浏览器（macOS 推荐）**：执行 `bash scripts/browser-container.sh up` 可在 OrbStack/Docker 内运行独立的 `Xvfb + Chromium` 容器，仅将 CDP 暴露在 `127.0.0.1:9222`；Kith 自动接入且不弹窗口、不占 Dock、不抢焦点，登录态持久化于 `workspace/browser-profiles/container`（可通过 `KITH_CONTAINER_BROWSER_PROXY` 指定代理）。
+- **零打扰容器浏览器（macOS 推荐）**：执行 `bash scripts/browser-container.sh up` 可在 OrbStack/Docker 内运行独立的 `Xvfb + openbox + Chromium + noVNC` 容器（配合 `KITH_BROWSER_MODE=xvfb`），仅将 CDP（`127.0.0.1:9222`）和可视化图形桌面（`http://127.0.0.1:6080/vnc.html?autoconnect=true&resize=scale`）暴露在本机回环；Kith 自动接入且不弹窗口、不占 Dock、不抢焦点，登录态持久化于 `workspace/browser-profiles/container`（可通过 `KITH_CONTAINER_BROWSER_PROXY` 指定代理、`KITH_BROWSER_VNC_PASSWORD` 可选设置 VNC 密码）。
 
 ### 安装与启动
 

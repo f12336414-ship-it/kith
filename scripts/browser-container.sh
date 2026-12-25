@@ -7,9 +7,12 @@ ROOT_REAL="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 CONTAINER_NAME="${KITH_BROWSER_CONTAINER_NAME:-kith-browser}"
 IMAGE_NAME="${KITH_BROWSER_IMAGE:-kith-browser:local}"
 CDP_PORT="${KITH_BROWSER_CDP_PORT:-9222}"
+NOVNC_PORT="${KITH_BROWSER_NOVNC_PORT:-6080}"
+VNC_PASSWORD="${KITH_BROWSER_VNC_PASSWORD:-}"
 MEMORY_LIMIT="${KITH_BROWSER_MEMORY:-2g}"
 CPU_LIMIT="${KITH_BROWSER_CPUS:-2}"
 PROXY_URL="${KITH_CONTAINER_BROWSER_PROXY:-}"
+NOVNC_URL="http://127.0.0.1:${NOVNC_PORT}/vnc.html?autoconnect=true&resize=scale"
 
 resolve_workspace_real() {
   local raw="${KITH_WORKSPACE_DIR:-$ROOT_REAL/workspace}"
@@ -17,11 +20,13 @@ resolve_workspace_real() {
   (cd "$raw" && pwd -P)
 }
 
-wait_for_cdp() {
-  local url="http://127.0.0.1:${CDP_PORT}/json/version"
+wait_for_ready() {
+  local cdp_url="http://127.0.0.1:${CDP_PORT}/json/version"
+  local vnc_url="http://127.0.0.1:${NOVNC_PORT}/vnc.html"
   local i=0
   while [ "$i" -lt 60 ]; do
-    if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
+    if curl -fsS --max-time 2 "$cdp_url" >/dev/null 2>&1 \
+      && curl -fsS --max-time 2 -o /dev/null "$vnc_url" 2>/dev/null; then
       return 0
     fi
     i=$((i + 1))
@@ -41,6 +46,9 @@ print_status() {
   else
     echo "CDP: http://127.0.0.1:${CDP_PORT} (unreachable)"
   fi
+  local vnc_code
+  vnc_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${NOVNC_PORT}/vnc.html" 2>/dev/null || echo 000)"
+  echo "noVNC GUI: ${NOVNC_URL} (HTTP ${vnc_code})"
 }
 
 usage() {
@@ -48,16 +56,18 @@ usage() {
 Usage: bash scripts/browser-container.sh <command>
 
 Commands:
-  up [--build]   Build image (if missing or --build) and start isolated Chromium container
+  up [--build]   Build image (if missing or --build) and start isolated Chromium + noVNC container
   down           Stop and remove the browser container (preserves workspace profile)
-  restart        Restart the browser container and wait for CDP readiness
-  status         Show container state and CDP /json/version response
+  restart        Restart the browser container and wait for CDP + noVNC readiness
+  status         Show container state, CDP /json/version, and noVNC GUI URL
   logs           Show recent container logs
 
 Environment variables:
   KITH_BROWSER_CONTAINER_NAME   Container name (default: kith-browser)
   KITH_BROWSER_IMAGE            Image tag (default: kith-browser:local)
-  KITH_BROWSER_CDP_PORT         Host loopback port (default: 9222)
+  KITH_BROWSER_CDP_PORT         Host loopback CDP port (default: 9222)
+  KITH_BROWSER_NOVNC_PORT       Host loopback noVNC port (default: 6080)
+  KITH_BROWSER_VNC_PASSWORD     Optional VNC password for x11vnc
   KITH_BROWSER_MEMORY           Memory limit (default: 2g)
   KITH_BROWSER_CPUS             CPU limit (default: 2)
   KITH_CONTAINER_BROWSER_PROXY  Optional proxy URL (e.g. http://host.docker.internal:7897)
@@ -99,6 +109,7 @@ case "$cmd" in
       --name "$CONTAINER_NAME"
       --restart unless-stopped
       -p "127.0.0.1:${CDP_PORT}:9222"
+      -p "127.0.0.1:${NOVNC_PORT}:6080"
       --memory "$MEMORY_LIMIT"
       --cpus "$CPU_LIMIT"
       --shm-size=1g
@@ -113,14 +124,17 @@ case "$cmd" in
     if [ -n "$PROXY_URL" ]; then
       run_args+=(-e "BROWSER_PROXY_URL=${PROXY_URL}")
     fi
+    if [ -n "$VNC_PASSWORD" ]; then
+      run_args+=(-e "VNC_PASSWORD=${VNC_PASSWORD}")
+    fi
 
     docker run "${run_args[@]}" "$IMAGE_NAME" >/dev/null
 
-    if wait_for_cdp; then
+    if wait_for_ready; then
       echo "Browser container ready on http://127.0.0.1:${CDP_PORT}"
       print_status
     else
-      echo "Browser container failed to expose CDP on http://127.0.0.1:${CDP_PORT}" >&2
+      echo "Browser container failed to expose CDP/noVNC on 127.0.0.1:${CDP_PORT}/${NOVNC_PORT}" >&2
       docker logs --tail 50 "$CONTAINER_NAME" >&2 || true
       exit 1
     fi
@@ -131,8 +145,8 @@ case "$cmd" in
     ;;
   restart)
     docker restart "$CONTAINER_NAME" >/dev/null
-    if wait_for_cdp; then
-      echo "Browser container restarted and ready on http://127.0.0.1:${CDP_PORT}"
+    if wait_for_ready; then
+      echo "Browser container restarted and ready."
       print_status
     else
       echo "Browser container failed to become ready after restart." >&2
