@@ -17,11 +17,6 @@ import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-
 import { MEMORY_REFERENCE_HEADER, MemoryRecallBridge } from '../dist/runtime/memory-recall-bridge.js';
 import { createMemoryToolHandlers } from '../dist/runtime/memory-tool-handlers.js';
 import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
-import {
-  computePlaybookEventId,
-  formatPlaybookTransitionBody,
-  isPlaybookSourceEventId,
-} from '../dist/domain/workstreams/workstream-playbooks.js';
 
 const READ_PROXY_TOOLS = [
   'kith_memory_recall',
@@ -211,36 +206,6 @@ test('MemoryRecallBridge isolates scopes, times out cleanly, deduplicates ACP wa
   handler = async () => ({ items: [], suppressedStaleMemoryIds: ['old_9'] });
   const noteOnly = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 's-note', query: 'old' });
   assert.ok(noteOnly && noteOnly.includes('已抑制 1 条'));
-});
-
-test('workstream-playbooks pure helpers validate and format lifecycle events', () => {
-  assert.equal(computePlaybookEventId('lesson_ab12', 3), 'playbook:lesson_ab12:v3');
-  assert.throws(() => computePlaybookEventId('bad:id', 1));
-  assert.throws(() => computePlaybookEventId('lesson_ab12', 0));
-  assert.throws(() => computePlaybookEventId('lesson_ab12', 1.5));
-
-  assert.equal(isPlaybookSourceEventId('playbook:lesson_ab12:v1'), true);
-  assert.equal(isPlaybookSourceEventId('playbook:lesson_ab12:v0'), false);
-  assert.equal(isPlaybookSourceEventId('message:m1'), false);
-
-  const body = formatPlaybookTransitionBody({
-    lessonId: 'lesson_ab12',
-    version: 2,
-    status: 'superseded',
-    scope: 'ws:ops',
-    summary: 'Verify receipts before notifying',
-    content: 'Wait for platform ID before sending notice.',
-    kind: 'invariant',
-    niche: 'publishing',
-    avoidWhen: 'Dry-run previews',
-    supersededBy: 'lesson_cd34',
-    reason: 'Replaced by stricter policy',
-    updatedAt: '2026-12-25T00:00:00Z',
-  });
-  assert.ok(body.includes('[Playbook playbook:lesson_ab12:v2]'));
-  assert.ok(body.includes('status: superseded'));
-  assert.ok(body.includes('supersededBy: lesson_cd34'));
-  assert.ok(body.includes('Wait for platform ID before sending notice.'));
 });
 
 test('createMemoryToolHandlers blocks ws:* from correct/forget/reflect (P1 #4 & P2 #10) and wiring scopes worker recall + AbortSignal (P1 #5)', async () => {

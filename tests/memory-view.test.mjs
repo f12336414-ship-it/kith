@@ -37,6 +37,23 @@ test('memory search unifies document, lesson and skill hits and binds only known
   assert.deepEqual(searchResults('不存在',none,snapshot,names),[]);
 });
 
+test('memory search binds independent memory:<id> and event:<id> hits without breaking local documents', () => {
+  const hits = {
+    memories: [
+      { path: 'memory:mem_42', title: 'preference', snippet: '喜欢简洁风格' },
+      { path: 'event:evt_99', title: 'message', snippet: '昨天的发布确认' },
+      { path: 'memory/projects/writing.md', snippet: '整理摘要' },
+    ],
+    lessons: [],
+  };
+  const results = searchResults('不存在', hits, snapshot, names);
+  assert.deepEqual(results, [
+    { type: '记忆', sourceKind: 'memory', sourceId: 'mem_42', title: 'preference', snippet: '喜欢简洁风格' },
+    { type: '事件', sourceKind: 'event', sourceId: 'evt_99', title: 'message', snippet: '昨天的发布确认' },
+    { type: '文档', doc: project.id, title: project.title, snippet: '整理摘要' },
+  ]);
+});
+
 test('core writes compare the current snapshot and surface failed saves', async () => {
   const calls = [];
   const api = async (path,options) => {

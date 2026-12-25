@@ -9,11 +9,9 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
-const DEFAULT_LIVE_ROOT = '/Volumes/SSD/Projects/kith';
-const DEFAULT_ROOT_DIR = fs.existsSync(path.join(DEFAULT_LIVE_ROOT, 'services/memory/dist/cli.js'))
-  ? DEFAULT_LIVE_ROOT
-  : REPO_ROOT;
-const DEFAULT_LIVE_NODE = '/Volumes/SSD/Projects/kith/.git/bin/node';
+const DEFAULT_WORKSPACE = path.join(REPO_ROOT, 'workspace');
+const DEFAULT_MEMORY_DIR = path.resolve(REPO_ROOT, '..', 'kith-memory');
+const DEFAULT_LOCAL_NODE = path.join(REPO_ROOT, '.git', 'bin', 'node');
 
 function usage() {
   console.log(`Usage: node scripts/setup-memory-cutover.mjs [options]
@@ -22,8 +20,8 @@ Idempotent cutover setup for Kith's independent memory service.
 Never logs secret/token values to stdout or stderr.
 
 Options:
-  --workspace <dir>    Kith workspace dir (default: /Volumes/SSD/Projects/kith/workspace)
-  --memory-dir <dir>   Independent memory data dir (default: /Volumes/SSD/Projects/kith-memory)
+  --workspace <dir>    Kith workspace dir (default: ${DEFAULT_WORKSPACE})
+  --memory-dir <dir>   Independent memory data dir (default: ${DEFAULT_MEMORY_DIR})
   --port <port>        Loopback daemon port (default: 3195)
   --backup-dir <dir>   Backup destination dir (default: <workspace>/backups/memory-cutover-<ts>)
   --owner <id>         Owner ID (default: settings.memoryService.ownerId or owner_default)
@@ -40,16 +38,16 @@ Options:
 
 function parseArgs(argv) {
   const opts = {
-    workspace: '/Volumes/SSD/Projects/kith/workspace',
-    memoryDir: '/Volumes/SSD/Projects/kith-memory',
+    workspace: DEFAULT_WORKSPACE,
+    memoryDir: DEFAULT_MEMORY_DIR,
     port: 3195,
     backupDir: undefined,
     owner: undefined,
     source: undefined,
     plistPath: path.join(os.homedir(), 'Library', 'LaunchAgents', 'com.kith.memory.plist'),
     logPath: path.join(os.homedir(), 'Library', 'Logs', 'kith-memory.log'),
-    rootDir: DEFAULT_ROOT_DIR,
-    nodeBin: fs.existsSync(DEFAULT_LIVE_NODE) ? DEFAULT_LIVE_NODE : process.execPath,
+    rootDir: REPO_ROOT,
+    nodeBin: fs.existsSync(DEFAULT_LOCAL_NODE) ? DEFAULT_LOCAL_NODE : process.execPath,
     sidecarUrl: undefined,
     sidecarTimeoutMs: undefined,
   };

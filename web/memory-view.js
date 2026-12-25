@@ -4,19 +4,69 @@ import { initLibrary, searchResults } from './memory-library.js';
 
 const $ = id => document.getElementById(id);
 const post = (api,path,body) => api('/api/memory/'+path,{method:'POST',body:JSON.stringify(body)});
+const makeOperationId = () => `ui-forget-${typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`}`;
+
+function formatStamp(value) {
+  const stamp = new Date(value);
+  return Number.isFinite(+stamp) ? stamp.toLocaleString('zh-CN',{hourCycle:'h23'}) : '';
+}
 
 function historyRow({hash,message,date}) {
-  const stamp = new Date(date);
-  const time = Number.isFinite(+stamp) ? stamp.toLocaleString('zh-CN',{hourCycle:'h23'}) : '';
   return `<article data-hash="${esc(hash)}">
     <div class="mem-entry-text"><strong>${esc(message)}</strong>
-      <small>${esc(hash.slice(0,7))} · ${time}</small>
+      <small>${esc(hash.slice(0,7))} · ${formatStamp(date)}</small>
     </div>
     <div class="mem-actions">
       <button type="button" class="btn btn-sm" data-diff>查看变更</button>
       <button type="button" class="btn btn-sm" data-revert>撤销</button>
     </div>
   </article>`;
+}
+
+function timelineRow(ev) {
+  const rawBody = typeof ev.body === 'string' ? ev.body.trim() : '';
+  const summary = rawBody.length > 160 ? rawBody.slice(0, 160) + '…' : (rawBody || '（无正文）');
+  const meta = [ev.actor, formatStamp(ev.occurredAt), ev.seq != null ? `seq ${ev.seq}` : ''].filter(Boolean).join(' · ');
+  return `<article data-event-id="${esc(ev.eventId)}">
+    <span class="mem-tag">${esc(ev.kind || 'event')}</span>
+    <div class="mem-entry-text"><strong>${esc(summary)}</strong>
+      <small>${esc(meta)}</small>
+    </div>
+    <div class="mem-actions">
+      <button type="button" class="btn btn-sm" data-source>查看原文</button>
+      <button type="button" class="btn btn-sm" data-forget-event>遗忘</button>
+    </div>
+  </article>`;
+}
+
+function formatSourcePreview(data, targetKind, targetId) {
+  if (data?.event) {
+    const ev = data.event;
+    const head = [
+      `事件: ${ev.eventId || targetId}`,
+      ev.kind && `类型: ${ev.kind}`,
+      ev.actor && `来源: ${ev.actor}`,
+      ev.occurredAt && `时间: ${formatStamp(ev.occurredAt) || ev.occurredAt}`,
+    ].filter(Boolean).join('\n');
+    const tail = data.nextOffset != null ? `\n\n[内容已截断，nextOffset=${data.nextOffset}]` : '';
+    return { title: `事件原文 · ${ev.kind || targetId}`, body: `${head}\n\n${ev.body ?? ''}${tail}` };
+  }
+  if (data?.memory) {
+    const mem = data.memory;
+    const head = [
+      `记忆: ${mem.memoryId || targetId}`,
+      mem.revision != null && `修订: v${mem.revision}`,
+      mem.kind && `类型: ${mem.kind}`,
+      mem.basis && `依据: ${mem.basis}`,
+      mem.status && `状态: ${mem.status}`,
+    ].filter(Boolean).join('\n');
+    const val = typeof mem.value === 'string' ? mem.value : JSON.stringify(mem.value ?? '', null, 2);
+    return { title: `记忆原文 · ${mem.kind || targetId}`, body: `${head}\n\n${val}` };
+  }
+  if (typeof data?.content === 'string') {
+    return { title: `${targetKind === 'event' ? '事件' : '记忆'}原文 · ${targetId}`, body: data.content };
+  }
+  return { title: `${targetKind === 'event' ? '事件' : '记忆'}原文 · ${targetId}`, body: JSON.stringify(data, null, 2) };
 }
 
 function highlight(text,query) {
@@ -26,10 +76,10 @@ function highlight(text,query) {
 }
 
 function resultRow(item,index,query) {
-  const action = item.doc || item.lesson || item.skill;
+  const action = item.doc || item.lesson || item.skill || item.sourceKind;
   const tag = action ? 'button' : 'div';
   return `<${tag} class="mem-hit" ${action ? `type="button" data-hit="${index}"` : ''}>
-    <span class="mem-tag">${item.type}</span>
+    <span class="mem-tag">${esc(item.type)}</span>
     <span class="mem-entry-text"><strong>${highlight(item.title,query)}</strong><small>${highlight(item.snippet,query)}</small></span>
     ${action ? '<span class="mem-caret"></span>' : ''}
   </${tag}>`;
@@ -39,21 +89,36 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
   const view = $('view-memory'), modal = $('mem-dialog'), results = $('mem-results');
   const search = $('mem-search-form'), query = $('mem-query'), forget = $('mem-forget-form');
   const note = $('mem-dialog-note');
-  let names = new Map(), snapshot, version = 0, dialogVersion = 0, timer, matches = [];
+  let names = new Map(), snapshot, v2Health = null, version = 0, dialogVersion = 0, timer, matches = [];
+  let timelineCursor = null, timelineCount = 0;
   const docs = initDocuments({api,workBody,showToast,refresh});
   const library = initLibrary({api,refresh,showToast,openPreview});
 
   async function paint() {
     if (!snapshot) return;
-    $('mem-counts').textContent = `${snapshot.projects.length+2} 份文档 · ${snapshot.lessons.length} 条经验 · ${snapshot.skills.length} 项技能`;
+    let countsText = `${snapshot.projects.length+2} 份文档 · ${snapshot.lessons.length} 条经验 · ${snapshot.skills.length} 项技能`;
+    if (v2Health && !v2Health.offline && v2Health.enabled !== false && v2Health.daemon) {
+      const label = v2Health.ok ? '独立记忆在线' : '独立记忆异常';
+      const seq = v2Health.daemon.committedSeq ?? 0;
+      const lag = v2Health.daemon.indexLagSeq ?? 0;
+      countsText += ` · ${label} · seq ${seq} · 延迟 ${lag}`;
+      if (v2Health.outbox?.pending > 0) countsText += ` · 待同步 ${v2Health.outbox.pending}`;
+    } else if (v2Health?.offline) {
+      countsText += ' · 独立记忆离线';
+    }
+    $('mem-counts').textContent = countsText;
     library.update(snapshot,names);
     await docs.update(snapshot,names);
   }
   async function refresh() {
     if (!view.classList.contains('active')) return;
     const ticket = ++version;
-    const data = await api('/api/memory');
+    const [data, health] = await Promise.all([
+      api('/api/memory'),
+      api('/api/memory/v2/health').catch(err => (err?.status === 503 ? null : { offline: true, error: err?.message })),
+    ]);
     if (version !== ticket) return;
+    v2Health = health;
     snapshot = {...data, lessons:data.lessons.filter(item=>!item.supersededBy)};
     await paint();
   }
@@ -65,6 +130,8 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
   function open(mode,title) {
     ++dialogVersion;
     clearTimeout(timer);
+    timelineCursor = null;
+    timelineCount = 0;
     results.replaceChildren();
     results.hidden = mode==='forget';
     modal.dataset.mode = mode;
@@ -80,6 +147,31 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
     clearTimeout(timer);
   };
   $('mem-close').onclick = () => modal.close();
+
+  async function openSource(targetKind, targetId) {
+    const qs = new URLSearchParams({ targetKind, targetId }).toString();
+    const data = await api('/api/memory/v2/source?' + qs);
+    const preview = formatSourcePreview(data, targetKind, targetId);
+    openPreview(preview.title, preview.body);
+  }
+
+  async function loadTimelinePage(append, ticket) {
+    const params = new URLSearchParams({ limit: '30' });
+    if (append && timelineCursor) params.set('cursor', timelineCursor);
+    const res = await api('/api/memory/v2/timeline?' + params.toString());
+    if (ticket !== dialogVersion) return;
+    const events = Array.isArray(res?.events) ? res.events : [];
+    timelineCursor = res?.nextCursor || null;
+    timelineCount += events.length;
+    results.querySelector('[data-timeline-more-wrap]')?.remove();
+    const html = events.map(timelineRow).join('');
+    if (append) results.insertAdjacentHTML('beforeend', html);
+    else results.innerHTML = html;
+    if (timelineCursor) {
+      results.insertAdjacentHTML('beforeend', '<div data-timeline-more-wrap style="padding:14px 0;text-align:center"><button type="button" class="btn btn-sm" data-timeline-more>加载更多</button></div>');
+    }
+    report(timelineCount ? `已加载 ${timelineCount} 条事件${timelineCursor ? '，可继续加载更多。' : '。'}` : '暂无时间线事件。');
+  }
 
   function queueSearch(delay) {
     clearTimeout(timer);
@@ -115,6 +207,37 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
     e.preventDefault();
     $('mem-search').click();
   });
+
+  $('mem-timeline').onclick = async () => {
+    open('timeline', '记忆时间线');
+    const ticket = dialogVersion;
+    report('正在读取时间线…');
+    try {
+      await loadTimelinePage(false, ticket);
+    } catch (err) {
+      if (ticket !== dialogVersion) return;
+      report(err?.status === 503 ? '独立记忆服务未启用。' : err.message, true);
+    }
+  };
+
+  let syncing = false;
+  $('mem-sync').onclick = async () => {
+    if (syncing) return;
+    syncing = true;
+    const btn = $('mem-sync');
+    btn.disabled = true;
+    try {
+      const res = await post(api, 'v2/sync-now', {});
+      const pending = res?.outbox?.pending;
+      showToast(typeof pending === 'number' ? `已触发记忆同步（待同步 ${pending} 条）` : '已触发记忆同步');
+      await refresh();
+    } catch (err) {
+      showToast(err?.status === 503 ? '独立记忆服务未启用' : `同步失败：${err.message}`);
+    } finally {
+      syncing = false;
+      btn.disabled = false;
+    }
+  };
 
   $('mem-history').onclick = async () => {
     open('history','修改历史');
@@ -157,9 +280,32 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
 
   results.onclick = async e => {
     const button = e.target.closest('button');
-    if (!button) return;
+    if (!button || button.disabled) return;
+    const ticket = dialogVersion;
+    if (button.hasAttribute('data-timeline-more')) {
+      button.disabled = true;
+      try {
+        await loadTimelinePage(true, ticket);
+      } catch (err) {
+        if (ticket === dialogVersion) report(err.message, true);
+        button.disabled = false;
+      }
+      return;
+    }
     if (button.dataset.hit != null) {
       const hit = matches[button.dataset.hit];
+      if (hit.sourceKind && hit.sourceId) {
+        button.disabled = true;
+        try {
+          await openSource(hit.sourceKind, hit.sourceId);
+        } catch (err) {
+          if (ticket === dialogVersion) report(err?.status === 503 ? '独立记忆服务未启用。' : err.message, true);
+          else showToast(`读取原文失败：${err.message}`);
+        } finally {
+          button.disabled = false;
+        }
+        return;
+      }
       modal.close();
       $('mem-nav-toggle').setAttribute('aria-expanded','false');
       if (hit.doc) return docs.openDocument(hit.doc);
@@ -168,8 +314,45 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
       if ($('mem-expand').getAttribute('aria-pressed')==='true') $('mem-expand').click();
       return library.showLesson(hit.lesson);
     }
-    const hash = button.closest('[data-hash]').dataset.hash;
-    const ticket = dialogVersion;
+    const eventRow = button.closest('[data-event-id]');
+    if (eventRow) {
+      const eventId = eventRow.dataset.eventId;
+      if (button.hasAttribute('data-source')) {
+        button.disabled = true;
+        try {
+          await openSource('event', eventId);
+        } catch (err) {
+          if (ticket === dialogVersion) report(err.message, true);
+        } finally {
+          button.disabled = false;
+        }
+      } else if (button.hasAttribute('data-forget-event')) {
+        if (!confirm(`确认遗忘事件「${eventId.slice(0, 16)}」？此操作会写入墓碑记录。`)) return;
+        button.disabled = true;
+        try {
+          await post(api, 'v2/forget', {
+            targetKind: 'event',
+            targetId: eventId,
+            operationId: makeOperationId(),
+            reason: 'web ui timeline forget',
+          });
+          if (ticket === dialogVersion) {
+            eventRow.remove();
+            timelineCount = Math.max(0, timelineCount - 1);
+            report(timelineCount ? `已遗忘事件，当前剩余 ${timelineCount} 条。` : '暂无时间线事件。');
+          }
+          showToast('已遗忘该事件');
+          await refresh();
+        } catch (err) {
+          if (ticket === dialogVersion) report(err.message, true);
+          else showToast(`遗忘失败：${err.message}`);
+          button.disabled = false;
+        }
+      }
+      return;
+    }
+    const hash = button.closest('[data-hash]')?.dataset.hash;
+    if (!hash) return;
     if (button.hasAttribute('data-diff')) {
       button.disabled = true;
       try {

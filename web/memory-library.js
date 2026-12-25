@@ -107,6 +107,16 @@ export function searchResults(query, hits, snapshot, names) {
   const paths = new Map(docs.map(d=>[(d.slug?'memory/projects/':'memory/')+d.file,d]));
   const found = new Set();
   for (const hit of hits.memories) {
+    if (hit.path?.startsWith('memory:') && hit.path.slice(7).trim()) {
+      const id = hit.path.slice(7).trim();
+      results.push({ type: '记忆', sourceKind: 'memory', sourceId: id, title: hit.title || id, snippet: hit.snippet });
+      continue;
+    }
+    if (hit.path?.startsWith('event:') && hit.path.slice(6).trim()) {
+      const id = hit.path.slice(6).trim();
+      results.push({ type: '事件', sourceKind: 'event', sourceId: id, title: hit.title || id, snippet: hit.snippet });
+      continue;
+    }
     const doc = paths.get(hit.path);
     if (doc) found.add(doc.id);
     results.push({type:'文档', doc:doc?.id, title:doc?.title || hit.path, snippet:hit.snippet});
