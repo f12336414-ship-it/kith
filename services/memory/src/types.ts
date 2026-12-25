@@ -58,6 +58,7 @@ export interface EventInput {
   occurredTz?: string;
   context?: EventContext;
   relations?: RelationInput[];
+  artifactDigests?: string[];
   metadata?: Record<string, unknown>;
 }
 
@@ -81,7 +82,7 @@ export interface EventRecord {
 
 export interface AppendEventResult {
   sourceEventId: string;
-  status: 'inserted' | 'deduplicated' | 'conflict' | 'tombstoned';
+  status: 'inserted' | 'deduplicated' | 'conflict' | 'tombstoned' | 'missing_artifact';
   eventId?: string;
   seq?: number;
   error?: string;
@@ -210,6 +211,7 @@ export interface RecallItem {
 
 export interface RecallResponse {
   items: RecallItem[];
+  activeConstraints?: RecallItem[];
   recentUnextractedEvents: RecallItem[];
   suppressedStaleMemoryIds: string[];
   committedSeq: number;
@@ -219,6 +221,17 @@ export interface RecallResponse {
   tailScanned: boolean;
   engineStatus: EngineStatus;
   degraded: boolean;
+}
+
+export interface ConstraintRecord {
+  constraintId: string; ownerId: string; sourceEventId: string; originWorkId: string | null;
+  appliesTo: string; actionKey: string; polarity: 'forbid' | 'allow'; summary: string;
+  status: 'active' | 'superseded' | 'withdrawn'; version: number; seq: number;
+  occurredAt: string; recordedAt: string;
+}
+export interface TombstoneCheckpoint {
+  formatVersion: string; createdAt: string; ownerIds: string[];
+  count: number; maxSeq: number; chainHash: string;
 }
 
 export interface TimelineRequest {
@@ -256,27 +269,12 @@ export interface ForgetResult {
   tombstoneHashes: string[];
 }
 
-export interface ArchiveFileEntry {
-  path: string;
-  bytes: number;
-  sha256: string;
-}
-
+export interface ArchiveFileEntry { path: string; bytes: number; sha256: string; }
 export interface ArchiveManifest {
-  formatVersion: string;
-  canonicalSource: 'jsonl';
-  snapshotSeq: number;
-  createdAt: string;
-  counts: Record<string, number>;
-  files: ArchiveFileEntry[];
-  mirror?: ArchiveFileEntry;
+  formatVersion: string; canonicalSource: 'jsonl'; snapshotSeq: number; createdAt: string;
+  counts: Record<string, number>; files: ArchiveFileEntry[]; mirror?: ArchiveFileEntry;
 }
-
 export interface VerifyArchiveResult {
-  ok: boolean;
-  snapshotSeq: number;
-  mirrorPresent: boolean;
-  warnings: string[];
-  errors: string[];
-  counts: Record<string, number>;
+  ok: boolean; snapshotSeq: number; mirrorPresent: boolean;
+  warnings: string[]; errors: string[]; counts: Record<string, number>;
 }

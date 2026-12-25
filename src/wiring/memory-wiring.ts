@@ -11,6 +11,11 @@ import { DEFAULT_MEMORY_SERVICE_SETTINGS, type MemoryServiceSettings } from '../
 import { MemoryRecallBridge, type MemoryRecallClientLike } from '../runtime/memory-recall-bridge.js';
 import { MemorySyncWorker } from '../runtime/memory-sync-worker.js';
 
+const INVALIDATING_OPS = new Set([
+  'memory_added', 'memory_corrected', 'memory_withdrawn', 'memory_deleted',
+  'event_deleted', 'artifact_deleted', 'constraint_updated',
+]);
+
 export interface MemoryWiringDeps {
   getSettings: () => MemoryServiceSettings | undefined;
   secrets: Pick<SecretsPort, 'get'>;
@@ -37,6 +42,8 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
     ...DEFAULT_MEMORY_SERVICE_SETTINGS,
     ...(deps.getSettings() ?? {}),
   });
+  const isEnabled = () => Boolean(resolveSettings().enabled);
+  deps.outbox.setEnabledProvider?.(isEnabled);
   const initial = resolveSettings();
 
   if (!initial.enabled) {
@@ -76,9 +83,12 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
     client,
     artifacts: deps.artifacts,
     sourceId: initial.sourceId,
+    isEnabled,
     onRemoteChange: async (changes, committedSeq) => {
+      const invalidating = changes.filter((c) => INVALIDATING_OPS.has(c.operation));
+      if (invalidating.length === 0) return;
       recallBridge.clearAll();
-      await deps.onRemoteChange?.(changes, committedSeq);
+      await deps.onRemoteChange?.(invalidating, committedSeq);
     },
     onError: deps.onError,
   });
@@ -88,13 +98,17 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
   }
 
   return {
-    enabled: true,
+    get enabled() { return isEnabled(); },
     client,
     syncWorker,
     recallBridge,
-    syncNow: () => syncWorker.tick(),
+    syncNow: async () => (
+      isEnabled()
+        ? syncWorker.tick()
+        : { enabled: false, drain: { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 }, poll: null }
+    ),
     getOutboxStats: () => deps.outbox.getStats(),
-    isLegacyCoreCutover: () => Boolean(resolveSettings().cutoverLegacyCore),
+    isLegacyCoreCutover: () => isEnabled() && Boolean(resolveSettings().cutoverLegacyCore),
     dispose: () => syncWorker.stop(),
   };
 }

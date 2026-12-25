@@ -2,32 +2,30 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
+import {
+  exportTombstoneCheckpoint, listRelativeFiles, publishStagedArchive,
+  readStrictTombstoneCheckpoint, verifyTombstoneFreshness,
+} from './archive-helpers.js';
 import { isDirectiveEvent } from './directives.js';
 import { SCHEMA_VERSION } from './schema.js';
 import { MemoryCoreStore } from './store.js';
 import { sha256Hex } from './tokenizer.js';
 import { type ArchiveFileEntry, type ArchiveManifest, MemoryError, type VerifyArchiveResult } from './types.js';
-
+export { exportTombstoneCheckpoint };
 function writeJsonl(filePath: string, rows: readonly unknown[]): void {
-  const content = rows.length ? rows.map((r) => JSON.stringify(r)).join('\n') + '\n' : '';
-  fs.writeFileSync(filePath, content, 'utf8');
+  fs.writeFileSync(filePath, rows.length ? rows.map((r) => JSON.stringify(r)).join('\n') + '\n' : '', 'utf8');
 }
-
 function readJsonl<T = Record<string, unknown>>(filePath: string): T[] {
   if (!fs.existsSync(filePath)) return [];
   return fs.readFileSync(filePath, 'utf8').split('\n').filter((line) => line.trim().length > 0).map((line) => JSON.parse(line) as T);
 }
-
 function readStrictTombstoneLog(filePath: string): Array<Record<string, unknown>> {
   if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
     throw new MemoryError('TOMBSTONE_LOG_NOT_FOUND', `Tombstone log file not found: ${filePath}`, 400);
   }
   let rows: Array<Record<string, unknown>>;
-  try {
-    rows = readJsonl<Record<string, unknown>>(filePath);
-  } catch (err) {
-    throw new MemoryError('TOMBSTONE_LOG_INVALID', `Invalid tombstone JSONL: ${err instanceof Error ? err.message : String(err)}`, 400);
-  }
+  try { rows = readJsonl<Record<string, unknown>>(filePath); }
+  catch (err) { throw new MemoryError('TOMBSTONE_LOG_INVALID', `Invalid tombstone JSONL: ${err instanceof Error ? err.message : String(err)}`, 400); }
   for (const row of rows) {
     if (typeof row.owner_id !== 'string' || typeof row.key_hash !== 'string' || !row.owner_id || !row.key_hash) {
       throw new MemoryError('TOMBSTONE_LOG_INVALID', 'Tombstone entry missing owner_id or key_hash', 400);
@@ -35,7 +33,6 @@ function readStrictTombstoneLog(filePath: string): Array<Record<string, unknown>
   }
   return rows;
 }
-
 function fileEntry(rootDir: string, fullPath: string): ArchiveFileEntry {
   const buf = fs.readFileSync(fullPath);
   return { path: path.relative(rootDir, fullPath).split(path.sep).join('/'), bytes: buf.byteLength, sha256: sha256Hex(buf) };
@@ -43,12 +40,18 @@ function fileEntry(rootDir: string, fullPath: string): ArchiveFileEntry {
 
 export async function exportArchive(store: MemoryCoreStore, outDir: string): Promise<ArchiveManifest> {
   const resolvedOut = path.resolve(outDir);
-  fs.mkdirSync(path.join(resolvedOut, 'schema'), { recursive: true });
-  fs.mkdirSync(path.join(resolvedOut, 'blobs'), { recursive: true });
+  if (fs.existsSync(resolvedOut)) {
+    const existing = fs.readdirSync(resolvedOut);
+    if (existing.length > 0 && !existing.includes('manifest.json')) {
+      throw new MemoryError('EXPORT_DIR_NOT_EMPTY', 'Target export directory is non-empty and not an existing memory archive', 409);
+    }
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-mem-snap-'));
   const frozenPath = path.join(tmpDir, 'frozen.db');
-  const cleanSnapPath = path.join(resolvedOut, 'snapshot.db');
-  fs.rmSync(cleanSnapPath, { force: true });
+  const stageDir = path.join(tmpDir, 'stage');
+  fs.mkdirSync(path.join(stageDir, 'schema'), { recursive: true });
+  fs.mkdirSync(path.join(stageDir, 'blobs'), { recursive: true });
+  const cleanSnapPath = path.join(stageDir, 'snapshot.db');
 
   try {
     await backup(store.db, frozenPath);
@@ -60,30 +63,27 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
       const works = snap.prepare('SELECT * FROM works ORDER BY work_id').all();
       const events = snap.prepare('SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id ORDER BY e.seq ASC').all();
       const memories = snap.prepare('SELECT * FROM memories ORDER BY memory_id, revision').all();
+      const constraints = snap.prepare('SELECT * FROM constraints ORDER BY seq ASC, constraint_id ASC').all();
       const relations = snap.prepare('SELECT owner_id, from_kind, from_id, type, to_kind, to_id, created_at FROM relations ORDER BY id ASC').all();
       const changes = snap.prepare('SELECT * FROM changes ORDER BY owner_id, seq ASC').all();
       const tombstones = snap.prepare('SELECT * FROM tombstones ORDER BY owner_id, key_hash ASC').all();
       const artifacts = snap.prepare('SELECT * FROM artifacts ORDER BY artifact_id ASC').all() as Array<Record<string, unknown>>;
       const gaps = snap.prepare(`SELECT * FROM pending_relations WHERE status != 'resolved' ORDER BY id ASC`).all();
-
       const identities = [
         ...owners.map((r) => ({ table: 'owners', data: r })),
         ...sources.map((r) => ({ table: 'sources', data: r })),
         ...works.map((r) => ({ table: 'works', data: r })),
       ];
-      writeJsonl(path.join(resolvedOut, 'identities.jsonl'), identities);
-      writeJsonl(path.join(resolvedOut, 'events.jsonl'), events);
-      writeJsonl(path.join(resolvedOut, 'memories.jsonl'), memories);
-      writeJsonl(path.join(resolvedOut, 'relations.jsonl'), relations);
-      writeJsonl(path.join(resolvedOut, 'changes.jsonl'), changes);
-      writeJsonl(path.join(resolvedOut, 'tombstones.jsonl'), tombstones);
-      writeJsonl(path.join(resolvedOut, 'artifacts.jsonl'), artifacts);
-      writeJsonl(path.join(resolvedOut, 'gaps.jsonl'), gaps);
-      fs.writeFileSync(
-        path.join(resolvedOut, 'schema', 'schema-v1.json'),
-        JSON.stringify({ schemaVersion: SCHEMA_VERSION, canonicalSource: 'jsonl', timeZone: 'UTC', snapshotSeq }, null, 2) + '\n',
-        'utf8'
-      );
+      writeJsonl(path.join(stageDir, 'identities.jsonl'), identities);
+      writeJsonl(path.join(stageDir, 'events.jsonl'), events);
+      writeJsonl(path.join(stageDir, 'memories.jsonl'), memories);
+      writeJsonl(path.join(stageDir, 'constraints.jsonl'), constraints);
+      writeJsonl(path.join(stageDir, 'relations.jsonl'), relations);
+      writeJsonl(path.join(stageDir, 'changes.jsonl'), changes);
+      writeJsonl(path.join(stageDir, 'tombstones.jsonl'), tombstones);
+      writeJsonl(path.join(stageDir, 'artifacts.jsonl'), artifacts);
+      writeJsonl(path.join(stageDir, 'gaps.jsonl'), gaps);
+      fs.writeFileSync(path.join(stageDir, 'schema', 'schema-v1.json'), JSON.stringify({ schemaVersion: SCHEMA_VERSION, canonicalSource: 'jsonl', timeZone: 'UTC', snapshotSeq }, null, 2) + '\n', 'utf8');
 
       const files: ArchiveFileEntry[] = [];
       for (const art of artifacts) {
@@ -92,37 +92,31 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
         const src = store.blobs.pathFor(digest);
         if (!fs.existsSync(src)) continue;
         const rel = path.join('blobs', digest.slice(0, 2), digest);
-        const dst = path.join(resolvedOut, rel);
+        const dst = path.join(stageDir, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.copyFileSync(src, dst);
-        files.push(fileEntry(resolvedOut, dst));
+        files.push(fileEntry(stageDir, dst));
       }
 
-      // Build optional clean snapshot.db mirror (no FTS5 / jobs) from exact same frozen snapshot.
       snap.exec('DROP TABLE IF EXISTS events_fts; DROP TABLE IF EXISTS memories_fts; DROP TABLE IF EXISTS jobs;');
       snap.exec(`VACUUM INTO '${cleanSnapPath.replace(/'/g, "''")}';`);
-      const mirror = fileEntry(resolvedOut, cleanSnapPath);
+      const mirror = fileEntry(stageDir, cleanSnapPath);
 
       const canonicalFiles = [
-        'schema/schema-v1.json', 'identities.jsonl', 'events.jsonl',
-        'memories.jsonl', 'relations.jsonl', 'changes.jsonl', 'tombstones.jsonl', 'artifacts.jsonl', 'gaps.jsonl',
+        'schema/schema-v1.json', 'identities.jsonl', 'events.jsonl', 'memories.jsonl',
+        'constraints.jsonl', 'relations.jsonl', 'changes.jsonl', 'tombstones.jsonl', 'artifacts.jsonl', 'gaps.jsonl',
       ];
-      for (const rel of canonicalFiles) files.push(fileEntry(resolvedOut, path.join(resolvedOut, rel)));
+      for (const rel of canonicalFiles) files.push(fileEntry(stageDir, path.join(stageDir, rel)));
 
-      const manifest: ArchiveManifest = {
-        formatVersion: '1.0.0',
-        canonicalSource: 'jsonl',
-        snapshotSeq,
-        createdAt: new Date().toISOString(),
-        counts: {
-          owners: owners.length, sources: sources.length, works: works.length,
-          events: events.length, memories: memories.length, relations: relations.length,
-          changes: changes.length, tombstones: tombstones.length, artifacts: artifacts.length, gaps: gaps.length,
-        },
-        files: files.sort((a, b) => a.path.localeCompare(b.path)),
-        mirror,
+  const manifest: ArchiveManifest = {
+        formatVersion: '1.0.0', canonicalSource: 'jsonl', snapshotSeq, createdAt: new Date().toISOString(),
+        counts: { owners: owners.length, sources: sources.length, works: works.length, events: events.length, memories: memories.length, constraints: constraints.length, relations: relations.length, changes: changes.length, tombstones: tombstones.length, artifacts: artifacts.length, gaps: gaps.length },
+        files: files.sort((a, b) => a.path.localeCompare(b.path)), mirror,
       };
-      fs.writeFileSync(path.join(resolvedOut, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+      fs.writeFileSync(path.join(stageDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+      const check = verifyArchive(stageDir);
+      if (!check.ok) throw new MemoryError('ARCHIVE_INVALID', `Staged archive invalid: ${check.errors.join('; ')}`, 500);
+      publishStagedArchive(stageDir, resolvedOut);
       return manifest;
     } finally { snap.close(); }
   } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
@@ -152,10 +146,13 @@ export function verifyArchive(archiveDir: string): VerifyArchiveResult {
     if (buf.byteLength !== entry.bytes) errors.push(`Size mismatch: ${entry.path} (expected ${entry.bytes}, got ${buf.byteLength})`);
     else if (sha256Hex(buf) !== entry.sha256) errors.push(`Checksum mismatch: ${entry.path}`);
   }
+  const fileSet = new Set(manifest.files.map((f) => f.path));
+  for (const rel of listRelativeFiles(resolved, 'blobs')) {
+    if (!fileSet.has(rel)) errors.push(`Unlisted extra blob file in archive: ${rel}`);
+  }
   if (errors.length > 0) return { ok: false, snapshotSeq: manifest.snapshotSeq, mirrorPresent: false, warnings, errors, counts: manifest.counts };
 
   const artifacts = readJsonl<Record<string, unknown>>(path.join(resolved, 'artifacts.jsonl'));
-  const fileSet = new Set(manifest.files.map((f) => f.path));
   for (const art of artifacts) {
     if (art.deleted_at) continue;
     const digest = String(art.digest);
@@ -190,14 +187,12 @@ export function verifyArchive(archiveDir: string): VerifyArchiveResult {
   } else {
     warnings.push('Optional snapshot.db mirror missing; verified canonical JSONL + blobs');
   }
-
   return { ok: errors.length === 0, snapshotSeq: manifest.snapshotSeq, mirrorPresent, warnings, errors, counts: manifest.counts };
 }
 
 export interface ImportArchiveOptions {
-  requireTombstoneLog?: boolean;
-  tombstoneLogPath?: string;
-  breakGlass?: { by: string; reason: string };
+  requireTombstoneLog?: boolean; tombstoneLogPath?: string;
+  tombstoneCheckpointPath?: string; breakGlass?: { by: string; reason: string };
 }
 
 export function importArchive(archiveDir: string, targetDataDir: string, opts: ImportArchiveOptions = {}): { ok: boolean; importedEvents: number; suppressedTombstones: number; mirrorPresent: boolean } {
@@ -211,10 +206,15 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
   }
 
   const resolved = path.resolve(archiveDir);
+  const tombstones = [...readJsonl<Record<string, unknown>>(path.join(resolved, 'tombstones.jsonl')), ...(externalTombstones ?? [])];
+  if (opts.tombstoneCheckpointPath && !opts.breakGlass) {
+    verifyTombstoneFreshness(tombstones, readStrictTombstoneCheckpoint(opts.tombstoneCheckpointPath));
+  }
+
   const store = new MemoryCoreStore(targetDataDir);
   try {
-    const tombstones = [...readJsonl<Record<string, unknown>>(path.join(resolved, 'tombstones.jsonl')), ...(externalTombstones ?? [])];
     const tombSet = new Set(tombstones.map((t) => `${t.owner_id}|${t.key_hash}`));
+    const deletedEventIds = new Set<string>();
     let suppressedTombstones = 0;
     let importedEvents = 0;
 
@@ -240,8 +240,7 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
       }
       for (const art of readJsonl<Record<string, unknown>>(path.join(resolved, 'artifacts.jsonl'))) {
         const digest = String(art.digest);
-        const tombKey = `${art.owner_id}|${sha256Hex(`${art.owner_id}|artifact|${digest}`)}`;
-        const deleted = Boolean(art.deleted_at) || tombSet.has(tombKey);
+        const deleted = Boolean(art.deleted_at) || tombSet.has(`${art.owner_id}|${sha256Hex(`${art.owner_id}|artifact|${digest}`)}`);
         store.db.prepare('INSERT OR REPLACE INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(String(art.artifact_id), String(art.owner_id), digest, Number(art.bytes), String(art.media_type), String(art.filename), String(art.category), deleted ? 'deleted' : String(art.status), String(art.recorded_at), deleted ? String(art.deleted_at ?? new Date().toISOString()) : null);
         if (!deleted) {
@@ -250,9 +249,8 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
         } else suppressedTombstones += 1;
       }
       for (const ev of readJsonl<Record<string, unknown>>(path.join(resolved, 'events.jsonl'))) {
-        const keyHash = sha256Hex(`${ev.owner_id}|${ev.source_id}|${ev.source_event_id}`);
-        const deleted = Boolean(ev.deleted_at) || tombSet.has(`${ev.owner_id}|${keyHash}`);
-        if (deleted) suppressedTombstones += 1;
+        const deleted = Boolean(ev.deleted_at) || tombSet.has(`${ev.owner_id}|${sha256Hex(`${ev.owner_id}|${ev.source_id}|${ev.source_event_id}`)}`);
+        if (deleted) { suppressedTombstones += 1; deletedEventIds.add(String(ev.event_id)); }
         const body = deleted ? null : (ev.body as string | null);
         const isDir = !deleted && body ? (typeof ev.is_directive === 'number' ? ev.is_directive : (isDirectiveEvent(String(ev.kind), body) ? 1 : 0)) : 0;
         store.db.prepare('INSERT OR REPLACE INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
@@ -262,16 +260,25 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
         if (!deleted) importedEvents += 1;
       }
       for (const m of readJsonl<Record<string, unknown>>(path.join(resolved, 'memories.jsonl'))) {
-        const wholeTomb = `${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}`)}`;
-        const revTomb = `${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}|r${Number(m.revision)}`)}`;
-        const blocked = tombSet.has(wholeTomb) || tombSet.has(revTomb);
+        const blocked = tombSet.has(`${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}`)}`) || tombSet.has(`${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}|r${Number(m.revision)}`)}`);
         if (blocked) suppressedTombstones += 1;
         store.db.prepare('INSERT OR REPLACE INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(String(m.memory_id), Number(m.revision), String(m.owner_id), String(m.kind), String(m.subject_key), String(m.subject), blocked ? '[deleted]' : String(m.value), String(m.applies_to), String(m.basis), blocked ? 'withdrawn' : String(m.status), String(m.generator_version), String(m.valid_from), m.valid_to as string | null, String(m.recorded_at), Number(m.seq), String(m.source_event_ids_json), String(m.artifact_ids_json));
       }
+      for (const cst of readJsonl<Record<string, unknown>>(path.join(resolved, 'constraints.jsonl'))) {
+        const blocked = deletedEventIds.has(String(cst.source_event_id));
+        store.db.prepare('INSERT OR REPLACE INTO constraints VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(String(cst.constraint_id), String(cst.owner_id), String(cst.source_event_id), cst.origin_work_id as string | null, String(cst.applies_to), String(cst.action_key), String(cst.polarity), blocked ? '[deleted]' : String(cst.summary), blocked ? 'withdrawn' : String(cst.status), Number(cst.version), Number(cst.seq), String(cst.occurred_at), String(cst.recorded_at));
+      }
       for (const r of readJsonl<Record<string, unknown>>(path.join(resolved, 'relations.jsonl'))) {
         store.db.prepare('INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .run(String(r.owner_id), String(r.from_kind), String(r.from_id), String(r.type), String(r.to_kind), String(r.to_id), String(r.created_at));
+      }
+      for (const g of readJsonl<Record<string, unknown>>(path.join(resolved, 'gaps.jsonl'))) {
+        if (String(g.status) !== 'pending') continue;
+        if (String(g.from_kind) === 'event' && deletedEventIds.has(String(g.from_id))) continue;
+        store.db.prepare('INSERT INTO pending_relations (owner_id, from_kind, from_id, type, target_source_id, target_source_event_id, created_at, expires_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(String(g.owner_id), String(g.from_kind), String(g.from_id), String(g.type), String(g.target_source_id), String(g.target_source_event_id), String(g.created_at), String(g.expires_at), 'pending');
       }
       for (const c of readJsonl<Record<string, unknown>>(path.join(resolved, 'changes.jsonl'))) {
         store.db.prepare('INSERT OR REPLACE INTO changes VALUES (?, ?, ?, ?, ?, ?, ?, ?)')

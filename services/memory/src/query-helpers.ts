@@ -1,7 +1,7 @@
 import type { MemoryCoreStore } from './store.js';
 import { sha256Hex, stableStringify } from './tokenizer.js';
 import {
-  type AuthContext, type EngineState, type EntityKind, type EventRecord,
+  type AuthContext, type ConstraintRecord, type EngineState, type EntityKind, type EventRecord,
   MemoryError, type MemoryRecord, type RecallItem, type TimelineRequest,
 } from './types.js';
 
@@ -71,6 +71,14 @@ export function memoryToItem(m: MemoryRecord, source: RecallItem['source']): Rec
     targetKind: 'memory', id: m.memoryId, revision: m.revision, kind: m.kind,
     text: `${m.subject}: ${m.value}`, basis: m.basis, historicalOnly: false,
     sourceEventIds: m.sourceEventIds, artifactIds: m.artifactIds, occurredAt: m.validFrom, source,
+  };
+}
+
+export function constraintToItem(c: ConstraintRecord): RecallItem {
+  return {
+    targetKind: 'memory', id: c.constraintId, revision: c.version, kind: 'constraint',
+    text: `[生效动作限制 v${c.version}] ${c.summary}`, basis: 'user_explicit', historicalOnly: false,
+    sourceEventIds: [], artifactIds: [], occurredAt: c.occurredAt, source: 'primary',
   };
 }
 

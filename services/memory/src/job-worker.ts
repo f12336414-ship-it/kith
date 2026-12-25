@@ -177,9 +177,8 @@ export class MemoryJobWorker {
     ).get(ownerId) as { min_seq: number | null };
     const safeCap = unfinished.min_seq !== null ? Math.max(0, Number(unfinished.min_seq) - 1) : committedSeq;
     const nextIndexed = Math.max(state.indexedThrough, Math.min(committedSeq, safeCap));
-    const nextExtracted = Math.max(state.extractedThrough, Math.min(committedSeq, safeCap));
-    if (nextIndexed !== state.indexedThrough || nextExtracted !== state.extractedThrough) {
-      this.store.setEngineState(ownerId, { indexedThrough: nextIndexed, extractedThrough: nextExtracted });
+    if (nextIndexed !== state.indexedThrough) {
+      this.store.setEngineState(ownerId, { indexedThrough: nextIndexed });
     }
   }
 
@@ -209,7 +208,7 @@ export class MemoryJobWorker {
              ))
            )`
       ).run(new Date().toISOString(), ownerId, cutoffIso, snapshotSeq, snapshotSeq);
-      this.store.setEngineState(ownerId, { engineStatus: 'ok', indexedThrough: snapshotSeq, extractedThrough: snapshotSeq });
+      this.store.setEngineState(ownerId, { engineStatus: 'ok', indexedThrough: snapshotSeq });
       this.store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)').run(ownerId, 'sidecar_rebuilt', JSON.stringify({ rebuiltCount, snapshotSeq }), new Date().toISOString());
     });
     return { rebuiltCount, engineStatus: 'ok' };

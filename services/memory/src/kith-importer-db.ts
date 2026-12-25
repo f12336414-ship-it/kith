@@ -41,7 +41,7 @@ function loadOutboxPayloads(db: DatabaseSync, tables: Set<string>): Map<string, 
   for (const r of db.prepare('SELECT source_event_id, payload_json FROM memory_outbox').all() as Array<Record<string, unknown>>) {
     const key = optStr(r.source_event_id);
     const parsed = safeJsonParse(r.payload_json);
-    if (key && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    if (key && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof (parsed as Record<string, unknown>).body === 'string') {
       map.set(key, parsed as EventInput);
     }
   }

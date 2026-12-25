@@ -175,11 +175,29 @@ CREATE TABLE IF NOT EXISTS audit_log (
   recorded_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS constraints (
+  constraint_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  source_event_id TEXT NOT NULL,
+  origin_work_id TEXT,
+  applies_to TEXT NOT NULL,
+  action_key TEXT NOT NULL,
+  polarity TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  version INTEGER NOT NULL DEFAULT 1,
+  seq INTEGER NOT NULL,
+  occurred_at TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  FOREIGN KEY (owner_id) REFERENCES owners(owner_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_owner_occurred ON events(owner_id, occurred_at, event_id);
 CREATE INDEX IF NOT EXISTS idx_events_owner_seq ON events(owner_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_owner_source_key ON events(owner_id, source_id, source_event_id);
 CREATE INDEX IF NOT EXISTS idx_memories_owner_status ON memories(owner_id, status, applies_to);
 CREATE INDEX IF NOT EXISTS idx_memories_owner_subject ON memories(owner_id, subject_key, revision);
+CREATE INDEX IF NOT EXISTS idx_constraints_owner_scope ON constraints(owner_id, status, applies_to, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_relations_from ON relations(owner_id, from_kind, from_id);
 CREATE INDEX IF NOT EXISTS idx_relations_to ON relations(owner_id, to_kind, to_id);
 CREATE INDEX IF NOT EXISTS idx_pending_rel_target ON pending_relations(owner_id, status, target_source_id, target_source_event_id);

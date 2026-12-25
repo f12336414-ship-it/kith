@@ -190,6 +190,48 @@ test('Playbook lifecycle events: excluded from active workers, historical_only f
   }
 });
 
+test('Persistent action constraints: Main ban propagates to workstream without leaking private chatter and suppresses raw permissive events', () => {
+  const dir = tmpDir('kith-mem-cst-');
+  const store = new MemoryCoreStore(dir);
+  const query = new MemoryQueryEngine(store);
+  const owner = 'owner_cst';
+  try {
+    store.registerWork(owner, 'work_csdn_ops', 'csdn-ops', 'CSDN');
+    const [allowEv] = store.appendEvents(owner, 'kith', [{
+      sourceEventId: 'm:allow', kind: 'chat.user', actor: 'user',
+      body: 'CSDN 允许自动发布', occurredAt: '2026-12-01T00:00:00.000Z', context: { workId: 'work_csdn_ops' },
+    }]);
+    store.createMemory(owner, {
+      memoryId: 'mem_csdn_allow', kind: 'preference', subjectKey: 'csdn:auto',
+      subject: 'CSDN 策略', value: '允许自动发布', appliesTo: 'work_csdn_ops',
+      basis: 'user_explicit', generatorVersion: 'v1', validFrom: '2026-12-01T00:00:00.000Z', sourceEventIds: [allowEv.eventId],
+    });
+    const [banEv] = store.appendEvents(owner, 'kith', [{
+      sourceEventId: 'm:ban', kind: 'chat.user', actor: 'user',
+      body: '私人备注PRIVATE_XYZ，以后 CSDN 不要自动发布', occurredAt: '2026-12-02T00:00:00.000Z', context: { workId: 'main' },
+    }]);
+    // Even after indexedThrough advances to committedSeq, the constraint stays enforced!
+    store.setEngineState(owner, { indexedThrough: store.currentSeq(owner), engineStatus: 'ok' });
+
+    const workerAuth = { ownerId: owner, role: 'work-scoped-reader', workId: 'work_csdn_ops' };
+    const res = query.recall({ query: '自动发布', workHint: 'work_csdn_ops' }, workerAuth);
+    assert.equal(res.items.some((i) => i.id === 'mem_csdn_allow'), false);
+    assert.equal(res.items.some((i) => i.targetKind === 'event' && i.text.includes('允许自动发布')), false);
+    assert.equal(res.recentUnextractedEvents.some((i) => i.text.includes('允许自动发布')), false, 'must suppress stale permissive event in recentUnextractedEvents too');
+    assert.ok(res.activeConstraints.some((c) => c.text.includes('不要自动发布')));
+    assert.equal(res.activeConstraints.some((c) => c.text.includes('PRIVATE_XYZ')), false, 'must strip unrelated private chatter');
+    assert.deepEqual(res.activeConstraints[0].sourceEventIds, [], 'must not leak private Main event ID');
+
+    // Forgetting the directive event withdraws its materialized constraint.
+    store.forgetSource(owner, { targetKind: 'event', targetId: banEv.eventId, operationId: 'op_fg_cst' });
+    const afterForget = query.recall({ query: '自动发布', workHint: 'work_csdn_ops' }, workerAuth);
+    assert.equal(afterForget.activeConstraints.length, 0);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Scope isolation (P0 #1): work-scoped-reader cannot read main or NULL workId events', () => {
   const dir = tmpDir('kith-mem-scope-');
   const store = new MemoryCoreStore(dir);

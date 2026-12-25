@@ -1,7 +1,8 @@
-import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap } from './directives.js';
+import { constraintConflictsWithStatement, listApplicableActiveConstraints } from './constraints.js';
+import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
 import {
   applyBudget, canReadArtifact, canReadEvent, canReadWork,
-  computeTimelineFilterHash, decodeTimelineCursor, encodeTimelineCursor,
+  computeTimelineFilterHash, constraintToItem, decodeTimelineCursor, encodeTimelineCursor,
   eventToItem, isPlaybookKind, lifecycleStatusForKind, memoryToItem,
   type ReflectRequest, type ReflectResponse,
   safeFtsEventsQuery, safeFtsMemoriesQuery, synthesizeLocalReflection, traceProvenanceFromStore,
@@ -32,7 +33,7 @@ export class MemoryQueryEngine {
     const engineStatus = indexLagSeq > 0 && state.engineStatus === 'ok' ? 'lagging' : state.engineStatus;
     if (auth.restrictedNoPrivate) {
       return {
-        items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [],
+        items: [], activeConstraints: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [],
         committedSeq, indexedThrough: state.indexedThrough, extractedThrough: state.extractedThrough,
         indexLagSeq, tailScanned: true, engineStatus, degraded,
       };
@@ -43,12 +44,12 @@ export class MemoryQueryEngine {
     const limit = Math.max(1, Math.min(20, Math.trunc(req.limit ?? 5)));
     const maxChars = Math.max(100, Math.min(16_000, Math.trunc(req.maxChars ?? 1200)));
     const seen = new Set<string>();
-    const collected: Array<{ item: RecallItem; memory?: MemoryRecord }> = [];
-    const push = (item: RecallItem, memory?: MemoryRecord) => {
+    const collected: Array<{ item: RecallItem; memory?: MemoryRecord; event?: EventRecord }> = [];
+    const push = (item: RecallItem, memory?: MemoryRecord, event?: EventRecord) => {
       const k = `${item.targetKind}:${item.id}:${item.revision ?? 0}`;
       if (seen.has(k)) return;
       seen.add(k);
-      collected.push({ item, memory });
+      collected.push({ item, memory, event });
     };
     const matchesMemoryTemporal = (m: MemoryRecord): boolean => {
       if (req.asOf) return m.validFrom <= req.asOf && (!m.validTo || m.validTo > req.asOf) && (!req.knownAt || m.recordedAt <= req.knownAt) && m.status !== 'withdrawn';
@@ -66,7 +67,7 @@ export class MemoryQueryEngine {
           if (!ev || ev.deletedAt || !ev.body || (!allowPlaybooks && isPlaybookKind(ev.kind))) continue;
           if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
           if (workHint && ev.context?.workId !== workHint && !auth.grantedEventIds?.includes(ev.eventId)) continue;
-          push(eventToItem(ev, 'sidecar'));
+          push(eventToItem(ev, 'sidecar'), undefined, ev);
         }
       }
     }
@@ -84,23 +85,45 @@ export class MemoryQueryEngine {
         if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
         if (workHint && ev.context?.workId !== workHint && !auth.grantedEventIds?.includes(ev.eventId)) continue;
         if (!matchesExactQueryTerms(ev.body, req.query)) continue;
-        push(eventToItem(ev, ev.seq > state.indexedThrough ? 'tail_fts' : 'primary'));
+        push(eventToItem(ev, ev.seq > state.indexedThrough ? 'tail_fts' : 'primary'), undefined, ev);
       }
     }
 
-    const { recentUnextractedEvents, activeDirectives } = this.collectUnextractedTail(ownerId, state.extractedThrough, committedSeq, auth, workHint);
+    const activeConstraints = listApplicableActiveConstraints(this.store, ownerId, auth, workHint);
+    const forbidConstraints = activeConstraints.filter((c) => c.polarity === 'forbid');
+    const { recentUnextractedEvents: rawUnextracted, activeDirectives } = this.collectUnextractedTail(ownerId, state.extractedThrough, committedSeq, auth, workHint);
+    const isSuppressedEvent = (ev: EventRecord): boolean => {
+      if (!ev.body || !isPermissiveStatement(ev.body)) return false;
+      const evScope = ev.context?.workId ?? 'global';
+      if (forbidConstraints.some((c) => constraintConflictsWithStatement(c, evScope, ev.seq, ev.body!))) return true;
+      const evTokens = extractTopicTokens(ev.body);
+      return activeDirectives.some((d) => d.seq > ev.seq && scopesCompatible(d.context?.workId, evScope) && isRestrictiveDirective(d.body ?? '') && hasTopicOverlap(extractTopicTokens(d.body ?? ''), evTokens));
+    };
+    const recentUnextractedEvents = req.asOf ? rawUnextracted : rawUnextracted.filter((it) => {
+      if (!isPermissiveStatement(it.text)) return true;
+      const ev = this.store.getEventById(ownerId, it.id);
+      return ev ? !isSuppressedEvent(ev) : true;
+    });
     const suppressedStaleMemoryIds: string[] = [];
     const filteredItems: RecallItem[] = [];
     for (const entry of collected) {
-      if (entry.memory && !req.asOf && activeDirectives.some((d) => directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.seq, entry.memory!))) {
-        suppressedStaleMemoryIds.push(entry.memory.memoryId);
+      if (entry.memory && !req.asOf) {
+        const memText = `${entry.memory.subject} ${entry.memory.value}`;
+        const hitConstraint = forbidConstraints.some((c) => constraintConflictsWithStatement(c, entry.memory!.appliesTo, entry.memory!.seq, memText));
+        const hitDirective = activeDirectives.some((d) => directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.seq, entry.memory!));
+        if (hitConstraint || hitDirective) { suppressedStaleMemoryIds.push(entry.memory.memoryId); continue; }
+      }
+      if (entry.event && !req.asOf && isSuppressedEvent(entry.event)) {
+        suppressedStaleMemoryIds.push(entry.event.eventId);
         continue;
       }
       filteredItems.push(entry.item);
     }
 
     return {
-      items: applyBudget(filteredItems, limit, maxChars), recentUnextractedEvents, suppressedStaleMemoryIds,
+      items: applyBudget(filteredItems, limit, maxChars),
+      activeConstraints: forbidConstraints.map(constraintToItem),
+      recentUnextractedEvents, suppressedStaleMemoryIds,
       committedSeq, indexedThrough: state.indexedThrough, extractedThrough: state.extractedThrough,
       indexLagSeq, tailScanned, engineStatus, degraded,
     };

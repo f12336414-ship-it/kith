@@ -297,7 +297,7 @@ test('Job worker monotonic watermarks, dead-letter isolation, and Hindsight resi
     assert.equal(t1.retried, 1);
     const stMid = store.getEngineState(owner);
     assert.equal(stMid.indexedThrough, e1.seq, 'must NOT skip failed seq 2');
-    assert.equal(stMid.extractedThrough, e1.seq, 'must NOT skip failed seq 2');
+    assert.equal(stMid.extractedThrough, 0, 'indexing alone must NOT advance extractedThrough');
 
     // Recover seq 2 and tick in future past backoff.
     failEventId = null;
@@ -305,7 +305,7 @@ test('Job worker monotonic watermarks, dead-letter isolation, and Hindsight resi
     const t2 = await flakyWorker.tick(future);
     assert.equal(t2.completed, 1);
     assert.equal(store.getEngineState(owner).indexedThrough, e3.seq);
-    assert.equal(store.getEngineState(owner).extractedThrough, e3.seq);
+    assert.equal(store.getEngineState(owner).extractedThrough, 0, 'indexing alone must NOT advance extractedThrough');
 
     // Dead-letter isolation after maxAttempts.
     const [e4] = store.appendEvents(owner, 'kith_1', [
@@ -388,6 +388,25 @@ test('Job worker monotonic watermarks, dead-letter isolation, and Hindsight resi
     const dirRecall = query.recall({ query: '自动发布' }, { ownerId: dirOwner, role: 'supervisor-reader' });
     assert.ok(dirRecall.suppressedStaleMemoryIds.includes(permMem.memoryId));
     assert.equal(dirRecall.items.some((i) => i.id === permMem.memoryId), false);
+
+    // Part C2: MCP memory_recall invokes sidecar.recall when sidecar is configured and healthy.
+    let sidecarCalls = 0;
+    const { buildMcpTools } = await import('../dist/mcp-tools.js');
+    const recallTools = buildMcpTools({
+      store,
+      query,
+      sidecar: {
+        name: 'probe',
+        async ingest() { return { docId: 'x' }; },
+        async recall() { sidecarCalls += 1; return []; },
+        async reflect() { return null; },
+        async remove() {},
+        async verifyRemoval() { return { clean: true, residualIds: [] }; },
+        async rebuildBank() { return { rebuiltCount: 0 }; },
+      },
+    });
+    await recallTools.find((t) => t.name === 'memory_recall').run({ query: '自动发布' }, { ownerId: dirOwner, role: 'supervisor-reader' });
+    assert.equal(sidecarCalls, 1, 'MCP memory_recall must invoke sidecar.recall');
 
     // Part D (P2 #8): rebuildSidecarBank captures snapshotSeq before scanning so mid-rebuild events are not skipped.
     const raceOwner = 'owner_rebuild_race';

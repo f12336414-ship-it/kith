@@ -1,84 +1,23 @@
-import { createHash } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import type {
-  MemoryArtifactCategory, MemoryEventBatchItem, MemoryOutboxArtifactRef, MemoryOutboxEntityKind,
-  MemoryOutboxItem, MemoryOutboxRepo, MemoryOutboxStatus, MemorySyncStats, PlaybookTransitionEvent, PlaybookTransitionType,
+  MemoryEventBatchItem, MemoryOutboxArtifactRef, MemoryOutboxEntityKind,
+  MemoryOutboxItem, MemoryOutboxRepo, MemoryOutboxStatus, MemorySyncStats,
+  PlaybookTransitionEvent, PlaybookTransitionType,
 } from '../../contracts/memory-service-ports.js';
 import type { MissionNodeRecord, MissionRecord } from '../../contracts/mission-types.js';
 import type { ChatMessage, LessonRecord, TaskRecord } from '../../contracts/types.js';
+import { classifyArtifactCategory, extractArtifactRefs } from './sqlite-memory-artifacts.js';
 
-const EPHEMERAL_RE = /(?:^|[\s._/-])(?:qr|qrcode|login|captcha|screenshot)(?:[\s._/-]|$)/i;
-const ARTIFACT_LINK_RE = /\/api\/artifacts\?[^)\s"']*path=([^&\s)"'#]+)/gi;
+export { classifyArtifactCategory, extractArtifactRefs };
+
 const DEFAULT_CURSOR_KEY = 'changes_seq';
 const CLAIM_LEASE_MS = 5 * 60_000;
-const EXT_MIME: Record<string, string> = {
-  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
-  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
-  '.pdf': 'application/pdf', '.md': 'text/markdown', '.txt': 'text/plain', '.json': 'application/json',
-  '.csv': 'text/csv', '.log': 'text/plain',
-};
+const enabledProviders = new WeakMap<DatabaseSync, () => boolean>();
 
-export function classifyArtifactCategory(relPath: string, hint: 'user_attachment' | 'deliverable' = 'deliverable'): MemoryArtifactCategory {
-  const norm = relPath.replace(/\\/g, '/');
-  return EPHEMERAL_RE.test(norm) || EPHEMERAL_RE.test(path.basename(norm)) ? 'ephemeral_ui' : hint;
-}
-
-function safeResolveWorkspaceFile(workspaceDir: string, rawRelPath: string): { abs: string; rel: string } | null {
-  try {
-    const cleaned = decodeURIComponent(rawRelPath).replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!cleaned || cleaned.includes('\0') || path.isAbsolute(cleaned)) return null;
-    const rootAbs = path.resolve(workspaceDir);
-    if (!fs.existsSync(rootAbs) || fs.lstatSync(rootAbs).isSymbolicLink()) return null;
-    const candidate = path.resolve(rootAbs, cleaned);
-    if (!candidate.startsWith(rootAbs + path.sep)) return null;
-    const stat = fs.lstatSync(candidate, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) return null;
-    const rootReal = fs.realpathSync(rootAbs);
-    const fileReal = fs.realpathSync(candidate);
-    const relReal = path.relative(rootReal, fileReal);
-    if (path.isAbsolute(relReal) || relReal === '..' || relReal.startsWith('..' + path.sep)) return null;
-    return { abs: fileReal, rel: relReal.split(path.sep).join('/') };
-  } catch {
-    return null;
-  }
-}
-
-export function extractArtifactRefs(
-  workspaceDir: string | undefined,
-  opts: { artifactPath?: string; text?: string; defaultCategory?: 'user_attachment' | 'deliverable' }
-): MemoryOutboxArtifactRef[] {
-  if (!workspaceDir) return [];
-  const candidates = new Set<string>();
-  if (opts.artifactPath?.trim()) candidates.add(opts.artifactPath.trim());
-  if (opts.text) {
-    ARTIFACT_LINK_RE.lastIndex = 0;
-    for (let m: RegExpExecArray | null; (m = ARTIFACT_LINK_RE.exec(opts.text)) !== null;) {
-      if (m[1]) candidates.add(m[1]);
-    }
-  }
-  const refs: MemoryOutboxArtifactRef[] = [];
-  const seenDigests = new Set<string>();
-  for (const raw of candidates) {
-    const category = classifyArtifactCategory(raw, opts.defaultCategory ?? 'deliverable');
-    if (category === 'ephemeral_ui') continue;
-    const resolved = safeResolveWorkspaceFile(workspaceDir, raw);
-    if (!resolved || classifyArtifactCategory(resolved.rel, category) === 'ephemeral_ui') continue;
-    try {
-      const st = fs.statSync(resolved.abs);
-      const mediaType = EXT_MIME[path.extname(resolved.abs).toLowerCase()] ?? 'application/octet-stream';
-      const maxBytes = mediaType.startsWith('video/') ? 100 * 1024 * 1024 : 10 * 1024 * 1024;
-      if (st.size > maxBytes) continue;
-      const data = fs.readFileSync(resolved.abs);
-      const digest = createHash('sha256').update(data).digest('hex');
-      if (seenDigests.has(digest)) continue;
-      seenDigests.add(digest);
-      refs.push({ relPath: resolved.rel, digest, bytes: data.byteLength, mediaType, filename: path.basename(resolved.rel), category });
-    } catch {}
-  }
-  return refs;
+export function isOutboxCaptureEnabled(db: DatabaseSync): boolean {
+  const provider = enabledProviders.get(db);
+  return provider ? Boolean(provider()) : true;
 }
 
 function resolveWorkIdInTx(db: DatabaseSync, scopeId?: string): string | undefined {
@@ -98,13 +37,30 @@ function insertOutboxInTx(
   attachments: MemoryOutboxArtifactRef[] = [],
   createdAt = new Date().toISOString()
 ): void {
+  if (!isOutboxCaptureEnabled(db)) return;
   db.prepare(
     `INSERT OR IGNORE INTO memory_outbox (source_event_id, entity_kind, entity_id, payload_json, attachments_json, status, attempts, last_error, next_retry_at, created_at, acked_at)
      VALUES (?, ?, ?, ?, ?, 'pending', 0, NULL, NULL, ?, NULL)`
   ).run(payload.sourceEventId, entityKind, entityId, JSON.stringify(payload), JSON.stringify(attachments), createdAt);
 }
 
+export function scrubAckedPayloadJson(raw: string): string {
+  try {
+    const p = JSON.parse(raw) as Record<string, unknown>;
+    return JSON.stringify({
+      sourceEventId: p.sourceEventId,
+      kind: p.kind,
+      actor: p.actor,
+      occurredAt: p.occurredAt,
+      scrubbed: true,
+    });
+  } catch {
+    return JSON.stringify({ scrubbed: true });
+  }
+}
+
 export function enqueueMessageOutboxInTx(db: DatabaseSync, message: ChatMessage, workspaceDir?: string): void {
+  if (!isOutboxCaptureEnabled(db)) return;
   const scopeId = message.scopeId?.trim() || 'main';
   const workId = resolveWorkIdInTx(db, scopeId);
   const attachments = extractArtifactRefs(workspaceDir, {
@@ -129,6 +85,7 @@ export function enqueueTaskOutboxInTx(
   eventKind: 'created' | 'receipt' | 'status',
   opts?: { workspaceDir?: string; rawOutput?: string; occurredAt?: string }
 ): void {
+  if (!isOutboxCaptureEnabled(db)) return;
   const occurredAt = opts?.occurredAt ?? task.updatedAt ?? new Date().toISOString();
   const suffix = eventKind === 'status' ? `status:${task.status}` : eventKind;
   const workId = resolveWorkIdInTx(db, task.scopeId);
@@ -157,6 +114,7 @@ export function enqueueMissionOutboxInTx(
   db: DatabaseSync,
   mission: Pick<MissionRecord, 'id' | 'title' | 'goal' | 'originScopeId' | 'status' | 'summary' | 'failureReason' | 'updatedAt'>
 ): void {
+  if (!isOutboxCaptureEnabled(db)) return;
   const occurredAt = mission.updatedAt || new Date().toISOString();
   const workId = resolveWorkIdInTx(db, mission.originScopeId);
   insertOutboxInTx(db, 'mission', mission.id, {
@@ -172,6 +130,7 @@ export function enqueueMissionNodeOutboxInTx(
   node: Pick<MissionNodeRecord, 'id' | 'missionId' | 'nodeKey' | 'title' | 'status' | 'taskId' | 'attempt' | 'outputSummary' | 'outputArtifacts' | 'errorMessage' | 'updatedAt'>,
   workspaceDir?: string
 ): void {
+  if (!isOutboxCaptureEnabled(db)) return;
   const occurredAt = node.updatedAt || new Date().toISOString();
   const attachments = node.outputArtifacts.flatMap((p) => extractArtifactRefs(workspaceDir, { artifactPath: p, defaultCategory: 'deliverable' }));
   insertOutboxInTx(db, 'mission_node', node.id, {
@@ -188,6 +147,7 @@ export function enqueuePlaybookOutboxInTx(
   transition: PlaybookTransitionType,
   extra?: { outcome?: 'win' | 'fail' | 'neutral'; note?: string; occurredAt?: string }
 ): void {
+  if (!isOutboxCaptureEnabled(db)) return;
   const version = Math.max(1, lesson.version ?? 1);
   const occurredAt = extra?.occurredAt ?? lesson.updatedAt ?? new Date().toISOString();
   const workId = resolveWorkIdInTx(db, lesson.scope);
@@ -224,6 +184,10 @@ function mapOutboxRow(r: Record<string, unknown>): MemoryOutboxItem {
 export class SqliteMemoryOutbox implements MemoryOutboxRepo {
   constructor(private readonly db: DatabaseSync, readonly workspaceDir?: string) {}
 
+  setEnabledProvider(fn: () => boolean): void {
+    enabledProviders.set(this.db, fn);
+  }
+
   claimPending(limit = 50, nowIso = new Date().toISOString()): MemoryOutboxItem[] {
     const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
     const leaseUntil = new Date(Date.parse(nowIso) + CLAIM_LEASE_MS).toISOString();
@@ -246,8 +210,21 @@ export class SqliteMemoryOutbox implements MemoryOutboxRepo {
   }
 
   markAcked(ids: readonly number[], ackedAt = new Date().toISOString()): void {
-    const stmt = this.db.prepare("UPDATE memory_outbox SET status = 'acked', acked_at = ?, last_error = NULL, next_retry_at = NULL WHERE id = ?");
-    for (const id of ids) stmt.run(ackedAt, id);
+    const getRow = this.db.prepare('SELECT entity_kind, payload_json FROM memory_outbox WHERE id = ?');
+    const updScrub = this.db.prepare(
+      "UPDATE memory_outbox SET status = 'acked', acked_at = ?, last_error = NULL, next_retry_at = NULL, payload_json = ?, attachments_json = '[]' WHERE id = ?"
+    );
+    const updKeep = this.db.prepare(
+      "UPDATE memory_outbox SET status = 'acked', acked_at = ?, last_error = NULL, next_retry_at = NULL WHERE id = ?"
+    );
+    for (const id of ids) {
+      const row = getRow.get(id) as { entity_kind?: string; payload_json?: string } | undefined;
+      if (row && row.entity_kind !== 'playbook' && typeof row.payload_json === 'string') {
+        updScrub.run(ackedAt, scrubAckedPayloadJson(row.payload_json), id);
+      } else {
+        updKeep.run(ackedAt, id);
+      }
+    }
   }
 
   markConflict(id: number, error: string): void {

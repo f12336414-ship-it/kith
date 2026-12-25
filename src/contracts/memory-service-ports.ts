@@ -44,6 +44,7 @@ export interface MemoryEventBatchItem {
   occurredTz?: string;
   context?: MemoryOutboxEventContext;
   relations?: MemoryOutboxRelationRef[];
+  artifactDigests?: string[];
   metadata?: Record<string, unknown>;
 }
 
@@ -80,6 +81,7 @@ export interface MemoryOutboxRepo {
   getCursor(key?: string): number;
   setCursor(seq: number, key?: string): void;
   hasUnackedForEntity(entityKind: MemoryOutboxEntityKind, entityId: string): boolean;
+  setEnabledProvider?(fn: () => boolean): void;
 }
 
 export interface MemoryChangeEvent {
@@ -95,7 +97,7 @@ export interface MemoryChangeEvent {
 
 export interface MemoryAppendResultDto {
   sourceEventId: string;
-  status: 'inserted' | 'deduplicated' | 'conflict' | 'tombstoned';
+  status: 'inserted' | 'deduplicated' | 'conflict' | 'tombstoned' | 'missing_artifact';
   eventId?: string;
   seq?: number;
   error?: string;
@@ -124,7 +126,7 @@ export interface MemoryRecallItemDto {
 }
 
 export interface MemoryRecallResultDto {
-  items: MemoryRecallItemDto[]; recentUnextractedEvents: MemoryRecallItemDto[]; suppressedStaleMemoryIds: string[];
+  items: MemoryRecallItemDto[]; activeConstraints?: MemoryRecallItemDto[]; recentUnextractedEvents: MemoryRecallItemDto[]; suppressedStaleMemoryIds: string[];
   committedSeq: number; indexedThrough: number; extractedThrough: number; indexLagSeq: number;
   tailScanned: boolean; engineStatus: string; degraded: boolean;
 }

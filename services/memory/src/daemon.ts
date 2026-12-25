@@ -4,6 +4,7 @@ import type http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { exportTombstoneCheckpoint } from './archive-helpers.js';
 import { AuthStore } from './auth-store.js';
 import { MemoryJobWorker } from './job-worker.js';
 import { MemoryQueryEngine } from './query.js';
@@ -110,7 +111,11 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
       pollIntervalMs: opts.pollIntervalMs,
     });
 
-    const backupTombstones = (): number => writeTombstoneBackupAtomic(store!, tombstoneBackupPath);
+    const backupTombstones = (): number => {
+      const count = writeTombstoneBackupAtomic(store!, tombstoneBackupPath);
+      exportTombstoneCheckpoint(store!, `${tombstoneBackupPath}.checkpoint.json`);
+      return count;
+    };
     server = createMemoryHttpServer({
       store,
       query,

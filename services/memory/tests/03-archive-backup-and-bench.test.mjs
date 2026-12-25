@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { exportArchive, importArchive, verifyArchive } from '../dist/archive.js';
+import { exportArchive, exportTombstoneCheckpoint, exportTombstoneLog, importArchive, verifyArchive } from '../dist/archive.js';
 import { MemoryQueryEngine } from '../dist/query.js';
 import { MemoryCoreStore } from '../dist/store.js';
 import { sha256Hex } from '../dist/tokenizer.js';
@@ -137,6 +137,73 @@ test('Double roundtrip archive integrity, clean snapshot.db, tamper detection, a
   } finally {
     store1.close();
     for (const d of [dir1, arc1, dir2, arc2]) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('Re-export removes deleted blobs, rejects stray blobs & non-archive dirs, restores pending_relations, and verifies tombstone checkpoint freshness', async () => {
+  const dir = tmpDir('kith-mem-exp-');
+  const reused = tmpDir('kith-mem-reused-');
+  const nonEmpty = tmpDir('kith-mem-nonempty-');
+  const restoredDir = tmpDir('kith-mem-res-');
+  const logs = tmpDir('kith-mem-logs-');
+  const store = new MemoryCoreStore(dir);
+  try {
+    fs.writeFileSync(path.join(nonEmpty, 'user-note.txt'), 'keep me', 'utf8');
+    await assert.rejects(() => exportArchive(store, nonEmpty), (err) => err.code === 'EXPORT_DIR_NOT_EMPTY');
+    assert.equal(fs.readFileSync(path.join(nonEmpty, 'user-note.txt'), 'utf8'), 'keep me');
+
+    const payload = Buffer.from('DELETE_ME_BLOB');
+    const digest = sha256Hex(payload);
+    store.blobs.putBuffer(digest, payload);
+    const art = store.registerArtifact('o', { digest, bytes: payload.length, mediaType: 'text/plain', filename: 'a.txt', category: 'user_attachment' });
+    const [e1] = store.appendEvents('o', 's', [
+      { sourceEventId: 'm1', kind: 'chat.user', actor: 'user', body: 'with blob', occurredAt: '2026-01-01T00:00:00Z', relations: [{ type: 'references', toKind: 'artifact', toId: art.artifactId }] },
+      { sourceEventId: 'child', kind: 'chat.user', actor: 'user', body: 'pending child', occurredAt: '2026-01-01T00:01:00Z', relations: [{ type: 'derived_from', toKind: 'event', targetSourceId: 's', targetSourceEventId: 'late_parent' }] },
+    ]);
+    const origArc = tmpDir('kith-mem-orig-');
+    try {
+      await exportArchive(store, origArc);
+      await exportArchive(store, reused);
+      const staleLog = path.join(logs, 'stale.jsonl');
+      exportTombstoneLog(store, staleLog);
+
+      store.forgetSource('o', { targetKind: 'event', targetId: e1.eventId, operationId: 'op_del_blob' });
+      const latestLog = path.join(logs, 'latest.jsonl');
+      const latestCp = path.join(logs, 'latest.checkpoint.json');
+      exportTombstoneLog(store, latestLog);
+      exportTombstoneCheckpoint(store, latestCp);
+
+      // Re-export to same archive directory must purge deleted blob cleanly.
+      await exportArchive(store, reused);
+      assert.equal(fs.existsSync(path.join(reused, 'blobs', digest.slice(0, 2), digest)), false);
+      assert.equal(verifyArchive(reused).ok, true);
+
+      // Stray unlisted blob fails verifyArchive.
+      const strayDir = path.join(reused, 'blobs', 'ab');
+      fs.mkdirSync(strayDir, { recursive: true });
+      fs.writeFileSync(path.join(strayDir, 'ab' + '0'.repeat(62)), 'stray');
+      const strayCheck = verifyArchive(reused);
+      assert.equal(strayCheck.ok, false);
+      assert.ok(strayCheck.errors.some((e) => e.includes('Unlisted extra blob')));
+
+      // Stale tombstone log fails when freshness checkpoint is supplied.
+      assert.throws(
+        () => importArchive(origArc, restoredDir, { tombstoneLogPath: staleLog, tombstoneCheckpointPath: latestCp }),
+        (err) => err.code === 'TOMBSTONE_LOG_STALE'
+      );
+
+      // Latest log + checkpoint restores pending_relations so late_parent resolves!
+      importArchive(origArc, restoredDir, { tombstoneLogPath: latestLog, tombstoneCheckpointPath: latestCp });
+      const restored = new MemoryCoreStore(restoredDir);
+      try {
+        assert.equal(Number(restored.db.prepare("SELECT COUNT(*) AS c FROM pending_relations WHERE status = 'pending'").get().c), 1);
+        restored.appendEvents('o', 's', [{ sourceEventId: 'late_parent', kind: 'chat.user', actor: 'user', body: 'parent arrived', occurredAt: '2026-01-01T00:02:00Z' }]);
+        assert.equal(Number(restored.db.prepare("SELECT COUNT(*) AS c FROM relations WHERE type = 'derived_from'").get().c), 1);
+      } finally { restored.close(); }
+    } finally { fs.rmSync(origArc, { recursive: true, force: true }); }
+  } finally {
+    store.close();
+    for (const d of [dir, reused, nonEmpty, restoredDir, logs]) fs.rmSync(d, { recursive: true, force: true });
   }
 });
 

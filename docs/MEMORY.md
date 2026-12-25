@@ -267,16 +267,17 @@ snapshot.db          已剔除 FTS5/jobs 的干净同 seq 只读镜像
 
 | 阶段 | 状态 | 交付与验收指标 |
 | --- | --- | --- |
-| **1. 数据可带走** | **已实现并验证 ✅** | [`services/memory/`](../services/memory/) 16/16 自动化测试通过：§1 因果追溯、零扩展中文 FTS5（连续短语精校，`p50~0.6ms / p95~1.5ms`）、WAL 写入（单条 ~3.4k ev/s、批 ~16.7k ev/s）、100 次幂等重放、乱序 `pending_relations`、WAL 裸拷丢数据实证 vs Online Backup 保全、双往返归档、删除 `snapshot.db` 仍可由 JSONL 恢复、默认 fail-closed 墓碑恢复、修订级/整条级墓碑级联删除（不误伤保留的更新修订）、break-glass 审计恢复 |
-| **2. Daemon、双接入与 Kith v20 同步** | **已实现并验证 ✅** | `daemon.ts` 排他租约与 `fsync` 外部墓碑备份、`AuthStore` SHA-256 哈希 Token、`server.ts` 回环 `Origin` 端口校验与后缀 `Range`、`job-worker.ts`（单调游标、含 `dead` 死信封顶防漏指令、`rebuildSidecarBank` 按 `snapshotSeq` 封闭防同毫秒竞态）、Kith v20 schema、`memory_outbox`（`main` 与 `global` 显式隔离）、`sqlite-archive.ts` 事务内复检（含 `conflict`/`failed`）、`lessons.version` 单事务原子淘汰、`MemoryHttpClient`（透传 `AbortSignal`）、`MemorySyncWorker`、规范对齐的历史迁移器 `kith-importer.ts`、Web `/api/memory/v2/*` 与 `main.ts` 接线全部落地 |
-| **3. 召回受约束、审批门禁与闭环 E2E** | **已实现并验证 ✅** | `MemoryRecallBridge` 接入 `ChatLane`/`TaskLane`（`ws:*` 强制使用工位级 Token 而非 `supervisor`）、`kith_memory_correct`/`kith_memory_forget` 强制走 `TaskApprovalGate`（Chat Lane 物理剔除且拦截 `ws:*` 调用）、`kith_memory_reflect` 本地拒绝 `ws:*`、伪造 `_originMessageId` 剥离、自然语言反转 + 12 条闲聊仍抑制旧许可记忆、跨工位/`main` 私有会话/`playbook_` 与 `playbook.`/`ws:discovery`/`ephemeralWorker` 隔离、第二独立 MCP 客户端与离线 CLI 全链路 E2E（[memory-e2e-closed-loop.test.mjs](../tests/memory-e2e-closed-loop.test.mjs)）通过 |
-| **4. 真实 Hindsight+PG 容器调优（可选下一步）** | **仅通过 Mock HTTP 适配器测试，待真机容器验收** | 独立 PostgreSQL + Hindsight 容器部署、真实中文语料召回对比（相对零扩展 FTS5 基线）及删除残余观察验证；当前 `sidecar.ts` 与 `job-worker.ts` 隔离恢复仅在 Mock HTTP 适配器下验证 |
+| **1. 数据可带走** | **已实现并验证 ✅** | [`services/memory/`](../services/memory/) 18/18 自动化测试通过：§1 因果追溯、零扩展中文 FTS5（连续短语精校，`p50~0.6ms / p95~1.4ms`）、WAL 写入（单条 ~5k ev/s、批 ~18k ev/s）、100 次幂等重放、乱序 `pending_relations`、WAL 裸拷丢数据实证 vs Online Backup 保全、双往返归档、暂存目录发布防已删 Blob 残留 + 拒接非空非归档目录 + 检出未列出的多余 Blob、`gaps.jsonl` 恢复 `pending_relations`、删除 `snapshot.db` 仍可由 JSONL 恢复、默认 fail-closed 墓碑恢复 + `tombstoneCheckpointPath` 新鲜度校验、修订级/整条级墓碑级联删除、break-glass 审计恢复 |
+| **2. Daemon、双接入与 Kith v20 同步** | **已实现并验证 ✅** | `daemon.ts` 排他租约与 `fsync` 外部墓碑备份及伴随 checkpoint、`AuthStore` SHA-256 哈希 Token、`server.ts` 回环 `Origin` 端口校验与后缀 `Range`、`job-worker.ts`（`indexedThrough` 与 `extractedThrough` 解耦、含 `dead` 死信封顶、`rebuildSidecarBank` 按 `snapshotSeq` 封闭）、Kith v20 schema、`memory_outbox`（`main` 与 `global` 隔离、关闭开关即停写停发、ack 后剔除正文避免热库膨胀）、`MemorySyncWorker`（逐项校验附件存在/大小/SHA-256，缺件仅阻塞对应事件并通过 `artifactDigests` 绑定事件-附件关系）、按变更操作选择性失效会话（普通 `event_added` 不重建 `Main` 会话）、`sqlite-archive.ts` 事务内复检、`lessons.version` 单事务原子淘汰、`MemoryHttpClient`（透传 `AbortSignal`）、规范对齐的历史迁移器 `kith-importer.ts`、Web `/api/memory/v2/*` 与 `main.ts` 接线全部落地 |
+| **3. 召回受约束、审批门禁与闭环 E2E** | **已实现并验证 ✅** | `constraints` 持久化动作限制表（Main 禁令脱敏传播至对应工位，同时压制过期结构化记忆、原始许可事件与 `recentUnextractedEvents` 尾窗，且索引推进后仍生效）、MCP `memory_recall` 已接入 `sidecar.recall` 候选通道、`MemoryRecallBridge` 优先注入生效动作限制、`kith_memory_correct`/`kith_memory_forget` 强制走 `TaskApprovalGate`、伪造 `_originMessageId` 剥离、跨工位/`main` 私有会话/`playbook_` 与 `playbook.`/`ws:discovery`/`ephemeralWorker` 隔离、第二独立 MCP 客户端与离线 CLI 全链路 E2E（[memory-e2e-closed-loop.test.mjs](../tests/memory-e2e-closed-loop.test.mjs)）通过 |
+| **4. 真实 Hindsight+PG 容器调优（可选下一步）** | **仅通过 Mock HTTP 适配器测试，待真机容器验收** | 独立 PostgreSQL + Hindsight 容器部署、真实中文语料召回对比（相对零扩展 FTS5 基线）、从事件自动抽取结构化结论的生产管线及删除残余观察验证；当前 `sidecar.ts` 与 `job-worker.ts` 隔离恢复仅在 Mock HTTP 适配器下验证 |
 | **5. 遗留清理与长期演练** | 部分完成（开关默认关闭） | 开关 `cutoverLegacyCore: true` 已拦截旧版 `kith_memory_save(core/inbox)`；实时 outbox 与历史导入器已对齐规范事件契约（同 `sourceId` 重导 `0 conflicts` 已验证）；待开启灰度后物理移除旧 `core.md`/`inbox.md`/`memory_docs`/`memory_fts`/`MemoryGit` |
 
-**当前验证基线**：Kith 全量测试 **439/439** 通过（含 `check:arch`、`typecheck`、`build` 与 `memory-e2e-closed-loop.test.mjs`）；`services/memory` **16/16** 通过。
+**当前验证基线**：Kith 全量测试 **440/440** 通过（含 `check:arch`、`typecheck`、`build` 与 `memory-e2e-closed-loop.test.mjs`）；`services/memory` **18/18** 通过。
 
 **已知边界与待收口项**：
-- 真实 Hindsight + PostgreSQL 容器调优与残余观察尚未实测，仅完成 `HindsightHttpAdapter` 协议层与 Mock 测试。
-- `auth-store.ts` 当前按请求读取/解析 `tokens.json`，单人本地场景无瓶颈，多并发场景后续可按 `mtime` 缓存。
+- 真实 Hindsight + PostgreSQL 容器调优、删除残余观察与生产自动抽取（从事件自动产生结构化 `memories` 结论）尚未实测，仅完成协议层、Mock 适配器与持久化 `constraints` 动作限制。
+- 独立恢复若仅传入「旧归档 + 较旧但结构合法的墓碑日志」且未提供伴随的 `tombstoneCheckpointPath` 新鲜度检查点，信息论上无法判定之后是否发生过删除；生产恢复必须同时保管并传入 `tombstones.external.jsonl.checkpoint.json`。
+- `auth-store.ts` 当前按请求解析 `tokens.json`，单人本地场景无瓶颈，多并发场景后续可按 `mtime` 缓存。
 
 运行监测指标：最老待同步事件延迟、失败隔离数、缺失附件数、`indexLagSeq`、`committedSeq - extractedThrough`、引擎隔离状态与待清理副本数。诊断日志默认仅记录计数、耗时、错误码与不含正文的追踪 ID。

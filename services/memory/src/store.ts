@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { BlobStore } from './blob-store.js';
+import { bindEventArtifactDigestsInTx, materializeConstraintsInTx, validateEventArtifactDigestsInTx } from './constraints.js';
 import { isDirectiveEvent } from './directives.js';
 import { initDatabase } from './schema.js';
 import { sha256Hex, stableStringify, tokenizeForFts } from './tokenizer.js';
@@ -30,11 +31,7 @@ export class MemoryCoreStore {
     this.db = initDatabase(this.dbPath);
     this.blobs = new BlobStore(this.dataDir);
   }
-
-  close(): void {
-    this.db.close();
-  }
-
+  close(): void { this.db.close(); }
   tx<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE;');
     try { const r = fn(); this.db.exec('COMMIT;'); return r; }
@@ -49,20 +46,12 @@ export class MemoryCoreStore {
     const row = this.db.prepare('SELECT last_seq FROM owner_seq WHERE owner_id = ?').get(ownerId) as { last_seq: number } | undefined;
     return row ? Number(row.last_seq) : 0;
   }
-
   recordChange(
-    ownerId: string,
-    seq: number,
-    targetKind: EntityKind,
-    targetId: string,
-    operation: string,
-    revision: number | null,
-    tombstoneKeyHash: string | null,
-    nowIso: string
+    ownerId: string, seq: number, targetKind: EntityKind, targetId: string,
+    operation: string, revision: number | null, tombstoneKeyHash: string | null, nowIso: string
   ): void {
     this.db.prepare(
-      `INSERT INTO changes (owner_id, seq, target_kind, target_id, revision, operation, tombstone_key_hash, recorded_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO changes (owner_id, seq, target_kind, target_id, revision, operation, tombstone_key_hash, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(ownerId, seq, targetKind, targetId, revision, operation, tombstoneKeyHash, nowIso);
   }
 
@@ -161,13 +150,18 @@ export class MemoryCoreStore {
         const existing = this.db.prepare('SELECT event_id, content_hash, seq FROM events WHERE owner_id = ? AND source_id = ? AND source_event_id = ?')
           .get(ownerId, sourceId, item.sourceEventId) as { event_id: string; content_hash: string; seq: number } | undefined;
         if (existing) {
-          if (existing.content_hash === contentHash) {
-            results.push({ sourceEventId: item.sourceEventId, status: 'deduplicated', eventId: existing.event_id, seq: Number(existing.seq) });
-          } else {
+          if (existing.content_hash !== contentHash) {
             results.push({ sourceEventId: item.sourceEventId, status: 'conflict', eventId: existing.event_id, error: 'Same source_event_id with different content' });
+          } else {
+            const bindErr = bindEventArtifactDigestsInTx(this, ownerId, existing.event_id, item.artifactDigests, now);
+            results.push(bindErr
+              ? { sourceEventId: item.sourceEventId, status: 'missing_artifact', eventId: existing.event_id, error: bindErr }
+              : { sourceEventId: item.sourceEventId, status: 'deduplicated', eventId: existing.event_id, seq: Number(existing.seq) });
           }
           continue;
         }
+        const artErr = validateEventArtifactDigestsInTx(this, ownerId, item.artifactDigests);
+        if (artErr) { results.push({ sourceEventId: item.sourceEventId, status: 'missing_artifact', error: artErr }); continue; }
         const eventId = `evt_${randomUUID()}`;
         const seq = this.nextSeq(ownerId);
         const isDir = isDirectiveEvent(item.kind, item.body) ? 1 : 0;
@@ -191,8 +185,10 @@ export class MemoryCoreStore {
         );
         this.db.prepare('INSERT INTO events_fts (event_id, owner_id, work_id, tokens) VALUES (?, ?, ?, ?)')
           .run(eventId, ownerId, ctx?.workId ?? '', tokenizeForFts(item.body));
+        bindEventArtifactDigestsInTx(this, ownerId, eventId, item.artifactDigests, now);
         this.attachRelationsInTx(ownerId, eventId, item.relations ?? [], now, expiresAt);
         this.resolvePendingForEventInTx(ownerId, sourceId, item.sourceEventId, eventId, now);
+        if (isDir === 1) materializeConstraintsInTx(this, ownerId, eventId, ctx?.workId, item.kind, item.body, seq, item.occurredAt, now);
         this.recordChange(ownerId, seq, 'event', eventId, 'event_added', null, null, now);
         this.enqueueJob(ownerId, 'event', eventId, null, 'index_event', now);
         results.push({ sourceEventId: item.sourceEventId, status: 'inserted', eventId, seq });

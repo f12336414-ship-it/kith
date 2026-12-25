@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { ArchivePort } from '../../contracts/ports.js';
 import type { ArchiveResult } from '../../contracts/runtime-types.js';
+import { scrubAckedPayloadJson } from './sqlite-memory-outbox.js';
 import { mapTaskRow, storedTaskScope } from './sqlite-schema.js';
 
 const ARCHIVE_SCHEMA = `
@@ -211,20 +212,27 @@ export class SqliteArchive implements ArchivePort {
       const hasUnacked = this.hotDb.prepare(
         "SELECT 1 FROM memory_outbox WHERE entity_kind = ? AND entity_id = ? AND status IN ('pending', 'sending', 'conflict', 'failed') LIMIT 1"
       );
+      const getAckedOutbox = this.hotDb.prepare("SELECT id, payload_json FROM memory_outbox WHERE entity_kind = ? AND entity_id = ? AND status = 'acked'");
+      const scrubOutbox = this.hotDb.prepare("UPDATE memory_outbox SET payload_json = ?, attachments_json = '[]' WHERE id = ?");
+      const scrubEntity = (kind: 'message' | 'task', id: string) => {
+        for (const r of getAckedOutbox.all(kind, id) as Array<{ id: number; payload_json: string }>) {
+          scrubOutbox.run(scrubAckedPayloadJson(r.payload_json), Number(r.id));
+        }
+      };
       const delMsg = this.hotDb.prepare('DELETE FROM messages WHERE id = ?');
       const delFts = this.hotDb.prepare('DELETE FROM messages_fts WHERE rowid = (SELECT rowid FROM messages WHERE id = ?)');
       for (const m of oldMessages) {
         const mid = String(m.id);
         if (hasUnacked.get('message', mid)) continue;
         delFts.run(mid);
-        if (Number(delMsg.run(mid).changes) > 0) archivedMessages += 1;
+        if (Number(delMsg.run(mid).changes) > 0) { archivedMessages += 1; scrubEntity('message', mid); }
       }
       const delTask = this.hotDb.prepare('DELETE FROM tasks WHERE id = ?');
       for (const t of oldTasks) {
         const tid = String(t.id);
         if (hasUnacked.get('task', tid)) continue;
         if (t.status === 'done') this.indexKey(t, String(t.updated_at).slice(0, 7));
-        if (Number(delTask.run(tid).changes) > 0) archivedTasks += 1;
+        if (Number(delTask.run(tid).changes) > 0) { archivedTasks += 1; scrubEntity('task', tid); }
       }
       this.hotDb.exec('COMMIT;');
     } catch (err) {

@@ -457,6 +457,12 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     });
     assert.ok(JSON.parse(histRecallRes.result.content[0].text).items.some((i) => i.text.includes('alpha-hist')));
 
+    // Ordinary workstream event sync must NOT emit invalidating remote changes.
+    remoteChangesSeen.length = 0;
+    storage.messages.append({ id: 'msg_x_ordinary', sessionId: 's_x', scopeId: 'ws:x-ops', role: 'assistant', turnId: 'turn_x_2', content: '普通工位日常进度更新，不影响主会话', createdAt: '2026-12-25T10:30:00.000Z' });
+    await memoryWiring.syncNow();
+    assert.equal(remoteChangesSeen.length, 0, 'ordinary workstream event_added must not invalidate Main session');
+
     // Export archive, delete snapshot.db, verify fail-closed restore without tombstones, then restore with external tombstones.
     await exportArchive(daemon.store, arcDir);
     fs.rmSync(path.join(arcDir, 'snapshot.db'));

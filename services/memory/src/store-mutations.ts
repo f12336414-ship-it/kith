@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { withdrawConstraintsForEvents } from './constraints.js';
 import type { MemoryCoreStore } from './store.js';
 import { sha256Hex, tokenizeForFts } from './tokenizer.js';
 import {
@@ -171,6 +172,7 @@ export function forgetSourceInTx(store: MemoryCoreStore, ownerId: string, req: F
           store.enqueueJob(ownerId, 'event', eid, null, 'remove_event', now);
         }
         const affectedSet = new Set(affectedEventIds);
+        withdrawConstraintsForEvents(store, ownerId, affectedEventIds);
         const mems = store.db.prepare(`SELECT * FROM memories WHERE owner_id = ? AND status IN ('active', 'superseded')`).all(ownerId) as Array<Record<string, unknown>>;
         const withdrawnByMem = new Map<string, number[]>();
         for (const m of mems) {

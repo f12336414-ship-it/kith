@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   MemoryChangeEvent,
   MemoryOutboxArtifactRef,
@@ -12,6 +13,7 @@ export interface MemorySyncWorkerOptions {
   client: MemoryServiceClientPort;
   artifacts: Pick<ArtifactStorePort, 'readArtifactBinary'>;
   sourceId: string;
+  isEnabled?: () => boolean;
   batchSize?: number;
   changeLimit?: number;
   baseBackoffMs?: number;
@@ -61,68 +63,104 @@ export class MemorySyncWorker {
     this.now = opts.now ?? (() => Date.now());
   }
 
+  private enabled(): boolean {
+    return this.opts.isEnabled ? Boolean(this.opts.isEnabled()) : true;
+  }
+
   private nextRetryIso(attempts: number): { iso: string; permanent: boolean } {
     const nextAttempts = attempts + 1;
     const delay = Math.min(this.maxBackoffMs, this.baseBackoffMs * Math.pow(2, Math.min(attempts, 12)));
     return { iso: new Date(this.now() + delay).toISOString(), permanent: nextAttempts >= this.maxAttempts };
   }
 
-  private async uploadBatchArtifacts(
-    items: readonly MemoryOutboxItem[]
-  ): Promise<{ ready: Array<Omit<MemoryOutboxArtifactRef, 'relPath'>>; uploaded: number }> {
-    const unique = new Map<string, MemoryOutboxArtifactRef>();
-    for (const item of items) {
-      for (const att of item.attachments) {
-        if (att.category === 'ephemeral_ui') continue;
-        if (!unique.has(att.digest)) unique.set(att.digest, att);
-      }
-    }
-    const ready: Array<Omit<MemoryOutboxArtifactRef, 'relPath'>> = [];
-    let uploaded = 0;
-    for (const att of unique.values()) {
+  private verifyItemAttachments(
+    item: MemoryOutboxItem
+  ): { ok: true; refs: MemoryOutboxArtifactRef[]; blobs: Map<string, Buffer> } | { ok: false; error: string } {
+    const refs: MemoryOutboxArtifactRef[] = [];
+    const blobs = new Map<string, Buffer>();
+    for (const att of item.attachments) {
+      if (att.category === 'ephemeral_ui') continue;
       const bin = this.opts.artifacts.readArtifactBinary(att.relPath);
-      if (!bin) continue;
-      if (bin.data.byteLength !== att.bytes) continue;
-      await this.opts.client.uploadBlob(att.digest, bin.data, { role: 'sync' });
-      uploaded += 1;
-      ready.push({
-        digest: att.digest,
-        bytes: att.bytes,
-        mediaType: att.mediaType,
-        filename: att.filename,
-        category: att.category,
-      });
+      if (!bin) return { ok: false, error: `Attachment missing: ${att.relPath}` };
+      if (bin.data.byteLength !== att.bytes) {
+        return { ok: false, error: `Attachment size changed: ${att.relPath}` };
+      }
+      const actualDigest = createHash('sha256').update(bin.data).digest('hex');
+      if (actualDigest !== att.digest.toLowerCase()) {
+        return { ok: false, error: `Attachment digest mismatch: ${att.relPath}` };
+      }
+      refs.push(att);
+      blobs.set(att.digest.toLowerCase(), Buffer.from(bin.data));
     }
-    return { ready, uploaded };
+    return { ok: true, refs, blobs };
   }
 
   async drainOnce(): Promise<MemoryDrainResult> {
+    if (!this.enabled()) {
+      return { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 };
+    }
     const nowIso = new Date(this.now()).toISOString();
     const items = this.opts.outbox.claimPending(this.batchSize, nowIso);
     if (items.length === 0) {
       return { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 };
     }
+
+    const sendable: Array<{ item: MemoryOutboxItem; digests: string[] }> = [];
+    const uniqueBlobs = new Map<string, { meta: MemoryOutboxArtifactRef; data: Buffer }>();
+    let retried = 0;
+
+    for (const item of items) {
+      const check = this.verifyItemAttachments(item);
+      if (!check.ok) {
+        const retry = this.nextRetryIso(item.attempts);
+        this.opts.outbox.markRetry(item.id, check.error, retry.iso, retry.permanent);
+        retried += 1;
+        continue;
+      }
+      for (const ref of check.refs) {
+        const key = ref.digest.toLowerCase();
+        if (!uniqueBlobs.has(key)) uniqueBlobs.set(key, { meta: ref, data: check.blobs.get(key)! });
+      }
+      sendable.push({ item, digests: check.refs.map((r) => r.digest.toLowerCase()) });
+    }
+
+    if (sendable.length === 0) {
+      return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs: 0 };
+    }
+
     let uploadedBlobs = 0;
     try {
-      const blobRes = await this.uploadBatchArtifacts(items);
-      uploadedBlobs = blobRes.uploaded;
+      const readyArtifacts: Array<Omit<MemoryOutboxArtifactRef, 'relPath'>> = [];
+      for (const [digest, entry] of uniqueBlobs) {
+        await this.opts.client.uploadBlob(digest, entry.data, { role: 'sync' });
+        uploadedBlobs += 1;
+        readyArtifacts.push({
+          digest,
+          bytes: entry.meta.bytes,
+          mediaType: entry.meta.mediaType,
+          filename: entry.meta.filename,
+          category: entry.meta.category,
+        });
+      }
+
       const response = await this.opts.client.syncEvents(
         {
           sourceId: this.opts.sourceId,
-          ...(blobRes.ready.length > 0 ? { artifacts: blobRes.ready } : {}),
-          events: items.map((i) => i.payload),
+          ...(readyArtifacts.length > 0 ? { artifacts: readyArtifacts } : {}),
+          events: sendable.map(({ item, digests }) => (
+            digests.length > 0 ? { ...item.payload, artifactDigests: digests } : item.payload
+          )),
         },
         { role: 'sync' }
       );
       const bySourceId = new Map(response.results.map((r) => [r.sourceEventId, r]));
       const ackIds: number[] = [];
       let conflicts = 0;
-      let retried = 0;
-      for (const item of items) {
+      for (const { item } of sendable) {
         const res = bySourceId.get(item.sourceEventId);
-        if (!res) {
+        if (!res || res.status === 'missing_artifact') {
           const retry = this.nextRetryIso(item.attempts);
-          this.opts.outbox.markRetry(item.id, 'Missing event result in sync response', retry.iso, retry.permanent);
+          this.opts.outbox.markRetry(item.id, res?.error ?? 'Missing event result in sync response', retry.iso, retry.permanent);
           retried += 1;
         } else if (res.status === 'inserted' || res.status === 'deduplicated' || res.status === 'tombstoned') {
           ackIds.push(item.id);
@@ -135,16 +173,20 @@ export class MemorySyncWorker {
       return { claimed: items.length, acked: ackIds.length, conflicts, retried, uploadedBlobs };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      for (const item of items) {
+      for (const { item } of sendable) {
         const retry = this.nextRetryIso(item.attempts);
         this.opts.outbox.markRetry(item.id, msg, retry.iso, retry.permanent);
+        retried += 1;
       }
       this.opts.onError?.(err);
-      return { claimed: items.length, acked: 0, conflicts: 0, retried: items.length, uploadedBlobs };
+      return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs };
     }
   }
 
   async pollChangesOnce(): Promise<MemoryPollResult> {
+    if (!this.enabled()) {
+      return { received: 0, cursorSeq: this.opts.outbox.getCursor(this.cursorKey), committedSeq: 0 };
+    }
     const cur = this.opts.outbox.getCursor(this.cursorKey);
     const res = await this.opts.client.listChanges(cur, this.changeLimit, { role: 'sync' });
     if (res.changes.length === 0) {
@@ -157,7 +199,7 @@ export class MemorySyncWorker {
   }
 
   async tick(): Promise<{ drain: MemoryDrainResult; poll: MemoryPollResult | null }> {
-    if (this.running) {
+    if (this.running || !this.enabled()) {
       return {
         drain: { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 },
         poll: null,

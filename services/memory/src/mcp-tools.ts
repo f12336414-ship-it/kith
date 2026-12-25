@@ -86,15 +86,29 @@ export function buildMcpTools(opts: {
           include_playbook_history: { type: 'boolean' },
         },
       },
-      run: (args, auth) => query.recall({
-        query: reqString(args, 'query'),
-        workHint: optString(args, 'work_hint'),
-        asOf: optString(args, 'as_of'),
-        knownAt: optString(args, 'known_at'),
-        limit: optNumber(args, 'limit'),
-        maxChars: optNumber(args, 'max_chars'),
-        includePlaybookHistory: optBool(args, 'include_playbook_history') === true,
-      }, auth),
+      run: async (args, auth) => {
+        const req = {
+          query: reqString(args, 'query'),
+          workHint: optString(args, 'work_hint'),
+          asOf: optString(args, 'as_of'),
+          knownAt: optString(args, 'known_at'),
+          limit: optNumber(args, 'limit'),
+          maxChars: optNumber(args, 'max_chars'),
+          includePlaybookHistory: optBool(args, 'include_playbook_history') === true,
+        };
+        const state = store.getEngineState(auth.ownerId);
+        let candidates: import('./types.js').SidecarCandidate[] = [];
+        if (sidecar && !auth.restrictedNoPrivate && state.engineStatus !== 'quarantined' && state.engineStatus !== 'offline') {
+          try {
+            candidates = await sidecar.recall(
+              auth.ownerId,
+              req.query,
+              Math.max(10, Math.trunc((req.limit ?? 5) * 3))
+            );
+          } catch { candidates = []; }
+        }
+        return query.recall(req, auth, candidates);
+      },
     },
     {
       name: 'memory_timeline',

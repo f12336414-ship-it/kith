@@ -498,3 +498,61 @@ test('Live outbox sync + importKithWorkspace under same sourceId deduplicates wi
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Missing attachment blocks only affected event, healthy event binds relation, ack scrubs body, and disabled mode skips outbox', async () => {
+  const tmp = makeTmpDir('kith-att-strict-');
+  const kithDir = path.join(tmp, 'kith');
+  const memDir = path.join(tmp, 'mem');
+  fs.mkdirSync(kithDir, { recursive: true });
+  fs.mkdirSync(memDir, { recursive: true });
+
+  const store = createSqliteStorage(path.join(kithDir, 'kith.db'), kithDir);
+  const memStore = new MemoryCoreStore(memDir);
+  const memQuery = new MemoryQueryEngine(memStore);
+  const tokens = new Map([['sync-tok', { ownerId: 'owner-att', role: 'sync-writer', sourceId: 'kith-att' }]]);
+  const server = createMemoryHttpServer({ store: memStore, query: memQuery, tokens });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const raw = new DatabaseSync(path.join(kithDir, 'kith.db'));
+
+  try {
+    // 1. Disabled outbox capture does not enqueue or block 90-day archiving.
+    let enabled = false;
+    store.outbox.setEnabledProvider(() => enabled);
+    store.messages.append({ id: 'm_off', sessionId: 's', scopeId: 'main', role: 'user', content: 'old off msg', createdAt: '2025-01-01T00:00:00.000Z' });
+    assert.equal(store.outbox.getStats().pending, 0);
+    assert.equal(store.archive.archiveOlderThan(90, new Date('2026-06-01T00:00:00.000Z')).archivedMessages, 1);
+
+    // 2. Re-enabled: missing attachment blocks only affected event; healthy event acks, binds relation, and scrubs body.
+    enabled = true;
+    const goneRel = store.artifacts.offloadArtifactBinary('gone', 'a.txt', Buffer.from('gone'));
+    const okRel = store.artifacts.offloadArtifactBinary('ok', 'b.txt', Buffer.from('ok'));
+    store.messages.append({ id: 'm_gone', sessionId: 's', scopeId: 'main', role: 'user', content: 'missing att', artifactPath: goneRel, createdAt: '2026-01-01T00:00:00.000Z' });
+    store.messages.append({ id: 'm_ok', sessionId: 's', scopeId: 'main', role: 'user', content: 'healthy att', artifactPath: okRel, createdAt: '2026-01-01T00:01:00.000Z' });
+    fs.unlinkSync(path.join(kithDir, goneRel));
+
+    const client = new MemoryHttpClient({ baseUrl, secrets: makeSecrets({ MEMORY_SYNC_TOKEN: 'sync-tok' }) });
+    const worker = new MemorySyncWorker({ outbox: store.outbox, client, artifacts: store.artifacts, sourceId: 'kith-att', isEnabled: () => enabled });
+    const r1 = await worker.drainOnce();
+    assert.equal(r1.acked, 1);
+    assert.equal(r1.retried, 1);
+    assert.equal(r1.uploadedBlobs, 1);
+    assert.notEqual(raw.prepare("SELECT status FROM memory_outbox WHERE entity_id = 'm_gone'").get().status, 'acked');
+    assert.equal(raw.prepare("SELECT status FROM memory_outbox WHERE entity_id = 'm_ok'").get().status, 'acked');
+    assert.equal(Number(raw.prepare("SELECT COUNT(*) AS c FROM memory_outbox WHERE status = 'acked' AND json_extract(payload_json, '$.body') IS NOT NULL").get().c), 0);
+    assert.equal(Number(memStore.db.prepare("SELECT COUNT(*) AS c FROM relations WHERE to_kind = 'artifact'").get().c), 1);
+
+    // 3. Runtime disable stops drainOnce immediately.
+    enabled = false;
+    store.messages.append({ id: 'm_after_off', sessionId: 's', scopeId: 'main', role: 'user', content: 'should not send', createdAt: '2026-01-02T00:00:00.000Z' });
+    const r2 = await worker.drainOnce();
+    assert.equal(r2.claimed, 0);
+    assert.equal(Number(memStore.db.prepare("SELECT COUNT(*) AS c FROM events WHERE source_event_id = 'message:m_after_off'").get().c), 0);
+  } finally {
+    raw.close();
+    await new Promise((resolve) => server.close(resolve));
+    memStore.close();
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
