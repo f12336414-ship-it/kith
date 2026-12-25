@@ -62,6 +62,7 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
 
   const client = new MemoryHttpClient({
     baseUrl: initial.baseUrl,
+    mcpGatewayUrl: initial.mcpGatewayUrl,
     secrets: deps.secrets,
   });
 

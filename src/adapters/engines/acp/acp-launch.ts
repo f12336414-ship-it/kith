@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { profileEnv, getCliProvider } from '../../../contracts/cli-providers.js';
 import type { AcpSettings } from '../../../contracts/model-types.js';
-import type { EffortTier } from '../../../contracts/types.js';
+import type { EffortTier, AcpMcpServerConfig } from '../../../contracts/types.js';
 
 const BASE_ENV_KEYS = [
   'PATH', 'Path', 'PATHEXT', 'SYSTEMROOT', 'SystemRoot', 'ComSpec', 'COMSPEC',
@@ -120,4 +120,27 @@ export function resolveEffortModelId(
   if (availableModels.includes(candidate)) return candidate;
   if (tier === 'medium' && availableModels.includes(`${base}-low`)) return `${base}-low`;
   return undefined;
+}
+
+export function bridgeHttpMcpServers(
+  servers: readonly AcpMcpServerConfig[],
+  shimScriptPath: string,
+): AcpMcpServerConfig[] {
+  if (!fs.existsSync(shimScriptPath)) {
+    return servers.filter((s) => !('type' in s) || s.type !== 'http');
+  }
+  return servers.map((server) => {
+    if (!('type' in server) || server.type !== 'http') return server;
+    const headers: Record<string, string> = {};
+    for (const h of server.headers) headers[h.name] = h.value;
+    return {
+      name: server.name,
+      command: process.execPath,
+      args: [shimScriptPath],
+      env: [
+        { name: 'MCP_GATEWAY_URL', value: server.url },
+        { name: 'MCP_GATEWAY_HEADERS_JSON', value: JSON.stringify(headers) },
+      ],
+    };
+  });
 }

@@ -28,7 +28,7 @@ export function browserForProfile(configs: ExternalMcpConfig[], profile?: string
 }
 
 type Servers = ReturnType<ExternalMcpPort['getServersForLane']>;
-export type Mounts = { servers: Servers; desktopServers?: string[]; managedBrowser?: { name: string; server: string } };
+export type Mounts = { servers: Servers; desktopServers?: string[]; managedBrowser?: { name: string; server: string }; browserCdpUrl?: string };
 
 export function resolveTaskBrowserCdpUrl(mounts: Mounts): string | undefined {
   for (const server of mounts.servers) {
@@ -36,7 +36,7 @@ export function resolveTaskBrowserCdpUrl(mounts: Mounts): string | undefined {
     const found = server.env.find((v) => v.name === 'BU_CDP_URL' && /^https?:\/\//i.test(v.value));
     if (found) return found.value.replace(/\/+$/, '');
   }
-  return undefined;
+  return mounts.browserCdpUrl ? mounts.browserCdpUrl.replace(/\/+$/, '') : undefined;
 }
 
 export async function connectBrowser(mounts: Mounts, launch?: (profile: string) => Promise<string>) {
@@ -91,9 +91,13 @@ export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts &
     }
   }
   let managedBrowser;
+  let browserCdpUrl: string | undefined;
   for (const config of selected) {
     if (!servers.some(s => s.name === config.name)) continue;
     keys.add('browser:' + (profile || 'default'));
+    if (!browserCdpUrl && config.env?.BU_CDP_URL && /^https?:\/\//i.test(config.env.BU_CDP_URL)) {
+      browserCdpUrl = config.env.BU_CDP_URL;
+    }
     if (profile && canAssign(config)) managedBrowser = { name: profile, server: config.name };
     else {
       const endpoint = config.env?.BU_CDP_URL || config.url;
@@ -101,5 +105,10 @@ export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts &
       if (config.lockKey) keys.add(config.lockKey);
     }
   }
-  return { keys: [...keys].sort(), servers, ...(desktopServers.length && { desktopServers }), ...(managedBrowser && { managedBrowser }) };
+  return {
+    keys: [...keys].sort(), servers,
+    ...(desktopServers.length && { desktopServers }),
+    ...(managedBrowser && { managedBrowser }),
+    ...(browserCdpUrl && { browserCdpUrl }),
+  };
 }

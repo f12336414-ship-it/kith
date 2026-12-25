@@ -19,6 +19,7 @@ export class MemoryHttpError extends Error {
 
 export interface MemoryHttpClientOptions {
   baseUrl: string;
+  mcpGatewayUrl?: string;
   secrets: Pick<SecretsPort, 'get'>;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -40,8 +41,18 @@ function slugToEnvTokenKey(slug: string): string {
   return `MEMORY_WORK_${clean}_TOKEN`;
 }
 
+function parseMcpBody(text: string): Record<string, unknown> {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith('{')) return JSON.parse(trimmed) as Record<string, unknown>;
+  const dataLines = trimmed.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).filter(Boolean);
+  if (dataLines.length > 0) return JSON.parse(dataLines[dataLines.length - 1]) as Record<string, unknown>;
+  throw new SyntaxError('No JSON or SSE data payload in MCP response');
+}
+
 export class MemoryHttpClient implements MemoryServiceClientPort {
   private readonly baseUrl: string;
+  private readonly mcpGatewayUrl?: string;
   private readonly secrets: Pick<SecretsPort, 'get'>;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
@@ -49,41 +60,55 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
 
   constructor(opts: MemoryHttpClientOptions) {
     this.baseUrl = normalizeAndValidateBaseUrl(opts.baseUrl);
+    this.mcpGatewayUrl = opts.mcpGatewayUrl?.trim() ? normalizeAndValidateBaseUrl(opts.mcpGatewayUrl) : undefined;
     this.secrets = opts.secrets;
     this.timeoutMs = Math.max(1000, opts.timeoutMs ?? 15_000);
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   }
 
-  private resolveToken(auth: MemoryServiceClientAuth): string {
+  private resolveToken(auth: MemoryServiceClientAuth, viaGateway = false): string {
     if (auth.token?.trim()) return auth.token.trim();
-    const envKey = auth.role === 'sync'
-      ? 'MEMORY_SYNC_TOKEN'
-      : auth.role === 'supervisor'
-        ? 'MEMORY_SUPERVISOR_TOKEN'
-        : auth.role === 'mutator'
-          ? 'MEMORY_MUTATOR_TOKEN'
-          : slugToEnvTokenKey(auth.workSlug ?? '');
+    const envKey = viaGateway
+      ? (auth.role === 'supervisor' ? 'GW_KEY_KITH_MEM_SUPERVISOR'
+        : auth.role === 'mutator' ? 'GW_KEY_KITH_MEM_MUTATOR'
+          : auth.role === 'work' ? `GW_KEY_KITH_MEM_${slugToEnvTokenKey(auth.workSlug ?? '').replace(/^MEMORY_/, '').replace(/_TOKEN$/, '')}`
+            : 'MEMORY_SYNC_TOKEN')
+      : (auth.role === 'sync' ? 'MEMORY_SYNC_TOKEN'
+        : auth.role === 'supervisor' ? 'MEMORY_SUPERVISOR_TOKEN'
+          : auth.role === 'mutator' ? 'MEMORY_MUTATOR_TOKEN'
+            : slugToEnvTokenKey(auth.workSlug ?? ''));
     const token = this.secrets.get(envKey)?.trim();
     if (!token) throw new MemoryHttpError(`Missing memory service credential: ${envKey}`, 401, 'MISSING_TOKEN');
     return token;
   }
 
+  private resolveMcpEndpoint(auth: MemoryServiceClientAuth): { url: string; viaGateway: boolean } {
+    if (!this.mcpGatewayUrl || auth.role === 'sync') return { url: `${this.baseUrl}/mcp`, viaGateway: false };
+    if (auth.role === 'supervisor') return { url: `${this.mcpGatewayUrl}/supervisor`, viaGateway: true };
+    if (auth.role === 'mutator') return { url: `${this.mcpGatewayUrl}/mutator`, viaGateway: true };
+    const slug = auth.workSlug?.trim();
+    if (!slug) throw new Error('workSlug is required for work-scoped memory route');
+    return { url: `${this.mcpGatewayUrl}/work/${encodeURIComponent(slug)}`, viaGateway: true };
+  }
+
   private async requestJson<T>(
     method: 'GET' | 'POST' | 'PUT',
-    urlPath: string,
+    urlOrPath: string,
     auth: MemoryServiceClientAuth,
-    opts?: { body?: BodyInit; contentType?: string; signal?: AbortSignal }
+    opts?: { body?: BodyInit; contentType?: string; accept?: string; signal?: AbortSignal; fullUrl?: boolean; viaGateway?: boolean; parseSse?: boolean }
   ): Promise<T> {
-    const token = this.resolveToken(auth);
+    const token = this.resolveToken(auth, Boolean(opts?.viaGateway));
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref?.();
     const signal = opts?.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller.signal;
     const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
     if (opts?.contentType) headers['Content-Type'] = opts.contentType;
+    if (opts?.accept) headers.Accept = opts.accept;
+    const targetUrl = opts?.fullUrl ? urlOrPath : `${this.baseUrl}${urlOrPath}`;
     let res: Response;
     try {
-      res = await this.fetchImpl(`${this.baseUrl}${urlPath}`, { method, headers, body: opts?.body, signal });
+      res = await this.fetchImpl(targetUrl, { method, headers, body: opts?.body, signal });
     } catch (err) {
       throw new MemoryHttpError(`Memory service request failed: ${err instanceof Error ? err.message : String(err)}`, 0, 'NETWORK_ERROR');
     } finally {
@@ -92,7 +117,7 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     const text = await res.text();
     let parsed: Record<string, unknown> = {};
     if (text) {
-      try { parsed = JSON.parse(text) as Record<string, unknown>; } catch {
+      try { parsed = opts?.parseSse ? parseMcpBody(text) : (JSON.parse(text) as Record<string, unknown>); } catch {
         if (!res.ok) throw new MemoryHttpError(text.slice(0, 300), res.status);
         throw new MemoryHttpError('Invalid JSON response from memory service', 502, 'BAD_JSON');
       }
@@ -109,11 +134,14 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
 
   private async callMcpTool<T>(name: string, args: Record<string, unknown>, auth: MemoryServiceClientAuth, signal?: AbortSignal): Promise<T> {
     const id = ++this.rpcSeq;
+    const { url, viaGateway } = this.resolveMcpEndpoint(auth);
     const rpc = await this.requestJson<{
       error?: { code?: number; message?: string };
       result?: { isError?: boolean; content?: Array<{ type?: string; text?: string }> };
-    }>('POST', '/mcp', auth, {
+    }>('POST', url, auth, {
+      fullUrl: true, viaGateway, parseSse: true,
       contentType: 'application/json',
+      accept: 'application/json, text/event-stream',
       body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
       signal,
     });

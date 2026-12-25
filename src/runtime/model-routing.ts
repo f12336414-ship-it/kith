@@ -35,10 +35,9 @@ export function resolveFallbacks(catalog: ModelCatalog, lane: Lane, scopeId?: st
 }
 
 export function browserServers(mcps: ExternalMcpPort, target: ModelConnection) {
-  if (target.kind !== 'acp') return [];
   return mcps.listConfigs().filter(s => s.enabled && s.allowedLanes.includes('task') &&
     s.tags.some(browserTag) &&
-    (s.transport === 'stdio' ? s.command : target.httpMcp && s.url));
+    (s.transport === 'stdio' ? Boolean(s.command) : Boolean(s.url)));
 }
 
 export function taskPin(task: TaskRecord): ModelPin | undefined {

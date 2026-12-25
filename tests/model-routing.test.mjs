@@ -84,13 +84,15 @@ test('two ACP profiles and two API identities coexist; assignments have independ
   assert.equal(resolveModel(current, 'chat', 'ws:mail').model, 'editor');
   assert.equal(resolveModel(current, 'chat', 'main').model, 'base');
   assert.equal(resolveModel(current, 'task', 'main').model, 'pro');
-  assert.throws(() => assign(choice(a), choice(c, 'writer')), /浏览器/);
+  assert.doesNotThrow(() => assign(choice(a), choice(c, 'writer')));
+  assign(choice(b, 'base'), choice(b, 'pro'), overrides);
+  const updated = settings.get().models;
   assert.throws(() => assign(choice(a), choice(b), { unknown: { chat: choice(c, 'editor') } }), /工位/);
   assert.throws(() => assign(choice(a), choice(b), { mail: { chat: choice(c, 'not-tested') } }), /未验证/);
   assert.throws(() => svc.remove({ revision: revision(), id: a }), /改派/);
-  assert.throws(() => svc.pinTask('ws:mail', { mcpTags: ['browser'] }), /浏览器/);
+  assert.equal(svc.pinTask('ws:mail', { mcpTags: ['browser'] }).connectionId, d);
   assert.equal(svc.pinTask('ws:mail', {}, choice(b)).source, 'once');
-  assert.deepEqual(settings.get().models, current);
+  assert.deepEqual(settings.get().models, updated);
 });
 
 test('isolated probe is single-use, revision-checked, destination-bound and rolls back an unpublished key', async t => {

@@ -142,10 +142,21 @@ function sanitizeMemoryService(base: MemoryServiceSettings, patch?: Partial<Memo
       if (okProto && !parsed.username && !parsed.password) baseUrl = parsed.origin;
     } catch {}
   }
+  let mcpGatewayUrl = base.mcpGatewayUrl;
+  if (patch.mcpGatewayUrl === '') {
+    mcpGatewayUrl = undefined;
+  } else if (typeof patch.mcpGatewayUrl === 'string' && patch.mcpGatewayUrl.trim()) {
+    try {
+      const parsed = new URL(patch.mcpGatewayUrl.trim());
+      const okProto = parsed.protocol === 'https:' || (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()));
+      if (okProto && !parsed.username && !parsed.password) mcpGatewayUrl = parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    } catch {}
+  }
   const safeId = (v: unknown, fb: string) => (typeof v === 'string' && SAFE_ID_RE.test(v.trim()) ? v.trim() : fb);
   return {
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
     baseUrl,
+    ...(mcpGatewayUrl ? { mcpGatewayUrl } : {}),
     ownerId: safeId(patch.ownerId, base.ownerId),
     sourceId: safeId(patch.sourceId, base.sourceId),
     autoRecall: patch.autoRecall !== undefined ? Boolean(patch.autoRecall) : base.autoRecall,

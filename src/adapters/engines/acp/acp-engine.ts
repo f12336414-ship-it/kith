@@ -13,7 +13,8 @@ import type {
 import type { AcpSettings } from '../../../contracts/model-types.js';
 import type { ConnectionTestResult } from '../../../contracts/settings-types.js';
 import type { ChatAttachmentInput, EffortTier } from '../../../contracts/types.js';
-import { buildMinimalChildEnv, killProcessTree, resolveEffortModelId, resolveLaunch } from './acp-launch.js';
+import { fileURLToPath } from 'node:url';
+import { buildMinimalChildEnv, bridgeHttpMcpServers, killProcessTree, resolveEffortModelId, resolveLaunch } from './acp-launch.js';
 import { AcpToolCallTracker, normalizeAcpPermissionRequest } from './acp-tool-call.js';
 
 const TEXT_MIME_RE = /^(?:text\/|application\/(?:json|xml|javascript|x-yaml))/i;
@@ -163,11 +164,10 @@ export class AcpEngine implements AgentEnginePort {
           await conn.agent.request('authenticate', { methodId: authMethod });
         }
         supportsHttpMcp = Boolean(initRes.agentCapabilities?.mcpCapabilities?.http);
+        const shimPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'capabilities', 'mcp-stdio-shim.js');
         return conn.agent.request<acp.NewSessionResponse>('session/new', {
           cwd: options.cwd,
-          mcpServers: supportsHttpMcp
-            ? options.mcpServers
-            : options.mcpServers.filter((s) => !('type' in s) || s.type !== 'http'),
+          mcpServers: supportsHttpMcp ? options.mcpServers : bridgeHttpMcpServers(options.mcpServers, shimPath),
         });
       };
       const created = await handshake();

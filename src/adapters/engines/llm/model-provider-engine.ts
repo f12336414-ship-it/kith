@@ -20,6 +20,7 @@ import type {
 import type { ModelProviderSettings } from '../../../contracts/model-types.js';
 import type { ConnectionTestResult } from '../../../contracts/settings-types.js';
 import { buildUserMessage, createLanguageModel, createProviderProxy, safeModelError } from './model-provider-client.js';
+import { connectExternalMcpTools } from './mcp-tool-bridge.js';
 
 function fieldToJsonSchema(field: ToolParamField): JSONSchema7 {
   const base: JSONSchema7 = {};
@@ -128,12 +129,13 @@ export class ModelProviderEngine implements AgentEnginePort {
     const credentialId = (key: string) => createHash('sha256').update(key).digest('hex');
     const initialCredential = credentialId(cfg.apiKeySecretName ? this.secrets.get(cfg.apiKeySecretName) ?? '' : 'local');
     const history: ModelMessage[] = [];
-    const tools = buildModelProviderTools(this.toolSpecs, sessionId, options);
-    const externalMcps = options.mcpServers.filter((s) => s.name !== 'kith-core').map((s) => s.name);
-    if (externalMcps.length > 0) {
+    const internalTools = buildModelProviderTools(this.toolSpecs, sessionId, options);
+    const mcpBridge = await connectExternalMcpTools(options.mcpServers, sessionId, options);
+    const tools: ToolSet = { ...mcpBridge.tools, ...internalTools };
+    if (mcpBridge.warnings.length > 0) {
       history.push({
         role: 'system',
-        content: `Note: Direct Model Provider engine runs in cwd "${options.cwd}" with built-in kith tools only. External MCP servers (${externalMcps.join(', ')}) are not mounted on this engine; do not claim to have invoked them.`,
+        content: `Note: Some external MCP servers failed to connect (${mcpBridge.warnings.join('; ')}); do not claim to have invoked them.`,
       });
     }
     let activeAbort: AbortController | null = null;
@@ -220,6 +222,7 @@ export class ModelProviderEngine implements AgentEnginePort {
       close: async () => {
         closed = true;
         activeAbort?.abort();
+        await mcpBridge.close();
       },
     };
   }

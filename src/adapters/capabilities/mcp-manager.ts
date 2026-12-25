@@ -41,6 +41,7 @@ export class ExternalMcpManager implements ExternalMcpPort {
     const isBrowserTag = (t: string) => t === 'browser' || t === 'web' || /^browser:[\w.-]{1,64}$/.test(t);
     const existing = configs.find((c) => c.name === 'kith-browser');
     if (existing) {
+      if (existing.transport === 'http' && existing.url?.trim()) return;
       const env = existing.env ?? {};
       const needsUpdate =
         existing.command !== opts.command ||

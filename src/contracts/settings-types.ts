@@ -157,6 +157,7 @@ export interface SiteBinding {
 export interface MemoryServiceSettings {
   enabled: boolean;
   baseUrl: string;
+  mcpGatewayUrl?: string;
   ownerId: string;
   sourceId: string;
   autoRecall: boolean;
