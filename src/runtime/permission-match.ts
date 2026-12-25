@@ -10,7 +10,7 @@ import { platformId } from './permission-target.js';
 
 export const MANAGED_BROWSER_SERVERS = new Set(['browser-use', 'playwright', 'kith-browser']);
 
-const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
+export const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
 const VALID_TOOL_ID_RE = /^[a-zA-Z0-9._:/-]+$/;
 const DISCOVERY_READONLY_BROWSER_TOOLS = new Set([
   'browser_navigate', 'browser_go_back', 'browser_scroll', 'browser_extract',
@@ -79,7 +79,7 @@ export const isPublish = (key: Rule) => PUBLISH_RULES.includes(key);
 const rank = { allow: 0, ask: 1, redirect: 2, deny: 3 };
 const system = '系统保护';
 const DISCOVERY_DENIED_RULES = new Set<Rule>([
-  'publish', 'reply', 'draft', 'mail', 'unlock', 'memory', 'skill',
+  'publish', 'reply', 'draft', 'mail', 'unlock', 'memory', 'memoryMutate', 'skill',
   'sandbox', 'install', 'deleteFile', 'outside', 'unverifiedShell', 'restricted',
 ]);
 const TEMP_WORKER_ALLOWED_RULES = new Set<Rule>([
@@ -88,15 +88,45 @@ const TEMP_WORKER_ALLOWED_RULES = new Set<Rule>([
 const TEMP_WORKER_ALLOWED_TOOLS = new Set<string>([
   'kith_sandbox_exec', 'kith_read_public_page', 'kith_discovery_fetch', 'kith_hf_files',
 ]);
+export const MEMORY_PROXY_TOOLS: ReadonlySet<string> = new Set([
+  'kith_memory_recall', 'kith_memory_timeline', 'kith_memory_source',
+  'kith_memory_reflect', 'kith_memory_correct', 'kith_memory_forget',
+]);
 const RESTRICTED_ORCHESTRATION_TOOLS = new Set<string>([
   'kith_mission_create', 'kith_mission_cancel', 'kith_summon_temp_worker', 'kith_workstream_create', 'kith_promote_temp_role',
 ]);
 export const isTempWorkerAllowedTool = (tool: string): boolean => TEMP_WORKER_ALLOWED_TOOLS.has(tool);
+export const isMemoryProxyToolDenied = (
+  tool: string,
+  ctx: { scopeId?: string; ephemeralWorker?: boolean; readOnly?: boolean; previewOnly?: boolean },
+): boolean => MEMORY_PROXY_TOOLS.has(tool)
+  && Boolean(ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.previewOnly);
 export const isRestrictedOrchestrationTool = (
   tool: string,
   ctx: { scopeId?: string; readOnly?: boolean; denyPlatformWrites?: boolean },
 ): boolean => RESTRICTED_ORCHESTRATION_TOOLS.has(tool)
   && Boolean(ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites);
+export function getInternalToolDenyReason(
+  tool: string,
+  ctx: { scopeId?: string; ephemeralWorker?: boolean; readOnly?: boolean; previewOnly?: boolean; denyPlatformWrites?: boolean },
+): string | null {
+  if (ctx.ephemeralWorker && !isTempWorkerAllowedTool(tool)) {
+    return '外包临时工仅允许调用隔离沙箱与公开读取工具';
+  }
+  if (isMemoryProxyToolDenied(tool, ctx)) {
+    return '受限、探索、只读或仅预览任务禁止访问长期记忆代理工具';
+  }
+  if (isRestrictedOrchestrationTool(tool, ctx)) {
+    return '只读、仅预览或探索任务禁止调用协作编排与外包工具';
+  }
+  if (tool === 'kith_notify_user' && (ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites)) {
+    return '只读或探索任务禁止调用通用系统广播通知';
+  }
+  if ((tool === 'kith_monitor_plan_save' || tool === 'kith_subscription_save') && (ctx.scopeId === 'ws:discovery' || ctx.readOnly)) {
+    return '只读或探索任务禁止修改监控计划或事件订阅';
+  }
+  return null;
+}
 
 export function targetKey(t: RuleTarget) {
   return JSON.stringify([t.scopeId, t.platform, t.account]);

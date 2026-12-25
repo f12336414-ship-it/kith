@@ -7,6 +7,7 @@ import type { CapabilityDescriptor, LessonFeedbackInput, MemorySaveToolInput } f
 import { createActionToolSpecs } from './action-tools.js';
 import { createContextToolSpecs } from './context-tools.js';
 import { createDiscoveryToolSpecs } from './discovery-tools.js';
+import { createMemoryToolSpecs, type MemoryToolHandlers } from './memory-tools.js';
 import { createEmailToolSpecs } from './email-tools.js';
 import { createMissionToolSpecs } from './mission-tools.js';
 import { createMonitoringToolSpecs } from './monitoring-tools.js';
@@ -268,6 +269,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
   if (runtime) specs.push(...createTaskUtilitySpecs(defineTool, runtime));
   specs.push(...createEmailToolSpecs(handlers, defineTool));
   specs.push(...createContextToolSpecs(handlers, defineTool));
+  specs.push(...createMemoryToolSpecs(handlers as unknown as MemoryToolHandlers, defineTool));
   specs.push(...createActionToolSpecs(handlers, defineTool));
   specs.push(...createMonitoringToolSpecs(handlers, defineTool));
   specs.push(...createDiscoveryToolSpecs(handlers, defineTool, runtime?.proxyUrl));

@@ -154,6 +154,34 @@ export interface SiteBinding {
   note?: string;
 }
 
+export interface MemoryServiceSettings {
+  enabled: boolean;
+  baseUrl: string;
+  ownerId: string;
+  sourceId: string;
+  autoRecall: boolean;
+  primaryTimeoutMs: number;
+  semanticTimeoutMs: number;
+  maxItemsPerTurn: number;
+  maxCharsPerTurn: number;
+  acpCumulativeMaxChars: number;
+  cutoverLegacyCore: boolean;
+}
+
+export const DEFAULT_MEMORY_SERVICE_SETTINGS: MemoryServiceSettings = {
+  enabled: false,
+  baseUrl: 'http://127.0.0.1:3195',
+  ownerId: 'owner_default',
+  sourceId: 'kith_local',
+  autoRecall: true,
+  primaryTimeoutMs: 150,
+  semanticTimeoutMs: 700,
+  maxItemsPerTurn: 5,
+  maxCharsPerTurn: 1200,
+  acpCumulativeMaxChars: 4800,
+  cutoverLegacyCore: false,
+};
+
 export interface KithSettings {
   approvals?: ApprovalPolicy;
   models: ModelCatalog;
@@ -166,6 +194,7 @@ export interface KithSettings {
   emails?: EmailAccountConfig[];
   persona?: PersonaSettings;
   discovery?: DiscoverySettings;
+  memoryService?: MemoryServiceSettings;
 }
 
 export interface LocalCliAuthInfo {

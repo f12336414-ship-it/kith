@@ -88,7 +88,7 @@ test('Tool catalog is the single source for lane visibility and permission mode'
     const result = decideTaskPermission(req);
     assert.equal(result.rule, row.category ?? row.access, spec.name);
     assert.equal(result.effect, row.access !== 'read', spec.name);
-    assert.equal(result.decision, ['sandbox','mail','install','publish','skill'].includes(row.category) ? 'ask' : 'allow', spec.name);
+    assert.equal(result.decision, ['sandbox','mail','install','publish','skill','memoryMutate'].includes(row.category) ? 'ask' : 'allow', spec.name);
   }
 });
 
