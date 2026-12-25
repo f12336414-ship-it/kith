@@ -267,4 +267,47 @@ export function collectFromKithDb(
       });
     }
   }
+
+  if (tables.has('external_actions')) {
+    for (const r of db.prepare('SELECT * FROM external_actions ORDER BY created_at ASC, id ASC').all() as Array<Record<string, unknown>>) {
+      const id = str(r.id);
+      if (!id) continue;
+      const scopeId = str(r.scope_id).trim() || 'main';
+      const workId = resolveScopeWorkId(scopeId, workIdBySlug);
+      const taskId = optStr(r.task_id);
+      const platform = str(r.platform);
+      const account = str(r.account);
+      const actionType = str(r.action_type);
+      const status = str(r.status);
+      const title = optStr(r.title);
+      const extId = optStr(r.external_id);
+      const extUrl = optStr(r.external_url);
+      const note = optStr(r.note);
+      const bodyParts = [`[${platform}/${account}] ${actionType} (${status})`];
+      if (title) bodyParts.push(title);
+      if (extId) bodyParts.push(`id=${extId}`);
+      if (extUrl) bodyParts.push(extUrl);
+      if (note) bodyParts.push(note);
+      out.push({
+        event: {
+          sourceEventId: `external_action:${id}`,
+          kind: 'external_action',
+          actor: 'kith-action-guard',
+          body: bodyParts.join(' | '),
+          occurredAt: str(r.updated_at, str(r.created_at, '1970-01-01T00:00:00.000Z')),
+          context: { originScope: scopeId, ...(taskId ? { taskId } : {}), ...(workId ? { workId } : {}) },
+          ...(taskId ? { relations: [{ type: 'derived_from', toKind: 'event', targetSourceId: sourceId, targetSourceEventId: `task:${taskId}:created` }] } : {}),
+          metadata: {
+            actionId: id, platform, account, actionType, status,
+            ...(extId ? { externalId: extId } : {}),
+            ...(extUrl ? { externalUrl: extUrl } : {}),
+            ...(optStr(r.target_key) ? { targetKey: optStr(r.target_key) } : {}),
+            ...(title ? { title } : {}),
+            ...(optStr(r.evidence_source) ? { evidenceSource: optStr(r.evidence_source) } : {}),
+          },
+        },
+        artifactRefs: note ? extractAttachmentRefs(note) : [],
+      });
+    }
+  }
 }

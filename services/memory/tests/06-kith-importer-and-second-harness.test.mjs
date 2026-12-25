@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { startMemoryDaemon } from '../dist/daemon.js';
 import { importKithWorkspace } from '../dist/kith-importer.js';
+import { verifyKithMigration } from '../dist/kith-verify.js';
 import { MemoryCoreStore } from '../dist/store.js';
 
 function tmpDir(prefix) {
@@ -52,6 +53,7 @@ function buildSyntheticKithWorkspace(wsDir) {
     CREATE TABLE mission_nodes (id TEXT PRIMARY KEY, mission_id TEXT, title TEXT, objective TEXT, worker_type TEXT, target_slug TEXT, status TEXT, task_id TEXT, attempt INTEGER, output_summary TEXT, output_artifacts_json TEXT, created_at TEXT);
     CREATE TABLE workstreams (slug TEXT PRIMARY KEY, title TEXT, status TEXT, autonomy TEXT, cadence TEXT, updated_at TEXT);
     CREATE TABLE lessons (id TEXT PRIMARY KEY, scope TEXT, summary TEXT, detail TEXT, source_task_id TEXT, hit_count INTEGER, superseded_by TEXT, status TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE external_actions (id TEXT PRIMARY KEY, task_id TEXT, scope_id TEXT, platform TEXT, account TEXT, action_type TEXT, content_hash TEXT, title TEXT, target_hint TEXT, status TEXT, external_id TEXT, external_url TEXT, note TEXT, created_at TEXT, updated_at TEXT, target_key TEXT, evidence_source TEXT, publish_intent_id TEXT);
   `);
   hot.prepare('INSERT INTO workstreams VALUES (?,?,?,?,?,?)').run('x-ops', 'X 运营', 'active', 'guarded', 'daily', '2026-12-20T00:00:00Z');
   hot.prepare('INSERT INTO messages VALUES (?,?,?,?,?,?,?)').run('msg_1', 's1', 'ws:x-ops', 'user', '查看报告并跳过登录码 artifacts/login-qr.png 和缺文件 artifacts/missing-file.pdf', 'artifacts/report.md', '2026-12-20T01:00:00Z');
@@ -60,6 +62,7 @@ function buildSyntheticKithWorkspace(wsDir) {
   hot.prepare('INSERT INTO missions VALUES (?,?,?,?,?,?,?)').run('m_1', '季度复盘任务', '汇总数据', 'main', 'done', '产出于 artifacts/missions/m1/deliverable.txt', '2026-12-20T03:00:00Z');
   hot.prepare('INSERT INTO mission_nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('mn_1', 'm_1', '整理附件', '输出报告', 'worker', 'x-ops', 'done', 't_1', 1, '已生成交付件', '["artifacts/missions/m1/deliverable.txt"]', '2026-12-20T03:05:00Z');
   hot.prepare('INSERT INTO lessons VALUES (?,?,?,?,?,?,?,?,?,?)').run('l_1', 'x-ops', '旧发布策略', '直接外发不再允许', 't_1', 3, 'l_2', 'retired', '2026-12-19T00:00:00Z', '2026-12-20T04:00:00Z');
+  hot.prepare('INSERT INTO external_actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('act_1', 't_1', 'ws:x-ops', 'csdn', 'm0_test', 'publish', 'hash1', '测试发布', null, 'confirmed', 'ext_173007336', 'https://blog.csdn.net/m0_test/article/details/173007336', 'ok', '2026-12-20T05:00:00Z', '2026-12-20T05:05:00Z', 'csdn:test-1', 'model_reported', null);
   hot.close();
 
   // Cold archive DB missing v15/human_check_reason columns.
@@ -118,7 +121,7 @@ test('Kith historical workspace importer, idempotency, second independent MCP ha
     assert.equal(coreEvt.body.includes('核心原则'), true);
     const projEvt = store.db.prepare('SELECT body FROM events WHERE owner_id = ? AND source_event_id = ?').get(owner, 'doc:project:x-ops');
     assert.ok(projEvt && !projEvt.body.includes('workstream: x-ops'));
-    for (const key of ['message:msg_1', 'task:t_1:created', 'task:t_1:receipt', 'playbook:l_1:v1', 'doc:inbox.md', 'message:cold_m1']) {
+    for (const key of ['message:msg_1', 'task:t_1:created', 'task:t_1:receipt', 'playbook:l_1:v1', 'external_action:act_1', 'doc:inbox.md', 'message:cold_m1']) {
       assert.ok(store.db.prepare('SELECT 1 FROM events WHERE owner_id = ? AND source_event_id = ?').get(owner, key), `missing canonical key ${key}`);
     }
 
@@ -127,6 +130,15 @@ test('Kith historical workspace importer, idempotency, second independent MCP ha
     assert.equal(second.inserted, 0);
     assert.equal(second.conflicts, 0);
     assert.equal(second.deduplicated, first.inserted);
+
+    // 2b. Full migration verifier checks counts, blobs, search parity, and retired lesson isolation.
+    const migCheck = await verifyKithMigration({ kithWorkspaceDir: wsDir, memoryStore: store, ownerId: owner, sourceId });
+    assert.equal(migCheck.ok, true, JSON.stringify(migCheck.errors));
+    assert.equal(migCheck.counts.external_actions.present, 1);
+    assert.equal(migCheck.blobIntegrity.verified, 3);
+    assert.equal(migCheck.blobIntegrity.ephemeralCount, 0);
+    assert.equal(migCheck.searchParity.every((p) => p.ok), true);
+    assert.equal(migCheck.retiredLessonIsolation.every((r) => r.ok), true);
     store.close();
 
     // 3. Issue tokens via CLI `token-issue`, then connect via a Second Independent Harness MCP client.

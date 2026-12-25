@@ -1,7 +1,10 @@
 import path from 'node:path';
 import { exportArchive, exportTombstoneLog, importArchive, verifyArchive } from './archive.js';
 import { AuthStore } from './auth-store.js';
+import { RuleBasedMemoryExtractor } from './extractor.js';
+import { MemoryJobWorker } from './job-worker.js';
 import { importKithWorkspace } from './kith-importer.js';
+import { verifyKithMigration } from './kith-verify.js';
 import { MemoryQueryEngine } from './query.js';
 import { MemoryCoreStore } from './store.js';
 import type { EntityKind, Role } from './types.js';
@@ -64,6 +67,41 @@ async function main(): Promise<void> {
     }
     return;
   }
+  if (cmd === 'extract' && args[0]) {
+    const ownerId = flagValue(args, '--owner') ?? 'owner_default';
+    const store = new MemoryCoreStore(args[0]);
+    try {
+      const worker = new MemoryJobWorker({ store, extractor: new RuleBasedMemoryExtractor(), batchSize: 100 });
+      let extractedEvents = 0;
+      let memoriesCreated = 0;
+      let memoriesEvolved = 0;
+      while (true) {
+        const r = await worker.extractPendingForOwner(ownerId, 100);
+        extractedEvents += r.extractedEvents;
+        memoriesCreated += r.memoriesCreated;
+        memoriesEvolved += r.memoriesEvolved;
+        if (r.extractedEvents === 0) break;
+      }
+      const st = store.getEngineState(ownerId);
+      console.log(JSON.stringify({ ok: true, ownerId, extractedEvents, memoriesCreated, memoriesEvolved, extractedThrough: st.extractedThrough, committedSeq: store.currentSeq(ownerId) }, null, 2));
+    } finally {
+      store.close();
+    }
+    return;
+  }
+  if (cmd === 'verify-kith' && args[0] && args[1]) {
+    const ownerId = flagValue(args, '--owner') ?? 'owner_default';
+    const sourceId = flagValue(args, '--source') ?? 'kith_local';
+    const store = new MemoryCoreStore(args[1]);
+    try {
+      const res = await verifyKithMigration({ kithWorkspaceDir: args[0], memoryStore: store, ownerId, sourceId });
+      console.log(JSON.stringify(res, null, 2));
+      process.exitCode = res.ok ? 0 : 1;
+    } finally {
+      store.close();
+    }
+    return;
+  }
   if (cmd === 'token-issue' && args[0] && args[1] && args[2]) {
     const role = args[2] as Role;
     if (!VALID_ROLES.includes(role)) {
@@ -107,7 +145,7 @@ async function main(): Promise<void> {
     }
     return;
   }
-  console.error('Usage: cli.js <verify|export|export-tombstones|import|import-kith|token-issue|query|trace> ...');
+  console.error('Usage: cli.js <verify|export|export-tombstones|import|import-kith|extract|verify-kith|token-issue|query|trace> ...');
   process.exitCode = 1;
 }
 
