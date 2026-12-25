@@ -1,10 +1,21 @@
+import type { MemoryRecallResultDto } from '../contracts/memory-service-ports.js';
 import type {
   InternalToolHandlers,
   MemoryServiceClientAuth,
   MemoryServiceClientPort,
   ToolExecutionContext,
 } from '../contracts/ports.js';
-import type { TaskRecord } from '../contracts/types.js';
+import type { MemorySearchHit, TaskRecord } from '../contracts/types.js';
+
+export function mapRecallToSearchHits(res: MemoryRecallResultDto, limit?: number): MemorySearchHit[] {
+  const items = limit !== undefined && limit > 0 ? res.items.slice(0, limit) : res.items;
+  return items.map((item, idx) => ({
+    path: item.targetKind === 'memory' ? `memory:${item.id}` : `event:${item.id}`,
+    title: item.kind,
+    snippet: item.text,
+    rank: idx,
+  }));
+}
 
 export interface MemoryToolHandlerDeps {
   client: MemoryServiceClientPort;

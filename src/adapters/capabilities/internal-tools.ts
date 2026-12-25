@@ -104,12 +104,12 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
       { url: { type: 'string', min: 1, max: 256 } }, (p, ctx) => readPublicBlog(p.url as string, ctx)),
     defineTool(
       'kith_memory_search',
-      'Search Kith shared Markdown consensus memory (FTS5) and scoped lessons.',
+      'Search Kith long-term memory (independent memory service when enabled) and scoped local lessons.',
       {
         query: { type: 'string', min: 1, description: 'Keywords or topic to search' },
         limit: { type: 'number', integer: true, min: 1, max: 20, optional: true, description: 'Max results per category' },
       },
-      (p) => handlers.memorySearch(p.query as string, p.limit as number | undefined)
+      (p, ctx) => handlers.memorySearch(p.query as string, p.limit as number | undefined, ctx)
     ),
     defineTool(
       'kith_memory_save',

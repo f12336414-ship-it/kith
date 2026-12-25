@@ -18,16 +18,6 @@ const HUMAN_CHECK_REASONS = new Set<TaskHumanCheckReason>([
   'receipt_unavailable',
 ]);
 
-export function toFtsQuery(raw: string): string {
-  const tokens = raw
-    .trim()
-    .split(/\s+/)
-    .map((t) => t.replace(/["'*^(){}[\]:]/g, '').trim())
-    .filter(Boolean);
-  if (tokens.length === 0) return '';
-  return tokens.map((t) => `"${t}"`).join(' OR ');
-}
-
 export function storedTaskScope(projectSlug: (name: string) => string, project: unknown, linkedSlug?: unknown): string {
   for (const value of [project, linkedSlug]) {
     if (typeof value !== 'string' || !value.trim() || /[\\/]/.test(value) || /^\.md$/i.test(value.trim())) continue;
@@ -157,20 +147,6 @@ CREATE TABLE IF NOT EXISTS seen_signals (
   salience INTEGER NOT NULL DEFAULT 0,
   wake_when TEXT,
   updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS memory_docs (
-  path TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  content TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-  path UNINDEXED,
-  title,
-  content,
-  tokenize = 'unicode61'
 );
 
 CREATE TABLE IF NOT EXISTS lessons (

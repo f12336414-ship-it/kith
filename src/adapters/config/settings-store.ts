@@ -154,7 +154,6 @@ function sanitizeMemoryService(base: MemoryServiceSettings, patch?: Partial<Memo
     maxItemsPerTurn: clamp(patch.maxItemsPerTurn, base.maxItemsPerTurn, 1, 20),
     maxCharsPerTurn: clamp(patch.maxCharsPerTurn, base.maxCharsPerTurn, 100, 8000),
     acpCumulativeMaxChars: clamp(patch.acpCumulativeMaxChars, base.acpCumulativeMaxChars, 400, 32_000),
-    cutoverLegacyCore: patch.cutoverLegacyCore !== undefined ? Boolean(patch.cutoverLegacyCore) : base.cutoverLegacyCore,
   };
 }
 

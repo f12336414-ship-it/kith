@@ -48,6 +48,7 @@ import type { TaskStoreService } from '../runtime/task-store-service.js';
 import type { WorkstreamActivityTracker } from '../runtime/workstream-activity.js';
 import type { WorkstreamRuntime } from '../runtime/workstream-runtime.js';
 import type { WorkstreamService } from '../runtime/workstream-service.js';
+import { mapRecallToSearchHits } from '../runtime/memory-tool-handlers.js';
 import type { MemoryServiceWiring } from './memory-wiring.js';
 
 export interface WebRouteWiringDeps {
@@ -127,7 +128,26 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       },
     }),
     createKnowledgeRoutes({
-      memory: d.memory, skills: d.skillLoader, artifacts: d.storage.artifacts,
+      memory: {
+        readCore: () => d.memory.readCore(),
+        writeCore: (content, reason) => d.memory.writeCore(content, reason),
+        readInbox: () => d.memory.readInbox(),
+        listProjects: () => d.memory.listProjects(),
+        search: async (query, limit = 10) => {
+          const local = d.memory.search(query, limit);
+          if (!d.memoryService?.enabled || !d.memoryService.client) return local;
+          const recalled = await d.memoryService.client.recall({ query, limit }, { role: 'supervisor' });
+          return { memories: mapRecallToSearchHits(recalled, limit), lessons: local.lessons };
+        },
+        listLessons: (scope) => d.memory.listLessons(scope),
+        recordLessonFeedback: (input) => d.memory.recordLessonFeedback(input),
+        deleteLesson: (id) => d.memory.deleteLesson(id),
+        forget: (topic) => d.memory.forget(topic),
+        listHistory: (limit) => d.memory.listHistory(limit),
+        getDiff: (hash) => d.memory.getDiff(hash),
+        revertCommit: (hash) => d.memory.revertCommit(hash),
+      },
+      skills: d.skillLoader, artifacts: d.storage.artifacts,
       workstreams: {
         listWorkstreams: () => d.workstreams.listWorkstreams(),
         getWorkstreamDetail: (slug) => d.workstreams.getWorkstreamDetail(slug),

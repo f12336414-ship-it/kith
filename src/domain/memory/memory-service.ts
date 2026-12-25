@@ -17,7 +17,7 @@ import {
 } from './lesson-governance.js';
 import { MemoryGit, atomicWriteFile } from './memory-git.js';
 
-const DEFAULT_CORE_MD = `# Kith Core Consensus\n\n## Current Focus\n- Establish Kith Phase 1 minimal controllable partner.\n\n## Preferences & Principles\n- Independent judgment over sycophancy.\n- Transparent, editable local memory.\n`;
+const DEFAULT_CORE_MD = `# Kith Operational Rules\n\n> Long-term personal memory lives in the independent memory service. Keep only static operational rules here.\n\n## Principles\n- Independent judgment over sycophancy.\n- Transparent, editable local runtime rules.\n`;
 
 export class MemoryService implements ProjectMemoryPort {
   private readonly memoryDir: string;
@@ -58,7 +58,6 @@ export class MemoryService implements ProjectMemoryPort {
   writeCore(content: string, reason = 'update core memory'): void {
     const clean = redactSecrets(content);
     atomicWriteFile(this.corePath, clean);
-    this.indexRepo.upsertDocument('memory/core.md', 'Core Consensus', clean);
     this.git.commit(`memory(core): ${reason}`);
     this.eventBus.emit('memory.updated', { target: 'core', detail: reason });
   }
@@ -73,8 +72,6 @@ export class MemoryService implements ProjectMemoryPort {
     const prev = this.readInbox() || '# Proactive Draft Inbox\n\n';
     const next = `${prev.trimEnd()}\n- [${new Date().toISOString()}] ${clean}\n`;
     atomicWriteFile(this.inboxPath, next);
-    this.indexRepo.upsertDocument('memory/inbox.md', 'Proactive Draft Inbox', next);
-    this.git.commit(`memory(inbox): ${reason}`);
     this.eventBus.emit('memory.updated', { target: 'inbox', detail: reason });
   }
 
@@ -126,7 +123,6 @@ export class MemoryService implements ProjectMemoryPort {
     const safe = `${projectSlug(name.replace(/\.md$/i, ''))}.md`;
     const clean = redactSecrets(content);
     atomicWriteFile(path.join(this.projectsDir, safe), clean);
-    this.indexRepo.upsertDocument(`memory/projects/${safe}`, safe, clean);
     this.git.commit(`memory(project): update ${safe}`);
     this.eventBus.emit('memory.updated', { target: 'project', slug: safe.slice(0, -3), detail: `project:${safe}` });
   }
@@ -210,13 +206,12 @@ export class MemoryService implements ProjectMemoryPort {
     const q = query.trim();
     const active = (l: LessonRecord) => !l.supersededBy && l.status !== 'retired';
     if (!q) return { memories: [], lessons: this.indexRepo.listLessons().filter(active).slice(0, limit) };
-    const memories = this.indexRepo.searchDocuments(q, limit);
     const lower = q.toLowerCase();
     const lessons = this.indexRepo
       .listLessons()
       .filter((l) => active(l) && (l.scope.toLowerCase().includes(lower) || l.summary.toLowerCase().includes(lower) || l.detail.toLowerCase().includes(lower)))
       .slice(0, limit);
-    return { memories, lessons };
+    return { memories: [], lessons };
   }
 
   forget(topic: string): { removedCount: number } {
@@ -268,33 +263,21 @@ export class MemoryService implements ProjectMemoryPort {
     const items = this.indexRepo.listLessons(scope).filter((l) => !l.supersededBy);
     const filename = `${storageName(scope)}.md`;
     atomicWriteFile(path.join(this.lessonsDir, filename), formatScopeLessonsMarkdown(scope, items));
-    const active = items.filter((l) => l.status !== 'retired');
-    const rel = `lessons/${filename}`;
-    if (active.length === 0) this.indexRepo.removeDocument(rel);
-    else this.indexRepo.upsertDocument(rel, `Lessons: ${scope}`, formatScopeLessonsMarkdown(scope, active));
   }
 
   private reindexAll(): void {
     fs.mkdirSync(this.lessonsDir, { recursive: true });
     fs.mkdirSync(this.projectsDir, { recursive: true });
-    const paths = [
-      'memory/core.md', 'memory/inbox.md', ...this.listProjects().map((name) => `memory/projects/${name}`),
-      ...fs.readdirSync(this.lessonsDir).filter((name) => name.endsWith('.md')).map((name) => `lessons/${name}`),
-    ];
-    const documents = [];
+    const lessonFiles = fs.readdirSync(this.lessonsDir).filter((name) => name.endsWith('.md')).map((name) => `lessons/${name}`);
     const lessons: ParsedScopeLesson[] = [];
-    for (const rel of paths) {
+    for (const rel of lessonFiles) {
       const file = path.join(this.workspaceDir, rel);
       if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) continue;
       const content = redactSecrets(fs.readFileSync(file, 'utf8'));
-      if (!rel.startsWith('lessons/')) { documents.push({ path: rel, title: path.basename(file), content }); continue; }
       const parsed = parseScopeLessonsMarkdown(content);
       if (!parsed) continue;
       lessons.push(...parsed.lessons);
-      const active = parsed.lessons.filter((l) => (l.status ?? 'verified') !== 'retired')
-        .map((l) => ({ kind: 'playbook' as const, status: 'verified' as const, niche: 'default', pinned: false, id: '', createdAt: '', updatedAt: '', ...l }));
-      if (active.length > 0) documents.push({ path: rel, title: path.basename(file), content: formatScopeLessonsMarkdown(parsed.scope, active) });
     }
-    this.indexRepo.rebuild(documents, lessons);
+    this.indexRepo.rebuild(lessons);
   }
 }

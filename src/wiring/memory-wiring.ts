@@ -35,7 +35,6 @@ export interface MemoryServiceWiring {
   readonly constraintGuard: MemoryConstraintGuard | undefined;
   syncNow(): Promise<unknown>;
   getOutboxStats(): MemorySyncStats;
-  isLegacyCoreCutover(): boolean;
   dispose(): void;
 }
 
@@ -57,7 +56,6 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
       constraintGuard: undefined,
       syncNow: async () => ({ enabled: false }),
       getOutboxStats: () => deps.outbox.getStats(),
-      isLegacyCoreCutover: () => false,
       dispose: () => {},
     };
   }
@@ -117,7 +115,6 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
         : { enabled: false, drain: { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 }, poll: null }
     ),
     getOutboxStats: () => deps.outbox.getStats(),
-    isLegacyCoreCutover: () => isEnabled() && Boolean(resolveSettings().cutoverLegacyCore),
     dispose: () => syncWorker.stop(),
   };
 }

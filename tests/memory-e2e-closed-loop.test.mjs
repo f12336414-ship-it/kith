@@ -141,9 +141,9 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       ownerId,
       sourceId,
       autoRecall: true,
+      maxItemsPerTurn: 5,
       primaryTimeoutMs: 500,
       semanticTimeoutMs: 1000,
-      cutoverLegacyCore: true,
     };
 
     const remoteChangesSeen = [];
@@ -187,7 +187,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       memoryServiceClient: memoryWiring.client,
       resolveWorkId,
       getActiveTurnMessageId: () => chatLane.getActiveTurnMessageId(),
-      isLegacyCoreCutover: () => memoryWiring.isLegacyCoreCutover(),
+      isMemoryServiceEnabled: () => memoryWiring.enabled,
       authorizeToolCall: (taskId, name, input) => approvalGate.authorizeToolCall(taskId, name, input),
       getTaskSignal: () => undefined,
     });
@@ -303,9 +303,14 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     await assert.rejects(() => toolHandlers.memoryRecall({ query: 'X 调研' }, { lane: 'task', taskId: ephTask.task.id }), /Forbidden/i);
     assert.equal(await memoryWiring.recallBridge.recallForWorkerTask({ scopeId: 'tmp:m1_n1', query: 'X 调研', ephemeralWorker: true }), null);
 
-    // Cutover legacy core/inbox rejects writes while project/lesson still allowed.
+    // kith_memory_search routes to independent memory service recall when enabled.
+    const unifiedSearch = await toolHandlers.memorySearch('X 调研 报告', 5, { lane: 'chat' });
+    assert.ok(unifiedSearch.memories.some((m) => m.snippet.includes('https://x.example/post/42')));
+
+    // Long-term core writes refuse via kith_memory_save while short-term inbox/project/lesson stay allowed.
     await assert.rejects(() => toolHandlers.memorySave({ target: 'core', content: 'legacy' }, { lane: 'task', taskId: dispatched.task.id }), /kith_memory_correct/);
-    await assert.rejects(() => toolHandlers.memorySave({ target: 'inbox', content: 'legacy' }, { lane: 'task', taskId: dispatched.task.id }), /kith_memory_correct/);
+    const inboxRes = await toolHandlers.memorySave({ target: 'inbox', content: 'short-term draft note' }, { lane: 'task', taskId: dispatched.task.id });
+    assert.equal(inboxRes.ok, true);
 
     // 2. kith_memory_correct & kith_memory_forget via KithMcpServer + TaskApprovalGate (on an active task).
     const mutTask = taskStore.dispatchTask(
@@ -456,6 +461,13 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       arguments: { query: 'alpha-hist', limit: 5 },
     });
     assert.ok(JSON.parse(histRecallRes.result.content[0].text).items.some((i) => i.text.includes('alpha-hist')));
+
+    // Drain any background extraction from earlier imports before asserting ordinary event sync behavior.
+    const settleDeadline = Date.now() + 2000;
+    while (Date.now() < settleDeadline && daemon.store.getEngineState(ownerId).extractedThrough < daemon.store.currentSeq(ownerId)) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await memoryWiring.syncNow();
 
     // Ordinary workstream event sync must NOT emit invalidating remote changes.
     remoteChangesSeen.length = 0;

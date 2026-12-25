@@ -131,7 +131,8 @@ test('MemoryService writes atomically, commits to dedicated workspace git, upser
     assert.equal(l2.hitCount, 2);
 
     const hits = mem.search('Build Kith');
-    assert.ok(hits.memories.length >= 1);
+    assert.equal(hits.memories.length, 0);
+    assert.equal(mem.search('Reuse profile').lessons.length, 1);
 
     const log = execFileSync('git', ['log', '--oneline'], { cwd: ws, encoding: 'utf8' });
     assert.match(log, /memory\(core\): add focus/);
@@ -447,10 +448,14 @@ test('KithMcpServer and WebChannel bind 127.0.0.1, enforce auth, and serve API +
       body: JSON.stringify({ content: '# Core\n\nLive HTTP update test', reason: 'http test' }),
     });
     assert.equal(putCore.status, 200);
+    const memSnap = await (await fetch(`${base}/api/memory`, { headers: authHeaders })).json();
+    assert.match(memSnap.core, /Live HTTP update test/);
 
+    mem.upsertLesson({ scope: 'general', summary: 'Live lesson check', detail: 'verify search fallback' });
     const searchRes = await fetch(`${base}/api/memory/search?q=Live`, { headers: authHeaders });
     const searchJson = await searchRes.json();
-    assert.ok(searchJson.memories.length >= 1);
+    assert.equal(searchJson.memories.length, 0);
+    assert.ok(searchJson.lessons.some((l) => l.summary === 'Live lesson check'));
 
     await web.stop();
     await mcp.stop();

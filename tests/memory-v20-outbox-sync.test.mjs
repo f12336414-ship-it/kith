@@ -61,8 +61,8 @@ test('v19 -> v20 migration preserves rows, backfills work_id, initializes lesson
     raw.prepare(`INSERT INTO lessons (id, scope, summary, detail, hit_count, created_at, updated_at)
       VALUES (?, 'main', 'Old rule', 'Keep simple', 3, ?, ?)`).run('l_old', now, now);
 
-    assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }), LATEST_SCHEMA_VERSION);
-    assert.equal(LATEST_SCHEMA_VERSION, 20);
+    assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }, 20), 20);
+    assert.equal(LATEST_SCHEMA_VERSION, 21);
 
     const wsRows = raw.prepare('SELECT slug, work_id FROM workstreams ORDER BY slug').all();
     assert.equal(wsRows.length, 2);
@@ -77,8 +77,15 @@ test('v19 -> v20 migration preserves rows, backfills work_id, initializes lesson
     const task = raw.prepare('SELECT id, origin_message_id FROM tasks WHERE id = ?').get('t_old');
     assert.equal(task.origin_message_id, null);
 
+    // Upgrade v20 -> v21 drops legacy memory_fts and memory_docs while preserving lessons.
+    assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }), 21);
+    const legacyTables = raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('memory_docs', 'memory_fts')").all();
+    assert.equal(legacyTables.length, 0);
+    const lessonAfterV21 = raw.prepare('SELECT id, version FROM lessons WHERE id = ?').get('l_old');
+    assert.equal(lessonAfterV21.version, 1);
+
     // Idempotent re-run
-    assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }), 20);
+    assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }), 21);
     raw.close();
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

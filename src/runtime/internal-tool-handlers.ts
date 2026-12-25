@@ -13,7 +13,8 @@ import type { ExternalActionGuard } from './external-action-guard.js';
 import { resolveTaskSandboxMount } from './mission-tool-handlers.js';
 import { resolveMonitorCommand } from './workstream-protocol.js';
 import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
-import { createMemoryToolHandlers } from './memory-tool-handlers.js';
+import { createMemoryToolHandlers, mapRecallToSearchHits } from './memory-tool-handlers.js';
+import type { MemoryRecallResultDto } from '../contracts/memory-service-ports.js';
 
 export interface ToolHandlerDeps {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;
@@ -41,7 +42,7 @@ export interface ToolHandlerDeps {
   memoryServiceClient?: MemoryServiceClientPort;
   resolveWorkId?: (slug: string) => string | undefined;
   getActiveTurnMessageId?: () => string | undefined;
-  isLegacyCoreCutover?: () => boolean;
+  isMemoryServiceEnabled?: () => boolean;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
     Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void }>;
   getTaskSignal?: (id?: string) => AbortSignal | undefined;
@@ -72,18 +73,28 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return result;
     } finally { decision.release?.(); }
   }
+  const memoryTools = deps.memoryServiceClient ? createMemoryToolHandlers({
+    client: deps.memoryServiceClient, resolveScope: scope,
+    inspectTask: (id) => deps.tasks.inspectTask(id), resolveWorkId: deps.resolveWorkId, authorized,
+  }) : undefined;
+  const memSvcEnabled = () => deps.isMemoryServiceEnabled?.() ?? Boolean(deps.memoryServiceClient);
   return {
     platformStep: async (step, ctx) => {
       if (!ctx?.taskId || ctx.lane !== 'task' || !deps.reportPlatform) throw new Error('Requires an active workstream task');
       deps.reportPlatform(ctx.taskId, step);
       return { ok: true };
     },
-    memorySearch: async (query, limit) => deps.memory.search(query, limit),
+    memorySearch: async (query, limit = 8, ctx) => {
+      const local = deps.memory.search(query, limit);
+      if (!memSvcEnabled() || !memoryTools) return local;
+      const recalled = await memoryTools.memoryRecall!({ query, limit }, ctx) as MemoryRecallResultDto;
+      return { memories: mapRecallToSearchHits(recalled, limit), lessons: local.lessons };
+    },
     memorySave: async (input, ctx) => {
       if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
       const origin = scope(ctx);
       if (input.target === 'core') {
-        if (deps.isLegacyCoreCutover?.()) throw new Error('旧版 core.md 已停用；长期共识请改用 kith_memory_correct，工位进展/经验仍使用 target="project"|"lesson"。');
+        if (memSvcEnabled()) throw new Error('长期记忆已迁入独立记忆服务；请改用 kith_memory_correct。工位进展/经验仍使用 target="project"|"lesson"，短期草稿使用 target="inbox"。');
         deps.memory.writeCore(input.content, input.reason ?? 'agent update');
         return { ok: true, detail: 'Updated core.md' };
       }
@@ -95,7 +106,6 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
         return { ok: true, detail: `Saved project ${slug}` };
       }
       if (input.target === 'inbox') {
-        if (deps.isLegacyCoreCutover?.()) throw new Error('旧版 inbox.md 已停用；长期记忆请改用独立记忆服务（kith_memory_correct），工位进展/经验仍使用 target="project"|"lesson"。');
         deps.memory.appendInbox(input.content, input.reason ?? 'agent draft');
         return { ok: true, detail: 'Appended to inbox.md' };
       }
@@ -275,10 +285,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
           },
         }
       : {}),
-    ...(deps.memoryServiceClient ? createMemoryToolHandlers({
-      client: deps.memoryServiceClient, resolveScope: scope,
-      inspectTask: (id) => deps.tasks.inspectTask(id), resolveWorkId: deps.resolveWorkId, authorized,
-    }) : {}),
+    ...(memoryTools ?? {}),
     ...(deps.discoveryRepo ? createDiscoveryToolHandlers(deps.discoveryRepo, scope, deps.discoveryFeedback) : {}),
     createWorkstream: async input => {
       if (!input.goal?.trim() || !input.slug?.trim()) throw new Error('工位标识和目标不能为空');

@@ -167,7 +167,7 @@ async function bootstrap(): Promise<void> {
       discoveryRepo: storage.discovery, discoveryFeedback: (i, _ctx) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'kith' }) }),
       recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       memoryServiceClient: memoryService.client, resolveWorkId,
-      getActiveTurnMessageId: () => getActiveTurnMessageId(), isLegacyCoreCutover: () => memoryService.isLegacyCoreCutover(),
+      getActiveTurnMessageId: () => getActiveTurnMessageId(), isMemoryServiceEnabled: () => memoryService.enabled,
       missionHandlers: createMissionToolHandlers(missions, missionPromotion, (ctx) => ctx?.taskId ? (tasks.inspectTask(ctx.taskId)?.scopeId ?? 'main') : workstreams ? (chatContext.getActiveWorkstreamSlug() ? `ws:${chatContext.getActiveWorkstreamSlug()}` : 'main') : 'main'),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     }),

@@ -30,7 +30,7 @@ export class MemoryGit {
         execFileSync('git', ['init'], { cwd: this.workspaceDir, stdio: 'ignore' });
         execFileSync('git', ['config', 'user.name', 'Kith Memory'], { cwd: this.workspaceDir, stdio: 'ignore' });
         execFileSync('git', ['config', 'user.email', 'kith@local'], { cwd: this.workspaceDir, stdio: 'ignore' });
-        atomicWriteFile(path.join(this.workspaceDir, '.gitignore'), 'kith.db*\nartifacts/\narchive/\nsandbox/\nconfig/secrets.env\n');
+        atomicWriteFile(path.join(this.workspaceDir, '.gitignore'), 'kith.db*\nartifacts/\narchive/\nsandbox/\nconfig/secrets.env\nmemory/inbox.md\n');
         this.commit('chore(memory): initialize workspace memory repository');
       }
     } catch {
@@ -41,7 +41,10 @@ export class MemoryGit {
   commit(message: string): void {
     if (!this.enabled) return;
     try {
-      execFileSync('git', ['add', 'memory', 'lessons', '.gitignore'], { cwd: this.workspaceDir, stdio: 'ignore' });
+      const targets = ['memory/projects', 'memory/core.md', 'lessons', '.gitignore']
+        .filter((rel) => fs.existsSync(path.join(this.workspaceDir, rel)));
+      if (targets.length === 0) return;
+      execFileSync('git', ['add', '--', ...targets], { cwd: this.workspaceDir, stdio: 'ignore' });
       execFileSync('git', ['commit', '-m', message, '--allow-empty'], { cwd: this.workspaceDir, stdio: 'ignore' });
     } catch {
       // Best-effort versioning.

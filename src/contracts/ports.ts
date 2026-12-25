@@ -146,7 +146,7 @@ export interface SandboxPort {
 
 export interface InternalToolHandlers extends MemoryProxyToolHandlers {
   platformStep?: (input: PlatformStep, context?: ToolExecutionContext) => Promise<{ ok: boolean }>;
-  memorySearch(query: string, limit?: number): Promise<{ memories: MemorySearchHit[]; lessons: LessonRecord[] }>;
+  memorySearch(query: string, limit?: number, context?: ToolExecutionContext): Promise<{ memories: MemorySearchHit[]; lessons: LessonRecord[] }>;
   memorySave(input: MemorySaveToolInput, context?: ToolExecutionContext): Promise<{ ok: boolean; detail: string }>;
   lessonFeedback?: (
     input: LessonFeedbackInput,

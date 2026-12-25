@@ -108,7 +108,6 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
       db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       db.exec('PRAGMA incremental_vacuum(200);');
       db.exec('PRAGMA optimize;');
-      db.exec("INSERT INTO memory_fts(memory_fts) VALUES('optimize');");
       try {
         db.exec("INSERT INTO messages_fts(messages_fts) VALUES('optimize');");
       } catch {}

@@ -268,6 +268,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 18, name: 'company_missions_and_temp_workers', apply(db) { applyMissionV18Migration(db); } },
   { version: 19, name: 'temp_role_history_unique_dedupe', apply(db) { applyMissionV19Migration(db); } },
   { version: 20, name: 'memory_service_outbox_and_provenance', apply(db) { applyMemoryV20Migration(db); } },
+  { version: 21, name: 'drop_legacy_memory_fts_and_docs', apply(db) { db.exec('DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS memory_docs;'); } },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

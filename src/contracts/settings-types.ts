@@ -165,7 +165,6 @@ export interface MemoryServiceSettings {
   maxItemsPerTurn: number;
   maxCharsPerTurn: number;
   acpCumulativeMaxChars: number;
-  cutoverLegacyCore: boolean;
 }
 
 export const DEFAULT_MEMORY_SERVICE_SETTINGS: MemoryServiceSettings = {
@@ -179,7 +178,6 @@ export const DEFAULT_MEMORY_SERVICE_SETTINGS: MemoryServiceSettings = {
   maxItemsPerTurn: 5,
   maxCharsPerTurn: 1200,
   acpCumulativeMaxChars: 4800,
-  cutoverLegacyCore: false,
 };
 
 export interface KithSettings {

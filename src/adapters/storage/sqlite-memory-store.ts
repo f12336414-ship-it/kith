@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { PlaybookTransitionType } from '../../contracts/memory-service-ports.js';
 import type { MemoryIndexRepo } from '../../contracts/ports.js';
-import type { LessonKind, LessonRecord, LessonStatus, LessonUpsertInput, MemorySearchHit } from '../../contracts/types.js';
+import type { LessonKind, LessonRecord, LessonStatus, LessonUpsertInput } from '../../contracts/types.js';
 import { enqueuePlaybookOutboxInTx } from './sqlite-memory-outbox.js';
-import { mapLessonRow, toFtsQuery } from './sqlite-schema.js';
+import { mapLessonRow } from './sqlite-schema.js';
 
 function normalizeKind(raw: unknown): LessonKind {
   return raw === 'invariant' || raw === 'antipattern' ? raw : 'playbook';
@@ -35,13 +35,10 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
   }
 
   rebuild(
-    documents: Array<{ path: string; title: string; content: string }>,
     lessons: Array<LessonUpsertInput & { hitCount: number; trials?: number; wins?: number; fails?: number; lastOutcomeAt?: string }>
   ): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.exec('DELETE FROM memory_docs; DELETE FROM memory_fts;');
-      for (const doc of documents) this.upsertDocument(doc.path, doc.title, doc.content);
       const key = (l: LessonUpsertInput) => JSON.stringify([l.scope, l.summary]);
       const existing = new Map(this.listLessons().map((item) => [key(item), item]));
       const syncStats = this.db.prepare(
@@ -80,41 +77,6 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
       this.db.exec('ROLLBACK');
       throw err;
     }
-  }
-
-  upsertDocument(docPath: string, title: string, content: string): void {
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO memory_docs (path, title, content, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(path) DO UPDATE SET title = excluded.title, content = excluded.content, updated_at = excluded.updated_at`
-      )
-      .run(docPath, title, content, now);
-    this.db.prepare('DELETE FROM memory_fts WHERE path = ?').run(docPath);
-    this.db.prepare('INSERT INTO memory_fts (path, title, content) VALUES (?, ?, ?)').run(docPath, title, content);
-  }
-
-  removeDocument(docPath: string): void {
-    this.db.prepare('DELETE FROM memory_docs WHERE path = ?').run(docPath);
-    this.db.prepare('DELETE FROM memory_fts WHERE path = ?').run(docPath);
-  }
-
-  searchDocuments(query: string, limit: number): MemorySearchHit[] {
-    const fts = toFtsQuery(query);
-    if (!fts) return [];
-    const rows = this.db
-      .prepare(
-        `SELECT path, title, snippet(memory_fts, 2, '[', ']', '...', 18) AS snippet, bm25(memory_fts) AS rank
-         FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?`
-      )
-      .all(fts, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      path: String(r.path),
-      title: String(r.title),
-      snippet: String(r.snippet),
-      rank: Number(r.rank),
-    }));
   }
 
   private upsertLessonInTx(input: LessonUpsertInput): LessonRecord {
