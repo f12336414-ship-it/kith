@@ -165,7 +165,7 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
     }
     if (key !== 'read' && key !== 'action' && key !== 'budget') {
       const explicit = layers(policy, t, key).find((v) => v.rules?.[key]);
-      if (explicit?.rules?.[key] === 'deny') {
+      if (!policy.allowAll && explicit?.rules?.[key] === 'deny') {
         return fixed('deny', explicit.source);
       }
       return fixed('allow', '外包隔离沙箱与交付区自动放行');
@@ -177,6 +177,7 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
   if ((t.readOnly || t.denyPlatformWrites) && (isPublish(key) || key === 'draft' || key === 'mail' || key === 'unlock')) {
     return fixed('deny', t.readOnly ? '只读核验任务' : '仅预览或受限任务禁止平台外发');
   }
+  if (policy.allowAll && RULES[key].choices.includes('allow')) return fixed('allow', '全部放行');
   const levels = layers(policy, t, key);
   const config = levels.find(v => v.rules?.[key]);
   const notice = levels.find(v => v.notices?.[key]);

@@ -61,7 +61,16 @@ export function ruleCard(key, spec, effective, override, highlight) {
   </article>`;
 }
 
-export function reviewRows(data, rules, scopes, pageSize) {
+export function allowAllSummary(active) {
+  return `<section class="perm-all-card">
+    <div class="perm-all-head"><strong><i class="perm-dot perm-allow"></i>全部允许放行</strong><span>${active ? '已生效' : '保存后生效'}</span></div>
+    <p>所有可授权操作（命令脚本、工作区内外文件读写与删除、记忆修订、技能保存、沙箱与工具安装、追加预算、桌面控制、平台外发与邮件等）将自动执行，不再弹窗确认。</p>
+    <p class="perm-all-redline"><strong>系统保护红线始终生效：</strong>敏感凭据与密钥（.env / .ssh / kith.db 等）、本机管理与浏览器调试端口、Watchdog、跨工位档案直写、主对话 L0 只读以及探索/只读/外包任务隔离仍会强制拦截。</p>
+    <small>随时可切回「按规则细分」，你之前保存的细分规则会被保留。</small>
+  </section>`;
+}
+
+export function reviewRows(data, rules, scopes, pageSize, allowAll = false) {
   const targetName = t => [scopes.get(t.scopeId) || t.scopeId, t.platform, t.account].filter(Boolean).join(' / ');
   const tips = data.suggestions.map(({ target, rule, approved }, index) =>
     `<div class="perm-tip"><div>${esc(targetName(target))} · ${esc(rules[rule].label)}<p>已同意 ${approved} 次，未见拒绝。可将这条规则设为自动执行。</p></div>
@@ -78,7 +87,7 @@ export function reviewRows(data, rules, scopes, pageSize) {
       <p>命中规则 · ${row.rules.map(k => esc(rules[k]?.label || k)).join('、')}</p>
       <p>现行 ${explain(before)} → 草稿 ${explain(after)}（${esc(after.source)}）</p>
       <small>${esc([row.taskId, row.approvalId].filter(Boolean).join(' · '))}</small>
-      <button type="button" class="btn btn-sm" data-locate="${i}">定位规则</button>
+      ${allowAll ? '' : `<button type="button" class="btn btn-sm" data-locate="${i}">定位规则</button>`}
     </details>`;
   }).join('');
   return tips + (records || '<p>当前范围还没有可回放的操作。</p>') +

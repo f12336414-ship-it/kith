@@ -20,6 +20,7 @@ const target = z.strictObject({
   rules: fields(true, false), notifications: fields(true, true).optional(),
 });
 const schema = z.strictObject({
+  allowAll: z.boolean().optional(),
   defaults: rules, scopes: z.record(scope, rules),
   notifications: z.record(z.union([scope, z.literal('')]), notices).optional(),
   targets: z.array(target).max(500).optional(),
@@ -48,7 +49,9 @@ const schema = z.strictObject({
 export function approvalSettings(input: unknown): ApprovalPolicy {
   const parsed = schema.safeParse(input);
   if (!parsed.success) throw new ApprovalConfigError('无效的审批策略。请检查工作范围、平台账号和各类操作的可选权限。');
-  return parsed.data as ApprovalPolicy;
+  const data = parsed.data as ApprovalPolicy;
+  if (!data.allowAll) delete data.allowAll;
+  return data;
 }
 
 export function validateApprovalDraft(policy: unknown, target: unknown) {

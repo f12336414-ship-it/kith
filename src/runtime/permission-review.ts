@@ -50,7 +50,7 @@ export class PermissionReview {
     const effective = Object.fromEntries((Object.keys(RULES) as RuleId[]).map(key => {
       const row = matchRule(key, selected, draft);
       const choices = RULES[key].choices;
-      const conditional = full && !account && isPublish(key) && row.source === '系统默认';
+      const conditional = !draft.allowAll && full && !account && isPublish(key) && row.source === '系统默认';
       return [key, { ...row, choices, conditional, visible: appliesToTarget(key, selection) }];
     }));
 

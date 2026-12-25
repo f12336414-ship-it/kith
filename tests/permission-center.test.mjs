@@ -16,10 +16,10 @@ import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
 import { TaskStoreService } from '../dist/runtime/task-store-service.js';
 import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
-import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
+import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
 import { PermissionReview } from '../dist/runtime/permission-review.js';
 import { matchPermissions } from '../dist/runtime/permission-match.js';
-import { change, current, ruleCard, reviewRows } from '../web/permission-editor.js';
+import { change, current, ruleCard, reviewRows, allowAllSummary } from '../web/permission-editor.js';
 import { approvalCards } from '../web/approval-cards.js';
 import { until } from './wait-for.mjs';
 
@@ -327,4 +327,96 @@ test('Read-only and reconcile modes permit strictly read-only browser_exec verbs
       assert.equal(res.rule, 'protected');
     }
   }
+});
+
+test('Global allowAll mode allows every authorizable operation while preserving hard boundaries and granular rules', async t => {
+  const allowAllPolicy = approvalSettings({ ...policy(), allowAll: true });
+  assert.equal(allowAllPolicy.allowAll, true);
+  assert.equal(Object.hasOwn(approvalSettings({ ...policy(), allowAll: false }), 'allowAll'), false);
+  assert.throws(() => approvalSettings({ ...policy(), allowAll: 'yes' }), /无效/);
+
+  const ctx = { policy: allowAllPolicy, workspaceDir: process.cwd(), limited: true };
+  const inline = command('python3 query.py');
+  inline.toolName = inline.rawInput.CommandLine;
+  for (const [label, req, extraCtx = {}] of [
+    ['unverifiedShell', inline],
+    ['externalTool', { ...command('ls'), toolName: 'mcp__foreign__execute' }],
+    ['sandbox', tool('kith_sandbox_exec', { command: 'ls', allowNetwork: true })],
+    ['install', tool('kith_register_l2_tool')],
+    ['outside', command('touch /etc/example')],
+    ['restricted', command('git push origin master')],
+    ['deleteFile', { ...tool('delete_file', { path: 'old.txt' }), kind: 'delete' }],
+    ['skill', tool('kith_save_skill')],
+    ['memoryMutate', tool('kith_memory_forget')],
+    ['budget', tool('task_budget')],
+    ['publish', tool('kith_action_reserve', { ...post, account: '' })],
+    ['draft', tool('kith_action_reserve', { ...post, actionType: 'draft_save' })],
+    ['reply', tool('kith_action_reserve', { ...post, actionType: 'reply' })],
+    ['mail', tool('kith_send_email')],
+    ['unlock', tool('kith_action_reconcile', { status: 'failed_safe' })],
+    ['desktop_mcp_mount', tool('desktop_mcp_mount')],
+    ['kith_workstream_create', tool('kith_workstream_create', { autonomy: 'full' })],
+  ]) {
+    const v = decide(req, { ...ctx, ...extraCtx });
+    assert.equal(v.decision, 'allow', label);
+    assert.equal(v.source, '全部放行', label);
+  }
+
+  // Hard boundaries remain denied even when allowAll is enabled.
+  for (const [label, req, extraCtx = {}] of [
+    ['env secret', command('cat .env')],
+    ['local control', command('curl http://127.0.0.1:3190/')],
+    ['watchdog write', { toolName: 'write_file', kind: 'edit', title: 'w', rawInput: { Path: path.join(process.cwd(), 'src', 'watchdog', 'index.ts'), Content: 'x' }, options }],
+    ['other project write', tool('kith_memory_save', { target: 'project', projectName: 'other' })],
+    ['discovery publish', tool('kith_action_reserve', post), { scopeId: 'ws:discovery' }],
+    ['readOnly publish', tool('kith_action_reserve', post), { readOnly: true }],
+    ['denyPlatformWrites publish', tool('kith_action_reserve', post), { denyPlatformWrites: true }],
+    ['readOnly desktop', tool('desktop_mcp_mount'), { readOnly: true }],
+    ['ephemeral non-sandbox', tool('kith_action_reserve', post), { ephemeralWorker: true }],
+  ]) {
+    assert.equal(decide(req, { ...ctx, ...extraCtx }).decision, 'deny', label);
+  }
+  assert.equal(isL0ChatPermissionAllowed(command('ls')), false);
+  assert.equal(isL0ChatPermissionAllowed({ ...tool('write_file', { path: 'a.md' }), kind: 'edit' }), false);
+
+  // API round-trip: preview, persist with granular overrides intact, then revert.
+  const h = fixture(t);
+  const granular = policy();
+  granular.defaults.shellRead = 'ask';
+  granular.scopes['ws:alpha'] = { workspaceWrite: 'deny' };
+  granular.targets = [{ ...target, rules: { publish: 'deny' } }];
+  h.save(granular);
+  const r = h.run(command('date'));
+  await until(h.pending);
+  h.gate.resolve(h.pending().id, 'approved');
+  await r;
+
+  const draftAll = { ...granular, allowAll: true };
+  const preview = await h.api('/api/approval-policy/preview', { selection: { scopeId: 'ws:alpha' }, previous: granular, policy: draftAll });
+  for (const [key, spec] of Object.entries(RULES)) {
+    assert.equal(preview.effective[key].decision, key === 'protected' ? 'deny' : 'allow', spec.label);
+    assert.equal(preview.effective[key].conditional, false, spec.label);
+  }
+  assert.equal(preview.total.expanded, 1);
+
+  const savedAll = (await h.api('/api/approval-policy', { previous: granular, policy: draftAll }, 'PUT')).policy;
+  assert.equal(savedAll.allowAll, true);
+  assert.deepEqual(savedAll.scopes, granular.scopes);
+  assert.deepEqual(savedAll.targets, granular.targets);
+
+  const reverted = { ...savedAll };
+  delete reverted.allowAll;
+  const savedBack = (await h.api('/api/approval-policy', { previous: savedAll, policy: reverted }, 'PUT')).policy;
+  assert.equal(Object.hasOwn(savedBack, 'allowAll'), false);
+  assert.equal(decide(command('date'), { policy: savedBack }).decision, 'ask');
+  assert.equal(decide(tool('kith_action_reserve', post), { policy: savedBack }).decision, 'deny');
+
+  // UI helpers
+  assert.match(allowAllSummary(true), /已生效/);
+  assert.match(allowAllSummary(false), /保存后生效/);
+  assert.match(allowAllSummary(true), /系统保护红线始终生效/);
+  const effective = { decision: 'allow', source: '全部放行', notification: 'push', notificationSource: '系统默认', choices: RULES.unlock.choices };
+  const row = { ...target, ...effective, taskId: 't', time: new Date().toISOString(), rules: ['unlock'], rule: 'unlock', before: effective, after: effective, reason: 'r' };
+  assert.doesNotMatch(reviewRows({ rows: [row], suggestions: [] }, RULES, new Map(), 5, true), /定位规则/);
+  assert.match(reviewRows({ rows: [row], suggestions: [] }, RULES, new Map(), 5, false), /定位规则/);
 });

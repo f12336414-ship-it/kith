@@ -160,7 +160,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     }
     if (tool === 'kith_workstream_create' && raw?.autonomy === 'full') {
       const verdict = decide('memory', '创建完全自治工位', tool);
-      if (verdict.decision !== 'allow') return verdict;
+      if (verdict.decision !== 'allow' || ctx.policy?.allowAll) return verdict;
       return { ...verdict, decision: 'ask', reason: '创建完全自治工位需确认' };
     }
     if (tool === 'kith_memory_save') {
@@ -186,7 +186,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
         }
         if (regMatch === 'mismatch') {
           const sbxCheck = evaluate([{ rule: 'sandbox', reason: '已登记巡检脚本内容或运行维度不匹配，需重新确认' }], true, tool);
-          if (sbxCheck.decision === 'deny') return sbxCheck;
+          if (sbxCheck.decision === 'deny' || ctx.policy?.allowAll) return sbxCheck;
           return { ...sbxCheck, decision: 'ask', source: '已登记脚本校验不匹配', reason: '已登记巡检脚本内容或运行维度不匹配，需重新确认' };
         }
       }
@@ -222,7 +222,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   const projectOnly = () => decide('protected', '工位档案禁止直接写文件，请改用 kith_memory_save(target="project") 更新正文');
   if (fileChange && paths.some(managed)) return projectOnly();
   if (req.toolName === 'desktop_mcp_mount') {
-    if (ctx.readOnly || ctx.denyPlatformWrites || ctx.limited || ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery') {
+    if (ctx.readOnly || ctx.denyPlatformWrites || (ctx.limited && !ctx.policy?.allowAll) || ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery') {
       return decide('protected', '受限任务禁止控制桌面');
     }
     return evaluate([

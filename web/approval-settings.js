@@ -1,9 +1,10 @@
 import { approvalCards, bindApprovalCards } from './approval-cards.js';
 import { escapeHtml as esc } from './markdown.js';
-import { option, current, change, ruleCard, reviewRows } from './permission-editor.js';
+import { option, current, change, ruleCard, reviewRows, allowAllSummary } from './permission-editor.js';
 
 const url = '/api/approval-policy';
 const historyTab = '决策记录';
+const allowAllTab = '全部放行';
 const asTarget = ({ scopeId = '', platform, account } = {}) => ({ scopeId, platform, account });
 const platforms = ['cnblogs', 'csdn', 'juejin', 'x', 'douyin', 'email', 'huggingface'];
 const labels = { cnblogs: '博客园', csdn: 'CSDN', juejin: '掘金', x: 'X', douyin: '抖音', email: '邮件', huggingface: 'Hugging Face' };
@@ -24,11 +25,19 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
     let target = asTarget(focus);
     let selected = focus?.rule;
     const groups = [...new Set(Object.values(rules).map(r => r.group)), historyTab];
-    let group = rules[selected]?.group || groups[0];
+    let group = saved.allowAll ? allowAllTab : (rules[selected]?.group || groups[0]);
     let pageSize = 25;
     let preview, generation = 0, pending = [];
     root.innerHTML = `<form class="permission-center">
       <div data-pending hidden></div>
+      <div class="perm-mode" role="group" aria-label="权限模式">
+        <button type="button" data-mode="custom" aria-pressed="false">
+          <strong>按规则细分</strong><span>按范围、平台和账号分别控制审批与通知</span>
+        </button>
+        <button type="button" data-mode="allowAll" aria-pressed="false">
+          <strong>全部允许放行</strong><span>所有可授权操作直接放行，仅保留系统安全红线</span>
+        </button>
+      </div>
       <div class="perm-filter">
         <label>适用范围<select id="approval-scope">${[...scopes].map(([id,name]) => option(id,name,target.scopeId)).join('')}</select></label>
         <label>平台<select id="approval-platform"></select></label>
@@ -68,11 +77,21 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
         }
         await refresh();
       }, locate(detail) {
+        if (draft.allowAll) {
+          group = allowAllTab;
+          void refresh();
+          return;
+        }
         target = asTarget(detail);
         selected = detail.rule;
         group = rules[selected].group;
         void refresh();
       } });
+      const allowAll = Boolean(draft.allowAll);
+      $('[data-mode="allowAll"]').setAttribute('aria-pressed', String(allowAll));
+      $('[data-mode="custom"]').setAttribute('aria-pressed', String(!allowAll));
+      $('.perm-filter').hidden = allowAll;
+      $('[data-hint]').hidden = allowAll;
       const all = new Set([...platforms, ...targets.map(t => t.platform), ...(target.platform ? [target.platform] : [])]);
       if (!scopes.has(target.scopeId)) {
         scopes.set(target.scopeId, target.scopeId);
@@ -91,12 +110,14 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
         ? '仅展示能识别目标的操作。请使用台账中的账号标识，含 @ 的账号需保留 @。'
         : '账号优先于平台、工位和全局设置。仅留待办也会暂停，汇总提醒每 5 分钟合并未处理项。';
       const available = Object.entries(rules).filter(([key]) => effective[key].visible);
-      const tabs = groups.filter(g => g === historyTab || available.some(([,r]) => r.group === g));
+      const tabs = allowAll ? [allowAllTab, historyTab] : groups.filter(g => g === historyTab || available.some(([,r]) => r.group === g));
       if (!tabs.includes(group)) group = tabs[0];
       $('.perm-tabs').innerHTML = tabs.map(g => `<button type="button" data-tab="${esc(g)}" aria-pressed="${group === g}">${esc(g)}${g === historyTab ? ' · ' + preview.rows.length : ''}</button>`).join('');
       if (group === historyTab) {
         $('[data-body]').innerHTML = `<div class="perm-tip"><p>显示当前范围的近期决策。历史估算仅供参考，不参与授权建议。</p>
-          <button type="button" class="btn btn-sm" data-reload>刷新</button></div>` + reviewRows(preview,rules,scopes,pageSize);
+          <button type="button" class="btn btn-sm" data-reload>刷新</button></div>` + reviewRows(preview,rules,scopes,pageSize,allowAll);
+      } else if (allowAll) {
+        $('[data-body]').innerHTML = allowAllSummary(Boolean(saved.allowAll));
       } else {
         const specific = current(draft, target);
         $('[data-body]').innerHTML = available.filter(([, r]) => r.group === group)
@@ -151,6 +172,23 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
       const btn = e.target.closest('button[type=button]');
       if (!btn || !preview || btn.closest('[data-pending]')) return;
       const fields = btn.dataset;
+      if ('mode' in fields) {
+        if (form.getAttribute('aria-busy') === 'true') return;
+        const enable = fields.mode === 'allowAll';
+        if (Boolean(draft.allowAll) === enable) return;
+        if (enable) {
+          draft.allowAll = true;
+          target = { scopeId: '' };
+          group = allowAllTab;
+        } else {
+          delete draft.allowAll;
+          group = groups[0];
+        }
+        selected = undefined;
+        pageSize = 25;
+        void refresh();
+        return;
+      }
       if ('tab' in fields || 'more' in fields) {
         if (form.getAttribute('aria-busy') === 'true') return;
         if (fields.tab) group = fields.tab;
@@ -174,6 +212,8 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
       e.preventDefault();
       if (save.disabled) return;
       if (preview.total.expanded && !window.confirm('历史回放中有 ' + preview.total.expanded + ' 条操作会新增自动执行。确认保存这些规则？')) return;
+      else if (!preview.total.expanded && !saved.allowAll && draft.allowAll &&
+        !window.confirm('开启「全部允许放行」后，除系统保护红线外，所有可授权操作将自动执行且不再弹窗确认。确认保存？')) return;
       form.inert = true;
       save.disabled = true;
       try {

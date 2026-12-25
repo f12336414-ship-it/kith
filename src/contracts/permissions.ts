@@ -81,7 +81,7 @@ export const RULES = {
   publicRead: category(tools, '受控公开查询', '读取公开文章、作者资料或公开模型文件列表。', normal, 'allow', true),
   helper: category(tools, '管理授权辅助进程', '仅限受控的云盘授权工具。真实登录仍需本人操作。', normal, 'allow'),
   unverifiedShell: category(tools, '无法验证的脚本', '换方案会拦截原脚本，引导任务改用受控工具。', shellChoices, 'redirect'),
-  desktopControl: category(tools, '桌面控制', '本次任务可以读取屏幕并操作键盘、鼠标。每次挂载前需确认。', ['ask', 'deny'], 'ask'),
+  desktopControl: category(tools, '桌面控制', '本次任务可以读取屏幕并操作键盘、鼠标。默认每次挂载前需确认。', normal, 'ask'),
   externalTool: category(tools, '外部工具执行命令', '第三方工具请求执行命令，或执行范围无法核实。', normal, 'ask'),
   workspaceWrite: category(files, '工作区文件写入', '生成或修改草稿、工作产物。也是未单独设置的记忆和技能的上限。', normal, 'allow'),
   progress: category(files, '更新工位进度', '只允许更新本工位档案正文。', normal, 'allow'),
@@ -133,6 +133,7 @@ export interface RegisteredMonitorScript {
   registeredAt?: string;
 }
 export interface ApprovalPolicy {
+  allowAll?: boolean;
   defaults: ApprovalRules;
   scopes: Record<string, ApprovalRules>;
   notifications?: Record<string, Notifications>;
