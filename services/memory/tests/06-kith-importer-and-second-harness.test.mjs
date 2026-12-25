@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { startMemoryDaemon } from '../dist/daemon.js';
+import { extractAttachmentRefs } from '../dist/kith-importer-files.js';
 import { importKithWorkspace } from '../dist/kith-importer.js';
 import { verifyKithMigration } from '../dist/kith-verify.js';
 import { MemoryCoreStore } from '../dist/store.js';
@@ -216,4 +217,39 @@ test('Kith historical workspace importer, idempotency, second independent MCP ha
     fs.rmSync(outsideFile, { force: true });
     for (const d of [wsDir, memDir, arcDir, restoredDir]) fs.rmSync(d, { recursive: true, force: true });
   }
+});
+
+test('extractAttachmentRefs stops before CJK/fullwidth punctuation/closing brackets and skips globs and directory refs', () => {
+  const sample = [
+    '见 artifacts/a.md，后续还有 artifacts/b.png。以及 artifacts/c.json、artifacts/d.txt；',
+    '详情：artifacts/e.md！是否已审：artifacts/f.md？',
+    '括号（artifacts/g.md）与【artifacts/h.md】和《artifacts/i.md》',
+    '引号“artifacts/j.md”与‘artifacts/k.md’',
+    '紧邻中文 artifacts/l.md已发布',
+    '闭合括号 (artifacts/m.md) [artifacts/n.md] {artifacts/o.md}',
+    '通配符 artifacts/x-ops/discoveries-*.json 和 artifacts/x-ops/item-?.json',
+    '目录引用 artifacts/csdn-ops/ 以及 artifacts/x-ops/，详见上方',
+    '目录中文 artifacts/docs/说明.md',
+    'API [link](/api/artifacts?path=artifacts%2Fp.png） [dir](/api/artifacts?path=artifacts%2Fcsdn-ops%2F) [glob](/api/artifacts?path=artifacts%2Fx-*.json)',
+  ].join('\n');
+
+  const refs = extractAttachmentRefs(sample).sort();
+  assert.deepEqual(refs, [
+    'artifacts/a.md',
+    'artifacts/b.png',
+    'artifacts/c.json',
+    'artifacts/d.txt',
+    'artifacts/e.md',
+    'artifacts/f.md',
+    'artifacts/g.md',
+    'artifacts/h.md',
+    'artifacts/i.md',
+    'artifacts/j.md',
+    'artifacts/k.md',
+    'artifacts/l.md',
+    'artifacts/m.md',
+    'artifacts/n.md',
+    'artifacts/o.md',
+    'artifacts/p.png',
+  ]);
 });

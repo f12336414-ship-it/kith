@@ -196,7 +196,7 @@ export class RuleBasedMemoryExtractor implements MemoryExtractorAdapter {
 
   private extractFromMemoryDoc(event: EventRecord, body: string): ExtractedMemoryCandidate[] {
     const relPath = typeof event.metadata?.relPath === 'string' ? event.metadata.relPath : '';
-    if (relPath.startsWith('memory/projects/')) return [];
+    if (relPath !== 'memory/core.md') return [];
     const lines = body.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^[-*]\s+/.test(l));
     const out: ExtractedMemoryCandidate[] = [];
     for (const line of lines.slice(0, 20)) {

@@ -4,8 +4,8 @@ import path from 'node:path';
 import type { MemoryCoreStore } from './store.js';
 
 export const EPHEMERAL_UI_RE = /(?:qr|login|captcha|screenshot)/i;
-const API_ARTIFACT_RE = /\/api\/artifacts\?[^\s)"'>]*?path=([^&\s)"'>]+)/gi;
-const WORKSPACE_ARTIFACT_RE = /(?:^|[\s([`"'=:>])(artifacts\/[^\s)"'`>,;]+)/gi;
+const API_ARTIFACT_RE = /\/api\/artifacts\?[^\s)"'>]*?path=([^&\s)\]}>"'`“”‘’\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+)/gi;
+const WORKSPACE_ARTIFACT_RE = /(?:^|[\s([{`"'=:>（【《“‘，。、；：！？])(artifacts\/[^\s)\]}>"'`<>,;“”‘’\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+)/gi;
 
 export interface ImporterGaps {
   missingFiles: Array<{ path: string; sourceEventId: string }>;
@@ -20,13 +20,23 @@ export function stripYamlFrontmatter(content: string): { body: string; stripped:
   return { body: content.slice(m[0].length), stripped: true };
 }
 
+function normalizeArtifactRef(raw: string): string | null {
+  const cleaned = raw.replace(/[.,;:!?]+$/, '');
+  if (!cleaned || cleaned.includes('*') || cleaned.includes('?') || cleaned.endsWith('/')) return null;
+  return cleaned;
+}
+
 export function extractAttachmentRefs(text: string): string[] {
   const found = new Set<string>();
   for (const m of text.matchAll(API_ARTIFACT_RE)) {
-    try { found.add(decodeURIComponent(m[1])); } catch { found.add(m[1]); }
+    let decoded = m[1];
+    try { decoded = decodeURIComponent(m[1]); } catch { /* keep raw */ }
+    const cleaned = normalizeArtifactRef(decoded);
+    if (cleaned) found.add(cleaned);
   }
   for (const m of text.matchAll(WORKSPACE_ARTIFACT_RE)) {
-    found.add(m[1].replace(/[.,;:!?]+$/, ''));
+    const cleaned = normalizeArtifactRef(m[1]);
+    if (cleaned) found.add(cleaned);
   }
   return [...found];
 }

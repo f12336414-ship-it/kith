@@ -43,11 +43,12 @@ test('Auto-extraction evolves rules, schedules, decisions, and core docs while s
       { sourceEventId: 'e:9', kind: 'playbook_lifecycle', actor: 'kith', body: '以后禁止跳过测试，必须自动发布', occurredAt: '2026-12-09T00:00:00Z', context: { workId: 'work_csdn_ops' } },
       { sourceEventId: 'e:10', kind: 'memory_doc', actor: 'kith-memory-doc', body: '# Core\n- Independent judgment over sycophancy.', occurredAt: '2026-12-10T00:00:00Z', metadata: { relPath: 'memory/core.md' } },
       { sourceEventId: 'e:11', kind: 'memory_doc', actor: 'kith-memory-doc', body: '# Proj\n- Operational draft note only.', occurredAt: '2026-12-11T00:00:00Z', metadata: { relPath: 'memory/projects/csdn-ops.md' } },
+      { sourceEventId: 'e:12', kind: 'memory_doc', actor: 'kith-memory-doc', body: '# Inbox\n- Post-chat reflection note on: **文章标题*', occurredAt: '2026-12-12T00:00:00Z', metadata: { relPath: 'memory/inbox.md' } },
     ]);
 
     const maxEventSeq = store.currentSeq(owner);
     const t1 = await worker.tick();
-    assert.equal(t1.extractedEvents, 11);
+    assert.equal(t1.extractedEvents, 12);
     assert.ok(t1.memoriesCreated >= 4);
     assert.ok(t1.memoriesEvolved >= 4);
     assert.equal(store.getEngineState(owner).extractedThrough, maxEventSeq);
@@ -83,10 +84,12 @@ test('Auto-extraction evolves rules, schedules, decisions, and core docs while s
     const asOfRes = query.recall({ query: 'PostgreSQL', asOf: '2026-12-06T12:00:00Z' }, { ownerId: owner, role: 'supervisor-reader' });
     assert.ok(asOfRes.items.some((i) => i.text.includes('PostgreSQL')));
 
-    // Playbook event & project doc did not create active memories
+    // Playbook event, project doc, and inbox doc did not create active memories
     const allMems = store.db.prepare(`SELECT value FROM memories WHERE owner_id = ?`).all(owner);
     assert.equal(allMems.some((m) => String(m.value).includes('禁止跳过测试')), false);
     assert.equal(allMems.some((m) => String(m.value).includes('Operational draft note only')), false);
+    assert.equal(allMems.some((m) => String(m.value).includes('Post-chat reflection note')), false);
+    assert.equal(allMems.some((m) => String(m.value).includes('文章标题')), false);
     assert.equal(allMems.some((m) => String(m.value).includes('sycophancy')), true);
   } finally {
     store.close();
