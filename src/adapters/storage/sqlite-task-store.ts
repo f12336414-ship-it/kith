@@ -3,6 +3,7 @@ import type { TaskRepo } from '../../contracts/ports.js';
 import type { TaskRecord, TaskStatus, TaskReceipt, TaskHumanCheckReason } from '../../contracts/types.js';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import { mapTaskRow } from './sqlite-schema.js';
+import { enqueueTaskOutboxInTx } from './sqlite-memory-outbox.js';
 
 export const SELECT_TASKS = `SELECT *, EXISTS (
   SELECT 1 FROM pending_task_deliveries WHERE task_id = tasks.id
@@ -10,20 +11,20 @@ export const SELECT_TASKS = `SELECT *, EXISTS (
 
 function insertTaskRowInTx(db: DatabaseSync, task: TaskRecord): void {
   db.prepare(
-    `INSERT INTO tasks (id, kind, title, queue_profile, status, human_check_reason, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, origin_kind, parent_task_id, stop_generation, capability_json, created_at, updated_at, scope_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO tasks (id, kind, title, queue_profile, status, human_check_reason, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, origin_kind, origin_message_id, parent_task_id, stop_generation, capability_json, created_at, updated_at, scope_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     task.id, task.kind, task.title, task.queueProfile, task.status, task.humanCheckReason ?? null,
     task.idempotencyKey, task.sideEffect ? 1 : 0, task.payloadJson,
     task.resourceKeys ? JSON.stringify(task.resourceKeys) : null,
     task.checkpointJson ?? null, task.receipt ? JSON.stringify(task.receipt) : null,
-    task.originKind ?? null, task.parentTaskId ?? null, task.stopGeneration ?? 0,
+    task.originKind ?? null, task.originMessageId ?? null, task.parentTaskId ?? null, task.stopGeneration ?? 0,
     task.capabilityCeiling ? JSON.stringify(task.capabilityCeiling) : null,
     task.createdAt, task.updatedAt, task.scopeId ?? 'main',
   );
 }
 
-export function createTaskInTx(db: DatabaseSync, task: TaskRecord): void {
+export function createTaskInTx(db: DatabaseSync, task: TaskRecord, workspaceDir?: string): void {
   const cleanSlug = parseWorkstreamScopeSlug(task.scopeId);
   let stepPayload: Record<string, unknown> | undefined;
   if (cleanSlug && task.kind === 'workstream-step') {
@@ -36,6 +37,7 @@ export function createTaskInTx(db: DatabaseSync, task: TaskRecord): void {
     }
   }
   insertTaskRowInTx(db, task);
+  enqueueTaskOutboxInTx(db, task, 'created', { workspaceDir, occurredAt: task.createdAt });
   if (cleanSlug) {
     db.prepare('INSERT INTO workstream_runs (workstream_slug, task_id, created_at) VALUES (?, ?, ?)').run(cleanSlug, task.id, task.createdAt);
     if (task.kind === 'workstream-step') {
@@ -57,12 +59,16 @@ export function createTaskInTx(db: DatabaseSync, task: TaskRecord): void {
 }
 
 export class SqliteTaskStore implements TaskRepo {
-  constructor(private readonly db: DatabaseSync, private readonly archived?: (scope: string, key: string) => TaskRecord | null) {}
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly archived?: (scope: string, key: string) => TaskRecord | null,
+    private readonly workspaceDir?: string
+  ) {}
 
   create(task: TaskRecord): void {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      createTaskInTx(this.db, task);
+      createTaskInTx(this.db, task, this.workspaceDir);
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
@@ -102,7 +108,14 @@ export class SqliteTaskStore implements TaskRepo {
     try {
       const task = this.getById(receipt.taskId);
       if (!task || task.status === 'cancelled' || task.receipt) throw new Error('Task no longer running');
-      this.updateStatus(task.id, receipt.status, JSON.stringify({ ...receipt, scopeId: task.scopeId }));
+      const scopedReceipt: TaskReceipt = { ...receipt, scopeId: task.scopeId };
+      const now = this.writeStatusRow(task.id, receipt.status, JSON.stringify(scopedReceipt));
+      enqueueTaskOutboxInTx(
+        this.db,
+        { ...task, status: receipt.status, receipt: scopedReceipt, updatedAt: now },
+        'receipt',
+        { workspaceDir: this.workspaceDir, rawOutput, occurredAt: receipt.finishedAt || now }
+      );
       if (receipt.status === 'done' || receipt.status === 'failed') {
         this.db.prepare('INSERT INTO pending_task_deliveries (task_id, raw_output) VALUES (?, ?)')
           .run(task.id, receipt.artifactPath ? null : rawOutput ?? null);
@@ -148,7 +161,7 @@ export class SqliteTaskStore implements TaskRepo {
     return rows.map(mapTaskRow);
   }
 
-  updateStatus(id: string, status: TaskStatus, receiptJson?: string, humanCheckReason?: TaskHumanCheckReason): void {
+  private writeStatusRow(id: string, status: TaskStatus, receiptJson?: string, humanCheckReason?: TaskHumanCheckReason): string {
     const now = new Date().toISOString();
     const reason = status === 'needs_human_check' ? (humanCheckReason ?? null) : null;
     if (receiptJson !== undefined) {
@@ -158,6 +171,22 @@ export class SqliteTaskStore implements TaskRepo {
     } else {
       this.db.prepare('UPDATE tasks SET status = ?, human_check_reason = ?, updated_at = ? WHERE id = ?')
         .run(status, reason, now, id);
+    }
+    return now;
+  }
+
+  updateStatus(id: string, status: TaskStatus, receiptJson?: string, humanCheckReason?: TaskHumanCheckReason): void {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const now = this.writeStatusRow(id, status, receiptJson, humanCheckReason);
+      const updated = this.getById(id);
+      if (updated) {
+        enqueueTaskOutboxInTx(this.db, updated, 'status', { workspaceDir: this.workspaceDir, occurredAt: now });
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
     }
   }
 

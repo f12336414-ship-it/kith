@@ -6,6 +6,7 @@ import type {
   ExternalActionRepo, MaintenancePort, MemoryIndexRepo, MessageRepo, MissionRepo, MonitorPlanRepo, ProactiveRepo,
   ResourceLockRepo, SchedulerControlRepo, TaskRepo, UsageRepo, WorkstreamRepo, WorkstreamScheduleRepo,
 } from '../../contracts/ports.js';
+import type { MemoryOutboxRepo } from '../../contracts/memory-service-ports.js';
 import { SqliteArchive } from './sqlite-archive.js';
 import { SqliteActionStore } from './sqlite-action-store.js';
 import { SqliteArtifactStore, readDbStats } from './sqlite-artifacts.js';
@@ -15,6 +16,7 @@ import { SqliteDiscoveryStore } from './sqlite-discovery-store.js';
 import { SqliteEventStore } from './sqlite-event-store.js';
 import { SqliteEvolutionStore } from './sqlite-evolution-store.js';
 import { SqliteMemoryStore } from './sqlite-memory-store.js';
+import { SqliteMemoryOutbox } from './sqlite-memory-outbox.js';
 import { SqliteMonitorStore } from './sqlite-monitor-store.js';
 import { getSchemaVersion, runSqliteMigrations } from './sqlite-migrations.js';
 import { SqliteProactiveStore } from './sqlite-proactive-store.js';
@@ -45,6 +47,7 @@ export interface SqliteStorageBundle {
   events: EventInboxRepo;
   discovery: DiscoveryRepo;
   missions: MissionRepo;
+  outbox: MemoryOutboxRepo;
   artifacts: ArtifactStorePort;
   archive: ArchivePort;
   maintenance: MaintenancePort;
@@ -121,9 +124,10 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
   const monitorStore = new SqliteMonitorStore(db);
   const eventStore = new SqliteEventStore(db);
   return {
-    messages: new SqliteChatStore(db),
-    tasks: new SqliteTaskStore(db, (scope, key) => archive.findCompleted(scope, key)),
+    messages: new SqliteChatStore(db, workspaceDir),
+    tasks: new SqliteTaskStore(db, (scope, key) => archive.findCompleted(scope, key), workspaceDir),
     memory: new SqliteMemoryStore(db),
+    outbox: new SqliteMemoryOutbox(db, workspaceDir),
     usage: new SqliteUsageStore(db),
     approvals: runtimeStore, journal,
     actions: new SqliteActionStore(db),
@@ -136,7 +140,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     subscriptions: monitorStore,
     events: eventStore,
     discovery: new SqliteDiscoveryStore(db),
-    missions: new SqliteMissionStore(db),
+    missions: new SqliteMissionStore(db, workspaceDir),
     artifacts,
     archive,
     maintenance,

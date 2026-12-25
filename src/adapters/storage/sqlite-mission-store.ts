@@ -12,11 +12,12 @@ import type {
 import type { TaskRecord } from '../../contracts/types.js';
 import { mapMissionRow, mapNodeRow, queryTempRoleStats, SELECT_MISSION_COUNTS, setTempRolePromoted } from './sqlite-mission-rows.js';
 import { createTaskInTx } from './sqlite-task-store.js';
+import { enqueueMissionNodeOutboxInTx, enqueueMissionOutboxInTx } from './sqlite-memory-outbox.js';
 
 const TERMINAL_MISSION_STATUSES = new Set(['done', 'failed', 'cancelled']);
 
 export class SqliteMissionStore implements MissionRepo {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: DatabaseSync, private readonly workspaceDir?: string) {}
 
   private tx<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE;');
@@ -72,11 +73,14 @@ export class SqliteMissionStore implements MissionRepo {
     ).run(taskId, attempt, now, nodeId, attempt - 1);
     if (Number(res.changes ?? 0) !== 1) return null;
     const updated = this.db.prepare('SELECT * FROM mission_nodes WHERE id = ?').get(nodeId) as Record<string, unknown> | undefined;
-    return updated ? mapNodeRow(updated) : null;
+    if (!updated) return null;
+    const mapped = mapNodeRow(updated);
+    enqueueMissionNodeOutboxInTx(this.db, mapped, this.workspaceDir);
+    return mapped;
   }
 
   bindNodeTaskInTx(nodeId: string, attempt: number, task: TaskRecord): MissionNodeRecord | null {
-    return this.tx(() => this.bindPendingNodeInTx(nodeId, attempt, task.id, () => createTaskInTx(this.db, task)));
+    return this.tx(() => this.bindPendingNodeInTx(nodeId, attempt, task.id, () => createTaskInTx(this.db, task, this.workspaceDir)));
   }
 
   bindExistingNodeTask(nodeId: string, attempt: number, taskId: string): MissionNodeRecord | null {
@@ -142,7 +146,10 @@ export class SqliteMissionStore implements MissionRepo {
         );
       }
       const updated = this.db.prepare('SELECT * FROM mission_nodes WHERE id = ?').get(input.nodeId) as Record<string, unknown> | undefined;
-      return updated ? mapNodeRow(updated) : null;
+      if (!updated) return null;
+      const mapped = mapNodeRow(updated);
+      enqueueMissionNodeOutboxInTx(this.db, mapped, this.workspaceDir);
+      return mapped;
     });
   }
 
@@ -169,22 +176,18 @@ export class SqliteMissionStore implements MissionRepo {
     return row ? mapNodeRow(row) : null;
   }
 
-  updateMissionStatus(
-    missionId: string,
-    status: MissionStatus,
-    patch?: { summary?: string; failureReason?: string; finishedAt?: string },
-  ): MissionRecord | null {
-    const now = new Date().toISOString();
-    const finished = status === 'done' || status === 'failed' || status === 'cancelled'
-      ? (patch?.finishedAt ?? now)
-      : null;
-    this.db.prepare(
-      `UPDATE missions
-       SET status = ?, summary = COALESCE(?, summary), failure_reason = ?, finished_at = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(status, patch?.summary ?? null, patch?.failureReason ?? null, finished, now, missionId);
-    const row = this.db.prepare(`${SELECT_MISSION_COUNTS} WHERE m.id = ?`).get(missionId) as Record<string, unknown> | undefined;
-    return row ? mapMissionRow(row) : null;
+  updateMissionStatus(missionId: string, status: MissionStatus, patch?: { summary?: string; failureReason?: string; finishedAt?: string }): MissionRecord | null {
+    return this.tx(() => {
+      const now = new Date().toISOString();
+      const finished = TERMINAL_MISSION_STATUSES.has(status) ? (patch?.finishedAt ?? now) : null;
+      this.db.prepare(`UPDATE missions SET status = ?, summary = COALESCE(?, summary), failure_reason = ?, finished_at = ?, updated_at = ? WHERE id = ?`)
+        .run(status, patch?.summary ?? null, patch?.failureReason ?? null, finished, now, missionId);
+      const row = this.db.prepare(`${SELECT_MISSION_COUNTS} WHERE m.id = ?`).get(missionId) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      const mapped = mapMissionRow(row);
+      enqueueMissionOutboxInTx(this.db, mapped);
+      return mapped;
+    });
   }
 
   resetNodeForRetry(nodeId: string, errorMessage?: string): MissionNodeRecord | null {
@@ -262,20 +265,15 @@ export class SqliteMissionStore implements MissionRepo {
       if (TERMINAL_MISSION_STATUSES.has(String(mRow.status))) {
         return { mission: mapMissionRow(mRow), transitioned: false, runningTaskIds: [] };
       }
-      const runningRows = this.db.prepare(
-        `SELECT task_id FROM mission_nodes WHERE mission_id = ? AND status = 'running' AND task_id IS NOT NULL`,
-      ).all(missionId) as Array<Record<string, unknown>>;
+      const runningRows = this.db.prepare(`SELECT task_id FROM mission_nodes WHERE mission_id = ? AND status = 'running' AND task_id IS NOT NULL`).all(missionId) as Array<Record<string, unknown>>;
       const runningTaskIds = runningRows.map((r) => String(r.task_id)).filter(Boolean);
       const now = new Date().toISOString();
-      this.db.prepare(
-        `UPDATE mission_nodes SET status = 'cancelled', error_message = COALESCE(error_message, ?), finished_at = ?, updated_at = ?
-         WHERE mission_id = ? AND status IN ('pending', 'running')`,
-      ).run(reason, now, now, missionId);
-      this.db.prepare(
-        `UPDATE missions SET status = 'cancelled', failure_reason = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-      ).run(reason, now, now, missionId);
+      this.db.prepare(`UPDATE mission_nodes SET status = 'cancelled', error_message = COALESCE(error_message, ?), finished_at = ?, updated_at = ? WHERE mission_id = ? AND status IN ('pending', 'running')`).run(reason, now, now, missionId);
+      this.db.prepare(`UPDATE missions SET status = 'cancelled', failure_reason = ?, finished_at = ?, updated_at = ? WHERE id = ?`).run(reason, now, now, missionId);
       const updated = this.db.prepare(`${SELECT_MISSION_COUNTS} WHERE m.id = ?`).get(missionId) as Record<string, unknown>;
-      return { mission: mapMissionRow(updated), transitioned: true, runningTaskIds };
+      const mission = mapMissionRow(updated);
+      enqueueMissionOutboxInTx(this.db, mission);
+      return { mission, transitioned: true, runningTaskIds };
     });
   }
 

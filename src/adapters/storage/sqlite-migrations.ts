@@ -6,6 +6,7 @@ import { applyP0V15Migration } from './sqlite-v15-schema.js';
 import { applyDiscoveryV16Migration } from './sqlite-v16-schema.js';
 import { applyReliabilityV17Migration } from './sqlite-v17-schema.js';
 import { applyMissionV18Migration, applyMissionV19Migration } from './sqlite-v18-schema.js';
+import { applyMemoryV20Migration } from './sqlite-v20-schema.js';
 
 interface MigrationContext {
   projectSlug: (name: string) => string;
@@ -266,6 +267,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 17, name: 'reliability_hardening_v17', apply(db) { applyReliabilityV17Migration(db); } },
   { version: 18, name: 'company_missions_and_temp_workers', apply(db) { applyMissionV18Migration(db); } },
   { version: 19, name: 'temp_role_history_unique_dedupe', apply(db) { applyMissionV19Migration(db); } },
+  { version: 20, name: 'memory_service_outbox_and_provenance', apply(db) { applyMemoryV20Migration(db); } },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
@@ -275,11 +277,7 @@ export function getSchemaVersion(db: DatabaseSync): number {
   return row ? Number(Object.values(row)[0] ?? 0) : 0;
 }
 
-export function runSqliteMigrations(
-  db: DatabaseSync,
-  context: MigrationContext = { projectSlug: String },
-  maxVersion = LATEST_SCHEMA_VERSION,
-): number {
+export function runSqliteMigrations(db: DatabaseSync, context: MigrationContext = { projectSlug: String }, maxVersion = LATEST_SCHEMA_VERSION): number {
   let current = getSchemaVersion(db);
   if (current > LATEST_SCHEMA_VERSION) throw new Error(`Unsupported SQLite schema version ${current}`);
   for (const m of MIGRATIONS) {

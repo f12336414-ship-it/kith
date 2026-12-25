@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { SELECT_TASKS } from './sqlite-task-store.js';
 import { mapTaskRow } from './sqlite-schema.js';
 import { workstreamScopeId } from '../../contracts/context-types.js';
@@ -17,6 +18,7 @@ function parseStringArray(raw: unknown): string[] {
 function mapWorkstreamRow(r: Record<string, unknown>): WorkstreamMetaRow {
   return {
     slug: String(r.slug),
+    workId: typeof r.work_id === 'string' && r.work_id ? r.work_id : undefined,
     title: String(r.title),
     status: String(r.status),
     autonomy: String(r.autonomy),
@@ -80,15 +82,16 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
   }
 
   private upsertRow(row: WorkstreamMetaRow, contentOnly: boolean): void {
+    const workId = row.workId?.trim() || `work_${randomUUID()}`;
     this.db
       .prepare(
         `INSERT INTO workstreams (
-           slug, title, status, autonomy, wait_for, wait_reason, monitor,
+           slug, work_id, title, status, autonomy, wait_for, wait_reason, monitor,
            monitor_interval_sec, monitor_network, max_turns_per_burst,
            platforms_json, browser_profile, cadence, artifact_dir, skill_ids_json, keywords_json,
            control_revision, body_revision, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
          ON CONFLICT(slug) DO UPDATE SET
            title = excluded.title,
            ${contentOnly ? '' : ''}max_turns_per_burst = excluded.max_turns_per_burst,
@@ -102,6 +105,7 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
       )
       .run(
         row.slug,
+        workId,
         row.title,
         row.status,
         row.autonomy,

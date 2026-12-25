@@ -1,0 +1,234 @@
+export type MemoryOutboxStatus = 'pending' | 'sending' | 'acked' | 'conflict' | 'failed';
+export type MemoryOutboxEntityKind = 'message' | 'task' | 'mission' | 'mission_node' | 'playbook';
+export type MemoryArtifactCategory = 'user_attachment' | 'deliverable' | 'ephemeral_ui';
+export type MemoryServiceAuthRole = 'sync' | 'supervisor' | 'mutator' | 'work';
+
+export interface MemoryOutboxArtifactRef {
+  relPath: string;
+  digest: string;
+  bytes: number;
+  mediaType: string;
+  filename: string;
+  category: MemoryArtifactCategory;
+}
+
+export interface MemoryOutboxEventContext {
+  conversationId?: string;
+  turnId?: string;
+  originScope?: string;
+  originMessageId?: string;
+  workId?: string;
+  taskId?: string;
+  parentTaskId?: string;
+  missionId?: string;
+  nodeId?: string;
+  attempt?: number;
+}
+
+export interface MemoryOutboxRelationRef {
+  fromKind?: 'event' | 'memory' | 'artifact';
+  fromId?: string;
+  type: string;
+  toKind: 'event' | 'memory' | 'artifact';
+  toId?: string;
+  targetSourceId?: string;
+  targetSourceEventId?: string;
+}
+
+export interface MemoryEventBatchItem {
+  sourceEventId: string;
+  kind: string;
+  actor: string;
+  body: string;
+  occurredAt: string;
+  occurredTz?: string;
+  context?: MemoryOutboxEventContext;
+  relations?: MemoryOutboxRelationRef[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface MemoryOutboxItem {
+  id: number;
+  sourceEventId: string;
+  entityKind: MemoryOutboxEntityKind;
+  entityId: string;
+  payload: MemoryEventBatchItem;
+  attachments: MemoryOutboxArtifactRef[];
+  status: MemoryOutboxStatus;
+  attempts: number;
+  lastError?: string;
+  nextRetryAt?: string;
+  createdAt: string;
+  ackedAt?: string;
+}
+
+export interface MemorySyncStats {
+  pending: number;
+  sending: number;
+  acked: number;
+  conflict: number;
+  failed: number;
+  lastCursorSeq: number;
+}
+
+export interface MemoryOutboxRepo {
+  claimPending(limit?: number, nowIso?: string): MemoryOutboxItem[];
+  markAcked(ids: readonly number[], ackedAt?: string): void;
+  markConflict(id: number, error: string): void;
+  markRetry(id: number, error: string, nextRetryAt: string, permanent?: boolean): void;
+  getStats(): MemorySyncStats;
+  getCursor(key?: string): number;
+  setCursor(seq: number, key?: string): void;
+  hasUnackedForEntity(entityKind: MemoryOutboxEntityKind, entityId: string): boolean;
+}
+
+export interface MemoryChangeEvent {
+  ownerId: string;
+  seq: number;
+  targetKind: 'event' | 'memory' | 'artifact';
+  targetId: string;
+  revision: number | null;
+  operation: string;
+  tombstoneKeyHash: string | null;
+  recordedAt: string;
+}
+
+export interface MemoryAppendResultDto {
+  sourceEventId: string;
+  status: 'inserted' | 'deduplicated' | 'conflict' | 'tombstoned';
+  eventId?: string;
+  seq?: number;
+  error?: string;
+}
+
+export interface MemorySyncEventsResponse {
+  ok: boolean;
+  committedSeq: number;
+  results: MemoryAppendResultDto[];
+  artifacts?: Array<{ artifactId: string; digest: string }>;
+}
+
+export interface MemoryRecallItemDto {
+  targetKind: 'memory' | 'event';
+  id: string;
+  revision?: number;
+  kind: string;
+  text: string;
+  basis: 'user_explicit' | 'verified_receipt' | 'model_inferred' | 'event_record';
+  historicalOnly: boolean;
+  lifecycleStatus?: string;
+  sourceEventIds: string[];
+  artifactIds: string[];
+  occurredAt: string;
+  source: 'primary' | 'sidecar' | 'tail_fts' | 'unextracted_recency';
+}
+
+export interface MemoryRecallResultDto {
+  items: MemoryRecallItemDto[]; recentUnextractedEvents: MemoryRecallItemDto[]; suppressedStaleMemoryIds: string[];
+  committedSeq: number; indexedThrough: number; extractedThrough: number; indexLagSeq: number;
+  tailScanned: boolean; engineStatus: string; degraded: boolean;
+}
+
+export interface MemoryTimelineResultDto {
+  events: Array<{
+    eventId: string; sourceId: string; sourceEventId: string; kind: string; actor: string;
+    body: string | null; occurredAt: string; seq: number;
+    context?: MemoryOutboxEventContext | null; metadata?: Record<string, unknown> | null;
+  }>;
+  committedSeq: number;
+}
+
+export interface MemorySourceResultDto {
+  targetKind: 'event' | 'memory' | 'artifact';
+  targetId: string;
+  content?: string;
+  totalChars?: number;
+  offset?: number;
+  truncated?: boolean;
+  metadata?: Record<string, unknown>;
+}
+
+export interface MemoryReflectResultDto {
+  summary: string;
+  items: MemoryRecallItemDto[];
+  committedSeq: number;
+  degraded?: boolean;
+}
+
+export interface MemoryServiceClientAuth {
+  role: MemoryServiceAuthRole;
+  workSlug?: string;
+  token?: string;
+}
+
+export interface MemoryServiceClientPort {
+  uploadBlob(sha256: string, data: Uint8Array, auth?: MemoryServiceClientAuth): Promise<{ digest: string; bytes: number }>;
+  syncEvents(
+    req: { sourceId: string; artifacts?: Array<Omit<MemoryOutboxArtifactRef, 'relPath'>>; events: MemoryEventBatchItem[] },
+    auth?: MemoryServiceClientAuth
+  ): Promise<MemorySyncEventsResponse>;
+  listChanges(afterSeq: number, limit?: number, auth?: MemoryServiceClientAuth): Promise<{ committedSeq: number; changes: MemoryChangeEvent[] }>;
+  recall(
+    input: { query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean },
+    auth?: MemoryServiceClientAuth
+  ): Promise<MemoryRecallResultDto>;
+  timeline(
+    input: { workHint?: string; conversationId?: string; fromIso?: string; toIso?: string; order?: 'asc' | 'desc'; limit?: number; includePlaybookHistory?: boolean },
+    auth?: MemoryServiceClientAuth
+  ): Promise<MemoryTimelineResultDto>;
+  source(
+    input: { targetKind: 'event' | 'memory' | 'artifact'; targetId: string; offset?: number; maxChars?: number },
+    auth?: MemoryServiceClientAuth
+  ): Promise<MemorySourceResultDto>;
+  reflect(input: { query: string; workHint?: string; maxChars?: number }, auth?: MemoryServiceClientAuth): Promise<MemoryReflectResultDto>;
+  correct(
+    input: {
+      memoryId: string;
+      expectedRevision: number;
+      value: string;
+      basis: 'user_explicit' | 'verified_receipt' | 'model_inferred';
+      effectiveFrom: string;
+      retroactive?: boolean;
+      sourceEventIds: string[];
+    },
+    auth?: MemoryServiceClientAuth
+  ): Promise<unknown>;
+  forget(
+    input: { targetKind: 'event' | 'memory' | 'artifact'; targetId: string; operationId: string; reason?: string },
+    auth?: MemoryServiceClientAuth
+  ): Promise<unknown>;
+  health(auth?: MemoryServiceClientAuth): Promise<{
+    ok: boolean;
+    committedSeq: number;
+    indexedThrough?: number;
+    extractedThrough?: number;
+    indexLagSeq?: number;
+    engineStatus?: string;
+  }>;
+}
+
+export type PlaybookTransitionType =
+  | 'created' | 'updated' | 'trial' | 'verified' | 'retired'
+  | 'superseded' | 'deleted' | 'pinned' | 'unpinned' | 'feedback';
+
+export interface PlaybookTransitionEvent {
+  lessonId: string;
+  version: number;
+  transition: PlaybookTransitionType;
+  scope: string;
+  kind: string;
+  status: string;
+  niche: string;
+  summary: string;
+  detail: string;
+  sourceTaskId?: string;
+  supersededBy?: string;
+  pinned: boolean;
+  trials: number;
+  wins: number;
+  fails: number;
+  avoidWhen?: string;
+  outcome?: 'win' | 'fail' | 'neutral';
+  note?: string;
+  occurredAt: string;
+}
