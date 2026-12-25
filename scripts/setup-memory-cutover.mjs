@@ -220,12 +220,15 @@ async function main() {
   if (!fs.existsSync(serverPath)) throw new Error(`Missing memory server build: ${serverPath}`);
 
   fs.mkdirSync(opts.memoryDir, { recursive: true });
-  fs.mkdirSync(opts.backupDir, { recursive: true });
+  fs.mkdirSync(opts.backupDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(opts.backupDir, 0o700);
   fs.mkdirSync(configDir, { recursive: true });
   fs.mkdirSync(path.dirname(opts.logPath), { recursive: true });
 
   // 1. Online SQLite backup + settings.json copy.
   const backupDbPath = path.join(opts.backupDir, 'kith.db');
+  fs.closeSync(fs.openSync(backupDbPath, 'a', 0o600));
+  fs.chmodSync(backupDbPath, 0o600);
   let workstreams = [];
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {

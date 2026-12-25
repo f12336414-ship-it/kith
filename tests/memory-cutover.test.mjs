@@ -184,6 +184,20 @@ test('kith_memory_search and /api/memory/search route to memoryService recall wh
   assert.equal(httpJsonOn.memories.length, 1);
   assert.equal(httpJsonOn.lessons.length, 1);
 
+  // Empty/whitespace queries short-circuit to local active lessons without calling recall.
+  const callsBeforeEmpty = recallCalls.length;
+  const toolEmpty = await tools.memorySearch('   ', 5, { lane: 'chat' });
+  assert.equal(toolEmpty.memories.length, 0);
+  assert.equal(toolEmpty.lessons.length, 1);
+  const httpEmptyRes = await fetch(`http://127.0.0.1:${web.getPort()}/api/memory/search?q=`, {
+    headers: { Authorization: 'Bearer cut-tok' },
+  });
+  assert.equal(httpEmptyRes.status, 200);
+  const httpEmptyJson = await httpEmptyRes.json();
+  assert.equal(httpEmptyJson.memories.length, 0);
+  assert.equal(httpEmptyJson.lessons.length, 1);
+  assert.equal(recallCalls.length, callsBeforeEmpty);
+
   // Disabled: falls back cleanly to local active lessons scan only.
   enabled = false;
   const callsBefore = recallCalls.length;

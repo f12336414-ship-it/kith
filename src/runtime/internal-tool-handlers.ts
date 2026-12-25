@@ -85,9 +85,10 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return { ok: true };
     },
     memorySearch: async (query, limit = 8, ctx) => {
-      const local = deps.memory.search(query, limit);
-      if (!memSvcEnabled() || !memoryTools) return local;
-      const recalled = await memoryTools.memoryRecall!({ query, limit }, ctx) as MemoryRecallResultDto;
+      const trimmed = query.trim();
+      const local = deps.memory.search(trimmed, limit);
+      if (!trimmed || !memSvcEnabled() || !memoryTools) return local;
+      const recalled = await memoryTools.memoryRecall!({ query: trimmed, limit }, ctx) as MemoryRecallResultDto;
       return { memories: mapRecallToSearchHits(recalled, limit), lessons: local.lessons };
     },
     memorySave: async (input, ctx) => {

@@ -134,9 +134,10 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
         readInbox: () => d.memory.readInbox(),
         listProjects: () => d.memory.listProjects(),
         search: async (query, limit = 10) => {
-          const local = d.memory.search(query, limit);
-          if (!d.memoryService?.enabled || !d.memoryService.client) return local;
-          const recalled = await d.memoryService.client.recall({ query, limit }, { role: 'supervisor' });
+          const trimmed = query.trim();
+          const local = d.memory.search(trimmed, limit);
+          if (!trimmed || !d.memoryService?.enabled || !d.memoryService.client) return local;
+          const recalled = await d.memoryService.client.recall({ query: trimmed, limit }, { role: 'supervisor' });
           return { memories: mapRecallToSearchHits(recalled, limit), lessons: local.lessons };
         },
         listLessons: (scope) => d.memory.listLessons(scope),
