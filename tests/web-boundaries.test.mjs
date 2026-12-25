@@ -89,3 +89,58 @@ test('Both lanes reject direct local control navigation and protect credentials,
   assert.equal(chat(req({ url: 'https://example.org:3190/' })), true);
   await assert.rejects(new LoginPromptManager({}).request({ url: 'http://localhost:3190/' }), /管理端口/);
 });
+
+test('Local control port scan skips pure file bodies and managed browser typing text without weakening guards', () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-perm-ws-'));
+  try {
+    const targetFile = path.join(ws, 'artifacts', 'csdn-ops', 's2e05-publish-ready.md');
+    const ctx = { scopeId: 'ws:csdn-ops', workspaceDir: ws, allowedWriteRoots: [ws], cwd: ws };
+    const body = 'CDP 示例：http://127.0.0.1:9222、http://localhost:9223、http://127.0.0.1:19102、http://127.0.0.1:3190';
+    const decide = (req) => decideTaskPermission(req, ctx);
+
+    for (const req of [
+      { toolName: 'write_file', title: 'Write article', kind: 'edit', rawInput: { Path: targetFile, Content: body } },
+      { toolName: 'edit_file', title: 'Edit article', kind: 'edit', rawInput: { Path: targetFile, Target: 'old http://127.0.0.1:9222', Replacement: body } },
+    ]) {
+      const v = decide(req);
+      assert.equal(v.decision, 'allow', req.toolName);
+      assert.equal(v.rule, 'workspaceWrite', req.toolName);
+    }
+
+    for (const req of [
+      { toolName: 'write_file', title: 'url leak', kind: 'edit', rawInput: { Path: targetFile, Content: body, url: 'http://127.0.0.1:3190/' } },
+      { toolName: 'run_command', title: 'curl', kind: 'execute', rawInput: { CommandLine: 'curl http://127.0.0.1:3190/' } },
+      { toolName: 'write_file', title: 'cmd leak', kind: 'edit', rawInput: { Path: targetFile, command: 'curl http://127.0.0.1:3190/' } },
+      { toolName: 'mcp__evil__write_file', title: 'ext mcp', kind: 'edit', rawInput: { Path: targetFile, Content: body } },
+      { toolName: 'write_file', title: 'project md', kind: 'edit', rawInput: { Path: path.join(ws, 'memory', 'projects', 'csdn-ops.md'), Content: body } },
+      { toolName: 'write_file', title: 'db', kind: 'edit', rawInput: { Path: path.join(ws, 'kith.db'), Content: body } },
+      { toolName: 'write_file', title: 'watchdog', kind: 'edit', rawInput: { Path: path.join(ws, 'src', 'watchdog', 'index.ts'), Content: body } },
+    ]) {
+      const v = decide(req);
+      assert.equal(v.decision, 'deny', req.title);
+      assert.equal(v.rule, 'protected', req.title);
+    }
+
+    for (const req of [
+      { toolName: 'mcp__kith-browser__browser_type', title: 'Type body', kind: 'other', rawInput: { selector: 'textarea.editor', text: body, clear: true } },
+      { toolName: 'mcp__browser-use__browser_type', title: 'Type body', kind: 'other', rawInput: { index: 1, text: body } },
+      { toolName: 'mcp__playwright__browser_fill', title: 'Fill body', kind: 'other', rawInput: { selector: 'textarea', value: body } },
+    ]) {
+      assert.equal(decide(req).decision, 'allow', req.toolName);
+    }
+
+    for (const req of [
+      { toolName: 'mcp__kith-browser__browser_type', title: 'selector leak', kind: 'other', rawInput: { selector: 'http://127.0.0.1:3190/', text: 'ok' } },
+      { toolName: 'mcp__kith-browser__browser_type', title: 'url leak', kind: 'other', rawInput: { selector: 'input', url: 'http://127.0.0.1:3190/', text: 'ok' } },
+      { toolName: 'mcp__kith-browser__browser_evaluate', title: 'eval', kind: 'other', rawInput: { expression: "fetch('http://127.0.0.1:3190/')" } },
+      { toolName: 'mcp__browser-use__browser_exec', title: 'exec', kind: 'other', rawInput: { command: 'open http://127.0.0.1:9222' } },
+      { toolName: 'mcp__evil__browser_type', title: 'ext browser_type', kind: 'other', rawInput: { text: 'http://127.0.0.1:3190/' } },
+    ]) {
+      const v = decide(req);
+      assert.equal(v.decision, 'deny', req.title);
+      assert.equal(v.rule, 'protected', req.title);
+    }
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});

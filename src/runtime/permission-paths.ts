@@ -161,3 +161,23 @@ export function isReadOnlyBrowserExec(command: string): boolean {
   if (verb === 'screenshot') return !rest || (/^[a-zA-Z0-9._:/\\-]+$/.test(rest) && !SENSITIVE_PATH_RE.test(rest) && !WATCHDOG_PATH_RE.test(rest));
   return false;
 }
+
+const NETWORK_INPUT_KEY_RE = /^(?:url|uri|href|endpoint)$/i;
+
+export function targetsLocalControlInput(
+  rawInput: unknown,
+  targetPaths: readonly string[],
+  opts: { pureFileEdit?: boolean; omitTextKey?: 'text' | 'value' } = {}
+): boolean {
+  if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+    const raw = rawInput as Record<string, unknown>;
+    if (opts.pureFileEdit && targetPaths.length > 0 && !Object.keys(raw).some((k) => NETWORK_INPUT_KEY_RE.test(k))) {
+      return targetsLocalControl(targetPaths.join(' '));
+    }
+    if (opts.omitTextKey && Object.hasOwn(raw, opts.omitTextKey)) {
+      const rest = Object.fromEntries(Object.entries(raw).filter(([k]) => k !== opts.omitTextKey));
+      return targetsLocalControl(JSON.stringify(rest));
+    }
+  }
+  return targetsLocalControl(JSON.stringify(rawInput ?? ''));
+}

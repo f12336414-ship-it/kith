@@ -9,7 +9,8 @@ import type { PermissionRequest } from '../contracts/types.js';
 import { projectSlug } from '../kernel/project-slug.js';
 import { isNativeShell, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
 import {
-  isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, managesWorkstreams, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE,
+  isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, managesWorkstreams,
+  targetsLocalControlInput, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE,
 } from './permission-paths.js';
 
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
@@ -198,16 +199,28 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     if (req.kind && MUTATING_KINDS.has(req.kind)) return decide('protected', '工具操作类型不匹配');
     return decide(category, category === 'read' || category === 'action' ? '内置工具' : RULES[category].label, tool);
   }
-  if (targetsLocalControl(JSON.stringify(req.rawInput ?? ''))) return decide('protected', '禁止直接访问本机管理端或浏览器调试端');
+  const parsed = parseToolIdentifier(req.toolName);
+  const fileChange = req.kind === 'edit' || req.kind === 'move' || req.kind === 'delete';
+  const native = isNativeShell(req.toolName);
+  const command = extractCommandText(req);
+  const inline = !!req.toolName && (req.rawInput as Record<string, unknown> | undefined)?.CommandLine === req.toolName;
+  const hasCommand = native || inline || req.kind === 'execute' || command !== req.toolName;
+  const paths = fileChange ? extractTargetPathList(req) : [];
+  const browserTextTool = !hasCommand && !!parsed && (!parsed.server || MANAGED_BROWSER_SERVERS.has(parsed.server));
+  const omitTextKey = browserTextTool
+    ? (parsed.tool === 'browser_type' || parsed.tool === 'browser_input' ? 'text' : parsed.tool === 'browser_fill' ? 'value' : undefined)
+    : undefined;
+  if (targetsLocalControlInput(req.rawInput, paths, { pureFileEdit: fileChange && !hasCommand && !parsed?.server, omitTextKey })) {
+    return decide('protected', '禁止直接访问本机管理端或浏览器调试端');
+  }
   if (reservedTool(req.toolName)) return decide('protected', '未注册的内部工具或错误的工具来源');
   const { workspaceDir, canonicalizePath } = ctx;
   const roots = ctx.allowedWriteRoots ?? (workspaceDir ? [workspaceDir] : []);
   const base = ctx.cwd ?? roots[0];
   const managed = (target: string) => !!workspaceDir && !!base &&
     managesWorkstreams(target, base, workspaceDir, canonicalizePath);
-  const fileChange = req.kind === 'edit' || req.kind === 'move' || req.kind === 'delete';
   const projectOnly = () => decide('protected', '工位档案禁止直接写文件，请改用 kith_memory_save(target="project") 更新正文');
-  if (fileChange && extractTargetPathList(req).some(managed)) return projectOnly();
+  if (fileChange && paths.some(managed)) return projectOnly();
   if (req.toolName === 'desktop_mcp_mount') {
     if (ctx.readOnly || ctx.denyPlatformWrites || ctx.limited || ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery') {
       return decide('protected', '受限任务禁止控制桌面');
@@ -222,17 +235,13 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
       /^(?:.*[_-])?(?:publish|delete|remove|drop|destroy|purge|wipe|send_email|send_message|post_tweet|submit_payment|checkout|transfer)(?:[_-].*)?$/i.test(req.toolName)) {
     return decide('restricted', '高风险外部/删除工具');
   }
-  const native = isNativeShell(req.toolName);
-  const command = extractCommandText(req);
-  const inline = !!req.toolName && (req.rawInput as Record<string, unknown> | undefined)?.CommandLine === req.toolName;
-  const hasCommand = native || inline || req.kind === 'execute' || command !== req.toolName;
   if (!hasCommand && (req.kind === 'read' || req.kind === 'search')) {
     if (isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
     if (ctx.ephemeralWorker) {
       const readRoots = ctx.allowedReadRoots ?? roots;
-      const paths = extractTargetPathList(req);
-      const ok = Boolean(base && readRoots.length) && (paths.length > 0
-        ? paths.every((p) => isPathAllowedWithinRoots(p, base, readRoots, workspaceDir, canonicalizePath))
+      const readPaths = extractTargetPathList(req);
+      const ok = Boolean(base && readRoots.length) && (readPaths.length > 0
+        ? readPaths.every((p) => isPathAllowedWithinRoots(p, base, readRoots, workspaceDir, canonicalizePath))
         : isPathAllowedWithinRoots(base!, base!, readRoots, workspaceDir, canonicalizePath));
       if (!ok) return decide('protected', '外包临时工禁止读取授权目录之外的文件');
     }
@@ -242,7 +251,6 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     ? isPathAllowedWithinRoots(target, base, roots, workspaceDir, canonicalizePath)
     : !isExternalAbsoluteOrHomePath(target) && !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(target);
   if (fileChange) {
-    const paths = extractTargetPathList(req);
     const targets = paths.join(' ') + ' ' + req.title;
     if (WATCHDOG_PATH_RE.test(targets) || SENSITIVE_PATH_RE.test(targets)) return decide('protected', '修改受保护文件');
     if (!paths.length || !paths.every(allowedPath)) return decide('outside', '修改工作区外或受保护目录文件');
@@ -252,7 +260,6 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   if (danger && (danger.rule === 'protected' || !hasCommand)) return decide(danger.rule, danger.reason);
   if (hasCommand) {
     // A command-shaped argument does not make a third-party MCP a host shell.
-    const parsed = parseToolIdentifier(req.toolName);
     if (parsed?.server) {
       const managedBrowser = MANAGED_BROWSER_SERVERS.has(parsed.server) && parsed.tool.startsWith('browser_');
       if (managedBrowser) {
@@ -280,9 +287,8 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     if (danger) checks.unshift(danger);
     return evaluate(checks, checks.some(check => check.rule !== 'shellRead'));
   }
-  const tailParsed = parseToolIdentifier(req.toolName);
-  if (tailParsed?.tool.startsWith('browser_') && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
-  if ((ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites) && tailParsed?.tool.startsWith('browser_') && !isDiscoveryReadOnlyBrowser(tailParsed.tool, command)) {
+  if (parsed?.tool.startsWith('browser_') && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
+  if ((ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites) && parsed?.tool.startsWith('browser_') && !isDiscoveryReadOnlyBrowser(parsed.tool, command)) {
     return decide('protected', '仅预览或只读任务禁止页面写入操作');
   }
   return fileChange ? decide('workspaceWrite', '工作区内文件变更') : decide('action', '');
