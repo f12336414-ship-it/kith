@@ -104,13 +104,22 @@ export class MemoryQueryEngine {
       const ev = this.store.getEventById(ownerId, it.id);
       return ev ? !isSuppressedEvent(ev) : true;
     });
+    const effectiveMemorySeq = (m: MemoryRecord): number => {
+      if (m.sourceEventIds.length === 0) return m.seq;
+      const placeholders = m.sourceEventIds.map(() => '?').join(', ');
+      const row = this.store.db.prepare(
+        `SELECT MAX(seq) AS max_seq FROM events WHERE owner_id = ? AND event_id IN (${placeholders})`
+      ).get(ownerId, ...m.sourceEventIds) as { max_seq: number | null } | undefined;
+      return row && row.max_seq !== null ? Number(row.max_seq) : m.seq;
+    };
     const suppressedStaleMemoryIds: string[] = [];
     const filteredItems: RecallItem[] = [];
     for (const entry of collected) {
       if (entry.memory && !req.asOf) {
         const memText = `${entry.memory.subject} ${entry.memory.value}`;
-        const hitConstraint = forbidConstraints.some((c) => constraintConflictsWithStatement(c, entry.memory!.appliesTo, entry.memory!.seq, memText));
-        const hitDirective = activeDirectives.some((d) => directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.seq, entry.memory!));
+        const memSeq = effectiveMemorySeq(entry.memory);
+        const hitConstraint = forbidConstraints.some((c) => constraintConflictsWithStatement(c, entry.memory!.appliesTo, memSeq, memText));
+        const hitDirective = activeDirectives.some((d) => directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.seq, { ...entry.memory!, seq: memSeq }));
         if (hitConstraint || hitDirective) { suppressedStaleMemoryIds.push(entry.memory.memoryId); continue; }
       }
       if (entry.event && !req.asOf && isSuppressedEvent(entry.event)) {

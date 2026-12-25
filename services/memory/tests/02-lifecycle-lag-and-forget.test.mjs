@@ -210,12 +210,20 @@ test('Persistent action constraints: Main ban propagates to workstream without l
       sourceEventId: 'm:ban', kind: 'chat.user', actor: 'user',
       body: '私人备注PRIVATE_XYZ，以后 CSDN 不要自动发布', occurredAt: '2026-12-02T00:00:00.000Z', context: { workId: 'main' },
     }]);
+    // Regression: a memory derived asynchronously AFTER the ban from the older allowEv
+    // has a higher write seq than banEv, and must STILL be suppressed by source event seq.
+    store.createMemory(owner, {
+      memoryId: 'mem_csdn_late_allow', kind: 'preference', subjectKey: 'csdn:late',
+      subject: 'CSDN 迟到策略', value: '允许自动发布', appliesTo: 'work_csdn_ops',
+      basis: 'user_explicit', generatorVersion: 'v1', validFrom: '2026-12-01T00:00:00.000Z', sourceEventIds: [allowEv.eventId],
+    });
     // Even after indexedThrough advances to committedSeq, the constraint stays enforced!
     store.setEngineState(owner, { indexedThrough: store.currentSeq(owner), engineStatus: 'ok' });
 
     const workerAuth = { ownerId: owner, role: 'work-scoped-reader', workId: 'work_csdn_ops' };
     const res = query.recall({ query: '自动发布', workHint: 'work_csdn_ops' }, workerAuth);
     assert.equal(res.items.some((i) => i.id === 'mem_csdn_allow'), false);
+    assert.equal(res.items.some((i) => i.id === 'mem_csdn_late_allow'), false, 'late-materialized stale memory must be suppressed by source event seq');
     assert.equal(res.items.some((i) => i.targetKind === 'event' && i.text.includes('允许自动发布')), false);
     assert.equal(res.recentUnextractedEvents.some((i) => i.text.includes('允许自动发布')), false, 'must suppress stale permissive event in recentUnextractedEvents too');
     assert.ok(res.activeConstraints.some((c) => c.text.includes('不要自动发布')));
