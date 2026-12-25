@@ -93,6 +93,7 @@ export class MemoryJobWorker {
 
   async tick(nowIso = new Date().toISOString()): Promise<JobTickSummary> {
     const summary: JobTickSummary = { claimed: 0, completed: 0, retried: 0, dead: 0, quarantinedOwners: [] };
+    if (!this.sidecar) return summary;
     const claimed = this.claimBatch(nowIso);
     summary.claimed = claimed.length;
     const touchedOwners = new Set<string>();
@@ -166,7 +167,7 @@ export class MemoryJobWorker {
 
   advanceWatermarks(ownerId: string): void {
     const state = this.store.getEngineState(ownerId);
-    if (state.engineStatus === 'quarantined') return;
+    if (!this.sidecar || state.engineStatus === 'quarantined') return;
     const committedSeq = this.store.currentSeq(ownerId);
     const unfinished = this.store.db.prepare(
       `SELECT MIN(COALESCE(e.seq, m.seq)) AS min_seq FROM jobs j

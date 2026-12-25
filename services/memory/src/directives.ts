@@ -20,7 +20,7 @@ const ASCII_TOKEN_RE = /[a-z0-9][a-z0-9_-]*/gi;
 
 export function isDirectiveEvent(kind: string, body: string): boolean {
   if (kind === 'constraint' || kind === 'decision') return true;
-  if (kind !== 'user_message') return false;
+  if (kind !== 'user_message' && kind !== 'chat.user') return false;
   return DIRECTIVE_CUE_RE.test(body);
 }
 

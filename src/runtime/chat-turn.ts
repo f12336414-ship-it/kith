@@ -88,11 +88,11 @@ export function redactedStream(emit: (delta: string) => void) {
 }
 
 export function saveChatReply(deps: { messageRepo: MessageRepo; maintenance: MaintenancePort },
-  sessionId: string, scopeId: string, assistantMsgId: string, safeReply: string): string {
+  sessionId: string, scopeId: string, assistantMsgId: string, safeReply: string, turnId?: string): string {
   const finalReply = deps.maintenance.rewriteInlineImages ? deps.maintenance.rewriteInlineImages(safeReply, assistantMsgId) : safeReply;
   const artifactPath = shouldOffloadArtifact(finalReply) ? deps.maintenance.offloadArtifact(sessionId, `${assistantMsgId}.md`, finalReply) : undefined;
   deps.messageRepo.append({
-    id: assistantMsgId, sessionId, scopeId, role: 'assistant',
+    id: assistantMsgId, sessionId, scopeId, role: 'assistant', turnId,
     content: artifactPath ? `${finalReply.slice(0, 1200)}\n\n[Full output offloaded to ${artifactPath}]` : finalReply, artifactPath, createdAt: new Date().toISOString(),
   }, finalReply);
   return finalReply;
@@ -106,8 +106,10 @@ interface PromptSources {
 }
 
 export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager, slots: ContextSlotConfig,
-  entry: WarmSessionEntry, userMsgId: string, cleanInput: string, activeTasks: ReturnType<TaskQueryPort['listActiveTasks']>, dynCaps: CapabilityDescriptor[]) {
+  entry: WarmSessionEntry, userMsgId: string, cleanInput: string, activeTasks: ReturnType<TaskQueryPort['listActiveTasks']>, dynCaps: CapabilityDescriptor[],
+  recalledMemory?: string | null) {
   const persona = deps.getPersona?.();
+  const memBlock = recalledMemory?.trim() ? `${recalledMemory.trim()}\n\n` : '';
   if (!entry.seeded) {
     for (const c of dynCaps) entry.lastCapSummaries.set(c.id, digestCapability(c.summary));
     const promptBundle = deps.prompts?.load();
@@ -119,8 +121,26 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
       ...scopeData, slots, persona,
     });
     entry.seeded = true;
-    return { payload: `${bootstrap}\n\n---\n\nUser: ${buildTurnEnvelope(cleanInput, activeTasks, persona)}`, isBootstrap: true };
+    return { payload: `${bootstrap}\n\n---\n\n${memBlock}User: ${buildTurnEnvelope(cleanInput, activeTasks, persona)}`, isBootstrap: true };
   }
   const deltaNote = diffDynCapabilities(entry.lastCapSummaries, dynCaps);
-  return { payload: buildTurnEnvelope(cleanInput, activeTasks, persona, deltaNote), isBootstrap: false };
+  return { payload: `${memBlock}${buildTurnEnvelope(cleanInput, activeTasks, persona, deltaNote)}`, isBootstrap: false };
+}
+
+export async function runChatSlashCommand(
+  cleanInput: string, scopeId: string, userMsgId: string, defaultScope: string,
+  actions: { startNewTopic: (s: string) => Promise<unknown>; compactScope: (s: string, f: boolean) => Promise<{ compactedMessages: number; keptMessages: number }>; emitDone: (msgId: string, scopeId: string, content: string) => void },
+): Promise<string | null> {
+  let reply: string | null = null;
+  if (cleanInput === '/new') {
+    await actions.startNewTopic(scopeId);
+    reply = `已开启新话题（${scopeId === defaultScope ? '总对话' : scopeId}），后续对话不再携带上一话题历史。`;
+  } else if (cleanInput === '/compact') {
+    const res = await actions.compactScope(scopeId, true);
+    reply = res.compactedMessages > 0
+      ? `已完成上下文压缩：归档整理了 ${res.compactedMessages} 条较早消息，保留最近 ${res.keptMessages} 条原文。`
+      : `当前会话仅 ${res.keptMessages} 条近期消息，无需压缩。`;
+  }
+  if (reply !== null) actions.emitDone(userMsgId, scopeId, reply);
+  return reply;
 }

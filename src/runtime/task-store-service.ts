@@ -16,7 +16,7 @@ export interface TaskStoreAdmissionOptions {
   schedulerControl?: SchedulerControlRepo;
 }
 
-const FORGED_PAYLOAD_KEYS = ['_model', '_originScopeId', '_capability', '_parentTaskId', '_stopGeneration', '_origin', '_trusted'] as const;
+const FORGED_PAYLOAD_KEYS = ['_model', '_originScopeId', '_originMessageId', '_capability', '_parentTaskId', '_stopGeneration', '_origin', '_trusted'] as const;
 
 export class TaskStoreService {
   constructor(
@@ -173,7 +173,7 @@ export class TaskStoreService {
       queueProfile: input.queueProfile ?? 'workspace', status: 'queued',
       idempotencyKey: input.forceRerun ? `${idempotencyKey}:${randomUUID()}` : idempotencyKey,
       sideEffect, payloadJson: JSON.stringify(payloadObj), resourceKeys: normalizedKeys,
-      originKind: origin, parentTaskId: trusted?.parentTaskId, stopGeneration: control?.stopGeneration ?? 0,
+      originKind: origin, originMessageId: trusted?.originMessageId?.trim() || undefined, parentTaskId: trusted?.parentTaskId, stopGeneration: control?.stopGeneration ?? 0,
       capabilityCeiling: ceiling, createdAt: now, updatedAt: now,
     };
 

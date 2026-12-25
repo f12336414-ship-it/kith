@@ -7,9 +7,11 @@ import type { EmailAccountSummary, EmailListInput, EmailMessageDetail, EmailMess
 import type { ExternalActionFinishInput, ExternalActionListQuery, ExternalActionRecord, ExternalActionReserveInput, ExternalActionReserveResult } from './external-action-types.js';
 import type { TaskCancellation, ToolExecutionContext } from './runtime-ports.js';
 export type { BrowserLauncherPort, BrowserSessionCoordinatorPort, HumanBrowserLease, ObservabilityUiPort } from './web-ports.js';
+import type { MemoryProxyToolHandlers } from './memory-service-ports.js';
 export * from './context-types.js';
 export * from './email-types.js';
 export * from './external-action-types.js';
+export * from './memory-service-ports.js';
 export * from './monitoring-types.js';
 export * from './discovery-types.js';
 export * from './discovery-repo.js';
@@ -142,7 +144,7 @@ export interface SandboxPort {
   exec(req: SandboxExecRequest): Promise<SandboxExecResult>;
 }
 
-export interface InternalToolHandlers {
+export interface InternalToolHandlers extends MemoryProxyToolHandlers {
   platformStep?: (input: PlatformStep, context?: ToolExecutionContext) => Promise<{ ok: boolean }>;
   memorySearch(query: string, limit?: number): Promise<{ memories: MemorySearchHit[]; lessons: LessonRecord[] }>;
   memorySave(input: MemorySaveToolInput, context?: ToolExecutionContext): Promise<{ ok: boolean; detail: string }>;

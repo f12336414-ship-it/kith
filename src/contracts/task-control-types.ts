@@ -47,6 +47,7 @@ export interface TaskCapabilityCeiling {
 
 export interface TaskTrustedContext<TTask = unknown> {
   origin: TaskTrustedOrigin;
+  originMessageId?: string;
   parentTaskId?: string;
   previewOnly?: boolean;
   readOnly?: boolean;

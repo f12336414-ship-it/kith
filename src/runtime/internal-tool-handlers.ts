@@ -1,21 +1,8 @@
 import { wakeInstant } from '../contracts/wakeup.js';
 import type {
-  ContextLookupPort,
-  DiscoveryRepo,
-  EmailPort,
-  EventSubscriptionRepo,
-  EvolutionToolPort,
-  InternalToolHandlers,
-  LoginPromptPort,
-  MemoryToolPort,
-  MonitorPlanRepo,
-  ProactivePort,
-  ToolExecutionContext,
-  SandboxPort,
-  SkillLoaderPort,
-  TaskCancellation,
-  TaskDispatchPort,
-  TaskQueryPort,
+  ContextLookupPort, DiscoveryRepo, EmailPort, EventSubscriptionRepo, EvolutionToolPort, InternalToolHandlers,
+  LoginPromptPort, MemoryServiceClientPort, MemoryToolPort, MonitorPlanRepo, ProactivePort,
+  ToolExecutionContext, SandboxPort, SkillLoaderPort, TaskCancellation, TaskDispatchPort, TaskQueryPort,
 } from '../contracts/ports.js';
 import { projectSlug } from '../kernel/project-slug.js';
 import type { WorkstreamService } from './workstream-service.js';
@@ -26,6 +13,7 @@ import type { ExternalActionGuard } from './external-action-guard.js';
 import { resolveTaskSandboxMount } from './mission-tool-handlers.js';
 import { resolveMonitorCommand } from './workstream-protocol.js';
 import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
+import { createMemoryToolHandlers } from './memory-tool-handlers.js';
 
 export interface ToolHandlerDeps {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;
@@ -50,6 +38,10 @@ export interface ToolHandlerDeps {
   missionHandlers?: Partial<Pick<InternalToolHandlers, 'missionCreate' | 'missionStatus' | 'missionCancel' | 'summonTempWorker' | 'promoteTempRole'>>;
   recordChatNotice?: (scopeId: string, text: string) => void;
   getActiveWorkstreamSlug?: () => string | undefined;
+  memoryServiceClient?: MemoryServiceClientPort;
+  resolveWorkId?: (slug: string) => string | undefined;
+  getActiveTurnMessageId?: () => string | undefined;
+  isLegacyCoreCutover?: () => boolean;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
     Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void }>;
   getTaskSignal?: (id?: string) => AbortSignal | undefined;
@@ -91,6 +83,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
       const origin = scope(ctx);
       if (input.target === 'core') {
+        if (deps.isLegacyCoreCutover?.()) throw new Error('旧版 core.md 已停用；长期共识请改用 kith_memory_correct，工位进展/经验仍使用 target="project"|"lesson"。');
         deps.memory.writeCore(input.content, input.reason ?? 'agent update');
         return { ok: true, detail: 'Updated core.md' };
       }
@@ -102,6 +95,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
         return { ok: true, detail: `Saved project ${slug}` };
       }
       if (input.target === 'inbox') {
+        if (deps.isLegacyCoreCutover?.()) throw new Error('旧版 inbox.md 已停用；长期记忆请改用独立记忆服务（kith_memory_correct），工位进展/经验仍使用 target="project"|"lesson"。');
         deps.memory.appendInbox(input.content, input.reason ?? 'agent draft');
         return { ok: true, detail: 'Appended to inbox.md' };
       }
@@ -155,7 +149,11 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return deps.tasks.dispatchTask(
         { ...input, scopeId, originScopeId: origin },
         undefined,
-        { origin: ctx?.taskId ? 'subtask' : 'user_chat', parentTaskId: ctx?.taskId }
+        {
+          origin: ctx?.taskId ? 'subtask' : 'user_chat',
+          parentTaskId: ctx?.taskId,
+          originMessageId: ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId)?.originMessageId : deps.getActiveTurnMessageId?.(),
+        },
       );
     },
     notifyUser: async (input, ctx) => {
@@ -199,39 +197,26 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return { ok: true, topicKey, wakeAtIso };
     },
     requestLogin: (i, ctx) => deps.loginPrompts.request({ ...i, scopeId: scope(ctx), taskId: ctx?.taskId, skipIfLoggedIn: Boolean(ctx?.taskId) }),
-    ...(deps.email
-      ? {
-          emailListAccounts: async () => ({ accounts: deps.email!.listAccounts() }),
-          emailListMessages: async (input) => {
-            const res = await deps.email!.listMessages(input);
-            return {
-              ...res,
-              messages: res.messages.map((m) => ({ ...m, subject: redactSecrets(m.subject) })),
-            };
-          },
-          emailReadMessage: async (input) => {
-            const res = await deps.email!.readMessage(input);
-            return {
-              ...res,
-              message: {
-                ...res.message,
-                subject: redactSecrets(res.message.subject),
-                text: redactSecrets(res.message.text),
-              },
-            };
-          },
-          emailSend: async (input, ctx) => {
-            const sender = deps.email!.senderIdentity(input.account);
-            return authorized(ctx, 'kith_send_email', input, () => {
-              const now = deps.email!.senderIdentity(input.account);
-              if (now.id !== sender.id || now.email !== sender.email) throw new Error('审批期间发件账号已变化');
-              const send = () => deps.email!.sendEmail({ ...input, account: sender.id });
-              if (!deps.actionGuard) throw new Error('发信台账不可用');
-              return deps.actionGuard.guardEmailSend({ ...input, account: sender.email }, ctx!.taskId!, scope(ctx), send);
-            });
-          },
-        }
-      : {}),
+    ...(deps.email ? {
+      emailListAccounts: async () => ({ accounts: deps.email!.listAccounts() }),
+      emailListMessages: async (input) => {
+        const res = await deps.email!.listMessages(input);
+        return { ...res, messages: res.messages.map((m) => ({ ...m, subject: redactSecrets(m.subject) })) };
+      },
+      emailReadMessage: async (input) => {
+        const res = await deps.email!.readMessage(input);
+        return { ...res, message: { ...res.message, subject: redactSecrets(res.message.subject), text: redactSecrets(res.message.text) } };
+      },
+      emailSend: async (input, ctx) => {
+        const sender = deps.email!.senderIdentity(input.account);
+        return authorized(ctx, 'kith_send_email', input, () => {
+          const now = deps.email!.senderIdentity(input.account);
+          if (now.id !== sender.id || now.email !== sender.email) throw new Error('审批期间发件账号已变化');
+          if (!deps.actionGuard) throw new Error('发信台账不可用');
+          return deps.actionGuard.guardEmailSend({ ...input, account: sender.email }, ctx!.taskId!, scope(ctx), () => deps.email!.sendEmail({ ...input, account: sender.id }));
+        });
+      },
+    } : {}),
     ...(deps.contextLookup
       ? {
           contextSearch: (input, ctx) => deps.contextLookup!.searchContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
@@ -290,6 +275,10 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
           },
         }
       : {}),
+    ...(deps.memoryServiceClient ? createMemoryToolHandlers({
+      client: deps.memoryServiceClient, resolveScope: scope,
+      inspectTask: (id) => deps.tasks.inspectTask(id), resolveWorkId: deps.resolveWorkId, authorized,
+    }) : {}),
     ...(deps.discoveryRepo ? createDiscoveryToolHandlers(deps.discoveryRepo, scope, deps.discoveryFeedback) : {}),
     createWorkstream: async input => {
       if (!input.goal?.trim() || !input.slug?.trim()) throw new Error('工位标识和目标不能为空');

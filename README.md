@@ -73,7 +73,7 @@ http://127.0.0.1:3190
 - 总对话使用 `main`，每项工作使用独立的 `ws:<slug>`。切换工作时，当前页面分别保留草稿和附件。后台任务的回执会回到派发时确定的会话。
 - `/new` 在当前会话开启新话题，旧消息仍可查看。`/compact` 整理较早的对话，保留近期原文、结构化约束条款和工作状态。普通停止只影响当前回复；持久化急停（`/api/emergency-stop` / `/api/emergency-resume`）会阻止新入队并在显式恢复前保持只读。
 - QQ 与微信的普通消息默认进入总对话。QQ 扫码后，如果还没有授权用户，请在本地设置页点击“生成私聊配对码”，在 5 分钟内向机器人私聊发送 `/pair 配对码`。
-- 每个工作区同时只允许一个服务实例。首次用新版启动会自动升级 SQLite 至当前版本（见 [sqlite-migrations.ts](src/adapters/storage/sqlite-migrations.ts)，当前为 `v16`），建议升级前在服务停止时备份整个 `workspace/`（高版本数据库不会被旧版本程序强行打开）。控制台的导出只包括记忆、技能、工具和部分配置，不含数据库、附件或凭据。
+- 每个工作区同时只允许一个服务实例。首次用新版启动会自动升级 SQLite 至当前版本（见 [sqlite-migrations.ts](src/adapters/storage/sqlite-migrations.ts)，当前为 `v20`），建议升级前在服务停止时备份整个 `workspace/`（高版本数据库不会被旧版本程序强行打开）。控制台的导出只包括记忆、技能、工具和部分配置，不含数据库、附件或凭据。
 
 ### 后端配置与会话
 
@@ -133,6 +133,6 @@ src/
 ## 延伸文档
 
 - [架构与扩展指南 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) — 分层约束、存储拆分、路由/引擎/信号/CLI 扩展点说明
-- [独立长期记忆系统设计（v0.3 草案，含第一阶段独立原型）](docs/MEMORY.md) — 共享时间线、分工位上下文、SQLite 主库、可选 Hindsight 引擎、MCP 与 HTTP 接入
+- [独立长期记忆系统（v0.3，Stage 1–3 与全栈闭环已验证）](docs/MEMORY.md) — 共享时间线、分工位上下文、SQLite 主库 + Daemon、REST/MCP 接入、历史迁移器与离线 CLI（真实 Hindsight+PG 容器调优为可选 Stage 4）
 - [安全与隔离模型 (docs/SECURITY.md)](docs/SECURITY.md) — Web 鉴权与 CSRF 防护、Chat/Task 物理工具隔离、L0/L1/L2 权限边界与 WSL2 Docker 沙箱加固
 - [工程与自演化规范 (AGENTS.md)](AGENTS.md) — 面向人类与编码 Agent 的硬性架构约束与预算规范

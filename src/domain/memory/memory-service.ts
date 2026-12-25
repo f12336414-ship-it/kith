@@ -9,6 +9,7 @@ import { redactSecrets } from '../../kernel/dlp.js';
 import {
   applyLessonFeedback,
   formatScopeLessonsMarkdown,
+  MAX_ACTIVE_LESSONS_PER_SCOPE,
   normalizeNiche,
   parseScopeLessonsMarkdown,
   pickLessonToAutoRetire,
@@ -143,22 +144,24 @@ export class MemoryService implements ProjectMemoryPort {
       avoidWhen: input.avoidWhen ? redactSecrets(input.avoidWhen).trim().slice(0, 200) : undefined,
       pinned: input.pinned,
     };
-    if (input.replaceLessonId) {
-      const old = this.indexRepo.getLessonById(input.replaceLessonId);
-      if (old && !old.supersededBy && old.scope === scope && old.status !== 'retired') {
-        this.indexRepo.updateLessonGovernance(old.id, {
-          status: 'retired', trials: old.trials, wins: old.wins, fails: old.fails,
-          pinned: false, lastOutcomeAt: old.lastOutcomeAt,
-        });
+    let record: LessonRecord;
+    if (this.indexRepo.upsertLessonWithAutoRetire && (scope.startsWith('ws:') || input.replaceLessonId)) {
+      record = this.indexRepo.upsertLessonWithAutoRetire(
+        { ...cleanInput, replaceLessonId: input.replaceLessonId },
+        scope.startsWith('ws:') ? { maxActivePerScope: MAX_ACTIVE_LESSONS_PER_SCOPE, retireReason: 'auto-retire' } : undefined,
+      ).lesson;
+    } else {
+      if (input.replaceLessonId) {
+        const old = this.indexRepo.getLessonById(input.replaceLessonId);
+        if (old && !old.supersededBy && old.scope === scope && old.status !== 'retired') {
+          this.indexRepo.updateLessonGovernance(old.id, { status: 'retired', trials: old.trials, wins: old.wins, fails: old.fails, pinned: false, lastOutcomeAt: old.lastOutcomeAt });
+        }
       }
-    }
-    const record = this.indexRepo.upsertLesson(cleanInput);
-    if (record.scope.startsWith('ws:')) {
-      for (const victim of pickLessonToAutoRetire(this.indexRepo.listLessons(record.scope), record.id)) {
-        this.indexRepo.updateLessonGovernance(victim.id, {
-          status: 'retired', trials: victim.trials, wins: victim.wins, fails: victim.fails,
-          pinned: false, lastOutcomeAt: victim.lastOutcomeAt,
-        });
+      record = this.indexRepo.upsertLesson(cleanInput);
+      if (record.scope.startsWith('ws:')) {
+        for (const victim of pickLessonToAutoRetire(this.indexRepo.listLessons(record.scope), record.id)) {
+          this.indexRepo.updateLessonGovernance(victim.id, { status: 'retired', trials: victim.trials, wins: victim.wins, fails: victim.fails, pinned: false, lastOutcomeAt: victim.lastOutcomeAt });
+        }
       }
     }
     this.syncScopeLessonsMarkdown(record.scope);

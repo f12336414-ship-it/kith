@@ -163,7 +163,7 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
   }
 
   timeline(
-    input: { workHint?: string; conversationId?: string; fromIso?: string; toIso?: string; order?: 'asc' | 'desc'; limit?: number; includePlaybookHistory?: boolean },
+    input: { workHint?: string; conversationId?: string; fromIso?: string; toIso?: string; order?: 'asc' | 'desc'; limit?: number; cursor?: string; includePlaybookHistory?: boolean },
     auth: MemoryServiceClientAuth = { role: 'supervisor' }
   ): Promise<MemoryTimelineResultDto> {
     return this.callMcpTool<MemoryTimelineResultDto>('memory_timeline', {
@@ -173,6 +173,7 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
       ...(input.toIso ? { to_iso: input.toIso } : {}),
       ...(input.order ? { order: input.order } : {}),
       ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      ...(input.cursor ? { cursor: input.cursor } : {}),
       ...(input.includePlaybookHistory ? { include_playbook_history: true } : {}),
     }, auth);
   }

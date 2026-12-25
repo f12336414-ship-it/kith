@@ -1,6 +1,6 @@
 # Kith 独立长期记忆系统设计
 
-**草案 v0.3（第一阶段独立原型回归验证中，尚未定稿接入 Kith）** · Kith 现状基线 `192523f`（v0.1 提交 `cfee773`）· 独立核心服务原型位于 [`services/memory/`](../services/memory/)，尚未接入 Kith 在线运行库。
+**草案 v0.3（Stage 1–3 核心服务、Daemon、历史迁移器与 Kith 全栈闭环已实现并验证；Stage 4 真实 Hindsight+PG 容器调优待选做）** · 独立核心服务位于 [`services/memory/`](../services/memory/)，Kith 端已通过 `memoryService.enabled`（默认 `false`）完成端到端接线。
 
 **用户始终面对一个 Kith。** 在陪伴用户几十年的跨度里，LLM、Agent 框架、Harness、数据库、记忆算法乃至 Kith 自身都会被替换；真正需要跨越产品生命周期保留的，是用户与 AI 共同积累的个人记忆。
 
@@ -207,16 +207,17 @@ flowchart TB
 
 Kith 的 [check-architecture.mjs](../scripts/check-architecture.mjs) 强制单文件 `<= 300` 行。现有目标文件——[task-completion-coordinator.ts](../src/runtime/task-completion-coordinator.ts)（300）、[internal-tool-handlers.ts](../src/runtime/internal-tool-handlers.ts)（300）、[sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts)（299）、[permission-policy.ts](../src/runtime/permission-policy.ts)（299）、[memory-service.ts](../src/domain/memory/memory-service.ts)（297）、[task-executors.ts](../src/runtime/task-executors.ts)（294）、[chat-lane.ts](../src/runtime/chat-lane.ts)（290）、[sqlite-mission-store.ts](../src/adapters/storage/sqlite-mission-store.ts)（289）、[task-store-service.ts](../src/runtime/task-store-service.ts)（287）——均已贴近上限，因此新逻辑拆入独立模块，现有文件只留极薄钩子：
 
-| 拟新增/改造模块 | 职责 |
-| --- | --- |
-| `services/memory/`（**已完成 Stage 1/2 核心原型**） | 独立零依赖记忆服务：SQLite WAL + 零扩展中文 FTS5 + Blob + REST/MCP + 离线 CLI |
-| `src/contracts/memory-service-ports.ts` | 最小读写、同步、附件固定与策略生命周期事件端口（零依赖） |
-| `src/adapters/storage/sqlite-v20-schema.ts` + `sqlite-memory-outbox.ts` | 新增 `messages.turn_id`、`tasks.origin_message_id`、`workstreams.work_id`、`lessons.version`、`memory_outbox`；在 [sqlite-archive.ts](../src/adapters/storage/sqlite-archive.ts) 加 `outbox` 护栏 |
-| `src/adapters/memory/memory-http-client.ts` | REST（同步、流式 Blob、游标）与 MCP 客户端，凭据走 `SecretsStore` |
-| `src/runtime/memory-sync-worker.ts` | 后台批量投递、附件哈希校验与策略生命周期原子事件沉淀 |
-| `src/runtime/memory-recall-bridge.ts` | 并行召回、指令/资料分层、本地约束优先级与 `ws:discovery`/临时 Worker 过滤 |
-| `src/domain/workstreams/workstream-playbooks.ts` | 承接 [lesson-governance.ts](../src/domain/memory/lesson-governance.ts)，彻底与个人长期记忆解耦 |
-| [web-routes-knowledge.ts](../src/adapters/channels/web-routes-knowledge.ts) | 重构为时间线、记忆修订/遗忘、同步健康与工位策略管理接口 |
+| 拟新增/改造模块 | 职责 | 状态 |
+| --- | --- | --- |
+| `services/memory/` | 独立零依赖记忆服务：SQLite WAL + 零扩展中文 FTS5 + Blob + REST/MCP + `daemon.ts`（排他租约/外部墓碑备份）+ `auth-store.ts`（SHA-256 哈希 Token）+ `job-worker.ts`（单调游标/死信/旁挂隔离）+ `sidecar.ts`（Hindsight HTTP 适配器）+ `kith-importer.ts` + 离线 CLI | **已实现并验证** |
+| [memory-service-ports.ts](../src/contracts/memory-service-ports.ts) & [ports.ts](../src/contracts/ports.ts) | 最小读写、同步、附件固定、策略生命周期事件与 6 个 MCP 代理工具 Handler 端口（零依赖） | **已实现** |
+| [sqlite-v20-schema.ts](../src/adapters/storage/sqlite-v20-schema.ts) + [sqlite-memory-outbox.ts](../src/adapters/storage/sqlite-memory-outbox.ts) | `messages.turn_id`、`tasks.origin_message_id`、`workstreams.work_id`、`lessons.version`、`memory_outbox`；[sqlite-archive.ts](../src/adapters/storage/sqlite-archive.ts) 加 `outbox` 护栏 | **已实现** |
+| [memory-http-client.ts](../src/adapters/memory/memory-http-client.ts) | REST（同步、流式 Blob、游标）与 MCP 客户端（含 `cursor` 透传），凭据走 `SecretsStore` | **已实现** |
+| [memory-sync-worker.ts](../src/runtime/memory-sync-worker.ts) | 后台批量投递、附件哈希校验与变更游标轮询（远端变更失效聊天会话缓存） | **已实现** |
+| [memory-recall-bridge.ts](../src/runtime/memory-recall-bridge.ts) | 并行召回、指令/资料分层、本地约束优先级、ACP 会话去重与 `ws:discovery`/临时 Worker 过滤 | **已实现** |
+| [memory-tool-handlers.ts](../src/runtime/memory-tool-handlers.ts) + [internal-tool-handlers.ts](../src/runtime/internal-tool-handlers.ts) | 6 个代理工具 Handler：按运行时 `ctx` 强制派生权限（`ws:discovery`/`ephemeralWorker`/`previewOnly`/`readOnly` 拒绝），`kith_memory_correct`/`kith_memory_forget` 强制走 `TaskApprovalGate`，透传可信 `originMessageId` 并剥离伪造 `_originMessageId` | **已实现** |
+| [web-routes-memory-service.ts](../src/adapters/channels/web-routes-memory-service.ts) + [memory-wiring.ts](../src/wiring/memory-wiring.ts) | `/api/memory/v2/{health,timeline,recall,source,correct,forget,sync-now}`（关闭时返回 `503 { enabled: false }`）与 `main.ts` 组合根装配 | **已实现** |
+| [workstream-playbooks.ts](../src/domain/workstreams/workstream-playbooks.ts) | 工位策略生命周期事件纯函数辅助；[memory-service.ts](../src/domain/memory/memory-service.ts) 在存在 `upsertLessonWithAutoRetire` 时单事务原子替换/淘汰并保留向后兼容 | **已实现** |
 
 ### 旧代码清理清单（保留短期热库能力，仅删旧长期记忆）
 
@@ -266,10 +267,16 @@ snapshot.db          已剔除 FTS5/jobs 的干净同 seq 只读镜像
 
 | 阶段 | 状态 | 交付与验收指标 |
 | --- | --- | --- |
-| **1. 数据可带走** | **原型已验证 ✅（回归补齐）** | [`services/memory/`](../services/memory/) 已通过 10/10 自动化测试：§1 因果追溯、零扩展中文 FTS5（含连续短语精校，`p50=0.47ms / p95=1.12ms`）、WAL 写入（单条 `4,701 ev/s`、批 `20,692 ev/s`）、100 次幂等重放、乱序 `pending_relations`、WAL 裸拷丢数据实证 vs Online Backup 保全、双往返归档、删除 `snapshot.db` 仍可由 JSONL 恢复、1 字节篡改/缺 Blob 检出、默认 fail-closed 恢复与不存在墓碑文件拦截、break-glass 审计恢复 |
-| **2. 双接入与 Kith 同步** | **服务端原型已验证，Kith 接入待做** | REST 流式 2 MiB Blob + `Range`、`ephemeral_ui` 硬拒、无状态 MCP 角色分轨、Origin/Host 防护与离线 CLI 已验证；待在 Kith 侧落地 `memory_outbox`、`lessons.version` 单事务、90 天冷归档护栏、`kith-core` `guarded` 代理与历史导入 |
-| **3. 召回受约束与旧路径清理** | **核心门禁已验证，Kith 集成待做** | 主库旧版候选拦截、两段延迟 `is_directive` 独立尾部（12 条无关闲聊不挤出禁令 + 旧许可冲突剔除 `suppressedStaleMemoryIds`）、活跃 Worker 在 `recall`/`timeline`/`source` 三处全面拒读 `playbook_*`、`ws:discovery` 零私密记录已验证；待集成 Kith 并执行第 8 节旧代码清理 |
-| **4. 评估旁挂引擎（Hindsight）** | 待做 | 独立 PG + Hindsight 适配器、删除清理派生观察 POC、中文回放集对比（需显著优于零扩展 FTS5 基线） |
-| **5. 20 年独立迁移与灾备验收** | 离线链路已跑通，待第二 Harness 演练 | 墓碑拦截重放/旧包复活与离线 CLI 已通过；待完成第二套 Harness 端到端对接与季度灾备演练 |
+| **1. 数据可带走** | **已实现并验证 ✅** | [`services/memory/`](../services/memory/) 14/14 自动化测试通过：§1 因果追溯、零扩展中文 FTS5（连续短语精校，`p50~0.5ms / p95~1.3ms`）、WAL 写入（单条 ~4.9k ev/s、批 ~15k–20k ev/s）、100 次幂等重放、乱序 `pending_relations`、WAL 裸拷丢数据实证 vs Online Backup 保全、双往返归档、删除 `snapshot.db` 仍可由 JSONL 恢复、默认 fail-closed 墓碑恢复、break-glass 审计恢复 |
+| **2. Daemon、双接入与 Kith v20 同步** | **已实现并验证 ✅** | `daemon.ts` 排他租约与外部墓碑备份、`AuthStore` SHA-256 哈希 Token、`job-worker.ts`（无旁挂时不误推进 `indexedThrough`/`extractedThrough`）、Kith v20 schema、`memory_outbox`、`lessons.version` 单事务原子淘汰、`MemoryHttpClient`、`MemorySyncWorker`、历史迁移器 `kith-importer.ts`、Web `/api/memory/v2/*` 与 `main.ts` 接线全部落地 |
+| **3. 召回受约束、审批门禁与闭环 E2E** | **已实现并验证 ✅** | `MemoryRecallBridge` 接入 `ChatLane`/`TaskLane`、`kith_memory_correct`/`kith_memory_forget` 强制走 `TaskApprovalGate`（Chat Lane 物理剔除）、伪造 `_originMessageId` 剥离、自然语言反转（兼容 `user_message` 与 `chat.user`）+ 12 条闲聊仍抑制旧许可记忆、跨工位/`ws:discovery`/`ephemeralWorker` 隔离、第二独立 MCP 客户端与离线 CLI 全链路 E2E（[memory-e2e-closed-loop.test.mjs](../tests/memory-e2e-closed-loop.test.mjs)）通过 |
+| **4. 真实 Hindsight+PG 容器调优（可选下一步）** | **仅通过 Mock HTTP 适配器测试，待真机容器验收** | 独立 PostgreSQL + Hindsight 容器部署、真实中文语料召回对比（相对零扩展 FTS5 基线）及删除残余观察验证；当前 `sidecar.ts` 与 `job-worker.ts` 隔离恢复仅在 Mock HTTP 适配器下验证 |
+| **5. 遗留清理与长期演练** | 部分完成（开关默认关闭） | 开关 `cutoverLegacyCore: true` 已拦截旧版 `kith_memory_save(core/inbox)`；待开启灰度后物理移除旧 `core.md`/`inbox.md`/`memory_docs`/`memory_fts`/`MemoryGit` 与对齐历史导入器和实时 outbox 的规范事件 `kind` |
+
+**当前验证基线**：Kith 全量测试 **437/437** 通过（含 `check:arch`、`typecheck`、`build` 与新增 `memory-e2e-closed-loop.test.mjs`）；`services/memory` **14/14** 通过。
+
+**已知边界与待收口项**：
+- 历史迁移器 `kith-importer-db.ts` 当前使用 `kind: 'user_message'`，实时 `sqlite-memory-outbox.ts` 使用 `kind: 'chat.user'`（服务端 `directives.ts` / `query.ts` 已同时兼容两者），但若对同一已实时同步的工作区以同一 `sourceId` 再执行历史导入会因 `content_hash` 不同报 `conflict`。
+- 真实 Hindsight + PostgreSQL 容器调优与残余观察尚未实测，仅完成 `HindsightHttpAdapter` 协议层与 Mock 测试。
 
 运行监测指标：最老待同步事件延迟、失败隔离数、缺失附件数、`indexLagSeq`、`committedSeq - extractedThrough`、引擎隔离状态与待清理副本数。诊断日志默认仅记录计数、耗时、错误码与不含正文的追踪 ID。

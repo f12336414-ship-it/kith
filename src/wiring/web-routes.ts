@@ -14,6 +14,7 @@ import { createChatTaskRoutes } from '../adapters/channels/web-routes-chat-tasks
 import { createDiscoveryRoutes } from '../adapters/channels/web-routes-discovery.js';
 import { createEmailRoutes } from '../adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from '../adapters/channels/web-routes-knowledge.js';
+import { createMemoryServiceRoutes } from '../adapters/channels/web-routes-memory-service.js';
 import { createModelRoutes } from '../adapters/channels/web-routes-models.js';
 import { createMissionRoutes } from '../adapters/channels/web-routes-missions.js';
 import { createMonitoringRoutes } from '../adapters/channels/web-routes-monitoring.js';
@@ -47,6 +48,7 @@ import type { TaskStoreService } from '../runtime/task-store-service.js';
 import type { WorkstreamActivityTracker } from '../runtime/workstream-activity.js';
 import type { WorkstreamRuntime } from '../runtime/workstream-runtime.js';
 import type { WorkstreamService } from '../runtime/workstream-service.js';
+import type { MemoryServiceWiring } from './memory-wiring.js';
 
 export interface WebRouteWiringDeps {
   routes: WebRouteModule[];
@@ -87,6 +89,7 @@ export interface WebRouteWiringDeps {
   qqBotChannel: ReturnType<typeof createImChannels>['qqBotChannel'];
   qqQrBind: ReturnType<typeof createImChannels>['qqQrBind'];
   weixinChannel: ReturnType<typeof createImChannels>['weixinChannel'];
+  memoryService?: MemoryServiceWiring;
 }
 
 /** Register all Web UI and IM channel HTTP routes onto the shared route table. */
@@ -177,6 +180,12 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
     }),
     createEmailRoutes({ bindings: new EmailAccounts(d.settings, d.secrets), email: d.emailService }),
     createBrowserRoutes((params) => CdpLiveView.forRequest(params, { coordinator: d.browserCoordinator, forScope: d.forScope, getLoginSession: (id) => d.loginPrompts.getSessionContext(id) })),
+    createMemoryServiceRoutes({
+      isEnabled: () => Boolean(d.memoryService?.enabled),
+      getClient: () => d.memoryService?.client,
+      syncNow: () => d.memoryService ? d.memoryService.syncNow() : Promise.resolve({ enabled: false }),
+      getOutboxStats: d.memoryService ? () => d.memoryService!.getOutboxStats() : undefined,
+    }),
     bindImChannelRoutes({ qqBot: d.qqBotChannel, qqQrBind: d.qqQrBind, weixin: d.weixinChannel }),
   );
 }

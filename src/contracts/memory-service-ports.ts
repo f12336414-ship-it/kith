@@ -173,7 +173,7 @@ export interface MemoryServiceClientPort {
     auth?: MemoryServiceClientAuth
   ): Promise<MemoryRecallResultDto>;
   timeline(
-    input: { workHint?: string; conversationId?: string; fromIso?: string; toIso?: string; order?: 'asc' | 'desc'; limit?: number; includePlaybookHistory?: boolean },
+    input: { workHint?: string; conversationId?: string; fromIso?: string; toIso?: string; order?: 'asc' | 'desc'; limit?: number; cursor?: string; includePlaybookHistory?: boolean },
     auth?: MemoryServiceClientAuth
   ): Promise<MemoryTimelineResultDto>;
   source(
@@ -231,4 +231,55 @@ export interface PlaybookTransitionEvent {
   outcome?: 'win' | 'fail' | 'neutral';
   note?: string;
   occurredAt: string;
+}
+
+export interface MemoryProxyToolHandlers {
+  memoryRecall?: (input: {
+    query: string;
+    workHint?: string;
+    asOf?: string;
+    knownAt?: string;
+    limit?: number;
+    maxChars?: number;
+    includePlaybookHistory?: boolean;
+  }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
+  memoryTimeline?: (input: {
+    workHint?: string;
+    conversationId?: string;
+    fromIso?: string;
+    toIso?: string;
+    order?: 'asc' | 'desc';
+    limit?: number;
+    cursor?: string;
+    includePlaybookHistory?: boolean;
+  }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
+  memorySource?: (input: {
+    targetKind: 'event' | 'memory' | 'artifact';
+    targetId: string;
+    offset?: number;
+    maxChars?: number;
+  }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
+  memoryReflect?: (input: {
+    query: string;
+    workHint?: string;
+    asOf?: string;
+    knownAt?: string;
+    limit?: number;
+    maxChars?: number;
+  }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
+  memoryCorrect?: (input: {
+    memoryId: string;
+    expectedRevision: number;
+    value: string;
+    basis?: 'user_explicit' | 'verified_receipt' | 'model_inferred';
+    effectiveFrom?: string;
+    retroactive?: boolean;
+    sourceEventIds?: string[];
+  }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
+  memoryForget?: (input: {
+    targetKind: 'event' | 'memory' | 'artifact';
+    targetId: string;
+    operationId: string;
+    reason?: string;
+  }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
 }

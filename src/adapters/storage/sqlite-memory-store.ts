@@ -183,19 +183,15 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
         }
       }
       if (opts?.maxActivePerScope && opts.maxActivePerScope > 0) {
-        const excess = this.db.prepare(
-          `SELECT id FROM lessons
-           WHERE scope = ? AND status != 'retired' AND superseded_by IS NULL
-             AND pinned = 0 AND kind != 'invariant' AND id != ?
-           ORDER BY wins ASC, fails DESC, updated_at ASC
-           LIMIT -1 OFFSET ?`
-        ).all(lesson.scope, lesson.id, Math.max(0, opts.maxActivePerScope - 1)) as Array<{ id: string }>;
+        const activeRows = this.db.prepare(
+          "SELECT id, pinned, kind FROM lessons WHERE scope = ? AND status != 'retired' AND superseded_by IS NULL ORDER BY wins ASC, fails DESC, updated_at ASC"
+        ).all(lesson.scope) as Array<{ id: string; pinned: number; kind: string }>;
+        const overflow = activeRows.length - opts.maxActivePerScope;
+        const excess = overflow > 0 ? activeRows.filter((r) => r.id !== lesson.id && !r.pinned && r.kind !== 'invariant').slice(0, overflow) : [];
         for (const row of excess) {
           const id = String(row.id);
           const now = new Date().toISOString();
-          this.db.prepare(
-            `UPDATE lessons SET status = 'retired', version = COALESCE(version, 0) + 1, updated_at = ? WHERE id = ?`
-          ).run(now, id);
+          this.db.prepare("UPDATE lessons SET status = 'retired', version = COALESCE(version, 0) + 1, updated_at = ? WHERE id = ?").run(now, id);
           const retired = this.getLessonById(id);
           if (retired) {
             enqueuePlaybookOutboxInTx(this.db, retired, 'retired', { note: opts.retireReason, occurredAt: now });
@@ -273,7 +269,7 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
   private markLessonSupersededInTx(id: string, supersededBy: string): void {
     const now = new Date().toISOString();
     const res = this.db
-      .prepare('UPDATE lessons SET superseded_by = ?, version = COALESCE(version, 0) + 1, updated_at = ? WHERE id = ?')
+      .prepare("UPDATE lessons SET status = 'retired', superseded_by = ?, version = COALESCE(version, 0) + 1, updated_at = ? WHERE id = ?")
       .run(supersededBy, now, id);
     if (Number(res.changes) > 0) {
       const updated = this.getLessonById(id);

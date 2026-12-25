@@ -126,7 +126,7 @@ export class MemoryQueryEngine {
       activeDirectives.push(ev);
       if (recentUnextractedEvents.length < 16) recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
     }
-    const chatRows = this.store.db.prepare(`${baseSql} AND e.is_directive = 0 AND e.kind = 'user_message' ORDER BY e.seq DESC LIMIT 8`).all(ownerId, extractedThrough) as Array<Record<string, unknown>>;
+    const chatRows = this.store.db.prepare(`${baseSql} AND e.is_directive = 0 AND e.kind IN ('user_message', 'chat.user') ORDER BY e.seq DESC LIMIT 8`).all(ownerId, extractedThrough) as Array<Record<string, unknown>>;
     let chatAdded = 0;
     for (const row of chatRows) {
       const ev = mapEventRow(row);

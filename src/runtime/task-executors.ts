@@ -20,6 +20,7 @@ import { combineTurns, isNormalStop, recoverEmptyWorkerReply, workerFailure } fr
 import { emitTaskTrace } from './task-trace.js';
 import { workerInstructions, type StepContextDeps } from './workstream-context.js';
 import { formatLessonSelection, selectScopedLessons } from './lesson-selector.js';
+import type { MemoryRecallBridge } from './memory-recall-bridge.js';
 import { parseWorkstreamNextAction, stripWorkstreamNextBlock } from './workstream-protocol.js';
 
 export interface ExecutionServices {
@@ -48,6 +49,8 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
   extraAllowedCwdRoots?: string[];
   canonicalizePath?: (target: string) => string;
   getLocalToolsSummary?: () => string;
+  memoryRecall?: Pick<MemoryRecallBridge, 'recallForWorkerTask'>;
+  resolveWorkId?: (slug: string) => string | undefined;
 }
 
 export interface TaskOutcome {
@@ -98,28 +101,22 @@ export async function executeWorkerTask(
   if (cdpUrl && !attempt.managedBrowser) await deps.ensureBrowserRunning?.(cdpUrl);
   const releaseBrowserTabs = cdpUrl && deps.beginBrowserLease ? await deps.beginBrowserLease(cdpUrl).catch(() => undefined) : undefined;
   try {
-  const mcpServers = [
-    deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }),
-    ...attempt.servers,
-  ];
+  const mcpServers = [deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }), ...attempt.servers];
   const pin = taskPin(task);
   delete payload._model;
-  const platforms = new TaskPlatforms(task, task.kind === 'workstream-step' && Array.isArray(payload.platforms) ? payload.platforms : [],
-    deps.eventBus, deps.taskRepo, traceEvents, deps.listTaskActions && (() => deps.listTaskActions!(task.id)));
+  const platforms = new TaskPlatforms(task, task.kind === 'workstream-step' && Array.isArray(payload.platforms) ? payload.platforms : [], deps.eventBus, deps.taskRepo, traceEvents, deps.listTaskActions && (() => deps.listTaskActions!(task.id)));
   attempt.platforms = platforms;
   let touchWatchdog = () => {};
   const budget = new TaskToolBudget(payload.maxToolSteps, async (used, extra) => {
     const ok = await deps.gate.extendBudget(attempt, used, extra, platforms.summary());
-    touchWatchdog();
-    return ok;
+    touchWatchdog(); return ok;
   }, traceEvents, () => controller.abort(new Error('已停止追加工具额度')));
   const session = await deps.engine.createSession({
     lane: 'task', taskId: task.id, scopeId: task.scopeId, pin, cwd, mcpServers, signal,
     onPermission: async (req, providerSignal) => {
       platforms.observe(req);
       if (!await budget.permit(req.toolCallId)) return { outcome: 'cancelled', reason: 'Budget paused' };
-      return deps.gate.requestPermission(task, attempt.resourceKeys, req, traceEvents, attempt.onLocksReleased, allowedWriteRoots,
-        providerSignal ? AbortSignal.any([signal, providerSignal]) : signal, cwd);
+      return deps.gate.requestPermission(task, attempt.resourceKeys, req, traceEvents, attempt.onLocksReleased, allowedWriteRoots, providerSignal ? AbortSignal.any([signal, providerSignal]) : signal, cwd);
     },
   });
   const engine = session.engine ?? deps.engine.name;
@@ -153,6 +150,12 @@ export async function executeWorkerTask(
     if (selection && (appliedLessonIds.length > 0 || selection.cleanBaseline)) {
       traceEvents.push({ step: 'lessons', cleanBaseline: selection.cleanBaseline, lessonIds: appliedLessonIds });
     }
+    const recalledMemory = await deps.memoryRecall?.recallForWorkerTask({
+      scopeId: task.scopeId ?? 'main', workId: slug ? deps.resolveWorkId?.(slug) : undefined,
+      query: typeof payload.objective === 'string' && payload.objective.trim() ? payload.objective : task.title,
+      ephemeralWorker: task.capabilityCeiling?.ephemeralWorker,
+      previewOnly: task.capabilityCeiling?.previewOnly, readOnly: task.capabilityCeiling?.readOnly,
+    }).catch(() => null);
     const promptText = [
       `Execute Task [${task.id}] (${task.kind}): ${task.title}`,
       `Payload: ${JSON.stringify(payload)}`,
@@ -170,6 +173,7 @@ export async function executeWorkerTask(
       ...workerInstructions(task, payload, deps),
       ...(lessons ? [lessons] : []),
       ...loadedSkills.map((skill) => `### ${skill.name}\n${skill.content}`),
+      ...(recalledMemory ? [recalledMemory] : []),
     ].join('\n\n');
 
     const startedAt = Date.now();

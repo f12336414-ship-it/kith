@@ -1,4 +1,4 @@
-import { type ChatTurnOptions, type QueuedTurn, saveChatReply, buildChatPrompt, recoverEmptyReply, redactedStream } from './chat-turn.js';
+import { type ChatTurnOptions, type QueuedTurn, saveChatReply, buildChatPrompt, recoverEmptyReply, redactedStream, runChatSlashCommand } from './chat-turn.js';
 import { isNormalStop } from './model-turn.js';
 import { recordUsage } from '../domain/billing/billing-service.js';
 import { randomUUID } from 'node:crypto';
@@ -16,6 +16,7 @@ import { redactSecrets } from '../kernel/dlp.js';
 import { classifyChatEffort } from '../kernel/effort-router.js';
 import { persistChatAttachments, sanitizeChatAttachments } from './chat-attachments.js';
 import { ChatContextManager } from './chat-context-manager.js';
+import type { MemoryRecallBridge } from './memory-recall-bridge.js';
 import { ChatSessionPool } from './chat-session-pool.js';
 import { ChatTurnTracker } from './chat-trace.js';
 import { DEFAULT_CHAT_INTERNAL_TOOLS, isL0ChatPermissionAllowed } from './permission-policy.js';
@@ -42,6 +43,8 @@ export interface ChatLaneDeps {
   getChatExternalMcps?: () => AcpMcpServerConfig[];
   getPersona?: () => PersonaSettings | undefined;
   resolveDiscoveryHint?: (userText: string, scopeId: string) => string | undefined;
+  memoryRecall?: Pick<MemoryRecallBridge, 'recallForChatTurn' | 'clearSession' | 'clearAll'>;
+  resolveWorkId?: (slug: string) => string | undefined;
   onChatFailover?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;
 }
 
@@ -54,6 +57,7 @@ export class ChatLane {
   private turnCancelled = false;
   private deniedToolsInTurn: string[] = [];
   private activeTurnScopeId = DEFAULT_CHAT_SCOPE;
+  private activeTurnMessageId: string | undefined;
   private turnQueue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly deps: ChatLaneDeps) {
@@ -67,14 +71,18 @@ export class ChatLane {
         mcpServers: [deps.capabilityServer.getMcpServerConfig('chat'), ...(deps.getChatExternalMcps?.() ?? [])],
         onPermission: (req) => this.handleL0Permission(req),
       }),
-      onEvicted: (entry, reason) => deps.eventBus.emit('chat.rotated', {
-        oldSessionId: entry.handle.sessionId, newSessionId: 'pending', scopeId: entry.scopeId, reason,
-      }),
+      onEvicted: (entry, reason) => {
+        this.deps.memoryRecall?.clearSession(entry.handle.sessionId);
+        deps.eventBus.emit('chat.rotated', {
+          oldSessionId: entry.handle.sessionId, newSessionId: 'pending', scopeId: entry.scopeId, reason,
+        });
+      },
     });
     this.unsubscribeMemory = deps.eventBus.on('memory.updated', ev => this.pool.invalidateMemory(ev));
   }
 
   getActiveWorkstreamSlug(): string | undefined { return parseWorkstreamScopeSlug(this.activeTurnScopeId); }
+  getActiveTurnMessageId(): string | undefined { return this.activeTurnMessageId; }
   warmUp(scopeId = DEFAULT_CHAT_SCOPE): void { const c = normalizeScopeId(scopeId); if (!this.pool.getEntry(c)) void this.pool.acquire(c).catch(() => undefined); }
   getHistory(limit = 50, scopeId?: string): ChatMessage[] { return this.ctxMgr.getHistory(limit, scopeId); }
   listScopes() { return this.ctxMgr.listScopes(); }
@@ -140,29 +148,16 @@ export class ChatLane {
   }
   async resetSession(reason = 'settings updated', scopeId?: string): Promise<void> {
     if (scopeId) await this.pool.resetScope(normalizeScopeId(scopeId), reason);
-    else await this.pool.resetAll(reason);
-  }
-
-  private async trySlashCommand(userMsgId: string, scopeId: string, cleanInput: string): Promise<string | null> {
-    let reply: string | null = null;
-    if (cleanInput === '/new') {
-      await this.startNewTopic(scopeId);
-      reply = `已开启新话题（${scopeId === DEFAULT_CHAT_SCOPE ? '总对话' : scopeId}），后续对话不再携带上一话题历史。`;
-    } else if (cleanInput === '/compact') {
-      const res = await this.compactScope(scopeId, true);
-      reply = res.compactedMessages > 0
-        ? `已完成上下文压缩：归档整理了 ${res.compactedMessages} 条较早消息，保留最近 ${res.keptMessages} 条原文。`
-        : `当前会话仅 ${res.keptMessages} 条近期消息，无需压缩。`;
-    }
-    if (reply !== null) {
-      this.deps.eventBus.emit('chat.done', { sessionId: 'command', scopeId, messageId: userMsgId, content: reply, stopReason: 'end_turn' });
-    }
-    return reply;
+    else { this.deps.memoryRecall?.clearAll(); await this.pool.resetAll(reason); }
   }
 
   private async executeTurn(turn: QueuedTurn): Promise<string> {
     const { userMsgId, assistantMsgId, scopeId, cleanInput, attachments, taskId, requestId, systemTrigger, historyContent, epoch } = turn;
-    const cmdReply = await this.trySlashCommand(userMsgId, scopeId, cleanInput);
+    const cmdReply = await runChatSlashCommand(cleanInput, scopeId, userMsgId, DEFAULT_CHAT_SCOPE, {
+      startNewTopic: (s) => this.startNewTopic(s),
+      compactScope: (s, f) => this.compactScope(s, f),
+      emitDone: (messageId, s, content) => this.deps.eventBus.emit('chat.done', { sessionId: 'command', scopeId: s, messageId, content, stopReason: 'end_turn' }),
+    });
     if (cmdReply !== null) return cmdReply;
 
     this.turnCancelled = false;
@@ -174,23 +169,30 @@ export class ChatLane {
     };
     const tracker = new ChatTurnTracker(entry.handle.sessionId, assistantMsgId, this.deps.eventBus, this.deps.observability, scopeId);
     entry.busy = true;
+    const turnId = randomUUID();
     this.activeTurnScopeId = scopeId;
+    this.activeTurnMessageId = userMsgId;
     this.ctxMgr.beginTurn(scopeId);
     this.deniedToolsInTurn = [];
 
     try {
       ensureCurrent();
       tracker.recordStep('session', warmReused ? '复用温热会话' : '创建模型会话', sessStartMs, `${engine} · ${scopeId}`);
+      const wsSlug = parseWorkstreamScopeSlug(scopeId);
+      const recallPromise = !systemTrigger && this.deps.memoryRecall
+        ? this.deps.memoryRecall.recallForChatTurn({ scopeId, sessionId: entry.handle.sessionId, query: cleanInput, isWarmSession: warmReused, isAcpEngine: engine.startsWith('acp:'), workId: wsSlug ? this.deps.resolveWorkId?.(wsSlug) : undefined }).catch(() => null)
+        : Promise.resolve(null);
       const { persisted, historySuffix, promptSuffix } = persistChatAttachments(attachments, entry.handle.sessionId, userMsgId, this.deps.maintenance);
       const discoveryHint = !systemTrigger ? this.deps.resolveDiscoveryHint?.(cleanInput, scopeId) : undefined;
       const turnInput = discoveryHint ? `${cleanInput}${promptSuffix}\n\n${discoveryHint}` : `${cleanInput}${promptSuffix}`;
       const recordContent = systemTrigger ? (historyContent || cleanInput.slice(0, 200)) : `${cleanInput}${historySuffix}`;
-      if (!this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, createdAt: new Date().toISOString() });
+      if (!this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, turnId, createdAt: new Date().toISOString() });
 
       const ctxStartMs = Date.now();
       const activeTasks = this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId);
       const dynCaps = this.deps.getDynamicCapabilities?.() ?? [];
-      const { payload, isBootstrap } = buildChatPrompt(this.deps, this.ctxMgr, this.slots, entry, userMsgId, turnInput, activeTasks, dynCaps);
+      const recalledMemory = await recallPromise;
+      const { payload, isBootstrap } = buildChatPrompt(this.deps, this.ctxMgr, this.slots, entry, userMsgId, turnInput, activeTasks, dynCaps, recalledMemory);
       tracker.recordStep('context', isBootstrap ? '首次装配记忆槽位' : '增量对话信封', ctxStartMs, `${payload.length} 字符 · ${scopeId} · 活跃任务 ${activeTasks.length}`);
       const assembledPrompt = payload;
 
@@ -225,7 +227,7 @@ export class ChatLane {
 
       const incomplete = !isNormalStop(result);
       const safeReply = redactSecrets(incomplete ? '[输出未完成] ' + result.text.trim() : result.text.trim() || `我在 L0 只读对话轨无法执行被拦截的操作（${this.deniedToolsInTurn.join(', ') || '无权限工具'}）。如需操作外部系统或写文件，请让我派发到后台 Task Lane。`);
-      const finalReply = saveChatReply(this.deps, entry.handle.sessionId, scopeId, assistantMsgId, safeReply);
+      const finalReply = saveChatReply(this.deps, entry.handle.sessionId, scopeId, assistantMsgId, safeReply, turnId);
       recordUsage(this.deps.billing, {
         lane: 'chat', connectionId: entry.handle.pin?.connectionId, engine, model: result.model, billingMode: engine.startsWith('acp:') ? 'acp_subscription' : 'api_token',
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: 1, toolCalls: result.toolCalls, durationMs: result.durationMs,
@@ -244,6 +246,7 @@ export class ChatLane {
         this.ctxMgr.compactScope(scopeId, false);
         try {
           const rot = await this.pool.rotateScope(scopeId);
+          if (rot.oldSessionId) this.deps.memoryRecall?.clearSession(rot.oldSessionId);
           this.deps.eventBus.emit('chat.rotated', {
             oldSessionId: rot.oldSessionId ?? entry.handle.sessionId, newSessionId: rot.newSessionId, scopeId, reason: 'Context budget reached',
           });
@@ -269,6 +272,7 @@ export class ChatLane {
       entry.busy = false;
       entry.lastUsedAt = Date.now();
       this.activeTurnScopeId = DEFAULT_CHAT_SCOPE;
+      this.activeTurnMessageId = undefined;
       this.ctxMgr.endTurn();
     }
   }

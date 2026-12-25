@@ -46,6 +46,7 @@ import { buildDynamicCapabilities } from './runtime/capability-catalog.js';
 import { ChatContextManager } from './runtime/chat-context-manager.js';
 import { projectSlug } from './kernel/project-slug.js';
 import { registerWebRoutes } from './wiring/web-routes.js';
+import { createMemoryServiceWiring } from './wiring/memory-wiring.js';
 import { ChatLane } from './runtime/chat-lane.js';
 import { DiscoveryService } from './runtime/discovery-service.js'; import { buildCreationDispatchContext, createPrivateShareDeliveryHooks } from './runtime/discovery-wiring.js';
 import { DoctorService } from './runtime/doctor.js'; import { ExternalActionGuard } from './runtime/external-action-guard.js';
@@ -124,7 +125,13 @@ async function bootstrap(): Promise<void> {
     workstreams,
     findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
   });
-  let invalidateChatScope: ((scopeId: string) => void) | undefined, isChatBusy = () => false;
+  let invalidateChatScope: ((scopeId: string) => void) | undefined, isChatBusy = () => false, getActiveTurnMessageId: () => string | undefined = () => undefined;
+  const resolveWorkId = (slug: string) => storage.workstreams.getBySlug(slug)?.workId;
+  const memoryService = createMemoryServiceWiring({
+    getSettings: () => settings.get().memoryService, secrets, outbox: storage.outbox, artifacts: storage.artifacts,
+    onRemoteChange: () => { eventBus.emit('memory.updated', { target: 'restore', detail: 'remote memory change' }); },
+    onError: (err) => console.warn('[kith] Memory sync error:', redactSecrets(err instanceof Error ? err.message : String(err))),
+  });
   const recordChatNotice = createChatNoticeRecorder(storage.messages, s => invalidateChatScope?.(s));
   const review = new PermissionReview(storage, WORKSPACE_DIR);
   const approvalGate = new TaskApprovalGate(
@@ -157,6 +164,8 @@ async function bootstrap(): Promise<void> {
       email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions,
       discoveryRepo: storage.discovery, discoveryFeedback: (i, _ctx) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'kith' }) }),
       recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
+      memoryServiceClient: memoryService.client, resolveWorkId,
+      getActiveTurnMessageId: () => getActiveTurnMessageId(), isLegacyCoreCutover: () => memoryService.isLegacyCoreCutover(),
       missionHandlers: createMissionToolHandlers(missions, missionPromotion, (ctx) => ctx?.taskId ? (tasks.inspectTask(ctx.taskId)?.scopeId ?? 'main') : workstreams ? (chatContext.getActiveWorkstreamSlug() ? `ws:${chatContext.getActiveWorkstreamSlug()}` : 'main') : 'main'),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     }),
@@ -181,9 +190,11 @@ async function bootstrap(): Promise<void> {
     getChatExternalMcps: () => externalMcps.getServersForLane('chat'),
     getPersona: () => settings.get().persona,
     resolveDiscoveryHint: (t, s) => (s === 'main' ? discovery.resolveChatContext(t) : undefined),
+    memoryRecall: memoryService.recallBridge, resolveWorkId,
     onChatFailover: (p, r, s) => models.reportConnectionLimit(p.connectionId, r, s, false, 'chat'),
   });
   invalidateChatScope = (s) => chatLane.invalidateScope(s); isChatBusy = () => chatLane.getStatus().busy;
+  getActiveTurnMessageId = () => chatLane.getActiveTurnMessageId();
 
   const loginResume = new LoginResumeCoordinator({ eventBus, wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id),
     hasLoginWaiter: (site, scope) => workstreamRuntime.hasLoginWaiter(site, scope), sendChatMessage: (text, scopeId) => chatLane.sendMessage(text, { scopeId }) });
@@ -237,6 +248,7 @@ async function bootstrap(): Promise<void> {
     listTaskActions: taskId => storage.actions.listRecent({ taskId }),
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
     getLocalToolsSummary: () => localTools.formatSummary(),
+    memoryRecall: memoryService.recallBridge, resolveWorkId,
   });
   workstreamRuntime.start(); workstreamRuntime.recoverInterruptedOnStartup();
   taskCompletion.start();
@@ -251,13 +263,15 @@ async function bootstrap(): Promise<void> {
     proactive, doctor, backup, observability, observabilityUi, authService, models, review, discovery,
     chatLane, taskLane, tasks, approvalGate, locks, workstreams, workstreamActivity, workstreamRuntime,
     missions, missionPromotion, loginPrompts, emailService, browserCoordinator, browserLauncher, forScope, signalWatcher,
-    qqBotChannel, qqQrBind, weixinChannel,
+    qqBotChannel, qqQrBind, weixinChannel, memoryService,
   });
   ready = true; await Promise.all([qqBotChannel.start(), weixinChannel.start()]);
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (authService.getAuthStatus().authorized) chatLane.warmUp(); browserLauncher.warmUp();
   const shutdown = async () => {
-    stopJobs(); signalWatcher.stop();
+    stopJobs();
+    signalWatcher.stop();
+    memoryService.dispose();
     for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserCoordinator, browsers]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop()]);
     storage.close(); releaseLease();
