@@ -226,11 +226,15 @@ export class WebChannel implements ChannelPort {
 
     if (url.pathname.startsWith('/api/')) {
       if (!isSignedWebhook) {
+        if (!isAllowedOrigin(req, this.boundPort)) {
+          sendJson(res, 403, { error: 'Forbidden cross-origin request.' });
+          return;
+        }
         if (!authenticated) {
           sendJson(res, 401, { error: 'Unauthorized' });
           return;
         }
-        if (!isAllowedOrigin(req, this.boundPort, !apiToken && isMutatingMethod(method))) {
+        if (!apiToken && isMutatingMethod(method) && !isAllowedOrigin(req, this.boundPort, true)) {
           sendJson(res, 403, { error: 'Forbidden cross-origin request.' });
           return;
         }

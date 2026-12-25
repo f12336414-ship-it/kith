@@ -1,4 +1,4 @@
-import type { Grant, InternalToolName } from '../contracts/permissions.js';
+import { INTERNAL_TOOLS, type Grant, type InternalToolName } from '../contracts/permissions.js';
 import { ApprovalQueue, decisionEntry } from './approval-queue.js';
 import { PermissionSession, type PermissionServices } from './permission-session.js';
 import { approvalToolName } from './approval-title.js';
@@ -201,9 +201,14 @@ export class TaskApprovalGate {
       const sender = this.services.senderIdentity(typeof input?.account === 'string' ? input.account : undefined);
       req = { ...req, rawInput: { ...input, account: sender.email, accountId: sender.id } };
     }
-    if (this.services.refreshMemoryConstraints && (phase === 'execute' || req.kind === 'delete' ||
-        ['kith_action_reserve', 'kith_send_email', 'kith_sandbox_exec', 'kith_action_reconcile'].includes(internalToolName(req.toolName) ?? ''))) {
-      await this.services.refreshMemoryConstraints().catch(() => undefined);
+    const parsedTool = internalToolName(req.toolName);
+    const isReadOnlyCall = req.kind === 'read' || req.kind === 'search'
+      || (parsedTool !== undefined && INTERNAL_TOOLS[parsedTool].access === 'read');
+    const needsConstraintRefresh = Boolean(this.services.refreshMemoryConstraints)
+      && phase !== 'budget'
+      && (phase === 'execute' || !isReadOnlyCall);
+    if (needsConstraintRefresh) {
+      await this.services.refreshMemoryConstraints!().catch(() => undefined);
     }
     const verdict = this.evaluate(active, req);
     const { decision, rule, reason, effect, tool, source } = verdict;
@@ -222,6 +227,9 @@ export class TaskApprovalGate {
         if (await this.prompt(active, req, details ?? reason!, verdict) !== 'approved' || !this.isAvailable(active)) {
           traceEvents.push({ step: 'permission_refused', ...event });
           return false;
+        }
+        if (needsConstraintRefresh) {
+          await this.services.refreshMemoryConstraints!().catch(() => undefined);
         }
         const current = this.evaluate(active, req);
         if (current.decision === 'deny' || current.decision === 'redirect' ||

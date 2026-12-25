@@ -103,13 +103,17 @@ test('Pre-action memory constraints outrank allowAll and fullWorkstream end-to-e
   await guard.refresh();
   assert.equal((await gate.requestPermission(xTask, [], xReserve, [], () => {})).optionId, 'reject_once');
 
-  // 3. "除了 CSDN，其他平台不要自动发布" -> CSDN allowed, X still requires approval/deny!
+  // 3. "除了 CSDN，其他平台不要自动发布" -> CSDN allowed, X stays hard-denied (older scoped forbid outranks global require_approval), Juejin requires approval!
   await append('c:3', '除了 CSDN，其他平台不要自动发布');
   assert.equal((await gate.requestPermission(csdnTask, [], csdnReserve, [], () => {})).optionId, 'allow_once');
-  const xAfterExcl = gate.requestPermission(xTask, [], xReserve, [], () => {});
+  assert.equal((await gate.requestPermission(xTask, [], xReserve, [], () => {})).optionId, 'reject_once');
+  const juejinTask = makeTask('juejin-ops');
+  activeMap.set(juejinTask.id, { task: juejinTask, resourceKeys: [], traceEvents: [], onLocksReleased() {} });
+  const juejinReserve = tool('kith_action_reserve', { platform: 'juejin', account: 'me', actionType: 'publish', content: 'hi' });
+  const juejinAfterExcl = gate.requestPermission(juejinTask, [], juejinReserve, [], () => {});
   await until(() => gate.listPending().length === 1);
   gate.resolve(gate.listPending()[0].id, 'denied');
-  assert.equal((await xAfterExcl).optionId, 'reject_once');
+  assert.equal((await juejinAfterExcl).optionId, 'reject_once');
 
   // 4. Newer "以后 X 可以自动发布" immediately lifts the ban.
   await append('c:4', '以后 X 可以自动发布');

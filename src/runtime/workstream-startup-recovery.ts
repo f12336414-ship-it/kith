@@ -205,7 +205,7 @@ export function recoverInterruptedWorkstreams(deps: {
     if (!ws || ws.status !== 'active' || latest?.status !== 'done') continue;
     if (latest.receipt?.platformIssues?.length || pendingScopeActions(deps.actionRepo, ws.slug, activeTasks).length > 0) continue;
     const staleList = staleBySlug.get(meta.slug) ?? [];
-    if (staleList.some((t) => t.createdAt < latest.createdAt)) {
+    if (!staleList.some((t) => t.id === latest.parentTaskId) && staleList.some((t) => t.createdAt < latest.createdAt)) {
       const cancelled = clearStaleHumanCheckTasksWithRecords(deps.taskRepo, ws.slug, '启动核对发现后续任务已完成，自动清理过期中断任务。', deps.onCancelledTask, latest.createdAt);
       notifyCrossScopeSuperseded(deps, ws, latest, cancelled);
       const remaining = staleList.filter((t) => t.createdAt >= latest.createdAt);

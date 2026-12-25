@@ -170,6 +170,15 @@ export class MemorySyncWorker {
         } else if (res.status === 'conflict') {
           this.opts.outbox.markConflict(item.id, res.error ?? 'Conflicting event payload for sourceEventId');
           conflicts += 1;
+        } else {
+          const retry = this.nextRetryIso(item.attempts);
+          this.opts.outbox.markRetry(
+            item.id,
+            res.error ?? `Unknown sync result status: ${String(res.status)}`,
+            retry.iso,
+            retry.permanent
+          );
+          retried += 1;
         }
       }
       if (ackIds.length > 0) this.opts.outbox.markAcked(ackIds, new Date(this.now()).toISOString());

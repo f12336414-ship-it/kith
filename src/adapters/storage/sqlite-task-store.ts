@@ -140,7 +140,7 @@ export class SqliteTaskStore implements TaskRepo {
   }
 
   list(limit = 50): TaskRecord[] {
-    const rows = this.db.prepare(SELECT_TASKS + ' ORDER BY updated_at DESC LIMIT ?').all(limit) as Array<Record<string, unknown>>;
+    const rows = this.db.prepare(SELECT_TASKS + ' ORDER BY updated_at DESC, rowid DESC LIMIT ?').all(limit) as Array<Record<string, unknown>>;
     return rows.map(mapTaskRow);
   }
 

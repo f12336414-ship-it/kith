@@ -111,13 +111,22 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     const id = ++this.rpcSeq;
     const rpc = await this.requestJson<{
       error?: { code?: number; message?: string };
-      result?: { content?: Array<{ type?: string; text?: string }> };
+      result?: { isError?: boolean; content?: Array<{ type?: string; text?: string }> };
     }>('POST', '/mcp', auth, {
       contentType: 'application/json',
       body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
       signal,
     });
     if (rpc.error) throw new MemoryHttpError(rpc.error.message ?? `MCP tool error: ${name}`, 400, 'MCP_ERROR');
+    if (rpc.result?.isError === true) {
+      const errText = rpc.result.content
+        ?.map((part) => (typeof part?.text === 'string' ? part.text : ''))
+        .filter(Boolean)
+        .join('\n')
+        .trim()
+        .slice(0, 500);
+      throw new MemoryHttpError(errText || `MCP tool error: ${name}`, 400, 'MCP_TOOL_ERROR');
+    }
     const text = rpc.result?.content?.[0]?.text;
     if (typeof text !== 'string') throw new MemoryHttpError(`MCP tool returned empty content: ${name}`, 502, 'MCP_EMPTY');
     return JSON.parse(text) as T;

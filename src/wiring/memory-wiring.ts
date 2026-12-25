@@ -68,9 +68,15 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
   const recallClient: MemoryRecallClientLike = {
     recall: (req, opts) => {
       const { callerScopeId, ...rest } = req;
-      const auth = callerScopeId && callerScopeId.startsWith('ws:') && callerScopeId.length > 3
-        ? { role: 'work' as const, workSlug: callerScopeId.slice(3) }
-        : { role: 'supervisor' as const };
+      const scope = callerScopeId?.trim() ?? '';
+      let auth: { role: 'supervisor' } | { role: 'work'; workSlug: string };
+      if (scope === 'main' || scope === 'supervisor') {
+        auth = { role: 'supervisor' };
+      } else if (scope.startsWith('ws:') && scope.length > 3 && scope !== 'ws:discovery') {
+        auth = { role: 'work', workSlug: scope.slice(3) };
+      } else {
+        throw new Error(`Forbidden: unsupported callerScopeId for memory recall (${scope || 'empty'})`);
+      }
       return client.recall(rest, auth, opts);
     },
   };

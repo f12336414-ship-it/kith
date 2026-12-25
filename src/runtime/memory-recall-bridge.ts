@@ -99,11 +99,15 @@ async function runWithTimeout<T>(
     }, timeoutMs);
     timer.unref?.();
   });
+  let task: Promise<T | null>;
   try {
-    return await Promise.race([
-      fn(controller.signal).catch(() => null),
-      timeoutPromise,
-    ]);
+    task = Promise.resolve(fn(controller.signal)).catch(() => null);
+  } catch {
+    if (timer) clearTimeout(timer);
+    return null;
+  }
+  try {
+    return await Promise.race([task, timeoutPromise]);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -163,10 +167,11 @@ export class MemoryRecallBridge {
       ? Math.max(0, settings.acpCumulativeMaxChars - state.totalChars)
       : settings.maxCharsPerTurn;
 
-    if (state && remainingBudget <= 0) return null;
+    if (state && remainingBudget <= 0 && !response.activeConstraints?.length) return null;
 
     const formatted = this.formatRecallBlock(response, {
-      turnMaxChars: Math.min(settings.maxCharsPerTurn, remainingBudget),
+      turnMaxChars: settings.maxCharsPerTurn,
+      nonConstraintMaxChars: Math.min(settings.maxCharsPerTurn, remainingBudget),
       maxItems: settings.maxItemsPerTurn,
       state,
     });
@@ -223,9 +228,9 @@ export class MemoryRecallBridge {
 
   private formatRecallBlock(
     response: RecallResponseLike,
-    opts: { turnMaxChars: number; maxItems: number; state?: SessionInjectState },
+    opts: { turnMaxChars: number; nonConstraintMaxChars?: number; maxItems: number; state?: SessionInjectState },
   ): { text: string; addedKeys: string[] } | null {
-    const { turnMaxChars, maxItems, state } = opts;
+    const { turnMaxChars, nonConstraintMaxChars = turnMaxChars, maxItems, state } = opts;
     const constraintLines: string[] = [];
     const unextractedLines: string[] = [];
     const itemLines: string[] = [];
@@ -245,8 +250,8 @@ export class MemoryRecallBridge {
       return parts.join('\n');
     };
 
-    const pick = (items: RecallItemLike[] | undefined, target: string[], limit?: number): void => {
-      if (!items) return;
+    const pick = (items: RecallItemLike[] | undefined, target: string[], limit?: number, budget = turnMaxChars): void => {
+      if (!items || budget <= 0) return;
       for (const item of items) {
         if (limit !== undefined && target.length >= limit) break;
         const key = itemKey(item);
@@ -257,21 +262,21 @@ export class MemoryRecallBridge {
           target === unextractedLines ? [...unextractedLines, line] : unextractedLines,
           target === itemLines ? [...itemLines, line] : itemLines,
         );
-        if (candidateText.length > turnMaxChars) break;
+        if (candidateText.length > budget) continue;
         target.push(line);
         addedKeys.push(key);
         seenInTurn.add(key);
       }
     };
 
-    pick(response.activeConstraints, constraintLines);
-    pick(response.recentUnextractedEvents, unextractedLines);
-    pick(response.items, itemLines, maxItems);
+    pick(response.activeConstraints, constraintLines, undefined, turnMaxChars);
+    pick(response.recentUnextractedEvents, unextractedLines, undefined, nonConstraintMaxChars);
+    pick(response.items, itemLines, maxItems, nonConstraintMaxChars);
 
     if (constraintLines.length === 0 && unextractedLines.length === 0 && itemLines.length === 0) {
       if (suppressedCount === 0 || state) return null;
       const noteOnly = buildText([], [], []);
-      if (noteOnly.length > turnMaxChars) return null;
+      if (noteOnly.length > nonConstraintMaxChars) return null;
       return { text: noteOnly, addedKeys };
     }
 
