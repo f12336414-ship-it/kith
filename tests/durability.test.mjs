@@ -90,6 +90,7 @@ test('Scoped idempotency and transactional outbox survive archive, crash, replay
     assert.equal(delivered.length, 1);
     assert.match(delivered[0].content, /END_OF_ORIGINAL/);
     assert.equal(reopened.messages.listRecent(10, 'main').length, 0);
+    reopened.outbox.markAcked(reopened.outbox.claimPending(50).map((i) => i.id));
     assert.equal(reopened.archive.archiveOlderThan(90, later).archivedTasks, 1);
     assert.equal(reopened.tasks.getById(a.id), null);
     const archived = reopened.tasks.findByActiveIdempotencyKey('shared', 'ws:alpha');
@@ -110,6 +111,7 @@ test('Legacy monthly archives accept scoped writes and retain their preexisting 
   const reopened = open();
   try {
     reopened.messages.append({ id: 'new', sessionId: 's', scopeId: 'ws:b', role: 'assistant', content: 'hi', createdAt: '2020-01-03' });
+    reopened.outbox.markAcked(reopened.outbox.claimPending(50).map((i) => i.id));
     assert.equal(reopened.archive.archiveOlderThan().archivedMessages, 1);
   } finally { reopened.close(); }
   const inspect = new DatabaseSync(file, { readOnly: true });

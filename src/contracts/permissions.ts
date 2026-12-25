@@ -7,6 +7,12 @@ const taskAction = { lane: 'task', access: 'action' } as const;
 // Registration, visibility, effect tracking and permission checks share this catalog.
 export const INTERNAL_TOOLS = {
   kith_memory_search: sharedRead,
+  kith_memory_recall: sharedRead,
+  kith_memory_timeline: sharedRead,
+  kith_memory_source: sharedRead,
+  kith_memory_reflect: sharedRead,
+  kith_memory_correct: { lane: 'task', access: 'guarded', category: 'memoryMutate', reason: '修订长期记忆' },
+  kith_memory_forget: { lane: 'task', access: 'guarded', category: 'memoryMutate', reason: '遗忘并删除长期记忆' },
   kith_memory_save: { ...taskWrite, category: 'memory' },
   kith_lesson_feedback: { ...taskWrite, category: 'memory' },
   kith_dispatch_task: sharedAction,
@@ -80,6 +86,7 @@ export const RULES = {
   workspaceWrite: category(files, '工作区文件写入', '生成或修改草稿、工作产物。也是未单独设置的记忆和技能的上限。', normal, 'allow'),
   progress: category(files, '更新工位进度', '只允许更新本工位档案正文。', normal, 'allow'),
   memory: category(files, '写入记忆与经验', '保存记忆、经验或调整经验反馈。', normal, 'allow'),
+  memoryMutate: category(files, '修订或遗忘长期记忆', '修订记忆版本或永久删除/墓碑化来源记录。', normal, 'ask'),
   skill: category(files, '保存或更新技能', '会改变后续任务可执行的流程。', normal, 'ask'),
   deleteFile: category(files, '删除工作区文件', '通过文件工具删除工作区内的文件。', normal, 'ask'),
   receipt: category(external, '核实已发布', '把待核实的旧记录标记为已发布，继续防重。', normal, 'allow', true),

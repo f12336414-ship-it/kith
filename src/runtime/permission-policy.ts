@@ -1,8 +1,8 @@
 import { targetsLocalControl } from '../kernel/local-control.js';
 import { RULES, INTERNAL_TOOLS, type ApprovalPolicy, type Rule, type RuleMatch, type PermissionFacts, type InternalToolName } from '../contracts/permissions.js';
 import {
-  evaluateRegisteredMonitor, isDiscoveryReadOnlyBrowser, isExactExternalMcpTool,
-  isRestrictedOrchestrationTool, isTempWorkerAllowedTool, MANAGED_BROWSER_SERVERS, matchPermissions, parseToolIdentifier,
+  evaluateRegisteredMonitor, getInternalToolDenyReason, isDiscoveryReadOnlyBrowser, isExactExternalMcpTool,
+  MANAGED_BROWSER_SERVERS, matchPermissions, MUTATING_KINDS, parseToolIdentifier,
 } from './permission-match.js';
 import { operationTarget, platformId, reserveRule, type ActionLookup } from './permission-target.js';
 import type { PermissionRequest } from '../contracts/types.js';
@@ -15,7 +15,6 @@ import {
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
   Object.entries(INTERNAL_TOOLS).filter(([, tool]) => tool.lane === 'both').map(([name]) => name)
 );
-const MUTATING_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
 const PATH_INPUT_KEY_SET = new Set([
   'path', 'file_path', 'filepath', 'target', 'targetfile', 'targetpath',
   'destination', 'absolutepath', 'workdir', 'cwd', 'dir', 'directory', 'searchpath',
@@ -111,6 +110,7 @@ export interface PermissionContext {
   fullWorkstream?: boolean;
   limited?: boolean;
   readOnly?: boolean;
+  previewOnly?: boolean;
   denyPlatformWrites?: boolean;
   ephemeralWorker?: boolean;
   monitorProbe?: boolean;
@@ -147,18 +147,8 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     const entry = INTERNAL_TOOLS[tool];
     const raw = req.rawInput as Record<string, unknown> | undefined;
     let category: Rule = 'category' in entry ? entry.category : entry.access;
-    if (ctx.ephemeralWorker && !isTempWorkerAllowedTool(tool)) {
-      return decide('protected', '外包临时工仅允许调用隔离沙箱与公开读取工具', tool);
-    }
-    if (isRestrictedOrchestrationTool(tool, ctx)) {
-      return decide('protected', '只读、仅预览或探索任务禁止调用协作编排与外包工具', tool);
-    }
-    if (tool === 'kith_notify_user' && (ctx.scopeId === 'ws:discovery' || ctx.readOnly || ctx.denyPlatformWrites)) {
-      return decide('protected', '只读或探索任务禁止调用通用系统广播通知', tool);
-    }
-    if ((tool === 'kith_monitor_plan_save' || tool === 'kith_subscription_save') && (ctx.scopeId === 'ws:discovery' || ctx.readOnly)) {
-      return decide('protected', '只读或探索任务禁止修改监控计划或事件订阅', tool);
-    }
+    const deniedReason = getInternalToolDenyReason(tool, ctx);
+    if (deniedReason) return decide('protected', deniedReason, tool);
     if (tool === 'kith_action_reserve') {
       category = reserveRule(raw?.actionType);
       if (target.platform === 'email') category = 'mail';

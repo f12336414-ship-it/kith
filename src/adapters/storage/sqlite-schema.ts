@@ -65,6 +65,7 @@ export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
     checkpointJson: typeof row.checkpoint_json === 'string' ? row.checkpoint_json : undefined,
     receipt: receiptJson ? (JSON.parse(receiptJson) as TaskReceipt) : undefined,
     originKind: typeof row.origin_kind === 'string' && row.origin_kind ? (row.origin_kind as TaskTrustedOrigin) : undefined,
+    originMessageId: typeof row.origin_message_id === 'string' && row.origin_message_id ? row.origin_message_id : undefined,
     parentTaskId: typeof row.parent_task_id === 'string' && row.parent_task_id ? row.parent_task_id : undefined,
     stopGeneration: row.stop_generation !== undefined && row.stop_generation !== null ? Number(row.stop_generation) : 0,
     capabilityCeiling,
@@ -93,6 +94,7 @@ export function mapLessonRow(row: Record<string, unknown>): LessonRecord {
     pinned: Number(row.pinned ?? 0) === 1,
     lastOutcomeAt: typeof row.last_outcome_at === 'string' && row.last_outcome_at ? row.last_outcome_at : undefined,
     supersededBy: typeof row.superseded_by === 'string' ? row.superseded_by : undefined,
+    version: row.version !== undefined && row.version !== null ? Number(row.version) : 1,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };

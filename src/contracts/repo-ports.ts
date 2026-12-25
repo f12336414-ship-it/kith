@@ -166,6 +166,10 @@ export interface MemoryIndexRepo {
   removeDocument(path: string): void;
   searchDocuments(query: string, limit: number): MemorySearchHit[];
   upsertLesson(input: LessonUpsertInput): LessonRecord;
+  upsertLessonWithAutoRetire?(
+    input: LessonUpsertInput,
+    opts?: { maxActivePerScope?: number; retireReason?: string }
+  ): { lesson: LessonRecord; retiredIds: string[] };
   getLessonById(id: string): LessonRecord | null;
   updateLessonGovernance(
     id: string,
@@ -202,6 +206,7 @@ export interface ArchivePort {
 
 export interface WorkstreamMetaRow {
   slug: string;
+  workId?: string;
   title: string;
   status: string;
   autonomy: string;

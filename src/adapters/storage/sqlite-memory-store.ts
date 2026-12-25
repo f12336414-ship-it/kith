@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import type { PlaybookTransitionType } from '../../contracts/memory-service-ports.js';
 import type { MemoryIndexRepo } from '../../contracts/ports.js';
 import type { LessonKind, LessonRecord, LessonStatus, LessonUpsertInput, MemorySearchHit } from '../../contracts/types.js';
+import { enqueuePlaybookOutboxInTx } from './sqlite-memory-outbox.js';
 import { mapLessonRow, toFtsQuery } from './sqlite-schema.js';
 
 function normalizeKind(raw: unknown): LessonKind {
@@ -19,6 +21,18 @@ function normalizeNiche(raw?: string): string {
 
 export class SqliteMemoryStore implements MemoryIndexRepo {
   constructor(private readonly db: DatabaseSync) {}
+
+  private tx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const res = fn();
+      this.db.exec('COMMIT;');
+      return res;
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
+  }
 
   rebuild(
     documents: Array<{ path: string; title: string; content: string }>,
@@ -52,14 +66,14 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
           prev.wins === wins && prev.fails === fails && prev.pinned === pinned && prev.lastOutcomeAt === lastOutcomeAt) {
           continue;
         }
-        const row = this.upsertLesson(lesson);
+        const row = this.upsertLessonInTx(lesson);
         syncStats.run(
           lesson.hitCount, lesson.sourceTaskId ?? null, kind, status, niche, avoidWhen ?? null,
           trials, wins, fails, pinned ? 1 : 0, lastOutcomeAt ?? null, row.id
         );
       }
       for (const old of existing.values()) {
-        if (!old.supersededBy) this.markLessonSuperseded(old.id, 'removed-from-memory');
+        if (!old.supersededBy) this.markLessonSupersededInTx(old.id, 'removed-from-memory');
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -103,7 +117,7 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
     }));
   }
 
-  upsertLesson(input: LessonUpsertInput): LessonRecord {
+  private upsertLessonInTx(input: LessonUpsertInput): LessonRecord {
     const now = new Date().toISOString();
     const existing = this.db
       .prepare('SELECT * FROM lessons WHERE scope = ? AND summary = ?')
@@ -118,12 +132,14 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
       this.db
         .prepare(
           `INSERT INTO lessons (id, scope, kind, status, niche, avoid_when, summary, detail, source_task_id,
-             hit_count, trials, wins, fails, pinned, last_outcome_at, superseded_by, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, ?, NULL, NULL, ?, ?)`
+             hit_count, trials, wins, fails, pinned, last_outcome_at, superseded_by, version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, ?, NULL, NULL, 1, ?, ?)`
         )
         .run(id, input.scope, kind, status, niche, avoidWhen, input.summary, input.detail,
           input.sourceTaskId ?? null, pinned, now, now);
-      return this.getLessonById(id)!;
+      const created = this.getLessonById(id)!;
+      enqueuePlaybookOutboxInTx(this.db, created, 'created', { occurredAt: now });
+      return created;
     }
     const id = String(existing.id);
     const kind = input.kind ? normalizeKind(input.kind) : normalizeKind(existing.kind);
@@ -140,10 +156,55 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
       .prepare(
         `UPDATE lessons SET kind = ?, status = ?, niche = ?, avoid_when = ?, detail = ?,
            source_task_id = COALESCE(?, source_task_id), hit_count = hit_count + 1, pinned = ?,
-           superseded_by = NULL, updated_at = ? WHERE id = ?`
+           superseded_by = NULL, version = COALESCE(version, 0) + 1, updated_at = ? WHERE id = ?`
       )
       .run(kind, status, niche, avoidWhen, input.detail, input.sourceTaskId ?? null, pinned, now, id);
-    return this.getLessonById(id)!;
+    const updated = this.getLessonById(id)!;
+    enqueuePlaybookOutboxInTx(this.db, updated, 'updated', { occurredAt: now });
+    return updated;
+  }
+
+  upsertLesson(input: LessonUpsertInput): LessonRecord {
+    return this.tx(() => this.upsertLessonInTx(input));
+  }
+
+  upsertLessonWithAutoRetire(
+    input: LessonUpsertInput,
+    opts?: { maxActivePerScope?: number; retireReason?: string }
+  ): { lesson: LessonRecord; retiredIds: string[] } {
+    return this.tx(() => {
+      const lesson = this.upsertLessonInTx(input);
+      const retiredIds: string[] = [];
+      if (input.replaceLessonId && input.replaceLessonId !== lesson.id) {
+        const replaced = this.getLessonById(input.replaceLessonId);
+        if (replaced && !replaced.supersededBy) {
+          this.markLessonSupersededInTx(replaced.id, lesson.id);
+          retiredIds.push(replaced.id);
+        }
+      }
+      if (opts?.maxActivePerScope && opts.maxActivePerScope > 0) {
+        const excess = this.db.prepare(
+          `SELECT id FROM lessons
+           WHERE scope = ? AND status != 'retired' AND superseded_by IS NULL
+             AND pinned = 0 AND kind != 'invariant' AND id != ?
+           ORDER BY wins ASC, fails DESC, updated_at ASC
+           LIMIT -1 OFFSET ?`
+        ).all(lesson.scope, lesson.id, Math.max(0, opts.maxActivePerScope - 1)) as Array<{ id: string }>;
+        for (const row of excess) {
+          const id = String(row.id);
+          const now = new Date().toISOString();
+          this.db.prepare(
+            `UPDATE lessons SET status = 'retired', version = COALESCE(version, 0) + 1, updated_at = ? WHERE id = ?`
+          ).run(now, id);
+          const retired = this.getLessonById(id);
+          if (retired) {
+            enqueuePlaybookOutboxInTx(this.db, retired, 'retired', { note: opts.retireReason, occurredAt: now });
+            retiredIds.push(id);
+          }
+        }
+      }
+      return { lesson, retiredIds };
+    });
   }
 
   getLessonById(id: string): LessonRecord | null {
@@ -151,18 +212,36 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
     return row ? mapLessonRow(row) : null;
   }
 
-  updateLessonGovernance(
+  private updateLessonGovernanceInTx(
     id: string,
-    patch: { status: LessonStatus; trials: number; wins: number; fails: number; pinned: boolean; lastOutcomeAt?: string }
+    patch: { status: LessonStatus; trials: number; wins: number; fails: number; pinned: boolean; lastOutcomeAt?: string },
+    outcome?: 'win' | 'fail' | 'neutral'
   ): LessonRecord | null {
+    const prev = this.getLessonById(id);
+    if (!prev) return null;
     const now = new Date().toISOString();
     const res = this.db
       .prepare(
         `UPDATE lessons SET status = ?, trials = ?, wins = ?, fails = ?, pinned = ?,
-           last_outcome_at = COALESCE(?, last_outcome_at), updated_at = ? WHERE id = ?`
+           last_outcome_at = COALESCE(?, last_outcome_at), version = COALESCE(version, 0) + 1, updated_at = ? WHERE id = ?`
       )
       .run(patch.status, patch.trials, patch.wins, patch.fails, patch.pinned ? 1 : 0, patch.lastOutcomeAt ?? null, now, id);
-    return Number(res.changes) > 0 ? this.getLessonById(id) : null;
+    if (Number(res.changes) === 0) return null;
+    const updated = this.getLessonById(id)!;
+    const transition: PlaybookTransitionType = prev.status !== updated.status
+      ? updated.status
+      : prev.pinned !== updated.pinned
+        ? (updated.pinned ? 'pinned' : 'unpinned')
+        : outcome ? 'feedback' : 'updated';
+    enqueuePlaybookOutboxInTx(this.db, updated, transition, { outcome, occurredAt: now });
+    return updated;
+  }
+
+  updateLessonGovernance(
+    id: string,
+    patch: { status: LessonStatus; trials: number; wins: number; fails: number; pinned: boolean; lastOutcomeAt?: string }
+  ): LessonRecord | null {
+    return this.tx(() => this.updateLessonGovernanceInTx(id, patch));
   }
 
   applyLessonFeedbackAtomic(
@@ -170,24 +249,18 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
     patch: { status: LessonStatus; trials: number; wins: number; fails: number; pinned: boolean; lastOutcomeAt?: string },
     dedupe?: { sourceTaskId: string; outcome: 'win' | 'fail' | 'neutral' }
   ): { applied: boolean; lesson: LessonRecord | null } {
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
+    return this.tx(() => {
       if (dedupe?.sourceTaskId) {
         const res = this.db
           .prepare('INSERT OR IGNORE INTO lesson_feedback_events (lesson_id, source_task_id, outcome, created_at) VALUES (?, ?, ?, ?)')
           .run(id, dedupe.sourceTaskId, dedupe.outcome, new Date().toISOString());
         if (Number(res.changes) === 0) {
-          this.db.exec('COMMIT;');
           return { applied: false, lesson: this.getLessonById(id) };
         }
       }
-      const lesson = this.updateLessonGovernance(id, patch);
-      this.db.exec('COMMIT;');
+      const lesson = this.updateLessonGovernanceInTx(id, patch, dedupe?.outcome);
       return { applied: Boolean(lesson), lesson };
-    } catch (err) {
-      try { this.db.exec('ROLLBACK;'); } catch {}
-      throw err;
-    }
+    });
   }
 
   listLessons(scope?: string): LessonRecord[] {
@@ -197,14 +270,30 @@ export class SqliteMemoryStore implements MemoryIndexRepo {
     return rows.map(mapLessonRow);
   }
 
+  private markLessonSupersededInTx(id: string, supersededBy: string): void {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare('UPDATE lessons SET superseded_by = ?, version = COALESCE(version, 0) + 1, updated_at = ? WHERE id = ?')
+      .run(supersededBy, now, id);
+    if (Number(res.changes) > 0) {
+      const updated = this.getLessonById(id);
+      if (updated) enqueuePlaybookOutboxInTx(this.db, updated, 'superseded', { occurredAt: now });
+    }
+  }
+
   markLessonSuperseded(id: string, supersededBy: string): void {
-    this.db
-      .prepare('UPDATE lessons SET superseded_by = ?, updated_at = ? WHERE id = ?')
-      .run(supersededBy, new Date().toISOString(), id);
+    this.tx(() => this.markLessonSupersededInTx(id, supersededBy));
   }
 
   deleteLesson(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM lessons WHERE id = ?').run(id);
-    return Number(res.changes) > 0;
+    return this.tx(() => {
+      const existing = this.getLessonById(id);
+      if (!existing) return false;
+      const res = this.db.prepare('DELETE FROM lessons WHERE id = ?').run(id);
+      if (Number(res.changes) === 0) return false;
+      const now = new Date().toISOString();
+      enqueuePlaybookOutboxInTx(this.db, { ...existing, version: (existing.version ?? 1) + 1, updatedAt: now }, 'deleted', { occurredAt: now });
+      return true;
+    });
   }
 }

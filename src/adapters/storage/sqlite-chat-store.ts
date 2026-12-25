@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_CHAT_SCOPE, type ScopeContextState } from '../../contracts/context-types.js';
 import type { MessageRepo, MessageSearchInput } from '../../contracts/ports.js';
 import type { ChatMessage } from '../../contracts/types.js';
+import { enqueueMessageOutboxInTx } from './sqlite-memory-outbox.js';
 
 function mapMessageRow(r: Record<string, unknown>): ChatMessage {
   return {
@@ -11,6 +12,7 @@ function mapMessageRow(r: Record<string, unknown>): ChatMessage {
     role: String(r.role) as ChatMessage['role'],
     content: String(r.content),
     artifactPath: typeof r.artifact_path === 'string' ? r.artifact_path : undefined,
+    turnId: typeof r.turn_id === 'string' && r.turn_id ? r.turn_id : undefined,
     createdAt: String(r.created_at),
   };
 }
@@ -20,7 +22,7 @@ function escapeLikePattern(term: string): string {
 }
 
 export class SqliteChatStore implements MessageRepo {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: DatabaseSync, private readonly workspaceDir?: string) {}
 
   append(message: ChatMessage, searchText?: string): void {
     const scopeId = message.scopeId?.trim() || DEFAULT_CHAT_SCOPE;
@@ -28,8 +30,8 @@ export class SqliteChatStore implements MessageRepo {
     try {
       this.db
         .prepare(
-          `INSERT INTO messages (id, session_id, scope_id, role, content, artifact_path, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO messages (id, session_id, scope_id, role, content, artifact_path, turn_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           message.id,
@@ -38,11 +40,13 @@ export class SqliteChatStore implements MessageRepo {
           message.role,
           message.content,
           message.artifactPath ?? null,
+          message.turnId ?? null,
           message.createdAt
         );
       this.db
         .prepare('INSERT INTO messages_fts (rowid, message_id, scope_id, content) VALUES (last_insert_rowid(), ?, ?, ?)')
         .run(message.id, scopeId, searchText ?? message.content);
+      enqueueMessageOutboxInTx(this.db, { ...message, scopeId }, this.workspaceDir);
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
@@ -55,7 +59,7 @@ export class SqliteChatStore implements MessageRepo {
     const afterParam = afterIso?.trim() || null;
     const rows = this.db
       .prepare(
-        `SELECT id, session_id, scope_id, role, content, artifact_path, created_at
+        `SELECT id, session_id, scope_id, role, content, artifact_path, turn_id, created_at
          FROM messages
          WHERE (? IS NULL OR scope_id = ?)
            AND (? IS NULL OR created_at >= ?)
@@ -68,7 +72,7 @@ export class SqliteChatStore implements MessageRepo {
 
   contextPage(scopeId: string, through?: string, since?: string): ChatMessage[] {
     // Page from the committed cursor, including late inserts with older wall timestamps.
-    return this.db.prepare(`SELECT id,session_id,scope_id,role,content,artifact_path,created_at FROM messages
+    return this.db.prepare(`SELECT id,session_id,scope_id,role,content,artifact_path,turn_id,created_at FROM messages
       WHERE scope_id=? AND rowid>COALESCE((SELECT rowid FROM messages WHERE id=? AND scope_id=?),0)
         AND created_at>=? ORDER BY rowid LIMIT 101`)
       .all(scopeId, through ?? null, scopeId, since ?? '').map(mapMessageRow);
@@ -76,7 +80,7 @@ export class SqliteChatStore implements MessageRepo {
 
   getById(id: string): ChatMessage | null {
     const row = this.db
-      .prepare('SELECT id, session_id, scope_id, role, content, artifact_path, created_at FROM messages WHERE id = ?')
+      .prepare('SELECT id, session_id, scope_id, role, content, artifact_path, turn_id, created_at FROM messages WHERE id = ?')
       .get(id) as Record<string, unknown> | undefined;
     return row ? mapMessageRow(row) : null;
   }
@@ -93,7 +97,7 @@ export class SqliteChatStore implements MessageRepo {
 
     const prev = this.db
       .prepare(
-        `SELECT id, session_id, scope_id, role, content, artifact_path, created_at
+        `SELECT id, session_id, scope_id, role, content, artifact_path, turn_id, created_at
          FROM messages
          WHERE scope_id = ? AND rowid < ?
          ORDER BY rowid DESC
@@ -102,7 +106,7 @@ export class SqliteChatStore implements MessageRepo {
       .all(scopeId, rid, safeRadius) as Array<Record<string, unknown>>;
     const next = this.db
       .prepare(
-        `SELECT id, session_id, scope_id, role, content, artifact_path, created_at
+        `SELECT id, session_id, scope_id, role, content, artifact_path, turn_id, created_at
          FROM messages
          WHERE scope_id = ? AND rowid > ?
          ORDER BY rowid ASC
@@ -129,7 +133,7 @@ export class SqliteChatStore implements MessageRepo {
       try {
         const rows = this.db
           .prepare(
-            `SELECT m.id, m.session_id, m.scope_id, m.role, f.content, m.artifact_path, m.created_at
+            `SELECT m.id, m.session_id, m.scope_id, m.role, f.content, m.artifact_path, m.turn_id, m.created_at
              FROM messages_fts f
              JOIN messages m ON m.id = f.message_id
              WHERE messages_fts MATCH ?
@@ -147,11 +151,11 @@ export class SqliteChatStore implements MessageRepo {
 
     const candidates = this.db
       .prepare(
-        `SELECT id, session_id, scope_id, role, content, artifact_path, created_at
+        `SELECT id, session_id, scope_id, role, content, artifact_path, turn_id, created_at
          FROM (
            SELECT id, session_id, scope_id, role, COALESCE(
              (SELECT f.content FROM messages_fts f WHERE f.rowid = messages.rowid AND f.message_id = messages.id), content
-           ) AS content, artifact_path, created_at, rowid AS _rid
+           ) AS content, artifact_path, turn_id, created_at, rowid AS _rid
            FROM messages
            WHERE (? IS NULL OR scope_id = ?)
              AND (? IS NULL OR created_at < ?)

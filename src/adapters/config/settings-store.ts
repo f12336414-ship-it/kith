@@ -1,4 +1,4 @@
-import { DEFAULT_QQBOT_CONFIG } from '../../contracts/settings-types.js';
+import { DEFAULT_MEMORY_SERVICE_SETTINGS, DEFAULT_QQBOT_CONFIG, type MemoryServiceSettings } from '../../contracts/settings-types.js';
 import { DEFAULT_DISCOVERY_SETTINGS } from '../../contracts/discovery-types.js';
 import { sanitizeDiscoverySettings } from './discovery-settings.js';
 import { DEFAULT_APPROVALS } from '../../contracts/permissions.js';
@@ -125,6 +125,39 @@ function sanitizeSites(list: SiteBinding[]): SiteBinding[] {
   return out;
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+
+function sanitizeMemoryService(base: MemoryServiceSettings, patch?: Partial<MemoryServiceSettings>): MemoryServiceSettings {
+  if (!patch || typeof patch !== 'object') return structuredClone(base);
+  const clamp = (v: unknown, fb: number, min: number, max: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : fb;
+  };
+  let baseUrl = base.baseUrl;
+  if (typeof patch.baseUrl === 'string' && patch.baseUrl.trim()) {
+    try {
+      const parsed = new URL(patch.baseUrl.trim());
+      const okProto = parsed.protocol === 'https:' || (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()));
+      if (okProto && !parsed.username && !parsed.password) baseUrl = parsed.origin;
+    } catch {}
+  }
+  const safeId = (v: unknown, fb: string) => (typeof v === 'string' && SAFE_ID_RE.test(v.trim()) ? v.trim() : fb);
+  return {
+    enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
+    baseUrl,
+    ownerId: safeId(patch.ownerId, base.ownerId),
+    sourceId: safeId(patch.sourceId, base.sourceId),
+    autoRecall: patch.autoRecall !== undefined ? Boolean(patch.autoRecall) : base.autoRecall,
+    primaryTimeoutMs: clamp(patch.primaryTimeoutMs, base.primaryTimeoutMs, 20, 5000),
+    semanticTimeoutMs: clamp(patch.semanticTimeoutMs, base.semanticTimeoutMs, 50, 10_000),
+    maxItemsPerTurn: clamp(patch.maxItemsPerTurn, base.maxItemsPerTurn, 1, 20),
+    maxCharsPerTurn: clamp(patch.maxCharsPerTurn, base.maxCharsPerTurn, 100, 8000),
+    acpCumulativeMaxChars: clamp(patch.acpCumulativeMaxChars, base.acpCumulativeMaxChars, 400, 32_000),
+    cutoverLegacyCore: patch.cutoverLegacyCore !== undefined ? Boolean(patch.cutoverLegacyCore) : base.cutoverLegacyCore,
+  };
+}
+
 function createDefaultSettings(): KithSettings {
   return {
     approvals: structuredClone(DEFAULT_APPROVALS),
@@ -157,6 +190,7 @@ function createDefaultSettings(): KithSettings {
     emails: [],
     persona: structuredClone(DEFAULT_PERSONA),
     discovery: structuredClone(DEFAULT_DISCOVERY_SETTINGS),
+    memoryService: structuredClone(DEFAULT_MEMORY_SERVICE_SETTINGS),
   };
 }
 
@@ -181,6 +215,7 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
     emails: Array.isArray(patch.emails) ? sanitizeEmails(patch.emails) : (base.emails ?? []),
     persona: sanitizePersona(base.persona ?? DEFAULT_PERSONA, patch.persona),
     discovery: sanitizeDiscoverySettings(base.discovery ?? DEFAULT_DISCOVERY_SETTINGS, patch.discovery),
+    memoryService: sanitizeMemoryService(base.memoryService ?? DEFAULT_MEMORY_SERVICE_SETTINGS, patch.memoryService),
   };
 }
 

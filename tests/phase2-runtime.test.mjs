@@ -190,6 +190,7 @@ test('SqliteArchive moves >90d rows to monthly archive DB with zero data loss', 
       updatedAt: oldIso,
     });
 
+    store.outbox.markAcked(store.outbox.claimPending(50).map((i) => i.id));
     const res = store.archive.archiveOlderThan(90, new Date('2026-12-09T00:00:00.000Z'));
     assert.equal(res.archivedMessages, 1);
     assert.equal(res.archivedTasks, 1);

@@ -11,6 +11,7 @@ export interface ChatMessage {
   role: ChatRole;
   content: string;
   artifactPath?: string;
+  turnId?: string;
   createdAt: string;
 }
 
@@ -66,6 +67,7 @@ export interface TaskRecord {
   deliveryStatus?: 'pending' | 'delivered';
   receipt?: TaskReceipt;
   originKind?: TaskTrustedOrigin;
+  originMessageId?: string;
   parentTaskId?: string;
   stopGeneration?: number;
   capabilityCeiling?: TaskCapabilityCeiling;
@@ -124,6 +126,7 @@ export interface LessonRecord {
   pinned: boolean;
   lastOutcomeAt?: string;
   supersededBy?: string;
+  version?: number;
   createdAt: string;
   updatedAt: string;
 }

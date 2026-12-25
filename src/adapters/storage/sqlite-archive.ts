@@ -103,7 +103,14 @@ export class SqliteArchive implements ArchivePort {
   archiveOlderThan(retentionDays = 90, now = new Date()): ArchiveResult {
     const cutoffIso = new Date(now.getTime() - retentionDays * 86_400_000).toISOString();
     const oldMessages = this.hotDb
-      .prepare('SELECT * FROM messages WHERE created_at < ?')
+      .prepare(
+        `SELECT * FROM messages
+         WHERE created_at < ?
+           AND NOT EXISTS (
+             SELECT 1 FROM memory_outbox
+             WHERE entity_kind = 'message' AND entity_id = messages.id AND status IN ('pending', 'sending')
+           )`
+      )
       .all(cutoffIso) as Array<Record<string, unknown>>;
     const oldTasks = this.hotDb
       .prepare(
@@ -122,6 +129,10 @@ export class SqliteArchive implements ArchivePort {
              SELECT 1 FROM mission_nodes mn
              JOIN missions m ON m.id = mn.mission_id
              WHERE mn.task_id = tasks.id AND m.status IN ('active', 'paused')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM memory_outbox
+             WHERE entity_kind = 'task' AND entity_id = tasks.id AND status IN ('pending', 'sending')
            )`
       )
       .all(cutoffIso) as Array<Record<string, unknown>>;
