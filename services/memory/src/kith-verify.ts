@@ -1,17 +1,21 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { backup, DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { listApplicableActiveConstraints } from './constraints.js';
 import { scanKithMarkdownDocs } from './kith-importer-files.js';
+import {
+  type CategoryCheck,
+  checkIdSet,
+  createLegacyVerifyScanState,
+  openFrozenVerifyDbCopy,
+  scanLegacyDbForVerify,
+  verifyTableNames,
+} from './kith-verify-helpers.js';
 import { MemoryQueryEngine } from './query.js';
 import type { MemoryCoreStore } from './store.js';
 
-export interface CategoryCheck {
-  expected: number;
-  present: number;
-  missing: string[];
-}
+export type { CategoryCheck };
 
 export interface SearchParityItem {
   query: string;
@@ -53,41 +57,6 @@ export interface KithMigrationVerification {
   warnings: string[];
 }
 
-async function openFrozenCopy(dbPath: string, tmpDir: string, label: string): Promise<DatabaseSync> {
-  const frozenPath = path.join(tmpDir, `${label.replace(/[^a-zA-Z0-9._-]/g, '_')}.db`);
-  const ro = new DatabaseSync(dbPath, { readOnly: true });
-  try { await backup(ro, frozenPath); } finally { ro.close(); }
-  return new DatabaseSync(frozenPath, { readOnly: true });
-}
-
-function tableNames(db: DatabaseSync): Set<string> {
-  return new Set((db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>).map((r) => String(r.name)));
-}
-
-function tableCols(db: DatabaseSync, table: string): Set<string> {
-  return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((r) => String(r.name)));
-}
-
-function checkSet(expected: Set<string>, present: Set<string>): CategoryCheck {
-  const missing: string[] = [];
-  let hit = 0;
-  for (const id of expected) {
-    if (present.has(id)) hit += 1;
-    else missing.push(id);
-  }
-  return { expected: expected.size, present: hit, missing };
-}
-
-function pickProbeTerm(text: string): string | null {
-  const ascii = text.match(/[A-Za-z][A-Za-z0-9_-]{3,}/g);
-  if (ascii && ascii.length > 0) {
-    const filtered = ascii.find((t) => !['https', 'http', 'true', 'false', 'null', 'json', 'markdown', 'none', 'active', 'draft', 'full', 'note', 'post', 'chat'].includes(t.toLowerCase()));
-    if (filtered) return filtered;
-  }
-  const cjk = text.match(/[\u4e00-\u9fff]{3,8}/g);
-  return cjk?.[0] ?? null;
-}
-
 export async function verifyKithMigration(opts: {
   kithWorkspaceDir: string;
   memoryStore: MemoryCoreStore;
@@ -100,99 +69,15 @@ export async function verifyKithMigration(opts: {
   const errors: string[] = [];
   const warnings: string[] = [];
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-mem-verify-'));
-
-  const expectedByCat: Record<string, Set<string>> = {
-    workstreams: new Set(),
-    messages: new Set(),
-    tasks: new Set(),
-    task_receipts: new Set(),
-    missions: new Set(),
-    mission_nodes: new Set(),
-    lessons: new Set(),
-    external_actions: new Set(),
-    markdown_docs: new Set(),
-  };
-  const expectedWorks = new Set<string>();
-  const retiredLessons: Array<{ id: string; scope: string; probe: string; workId: string }> = [];
-  const workIdBySlug = new Map<string, string>();
-  const parityProbes: Array<{ label: string; query: string; expectLegacy: boolean }> = [];
+  const scanState = createLegacyVerifyScanState();
+  const { expectedByCat, expectedWorks, retiredLessons, parityProbes } = scanState;
   let legacyHotDb: DatabaseSync | null = null;
 
   try {
-    const scanDb = (db: DatabaseSync, isHot: boolean) => {
-      const tables = tableNames(db);
-      if (tables.has('workstreams')) {
-        const cols = tableCols(db, 'workstreams');
-        for (const r of db.prepare('SELECT * FROM workstreams').all() as Array<Record<string, unknown>>) {
-          const slug = String(r.slug ?? '');
-          if (!slug) continue;
-          const wid = (cols.has('work_id') && typeof r.work_id === 'string' && r.work_id.trim()) || (slug.startsWith('ws:') ? slug : `ws:${slug}`);
-          workIdBySlug.set(slug.toLowerCase(), wid);
-          expectedWorks.add(wid);
-          expectedByCat.workstreams.add(`workstream:${slug}`);
-        }
-      }
-      if (tables.has('messages')) {
-        for (const r of db.prepare('SELECT id FROM messages').all() as Array<{ id: string }>) {
-          if (r.id) expectedByCat.messages.add(`message:${r.id}`);
-        }
-      }
-      if (tables.has('tasks')) {
-        for (const r of db.prepare('SELECT id, receipt_json FROM tasks').all() as Array<{ id: string; receipt_json: string | null }>) {
-          if (!r.id) continue;
-          expectedByCat.tasks.add(`task:${r.id}:created`);
-          if (r.receipt_json) expectedByCat.task_receipts.add(`task:${r.id}:receipt`);
-        }
-      }
-      if (tables.has('missions')) {
-        for (const r of db.prepare('SELECT id, status FROM missions').all() as Array<{ id: string; status: string }>) {
-          if (r.id) expectedByCat.missions.add(`mission:${r.id}:${r.status}`);
-        }
-      }
-      if (tables.has('mission_nodes')) {
-        for (const r of db.prepare('SELECT id, attempt, status FROM mission_nodes').all() as Array<{ id: string; attempt: number; status: string }>) {
-          if (r.id) expectedByCat.mission_nodes.add(`mission_node:${r.id}:a${typeof r.attempt === 'number' ? r.attempt : 0}:${r.status}`);
-        }
-      }
-      if (tables.has('lessons')) {
-        const cols = tableCols(db, 'lessons');
-        for (const r of db.prepare('SELECT * FROM lessons').all() as Array<Record<string, unknown>>) {
-          const id = String(r.id ?? '');
-          if (!id) continue;
-          const ver = cols.has('version') && typeof r.version === 'number' ? r.version : 1;
-          expectedByCat.lessons.add(`playbook:${id}:v${ver}`);
-          const status = r.superseded_by ? 'retired' : String(r.status ?? 'verified');
-          if (status === 'retired' && isHot) {
-            const scope = String(r.scope ?? 'global');
-            const slug = scope.startsWith('ws:') ? scope.slice(3) : scope;
-            const workId = workIdBySlug.get(slug.toLowerCase()) ?? scope;
-            const probe = pickProbeTerm(String(r.summary ?? ''));
-            if (probe) retiredLessons.push({ id, scope, probe, workId });
-          }
-        }
-      }
-      if (tables.has('external_actions')) {
-        for (const r of db.prepare('SELECT id, title, external_id, status FROM external_actions').all() as Array<Record<string, unknown>>) {
-          if (!r.id) continue;
-          expectedByCat.external_actions.add(`external_action:${String(r.id)}`);
-          if (isHot && r.external_id) {
-            parityProbes.push({ label: `external_action:${String(r.id)}`, query: String(r.external_id), expectLegacy: false });
-          }
-        }
-      }
-      if (isHot && tables.has('memory_docs')) {
-        for (const r of db.prepare('SELECT path, content FROM memory_docs').all() as Array<{ path: string; content: string }>) {
-          if (r.path.startsWith('lessons/')) continue;
-          const term = pickProbeTerm(String(r.content ?? ''));
-          if (term) parityProbes.push({ label: `memory_doc:${r.path}`, query: term, expectLegacy: true });
-        }
-      }
-    };
-
     const hotPath = path.join(workspaceDir, 'kith.db');
     if (fs.existsSync(hotPath)) {
-      legacyHotDb = await openFrozenCopy(hotPath, tmpDir, 'hot');
-      scanDb(legacyHotDb, true);
+      legacyHotDb = await openFrozenVerifyDbCopy(hotPath, tmpDir, 'hot');
+      scanLegacyDbForVerify(legacyHotDb, true, scanState);
     } else {
       errors.push('Missing workspace/kith.db');
     }
@@ -201,8 +86,8 @@ export async function verifyKithMigration(opts: {
     if (fs.existsSync(archiveDir) && fs.lstatSync(archiveDir).isDirectory()) {
       for (const file of fs.readdirSync(archiveDir).sort()) {
         if (!/^\d{4}-\d{2}\.db$/.test(file)) continue;
-        const cold = await openFrozenCopy(path.join(archiveDir, file), tmpDir, `cold_${file}`);
-        try { scanDb(cold, false); } finally { cold.close(); }
+        const cold = await openFrozenVerifyDbCopy(path.join(archiveDir, file), tmpDir, `cold_${file}`);
+        try { scanLegacyDbForVerify(cold, false, scanState); } finally { cold.close(); }
       }
     }
 
@@ -220,11 +105,11 @@ export async function verifyKithMigration(opts: {
 
     const counts: Record<string, CategoryCheck> = {};
     for (const [cat, expectedSet] of Object.entries(expectedByCat)) {
-      const check = checkSet(expectedSet, presentEvents);
+      const check = checkIdSet(expectedSet, presentEvents);
       counts[cat] = check;
       if (check.missing.length > 0) errors.push(`Category "${cat}" missing ${check.missing.length} event(s)`);
     }
-    const worksCheck = checkSet(expectedWorks, presentWorks);
+    const worksCheck = checkIdSet(expectedWorks, presentWorks);
     if (worksCheck.missing.length > 0) errors.push(`Missing ${worksCheck.missing.length} registered work(s)`);
 
     // Blob integrity
@@ -265,7 +150,7 @@ export async function verifyKithMigration(opts: {
 
     // Search parity probes
     const searchParity: SearchParityItem[] = [];
-    const hasLegacyFts = legacyHotDb ? tableNames(legacyHotDb).has('memory_fts') : false;
+    const hasLegacyFts = legacyHotDb ? verifyTableNames(legacyHotDb).has('memory_fts') : false;
     for (const p of parityProbes) {
       let legacyHits = 0;
       if (hasLegacyFts && legacyHotDb && p.expectLegacy) {

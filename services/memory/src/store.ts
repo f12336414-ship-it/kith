@@ -34,7 +34,10 @@ export class MemoryCoreStore {
   close(): void { this.db.close(); }
   tx<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE;');
-    try { const r = fn(); this.db.exec('COMMIT;'); return r; }
+    try {
+      const r = fn();
+      this.db.exec('COMMIT;'); return r;
+    }
     catch (err) { try { this.db.exec('ROLLBACK;'); } catch {} throw err; }
   }
   nextSeq(ownerId: string): number {

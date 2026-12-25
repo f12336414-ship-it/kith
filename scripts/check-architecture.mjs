@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.mjs']);
+const MEMORY_CODE_EXTENSIONS = new Set(['.ts', '.js', '.mjs']);
 const MAX_FILE_LINES = 300;
 const MAX_KERNEL_LINES = 800;
 const MAX_WATCHDOG_LINES = 80;
@@ -41,17 +42,96 @@ function countLines(content) {
   return content.replace(/\r?\n$/, '').split(/\r?\n/).length;
 }
 
-function collectSourceFiles(dir) {
+function collectSourceFiles(dir, extensions = CODE_EXTENSIONS) {
   const results = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      results.push(...collectSourceFiles(fullPath));
-    } else if (entry.isFile() && CODE_EXTENSIONS.has(path.extname(entry.name))) {
+      results.push(...collectSourceFiles(fullPath, extensions));
+    } else if (entry.isFile() && extensions.has(path.extname(entry.name))) {
       results.push(fullPath);
     }
   }
   return results;
+}
+
+function checkSiblingStatements(sf, node, fileLabel, violations) {
+  if (!(ts.isBlock(node) || ts.isSourceFile(node) || ts.isCaseClause(node) || ts.isDefaultClause(node))) return;
+  const byLine = new Map();
+  for (const st of node.statements) {
+    if (ts.isEmptyStatement(st)) continue;
+    const line = sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
+    byLine.set(line, (byLine.get(line) || 0) + 1);
+  }
+  for (const [line, count] of byLine) {
+    if (count > MAX_SIBLING_STATEMENTS_PER_LINE) {
+      violations.push({
+        file: fileLabel,
+        rule: 'max-statements-per-line',
+        message: `line ${line} packs ${count} sibling statements (max ${MAX_SIBLING_STATEMENTS_PER_LINE})`,
+      });
+    }
+  }
+}
+
+function checkMemoryService(rootDir, violations) {
+  const memorySrcDir = path.join(rootDir, 'services', 'memory', 'src');
+  if (!fs.existsSync(memorySrcDir)) return 0;
+
+  const files = collectSourceFiles(memorySrcDir, MEMORY_CODE_EXTENSIONS);
+  const graph = new Map();
+
+  for (const file of files) {
+    const rel = toPosix(path.relative(memorySrcDir, file));
+    const fileLabel = `services/memory/src/${rel}`;
+    const content = fs.readFileSync(file, 'utf8');
+    const lines = countLines(content);
+
+    if (lines > MAX_FILE_LINES) {
+      violations.push({
+        file: fileLabel,
+        rule: 'max-file-lines',
+        message: `${lines} lines exceeds limit of ${MAX_FILE_LINES}`,
+      });
+    }
+
+    const imports = new Set();
+    graph.set(`services/memory/src/${rel.replace(/\.(ts|js|mjs)$/, '')}`, { file: fileLabel, imports });
+    const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
+    const visit = (node) => {
+      const spec = importedModule(node);
+      if (spec && ts.isStringLiteralLike(spec)) {
+        const targetSpec = spec.text;
+        if (targetSpec.startsWith('node:')) {
+          // Built-in Node.js modules are allowed.
+        } else if (targetSpec.startsWith('.')) {
+          const resolved = path.resolve(path.dirname(file), targetSpec);
+          const targetRel = toPosix(path.relative(memorySrcDir, resolved));
+          if (targetRel.startsWith('..') || path.isAbsolute(targetRel)) {
+            violations.push({
+              file: fileLabel,
+              rule: 'dependency-direction',
+              message: `escapes services/memory/src/ boundary (${targetSpec})`,
+            });
+          } else {
+            imports.add(`services/memory/src/${targetRel.replace(/\.(ts|js|mjs)$/, '')}`);
+          }
+        } else {
+          violations.push({
+            file: fileLabel,
+            rule: 'no-external-packages',
+            message: `services/memory/src/ must have zero external npm dependencies (found '${targetSpec}')`,
+          });
+        }
+      }
+      checkSiblingStatements(sf, node, fileLabel, violations);
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+
+  checkCycles(graph, violations);
+  return files.length;
 }
 
 function importedModule(node) {
@@ -222,138 +302,126 @@ function isAllowedDependency(sourceInfo, sourceRel, target) {
 export function checkArchitecture(rootDir = process.cwd()) {
   const srcDir = path.join(rootDir, 'src');
   const violations = [];
-  if (!fs.existsSync(srcDir)) {
-    return { ok: true, filesChecked: 0, kernelLines: 0, watchdogLines: 0, violations };
-  }
-
-  const files = collectSourceFiles(srcDir);
-  const graph = new Map();
+  let filesChecked = 0;
   let kernelLines = 0;
   let watchdogLines = 0;
 
-  for (const file of files) {
-    const rel = toPosix(path.relative(srcDir, file));
-    const info = classifySrcPath(rel);
-    const content = fs.readFileSync(file, 'utf8');
-    const lines = countLines(content);
+  if (fs.existsSync(srcDir)) {
+    const files = collectSourceFiles(srcDir);
+    filesChecked = files.length;
+    const graph = new Map();
 
-    if (info.layer === 'unknown') {
-      violations.push({ file: `src/${rel}`, rule: 'layer-layout', message: 'file is outside recognized src/ layers' });
-    }
-    if (lines > MAX_FILE_LINES) {
-      violations.push({
-        file: `src/${rel}`,
-        rule: 'max-file-lines',
-        message: `${lines} lines exceeds limit of ${MAX_FILE_LINES}`,
-      });
-    }
-    if (info.layer === 'kernel') kernelLines += lines;
-    if (info.layer === 'watchdog') watchdogLines += lines;
+    for (const file of files) {
+      const rel = toPosix(path.relative(srcDir, file));
+      const info = classifySrcPath(rel);
+      const content = fs.readFileSync(file, 'utf8');
+      const lines = countLines(content);
 
-    const imports = new Set();
-    graph.set(rel.replace(/\.(ts|tsx|js|mjs)$/, ''), { file: `src/${rel}`, imports });
-    function checkImport(spec) {
-      const target = resolveImportTarget(srcDir, file, spec);
-      if (target.kind === 'internal') imports.add(target.rel);
-      const err = isAllowedDependency(info, rel, target);
-      if (err) {
-        const rule = typeof err === 'string' ? 'dependency-direction' : err.rule;
-        const message = typeof err === 'string' ? err : err.message;
-        violations.push({ file: `src/${rel}`, rule, message });
+      if (info.layer === 'unknown') {
+        violations.push({ file: `src/${rel}`, rule: 'layer-layout', message: 'file is outside recognized src/ layers' });
       }
-    }
-
-    const relPosix = toPosix(rel);
-    const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
-    const visit = (node) => {
-      const spec = importedModule(node);
-      if (spec && ts.isStringLiteralLike(spec)) checkImport(spec.text);
-      if (info.layer === 'runtime' && relPosix !== 'runtime/task-store-service.ts' &&
-          ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
-          node.expression.name.text === 'create') {
-        const recv = node.expression.expression;
-        const propName = ts.isPropertyAccessExpression(recv) ? recv.name.text : ts.isIdentifier(recv) ? recv.text : '';
-        if (propName === 'taskRepo' || propName === 'tasksRepo') {
-          violations.push({
-            file: `src/${rel}`,
-            rule: 'no-raw-task-create',
-            message: 'runtime/ must admit tasks via TaskStoreService.dispatchTask instead of raw taskRepo.create()',
-          });
-        }
-      }
-      if (info.layer === 'domain' || NO_NOTIFIER_BUSINESS_MODULES.has(relPosix)) {
-        if (ts.isImportSpecifier(node) && node.name.text === 'NotifierPort') {
-          violations.push({
-            file: `src/${rel}`,
-            rule: 'no-im-notifier-in-business',
-            message: 'business module must not import NotifierPort directly (use NoticeDelivery / ProactiveEngine)',
-          });
-        }
-        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'notify') {
-          violations.push({
-            file: `src/${rel}`,
-            rule: 'no-im-notifier-in-business',
-            message: 'business module must not call .notify() directly (use NoticeDelivery / ProactiveEngine)',
-          });
-        }
-      }
-      if (info.layer === 'runtime' && !WAIT_WRITE_ALLOWLIST.has(relPosix) &&
-          ((ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && node.name.text === 'waitFor') ||
-            (ts.isShorthandPropertyAssignment(node) && node.name.text === 'waitFor'))) {
+      if (lines > MAX_FILE_LINES) {
         violations.push({
           file: `src/${rel}`,
-          rule: 'no-scattered-workstream-wait-write',
-          message: 'runtime/ must mutate workstream waitFor via workstream-state-machine.ts',
+          rule: 'max-file-lines',
+          message: `${lines} lines exceeds limit of ${MAX_FILE_LINES}`,
         });
       }
-      if (NO_HARDCODED_OPS_MODULES.has(relPosix) && ts.isStringLiteralLike(node) && BANNED_OPS_LITERALS_RE.test(node.text)) {
-        violations.push({
-          file: `src/${rel}`,
-          rule: 'no-hardcoded-ops-in-core',
-          message: `forbidden hardcoded operational/test literal "${node.text}" in core module`,
-        });
-      }
-      if (ts.isBlock(node) || ts.isSourceFile(node) || ts.isCaseClause(node) || ts.isDefaultClause(node)) {
-        const byLine = new Map();
-        for (const st of node.statements) {
-          if (ts.isEmptyStatement(st)) continue;
-          const line = sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
-          byLine.set(line, (byLine.get(line) || 0) + 1);
+      if (info.layer === 'kernel') kernelLines += lines;
+      if (info.layer === 'watchdog') watchdogLines += lines;
+
+      const imports = new Set();
+      graph.set(rel.replace(/\.(ts|tsx|js|mjs)$/, ''), { file: `src/${rel}`, imports });
+      function checkImport(spec) {
+        const target = resolveImportTarget(srcDir, file, spec);
+        if (target.kind === 'internal') imports.add(target.rel);
+        const err = isAllowedDependency(info, rel, target);
+        if (err) {
+          const rule = typeof err === 'string' ? 'dependency-direction' : err.rule;
+          const message = typeof err === 'string' ? err : err.message;
+          violations.push({ file: `src/${rel}`, rule, message });
         }
-        for (const [line, count] of byLine) {
-          if (count > MAX_SIBLING_STATEMENTS_PER_LINE) {
+      }
+
+      const relPosix = toPosix(rel);
+      const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
+      const visit = (node) => {
+        const spec = importedModule(node);
+        if (spec && ts.isStringLiteralLike(spec)) checkImport(spec.text);
+        if (info.layer === 'runtime' && relPosix !== 'runtime/task-store-service.ts' &&
+            ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+            node.expression.name.text === 'create') {
+          const recv = node.expression.expression;
+          const propName = ts.isPropertyAccessExpression(recv) ? recv.name.text : ts.isIdentifier(recv) ? recv.text : '';
+          if (propName === 'taskRepo' || propName === 'tasksRepo') {
             violations.push({
               file: `src/${rel}`,
-              rule: 'max-statements-per-line',
-              message: `line ${line} packs ${count} sibling statements (max ${MAX_SIBLING_STATEMENTS_PER_LINE})`,
+              rule: 'no-raw-task-create',
+              message: 'runtime/ must admit tasks via TaskStoreService.dispatchTask instead of raw taskRepo.create()',
             });
           }
         }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sf);
+        if (info.layer === 'domain' || NO_NOTIFIER_BUSINESS_MODULES.has(relPosix)) {
+          if (ts.isImportSpecifier(node) && node.name.text === 'NotifierPort') {
+            violations.push({
+              file: `src/${rel}`,
+              rule: 'no-im-notifier-in-business',
+              message: 'business module must not import NotifierPort directly (use NoticeDelivery / ProactiveEngine)',
+            });
+          }
+          if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'notify') {
+            violations.push({
+              file: `src/${rel}`,
+              rule: 'no-im-notifier-in-business',
+              message: 'business module must not call .notify() directly (use NoticeDelivery / ProactiveEngine)',
+            });
+          }
+        }
+        if (info.layer === 'runtime' && !WAIT_WRITE_ALLOWLIST.has(relPosix) &&
+            ((ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && node.name.text === 'waitFor') ||
+              (ts.isShorthandPropertyAssignment(node) && node.name.text === 'waitFor'))) {
+          violations.push({
+            file: `src/${rel}`,
+            rule: 'no-scattered-workstream-wait-write',
+            message: 'runtime/ must mutate workstream waitFor via workstream-state-machine.ts',
+          });
+        }
+        if (NO_HARDCODED_OPS_MODULES.has(relPosix) && ts.isStringLiteralLike(node) && BANNED_OPS_LITERALS_RE.test(node.text)) {
+          violations.push({
+            file: `src/${rel}`,
+            rule: 'no-hardcoded-ops-in-core',
+            message: `forbidden hardcoded operational/test literal "${node.text}" in core module`,
+          });
+        }
+        checkSiblingStatements(sf, node, `src/${rel}`, violations);
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+    }
+
+    checkCycles(graph, violations);
+    if (kernelLines > MAX_KERNEL_LINES) {
+      violations.push({
+        file: 'src/kernel/',
+        rule: 'max-kernel-lines',
+        message: `${kernelLines} total lines exceeds budget of ${MAX_KERNEL_LINES}`,
+      });
+    }
+    if (watchdogLines > MAX_WATCHDOG_LINES) {
+      violations.push({
+        file: 'src/watchdog/',
+        rule: 'max-watchdog-lines',
+        message: `${watchdogLines} total lines exceeds budget of ${MAX_WATCHDOG_LINES}`,
+      });
+    }
   }
 
-  checkCycles(graph, violations);
-  if (kernelLines > MAX_KERNEL_LINES) {
-    violations.push({
-      file: 'src/kernel/',
-      rule: 'max-kernel-lines',
-      message: `${kernelLines} total lines exceeds budget of ${MAX_KERNEL_LINES}`,
-    });
-  }
-  if (watchdogLines > MAX_WATCHDOG_LINES) {
-    violations.push({
-      file: 'src/watchdog/',
-      rule: 'max-watchdog-lines',
-      message: `${watchdogLines} total lines exceeds budget of ${MAX_WATCHDOG_LINES}`,
-    });
-  }
+  const memoryFilesChecked = checkMemoryService(rootDir, violations);
 
   return {
     ok: violations.length === 0,
-    filesChecked: files.length,
+    filesChecked,
+    memoryFilesChecked,
     kernelLines,
     watchdogLines,
     violations,
@@ -371,6 +439,6 @@ if (isCli) {
     process.exit(1);
   }
   console.log(
-    `Architecture check passed (${result.filesChecked} file(s), kernel=${result.kernelLines}/${MAX_KERNEL_LINES} lines, watchdog=${result.watchdogLines}/${MAX_WATCHDOG_LINES} lines).`
+    `Architecture check passed (${result.filesChecked} src file(s), memory=${result.memoryFilesChecked} file(s), kernel=${result.kernelLines}/${MAX_KERNEL_LINES} lines, watchdog=${result.watchdogLines}/${MAX_WATCHDOG_LINES} lines).`
   );
 }

@@ -3,7 +3,36 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { MemoryCoreStore } from './store.js';
 import { sha256Hex } from './tokenizer.js';
-import { MemoryError, type TombstoneCheckpoint } from './types.js';
+import { type ArchiveFileEntry, MemoryError, type TombstoneCheckpoint } from './types.js';
+
+export function writeJsonl(filePath: string, rows: readonly unknown[]): void {
+  fs.writeFileSync(filePath, rows.length ? rows.map((r) => JSON.stringify(r)).join('\n') + '\n' : '', 'utf8');
+}
+
+export function readJsonl<T = Record<string, unknown>>(filePath: string): T[] {
+  if (!fs.existsSync(filePath)) return [];
+  return fs.readFileSync(filePath, 'utf8').split('\n').filter((line) => line.trim().length > 0).map((line) => JSON.parse(line) as T);
+}
+
+export function readStrictTombstoneLog(filePath: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    throw new MemoryError('TOMBSTONE_LOG_NOT_FOUND', `Tombstone log file not found: ${filePath}`, 400);
+  }
+  let rows: Array<Record<string, unknown>>;
+  try { rows = readJsonl<Record<string, unknown>>(filePath); }
+  catch (err) { throw new MemoryError('TOMBSTONE_LOG_INVALID', `Invalid tombstone JSONL: ${err instanceof Error ? err.message : String(err)}`, 400); }
+  for (const row of rows) {
+    if (typeof row.owner_id !== 'string' || typeof row.key_hash !== 'string' || !row.owner_id || !row.key_hash) {
+      throw new MemoryError('TOMBSTONE_LOG_INVALID', 'Tombstone entry missing owner_id or key_hash', 400);
+    }
+  }
+  return rows;
+}
+
+export function archiveFileEntry(rootDir: string, fullPath: string): ArchiveFileEntry {
+  const buf = fs.readFileSync(fullPath);
+  return { path: path.relative(rootDir, fullPath).split(path.sep).join('/'), bytes: buf.byteLength, sha256: sha256Hex(buf) };
+}
 
 const ARCHIVE_JSONL_FILES = [
   'identities.jsonl', 'events.jsonl', 'memories.jsonl', 'constraints.jsonl',

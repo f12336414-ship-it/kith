@@ -162,12 +162,14 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
           const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
           if (!m || (!m[1] && !m[2])) {
-            res.writeHead(416, { 'Content-Range': `bytes */${stat.bytes}` }); res.end(); return;
+            res.writeHead(416, { 'Content-Range': `bytes */${stat.bytes}` });
+            res.end(); return;
           }
           const start = m[1] ? Number(m[1]) : Math.max(0, stat.bytes - Number(m[2]));
           const end = m[1] ? (m[2] ? Math.min(stat.bytes - 1, Number(m[2])) : stat.bytes - 1) : stat.bytes - 1;
           if (!Number.isInteger(start) || !Number.isInteger(end) || start > end || start >= stat.bytes) {
-            res.writeHead(416, { 'Content-Range': `bytes */${stat.bytes}` }); res.end(); return;
+            res.writeHead(416, { 'Content-Range': `bytes */${stat.bytes}` });
+            res.end(); return;
           }
           res.writeHead(206, { 'Content-Range': `bytes ${start}-${end}/${stat.bytes}`, 'Content-Length': end - start + 1, 'Content-Type': 'application/octet-stream' });
           store.blobs.createReadStream(digest, { start, end }).pipe(res);

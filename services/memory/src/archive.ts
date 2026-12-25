@@ -3,8 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import {
-  exportTombstoneCheckpoint, listRelativeFiles, publishStagedArchive,
-  readStrictTombstoneCheckpoint, verifyTombstoneFreshness,
+  archiveFileEntry as fileEntry, exportTombstoneCheckpoint, listRelativeFiles, publishStagedArchive,
+  readJsonl, readStrictTombstoneCheckpoint, readStrictTombstoneLog, verifyTombstoneFreshness, writeJsonl,
 } from './archive-helpers.js';
 import { isDirectiveEvent } from './directives.js';
 import { SCHEMA_VERSION } from './schema.js';
@@ -12,31 +12,6 @@ import { MemoryCoreStore } from './store.js';
 import { sha256Hex } from './tokenizer.js';
 import { type ArchiveFileEntry, type ArchiveManifest, MemoryError, type VerifyArchiveResult } from './types.js';
 export { exportTombstoneCheckpoint };
-function writeJsonl(filePath: string, rows: readonly unknown[]): void {
-  fs.writeFileSync(filePath, rows.length ? rows.map((r) => JSON.stringify(r)).join('\n') + '\n' : '', 'utf8');
-}
-function readJsonl<T = Record<string, unknown>>(filePath: string): T[] {
-  if (!fs.existsSync(filePath)) return [];
-  return fs.readFileSync(filePath, 'utf8').split('\n').filter((line) => line.trim().length > 0).map((line) => JSON.parse(line) as T);
-}
-function readStrictTombstoneLog(filePath: string): Array<Record<string, unknown>> {
-  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-    throw new MemoryError('TOMBSTONE_LOG_NOT_FOUND', `Tombstone log file not found: ${filePath}`, 400);
-  }
-  let rows: Array<Record<string, unknown>>;
-  try { rows = readJsonl<Record<string, unknown>>(filePath); }
-  catch (err) { throw new MemoryError('TOMBSTONE_LOG_INVALID', `Invalid tombstone JSONL: ${err instanceof Error ? err.message : String(err)}`, 400); }
-  for (const row of rows) {
-    if (typeof row.owner_id !== 'string' || typeof row.key_hash !== 'string' || !row.owner_id || !row.key_hash) {
-      throw new MemoryError('TOMBSTONE_LOG_INVALID', 'Tombstone entry missing owner_id or key_hash', 400);
-    }
-  }
-  return rows;
-}
-function fileEntry(rootDir: string, fullPath: string): ArchiveFileEntry {
-  const buf = fs.readFileSync(fullPath);
-  return { path: path.relative(rootDir, fullPath).split(path.sep).join('/'), bytes: buf.byteLength, sha256: sha256Hex(buf) };
-}
 
 export async function exportArchive(store: MemoryCoreStore, outDir: string): Promise<ArchiveManifest> {
   const resolvedOut = path.resolve(outDir);

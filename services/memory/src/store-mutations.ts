@@ -1,15 +1,22 @@
 import { randomUUID } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import type { BlobStore } from './blob-store.js';
 import { withdrawConstraintsForEvents } from './constraints.js';
-import type { MemoryCoreStore } from './store.js';
 import { sha256Hex, tokenizeForFts } from './tokenizer.js';
 import {
-  type ForgetRequest,
-  type ForgetResult,
-  MemoryError,
-  type MemoryCorrectionInput,
-  type MemoryInput,
-  type MemoryRecord,
+  type EntityKind, type ForgetRequest, type ForgetResult, MemoryError,
+  type MemoryCorrectionInput, type MemoryInput, type MemoryRecord,
 } from './types.js';
+
+interface MemoryCoreStore {
+  readonly db: DatabaseSync; readonly blobs: BlobStore;
+  tx<T>(fn: () => T): T;
+  ensureOwner(ownerId: string): void;
+  nextSeq(ownerId: string): number;
+  recordChange(ownerId: string, seq: number, targetKind: EntityKind, targetId: string, operation: string, revision: number | null, tombstoneKeyHash: string | null, nowIso: string): void;
+  enqueueJob(ownerId: string, targetKind: EntityKind, targetId: string, revision: number | null, action: string, nowIso: string): void;
+  getMemoryById(ownerId: string, memoryId: string, revision?: number): MemoryRecord | null;
+}
 
 export function createMemoryInTx(store: MemoryCoreStore, ownerId: string, input: MemoryInput): MemoryRecord {
   return store.tx(() => {

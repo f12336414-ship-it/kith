@@ -1,52 +1,19 @@
 import type { DatabaseSync } from 'node:sqlite';
+import {
+  asOptStr as optStr,
+  asStr as str,
+  COLD_EXPECTED_TASK_COLS,
+  collectExternalActionsFromDb,
+  importerTableColumns as tableColumns,
+  importerTableNames as tableNames,
+  loadOutboxPayloads,
+  type PendingEventItem,
+  resolveScopeWorkId,
+  safeJsonParse,
+} from './kith-importer-db-helpers.js';
 import { extractAttachmentRefs, type ImporterGaps } from './kith-importer-files.js';
-import type { EventInput } from './types.js';
 
-export interface PendingEventItem {
-  event: EventInput;
-  artifactRefs: string[];
-}
-
-const COLD_EXPECTED_TASK_COLS = ['origin_kind', 'parent_task_id', 'human_check_reason', 'stop_generation', 'capability_json'];
-
-const tableNames = (db: DatabaseSync) => new Set(
-  (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>).map((r) => String(r.name))
-);
-const tableColumns = (db: DatabaseSync, table: string) => new Set(
-  (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((r) => String(r.name))
-);
-const safeJsonParse = (raw: unknown): unknown => {
-  if (typeof raw !== 'string' || !raw) return null;
-  try { return JSON.parse(raw); } catch { return null; }
-};
-const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
-const optStr = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
-
-function resolveScopeWorkId(scopeId: string, workIdBySlug: Map<string, string>, allowBareSlug = false): string | undefined {
-  if (scopeId === 'main') return 'main';
-  if (scopeId === 'global') return 'global';
-  if (scopeId.toLowerCase().startsWith('ws:') && scopeId.length > 3) {
-    const slug = scopeId.slice(3);
-    return workIdBySlug.get(slug.toLowerCase()) ?? `ws:${slug}`;
-  }
-  if (allowBareSlug && scopeId) {
-    return workIdBySlug.get(scopeId.toLowerCase()) ?? `ws:${scopeId}`;
-  }
-  return undefined;
-}
-
-function loadOutboxPayloads(db: DatabaseSync, tables: Set<string>): Map<string, EventInput> {
-  const map = new Map<string, EventInput>();
-  if (!tables.has('memory_outbox')) return map;
-  for (const r of db.prepare('SELECT source_event_id, payload_json FROM memory_outbox').all() as Array<Record<string, unknown>>) {
-    const key = optStr(r.source_event_id);
-    const parsed = safeJsonParse(r.payload_json);
-    if (key && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof (parsed as Record<string, unknown>).body === 'string') {
-      map.set(key, parsed as EventInput);
-    }
-  }
-  return map;
-}
+export type { PendingEventItem };
 
 export function collectFromKithDb(
   db: DatabaseSync,
@@ -269,45 +236,6 @@ export function collectFromKithDb(
   }
 
   if (tables.has('external_actions')) {
-    for (const r of db.prepare('SELECT * FROM external_actions ORDER BY created_at ASC, id ASC').all() as Array<Record<string, unknown>>) {
-      const id = str(r.id);
-      if (!id) continue;
-      const scopeId = str(r.scope_id).trim() || 'main';
-      const workId = resolveScopeWorkId(scopeId, workIdBySlug);
-      const taskId = optStr(r.task_id);
-      const platform = str(r.platform);
-      const account = str(r.account);
-      const actionType = str(r.action_type);
-      const status = str(r.status);
-      const title = optStr(r.title);
-      const extId = optStr(r.external_id);
-      const extUrl = optStr(r.external_url);
-      const note = optStr(r.note);
-      const bodyParts = [`[${platform}/${account}] ${actionType} (${status})`];
-      if (title) bodyParts.push(title);
-      if (extId) bodyParts.push(`id=${extId}`);
-      if (extUrl) bodyParts.push(extUrl);
-      if (note) bodyParts.push(note);
-      out.push({
-        event: {
-          sourceEventId: `external_action:${id}`,
-          kind: 'external_action',
-          actor: 'kith-action-guard',
-          body: bodyParts.join(' | '),
-          occurredAt: str(r.updated_at, str(r.created_at, '1970-01-01T00:00:00.000Z')),
-          context: { originScope: scopeId, ...(taskId ? { taskId } : {}), ...(workId ? { workId } : {}) },
-          ...(taskId ? { relations: [{ type: 'derived_from', toKind: 'event', targetSourceId: sourceId, targetSourceEventId: `task:${taskId}:created` }] } : {}),
-          metadata: {
-            actionId: id, platform, account, actionType, status,
-            ...(extId ? { externalId: extId } : {}),
-            ...(extUrl ? { externalUrl: extUrl } : {}),
-            ...(optStr(r.target_key) ? { targetKey: optStr(r.target_key) } : {}),
-            ...(title ? { title } : {}),
-            ...(optStr(r.evidence_source) ? { evidenceSource: optStr(r.evidence_source) } : {}),
-          },
-        },
-        artifactRefs: note ? extractAttachmentRefs(note) : [],
-      });
-    }
+    collectExternalActionsFromDb(db, sourceId, workIdBySlug, out);
   }
 }

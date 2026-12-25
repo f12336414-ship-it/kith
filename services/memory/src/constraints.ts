@@ -14,8 +14,13 @@ import {
   splitExclusionClause,
   textMentionsAlias,
 } from './directives.js';
-import type { MemoryCoreStore } from './store.js';
-import type { AuthContext, ConstraintActionCategory, ConstraintEnforcement, ConstraintRecord } from './types.js';
+import type { AuthContext, ConstraintActionCategory, ConstraintEnforcement, ConstraintRecord, EntityKind } from './types.js';
+
+interface MemoryCoreStore {
+  readonly db: DatabaseSync;
+  nextSeq(ownerId: string): number;
+  recordChange(ownerId: string, seq: number, targetKind: EntityKind, targetId: string, operation: string, revision: number | null, tombstoneKeyHash: string | null, nowIso: string): void;
+}
 
 const GENERIC_SCOPE_TOKENS = new Set(['work', 'ws', 'ops', 'default', 'main', 'global', 'project', 'task', '内容', '运营', '热点', '雷达', '管理', '助手']);
 
