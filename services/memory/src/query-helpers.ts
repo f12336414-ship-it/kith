@@ -2,8 +2,51 @@ import type { MemoryCoreStore } from './store.js';
 import { sha256Hex, stableStringify } from './tokenizer.js';
 import {
   type AuthContext, type ConstraintRecord, type EngineState, type EntityKind, type EventRecord,
-  MemoryError, type MemoryRecord, type RecallItem, type TimelineRequest,
+  MemoryError, type MemoryRecord, type RecallItem, type SidecarCandidate, type TimelineRequest,
 } from './types.js';
+
+export const SIDECAR_MIN_SEMANTIC = 0.48;
+
+export function passesSidecarGate(cand: SidecarCandidate): boolean {
+  if (cand.reranker != null) return true;
+  const hasSignal = cand.semantic !== undefined || cand.keyword !== undefined;
+  if (!hasSignal) return true;
+  if (cand.keyword != null && cand.keyword > 0) return true;
+  if (cand.semantic != null && cand.semantic >= SIDECAR_MIN_SEMANTIC) return true;
+  return false;
+}
+
+export function sidecarRankScore(cand: SidecarCandidate): number {
+  if (cand.reranker != null) return cand.reranker;
+  const hasSignal = cand.semantic !== undefined || cand.keyword !== undefined;
+  if (!hasSignal) return cand.score;
+  const sem = cand.semantic ?? 0;
+  const kwBoost = cand.keyword != null && cand.keyword > 0 ? 1 + Math.min(cand.keyword, 10) : 0;
+  return sem + kwBoost;
+}
+
+export function normalizeRecallBody(text: string): string {
+  return text.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export function dedupRecallItems(items: readonly RecallItem[]): RecallItem[] {
+  const out: RecallItem[] = [];
+  const idxByBody = new Map<string, number>();
+  for (const item of items) {
+    const key = normalizeRecallBody(item.text);
+    const prevIdx = idxByBody.get(key);
+    if (prevIdx === undefined) {
+      idxByBody.set(key, out.length);
+      out.push(item);
+      continue;
+    }
+    const prev = out[prevIdx];
+    if (prev.source === item.source && item.occurredAt > prev.occurredAt) {
+      out[prevIdx] = item;
+    }
+  }
+  return out;
+}
 
 export const PLAYBOOK_EVENT_PREFIX = 'playbook_';
 export const isPlaybookKind = (kind: string): boolean => (
@@ -161,6 +204,15 @@ export function synthesizeLocalReflection(
     return 'No authorized canonical evidence matched the query.';
   }
   return lines.join('\n').slice(0, maxChars);
+}
+
+export function effectiveMemorySeq(store: MemoryCoreStore, ownerId: string, m: MemoryRecord): number {
+  if (m.sourceEventIds.length === 0) return m.seq;
+  const placeholders = m.sourceEventIds.map(() => '?').join(', ');
+  const row = store.db.prepare(
+    `SELECT MAX(seq) AS max_seq FROM events WHERE owner_id = ? AND event_id IN (${placeholders})`
+  ).get(ownerId, ...m.sourceEventIds) as { max_seq: number | null } | undefined;
+  return row && row.max_seq !== null ? Number(row.max_seq) : m.seq;
 }
 
 export function traceProvenanceFromStore(store: MemoryCoreStore, ownerId: string, startKind: EntityKind, startId: string, maxDepth = 6) {

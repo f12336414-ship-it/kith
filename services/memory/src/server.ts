@@ -16,8 +16,38 @@ import {
   MemoryError,
 } from './types.js';
 
-const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
-const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
+
+function matchesLoopback(re: RegExp, value: string): boolean {
+  const m = re.exec(value);
+  return Boolean(m && (m[1] === undefined || Number(m[1]) <= 65535));
+}
+
+function parseIntParam(raw: string | null, fallback: number, name: string, min = 0): number {
+  if (raw === null) return fallback;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) throw new MemoryError('INVALID_PARAM', `Parameter "${name}" must be a non-negative integer`, 400);
+  const val = Number(trimmed);
+  if (!Number.isSafeInteger(val) || val < min) throw new MemoryError('INVALID_PARAM', `Parameter "${name}" out of range`, 400);
+  return val;
+}
+
+function reqBodyString(body: Record<string, unknown>, key: string): string {
+  const val = body[key];
+  if (typeof val !== 'string' || val.trim().length === 0) throw new MemoryError('INVALID_PARAM', `Parameter "${key}" must be a non-empty string`, 400);
+  return val;
+}
+
+function validateSyncEvent(ev: unknown, idx: number): EventInput {
+  if (!ev || typeof ev !== 'object' || Array.isArray(ev)) throw new MemoryError('INVALID_EVENT', `events[${idx}] must be an object`, 400);
+  const r = ev as Record<string, unknown>;
+  for (const f of ['sourceEventId', 'kind', 'actor', 'occurredAt'] as const) {
+    if (typeof r[f] !== 'string' || r[f].length === 0) throw new MemoryError('INVALID_EVENT', `events[${idx}].${f} must be a non-empty string`, 400);
+  }
+  if (typeof r.body !== 'string') throw new MemoryError('INVALID_EVENT', `events[${idx}].body must be a string`, 400);
+  return ev as EventInput;
+}
 
 function tokenMatch(header: string | undefined, expected: string): boolean {
   if (!header) return false;
@@ -36,7 +66,14 @@ async function readJsonBody(req: http.IncomingMessage, maxBytes = 8 * 1024 * 102
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString('utf8');
-  return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  if (!text) return {};
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); }
+  catch { throw new MemoryError('INVALID_JSON', 'Malformed JSON request body', 400); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new MemoryError('INVALID_JSON', 'Request body must be a JSON object', 400);
+  }
+  return parsed as Record<string, unknown>;
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -76,13 +113,13 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
   return http.createServer(async (req, res) => {
     try {
       const host = req.headers.host ?? '';
-      if (!LOOPBACK_HOST_RE.test(host)) {
+      if (!matchesLoopback(LOOPBACK_HOST_RE, host)) {
         sendJson(res, 403, { error: 'Forbidden host' });
         return;
       }
       const origin = req.headers.origin;
       if (origin) {
-        if (!LOOPBACK_ORIGIN_RE.test(origin)) { sendJson(res, 403, { error: 'Forbidden origin' }); return; }
+        if (!matchesLoopback(LOOPBACK_ORIGIN_RE, origin)) { sendJson(res, 403, { error: 'Forbidden origin' }); return; }
         const originPort = new URL(origin).port || (origin.startsWith('https:') ? '443' : '80');
         const hostPort = new URL(`http://${host}`).port || '80';
         if (originPort !== hostPort) { sendJson(res, 403, { error: 'Forbidden origin port' }); return; }
@@ -144,10 +181,15 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
       if (method === 'POST' && p === '/v1/sync/events') {
         if (auth.role !== 'sync-writer' && auth.role !== 'admin') throw new MemoryError('FORBIDDEN', 'sync-writer required', 403);
         const body = await readJsonBody(req);
-        const sourceId = String(body.sourceId ?? auth.sourceId ?? 'default');
-        const artifacts = Array.isArray(body.artifacts) ? (body.artifacts as ArtifactInput[]) : [];
+        const sourceId = typeof body.sourceId === 'string' && body.sourceId.length > 0 ? body.sourceId : (auth.sourceId ?? 'default');
+        if (body.artifacts !== undefined && !Array.isArray(body.artifacts)) throw new MemoryError('INVALID_PARAM', 'Parameter "artifacts" must be an array', 400);
+        if (body.events !== undefined && !Array.isArray(body.events)) throw new MemoryError('INVALID_PARAM', 'Parameter "events" must be an array', 400);
+        const artifacts = ((body.artifacts ?? []) as unknown[]).map((a, idx) => {
+          if (!a || typeof a !== 'object' || Array.isArray(a)) throw new MemoryError('INVALID_ARTIFACT', `artifacts[${idx}] must be an object`, 400);
+          return a as ArtifactInput;
+        });
         const registeredArtifacts = artifacts.map((a) => store.registerArtifact(auth.ownerId, a));
-        const events = Array.isArray(body.events) ? (body.events as EventInput[]) : [];
+        const events = ((body.events ?? []) as unknown[]).map((ev, idx) => validateSyncEvent(ev, idx));
         const results = store.appendEvents(auth.ownerId, sourceId, events);
         sendJson(res, 200, { ok: true, committedSeq: store.currentSeq(auth.ownerId), artifacts: registeredArtifacts, results });
         return;
@@ -155,8 +197,8 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
 
       if (method === 'GET' && p === '/v1/sync/changes') {
         if (auth.role !== 'sync-writer' && auth.role !== 'admin') throw new MemoryError('FORBIDDEN', 'sync-writer required', 403);
-        const afterSeq = Number(url.searchParams.get('after_seq') ?? 0);
-        const limit = Number(url.searchParams.get('limit') ?? 100);
+        const afterSeq = parseIntParam(url.searchParams.get('after_seq'), 0, 'after_seq', 0);
+        const limit = parseIntParam(url.searchParams.get('limit'), 100, 'limit', 1);
         sendJson(res, 200, { committedSeq: store.currentSeq(auth.ownerId), changes: store.listChanges(auth.ownerId, afterSeq, limit) });
         return;
       }
@@ -189,7 +231,7 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
       if (method === 'POST' && p === '/v1/admin/export') {
         if (auth.role !== 'admin') throw new MemoryError('FORBIDDEN', 'admin required', 403);
         const body = await readJsonBody(req);
-        const manifest = await exportArchive(store, String(body.outDir));
+        const manifest = await exportArchive(store, reqBodyString(body, 'outDir'));
         sendJson(res, 200, { ok: true, manifest });
         return;
       }
@@ -197,7 +239,7 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
       if (method === 'POST' && p === '/v1/admin/verify') {
         if (auth.role !== 'admin') throw new MemoryError('FORBIDDEN', 'admin required', 403);
         const body = await readJsonBody(req);
-        sendJson(res, 200, verifyArchive(String(body.archiveDir)));
+        sendJson(res, 200, verifyArchive(reqBodyString(body, 'archiveDir')));
         return;
       }
 

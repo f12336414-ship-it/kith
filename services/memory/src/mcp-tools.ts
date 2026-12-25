@@ -98,6 +98,7 @@ export function buildMcpTools(opts: {
         };
         const state = store.getEngineState(auth.ownerId);
         let candidates: import('./types.js').SidecarCandidate[] = [];
+        let sidecarFailed = false;
         if (sidecar && !auth.restrictedNoPrivate && state.engineStatus !== 'quarantined' && state.engineStatus !== 'offline') {
           try {
             candidates = await sidecar.recall(
@@ -105,9 +106,9 @@ export function buildMcpTools(opts: {
               req.query,
               Math.max(10, Math.trunc((req.limit ?? 5) * 3))
             );
-          } catch { candidates = []; }
+          } catch { candidates = []; sidecarFailed = true; }
         }
-        return query.recall(req, auth, candidates);
+        return query.recall(req, auth, candidates, { sidecarFailed });
       },
     },
     {

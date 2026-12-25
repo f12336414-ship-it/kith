@@ -50,6 +50,7 @@ async function main(): Promise<void> {
     const res = importArchive(args[0], args[1], {
       requireTombstoneLog: true,
       tombstoneLogPath: flagValue(args, '--tombstones'),
+      tombstoneCheckpointPath: flagValue(args, '--tombstone-checkpoint'),
       breakGlass: by && reason ? { by, reason } : undefined,
     });
     console.log(JSON.stringify(res, null, 2));

@@ -93,7 +93,7 @@ export class MemoryJobWorker {
          WHERE j.state IN ('pending', 'failed', 'running')
            AND (j.state != 'running' OR j.lease_until IS NULL OR j.lease_until <= ?)
            AND j.next_run_at <= ? AND COALESCE(es.engine_status, 'ok') != 'quarantined'
-         ORDER BY j.updated_at ASC, j.rowid ASC LIMIT ?`
+         ORDER BY CASE WHEN j.action IN ('remove_memory', 'regenerate_memory') THEN 0 WHEN j.action = 'remove_event' THEN 1 ELSE 2 END, j.updated_at ASC, j.rowid ASC LIMIT ?`
       ).all(nowIso, nowIso, this.batchSize) as unknown as JobRow[];
       const stmt = this.store.db.prepare(`UPDATE jobs SET state = 'running', attempts = attempts + 1, lease_until = ?, updated_at = ? WHERE job_id = ?`);
       for (const row of rows) { stmt.run(leaseUntil, nowIso, row.job_id); row.attempts += 1; }
@@ -202,10 +202,15 @@ export class MemoryJobWorker {
     for (const job of claimed) {
       touchedOwners.add(job.owner_id);
       try {
-        if (await this.processJob(job)) {
+        const outcome = await this.processJob(job);
+        if (outcome === 'quarantine') {
           if (!summary.quarantinedOwners.includes(job.owner_id)) summary.quarantinedOwners.push(job.owner_id);
           this.markJobFailed(job, true, 'quarantined_residual_observation');
           summary.dead += 1;
+          continue;
+        }
+        if (outcome === 'defer') {
+          this.store.db.prepare(`UPDATE jobs SET state = 'pending', attempts = MAX(0, attempts - 1), lease_until = NULL WHERE job_id = ?`).run(job.job_id);
           continue;
         }
         this.store.db.prepare(`UPDATE jobs SET state = 'done', lease_until = NULL, updated_at = ? WHERE job_id = ?`).run(new Date().toISOString(), job.job_id);
@@ -233,30 +238,36 @@ export class MemoryJobWorker {
     }
   }
 
-  private async processJob(job: JobRow): Promise<boolean> {
-    if (!this.sidecar) return false;
+  private async processJob(job: JobRow): Promise<'done' | 'defer' | 'quarantine'> {
+    if (!this.sidecar) return 'done';
     const ownerId = job.owner_id;
     if (job.action === 'remove_event' || job.action === 'remove_memory') {
       const kind = job.action === 'remove_memory' ? 'memory' : 'event';
       await this.sidecar.remove(ownerId, kind, job.target_id, job.revision ?? undefined);
+      if (job.action === 'remove_event') {
+        const pendingSib = this.store.db.prepare(
+          `SELECT 1 FROM jobs WHERE owner_id = ? AND action IN ('remove_memory', 'regenerate_memory') AND state IN ('pending', 'running', 'failed') LIMIT 1`
+        ).get(ownerId);
+        if (pendingSib) return 'defer';
+      }
       const check = await this.sidecar.verifyRemoval(ownerId, kind, job.target_id, job.revision ?? undefined);
       if (!check.clean) {
         this.store.setEngineState(ownerId, { engineStatus: 'quarantined' });
         this.store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
           .run(ownerId, 'sidecar_quarantined', JSON.stringify({ jobId: job.job_id, targetKind: kind, targetId: job.target_id, residualIds: check.residualIds, detail: check.detail ?? null }), new Date().toISOString());
-        return true;
+        return 'quarantine';
       }
-      return false;
+      return 'done';
     }
     if (job.action === 'index_event') {
       const ev = this.store.getEventById(ownerId, job.target_id);
-      if (!ev || ev.deletedAt || !ev.body) { await this.sidecar.remove(ownerId, 'event', job.target_id); return false; }
+      if (!ev || ev.deletedAt || !ev.body) { await this.sidecar.remove(ownerId, 'event', job.target_id); return 'done'; }
       await this.sidecar.ingest(ownerId, { targetKind: 'event', targetId: ev.eventId, text: ev.body, occurredAt: ev.occurredAt, workId: ev.context?.workId, metadata: { kind: ev.kind, actor: ev.actor, seq: ev.seq } });
-      return false;
+      return 'done';
     }
     if (job.action === 'index_memory' || job.action === 'regenerate_memory') {
       const mem = this.store.getMemoryById(ownerId, job.target_id, job.revision ?? undefined);
-      if (!mem || mem.status === 'withdrawn') { await this.sidecar.remove(ownerId, 'memory', job.target_id, job.revision ?? undefined); return false; }
+      if (!mem || mem.status === 'withdrawn') { await this.sidecar.remove(ownerId, 'memory', job.target_id, job.revision ?? undefined); return 'done'; }
       if (job.action === 'regenerate_memory') await this.sidecar.remove(ownerId, 'memory', mem.memoryId, mem.revision);
       await this.sidecar.ingest(ownerId, {
         targetKind: 'memory', targetId: mem.memoryId, revision: mem.revision,
@@ -264,7 +275,7 @@ export class MemoryJobWorker {
         metadata: { kind: mem.kind, basis: mem.basis, seq: mem.seq, source_event_ids: mem.sourceEventIds },
       });
     }
-    return false;
+    return 'done';
   }
 
   advanceWatermarks(ownerId: string): void {
@@ -290,8 +301,10 @@ export class MemoryJobWorker {
     this.rebuilding = true;
     try {
       if (this.runningTick) await this.runningTick;
-      const cutoffIso = new Date().toISOString();
       const snapshotSeq = this.store.currentSeq(ownerId);
+      const preRemoveIds = (this.store.db.prepare(
+        `SELECT job_id FROM jobs WHERE owner_id = ? AND action IN ('remove_event', 'remove_memory') AND state IN ('pending', 'failed', 'dead')`
+      ).all(ownerId) as Array<{ job_id: string }>).map((r) => r.job_id);
       const items: SidecarIngestItem[] = [];
       for (const r of this.store.db.prepare(`SELECT e.event_id, e.body, e.occurred_at, e.kind, e.actor, e.seq, c.work_id FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq <= ? AND e.deleted_at IS NULL AND e.body IS NOT NULL ORDER BY e.seq ASC`).all(ownerId, snapshotSeq) as Array<Record<string, unknown>>) {
         items.push({ targetKind: 'event', targetId: String(r.event_id), text: String(r.body), occurredAt: String(r.occurred_at), workId: typeof r.work_id === 'string' ? r.work_id : undefined, metadata: { kind: String(r.kind), actor: String(r.actor), seq: Number(r.seq) } });
@@ -301,21 +314,28 @@ export class MemoryJobWorker {
       }
       const { rebuiltCount } = await this.sidecar.rebuildBank(ownerId, items);
       this.store.tx(() => {
+        const doneAt = new Date().toISOString();
         this.store.db.prepare(
           `UPDATE jobs SET state = 'done', lease_until = NULL, updated_at = ?
            WHERE owner_id = ? AND state IN ('pending', 'failed', 'dead')
+             AND action NOT IN ('remove_event', 'remove_memory')
              AND (
-               (action IN ('remove_event', 'remove_memory') AND updated_at <= ?)
-               OR (target_kind = 'event' AND EXISTS (
+               (target_kind = 'event' AND EXISTS (
                  SELECT 1 FROM events e WHERE e.owner_id = jobs.owner_id AND e.event_id = jobs.target_id AND e.seq <= ?
                ))
                OR (target_kind = 'memory' AND EXISTS (
                  SELECT 1 FROM memories m WHERE m.owner_id = jobs.owner_id AND m.memory_id = jobs.target_id AND (jobs.revision IS NULL OR m.revision = jobs.revision) AND m.seq <= ?
                ))
              )`
-        ).run(new Date().toISOString(), ownerId, cutoffIso, snapshotSeq, snapshotSeq);
+        ).run(doneAt, ownerId, snapshotSeq, snapshotSeq);
+        if (preRemoveIds.length > 0) {
+          const ph = preRemoveIds.map(() => '?').join(', ');
+          this.store.db.prepare(
+            `UPDATE jobs SET state = 'done', lease_until = NULL, updated_at = ? WHERE owner_id = ? AND job_id IN (${ph})`
+          ).run(doneAt, ownerId, ...preRemoveIds);
+        }
         this.store.setEngineState(ownerId, { engineStatus: 'ok', indexedThrough: snapshotSeq });
-        this.store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)').run(ownerId, 'sidecar_rebuilt', JSON.stringify({ rebuiltCount, snapshotSeq }), new Date().toISOString());
+        this.store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)').run(ownerId, 'sidecar_rebuilt', JSON.stringify({ rebuiltCount, snapshotSeq }), doneAt);
       });
       return { rebuiltCount, engineStatus: 'ok' };
     } finally {

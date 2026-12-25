@@ -57,7 +57,7 @@ export function isGlobalScopeStatement(text: string): boolean {
 }
 
 export function splitExclusionClause(text: string): { excludedText: string | null; mainText: string } {
-  const zh = /除了?([^，,。；;！!\n]+?)(?:之外|以外|外)?(?=[，,。；;\s]|其他|其余|别|都)/i.exec(text);
+  const zh = /除了?([^，,。；;！!\n]+?)(?:之外|以外|外)?\s*(?=[，,。；;！!\n]|其他|其余|别|都|$)/i.exec(text);
   if (zh) {
     const excludedText = zh[1].trim();
     const mainText = (text.slice(0, zh.index) + ' ' + text.slice(zh.index + zh[0].length)).trim();

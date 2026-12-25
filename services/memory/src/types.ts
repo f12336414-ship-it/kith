@@ -182,6 +182,10 @@ export interface SidecarCandidate {
   targetId: string;
   revision?: number;
   score: number;
+  final?: number;
+  semantic?: number | null;
+  keyword?: number | null;
+  reranker?: number | null;
 }
 
 export interface RecallRequest {

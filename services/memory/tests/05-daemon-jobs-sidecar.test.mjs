@@ -372,7 +372,7 @@ test('Job worker monotonic watermarks, dead-letter isolation, and Hindsight resi
     const savedMeta = colonDoc.metadata;
     colonDoc.metadata = {};
     const colonRefFallback = (await adapter.recall(owner, 'ColonTargetBeta')).find((c) => c.targetId === 'mem:ns:1');
-    assert.deepEqual(colonRefFallback, { targetKind: 'memory', targetId: 'mem:ns:1', revision: 3, score: 0.91 });
+    assert.deepEqual(colonRefFallback, { targetKind: 'memory', targetId: 'mem:ns:1', revision: 3, score: 0.91, final: 0.91, semantic: 0.9, keyword: 0.8 });
     colonDoc.metadata = savedMeta;
     await adapter.remove(owner, 'memory', 'mem:ns:1', 3);
 

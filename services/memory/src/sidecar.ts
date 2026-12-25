@@ -65,10 +65,25 @@ function stringifyMetadata(meta: Record<string, unknown>): Record<string, string
   return out;
 }
 
-function extractScore(row: Record<string, unknown>): number {
+function numOrNull(v: unknown): number | null | undefined {
+  if (v === null) return null;
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+function extractScores(row: Record<string, unknown>): Pick<SidecarCandidate, 'score' | 'final' | 'semantic' | 'keyword' | 'reranker'> {
   const scores = row.scores && typeof row.scores === 'object' ? (row.scores as Record<string, unknown>) : null;
-  if (scores && typeof scores.final === 'number') return scores.final;
-  return typeof row.score === 'number' ? row.score : 0.5;
+  const final = scores ? numOrNull(scores.final) : undefined;
+  const semantic = scores ? numOrNull(scores.semantic) : undefined;
+  const keyword = scores ? numOrNull(scores.keyword) : undefined;
+  const reranker = scores ? numOrNull(scores.reranker) : undefined;
+  const score = typeof final === 'number' ? final : (typeof row.score === 'number' && Number.isFinite(row.score) ? row.score : 0.5);
+  return {
+    score,
+    ...(typeof final === 'number' ? { final } : {}),
+    ...(semantic !== undefined ? { semantic } : {}),
+    ...(keyword !== undefined ? { keyword } : {}),
+    ...(reranker !== undefined ? { reranker } : {}),
+  };
 }
 
 function extractCitedIds(data: Record<string, unknown>): string[] {
@@ -112,18 +127,29 @@ function strArr(v: unknown): string[] {
   return [];
 }
 
-function itemReferencesTarget(item: Record<string, unknown>, targetKind: 'event' | 'memory', targetId: string, docId: string): boolean {
+function itemReferencesTarget(
+  item: Record<string, unknown>,
+  targetKind: 'event' | 'memory',
+  targetId: string,
+  docId: string,
+  revision?: number
+): boolean {
   const meta = (item.metadata && typeof item.metadata === 'object' ? item.metadata : {}) as Record<string, unknown>;
   const ids = [item.document_id, item.doc_id, item.id, item.target_id, meta.document_id, meta.target_id, meta.source_id, meta.source_event_id, meta.source_memory_id]
     .filter((v): v is string => typeof v === 'string');
-  const baseDocId = `${targetKind}:${targetId}`;
-  if (ids.some((c) => c === docId || c === targetId || c === baseDocId || c.startsWith(`${docId}:`) || c.startsWith(`${baseDocId}:`))) return true;
   const refs = [
     ...strArr(item.source_ids), ...strArr(item.source_event_ids), ...strArr(item.source_fact_ids), ...strArr(item.derived_from),
     ...strArr(meta.source_event_ids), ...strArr(meta.source_memory_ids), ...strArr(meta.source_fact_ids), ...strArr(meta.derived_from),
   ];
-  if (refs.some((r) => r === docId || r === targetId || r === baseDocId)) return true;
   const text = typeof item.text === 'string' ? item.text : (typeof item.content === 'string' ? item.content : '');
+  if (revision !== undefined) {
+    if (ids.some((c) => c === docId || c.startsWith(`${docId}:`))) return true;
+    if (refs.some((r) => r === docId)) return true;
+    return text.includes(docId);
+  }
+  const baseDocId = `${targetKind}:${targetId}`;
+  if (ids.some((c) => c === docId || c === targetId || c === baseDocId || c.startsWith(`${docId}:`) || c.startsWith(`${baseDocId}:`))) return true;
+  if (refs.some((r) => r === docId || r === targetId || r === baseDocId)) return true;
   return text.includes(docId) || text.includes(targetId);
 }
 
@@ -202,7 +228,7 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
       const targetId = String(meta.target_id ?? row.target_id ?? ref?.targetId ?? '');
       if ((targetKind !== 'event' && targetKind !== 'memory') || !targetId) continue;
       const revision = parseRevision(meta.revision ?? row.revision ?? ref?.revision);
-      out.push({ targetKind, targetId, ...(revision !== undefined ? { revision } : {}), score: extractScore(row) });
+      out.push({ targetKind, targetId, ...(revision !== undefined ? { revision } : {}), ...extractScores(row) });
       if (out.length >= limit) break;
     }
     return out;
@@ -233,7 +259,7 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
     }, true);
     const raw = (data?.results ?? data?.memories ?? data?.items ?? []) as Array<Record<string, unknown>>;
     for (const row of Array.isArray(raw) ? raw : []) {
-      if (itemReferencesTarget(row, targetKind, targetId, docId)) {
+      if (itemReferencesTarget(row, targetKind, targetId, docId, revision)) {
         const rid = String(row.id ?? row.document_id ?? row.target_id ?? 'residual_observation');
         if (!residualIds.includes(rid)) residualIds.push(rid);
       }

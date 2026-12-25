@@ -154,6 +154,7 @@ export function forgetSourceInTx(store: MemoryCoreStore, ownerId: string, req: F
       const root = store.db.prepare('SELECT event_id, source_id, source_event_id FROM events WHERE owner_id = ? AND event_id = ?')
         .get(ownerId, req.targetId) as { event_id: string; source_id: string; source_event_id: string } | undefined;
       if (root) {
+        const eventsToRemove: string[] = [];
         for (const eid of collectAffectedEvents(store, ownerId, root.event_id)) {
           const ev = store.db.prepare('SELECT source_id, source_event_id FROM events WHERE owner_id = ? AND event_id = ?')
             .get(ownerId, eid) as { source_id: string; source_event_id: string } | undefined;
@@ -169,7 +170,7 @@ export function forgetSourceInTx(store: MemoryCoreStore, ownerId: string, req: F
           for (const a of arts) candidateArtifactIds.add(a.to_id);
           const seq = store.nextSeq(ownerId);
           store.recordChange(ownerId, seq, 'event', eid, 'event_deleted', null, keyHash, now);
-          store.enqueueJob(ownerId, 'event', eid, null, 'remove_event', now);
+          eventsToRemove.push(eid);
         }
         const affectedSet = new Set(affectedEventIds);
         withdrawConstraintsForEvents(store, ownerId, affectedEventIds);
@@ -194,6 +195,10 @@ export function forgetSourceInTx(store: MemoryCoreStore, ownerId: string, req: F
             store.db.prepare('UPDATE memories SET source_event_ids_json = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?').run(JSON.stringify(remaining), ownerId, mid, rev);
             store.enqueueJob(ownerId, 'memory', mid, rev, 'regenerate_memory', now);
           }
+        }
+        // Enqueue remove_event AFTER derived remove_memory/regenerate_memory jobs so verifyRemoval does not flag queued siblings.
+        for (const eid of eventsToRemove) {
+          store.enqueueJob(ownerId, 'event', eid, null, 'remove_event', now);
         }
         for (const [mid, revs] of withdrawnByMem) {
           const alive = store.db.prepare(`SELECT COUNT(*) AS cnt FROM memories WHERE owner_id = ? AND memory_id = ? AND status != 'withdrawn'`).get(ownerId, mid) as { cnt: number };

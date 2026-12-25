@@ -2,10 +2,10 @@ import { constraintConflictsWithStatement, listApplicableActiveConstraints } fro
 import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
 import {
   applyBudget, canReadArtifact, canReadEvent, canReadWork,
-  computeTimelineFilterHash, constraintToItem, decodeTimelineCursor, encodeTimelineCursor,
-  eventToItem, isPlaybookKind, lifecycleStatusForKind, memoryToItem,
+  computeTimelineFilterHash, constraintToItem, decodeTimelineCursor, dedupRecallItems, effectiveMemorySeq, encodeTimelineCursor,
+  eventToItem, isPlaybookKind, lifecycleStatusForKind, memoryToItem, passesSidecarGate,
   type ReflectRequest, type ReflectResponse,
-  safeFtsEventsQuery, safeFtsMemoriesQuery, synthesizeLocalReflection, traceProvenanceFromStore,
+  safeFtsEventsQuery, safeFtsMemoriesQuery, sidecarRankScore, synthesizeLocalReflection, traceProvenanceFromStore,
 } from './query-helpers.js';
 import type { SidecarEngineAdapter } from './sidecar.js';
 import { mapEventRow, mapMemoryRow, type MemoryCoreStore } from './store.js';
@@ -23,13 +23,18 @@ const MAX_TAIL_LAG_SEQ = 2000;
 export class MemoryQueryEngine {
   constructor(private readonly store: MemoryCoreStore) {}
 
-  recall(req: RecallRequest, auth: AuthContext, sidecarCandidates: readonly SidecarCandidate[] = []): RecallResponse {
+  recall(
+    req: RecallRequest,
+    auth: AuthContext,
+    sidecarCandidates: readonly SidecarCandidate[] = [],
+    opts?: { sidecarFailed?: boolean }
+  ): RecallResponse {
     const ownerId = auth.ownerId;
     const state = this.store.getEngineState(ownerId);
     const committedSeq = this.store.currentSeq(ownerId);
     const indexLagSeq = Math.max(0, committedSeq - state.indexedThrough);
     const tailScanned = indexLagSeq <= MAX_TAIL_LAG_SEQ;
-    const degraded = state.engineStatus === 'offline' || state.engineStatus === 'quarantined' || !tailScanned;
+    const degraded = state.engineStatus === 'offline' || state.engineStatus === 'quarantined' || !tailScanned || opts?.sidecarFailed === true;
     const engineStatus = indexLagSeq > 0 && state.engineStatus === 'ok' ? 'lagging' : state.engineStatus;
     if (auth.restrictedNoPrivate) {
       return {
@@ -57,21 +62,6 @@ export class MemoryQueryEngine {
     };
     const scopeMatchesHint = (scope: string | undefined | null) => !workHint || scope === workHint || scope === 'global';
 
-    if (state.engineStatus !== 'quarantined' && state.engineStatus !== 'offline') {
-      for (const cand of sidecarCandidates) {
-        if (cand.targetKind === 'memory') {
-          const m = this.store.getMemoryById(ownerId, cand.targetId, cand.revision);
-          if (m && matchesMemoryTemporal(m) && canReadWork(auth, m.appliesTo) && scopeMatchesHint(m.appliesTo)) push(memoryToItem(m, 'sidecar'), m);
-        } else {
-          const ev = this.store.getEventById(ownerId, cand.targetId);
-          if (!ev || ev.deletedAt || !ev.body || (!allowPlaybooks && isPlaybookKind(ev.kind))) continue;
-          if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
-          if (workHint && ev.context?.workId !== workHint && !auth.grantedEventIds?.includes(ev.eventId)) continue;
-          push(eventToItem(ev, 'sidecar'), undefined, ev);
-        }
-      }
-    }
-
     const matchExpr = buildFtsMatchQuery(req.query) || buildFtsOrQuery(req.query);
     if (matchExpr) {
       const scanLimit = Math.max(limit * 10, 50);
@@ -86,6 +76,20 @@ export class MemoryQueryEngine {
         if (workHint && ev.context?.workId !== workHint && !auth.grantedEventIds?.includes(ev.eventId)) continue;
         if (!matchesExactQueryTerms(ev.body, req.query)) continue;
         push(eventToItem(ev, ev.seq > state.indexedThrough ? 'tail_fts' : 'primary'), undefined, ev);
+      }
+    }
+
+    if (state.engineStatus !== 'quarantined' && state.engineStatus !== 'offline' && sidecarCandidates.length > 0) {
+      for (const cand of sidecarCandidates.filter(passesSidecarGate).sort((a, b) => sidecarRankScore(b) - sidecarRankScore(a))) {
+        if (cand.targetKind === 'memory') {
+          const m = this.store.getMemoryById(ownerId, cand.targetId, cand.revision);
+          if (m && matchesMemoryTemporal(m) && canReadWork(auth, m.appliesTo) && scopeMatchesHint(m.appliesTo)) push(memoryToItem(m, 'sidecar'), m);
+        } else {
+          const ev = this.store.getEventById(ownerId, cand.targetId);
+          if (ev && !ev.deletedAt && ev.body && (allowPlaybooks || !isPlaybookKind(ev.kind)) && canReadEvent(auth, ev.eventId, ev.context?.workId) && (!workHint || ev.context?.workId === workHint || auth.grantedEventIds?.includes(ev.eventId))) {
+            push(eventToItem(ev, 'sidecar'), undefined, ev);
+          }
+        }
       }
     }
 
@@ -104,20 +108,12 @@ export class MemoryQueryEngine {
       const ev = this.store.getEventById(ownerId, it.id);
       return ev ? !isSuppressedEvent(ev) : true;
     });
-    const effectiveMemorySeq = (m: MemoryRecord): number => {
-      if (m.sourceEventIds.length === 0) return m.seq;
-      const placeholders = m.sourceEventIds.map(() => '?').join(', ');
-      const row = this.store.db.prepare(
-        `SELECT MAX(seq) AS max_seq FROM events WHERE owner_id = ? AND event_id IN (${placeholders})`
-      ).get(ownerId, ...m.sourceEventIds) as { max_seq: number | null } | undefined;
-      return row && row.max_seq !== null ? Number(row.max_seq) : m.seq;
-    };
     const suppressedStaleMemoryIds: string[] = [];
     const filteredItems: RecallItem[] = [];
     for (const entry of collected) {
       if (entry.memory && !req.asOf) {
         const memText = `${entry.memory.subject} ${entry.memory.value}`;
-        const memSeq = effectiveMemorySeq(entry.memory);
+        const memSeq = effectiveMemorySeq(this.store, ownerId, entry.memory);
         const hitConstraint = forbidConstraints.some((c) => constraintConflictsWithStatement(c, entry.memory!.appliesTo, memSeq, memText));
         const hitDirective = activeDirectives.some((d) => directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.seq, { ...entry.memory!, seq: memSeq }));
         if (hitConstraint || hitDirective) { suppressedStaleMemoryIds.push(entry.memory.memoryId); continue; }
@@ -130,7 +126,7 @@ export class MemoryQueryEngine {
     }
 
     return {
-      items: applyBudget(filteredItems, limit, maxChars),
+      items: applyBudget(dedupRecallItems(filteredItems), limit, maxChars),
       activeConstraints: forbidConstraints.map(constraintToItem),
       recentUnextractedEvents, suppressedStaleMemoryIds,
       committedSeq, indexedThrough: state.indexedThrough, extractedThrough: state.extractedThrough,
@@ -153,7 +149,7 @@ export class MemoryQueryEngine {
       if (workHint && ev.context?.workId && ev.context.workId !== workHint && ev.context.workId !== 'global') continue;
       const scope = ev.context?.workId ?? 'global';
       const tokens = extractTopicTokens(ev.body ?? '');
-      if (seenTopicSets.some((s) => (s.scope === scope || s.scope === 'global' || scope === 'global') && hasTopicOverlap(s.tokens, tokens))) continue;
+      if (seenTopicSets.some((s) => (s.scope === scope || s.scope === 'global') && hasTopicOverlap(s.tokens, tokens))) continue;
       if (tokens.size > 0) seenTopicSets.push({ scope, tokens });
       activeDirectives.push(ev);
       if (recentUnextractedEvents.length < 16) recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
@@ -175,11 +171,19 @@ export class MemoryQueryEngine {
       throw new MemoryError('FORBIDDEN', 'memory_reflect requires supervisor-reader, mutator, or admin role', 403);
     }
     const maxChars = Math.max(100, Math.min(16_000, Math.trunc(req.maxChars ?? 2000)));
+    const limit = Math.max(1, Math.min(20, Math.trunc(req.limit ?? 8)));
+    const state = this.store.getEngineState(auth.ownerId);
+    let sidecarCandidates: SidecarCandidate[] = [];
+    let sidecarFailed = false;
+    if (sidecar && state.engineStatus !== 'quarantined' && state.engineStatus !== 'offline') {
+      try {
+        sidecarCandidates = await sidecar.recall(auth.ownerId, req.query, Math.max(10, limit * 3));
+      } catch { sidecarFailed = true; }
+    }
     const recalled = this.recall({
       query: req.query, workHint: req.workHint, asOf: req.asOf, knownAt: req.knownAt,
-      limit: Math.max(1, Math.min(20, Math.trunc(req.limit ?? 8))), maxChars,
-      includePlaybookHistory: req.includePlaybookHistory,
-    }, auth);
+      limit, maxChars, includePlaybookHistory: req.includePlaybookHistory,
+    }, auth, sidecarCandidates, { sidecarFailed });
     const allowedIds = new Set<string>([...recalled.items.map((i) => i.id), ...recalled.recentUnextractedEvents.map((i) => i.id)]);
     let summary = synthesizeLocalReflection(recalled.items, recalled.recentUnextractedEvents, maxChars);
     let degraded = recalled.degraded;
