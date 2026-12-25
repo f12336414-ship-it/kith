@@ -491,3 +491,70 @@ test('Job worker monotonic watermarks, dead-letter isolation, and Hindsight resi
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('POST /v1/admin/rebuild-sidecar enforces admin role, handles disabled sidecar, and rebuilds live daemon bank', async () => {
+  const dirNoSc = tmpDir('kith-mem-rebuild-nosc-');
+  const dirSc = tmpDir('kith-mem-rebuild-sc-');
+  const mock = startMockHindsight();
+  await new Promise((r) => mock.server.listen(0, '127.0.0.1', r));
+  const mockUrl = `http://127.0.0.1:${mock.server.address().port}`;
+  const owner = 'owner_rebuild_http';
+  let daemonNoSc = null;
+  let daemonSc = null;
+  try {
+    daemonNoSc = await startMemoryDaemon({ dataDir: dirNoSc, port: 0, pollIntervalMs: 5000, registerSignalHandlers: false });
+    const noScSup = daemonNoSc.authStore.issueToken({ ownerId: owner, role: 'supervisor-reader' }).token;
+    const noScAdmin = daemonNoSc.authStore.issueToken({ ownerId: owner, role: 'admin' }).token;
+
+    const r403NoSc = await fetch(`${daemonNoSc.url}/v1/admin/rebuild-sidecar`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${noScSup}` },
+    });
+    assert.equal(r403NoSc.status, 403);
+
+    const r400NoSc = await fetch(`${daemonNoSc.url}/v1/admin/rebuild-sidecar`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${noScAdmin}` },
+    });
+    assert.equal(r400NoSc.status, 400);
+    const b400 = await r400NoSc.json();
+    assert.equal(b400.code, 'SIDECAR_DISABLED');
+    await daemonNoSc.stop();
+    daemonNoSc = null;
+
+    daemonSc = await startMemoryDaemon({ dataDir: dirSc, port: 0, sidecarUrl: mockUrl, pollIntervalMs: 5000, registerSignalHandlers: false });
+    const supTok = daemonSc.authStore.issueToken({ ownerId: owner, role: 'supervisor-reader' }).token;
+    const adminTok = daemonSc.authStore.issueToken({ ownerId: owner, role: 'admin' }).token;
+    daemonSc.store.appendEvents(owner, 'kith_1', [
+      { sourceEventId: 'rb:1', kind: 'chat.user', actor: 'user', body: '管理员重建测试事件', occurredAt: '2026-12-25T15:00:00Z' },
+    ]);
+
+    const r403 = await fetch(`${daemonSc.url}/v1/admin/rebuild-sidecar`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${supTok}` },
+    });
+    assert.equal(r403.status, 403);
+
+    const r200 = await fetch(`${daemonSc.url}/v1/admin/rebuild-sidecar`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminTok}` },
+    });
+    assert.equal(r200.status, 200);
+    const b200 = await r200.json();
+    assert.equal(b200.ok, true);
+    assert.ok(b200.rebuiltCount >= 1);
+    assert.equal(b200.engineStatus, 'ok');
+    assert.equal(mock.getBankDeleteCount(), 1);
+
+    const health = await (await fetch(`${daemonSc.url}/v1/health`, { headers: { Authorization: `Bearer ${supTok}` } })).json();
+    assert.equal(health.engineStatus, 'ok');
+    assert.equal(health.indexLagSeq, 0);
+    assert.equal(health.indexedThrough, health.committedSeq);
+  } finally {
+    try { if (daemonNoSc) await daemonNoSc.stop(); } catch {}
+    try { if (daemonSc) await daemonSc.stop(); } catch {}
+    await new Promise((r) => mock.server.close(r));
+    fs.rmSync(dirNoSc, { recursive: true, force: true });
+    fs.rmSync(dirSc, { recursive: true, force: true });
+  }
+});

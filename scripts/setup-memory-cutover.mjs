@@ -30,9 +30,11 @@ Options:
   --source <id>        Source ID (default: settings.memoryService.sourceId or kith_local)
   --plist-path <path>  LaunchAgent plist path (default: ~/Library/LaunchAgents/com.kith.memory.plist)
   --log-path <path>    Daemon stdout/stderr log path (default: ~/Library/Logs/kith-memory.log)
-  --root-dir <dir>     Kith repo root for LaunchAgent WorkingDirectory
-  --node-bin <path>    Node 24 binary path
-  -h, --help           Show help
+  --root-dir <dir>           Kith repo root for LaunchAgent WorkingDirectory
+  --node-bin <path>          Node 24 binary path
+  --sidecar-url <url>        Optional sidecar engine URL (e.g. http://127.0.0.1:8888)
+  --sidecar-timeout-ms <ms>  Optional sidecar HTTP timeout in ms (>= 50)
+  -h, --help                 Show help
 `);
 }
 
@@ -48,6 +50,8 @@ function parseArgs(argv) {
     logPath: path.join(os.homedir(), 'Library', 'Logs', 'kith-memory.log'),
     rootDir: DEFAULT_ROOT_DIR,
     nodeBin: fs.existsSync(DEFAULT_LIVE_NODE) ? DEFAULT_LIVE_NODE : process.execPath,
+    sidecarUrl: undefined,
+    sidecarTimeoutMs: undefined,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -70,6 +74,15 @@ function parseArgs(argv) {
     else if (arg === '--log-path') opts.logPath = path.resolve(next());
     else if (arg === '--root-dir') opts.rootDir = path.resolve(next());
     else if (arg === '--node-bin') opts.nodeBin = path.resolve(next());
+    else if (arg === '--sidecar-url') {
+      const u = next().trim();
+      if (!/^https?:\/\/.+/.test(u)) throw new Error(`Invalid sidecar URL: ${u}`);
+      opts.sidecarUrl = u;
+    } else if (arg === '--sidecar-timeout-ms') {
+      const ms = Number(next());
+      if (!Number.isInteger(ms) || ms < 50) throw new Error(`Invalid sidecar timeout ms: ${ms}`);
+      opts.sidecarTimeoutMs = ms;
+    }
     else throw new Error(`Unknown option: ${arg}`);
   }
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -165,9 +178,12 @@ function authMatches(auth, spec, ownerId) {
   return true;
 }
 
-function renderLaunchdPlist({ nodeBin, rootDir, memoryDir, port, logPath }) {
+function renderLaunchdPlist({ nodeBin, rootDir, memoryDir, port, logPath, sidecarUrl, sidecarTimeoutMs }) {
   const nodeDir = path.dirname(nodeBin);
   const envPath = `${nodeDir}:/opt/homebrew/bin:/usr/local/bin:${os.homedir()}/.local/bin:${os.homedir()}/.orbstack/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
+  const sidecarArgs = sidecarUrl
+    ? `\n    <string>--sidecar-url</string>\n    <string>${xmlEscape(sidecarUrl)}</string>${sidecarTimeoutMs !== undefined ? `\n    <string>--sidecar-timeout-ms</string>\n    <string>${xmlEscape(sidecarTimeoutMs)}</string>` : ''}`
+    : '';
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -183,7 +199,7 @@ function renderLaunchdPlist({ nodeBin, rootDir, memoryDir, port, logPath }) {
     <string>--data-dir</string>
     <string>${xmlEscape(memoryDir)}</string>
     <string>--port</string>
-    <string>${xmlEscape(port)}</string>
+    <string>${xmlEscape(port)}</string>${sidecarArgs}
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -330,6 +346,8 @@ async function main() {
     memoryDir: opts.memoryDir,
     port: opts.port,
     logPath: opts.logPath,
+    sidecarUrl: opts.sidecarUrl,
+    sidecarTimeoutMs: opts.sidecarTimeoutMs,
   });
   atomicWriteFile(opts.plistPath, plistXml, 0o644);
 
@@ -351,6 +369,8 @@ async function main() {
     backupDir: opts.backupDir,
     plistPath: opts.plistPath,
     logPath: opts.logPath,
+    ...(opts.sidecarUrl ? { sidecarUrl: opts.sidecarUrl } : {}),
+    ...(opts.sidecarTimeoutMs !== undefined ? { sidecarTimeoutMs: opts.sidecarTimeoutMs } : {}),
     workstreamCount: workstreams.length,
     tokens: {
       issued: issuedCount,

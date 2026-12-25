@@ -178,6 +178,14 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         return;
       }
 
+      if (method === 'POST' && p === '/v1/admin/rebuild-sidecar') {
+        if (auth.role !== 'admin') throw new MemoryError('FORBIDDEN', 'admin required', 403);
+        if (!worker || !sidecar) throw new MemoryError('SIDECAR_DISABLED', 'Sidecar engine not configured', 400);
+        const r = await worker.rebuildSidecarBank(auth.ownerId);
+        sendJson(res, 200, { ok: true, ...r });
+        return;
+      }
+
       if (method === 'POST' && p === '/v1/admin/export') {
         if (auth.role !== 'admin') throw new MemoryError('FORBIDDEN', 'admin required', 403);
         const body = await readJsonBody(req);

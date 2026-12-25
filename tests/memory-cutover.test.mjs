@@ -316,12 +316,19 @@ test('setup-memory-cutover.mjs backs up DB/settings, writes 0600 tokens & plist,
   assert.equal(settingsAfter.memoryService.baseUrl, 'http://127.0.0.1:3295');
   assert.equal('cutoverLegacyCore' in settingsAfter.memoryService, false);
 
-  // Run 2 (idempotency check)
-  const out2 = execFileSync(process.execPath, args, { encoding: 'utf8' });
+  // Run 2 (idempotency check + sidecar options in plist)
+  const out2 = execFileSync(process.execPath, [...args, '--sidecar-url', 'http://127.0.0.1:8888', '--sidecar-timeout-ms', '15000'], { encoding: 'utf8' });
   const res2 = JSON.parse(out2);
   assert.equal(res2.ok, true);
   assert.equal(res2.tokens.issued, 0);
   assert.equal(res2.tokens.reused, 4);
+  assert.equal(res2.sidecarUrl, 'http://127.0.0.1:8888');
+  assert.equal(res2.sidecarTimeoutMs, 15000);
+  const plist2 = fs.readFileSync(plistPath, 'utf8');
+  assert.match(plist2, /<string>--sidecar-url<\/string>/);
+  assert.match(plist2, /<string>http:\/\/127\.0\.0\.1:8888<\/string>/);
+  assert.match(plist2, /<string>--sidecar-timeout-ms<\/string>/);
+  assert.match(plist2, /<string>15000<\/string>/);
   assert.equal(fs.readFileSync(secretsPath, 'utf8'), secretsRaw);
   assert.equal(out2.includes('kms_'), false);
 });
