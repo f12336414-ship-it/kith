@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { exportTombstoneCheckpoint } from './archive-helpers.js';
 import { AuthStore } from './auth-store.js';
+import { resolveCognitionEgressPolicy } from './cognition-keys.js';
 import { OpenAICompatibleCognitionExtractor } from './cognition-llm.js';
 import { consolidateOwnerMemory, listDigests } from './cognition-synthesis.js';
 import type { CognitionMode, DigestCategory } from './cognition-types.js';
@@ -16,7 +17,7 @@ import { MemoryQueryEngine } from './query.js';
 import { createMemoryHttpServer } from './server.js';
 import { HindsightHttpAdapter, type SidecarEngineAdapter } from './sidecar.js';
 import { MemoryCoreStore } from './store.js';
-import { MemoryError } from './types.js';
+import { MemoryError, type Sensitivity } from './types.js';
 
 export interface MemoryDaemonOptions {
   dataDir: string;
@@ -34,6 +35,8 @@ export interface MemoryDaemonOptions {
   cognitionApiKey?: string;
   cognitionMode?: CognitionMode;
   cognitionTimeoutMs?: number;
+  cognitionEgressPolicy?: EngineEgressPolicy;
+  cognitionAllowedSensitivities?: Sensitivity[];
   disableAutoExtract?: boolean;
   pollIntervalMs?: number;
   registerSignalHandlers?: boolean;
@@ -121,17 +124,30 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
 
     const extractor = opts.disableAutoExtract ? undefined : (opts.extractor ?? new RuleBasedMemoryExtractor());
     const cogMode = opts.cognitionMode ?? 'shadow';
-    const cognition = (!opts.disableAutoExtract && opts.cognitionUrl && opts.cognitionModel && cogMode !== 'rule_only')
+    const cognitionEgressPolicy = (!opts.disableAutoExtract && opts.cognitionUrl && opts.cognitionModel && cogMode !== 'rule_only')
+      ? resolveCognitionEgressPolicy(opts.cognitionUrl, opts.cognitionEgressPolicy, opts.cognitionAllowedSensitivities)
+      : undefined;
+    const cognition = cognitionEgressPolicy
       ? {
           extractor: new OpenAICompatibleCognitionExtractor({
-            baseUrl: opts.cognitionUrl,
-            model: opts.cognitionModel,
+            baseUrl: opts.cognitionUrl!,
+            model: opts.cognitionModel!,
             apiKey: opts.cognitionApiKey,
             timeoutMs: opts.cognitionTimeoutMs,
           }),
           mode: cogMode,
+          egressPolicy: cognitionEgressPolicy,
         }
       : undefined;
+    const cognitionStatus = {
+      configured: Boolean(cognition),
+      mode: cognition ? cogMode : ('rule_only' as CognitionMode),
+      ...(cognition ? {
+        model: opts.cognitionModel!,
+        trustZone: cognitionEgressPolicy!.trustZone,
+        allowedSensitivities: [...cognitionEgressPolicy!.allowedSensitivities],
+      } : {}),
+    };
     worker = new MemoryJobWorker({
       store,
       sidecar,
@@ -152,6 +168,7 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
       authStore,
       sidecar,
       worker,
+      cognitionStatus,
       onForget: () => { backupTombstones(); },
       onConsolidate: (ownerId) => consolidateOwnerMemory(store!, ownerId),
       onListDigests: (ownerId, category) => {

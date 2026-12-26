@@ -1,16 +1,10 @@
 import { isEligibleForCognition, runPendingCognitionJobs } from './cognition-job-runner.js';
 import type { OpenAICompatibleCognitionExtractor } from './cognition-llm.js';
 import type { CognitionMode } from './cognition-types.js';
+import type { EngineEgressPolicy } from './egress-policy.js';
 import { commitEventExtractionInTx } from './extractor-consolidate.js';
 import type { MemoryExtractorAdapter } from './extractor.js';
-import {
-  claimJobBatch,
-  finalizeRebuildState,
-  type JobRow,
-  markJobFailedRecord,
-  processSidecarJob,
-  streamRebuildSidecar,
-} from './job-worker-helpers.js';
+import { claimJobBatch, finalizeRebuildState, type JobRow, markJobFailedRecord, processSidecarJob, streamRebuildSidecar } from './job-worker-helpers.js';
 import type { SidecarEngineAdapter } from './sidecar.js';
 import { mapEventRow, type MemoryCoreStore } from './store.js';
 import { MemoryError } from './types.js';
@@ -21,7 +15,7 @@ export interface JobWorkerOptions {
   store: MemoryCoreStore;
   sidecar?: SidecarEngineAdapter;
   extractor?: MemoryExtractorAdapter;
-  cognition?: { extractor: OpenAICompatibleCognitionExtractor; mode: CognitionMode };
+  cognition?: { extractor: OpenAICompatibleCognitionExtractor; mode: CognitionMode; egressPolicy?: EngineEgressPolicy };
   pollIntervalMs?: number;
   batchSize?: number;
   leaseMs?: number;
@@ -48,7 +42,7 @@ export class MemoryJobWorker {
   private readonly store: MemoryCoreStore;
   private readonly sidecar?: SidecarEngineAdapter;
   private readonly extractor?: MemoryExtractorAdapter;
-  private readonly cognition?: { extractor: OpenAICompatibleCognitionExtractor; mode: CognitionMode };
+  private readonly cognition?: { extractor: OpenAICompatibleCognitionExtractor; mode: CognitionMode; egressPolicy?: EngineEgressPolicy };
   private readonly pollIntervalMs: number;
   private readonly batchSize: number;
   private readonly leaseMs: number;
@@ -242,6 +236,7 @@ export class MemoryJobWorker {
     return runPendingCognitionJobs(this.store, {
       extractor: this.cognition.extractor,
       mode: this.cognition.mode,
+      egressPolicy: this.cognition.egressPolicy,
       leaseMs: this.leaseMs,
       batchSize: this.batchSize,
       maxAttempts: this.maxAttempts,

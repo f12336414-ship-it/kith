@@ -1,3 +1,4 @@
+import { loadSecretFromEnvFile, parseSensitivitiesCsv } from './cognition-keys.js';
 import type { CognitionMode } from './cognition-types.js';
 import { startMemoryDaemon } from './daemon.js';
 
@@ -28,14 +29,21 @@ async function main(): Promise<void> {
   const port = parseIntFlag(flagValue(args, '--port') ?? process.env.MEMORY_PORT, 3195);
   const tokensFile = flagValue(args, '--tokens-file') ?? process.env.MEMORY_TOKENS_FILE;
   const tombstoneBackupPath = flagValue(args, '--tombstone-backup') ?? process.env.MEMORY_TOMBSTONE_BACKUP;
+  const secretsFile = flagValue(args, '--secrets-file') ?? process.env.MEMORY_SECRETS_FILE;
   const sidecarUrl = flagValue(args, '--sidecar-url') ?? process.env.MEMORY_SIDECAR_URL;
-  const sidecarApiKey = flagValue(args, '--sidecar-api-key') ?? process.env.MEMORY_SIDECAR_API_KEY;
+  const sidecarApiKey = process.env.MEMORY_SIDECAR_API_KEY
+    ?? flagValue(args, '--sidecar-api-key')
+    ?? (secretsFile ? loadSecretFromEnvFile(secretsFile, 'MEMORY_SIDECAR_API_KEY') : undefined);
   const sidecarTimeoutRaw = flagValue(args, '--sidecar-timeout-ms') ?? process.env.MEMORY_SIDECAR_TIMEOUT_MS;
   const cognitionUrl = flagValue(args, '--cognition-url') ?? process.env.MEMORY_COGNITION_BASE_URL;
   const cognitionModel = flagValue(args, '--cognition-model') ?? process.env.MEMORY_COGNITION_MODEL;
-  const cognitionApiKey = process.env.MEMORY_COGNITION_API_KEY;
+  const cognitionApiKey = process.env.MEMORY_COGNITION_API_KEY
+    ?? (secretsFile ? loadSecretFromEnvFile(secretsFile, 'MEMORY_COGNITION_API_KEY') : undefined);
   const cognitionMode = parseCognitionMode(flagValue(args, '--cognition-mode') ?? process.env.MEMORY_COGNITION_MODE);
   const cognitionTimeoutRaw = flagValue(args, '--cognition-timeout-ms') ?? process.env.MEMORY_COGNITION_TIMEOUT_MS;
+  const cognitionAllowedSensitivities = parseSensitivitiesCsv(
+    flagValue(args, '--cognition-allow-sensitivities') ?? process.env.MEMORY_COGNITION_ALLOW_SENSITIVITIES
+  );
   const pollRaw = flagValue(args, '--poll-ms') ?? process.env.MEMORY_POLL_MS;
 
   const daemon = await startMemoryDaemon({
@@ -51,6 +59,7 @@ async function main(): Promise<void> {
     cognitionApiKey,
     cognitionMode,
     cognitionTimeoutMs: cognitionTimeoutRaw ? parseIntFlag(cognitionTimeoutRaw, 15_000) : undefined,
+    cognitionAllowedSensitivities,
     pollIntervalMs: pollRaw ? parseIntFlag(pollRaw, 250) : undefined,
     registerSignalHandlers: true,
   });

@@ -2,6 +2,11 @@ import {
   extractTargetObject,
   isNonCommittedStatement,
 } from './cognition-classifier.js';
+import {
+  type ActiveKeyHint,
+  loadActiveSubjectKeyHints,
+  normalizeCognitionSubjectKey,
+} from './cognition-keys.js';
 import type {
   CognitionMetadata,
   CognitionMode,
@@ -33,6 +38,8 @@ const COGNITION_SYSTEM_PROMPT = [
   '{"items":[{"kind":"fact|preference|decision|viewpoint|goal","subjectKey":"...","subject":"...","value":"...","appliesTo":"global|workId","targetObject":"optional","rationale":"optional","evidenceQuote":"exact verbatim span from body","modality":"committed|hypothetical|question|quoted|tentative|rejected","replacesMention":"optional"}]}',
   'Rules:',
   '- Do NOT extract rules, permissions, or approval policies.',
+  '- subjectKey MUST follow "<kind>:<snake_case_topic>:<appliesTo>" using lowercase letters, digits, underscores, and colons only (never "-", "/", or ".").',
+  '- If existingKeys contains a matching topic for the same kind and appliesTo (update, refinement, or reversal), you MUST reuse that exact subjectKey.',
   '- Mark hypotheticals, questions, quotes, tentative thoughts, and rejected options with their true modality (never committed).',
   '- evidenceQuote MUST be copied verbatim from the user event body.',
   '- Return {"items":[]} for transient chatter.',
@@ -55,12 +62,17 @@ export class OpenAICompatibleCognitionExtractor implements MemoryExtractorAdapte
     this.fetchImpl = opts.fetchImpl ?? fetch;
   }
 
-  async extract(event: EventRecord): Promise<ExtractedMemoryCandidate[]> {
+  async extract(event: EventRecord, opts?: Partial<MemoryExtractorContext> & { existingKeys?: readonly ActiveKeyHint[] }): Promise<ExtractedMemoryCandidate[]> {
     if (event.deletedAt || !event.body?.trim() || event.kind.startsWith('playbook_')) return [];
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
+    const existingKeys = opts?.existingKeys?.slice(0, 30) ?? [];
+    const userPayload: Record<string, unknown> = {
+      kind: event.kind, actor: event.actor, workId: event.context?.workId ?? 'global', body: event.body,
+      ...(existingKeys.length > 0 ? { existingKeys } : {}),
+    };
     try {
       const res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
         method: 'POST',
@@ -72,7 +84,7 @@ export class OpenAICompatibleCognitionExtractor implements MemoryExtractorAdapte
           response_format: { type: 'json_object' },
           messages: [
             { role: 'system', content: COGNITION_SYSTEM_PROMPT },
-            { role: 'user', content: JSON.stringify({ kind: event.kind, actor: event.actor, workId: event.context?.workId ?? 'global', body: event.body }) },
+            { role: 'user', content: JSON.stringify(userPayload) },
           ],
         }),
       });
@@ -105,11 +117,16 @@ export class OpenAICompatibleCognitionExtractor implements MemoryExtractorAdapte
           ...(typeof r.replacesMention === 'string' && r.replacesMention.trim() ? { replacesMention: r.replacesMention.trim().slice(0, 80) } : {}),
           verificationStatus: 'shadow',
         };
+        const subject = r.subject.trim().slice(0, 120);
+        const value = r.value.trim().slice(0, 500);
+        const subjectKey = normalizeCognitionSubjectKey({
+          rawKey: r.subjectKey, kind: rawKind as MemoryCandidateKind, appliesTo, subject, value, existingKeys,
+        });
         out.push({
           kind: rawKind as MemoryCandidateKind,
-          subjectKey: r.subjectKey.trim(),
-          subject: r.subject.trim().slice(0, 120),
-          value: r.value.trim().slice(0, 500),
+          subjectKey,
+          subject,
+          value,
           appliesTo,
           basis: 'model_inferred',
           generatorVersion: this.version,
@@ -165,7 +182,8 @@ export class HybridMemoryExtractor implements MemoryExtractorAdapter {
 
     let llmCandidates: ExtractedMemoryCandidate[];
     try {
-      llmCandidates = await this.cognition.extract(event);
+      const existingKeys = loadActiveSubjectKeyHints(ctx.store, ctx.ownerId, event.context?.workId);
+      llmCandidates = await this.cognition.extract(event, { existingKeys });
       this.pendingErrors.delete(event.eventId);
     } catch (err) {
       // Pure extractor: buffer failure so commitEventExtractionInTx logs only if source is still live.

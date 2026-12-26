@@ -5,7 +5,7 @@ import { listApplicableActiveConstraints } from './constraints.js';
 import type { MemoryJobWorker } from './job-worker.js';
 import { buildMcpTools, McpParamError } from './mcp-tools.js';
 import type { MemoryQueryEngine } from './query.js';
-import { handleAuxiliaryRoute, readJsonBody, sendJson } from './server-routes.js';
+import { type CognitionHealthStatus, handleAuxiliaryRoute, readJsonBody, sendJson } from './server-routes.js';
 import { type SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
 import { type ArtifactInput, type AuthContext, type EventInput, type ForgetResult, MemoryError } from './types.js';
@@ -52,16 +52,17 @@ export interface MemoryServerOptions {
   sidecar?: SidecarEngineAdapter;
   sidecarTelemetry?: SidecarTelemetryTracker;
   worker?: MemoryJobWorker;
+  cognitionStatus?: CognitionHealthStatus;
   onForget?: (ownerId: string, result: ForgetResult) => void | Promise<void>;
   onConsolidate?: (ownerId: string) => unknown | Promise<unknown>;
   onListDigests?: (ownerId: string, category?: string) => unknown | Promise<unknown>;
 }
 
 export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
-  const { store, query, tokens, authStore, sidecar, worker, onForget, onConsolidate, onListDigests } = opts;
+  const { store, query, tokens, authStore, sidecar, worker, cognitionStatus, onForget, onConsolidate, onListDigests } = opts;
   const sidecarTelemetry = opts.sidecarTelemetry ?? new SidecarTelemetryTracker(Boolean(sidecar));
   const mcpTools = buildMcpTools({ store, query, sidecar, sidecarTelemetry, onForget });
-  const auxDeps = { store, sidecar, sidecarTelemetry, worker, onConsolidate, onListDigests };
+  const auxDeps = { store, sidecar, sidecarTelemetry, worker, cognitionStatus, onConsolidate, onListDigests };
 
   const resolveAuth = (req: http.IncomingMessage): AuthContext | null => {
     const header = req.headers.authorization;

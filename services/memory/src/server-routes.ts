@@ -1,10 +1,19 @@
 import type http from 'node:http';
 import { exportArchive, verifyArchive } from './archive.js';
 import type { IdentityInput, IdentityKind, IdentityStatus } from './identities.js';
+import type { CognitionMode } from './cognition-types.js';
 import type { MemoryJobWorker } from './job-worker.js';
 import type { SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
-import { type AuthContext, MemoryError } from './types.js';
+import { type AuthContext, MemoryError, type Sensitivity } from './types.js';
+
+export interface CognitionHealthStatus {
+  configured: boolean;
+  mode: CognitionMode;
+  model?: string;
+  trustZone?: 'local' | 'cloud';
+  allowedSensitivities?: Sensitivity[];
+}
 
 export function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body);
@@ -51,6 +60,7 @@ export interface AuxiliaryRouteDeps {
   sidecar?: SidecarEngineAdapter;
   sidecarTelemetry: SidecarTelemetryTracker;
   worker?: MemoryJobWorker;
+  cognitionStatus?: CognitionHealthStatus;
   onConsolidate?: (ownerId: string) => unknown | Promise<unknown>;
   onListDigests?: (ownerId: string, category?: string) => unknown | Promise<unknown>;
 }
@@ -80,6 +90,7 @@ export async function handleAuxiliaryRoute(
         configured: Boolean(sidecar),
         ...telemetry,
       },
+      ...(deps.cognitionStatus ? { cognition: deps.cognitionStatus } : {}),
     });
     return true;
   }
