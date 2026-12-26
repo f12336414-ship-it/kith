@@ -9,6 +9,7 @@ import { AuthStore } from './auth-store.js';
 import { OpenAICompatibleCognitionExtractor } from './cognition-llm.js';
 import { consolidateOwnerMemory, listDigests } from './cognition-synthesis.js';
 import type { CognitionMode, DigestCategory } from './cognition-types.js';
+import type { EngineEgressPolicy } from './egress-policy.js';
 import { type MemoryExtractorAdapter, RuleBasedMemoryExtractor } from './extractor.js';
 import { MemoryJobWorker } from './job-worker.js';
 import { MemoryQueryEngine } from './query.js';
@@ -26,6 +27,7 @@ export interface MemoryDaemonOptions {
   sidecarUrl?: string;
   sidecarApiKey?: string;
   sidecarTimeoutMs?: number;
+  sidecarEgressPolicy?: EngineEgressPolicy;
   extractor?: MemoryExtractorAdapter;
   cognitionUrl?: string;
   cognitionModel?: string;
@@ -113,6 +115,7 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
           baseUrl: opts.sidecarUrl,
           apiKey: opts.sidecarApiKey,
           timeoutMs: opts.sidecarTimeoutMs,
+          egressPolicy: opts.sidecarEgressPolicy,
         })
       : undefined);
 

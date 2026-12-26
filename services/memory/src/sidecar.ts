@@ -1,25 +1,22 @@
-import { MemoryError, type SidecarCandidate } from './types.js';
+import { DEFAULT_LOCAL_EGRESS_POLICY, type EngineEgressPolicy } from './egress-policy.js';
+import { MemoryError, type Sensitivity, type SidecarCandidate } from './types.js';
 
-export interface SidecarIngestItem {
-  targetKind: 'event' | 'memory';
-  targetId: string;
-  revision?: number;
-  text: string;
-  occurredAt?: string;
-  workId?: string;
-  metadata?: Record<string, unknown>;
+export interface EngineCapabilities {
+  lexical?: boolean; vector?: boolean; graph?: boolean;
+  temporal?: boolean; reflect?: boolean; extract?: boolean;
 }
 
+export interface SidecarIngestItem {
+  targetKind: 'event' | 'memory'; targetId: string; revision?: number; text: string;
+  occurredAt?: string; workId?: string; sensitivity?: Sensitivity; metadata?: Record<string, unknown>;
+}
 export interface SidecarReflectResult { text: string; citedIds: string[]; }
 export interface SidecarRemovalVerification { clean: boolean; residualIds: string[]; detail?: string; }
 export interface SidecarCallOptions { signal?: AbortSignal; timeoutMs?: number; }
 export type SidecarCallStatus = 'ok' | 'timeout' | 'error' | 'disabled' | 'quarantined';
 export interface SidecarTelemetrySnapshot {
-  status: SidecarCallStatus;
-  lastSuccessAt: string | null;
-  lastErrorAt: string | null;
-  lastError: string | null;
-  lastLatencyMs: number | null;
+  status: SidecarCallStatus; lastSuccessAt: string | null; lastErrorAt: string | null;
+  lastError: string | null; lastLatencyMs: number | null;
 }
 
 export class SidecarTelemetryTracker {
@@ -48,6 +45,10 @@ export class SidecarTelemetryTracker {
 
 export interface SidecarEngineAdapter {
   readonly name: string;
+  capabilities?: EngineCapabilities;
+  egressPolicy?: EngineEgressPolicy;
+  clearBank?(ownerId: string): Promise<void>;
+  ingestBatch?(ownerId: string, items: readonly SidecarIngestItem[]): Promise<{ count: number }>;
   ingest(ownerId: string, item: SidecarIngestItem): Promise<{ docId: string }>;
   recall(ownerId: string, query: string, limit?: number, opts?: SidecarCallOptions): Promise<SidecarCandidate[]>;
   reflect(ownerId: string, query: string, maxChars?: number, opts?: SidecarCallOptions): Promise<SidecarReflectResult | null>;
@@ -64,11 +65,9 @@ export class SidecarError extends MemoryError {
 }
 
 export interface HindsightAdapterOptions {
-  baseUrl: string;
-  apiKey?: string;
-  timeoutMs?: number;
-  bankIdForOwner?: (ownerId: string) => string;
-  fetchImpl?: typeof fetch;
+  baseUrl: string; apiKey?: string; timeoutMs?: number;
+  bankIdForOwner?: (ownerId: string) => string; fetchImpl?: typeof fetch;
+  capabilities?: EngineCapabilities; egressPolicy?: EngineEgressPolicy;
 }
 
 export function sidecarDocId(targetKind: 'event' | 'memory', targetId: string, revision?: number): string {
@@ -165,8 +164,14 @@ function itemReferencesTarget(item: Record<string, unknown>, targetKind: 'event'
     || refs.some((r) => r === docId || r === targetId || r === baseDocId) || text.includes(docId) || text.includes(targetId);
 }
 
+const DEFAULT_HINDSIGHT_CAPS: EngineCapabilities = Object.freeze({
+  lexical: true, vector: true, graph: true, temporal: true, reflect: true, extract: true,
+});
+
 export class HindsightHttpAdapter implements SidecarEngineAdapter {
   readonly name = 'hindsight-http';
+  readonly capabilities: EngineCapabilities;
+  readonly egressPolicy: EngineEgressPolicy;
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly apiKey?: string;
@@ -179,6 +184,8 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
     this.apiKey = opts.apiKey;
     this.bankIdForOwner = opts.bankIdForOwner ?? ((ownerId) => encodeURIComponent(ownerId));
     this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.capabilities = opts.capabilities ?? DEFAULT_HINDSIGHT_CAPS;
+    this.egressPolicy = opts.egressPolicy ?? DEFAULT_LOCAL_EGRESS_POLICY;
   }
 
   private bankPath(ownerId: string): string {
@@ -206,18 +213,30 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
     } finally { clearTimeout(timer); }
   }
 
-  async ingest(ownerId: string, item: SidecarIngestItem): Promise<{ docId: string }> {
+  private toHindsightItem(ownerId: string, item: SidecarIngestItem) {
     const docId = sidecarDocId(item.targetKind, item.targetId, item.revision);
-    await this.request('POST', `${this.bankPath(ownerId)}/memories`, {
-      items: [{
+    return {
+      docId,
+      payload: {
         document_id: docId, content: item.text, timestamp: item.occurredAt,
         metadata: stringifyMetadata({
           ...(item.metadata ?? {}), owner_id: ownerId, target_kind: item.targetKind, target_id: item.targetId,
           ...(item.revision !== undefined ? { revision: item.revision } : {}),
           ...(item.workId ? { work_id: item.workId } : {}),
+          ...(item.sensitivity ? { sensitivity: item.sensitivity } : {}),
         }),
-      }],
-    });
+      },
+    };
+  }
+  async clearBank(ownerId: string): Promise<void> { await this.request('DELETE', this.bankPath(ownerId), undefined, true); }
+  async ingestBatch(ownerId: string, items: readonly SidecarIngestItem[]): Promise<{ count: number }> {
+    if (items.length === 0) return { count: 0 };
+    await this.request('POST', `${this.bankPath(ownerId)}/memories`, { items: items.map((it) => this.toHindsightItem(ownerId, it).payload) });
+    return { count: items.length };
+  }
+  async ingest(ownerId: string, item: SidecarIngestItem): Promise<{ docId: string }> {
+    const { docId, payload } = this.toHindsightItem(ownerId, item);
+    await this.request('POST', `${this.bankPath(ownerId)}/memories`, { items: [payload] });
     return { docId };
   }
 
@@ -268,9 +287,8 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
   }
 
   async rebuildBank(ownerId: string, items: readonly SidecarIngestItem[]): Promise<{ rebuiltCount: number }> {
-    await this.request('DELETE', this.bankPath(ownerId), undefined, true);
-    let rebuiltCount = 0;
-    for (const item of items) { await this.ingest(ownerId, item); rebuiltCount += 1; }
-    return { rebuiltCount };
+    await this.clearBank(ownerId);
+    const { count } = await this.ingestBatch(ownerId, items);
+    return { rebuiltCount: count };
   }
 }

@@ -1,3 +1,5 @@
+import { scanRebuildBatches } from './change-stream.js';
+import { DEFAULT_LOCAL_EGRESS_POLICY, evaluateEgress } from './egress-policy.js';
 import type { SidecarEngineAdapter, SidecarIngestItem } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
 
@@ -123,19 +125,23 @@ export async function processSidecarJob(
     }
     return 'done';
   }
+  const policy = sidecar.egressPolicy ?? DEFAULT_LOCAL_EGRESS_POLICY;
   if (job.action === 'index_event') {
     const ev = store.getEventById(ownerId, job.target_id);
     if (!ev || ev.deletedAt || !ev.body) {
       await sidecar.remove(ownerId, 'event', job.target_id);
       return 'done';
     }
+    const decision = evaluateEgress(policy, { sensitivity: ev.sensitivity, scope: ev.context?.workId ?? null, deleted: false });
+    if (!decision.allowed) return 'done';
     await sidecar.ingest(ownerId, {
       targetKind: 'event',
       targetId: ev.eventId,
       text: ev.body,
       occurredAt: ev.occurredAt,
       workId: ev.context?.workId,
-      metadata: { kind: ev.kind, actor: ev.actor, seq: ev.seq },
+      sensitivity: ev.sensitivity,
+      metadata: { kind: ev.kind, actor: ev.actor, seq: ev.seq, sensitivity: ev.sensitivity },
     });
     return 'done';
   }
@@ -145,6 +151,8 @@ export async function processSidecarJob(
       await sidecar.remove(ownerId, 'memory', job.target_id, job.revision ?? undefined);
       return 'done';
     }
+    const decision = evaluateEgress(policy, { sensitivity: mem.sensitivity, scope: mem.appliesTo, deleted: false });
+    if (!decision.allowed) return 'done';
     if (job.action === 'regenerate_memory') {
       await sidecar.remove(ownerId, 'memory', mem.memoryId, mem.revision);
     }
@@ -155,49 +163,47 @@ export async function processSidecarJob(
       text: `${mem.subject}: ${mem.value}`,
       occurredAt: mem.validFrom,
       workId: mem.appliesTo,
-      metadata: { kind: mem.kind, basis: mem.basis, seq: mem.seq, source_event_ids: mem.sourceEventIds },
+      sensitivity: mem.sensitivity,
+      metadata: { kind: mem.kind, basis: mem.basis, seq: mem.seq, sensitivity: mem.sensitivity, source_event_ids: mem.sourceEventIds },
     });
   }
   return 'done';
 }
 
-export function collectRebuildItems(
+export async function streamRebuildSidecar(
   store: MemoryCoreStore,
+  sidecar: SidecarEngineAdapter,
   ownerId: string,
-  snapshotSeq: number
-): SidecarIngestItem[] {
+  snapshotSeq: number,
+  batchSize = 200
+): Promise<{ rebuiltCount: number }> {
+  const policy = sidecar.egressPolicy ?? DEFAULT_LOCAL_EGRESS_POLICY;
+  if (sidecar.clearBank) {
+    await sidecar.clearBank(ownerId);
+    let rebuiltCount = 0;
+    for (const rawBatch of scanRebuildBatches(store, ownerId, snapshotSeq, batchSize)) {
+      const allowed: SidecarIngestItem[] = rawBatch.filter((it) =>
+        evaluateEgress(policy, { sensitivity: it.sensitivity, scope: it.workId ?? null, deleted: false }).allowed
+      );
+      if (allowed.length === 0) continue;
+      if (sidecar.ingestBatch) {
+        const res = await sidecar.ingestBatch(ownerId, allowed);
+        rebuiltCount += res.count;
+      } else {
+        for (const it of allowed) { await sidecar.ingest(ownerId, it); rebuiltCount += 1; }
+      }
+    }
+    return { rebuiltCount };
+  }
   const items: SidecarIngestItem[] = [];
-  const eventRows = store.db.prepare(
-    `SELECT e.event_id, e.body, e.occurred_at, e.kind, e.actor, e.seq, c.work_id
-     FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
-     WHERE e.owner_id = ? AND e.seq <= ? AND e.deleted_at IS NULL AND e.body IS NOT NULL
-     ORDER BY e.seq ASC`
-  ).all(ownerId, snapshotSeq) as Array<Record<string, unknown>>;
-  for (const r of eventRows) {
-    items.push({
-      targetKind: 'event',
-      targetId: String(r.event_id),
-      text: String(r.body),
-      occurredAt: String(r.occurred_at),
-      workId: typeof r.work_id === 'string' ? r.work_id : undefined,
-      metadata: { kind: String(r.kind), actor: String(r.actor), seq: Number(r.seq) },
-    });
+  for (const rawBatch of scanRebuildBatches(store, ownerId, snapshotSeq, batchSize)) {
+    for (const it of rawBatch) {
+      if (evaluateEgress(policy, { sensitivity: it.sensitivity, scope: it.workId ?? null, deleted: false }).allowed) {
+        items.push(it);
+      }
+    }
   }
-  const memoryRows = store.db.prepare(
-    `SELECT * FROM memories WHERE owner_id = ? AND seq <= ? AND status = 'active' ORDER BY seq ASC`
-  ).all(ownerId, snapshotSeq) as Array<Record<string, unknown>>;
-  for (const r of memoryRows) {
-    items.push({
-      targetKind: 'memory',
-      targetId: String(r.memory_id),
-      revision: Number(r.revision),
-      text: `${r.subject}: ${r.value}`,
-      occurredAt: String(r.valid_from),
-      workId: String(r.applies_to),
-      metadata: { kind: String(r.kind), basis: String(r.basis), seq: Number(r.seq), source_event_ids: JSON.parse(String(r.source_event_ids_json)) },
-    });
-  }
-  return items;
+  return sidecar.rebuildBank(ownerId, items);
 }
 
 export function finalizeRebuildState(
