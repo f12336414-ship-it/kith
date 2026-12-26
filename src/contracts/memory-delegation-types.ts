@@ -19,10 +19,12 @@ export interface MemoryDelegatedContextDto {
   parentContextId?: string | null;
   ownerId?: string;
   principalId?: string;
+  mode?: MemoryDelegationMode;
   compartment?: string | null;
+  captureOwnerId?: string | null;
   status?: string;
   createdAt?: string;
-  metadata?: Record<string, unknown>;
+  metadata?: Record<string, unknown> | null;
 }
 
 export interface MemoryDelegatedInvocationDto {
@@ -32,16 +34,18 @@ export interface MemoryDelegatedInvocationDto {
   parentInvocationId?: string | null;
   principalId?: string;
   agentLabel?: string;
+  mode?: MemoryDelegationMode;
   captureRole?: string;
   createdAt?: string;
 }
 
 export interface MemoryCaptureOwnerDto {
-  captureStreamKey?: string;
-  ownerPrincipalId?: string;
-  ownerInvocationId?: string;
-  contextId?: string;
-  claimedAt?: string;
+  captureOwnerId: string;
+  ownerId?: string;
+  streamKey: string;
+  principalId: string;
+  rootSessionId: string | null;
+  createdAt: string;
 }
 
 export interface MemoryDelegationGrantDto {

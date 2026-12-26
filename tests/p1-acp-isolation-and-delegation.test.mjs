@@ -35,6 +35,8 @@ function makeTmpDir(t, prefix) {
 
 async function startMockDelegationServer(t, options = {}) {
   const requests = [];
+  const grants = new Map();
+  const streamKeys = new Set();
   let seq = 0;
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -51,139 +53,232 @@ async function startMockDelegationServer(t, options = {}) {
 
     if (url === '/v1/contexts/open') {
       seq += 1;
+      const rootSessionId = `rs_${seq}`;
+      const streamKey = body.captureStreamKey || `${body.principalId}:${rootSessionId}`;
+      if (body.claimCapture) {
+        if (streamKeys.has(streamKey)) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Capture stream already claimed: ${streamKey}`, code: 'CAPTURE_OWNER_CONFLICT' }));
+          return;
+        }
+        streamKeys.add(streamKey);
+      }
       const grantId = `g_root_${seq}`;
+      const expiresAt = new Date(Date.now() + (body.ttlSec ?? 3600) * 1000).toISOString();
+      const grant = {
+        grantId,
+        token: `kms_g_root_secret_${seq}_tokenvalue`,
+        mode: 'root',
+        datasetId: 'ds_test',
+        epoch: 1,
+        generationId: 'gen_1',
+        rootSessionId,
+        contextId: `ctx_root_${seq}`,
+        invocationId: `inv_root_${seq}`,
+        parentGrantId: null,
+        role: 'owner',
+        allowedScopes: body.scopes ?? ['*'],
+        allowedSensitivities: body.sensitivities ?? ['public', 'private'],
+        allowedTools: body.tools ?? [],
+        canWrite: Boolean(body.canWrite),
+        canDelegate: Boolean(body.canDelegate),
+        maxDepth: body.maxDepth ?? 2,
+        expiresAt,
+        audience: 'kith-memory-service',
+      };
+      grants.set(grantId, grant);
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         context: {
-          contextId: `ctx_root_${seq}`,
-          rootSessionId: `rs_${seq}`,
+          contextId: grant.contextId,
+          rootSessionId,
           ownerId: body.ownerId || 'owner_default',
           principalId: body.principalId,
           compartment: body.compartment || 'main',
         },
         invocation: {
-          invocationId: `inv_root_${seq}`,
-          contextId: `ctx_root_${seq}`,
-          rootSessionId: `rs_${seq}`,
+          invocationId: grant.invocationId,
+          contextId: grant.contextId,
+          rootSessionId,
           principalId: body.principalId,
           agentLabel: body.agentLabel,
-          captureRole: 'owner',
+          mode: 'root',
+          captureRole: body.claimCapture ? 'owner' : 'delegate',
         },
         captureOwner: body.claimCapture
-          ? { captureStreamKey: body.captureStreamKey, ownerPrincipalId: body.principalId, ownerInvocationId: `inv_root_${seq}`, contextId: `ctx_root_${seq}` }
+          ? {
+              captureOwnerId: `co_${seq}`,
+              ownerId: body.ownerId || 'owner_default',
+              streamKey,
+              principalId: body.principalId,
+              rootSessionId,
+              createdAt: new Date().toISOString(),
+            }
           : null,
-        grant: {
-          grantId,
-          token: `kms_g_root_secret_${seq}_tokenvalue`,
-          mode: 'root',
-          datasetId: 'ds_test',
-          epoch: 1,
-          generationId: 'gen_1',
-          rootSessionId: `rs_${seq}`,
-          contextId: `ctx_root_${seq}`,
-          invocationId: `inv_root_${seq}`,
-          parentGrantId: null,
-          role: 'owner',
-          allowedScopes: body.scopes ?? ['*'],
-          allowedSensitivities: body.sensitivities ?? ['public', 'private'],
-          allowedTools: body.tools ?? [],
-          canWrite: Boolean(body.canWrite),
-          canDelegate: Boolean(body.canDelegate),
-          maxDepth: body.maxDepth ?? 2,
-          expiresAt: new Date(Date.now() + (body.ttlSec ?? 3600) * 1000).toISOString(),
-          audience: 'mcp-gateway',
-        },
+        grant,
       }));
       return;
     }
 
     if (url === '/v1/contexts/attach') {
+      const parent = grants.get(body.parentGrantId);
+      if (!parent) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Parent grant not found', code: 'PARENT_NOT_FOUND' }));
+        return;
+      }
+      if (body.contextId && body.contextId !== parent.contextId) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'contextId does not match parentGrant' }));
+        return;
+      }
+      if (body.ttlSec !== undefined) {
+        const reqExp = Date.now() + body.ttlSec * 1000;
+        if (reqExp > Date.parse(parent.expiresAt)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Requested ttlSec exceeds parent grant expiration', code: 'GRANT_ESCALATION_DENIED' }));
+          return;
+        }
+      }
+      if (Boolean(body.canWrite) && !parent.canWrite) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Cannot escalate canWrite beyond parent grant', code: 'GRANT_ESCALATION_DENIED' }));
+        return;
+      }
+      for (const tool of body.tools ?? []) {
+        if (!parent.allowedTools.includes(tool)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Tool "${tool}" exceeds parent grant policy`, code: 'GRANT_ESCALATION_DENIED' }));
+          return;
+        }
+      }
       seq += 1;
       const grantId = `g_att_${seq}`;
+      const expiresAt = body.ttlSec !== undefined
+        ? new Date(Date.now() + body.ttlSec * 1000).toISOString()
+        : parent.expiresAt;
+      const grant = {
+        grantId,
+        token: `kms_g_attached_secret_${seq}_tokenvalue`,
+        mode: 'attached',
+        datasetId: 'ds_test',
+        epoch: 1,
+        generationId: 'gen_1',
+        rootSessionId: parent.rootSessionId,
+        contextId: parent.contextId,
+        invocationId: `inv_att_${seq}`,
+        parentGrantId: parent.grantId,
+        role: 'attached',
+        allowedScopes: body.scopes ?? parent.allowedScopes,
+        allowedSensitivities: body.sensitivities ?? parent.allowedSensitivities,
+        allowedTools: body.tools ?? parent.allowedTools,
+        canWrite: Boolean(body.canWrite),
+        canDelegate: Boolean(body.canDelegate),
+        maxDepth: body.maxDepth ?? 0,
+        expiresAt,
+        audience: 'kith-memory-service',
+      };
+      grants.set(grantId, grant);
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        context: {
-          contextId: body.contextId || `ctx_att_${seq}`,
-          rootSessionId: 'rs_1',
-        },
+        context: { contextId: parent.contextId, rootSessionId: parent.rootSessionId },
         invocation: {
-          invocationId: `inv_att_${seq}`,
-          contextId: body.contextId || `ctx_att_${seq}`,
+          invocationId: grant.invocationId,
+          contextId: parent.contextId,
           parentInvocationId: body.parentInvocationId ?? null,
           principalId: body.principalId,
           agentLabel: body.agentLabel,
+          mode: 'attached',
           captureRole: 'attached',
         },
-        grant: {
-          grantId,
-          token: `kms_g_attached_secret_${seq}_tokenvalue`,
-          mode: 'attached',
-          datasetId: 'ds_test',
-          epoch: 1,
-          generationId: 'gen_1',
-          rootSessionId: 'rs_1',
-          contextId: body.contextId || `ctx_att_${seq}`,
-          invocationId: `inv_att_${seq}`,
-          parentGrantId: body.parentGrantId ?? null,
-          role: 'attached',
-          allowedScopes: body.scopes ?? ['*'],
-          allowedSensitivities: body.sensitivities ?? ['public', 'private'],
-          allowedTools: body.tools ?? [],
-          canWrite: Boolean(body.canWrite),
-          canDelegate: Boolean(body.canDelegate),
-          maxDepth: body.maxDepth ?? 0,
-          expiresAt: new Date(Date.now() + (body.ttlSec ?? 3600) * 1000).toISOString(),
-          audience: 'mcp-gateway',
-        },
+        grant,
       }));
       return;
     }
 
     if (url === '/v1/contexts/fork') {
+      const parent = grants.get(body.parentGrantId);
+      if (!parent) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Parent grant not found', code: 'PARENT_NOT_FOUND' }));
+        return;
+      }
+      if (body.parentContextId && body.parentContextId !== parent.contextId) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'parentContextId does not match parentGrant' }));
+        return;
+      }
+      if (body.ttlSec !== undefined) {
+        const reqExp = Date.now() + body.ttlSec * 1000;
+        if (reqExp > Date.parse(parent.expiresAt)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Requested ttlSec exceeds parent grant expiration', code: 'GRANT_ESCALATION_DENIED' }));
+          return;
+        }
+      }
+      if (Boolean(body.canWrite) && !parent.canWrite) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Cannot escalate canWrite beyond parent grant', code: 'GRANT_ESCALATION_DENIED' }));
+        return;
+      }
+      for (const tool of body.tools ?? []) {
+        if (!parent.allowedTools.includes(tool)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Tool "${tool}" exceeds parent grant policy`, code: 'GRANT_ESCALATION_DENIED' }));
+          return;
+        }
+      }
       seq += 1;
       const grantId = `g_fork_${seq}`;
+      const expiresAt = body.ttlSec !== undefined
+        ? new Date(Date.now() + body.ttlSec * 1000).toISOString()
+        : parent.expiresAt;
+      const grant = {
+        grantId,
+        token: `kms_g_forked_secret_${seq}_tokenvalue`,
+        mode: 'delegated',
+        datasetId: 'ds_test',
+        epoch: 1,
+        generationId: 'gen_1',
+        rootSessionId: parent.rootSessionId,
+        contextId: `ctx_fork_${seq}`,
+        invocationId: `inv_fork_${seq}`,
+        parentGrantId: parent.grantId,
+        role: 'delegate',
+        allowedScopes: body.scopes ?? [],
+        allowedSensitivities: body.sensitivities ?? ['public', 'private'],
+        allowedTools: body.tools ?? [],
+        canWrite: Boolean(body.canWrite),
+        canDelegate: Boolean(body.canDelegate),
+        maxDepth: body.maxDepth ?? 0,
+        expiresAt,
+        audience: 'kith-memory-service',
+      };
+      grants.set(grantId, grant);
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         context: {
-          contextId: `ctx_fork_${seq}`,
-          rootSessionId: 'rs_1',
-          parentContextId: body.parentContextId ?? null,
+          contextId: grant.contextId,
+          rootSessionId: parent.rootSessionId,
+          parentContextId: parent.contextId,
           compartment: body.compartment ?? null,
         },
         invocation: {
-          invocationId: `inv_fork_${seq}`,
-          contextId: `ctx_fork_${seq}`,
+          invocationId: grant.invocationId,
+          contextId: grant.contextId,
           parentInvocationId: body.parentInvocationId ?? null,
           principalId: body.principalId,
           agentLabel: body.agentLabel,
+          mode: 'delegated',
           captureRole: 'delegate',
         },
-        grant: {
-          grantId,
-          token: `kms_g_forked_secret_${seq}_tokenvalue`,
-          mode: 'forked',
-          datasetId: 'ds_test',
-          epoch: 1,
-          generationId: 'gen_1',
-          rootSessionId: 'rs_1',
-          contextId: `ctx_fork_${seq}`,
-          invocationId: `inv_fork_${seq}`,
-          parentGrantId: body.parentGrantId ?? null,
-          role: 'delegate',
-          allowedScopes: body.scopes ?? [],
-          allowedSensitivities: body.sensitivities ?? ['public', 'private'],
-          allowedTools: body.tools ?? [],
-          canWrite: Boolean(body.canWrite),
-          canDelegate: Boolean(body.canDelegate),
-          maxDepth: body.maxDepth ?? 0,
-          expiresAt: new Date(Date.now() + (body.ttlSec ?? 3600) * 1000).toISOString(),
-          audience: 'mcp-gateway',
-        },
+        grant,
       }));
       return;
     }
 
     if (url === '/v1/grants/revoke') {
+      grants.delete(body.grantId);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, grantId: body.grantId, revokedAt: new Date().toISOString() }));
       return;
@@ -396,6 +491,8 @@ test('MemoryDelegationClient + Manager: main chat open+attach, workstream fork n
   const openReq = mock.requests.find((r) => r.url === '/v1/contexts/open');
   assert.equal(openReq.auth, 'Bearer sync-secret-123');
   assert.equal(openReq.body.claimCapture, true);
+  assert.equal(openReq.body.canWrite, true);
+  assert.match(openReq.body.captureStreamKey, /^kith:chat:main:[0-9a-f-]+$/);
   assert.deepEqual(openReq.body.scopes, ['*']);
   assert.deepEqual(openReq.body.sensitivities, ['public', 'private']);
   assert.equal(openReq.body.tools.includes('memory_forget'), false);
@@ -404,8 +501,11 @@ test('MemoryDelegationClient + Manager: main chat open+attach, workstream fork n
   assert.equal(attachReq.body.parentGrantId, 'g_root_1');
   assert.equal(attachReq.body.contextId, 'ctx_root_1');
   assert.equal(attachReq.body.parentInvocationId, 'inv_root_1');
+  assert.equal(attachReq.body.ttlSec, undefined);
+  assert.equal(attachReq.body.canWrite, false);
   assert.equal(attachReq.body.canDelegate, false);
   assert.equal(attachReq.body.tools.includes('memory_forget'), false);
+  assert.equal(attachReq.body.tools.includes('memory_correct'), false);
 
   // 2. Workstream task forks strictly scoped to [workId], excludes sensitive & memory_forget, revokes on success AND error.
   let seenTaskGrantId;
@@ -472,6 +572,50 @@ test('MemoryDelegationClient + Manager: main chat open+attach, workstream fork n
   await chatLease.release();
   assert.ok(mock.requests.some((r) => r.url === '/v1/grants/revoke' && r.body.grantId === chatLease.grantId));
   assert.ok(mock.requests.some((r) => r.url === '/v1/grants/revoke' && r.body.grantId === chatLease.rootGrantId));
+
+  // Reopening same scope after release succeeds without 409 CAPTURE_OWNER_CONFLICT, and short-TTL root clamps child fork TTL.
+  const chatLease2 = await manager.openForChatSession({ scopeId: 'main', agentLabel: 'acp:codex', ttlSec: 120 });
+  assert.equal(chatLease2.active, true);
+  await manager.withTaskDelegation(
+    { taskId: 'task_clamped_ttl', scopeId: 'ws:alpha', workId: 'work_alpha_01', capabilityCeiling: { autonomy: 'full', origin: 'workstream_schedule' } },
+    async (lease) => {
+      assert.equal(lease.active, true);
+      assert.ok(Date.parse(lease.expiresAt) <= Date.parse(chatLease2.expiresAt));
+    },
+  );
+  // Mismatched rotated parentContextId does NOT mix with new activeRoot; opens scoped standalone context instead.
+  let rotatedGrantId;
+  await manager.withTaskDelegation(
+    {
+      taskId: 'task_after_rotate',
+      scopeId: 'ws:alpha',
+      workId: 'work_alpha_01',
+      parentContextId: 'ctx_old_rotated_away',
+      capabilityCeiling: { autonomy: 'full', origin: 'user_chat' },
+    },
+    async (lease) => {
+      rotatedGrantId = lease.grantId;
+      assert.equal(lease.active, true);
+      assert.equal(lease.canDelegate, false);
+      assert.deepEqual(lease.allowedScopes, ['work_alpha_01']);
+    },
+  );
+  assert.ok(mock.requests.some((r) => r.url === '/v1/grants/revoke' && r.body.grantId === rotatedGrantId));
+  await chatLease2.release();
+
+  // Standalone scheduled task (no active chat root) opens scoped non-delegatable context via openContext and revokes cleanly.
+  let standaloneGrantId;
+  await manager.withTaskDelegation(
+    { taskId: 'task_standalone', scopeId: 'ws:beta', workId: 'work_beta_01', capabilityCeiling: { autonomy: 'full', origin: 'workstream_schedule' } },
+    async (lease) => {
+      standaloneGrantId = lease.grantId;
+      assert.equal(lease.active, true);
+      assert.equal(lease.canWrite, true);
+      assert.equal(lease.canDelegate, false);
+      assert.deepEqual(lease.allowedScopes, ['work_beta_01']);
+    },
+  );
+  assert.ok(mock.requests.some((r) => r.url === '/v1/grants/revoke' && r.body.grantId === standaloneGrantId));
 
   // DLP redacts raw grant tokens.
   assert.equal(redactSecrets('leaked kms_g_secret_token_123456 here'), 'leaked [REDACTED_MEMORY_GRANT] here');
