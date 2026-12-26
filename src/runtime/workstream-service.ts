@@ -187,7 +187,10 @@ export class WorkstreamService {
     const normInput = input.platforms ? { ...input, platforms: parsePlatformList(input.platforms.join(', ')) } : input;
     this.deps.memory.writeProject(slug, newWorkstreamDocument(normInput, title));
     if (wakeAt) this.deps.proactive.scheduleWakeup({ topicKey: 'ws:' + slug, wakeAtIso: wakeAt, note: input.nextStep?.trim() || title });
-    return this.getWorkstream(slug)!;
+    const created = this.getWorkstream(slug)!;
+    const workId = this.deps.workstreamRepo.getBySlug(created.slug)?.workId;
+    this.deps.eventBus.emit('workstream.lifecycle', { action: 'created', slug: created.slug, workId, title: created.title, status: created.status });
+    return created;
   }
 
   updateWorkstream(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null {
@@ -202,6 +205,7 @@ export class WorkstreamService {
       patch.wakeAt == null ? patch.wakeAt : wakeInstant(patch.wakeAt);
     const sqlRow = this.deps.workstreamRepo.getBySlug(clean);
     const fileRow = extractWorkstreamMetaRow(entry);
+    const prevStatus = sqlRow?.status ?? fileRow.status;
     const prevAutonomy = sqlRow?.autonomy ?? fileRow.autonomy;
     const currentWaitFor = sqlRow?.waitFor ?? fileRow.waitFor;
     const hasWakeAfter = wakeAt === undefined ? Boolean(timer) : Boolean(wakeAt);
@@ -243,7 +247,12 @@ export class WorkstreamService {
     if (wakeAt) this.deps.proactive.scheduleWakeup({ topicKey, wakeAtIso: wakeAt,
       note: patch.waitReason?.trim() || timer?.note || fileRow.nextStep || '定时跟进' });
     this.invalidateSummaryCache();
-    return this.getWorkstream(clean);
+    const updated = this.getWorkstream(clean);
+    if (updated && updated.status !== prevStatus) {
+      const workId = this.deps.workstreamRepo.getBySlug(clean)?.workId ?? sqlRow?.workId;
+      this.deps.eventBus.emit('workstream.lifecycle', { action: 'updated', slug: updated.slug, workId, title: updated.title, status: updated.status });
+    }
+    return updated;
   }
 
   projectControlMarkdown(slug: string): void {

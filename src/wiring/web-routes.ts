@@ -91,6 +91,8 @@ export interface WebRouteWiringDeps {
   qqQrBind: ReturnType<typeof createImChannels>['qqQrBind'];
   weixinChannel: ReturnType<typeof createImChannels>['weixinChannel'];
   memoryService?: MemoryServiceWiring;
+  getPermissionAudit?: () => unknown;
+  syncWorkstreams?: () => Promise<unknown>;
 }
 
 /** Register all Web UI and IM channel HTTP routes onto the shared route table. */
@@ -206,6 +208,8 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       getClient: () => d.memoryService?.client,
       syncNow: () => d.memoryService ? d.memoryService.syncNow() : Promise.resolve({ enabled: false }),
       getOutboxStats: d.memoryService ? () => d.memoryService!.getOutboxStats() : undefined,
+      getPermissionAudit: d.getPermissionAudit,
+      syncWorkstreams: d.syncWorkstreams,
     }),
     bindImChannelRoutes({ qqBot: d.qqBotChannel, qqQrBind: d.qqQrBind, weixin: d.weixinChannel }),
   );

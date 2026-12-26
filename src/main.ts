@@ -47,6 +47,7 @@ import { ChatContextManager } from './runtime/chat-context-manager.js';
 import { projectSlug } from './kernel/project-slug.js';
 import { registerWebRoutes } from './wiring/web-routes.js';
 import { createMemoryServiceWiring } from './wiring/memory-wiring.js';
+import { wireWorkstreamSyncAndAudit } from './wiring/workstream-sync-wiring.js';
 import { ChatLane } from './runtime/chat-lane.js';
 import { DiscoveryService } from './runtime/discovery-service.js'; import { buildCreationDispatchContext, createPrivateShareDeliveryHooks } from './runtime/discovery-wiring.js';
 import { DoctorService } from './runtime/doctor.js'; import { ExternalActionGuard } from './runtime/external-action-guard.js';
@@ -256,7 +257,10 @@ async function bootstrap(): Promise<void> {
   taskCompletion.start();
   try { missions.reconcileOnStartup(); } catch (err) { console.warn('[kith] Mission startup reconcile error:', redactSecrets(err instanceof Error ? err.message : String(err))); }
   taskLane.kick();
-  const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks);
+  const workstreamSync = wireWorkstreamSyncAndAudit({
+    rootDir: ROOT_DIR, workspaceDir: WORKSPACE_DIR, eventBus, memoryService, workstreamRepo: storage.workstreams, settings, secrets,
+  });
+  const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks, workstreamSync.doctorExtraChecks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); }); signalWatcher.start();
   const stopJobs = startBackgroundJobs(eventBus, proactive, workstreamRuntime, storage, discovery, () => storage.schedulerControl.getControlState().state === 'stopped');
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
@@ -266,6 +270,8 @@ async function bootstrap(): Promise<void> {
     chatLane, taskLane, tasks, approvalGate, locks, workstreams, workstreamActivity, workstreamRuntime,
     missions, missionPromotion, loginPrompts, emailService, browserCoordinator, browserLauncher, forScope, signalWatcher,
     qqBotChannel, qqQrBind, weixinChannel, memoryService,
+    getPermissionAudit: workstreamSync.getPermissionAudit,
+    syncWorkstreams: workstreamSync.syncAllWorkstreams,
   });
   ready = true; await Promise.all([qqBotChannel.start(), weixinChannel.start()]);
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
@@ -273,6 +279,7 @@ async function bootstrap(): Promise<void> {
   const shutdown = async () => {
     stopJobs();
     signalWatcher.stop();
+    workstreamSync.dispose();
     memoryService.dispose();
     for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserCoordinator, browsers]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop()]);

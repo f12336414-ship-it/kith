@@ -1,7 +1,8 @@
+import { clampSidecarBudgetMs, DEFAULT_RECALL_SIDECAR_BUDGET_MS, runSidecarWithBudget } from './query-helpers.js';
 import type { MemoryQueryEngine } from './query.js';
-import type { SidecarEngineAdapter } from './sidecar.js';
+import type { SidecarCallStatus, SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
-import type { AuthContext, ForgetResult } from './types.js';
+import type { AuthContext, ForgetResult, SidecarCandidate } from './types.js';
 
 export interface McpToolDef {
   name: string;
@@ -69,9 +70,10 @@ export function buildMcpTools(opts: {
   store: MemoryCoreStore;
   query: MemoryQueryEngine;
   sidecar?: SidecarEngineAdapter;
+  sidecarTelemetry?: SidecarTelemetryTracker;
   onForget?: (ownerId: string, result: ForgetResult) => void | Promise<void>;
 }): McpToolDef[] {
-  const { store, query, sidecar, onForget } = opts;
+  const { store, query, sidecar, sidecarTelemetry, onForget } = opts;
   return [
     {
       name: 'memory_recall',
@@ -83,7 +85,7 @@ export function buildMcpTools(opts: {
         properties: {
           query: { type: 'string' }, work_hint: { type: 'string' }, as_of: { type: 'string' },
           known_at: { type: 'string' }, limit: { type: 'number' }, max_chars: { type: 'number' },
-          include_playbook_history: { type: 'boolean' },
+          include_playbook_history: { type: 'boolean' }, sidecar_budget_ms: { type: 'number' },
         },
       },
       run: async (args, auth) => {
@@ -96,19 +98,30 @@ export function buildMcpTools(opts: {
           maxChars: optNumber(args, 'max_chars'),
           includePlaybookHistory: optBool(args, 'include_playbook_history') === true,
         };
+        const budgetMs = clampSidecarBudgetMs(optNumber(args, 'sidecar_budget_ms'), DEFAULT_RECALL_SIDECAR_BUDGET_MS);
         const state = store.getEngineState(auth.ownerId);
-        let candidates: import('./types.js').SidecarCandidate[] = [];
-        let sidecarFailed = false;
-        if (sidecar && !auth.restrictedNoPrivate && state.engineStatus !== 'quarantined' && state.engineStatus !== 'offline') {
-          try {
-            candidates = await sidecar.recall(
-              auth.ownerId,
-              req.query,
-              Math.max(10, Math.trunc((req.limit ?? 5) * 3))
-            );
-          } catch { candidates = []; sidecarFailed = true; }
+        let candidates: SidecarCandidate[] = [];
+        let sidecarStatus: SidecarCallStatus = sidecar ? 'ok' : 'disabled';
+        let sidecarLatencyMs: number | undefined;
+        if (!sidecar) {
+          sidecarStatus = 'disabled';
+        } else if (state.engineStatus === 'quarantined' || state.engineStatus === 'offline') {
+          sidecarStatus = 'quarantined';
+          sidecarTelemetry?.recordSkipped('quarantined');
+        } else if (auth.restrictedNoPrivate || budgetMs === 0) {
+          sidecarStatus = 'disabled';
+        } else {
+          const r = await runSidecarWithBudget(
+            (callOpts) => sidecar.recall(auth.ownerId, req.query, Math.max(10, Math.trunc((req.limit ?? 5) * 3)), callOpts),
+            budgetMs,
+            sidecarTelemetry
+          );
+          sidecarStatus = r.status;
+          sidecarLatencyMs = r.latencyMs;
+          if (r.ok && r.value) candidates = r.value;
         }
-        return query.recall(req, auth, candidates, { sidecarFailed });
+        const sidecarFailed = sidecarStatus === 'timeout' || sidecarStatus === 'error';
+        return query.recall(req, auth, candidates, { sidecarFailed, sidecarStatus, sidecarLatencyMs });
       },
     },
     {
@@ -163,7 +176,7 @@ export function buildMcpTools(opts: {
         properties: {
           query: { type: 'string' }, work_hint: { type: 'string' }, as_of: { type: 'string' },
           known_at: { type: 'string' }, limit: { type: 'number' }, max_chars: { type: 'number' },
-          include_playbook_history: { type: 'boolean' },
+          include_playbook_history: { type: 'boolean' }, sidecar_budget_ms: { type: 'number' },
         },
       },
       run: (args, auth) => query.reflect({
@@ -174,7 +187,8 @@ export function buildMcpTools(opts: {
         limit: optNumber(args, 'limit'),
         maxChars: optNumber(args, 'max_chars'),
         includePlaybookHistory: optBool(args, 'include_playbook_history') === true,
-      }, auth, sidecar),
+        sidecarBudgetMs: optNumber(args, 'sidecar_budget_ms'),
+      }, auth, sidecar, sidecarTelemetry),
     },
     {
       name: 'memory_correct',

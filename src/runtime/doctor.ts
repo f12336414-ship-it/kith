@@ -16,7 +16,8 @@ export class DoctorService {
     private readonly taskEngine: AgentEnginePort,
     private readonly sandbox: SandboxPort,
     private readonly maintenance: MaintenancePort,
-    private readonly locks: ResourceLockManager
+    private readonly locks: ResourceLockManager,
+    private readonly extraChecks?: () => Promise<DoctorCheckItem[]>,
   ) {}
 
   async run(): Promise<DoctorReport> {
@@ -96,6 +97,20 @@ export class DoctorService {
       ok: true,
       detail: `${activeLocks.length} active lock(s)`,
     });
+
+    if (this.extraChecks) {
+      try {
+        const extras = await this.extraChecks();
+        if (Array.isArray(extras)) checks.push(...extras);
+      } catch (err) {
+        checks.push({
+          id: 'extra-checks',
+          label: 'Additional Stack Checks',
+          ok: false,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
 
     const dbStats = this.maintenance.getDbStats();
     return {

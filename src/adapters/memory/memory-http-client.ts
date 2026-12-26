@@ -1,10 +1,15 @@
 import type {
-  MemoryActiveConstraintDto, MemoryChangeEvent, MemoryEventBatchItem, MemoryOutboxArtifactRef, MemoryRecallResultDto, MemoryReflectResultDto,
-  MemoryServiceClientAuth, MemoryServiceClientPort, MemorySourceResultDto, MemorySyncEventsResponse, MemoryTimelineResultDto,
+  MemoryActiveConstraintDto, MemoryChangeEvent, MemoryClientTelemetrySnapshot, MemoryDaemonHealthDto,
+  MemoryEventBatchItem, MemoryMcpProbeResult, MemoryOutboxArtifactRef, MemoryRecallResultDto,
+  MemoryReflectResultDto, MemoryServiceClientAuth, MemoryServiceClientPort, MemorySourceResultDto,
+  MemorySyncEventsResponse, MemoryTimelineResultDto,
 } from '../../contracts/memory-service-ports.js';
 import type { SecretsPort } from '../../contracts/ports.js';
+import {
+  MemoryHttpTelemetry, memoryRoleKey, normalizeAndValidateBaseUrl, parseMcpBody,
+  resolveMemoryMcpEndpoint, resolveMemoryTokenEnvKey,
+} from './memory-http-telemetry.js';
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 
 export class MemoryHttpError extends Error {
@@ -25,37 +30,13 @@ export interface MemoryHttpClientOptions {
   fetchImpl?: typeof fetch;
 }
 
-function normalizeAndValidateBaseUrl(raw: string): string {
-  const parsed = new URL(raw.trim());
-  const isHttps = parsed.protocol === 'https:';
-  const isLoopbackHttp = parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-  if (!isHttps && !isLoopbackHttp) {
-    throw new Error(`Refusing non-loopback HTTP memory service URL: ${parsed.origin}`);
-  }
-  return parsed.origin + parsed.pathname.replace(/\/+$/, '');
-}
-
-function slugToEnvTokenKey(slug: string): string {
-  const clean = slug.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  if (!clean) throw new Error('workSlug is required for work-scoped memory token');
-  return `MEMORY_WORK_${clean}_TOKEN`;
-}
-
-function parseMcpBody(text: string): Record<string, unknown> {
-  const trimmed = text.trim();
-  if (!trimmed) return {};
-  if (trimmed.startsWith('{')) return JSON.parse(trimmed) as Record<string, unknown>;
-  const dataLines = trimmed.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).filter(Boolean);
-  if (dataLines.length > 0) return JSON.parse(dataLines[dataLines.length - 1]) as Record<string, unknown>;
-  throw new SyntaxError('No JSON or SSE data payload in MCP response');
-}
-
 export class MemoryHttpClient implements MemoryServiceClientPort {
   private readonly baseUrl: string;
   private readonly mcpGatewayUrl?: string;
   private readonly secrets: Pick<SecretsPort, 'get'>;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly telemetry = new MemoryHttpTelemetry();
   private rpcSeq = 0;
 
   constructor(opts: MemoryHttpClientOptions) {
@@ -66,40 +47,34 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   }
 
+  getTelemetry(): MemoryClientTelemetrySnapshot {
+    return this.telemetry.getSnapshot();
+  }
+
   private resolveToken(auth: MemoryServiceClientAuth, viaGateway = false): string {
     if (auth.token?.trim()) return auth.token.trim();
-    const envKey = viaGateway
-      ? (auth.role === 'supervisor' ? 'GW_KEY_KITH_MEM_SUPERVISOR'
-        : auth.role === 'mutator' ? 'GW_KEY_KITH_MEM_MUTATOR'
-          : auth.role === 'work' ? `GW_KEY_KITH_MEM_${slugToEnvTokenKey(auth.workSlug ?? '').replace(/^MEMORY_/, '').replace(/_TOKEN$/, '')}`
-            : 'MEMORY_SYNC_TOKEN')
-      : (auth.role === 'sync' ? 'MEMORY_SYNC_TOKEN'
-        : auth.role === 'supervisor' ? 'MEMORY_SUPERVISOR_TOKEN'
-          : auth.role === 'mutator' ? 'MEMORY_MUTATOR_TOKEN'
-            : slugToEnvTokenKey(auth.workSlug ?? ''));
+    const envKey = resolveMemoryTokenEnvKey(auth, viaGateway);
     const token = this.secrets.get(envKey)?.trim();
     if (!token) throw new MemoryHttpError(`Missing memory service credential: ${envKey}`, 401, 'MISSING_TOKEN');
     return token;
   }
 
   private resolveMcpEndpoint(auth: MemoryServiceClientAuth): { url: string; viaGateway: boolean } {
-    if (!this.mcpGatewayUrl || auth.role === 'sync') return { url: `${this.baseUrl}/mcp`, viaGateway: false };
-    if (auth.role === 'supervisor') return { url: `${this.mcpGatewayUrl}/supervisor`, viaGateway: true };
-    if (auth.role === 'mutator') return { url: `${this.mcpGatewayUrl}/mutator`, viaGateway: true };
-    const slug = auth.workSlug?.trim();
-    if (!slug) throw new Error('workSlug is required for work-scoped memory route');
-    return { url: `${this.mcpGatewayUrl}/work/${encodeURIComponent(slug)}`, viaGateway: true };
+    return resolveMemoryMcpEndpoint(this.baseUrl, this.mcpGatewayUrl, auth);
   }
 
   private async requestJson<T>(
     method: 'GET' | 'POST' | 'PUT',
     urlOrPath: string,
     auth: MemoryServiceClientAuth,
-    opts?: { body?: BodyInit; contentType?: string; accept?: string; signal?: AbortSignal; fullUrl?: boolean; viaGateway?: boolean; parseSse?: boolean }
+    opts?: {
+      body?: BodyInit; contentType?: string; accept?: string; signal?: AbortSignal;
+      fullUrl?: boolean; viaGateway?: boolean; parseSse?: boolean; timeoutMs?: number;
+    }
   ): Promise<T> {
     const token = this.resolveToken(auth, Boolean(opts?.viaGateway));
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), Math.max(50, opts?.timeoutMs ?? this.timeoutMs));
     timer.unref?.();
     const signal = opts?.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller.signal;
     const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
@@ -132,32 +107,62 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     return parsed as T;
   }
 
-  private async callMcpTool<T>(name: string, args: Record<string, unknown>, auth: MemoryServiceClientAuth, signal?: AbortSignal): Promise<T> {
-    const id = ++this.rpcSeq;
-    const { url, viaGateway } = this.resolveMcpEndpoint(auth);
-    const rpc = await this.requestJson<{
-      error?: { code?: number; message?: string };
-      result?: { isError?: boolean; content?: Array<{ type?: string; text?: string }> };
-    }>('POST', url, auth, {
+  private mcpRequest<T>(url: string, viaGateway: boolean, auth: MemoryServiceClientAuth, payload: unknown, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<T> {
+    return this.requestJson<T>('POST', url, auth, {
       fullUrl: true, viaGateway, parseSse: true,
-      contentType: 'application/json',
-      accept: 'application/json, text/event-stream',
-      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
-      signal,
+      contentType: 'application/json', accept: 'application/json, text/event-stream',
+      body: JSON.stringify(payload), signal: opts?.signal, timeoutMs: opts?.timeoutMs,
     });
-    if (rpc.error) throw new MemoryHttpError(rpc.error.message ?? `MCP tool error: ${name}`, 400, 'MCP_ERROR');
-    if (rpc.result?.isError === true) {
-      const errText = rpc.result.content
-        ?.map((part) => (typeof part?.text === 'string' ? part.text : ''))
-        .filter(Boolean)
-        .join('\n')
-        .trim()
-        .slice(0, 500);
-      throw new MemoryHttpError(errText || `MCP tool error: ${name}`, 400, 'MCP_TOOL_ERROR');
+  }
+
+  private async callMcpTool<T>(name: string, args: Record<string, unknown>, auth: MemoryServiceClientAuth, signal?: AbortSignal): Promise<T> {
+    const { url, viaGateway } = this.resolveMcpEndpoint(auth);
+    try {
+      const rpc = await this.mcpRequest<{
+        error?: { code?: number; message?: string };
+        result?: { isError?: boolean; content?: Array<{ type?: string; text?: string }> };
+      }>(url, viaGateway, auth, { jsonrpc: '2.0', id: ++this.rpcSeq, method: 'tools/call', params: { name, arguments: args } }, { signal });
+      if (rpc.error) throw new MemoryHttpError(rpc.error.message ?? `MCP tool error: ${name}`, 400, 'MCP_ERROR');
+      if (rpc.result?.isError === true) {
+        const errText = rpc.result.content?.map((p) => (typeof p?.text === 'string' ? p.text : '')).filter(Boolean).join('\n').trim().slice(0, 500);
+        throw new MemoryHttpError(errText || `MCP tool error: ${name}`, 400, 'MCP_TOOL_ERROR');
+      }
+      const text = rpc.result?.content?.[0]?.text;
+      if (typeof text !== 'string') throw new MemoryHttpError(`MCP tool returned empty content: ${name}`, 502, 'MCP_EMPTY');
+      const result = JSON.parse(text) as T;
+      this.telemetry.recordMcpSuccess(auth);
+      return result;
+    } catch (err) {
+      this.telemetry.recordMcpError(auth, err);
+      throw err;
     }
-    const text = rpc.result?.content?.[0]?.text;
-    if (typeof text !== 'string') throw new MemoryHttpError(`MCP tool returned empty content: ${name}`, 502, 'MCP_EMPTY');
-    return JSON.parse(text) as T;
+  }
+
+  async probeMcp(auth: MemoryServiceClientAuth, opts?: { timeoutMs?: number }): Promise<MemoryMcpProbeResult> {
+    const checkedAt = new Date().toISOString();
+    const roleKey = memoryRoleKey(auth);
+    const { url, viaGateway } = this.resolveMcpEndpoint(auth);
+    try {
+      const rpc = await this.mcpRequest<{ error?: { message?: string }; result?: { tools?: Array<{ name?: string }> } }>(
+        url, viaGateway, auth, { jsonrpc: '2.0', id: ++this.rpcSeq, method: 'tools/list', params: {} }, { timeoutMs: opts?.timeoutMs ?? 1500 },
+      );
+      if (rpc.error) throw new MemoryHttpError(rpc.error.message ?? 'MCP tools/list error', 400, 'MCP_ERROR');
+      const tools = Array.isArray(rpc.result?.tools) ? rpc.result.tools.map((t) => String(t?.name ?? '')).filter(Boolean).sort() : [];
+      this.telemetry.recordMcpSuccess(auth, tools.length);
+      return { ok: true, viaGateway, tools, toolCount: tools.length, roleKey, checkedAt };
+    } catch (err) {
+      this.telemetry.recordMcpError(auth, err);
+      return { ok: false, viaGateway, tools: [], toolCount: 0, roleKey, error: err instanceof Error ? err.message : String(err), checkedAt };
+    }
+  }
+
+  registerWork(
+    input: { workId: string; alias: string; title?: string },
+    auth: MemoryServiceClientAuth = { role: 'sync' }
+  ): Promise<{ ok: boolean; workId: string; alias: string }> {
+    return this.requestJson<{ ok: boolean; workId: string; alias: string }>('POST', '/v1/works', auth, {
+      contentType: 'application/json', body: JSON.stringify(input),
+    });
   }
 
   async uploadBlob(sha256: string, data: Uint8Array, auth: MemoryServiceClientAuth = { role: 'sync' }) {
@@ -169,13 +174,20 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     });
   }
 
-  syncEvents(
+  async syncEvents(
     req: { sourceId: string; artifacts?: Array<Omit<MemoryOutboxArtifactRef, 'relPath'>>; events: MemoryEventBatchItem[] },
     auth: MemoryServiceClientAuth = { role: 'sync' }
   ): Promise<MemorySyncEventsResponse> {
-    return this.requestJson<MemorySyncEventsResponse>('POST', '/v1/sync/events', auth, {
-      contentType: 'application/json', body: JSON.stringify(req),
-    });
+    try {
+      const res = await this.requestJson<MemorySyncEventsResponse>('POST', '/v1/sync/events', auth, {
+        contentType: 'application/json', body: JSON.stringify(req),
+      });
+      this.telemetry.recordSyncSuccess();
+      return res;
+    } catch (err) {
+      this.telemetry.recordSyncError(err);
+      throw err;
+    }
   }
 
   listChanges(afterSeq: number, limit = 100, auth: MemoryServiceClientAuth = { role: 'sync' }) {
@@ -192,12 +204,12 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     );
   }
 
-  recall(
-    input: { query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean },
+  async recall(
+    input: { query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean; sidecarBudgetMs?: number },
     auth: MemoryServiceClientAuth = { role: 'supervisor' },
     opts?: { signal?: AbortSignal }
   ): Promise<MemoryRecallResultDto> {
-    return this.callMcpTool<MemoryRecallResultDto>('memory_recall', {
+    const res = await this.callMcpTool<MemoryRecallResultDto>('memory_recall', {
       query: input.query,
       ...(input.workHint ? { work_hint: input.workHint } : {}),
       ...(input.asOf ? { as_of: input.asOf } : {}),
@@ -205,7 +217,10 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
       ...(input.limit !== undefined ? { limit: input.limit } : {}),
       ...(input.maxChars !== undefined ? { max_chars: input.maxChars } : {}),
       ...(input.includePlaybookHistory ? { include_playbook_history: true } : {}),
+      ...(input.sidecarBudgetMs !== undefined ? { sidecar_budget_ms: input.sidecarBudgetMs } : {}),
     }, auth, opts?.signal);
+    this.telemetry.recordRecallSemantic(res);
+    return res;
   }
 
   timeline(
@@ -268,9 +283,14 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     }, auth);
   }
 
-  health(auth: MemoryServiceClientAuth = { role: 'sync' }) {
-    return this.requestJson<{
-      ok: boolean; committedSeq: number; indexedThrough?: number; extractedThrough?: number; indexLagSeq?: number; engineStatus?: string;
-    }>('GET', '/v1/health', auth);
+  async health(auth: MemoryServiceClientAuth = { role: 'sync' }): Promise<MemoryDaemonHealthDto> {
+    try {
+      const res = await this.requestJson<MemoryDaemonHealthDto>('GET', '/v1/health', auth);
+      this.telemetry.recordHealth(res);
+      return res;
+    } catch (err) {
+      this.telemetry.recordSyncError(err);
+      throw err;
+    }
   }
 }

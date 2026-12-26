@@ -12,12 +12,45 @@ export interface SidecarIngestItem {
 
 export interface SidecarReflectResult { text: string; citedIds: string[]; }
 export interface SidecarRemovalVerification { clean: boolean; residualIds: string[]; detail?: string; }
+export interface SidecarCallOptions { signal?: AbortSignal; timeoutMs?: number; }
+export type SidecarCallStatus = 'ok' | 'timeout' | 'error' | 'disabled' | 'quarantined';
+export interface SidecarTelemetrySnapshot {
+  status: SidecarCallStatus;
+  lastSuccessAt: string | null;
+  lastErrorAt: string | null;
+  lastError: string | null;
+  lastLatencyMs: number | null;
+}
+
+export class SidecarTelemetryTracker {
+  private status: SidecarCallStatus;
+  private lastSuccessAt: string | null = null;
+  private lastErrorAt: string | null = null;
+  private lastError: string | null = null;
+  private lastLatencyMs: number | null = null;
+  constructor(configured = false) { this.status = configured ? 'ok' : 'disabled'; }
+  recordSuccess(latencyMs: number): void {
+    this.status = 'ok';
+    this.lastSuccessAt = new Date().toISOString();
+    this.lastLatencyMs = Math.max(0, Math.round(latencyMs));
+  }
+  recordFailure(status: Exclude<SidecarCallStatus, 'ok'>, latencyMs: number | null, err?: unknown): void {
+    this.status = status;
+    this.lastErrorAt = new Date().toISOString();
+    if (latencyMs !== null) this.lastLatencyMs = Math.max(0, Math.round(latencyMs));
+    if (err !== undefined) this.lastError = (err instanceof Error ? err.message : String(err)).slice(0, 240);
+  }
+  recordSkipped(status: 'disabled' | 'quarantined'): void { this.status = status; }
+  snapshot(): SidecarTelemetrySnapshot {
+    return { status: this.status, lastSuccessAt: this.lastSuccessAt, lastErrorAt: this.lastErrorAt, lastError: this.lastError, lastLatencyMs: this.lastLatencyMs };
+  }
+}
 
 export interface SidecarEngineAdapter {
   readonly name: string;
   ingest(ownerId: string, item: SidecarIngestItem): Promise<{ docId: string }>;
-  recall(ownerId: string, query: string, limit?: number): Promise<SidecarCandidate[]>;
-  reflect(ownerId: string, query: string, maxChars?: number): Promise<SidecarReflectResult | null>;
+  recall(ownerId: string, query: string, limit?: number, opts?: SidecarCallOptions): Promise<SidecarCandidate[]>;
+  reflect(ownerId: string, query: string, maxChars?: number, opts?: SidecarCallOptions): Promise<SidecarReflectResult | null>;
   remove(ownerId: string, targetKind: 'event' | 'memory', targetId: string, revision?: number): Promise<void>;
   verifyRemoval(ownerId: string, targetKind: 'event' | 'memory', targetId: string, revision?: number): Promise<SidecarRemovalVerification>;
   rebuildBank(ownerId: string, items: readonly SidecarIngestItem[]): Promise<{ rebuiltCount: number }>;
@@ -77,13 +110,7 @@ function extractScores(row: Record<string, unknown>): Pick<SidecarCandidate, 'sc
   const keyword = scores ? numOrNull(scores.keyword) : undefined;
   const reranker = scores ? numOrNull(scores.reranker) : undefined;
   const score = typeof final === 'number' ? final : (typeof row.score === 'number' && Number.isFinite(row.score) ? row.score : 0.5);
-  return {
-    score,
-    ...(typeof final === 'number' ? { final } : {}),
-    ...(semantic !== undefined ? { semantic } : {}),
-    ...(keyword !== undefined ? { keyword } : {}),
-    ...(reranker !== undefined ? { reranker } : {}),
-  };
+  return { score, ...(typeof final === 'number' ? { final } : {}), ...(semantic !== undefined ? { semantic } : {}), ...(keyword !== undefined ? { keyword } : {}), ...(reranker !== undefined ? { reranker } : {}) };
 }
 
 function extractCitedIds(data: Record<string, unknown>): string[] {
@@ -119,38 +146,23 @@ function extractCitedIds(data: Record<string, unknown>): string[] {
 function strArr(v: unknown): string[] {
   if (Array.isArray(v)) return v.filter((x): x is string => typeof x === 'string');
   if (typeof v === 'string' && v.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(v);
-      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
-    } catch { return []; }
+    try { const p = JSON.parse(v); return Array.isArray(p) ? p.filter((x): x is string => typeof x === 'string') : []; }
+    catch { return []; }
   }
   return [];
 }
 
-function itemReferencesTarget(
-  item: Record<string, unknown>,
-  targetKind: 'event' | 'memory',
-  targetId: string,
-  docId: string,
-  revision?: number
-): boolean {
+function itemReferencesTarget(item: Record<string, unknown>, targetKind: 'event' | 'memory', targetId: string, docId: string, revision?: number): boolean {
   const meta = (item.metadata && typeof item.metadata === 'object' ? item.metadata : {}) as Record<string, unknown>;
-  const ids = [item.document_id, item.doc_id, item.id, item.target_id, meta.document_id, meta.target_id, meta.source_id, meta.source_event_id, meta.source_memory_id]
-    .filter((v): v is string => typeof v === 'string');
-  const refs = [
-    ...strArr(item.source_ids), ...strArr(item.source_event_ids), ...strArr(item.source_fact_ids), ...strArr(item.derived_from),
-    ...strArr(meta.source_event_ids), ...strArr(meta.source_memory_ids), ...strArr(meta.source_fact_ids), ...strArr(meta.derived_from),
-  ];
+  const ids = [item.document_id, item.doc_id, item.id, item.target_id, meta.document_id, meta.target_id, meta.source_id, meta.source_event_id, meta.source_memory_id].filter((v): v is string => typeof v === 'string');
+  const refs = [...strArr(item.source_ids), ...strArr(item.source_event_ids), ...strArr(item.source_fact_ids), ...strArr(item.derived_from), ...strArr(meta.source_event_ids), ...strArr(meta.source_memory_ids), ...strArr(meta.source_fact_ids), ...strArr(meta.derived_from)];
   const text = typeof item.text === 'string' ? item.text : (typeof item.content === 'string' ? item.content : '');
   if (revision !== undefined) {
-    if (ids.some((c) => c === docId || c.startsWith(`${docId}:`))) return true;
-    if (refs.some((r) => r === docId)) return true;
-    return text.includes(docId);
+    return ids.some((c) => c === docId || c.startsWith(`${docId}:`)) || refs.some((r) => r === docId) || text.includes(docId);
   }
   const baseDocId = `${targetKind}:${targetId}`;
-  if (ids.some((c) => c === docId || c === targetId || c === baseDocId || c.startsWith(`${docId}:`) || c.startsWith(`${baseDocId}:`))) return true;
-  if (refs.some((r) => r === docId || r === targetId || r === baseDocId)) return true;
-  return text.includes(docId) || text.includes(targetId);
+  return ids.some((c) => c === docId || c === targetId || c === baseDocId || c.startsWith(`${docId}:`) || c.startsWith(`${baseDocId}:`))
+    || refs.some((r) => r === docId || r === targetId || r === baseDocId) || text.includes(docId) || text.includes(targetId);
 }
 
 export class HindsightHttpAdapter implements SidecarEngineAdapter {
@@ -173,30 +185,25 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
     return `/v1/default/banks/${this.bankIdForOwner(ownerId)}`;
   }
 
-  private async request(method: string, pathname: string, body?: unknown, allow404 = false): Promise<{ status: number; data: Record<string, unknown> | null }> {
+  private async request(method: string, pathname: string, body?: unknown, allow404 = false, opts?: SidecarCallOptions): Promise<{ status: number; data: Record<string, unknown> | null }> {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
+    const timer = setTimeout(() => ctrl.abort(), opts?.timeoutMs !== undefined ? Math.max(1, opts.timeoutMs) : this.timeoutMs);
+    const signal = opts?.signal ? AbortSignal.any([opts.signal, ctrl.signal]) : ctrl.signal;
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     try {
-      const res = await this.fetchImpl(`${this.baseUrl}${pathname}`, {
-        method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, signal: ctrl.signal,
-      });
+      const res = await this.fetchImpl(`${this.baseUrl}${pathname}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, signal });
       if (allow404 && res.status === 404) return { status: 404, data: null };
       const text = await res.text();
-      if (!res.ok) {
-        throw new SidecarError('SIDECAR_HTTP_ERROR', `Hindsight ${method} ${pathname} returned ${res.status}: ${text.slice(0, 200)}`, res.status >= 500 ? 502 : res.status, res.status >= 500 || res.status === 429);
-      }
+      if (!res.ok) throw new SidecarError('SIDECAR_HTTP_ERROR', `Hindsight ${method} ${pathname} returned ${res.status}: ${text.slice(0, 200)}`, res.status >= 500 ? 502 : res.status, res.status >= 500 || res.status === 429);
       return { status: res.status, data: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
     } catch (err) {
       if (err instanceof SidecarError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       const isAbort = err instanceof Error && (err.name === 'AbortError' || /abort|timeout/i.test(msg));
       throw new SidecarError(isAbort ? 'SIDECAR_TIMEOUT' : 'SIDECAR_NETWORK_ERROR', `Hindsight ${method} ${pathname} failed: ${msg}`, isAbort ? 504 : 502, true);
-    } finally {
-      clearTimeout(timer);
-    }
+    } finally { clearTimeout(timer); }
   }
 
   async ingest(ownerId: string, item: SidecarIngestItem): Promise<{ docId: string }> {
@@ -214,10 +221,8 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
     return { docId };
   }
 
-  async recall(ownerId: string, query: string, limit = 10): Promise<SidecarCandidate[]> {
-    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/memories/recall`, {
-      query, max_tokens: Math.max(256, limit * 256),
-    }, true);
+  async recall(ownerId: string, query: string, limit = 10, opts?: SidecarCallOptions): Promise<SidecarCandidate[]> {
+    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/memories/recall`, { query, max_tokens: Math.max(256, limit * 256) }, true, opts);
     if (!data) return [];
     const raw = (data.results ?? data.memories ?? data.items ?? []) as Array<Record<string, unknown>>;
     const out: SidecarCandidate[] = [];
@@ -234,14 +239,11 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
     return out;
   }
 
-  async reflect(ownerId: string, query: string, maxChars = 2000): Promise<SidecarReflectResult | null> {
-    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/reflect`, {
-      query, max_tokens: Math.max(256, Math.ceil(maxChars / 4)), include: { facts: {} },
-    }, true);
+  async reflect(ownerId: string, query: string, maxChars = 2000, opts?: SidecarCallOptions): Promise<SidecarReflectResult | null> {
+    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/reflect`, { query, max_tokens: Math.max(256, Math.ceil(maxChars / 4)), include: { facts: {} } }, true, opts);
     if (!data) return null;
     const text = typeof data.text === 'string' ? data.text : (typeof data.summary === 'string' ? data.summary : '');
-    if (!text) return null;
-    return { text: text.slice(0, maxChars), citedIds: extractCitedIds(data) };
+    return text ? { text: text.slice(0, maxChars), citedIds: extractCitedIds(data) } : null;
   }
 
   async remove(ownerId: string, targetKind: 'event' | 'memory', targetId: string, revision?: number): Promise<void> {
@@ -254,9 +256,7 @@ export class HindsightHttpAdapter implements SidecarEngineAdapter {
     const residualIds: string[] = [];
     const docCheck = await this.request('GET', `${this.bankPath(ownerId)}/documents/${encodeURIComponent(docId)}`, undefined, true);
     if (docCheck.status === 200) residualIds.push(docId);
-    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/memories/recall`, {
-      query: targetId, max_tokens: 4096, include: { source_facts: {} },
-    }, true);
+    const { data } = await this.request('POST', `${this.bankPath(ownerId)}/memories/recall`, { query: targetId, max_tokens: 4096, include: { source_facts: {} } }, true);
     const raw = (data?.results ?? data?.memories ?? data?.items ?? []) as Array<Record<string, unknown>>;
     for (const row of Array.isArray(raw) ? raw : []) {
       if (itemReferencesTarget(row, targetKind, targetId, docId, revision)) {

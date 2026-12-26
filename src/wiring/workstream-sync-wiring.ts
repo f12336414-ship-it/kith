@@ -1,0 +1,132 @@
+import { WorkstreamGatewaySync } from '../adapters/memory/workstream-gateway-sync.js';
+import type { EventBusPort } from '../contracts/events.js';
+import type { SecretsPort, SettingsPort, WorkstreamRepo } from '../contracts/ports.js';
+import type { DoctorCheckItem } from '../contracts/settings-types.js';
+import { redactSecrets } from '../kernel/dlp.js';
+import { auditApprovalPolicy } from '../runtime/permission-audit.js';
+import type { MemoryServiceWiring } from './memory-wiring.js';
+
+export interface WorkstreamSyncWiringDeps {
+  rootDir: string;
+  workspaceDir: string;
+  eventBus: EventBusPort;
+  memoryService: MemoryServiceWiring;
+  workstreamRepo: Pick<WorkstreamRepo, 'list'>;
+  settings: Pick<SettingsPort, 'get'>;
+  secrets: Pick<SecretsPort, 'get'> & { reload?(): void };
+}
+
+export interface WorkstreamSyncWiring {
+  syncAllWorkstreams(): Promise<unknown>;
+  getPermissionAudit(): ReturnType<typeof auditApprovalPolicy>;
+  doctorExtraChecks(): Promise<DoctorCheckItem[]>;
+  dispose(): void;
+}
+
+export function wireWorkstreamSyncAndAudit(deps: WorkstreamSyncWiringDeps): WorkstreamSyncWiring {
+  const gatewaySync = deps.memoryService.client
+    ? new WorkstreamGatewaySync({
+        rootDir: deps.rootDir,
+        workspaceDir: deps.workspaceDir,
+        client: deps.memoryService.client,
+        secrets: deps.secrets,
+        redact: redactSecrets,
+      })
+    : undefined;
+
+  const unsubscribe = deps.eventBus.on('workstream.lifecycle', (ev) => {
+    if (!gatewaySync || !deps.memoryService.enabled) return;
+    void gatewaySync.syncWorkstream({
+      slug: ev.slug,
+      workId: ev.workId,
+      title: ev.title,
+      status: ev.status,
+    }).then((res) => {
+      if (!res.ok) {
+        console.warn(`[kith] Workstream gateway sync failed (${ev.slug}):`, redactSecrets(res.error ?? res.detail));
+      }
+    }).catch((err) => {
+      console.warn(`[kith] Workstream gateway sync error (${ev.slug}):`, redactSecrets(err instanceof Error ? err.message : String(err)));
+    });
+  });
+
+  const getPermissionAudit = () => {
+    const activeSlugs = deps.workstreamRepo.list()
+      .filter((w) => w.status === 'active')
+      .map((w) => w.slug);
+    return auditApprovalPolicy(deps.settings.get().approvals, activeSlugs);
+  };
+
+  const syncAllWorkstreams = async () => {
+    if (!gatewaySync || !deps.memoryService.enabled) {
+      return { ok: false, synced: false, results: [], detail: 'independent memory service disabled' };
+    }
+    const targets = deps.workstreamRepo.list()
+      .filter((w) => w.status === 'active')
+      .map((w) => ({ slug: w.slug, workId: w.workId, title: w.title, status: w.status }));
+    return gatewaySync.syncAll(targets);
+  };
+
+  const doctorExtraChecks = async (): Promise<DoctorCheckItem[]> => {
+    const checks: DoctorCheckItem[] = [];
+    const client = deps.memoryService.enabled ? deps.memoryService.client : undefined;
+    if (client) {
+      try {
+        const h = await client.health({ role: 'supervisor' });
+        const lag = h.indexLagSeq ?? 0;
+        checks.push({
+          id: 'memory-daemon',
+          label: 'Memory Daemon',
+          ok: Boolean(h.ok),
+          detail: `seq=${h.committedSeq}, lag=${lag}, engine=${h.engineStatus ?? 'unknown'}`,
+          actionHint: h.ok ? undefined : 'Run npm run recover:stack to inspect/restart com.kith.memory.',
+        });
+      } catch (err) {
+        checks.push({
+          id: 'memory-daemon',
+          label: 'Memory Daemon',
+          ok: false,
+          detail: redactSecrets(err instanceof Error ? err.message : String(err)),
+          actionHint: 'Run npm run recover:stack to inspect/restart com.kith.memory.',
+        });
+      }
+      if (client.probeMcp) {
+        const probe = await client.probeMcp({ role: 'supervisor' }, { timeoutMs: 1500 });
+        checks.push({
+          id: 'memory-mcp-gateway',
+          label: 'Memory MCP Gateway',
+          ok: probe.ok,
+          detail: probe.ok
+            ? `viaGateway=${probe.viaGateway}, tools=${probe.toolCount}`
+            : redactSecrets(probe.error ?? 'probe failed'),
+          actionHint: probe.ok ? undefined : 'Run npm run recover:stack to check mcp-gateway-hub and tokens.',
+        });
+      }
+      const outbox = deps.memoryService.getOutboxStats();
+      const outboxOk = outbox.failed === 0 && outbox.conflict === 0;
+      checks.push({
+        id: 'memory-outbox',
+        label: 'Memory Outbox',
+        ok: outboxOk,
+        detail: `pending=${outbox.pending}, failed=${outbox.failed}, conflict=${outbox.conflict}`,
+        actionHint: outboxOk ? undefined : 'Inspect failed/conflict outbox items and trigger memory sync.',
+      });
+    }
+    const audit = getPermissionAudit();
+    checks.push({
+      id: 'permission-audit',
+      label: 'Permission Audit',
+      ok: audit.warnings.length === 0,
+      detail: audit.summary,
+      actionHint: audit.warnings.length > 0 ? audit.warnings[0] : undefined,
+    });
+    return checks;
+  };
+
+  return {
+    syncAllWorkstreams,
+    getPermissionAudit,
+    doctorExtraChecks,
+    dispose: () => unsubscribe(),
+  };
+}
