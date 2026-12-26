@@ -5,7 +5,7 @@ import {
 import type { ExtractedMemoryCandidate } from './cognition-types.js';
 import { extractConstraintSummary, resolveDirectiveTargets } from './constraints.js';
 import {
-  classifyActionCategory, extractTopicTokens, isDirectiveEvent, isPermissiveStatement, isRestrictiveDirective,
+  classifyActionCategory, extractTopicTokens, isDirectiveEvent, isPermissiveStatement, isRestrictiveDirective, resolveDirectivePolarity,
 } from './directives.js';
 import {
   consolidateExtractedCandidates, type ConsolidationSummary, parseMetadataCandidates,
@@ -93,9 +93,7 @@ export class RuleBasedMemoryExtractor implements MemoryExtractorAdapter {
     );
 
     if (isDirectiveEvent(event.kind, body) && hasCommittedRule) {
-      const polarity: 'forbid' | 'allow' | null = isRestrictiveDirective(body)
-        ? 'forbid'
-        : isPermissiveStatement(body) ? 'allow' : null;
+      const polarity = resolveDirectivePolarity(body);
       if (polarity) {
         const summary = extractConstraintSummary(body, polarity);
         const cat = classifyActionCategory(summary);

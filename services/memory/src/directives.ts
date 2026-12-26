@@ -1,15 +1,17 @@
 import { classifyClauseModality, isNonCommittedStatement, splitSentences, splitSubClauses } from './cognition-classifier.js';
 import type { ConstraintActionCategory, ConstraintEnforcement } from './types.js';
 
-const DIRECTIVE_CUE_RE = /(?:以后|今后|从此|从现在起|不要|别再|别发|禁止|严禁|不准|不得|必须|务必|一律|先审|先确认|改为|改成|取消|暂停|停止|不再|永远不|允许|恢复允许|可以自动|可以发|\b(?:never|do\s+not|don't|must\s+not|forbid|disable|always|allow)\b)/i;
+const DIRECTIVE_CUE_RE = /(?:以后|今后|从此|从现在起|不要|别再|别发|禁止|严禁|不准|不得|不允许|不可以|不能|不许|不可|不让|不行|切勿|勿|必须|务必|一律|先审|先确认|改为|改成|取消|暂停|停止|不再|永远不|允许|恢复允许|可以自动|可以发|\b(?:never|do\s+not|don't|cannot|can't|must\s+not|not\s+allowed|forbid|prohibit|disable|disallow|always|allow)\b)/i;
 
-const RESTRICTIVE_RE = /(?:不要|别再|别发|禁止|严禁|不准|不得|不再|永远不|取消|暂停|停止|先审|必须先|先确认|人工确认|让我确认|\b(?:never|do\s+not|don't|must\s+not|forbid|disable|confirm\s+before)\b)/i;
+const RESTRICTIVE_RE = /(?:不要|别再|别发|禁止|严禁|不准|不得|不允许|不可以|不能|不许|不可|不让|不行|不再|永远不|切勿|勿|取消|暂停|停止|先审|必须先|先确认|人工确认|让我确认|\b(?:never|do\s+not|don't|cannot|can't|must\s+not|not\s+allowed|forbid|prohibit|disable|disallow|confirm\s+before)\b)/i;
 
 const PERMISSIVE_RE = /(?:允许|恢复允许|可以|直接|自动|开启|放行|\b(?:allow|auto|enable|permit)\b)/i;
 
-const NEGATION_RE = /(?:禁止|不要|别再|别发|严禁|不得|不准|不再|永远不|先审|先确认|人工确认|\b(?:never|do\s+not|don't|must\s+not|forbid|disable)\b)/i;
+const NEGATION_RE = /(?:禁止|不要|别再|别发|严禁|不得|不准|不允许|不可以|不能|不许|不可|不让|不行|不再|永远不|切勿|勿|先审|先确认|人工确认|\b(?:never|do\s+not|don't|cannot|can't|must\s+not|not\s+allowed|forbid|prohibit|disable|disallow)\b)/i;
 
-const AUTO_GATE_RE = /(?:不要自动|别自动|别直接|不要直接|先审|先确认|让我确认|需确认|人工确认|不要无人值守|\b(?:no\s+auto|confirm\s+before|ask\s+first|manual)\b)/i;
+const AMBIGUOUS_DIRECTIVE_RE = /(?:也许|可能|好像|似乎|大概|不确定|暂定|考虑一下|回头再看|看情况|\b(?:maybe|might|perhaps|unsure|possibly)\b)/i;
+
+const AUTO_GATE_RE = /(?:不要自动|不允许自动|不可以自动|不能自动|不许自动|不可自动|别自动|别直接|不要直接|不允许直接|不可以直接|不能直接|先审|先确认|让我确认|需确认|人工确认|不要无人值守|\b(?:no\s+auto|not\s+auto|confirm\s+before|ask\s+first|manual)\b)/i;
 const HARD_BAN_RE = /(?:严禁|永远不要|永远不|彻底禁止|一律禁止|绝对不准|禁止发布|禁止发帖|禁止发送|禁止删除|禁止外发|禁止执行|\b(?:strictly\s+forbid|never\s+publish|ban)\b)/i;
 const GLOBAL_SCOPE_RE = /(?:所有平台|全部平台|所有工位|全部工位|所有渠道|全部渠道|全局|一律|任何平台|\ball\s+platforms\b|\bglobally\b)/i;
 
@@ -111,6 +113,35 @@ export function isRestrictiveDirective(body: string): boolean {
 
 export function isPermissiveStatement(text: string): boolean {
   return PERMISSIVE_RE.test(text) && !NEGATION_RE.test(text);
+}
+
+/**
+ * Unified negation-first directive polarity resolver.
+ * - Non-committed clauses (hypothetical/question/quoted/tentative/rejected) are ignored.
+ * - Any restrictive/negation cue strictly outranks permissive cues.
+ * - Ambiguous/hedged statements return null so existing constraints are never relaxed.
+ */
+export function resolveDirectivePolarity(body: string): 'forbid' | 'allow' | null {
+  let sawPermissive = false;
+  let sawAmbiguous = false;
+  for (const sentence of splitSentences(body)) {
+    const parts = splitSubClauses(sentence);
+    const clauses = parts.length > 0 ? parts : [sentence];
+    for (const clause of clauses) {
+      if (isNonCommittedStatement(clause) || classifyClauseModality(clause) !== 'committed') continue;
+      if (RESTRICTIVE_RE.test(clause) || NEGATION_RE.test(clause)) return 'forbid';
+      if (PERMISSIVE_RE.test(clause)) {
+        if (AMBIGUOUS_DIRECTIVE_RE.test(clause)) sawAmbiguous = true;
+        else sawPermissive = true;
+      }
+    }
+  }
+  if (!sawPermissive || sawAmbiguous) return null;
+  if (RESTRICTIVE_RE.test(body) || NEGATION_RE.test(body)) {
+    // Defense-in-depth: never emit 'allow' if any un-excluded negation cue exists in the same directive body.
+    return sawPermissive ? null : 'forbid';
+  }
+  return 'allow';
 }
 
 export function extractTopicTokens(text: string): Set<string> {
