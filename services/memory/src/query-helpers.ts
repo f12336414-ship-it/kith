@@ -1,3 +1,4 @@
+import type { SidecarCallOptions, SidecarCallStatus, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
 import { sha256Hex, stableStringify } from './tokenizer.js';
 import {
@@ -72,6 +73,7 @@ export interface ReflectRequest {
   limit?: number;
   maxChars?: number;
   includePlaybookHistory?: boolean;
+  sidecarBudgetMs?: number;
 }
 
 export interface ReflectResponse {
@@ -83,6 +85,8 @@ export interface ReflectResponse {
   suppressedStaleMemoryIds: string[];
   engineStatus: EngineState['engineStatus'];
   degraded: boolean;
+  sidecarStatus?: SidecarCallStatus;
+  sidecarLatencyMs?: number;
 }
 
 export function canReadWork(auth: AuthContext, scope: string | undefined | null): boolean {
@@ -235,23 +239,59 @@ export function traceProvenanceFromStore(store: MemoryCoreStore, ownerId: string
   return { root: `${startKind}:${startId}`, nodes: [...visited], edges };
 }
 
-export function safeFtsMemoriesQuery(store: MemoryCoreStore, ownerId: string, expr: string, limit: number, mapper: (r: Record<string, unknown>) => MemoryRecord) {
-  try {
-    const rows = store.db.prepare(
-      `SELECT m.* FROM memories_fts f JOIN memories m ON m.memory_id = f.memory_id AND m.revision = f.revision
-       WHERE memories_fts MATCH ? AND m.owner_id = ? ORDER BY bm25(memories_fts) LIMIT ?`
-    ).all(expr, ownerId, limit) as Array<Record<string, unknown>>;
-    return rows.map(mapper);
-  } catch { return []; }
+export const DEFAULT_RECALL_SIDECAR_BUDGET_MS = 500;
+export const DEFAULT_REFLECT_SIDECAR_BUDGET_MS = 1500;
+export const MAX_SIDECAR_BUDGET_MS = 10_000;
+
+export function clampSidecarBudgetMs(raw: number | undefined, fallback: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) return fallback;
+  return Math.max(0, Math.min(MAX_SIDECAR_BUDGET_MS, Math.trunc(raw)));
 }
 
-export function safeFtsEventsQuery(store: MemoryCoreStore, ownerId: string, expr: string, limit: number, mapper: (r: Record<string, unknown>) => EventRecord) {
+export interface BoundedSidecarResult<T> {
+  ok: boolean;
+  value?: T;
+  status: SidecarCallStatus;
+  latencyMs: number;
+}
+
+export async function runSidecarWithBudget<T>(
+  fn: (opts: SidecarCallOptions) => Promise<T>,
+  budgetMs: number,
+  telemetry?: SidecarTelemetryTracker
+): Promise<BoundedSidecarResult<T>> {
+  const started = Date.now();
+  const ctrl = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let raw: Promise<T>;
   try {
-    const rows = store.db.prepare(
-      `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
-       FROM events_fts f JOIN events e ON e.event_id = f.event_id LEFT JOIN event_context c ON c.event_id = e.event_id
-       WHERE events_fts MATCH ? AND e.owner_id = ? ORDER BY bm25(events_fts) LIMIT ?`
-    ).all(expr, ownerId, limit) as Array<Record<string, unknown>>;
-    return rows.map(mapper);
-  } catch { return []; }
+    raw = Promise.resolve(fn({ signal: ctrl.signal, timeoutMs: budgetMs }));
+  } catch (err) {
+    raw = Promise.reject(err);
+  }
+  raw.catch(() => {});
+  const task = raw.then(
+    (value) => ({ kind: 'ok' as const, value }),
+    (err: unknown) => ({ kind: 'error' as const, err })
+  );
+  const timeoutPromise = new Promise<{ kind: 'timeout' }>((resolve) => {
+    timer = setTimeout(() => { ctrl.abort(); resolve({ kind: 'timeout' }); }, budgetMs);
+    timer.unref?.();
+  });
+  const outcome = await Promise.race([task, timeoutPromise]);
+  if (timer) clearTimeout(timer);
+  const latencyMs = Date.now() - started;
+  if (outcome.kind === 'ok') {
+    telemetry?.recordSuccess(latencyMs);
+    return { ok: true, value: outcome.value, status: 'ok', latencyMs };
+  }
+  if (outcome.kind === 'timeout') {
+    telemetry?.recordFailure('timeout', latencyMs, `Sidecar exceeded ${budgetMs}ms budget`);
+    return { ok: false, status: 'timeout', latencyMs };
+  }
+  const err = outcome.err;
+  const isTimeout = err instanceof Error && (err.name === 'AbortError' || /timeout|abort/i.test(err.message));
+  const status: SidecarCallStatus = isTimeout ? 'timeout' : 'error';
+  telemetry?.recordFailure(status, latencyMs, err);
+  return { ok: false, status, latencyMs };
 }
