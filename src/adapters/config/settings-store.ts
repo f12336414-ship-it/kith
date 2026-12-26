@@ -138,25 +138,28 @@ function sanitizeMemoryService(base: MemoryServiceSettings, patch?: Partial<Memo
   if (typeof patch.baseUrl === 'string' && patch.baseUrl.trim()) {
     try {
       const parsed = new URL(patch.baseUrl.trim());
-      const okProto = parsed.protocol === 'https:' || (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()));
-      if (okProto && !parsed.username && !parsed.password) baseUrl = parsed.origin;
+      if ((parsed.protocol === 'https:' || (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()))) && !parsed.username && !parsed.password) baseUrl = parsed.origin;
     } catch {}
   }
   let mcpGatewayUrl = base.mcpGatewayUrl;
-  if (patch.mcpGatewayUrl === '') {
-    mcpGatewayUrl = undefined;
-  } else if (typeof patch.mcpGatewayUrl === 'string' && patch.mcpGatewayUrl.trim()) {
+  if (patch.mcpGatewayUrl === '') mcpGatewayUrl = undefined;
+  else if (typeof patch.mcpGatewayUrl === 'string' && patch.mcpGatewayUrl.trim()) {
     try {
       const parsed = new URL(patch.mcpGatewayUrl.trim());
-      const okProto = parsed.protocol === 'https:' || (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()));
-      if (okProto && !parsed.username && !parsed.password) mcpGatewayUrl = parsed.origin + parsed.pathname.replace(/\/+$/, '');
+      if ((parsed.protocol === 'https:' || (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()))) && !parsed.username && !parsed.password) mcpGatewayUrl = parsed.origin + parsed.pathname.replace(/\/+$/, '');
     } catch {}
+  }
+  let mcpGatewayRoot = base.mcpGatewayRoot;
+  if (patch.mcpGatewayRoot === '') mcpGatewayRoot = undefined;
+  else if (typeof patch.mcpGatewayRoot === 'string' && patch.mcpGatewayRoot.trim() && path.isAbsolute(patch.mcpGatewayRoot.trim())) {
+    mcpGatewayRoot = path.resolve(patch.mcpGatewayRoot.trim());
   }
   const safeId = (v: unknown, fb: string) => (typeof v === 'string' && SAFE_ID_RE.test(v.trim()) ? v.trim() : fb);
   return {
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
     baseUrl,
     ...(mcpGatewayUrl ? { mcpGatewayUrl } : {}),
+    ...(mcpGatewayRoot ? { mcpGatewayRoot } : {}),
     ownerId: safeId(patch.ownerId, base.ownerId),
     sourceId: safeId(patch.sourceId, base.sourceId),
     autoRecall: patch.autoRecall !== undefined ? Boolean(patch.autoRecall) : base.autoRecall,

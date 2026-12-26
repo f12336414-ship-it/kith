@@ -24,15 +24,33 @@ export interface WorkstreamSyncWiring {
 }
 
 export function wireWorkstreamSyncAndAudit(deps: WorkstreamSyncWiringDeps): WorkstreamSyncWiring {
+  const memCfg = deps.settings.get().memoryService;
   const gatewaySync = deps.memoryService.client
     ? new WorkstreamGatewaySync({
         rootDir: deps.rootDir,
         workspaceDir: deps.workspaceDir,
+        gatewayRoot: memCfg?.mcpGatewayRoot,
+        gatewayEnabled: Boolean(memCfg?.mcpGatewayUrl),
         client: deps.memoryService.client,
         secrets: deps.secrets,
         redact: redactSecrets,
       })
     : undefined;
+
+  let disposed = false;
+  if (gatewaySync && deps.memoryService.enabled) {
+    queueMicrotask(() => {
+      if (disposed) return;
+      const targets = deps.workstreamRepo.list()
+        .filter((w) => w.status === 'active')
+        .map((w) => ({ slug: w.slug, workId: w.workId, title: w.title, status: w.status }));
+      void gatewaySync.retryPending(targets).then((res) => {
+        if (!res.ok) console.warn('[kith] Startup workstream gateway retry incomplete:', redactSecrets(res.detail));
+      }).catch((err) => {
+        console.warn('[kith] Startup workstream gateway retry error:', redactSecrets(err instanceof Error ? err.message : String(err)));
+      });
+    });
+  }
 
   const unsubscribe = deps.eventBus.on('workstream.lifecycle', (ev) => {
     if (!gatewaySync || !deps.memoryService.enabled) return;
@@ -42,8 +60,8 @@ export function wireWorkstreamSyncAndAudit(deps: WorkstreamSyncWiringDeps): Work
       title: ev.title,
       status: ev.status,
     }).then((res) => {
-      if (!res.ok) {
-        console.warn(`[kith] Workstream gateway sync failed (${ev.slug}):`, redactSecrets(res.error ?? res.detail));
+      if (!res.ok || (ev.status === 'active' && res.state !== 'skipped_direct' && !res.verifiedRead)) {
+        console.warn(`[kith] Workstream gateway sync incomplete (${ev.slug}, state=${res.state ?? 'unknown'}):`, redactSecrets(res.error ?? res.detail));
       }
     }).catch((err) => {
       console.warn(`[kith] Workstream gateway sync error (${ev.slug}):`, redactSecrets(err instanceof Error ? err.message : String(err)));
@@ -111,6 +129,23 @@ export function wireWorkstreamSyncAndAudit(deps: WorkstreamSyncWiringDeps): Work
         detail: `pending=${outbox.pending}, failed=${outbox.failed}, conflict=${outbox.conflict}`,
         actionHint: outboxOk ? undefined : 'Inspect failed/conflict outbox items and trigger memory sync.',
       });
+      if (gatewaySync) {
+        const activeSlugs = deps.workstreamRepo.list().filter((w) => w.status === 'active').map((w) => w.slug);
+        const bySlug = new Map(gatewaySync.listReadiness().map((r) => [r.slug, r]));
+        const unready = activeSlugs.filter((slug) => {
+          const rec = bySlug.get(slug);
+          return rec && (rec.state === 'pending_sync' || rec.state === 'failed');
+        });
+        checks.push({
+          id: 'workstream-gateway-readiness',
+          label: 'Workstream Gateway Readiness',
+          ok: unready.length === 0,
+          detail: unready.length === 0
+            ? `${activeSlugs.length} active workstream(s) ready or unflagged`
+            : `unready: ${unready.map((s) => `${s}(${bySlug.get(s)?.state})`).join(', ')}`,
+          actionHint: unready.length === 0 ? undefined : 'Run POST /api/memory/v2/sync-workstreams or npm run recover:stack',
+        });
+      }
     }
     const audit = getPermissionAudit();
     checks.push({
@@ -127,6 +162,6 @@ export function wireWorkstreamSyncAndAudit(deps: WorkstreamSyncWiringDeps): Work
     syncAllWorkstreams,
     getPermissionAudit,
     doctorExtraChecks,
-    dispose: () => unsubscribe(),
+    dispose: () => { disposed = true; unsubscribe(); },
   };
 }

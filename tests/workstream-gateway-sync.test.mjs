@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { resolveMcpGatewayRoot } from '../dist/adapters/memory/gateway-root-resolver.js';
 import { WorkstreamGatewaySync } from '../dist/adapters/memory/workstream-gateway-sync.js';
 
 function makeTempGateway() {
@@ -114,21 +115,123 @@ test('WorkstreamGatewaySync fails verification if memory_reflect leaks to work r
   assert.equal(recalled, false);
 });
 
-test('WorkstreamGatewaySync skips gracefully when gateway script is absent', async (t) => {
+test('WorkstreamGatewaySync fails closed as pending_sync when gateway script is absent (default gateway mode)', async (t) => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-root-noscr-'));
+  const wsDir = path.join(rootDir, 'workspace');
   t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
 
   const sync = new WorkstreamGatewaySync({
     rootDir,
-    workspaceDir: path.join(rootDir, 'workspace'),
+    workspaceDir: wsDir,
     gatewayRoot: path.join(rootDir, 'missing-gateway'),
     client: { registerWork: async (i) => ({ ok: true, workId: i.workId, alias: i.alias }) },
     secrets: { get: () => undefined },
   });
 
   const res = await sync.syncWorkstream({ slug: 'alpha', workId: 'work_alpha', status: 'active' });
-  assert.equal(res.ok, true);
+  assert.equal(res.ok, false);
+  assert.equal(res.state, 'pending_sync');
   assert.equal(res.synced, false);
   assert.equal(res.verifiedRead, false);
-  assert.match(res.detail, /skipped/i);
+  assert.match(res.detail, /pending sync/i);
+
+  const readinessFile = path.join(wsDir, 'workstream-gateway-readiness.json');
+  assert.ok(fs.existsSync(readinessFile));
+  const persisted = JSON.parse(fs.readFileSync(readinessFile, 'utf8'));
+  assert.equal(persisted.alpha.state, 'pending_sync');
+  assert.equal(persisted.alpha.attempts, 1);
+
+  const batch = await sync.syncAll([{ slug: 'alpha', workId: 'work_alpha', status: 'active' }]);
+  assert.equal(batch.ok, false);
+  assert.equal(batch.synced, false);
+  assert.equal(batch.results[0].state, 'pending_sync');
+});
+
+test('WorkstreamGatewaySync records skipped_direct when gatewayEnabled is explicitly false', async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-root-direct-'));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+
+  const sync = new WorkstreamGatewaySync({
+    rootDir,
+    workspaceDir: path.join(rootDir, 'workspace'),
+    gatewayRoot: path.join(rootDir, 'missing-gateway'),
+    gatewayEnabled: false,
+    client: { registerWork: async (i) => ({ ok: true, workId: i.workId, alias: i.alias }) },
+    secrets: { get: () => undefined },
+  });
+
+  const res = await sync.syncWorkstream({ slug: 'direct', workId: 'work_direct', status: 'active' });
+  assert.equal(res.ok, true);
+  assert.equal(res.state, 'skipped_direct');
+  assert.equal(res.synced, false);
+  assert.equal(res.verifiedRead, false);
+});
+
+test('WorkstreamGatewaySync.retryPending transitions pending_sync workstream to ready once script appears', async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-root-retry-'));
+  const gwDir = path.join(rootDir, 'delayed-gw');
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+
+  const sync = new WorkstreamGatewaySync({
+    rootDir,
+    workspaceDir: path.join(rootDir, 'workspace'),
+    gatewayRoot: gwDir,
+    client: {
+      registerWork: async (i) => ({ ok: true, workId: i.workId, alias: i.alias }),
+      probeMcp: async (auth) => ({
+        ok: true, viaGateway: true,
+        tools: ['memory_recall', 'memory_source', 'memory_timeline'],
+        toolCount: 3, roleKey: `work:${auth.workSlug}`, checkedAt: new Date().toISOString(),
+      }),
+      recall: async () => ({
+        items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [],
+        committedSeq: 1, indexedThrough: 1, extractedThrough: 1, indexLagSeq: 0,
+        tailScanned: false, engineStatus: 'ok', degraded: false,
+      }),
+    },
+    secrets: { get: () => undefined, reload: () => {} },
+    execFileImpl: async () => ({ stdout: 'ok', stderr: '' }),
+  });
+
+  const target = { slug: 'beta', workId: 'work_beta', status: 'active' };
+  const first = await sync.syncWorkstream(target);
+  assert.equal(first.state, 'pending_sync');
+
+  fs.mkdirSync(path.join(gwDir, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(gwDir, 'scripts', 'sync-workstreams.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+
+  const retried = await sync.retryPending([target]);
+  assert.equal(retried.ok, true);
+  assert.equal(retried.results[0].state, 'ready');
+  assert.equal(sync.listReadiness().find((r) => r.slug === 'beta')?.state, 'ready');
+});
+
+test('resolveMcpGatewayRoot obeys explicit > env > sibling > home_project without falling back past explicit/env', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-gw-res-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const rootDir = path.join(base, 'repo');
+  const homeDir = path.join(base, 'home');
+  const siblingGw = path.join(base, 'mcp-gateway');
+  const homeGw = path.join(homeDir, 'project', 'mcp-gateway');
+  fs.mkdirSync(path.join(homeGw, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(homeGw, 'scripts', 'sync-workstreams.sh'), '#!/bin/sh\n');
+
+  const explicit = resolveMcpGatewayRoot({ explicitRoot: path.join(base, 'no-such'), envRoot: homeGw, rootDir, homeDir });
+  assert.equal(explicit.source, 'explicit');
+  assert.equal(explicit.exists, false);
+
+  const fromEnv = resolveMcpGatewayRoot({ envRoot: path.join(base, 'no-env'), rootDir, homeDir });
+  assert.equal(fromEnv.source, 'env');
+  assert.equal(fromEnv.exists, false);
+
+  const fromHome = resolveMcpGatewayRoot({ envRoot: '', rootDir, homeDir });
+  assert.equal(fromHome.source, 'home_project');
+  assert.equal(fromHome.exists, true);
+  assert.equal(fromHome.root, path.resolve(homeGw));
+
+  fs.mkdirSync(path.join(siblingGw, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(siblingGw, 'scripts', 'sync-workstreams.sh'), '#!/bin/sh\n');
+  const fromSibling = resolveMcpGatewayRoot({ envRoot: '', rootDir, homeDir });
+  assert.equal(fromSibling.source, 'sibling');
+  assert.equal(fromSibling.root, path.resolve(siblingGw));
 });
