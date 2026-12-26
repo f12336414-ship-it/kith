@@ -5,11 +5,11 @@ import { commitEventExtractionInTx } from './extractor-consolidate.js';
 import type { MemoryExtractorAdapter } from './extractor.js';
 import {
   claimJobBatch,
-  collectRebuildItems,
   finalizeRebuildState,
   type JobRow,
   markJobFailedRecord,
   processSidecarJob,
+  streamRebuildSidecar,
 } from './job-worker-helpers.js';
 import type { SidecarEngineAdapter } from './sidecar.js';
 import { mapEventRow, type MemoryCoreStore } from './store.js';
@@ -286,8 +286,7 @@ export class MemoryJobWorker {
       const preRemoveIds = (this.store.db.prepare(
         `SELECT job_id FROM jobs WHERE owner_id = ? AND action IN ('remove_event', 'remove_memory') AND state IN ('pending', 'failed', 'dead')`
       ).all(ownerId) as Array<{ job_id: string }>).map((r) => r.job_id);
-      const items = collectRebuildItems(this.store, ownerId, snapshotSeq);
-      const { rebuiltCount } = await this.sidecar.rebuildBank(ownerId, items);
+      const { rebuiltCount } = await streamRebuildSidecar(this.store, this.sidecar, ownerId, snapshotSeq, this.batchSize);
       finalizeRebuildState(this.store, ownerId, snapshotSeq, rebuiltCount, preRemoveIds);
       return { rebuiltCount, engineStatus: 'ok' };
     } finally {
