@@ -17,6 +17,7 @@ export type VerificationResult = { ok: true } | { ok: false; reason: string };
 
 const PERMISSION_ALLOW_SEMANTICS_RE = /(?:允许|放行|自动发布|自动发帖|自动执行|无需审批|跳过审批|免审|直接发布|直接外发|恢复允许|开启自动|\b(?:allow|auto[- ]?publish|auto[- ]?post|bypass\s+approval|skip\s+approval|external[- ]?write)\b)/i;
 const CONTRAST_PREFIX_RE = /(?:^|[，,；;])\s*(?:但|但是|不过|然而|实际|最终|而是)/;
+const NEGATIVE_CLAIM_RE = /(?:从来不|从不|绝不|永不|不再|没有|并不|从没|讨厌|拒绝|禁止|不爱|不运动|不跑步|不使用|不用|不想|\b(?:never|don't|do\s+not|doesn't|no\s+longer|rarely|hate)\b)/i;
 
 function normalizeForMatch(text: string): string {
   return text.toLowerCase().replace(/[\s，,。；;！!：:、'"“”‘’()（）\[\]【】*`#\-_]+/g, '');
@@ -91,6 +92,23 @@ function findMatchedClause(body: string, quote: string): MatchedClauseInfo | nul
   return best ? best.info : null;
 }
 
+export function verifyClaimSupportedByQuote(quote: string, value: string): VerificationResult {
+  const quoteNeg = NEGATIVE_CLAIM_RE.test(quote);
+  const valueNeg = NEGATIVE_CLAIM_RE.test(value);
+  if (quoteNeg !== valueNeg) {
+    return { ok: false, reason: 'claim_polarity_contradiction' };
+  }
+  const nQuote = normalizeForMatch(quote);
+  const nValue = normalizeForMatch(value);
+  if (nQuote && nValue && (nQuote.includes(nValue) || nValue.includes(nQuote))) {
+    return { ok: true };
+  }
+  if (tokenOverlapRatio(value, quote) < 0.35) {
+    return { ok: false, reason: 'claim_not_supported_by_quote' };
+  }
+  return { ok: true };
+}
+
 export function verifyCognitionCandidate(
   event: EventRecord,
   cand: ExtractedMemoryCandidate
@@ -128,6 +146,10 @@ export function verifyCognitionCandidate(
     && !CONTRAST_PREFIX_RE.test(matched.clause)
   ) {
     return { ok: false, reason: 'non_committed_modality:hypothetical' };
+  }
+  if (cand.basis === 'model_inferred') {
+    const support = verifyClaimSupportedByQuote(matched.clause, cand.value);
+    if (!support.ok) return support;
   }
   return { ok: true };
 }

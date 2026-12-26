@@ -80,11 +80,16 @@ export class RuleBasedMemoryExtractor implements MemoryExtractorAdapter {
     }
 
     const out: ExtractedMemoryCandidate[] = [];
-    const seenKeys = new Set<string>();
+    const indexByKey = new Map<string, number>();
     const push = (c: ExtractedMemoryCandidate) => {
       const k = `${c.subjectKey}|${c.appliesTo}`;
-      if (seenKeys.has(k)) return;
-      seenKeys.add(k);
+      const existingIdx = indexByKey.get(k);
+      if (existingIdx !== undefined) {
+        // Same-message self-correction: keep the last committed statement for the same key.
+        out[existingIdx] = c;
+        return;
+      }
+      indexByKey.set(k, out.length);
       out.push(c);
     };
 
@@ -210,71 +215,5 @@ export class RuleBasedMemoryExtractor implements MemoryExtractorAdapter {
       });
     }
     return out;
-  }
-}
-
-export interface OpenAICompatibleExtractorOptions {
-  baseUrl: string;
-  model: string;
-  apiKey?: string;
-  timeoutMs?: number;
-  version?: string;
-  fetchImpl?: typeof fetch;
-}
-
-export class OpenAICompatibleMemoryExtractor implements MemoryExtractorAdapter {
-  readonly version: string;
-  private readonly baseUrl: string;
-  private readonly model: string;
-  private readonly apiKey?: string;
-  private readonly timeoutMs: number;
-  private readonly fetchImpl: typeof fetch;
-
-  constructor(opts: OpenAICompatibleExtractorOptions) {
-    this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
-    this.model = opts.model;
-    this.apiKey = opts.apiKey;
-    this.timeoutMs = Math.max(500, opts.timeoutMs ?? 15_000);
-    this.version = opts.version ?? `llm:${opts.model}`;
-    this.fetchImpl = opts.fetchImpl ?? fetch;
-  }
-
-  async extract(event: EventRecord): Promise<ExtractedMemoryCandidate[]> {
-    if (event.deletedAt || !event.body?.trim() || event.kind.startsWith('playbook_')) return [];
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
-    try {
-      const res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
-        method: 'POST', headers, signal: ctrl.signal,
-        body: JSON.stringify({
-          model: this.model, temperature: 0, response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: 'Extract durable personal memories as JSON {"items":[{"kind":"rule|schedule|decision|preference|fact","subjectKey":"...","subject":"...","value":"...","appliesTo":"global|workId","evidenceQuote":"..."}]}. Return empty items for transient chatter.' },
-            { role: 'user', content: JSON.stringify({ kind: event.kind, actor: event.actor, workId: event.context?.workId ?? 'global', body: event.body }) },
-          ],
-        }),
-      });
-      if (!res.ok) throw new Error(`Extractor HTTP ${res.status}`);
-      const data = await res.json() as { choices?: Array<{ message?: { content?: string } }> };
-      const parsed = JSON.parse(data.choices?.[0]?.message?.content ?? '{}') as { items?: unknown[] };
-      if (!Array.isArray(parsed.items)) return [];
-      const out: ExtractedMemoryCandidate[] = [];
-      for (const row of parsed.items) {
-        if (!row || typeof row !== 'object') continue;
-        const r = row as Record<string, unknown>;
-        if (!['rule', 'schedule', 'decision', 'preference', 'fact'].includes(String(r.kind))) continue;
-        if (typeof r.subjectKey !== 'string' || typeof r.subject !== 'string' || typeof r.value !== 'string') continue;
-        out.push({
-          kind: r.kind as ExtractedMemoryCandidate['kind'],
-          subjectKey: r.subjectKey.trim(), subject: r.subject.trim().slice(0, 120), value: r.value.trim().slice(0, 500),
-          appliesTo: typeof r.appliesTo === 'string' && r.appliesTo.trim() ? r.appliesTo.trim() : 'global',
-          basis: 'model_inferred', generatorVersion: this.version, validFrom: event.occurredAt,
-          metadata: typeof r.evidenceQuote === 'string' ? { evidenceQuote: r.evidenceQuote.trim() } : undefined,
-        });
-      }
-      return out;
-    } finally { clearTimeout(timer); }
   }
 }

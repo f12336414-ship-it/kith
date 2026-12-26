@@ -2,9 +2,12 @@ import type { ClauseModality } from './cognition-types.js';
 
 export const HYPOTHETICAL_RE = /(?:如果|假如|假设|要是|倘若|万一|试想|设想|倘使|\b(?:if\s+i|what\s+if|suppose|assuming|hypothetically)\b)/i;
 export const QUESTION_RE = /(?:[?？]\s*$|会有什么|有什么风险|怎么样|好不好|行不行|可行吗|靠谱吗|是不是|能不能|要不要|吗$|呢$|么$|\b(?:should\s+i|would\s+it|what\s+are\s+the\s+risks)\b)/i;
-export const QUOTED_RE = /(?:有人说|别人说|他说|她说|他们说|网上说|文章说|同事说|某人说|据称|听说|转述|引用|\b(?:someone\s+said|according\s+to)\b)/i;
+export const QUOTED_RE = /(?:有人说|别人说|他说|她说|他们说|网上说|文章说|同事说|某人说|据称|听说|转述|引用|会议纪要|纪要里|文档里|记录里|聊天记录|日志里|摘录|备忘录里|邮件里|报告里|原文写着|写着|写道|记录着|记载|\b(?:someone\s+said|according\s+to)\b)/i;
+export const UNDECIDED_RE = /(?:还没(?:有)?(?:决定|选定|确定|定下来|拍板)|尚未(?:决定|选定|确定)|暂未(?:决定|选定|确定)|没(?:有)?决定|并没有决定|不打算|不想用|\b(?:haven't|have\s+not|not\s+yet)\s+(?:decided|chosen|settled)\b)/i;
 export const TENTATIVE_RE = /(?:也许|可能|待定|考虑一下|回头再看|先想想|暂未决定|\b(?:maybe|might|considering|not\s+sure)\b)/i;
 export const REJECTED_RE = /(?:排除|否决|否掉|淘汰|不考虑|放弃方案|没采用|不采用)/i;
+const SELF_CORRECT_PREFIX_RE = /^(?:算了|不对|换一下|重新定|改一下|更正一下)[，,：:\s]+/;
+const REPORTED_QUOTE_WRAP_RE = /(?:里|写|说|提|记|称|引|据)[^「『“"]{0,8}[「『“"][^」』”"]+[」』”"]/;
 
 export const DECISION_CUE_RE = /(?:我决定|决定用|决定采用|选择用|选定|就定|定为|定成|定下来|拍板|改用|换成|改为|改成|迁到|迁移到|不再用|不再使用|最终选择|采纳|确认采用|定方案|就用[^，,。；;？?]{1,24}吧|\b(?:decided?\s+to|settled\s+on|going\s+with|switched?\s+to|migrate\s+to)\b)/i;
 const COMMITTED_REPLACE_RE = /(?:改用|换成|改为|改成|迁到|迁移到|决定用|决定采用|最终选择|选定|就定|定为|定成|拍板|确认采用|\b(?:switched?\s+to|decided?\s+to|settled\s+on|going\s+with|migrate\s+to)\b)/i;
@@ -61,12 +64,12 @@ export function splitSubClauses(sentence: string): string[] {
 }
 
 export function classifyClauseModality(clause: string): ClauseModality {
-  const trimmed = clause.trim();
+  const trimmed = clause.trim().replace(SELF_CORRECT_PREFIX_RE, '').trim();
   if (!trimmed) return 'tentative';
   if (HYPOTHETICAL_RE.test(trimmed)) return 'hypothetical';
   if (QUESTION_RE.test(trimmed)) return 'question';
-  if (QUOTED_RE.test(trimmed)) return 'quoted';
-  if (TENTATIVE_RE.test(trimmed)) return 'tentative';
+  if (QUOTED_RE.test(trimmed) || REPORTED_QUOTE_WRAP_RE.test(trimmed)) return 'quoted';
+  if (UNDECIDED_RE.test(trimmed) || TENTATIVE_RE.test(trimmed)) return 'tentative';
   if (REJECTED_RE.test(trimmed) && !COMMITTED_REPLACE_RE.test(trimmed)) return 'rejected';
   return 'committed';
 }
@@ -133,7 +136,7 @@ export interface ClauseDecisionSlice {
 }
 
 export function hasMultiTargetDecision(sentence: string, domainKey: string): boolean {
-  const trimmed = sentence.trim().replace(/[。]+$/, '').trim();
+  const trimmed = sentence.trim().replace(/[。]+$/, '').trim().replace(SELF_CORRECT_PREFIX_RE, '').trim();
   if (!trimmed || HYPOTHETICAL_RE.test(trimmed) || QUESTION_RE.test(trimmed)) return false;
   const parts = splitSubClauses(trimmed);
   if (parts.length < 2) return false;
@@ -151,7 +154,7 @@ export function splitDecisionSlices(
   domainKey: string,
   isForcedDecision: boolean
 ): ClauseDecisionSlice[] {
-  const trimmed = sentence.trim().replace(/[。]+$/, '').trim();
+  const trimmed = sentence.trim().replace(/[。]+$/, '').trim().replace(SELF_CORRECT_PREFIX_RE, '').trim();
   if (!trimmed) return [];
   if (HYPOTHETICAL_RE.test(trimmed) || QUESTION_RE.test(trimmed)) return [];
   const parts = splitSubClauses(trimmed);

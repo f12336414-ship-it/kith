@@ -6,10 +6,10 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { exportTombstoneCheckpoint } from './archive-helpers.js';
 import { AuthStore } from './auth-store.js';
-import { buildMemoryExtractorFromConfig } from './cognition-llm.js';
+import { OpenAICompatibleCognitionExtractor } from './cognition-llm.js';
 import { consolidateOwnerMemory, listDigests } from './cognition-synthesis.js';
 import type { CognitionMode, DigestCategory } from './cognition-types.js';
-import type { MemoryExtractorAdapter } from './extractor.js';
+import { type MemoryExtractorAdapter, RuleBasedMemoryExtractor } from './extractor.js';
 import { MemoryJobWorker } from './job-worker.js';
 import { MemoryQueryEngine } from './query.js';
 import { createMemoryHttpServer } from './server.js';
@@ -116,18 +116,24 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
         })
       : undefined);
 
-    const extractor = opts.disableAutoExtract ? undefined : buildMemoryExtractorFromConfig({
-      extractor: opts.extractor,
-      cognitionUrl: opts.cognitionUrl,
-      cognitionModel: opts.cognitionModel,
-      cognitionApiKey: opts.cognitionApiKey,
-      cognitionMode: opts.cognitionMode,
-      cognitionTimeoutMs: opts.cognitionTimeoutMs,
-    });
+    const extractor = opts.disableAutoExtract ? undefined : (opts.extractor ?? new RuleBasedMemoryExtractor());
+    const cogMode = opts.cognitionMode ?? 'shadow';
+    const cognition = (!opts.disableAutoExtract && opts.cognitionUrl && opts.cognitionModel && cogMode !== 'rule_only')
+      ? {
+          extractor: new OpenAICompatibleCognitionExtractor({
+            baseUrl: opts.cognitionUrl,
+            model: opts.cognitionModel,
+            apiKey: opts.cognitionApiKey,
+            timeoutMs: opts.cognitionTimeoutMs,
+          }),
+          mode: cogMode,
+        }
+      : undefined;
     worker = new MemoryJobWorker({
       store,
       sidecar,
       extractor,
+      cognition,
       pollIntervalMs: opts.pollIntervalMs,
     });
 
