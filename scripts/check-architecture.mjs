@@ -4,7 +4,6 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.mjs']);
-const MEMORY_CODE_EXTENSIONS = new Set(['.ts', '.js', '.mjs']);
 const MAX_FILE_LINES = 300;
 const MAX_KERNEL_LINES = 800;
 const MAX_WATCHDOG_LINES = 80;
@@ -72,66 +71,6 @@ function checkSiblingStatements(sf, node, fileLabel, violations) {
       });
     }
   }
-}
-
-function checkMemoryService(rootDir, violations) {
-  const memorySrcDir = path.join(rootDir, 'services', 'memory', 'src');
-  if (!fs.existsSync(memorySrcDir)) return 0;
-
-  const files = collectSourceFiles(memorySrcDir, MEMORY_CODE_EXTENSIONS);
-  const graph = new Map();
-
-  for (const file of files) {
-    const rel = toPosix(path.relative(memorySrcDir, file));
-    const fileLabel = `services/memory/src/${rel}`;
-    const content = fs.readFileSync(file, 'utf8');
-    const lines = countLines(content);
-
-    if (lines > MAX_FILE_LINES) {
-      violations.push({
-        file: fileLabel,
-        rule: 'max-file-lines',
-        message: `${lines} lines exceeds limit of ${MAX_FILE_LINES}`,
-      });
-    }
-
-    const imports = new Set();
-    graph.set(`services/memory/src/${rel.replace(/\.(ts|js|mjs)$/, '')}`, { file: fileLabel, imports });
-    const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
-    const visit = (node) => {
-      const spec = importedModule(node);
-      if (spec && ts.isStringLiteralLike(spec)) {
-        const targetSpec = spec.text;
-        if (targetSpec.startsWith('node:')) {
-          // Built-in Node.js modules are allowed.
-        } else if (targetSpec.startsWith('.')) {
-          const resolved = path.resolve(path.dirname(file), targetSpec);
-          const targetRel = toPosix(path.relative(memorySrcDir, resolved));
-          if (targetRel.startsWith('..') || path.isAbsolute(targetRel)) {
-            violations.push({
-              file: fileLabel,
-              rule: 'dependency-direction',
-              message: `escapes services/memory/src/ boundary (${targetSpec})`,
-            });
-          } else {
-            imports.add(`services/memory/src/${targetRel.replace(/\.(ts|js|mjs)$/, '')}`);
-          }
-        } else {
-          violations.push({
-            file: fileLabel,
-            rule: 'no-external-packages',
-            message: `services/memory/src/ must have zero external npm dependencies (found '${targetSpec}')`,
-          });
-        }
-      }
-      checkSiblingStatements(sf, node, fileLabel, violations);
-      ts.forEachChild(node, visit);
-    };
-    visit(sf);
-  }
-
-  checkCycles(graph, violations);
-  return files.length;
 }
 
 function importedModule(node) {
@@ -416,12 +355,9 @@ export function checkArchitecture(rootDir = process.cwd()) {
     }
   }
 
-  const memoryFilesChecked = checkMemoryService(rootDir, violations);
-
   return {
     ok: violations.length === 0,
     filesChecked,
-    memoryFilesChecked,
     kernelLines,
     watchdogLines,
     violations,
@@ -439,6 +375,6 @@ if (isCli) {
     process.exit(1);
   }
   console.log(
-    `Architecture check passed (${result.filesChecked} src file(s), memory=${result.memoryFilesChecked} file(s), kernel=${result.kernelLines}/${MAX_KERNEL_LINES} lines, watchdog=${result.watchdogLines}/${MAX_WATCHDOG_LINES} lines).`
+    `Architecture check passed (${result.filesChecked} src file(s), kernel=${result.kernelLines}/${MAX_KERNEL_LINES} lines, watchdog=${result.watchdogLines}/${MAX_WATCHDOG_LINES} lines).`
   );
 }

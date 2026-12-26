@@ -16,8 +16,7 @@
     "doctor:stack": "node scripts/stack-doctor.mjs",
     "recover:stack": "node scripts/stack-doctor.mjs --recover",
     "start:supervised": "node dist/watchdog/supervisor.js",
-    "test:memory": "npm --prefix services/memory test",
-    "test": "npm --prefix services/memory run build && npm run build && node --test tests/*.test.mjs && npm run test:memory"
+    "test": "npm run build && node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.13.2",

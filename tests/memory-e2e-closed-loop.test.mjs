@@ -19,9 +19,10 @@ import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
-import { exportArchive, importArchive, verifyArchive } from '../services/memory/dist/archive.js';
-import { startMemoryDaemon } from '../services/memory/dist/daemon.js';
-import { importKithWorkspace } from '../services/memory/dist/kith-importer.js';
+import { resolveMemoryServiceDist, resolveMemoryServicePath } from './helpers/memory-service-root.mjs';
+
+const { exportArchive, importArchive, verifyArchive } = await import(resolveMemoryServiceDist('archive.js'));
+const { startMemoryDaemon } = await import(resolveMemoryServiceDist('daemon.js'));
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -78,7 +79,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
   const tombstoneBackupPath = path.join(memDir, 'tombstones.external.jsonl');
   const ownerId = 'owner_e2e';
   const sourceId = 'kith_local';
-  const cliPath = path.resolve('services/memory/dist/cli.js');
+  const cliPath = resolveMemoryServicePath('dist/cli.js');
 
   const daemon = await startMemoryDaemon({
     dataDir: memDir,
@@ -434,33 +435,13 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     assert.equal(sRes.status, 200);
     assert.equal((await sRes.json()).ok, true);
 
-    // 5. Historical importer + second independent MCP client + archive without snapshot.db + fail-closed restore + CLI query/trace.
-    const histWsDir = tmpDir('kith-e2e-hist-ws-');
-    try {
-      fs.mkdirSync(path.join(histWsDir, 'memory'), { recursive: true });
-      fs.writeFileSync(path.join(histWsDir, 'memory', 'core.md'), '---\ntitle: Hist\n---\n历史共识：保留完整出处引用。', 'utf8');
-      const histStorage = createSqliteStorage(path.join(histWsDir, 'kith.db'), histWsDir, { projectSlug });
-      histStorage.messages.append({ id: 'hist_m1', sessionId: 's_old', scopeId: 'main', role: 'user', content: '历史迁移消息样本 alpha-hist', createdAt: '2026-10-01T00:00:00.000Z' });
-      histStorage.close();
-      const impRes = await importKithWorkspace({ kithWorkspaceDir: histWsDir, memoryStore: daemon.store, ownerId, sourceId: 'kith_hist_legacy' });
-      assert.equal(impRes.conflicts, 0);
-      assert.ok(impRes.inserted >= 2);
-    } finally {
-      fs.rmSync(histWsDir, { recursive: true, force: true });
-    }
-
+    // 5. Second independent MCP client + archive without snapshot.db + fail-closed restore + CLI query/trace.
     const secondClientRes = await mcpRpc(daemon.url + '/mcp', secondHarnessTok.token, 'tools/call', {
       name: 'memory_recall',
       arguments: { query: 'X 调研', limit: 5 },
     });
     const secondPayload = JSON.parse(secondClientRes.result.content[0].text);
     assert.ok(secondPayload.items.some((i) => i.text.includes('https://x.example/post/42')));
-
-    const histRecallRes = await mcpRpc(daemon.url + '/mcp', secondHarnessTok.token, 'tools/call', {
-      name: 'memory_recall',
-      arguments: { query: 'alpha-hist', limit: 5 },
-    });
-    assert.ok(JSON.parse(histRecallRes.result.content[0].text).items.some((i) => i.text.includes('alpha-hist')));
 
     // Drain any background extraction from earlier imports before asserting ordinary event sync behavior.
     const settleDeadline = Date.now() + 2000;

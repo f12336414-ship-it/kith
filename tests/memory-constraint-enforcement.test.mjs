@@ -12,8 +12,10 @@ import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
-import { startMemoryDaemon } from '../services/memory/dist/daemon.js';
+import { resolveMemoryServiceDist } from './helpers/memory-service-root.mjs';
 import { until } from './wait-for.mjs';
+
+const { startMemoryDaemon } = await import(resolveMemoryServiceDist('daemon.js'));
 
 const options = ['allow_once', 'reject_once'].map((kind) => ({ kind, name: kind, optionId: kind }));
 const tool = (toolName, rawInput = {}) => ({ toolName, rawInput, title: toolName, kind: 'other', options });
