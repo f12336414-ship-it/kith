@@ -8,6 +8,8 @@ import type { ExternalActionFinishInput, ExternalActionListQuery, ExternalAction
 import type { TaskCancellation, ToolExecutionContext } from './runtime-ports.js';
 export type { BrowserLauncherPort, BrowserSessionCoordinatorPort, HumanBrowserLease, ObservabilityUiPort } from './web-ports.js';
 import type { MemoryProxyToolHandlers } from './memory-service-ports.js';
+import type { SiteCredentialCheckReport } from './site-credential-types.js';
+export * from './site-credential-types.js';
 export * from './context-types.js';
 export * from './email-types.js';
 export * from './external-action-types.js';
@@ -27,6 +29,8 @@ export interface AgentSessionOptions {
   taskId?: string;
   cwd: string;
   mcpServers: AcpMcpServerConfig[];
+  /** Task Lane least-privilege credential env only (never passed to Chat Lane). */
+  extraEnv?: Readonly<Record<string, string>>;
   onPermission: (req: PermissionRequest, signal?: AbortSignal) => Promise<PermissionDecision>;
 }
 
@@ -170,6 +174,7 @@ export interface InternalToolHandlers extends MemoryProxyToolHandlers {
     wakeAtIso: string;
   }, context?: ToolExecutionContext) => Promise<{ ok: boolean; topicKey: string; wakeAtIso: string }>;
   requestLogin?: (input: LoginRequestInput, context?: ToolExecutionContext) => Promise<LoginResolveResult>;
+  siteCredentialCheck?: (input: { site?: string }, context?: ToolExecutionContext) => Promise<SiteCredentialCheckReport>;
   emailListAccounts?: () => Promise<{ accounts: EmailAccountSummary[] }>;
   emailListMessages?: (input: EmailListInput) => Promise<{
     account: EmailAccountSummary;

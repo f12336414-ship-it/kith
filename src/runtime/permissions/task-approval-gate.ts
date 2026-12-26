@@ -86,11 +86,14 @@ export class TaskApprovalGate {
 
   async approveDesktop(active: ActiveTaskContext, servers: string[]): Promise<boolean> {
     if (!this.isAvailable(active) || !active.task.sideEffect) return false;
-    const req: PermissionRequest = {
-      sessionId: active.task.id, toolName: 'desktop_mcp_mount', title: '授权本次任务查看和操作桌面',
-      rawInput: { servers }, options: ALLOW_OPTIONS,
-    };
+    const req: PermissionRequest = { sessionId: active.task.id, toolName: 'desktop_mcp_mount', title: '授权本次任务查看和操作桌面', rawInput: { servers }, options: ALLOW_OPTIONS };
     return this.admit(active, req, 'execute', '允许本次任务通过 ' + servers.join(', ') + ' 读取屏幕并操作鼠标和键盘？');
+  }
+
+  async approveSiteCredentials(active: ActiveTaskContext, sites: string[]): Promise<boolean> {
+    if (!this.isAvailable(active) || !active.task.sideEffect) return false;
+    const req: PermissionRequest = { sessionId: active.task.id, toolName: 'site_credential_mount', title: '授权本次任务使用受管站点凭据', rawInput: { sites }, options: ALLOW_OPTIONS };
+    return this.admit(active, req, 'execute', '允许本次任务按最小权限临时注入 ' + sites.join(', ') + ' 的托管令牌（仅限本次任务子进程，不写入对话或数据库）？');
   }
 
   async extendBudget(active: ActiveTaskContext, used: number, extra: number, context: string): Promise<boolean> {

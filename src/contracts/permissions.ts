@@ -50,6 +50,7 @@ export const INTERNAL_TOOLS = {
   kith_platform_step: taskRead,
   kith_read_public_page: { ...taskRead, category: 'publicRead' },
   kith_task_environment: taskRead,
+  kith_site_credential_check: sharedRead,
   kith_hf_files: { ...taskRead, category: 'publicRead' },
   kith_drive_connect: { ...taskAction, category: 'helper' },
   kith_sandbox_exec: { lane: 'task', access: 'guarded', category: 'sandbox', reason: '沙箱命令执行' },

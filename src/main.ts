@@ -9,6 +9,8 @@ import { DEFAULT_DISCOVERY_SETTINGS } from './contracts/discovery-types.js';
 import { createInternalToolSpecs, listTaskToolNames, toCapabilityDescriptors } from './adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from './adapters/capabilities/kith-mcp-server.js';
 import { createMonitorScriptReader } from './adapters/capabilities/monitor-script-reader.js';
+import { createSiteCredentialProbe } from './adapters/capabilities/site-credential-probe.js';
+import { buildTaskCredentialEnv } from './runtime/tasks/task-site-credentials.js';
 import { LocalToolsInspector } from './adapters/capabilities/local-tools-inspector.js';
 import { ExternalMcpManager } from './adapters/capabilities/mcp-manager.js';
 import { SkillLoader } from './adapters/capabilities/skill-loader.js';
@@ -167,6 +169,7 @@ async function bootstrap(): Promise<void> {
   const internalToolSpecs = createInternalToolSpecs(
     createInternalToolHandlers({
       workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, workstreams, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
+      siteCredentialProbe: createSiteCredentialProbe({ settings, secrets, redact: redactSecrets, getProxyUrl: () => settings.get().network.proxyUrl }),
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller), reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
       email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions,
       discoveryRepo: storage.discovery, discoveryFeedback: (i, _ctx) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'kith' }) }),
@@ -257,6 +260,7 @@ async function bootstrap(): Promise<void> {
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
     getLocalToolsSummary: () => localTools.formatSummary(),
     memoryRecall: memoryService.recallBridge, memoryDelegation: memoryService.delegationManager, resolveWorkId, isMemoryServiceEnabled: () => memoryService.enabled,
+    resolveSiteCredentialEnv: (sites) => buildTaskCredentialEnv(sites, (k) => secrets.get(k)),
   });
   workstreamRuntime.start(); workstreamRuntime.recoverInterruptedOnStartup();
   taskCompletion.start();

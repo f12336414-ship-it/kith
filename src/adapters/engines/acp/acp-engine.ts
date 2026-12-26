@@ -67,7 +67,10 @@ export class AcpEngine implements AgentEnginePort {
     const { command, args, authMethod } = resolveLaunch(acpCfg);
     const child = spawn(command, args, {
       cwd: options.cwd,
-      env: buildMinimalChildEnv(acpCfg, this.apiKey, this.profileHome, this.proxyUrl, this.managedHome),
+      env: buildMinimalChildEnv(acpCfg, this.apiKey, this.profileHome, this.proxyUrl, {
+        ...this.managedHome,
+        extraEnv: options.lane === 'task' ? options.extraEnv : undefined,
+      }),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       detached: process.platform !== 'win32',

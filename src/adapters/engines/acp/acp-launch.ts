@@ -12,7 +12,10 @@ export interface AcpChildEnvOptions {
   sourceHomeDir?: string;
   authCheckFiles?: readonly (readonly string[])[];
   baseEnv?: NodeJS.ProcessEnv;
+  extraEnv?: Readonly<Record<string, string>>;
 }
+
+const ALLOWED_TASK_CREDENTIAL_ENV_KEYS = new Set(['GH_TOKEN']);
 
 const BASE_ENV_KEYS = [
   'PATH', 'Path', 'PATHEXT', 'SYSTEMROOT', 'SystemRoot', 'ComSpec', 'COMSPEC',
@@ -55,6 +58,11 @@ export function buildMinimalChildEnv(
     env.LOCALAPPDATA = path.join(isolatedHome.homeDir, 'AppData', 'Local');
   }
   env.PERSONAL_MEMORY_DEPTH = computeNextPersonalMemoryDepth(sourceEnv);
+  if (opts?.extraEnv) {
+    for (const [key, val] of Object.entries(opts.extraEnv)) {
+      if (ALLOWED_TASK_CREDENTIAL_ENV_KEYS.has(key) && typeof val === 'string' && val.trim()) env[key] = val.trim();
+    }
+  }
   if (proxyUrl) {
     env.HTTP_PROXY = proxyUrl;
     env.HTTPS_PROXY = proxyUrl;

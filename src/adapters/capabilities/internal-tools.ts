@@ -11,6 +11,7 @@ import { createMemoryToolSpecs, type MemoryToolHandlers } from './memory-tools.j
 import { createEmailToolSpecs } from './email-tools.js';
 import { createMissionToolSpecs } from './mission-tools.js';
 import { createMonitoringToolSpecs } from './monitoring-tools.js';
+import { createSiteCredentialToolSpecs } from './site-credential-tools.js';
 
 export type { InternalToolSpec };
 
@@ -274,6 +275,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
   specs.push(...createMonitoringToolSpecs(handlers, defineTool));
   specs.push(...createDiscoveryToolSpecs(handlers, defineTool, runtime?.proxyUrl));
   specs.push(...createMissionToolSpecs(handlers, defineTool));
+  specs.push(...createSiteCredentialToolSpecs(handlers, defineTool));
   if (handlers.notifyUser) {
     const notifyUser = handlers.notifyUser;
     specs.push(defineTool('kith_notify_user', 'Send a concise proactive QQ/IM notification and main-chat update ONLY after verified external outcomes or blockers (max 2 per task). Never include secrets.', {

@@ -42,7 +42,7 @@ export function buildDynamicCapabilities(deps: CapabilityCatalogDeps): Capabilit
     { id: 'external_mcp_status', lane: 'task', summary: `外部 MCP: ${mcpDesc}` },
     { id: 'task_utilities', lane: 'task', summary: '派发目标和约束即可。后台有环境检查、公开模型文件统计、博客读取和 Drive 授权工具。不要指定临时脚本、读凭据或清理进程，不为被自动拦截的脚本重复派单。' },
     { id: 'loaded_skills', lane: 'task', summary: `Skills: ${skills}` },
-    { id: 'bound_sites', lane: 'task', summary: `已配置站点: ${sitesSummary}` },
+    { id: 'bound_sites', lane: 'chat', summary: `已配置站点: ${sitesSummary}（可用 kith_site_credential_check 只读核验托管 Token 的账号/权限/有效期）` },
     { id: 'bound_emails', lane: 'chat', summary: `已绑定邮箱: ${emailsSummary}` },
     ...(deps.localTools
       ? [{ id: 'installed_cli_tools', lane: 'task' as const, summary: `本机已装 CLI 工具（持久化复用，无需重装）: ${deps.localTools.formatSummary()}` }]

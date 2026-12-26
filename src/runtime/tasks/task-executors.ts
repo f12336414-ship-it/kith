@@ -73,7 +73,7 @@ export function saveOutput(deps: Pick<ExecutionServices, 'maintenance'>, taskId:
 
 export async function executeWorkerTask(
   deps: WorkerServices & { gate: Pick<TaskApprovalGate, 'requestPermission' | 'extendBudget'> },
-  attempt: TaskAttempt, payload: Record<string, unknown>
+  attempt: TaskAttempt, payload: Record<string, unknown>, extraEnv?: Readonly<Record<string, string>>
 ): Promise<TaskOutcome> {
   const { task, traceEvents, controller } = attempt;
   const { signal } = controller;
@@ -108,7 +108,7 @@ export async function executeWorkerTask(
     touchWatchdog(); return ok;
   }, traceEvents, () => controller.abort(new Error('已停止追加工具额度')));
   const session = await deps.engine.createSession({
-    lane: 'task', taskId: task.id, scopeId: task.scopeId, pin, cwd, mcpServers: delegation.mcpServers, signal,
+    lane: 'task', taskId: task.id, scopeId: task.scopeId, pin, cwd, mcpServers: delegation.mcpServers, extraEnv, signal,
     onPermission: async (req, providerSignal) => {
       platforms.observe(req);
       if (!await budget.permit(req.toolCallId)) return { outcome: 'cancelled', reason: 'Budget paused' };

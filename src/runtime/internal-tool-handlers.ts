@@ -2,7 +2,7 @@ import { wakeInstant } from '../contracts/wakeup.js';
 import type {
   ContextLookupPort, DiscoveryRepo, EmailPort, EventSubscriptionRepo, EvolutionToolPort, InternalToolHandlers,
   LoginPromptPort, MemoryServiceClientPort, MemoryToolPort, MonitorPlanRepo, ProactivePort,
-  ToolExecutionContext, SandboxPort, SkillLoaderPort, TaskCancellation, TaskDispatchPort, TaskQueryPort,
+  ToolExecutionContext, SandboxPort, SkillLoaderPort, SiteCredentialCheckPort, TaskCancellation, TaskDispatchPort, TaskQueryPort,
 } from '../contracts/ports.js';
 import { projectSlug } from '../kernel/project-slug.js';
 import type { WorkstreamService } from './workstreams/workstream-service.js';
@@ -29,6 +29,7 @@ export interface ToolHandlerDeps {
   evolution: EvolutionToolPort;
   proactive: Pick<ProactivePort, 'scheduleWakeup'> & Partial<Pick<ProactivePort, 'recordDirectNotice'>>;
   loginPrompts: LoginPromptPort;
+  siteCredentialProbe?: SiteCredentialCheckPort;
   email?: EmailPort;
   contextLookup?: ContextLookupPort;
   actionGuard?: ExternalActionGuard;
@@ -82,12 +83,10 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
   return {
     platformStep: async (step, ctx) => {
       if (!ctx?.taskId || ctx.lane !== 'task' || !deps.reportPlatform) throw new Error('Requires an active workstream task');
-      deps.reportPlatform(ctx.taskId, step);
-      return { ok: true };
+      deps.reportPlatform(ctx.taskId, step); return { ok: true };
     },
     memorySearch: async (query, limit = 8, ctx) => {
-      const trimmed = query.trim();
-      const local = deps.memory.search(trimmed, limit);
+      const trimmed = query.trim(); const local = deps.memory.search(trimmed, limit);
       if (!trimmed || !memSvcEnabled() || !memoryTools) return local;
       const recalled = await memoryTools.memoryRecall!({ query: trimmed, limit }, ctx) as MemoryRecallResultDto;
       return { memories: mapRecallToSearchHits(recalled, limit), lessons: local.lessons };
@@ -210,6 +209,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return { ok: true, topicKey, wakeAtIso };
     },
     requestLogin: (i, ctx) => deps.loginPrompts.request({ ...i, scopeId: scope(ctx), taskId: ctx?.taskId, skipIfLoggedIn: Boolean(ctx?.taskId) }),
+    ...(deps.siteCredentialProbe ? { siteCredentialCheck: (i, ctx) => deps.siteCredentialProbe!.check(i, ctx?.signal) } : {}),
     ...(deps.email ? {
       emailListAccounts: async () => ({ accounts: deps.email!.listAccounts() }),
       emailListMessages: async (input) => {

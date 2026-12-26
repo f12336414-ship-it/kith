@@ -10,6 +10,7 @@ import { executeWorkerTask, type WorkerServices, type TaskOutcome } from './task
 import { persistOutcome, settleTrialLessons } from './task-finalization.js';
 import { taskResources } from './task-resources.js';
 import { prepareTask } from '../workstreams/workstream-context.js';
+import { resolveApprovedTaskCredentialEnv } from './task-site-credentials.js';
 
 interface TaskLaneDeps extends WorkerServices {
   admission?: (task: TaskRecord, active: Iterable<{ task: TaskRecord }>) => 'ready' | 'wait' | 'review';
@@ -21,6 +22,7 @@ interface TaskLaneDeps extends WorkerServices {
   memory: Pick<ProjectMemoryPort, 'listLessons' | 'upsertLesson' | 'readCore' | 'recordLessonFeedback' | 'getLessonById'>;
   notifier: NotifierPort;
   approvalGate?: TaskApprovalGate;
+  resolveSiteCredentialEnv?: (sites: readonly import('../../contracts/site-credential-types.js').TaskCredentialSiteId[]) => Record<string, string>;
   onResume?: () => void;
 }
 interface RunningTask extends ActiveTaskContext {
@@ -236,10 +238,11 @@ export class TaskLaneManager {
         if (attempt.desktopServers?.length && !await this.gate.approveDesktop(attempt, attempt.desktopServers)) {
           throw new Error('桌面控制未获批准，未启动桌面 MCP。');
         }
+        const taskExtraEnv = await resolveApprovedTaskCredentialEnv(task, payload, (sites) => this.gate.approveSiteCredentials(attempt, sites), this.deps.resolveSiteCredentialEnv);
         if (task.kind === 'system-sandbox' && !system) throw new Error('System sandbox request did not survive restart.');
         outcome = system || typeof payload.sandboxCommand === 'string'
           ? await executeSandboxTask(deps, attempt, payload, system?.request)
-          : await executeWorkerTask(deps, attempt, payload);
+          : await executeWorkerTask(deps, attempt, payload, taskExtraEnv);
       } catch (err) {
         outcome = { ok: false, summary: errorMessage(err) };
         traceEvents.push({ step: 'error', error: outcome.summary });
