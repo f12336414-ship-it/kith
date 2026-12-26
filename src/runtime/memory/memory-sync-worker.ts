@@ -46,6 +46,10 @@ export interface MemoryPollResult {
   lineage?: MemoryLineageFields;
 }
 
+function isSeqRegressed(committedSeq: number, cursorSeq: number): boolean {
+  return Number.isSafeInteger(committedSeq) && committedSeq >= 0 && committedSeq < cursorSeq;
+}
+
 export class MemorySyncWorker {
   private readonly batchSize: number;
   private readonly changeLimit: number;
@@ -153,7 +157,7 @@ export class MemorySyncWorker {
         retried += this.requeueForGenerationChange(sendable, 'Stale write ack discarded after generation change');
         return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs, generationChanged: false };
       }
-      if (lineagesDiffer(startSnap.lineage, resLineage)) {
+      if (lineagesDiffer(startSnap.lineage, resLineage) || isSeqRegressed(response.committedSeq, startSnap.state.cursorSeq)) {
         await this.handleGenerationChange(resLineage);
         retried += this.requeueForGenerationChange(sendable, 'Write ack generation mismatch; retrying on new generation');
         return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs, generationChanged: true };
@@ -210,7 +214,7 @@ export class MemorySyncWorker {
       const current = this.lineage.readState();
       return { received: 0, cursorSeq: current.cursorSeq, committedSeq: res.committedSeq, generationChanged: false, lineage: extractLineageFields(current) };
     }
-    if (lineagesDiffer(startSnap.lineage, resLineage)) {
+    if (lineagesDiffer(startSnap.lineage, resLineage) || isSeqRegressed(res.committedSeq, startSnap.state.cursorSeq)) {
       const adopted = await this.handleGenerationChange(resLineage);
       return { received: 0, cursorSeq: 0, committedSeq: res.committedSeq, generationChanged: true, lineage: adopted };
     }
@@ -236,7 +240,7 @@ export class MemorySyncWorker {
     if (this.lineage.isStale(startSnap.version)) {
       const current = this.lineage.readState();
       if (!hasAnyLineage(resLineage) || lineagesDiffer(current, resLineage)) return 0;
-    } else if (lineagesDiffer(startSnap.lineage, resLineage)) {
+    } else if (lineagesDiffer(startSnap.lineage, resLineage) || isSeqRegressed(res.committedSeq, startSnap.state.cursorSeq)) {
       await this.handleGenerationChange(resLineage);
     } else if (hasAnyLineage(resLineage)) {
       this.lineage.adoptLineageKeepingCursor(resLineage, startSnap.version);

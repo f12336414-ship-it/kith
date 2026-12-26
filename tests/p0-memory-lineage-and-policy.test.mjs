@@ -801,3 +801,168 @@ test('P0-6: In-flight write-ack and change-poll generation races never corrupt t
     datasetId: 'ds_race', epoch: 1, generationId: 'gen_3', cursorSeq: 0,
   }, 'new generation cursor and lineage must stay untouched at 0');
 });
+
+test('P0-7: Upgraded v21->v22 cursor with empty lineage detects committedSeq < cursorSeq regression and resets cleanly', async (t) => {
+  const dir = makeTmpDir('kith-p0-upgrade-regress-');
+  const dbPath = path.join(dir, 'kith.db');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Simulate a v21 database with persisted cursorSeq=414 and no lineage columns yet.
+  const raw = new DatabaseSync(dbPath);
+  assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }, 21), 21);
+  raw.prepare("INSERT INTO memory_sync_state (key, value) VALUES ('changes_seq', '414')").run();
+  raw.close();
+
+  const store = createSqliteStorage(dbPath, dir);
+  t.after(() => store.close());
+  assert.deepEqual(store.outbox.getLineageState(), { cursorSeq: 414 });
+
+  const constraintsGate = Promise.withResolvers();
+  const restoredConstraint = makeRemoteConstraint({
+    constraintId: 'cst_restored_120',
+    appliesTo: 'ws:csdn-ops',
+    polarity: 'forbid',
+    enforcement: 'forbid',
+    summary: '恢复库禁止 CSDN 发布',
+    seq: 120,
+  });
+
+  const srv = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    res.setHeader('Content-Type', 'application/json');
+    if (url.pathname === '/v1/sync/changes') {
+      res.writeHead(200);
+      res.end(JSON.stringify({
+        datasetId: 'ds_upgraded',
+        epoch: 1,
+        generationId: 'gen_restored_120',
+        committedSeq: 120,
+        changes: [],
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/constraints/active') {
+      await constraintsGate.promise;
+      res.writeHead(200);
+      res.end(JSON.stringify({
+        datasetId: 'ds_upgraded',
+        epoch: 1,
+        generationId: 'gen_restored_120',
+        committedSeq: 120,
+        constraints: [restoredConstraint],
+      }));
+      return;
+    }
+    if (url.pathname === '/mcp') {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      res.writeHead(200);
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: rpc.id,
+        result: {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              items: [{
+                targetKind: 'memory', id: 'm_pre_upgrade', revision: 1, kind: 'fact', text: 'pre-upgrade cached fact',
+                basis: 'user_explicit', historicalOnly: false, sourceEventIds: [], artifactIds: [],
+                occurredAt: '2026-12-26T00:00:00.000Z', source: 'primary',
+              }],
+              recentUnextractedEvents: [],
+              suppressedStaleMemoryIds: [],
+              committedSeq: 414,
+              indexedThrough: 414,
+              extractedThrough: 414,
+              indexLagSeq: 0,
+              tailScanned: false,
+              engineStatus: 'ok',
+              degraded: false,
+            }),
+          }],
+        },
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => srv.close(r)));
+
+  let grantsCleared = 0;
+  const genChanges = [];
+  const wiring = createMemoryServiceWiring({
+    getSettings: () => ({
+      ...DEFAULT_MEMORY_SERVICE_SETTINGS,
+      enabled: true,
+      autoRecall: true,
+      baseUrl: `http://127.0.0.1:${srv.address().port}`,
+    }),
+    secrets: { get: () => 'tok_any' },
+    outbox: store.outbox,
+    artifacts: store.artifacts,
+    localConstraints: store.localConstraints,
+    onClearPermissionGrants: () => { grantsCleared += 1; },
+    onGenerationChange: (lin) => { genChanges.push(lin); },
+    startWorker: false,
+  });
+  t.after(() => wiring.dispose());
+
+  // Seed pre-upgrade guard state at seq=414 (empty constraints, no lineage) and warm recall cache.
+  wiring.constraintGuard.update([], 414);
+  const warmRecall = await wiring.recallBridge.recallForChatTurn({
+    scopeId: 'main', sessionId: 'acp_pre_upgrade', query: 'fact', isWarmSession: true, isAcpEngine: true,
+  });
+  assert.ok(warmRecall?.includes('pre-upgrade cached fact'));
+  assert.equal(wiring.recallBridge.getSessionStats('acp_pre_upgrade').injectedCount, 1);
+
+  // Poll restored DB at committedSeq=120 (< cursorSeq=414) -> must detect sequence regression!
+  const poll = await wiring.syncWorker.pollChangesOnce();
+  assert.equal(poll.generationChanged, true);
+  assert.equal(poll.cursorSeq, 0);
+  assert.equal(poll.committedSeq, 120);
+  assert.deepEqual(store.outbox.getLineageState(), {
+    datasetId: 'ds_upgraded',
+    epoch: 1,
+    generationId: 'gen_restored_120',
+    cursorSeq: 0,
+  });
+  assert.equal(genChanges.length, 1);
+  assert.equal(genChanges[0].generationId, 'gen_restored_120');
+  assert.equal(grantsCleared, 1);
+  assert.equal(wiring.recallBridge.getSessionStats('acp_pre_upgrade').injectedCount, 0);
+  assert.equal(wiring.constraintGuard.isResyncing(), true);
+  assert.equal(
+    wiring.constraintGuard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision,
+    'ask',
+  );
+
+  // Release constraint refresh (seq=120 < old 414) -> force-replaces cached snapshot cleanly!
+  constraintsGate.resolve();
+  await until(() => !wiring.constraintGuard.isResyncing(), 1500);
+  assert.equal(wiring.constraintGuard.getCommittedSeq(), 120);
+  assert.equal(
+    wiring.constraintGuard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision,
+    'deny',
+  );
+
+  // Also verify minimal mock outbox without lineage fields (check.mjs restore shape: cursor=3, committedSeq=2).
+  let bareSeq = 3;
+  const bareChanges = [];
+  const bareWorker = new MemorySyncWorker({
+    sourceId: 'kith_local',
+    outbox: { getCursor: () => bareSeq, setCursor: (v) => { bareSeq = v; } },
+    artifacts: { readArtifactBinary: () => null },
+    client: {
+      listChanges: async () => ({ committedSeq: 2, changes: [] }),
+    },
+    onGenerationChange: (lin) => { bareChanges.push(lin); },
+  });
+  const barePoll = await bareWorker.pollChangesOnce();
+  assert.equal(barePoll.generationChanged, true);
+  assert.equal(barePoll.cursorSeq, 0);
+  assert.equal(bareSeq, 0);
+  assert.equal(bareChanges.length, 1);
+});
