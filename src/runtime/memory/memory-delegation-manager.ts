@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import type { MemoryContextGrantResponse, MemoryDelegationLineage, MemoryDelegationPort } from '../../contracts/memory-delegation-types.js';
-import { MemoryHttpError } from '../../contracts/memory-lineage-types.js';
 import { DEFAULT_MEMORY_SERVICE_SETTINGS, type MemoryServiceSettings } from '../../contracts/settings-types.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 import {
@@ -12,6 +11,7 @@ import {
   classifyDelegationFallbackReason,
   DELEGATED_MEMORY_MCP_NAME,
   deriveTaskDelegationPolicy,
+  isStaleParentGrantError,
   MIN_FORK_TTL_SEC,
   remainingTtlSec,
   resolveCoherentParent,
@@ -216,7 +216,7 @@ export class MemoryDelegationManager {
             metadata: { lane: 'task', taskId: input.taskId, scopeId: input.scopeId, ...(input.workId ? { workId: input.workId } : {}) },
           }, { signal: input.signal });
         } catch (err) {
-          if (parent.cachedScopeId && !input.parentGrantId && err instanceof MemoryHttpError && err.statusCode === 401) {
+          if (parent.cachedScopeId && !input.parentGrantId && isStaleParentGrantError(err)) {
             if (this.activeRoots.get(parent.cachedScopeId)?.rootGrantId === parent.parentGrantId) {
               this.activeRoots.delete(parent.cachedScopeId);
             }

@@ -879,6 +879,40 @@ test('MemoryDelegationManager falls back cleanly on disabled, 404, partial open+
   );
   assert.equal(okResult, 'completed-despite-revoke-err');
 
+  // 5b. Cached root invalidated by dataset epoch/generation restore (HTTP 403 GRANT_GENERATION_MISMATCH) -> evicts stale root & opens fresh standalone task context.
+  let staleForkHit = false;
+  const epochServer = await startMockDelegationServer(t, {
+    handler: ({ url, res }) => {
+      if (url === '/v1/contexts/fork') {
+        staleForkHit = true;
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Grant invalidated by dataset generation or epoch change', code: 'GRANT_GENERATION_MISMATCH' }));
+        return true;
+      }
+      return false;
+    },
+  });
+  const mgrEpoch = new MemoryDelegationManager({
+    client: new MemoryDelegationClient({ baseUrl: epochServer.baseUrl, secrets }),
+    getSettings: () => ({ enabled: true, baseUrl: epochServer.baseUrl, mcpGatewayUrl: 'http://127.0.0.1:8788/mcp/kith/memory', ownerId: 'o', sourceId: 's', autoRecall: true, primaryTimeoutMs: 150, semanticTimeoutMs: 700, maxItemsPerTurn: 5, maxCharsPerTurn: 1200, acpCumulativeMaxChars: 4800 }),
+  });
+  const preRestoreChat = await mgrEpoch.openForChatSession({ scopeId: 'main', agentLabel: 'acp:codex' });
+  assert.equal(preRestoreChat.active, true);
+  let postRestoreTaskGrantId;
+  await mgrEpoch.withTaskDelegation(
+    { taskId: 't_post_restore', scopeId: 'ws:csdn', workId: 'ws:csdn', capabilityCeiling: { autonomy: 'full', origin: 'workstream_schedule' } },
+    async (lease) => {
+      postRestoreTaskGrantId = lease.grantId;
+      assert.equal(staleForkHit, true);
+      assert.equal(lease.active, true);
+      assert.equal(lease.fallback, false);
+      assert.equal(lease.canDelegate, false);
+      assert.deepEqual(lease.allowedScopes, ['ws:csdn']);
+    },
+  );
+  assert.ok(epochServer.requests.some((r) => r.url === '/v1/grants/revoke' && r.body.grantId === postRestoreTaskGrantId));
+  await preRestoreChat.release();
+
   // 6. Memory wiring exposes delegationClient & delegationManager when enabled, undefined when disabled.
   const ws = makeTmpDir(t, 'kith-p1-wiring-');
   const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws, { sanitize: redactSecrets, projectSlug: (s) => s.toLowerCase() });

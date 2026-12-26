@@ -157,6 +157,16 @@ export function remainingTtlSec(expiresAtMs: number | undefined, nowMs = Date.no
   return Math.floor((expiresAtMs! - nowMs) / 1000) - PARENT_TTL_MARGIN_SEC;
 }
 
+const STALE_PARENT_CODES = new Set([
+  'GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_GENERATION_MISMATCH', 'GRANT_UNKNOWN', 'NOT_FOUND', 'PARENT_NOT_FOUND',
+]);
+
+export function isStaleParentGrantError(err: unknown): boolean {
+  if (!(err instanceof MemoryHttpError)) return false;
+  if (err.statusCode === 401) return true;
+  return (err.statusCode === 403 || err.statusCode === 404) && STALE_PARENT_CODES.has(err.code ?? '');
+}
+
 export function classifyDelegationFallbackReason(err: unknown): string {
   if (err instanceof MemoryHttpError) {
     if (err.statusCode === 404 || err.statusCode === 501) return 'delegation_unsupported';
