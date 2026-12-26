@@ -12,15 +12,16 @@ function isPrivilegedReader(auth: AuthContext): boolean {
 }
 
 export function matchesMemoryTemporal(m: MemoryRecord, req: RecallRequest): boolean {
+  if (m.status === 'withdrawn' && m.value === '[deleted]') return false;
   if (req.asOf) {
-    return (
-      m.validFrom <= req.asOf &&
-      (!m.validTo || m.validTo > req.asOf) &&
-      (!req.knownAt || m.recordedAt <= req.knownAt) &&
-      m.status !== 'withdrawn'
-    );
+    if (!(m.validFrom <= req.asOf && (!m.validTo || m.validTo > req.asOf))) return false;
+    if (req.knownAt) return m.recordedAt <= req.knownAt && (!m.recordedTo || m.recordedTo > req.knownAt);
+    return m.recordedTo === null && m.status !== 'withdrawn';
   }
-  return (!req.knownAt || m.recordedAt <= req.knownAt) && m.status === 'active';
+  if (req.knownAt) {
+    return m.recordedAt <= req.knownAt && (!m.recordedTo || m.recordedTo > req.knownAt);
+  }
+  return m.status === 'active' && m.recordedTo === null;
 }
 
 function buildMemoryScopeClause(auth: AuthContext, workHint?: string): { sql: string; params: string[] } {
@@ -99,14 +100,19 @@ export function searchAuthorizedFtsMemories(
   const baseParams: Array<string | number> = [matchExpr, ownerId];
 
   if (req.asOf) {
-    clauses.push("m.status != 'withdrawn'", 'm.valid_from <= ?', '(m.valid_to IS NULL OR m.valid_to > ?)');
+    clauses.push('m.valid_from <= ?', '(m.valid_to IS NULL OR m.valid_to > ?)');
     baseParams.push(req.asOf, req.asOf);
+    if (req.knownAt) {
+      clauses.push('m.recorded_at <= ?', '(m.recorded_to IS NULL OR m.recorded_to > ?)', "NOT (m.status = 'withdrawn' AND m.value = '[deleted]')");
+      baseParams.push(req.knownAt, req.knownAt);
+    } else {
+      clauses.push("m.status != 'withdrawn'", 'm.recorded_to IS NULL');
+    }
+  } else if (req.knownAt) {
+    clauses.push('m.recorded_at <= ?', '(m.recorded_to IS NULL OR m.recorded_to > ?)', "NOT (m.status = 'withdrawn' AND m.value = '[deleted]')");
+    baseParams.push(req.knownAt, req.knownAt);
   } else {
-    clauses.push("m.status = 'active'");
-  }
-  if (req.knownAt) {
-    clauses.push('m.recorded_at <= ?');
-    baseParams.push(req.knownAt);
+    clauses.push("m.status = 'active'", 'm.recorded_to IS NULL');
   }
   const scope = buildMemoryScopeClause(auth, workHint);
   const sql = `SELECT m.* FROM memories_fts f
@@ -116,7 +122,9 @@ export function searchAuthorizedFtsMemories(
 
   try {
     const stmt = store.db.prepare(sql);
+    const dedupByKnownAt = !req.asOf && Boolean(req.knownAt);
     const collected: MemoryRecord[] = [];
+    const bestById = new Map<string, MemoryRecord>();
     for (let batch = 0, offset = 0; batch < MAX_FTS_BATCHES && offset < MAX_FTS_SCAN_ROWS; batch += 1, offset += batchSize) {
       const rows = stmt.all(...baseParams, ...scope.params, batchSize, offset) as Array<Record<string, unknown>>;
       if (rows.length === 0) break;
@@ -124,12 +132,17 @@ export function searchAuthorizedFtsMemories(
         const m = mapMemoryRow(row);
         if (!matchesMemoryTemporal(m, req) || !canReadWork(auth, m.appliesTo) || !scopeMatchesHint(m.appliesTo)) continue;
         if (!matchesExactQueryTerms(`${m.subject} ${m.value}`, req.query)) continue;
-        collected.push(m);
-        if (collected.length >= targetCount) return collected;
+        if (dedupByKnownAt) {
+          const prev = bestById.get(m.memoryId);
+          if (!prev || m.revision > prev.revision) bestById.set(m.memoryId, m);
+        } else {
+          collected.push(m);
+          if (collected.length >= targetCount) return collected;
+        }
       }
       if (rows.length < batchSize) break;
     }
-    return collected;
+    return dedupByKnownAt ? [...bestById.values()].slice(0, targetCount) : collected;
   } catch {
     return [];
   }
@@ -160,6 +173,14 @@ export function searchAuthorizedFtsEvents(
   if (!allowPlaybooks) {
     clauses.push("e.kind NOT LIKE 'playbook\\_%' ESCAPE '\\'", "e.kind NOT LIKE 'playbook.%'");
   }
+  if (req.asOf) {
+    clauses.push('e.occurred_at <= ?');
+    baseParams.push(req.asOf);
+  }
+  if (req.knownAt) {
+    clauses.push('e.recorded_at <= ?');
+    baseParams.push(req.knownAt);
+  }
   const scope = buildEventScopeClause(auth, workHint);
   const sql = `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id,
       c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
@@ -178,6 +199,7 @@ export function searchAuthorizedFtsEvents(
       for (const row of rows) {
         const ev = mapEventRow(row);
         if (ev.deletedAt || !ev.body || (!allowPlaybooks && isPlaybookKind(ev.kind))) continue;
+        if ((req.asOf && ev.occurredAt > req.asOf) || (req.knownAt && ev.recordedAt > req.knownAt)) continue;
         if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
         if (workHint && ev.context?.workId !== workHint && !auth.grantedEventIds?.includes(ev.eventId)) continue;
         if (!matchesExactQueryTerms(ev.body, req.query)) continue;
@@ -198,13 +220,19 @@ export function collectUnextractedTailFromStore(
   extractedThrough: number,
   committedSeq: number,
   auth: AuthContext,
-  workHint?: string
+  workHint?: string,
+  temporal?: { asOf?: string; knownAt?: string }
 ): { recentUnextractedEvents: RecallItem[]; activeDirectives: EventRecord[] } {
   const recentUnextractedEvents: RecallItem[] = [];
   const activeDirectives: EventRecord[] = [];
   if (committedSeq <= extractedThrough) return { recentUnextractedEvents, activeDirectives };
-  const baseSql = `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq > ? AND e.deleted_at IS NULL AND e.body IS NOT NULL`;
-  const dirRows = store.db.prepare(`${baseSql} AND e.is_directive = 1 ORDER BY e.seq DESC LIMIT 200`).all(ownerId, extractedThrough) as Array<Record<string, unknown>>;
+  const tempClauses: string[] = [];
+  const tempParams: string[] = [];
+  if (temporal?.asOf) { tempClauses.push('e.occurred_at <= ?'); tempParams.push(temporal.asOf); }
+  if (temporal?.knownAt) { tempClauses.push('e.recorded_at <= ?'); tempParams.push(temporal.knownAt); }
+  const tempSql = tempClauses.length > 0 ? ` AND ${tempClauses.join(' AND ')}` : '';
+  const baseSql = `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq > ? AND e.deleted_at IS NULL AND e.body IS NOT NULL${tempSql}`;
+  const dirRows = store.db.prepare(`${baseSql} AND e.is_directive = 1 ORDER BY e.seq DESC LIMIT 200`).all(ownerId, extractedThrough, ...tempParams) as Array<Record<string, unknown>>;
   const seenTopicSets: Array<{ scope: string; tokens: Set<string> }> = [];
   for (const row of dirRows) {
     const ev = mapEventRow(row);
@@ -217,7 +245,7 @@ export function collectUnextractedTailFromStore(
     activeDirectives.push(ev);
     if (recentUnextractedEvents.length < 16) recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
   }
-  const chatRows = store.db.prepare(`${baseSql} AND e.is_directive = 0 AND e.kind IN ('user_message', 'chat.user') ORDER BY e.seq DESC LIMIT 8`).all(ownerId, extractedThrough) as Array<Record<string, unknown>>;
+  const chatRows = store.db.prepare(`${baseSql} AND e.is_directive = 0 AND e.kind IN ('user_message', 'chat.user') ORDER BY e.seq DESC LIMIT 8`).all(ownerId, extractedThrough, ...tempParams) as Array<Record<string, unknown>>;
   let chatAdded = 0;
   for (const row of chatRows) {
     const ev = mapEventRow(row);

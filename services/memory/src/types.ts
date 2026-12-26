@@ -3,7 +3,10 @@ export type MemoryStatus = 'active' | 'superseded' | 'withdrawn';
 export type MemoryBasis = 'user_explicit' | 'verified_receipt' | 'model_inferred';
 export type EngineStatus = 'ok' | 'lagging' | 'quarantined' | 'offline';
 export type Role = 'sync-writer' | 'supervisor-reader' | 'work-scoped-reader' | 'mutator' | 'admin';
-export type EntityKind = 'event' | 'memory' | 'artifact';
+export type EntityKind = 'event' | 'memory' | 'artifact' | 'identity';
+export type Sensitivity = 'public' | 'work' | 'private' | 'sensitive';
+export const SENSITIVITY_LEVELS: ReadonlySet<string> = new Set<Sensitivity>(['public', 'work', 'private', 'sensitive']);
+export const SUPPORTED_CRITICAL_EXTENSIONS: ReadonlySet<string> = new Set<string>([]);
 
 export class MemoryError extends Error {
   constructor(
@@ -13,6 +16,24 @@ export class MemoryError extends Error {
   ) {
     super(message);
     this.name = 'MemoryError';
+  }
+}
+
+export function assertValidSensitivity(value: string | undefined): Sensitivity | undefined {
+  if (value === undefined) return undefined;
+  if (!SENSITIVITY_LEVELS.has(value)) throw new MemoryError('INVALID_SENSITIVITY', `Invalid sensitivity: ${value}`, 400);
+  return value as Sensitivity;
+}
+
+export function assertSupportedCriticalExtensions(ext: Record<string, unknown> | null | undefined): void {
+  if (ext === null || ext === undefined) return;
+  if (typeof ext !== 'object' || Array.isArray(ext)) {
+    throw new MemoryError('INVALID_PARAM', 'criticalExtensions must be a JSON object', 400);
+  }
+  for (const key of Object.keys(ext)) {
+    if (!SUPPORTED_CRITICAL_EXTENSIONS.has(key)) {
+      throw new MemoryError('UNSUPPORTED_CRITICAL_EXTENSION', `Unsupported critical extension: ${key}`, 400);
+    }
   }
 }
 
@@ -50,33 +71,22 @@ export interface RelationInput {
 }
 
 export interface EventInput {
-  sourceEventId: string;
-  kind: string;
-  actor: string;
-  body: string;
-  occurredAt: string;
-  occurredTz?: string;
-  context?: EventContext;
-  relations?: RelationInput[];
-  artifactDigests?: string[];
-  metadata?: Record<string, unknown>;
+  sourceEventId: string; kind: string; actor: string; body: string;
+  occurredAt: string; occurredTz?: string; context?: EventContext;
+  relations?: RelationInput[]; artifactDigests?: string[];
+  metadata?: Record<string, unknown>; sensitivity?: Sensitivity;
+  extensions?: Record<string, unknown> | null;
+  criticalExtensions?: Record<string, unknown> | null;
 }
 
 export interface EventRecord {
-  eventId: string;
-  ownerId: string;
-  sourceId: string;
-  sourceEventId: string;
-  kind: string;
-  actor: string;
-  body: string | null;
-  contentHash: string;
-  occurredAt: string;
-  occurredTz: string | null;
-  recordedAt: string;
-  seq: number;
-  deletedAt: string | null;
-  metadata: Record<string, unknown> | null;
+  eventId: string; ownerId: string; sourceId: string; sourceEventId: string;
+  kind: string; actor: string; body: string | null; contentHash: string;
+  occurredAt: string; occurredTz: string | null; recordedAt: string; seq: number;
+  deletedAt: string | null; metadata: Record<string, unknown> | null;
+  sensitivity: Sensitivity;
+  extensions: Record<string, unknown> | null;
+  criticalExtensions: Record<string, unknown> | null;
   context: EventContext | null;
 }
 
@@ -89,64 +99,49 @@ export interface AppendEventResult {
 }
 
 export interface MemoryInput {
-  memoryId?: string;
-  kind: string;
-  subjectKey: string;
-  subject: string;
-  value: string;
-  appliesTo: string;
-  basis: MemoryBasis;
-  generatorVersion: string;
-  validFrom: string;
-  validTo?: string | null;
-  sourceEventIds: string[];
-  artifactIds?: string[];
-  metadata?: Record<string, unknown> | null;
+  memoryId?: string; kind: string; subjectKey: string; subject: string; value: string;
+  appliesTo: string; basis: MemoryBasis; generatorVersion: string;
+  validFrom: string; validTo?: string | null; sourceEventIds: string[];
+  artifactIds?: string[]; metadata?: Record<string, unknown> | null;
+  sensitivity?: Sensitivity; extensions?: Record<string, unknown> | null;
+  criticalExtensions?: Record<string, unknown> | null;
 }
 
 export interface MemoryCorrectionInput {
-  memoryId: string;
-  expectedRevision: number;
-  value: string;
-  subject?: string;
-  appliesTo?: string;
-  basis: MemoryBasis;
-  effectiveFrom: string;
-  retroactive?: boolean;
-  generatorVersion?: string;
-  sourceEventIds: string[];
-  artifactIds?: string[];
-  metadata?: Record<string, unknown> | null;
+  memoryId: string; expectedRevision: number; value: string; subject?: string;
+  appliesTo?: string; basis: MemoryBasis; effectiveFrom: string;
+  retroactive?: boolean; generatorVersion?: string; sourceEventIds: string[];
+  artifactIds?: string[]; metadata?: Record<string, unknown> | null;
+  sensitivity?: Sensitivity; extensions?: Record<string, unknown> | null;
+  criticalExtensions?: Record<string, unknown> | null;
 }
 
 export interface MemoryRecord {
   memoryId: string; revision: number; ownerId: string; kind: string;
   subjectKey: string; subject: string; value: string; appliesTo: string;
   basis: MemoryBasis; status: MemoryStatus; generatorVersion: string;
-  validFrom: string; validTo: string | null; recordedAt: string; seq: number;
+  validFrom: string; validTo: string | null; recordedAt: string; recordedTo: string | null; seq: number;
   sourceEventIds: string[]; artifactIds: string[];
   metadata?: Record<string, unknown> | null;
+  sensitivity: Sensitivity;
+  extensions: Record<string, unknown> | null;
+  criticalExtensions: Record<string, unknown> | null;
 }
 
 export interface ArtifactInput {
-  digest: string;
-  bytes: number;
-  mediaType: string;
-  filename: string;
-  category: ArtifactCategory;
+  digest: string; bytes: number; mediaType: string; filename: string;
+  category: ArtifactCategory; sensitivity?: Sensitivity;
+  extensions?: Record<string, unknown> | null;
+  criticalExtensions?: Record<string, unknown> | null;
 }
 
 export interface ArtifactRecord {
-  artifactId: string;
-  ownerId: string;
-  digest: string;
-  bytes: number;
-  mediaType: string;
-  filename: string;
-  category: ArtifactCategory;
-  status: string;
-  recordedAt: string;
-  deletedAt: string | null;
+  artifactId: string; ownerId: string; digest: string; bytes: number;
+  mediaType: string; filename: string; category: ArtifactCategory;
+  status: string; recordedAt: string; deletedAt: string | null;
+  sensitivity: Sensitivity;
+  extensions: Record<string, unknown> | null;
+  criticalExtensions: Record<string, unknown> | null;
 }
 
 export interface ChangeRecord {

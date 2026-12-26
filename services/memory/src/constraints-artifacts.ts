@@ -24,15 +24,17 @@ export function bindEventArtifactDigestsInTx(
   eventId: string,
   digests: readonly string[] | undefined,
   nowIso: string
-): string | null {
-  if (!digests || digests.length === 0) return null;
+): { error: string | null; boundArtifactIds: string[] } {
+  const boundArtifactIds: string[] = [];
+  if (!digests || digests.length === 0) return { error: null, boundArtifactIds };
   const find = store.db.prepare('SELECT artifact_id FROM artifacts WHERE owner_id = ? AND digest = ? AND deleted_at IS NULL');
   const ins = store.db.prepare(`INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, 'event', ?, 'references', 'artifact', ?, ?)`);
   for (const raw of digests) {
     const clean = raw.trim().toLowerCase();
     const row = find.get(ownerId, clean) as { artifact_id: string } | undefined;
-    if (!row) return `Missing referenced artifact digest: ${raw}`;
-    ins.run(ownerId, eventId, row.artifact_id, nowIso);
+    if (!row) return { error: `Missing referenced artifact digest: ${raw}`, boundArtifactIds };
+    const result = ins.run(ownerId, eventId, row.artifact_id, nowIso);
+    if (Number(result.changes ?? 0) > 0) boundArtifactIds.push(row.artifact_id);
   }
-  return null;
+  return { error: null, boundArtifactIds };
 }

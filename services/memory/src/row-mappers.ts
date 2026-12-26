@@ -1,4 +1,16 @@
-import type { ArtifactRecord, ChangeRecord, EntityKind, EventRecord, MemoryRecord } from './types.js';
+import type { ArtifactRecord, ChangeRecord, EntityKind, EventRecord, MemoryRecord, Sensitivity } from './types.js';
+
+function parseJsonObj(raw: unknown): Record<string, unknown> | null {
+  return typeof raw === 'string' && raw.trim()
+    ? (JSON.parse(raw) as Record<string, unknown>)
+    : null;
+}
+
+function parseSensitivity(raw: unknown): Sensitivity {
+  return raw === 'public' || raw === 'work' || raw === 'private' || raw === 'sensitive'
+    ? raw
+    : 'private';
+}
 
 export function mapArtifactRow(r: Record<string, unknown>): ArtifactRecord {
   return {
@@ -12,6 +24,9 @@ export function mapArtifactRow(r: Record<string, unknown>): ArtifactRecord {
     status: String(r.status),
     recordedAt: String(r.recorded_at),
     deletedAt: typeof r.deleted_at === 'string' ? r.deleted_at : null,
+    sensitivity: parseSensitivity(r.sensitivity),
+    extensions: parseJsonObj(r.extensions_json),
+    criticalExtensions: parseJsonObj(r.critical_extensions_json),
   };
 }
 
@@ -31,12 +46,14 @@ export function mapMemoryRow(r: Record<string, unknown>): MemoryRecord {
     validFrom: String(r.valid_from),
     validTo: typeof r.valid_to === 'string' ? r.valid_to : null,
     recordedAt: String(r.recorded_at),
+    recordedTo: typeof r.recorded_to === 'string' ? r.recorded_to : null,
     seq: Number(r.seq),
     sourceEventIds: JSON.parse(String(r.source_event_ids_json)) as string[],
     artifactIds: JSON.parse(String(r.artifact_ids_json)) as string[],
-    metadata: typeof r.metadata_json === 'string' && r.metadata_json.trim()
-      ? (JSON.parse(r.metadata_json) as Record<string, unknown>)
-      : null,
+    metadata: parseJsonObj(r.metadata_json),
+    sensitivity: parseSensitivity(r.sensitivity),
+    extensions: parseJsonObj(r.extensions_json),
+    criticalExtensions: parseJsonObj(r.critical_extensions_json),
   };
 }
 
@@ -55,7 +72,10 @@ export function mapEventRow(r: Record<string, unknown>): EventRecord {
     recordedAt: String(r.recorded_at),
     seq: Number(r.seq),
     deletedAt: typeof r.deleted_at === 'string' ? r.deleted_at : null,
-    metadata: typeof r.metadata_json === 'string' ? JSON.parse(r.metadata_json) : null,
+    metadata: parseJsonObj(r.metadata_json),
+    sensitivity: parseSensitivity(r.sensitivity),
+    extensions: parseJsonObj(r.extensions_json),
+    criticalExtensions: parseJsonObj(r.critical_extensions_json),
     context: {
       conversationId: typeof r.conversation_id === 'string' ? r.conversation_id : undefined,
       turnId: typeof r.turn_id === 'string' ? r.turn_id : undefined,
