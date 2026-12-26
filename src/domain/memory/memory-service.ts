@@ -19,6 +19,13 @@ import { MemoryGit, atomicWriteFile } from './memory-git.js';
 
 const DEFAULT_CORE_MD = `# Kith Operational Rules\n\n> Long-term personal memory lives in the independent memory service. Keep only static operational rules here.\n\n## Principles\n- Independent judgment over sycophancy.\n- Transparent, editable local runtime rules.\n`;
 
+export const CORE_MD_RETIRED_MESSAGE = 'Personal long-term memory is managed by kith-memory-service; local core.md writes are disabled.';
+export class CoreMemoryRetiredError extends Error {
+  readonly code = 'CORE_MD_RETIRED';
+  readonly statusCode = 409;
+  constructor(message = CORE_MD_RETIRED_MESSAGE) { super(message); this.name = 'CoreMemoryRetiredError'; }
+}
+
 export class MemoryService implements ProjectMemoryPort {
   private readonly memoryDir: string;
   private readonly projectsDir: string;
@@ -31,31 +38,36 @@ export class MemoryService implements ProjectMemoryPort {
     private readonly workspaceDir: string,
     private readonly indexRepo: MemoryIndexRepo,
     private readonly eventBus: EventBusPort,
-    enableDataGit = true
+    enableDataGit = true,
+    private readonly isCoreRetired: () => boolean = () => false,
   ) {
     this.memoryDir = path.join(workspaceDir, 'memory');
     this.projectsDir = path.join(this.memoryDir, 'projects');
     this.lessonsDir = path.join(workspaceDir, 'lessons');
     this.corePath = path.join(this.memoryDir, 'core.md');
     this.inboxPath = path.join(this.memoryDir, 'inbox.md');
-    this.git = new MemoryGit(workspaceDir, enableDataGit);
+    this.git = new MemoryGit(workspaceDir, enableDataGit, () => !this.isCoreRetired());
   }
+
+  isCoreMemoryRetired(): boolean { return Boolean(this.isCoreRetired()); }
 
   init(): void {
     fs.mkdirSync(this.memoryDir, { recursive: true });
     fs.mkdirSync(this.projectsDir, { recursive: true });
     fs.mkdirSync(this.lessonsDir, { recursive: true });
-    if (!fs.existsSync(this.corePath)) atomicWriteFile(this.corePath, DEFAULT_CORE_MD);
+    if (!this.isCoreMemoryRetired() && !fs.existsSync(this.corePath)) atomicWriteFile(this.corePath, DEFAULT_CORE_MD);
     if (!fs.existsSync(this.inboxPath)) atomicWriteFile(this.inboxPath, '# Proactive Draft Inbox\n\n');
     this.git.ensureRepo();
     this.reindexAll();
   }
 
   readCore(): string {
+    if (this.isCoreMemoryRetired()) return '';
     return fs.existsSync(this.corePath) ? fs.readFileSync(this.corePath, 'utf8') : '';
   }
 
   writeCore(content: string, reason = 'update core memory'): void {
+    if (this.isCoreMemoryRetired()) throw new CoreMemoryRetiredError();
     const clean = redactSecrets(content);
     atomicWriteFile(this.corePath, clean);
     this.git.commit(`memory(core): ${reason}`);
@@ -77,10 +89,7 @@ export class MemoryService implements ProjectMemoryPort {
 
   listProjects(): string[] {
     if (!fs.existsSync(this.projectsDir)) return [];
-    return fs
-      .readdirSync(this.projectsDir)
-      .filter((f) => f.endsWith('.md'))
-      .sort();
+    return fs.readdirSync(this.projectsDir).filter((f) => f.endsWith('.md')).sort();
   }
 
   projectExists(name: string): boolean {
@@ -229,15 +238,17 @@ export class MemoryService implements ProjectMemoryPort {
     }
     for (const scope of touchedScopes) this.syncScopeLessonsMarkdown(scope);
 
-    const coreLines = this.readCore().split(/\r?\n/);
-    const filteredCore = coreLines.filter((line) => !line.toLowerCase().includes(q));
-    if (filteredCore.length !== coreLines.length) {
-      removedCount += coreLines.length - filteredCore.length;
-      this.writeCore(filteredCore.join('\n'), `forget "${topic}"`);
-    } else if (removedCount > 0) {
-      this.git.commit(`memory(forget): ${topic.slice(0, 50)}`);
+    if (!this.isCoreMemoryRetired()) {
+      const coreLines = this.readCore().split(/\r?\n/);
+      const filteredCore = coreLines.filter((line) => !line.toLowerCase().includes(q));
+      if (filteredCore.length !== coreLines.length) {
+        removedCount += coreLines.length - filteredCore.length;
+        this.writeCore(filteredCore.join('\n'), `forget "${topic}"`);
+        this.eventBus.emit('memory.updated', { target: 'forget', detail: `${topic} (${removedCount})` });
+        return { removedCount };
+      }
     }
-
+    if (removedCount > 0) this.git.commit(`memory(forget): ${topic.slice(0, 50)}`);
     this.eventBus.emit('memory.updated', { target: 'forget', detail: `${topic} (${removedCount})` });
     return { removedCount };
   }

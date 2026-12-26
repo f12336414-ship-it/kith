@@ -19,7 +19,8 @@ export function atomicWriteFile(targetPath: string, content: string): void {
 export class MemoryGit {
   constructor(
     private readonly workspaceDir: string,
-    private readonly enabled: boolean
+    private readonly enabled: boolean,
+    private readonly shouldTrackCore: () => boolean = () => true,
   ) {}
 
   ensureRepo(): void {
@@ -41,8 +42,12 @@ export class MemoryGit {
   commit(message: string): void {
     if (!this.enabled) return;
     try {
-      const targets = ['memory/projects', 'memory/core.md', 'lessons', '.gitignore']
-        .filter((rel) => fs.existsSync(path.join(this.workspaceDir, rel)));
+      const targets = [
+        'memory/projects',
+        ...(this.shouldTrackCore() ? ['memory/core.md'] : []),
+        'lessons',
+        '.gitignore',
+      ].filter((rel) => fs.existsSync(path.join(this.workspaceDir, rel)));
       if (targets.length === 0) return;
       execFileSync('git', ['add', '--', ...targets], { cwd: this.workspaceDir, stdio: 'ignore' });
       execFileSync('git', ['commit', '-m', message, '--allow-empty'], { cwd: this.workspaceDir, stdio: 'ignore' });

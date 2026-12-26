@@ -79,10 +79,10 @@ async function bootstrap(): Promise<void> {
   const releaseLease = acquireWorkspaceLease(WORKSPACE_DIR);
   const storage = createSqliteStorage(path.join(WORKSPACE_DIR, 'kith.db'), WORKSPACE_DIR, { sanitize: redactSecrets, projectSlug });
   const backup = new WorkspaceBackup(WORKSPACE_DIR);
-  const memory = new MemoryService(WORKSPACE_DIR, storage.memory, eventBus); memory.init();
+  const settings = new SettingsStore(WORKSPACE_DIR), secrets = new SecretsStore(WORKSPACE_DIR);
+  const memory = new MemoryService(WORKSPACE_DIR, storage.memory, eventBus, true, () => Boolean(settings.get().memoryService?.enabled)); memory.init();
   const prompts = new PromptLoader(WORKSPACE_DIR); prompts.init();
   const chatRoDir = path.join(WORKSPACE_DIR, 'sandbox', 'chat-ro'); fs.mkdirSync(chatRoDir, { recursive: true });
-  const settings = new SettingsStore(WORKSPACE_DIR), secrets = new SecretsStore(WORKSPACE_DIR);
   const billing = new BillingService(storage.usage), externalMcps = new ExternalMcpManager(WORKSPACE_DIR, secrets);
   const skillLoader = new SkillLoader(WORKSPACE_DIR, parseFrontmatter), localTools = new LocalToolsInspector(WORKSPACE_DIR, skillLoader);
   const sandbox = new WslDockerSandbox(() => settings.get().sandbox), locks = new ResourceLockManager(storage.locks);
@@ -197,7 +197,7 @@ async function bootstrap(): Promise<void> {
     getChatExternalMcps: () => externalMcps.getServersForLane('chat'),
     getPersona: () => settings.get().persona,
     resolveDiscoveryHint: (t, s) => (s === 'main' ? discovery.resolveChatContext(t) : undefined),
-    memoryRecall: memoryService.recallBridge, memoryDelegation: memoryService.delegationManager, resolveWorkId,
+    memoryRecall: memoryService.recallBridge, memoryDelegation: memoryService.delegationManager, resolveWorkId, isMemoryServiceEnabled: () => memoryService.enabled,
     onVerifiedUserMessage: ({ text, scopeId }) => memoryService.localConstraints?.captureFromVerifiedUserTurn(text, { scopeId }),
     onChatFailover: (p, r, s) => models.reportConnectionLimit(p.connectionId, r, s, false, 'chat'),
   });
@@ -256,7 +256,7 @@ async function bootstrap(): Promise<void> {
     listTaskActions: taskId => storage.actions.listRecent({ taskId }),
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
     getLocalToolsSummary: () => localTools.formatSummary(),
-    memoryRecall: memoryService.recallBridge, memoryDelegation: memoryService.delegationManager, resolveWorkId,
+    memoryRecall: memoryService.recallBridge, memoryDelegation: memoryService.delegationManager, resolveWorkId, isMemoryServiceEnabled: () => memoryService.enabled,
   });
   workstreamRuntime.start(); workstreamRuntime.recoverInterruptedOnStartup();
   taskCompletion.start();

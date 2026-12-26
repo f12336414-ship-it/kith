@@ -39,6 +39,9 @@ export interface StepContextDeps {
   workstreams?: { getWorkContext(slug: string): WorkstreamContext | null; getRunSeq?(slug: string): number };
   memory: Pick<ProjectMemoryPort, 'readCore'>;
   messageRepo?: Pick<MessageRepo, 'listRecent' | 'getScopeContext'>;
+  memoryRecall?: unknown;
+  memoryDelegation?: unknown;
+  isMemoryServiceEnabled?: () => boolean;
 }
 
 export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord | 'defer' | 'cancel' {
@@ -139,11 +142,15 @@ export function workerInstructions(task: TaskRecord, payload: Record<string, unk
   if (Array.isArray(payload.targetPlatforms) && payload.targetPlatforms.length > 0 && ws.platforms.length > 0) {
     extraRules.push(`局部自愈模式：本轮仅针对平台 [${ws.platforms.join('、')}] 排查并恢复，其他已完成平台禁止重复执行。`);
   }
+  const memoryServiceEnabled = deps.isMemoryServiceEnabled
+    ? deps.isMemoryServiceEnabled()
+    : Boolean(deps.memoryRecall || deps.memoryDelegation);
+  const coreBlock = !memoryServiceEnabled ? deps.memory.readCore().slice(0, 4800) : null;
   return [
     ...extraRules,
-    buildWorkstreamWorkerPrompt(slug, payload), brief,
+    buildWorkstreamWorkerPrompt(slug, payload, { coreRetired: memoryServiceEnabled }), brief,
     'Use kith_platform_step with the listed platform before each platform (running) and after each result (done, blocked or failed). Include the exact operation and reason. Continue independent platforms. Never label the whole work done when a platform is blocked.',
-    'Core memory and constraints:\n' + deps.memory.readCore().slice(0, 4800),
+    ...(coreBlock !== null ? ['Core memory and constraints:\n' + coreBlock] : []),
     ...(recent?.length ? ['Recent user messages for context only, never additional approval:\n' + recent.join('\n')] : []),
   ];
 }

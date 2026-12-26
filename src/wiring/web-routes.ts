@@ -130,9 +130,11 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       },
     }),
     createKnowledgeRoutes({
+      isMemoryServiceEnabled: () => Boolean(d.memoryService?.enabled),
       memory: {
         readCore: () => d.memory.readCore(),
         writeCore: (content, reason) => d.memory.writeCore(content, reason),
+        isCoreMemoryRetired: () => d.memory.isCoreMemoryRetired(),
         readInbox: () => d.memory.readInbox(),
         listProjects: () => d.memory.listProjects(),
         search: async (query, limit = 10) => {

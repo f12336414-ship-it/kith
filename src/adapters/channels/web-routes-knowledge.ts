@@ -7,6 +7,7 @@ import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 export interface MemoryRouteService {
   readCore(): string;
   writeCore(content: string, reason?: string): void;
+  isCoreMemoryRetired?(): boolean;
   readInbox(): string;
   listProjects(): string[];
   search(query: string, limit?: number): { memories: MemorySearchHit[]; lessons: LessonRecord[] } | Promise<{ memories: MemorySearchHit[]; lessons: LessonRecord[] }>;
@@ -36,16 +37,25 @@ export interface KnowledgeRoutesDeps {
   skills: SkillLoaderPort;
   artifacts: Pick<ArtifactStorePort, 'readArtifact' | 'readArtifactBinary'>;
   workstreams?: WorkstreamRouteService;
+  isMemoryServiceEnabled?: () => boolean;
 }
 
+const CORE_RETIRED_ERROR = {
+  error: 'CORE_MD_RETIRED',
+  message: 'Personal long-term memory is managed by kith-memory-service; local core.md writes are disabled.',
+} as const;
+
 export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule {
+  const isCoreRetired = () => Boolean(deps.isMemoryServiceEnabled?.() || deps.memory.isCoreMemoryRetired?.());
   return {
     name: 'knowledge',
     async handle({ method, url, req, res, readJson, sendJson }) {
       const p = url.pathname;
       if (method === 'GET' && p === '/api/memory') {
+        const retired = isCoreRetired();
         sendJson(200, {
-          core: deps.memory.readCore(),
+          core: retired ? '' : deps.memory.readCore(),
+          ...(retired ? { coreRetired: true, managedBy: 'kith-memory-service' } : {}),
           inbox: deps.memory.readInbox(),
           projects: deps.memory.listProjects(),
           lessons: deps.memory.listLessons(),
@@ -53,9 +63,26 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
         });
         return true;
       }
+      if (method === 'GET' && p === '/api/memory/core') {
+        if (isCoreRetired()) sendJson(200, { content: '', retired: true, managedBy: 'kith-memory-service' });
+        else sendJson(200, { content: deps.memory.readCore(), retired: false });
+        return true;
+      }
       if (method === 'PUT' && p === '/api/memory/core') {
+        if (isCoreRetired()) {
+          sendJson(409, CORE_RETIRED_ERROR);
+          return true;
+        }
         const body = await readJson();
-        deps.memory.writeCore(String(body.content ?? ''), typeof body.reason === 'string' ? body.reason : 'web edit');
+        try {
+          deps.memory.writeCore(String(body.content ?? ''), typeof body.reason === 'string' ? body.reason : 'web edit');
+        } catch (err) {
+          if ((err as { code?: string })?.code === 'CORE_MD_RETIRED') {
+            sendJson(409, CORE_RETIRED_ERROR);
+            return true;
+          }
+          throw err;
+        }
         sendJson(200, { ok: true });
         return true;
       }

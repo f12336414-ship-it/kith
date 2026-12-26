@@ -46,6 +46,7 @@ export interface ChatLaneDeps {
   resolveDiscoveryHint?: (userText: string, scopeId: string) => string | undefined;
   memoryRecall?: Pick<MemoryRecallBridge, 'recallForChatTurn' | 'clearSession' | 'clearAll'>;
   memoryDelegation?: Pick<MemoryDelegationManager, 'openForChatSession'>;
+  isMemoryServiceEnabled?: () => boolean;
   resolveWorkId?: (slug: string) => string | undefined;
   onVerifiedUserMessage?: (input: { text: string; scopeId: string; messageId: string }) => void;
   onChatFailover?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;

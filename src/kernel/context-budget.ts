@@ -125,7 +125,7 @@ function formatRecentConversationSection(messages: readonly ChatMessage[]): stri
 export function buildPartnerBootstrapPrompt(options: {
   identity?: string;
   workflows?: string;
-  coreMemory: string;
+  coreMemory?: string;
   activeTasks: TaskRecord[];
   capabilities: CapabilityDescriptor[];
   lessons?: LessonRecord[];
@@ -144,10 +144,10 @@ export function buildPartnerBootstrapPrompt(options: {
     ? options.activeTasks.slice(0, 12).map((t) => `- [${t.id} | ${t.queueProfile} | ${t.status}] ${t.title}`)
     : ['- (none)'];
 
-  const coreBlock = truncateToTokenBudget(
-    `## Core Memory\n${options.coreMemory.trim() || '(empty)'}\n\n## Active Tasks\n${taskLines.join('\n')}`,
-    slots.coreMemoryTokens
-  );
+  const coreText = options.coreMemory !== undefined
+    ? `## Core Memory\n${options.coreMemory.trim() || '(empty)'}\n\n## Active Tasks\n${taskLines.join('\n')}`
+    : `## Active Tasks\n${taskLines.join('\n')}`;
+  const coreBlock = truncateToTokenBudget(coreText, slots.coreMemoryTokens);
 
   const capLines = options.capabilities.map((c) => `- ${c.id} (${c.lane}): ${c.summary}`);
   const lessonLines = (options.lessons ?? []).filter((l) => !l.supersededBy && l.status !== 'retired').slice(0, 6).map((l) => `- [${l.scope}] ${l.summary}`);

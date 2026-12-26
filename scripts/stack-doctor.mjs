@@ -175,6 +175,26 @@ async function probeMcpRole(gatewayBase, rolePath, token, expectedTools) {
   }
 }
 
+async function probeDelegatedRouteClosed(gatewayBase) {
+  let delegatedUrl;
+  try {
+    delegatedUrl = `${new URL(gatewayBase).origin}/mcp/memory/delegated`;
+  } catch {
+    return { ok: false, reason: 'invalid gateway URL', code: 'bad_url' };
+  }
+  const res = await fetchWithTimeout(delegatedUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+  }, 2500);
+  if (!res.reached) return { ok: false, reason: res.error, code: 'unreachable' };
+  if (res.status === 401) return { ok: true, status: 401, url: delegatedUrl };
+  return { ok: false, reason: `expected HTTP 401, got HTTP ${res.status}`, code: 'unexpected_status', status: res.status };
+}
+
 async function checkAll() {
   const kithPort = Number(process.env.KITH_WEB_PORT || 3190);
   const memBase = (settings?.memoryService?.baseUrl || 'http://127.0.0.1:3195').replace(/\/+$/, '');
@@ -192,11 +212,47 @@ async function checkAll() {
       if (!tok) return { id: 'com.kith.memory', kind: 'launchd', ok: false, detail: 'MEMORY_SUPERVISOR_TOKEN/MEMORY_SYNC_TOKEN missing' };
       const r = await fetchWithTimeout(`${memBase}/v1/health`, { headers: { Authorization: `Bearer ${tok}` } });
       if (!r.ok) return { id: 'com.kith.memory', kind: 'launchd', ok: false, detail: redact(r.error || `HTTP ${r.status}`) };
-      let info = 'ok';
       try {
         const j = JSON.parse(r.text);
-        info = `seq=${j.committedSeq ?? '?'}, lag=${j.indexLagSeq ?? '?'}, engine=${j.engineStatus ?? '?'}`;
-        return { id: 'com.kith.memory', kind: 'launchd', ok: Boolean(j.ok), detail: info };
+        const datasetId = typeof j.datasetId === 'string' && j.datasetId.trim() ? j.datasetId.trim() : null;
+        const epoch = Number.isInteger(j.epoch) ? j.epoch : null;
+        const generationId = typeof j.generationId === 'string' && j.generationId.trim() ? j.generationId.trim() : null;
+        const committedSeq = Number.isInteger(j.committedSeq) ? j.committedSeq : null;
+        const cogRaw = j.cognition && typeof j.cognition === 'object' ? j.cognition : null;
+        const cognition = cogRaw
+          ? {
+              configured: Boolean(cogRaw.configured),
+              mode: typeof cogRaw.mode === 'string' ? redact(cogRaw.mode) : 'unknown',
+              ...(typeof cogRaw.model === 'string' && cogRaw.model.trim() ? { model: redact(cogRaw.model.trim()) } : {}),
+              ...(Array.isArray(cogRaw.allowedSensitivities)
+                ? { allowedSensitivities: cogRaw.allowedSensitivities.map((s) => redact(String(s))).filter(Boolean) }
+                : {}),
+            }
+          : null;
+        const cogExtras = [
+          cognition?.model ? `model=${cognition.model}` : '',
+          cognition?.allowedSensitivities?.length ? `allowedSensitivities=${cognition.allowedSensitivities.join('|')}` : '',
+        ].filter(Boolean);
+        const cogSummary = cognition
+          ? (cogExtras.length > 0 ? `${cognition.mode}(${cogExtras.join(', ')})` : cognition.mode)
+          : 'unknown';
+        const info = [
+          `datasetId=${datasetId ?? 'n/a'}`,
+          `epoch=${epoch ?? '?'}`,
+          `generationId=${generationId ?? 'n/a'}`,
+          `seq=${committedSeq ?? '?'}`,
+          `lag=${j.indexLagSeq ?? '?'}`,
+          `engine=${j.engineStatus ?? '?'}`,
+          `cognition=${cogSummary}`,
+        ].join(', ');
+        return {
+          id: 'com.kith.memory',
+          kind: 'launchd',
+          ok: Boolean(j.ok),
+          detail: info,
+          lineage: { datasetId, epoch, generationId, committedSeq },
+          ...(cognition ? { cognition } : {}),
+        };
       } catch {
         return { id: 'com.kith.memory', kind: 'launchd', ok: false, detail: 'invalid health JSON' };
       }
@@ -210,21 +266,26 @@ async function checkAll() {
         ['mutator', '/mutator', getSecret('GW_KEY_KITH_MEM_MUTATOR'), MUTATOR_TOOLS],
         ...activeSlugs.map((slug) => [`work:${slug}`, `/work/${encodeURIComponent(slug)}`, getSecret(`GW_KEY_KITH_MEM_WORK_${slugToKeySuffix(slug)}`), WORK_TOOLS]),
       ];
-      const settled = await Promise.all(checks.map(async ([label, route, tok, exp]) => ({ label, ...(await probeMcpRole(gwBase, route, tok, exp)) })));
+      const [settled, delegated] = await Promise.all([
+        Promise.all(checks.map(async ([label, route, tok, exp]) => ({ label, ...(await probeMcpRole(gwBase, route, tok, exp)) }))),
+        probeDelegatedRouteClosed(gwBase),
+      ]);
       const failed = settled.filter((c) => !c.ok);
       const syncScriptOk = fs.existsSync(GATEWAY_SYNC_SCRIPT);
       const needsSync = failed.some((f) => f.label.startsWith('work:') && (f.code === 'auth_or_route' || f.code === 'missing_token' || f.code === 'rbac_mismatch'));
-      const ok = failed.length === 0 && syncScriptOk;
+      const ok = failed.length === 0 && delegated.ok && syncScriptOk;
       return {
         id: 'mcp-gateway-hub',
         kind: 'docker',
         ok,
         dockerState: d,
         needsSync,
+        delegatedRoute: { path: '/mcp/memory/delegated', unauthenticatedStatus: delegated.status ?? 0, ok: delegated.ok },
         detail: ok
-          ? `container ${d.detail}; RBAC OK (${settled.length} role(s)); syncScript=ok (${GATEWAY_ROOT})`
+          ? `container ${d.detail}; RBAC OK (${settled.length} role(s)); delegated=/mcp/memory/delegated(unauth=401); syncScript=ok (${GATEWAY_ROOT})`
           : [
               failed.length > 0 ? `RBAC/route failures: ${failed.map((f) => `${f.label}(${f.reason})`).join(', ')}` : '',
+              !delegated.ok ? `delegated route /mcp/memory/delegated failed (${delegated.reason})` : '',
               !syncScriptOk ? `sync script missing at ${GATEWAY_SYNC_SCRIPT}` : '',
             ].filter(Boolean).join('; '),
       };
@@ -316,7 +377,14 @@ async function main() {
     ok: allOk,
     recovered,
     recoveryActions,
-    components: components.map(({ id, ok, detail }) => ({ id, ok, detail: redact(detail) })),
+    components: components.map(({ id, ok, detail, lineage, cognition, delegatedRoute }) => ({
+      id,
+      ok,
+      detail: redact(detail),
+      ...(lineage ? { lineage } : {}),
+      ...(cognition ? { cognition } : {}),
+      ...(delegatedRoute ? { delegatedRoute } : {}),
+    })),
   };
 
   if (JSON_MODE) {

@@ -148,6 +148,9 @@ interface PromptSources {
   getPersona?: () => PersonaSettings | undefined;
   prompts?: PromptLoaderPort;
   baseCapabilities?: CapabilityDescriptor[];
+  memoryRecall?: unknown;
+  memoryDelegation?: unknown;
+  isMemoryServiceEnabled?: () => boolean;
 }
 
 export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager, slots: ContextSlotConfig,
@@ -159,8 +162,12 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
     for (const c of dynCaps) entry.lastCapSummaries.set(c.id, digestCapability(c.summary));
     const promptBundle = deps.prompts?.load();
     const scopeData = ctxMgr.buildScopeBootstrapData(entry.scopeId, userMsgId);
+    const memoryServiceEnabled = deps.isMemoryServiceEnabled
+      ? deps.isMemoryServiceEnabled()
+      : Boolean(deps.memoryRecall || deps.memoryDelegation);
     const bootstrap = buildPartnerBootstrapPrompt({
-      identity: promptBundle?.identity, workflows: promptBundle?.workflows, coreMemory: deps.memory.readCore(),
+      identity: promptBundle?.identity, workflows: promptBundle?.workflows,
+      ...(memoryServiceEnabled ? {} : { coreMemory: deps.memory.readCore() }),
       activeTasks, capabilities: [...(deps.baseCapabilities ?? []), ...dynCaps], lessons: deps.memory.listLessons()
         .filter((l) => !l.supersededBy && l.status !== 'retired' && ['general', entry.scopeId, parseWorkstreamScopeSlug(entry.scopeId)].includes(l.scope)),
       ...scopeData, slots, persona,

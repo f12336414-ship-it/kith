@@ -12,10 +12,10 @@ Kith 是一个单一入口、可持续演进的长期个人 AI 伙伴运行时�
   - **Task Lanes（`fast` / `workspace` / `heavy`）**：默认 `heavy=1` 并发、字典序资源锁与 TTL 续期、人工审批暂停自动释放锁、启动崩溃对账（`needs_human_check`）。
 - **可追溯记忆与独立长期记忆服务**
   - `workspace/memory/` 使用原子写（`tmp -> fsync -> rename`）与独立 Git 仓库管理工作文档、`projects/*.md` 等本地资料，支持历史查看、Diff 与回滚。
-  - SQLite WAL 单写者 + `PRAGMA user_version` 事务迁移（当前 `v21`，已移除旧 `memory_fts`/`memory_docs`）+ 会话 `messages_fts` + 4KB 大输出自动卸载至 `workspace/artifacts/` + 90 天热数据归档至月度冷库。
-  - 独立长期记忆守护进程（已拆分为独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service) / `../kith-memory-service`，`127.0.0.1:3195`）独占 SQLite WAL + 零扩展中文 FTS5 与内容寻址附件库，旁挂 **Hindsight v1.4.1 + `pgvector:pg17` + 本地 `harrier-oss-v1-0.6b` 向量模型** 提供异步混合召回，并通过 Web `/api/memory/v2/*` 暴露健康、时间线、原文与同步管理。
+  - SQLite WAL 单写者 + `PRAGMA user_version` 事务迁移（当前 `v22`，已移除旧 `memory_fts`/`memory_docs` 并新增 Kith 本地执行约束与同步代次元数据）+ 会话 `messages_fts` + 4KB 大输出自动卸载至 `workspace/artifacts/` + 90 天热数据归档至月度冷库。
+  - 独立长期记忆守护进程（已拆分为独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service) / `../kith-memory-service`，`127.0.0.1:3195`）独占 SQLite WAL + 零扩展中文 FTS5 与内容寻址附件库，支持三级敏感度（`public`/`private`/`sensitive`）+ 隔离舱、`generationId` 代次恢复与短时委派凭据（`MemoryContext`/`MemoryGrant`/`CaptureOwner`），旁挂 **Hindsight v1.4.1 + `pgvector:pg17` + 本地 `harrier-oss-v1-0.6b` 向量模型** 提供异步混合召回，并通过 Web `/api/memory/v2/*` 暴露健康、时间线、原文与同步管理；启用独立记忆服务（`memoryService.enabled === true`）后，本地 `core.md` 个人记忆读写、Prompt 注入与 Git 跟踪自动退役。
 - **MCP 网关与多引擎工具桥接**
-  - 支持通过 `agentgateway` Hub（`127.0.0.1:3000`）+ 原生 macOS Spoke Edge（`127.0.0.1:3101`）+ `lock-wrapper` 统一收敛外部 MCP 与按角色/按工位隔离的记忆 MCP 路由（`/supervisor`、`/mutator`、`/work/<slug>`）；REST 同步与管理接口保留在 `127.0.0.1:3195`。
+  - 支持通过 `agentgateway` Hub（`127.0.0.1:3000`）+ 原生 macOS Spoke Edge（`127.0.0.1:3101`）+ `lock-wrapper` 统一收敛外部 MCP、按角色/按工位隔离的记忆 MCP 路由（`/supervisor`、`/mutator`、`/work/<slug>`）以及短时委派透明代理（`/mcp/memory/delegated`）；REST 同步、委派与管理接口保留在 `127.0.0.1:3195`。ACP 引擎在隔离的 Managed Home 下运行（仅软链白名单认证文件，防配置与凭据误继承）。
   - 非 HTTP ACP 客户端自动经由 [`mcp-stdio-shim.ts`](src/adapters/capabilities/mcp-stdio-shim.ts) 桥接回环 HTTP；直连 API 引擎（`ModelProviderEngine`）通过 [`mcp-tool-bridge.ts`](src/adapters/engines/llm/mcp-tool-bridge.ts) 接入 `stdio` / Streamable HTTP 外部 MCP 工具并统一受 `onPermission` 审批约束。
 - **长期工作流（Workstreams）与 0-Token 监听**
   - `workstreams` 与 `workstream_runs` 落表持久化，摘要与 60s 监听轮询直接读取 SQLite 索引，避免全量扫描产物目录。
@@ -78,7 +78,7 @@ http://127.0.0.1:3190
 - 总对话使用 `main`，每项工作使用独立的 `ws:<slug>`。切换工作时，当前页面分别保留草稿和附件。后台任务的回执会回到派发时确定的会话。
 - `/new` 在当前会话开启新话题，旧消息仍可查看。`/compact` 整理较早的对话，保留近期原文、结构化约束条款和工作状态。普通停止只影响当前回复；持久化急停（`/api/emergency-stop` / `/api/emergency-resume`）会阻止新入队并在显式恢复前保持只读。
 - QQ 与微信的普通消息默认进入总对话。QQ 扫码后，如果还没有授权用户，请在本地设置页点击“生成私聊配对码”，在 5 分钟内向机器人私聊发送 `/pair 配对码`。
-- 每个工作区同时只允许一个服务实例。首次用新版启动会自动升级 SQLite 至当前版本（见 [sqlite-migrations.ts](src/adapters/storage/sqlite-migrations.ts)，当前为 `v21`，已移除旧 `memory_fts`/`memory_docs`），建议升级前在服务停止时备份整个 `workspace/`（高版本数据库不会被旧版本程序强行打开）。控制台的导出只包括记忆、技能、工具和部分配置，不含数据库、附件或凭据。
+- 每个工作区同时只允许一个服务实例。首次用新版启动会自动升级 SQLite 至当前版本（见 [sqlite-migrations.ts](src/adapters/storage/sqlite-migrations.ts)，当前为 `v22`，已移除旧 `memory_fts`/`memory_docs` 并新增本地执行约束与代次同步元数据），建议升级前在服务停止时备份整个 `workspace/`（高版本数据库不会被旧版本程序强行打开）。控制台的导出只包括记忆、技能、工具和部分配置，不含数据库、附件或凭据。
 
 ### 后端配置与会话
 

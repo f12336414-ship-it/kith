@@ -1,15 +1,15 @@
 # Kith 独立长期记忆系统设计
 
-**已部署并完成闭环验收（SQLite v21 + 独立 Daemon + 实机 Hindsight v1.4.1 侧车 + `mcp-gateway` 路由）** · 独立核心服务已拆分为独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service)（本地检出 `../kith-memory-service`，默认监听 `127.0.0.1:3195`），Kith 已移除旧版 `memory_fts`/`memory_docs` 与 `cutoverLegacyCore` 开关，并在生产配置通过 `memoryService.enabled` 与 `/api/memory/v2/*` 完成接入。
+**已部署并完成 P0–P2 架构收口（SQLite v22 + 独立 Daemon + 实机 Hindsight v1.4.1 侧车 + `mcp-gateway` 路由与 `/mcp/memory/delegated` 透明委派代理）** · 独立核心服务已拆分为独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service)（本地检出 `../kith-memory-service`，默认监听 `127.0.0.1:3195`），Kith 已移除旧版 `memory_fts`/`memory_docs` 与 `cutoverLegacyCore` 开关，完成本地执行策略收权、`generationId` 代次恢复、短时委派凭据（`MemoryContext`/`MemoryGrant`/`CaptureOwner`）、ACP Managed Home 隔离以及 `memoryService.enabled === true` 下的本地 `core.md` 个人记忆退役。
 
 **用户始终面对一个 Kith。** 在陪伴用户几十年的跨度里，LLM、Agent 框架、Harness、数据库、记忆算法乃至 Kith 自身都会被替换；真正需要跨越产品生命周期保留的，是用户与 AI 共同积累的个人记忆。
 
 本方案的核心决策是把长期记忆的所有权彻底交给独立服务，并消除 Kith 内的双真相源：
 
 - **主库与文件存储**：独立服务独占 **SQLite WAL + 零扩展中文 FTS5 + 内容寻址文件存储**，不依赖 Kith、Hindsight 或 PostgreSQL 即可长期独立读取、检索、校验与迁移。
-- **双接入层与网关路由**：**MCP Streamable HTTP** 面向 Agent（检索、溯源、反思与受控变更），支持经 `mcp-gateway`（`agentgateway`）按角色/工位路由（`/supervisor`、`/mutator`、`/work/<slug>`）；**HTTP REST API** 直连 `127.0.0.1:3195` 面向受信后台进程（幂等同步、批量写入、流式大文件传输、约束查询、增量恢复与管理）。
-- **旁挂可替换引擎**：**Hindsight v1.4.1**（`127.0.0.1:8888`，底层 **`pgvector:pg17`** + 本地 **`harrier-oss-v1-0.6b`** 嵌入模型）作为异步旁挂索引与语义召回侧车已实机部署验收，不在主读写关键路径上，可随时停用、重建或替换。
-- **Kith 侧收口**：SQLite v21 已物理删除旧 `memory_fts`/`memory_docs`；`projects/*.md` 划归 `WorkstreamService`，保留短期上下文管理（`constraint-compaction`、`scope_contexts`、90 天热库 `messages_fts` 与本地消息展开），`lessons` 完整留在 Kith 作为工位执行策略治理模块并通过单调 `version` 事务原子沉淀生命周期事件。
+- **双接入层与网关路由**：**MCP Streamable HTTP** 面向 Agent（检索、溯源、反思与受控变更），支持经 `mcp-gateway`（`agentgateway`）按角色/工位静态路由（`/supervisor`、`/mutator`、`/work/<slug>`）以及短时委派透明代理（`/mcp/memory/delegated`，Bearer 透传 + CEL 硬拒 `memory_forget`）；**HTTP REST API** 直连 `127.0.0.1:3195` 面向受信后台进程（幂等同步、批量写入、流式大文件传输、约束查询、代次校验、委派上下文与管理）。
+- **旁挂可替换引擎**：**Hindsight v1.4.1**（`127.0.0.1:8888`，底层 **`pgvector:pg17`** + 本地 **`harrier-oss-v1-0.6b`** 嵌入模型）作为异步旁挂索引与语义召回侧车已实机部署验收，不在主读写关键路径上，可随时停用、重建或替换；可选认知抽取引擎受 `mode`（`rule_only | shadow | active`）与敏感度出口策略（`trustZone` + `allowedSensitivities`）约束。
+- **Kith 侧收口**：SQLite v21 已物理删除旧 `memory_fts`/`memory_docs`，v22 新增 Kith 本地权威执行约束表 `local_execution_constraints` 与同步代次列（`dataset_id`/`epoch`/`generation_id`）；`memoryService.enabled === true` 时彻底停用本地 `core.md` 个人记忆读写、Prompt 注入与 Git 跟踪；`projects/*.md` 划归 `WorkstreamService`，保留短期上下文管理（`constraint-compaction`、`scope_contexts`、90 天热库 `messages_fts` 与本地消息展开），`lessons` 完整留在 Kith 作为工位执行策略治理模块并通过单调 `version` 事务原子沉淀生命周期事件。
 
 ## 1. 用一次派单说明边界
 
@@ -78,10 +78,10 @@ flowchart TB
 
 | Kith 现有模块 | 实际职责 | 改造与清理方向 |
 | --- | --- | --- |
-| `memory/core.md`（[memory-service.ts](../src/domain/memory/memory-service.ts)） | 混放了个人长期共识与系统运行规则 | 长期共识迁入独立记忆服务；系统运行规则留 Kith `prompts/`；验收后删除旧 `core.md` 读写路径 |
+| `memory/core.md`（[memory-service.ts](../src/domain/memory/memory-service.ts)） | 旧版个人长期共识与静态规则 | **P2 已按单真相源退役**：`memoryService.enabled === true` 时 Supervisor（[chat-turn.ts](../src/runtime/sessions/chat-turn.ts)）与 Workstream（[workstream-context.ts](../src/runtime/workstreams/workstream-context.ts)）不再读取/注入 `core.md`；`PUT /api/memory/core` 返回 `409 CORE_MD_RETIRED`，`GET /api/memory/core` 返回 `{ content: '', retired: true, managedBy: 'kith-memory-service' }`，`MemoryService.writeCore()` 拒绝写入且 `MemoryGit` 停止跟踪 `core.md`；仅离线模式（`memoryService.enabled === false`）保留兼容 |
 | `memory/inbox.md` | 临时草稿收集 | 归入待处理信息/通知流管理，确认内容才进入长期记忆 |
 | `memory_docs` / `memory_fts` | 旧版 Markdown 全文索引 | **已于 SQLite v21 物理删除**（`drop_legacy_memory_fts_and_docs`） |
-| `MemoryGit` | 旧版长期记忆版本历史 | 长期记忆版本管理迁出至主库版本链与 `changes`；仅按需保留工作文档版本管理 |
+| `MemoryGit` | 工作区 Markdown 版本历史 | `memoryService.enabled === true` 时退出 `core.md` 个人记忆跟踪，仅维护 `memory/projects/*.md` 与 `lessons/` 等本地工作文档历史 |
 | `memory/projects/*.md` | 工位定义、SOP、调度控制头与进展 | 彻底剥离出记忆模块，归属 `WorkstreamService`；同步进展时剥离高频调度控制头（`waitFor`、`controlRevision` 等） |
 | `lessons`（[lesson-governance.ts](../src/domain/memory/lesson-governance.ts)、[lesson-selector.ts](../src/runtime/lesson-selector.ts)） | 工位策略试验、胜率/次数评估、自动淘汰与选择 | **完整留在 Kith 本地**作为执行策略治理模块；新增单调 `version` 列，在单事务内原子沉淀生命周期事件 |
 | `constraint-compaction`（[constraint-compaction.ts](../src/runtime/constraint-compaction.ts)） | 活跃话题窗口内的短期约束解析、覆写与压缩 | **保留**，属于短期上下文连续性管理 |
@@ -172,7 +172,8 @@ flowchart TB
 | `POST /v1/admin/extract` | 手动触发未抽取事件的结构化抽取 | 仅 `admin` |
 | `POST /v1/admin/rebuild-sidecar` | 异步并发安全重建旁挂 bank（进行中返回 `409 REBUILD_IN_PROGRESS`） | 仅 `admin` |
 | `POST /v1/admin/export` / `POST /v1/admin/verify` | 触发 Online Backup 快照 + JSONL 规范归档与完整性校验 | 仅 `admin` |
-| `GET /v1/health` | 返回 `committedSeq`、`indexedThrough`、`extractedThrough`、`indexLagSeq`、`engineStatus` | 任意有效凭据 |
+| `GET /v1/health` | 返回 `datasetId`、`epoch`、`generationId`、`committedSeq`、`indexedThrough`、`extractedThrough`、`indexLagSeq`、`engineStatus`、`sidecar` 及脱敏 `cognition` 状态（`configured`/`mode`/`model`/`allowedSensitivities`） | 任意有效凭据 |
+| `POST /v1/contexts/{open,attach,fork}` / `POST /v1/grants/revoke` | 管理 `MemoryContext`、`CaptureOwner` 声明与短时衰减委派凭据 `MemoryGrant`（`kms_g_*`），受 `generationId` 与父凭据 TTL 约束 | 受信 Host / 有效父凭据 |
 
 ### 6.2 无状态 MCP Streamable HTTP（面向 Agent）
 
@@ -193,8 +194,17 @@ flowchart TB
 
 对照 Kith 现有 [permission-policy.ts](../src/runtime/permission-policy.ts) 与 [mcp-manager.ts](../src/adapters/capabilities/mcp-manager.ts)，**禁止直接把记忆服务凭据挂进通用 `mcp.json`**。
 - **内部代理工具分轨**：Kith 侧统一通过 [kith-mcp-server.ts](../src/adapters/capabilities/kith-mcp-server.ts)（`kith-core`）物理分轨：`/mcp/chat` 仅暴露只读工具；`/mcp/task` 将 `kith_memory_correct`、`kith_memory_forget` 声明为 `INTERNAL_TOOLS` 的 **`guarded`** 审批项，强制经过 `TaskApprovalGate`。
-- **`mcp-gateway` 按角色/工位路由**：配置 `memoryService.mcpGatewayUrl` 时，[memory-http-client.ts](../src/adapters/memory/memory-http-client.ts) 将 MCP 工具调用转发至 `agentgateway` Hub（`127.0.0.1:3000`）的对应路由——`/supervisor`、`/mutator`、`/work/<slug>`（使用 `GW_KEY_KITH_MEM_*` 凭据）；同步、Blob、健康、约束与管理 REST API 继续直连 `127.0.0.1:3195`（使用 `MEMORY_SYNC_TOKEN` 等凭据）。模型传入的 `work_hint` 只能缩小、绝不能扩大授权范围。
+- **`mcp-gateway` 按角色/工位路由与透明委派代理**：配置 `memoryService.mcpGatewayUrl` 时，[memory-http-client.ts](../src/adapters/memory/memory-http-client.ts) 将静态角色 MCP 调用转发至 `agentgateway` Hub（`127.0.0.1:3000`）的 `/supervisor`、`/mutator`、`/work/<slug>`（使用 `GW_KEY_KITH_MEM_*` 凭据）；运行时短时委派凭据通过透明代理 **`/mcp/memory/delegated`** 透传 `kms_g_*` Bearer Token（未鉴权/伪造/网关 Key 均返回上游 `401`，网关 CEL 硬拒 `memory_forget` 并限制 2 MiB 请求体）；同步、Blob、健康、约束、委派与管理 REST API 继续直连 `127.0.0.1:3195`。模型传入的 `work_hint` 只能缩小、绝不能扩大授权范围。
 - **HTTP 严格校验**：服务端对 `/mcp` 与 REST JSON 接口强制校验回环 `Host`/`Origin`（含端口合法性）及请求体为 JSON 对象，畸形或 `null` JSON 统一返回 `400 INVALID_JSON`。
+
+### 6.4 P0–P2 冻结安全与边界设计
+
+- **三级敏感度与隔离舱（Sensitivity + Compartment）**：事件、记忆与摘要统一按 **`public | private | sensitive`** 三级敏感度（兼容旧值 `work -> private`）与 `compartment`（`main` / `work_id` / `ws:<slug>` / `global`）治理。`sensitive` 内容默认不进入跨工位召回或外部云端认知抽取；认知引擎按 `trustZone`（`local | cloud`）与 `allowedSensitivities` 强制过滤出口，且健康检查绝不输出任何 API Key 或 Token。
+- **Kith 独占本地执行策略（Tighten-Only，SQLite v22）**：执行权限收紧的权威真相源留在 Kith 本地 SQLite `local_execution_constraints`（[sqlite-v22-schema.ts](../src/adapters/storage/sqlite-v22-schema.ts)、[local-constraint-store.ts](../src/runtime/memory/local-constraint-store.ts)、[local-tightening-parser.ts](../src/domain/permissions/local-tightening-parser.ts)）。用户原话中的收紧指令在 Chat Lane 同步落盘并立刻清空会话授权缓存（`approvalGate.clearGrants()`）；远端记忆同步或自然语言召回**只能收紧、绝不可放宽或撤销**本地约束（撤销须经人工显式设置操作）。[memory-constraint-guard.ts](../src/runtime/memory/memory-constraint-guard.ts) 合并本地策略（最高优先级）与远端约束，在代次重同步期间或远端快照不可用时对高风险操作自动 fail-closed（降级为 `ask`）。
+- **`generationId` 恢复代次与防脑裂**：`kith-memory-service` 在 `/v1/health`、`/v1/sync/*`、`/v1/constraints/active` 与委派凭据中携带 `{ datasetId, epoch, generationId }`。[memory-sync-worker.ts](../src/runtime/memory/memory-sync-worker.ts) 在 `memory_sync_state` 持久化代次信息，同步时发送 `expectedGenerationId` / 查询代次校验，捕获 `409 EPOCH_MISMATCH` 及空代次恢复导致的 `committedSeq` 单调回退，自动清空召回与权限缓存、置约束门禁进入 `resyncing`、重置游标并重拉快照，消除备份恢复后的静默脑裂。
+- **`MemoryContext` / `MemoryGrant` / `CaptureOwner` 委派链路**：[memory-delegation-manager.ts](../src/runtime/memory/memory-delegation-manager.ts) 与 [memory-delegation-policy.ts](../src/runtime/memory/memory-delegation-policy.ts) 在 Chat 会话开启 Host 根上下文（声明 `CaptureOwner` 的 `captureStreamKey`）并挂载只读子凭据；后台任务按 `capabilityCeiling` fork 衰减子凭据（严格剔除 `memory_forget` 与 `sensitive`，拒绝 `ws:discovery` 与 `ephemeralWorker`，TTL 截断至父凭据剩余有效期，遇到 `401` 或 `403`/`404` 失效码自动驱逐陈旧根缓存，会话结束/异常必然撤销）。非敏感溯源字段（`rootSessionId`/`contextId`/`invocationId`/`captureRole`）透传至任务与 `memory_outbox`（剥离载荷伪造的 `_memoryLineage`，DLP 屏蔽原始 `kms_g_*` 凭据）。
+- **Managed Mode vs Strong Isolation（ACP 引擎隔离边界）**：[acp-managed-home.ts](../src/adapters/engines/acp/acp-managed-home.ts) 以 Harness 无关方式为每个 ACP 连接在 `workspace/runtime/acp-homes/<key>` 下构建隔离 `HOME`/`USERPROFILE`/`XDG_*` 目录，仅按预设白名单软链认证文件（不继承宿主 `~/.codex/config.toml`、`AGENTS.md` 或 `~/.gemini/config/mcp_config.json`），并递增 `PERSONAL_MEMORY_DEPTH` 防嵌套冲突。**诚实安全边界**：Managed Mode 防止配置/日志/凭据误继承并实现最小权限衰减；对抗恶意绝对路径读文件的 **Strong Isolation** 仍需依赖 OS 沙箱、容器或独立 OS 用户。
+- **`core.md` 个人记忆彻底退役（P2）**：当 `memoryService.enabled === true` 时，`chat-turn.ts` 与 `workstream-context.ts` 不再读取或向 Prompt 注入 `core.md`；`PUT /api/memory/core` 返回 `409 CORE_MD_RETIRED`，`GET /api/memory/core` 返回 `{ content: '', retired: true, managedBy: 'kith-memory-service' }`，`GET /api/memory` 返回 `core: ''` 且标记 `coreRetired: true`；`MemoryService.writeCore()` 抛 `CoreMemoryRetiredError`，`MemoryGit` 停止跟踪 `core.md`（保留 `projects/*.md` 与 `lessons/` 版本管理）。当 `memoryService.enabled === false` 时保持原有独立离线行为。`scripts/stack-doctor.mjs` 同步巡检 `datasetId`/`epoch`/`generationId`/`committedSeq`、脱敏认知引擎状态以及 `/mcp/memory/delegated` 未鉴权 `401` 闭环。
 
 ## 7. 旁挂引擎、纠错与遗忘
 
@@ -228,17 +238,18 @@ Kith 的 [check-architecture.mjs](../scripts/check-architecture.mjs) 强制 `src
 | --- | --- | --- |
 | [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service)（`../kith-memory-service`） | 独立零依赖记忆服务：SQLite WAL + 零扩展中文 FTS5 + Blob + REST/MCP + `daemon.ts`（排他租约/外部墓碑备份）+ `auth-store.ts`（SHA-256 哈希 Token）+ `job-worker.ts`（单调游标/死信/旁挂隔离）+ `sidecar.ts`（Hindsight HTTP 适配器）+ 历史工作区导入器 + 离线 CLI | **已拆分并验证** |
 | [memory-service-ports.ts](../src/contracts/memory-service-ports.ts) & [ports.ts](../src/contracts/ports.ts) | 最小读写、同步、附件固定、策略生命周期事件与 6 个 MCP 代理工具 Handler 端口（零依赖） | **已实现** |
-| [sqlite-v20-schema.ts](../src/adapters/storage/sqlite-v20-schema.ts) + [sqlite-memory-outbox.ts](../src/adapters/storage/sqlite-memory-outbox.ts) + [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) | `messages.turn_id`、`tasks.origin_message_id`、`workstreams.work_id`、`lessons.version`、`memory_outbox`、`memory_sync_state`；v21 删除旧 `memory_fts`/`memory_docs`；[sqlite-archive.ts](../src/adapters/storage/sqlite-archive.ts) 加 `outbox` 护栏 | **已实现** |
-| [memory-http-client.ts](../src/adapters/memory/memory-http-client.ts) | REST 直连（同步、流式 Blob、游标、约束、健康）与 MCP 网关按角色/工位路由（`mcpGatewayUrl` + SSE 解析 + `result.isError` 处理），凭据走 `SecretsStore` | **已实现** |
-| [memory-sync-worker.ts](../src/runtime/memory-sync-worker.ts) | 后台批量投递、附件哈希校验、未知响应状态重试防护与变更游标轮询（远端变更失效聊天会话缓存） | **已实现** |
-| [memory-recall-bridge.ts](../src/runtime/memory-recall-bridge.ts) + [memory-constraint-guard.ts](../src/runtime/memory-constraint-guard.ts) | 并行召回、指令/资料分层、持久化约束优先于 `allowAll`/`fullWorkstream`、ACP 会话去重与 `ws:discovery`/临时 Worker 过滤 | **已实现** |
-| [memory-tool-handlers.ts](../src/runtime/memory-tool-handlers.ts) + [internal-tool-handlers.ts](../src/runtime/internal-tool-handlers.ts) | 6 个代理工具 Handler：按运行时 `ctx` 强制派生权限（`ws:discovery`/`ephemeralWorker`/`previewOnly`/`readOnly` 拒绝），`kith_memory_correct`/`kith_memory_forget` 强制走 `TaskApprovalGate`，透传可信 `originMessageId` 并剥离伪造 `_originMessageId` | **已实现** |
-| [web-routes-memory-service.ts](../src/adapters/channels/web-routes-memory-service.ts) + [memory-wiring.ts](../src/wiring/memory-wiring.ts) | `/api/memory/v2/{health,timeline,recall,source,correct,forget,sync-now}`（关闭时返回 `503 { enabled: false }`）与 `main.ts` 组合根装配；Web UI 记忆页展示健康状态、时间线、原文预览与同步 | **已实现** |
+| [sqlite-v20-schema.ts](../src/adapters/storage/sqlite-v20-schema.ts) + [sqlite-v22-schema.ts](../src/adapters/storage/sqlite-v22-schema.ts) + [sqlite-memory-outbox.ts](../src/adapters/storage/sqlite-memory-outbox.ts) + [sqlite-local-constraints.ts](../src/adapters/storage/sqlite-local-constraints.ts) + [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) | `messages.turn_id`、`tasks.origin_message_id`、`workstreams.work_id`、`lessons.version`、`memory_outbox`、`memory_sync_state`（含代次列）、`local_execution_constraints`；v21 删除旧 `memory_fts`/`memory_docs`；[sqlite-archive.ts](../src/adapters/storage/sqlite-archive.ts) 加 `outbox` 护栏 | **已实现** |
+| [memory-http-client.ts](../src/adapters/memory/memory-http-client.ts) + [memory-delegation-client.ts](../src/adapters/memory/memory-delegation-client.ts) | REST 直连（同步、流式 Blob、游标、代次校验、约束、健康、委派上下文/凭据）与 MCP 网关按角色/工位路由，凭据走 `SecretsStore` | **已实现** |
+| [memory-sync-worker.ts](../src/runtime/memory/memory-sync-worker.ts) + [memory-sync-lineage.ts](../src/runtime/memory/memory-sync-lineage.ts) | 后台批量投递、附件哈希校验、`generationId` 代次漂移与 `committedSeq` 回退检测、变更游标轮询 | **已实现** |
+| [memory-recall-bridge.ts](../src/runtime/memory/memory-recall-bridge.ts) + [memory-constraint-guard.ts](../src/runtime/memory/memory-constraint-guard.ts) + [local-constraint-store.ts](../src/runtime/memory/local-constraint-store.ts) | 并行召回、指令/资料分层、Kith 本地权威执行约束（tighten-only）与代次重同步 fail-closed 保护 | **已实现** |
+| [memory-delegation-manager.ts](../src/runtime/memory/memory-delegation-manager.ts) + [memory-delegation-policy.ts](../src/runtime/memory/memory-delegation-policy.ts) + [acp-managed-home.ts](../src/adapters/engines/acp/acp-managed-home.ts) | `MemoryContext`/`MemoryGrant`/`CaptureOwner` 生命周期与衰减委派、`/mcp/memory/delegated` 挂载、ACP Managed Home 隔离与 `PERSONAL_MEMORY_DEPTH` 嵌套计数 | **已实现** |
+| [memory-tool-handlers.ts](../src/runtime/memory/memory-tool-handlers.ts) + [internal-tool-handlers.ts](../src/runtime/internal-tool-handlers.ts) | 6 个代理工具 Handler：按运行时 `ctx` 强制派生权限（`ws:discovery`/`ephemeralWorker`/`previewOnly`/`readOnly` 拒绝），`kith_memory_correct`/`kith_memory_forget` 强制走 `TaskApprovalGate`，透传可信 `originMessageId` 与 `memoryLineage` 并剥离伪造字段 | **已实现** |
+| [web-routes-memory-service.ts](../src/adapters/channels/web-routes-memory-service.ts) + [web-routes-knowledge.ts](../src/adapters/channels/web-routes-knowledge.ts) + [memory-wiring.ts](../src/wiring/memory-wiring.ts) | `/api/memory/v2/*` 健康/时间线/原文/同步/纠错/遗忘；`memoryService.enabled === true` 下退役 `/api/memory/core`（`PUT` 返回 `409 CORE_MD_RETIRED`，`GET` 返回 `retired: true`）与 `main.ts` 组合根装配 | **已实现** |
 
 ### 旧代码清理清单（保留短期热库能力，仅删旧长期记忆）
 
-- **已移除**：SQLite v21 已物理删除 `memory_docs`/`memory_fts`，并移除旧 `cutoverLegacyCore` 开关。
-- **待物理清理/剥离**：`core.md`/`inbox.md` 旧长期记忆读写入口与 `kith_memory_save(core/inbox)`、长期记忆的 `MemoryGit` 依赖、以及旧版 `kith_memory_search`；`projects/*.md` 划归 `WorkstreamService`；`lessons` 保持为工位策略模块并增加 `version` 单事务沉淀。
+- **已移除 / 已退役**：SQLite v21 物理删除 `memory_docs`/`memory_fts`，移除旧 `cutoverLegacyCore` 开关；P2 在 `memoryService.enabled === true` 时彻底停用 `core.md` 的 Prompt 注入、HTTP/工具写入、`MemoryService.writeCore()` 与 `MemoryGit` 跟踪（仅离线模式保留兼容）。
+- **已剥离与边界明确**：`projects/*.md` 划归 `WorkstreamService`；`lessons` 保持为 Kith 本地工位策略模块并单事务原子沉淀；`inbox.md` 仅作临时草稿箱；`MemoryGit` 仅维护工作文档（`projects/*.md`、`lessons/`）。
 - **保留**：`constraint-compaction`、`scope_contexts`、**90 天热库 `messages_fts` 与本地 `kith_context_expand`**（保障记忆服务断线时当前会话折叠消息仍可展开）。
 
 ## 9. 历史迁移、规范归档格式与 20 年独立验收
@@ -288,6 +299,7 @@ snapshot.db          已剔除 FTS5/jobs 的干净同 seq 只读镜像
 | **3. 召回受约束、审批门禁与闭环 E2E** | **已实现并验证 ✅** | `constraints` 持久化动作限制表（Main 禁令脱敏传播至对应工位，同时压制过期结构化记忆、原始许可事件与 `recentUnextractedEvents` 尾窗，且索引推进后仍生效）、MCP `memory_recall` 已接入 `sidecar.recall` 候选通道、`MemoryRecallBridge` 优先注入生效动作限制、`kith_memory_correct`/`kith_memory_forget` 强制走 `TaskApprovalGate`、伪造 `_originMessageId` 剥离、跨工位/`main` 私有会话/`playbook_` 与 `playbook.`/`ws:discovery`/`ephemeralWorker` 隔离、第二独立 MCP 客户端与离线 CLI 全链路 E2E（[memory-e2e-closed-loop.test.mjs](../tests/memory-e2e-closed-loop.test.mjs)）通过 |
 | **4. 实机 Hindsight v1.4.1 + PG + 本地嵌入验收** | **已实机部署并验证 ✅** | Hindsight v1.4.1（`127.0.0.1:8888`）+ `pgvector:pg17` + 本地 `harrier-oss-v1-0.6b`（`llama-swap` `127.0.0.1:8080`）上线运行；实测混合召回 **P50 `35.8 ms` / P95 `42.6 ms`**；落地 `SIDECAR_MIN_SEMANTIC = 0.48` 阈值门控、精确 FTS5 优先、正文去重、`memory_reflect` 旁挂候选、`POST /v1/admin/rebuild-sidecar`、多修订 `memory_forget` 顺序修复与并发重建防护 |
 | **5. 旧表清理、网关路由与 Web v2 接线** | **已实现并验证 ✅** | SQLite v21 物理删除旧版 `memory_fts`/`memory_docs`，移除 `cutoverLegacyCore` 开关；`mcp-gateway` 按角色/工位路由记忆 MCP（REST 直连 `3195`）；Web `/api/memory/v2/*` 提供健康/时间线/原文/同步/纠错/遗忘能力；部署与 `launchd` 配置现由独立仓库 `kith-memory-service` 管理（Kith 本仓已移除历史切换脚本） |
+| **6. P0–P2：本地执行策略、代次恢复、委派隔离与 `core.md` 退役** | **已实现并验证 ✅** | SQLite v22 落地 `local_execution_constraints`（Kith 独占 tighten-only 执行策略）与 `generationId` 代次恢复同步；落地 `MemoryContext`/`MemoryGrant`/`CaptureOwner` 衰减委派、`/mcp/memory/delegated` 透明代理与 ACP Managed Home 隔离（明确 Managed Mode vs Strong Isolation 边界）；完成 `memoryService.enabled === true` 下 `core.md` 全链路退役（[p2-core-md-cutover.test.mjs](../tests/p2-core-md-cutover.test.mjs)）并升级 `scripts/stack-doctor.mjs` 巡检代次、认知引擎状态与委派路由未鉴权 `401` |
 
 **历史验证基线（拆仓前）**：在 `master` 提交 `0b75822`（含 `5a66cc8`）终验通过——Kith 核心 **`457/457`**、独立记忆服务 **`30/30`**（`0 P0 / 0 P1`），现网 `com.kith.memory`（`3195`）、`com.kith.agent`（`3190`）与 Hindsight（`8888`）运行健康且 `indexLagSeq = 0`；后续提交 `07dc565` 接入 `mcp-gateway` 并新增 `tests/mcp-gateway-integration.test.mjs`，随后已将记忆服务拆分为独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service)（`../kith-memory-service`）。
 

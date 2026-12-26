@@ -6,7 +6,7 @@ const endpoint = doc => '/api/workstreams/' + encodeURIComponent(doc.slug);
 
 export function documents(snapshot, names) {
   return [
-    { id:'core', title:'核心共识', icon:'memory', file:'core.md', content:snapshot.core },
+    { id:'core', title:'核心共识', icon:'memory', file:'core.md', content:snapshot.coreRetired ? '' : snapshot.core, ...(snapshot.coreRetired ? { readOnly: true } : {}) },
     { id:'inbox', title:'灵感草稿箱', icon:'inbox', file:'inbox.md', content:snapshot.inbox, readOnly:true },
     ...snapshot.projects.map(file => {
       const slug = file.replace(/\.md$/i,'');
@@ -95,7 +95,7 @@ export function initDocuments({ api, workBody, showToast, refresh }) {
       if (changed) {
         reading.scrollTop = 0;
         reading.innerHTML = doc.content == null ? '正在读取…' : doc.content.trim() ? renderMarkdown(doc.content.trim()) :
-          `<p class="mem-empty">${doc.readOnly?'暂无灵感草稿':'暂无内容，点击编辑开始记录。'}</p>`;
+          `<p class="mem-empty">${doc.readOnly ? (doc.id === 'core' ? '个人长期记忆已由独立记忆服务接管，本地 core.md 已停用。' : '暂无灵感草稿') : '暂无内容，点击编辑开始记录。'}</p>`;
       }
     }
     updateControls();
