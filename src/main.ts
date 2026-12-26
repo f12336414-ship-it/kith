@@ -172,7 +172,7 @@ async function bootstrap(): Promise<void> {
       discoveryRepo: storage.discovery, discoveryFeedback: (i, _ctx) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'kith' }) }),
       recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
       memoryServiceClient: memoryService.client, resolveWorkId,
-      getActiveTurnMessageId: () => getActiveTurnMessageId(), isMemoryServiceEnabled: () => memoryService.enabled,
+      getActiveTurnMessageId: () => getActiveTurnMessageId(), getActiveTurnMemoryLineage: () => chatLane.getActiveTurnMemoryLineage(), isMemoryServiceEnabled: () => memoryService.enabled,
       missionHandlers: createMissionToolHandlers(missions, missionPromotion, (ctx) => ctx?.taskId ? (tasks.inspectTask(ctx.taskId)?.scopeId ?? 'main') : workstreams ? (chatContext.getActiveWorkstreamSlug() ? `ws:${chatContext.getActiveWorkstreamSlug()}` : 'main') : 'main'),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     }),
@@ -183,7 +183,7 @@ async function bootstrap(): Promise<void> {
   const observability = new LangfuseObserver(settings, secrets);
   const observabilityUi = new LangfuseUiAuth(settings, secrets);
   const oauthManager = new OAuthManager(WORKSPACE_DIR, settings);
-  const factory = createEngineFactory(oauthManager, secrets.modelKeys, internalToolSpecs);
+  const factory = createEngineFactory(oauthManager, secrets.modelKeys, internalToolSpecs, { workspaceDir: WORKSPACE_DIR });
   const models = new ModelService({ settings, factory, oauth: oauthManager, keys: secrets.modelKeys, mcps: externalMcps,
     tasks: storage.tasks, workstreams: storage.workstreams, usage: storage.usage, quotaProbe: probeConnectionQuota, onChange: () => taskLane.kick() });
   const chatEngine = new ModelRouter('chat', settings, factory, externalMcps, { resolveChatPin: (s) => models.pinChat(s), onChatLimit: (p, r, s) => models.reportConnectionLimit(p.connectionId, r, s, false, 'chat') });
@@ -197,7 +197,7 @@ async function bootstrap(): Promise<void> {
     getChatExternalMcps: () => externalMcps.getServersForLane('chat'),
     getPersona: () => settings.get().persona,
     resolveDiscoveryHint: (t, s) => (s === 'main' ? discovery.resolveChatContext(t) : undefined),
-    memoryRecall: memoryService.recallBridge, resolveWorkId,
+    memoryRecall: memoryService.recallBridge, memoryDelegation: memoryService.delegationManager, resolveWorkId,
     onVerifiedUserMessage: ({ text, scopeId }) => memoryService.localConstraints?.captureFromVerifiedUserTurn(text, { scopeId }),
     onChatFailover: (p, r, s) => models.reportConnectionLimit(p.connectionId, r, s, false, 'chat'),
   });
@@ -256,7 +256,7 @@ async function bootstrap(): Promise<void> {
     listTaskActions: taskId => storage.actions.listRecent({ taskId }),
     extraAllowedCwdRoots: [path.join(ROOT_DIR, '.kith-worktrees')],
     getLocalToolsSummary: () => localTools.formatSummary(),
-    memoryRecall: memoryService.recallBridge, resolveWorkId,
+    memoryRecall: memoryService.recallBridge, memoryDelegation: memoryService.delegationManager, resolveWorkId,
   });
   workstreamRuntime.start(); workstreamRuntime.recoverInterruptedOnStartup();
   taskCompletion.start();

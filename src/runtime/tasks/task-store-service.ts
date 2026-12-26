@@ -16,7 +16,7 @@ export interface TaskStoreAdmissionOptions {
   schedulerControl?: SchedulerControlRepo;
 }
 
-const FORGED_PAYLOAD_KEYS = ['_model', '_originScopeId', '_originMessageId', '_capability', '_parentTaskId', '_stopGeneration', '_origin', '_trusted'] as const;
+const FORGED_PAYLOAD_KEYS = ['_model', '_originScopeId', '_originMessageId', '_capability', '_parentTaskId', '_stopGeneration', '_origin', '_trusted', '_memoryLineage'] as const;
 
 export class TaskStoreService {
   constructor(
@@ -255,6 +255,7 @@ export class TaskStoreService {
       allowedWriteRoots: trusted?.allowedWriteRoots,
       missionId: trusted?.missionId, missionNodeId: trusted?.missionNodeId,
       tempRole: trusted?.tempRole, delegationDepth: trusted?.delegationDepth, userInitiated: trusted?.userInitiated,
+      memoryLineage: trusted?.memoryLineage,
     };
     const merged = intersectCapabilityCeilings(base, narrow);
     return parent?.capabilityCeiling ? intersectCapabilityCeilings(parent.capabilityCeiling, merged) : merged;

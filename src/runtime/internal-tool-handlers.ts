@@ -14,7 +14,7 @@ import { resolveTaskSandboxMount } from './tasks/mission-tool-handlers.js';
 import { resolveMonitorCommand } from './workstreams/workstream-protocol.js';
 import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
 import { createMemoryToolHandlers, mapRecallToSearchHits } from './memory/memory-tool-handlers.js';
-import type { MemoryRecallResultDto } from '../contracts/memory-service-ports.js';
+import type { MemoryDelegationLineage, MemoryRecallResultDto } from '../contracts/memory-service-ports.js';
 
 export interface ToolHandlerDeps {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;
@@ -42,6 +42,7 @@ export interface ToolHandlerDeps {
   memoryServiceClient?: MemoryServiceClientPort;
   resolveWorkId?: (slug: string) => string | undefined;
   getActiveTurnMessageId?: () => string | undefined;
+  getActiveTurnMemoryLineage?: () => MemoryDelegationLineage | undefined;
   isMemoryServiceEnabled?: () => boolean;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
     Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void }>;
@@ -164,6 +165,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
           origin: ctx?.taskId ? 'subtask' : 'user_chat',
           parentTaskId: ctx?.taskId,
           originMessageId: ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId)?.originMessageId : deps.getActiveTurnMessageId?.(),
+          memoryLineage: ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId)?.capabilityCeiling?.memoryLineage : deps.getActiveTurnMemoryLineage?.(),
         },
       );
     },

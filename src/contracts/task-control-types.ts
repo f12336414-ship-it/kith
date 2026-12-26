@@ -1,3 +1,5 @@
+import type { MemoryDelegationLineage } from './memory-delegation-types.js';
+
 export type ControlAutonomy = 'full' | 'draft' | 'manual';
 
 export interface SchedulerControlState {
@@ -43,6 +45,7 @@ export interface TaskCapabilityCeiling {
   delegationDepth?: number;
   userInitiated?: boolean;
   workstreamControlRevision?: number;
+  memoryLineage?: MemoryDelegationLineage;
 }
 
 export interface TaskTrustedContext<TTask = unknown> {
@@ -60,5 +63,6 @@ export interface TaskTrustedContext<TTask = unknown> {
   tempRole?: string;
   delegationDepth?: number;
   userInitiated?: boolean;
+  memoryLineage?: MemoryDelegationLineage;
   persistTask?: (task: TTask) => void;
 }

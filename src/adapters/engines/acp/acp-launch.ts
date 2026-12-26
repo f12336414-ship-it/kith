@@ -4,6 +4,15 @@ import path from 'node:path';
 import { profileEnv, getCliProvider } from '../../../contracts/cli-providers.js';
 import type { AcpSettings } from '../../../contracts/model-types.js';
 import type { EffortTier, AcpMcpServerConfig } from '../../../contracts/types.js';
+import { buildXdgHomeEnv, computeNextPersonalMemoryDepth, provisionManagedAcpHome } from './acp-managed-home.js';
+
+export interface AcpChildEnvOptions {
+  workspaceDir?: string;
+  connectionId?: string;
+  sourceHomeDir?: string;
+  authCheckFiles?: readonly (readonly string[])[];
+  baseEnv?: NodeJS.ProcessEnv;
+}
 
 const BASE_ENV_KEYS = [
   'PATH', 'Path', 'PATHEXT', 'SYSTEMROOT', 'SystemRoot', 'ComSpec', 'COMSPEC',
@@ -13,20 +22,39 @@ const BASE_ENV_KEYS = [
 
 const TIER_SUFFIX_RE = /-(low|medium|high|xhigh)$/;
 
-export function buildMinimalChildEnv(cfg: AcpSettings, apiKey?: string, profileHome?: string, proxyUrl?: string): NodeJS.ProcessEnv {
+export function buildMinimalChildEnv(
+  cfg: AcpSettings,
+  apiKey?: string,
+  profileHome?: string,
+  proxyUrl?: string,
+  opts?: AcpChildEnvOptions,
+): NodeJS.ProcessEnv {
+  const sourceEnv = opts?.baseEnv ?? process.env;
   const env: NodeJS.ProcessEnv = {};
   const allowed = getCliProvider(cfg.preset)?.apiKeySecrets;
   const keyName = cfg.apiKeyEnv ?? allowed?.[0];
   if (apiKey && keyName && allowed?.includes(keyName)) env[keyName] = apiKey;
   for (const key of BASE_ENV_KEYS) {
-    const val = process.env[key];
+    const val = sourceEnv[key];
     if (val !== undefined) env[key] = val;
   }
-  if (profileHome) {
-    Object.assign(env, profileEnv(cfg.preset, profileHome, process.platform));
-    env.APPDATA = path.join(profileHome, 'AppData', 'Roaming');
-    env.LOCALAPPDATA = path.join(profileHome, 'AppData', 'Local');
+  const isolatedHome = profileHome
+    ? { homeDir: profileHome, env: buildXdgHomeEnv(profileHome) }
+    : opts?.workspaceDir
+      ? provisionManagedAcpHome({
+          workspaceDir: opts.workspaceDir,
+          preset: cfg.preset,
+          connectionId: opts.connectionId,
+          sourceHomeDir: opts.sourceHomeDir,
+          authCheckFiles: opts.authCheckFiles,
+        })
+      : undefined;
+  if (isolatedHome) {
+    Object.assign(env, isolatedHome.env, profileEnv(cfg.preset, isolatedHome.homeDir, process.platform));
+    env.APPDATA = path.join(isolatedHome.homeDir, 'AppData', 'Roaming');
+    env.LOCALAPPDATA = path.join(isolatedHome.homeDir, 'AppData', 'Local');
   }
+  env.PERSONAL_MEMORY_DEPTH = computeNextPersonalMemoryDepth(sourceEnv);
   if (proxyUrl) {
     env.HTTP_PROXY = proxyUrl;
     env.HTTPS_PROXY = proxyUrl;

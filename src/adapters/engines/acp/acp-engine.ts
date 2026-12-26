@@ -53,6 +53,7 @@ export class AcpEngine implements AgentEnginePort {
     private readonly profileHome?: string,
     private readonly initTimeoutMs = 12_000,
     private readonly proxyUrl?: string,
+    private readonly managedHome?: { workspaceDir?: string; connectionId?: string; sourceHomeDir?: string },
   ) {}
 
   get name(): string {
@@ -66,7 +67,7 @@ export class AcpEngine implements AgentEnginePort {
     const { command, args, authMethod } = resolveLaunch(acpCfg);
     const child = spawn(command, args, {
       cwd: options.cwd,
-      env: buildMinimalChildEnv(acpCfg, this.apiKey, this.profileHome, this.proxyUrl),
+      env: buildMinimalChildEnv(acpCfg, this.apiKey, this.profileHome, this.proxyUrl, this.managedHome),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       detached: process.platform !== 'win32',

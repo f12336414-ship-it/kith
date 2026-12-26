@@ -6,6 +6,7 @@ import type {
   MemoryIngestMode, MemoryLineageFields, MemorySensitivity, MemorySyncLineageState,
 } from './memory-lineage-types.js';
 export * from './memory-constraints.js';
+export * from './memory-delegation-types.js';
 export * from './memory-health-types.js';
 export * from './memory-lineage-types.js';
 
@@ -34,6 +35,10 @@ export interface MemoryOutboxEventContext {
   missionId?: string;
   nodeId?: string;
   attempt?: number;
+  rootSessionId?: string;
+  contextId?: string;
+  invocationId?: string;
+  captureRole?: string;
 }
 
 export interface MemoryOutboxRelationRef {

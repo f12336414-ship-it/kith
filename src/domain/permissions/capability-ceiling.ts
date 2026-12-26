@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { sanitizeMemoryDelegationLineage } from '../../contracts/memory-delegation-types.js';
 import type { TaskCapabilityCeiling, TaskTrustedContext } from '../../contracts/task-control-types.js';
 import type { WorkstreamAutonomy } from '../../contracts/workstream-types.js';
 
@@ -65,6 +66,11 @@ export function intersectCapabilityCeilings(
       ? false
       : (base.userInitiated || narrow.userInitiated || undefined);
   const allowedWriteRoots = intersectWriteRoots(base.allowedWriteRoots, narrow.allowedWriteRoots);
+  const memoryLineage = sanitizeMemoryDelegationLineage(
+    base.memoryLineage || narrow.memoryLineage
+      ? { ...(base.memoryLineage ?? {}), ...(narrow.memoryLineage ?? {}) }
+      : undefined
+  );
   return {
     autonomy,
     ...(previewOnly ? { previewOnly: true } : {}),
@@ -83,6 +89,7 @@ export function intersectCapabilityCeilings(
     ...(narrow.workstreamControlRevision ?? base.workstreamControlRevision !== undefined
       ? { workstreamControlRevision: narrow.workstreamControlRevision ?? base.workstreamControlRevision }
       : {}),
+    ...(memoryLineage ? { memoryLineage } : {}),
   };
 }
 

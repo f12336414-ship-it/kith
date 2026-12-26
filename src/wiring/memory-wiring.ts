@@ -1,9 +1,11 @@
+import { MemoryDelegationClient } from '../adapters/memory/memory-delegation-client.js';
 import { MemoryHttpClient } from '../adapters/memory/memory-http-client.js';
 import type {
   ArtifactStorePort,
   LocalExecutionConstraintRepo,
   MemoryChangeEvent,
   MemoryDatasetLineage,
+  MemoryDelegationPort,
   MemoryOutboxRepo,
   MemoryServiceClientPort,
   MemorySyncStats,
@@ -13,6 +15,7 @@ import { DEFAULT_MEMORY_SERVICE_SETTINGS, type MemoryServiceSettings } from '../
 import type { KnownWorkstreamHint } from '../domain/permissions/local-tightening-parser.js';
 import { LocalConstraintStore } from '../runtime/memory/local-constraint-store.js';
 import { MemoryConstraintGuard } from '../runtime/memory/memory-constraint-guard.js';
+import { MemoryDelegationManager } from '../runtime/memory/memory-delegation-manager.js';
 import { MemoryRecallBridge, type MemoryRecallClientLike } from '../runtime/memory/memory-recall-bridge.js';
 import { MemorySyncWorker } from '../runtime/memory/memory-sync-worker.js';
 
@@ -38,6 +41,8 @@ export interface MemoryWiringDeps {
 export interface MemoryServiceWiring {
   readonly enabled: boolean;
   readonly client: MemoryServiceClientPort | undefined;
+  readonly delegationClient: MemoryDelegationPort | undefined;
+  readonly delegationManager: MemoryDelegationManager | undefined;
   readonly syncWorker: MemorySyncWorker | undefined;
   readonly recallBridge: MemoryRecallBridge | undefined;
   readonly constraintGuard: MemoryConstraintGuard | undefined;
@@ -68,6 +73,8 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
     return {
       enabled: false,
       client: undefined,
+      delegationClient: undefined,
+      delegationManager: undefined,
       syncWorker: undefined,
       recallBridge: undefined,
       constraintGuard: localGuard,
@@ -82,6 +89,15 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
     baseUrl: initial.baseUrl,
     mcpGatewayUrl: initial.mcpGatewayUrl,
     secrets: deps.secrets,
+  });
+  const delegationClient = new MemoryDelegationClient({
+    baseUrl: initial.baseUrl,
+    secrets: deps.secrets,
+  });
+  const delegationManager = new MemoryDelegationManager({
+    client: delegationClient,
+    getSettings: resolveSettings,
+    onWarning: (msg) => deps.onError?.(new Error(msg)),
   });
 
   const recallClient: MemoryRecallClientLike = {
@@ -139,6 +155,8 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
   return {
     get enabled() { return isEnabled(); },
     client,
+    delegationClient,
+    delegationManager,
     syncWorker,
     recallBridge,
     constraintGuard,
@@ -149,6 +167,9 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
         : { enabled: false, drain: { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 }, poll: null }
     ),
     getOutboxStats: () => deps.outbox.getStats(),
-    dispose: () => syncWorker.stop(),
+    dispose: () => {
+      syncWorker.stop();
+      void delegationManager.dispose();
+    },
   };
 }

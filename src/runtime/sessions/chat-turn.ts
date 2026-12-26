@@ -1,9 +1,11 @@
 import { buildPartnerBootstrapPrompt, buildTurnEnvelope } from '../../kernel/context-budget.js';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
-import type { ContextSlotConfig } from '../../contracts/types.js';
+import type { MemoryDelegationLineage } from '../../contracts/memory-delegation-types.js';
+import type { AcpMcpServerConfig, ContextSlotConfig, PermissionDecision, PermissionRequest } from '../../contracts/types.js';
 import type { ChatContextManager } from './chat-context-manager.js';
-import type { ProjectMemoryPort, PromptLoaderPort, TaskQueryPort } from '../../contracts/ports.js';
+import type { AgentEnginePort, AgentSessionHandle, CapabilityServerPort, ProjectMemoryPort, PromptLoaderPort, TaskQueryPort } from '../../contracts/ports.js';
 import type { PersonaSettings } from '../../contracts/settings-types.js';
+import type { DelegatedMemoryLease, MemoryDelegationManager } from '../memory/memory-delegation-manager.js';
 import { combineTurns } from '../model-turn.js';
 import { createHash } from 'node:crypto';
 import type { AgentPromptResult, MaintenancePort, MessageRepo } from '../../contracts/ports.js';
@@ -88,14 +90,57 @@ export function redactedStream(emit: (delta: string) => void) {
 }
 
 export function saveChatReply(deps: { messageRepo: MessageRepo; maintenance: MaintenancePort },
-  sessionId: string, scopeId: string, assistantMsgId: string, safeReply: string, turnId?: string): string {
+  sessionId: string, scopeId: string, assistantMsgId: string, safeReply: string, turnId?: string, memoryLineage?: MemoryDelegationLineage): string {
   const finalReply = deps.maintenance.rewriteInlineImages ? deps.maintenance.rewriteInlineImages(safeReply, assistantMsgId) : safeReply;
   const artifactPath = shouldOffloadArtifact(finalReply) ? deps.maintenance.offloadArtifact(sessionId, `${assistantMsgId}.md`, finalReply) : undefined;
   deps.messageRepo.append({
-    id: assistantMsgId, sessionId, scopeId, role: 'assistant', turnId,
+    id: assistantMsgId, sessionId, scopeId, role: 'assistant', turnId, ...(memoryLineage ? { memoryLineage } : {}),
     content: artifactPath ? `${finalReply.slice(0, 1200)}\n\n[Full output offloaded to ${artifactPath}]` : finalReply, artifactPath, createdAt: new Date().toISOString(),
   }, finalReply);
   return finalReply;
+}
+
+export async function openChatSessionHandle(
+  deps: {
+    chatRoDir: string;
+    engine: AgentEnginePort;
+    capabilityServer: CapabilityServerPort;
+    getChatExternalMcps?: () => AcpMcpServerConfig[];
+    resolveWorkId?: (slug: string) => string | undefined;
+    memoryDelegation?: Pick<MemoryDelegationManager, 'openForChatSession'>;
+  },
+  scopeId: string,
+  onPermission: (req: PermissionRequest) => Promise<PermissionDecision>,
+  sessionLeases: Map<string, DelegatedMemoryLease>,
+): Promise<AgentSessionHandle> {
+  const wsSlug = parseWorkstreamScopeSlug(scopeId);
+  const lease = deps.memoryDelegation
+    ? await deps.memoryDelegation.openForChatSession({
+        scopeId,
+        workId: wsSlug ? deps.resolveWorkId?.(wsSlug) : undefined,
+        agentLabel: deps.engine.name,
+      })
+    : undefined;
+  const mcpServers = [
+    deps.capabilityServer.getMcpServerConfig('chat'),
+    ...(deps.getChatExternalMcps?.() ?? []),
+    ...(lease?.active && lease.mcpServer ? [lease.mcpServer] : []),
+  ];
+  try {
+    const handle = await deps.engine.createSession({ lane: 'chat', scopeId, cwd: deps.chatRoDir, mcpServers, onPermission });
+    if (lease) sessionLeases.set(handle.sessionId, lease);
+    const origClose = handle.close.bind(handle);
+    return {
+      ...handle,
+      close: async () => {
+        sessionLeases.delete(handle.sessionId);
+        try { await origClose(); } finally { await lease?.release(); }
+      },
+    };
+  } catch (err) {
+    await lease?.release();
+    throw err;
+  }
 }
 
 interface PromptSources {

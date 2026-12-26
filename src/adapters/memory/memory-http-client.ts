@@ -13,7 +13,7 @@ import {
 } from './memory-http-telemetry.js';
 import {
   attachParsedLineage, buildChangesPath, buildCorrectArgs, buildForgetArgs,
-  buildRecallArgs, buildSourceArgs, buildTimelineArgs, maybeBuildEpochMismatchError,
+  buildRecallArgs, buildSourceArgs, buildTimelineArgs, maybeBuildEpochMismatchError, sanitizeSyncEventForWire,
 } from './memory-lineage-http.js';
 
 export { MemoryEpochMismatchError, MemoryHttpError };
@@ -178,7 +178,8 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     opts?: { expectedGenerationId?: string }
   ): Promise<MemorySyncEventsResponse> {
     try {
-      const payload = req.ingestMode ? { ...req, ingest_mode: req.ingestMode } : req;
+      const normalizedReq = { ...req, events: req.events.map(sanitizeSyncEventForWire) };
+      const payload = normalizedReq.ingestMode ? { ...normalizedReq, ingest_mode: normalizedReq.ingestMode } : normalizedReq;
       const extraHeaders = opts?.expectedGenerationId?.trim()
         ? { 'X-Memory-Expected-Generation': opts.expectedGenerationId.trim() }
         : undefined;

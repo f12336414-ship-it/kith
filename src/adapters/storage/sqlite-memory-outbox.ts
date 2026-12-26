@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import {
-  normalizeMemorySensitivity, type MemoryEventBatchItem, type MemoryOutboxArtifactRef, type MemoryOutboxEntityKind,
+  normalizeMemorySensitivity, sanitizeMemoryDelegationLineage, type MemoryEventBatchItem, type MemoryOutboxArtifactRef, type MemoryOutboxEntityKind,
   type MemoryOutboxItem, type MemoryOutboxRepo, type MemoryOutboxStatus, type MemorySensitivity,
   type MemorySyncLineageState, type MemorySyncStats, type PlaybookTransitionEvent, type PlaybookTransitionType,
 } from '../../contracts/memory-service-ports.js';
@@ -78,6 +78,7 @@ export function enqueueMessageOutboxInTx(db: DatabaseSync, message: ChatMessage,
     context: {
       conversationId: message.sessionId, originScope: scopeId, originMessageId: message.id,
       ...(message.turnId ? { turnId: message.turnId } : {}), ...(workId ? { workId } : {}),
+      ...(sanitizeMemoryDelegationLineage(message.memoryLineage) ?? {}),
     },
     ...(message.artifactPath ? { metadata: { artifactPath: message.artifactPath } } : {}),
   }, attachments, message.createdAt);
@@ -105,6 +106,7 @@ export function enqueueTaskOutboxInTx(
       ...(task.originMessageId ? { originMessageId: task.originMessageId } : {}),
       ...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
       ...(workId ? { workId } : {}),
+      ...(sanitizeMemoryDelegationLineage(task.memoryLineage ?? task.capabilityCeiling?.memoryLineage) ?? {}),
     },
     metadata: eventKind === 'created'
       ? { taskKind: task.kind }

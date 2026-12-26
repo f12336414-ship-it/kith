@@ -4,7 +4,12 @@ import type { InternalToolSpec, ModelEngineFactory, OAuthPort, SecretsPort } fro
 import { AcpEngine } from './acp/acp-engine.js';
 import { ModelProviderEngine } from './llm/model-provider-engine.js';
 
-export function createEngineFactory(oauth: OAuthPort, secrets: Pick<SecretsPort, 'get'>, tools: readonly InternalToolSpec[]): ModelEngineFactory {
+export function createEngineFactory(
+  oauth: OAuthPort,
+  secrets: Pick<SecretsPort, 'get'>,
+  tools: readonly InternalToolSpec[],
+  opts?: { workspaceDir?: string },
+): ModelEngineFactory {
   return (target, model, proxy, testKey) => {
     const key = target.secretName ? testKey ?? secrets.get(target.secretName) : undefined;
     if (target.secretName && !key) throw new Error('连接密钥不可用，请重新验证');
@@ -15,7 +20,10 @@ export function createEngineFactory(oauth: OAuthPort, secrets: Pick<SecretsPort,
         throw new Error('登录档案缺失，请重新授权');
       }
       if (key && home) mkdirSync(home, { recursive: true, mode: 0o700 });
-      return new AcpEngine({ ...target.acp, model }, key, home, 12000, proxy);
+      const managedHome = !home && opts?.workspaceDir
+        ? { workspaceDir: opts.workspaceDir, connectionId: target.id }
+        : undefined;
+      return new AcpEngine({ ...target.acp, model }, key, home, 12000, proxy, managedHome);
     }
     const { provider, baseUrl, temperature, secretName } = target;
     const local = isLocalModelUrl(baseUrl);

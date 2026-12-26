@@ -1,0 +1,157 @@
+import type { MemorySensitivity } from './memory-lineage-types.js';
+
+export type MemoryDelegationMode = 'root' | 'attached' | 'forked' | 'delegated' | string;
+
+/**
+ * Non-secret delegation lineage metadata propagated across tasks and outbox events.
+ * NEVER include raw grant tokens (`kms_g_*`) in this structure.
+ */
+export interface MemoryDelegationLineage {
+  rootSessionId?: string;
+  contextId?: string;
+  invocationId?: string;
+  captureRole?: string;
+}
+
+export interface MemoryDelegatedContextDto {
+  contextId: string;
+  rootSessionId: string;
+  parentContextId?: string | null;
+  ownerId?: string;
+  principalId?: string;
+  compartment?: string | null;
+  status?: string;
+  createdAt?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface MemoryDelegatedInvocationDto {
+  invocationId: string;
+  contextId: string;
+  rootSessionId?: string;
+  parentInvocationId?: string | null;
+  principalId?: string;
+  agentLabel?: string;
+  captureRole?: string;
+  createdAt?: string;
+}
+
+export interface MemoryCaptureOwnerDto {
+  captureStreamKey?: string;
+  ownerPrincipalId?: string;
+  ownerInvocationId?: string;
+  contextId?: string;
+  claimedAt?: string;
+}
+
+export interface MemoryDelegationGrantDto {
+  grantId: string;
+  token: string;
+  mode: MemoryDelegationMode;
+  datasetId: string;
+  epoch: number;
+  generationId: string;
+  rootSessionId: string;
+  contextId: string;
+  invocationId: string;
+  parentGrantId: string | null;
+  role: string;
+  allowedScopes: string[];
+  allowedSensitivities: MemorySensitivity[];
+  allowedTools: string[];
+  canWrite: boolean;
+  canDelegate: boolean;
+  maxDepth: number;
+  expiresAt: string;
+  audience: string;
+}
+
+export interface MemoryContextOpenRequest {
+  ownerId?: string;
+  principalId: string;
+  agentLabel?: string;
+  compartment?: string;
+  claimCapture?: boolean;
+  captureStreamKey?: string;
+  scopes?: string[];
+  sensitivities?: MemorySensitivity[];
+  tools?: string[];
+  canWrite?: boolean;
+  canDelegate?: boolean;
+  maxDepth?: number;
+  ttlSec?: number;
+  metadata?: Record<string, unknown>;
+}
+
+export interface MemoryContextAttachRequest {
+  parentGrantId?: string;
+  contextId?: string;
+  parentInvocationId?: string;
+  principalId: string;
+  agentLabel?: string;
+  scopes?: string[];
+  sensitivities?: MemorySensitivity[];
+  tools?: string[];
+  canWrite?: boolean;
+  canDelegate?: boolean;
+  maxDepth?: number;
+  ttlSec?: number;
+}
+
+export interface MemoryContextForkRequest {
+  parentGrantId?: string;
+  parentContextId?: string;
+  parentInvocationId?: string;
+  principalId: string;
+  agentLabel?: string;
+  compartment?: string;
+  scopes?: string[];
+  sensitivities?: MemorySensitivity[];
+  tools?: string[];
+  canWrite?: boolean;
+  canDelegate?: boolean;
+  maxDepth?: number;
+  ttlSec?: number;
+  metadata?: Record<string, unknown>;
+}
+
+export interface MemoryContextGrantResponse {
+  context: MemoryDelegatedContextDto;
+  invocation: MemoryDelegatedInvocationDto;
+  captureOwner?: MemoryCaptureOwnerDto | null;
+  grant: MemoryDelegationGrantDto;
+}
+
+export interface MemoryGrantRevokeResponse {
+  ok: true;
+  grantId: string;
+  revokedAt: string;
+}
+
+export interface MemoryDelegationPort {
+  openContext(req: MemoryContextOpenRequest, opts?: { signal?: AbortSignal }): Promise<MemoryContextGrantResponse>;
+  attachContext(req: MemoryContextAttachRequest, opts?: { signal?: AbortSignal }): Promise<MemoryContextGrantResponse>;
+  forkContext(req: MemoryContextForkRequest, opts?: { signal?: AbortSignal }): Promise<MemoryContextGrantResponse>;
+  revokeGrant(grantId: string, opts?: { signal?: AbortSignal }): Promise<MemoryGrantRevokeResponse>;
+}
+
+export function sanitizeMemoryDelegationLineage(
+  lineage?: MemoryDelegationLineage | null,
+): MemoryDelegationLineage | undefined {
+  if (!lineage) return undefined;
+  const rootSessionId = typeof lineage.rootSessionId === 'string' && lineage.rootSessionId.trim()
+    ? lineage.rootSessionId.trim() : undefined;
+  const contextId = typeof lineage.contextId === 'string' && lineage.contextId.trim()
+    ? lineage.contextId.trim() : undefined;
+  const invocationId = typeof lineage.invocationId === 'string' && lineage.invocationId.trim()
+    ? lineage.invocationId.trim() : undefined;
+  const captureRole = typeof lineage.captureRole === 'string' && lineage.captureRole.trim()
+    ? lineage.captureRole.trim() : undefined;
+  if (!rootSessionId && !contextId && !invocationId && !captureRole) return undefined;
+  return {
+    ...(rootSessionId ? { rootSessionId } : {}),
+    ...(contextId ? { contextId } : {}),
+    ...(invocationId ? { invocationId } : {}),
+    ...(captureRole ? { captureRole } : {}),
+  };
+}

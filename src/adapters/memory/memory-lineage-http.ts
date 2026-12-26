@@ -1,4 +1,9 @@
 import {
+  sanitizeMemoryDelegationLineage,
+  type MemoryEventBatchItem,
+  type MemoryOutboxEventContext,
+} from '../../contracts/memory-service-ports.js';
+import {
   MemoryEpochMismatchError,
   type MemoryLineageFields,
 } from '../../contracts/memory-lineage-types.js';
@@ -128,6 +133,23 @@ export function buildCorrectArgs(input: {
     ...(input.retroactive ? { retroactive: true } : {}),
     source_event_ids: input.sourceEventIds,
   };
+}
+
+export function sanitizeSyncEventForWire(event: MemoryEventBatchItem): MemoryEventBatchItem {
+  if (!event.context) return event;
+  const rawCtx = event.context as Record<string, unknown>;
+  const { rootSessionId, contextId, invocationId, captureRole, token: _t, grantToken: _gt, ...rest } = rawCtx;
+  const lineage = sanitizeMemoryDelegationLineage({
+    rootSessionId: typeof rootSessionId === 'string' ? rootSessionId : undefined,
+    contextId: typeof contextId === 'string' ? contextId : undefined,
+    invocationId: typeof invocationId === 'string' ? invocationId : undefined,
+    captureRole: typeof captureRole === 'string' ? captureRole : undefined,
+  });
+  const context: MemoryOutboxEventContext = {
+    ...(rest as MemoryOutboxEventContext),
+    ...(lineage ?? {}),
+  };
+  return { ...event, context };
 }
 
 export function buildForgetArgs(input: {

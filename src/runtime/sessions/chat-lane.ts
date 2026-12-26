@@ -1,4 +1,4 @@
-import { type ChatTurnOptions, type QueuedTurn, saveChatReply, buildChatPrompt, recoverEmptyReply, redactedStream, runChatSlashCommand } from './chat-turn.js';
+import { type ChatTurnOptions, type QueuedTurn, openChatSessionHandle, saveChatReply, buildChatPrompt, recoverEmptyReply, redactedStream, runChatSlashCommand } from './chat-turn.js';
 import { isNormalStop } from '../model-turn.js';
 import { recordUsage } from '../../domain/billing/billing-service.js';
 import { randomUUID } from 'node:crypto';
@@ -6,7 +6,7 @@ import type { EventBusPort } from '../../contracts/events.js';
 import { DEFAULT_CHAT_SCOPE, normalizeScopeId, parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import type { ModelChoice, ModelPin } from '../../contracts/model-types.js';
 import type {
-  AgentEnginePort, BillingRecorderPort, CapabilityServerPort, MaintenancePort,
+  AgentEnginePort, BillingRecorderPort, CapabilityServerPort, MaintenancePort, MemoryDelegationLineage,
   MessageRepo, ObservabilityPort, ProjectMemoryPort, PromptLoaderPort, TaskQueryPort,
 } from '../../contracts/ports.js';
 import type { PersonaSettings } from '../../contracts/settings-types.js';
@@ -16,6 +16,7 @@ import { redactSecrets } from '../../kernel/dlp.js';
 import { classifyChatEffort } from '../../kernel/effort-router.js';
 import { persistChatAttachments, sanitizeChatAttachments } from './chat-attachments.js';
 import { ChatContextManager } from './chat-context-manager.js';
+import type { DelegatedMemoryLease, MemoryDelegationManager } from '../memory/memory-delegation-manager.js';
 import type { MemoryRecallBridge } from '../memory/memory-recall-bridge.js';
 import { ChatSessionPool } from './chat-session-pool.js';
 import { ChatTurnTracker } from './chat-trace.js';
@@ -44,6 +45,7 @@ export interface ChatLaneDeps {
   getPersona?: () => PersonaSettings | undefined;
   resolveDiscoveryHint?: (userText: string, scopeId: string) => string | undefined;
   memoryRecall?: Pick<MemoryRecallBridge, 'recallForChatTurn' | 'clearSession' | 'clearAll'>;
+  memoryDelegation?: Pick<MemoryDelegationManager, 'openForChatSession'>;
   resolveWorkId?: (slug: string) => string | undefined;
   onVerifiedUserMessage?: (input: { text: string; scopeId: string; messageId: string }) => void;
   onChatFailover?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;
@@ -57,8 +59,10 @@ export class ChatLane {
   private cancelEpoch = 0;
   private turnCancelled = false;
   private deniedToolsInTurn: string[] = [];
+  private readonly sessionLeases = new Map<string, DelegatedMemoryLease>();
   private activeTurnScopeId = DEFAULT_CHAT_SCOPE;
   private activeTurnMessageId: string | undefined;
+  private activeTurnMemoryLineage: MemoryDelegationLineage | undefined;
   private turnQueue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly deps: ChatLaneDeps) {
@@ -67,16 +71,10 @@ export class ChatLane {
     this.pool = new ChatSessionPool({
       maxWarmSessions: deps.maxWarmSessions,
       getSessionKey: scopeId => deps.engine.sessionKey?.(scopeId),
-      createHandle: (scopeId) => deps.engine.createSession({
-        lane: 'chat', scopeId, cwd: deps.chatRoDir,
-        mcpServers: [deps.capabilityServer.getMcpServerConfig('chat'), ...(deps.getChatExternalMcps?.() ?? [])],
-        onPermission: (req) => this.handleL0Permission(req),
-      }),
+      createHandle: (scopeId) => openChatSessionHandle(deps, scopeId, (req) => this.handleL0Permission(req), this.sessionLeases),
       onEvicted: (entry, reason) => {
         this.deps.memoryRecall?.clearSession(entry.handle.sessionId);
-        deps.eventBus.emit('chat.rotated', {
-          oldSessionId: entry.handle.sessionId, newSessionId: 'pending', scopeId: entry.scopeId, reason,
-        });
+        deps.eventBus.emit('chat.rotated', { oldSessionId: entry.handle.sessionId, newSessionId: 'pending', scopeId: entry.scopeId, reason });
       },
     });
     this.unsubscribeMemory = deps.eventBus.on('memory.updated', ev => this.pool.invalidateMemory(ev));
@@ -84,6 +82,7 @@ export class ChatLane {
 
   getActiveWorkstreamSlug(): string | undefined { return parseWorkstreamScopeSlug(this.activeTurnScopeId); }
   getActiveTurnMessageId(): string | undefined { return this.activeTurnMessageId; }
+  getActiveTurnMemoryLineage(): MemoryDelegationLineage | undefined { return this.activeTurnMemoryLineage; }
   warmUp(scopeId = DEFAULT_CHAT_SCOPE): void { const c = normalizeScopeId(scopeId); if (!this.pool.getEntry(c)) void this.pool.acquire(c).catch(() => undefined); }
   getHistory(limit = 50, scopeId?: string): ChatMessage[] { return this.ctxMgr.getHistory(limit, scopeId); }
   listScopes() { return this.ctxMgr.listScopes(); }
@@ -173,6 +172,7 @@ export class ChatLane {
     const turnId = randomUUID();
     this.activeTurnScopeId = scopeId;
     this.activeTurnMessageId = userMsgId;
+    this.activeTurnMemoryLineage = this.sessionLeases.get(entry.handle.sessionId)?.lineage;
     this.ctxMgr.beginTurn(scopeId);
     this.deniedToolsInTurn = [];
 
@@ -188,7 +188,7 @@ export class ChatLane {
       const turnInput = discoveryHint ? `${cleanInput}${promptSuffix}\n\n${discoveryHint}` : `${cleanInput}${promptSuffix}`;
       const recordContent = systemTrigger ? (historyContent || cleanInput.slice(0, 200)) : `${cleanInput}${historySuffix}`;
       if (!systemTrigger && !taskId) this.deps.onVerifiedUserMessage?.({ text: cleanInput, scopeId, messageId: userMsgId });
-      if (!this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, turnId, createdAt: new Date().toISOString() });
+      if (!this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, turnId, ...(this.activeTurnMemoryLineage ? { memoryLineage: this.activeTurnMemoryLineage } : {}), createdAt: new Date().toISOString() });
 
       const ctxStartMs = Date.now();
       const activeTasks = this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId);
@@ -229,7 +229,7 @@ export class ChatLane {
 
       const incomplete = !isNormalStop(result);
       const safeReply = redactSecrets(incomplete ? '[输出未完成] ' + result.text.trim() : result.text.trim() || `我在 L0 只读对话轨无法执行被拦截的操作（${this.deniedToolsInTurn.join(', ') || '无权限工具'}）。如需操作外部系统或写文件，请让我派发到后台 Task Lane。`);
-      const finalReply = saveChatReply(this.deps, entry.handle.sessionId, scopeId, assistantMsgId, safeReply, turnId);
+      const finalReply = saveChatReply(this.deps, entry.handle.sessionId, scopeId, assistantMsgId, safeReply, turnId, this.activeTurnMemoryLineage);
       recordUsage(this.deps.billing, {
         lane: 'chat', connectionId: entry.handle.pin?.connectionId, engine, model: result.model, billingMode: engine.startsWith('acp:') ? 'acp_subscription' : 'api_token',
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, turns: 1, toolCalls: result.toolCalls, durationMs: result.durationMs,
@@ -275,6 +275,7 @@ export class ChatLane {
       entry.lastUsedAt = Date.now();
       this.activeTurnScopeId = DEFAULT_CHAT_SCOPE;
       this.activeTurnMessageId = undefined;
+      this.activeTurnMemoryLineage = undefined;
       this.ctxMgr.endTurn();
     }
   }
@@ -284,6 +285,8 @@ export class ChatLane {
       ? new Set(this.deps.baseCapabilities.filter((c) => c.lane !== 'task').map((c) => c.id.toLowerCase()))
       : DEFAULT_CHAT_INTERNAL_TOOLS;
     const extNames = new Set((this.deps.getChatExternalMcps?.() ?? []).map((s) => s.name.toLowerCase()));
+    const delegatedServer = this.sessionLeases.get(req.sessionId)?.mcpServer;
+    if (delegatedServer) extNames.add(delegatedServer.name.toLowerCase());
     const readRoots = this.deps.workspaceDir ? [this.deps.chatRoDir, this.deps.workspaceDir] : [this.deps.chatRoDir];
     if (isL0ChatPermissionAllowed(req, allowedChatTools, extNames, readRoots, this.deps.workspaceDir, this.deps.canonicalizePath)) {
       const allowOpt = req.options.find((o) => o.kind === 'allow_once');

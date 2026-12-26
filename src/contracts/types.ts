@@ -1,3 +1,4 @@
+import type { MemoryDelegationLineage } from './memory-delegation-types.js';
 import type { MemorySensitivity } from './memory-lineage-types.js';
 import type { ModelPin } from './model-types.js';
 import type { TaskCapabilityCeiling, TaskTrustedOrigin } from './task-control-types.js';
@@ -14,6 +15,7 @@ export interface ChatMessage {
   artifactPath?: string;
   turnId?: string;
   sensitivity?: MemorySensitivity;
+  memoryLineage?: MemoryDelegationLineage;
   createdAt: string;
 }
 
@@ -73,6 +75,7 @@ export interface TaskRecord {
   parentTaskId?: string;
   stopGeneration?: number;
   capabilityCeiling?: TaskCapabilityCeiling;
+  memoryLineage?: MemoryDelegationLineage;
   createdAt: string;
   updatedAt: string;
 }

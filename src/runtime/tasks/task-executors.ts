@@ -1,4 +1,4 @@
-import { connectBrowser, resolveTaskBrowserCdpUrl, type Mounts } from './task-resources.js';
+import { attachTaskMemoryDelegation, connectBrowser, resolveTaskBrowserCdpUrl, type Mounts } from './task-resources.js';
 import { WorkerStallWatchdog } from './worker-stall-watchdog.js';
 import { taskPin } from '../model-routing.js';
 import { recordUsage } from '../../domain/billing/billing-service.js';
@@ -20,16 +20,15 @@ import { combineTurns, isNormalStop, recoverEmptyWorkerReply, workerFailure } fr
 import { emitTaskTrace } from './task-trace.js';
 import { workerInstructions, type StepContextDeps } from '../workstreams/workstream-context.js';
 import { formatLessonSelection, selectScopedLessons } from '../memory/lesson-selector.js';
+import type { MemoryDelegationManager } from '../memory/memory-delegation-manager.js';
 import type { MemoryRecallBridge } from '../memory/memory-recall-bridge.js';
 import { parseWorkstreamNextAction, stripWorkstreamNextBlock } from '../workstreams/workstream-protocol.js';
 
 export interface ExecutionServices {
-  workspaceDir: string;
-  billing: BillingRecorderPort;
+  workspaceDir: string; billing: BillingRecorderPort;
   maintenance: Pick<MaintenancePort, 'offloadArtifact' | 'rewriteInlineImages'>;
   taskRepo: Pick<TaskRepo, 'updateCheckpoint'> & Partial<Pick<TaskRepo, 'getById'>>;
-  eventBus: EventBusPort;
-  observability?: ObservabilityPort;
+  eventBus: EventBusPort; observability?: ObservabilityPort;
 }
 
 export interface WorkerServices extends ExecutionServices, StepContextDeps {
@@ -50,19 +49,14 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
   canonicalizePath?: (target: string) => string;
   getLocalToolsSummary?: () => string;
   memoryRecall?: Pick<MemoryRecallBridge, 'recallForWorkerTask'>;
+  memoryDelegation?: Pick<MemoryDelegationManager, 'forkForWorkerTask'>;
   resolveWorkId?: (slug: string) => string | undefined;
 }
 
 export interface TaskOutcome {
-  execution?: import('../../contracts/model-types.js').ModelPin;
-  cancelled?: boolean;
-  platformIssues?: PlatformStep[];
-  ok: boolean;
-  summary: string;
-  artifactPath?: string;
-  rawOutput?: string;
-  sandboxResult?: SandboxExecResult;
-  appliedLessonIds?: string[];
+  execution?: import('../../contracts/model-types.js').ModelPin; cancelled?: boolean;
+  platformIssues?: PlatformStep[]; ok: boolean; summary: string; artifactPath?: string;
+  rawOutput?: string; sandboxResult?: SandboxExecResult; appliedLessonIds?: string[];
 }
 
 export type TaskAttempt = ActiveTaskContext & Mounts & { controller: AbortController };
@@ -100,9 +94,11 @@ export async function executeWorkerTask(
   const cdpUrl = resolveTaskBrowserCdpUrl(attempt);
   if (cdpUrl && !attempt.managedBrowser) await deps.ensureBrowserRunning?.(cdpUrl);
   const releaseBrowserTabs = cdpUrl && deps.beginBrowserLease ? await deps.beginBrowserLease(cdpUrl).catch(() => undefined) : undefined;
+  let releaseDelegation: (() => Promise<void>) | undefined;
   try {
-  const mcpServers = [deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }), ...attempt.servers];
   const pin = taskPin(task);
+  const delegation = await attachTaskMemoryDelegation(deps, task, payload, [deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }), ...attempt.servers], pin?.name, signal);
+  releaseDelegation = delegation.release;
   delete payload._model;
   const platforms = new TaskPlatforms(task, task.kind === 'workstream-step' && Array.isArray(payload.platforms) ? payload.platforms : [], deps.eventBus, deps.taskRepo, traceEvents, deps.listTaskActions && (() => deps.listTaskActions!(task.id)));
   attempt.platforms = platforms;
@@ -112,7 +108,7 @@ export async function executeWorkerTask(
     touchWatchdog(); return ok;
   }, traceEvents, () => controller.abort(new Error('已停止追加工具额度')));
   const session = await deps.engine.createSession({
-    lane: 'task', taskId: task.id, scopeId: task.scopeId, pin, cwd, mcpServers, signal,
+    lane: 'task', taskId: task.id, scopeId: task.scopeId, pin, cwd, mcpServers: delegation.mcpServers, signal,
     onPermission: async (req, providerSignal) => {
       platforms.observe(req);
       if (!await budget.permit(req.toolCallId)) return { outcome: 'cancelled', reason: 'Budget paused' };
@@ -292,6 +288,7 @@ export async function executeWorkerTask(
     await closeSession();
   }
   } finally {
+    await releaseDelegation?.();
     deps.cancelTaskLogins?.(task.id);
     await releaseBrowserTabs?.();
   }
