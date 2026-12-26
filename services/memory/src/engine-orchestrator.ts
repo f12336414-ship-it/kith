@@ -114,6 +114,12 @@ export class EngineOrchestrator {
         continue;
       }
       if (!evaluateEgress(rec.egressPolicy, { sensitivity: entry.sensitivity, scope: entry.scope, deleted: false }).allowed) {
+        try {
+          await adapter.remove(ownerId, entry.targetKind, entry.targetId, entry.revision ?? undefined);
+        } catch (err) {
+          const e = err as { statusCode?: number; status?: number; code?: string; message?: string };
+          if (e?.statusCode !== 404 && e?.status !== 404 && !/\b404\b|not[\s_-]?found/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`)) throw err;
+        }
         denied += 1;
         continue;
       }
@@ -225,10 +231,19 @@ export class EngineOrchestrator {
       : consumers.find((c) => c.role === 'shadow') ?? null;
     const pStart = Date.now();
     const sStart = Date.now();
-    const [primaryResponse, shadowResponse] = await Promise.all([
+    const [primaryResponse, shadowOrNull] = await Promise.all([
       this.recallWithRouting(ownerId, req, auth, { consumerId: primaryRec?.consumerId, budgetMs: opts?.budgetMs }),
-      this.recallWithRouting(ownerId, req, auth, { consumerId: shadowRec?.consumerId, budgetMs: opts?.budgetMs }),
+      shadowRec
+        ? this.recallWithRouting(ownerId, req, auth, { consumerId: shadowRec.consumerId, budgetMs: opts?.budgetMs })
+        : Promise.resolve(null),
     ]);
+    const shadowResponse: RoutedRecallResult = shadowOrNull ?? {
+      items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [],
+      committedSeq: primaryResponse.committedSeq, indexedThrough: primaryResponse.indexedThrough,
+      extractedThrough: primaryResponse.extractedThrough, indexLagSeq: primaryResponse.indexLagSeq,
+      tailScanned: false, engineStatus: primaryResponse.engineStatus, degraded: false,
+      consumerId: null, engineBlockedReason: 'no_consumer', sidecarStatus: 'disabled', reflectText: null,
+    };
     const primaryIds = primaryResponse.items.map((i) => i.id);
     const shadowIds = shadowResponse.items.map((i) => i.id);
     const pSet = new Set(primaryIds);
@@ -240,7 +255,7 @@ export class EngineOrchestrator {
       primaryOnly: primaryIds.filter((id) => !sSet.has(id)),
       shadowOnly: shadowIds.filter((id) => !pSet.has(id)),
       primaryLatencyMs: primaryResponse.sidecarLatencyMs ?? (Date.now() - pStart),
-      shadowLatencyMs: shadowResponse.sidecarLatencyMs ?? (Date.now() - sStart),
+      shadowLatencyMs: shadowOrNull ? (shadowOrNull.sidecarLatencyMs ?? (Date.now() - sStart)) : 0,
       primaryResponse, shadowResponse,
     };
   }
