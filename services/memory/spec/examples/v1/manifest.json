@@ -1,0 +1,70 @@
+{
+  "formatVersion": "1.0.0",
+  "canonicalSource": "jsonl",
+  "dataset_id": "ds_alice_canonical",
+  "epoch": 1,
+  "snapshotSeq": 11,
+  "createdAt": "2026-03-05T10:05:00Z",
+  "counts": {
+    "identities": 6,
+    "events": 6,
+    "memories": 4,
+    "relations": 7,
+    "artifacts": 2,
+    "changes": 11,
+    "tombstones": 3,
+    "gaps": 0
+  },
+  "files": [
+    {
+      "path": "artifacts.jsonl",
+      "bytes": 781,
+      "sha256": "f1f7d9f4283ea8ccbd8616453c27d04ed7b020d76e138216e7e9ec01bf1d9369"
+    },
+    {
+      "path": "blobs/eb/eb4eeb81fc6a14787fa87de98b0e2bf69d5da3c211f613225842492d6144ff37",
+      "bytes": 28,
+      "sha256": "eb4eeb81fc6a14787fa87de98b0e2bf69d5da3c211f613225842492d6144ff37"
+    },
+    {
+      "path": "changes.jsonl",
+      "bytes": 3331,
+      "sha256": "3975e9d273f00ba3cb5398da8cc782baa16c27fb60437edaf112039340d9bfc2"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 4684,
+      "sha256": "22b0ad2c9d8537f938c3a70f31ccd8880199ae2bc07e1cc4f84eec7e3c1623ad"
+    },
+    {
+      "path": "gaps.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "identities.jsonl",
+      "bytes": 1991,
+      "sha256": "5cf398cfdf1b593518912fed79d1909b7e45aeb74b34735968961f1637bd9b02"
+    },
+    {
+      "path": "memories.jsonl",
+      "bytes": 2383,
+      "sha256": "201295ed9354161d21259527a17bdbb0512fd6df33b57d0001dcebecaaba3eef"
+    },
+    {
+      "path": "relations.jsonl",
+      "bytes": 1618,
+      "sha256": "82b59d1253940337687cfca06e77a7b82065b30c7d43f12a62034d1ff591eea8"
+    },
+    {
+      "path": "schema/schema-v1.json",
+      "bytes": 175,
+      "sha256": "2fff0b7f14872a3da98fe184c4dca2848618c4391b466387322bc44b86de37b7"
+    },
+    {
+      "path": "tombstones.jsonl",
+      "bytes": 844,
+      "sha256": "001b8b432755303ee62518ac4046c837226a804b064fb8bf81eb2f3c9a31e0e5"
+    }
+  ]
+}

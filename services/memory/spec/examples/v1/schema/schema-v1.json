@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "specVersion": "1.0.0",
+  "canonicalSource": "jsonl",
+  "dataset_id": "ds_alice_canonical",
+  "epoch": 1,
+  "timeZone": "UTC",
+  "snapshotSeq": 11
+}
