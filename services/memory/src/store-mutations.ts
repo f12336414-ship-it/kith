@@ -30,13 +30,14 @@ export function createMemoryInTx(store: MemoryCoreStore, ownerId: string, input:
     const now = new Date().toISOString();
     const seq = store.nextSeq(ownerId);
     const artifactIds = input.artifactIds ?? [];
+    const metaJson = input.metadata ? JSON.stringify(input.metadata) : null;
     store.db.prepare(
-      `INSERT INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, seq, source_event_ids_json, artifact_ids_json)
-       VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, seq, source_event_ids_json, artifact_ids_json, metadata_json)
+       VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
-      memoryId, ownerId, input.kind, input.subjectKey, input.subject, input.value,
-      input.appliesTo, input.basis, input.generatorVersion, input.validFrom,
-      input.validTo ?? null, now, seq, JSON.stringify(input.sourceEventIds), JSON.stringify(artifactIds)
+      memoryId, ownerId, input.kind, input.subjectKey, input.subject, input.value, input.appliesTo,
+      input.basis, input.generatorVersion, input.validFrom, input.validTo ?? null, now, seq,
+      JSON.stringify(input.sourceEventIds), JSON.stringify(artifactIds), metaJson
     );
     store.db.prepare('INSERT INTO memories_fts (memory_id, revision, owner_id, applies_to, tokens) VALUES (?, 1, ?, ?, ?)')
       .run(memoryId, ownerId, input.appliesTo, tokenizeForFts(`${input.subject} ${input.value}`));
@@ -77,14 +78,16 @@ export function correctMemoryInTx(store: MemoryCoreStore, ownerId: string, input
     const subject = input.subject ?? latest.subject;
     const appliesTo = input.appliesTo ?? latest.appliesTo;
     const artifactIds = input.artifactIds ?? latest.artifactIds;
+    const metaJson = input.metadata !== undefined
+      ? (input.metadata ? JSON.stringify(input.metadata) : null)
+      : (latest.metadata ? JSON.stringify(latest.metadata) : null);
     store.db.prepare(
-      `INSERT INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, seq, source_event_ids_json, artifact_ids_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, seq, source_event_ids_json, artifact_ids_json, metadata_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
-      latest.memoryId, nextRev, ownerId, latest.kind, latest.subjectKey, subject, input.value,
-      appliesTo, input.basis, input.generatorVersion ?? latest.generatorVersion,
-      input.retroactive ? latest.validFrom : input.effectiveFrom, nextValidTo, now, seq,
-      JSON.stringify(input.sourceEventIds), JSON.stringify(artifactIds)
+      latest.memoryId, nextRev, ownerId, latest.kind, latest.subjectKey, subject, input.value, appliesTo,
+      input.basis, input.generatorVersion ?? latest.generatorVersion, input.retroactive ? latest.validFrom : input.effectiveFrom,
+      nextValidTo, now, seq, JSON.stringify(input.sourceEventIds), JSON.stringify(artifactIds), metaJson
     );
     store.db.prepare('INSERT INTO memories_fts (memory_id, revision, owner_id, applies_to, tokens) VALUES (?, ?, ?, ?, ?)')
       .run(latest.memoryId, nextRev, ownerId, appliesTo, tokenizeForFts(`${subject} ${input.value}`));

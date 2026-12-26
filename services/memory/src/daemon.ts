@@ -6,7 +6,9 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { exportTombstoneCheckpoint } from './archive-helpers.js';
 import { AuthStore } from './auth-store.js';
-import { type MemoryExtractorAdapter, RuleBasedMemoryExtractor } from './extractor.js';
+import { buildMemoryExtractorFromConfig } from './cognition-llm.js';
+import type { CognitionMode } from './cognition-types.js';
+import type { MemoryExtractorAdapter } from './extractor.js';
 import { MemoryJobWorker } from './job-worker.js';
 import { MemoryQueryEngine } from './query.js';
 import { createMemoryHttpServer } from './server.js';
@@ -24,6 +26,11 @@ export interface MemoryDaemonOptions {
   sidecarApiKey?: string;
   sidecarTimeoutMs?: number;
   extractor?: MemoryExtractorAdapter;
+  cognitionUrl?: string;
+  cognitionModel?: string;
+  cognitionApiKey?: string;
+  cognitionMode?: CognitionMode;
+  cognitionTimeoutMs?: number;
   disableAutoExtract?: boolean;
   pollIntervalMs?: number;
   registerSignalHandlers?: boolean;
@@ -108,7 +115,14 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
         })
       : undefined);
 
-    const extractor = opts.disableAutoExtract ? undefined : (opts.extractor ?? new RuleBasedMemoryExtractor());
+    const extractor = opts.disableAutoExtract ? undefined : buildMemoryExtractorFromConfig({
+      extractor: opts.extractor,
+      cognitionUrl: opts.cognitionUrl,
+      cognitionModel: opts.cognitionModel,
+      cognitionApiKey: opts.cognitionApiKey,
+      cognitionMode: opts.cognitionMode,
+      cognitionTimeoutMs: opts.cognitionTimeoutMs,
+    });
     worker = new MemoryJobWorker({
       store,
       sidecar,

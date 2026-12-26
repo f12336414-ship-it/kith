@@ -34,6 +34,7 @@ export interface JobTickSummary {
   extractedEvents?: number;
   memoriesCreated?: number;
   memoriesEvolved?: number;
+  proposalsDeferred?: number;
 }
 
 export class MemoryJobWorker {
@@ -89,17 +90,17 @@ export class MemoryJobWorker {
     ownerId: string,
     limit = this.batchSize,
     nowMs = Date.now()
-  ): Promise<{ extractedEvents: number; memoriesCreated: number; memoriesEvolved: number; extractedThrough: number }> {
+  ): Promise<{ extractedEvents: number; memoriesCreated: number; memoriesEvolved: number; proposalsDeferred: number; extractedThrough: number }> {
     const state = this.store.getEngineState(ownerId);
     if (!this.extractor) {
-      return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0, extractedThrough: state.extractedThrough };
+      return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0, proposalsDeferred: 0, extractedThrough: state.extractedThrough };
     }
     const retry = this.extractRetry.get(ownerId);
     if (retry && retry.deadSeq !== undefined && retry.deadSeq > state.extractedThrough) {
-      return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0, extractedThrough: state.extractedThrough };
+      return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0, proposalsDeferred: 0, extractedThrough: state.extractedThrough };
     }
     if (retry && retry.nextRunMs > nowMs) {
-      return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0, extractedThrough: state.extractedThrough };
+      return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0, proposalsDeferred: 0, extractedThrough: state.extractedThrough };
     }
 
     const rows = this.store.db.prepare(
@@ -111,6 +112,7 @@ export class MemoryJobWorker {
     let extractedEvents = 0;
     let memoriesCreated = 0;
     let memoriesEvolved = 0;
+    let proposalsDeferred = 0;
     let curSeq = state.extractedThrough;
 
     for (const row of rows) {
@@ -130,6 +132,7 @@ export class MemoryJobWorker {
         extractedEvents += 1;
         memoriesCreated += stats.created;
         memoriesEvolved += stats.evolved;
+        proposalsDeferred += stats.deferred ?? 0;
         this.extractRetry.delete(ownerId);
       } catch (err) {
         const prevAttempts = this.extractRetry.get(ownerId)?.attempts ?? 0;
@@ -148,11 +151,11 @@ export class MemoryJobWorker {
         break;
       }
     }
-    return { extractedEvents, memoriesCreated, memoriesEvolved, extractedThrough: curSeq };
+    return { extractedEvents, memoriesCreated, memoriesEvolved, proposalsDeferred, extractedThrough: curSeq };
   }
 
-  async extractAllPending(nowMs = Date.now()): Promise<{ extractedEvents: number; memoriesCreated: number; memoriesEvolved: number }> {
-    if (!this.extractor) return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0 };
+  async extractAllPending(nowMs = Date.now()): Promise<{ extractedEvents: number; memoriesCreated: number; memoriesEvolved: number; proposalsDeferred: number }> {
+    if (!this.extractor) return { extractedEvents: 0, memoriesCreated: 0, memoriesEvolved: 0, proposalsDeferred: 0 };
     const owners = this.store.db.prepare(
       `SELECT DISTINCT os.owner_id FROM owner_seq os
        LEFT JOIN engine_state es ON es.owner_id = os.owner_id
@@ -161,13 +164,15 @@ export class MemoryJobWorker {
     let extractedEvents = 0;
     let memoriesCreated = 0;
     let memoriesEvolved = 0;
+    let proposalsDeferred = 0;
     for (const row of owners) {
       const r = await this.extractPendingForOwner(row.owner_id, this.batchSize, nowMs);
       extractedEvents += r.extractedEvents;
       memoriesCreated += r.memoriesCreated;
       memoriesEvolved += r.memoriesEvolved;
+      proposalsDeferred += r.proposalsDeferred;
     }
-    return { extractedEvents, memoriesCreated, memoriesEvolved };
+    return { extractedEvents, memoriesCreated, memoriesEvolved, proposalsDeferred };
   }
 
   async tick(nowIso = new Date().toISOString()): Promise<JobTickSummary> {
@@ -178,6 +183,7 @@ export class MemoryJobWorker {
       summary.extractedEvents = ex.extractedEvents;
       summary.memoriesCreated = ex.memoriesCreated;
       summary.memoriesEvolved = ex.memoriesEvolved;
+      summary.proposalsDeferred = ex.proposalsDeferred;
     }
     if (!this.sidecar) return summary;
     const claimed = this.claimBatch(nowIso);

@@ -34,6 +34,9 @@ export function mapMemoryRow(r: Record<string, unknown>): MemoryRecord {
     seq: Number(r.seq),
     sourceEventIds: JSON.parse(String(r.source_event_ids_json)) as string[],
     artifactIds: JSON.parse(String(r.artifact_ids_json)) as string[],
+    metadata: typeof r.metadata_json === 'string' && r.metadata_json.trim()
+      ? (JSON.parse(r.metadata_json) as Record<string, unknown>)
+      : null,
   };
 }
 

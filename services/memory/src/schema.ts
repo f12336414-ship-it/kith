@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { applySchemaMigrations } from './schema-migrations.js';
 
 export const SCHEMA_VERSION = 1;
 
@@ -93,6 +94,7 @@ CREATE TABLE IF NOT EXISTS memories (
   seq INTEGER NOT NULL,
   source_event_ids_json TEXT NOT NULL,
   artifact_ids_json TEXT NOT NULL,
+  metadata_json TEXT,
   PRIMARY KEY (memory_id, revision),
   FOREIGN KEY (owner_id) REFERENCES owners(owner_id)
 );
@@ -249,21 +251,7 @@ export function initDatabase(dbPath: string): DatabaseSync {
   db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
   db.exec(CORE_TABLES_SQL);
   db.exec(REBUILDABLE_SQL);
-  const evCols = (db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).map((c) => c.name);
-  if (!evCols.includes('is_directive')) {
-    db.exec('ALTER TABLE events ADD COLUMN is_directive INTEGER NOT NULL DEFAULT 0;');
-  }
-  const cstCols = (db.prepare('PRAGMA table_info(constraints)').all() as Array<{ name: string }>).map((c) => c.name);
-  if (!cstCols.includes('action_category')) {
-    db.exec("ALTER TABLE constraints ADD COLUMN action_category TEXT NOT NULL DEFAULT 'general';");
-  }
-  if (!cstCols.includes('enforcement')) {
-    db.exec("ALTER TABLE constraints ADD COLUMN enforcement TEXT NOT NULL DEFAULT 'forbid';");
-  }
-  if (!cstCols.includes('excluded_scopes_json')) {
-    db.exec("ALTER TABLE constraints ADD COLUMN excluded_scopes_json TEXT NOT NULL DEFAULT '[]';");
-  }
-  db.exec('CREATE INDEX IF NOT EXISTS idx_events_owner_directive ON events(owner_id, is_directive, seq DESC);');
+  applySchemaMigrations(db);
   db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION));
   return db;
 }

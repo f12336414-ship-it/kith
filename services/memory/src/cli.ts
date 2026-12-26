@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { exportArchive, exportTombstoneLog, importArchive, verifyArchive } from './archive.js';
 import { AuthStore } from './auth-store.js';
+import { consolidateOwnerMemory } from './cognition-synthesis.js';
 import { RuleBasedMemoryExtractor } from './extractor.js';
 import { MemoryJobWorker } from './job-worker.js';
 import { importKithWorkspace } from './kith-importer.js';
@@ -90,6 +91,17 @@ async function main(): Promise<void> {
     }
     return;
   }
+  if (cmd === 'consolidate' && args[0]) {
+    const ownerId = flagValue(args, '--owner') ?? 'owner_default';
+    const store = new MemoryCoreStore(args[0]);
+    try {
+      const report = consolidateOwnerMemory(store, ownerId);
+      console.log(JSON.stringify({ ok: true, ...report }, null, 2));
+    } finally {
+      store.close();
+    }
+    return;
+  }
   if (cmd === 'verify-kith' && args[0] && args[1]) {
     const ownerId = flagValue(args, '--owner') ?? 'owner_default';
     const sourceId = flagValue(args, '--source') ?? 'kith_local';
@@ -146,7 +158,7 @@ async function main(): Promise<void> {
     }
     return;
   }
-  console.error('Usage: cli.js <verify|export|export-tombstones|import|import-kith|extract|verify-kith|token-issue|query|trace> ...');
+  console.error('Usage: cli.js <verify|export|export-tombstones|import|import-kith|extract|consolidate|verify-kith|token-issue|query|trace> ...');
   process.exitCode = 1;
 }
 

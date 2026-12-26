@@ -73,7 +73,7 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
         files.push(fileEntry(stageDir, dst));
       }
 
-      snap.exec('DROP TABLE IF EXISTS events_fts; DROP TABLE IF EXISTS memories_fts; DROP TABLE IF EXISTS jobs;');
+      snap.exec('DROP TABLE IF EXISTS events_fts; DROP TABLE IF EXISTS memories_fts; DROP TABLE IF EXISTS jobs; DROP TABLE IF EXISTS cognition_proposals; DROP TABLE IF EXISTS memory_digests;');
       snap.exec(`VACUUM INTO '${cleanSnapPath.replace(/'/g, "''")}';`);
       const mirror = fileEntry(stageDir, cleanSnapPath);
 
@@ -237,8 +237,8 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
       for (const m of readJsonl<Record<string, unknown>>(path.join(resolved, 'memories.jsonl'))) {
         const blocked = tombSet.has(`${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}`)}`) || tombSet.has(`${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}|r${Number(m.revision)}`)}`);
         if (blocked) suppressedTombstones += 1;
-        store.db.prepare('INSERT OR REPLACE INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(String(m.memory_id), Number(m.revision), String(m.owner_id), String(m.kind), String(m.subject_key), String(m.subject), blocked ? '[deleted]' : String(m.value), String(m.applies_to), String(m.basis), blocked ? 'withdrawn' : String(m.status), String(m.generator_version), String(m.valid_from), m.valid_to as string | null, String(m.recorded_at), Number(m.seq), String(m.source_event_ids_json), String(m.artifact_ids_json));
+        store.db.prepare('INSERT OR REPLACE INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, seq, source_event_ids_json, artifact_ids_json, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(String(m.memory_id), Number(m.revision), String(m.owner_id), String(m.kind), String(m.subject_key), String(m.subject), blocked ? '[deleted]' : String(m.value), String(m.applies_to), String(m.basis), blocked ? 'withdrawn' : String(m.status), String(m.generator_version), String(m.valid_from), m.valid_to as string | null, String(m.recorded_at), Number(m.seq), String(m.source_event_ids_json), String(m.artifact_ids_json), blocked ? null : ((m.metadata_json ?? null) as string | null));
       }
       for (const cst of readJsonl<Record<string, unknown>>(path.join(resolved, 'constraints.jsonl'))) {
         const blocked = deletedEventIds.has(String(cst.source_event_id));

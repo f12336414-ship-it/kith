@@ -1,3 +1,4 @@
+import { classifyClauseModality, isNonCommittedStatement, splitSentences, splitSubClauses } from './cognition-classifier.js';
 import type { ConstraintActionCategory, ConstraintEnforcement } from './types.js';
 
 const DIRECTIVE_CUE_RE = /(?:以后|今后|从此|从现在起|不要|别再|别发|禁止|严禁|不准|不得|必须|务必|一律|先审|先确认|改为|改成|取消|暂停|停止|不再|永远不|允许|恢复允许|可以自动|可以发|\b(?:never|do\s+not|don't|must\s+not|forbid|disable|always|allow)\b)/i;
@@ -94,7 +95,14 @@ export function classifyEnforcement(text: string, polarity: 'forbid' | 'allow'):
 export function isDirectiveEvent(kind: string, body: string): boolean {
   if (kind === 'constraint' || kind === 'decision') return true;
   if (kind !== 'user_message' && kind !== 'chat.user') return false;
-  return DIRECTIVE_CUE_RE.test(body);
+  if (!DIRECTIVE_CUE_RE.test(body)) return false;
+  for (const sentence of splitSentences(body)) {
+    if (!DIRECTIVE_CUE_RE.test(sentence)) continue;
+    const parts = splitSubClauses(sentence);
+    const hasCommittedClause = parts.some((p) => DIRECTIVE_CUE_RE.test(p) && !isNonCommittedStatement(p) && classifyClauseModality(p) !== 'rejected');
+    if (hasCommittedClause) return true;
+  }
+  return false;
 }
 
 export function isRestrictiveDirective(body: string): boolean {

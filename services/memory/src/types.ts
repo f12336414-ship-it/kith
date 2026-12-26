@@ -101,6 +101,7 @@ export interface MemoryInput {
   validTo?: string | null;
   sourceEventIds: string[];
   artifactIds?: string[];
+  metadata?: Record<string, unknown> | null;
 }
 
 export interface MemoryCorrectionInput {
@@ -115,26 +116,16 @@ export interface MemoryCorrectionInput {
   generatorVersion?: string;
   sourceEventIds: string[];
   artifactIds?: string[];
+  metadata?: Record<string, unknown> | null;
 }
 
 export interface MemoryRecord {
-  memoryId: string;
-  revision: number;
-  ownerId: string;
-  kind: string;
-  subjectKey: string;
-  subject: string;
-  value: string;
-  appliesTo: string;
-  basis: MemoryBasis;
-  status: MemoryStatus;
-  generatorVersion: string;
-  validFrom: string;
-  validTo: string | null;
-  recordedAt: string;
-  seq: number;
-  sourceEventIds: string[];
-  artifactIds: string[];
+  memoryId: string; revision: number; ownerId: string; kind: string;
+  subjectKey: string; subject: string; value: string; appliesTo: string;
+  basis: MemoryBasis; status: MemoryStatus; generatorVersion: string;
+  validFrom: string; validTo: string | null; recordedAt: string; seq: number;
+  sourceEventIds: string[]; artifactIds: string[];
+  metadata?: Record<string, unknown> | null;
 }
 
 export interface ArtifactInput {
