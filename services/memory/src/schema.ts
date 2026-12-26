@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { initDatasetMeta } from './dataset-lineage.js';
 import { applySchemaMigrations } from './schema-migrations.js';
 
 export const SCHEMA_VERSION = 1;
@@ -56,6 +57,9 @@ CREATE TABLE IF NOT EXISTS events (
   deleted_at TEXT,
   metadata_json TEXT,
   is_directive INTEGER NOT NULL DEFAULT 0,
+  sensitivity TEXT NOT NULL DEFAULT 'private',
+  extensions_json TEXT,
+  critical_extensions_json TEXT,
   UNIQUE (owner_id, source_id, source_event_id),
   FOREIGN KEY (owner_id) REFERENCES owners(owner_id)
 );
@@ -91,10 +95,14 @@ CREATE TABLE IF NOT EXISTS memories (
   valid_from TEXT NOT NULL,
   valid_to TEXT,
   recorded_at TEXT NOT NULL,
+  recorded_to TEXT,
   seq INTEGER NOT NULL,
   source_event_ids_json TEXT NOT NULL,
   artifact_ids_json TEXT NOT NULL,
   metadata_json TEXT,
+  sensitivity TEXT NOT NULL DEFAULT 'private',
+  extensions_json TEXT,
+  critical_extensions_json TEXT,
   PRIMARY KEY (memory_id, revision),
   FOREIGN KEY (owner_id) REFERENCES owners(owner_id)
 );
@@ -135,6 +143,9 @@ CREATE TABLE IF NOT EXISTS artifacts (
   status TEXT NOT NULL,
   recorded_at TEXT NOT NULL,
   deleted_at TEXT,
+  sensitivity TEXT NOT NULL DEFAULT 'private',
+  extensions_json TEXT,
+  critical_extensions_json TEXT,
   UNIQUE (owner_id, digest),
   FOREIGN KEY (owner_id) REFERENCES owners(owner_id)
 );
@@ -197,12 +208,30 @@ CREATE TABLE IF NOT EXISTS constraints (
   FOREIGN KEY (owner_id) REFERENCES owners(owner_id)
 );
 
+CREATE TABLE IF NOT EXISTS identities (
+  identity_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  canonical_name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  merged_into_id TEXT,
+  aliases_json TEXT NOT NULL DEFAULT '[]',
+  external_refs_json TEXT NOT NULL DEFAULT '[]',
+  extensions_json TEXT,
+  critical_extensions_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (owner_id) REFERENCES owners(owner_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_owner_occurred ON events(owner_id, occurred_at, event_id);
 CREATE INDEX IF NOT EXISTS idx_events_owner_seq ON events(owner_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_owner_source_key ON events(owner_id, source_id, source_event_id);
 CREATE INDEX IF NOT EXISTS idx_memories_owner_status ON memories(owner_id, status, applies_to);
 CREATE INDEX IF NOT EXISTS idx_memories_owner_subject ON memories(owner_id, subject_key, revision);
 CREATE INDEX IF NOT EXISTS idx_constraints_owner_scope ON constraints(owner_id, status, applies_to, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_identities_owner_kind ON identities(owner_id, kind, status);
+CREATE INDEX IF NOT EXISTS idx_identities_owner_name ON identities(owner_id, canonical_name);
 CREATE INDEX IF NOT EXISTS idx_relations_from ON relations(owner_id, from_kind, from_id);
 CREATE INDEX IF NOT EXISTS idx_relations_to ON relations(owner_id, to_kind, to_id);
 CREATE INDEX IF NOT EXISTS idx_pending_rel_target ON pending_relations(owner_id, status, target_source_id, target_source_event_id);
@@ -252,6 +281,7 @@ export function initDatabase(dbPath: string): DatabaseSync {
   db.exec(CORE_TABLES_SQL);
   db.exec(REBUILDABLE_SQL);
   applySchemaMigrations(db);
+  initDatasetMeta(db);
   db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION));
   return db;
 }

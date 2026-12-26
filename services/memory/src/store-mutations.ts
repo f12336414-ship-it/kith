@@ -100,7 +100,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
           affectedEventIds.push(eid);
           const keyHash = sha256Hex(`${ownerId}|${ev.source_id}|${ev.source_event_id}`);
           tombstoneHashes.push(keyHash);
-          store.db.prepare('UPDATE events SET body = NULL, metadata_json = NULL, deleted_at = ? WHERE owner_id = ? AND event_id = ?').run(now, ownerId, eid);
+          store.db.prepare('UPDATE events SET body = NULL, metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, deleted_at = ? WHERE owner_id = ? AND event_id = ?').run(now, ownerId, eid);
           store.db.prepare('DELETE FROM events_fts WHERE owner_id = ? AND event_id = ?').run(ownerId, eid);
           store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)')
             .run(ownerId, keyHash, 'event', eid, req.operationId, now);
@@ -122,7 +122,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
           const rev = Number(m.revision);
           if (remaining.length === 0) {
             if (!revokedMemoryIds.includes(mid)) revokedMemoryIds.push(mid);
-            store.db.prepare(`UPDATE memories SET status = 'withdrawn', value = '[deleted]', source_event_ids_json = '[]', metadata_json = NULL WHERE owner_id = ? AND memory_id = ? AND revision = ?`).run(ownerId, mid, rev);
+            store.db.prepare(`UPDATE memories SET status = 'withdrawn', value = '[deleted]', source_event_ids_json = '[]', metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, recorded_to = COALESCE(recorded_to, ?) WHERE owner_id = ? AND memory_id = ? AND revision = ?`).run(now, ownerId, mid, rev);
             store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = ?').run(ownerId, mid, rev);
             const list = withdrawnByMem.get(mid) ?? [];
             list.push(rev);
@@ -131,7 +131,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
           } else {
             if (!updatedMemoryIds.includes(mid)) updatedMemoryIds.push(mid);
             // Strip metadata_json so deleted event quotes/rationales cannot linger on multi-source memories.
-            store.db.prepare('UPDATE memories SET source_event_ids_json = ?, metadata_json = NULL WHERE owner_id = ? AND memory_id = ? AND revision = ?').run(JSON.stringify(remaining), ownerId, mid, rev);
+            store.db.prepare('UPDATE memories SET source_event_ids_json = ?, metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL WHERE owner_id = ? AND memory_id = ? AND revision = ?').run(JSON.stringify(remaining), ownerId, mid, rev);
             store.enqueueJob(ownerId, 'memory', mid, rev, 'regenerate_memory', now);
           }
         }
@@ -169,7 +169,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
         revokedMemoryIds.push(m.memoryId);
         const keyHash = sha256Hex(`${ownerId}|memory|${m.memoryId}`);
         tombstoneHashes.push(keyHash);
-        store.db.prepare(`UPDATE memories SET status = 'withdrawn', value = '[deleted]', metadata_json = NULL WHERE owner_id = ? AND memory_id = ?`).run(ownerId, m.memoryId);
+        store.db.prepare(`UPDATE memories SET status = 'withdrawn', value = '[deleted]', metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, recorded_to = COALESCE(recorded_to, ?) WHERE owner_id = ? AND memory_id = ?`).run(now, ownerId, m.memoryId);
         store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ?').run(ownerId, m.memoryId);
         deleteDerivedProposalsAndDigests(store, ownerId, [], [m.memoryId]);
         store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)')
@@ -195,7 +195,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
       const art = store.db.prepare('SELECT digest FROM artifacts WHERE owner_id = ? AND artifact_id = ? AND deleted_at IS NULL')
         .get(ownerId, artId) as { digest: string } | undefined;
       if (!art) continue;
-      store.db.prepare('UPDATE artifacts SET deleted_at = ?, status = ? WHERE owner_id = ? AND artifact_id = ?').run(now, 'deleted', ownerId, artId);
+      store.db.prepare('UPDATE artifacts SET deleted_at = ?, status = ?, extensions_json = NULL, critical_extensions_json = NULL WHERE owner_id = ? AND artifact_id = ?').run(now, 'deleted', ownerId, artId);
       const otherOwners = store.db.prepare('SELECT COUNT(*) AS cnt FROM artifacts WHERE digest = ? AND deleted_at IS NULL').get(art.digest) as { cnt: number };
       if (Number(otherOwners.cnt) === 0) {
         blobsToDelete.push(art.digest);

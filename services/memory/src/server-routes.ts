@@ -1,5 +1,6 @@
 import type http from 'node:http';
 import { exportArchive, verifyArchive } from './archive.js';
+import type { IdentityInput, IdentityKind, IdentityStatus } from './identities.js';
 import type { MemoryJobWorker } from './job-worker.js';
 import type { SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
@@ -71,6 +72,7 @@ export async function handleAuxiliaryRoute(
     const telemetry = sidecarTelemetry.snapshot();
     sendJson(res, 200, {
       ok: true,
+      ...store.getDatasetInfo(),
       committedSeq,
       ...state,
       indexLagSeq: Math.max(0, committedSeq - state.indexedThrough),
@@ -79,6 +81,45 @@ export async function handleAuxiliaryRoute(
         ...telemetry,
       },
     });
+    return true;
+  }
+
+  if (method === 'GET' && p === '/v1/identities') {
+    if (
+      auth.restrictedNoPrivate ||
+      (auth.role !== 'supervisor-reader' && auth.role !== 'work-scoped-reader' && auth.role !== 'mutator' && auth.role !== 'admin')
+    ) {
+      throw new MemoryError('FORBIDDEN', 'Reader role required', 403);
+    }
+    const kind = url.searchParams.get('kind')?.trim() as IdentityKind | undefined;
+    const status = url.searchParams.get('status')?.trim() as IdentityStatus | undefined;
+    const queryText = (url.searchParams.get('query') ?? url.searchParams.get('q'))?.trim() || undefined;
+    const limitRaw = url.searchParams.get('limit');
+    const limit = limitRaw !== null && Number.isFinite(Number(limitRaw)) ? Number(limitRaw) : undefined;
+    const identities = store.listIdentities(auth.ownerId, { kind: kind || undefined, status: status || undefined, query: queryText, limit });
+    sendJson(res, 200, { ok: true, identities });
+    return true;
+  }
+
+  if (method === 'POST' && p === '/v1/identities') {
+    if (auth.role !== 'sync-writer' && auth.role !== 'admin') {
+      throw new MemoryError('FORBIDDEN', 'sync-writer or admin required', 403);
+    }
+    const body = await readJsonBody(req);
+    const identity = store.upsertIdentity(auth.ownerId, body as unknown as IdentityInput);
+    sendJson(res, 200, { ok: true, identity });
+    return true;
+  }
+
+  if (method === 'POST' && p === '/v1/identities/merge') {
+    if (auth.role !== 'sync-writer' && auth.role !== 'admin') {
+      throw new MemoryError('FORBIDDEN', 'sync-writer or admin required', 403);
+    }
+    const body = await readJsonBody(req);
+    const sourceId = reqBodyString(body, 'sourceId').trim();
+    const targetId = reqBodyString(body, 'targetId').trim();
+    const merged = store.mergeIdentity(auth.ownerId, sourceId, targetId);
+    sendJson(res, 200, { ok: true, ...merged });
     return true;
   }
 

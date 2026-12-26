@@ -83,7 +83,7 @@ export class MemoryQueryEngine {
           if (m && matchesMemoryTemporal(m, req) && canReadWork(auth, m.appliesTo) && scopeMatchesHint(m.appliesTo)) push(memoryToItem(m, 'sidecar'), m);
         } else {
           const ev = this.store.getEventById(ownerId, cand.targetId);
-          if (ev && !ev.deletedAt && ev.body && (allowPlaybooks || !isPlaybookKind(ev.kind)) && canReadEvent(auth, ev.eventId, ev.context?.workId) && (!workHint || ev.context?.workId === workHint || auth.grantedEventIds?.includes(ev.eventId))) {
+          if (ev && !ev.deletedAt && ev.body && (!req.asOf || ev.occurredAt <= req.asOf) && (!req.knownAt || ev.recordedAt <= req.knownAt) && (allowPlaybooks || !isPlaybookKind(ev.kind)) && canReadEvent(auth, ev.eventId, ev.context?.workId) && (!workHint || ev.context?.workId === workHint || auth.grantedEventIds?.includes(ev.eventId))) {
             push(eventToItem(ev, 'sidecar'), undefined, ev);
           }
         }
@@ -92,7 +92,7 @@ export class MemoryQueryEngine {
 
     const activeConstraints = listApplicableActiveConstraints(this.store, ownerId, auth, workHint);
     const forbidConstraints = activeConstraints.filter((c) => c.polarity === 'forbid');
-    const { recentUnextractedEvents: rawUnextracted, activeDirectives } = collectUnextractedTailFromStore(this.store, ownerId, state.extractedThrough, committedSeq, auth, workHint);
+    const { recentUnextractedEvents: rawUnextracted, activeDirectives } = collectUnextractedTailFromStore(this.store, ownerId, state.extractedThrough, committedSeq, auth, workHint, { asOf: req.asOf, knownAt: req.knownAt });
     const isSuppressedEvent = (ev: EventRecord): boolean => {
       if (!ev.body || !isPermissiveStatement(ev.body)) return false;
       const evScope = ev.context?.workId ?? 'global';
@@ -100,22 +100,32 @@ export class MemoryQueryEngine {
       const evTokens = extractTopicTokens(ev.body);
       return activeDirectives.some((d) => d.seq > ev.seq && scopesCompatible(d.context?.workId, evScope) && isRestrictiveDirective(d.body ?? '') && hasTopicOverlap(extractTopicTokens(d.body ?? ''), evTokens));
     };
-    const recentUnextractedEvents = req.asOf ? rawUnextracted : rawUnextracted.filter((it) => {
+    const isHistorical = Boolean(req.asOf || req.knownAt);
+    const recentUnextractedEvents = isHistorical ? rawUnextracted : rawUnextracted.filter((it) => {
       if (!isPermissiveStatement(it.text)) return true;
       const ev = this.store.getEventById(ownerId, it.id);
       return ev ? !isSuppressedEvent(ev) : true;
     });
+    const bestMemRev = !req.asOf && req.knownAt ? new Map<string, number>() : null;
+    if (bestMemRev) {
+      for (const entry of collected) {
+        if (!entry.memory) continue;
+        const prev = bestMemRev.get(entry.memory.memoryId);
+        if (prev === undefined || entry.memory.revision > prev) bestMemRev.set(entry.memory.memoryId, entry.memory.revision);
+      }
+    }
     const suppressedStaleMemoryIds: string[] = [];
     const filteredItems: RecallItem[] = [];
     for (const entry of collected) {
-      if (entry.memory && !req.asOf) {
+      if (entry.memory && bestMemRev && entry.memory.revision !== bestMemRev.get(entry.memory.memoryId)) continue;
+      if (entry.memory && !isHistorical) {
         const memText = `${entry.memory.subject} ${entry.memory.value}`;
         const memSeq = effectiveMemorySeq(this.store, ownerId, entry.memory);
         const hitConstraint = forbidConstraints.some((c) => constraintConflictsWithStatement(c, entry.memory!.appliesTo, memSeq, memText));
         const hitDirective = activeDirectives.some((d) => directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.seq, { ...entry.memory!, seq: memSeq }));
         if (hitConstraint || hitDirective) { suppressedStaleMemoryIds.push(entry.memory.memoryId); continue; }
       }
-      if (entry.event && !req.asOf && isSuppressedEvent(entry.event)) {
+      if (entry.event && !isHistorical && isSuppressedEvent(entry.event)) {
         suppressedStaleMemoryIds.push(entry.event.eventId);
         continue;
       }
