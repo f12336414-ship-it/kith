@@ -162,8 +162,13 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
 
       if (method === 'GET' && p === '/v1/constraints/active') {
         const workHint = url.searchParams.get('work_hint')?.trim() || undefined;
-        const constraints = listApplicableActiveConstraints(store, auth.ownerId, auth, workHint);
-        sendJson(res, 200, { committedSeq: store.currentSeq(auth.ownerId), constraints });
+        const limitRaw = url.searchParams.get('limit');
+        const limit = limitRaw !== null ? parseIntParam(limitRaw, 0, 'limit', 1) : undefined;
+        const committedSeq = store.currentSeq(auth.ownerId);
+        const constraints = listApplicableActiveConstraints(
+          store, auth.ownerId, auth, workHint, limit !== undefined ? { limit } : undefined
+        );
+        sendJson(res, 200, { committedSeq, constraints });
         return;
       }
 

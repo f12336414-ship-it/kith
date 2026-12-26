@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { WorkstreamGatewaySyncResult } from '../../contracts/memory-health-types.js';
+import type { WorkstreamGatewaySyncResult, WorkstreamReadinessRecord } from '../../contracts/memory-health-types.js';
 import type { MemoryServiceClientPort } from '../../contracts/memory-service-ports.js';
 import type { SecretsPort } from '../../contracts/ports.js';
+import { resolveMcpGatewayRoot } from './gateway-root-resolver.js';
+import { WorkstreamReadinessStore } from './workstream-readiness-store.js';
 
 const execFileAsync = promisify(execFile);
 const EXPECTED_WORK_TOOLS = ['memory_recall', 'memory_source', 'memory_timeline'] as const;
@@ -21,6 +22,7 @@ export interface WorkstreamGatewaySyncDeps {
   rootDir: string;
   workspaceDir: string;
   gatewayRoot?: string;
+  gatewayEnabled?: boolean;
   client: MemoryServiceClientPort;
   secrets: Pick<SecretsPort, 'get'> & { reload?(): void };
   execFileImpl?: (
@@ -45,6 +47,7 @@ export class WorkstreamGatewaySync {
   private queue: Promise<void> = Promise.resolve();
   private readonly execFn: NonNullable<WorkstreamGatewaySyncDeps['execFileImpl']>;
   private readonly redact: (text: string) => string;
+  private readonly readiness: WorkstreamReadinessStore;
 
   constructor(private readonly deps: WorkstreamGatewaySyncDeps) {
     this.execFn = deps.execFileImpl ?? (async (file, args, opts) => {
@@ -52,13 +55,32 @@ export class WorkstreamGatewaySync {
       return { stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') };
     });
     this.redact = deps.redact ?? defaultRedact;
+    this.readiness = new WorkstreamReadinessStore(deps.workspaceDir);
   }
 
-  private resolveScriptPath(): string {
-    const gatewayRoot = this.deps.gatewayRoot?.trim()
-      || process.env.KITH_MCP_GATEWAY_ROOT?.trim()
-      || path.resolve(this.deps.rootDir, '../mcp-gateway');
-    return path.join(gatewayRoot, 'scripts', 'sync-workstreams.sh');
+  private resolveGateway() {
+    return resolveMcpGatewayRoot({ explicitRoot: this.deps.gatewayRoot, rootDir: this.deps.rootDir });
+  }
+
+  private recordResult(res: WorkstreamGatewaySyncResult): WorkstreamGatewaySyncResult {
+    const stamped = { ...res, checkedAt: res.checkedAt ?? new Date().toISOString() };
+    this.readiness.record(stamped);
+    return stamped;
+  }
+
+  listReadiness(): WorkstreamReadinessRecord[] {
+    return this.readiness.list();
+  }
+
+  async retryPending(targets: readonly WorkstreamSyncTarget[]) {
+    const bySlug = this.readiness.readAll();
+    const pending = targets.filter((t) => {
+      if (t.status && t.status !== 'active') return false;
+      const rec = bySlug[t.slug];
+      return !rec || (rec.state !== 'ready' && rec.state !== 'skipped_direct');
+    });
+    if (pending.length === 0) return { ok: true, synced: false, results: [] as WorkstreamGatewaySyncResult[], detail: 'no pending workstreams' };
+    return this.syncAll(pending);
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -79,49 +101,69 @@ export class WorkstreamGatewaySync {
   }> {
     return this.enqueue(async () => {
       const results: WorkstreamGatewaySyncResult[] = [];
+      const failedRegister = new Set<string>();
       for (const target of targets) {
         if (target.workId && this.deps.client.registerWork) {
           try {
-            await this.deps.client.registerWork(
-              { workId: target.workId, alias: target.slug, title: target.title },
-              { role: 'sync' },
-            );
+            await this.deps.client.registerWork({ workId: target.workId, alias: target.slug, title: target.title }, { role: 'sync' });
           } catch (err) {
-            results.push({
-              ok: false, synced: false, verifiedRead: false,
+            failedRegister.add(target.slug);
+            results.push(this.recordResult({
+              ok: false, state: 'failed', synced: false, verifiedRead: false,
               slug: target.slug, workId: target.workId,
               detail: 'registerWork failed', error: this.redact(err instanceof Error ? err.message : String(err)),
-            });
+            }));
           }
         }
       }
-      const scriptPath = this.resolveScriptPath();
-      if (!fs.existsSync(scriptPath)) {
-        return { ok: results.every((r) => r.ok), synced: false, results, detail: 'gateway script not installed (skipped)' };
+      const pendingTargets = targets.filter((t) => !failedRegister.has(t.slug));
+      if (this.deps.gatewayEnabled === false) {
+        for (const target of pendingTargets) {
+          results.push(this.recordResult({
+            ok: true, state: 'skipped_direct', synced: false, verifiedRead: false,
+            slug: target.slug, workId: target.workId, detail: 'gateway mode disabled (direct HTTP)',
+          }));
+        }
+        const allOk = results.every((r) => r.ok);
+        return { ok: allOk, synced: false, results, detail: allOk ? 'gateway mode disabled (direct HTTP)' : 'registerWork failed' };
+      }
+      const resolved = this.resolveGateway();
+      if (!resolved.exists) {
+        for (const target of pendingTargets) {
+          results.push(this.recordResult({
+            ok: false, state: 'pending_sync', synced: false, verifiedRead: false,
+            slug: target.slug, workId: target.workId,
+            detail: 'gateway sync script not found; workstream pending sync',
+            error: `missing sync script: ${resolved.scriptPath}`,
+          }));
+        }
+        return { ok: false, synced: false, results, detail: 'gateway sync script not found; workstream(s) pending sync' };
       }
       try {
         await this.execFn('bash', [
-          scriptPath, '--kith-root', this.deps.rootDir, '--kith-workspace', this.deps.workspaceDir, '--reload',
-        ], { timeout: 60_000, cwd: path.dirname(path.dirname(scriptPath)) });
+          resolved.scriptPath, '--kith-root', this.deps.rootDir, '--kith-workspace', this.deps.workspaceDir, '--reload',
+        ], { timeout: 60_000, cwd: resolved.root });
       } catch (err) {
         const msg = this.redact(this.formatExecError(err));
+        for (const target of pendingTargets) {
+          results.push(this.recordResult({
+            ok: false, state: 'failed', synced: false, verifiedRead: false,
+            slug: target.slug, workId: target.workId, detail: 'sync-workstreams.sh failed', error: msg,
+          }));
+        }
         return { ok: false, synced: false, results, detail: `sync-workstreams.sh failed: ${msg}` };
       }
       this.deps.secrets.reload?.();
-      const failedRegister = new Set(results.filter((r) => !r.ok).map((r) => r.slug));
-      for (const target of targets) {
-        if (failedRegister.has(target.slug)) continue;
+      for (const target of pendingTargets) {
         if (target.status && target.status !== 'active') {
-          results.push({ ok: true, synced: true, verifiedRead: false, slug: target.slug, workId: target.workId, detail: `synced (status=${target.status})` });
+          results.push(this.recordResult({ ok: true, state: 'ready', synced: true, verifiedRead: false, slug: target.slug, workId: target.workId, detail: `synced (status=${target.status})` }));
           continue;
         }
-        results.push(await this.verifyRestrictedRead(target));
+        results.push(this.recordResult(await this.verifyRestrictedRead(target)));
       }
       const allOk = results.every((r) => r.ok);
       return {
-        ok: allOk,
-        synced: true,
-        results,
+        ok: allOk, synced: true, results,
         detail: allOk ? `synced and verified ${results.length} workstream(s)` : 'one or more workstreams failed verification',
       };
     });
@@ -133,37 +175,41 @@ export class WorkstreamGatewaySync {
       try {
         await this.deps.client.registerWork({ workId, alias: slug, title }, { role: 'sync' });
       } catch (err) {
-        return {
-          ok: false, synced: false, verifiedRead: false, slug, workId,
-          detail: 'registerWork failed',
-          error: this.redact(err instanceof Error ? err.message : String(err)),
-        };
+        return this.recordResult({
+          ok: false, state: 'failed', synced: false, verifiedRead: false, slug, workId,
+          detail: 'registerWork failed', error: this.redact(err instanceof Error ? err.message : String(err)),
+        });
       }
     }
-    const scriptPath = this.resolveScriptPath();
-    if (!fs.existsSync(scriptPath)) {
-      return {
-        ok: true, synced: false, verifiedRead: false, slug, workId,
-        detail: 'gateway script not installed (skipped)',
-      };
+    if (this.deps.gatewayEnabled === false) {
+      return this.recordResult({
+        ok: true, state: 'skipped_direct', synced: false, verifiedRead: false, slug, workId,
+        detail: 'gateway mode disabled (direct HTTP)',
+      });
+    }
+    const resolved = this.resolveGateway();
+    if (!resolved.exists) {
+      return this.recordResult({
+        ok: false, state: 'pending_sync', synced: false, verifiedRead: false, slug, workId,
+        detail: 'gateway sync script not found; workstream pending sync',
+        error: `missing sync script: ${resolved.scriptPath}`,
+      });
     }
     try {
       await this.execFn('bash', [
-        scriptPath, '--kith-root', this.deps.rootDir, '--kith-workspace', this.deps.workspaceDir, '--reload',
-      ], { timeout: 60_000, cwd: path.dirname(path.dirname(scriptPath)) });
+        resolved.scriptPath, '--kith-root', this.deps.rootDir, '--kith-workspace', this.deps.workspaceDir, '--reload',
+      ], { timeout: 60_000, cwd: resolved.root });
     } catch (err) {
-      const msg = this.redact(this.formatExecError(err));
-      return {
-        ok: false, synced: false, verifiedRead: false, slug, workId,
-        detail: 'sync-workstreams.sh failed',
-        error: msg,
-      };
+      return this.recordResult({
+        ok: false, state: 'failed', synced: false, verifiedRead: false, slug, workId,
+        detail: 'sync-workstreams.sh failed', error: this.redact(this.formatExecError(err)),
+      });
     }
     this.deps.secrets.reload?.();
     if (status && status !== 'active') {
-      return { ok: true, synced: true, verifiedRead: false, slug, workId, detail: `synced (status=${status})` };
+      return this.recordResult({ ok: true, state: 'ready', synced: true, verifiedRead: false, slug, workId, detail: `synced (status=${status})` });
     }
-    return this.verifyRestrictedRead(target);
+    return this.recordResult(await this.verifyRestrictedRead(target));
   }
 
   private async verifyRestrictedRead(target: WorkstreamSyncTarget): Promise<WorkstreamGatewaySyncResult> {
@@ -175,35 +221,27 @@ export class WorkstreamGatewaySync {
       tools = [...probe.tools].sort();
       if (!probe.ok) {
         return {
-          ok: false, synced: true, verifiedRead: false, slug, workId, tools,
-          detail: 'restricted-read MCP probe failed',
-          error: this.redact(probe.error ?? 'probe failed'),
+          ok: false, state: 'failed', synced: true, verifiedRead: false, slug, workId, tools,
+          detail: 'restricted-read MCP probe failed', error: this.redact(probe.error ?? 'probe failed'),
         };
       }
       if (!hasExactWorkTools(tools)) {
         return {
-          ok: false, synced: true, verifiedRead: false, slug, workId, tools,
+          ok: false, state: 'failed', synced: true, verifiedRead: false, slug, workId, tools,
           detail: `RBAC tool set mismatch: got [${tools.join(', ')}]`,
           error: `expected exact [${EXPECTED_WORK_TOOLS.join(', ')}]`,
         };
       }
     }
     try {
-      await this.deps.client.recall(
-        { query: 'workstream-init-probe', workHint: workId, limit: 1 },
-        auth,
-      );
+      await this.deps.client.recall({ query: 'workstream-init-probe', workHint: workId, limit: 1 }, auth);
     } catch (err) {
       return {
-        ok: false, synced: true, verifiedRead: false, slug, workId, tools,
-        detail: 'restricted-read recall probe failed',
-        error: this.redact(err instanceof Error ? err.message : String(err)),
+        ok: false, state: 'failed', synced: true, verifiedRead: false, slug, workId, tools,
+        detail: 'restricted-read recall probe failed', error: this.redact(err instanceof Error ? err.message : String(err)),
       };
     }
-    return {
-      ok: true, synced: true, verifiedRead: true, slug, workId, tools,
-      detail: 'synced and restricted-read verified',
-    };
+    return { ok: true, state: 'ready', synced: true, verifiedRead: true, slug, workId, tools, detail: 'synced and restricted-read verified' };
   }
 
   private formatExecError(err: unknown): string {

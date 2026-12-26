@@ -66,11 +66,27 @@ resolve_node_bin() {
   printf '%s\n' "/usr/local/bin/node"
 }
 
+resolve_mcp_gateway_root() {
+  if [ -n "${KITH_MCP_GATEWAY_ROOT:-}" ]; then
+    printf '%s\n' "$KITH_MCP_GATEWAY_ROOT"
+    return
+  fi
+  if [ -f "${ROOT_DIR}/../mcp-gateway/scripts/sync-workstreams.sh" ]; then
+    (cd "${ROOT_DIR}/../mcp-gateway" && pwd)
+    return
+  fi
+  if [ -f "${HOME}/project/mcp-gateway/scripts/sync-workstreams.sh" ]; then
+    printf '%s\n' "${HOME}/project/mcp-gateway"
+    return
+  fi
+}
+
 render_plist() {
-  local node_bin node_dir env_path
+  local node_bin node_dir env_path gateway_root
   node_bin="$(resolve_node_bin)"
   node_dir="$(dirname "$node_bin")"
   env_path="${node_dir}:/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${HOME}/.orbstack/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  gateway_root="$(resolve_mcp_gateway_root || true)"
 
   cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -108,6 +124,9 @@ EOF
   fi
   if [ -n "${KITH_DISABLE_TOAST:-}" ]; then
     printf '    <key>KITH_DISABLE_TOAST</key>\n    <string>%s</string>\n' "$(xml_escape "$KITH_DISABLE_TOAST")"
+  fi
+  if [ -n "$gateway_root" ]; then
+    printf '    <key>KITH_MCP_GATEWAY_ROOT</key>\n    <string>%s</string>\n' "$(xml_escape "$gateway_root")"
   fi
 
   cat <<EOF

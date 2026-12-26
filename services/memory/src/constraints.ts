@@ -10,6 +10,7 @@ import {
   isPermissiveStatement,
   isRestrictiveDirective,
   PLATFORM_ALIASES,
+  resolveDirectivePolarity,
   scopesCompatible,
   splitExclusionClause,
   textMentionsAlias,
@@ -175,9 +176,7 @@ export function materializeConstraintsInTx(
   nowIso: string
 ): void {
   if (!isDirectiveEvent(kind, body)) return;
-  const polarity: 'forbid' | 'allow' | null = isRestrictiveDirective(body)
-    ? 'forbid'
-    : isPermissiveStatement(body) ? 'allow' : null;
+  const polarity = resolveDirectivePolarity(body);
   if (!polarity) return;
   const summary = extractConstraintSummary(body, polarity);
   const tokens = extractTopicTokens(summary);
@@ -228,14 +227,29 @@ export function listApplicableActiveConstraints(
   store: MemoryCoreStore,
   ownerId: string,
   auth: AuthContext,
-  workHint?: string
+  workHint?: string,
+  opts?: { limit?: number }
 ): ConstraintRecord[] {
   if (auth.restrictedNoPrivate) return [];
-  const rows = store.db.prepare(
-    `SELECT * FROM constraints WHERE owner_id = ? AND status = 'active' ORDER BY seq DESC LIMIT 100`
-  ).all(ownerId) as Array<Record<string, unknown>>;
   const callerWork = auth.role === 'work-scoped-reader' ? auth.workId : workHint;
-  return rows.map(mapConstraintRow).filter((c) => {
+  const isScoped = auth.role === 'work-scoped-reader' || Boolean(workHint);
+  let rows: Array<Record<string, unknown>>;
+  if (isScoped) {
+    if (callerWork && callerWork !== 'global') {
+      rows = store.db.prepare(
+        `SELECT * FROM constraints WHERE owner_id = ? AND status = 'active' AND applies_to IN ('global', ?) ORDER BY seq DESC`
+      ).all(ownerId, callerWork) as Array<Record<string, unknown>>;
+    } else {
+      rows = store.db.prepare(
+        `SELECT * FROM constraints WHERE owner_id = ? AND status = 'active' AND applies_to = 'global' ORDER BY seq DESC`
+      ).all(ownerId) as Array<Record<string, unknown>>;
+    }
+  } else {
+    rows = store.db.prepare(
+      `SELECT * FROM constraints WHERE owner_id = ? AND status = 'active' ORDER BY seq DESC`
+    ).all(ownerId) as Array<Record<string, unknown>>;
+  }
+  const filtered = rows.map(mapConstraintRow).filter((c) => {
     if (c.appliesTo === 'global' && callerWork && c.excludedScopes.includes(callerWork)) return false;
     if (auth.role === 'work-scoped-reader') {
       return c.appliesTo === 'global' || Boolean(auth.workId && c.appliesTo === auth.workId);
@@ -243,6 +257,11 @@ export function listApplicableActiveConstraints(
     if (workHint) return c.appliesTo === 'global' || c.appliesTo === workHint;
     return true;
   });
+  const limit = opts?.limit;
+  if (limit !== undefined && limit > 0 && filtered.length > limit) {
+    return filtered.slice(0, limit);
+  }
+  return filtered;
 }
 
 export function constraintConflictsWithStatement(
@@ -263,37 +282,4 @@ export function constraintConflictsWithStatement(
 export function withdrawConstraintsForEvents(store: MemoryCoreStore, ownerId: string, eventIds: readonly string[]): void {
   const stmt = store.db.prepare(`UPDATE constraints SET status = 'withdrawn', summary = '[deleted]' WHERE owner_id = ? AND source_event_id = ?`);
   for (const eid of eventIds) stmt.run(ownerId, eid);
-}
-
-export function validateEventArtifactDigestsInTx(
-  store: MemoryCoreStore,
-  ownerId: string,
-  digests: readonly string[] | undefined
-): string | null {
-  if (!digests || digests.length === 0) return null;
-  const check = store.db.prepare('SELECT artifact_id FROM artifacts WHERE owner_id = ? AND digest = ? AND deleted_at IS NULL');
-  for (const raw of digests) {
-    const clean = raw.trim().toLowerCase();
-    if (!clean || !check.get(ownerId, clean)) return `Missing referenced artifact digest: ${raw}`;
-  }
-  return null;
-}
-
-export function bindEventArtifactDigestsInTx(
-  store: MemoryCoreStore,
-  ownerId: string,
-  eventId: string,
-  digests: readonly string[] | undefined,
-  nowIso: string
-): string | null {
-  if (!digests || digests.length === 0) return null;
-  const find = store.db.prepare('SELECT artifact_id FROM artifacts WHERE owner_id = ? AND digest = ? AND deleted_at IS NULL');
-  const ins = store.db.prepare(`INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, 'event', ?, 'references', 'artifact', ?, ?)`);
-  for (const raw of digests) {
-    const clean = raw.trim().toLowerCase();
-    const row = find.get(ownerId, clean) as { artifact_id: string } | undefined;
-    if (!row) return `Missing referenced artifact digest: ${raw}`;
-    ins.run(ownerId, eventId, row.artifact_id, nowIso);
-  }
-  return null;
 }

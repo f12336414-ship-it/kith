@@ -87,8 +87,11 @@ export interface MemoryHealthSubsystems {
   semantic: MemorySemanticTelemetry;
 }
 
+export type WorkstreamReadinessState = 'ready' | 'pending_sync' | 'failed' | 'skipped_direct';
+
 export interface WorkstreamGatewaySyncResult {
   ok: boolean;
+  state?: WorkstreamReadinessState;
   synced: boolean;
   verifiedRead: boolean;
   slug: string;
@@ -96,6 +99,19 @@ export interface WorkstreamGatewaySyncResult {
   detail: string;
   tools?: string[];
   error?: string;
+  checkedAt?: string;
+}
+
+export interface WorkstreamReadinessRecord {
+  slug: string;
+  workId?: string;
+  state: WorkstreamReadinessState;
+  synced: boolean;
+  verifiedRead: boolean;
+  detail: string;
+  error?: string;
+  updatedAt: string;
+  attempts: number;
 }
 
 export interface PermissionAuditRiskItem {

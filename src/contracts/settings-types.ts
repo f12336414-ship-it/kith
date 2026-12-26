@@ -98,13 +98,7 @@ export interface WeixinStatus {
 }
 
 export type ImQrLoginStatus =
-  | 'idle'
-  | 'pending'
-  | 'scanned'
-  | 'need_verifycode'
-  | 'confirmed'
-  | 'expired'
-  | 'error';
+  | 'idle' | 'pending' | 'scanned' | 'need_verifycode' | 'confirmed' | 'expired' | 'error';
 
 export interface ImQrLoginState {
   provider: 'qqbot' | 'weixin';
@@ -158,6 +152,7 @@ export interface MemoryServiceSettings {
   enabled: boolean;
   baseUrl: string;
   mcpGatewayUrl?: string;
+  mcpGatewayRoot?: string;
   ownerId: string;
   sourceId: string;
   autoRecall: boolean;

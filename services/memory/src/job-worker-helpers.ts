@@ -26,9 +26,37 @@ export function claimJobBatch(
     const rows = store.db.prepare(
       `SELECT j.* FROM jobs j LEFT JOIN engine_state es ON es.owner_id = j.owner_id
        WHERE j.state IN ('pending', 'failed', 'running')
+         AND j.action != 'cognition_extract'
          AND (j.state != 'running' OR j.lease_until IS NULL OR j.lease_until <= ?)
          AND j.next_run_at <= ? AND COALESCE(es.engine_status, 'ok') != 'quarantined'
        ORDER BY CASE WHEN j.action IN ('remove_memory', 'regenerate_memory') THEN 0 WHEN j.action = 'remove_event' THEN 1 ELSE 2 END, j.updated_at ASC, j.rowid ASC LIMIT ?`
+    ).all(nowIso, nowIso, batchSize) as unknown as JobRow[];
+    const stmt = store.db.prepare(
+      `UPDATE jobs SET state = 'running', attempts = attempts + 1, lease_until = ?, updated_at = ? WHERE job_id = ?`
+    );
+    for (const row of rows) {
+      stmt.run(leaseUntil, nowIso, row.job_id);
+      row.attempts += 1;
+    }
+    return rows;
+  });
+}
+
+export function claimCognitionJobBatch(
+  store: MemoryCoreStore,
+  nowIso: string,
+  leaseMs: number,
+  batchSize: number
+): JobRow[] {
+  const leaseUntil = new Date(Date.now() + leaseMs).toISOString();
+  return store.tx(() => {
+    const rows = store.db.prepare(
+      `SELECT * FROM jobs
+       WHERE state IN ('pending', 'failed', 'running')
+         AND action = 'cognition_extract'
+         AND (state != 'running' OR lease_until IS NULL OR lease_until <= ?)
+         AND next_run_at <= ?
+       ORDER BY updated_at ASC, rowid ASC LIMIT ?`
     ).all(nowIso, nowIso, batchSize) as unknown as JobRow[];
     const stmt = store.db.prepare(
       `UPDATE jobs SET state = 'running', attempts = attempts + 1, lease_until = ?, updated_at = ? WHERE job_id = ?`
@@ -184,7 +212,7 @@ export function finalizeRebuildState(
     store.db.prepare(
       `UPDATE jobs SET state = 'done', lease_until = NULL, updated_at = ?
        WHERE owner_id = ? AND state IN ('pending', 'failed', 'dead')
-         AND action NOT IN ('remove_event', 'remove_memory')
+         AND action NOT IN ('remove_event', 'remove_memory', 'cognition_extract')
          AND (
            (target_kind = 'event' AND EXISTS (
              SELECT 1 FROM events e WHERE e.owner_id = jobs.owner_id AND e.event_id = jobs.target_id AND e.seq <= ?

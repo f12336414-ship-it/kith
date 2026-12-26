@@ -223,3 +223,31 @@ test('gateway-offline health returns HTTP 200 with ok=false, mcpRead.ok=false, s
   assert.equal((await invokeRoute(route, 'POST', '/api/memory/v2/sync-workstreams')).statusCode, 503);
   assert.equal((await invokeRoute(route, 'GET', '/api/memory/v2/permission-audit')).statusCode, 503);
 });
+
+test('health rolls up outbox conflicts, outbox failures, and work role read failures to top-level degraded=true', async () => {
+  const cases = [
+    { name: 'clean', outbox: { pending: 0, sending: 0, acked: 5, conflict: 0, failed: 0, lastCursorSeq: 10 }, mcpRead: {}, expectDegraded: false, expectSyncStatus: 'ok', expectMcpDegraded: false },
+    { name: 'outbox-conflict', outbox: { pending: 0, sending: 0, acked: 5, conflict: 1, failed: 0, lastCursorSeq: 10 }, mcpRead: {}, expectDegraded: true, expectSyncStatus: 'degraded', expectMcpDegraded: false },
+    { name: 'outbox-failed', outbox: { pending: 0, sending: 0, acked: 5, conflict: 0, failed: 2, lastCursorSeq: 10 }, mcpRead: {}, expectDegraded: true, expectSyncStatus: 'degraded', expectMcpDegraded: false },
+    { name: 'work-read-failed', outbox: { pending: 0, sending: 0, acked: 5, conflict: 0, failed: 0, lastCursorSeq: 10 }, mcpRead: { 'work:test': { ok: false, lastError: 'HTTP 401' } }, expectDegraded: true, expectSyncStatus: 'ok', expectMcpDegraded: true },
+  ];
+
+  for (const c of cases) {
+    const client = {
+      health: async () => ({ ok: true, committedSeq: 10, indexLagSeq: 0, engineStatus: 'ok', sidecar: { configured: true, status: 'ok' } }),
+      probeMcp: async () => ({ ok: true, viaGateway: true, tools: ['memory_recall'], toolCount: 1, roleKey: 'supervisor', checkedAt: new Date().toISOString() }),
+      getTelemetry: () => ({ sync: { ok: true }, mcpRead: c.mcpRead, semantic: { ok: true, status: 'ok' } }),
+    };
+    const route = createMemoryServiceRoutes({
+      isEnabled: () => true,
+      getClient: () => client,
+      syncNow: async () => ({}),
+      getOutboxStats: () => c.outbox,
+    });
+    const { statusCode, payload } = await invokeRoute(route, 'GET', '/api/memory/v2/health');
+    assert.equal(statusCode, 200, c.name);
+    assert.equal(payload.degraded, c.expectDegraded, `${c.name}: degraded`);
+    assert.equal(payload.subsystems.sync.status, c.expectSyncStatus, `${c.name}: sync.status`);
+    assert.equal(payload.subsystems.mcpRead.degraded, c.expectMcpDegraded, `${c.name}: mcpRead.degraded`);
+  }
+});

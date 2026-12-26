@@ -36,12 +36,26 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
       const owners = snap.prepare('SELECT * FROM owners ORDER BY owner_id').all();
       const sources = snap.prepare('SELECT * FROM sources ORDER BY source_id').all();
       const works = snap.prepare('SELECT * FROM works ORDER BY work_id').all();
-      const events = snap.prepare('SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id ORDER BY e.seq ASC').all();
-      const memories = snap.prepare('SELECT * FROM memories ORDER BY memory_id, revision').all();
+      const events = snap.prepare('SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id ORDER BY e.seq ASC').all() as Array<Record<string, unknown>>;
+      const memories = snap.prepare('SELECT * FROM memories ORDER BY memory_id, revision').all() as Array<Record<string, unknown>>;
       const constraints = snap.prepare('SELECT * FROM constraints ORDER BY seq ASC, constraint_id ASC').all();
       const relations = snap.prepare('SELECT owner_id, from_kind, from_id, type, to_kind, to_id, created_at FROM relations ORDER BY id ASC').all();
       const changes = snap.prepare('SELECT * FROM changes ORDER BY owner_id, seq ASC').all();
-      const tombstones = snap.prepare('SELECT * FROM tombstones ORDER BY owner_id, key_hash ASC').all();
+      const tombstones = snap.prepare('SELECT * FROM tombstones ORDER BY owner_id, key_hash ASC').all() as Array<Record<string, unknown>>;
+      const tombSet = new Set(tombstones.map((t) => `${t.owner_id}|${t.key_hash}`));
+      for (const ev of events) {
+        if (ev.deleted_at && (ev.body !== null || ev.metadata_json !== null)) {
+          throw new MemoryError('FORGET_LEAK_DETECTED', `Deleted event ${ev.event_id} retains body or metadata_json`, 500);
+        }
+      }
+      for (const m of memories) {
+        const tombKey = `${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}`)}`;
+        const revKey = `${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}|r${Number(m.revision)}`)}`;
+        const isForgotten = m.status === 'withdrawn' && (m.value === '[deleted]' || tombSet.has(tombKey) || tombSet.has(revKey));
+        if (isForgotten && (m.value !== '[deleted]' || m.metadata_json !== null)) {
+          throw new MemoryError('FORGET_LEAK_DETECTED', `Forgotten memory ${m.memory_id}@r${m.revision} retains value or metadata_json`, 500);
+        }
+      }
       const artifacts = snap.prepare('SELECT * FROM artifacts ORDER BY artifact_id ASC').all() as Array<Record<string, unknown>>;
       const gaps = snap.prepare(`SELECT * FROM pending_relations WHERE status != 'resolved' ORDER BY id ASC`).all();
       const identities = [

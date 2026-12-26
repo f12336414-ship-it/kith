@@ -1,42 +1,14 @@
-import { randomUUID } from 'node:crypto';
+import { insertCognitionProposal } from './cognition-proposals.js';
 import type { ExtractedMemoryCandidate } from './cognition-types.js';
 import { verifyCognitionCandidate } from './cognition-verifier.js';
 import { extractTopicTokens, hasTopicOverlap, textMentionsAlias } from './directives.js';
 import { mapMemoryRow } from './row-mappers.js';
+import { correctMemoryNoTx, createMemoryNoTx, withdrawMemoryNoTx } from './store-mutations-inner.js';
 import type { MemoryCoreStore } from './store.js';
-import type { EventRecord, MemoryBasis, MemoryRecord } from './types.js';
+import { sha256Hex } from './tokenizer.js';
+import type { EventRecord, MemoryRecord } from './types.js';
 
 export type { ExtractedMemoryCandidate };
-
-export function parseMetadataCandidates(ev: EventRecord): ExtractedMemoryCandidate[] {
-  const raw = ev.metadata?.extractedMemories;
-  if (!Array.isArray(raw)) return [];
-  const out: ExtractedMemoryCandidate[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const r = item as Record<string, unknown>;
-    const kind = String(r.kind ?? '');
-    if (!['rule', 'schedule', 'decision', 'preference', 'fact', 'viewpoint', 'goal'].includes(kind)) continue;
-    if (typeof r.subjectKey !== 'string' || typeof r.subject !== 'string' || typeof r.value !== 'string') continue;
-    const appliesTo = typeof r.appliesTo === 'string' && r.appliesTo.trim()
-      ? r.appliesTo.trim()
-      : (ev.context?.workId && ev.context.workId !== 'main' ? ev.context.workId : 'global');
-    const basis: MemoryBasis = r.basis === 'verified_receipt' || r.basis === 'model_inferred' ? r.basis : 'user_explicit';
-    out.push({
-      kind: kind as ExtractedMemoryCandidate['kind'],
-      subjectKey: r.subjectKey.trim(),
-      subject: r.subject.trim().slice(0, 120),
-      value: r.value.trim().slice(0, 500),
-      appliesTo,
-      basis,
-      generatorVersion: typeof r.generatorVersion === 'string' ? r.generatorVersion : 'metadata-v1',
-      validFrom: typeof r.validFrom === 'string' ? r.validFrom : ev.occurredAt,
-      ...(r.operation === 'withdraw' ? { operation: 'withdraw' } : {}),
-      ...(basis === 'verified_receipt' ? { trustedReceipt: true } : {}),
-    });
-  }
-  return out;
-}
 
 export interface ConsolidationSummary {
   created: number;
@@ -46,6 +18,7 @@ export interface ConsolidationSummary {
   skipped: number;
   deferred?: number;
   rejected?: number;
+  discardedStaleSource?: boolean;
 }
 
 function normalizeValue(text: string): string {
@@ -56,35 +29,6 @@ function domainPrefixOf(subjectKey: string): string | null {
   const parts = subjectKey.split(':');
   if (parts.length < 2 || !parts[0] || !parts[1]) return null;
   return `${parts[0]}:${parts[1]}:`;
-}
-
-export function insertCognitionProposal(
-  store: MemoryCoreStore,
-  ownerId: string,
-  event: EventRecord,
-  cand: ExtractedMemoryCandidate,
-  status: 'shadow' | 'shadow_conflict' | 'rejected',
-  reason: string | null,
-  conflictMemoryId: string | null,
-  nowIso: string
-): string {
-  const proposalId = `prop_${randomUUID()}`;
-  store.db.prepare(
-    `INSERT INTO cognition_proposals (proposal_id, owner_id, source_event_id, kind, subject_key, subject, value, applies_to, basis, generator_version, status, reason, conflict_memory_id, metadata_json, recorded_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    proposalId, ownerId, event.eventId, cand.kind, cand.subjectKey, cand.subject, cand.value,
-    cand.appliesTo, cand.basis, cand.generatorVersion, status, reason, conflictMemoryId,
-    cand.metadata ? JSON.stringify(cand.metadata) : null, nowIso
-  );
-  const action = status === 'shadow_conflict'
-    ? 'cognition_proposal_deferred'
-    : status === 'rejected'
-      ? 'cognition_proposal_rejected'
-      : 'cognition_proposal_shadow';
-  store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
-    .run(ownerId, action, JSON.stringify({ proposalId, eventId: event.eventId, subjectKey: cand.subjectKey, status, reason, conflictMemoryId }), nowIso);
-  return proposalId;
 }
 
 function findMatchingActiveMemory(
@@ -139,17 +83,31 @@ function maxSourceEventSeq(store: MemoryCoreStore, ownerId: string, sourceEventI
   return row && row.max_seq !== null ? Number(row.max_seq) : null;
 }
 
-export function consolidateExtractedCandidates(
+function consolidateCandidatesWithWriters(
   store: MemoryCoreStore,
   ownerId: string,
   event: EventRecord,
-  candidates: readonly ExtractedMemoryCandidate[]
+  candidates: readonly ExtractedMemoryCandidate[],
+  writers: {
+    create: typeof createMemoryNoTx;
+    correct: typeof correctMemoryNoTx;
+    withdraw: typeof withdrawMemoryNoTx;
+  }
 ): ConsolidationSummary {
   const summary: ConsolidationSummary = {
     created: 0, evolved: 0, deduplicated: 0, withdrawn: 0, skipped: 0, deferred: 0, rejected: 0,
   };
   const nowIso = new Date().toISOString();
   for (const cand of candidates) {
+    if (cand.proposalStatus) {
+      insertCognitionProposal(
+        store, ownerId, event, cand, cand.proposalStatus,
+        cand.proposalReason ?? (cand.proposalStatus === 'shadow' ? 'shadow_mode' : 'rejected'),
+        null, nowIso
+      );
+      if (cand.proposalStatus === 'rejected') summary.rejected = (summary.rejected ?? 0) + 1;
+      continue;
+    }
     if (cand.operation !== 'withdraw') {
       const check = verifyCognitionCandidate(event, cand);
       if (!check.ok) {
@@ -167,7 +125,7 @@ export function consolidateExtractedCandidates(
     const existingSrcSeq = existing ? maxSourceEventSeq(store, ownerId, existing.sourceEventIds) : null;
     if (cand.operation === 'withdraw') {
       if (existing && (existingSrcSeq === null || event.seq > existingSrcSeq)) {
-        store.withdrawMemory(ownerId, existing.memoryId, existing.revision, `auto_withdraw:${event.eventId}`);
+        writers.withdraw(store, ownerId, existing.memoryId, existing.revision, `auto_withdraw:${event.eventId}`);
         summary.withdrawn += 1;
       } else {
         summary.skipped += 1;
@@ -177,7 +135,7 @@ export function consolidateExtractedCandidates(
 
     const candMeta = cand.metadata ? { ...cand.metadata } as Record<string, unknown> : null;
     if (!existing) {
-      const created = store.createMemory(ownerId, {
+      const created = writers.create(store, ownerId, {
         kind: cand.kind,
         subjectKey: cand.subjectKey,
         subject: cand.subject,
@@ -221,7 +179,7 @@ export function consolidateExtractedCandidates(
       summary.deferred = (summary.deferred ?? 0) + 1;
       continue;
     }
-    const evolved = store.correctMemory(ownerId, {
+    const evolved = writers.correct(store, ownerId, {
       memoryId: existing.memoryId,
       expectedRevision: existing.revision,
       value: cand.value,
@@ -239,4 +197,65 @@ export function consolidateExtractedCandidates(
     summary.evolved += 1;
   }
   return summary;
+}
+
+export function consolidateExtractedCandidates(
+  store: MemoryCoreStore,
+  ownerId: string,
+  event: EventRecord,
+  candidates: readonly ExtractedMemoryCandidate[]
+): ConsolidationSummary {
+  return store.tx(() => consolidateCandidatesWithWriters(store, ownerId, event, candidates, {
+    create: createMemoryNoTx,
+    correct: correctMemoryNoTx,
+    withdraw: withdrawMemoryNoTx,
+  }));
+}
+
+export function commitEventExtractionInTx(
+  store: MemoryCoreStore,
+  ownerId: string,
+  event: EventRecord,
+  candidates: readonly ExtractedMemoryCandidate[],
+  opts?: { advanceCursor?: boolean; afterCommitInTx?: () => void }
+): ConsolidationSummary {
+  return store.tx(() => {
+    const fresh = store.db.prepare(
+      'SELECT event_id, source_id, source_event_id, body, content_hash, deleted_at, seq FROM events WHERE owner_id = ? AND event_id = ?'
+    ).get(ownerId, event.eventId) as {
+      event_id: string; source_id: string; source_event_id: string;
+      body: string | null; content_hash: string; deleted_at: string | null; seq: number;
+    } | undefined;
+    const keyHash = sha256Hex(`${ownerId}|${event.sourceId}|${event.sourceEventId}`);
+    const tomb = store.db.prepare('SELECT 1 FROM tombstones WHERE owner_id = ? AND key_hash = ?').get(ownerId, keyHash);
+    const stale = !fresh || Boolean(fresh.deleted_at) || fresh.body === null
+      || fresh.content_hash !== event.contentHash || Boolean(tomb);
+
+    if (stale) {
+      if (opts?.advanceCursor !== false) {
+        const now = new Date().toISOString();
+        store.ensureOwner(ownerId);
+        store.db.prepare('UPDATE engine_state SET extracted_through = MAX(extracted_through, ?), updated_at = ? WHERE owner_id = ?')
+          .run(event.seq, now, ownerId);
+      }
+      return {
+        created: 0, evolved: 0, deduplicated: 0, withdrawn: 0,
+        skipped: candidates.length, deferred: 0, rejected: 0, discardedStaleSource: true,
+      };
+    }
+
+    const summary = consolidateCandidatesWithWriters(store, ownerId, event, candidates, {
+      create: createMemoryNoTx,
+      correct: correctMemoryNoTx,
+      withdraw: withdrawMemoryNoTx,
+    });
+    if (opts?.advanceCursor !== false) {
+      const now = new Date().toISOString();
+      store.ensureOwner(ownerId);
+      store.db.prepare('UPDATE engine_state SET extracted_through = MAX(extracted_through, ?), updated_at = ? WHERE owner_id = ?')
+        .run(event.seq, now, ownerId);
+    }
+    opts?.afterCommitInTx?.();
+    return summary;
+  });
 }

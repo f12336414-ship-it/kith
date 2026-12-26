@@ -175,6 +175,14 @@ export function consolidateOwnerMemory(store: MemoryCoreStore, ownerId: string):
       digestIds.push(id);
     }
 
+    if (digestIds.length === 0) {
+      store.db.prepare('DELETE FROM memory_digests WHERE owner_id = ?').run(ownerId);
+    } else {
+      const ph = digestIds.map(() => '?').join(', ');
+      store.db.prepare(`DELETE FROM memory_digests WHERE owner_id = ? AND digest_id NOT IN (${ph})`)
+        .run(ownerId, ...digestIds);
+    }
+
     store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
       .run(ownerId, 'memory_consolidated', JSON.stringify({ digestsUpserted: digestIds.length, byCategory }), nowIso);
   });

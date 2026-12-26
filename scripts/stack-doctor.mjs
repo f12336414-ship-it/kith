@@ -11,7 +11,6 @@ const execFileAsync = promisify(execFile);
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const KITH_ROOT = path.resolve(process.env.KITH_ROOT || path.join(SCRIPT_DIR, '..'));
 const WORKSPACE_DIR = path.resolve(process.env.KITH_WORKSPACE_DIR || path.join(KITH_ROOT, 'workspace'));
-const GATEWAY_ROOT = path.resolve(process.env.KITH_MCP_GATEWAY_ROOT || path.join(KITH_ROOT, '..', 'mcp-gateway'));
 const args = new Set(process.argv.slice(2));
 const JSON_MODE = args.has('--json');
 const RECOVER_MODE = args.has('--recover');
@@ -49,6 +48,22 @@ function loadSettings(filePath) {
 const secrets = loadSecrets(path.join(WORKSPACE_DIR, 'config', 'secrets.env'));
 const settings = loadSettings(path.join(WORKSPACE_DIR, 'config', 'settings.json'));
 const knownSecretValues = [...secrets.values()].filter((v) => typeof v === 'string' && v.length >= 6);
+
+function resolveGatewayRoot() {
+  const scriptRel = path.join('scripts', 'sync-workstreams.sh');
+  const explicit = settings?.memoryService?.mcpGatewayRoot?.trim();
+  if (explicit) return path.resolve(explicit);
+  const envVal = process.env.KITH_MCP_GATEWAY_ROOT?.trim();
+  if (envVal) return path.resolve(envVal);
+  const sibling = path.resolve(KITH_ROOT, '..', 'mcp-gateway');
+  if (fs.existsSync(path.join(sibling, scriptRel))) return sibling;
+  const homeProject = path.join(os.homedir(), 'project', 'mcp-gateway');
+  if (fs.existsSync(path.join(homeProject, scriptRel))) return homeProject;
+  return sibling;
+}
+
+const GATEWAY_ROOT = resolveGatewayRoot();
+const GATEWAY_SYNC_SCRIPT = path.join(GATEWAY_ROOT, 'scripts', 'sync-workstreams.sh');
 
 function redact(input) {
   let out = String(input ?? '').replace(SECRET_RE, '[REDACTED]');
@@ -197,16 +212,21 @@ async function checkAll() {
       ];
       const settled = await Promise.all(checks.map(async ([label, route, tok, exp]) => ({ label, ...(await probeMcpRole(gwBase, route, tok, exp)) })));
       const failed = settled.filter((c) => !c.ok);
+      const syncScriptOk = fs.existsSync(GATEWAY_SYNC_SCRIPT);
       const needsSync = failed.some((f) => f.label.startsWith('work:') && (f.code === 'auth_or_route' || f.code === 'missing_token' || f.code === 'rbac_mismatch'));
+      const ok = failed.length === 0 && syncScriptOk;
       return {
         id: 'mcp-gateway-hub',
         kind: 'docker',
-        ok: failed.length === 0,
+        ok,
         dockerState: d,
         needsSync,
-        detail: failed.length === 0
-          ? `container ${d.detail}; RBAC OK (${settled.length} role(s))`
-          : `RBAC/route failures: ${failed.map((f) => `${f.label}(${f.reason})`).join(', ')}`,
+        detail: ok
+          ? `container ${d.detail}; RBAC OK (${settled.length} role(s)); syncScript=ok (${GATEWAY_ROOT})`
+          : [
+              failed.length > 0 ? `RBAC/route failures: ${failed.map((f) => `${f.label}(${f.reason})`).join(', ')}` : '',
+              !syncScriptOk ? `sync script missing at ${GATEWAY_SYNC_SCRIPT}` : '',
+            ].filter(Boolean).join('; '),
       };
     })(),
     (async () => {
@@ -261,12 +281,11 @@ async function attemptRecovery(components) {
         actions.push(`docker restart ${c.id}: ${res.ok ? 'ok' : res.stderr}`);
       }
       if (c.id === 'mcp-gateway-hub' && c.needsSync) {
-        const scriptPath = path.join(GATEWAY_ROOT, 'scripts', 'sync-workstreams.sh');
-        if (fs.existsSync(scriptPath)) {
-          const res = await runCmd('bash', [scriptPath, '--kith-root', KITH_ROOT, '--kith-workspace', WORKSPACE_DIR, '--reload'], 60_000);
+        if (fs.existsSync(GATEWAY_SYNC_SCRIPT)) {
+          const res = await runCmd('bash', [GATEWAY_SYNC_SCRIPT, '--kith-root', KITH_ROOT, '--kith-workspace', WORKSPACE_DIR, '--reload'], 60_000);
           actions.push(`sync-workstreams.sh --reload: ${res.ok ? 'ok' : res.stderr}`);
         } else {
-          actions.push('sync-workstreams.sh not found (skipped)');
+          actions.push(`sync-workstreams.sh not found at ${GATEWAY_SYNC_SCRIPT} (skipped)`);
         }
       }
     } else if (c.kind === 'launchd' && os.platform() === 'darwin') {
