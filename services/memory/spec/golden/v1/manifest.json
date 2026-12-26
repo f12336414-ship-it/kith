@@ -1,0 +1,84 @@
+{
+  "formatVersion": "1.0.0",
+  "canonicalSource": "jsonl",
+  "dataset_id": "ds_kith_golden_v1",
+  "epoch": 1,
+  "snapshotSeq": 13,
+  "createdAt": "2026-12-26T12:22:00.607Z",
+  "counts": {
+    "owners": 1,
+    "sources": 1,
+    "works": 0,
+    "identities": 4,
+    "events": 4,
+    "memories": 2,
+    "constraints": 0,
+    "relations": 3,
+    "changes": 13,
+    "tombstones": 1,
+    "artifacts": 1,
+    "gaps": 0
+  },
+  "files": [
+    {
+      "path": "artifacts.jsonl",
+      "bytes": 470,
+      "sha256": "fe9797980edc1d9af7918d8d9026d07ffef623099209360ca3016b2618002854"
+    },
+    {
+      "path": "blobs/2e/2e42d799a7055d08bb48eef7faa98082403303a3660ec8d74f1a3c2ef5c1808e",
+      "bytes": 27,
+      "sha256": "2e42d799a7055d08bb48eef7faa98082403303a3660ec8d74f1a3c2ef5c1808e"
+    },
+    {
+      "path": "changes.jsonl",
+      "bytes": 4349,
+      "sha256": "a8dd1ef526d3c16c7bbdabe1c19822847aefe8042a75be54eedad62a04c5ffc6"
+    },
+    {
+      "path": "constraints.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 3552,
+      "sha256": "e8c90499fbd3e14eaae1967cb39c8cbc163f466bdbdbf83b403a6c64d77775d5"
+    },
+    {
+      "path": "gaps.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "identities.jsonl",
+      "bytes": 3493,
+      "sha256": "19ccab79528e788ba8fe370051836556d1818da58a31c5b999464336a632ea85"
+    },
+    {
+      "path": "memories.jsonl",
+      "bytes": 1364,
+      "sha256": "b6254d094e3b8026859a7f8a02ac62d626d3c96d6ed9ab972ff1b18f25d1bab2"
+    },
+    {
+      "path": "relations.jsonl",
+      "bytes": 636,
+      "sha256": "9c650b6095f9ac0a2ecbebc3c638b26afb0080cff5c0bde8766f0de350801b9f"
+    },
+    {
+      "path": "schema/schema-v1.json",
+      "bytes": 174,
+      "sha256": "dda2ee558083b960a322374e872b356f38b2b9283a054724020bf69390d785ba"
+    },
+    {
+      "path": "tombstones.jsonl",
+      "bytes": 257,
+      "sha256": "f948aff2083beef870220b805f9dad2cbbab6337ea5825727a7761b6cc48f322"
+    }
+  ],
+  "mirror": {
+    "path": "snapshot.db",
+    "bytes": 212992,
+    "sha256": "fe4da97e107071a9cfa101384b7bed460ae1d65dcbb77b5df382ad4f543056c2"
+  }
+}

@@ -21,7 +21,7 @@ async function main(): Promise<void> {
   const [, , cmd, ...args] = process.argv;
   if (cmd === 'verify' && args[0]) {
     const res = verifyArchive(args[0]);
-    console.log(JSON.stringify(res, null, 2));
+    console.log(JSON.stringify({ ...res, dataset_id: res.dataset_id ?? null, epoch: res.epoch ?? null }, null, 2));
     process.exitCode = res.ok ? 0 : 1;
     return;
   }
@@ -29,7 +29,7 @@ async function main(): Promise<void> {
     const store = new MemoryCoreStore(args[0]);
     try {
       const manifest = await exportArchive(store, args[1]);
-      console.log(JSON.stringify(manifest, null, 2));
+      console.log(JSON.stringify({ ...manifest, dataset_id: manifest.dataset_id ?? null, epoch: manifest.epoch ?? null }, null, 2));
     } finally {
       store.close();
     }

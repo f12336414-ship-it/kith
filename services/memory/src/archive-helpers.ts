@@ -1,6 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  extractExtensionsWithUnknowns,
+  IDENTITY_KNOWN_FIELDS,
+  isPlainObject,
+  validateRowExtensions,
+} from './archive-codec.js';
 import type { MemoryCoreStore } from './store.js';
 import { sha256Hex } from './tokenizer.js';
 import { type ArchiveFileEntry, MemoryError, type TombstoneCheckpoint } from './types.js';
@@ -153,5 +160,105 @@ export function verifyTombstoneFreshness(
     if (actualHash !== checkpoint.chainHash) {
       throw new MemoryError('TOMBSTONE_LOG_STALE', 'Tombstone log hash does not match freshness checkpoint', 409);
     }
+  }
+}
+
+export function assertNoForgetLeaks(
+  events: ReadonlyArray<Record<string, unknown>>,
+  memories: ReadonlyArray<Record<string, unknown>>,
+  artifacts: ReadonlyArray<Record<string, unknown>>,
+  tombstones: ReadonlyArray<Record<string, unknown>>
+): void {
+  const tombSet = new Set(tombstones.map((t) => `${t.owner_id}|${t.key_hash}`));
+  for (const ev of events) {
+    if (ev.deleted_at && (ev.body !== null || ev.metadata_json !== null || ev.extensions_json !== null || ev.critical_extensions_json !== null)) {
+      throw new MemoryError('FORGET_LEAK_DETECTED', `Deleted event ${ev.event_id} retains body, metadata_json, or extensions`, 500);
+    }
+  }
+  for (const m of memories) {
+    const tombKey = `${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}`)}`;
+    const revKey = `${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}|r${Number(m.revision)}`)}`;
+    const isForgotten = m.status === 'withdrawn' && (m.value === '[deleted]' || tombSet.has(tombKey) || tombSet.has(revKey));
+    if (isForgotten && (m.value !== '[deleted]' || m.metadata_json !== null || m.extensions_json !== null || m.critical_extensions_json !== null)) {
+      throw new MemoryError('FORGET_LEAK_DETECTED', `Forgotten memory ${m.memory_id}@r${m.revision} retains value, metadata_json, or extensions`, 500);
+    }
+  }
+  for (const art of artifacts) {
+    if (art.deleted_at && (art.extensions_json !== null || art.critical_extensions_json !== null)) {
+      throw new MemoryError('FORGET_LEAK_DETECTED', `Deleted artifact ${art.artifact_id} retains extensions`, 500);
+    }
+  }
+}
+
+export function collectEventArtifactIds(snap: DatabaseSync): Map<string, string[]> {
+  const rows = snap.prepare(
+    `SELECT from_id, to_id FROM relations WHERE from_kind = 'event' AND to_kind = 'artifact' ORDER BY id ASC`
+  ).all() as Array<{ from_id: string; to_id: string }>;
+  const map = new Map<string, string[]>();
+  for (const r of rows) {
+    const list = map.get(r.from_id) ?? [];
+    if (!list.includes(r.to_id)) list.push(r.to_id);
+    map.set(r.from_id, list);
+  }
+  return map;
+}
+
+export function validateArchiveJsonlExtensions(archiveDir: string): void {
+  for (const name of ARCHIVE_JSONL_FILES) {
+    const full = path.join(archiveDir, name);
+    if (!fs.existsSync(full)) continue;
+    const rows = readJsonl<Record<string, unknown>>(full);
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      const ctx = `${name}:${i + 1}`;
+      validateRowExtensions(row, ctx);
+      if (isPlainObject(row.data)) {
+        validateRowExtensions(row.data, `${ctx}.data`);
+      }
+    }
+  }
+}
+
+export function importIdentityRow(store: MemoryCoreStore, row: Record<string, unknown>, idx: number): void {
+  const table = typeof row.table === 'string' ? row.table : '';
+  const data = isPlainObject(row.data) ? row.data : {};
+  const ensureOwner = (ownerId: string, createdAt: string): void => {
+    store.db.prepare('INSERT OR IGNORE INTO owners (owner_id, created_at) VALUES (?, ?)').run(ownerId, createdAt);
+    store.db.prepare('INSERT OR IGNORE INTO owner_seq (owner_id, last_seq) VALUES (?, 0)').run(ownerId);
+    store.db.prepare('INSERT OR IGNORE INTO engine_state (owner_id, indexed_through, extracted_through, engine_status, updated_at) VALUES (?, 0, 0, ?, ?)').run(ownerId, 'ok', createdAt);
+  };
+  if (table === 'owners') {
+    ensureOwner(String(data.owner_id), String(data.created_at));
+  } else if (table === 'sources') {
+    store.db.prepare('INSERT OR IGNORE INTO sources (source_id, owner_id, label, created_at) VALUES (?, ?, ?, ?)')
+      .run(String(data.source_id), String(data.owner_id), (data.label ?? null) as string | null, String(data.created_at));
+  } else if (table === 'works') {
+    store.db.prepare('INSERT OR IGNORE INTO works (work_id, owner_id, alias, title, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(String(data.work_id), String(data.owner_id), String(data.alias), (data.title ?? null) as string | null, String(data.created_at));
+  } else if (table === 'identities' || (!table && typeof row.identity_id === 'string')) {
+    const merged: Record<string, unknown> = { ...data, ...row };
+    const identityId = String(merged.identity_id);
+    const ownerId = String(merged.owner_id);
+    const createdAt = String(merged.created_at ?? new Date().toISOString());
+    const updatedAt = String(merged.updated_at ?? createdAt);
+    const canonicalName = String(merged.canonical_name ?? merged.label ?? identityId);
+    const aliasesJson = typeof merged.aliases_json === 'string'
+      ? merged.aliases_json
+      : JSON.stringify(Array.isArray(merged.aliases) ? merged.aliases : []);
+    const externalRefsJson = typeof merged.external_refs_json === 'string'
+      ? merged.external_refs_json
+      : JSON.stringify(Array.isArray(merged.external_refs) ? merged.external_refs : []);
+    const { extensionsJson, criticalExtensionsJson } = extractExtensionsWithUnknowns(
+      row, IDENTITY_KNOWN_FIELDS, `identities.jsonl:${idx + 1}`, isPlainObject(row.data) ? [row.data] : []
+    );
+    ensureOwner(ownerId, createdAt);
+    store.db.prepare(
+      `INSERT OR REPLACE INTO identities (identity_id, owner_id, kind, canonical_name, status, merged_into_id, aliases_json, external_refs_json, extensions_json, critical_extensions_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      identityId, ownerId, String(merged.kind), canonicalName, String(merged.status ?? 'active'),
+      (merged.merged_into_id ?? null) as string | null, aliasesJson, externalRefsJson,
+      extensionsJson, criticalExtensionsJson, createdAt, updatedAt
+    );
   }
 }
