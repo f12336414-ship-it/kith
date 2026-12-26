@@ -7,6 +7,7 @@ import { applyDiscoveryV16Migration } from './sqlite-v16-schema.js';
 import { applyReliabilityV17Migration } from './sqlite-v17-schema.js';
 import { applyMissionV18Migration, applyMissionV19Migration } from './sqlite-v18-schema.js';
 import { applyMemoryV20Migration } from './sqlite-v20-schema.js';
+import { applyMemoryV22Migration } from './sqlite-v22-schema.js';
 
 interface MigrationContext {
   projectSlug: (name: string) => string;
@@ -20,13 +21,7 @@ interface SqliteMigration {
 }
 
 const MIGRATIONS: SqliteMigration[] = [
-  {
-    version: 1,
-    name: 'initial_schema',
-    apply: (db) => {
-      db.exec(SCHEMA_SQL);
-    },
-  },
+  { version: 1, name: 'initial_schema', apply: (db) => { db.exec(SCHEMA_SQL); } },
   {
     version: 2,
     name: 'scoped_chat_context_and_trigram_fts',
@@ -269,6 +264,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 19, name: 'temp_role_history_unique_dedupe', apply(db) { applyMissionV19Migration(db); } },
   { version: 20, name: 'memory_service_outbox_and_provenance', apply(db) { applyMemoryV20Migration(db); } },
   { version: 21, name: 'drop_legacy_memory_fts_and_docs', apply(db) { db.exec('DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS memory_docs;'); } },
+  { version: 22, name: 'memory_lineage_sensitivity_and_local_constraints', apply(db) { applyMemoryV22Migration(db); } },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

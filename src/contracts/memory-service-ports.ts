@@ -1,11 +1,14 @@
 import type { MemoryActiveConstraintDto } from './memory-constraints.js';
 import type {
-  MemoryClientTelemetrySnapshot,
-  MemoryDaemonHealthDto,
-  MemoryMcpProbeResult,
+  MemoryClientTelemetrySnapshot, MemoryDaemonHealthDto, MemoryMcpProbeResult,
 } from './memory-health-types.js';
-export type { MemoryActiveConstraintDto } from './memory-constraints.js';
+import type {
+  MemoryIngestMode, MemoryLineageFields, MemorySensitivity, MemorySyncLineageState,
+} from './memory-lineage-types.js';
+export * from './memory-constraints.js';
 export * from './memory-health-types.js';
+export * from './memory-lineage-types.js';
+
 export type MemoryOutboxStatus = 'pending' | 'sending' | 'acked' | 'conflict' | 'failed';
 export type MemoryOutboxEntityKind = 'message' | 'task' | 'mission' | 'mission_node' | 'playbook';
 export type MemoryArtifactCategory = 'user_attachment' | 'deliverable' | 'ephemeral_ui';
@@ -50,6 +53,8 @@ export interface MemoryEventBatchItem {
   body: string;
   occurredAt: string;
   occurredTz?: string;
+  sensitivity?: MemorySensitivity;
+  ingestMode?: MemoryIngestMode;
   context?: MemoryOutboxEventContext;
   relations?: MemoryOutboxRelationRef[];
   artifactDigests?: string[];
@@ -61,6 +66,7 @@ export interface MemoryOutboxItem {
   sourceEventId: string;
   entityKind: MemoryOutboxEntityKind;
   entityId: string;
+  sensitivity?: MemorySensitivity;
   payload: MemoryEventBatchItem;
   attachments: MemoryOutboxArtifactRef[];
   status: MemoryOutboxStatus;
@@ -88,6 +94,8 @@ export interface MemoryOutboxRepo {
   getStats(): MemorySyncStats;
   getCursor(key?: string): number;
   setCursor(seq: number, key?: string): void;
+  getLineageState?(key?: string): MemorySyncLineageState;
+  setLineageState?(state: MemorySyncLineageState, key?: string): void;
   hasUnackedForEntity(entityKind: MemoryOutboxEntityKind, entityId: string): boolean;
   setEnabledProvider?(fn: () => boolean): void;
 }
@@ -111,11 +119,21 @@ export interface MemoryAppendResultDto {
   error?: string;
 }
 
-export interface MemorySyncEventsResponse {
+export interface MemorySyncEventsResponse extends MemoryLineageFields {
   ok: boolean;
   committedSeq: number;
   results: MemoryAppendResultDto[];
   artifacts?: Array<{ artifactId: string; digest: string }>;
+}
+
+export interface MemorySyncChangesResponse extends MemoryLineageFields {
+  committedSeq: number;
+  changes: MemoryChangeEvent[];
+}
+
+export interface MemoryActiveConstraintsResponse extends MemoryLineageFields {
+  committedSeq: number;
+  constraints: MemoryActiveConstraintDto[];
 }
 
 export interface MemoryRecallItemDto {
@@ -175,11 +193,17 @@ export interface MemoryServiceClientAuth {
 export interface MemoryServiceClientPort {
   uploadBlob(sha256: string, data: Uint8Array, auth?: MemoryServiceClientAuth): Promise<{ digest: string; bytes: number }>;
   syncEvents(
-    req: { sourceId: string; artifacts?: Array<Omit<MemoryOutboxArtifactRef, 'relPath'>>; events: MemoryEventBatchItem[] },
-    auth?: MemoryServiceClientAuth
+    req: { sourceId: string; artifacts?: Array<Omit<MemoryOutboxArtifactRef, 'relPath'>>; events: MemoryEventBatchItem[]; ingestMode?: MemoryIngestMode },
+    auth?: MemoryServiceClientAuth,
+    opts?: { expectedGenerationId?: string }
   ): Promise<MemorySyncEventsResponse>;
-  listChanges(afterSeq: number, limit?: number, auth?: MemoryServiceClientAuth): Promise<{ committedSeq: number; changes: MemoryChangeEvent[] }>;
-  listActiveConstraints?(auth?: MemoryServiceClientAuth): Promise<{ committedSeq: number; constraints: MemoryActiveConstraintDto[] }>;
+  listChanges(
+    afterSeq: number,
+    limit?: number,
+    auth?: MemoryServiceClientAuth,
+    lineage?: MemoryLineageFields
+  ): Promise<MemorySyncChangesResponse>;
+  listActiveConstraints?(auth?: MemoryServiceClientAuth): Promise<MemoryActiveConstraintsResponse>;
   recall(
     input: { query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean; sidecarBudgetMs?: number },
     auth?: MemoryServiceClientAuth,
@@ -196,13 +220,9 @@ export interface MemoryServiceClientPort {
   reflect(input: { query: string; workHint?: string; maxChars?: number }, auth?: MemoryServiceClientAuth): Promise<MemoryReflectResultDto>;
   correct(
     input: {
-      memoryId: string;
-      expectedRevision: number;
-      value: string;
+      memoryId: string; expectedRevision: number; value: string;
       basis: 'user_explicit' | 'verified_receipt' | 'model_inferred';
-      effectiveFrom: string;
-      retroactive?: boolean;
-      sourceEventIds: string[];
+      effectiveFrom: string; retroactive?: boolean; sourceEventIds: string[];
     },
     auth?: MemoryServiceClientAuth
   ): Promise<unknown>;
@@ -212,10 +232,7 @@ export interface MemoryServiceClientPort {
   ): Promise<unknown>;
   health(auth?: MemoryServiceClientAuth): Promise<MemoryDaemonHealthDto>;
   probeMcp?(auth: MemoryServiceClientAuth, opts?: { timeoutMs?: number }): Promise<MemoryMcpProbeResult>;
-  registerWork?(
-    input: { workId: string; alias: string; title?: string },
-    auth?: MemoryServiceClientAuth
-  ): Promise<{ ok: boolean; workId: string; alias: string }>;
+  registerWork?(input: { workId: string; alias: string; title?: string }, auth?: MemoryServiceClientAuth): Promise<{ ok: boolean; workId: string; alias: string }>;
   getTelemetry?(): MemoryClientTelemetrySnapshot;
 }
 
@@ -224,74 +241,30 @@ export type PlaybookTransitionType =
   | 'superseded' | 'deleted' | 'pinned' | 'unpinned' | 'feedback';
 
 export interface PlaybookTransitionEvent {
-  lessonId: string;
-  version: number;
-  transition: PlaybookTransitionType;
-  scope: string;
-  kind: string;
-  status: string;
-  niche: string;
-  summary: string;
-  detail: string;
-  sourceTaskId?: string;
-  supersededBy?: string;
-  pinned: boolean;
-  trials: number;
-  wins: number;
-  fails: number;
-  avoidWhen?: string;
-  outcome?: 'win' | 'fail' | 'neutral';
-  note?: string;
+  lessonId: string; version: number; transition: PlaybookTransitionType; scope: string; kind: string; status: string;
+  niche: string; summary: string; detail: string; sourceTaskId?: string; supersededBy?: string; pinned: boolean;
+  trials: number; wins: number; fails: number; avoidWhen?: string; outcome?: 'win' | 'fail' | 'neutral'; note?: string;
   occurredAt: string;
 }
 
 export interface MemoryProxyToolHandlers {
   memoryRecall?: (input: {
-    query: string;
-    workHint?: string;
-    asOf?: string;
-    knownAt?: string;
-    limit?: number;
-    maxChars?: number;
-    includePlaybookHistory?: boolean;
+    query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean;
   }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
   memoryTimeline?: (input: {
-    workHint?: string;
-    conversationId?: string;
-    fromIso?: string;
-    toIso?: string;
-    order?: 'asc' | 'desc';
-    limit?: number;
-    cursor?: string;
-    includePlaybookHistory?: boolean;
+    workHint?: string; conversationId?: string; fromIso?: string; toIso?: string; order?: 'asc' | 'desc'; limit?: number; cursor?: string; includePlaybookHistory?: boolean;
   }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
   memorySource?: (input: {
-    targetKind: 'event' | 'memory' | 'artifact';
-    targetId: string;
-    offset?: number;
-    maxChars?: number;
+    targetKind: 'event' | 'memory' | 'artifact'; targetId: string; offset?: number; maxChars?: number;
   }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
   memoryReflect?: (input: {
-    query: string;
-    workHint?: string;
-    asOf?: string;
-    knownAt?: string;
-    limit?: number;
-    maxChars?: number;
+    query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number;
   }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
   memoryCorrect?: (input: {
-    memoryId: string;
-    expectedRevision: number;
-    value: string;
-    basis?: 'user_explicit' | 'verified_receipt' | 'model_inferred';
-    effectiveFrom?: string;
-    retroactive?: boolean;
-    sourceEventIds?: string[];
+    memoryId: string; expectedRevision: number; value: string; basis?: 'user_explicit' | 'verified_receipt' | 'model_inferred';
+    effectiveFrom?: string; retroactive?: boolean; sourceEventIds?: string[];
   }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
   memoryForget?: (input: {
-    targetKind: 'event' | 'memory' | 'artifact';
-    targetId: string;
-    operationId: string;
-    reason?: string;
+    targetKind: 'event' | 'memory' | 'artifact'; targetId: string; operationId: string; reason?: string;
   }, context?: import('./runtime-ports.js').ToolExecutionContext) => Promise<unknown>;
 }

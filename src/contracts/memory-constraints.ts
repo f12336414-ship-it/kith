@@ -42,4 +42,33 @@ export interface MemoryConstraintCheckResult {
   decision: 'deny' | 'ask';
   constraint: MemoryActiveConstraintDto;
   reason: string;
+  source?: 'local' | 'remote' | 'resyncing';
+}
+
+export type LocalExecutionConstraintEffect = 'forbid' | 'ask';
+
+export interface LocalExecutionConstraint {
+  id: string;
+  scopeKey: string;
+  actionKey: string;
+  effect: LocalExecutionConstraintEffect;
+  sourceText: string;
+  createdAt: string;
+  revokedAt?: string;
+}
+
+export interface LocalExecutionConstraintInput {
+  id?: string;
+  scopeKey: string;
+  actionKey: string;
+  effect: LocalExecutionConstraintEffect;
+  sourceText: string;
+  createdAt?: string;
+}
+
+export interface LocalExecutionConstraintRepo {
+  upsert(input: LocalExecutionConstraintInput): LocalExecutionConstraint;
+  listActive(): LocalExecutionConstraint[];
+  listAll(includeRevoked?: boolean): LocalExecutionConstraint[];
+  revoke(id: string, revokedAt?: string): boolean;
 }

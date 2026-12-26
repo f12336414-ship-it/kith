@@ -126,10 +126,13 @@ async function bootstrap(): Promise<void> {
     workstreams,
     findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null,
   });
-  let invalidateChatScope: ((scopeId: string) => void) | undefined, isChatBusy = () => false, getActiveTurnMessageId: () => string | undefined = () => undefined;
+  let invalidateChatScope: ((scopeId: string) => void) | undefined, isChatBusy = () => false, getActiveTurnMessageId: () => string | undefined = () => undefined, clearPermissionGrants: (() => void) | undefined;
   const resolveWorkId = (slug: string) => storage.workstreams.getBySlug(slug)?.workId;
   const memoryService = createMemoryServiceWiring({
     getSettings: () => settings.get().memoryService, secrets, outbox: storage.outbox, artifacts: storage.artifacts,
+    localConstraints: storage.localConstraints, listKnownWorkstreams: () => storage.workstreams.list(),
+    onClearPermissionGrants: () => clearPermissionGrants?.(),
+    onGenerationChange: () => { eventBus.emit('memory.updated', { target: 'restore', detail: 'memory generation changed' }); },
     onRemoteChange: () => { eventBus.emit('memory.updated', { target: 'restore', detail: 'remote memory change' }); },
     onError: (err) => console.warn('[kith] Memory sync error:', redactSecrets(err instanceof Error ? err.message : String(err))),
   });
@@ -145,6 +148,7 @@ async function bootstrap(): Promise<void> {
       checkMemoryConstraint: i => memoryService.constraintGuard?.checkAction(i) ?? null,
       refreshMemoryConstraints: memoryService.constraintGuard ? () => memoryService.constraintGuard!.refresh() : undefined },
   );
+  clearPermissionGrants = () => approvalGate.clearGrants();
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
   const missions = new MissionOrchestrator({ workspaceDir: WORKSPACE_DIR, missionRepo: storage.missions, tasks, cancelTask: (id, caller) => taskLane.cancelTask(id, caller), workstreams: storage.workstreams, messageRepo: storage.messages, proactive, eventBus, schedulerControl: storage.schedulerControl, readArtifact: (p) => storage.maintenance.readArtifact(p), ackTaskDelivery: (id) => storage.tasks.ackDelivery(id), invalidateChatScope: (s) => invalidateChatScope?.(s), ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }) });
@@ -194,6 +198,7 @@ async function bootstrap(): Promise<void> {
     getPersona: () => settings.get().persona,
     resolveDiscoveryHint: (t, s) => (s === 'main' ? discovery.resolveChatContext(t) : undefined),
     memoryRecall: memoryService.recallBridge, resolveWorkId,
+    onVerifiedUserMessage: ({ text, scopeId }) => memoryService.localConstraints?.captureFromVerifiedUserTurn(text, { scopeId }),
     onChatFailover: (p, r, s) => models.reportConnectionLimit(p.connectionId, r, s, false, 'chat'),
   });
   invalidateChatScope = (s) => chatLane.invalidateScope(s); isChatBusy = () => chatLane.getStatus().busy;

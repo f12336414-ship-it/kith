@@ -153,6 +153,11 @@ export class TaskApprovalGate {
     return this.queue.resolve(id, decision, reason, grant);
   }
 
+  clearGrants(taskId?: string): void {
+    this.tickets.clear(taskId);
+    this.session.clear(taskId);
+  }
+
   cancelForTask(taskId: string): void {
     this.tickets.clear(taskId);
     this.session.clear(taskId);

@@ -1,3 +1,4 @@
+import type { MemorySensitivity } from './memory-lineage-types.js';
 import type { ModelPin } from './model-types.js';
 import type { TaskCapabilityCeiling, TaskTrustedOrigin } from './task-control-types.js';
 export type ChatRole = 'user' | 'assistant' | 'system';
@@ -12,6 +13,7 @@ export interface ChatMessage {
   content: string;
   artifactPath?: string;
   turnId?: string;
+  sensitivity?: MemorySensitivity;
   createdAt: string;
 }
 

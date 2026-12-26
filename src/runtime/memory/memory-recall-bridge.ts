@@ -124,17 +124,16 @@ export class MemoryRecallBridge {
   private readonly client: MemoryRecallClientLike;
   private readonly getSettings: () => MemoryServiceSettings;
   private readonly sessions = new Map<string, SessionInjectState>();
+  private cacheGeneration = 0;
 
   constructor(deps: { client: MemoryRecallClientLike; getSettings: () => MemoryServiceSettings }) {
     this.client = deps.client;
     this.getSettings = deps.getSettings;
   }
 
-  clearSession(sessionId: string): void {
-    this.sessions.delete(sessionId);
-  }
-
+  clearSession(sessionId: string): void { this.sessions.delete(sessionId); }
   clearAll(): void {
+    this.cacheGeneration += 1;
     this.sessions.clear();
   }
 
@@ -152,6 +151,7 @@ export class MemoryRecallBridge {
     const query = req.query.trim();
     if (!query) return null;
 
+    const startGen = this.cacheGeneration;
     const timeoutMs = Math.max(settings.primaryTimeoutMs, settings.semanticTimeoutMs);
     const sidecarBudgetMs = computeSidecarBudgetMs(settings.primaryTimeoutMs, timeoutMs);
     const response = await runWithTimeout(
@@ -168,7 +168,7 @@ export class MemoryRecallBridge {
       ),
       timeoutMs,
     );
-    if (!response) return null;
+    if (!response || this.cacheGeneration !== startGen) return null;
 
     const trackAcp = Boolean(req.isAcpEngine && req.isWarmSession);
     const state = trackAcp ? this.ensureSession(req.sessionId) : undefined;

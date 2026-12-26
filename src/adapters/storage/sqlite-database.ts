@@ -6,7 +6,7 @@ import type {
   ExternalActionRepo, MaintenancePort, MemoryIndexRepo, MessageRepo, MissionRepo, MonitorPlanRepo, ProactiveRepo,
   ResourceLockRepo, SchedulerControlRepo, TaskRepo, UsageRepo, WorkstreamRepo, WorkstreamScheduleRepo,
 } from '../../contracts/ports.js';
-import type { MemoryOutboxRepo } from '../../contracts/memory-service-ports.js';
+import type { LocalExecutionConstraintRepo, MemoryOutboxRepo } from '../../contracts/memory-service-ports.js';
 import { SqliteArchive } from './sqlite-archive.js';
 import { SqliteActionStore } from './sqlite-action-store.js';
 import { SqliteArtifactStore, readDbStats } from './sqlite-artifacts.js';
@@ -17,6 +17,7 @@ import { SqliteEventStore } from './sqlite-event-store.js';
 import { SqliteEvolutionStore } from './sqlite-evolution-store.js';
 import { SqliteMemoryStore } from './sqlite-memory-store.js';
 import { SqliteMemoryOutbox } from './sqlite-memory-outbox.js';
+import { SqliteLocalConstraints } from './sqlite-local-constraints.js';
 import { SqliteMonitorStore } from './sqlite-monitor-store.js';
 import { getSchemaVersion, runSqliteMigrations } from './sqlite-migrations.js';
 import { SqliteProactiveStore } from './sqlite-proactive-store.js';
@@ -48,6 +49,7 @@ export interface SqliteStorageBundle {
   discovery: DiscoveryRepo;
   missions: MissionRepo;
   outbox: MemoryOutboxRepo;
+  localConstraints: LocalExecutionConstraintRepo;
   artifacts: ArtifactStorePort;
   archive: ArchivePort;
   maintenance: MaintenancePort;
@@ -127,6 +129,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     tasks: new SqliteTaskStore(db, (scope, key) => archive.findCompleted(scope, key), workspaceDir),
     memory: new SqliteMemoryStore(db),
     outbox: new SqliteMemoryOutbox(db, workspaceDir),
+    localConstraints: new SqliteLocalConstraints(db),
     usage: new SqliteUsageStore(db),
     approvals: runtimeStore, journal,
     actions: new SqliteActionStore(db),

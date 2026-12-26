@@ -1,3 +1,5 @@
+import type { MemoryLineageFields } from './memory-lineage-types.js';
+
 export interface MemoryRoleTelemetry {
   ok: boolean;
   toolCount?: number;
@@ -59,7 +61,7 @@ export interface MemoryClientTelemetrySnapshot {
   };
 }
 
-export interface MemoryDaemonHealthDto {
+export interface MemoryDaemonHealthDto extends MemoryLineageFields {
   ok: boolean;
   committedSeq: number;
   indexedThrough?: number;

@@ -1,9 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
-import type {
-  MemoryEventBatchItem, MemoryOutboxArtifactRef, MemoryOutboxEntityKind,
-  MemoryOutboxItem, MemoryOutboxRepo, MemoryOutboxStatus, MemorySyncStats,
-  PlaybookTransitionEvent, PlaybookTransitionType,
+import {
+  normalizeMemorySensitivity, type MemoryEventBatchItem, type MemoryOutboxArtifactRef, type MemoryOutboxEntityKind,
+  type MemoryOutboxItem, type MemoryOutboxRepo, type MemoryOutboxStatus, type MemorySensitivity,
+  type MemorySyncLineageState, type MemorySyncStats, type PlaybookTransitionEvent, type PlaybookTransitionType,
 } from '../../contracts/memory-service-ports.js';
 import type { MissionNodeRecord, MissionRecord } from '../../contracts/mission-types.js';
 import type { ChatMessage, LessonRecord, TaskRecord } from '../../contracts/types.js';
@@ -38,10 +38,12 @@ function insertOutboxInTx(
   createdAt = new Date().toISOString()
 ): void {
   if (!isOutboxCaptureEnabled(db)) return;
+  const sensitivity: MemorySensitivity = normalizeMemorySensitivity(payload.sensitivity) ?? 'private';
+  const enrichedPayload: MemoryEventBatchItem = { ...payload, sensitivity };
   db.prepare(
-    `INSERT OR IGNORE INTO memory_outbox (source_event_id, entity_kind, entity_id, payload_json, attachments_json, status, attempts, last_error, next_retry_at, created_at, acked_at)
-     VALUES (?, ?, ?, ?, ?, 'pending', 0, NULL, NULL, ?, NULL)`
-  ).run(payload.sourceEventId, entityKind, entityId, JSON.stringify(payload), JSON.stringify(attachments), createdAt);
+    `INSERT OR IGNORE INTO memory_outbox (source_event_id, entity_kind, entity_id, payload_json, attachments_json, status, attempts, last_error, next_retry_at, created_at, acked_at, sensitivity)
+     VALUES (?, ?, ?, ?, ?, 'pending', 0, NULL, NULL, ?, NULL, ?)`
+  ).run(payload.sourceEventId, entityKind, entityId, JSON.stringify(enrichedPayload), JSON.stringify(attachments), createdAt, sensitivity);
 }
 
 export function scrubAckedPayloadJson(raw: string): string {
@@ -52,6 +54,7 @@ export function scrubAckedPayloadJson(raw: string): string {
       kind: p.kind,
       actor: p.actor,
       occurredAt: p.occurredAt,
+      ...(typeof p.sensitivity === 'string' ? { sensitivity: p.sensitivity } : {}),
       scrubbed: true,
     });
   } catch {
@@ -63,6 +66,7 @@ export function enqueueMessageOutboxInTx(db: DatabaseSync, message: ChatMessage,
   if (!isOutboxCaptureEnabled(db)) return;
   const scopeId = message.scopeId?.trim() || 'main';
   const workId = resolveWorkIdInTx(db, scopeId);
+  const sensitivity: MemorySensitivity = normalizeMemorySensitivity(message.sensitivity) ?? 'private';
   const attachments = extractArtifactRefs(workspaceDir, {
     artifactPath: message.artifactPath,
     text: message.content,
@@ -70,7 +74,7 @@ export function enqueueMessageOutboxInTx(db: DatabaseSync, message: ChatMessage,
   });
   insertOutboxInTx(db, 'message', message.id, {
     sourceEventId: `message:${message.id}`, kind: `chat.${message.role}`, actor: message.role,
-    body: message.content, occurredAt: message.createdAt,
+    body: message.content, occurredAt: message.createdAt, sensitivity,
     context: {
       conversationId: message.sessionId, originScope: scopeId, originMessageId: message.id,
       ...(message.turnId ? { turnId: message.turnId } : {}), ...(workId ? { workId } : {}),
@@ -170,9 +174,12 @@ export function enqueuePlaybookOutboxInTx(
 }
 
 function mapOutboxRow(r: Record<string, unknown>): MemoryOutboxItem {
+  const parsed = JSON.parse(String(r.payload_json)) as MemoryEventBatchItem;
+  const sensitivity: MemorySensitivity = normalizeMemorySensitivity(r.sensitivity) ?? normalizeMemorySensitivity(parsed.sensitivity) ?? 'private';
+  const payload: MemoryEventBatchItem = { ...parsed, sensitivity };
   return {
     id: Number(r.id), sourceEventId: String(r.source_event_id), entityKind: String(r.entity_kind) as MemoryOutboxEntityKind,
-    entityId: String(r.entity_id), payload: JSON.parse(String(r.payload_json)) as MemoryEventBatchItem,
+    entityId: String(r.entity_id), sensitivity, payload,
     attachments: JSON.parse(String(r.attachments_json ?? '[]')) as MemoryOutboxArtifactRef[],
     status: String(r.status) as MemoryOutboxStatus, attempts: Number(r.attempts ?? 0),
     lastError: typeof r.last_error === 'string' ? r.last_error : undefined,
@@ -255,6 +262,29 @@ export class SqliteMemoryOutbox implements MemoryOutboxRepo {
   setCursor(seq: number, key = DEFAULT_CURSOR_KEY): void {
     this.db.prepare('INSERT INTO memory_sync_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run(key, String(Math.max(0, Math.trunc(seq))));
+  }
+
+  getLineageState(key = DEFAULT_CURSOR_KEY): MemorySyncLineageState {
+    const row = this.db.prepare('SELECT value, dataset_id, epoch, generation_id FROM memory_sync_state WHERE key = ?')
+      .get(key) as { value?: unknown; dataset_id?: unknown; epoch?: unknown; generation_id?: unknown } | undefined;
+    const parsedSeq = Number(row?.value ?? 0);
+    const cursorSeq = Number.isFinite(parsedSeq) && parsedSeq > 0 ? Math.trunc(parsedSeq) : 0;
+    const epochNum = Number(row?.epoch);
+    return {
+      cursorSeq,
+      ...(typeof row?.dataset_id === 'string' && row.dataset_id.trim() ? { datasetId: row.dataset_id.trim() } : {}),
+      ...(Number.isSafeInteger(epochNum) && epochNum >= 1 ? { epoch: epochNum } : {}),
+      ...(typeof row?.generation_id === 'string' && row.generation_id.trim() ? { generationId: row.generation_id.trim() } : {}),
+    };
+  }
+
+  setLineageState(state: MemorySyncLineageState, key = DEFAULT_CURSOR_KEY): void {
+    const cursorSeq = Math.max(0, Math.trunc(state.cursorSeq));
+    const epoch = typeof state.epoch === 'number' && Number.isSafeInteger(state.epoch) && state.epoch >= 1 ? state.epoch : null;
+    this.db.prepare(
+      `INSERT INTO memory_sync_state (key, value, dataset_id, epoch, generation_id) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, dataset_id = excluded.dataset_id, epoch = excluded.epoch, generation_id = excluded.generation_id`
+    ).run(key, String(cursorSeq), state.datasetId?.trim() || null, epoch, state.generationId?.trim() || null);
   }
 
   hasUnackedForEntity(entityKind: MemoryOutboxEntityKind, entityId: string): boolean {

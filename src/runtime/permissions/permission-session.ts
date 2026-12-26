@@ -90,10 +90,12 @@ export class PermissionSession {
         rawInput: req.rawInput,
       });
       if (hit?.decision === 'deny') {
-        return { ...v, decision: 'deny' as const, source: '长期记忆约束', reason: hit.reason, detail: hit.reason };
+        const src = hit.source === 'local' ? '本地执行策略' : '长期记忆约束';
+        return { ...v, decision: 'deny' as const, source: src, reason: hit.reason, detail: hit.reason };
       }
-      if (hit?.decision === 'ask' && v.decision === 'allow') {
-        return { ...v, decision: 'ask' as const, source: '长期记忆约束', reason: hit.reason, detail: hit.reason };
+      if (hit?.decision === 'ask' && (v.decision === 'allow' || v.decision === 'ask')) {
+        const src = hit.source === 'local' ? '本地执行策略' : '长期记忆约束';
+        return { ...v, decision: 'ask' as const, source: src, reason: hit.reason, detail: hit.reason };
       }
     }
     return v;
@@ -102,8 +104,8 @@ export class PermissionSession {
   grantCallback(task: TaskRecord, v: PermissionVerdict, stillValid: () => boolean) {
     const snapshot = stableJson(this.policy());
     return (duration: 'task' | 'scope') => {
-      if (v.source === '长期记忆约束') {
-        throw new ApprovalConfigError('长期记忆约束不可通过扩大授权绕过，请修订或撤销该约束。');
+      if (v.source === '长期记忆约束' || v.source === '本地执行策略') {
+        throw new ApprovalConfigError('执行约束不可通过扩大授权绕过，请先显式撤销或修订该约束。');
       }
       const policy = this.policy();
       if (!canReuse(v.facts, v.rule) || snapshot !== stableJson(policy) || !stillValid()) {

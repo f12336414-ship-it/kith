@@ -45,6 +45,7 @@ export interface ChatLaneDeps {
   resolveDiscoveryHint?: (userText: string, scopeId: string) => string | undefined;
   memoryRecall?: Pick<MemoryRecallBridge, 'recallForChatTurn' | 'clearSession' | 'clearAll'>;
   resolveWorkId?: (slug: string) => string | undefined;
+  onVerifiedUserMessage?: (input: { text: string; scopeId: string; messageId: string }) => void;
   onChatFailover?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;
 }
 
@@ -186,6 +187,7 @@ export class ChatLane {
       const discoveryHint = !systemTrigger ? this.deps.resolveDiscoveryHint?.(cleanInput, scopeId) : undefined;
       const turnInput = discoveryHint ? `${cleanInput}${promptSuffix}\n\n${discoveryHint}` : `${cleanInput}${promptSuffix}`;
       const recordContent = systemTrigger ? (historyContent || cleanInput.slice(0, 200)) : `${cleanInput}${historySuffix}`;
+      if (!systemTrigger && !taskId) this.deps.onVerifiedUserMessage?.({ text: cleanInput, scopeId, messageId: userMsgId });
       if (!this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, turnId, createdAt: new Date().toISOString() });
 
       const ctxStartMs = Date.now();

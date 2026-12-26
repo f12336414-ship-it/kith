@@ -30,7 +30,7 @@ test('fresh DB and migrated legacy v20 DB have no memory_fts or memory_docs whil
   const freshDbPath = path.join(freshDir, 'kith.db');
   const fresh = createSqliteStorage(freshDbPath, freshDir);
   assert.equal(fresh.getSchemaVersion(), LATEST_SCHEMA_VERSION);
-  assert.equal(LATEST_SCHEMA_VERSION, 21);
+  assert.ok(LATEST_SCHEMA_VERSION >= 22);
   // Maintenance succeeds without deleted memory_fts.
   const maint = fresh.maintenance.runMaintenance();
   assert.equal(maint.optimized, true);
@@ -58,7 +58,7 @@ test('fresh DB and migrated legacy v20 DB have no memory_fts or memory_docs whil
   legacyRaw.close();
 
   const migrated = createSqliteStorage(migDbPath, migDir);
-  assert.equal(migrated.getSchemaVersion(), 21);
+  assert.equal(migrated.getSchemaVersion(), LATEST_SCHEMA_VERSION);
   const kept = migrated.memory.getLessonById('lesson_keep_1');
   assert.ok(kept);
   assert.equal(kept.summary, 'Keep me');

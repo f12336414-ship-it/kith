@@ -134,14 +134,14 @@ function normalizedPlatformFor(raw?: string): string | undefined {
   return low;
 }
 
-function scopeTokenMatch(candidate: string, scopeId: string, workId?: string, platform?: string): boolean {
+export function scopeTokenMatch(candidate: string, scopeId: string, workId?: string, platform?: string): boolean {
   const c = candidate.trim().toLowerCase();
   if (!c) return false;
   const s = scopeId.trim().toLowerCase();
   const w = workId?.trim().toLowerCase();
   const slug = s.startsWith('ws:') ? s.slice(3) : '';
   if (c === s || (w && c === w) || (slug && c === slug)) return true;
-  const plat = normalizedPlatformFor(platform);
+  const plat = normalizedPlatformFor(platform) ?? normalizedPlatformFor(slug);
   if (plat) {
     const exact = PLATFORM_EXACT_MATCHERS[plat];
     if (exact ? exact.test(c) : (c === plat || c === `ws:${plat}-ops` || c === `${plat}-ops`)) return true;
@@ -191,4 +191,33 @@ export function constraintMatchesCategories(
   if (categories.length === 0) return false;
   if (cst.actionCategory !== 'general') return categories.includes(cst.actionCategory);
   return categories.some((cat) => cat !== 'general' && CATEGORY_KEYWORD_RE[cat].test(cst.summary));
+}
+
+export function localConstraintAppliesToScope(
+  scopeKey: string,
+  scopeId: string,
+  workId?: string,
+  platform?: string,
+): boolean {
+  const clean = scopeKey.trim().toLowerCase();
+  if (!clean || clean === 'global') return true;
+  if (clean.startsWith('global!')) {
+    const excluded = clean.slice(7).split(',').map((s) => s.trim()).filter(Boolean);
+    return !excluded.some((ex) => scopeTokenMatch(ex, scopeId, workId, platform));
+  }
+  return scopeTokenMatch(clean, scopeId, workId, platform);
+}
+
+export function localConstraintMatchesAction(
+  actionKey: string,
+  rule: string,
+  categories: readonly MemoryConstraintActionCategory[],
+  sourceText: string,
+): boolean {
+  const key = actionKey.trim().toLowerCase();
+  if (!key) return false;
+  if (key === rule.trim().toLowerCase()) return true;
+  if (categories.length === 0) return false;
+  if (key !== 'general') return categories.includes(key as MemoryConstraintActionCategory);
+  return categories.some((cat) => cat !== 'general' && CATEGORY_KEYWORD_RE[cat].test(sourceText));
 }

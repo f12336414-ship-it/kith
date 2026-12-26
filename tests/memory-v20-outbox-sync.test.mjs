@@ -63,7 +63,7 @@ test('v19 -> v20 migration preserves rows, backfills work_id, initializes lesson
       VALUES (?, 'main', 'Old rule', 'Keep simple', 3, ?, ?)`).run('l_old', now, now);
 
     assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }, 20), 20);
-    assert.equal(LATEST_SCHEMA_VERSION, 21);
+    assert.ok(LATEST_SCHEMA_VERSION >= 22);
 
     const wsRows = raw.prepare('SELECT slug, work_id FROM workstreams ORDER BY slug').all();
     assert.equal(wsRows.length, 2);
@@ -79,14 +79,15 @@ test('v19 -> v20 migration preserves rows, backfills work_id, initializes lesson
     assert.equal(task.origin_message_id, null);
 
     // Upgrade v20 -> v21 drops legacy memory_fts and memory_docs while preserving lessons.
-    assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }), 21);
+    assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }, 21), 21);
     const legacyTables = raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('memory_docs', 'memory_fts')").all();
     assert.equal(legacyTables.length, 0);
     const lessonAfterV21 = raw.prepare('SELECT id, version FROM lessons WHERE id = ?').get('l_old');
     assert.equal(lessonAfterV21.version, 1);
 
-    // Idempotent re-run
-    assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }), 21);
+    // Full upgrade to latest & idempotent re-run
+    assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }), LATEST_SCHEMA_VERSION);
+    assert.equal(runSqliteMigrations(raw, { projectSlug: (s) => s.toLowerCase() }), LATEST_SCHEMA_VERSION);
     raw.close();
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -422,6 +423,7 @@ test('MemorySyncWorker end-to-end HTTP sync with live kith-memory-service server
         actor: 'user',
         body: `hello e2e [ok](/api/artifacts?path=${encodeURIComponent(deliverableRel)}) [qr](/api/artifacts?path=${encodeURIComponent(qrRel)})`,
         occurredAt: '2026-01-05T10:00:00.000Z',
+        sensitivity: 'private',
         context: { conversationId: 's_e2e', originScope: 'main', originMessageId: 'm_e2e_1', turnId: 'turn_e2e', workId: 'main' },
       }],
     });
