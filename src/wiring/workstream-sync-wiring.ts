@@ -3,7 +3,7 @@ import type { EventBusPort } from '../contracts/events.js';
 import type { SecretsPort, SettingsPort, WorkstreamRepo } from '../contracts/ports.js';
 import type { DoctorCheckItem } from '../contracts/settings-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
-import { auditApprovalPolicy } from '../runtime/permission-audit.js';
+import { auditApprovalPolicy } from '../runtime/permissions/permission-audit.js';
 import type { MemoryServiceWiring } from './memory-wiring.js';
 
 export interface WorkstreamSyncWiringDeps {

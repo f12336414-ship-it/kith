@@ -10,12 +10,12 @@ import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskCompletionCoordinator } from '../dist/runtime/task-completion-coordinator.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
-import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
-import { pendingScopeActions } from '../dist/runtime/workstream-recovery.js';
+import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
+import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
+import { pendingScopeActions } from '../dist/runtime/workstreams/workstream-recovery.js';
 import { classifyWorkerMood } from '../web/work-view-model.js';
 
 function withTempDir(fn) {

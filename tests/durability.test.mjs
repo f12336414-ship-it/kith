@@ -9,12 +9,12 @@ import { acquireWorkspaceLease, createSqliteStorage } from '../dist/adapters/sto
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EvolutionService } from '../dist/domain/evolution/evolution-service.js';
-import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
-import { ChatSessionPool } from '../dist/runtime/chat-session-pool.js';
-import { ChatLane } from '../dist/runtime/chat-lane.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
+import { ChatSessionPool } from '../dist/runtime/sessions/chat-session-pool.js';
+import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/task-completion-coordinator.js';
+import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/tasks/task-completion-coordinator.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import { AuthService } from '../dist/runtime/auth-service.js';
 import { ModelProviderEngine } from '../dist/adapters/engines/llm/model-provider-engine.js';
@@ -320,7 +320,7 @@ test('L2 publication never replaces a verified script on test failure or changed
 });
 
 test('A failed credential write keeps the waiter and request intact and rolls back earlier fields', async () => {
-  const { LoginPromptManager } = await import('../dist/runtime/login-prompt-manager.js');
+  const { LoginPromptManager } = await import('../dist/runtime/sessions/login-prompt-manager.js');
   const secrets = new Map();
   let simulateFailure = true;
   const prompts = new LoginPromptManager({

@@ -11,14 +11,14 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { LATEST_SCHEMA_VERSION } from '../dist/adapters/storage/sqlite-migrations.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { ExternalActionGuard, computeExternalActionHash } from '../dist/runtime/external-action-guard.js';
+import { ExternalActionGuard, computeExternalActionHash } from '../dist/runtime/tasks/external-action-guard.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import {
   DEFAULT_CHAT_INTERNAL_TOOLS,
   decideTaskPermission,
   isL0ChatPermissionAllowed,
-} from '../dist/runtime/permission-policy.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+} from '../dist/runtime/permissions/permission-policy.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-action-guard-'));

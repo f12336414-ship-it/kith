@@ -8,15 +8,15 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { LoginPromptManager } from '../dist/runtime/login-prompt-manager.js';
+import { LoginPromptManager } from '../dist/runtime/sessions/login-prompt-manager.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { matchesLoginWait } from '../dist/runtime/workstream-recovery.js';
-import { reserveRule } from '../dist/runtime/permission-target.js';
-import { taskLimits } from '../dist/runtime/permission-session.js';
-import { WorkerStallWatchdog } from '../dist/runtime/worker-stall-watchdog.js';
-import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { matchesLoginWait } from '../dist/runtime/workstreams/workstream-recovery.js';
+import { reserveRule } from '../dist/runtime/permissions/permission-target.js';
+import { taskLimits } from '../dist/runtime/permissions/permission-session.js';
+import { WorkerStallWatchdog } from '../dist/runtime/tasks/worker-stall-watchdog.js';
+import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-loginsync-'));

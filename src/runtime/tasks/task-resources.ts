@@ -1,0 +1,114 @@
+import { desktopTag } from '../../contracts/runtime-types.js';
+import { taskLimits } from '../permissions/permission-session.js';
+import { profileName } from '../../contracts/browser-profiles.js';
+import type { ExternalMcpConfig } from '../../contracts/runtime-types.js';
+import type { ExternalMcpPort } from '../../contracts/ports.js';
+import type { TaskRecord } from '../../contracts/types.js';
+import { browserTag, webPlatform } from '../workstreams/platform-catalog.js';
+
+function resolveTaskMcpTags(task: TaskRecord, payload: Record<string, unknown>): string[] | undefined {
+  if (Array.isArray(payload.mcpTags)) return payload.mcpTags.filter((s): s is string => typeof s === 'string');
+  if (task.kind === 'diagnostics' || task.kind === 'email') {
+    if (!webPlatform(task.title) && !/登录|发帖|发布/.test(task.title)) return [];
+  }
+  return undefined;
+}
+
+const isShared = (c: ExternalMcpConfig) => !c.tags.some(t => t.startsWith('browser:') && t !== 'browser:default');
+const canAssign = (c: ExternalMcpConfig) => isShared(c) && c.transport === 'stdio' && c.env?.BU_CDP_URL &&
+  !c.env?.BU_CDP_WS && !c.envSecrets?.BU_CDP_WS && !c.envSecrets?.BU_CDP_URL;
+
+export function browserForProfile(configs: ExternalMcpConfig[], profile?: string) {
+  const name = profileName(profile || '');
+  if (name === 'none') return [];
+  const available = configs.filter(c => c.enabled && c.allowedLanes.includes('task') && c.tags.some(browserTag));
+  if (!name) return available.filter(isShared);
+  const dedicated = available.filter(c => c.tags.includes('browser:' + name));
+  return dedicated.length ? dedicated : available.filter(canAssign).slice(0, 1);
+}
+
+type Servers = ReturnType<ExternalMcpPort['getServersForLane']>;
+export type Mounts = { servers: Servers; desktopServers?: string[]; managedBrowser?: { name: string; server: string }; browserCdpUrl?: string };
+
+export function resolveTaskBrowserCdpUrl(mounts: Mounts): string | undefined {
+  for (const server of mounts.servers) {
+    if (!('env' in server) || !Array.isArray(server.env)) continue;
+    const found = server.env.find((v) => v.name === 'BU_CDP_URL' && /^https?:\/\//i.test(v.value));
+    if (found) return found.value.replace(/\/+$/, '');
+  }
+  return mounts.browserCdpUrl ? mounts.browserCdpUrl.replace(/\/+$/, '') : undefined;
+}
+
+export async function connectBrowser(mounts: Mounts, launch?: (profile: string) => Promise<string>) {
+  const managed = mounts.managedBrowser;
+  if (!managed) return;
+  const server = mounts.servers.find(s => s.name === managed.server);
+  const variable = server && 'env' in server && server.env?.find(v => v.name === 'BU_CDP_URL');
+  if (!variable || !launch) throw new Error('无法连接独立浏览器档案');
+  const endpoint = await launch(managed.name);
+  variable.value = endpoint;
+  if ('env' in server && server.env) {
+    // browser-use may otherwise reuse a daemon which is still attached to the shared Chrome.
+    const name = 'kith-' + managed.name;
+    const existing = server.env.find(v => v.name === 'BH_RUNTIME_DIR');
+    server.env = server.env.filter(v => !['BH_RUNTIME_DIR', 'BU_NAME', 'BU_CDP_WS'].includes(v.name));
+    server.env.push({ name: 'BU_NAME', value: name });
+    if (existing) server.env.push({ name: 'BH_RUNTIME_DIR', value: existing.value + '-' + name });
+  }
+}
+
+export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts & { keys: string[] } {
+  const payload = JSON.parse(task.payloadJson);
+  const keys = new Set(task.resourceKeys?.length ? task.resourceKeys : task.queueProfile === 'heavy' ? ['gpu:default'] : []);
+  const tags = resolveTaskMcpTags(task, payload);
+  if (task.kind === 'system-sandbox' || task.capabilityCeiling?.ephemeralWorker === true || typeof payload.sandboxCommand === 'string' ||
+    payload._model?.builtInOnly || tags?.length === 0) {
+    return { keys: [...keys].sort(), servers: [] };
+  }
+  // Resolve credentials, server names and lock keys against the same configuration snapshot.
+  const requested = tags?.find(t => t.startsWith('browser:'))?.slice(8);
+  const profile = profileName(payload._model?.browserProfile ?? requested ?? '');
+  const all = mcps.listConfigs();
+  const limits = taskLimits(task);
+  const desktopAllowed = task.sideEffect === true && !limits.readOnly && !limits.denyPlatformWrites &&
+    !limits.limited && task.scopeId !== 'ws:discovery' && !payload.readOnly && !payload.previewOnly &&
+    payload.recoveryMode !== 'reconcile_readonly';
+  const eligible = all.filter(c => {
+    const tag = desktopTag(c);
+    return !tag || (desktopAllowed && tags?.includes(tag) && c.tags.includes(tag));
+  });
+  const selected = browserForProfile(eligible, profile);
+  const configs = eligible.filter(c => !c.tags.some(browserTag) || selected.includes(c));
+  if (tags?.some(browserTag)) tags.push(...selected.flatMap(c => c.tags.filter(browserTag)));
+  const servers = mcps.getServersForLane('task', tags, configs);
+  const desktopServers: string[] = [];
+  for (const config of configs) {
+    if (!config.enabled || !servers.some(s => s.name === config.name)) continue;
+    if (!config.tags.some(browserTag) && config.lockKey?.trim()) keys.add(config.lockKey.trim());
+    if (desktopTag(config)) {
+      keys.add('desktop:default');
+      desktopServers.push(config.name);
+    }
+  }
+  let managedBrowser;
+  let browserCdpUrl: string | undefined;
+  for (const config of selected) {
+    if (!servers.some(s => s.name === config.name)) continue;
+    keys.add('browser:' + (profile || 'default'));
+    if (!browserCdpUrl && config.env?.BU_CDP_URL && /^https?:\/\//i.test(config.env.BU_CDP_URL)) {
+      browserCdpUrl = config.env.BU_CDP_URL;
+    }
+    if (profile && canAssign(config)) managedBrowser = { name: profile, server: config.name };
+    else {
+      const endpoint = config.env?.BU_CDP_URL || config.url;
+      if (endpoint && URL.canParse(endpoint)) keys.add('browser:endpoint:' + new URL(endpoint).origin);
+      if (config.lockKey) keys.add(config.lockKey);
+    }
+  }
+  return {
+    keys: [...keys].sort(), servers,
+    ...(desktopServers.length && { desktopServers }),
+    ...(managedBrowser && { managedBrowser }),
+    ...(browserCdpUrl && { browserCdpUrl }),
+  };
+}

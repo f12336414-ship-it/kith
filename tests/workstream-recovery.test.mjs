@@ -11,16 +11,16 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
+import { ExternalActionGuard } from '../dist/runtime/tasks/external-action-guard.js';
 import { ModelCooldownTracker } from '../dist/runtime/model-failover.js';
 import { ModelService } from '../dist/runtime/model-service.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskCompletionCoordinator } from '../dist/runtime/task-completion-coordinator.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
-import { prepareTask } from '../dist/runtime/workstream-context.js';
-import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
+import { prepareTask } from '../dist/runtime/workstreams/workstream-context.js';
+import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-rec-'));

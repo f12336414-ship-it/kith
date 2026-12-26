@@ -9,11 +9,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CdpBrowserDriver, assertSafeNavigationUrl } from '../dist/adapters/browser/cdp-browser-driver.js';
 import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
-import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
-import { isExactExternalMcpTool } from '../dist/runtime/permission-match.js';
-import { taskResources, connectBrowser } from '../dist/runtime/task-resources.js';
+import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
+import { isExactExternalMcpTool } from '../dist/runtime/permissions/permission-match.js';
+import { taskResources, connectBrowser } from '../dist/runtime/tasks/task-resources.js';
 import { ModelService } from '../dist/runtime/model-service.js';
-import { executeWorkerTask } from '../dist/runtime/task-executors.js';
+import { executeWorkerTask } from '../dist/runtime/tasks/task-executors.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 
 function encodeServerTextFrame(text) {

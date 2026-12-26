@@ -10,7 +10,7 @@ import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { createDiscoveryTickRunner } from '../dist/runtime/background-jobs.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 
 function withTempWs(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-p1-t17-'));

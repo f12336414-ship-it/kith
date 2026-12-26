@@ -12,12 +12,12 @@ import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
 import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { isCreationCandidateReady } from '../dist/domain/discovery/creation.js';
 import { DEFAULT_CONTEXT_SLOTS } from '../dist/kernel/context-budget.js';
-import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
+import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
 import { createDiscoveryToolHandlers } from '../dist/runtime/discovery-tool-handlers.js';
-import { planEventSettlement } from '../dist/runtime/event-settlement.js';
+import { planEventSettlement } from '../dist/runtime/workstreams/event-settlement.js';
 import { ModelRouter } from '../dist/runtime/model-routing.js';
 import { ModelService } from '../dist/runtime/model-service.js';
-import { parseMonitorScriptOutput } from '../dist/runtime/workstream-protocol.js';
+import { parseMonitorScriptOutput } from '../dist/runtime/workstreams/workstream-protocol.js';
 import { bootP0Harness, invokeRoute, sha256, withTempWs } from './helpers/p0-harness.mjs';
 import { until } from './wait-for.mjs';
 

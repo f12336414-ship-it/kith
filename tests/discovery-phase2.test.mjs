@@ -15,7 +15,7 @@ import { EventBus } from '../dist/kernel/event-bus.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { discoveryCardHtml, discoverySourceSummary } from '../web/growth-discovery.js';
 
 function withTempWs(fn) {

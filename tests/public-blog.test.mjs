@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInternalToolSpecs, toCapabilityDescriptors } from '../dist/adapters/capabilities/internal-tools.js';
-import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
+import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permissions/permission-policy.js';
 
 const specs = createInternalToolSpecs({});
 const tool = specs.find(s => s.name === 'kith_read_public_page');

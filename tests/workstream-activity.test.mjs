@@ -17,17 +17,17 @@ import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
-import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
-import { TaskLaneManager } from '../dist/runtime/task-lane.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
-import { MonitorCoordinator } from '../dist/runtime/monitor-coordinator.js';
-import { EventRouter } from '../dist/runtime/event-router.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
-import { buildWorkstreamWorkerPrompt } from '../dist/runtime/workstream-protocol.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
+import { MonitorCoordinator } from '../dist/runtime/workstreams/monitor-coordinator.js';
+import { EventRouter } from '../dist/runtime/workstreams/event-router.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
+import { buildWorkstreamWorkerPrompt } from '../dist/runtime/workstreams/workstream-protocol.js';
 import { detectUpstreamBlockReply } from '../dist/runtime/model-turn.js';
 
 function withTempDir(fn) {
@@ -877,7 +877,7 @@ test('ToastNotifier WSL helper & ProactiveEngine direct urgent notice lifecycle 
 });
 
 test('formatScopedLessonsSection, outcome prompt, and TaskLaneManager inject active ws:<slug> lessons into worker prompts', async () => {
-  const { formatScopedLessonsSection } = await import('../dist/runtime/workstream-protocol.js');
+  const { formatScopedLessonsSection } = await import('../dist/runtime/workstreams/workstream-protocol.js');
   const sampleLessons = [
     { id: 'l1', scope: 'ws:x-csdn-ops', summary: 'Use visual hooks', detail: 'Include a diagram or screenshot on tweet 1.', updatedAt: '2026-12-10T10:00:00Z' },
     { id: 'l2', scope: 'ws:x-csdn-ops:ab', summary: 'Post at 09:00 UTC', detail: 'Higher impressions for dev audience.', updatedAt: '2026-12-10T11:00:00Z' },

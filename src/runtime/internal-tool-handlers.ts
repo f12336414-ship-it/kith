@@ -5,15 +5,15 @@ import type {
   ToolExecutionContext, SandboxPort, SkillLoaderPort, TaskCancellation, TaskDispatchPort, TaskQueryPort,
 } from '../contracts/ports.js';
 import { projectSlug } from '../kernel/project-slug.js';
-import type { WorkstreamService } from './workstream-service.js';
+import type { WorkstreamService } from './workstreams/workstream-service.js';
 import { workstreamScopeId } from '../contracts/context-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
 import type { PlatformStep } from '../contracts/types.js';
-import type { ExternalActionGuard } from './external-action-guard.js';
-import { resolveTaskSandboxMount } from './mission-tool-handlers.js';
-import { resolveMonitorCommand } from './workstream-protocol.js';
+import type { ExternalActionGuard } from './tasks/external-action-guard.js';
+import { resolveTaskSandboxMount } from './tasks/mission-tool-handlers.js';
+import { resolveMonitorCommand } from './workstreams/workstream-protocol.js';
 import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
-import { createMemoryToolHandlers, mapRecallToSearchHits } from './memory-tool-handlers.js';
+import { createMemoryToolHandlers, mapRecallToSearchHits } from './memory/memory-tool-handlers.js';
 import type { MemoryRecallResultDto } from '../contracts/memory-service-ports.js';
 
 export interface ToolHandlerDeps {

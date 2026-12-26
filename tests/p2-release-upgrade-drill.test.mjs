@@ -10,7 +10,7 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { getSchemaVersion, LATEST_SCHEMA_VERSION, runSqliteMigrations } from '../dist/adapters/storage/sqlite-migrations.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { projectSlug } from '../dist/kernel/project-slug.js';
-import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
+import { ExternalActionGuard } from '../dist/runtime/tasks/external-action-guard.js';
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

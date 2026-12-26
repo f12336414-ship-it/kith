@@ -11,10 +11,10 @@ import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 import { DatabaseSync } from 'node:sqlite';
-import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
+import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
 import { buildDynamicCapabilities } from '../dist/runtime/capability-catalog.js';
 
 function withTempWs(fn) {

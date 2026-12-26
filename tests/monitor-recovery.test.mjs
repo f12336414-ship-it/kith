@@ -10,9 +10,9 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { QqBotChannel } from '../dist/adapters/channels/qqbot-channel.js';
 import { CompositeNotifier } from '../dist/adapters/channels/im-notifier.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
+import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
 
 const account = {
   id: 'demo', email: 'demo@example.invalid', label: 'Demo', imapHost: 'imap.example.invalid',

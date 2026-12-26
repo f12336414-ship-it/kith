@@ -16,12 +16,12 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { TaskLaneManager } from '../dist/runtime/task-lane.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { WorkerStallWatchdog } from '../dist/runtime/worker-stall-watchdog.js';
-import { isTransientFailureSummary } from '../dist/runtime/lesson-selector.js';
-import { TRANSIENT_FAILURE_RE } from '../dist/runtime/workstream-recovery.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { WorkerStallWatchdog } from '../dist/runtime/tasks/worker-stall-watchdog.js';
+import { isTransientFailureSummary } from '../dist/runtime/memory/lesson-selector.js';
+import { TRANSIENT_FAILURE_RE } from '../dist/runtime/workstreams/workstream-recovery.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-tabstall-'));

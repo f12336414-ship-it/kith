@@ -11,12 +11,12 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { ChatLane } from '../dist/runtime/chat-lane.js';
-import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/task-completion-coordinator.js';
-import { TaskLaneManager } from '../dist/runtime/task-lane.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
+import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
+import { TaskCompletionCoordinator, deliverTaskFallback } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-tools-fu-'));

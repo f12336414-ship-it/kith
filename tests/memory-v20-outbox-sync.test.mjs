@@ -8,7 +8,7 @@ import test from 'node:test';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { LATEST_SCHEMA_VERSION, runSqliteMigrations } from '../dist/adapters/storage/sqlite-migrations.js';
 import { MemoryHttpClient } from '../dist/adapters/memory/memory-http-client.js';
-import { MemorySyncWorker } from '../dist/runtime/memory-sync-worker.js';
+import { MemorySyncWorker } from '../dist/runtime/memory/memory-sync-worker.js';
 import { MemoryCoreStore } from '../services/memory/dist/store.js';
 import { MemoryQueryEngine } from '../services/memory/dist/query.js';
 import { createMemoryHttpServer } from '../services/memory/dist/server.js';

@@ -11,7 +11,7 @@ import { bridgeHttpMcpServers } from '../dist/adapters/engines/acp/acp-launch.js
 import { connectExternalMcpTools } from '../dist/adapters/engines/llm/mcp-tool-bridge.js';
 import { MemoryHttpClient } from '../dist/adapters/memory/memory-http-client.js';
 import { browserServers } from '../dist/runtime/model-routing.js';
-import { resolveTaskBrowserCdpUrl, taskResources } from '../dist/runtime/task-resources.js';
+import { resolveTaskBrowserCdpUrl, taskResources } from '../dist/runtime/tasks/task-resources.js';
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

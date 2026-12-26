@@ -18,8 +18,8 @@ import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { EmailService } from '../dist/adapters/email/email-service.js';
 import { defaultEmailClientFactory } from '../dist/adapters/email/email-client-factory.js';
 import { MAX_EMAIL_ACCOUNTS } from '../dist/contracts/email-types.js';
-import { EventRouter } from '../dist/runtime/event-router.js';
-import { MonitorCoordinator } from '../dist/runtime/monitor-coordinator.js';
+import { EventRouter } from '../dist/runtime/workstreams/event-router.js';
+import { MonitorCoordinator } from '../dist/runtime/workstreams/monitor-coordinator.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
@@ -29,7 +29,7 @@ import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handle
 import {
   decideTaskPermission,
   isL0ChatPermissionAllowed,
-} from '../dist/runtime/permission-policy.js';
+} from '../dist/runtime/permissions/permission-policy.js';
 
 function withTempWs(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-email-test-'));
@@ -690,7 +690,7 @@ test('email monitor pages all new UIDs, retries unacknowledged results after res
 });
 
 test('builtin:email suppresses AI wakeup for automated invoice/noreply emails while keeping 0-token direct notify', async () => {
-  const { runBuiltinEmailMonitor, isLowValueAutomatedEmail } = await import('../dist/runtime/builtin-email-monitor.js');
+  const { runBuiltinEmailMonitor, isLowValueAutomatedEmail } = await import('../dist/runtime/workstreams/builtin-email-monitor.js');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-emailmon-'));
   try {
     const store = createSqliteStorage(path.join(tmp, 'kith.db'), tmp);

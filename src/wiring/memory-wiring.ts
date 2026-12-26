@@ -8,9 +8,9 @@ import type {
   SecretsPort,
 } from '../contracts/ports.js';
 import { DEFAULT_MEMORY_SERVICE_SETTINGS, type MemoryServiceSettings } from '../contracts/settings-types.js';
-import { MemoryConstraintGuard } from '../runtime/memory-constraint-guard.js';
-import { MemoryRecallBridge, type MemoryRecallClientLike } from '../runtime/memory-recall-bridge.js';
-import { MemorySyncWorker } from '../runtime/memory-sync-worker.js';
+import { MemoryConstraintGuard } from '../runtime/memory/memory-constraint-guard.js';
+import { MemoryRecallBridge, type MemoryRecallClientLike } from '../runtime/memory/memory-recall-bridge.js';
+import { MemorySyncWorker } from '../runtime/memory/memory-sync-worker.js';
 
 const INVALIDATING_OPS = new Set([
   'memory_added', 'memory_corrected', 'memory_withdrawn', 'memory_deleted',

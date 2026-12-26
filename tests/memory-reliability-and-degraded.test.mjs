@@ -4,7 +4,7 @@ import test from 'node:test';
 import { createMemoryServiceRoutes } from '../dist/adapters/channels/web-routes-memory-service.js';
 import { MemoryHttpClient } from '../dist/adapters/memory/memory-http-client.js';
 import { DEFAULT_MEMORY_SERVICE_SETTINGS } from '../dist/contracts/settings-types.js';
-import { MemoryRecallBridge } from '../dist/runtime/memory-recall-bridge.js';
+import { MemoryRecallBridge } from '../dist/runtime/memory/memory-recall-bridge.js';
 
 function makeSecrets(map = {}) {
   return {

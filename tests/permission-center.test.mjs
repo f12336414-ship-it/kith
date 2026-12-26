@@ -12,13 +12,13 @@ import { createChatTaskRoutes } from '../dist/adapters/channels/web-routes-chat-
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
-import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
-import { PermissionReview } from '../dist/runtime/permission-review.js';
-import { matchPermissions } from '../dist/runtime/permission-match.js';
+import { ExternalActionGuard } from '../dist/runtime/tasks/external-action-guard.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permissions/permission-policy.js';
+import { PermissionReview } from '../dist/runtime/permissions/permission-review.js';
+import { matchPermissions } from '../dist/runtime/permissions/permission-match.js';
 import { change, current, ruleCard, reviewRows, allowAllSummary } from '../web/permission-editor.js';
 import { approvalCards } from '../web/approval-cards.js';
 import { until } from './wait-for.mjs';
@@ -216,7 +216,7 @@ test('Real MCP spec reconciles once with no nested lease. Only unlocking uncerta
 });
 
 test('Digest batches pending IDs without also pushing on arrival or including completed requests',async t=>{
-  const {ApprovalQueue}=await import('../dist/runtime/approval-queue.js');
+  const {ApprovalQueue}=await import('../dist/runtime/permissions/approval-queue.js');
   const h=fixture(t), sent=[], chat=[];
   const queue=new ApprovalQueue(h.store.approvals,h.bus,{notify:async(...args)=>{sent.push(args)}},h.dir,
     h.store.journal,(...args)=>chat.push(args),40);

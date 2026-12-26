@@ -13,11 +13,11 @@ import { sanitizePublicText, normalizeAngleKey } from '../dist/domain/discovery/
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
-import { TaskCompletionCoordinator } from '../dist/runtime/task-completion-coordinator.js';
-import { PermissionSession } from '../dist/runtime/permission-session.js';
+import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { PermissionSession } from '../dist/runtime/permissions/permission-session.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 import { discoveryCardHtml } from '../web/growth-discovery.js';
 
 function withTempWs(fn) {

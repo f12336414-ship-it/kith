@@ -8,7 +8,7 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ModelService } from '../dist/runtime/model-service.js';
-import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
+import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
 import { until } from './wait-for.mjs';
 import { bootP0Harness, invokeRoute, withTempWs } from './helpers/p0-harness.mjs';
 

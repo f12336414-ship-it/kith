@@ -9,15 +9,15 @@ import { WeixinChannel } from '../dist/adapters/channels/weixin-channel.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { formatApprovalNotification } from '../dist/runtime/approval-title.js';
-import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
-import { createChatNoticeRecorder, createImApprovalHandler, parseImApprovalReply } from '../dist/runtime/im-approval-reply.js';
+import { formatApprovalNotification } from '../dist/runtime/permissions/approval-title.js';
+import { ExternalActionGuard } from '../dist/runtime/tasks/external-action-guard.js';
+import { createChatNoticeRecorder, createImApprovalHandler, parseImApprovalReply } from '../dist/runtime/permissions/im-approval-reply.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
-import { DEFAULT_CHAT_INTERNAL_TOOLS, decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
+import { DEFAULT_CHAT_INTERNAL_TOOLS, decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permissions/permission-policy.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-imappr-'));

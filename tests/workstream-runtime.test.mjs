@@ -10,28 +10,28 @@ import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import {
   inferWorkstreamMcpTags,
   parseWorkstreamNextAction,
   resolveMonitorCommand,
   stripWorkstreamNextBlock,
-} from '../dist/runtime/workstream-protocol.js';
-import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+} from '../dist/runtime/workstreams/workstream-protocol.js';
+import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { SignalWatcher } from '../dist/adapters/signals/signal-watcher.js';
-import { TaskCompletionCoordinator } from '../dist/runtime/task-completion-coordinator.js';
-import { ChatLane } from '../dist/runtime/chat-lane.js';
-import { TaskLaneManager } from '../dist/runtime/task-lane.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
+import { TaskCompletionCoordinator } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
+import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
-import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
-import { isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
+import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { isL0ChatPermissionAllowed } from '../dist/runtime/permissions/permission-policy.js';
 import { until } from './wait-for.mjs';
 import { CompositeNotifier } from '../dist/adapters/channels/im-notifier.js';
-import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
+import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
 
 function withTempWs(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-wsrt-test-'));

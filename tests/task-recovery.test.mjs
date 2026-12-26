@@ -8,18 +8,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { canonicalPath } from '../dist/adapters/storage/canonical-path.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { TaskLaneManager } from '../dist/runtime/task-lane.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
+import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permissions/permission-policy.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
-import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
-import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
+import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { ExternalActionGuard } from '../dist/runtime/tasks/external-action-guard.js';
 import { EmailService } from '../dist/adapters/email/email-service.js';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
-import { inferWorkstreamMcpTags } from '../dist/runtime/workstream-protocol.js';
+import { inferWorkstreamMcpTags } from '../dist/runtime/workstreams/workstream-protocol.js';
 import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
-import { taskResources } from '../dist/runtime/task-resources.js';
+import { taskResources } from '../dist/runtime/tasks/task-resources.js';
 
 const reply = (text, stopReason = 'end_turn') => ({ text, stopReason, toolCalls: 0, durationMs: 1 });
 
@@ -225,7 +225,7 @@ test('MCP and HTTP cancellation wait for cleanup and self-cancellation never joi
 });
 
 test('Sandbox tasks use the configured timeout by default and need no model, skills or chat service', async () => {
-  const { executeSandboxTask } = await import('../dist/runtime/sandbox-executor.js');
+  const { executeSandboxTask } = await import('../dist/runtime/tasks/sandbox-executor.js');
   const requests = [];
   const approvals = [];
   const deps = {

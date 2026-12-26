@@ -1,5 +1,5 @@
-import { browserForProfile } from './task-resources.js';
-import { browserTag } from './platform-catalog.js';
+import { browserForProfile } from './tasks/task-resources.js';
+import { browserTag } from './workstreams/platform-catalog.js';
 import { randomUUID } from 'node:crypto';
 import { CLI_PROVIDERS } from '../contracts/cli-providers.js';
 import { parseWorkstreamScopeSlug, workstreamScopeId } from '../contracts/context-types.js';
@@ -9,7 +9,7 @@ import type { WorkstreamRepo } from '../contracts/repo-ports.js';
 import { browserServers, resolveFallbacks, resolveModel, taskPin } from './model-routing.js';
 import { ModelCooldownTracker } from './model-failover.js';
 import { EMPTY_CONNECTION_USAGE, ModelQuotaCache } from './model-quota-cache.js';
-import { inferWorkstreamMcpTags } from './workstream-protocol.js';
+import { inferWorkstreamMcpTags } from './workstreams/workstream-protocol.js';
 import {
   assertUnique, buildCandidate, deleteRequest, editRequest, findConnectionReferences, parse, probeRequest, routeRequest, saveRequest, type ModelKeys,
 } from './model-validation.js';

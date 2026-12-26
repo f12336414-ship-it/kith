@@ -18,12 +18,12 @@ import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
-import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
+import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
-import { WorkstreamRuntime } from '../dist/runtime/workstream-runtime.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
+import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 
 function withTempWs(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-disc-p1-'));

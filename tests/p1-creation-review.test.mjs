@@ -10,7 +10,7 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { initGrowthDiscovery } from '../web/growth-discovery.js';
 
 const HEADER_ONLY_24B_MP4 = Buffer.from([

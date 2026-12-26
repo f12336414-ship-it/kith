@@ -7,9 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { CdpLiveView } from '../dist/adapters/browser/cdp-live-view.js';
 import { BrowserSessionCoordinator } from '../dist/adapters/browser/browser-session-coordinator.js';
-import { LoginPromptManager } from '../dist/runtime/login-prompt-manager.js';
+import { LoginPromptManager } from '../dist/runtime/sessions/login-prompt-manager.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import {
   buildBrowserLaunchArgs,
   LocalBrowserLauncher,

@@ -11,8 +11,8 @@ import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { canonicalPath } from '../dist/adapters/storage/canonical-path.js';
-import { ChatLane } from '../dist/runtime/chat-lane.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { renderMarkdown } from '../web/markdown.js';
 
 const PNG_1X1 = Buffer.from(

@@ -35,11 +35,11 @@ import { buildPartnerBootstrapPrompt, buildTurnEnvelope } from '../dist/kernel/c
 import { classifyChatEffort, classifyTaskEffort } from '../dist/kernel/effort-router.js';
 import { AuthService } from '../dist/runtime/auth-service.js';
 import { DoctorService } from '../dist/runtime/doctor.js';
-import { formatBoundSitesSummary, LoginPromptManager } from '../dist/runtime/login-prompt-manager.js';
+import { formatBoundSitesSummary, LoginPromptManager } from '../dist/runtime/sessions/login-prompt-manager.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { TaskLaneManager } from '../dist/runtime/task-lane.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 
 function makeWritableTree(target) {
   if (!fs.existsSync(target)) return;

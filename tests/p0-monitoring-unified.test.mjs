@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
-import { MonitorCoordinator } from '../dist/runtime/monitor-coordinator.js';
-import { EventRouter } from '../dist/runtime/event-router.js';
+import { MonitorCoordinator } from '../dist/runtime/workstreams/monitor-coordinator.js';
+import { EventRouter } from '../dist/runtime/workstreams/event-router.js';
 import { bootP0Harness, sha256, withTempWs } from './helpers/p0-harness.mjs';
 
 test('T08: Single MonitorCoordinator path rejects non-JSON and Zod-invalid output without advancing cursor', async () => {

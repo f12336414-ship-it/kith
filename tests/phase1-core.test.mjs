@@ -19,8 +19,8 @@ import { CircuitBreaker, CircuitBreakerError } from '../dist/kernel/circuit-brea
 import { buildPartnerBootstrapPrompt, shouldRotateSession } from '../dist/kernel/context-budget.js';
 import { redactSecrets, shouldOffloadArtifact } from '../dist/kernel/dlp.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { ChatLane } from '../dist/runtime/chat-lane.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 
 function makeWritableTree(target) {
   if (!fs.existsSync(target)) return;

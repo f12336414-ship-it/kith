@@ -12,11 +12,11 @@ import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
-import { selectScopedLessons, formatScopedLessonsSection } from '../dist/runtime/lesson-selector.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
-import { TaskLaneManager } from '../dist/runtime/task-lane.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { selectScopedLessons, formatScopedLessonsSection } from '../dist/runtime/memory/lesson-selector.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-lesson-gov-'));

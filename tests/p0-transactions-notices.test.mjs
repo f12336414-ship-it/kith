@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js';
-import { shouldBroadcastTaskCompletion } from '../dist/runtime/task-completion-coordinator.js';
-import { buildWorkstreamNoticeJob } from '../dist/runtime/workstream-notices.js';
+import { shouldBroadcastTaskCompletion } from '../dist/runtime/tasks/task-completion-coordinator.js';
+import { buildWorkstreamNoticeJob } from '../dist/runtime/workstreams/workstream-notices.js';
 import { bootP0Harness, sha256, withSqliteFault, withTempWs } from './helpers/p0-harness.mjs';
 import { until } from './wait-for.mjs';
 

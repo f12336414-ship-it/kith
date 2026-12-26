@@ -20,17 +20,17 @@ import { MemoryService } from '../../dist/domain/memory/memory-service.js';
 import { EventBus } from '../../dist/kernel/event-bus.js';
 import { DiscoveryService } from '../../dist/runtime/discovery-service.js';
 import { buildCreationDispatchContext, createPrivateShareDeliveryHooks } from '../../dist/runtime/discovery-wiring.js';
-import { ExternalActionGuard } from '../../dist/runtime/external-action-guard.js';
+import { ExternalActionGuard } from '../../dist/runtime/tasks/external-action-guard.js';
 import { createInternalToolHandlers } from '../../dist/runtime/internal-tool-handlers.js';
 import { ProactiveEngine } from '../../dist/runtime/proactive.js';
-import { ResourceLockManager } from '../../dist/runtime/resource-lock.js';
-import { TaskApprovalGate } from '../../dist/runtime/task-approval-gate.js';
-import { TaskCompletionCoordinator, deliverTaskFallback } from '../../dist/runtime/task-completion-coordinator.js';
-import { TaskLaneManager } from '../../dist/runtime/task-lane.js';
-import { TaskStoreService } from '../../dist/runtime/task-store-service.js';
-import { WorkstreamActivityTracker } from '../../dist/runtime/workstream-activity.js';
-import { WorkstreamRuntime } from '../../dist/runtime/workstream-runtime.js';
-import { WorkstreamService } from '../../dist/runtime/workstream-service.js';
+import { ResourceLockManager } from '../../dist/runtime/tasks/resource-lock.js';
+import { TaskApprovalGate } from '../../dist/runtime/permissions/task-approval-gate.js';
+import { TaskCompletionCoordinator, deliverTaskFallback } from '../../dist/runtime/tasks/task-completion-coordinator.js';
+import { TaskLaneManager } from '../../dist/runtime/tasks/task-lane.js';
+import { TaskStoreService } from '../../dist/runtime/tasks/task-store-service.js';
+import { WorkstreamActivityTracker } from '../../dist/runtime/workstreams/workstream-activity.js';
+import { WorkstreamRuntime } from '../../dist/runtime/workstreams/workstream-runtime.js';
+import { WorkstreamService } from '../../dist/runtime/workstreams/workstream-service.js';
 
 export const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 

@@ -6,10 +6,10 @@ import assert from 'node:assert/strict';
 import { bindPairForm } from '../web/pair.js';
 import { localWakeValue, wakeChange } from '../web/work-time.js';
 import { BrowserProfiles } from '../dist/adapters/browser/browser-profiles.js';
-import { taskResources, connectBrowser } from '../dist/runtime/task-resources.js';
+import { taskResources, connectBrowser } from '../dist/runtime/tasks/task-resources.js';
 import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
-import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
-import { LoginPromptManager } from '../dist/runtime/login-prompt-manager.js';
+import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permissions/permission-policy.js';
+import { LoginPromptManager } from '../dist/runtime/sessions/login-prompt-manager.js';
 
 test('Browser form sends a single request, explains rejected codes and navigates only after pairing', async () => {
   let submit, calls = 0, navigated = 0, selections = 0;

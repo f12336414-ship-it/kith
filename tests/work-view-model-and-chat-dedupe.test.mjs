@@ -8,7 +8,7 @@ import { HttpError } from '../dist/adapters/channels/web-http.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { ChatLane } from '../dist/runtime/chat-lane.js';
+import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
 import {
   MOOD_META,
   PLATFORM_STATUS_META,

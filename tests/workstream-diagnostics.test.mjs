@@ -8,24 +8,24 @@ import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { WorkstreamActivityTracker } from '../dist/runtime/workstream-activity.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import {
   isEmailPlatform,
   matchesEmailAccountError,
   parsePlatformList,
-} from '../dist/runtime/platform-catalog.js';
+} from '../dist/runtime/workstreams/platform-catalog.js';
 import {
   buildBusinessHealth,
   mergeBusinessHealthIntoPlatformHealth,
-} from '../dist/runtime/service-health.js';
+} from '../dist/runtime/workstreams/service-health.js';
 import {
   buildPlatformHealth,
   buildWorkstreamDiagnosis,
   extractRecoveryEvents,
-} from '../dist/runtime/workstream-diagnostics.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
-import { partitionPendingActions } from '../dist/runtime/workstream-state-machine.js';
+} from '../dist/runtime/workstreams/workstream-diagnostics.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
+import { partitionPendingActions } from '../dist/runtime/workstreams/workstream-state-machine.js';
 import { classifyWorkerMood } from '../web/work-view-model.js';
 
 function withTempDir(fn) {

@@ -7,7 +7,7 @@ import type {
   SettingsPort,
 } from '../contracts/ports.js';
 import type { DoctorCheckItem, DoctorReport } from '../contracts/settings-types.js';
-import { ResourceLockManager } from './resource-lock.js';
+import { ResourceLockManager } from './tasks/resource-lock.js';
 
 export class DoctorService {
   constructor(

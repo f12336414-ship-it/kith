@@ -7,8 +7,8 @@ import { DEFAULT_APPROVALS, INTERNAL_TOOLS } from '../dist/contracts/permissions
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { createAuthSettingsRoutes } from '../dist/adapters/channels/web-routes-auth-settings.js';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
-import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
-import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
+import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permissions/permission-policy.js';
+import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
 import { until } from './wait-for.mjs';
 
 const options = ['allow_once', 'reject_once'].map(kind => ({ kind, optionId: kind, name: kind }));

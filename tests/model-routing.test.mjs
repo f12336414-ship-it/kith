@@ -14,10 +14,10 @@ import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ModelService } from '../dist/runtime/model-service.js';
 import { ModelRouter, modelAdmission, taskPin, resolveModel } from '../dist/runtime/model-routing.js';
-import { ChatSessionPool } from '../dist/runtime/chat-session-pool.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { TaskLaneManager } from '../dist/runtime/task-lane.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
+import { ChatSessionPool } from '../dist/runtime/sessions/chat-session-pool.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { until } from './wait-for.mjs';
 
 const choice = (connectionId, model = '') => ({ connectionId, model });

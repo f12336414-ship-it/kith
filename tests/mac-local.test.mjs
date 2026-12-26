@@ -6,9 +6,9 @@ import path from 'node:path';
 import { profileEnv } from '../dist/contracts/cli-providers.js';
 import { hostInfo } from '../dist/adapters/capabilities/host-info.js';
 import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
-import { taskResources } from '../dist/runtime/task-resources.js';
-import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
-import { classifyHostShellBoundary } from '../dist/runtime/shell-danger-rules.js';
+import { taskResources } from '../dist/runtime/tasks/task-resources.js';
+import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
+import { classifyHostShellBoundary } from '../dist/runtime/permissions/shell-danger-rules.js';
 
 test('isolated agy credentials',()=>{
   assert.equal(profileEnv('agy','/a','darwin').SSH_TTY,'/dev/null');

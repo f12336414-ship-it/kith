@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
-import { auditApprovalPolicy } from '../dist/runtime/permission-audit.js';
+import { auditApprovalPolicy } from '../dist/runtime/permissions/permission-audit.js';
 
 test('auditApprovalPolicy returns clean report on DEFAULT_APPROVALS', () => {
   const report = auditApprovalPolicy(DEFAULT_APPROVALS, ['csdn-ops', 'x-ops']);

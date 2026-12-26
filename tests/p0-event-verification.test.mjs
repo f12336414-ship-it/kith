@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planEventSettlement } from '../dist/runtime/event-settlement.js';
-import { ExternalActionGuard } from '../dist/runtime/external-action-guard.js';
+import { planEventSettlement } from '../dist/runtime/workstreams/event-settlement.js';
+import { ExternalActionGuard } from '../dist/runtime/tasks/external-action-guard.js';
 import { bootP0Harness, invokeRoute, withTempWs } from './helpers/p0-harness.mjs';
 
 test('T05: Strict 1-to-1 per-event verification, zero prose/single-candidate guessing, and attempt_version guard', async () => {

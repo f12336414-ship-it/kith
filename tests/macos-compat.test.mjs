@@ -14,7 +14,7 @@ import {
   shouldPassHostUser,
   WslDockerSandbox,
 } from '../dist/adapters/sandbox/wsl-docker-sandbox.js';
-import { resolveSafeSandboxWorkDir, samePath } from '../dist/runtime/permission-paths.js';
+import { resolveSafeSandboxWorkDir, samePath } from '../dist/runtime/permissions/permission-paths.js';
 
 function withTempDir(fn) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kith-macos-')));

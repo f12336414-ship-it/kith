@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
-import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
+import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
 import { createWorkChat, renderWorkMessage, workChatText } from '../web/work-chat.js';
 import { until } from './wait-for.mjs';
 

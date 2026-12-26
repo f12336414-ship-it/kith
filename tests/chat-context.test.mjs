@@ -20,13 +20,13 @@ import {
 } from '../dist/kernel/context-budget.js';
 import { projectSlug } from '../dist/kernel/project-slug.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
-import { ChatLane } from '../dist/runtime/chat-lane.js';
-import { ChatSessionPool } from '../dist/runtime/chat-session-pool.js';
+import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
+import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
+import { ChatSessionPool } from '../dist/runtime/sessions/chat-session-pool.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
-import { DEFAULT_CHAT_INTERNAL_TOOLS, isL0ChatPermissionAllowed } from '../dist/runtime/permission-policy.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { DEFAULT_CHAT_INTERNAL_TOOLS, isL0ChatPermissionAllowed } from '../dist/runtime/permissions/permission-policy.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 
 function makeWritableTree(target) {
   if (!fs.existsSync(target)) return;
@@ -681,7 +681,7 @@ test('KithMcpServer exposes context lookup tools on /mcp/chat and WebChannel ser
 });
 
 test('Multimodal chat attachments sanitize cleanly, map to ACP ContentBlocks, persist artifacts, and support >1MB chat payloads', async () => {
-  const { sanitizeChatAttachments } = await import('../dist/runtime/chat-attachments.js');
+  const { sanitizeChatAttachments } = await import('../dist/runtime/sessions/chat-attachments.js');
   const { buildAcpPromptBlocks } = await import('../dist/adapters/engines/acp/acp-engine.js');
   const { createKnowledgeRoutes } = await import('../dist/adapters/channels/web-routes-knowledge.js');
 

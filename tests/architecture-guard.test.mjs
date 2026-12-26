@@ -187,10 +187,10 @@ test('Architecture checks parse literal imports, including dynamic imports, and 
 test('AST boundaries flag raw taskRepo.create, direct IM Notifier in domain/business modules, and hardcoded ops/test literals', () => {
   const clean = withTempRepo({
     'src/contracts/ports.ts': 'export interface NotifierPort { notify(): void }\n',
-    'src/runtime/task-store-service.ts': 'export function admit(taskRepo: { create: (t: unknown) => void }, t: unknown) { taskRepo.create(t); }\n',
+    'src/runtime/tasks/task-store-service.ts': 'export function admit(taskRepo: { create: (t: unknown) => void }, t: unknown) { taskRepo.create(t); }\n',
     'src/runtime/good.ts': 'export function dispatch(tasks: { dispatchTask: () => void }) { tasks.dispatchTask(); }\n',
     'src/domain/memory/good.ts': 'export const rule = "clean";\n',
-    'src/runtime/permission-policy.ts': 'export const ok = "registered";\n',
+    'src/runtime/permissions/permission-policy.ts': 'export const ok = "registered";\n',
   }, checkArchitecture);
   assert.equal(clean.ok, true, JSON.stringify(clean.violations));
 

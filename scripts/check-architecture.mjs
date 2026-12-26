@@ -14,22 +14,22 @@ const NO_NOTIFIER_BUSINESS_MODULES = new Set([
   'runtime/discovery-creation.ts',
   'runtime/discovery-research.ts',
   'runtime/discovery-review.ts',
-  'runtime/event-router.ts',
-  'runtime/event-settlement.ts',
-  'runtime/monitor-coordinator.ts',
+  'runtime/workstreams/event-router.ts',
+  'runtime/workstreams/event-settlement.ts',
+  'runtime/workstreams/monitor-coordinator.ts',
 ]);
 const NO_HARDCODED_OPS_MODULES = new Set([
-  'runtime/permission-policy.ts',
-  'runtime/constraint-compaction.ts',
-  'runtime/constraint-parser.ts',
+  'runtime/permissions/permission-policy.ts',
+  'runtime/memory/constraint-compaction.ts',
+  'runtime/memory/constraint-parser.ts',
   'runtime/discovery-creation.ts',
 ]);
 const WAIT_WRITE_ALLOWLIST = new Set([
-  'runtime/workstream-state-machine.ts',
-  'runtime/workstream-step-commit.ts',
-  'runtime/workstream-service.ts',
-  'runtime/workstream-mapper.ts',
-  'runtime/workstream-protocol.ts',
+  'runtime/workstreams/workstream-state-machine.ts',
+  'runtime/workstreams/workstream-step-commit.ts',
+  'runtime/workstreams/workstream-service.ts',
+  'runtime/workstreams/workstream-mapper.ts',
+  'runtime/workstreams/workstream-protocol.ts',
 ]);
 const BANNED_OPS_LITERALS_RE = /blog-csdn-comments|blog-cnblogs-comments|blog-juejin-comments|\bdouyin-ops\b|甲模|乙模|用甲|用乙/i;
 
@@ -348,7 +348,7 @@ export function checkArchitecture(rootDir = process.cwd()) {
       const visit = (node) => {
         const spec = importedModule(node);
         if (spec && ts.isStringLiteralLike(spec)) checkImport(spec.text);
-        if (info.layer === 'runtime' && relPosix !== 'runtime/task-store-service.ts' &&
+        if (info.layer === 'runtime' && relPosix !== 'runtime/tasks/task-store-service.ts' &&
             ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
             node.expression.name.text === 'create') {
           const recv = node.expression.expression;

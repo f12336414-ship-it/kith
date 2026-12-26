@@ -10,12 +10,12 @@ import { EventBus } from '../dist/kernel/event-bus.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { MemoryHttpClient, MemoryHttpError } from '../dist/adapters/memory/memory-http-client.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
-import { MemoryConstraintGuard } from '../dist/runtime/memory-constraint-guard.js';
-import { MemoryRecallBridge } from '../dist/runtime/memory-recall-bridge.js';
-import { MemorySyncWorker } from '../dist/runtime/memory-sync-worker.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
+import { MemoryRecallBridge } from '../dist/runtime/memory/memory-recall-bridge.js';
+import { MemorySyncWorker } from '../dist/runtime/memory/memory-sync-worker.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
 import { until } from './wait-for.mjs';
 

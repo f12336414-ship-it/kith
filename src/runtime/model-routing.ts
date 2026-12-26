@@ -1,4 +1,4 @@
-import { browserTag } from './platform-catalog.js';
+import { browserTag } from './workstreams/platform-catalog.js';
 import { parseWorkstreamScopeSlug } from '../contracts/context-types.js';
 import type { ModelCatalog, ModelChoice, ModelConnection, ModelPin } from '../contracts/model-types.js';
 import type { AgentEnginePort, AgentSessionHandle, AgentSessionOptions, ExternalMcpPort, ModelEngineFactory, SettingsPort } from '../contracts/ports.js';

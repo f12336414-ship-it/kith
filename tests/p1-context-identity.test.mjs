@@ -13,12 +13,12 @@ import { parseNaturalDiscoveryFeedback } from '../dist/domain/discovery/sharing.
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { DEFAULT_CONTEXT_SLOTS } from '../dist/kernel/context-budget.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { ChatContextManager } from '../dist/runtime/chat-context-manager.js';
+import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
-import { WorkstreamService } from '../dist/runtime/workstream-service.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
+import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 
 function withTempWs(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-p1-t15-'));
@@ -40,7 +40,7 @@ const mkMsg = (id, role, content, offsetSec) => ({
 
 test('T15: Structured constraint compaction handles object/attribute scoping, value overlap, multi-round stability & removes test literals', async () => {
   // Static check: no hardcoded test-case literals remain in constraint-compaction / constraint-parser.
-  for (const rel of ['src/runtime/constraint-compaction.ts', 'src/runtime/constraint-parser.ts']) {
+  for (const rel of ['src/runtime/memory/constraint-compaction.ts', 'src/runtime/memory/constraint-parser.ts']) {
     const src = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
     for (const banned of ['甲模', '乙模', '用甲', '用乙']) {
       assert.equal(src.includes(banned), false, `${rel} must not contain hardcoded literal ${banned}`);

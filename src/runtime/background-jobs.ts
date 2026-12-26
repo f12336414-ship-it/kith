@@ -2,7 +2,7 @@ import type { EventBusPort } from '../contracts/events.js';
 import type { ArchivePort, MaintenancePort } from '../contracts/repo-ports.js';
 import type { DiscoveryService } from './discovery-service.js';
 import type { ProactiveEngine } from './proactive.js';
-import type { WorkstreamRuntime } from './workstream-runtime.js';
+import type { WorkstreamRuntime } from './workstreams/workstream-runtime.js';
 
 export type DiscoveryStageName = 'collect' | 'research' | 'share' | 'create';
 

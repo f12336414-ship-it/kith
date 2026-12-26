@@ -1,7 +1,7 @@
 import { desktopTag } from '../contracts/runtime-types.js';
 import type { EmailAccountConfig, ExternalMcpPort, LocalToolsPort, SecretsPort, SettingsPort, SkillLoaderPort } from '../contracts/ports.js';
 import type { CapabilityDescriptor } from '../contracts/types.js';
-import { formatBoundSitesSummary } from './login-prompt-manager.js';
+import { formatBoundSitesSummary } from './sessions/login-prompt-manager.js';
 
 export interface CapabilityCatalogDeps {
   externalMcps: ExternalMcpPort;

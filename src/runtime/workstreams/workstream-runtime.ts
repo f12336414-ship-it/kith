@@ -1,0 +1,299 @@
+import { createHash } from 'node:crypto';
+import type { ProactiveSignalInput } from '../../contracts/runtime-types.js';
+import type { UpdateWorkstreamInput, WorkstreamRecord } from '../../contracts/workstream-types.js';
+import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
+import { createMonitoringBridge, type MonitoringBridge, type WorkstreamRuntimeDeps } from './monitoring-bridge.js';
+import { WorkstreamNotices } from './workstream-notices.js';
+import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } from './event-router.js';
+import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
+import { buildTriggerPayload, isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
+import { clearCircuitOnWorkstreamRecovery, clearStaleHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
+import { transitionWorkstreamWait } from './workstream-state-machine.js';
+import { restrictAutonomy } from './workstream-context.js';
+import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
+import { commitWorkstreamStep, prepareDoneEffect, prepareFailedEffect, type StepCommitEffect } from './workstream-step-commit.js';
+
+export type { WorkstreamRuntimeDeps };
+
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+
+export class WorkstreamRuntime {
+  private readonly schedule: WorkstreamSchedule;
+  private readonly handledLoginIds = new Set<string>();
+  private readonly monitorBridge: MonitoringBridge;
+  private readonly notices: WorkstreamNotices;
+  private readonly retryBaseMs: number;
+  private readonly halfOpenDelayMs: number;
+  private readonly defaultWakeFallbackMs: number;
+  private unsubs: Array<() => void> = [];
+
+  constructor(private readonly deps: WorkstreamRuntimeDeps) {
+    this.schedule = new WorkstreamSchedule(
+      deps.schedule,
+      (slug, opts) => this.triggerStep(slug, opts),
+      () => this.monitorBridge.router?.flushAllPending(this.deps.workstreams.automaticTargets().map((w) => w.slug)),
+      () => this.isStopped(),
+    );
+    this.retryBaseMs = deps.retryBaseMs ?? 15_000;
+    this.halfOpenDelayMs = deps.halfOpenDelayMs ?? 30 * 60_000;
+    this.defaultWakeFallbackMs = deps.defaultWakeFallbackMs ?? 4 * 3600_000;
+    this.notices = new WorkstreamNotices(deps);
+    this.monitorBridge = createMonitoringBridge({
+      workspaceDir: deps.workspaceDir, monitors: deps.monitors, subscriptions: deps.subscriptions, events: deps.events,
+      actionRepo: deps.actionRepo, sandbox: deps.sandbox, proactiveRepo: deps.proactiveRepo, email: deps.email,
+      readToolScript: deps.readToolScript, isStopped: () => this.isStopped(),
+      listPendingActions: () => deps.schedule.pendingActions(),
+      listWorkstreams: () => deps.workstreams.automaticTargets(),
+      enqueueWork: (s, k, o, d) => this.schedule.enqueue(s, k, o, d),
+      triggerStep: (s, o) => this.triggerStep(s, o),
+      onDirectNotify: (slug, title, body) => this.notices.send(slug, title, body, 'urgent'),
+      onMonitorTick: (slug, info) => deps.activity?.recordMonitorTick(slug, info),
+    });
+  }
+
+  isStopped(): boolean { return this.deps.schedulerControl?.getControlState().state === 'stopped'; }
+
+  resumeScheduling(): void {
+    if (this.isStopped()) return;
+    this.schedule.resume();
+    this.deps.proactive.kickDeliveries?.();
+  }
+  flushEvents(slug: string): void { if (!this.isStopped()) this.monitorBridge.router?.flushWorkstream(slug); }
+
+  start(): void {
+    if (this.unsubs.length) return;
+    this.schedule.start(this.deps.eventBus);
+    this.unsubs = [
+      this.deps.eventBus.on('login.resolved', (ev) => {
+        if (ev.status !== 'completed') return;
+        if (this.handleLoginResolved(ev.site, ev.scopeId) && ev.id) this.trackHandledLogin(ev.id);
+      }),
+      this.deps.eventBus.on('evolution.updated', (ev) => {
+        if (ev.status !== 'applied' || this.isStopped()) return;
+        for (const ws of this.deps.workstreams.automaticTargets()) {
+          if (ws.waitFor === 'capability') this.triggerStep(ws.slug, { source: 'capability', summary: `新能力 ${ev.summary} 已就绪，继续推进。` });
+        }
+      }),
+      this.deps.eventBus.on('task.completed', ({ receipt }) => {
+        if (clearCircuitOnWorkstreamRecovery(receipt, this.deps) && receipt.scopeId?.startsWith('ws:')) {
+          this.monitorBridge.router?.flushWorkstream(receipt.scopeId.slice(3));
+        }
+      }),
+      this.deps.eventBus.on('task.cancelled', ({ taskId }) => { this.handleTaskCancelled(taskId); }),
+    ];
+  }
+
+  private handleTaskCancelled(taskId: string): void {
+    const task = this.deps.taskRepo?.getById?.(taskId);
+    const slug = task ? readStep(task.payloadJson).slug : '';
+    this.deps.events?.resolveByTask(taskId, 'needs_check', '任务已取消，已冻结事件等待人工确认或重派', undefined, 'task_cancelled');
+    if (slug) this.deps.schedule.markStepApplied(taskId);
+  }
+
+  recoverInterruptedOnStartup(): string[] {
+    if (this.isStopped()) return [];
+    const activeSlugs = this.deps.workstreams.automaticTargets().map((w) => w.slug);
+    this.deps.events?.supersedeStaleCountEvents?.();
+    this.monitorBridge.reconcileOnStartup(this.deps.taskRepo, []);
+    const recovered = this.deps.taskRepo
+      ? recoverInterruptedWorkstreams({
+          taskRepo: this.deps.taskRepo, workstreams: this.deps.workstreams, schedule: this.deps.schedule,
+          actionRepo: this.deps.actionRepo, messageRepo: this.deps.messageRepo, eventBus: this.deps.eventBus,
+          activity: this.deps.activity, triggerStep: (s, o) => this.triggerStep(s, o),
+          onCancelledTask: (id) => this.deps.events?.resolveByTask(id, 'queued', '已清理中断任务，释放事件占用'),
+        })
+      : [];
+    this.monitorBridge.router?.flushAllPending(activeSlugs);
+    return recovered;
+  }
+
+  dispose(): void {
+    for (const u of this.unsubs) u();
+    this.unsubs = [];
+    this.schedule.dispose();
+    this.notices.retryChatWrites();
+  }
+  wasLoginHandled(loginRequestId: string): boolean {
+    return this.handledLoginIds.has(loginRequestId);
+  }
+  hasLoginWaiter(site: string, scopeId?: string): boolean {
+    return this.deps.workstreams.automaticTargets().some((ws) => matchesLoginWait(ws, site, scopeId));
+  }
+
+  handleLoginResolved(site: string, scopeId?: string): boolean {
+    if (this.isStopped()) return false;
+    let triggered = false;
+    for (const ws of this.deps.workstreams.automaticTargets()) {
+      if (!matchesLoginWait(ws, site, scopeId)) continue;
+      const latestTask = this.deps.workstreams.getWorkstream(ws.slug)?.recentRuns.find((r) => r.kind === 'workstream-step');
+      const prevAutonomy = latestTask ? readStep(latestTask.payloadJson).autonomy : undefined;
+      const runIndex = latestTask ? readStepRunIndex(latestTask.payloadJson) : undefined;
+      let carry = latestTask ? extractCarryEventData(latestTask.payloadJson) : undefined;
+      if (carry && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, carry.eventIds)) {
+        carry = undefined;
+      }
+      if (!carry && this.deps.events) {
+        const queued = this.deps.events.listPendingBySlug(ws.slug).filter((e) => e.status === 'queued').slice(0, 5);
+        if (queued.length > 0) {
+          carry = { eventIds: queued.map((e) => e.id), events: queued.map((e) => ({ id: e.id, source: e.source, eventType: e.eventType, platform: e.platform, rawEventId: e.rawEventId, businessKey: e.businessKey, title: e.title, summary: e.summary, payload: JSON.parse(e.payloadJson) })) };
+        }
+      }
+      const res = this.triggerStep(ws.slug, {
+        source: 'login', summary: `已完成 ${site} 登录，立即继续原工作。`,
+        autonomyLimit: prevAutonomy ? restrictAutonomy(prevAutonomy, ws.autonomy) : ws.autonomy,
+        ...(runIndex ? { runIndex } : {}), ...(carry ? { data: carry } : {}),
+      });
+      if (res.accepted || res.reason === 'already_running') triggered = true;
+    }
+    return triggered;
+  }
+  triggerStep(slug: string, opts: WorkstreamTriggerOptions): { accepted: boolean; reason?: string; task?: TaskRecord } {
+    if (this.isStopped()) return { accepted: false, reason: 'scheduler_stopped' };
+    let ws = this.deps.workstreams.getWorkstream(slug);
+    if (!ws) return { accepted: false, reason: 'not_found' };
+    if (ws.status === 'done' || ws.status === 'archived') return { accepted: false, reason: 'closed' };
+    if (ws.status !== 'active') return { accepted: false, reason: 'not_active' };
+    const humanInitiated = opts.source === 'user' && opts.actor === 'user';
+    if (!humanInitiated && ws.autonomy === 'manual') return { accepted: false, reason: 'manual_mode' };
+    const circuit = this.deps.schedule.getCircuit(ws.slug);
+    const webhookRecovery = opts.source === 'webhook' && circuit?.reason === 'transient';
+    const halfOpenRecovery = opts.source === 'half_open' && circuit?.reason === 'transient';
+    const reconcileRecovery = opts.recoveryMode === 'reconcile_readonly';
+    if (!humanInitiated && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery && !reconcileRecovery))) return { accepted: false, reason: 'waiting_user' };
+    if (humanInitiated && ws.activeRunCount && this.deps.taskRepo
+      && clearStaleHumanCheckTasks(this.deps.taskRepo, ws.slug, '用户手动触发重新执行，已清理中断状态。',
+        (id) => this.deps.events?.resolveByTask(id, 'queued', '用户重跑，释放事件占用')) > 0) ws = this.deps.workstreams.getWorkstream(slug) ?? ws;
+    if (ws.activeRunCount) return { accepted: false, reason: 'already_running' };
+
+    const evData = (opts.data as { eventIds?: unknown } | undefined)?.eventIds;
+    if (Array.isArray(evData) && !opts.recoveryMode && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) {
+      return { accepted: false, reason: 'duplicate_event' };
+    }
+    const summary = opts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
+    const autonomy = restrictAutonomy(opts.autonomyLimit ?? ws.autonomy, ws.autonomy);
+    const { task, deduplicated } = this.deps.tasks.dispatchTask({
+      kind: 'workstream-step',
+      title: `[${ws.title}] ${summary.slice(0, 48)}`,
+      queueProfile: 'workspace',
+      project: ws.slug,
+      sideEffect: opts.recoveryMode === 'reconcile_readonly' ? false : autonomy !== 'manual',
+      skillIds: ws.skills.map((s) => s.id),
+      forceRerun: !opts.idempotencyKey, idempotencyKey: opts.idempotencyKey,
+      payload: buildTriggerPayload(ws, opts, autonomy, summary),
+    }, opts.modelChoice, {
+      origin: humanInitiated ? 'user_workstream' : opts.source === 'monitor' ? 'event_router' : opts.recoveryMode ? 'recovery' : 'workstream_schedule',
+    });
+    if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
+    this.monitorBridge.router?.onTaskDispatched(task);
+    if (!reconcileRecovery && (ws.waitFor || ws.waitReason)) transitionWorkstreamWait(this.deps.workstreams, ws.slug, { type: 'trigger_started', hasWakeup: Boolean(ws.nextWakeup) });
+    if (opts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
+    if (opts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
+    if (circuit && !reconcileRecovery) this.deps.schedule.clearCircuit(ws.slug);
+    this.deps.activity?.recordTrigger(ws.slug, opts.source, summary, task.id);
+    return { accepted: true, task };
+  }
+
+  ingestEvent(slug: string, input: { eventId?: string; summary: string; payload?: unknown }): { accepted: boolean; deduplicated?: boolean; reason?: string; task?: TaskRecord } {
+    const ws = this.deps.workstreams.getWorkstreamMeta(slug);
+    if (!ws) return { accepted: false, reason: 'not_found' };
+    const evId = input.eventId?.trim();
+    const key = evId ? `wsev:${ws.slug}:${sha256(evId)}` : undefined;
+    if (key && this.deps.proactiveRepo.getSignalCursor(key)) {
+      return { accepted: false, deduplicated: true, reason: 'duplicate_event' };
+    }
+    const res = this.triggerStep(ws.slug, { source: 'webhook', summary: input.summary.trim() || '收到外部事件', data: input.payload, idempotencyKey: key });
+    if (key && (res.accepted || res.reason === 'duplicate_event')) this.deps.proactiveRepo.recordSignalIfNew(key, 'webhook', 'accepted');
+    return res.reason === 'duplicate_event' ? { ...res, deduplicated: true } : res;
+  }
+  onWakeup(w: { topicKey: string; note: string; wakeAtIso: string }): boolean | 'defer' {
+    if (!w.topicKey.startsWith('ws:')) return false;
+    const hit = this.deps.workstreams.getWorkstreamMeta(w.topicKey.slice(3));
+    if (!hit || w.topicKey !== 'ws:' + hit.slug || hit.status === 'done' || hit.status === 'archived') return true;
+    if (this.isStopped() || hit.status !== 'active' || hit.autonomy === 'manual') return 'defer';
+    const res = this.triggerStep(hit.slug, { source: 'wakeup', idempotencyKey: `wake:${w.topicKey}:${w.wakeAtIso}`, summary: w.note || '定时跟进节点触发' });
+    return res.accepted || res.reason === 'duplicate_event' ? true : 'defer';
+  }
+
+  onExternalSignal(sig: ProactiveSignalInput): void {
+    const key = 'signal:' + sha256(JSON.stringify([sig.signalKey, sig.cursorValue]));
+    const text = `${sig.topicKey} ${sig.title} ${sig.detail}`.toLowerCase();
+    for (const ws of this.deps.workstreams.automaticTargets()) {
+      const matchesTopic = sig.topicKey === ws.slug || sig.topicKey === `ws:${ws.slug}`;
+      const matchesWait = ws.waitFor === 'signal' && ws.keywords.some((k) => text.includes(k));
+      if (matchesTopic || matchesWait) {
+        this.schedule.enqueue(ws.slug, key, { source: 'signal', autonomyLimit: ws.autonomy, summary: `${sig.title}：${sig.detail}`.slice(0, 180), data: sig });
+      }
+    }
+  }
+  tickMonitors(nowMs?: number): Promise<number> {
+    this.notices.retryChatWrites();
+    if (this.isStopped()) return Promise.resolve(0);
+    return this.monitorBridge.tick(nowMs);
+  }
+  runMonitorPlanNow(planId: string) {
+    if (!this.monitorBridge.coordinator) throw new Error('Structured monitoring not enabled');
+    return this.monitorBridge.coordinator.runPlanNow(planId);
+  }
+  getEventRouter() { return this.monitorBridge.router; }
+
+  updateAndResume(slug: string, patch: UpdateWorkstreamInput): WorkstreamRecord | null {
+    const prev = this.deps.workstreams.getWorkstream(slug);
+    const next = this.deps.workstreams.updateWorkstream(slug, patch);
+    if (!this.isStopped() && next && next.status === 'active' && next.autonomy !== 'manual') {
+      if (prev?.waitFor === 'user' && next.waitFor !== 'user') this.monitorBridge.router?.flushWorkstream(slug);
+      if (patch.status === 'active' && prev?.status === 'paused' && !next.waitFor && !next.nextWakeup) {
+        if (this.monitorBridge.router?.flushWorkstream(slug)) return next;
+        if (this.deps.schedule.pendingActions().some(a => a.slug === next.slug) || this.deps.schedule.getCircuit(next.slug)) return next;
+        this.triggerStep(slug, { source: 'continue', actor: 'system', summary: '工作已恢复进行，继续当前下一步。' });
+      }
+    }
+    return next;
+  }
+
+  onTaskCompleted(task: TaskRecord, receipt: TaskReceipt, rawOutput?: string): void {
+    const { slug, burstTurn, retryCount, autonomy } = readStep(task.payloadJson);
+    if (!slug || !this.deps.schedule.canApplyStep(slug, task.id)) return;
+    const current = this.deps.workstreams.getWorkstream(slug);
+    if (!current) return;
+    const plan = this.monitorBridge.router?.planTaskCompletion(task, receipt, rawOutput);
+    const carryData = plan?.carryData ?? extractCarryEventData(task.payloadJson, plan?.retryEventIds);
+    const runIndex = readStepRunIndex(task.payloadJson);
+    if (['done', 'archived'].includes(current.status)) { this.commitStep(task.id, slug, plan); return; }
+    const reconcile = isReconcileTask(task) && current.autonomy !== 'manual';
+    const ws = { ...current, autonomy: reconcile ? current.autonomy : restrictAutonomy(autonomy, current.autonomy) };
+    if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && task.effectStarted)) {
+      this.commitStep(task.id, slug, plan);
+      return;
+    }
+    if (current.status === 'paused' && parseWorkstreamNextAction(rawOutput ?? '')?.action !== 'continue') {
+      this.commitStep(task.id, slug, plan);
+      return;
+    }
+    const effect = receipt.status === 'done'
+      ? prepareDoneEffect(this.deps, ws, burstTurn, retryCount, rawOutput ?? '', receipt, { retryBaseMs: this.retryBaseMs, defaultWakeFallbackMs: this.defaultWakeFallbackMs, carryData, runIndex })
+      : receipt.status === 'failed'
+        ? prepareFailedEffect(this.deps, ws, task, receipt, receipt.summary, burstTurn, retryCount, { retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, carryData, runIndex })
+        : {};
+    const normWait = (s?: string) => (s ?? '').trim().replace(/[\r\n]+/g, ' ');
+    if (current.waitFor === 'user' && (!effect.patch || normWait(current.waitReason) !== normWait(effect.patch.waitReason))) {
+      this.commitStep(task.id, slug, plan);
+      return;
+    }
+    if (!this.commitStep(task.id, ws.slug, plan, effect)) return;
+    if (effect.activity) this.deps.activity?.recordRecovery(ws.slug, effect.activity.text, effect.activity.level, task.id);
+    if (!this.isStopped()) {
+      if (effect.enqueue) this.schedule.wake();
+      if (plan?.shouldFlush && plan.slug) this.monitorBridge.router?.flushWorkstream(plan.slug);
+    }
+  }
+
+  private commitStep(taskId: string, slug: string, plan?: EventSettlementPlan, effect?: StepCommitEffect): boolean {
+    return commitWorkstreamStep(this.deps, this.notices, this.isStopped(), taskId, slug, plan, effect);
+  }
+  private trackHandledLogin(id: string): void {
+    this.handledLoginIds.add(id);
+    if (this.handledLoginIds.size <= 100) return;
+    const first = this.handledLoginIds.values().next().value;
+    if (first) this.handledLoginIds.delete(first);
+  }
+}

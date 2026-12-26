@@ -15,10 +15,10 @@ import { BillingService } from '../dist/domain/billing/billing-service.js';
 import { parseFrontmatter } from '../dist/domain/memory/frontmatter.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { decideTaskPermission } from '../dist/runtime/permission-policy.js';
-import { TaskLaneManager } from '../dist/runtime/task-lane.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
+import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 
 function withTempWorkspace(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-p2-test-'));

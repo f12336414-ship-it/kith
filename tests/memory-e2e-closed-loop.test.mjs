@@ -13,11 +13,11 @@ import { DEFAULT_MEMORY_SERVICE_SETTINGS } from '../dist/contracts/settings-type
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { projectSlug } from '../dist/kernel/project-slug.js';
-import { ChatLane } from '../dist/runtime/chat-lane.js';
+import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
 import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
-import { ResourceLockManager } from '../dist/runtime/resource-lock.js';
-import { TaskApprovalGate } from '../dist/runtime/task-approval-gate.js';
-import { TaskStoreService } from '../dist/runtime/task-store-service.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
+import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
 import { exportArchive, importArchive, verifyArchive } from '../services/memory/dist/archive.js';
 import { startMemoryDaemon } from '../services/memory/dist/daemon.js';

@@ -10,12 +10,12 @@ import {
   DEFAULT_CHAT_INTERNAL_TOOLS,
   decideTaskPermission,
   isL0ChatPermissionAllowed,
-} from '../dist/runtime/permission-policy.js';
-import { MEMORY_PROXY_TOOLS, isMemoryProxyToolDenied } from '../dist/runtime/permission-match.js';
+} from '../dist/runtime/permissions/permission-policy.js';
+import { MEMORY_PROXY_TOOLS, isMemoryProxyToolDenied } from '../dist/runtime/permissions/permission-match.js';
 import { createMemoryToolSpecs } from '../dist/adapters/capabilities/memory-tools.js';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
-import { MEMORY_REFERENCE_HEADER, MemoryRecallBridge } from '../dist/runtime/memory-recall-bridge.js';
-import { createMemoryToolHandlers } from '../dist/runtime/memory-tool-handlers.js';
+import { MEMORY_REFERENCE_HEADER, MemoryRecallBridge } from '../dist/runtime/memory/memory-recall-bridge.js';
+import { createMemoryToolHandlers } from '../dist/runtime/memory/memory-tool-handlers.js';
 import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
 
 const READ_PROXY_TOOLS = [
