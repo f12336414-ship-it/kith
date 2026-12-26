@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import {
   extractTargetObject,
   isNonCommittedStatement,
@@ -10,7 +9,6 @@ import type {
   MemoryCandidateKind,
 } from './cognition-types.js';
 import { verifyCognitionCandidate } from './cognition-verifier.js';
-import { insertCognitionProposal } from './extractor-consolidate.js';
 import {
   type MemoryExtractorAdapter,
   type MemoryExtractorContext,
@@ -137,6 +135,7 @@ export class HybridMemoryExtractor implements MemoryExtractorAdapter {
   private readonly primary: MemoryExtractorAdapter;
   private readonly cognition?: OpenAICompatibleCognitionExtractor;
   private readonly mode: CognitionMode;
+  private readonly pendingErrors = new Map<string, string>();
 
   constructor(opts: HybridMemoryExtractorOptions = {}) {
     this.primary = opts.primary ?? new RuleBasedMemoryExtractor();
@@ -145,6 +144,12 @@ export class HybridMemoryExtractor implements MemoryExtractorAdapter {
     this.version = this.cognition && this.mode !== 'rule_only'
       ? `${this.primary.version}+${this.cognition.version}:${this.mode}`
       : this.primary.version;
+  }
+
+  consumeFailure(eventId: string): string | undefined {
+    const msg = this.pendingErrors.get(eventId);
+    if (msg !== undefined) this.pendingErrors.delete(eventId);
+    return msg;
   }
 
   async extract(event: EventRecord, ctx: MemoryExtractorContext): Promise<ExtractedMemoryCandidate[]> {
@@ -158,23 +163,13 @@ export class HybridMemoryExtractor implements MemoryExtractorAdapter {
       return primaryCandidates;
     }
 
-    const nowIso = new Date().toISOString();
     let llmCandidates: ExtractedMemoryCandidate[];
     try {
       llmCandidates = await this.cognition.extract(event);
+      this.pendingErrors.delete(event.eventId);
     } catch (err) {
-      ctx.store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
-        .run(
-          ctx.ownerId,
-          'cognition_llm_failed',
-          JSON.stringify({
-            id: randomUUID(),
-            eventId: event.eventId,
-            mode: this.mode,
-            error: err instanceof Error ? err.message : String(err),
-          }),
-          nowIso
-        );
+      // Pure extractor: buffer failure so commitEventExtractionInTx logs only if source is still live.
+      this.pendingErrors.set(event.eventId, err instanceof Error ? err.message : String(err));
       return primaryCandidates;
     }
 
@@ -184,24 +179,30 @@ export class HybridMemoryExtractor implements MemoryExtractorAdapter {
     for (const cand of llmCandidates) {
       const check = verifyCognitionCandidate(event, cand);
       if (!check.ok) {
-        insertCognitionProposal(ctx.store, ctx.ownerId, event, {
+        merged.push({
           ...cand,
           metadata: { ...cand.metadata, verificationStatus: 'rejected' },
-        }, 'rejected', check.reason, null, nowIso);
+          proposalStatus: 'rejected',
+          proposalReason: check.reason,
+        });
         continue;
       }
       if (!VALID_COGNITION_KINDS.has(cand.kind) || isNonCommittedStatement(cand.metadata?.evidenceQuote ?? '')) {
-        insertCognitionProposal(ctx.store, ctx.ownerId, event, {
+        merged.push({
           ...cand,
           metadata: { ...cand.metadata, verificationStatus: 'rejected' },
-        }, 'rejected', 'disallowed_cognition_kind', null, nowIso);
+          proposalStatus: 'rejected',
+          proposalReason: 'disallowed_cognition_kind',
+        });
         continue;
       }
       if (this.mode === 'shadow') {
-        insertCognitionProposal(ctx.store, ctx.ownerId, event, {
+        merged.push({
           ...cand,
           metadata: { ...cand.metadata, verificationStatus: 'shadow' },
-        }, 'shadow', 'shadow_mode', null, nowIso);
+          proposalStatus: 'shadow',
+          proposalReason: 'shadow_mode',
+        });
         continue;
       }
       const key = `${cand.subjectKey}|${cand.appliesTo}`;

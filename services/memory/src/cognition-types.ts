@@ -30,6 +30,8 @@ export interface ExtractedMemoryCandidate {
   operation?: 'upsert' | 'withdraw';
   metadata?: CognitionMetadata;
   trustedReceipt?: boolean;
+  proposalStatus?: 'shadow' | 'rejected';
+  proposalReason?: string;
 }
 
 export interface DigestRecord {

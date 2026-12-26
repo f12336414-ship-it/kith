@@ -7,8 +7,9 @@ import { extractConstraintSummary, resolveDirectiveTargets } from './constraints
 import {
   classifyActionCategory, extractTopicTokens, isDirectiveEvent, isPermissiveStatement, isRestrictiveDirective, resolveDirectivePolarity,
 } from './directives.js';
+import { parseMetadataCandidates } from './cognition-proposals.js';
 import {
-  consolidateExtractedCandidates, type ConsolidationSummary, parseMetadataCandidates,
+  consolidateExtractedCandidates, type ConsolidationSummary,
 } from './extractor-consolidate.js';
 import type { MemoryCoreStore } from './store.js';
 import type { EventRecord } from './types.js';
@@ -23,6 +24,7 @@ export interface MemoryExtractorContext {
 export interface MemoryExtractorAdapter {
   readonly version: string;
   extract(event: EventRecord, ctx: MemoryExtractorContext): Promise<ExtractedMemoryCandidate[]>;
+  consumeFailure?(eventId: string): string | undefined;
 }
 
 const SCHEDULE_CUE_RE = /(?:每天|每日|每周|每小时|定时|发布窗口|几点|\b(?:daily|weekly|every\s+day)\b|\b\d{1,2}:\d{2}\b)/i;

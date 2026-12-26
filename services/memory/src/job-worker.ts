@@ -1,4 +1,5 @@
-import { consolidateExtractedCandidates, type MemoryExtractorAdapter } from './extractor.js';
+import { commitEventExtractionInTx } from './extractor-consolidate.js';
+import type { MemoryExtractorAdapter } from './extractor.js';
 import {
   claimJobBatch,
   collectRebuildItems,
@@ -126,8 +127,16 @@ export class MemoryJobWorker {
       }
       try {
         const candidates = await this.extractor.extract(ev, { store: this.store, ownerId });
-        const stats = consolidateExtractedCandidates(this.store, ownerId, ev, candidates);
-        this.store.setEngineState(ownerId, { extractedThrough: ev.seq });
+        const llmErr = this.extractor.consumeFailure?.(ev.eventId);
+        const stats = commitEventExtractionInTx(this.store, ownerId, ev, candidates, {
+          advanceCursor: true,
+          afterCommitInTx: llmErr
+            ? () => {
+                this.store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
+                  .run(ownerId, 'cognition_llm_failed', JSON.stringify({ eventId: ev.eventId, error: llmErr }), new Date().toISOString());
+              }
+            : undefined,
+        });
         curSeq = ev.seq;
         extractedEvents += 1;
         memoriesCreated += stats.created;
