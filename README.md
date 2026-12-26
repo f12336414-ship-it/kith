@@ -13,7 +13,7 @@ Kith 是一个单一入口、可持续演进的长期个人 AI 伙伴运行时�
 - **可追溯记忆与独立长期记忆服务**
   - `workspace/memory/` 使用原子写（`tmp -> fsync -> rename`）与独立 Git 仓库管理工作文档、`projects/*.md` 等本地资料，支持历史查看、Diff 与回滚。
   - SQLite WAL 单写者 + `PRAGMA user_version` 事务迁移（当前 `v21`，已移除旧 `memory_fts`/`memory_docs`）+ 会话 `messages_fts` + 4KB 大输出自动卸载至 `workspace/artifacts/` + 90 天热数据归档至月度冷库。
-  - 独立长期记忆守护进程（[`services/memory/`](services/memory/)，`127.0.0.1:3195`）独占 SQLite WAL + 零扩展中文 FTS5 与内容寻址附件库，旁挂 **Hindsight v1.4.1 + `pgvector:pg17` + 本地 `harrier-oss-v1-0.6b` 向量模型** 提供异步混合召回，并通过 Web `/api/memory/v2/*` 暴露健康、时间线、原文与同步管理。
+  - 独立长期记忆守护进程（已拆分为独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service) / `../kith-memory-service`，`127.0.0.1:3195`）独占 SQLite WAL + 零扩展中文 FTS5 与内容寻址附件库，旁挂 **Hindsight v1.4.1 + `pgvector:pg17` + 本地 `harrier-oss-v1-0.6b` 向量模型** 提供异步混合召回，并通过 Web `/api/memory/v2/*` 暴露健康、时间线、原文与同步管理。
 - **MCP 网关与多引擎工具桥接**
   - 支持通过 `agentgateway` Hub（`127.0.0.1:3000`）+ 原生 macOS Spoke Edge（`127.0.0.1:3101`）+ `lock-wrapper` 统一收敛外部 MCP 与按角色/按工位隔离的记忆 MCP 路由（`/supervisor`、`/mutator`、`/work/<slug>`）；REST 同步与管理接口保留在 `127.0.0.1:3195`。
   - 非 HTTP ACP 客户端自动经由 [`mcp-stdio-shim.ts`](src/adapters/capabilities/mcp-stdio-shim.ts) 桥接回环 HTTP；直连 API 引擎（`ModelProviderEngine`）通过 [`mcp-tool-bridge.ts`](src/adapters/engines/llm/mcp-tool-bridge.ts) 接入 `stdio` / Streamable HTTP 外部 MCP 工具并统一受 `onPermission` 审批约束。
@@ -100,12 +100,11 @@ http://127.0.0.1:3190
 
 | 命令 | 说明 |
 | --- | --- |
-| `npm run check:arch` | 检查 `src/` 与 `services/memory/src/` 分层、依赖方向、循环依赖（含类型导入）和行数预算 |
+| `npm run check:arch` | 检查 `src/` 分层、依赖方向、循环依赖（含类型导入）和行数预算 |
 | `npm run typecheck` | TypeScript 严格类型检查（`tsc --noEmit`） |
 | `npm run build` | 编译输出至 `dist/` |
 | `npm test` | 编译并执行全部自动化测试套件（含架构门禁、安全回归、真实 WSL2 容器测试） |
-| `npm run test:memory` | 编译并执行独立长期记忆服务 `services/memory/` 测试套件 |
-| `npm start` | 直接启动主服务 `dist/main.js` |
+| `npm run start` | 直接启动主服务 `dist/main.js` |
 | `npm run pair` | 在交互式终端生成一次性配对码 |
 | `npm run start:supervised` | 通过 `dist/watchdog/supervisor.js` 托管启动并启用崩溃自动回滚 |
 

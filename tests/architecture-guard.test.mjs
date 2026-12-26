@@ -25,6 +25,7 @@ function withTempRepo(files, fn) {
 test('current repository passes architecture check', () => {
   const res = checkArchitecture(REPO_ROOT);
   assert.equal(res.ok, true, JSON.stringify(res.violations));
+  assert.ok(res.filesChecked >= 100, `expected >=100 src files, got ${res.filesChecked}`);
 });
 
 test('valid layered fixture passes all checks', () => {
@@ -49,6 +50,17 @@ test('valid layered fixture passes all checks', () => {
   );
   assert.equal(res.ok, true, JSON.stringify(res.violations));
   assert.equal(res.filesChecked, 8);
+});
+
+test('flags contracts importing node:* modules', () => {
+  const res = withTempRepo(
+    {
+      'src/contracts/bad.ts': "import fs from 'node:fs';\nexport const f = fs;\n",
+    },
+    checkArchitecture
+  );
+  assert.equal(res.ok, false);
+  assert.ok(res.violations.some((v) => v.file === 'src/contracts/bad.ts' && v.rule === 'dependency-direction'));
 });
 
 test('flags kernel importing adapters', () => {

@@ -1,6 +1,6 @@
 # Kith 独立长期记忆系统设计
 
-**已部署并完成闭环验收（SQLite v21 + 独立 Daemon + 实机 Hindsight v1.4.1 侧车 + `mcp-gateway` 路由）** · 独立核心服务位于 [`services/memory/`](../services/memory/)（默认监听 `127.0.0.1:3195`），Kith 已移除旧版 `memory_fts`/`memory_docs` 与 `cutoverLegacyCore` 开关，并在生产配置通过 `memoryService.enabled` 与 `/api/memory/v2/*` 完成接入。
+**已部署并完成闭环验收（SQLite v21 + 独立 Daemon + 实机 Hindsight v1.4.1 侧车 + `mcp-gateway` 路由）** · 独立核心服务已拆分为独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service)（本地检出 `../kith-memory-service`，默认监听 `127.0.0.1:3195`），Kith 已移除旧版 `memory_fts`/`memory_docs` 与 `cutoverLegacyCore` 开关，并在生产配置通过 `memoryService.enabled` 与 `/api/memory/v2/*` 完成接入。
 
 **用户始终面对一个 Kith。** 在陪伴用户几十年的跨度里，LLM、Agent 框架、Harness、数据库、记忆算法乃至 Kith 自身都会被替换；真正需要跨越产品生命周期保留的，是用户与 AI 共同积累的个人记忆。
 
@@ -63,7 +63,7 @@ flowchart TB
     H --> P
 ```
 
-记忆服务使用独立目录与进程（[`services/memory/`](../services/memory/)，TypeScript + Node.js 24，**零外部 npm 依赖**，直接基于 `node:sqlite`）。**旁挂引擎 Hindsight 不在主读写关键路径上**：即使完全停止或删除 Hindsight 及其 PostgreSQL，记忆核心服务依然可以独立读写、中文 FTS5/精确检索、纠错、遗忘、导出和恢复。后台异步作业由主库内的 `jobs` 表承载，Kith 不接触任何底层数据库或引擎凭据。
+记忆服务使用独立仓库与进程（[`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service) / `../kith-memory-service`，TypeScript + Node.js 24，**零外部 npm 依赖**，直接基于 `node:sqlite`）。**旁挂引擎 Hindsight 不在主读写关键路径上**：即使完全停止或删除 Hindsight 及其 PostgreSQL，记忆核心服务依然可以独立读写、中文 FTS5/精确检索、纠错、遗忘、导出和恢复。后台异步作业由主库内的 `jobs` 表承载，Kith 不接触任何底层数据库或引擎凭据。
 
 ### 2.1 主库选型：SQLite WAL + 零扩展中文 FTS5 与备份硬约束
 
@@ -71,7 +71,7 @@ flowchart TB
 
 - **长期归档友好**：SQLite 是自包含单文件格式，已被美国国会图书馆列为数据集优选保存格式之一（[官方说明](https://www.loc.gov/preservation/resources/rfs/data.html)），避免 PostgreSQL 跨大版本磁盘格式不兼容带来的长期升级链。
 - **单写入者约束与实测吞吐**：SQLite [WAL 模式](https://www.sqlite.org/wal.html)同一时刻只有一个写入者，通过单进程批量事务串行分配 `seq`。在 Node.js v24.24.0 + macOS SSD 实测（`synchronous = FULL`）：单条事务写入 **4,701 ev/s**（`21.3 ms / 100`），100 条/批写入 **20,692 ev/s**（`43.5 ms / 900`）。
-- **零扩展中文 FTS5 分词（v0.3 新增）**：SQLite 默认 `unicode61` 不切分中文，而 `trigram` 要求查询词至少 3 字符，会导致「上周」「X」「图」全部失效。主库采用 **预切分 CJK 1-gram/2-gram + ASCII 小写词元** 写入标准 `unicode61` FTS5 虚拟表（见 [`tokenizer.ts`](../services/memory/src/tokenizer.ts)），并在召回阶段追加**连续中文短语与 ASCII 词边界精校（`matchesExactQueryTerms`）**，杜绝「调研图」误命中「调研报告，另附研图」这类跨位双字误报。零原生 C 扩展依赖，20 年后任意标准 SQLite 均可查询；实测 1,000 条中英文混合事件下查询 **`p50 = 0.47 ms`、`p95 = 1.12 ms`**。
+- **零扩展中文 FTS5 分词（v0.3 新增）**：SQLite 默认 `unicode61` 不切分中文，而 `trigram` 要求查询词至少 3 字符，会导致「上周」「X」「图」全部失效。主库采用 **预切分 CJK 1-gram/2-gram + ASCII 小写词元** 写入标准 `unicode61` FTS5 虚拟表（见独立仓库 `kith-memory-service` 的 `src/tokenizer.ts`），并在召回阶段追加**连续中文短语与 ASCII 词边界精校（`matchesExactQueryTerms`）**，杜绝「调研图」误命中「调研报告，另附研图」这类跨位双字误报。零原生 C 扩展依赖，20 年后任意标准 SQLite 均可查询；实测 1,000 条中英文混合事件下查询 **`p50 = 0.47 ms`、`p95 = 1.12 ms`**。
 - **禁止直接拷贝运行中 `.db` 文件**：自动化测试复现了 `wal_autocheckpoint = 0` 下已提交记录仅存在于 `-wal` 中的场景：原库读到 **1 条**，直接拷贝 `.db` 读到 **0 条**，使用 [SQLite Online Backup API](https://www.sqlite.org/backup.html) 导出读到 **1 条**。
 
 ### 2.2 Kith 职责边界与旧记忆模块彻底改造
@@ -127,7 +127,7 @@ flowchart TB
 3. **主库 SQLite 确认**：在单个 `BEGIN IMMEDIATE` 事务内写入事件、上下文、关系（或 `pending_relations`）、附件引用、`changes` 与 `jobs`。同键同内容返回 `deduplicated`；同键不同内容返回 `conflict` 且不破坏原记录；命中墓碑返回 `tombstoned` 拦截重放。
 4. **两段延迟与生效分离（v0.3 核心补漏）**：用户刚用自然语言说「以后不要自动发布」时，存在两段不同延迟：
    - **第一段：显式修订/删除 → 旁挂索引更新（`indexed_through < committed_seq`）**：靠**主库版本校验门禁**（引擎返回候选一律回主库 SQLite 校验 `status/revision/valid_to/ACL`，立即丢弃旧版本）+ **FTS5 未索引尾部补查**（`seq > indexed_through`）闭环。
-   - **第二段：原始事件 → 结构化 `memories` 抽取（`extracted_through < committed_seq`）**：此时旧结论 `M1` 在主库仍是 `active`，且后续无关闲聊可能挤掉近期窗口、任务查询词（如「处理这篇草稿」）也可能零词面重叠。因此主库在入库时为规则/禁令/决策句打上索引标记 `is_directive = 1`（见 [`directives.ts`](../services/memory/src/directives.ts)）；召回时独立查询 `seq > extracted_through` 的未抽取指令事件（不会被任意数量无关闲聊挤出），同时对召回出的旧许可 `memories` 执行极性与主题冲突检测，冲突旧许可直接从 `items` 剔除并写入 `suppressedStaleMemoryIds`。
+   - **第二段：原始事件 → 结构化 `memories` 抽取（`extracted_through < committed_seq`）**：此时旧结论 `M1` 在主库仍是 `active`，且后续无关闲聊可能挤掉近期窗口、任务查询词（如「处理这篇草稿」）也可能零词面重叠。因此主库在入库时为规则/禁令/决策句打上索引标记 `is_directive = 1`（见独立仓库 `kith-memory-service` 的 `src/directives.ts`）；召回时独立查询 `seq > extracted_through` 的未抽取指令事件（不会被任意数量无关闲聊挤出），同时对召回出的旧许可 `memories` 执行极性与主题冲突检测，冲突旧许可直接从 `items` 剔除并写入 `suppressedStaleMemoryIds`。
    - **第三层兜底**：Kith 本地的 `scope_contexts.constraints` 与最近原文窗口优先级始终高于远端召回背景。
 5. **失败恢复与因果串联**：来源键采用 `message:<id>`、`task:<id>:created`、`task:<id>:receipt`、`playbook:<lesson_id>:v<version>`（协作节点重试次序记入 `event_context.attempt`）。任务派单由运行时传入可信 `origin_message_id`，禁止工具载荷伪造。仅对原始证据抽取一次；回填给模型的检索片段、系统提示、内部推理与凭据绝不入库。
 
@@ -200,7 +200,7 @@ flowchart TB
 
 ### 7.1 第一套旁挂引擎：Hindsight v1.4.1（已实机部署验收）
 
-现网旁挂运行 **Hindsight v1.4.1**（`127.0.0.1:8888`），底层使用 **`pgvector:pg17`** 与本地 **`harrier-oss-v1-0.6b`** 嵌入模型（经 `llama-swap` 暴露于 `127.0.0.1:8080`），完全由引擎侧管理，主服务不直接连接引擎库。适配器 [sidecar.ts](../services/memory/src/sidecar.ts) 对齐 Hindsight v1.4.1 HTTP API（`ingest`、`recall`、`reflect`、`remove`、`verifyRemoval`、`rebuildBank`），并落地以下混合召回与一致性机制：
+现网旁挂运行 **Hindsight v1.4.1**（`127.0.0.1:8888`），底层使用 **`pgvector:pg17`** 与本地 **`harrier-oss-v1-0.6b`** 嵌入模型（经 `llama-swap` 暴露于 `127.0.0.1:8080`），完全由引擎侧管理，主服务不直接连接引擎库。适配器（独立仓库 `kith-memory-service` 的 `src/sidecar.ts`）对齐 Hindsight v1.4.1 HTTP API（`ingest`、`recall`、`reflect`、`remove`、`verifyRemoval`、`rebuildBank`），并落地以下混合召回与一致性机制：
 
 - **语义阈值门控**：在无 `reranker` / `keyword` 信号时，仅放行 `scores.semantic >= 0.48`（`SIDECAR_MIN_SEMANTIC`）的候选，过滤无关中文查询的低相似噪声。
 - **精确 FTS5 优先与正文去重**：SQLite FTS5 精确/尾部命中（`primary` / `tail_fts`）排在旁挂语义候选（`sidecar`）之前，并通过 `dedupRecallItems` 对规范化正文去重（保留较新同源记录），防止重复 `task.created` 挤占预算。
@@ -222,11 +222,11 @@ flowchart TB
 
 ## 8. Kith 改造切面、架构门禁与旧代码清理
 
-Kith 的 [check-architecture.mjs](../scripts/check-architecture.mjs) 强制 `src/` 与 `services/memory/src/` 单文件 `<= 300` 行。现有目标文件——[task-completion-coordinator.ts](../src/runtime/task-completion-coordinator.ts)、[internal-tool-handlers.ts](../src/runtime/internal-tool-handlers.ts)、[sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts)、[permission-policy.ts](../src/runtime/permission-policy.ts)、[memory-service.ts](../src/domain/memory/memory-service.ts)、[task-executors.ts](../src/runtime/task-executors.ts)、[chat-lane.ts](../src/runtime/chat-lane.ts)、[sqlite-mission-store.ts](../src/adapters/storage/sqlite-mission-store.ts)、[task-store-service.ts](../src/runtime/task-store-service.ts)——均已贴近上限，因此新逻辑拆入独立模块，现有文件只留极薄钩子：
+Kith 的 [check-architecture.mjs](../scripts/check-architecture.mjs) 强制 `src/` 单文件 `<= 300` 行（独立仓库 `kith-memory-service` 自行维护同等的 `src/` 架构与行数门禁）。现有目标文件——[task-completion-coordinator.ts](../src/runtime/task-completion-coordinator.ts)、[internal-tool-handlers.ts](../src/runtime/internal-tool-handlers.ts)、[sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts)、[permission-policy.ts](../src/runtime/permission-policy.ts)、[memory-service.ts](../src/domain/memory/memory-service.ts)、[task-executors.ts](../src/runtime/task-executors.ts)、[chat-lane.ts](../src/runtime/chat-lane.ts)、[sqlite-mission-store.ts](../src/adapters/storage/sqlite-mission-store.ts)、[task-store-service.ts](../src/runtime/task-store-service.ts)——均已贴近上限，因此新逻辑拆入独立模块，现有文件只留极薄钩子：
 
 | 拟新增/改造模块 | 职责 | 状态 |
 | --- | --- | --- |
-| `services/memory/` | 独立零依赖记忆服务：SQLite WAL + 零扩展中文 FTS5 + Blob + REST/MCP + `daemon.ts`（排他租约/外部墓碑备份）+ `auth-store.ts`（SHA-256 哈希 Token）+ `job-worker.ts`（单调游标/死信/旁挂隔离）+ `sidecar.ts`（Hindsight HTTP 适配器）+ `kith-importer.ts` + 离线 CLI | **已实现并验证** |
+| [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service)（`../kith-memory-service`） | 独立零依赖记忆服务：SQLite WAL + 零扩展中文 FTS5 + Blob + REST/MCP + `daemon.ts`（排他租约/外部墓碑备份）+ `auth-store.ts`（SHA-256 哈希 Token）+ `job-worker.ts`（单调游标/死信/旁挂隔离）+ `sidecar.ts`（Hindsight HTTP 适配器）+ 历史工作区导入器 + 离线 CLI | **已拆分并验证** |
 | [memory-service-ports.ts](../src/contracts/memory-service-ports.ts) & [ports.ts](../src/contracts/ports.ts) | 最小读写、同步、附件固定、策略生命周期事件与 6 个 MCP 代理工具 Handler 端口（零依赖） | **已实现** |
 | [sqlite-v20-schema.ts](../src/adapters/storage/sqlite-v20-schema.ts) + [sqlite-memory-outbox.ts](../src/adapters/storage/sqlite-memory-outbox.ts) + [sqlite-migrations.ts](../src/adapters/storage/sqlite-migrations.ts) | `messages.turn_id`、`tasks.origin_message_id`、`workstreams.work_id`、`lessons.version`、`memory_outbox`、`memory_sync_state`；v21 删除旧 `memory_fts`/`memory_docs`；[sqlite-archive.ts](../src/adapters/storage/sqlite-archive.ts) 加 `outbox` 护栏 | **已实现** |
 | [memory-http-client.ts](../src/adapters/memory/memory-http-client.ts) | REST 直连（同步、流式 Blob、游标、约束、健康）与 MCP 网关按角色/工位路由（`mcpGatewayUrl` + SSE 解析 + `result.isError` 处理），凭据走 `SecretsStore` | **已实现** |
@@ -277,19 +277,19 @@ snapshot.db          已剔除 FTS5/jobs 的干净同 seq 只读镜像
 | --- | --- |
 | 换 Harness | 新端以同一 `owner_id`、新 `source_id` 接入 REST/MCP，直接找回 `E1`、`E2`、`E4`、`A1` 并继续读写 |
 | 换引擎 | 丢弃 Hindsight/PG 后从主库快照重建，已采纳结论、证据 ID、撤回状态不变 |
-| **彻底移除 Kith、Hindsight 与 PostgreSQL** | 仅凭归档包与 [`services/memory/dist/cli.js`](../services/memory/src/cli.ts) 离线执行 `verify`、`import`、`query`、`trace`，无需任何服务端或 LLM 即可校验完整性并读回历史与附件 |
+| **彻底移除 Kith、Hindsight 与 PostgreSQL** | 仅凭归档包与独立仓库 `kith-memory-service` 的离线 CLI（`dist/cli.js`）执行 `verify`、`import`、`query`、`trace`，无需任何服务端或 LLM 即可校验完整性并读回历史与附件 |
 
 ## 10. 实施顺序与当前实测进度
 
 | 阶段 | 状态 | 交付与验收指标 |
 | --- | --- | --- |
-| **1. 数据可带走** | **已实现并验证 ✅** | [`services/memory/`](../services/memory/) 18/18 自动化测试通过：§1 因果追溯、零扩展中文 FTS5（连续短语精校，`p50~0.6ms / p95~1.4ms`）、WAL 写入（单条 ~5k ev/s、批 ~18k ev/s）、100 次幂等重放、乱序 `pending_relations`、WAL 裸拷丢数据实证 vs Online Backup 保全、双往返归档、暂存目录发布防已删 Blob 残留 + 拒接非空非归档目录 + 检出未列出的多余 Blob、`gaps.jsonl` 恢复 `pending_relations`、删除 `snapshot.db` 仍可由 JSONL 恢复、默认 fail-closed 墓碑恢复 + `tombstoneCheckpointPath` 新鲜度校验、修订级/整条级墓碑级联删除、break-glass 审计恢复 |
-| **2. Daemon、双接入与 Kith v20 同步** | **已实现并验证 ✅** | `daemon.ts` 排他租约与 `fsync` 外部墓碑备份及伴随 checkpoint、`AuthStore` SHA-256 哈希 Token、`server.ts` 回环 `Origin` 端口校验与后缀 `Range`、`job-worker.ts`（`indexedThrough` 与 `extractedThrough` 解耦、含 `dead` 死信封顶、`rebuildSidecarBank` 按 `snapshotSeq` 封闭）、Kith v20 schema、`memory_outbox`（`main` 与 `global` 隔离、关闭开关即停写停发、ack 后剔除正文避免热库膨胀）、`MemorySyncWorker`（逐项校验附件存在/大小/SHA-256，缺件仅阻塞对应事件并通过 `artifactDigests` 绑定事件-附件关系）、按变更操作选择性失效会话（普通 `event_added` 不重建 `Main` 会话）、`sqlite-archive.ts` 事务内复检、`lessons.version` 单事务原子淘汰、`MemoryHttpClient`（透传 `AbortSignal`）、规范对齐的历史迁移器 `kith-importer.ts`、Web `/api/memory/v2/*` 与 `main.ts` 接线全部落地 |
+| **1. 数据可带走** | **已实现并验证 ✅** | 独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service) 18/18 自动化测试通过：§1 因果追溯、零扩展中文 FTS5（连续短语精校，`p50~0.6ms / p95~1.4ms`）、WAL 写入（单条 ~5k ev/s、批 ~18k ev/s）、100 次幂等重放、乱序 `pending_relations`、WAL 裸拷丢数据实证 vs Online Backup 保全、双往返归档、暂存目录发布防已删 Blob 残留 + 拒接非空非归档目录 + 检出未列出的多余 Blob、`gaps.jsonl` 恢复 `pending_relations`、删除 `snapshot.db` 仍可由 JSONL 恢复、默认 fail-closed 墓碑恢复 + `tombstoneCheckpointPath` 新鲜度校验、修订级/整条级墓碑级联删除、break-glass 审计恢复 |
+| **2. Daemon、双接入与 Kith v20 同步** | **已实现并验证 ✅** | `daemon.ts` 排他租约与 `fsync` 外部墓碑备份及伴随 checkpoint、`AuthStore` SHA-256 哈希 Token、`server.ts` 回环 `Origin` 端口校验与后缀 `Range`、`job-worker.ts`（`indexedThrough` 与 `extractedThrough` 解耦、含 `dead` 死信封顶、`rebuildSidecarBank` 按 `snapshotSeq` 封闭）、Kith v20 schema、`memory_outbox`（`main` 与 `global` 隔离、关闭开关即停写停发、ack 后剔除正文避免热库膨胀）、`MemorySyncWorker`（逐项校验附件存在/大小/SHA-256，缺件仅阻塞对应事件并通过 `artifactDigests` 绑定事件-附件关系）、按变更操作选择性失效会话（普通 `event_added` 不重建 `Main` 会话）、`sqlite-archive.ts` 事务内复检、`lessons.version` 单事务原子淘汰、`MemoryHttpClient`（透传 `AbortSignal`）、规范对齐的历史工作区导入器、Web `/api/memory/v2/*` 与 `main.ts` 接线全部落地 |
 | **3. 召回受约束、审批门禁与闭环 E2E** | **已实现并验证 ✅** | `constraints` 持久化动作限制表（Main 禁令脱敏传播至对应工位，同时压制过期结构化记忆、原始许可事件与 `recentUnextractedEvents` 尾窗，且索引推进后仍生效）、MCP `memory_recall` 已接入 `sidecar.recall` 候选通道、`MemoryRecallBridge` 优先注入生效动作限制、`kith_memory_correct`/`kith_memory_forget` 强制走 `TaskApprovalGate`、伪造 `_originMessageId` 剥离、跨工位/`main` 私有会话/`playbook_` 与 `playbook.`/`ws:discovery`/`ephemeralWorker` 隔离、第二独立 MCP 客户端与离线 CLI 全链路 E2E（[memory-e2e-closed-loop.test.mjs](../tests/memory-e2e-closed-loop.test.mjs)）通过 |
 | **4. 实机 Hindsight v1.4.1 + PG + 本地嵌入验收** | **已实机部署并验证 ✅** | Hindsight v1.4.1（`127.0.0.1:8888`）+ `pgvector:pg17` + 本地 `harrier-oss-v1-0.6b`（`llama-swap` `127.0.0.1:8080`）上线运行；实测混合召回 **P50 `35.8 ms` / P95 `42.6 ms`**；落地 `SIDECAR_MIN_SEMANTIC = 0.48` 阈值门控、精确 FTS5 优先、正文去重、`memory_reflect` 旁挂候选、`POST /v1/admin/rebuild-sidecar`、多修订 `memory_forget` 顺序修复与并发重建防护 |
-| **5. 旧表清理、网关路由与 Web v2 接线** | **已实现并验证 ✅** | SQLite v21 物理删除旧版 `memory_fts`/`memory_docs`，移除 `cutoverLegacyCore` 开关；`mcp-gateway` 按角色/工位路由记忆 MCP（REST 直连 `3195`）；Web `/api/memory/v2/*` 提供健康/时间线/原文/同步/纠错/遗忘能力；`scripts/setup-memory-cutover.mjs` 提供切换与 `launchd` 配置 |
+| **5. 旧表清理、网关路由与 Web v2 接线** | **已实现并验证 ✅** | SQLite v21 物理删除旧版 `memory_fts`/`memory_docs`，移除 `cutoverLegacyCore` 开关；`mcp-gateway` 按角色/工位路由记忆 MCP（REST 直连 `3195`）；Web `/api/memory/v2/*` 提供健康/时间线/原文/同步/纠错/遗忘能力；部署与 `launchd` 配置现由独立仓库 `kith-memory-service` 管理（Kith 本仓已移除历史切换脚本） |
 
-**当前验证基线**：在 `master` 提交 `0b75822`（含 `5a66cc8`）终验通过——Kith 核心 **`457/457`**、`services/memory` **`30/30`**（`0 P0 / 0 P1`），现网 `com.kith.memory`（`3195`）、`com.kith.agent`（`3190`）与 Hindsight（`8888`）运行健康且 `indexLagSeq = 0`；后续提交 `07dc565` 接入 `mcp-gateway` 并新增 `tests/mcp-gateway-integration.test.mjs`。
+**历史验证基线（拆仓前）**：在 `master` 提交 `0b75822`（含 `5a66cc8`）终验通过——Kith 核心 **`457/457`**、独立记忆服务 **`30/30`**（`0 P0 / 0 P1`），现网 `com.kith.memory`（`3195`）、`com.kith.agent`（`3190`）与 Hindsight（`8888`）运行健康且 `indexLagSeq = 0`；后续提交 `07dc565` 接入 `mcp-gateway` 并新增 `tests/mcp-gateway-integration.test.mjs`，随后已将记忆服务拆分为独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service)（`../kith-memory-service`）。
 
 **已知边界与待收口项**：
 - Hindsight 容器当前运行 `LLM_PROVIDER=none`，因此 `memory_reflect` 调用 `/reflect` 会回退到本地证据合成并标注 `degraded: true`（不影响主召回或 `engineStatus: "ok"`）。

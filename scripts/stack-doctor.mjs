@@ -188,8 +188,8 @@ async function checkAll() {
       return { id: 'com.kith.agent', kind: 'launchd', ok: r.ok, detail: r.ok ? `HTTP ${r.status} on :${kithPort}` : redact(r.error || `HTTP ${r.status}`) };
     })(),
     (async () => {
-      const tok = getSecret('MEMORY_SYNC_TOKEN');
-      if (!tok) return { id: 'com.kith.memory', kind: 'launchd', ok: false, detail: 'MEMORY_SYNC_TOKEN missing' };
+      const tok = getSecret('MEMORY_SUPERVISOR_TOKEN') || getSecret('MEMORY_SYNC_TOKEN');
+      if (!tok) return { id: 'com.kith.memory', kind: 'launchd', ok: false, detail: 'MEMORY_SUPERVISOR_TOKEN/MEMORY_SYNC_TOKEN missing' };
       const r = await fetchWithTimeout(`${memBase}/v1/health`, { headers: { Authorization: `Bearer ${tok}` } });
       if (!r.ok) return { id: 'com.kith.memory', kind: 'launchd', ok: false, detail: redact(r.error || `HTTP ${r.status}`) };
       let info = 'ok';

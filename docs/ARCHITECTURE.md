@@ -34,8 +34,7 @@ flowchart LR
 - `src/runtime/`：禁止导入 `adapters/`、`watchdog/`、`node:child_process` 以及 `node:fs`（`doctor.ts` 诊断模块除外），所有外部交互必须通过 Port 与 `EventBus`。
 - `src/adapters/`：唯一允许引入第三方 SDK 的层；`node:sqlite` 仅允许在 `src/adapters/storage/` 使用；`adapters/engines/acp/` 禁止直接导入 `adapters/sandbox/`。
 - `src/watchdog/`：总行数 `<= 80`，仅允许导入 `node:*`，且严禁 Kith L3 自演化修改。
-- `services/memory/src/`：独立记忆服务零外部依赖边界——单文件 `<= 300` 行，单行同级语句 `<= 2`，仅允许 `node:*` 与包内相对导入，禁止外部 npm 包和循环依赖。
-- **体积与可读性门禁**：`src/` 与 `services/memory/src/` 单文件 `<= 300` 行，单行同级语句 `<= 2`。
+- **体积与可读性门禁**：`src/` 单文件 `<= 300` 行，单行同级语句 `<= 2`。独立长期记忆服务已拆分为独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service)（`../kith-memory-service`），自行维护其零外部依赖与体积门禁。
 
 ## 2. 核心子系统设计
 
@@ -105,8 +104,8 @@ flowchart LR
 - `TaskLaneManager` 通过对象注入 Port 组合 `TaskApprovalGate` 与 `task-executors.ts`；取消或急停时对会话关闭做异常隔离，确保终态保护、锁释放与剩余任务取消不被单点异常打断。
 - 直连 API 引擎（`ModelProviderEngine`）通过 [mcp-tool-bridge.ts](../src/adapters/engines/llm/mcp-tool-bridge.ts) 接入 `stdio` 与 Streamable HTTP 外部 MCP 工具（默认跳过 `kith-core`），每次远端工具调用均经由 `options.onPermission` 审批门禁。
 
-### 2.5 独立长期记忆守护进程 (`services/memory/`)
-- **独立主库**：[`services/memory/`](../services/memory/) 为零外部 npm 依赖的 Node.js 24 守护进程（默认监听 `127.0.0.1:3195`），独占 SQLite WAL + 零扩展中文 FTS5（CJK 1-gram/2-gram + 短语精校）与内容寻址附件库；`daemon.ts` 持有独占数据库租约与原子外部墓碑备份，`auth-store.ts` 持久化 SHA-256 哈希 Bearer Token，`job-worker.ts` 单调推进索引与抽取游标。
+### 2.5 独立长期记忆守护进程 (`kith-memory-service`)
+- **独立主库**：独立仓库 [`kith-memory-service`](https://github.com/f12336414-ship-it/kith-memory-service)（本地检出 `../kith-memory-service`）提供零外部 npm 依赖的 Node.js 24 守护进程（默认监听 `127.0.0.1:3195`），独占 SQLite WAL + 零扩展中文 FTS5（CJK 1-gram/2-gram + 短语精校）与内容寻址附件库；`daemon.ts` 持有独占数据库租约与原子外部墓碑备份，`auth-store.ts` 持久化 SHA-256 哈希 Bearer Token，`job-worker.ts` 单调推进索引与抽取游标。
 - **可替换旁挂侧车**：默认对接实机部署的 **Hindsight v1.4.1**（`127.0.0.1:8888`），底层使用 **`pgvector:pg17`** 与本地 **`harrier-oss-v1-0.6b`** 嵌入模型（`llama-swap`，`127.0.0.1:8080`）。旁挂引擎始终位于异步非关键路径，提供语义候选、阈值门控 + 精确 FTS5 优先融合、`POST /v1/admin/rebuild-sidecar` 并发安全重建与侧车离线自动降级。
 - **Kith 侧接线**：由 [memory-wiring.ts](../src/wiring/memory-wiring.ts) 装配 `MemoryHttpClient`、`MemorySyncWorker`、`MemoryRecallBridge`、`MemoryConstraintGuard`，并经 [web-routes-memory-service.ts](../src/adapters/channels/web-routes-memory-service.ts) 暴露 `/api/memory/v2/{health,timeline,recall,source,correct,forget,sync-now}`（完整设计见 [docs/MEMORY.md](MEMORY.md)）。
 
