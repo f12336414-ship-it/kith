@@ -97,16 +97,42 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
   async function paint() {
     if (!snapshot) return;
     let countsText = `${snapshot.projects.length+2} 份文档 · ${snapshot.lessons.length} 条经验 · ${snapshot.skills.length} 项技能`;
-    if (v2Health && !v2Health.offline && v2Health.enabled !== false && v2Health.daemon) {
-      const label = v2Health.ok ? '独立记忆在线' : '独立记忆异常';
-      const seq = v2Health.daemon.committedSeq ?? 0;
-      const lag = v2Health.daemon.indexLagSeq ?? 0;
-      countsText += ` · ${label} · seq ${seq} · 延迟 ${lag}`;
-      if (v2Health.outbox?.pending > 0) countsText += ` · 待同步 ${v2Health.outbox.pending}`;
+    const countsEl = $('mem-counts');
+    let tooltip = '';
+    if (v2Health && !v2Health.offline && v2Health.enabled !== false && (v2Health.subsystems || v2Health.daemon)) {
+      const sub = v2Health.subsystems;
+      if (sub) {
+        const syncLabel = sub.sync?.ok ? '正常' : '异常';
+        const readLabel = sub.mcpRead?.ok ? (sub.mcpRead.degraded ? '降级' : '正常') : '异常';
+        const semLabel = sub.semantic?.ok ? '正常' : (sub.semantic?.status === 'disabled' ? '关闭' : '降级');
+        countsText += ` · 同步 ${syncLabel} · 网关读 ${readLabel} · 语义 ${semLabel}`;
+        if (v2Health.degraded) countsText += '（已降级）';
+        const seq = sub.sync?.committedSeq ?? v2Health.daemon?.committedSeq ?? 0;
+        const lag = sub.semantic?.indexLagSeq ?? v2Health.daemon?.indexLagSeq ?? 0;
+        countsText += ` · seq ${seq} · 延迟 ${lag}`;
+        if ((sub.sync?.pending ?? v2Health.outbox?.pending ?? 0) > 0) {
+          countsText += ` · 待同步 ${sub.sync?.pending ?? v2Health.outbox.pending}`;
+        }
+        const tipParts = [
+          `同步: ${syncLabel}${sub.sync?.lastSuccessAt ? ' @ ' + formatStamp(sub.sync.lastSuccessAt) : ''}${sub.sync?.lastError ? ' (' + sub.sync.lastError + ')' : ''}`,
+          `网关读: ${readLabel}${sub.mcpRead?.roles?.supervisor?.lastSuccessAt ? ' @ ' + formatStamp(sub.mcpRead.roles.supervisor.lastSuccessAt) : ''}${sub.mcpRead?.roles?.supervisor?.lastError ? ' (' + sub.mcpRead.roles.supervisor.lastError + ')' : ''}`,
+          `语义: ${semLabel} (${sub.semantic?.status || 'unknown'})${sub.semantic?.lastSuccessAt ? ' @ ' + formatStamp(sub.semantic.lastSuccessAt) : ''}${sub.semantic?.lastError ? ' (' + sub.semantic.lastError + ')' : ''}`,
+        ];
+        tooltip = tipParts.join('\n');
+      } else {
+        const label = v2Health.ok ? '独立记忆在线' : '独立记忆异常';
+        const seq = v2Health.daemon.committedSeq ?? 0;
+        const lag = v2Health.daemon.indexLagSeq ?? 0;
+        countsText += ` · ${label} · seq ${seq} · 延迟 ${lag}`;
+        if (v2Health.outbox?.pending > 0) countsText += ` · 待同步 ${v2Health.outbox.pending}`;
+      }
     } else if (v2Health?.offline) {
       countsText += ' · 独立记忆离线';
+      tooltip = v2Health.error || '独立记忆服务离线';
     }
-    $('mem-counts').textContent = countsText;
+    countsEl.textContent = countsText;
+    if (tooltip) countsEl.title = tooltip;
+    else countsEl.removeAttribute?.('title');
     library.update(snapshot,names);
     await docs.update(snapshot,names);
   }

@@ -1,4 +1,11 @@
-import type { MemoryServiceClientPort, MemorySyncStats } from '../../contracts/memory-service-ports.js';
+import type {
+  MemoryDaemonHealthDto,
+  MemoryHealthSubsystems,
+  MemoryMcpProbeResult,
+  MemoryRoleTelemetry,
+  MemoryServiceClientPort,
+  MemorySyncStats,
+} from '../../contracts/memory-service-ports.js';
 import type { WebRouteModule } from './web-http.js';
 
 export interface MemoryServiceRoutesDeps {
@@ -6,9 +13,12 @@ export interface MemoryServiceRoutesDeps {
   getClient: () => MemoryServiceClientPort | undefined;
   syncNow: () => Promise<unknown>;
   getOutboxStats?: () => MemorySyncStats;
+  getPermissionAudit?: () => unknown;
+  syncWorkstreams?: () => Promise<unknown>;
 }
 
 const PREFIX = '/api/memory/v2/';
+const DEGRADED_ENGINE_STATES = new Set(['timeout', 'error', 'quarantined', 'offline', 'degraded']);
 
 function parseOptionalInt(raw: string | null): number | undefined {
   if (!raw || !raw.trim()) return undefined;
@@ -34,12 +44,103 @@ function errorPayload(err: unknown): { status: number; message: string } {
   return { status: safeStatus, message: err instanceof Error ? err.message : String(err) };
 }
 
+function buildHealthPayload(
+  client: MemoryServiceClientPort,
+  healthSettled: PromiseSettledResult<MemoryDaemonHealthDto>,
+  probeSettled: PromiseSettledResult<MemoryMcpProbeResult> | null,
+  outbox: MemorySyncStats | undefined,
+) {
+  const telemetry = client.getTelemetry?.();
+  const daemon = healthSettled.status === 'fulfilled' ? healthSettled.value : null;
+  const healthErr = healthSettled.status === 'rejected'
+    ? (healthSettled.reason instanceof Error ? healthSettled.reason.message : String(healthSettled.reason))
+    : undefined;
+  const syncOk = Boolean(daemon?.ok);
+  const sync = {
+    ok: syncOk,
+    status: syncOk ? 'ok' : (healthSettled.status === 'rejected' ? 'offline' : 'error'),
+    committedSeq: daemon?.committedSeq ?? 0,
+    pending: outbox?.pending ?? 0,
+    failed: outbox?.failed ?? 0,
+    conflict: outbox?.conflict ?? 0,
+    lastSuccessAt: telemetry?.sync.lastSuccessAt,
+    lastError: healthErr ?? telemetry?.sync.lastError,
+  };
+
+  const roles: Record<string, MemoryRoleTelemetry> = {};
+  if (telemetry?.mcpRead) {
+    for (const [k, v] of Object.entries(telemetry.mcpRead)) {
+      if (k === 'supervisor' || k.startsWith('work:')) roles[k] = { ...v };
+    }
+  }
+  const hasProbe = probeSettled !== null;
+  const probe = probeSettled?.status === 'fulfilled' ? probeSettled.value : null;
+  const probeErr = probeSettled?.status === 'rejected'
+    ? (probeSettled.reason instanceof Error ? probeSettled.reason.message : String(probeSettled.reason))
+    : probe?.error;
+  const mcpOk = hasProbe ? Boolean(probe?.ok) : syncOk;
+  if (hasProbe) {
+    roles.supervisor = {
+      ...roles.supervisor,
+      ok: mcpOk,
+      toolCount: probe?.toolCount ?? roles.supervisor?.toolCount,
+      lastSuccessAt: probe?.ok ? probe.checkedAt : roles.supervisor?.lastSuccessAt,
+      lastErrorAt: !mcpOk ? (probe?.checkedAt ?? new Date().toISOString()) : roles.supervisor?.lastErrorAt,
+      lastError: mcpOk ? undefined : probeErr,
+    };
+  }
+  const mcpRead = {
+    ok: mcpOk,
+    viaGateway: probe?.viaGateway ?? false,
+    degraded: !mcpOk || Object.values(roles).some((r) => !r.ok),
+    roles,
+  };
+
+  const daemonSidecar = daemon?.sidecar;
+  const telSemantic = telemetry?.semantic;
+  const configured = daemonSidecar?.configured ?? (daemonSidecar ? true : Boolean(telSemantic && telSemantic.status !== 'unknown'));
+  const semanticStatus = daemonSidecar?.status
+    ?? (telSemantic && telSemantic.status !== 'unknown' ? telSemantic.status : daemon?.engineStatus ?? (syncOk ? 'ok' : 'offline'));
+  const engineStatus = daemon?.engineStatus ?? telSemantic?.engineStatus;
+  const semanticError = daemonSidecar?.lastError ?? (telSemantic?.ok === false ? telSemantic.lastError : undefined);
+  const semanticOk = syncOk
+    && (configured ? !DEGRADED_ENGINE_STATES.has(semanticStatus) && semanticStatus !== 'disabled' : true)
+    && (!engineStatus || !DEGRADED_ENGINE_STATES.has(engineStatus))
+    && !(telSemantic?.ok === false && DEGRADED_ENGINE_STATES.has(telSemantic.status));
+
+  const semantic = {
+    ok: semanticOk,
+    configured,
+    status: semanticStatus,
+    engineStatus,
+    indexLagSeq: daemon?.indexLagSeq ?? 0,
+    lastSuccessAt: daemonSidecar?.lastSuccessAt ?? telSemantic?.lastSuccessAt,
+    lastError: semanticOk ? undefined : (semanticError ?? (semanticStatus !== 'ok' ? `status=${semanticStatus}` : undefined)),
+    lastLatencyMs: daemonSidecar?.lastLatencyMs ?? telSemantic?.lastLatencyMs,
+  };
+
+  const ok = sync.ok && mcpRead.ok;
+  const degraded = !ok || !semantic.ok || (daemon?.indexLagSeq ?? 0) > 0;
+  const subsystems: MemoryHealthSubsystems = { sync, mcpRead, semantic };
+  return { enabled: true, ok, degraded, daemon, outbox, subsystems };
+}
+
 export function createMemoryServiceRoutes(deps: MemoryServiceRoutesDeps): WebRouteModule {
   return {
     name: 'memory-service-v2',
     async handle({ method, url, readJson, sendJson }) {
       const p = url.pathname;
       if (!p.startsWith(PREFIX)) return false;
+
+      if (method === 'GET' && p === `${PREFIX}permission-audit`) {
+        if (!deps.getPermissionAudit) {
+          sendJson(503, { error: 'Permission audit is not configured.' });
+          return true;
+        }
+        sendJson(200, deps.getPermissionAudit());
+        return true;
+      }
+
       const client = deps.isEnabled() ? deps.getClient() : undefined;
       if (!client) {
         sendJson(503, { enabled: false, error: 'Independent memory service is disabled.' });
@@ -48,8 +149,25 @@ export function createMemoryServiceRoutes(deps: MemoryServiceRoutesDeps): WebRou
 
       try {
         if (method === 'GET' && p === `${PREFIX}health`) {
-          const daemon = await client.health({ role: 'supervisor' });
-          sendJson(200, { enabled: true, ok: daemon.ok, daemon, outbox: deps.getOutboxStats?.() });
+          const healthPromise = client.health({ role: 'supervisor' });
+          const probePromise = client.probeMcp
+            ? client.probeMcp({ role: 'supervisor' }, { timeoutMs: 1500 })
+            : null;
+          const [healthSettled, probeSettled] = await Promise.all([
+            Promise.allSettled([healthPromise]).then((r) => r[0]),
+            probePromise ? Promise.allSettled([probePromise]).then((r) => r[0]) : Promise.resolve(null),
+          ]);
+          sendJson(200, buildHealthPayload(client, healthSettled, probeSettled, deps.getOutboxStats?.()));
+          return true;
+        }
+
+        if (method === 'POST' && p === `${PREFIX}sync-workstreams`) {
+          if (!deps.syncWorkstreams) {
+            sendJson(503, { error: 'Workstream gateway sync is not configured.' });
+            return true;
+          }
+          const result = await deps.syncWorkstreams();
+          sendJson(200, result);
           return true;
         }
 

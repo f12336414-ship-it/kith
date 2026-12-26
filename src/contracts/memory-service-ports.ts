@@ -1,5 +1,11 @@
 import type { MemoryActiveConstraintDto } from './memory-constraints.js';
+import type {
+  MemoryClientTelemetrySnapshot,
+  MemoryDaemonHealthDto,
+  MemoryMcpProbeResult,
+} from './memory-health-types.js';
 export type { MemoryActiveConstraintDto } from './memory-constraints.js';
+export * from './memory-health-types.js';
 export type MemoryOutboxStatus = 'pending' | 'sending' | 'acked' | 'conflict' | 'failed';
 export type MemoryOutboxEntityKind = 'message' | 'task' | 'mission' | 'mission_node' | 'playbook';
 export type MemoryArtifactCategory = 'user_attachment' | 'deliverable' | 'ephemeral_ui';
@@ -131,6 +137,7 @@ export interface MemoryRecallResultDto {
   items: MemoryRecallItemDto[]; activeConstraints?: MemoryRecallItemDto[]; recentUnextractedEvents: MemoryRecallItemDto[]; suppressedStaleMemoryIds: string[];
   committedSeq: number; indexedThrough: number; extractedThrough: number; indexLagSeq: number;
   tailScanned: boolean; engineStatus: string; degraded: boolean;
+  sidecarStatus?: string; sidecarLatencyMs?: number;
 }
 
 export interface MemoryTimelineResultDto {
@@ -174,7 +181,7 @@ export interface MemoryServiceClientPort {
   listChanges(afterSeq: number, limit?: number, auth?: MemoryServiceClientAuth): Promise<{ committedSeq: number; changes: MemoryChangeEvent[] }>;
   listActiveConstraints?(auth?: MemoryServiceClientAuth): Promise<{ committedSeq: number; constraints: MemoryActiveConstraintDto[] }>;
   recall(
-    input: { query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean },
+    input: { query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean; sidecarBudgetMs?: number },
     auth?: MemoryServiceClientAuth,
     opts?: { signal?: AbortSignal }
   ): Promise<MemoryRecallResultDto>;
@@ -203,14 +210,13 @@ export interface MemoryServiceClientPort {
     input: { targetKind: 'event' | 'memory' | 'artifact'; targetId: string; operationId: string; reason?: string },
     auth?: MemoryServiceClientAuth
   ): Promise<unknown>;
-  health(auth?: MemoryServiceClientAuth): Promise<{
-    ok: boolean;
-    committedSeq: number;
-    indexedThrough?: number;
-    extractedThrough?: number;
-    indexLagSeq?: number;
-    engineStatus?: string;
-  }>;
+  health(auth?: MemoryServiceClientAuth): Promise<MemoryDaemonHealthDto>;
+  probeMcp?(auth: MemoryServiceClientAuth, opts?: { timeoutMs?: number }): Promise<MemoryMcpProbeResult>;
+  registerWork?(
+    input: { workId: string; alias: string; title?: string },
+    auth?: MemoryServiceClientAuth
+  ): Promise<{ ok: boolean; workId: string; alias: string }>;
+  getTelemetry?(): MemoryClientTelemetrySnapshot;
 }
 
 export type PlaybookTransitionType =

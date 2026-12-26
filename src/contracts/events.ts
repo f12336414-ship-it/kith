@@ -142,6 +142,13 @@ export interface KithEventMap {
     slug: string;
     item: WorkstreamActivityItem;
   };
+  'workstream.lifecycle': {
+    action: 'created' | 'updated';
+    slug: string;
+    workId?: string;
+    title?: string;
+    status: string;
+  };
   'mission.updated': {
     missionId: string;
     status: string;

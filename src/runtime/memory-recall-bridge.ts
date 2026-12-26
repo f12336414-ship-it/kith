@@ -35,6 +35,7 @@ export interface RecallQueryInput {
   maxChars?: number;
   includePlaybookHistory?: boolean;
   callerScopeId?: string;
+  sidecarBudgetMs?: number;
 }
 
 export interface MemoryRecallClientLike {
@@ -84,6 +85,12 @@ function workHintFrom(scopeId: string, workId?: string): string | undefined {
   if (workId && workId.trim()) return workId.trim();
   if (scopeId.startsWith('ws:') && scopeId.length > 3) return scopeId.slice(3);
   return undefined;
+}
+
+function computeSidecarBudgetMs(primaryTimeoutMs: number, timeoutMs: number): number {
+  return timeoutMs > primaryTimeoutMs
+    ? Math.max(50, Math.min(450, timeoutMs - Math.max(150, primaryTimeoutMs)))
+    : 0;
 }
 
 async function runWithTimeout<T>(
@@ -146,6 +153,7 @@ export class MemoryRecallBridge {
     if (!query) return null;
 
     const timeoutMs = Math.max(settings.primaryTimeoutMs, settings.semanticTimeoutMs);
+    const sidecarBudgetMs = computeSidecarBudgetMs(settings.primaryTimeoutMs, timeoutMs);
     const response = await runWithTimeout(
       (signal) => this.client.recall(
         {
@@ -154,6 +162,7 @@ export class MemoryRecallBridge {
           limit: settings.maxItemsPerTurn,
           maxChars: settings.maxCharsPerTurn,
           callerScopeId: req.scopeId,
+          sidecarBudgetMs,
         },
         { signal },
       ),
@@ -194,6 +203,7 @@ export class MemoryRecallBridge {
     if (!query) return null;
 
     const timeoutMs = Math.max(settings.primaryTimeoutMs, settings.semanticTimeoutMs);
+    const sidecarBudgetMs = computeSidecarBudgetMs(settings.primaryTimeoutMs, timeoutMs);
     const response = await runWithTimeout(
       (signal) => this.client.recall(
         {
@@ -203,6 +213,7 @@ export class MemoryRecallBridge {
           maxChars: settings.maxCharsPerTurn,
           includePlaybookHistory: false,
           callerScopeId: req.scopeId,
+          sidecarBudgetMs,
         },
         { signal },
       ),
