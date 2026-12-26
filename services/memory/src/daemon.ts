@@ -7,7 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { exportTombstoneCheckpoint } from './archive-helpers.js';
 import { AuthStore } from './auth-store.js';
 import { buildMemoryExtractorFromConfig } from './cognition-llm.js';
-import type { CognitionMode } from './cognition-types.js';
+import { consolidateOwnerMemory, listDigests } from './cognition-synthesis.js';
+import type { CognitionMode, DigestCategory } from './cognition-types.js';
 import type { MemoryExtractorAdapter } from './extractor.js';
 import { MemoryJobWorker } from './job-worker.js';
 import { MemoryQueryEngine } from './query.js';
@@ -135,6 +136,7 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
       exportTombstoneCheckpoint(store!, `${tombstoneBackupPath}.checkpoint.json`);
       return count;
     };
+    const validCategories = new Set<DigestCategory>(['viewpoint_evolution', 'decision_ledger', 'project_evolution', 'long_term_goals']);
     server = createMemoryHttpServer({
       store,
       query,
@@ -142,6 +144,13 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
       sidecar,
       worker,
       onForget: () => { backupTombstones(); },
+      onConsolidate: (ownerId) => consolidateOwnerMemory(store!, ownerId),
+      onListDigests: (ownerId, category) => {
+        if (category && !validCategories.has(category as DigestCategory)) {
+          throw new MemoryError('INVALID_PARAM', `Invalid digest category: ${category}`, 400);
+        }
+        return listDigests(store!, ownerId, category as DigestCategory | undefined);
+      },
     });
 
     const targetPort = opts.port ?? 3195;
