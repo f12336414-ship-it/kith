@@ -422,3 +422,199 @@ test('recallWithRouting gates reflect on capabilities.reflect and verifies autho
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('shadowCompare does not query primary twice when shadow is missing or invalid', async () => {
+  const dir = tmpDir('kith-mem-noshadow-');
+  const store = new MemoryCoreStore(dir);
+  try {
+    const ownerId = 'owner_noshadow';
+    const auth = { ownerId, role: 'supervisor-reader' };
+    store.appendEvents(ownerId, 'src', [
+      { sourceEventId: 'ns1', kind: 'note', actor: 'user', body: 'solo-primary alpha', occurredAt: '2026-01-01T00:00:00Z', sensitivity: 'public' },
+    ]);
+    let primaryRecallCalls = 0;
+    const basePrimary = createInMemoryEngine('solo-a');
+    const primary = {
+      ...basePrimary,
+      async recall(owner, query, limit, opts) {
+        primaryRecallCalls += 1;
+        return basePrimary.recall(owner, query, limit, opts);
+      },
+    };
+    const orch = new EngineOrchestrator(store);
+    orch.registerEngine({ ownerId, consumerId: 'primary-solo', adapter: primary, role: 'primary' });
+    await orch.catchUpConsumer(ownerId, 'primary-solo', 10);
+
+    const cmpNoShadow = await orch.shadowCompare(ownerId, { query: 'solo-primary', limit: 5 }, auth);
+    assert.equal(primaryRecallCalls, 1);
+    assert.equal(cmpNoShadow.primaryConsumerId, 'primary-solo');
+    assert.equal(cmpNoShadow.shadowConsumerId, null);
+    assert.ok(cmpNoShadow.primaryIds.length >= 1);
+    assert.deepEqual(cmpNoShadow.shadowIds, []);
+    assert.deepEqual(cmpNoShadow.overlapIds, []);
+    assert.equal(cmpNoShadow.overlapCount, 0);
+    assert.deepEqual(cmpNoShadow.primaryOnly, cmpNoShadow.primaryIds);
+    assert.deepEqual(cmpNoShadow.shadowOnly, []);
+    assert.equal(cmpNoShadow.shadowLatencyMs, 0);
+    assert.equal(cmpNoShadow.shadowResponse.consumerId, null);
+    assert.equal(cmpNoShadow.shadowResponse.engineBlockedReason, 'no_consumer');
+    assert.equal(cmpNoShadow.shadowResponse.sidecarStatus, 'disabled');
+    assert.deepEqual(cmpNoShadow.shadowResponse.items, []);
+    assert.equal(cmpNoShadow.shadowResponse.reflectText, null);
+
+    let realShadowCalls = 0;
+    const baseShadow = createInMemoryEngine('real-shadow');
+    const realShadow = {
+      ...baseShadow,
+      async recall(owner, query, limit, opts) {
+        realShadowCalls += 1;
+        return baseShadow.recall(owner, query, limit, opts);
+      },
+    };
+    orch.registerEngine({ ownerId, consumerId: 'shadow-real', adapter: realShadow, role: 'shadow' });
+    await orch.catchUpConsumer(ownerId, 'shadow-real', 10);
+
+    const cmpMissingId = await orch.shadowCompare(ownerId, { query: 'solo-primary', limit: 5 }, auth, { shadowConsumerId: 'does-not-exist' });
+    assert.equal(primaryRecallCalls, 2);
+    assert.equal(realShadowCalls, 0);
+    assert.equal(cmpMissingId.shadowConsumerId, null);
+    assert.equal(cmpMissingId.overlapCount, 0);
+    assert.deepEqual(cmpMissingId.shadowIds, []);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('catchUpConsumer revokes previously ingested items reclassified to egress-denied sensitivity and ignores 404', async () => {
+  const dir = tmpDir('kith-mem-revoke-');
+  const store = new MemoryCoreStore(dir);
+  try {
+    const ownerId = 'owner_revoke';
+    const [evPub] = store.appendEvents(ownerId, 'src', [
+      { sourceEventId: 'rv1', kind: 'note', actor: 'user', body: 'originally public note', occurredAt: '2026-01-01T00:00:00Z', sensitivity: 'public' },
+    ]);
+    const memPub = store.createMemory(ownerId, {
+      kind: 'fact', subjectKey: 'rv', subject: 'RvKey', value: 'RvVal', appliesTo: 'global',
+      basis: 'user_explicit', generatorVersion: '1', validFrom: '2026-01-01T00:00:00Z',
+      sourceEventIds: [evPub.eventId], sensitivity: 'public',
+    });
+
+    const removedCalls = [];
+    const baseCloud = createInMemoryEngine('cloud-revoke', { egressPolicy: DEFAULT_CLOUD_EGRESS_POLICY });
+    const cloudAdapter = {
+      ...baseCloud,
+      async remove(owner, kind, id, rev) {
+        removedCalls.push({ owner, kind, id, rev });
+        return baseCloud.remove(owner, kind, id, rev);
+      },
+    };
+    const orch = new EngineOrchestrator(store);
+    orch.registerEngine({ ownerId, consumerId: 'cloud-rv', adapter: cloudAdapter, role: 'primary', egressPolicy: DEFAULT_CLOUD_EGRESS_POLICY });
+
+    const cu1 = await orch.catchUpConsumer(ownerId, 'cloud-rv', 20);
+    assert.equal(cu1.ingested, 2);
+    assert.equal(cu1.denied, 0);
+    assert.equal((await cloudAdapter.recall(ownerId, 'originally public', 10)).length, 1);
+    assert.equal((await cloudAdapter.recall(ownerId, 'RvVal', 10)).length, 1);
+
+    // Simulate reclassification of both event and memory from public -> private/sensitive with new CDC entries.
+    const nextEvSeq = store.currentSeq(ownerId) + 1;
+    const nextMemSeq = nextEvSeq + 1;
+    const now = '2026-01-02T00:00:00Z';
+    store.db.prepare('UPDATE events SET sensitivity = ? WHERE owner_id = ? AND event_id = ?').run('private', ownerId, evPub.eventId);
+    store.db.prepare('INSERT INTO changes (owner_id, seq, target_kind, target_id, revision, operation, tombstone_key_hash, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(ownerId, nextEvSeq, 'event', evPub.eventId, null, 'event_reclassified', null, now);
+    store.db.prepare('UPDATE memories SET sensitivity = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?').run('sensitive', ownerId, memPub.memoryId, memPub.revision);
+    store.db.prepare('INSERT INTO changes (owner_id, seq, target_kind, target_id, revision, operation, tombstone_key_hash, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(ownerId, nextMemSeq, 'memory', memPub.memoryId, memPub.revision, 'memory_reclassified', null, now);
+
+    const cu2 = await orch.catchUpConsumer(ownerId, 'cloud-rv', 20);
+    assert.equal(cu2.ingested, 0);
+    assert.equal(cu2.denied, 2);
+    assert.equal(removedCalls.length, 2);
+    assert.equal((await cloudAdapter.recall(ownerId, 'originally public', 10)).length, 0);
+    assert.equal((await cloudAdapter.recall(ownerId, 'RvVal', 10)).length, 0);
+
+    // 404 / not-found errors from adapter.remove on egress-denied items must be swallowed idempotently.
+    const err404Adapter = {
+      ...createInMemoryEngine('cloud-404', { egressPolicy: DEFAULT_CLOUD_EGRESS_POLICY }),
+      async remove() {
+        const err = new Error('document missing');
+        err.statusCode = 404;
+        throw err;
+      },
+    };
+    orch.registerEngine({ ownerId, consumerId: 'cloud-404', adapter: err404Adapter, role: 'shadow', egressPolicy: DEFAULT_CLOUD_EGRESS_POLICY });
+    const cu404 = await orch.catchUpConsumer(ownerId, 'cloud-404', 20);
+    assert.equal(cu404.ok, true);
+    assert.equal(cu404.denied, 4);
+
+    // Non-404 errors must still propagate.
+    const err500Adapter = {
+      ...createInMemoryEngine('cloud-500', { egressPolicy: DEFAULT_CLOUD_EGRESS_POLICY }),
+      async remove() {
+        const err = new Error('upstream failure');
+        err.statusCode = 500;
+        throw err;
+      },
+    };
+    orch.registerEngine({ ownerId, consumerId: 'cloud-500', adapter: err500Adapter, role: 'shadow', egressPolicy: DEFAULT_CLOUD_EGRESS_POLICY });
+    await assert.rejects(() => orch.catchUpConsumer(ownerId, 'cloud-500', 20), /upstream failure/);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('scanChangeFeed strips payload fields on deleted event, memory, and artifact entries', () => {
+  const dir = tmpDir('kith-mem-delstrip-');
+  const store = new MemoryCoreStore(dir);
+  try {
+    const ownerId = 'owner_delstrip';
+    const payload = Buffer.from('secret attachment', 'utf8');
+    const digest = createHash('sha256').update(payload).digest('hex');
+    store.blobs.putBuffer(digest, payload);
+    const art = store.registerArtifact(ownerId, {
+      digest, bytes: payload.length, mediaType: 'text/plain', filename: 'secret.txt',
+      category: 'user_attachment', sensitivity: 'public', extensions: { 'ext.v1': { tag: 'art' } },
+    });
+    const [ev] = store.appendEvents(ownerId, 'src', [
+      {
+        sourceEventId: 'ds1', kind: 'note', actor: 'user', body: 'event to delete',
+        occurredAt: '2026-01-01T00:00:00Z', sensitivity: 'public',
+        artifactDigests: [digest], metadata: { secretMeta: 'keep-out' }, extensions: { 'voice.v1': { durationMs: 500 } },
+      },
+    ]);
+    const mem = store.createMemory(ownerId, {
+      kind: 'fact', subjectKey: 'ds', subject: 'DelKey', value: 'DelVal', appliesTo: 'global',
+      basis: 'user_explicit', generatorVersion: '1', validFrom: '2026-01-01T00:00:00Z',
+      sourceEventIds: [ev.eventId], artifactIds: [art.artifactId],
+      metadata: { memoMeta: 'keep-out' }, extensions: { 'mem.v1': { confidence: 0.9 } }, sensitivity: 'public',
+    });
+
+    const seqBeforeDeletes = store.currentSeq(ownerId);
+    const now = '2026-01-02T00:00:00Z';
+    // Record deletion operations while underlying rows still exist in DB to verify hydration strips all payload fields.
+    store.db.prepare('INSERT INTO changes (owner_id, seq, target_kind, target_id, revision, operation, tombstone_key_hash, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(ownerId, seqBeforeDeletes + 1, 'event', ev.eventId, null, 'event_deleted', 'hash-ev', now);
+    store.db.prepare('INSERT INTO changes (owner_id, seq, target_kind, target_id, revision, operation, tombstone_key_hash, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(ownerId, seqBeforeDeletes + 2, 'memory', mem.memoryId, mem.revision, 'memory_withdrawn', 'hash-mem', now);
+    store.db.prepare('INSERT INTO changes (owner_id, seq, target_kind, target_id, revision, operation, tombstone_key_hash, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(ownerId, seqBeforeDeletes + 3, 'artifact', art.artifactId, null, 'artifact_deleted', 'hash-art', now);
+
+    const page = scanChangeFeed(store, ownerId, seqBeforeDeletes, 10);
+    assert.equal(page.entries.length, 3);
+    for (const entry of page.entries) {
+      assert.equal(entry.deleted, true);
+      assert.equal(entry.text, null);
+      assert.deepEqual(entry.artifactIds, []);
+      assert.deepEqual(entry.relations, []);
+      assert.equal(entry.metadata, null);
+      assert.equal(entry.extensions, null);
+    }
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

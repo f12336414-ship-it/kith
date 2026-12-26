@@ -87,45 +87,47 @@ function hydrateChangeEntry(
 
   if (targetKind === 'event') {
     const ev = store.getEventById(ownerId, targetId);
+    const deleted = operation === 'event_deleted' || !ev || ev.deletedAt !== null || ev.body === null;
+    if (deleted) return { ...base, sensitivity: ev?.sensitivity ?? 'private', scope: ev?.context?.workId ?? null, actor: ev?.actor ?? null, occurredAt: ev?.occurredAt ?? recordedAt, deleted: true };
     const relations = loadOutgoingRelations(store, ownerId, 'event', targetId);
     const artifactIds = relations.filter((r) => r.toKind === 'artifact').map((r) => r.toId);
-    const deleted = operation === 'event_deleted' || !ev || ev.deletedAt !== null || ev.body === null;
     return {
       ...base,
-      sensitivity: ev?.sensitivity ?? 'private',
-      scope: ev?.context?.workId ?? null,
-      text: deleted ? null : ev.body,
-      actor: ev?.actor ?? null,
-      occurredAt: ev?.occurredAt ?? recordedAt,
+      sensitivity: ev.sensitivity,
+      scope: ev.context?.workId ?? null,
+      text: ev.body,
+      actor: ev.actor,
+      occurredAt: ev.occurredAt,
       artifactIds,
       relations,
-      deleted,
-      metadata: ev ? {
+      deleted: false,
+      metadata: {
         ...(ev.metadata ?? {}),
         kind: ev.kind,
         actor: ev.actor,
         seq: ev.seq,
         ...(operation === 'event_artifacts_attached' ? { event_artifacts_attached: true } : {}),
         ...(artifactIds.length > 0 ? { artifact_ids: artifactIds } : {}),
-      } : null,
-      extensions: ev?.extensions ?? null,
+      },
+      extensions: ev.extensions ?? null,
     };
   }
 
   if (targetKind === 'memory') {
     const mem = store.getMemoryById(ownerId, targetId, revision ?? undefined);
-    const relations = loadOutgoingRelations(store, ownerId, 'memory', targetId);
     const deleted = operation === 'memory_deleted' || operation === 'memory_withdrawn' || !mem || mem.status === 'withdrawn';
+    if (deleted) return { ...base, sensitivity: mem?.sensitivity ?? 'private', scope: mem?.appliesTo ?? null, occurredAt: mem?.validFrom ?? recordedAt, deleted: true };
+    const relations = loadOutgoingRelations(store, ownerId, 'memory', targetId);
     return {
       ...base,
-      sensitivity: mem?.sensitivity ?? 'private',
-      scope: mem?.appliesTo ?? null,
-      text: deleted ? null : `${mem.subject}: ${mem.value}`,
-      occurredAt: mem?.validFrom ?? recordedAt,
-      artifactIds: mem?.artifactIds ?? [],
+      sensitivity: mem.sensitivity,
+      scope: mem.appliesTo,
+      text: `${mem.subject}: ${mem.value}`,
+      occurredAt: mem.validFrom,
+      artifactIds: mem.artifactIds,
       relations,
-      deleted,
-      metadata: mem ? {
+      deleted: false,
+      metadata: {
         ...(mem.metadata ?? {}),
         kind: mem.kind,
         basis: mem.basis,
@@ -133,21 +135,22 @@ function hydrateChangeEntry(
         seq: mem.seq,
         source_event_ids: mem.sourceEventIds,
         ...(mem.artifactIds.length > 0 ? { artifact_ids: mem.artifactIds } : {}),
-      } : null,
-      extensions: mem?.extensions ?? null,
+      },
+      extensions: mem.extensions ?? null,
     };
   }
 
   if (targetKind === 'artifact') {
     const art = store.getArtifactById(ownerId, targetId);
     const deleted = operation === 'artifact_deleted' || !art || art.deletedAt !== null;
+    if (deleted) return { ...base, sensitivity: art?.sensitivity ?? 'private', deleted: true };
     return {
       ...base,
-      sensitivity: art?.sensitivity ?? 'private',
+      sensitivity: art.sensitivity,
       artifactIds: [targetId],
-      deleted,
-      metadata: art ? { digest: art.digest, mediaType: art.mediaType, filename: art.filename, category: art.category } : null,
-      extensions: art?.extensions ?? null,
+      deleted: false,
+      metadata: { digest: art.digest, mediaType: art.mediaType, filename: art.filename, category: art.category },
+      extensions: art.extensions ?? null,
     };
   }
 
