@@ -74,19 +74,21 @@ export function clearCircuitOnWorkstreamRecovery(
     deps.activity?.recordRecovery(slug, '工位修复/核验任务已成功完成，自动解除熔断', 'ok', receipt.taskId);
     recovered = true;
   }
-  if (isUserTask && task && deps.taskRepo) {
-    const cancelled = clearStaleHumanCheckTasksWithRecords(
-      deps.taskRepo, slug, '后续任务已完成，自动清理过期中断任务。',
-      (id) => deps.events?.resolveByTask(id, 'queued', '后续任务已完成，释放事件占用'),
-      task.createdAt, task.kind,
-    );
-    notifyCrossScopeSuperseded(deps, ws, task, cancelled);
-    const latestWs = recovered ? deps.workstreams.getWorkstream(slug) : ws;
-    if (latestWs?.waitFor === 'user' && !latestWs.waitReason?.includes('定时未登记')) {
-      transitionWorkstreamWait(deps.workstreams, slug, { type: 'user_wait_resolved', ws: latestWs });
-      deps.activity?.recordRecovery(slug, '工位后续任务已完成，自动解除等待确认状态', 'ok', receipt.taskId);
+  if (task && deps.taskRepo) {
+    const targetId = readSupersedesTaskId(task);
+    const cancelledCount = targetId
+      ? clearSupersededHumanCheckTasks(deps.taskRepo, slug, [targetId], '后续接替任务已完成，已收口原中断任务。',
+          (id) => deps.events?.resolveByTask(id, 'queued', '后续任务已完成，释放事件占用'))
+      : 0;
+    if (cancelledCount > 0) {
+      const targetTask = deps.taskRepo.getById?.(targetId!);
+      if (targetTask) notifyCrossScopeSuperseded(deps, ws, task, [targetTask]);
       recovered = true;
-    } else if (cancelled.length > 0) {
+    }
+    const latestWs = recovered ? deps.workstreams.getWorkstream(slug) : ws;
+    if (isUserTask && latestWs?.waitFor === 'user' && !latestWs.waitReason?.includes('定时未登记') && !hasRemainingHumanCheck(deps.taskRepo, slug)) {
+      transitionWorkstreamWait(deps.workstreams, slug, { type: 'user_wait_resolved', ws: latestWs });
+      deps.activity?.recordRecovery(slug, '工位后续任务已完成且无待核对任务，自动解除等待确认状态', 'ok', receipt.taskId);
       recovered = true;
     }
   }
@@ -125,6 +127,20 @@ function readCheckpointDetail(task: TaskRecord): string {
   return task.checkpointJson.trim().slice(0, 180);
 }
 
+function readSupersedesTaskId(task: TaskRecord): string | undefined {
+  try {
+    const parsed = JSON.parse(task.payloadJson) as { supersedesTaskId?: unknown; trigger?: { supersedesTaskId?: unknown } };
+    const raw = typeof parsed.supersedesTaskId === 'string' ? parsed.supersedesTaskId : parsed.trigger?.supersedesTaskId;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+  } catch { return undefined; }
+}
+
+function hasRemainingHumanCheck(taskRepo: Pick<TaskRepo, 'listActive'>, slug: string): boolean {
+  return taskRepo.listActive().some((t) =>
+    t.status === 'needs_human_check' && (readStep(t.payloadJson).slug || parseWorkstreamScopeSlug(t.scopeId)) === slug
+  );
+}
+
 export const isWorkstreamLoopTask = (t: TaskRecord): boolean => t.kind === 'workstream-step' || t.kind === 'workstream-reconcile';
 
 export function listWorkstreamHumanCheckIds(taskRepo: Pick<TaskRepo, 'listActive'>, slug: string): string[] {
@@ -132,29 +148,6 @@ export function listWorkstreamHumanCheckIds(taskRepo: Pick<TaskRepo, 'listActive
     .filter((t) => t.status === 'needs_human_check' && isWorkstreamLoopTask(t)
       && (readStep(t.payloadJson).slug || parseWorkstreamScopeSlug(t.scopeId)) === slug)
     .map((t) => t.id);
-}
-
-export function clearStaleHumanCheckTasksWithRecords(
-  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>,
-  slug: string,
-  reason: string,
-  onCancelledTask?: (taskId: string) => void,
-  beforeIso?: string,
-  completedKind?: string,
-): TaskRecord[] {
-  const cancelled: TaskRecord[] = [];
-  const now = new Date().toISOString();
-  for (const task of taskRepo.listActive()) {
-    if (task.status !== 'needs_human_check' || task.humanCheckReason === 'approval_interrupted') continue;
-    if (completedKind && task.kind !== completedKind && task.kind !== 'workstream-step') continue;
-    const taskSlug = readStep(task.payloadJson).slug || parseWorkstreamScopeSlug(task.scopeId);
-    if (taskSlug !== slug) continue;
-    if (beforeIso && task.createdAt >= beforeIso) continue;
-    taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({ taskId: task.id, status: 'cancelled', summary: reason, finishedAt: now }));
-    onCancelledTask?.(task.id);
-    cancelled.push(task);
-  }
-  return cancelled;
 }
 
 export function clearSupersededHumanCheckTasks(
@@ -220,19 +213,21 @@ export function recoverInterruptedWorkstreams(deps: {
     if (!ws || ws.status !== 'active' || latest?.status !== 'done') continue;
     if (latest.receipt?.platformIssues?.length || pendingScopeActions(deps.actionRepo, ws.slug, activeTasks).length > 0) continue;
     const staleList = staleBySlug.get(meta.slug) ?? [];
-    const canHeal = (t: TaskRecord) => t.humanCheckReason !== 'approval_interrupted' && (t.kind === latest.kind || t.kind === 'workstream-step');
-    if (!staleList.some((t) => t.id === latest.parentTaskId) && staleList.some((t) => t.createdAt < latest.createdAt && canHeal(t))) {
-      const cancelled = clearStaleHumanCheckTasksWithRecords(deps.taskRepo, ws.slug, '启动核对发现后续任务已完成，自动清理过期中断任务。', deps.onCancelledTask, latest.createdAt, latest.kind);
-      notifyCrossScopeSuperseded(deps, ws, latest, cancelled);
-      const cancelledIds = new Set(cancelled.map((t) => t.id));
-      const remaining = staleList.filter((t) => !cancelledIds.has(t.id));
-      if (remaining.length) staleBySlug.set(meta.slug, remaining); else staleBySlug.delete(meta.slug);
-      if (cancelled.length > 0 && !recovered.includes(ws.slug)) recovered.push(ws.slug);
+    const targetId = readSupersedesTaskId(latest);
+    if (targetId && staleList.some((t) => t.id === targetId)) {
+      const targetTask = staleList.find((t) => t.id === targetId)!;
+      const count = clearSupersededHumanCheckTasks(deps.taskRepo, ws.slug, [targetId], '启动核对发现显式接替任务已完成，已收口原中断任务。', deps.onCancelledTask);
+      if (count > 0) {
+        notifyCrossScopeSuperseded(deps, ws, latest, [targetTask]);
+        const remaining = staleList.filter((t) => t.id !== targetId);
+        if (remaining.length) staleBySlug.set(meta.slug, remaining); else staleBySlug.delete(meta.slug);
+        if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
+      }
     }
     const freshWs = deps.workstreams.getWorkstream(ws.slug) ?? ws;
-    if (freshWs.waitFor === 'user' && !freshWs.waitReason?.includes('定时未登记') && latest.kind !== 'workstream-step' && latest.kind !== 'system-sandbox') {
+    if (freshWs.waitFor === 'user' && !freshWs.waitReason?.includes('定时未登记') && latest.kind !== 'workstream-step' && latest.kind !== 'system-sandbox' && !hasRemainingHumanCheck(deps.taskRepo, ws.slug)) {
       transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'user_wait_resolved', ws: freshWs });
-      deps.activity?.recordRecovery(ws.slug, '启动核对发现工位后续任务已完成，自动解除历史等待确认状态', 'ok', latest.id);
+      deps.activity?.recordRecovery(ws.slug, '启动核对发现工位后续任务已完成且无待核对任务，自动解除历史等待确认状态', 'ok', latest.id);
       if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
     }
   }

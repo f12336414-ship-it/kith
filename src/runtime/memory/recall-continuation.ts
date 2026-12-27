@@ -1,4 +1,5 @@
-import { MEMORY_REFERENCE_HEADER, type RecallItemLike, type RecallResponseLike, type SessionInjectState } from './memory-recall-format.js';
+import { prioritizeActiveTasks } from '../../kernel/context-priority.js';
+import { MEMORY_REFERENCE_HEADER, type RecallItemLike, type SessionInjectState } from './memory-recall-format.js';
 
 export interface OpenTaskSummary {
   id: string;
@@ -92,6 +93,13 @@ const RELATIVE_DATE_RE = /(?:上周|上星期|上礼拜|这周|本周|昨天|前
 const LEADING_CONT_PREFIX_RE = /^(?:接着做|继续做|继续之前|接着之前|续做|帮我查一下|查一下|找一下|找出)\s*/i;
 const EDGE_CLEAN_RE = /^[\s的,，、。:：]+|[\s,，、。?？!！]+$/g;
 
+const TASK_INTENT_RE = /(?:任务|待办|进度|工作|工单|回执|\btasks?\b|\bworkstream\b|\bmission\b)/i;
+const TRAILING_TASK_NOUN_RE = /(?:的)?(?:任务|工作|事项|进度|事情|待办|\btasks?\b|\bwork\b)+$/i;
+
+export function isTaskContinuationIntent(query: string): boolean {
+  return isContinuationQuery(query) || TASK_INTENT_RE.test(query.trim());
+}
+
 export function extractTopicWithoutRelativeDate(query: string): string {
   const stripped = query
     .trim()
@@ -100,7 +108,8 @@ export function extractTopicWithoutRelativeDate(query: string): string {
     .replace(/\s+/g, ' ')
     .replace(EDGE_CLEAN_RE, '')
     .trim();
-  return stripped;
+  const withoutTask = stripped.replace(TRAILING_TASK_NOUN_RE, '').replace(EDGE_CLEAN_RE, '').trim();
+  return withoutTask || stripped;
 }
 
 export function shouldPreferTemporalWindow(query: string, now = new Date()): boolean {
@@ -127,32 +136,6 @@ export function openTaskKey(t: OpenTaskSummary): string {
   return `task:${t.id}@${t.status}@${t.updatedAt}`;
 }
 
-export function timelineEventsToRecallItems(events: readonly TimelineEventLike[], maxItems: number): RecallItemLike[] {
-  const out: RecallItemLike[] = [];
-  for (const ev of events) {
-    if (!ev.body || !ev.body.trim()) continue;
-    out.push({
-      targetKind: 'event',
-      id: ev.eventId,
-      kind: ev.kind ?? 'event_record',
-      text: ev.body.trim(),
-      basis: 'event_record',
-      occurredAt: ev.occurredAt,
-      source: 'timeline_window',
-    });
-    if (out.length >= maxItems) break;
-  }
-  return out;
-}
-
-export function timelineToRecallResponse(events: readonly TimelineEventLike[], maxItems: number): RecallResponseLike {
-  return {
-    items: timelineEventsToRecallItems(events, maxItems),
-    recentUnextractedEvents: [],
-    suppressedStaleMemoryIds: [],
-  };
-}
-
 export function prepareOpenTasksSection(
   openTasks: readonly OpenTaskSummary[],
   opts: { maxItems: number; maxChars: number; state?: SessionInjectState },
@@ -160,7 +143,7 @@ export function prepareOpenTasksSection(
   if (openTasks.length === 0 || opts.maxChars <= 0) return { section: null, addedKeys: [] };
   const taskLines: string[] = [];
   const addedKeys: string[] = [];
-  for (const t of openTasks) {
+  for (const t of prioritizeActiveTasks(openTasks)) {
     if (taskLines.length >= opts.maxItems) break;
     const key = openTaskKey(t);
     if (opts.state?.injectedKeys.has(key)) continue;

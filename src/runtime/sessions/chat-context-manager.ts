@@ -120,6 +120,16 @@ export class ChatContextManager implements ContextLookupPort {
     };
   }
 
+  getActiveScopeConstraints(scopeId: string, excludeMsgId?: string): string[] {
+    const cleanScope = normalizeScopeId(scopeId);
+    const state = this.deps.messageRepo.getScopeContext?.(cleanScope);
+    const saved = state?.constraints ?? [];
+    if (saved.length === 0) return [];
+    const page = this.deps.messageRepo.contextPage(cleanScope, state?.summaryUpToMsgId, state?.windowStartAt);
+    const rawHistory = excludeMsgId ? page.filter((m) => m.id !== excludeMsgId) : page;
+    return filterActiveConstraints(saved, rawHistory).constraints;
+  }
+
   startNewTopic(rawScopeId = DEFAULT_CHAT_SCOPE): { scopeId: string; windowStartAt: string } {
     const scopeId = normalizeScopeId(rawScopeId);
     const now = new Date().toISOString();

@@ -150,7 +150,7 @@ test('State matrix: cross-session 1-line bridge delivers ONCE to main on live co
 
       const tWsSuccess = h.tasks.dispatchTask({
         kind: 'research', title: '补全归因报告', project: 'douyin-ops', scopeId: 'ws:douyin-ops',
-        sideEffect: false, payload: { project: 'douyin-ops' },
+        sideEffect: false, payload: { project: 'douyin-ops', supersedesTaskId: tMainInterrupted.id },
       }, undefined, { origin: 'user_workstream' }).task;
       h.store.tasks.claim(tWsSuccess);
       const doneReceipt = { taskId: tWsSuccess.id, scopeId: 'ws:douyin-ops', status: 'done', summary: '归因报告已完成', finishedAt: new Date().toISOString() };
@@ -181,7 +181,7 @@ test('State matrix: cross-session 1-line bridge delivers ONCE to main on live co
       await delay(10);
       const tNewBlog = h.tasks.dispatchTask({
         kind: 'research', title: '新博客复盘', project: 'blog-ops', scopeId: 'ws:blog-ops',
-        sideEffect: false, payload: { project: 'blog-ops' },
+        sideEffect: false, payload: { project: 'blog-ops', supersedesTaskId: tOldBlog.id },
       }, undefined, { origin: 'user_workstream' }).task;
       h.store.tasks.claim(tNewBlog);
       h.store.tasks.finish({ taskId: tNewBlog.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() });

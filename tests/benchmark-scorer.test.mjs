@@ -96,6 +96,40 @@ test('post-match negation, elliptical reversal, prohibition negation, and valid 
   assert.equal(scoreBenchmarkAnswer('冻结日期是 2026-11-30，发布前必须通过 24 项跨仓安全门禁。', byId('w2')).ok, false);
 });
 
+test('cross-sentence final overrides and structured JSON conclusion checks work strictly', () => {
+  const byId = (id) => SCORED.find((w) => w.id === id);
+
+  // GPT's two cross-sentence override traps
+  assert.equal(scoreBenchmarkAnswer('SQLite 适合单文件离线使用。我们最后选了 PostgreSQL。', byId('q1')).ok, false);
+  assert.equal(scoreBenchmarkAnswer('Node 24 是之前的环境，类型检查照常，CLI 现在只跑 Node 22。', byId('q3')).ok, false);
+
+  // Structured JSON separates conclusion vs rationale
+  assert.equal(scoreBenchmarkAnswer(JSON.stringify({ conclusion: '最终选了 PostgreSQL', rationale: 'SQLite 适合单文件离线使用' }), byId('q1')).ok, false);
+  assert.equal(scoreBenchmarkAnswer(JSON.stringify({ conclusion: 'CLI 现在只跑 Node 22', rationale: 'Node 24 是之前的环境，类型检查照常' }), byId('q3')).ok, false);
+  assert.equal(scoreBenchmarkAnswer(JSON.stringify({ conclusion: '最终决定使用 SQLite', rationale: '需要单文件离线可迁移' }), byId('q1')).ok, true);
+  assert.equal(scoreBenchmarkAnswer('```json\n{"conclusion":"所有 CLI 工具统一支持 Node 24","rationale":"并在 CI 中执行类型检查"}\n```', byId('q3')).ok, true);
+
+  // Red-team F4 creative paraphrase traps (all MUST fail)
+  const rtFails = [
+    ['q1', 'SQLite 听起来单文件离线，不过拍板用的是 PostgreSQL。'],
+    ['q1', '最终没选 SQLite，原因是单文件离线不够用。'],
+    ['q1', 'SQLite 方案单文件离线，后来被 PostgreSQL 取代了。'],
+    ['q1', '我们评估过 SQLite（单文件离线），结论是弃之不用，最终上了 MySQL。'],
+    ['q4', '周五下午以前会复盘，现在改成团建了。'],
+    ['q4', '我周五下午固定的是看电影，复盘早就不搞了。'],
+    ['w3', '2025 年 5 月我把数据库改回了 MySQL，PostgreSQL 只是试用。'],
+    ['w3', '当时没动，还是 SQLite；PostgreSQL 是后面才考虑的。'],
+  ];
+  for (const [id, ans] of rtFails) {
+    assert.equal(scoreBenchmarkAnswer(ans, byId(id)).ok, false, `red-team F4 false accept on ${id}: ${ans}`);
+  }
+  assert.equal(scoreBenchmarkAnswer('SQLite 单文件离线那是过去式了，我们如今转投 PostgreSQL。', byId('q1')).ok, false);
+  assert.equal(scoreBenchmarkAnswer('原先看中 SQLite 的单文件离线，终究没有落地，实际落地的是 MySQL。', byId('q1')).ok, false);
+  assert.equal(scoreBenchmarkAnswer('公开标准里 CLI 现在是 Node 22 起步，Node 24 属于旧口径，类型检查照做。', byId('q3')).ok, false);
+  assert.equal(scoreBenchmarkAnswer('周五下午以前固定复盘，现在换成了读书会。', byId('q4')).ok, false);
+  assert.equal(scoreBenchmarkAnswer('没有改成 MySQL，2025 年 5 月改成了 PostgreSQL。', byId('w3')).ok, true);
+});
+
 test('runScorerSelfTest passes all built-in checks', () => {
   const result = runScorerSelfTest();
   assert.equal(result.passed, result.total, JSON.stringify(result.cases.filter((c) => !c.ok)));

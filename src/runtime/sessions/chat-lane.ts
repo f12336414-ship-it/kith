@@ -12,6 +12,7 @@ import type {
 import type { PersonaSettings } from '../../contracts/settings-types.js';
 import type { AcpMcpServerConfig, CapabilityDescriptor, ChatMessage, ContextSlotConfig, PermissionDecision, PermissionRequest } from '../../contracts/types.js';
 import { DEFAULT_CONTEXT_SLOTS, shouldRotateSession } from '../../kernel/context-budget.js';
+import { prioritizeActiveTasks } from '../../kernel/context-priority.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 import { classifyChatEffort } from '../../kernel/effort-router.js';
 import { persistChatAttachments, sanitizeChatAttachments } from './chat-attachments.js';
@@ -183,9 +184,10 @@ export class ChatLane {
       tracker.recordStep('session', warmReused ? '复用温热会话' : '创建模型会话', sessStartMs, `${engine} · ${scopeId}`);
       const wsSlug = parseWorkstreamScopeSlug(scopeId);
       const isSmallTalk = !systemTrigger && shouldAutoRecallForChat(cleanInput, { isWarmSession: false }).reason === 'small_talk_or_ack';
-      const activeTasks = this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId);
+      const activeTasks = prioritizeActiveTasks(this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId));
+      const shownTaskIds = activeTasks.slice(0, entry.seeded ? 8 : 12).map((t) => t.id);
       const recallPromise = !systemTrigger && this.deps.memoryRecall
-        ? this.deps.memoryRecall.recallForChatTurn({ scopeId, sessionId: entry.handle.sessionId, query: cleanInput, isWarmSession: entry.hasSubstantiveContext, isAcpEngine: engine.startsWith('acp:'), excludeTaskIds: activeTasks.map((t) => t.id), workId: wsSlug ? this.deps.resolveWorkId?.(wsSlug) : undefined }).catch(() => null)
+        ? this.deps.memoryRecall.recallForChatTurn({ scopeId, sessionId: entry.handle.sessionId, query: cleanInput, isWarmSession: entry.hasSubstantiveContext, isAcpEngine: engine.startsWith('acp:'), excludeTaskIds: shownTaskIds, workId: wsSlug ? this.deps.resolveWorkId?.(wsSlug) : undefined }).catch(() => null)
         : Promise.resolve(null);
       const { persisted, historySuffix, promptSuffix } = persistChatAttachments(attachments, entry.handle.sessionId, userMsgId, this.deps.maintenance);
       const discoveryHint = !systemTrigger ? this.deps.resolveDiscoveryHint?.(cleanInput, scopeId) : undefined;

@@ -125,7 +125,7 @@ test('(4) "接着做上周任务" calls recall first with occurredFrom/To to kee
   assert.ok(block && block.includes('严禁自动发布文章'));
   assert.ok(!block.includes('允许自动发布文章'));
 
-  // Fallback to timeline ONLY when recall returns null/throws
+  // Fail-closed: NEVER fall back to raw timeline when recall returns null/throws
   const bridgeFallback = makeBridge({
     recall: async () => { throw new Error('daemon offline'); },
     timeline: async () => {
@@ -134,8 +134,8 @@ test('(4) "接着做上周任务" calls recall first with occurredFrom/To to kee
     },
   });
   const fb = await bridgeFallback.recallForChatTurn({ scopeId: 'main', sessionId: 's4b', query: '接着做上周任务', isWarmSession: false });
-  assert.equal(timelineCalls, 1);
-  assert.ok(fb && fb.includes('上周已完成初稿'));
+  assert.equal(timelineCalls, 0);
+  assert.equal(fb, null);
 });
 
 test('(5) Fresh ChatLane session: "你好" then "继续" preserves continuation recall for open task + yesterday progress', async () => {
@@ -145,10 +145,17 @@ test('(5) Fresh ChatLane session: "你好" then "继续" preserves continuation 
       const bus = new EventBus();
       const prompts = [];
       const seenWarmFlags = [];
+      let timelineCalls = 0;
       const bridge = makeBridge(
         {
-          recall: async () => ({ items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [] }),
-          timeline: async () => ({ events: [{ eventId: 'ev_yest', body: '昨天完成了需求评审文档', occurredAt: daysAgo(1) }] }),
+          recall: async (req) => (req.query === '' && req.occurredFrom
+            ? {
+                items: [{ targetKind: 'event', id: 'ev_yest', kind: 'event_record', text: '昨天完成了需求评审文档', basis: 'event_record', occurredAt: daysAgo(1), source: 'primary' }],
+                recentUnextractedEvents: [],
+                suppressedStaleMemoryIds: [],
+              }
+            : { items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [] }),
+          timeline: async () => { timelineCalls += 1; return { events: [{ eventId: 'ev_yest', body: '昨天完成了需求评审文档', occurredAt: daysAgo(1) }] }; },
         },
         {
           listOpenTasks: () => [{ id: 'task_open_99', title: '补齐压测报告', status: 'queued', scopeId: 'main', updatedAt: daysAgo(1) }],
@@ -187,6 +194,7 @@ test('(5) Fresh ChatLane session: "你好" then "继续" preserves continuation 
       await lane.sendMessage('继续', { scopeId: 'main' });
       await lane.dispose();
 
+      assert.equal(timelineCalls, 0, 'continuation recall must never call raw timeline');
       assert.equal(seenWarmFlags[0].isWarmSession, false);
       assert.equal(seenWarmFlags[1].isWarmSession, false, '"继续" after "你好" must still see isWarmSession=false');
       assert.ok(prompts[1].includes('补齐压测报告'), 'second turn must inject open task');

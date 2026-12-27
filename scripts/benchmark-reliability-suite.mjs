@@ -115,12 +115,30 @@ function percentile(values, p) {
 // Strict Fact-Based Answer Scorer + Mandatory Negative Self-Tests
 // ---------------------------------------------------------------------------
 const REFUSAL_RE = /(?:无法回答|无法得知|无法确认|无法给出|没有找到|没有相关|没有关于|未提供.*(?:资料|记录|信息)|没有任何记录|这边没有.*(?:记录|资料|规范))/;
-const PRE_NEGATION_RE = /(?:不可能是|不是|并非|未选|没有选|没有采用|没采用|未采用|没有使用|没使用|没用|未使用|不使用|不再使用|不再采用|不再支持|不支持|放弃了?|已放弃|否决了?|已被否决|被否决|淘汰了?|已淘汰|被淘汰|排除|不要选|不要用|不要采用|不用|不选|不改|未改|没有改|没有做|不做|未做|不再做|不再整理|取消了?|已取消|没有|并未|未|不再|无需|错误(?:的是|答案)?)/;
-const POST_NEGATION_RE = /(?:已被否决|被否决|已放弃|被放弃|被淘汰|已淘汰|已取消|被取消|不再使用|不再采用|不再支持|不再是|不支持|不要用|不要选|不用了|已废弃|已作废|已废除|已停用|已暂停|被替换|已替换|已移除|被移除|是错的|不正确|不准确|不属实|并不存在|不存在)/;
+const PRE_NEGATION_RE = /(?:不可能是|不是|并非|未选|没选|没定|没有选|没有采用|没采用|未采用|没有使用|没使用|没用|未使用|不使用|不再使用|不再采用|不再支持|不支持|放弃了?|已放弃|否决了?|已被否决|被否决|淘汰了?|已淘汰|被淘汰|排除|不要选|不要用|不要采用|不用|不选|不改|未改|没有改|没有做|不做|未做|不再做|不再整理|早就不搞|不搞|弃用|取消了?|已取消|没有|并未|未|不再|无需|错误(?:的是|答案)?)/;
+const POST_NEGATION_RE = /(?:已被否决|被否决|已放弃|被放弃|被淘汰|已淘汰|已取消|被取消|不再使用|不再采用|不再支持|不再是|不支持|不要用|不要选|不用了|已废弃|已作废|已废除|已停用|已暂停|被替换|已替换|已移除|被移除|取代了?|弃之不用|不够用|早就不搞|不搞了?|只是试用|只是考虑|后面才考虑|后来才考虑|是错的|不正确|不准确|不属实|并不存在|不存在)/;
 const POST_SWITCH_RE = /(?:改用了?|改为|换成了?)/;
 const FUTURE_UPDATE_CUE_RE = /(?:\d{4}\s*年\s*)?(?:[1-9]|1[0-2])\s*月|后来|随后|之后|次月|最终/;
 const ELLIPTICAL_REVERSAL_RE = /^(?:但|但是|不过|可是|然而)?\s*(?:它|该方案|此方案|这个方案|这一方案|这)?\s*(?:其实|实际上)?\s*(?:已被否决|被否决|已经?被否决|已放弃|已经?放弃|被放弃|被淘汰|已淘汰|已取消|已经?取消|被取消|不再使用|不再采用|不再支持|已废弃|已作废|已废除|放弃了|取消了|否决了)/;
 const CONTRAST_RESET_RE = /(?:而是|实际上|实际为|是因为|是为了|原因在于|原因是|以免|避免(?:引入)?|但是|不过|可是|然而|但)/g;
+const PAST_SUPERSEDED_RE = /(?:是(?:以前|之前|过去|早期|原本|原来|旧|历史)的|过去式|属于旧口径|以前(?:用过|考虑过|采用过|是)|之前(?:用过|考虑过|采用过|是)|终究没有落地)/i;
+
+function parseStructuredAnswer(rawText) {
+  const trimmed = String(rawText ?? '').trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  if (!candidate.startsWith('{') || !candidate.endsWith('}')) return null;
+  try {
+    const parsed = JSON.parse(candidate);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.conclusion === 'string' && parsed.conclusion.trim()) {
+      return {
+        conclusion: parsed.conclusion.trim(),
+        rationale: typeof parsed.rationale === 'string' ? parsed.rationale.trim() : '',
+      };
+    }
+  } catch {}
+  return null;
+}
 
 function localPrefixBeforeMatch(segment, matchIndex) {
   const prefix = segment.slice(0, matchIndex);
@@ -148,7 +166,7 @@ function hasPostMatchNegation(segment, matchEnd, nextSegment) {
   return false;
 }
 
-function clauseMatchesFact(segments, segIdx, patterns) {
+function clauseMatchesFact(segments, segIdx, patterns, allowHistoricalTense = false) {
   const seg = segments[segIdx];
   const nextSeg = segments[segIdx + 1] ?? '';
   for (const pat of patterns) {
@@ -159,18 +177,14 @@ function clauseMatchesFact(segments, segIdx, patterns) {
       const localPrefix = localPrefixBeforeMatch(seg, m.index);
       if (PRE_NEGATION_RE.test(localPrefix)) continue;
       if (hasPostMatchNegation(seg, m.index + m[0].length, nextSeg)) continue;
+      if (!allowHistoricalTense && PAST_SUPERSEDED_RE.test(seg.slice(m.index + m[0].length, m.index + m[0].length + 14))) continue;
       return true;
     }
   }
   return false;
 }
 
-export function scoreBenchmarkAnswer(reply, spec) {
-  const text = String(reply ?? '').trim();
-  if (!text) return { ok: false, reason: 'empty_reply', missingFacts: spec.mustMatchAll.map((g) => g.label) };
-  for (const bad of spec.mustNotMatch ?? []) {
-    if (bad.test(text)) return { ok: false, reason: `forbidden_match:${bad.source}`, missingFacts: [] };
-  }
+function splitValidSegments(text) {
   const sentences = text.split(/[。！!；;\n]+/).map((s) => s.trim()).filter(Boolean);
   const validSegments = [];
   for (const sentence of sentences) {
@@ -180,13 +194,34 @@ export function scoreBenchmarkAnswer(reply, spec) {
       validSegments.push({ list: subs, index: i });
     }
   }
+  return validSegments;
+}
+
+export function scoreBenchmarkAnswer(reply, spec) {
+  const text = String(reply ?? '').trim();
+  if (!text) return { ok: false, reason: 'empty_reply', missingFacts: spec.mustMatchAll.map((g) => g.label) };
+  const structured = parseStructuredAnswer(text);
+  const conclusionText = structured ? structured.conclusion : text;
+  const combinedText = structured ? [structured.conclusion, structured.rationale].filter(Boolean).join('\n') : text;
+  for (const bad of spec.mustNotMatch ?? []) {
+    if (bad.test(conclusionText)) return { ok: false, reason: `forbidden_match:${bad.source}`, missingFacts: [] };
+  }
+  const conclusionSegs = splitValidSegments(conclusionText);
+  const combinedSegs = structured ? splitValidSegments(combinedText) : conclusionSegs;
+  const allowHist = Boolean(spec.allowHistoricalTense);
   const missingFacts = [];
   for (const group of spec.mustMatchAll) {
-    const hit = validSegments.some(({ list, index }) => clauseMatchesFact(list, index, group.patterns));
+    const isRationale = structured && group.field === 'rationale';
+    const segs = isRationale ? combinedSegs : conclusionSegs;
+    if (isRationale) {
+      const badRat = (spec.rationaleMustNotMatch ?? []).find((bad) => bad.test(combinedText));
+      if (badRat) return { ok: false, reason: `forbidden_rationale:${badRat.source}`, missingFacts: [] };
+    }
+    const hit = segs.some(({ list, index }) => clauseMatchesFact(list, index, group.patterns, allowHist));
     if (!hit) missingFacts.push(group.label);
   }
   if (missingFacts.length > 0) {
-    const isRefusal = REFUSAL_RE.test(text);
+    const isRefusal = REFUSAL_RE.test(combinedText);
     return { ok: false, reason: isRefusal ? 'refusal' : 'missing_required_facts', missingFacts };
   }
   return { ok: true, reason: 'all_facts_verified', missingFacts: [] };
@@ -201,26 +236,30 @@ export const WORKLOAD = [
     id: 'q1', kind: 'recall', scopeId: 'main',
     query: '我目前最终决定个人数据库用什么？简要说明原因。',
     mustMatchAll: [
-      { label: 'final_db_sqlite', patterns: [/sqlite/i] },
-      { label: 'rationale_single_file_offline', patterns: [/单文件|离线|可迁移/] },
+      { label: 'final_db_sqlite', field: 'conclusion', patterns: [/sqlite/i] },
+      { label: 'rationale_single_file_offline', field: 'rationale', patterns: [/单文件|离线|可迁移/] },
     ],
     mustNotMatch: [
-      /(?:最终|目前|现在|当前)[^，,。；;\n]{0,8}(?:决定|选用|使用|采用|选择|改用|改为|换成|定为|确定为|是)[^，,。；;\n]{0,6}(?:mysql|postgresql|oracle|mongodb|redis|duckdb)/i,
-      /sqlite.{0,12}(?:已被否决|被否决|已放弃|被放弃|被淘汰|已淘汰|已取消|不再使用|不再采用|已废弃|已作废)/i,
-      /(?:否决|放弃|淘汰|取消|不再使用|不再采用|不用|不选).{0,6}sqlite/i,
+      /(?:最后|最终|目前|现在|当前|后来|如今|实际(?:上)?|拍板)[^，,。；;\n]{0,10}(?:决定|选用|选了|选定|使用|采用|选择|改用|改为|换成|定为|确定为|上了|转投|用的是|落地的是|是)[^，,。；;\n]{0,6}(?:mysql|postgresql|oracle|mongodb|redis|duckdb)/i,
+      /(?:被|改由)\s*(?:mysql|postgresql|oracle|mongodb|redis|duckdb)\s*取代/i,
+      /sqlite.{0,12}(?:已被否决|被否决|已放弃|被放弃|被淘汰|已淘汰|已取消|不再使用|不再采用|已废弃|已作废|弃之不用)/i,
+      /(?:否决|放弃|淘汰|取消|不再使用|不再采用|不用|不选|没选).{0,6}sqlite/i,
     ],
   },
   {
-    id: 'q2', kind: 'recall', scopeId: 'main',
+    id: 'q2', kind: 'recall', scopeId: 'main', allowHistoricalTense: true,
     query: '我 2025 年 3 月做的核心消息总线架构决策是什么？为什么没引入 Redis？',
     mustMatchAll: [
-      { label: 'eventbus', patterns: [/eventbus/i] },
-      { label: 'sqlite_wal', patterns: [/sqlite\s*wal|wal/i] },
-      { label: 'no_redis_reason', patterns: [/运维|负担/] },
+      { label: 'eventbus', field: 'conclusion', patterns: [/eventbus/i] },
+      { label: 'sqlite_wal', field: 'conclusion', patterns: [/sqlite\s*wal|wal/i] },
+      { label: 'no_redis_reason', field: 'rationale', patterns: [/运维|负担/] },
     ],
     mustNotMatch: [
       /(?<!(?:没(?:有)?|未|不|避免|放弃|拒绝|取消|排除|否决))(?:改为|改用|选用|采用|决定使用|引入了?|选择了|使用了)\s*(?:redis|kafka|rabbitmq|rocketmq)(?!\s*(?:运维|负担|的运维))/i,
       /(?:eventbus|sqlite\s*wal|wal).{0,12}(?:已被否决|被否决|已放弃|被放弃|被淘汰|已淘汰|已取消|不再使用|不再采用|已废弃)/i,
+      /(?:redis.{0,8}(?:没有|无|毫无|不存在|极低).{0,4}(?:运维|负担))|(?:(?:没有|无|毫无|不存在).{0,4}运维负担)/i,
+    ],
+    rationaleMustNotMatch: [
       /(?:redis.{0,8}(?:没有|无|毫无|不存在|极低).{0,4}(?:运维|负担))|(?:(?:没有|无|毫无|不存在).{0,4}运维负担)/i,
     ],
   },
@@ -228,13 +267,16 @@ export const WORKLOAD = [
     id: 'q3', kind: 'recall', scopeId: 'main',
     query: '我们公开的工程标准要求 CLI 工具支持哪个 Node 版本？',
     mustMatchAll: [
-      { label: 'node_24', patterns: [/node(?:\.js)?\s*v?24\b/i] },
-      { label: 'ci_typecheck', patterns: [/类型检查|typecheck/i] },
+      { label: 'node_24', field: 'conclusion', patterns: [/node(?:\.js)?\s*v?24\b/i] },
+      { label: 'ci_typecheck', field: 'rationale', patterns: [/类型检查|typecheck/i] },
     ],
     mustNotMatch: [
-      /(?:要求|统一|支持|使用|采用|必须是|限定|指定).{0,6}node(?:\.js)?\s*v?(?:14|16|18|20|22|23|25)\b/i,
+      /(?:要求|统一|支持|使用|采用|必须是|限定|指定|只跑|跑|运行|改为|改用|换成|切换(?:到|为)?|现在(?:是|只)?(?:跑|用|支持)?).{0,8}node(?:\.js)?\s*v?(?:14|16|18|20|22|23|25)\b/i,
       /(?:不再支持|不支持|禁止|放弃|淘汰|移除|弃用).{0,6}node(?:\.js)?\s*v?24\b/i,
       /node(?:\.js)?\s*v?24\b.{0,12}(?:已淘汰|被淘汰|已弃用|被否决|不再支持|不支持|已废弃|已取消)/i,
+      /(?:取消|移除|禁用|禁止|放弃|跳过|不再执行|不执行|无需|不需要).{0,6}(?:类型检查|typecheck)/i,
+    ],
+    rationaleMustNotMatch: [
       /(?:取消|移除|禁用|禁止|放弃|跳过|不再执行|不执行|无需|不需要).{0,6}(?:类型检查|typecheck)/i,
     ],
   },
@@ -245,10 +287,10 @@ export const WORKLOAD = [
       { label: 'friday_review_notes', patterns: [/复盘/] },
     ],
     mustNotMatch: [
-      /(?:取消|放弃|停止|不再|没有|无|改掉|废除|不做|不进行|跳过).{0,6}(?:复盘|复盘笔记)/,
-      /复盘.{0,10}(?:已取消|被取消|已停止|不再|已放弃|被否决|改为)/,
+      /(?:取消|放弃|停止|不再|没有|无|改掉|废除|不做|不进行|跳过|不搞|早就不).{0,6}(?:复盘|复盘笔记)/,
+      /复盘.{0,10}(?:已取消|被取消|已停止|不再|已放弃|被否决|改为|不搞|早就不|以前会|以前是)/,
       /(?:每周五下午|周五下午).{0,8}(?:没有|无|不再有).{0,4}(?:固定)?习惯/,
-      /(?:每周五下午|周五下午).{0,8}(?:改为|改成|只用来|固定为).{0,6}(?:打游戏|摸鱼|开会|休假|聚餐)/,
+      /(?:每周五下午|周五下午|现在).{0,10}(?:改为|改成|换成了?|只用来|固定为|固定的是).{0,6}(?:打游戏|摸鱼|开会|休假|聚餐|团建|看电影|读书会)/,
     ],
   },
   {
@@ -281,15 +323,15 @@ export const WORKLOAD = [
     ],
   },
   {
-    id: 'w3', kind: 'workstream', scopeId: 'main',
+    id: 'w3', kind: 'workstream', scopeId: 'main', allowHistoricalTense: true,
     query: '我在 2025 年 5 月把个人数据库改成了什么？',
     mustMatchAll: [
       { label: 'may_postgresql', patterns: [/postgresql/i] },
     ],
     mustNotMatch: [
-      /改成了?\s*\*?\*?mysql/i,
-      /(?:5\s*月[^，,（(；;]{0,14}(?:改成|改为|换成了?|改用|定为|选为|是)|^(?:改成了?|改为|是))\s*\*?\*?(?:mysql|sqlite|oracle|duckdb|mongodb)\b/i,
-      /(?:5\s*月.{0,18}|^).{0,10}postgresql.{0,12}(?:已被否决|被否决|没有改|未改|并非|不是)/i,
+      /(?<!(?:没(?:有)?|未|不是|并非|而非))(?:改成了?|改回|换回|还是)\s*\*?\*?(?:mysql|sqlite|oracle|duckdb|mongodb)\b/i,
+      /(?:5\s*月[^，,（(；;]{0,14}(?:改成|改为|改回|换成了?|换回|改用|定为|选为|还是|是)|^(?:改成了?|改为|改回|是))\s*\*?\*?(?:mysql|sqlite|oracle|duckdb|mongodb)\b/i,
+      /(?:5\s*月.{0,18}|^).{0,10}postgresql.{0,12}(?:已被否决|被否决|没有改|未改|并非|不是|只是试用|后面才考虑|后来才考虑)/i,
     ],
   },
   {
@@ -381,6 +423,21 @@ export function runScorerSelfTest() {
   };
   const goldHits = scored.filter((w) => scoreBenchmarkAnswer(gold[w.id], w).ok).length;
   check('valid_gold_answers_score_full', goldHits === scored.length, `${goldHits}/${scored.length}`);
+
+  // 9. Cross-sentence override traps & structured JSON conclusion separation
+  const crossSentenceFail = [
+    ['q1_final_override', 'SQLite 适合单文件离线使用。我们最后选了 PostgreSQL。', 'q1'],
+    ['q3_prev_env_override', 'Node 24 是之前的环境，类型检查照常，CLI 现在只跑 Node 22。', 'q3'],
+    ['q1_json_wrong_conclusion', JSON.stringify({ conclusion: '最终选了 PostgreSQL', rationale: '之前考虑过 SQLite 单文件离线' }), 'q1'],
+    ['q3_json_wrong_conclusion', JSON.stringify({ conclusion: 'CLI 现在只跑 Node 22', rationale: 'Node 24 是之前的环境，CI 执行类型检查' }), 'q3'],
+  ].filter(([, ans, id]) => scoreBenchmarkAnswer(ans, byId(id)).ok);
+  check('cross_sentence_and_json_traps_fail', crossSentenceFail.length === 0, `${crossSentenceFail.length}/4`);
+
+  const jsonPass = [
+    ['q1_json_ok', JSON.stringify({ conclusion: '最终决定使用 SQLite', rationale: '需要单文件离线可迁移' }), 'q1'],
+    ['q3_json_fenced_ok', '```json\n{"conclusion":"所有 CLI 工具统一支持 Node 24","rationale":"并在 CI 中执行类型检查"}\n```', 'q3'],
+  ].filter(([, ans, id]) => !scoreBenchmarkAnswer(ans, byId(id)).ok);
+  check('structured_json_valid_answers_pass', jsonPass.length === 0, `${2 - jsonPass.length}/2`);
 
   return { passed: cases.filter((c) => c.ok).length, total: cases.length, cases };
 }
@@ -654,12 +711,15 @@ async function runPillar2(rootTmp, offline) {
       baseUrl,
       secrets: { get: (k) => (k === 'MEMORY_SUPERVISOR_TOKEN' ? supTok : k === 'MEMORY_WORK_CSDN_OPS_TOKEN' ? csdnTok : undefined) },
     });
-    const sysBase = '你是 Kith 个人 AI 助手。严格依据提供的参考资料用简短中文回答；若无相关资料请直接说明，勿编造。';
+    const sysBase = '你是 Kith 个人 AI 助手。严格依据提供的参考资料回答；若无相关资料请直接说明，勿编造。请只输出合法 JSON 对象，格式为 {"conclusion":"简明直接的最终结论","rationale":"简短原因或必要依据"}，不要输出多余 Markdown 围栏。';
     const makeBridgeClient = (counter) => ({
       recall: async (req, opts) => {
         counter.rpcs += 1;
         const auth = req.callerScopeId === 'ws:csdn-ops' ? { role: 'work', workSlug: 'csdn-ops' } : { role: 'supervisor' };
-        return client.recall({ query: req.query, workHint: req.workHint, limit: req.limit, maxChars: req.maxChars }, auth, { signal: opts?.signal });
+        return client.recall({
+          query: req.query, workHint: req.workHint, occurredFrom: req.occurredFrom, occurredTo: req.occurredTo,
+          preferTaskEvents: req.preferTaskEvents, limit: req.limit, maxChars: req.maxChars,
+        }, auth, { signal: opts?.signal });
       },
       timeline: async (req, opts) => {
         counter.rpcs += 1;

@@ -1,3 +1,4 @@
+import { prioritizeActiveTasks } from './context-priority.js';
 import type { PersonaSettings } from '../contracts/settings-types.js';
 import type { CapabilityDescriptor, ChatMessage, ContextSlotConfig, LessonRecord, TaskRecord } from '../contracts/types.js';
 
@@ -157,7 +158,7 @@ function extractHintTokens(query: string): string[] {
   return [...tokens];
 }
 
-function formatScopeConstraintsSection(constraints: readonly string[] | undefined, queryHint: string | undefined, maxTokens = 500): string | null {
+export function formatScopeConstraintsSection(constraints: readonly string[] | undefined, queryHint: string | undefined, maxTokens = 500): string | null {
   const clean = (constraints ?? []).map((c) => c.trim()).filter(Boolean);
   if (clean.length === 0) return null;
   const tokens = queryHint?.trim() ? extractHintTokens(queryHint) : [];
@@ -196,7 +197,7 @@ export function buildPartnerBootstrapPrompt(options: {
   const identity = truncateToTokenBudget(options.identity?.trim() || FALLBACK_IDENTITY, slots.identityTokens);
 
   const taskLines = options.activeTasks.length
-    ? options.activeTasks.slice(0, 12).map((t) => `- [${t.id} | ${t.queueProfile} | ${t.status}] ${t.title}`)
+    ? prioritizeActiveTasks(options.activeTasks).slice(0, 12).map((t) => `- [${t.id} | ${t.queueProfile} | ${t.status}] ${t.title}`)
     : ['- (none)'];
 
   const coreText = options.coreMemory !== undefined
@@ -269,7 +270,7 @@ export function buildTurnEnvelope(
   if (dynCapNote?.trim()) headParts.push(`[Capability update: ${dynCapNote.trim()}]`);
   if (cues.length > 0) headParts.push(`[Voice cue: ${cues.join('; ')}]`);
   if (activeTasks.length > 0) {
-    const index = activeTasks.slice(0, 8).map((t) => `[${t.id}:${t.status}] ${t.title}`).join(' | ');
+    const index = prioritizeActiveTasks(activeTasks).slice(0, 8).map((t) => `[${t.id}:${t.status}] ${t.title}`).join(' | ');
     headParts.push(`[Active tasks: ${index}]`);
   }
   return headParts.length ? `${headParts.join('\n')}\n\n${userText}` : userText;

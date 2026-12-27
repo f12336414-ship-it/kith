@@ -1,4 +1,4 @@
-import { buildPartnerBootstrapPrompt, buildTurnEnvelope } from '../../kernel/context-budget.js';
+import { buildPartnerBootstrapPrompt, buildTurnEnvelope, formatScopeConstraintsSection } from '../../kernel/context-budget.js';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import type { MemoryDelegationLineage } from '../../contracts/memory-delegation-types.js';
 import type { AcpMcpServerConfig, ContextSlotConfig, PermissionDecision, PermissionRequest } from '../../contracts/types.js';
@@ -176,9 +176,13 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
     const turnEnv = buildTurnEnvelope(cleanInput, [], persona);
     return { payload: `${bootstrap}\n\n---\n\n${memBlock}User: ${turnEnv}`, historyPayload: `${bootstrap}\n\n---\n\nUser: ${turnEnv}`, isBootstrap: true };
   }
+  const warmConstraints = ctxMgr.getActiveScopeConstraints(entry.scopeId, userMsgId);
+  const warmConstraintBlock = formatScopeConstraintsSection(warmConstraints, cleanInput, 500);
+  const ephemeralPrefix = [warmConstraintBlock, recalledMemory?.trim()].filter(Boolean).join('\n\n');
+  const prefixBlock = ephemeralPrefix ? `${ephemeralPrefix}\n\n` : '';
   const deltaNote = diffDynCapabilities(entry.lastCapSummaries, dynCaps);
   const turnEnv = buildTurnEnvelope(cleanInput, activeTasks, persona, deltaNote);
-  return { payload: `${memBlock}${turnEnv}`, historyPayload: turnEnv, isBootstrap: false };
+  return { payload: `${prefixBlock}${turnEnv}`, historyPayload: turnEnv, isBootstrap: false };
 }
 
 export async function runChatSlashCommand(

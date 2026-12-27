@@ -226,7 +226,7 @@ export interface MemoryServiceClientPort {
   ): Promise<MemoryCheckEventsResponse | null>;
   listActiveConstraints?(auth?: MemoryServiceClientAuth): Promise<MemoryActiveConstraintsResponse>;
   recall(
-    input: { query: string; workHint?: string; asOf?: string; knownAt?: string; occurredFrom?: string; occurredTo?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean; sidecarBudgetMs?: number },
+    input: { query: string; workHint?: string; asOf?: string; knownAt?: string; occurredFrom?: string; occurredTo?: string; preferTaskEvents?: boolean; limit?: number; maxChars?: number; includePlaybookHistory?: boolean; sidecarBudgetMs?: number },
     auth?: MemoryServiceClientAuth,
     opts?: { signal?: AbortSignal }
   ): Promise<MemoryRecallResultDto>;

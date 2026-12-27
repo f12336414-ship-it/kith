@@ -13,9 +13,9 @@ import {
   type SessionInjectState,
 } from './memory-recall-format.js';
 import {
-  extractTopicWithoutRelativeDate, filterItemsInWindow, isContinuationQuery, mergeTaskAndRecallBlocks,
-  openTaskKey, prepareOpenTasksSection, resolveRelativeDateWindow,
-  shouldPreferTemporalWindow, timelineToRecallResponse,
+  extractTopicWithoutRelativeDate, filterItemsInWindow, isContinuationQuery, isTaskContinuationIntent,
+  mergeTaskAndRecallBlocks, openTaskKey, prepareOpenTasksSection, resolveRelativeDateWindow,
+  shouldPreferTemporalWindow,
   type OpenTaskSummary, type TimelineEventLike,
 } from './recall-continuation.js';
 import { shouldAutoRecallForChat } from './recall-entry-gate.js';
@@ -23,19 +23,14 @@ import { shouldAutoRecallForChat } from './recall-entry-gate.js';
 export { MEMORY_REFERENCE_HEADER, type RecallItemLike, type RecallResponseLike };
 
 export interface RecallQueryInput {
-  query: string; workHint?: string; occurredFrom?: string; occurredTo?: string;
+  query: string; workHint?: string; occurredFrom?: string; occurredTo?: string; preferTaskEvents?: boolean;
   limit?: number; maxChars?: number; includePlaybookHistory?: boolean;
   callerScopeId?: string; sidecarBudgetMs?: number; auth?: MemoryServiceClientAuth;
 }
 
 export interface TimelineQueryInput {
-  workHint?: string;
-  fromIso?: string;
-  toIso?: string;
-  order?: 'asc' | 'desc';
-  limit?: number;
-  callerScopeId?: string;
-  auth?: MemoryServiceClientAuth;
+  workHint?: string; fromIso?: string; toIso?: string; order?: 'asc' | 'desc';
+  limit?: number; callerScopeId?: string; auth?: MemoryServiceClientAuth;
 }
 
 export interface MemoryRecallClientLike {
@@ -186,36 +181,40 @@ export class MemoryRecallBridge {
     const now = this.now();
     const relWin = resolveRelativeDateWindow(query, now);
     const preferTemporal = shouldPreferTemporalWindow(query, now);
-    const fetchTimeline = (fromIso: string, toIso: string) => (this.client.timeline
-      ? runWithTimeout((signal) => this.client.timeline!({
-          workHint, fromIso, toIso, order: 'desc', limit: settings.maxItemsPerTurn,
-          callerScopeId: req.scopeId, ...(auth ? { auth } : {}),
-        }, { signal, ...(auth ? { auth } : {}) }), timeoutMs)
-      : Promise.resolve(null));
-    const callRecall = (q: string, win: typeof relWin) => runWithTimeout(
-      (signal) => this.client.recall({
+    const preferTaskEvents = isTaskContinuationIntent(query);
+    const isItem = (x: unknown): x is RecallItemLike => Boolean(x && typeof x === 'object' && typeof (x as RecallItemLike).text === 'string');
+    const isValidRecall = (r: RecallResponseLike | null): r is RecallResponseLike =>
+      Boolean(r && Array.isArray(r.items) && r.items.every(isItem)
+        && (r.recentUnextractedEvents === undefined || (Array.isArray(r.recentUnextractedEvents) && r.recentUnextractedEvents.every(isItem)))
+        && (r.activeConstraints === undefined || (Array.isArray(r.activeConstraints) && r.activeConstraints.every(isItem)))
+        && (r.suppressedStaleMemoryIds === undefined || Array.isArray(r.suppressedStaleMemoryIds)));
+    const callRecall = async (q: string, win: typeof relWin, preferTasks = preferTaskEvents) => {
+      const res = await runWithTimeout((signal) => this.client.recall({
         query: q, workHint, ...(win ? { occurredFrom: win.fromIso, occurredTo: win.toIso } : {}),
+        ...(preferTasks ? { preferTaskEvents: true } : {}),
         limit: settings.maxItemsPerTurn, maxChars: settings.maxCharsPerTurn,
         callerScopeId: req.scopeId, sidecarBudgetMs, ...(auth ? { auth } : {}),
-      }, { signal, ...(auth ? { auth } : {}) }),
-      timeoutMs,
-    );
+      }, { signal, ...(auth ? { auth } : {}) }), timeoutMs);
+      return isValidRecall(res) ? res : null;
+    };
 
     let response: RecallResponseLike | null = null;
     if (preferTemporal && relWin) {
-      response = await callRecall('', relWin);
+      response = await callRecall('', relWin, preferTaskEvents);
       if (response) response = { ...response, items: filterItemsInWindow(response.items, relWin) };
-      else if (this.client.timeline) {
-        const tl = await fetchTimeline(relWin.fromIso, relWin.toIso);
-        response = tl ? timelineToRecallResponse(tl.events, settings.maxItemsPerTurn) : null;
-      }
     } else {
       const recallQuery = relWin ? (extractTopicWithoutRelativeDate(query) || query) : query;
-      response = await callRecall(recallQuery, relWin);
+      response = await callRecall(recallQuery, relWin, preferTaskEvents);
       if (response && relWin) response = { ...response, items: filterItemsInWindow(response.items, relWin) };
-      else if (response && response.items.length === 0 && isCont && !req.isWarmSession && this.client.timeline) {
-        const tl = await fetchTimeline(new Date(now.getTime() - 7 * 86_400_000).toISOString(), now.toISOString());
-        if (tl && tl.events.length > 0) response = { ...response, items: timelineToRecallResponse(tl.events, settings.maxItemsPerTurn).items };
+      else if (response && response.items.length === 0 && isCont && !req.isWarmSession) {
+        const last7 = { label: 'last_7_days', fromIso: new Date(now.getTime() - 7 * 86_400_000).toISOString(), toIso: now.toISOString() };
+        const winRes = await callRecall('', last7, true);
+        if (winRes) {
+          response = {
+            ...winRes,
+            activeConstraints: winRes.activeConstraints?.length ? winRes.activeConstraints : response.activeConstraints,
+          };
+        }
       }
     }
     if (this.cacheGeneration !== startGen) return null;
@@ -280,7 +279,7 @@ export class MemoryRecallBridge {
         }
       },
     );
-    if (!response) return null;
+    if (!response || !Array.isArray(response.items)) return null;
     const formatted = formatRecallBlock(response, {
       turnMaxChars: settings.maxCharsPerTurn,
       maxItems: settings.maxItemsPerTurn,
