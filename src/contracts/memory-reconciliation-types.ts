@@ -6,9 +6,12 @@ import {
 
 export type MemoryReconciliationStatus =
   | 'clean'
+  | 'check_pending'
   | 'dataset_mismatch'
   | 'gap_detected'
   | 'gaps_remaining';
+
+export type MemoryReconciliationPauseReason = 'check_pending' | 'dataset_mismatch' | 'gap_detected';
 
 export type MemoryReconciliationResolution = 'catchup' | 'accept_rollback';
 
@@ -51,11 +54,12 @@ export interface MemoryReconciliationState {
   detectedAt?: string;
   resolvedAt?: string;
   resolution?: MemoryReconciliationResolution | null;
+  lastError?: string;
 }
 
 export interface MemoryReconciliationReport extends MemoryReconciliationState {
   outboundPaused: boolean;
-  pauseReason: 'dataset_mismatch' | 'gap_detected' | null;
+  pauseReason: MemoryReconciliationPauseReason | null;
   missingCount: number;
   recoverableCount: number;
   unrecoverableCount: number;
@@ -110,12 +114,12 @@ export function createCleanReconciliationState(): MemoryReconciliationState {
 }
 
 export function isOutboundPausedStatus(status: MemoryReconciliationStatus): boolean {
-  return status === 'dataset_mismatch' || status === 'gap_detected';
+  return status === 'check_pending' || status === 'dataset_mismatch' || status === 'gap_detected';
 }
 
 export function toReconciliationReport(state: MemoryReconciliationState): MemoryReconciliationReport {
-  const pauseReason = state.status === 'dataset_mismatch' || state.status === 'gap_detected'
-    ? state.status
+  const pauseReason: MemoryReconciliationPauseReason | null = isOutboundPausedStatus(state.status)
+    ? (state.status as MemoryReconciliationPauseReason)
     : null;
   return {
     ...state,

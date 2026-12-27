@@ -52,6 +52,11 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
   }
 
   private resolveToken(auth: MemoryServiceClientAuth, viaGateway = false): string {
+    if (auth.role === 'delegated') {
+      const token = auth.token?.trim();
+      if (!token) throw new MemoryHttpError('Missing delegated memory grant token', 401, 'MISSING_GRANT_TOKEN');
+      return token;
+    }
     if (auth.token?.trim()) return auth.token.trim();
     const envKey = resolveMemoryTokenEnvKey(auth, viaGateway);
     const token = this.secrets.get(envKey)?.trim();
@@ -101,11 +106,14 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     if (!res.ok) {
       const mismatch = maybeBuildEpochMismatchError(res.status, parsed);
       if (mismatch) throw mismatch;
-      throw new MemoryHttpError(
-        typeof parsed.error === 'string' ? parsed.error : `HTTP ${res.status}`,
-        res.status,
-        typeof parsed.code === 'string' ? parsed.code : undefined
-      );
+      const errObj = parsed.error && typeof parsed.error === 'object' ? (parsed.error as Record<string, unknown>) : undefined;
+      const errMsg = typeof parsed.error === 'string'
+        ? parsed.error
+        : typeof errObj?.message === 'string' ? errObj.message : `HTTP ${res.status}`;
+      const errCode = typeof parsed.code === 'string'
+        ? parsed.code
+        : typeof errObj?.code === 'string' ? errObj.code : undefined;
+      throw new MemoryHttpError(errMsg, res.status, errCode);
     }
     return parsed as T;
   }

@@ -49,7 +49,7 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
   canonicalizePath?: (target: string) => string;
   getLocalToolsSummary?: () => string;
   memoryRecall?: Pick<MemoryRecallBridge, 'recallForWorkerTask'>;
-  memoryDelegation?: Pick<MemoryDelegationManager, 'forkForWorkerTask'> & Partial<Pick<MemoryDelegationManager, 'resolveActiveParentGrantId'>>;
+  memoryDelegation?: Pick<MemoryDelegationManager, 'forkForWorkerTask'> & Partial<Pick<MemoryDelegationManager, 'resolveActiveParentGrantId' | 'getTaskGrantAuth'>>;
   resolveWorkId?: (slug: string) => string | undefined;
 }
 
@@ -154,7 +154,7 @@ export async function executeWorkerTask(
       taskId: task.id, scopeId: task.scopeId ?? 'main', workId: slug ? deps.resolveWorkId?.(slug) : undefined,
       query: typeof payload.objective === 'string' && payload.objective.trim() ? payload.objective : task.title,
       ephemeralWorker: task.capabilityCeiling?.ephemeralWorker, memoryAccessDenied: delegation.memoryAccessDenied,
-      previewOnly: task.capabilityCeiling?.previewOnly, readOnly: task.capabilityCeiling?.readOnly,
+      previewOnly: task.capabilityCeiling?.previewOnly, readOnly: task.capabilityCeiling?.readOnly, delegatedAuth: delegation.delegatedAuth,
     }).catch(() => null);
     const promptText = [
       `Execute Task [${task.id}] (${task.kind}): ${task.title}`,

@@ -11,7 +11,7 @@ import { asRecord, parseJsonObject, reconstructOutboxRow, resolveWorkIdInTx } fr
 export { resolveWorkIdInTx };
 
 const MAX_CHECK_BODY_CHARS = 65_536;
-const VALID_STATUSES = new Set<MemoryReconciliationStatus>(['clean', 'dataset_mismatch', 'gap_detected', 'gaps_remaining']);
+const VALID_STATUSES = new Set<MemoryReconciliationStatus>(['clean', 'check_pending', 'dataset_mismatch', 'gap_detected', 'gaps_remaining']);
 
 export function scrubAckedPayloadJson(raw: string): string {
   try {
@@ -87,6 +87,7 @@ export function getReconciliationState(db: DatabaseSync, key: string): MemoryRec
     detectedAt: typeof row.detected_at === 'string' ? row.detected_at : undefined,
     resolvedAt: typeof row.resolved_at === 'string' ? row.resolved_at : undefined,
     resolution,
+    ...(typeof row.last_error === 'string' && row.last_error ? { lastError: row.last_error } : {}),
   };
 }
 
@@ -95,26 +96,28 @@ export function setReconciliationState(db: DatabaseSync, state: MemoryReconcilia
     ? JSON.stringify(extractLineageFields(state.previousLineage)) : null;
   const curr = state.currentLineage && hasAnyLineage(state.currentLineage)
     ? JSON.stringify(extractLineageFields(state.currentLineage)) : null;
+  const lastErr = state.lastError?.trim() ? state.lastError.trim().slice(0, 500) : null;
   db.prepare(
     `INSERT INTO memory_reconcile_state (
        key, status, previous_lineage_json, current_lineage_json,
        missing_event_ids_json, recoverable_event_ids_json, unrecoverable_event_ids_json, tombstoned_event_ids_json,
-       detected_at, resolved_at, resolution
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       detected_at, resolved_at, resolution, last_error
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET
        status = excluded.status, previous_lineage_json = excluded.previous_lineage_json,
        current_lineage_json = excluded.current_lineage_json, missing_event_ids_json = excluded.missing_event_ids_json,
        recoverable_event_ids_json = excluded.recoverable_event_ids_json,
        unrecoverable_event_ids_json = excluded.unrecoverable_event_ids_json,
        tombstoned_event_ids_json = excluded.tombstoned_event_ids_json,
-       detected_at = excluded.detected_at, resolved_at = excluded.resolved_at, resolution = excluded.resolution`
+       detected_at = excluded.detected_at, resolved_at = excluded.resolved_at,
+       resolution = excluded.resolution, last_error = excluded.last_error`
   ).run(
     key, state.status, prev, curr,
     JSON.stringify([...new Set(state.missingEventIds)]),
     JSON.stringify([...new Set(state.recoverableEventIds)]),
     JSON.stringify([...new Set(state.unrecoverableEventIds)]),
     JSON.stringify([...new Set(state.tombstonedEventIds)]),
-    state.detectedAt ?? null, state.resolvedAt ?? null, state.resolution ?? null,
+    state.detectedAt ?? null, state.resolvedAt ?? null, state.resolution ?? null, lastErr,
   );
 }
 

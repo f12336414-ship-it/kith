@@ -1043,9 +1043,21 @@ test('P0 #1 & #3: parent-originated tasks fail closed without calling /v1/contex
   await revokedLease.release();
   await mainChat.release();
 
-  // 4. Parent expired (403 GRANT_EXPIRED) -> fail closed, 0 calls to /v1/contexts/open!
+  // 4. Parent expired (403 GRANT_EXPIRED) on direct parent task -> fail closed, 0 calls to /v1/contexts/open!
   forkError = null;
   const expChat = await manager.openForChatSession({ scopeId: 'main', agentLabel: 'acp:codex' });
+  const expParentTask = await manager.forkForWorkerTask({
+    taskId: 't_parent_exp_host',
+    scopeId: 'ws:alpha',
+    workId: 'work_alpha',
+    originKind: 'user_chat',
+    parentContextId: expChat.lineage.contextId,
+    parentInvocationId: expChat.lineage.invocationId,
+    canDelegate: true,
+    maxDepth: 1,
+    capabilityCeiling: { autonomy: 'full', origin: 'user_chat' },
+  });
+  assert.equal(expParentTask.active, true);
   forkError = { status: 403, code: 'GRANT_EXPIRED', error: 'parent expired' };
   const openBeforeExp = openCount();
   const expLease = await manager.forkForWorkerTask({
@@ -1053,9 +1065,10 @@ test('P0 #1 & #3: parent-originated tasks fail closed without calling /v1/contex
     scopeId: 'ws:alpha',
     workId: 'work_alpha',
     originKind: 'subtask',
-    parentContextId: expChat.lineage.contextId,
-    parentInvocationId: expChat.lineage.invocationId,
-    capabilityCeiling: { autonomy: 'full', origin: 'subtask' },
+    parentTaskId: 't_parent_exp_host',
+    parentContextId: expParentTask.lineage.contextId,
+    parentInvocationId: expParentTask.lineage.invocationId,
+    capabilityCeiling: { autonomy: 'full', origin: 'subtask', parentTaskId: 't_parent_exp_host' },
   });
   assert.equal(expLease.active, false);
   assert.equal(expLease.fallback, false);
@@ -1063,6 +1076,7 @@ test('P0 #1 & #3: parent-originated tasks fail closed without calling /v1/contex
   assert.equal(expLease.reason, 'parent_grant_expired');
   assert.equal(openCount(), openBeforeExp, 'expired parent must never call /v1/contexts/open');
   await expLease.release();
+  await expParentTask.release();
   await expChat.release();
 
   // 5. Generation bump (403 GRANT_GENERATION_MISMATCH) on parent-originated task -> fail closed, 0 calls to /v1/contexts/open!

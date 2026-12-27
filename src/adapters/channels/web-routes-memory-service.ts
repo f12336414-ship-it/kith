@@ -1,6 +1,6 @@
 import type {
-  MemoryReconcileActionResult, MemoryReconciliationReport, MemoryReconciliationResolution,
-  MemoryServiceClientPort, MemorySyncLineageState, MemorySyncStats,
+  MemoryReconcileActionResult, MemoryReconciliationPauseReason, MemoryReconciliationReport,
+  MemoryReconciliationResolution, MemoryServiceClientPort, MemorySyncLineageState, MemorySyncStats,
 } from '../../contracts/memory-service-ports.js';
 import type { WebRouteModule } from './web-http.js';
 import { buildHealthPayload } from './web-memory-health.js';
@@ -13,7 +13,7 @@ export interface MemoryServiceRoutesDeps {
   getSyncStatus?: () => {
     enabled: boolean;
     outboundPaused: boolean;
-    pauseReason: 'dataset_mismatch' | 'gap_detected' | null;
+    pauseReason: MemoryReconciliationPauseReason | null;
     lineage: MemorySyncLineageState;
     outbox: MemorySyncStats;
     reconciliation: MemoryReconciliationReport;

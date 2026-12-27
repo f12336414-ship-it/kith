@@ -45,11 +45,14 @@ export interface ForkTaskDelegationInput {
   scopeId: string;
   workId?: string;
   originKind?: TaskOriginKind;
+  parentTaskId?: string;
   capabilityCeiling?: TaskCapabilityCeiling;
   agentLabel?: string;
   parentGrantId?: string;
   parentContextId?: string;
   parentInvocationId?: string;
+  canDelegate?: boolean;
+  maxDepth?: number;
   ttlSec?: number;
   signal?: AbortSignal;
 }
@@ -68,6 +71,7 @@ export interface DelegatedMemoryLease {
   readonly allowedTools?: readonly string[];
   readonly canWrite?: boolean;
   readonly canDelegate?: boolean;
+  readonly maxDepth?: number;
   readonly expiresAt?: string;
   release(): Promise<void>;
 }
@@ -91,6 +95,7 @@ export interface ActiveRootEntry {
   rootSessionId: string;
   contextId: string;
   invocationId: string;
+  attachedInvocationId?: string;
   scopes: string[];
   expiresAtMs: number;
 }
@@ -101,24 +106,43 @@ export interface ResolvedDelegationParent {
   parentInvocationId?: string;
   expiresAtMs?: number;
   cachedScopeId?: string;
+  parentTaskId?: string;
+  parentRootGrantId?: string;
+  maxDepth?: number;
+  canWrite?: boolean;
+  allowedTools?: readonly string[];
 }
 
 export type ParentResolutionResult =
   | { ok: true; parent: ResolvedDelegationParent }
-  | { ok: false; reason: 'parent_not_found' | 'parent_context_mismatch' | 'parent_scope_mismatch' | 'parent_expired' };
+  | {
+      ok: false;
+      reason:
+        | 'parent_not_found'
+        | 'parent_context_mismatch'
+        | 'parent_scope_mismatch'
+        | 'parent_expired'
+        | 'parent_delegation_denied'
+        | 'parent_grant_revoked';
+    };
 
 export function resolveTaskOriginKind(input: ForkTaskDelegationInput): TaskOriginKind | undefined {
   return input.originKind ?? input.capabilityCeiling?.origin;
 }
 
+export function isSubtaskOrigin(input: Pick<ForkTaskDelegationInput, 'parentTaskId' | 'originKind' | 'capabilityCeiling'>): boolean {
+  const origin = input.originKind ?? input.capabilityCeiling?.origin;
+  return Boolean(input.parentTaskId?.trim() || input.capabilityCeiling?.parentTaskId?.trim() || origin === 'subtask');
+}
+
 export function hasParentTaskOrigin(input: ForkTaskDelegationInput): boolean {
   const origin = resolveTaskOriginKind(input);
   return Boolean(
-    input.parentGrantId?.trim()
+    isSubtaskOrigin(input)
+    || input.parentGrantId?.trim()
     || input.parentContextId?.trim()
     || input.parentInvocationId?.trim()
     || origin === 'user_chat'
-    || origin === 'subtask'
   );
 }
 
@@ -177,10 +201,16 @@ export function deriveTaskDelegationPolicy(input: ForkTaskDelegationInput): Deri
   const canWrite = !writeBlocked;
   const tools = sanitizeDelegationTools(canWrite ? WORK_WRITE_TOOLS : WORK_READ_TOOLS);
   const ttlSec = Math.min(Math.max(60, Math.trunc(input.ttlSec ?? 3600)), 3600);
+  const delegateBlocked = Boolean(cap?.readOnly || cap?.previewOnly || cap?.ephemeralWorker);
+  const rawDepth = input.maxDepth !== undefined
+    ? (Number.isFinite(input.maxDepth) ? Math.max(0, Math.min(2, Math.trunc(input.maxDepth))) : 0)
+    : (input.canDelegate ? 1 : 0);
+  const canDelegate = Boolean(input.canDelegate && !delegateBlocked && rawDepth > 0);
+  const maxDepth = canDelegate ? rawDepth : 0;
   return {
     allowed: true, compartment, scopes: [compartment],
     sensitivities: sanitizeDelegationSensitivities(ALLOWED_SENSITIVITIES),
-    tools, canWrite, canDelegate: false, maxDepth: 0, ttlSec,
+    tools, canWrite, canDelegate, maxDepth, ttlSec,
   };
 }
 
@@ -225,64 +255,6 @@ export function classifyDelegationFallbackReason(err: unknown): string {
   return 'delegation_error';
 }
 
-function scopesCover(parentScopes: readonly string[], childScopes: readonly string[]): boolean {
+export function scopesCover(parentScopes: readonly string[], childScopes: readonly string[]): boolean {
   return parentScopes.includes('*') || childScopes.every((s) => parentScopes.includes(s));
-}
-
-export function resolveCoherentParent(
-  activeRoots: ReadonlyMap<string, ActiveRootEntry>,
-  input: ForkTaskDelegationInput,
-  policy: DerivedTaskDelegationPolicy,
-  nowMs = Date.now(),
-): ParentResolutionResult {
-  const reqGrantId = input.parentGrantId?.trim();
-  const reqCtxId = input.parentContextId?.trim();
-  const reqInvId = input.parentInvocationId?.trim();
-  const roots = [...activeRoots.values()];
-
-  if (reqGrantId) {
-    const tracked = roots.find((r) => r.rootGrantId === reqGrantId);
-    if (tracked) {
-      if (reqCtxId && tracked.contextId !== reqCtxId) return { ok: false, reason: 'parent_context_mismatch' };
-      if (!scopesCover(tracked.scopes, policy.scopes)) return { ok: false, reason: 'parent_scope_mismatch' };
-      const rem = remainingTtlSec(tracked.expiresAtMs, nowMs);
-      if (rem !== undefined && rem < MIN_FORK_TTL_SEC) return { ok: false, reason: 'parent_expired' };
-      return {
-        ok: true,
-        parent: {
-          parentGrantId: tracked.rootGrantId, parentContextId: tracked.contextId,
-          parentInvocationId: reqInvId || tracked.invocationId,
-          expiresAtMs: tracked.expiresAtMs, cachedScopeId: tracked.scopeId,
-        },
-      };
-    }
-    return {
-      ok: true,
-      parent: {
-        parentGrantId: reqGrantId,
-        ...(reqCtxId ? { parentContextId: reqCtxId } : {}),
-        ...(reqInvId ? { parentInvocationId: reqInvId } : {}),
-      },
-    };
-  }
-
-  const candidate = reqCtxId
-    ? roots.find((r) => r.contextId === reqCtxId)
-    : reqInvId
-      ? roots.find((r) => r.invocationId === reqInvId)
-      : (activeRoots.get(input.scopeId) ?? activeRoots.get('main'));
-  if (!candidate) return { ok: false, reason: 'parent_not_found' };
-  if (!scopesCover(candidate.scopes, policy.scopes)) return { ok: false, reason: 'parent_scope_mismatch' };
-  const rem = remainingTtlSec(candidate.expiresAtMs, nowMs);
-  if (rem !== undefined && rem < MIN_FORK_TTL_SEC) return { ok: false, reason: 'parent_expired' };
-  return {
-    ok: true,
-    parent: {
-      parentGrantId: candidate.rootGrantId,
-      parentContextId: candidate.contextId,
-      parentInvocationId: (reqCtxId && reqInvId) ? reqInvId : candidate.invocationId,
-      expiresAtMs: candidate.expiresAtMs,
-      cachedScopeId: candidate.scopeId,
-    },
-  };
 }

@@ -38,7 +38,7 @@ export function buildHealthPayload(
     failed,
     conflict,
     lastSuccessAt: telemetry?.sync.lastSuccessAt,
-    lastError: healthErr ?? telemetry?.sync.lastError,
+    lastError: healthErr ?? telemetry?.sync.lastError ?? reconciliation?.lastError,
   };
 
   const roles: Record<string, MemoryRoleTelemetry> = {};

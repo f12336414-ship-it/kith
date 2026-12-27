@@ -108,7 +108,12 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
 
   const recallClient: MemoryRecallClientLike = {
     recall: (req, opts) => {
-      const { callerScopeId, ...rest } = req;
+      const { callerScopeId, auth: reqAuth, ...rest } = req;
+      const explicitAuth = reqAuth ?? opts?.auth;
+      const forwardOpts = opts?.signal ? { signal: opts.signal } : undefined;
+      if (explicitAuth) {
+        return client.recall(rest, explicitAuth, forwardOpts);
+      }
       const scope = callerScopeId?.trim() ?? '';
       let auth: { role: 'supervisor' } | { role: 'work'; workSlug: string };
       if (scope === 'main' || scope === 'supervisor') {
@@ -118,13 +123,16 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
       } else {
         throw new Error(`Forbidden: unsupported callerScopeId for memory recall (${scope || 'empty'})`);
       }
-      return client.recall(rest, auth, opts);
+      return client.recall(rest, auth, forwardOpts);
     },
   };
   const recallBridge = new MemoryRecallBridge({
     client: recallClient,
     getSettings: resolveSettings,
     isTaskMemoryDenied: (taskId) => delegationManager.isTaskMemoryDenied(taskId),
+    getTaskGrantAuth: (taskId) => delegationManager.getTaskGrantAuth(taskId),
+    getChatGrantAuth: (scopeId) => delegationManager.getChatGrantAuth(scopeId),
+    onTaskGrantInvalid: (taskId, reason) => delegationManager.markTaskGrantInvalid(taskId, reason),
   });
 
   const constraintGuard = new MemoryConstraintGuard({

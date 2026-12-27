@@ -134,6 +134,15 @@ export interface MemoryGrantRevokeResponse {
   revokedAt: string;
 }
 
+export type ChatDelegatedGrantAuth = {
+  role: 'delegated';
+  token: string;
+};
+
+export type TaskDelegatedGrantAuth =
+  | { ok: true; auth: { role: 'delegated'; token: string; workSlug?: string }; isWork: boolean; workId?: string; tools: string[] }
+  | { ok: false; denied: true; reason: string };
+
 export interface MemoryDelegationPort {
   openContext(req: MemoryContextOpenRequest, opts?: { signal?: AbortSignal }): Promise<MemoryContextGrantResponse>;
   attachContext(req: MemoryContextAttachRequest, opts?: { signal?: AbortSignal }): Promise<MemoryContextGrantResponse>;

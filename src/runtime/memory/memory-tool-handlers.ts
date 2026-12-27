@@ -1,11 +1,71 @@
-import type { MemoryRecallResultDto } from '../../contracts/memory-service-ports.js';
+import {
+  MemoryHttpError,
+  type ChatDelegatedGrantAuth,
+  type MemoryDelegationLineage,
+  type MemoryRecallResultDto,
+  type TaskDelegatedGrantAuth,
+} from '../../contracts/memory-service-ports.js';
 import type {
   InternalToolHandlers,
   MemoryServiceClientAuth,
   MemoryServiceClientPort,
+  MemoryToolPort,
   ToolExecutionContext,
 } from '../../contracts/ports.js';
 import type { MemorySearchHit, TaskRecord } from '../../contracts/types.js';
+import type { MemoryDelegationManager } from './memory-delegation-manager.js';
+
+export type MemoryDelegationToolSource = Pick<
+  MemoryDelegationManager,
+  'getTaskGrantAuth' | 'getChatGrantAuth' | 'getTaskMemoryDenialReason' | 'getTaskExecutionLineage' | 'markTaskGrantInvalid'
+>;
+
+export interface MemoryDelegationToolCallbacks {
+  memoryDelegation?: MemoryDelegationToolSource;
+  getTaskMemoryDenialReason?: (taskId: string) => string | undefined;
+  getTaskGrantAuth?: (taskId: string) => TaskDelegatedGrantAuth | null;
+  getChatGrantAuth?: (scopeId: string) => ChatDelegatedGrantAuth | null;
+  onTaskGrantInvalid?: (taskId: string, reason: string) => void;
+  getTaskExecutionLineage?: (taskId: string) => MemoryDelegationLineage | undefined;
+}
+
+export function resolveMemoryDelegationCallbacks(src: MemoryDelegationToolCallbacks) {
+  const mgr = src.memoryDelegation;
+  return {
+    getTaskGrantAuth: src.getTaskGrantAuth ?? (mgr ? (id: string) => mgr.getTaskGrantAuth(id) : undefined),
+    getChatGrantAuth: src.getChatGrantAuth ?? (mgr ? (s: string) => mgr.getChatGrantAuth(s) : undefined),
+    getTaskMemoryDenialReason: src.getTaskMemoryDenialReason ?? (mgr ? (id: string) => mgr.getTaskMemoryDenialReason(id) : undefined),
+    onTaskGrantInvalid: src.onTaskGrantInvalid ?? (mgr ? (id: string, r: string) => mgr.markTaskGrantInvalid(id, r) : undefined),
+    getTaskExecutionLineage: src.getTaskExecutionLineage ?? (mgr ? (id: string) => mgr.getTaskExecutionLineage(id) : undefined),
+  };
+}
+
+export async function executeUnifiedMemorySearch(
+  deps: {
+    memory: Pick<MemoryToolPort, 'search'>;
+    memSvcEnabled: () => boolean;
+    memoryRecall?: InternalToolHandlers['memoryRecall'];
+    getTaskGrantAuth?: (taskId: string) => TaskDelegatedGrantAuth | null;
+    getTaskMemoryDenialReason?: (taskId: string) => string | undefined;
+  },
+  query: string,
+  limit: number,
+  ctx?: ToolExecutionContext,
+) {
+  if (ctx?.taskId && deps.getTaskGrantAuth) {
+    const gs = deps.getTaskGrantAuth(ctx.taskId);
+    if (gs && !gs.ok) throw new Error(`Forbidden: task delegated memory access denied (${gs.reason})`);
+    if (gs === null && deps.memSvcEnabled()) throw new Error('Forbidden: task has no active delegated memory grant');
+  } else if (ctx?.taskId) {
+    const denied = deps.getTaskMemoryDenialReason?.(ctx.taskId);
+    if (denied) throw new Error(`Forbidden: task delegated memory access denied (${denied})`);
+  }
+  const trimmed = query.trim();
+  const local = deps.memory.search(trimmed, limit);
+  if (!trimmed || !deps.memSvcEnabled() || !deps.memoryRecall) return local;
+  const recalled = await deps.memoryRecall({ query: trimmed, limit }, ctx) as MemoryRecallResultDto;
+  return { memories: mapRecallToSearchHits(recalled, limit), lessons: local.lessons };
+}
 
 export function mapRecallToSearchHits(res: MemoryRecallResultDto, limit?: number): MemorySearchHit[] {
   const items = limit !== undefined && limit > 0 ? res.items.slice(0, limit) : res.items;
@@ -23,6 +83,9 @@ export interface MemoryToolHandlerDeps {
   inspectTask: (taskId: string) => TaskRecord | null;
   resolveWorkId?: (slug: string) => string | undefined;
   getTaskMemoryDenialReason?: (taskId: string) => string | undefined;
+  getTaskGrantAuth?: (taskId: string) => TaskDelegatedGrantAuth | null;
+  getChatGrantAuth?: (scopeId: string) => ChatDelegatedGrantAuth | null;
+  onTaskGrantInvalid?: (taskId: string, reason: string) => void;
   authorized: <T>(
     ctx: ToolExecutionContext | undefined,
     name: string,
@@ -54,6 +117,16 @@ export function createMemoryToolHandlers(
   function resolveCaller(ctx?: ToolExecutionContext): ResolvedMemoryCaller {
     if (ctx?.taskId) {
       assertNotRestrictedTask(deps.inspectTask(ctx.taskId));
+      if (deps.getTaskGrantAuth) {
+        const grantState = deps.getTaskGrantAuth(ctx.taskId);
+        if (grantState === null) {
+          throw new Error('Forbidden: task has no active delegated memory grant');
+        }
+        if (!grantState.ok) {
+          throw new Error(`Forbidden: task delegated memory access denied (${grantState.reason})`);
+        }
+        return { auth: grantState.auth, isWork: grantState.isWork, workId: grantState.workId };
+      }
       const deniedReason = deps.getTaskMemoryDenialReason?.(ctx.taskId);
       if (deniedReason) {
         throw new Error(`Forbidden: task delegated memory access denied (${deniedReason})`);
@@ -63,21 +136,33 @@ export function createMemoryToolHandlers(
     if (origin === 'ws:discovery') {
       throw new Error('Forbidden: ws:discovery cannot access private long-term memory');
     }
+    const chatAuth = !ctx?.taskId ? deps.getChatGrantAuth?.(origin) : null;
     if (origin === 'main') {
-      return { auth: { role: 'supervisor' }, isWork: false };
+      return { auth: chatAuth ?? { role: 'supervisor' }, isWork: false };
     }
     if (origin.startsWith('ws:') && origin.length > 3) {
       const slug = origin.slice(3);
       const workId = deps.resolveWorkId?.(slug);
-      return { auth: { role: 'work', workSlug: slug }, isWork: true, workId };
+      return { auth: chatAuth ?? { role: 'work', workSlug: slug }, isWork: true, workId };
     }
     throw new Error(`Forbidden: unsupported scope for long-term memory (${origin})`);
+  }
+
+  async function runWithGrantCheck<T>(ctx: ToolExecutionContext | undefined, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (ctx?.taskId && err instanceof MemoryHttpError && err.statusCode === 401) {
+        deps.onTaskGrantInvalid?.(ctx.taskId, err.code ?? 'grant_unauthorized');
+      }
+      throw err;
+    }
   }
 
   return {
     memoryRecall: async (input, ctx) => {
       const caller = resolveCaller(ctx);
-      return deps.client.recall(
+      return runWithGrantCheck(ctx, () => deps.client.recall(
         {
           query: input.query,
           workHint: caller.isWork ? caller.workId : input.workHint,
@@ -88,12 +173,12 @@ export function createMemoryToolHandlers(
           includePlaybookHistory: caller.isWork ? false : input.includePlaybookHistory,
         },
         caller.auth,
-      );
+      ));
     },
 
     memoryTimeline: async (input, ctx) => {
       const caller = resolveCaller(ctx);
-      return deps.client.timeline(
+      return runWithGrantCheck(ctx, () => deps.client.timeline(
         {
           workHint: caller.isWork ? caller.workId : input.workHint,
           conversationId: input.conversationId,
@@ -105,12 +190,12 @@ export function createMemoryToolHandlers(
           includePlaybookHistory: caller.isWork ? false : input.includePlaybookHistory,
         },
         caller.auth,
-      );
+      ));
     },
 
     memorySource: async (input, ctx) => {
       const caller = resolveCaller(ctx);
-      return deps.client.source(
+      return runWithGrantCheck(ctx, () => deps.client.source(
         {
           targetKind: input.targetKind,
           targetId: input.targetId,
@@ -118,7 +203,7 @@ export function createMemoryToolHandlers(
           maxChars: input.maxChars,
         },
         caller.auth,
-      );
+      ));
     },
 
     memoryReflect: async (input, ctx) => {
@@ -126,14 +211,14 @@ export function createMemoryToolHandlers(
       if (caller.isWork) {
         throw new Error('Forbidden: work-scoped tasks cannot invoke kith_memory_reflect');
       }
-      return deps.client.reflect(
+      return runWithGrantCheck(ctx, () => deps.client.reflect(
         {
           query: input.query,
           workHint: input.workHint,
           maxChars: input.maxChars,
         },
         caller.auth,
-      );
+      ));
     },
 
     memoryCorrect: async (input, ctx) => {

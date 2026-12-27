@@ -8,6 +8,8 @@ import type {
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const DEGRADED_SIDECAR_STATUSES = new Set(['timeout', 'error', 'quarantined', 'offline', 'degraded']);
+const GRANT_TOKEN_RE = /\bkms_g_[A-Za-z0-9._~+/=-]+\b/g;
+const BEARER_TOKEN_RE = /(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi;
 
 export function normalizeAndValidateBaseUrl(raw: string): string {
   const parsed = new URL(raw.trim());
@@ -44,6 +46,9 @@ export function memoryRoleKey(auth: MemoryServiceClientAuth): string {
 }
 
 export function resolveMemoryTokenEnvKey(auth: MemoryServiceClientAuth, viaGateway: boolean): string {
+  if (auth.role === 'delegated') {
+    throw new Error('Delegated memory auth requires an explicit grant token');
+  }
   if (viaGateway) {
     if (auth.role === 'supervisor') return 'GW_KEY_KITH_MEM_SUPERVISOR';
     if (auth.role === 'mutator') return 'GW_KEY_KITH_MEM_MUTATOR';
@@ -64,6 +69,9 @@ export function resolveMemoryMcpEndpoint(
   auth: MemoryServiceClientAuth,
 ): { url: string; viaGateway: boolean } {
   if (!mcpGatewayUrl || auth.role === 'sync') return { url: `${baseUrl}/mcp`, viaGateway: false };
+  if (auth.role === 'delegated') {
+    return { url: `${new URL(mcpGatewayUrl).origin}/mcp/memory/delegated`, viaGateway: true };
+  }
   if (auth.role === 'supervisor') return { url: `${mcpGatewayUrl}/supervisor`, viaGateway: true };
   if (auth.role === 'mutator') return { url: `${mcpGatewayUrl}/mutator`, viaGateway: true };
   const slug = auth.workSlug?.trim();
@@ -72,7 +80,10 @@ export function resolveMemoryMcpEndpoint(
 }
 
 function errMsg(err: unknown): string {
-  return (err instanceof Error ? err.message : String(err)).slice(0, 300);
+  return (err instanceof Error ? err.message : String(err))
+    .replace(GRANT_TOKEN_RE, '[REDACTED_MEMORY_GRANT]')
+    .replace(BEARER_TOKEN_RE, '$1[REDACTED_BEARER]')
+    .slice(0, 300);
 }
 
 export class MemoryHttpTelemetry {

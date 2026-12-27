@@ -151,7 +151,7 @@ export function buildTaskExecutionLineage(
 export async function attachTaskMemoryDelegation(
   deps: {
     memoryDelegation?: Pick<MemoryDelegationManager, 'forkForWorkerTask'>
-      & Partial<Pick<MemoryDelegationManager, 'resolveActiveParentGrantId'>>;
+      & Partial<Pick<MemoryDelegationManager, 'resolveActiveParentGrantId' | 'getTaskGrantAuth'>>;
     resolveWorkId?: (slug: string) => string | undefined;
     engine: { name: string };
   },
@@ -164,6 +164,7 @@ export async function attachTaskMemoryDelegation(
   mcpServers: AcpMcpServerConfig[];
   lease?: DelegatedMemoryLease;
   executionLineage?: MemoryDelegationLineage;
+  delegatedAuth?: { role: 'delegated'; token: string; workSlug?: string };
   memoryAccessDenied: boolean;
   release: () => Promise<void>;
 }> {
@@ -173,9 +174,13 @@ export async function attachTaskMemoryDelegation(
   const workId = slug ? deps.resolveWorkId?.(slug) : undefined;
   const lineage = task.memoryLineage ?? task.capabilityCeiling?.memoryLineage;
   const originKind = task.originKind ?? task.capabilityCeiling?.origin;
-  const hasParentHints = Boolean(lineage?.contextId || lineage?.invocationId || originKind === 'user_chat' || originKind === 'subtask');
+  const parentTaskId = task.parentTaskId ?? task.capabilityCeiling?.parentTaskId;
+  const isSubtask = Boolean(parentTaskId || originKind === 'subtask');
+  const hasParentHints = Boolean(isSubtask || lineage?.contextId || lineage?.invocationId || originKind === 'user_chat');
   const parentGrantId = hasParentHints
     ? deps.memoryDelegation.resolveActiveParentGrantId?.({
+        parentTaskId,
+        originKind,
         parentContextId: lineage?.contextId,
         parentInvocationId: lineage?.invocationId,
         scopeId,
@@ -186,6 +191,7 @@ export async function attachTaskMemoryDelegation(
     scopeId,
     workId,
     originKind,
+    parentTaskId,
     capabilityCeiling: task.capabilityCeiling,
     agentLabel: agentLabel || deps.engine.name,
     parentGrantId,
@@ -202,6 +208,8 @@ export async function attachTaskMemoryDelegation(
     };
   }
   const executionLineage = buildTaskExecutionLineage(task, lease);
+  const grantAuth = deps.memoryDelegation.getTaskGrantAuth?.(task.id);
+  const delegatedAuth = grantAuth?.ok ? grantAuth.auth : undefined;
   const mcpServers = lease.active && lease.mcpServer
     ? [...baseServers.filter((s) => !isMemoryMcpServer(s)), lease.mcpServer]
     : baseServers;
@@ -209,6 +217,7 @@ export async function attachTaskMemoryDelegation(
     mcpServers,
     lease,
     ...(executionLineage ? { executionLineage } : {}),
+    ...(delegatedAuth ? { delegatedAuth } : {}),
     memoryAccessDenied: false,
     release: () => lease.release(),
   };

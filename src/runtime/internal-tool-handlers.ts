@@ -13,10 +13,10 @@ import type { ExternalActionGuard } from './tasks/external-action-guard.js';
 import { resolveTaskSandboxMount } from './tasks/mission-tool-handlers.js';
 import { resolveMonitorCommand } from './workstreams/workstream-protocol.js';
 import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
-import { createMemoryToolHandlers, mapRecallToSearchHits } from './memory/memory-tool-handlers.js';
-import type { MemoryDelegationLineage, MemoryRecallResultDto } from '../contracts/memory-service-ports.js';
+import { createMemoryToolHandlers, executeUnifiedMemorySearch, resolveMemoryDelegationCallbacks, type MemoryDelegationToolCallbacks } from './memory/memory-tool-handlers.js';
+import type { MemoryDelegationLineage } from '../contracts/memory-service-ports.js';
 
-export interface ToolHandlerDeps {
+export interface ToolHandlerDeps extends MemoryDelegationToolCallbacks {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;
   workspaceDir: string;
   canonicalizePath?: (target: string) => string;
@@ -42,7 +42,6 @@ export interface ToolHandlerDeps {
   getActiveWorkstreamSlug?: () => string | undefined;
   memoryServiceClient?: MemoryServiceClientPort;
   resolveWorkId?: (slug: string) => string | undefined;
-  getTaskMemoryDenialReason?: (taskId: string) => string | undefined;
   getActiveTurnMessageId?: () => string | undefined;
   getActiveTurnMemoryLineage?: () => MemoryDelegationLineage | undefined;
   isMemoryServiceEnabled?: () => boolean;
@@ -76,9 +75,10 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return result;
     } finally { decision.release?.(); }
   }
+  const memDel = resolveMemoryDelegationCallbacks(deps);
   const memoryTools = deps.memoryServiceClient ? createMemoryToolHandlers({
     client: deps.memoryServiceClient, resolveScope: scope, inspectTask: (id) => deps.tasks.inspectTask(id),
-    resolveWorkId: deps.resolveWorkId, getTaskMemoryDenialReason: deps.getTaskMemoryDenialReason, authorized,
+    resolveWorkId: deps.resolveWorkId, ...memDel, authorized,
   }) : undefined;
   const memSvcEnabled = () => deps.isMemoryServiceEnabled?.() ?? Boolean(deps.memoryServiceClient);
   return {
@@ -86,14 +86,10 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       if (!ctx?.taskId || ctx.lane !== 'task' || !deps.reportPlatform) throw new Error('Requires an active workstream task');
       deps.reportPlatform(ctx.taskId, step); return { ok: true };
     },
-    memorySearch: async (query, limit = 8, ctx) => {
-      const denied = ctx?.taskId ? deps.getTaskMemoryDenialReason?.(ctx.taskId) : undefined;
-      if (denied) throw new Error(`Forbidden: task delegated memory access denied (${denied})`);
-      const trimmed = query.trim(); const local = deps.memory.search(trimmed, limit);
-      if (!trimmed || !memSvcEnabled() || !memoryTools) return local;
-      const recalled = await memoryTools.memoryRecall!({ query: trimmed, limit }, ctx) as MemoryRecallResultDto;
-      return { memories: mapRecallToSearchHits(recalled, limit), lessons: local.lessons };
-    },
+    memorySearch: (query, limit = 8, ctx) => executeUnifiedMemorySearch({
+      memory: deps.memory, memSvcEnabled, memoryRecall: memoryTools?.memoryRecall,
+      getTaskGrantAuth: memDel.getTaskGrantAuth, getTaskMemoryDenialReason: memDel.getTaskMemoryDenialReason,
+    }, query, limit, ctx),
     memorySave: async (input, ctx) => {
       if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
       const origin = scope(ctx);
@@ -160,16 +156,16 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       const origin = scope(ctx);
       const project = input.project || (typeof input.payload?.project === 'string' ? input.payload.project : undefined);
       const scopeId = project && origin === 'main' && !ctx?.taskId ? undefined : origin;
-      return deps.tasks.dispatchTask(
-        { ...input, scopeId, originScopeId: origin },
-        undefined,
-        {
-          origin: ctx?.taskId ? 'subtask' : 'user_chat',
-          parentTaskId: ctx?.taskId,
-          originMessageId: ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId)?.originMessageId : deps.getActiveTurnMessageId?.(),
-          memoryLineage: ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId)?.capabilityCeiling?.memoryLineage : deps.getActiveTurnMemoryLineage?.(),
-        },
-      );
+      const parentTask = ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId) : null;
+      const memoryLineage = ctx?.taskId
+        ? (memDel.getTaskExecutionLineage?.(ctx.taskId) ?? parentTask?.executionLineage ?? parentTask?.capabilityCeiling?.memoryLineage)
+        : deps.getActiveTurnMemoryLineage?.();
+      return deps.tasks.dispatchTask({ ...input, scopeId, originScopeId: origin }, undefined, {
+        origin: ctx?.taskId ? 'subtask' : 'user_chat',
+        parentTaskId: ctx?.taskId,
+        originMessageId: ctx?.taskId ? parentTask?.originMessageId : deps.getActiveTurnMessageId?.(),
+        memoryLineage,
+      });
     },
     notifyUser: async (input, ctx) => {
       if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');

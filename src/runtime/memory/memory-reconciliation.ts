@@ -2,8 +2,8 @@ import {
   createCleanReconciliationState, extractLineageFields, hasAnyLineage,
   isForeignDatasetSwitch, isOutboundPausedStatus, lineagesDiffer, MemoryReconciliationError,
   toReconciliationReport, type MemoryCheckEventItem, type MemoryLineageFields,
-  type MemoryOutboxRepo, type MemoryReconcileActionResult, type MemoryReconciliationReport,
-  type MemoryReconciliationResolution, type MemoryReconciliationState,
+  type MemoryOutboxRepo, type MemoryReconcileActionResult, type MemoryReconciliationPauseReason,
+  type MemoryReconciliationReport, type MemoryReconciliationResolution, type MemoryReconciliationState,
   type MemoryServiceClientPort,
 } from '../../contracts/memory-service-ports.js';
 import type { ArtifactStorePort } from '../../contracts/repo-ports.js';
@@ -67,9 +67,27 @@ export class MemoryReconciliationCoordinator {
   getReport(): MemoryReconciliationReport { return toReconciliationReport(this.readState()); }
   isOutboundPaused(): boolean { return isOutboundPausedStatus(this.readState().status); }
 
-  getPauseReason(): 'dataset_mismatch' | 'gap_detected' | null {
+  getPauseReason(): MemoryReconciliationPauseReason | null {
     const st = this.readState().status;
-    return st === 'dataset_mismatch' || st === 'gap_detected' ? st : null;
+    return isOutboundPausedStatus(st) ? (st as MemoryReconciliationPauseReason) : null;
+  }
+
+  recordCheckPending(
+    previousLineage: MemoryLineageFields,
+    currentLineage: MemoryLineageFields,
+    nowIso: string,
+    lastError?: string,
+  ): MemoryReconciliationReport {
+    const prevState = this.readState();
+    const errText = lastError?.trim() ? lastError.trim().slice(0, 500) : undefined;
+    return toReconciliationReport(this.writeState({
+      status: 'check_pending',
+      previousLineage: extractLineageFields(previousLineage),
+      currentLineage: extractLineageFields(currentLineage),
+      missingEventIds: [], recoverableEventIds: [], unrecoverableEventIds: [], tombstonedEventIds: [],
+      detectedAt: prevState.status === 'check_pending' && prevState.detectedAt ? prevState.detectedAt : nowIso,
+      resolvedAt: undefined, resolution: null, lastError: errText,
+    }));
   }
 
   recordDatasetMismatch(
@@ -82,7 +100,21 @@ export class MemoryReconciliationCoordinator {
       previousLineage: extractLineageFields(previousLineage),
       currentLineage: extractLineageFields(foreignLineage),
       missingEventIds: [], recoverableEventIds: [], unrecoverableEventIds: [], tombstonedEventIds: [],
-      detectedAt: nowIso, resolvedAt: undefined, resolution: null,
+      detectedAt: nowIso, resolvedAt: undefined, resolution: null, lastError: undefined,
+    }));
+  }
+
+  private clearPendingToClean(
+    previousLineage: MemoryLineageFields,
+    currentLineage: MemoryLineageFields,
+    nowIso: string,
+  ): MemoryReconciliationReport {
+    if (this.readState().status !== 'check_pending') return this.getReport();
+    return toReconciliationReport(this.writeState({
+      status: 'clean', previousLineage: extractLineageFields(previousLineage),
+      currentLineage: extractLineageFields(currentLineage),
+      missingEventIds: [], recoverableEventIds: [], unrecoverableEventIds: [], tombstonedEventIds: [],
+      detectedAt: undefined, resolvedAt: nowIso, resolution: null, lastError: undefined,
     }));
   }
 
@@ -93,7 +125,7 @@ export class MemoryReconciliationCoordinator {
   ): Promise<{ report: MemoryReconciliationReport; foreignLineage?: MemoryLineageFields }> {
     const listAcked = this.opts.outbox.listAckedForReconcile;
     const checkEvents = this.opts.client.checkEvents;
-    if (!listAcked || !checkEvents) return { report: this.getReport() };
+    if (!listAcked || !checkEvents) return { report: this.clearPendingToClean(previousLineage, currentLineage, nowIso) };
 
     const missing = new Set<string>();
     const tombstoned = new Set<string>();
@@ -114,11 +146,7 @@ export class MemoryReconciliationCoordinator {
         ...(c.turnId ? { turnId: c.turnId } : {}),
         ...(c.originMessageId ? { originMessageId: c.originMessageId } : {}),
       }));
-      const res = await checkEvents.call(
-        this.opts.client,
-        { sourceId: this.opts.sourceId, sourceEventIds: chunk.map((c) => c.sourceEventId), items },
-        { role: 'sync' },
-      );
+      const res = await checkEvents.call(this.opts.client, { sourceId: this.opts.sourceId, items }, { role: 'sync' });
       if (res === null) { supported = false; break; }
       const resLineage = extractLineageFields(res);
       if (isForeignDatasetSwitch(previousLineage, resLineage) || isForeignDatasetSwitch(currentLineage, resLineage)) {
@@ -129,7 +157,7 @@ export class MemoryReconciliationCoordinator {
       if (chunk.length < CHECK_EVENTS_CHUNK_SIZE) break;
     }
 
-    if (totalChecked === 0 || !supported) return { report: this.getReport() };
+    if (totalChecked === 0 || !supported) return { report: this.clearPendingToClean(previousLineage, currentLineage, nowIso) };
     const missingIds = [...missing];
     const tombstonedIds = [...tombstoned];
     if (missingIds.length === 0) {
@@ -138,7 +166,7 @@ export class MemoryReconciliationCoordinator {
           status: 'clean', previousLineage: extractLineageFields(previousLineage),
           currentLineage: extractLineageFields(currentLineage),
           missingEventIds: [], recoverableEventIds: [], unrecoverableEventIds: [], tombstonedEventIds: tombstonedIds,
-          detectedAt: undefined, resolvedAt: nowIso, resolution: null,
+          detectedAt: undefined, resolvedAt: nowIso, resolution: null, lastError: undefined,
         })),
       };
     }
@@ -151,7 +179,7 @@ export class MemoryReconciliationCoordinator {
         currentLineage: extractLineageFields(currentLineage),
         missingEventIds: missingIds, recoverableEventIds: classified.recoverable,
         unrecoverableEventIds: classified.unrecoverable, tombstonedEventIds: tombstonedIds,
-        detectedAt: nowIso, resolvedAt: undefined, resolution: null,
+        detectedAt: nowIso, resolvedAt: undefined, resolution: null, lastError: undefined,
       })),
     };
   }
@@ -164,6 +192,12 @@ export class MemoryReconciliationCoordinator {
       throw new MemoryReconciliationError(
         'Refusing catchup replay into a foreign dataset. Verify the Memory server URL or explicitly accept the dataset switch via accept_rollback.',
         409, 'DATASET_MISMATCH_CATCHUP_FORBIDDEN',
+      );
+    }
+    if (state.status === 'check_pending') {
+      throw new MemoryReconciliationError(
+        'Gap detection check is still pending. Retry sync after Memory server recovers, or accept rollback explicitly.',
+        409, 'RECONCILE_CHECK_PENDING',
       );
     }
     if (state.status === 'clean') {
@@ -191,7 +225,7 @@ export class MemoryReconciliationCoordinator {
       status: 'clean', previousLineage: state.previousLineage, currentLineage: baseline,
       missingEventIds: [], recoverableEventIds: [], unrecoverableEventIds: [],
       tombstonedEventIds: state.status === 'dataset_mismatch' ? [] : state.tombstonedEventIds,
-      detectedAt: state.detectedAt, resolvedAt: nowIso, resolution: 'accept_rollback',
+      detectedAt: state.detectedAt, resolvedAt: nowIso, resolution: 'accept_rollback', lastError: undefined,
     });
     return {
       ok: true, action: 'accept_rollback', replayedCount: 0, tombstonedCount: 0, failedCount: 0,

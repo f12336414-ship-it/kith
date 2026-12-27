@@ -9,7 +9,7 @@ import { applyMissionV18Migration, applyMissionV19Migration } from './sqlite-v18
 import { applyMemoryV20Migration } from './sqlite-v20-schema.js';
 import { applyMemoryV22Migration } from './sqlite-v22-schema.js';
 import { applyMemoryV23Migration } from './sqlite-v23-schema.js';
-import { applyMemoryV24Migration } from './sqlite-v24-schema.js';
+import { applyMemoryV24Migration, applyMemoryV25Migration } from './sqlite-v24-schema.js';
 
 interface MigrationContext {
   projectSlug: (name: string) => string;
@@ -269,6 +269,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 22, name: 'memory_lineage_sensitivity_and_local_constraints', apply(db) { applyMemoryV22Migration(db); } },
   { version: 23, name: 'memory_reconcile_state_and_acked_tracking', apply(db) { applyMemoryV23Migration(db); } },
   { version: 24, name: 'task_execution_lineage', apply(db) { applyMemoryV24Migration(db); } },
+  { version: 25, name: 'memory_reconcile_check_pending', apply(db) { applyMemoryV25Migration(db); } },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

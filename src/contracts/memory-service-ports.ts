@@ -17,7 +17,7 @@ export * from './memory-reconciliation-types.js';
 export type MemoryOutboxStatus = 'pending' | 'sending' | 'acked' | 'conflict' | 'failed';
 export type MemoryOutboxEntityKind = 'message' | 'task' | 'mission' | 'mission_node' | 'playbook';
 export type MemoryArtifactCategory = 'user_attachment' | 'deliverable' | 'ephemeral_ui';
-export type MemoryServiceAuthRole = 'sync' | 'supervisor' | 'mutator' | 'work';
+export type MemoryServiceAuthRole = 'sync' | 'supervisor' | 'mutator' | 'work' | 'delegated';
 
 export interface MemoryOutboxArtifactRef {
   relPath: string;
@@ -202,11 +202,9 @@ export interface MemoryReflectResultDto {
   degraded?: boolean;
 }
 
-export interface MemoryServiceClientAuth {
-  role: MemoryServiceAuthRole;
-  workSlug?: string;
-  token?: string;
-}
+export type MemoryServiceClientAuth =
+  | { role: 'sync' | 'supervisor' | 'mutator' | 'work'; workSlug?: string; token?: string }
+  | { role: 'delegated'; token: string; workSlug?: string };
 
 export interface MemoryServiceClientPort {
   uploadBlob(sha256: string, data: Uint8Array, auth?: MemoryServiceClientAuth): Promise<{ digest: string; bytes: number }>;

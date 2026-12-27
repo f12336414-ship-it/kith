@@ -1,8 +1,8 @@
 import {
   extractLineageFields, hasAnyLineage, isEpochMismatchError, isForeignDatasetSwitch, lineagesDiffer,
   type MemoryIngestMode, type MemoryLineageFields, type MemoryOutboxArtifactRef,
-  type MemoryOutboxItem, type MemoryOutboxRepo, type MemoryReconciliationReport,
-  type MemoryServiceClientPort, type MemorySyncEventsResponse,
+  type MemoryOutboxItem, type MemoryOutboxRepo, type MemoryReconciliationPauseReason,
+  type MemoryReconciliationReport, type MemoryServiceClientPort, type MemorySyncEventsResponse,
   type MemorySyncLineageState, type MemorySyncStats,
 } from '../../contracts/memory-service-ports.js';
 import type { ArtifactStorePort } from '../../contracts/repo-ports.js';
@@ -34,7 +34,7 @@ export interface MemorySyncWorkerOptions {
 export interface MemoryDrainResult {
   claimed: number; acked: number; conflicts: number; retried: number; uploadedBlobs: number;
   generationChanged?: boolean; datasetMismatch?: boolean;
-  paused?: boolean; pauseReason?: 'dataset_mismatch' | 'gap_detected';
+  paused?: boolean; pauseReason?: MemoryReconciliationPauseReason;
 }
 
 export interface MemoryPollResult {
@@ -44,8 +44,14 @@ export interface MemoryPollResult {
 
 export interface MemorySyncWorkerStatus {
   enabled: boolean; running: boolean; outboundPaused: boolean;
-  pauseReason: 'dataset_mismatch' | 'gap_detected' | null;
+  pauseReason: MemoryReconciliationPauseReason | null;
   lineage: MemorySyncLineageState; outbox: MemorySyncStats; reconciliation: MemoryReconciliationReport;
+}
+
+export const EMPTY_MEMORY_DRAIN: MemoryDrainResult = { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 };
+
+export function isCommittedSeqRegressed(committedSeq: number, cursorSeq: number): boolean {
+  return Number.isSafeInteger(committedSeq) && committedSeq >= 0 && committedSeq < cursorSeq;
 }
 
 export interface SendableOutboxEntry {

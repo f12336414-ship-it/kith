@@ -753,9 +753,9 @@ test('P1 #8-5: checkEvents chunks confirmed events at <= 500 per request and ret
 
   await worker.pollChangesOnce();
   assert.equal(fake.calls.checkEvents.length, 2);
-  assert.equal(fake.calls.checkEvents[0].sourceEventIds.length, 500);
-  assert.equal(fake.calls.checkEvents[1].sourceEventIds.length, 20);
-  assert.ok(fake.calls.checkEvents.every((c) => c.sourceEventIds.length <= 500 && c.items.length <= 500));
+  assert.equal(fake.calls.checkEvents[0].items.length, 500);
+  assert.equal(fake.calls.checkEvents[1].items.length, 20);
+  assert.ok(fake.calls.checkEvents.every((c) => c.sourceEventIds === undefined && c.items.length <= 500));
 
   const status = worker.getStatus();
   assert.equal(status.reconciliation.status, 'gap_detected');
