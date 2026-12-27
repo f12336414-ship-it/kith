@@ -372,12 +372,14 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     unsubAppr();
     assert.ok(approvalSeen, 'kith_memory_correct must pause and ask TaskApprovalGate');
     assert.equal(approvalSeen.toolName, 'kith_memory_correct');
-    assert.ok(correctRpc.result?.content?.[0]?.text?.includes('禁止自动发布'));
+    const correctedMem = JSON.parse(correctRpc.result?.content?.[0]?.text ?? '{}');
+    assert.ok(correctedMem.value?.includes('禁止自动发布'));
+    assert.ok(correctedMem.revision > seededMem.revision, 'append-only bitemporal correction must advance revision');
 
     // Stale revision (rev 1) must no longer be active/returned.
     const afterCorrect = await toolHandlers.memoryRecall({ query: '自动发布策略', limit: 5 }, { lane: 'chat' });
     assert.equal(afterCorrect.items.some((i) => i.id === seededMem.memoryId && i.revision === 1), false);
-    assert.ok(afterCorrect.items.some((i) => i.id === seededMem.memoryId && i.revision === 2 && i.text.includes('禁止自动发布')));
+    assert.ok(afterCorrect.items.some((i) => i.id === seededMem.memoryId && i.revision === correctedMem.revision && i.text.includes('禁止自动发布')));
 
     // Trigger kith_memory_forget via Task MCP -> approval -> cascade + external tombstone backup file updated!
     let forgetAppr = null;

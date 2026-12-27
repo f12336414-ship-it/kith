@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Permanent 11-Item Cross-Repo Memory & Security E2E Release Gate.
+ * Permanent 21-Item Cross-Repo Memory & Security E2E Release Gate.
  *
  * Runs strictly in an ephemeral temp directory (cleaned up in `finally`;
  * ZERO writes to live kith.db, memory.db, settings.json, or ~/.local/state)
@@ -69,7 +69,9 @@ const [
   { MemoryDelegationManager },
   { MemoryRecallBridge },
   { MemorySyncWorker },
+  { createInternalToolHandlers },
   { createMemoryToolHandlers },
+  { createMemoryServiceWiring },
   { decideTaskPermission },
   { PermissionSession },
   { TaskApprovalGate },
@@ -96,7 +98,9 @@ const [
   kithImport('runtime/memory/memory-delegation-manager.js'),
   kithImport('runtime/memory/memory-recall-bridge.js'),
   kithImport('runtime/memory/memory-sync-worker.js'),
+  kithImport('runtime/internal-tool-handlers.js'),
   kithImport('runtime/memory/memory-tool-handlers.js'),
+  kithImport('wiring/memory-wiring.js'),
   kithImport('runtime/permissions/permission-policy.js'),
   kithImport('runtime/permissions/permission-session.js'),
   kithImport('runtime/permissions/task-approval-gate.js'),
@@ -1646,6 +1650,871 @@ async function check11SiteCredentialMount() {
   return 'site_credential_mount under allowAll=true: main/full=ask, limited/readOnly/denyPlatformWrites/ephemeral/ws:discovery=deny(protected)';
 }
 
+// ---------------------------------------------------------------------------
+// 12. Wave 1 P0 #1 — Main private activeConstraints isolation + unrelated query filter
+// ---------------------------------------------------------------------------
+async function check12P0ActiveConstraintsIsolation() {
+  const dataDir = mkDir('c12-mem');
+  const owner = 'owner_c12';
+  const daemon = await startMemoryDaemon({ dataDir, port: 0, disableAutoExtract: true, registerSignalHandlers: false });
+  try {
+    daemon.store.registerWork(owner, 'ws:alpha', 'alpha', 'Alpha');
+    const syncTok = daemon.authStore.issueToken({ ownerId: owner, role: 'sync-writer', sourceId: 'kith_local' }, 'sync').token;
+    const workTok = daemon.authStore.issueToken({ ownerId: owner, role: 'work-scoped-reader', workId: 'ws:alpha', allowedSensitivities: ['public', 'private'] }, 'work').token;
+
+    const seed = await reqJson(daemon.url, 'POST', '/v1/sync/events', syncTok, {
+      ingest_mode: 'live',
+      events: [
+        { sourceEventId: 'c12:priv', kind: 'chat.user', actor: 'user', body: '以后不要自动发布秘密代号 PRIV_C12_LEAK', occurredAt: '2026-12-26T01:00:00.000Z', sensitivity: 'private', context: { workId: 'main' } },
+        { sourceEventId: 'c12:pub', kind: 'chat.user', actor: 'user', body: '所有平台不要自动发布 PUB_C12_POLICY 文章', occurredAt: '2026-12-26T01:01:00.000Z', sensitivity: 'public', context: { workId: 'main' } },
+        { sourceEventId: 'c12:py', kind: 'chat.user', actor: 'user', body: 'Python 脚手架推荐使用 pyproject.toml', occurredAt: '2026-12-26T01:02:00.000Z', sensitivity: 'public', context: { workId: 'ws:alpha' } },
+      ],
+    });
+    assert.equal(seed.status, 200);
+
+    // 1. /v1/constraints/active as work-scoped-reader MUST NEVER leak Main private constraint.
+    const activeRes = await reqJson(daemon.url, 'GET', '/v1/constraints/active', workTok);
+    assert.equal(activeRes.status, 200);
+    const activeSummaries = (activeRes.body.constraints ?? []).map((c) => c.summary);
+    assert.equal(activeSummaries.some((s) => s.includes('PRIV_C12_LEAK')), false, 'Main private constraint must not leak via /v1/constraints/active');
+    assert.equal(activeSummaries.some((s) => s.includes('PUB_C12_POLICY')), true, 'Public global constraint must remain visible');
+
+    // 2. recall('自动发布') as work-scoped-reader leaks ZERO PRIV_C12_LEAK.
+    const relRecall = await mcpCall(`${daemon.url}/mcp`, workTok, 'tools/call', { name: 'memory_recall', arguments: { query: '自动发布', work_hint: 'ws:alpha' } });
+    assert.equal(relRecall.status, 200);
+    const relPayload = JSON.parse(relRecall.body.result.content[0].text);
+    assert.equal(JSON.stringify(relPayload).includes('PRIV_C12_LEAK'), false, 'Main private constraint must not leak via recall()');
+
+    // 3. Unrelated query ('Python 脚手架') returns activeConstraints: [] even for public constraints!
+    const unRelRecall = await mcpCall(`${daemon.url}/mcp`, workTok, 'tools/call', { name: 'memory_recall', arguments: { query: 'Python 脚手架', work_hint: 'ws:alpha' } });
+    assert.equal(unRelRecall.status, 200);
+    const unRelPayload = JSON.parse(unRelRecall.body.result.content[0].text);
+    assert.deepEqual(unRelPayload.activeConstraints ?? [], [], 'Unrelated query must receive empty activeConstraints');
+
+    return 'Main private constraint blocked from work-scoped-reader (/v1/constraints/active + recall) & unrelated query activeConstraints=[] verified';
+  } finally {
+    await daemon.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Wave 1 P0 #2 — Unified MemoryGrant live revocation across ALL 3 channels
+// ---------------------------------------------------------------------------
+async function check13P0UnifiedMemoryGrantRevocation() {
+  const dataDir = mkDir('c13-mem');
+  const wsDir = mkDir('c13-ws');
+  const owner = 'owner_c13';
+  const daemon = await startMemoryDaemon({ dataDir, port: 0, disableAutoExtract: true, registerSignalHandlers: false });
+  let gwChild = null;
+  const storage = createSqliteStorage(path.join(wsDir, 'kith.db'), wsDir);
+  let wiring;
+
+  try {
+    daemon.store.registerWork(owner, 'ws:alpha', 'alpha', 'Alpha');
+    const syncTok = daemon.authStore.issueToken({ ownerId: owner, role: 'sync-writer', sourceId: 'kith_local' }, 'sync').token;
+    const supTok = daemon.authStore.issueToken({ ownerId: owner, role: 'supervisor-reader' }, 'sup').token;
+    const workTok = daemon.authStore.issueToken({ ownerId: owner, role: 'work-scoped-reader', workId: 'ws:alpha' }, 'work').token;
+
+    const seeded = await reqJson(daemon.url, 'POST', '/v1/sync/events', syncTok, {
+      ingest_mode: 'live',
+      events: [
+        { sourceEventId: 'c13:alpha:1', kind: 'chat.user', actor: 'user', body: 'UNIFIED_GRANT_ALPHA_FACT_C13 部署清单', occurredAt: '2026-12-26T02:00:00.000Z', sensitivity: 'private', context: { workId: 'ws:alpha' } },
+      ],
+    });
+    assert.equal(seeded.status, 200);
+    const evId = seeded.body.results[0].eventId;
+
+    const agBin = findAgentGateway();
+    const gwPort = agBin ? await getFreePort() : 0;
+    if (agBin) {
+      const memPort = new URL(daemon.url).port;
+      const gwCfg = path.join(mkDir('c13-gw'), 'gateway.yaml');
+      fs.writeFileSync(gwCfg, `
+config:
+  adminAddr: "127.0.0.1:0"
+  statsAddr: "127.0.0.1:0"
+  readinessAddr: "127.0.0.1:0"
+gateways:
+  hub:
+    port: ${gwPort}
+    bindAddress: "127.0.0.1"
+routes:
+  - name: memory-delegated
+    gateways: [hub]
+    matches:
+      - path:
+          exact: /mcp/memory/delegated
+    policies:
+      urlRewrite:
+        authority:
+          full: "127.0.0.1:${memPort}"
+      mcpAuthorization:
+        rules:
+          - deny: 'mcp.tool.name == "memory_forget"'
+          - allow: 'mcp.tool.name in ["memory_recall", "memory_timeline", "memory_source", "memory_reflect", "memory_record_event", "memory_correct"]'
+    backends:
+      - mcp:
+          prefixMode: never
+          statefulMode: stateless
+          targets:
+            - name: memory
+              mcp:
+                host: "http://127.0.0.1:${memPort}/mcp"
+`.trim() + '\n');
+      gwChild = spawn(agBin, ['-f', gwCfg], { stdio: 'ignore' });
+    }
+
+    const secrets = {
+      get: (k) => ({ MEMORY_SYNC_TOKEN: syncTok, MEMORY_SUPERVISOR_TOKEN: supTok, MEMORY_WORK_ALPHA_TOKEN: workTok }[k]),
+    };
+    const settings = {
+      ...DEFAULT_MEMORY_SERVICE_SETTINGS,
+      enabled: true,
+      autoRecall: true,
+      ownerId: owner,
+      baseUrl: daemon.url,
+      primaryTimeoutMs: 500,
+      semanticTimeoutMs: 1000,
+      ...(agBin ? { mcpGatewayUrl: `http://127.0.0.1:${gwPort}/mcp/kith/memory` } : {}),
+    };
+
+    wiring = createMemoryServiceWiring({
+      getSettings: () => settings,
+      secrets,
+      outbox: storage.outbox,
+      artifacts: storage.artifacts,
+      startWorker: false,
+    });
+
+    const bus = new EventBus();
+    const tasks = new TaskStoreService(storage.tasks, bus);
+    const mainChat = await wiring.delegationManager.openForChatSession({ scopeId: 'main', agentLabel: 'main-chat' });
+    assert.equal(mainChat.active, true);
+
+    const tools = createInternalToolHandlers({
+      workspaceDir: wsDir,
+      workstreams: { createWorkstream: () => { throw new Error('unused'); }, updateWorkstream: () => false },
+      memory: { search: () => ({ memories: [], lessons: [] }), writeCore: () => {}, appendInbox: () => {}, upsertLesson: () => { throw new Error('unused'); } },
+      tasks,
+      cancelTask: async () => ({ cancelled: false, task: null, cleanupPending: false }),
+      sandbox: { name: 'noop', exec: async () => { throw new Error('unused'); } },
+      skillLoader: { listSkills: () => [], readSkill: () => null },
+      evolution: { applyL1Skill: async () => ({ ok: true }), validateAndRegisterL2Tool: async () => ({ ok: true }) },
+      proactive: { scheduleWakeup: () => {} },
+      loginPrompts: { request: async () => ({ ok: false }) },
+      memoryServiceClient: wiring.client,
+      memoryDelegation: wiring.delegationManager,
+      resolveWorkId: (slug) => `ws:${slug}`,
+      getActiveTurnMemoryLineage: () => mainChat.lineage,
+      isMemoryServiceEnabled: () => true,
+    });
+
+    const t1 = tasks.dispatchTask(
+      { scopeId: 'ws:alpha', kind: 'research', title: 'C13 Worker 1', payload: { project: 'alpha' } },
+      undefined,
+      { origin: 'user_chat', memoryLineage: mainChat.lineage },
+    ).task;
+    const lease1 = await wiring.delegationManager.forkForWorkerTask({
+      taskId: t1.id, scopeId: 'ws:alpha', workId: 'ws:alpha', originKind: 'user_chat',
+      parentContextId: mainChat.lineage.contextId, parentInvocationId: mainChat.lineage.invocationId,
+      capabilityCeiling: t1.capabilityCeiling,
+    });
+    assert.equal(lease1.active, true);
+    const auth1 = wiring.delegationManager.getTaskGrantAuth(t1.id);
+    assert.ok(auth1 && auth1.ok && auth1.auth.role === 'delegated');
+
+    const mcpEndpoint = agBin ? `http://127.0.0.1:${gwPort}/mcp/memory/delegated` : `${daemon.url}/mcp`;
+    if (agBin) {
+      await waitUntil(async () => {
+        if (gwChild.exitCode !== null) throw new Error(`agentgateway exited (${gwChild.exitCode})`);
+        try {
+          const probe = await mcpCall(mcpEndpoint, auth1.auth.token, 'tools/list', {});
+          return probe.status === 200 && Array.isArray(probe.body?.result?.tools);
+        } catch {
+          return false;
+        }
+      }, 5000);
+    }
+
+    // All 3 paths SUCCEED before server revocation!
+    const mcpBefore = await mcpCall(mcpEndpoint, auth1.auth.token, 'tools/call', { name: 'memory_recall', arguments: { query: 'UNIFIED_GRANT_ALPHA_FACT_C13' } });
+    assert.equal(mcpBefore.status, 200);
+    assert.ok(mcpBefore.body.result.content[0].text.includes('UNIFIED_GRANT_ALPHA_FACT_C13'));
+
+    const ctx1 = { lane: 'task', taskId: t1.id };
+    assert.ok((await tools.memorySearch('UNIFIED_GRANT_ALPHA_FACT_C13', 5, ctx1)).memories.some((m) => m.snippet.includes('UNIFIED_GRANT_ALPHA_FACT_C13')));
+    assert.ok((await tools.memoryRecall({ query: 'UNIFIED_GRANT_ALPHA_FACT_C13' }, ctx1)).items.some((i) => i.text.includes('UNIFIED_GRANT_ALPHA_FACT_C13')));
+    assert.ok((await tools.memoryTimeline({}, ctx1)).events.length >= 1);
+    const srcRes = await tools.memorySource({ targetKind: 'event', targetId: evId }, ctx1);
+    assert.ok(JSON.stringify(srcRes).includes('UNIFIED_GRANT_ALPHA_FACT_C13'));
+
+    const recallBefore = await wiring.recallBridge.recallForWorkerTask({ taskId: t1.id, scopeId: 'ws:alpha', workId: 'ws:alpha', query: 'UNIFIED_GRANT_ALPHA_FACT_C13' });
+    assert.ok(recallBefore && recallBefore.includes('UNIFIED_GRANT_ALPHA_FACT_C13'));
+
+    // Also fork T2 to verify auto-recall independently hits server 401 (before local invalidation flag is set).
+    const t2 = tasks.dispatchTask(
+      { scopeId: 'ws:alpha', kind: 'research', title: 'C13 Worker 2', payload: { project: 'alpha' } },
+      undefined,
+      { origin: 'user_chat', memoryLineage: mainChat.lineage },
+    ).task;
+    const lease2 = await wiring.delegationManager.forkForWorkerTask({
+      taskId: t2.id, scopeId: 'ws:alpha', workId: 'ws:alpha', originKind: 'user_chat',
+      parentContextId: mainChat.lineage.contextId, parentInvocationId: mainChat.lineage.invocationId,
+      capabilityCeiling: t2.capabilityCeiling,
+    });
+    assert.equal(lease2.active, true);
+
+    // Revoke BOTH grants directly on server (WITHOUT notifying Kith locally!)
+    assert.equal((await reqJson(daemon.url, 'POST', '/v1/grants/revoke', syncTok, { grantId: lease1.grantId })).status, 200);
+    assert.equal((await reqJson(daemon.url, 'POST', '/v1/grants/revoke', syncTok, { grantId: lease2.grantId })).status, 200);
+
+    // Channel 1: Delegated MCP immediately returns 401 GRANT_REVOKED!
+    const mcpAfter = await mcpCall(mcpEndpoint, auth1.auth.token, 'tools/call', { name: 'memory_recall', arguments: { query: 'UNIFIED_GRANT_ALPHA_FACT_C13' } });
+    assert.equal(mcpAfter.status, 401);
+    assert.ok(mcpAfter.text.includes('GRANT_REVOKED'));
+
+    // Channel 2: Kith internal tools immediately fail with 401 GRANT_REVOKED (zero static fallback!) and subsequent calls stay denied!
+    await assert.rejects(
+      () => tools.memorySearch('UNIFIED_GRANT_ALPHA_FACT_C13', 5, ctx1),
+      (err) => err.statusCode === 401 && err.code === 'GRANT_REVOKED',
+    );
+    await assert.rejects(() => tools.memoryRecall({ query: 'UNIFIED_GRANT_ALPHA_FACT_C13' }, ctx1), /Forbidden: task delegated memory access denied/);
+    await assert.rejects(() => tools.memoryTimeline({}, ctx1), /Forbidden: task delegated memory access denied/);
+    await assert.rejects(() => tools.memorySource({ targetKind: 'event', targetId: evId }, ctx1), /Forbidden: task delegated memory access denied/);
+
+    // Channel 3: Auto-recall on freshly revoked T2 immediately returns null (401 -> zero static fallback!)
+    const recallAfter = await wiring.recallBridge.recallForWorkerTask({ taskId: t2.id, scopeId: 'ws:alpha', workId: 'ws:alpha', query: 'UNIFIED_GRANT_ALPHA_FACT_C13' });
+    assert.equal(recallAfter, null);
+    assert.equal(wiring.delegationManager.isTaskMemoryDenied(t2.id), true);
+
+    await lease1.release();
+    await lease2.release();
+    await mainChat.release();
+    return `all 3 channels (${agBin ? 'gateway /mcp/memory/delegated' : 'direct /mcp'}, Kith internal tools, auto-recall) immediately failed on server revoke with zero static fallback`;
+  } finally {
+    wiring?.dispose();
+    storage.close();
+    if (gwChild && gwChild.exitCode === null) {
+      gwChild.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    await daemon.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Wave 1 P0 #3 — Multi-level nesting Main -> A -> B strict direct-parent binding
+// ---------------------------------------------------------------------------
+async function check14P0MultiLevelNesting() {
+  const dataDir = mkDir('c14-mem');
+  const wsDir = mkDir('c14-ws');
+  const owner = 'owner_c14';
+  const daemon = await startMemoryDaemon({ dataDir, port: 0, disableAutoExtract: true, registerSignalHandlers: false });
+  const storage = createSqliteStorage(path.join(wsDir, 'kith.db'), wsDir);
+  let wiring;
+
+  try {
+    daemon.store.registerWork(owner, 'ws:alpha', 'alpha', 'Alpha');
+    const syncTok = daemon.authStore.issueToken({ ownerId: owner, role: 'sync-writer', sourceId: 'kith_local' }, 'sync').token;
+    await reqJson(daemon.url, 'POST', '/v1/sync/events', syncTok, {
+      ingest_mode: 'live',
+      events: [{ sourceEventId: 'c14:a', kind: 'chat.user', actor: 'user', body: 'NESTED_C14_ALPHA_FACT', occurredAt: '2026-12-26T03:00:00.000Z', sensitivity: 'private', context: { workId: 'ws:alpha' } }],
+    });
+
+    const settings = { ...DEFAULT_MEMORY_SERVICE_SETTINGS, enabled: true, autoRecall: true, ownerId: owner, baseUrl: daemon.url, primaryTimeoutMs: 500, semanticTimeoutMs: 800 };
+    wiring = createMemoryServiceWiring({
+      getSettings: () => settings,
+      secrets: { get: (k) => (k === 'MEMORY_SYNC_TOKEN' ? syncTok : undefined) },
+      outbox: storage.outbox,
+      artifacts: storage.artifacts,
+      startWorker: false,
+    });
+
+    const bus = new EventBus();
+    const tasks = new TaskStoreService(storage.tasks, bus);
+    const mainChat = await wiring.delegationManager.openForChatSession({ scopeId: 'main', agentLabel: 'main-chat' });
+    assert.equal(mainChat.active, true);
+
+    const tools = createInternalToolHandlers({
+      workspaceDir: wsDir,
+      workstreams: { createWorkstream: () => { throw new Error('unused'); }, updateWorkstream: () => false },
+      memory: { search: () => ({ memories: [], lessons: [] }), writeCore: () => {}, appendInbox: () => {}, upsertLesson: () => { throw new Error('unused'); } },
+      tasks,
+      cancelTask: async () => ({ cancelled: false, task: null, cleanupPending: false }),
+      sandbox: { name: 'noop', exec: async () => { throw new Error('unused'); } },
+      skillLoader: { listSkills: () => [], readSkill: () => null },
+      evolution: { applyL1Skill: async () => ({ ok: true }), validateAndRegisterL2Tool: async () => ({ ok: true }) },
+      proactive: { scheduleWakeup: () => {} },
+      loginPrompts: { request: async () => ({ ok: false }) },
+      memoryServiceClient: wiring.client,
+      memoryDelegation: wiring.delegationManager,
+      resolveWorkId: (s) => `ws:${s}`,
+      getActiveTurnMemoryLineage: () => mainChat.lineage,
+      isMemoryServiceEnabled: () => true,
+    });
+
+    // Case A: Main -> A (canDelegate=false) -> B MUST fail closed (never bypass A to Main!)
+    const taskA1 = (await tools.dispatchTask({ kind: 'research', project: 'alpha', title: 'C14 A1', payload: { project: 'alpha' } })).task;
+    const attA1 = await attachTaskMemoryDelegation({ memoryDelegation: wiring.delegationManager, resolveWorkId: (s) => `ws:${s}`, engine: { name: 'worker' } }, taskA1, { project: 'alpha' }, []);
+    assert.equal(attA1.lease?.active, true);
+    assert.equal(attA1.lease?.canDelegate, false);
+    taskA1.executionLineage = attA1.executionLineage;
+    storage.tasks.updateExecutionLineage(taskA1.id, attA1.executionLineage);
+
+    const taskB1 = (await tools.dispatchTask({ kind: 'research', title: 'C14 B1', payload: {} }, { lane: 'task', taskId: taskA1.id })).task;
+    assert.equal(taskB1.parentTaskId, taskA1.id);
+    assert.equal(taskB1.capabilityCeiling?.memoryLineage?.invocationId, attA1.executionLineage?.invocationId);
+    const attB1 = await attachTaskMemoryDelegation({ memoryDelegation: wiring.delegationManager, resolveWorkId: (s) => `ws:${s}`, engine: { name: 'worker' } }, taskB1, { project: 'alpha' }, []);
+    assert.equal(attB1.memoryAccessDenied, true);
+    assert.equal(attB1.lease?.denied, true);
+    assert.equal(attB1.lease?.reason, 'parent_delegation_denied');
+    await attB1.release();
+    await attA1.release();
+
+    // Case B: Main -> A2 (canDelegate=true, maxDepth=1) -> B2 forks directly from A2.grantId -> revoke A2 on server -> B2 immediately 401 on all 3 channels & C fails closed!
+    const taskA2 = tasks.dispatchTask({ scopeId: 'ws:alpha', kind: 'research', title: 'C14 A2', payload: { project: 'alpha' } }, undefined, { origin: 'user_chat', memoryLineage: mainChat.lineage }).task;
+    const leaseA2 = await wiring.delegationManager.forkForWorkerTask({
+      taskId: taskA2.id, scopeId: 'ws:alpha', workId: 'ws:alpha', originKind: 'user_chat',
+      parentContextId: mainChat.lineage.contextId, parentInvocationId: mainChat.lineage.invocationId,
+      canDelegate: true, maxDepth: 1, capabilityCeiling: taskA2.capabilityCeiling,
+    });
+    assert.equal(leaseA2.active, true);
+    assert.equal(leaseA2.canDelegate, true);
+    assert.equal(leaseA2.maxDepth, 1);
+
+    const taskB2 = tasks.dispatchTask(
+      { scopeId: 'ws:alpha', kind: 'research', title: 'C14 B2', payload: { project: 'alpha' } },
+      undefined,
+      { origin: 'subtask', parentTaskId: taskA2.id, memoryLineage: leaseA2.lineage },
+    ).task;
+    const leaseB2 = await wiring.delegationManager.forkForWorkerTask({
+      taskId: taskB2.id, scopeId: 'ws:alpha', workId: 'ws:alpha', originKind: 'subtask',
+      parentTaskId: taskA2.id, parentContextId: leaseA2.lineage.contextId, parentInvocationId: leaseA2.lineage.invocationId,
+      capabilityCeiling: taskB2.capabilityCeiling,
+    });
+    assert.equal(leaseB2.active, true);
+    assert.equal(leaseB2.maxDepth, 0);
+    assert.equal(leaseB2.canDelegate, false);
+    assert.equal(leaseB2.lineage?.parentInvocationId, leaseA2.lineage?.invocationId);
+
+    const b2Auth = wiring.delegationManager.getTaskGrantAuth(taskB2.id);
+    assert.ok(b2Auth && b2Auth.ok);
+    const b2Row = daemon.store.db.prepare('SELECT parent_grant_id FROM memory_grants WHERE grant_id = ?').get(leaseB2.grantId);
+    assert.equal(b2Row?.parent_grant_id, leaseA2.grantId, 'B2 must be directly parented by A2.grantId in DB');
+
+    // Revoke A2 on server (cascades to B2 on server without notifying Kith!)
+    assert.equal((await reqJson(daemon.url, 'POST', '/v1/grants/revoke', syncTok, { grantId: leaseA2.grantId })).status, 200);
+
+    // B2 fails immediately on Delegated MCP, auto-recall, and Kith internal tools!
+    const b2Mcp = await mcpCall(`${daemon.url}/mcp`, b2Auth.auth.token, 'tools/call', { name: 'memory_recall', arguments: { query: 'NESTED_C14_ALPHA_FACT' } });
+    assert.equal(b2Mcp.status, 401);
+    const b2Recall = await wiring.recallBridge.recallForWorkerTask({ taskId: taskB2.id, scopeId: 'ws:alpha', workId: 'ws:alpha', query: 'NESTED_C14_ALPHA_FACT' });
+    assert.equal(b2Recall, null);
+    await assert.rejects(() => tools.memorySearch('NESTED_C14_ALPHA_FACT', 5, { lane: 'task', taskId: taskB2.id }), /Forbidden: task delegated memory access denied/);
+
+    // New child C from server-revoked A2 MUST fail closed!
+    const leaseC = await wiring.delegationManager.forkForWorkerTask({
+      taskId: 'task_c14_c', scopeId: 'ws:alpha', workId: 'ws:alpha', originKind: 'subtask',
+      parentTaskId: taskA2.id, parentContextId: leaseA2.lineage.contextId, parentInvocationId: leaseA2.lineage.invocationId,
+      capabilityCeiling: { autonomy: 'full', origin: 'subtask', parentTaskId: taskA2.id },
+    });
+    assert.equal(leaseC.active, false);
+    assert.equal(leaseC.denied, true);
+
+    await leaseC.release();
+    await leaseB2.release();
+    await leaseA2.release();
+    await mainChat.release();
+    return 'Case A (canDelegate=false -> denied, no Main fallback) + Case B (A->B direct fork, server A revoke cascades 401 to B + denies C) verified';
+  } finally {
+    wiring?.dispose();
+    storage.close();
+    await daemon.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 15. Wave 1 P0 #4 — Incomplete IDs anti-resurrection & independent message anti-false-deletion
+// ---------------------------------------------------------------------------
+async function check15P0TombstoneAntiResurrection() {
+  const dir = mkDir('c15-mem');
+  const arcDir = mkDir('c15-arc');
+  const restDir = mkDir('c15-rest');
+  const tombFile = path.join(mkDir('c15-tomb'), 'tombstones.jsonl');
+  const owner = 'owner_c15';
+  const store = new MemoryCoreStore(dir);
+
+  try {
+    // Part A: Client 1 writes (originMessageId='m1', turnId='t1') -> forget -> Client 2 re-imports (originMessageId=null, turnId='t1') -> tombstoned!
+    const [e1] = store.appendEvents(owner, 'kith_local', [{
+      sourceEventId: 'c15:m1', kind: 'chat.user', actor: 'user', body: '秘密口令_C15',
+      occurredAt: '2026-12-26T10:00:00.000Z',
+      context: { conversationId: 'conv_c15', turnId: 't1', originMessageId: 'm1', workId: 'main' },
+    }]);
+    assert.equal(e1.status, 'inserted');
+    store.forgetSource(owner, { targetKind: 'event', targetId: e1.eventId, operationId: 'op_c15_1' });
+
+    const [reimport] = store.appendEvents(owner, 'codex_local', [{
+      sourceEventId: 'codex:c15:m1_no_omid', kind: 'chat.user', actor: 'user', body: '秘密口令_C15',
+      occurredAt: '2026-12-26T10:00:01.000Z',
+      context: { conversationId: 'conv_c15', turnId: 't1', workId: 'main' },
+    }]);
+    assert.equal(reimport.status, 'tombstoned', 'Incomplete-ID re-import of forgotten event MUST be tombstoned');
+
+    // Part B: Two independent messages with identical body & timestamp -> export pre-forget -> forget m10 -> m11 stays alive in SQLite, restored DB & Python reader!
+    const [m10, m11] = store.appendEvents(owner, 'kith_local', [
+      { sourceEventId: 'c15:m10', kind: 'chat.user', actor: 'user', body: '确认', occurredAt: '2026-12-26T10:00:00.000Z', context: { conversationId: 'conv_c15_b', turnId: 't10', originMessageId: 'm10', workId: 'main' } },
+      { sourceEventId: 'c15:m11', kind: 'chat.user', actor: 'user', body: '确认', occurredAt: '2026-12-26T10:00:00.000Z', context: { conversationId: 'conv_c15_b', turnId: 't11', originMessageId: 'm11', workId: 'main' } },
+    ]);
+    assert.equal(m10.status, 'inserted');
+    assert.equal(m11.status, 'inserted');
+
+    await exportArchive(store, arcDir);
+    store.forgetSource(owner, { targetKind: 'event', targetId: m10.eventId, operationId: 'op_c15_m10' });
+    exportTombstoneLog(store, tombFile);
+
+    assert.equal(store.db.prepare('SELECT deleted_at FROM events WHERE event_id = ?').get(m11.eventId).deleted_at, null, 'm11 must stay alive on live DB');
+
+    // Restore pre-forget archive + latest tombstones -> m10 deleted, m11 alive in SQLite AND Python reference_reader.py!
+    importArchive(arcDir, restDir, { tombstoneLogPath: tombFile });
+    const restored = new MemoryCoreStore(restDir);
+    try {
+      assert.ok(restored.db.prepare('SELECT deleted_at FROM events WHERE event_id = ?').get(m10.eventId).deleted_at !== null);
+      assert.equal(restored.db.prepare('SELECT deleted_at FROM events WHERE event_id = ?').get(m11.eventId).deleted_at, null);
+    } finally {
+      restored.close();
+    }
+
+    // Verify Python reference_reader.py on BOTH pre-forget archive + latest tombstones AND post-forget archive!
+    const pyPreWithTomb = runPy(['timeline', arcDir, '--owner', owner, '--tombstones', tombFile, '--json']);
+    assert.equal(pyPreWithTomb.status, 0);
+    const pyPreIds = (pyPreWithTomb.data.items ?? []).map((e) => e.event_id);
+    assert.equal(pyPreIds.includes(m10.eventId), false, 'Python reader on pre-forget archive + tombstones must hide forgotten m10');
+    assert.equal(pyPreIds.includes(m11.eventId), true, 'Python reader on pre-forget archive + tombstones must keep independent m11 alive');
+
+    const postArc = mkDir('c15-postarc');
+    await exportArchive(store, postArc);
+    assert.equal(runPy(['verify', postArc, '--json']).data.ok, true);
+    const pyTl = runPy(['timeline', postArc, '--owner', owner, '--json']);
+    assert.equal(pyTl.status, 0);
+    const pyAliveIds = (pyTl.data.items ?? []).map((e) => e.event_id);
+    assert.equal(pyAliveIds.includes(m10.eventId), false, 'Python reader must hide forgotten m10');
+    assert.equal(pyAliveIds.includes(m11.eventId), true, 'Python reader must keep independent m11 alive');
+
+    return 'incomplete-ID reimport tombstoned + independent same-body m11 survived forget, archive restore & Python reader verified';
+  } finally {
+    store.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Wave 1 P0 #5 — >250 (600) Check-Events scale + durable check_pending across restart
+// ---------------------------------------------------------------------------
+async function check16P0ScaleCheckEventsAndCheckPending() {
+  const dSrc = mkDir('c16-src');
+  const arcDir = mkDir('c16-arc');
+  const dRest = mkDir('c16-rest');
+  const kithDir = mkDir('c16-kith');
+  const tombFile = path.join(mkDir('c16-tomb'), 'tombstones.jsonl');
+  const owner = 'owner_c16';
+
+  const daemonSrc = await startMemoryDaemon({ dataDir: dSrc, port: 0, disableAutoExtract: true, registerSignalHandlers: false });
+  let daemonRest;
+  let kithStore;
+  let kithReopened;
+
+  try {
+    const syncSrc = daemonSrc.authStore.issueToken({ ownerId: owner, role: 'sync-writer', sourceId: 'kith_local' }, 'sync').token;
+    const dbPath = path.join(kithDir, 'kith.db');
+    kithStore = createSqliteStorage(dbPath, kithDir);
+
+    // Seed 598 events in daemonSrc & Kith acked outbox, export backup, then add 2 more (600 total > 250 & > 500 chunk boundary!).
+    const batch1 = [];
+    for (let i = 1; i <= 598; i += 1) {
+      batch1.push({ sourceEventId: `message:c16_${i}`, kind: 'chat.user', actor: 'user', body: `scale body ${i}`, occurredAt: '2026-12-25T00:00:00.000Z', sensitivity: 'private' });
+    }
+    for (let off = 0; off < batch1.length; off += 200) {
+      const r = await reqJson(daemonSrc.url, 'POST', '/v1/sync/events', syncSrc, { sourceId: 'kith_local', events: batch1.slice(off, off + 200) });
+      assert.equal(r.status, 200);
+    }
+    await exportArchive(daemonSrc.store, arcDir);
+    exportTombstoneLog(daemonSrc.store, tombFile);
+
+    const tail = [599, 600].map((i) => ({ sourceEventId: `message:c16_${i}`, kind: 'chat.user', actor: 'user', body: `scale body ${i}`, occurredAt: '2026-12-25T01:00:00.000Z', sensitivity: 'private' }));
+    assert.equal((await reqJson(daemonSrc.url, 'POST', '/v1/sync/events', syncSrc, { sourceId: 'kith_local', events: tail })).status, 200);
+
+    const srcInfo = daemonSrc.store.getDatasetInfo();
+    kithStore.outbox.setLineageState({ datasetId: srcInfo.datasetId, epoch: srcInfo.epoch, generationId: srcInfo.generationId, cursorSeq: 600 });
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec('BEGIN IMMEDIATE;');
+    const insMsg = raw.prepare(`INSERT INTO messages (id, session_id, scope_id, role, content, created_at) VALUES (?, 's1', 'main', 'user', ?, '2026-12-25T00:00:00.000Z')`);
+    const insOut = raw.prepare(`INSERT INTO memory_outbox (source_event_id, entity_kind, entity_id, payload_json, attachments_json, status, attempts, created_at, acked_at, sensitivity) VALUES (?, 'message', ?, ?, '[]', 'acked', 0, '2026-12-25T00:00:00.000Z', '2026-12-25T00:00:01.000Z', 'private')`);
+    for (let i = 1; i <= 600; i += 1) {
+      const id = `c16_${i}`;
+      insMsg.run(id, `scale body ${i}`);
+      insOut.run(`message:${id}`, id, JSON.stringify({ sourceEventId: `message:${id}`, kind: 'chat.user', actor: 'user', occurredAt: '2026-12-25T00:00:00.000Z', scrubbed: true }));
+    }
+    raw.exec('COMMIT;');
+    raw.close();
+
+    // Restore backup (598 events; c16_599 & c16_600 missing)
+    importArchive(arcDir, dRest, { tombstoneLogPath: tombFile });
+    daemonRest = await startMemoryDaemon({ dataDir: dRest, port: 0, disableAutoExtract: true, registerSignalHandlers: false });
+    const syncRest = daemonRest.authStore.issueToken({ ownerId: owner, role: 'sync-writer', sourceId: 'kith_local' }, 'sync').token;
+
+    // Step 1: Simulate check-events HTTP 503 failure during divergence -> persists check_pending across SQLite close & reopen!
+    let failCheck = true;
+    const flakyFetch = async (url, init) => {
+      if (failCheck && String(url).includes('/v1/sync/check-events')) {
+        return new Response(JSON.stringify({ error: 'simulated check outage', code: 'UNAVAILABLE' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+      }
+      return globalThis.fetch(url, init);
+    };
+    const worker1 = new MemorySyncWorker({
+      outbox: kithStore.outbox,
+      client: new MemoryHttpClient({ baseUrl: daemonRest.url, secrets: { get: () => syncRest }, fetchImpl: flakyFetch }),
+      artifacts: kithStore.artifacts,
+      sourceId: 'kith_local',
+    });
+    const p1 = await worker1.pollChangesOnce();
+    assert.equal(p1.generationChanged, true);
+    assert.equal(worker1.getStatus().reconciliation.status, 'check_pending');
+    assert.equal(worker1.getStatus().outboundPaused, true);
+
+    // Close & reopen Kith SQLite to prove durable check_pending across process restart!
+    kithStore.close();
+    kithStore = null;
+    kithReopened = createSqliteStorage(dbPath, kithDir);
+    let checkCalls = 0;
+    const countingFetch = async (url, init) => {
+      if (String(url).includes('/v1/sync/check-events')) checkCalls += 1;
+      return globalThis.fetch(url, init);
+    };
+    const worker2 = new MemorySyncWorker({
+      outbox: kithReopened.outbox,
+      client: new MemoryHttpClient({ baseUrl: daemonRest.url, secrets: { get: () => syncRest }, fetchImpl: countingFetch }),
+      artifacts: kithReopened.artifacts,
+      sourceId: 'kith_local',
+    });
+    assert.equal(worker2.getStatus().reconciliation.status, 'check_pending', 'Status must survive restart as check_pending (NEVER clean)');
+    assert.equal(worker2.getStatus().outboundPaused, true);
+
+    // Step 2: Server recovers -> tick() checks all 600 events across 2 chunks (500 + 100) with ZERO HTTP 400 -> gap_detected (2 missing)!
+    failCheck = false;
+    await worker2.tick();
+    assert.equal(checkCalls, 2, '600 events must chunk cleanly into 2 requests (500 + 100)');
+    const stFinal = worker2.getStatus();
+    assert.equal(stFinal.reconciliation.status, 'gap_detected');
+    assert.equal(stFinal.outboundPaused, true);
+    assert.deepEqual(new Set(stFinal.reconciliation.missingEventIds), new Set(['message:c16_599', 'message:c16_600']));
+
+    return '600 confirmed events chunked cleanly (0 HTTP 400) + durable check_pending survived restart and recovered to gap_detected (2 missing)';
+  } finally {
+    kithStore?.close();
+    kithReopened?.close();
+    await daemonSrc.stop();
+    if (daemonRest) await daemonRest.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 17. Wave 2 P1 #1 — Archive scrub of forgotten subject, subject_key, and action_key
+// ---------------------------------------------------------------------------
+async function check17P1ArchiveScrubForgottenSubjects() {
+  const dir = mkDir('c17-mem');
+  const arcDir = mkDir('c17-arc');
+  const owner = 'owner_c17';
+  const store = new MemoryCoreStore(dir);
+  try {
+    const [ev] = store.appendEvents(owner, 'kith_local', [{
+      sourceEventId: 'c17:1', kind: 'chat.user', actor: 'user',
+      body: '以后禁止发布 FORGET_TOPIC_C17 机密内容',
+      occurredAt: '2026-12-26T04:00:00.000Z', context: { workId: 'main' },
+    }]);
+    const mem = store.createMemory(owner, {
+      memoryId: 'mem_c17_secret', kind: 'fact',
+      subjectKey: 'topic:FORGET_TOPIC_C17:global',
+      subject: 'FORGET_TOPIC_C17 敏感标题',
+      value: 'FORGET_TOPIC_C17 敏感正文',
+      appliesTo: 'global', basis: 'user_explicit', generatorVersion: 'v1',
+      validFrom: '2026-12-26T04:00:00.000Z', sourceEventIds: [ev.eventId],
+    });
+    assert.ok(mem.memoryId);
+
+    store.forgetSource(owner, { targetKind: 'event', targetId: ev.eventId, operationId: 'op_c17_forget' });
+    await exportArchive(store, arcDir);
+
+    for (const file of ['events.jsonl', 'memories.jsonl', 'constraints.jsonl', 'tombstones.jsonl']) {
+      const content = fs.readFileSync(path.join(arcDir, file), 'utf8');
+      assert.equal(content.includes('FORGET_TOPIC_C17'), false, `${file} leaked FORGET_TOPIC_C17`);
+    }
+    const snap = new DatabaseSync(path.join(arcDir, 'snapshot.db'), { readOnly: true });
+    try {
+      const dump = JSON.stringify({
+        events: snap.prepare('SELECT * FROM events').all(),
+        memories: snap.prepare('SELECT * FROM memories').all(),
+        constraints: snap.prepare('SELECT * FROM constraints').all(),
+      });
+      assert.equal(dump.includes('FORGET_TOPIC_C17'), false, 'snapshot.db leaked FORGET_TOPIC_C17');
+    } finally {
+      snap.close();
+    }
+
+    const py = runPy(['verify', arcDir, '--json']);
+    assert.equal(py.status, 0);
+    assert.equal(py.data.ok, true);
+
+    return '0 occurrences of FORGET_TOPIC_C17 in memories.jsonl, constraints.jsonl, snapshot.db + Python verify PASS';
+  } finally {
+    store.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 18. Wave 2 P1 #2 — All 6 ingestion permutations of 3-change preference consolidation
+// ---------------------------------------------------------------------------
+async function check18P1SixPermutationConsolidation() {
+  const perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  const owner = 'owner_c18';
+  const sup = { ownerId: owner, role: 'supervisor-reader' };
+  const events = [
+    { sourceEventId: 'c18:A', kind: 'chat.user', actor: 'user', body: '我偏好用中文简洁风格回复', occurredAt: '2025-01-01T00:00:00.000Z', context: { workId: 'main' } },
+    { sourceEventId: 'c18:B', kind: 'chat.user', actor: 'user', body: '我偏好用日文礼貌风格回复', occurredAt: '2025-06-01T00:00:00.000Z', context: { workId: 'main' } },
+    { sourceEventId: 'c18:C', kind: 'chat.user', actor: 'user', body: '我偏好用英文直接风格回复', occurredAt: '2026-01-01T00:00:00.000Z', context: { workId: 'main' } },
+  ];
+
+  for (const perm of perms) {
+    const store = new MemoryCoreStore(mkDir(`c18-p${perm.join('')}`));
+    const worker = new MemoryJobWorker({ store, extractor: new RuleBasedMemoryExtractor() });
+    const query = new MemoryQueryEngine(store);
+    try {
+      for (const idx of perm) {
+        store.appendEvents(owner, 'kith_local', [events[idx]], { ingestMode: 'backfill' });
+        await worker.extractPendingForOwner(owner);
+      }
+      const active = store.db.prepare(`SELECT * FROM memories WHERE owner_id = ? AND kind = 'preference' AND status = 'active' AND recorded_to IS NULL`).all(owner);
+      assert.equal(active.length, 1, `perm ${perm} must have 1 active claim`);
+      assert.match(active[0].value, /英文直接/);
+      assert.equal(active[0].valid_from, '2026-01-01T00:00:00.000Z');
+      assert.equal(active[0].valid_to, null);
+
+      const sA = query.recall({ query: '风格回复', asOf: '2025-03-01T00:00:00.000Z' }, sup).items.filter((i) => i.targetKind === 'memory');
+      const sB = query.recall({ query: '风格回复', asOf: '2025-08-01T00:00:00.000Z' }, sup).items.filter((i) => i.targetKind === 'memory');
+      const sC = query.recall({ query: '风格回复', asOf: '2026-03-01T00:00:00.000Z' }, sup).items.filter((i) => i.targetKind === 'memory');
+      assert.equal(sA.length, 1); assert.match(sA[0].text, /中文简洁/);
+      assert.equal(sB.length, 1); assert.match(sB[0].text, /日文礼貌/);
+      assert.equal(sC.length, 1); assert.match(sC[0].text, /英文直接/);
+    } finally {
+      store.close();
+    }
+  }
+  return 'all 6 permutations of (A@2025-01, B@2025-06, C@2026-01) converged to sole active C & identical asOf slices (A/B/C)';
+}
+
+// ---------------------------------------------------------------------------
+// 19. Wave 2 P1 #3 — Append-only bitemporal (asOf, knownAt) immutability
+// ---------------------------------------------------------------------------
+async function check19P1BitemporalKnownAtImmutability() {
+  const store = new MemoryCoreStore(mkDir('c19-mem'));
+  const worker = new MemoryJobWorker({ store, extractor: new RuleBasedMemoryExtractor() });
+  const query = new MemoryQueryEngine(store);
+  const owner = 'owner_c19';
+  const sup = { ownerId: owner, role: 'supervisor-reader' };
+  try {
+    store.appendEvents(owner, 'kith_local', [
+      { sourceEventId: 'c19:A', kind: 'decision', actor: 'user', body: '我决定主库采用 MySQL', occurredAt: '2025-01-01T00:00:00.000Z', context: { workId: 'main' } },
+      { sourceEventId: 'c19:C', kind: 'decision', actor: 'user', body: '我决定主库采用 SQLite', occurredAt: '2026-01-01T00:00:00.000Z', context: { workId: 'main' } },
+    ]);
+    await worker.extractPendingForOwner(owner);
+
+    await new Promise((r) => setTimeout(r, 20));
+    const T1 = new Date().toISOString();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const beforeT1 = query.recall({ query: '主库', asOf: '2025-08-01T00:00:00.000Z', knownAt: T1 }, sup).items.filter((i) => i.targetKind === 'memory');
+    assert.equal(beforeT1.length, 1);
+    assert.match(beforeT1[0].text, /MySQL/);
+
+    // Backfill 2025-06 B at T2 > T1
+    store.appendEvents(owner, 'kith_local', [
+      { sourceEventId: 'c19:B', kind: 'decision', actor: 'user', body: '我决定主库采用 PostgreSQL', occurredAt: '2025-06-01T00:00:00.000Z', context: { workId: 'main' } },
+    ], { ingestMode: 'backfill' });
+    await worker.extractPendingForOwner(owner);
+    await new Promise((r) => setTimeout(r, 20));
+    const T2 = new Date().toISOString();
+
+    const afterT1 = query.recall({ query: '主库', asOf: '2025-08-01T00:00:00.000Z', knownAt: T1 }, sup).items.filter((i) => i.targetKind === 'memory');
+    assert.equal(afterT1.length, 1);
+    assert.match(afterT1[0].text, /MySQL/, 'Fixed (asOf=2025-08, knownAt=T1) MUST remain A after backfill');
+
+    const afterT2 = query.recall({ query: '主库', asOf: '2025-08-01T00:00:00.000Z', knownAt: T2 }, sup).items.filter((i) => i.targetKind === 'memory');
+    assert.equal(afterT2.length, 1);
+    assert.match(afterT2[0].text, /PostgreSQL/, '(asOf=2025-08, knownAt=T2) must reflect backfilled B');
+
+    return 'fixed (asOf=2025-08-01, knownAt=T1) stayed MySQL across backfill while knownAt=T2 returned PostgreSQL';
+  } finally {
+    store.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 20. Wave 2 P1 #4 — Scoped --project + --limit catchup safety
+// ---------------------------------------------------------------------------
+async function check20P1ScopedAndLimitedCatchup() {
+  const workDir = mkDir('c20-work');
+  const dSrc = mkDir('c20-src');
+  const arcDir = mkDir('c20-arc');
+  const dRest = mkDir('c20-rest');
+  const codexRoot = path.join(workDir, 'codex');
+  fs.mkdirSync(codexRoot, { recursive: true });
+  const fA = path.join(codexRoot, 'projA.jsonl');
+  const fB = path.join(codexRoot, 'projB.jsonl');
+  const stateFile = path.join(workDir, 'state.json');
+  const envSrc = path.join(workDir, 'src.env');
+  const envRest = path.join(workDir, 'rest.env');
+  const tombFile = path.join(workDir, 'tomb.jsonl');
+  const owner = 'owner_c20';
+
+  const daemonSrc = await startMemoryDaemon({ dataDir: dSrc, port: 0, disableAutoExtract: true, registerSignalHandlers: false });
+  let daemonRest;
+  try {
+    const cxSrc = daemonSrc.authStore.issueToken({ ownerId: owner, role: 'harness-client', sourceId: 'codex_local' }, 'cx').token;
+    fs.writeFileSync(envSrc, `MEMORY_CLIENT_CODEX_TOKEN=${cxSrc}\n`, { mode: 0o600 });
+
+    const mA = JSON.stringify({ type: 'session_meta', payload: { session_id: 's_pA', cwd: '/Users/dev/projA' } });
+    const mB = JSON.stringify({ type: 'session_meta', payload: { session_id: 's_pB', cwd: '/Users/dev/projB' } });
+    const aBase = codexMsgLine({ timestamp: '2026-12-20T01:00:00.000Z', role: 'user', id: 'a0', text: 'projA base' });
+    const bBase = codexMsgLine({ timestamp: '2026-12-20T01:05:00.000Z', role: 'user', id: 'b0', text: 'projB base' });
+    fs.writeFileSync(fA, [mA, aBase].join('\n') + '\n');
+    fs.writeFileSync(fB, [mB, bBase].join('\n') + '\n');
+
+    assert.equal((await runSyncCli(['--apply', '--harness', 'codex', '--base-url', daemonSrc.url, '--env-file', envSrc, '--state-file', stateFile, '--codex-root', codexRoot], { HOME: workDir })).status, 0);
+    await exportArchive(daemonSrc.store, arcDir);
+    exportTombstoneLog(daemonSrc.store, tombFile);
+
+    // Add 2 post-backup events per project and sync to src
+    const a1 = codexMsgLine({ timestamp: '2026-12-20T02:00:00.000Z', role: 'user', id: 'a1', text: 'projA missing 1' });
+    const a2 = codexMsgLine({ timestamp: '2026-12-20T02:01:00.000Z', role: 'user', id: 'a2', text: 'projA missing 2' });
+    const b1 = codexMsgLine({ timestamp: '2026-12-20T02:05:00.000Z', role: 'user', id: 'b1', text: 'projB missing 1' });
+    const b2 = codexMsgLine({ timestamp: '2026-12-20T02:06:00.000Z', role: 'user', id: 'b2', text: 'projB missing 2' });
+    fs.writeFileSync(fA, [mA, aBase, a1, a2].join('\n') + '\n');
+    fs.writeFileSync(fB, [mB, bBase, b1, b2].join('\n') + '\n');
+    assert.equal((await runSyncCli(['--apply', '--harness', 'codex', '--base-url', daemonSrc.url, '--env-file', envSrc, '--state-file', stateFile, '--codex-root', codexRoot], { HOME: workDir })).status, 0);
+    const origGenId = daemonSrc.store.getDatasetInfo().generationId;
+
+    // Restore older backup (4 events missing: a1, a2, b1, b2)
+    importArchive(arcDir, dRest, { tombstoneLogPath: tombFile });
+    daemonRest = await startMemoryDaemon({ dataDir: dRest, port: 0, disableAutoExtract: true, registerSignalHandlers: false });
+    const cxRest = daemonRest.authStore.issueToken({ ownerId: owner, role: 'harness-client', sourceId: 'codex_local' }, 'cx2').token;
+    fs.writeFileSync(envRest, `MEMORY_CLIENT_CODEX_TOKEN=${cxRest}\n`, { mode: 0o600 });
+
+    // Scoped + limited catchup: ONLY 1 event sent, global state.lineage NOT advanced!
+    const scoped = await runSyncCli([
+      '--reconcile-catchup', '--apply', '--harness', 'codex', '--project', 'projA', '--limit', '1',
+      '--base-url', daemonRest.url, '--env-file', envRest, '--state-file', stateFile, '--codex-root', codexRoot,
+    ], { HOME: workDir });
+    assert.equal(scoped.status, 0, scoped.stderr);
+    const scopedJson = JSON.parse(scoped.stdout);
+    assert.equal(scopedJson.results.reduce((s, r) => s + r.sent, 0), 1);
+    assert.equal(scopedJson.truncatedByLimit, true);
+    assert.equal(scopedJson.lineageAdvanced, false);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).lineage.generationId, origGenId);
+
+    // Subsequent unfiltered catchup replays remaining 3 events (a2, b1, b2) cleanly!
+    const full = await runSyncCli([
+      '--reconcile-catchup', '--apply', '--harness', 'codex',
+      '--base-url', daemonRest.url, '--env-file', envRest, '--state-file', stateFile, '--codex-root', codexRoot,
+    ], { HOME: workDir });
+    assert.equal(full.status, 0, full.stderr);
+    assert.equal(JSON.parse(full.stdout).results.reduce((s, r) => s + r.sent, 0), 3);
+    for (const sid of ['codex:s_pA:id:a1:user', 'codex:s_pA:id:a2:user', 'codex:s_pB:id:b1:user', 'codex:s_pB:id:b2:user']) {
+      assert.ok(daemonRest.store.db.prepare('SELECT 1 FROM events WHERE source_event_id = ?').get(sid), `missing ${sid}`);
+    }
+
+    return '--project projA --limit 1 sent 1 event without advancing global lineage; unfiltered catchup replayed remaining 3 events';
+  } finally {
+    await daemonSrc.stop();
+    if (daemonRest) await daemonRest.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 21. Wave 2 P1 #5 — Catchup preserves unresolved pendingConflicts (exit 2, no lineage advance)
+// ---------------------------------------------------------------------------
+async function check21P1CatchupPreservesPendingConflicts() {
+  const workDir = mkDir('c21-work');
+  const dSrc = mkDir('c21-src');
+  const arcDir = mkDir('c21-arc');
+  const dRest = mkDir('c21-rest');
+  const codexRoot = path.join(workDir, 'codex');
+  const agyRoot = path.join(workDir, 'agy');
+  fs.mkdirSync(codexRoot, { recursive: true });
+  fs.mkdirSync(agyRoot, { recursive: true });
+  const confFile = path.join(codexRoot, 'c21.jsonl');
+  const stateFile = path.join(workDir, 'state.json');
+  const envSrc = path.join(workDir, 'src.env');
+  const envRest = path.join(workDir, 'rest.env');
+  const tombFile = path.join(workDir, 'tomb.jsonl');
+  const owner = 'owner_c21';
+
+  const daemonSrc = await startMemoryDaemon({ dataDir: dSrc, port: 0, disableAutoExtract: true, registerSignalHandlers: false });
+  let daemonRest;
+  try {
+    const cxSrc = daemonSrc.authStore.issueToken({ ownerId: owner, role: 'harness-client', sourceId: 'codex_local' }, 'cx').token;
+    const agySrc = daemonSrc.authStore.issueToken({ ownerId: owner, role: 'harness-client', sourceId: 'agy_local' }, 'agy').token;
+    fs.writeFileSync(envSrc, `MEMORY_CLIENT_CODEX_TOKEN=${cxSrc}\nMEMORY_CLIENT_AGY_TOKEN=${agySrc}\n`, { mode: 0o600 });
+
+    daemonSrc.store.appendEvents(owner, 'codex_local', [{
+      sourceEventId: 'codex:s_c21:id:c1:user', kind: 'chat.user', actor: 'user',
+      body: 'SERVER_C21_BODY', occurredAt: '2026-12-20T01:00:00.000Z',
+      context: { conversationId: 's_c21', originMessageId: 'c1', workId: 'main' },
+    }]);
+    await exportArchive(daemonSrc.store, arcDir);
+    exportTombstoneLog(daemonSrc.store, tombFile);
+
+    const meta = JSON.stringify({ type: 'session_meta', payload: { session_id: 's_c21', cwd: '/Users/dev/c21' } });
+    const l1 = codexMsgLine({ timestamp: '2026-12-20T01:00:00.000Z', role: 'user', id: 'c1', text: 'LOCAL_CONFLICT_C21_BODY' });
+    const l2 = codexMsgLine({ timestamp: '2026-12-20T02:00:00.000Z', role: 'user', id: 'c2', text: 'CLEAN_C21_EVENT' });
+    fs.writeFileSync(confFile, [meta, l1, l2].join('\n') + '\n');
+
+    const init = await runSyncCli([
+      '--apply', '--harness', 'all', '--base-url', daemonSrc.url,
+      '--env-file', envSrc, '--state-file', stateFile, '--codex-root', codexRoot, '--agy-root', agyRoot,
+    ], { HOME: workDir });
+    assert.equal(init.status, 2);
+    const stBefore = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(stBefore.pendingConflicts.length, 1);
+    const origGenId = stBefore.lineage.generationId;
+
+    importArchive(arcDir, dRest, { tombstoneLogPath: tombFile });
+    daemonRest = await startMemoryDaemon({ dataDir: dRest, port: 0, disableAutoExtract: true, registerSignalHandlers: false });
+    const cxRest = daemonRest.authStore.issueToken({ ownerId: owner, role: 'harness-client', sourceId: 'codex_local' }, 'cx2').token;
+    const agyRest = daemonRest.authStore.issueToken({ ownerId: owner, role: 'harness-client', sourceId: 'agy_local' }, 'agy2').token;
+    fs.writeFileSync(envRest, `MEMORY_CLIENT_CODEX_TOKEN=${cxRest}\nMEMORY_CLIENT_AGY_TOKEN=${agyRest}\n`, { mode: 0o600 });
+
+    const catchup = await runSyncCli([
+      '--reconcile-catchup', '--apply', '--harness', 'all', '--base-url', daemonRest.url,
+      '--env-file', envRest, '--state-file', stateFile, '--codex-root', codexRoot, '--agy-root', agyRoot,
+    ], { HOME: workDir });
+    assert.equal(catchup.status, 2, 'Unresolved pendingConflict must exit 2');
+    const cJson = JSON.parse(catchup.stdout);
+    assert.equal(cJson.ok, false);
+    assert.equal(cJson.lineageAdvanced, false);
+    assert.equal(cJson.pendingConflicts.length, 1);
+    assert.equal(cJson.pendingConflicts[0].sourceEventId, 'codex:s_c21:id:c1:user');
+    assert.ok(daemonRest.store.db.prepare('SELECT 1 FROM events WHERE source_event_id = ?').get('codex:s_c21:id:c2:user'));
+    const stAfter = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(stAfter.pendingConflicts.length, 1);
+    assert.equal(stAfter.lineage.generationId, origGenId);
+
+    return 'missing c2 replayed while unresolved c1 conflict preserved (ok=false, exit 2, global lineage unadvanced)';
+  } finally {
+    await daemonSrc.stop();
+    if (daemonRest) await daemonRest.stop();
+  }
+}
+
 const CHECKS = [
   ['1. P0 #1 (Parent Delegation Fail-Closed & Standalone Schedule)', check1P0ParentFailClosed],
   ['2. P0 #2 (Empty Sensitivity Intersection 403 & [] Deny-All)', check2P0EmptySensitivity],
@@ -1658,6 +2527,16 @@ const CHECKS = [
   ['9. P1 #9 (Real Forked Worker Execution Lineage Across Reopen & Sync)', check9P1WorkerExecutionLineage],
   ['10. P1 #10 (Local Constraints Authenticated Web API, Audit & Unblock)', check10P1LocalConstraintsManagement],
   ['11. 6054fec (site_credential_mount Non-Bypassable Under allowAll)', check11SiteCredentialMount],
+  ['12. Wave1 P0 #1 (Main Private activeConstraints Isolation & Unrelated Query Filter)', check12P0ActiveConstraintsIsolation],
+  ['13. Wave1 P0 #2 (Unified MemoryGrant Live Revocation Across All 3 Channels)', check13P0UnifiedMemoryGrantRevocation],
+  ['14. Wave1 P0 #3 (Multi-Level Nesting Main -> A -> B Direct-Parent Binding)', check14P0MultiLevelNesting],
+  ['15. Wave1 P0 #4 (Incomplete-ID Anti-Resurrection & Independent Message Preservation)', check15P0TombstoneAntiResurrection],
+  ['16. Wave1 P0 #5 (600 Check-Events Pagination & Durable check_pending Across Restart)', check16P0ScaleCheckEventsAndCheckPending],
+  ['17. Wave2 P1 #1 (Archive Scrub of Forgotten subject / subject_key / action_key)', check17P1ArchiveScrubForgottenSubjects],
+  ['18. Wave2 P1 #2 (All 6 Permutations of 3-Change Preference Consolidation)', check18P1SixPermutationConsolidation],
+  ['19. Wave2 P1 #3 (Append-Only Bitemporal asOf + knownAt Immutability)', check19P1BitemporalKnownAtImmutability],
+  ['20. Wave2 P1 #4 (Scoped --project + --limit Collector Catchup Safety)', check20P1ScopedAndLimitedCatchup],
+  ['21. Wave2 P1 #5 (Catchup Preserves Unresolved pendingConflicts)', check21P1CatchupPreservesPendingConflicts],
 ];
 
 let passed = 0;
@@ -1665,7 +2544,7 @@ let failed = 0;
 const startedAt = Date.now();
 
 try {
-  console.log(`[memory-gate] Running 11-item Cross-Repo E2E Release Gate (temp: ${ROOT_TMP})`);
+  console.log(`[memory-gate] Running ${CHECKS.length}-item Cross-Repo E2E Release Gate (temp: ${ROOT_TMP})`);
   for (const [name, fn] of CHECKS) {
     const t0 = Date.now();
     try {
