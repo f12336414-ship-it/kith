@@ -1,3 +1,4 @@
+import type { MemoryDelegationLineage } from './memory-delegation-types.js';
 import type { EventResolutionOp } from './monitoring-types.js';
 import type { ScopeContextState } from './context-types.js';
 import type { ConnectionUsageStats } from './model-types.js';
@@ -90,6 +91,7 @@ export interface TaskRepo {
   listProgressTasks(): TaskRecord[];
   updateStatus(id: string, status: TaskStatus, receiptJson?: string, humanCheckReason?: TaskHumanCheckReason): void;
   updateCheckpoint(id: string, checkpointJson: string): void;
+  updateExecutionLineage?(id: string, lineage: MemoryDelegationLineage | null): void;
 }
 
 export interface ApprovalRepo {

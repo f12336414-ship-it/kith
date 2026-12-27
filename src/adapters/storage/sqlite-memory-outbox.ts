@@ -12,6 +12,7 @@ import {
   claimOutboxBySourceIds, classifyMissingSourceIds, discardBackfillEvents, getReconciliationState,
   listAckedForReconcile, requeueBackfillEvents, resolveWorkIdInTx, scrubAckedPayloadJson, setReconciliationState,
 } from './sqlite-memory-reconcile.js';
+import { resolveTaskOutboxLineage } from './sqlite-memory-reconstruct.js';
 
 export { classifyArtifactCategory, extractArtifactRefs, scrubAckedPayloadJson };
 
@@ -78,6 +79,7 @@ export function enqueueTaskOutboxInTx(
       : `[${task.kind}] ${task.title} -> ${task.status}${task.humanCheckReason ? ` (${task.humanCheckReason})` : ''}`;
   const attachments = eventKind === 'receipt'
     ? extractArtifactRefs(opts?.workspaceDir, { artifactPath: task.receipt?.artifactPath, text: opts?.rawOutput ?? task.receipt?.summary, defaultCategory: 'deliverable' }) : [];
+  const { contextLineage, lineageMeta } = resolveTaskOutboxLineage(task, eventKind);
   insertOutboxInTx(db, 'task', task.id, {
     sourceEventId: `task:${task.id}:${suffix}`, kind: `task.${eventKind}`, actor: 'system', body, occurredAt,
     context: {
@@ -85,13 +87,13 @@ export function enqueueTaskOutboxInTx(
       ...(task.originMessageId ? { originMessageId: task.originMessageId } : {}),
       ...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
       ...(workId ? { workId } : {}),
-      ...(sanitizeMemoryDelegationLineage(task.memoryLineage ?? task.capabilityCeiling?.memoryLineage) ?? {}),
+      ...(contextLineage ?? {}),
     },
     metadata: eventKind === 'created'
       ? { taskKind: task.kind }
       : eventKind === 'receipt'
-        ? { taskKind: task.kind, status: task.status, ...(task.receipt?.artifactPath ? { artifactPath: task.receipt.artifactPath } : {}) }
-        : { taskKind: task.kind, status: task.status, ...(task.humanCheckReason ? { humanCheckReason: task.humanCheckReason } : {}) },
+        ? { taskKind: task.kind, status: task.status, ...(task.receipt?.artifactPath ? { artifactPath: task.receipt.artifactPath } : {}), ...(lineageMeta ?? {}) }
+        : { taskKind: task.kind, status: task.status, ...(task.humanCheckReason ? { humanCheckReason: task.humanCheckReason } : {}), ...(lineageMeta ?? {}) },
   }, attachments, occurredAt);
 }
 

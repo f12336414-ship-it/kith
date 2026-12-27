@@ -15,6 +15,7 @@
     "pair": "node scripts/pair-web.mjs",
     "doctor:stack": "node scripts/stack-doctor.mjs",
     "recover:stack": "node scripts/stack-doctor.mjs --recover",
+    "verify:memory-gate": "node scripts/verify-cross-repo-memory-gate.mjs",
     "start:supervised": "node dist/watchdog/supervisor.js",
     "test": "npm run build && node --test tests/*.test.mjs"
   },

@@ -42,6 +42,8 @@ export interface MemoryOutboxEventContext {
   rootSessionId?: string;
   contextId?: string;
   invocationId?: string;
+  parentContextId?: string;
+  parentInvocationId?: string;
   captureRole?: string;
 }
 

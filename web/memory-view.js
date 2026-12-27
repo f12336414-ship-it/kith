@@ -96,7 +96,9 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
 
   async function paint() {
     if (!snapshot) return;
+    const localConstraintCount = Array.isArray(snapshot.localConstraints) ? snapshot.localConstraints.length : 0;
     let countsText = `${snapshot.projects.length+2} 份文档 · ${snapshot.lessons.length} 条经验 · ${snapshot.skills.length} 项技能`;
+    if (localConstraintCount > 0) countsText += ` · ${localConstraintCount} 条本地约束`;
     const countsEl = $('mem-counts');
     let tooltip = '';
     if (v2Health && !v2Health.offline && v2Health.enabled !== false && (v2Health.subsystems || v2Health.daemon)) {
@@ -139,13 +141,15 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
   async function refresh() {
     if (!view.classList.contains('active')) return;
     const ticket = ++version;
-    const [data, health] = await Promise.all([
+    const [data, health, constraintsRes] = await Promise.all([
       api('/api/memory'),
       api('/api/memory/v2/health').catch(err => (err?.status === 503 ? null : { offline: true, error: err?.message })),
+      api('/api/memory/local-constraints').catch(() => ({ constraints: [] })),
     ]);
     if (version !== ticket) return;
     v2Health = health;
-    snapshot = {...data, lessons:data.lessons.filter(item=>!item.supersededBy)};
+    const localConstraints = Array.isArray(constraintsRes?.constraints) ? constraintsRes.constraints : [];
+    snapshot = {...data, lessons:data.lessons.filter(item=>!item.supersededBy), localConstraints};
     await paint();
   }
   function report(text, warning = false) {

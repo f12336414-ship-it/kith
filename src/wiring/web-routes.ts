@@ -14,6 +14,7 @@ import { createChatTaskRoutes } from '../adapters/channels/web-routes-chat-tasks
 import { createDiscoveryRoutes } from '../adapters/channels/web-routes-discovery.js';
 import { createEmailRoutes } from '../adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from '../adapters/channels/web-routes-knowledge.js';
+import { createLocalConstraintRoutes } from '../adapters/channels/web-routes-local-constraints.js';
 import { createMemoryServiceRoutes } from '../adapters/channels/web-routes-memory-service.js';
 import { createModelRoutes } from '../adapters/channels/web-routes-models.js';
 import { createMissionRoutes } from '../adapters/channels/web-routes-missions.js';
@@ -205,6 +206,15 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
     }),
     createEmailRoutes({ bindings: new EmailAccounts(d.settings, d.secrets), email: d.emailService }),
     createBrowserRoutes((params) => CdpLiveView.forRequest(params, { coordinator: d.browserCoordinator, forScope: d.forScope, getLoginSession: (id) => d.loginPrompts.getSessionContext(id) })),
+    createLocalConstraintRoutes({
+      localConstraints: d.memoryService?.localConstraints ?? {
+        listActive: () => d.storage.localConstraints.listActive(),
+        listAll: (includeRevoked) => d.storage.localConstraints.listAll(includeRevoked),
+        revokeConstraint: (id, revokedAt) => d.storage.localConstraints.revoke(id, revokedAt),
+      },
+      journal: d.storage.journal,
+      clearPermissionGrants: () => d.approvalGate.clearGrants(),
+    }),
     createMemoryServiceRoutes({
       isEnabled: () => Boolean(d.memoryService?.enabled),
       getClient: () => d.memoryService?.client,

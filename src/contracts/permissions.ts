@@ -176,6 +176,11 @@ export interface PermissionEntry extends PermissionFacts, RuleMatch {
   approvalId?: string;
   outcome?: string;
   estimated?: boolean;
+  actor?: string;
+  constraintId?: string;
+  scopeKey?: string;
+  actionKey?: string;
+  sourceText?: string;
 }
 export interface PermissionJournal {
   append(entry: PermissionEntry): void;

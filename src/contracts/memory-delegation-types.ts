@@ -10,6 +10,8 @@ export interface MemoryDelegationLineage {
   rootSessionId?: string;
   contextId?: string;
   invocationId?: string;
+  parentContextId?: string;
+  parentInvocationId?: string;
   captureRole?: string;
 }
 
@@ -149,13 +151,21 @@ export function sanitizeMemoryDelegationLineage(
     ? lineage.contextId.trim() : undefined;
   const invocationId = typeof lineage.invocationId === 'string' && lineage.invocationId.trim()
     ? lineage.invocationId.trim() : undefined;
+  const parentContextId = typeof lineage.parentContextId === 'string' && lineage.parentContextId.trim()
+    ? lineage.parentContextId.trim() : undefined;
+  const parentInvocationId = typeof lineage.parentInvocationId === 'string' && lineage.parentInvocationId.trim()
+    ? lineage.parentInvocationId.trim() : undefined;
   const captureRole = typeof lineage.captureRole === 'string' && lineage.captureRole.trim()
     ? lineage.captureRole.trim() : undefined;
-  if (!rootSessionId && !contextId && !invocationId && !captureRole) return undefined;
+  if (!rootSessionId && !contextId && !invocationId && !parentContextId && !parentInvocationId && !captureRole) {
+    return undefined;
+  }
   return {
     ...(rootSessionId ? { rootSessionId } : {}),
     ...(contextId ? { contextId } : {}),
     ...(invocationId ? { invocationId } : {}),
+    ...(parentContextId ? { parentContextId } : {}),
+    ...(parentInvocationId ? { parentInvocationId } : {}),
     ...(captureRole ? { captureRole } : {}),
   };
 }

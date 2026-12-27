@@ -32,6 +32,29 @@ function skillRow(skill) {
   </button>`;
 }
 
+function formatConstraintTime(value) {
+  const stamp = new Date(value);
+  return Number.isFinite(+stamp) ? stamp.toLocaleString('zh-CN', { hourCycle: 'h23' }) : (value || '');
+}
+
+function constraintRow(item, names) {
+  const isForbid = item.effect === 'forbid';
+  const effectLabel = isForbid ? '禁止 (forbid)' : '需确认 (ask)';
+  const tone = isForbid ? 'danger' : 'warn';
+  const scopeText = names.get(item.scopeKey) ? `${names.get(item.scopeKey)} (${item.scopeKey})` : (item.scopeKey === 'global' ? '全局 (global)' : item.scopeKey);
+  const meta = [`范围: ${scopeText}`, `动作: ${item.actionKey}`, `生效: ${formatConstraintTime(item.createdAt)}`].join(' · ');
+  return `<article class="mem-constraint" data-constraint-id="${esc(item.id)}">
+    <span class="mem-tag mem-${tone}">${esc(effectLabel)}</span>
+    <div class="mem-entry-text">
+      <strong>${esc(item.sourceText)}</strong>
+      <small>${esc(meta)}</small>
+    </div>
+    <div class="mem-actions">
+      <button type="button" class="btn btn-sm" data-revoke-constraint="${esc(item.id)}">撤销</button>
+    </div>
+  </article>`;
+}
+
 export function initLibrary({ api, refresh, showToast, openPreview }) {
   const list = $('mem-entries'), scope = $('mem-scope');
   const buttons = document.querySelectorAll('[data-library]');
@@ -43,9 +66,13 @@ export function initLibrary({ api, refresh, showToast, openPreview }) {
     for (const button of buttons) button.setAttribute('aria-pressed',String(button.dataset.library===category));
     scope.hidden = category !== 'lessons';
     const top = preserve ? list.scrollTop : 0;
-    const entries = category==='skills' ? snapshot.skills.map(skillRow)
+    const entries = category === 'skills' ? snapshot.skills.map(skillRow)
+      : category === 'constraints' ? (snapshot.localConstraints ?? []).map(c => constraintRow(c, names))
       : snapshot.lessons.filter(l=> !scope.value || l.scope===scope.value).map(l=>lessonRow(l,names));
-    list.innerHTML = entries.join('') || `<p class="mem-empty">${category==='lessons'?'暂无经验记录':'还没有技能，可在「动态与成长」中新增。'}</p>`;
+    const emptyMsg = category === 'lessons' ? '暂无经验记录'
+      : category === 'skills' ? '还没有技能，可在「动态与成长」中新增。'
+      : '暂无生效中的本地执行约束。';
+    list.innerHTML = entries.join('') || `<p class="mem-empty">${emptyMsg}</p>`;
     for (const row of list.querySelectorAll('details')) row.open = opened.has(row.dataset.lesson);
     list.scrollTop = top;
   }
@@ -60,6 +87,24 @@ export function initLibrary({ api, refresh, showToast, openPreview }) {
     const button = e.target.closest('button');
     if (!button || button.disabled) return;
     if (button.dataset.skill) return showSkill(button.dataset.skill);
+    if (button.dataset.revokeConstraint) {
+      const id = button.dataset.revokeConstraint;
+      const item = (snapshot.localConstraints ?? []).find(c => c.id === id);
+      if (!item || !confirm(`确认撤销本地执行约束「${item.sourceText}」？撤销将记录审计日志并使旧审批票据失效。`)) return;
+      button.disabled = true;
+      try {
+        await api('/api/memory/local-constraints/' + encodeURIComponent(id) + '/revoke', {
+          method: 'POST',
+          body: JSON.stringify({ reason: 'web ui revoke' }),
+        });
+        showToast('已撤销本地执行约束');
+        await refresh();
+      } catch (err) {
+        showToast(`撤销失败：${err.message}`);
+        button.disabled = false;
+      }
+      return;
+    }
     if (!button.hasAttribute('data-remove')) return;
     const id = button.closest('[data-lesson]').dataset.lesson;
     const entry = snapshot.lessons.find(l=>l.id===id);
@@ -78,6 +123,8 @@ export function initLibrary({ api, refresh, showToast, openPreview }) {
       names = labels;
       $('mem-lessons-count').textContent = snapshot.lessons.length;
       $('mem-skills-count').textContent = snapshot.skills.length;
+      const constraintsCountEl = $('mem-constraints-count');
+      if (constraintsCountEl) constraintsCountEl.textContent = (snapshot.localConstraints ?? []).length;
       const current = scope.value;
       const groups = [...new Set(snapshot.lessons.map(l=>l.scope))];
       scope.replaceChildren(new Option('全部范围',''),...groups.map(s=>new Option(scopeLabel(s,names),s)));

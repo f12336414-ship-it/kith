@@ -139,11 +139,16 @@ export function buildCorrectArgs(input: {
 export function sanitizeSyncEventForWire(event: MemoryEventBatchItem): MemoryEventBatchItem {
   if (!event.context) return event;
   const rawCtx = event.context as Record<string, unknown>;
-  const { rootSessionId, contextId, invocationId, captureRole, token: _t, grantToken: _gt, ...rest } = rawCtx;
+  const {
+    rootSessionId, contextId, invocationId, parentContextId, parentInvocationId, captureRole,
+    token: _t, grantToken: _gt, grantId: _gid, ...rest
+  } = rawCtx;
   const lineage = sanitizeMemoryDelegationLineage({
     rootSessionId: typeof rootSessionId === 'string' ? rootSessionId : undefined,
     contextId: typeof contextId === 'string' ? contextId : undefined,
     invocationId: typeof invocationId === 'string' ? invocationId : undefined,
+    parentContextId: typeof parentContextId === 'string' ? parentContextId : undefined,
+    parentInvocationId: typeof parentInvocationId === 'string' ? parentInvocationId : undefined,
     captureRole: typeof captureRole === 'string' ? captureRole : undefined,
   });
   const context: MemoryOutboxEventContext = {

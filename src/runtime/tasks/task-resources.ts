@@ -1,4 +1,5 @@
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
+import { sanitizeMemoryDelegationLineage, type MemoryDelegationLineage } from '../../contracts/memory-delegation-types.js';
 import { desktopTag } from '../../contracts/runtime-types.js';
 import { taskLimits } from '../permissions/permission-session.js';
 import { profileName } from '../../contracts/browser-profiles.js';
@@ -125,6 +126,28 @@ function isMemoryMcpServer(server: AcpMcpServerConfig): boolean {
   return false;
 }
 
+export function buildTaskExecutionLineage(
+  task: Pick<TaskRecord, 'memoryLineage' | 'capabilityCeiling'>,
+  lease?: DelegatedMemoryLease,
+): MemoryDelegationLineage | undefined {
+  if (!lease?.active || !lease.lineage) return undefined;
+  const active = sanitizeMemoryDelegationLineage(lease.lineage);
+  if (!active) return undefined;
+  const origin = sanitizeMemoryDelegationLineage(task.memoryLineage ?? task.capabilityCeiling?.memoryLineage);
+  const parentContextId = active.parentContextId
+    ?? (origin?.contextId && origin.contextId !== active.contextId ? origin.contextId : undefined);
+  const parentInvocationId = active.parentInvocationId
+    ?? (origin?.invocationId && origin.invocationId !== active.invocationId ? origin.invocationId : undefined);
+  return sanitizeMemoryDelegationLineage({
+    rootSessionId: active.rootSessionId ?? origin?.rootSessionId,
+    contextId: active.contextId,
+    invocationId: active.invocationId,
+    parentContextId,
+    parentInvocationId,
+    captureRole: active.captureRole ?? 'delegate',
+  });
+}
+
 export async function attachTaskMemoryDelegation(
   deps: {
     memoryDelegation?: Pick<MemoryDelegationManager, 'forkForWorkerTask'>
@@ -137,7 +160,13 @@ export async function attachTaskMemoryDelegation(
   baseServers: AcpMcpServerConfig[],
   agentLabel?: string,
   signal?: AbortSignal,
-): Promise<{ mcpServers: AcpMcpServerConfig[]; lease?: DelegatedMemoryLease; memoryAccessDenied: boolean; release: () => Promise<void> }> {
+): Promise<{
+  mcpServers: AcpMcpServerConfig[];
+  lease?: DelegatedMemoryLease;
+  executionLineage?: MemoryDelegationLineage;
+  memoryAccessDenied: boolean;
+  release: () => Promise<void>;
+}> {
   if (!deps.memoryDelegation) return { mcpServers: baseServers, memoryAccessDenied: false, release: async () => {} };
   const scopeId = task.scopeId ?? 'main';
   const slug = parseWorkstreamScopeSlug(scopeId) ?? (typeof payload.project === 'string' && payload.project.trim() ? payload.project.trim() : undefined);
@@ -172,8 +201,15 @@ export async function attachTaskMemoryDelegation(
       release: () => lease.release(),
     };
   }
+  const executionLineage = buildTaskExecutionLineage(task, lease);
   const mcpServers = lease.active && lease.mcpServer
     ? [...baseServers.filter((s) => !isMemoryMcpServer(s)), lease.mcpServer]
     : baseServers;
-  return { mcpServers, lease, memoryAccessDenied: false, release: () => lease.release() };
+  return {
+    mcpServers,
+    lease,
+    ...(executionLineage ? { executionLineage } : {}),
+    memoryAccessDenied: false,
+    release: () => lease.release(),
+  };
 }

@@ -76,6 +76,7 @@ export interface TaskRecord {
   stopGeneration?: number;
   capabilityCeiling?: TaskCapabilityCeiling;
   memoryLineage?: MemoryDelegationLineage;
+  executionLineage?: MemoryDelegationLineage;
   createdAt: string;
   updatedAt: string;
 }

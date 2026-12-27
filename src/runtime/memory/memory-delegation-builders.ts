@@ -131,6 +131,8 @@ export function buildIssuedTaskLease(
     rootSessionId: issued.context.rootSessionId || issued.grant.rootSessionId,
     contextId: issued.context.contextId,
     invocationId: issued.invocation.invocationId,
+    ...(issued.context.parentContextId ? { parentContextId: issued.context.parentContextId } : {}),
+    ...(issued.invocation.parentInvocationId ? { parentInvocationId: issued.invocation.parentInvocationId } : {}),
     captureRole: issued.invocation.captureRole || 'delegate',
   };
   const mcpServer = delegatedUrl ? buildDelegatedMcpServerConfig(delegatedUrl, issued.grant.token) : undefined;

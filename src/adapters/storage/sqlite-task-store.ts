@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { sanitizeMemoryDelegationLineage, type MemoryDelegationLineage } from '../../contracts/memory-delegation-types.js';
 import type { TaskRepo } from '../../contracts/ports.js';
 import type { TaskRecord, TaskStatus, TaskReceipt, TaskHumanCheckReason } from '../../contracts/types.js';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
@@ -10,9 +11,10 @@ export const SELECT_TASKS = `SELECT *, EXISTS (
 ) AS pending FROM tasks`;
 
 function insertTaskRowInTx(db: DatabaseSync, task: TaskRecord): void {
+  const execLineage = sanitizeMemoryDelegationLineage(task.executionLineage);
   db.prepare(
-    `INSERT INTO tasks (id, kind, title, queue_profile, status, human_check_reason, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, origin_kind, origin_message_id, parent_task_id, stop_generation, capability_json, created_at, updated_at, scope_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO tasks (id, kind, title, queue_profile, status, human_check_reason, idempotency_key, side_effect, payload_json, resource_keys_json, checkpoint_json, receipt_json, origin_kind, origin_message_id, parent_task_id, stop_generation, capability_json, execution_lineage_json, created_at, updated_at, scope_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     task.id, task.kind, task.title, task.queueProfile, task.status, task.humanCheckReason ?? null,
     task.idempotencyKey, task.sideEffect ? 1 : 0, task.payloadJson,
@@ -20,6 +22,7 @@ function insertTaskRowInTx(db: DatabaseSync, task: TaskRecord): void {
     task.checkpointJson ?? null, task.receipt ? JSON.stringify(task.receipt) : null,
     task.originKind ?? null, task.originMessageId ?? null, task.parentTaskId ?? null, task.stopGeneration ?? 0,
     task.capabilityCeiling ? JSON.stringify(task.capabilityCeiling) : null,
+    execLineage ? JSON.stringify(execLineage) : null,
     task.createdAt, task.updatedAt, task.scopeId ?? 'main',
   );
 }
@@ -194,5 +197,12 @@ export class SqliteTaskStore implements TaskRepo {
     this.db
       .prepare('UPDATE tasks SET checkpoint_json = ?, updated_at = ? WHERE id = ?')
       .run(checkpointJson, new Date().toISOString(), id);
+  }
+
+  updateExecutionLineage(id: string, lineage: MemoryDelegationLineage | null): void {
+    const clean = sanitizeMemoryDelegationLineage(lineage);
+    this.db
+      .prepare('UPDATE tasks SET execution_lineage_json = ?, updated_at = ? WHERE id = ?')
+      .run(clean ? JSON.stringify(clean) : null, new Date().toISOString(), id);
   }
 }

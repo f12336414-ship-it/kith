@@ -1,12 +1,46 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import {
-  normalizeMemorySensitivity, sanitizeMemoryDelegationLineage, type MemoryEventBatchItem,
-  type MemoryOutboxArtifactRef, type MemoryOutboxEntityKind, type MemoryOutboxEventContext,
-  type MemorySensitivity,
+  normalizeMemorySensitivity, sanitizeMemoryDelegationLineage, type MemoryDelegationLineage,
+  type MemoryEventBatchItem, type MemoryOutboxArtifactRef, type MemoryOutboxEntityKind,
+  type MemoryOutboxEventContext, type MemorySensitivity,
 } from '../../contracts/memory-service-ports.js';
+import type { TaskRecord } from '../../contracts/types.js';
 import { extractArtifactRefs } from './sqlite-memory-artifacts.js';
 import { mapTaskRow } from './sqlite-schema.js';
+
+export function resolveTaskOutboxLineage(
+  task: Pick<TaskRecord, 'memoryLineage' | 'capabilityCeiling' | 'executionLineage'>,
+  eventKind: 'created' | 'receipt' | 'status',
+): { contextLineage?: MemoryDelegationLineage; lineageMeta?: Record<string, unknown> } {
+  const origin = sanitizeMemoryDelegationLineage(task.memoryLineage ?? task.capabilityCeiling?.memoryLineage);
+  const exec = eventKind === 'created' ? undefined : sanitizeMemoryDelegationLineage(task.executionLineage);
+  if (!exec) return { contextLineage: origin };
+  const parentContextId = exec.parentContextId
+    ?? (origin?.contextId && origin.contextId !== exec.contextId ? origin.contextId : undefined);
+  const parentInvocationId = exec.parentInvocationId
+    ?? (origin?.invocationId && origin.invocationId !== exec.invocationId ? origin.invocationId : undefined);
+  const contextLineage = sanitizeMemoryDelegationLineage({
+    rootSessionId: exec.rootSessionId ?? origin?.rootSessionId,
+    contextId: exec.contextId,
+    invocationId: exec.invocationId,
+    parentContextId,
+    parentInvocationId,
+    captureRole: exec.captureRole ?? 'delegate',
+  });
+  const originatorContextId = origin?.contextId ?? parentContextId;
+  const originatorInvocationId = origin?.invocationId ?? parentInvocationId;
+  const lineageMeta: Record<string, unknown> = {
+    ...(originatorContextId ? { originatorContextId } : {}),
+    ...(originatorInvocationId ? { originatorInvocationId } : {}),
+    ...(parentContextId ? { parentContextId } : {}),
+    ...(parentInvocationId ? { parentInvocationId } : {}),
+    ...(exec.contextId ? { executorContextId: exec.contextId } : {}),
+    ...(exec.invocationId ? { executorInvocationId: exec.invocationId } : {}),
+    ...(origin?.captureRole ? { originatorCaptureRole: origin.captureRole } : {}),
+  };
+  return { contextLineage, ...(Object.keys(lineageMeta).length > 0 ? { lineageMeta } : {}) };
+}
 
 export function resolveWorkIdInTx(db: DatabaseSync, scopeId?: string): string | undefined {
   if (!scopeId || scopeId === 'main') return 'main';
@@ -88,11 +122,14 @@ function reconstructTask(
   const workId = prevCtx.workId ?? resolveWorkIdInTx(db, task.scopeId);
   let body: string | null = null;
   let attachments: MemoryOutboxArtifactRef[] = [];
+  let eventKind: 'created' | 'receipt' | 'status' = 'status';
   let metadata: Record<string, unknown> = { ...(prevMeta ?? {}), taskKind: task.kind };
   if (sourceEventId === `task:${task.id}:created` || prev.kind === 'task.created') {
+    eventKind = 'created';
     body = `[${task.kind}] ${task.title}`;
   } else if (sourceEventId === `task:${task.id}:receipt` || prev.kind === 'task.receipt') {
     if (!task.receipt) return null;
+    eventKind = 'receipt';
     body = task.receipt.summary;
     attachments = extractArtifactRefs(workspaceDir, {
       artifactPath: task.receipt.artifactPath, text: task.receipt.summary, defaultCategory: 'deliverable',
@@ -112,6 +149,8 @@ function reconstructTask(
     metadata = { ...metadata, status: statusSuffix, ...(reason ? { humanCheckReason: reason } : {}) };
   }
   if (body === null) return null;
+  const { contextLineage, lineageMeta } = resolveTaskOutboxLineage(task, eventKind);
+  if (lineageMeta) metadata = { ...metadata, ...lineageMeta };
   return {
     payload: {
       sourceEventId,
@@ -129,7 +168,7 @@ function reconstructTask(
         ...(task.originMessageId ? { originMessageId: task.originMessageId } : {}),
         ...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
         ...(workId ? { workId } : {}),
-        ...(sanitizeMemoryDelegationLineage(task.capabilityCeiling?.memoryLineage) ?? {}),
+        ...(contextLineage ?? {}),
       },
       metadata,
     },

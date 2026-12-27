@@ -27,7 +27,7 @@ import { parseWorkstreamNextAction, stripWorkstreamNextBlock } from '../workstre
 export interface ExecutionServices {
   workspaceDir: string; billing: BillingRecorderPort;
   maintenance: Pick<MaintenancePort, 'offloadArtifact' | 'rewriteInlineImages'>;
-  taskRepo: Pick<TaskRepo, 'updateCheckpoint'> & Partial<Pick<TaskRepo, 'getById'>>;
+  taskRepo: Pick<TaskRepo, 'updateCheckpoint'> & Partial<Pick<TaskRepo, 'getById' | 'updateExecutionLineage'>>;
   eventBus: EventBusPort; observability?: ObservabilityPort;
 }
 
@@ -99,6 +99,10 @@ export async function executeWorkerTask(
   const pin = taskPin(task);
   const delegation = await attachTaskMemoryDelegation(deps, task, payload, [deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }), ...attempt.servers], pin?.name, signal);
   releaseDelegation = delegation.release;
+  if (delegation.executionLineage) {
+    task.executionLineage = delegation.executionLineage;
+    deps.taskRepo.updateExecutionLineage?.(task.id, delegation.executionLineage);
+  }
   delete payload._model;
   const platforms = new TaskPlatforms(task, task.kind === 'workstream-step' && Array.isArray(payload.platforms) ? payload.platforms : [], deps.eventBus, deps.taskRepo, traceEvents, deps.listTaskActions && (() => deps.listTaskActions!(task.id)));
   attempt.platforms = platforms;

@@ -1,4 +1,5 @@
 import { workstreamScopeId } from '../../contracts/context-types.js';
+import { sanitizeMemoryDelegationLineage, type MemoryDelegationLineage } from '../../contracts/memory-delegation-types.js';
 import type {
   LessonKind,
   LessonRecord,
@@ -36,6 +37,12 @@ export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
   if (typeof row.capability_json === 'string' && row.capability_json) {
     try { capabilityCeiling = JSON.parse(row.capability_json) as TaskCapabilityCeiling; } catch {}
   }
+  let executionLineage: MemoryDelegationLineage | undefined;
+  if (typeof row.execution_lineage_json === 'string' && row.execution_lineage_json) {
+    try {
+      executionLineage = sanitizeMemoryDelegationLineage(JSON.parse(row.execution_lineage_json) as MemoryDelegationLineage);
+    } catch {}
+  }
   return {
     id: String(row.id),
     scopeId: String(row.scope_id ?? 'main'),
@@ -59,6 +66,7 @@ export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
     parentTaskId: typeof row.parent_task_id === 'string' && row.parent_task_id ? row.parent_task_id : undefined,
     stopGeneration: row.stop_generation !== undefined && row.stop_generation !== null ? Number(row.stop_generation) : 0,
     capabilityCeiling,
+    ...(executionLineage ? { executionLineage } : {}),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
