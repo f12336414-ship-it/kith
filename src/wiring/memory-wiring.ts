@@ -37,6 +37,7 @@ export interface MemoryWiringDeps {
   localConstraints?: LocalExecutionConstraintRepo;
   listKnownWorkstreams?: () => readonly KnownWorkstreamHint[];
   listOpenTasks?: (scopeId: string) => readonly OpenTaskSummary[];
+  now?: () => Date;
   onClearPermissionGrants?: () => void;
   onGenerationChange?: (lineage: MemoryDatasetLineage) => void | Promise<void>;
   onDatasetMismatch?: (info: { previousLineage: MemoryLineageFields; currentLineage: MemoryLineageFields }) => void | Promise<void>;
@@ -140,6 +141,7 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
     getChatGrantAuth: (scopeId) => delegationManager.getChatGrantAuth(scopeId),
     onTaskGrantInvalid: (taskId, reason) => delegationManager.markTaskGrantInvalid(taskId, reason),
     listOpenTasks: deps.listOpenTasks,
+    ...(deps.now ? { now: deps.now } : {}),
   });
 
   const constraintGuard = new MemoryConstraintGuard({

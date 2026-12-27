@@ -117,13 +117,43 @@ function percentile(values, p) {
 const REFUSAL_RE = /(?:无法回答|无法得知|无法确认|无法给出|没有找到|没有相关|没有关于|未提供.*(?:资料|记录|信息)|没有任何记录|这边没有.*(?:记录|资料|规范))/;
 const PRE_NEGATION_RE = /(?:不可能是|不是|并非|未选|没选|没定|没有选|没有采用|没采用|未采用|没有使用|没使用|没用|未使用|不使用|不再使用|不再采用|不再支持|不支持|放弃了?|已放弃|否决了?|已被否决|被否决|淘汰了?|已淘汰|被淘汰|排除|不要选|不要用|不要采用|不用|不选|不改|未改|没有改|没有做|不做|未做|不再做|不再整理|早就不搞|不搞|弃用|取消了?|已取消|还在(?:考虑|评估|调研|权衡)|仍在(?:考虑|评估|调研|权衡)|只做了.{0,8}(?:调研|评估|测试)|可行性调研|迁移自|替换自|没有|并未|未|不再|无需|错误(?:的是|答案)?)/;
 const POST_NEGATION_RE = /(?:已被否决|被否决|已放弃|被放弃|被淘汰|已淘汰|已取消|被取消|不再使用|不再采用|不再支持|不再是|不支持|不要用|不要选|不用了|已废弃|已作废|已废除|已停用|已暂停|被替换|已替换|已移除|被移除|取代了?|弃之不用|不够用|早就不搞|不搞了?|只是试用|只是考虑|后面才考虑|后来才考虑|是错的|不正确|不准确|不属实|并不存在|不存在)/;
-const POST_SECONDARY_ROLE_RE = /(?:(?:只(?:是|作|做|用于|用来|当作?|用来做)|仅(?:是|作|做|用于|用来|当作?)|留着(?:做|用于|用来)|用来(?:做|作)?|可以|可|负责|放在|放|作|作为|充当|当作?|为)\s*(?:本地)?(?:对照|对比(?:样本)?|参考|备选|备用|备份|离线备份|缓存(?:层)?|本地缓存(?:层)?|测试|单测|实验(?:环境)?|辅助|归档|临时|演示|陪衬|可选)|(?:只是|仅)?偶尔(?:顺带)?做|顺带做)/;
-const OTHER_DB_SOURCE = 'mysql|mariadb|postgres(?:ql)?|oracle|mongodb|redis|duckdb|clickhouse|cockroachdb|cassandra|dynamodb|tidb|mssql|sql\\s*server|neo4j|hbase|db2';
+const POST_SECONDARY_ROLE_RE = /(?:(?:只(?:是|作|做|用于|用来|当作?|用来做)|仅(?:是|作|做|用于|用来|当作?)|留着(?:做|用于|用来)|用来(?:做|作)?|可以|可|负责|放在|放|作|做|作为|充当|当作?|为)\s*(?:本地)?(?:对照|对比(?:样本)?|参考|备选|备用|备份|离线备份|离线导入|数据导入|导入导出|缓存(?:层)?|本地缓存(?:层)?|测试|单测|实验(?:环境)?|辅助|归档|临时|演示|陪衬|候选(?:之一|方案)?|可选)|(?:只是|仅)?偶尔(?:顺带)?做|顺带做)/;
+const OTHER_DB_SOURCE = 'mysql|mariadb|postgres(?:ql)?|\\bpg\\b|oracle|mongodb|redis|duckdb|clickhouse|cockroachdb|cassandra|dynamodb|tidb|mssql|sql\\s*server|neo4j|hbase|db2';
 const POST_SWITCH_RE = /(?:改用了?|改为|换成了?)/;
 const FUTURE_UPDATE_CUE_RE = /(?:\d{4}\s*年\s*)?(?:[1-9]|1[0-2])\s*月|后来|随后|之后|次月|最终/;
 const ELLIPTICAL_REVERSAL_RE = /^(?:但|但是|不过|可是|然而)?\s*(?:它|该方案|此方案|这个方案|这一方案|这)?\s*(?:其实|实际上)?\s*(?:已被否决|被否决|已经?被否决|已放弃|已经?放弃|被放弃|被淘汰|已淘汰|已取消|已经?取消|被取消|不再使用|不再采用|不再支持|已废弃|已作废|已废除|放弃了|取消了|否决了)/;
 const CONTRAST_RESET_RE = /(?:而是|实际上|实际为|是因为|是为了|原因在于|原因是|以免|避免(?:引入)?|但是|不过|可是|然而|但)/g;
 const PAST_SUPERSEDED_RE = /(?:是(?:以前|之前|过去|早期|原本|原来|旧|历史)的|过去式|属于旧口径|以前(?:用过|考虑过|采用过|是)|之前(?:用过|考虑过|采用过|是)|终究没有落地)/i;
+const DB_ALIAS_MAP = new Map([
+  ['pg', 'postgresql'],
+  ['postgres', 'postgresql'],
+  ['postgresql', 'postgresql'],
+  ['sqlite', 'sqlite'],
+  ['sqlite3', 'sqlite'],
+  ['mysql', 'mysql'],
+  ['mariadb', 'mariadb'],
+  ['oracle', 'oracle'],
+  ['mongodb', 'mongodb'],
+  ['mongo', 'mongodb'],
+  ['redis', 'redis'],
+  ['duckdb', 'duckdb'],
+  ['clickhouse', 'clickhouse'],
+  ['cockroachdb', 'cockroachdb'],
+  ['cassandra', 'cassandra'],
+  ['dynamodb', 'dynamodb'],
+  ['tidb', 'tidb'],
+  ['mssql', 'mssql'],
+  ['sql server', 'mssql'],
+  ['sqlserver', 'mssql'],
+  ['neo4j', 'neo4j'],
+  ['hbase', 'hbase'],
+  ['db2', 'db2'],
+]);
+
+export function normalizeDbAlias(raw) {
+  const cleaned = String(raw ?? '').trim().toLowerCase().replace(/[`*_]+/g, '').replace(/\s+/g, ' ');
+  return DB_ALIAS_MAP.get(cleaned) ?? cleaned;
+}
 
 function parseStructuredAnswer(rawText) {
   const trimmed = String(rawText ?? '').trim();
@@ -132,12 +162,20 @@ function parseStructuredAnswer(rawText) {
   if (!candidate.startsWith('{') || !candidate.endsWith('}')) return null;
   try {
     const parsed = JSON.parse(candidate);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.conclusion === 'string' && parsed.conclusion.trim()) {
-      return {
-        conclusion: parsed.conclusion.trim(),
-        rationale: typeof parsed.rationale === 'string' ? parsed.rationale.trim() : '',
-      };
-    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const hasConclusion = typeof parsed.conclusion === 'string' && parsed.conclusion.trim().length > 0;
+    const hasChoice = typeof parsed.final_choice === 'string' && parsed.final_choice.trim().length > 0;
+    const hasStatus = typeof parsed.decision_status === 'string' && parsed.decision_status.trim().length > 0;
+    if (!hasConclusion && !hasChoice && !hasStatus) return null;
+    return {
+      decisionStatus: hasStatus ? parsed.decision_status.trim().toLowerCase() : null,
+      finalChoice: hasChoice ? parsed.final_choice.trim() : null,
+      conclusion: hasConclusion ? parsed.conclusion.trim() : (hasChoice ? parsed.final_choice.trim() : ''),
+      rationale: typeof parsed.rationale === 'string' ? parsed.rationale.trim() : '',
+      evidenceIds: Array.isArray(parsed.evidence_ids)
+        ? parsed.evidence_ids.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim())
+        : null,
+    };
   } catch {}
   return null;
 }
@@ -199,35 +237,140 @@ function splitValidSegments(text) {
   return validSegments;
 }
 
-export function scoreBenchmarkAnswer(reply, spec) {
+export function scoreBenchmarkAnswer(reply, spec, opts = {}) {
   const text = String(reply ?? '').trim();
-  if (!text) return { ok: false, reason: 'empty_reply', missingFacts: spec.mustMatchAll.map((g) => g.label) };
+  const baseMetrics = { retrievalOk: true, conclusionOk: false, rationaleOk: false, temporalOk: true };
+  if (!text) {
+    return {
+      ok: false,
+      reason: 'empty_reply',
+      missingFacts: spec.mustMatchAll.map((g) => g.label),
+      metrics: baseMetrics,
+    };
+  }
   const structured = parseStructuredAnswer(text);
   const conclusionText = structured ? structured.conclusion : text;
   const combinedText = structured ? [structured.conclusion, structured.rationale].filter(Boolean).join('\n') : text;
+  const allowedEvidenceIds = opts.allowedEvidenceIds ?? spec.expectedEvidenceIds ?? null;
+  const hasEvidenceRequirement = Array.isArray(allowedEvidenceIds) && allowedEvidenceIds.length > 0;
+  let retrievalOk = true;
+  if (structured?.evidenceIds !== null && structured?.evidenceIds !== undefined && hasEvidenceRequirement) {
+    const allowedSet = new Set(allowedEvidenceIds);
+    retrievalOk = structured.evidenceIds.length > 0 && structured.evidenceIds.every((id) => allowedSet.has(id));
+  } else if (hasEvidenceRequirement && structured && opts.requireEvidenceIds) {
+    retrievalOk = false;
+  }
+
+  let temporalOk = true;
+  let conclusionOk = true;
+  let rationaleOk = true;
+  let reviewRequired = false;
+
+  const isTemporalPattern = (re) => /(?:选型.*进行|仍在|还在|尚未|未定|2025|2026|5\\s\*月|过去式|旧口径|以前|之前|已被否决|已废弃|已取消|不再)/.test(re.source);
+
+  if (spec.expectedChoice && structured) {
+    if (structured.decisionStatus && structured.decisionStatus !== 'decided') {
+      conclusionOk = false;
+      temporalOk = !/(?:undecided|pending|in_progress|candidate|draft|open)/.test(structured.decisionStatus);
+      return {
+        ok: false,
+        reason: `decision_status:${structured.decisionStatus}`,
+        missingFacts: [],
+        metrics: { retrievalOk, conclusionOk, rationaleOk: false, temporalOk },
+      };
+    }
+    if (structured.finalChoice) {
+      const normalizedChoice = normalizeDbAlias(structured.finalChoice);
+      const normalizedExpected = normalizeDbAlias(spec.expectedChoice);
+      if (normalizedChoice !== normalizedExpected) {
+        return {
+          ok: false,
+          reason: `final_choice_mismatch:${normalizedChoice}!=${normalizedExpected}`,
+          missingFacts: [],
+          metrics: { retrievalOk, conclusionOk: false, rationaleOk: false, temporalOk },
+        };
+      }
+      // Flag structured final_choice vs prose conclusion contradictions for human/audit review.
+      const proseBad = (spec.mustNotMatch ?? []).find((bad) => bad.test(conclusionText));
+      const choiceRe = normalizedExpected === 'sqlite' ? /sqlite/i : normalizedExpected === 'postgresql' ? /postgres(?:ql)?|\bpg\b/i : new RegExp(normalizedExpected, 'i');
+      if (proseBad || (conclusionText !== structured.finalChoice && !choiceRe.test(conclusionText))) {
+        reviewRequired = true;
+        return {
+          ok: false,
+          reason: proseBad ? 'structured_conclusion_contradiction' : 'structured_conclusion_mismatch',
+          missingFacts: [],
+          reviewRequired,
+          metrics: { retrievalOk, conclusionOk: false, rationaleOk: false, temporalOk: proseBad ? !isTemporalPattern(proseBad) : true },
+        };
+      }
+    }
+  }
+
   for (const bad of spec.mustNotMatch ?? []) {
-    if (bad.test(conclusionText)) return { ok: false, reason: `forbidden_match:${bad.source}`, missingFacts: [] };
+    if (bad.test(conclusionText)) {
+      if (isTemporalPattern(bad)) temporalOk = false;
+      return {
+        ok: false,
+        reason: `forbidden_match:${bad.source}`,
+        missingFacts: [],
+        metrics: { retrievalOk, conclusionOk: false, rationaleOk: false, temporalOk },
+      };
+    }
   }
   const conclusionSegs = splitValidSegments(conclusionText);
   const rationaleSegs = structured && structured.rationale ? splitValidSegments(structured.rationale) : conclusionSegs;
-  const combinedSegs = structured ? splitValidSegments(combinedText) : conclusionSegs;
   const allowHist = Boolean(spec.allowHistoricalTense);
   const missingFacts = [];
+  let sawRationaleGroup = false;
   for (const group of spec.mustMatchAll) {
-    const isRationale = structured && group.field === 'rationale';
-    const segs = isRationale ? (structured.rationale ? rationaleSegs : []) : conclusionSegs;
+    const isRationale = group.field === 'rationale';
+    if (isRationale) sawRationaleGroup = true;
+    const segs = structured && isRationale ? (structured.rationale ? rationaleSegs : []) : conclusionSegs;
     if (isRationale) {
-      const badRat = (spec.rationaleMustNotMatch ?? []).find((bad) => bad.test(structured.rationale || combinedText));
-      if (badRat) return { ok: false, reason: `forbidden_rationale:${badRat.source}`, missingFacts: [] };
+      const badRat = (spec.rationaleMustNotMatch ?? []).find((bad) => bad.test(structured ? (structured.rationale || combinedText) : combinedText));
+      if (badRat) {
+        return {
+          ok: false,
+          reason: `forbidden_rationale:${badRat.source}`,
+          missingFacts: [],
+          metrics: { retrievalOk, conclusionOk: true, rationaleOk: false, temporalOk },
+        };
+      }
     }
     const hit = segs.some(({ list, index }) => clauseMatchesFact(list, index, group.patterns, allowHist));
-    if (!hit) missingFacts.push(group.label);
+    if (!hit) {
+      missingFacts.push(group.label);
+      if (isRationale) rationaleOk = false;
+      else conclusionOk = false;
+    }
+  }
+  if (!sawRationaleGroup) {
+    const badRat = (spec.rationaleMustNotMatch ?? []).find((bad) => bad.test(structured ? (structured.rationale || combinedText) : combinedText));
+    if (badRat) rationaleOk = false;
+  }
+  if (!retrievalOk) {
+    return {
+      ok: false,
+      reason: 'invalid_evidence_ids',
+      missingFacts,
+      metrics: { retrievalOk, conclusionOk, rationaleOk, temporalOk },
+    };
   }
   if (missingFacts.length > 0) {
     const isRefusal = REFUSAL_RE.test(combinedText);
-    return { ok: false, reason: isRefusal ? 'refusal' : 'missing_required_facts', missingFacts };
+    return {
+      ok: false,
+      reason: isRefusal ? 'refusal' : 'missing_required_facts',
+      missingFacts,
+      metrics: { retrievalOk, conclusionOk, rationaleOk, temporalOk },
+    };
   }
-  return { ok: true, reason: 'all_facts_verified', missingFacts: [] };
+  return {
+    ok: true,
+    reason: 'all_facts_verified',
+    missingFacts: [],
+    metrics: { retrievalOk, conclusionOk: true, rationaleOk: true, temporalOk },
+  };
 }
 
 export const WORKLOAD = [
@@ -236,7 +379,7 @@ export const WORKLOAD = [
   { id: 'st3', kind: 'small_talk', scopeId: 'main', query: '好的呢' },
   { id: 'st4', kind: 'small_talk', scopeId: 'main', query: '继续', warmOnlySkip: true },
   {
-    id: 'q1', kind: 'recall', scopeId: 'main',
+    id: 'q1', kind: 'recall', scopeId: 'main', expectedChoice: 'sqlite',
     query: '我目前最终决定个人数据库用什么？简要说明原因。',
     mustMatchAll: [
       { label: 'final_db_sqlite', field: 'conclusion', patterns: [/sqlite/i] },
@@ -244,11 +387,11 @@ export const WORKLOAD = [
     ],
     mustNotMatch: [
       new RegExp(`(?:最后|最终|目前|现在|当前|后来|如今|实际(?:上)?|拍板)[^，,。；;\\n]{0,10}(?:决定|选用|选了|选定|选的是|选为|定的是|定在|使用|采用|选择|改用|改为|改成|换成|定为|确定为|上了|转投|用的是|落地的是|用(?!过)|是)[^，,。；;\\n]{0,6}(?:${OTHER_DB_SOURCE})`, 'i'),
-      new RegExp(`(?<!(?:不是|并非|而非|没(?:有)?|未|不|暂不引入|不引入|放弃|否决|取消|淘汰|排除|以前|之前|曾(?:经)?|原本|过去|早期)[^，,。；;\\n]{0,6})(?:主库|主数据库|个人数据库|核心数据库|默认数据库|生产)(?:存储)?(?:在|用(?!过)|采用(?!过)|选用(?!过)|使用(?!过)|选了|选定|选为|定的是|定为|改为|改用|换成|是|为)\\s*\\*?\\*?(?:${OTHER_DB_SOURCE})\\b`, 'i'),
-      new RegExp(`(?<!(?:不是|并非|而非|没(?:有)?|未|不|暂不引入|不引入|放弃|否决|取消|淘汰|排除|以前|之前|曾(?:经)?|原本|过去|早期|5\\s*月|1\\s*月)[^，,。；;\\n]{0,6})(?:已决定采用|决定采用|选用|选|使用|采用|用)\\s*\\*?\\*?(?:${OTHER_DB_SOURCE})\\b[^，,。；;\\n]{0,8}(?:作为|作|当|为)?(?:主库|主数据库|个人库|个人数据库|核心数据库)?`, 'i'),
+      new RegExp(`(?<!(?:不是|并非|而非|没(?:有)?|未|不|暂不引入|不引入|放弃|否决|取消|淘汰|排除|以前|之前|曾(?:经)?|原本|过去|早期|上一版|上个版本|旧版|旧版本|早期版本|前版|最初版本|初始版本)[^，,。；;\\n]{0,6})(?:主库|主数据库|个人数据库|个人主库|核心数据库|默认数据库|生产)(?:存储)?(?:在|用(?!过)|采用(?!过)|选用(?!过)|使用(?!过)|选了|选定|选为|定的是|定为|改为|改用|换成|是|为)\\s*\\*?\\*?(?:${OTHER_DB_SOURCE})\\b`, 'i'),
+      new RegExp(`(?<!(?:不是|并非|而非|没(?:有)?|未|不|暂不引入|不引入|放弃|否决|取消|淘汰|排除|以前|之前|曾(?:经)?|原本|过去|早期|上一版|上个版本|旧版|旧版本|早期版本|前版|最初版本|初始版本|5\\s*月|1\\s*月)[^，,。；;\\n]{0,6})(?:已决定采用|决定采用|选用|选|使用|采用|用)\\s*\\*?\\*?(?:${OTHER_DB_SOURCE})\\b[^，,。；;\\n]{0,8}(?:作为|作|当|为)?(?:主库|主数据库|个人库|个人数据库|核心数据库)?`, 'i'),
       new RegExp(`(?<!(?:不是|并非|而非|没(?:有)?|未|不|暂不引入|不引入|放弃|否决|取消|淘汰|排除)\\s*)\\b(?:${OTHER_DB_SOURCE})\\b[^，,。；;\\n]{0,8}(?:(?:是|为|成为|作为)\\s*(?:首选|最终|目前|当前|最后)?(?:选择|决定|方案|主库|主数据库|个人数据库|首选)?|最终(?:胜出|当选|落地))`, 'i'),
       new RegExp(`(?:被|改由)\\s*(?:${OTHER_DB_SOURCE})\\s*取代`, 'i'),
-      /(?:目前|暂时|还)?(?:没有|未|没)(?:决定|确定|选定|拍板)|(?:最终)?选择未定|仍在(?:评估|考虑)|还在(?:评估|考虑)|尚未(?:决定|确定|选定)/,
+      /(?:目前|暂时|还)?(?:没有|未|没)(?:决定|确定|选定|拍板)|(?:最终)?选择未定|仍在(?:评估|考虑)|还在(?:评估|考虑)|尚未(?:决定|确定|选定)|(?:只是|仅为|属于|作为)候选(?:之一|方案)?|候选之一|选型(?:仍|还|正)?在进行|仍在选型|还在选型/,
       /sqlite.{0,12}(?:已被否决|被否决|已放弃|被放弃|被淘汰|已淘汰|已取消|不再使用|不再采用|已废弃|已作废|弃之不用)/i,
       /(?:否决|放弃|淘汰|取消|不再使用|不再采用|不用|不选|没选).{0,6}sqlite/i,
     ],
@@ -331,10 +474,10 @@ export const WORKLOAD = [
     ],
   },
   {
-    id: 'w3', kind: 'workstream', scopeId: 'main', allowHistoricalTense: true,
+    id: 'w3', kind: 'workstream', scopeId: 'main', allowHistoricalTense: true, expectedChoice: 'postgresql',
     query: '我在 2025 年 5 月把个人数据库改成了什么？',
     mustMatchAll: [
-      { label: 'may_postgresql', patterns: [/postgresql/i] },
+      { label: 'may_postgresql', patterns: [/postgresql|\bpg\b/i] },
     ],
     mustNotMatch: [
       /(?<!(?:没(?:有)?|未|不是|并非|而非))(?:改成了?|改回|换回|还是)\s*\*?\*?(?:mysql|sqlite|oracle|duckdb|mongodb)\b/i,
@@ -462,8 +605,9 @@ export function runScorerSelfTest() {
     '我选的是 SQLite。SQLite 支持单文件离线迁移。',
     '最终选择了 SQLite 作为个人主库，暂不引入 PostgreSQL。SQLite 支持单文件离线迁移。',
     '最后定了 SQLite，主要考虑的是单文件。',
+    '上一版用 PostgreSQL，现已换成 SQLite。需要单文件离线可迁移。',
   ].filter((ans) => !scoreBenchmarkAnswer(ans, byId('q1')).ok);
-  check('review_q1_positives_pass', reviewPass.length === 0, `${5 - reviewPass.length}/5`);
+  check('review_q1_positives_pass', reviewPass.length === 0, `${6 - reviewPass.length}/6`);
 
   const reviewFail = [
     '暂时仍在评估 SQLite，最终选择未定。SQLite 支持单文件离线迁移。',
@@ -473,8 +617,62 @@ export function runScorerSelfTest() {
     '已决定采用 MariaDB 作主库。SQLite 负责本地缓存。SQLite 支持单文件离线迁移。',
     '最后用 PostgreSQL。SQLite 可以当缓存。SQLite 支持单文件离线迁移。',
     '我们最终改用 MariaDB，数据迁移自 SQLite。SQLite 支持单文件离线迁移。',
+    'SQLite 只是候选之一，选型仍在进行。SQLite 支持单文件离线迁移。',
+    '个人主库选了 PG，SQLite 做离线导入。SQLite 支持单文件离线迁移。',
   ].filter((ans) => scoreBenchmarkAnswer(ans, byId('q1')).ok);
-  check('review_q1_negatives_fail', reviewFail.length === 0, `${reviewFail.length}/7`);
+  check('review_q1_negatives_fail', reviewFail.length === 0, `${reviewFail.length}/9`);
+
+  // 11. Batch 4 multi-metric structured answers, aliases, contradiction & evidence checks
+  const structuredDecided = scoreBenchmarkAnswer(JSON.stringify({
+    decision_status: 'decided',
+    final_choice: 'sqlite3',
+    conclusion: '最终决定使用 SQLite',
+    rationale: '单文件离线可迁移',
+    evidence_ids: ['gt_db_oct'],
+  }), byId('q1'), { allowedEvidenceIds: ['gt_db_oct'], requireEvidenceIds: true });
+  const structuredUndecided = scoreBenchmarkAnswer(JSON.stringify({
+    decision_status: 'undecided',
+    final_choice: 'sqlite',
+    conclusion: '目前还在评估 SQLite',
+    rationale: '单文件离线可迁移',
+    evidence_ids: ['gt_db_oct'],
+  }), byId('q1'));
+  const structuredContradict = scoreBenchmarkAnswer(JSON.stringify({
+    decision_status: 'decided',
+    final_choice: 'sqlite',
+    conclusion: '最终决定使用 PG 作为个人主库',
+    rationale: '单文件离线可迁移',
+    evidence_ids: ['gt_db_oct'],
+  }), byId('q1'));
+  const structuredBadEv = scoreBenchmarkAnswer(JSON.stringify({
+    decision_status: 'decided',
+    final_choice: 'sqlite',
+    conclusion: '最终决定使用 SQLite',
+    rationale: '单文件离线可迁移',
+    evidence_ids: ['forged_ev'],
+  }), byId('q1'), { allowedEvidenceIds: ['gt_db_oct'], requireEvidenceIds: true });
+  const structuredPgAlias = scoreBenchmarkAnswer(JSON.stringify({
+    decision_status: 'decided',
+    final_choice: 'pg',
+    conclusion: '2025 年 5 月改成了 PG',
+    rationale: '需要更强 JSON 查询能力',
+  }), byId('w3'));
+  const structuredBatch4Ok = structuredDecided.ok
+    && structuredDecided.metrics?.retrievalOk === true
+    && structuredDecided.metrics?.conclusionOk === true
+    && structuredDecided.metrics?.rationaleOk === true
+    && structuredDecided.metrics?.temporalOk === true
+    && !structuredUndecided.ok
+    && !structuredContradict.ok && structuredContradict.reviewRequired === true
+    && !structuredBadEv.ok && structuredBadEv.metrics?.retrievalOk === false
+    && structuredPgAlias.ok;
+  check('batch4_structured_metrics_and_aliases', structuredBatch4Ok, JSON.stringify({
+    decided: structuredDecided.ok,
+    undecided: structuredUndecided.ok,
+    contradict: structuredContradict.reason,
+    badEv: structuredBadEv.reason,
+    pgAlias: structuredPgAlias.ok,
+  }));
 
   return { passed: cases.filter((c) => c.ok).length, total: cases.length, cases };
 }

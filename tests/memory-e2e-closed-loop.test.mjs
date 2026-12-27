@@ -154,6 +154,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       outbox: storage.outbox,
       artifacts: storage.artifacts,
       startWorker: false,
+      now: () => new Date('2026-12-25T05:00:00.000Z'),
       onRemoteChange: (changes) => {
         remoteChangesSeen.push(...changes);
         bus.emit('memory.updated', { target: 'restore', detail: 'remote change' });
