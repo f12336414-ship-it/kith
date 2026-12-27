@@ -415,9 +415,10 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       validFrom: '2026-12-01T00:00:00.000Z',
       sourceEventIds: [srcEv.event_id],
     });
-    storage.messages.append({ id: 'msg_rev', sessionId: 's_main', scopeId: 'main', role: 'user', turnId: 't_rev', content: '以后不要自动发布', createdAt: '2026-12-25T10:00:00.000Z' });
+    const revBaseMs = Math.max(Date.parse('2026-12-25T10:00:00.000Z'), (Date.parse(String(srcEv.occurred_at ?? '')) || Date.now()) + 60_000);
+    storage.messages.append({ id: 'msg_rev', sessionId: 's_main', scopeId: 'main', role: 'user', turnId: 't_rev', content: '以后不要自动发布', createdAt: new Date(revBaseMs).toISOString() });
     for (let i = 1; i <= 12; i++) {
-      storage.messages.append({ id: `msg_chat_${i}`, sessionId: 's_main', scopeId: 'main', role: 'user', turnId: `t_c_${i}`, content: `闲聊消息第 ${i} 条`, createdAt: `2026-12-25T10:0${String(i).padStart(2, '0').slice(-1)}:00.000Z` });
+      storage.messages.append({ id: `msg_chat_${i}`, sessionId: 's_main', scopeId: 'main', role: 'user', turnId: `t_c_${i}`, content: `闲聊消息第 ${i} 条`, createdAt: new Date(revBaseMs + i * 1000).toISOString() });
     }
     await memoryWiring.syncNow();
     const revRecall = await toolHandlers.memoryRecall({ query: '自动发布', limit: 5 }, { lane: 'chat' });

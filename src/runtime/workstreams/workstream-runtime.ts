@@ -7,7 +7,8 @@ import { WorkstreamNotices } from './workstream-notices.js';
 import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } from './event-router.js';
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import { buildTriggerPayload, isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
-import { clearCircuitOnWorkstreamRecovery, clearSupersededHumanCheckTasks, listWorkstreamHumanCheckIds, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
+import { canDispatchOverHumanCheck, clearSupersededHumanCheckTasks, planManualHumanCheckTrigger } from './workstream-human-check.js';
+import { clearCircuitOnWorkstreamRecovery, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
@@ -156,38 +157,37 @@ export class WorkstreamRuntime {
     const humanInitiated = opts.source === 'user' && opts.actor === 'user';
     if (!humanInitiated && ws.autonomy === 'manual') return { accepted: false, reason: 'manual_mode' };
     const circuit = this.deps.schedule.getCircuit(ws.slug);
-    const webhookRecovery = opts.source === 'webhook' && circuit?.reason === 'transient';
-    const halfOpenRecovery = opts.source === 'half_open' && circuit?.reason === 'transient';
-    const reconcileRecovery = opts.recoveryMode === 'reconcile_readonly';
+    const manualPlan = humanInitiated && this.deps.taskRepo ? planManualHumanCheckTrigger(this.deps.taskRepo, this.deps.actionRepo, ws.slug, opts) : { hasHumanCheck: false, needsReadOnly: false, opts };
+    const effectiveOpts = manualPlan.opts;
+    const webhookRecovery = effectiveOpts.source === 'webhook' && circuit?.reason === 'transient';
+    const halfOpenRecovery = effectiveOpts.source === 'half_open' && circuit?.reason === 'transient';
+    const reconcileRecovery = effectiveOpts.recoveryMode === 'reconcile_readonly';
     if (!humanInitiated && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery && !reconcileRecovery))) return { accepted: false, reason: 'waiting_user' };
-    const manualIds = humanInitiated && ws.activeRunCount && this.deps.taskRepo ? listWorkstreamHumanCheckIds(this.deps.taskRepo, ws.slug) : [];
-    const supersedeIds = [...new Set([...(opts.supersedeHumanCheckTaskIds?.filter(Boolean) ?? []), ...manualIds])];
-    if (ws.activeRunCount && !(supersedeIds.length && this.deps.taskRepo && !ws.recentRuns.some((r) => ['queued', 'running', 'waiting_approval', 'needs_human_check'].includes(r.status) && !(r.status === 'needs_human_check' && supersedeIds.includes(r.id))))) return { accepted: false, reason: 'already_running' };
-    const evData = (opts.data as { eventIds?: unknown } | undefined)?.eventIds;
-    if (Array.isArray(evData) && !opts.recoveryMode && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) {
+    const explicitSupersedeIds = [...new Set(effectiveOpts.supersedeHumanCheckTaskIds?.filter(Boolean) ?? [])];
+    if (ws.activeRunCount && !canDispatchOverHumanCheck(this.deps.taskRepo, ws, humanInitiated && manualPlan.hasHumanCheck, explicitSupersedeIds)) return { accepted: false, reason: 'already_running' };
+    const evData = (effectiveOpts.data as { eventIds?: unknown } | undefined)?.eventIds;
+    if (Array.isArray(evData) && !effectiveOpts.recoveryMode && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) {
       return { accepted: false, reason: 'duplicate_event' };
     }
-    const summary = opts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
-    const autonomy = restrictAutonomy(opts.autonomyLimit ?? ws.autonomy, ws.autonomy);
+    const summary = effectiveOpts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
+    const autonomy = restrictAutonomy(effectiveOpts.autonomyLimit ?? ws.autonomy, ws.autonomy);
     const { task, deduplicated } = this.deps.tasks.dispatchTask({
       kind: 'workstream-step', title: `[${ws.title}] ${summary.slice(0, 48)}`, queueProfile: 'workspace', project: ws.slug,
-      sideEffect: opts.recoveryMode === 'reconcile_readonly' ? false : autonomy !== 'manual', skillIds: ws.skills.map((s) => s.id),
-      forceRerun: !opts.idempotencyKey, idempotencyKey: opts.idempotencyKey, payload: buildTriggerPayload(ws, opts, autonomy, summary),
-    }, opts.modelChoice, {
-      origin: humanInitiated ? 'user_workstream' : opts.source === 'monitor' ? 'event_router' : opts.recoveryMode ? 'recovery' : 'workstream_schedule',
+      sideEffect: reconcileRecovery ? false : autonomy !== 'manual', skillIds: ws.skills.map((s) => s.id),
+      forceRerun: !effectiveOpts.idempotencyKey, idempotencyKey: effectiveOpts.idempotencyKey, payload: buildTriggerPayload(ws, effectiveOpts, autonomy, summary),
+    }, effectiveOpts.modelChoice, {
+      origin: humanInitiated ? 'user_workstream' : effectiveOpts.source === 'monitor' ? 'event_router' : effectiveOpts.recoveryMode ? 'recovery' : 'workstream_schedule',
     });
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
-    if (supersedeIds.length && this.deps.taskRepo) {
-      const reason = humanInitiated ? '用户手动触发重新执行，已清理中断状态。' : '服务重启后自动接管恢复，已清理中断任务。';
-      const evReason = humanInitiated ? '用户重跑，释放事件占用' : '已清理中断任务，释放事件占用';
-      clearSupersededHumanCheckTasks(this.deps.taskRepo, ws.slug, supersedeIds, reason, (id) => this.deps.events?.resolveByTask(id, 'queued', evReason));
+    if (explicitSupersedeIds.length && this.deps.taskRepo) {
+      clearSupersededHumanCheckTasks(this.deps.taskRepo, ws.slug, explicitSupersedeIds, '服务重启后自动接管恢复，已清理中断任务。', (id) => this.deps.events?.resolveByTask(id, 'queued', '已清理中断任务，释放事件占用'));
     }
     this.monitorBridge.router?.onTaskDispatched(task);
     if (!reconcileRecovery && (ws.waitFor || ws.waitReason)) transitionWorkstreamWait(this.deps.workstreams, ws.slug, { type: 'trigger_started', hasWakeup: Boolean(ws.nextWakeup) });
-    if (opts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
-    if (opts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
+    if (effectiveOpts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
+    if (effectiveOpts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
     if (circuit && !reconcileRecovery) this.deps.schedule.clearCircuit(ws.slug);
-    this.deps.activity?.recordTrigger(ws.slug, opts.source, summary, task.id);
+    this.deps.activity?.recordTrigger(ws.slug, effectiveOpts.source, summary, task.id);
     return { accepted: true, task };
   }
 

@@ -177,8 +177,22 @@ test('P1: manual triggerStep dispatches before cancelling and keeps needs_human_
       assert.equal(h.store.tasks.getById(orig.id).humanCheckReason, 'approval_interrupted');
 
       failDispatch = false;
-      const ok = h.runtime.triggerStep('manual-ops', { source: 'user', actor: 'user', summary: 'Retry step ok' });
-      assert.equal(ok.accepted, true);
+      const firstRetry = h.runtime.triggerStep('manual-ops', { source: 'user', actor: 'user', summary: 'Retry step fail' });
+      assert.equal(firstRetry.accepted, true);
+      assert.equal(JSON.parse(firstRetry.task.payloadJson).supersedesTaskId, orig.id);
+      assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check');
+      h.store.tasks.claim(firstRetry.task);
+      h.store.tasks.finish({ taskId: firstRetry.task.id, scopeId: 'ws:manual-ops', status: 'failed', summary: 'boom', finishedAt: new Date().toISOString() });
+      assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check');
+
+      const secondRetry = h.runtime.triggerStep('manual-ops', { source: 'user', actor: 'user', summary: 'Retry step ok' });
+      assert.equal(secondRetry.accepted, true);
+      assert.equal(JSON.parse(secondRetry.task.payloadJson).supersedesTaskId, orig.id);
+      h.store.tasks.claim(secondRetry.task);
+      const doneAt = new Date().toISOString();
+      h.store.tasks.finish({ taskId: secondRetry.task.id, scopeId: 'ws:manual-ops', status: 'done', summary: 'recovered', finishedAt: doneAt });
+      h.bus.emit('task.completed', { receipt: { taskId: secondRetry.task.id, scopeId: 'ws:manual-ops', status: 'done', summary: 'recovered', finishedAt: doneAt } });
+      await Promise.resolve();
       assert.equal(h.store.tasks.getById(orig.id).status, 'cancelled');
     } finally { h.close(); }
   });

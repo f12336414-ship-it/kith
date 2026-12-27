@@ -74,19 +74,28 @@ export class ChatContextManager implements ContextLookupPort {
     return this.deps.messageRepo.getScopeContext?.(normalizeScopeId(rawScopeId ?? this.activeScopeId)) ?? null;
   }
 
-  resolveTurnScope(requestedScopeId: string | undefined, userText: string): { scopeId: string; softSplit: boolean } {
+  private turnSupersedesCompactedConstraint(scopeId: string, userText: string): boolean {
+    const saved = this.deps.messageRepo.getScopeContext?.(scopeId)?.constraints ?? [];
+    if (saved.length === 0) return false;
+    const probe: ChatMessage = { id: '__pending_turn__', sessionId: '', scopeId, role: 'user', content: userText, createdAt: new Date().toISOString() };
+    const { supersededIds, evictedBodies } = filterActiveConstraints(saved, [probe]);
+    return supersededIds.size > 0 || evictedBodies.size > 0;
+  }
+
+  resolveTurnScope(requestedScopeId: string | undefined, userText: string): { scopeId: string; softSplit: boolean; resetWarm: boolean } {
     const scopeId = normalizeScopeId(requestedScopeId ?? this.activeScopeId);
-    if (scopeId !== DEFAULT_CHAT_SCOPE) return { scopeId, softSplit: false };
+    const constraintReset = this.turnSupersedesCompactedConstraint(scopeId, userText);
+    if (scopeId !== DEFAULT_CHAT_SCOPE) return { scopeId, softSplit: false, resetWarm: constraintReset };
 
     const latest = this.deps.messageRepo.listRecent(1, DEFAULT_CHAT_SCOPE)[0];
-    if (!latest) return { scopeId, softSplit: false };
+    if (!latest) return { scopeId, softSplit: false, resetWarm: constraintReset };
 
     const lastMs = Date.parse(latest.createdAt);
     if (Number.isFinite(lastMs) && Date.now() - lastMs >= IDLE_SOFT_SPLIT_MS && !isShortContinuationCue(userText)) {
       this.startNewTopic(DEFAULT_CHAT_SCOPE);
-      return { scopeId, softSplit: true };
+      return { scopeId, softSplit: true, resetWarm: true };
     }
-    return { scopeId, softSplit: false };
+    return { scopeId, softSplit: false, resetWarm: constraintReset };
   }
 
   getHistory(limit = 50, rawScopeId?: string): ChatMessage[] {
@@ -108,11 +117,17 @@ export class ChatContextManager implements ContextLookupPort {
         : '## Active Scope: 总对话 (main)\n- 说明: 处理日常对话、一次性提问与全局调度。需要跨工作查旧对话请先指定目标工作。';
 
     const overview = slug ? '' : this.deps.workstreams?.formatActiveSummary();
-    const filtered = filterActiveConstraints(ctxState.constraints ?? [], rawHistory);
-    const cleanSummary = stripSupersededSummaryLines(ctxState.summaryText, filtered.supersededIds, filtered.evictedBodies);
+    const currentMsg = excludeMsgId
+      ? (this.deps.messageRepo.getById?.(excludeMsgId)
+        ?? (queryHint?.trim() ? { id: excludeMsgId, sessionId: '', scopeId: cleanScope, role: 'user' as const, content: queryHint.trim(), createdAt: new Date().toISOString() } : undefined))
+      : undefined;
+    const evalHistory = currentMsg ? [...rawHistory, currentMsg] : rawHistory;
+    const merged = ctxState.constraints?.length ? mergeActiveConstraints(ctxState.constraints, evalHistory) : null;
+    const supersededIds = new Set(merged?.supersededMessageIds ?? []);
+    const cleanSummary = stripSupersededSummaryLines(ctxState.summaryText, supersededIds, merged?.evictedBodies);
     return {
       scopeHeader,
-      scopeConstraints: filtered.constraints.length > 0 ? filtered.constraints : undefined,
+      scopeConstraints: merged && merged.constraints.length > 0 ? merged.constraints : undefined,
       scopeSummary: cleanSummary || undefined,
       queryHint: queryHint?.trim() || undefined,
       recentConversation: selected,
@@ -120,14 +135,13 @@ export class ChatContextManager implements ContextLookupPort {
     };
   }
 
-  getActiveScopeConstraints(scopeId: string, excludeMsgId?: string): string[] {
+  getActiveScopeConstraints(scopeId: string): string[] {
     const cleanScope = normalizeScopeId(scopeId);
     const state = this.deps.messageRepo.getScopeContext?.(cleanScope);
     const saved = state?.constraints ?? [];
     if (saved.length === 0) return [];
     const page = this.deps.messageRepo.contextPage(cleanScope, state?.summaryUpToMsgId, state?.windowStartAt);
-    const rawHistory = excludeMsgId ? page.filter((m) => m.id !== excludeMsgId) : page;
-    return filterActiveConstraints(saved, rawHistory).constraints;
+    return mergeActiveConstraints(saved, page).constraints;
   }
 
   startNewTopic(rawScopeId = DEFAULT_CHAT_SCOPE): { scopeId: string; windowStartAt: string } {

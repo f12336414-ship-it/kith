@@ -12,7 +12,7 @@ import type {
 import type { PersonaSettings } from '../../contracts/settings-types.js';
 import type { AcpMcpServerConfig, CapabilityDescriptor, ChatMessage, ContextSlotConfig, PermissionDecision, PermissionRequest } from '../../contracts/types.js';
 import { DEFAULT_CONTEXT_SLOTS, shouldRotateSession } from '../../kernel/context-budget.js';
-import { prioritizeActiveTasks } from '../../kernel/context-priority.js';
+import { prioritizeActiveTasks, selectVisibleActiveTasks } from '../../kernel/context-priority.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 import { classifyChatEffort } from '../../kernel/effort-router.js';
 import { persistChatAttachments, sanitizeChatAttachments } from './chat-attachments.js';
@@ -133,7 +133,7 @@ export class ChatLane {
       if (epoch !== this.cancelEpoch) throw new Error('Chat cancelled');
       const prior = requestId && this.deps.messageRepo.getById?.(assistantMsgId);
       if (prior && prior.scopeId === scopeId) return (prior.artifactPath && this.deps.maintenance.readArtifact(prior.artifactPath)) || prior.content;
-      if (!options.systemTrigger && this.ctxMgr.resolveTurnScope(scopeId, cleanInput).softSplit) await this.pool.resetScope(scopeId);
+      if (!options.systemTrigger && this.ctxMgr.resolveTurnScope(scopeId, cleanInput).resetWarm) await this.pool.resetScope(scopeId);
       return this.executeTurn({ ...options, userMsgId, assistantMsgId, scopeId, cleanInput, attachments, epoch });
     });
     this.turnQueue = job.catch(() => undefined);
@@ -185,7 +185,7 @@ export class ChatLane {
       const wsSlug = parseWorkstreamScopeSlug(scopeId);
       const isSmallTalk = !systemTrigger && shouldAutoRecallForChat(cleanInput, { isWarmSession: false }).reason === 'small_talk_or_ack';
       const activeTasks = prioritizeActiveTasks(this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId));
-      const shownTaskIds = activeTasks.slice(0, entry.seeded ? 8 : 12).map((t) => t.id);
+      const shownTaskIds = selectVisibleActiveTasks(activeTasks, { seeded: entry.seeded, coreMemoryTokens: this.slots.coreMemoryTokens, coreMemory: (this.deps.isMemoryServiceEnabled ? this.deps.isMemoryServiceEnabled() : Boolean(this.deps.memoryRecall || this.deps.memoryDelegation)) ? undefined : this.deps.memory.readCore() }).map((t) => t.id);
       const recallPromise = !systemTrigger && this.deps.memoryRecall
         ? this.deps.memoryRecall.recallForChatTurn({ scopeId, sessionId: entry.handle.sessionId, query: cleanInput, isWarmSession: entry.hasSubstantiveContext, isAcpEngine: engine.startsWith('acp:'), excludeTaskIds: shownTaskIds, workId: wsSlug ? this.deps.resolveWorkId?.(wsSlug) : undefined }).catch(() => null)
         : Promise.resolve(null);

@@ -157,11 +157,10 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
   entry: WarmSessionEntry, userMsgId: string, cleanInput: string, activeTasks: ReturnType<TaskQueryPort['listActiveTasks']>, dynCaps: CapabilityDescriptor[],
   recalledMemory?: string | null) {
   const persona = deps.getPersona?.();
-  const memBlock = recalledMemory?.trim() ? `${recalledMemory.trim()}\n\n` : '';
   if (!entry.seeded) {
     for (const c of dynCaps) entry.lastCapSummaries.set(c.id, digestCapability(c.summary));
     const promptBundle = deps.prompts?.load();
-    const scopeData = ctxMgr.buildScopeBootstrapData(entry.scopeId, userMsgId, cleanInput);
+    const { scopeConstraints, ...staticScopeData } = ctxMgr.buildScopeBootstrapData(entry.scopeId, userMsgId, cleanInput);
     const memoryServiceEnabled = deps.isMemoryServiceEnabled
       ? deps.isMemoryServiceEnabled()
       : Boolean(deps.memoryRecall || deps.memoryDelegation);
@@ -170,13 +169,16 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
       ...(memoryServiceEnabled ? {} : { coreMemory: deps.memory.readCore() }),
       activeTasks, capabilities: [...(deps.baseCapabilities ?? []), ...dynCaps], lessons: deps.memory.listLessons()
         .filter((l) => !l.supersededBy && l.status !== 'retired' && ['general', entry.scopeId, parseWorkstreamScopeSlug(entry.scopeId)].includes(l.scope)),
-      ...scopeData, slots, persona,
+      ...staticScopeData, slots, persona,
     });
     entry.seeded = true;
+    const coldConstraintBlock = formatScopeConstraintsSection(scopeConstraints, cleanInput, 500);
+    const ephemeralPrefix = [coldConstraintBlock, recalledMemory?.trim()].filter(Boolean).join('\n\n');
+    const prefixBlock = ephemeralPrefix ? `${ephemeralPrefix}\n\n` : '';
     const turnEnv = buildTurnEnvelope(cleanInput, [], persona);
-    return { payload: `${bootstrap}\n\n---\n\n${memBlock}User: ${turnEnv}`, historyPayload: `${bootstrap}\n\n---\n\nUser: ${turnEnv}`, isBootstrap: true };
+    return { payload: `${bootstrap}\n\n---\n\n${prefixBlock}User: ${turnEnv}`, historyPayload: `${bootstrap}\n\n---\n\nUser: ${turnEnv}`, isBootstrap: true };
   }
-  const warmConstraints = ctxMgr.getActiveScopeConstraints(entry.scopeId, userMsgId);
+  const warmConstraints = ctxMgr.getActiveScopeConstraints(entry.scopeId);
   const warmConstraintBlock = formatScopeConstraintsSection(warmConstraints, cleanInput, 500);
   const ephemeralPrefix = [warmConstraintBlock, recalledMemory?.trim()].filter(Boolean).join('\n\n');
   const prefixBlock = ephemeralPrefix ? `${ephemeralPrefix}\n\n` : '';

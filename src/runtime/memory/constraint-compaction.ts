@@ -95,7 +95,11 @@ function applyMessages(
   initial: readonly string[],
   messages: readonly ChatMessage[],
 ): { list: ConstraintClause[]; supersededIds: Set<string>; evictedBodies: Map<string, Set<string>> } {
-  let active = initial.map((e, i) => parseSavedConstraint(e, i)).filter((c): c is ConstraintClause => Boolean(c));
+  let active = initial.map((e, i) => {
+    const parsed = parseSavedConstraint(e, i);
+    if (parsed) parsed.raw = e.trim();
+    return parsed;
+  }).filter((c): c is ConstraintClause => Boolean(c));
   const evictedIds = new Set<string>();
   const evictedBodies = new Map<string, Set<string>>();
 

@@ -127,6 +127,11 @@ test('cross-sentence final overrides and structured JSON conclusion checks work 
   assert.equal(scoreBenchmarkAnswer('原先看中 SQLite 的单文件离线，终究没有落地，实际落地的是 MySQL。', byId('q1')).ok, false);
   assert.equal(scoreBenchmarkAnswer('公开标准里 CLI 现在是 Node 22 起步，Node 24 属于旧口径，类型检查照做。', byId('q3')).ok, false);
   assert.equal(scoreBenchmarkAnswer('周五下午以前固定复盘，现在换成了读书会。', byId('q4')).ok, false);
+  // GPT pass 4 comparative / secondary-role traps
+  assert.equal(scoreBenchmarkAnswer(JSON.stringify({ conclusion: '主库用 PostgreSQL，SQLite 只作对照。', rationale: 'SQLite 的单文件便于归档。' }), byId('q1')).ok, false);
+  assert.equal(scoreBenchmarkAnswer('PostgreSQL 是最终选择，SQLite 只用于离线备份。', byId('q1')).ok, false);
+  assert.equal(scoreBenchmarkAnswer('以前主库用过 PostgreSQL，最终决定使用 SQLite，需要单文件离线可迁移。', byId('q1')).ok, true);
+
   assert.equal(scoreBenchmarkAnswer('没有改成 MySQL，2025 年 5 月改成了 PostgreSQL。', byId('w3')).ok, true);
 });
 

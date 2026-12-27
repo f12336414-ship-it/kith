@@ -1,4 +1,5 @@
-import { prioritizeActiveTasks } from './context-priority.js';
+import { estimateTokenCount, formatActiveTaskLine, prioritizeActiveTasks, selectVisibleActiveTasks } from './context-priority.js';
+export { estimateTokenCount };
 import type { PersonaSettings } from '../contracts/settings-types.js';
 import type { CapabilityDescriptor, ChatMessage, ContextSlotConfig, LessonRecord, TaskRecord } from '../contracts/types.js';
 
@@ -12,19 +13,6 @@ export const DEFAULT_CONTEXT_SLOTS: ContextSlotConfig = {
   compactTriggerChars: 16_000,
   singleMsgFoldChars: 1000,
 };
-
-const CJK_OR_FULLWIDTH_RE = /[\u3000-\u303F\u3400-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
-
-export function estimateTokenCount(text: string): number {
-  if (!text) return 0;
-  let cjkCount = 0;
-  let otherCount = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    if (CJK_OR_FULLWIDTH_RE.test(text[i])) cjkCount += 1;
-    else otherCount += 1;
-  }
-  return Math.ceil(cjkCount * 1.5 + otherCount * 0.25);
-}
 
 const FALLBACK_IDENTITY = [
   'You are Kith: a single continuous, long-term AI partner—never a mirror or multi-bot router.',
@@ -196,9 +184,16 @@ export function buildPartnerBootstrapPrompt(options: {
   const slots = options.slots ?? DEFAULT_CONTEXT_SLOTS;
   const identity = truncateToTokenBudget(options.identity?.trim() || FALLBACK_IDENTITY, slots.identityTokens);
 
-  const taskLines = options.activeTasks.length
-    ? prioritizeActiveTasks(options.activeTasks).slice(0, 12).map((t) => `- [${t.id} | ${t.queueProfile} | ${t.status}] ${t.title}`)
-    : ['- (none)'];
+  const visibleTasks = selectVisibleActiveTasks(options.activeTasks, {
+    seeded: false,
+    coreMemoryTokens: slots.coreMemoryTokens,
+    coreMemory: options.coreMemory,
+  });
+  const taskLines = visibleTasks.length
+    ? visibleTasks.map(formatActiveTaskLine)
+    : options.activeTasks.length
+      ? ['- (omitted due to core memory token budget; use recall/task list)']
+      : ['- (none)'];
 
   const coreText = options.coreMemory !== undefined
     ? `## Core Memory\n${options.coreMemory.trim() || '(empty)'}\n\n## Active Tasks\n${taskLines.join('\n')}`

@@ -11,6 +11,12 @@ import { readStep } from './workstream-protocol.js';
 import { pendingScopeActions } from './workstream-recovery.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 import type { WorkstreamService } from './workstream-service.js';
+import {
+  clearSupersededHumanCheckTasks,
+  hasRemainingHumanCheck,
+  isWorkstreamLoopTask,
+  readSupersedesTaskId,
+} from './workstream-human-check.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 
 function readOriginScopeId(task: TaskRecord): string | undefined {
@@ -127,50 +133,6 @@ function readCheckpointDetail(task: TaskRecord): string {
   return task.checkpointJson.trim().slice(0, 180);
 }
 
-function readSupersedesTaskId(task: TaskRecord): string | undefined {
-  try {
-    const parsed = JSON.parse(task.payloadJson) as { supersedesTaskId?: unknown; trigger?: { supersedesTaskId?: unknown } };
-    const raw = typeof parsed.supersedesTaskId === 'string' ? parsed.supersedesTaskId : parsed.trigger?.supersedesTaskId;
-    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
-  } catch { return undefined; }
-}
-
-function hasRemainingHumanCheck(taskRepo: Pick<TaskRepo, 'listActive'>, slug: string): boolean {
-  return taskRepo.listActive().some((t) =>
-    t.status === 'needs_human_check' && (readStep(t.payloadJson).slug || parseWorkstreamScopeSlug(t.scopeId)) === slug
-  );
-}
-
-export const isWorkstreamLoopTask = (t: TaskRecord): boolean => t.kind === 'workstream-step' || t.kind === 'workstream-reconcile';
-
-export function listWorkstreamHumanCheckIds(taskRepo: Pick<TaskRepo, 'listActive'>, slug: string): string[] {
-  return taskRepo.listActive()
-    .filter((t) => t.status === 'needs_human_check' && isWorkstreamLoopTask(t)
-      && (readStep(t.payloadJson).slug || parseWorkstreamScopeSlug(t.scopeId)) === slug)
-    .map((t) => t.id);
-}
-
-export function clearSupersededHumanCheckTasks(
-  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>,
-  slug: string,
-  taskIds: readonly string[],
-  reason: string,
-  onCancelledTask?: (taskId: string) => void,
-): number {
-  const allow = new Set(taskIds);
-  const now = new Date().toISOString();
-  let count = 0;
-  for (const task of taskRepo.listActive()) {
-    if (task.status !== 'needs_human_check' || !allow.has(task.id)) continue;
-    const taskSlug = readStep(task.payloadJson).slug || parseWorkstreamScopeSlug(task.scopeId);
-    if (taskSlug !== slug) continue;
-    taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({ taskId: task.id, status: 'cancelled', summary: reason, finishedAt: now }));
-    onCancelledTask?.(task.id);
-    count += 1;
-  }
-  return count;
-}
-
 export function recoverInterruptedWorkstreams(deps: {
   taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>;
   workstreams: WorkstreamService;
@@ -209,23 +171,24 @@ export function recoverInterruptedWorkstreams(deps: {
   for (const meta of deps.workstreams.automaticTargets()) {
     if (liveSlugs.has(meta.slug)) continue;
     const ws = deps.workstreams.getWorkstream(meta.slug);
-    const latest = ws?.recentRuns[0];
-    if (!ws || ws.status !== 'active' || latest?.status !== 'done') continue;
-    if (latest.receipt?.platformIssues?.length || pendingScopeActions(deps.actionRepo, ws.slug, activeTasks).length > 0) continue;
-    const staleList = staleBySlug.get(meta.slug) ?? [];
-    const targetId = readSupersedesTaskId(latest);
-    if (targetId && staleList.some((t) => t.id === targetId)) {
-      const targetTask = staleList.find((t) => t.id === targetId)!;
+    if (!ws || ws.status !== 'active' || pendingScopeActions(deps.actionRepo, ws.slug, activeTasks).length > 0) continue;
+    let staleList = staleBySlug.get(meta.slug) ?? [];
+    for (const run of ws.recentRuns) {
+      if (run.status !== 'done' || run.receipt?.platformIssues?.length) continue;
+      const targetId = readSupersedesTaskId(run);
+      const targetTask = targetId ? staleList.find((t) => t.id === targetId) : undefined;
+      if (!targetId || !targetTask) continue;
       const count = clearSupersededHumanCheckTasks(deps.taskRepo, ws.slug, [targetId], '启动核对发现显式接替任务已完成，已收口原中断任务。', deps.onCancelledTask);
       if (count > 0) {
-        notifyCrossScopeSuperseded(deps, ws, latest, [targetTask]);
-        const remaining = staleList.filter((t) => t.id !== targetId);
-        if (remaining.length) staleBySlug.set(meta.slug, remaining); else staleBySlug.delete(meta.slug);
+        notifyCrossScopeSuperseded(deps, ws, run, [targetTask]);
+        staleList = staleList.filter((t) => t.id !== targetId);
+        if (staleList.length) staleBySlug.set(meta.slug, staleList); else staleBySlug.delete(meta.slug);
         if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
       }
     }
+    const latest = ws.recentRuns[0];
     const freshWs = deps.workstreams.getWorkstream(ws.slug) ?? ws;
-    if (freshWs.waitFor === 'user' && !freshWs.waitReason?.includes('定时未登记') && latest.kind !== 'workstream-step' && latest.kind !== 'system-sandbox' && !hasRemainingHumanCheck(deps.taskRepo, ws.slug)) {
+    if (latest?.status === 'done' && !latest.receipt?.platformIssues?.length && freshWs.waitFor === 'user' && !freshWs.waitReason?.includes('定时未登记') && latest.kind !== 'workstream-step' && latest.kind !== 'system-sandbox' && !hasRemainingHumanCheck(deps.taskRepo, ws.slug)) {
       transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'user_wait_resolved', ws: freshWs });
       deps.activity?.recordRecovery(ws.slug, '启动核对发现工位后续任务已完成且无待核对任务，自动解除历史等待确认状态', 'ok', latest.id);
       if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
