@@ -415,7 +415,8 @@ test('Audit #9, #10, #11, #12: 10+ constraints across compactions, HN gaps/budge
       }
       const cState = e.store.messages.getScopeContext('main');
       assert.equal(cState.constraints.length, 10);
-      assert.ok(ctx.buildScopeBootstrapData('main').scopeSummary.includes(earlyRule));
+      const boot = ctx.buildScopeBootstrapData('main');
+      assert.ok((boot.scopeConstraints ?? []).some((c) => c.includes(earlyRule)));
 
       // #10a: HN all-fail persists gap 105 and next poll recovers 105!
       const cfg = { key: 'hn_news', source: 'hackernews', maxItems: 2, enabled: true, query: 'newstories' };

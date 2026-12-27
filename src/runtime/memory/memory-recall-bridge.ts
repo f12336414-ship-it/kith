@@ -13,8 +13,8 @@ import {
   type SessionInjectState,
 } from './memory-recall-format.js';
 import {
-  extractTopicWithoutRelativeDate, isContinuationQuery, mergeTaskAndRecallBlocks,
-  prepareOpenTasksSection, prioritizeItemsInWindow, resolveRelativeDateWindow,
+  extractTopicWithoutRelativeDate, filterItemsInWindow, isContinuationQuery, mergeTaskAndRecallBlocks,
+  openTaskKey, prepareOpenTasksSection, resolveRelativeDateWindow,
   shouldPreferTemporalWindow, timelineToRecallResponse,
   type OpenTaskSummary, type TimelineEventLike,
 } from './recall-continuation.js';
@@ -23,14 +23,9 @@ import { shouldAutoRecallForChat } from './recall-entry-gate.js';
 export { MEMORY_REFERENCE_HEADER, type RecallItemLike, type RecallResponseLike };
 
 export interface RecallQueryInput {
-  query: string;
-  workHint?: string;
-  limit?: number;
-  maxChars?: number;
-  includePlaybookHistory?: boolean;
-  callerScopeId?: string;
-  sidecarBudgetMs?: number;
-  auth?: MemoryServiceClientAuth;
+  query: string; workHint?: string; occurredFrom?: string; occurredTo?: string;
+  limit?: number; maxChars?: number; includePlaybookHistory?: boolean;
+  callerScopeId?: string; sidecarBudgetMs?: number; auth?: MemoryServiceClientAuth;
 }
 
 export interface TimelineQueryInput {
@@ -171,7 +166,14 @@ export class MemoryRecallBridge {
     if (req.scopeId === 'ws:discovery') return null;
     const query = req.query.trim();
     if (!query) return null;
-    if (!shouldAutoRecallForChat(query, { isWarmSession: req.isWarmSession }).allow) {
+    const gate = shouldAutoRecallForChat(query, { isWarmSession: req.isWarmSession });
+    const isCont = isContinuationQuery(query);
+    const excludeSet = req.excludeTaskIds?.length ? new Set(req.excludeTaskIds) : null;
+    const trackAcp = Boolean(req.isAcpEngine);
+    const prevState = trackAcp ? this.sessions.get(req.sessionId) : undefined;
+    const openTasks = isCont ? (this.listOpenTasks?.(req.scopeId) ?? []).filter((t) => !excludeSet?.has(t.id)) : [];
+    const hasUninjectedTask = openTasks.some((t) => !prevState?.injectedKeys.has(openTaskKey(t)));
+    if (!gate.allow && !(gate.reason === 'warm_control' && isCont && hasUninjectedTask)) {
       this.skippedGateCount += 1;
       return null;
     }
@@ -183,43 +185,41 @@ export class MemoryRecallBridge {
     const workHint = workHintFrom(req.scopeId, req.workId);
     const now = this.now();
     const relWin = resolveRelativeDateWindow(query, now);
-    const isCont = isContinuationQuery(query);
-    const excludeSet = req.excludeTaskIds?.length ? new Set(req.excludeTaskIds) : null;
-    const openTasks = isCont
-      ? (this.listOpenTasks?.(req.scopeId) ?? []).filter((t) => !excludeSet?.has(t.id))
-      : [];
     const preferTemporal = shouldPreferTemporalWindow(query, now);
-
     const fetchTimeline = (fromIso: string, toIso: string) => (this.client.timeline
       ? runWithTimeout((signal) => this.client.timeline!({
           workHint, fromIso, toIso, order: 'desc', limit: settings.maxItemsPerTurn,
           callerScopeId: req.scopeId, ...(auth ? { auth } : {}),
         }, { signal, ...(auth ? { auth } : {}) }), timeoutMs)
       : Promise.resolve(null));
+    const callRecall = (q: string, win: typeof relWin) => runWithTimeout(
+      (signal) => this.client.recall({
+        query: q, workHint, ...(win ? { occurredFrom: win.fromIso, occurredTo: win.toIso } : {}),
+        limit: settings.maxItemsPerTurn, maxChars: settings.maxCharsPerTurn,
+        callerScopeId: req.scopeId, sidecarBudgetMs, ...(auth ? { auth } : {}),
+      }, { signal, ...(auth ? { auth } : {}) }),
+      timeoutMs,
+    );
 
     let response: RecallResponseLike | null = null;
-    if (preferTemporal && relWin && this.client.timeline) {
-      const tl = await fetchTimeline(relWin.fromIso, relWin.toIso);
-      response = tl ? timelineToRecallResponse(tl.events, settings.maxItemsPerTurn) : null;
+    if (preferTemporal && relWin) {
+      response = await callRecall('', relWin);
+      if (response) response = { ...response, items: filterItemsInWindow(response.items, relWin) };
+      else if (this.client.timeline) {
+        const tl = await fetchTimeline(relWin.fromIso, relWin.toIso);
+        response = tl ? timelineToRecallResponse(tl.events, settings.maxItemsPerTurn) : null;
+      }
     } else {
       const recallQuery = relWin ? (extractTopicWithoutRelativeDate(query) || query) : query;
-      const recallLimit = relWin ? Math.max(settings.maxItemsPerTurn * 2, 10) : settings.maxItemsPerTurn;
-      response = await runWithTimeout(
-        (signal) => this.client.recall({
-          query: recallQuery, workHint, limit: recallLimit, maxChars: settings.maxCharsPerTurn,
-          callerScopeId: req.scopeId, sidecarBudgetMs, ...(auth ? { auth } : {}),
-        }, { signal, ...(auth ? { auth } : {}) }),
-        timeoutMs,
-      );
-      if (response && relWin && response.items.length > 0) response = { ...response, items: prioritizeItemsInWindow(response.items, relWin) };
-      if (response && response.items.length === 0 && (relWin || (isCont && !req.isWarmSession)) && this.client.timeline) {
-        const tl = await fetchTimeline(relWin?.fromIso ?? new Date(now.getTime() - 7 * 86_400_000).toISOString(), relWin?.toIso ?? now.toISOString());
+      response = await callRecall(recallQuery, relWin);
+      if (response && relWin) response = { ...response, items: filterItemsInWindow(response.items, relWin) };
+      else if (response && response.items.length === 0 && isCont && !req.isWarmSession && this.client.timeline) {
+        const tl = await fetchTimeline(new Date(now.getTime() - 7 * 86_400_000).toISOString(), now.toISOString());
         if (tl && tl.events.length > 0) response = { ...response, items: timelineToRecallResponse(tl.events, settings.maxItemsPerTurn).items };
       }
     }
     if (this.cacheGeneration !== startGen) return null;
 
-    const trackAcp = Boolean(req.isAcpEngine);
     const state = trackAcp ? this.ensureSession(req.sessionId) : undefined;
     const remainingBudget = state ? Math.max(0, settings.acpCumulativeMaxChars - state.totalChars) : settings.maxCharsPerTurn;
     const constraintPreview = response?.activeConstraints?.length

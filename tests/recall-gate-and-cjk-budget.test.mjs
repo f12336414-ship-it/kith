@@ -94,7 +94,7 @@ test('MemoryRecallBridge skips small-talk/warm-control RPCs and surfaces open ta
   // Small-talk with modal particles & warm "继续" skip RPC
   assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 's1', query: '你好呀' }), null);
   assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 's1', query: '谢谢啦' }), null);
-  assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 's1', query: '继续', isWarmSession: true }), null);
+  assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 's1', query: '继续', isWarmSession: true, excludeTaskIds: ['task_open_1'] }), null);
   assert.equal(rpcCount, 0);
   assert.equal(bridge.getSkippedGateCount(), 3);
 

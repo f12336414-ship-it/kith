@@ -26,6 +26,7 @@ export interface WorkstreamTriggerOptions {
   recoveryMode?: RecoveryMode;
   halfOpenAttempt?: number;
   supersedeHumanCheckTaskIds?: string[];
+  supersedesTaskId?: string;
 }
 
 const SOURCE_PRIORITY: Record<WorkstreamTriggerSource, EventPriority> = {

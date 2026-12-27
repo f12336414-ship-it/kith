@@ -113,9 +113,15 @@ test('workstream startup recovery preserves needs_human_check when redispatch fa
         if (input.project === 'fail-ws') throw new Error('model unavailable');
         return origDispatch(input, once, trusted);
       };
+      const origWarn = console.warn;
+      const warns = [];
+      console.warn = (...args) => warns.push(args.join(' '));
       try {
-        assert.throws(() => rt.recoverInterruptedOnStartup(), /model unavailable/);
+        const recFail = rt.recoverInterruptedOnStartup();
+        assert.deepEqual(recFail, []);
+        assert.ok(warns.some((w) => w.includes('fail-ws') && w.includes('model unavailable')));
       } finally {
+        console.warn = origWarn;
         tasks.dispatchTask = origDispatch;
       }
       assert.equal(storage.tasks.getById(tFail.id)?.status, 'needs_human_check');

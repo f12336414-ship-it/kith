@@ -79,6 +79,7 @@ export function maybeBuildEpochMismatchError(
 
 export function buildRecallArgs(input: {
   query: string; workHint?: string; asOf?: string; knownAt?: string;
+  occurredFrom?: string; occurredTo?: string;
   limit?: number; maxChars?: number; includePlaybookHistory?: boolean; sidecarBudgetMs?: number;
 }): Record<string, unknown> {
   return {
@@ -86,6 +87,8 @@ export function buildRecallArgs(input: {
     ...(input.workHint ? { work_hint: input.workHint } : {}),
     ...(input.asOf ? { as_of: input.asOf } : {}),
     ...(input.knownAt ? { known_at: input.knownAt } : {}),
+    ...(input.occurredFrom ? { occurred_from: input.occurredFrom } : {}),
+    ...(input.occurredTo ? { occurred_to: input.occurredTo } : {}),
     ...(input.limit !== undefined ? { limit: input.limit } : {}),
     ...(input.maxChars !== undefined ? { max_chars: input.maxChars } : {}),
     ...(input.includePlaybookHistory ? { include_playbook_history: true } : {}),

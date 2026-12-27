@@ -147,6 +147,34 @@ function formatRecentConversationSection(messages: readonly ChatMessage[]): stri
   return `## Recent Conversation (Verbatim Window)\n${lines.join('\n')}`;
 }
 
+function extractHintTokens(query: string): string[] {
+  const lower = query.toLowerCase();
+  const tokens = new Set<string>(lower.match(/[a-z0-9_]{2,}/g) ?? []);
+  for (const run of lower.match(/[\u4e00-\u9fff]+/g) ?? []) {
+    if (run.length === 1 && tokens.size === 0) tokens.add(run);
+    for (let i = 0; i < run.length - 1; i += 1) tokens.add(run.slice(i, i + 2));
+  }
+  return [...tokens];
+}
+
+function formatScopeConstraintsSection(constraints: readonly string[] | undefined, queryHint: string | undefined, maxTokens = 500): string | null {
+  const clean = (constraints ?? []).map((c) => c.trim()).filter(Boolean);
+  if (clean.length === 0) return null;
+  const tokens = queryHint?.trim() ? extractHintTokens(queryHint) : [];
+  const ranked = clean.map((text, idx) => {
+    const hay = text.toLowerCase();
+    const score = tokens.reduce((n, tok) => n + (hay.includes(tok) ? 1 : 0), 0);
+    return { text, idx, score };
+  }).sort((a, b) => (b.score - a.score) || (b.idx - a.idx));
+  const header = '## Active Scope Constraints (Highest Priority)';
+  const lines: string[] = [header];
+  for (const item of ranked) {
+    const next = [...lines, item.text].join('\n');
+    if (estimateTokenCount(next) <= maxTokens) lines.push(item.text);
+  }
+  return lines.length > 1 ? lines.join('\n') : truncateToTokenBudget(`${header}\n${ranked[0].text}`, maxTokens);
+}
+
 export function buildPartnerBootstrapPrompt(options: {
   identity?: string;
   workflows?: string;
@@ -156,7 +184,9 @@ export function buildPartnerBootstrapPrompt(options: {
   lessons?: LessonRecord[];
   handoffSummary?: string;
   scopeHeader?: string;
+  scopeConstraints?: string[];
   scopeSummary?: string;
+  queryHint?: string;
   recentConversation?: ChatMessage[];
   recentScopesIndex?: string;
   slots?: ContextSlotConfig;
@@ -194,6 +224,8 @@ export function buildPartnerBootstrapPrompt(options: {
   if (options.scopeHeader?.trim()) {
     sections.push(truncateToTokenBudget(options.scopeHeader.trim(), 900));
   }
+  const constraintsBlock = formatScopeConstraintsSection(options.scopeConstraints, options.queryHint, 500);
+  if (constraintsBlock) sections.push(constraintsBlock);
   if (options.scopeSummary?.trim()) {
     sections.push(
       `## Earlier Scope Context Summary (Background Only; Core Memory & Workstream take precedence)\n${truncateToTokenBudget(options.scopeSummary.trim(), 900)}`

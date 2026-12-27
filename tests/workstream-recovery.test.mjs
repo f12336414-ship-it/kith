@@ -585,14 +585,18 @@ test('Autonomy full upgrade, non-step user task completion, and startup reconcil
       await delay(20);
       assert.equal(h.workstreams.getWorkstream('douyin-ops').waitFor, 'user');
 
-      // 3. Startup recovery self-heals waitFor='user' + older needs_human_check when recentRuns[0] is a newer clean done non-workstream-step task.
+      // 3. Startup recovery preserves approval_interrupted on unrelated research completion, while healing same-kind crash_interrupted and clearing waitFor='user'.
       const legacyWsSlug = 'startup-heal';
       h.workstreams.createWorkstream({ slug: legacyWsSlug, title: 'Heal', autonomy: 'full', platforms: ['抖音'] });
       h.workstreams.updateWorkstream(legacyWsSlug, { waitFor: 'user', waitReason: '历史 draft 请示' });
-      const legacyStale = h.tasks.dispatchTask({
+      const legacyApproval = h.tasks.dispatchTask({
         kind: 'social-interact', title: '旧中断评论', project: legacyWsSlug, sideEffect: true, payload: { project: legacyWsSlug },
       }, undefined, { origin: 'user_chat' }).task;
-      h.store.tasks.updateStatus(legacyStale.id, 'needs_human_check', undefined, 'approval_interrupted');
+      h.store.tasks.updateStatus(legacyApproval.id, 'needs_human_check', undefined, 'approval_interrupted');
+      const legacySameKind = h.tasks.dispatchTask({
+        kind: 'research', title: '旧中断研究', project: legacyWsSlug, sideEffect: false, payload: { project: legacyWsSlug },
+      }, undefined, { origin: 'user_chat' }).task;
+      h.store.tasks.updateStatus(legacySameKind.id, 'needs_human_check', undefined, 'crash_interrupted');
       await delay(10);
       const newerDone = h.tasks.dispatchTask({
         kind: 'research', title: '后续研究已完成', project: legacyWsSlug, sideEffect: false, payload: { project: legacyWsSlug },
@@ -602,7 +606,9 @@ test('Autonomy full upgrade, non-step user task completion, and startup reconcil
 
       const rec = h.runtime.recoverInterruptedOnStartup();
       assert.equal(rec.includes(legacyWsSlug), true);
-      assert.equal(h.store.tasks.getById(legacyStale.id).status, 'cancelled');
+      assert.equal(h.store.tasks.getById(legacyApproval.id).status, 'needs_human_check');
+      assert.equal(h.store.tasks.getById(legacyApproval.id).humanCheckReason, 'approval_interrupted');
+      assert.equal(h.store.tasks.getById(legacySameKind.id).status, 'cancelled');
       assert.equal(h.workstreams.getWorkstream(legacyWsSlug).waitFor, undefined);
     } finally { h.close(); }
   });

@@ -7,7 +7,7 @@ import { WorkstreamNotices } from './workstream-notices.js';
 import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } from './event-router.js';
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import { buildTriggerPayload, isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
-import { clearCircuitOnWorkstreamRecovery, clearStaleHumanCheckTasks, clearSupersededHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
+import { clearCircuitOnWorkstreamRecovery, clearSupersededHumanCheckTasks, listWorkstreamHumanCheckIds, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
@@ -149,7 +149,7 @@ export class WorkstreamRuntime {
   }
   triggerStep(slug: string, opts: WorkstreamTriggerOptions): { accepted: boolean; reason?: string; task?: TaskRecord } {
     if (this.isStopped()) return { accepted: false, reason: 'scheduler_stopped' };
-    let ws = this.deps.workstreams.getWorkstream(slug);
+    const ws = this.deps.workstreams.getWorkstream(slug);
     if (!ws) return { accepted: false, reason: 'not_found' };
     if (ws.status === 'done' || ws.status === 'archived') return { accepted: false, reason: 'closed' };
     if (ws.status !== 'active') return { accepted: false, reason: 'not_active' };
@@ -160,10 +160,8 @@ export class WorkstreamRuntime {
     const halfOpenRecovery = opts.source === 'half_open' && circuit?.reason === 'transient';
     const reconcileRecovery = opts.recoveryMode === 'reconcile_readonly';
     if (!humanInitiated && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery && !reconcileRecovery))) return { accepted: false, reason: 'waiting_user' };
-    if (humanInitiated && ws.activeRunCount && this.deps.taskRepo
-      && clearStaleHumanCheckTasks(this.deps.taskRepo, ws.slug, '用户手动触发重新执行，已清理中断状态。',
-        (id) => this.deps.events?.resolveByTask(id, 'queued', '用户重跑，释放事件占用')) > 0) ws = this.deps.workstreams.getWorkstream(slug) ?? ws;
-    const supersedeIds = opts.supersedeHumanCheckTaskIds?.filter(Boolean) ?? [];
+    const manualIds = humanInitiated && ws.activeRunCount && this.deps.taskRepo ? listWorkstreamHumanCheckIds(this.deps.taskRepo, ws.slug) : [];
+    const supersedeIds = [...new Set([...(opts.supersedeHumanCheckTaskIds?.filter(Boolean) ?? []), ...manualIds])];
     if (ws.activeRunCount && !(supersedeIds.length && this.deps.taskRepo && !ws.recentRuns.some((r) => ['queued', 'running', 'waiting_approval', 'needs_human_check'].includes(r.status) && !(r.status === 'needs_human_check' && supersedeIds.includes(r.id))))) return { accepted: false, reason: 'already_running' };
     const evData = (opts.data as { eventIds?: unknown } | undefined)?.eventIds;
     if (Array.isArray(evData) && !opts.recoveryMode && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) {
@@ -180,7 +178,9 @@ export class WorkstreamRuntime {
     });
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
     if (supersedeIds.length && this.deps.taskRepo) {
-      clearSupersededHumanCheckTasks(this.deps.taskRepo, ws.slug, supersedeIds, '服务重启后自动接管恢复，已清理中断任务。', (id) => this.deps.events?.resolveByTask(id, 'queued', '已清理中断任务，释放事件占用'));
+      const reason = humanInitiated ? '用户手动触发重新执行，已清理中断状态。' : '服务重启后自动接管恢复，已清理中断任务。';
+      const evReason = humanInitiated ? '用户重跑，释放事件占用' : '已清理中断任务，释放事件占用';
+      clearSupersededHumanCheckTasks(this.deps.taskRepo, ws.slug, supersedeIds, reason, (id) => this.deps.events?.resolveByTask(id, 'queued', evReason));
     }
     this.monitorBridge.router?.onTaskDispatched(task);
     if (!reconcileRecovery && (ws.waitFor || ws.waitReason)) transitionWorkstreamWait(this.deps.workstreams, ws.slug, { type: 'trigger_started', hasWakeup: Boolean(ws.nextWakeup) });

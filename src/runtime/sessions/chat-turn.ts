@@ -161,7 +161,7 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
   if (!entry.seeded) {
     for (const c of dynCaps) entry.lastCapSummaries.set(c.id, digestCapability(c.summary));
     const promptBundle = deps.prompts?.load();
-    const scopeData = ctxMgr.buildScopeBootstrapData(entry.scopeId, userMsgId);
+    const scopeData = ctxMgr.buildScopeBootstrapData(entry.scopeId, userMsgId, cleanInput);
     const memoryServiceEnabled = deps.isMemoryServiceEnabled
       ? deps.isMemoryServiceEnabled()
       : Boolean(deps.memoryRecall || deps.memoryDelegation);
@@ -173,10 +173,12 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
       ...scopeData, slots, persona,
     });
     entry.seeded = true;
-    return { payload: `${bootstrap}\n\n---\n\n${memBlock}User: ${buildTurnEnvelope(cleanInput, [], persona)}`, isBootstrap: true };
+    const turnEnv = buildTurnEnvelope(cleanInput, [], persona);
+    return { payload: `${bootstrap}\n\n---\n\n${memBlock}User: ${turnEnv}`, historyPayload: `${bootstrap}\n\n---\n\nUser: ${turnEnv}`, isBootstrap: true };
   }
   const deltaNote = diffDynCapabilities(entry.lastCapSummaries, dynCaps);
-  return { payload: `${memBlock}${buildTurnEnvelope(cleanInput, activeTasks, persona, deltaNote)}`, isBootstrap: false };
+  const turnEnv = buildTurnEnvelope(cleanInput, activeTasks, persona, deltaNote);
+  return { payload: `${memBlock}${turnEnv}`, historyPayload: turnEnv, isBootstrap: false };
 }
 
 export async function runChatSlashCommand(

@@ -7,6 +7,7 @@ export interface WarmSessionEntry {
   key?: string;
   handle: AgentSessionHandle;
   seeded: boolean;
+  hasSubstantiveContext: boolean;
   stale?: boolean;
   turnsInSession: number;
   charsInSession: number;
@@ -157,6 +158,7 @@ export class ChatSessionPool {
       scopeId, key,
       handle,
       seeded: false,
+      hasSubstantiveContext: false,
       turnsInSession: 0,
       charsInSession: 0,
       lastCapSummaries: new Map<string, string>(),

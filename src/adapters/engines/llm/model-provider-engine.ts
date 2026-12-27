@@ -143,7 +143,7 @@ export class ModelProviderEngine implements AgentEnginePort {
 
     return {
       sessionId,
-      prompt: async (text, callbacks, attachments) => {
+      prompt: async (text, callbacks, attachments, promptOpts) => {
         if (closed || this.disposed || activeAbort) throw new Error('Model provider session is closed or busy.');
         options.signal?.throwIfAborted();
         const apiKey = cfg.apiKeySecretName ? this.secrets.get(cfg.apiKeySecretName) ?? '' : 'local';
@@ -151,6 +151,9 @@ export class ModelProviderEngine implements AgentEnginePort {
 
         if (credentialId(apiKey) !== initialCredential) throw new Error('Model credential changed. Start a new session.');
         const request = buildUserMessage(text, attachments);
+        const historyRequest = promptOpts?.historyText !== undefined
+          ? buildUserMessage(promptOpts.historyText, attachments)
+          : request;
         const proxy = createProviderProxy(proxyUrl);
         const startedAt = Date.now();
         const ac = new AbortController();
@@ -200,7 +203,7 @@ export class ModelProviderEngine implements AgentEnginePort {
           if (failure) throw failure;
           const [usage, finishReason, messages] = await Promise.all([result.totalUsage, result.finishReason, result.responseMessages]);
           signal.throwIfAborted();
-          if (finishReason === 'stop') history.push(request, ...messages);
+          if (finishReason === 'stop') history.push(historyRequest, ...messages);
           return {
             ...promptResult(),
             stopReason: finishReason,

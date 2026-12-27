@@ -59,7 +59,8 @@ test('T15: Structured constraint compaction handles object/attribute scoping, va
       s.messages.append(mkMsg('m2', 'user', '邮件标题改用英文', 2));
       for (let i = 1; i <= 7; i++) s.messages.append(mkMsg(`p_${i}`, 'user', `第${i}轮日常进度确认`, 10 + i));
       ctx.compactScope('main', true);
-      const boot = ctx.buildScopeBootstrapData('main').scopeSummary ?? '';
+      const d = ctx.buildScopeBootstrapData('main');
+      const boot = [...(d.scopeConstraints ?? []), d.scopeSummary ?? ''].join('\n');
       assert.match(boot, /发邮件必须先确认/);
       assert.match(boot, /邮件标题改用英文/);
     } finally { s.close(); }
@@ -77,7 +78,8 @@ test('T15: Structured constraint compaction handles object/attribute scoping, va
       s.messages.append(mkMsg('m2', 'user', '周报改成用丙模板', 2));
       for (let i = 1; i <= 7; i++) s.messages.append(mkMsg(`p_${i}`, 'user', `第${i}轮普通同步信息`, 10 + i));
       ctx.compactScope('main', true);
-      const boot = ctx.buildScopeBootstrapData('main').scopeSummary ?? '';
+      const d = ctx.buildScopeBootstrapData('main');
+      const boot = [...(d.scopeConstraints ?? []), d.scopeSummary ?? ''].join('\n');
       assert.match(boot, /日报用丙模板/);
       assert.match(boot, /周报改成用丙模板/);
     } finally { s.close(); }
@@ -102,7 +104,8 @@ test('T15: Structured constraint compaction handles object/attribute scoping, va
       for (let i = 1; i <= 6; i++) s.messages.append(mkMsg(`pc_${i}`, 'user', `第三批普通话题 ${i} 检查端口`, 70 + i));
       ctx.compactScope('main', true);
 
-      const boot = ctx.buildScopeBootstrapData('main').scopeSummary ?? '';
+      const d = ctx.buildScopeBootstrapData('main');
+      const boot = [...(d.scopeConstraints ?? []), d.scopeSummary ?? ''].join('\n');
       assert.equal(boot.includes('日报用A方案'), false, 'superseded clause must never reappear across 3 compactions');
       assert.match(boot, /周报用B方案/);
       assert.match(boot, /日报改用C方案/);
@@ -122,7 +125,8 @@ test('T15: Structured constraint compaction handles object/attribute scoping, va
       s.messages.append(mkMsg('c3', 'user', '旧约定作废', 3));
       for (let i = 1; i <= 6; i++) s.messages.append(mkMsg(`pd_${i}`, 'user', `常规对话轮次 ${i}`, 10 + i));
       ctx.compactScope('main', true);
-      const boot = ctx.buildScopeBootstrapData('main').scopeSummary ?? '';
+      const d = ctx.buildScopeBootstrapData('main');
+      const boot = [...(d.scopeConstraints ?? []), d.scopeSummary ?? ''].join('\n');
       assert.match(boot, /未经确认不得发布文章/);
       assert.match(boot, /不要覆盖文件/);
       assert.match(boot, /kith_context_expand/);

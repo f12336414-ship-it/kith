@@ -541,7 +541,8 @@ test('Finding 3: Subject-specific constraint replacement preserves unrelated rul
     for (let i = 1; i <= 7; i += 1) s.messages.append(mkUser(`pad_${i}`, `第 ${i} 轮闲聊确认接口字段细节`, 10 + i));
     ctx.compactScope('main', true);
 
-    const boot = ctx.buildScopeBootstrapData('main').scopeSummary ?? '';
+    const d = ctx.buildScopeBootstrapData('main');
+    const boot = [...(d.scopeConstraints ?? []), d.scopeSummary ?? ''].join('\n');
     assert.match(boot, /日报用甲/);
     assert.match(boot, /工单改用乙/);
     assert.equal(boot.includes('工单用甲'), false);
@@ -564,7 +565,8 @@ test('Finding 3: Subject-specific constraint replacement preserves unrelated rul
     for (let i = 1; i <= 7; i += 1) s.messages.append(mkUser(`pad2_${i}`, `第 ${i} 轮讨论部署监控流程`, 10 + i));
     ctx.compactScope('main', true);
 
-    const boot = ctx.buildScopeBootstrapData('main').scopeSummary ?? '';
+    const d = ctx.buildScopeBootstrapData('main');
+    const boot = [...(d.scopeConstraints ?? []), d.scopeSummary ?? ''].join('\n');
     assert.match(boot, /日报必须用甲模板/);
     assert.match(boot, /工单必须用甲模板/);
     assert.match(boot, /kith_context_expand/);

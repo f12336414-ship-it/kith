@@ -94,7 +94,7 @@ export class ChatContextManager implements ContextLookupPort {
     return this.deps.messageRepo.listRecent(limit, scopeId);
   }
 
-  buildScopeBootstrapData(scopeId: string, excludeMsgId?: string) {
+  buildScopeBootstrapData(scopeId: string, excludeMsgId?: string, queryHint?: string) {
     const cleanScope = normalizeScopeId(scopeId);
     const { state: ctxState, tail: rawHistory } = this.collectContext(cleanScope, 'bootstrap', excludeMsgId);
     const { selected } = selectRecentTailByBudget(rawHistory, this.slots.recentTailChars ?? 6000, 4, this.slots.singleMsgFoldChars ?? 1400);
@@ -112,7 +112,9 @@ export class ChatContextManager implements ContextLookupPort {
     const cleanSummary = stripSupersededSummaryLines(ctxState.summaryText, filtered.supersededIds, filtered.evictedBodies);
     return {
       scopeHeader,
-      scopeSummary: [filtered.constraints.join('\n'), cleanSummary].filter(Boolean).join('\n') || undefined,
+      scopeConstraints: filtered.constraints.length > 0 ? filtered.constraints : undefined,
+      scopeSummary: cleanSummary || undefined,
+      queryHint: queryHint?.trim() || undefined,
       recentConversation: selected,
       recentScopesIndex: overview && overview !== 'none' ? `活跃长期工作: ${overview}` : '',
     };

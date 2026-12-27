@@ -110,21 +110,21 @@ export function shouldPreferTemporalWindow(query: string, now = new Date()): boo
   return chars.length === 0;
 }
 
-export function prioritizeItemsInWindow(
+export function filterItemsInWindow(
   items: readonly RecallItemLike[],
   win: RelativeDateWindow,
 ): RecallItemLike[] {
   const fromMs = Date.parse(win.fromIso);
   const toMs = Date.parse(win.toIso);
   if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return [...items];
-  const inWin: RecallItemLike[] = [];
-  const outWin: RecallItemLike[] = [];
-  for (const item of items) {
+  return items.filter((item) => {
     const ms = item.occurredAt ? Date.parse(item.occurredAt) : NaN;
-    if (Number.isFinite(ms) && ms >= fromMs && ms <= toMs) inWin.push(item);
-    else outWin.push(item);
-  }
-  return [...inWin, ...outWin];
+    return Number.isFinite(ms) && ms >= fromMs && ms <= toMs;
+  });
+}
+
+export function openTaskKey(t: OpenTaskSummary): string {
+  return `task:${t.id}@${t.status}@${t.updatedAt}`;
 }
 
 export function timelineEventsToRecallItems(events: readonly TimelineEventLike[], maxItems: number): RecallItemLike[] {
@@ -162,7 +162,7 @@ export function prepareOpenTasksSection(
   const addedKeys: string[] = [];
   for (const t of openTasks) {
     if (taskLines.length >= opts.maxItems) break;
-    const key = `task:${t.id}@${t.status}@${t.updatedAt}`;
+    const key = openTaskKey(t);
     if (opts.state?.injectedKeys.has(key)) continue;
     const scopeTag = t.scopeId ? ` | ${t.scopeId}` : '';
     const line = `- (task:${t.id} [${t.status}${scopeTag} | ${t.updatedAt}]) ${t.title.replace(/\r?\n/g, ' ').trim()}`;

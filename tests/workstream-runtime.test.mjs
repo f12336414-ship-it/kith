@@ -873,8 +873,10 @@ scenario('Compaction advances across full pages and restores constraints only in
   assert.equal(result.compactedMessages + result.keptMessages, 223);
   assert.equal(result.keptMessages, 2);
   const rebooted = new ChatContextManager(deps);
-  assert.match(rebooted.buildScopeBootstrapData(scopeId).scopeSummary, /FIRST_RULE/);
+  const d = rebooted.buildScopeBootstrapData(scopeId);
+  assert.match([...(d.scopeConstraints ?? []), d.scopeSummary ?? ''].join('\n'), /FIRST_RULE/);
   assert.equal(rebooted.compactScope(scopeId, true).compactedMessages, 0);
+  assert.equal(rebooted.buildScopeBootstrapData('ws:beta').scopeConstraints, undefined);
   assert.equal(rebooted.buildScopeBootstrapData('ws:beta').scopeSummary, undefined);
 });
 

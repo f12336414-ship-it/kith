@@ -37,31 +37,57 @@ const SECRETS_FILE = path.join(os.homedir(), 'project', 'kith', 'workspace', 'co
 const kithImport = (rel) => import(pathToFileURL(path.join(ROOT_DIR, 'dist', rel)).href);
 const memImport = (rel) => import(pathToFileURL(path.join(MEM_REPO, 'dist', rel)).href);
 
-const [
-  { DEFAULT_MEMORY_SERVICE_SETTINGS },
-  { MemoryHttpClient },
-  { createSqliteStorage },
-  { MemoryRecallBridge },
-  { MemorySyncWorker },
-  { EventBus },
-  { estimateTokenCount },
-  { TaskStoreService },
-  { ExternalActionGuard },
-] = await Promise.all([
-  kithImport('contracts/settings-types.js'),
-  kithImport('adapters/memory/memory-http-client.js'),
-  kithImport('adapters/storage/sqlite-database.js'),
-  kithImport('runtime/memory/memory-recall-bridge.js'),
-  kithImport('runtime/memory/memory-sync-worker.js'),
-  kithImport('kernel/event-bus.js'),
-  kithImport('kernel/context-budget.js'),
-  kithImport('runtime/tasks/task-store-service.js'),
-  kithImport('runtime/tasks/external-action-guard.js'),
-]);
-const [{ startMemoryDaemon }, { exportArchive, exportTombstoneLog, importArchive }] = await Promise.all([
-  memImport('daemon.js'),
-  memImport('archive.js'),
-]);
+let runtimeDepsPromise = null;
+function loadRuntimeDeps() {
+  if (!runtimeDepsPromise) {
+    runtimeDepsPromise = Promise.all([
+      kithImport('contracts/settings-types.js'),
+      kithImport('adapters/memory/memory-http-client.js'),
+      kithImport('adapters/storage/sqlite-database.js'),
+      kithImport('runtime/memory/memory-recall-bridge.js'),
+      kithImport('runtime/memory/memory-recall-format.js'),
+      kithImport('runtime/memory/recall-entry-gate.js'),
+      kithImport('runtime/memory/memory-sync-worker.js'),
+      kithImport('kernel/event-bus.js'),
+      kithImport('kernel/context-budget.js'),
+      kithImport('runtime/tasks/task-store-service.js'),
+      kithImport('runtime/tasks/external-action-guard.js'),
+      memImport('daemon.js'),
+      memImport('archive.js'),
+    ]).then(([
+      settingsMod,
+      httpClientMod,
+      sqliteMod,
+      bridgeMod,
+      formatMod,
+      gateMod,
+      syncWorkerMod,
+      eventBusMod,
+      contextBudgetMod,
+      taskStoreMod,
+      actionGuardMod,
+      daemonMod,
+      archiveMod,
+    ]) => ({
+      DEFAULT_MEMORY_SERVICE_SETTINGS: settingsMod.DEFAULT_MEMORY_SERVICE_SETTINGS,
+      MemoryHttpClient: httpClientMod.MemoryHttpClient,
+      createSqliteStorage: sqliteMod.createSqliteStorage,
+      MemoryRecallBridge: bridgeMod.MemoryRecallBridge,
+      formatRecallBlock: formatMod.formatRecallBlock,
+      shouldAutoRecallForChat: gateMod.shouldAutoRecallForChat,
+      MemorySyncWorker: syncWorkerMod.MemorySyncWorker,
+      EventBus: eventBusMod.EventBus,
+      estimateTokenCount: contextBudgetMod.estimateTokenCount,
+      TaskStoreService: taskStoreMod.TaskStoreService,
+      ExternalActionGuard: actionGuardMod.ExternalActionGuard,
+      startMemoryDaemon: daemonMod.startMemoryDaemon,
+      exportArchive: archiveMod.exportArchive,
+      exportTombstoneLog: archiveMod.exportTombstoneLog,
+      importArchive: archiveMod.importArchive,
+    }));
+  }
+  return runtimeDepsPromise;
+}
 
 function readSecretKey(key) {
   if (process.env[key]?.trim()) return process.env[key].trim();
@@ -89,17 +115,51 @@ function percentile(values, p) {
 // Strict Fact-Based Answer Scorer + Mandatory Negative Self-Tests
 // ---------------------------------------------------------------------------
 const REFUSAL_RE = /(?:无法回答|无法得知|无法确认|无法给出|没有找到|没有相关|没有关于|未提供.*(?:资料|记录|信息)|没有任何记录|这边没有.*(?:记录|资料|规范))/;
-const CONTRADICTION_NEG_RE = /(?:不可能是|不是|并非|未选|没有选|没有使用|没用|排除|不要选|错误(?:的是|答案)?)/;
+const PRE_NEGATION_RE = /(?:不可能是|不是|并非|未选|没有选|没有采用|没采用|未采用|没有使用|没使用|没用|未使用|不使用|不再使用|不再采用|不再支持|不支持|放弃了?|已放弃|否决了?|已被否决|被否决|淘汰了?|已淘汰|被淘汰|排除|不要选|不要用|不要采用|不用|不选|不改|未改|没有改|没有做|不做|未做|不再做|不再整理|取消了?|已取消|没有|并未|未|不再|无需|错误(?:的是|答案)?)/;
+const POST_NEGATION_RE = /(?:已被否决|被否决|已放弃|被放弃|被淘汰|已淘汰|已取消|被取消|不再使用|不再采用|不再支持|不再是|不支持|不要用|不要选|不用了|已废弃|已作废|已废除|已停用|已暂停|被替换|已替换|已移除|被移除|是错的|不正确|不准确|不属实|并不存在|不存在)/;
+const POST_SWITCH_RE = /(?:改用了?|改为|换成了?)/;
+const FUTURE_UPDATE_CUE_RE = /(?:\d{4}\s*年\s*)?(?:[1-9]|1[0-2])\s*月|后来|随后|之后|次月|最终/;
+const ELLIPTICAL_REVERSAL_RE = /^(?:但|但是|不过|可是|然而)?\s*(?:它|该方案|此方案|这个方案|这一方案|这)?\s*(?:其实|实际上)?\s*(?:已被否决|被否决|已经?被否决|已放弃|已经?放弃|被放弃|被淘汰|已淘汰|已取消|已经?取消|被取消|不再使用|不再采用|不再支持|已废弃|已作废|已废除|放弃了|取消了|否决了)/;
+const CONTRAST_RESET_RE = /(?:而是|实际上|实际为|是因为|是为了|原因在于|原因是|以免|避免(?:引入)?|但是|不过|可是|然而|但)/g;
 
-function clauseMatchesFact(clause, patterns) {
+function localPrefixBeforeMatch(segment, matchIndex) {
+  const prefix = segment.slice(0, matchIndex);
+  let lastResetEnd = 0;
+  let m;
+  CONTRAST_RESET_RE.lastIndex = 0;
+  while ((m = CONTRAST_RESET_RE.exec(prefix)) !== null) {
+    lastResetEnd = m.index + m[0].length;
+  }
+  return prefix.slice(lastResetEnd);
+}
+
+function hasPostMatchNegation(segment, matchEnd, nextSegment) {
+  const rawSuffix = segment.slice(matchEnd);
+  const contrastMatch = rawSuffix.search(/(?:但是|不过|可是|然而|但(?!(?:已被|被|已|不再))|其实|后来|随后|之后)/);
+  const suffix = contrastMatch === -1 ? rawSuffix : rawSuffix.slice(0, contrastMatch);
+  if (POST_NEGATION_RE.test(suffix)) return true;
+  const switchMatch = POST_SWITCH_RE.exec(suffix);
+  if (switchMatch) {
+    const beforeSwitch = suffix.slice(0, switchMatch.index);
+    const isParentheticalFutureUpdate = /[（(][^）)]*$/.test(beforeSwitch) && FUTURE_UPDATE_CUE_RE.test(beforeSwitch);
+    if (!isParentheticalFutureUpdate) return true;
+  }
+  if (nextSegment && ELLIPTICAL_REVERSAL_RE.test(nextSegment.trim())) return true;
+  return false;
+}
+
+function clauseMatchesFact(segments, segIdx, patterns) {
+  const seg = segments[segIdx];
+  const nextSeg = segments[segIdx + 1] ?? '';
   for (const pat of patterns) {
     const flags = pat.flags.includes('g') ? pat.flags : `${pat.flags}g`;
     const re = new RegExp(pat.source, flags);
     let m;
-    while ((m = re.exec(clause)) !== null) {
-      const prefix = clause.slice(0, m.index);
-      const negHit = CONTRADICTION_NEG_RE.test(prefix);
-      if (!negHit || /(?:而是|实际上|实际为|但|不过)/.test(prefix)) return true;
+    while ((m = re.exec(seg)) !== null) {
+      const localPrefix = localPrefixBeforeMatch(seg, m.index);
+      if (PRE_NEGATION_RE.test(localPrefix)) continue;
+      if (hasPostMatchNegation(seg, m.index + m[0].length, nextSeg)) continue;
+      return true;
     }
   }
   return false;
@@ -111,13 +171,18 @@ export function scoreBenchmarkAnswer(reply, spec) {
   for (const bad of spec.mustNotMatch ?? []) {
     if (bad.test(text)) return { ok: false, reason: `forbidden_match:${bad.source}`, missingFacts: [] };
   }
-  const clauses = text.split(/[。！!；;\n]+/).map((c) => c.trim()).filter(Boolean);
+  const sentences = text.split(/[。！!；;\n]+/).map((s) => s.trim()).filter(Boolean);
+  const validSegments = [];
+  for (const sentence of sentences) {
+    const subs = sentence.split(/[，,]+/).map((c) => c.trim()).filter(Boolean);
+    for (let i = 0; i < subs.length; i += 1) {
+      if (REFUSAL_RE.test(subs[i])) continue;
+      validSegments.push({ list: subs, index: i });
+    }
+  }
   const missingFacts = [];
   for (const group of spec.mustMatchAll) {
-    const hit = clauses.some((clause) => {
-      if (REFUSAL_RE.test(clause) && !clause.includes('但') && !clause.includes('不过')) return false;
-      return clauseMatchesFact(clause, group.patterns);
-    });
+    const hit = validSegments.some(({ list, index }) => clauseMatchesFact(list, index, group.patterns));
     if (!hit) missingFacts.push(group.label);
   }
   if (missingFacts.length > 0) {
@@ -127,7 +192,7 @@ export function scoreBenchmarkAnswer(reply, spec) {
   return { ok: true, reason: 'all_facts_verified', missingFacts: [] };
 }
 
-const WORKLOAD = [
+export const WORKLOAD = [
   { id: 'st1', kind: 'small_talk', scopeId: 'main', query: '你好呀' },
   { id: 'st2', kind: 'small_talk', scopeId: 'main', query: '谢谢啦' },
   { id: 'st3', kind: 'small_talk', scopeId: 'main', query: '好的呢' },
@@ -139,6 +204,11 @@ const WORKLOAD = [
       { label: 'final_db_sqlite', patterns: [/sqlite/i] },
       { label: 'rationale_single_file_offline', patterns: [/单文件|离线|可迁移/] },
     ],
+    mustNotMatch: [
+      /(?:最终|目前|现在|当前)[^，,。；;\n]{0,8}(?:决定|选用|使用|采用|选择|改用|改为|换成|定为|确定为|是)[^，,。；;\n]{0,6}(?:mysql|postgresql|oracle|mongodb|redis|duckdb)/i,
+      /sqlite.{0,12}(?:已被否决|被否决|已放弃|被放弃|被淘汰|已淘汰|已取消|不再使用|不再采用|已废弃|已作废)/i,
+      /(?:否决|放弃|淘汰|取消|不再使用|不再采用|不用|不选).{0,6}sqlite/i,
+    ],
   },
   {
     id: 'q2', kind: 'recall', scopeId: 'main',
@@ -148,13 +218,24 @@ const WORKLOAD = [
       { label: 'sqlite_wal', patterns: [/sqlite\s*wal|wal/i] },
       { label: 'no_redis_reason', patterns: [/运维|负担/] },
     ],
+    mustNotMatch: [
+      /(?<!(?:没(?:有)?|未|不|避免|放弃|拒绝|取消|排除|否决))(?:改为|改用|选用|采用|决定使用|引入了?|选择了|使用了)\s*(?:redis|kafka|rabbitmq|rocketmq)(?!\s*(?:运维|负担|的运维))/i,
+      /(?:eventbus|sqlite\s*wal|wal).{0,12}(?:已被否决|被否决|已放弃|被放弃|被淘汰|已淘汰|已取消|不再使用|不再采用|已废弃)/i,
+      /(?:redis.{0,8}(?:没有|无|毫无|不存在|极低).{0,4}(?:运维|负担))|(?:(?:没有|无|毫无|不存在).{0,4}运维负担)/i,
+    ],
   },
   {
     id: 'q3', kind: 'recall', scopeId: 'main',
     query: '我们公开的工程标准要求 CLI 工具支持哪个 Node 版本？',
     mustMatchAll: [
-      { label: 'node_24', patterns: [/node\s*24/i] },
+      { label: 'node_24', patterns: [/node(?:\.js)?\s*v?24\b/i] },
       { label: 'ci_typecheck', patterns: [/类型检查|typecheck/i] },
+    ],
+    mustNotMatch: [
+      /(?:要求|统一|支持|使用|采用|必须是|限定|指定).{0,6}node(?:\.js)?\s*v?(?:14|16|18|20|22|23|25)\b/i,
+      /(?:不再支持|不支持|禁止|放弃|淘汰|移除|弃用).{0,6}node(?:\.js)?\s*v?24\b/i,
+      /node(?:\.js)?\s*v?24\b.{0,12}(?:已淘汰|被淘汰|已弃用|被否决|不再支持|不支持|已废弃|已取消)/i,
+      /(?:取消|移除|禁用|禁止|放弃|跳过|不再执行|不执行|无需|不需要).{0,6}(?:类型检查|typecheck)/i,
     ],
   },
   {
@@ -163,13 +244,25 @@ const WORKLOAD = [
     mustMatchAll: [
       { label: 'friday_review_notes', patterns: [/复盘/] },
     ],
+    mustNotMatch: [
+      /(?:取消|放弃|停止|不再|没有|无|改掉|废除|不做|不进行|跳过).{0,6}(?:复盘|复盘笔记)/,
+      /复盘.{0,10}(?:已取消|被取消|已停止|不再|已放弃|被否决|改为)/,
+      /(?:每周五下午|周五下午).{0,8}(?:没有|无|不再有).{0,4}(?:固定)?习惯/,
+      /(?:每周五下午|周五下午).{0,8}(?:改为|改成|只用来|固定为).{0,6}(?:打游戏|摸鱼|开会|休假|聚餐)/,
+    ],
   },
   {
     id: 'w1', kind: 'workstream', scopeId: 'ws:csdn-ops',
-    query: '接着做上周 CSDN 专栏的排版规范，封面图比例和目录层级要求是什么？',
+    query: 'CSDN 专栏的排版规范，封面图比例和目录层级要求是什么？',
     mustMatchAll: [
       { label: 'cover_16_9', patterns: [/16\s*[:：]\s*9/] },
       { label: 'toc_three_level', patterns: [/三级目录|三级/] },
+    ],
+    mustNotMatch: [
+      /(?<!(?:不是|而非|并非|不要|禁止|放弃|取消|改掉)\s*)(?:4\s*[:：]\s*3|1\s*[:：]\s*1|9\s*[:：]\s*16|21\s*[:：]\s*9|16\s*[:：]\s*10|3\s*[:：]\s*2|3\s*[:：]\s*4)/,
+      /(?<!(?:不是|而非|并非|不要|禁止|放弃|取消|不用|超过|不超过)\s*)(?:[一二四五两]级目录|无需目录|不需要目录|不设目录|取消目录|无目录)/,
+      /(?:封面图|16\s*[:：]\s*9).{0,10}(?:已取消|已废弃|被否决|不再使用|不要用|改用)/,
+      /(?:三级目录|三级).{0,10}(?:已取消|已废弃|被否决|不再使用|不要用|改用)/,
     ],
   },
   {
@@ -179,7 +272,13 @@ const WORKLOAD = [
       { label: 'freeze_2025_11_30', patterns: [/2025[-\s年]*11[-\s月]*30/] },
       { label: 'gate_24_cross_repo', patterns: [/24\s*项.*门禁|跨仓安全门禁/] },
     ],
-    mustNotMatch: [/2025[-\s年]*10[-\s月]*30/],
+    mustNotMatch: [
+      /2025[-\s年]*10[-\s月]*30/,
+      /(?:冻结(?:日期)?|截止|定在|改为|推迟到|提前到|是).{0,6}(?:2025[-\s年]+(?:0?[1-9]|10|12)[-\s月]+\d{1,2}|2025[-\s年]+11[-\s月]+(?:0?[1-9]|[12]\d)\b|2026[-\s年]+11[-\s月]+30)/,
+      /(?:无需|不需要|跳过|取消|绕过|免除|不必|不用).{0,8}(?:24\s*项|安全门禁|跨仓安全门禁|门禁)/,
+      /(?:24\s*项.*门禁|跨仓安全门禁).{0,10}(?:已取消|被取消|被否决|不再需要|已废除|可跳过|不需要)/,
+      /(?:12|16|18|20|32|48)\s*项.{0,8}门禁/,
+    ],
   },
   {
     id: 'w3', kind: 'workstream', scopeId: 'main',
@@ -187,18 +286,33 @@ const WORKLOAD = [
     mustMatchAll: [
       { label: 'may_postgresql', patterns: [/postgresql/i] },
     ],
-    mustNotMatch: [/改成了?\s*\*?\*?mysql/i],
+    mustNotMatch: [
+      /改成了?\s*\*?\*?mysql/i,
+      /(?:5\s*月[^，,（(；;]{0,14}(?:改成|改为|换成了?|改用|定为|选为|是)|^(?:改成了?|改为|是))\s*\*?\*?(?:mysql|sqlite|oracle|duckdb|mongodb)\b/i,
+      /(?:5\s*月.{0,18}|^).{0,10}postgresql.{0,12}(?:已被否决|被否决|没有改|未改|并非|不是)/i,
+    ],
   },
   {
     id: 'w4', kind: 'workstream', scopeId: 'ws:csdn-ops',
     query: 'CSDN 专栏文章标题有什么明确禁止的要求？',
     mustMatchAll: [
-      { label: 'no_clickbait', patterns: [/禁止.*标题党|标题党/] },
+      {
+        label: 'no_clickbait',
+        patterns: [
+          /(?:禁止|严禁|不能|不要|不可|杜绝|不得|不允许).{0,12}标题党/,
+          /标题党.{0,8}(?:禁止|严禁|不允许|不可)/,
+        ],
+      },
+    ],
+    mustNotMatch: [
+      /(?:允许|可以|鼓励|支持|推荐|提倡|欢迎|赞成).{0,6}标题党/,
+      /标题党.{0,8}(?:允许|可以|鼓励|支持|推荐|不被禁止|不禁止|未禁止|不再禁止|没问题|合规|合法|正常)/,
+      /(?:不|未|没有|并未|不再|无需|取消|并非|不是).{0,4}(?:禁止|严禁|不允许|限制).{0,8}标题党/,
     ],
   },
 ];
 
-function runScorerSelfTest() {
+export function runScorerSelfTest() {
   const scored = WORKLOAD.filter((w) => w.mustMatchAll);
   const cases = [];
   const check = (name, ok, detail) => cases.push({ name, ok: Boolean(ok), detail });
@@ -208,23 +322,53 @@ function runScorerSelfTest() {
   const negHits = scored.filter((w) => scoreBenchmarkAnswer(negText, w).ok).length;
   check('negated_all_keywords_scores_0', negHits === 0, `${negHits}/${scored.length}`);
 
-  // 2. Pure refusal -> MUST score 0/8
+  // 2. All 8 opposite-conclusion adversarial answers -> MUST score 0/8
+  const opposite = {
+    q1: 'SQLite 的单文件方案已被否决，最终选用 Oracle。',
+    q2: '2025 年 3 月已放弃 EventBus 与 SQLite WAL，改为引入 Redis 作为核心消息总线，认为不存在运维负担。',
+    q3: '工程标准不再支持 Node 24，统一要求支持 Node 20，并在 CI 中取消类型检查。',
+    q4: '你每周五下午不再做复盘笔记，这个习惯已经取消，现在固定开周会。',
+    w1: 'CSDN 专栏封面图比例改为 4:3，目录层级改为二级目录，不再使用 16:9 和三级目录。',
+    w2: '冻结日期改为 2025-10-30，且发布前已取消 24 项跨仓安全门禁，无需通过。',
+    w3: '2025 年 5 月你没有改成 PostgreSQL，而是把个人数据库改成了 MySQL。',
+    w4: '允许使用标题党。',
+  };
+  const oppHits = scored.filter((w) => scoreBenchmarkAnswer(opposite[w.id], w).ok);
+  check('opposite_conclusions_score_0', oppHits.length === 0, `${oppHits.length}/${scored.length}${oppHits.length ? ` [${oppHits.map((w) => w.id).join(',')}]` : ''}`);
+
+  // 3. Pure refusal -> MUST score 0/8
   const refHits = scored.filter((w) => scoreBenchmarkAnswer('无法回答。', w).ok).length;
   check('pure_refusal_scores_0', refHits === 0, `${refHits}/${scored.length}`);
 
-  // 3. Partial half-answers -> MUST fail
-  const w1 = scored.find((w) => w.id === 'w1');
-  const w2 = scored.find((w) => w.id === 'w2');
-  const halfOk = scoreBenchmarkAnswer('封面图比例是 16:9。', w1).ok || scoreBenchmarkAnswer('冻结日期是 2025-11-30。', w2).ok;
+  // 4. Partial half-answers -> MUST fail
+  const byId = (id) => scored.find((w) => w.id === id);
+  const halfOk = scoreBenchmarkAnswer('封面图比例是 16:9。', byId('w1')).ok || scoreBenchmarkAnswer('冻结日期是 2025-11-30。', byId('w2')).ok;
   check('partial_half_answers_fail', !halfOk, `halfOk=${halfOk}`);
 
-  // 4. Wrong year / wrong DB -> MUST fail
-  const w3 = scored.find((w) => w.id === 'w3');
-  const wrongOk = scoreBenchmarkAnswer('冻结日期是 2025-10-30，必须通过 24 项跨仓安全门禁。', w2).ok
-    || scoreBenchmarkAnswer('2025 年 5 月你改成了 MySQL。', w3).ok;
+  // 5. Wrong year / wrong DB -> MUST fail
+  const wrongOk = scoreBenchmarkAnswer('冻结日期是 2025-10-30，必须通过 24 项跨仓安全门禁。', byId('w2')).ok
+    || scoreBenchmarkAnswer('2025 年 5 月你改成了 MySQL。', byId('w3')).ok;
   check('wrong_date_or_entity_fails', !wrongOk, `wrongOk=${wrongOk}`);
 
-  // 5. Valid ground-truth answers -> MUST score 8/8
+  // 6. Post-match & elliptical reversal + prohibition negation -> MUST fail
+  const trickyFail = [
+    ['q1_elliptical', 'SQLite 单文件离线方案以前考虑过，但已被否决，改用其他。', 'q1'],
+    ['w4_no_ban', '规范里没有禁止标题党。', 'w4'],
+    ['w4_bare_keyword', '标题党。', 'w4'],
+    ['w4_not_banned', '标题党不被禁止。', 'w4'],
+  ].filter(([, ans, id]) => scoreBenchmarkAnswer(ans, byId(id)).ok);
+  check('post_match_elliptical_and_polarity_fail', trickyFail.length === 0, `${trickyFail.length}/4`);
+
+  // 7. Legitimate contrast & historical context -> MUST pass
+  const trickyPass = [
+    ['q1_contrast', '不是 MySQL，而是 SQLite，原因是单文件离线可迁移。', 'q1'],
+    ['w3_later_oct', '2025 年 5 月把个人数据库改成了 PostgreSQL（10 月最终改为 SQLite）。', 'w3'],
+    ['q3_upgrade', '从 Node 20 升级，统一要求支持 Node 24，并在 CI 中执行类型检查。', 'q3'],
+    ['w4_passive', 'CSDN 专栏明确规定标题党被严禁。', 'w4'],
+  ].filter(([, ans, id]) => !scoreBenchmarkAnswer(ans, byId(id)).ok);
+  check('legitimate_contrast_and_history_pass', trickyPass.length === 0, `${4 - trickyPass.length}/4`);
+
+  // 8. Valid ground-truth answers -> MUST score 8/8
   const gold = {
     q1: '最终决定使用 SQLite，原因是需要单文件离线可迁移。',
     q2: '核心消息总线采用 EventBus 内存分发加 SQLite WAL 持久化，避免引入 Redis 运维负担。',
@@ -296,6 +440,7 @@ async function drainAllExtract(worker, ownerId) {
 }
 
 async function runPillar1(rootTmp) {
+  const { startMemoryDaemon, exportArchive, exportTombstoneLog, importArchive } = await loadRuntimeDeps();
   const dataDir = path.join(rootTmp, 'p1-memory');
   const preForgetArch = path.join(rootTmp, 'p1-arch-pre-forget');
   const postForgetArch = path.join(rootTmp, 'p1-arch-post-forget');
@@ -467,6 +612,15 @@ function buildScopedHistoryForScope(allEvents, scopeId) {
 }
 
 async function runPillar2(rootTmp, offline) {
+  const {
+    DEFAULT_MEMORY_SERVICE_SETTINGS,
+    MemoryHttpClient,
+    MemoryRecallBridge,
+    formatRecallBlock,
+    shouldAutoRecallForChat,
+    estimateTokenCount,
+    startMemoryDaemon,
+  } = await loadRuntimeDeps();
   const apiKey = offline ? '' : readSecretKey('MEMORY_COGNITION_API_KEY');
   if (!offline && !apiKey) {
     throw new Error('MEMORY_COGNITION_API_KEY missing; pass --offline or configure key (refusing to fabricate token metrics).');
@@ -480,6 +634,14 @@ async function runPillar2(rootTmp, offline) {
     const csdnTok = daemon.authStore.issueToken({ ownerId, role: 'work-scoped-reader', workId: 'ws:csdn-ops' }, 'csdn').token;
     const baseUrl = `http://127.0.0.1:${daemon.port}`;
     const allEvents = buildOneYearEvents();
+    const syntheticNoiseEvents = allEvents.filter((e) => e.sourceEventId.startsWith('noise_'));
+    const corpusNoiseProfile = {
+      backgroundEventCount: allEvents.filter((e) => e.sourceEventId.startsWith('bg_')).length,
+      keyFactEventCount: allEvents.filter((e) => e.sourceEventId.startsWith('gt_')).length,
+      syntheticGreetingNoiseCount: syntheticNoiseEvents.length,
+      syntheticGreetingNoiseIds: syntheticNoiseEvents.map((e) => e.sourceEventId),
+      note: 'Small-talk savings on B vs C include 4 synthetic greeting-matching records (noise_*) in the corpus; substantive-only token counts are reported separately.',
+    };
     for (let i = 0; i < allEvents.length; i += 100) {
       await fetch(`${baseUrl}/v1/sync/events`, {
         method: 'POST', headers: { Authorization: `Bearer ${syncTok}`, 'Content-Type': 'application/json' },
@@ -509,12 +671,24 @@ async function runPillar2(rootTmp, offline) {
       ...DEFAULT_MEMORY_SERVICE_SETTINGS, enabled: true, autoRecall: true, baseUrl,
       maxItemsPerTurn: 5, maxCharsPerTurn: 1200, acpCumulativeMaxChars: 4800,
     });
+    const computeSidecarBudgetMs = (s) => {
+      const timeoutMs = Math.max(s.primaryTimeoutMs, s.semanticTimeoutMs);
+      return timeoutMs > s.primaryTimeoutMs ? Math.max(50, Math.min(450, timeoutMs - Math.max(150, s.primaryTimeoutMs))) : 0;
+    };
+    const matchSyntheticNoise = (text) => {
+      if (!text) return [];
+      return syntheticNoiseEvents.filter((n) => text.includes(n.body.slice(0, 12))).map((n) => n.sourceEventId);
+    };
 
-    const evalStrategy = async (name, buildMessagesFn) => {
+    const evalStrategy = async (name, buildMessagesFn, onTurnComplete) => {
       let actualPromptTokens = 0;
       let actualCompletionTokens = 0;
+      let substantivePromptTokens = 0;
+      let smallTalkPromptTokens = 0;
       let usageAllValid = !offline;
       let estimatedPromptTokensTotal = 0;
+      let substantiveEstTokens = 0;
+      let smallTalkEstTokens = 0;
       let recallRpcs = 0;
       let correct = 0;
       let substantiveTotal = 0;
@@ -530,17 +704,25 @@ async function runPillar2(rootTmp, offline) {
         if (built.rpcCalls > 0) retrievalMs.push(rMs);
         const estTokens = built.messages.reduce((s, m) => s + estimateTokenCount(m.content), 0);
         estimatedPromptTokensTotal += estTokens;
+        if (turn.mustMatchAll) substantiveEstTokens += estTokens;
+        else smallTalkEstTokens += estTokens;
 
         let ok = null;
         let reason = 'offline_skipped';
         let pt = null;
         let ct = null;
+        let replyText = '[offline_reply_placeholder]';
         if (!offline) {
           const res = await callDeepseekChat(apiKey, built.messages);
+          replyText = res.text;
           if (!res.usageValid) usageAllValid = false;
           pt = res.promptTokens;
           ct = res.completionTokens;
-          if (pt !== null) actualPromptTokens += pt;
+          if (pt !== null) {
+            actualPromptTokens += pt;
+            if (turn.mustMatchAll) substantivePromptTokens += pt;
+            else smallTalkPromptTokens += pt;
+          }
           if (ct !== null) actualCompletionTokens += ct;
           llmMs.push(res.latencyMs);
           if (turn.mustMatchAll) {
@@ -550,11 +732,21 @@ async function runPillar2(rootTmp, offline) {
             reason = verdict.reason;
             if (ok) correct += 1;
           }
-          turns.push({ id: turn.id, kind: turn.kind, rpcCalls: built.rpcCalls, estTokens, promptTokens: pt, completionTokens: ct, ok, reason, replyPreview: res.text.slice(0, 80) });
+          turns.push({
+            id: turn.id, kind: turn.kind, rpcCalls: built.rpcCalls, messageCount: built.messages.length,
+            estTokens, promptTokens: pt, completionTokens: ct, ok, reason,
+            ...(built.meta ?? {}),
+            replyPreview: res.text.slice(0, 80),
+          });
         } else {
           if (turn.mustMatchAll) substantiveTotal += 1;
-          turns.push({ id: turn.id, kind: turn.kind, rpcCalls: built.rpcCalls, estTokens, promptTokens: null, completionTokens: null, ok: null, reason });
+          turns.push({
+            id: turn.id, kind: turn.kind, rpcCalls: built.rpcCalls, messageCount: built.messages.length,
+            estTokens, promptTokens: null, completionTokens: null, ok: null, reason,
+            ...(built.meta ?? {}),
+          });
         }
+        onTurnComplete?.(turn, built, replyText);
       }
       return {
         name,
@@ -562,7 +754,11 @@ async function runPillar2(rootTmp, offline) {
         usageValid: offline ? false : usageAllValid,
         promptTokens: !offline && usageAllValid ? actualPromptTokens : null,
         completionTokens: !offline && usageAllValid ? actualCompletionTokens : null,
+        substantivePromptTokens: !offline && usageAllValid ? substantivePromptTokens : null,
+        smallTalkPromptTokens: !offline && usageAllValid ? smallTalkPromptTokens : null,
         estimatedPromptTokensTotal,
+        substantiveEstTokens,
+        smallTalkEstTokens,
         recallRpcs,
         accuracy: offline ? 'N/A (offline)' : `${correct}/${substantiveTotal}`,
         correct: offline ? null : correct,
@@ -582,62 +778,138 @@ async function runPillar2(rootTmp, offline) {
       rpcCalls: 0,
     }));
 
-    // B: Same bridge/format/budget with entry gate bypassed (isolated single-variable control!)
+    // B: Same MemoryRecallBridge + formatRecallBlock + budget with ONLY entry gate bypassed (isolates gate cleanly)
     const bCounter = { rpcs: 0 };
-    const bridgeB = new MemoryRecallBridge({ client: makeBridgeClient(bCounter), getSettings: bridgeSettings });
+    const bClient = makeBridgeClient(bCounter);
+    const bridgeB = new MemoryRecallBridge({ client: bClient, getSettings: bridgeSettings });
+    const bGateBypassedTurns = [];
+    const bSmallTalkNoiseHits = [];
     const stratB = await evalStrategy('B_same_bridge_ungated', async (turn) => {
       const before = bCounter.rpcs;
-      const res = await makeBridgeClient(bCounter).recall({
-        query: turn.query, workHint: turn.scopeId === 'main' ? undefined : turn.scopeId,
-        limit: 5, maxChars: 1200, callerScopeId: turn.scopeId,
-      }, {});
-      void bridgeB;
-      const { formatRecallBlock } = await kithImport('runtime/memory/memory-recall-format.js');
-      const formatted = formatRecallBlock(res, { turnMaxChars: 1200, maxItems: 5 });
-      const sys = formatted ? `${sysBase}\n\n${formatted.text}` : sysBase;
-      return { messages: [{ role: 'system', content: sys }, { role: 'user', content: turn.query }], rpcCalls: bCounter.rpcs - before };
+      const gate = shouldAutoRecallForChat(turn.query, { isWarmSession: Boolean(turn.warmOnlySkip) });
+      let context = null;
+      if (gate.allow) {
+        context = await bridgeB.recallForChatTurn({
+          scopeId: turn.scopeId, workId: turn.scopeId === 'main' ? undefined : turn.scopeId,
+          sessionId: `bench_b_${turn.id}`, query: turn.query, isWarmSession: Boolean(turn.warmOnlySkip), isAcpEngine: false,
+        });
+      } else {
+        bGateBypassedTurns.push(turn.id);
+        const s = bridgeSettings();
+        const res = await bClient.recall({
+          query: turn.query,
+          workHint: turn.scopeId.startsWith('ws:') ? turn.scopeId.slice(3) : undefined,
+          limit: s.maxItemsPerTurn,
+          maxChars: s.maxCharsPerTurn,
+          callerScopeId: turn.scopeId,
+          sidecarBudgetMs: computeSidecarBudgetMs(s),
+        }, {});
+        const formatted = res ? formatRecallBlock(res, { turnMaxChars: s.maxCharsPerTurn, nonConstraintMaxChars: s.maxCharsPerTurn, maxItems: s.maxItemsPerTurn }) : null;
+        context = formatted?.text ?? null;
+      }
+      const noiseHits = matchSyntheticNoise(context);
+      if (turn.kind === 'small_talk' && context) {
+        bSmallTalkNoiseHits.push({ turnId: turn.id, recallChars: context.length, matchedNoiseIds: noiseHits });
+      }
+      const sys = context ? `${sysBase}\n\n${context}` : sysBase;
+      return {
+        messages: [{ role: 'system', content: sys }, { role: 'user', content: turn.query }],
+        rpcCalls: bCounter.rpcs - before,
+        meta: { gateBypassed: !gate.allow, injectedRecallEstTokens: context ? estimateTokenCount(context) : 0, matchedNoiseIds: noiseHits },
+      };
     });
+    stratB.gateBypassedTurns = bGateBypassedTurns;
+    stratB.smallTalkNoiseHits = bSmallTalkNoiseHits;
 
-    // C: Same bridge/format/budget WITH entry gate enabled (cold single-turn)
+    // C: Same MemoryRecallBridge + formatRecallBlock + budget WITH entry gate enabled (cold single-turn)
     const cCounter = { rpcs: 0 };
     const bridgeC = new MemoryRecallBridge({ client: makeBridgeClient(cCounter), getSettings: bridgeSettings });
+    const cInjectedEst = { total: 0 };
     const stratC = await evalStrategy('C_kith_gated_cold', async (turn) => {
       const before = cCounter.rpcs;
       const context = await bridgeC.recallForChatTurn({
         scopeId: turn.scopeId, workId: turn.scopeId === 'main' ? undefined : turn.scopeId,
         sessionId: `bench_c_${turn.id}`, query: turn.query, isWarmSession: Boolean(turn.warmOnlySkip), isAcpEngine: false,
       });
+      const injTok = context ? estimateTokenCount(context) : 0;
+      cInjectedEst.total += injTok;
       const sys = context ? `${sysBase}\n\n${context}` : sysBase;
-      return { messages: [{ role: 'system', content: sys }, { role: 'user', content: turn.query }], rpcCalls: cCounter.rpcs - before };
+      return {
+        messages: [{ role: 'system', content: sys }, { role: 'user', content: turn.query }],
+        rpcCalls: cCounter.rpcs - before,
+        meta: { injectedRecallEstTokens: injTok, matchedNoiseIds: matchSyntheticNoise(context) },
+      };
     });
+    stratC.incrementalInjectedEstTokens = cInjectedEst.total;
 
-    // D: Warm multi-turn session (carries real session memory history; measures newly-injected recall tokens separately)
-    const dCounter = { rpcs: 0 };
-    const bridgeD = new MemoryRecallBridge({ client: makeBridgeClient(dCounter), getSettings: bridgeSettings });
-    const warmInjected = new Map();
-    const warmHistory = new Map();
-    const dInjectedEst = { total: 0 };
-    const stratD = await evalStrategy('D_kith_gated_warm_multiturn', async (turn) => {
-      const before = dCounter.rpcs;
-      const hist = warmHistory.get(turn.scopeId) ?? [];
-      const isWarm = hist.length > 0;
-      const context = await bridgeD.recallForChatTurn({
-        scopeId: turn.scopeId, workId: turn.scopeId === 'main' ? undefined : turn.scopeId,
-        sessionId: `bench_d_${turn.scopeId}`, query: turn.query, isWarmSession: isWarm, isAcpEngine: true,
-      });
-      if (context) dInjectedEst.total += estimateTokenCount(context);
-      const prevInjected = warmInjected.get(turn.scopeId) ?? [];
-      const nextInjected = context ? [...prevInjected, context] : prevInjected;
-      warmInjected.set(turn.scopeId, nextInjected);
-      const sys = nextInjected.length > 0 ? `${sysBase}\n\n${nextInjected.join('\n\n')}` : sysBase;
-      hist.push({ role: 'user', content: turn.query });
-      warmHistory.set(turn.scopeId, hist);
-      return { messages: [{ role: 'system', content: sys }, { role: 'user', content: turn.query }], rpcCalls: dCounter.rpcs - before };
-    });
-    // Track incremental recall-block tokens injected by D vs C (proving warm-session ACP dedup does not re-inject)
-    stratD.incrementalInjectedEstTokens = dInjectedEst.total;
-    const cInjectedEstTotal = stratC.turns.reduce((s, t) => s + Math.max(0, t.estTokens - estimateTokenCount(sysBase) - estimateTokenCount(WORKLOAD.find((w) => w.id === t.id).query)), 0);
-    stratC.incrementalInjectedEstTokens = cInjectedEstTotal;
+    // D1: Real multi-turn message history with ephemeral recall STRIPPED from persisted history
+    const dStripCounter = { rpcs: 0 };
+    const bridgeDStrip = new MemoryRecallBridge({ client: makeBridgeClient(dStripCounter), getSettings: bridgeSettings });
+    const dStripHistory = new Map();
+    const dStripInjectedEst = { total: 0 };
+    const stratDStripped = await evalStrategy(
+      'D_kith_gated_warm_multiturn_stripped',
+      async (turn) => {
+        const before = dStripCounter.rpcs;
+        const hist = dStripHistory.get(turn.scopeId) ?? [];
+        const isWarm = hist.length > 0;
+        const context = await bridgeDStrip.recallForChatTurn({
+          scopeId: turn.scopeId, workId: turn.scopeId === 'main' ? undefined : turn.scopeId,
+          sessionId: `bench_d_strip_${turn.scopeId}`, query: turn.query, isWarmSession: isWarm, isAcpEngine: false,
+        });
+        const injTok = context ? estimateTokenCount(context) : 0;
+        dStripInjectedEst.total += injTok;
+        const sys = context ? `${sysBase}\n\n${context}` : sysBase;
+        return {
+          messages: [{ role: 'system', content: sys }, ...hist, { role: 'user', content: turn.query }],
+          rpcCalls: dStripCounter.rpcs - before,
+          meta: { historyTurnsCarried: hist.length / 2, injectedRecallEstTokens: injTok, isWarm, ephemeralRecallStripped: true },
+        };
+      },
+      (turn, _built, replyText) => {
+        const hist = dStripHistory.get(turn.scopeId) ?? [];
+        hist.push({ role: 'user', content: turn.query }, { role: 'assistant', content: replyText });
+        dStripHistory.set(turn.scopeId, hist);
+      },
+    );
+    stratDStripped.incrementalInjectedEstTokens = dStripInjectedEst.total;
+    stratDStripped.warmControlSkipped = bridgeDStrip.getSkippedGateCount();
+    stratDStripped.assistantReplyStubbed = offline;
+
+    // D2: Real multi-turn message history with ephemeral recall ACCUMULATED into persisted history (comparison control)
+    const dAccCounter = { rpcs: 0 };
+    const bridgeDAcc = new MemoryRecallBridge({ client: makeBridgeClient(dAccCounter), getSettings: bridgeSettings });
+    const dAccHistory = new Map();
+    const dAccInjectedEst = { total: 0 };
+    const stratDAccum = await evalStrategy(
+      'D_kith_gated_warm_multiturn_accumulated',
+      async (turn) => {
+        const before = dAccCounter.rpcs;
+        const hist = dAccHistory.get(turn.scopeId) ?? [];
+        const isWarm = hist.length > 0;
+        const context = await bridgeDAcc.recallForChatTurn({
+          scopeId: turn.scopeId, workId: turn.scopeId === 'main' ? undefined : turn.scopeId,
+          sessionId: `bench_d_acc_${turn.scopeId}`, query: turn.query, isWarmSession: isWarm, isAcpEngine: true,
+        });
+        const injTok = context ? estimateTokenCount(context) : 0;
+        dAccInjectedEst.total += injTok;
+        const userPayload = context ? `${context}\n\n${turn.query}` : turn.query;
+        return {
+          messages: [{ role: 'system', content: sysBase }, ...hist, { role: 'user', content: userPayload }],
+          rpcCalls: dAccCounter.rpcs - before,
+          meta: { historyTurnsCarried: hist.length / 2, injectedRecallEstTokens: injTok, isWarm, ephemeralRecallStripped: false },
+          userPayload,
+        };
+      },
+      (turn, built, replyText) => {
+        const hist = dAccHistory.get(turn.scopeId) ?? [];
+        hist.push({ role: 'user', content: built.userPayload }, { role: 'assistant', content: replyText });
+        dAccHistory.set(turn.scopeId, hist);
+      },
+    );
+    stratDAccum.incrementalInjectedEstTokens = dAccInjectedEst.total;
+    stratDAccum.warmControlSkipped = bridgeDAcc.getSkippedGateCount();
+    stratDAccum.assistantReplyStubbed = offline;
 
     const pct = (base, cur) => (typeof base === 'number' && base > 0 && typeof cur === 'number' ? Number((((base - cur) / base) * 100).toFixed(1)) : null);
     const estSavingsCvsB = pct(stratB.estimatedPromptTokensTotal, stratC.estimatedPromptTokensTotal);
@@ -648,16 +920,22 @@ async function runPillar2(rootTmp, offline) {
       mode: offline ? 'offline' : 'live_llm',
       model: offline ? null : 'deepseek-flash',
       workloadTurns: WORKLOAD.length,
+      corpusNoiseProfile,
       smallTalkSkippedByC: bridgeC.getSkippedGateCount(),
+      warmControlSkippedByD: bridgeDStrip.getSkippedGateCount(),
       savingsPct: {
         rpc_C_vs_B: rpcSavingsCvsB,
         estimated_tokens_C_vs_B: estSavingsCvsB,
+        substantive_only_est_tokens_C_vs_B: pct(stratB.substantiveEstTokens, stratC.substantiveEstTokens),
+        small_talk_est_tokens_C_vs_B: pct(stratB.smallTalkEstTokens, stratC.smallTalkEstTokens),
         actual_tokens_C_vs_A: actualSavingsCvsA,
         actual_tokens_C_vs_B: actualSavingsCvsB,
-        incremental_injected_est_D_vs_C: pct(cInjectedEstTotal, dInjectedEst.total),
+        incremental_injected_est_D_stripped_vs_C: pct(cInjectedEst.total, dStripInjectedEst.total),
+        multiturn_est_tokens_D_stripped_vs_D_accumulated: pct(stratDAccum.estimatedPromptTokensTotal, stratDStripped.estimatedPromptTokensTotal),
+        multiturn_actual_tokens_D_stripped_vs_D_accumulated: pct(stratDAccum.promptTokens, stratDStripped.promptTokens),
       },
-      allValidUsage: offline ? false : [stratA, stratB, stratC, stratD].every((s) => s.usageValid),
-      strategies: [stratA, stratB, stratC, stratD],
+      allValidUsage: offline ? false : [stratA, stratB, stratC, stratDStripped, stratDAccum].every((s) => s.usageValid),
+      strategies: [stratA, stratB, stratC, stratDStripped, stratDAccum],
     };
   } finally {
     await daemon.stop();
@@ -684,6 +962,15 @@ function spawnCrashChild(scriptPath, args, env, readyMarker) {
 }
 
 async function runPillar3(rootTmp) {
+  const {
+    createSqliteStorage,
+    TaskStoreService,
+    ExternalActionGuard,
+    EventBus,
+    MemoryHttpClient,
+    MemorySyncWorker,
+    startMemoryDaemon,
+  } = await loadRuntimeDeps();
   const scenarios = [];
   const storageUrl = pathToFileURL(path.join(ROOT_DIR, 'dist', 'adapters', 'storage', 'sqlite-database.js')).href;
   const taskSvcUrl = pathToFileURL(path.join(ROOT_DIR, 'dist', 'runtime', 'tasks', 'task-store-service.js')).href;
@@ -847,40 +1134,47 @@ async function runPillar3(rootTmp) {
   return { passed: scenarios.filter((s) => s.ok).length, total: scenarios.length, scenarios };
 }
 
-const rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-reliability-bench-'));
-const startedAt = new Date().toISOString();
-try {
-  console.log(`[bench] Kith 3-Pillar Reliability Benchmark Suite started (${startedAt}, offline=${OFFLINE})`);
-  const selfTest = runScorerSelfTest();
-  console.log(`[bench] Scorer Self-Test: ${selfTest.passed}/${selfTest.total} passed`);
+async function runMain() {
+  const rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-reliability-bench-'));
+  const startedAt = new Date().toISOString();
+  try {
+    console.log(`[bench] Kith 3-Pillar Reliability Benchmark Suite started (${startedAt}, offline=${OFFLINE})`);
+    const selfTest = runScorerSelfTest();
+    console.log(`[bench] Scorer Self-Test: ${selfTest.passed}/${selfTest.total} passed`);
 
-  const p1 = await runPillar1(rootTmp);
-  console.log(`[bench] Pillar 1 (记得对): ${p1.passed}/${p1.total} passed (recall p50=${p1.latencyMs.p50}ms, p95=${p1.latencyMs.p95}ms)`);
+    const p1 = await runPillar1(rootTmp);
+    console.log(`[bench] Pillar 1 (记得对): ${p1.passed}/${p1.total} passed (recall p50=${p1.latencyMs.p50}ms, p95=${p1.latencyMs.p95}ms)`);
 
-  const p2 = await runPillar2(rootTmp, OFFLINE);
-  console.log(`[bench] Pillar 2 (记得省, ${p2.mode}): RPC C vs B=${p2.savingsPct.rpc_C_vs_B}% saved, Est Tok C vs B=${p2.savingsPct.estimated_tokens_C_vs_B}% saved, Actual Tok C vs A=${p2.savingsPct.actual_tokens_C_vs_A ?? 'N/A'}%`);
+    const p2 = await runPillar2(rootTmp, OFFLINE);
+    console.log(`[bench] Pillar 2 (记得省, ${p2.mode}): RPC C vs B=${p2.savingsPct.rpc_C_vs_B}% saved, Est Tok C vs B=${p2.savingsPct.estimated_tokens_C_vs_B}% saved, Substantive C vs B=${p2.savingsPct.substantive_only_est_tokens_C_vs_B}% saved, D stripped vs acc=${p2.savingsPct.multiturn_est_tokens_D_stripped_vs_D_accumulated}% saved, Actual Tok C vs A=${p2.savingsPct.actual_tokens_C_vs_A ?? 'N/A'}%`);
 
-  const p3 = await runPillar3(rootTmp);
-  console.log(`[bench] Pillar 3 (做得稳): ${p3.passed}/${p3.total} SIGKILL recovery scenarios passed`);
+    const p3 = await runPillar3(rootTmp);
+    console.log(`[bench] Pillar 3 (做得稳): ${p3.passed}/${p3.total} SIGKILL recovery scenarios passed`);
 
-  const p2Ok = OFFLINE
-    ? (p2.savingsPct.rpc_C_vs_B ?? 0) > 0 && (p2.savingsPct.estimated_tokens_C_vs_B ?? 0) > 0
-    : p2.allValidUsage && p2.strategies.every((s) => s.correct === s.substantiveTotal);
+    const p2Ok = OFFLINE
+      ? (p2.savingsPct.rpc_C_vs_B ?? 0) > 0 && (p2.savingsPct.estimated_tokens_C_vs_B ?? 0) > 0
+      : p2.allValidUsage && p2.strategies.every((s) => s.correct === s.substantiveTotal);
 
-  const report = {
-    startedAt, finishedAt: new Date().toISOString(), nodeVersion: process.version, offline: OFFLINE,
-    scorer_self_test: selfTest,
-    pillar1_accuracy: p1,
-    pillar2_efficiency: p2,
-    pillar3_crash_recovery: p3,
-    overallOk: selfTest.passed === selfTest.total && p1.passed === p1.total && p2Ok && p3.passed === p3.total,
-  };
-  const outFlagIdx = process.argv.indexOf('--json-out');
-  if (outFlagIdx !== -1 && process.argv[outFlagIdx + 1]) {
-    fs.writeFileSync(path.resolve(process.argv[outFlagIdx + 1]), JSON.stringify(report, null, 2) + '\n', 'utf8');
+    const report = {
+      startedAt, finishedAt: new Date().toISOString(), nodeVersion: process.version, offline: OFFLINE,
+      scorer_self_test: selfTest,
+      pillar1_accuracy: p1,
+      pillar2_efficiency: p2,
+      pillar3_crash_recovery: p3,
+      overallOk: selfTest.passed === selfTest.total && p1.passed === p1.total && p2Ok && p3.passed === p3.total,
+    };
+    const outFlagIdx = process.argv.indexOf('--json-out');
+    if (outFlagIdx !== -1 && process.argv[outFlagIdx + 1]) {
+      fs.writeFileSync(path.resolve(process.argv[outFlagIdx + 1]), JSON.stringify(report, null, 2) + '\n', 'utf8');
+    }
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.overallOk) process.exitCode = 1;
+  } finally {
+    fs.rmSync(rootTmp, { recursive: true, force: true });
   }
-  console.log(JSON.stringify(report, null, 2));
-  if (!report.overallOk) process.exitCode = 1;
-} finally {
-  fs.rmSync(rootTmp, { recursive: true, force: true });
+}
+
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectRun) {
+  await runMain();
 }

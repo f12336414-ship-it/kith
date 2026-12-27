@@ -18,6 +18,7 @@ import { persistChatAttachments, sanitizeChatAttachments } from './chat-attachme
 import { ChatContextManager } from './chat-context-manager.js';
 import type { DelegatedMemoryLease, MemoryDelegationManager } from '../memory/memory-delegation-manager.js';
 import type { MemoryRecallBridge } from '../memory/memory-recall-bridge.js';
+import { shouldAutoRecallForChat } from '../memory/recall-entry-gate.js';
 import { ChatSessionPool } from './chat-session-pool.js';
 import { ChatTurnTracker } from './chat-trace.js';
 import { DEFAULT_CHAT_INTERNAL_TOOLS, isL0ChatPermissionAllowed } from '../permissions/permission-policy.js';
@@ -181,10 +182,10 @@ export class ChatLane {
       ensureCurrent();
       tracker.recordStep('session', warmReused ? '复用温热会话' : '创建模型会话', sessStartMs, `${engine} · ${scopeId}`);
       const wsSlug = parseWorkstreamScopeSlug(scopeId);
-      const hasPriorTurns = entry.seeded || entry.turnsInSession > 0;
+      const isSmallTalk = !systemTrigger && shouldAutoRecallForChat(cleanInput, { isWarmSession: false }).reason === 'small_talk_or_ack';
       const activeTasks = this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId);
       const recallPromise = !systemTrigger && this.deps.memoryRecall
-        ? this.deps.memoryRecall.recallForChatTurn({ scopeId, sessionId: entry.handle.sessionId, query: cleanInput, isWarmSession: hasPriorTurns, isAcpEngine: engine.startsWith('acp:'), excludeTaskIds: activeTasks.map((t) => t.id), workId: wsSlug ? this.deps.resolveWorkId?.(wsSlug) : undefined }).catch(() => null)
+        ? this.deps.memoryRecall.recallForChatTurn({ scopeId, sessionId: entry.handle.sessionId, query: cleanInput, isWarmSession: entry.hasSubstantiveContext, isAcpEngine: engine.startsWith('acp:'), excludeTaskIds: activeTasks.map((t) => t.id), workId: wsSlug ? this.deps.resolveWorkId?.(wsSlug) : undefined }).catch(() => null)
         : Promise.resolve(null);
       const { persisted, historySuffix, promptSuffix } = persistChatAttachments(attachments, entry.handle.sessionId, userMsgId, this.deps.maintenance);
       const discoveryHint = !systemTrigger ? this.deps.resolveDiscoveryHint?.(cleanInput, scopeId) : undefined;
@@ -195,25 +196,20 @@ export class ChatLane {
       const ctxStartMs = Date.now();
       const dynCaps = this.deps.getDynamicCapabilities?.() ?? [];
       const recalledMemory = await recallPromise;
-      const { payload, isBootstrap } = buildChatPrompt(this.deps, this.ctxMgr, this.slots, entry, userMsgId, turnInput, activeTasks, dynCaps, recalledMemory);
+      const { payload, historyPayload, isBootstrap } = buildChatPrompt(this.deps, this.ctxMgr, this.slots, entry, userMsgId, turnInput, activeTasks, dynCaps, recalledMemory);
       tracker.recordStep('context', isBootstrap ? '首次装配记忆槽位' : '增量对话信封', ctxStartMs, `${payload.length} 字符 · ${scopeId} · 活跃任务 ${activeTasks.length}`);
       const assembledPrompt = payload;
 
       const text = redactedStream((delta) => this.deps.eventBus.emit('chat.delta', { sessionId: entry.handle.sessionId, scopeId, messageId: assistantMsgId, delta }));
       const thought = redactedStream((delta) => tracker.addThought(delta));
-      const callbacks = {
-        onTextDelta: text.push, onThoughtDelta: thought.push,
-        onToolUpdate: (id: string, title: string, status: string) => tracker.addTool(id, title, status),
-      };
-
+      const callbacks = { onTextDelta: text.push, onThoughtDelta: thought.push, onToolUpdate: (id: string, title: string, status: string) => tracker.addTool(id, title, status) };
       const effortStartMs = Date.now();
       const effort = classifyChatEffort(cleanInput, activeTasks.length);
       const switchedModel = await entry.handle.setEffort?.(effort.tier);
       tracker.recordStep('effort', `思考档位: ${effort.tier}`, effortStartMs, [switchedModel, effort.reason].filter(Boolean).join(' · '));
-
       const inferStartMs = tracker.emitRunning('inference', '引擎推理', engine);
       ensureCurrent();
-      let result = await entry.handle.prompt(payload, callbacks, persisted);
+      let result = await entry.handle.prompt(payload, callbacks, persisted, { historyText: historyPayload });
       ensureCurrent();
       if (!result.text.trim() && isNormalStop(result) && !systemTrigger) {
         result = await recoverEmptyReply(this.deniedToolsInTurn, this.deps.getPersona?.()?.userName?.trim(), entry, cleanInput, dynCaps, result, callbacks, tracker);
@@ -242,6 +238,7 @@ export class ChatLane {
         durationMs: result.durationMs, ttftMs: result.ttftMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens, thoughtTokens: result.thoughtTokens, model: result.model,
       });
 
+      if (!isSmallTalk || result.toolCalls > 0 || Boolean(recalledMemory) || activeTasks.length > 0 || systemTrigger) entry.hasSubstantiveContext = true;
       entry.turnsInSession += 1;
       entry.charsInSession += cleanInput.length + finalReply.length + persisted.length * 600;
       if (incomplete) await this.pool.resetScope(scopeId, 'incomplete turn');
