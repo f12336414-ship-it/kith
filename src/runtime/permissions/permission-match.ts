@@ -80,7 +80,7 @@ const rank = { allow: 0, ask: 1, redirect: 2, deny: 3 };
 const system = '系统保护';
 const DISCOVERY_DENIED_RULES = new Set<Rule>([
   'publish', 'reply', 'draft', 'mail', 'unlock', 'memory', 'memoryMutate', 'skill',
-  'sandbox', 'install', 'deleteFile', 'outside', 'unverifiedShell', 'restricted',
+  'sandbox', 'install', 'deleteFile', 'outside', 'unverifiedShell', 'restricted', 'siteCredential',
 ]);
 const TEMP_WORKER_ALLOWED_RULES = new Set<Rule>([
   'sandbox', 'publicRead', 'workspaceWrite', 'read',
@@ -177,7 +177,7 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
   if ((t.readOnly || t.denyPlatformWrites) && (isPublish(key) || key === 'draft' || key === 'mail' || key === 'unlock')) {
     return fixed('deny', t.readOnly ? '只读核验任务' : '仅预览或受限任务禁止平台外发');
   }
-  if (policy.allowAll && RULES[key].choices.includes('allow')) return fixed('allow', '全部放行');
+  if (policy.allowAll && RULES[key].choices.some(v => v === 'allow')) return fixed('allow', '全部放行');
   const levels = layers(policy, t, key);
   const config = levels.find(v => v.rules?.[key]);
   const notice = levels.find(v => v.notices?.[key]);

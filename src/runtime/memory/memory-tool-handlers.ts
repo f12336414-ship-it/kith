@@ -22,6 +22,7 @@ export interface MemoryToolHandlerDeps {
   resolveScope: (ctx?: ToolExecutionContext) => string;
   inspectTask: (taskId: string) => TaskRecord | null;
   resolveWorkId?: (slug: string) => string | undefined;
+  getTaskMemoryDenialReason?: (taskId: string) => string | undefined;
   authorized: <T>(
     ctx: ToolExecutionContext | undefined,
     name: string,
@@ -51,7 +52,13 @@ export function createMemoryToolHandlers(
   'memoryRecall' | 'memoryTimeline' | 'memorySource' | 'memoryReflect' | 'memoryCorrect' | 'memoryForget'
 > {
   function resolveCaller(ctx?: ToolExecutionContext): ResolvedMemoryCaller {
-    if (ctx?.taskId) assertNotRestrictedTask(deps.inspectTask(ctx.taskId));
+    if (ctx?.taskId) {
+      assertNotRestrictedTask(deps.inspectTask(ctx.taskId));
+      const deniedReason = deps.getTaskMemoryDenialReason?.(ctx.taskId);
+      if (deniedReason) {
+        throw new Error(`Forbidden: task delegated memory access denied (${deniedReason})`);
+      }
+    }
     const origin = deps.resolveScope(ctx);
     if (origin === 'ws:discovery') {
       throw new Error('Forbidden: ws:discovery cannot access private long-term memory');
@@ -143,7 +150,7 @@ export function createMemoryToolHandlers(
             memoryId: input.memoryId,
             expectedRevision: input.expectedRevision,
             value: input.value,
-            basis: input.basis ?? 'user_explicit',
+            basis: input.basis ?? 'model_inferred',
             effectiveFrom: input.effectiveFrom ?? new Date().toISOString(),
             retroactive: input.retroactive,
             sourceEventIds: input.sourceEventIds ?? [],

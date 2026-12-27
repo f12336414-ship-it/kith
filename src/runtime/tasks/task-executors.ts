@@ -49,7 +49,7 @@ export interface WorkerServices extends ExecutionServices, StepContextDeps {
   canonicalizePath?: (target: string) => string;
   getLocalToolsSummary?: () => string;
   memoryRecall?: Pick<MemoryRecallBridge, 'recallForWorkerTask'>;
-  memoryDelegation?: Pick<MemoryDelegationManager, 'forkForWorkerTask'>;
+  memoryDelegation?: Pick<MemoryDelegationManager, 'forkForWorkerTask'> & Partial<Pick<MemoryDelegationManager, 'resolveActiveParentGrantId'>>;
   resolveWorkId?: (slug: string) => string | undefined;
 }
 
@@ -146,10 +146,10 @@ export async function executeWorkerTask(
     if (selection && (appliedLessonIds.length > 0 || selection.cleanBaseline)) {
       traceEvents.push({ step: 'lessons', cleanBaseline: selection.cleanBaseline, lessonIds: appliedLessonIds });
     }
-    const recalledMemory = await deps.memoryRecall?.recallForWorkerTask({
-      scopeId: task.scopeId ?? 'main', workId: slug ? deps.resolveWorkId?.(slug) : undefined,
+    const recalledMemory = delegation.memoryAccessDenied ? null : await deps.memoryRecall?.recallForWorkerTask({
+      taskId: task.id, scopeId: task.scopeId ?? 'main', workId: slug ? deps.resolveWorkId?.(slug) : undefined,
       query: typeof payload.objective === 'string' && payload.objective.trim() ? payload.objective : task.title,
-      ephemeralWorker: task.capabilityCeiling?.ephemeralWorker,
+      ephemeralWorker: task.capabilityCeiling?.ephemeralWorker, memoryAccessDenied: delegation.memoryAccessDenied,
       previewOnly: task.capabilityCeiling?.previewOnly, readOnly: task.capabilityCeiling?.readOnly,
     }).catch(() => null);
     const promptText = [

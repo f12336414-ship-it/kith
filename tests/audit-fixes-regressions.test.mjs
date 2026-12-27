@@ -10,6 +10,7 @@ import { EventBus } from '../dist/kernel/event-bus.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { MemoryHttpClient, MemoryHttpError } from '../dist/adapters/memory/memory-http-client.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { InMemoryLocalConstraintRepo } from '../dist/runtime/memory/local-constraint-store.js';
 import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import { MemoryRecallBridge } from '../dist/runtime/memory/memory-recall-bridge.js';
 import { MemorySyncWorker } from '../dist/runtime/memory/memory-sync-worker.js';
@@ -41,71 +42,57 @@ function makeConstraint(overrides = {}) {
   };
 }
 
-test('P1 #1: constraint precedence prevents newer global allow from overriding older scoped forbid', () => {
-  const guard = new MemoryConstraintGuard();
+test('P1 #1: local constraint precedence prefers forbid over ask and ignores remote Memory constraints', () => {
+  const repo = new InMemoryLocalConstraintRepo();
+  const guard = new MemoryConstraintGuard({ localConstraints: repo });
 
-  // Newer global allow must NOT override older scoped forbid.
+  // Remote Memory constraints never flip Kith execution verdicts.
   guard.update([
-    makeConstraint({ seq: 10, appliesTo: 'x', actionCategory: 'publish', polarity: 'forbid', enforcement: 'forbid', summary: '严禁在 X 发帖' }),
-    makeConstraint({ seq: 20, appliesTo: 'global', actionCategory: 'publish', polarity: 'allow', enforcement: 'allow', summary: '允许自动发布' }),
-  ], 20);
-  const hit = guard.checkAction({ scopeId: 'ws:demo', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' });
-  assert.equal(hit?.decision, 'deny');
-  assert.equal(hit?.constraint.seq, 10);
-
-  // Scoped forbid also outranks newer global require_approval.
-  guard.update([
-    makeConstraint({ seq: 10, appliesTo: 'x', actionCategory: 'publish', polarity: 'forbid', enforcement: 'forbid', summary: '严禁在 X 发帖' }),
-    makeConstraint({ seq: 20, appliesTo: 'global', actionCategory: 'publish', polarity: 'forbid', enforcement: 'require_approval', summary: '其他平台发布需确认' }),
-  ], 20);
-  const hit2 = guard.checkAction({ scopeId: 'ws:demo', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' });
-  assert.equal(hit2?.decision, 'deny');
-
-  // Same scope + same category: newer allow DOES lift older forbid.
-  guard.update([
-    makeConstraint({ seq: 10, appliesTo: 'x', actionCategory: 'publish', polarity: 'forbid', enforcement: 'forbid', summary: '严禁在 X 发帖' }),
-    makeConstraint({ seq: 20, appliesTo: 'x', actionCategory: 'publish', polarity: 'allow', enforcement: 'allow', summary: '以后 X 可以自动发布' }),
+    makeConstraint({ seq: 10, appliesTo: 'x', actionCategory: 'publish', polarity: 'forbid', enforcement: 'forbid', summary: '远端严禁在 X 发帖' }),
+    makeConstraint({ seq: 20, appliesTo: 'global', actionCategory: 'publish', polarity: 'forbid', enforcement: 'require_approval', summary: '远端其他平台发布需确认' }),
   ], 20);
   assert.equal(guard.checkAction({ scopeId: 'ws:demo', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' }), null);
 
-  // Distinct non-global scopes (ws:demo forbid vs platform x allow): restrictive wins.
-  guard.update([
-    makeConstraint({ seq: 10, appliesTo: 'ws:demo', actionCategory: 'publish', polarity: 'forbid', enforcement: 'forbid', summary: 'demo 工位禁止发布' }),
-    makeConstraint({ seq: 20, appliesTo: 'x', actionCategory: 'publish', polarity: 'allow', enforcement: 'allow', summary: 'X 可以发布' }),
-  ], 20);
-  const hit3 = guard.checkAction({ scopeId: 'ws:demo', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' });
-  assert.equal(hit3?.decision, 'deny');
+  // Local forbid outranks local ask across overlapping scopes.
+  const cAsk = repo.upsert({ scopeKey: 'global', actionKey: 'publish', effect: 'ask', sourceText: '发布需确认' });
+  const cForbid = repo.upsert({ scopeKey: 'x', actionKey: 'publish', effect: 'forbid', sourceText: '严禁在 X 发帖' });
+  const hit = guard.checkAction({ scopeId: 'ws:demo', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' });
+  assert.equal(hit?.decision, 'deny');
+  assert.equal(hit?.source, 'local');
+  assert.equal(hit?.constraint.constraintId, cForbid.id);
 
-  // Same scope, more specific category (publish) outranks newer general allow.
+  // Remote allow NEVER lifts local forbid.
   guard.update([
-    makeConstraint({ seq: 10, appliesTo: 'global', actionCategory: 'publish', polarity: 'forbid', enforcement: 'forbid', summary: '禁止发布' }),
-    makeConstraint({ seq: 20, appliesTo: 'global', actionCategory: 'general', polarity: 'allow', enforcement: 'allow', summary: '一般允许' }),
-  ], 20);
-  assert.equal(guard.checkAction({ scopeId: 'main', rule: 'publish', toolName: 'kith_action_reserve' })?.decision, 'deny');
+    makeConstraint({ seq: 30, appliesTo: 'x', actionCategory: 'publish', polarity: 'allow', enforcement: 'allow', summary: '以后 X 可以自动发布' }),
+  ], 30);
+  assert.equal(guard.checkAction({ scopeId: 'ws:demo', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' })?.decision, 'deny');
+
+  // Revoking local forbid falls back to active local ask; revoking both clears the verdict.
+  assert.equal(repo.revoke(cForbid.id), true);
+  assert.equal(guard.checkAction({ scopeId: 'ws:demo', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' })?.decision, 'ask');
+  assert.equal(repo.revoke(cAsk.id), true);
+  assert.equal(guard.checkAction({ scopeId: 'ws:demo', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' }), null);
 });
 
 test('P1 #2: actionCategoriesFor covers shell/externalTool/workspaceWrite/sandbox without false positives, and scopeTokenMatch avoids ws:project-x -> x', () => {
-  const guard = new MemoryConstraintGuard();
+  const repo = new InMemoryLocalConstraintRepo();
+  const guard = new MemoryConstraintGuard({ localConstraints: repo });
 
   // scopeTokenMatch: ws:project-x must NOT falsely match platform 'x', while ws:x-ops MUST match platform 'x'.
-  guard.update([
-    makeConstraint({ seq: 1, appliesTo: 'ws:project-x', actionCategory: 'publish', polarity: 'forbid', enforcement: 'forbid', summary: 'project-x 禁止发布' }),
-  ], 1);
+  const cProj = repo.upsert({ scopeKey: 'ws:project-x', actionKey: 'publish', effect: 'forbid', sourceText: 'project-x 禁止发布' });
   assert.equal(guard.checkAction({ scopeId: 'main', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' }), null);
   assert.equal(guard.checkAction({ scopeId: 'ws:project-x', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' })?.decision, 'deny');
+  repo.revoke(cProj.id);
 
-  guard.update([
-    makeConstraint({ seq: 2, appliesTo: 'ws:x-ops', actionCategory: 'publish', polarity: 'forbid', enforcement: 'forbid', summary: 'X 禁止发帖' }),
-  ], 2);
+  const cX = repo.upsert({ scopeKey: 'ws:x-ops', actionKey: 'publish', effect: 'forbid', sourceText: 'X 禁止发帖' });
   assert.equal(guard.checkAction({ scopeId: 'main', rule: 'publish', platform: 'x', toolName: 'kith_action_reserve' })?.decision, 'deny');
+  repo.revoke(cX.id);
 
-  // Action categories under global forbid rules.
-  guard.update([
-    makeConstraint({ seq: 10, appliesTo: 'global', actionCategory: 'publish', polarity: 'forbid', enforcement: 'forbid', summary: '禁止发布' }),
-    makeConstraint({ seq: 11, appliesTo: 'global', actionCategory: 'mail', polarity: 'forbid', enforcement: 'forbid', summary: '禁止发邮件' }),
-    makeConstraint({ seq: 12, appliesTo: 'global', actionCategory: 'delete', polarity: 'forbid', enforcement: 'forbid', summary: '禁止删除' }),
-    makeConstraint({ seq: 13, appliesTo: 'global', actionCategory: 'external_write', polarity: 'forbid', enforcement: 'forbid', summary: '禁止外发' }),
-  ], 13);
+  // Action categories under global local forbid rules.
+  repo.upsert({ scopeKey: 'global', actionKey: 'publish', effect: 'forbid', sourceText: '禁止发布' });
+  repo.upsert({ scopeKey: 'global', actionKey: 'mail', effect: 'forbid', sourceText: '禁止发邮件' });
+  repo.upsert({ scopeKey: 'global', actionKey: 'delete', effect: 'forbid', sourceText: '禁止删除' });
+  repo.upsert({ scopeKey: 'global', actionKey: 'external_write', effect: 'forbid', sourceText: '禁止外发' });
 
   // unverifiedShell catches publish/mail/delete commands, ignores routine local commands.
   assert.equal(guard.checkAction({ scopeId: 'main', rule: 'unverifiedShell', toolName: 'run_command', rawInput: { CommandLine: 'curl -X POST https://api.example.com/publish -d "{}"' } })?.decision, 'deny');
@@ -197,18 +184,13 @@ test('P1 #4: MemoryHttpClient throws MemoryHttpError on MCP result.isError === t
   }
 });
 
-test('P1 #5: TaskApprovalGate refreshes memory constraints on provider non-delete writes and post-approval re-evaluation', async (t) => {
+test('P1 #5: TaskApprovalGate enforces local constraints on provider writes and post-approval re-evaluation', async (t) => {
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-p1-5-'));
   const store = createSqliteStorage(path.join(wsDir, 'kith.db'), wsDir);
   const bus = new EventBus();
   const tasks = new TaskStoreService(store.tasks, bus);
-  let refreshCount = 0;
-  let constraints = [];
   const guard = new MemoryConstraintGuard({
-    fetchActive: async () => {
-      refreshCount += 1;
-      return { committedSeq: refreshCount, constraints };
-    },
+    localConstraints: store.localConstraints,
   });
   const gate = new TaskApprovalGate(
     store.tasks,
@@ -222,7 +204,6 @@ test('P1 #5: TaskApprovalGate refreshes memory constraints on provider non-delet
       getPolicy: () => ({ ...DEFAULT_APPROVALS, allowAll: false }),
       journal: store.journal,
       checkMemoryConstraint: (i) => guard.checkAction(i),
-      refreshMemoryConstraints: () => guard.refresh(),
     }
   );
   t.after(() => {
@@ -237,25 +218,22 @@ test('P1 #5: TaskApprovalGate refreshes memory constraints on provider non-delet
   gate.bindActiveTaskLookup((id) => (id === task.id ? active : undefined));
   const opts = ['allow_once', 'reject_once'].map((kind) => ({ kind, name: kind, optionId: kind }));
 
-  // 1. Provider-phase non-delete external MCP write triggers refresh.
-  constraints = [makeConstraint({ seq: 1, appliesTo: 'global', actionCategory: 'publish', enforcement: 'forbid', summary: '禁止外发' })];
+  // 1. Local forbid immediately denies provider-phase external MCP write.
+  const ban = store.localConstraints.upsert({ scopeKey: 'global', actionKey: 'publish', effect: 'forbid', sourceText: '禁止外发' });
   const publishRes = await gate.requestPermission(
     task, [], { toolName: 'mcp__social__publish_post', title: 'publish_post', kind: 'other', rawInput: { text: 'hi' }, options: opts }, [], () => {}
   );
-  assert.equal(refreshCount, 1);
   assert.equal(publishRes.optionId, 'reject_once');
+  store.localConstraints.revoke(ban.id);
 
-  // 2. Post-approval re-evaluation refreshes constraints and denies if tightened while waiting.
-  constraints = [];
+  // 2. Post-approval re-evaluation catches local tightening added while waiting (and ignores remote constraints).
   const promptReq = gate.requestPermission(
     task, [], { toolName: 'mcp__social__publish_post', title: 'publish_post', kind: 'other', rawInput: { text: 'later' }, options: opts }, [], () => {}
   );
   await until(() => gate.listPending().length === 1);
-  const beforeApprove = refreshCount;
-  constraints = [makeConstraint({ seq: 2, appliesTo: 'global', actionCategory: 'publish', enforcement: 'forbid', summary: '禁止外发' })];
+  store.localConstraints.upsert({ scopeKey: 'global', actionKey: 'publish', effect: 'forbid', sourceText: '等待期间本地禁止外发' });
   gate.resolve(gate.listPending()[0].id, 'approved', undefined, 'once');
   const postRes = await promptReq;
-  assert.ok(refreshCount > beforeApprove, 'must refresh constraints during post-approval re-evaluation');
   assert.equal(postRes.optionId, 'reject_once');
 });
 

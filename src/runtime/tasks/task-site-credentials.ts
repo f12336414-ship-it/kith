@@ -27,7 +27,7 @@ export function isTaskEligibleForSiteCredentials(task: TaskRecord, payload: Reco
   if (task.scopeId === 'ws:discovery') return false;
   if (payload.readOnly || payload.previewOnly || payload.recoveryMode === 'reconcile_readonly') return false;
   const limits = taskLimits(task);
-  return !limits.readOnly && !limits.denyPlatformWrites && !limits.ephemeralWorker;
+  return !limits.readOnly && !limits.denyPlatformWrites && !limits.limited && !limits.ephemeralWorker;
 }
 
 export function buildTaskCredentialEnv(

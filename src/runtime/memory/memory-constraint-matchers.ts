@@ -1,5 +1,4 @@
 import type {
-  MemoryActiveConstraintDto,
   MemoryConstraintActionCategory,
   MemoryConstraintCheckInput,
 } from '../../contracts/memory-constraints.js';
@@ -34,12 +33,6 @@ const DRAFT_EVIDENCE_RE = /(?:^|[^a-z])draft(?:$|[^a-z])|草稿/i;
 const SHELL_EXT_WRITE_RE = /\bcurl\b.*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\b|-F\b)|\bwget\b.*--post|\b(?:git\s+push|npm\s+publish|scp|rsync|ssh)\b|\bgh\s+(?:pr|issue|release)\s+create\b/i;
 const TOOL_EXT_WRITE_RE = /(?:^|[^a-z])(?:publish|post|send|submit|write|push|create|update|upload|tweet|mail|email|reply|comment|delete|remove)(?:$|[^a-z])/i;
 const SANDBOX_NET_RE = /\b(?:https?:\/\/|curl\b|wget\b|requests\.(?:post|put|patch|delete)|fetch\s*\()/i;
-
-const ENFORCEMENT_RANK: Readonly<Record<MemoryActiveConstraintDto['enforcement'], number>> = {
-  allow: 0,
-  require_approval: 1,
-  forbid: 2,
-};
 
 const CATEGORY_KEYWORD_RE: Readonly<Record<Exclude<MemoryConstraintActionCategory, 'general'>, RegExp>> = {
   publish: /发布|发文|发帖|推送|公开|发表|群发|\b(?:publish|post)\b/i,
@@ -147,50 +140,6 @@ export function scopeTokenMatch(candidate: string, scopeId: string, workId?: str
     if (exact ? exact.test(c) : (c === plat || c === `ws:${plat}-ops` || c === `${plat}-ops`)) return true;
   }
   return false;
-}
-
-function scopeRank(cst: MemoryActiveConstraintDto): number {
-  return cst.appliesTo.trim().toLowerCase() === 'global' ? 0 : 1;
-}
-
-function categoryRank(cst: MemoryActiveConstraintDto): number {
-  if (cst.actionCategory === 'general') return 0;
-  return cst.actionCategory === 'external_write' ? 1 : 2;
-}
-
-export function compareConstraints(a: MemoryActiveConstraintDto, b: MemoryActiveConstraintDto): number {
-  const sDiff = scopeRank(b) - scopeRank(a);
-  if (sDiff !== 0) return sDiff;
-  const cDiff = categoryRank(b) - categoryRank(a);
-  if (cDiff !== 0) return cDiff;
-  const sameTarget = a.appliesTo.trim().toLowerCase() === b.appliesTo.trim().toLowerCase()
-    && a.actionCategory === b.actionCategory;
-  if (sameTarget) return b.seq - a.seq;
-  const rankA = a.polarity === 'allow' ? 0 : ENFORCEMENT_RANK[a.enforcement];
-  const rankB = b.polarity === 'allow' ? 0 : ENFORCEMENT_RANK[b.enforcement];
-  if (rankB !== rankA) return rankB - rankA;
-  return b.seq - a.seq;
-}
-
-export function constraintAppliesToScope(
-  cst: MemoryActiveConstraintDto,
-  scopeId: string,
-  workId?: string,
-  platform?: string
-): boolean {
-  if (cst.appliesTo === 'global') {
-    return !cst.excludedScopes.some((ex) => scopeTokenMatch(ex, scopeId, workId, platform));
-  }
-  return scopeTokenMatch(cst.appliesTo, scopeId, workId, platform);
-}
-
-export function constraintMatchesCategories(
-  cst: MemoryActiveConstraintDto,
-  categories: readonly MemoryConstraintActionCategory[]
-): boolean {
-  if (categories.length === 0) return false;
-  if (cst.actionCategory !== 'general') return categories.includes(cst.actionCategory);
-  return categories.some((cat) => cat !== 'general' && CATEGORY_KEYWORD_RE[cat].test(cst.summary));
 }
 
 export function localConstraintAppliesToScope(

@@ -394,7 +394,7 @@ test('Global allowAll mode allows every authorizable operation while preserving 
   const draftAll = { ...granular, allowAll: true };
   const preview = await h.api('/api/approval-policy/preview', { selection: { scopeId: 'ws:alpha' }, previous: granular, policy: draftAll });
   for (const [key, spec] of Object.entries(RULES)) {
-    assert.equal(preview.effective[key].decision, key === 'protected' ? 'deny' : 'allow', spec.label);
+    assert.equal(preview.effective[key].decision, spec.choices.includes('allow') ? 'allow' : spec.initial, spec.label);
     assert.equal(preview.effective[key].conditional, false, spec.label);
   }
   assert.equal(preview.total.expanded, 1);

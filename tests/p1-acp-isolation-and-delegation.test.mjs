@@ -15,15 +15,18 @@ import { MemoryHttpClient } from '../dist/adapters/memory/memory-http-client.js'
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { redactJson, redactSecrets } from '../dist/kernel/dlp.js';
+import { createInternalToolHandlers } from '../dist/runtime/internal-tool-handlers.js';
 import {
   DELEGATED_MEMORY_MCP_NAME,
   MemoryDelegationManager,
   deriveTaskDelegationPolicy,
   resolveDelegatedMcpUrl,
 } from '../dist/runtime/memory/memory-delegation-manager.js';
+import { MemoryRecallBridge } from '../dist/runtime/memory/memory-recall-bridge.js';
 import { MemorySyncWorker } from '../dist/runtime/memory/memory-sync-worker.js';
 import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
 import { executeWorkerTask } from '../dist/runtime/tasks/task-executors.js';
+import { attachTaskMemoryDelegation } from '../dist/runtime/tasks/task-resources.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { createMemoryServiceWiring } from '../dist/wiring/memory-wiring.js';
 
@@ -496,6 +499,7 @@ test('MemoryDelegationClient + Manager: main chat open+attach, workstream fork n
   assert.deepEqual(openReq.body.scopes, ['*']);
   assert.deepEqual(openReq.body.sensitivities, ['public', 'private']);
   assert.equal(openReq.body.tools.includes('memory_forget'), false);
+  assert.equal(openReq.body.tools.includes('memory_correct'), false);
 
   const attachReq = mock.requests.find((r) => r.url === '/v1/contexts/attach');
   assert.equal(attachReq.body.parentGrantId, 'g_root_1');
@@ -524,6 +528,8 @@ test('MemoryDelegationClient + Manager: main chat open+attach, workstream fork n
       assert.deepEqual(lease.allowedSensitivities, ['public', 'private']);
       assert.equal(lease.allowedSensitivities.includes('sensitive'), false);
       assert.equal(lease.allowedTools.includes('memory_forget'), false);
+      assert.equal(lease.allowedTools.includes('memory_correct'), false);
+      assert.equal(lease.allowedTools.includes('memory_record_event'), true);
       assert.equal(lease.canWrite, true);
       assert.equal(lease.mcpServer?.url, 'http://127.0.0.1:8788/mcp/memory/delegated');
       assert.match(lease.mcpServer?.headers[0].value ?? '', /^Bearer kms_g_forked_secret_/);
@@ -534,6 +540,8 @@ test('MemoryDelegationClient + Manager: main chat open+attach, workstream fork n
   assert.equal(forkReq1.body.compartment, 'work_alpha_01');
   assert.deepEqual(forkReq1.body.sensitivities, ['public', 'private']);
   assert.equal(forkReq1.body.tools.includes('memory_forget'), false);
+  assert.equal(forkReq1.body.tools.includes('memory_correct'), false);
+  assert.equal(forkReq1.body.tools.includes('memory_record_event'), true);
   assert.equal(forkReq1.body.ttlSec, 3600);
   assert.equal(forkReq1.body.parentGrantId, 'g_root_1');
   assert.ok(mock.requests.some((r) => r.url === '/v1/grants/revoke' && r.body.grantId === seenTaskGrantId));
@@ -583,24 +591,26 @@ test('MemoryDelegationClient + Manager: main chat open+attach, workstream fork n
       assert.ok(Date.parse(lease.expiresAt) <= Date.parse(chatLease2.expiresAt));
     },
   );
-  // Mismatched rotated parentContextId does NOT mix with new activeRoot; opens scoped standalone context instead.
-  let rotatedGrantId;
+  // Mismatched rotated parentContextId MUST FAIL CLOSED (never mix with new activeRoot and never open standalone context!).
+  const openCountBeforeRotate = mock.requests.filter((r) => r.url === '/v1/contexts/open').length;
   await manager.withTaskDelegation(
     {
       taskId: 'task_after_rotate',
       scopeId: 'ws:alpha',
       workId: 'work_alpha_01',
+      originKind: 'user_chat',
       parentContextId: 'ctx_old_rotated_away',
       capabilityCeiling: { autonomy: 'full', origin: 'user_chat' },
     },
     async (lease) => {
-      rotatedGrantId = lease.grantId;
-      assert.equal(lease.active, true);
-      assert.equal(lease.canDelegate, false);
-      assert.deepEqual(lease.allowedScopes, ['work_alpha_01']);
+      assert.equal(lease.active, false);
+      assert.equal(lease.fallback, false);
+      assert.equal(lease.denied, true);
+      assert.equal(lease.reason, 'parent_not_found');
+      assert.equal(lease.mcpServer, undefined);
     },
   );
-  assert.ok(mock.requests.some((r) => r.url === '/v1/grants/revoke' && r.body.grantId === rotatedGrantId));
+  assert.equal(mock.requests.filter((r) => r.url === '/v1/contexts/open').length, openCountBeforeRotate);
   await chatLease2.release();
 
   // Standalone scheduled task (no active chat root) opens scoped non-delegatable context via openContext and revokes cleanly.
@@ -811,7 +821,7 @@ test('MemoryDelegationManager falls back cleanly on disabled, 404, partial open+
   assert.equal(chat404.active, false);
   assert.equal(chat404.fallback, true);
   assert.equal(chat404.reason, 'delegation_unsupported');
-  const task404 = await mgr404.forkForWorkerTask({ taskId: 't2', scopeId: 'ws:alpha', workId: 'work_alpha' });
+  const task404 = await mgr404.forkForWorkerTask({ taskId: 't2', scopeId: 'ws:alpha', workId: 'work_alpha', originKind: 'workstream_schedule' });
   assert.equal(task404.active, false);
   assert.equal(task404.fallback, true);
   assert.equal(task404.reason, 'delegation_unsupported');
@@ -871,7 +881,7 @@ test('MemoryDelegationManager falls back cleanly on disabled, 404, partial open+
     onWarning: (m) => warnings.push(m),
   });
   const okResult = await mgrRevokeFail.withTaskDelegation(
-    { taskId: 't_revoke_fail', scopeId: 'ws:alpha', workId: 'work_alpha' },
+    { taskId: 't_revoke_fail', scopeId: 'ws:alpha', workId: 'work_alpha', originKind: 'workstream_schedule' },
     async (lease) => {
       assert.equal(lease.active, true);
       return 'completed-despite-revoke-err';
@@ -938,4 +948,324 @@ test('MemoryDelegationManager falls back cleanly on disabled, 404, partial open+
   assert.ok(enabledWiring.delegationClient);
   assert.ok(enabledWiring.delegationManager);
   enabledWiring.dispose();
+});
+
+test('P0 #1 & #3: parent-originated tasks fail closed without calling /v1/contexts/open, strip memory MCPs, and block recall/internal tools', async (t) => {
+  const secrets = { get: (k) => (k === 'MEMORY_SYNC_TOKEN' ? 'sync-secret-123' : undefined) };
+  let forkError = null;
+  const mock = await startMockDelegationServer(t, {
+    handler: ({ url, res }) => {
+      if (url === '/v1/contexts/fork' && forkError) {
+        res.writeHead(forkError.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: forkError.error, code: forkError.code }));
+        return true;
+      }
+      return false;
+    },
+  });
+  const settings = {
+    enabled: true,
+    baseUrl: mock.baseUrl,
+    mcpGatewayUrl: 'http://127.0.0.1:8788/mcp/kith/memory',
+    ownerId: 'owner_alice',
+    sourceId: 'kith_local',
+    autoRecall: true,
+    primaryTimeoutMs: 150,
+    semanticTimeoutMs: 700,
+    maxItemsPerTurn: 5,
+    maxCharsPerTurn: 1200,
+    acpCumulativeMaxChars: 4800,
+  };
+  const client = new MemoryDelegationClient({ baseUrl: mock.baseUrl, secrets });
+  const manager = new MemoryDelegationManager({ client, getSettings: () => settings });
+  const openCount = () => mock.requests.filter((r) => r.url === '/v1/contexts/open').length;
+
+  // 1. Standalone trusted scheduler tasks (workstream_schedule, monitor) open scoped non-delegatable contexts cleanly (without memory_correct).
+  for (const originKind of ['workstream_schedule', 'monitor']) {
+    const lease = await manager.forkForWorkerTask({
+      taskId: `t_sched_${originKind}`,
+      scopeId: 'ws:alpha',
+      workId: 'work_alpha',
+      originKind,
+      capabilityCeiling: { autonomy: 'full', origin: originKind === 'monitor' ? 'event_router' : 'workstream_schedule' },
+    });
+    assert.equal(lease.active, true);
+    assert.equal(lease.denied, undefined);
+    assert.equal(lease.canDelegate, false);
+    assert.deepEqual(lease.allowedScopes, ['work_alpha']);
+    assert.equal(lease.allowedTools.includes('memory_correct'), false);
+    assert.equal(lease.allowedTools.includes('memory_forget'), false);
+    assert.equal(lease.allowedTools.includes('memory_record_event'), true);
+    await lease.release();
+  }
+
+  // 2. Open workstream chat root for ws:beta -> cross-compartment mismatch for ws:alpha MUST FAIL CLOSED with 0 /v1/contexts/open calls!
+  const betaChat = await manager.openForChatSession({ scopeId: 'ws:beta', workId: 'work_beta', agentLabel: 'acp:codex' });
+  assert.equal(betaChat.active, true);
+  assert.equal(betaChat.allowedTools.includes('memory_correct'), false);
+  const openBeforeCross = openCount();
+  const crossLease = await manager.forkForWorkerTask({
+    taskId: 't_cross_comp',
+    scopeId: 'ws:alpha',
+    workId: 'work_alpha',
+    originKind: 'user_chat',
+    parentContextId: betaChat.lineage.contextId,
+    parentInvocationId: betaChat.lineage.invocationId,
+    capabilityCeiling: { autonomy: 'full', origin: 'user_chat' },
+  });
+  assert.equal(crossLease.active, false);
+  assert.equal(crossLease.fallback, false);
+  assert.equal(crossLease.denied, true);
+  assert.equal(crossLease.reason, 'parent_scope_mismatch');
+  assert.equal(openCount(), openBeforeCross, 'cross-compartment mismatch must never call /v1/contexts/open');
+  await crossLease.release();
+  await betaChat.release();
+
+  // 3. Parent revoked on server (403 GRANT_REVOKED) -> fail closed, 0 calls to /v1/contexts/open!
+  const mainChat = await manager.openForChatSession({ scopeId: 'main', agentLabel: 'acp:codex' });
+  assert.equal(manager.resolveActiveParentGrantId({ parentContextId: mainChat.lineage.contextId }), mainChat.rootGrantId);
+  forkError = { status: 403, code: 'GRANT_REVOKED', error: 'parent revoked' };
+  const openBeforeRevoke = openCount();
+  const revokedLease = await manager.forkForWorkerTask({
+    taskId: 't_parent_revoked',
+    scopeId: 'ws:alpha',
+    workId: 'work_alpha',
+    originKind: 'user_chat',
+    parentContextId: mainChat.lineage.contextId,
+    parentInvocationId: mainChat.lineage.invocationId,
+    capabilityCeiling: { autonomy: 'full', origin: 'user_chat' },
+  });
+  assert.equal(revokedLease.active, false);
+  assert.equal(revokedLease.fallback, false);
+  assert.equal(revokedLease.denied, true);
+  assert.equal(revokedLease.reason, 'parent_grant_revoked');
+  assert.equal(openCount(), openBeforeRevoke, 'revoked parent must never call /v1/contexts/open');
+  await revokedLease.release();
+  await mainChat.release();
+
+  // 4. Parent expired (403 GRANT_EXPIRED) -> fail closed, 0 calls to /v1/contexts/open!
+  forkError = null;
+  const expChat = await manager.openForChatSession({ scopeId: 'main', agentLabel: 'acp:codex' });
+  forkError = { status: 403, code: 'GRANT_EXPIRED', error: 'parent expired' };
+  const openBeforeExp = openCount();
+  const expLease = await manager.forkForWorkerTask({
+    taskId: 't_parent_expired',
+    scopeId: 'ws:alpha',
+    workId: 'work_alpha',
+    originKind: 'subtask',
+    parentContextId: expChat.lineage.contextId,
+    parentInvocationId: expChat.lineage.invocationId,
+    capabilityCeiling: { autonomy: 'full', origin: 'subtask' },
+  });
+  assert.equal(expLease.active, false);
+  assert.equal(expLease.fallback, false);
+  assert.equal(expLease.denied, true);
+  assert.equal(expLease.reason, 'parent_grant_expired');
+  assert.equal(openCount(), openBeforeExp, 'expired parent must never call /v1/contexts/open');
+  await expLease.release();
+  await expChat.release();
+
+  // 5. Generation bump (403 GRANT_GENERATION_MISMATCH) on parent-originated task -> fail closed, 0 calls to /v1/contexts/open!
+  forkError = null;
+  const genChat = await manager.openForChatSession({ scopeId: 'main', agentLabel: 'acp:codex' });
+  forkError = { status: 403, code: 'GRANT_GENERATION_MISMATCH', error: 'generation changed' };
+  const openBeforeGen = openCount();
+  const genLease = await manager.forkForWorkerTask({
+    taskId: 't_parent_gen',
+    scopeId: 'ws:alpha',
+    workId: 'work_alpha',
+    originKind: 'user_chat',
+    parentContextId: genChat.lineage.contextId,
+    parentInvocationId: genChat.lineage.invocationId,
+    capabilityCeiling: { autonomy: 'full', origin: 'user_chat' },
+  });
+  assert.equal(genLease.active, false);
+  assert.equal(genLease.fallback, false);
+  assert.equal(genLease.denied, true);
+  assert.equal(genLease.reason, 'parent_generation_mismatch');
+  assert.equal(openCount(), openBeforeGen, 'generation bump on parent task must never call /v1/contexts/open');
+  await genLease.release();
+  await genChat.release();
+  forkError = null;
+
+  // 6. Host restart cache loss (fresh manager with empty activeRoots) + attachTaskMemoryDelegation strips static memory MCPs & blocks recall/tools!
+  const restartedManager = new MemoryDelegationManager({ client, getSettings: () => settings });
+  const openBeforeRestart = openCount();
+  const persistedTask = {
+    id: 't_after_restart',
+    scopeId: 'ws:alpha',
+    kind: 'research',
+    title: 'Post-restart parent task',
+    queueProfile: 'workspace',
+    status: 'running',
+    idempotencyKey: 'k1',
+    sideEffect: false,
+    payloadJson: JSON.stringify({ project: 'alpha' }),
+    originKind: 'user_chat',
+    capabilityCeiling: {
+      autonomy: 'full',
+      origin: 'user_chat',
+      memoryLineage: { rootSessionId: 'rs_old', contextId: 'ctx_lost_after_restart', invocationId: 'inv_lost', captureRole: 'owner' },
+    },
+    createdAt: '',
+    updatedAt: '',
+  };
+  const attached = await attachTaskMemoryDelegation(
+    { memoryDelegation: restartedManager, resolveWorkId: () => 'work_alpha', engine: { name: 'acp:codex' } },
+    persistedTask,
+    { project: 'alpha' },
+    [
+      { type: 'http', name: 'kith-core', url: 'http://127.0.0.1:1/mcp/task', headers: [] },
+      { type: 'http', name: 'kith-memory', url: 'http://127.0.0.1:3000/mcp/kith/memory/supervisor', headers: [] },
+      { type: 'http', name: 'browser-use', url: 'http://127.0.0.1:9222/mcp', headers: [] },
+    ],
+  );
+  assert.equal(openCount(), openBeforeRestart, 'host restart cache loss must never call /v1/contexts/open');
+  assert.equal(attached.memoryAccessDenied, true);
+  assert.equal(attached.lease?.active, false);
+  assert.equal(attached.lease?.denied, true);
+  assert.equal(attached.lease?.reason, 'parent_not_found');
+  assert.deepEqual(attached.mcpServers.map((s) => s.name), ['kith-core', 'browser-use']);
+
+  // Recall bridge returns null without touching client when task delegation is denied.
+  let recallCalls = 0;
+  const recallBridge = new MemoryRecallBridge({
+    client: { recall: async () => { recallCalls += 1; return { items: [{ targetKind: 'memory', id: 'm1', text: 'secret' }] }; } },
+    getSettings: () => settings,
+    isTaskMemoryDenied: (id) => restartedManager.isTaskMemoryDenied(id),
+  });
+  assert.equal(
+    await recallBridge.recallForWorkerTask({ taskId: persistedTask.id, scopeId: 'ws:alpha', workId: 'work_alpha', query: 'secret' }),
+    null,
+  );
+  assert.equal(
+    await recallBridge.recallForWorkerTask({ scopeId: 'ws:alpha', workId: 'work_alpha', query: 'secret', memoryAccessDenied: true }),
+    null,
+  );
+  assert.equal(recallCalls, 0);
+
+  // Kith internal memory tools (kith_memory_search, memoryRecall, memoryTimeline, memorySource, memoryReflect) MUST deny the task!
+  let memClientCalls = 0;
+  const mockMemClient = {
+    recall: async () => { memClientCalls += 1; return { items: [] }; },
+    timeline: async () => { memClientCalls += 1; return { items: [] }; },
+    source: async () => { memClientCalls += 1; return { text: '' }; },
+    reflect: async () => { memClientCalls += 1; return { text: '' }; },
+    correct: async () => { memClientCalls += 1; return {}; },
+    forget: async () => { memClientCalls += 1; return {}; },
+  };
+  const tools = createInternalToolHandlers({
+    workspaceDir: makeTmpDir(t, 'kith-p0-tools-'),
+    workstreams: { createWorkstream: () => { throw new Error('unused'); }, updateWorkstream: () => false },
+    memory: { search: () => ({ memories: [{ path: 'local', title: 'local', snippet: 'local', rank: 0 }], lessons: [] }), writeCore: () => {}, appendInbox: () => {}, upsertLesson: () => { throw new Error('unused'); } },
+    tasks: { dispatchTask: () => { throw new Error('unused'); }, inspectTask: (id) => (id === persistedTask.id ? persistedTask : null) },
+    cancelTask: async () => ({ cancelled: false, task: null, cleanupPending: false }),
+    sandbox: { name: 'noop', exec: async () => { throw new Error('unused'); } },
+    skillLoader: { listSkills: () => [], readSkill: () => null },
+    evolution: { applyL1Skill: async () => ({ ok: true }), validateAndRegisterL2Tool: async () => ({ ok: true }) },
+    proactive: { scheduleWakeup: () => {} },
+    loginPrompts: { request: async () => ({ ok: false }) },
+    memoryServiceClient: mockMemClient,
+    resolveWorkId: () => 'work_alpha',
+    getTaskMemoryDenialReason: (id) => restartedManager.getTaskMemoryDenialReason(id),
+    isMemoryServiceEnabled: () => true,
+  });
+  const ctx = { lane: 'task', taskId: persistedTask.id };
+  await assert.rejects(() => tools.memorySearch('secret', 5, ctx), /Forbidden: task delegated memory access denied \(parent_not_found\)/);
+  await assert.rejects(() => tools.memoryRecall({ query: 'secret' }, ctx), /Forbidden: task delegated memory access denied \(parent_not_found\)/);
+  await assert.rejects(() => tools.memoryTimeline({}, ctx), /Forbidden: task delegated memory access denied \(parent_not_found\)/);
+  await assert.rejects(() => tools.memorySource({ targetKind: 'memory', targetId: 'm1' }, ctx), /Forbidden: task delegated memory access denied \(parent_not_found\)/);
+  await assert.rejects(() => tools.memoryReflect({ query: 'secret' }, ctx), /Forbidden: task delegated memory access denied \(parent_not_found\)/);
+  assert.equal(memClientCalls, 0);
+
+  await attached.release();
+  assert.equal(restartedManager.isTaskMemoryDenied(persistedTask.id), false);
+
+  // 7. Standalone originKind CANNOT override present parentContextId (must fail closed, 0 /v1/contexts/open calls).
+  const openBeforeSpoof = openCount();
+  const spoofedStandalone = await restartedManager.forkForWorkerTask({
+    taskId: 't_spoofed_standalone',
+    scopeId: 'ws:alpha',
+    workId: 'work_alpha',
+    originKind: 'workstream_schedule',
+    parentContextId: 'ctx_revoked_parent',
+    capabilityCeiling: { autonomy: 'full', origin: 'workstream_schedule' },
+  });
+  assert.equal(spoofedStandalone.active, false);
+  assert.equal(spoofedStandalone.denied, true);
+  assert.equal(spoofedStandalone.reason, 'parent_not_found');
+  assert.equal(openCount(), openBeforeSpoof);
+  await spoofedStandalone.release();
+
+  // 8. Live parentGrantId propagation + mid-task parent chat release immediately denies child internal memory tools.
+  const liveChat = await manager.openForChatSession({ scopeId: 'main', agentLabel: 'acp:codex' });
+  const liveTask = { ...persistedTask, id: 't_live_child', capabilityCeiling: { autonomy: 'full', origin: 'user_chat', memoryLineage: liveChat.lineage } };
+  const liveAttached = await attachTaskMemoryDelegation(
+    { memoryDelegation: manager, resolveWorkId: () => 'work_alpha', engine: { name: 'acp:codex' } },
+    liveTask,
+    { project: 'alpha' },
+    [{ type: 'http', name: 'kith-core', url: 'http://127.0.0.1:1/mcp/task', headers: [] }],
+  );
+  assert.equal(liveAttached.memoryAccessDenied, false);
+  assert.equal(liveAttached.lease?.active, true);
+  const lastFork = [...mock.requests].reverse().find((r) => r.url === '/v1/contexts/fork');
+  assert.equal(lastFork?.body.parentGrantId, liveChat.rootGrantId);
+  assert.equal(manager.isTaskMemoryDenied(liveTask.id), false);
+
+  // Releasing parent chat while child task is active marks child's delegated memory authority revoked.
+  await liveChat.release();
+  assert.equal(manager.isTaskMemoryDenied(liveTask.id), true);
+  assert.equal(manager.getTaskMemoryDenialReason(liveTask.id), 'parent_grant_revoked');
+  await liveAttached.release();
+  assert.equal(manager.isTaskMemoryDenied(liveTask.id), false);
+
+  // 9. executeWorkerTask skips MemoryRecallBridge and strips memory MCPs when parent delegation fails closed.
+  let workerRecallCalls = 0;
+  const workerPrompts = [];
+  const workerMcps = [];
+  const wsExec = makeTmpDir(t, 'kith-p0-exec-');
+  const execStorage = createSqliteStorage(path.join(wsExec, 'kith.db'), wsExec, { sanitize: redactSecrets, projectSlug: (s) => s.toLowerCase() });
+  t.after(() => execStorage.close());
+  const execTasks = new TaskStoreService(execStorage.tasks, new EventBus());
+  const deniedTask = execTasks.dispatchTask(
+    { scopeId: 'ws:alpha', kind: 'research', title: 'Denied worker', payload: { project: 'alpha', objective: 'check memory' } },
+    undefined,
+    { origin: 'user_chat', memoryLineage: { rootSessionId: 'rs_gone', contextId: 'ctx_gone', invocationId: 'inv_gone', captureRole: 'owner' } },
+  ).task;
+  await executeWorkerTask(
+    {
+      workspaceDir: wsExec,
+      billing: { record: () => {} },
+      maintenance: execStorage.maintenance,
+      taskRepo: execStorage.tasks,
+      eventBus: new EventBus(),
+      engine: {
+        name: 'acp:codex',
+        async createSession(opts) {
+          workerMcps.push(...opts.mcpServers);
+          return {
+            sessionId: 'denied_sess',
+            engine: 'acp:codex',
+            async prompt(text) { workerPrompts.push(text); return { text: 'done', stopReason: 'end_turn', toolCalls: 0, durationMs: 2 }; },
+            async cancel() {},
+            async close() {},
+          };
+        },
+        async dispose() {},
+      },
+      capabilityServer: { start: async () => {}, stop: async () => {}, getMcpServerConfig: () => ({ type: 'http', name: 'kith-core', url: 'http://127.0.0.1:1/mcp/task', headers: [] }) },
+      externalMcps: { getServersForLane: () => [], listConfigs: () => [], saveConfigs: () => {} },
+      skills: { readSkill: () => null },
+      memory: { readCore: () => '', listLessons: () => [] },
+      memoryRecall: { recallForWorkerTask: async () => { workerRecallCalls += 1; return 'SHOULD NOT APPEAR'; } },
+      memoryDelegation: restartedManager,
+      resolveWorkId: () => 'work_alpha',
+      gate: { requestPermission: async () => ({ outcome: 'cancelled', reason: 'test' }), extendBudget: async () => false },
+    },
+    { task: deniedTask, servers: [{ type: 'http', name: 'kith-memory', url: 'http://127.0.0.1:3000/mcp/kith/memory/work/alpha', headers: [] }], resourceKeys: [], controller: new AbortController(), traceEvents: [] },
+    JSON.parse(deniedTask.payloadJson),
+  );
+  assert.equal(workerRecallCalls, 0);
+  assert.equal(workerPrompts.some((p) => p.includes('SHOULD NOT APPEAR')), false);
+  assert.deepEqual(workerMcps.map((s) => s.name), ['kith-core']);
 });

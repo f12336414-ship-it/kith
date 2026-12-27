@@ -101,6 +101,7 @@ export const RULES = {
   install: category(fixed, '安装工具', '在沙箱验证并注册新的 L2 工具。', normal, 'ask'),
   outside: category(fixed, '工作区外写入', '写入授权目录之外或无法确认位置的文件。', normal, 'ask'),
   restricted: category(fixed, '危险命令与外部操作', '系统变更、危险命令或高风险工具。', normal, 'ask'),
+  siteCredential: category(fixed, '托管站点凭据注入', '按最小权限为本次任务注入托管站点令牌，每次必须人工确认，不可被全部放行覆盖。', ['ask', 'deny'] as const, 'ask'),
   protected: category(fixed, '系统保护', '凭据、管理端口、看门狗、跨工位档案等操作不可授权。', ['deny'], 'deny'),
 };
 

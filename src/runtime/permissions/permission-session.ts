@@ -21,7 +21,6 @@ export interface PermissionServices {
   recordChatNotice?: (scope: string, text: string) => void;
   resolveWorkId?: (slug: string) => string | undefined;
   checkMemoryConstraint?: (input: MemoryConstraintCheckInput) => MemoryConstraintCheckResult | null;
-  refreshMemoryConstraints?: () => Promise<void>;
 }
 
 export function taskLimits(task: TaskRecord, autonomy?: PermissionServices['autonomy'], workstreamStatus?: PermissionServices['workstreamStatus']) {
@@ -90,12 +89,10 @@ export class PermissionSession {
         rawInput: req.rawInput,
       });
       if (hit?.decision === 'deny') {
-        const src = hit.source === 'local' ? '本地执行策略' : '长期记忆约束';
-        return { ...v, decision: 'deny' as const, source: src, reason: hit.reason, detail: hit.reason };
+        return { ...v, decision: 'deny' as const, source: '本地执行策略', reason: hit.reason, detail: hit.reason };
       }
       if (hit?.decision === 'ask' && (v.decision === 'allow' || v.decision === 'ask')) {
-        const src = hit.source === 'local' ? '本地执行策略' : '长期记忆约束';
-        return { ...v, decision: 'ask' as const, source: src, reason: hit.reason, detail: hit.reason };
+        return { ...v, decision: 'ask' as const, source: '本地执行策略', reason: hit.reason, detail: hit.reason };
       }
     }
     return v;

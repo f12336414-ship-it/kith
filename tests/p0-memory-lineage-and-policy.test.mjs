@@ -321,7 +321,7 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
   gate.resolve(appr.id, 'approved', undefined, 'once');
   assert.equal((await csdnPrompt).optionId, 'allow_once');
 
-  // Remote tightening (forbid > ask) can further tighten local 'ask' -> 'deny', never weaken local 'forbid' -> 'ask'.
+  // Remote Memory constraints (forbid, require_approval, allow, external harness/worker/backfill) MUST NEVER flip Kith execution verdicts!
   guard.update(
     [
       makeRemoteConstraint({
@@ -340,12 +340,25 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
         summary: '远端仅要求 X 确认',
         seq: 206,
       }),
+      makeRemoteConstraint({
+        constraintId: 'cst_r_forbid_juejin',
+        appliesTo: 'ws:juejin-ops',
+        polarity: 'forbid',
+        enforcement: 'forbid',
+        summary: '远端严禁 Juejin 发布',
+        seq: 207,
+      }),
     ],
-    206,
+    207,
     { datasetId: 'ds_1', epoch: 1, generationId: 'gen_1' },
   );
-  assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision, 'deny');
+  // Local CSDN tightening ('ask') stays 'ask' (NOT flipped to 'deny' by remote forbid); local X forbid stays 'deny'.
+  assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision, 'ask');
+  assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.source, 'local');
   assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:x-ops', platform: 'x' })?.decision, 'deny');
+  assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:x-ops', platform: 'x' })?.source, 'local');
+  // Juejin has NO local constraint -> remote forbid has ZERO effect on Kith execution verdict!
+  assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:juejin-ops', platform: 'juejin' }), null);
 
   // Remote 'allow' never auto-grants permission when base policy is default ('ask').
   guard.update([makeRemoteConstraint({ appliesTo: 'ws:juejin-ops', polarity: 'allow', enforcement: 'allow', seq: 210 })], 210, { datasetId: 'ds_1', epoch: 1, generationId: 'gen_1' });
@@ -465,7 +478,7 @@ test('P0-4: MemoryHttpClient parses generationId across endpoints, sends lineage
   );
 });
 
-test('P0-5: Lineage change (same epoch=1, new generationId, lower seq) resets cursor, clears recall & grants, enters fail-closed ask, then force-replaces constraints', async (t) => {
+test('P0-5: Lineage change (same epoch=1, new generationId, lower seq) resets cursor, clears recall & grants, and preserves local execution constraints', async (t) => {
   const dir = makeTmpDir('kith-p0-lineage-');
   const store = createSqliteStorage(path.join(dir, 'kith.db'), dir);
   t.after(() => {
@@ -641,49 +654,53 @@ test('P0-5: Lineage change (same epoch=1, new generationId, lower seq) resets cu
   assert.equal(wiring.recallBridge.getSessionStats('acp_warm_1').injectedCount, 0, 'Recall cache must be cleared on generation change');
   assert.equal(wiring.constraintGuard.isResyncing(), true);
 
-  // Fail-closed resyncing state: high-impact actions return 'ask' (and local forbid still denies!).
+  // Local execution constraints stay immediately active across remote generation resyncs; remote resyncing never fabricates execution verdicts.
   for (const rule of ['publish', 'budget', 'deleteFile', 'outside', 'restricted', 'reply']) {
-    const verdict = wiring.constraintGuard.checkAction({ rule, toolName: rule, scopeId: 'ws:csdn-ops', platform: 'csdn' });
-    assert.equal(verdict?.decision, 'ask', `expected fail-closed ask while resyncing for rule=${rule}`);
-    assert.equal(verdict?.source, 'resyncing', `expected resyncing source for rule=${rule}`);
+    assert.equal(
+      wiring.constraintGuard.checkAction({ rule, toolName: rule, scopeId: 'ws:csdn-ops', platform: 'csdn' }),
+      null,
+      `remote resyncing must not alter unconstrained execution verdict for rule=${rule}`,
+    );
   }
-  assert.equal(
-    wiring.constraintGuard.checkAction({ rule: 'mail', toolName: 'kith_send_email', scopeId: 'ws:csdn-ops' })?.decision,
-    'deny',
-    'active local forbid must still deny even while resyncing',
-  );
+  const mailVerdict = wiring.constraintGuard.checkAction({ rule: 'mail', toolName: 'kith_send_email', scopeId: 'ws:csdn-ops' });
+  assert.equal(mailVerdict?.decision, 'deny', 'active local forbid must remain immediately enforced across remote restores');
+  assert.equal(mailVerdict?.source, 'local');
   assert.equal(
     wiring.constraintGuard.checkAction({ rule: 'read', toolName: 'read_file', scopeId: 'ws:csdn-ops' }),
     null,
-    'read-only actions stay unblocked while resyncing',
+    'read-only actions stay unblocked',
   );
 
   // Late snapshot from old generation gen_1 (even with seq=99) must be ignored while resyncing!
   wiring.constraintGuard.update([], 99, { datasetId: 'ds_restore', epoch: 1, generationId: 'gen_1' });
   assert.equal(wiring.constraintGuard.isResyncing(), true);
 
-  // 3. Release new generation's constraint refresh (seq=12 < old seq=50) -> force-replaces & exits resyncing!
+  // 3. Release new generation's diagnostic snapshot (seq=12 < old seq=50) -> updates metadata without altering execution verdicts!
   constraintsGate.resolve();
   await until(() => !wiring.constraintGuard.isResyncing(), 1500);
   assert.equal(wiring.constraintGuard.getCommittedSeq(), 12);
   assert.equal(wiring.constraintGuard.getLineage().generationId, 'gen_2');
+  assert.equal(wiring.constraintGuard.list().length, 1);
   assert.equal(
-    wiring.constraintGuard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision,
+    wiring.constraintGuard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' }),
+    null,
+    'remote gen_2 ban must not flip Kith execution verdict without a local constraint',
+  );
+  assert.equal(
+    wiring.constraintGuard.checkAction({ rule: 'mail', toolName: 'kith_send_email', scopeId: 'ws:csdn-ops' })?.decision,
     'deny',
+    'local forbid remains active after remote restore completes',
   );
 
   // Same-lineage older snapshot (gen_2, seq=11) is ignored!
   wiring.constraintGuard.update([], 11, { datasetId: 'ds_restore', epoch: 1, generationId: 'gen_2' });
   assert.equal(wiring.constraintGuard.getCommittedSeq(), 12);
 
-  // Direct update() with a new generationId (same epoch=1, even lower seq=3) FORCE-REPLACES cached remote constraints!
+  // Direct update() with a new generationId (same epoch=1, even lower seq=3) replaces diagnostic metadata cleanly!
   wiring.constraintGuard.update([], 3, { datasetId: 'ds_restore', epoch: 1, generationId: 'gen_3' });
   assert.equal(wiring.constraintGuard.getCommittedSeq(), 3);
   assert.equal(wiring.constraintGuard.getLineage().generationId, 'gen_3');
-  assert.equal(
-    wiring.constraintGuard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' }),
-    null,
-  );
+  assert.equal(wiring.constraintGuard.list().length, 0);
 });
 
 test('P0-6: In-flight write-ack and change-poll generation races never corrupt the new generation cursor', async (t) => {
@@ -935,17 +952,18 @@ test('P0-7: Upgraded v21->v22 cursor with empty lineage detects committedSeq < c
   assert.equal(wiring.recallBridge.getSessionStats('acp_pre_upgrade').injectedCount, 0);
   assert.equal(wiring.constraintGuard.isResyncing(), true);
   assert.equal(
-    wiring.constraintGuard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision,
-    'ask',
+    wiring.constraintGuard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' }),
+    null,
   );
 
-  // Release constraint refresh (seq=120 < old 414) -> force-replaces cached snapshot cleanly!
+  // Release diagnostic snapshot refresh (seq=120 < old 414) -> updates metadata without affecting execution verdicts!
   constraintsGate.resolve();
   await until(() => !wiring.constraintGuard.isResyncing(), 1500);
   assert.equal(wiring.constraintGuard.getCommittedSeq(), 120);
+  assert.equal(wiring.constraintGuard.list().length, 1);
   assert.equal(
-    wiring.constraintGuard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision,
-    'deny',
+    wiring.constraintGuard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' }),
+    null,
   );
 
   // Also verify minimal mock outbox without lineage fields (check.mjs restore shape: cursor=3, committedSeq=2).

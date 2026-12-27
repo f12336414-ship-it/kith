@@ -42,7 +42,7 @@ export interface MemoryConstraintCheckResult {
   decision: 'deny' | 'ask';
   constraint: MemoryActiveConstraintDto;
   reason: string;
-  source?: 'local' | 'remote' | 'resyncing';
+  source?: 'local';
 }
 
 export type LocalExecutionConstraintEffect = 'forbid' | 'ask';

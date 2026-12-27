@@ -339,8 +339,8 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     assert.equal(chatToolNames.includes('kith_memory_correct'), false);
     assert.equal(chatToolNames.includes('kith_memory_forget'), false);
 
-    // Seed a permissive active memory + stale sidecar-style revision check.
-    const srcEv = daemon.store.db.prepare('SELECT event_id FROM events WHERE owner_id = ? LIMIT 1').get(ownerId);
+    // Seed a permissive active memory + stale sidecar-style revision check (anchored on a real user event for user_explicit provenance).
+    const srcEv = daemon.store.db.prepare("SELECT event_id FROM events WHERE owner_id = ? AND actor = 'user' LIMIT 1").get(ownerId);
     const seededMem = daemon.store.createMemory(ownerId, {
       kind: 'preference',
       subjectKey: 'publish_policy',

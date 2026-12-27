@@ -5,7 +5,7 @@ import { profileName } from '../../contracts/browser-profiles.js';
 import type { ExternalMcpConfig } from '../../contracts/runtime-types.js';
 import type { ExternalMcpPort } from '../../contracts/ports.js';
 import type { AcpMcpServerConfig, TaskRecord } from '../../contracts/types.js';
-import type { DelegatedMemoryLease, MemoryDelegationManager } from '../memory/memory-delegation-manager.js';
+import { DELEGATED_MEMORY_MCP_NAME, type DelegatedMemoryLease, type MemoryDelegationManager } from '../memory/memory-delegation-manager.js';
 import { browserTag, webPlatform } from '../workstreams/platform-catalog.js';
 
 function resolveTaskMcpTags(task: TaskRecord, payload: Record<string, unknown>): string[] | undefined {
@@ -115,9 +115,20 @@ export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts &
   };
 }
 
+function isMemoryMcpServer(server: AcpMcpServerConfig): boolean {
+  const name = server.name.trim().toLowerCase();
+  if (name === 'kith-core') return false;
+  if (name === DELEGATED_MEMORY_MCP_NAME || /(?:^|[-_.:/])memory(?:$|[-_.:/])|kith[-_]?mem/i.test(name)) return true;
+  if ('url' in server && typeof server.url === 'string') {
+    return /\/mcp\/(?:kith\/)?memory(?:\/|$)|\/mcp\/memory\/delegated(?:\/|$)|:3195\/mcp(?:\/|$)/i.test(server.url);
+  }
+  return false;
+}
+
 export async function attachTaskMemoryDelegation(
   deps: {
-    memoryDelegation?: Pick<MemoryDelegationManager, 'forkForWorkerTask'>;
+    memoryDelegation?: Pick<MemoryDelegationManager, 'forkForWorkerTask'>
+      & Partial<Pick<MemoryDelegationManager, 'resolveActiveParentGrantId'>>;
     resolveWorkId?: (slug: string) => string | undefined;
     engine: { name: string };
   },
@@ -126,22 +137,43 @@ export async function attachTaskMemoryDelegation(
   baseServers: AcpMcpServerConfig[],
   agentLabel?: string,
   signal?: AbortSignal,
-): Promise<{ mcpServers: AcpMcpServerConfig[]; lease?: DelegatedMemoryLease; release: () => Promise<void> }> {
-  if (!deps.memoryDelegation) return { mcpServers: baseServers, release: async () => {} };
+): Promise<{ mcpServers: AcpMcpServerConfig[]; lease?: DelegatedMemoryLease; memoryAccessDenied: boolean; release: () => Promise<void> }> {
+  if (!deps.memoryDelegation) return { mcpServers: baseServers, memoryAccessDenied: false, release: async () => {} };
   const scopeId = task.scopeId ?? 'main';
   const slug = parseWorkstreamScopeSlug(scopeId) ?? (typeof payload.project === 'string' && payload.project.trim() ? payload.project.trim() : undefined);
   const workId = slug ? deps.resolveWorkId?.(slug) : undefined;
   const lineage = task.memoryLineage ?? task.capabilityCeiling?.memoryLineage;
+  const originKind = task.originKind ?? task.capabilityCeiling?.origin;
+  const hasParentHints = Boolean(lineage?.contextId || lineage?.invocationId || originKind === 'user_chat' || originKind === 'subtask');
+  const parentGrantId = hasParentHints
+    ? deps.memoryDelegation.resolveActiveParentGrantId?.({
+        parentContextId: lineage?.contextId,
+        parentInvocationId: lineage?.invocationId,
+        scopeId,
+      })
+    : undefined;
   const lease = await deps.memoryDelegation.forkForWorkerTask({
     taskId: task.id,
     scopeId,
     workId,
+    originKind,
     capabilityCeiling: task.capabilityCeiling,
     agentLabel: agentLabel || deps.engine.name,
+    parentGrantId,
     parentContextId: lineage?.contextId,
     parentInvocationId: lineage?.invocationId,
     signal,
   });
-  const mcpServers = lease.active && lease.mcpServer ? [...baseServers, lease.mcpServer] : baseServers;
-  return { mcpServers, lease, release: () => lease.release() };
+  if (lease.denied) {
+    return {
+      mcpServers: baseServers.filter((s) => !isMemoryMcpServer(s)),
+      lease,
+      memoryAccessDenied: true,
+      release: () => lease.release(),
+    };
+  }
+  const mcpServers = lease.active && lease.mcpServer
+    ? [...baseServers.filter((s) => !isMemoryMcpServer(s)), lease.mcpServer]
+    : baseServers;
+  return { mcpServers, lease, memoryAccessDenied: false, release: () => lease.release() };
 }

@@ -7,6 +7,7 @@ import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-
 import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js';
 import { buildMinimalChildEnv } from '../dist/adapters/engines/acp/acp-launch.js';
 import { buildDynamicCapabilities } from '../dist/runtime/capability-catalog.js';
+import { canReuse } from '../dist/runtime/permissions/permission-match.js';
 import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permissions/permission-policy.js';
 import {
   buildTaskCredentialEnv,
@@ -224,13 +225,31 @@ test('site_credential_mount permission gating and task credential helpers', asyn
   const req = { sessionId: 't1', toolName: 'site_credential_mount', title: 'mount', rawInput: { sites: ['github'] }, options: [] };
   const normal = decideTaskPermission(req, { scopeId: 'main', policy: { defaults: { restricted: 'ask' }, scopes: {} } });
   assert.equal(normal.decision, 'ask');
-  assert.equal(normal.rule, 'restricted');
+  assert.equal(normal.rule, 'siteCredential');
+  assert.equal(canReuse(normal.facts, normal.rule), false);
 
+  // Immune to allowAll and defaults.restricted='allow' on main and eligible full workstreams.
+  const allowAllPolicy = { allowAll: true, defaults: { restricted: 'allow' }, scopes: {} };
+  for (const ctx of [
+    { scopeId: 'main', policy: allowAllPolicy },
+    { scopeId: 'main', policy: { defaults: { restricted: 'allow' }, scopes: {} } },
+    { scopeId: 'ws:csdn-ops', fullWorkstream: true, limited: false, policy: allowAllPolicy },
+  ]) {
+    const verdict = decideTaskPermission(req, ctx);
+    assert.equal(verdict.decision, 'ask');
+    assert.equal(verdict.rule, 'siteCredential');
+    assert.equal(canReuse(verdict.facts, verdict.rule), false);
+  }
+
+  // Restricted / limited tasks are ALWAYS hard-denied ('protected'), even when allowAll=true!
   for (const ctx of [
     { scopeId: 'main', readOnly: true },
-    { scopeId: 'main', ephemeralWorker: true },
-    { scopeId: 'ws:discovery' },
+    { scopeId: 'main', readOnly: true, policy: allowAllPolicy },
+    { scopeId: 'main', denyPlatformWrites: true, policy: allowAllPolicy },
+    { scopeId: 'main', ephemeralWorker: true, policy: allowAllPolicy },
+    { scopeId: 'ws:discovery', policy: allowAllPolicy },
     { scopeId: 'ws:csdn-ops', limited: true },
+    { scopeId: 'ws:csdn-ops', limited: true, policy: allowAllPolicy },
   ]) {
     const verdict = decideTaskPermission(req, ctx);
     assert.equal(verdict.decision, 'deny');
@@ -244,6 +263,10 @@ test('site_credential_mount permission gating and task credential helpers', asyn
   assert.equal(isTaskEligibleForSiteCredentials(baseTask, {}), true);
   assert.equal(isTaskEligibleForSiteCredentials({ ...baseTask, sideEffect: false }, {}), false);
   assert.equal(isTaskEligibleForSiteCredentials(baseTask, { readOnly: true }), false);
+  assert.equal(
+    isTaskEligibleForSiteCredentials({ ...baseTask, kind: 'workstream-step', scopeId: 'ws:csdn-ops', payloadJson: JSON.stringify({ autonomy: 'draft' }) }, {}),
+    false,
+  );
   assert.deepEqual(buildTaskCredentialEnv(['github'], (k) => k === 'GITHUB_TOKEN' ? 'ghp_OK1234567890abcdefghijklmno' : undefined), {
     GH_TOKEN: 'ghp_OK1234567890abcdefghijklmno',
   });

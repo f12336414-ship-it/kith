@@ -147,8 +147,7 @@ async function bootstrap(): Promise<void> {
       autonomy: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
       workstreamStatus: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.status,
       senderIdentity: selector => emailService.senderIdentity(selector), recordChatNotice, resolveWorkId,
-      checkMemoryConstraint: i => memoryService.constraintGuard?.checkAction(i) ?? null,
-      refreshMemoryConstraints: memoryService.constraintGuard ? () => memoryService.constraintGuard!.refresh() : undefined },
+      checkMemoryConstraint: i => memoryService.constraintGuard?.checkAction(i) ?? null },
   );
   clearPermissionGrants = () => approvalGate.clearGrants();
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
@@ -174,7 +173,7 @@ async function bootstrap(): Promise<void> {
       email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions,
       discoveryRepo: storage.discovery, discoveryFeedback: (i, _ctx) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'kith' }) }),
       recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
-      memoryServiceClient: memoryService.client, resolveWorkId,
+      memoryServiceClient: memoryService.client, resolveWorkId, getTaskMemoryDenialReason: (id) => memoryService.delegationManager?.getTaskMemoryDenialReason(id),
       getActiveTurnMessageId: () => getActiveTurnMessageId(), getActiveTurnMemoryLineage: () => chatLane.getActiveTurnMemoryLineage(), isMemoryServiceEnabled: () => memoryService.enabled,
       missionHandlers: createMissionToolHandlers(missions, missionPromotion, (ctx) => ctx?.taskId ? (tasks.inspectTask(ctx.taskId)?.scopeId ?? 'main') : workstreams ? (chatContext.getActiveWorkstreamSlug() ? `ws:${chatContext.getActiveWorkstreamSlug()}` : 'main') : 'main'),
       authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),

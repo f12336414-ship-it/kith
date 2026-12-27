@@ -118,6 +118,7 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
   const recallBridge = new MemoryRecallBridge({
     client: recallClient,
     getSettings: resolveSettings,
+    isTaskMemoryDenied: (taskId) => delegationManager.isTaskMemoryDenied(taskId),
   });
 
   const constraintGuard = new MemoryConstraintGuard({

@@ -15,28 +15,14 @@ import {
 } from '../../contracts/memory-lineage-types.js';
 import {
   actionCategoriesFor,
-  compareConstraints,
-  constraintAppliesToScope,
-  constraintMatchesCategories,
   localConstraintAppliesToScope,
   localConstraintMatchesAction,
 } from './memory-constraint-matchers.js';
-
-const HIGH_IMPACT_RULES = new Set([
-  'publish', 'unlock', 'budget', 'deleteFile', 'outside', 'restricted', 'mail', 'reply', 'sandbox', 'install', 'memoryMutate',
-]);
-const HIGH_IMPACT_CATEGORIES = new Set<MemoryConstraintActionCategory>([
-  'publish', 'external_write', 'mail', 'delete', 'sandbox', 'reply',
-]);
 
 export interface MemoryConstraintGuardOptions {
   fetchActive?: () => Promise<{ committedSeq: number; constraints: MemoryActiveConstraintDto[] } & MemoryLineageFields>;
   localConstraints?: Pick<LocalExecutionConstraintRepo, 'listActive'>;
   defaultRefreshTimeoutMs?: number;
-}
-
-function isHighImpactAction(input: MemoryConstraintCheckInput, categories: readonly MemoryConstraintActionCategory[]): boolean {
-  return HIGH_IMPACT_RULES.has(input.rule) || categories.some((cat) => HIGH_IMPACT_CATEGORIES.has(cat));
 }
 
 function toLocalConstraintDto(row: LocalExecutionConstraint): MemoryActiveConstraintDto {
@@ -62,33 +48,11 @@ function toLocalConstraintDto(row: LocalExecutionConstraint): MemoryActiveConstr
   };
 }
 
-function makeFailClosedResult(
-  id: string,
-  summary: string,
-  category: MemoryConstraintActionCategory,
-  source: 'resyncing' | 'remote',
-): MemoryConstraintCheckResult {
-  const fallback: MemoryActiveConstraintDto = {
-    constraintId: id,
-    ownerId: '',
-    sourceEventId: '',
-    originWorkId: null,
-    appliesTo: 'global',
-    actionKey: id,
-    actionCategory: category,
-    polarity: 'forbid',
-    enforcement: 'require_approval',
-    excludedScopes: [],
-    summary,
-    status: 'active',
-    version: 0,
-    seq: 0,
-    occurredAt: new Date(0).toISOString(),
-    recordedAt: new Date(0).toISOString(),
-  };
-  return { decision: 'ask', constraint: fallback, reason: `[长期记忆约束] ${summary}`, source };
-}
-
+/**
+ * Execution authority is 100% local to Kith (`local_execution_constraints`).
+ * Remote Memory constraints are tracked solely as diagnostic/sync metadata and
+ * never influence execution verdicts (`checkAction`).
+ */
 export class MemoryConstraintGuard {
   private constraints: MemoryActiveConstraintDto[] = [];
   private committedSeq = 0;
@@ -96,7 +60,6 @@ export class MemoryConstraintGuard {
   private staleLineage?: MemoryLineageFields;
   private initialized = false;
   private resyncing = false;
-  private lastRefreshFailed = false;
   private resyncVersion = 0;
   private inflight: Promise<void> | null = null;
   private readonly defaultTimeoutMs: number;
@@ -142,7 +105,6 @@ export class MemoryConstraintGuard {
       this.staleLineage = undefined;
       this.initialized = true;
       this.resyncing = false;
-      this.lastRefreshFailed = false;
       return;
     }
 
@@ -154,7 +116,6 @@ export class MemoryConstraintGuard {
       this.staleLineage = undefined;
       this.initialized = true;
       this.resyncing = false;
-      this.lastRefreshFailed = false;
       this.resyncVersion += 1;
       return;
     }
@@ -164,7 +125,6 @@ export class MemoryConstraintGuard {
     this.committedSeq = committedSeq;
     this.lineage = mergeLineage(this.lineage, incoming);
     this.initialized = true;
-    this.lastRefreshFailed = false;
   }
 
   list(): MemoryActiveConstraintDto[] {
@@ -196,11 +156,9 @@ export class MemoryConstraintGuard {
             return;
           }
           this.update(res.constraints, res.committedSeq, incoming);
-        } else {
-          this.lastRefreshFailed = true;
         }
       } catch {
-        this.lastRefreshFailed = true;
+        // Diagnostic snapshot refresh failures never affect local execution authority.
       } finally {
         if (timer) clearTimeout(timer);
         if (this.inflight === work) this.inflight = null;
@@ -210,12 +168,10 @@ export class MemoryConstraintGuard {
     return work;
   }
 
-  private checkLocal(
-    input: MemoryConstraintCheckInput,
-    categories: readonly MemoryConstraintActionCategory[],
-  ): MemoryConstraintCheckResult | null {
+  checkAction(input: MemoryConstraintCheckInput): MemoryConstraintCheckResult | null {
     const active = this.opts.localConstraints?.listActive() ?? [];
     if (active.length === 0) return null;
+    const categories = actionCategoriesFor(input);
     const matching = active.filter((row) =>
       localConstraintAppliesToScope(row.scopeKey, input.scopeId, input.workId, input.platform)
       && localConstraintMatchesAction(row.actionKey, input.rule, categories, row.sourceText)
@@ -229,62 +185,5 @@ export class MemoryConstraintGuard {
       reason: `[本地执行策略] ${winner.sourceText}`,
       source: 'local',
     };
-  }
-
-  private checkRemote(
-    input: MemoryConstraintCheckInput,
-    categories: readonly MemoryConstraintActionCategory[],
-  ): MemoryConstraintCheckResult | null {
-    if (categories.length === 0 || this.constraints.length === 0) return null;
-    const matching = this.constraints
-      .filter((c) => constraintAppliesToScope(c, input.scopeId, input.workId, input.platform) && constraintMatchesCategories(c, categories))
-      .sort(compareConstraints);
-    if (matching.length === 0) return null;
-    const winner = matching[0];
-    if (winner.polarity === 'allow' || winner.enforcement === 'allow') return null;
-    const decision = winner.enforcement === 'require_approval' ? 'ask' : 'deny';
-    return {
-      decision,
-      constraint: winner,
-      reason: `[长期记忆约束] ${winner.summary}`,
-      source: 'remote',
-    };
-  }
-
-  checkAction(input: MemoryConstraintCheckInput): MemoryConstraintCheckResult | null {
-    const categories = actionCategoriesFor(input);
-    const localHit = this.checkLocal(input, categories);
-    if (localHit?.decision === 'deny') return localHit;
-
-    if (this.resyncing) {
-      if (localHit) return localHit;
-      if (isHighImpactAction(input, categories)) {
-        return makeFailClosedResult(
-          'cst_lineage_resyncing',
-          '记忆服务代次切换，正在重新同步最新约束快照，高风险操作需人工确认',
-          categories[0] ?? 'general',
-          'resyncing',
-        );
-      }
-      return null;
-    }
-
-    if (!this.initialized && this.lastRefreshFailed && this.opts.fetchActive) {
-      if (localHit) return localHit;
-      if (isHighImpactAction(input, categories)) {
-        return makeFailClosedResult(
-          'cst_snapshot_unavailable',
-          '尚未获取可信记忆约束快照，高风险操作需人工确认',
-          categories[0] ?? 'general',
-          'remote',
-        );
-      }
-    }
-
-    const remoteHit = this.checkRemote(input, categories);
-    if (localHit) {
-      return remoteHit?.decision === 'deny' ? remoteHit : localHit;
-    }
-    return remoteHit;
   }
 }

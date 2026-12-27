@@ -42,6 +42,7 @@ export interface ToolHandlerDeps {
   getActiveWorkstreamSlug?: () => string | undefined;
   memoryServiceClient?: MemoryServiceClientPort;
   resolveWorkId?: (slug: string) => string | undefined;
+  getTaskMemoryDenialReason?: (taskId: string) => string | undefined;
   getActiveTurnMessageId?: () => string | undefined;
   getActiveTurnMemoryLineage?: () => MemoryDelegationLineage | undefined;
   isMemoryServiceEnabled?: () => boolean;
@@ -76,8 +77,8 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     } finally { decision.release?.(); }
   }
   const memoryTools = deps.memoryServiceClient ? createMemoryToolHandlers({
-    client: deps.memoryServiceClient, resolveScope: scope,
-    inspectTask: (id) => deps.tasks.inspectTask(id), resolveWorkId: deps.resolveWorkId, authorized,
+    client: deps.memoryServiceClient, resolveScope: scope, inspectTask: (id) => deps.tasks.inspectTask(id),
+    resolveWorkId: deps.resolveWorkId, getTaskMemoryDenialReason: deps.getTaskMemoryDenialReason, authorized,
   }) : undefined;
   const memSvcEnabled = () => deps.isMemoryServiceEnabled?.() ?? Boolean(deps.memoryServiceClient);
   return {
@@ -86,6 +87,8 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       deps.reportPlatform(ctx.taskId, step); return { ok: true };
     },
     memorySearch: async (query, limit = 8, ctx) => {
+      const denied = ctx?.taskId ? deps.getTaskMemoryDenialReason?.(ctx.taskId) : undefined;
+      if (denied) throw new Error(`Forbidden: task delegated memory access denied (${denied})`);
       const trimmed = query.trim(); const local = deps.memory.search(trimmed, limit);
       if (!trimmed || !memSvcEnabled() || !memoryTools) return local;
       const recalled = await memoryTools.memoryRecall!({ query: trimmed, limit }, ctx) as MemoryRecallResultDto;
@@ -230,28 +233,24 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
         });
       },
     } : {}),
-    ...(deps.contextLookup
-      ? {
-          contextSearch: (input, ctx) => deps.contextLookup!.searchContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
-          contextExpand: (input, ctx) => deps.contextLookup!.expandContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
-        }
-      : {}),
-    ...(deps.actionGuard
-      ? {
-          actionReserve: async (input, ctx) => deps.actionGuard!.reserve({ ...input, taskId: ctx?.taskId, scopeId: scope(ctx) }),
-          actionFinish: async (input, ctx) => {
-            if (!ctx?.taskId) throw new Error('Task required');
-            return deps.actionGuard!.finish(input, { taskId: ctx.taskId, scopeId: scope(ctx) }, 'reserved', 'model_reported');
-          },
-          actionReconcile: async (input, ctx) => {
-            if (!ctx?.taskId || !input.note?.trim() || input.status === 'uncertain') throw new Error('核验记录需要有效依据');
-            const owner = { taskId: ctx.taskId, scopeId: scope(ctx) };
-            return authorized(ctx, 'kith_action_reconcile', input, async () =>
-              deps.actionGuard!.finish(input, owner, 'uncertain', 'model_reconcile'));
-          },
-          actionList: async (query) => deps.actionGuard!.list(query),
-        }
-      : {}),
+    ...(deps.contextLookup ? {
+      contextSearch: (input, ctx) => deps.contextLookup!.searchContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
+      contextExpand: (input, ctx) => deps.contextLookup!.expandContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
+    } : {}),
+    ...(deps.actionGuard ? {
+      actionReserve: async (input, ctx) => deps.actionGuard!.reserve({ ...input, taskId: ctx?.taskId, scopeId: scope(ctx) }),
+      actionFinish: async (input, ctx) => {
+        if (!ctx?.taskId) throw new Error('Task required');
+        return deps.actionGuard!.finish(input, { taskId: ctx.taskId, scopeId: scope(ctx) }, 'reserved', 'model_reported');
+      },
+      actionReconcile: async (input, ctx) => {
+        if (!ctx?.taskId || !input.note?.trim() || input.status === 'uncertain') throw new Error('核验记录需要有效依据');
+        const owner = { taskId: ctx.taskId, scopeId: scope(ctx) };
+        return authorized(ctx, 'kith_action_reconcile', input, async () =>
+          deps.actionGuard!.finish(input, owner, 'uncertain', 'model_reconcile'));
+      },
+      actionList: async (query) => deps.actionGuard!.list(query),
+    } : {}),
     ...(deps.monitorRepo
       ? {
           monitorListPlans: async ({ slug }) => ({ plans: deps.monitorRepo!.listPlans(slug) }),

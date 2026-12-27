@@ -52,12 +52,14 @@ export interface ChatRecallRequest {
 }
 
 export interface WorkerRecallRequest {
+  taskId?: string;
   scopeId: string;
   workId?: string;
   query: string;
   ephemeralWorker?: boolean;
   previewOnly?: boolean;
   readOnly?: boolean;
+  memoryAccessDenied?: boolean;
 }
 
 interface SessionInjectState {
@@ -123,12 +125,14 @@ async function runWithTimeout<T>(
 export class MemoryRecallBridge {
   private readonly client: MemoryRecallClientLike;
   private readonly getSettings: () => MemoryServiceSettings;
+  private readonly isTaskMemoryDenied?: (taskId: string) => boolean;
   private readonly sessions = new Map<string, SessionInjectState>();
   private cacheGeneration = 0;
 
-  constructor(deps: { client: MemoryRecallClientLike; getSettings: () => MemoryServiceSettings }) {
+  constructor(deps: { client: MemoryRecallClientLike; getSettings: () => MemoryServiceSettings; isTaskMemoryDenied?: (taskId: string) => boolean }) {
     this.client = deps.client;
     this.getSettings = deps.getSettings;
+    this.isTaskMemoryDenied = deps.isTaskMemoryDenied;
   }
 
   clearSession(sessionId: string): void { this.sessions.delete(sessionId); }
@@ -194,37 +198,26 @@ export class MemoryRecallBridge {
   }
 
   async recallForWorkerTask(req: WorkerRecallRequest): Promise<string | null> {
-    if (req.ephemeralWorker || req.previewOnly || req.readOnly || req.scopeId === 'ws:discovery') {
-      return null;
-    }
+    if (req.memoryAccessDenied || (req.taskId && this.isTaskMemoryDenied?.(req.taskId)) || req.ephemeralWorker || req.previewOnly || req.readOnly || req.scopeId === 'ws:discovery') return null;
     const settings = this.getSettings();
     if (!settings.enabled || !settings.autoRecall) return null;
     const query = req.query.trim();
     if (!query) return null;
-
     const timeoutMs = Math.max(settings.primaryTimeoutMs, settings.semanticTimeoutMs);
     const sidecarBudgetMs = computeSidecarBudgetMs(settings.primaryTimeoutMs, timeoutMs);
     const response = await runWithTimeout(
       (signal) => this.client.recall(
         {
-          query,
-          workHint: workHintFrom(req.scopeId, req.workId),
-          limit: settings.maxItemsPerTurn,
-          maxChars: settings.maxCharsPerTurn,
-          includePlaybookHistory: false,
-          callerScopeId: req.scopeId,
-          sidecarBudgetMs,
+          query, workHint: workHintFrom(req.scopeId, req.workId),
+          limit: settings.maxItemsPerTurn, maxChars: settings.maxCharsPerTurn,
+          includePlaybookHistory: false, callerScopeId: req.scopeId, sidecarBudgetMs,
         },
         { signal },
       ),
       timeoutMs,
     );
     if (!response) return null;
-
-    const formatted = this.formatRecallBlock(response, {
-      turnMaxChars: settings.maxCharsPerTurn,
-      maxItems: settings.maxItemsPerTurn,
-    });
+    const formatted = this.formatRecallBlock(response, { turnMaxChars: settings.maxCharsPerTurn, maxItems: settings.maxItemsPerTurn });
     return formatted ? formatted.text : null;
   }
 

@@ -226,8 +226,8 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     return evaluate([{ rule: 'desktopControl', reason: '桌面控制需要确认' }, { rule: 'externalTool', reason: '外部工具执行限制' }], true);
   }
   if (req.toolName === 'site_credential_mount') {
-    if (ctx.readOnly || ctx.denyPlatformWrites || (ctx.limited && !ctx.policy?.allowAll) || ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery') return decide('protected', '受限任务禁止注入托管站点凭据');
-    return evaluate([{ rule: 'restricted', reason: '为本次任务按最小权限注入托管站点凭据' }], true);
+    if (ctx.readOnly || ctx.denyPlatformWrites || ctx.limited || ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery') return decide('protected', '受限任务禁止注入托管站点凭据');
+    return evaluate([{ rule: 'siteCredential', reason: '为本次任务按最小权限注入托管站点凭据' }], true);
   }
   if (req.toolName === 'task_budget') return decide('budget', '追加工具调用额度');
   if (req.kind !== 'delete' && !/\s/.test(req.toolName) &&
