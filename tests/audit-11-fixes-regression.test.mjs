@@ -133,11 +133,12 @@ test('workstream startup recovery preserves needs_human_check when redispatch fa
 
       const rec = rt.recoverInterruptedOnStartup();
       assert.ok(rec.includes('eff-ws'));
-      assert.equal(storage.tasks.getById(tEff.id)?.status, 'cancelled');
+      assert.equal(storage.tasks.getById(tEff.id)?.status, 'needs_human_check');
       const nextEff = workstreams.getWorkstream('eff-ws').recentRuns[0];
       assert.equal(nextEff.sideEffect, false);
       assert.equal(nextEff.capabilityCeiling?.readOnly, true);
       assert.equal(JSON.parse(nextEff.payloadJson).recoveryMode, 'reconcile_readonly');
+      assert.equal(JSON.parse(nextEff.payloadJson).supersedesTaskId, tEff.id);
     } finally {
       rt.dispose();
       proactive.dispose();

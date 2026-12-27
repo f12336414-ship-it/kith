@@ -89,6 +89,7 @@ export function assessWorkstreamSafety(
   opts: {
     activeTasks: readonly TaskRecord[];
     actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+    circuit?: { reason?: string } | null;
     excludeTaskId?: string;
   },
 ): WorkstreamSafetyAssessment {
@@ -111,8 +112,28 @@ export function assessWorkstreamSafety(
   const rawActions = (opts.actionRepo?.listRecent({ scopeId, statuses: ['reserved', 'uncertain'], limit: 100 }) ?? [])
     .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
   const unresolvedActions = partitionPendingActions(rawActions, collectLiveTaskIds(opts.activeTasks, scopeId, opts.excludeTaskId)).unresolvedActions;
-  const requiresReadOnly = unresolvedActions.length > 0 || allHumanChecks.some(needsReadOnlyReconcileForTask);
+  const requiresReadOnly = unresolvedActions.length > 0
+    || allHumanChecks.some(needsReadOnlyReconcileForTask)
+    || opts.circuit?.reason === 'effect_started';
   return { allSlugTasks, liveTasks, allHumanChecks, loopHumanChecks, unresolvedActions, requiresReadOnly };
+}
+
+export function resolveRootHumanCheckTarget(
+  candidates: readonly TaskRecord[],
+  allHumanChecks: readonly TaskRecord[],
+): TaskRecord | undefined {
+  let cur = candidates[0];
+  if (!cur) return undefined;
+  const byId = new Map(allHumanChecks.map((t) => [t.id, t]));
+  const visited = new Set<string>();
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    const parentId = readSupersedesTaskId(cur);
+    const parent = parentId ? byId.get(parentId) : undefined;
+    if (!parent) break;
+    cur = parent;
+  }
+  return cur;
 }
 
 export function hasRemainingHumanCheck(taskRepo: Pick<TaskRepo, 'listActive'>, slug: string): boolean {
@@ -134,9 +155,12 @@ export function clearSupersededHumanCheckTasks(
   const now = new Date().toISOString();
   let count = 0;
   for (const task of taskRepo.listActive()) {
-    if (task.status !== 'needs_human_check' || !allow.has(task.id)) continue;
+    if (task.status !== 'needs_human_check') continue;
     const taskSlug = readStep(task.payloadJson).slug || parseWorkstreamScopeSlug(task.scopeId);
     if (taskSlug !== slug) continue;
+    const meta = parseWorkstreamTaskMeta(task);
+    const isIntermediateReconcile = meta.isReadOnlyReconcile && Boolean(meta.supersedesTaskId && allow.has(meta.supersedesTaskId));
+    if (!allow.has(task.id) && !isIntermediateReconcile) continue;
     taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({ taskId: task.id, status: 'cancelled', summary: reason, finishedAt: now }));
     onCancelledTask?.(task.id);
     count += 1;
@@ -162,17 +186,20 @@ export function planManualHumanCheckTrigger(
   actionRepo: Pick<ExternalActionRepo, 'listRecent'> | undefined,
   slug: string,
   opts: WorkstreamTriggerOptions,
+  circuit?: { reason?: string } | null,
 ): ManualHumanCheckPlan {
   const activeTasks = taskRepo.listActive();
-  const safety = assessWorkstreamSafety(slug, { activeTasks, actionRepo });
+  const safety = assessWorkstreamSafety(slug, { activeTasks, actionRepo, circuit });
 
   if (safety.allHumanChecks.length === 0) {
-    if (safety.unresolvedActions.length === 0) return { hasHumanCheck: false, needsReadOnly: false, opts };
-    const actionIds = safety.unresolvedActions.map((a) => a.id).join('、');
+    if (!safety.requiresReadOnly) return { hasHumanCheck: false, needsReadOnly: false, opts };
     const clean = opts.summary.trim();
+    const causeText = safety.unresolvedActions.length > 0
+      ? `存在未决台账 ${safety.unresolvedActions.map((a) => a.id).join('、')}`
+      : '工位处于 effect_started 安全熔断状态';
     const roSummary = clean
-      ? `[只读核验] ${clean}（存在未决台账 ${actionIds}，本轮严禁重复写入或发布）`
-      : `手动触发只读核验：存在未决台账 ${actionIds}。请先只读核对线上状态与本地产物并收口，严禁重复写入或发布。`;
+      ? `[只读核验] ${clean}（${causeText}，本轮严禁重复写入或发布）`
+      : `手动触发只读核验：${causeText}。请先只读核对线上状态与本地产物并收口，严禁重复写入或发布。`;
     return {
       hasHumanCheck: false,
       needsReadOnly: true,
@@ -182,7 +209,7 @@ export function planManualHumanCheckTrigger(
 
   const target = (opts.supersedesTaskId
     ? safety.allHumanChecks.find((t) => t.id === opts.supersedesTaskId)
-    : undefined) ?? safety.loopHumanChecks[0];
+    : undefined) ?? resolveRootHumanCheckTarget(safety.loopHumanChecks, safety.allHumanChecks);
   const needsReadOnly = safety.requiresReadOnly;
   const cleanSummary = opts.summary.trim();
   const refLabel = target ? target.id : safety.allHumanChecks[0].id;
@@ -199,7 +226,6 @@ export function planManualHumanCheckTrigger(
     needsReadOnly,
     opts: {
       ...opts,
-      supersedeHumanCheckTaskIds: undefined,
       ...(target ? { supersedesTaskId: target.id } : {}),
       ...(needsReadOnly ? { recoveryMode: 'reconcile_readonly' as const, autonomyLimit: 'manual', summary: nextSummary } : {}),
     },
@@ -209,15 +235,11 @@ export function planManualHumanCheckTrigger(
 export function canDispatchOverHumanCheck(
   taskRepo: Pick<TaskRepo, 'listActive'> | undefined,
   ws: { slug: string; recentRuns: readonly { id: string; status: string }[] },
-  manualHasHumanCheck: boolean,
-  explicitSupersedeIds: readonly string[],
+  allowOverHumanCheck: boolean,
 ): boolean {
   const slugActive = taskRepo
     ? assessWorkstreamSafety(ws.slug, { activeTasks: taskRepo.listActive() }).allSlugTasks
     : ws.recentRuns.filter((r) => ['queued', 'running', 'waiting_approval', 'needs_human_check'].includes(r.status));
   if (slugActive.some((r) => r.status === 'queued' || r.status === 'running' || r.status === 'waiting_approval')) return false;
-  if (manualHasHumanCheck) return true;
-  if (!explicitSupersedeIds.length || !taskRepo) return false;
-  const remaining = slugActive.filter((r) => !explicitSupersedeIds.includes(r.id));
-  return remaining.every((r) => r.status === 'needs_human_check');
+  return allowOverHumanCheck && slugActive.every((r) => r.status === 'needs_human_check');
 }

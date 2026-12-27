@@ -335,9 +335,8 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       const recovered = h.runtime.recoverInterruptedOnStartup();
       assert.deepEqual(recovered.sort(), ['blog-ops', 'clean-ops', 'social-ops']);
 
-      // social-ops (effectStarted=1, uncertain=0) downgraded safely to reconcile_readonly, clearing reason on cancelled stale task
-      assert.equal(h.store.tasks.getById(tSoc.id).status, 'cancelled');
-      assert.equal(h.store.tasks.getById(tSoc.id).humanCheckReason, undefined);
+      // social-ops (effectStarted=1, uncertain=0) keeps original needs_human_check until reconcile_readonly completes done
+      assert.equal(h.store.tasks.getById(tSoc.id).status, 'needs_human_check');
       const nextSoc = h.workstreams.getWorkstream('social-ops').recentRuns[0];
       assert.equal(nextSoc.status, 'queued');
       assert.equal(nextSoc.sideEffect, false);
@@ -346,25 +345,28 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       const socPayload = JSON.parse(nextSoc.payloadJson);
       assert.equal(socPayload.trigger.source, 'continue');
       assert.equal(socPayload.recoveryMode, 'reconcile_readonly');
+      assert.equal(socPayload.supersedesTaskId, tSoc.id);
       assert.match(socPayload.trigger.summary, /ep03-harness-diagram\.png/);
 
-      // clean-ops (effectStarted=0, uncertain=0) auto-resumed full continue run
-      assert.equal(h.store.tasks.getById(tClean.id).status, 'cancelled');
+      // clean-ops (effectStarted=0, uncertain=0) auto-resumed full continue run, keeping original needs_human_check until done
+      assert.equal(h.store.tasks.getById(tClean.id).status, 'needs_human_check');
       const nextClean = h.workstreams.getWorkstream('clean-ops').recentRuns[0];
       assert.equal(nextClean.status, 'queued');
       assert.equal(nextClean.sideEffect, true);
       const cleanPayload = JSON.parse(nextClean.payloadJson);
       assert.equal(cleanPayload.trigger.source, 'continue');
       assert.equal(cleanPayload.recoveryMode, 'transient');
+      assert.equal(cleanPayload.supersedesTaskId, tClean.id);
       assert.equal(cleanPayload.autonomy, 'full');
 
-      // blog-ops recovered to reconcile_readonly with uncertain action ID cited
-      assert.equal(h.store.tasks.getById(tBlog.id).status, 'cancelled');
+      // blog-ops recovered to reconcile_readonly with uncertain action ID cited, keeping original needs_human_check until done
+      assert.equal(h.store.tasks.getById(tBlog.id).status, 'needs_human_check');
       const nextBlog = h.workstreams.getWorkstream('blog-ops').recentRuns[0];
       assert.equal(nextBlog.status, 'queued');
       assert.equal(nextBlog.sideEffect, false);
       const blogPayload = JSON.parse(nextBlog.payloadJson);
       assert.equal(blogPayload.recoveryMode, 'reconcile_readonly');
+      assert.equal(blogPayload.supersedesTaskId, tBlog.id);
       assert.match(blogPayload.trigger.summary, /act_82f24943/);
 
       // Non-crash human_check reasons remain needs_human_check
@@ -511,7 +513,7 @@ test('Startup recovery resumes interrupted readOnly reconcile task under circuit
       assert.equal(recovered.includes('blog-ops'), true);
       assert.equal(h.store.events.listBySlug('blog-ops').find((e) => e.id === oldEv.id).status, 'verified');
       assert.equal(h.store.events.listBySlug('blog-ops').find((e) => e.id === nonCountNeedsCheck.id).status, 'needs_check');
-      assert.equal(h.store.tasks.getById(interruptedReconcile.id).status, 'cancelled');
+      assert.equal(h.store.tasks.getById(interruptedReconcile.id).status, 'needs_human_check');
       assert.notEqual(h.store.schedule.getCircuit('blog-ops'), null, 'circuit_open must remain armed until reconcile finishes');
 
       const resumedTask = h.store.tasks.listActive().find((t) => t.kind === 'workstream-step' && t.id !== origTask.id);

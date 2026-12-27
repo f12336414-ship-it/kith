@@ -58,7 +58,7 @@ export class ChatLane {
   private readonly slots: ContextSlotConfig;
   private readonly ctxMgr: ChatContextManager;
   private readonly pool: ChatSessionPool;
-  private readonly unsubscribeMemory: () => void;
+  private readonly unsubs: Array<() => void>;
   private cancelEpoch = 0;
   private turnCancelled = false;
   private deniedToolsInTurn: string[] = [];
@@ -80,9 +80,11 @@ export class ChatLane {
         deps.eventBus.emit('chat.rotated', { oldSessionId: entry.handle.sessionId, newSessionId: 'pending', scopeId: entry.scopeId, reason });
       },
     });
-    this.unsubscribeMemory = deps.eventBus.on('memory.updated', ev => this.pool.invalidateMemory(ev));
+    this.unsubs = [
+      deps.eventBus.on('memory.updated', ev => this.pool.invalidateMemory(ev)),
+      deps.eventBus.on('chat.done', ev => { if (ev.sessionId === 'task-fallback' || ev.sessionId === 'workstream-bridge') this.pool.markScopeStale(normalizeScopeId(ev.scopeId), 'task lifecycle notice'); }),
+    ];
   }
-
   getActiveWorkstreamSlug(): string | undefined { return parseWorkstreamScopeSlug(this.activeTurnScopeId); }
   getActiveTurnMessageId(): string | undefined { return this.activeTurnMessageId; }
   getActiveTurnMemoryLineage(): MemoryDelegationLineage | undefined { return this.activeTurnMemoryLineage; }
@@ -92,15 +94,11 @@ export class ChatLane {
   getScopeContext(scopeId?: string) { return this.ctxMgr.getScopeContext(scopeId); }
   clearScopeSummary(rawScopeId?: string) {
     const result = this.ctxMgr.clearScopeSummary(rawScopeId);
-    void this.pool.resetScope(result.scopeId, 'summary cleared');
-    return result;
+    void this.pool.resetScope(result.scopeId, 'summary cleared'); return result;
   }
-  invalidateScope(scopeId: string): void {
-    this.turnQueue = this.turnQueue.then(() => this.pool.resetScope(scopeId, 'new workstream information'));
-  }
+  invalidateScope(scopeId: string): void { this.turnQueue = this.turnQueue.then(() => this.pool.resetScope(scopeId, 'new workstream information')); }
   setActiveScope(rawScopeId?: string): string { return this.ctxMgr.setActiveScope(rawScopeId); }
-  async dispose(): Promise<void> { this.unsubscribeMemory(); await this.pool.dispose(); }
-
+  async dispose(): Promise<void> { for (const u of this.unsubs.splice(0)) u(); await this.pool.dispose(); }
   getStatus(): { engine: string; activeSessionId: string | null; activeScopeId: string; busy: boolean } {
     const activeScopeId = this.pool.listEntries().find((e) => e.busy)?.scopeId ?? this.ctxMgr.getActiveScopeId();
     return {
@@ -112,8 +110,7 @@ export class ChatLane {
   }
   async startNewTopic(rawScopeId = DEFAULT_CHAT_SCOPE) {
     const res = this.ctxMgr.startNewTopic(rawScopeId);
-    await this.pool.resetScope(res.scopeId, 'new topic');
-    return res;
+    await this.pool.resetScope(res.scopeId, 'new topic'); return res;
   }
   async compactScope(rawScopeId?: string, forceAllBeforeLast = true) {
     const res = this.ctxMgr.compactScope(rawScopeId, forceAllBeforeLast);

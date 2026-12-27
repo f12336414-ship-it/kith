@@ -254,7 +254,8 @@ export function buildTurnEnvelope(
   userText: string,
   activeTasks: TaskRecord[],
   persona?: PersonaSettings,
-  dynCapNote?: string
+  dynCapNote?: string,
+  notifyNoActiveTasks = false
 ): string {
   const cues: string[] = [];
   if (persona?.userName?.trim()) cues.push(`address user as "${persona.userName.trim()}"`);
@@ -267,6 +268,8 @@ export function buildTurnEnvelope(
   if (activeTasks.length > 0) {
     const index = prioritizeActiveTasks(activeTasks).slice(0, 8).map((t) => `[${t.id}:${t.status}] ${t.title}`).join(' | ');
     headParts.push(`[Active tasks: ${index}]`);
+  } else if (notifyNoActiveTasks) {
+    headParts.push('[Active tasks: none (all previous tasks have finished or been cancelled)]');
   }
   return headParts.length ? `${headParts.join('\n')}\n\n${userText}` : userText;
 }

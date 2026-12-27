@@ -9,6 +9,8 @@ export interface WarmSessionEntry {
   seeded: boolean;
   hasSubstantiveContext: boolean;
   stale?: boolean;
+  staleReason?: string;
+  hadActiveTasks?: boolean;
   turnsInSession: number;
   charsInSession: number;
   lastCapSummaries: Map<string, string>;
@@ -75,14 +77,22 @@ export class ChatSessionPool {
       if (event.target === 'project' && entry.scopeId !== DEFAULT_CHAT_SCOPE && slug !== event.slug) continue;
       if (event.target === 'lesson' && !['general', entry.scopeId, slug].includes(event.scope)) continue;
       entry.stale = true;
+      entry.staleReason = 'memory changed';
     }
+  }
+
+  markScopeStale(scopeId: string, reason = 'context changed'): void {
+    const entry = this.entries.get(scopeId);
+    if (!entry) return;
+    entry.stale = true;
+    entry.staleReason = reason;
   }
 
   async acquire(scopeId: string): Promise<{ entry: WarmSessionEntry; warmReused: boolean }> {
     if (this.disposed) throw new Error('Chat pool closed');
     const existing = this.entries.get(scopeId);
     if (existing && !existing.busy && (existing.stale || existing.key !== this.opts.getSessionKey?.(scopeId))) {
-      await this.resetScope(scopeId, existing.stale ? 'memory changed' : 'model changed');
+      await this.resetScope(scopeId, existing.stale ? (existing.staleReason ?? 'memory changed') : 'model changed');
       return this.acquire(scopeId);
     }
     if (existing) {

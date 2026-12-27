@@ -224,7 +224,7 @@ test('P0/P1: fault isolation recovers workstream 2 when workstream 1 throws and 
       assert.equal(h.store.tasks.getById(tFail.id).humanCheckReason, 'crash_interrupted');
       assert.ok(h.activity.listForSlug('ws-fail').some((a) => a.kind === 'recovery' && /boom:ws-fail/.test(a.summary)));
 
-      assert.equal(h.store.tasks.getById(tOk.id).status, 'cancelled');
+      assert.equal(h.store.tasks.getById(tOk.id).status, 'needs_human_check');
       const replacement = h.workstreams.getWorkstream('ws-ok').recentRuns[0];
       assert.equal(replacement.status, 'queued');
       assert.equal(JSON.parse(replacement.payloadJson).supersedesTaskId, tOk.id);

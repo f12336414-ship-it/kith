@@ -17,10 +17,11 @@ export interface StepCommitEffect {
   circuit?: CircuitReason;
 }
 
-const carryOpts = (base: WorkstreamTriggerOptions, carryData?: CarryEventData, runIndex?: number): WorkstreamTriggerOptions => ({
+const carryOpts = (base: WorkstreamTriggerOptions, carryData?: CarryEventData, runIndex?: number, supersedesTaskId?: string): WorkstreamTriggerOptions => ({
   ...base,
   ...(carryData ? { data: carryData } : {}),
   ...(runIndex ? { runIndex } : {}),
+  ...(supersedesTaskId ? { supersedesTaskId } : {}),
 });
 
 export function prepareDoneEffect(
@@ -94,8 +95,8 @@ export function prepareFailedEffect(
 ): StepCommitEffect {
   const liveTasks = deps.taskRepo?.listActive() ?? ws.recentRuns;
   const pendingActions = pendingScopeActions(deps.actionRepo, ws.slug, liveTasks, task.id);
+  const supersedesTaskId = readSupersedesTaskId(task);
   if (isReconcileTask(task)) {
-    const supersedesTaskId = readSupersedesTaskId(task);
     if (pendingActions.length === 0 && TRANSIENT_FAILURE_RE.test(summary) && retryCount < 2) {
       return {
         activity: { text: `只读核验遇到瞬时故障，保持只读模式重试（第 ${retryCount + 1} 次）`, level: 'warn' },
@@ -108,9 +109,8 @@ export function prepareFailedEffect(
             recoveryMode: 'reconcile_readonly',
             burstTurn,
             retryCount: retryCount + 1,
-            ...(supersedesTaskId ? { supersedesTaskId } : {}),
             summary: '只读核验上次连接中断，本轮仍严格只读（严禁重复写入或发布），请核对线上状态与本地产物并收口。',
-          }, opts.carryData, opts.runIndex),
+          }, opts.carryData, opts.runIndex, supersedesTaskId),
         },
       };
     }
@@ -131,7 +131,7 @@ export function prepareFailedEffect(
   if (dec.action === 'retry') {
     return {
       activity: { text: dec.logSummary, level: 'warn' },
-      enqueue: { key: `retry:${task.id}`, options: carryOpts(dec.options, opts.carryData, opts.runIndex), delayMs: dec.delayMs },
+      enqueue: { key: `retry:${task.id}`, options: carryOpts(dec.options, opts.carryData, opts.runIndex, supersedesTaskId), delayMs: dec.delayMs },
     };
   }
   return {

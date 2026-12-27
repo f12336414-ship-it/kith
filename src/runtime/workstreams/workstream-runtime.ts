@@ -7,7 +7,7 @@ import { WorkstreamNotices } from './workstream-notices.js';
 import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } from './event-router.js';
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import { buildTriggerPayload, isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
-import { canDispatchOverHumanCheck, clearSupersededHumanCheckTasks, planManualHumanCheckTrigger } from './workstream-human-check.js';
+import { assessWorkstreamSafety, canDispatchOverHumanCheck, planManualHumanCheckTrigger } from './workstream-human-check.js';
 import { clearCircuitOnWorkstreamRecovery, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 import { restrictAutonomy } from './workstream-context.js';
@@ -153,20 +153,21 @@ export class WorkstreamRuntime {
     if (ws.status === 'done' || ws.status === 'archived') return { accepted: false, reason: 'closed' };
     if (ws.status !== 'active') return { accepted: false, reason: 'not_active' };
     const humanInitiated = opts.source === 'user' && opts.actor === 'user';
-    if (!humanInitiated && ws.autonomy === 'manual') return { accepted: false, reason: 'manual_mode' };
     const circuit = this.deps.schedule.getCircuit(ws.slug);
-    const manualPlan = humanInitiated && this.deps.taskRepo ? planManualHumanCheckTrigger(this.deps.taskRepo, this.deps.actionRepo, ws.slug, opts) : { hasHumanCheck: false, needsReadOnly: false, opts };
+    const manualPlan = humanInitiated && this.deps.taskRepo ? planManualHumanCheckTrigger(this.deps.taskRepo, this.deps.actionRepo, ws.slug, opts, circuit) : { hasHumanCheck: false, needsReadOnly: false, opts };
     const effectiveOpts = manualPlan.opts;
+    const reconcileRecovery = effectiveOpts.recoveryMode === 'reconcile_readonly';
+    const reconcileRetry = reconcileRecovery && effectiveOpts.source === 'retry';
+    if (!humanInitiated && !reconcileRetry && ws.autonomy === 'manual') return { accepted: false, reason: 'manual_mode' };
     const webhookRecovery = effectiveOpts.source === 'webhook' && circuit?.reason === 'transient';
     const halfOpenRecovery = effectiveOpts.source === 'half_open' && circuit?.reason === 'transient';
-    const reconcileRecovery = effectiveOpts.recoveryMode === 'reconcile_readonly';
-    if (!humanInitiated && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery && !reconcileRecovery))) return { accepted: false, reason: 'waiting_user' };
-    const explicitSupersedeIds = [...new Set(effectiveOpts.supersedeHumanCheckTaskIds?.filter(Boolean) ?? [])];
-    if (ws.activeRunCount && !canDispatchOverHumanCheck(this.deps.taskRepo, ws, humanInitiated && manualPlan.hasHumanCheck, explicitSupersedeIds)) return { accepted: false, reason: 'already_running' };
+    if (!humanInitiated && !reconcileRetry && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery && !reconcileRecovery))) return { accepted: false, reason: 'waiting_user' };
+    const safety = this.deps.taskRepo ? assessWorkstreamSafety(ws.slug, { activeTasks: this.deps.taskRepo.listActive(), actionRepo: this.deps.actionRepo, circuit }) : null;
+    if (reconcileRetry && safety && effectiveOpts.supersedesTaskId && !safety.allHumanChecks.some((t) => t.id === effectiveOpts.supersedesTaskId) && !safety.requiresReadOnly) return { accepted: false, reason: 'duplicate_event' };
+    const allowOverHumanCheck = Boolean((humanInitiated && manualPlan.hasHumanCheck) || reconcileRecovery || (effectiveOpts.supersedesTaskId && safety && !safety.requiresReadOnly && safety.allHumanChecks.some((t) => t.id === effectiveOpts.supersedesTaskId)));
+    if (ws.activeRunCount && !canDispatchOverHumanCheck(this.deps.taskRepo, ws, allowOverHumanCheck)) return { accepted: false, reason: 'already_running' };
     const evData = (effectiveOpts.data as { eventIds?: unknown } | undefined)?.eventIds;
-    if (Array.isArray(evData) && !effectiveOpts.recoveryMode && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) {
-      return { accepted: false, reason: 'duplicate_event' };
-    }
+    if (Array.isArray(evData) && !effectiveOpts.recoveryMode && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) return { accepted: false, reason: 'duplicate_event' };
     const summary = effectiveOpts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
     const autonomy = restrictAutonomy(effectiveOpts.autonomyLimit ?? ws.autonomy, ws.autonomy);
     const { task, deduplicated } = this.deps.tasks.dispatchTask({
@@ -177,14 +178,12 @@ export class WorkstreamRuntime {
       origin: humanInitiated ? 'user_workstream' : effectiveOpts.source === 'monitor' ? 'event_router' : effectiveOpts.recoveryMode ? 'recovery' : 'workstream_schedule',
     });
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
-    if (explicitSupersedeIds.length && this.deps.taskRepo) {
-      clearSupersededHumanCheckTasks(this.deps.taskRepo, ws.slug, explicitSupersedeIds, '服务重启后自动接管恢复，已清理中断任务。', (id) => this.deps.events?.resolveByTask(id, 'queued', '已清理中断任务，释放事件占用'));
-    }
     this.monitorBridge.router?.onTaskDispatched(task);
-    if (!reconcileRecovery && !manualPlan.hasHumanCheck && (ws.waitFor || ws.waitReason)) transitionWorkstreamWait(this.deps.workstreams, ws.slug, { type: 'trigger_started', hasWakeup: Boolean(ws.nextWakeup) });
+    const preserveWait = reconcileRecovery || manualPlan.hasHumanCheck || manualPlan.needsReadOnly;
+    if (!preserveWait && (ws.waitFor || ws.waitReason)) transitionWorkstreamWait(this.deps.workstreams, ws.slug, { type: 'trigger_started', hasWakeup: Boolean(ws.nextWakeup) });
     if (effectiveOpts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
     if (effectiveOpts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
-    if (circuit && !reconcileRecovery && !manualPlan.hasHumanCheck) this.deps.schedule.clearCircuit(ws.slug);
+    if (circuit && !preserveWait) this.deps.schedule.clearCircuit(ws.slug);
     this.deps.activity?.recordTrigger(ws.slug, effectiveOpts.source, summary, task.id);
     return { accepted: true, task };
   }

@@ -17,6 +17,7 @@ import {
   hasRemainingHumanCheck,
   parseWorkstreamTaskMeta,
   readSupersedesTaskId,
+  resolveRootHumanCheckTarget,
 } from './workstream-human-check.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 
@@ -203,17 +204,19 @@ export function recoverInterruptedWorkstreams(deps: {
   const freshActiveTasks = deps.taskRepo.listActive();
   for (const meta of deps.workstreams.automaticTargets()) {
     try {
-      const safety = assessWorkstreamSafety(meta.slug, { activeTasks: freshActiveTasks, actionRepo: deps.actionRepo });
+      const circuit = deps.schedule.getCircuit(meta.slug);
+      const safety = assessWorkstreamSafety(meta.slug, { activeTasks: freshActiveTasks, actionRepo: deps.actionRepo, circuit });
       const stale = safety.loopHumanChecks;
       if (!stale.length || safety.liveTasks.length > 0 || stale.some((t) => t.humanCheckReason !== 'crash_interrupted')) continue;
       const ws = deps.workstreams.getWorkstream(meta.slug);
       if (!ws || ws.status !== 'active' || ws.autonomy === 'manual') continue;
       const uncertain = safety.unresolvedActions;
       const needReadOnly = safety.requiresReadOnly;
-      const readOnlyReconcile = stale.every((t) => parseWorkstreamTaskMeta(t).isReadOnlyReconcile) && needReadOnly;
-      if (ws.waitFor === 'user' || ((ws.waitFor === 'circuit_open' || deps.schedule.getCircuit(ws.slug)) && !readOnlyReconcile)) continue;
+      const readOnlyReconcile = stale.some((t) => parseWorkstreamTaskMeta(t).isReadOnlyReconcile && t.humanCheckReason === 'crash_interrupted') && needReadOnly;
+      if (ws.waitFor === 'user' || ((ws.waitFor === 'circuit_open' || circuit) && !readOnlyReconcile)) continue;
 
       const latest = stale[0];
+      const target = resolveRootHumanCheckTarget(stale, safety.allHumanChecks) ?? latest;
       const latestMeta = parseWorkstreamTaskMeta(latest);
       const prevRunIndex = readStepRunIndex(latest.payloadJson);
       const prevCarry = extractCarryEventData(latest.payloadJson);
@@ -221,7 +224,7 @@ export function recoverInterruptedWorkstreams(deps: {
       const baseOpts = {
         source: 'continue' as const,
         autonomyLimit: needReadOnly ? 'manual' as const : restrictAutonomy(latestMeta.autonomy, ws.autonomy),
-        supersedeHumanCheckTaskIds: [latest.id], supersedesTaskId: latest.id,
+        supersedesTaskId: target.id,
         ...(prevRunIndex ? { runIndex: prevRunIndex } : {}), ...(prevCarry ? { data: prevCarry } : {}),
       };
       const refText = `${readPrevSummary(latest)}${ckpt ? `；检查点：${ckpt}` : ''}`;

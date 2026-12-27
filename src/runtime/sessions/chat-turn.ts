@@ -172,6 +172,7 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
       ...staticScopeData, slots, persona,
     });
     entry.seeded = true;
+    entry.hadActiveTasks = activeTasks.length > 0;
     const coldConstraintBlock = formatScopeConstraintsSection(scopeConstraints, cleanInput, 500);
     const ephemeralPrefix = [coldConstraintBlock, recalledMemory?.trim()].filter(Boolean).join('\n\n');
     const prefixBlock = ephemeralPrefix ? `${ephemeralPrefix}\n\n` : '';
@@ -183,7 +184,9 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
   const ephemeralPrefix = [warmConstraintBlock, recalledMemory?.trim()].filter(Boolean).join('\n\n');
   const prefixBlock = ephemeralPrefix ? `${ephemeralPrefix}\n\n` : '';
   const deltaNote = diffDynCapabilities(entry.lastCapSummaries, dynCaps);
-  const turnEnv = buildTurnEnvelope(cleanInput, activeTasks, persona, deltaNote);
+  const notifyNoActiveTasks = activeTasks.length === 0 && Boolean(entry.hadActiveTasks);
+  entry.hadActiveTasks = activeTasks.length > 0;
+  const turnEnv = buildTurnEnvelope(cleanInput, activeTasks, persona, deltaNote, notifyNoActiveTasks);
   return { payload: `${prefixBlock}${turnEnv}`, historyPayload: turnEnv, isBootstrap: false };
 }
 

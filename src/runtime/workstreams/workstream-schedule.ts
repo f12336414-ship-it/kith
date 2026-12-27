@@ -25,7 +25,6 @@ export interface WorkstreamTriggerOptions {
   modelChoice?: ModelChoice;
   recoveryMode?: RecoveryMode;
   halfOpenAttempt?: number;
-  supersedeHumanCheckTaskIds?: string[];
   supersedesTaskId?: string;
 }
 
@@ -151,9 +150,9 @@ export class WorkstreamSchedule {
           const { actor: _discardActor, ...rawOpts } = JSON.parse(item.payloadJson) as WorkstreamTriggerOptions;
           const result = this.dispatch(item.slug, { ...rawOpts, actor: 'system', idempotencyKey: item.key });
           if (result.reason === 'scheduler_stopped') break;
-          if (result.reason === 'duplicate_event' || result.reason === 'not_found' || result.reason === 'closed') {
+          if (result.accepted || result.reason === 'duplicate_event' || result.reason === 'not_found' || result.reason === 'closed') {
             this.repo.finishAction(item.slug, item.key);
-            continue;
+            if (!result.accepted) continue;
           }
         } catch (error) {
           defer(error);
