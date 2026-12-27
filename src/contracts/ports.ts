@@ -116,6 +116,7 @@ export interface AgentEnginePort {
   dispose(): Promise<void>;
 }
 
+import type { SandboxRuntimeProfile } from './sandbox-settings.js';
 export interface SandboxMount {
   hostDir: string;
   containerDir: string;
@@ -128,6 +129,7 @@ export interface SandboxExecRequest {
   command: string;
   timeoutMs?: number;
   allowNetwork?: boolean;
+  runtime?: SandboxRuntimeProfile;
   image?: string;
   readOnlyMounts?: SandboxMount[];
   env?: Record<string, string>;
@@ -141,11 +143,23 @@ export interface SandboxExecResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  missingRuntimeHint?: string;
+}
+
+export interface SandboxProvisionResult {
+  ok: boolean;
+  profile: SandboxRuntimeProfile;
+  image: string;
+  alreadyPresent: boolean;
+  verifiedVersions: Record<string, string>;
+  activatedAsDefault: boolean;
+  detail: string;
 }
 
 export interface SandboxPort {
   readonly name: string;
   exec(req: SandboxExecRequest): Promise<SandboxExecResult>;
+  provision?(profile: SandboxRuntimeProfile, opts?: { signal?: AbortSignal; setAsDefault?: boolean }): Promise<SandboxProvisionResult>;
 }
 
 export interface InternalToolHandlers extends MemoryProxyToolHandlers {
@@ -160,6 +174,7 @@ export interface InternalToolHandlers extends MemoryProxyToolHandlers {
   inspectTask(taskId: string): Promise<TaskRecord | null>;
   cancelTask(taskId: string, context?: ToolExecutionContext): Promise<TaskCancellation>;
   sandboxExec?: (req: SandboxExecRequest, context?: ToolExecutionContext) => Promise<SandboxExecResult>;
+  sandboxProvision?: (input: { profile: SandboxRuntimeProfile; setAsDefault?: boolean }, context?: ToolExecutionContext) => Promise<SandboxProvisionResult>;
   skillRead?: (skillId: string) => Promise<SkillDocument | null>;
   skillSave?: (input: { name: string; description: string; scope: string; content: string }) => Promise<EvolutionRunRecord>;
   registerL2Tool?: (input: {

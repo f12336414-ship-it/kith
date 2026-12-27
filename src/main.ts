@@ -87,7 +87,7 @@ async function bootstrap(): Promise<void> {
   const chatRoDir = path.join(WORKSPACE_DIR, 'sandbox', 'chat-ro'); fs.mkdirSync(chatRoDir, { recursive: true });
   const billing = new BillingService(storage.usage), externalMcps = new ExternalMcpManager(WORKSPACE_DIR, secrets);
   const skillLoader = new SkillLoader(WORKSPACE_DIR, parseFrontmatter), localTools = new LocalToolsInspector(WORKSPACE_DIR, skillLoader);
-  const sandbox = new WslDockerSandbox(() => settings.get().sandbox), locks = new ResourceLockManager(storage.locks);
+  const sandbox = new WslDockerSandbox(() => settings.get().sandbox, { onImageActivated: (image) => settings.update({ sandbox: { ...settings.get().sandbox, image } }) }), locks = new ResourceLockManager(storage.locks);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets, 'feishu'), new ImNotifier(settings, secrets, 'telegram')]);
   const isSchedulerStopped = () => storage.schedulerControl.getControlState().state === 'stopped';
   const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals, (s, p, o) => models.pinTask(s, p, o), { workstreams: storage.workstreams, schedulerControl: storage.schedulerControl, locks });

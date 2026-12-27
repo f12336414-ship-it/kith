@@ -7,7 +7,8 @@ import { resolveSafeSandboxWorkDir } from './permission-paths.js';
 const SCHEMA_KEYS: Partial<Record<string, readonly string[]>> = {
   kith_action_reserve: ['platform', 'account', 'actionType', 'content', 'title', 'mediaKeys', 'targetHint', 'targetKey'],
   kith_action_reconcile: ['actionId', 'status', 'note', 'externalId', 'externalUrl'],
-  kith_sandbox_exec: ['workDir', 'command', 'timeoutMs', 'allowNetwork'],
+  kith_sandbox_exec: ['workDir', 'command', 'timeoutMs', 'allowNetwork', 'runtime'],
+  kith_sandbox_provision: ['profile', 'setAsDefault'],
   kith_send_email: ['account', 'to', 'cc', 'bcc', 'subject', 'text', 'html', 'replyTo', 'attachments'],
   kith_register_l2_tool: ['toolName', 'scriptFilename', 'scriptContent', 'testCommand'],
 };
@@ -49,6 +50,8 @@ export class ApprovalTickets {
       } catch {
         return undefined;
       }
+    } else if (tool === 'kith_sandbox_provision') {
+      input = { ...input, setAsDefault: input.setAsDefault !== false };
     }
     return `${taskId}\0${tool}\0${createHash('sha256').update(stableJson(input)).digest('hex')}`;
   }

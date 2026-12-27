@@ -1,3 +1,4 @@
+import { isSandboxRuntimeProfile } from '../../contracts/sandbox-settings.js';
 import { targetsLocalControl } from '../../kernel/local-control.js';
 import { RULES, INTERNAL_TOOLS, type ApprovalPolicy, type Rule, type RuleMatch, type PermissionFacts, type InternalToolName } from '../../contracts/permissions.js';
 import {
@@ -177,6 +178,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
       }
     }
     if (entry.access === 'guarded' && 'reason' in entry) {
+      if ((tool === 'kith_sandbox_provision' && raw?.profile !== undefined && !isSandboxRuntimeProfile(raw.profile)) || (tool === 'kith_sandbox_exec' && raw?.runtime !== undefined && !isSandboxRuntimeProfile(raw.runtime))) return decide('protected', '非法的沙箱运行时配方', tool);
       if (tool === 'kith_sandbox_exec' && isSensitivePathAccess(req)) return decide('protected', '访问敏感凭据/系统认证文件');
       if (tool === 'kith_sandbox_exec' && ctx.monitorProbe) {
         const regMatch = evaluateRegisteredMonitor(req, ctx.policy, ctx.scopeId, ctx.monitorPlatform);

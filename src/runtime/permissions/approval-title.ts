@@ -13,7 +13,10 @@ export function formatApprovalTitle(reason: string, req: PermissionRequest, work
   let label = extractCommandText(req);
   if (tool === 'kith_sandbox_exec' && typeof raw?.workDir === 'string') {
     const dir = workspaceDir && path.isAbsolute(raw.workDir) ? path.relative(workspaceDir, raw.workDir) : raw.workDir;
-    label = `${raw.allowNetwork ? 'net=ON' : 'net=OFF'} | dir=${dir.replace(/\\/g, '/')} | ${label}`;
+    const rt = typeof raw.runtime === 'string' && raw.runtime.trim() ? ` | runtime=${raw.runtime.trim()}` : '';
+    label = `${raw.allowNetwork ? 'net=ON' : 'net=OFF'}${rt} | dir=${dir.replace(/\\/g, '/')} | ${label}`;
+  } else if (tool === 'kith_sandbox_provision') {
+    label = `profile=${String(raw?.profile ?? '')} | default=${raw?.setAsDefault !== false ? 'yes' : 'no'}`;
   } else if (tool === 'kith_send_email') {
     const recipients = ['to', 'cc'].flatMap((field) => Array.isArray(raw?.[field]) ? raw[field].map(String) : []);
     if (Array.isArray(raw?.bcc) && raw.bcc.length) recipients.push('密送 ' + raw.bcc.length + ' 人');

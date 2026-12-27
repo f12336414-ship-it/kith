@@ -54,6 +54,7 @@ export const INTERNAL_TOOLS = {
   kith_hf_files: { ...taskRead, category: 'publicRead' },
   kith_drive_connect: { ...taskAction, category: 'helper' },
   kith_sandbox_exec: { lane: 'task', access: 'guarded', category: 'sandbox', reason: '沙箱命令执行' },
+  kith_sandbox_provision: { lane: 'task', access: 'guarded', category: 'install', reason: '按白名单配方构建并校验隔离沙箱运行时' },
   kith_send_email: { lane: 'task', access: 'guarded', category: 'mail', reason: '向外部发送邮件' },
   kith_register_l2_tool: { lane: 'task', access: 'guarded', category: 'install', reason: '沙箱验证并安装工具' },
 } as const;

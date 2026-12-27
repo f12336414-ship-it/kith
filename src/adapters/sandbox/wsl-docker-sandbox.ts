@@ -1,11 +1,15 @@
-import { sandboxSettings, sandboxImage } from '../../contracts/sandbox-settings.js';
+import {
+  parseSandboxRuntimeProfile, SANDBOX_RUNTIME_SPECS, sandboxImage, sandboxSettings,
+  suggestSandboxProfileForMissingCommand, type SandboxRuntimeProfile,
+} from '../../contracts/sandbox-settings.js';
 import type { SandboxSettings } from '../../contracts/settings-types.js';
+import { provisionSandboxRuntime, SANDBOX_CONTAINER_ENV_ARGS } from './sandbox-provisioner.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { SandboxExecRequest, SandboxExecResult, SandboxPort } from '../../contracts/ports.js';
+import type { SandboxExecRequest, SandboxExecResult, SandboxPort, SandboxProvisionResult } from '../../contracts/ports.js';
 
 const SAFE_CONTAINER_DIR_RE = /^\/[a-zA-Z0-9._/-]+$/;
 const SAFE_HOST_PATH_RE = /^[\p{L}\p{N}._:+\\/ -]+$/u;
@@ -108,13 +112,24 @@ function resolveMount(raw: string, label: string, workspaceRoot?: string): strin
 export class WslDockerSandbox implements SandboxPort {
   readonly name = 'wsl-docker';
   private readonly options: () => SandboxSettings;
+  private readonly onImageActivated?: (image: string) => void;
 
-  constructor(options: Partial<SandboxSettings> | (() => SandboxSettings) = {}) {
+  constructor(options: Partial<SandboxSettings> | (() => SandboxSettings) = {}, provisionOpts: { onImageActivated?: (image: string) => void } = {}) {
     if (typeof options === 'function') this.options = () => sandboxSettings(options());
     else {
       const fixed = sandboxSettings(options, process.env);
       this.options = () => fixed;
     }
+    this.onImageActivated = provisionOpts.onImageActivated;
+  }
+
+  async provision(profile: SandboxRuntimeProfile, opts?: { signal?: AbortSignal; setAsDefault?: boolean }): Promise<SandboxProvisionResult> {
+    const config = this.options();
+    if (!config.enabled) throw new Error('Sandbox disabled.');
+    return provisionSandboxRuntime(profile, config, {
+      runDocker: (d, a, s, i) => this.docker(d, a, s, i),
+      onImageActivated: this.onImageActivated,
+    }, opts);
   }
 
   async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
@@ -125,12 +140,15 @@ export class WslDockerSandbox implements SandboxPort {
     const containerName = `kith-sbx-${randomUUID()}`;
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(120_000, Math.trunc(req.timeoutMs ?? config.defaultTimeoutMs))));
     const signal = req.signal ? AbortSignal.any([timeout, req.signal]) : timeout;
-    const image = sandboxImage(req.image?.trim() || config.image);
+    const image = req.runtime !== undefined
+      ? SANDBOX_RUNTIME_SPECS[parseSandboxRuntimeProfile(req.runtime)].image
+      : sandboxImage(req.image?.trim() || config.image);
 
     const createArgs = [
       'create', '-i', '--name', containerName, '--read-only', '--cap-drop=ALL',
       '--security-opt', 'no-new-privileges', '--tmpfs', '/tmp:rw,noexec,nosuid,size=128m',
       '--cpus', config.cpus, '--memory', config.memory, '--pids-limit', String(config.pidsLimit),
+      ...SANDBOX_CONTAINER_ENV_ARGS,
     ];
     if (!req.allowNetwork) createArgs.push('--network=none');
     if (req.env) {
@@ -175,7 +193,11 @@ export class WslDockerSandbox implements SandboxPort {
       signal.throwIfAborted();
       const stdinPayload = monScript ? `${monScript.content}\n` : `${req.command}\n`;
       const result = await this.docker(config.distro, ['start', '--attach', '--interactive', containerName], signal, stdinPayload);
-      return { ...result, timedOut: false };
+      const missing = suggestSandboxProfileForMissingCommand(result.stderr, result.exitCode);
+      const missingRuntimeHint = missing
+        ? `沙箱缺少 "${missing.missingCommand}" 运行时。可先调用 kith_sandbox_provision(profile="${missing.recommendedProfile}") 构建并激活白名单沙箱镜像，再重试当前命令。`
+        : undefined;
+      return { ...result, timedOut: false, ...(missingRuntimeHint ? { missingRuntimeHint } : {}) };
     } catch (err) {
       req.signal?.throwIfAborted();
       if (timeout.aborted) return { exitCode: 124, stdout: '', stderr: 'Sandbox execution timed out.', timedOut: true };

@@ -9,6 +9,7 @@ import { createContextToolSpecs } from './context-tools.js';
 import { createDiscoveryToolSpecs } from './discovery-tools.js';
 import { createMemoryToolSpecs, type MemoryToolHandlers } from './memory-tools.js';
 import { createEmailToolSpecs } from './email-tools.js';
+import { createSandboxToolSpecs } from './sandbox-tools.js';
 import { createMissionToolSpecs } from './mission-tools.js';
 import { createMonitoringToolSpecs } from './monitoring-tools.js';
 import { createSiteCredentialToolSpecs } from './site-credential-tools.js';
@@ -185,22 +186,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
       )
     );
   }
-  if (handlers.sandboxExec) {
-    const sandboxExec = handlers.sandboxExec;
-    specs.push(
-      defineTool(
-        'kith_sandbox_exec',
-        'Execute an isolated command inside the L2 WSL2 Docker sandbox (requires human approval).',
-        {
-          workDir: { type: 'string', min: 1, description: 'Workspace subdirectory mounted to /work' },
-          command: { type: 'string', min: 1, description: 'Shell command to run inside container' },
-          timeoutMs: { type: 'number', integer: true, min: 1000, max: 120000, optional: true },
-          allowNetwork: { type: 'boolean', optional: true },
-        },
-        (p, ctx) => sandboxExec(p as unknown as Parameters<NonNullable<InternalToolHandlers['sandboxExec']>>[0], ctx)
-      )
-    );
-  }
+  specs.push(...createSandboxToolSpecs(defineTool, handlers));
   if (handlers.skillSave) {
     const skillSave = handlers.skillSave;
     specs.push(

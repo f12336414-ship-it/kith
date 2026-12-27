@@ -1,3 +1,4 @@
+import { parseSandboxRuntimeProfile } from '../contracts/sandbox-settings.js';
 import { wakeInstant } from '../contracts/wakeup.js';
 import type {
   ContextLookupPort, DiscoveryRepo, EmailPort, EventSubscriptionRepo, EvolutionToolPort, InternalToolHandlers,
@@ -190,9 +191,18 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     cancelTask: (taskId, ctx) => deps.cancelTask(taskId, ctx?.taskId),
     sandboxExec: async (req, ctx) => {
       const mount = resolveTaskSandboxMount(deps.workspaceDir, req.workDir, ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId) : null, deps.canonicalizePath);
-      return authorized(ctx, 'kith_sandbox_exec', req, (signal) => deps.sandbox.exec({
-        ...req, workDir: mount.workDir, workspaceRoot: mount.workspaceRoot, signal,
-      }));
+      const cleanReq = {
+        workDir: req.workDir, command: req.command,
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+        ...(req.allowNetwork !== undefined ? { allowNetwork: req.allowNetwork } : {}),
+        ...(req.runtime !== undefined ? { runtime: parseSandboxRuntimeProfile(req.runtime) } : {}),
+      };
+      return authorized(ctx, 'kith_sandbox_exec', cleanReq, (signal) => deps.sandbox.exec({ ...cleanReq, workDir: mount.workDir, workspaceRoot: mount.workspaceRoot, signal }));
+    },
+    sandboxProvision: async (i, ctx) => {
+      if (!deps.sandbox.provision) throw new Error('Sandbox provisioning unavailable');
+      const clean = { profile: parseSandboxRuntimeProfile(i.profile), setAsDefault: i.setAsDefault !== false };
+      return authorized(ctx, 'kith_sandbox_provision', clean, (signal) => deps.sandbox.provision!(clean.profile, { signal, setAsDefault: clean.setAsDefault }));
     },
     skillRead: async (id) => deps.skillLoader.readSkill(id),
     skillSave: async (i) => deps.evolution.applyL1Skill(i.name, i.description, i.scope, i.content),
@@ -211,14 +221,8 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     ...(deps.siteCredentialProbe ? { siteCredentialCheck: (i, ctx) => deps.siteCredentialProbe!.check(i, ctx?.signal) } : {}),
     ...(deps.email ? {
       emailListAccounts: async () => ({ accounts: deps.email!.listAccounts() }),
-      emailListMessages: async (input) => {
-        const res = await deps.email!.listMessages(input);
-        return { ...res, messages: res.messages.map((m) => ({ ...m, subject: redactSecrets(m.subject) })) };
-      },
-      emailReadMessage: async (input) => {
-        const res = await deps.email!.readMessage(input);
-        return { ...res, message: { ...res.message, subject: redactSecrets(res.message.subject), text: redactSecrets(res.message.text) } };
-      },
+      emailListMessages: async (i) => { const r = await deps.email!.listMessages(i); return { ...r, messages: r.messages.map((m) => ({ ...m, subject: redactSecrets(m.subject) })) }; },
+      emailReadMessage: async (i) => { const r = await deps.email!.readMessage(i); return { ...r, message: { ...r.message, subject: redactSecrets(r.message.subject), text: redactSecrets(r.message.text) } }; },
       emailSend: async (input, ctx) => {
         const sender = deps.email!.senderIdentity(input.account);
         return authorized(ctx, 'kith_send_email', input, () => {
