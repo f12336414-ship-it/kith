@@ -5,7 +5,7 @@ import {
   REPLACEMENT_RE,
   areAttributesCompatible,
   parseConstraintClause,
-  splitRuleClauses,
+  parseRuleClauses,
   type ConstraintClause,
 } from './constraint-parser.js';
 
@@ -53,11 +53,12 @@ function evictSuperseded(
 
   const matchedIdx: number[] = [];
   if (rev.object) {
+    const normVal = (v?: string) => (v ?? '').replace(/\s+/g, '').toLowerCase();
     for (let i = 0; i < active.length; i += 1) {
       const item = active[i];
-      if (item.object && item.object === rev.object && areAttributesCompatible(item.attribute, rev.attribute)) {
-        matchedIdx.push(i);
-      }
+      if (!item.object || item.object !== rev.object || !areAttributesCompatible(item.attribute, rev.attribute)) continue;
+      if (rev.operation === 'deny' && rev.value && item.value && normVal(rev.value) !== normVal(item.value)) continue;
+      matchedIdx.push(i);
     }
   } else if (active.length === 1) {
     const single = active[0];
@@ -108,9 +109,9 @@ function applyMessages(
     const clean = msg.content.replace(/\s+/g, ' ').trim();
     if (!clean) continue;
 
-    const clauses = splitRuleClauses(clean);
+    const clauses = parseRuleClauses(clean, msg.id);
     for (let idx = 0; idx < clauses.length; idx += 1) {
-      const parsed = parseConstraintClause(clauses[idx], msg.id, idx, 1);
+      const parsed = clauses[idx];
       if (!parsed.isRevision && !parsed.isRule) continue;
 
       let ambiguous = false;
@@ -124,7 +125,7 @@ function applyMessages(
         supersedes = res.supersededClauseIds;
       }
 
-      const introducesNewRule = parsed.isRule || (parsed.isRevision && REPLACEMENT_RE.test(parsed.body) && !parsed.isPureRevoke);
+      const introducesNewRule = parsed.isRule || (parsed.isRevision && (parsed.operation === 'replace' || REPLACEMENT_RE.test(parsed.body)) && !parsed.isPureRevoke);
       if (!introducesNewRule && !ambiguous) continue;
 
       active = active.filter((item) => !(item.msgId === msg.id && item.body === parsed.body));

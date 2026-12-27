@@ -144,6 +144,25 @@ export class ChatContextManager implements ContextLookupPort {
     return mergeActiveConstraints(saved, page).constraints;
   }
 
+  /** Replay persisted raw user messages in scope to repair derived constraints (never infers from summary). */
+  rebuildScopeConstraints(rawScopeId?: string): string[] {
+    const cleanScope = normalizeScopeId(rawScopeId ?? this.activeScopeId);
+    const state = this.deps.messageRepo.getScopeContext?.(cleanScope);
+    if (!state) return [];
+    const allRaw: ChatMessage[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = this.deps.messageRepo.contextPage(cleanScope, cursor, state.windowStartAt);
+      if (page.length === 0) break;
+      allRaw.push(...page.filter((m) => m.role === 'user'));
+      cursor = page[page.length - 1].id;
+      if (page.length <= 100) break;
+    }
+    const rebuilt = mergeActiveConstraints([], allRaw).constraints;
+    this.deps.messageRepo.saveScopeContext?.({ ...state, constraints: rebuilt, updatedAt: new Date().toISOString() });
+    return rebuilt;
+  }
+
   startNewTopic(rawScopeId = DEFAULT_CHAT_SCOPE): { scopeId: string; windowStartAt: string } {
     const scopeId = normalizeScopeId(rawScopeId);
     const now = new Date().toISOString();

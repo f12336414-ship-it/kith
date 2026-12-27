@@ -9,11 +9,14 @@ export type ConstraintAttribute =
   | 'general';
 
 export type ConstraintPolarity = 'require' | 'deny' | 'allow' | 'assign' | 'revoke';
+export type ConstraintOperation = 'assign' | 'replace' | 'revoke' | 'deny' | 'require' | 'allow' | 'verbatim';
 
 export interface ConstraintClause {
   clauseId: string;
+  operation: ConstraintOperation;
   object: string;
   attribute: ConstraintAttribute;
+  previousValue?: string;
   value: string;
   polarity: ConstraintPolarity;
   isRule: boolean;
@@ -40,8 +43,9 @@ const ASSIGN_VERB_RE = new RegExp(`^(.*?)(?:必须|统一|默认|一律|固定|�
 const EXPLICIT_POLICY_VERB_RE = new RegExp(`^(?:${REV_VERBS}|统一使用|默认使用|一律使用|必须使用|固定使用|统一采用|默认采用|一律采用|必须采用|统一用|默认用|一律用|必须用|固定用|只使用|仅使用|只采用|仅采用|只用|仅用|保持用|保持为|定为|设为|固定为)$`);
 const NARRATIVE_SUBJ_RE = /^(?:(?:我|你|他|她|我们|他们|大家)?(?:昨天|前天|今天|刚才|刚刚|上次|昨晚|上午|下午|晚上|之前|以前)|(?:我|他|她)(?:刚|已经|曾经|也|还|正|在))/;
 const NARRATIVE_VAL_RE = /(?:了|过|着|给我|帮我|一下|一个|一张|一次|一篇|一段)/;
-const SUBJECTLESS_REPLACE_RE = new RegExp(`^(?:先|再|现在|之后|以后|直接|统一|默认|一律|全都|全部|都)?(${REPLACE_VERBS}|用)\\s*([^，。,.;；、]{1,40})$`);
-const DROP_CLAUSE_RE = new RegExp(`^(.{1,20}?)(?:${DROP_VERBS})\\s*[^，。,.;；、]{0,40}$`);
+const POSITIVE_POLICY_VERBS = '统一使用|默认使用|一律使用|必须使用|固定使用|统一采用|默认采用|一律采用|必须采用|统一用|默认用|一律用|必须用|固定用|只使用|仅使用|只采用|仅采用|只用|仅用|使用|采用|用';
+const SUBJECTLESS_REPLACE_RE = new RegExp(`^(?:先|再|现在|之后|以后|直接|全都|全部|都)?(${REPLACE_VERBS}|${POSITIVE_POLICY_VERBS})\\s*([^，。,.;；、]{1,40})$`);
+const DROP_CLAUSE_RE = new RegExp(`^(.{1,20}?)(?:${DROP_VERBS})\\s*([^，。,.;；、]{0,40})$`);
 const NEGATION_IN_OBJECT_RE = /(?:别|勿|不要|不得|不能|不可|不再|禁止|不许|不准|不用|未|没|非|无|不)/;
 
 const CONSTRAINT_RE = /仅限|只写|只能|只允许|未经|不得|不允许|禁止|必须|不要再用|不要用|不要|别再用|别用|别再|绝不|先确认|一律|统一用|默认用|以后都|never\b|must\b|only\b|do not\b|don't\b/i;
@@ -158,22 +162,34 @@ function isAssignRuleClause(clean: string): boolean {
   return true;
 }
 
-export function splitRuleClauses(clean: string): string[] {
+function inferOperation(polarity: ConstraintPolarity, isRevision: boolean, isPureRevoke: boolean): ConstraintOperation {
+  if (isPureRevoke || polarity === 'revoke') return 'revoke';
+  if (polarity === 'deny') return 'deny';
+  if (isRevision) return 'replace';
+  if (polarity === 'require') return 'require';
+  if (polarity === 'allow') return 'allow';
+  return 'assign';
+}
+
+export function parseRuleClauses(clean: string, msgId?: string): ConstraintClause[] {
   const majorParts = clean.split(/[；;。\n]+/).map((p) => p.trim()).filter(Boolean);
-  const out: string[] = [];
+  const out: ConstraintClause[] = [];
+  let seq = 0;
+  const pushText = (body: string, raw = body) => {
+    const c = parseConstraintClause(body, msgId, seq++, 1);
+    c.raw = raw;
+    out.push(c);
+  };
   for (const part of majorParts) {
     if (isNonRuleSentence(part)) continue;
     if (GLOBAL_REVOKE_RE.test(part) && REVISION_RE.test(part) && !part.includes('，') && !part.includes('、')) {
-      out.push(part);
+      pushText(part);
       continue;
     }
     const sub = part.split(/[、，,]+/).map((p) => p.trim()).filter(Boolean);
-    if (sub.length < 2) {
-      out.push(part);
-      continue;
-    }
-    // Subject carry-over: safely bind "X别再用A，换成C" -> "X换成C" only when polarity & subject stay unambiguous.
-    const merged: string[] = [];
+    if (sub.length < 2) { pushText(part); continue; }
+    // Subject carry-over: preserve structured operation='replace' + previousValue across "X别再用A，用C".
+    const merged: ConstraintClause[] = [];
     let lastSubject = '';
     let unsafeCarry = false;
     for (let i = 0; i < sub.length; i += 1) {
@@ -182,12 +198,14 @@ export function splitRuleClauses(clean: string): string[] {
       const next = sub[i + 1];
       if (dropMatch) {
         const rawSubj = dropMatch[1].trim();
+        const prevVal = (dropMatch[2] ?? '').replace(/(?:了|吧|呢)$/, '').trim().toLowerCase() || undefined;
         const subj = !NEGATION_IN_OBJECT_RE.test(rawSubj) ? normalizeObjectCandidate(rawSubj) : '';
         if (subj.length >= 2 && next && SUBJECTLESS_REPLACE_RE.test(next) && !NEGATION_IN_OBJECT_RE.test(next)) {
           const synth = `${subj}${next.trim()}`;
-          if (detectPolarity(synth, false) !== 'deny' && extractObjectAndValue(synth).object === subj) {
+          const parsedSynth = parseConstraintClause(synth, msgId, seq++, 1);
+          if (parsedSynth.polarity !== 'deny' && parsedSynth.object === subj) {
             lastSubject = subj;
-            merged.push(synth);
+            merged.push({ ...parsedSynth, operation: 'replace', isRevision: true, isRule: true, previousValue: prevVal, raw: `${cur}，${next}` });
             i += 1;
             continue;
           }
@@ -200,8 +218,9 @@ export function splitRuleClauses(clean: string): string[] {
       } else if (SUBJECTLESS_REPLACE_RE.test(cur)) {
         if (lastSubject && !NEGATION_IN_OBJECT_RE.test(cur) && !NEGATION_IN_OBJECT_RE.test(lastSubject)) {
           const synth = `${lastSubject}${cur.trim()}`;
-          if (detectPolarity(synth, false) !== 'deny' && extractObjectAndValue(synth).object === lastSubject) {
-            merged.push(synth);
+          const parsedSynth = parseConstraintClause(synth, msgId, seq++, 1);
+          if (parsedSynth.polarity !== 'deny' && parsedSynth.object === lastSubject) {
+            merged.push({ ...parsedSynth, raw: cur });
             continue;
           }
         }
@@ -211,17 +230,20 @@ export function splitRuleClauses(clean: string): string[] {
         const extracted = extractObjectAndValue(cur);
         if (extracted.object && !NEGATION_IN_OBJECT_RE.test(extracted.object)) lastSubject = extracted.object;
       }
-      merged.push(cur);
+      const single = parseConstraintClause(cur, msgId, seq++, 1);
+      merged.push(single);
     }
-    if (unsafeCarry) { out.push(part); continue; }
-    const concrete = merged.filter((p) =>
-      (CONSTRAINT_RE.test(p) || isAssignRuleClause(p) || REVISION_RE.test(p)) && !PURE_REVOKE_RE.test(p)
-    );
+    if (unsafeCarry) { pushText(part); continue; }
+    const concrete = merged.filter((c) => (c.isRule || c.isRevision) && !c.isPureRevoke);
     if (concrete.length >= 2) out.push(...concrete);
     else if (merged.length < sub.length && concrete.length === 1) out.push(concrete[0]);
-    else out.push(part);
+    else pushText(part);
   }
   return out;
+}
+
+export function splitRuleClauses(clean: string): string[] {
+  return parseRuleClauses(clean).map((c) => c.body);
 }
 
 export function parseConstraintClause(body: string, msgId?: string, idx = 0, version = 1): ConstraintClause {
@@ -232,22 +254,9 @@ export function parseConstraintClause(body: string, msgId?: string, idx = 0, ver
   const isRule = !nonRule && (CONSTRAINT_RE.test(clean) || isAssignRuleClause(clean));
   const attribute = detectAttribute(clean);
   const polarity = detectPolarity(clean, isPureRevoke);
+  const operation = nonRule ? 'verbatim' : inferOperation(polarity, isRevision, isPureRevoke);
   const { object, value } = nonRule ? { object: '', value: '' } : extractObjectAndValue(clean);
-  return {
-    clauseId: `${msgId ?? 'saved'}:${idx}`,
-    object,
-    attribute,
-    value,
-    polarity,
-    isRule,
-    isRevision,
-    isPureRevoke,
-    msgId,
-    body: clean,
-    version,
-    supersedes: [],
-    raw: clean,
-  };
+  return { clauseId: `${msgId ?? 'saved'}:${idx}`, operation, object, attribute, value, polarity, isRule, isRevision, isPureRevoke, msgId, body: clean, version, supersedes: [], raw: clean };
 }
 
 export function areAttributesCompatible(existing: ConstraintAttribute, incoming: ConstraintAttribute): boolean {
