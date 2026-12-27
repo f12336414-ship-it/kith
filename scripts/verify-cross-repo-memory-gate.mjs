@@ -69,6 +69,8 @@ const [
   { MemoryDelegationManager },
   { MemoryRecallBridge },
   { MemorySyncWorker },
+  { WorkstreamGatewaySync },
+  { estimateTokenCount },
   { createInternalToolHandlers },
   { createMemoryToolHandlers },
   { createMemoryServiceWiring },
@@ -98,6 +100,8 @@ const [
   kithImport('runtime/memory/memory-delegation-manager.js'),
   kithImport('runtime/memory/memory-recall-bridge.js'),
   kithImport('runtime/memory/memory-sync-worker.js'),
+  kithImport('adapters/memory/workstream-gateway-sync.js'),
+  kithImport('kernel/context-budget.js'),
   kithImport('runtime/internal-tool-handlers.js'),
   kithImport('runtime/memory/memory-tool-handlers.js'),
   kithImport('wiring/memory-wiring.js'),
@@ -2515,6 +2519,94 @@ async function check21P1CatchupPreservesPendingConflicts() {
   }
 }
 
+async function check22ModeAwareGatewayReadiness() {
+  const dir = mkDir('c22-mode-switch');
+  const gwDir = path.join(dir, 'gw');
+  fs.mkdirSync(path.join(gwDir, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(gwDir, 'scripts', 'sync-workstreams.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  const wsDir = path.join(dir, 'workspace');
+  let execCalls = 0;
+  let verifyCalls = 0;
+  const fakeClient = {
+    registerWork: async (i) => ({ ok: true, workId: i.workId, alias: i.alias }),
+    probeMcp: async (auth) => {
+      verifyCalls += 1;
+      return { ok: true, viaGateway: true, tools: ['memory_recall', 'memory_source', 'memory_timeline'], toolCount: 3, roleKey: `work:${auth.workSlug}`, checkedAt: new Date().toISOString() };
+    },
+    recall: async () => ({ items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [], committedSeq: 1, indexedThrough: 1, extractedThrough: 1, indexLagSeq: 0, tailScanned: false, engineStatus: 'ok', degraded: false }),
+  };
+  const target = { slug: 'csdn-ops', workId: 'work_csdn', title: 'CSDN', status: 'active' };
+  const direct = new WorkstreamGatewaySync({ rootDir: dir, workspaceDir: wsDir, gatewayRoot: gwDir, gatewayEnabled: false, client: fakeClient, secrets: { get: () => undefined, reload: () => {} }, execFileImpl: async () => { execCalls += 1; return { stdout: '', stderr: '' }; } });
+  assert.equal((await direct.syncAll([target])).results[0].state, 'skipped_direct');
+  const gw = new WorkstreamGatewaySync({ rootDir: dir, workspaceDir: wsDir, gatewayRoot: gwDir, gatewayEnabled: true, client: fakeClient, secrets: { get: () => undefined, reload: () => {} }, execFileImpl: async () => { execCalls += 1; return { stdout: '', stderr: '' }; } });
+  const unready = gw.getUnreadyActiveWorkstreams(['csdn-ops']);
+  assert.deepEqual(unready, [{ slug: 'csdn-ops', state: 'skipped_direct' }]);
+  const retried = await gw.retryPending([target]);
+  assert.equal(retried.ok, true);
+  assert.equal(execCalls, 1);
+  assert.equal(verifyCalls, 1);
+  assert.equal(retried.results[0].state, 'ready');
+  return 'direct->gateway switch flags skipped_direct, runs sync+verify -> ready';
+}
+
+async function check23TokenPrefixDisjoint() {
+  const dir = mkDir('c23-token-prefix');
+  const { AuthStore } = await memImport('auth-store.js');
+  const { sha256Hex } = await memImport('tokenizer.js');
+  const authStore = new AuthStore(dir);
+  const fresh = authStore.issueToken({ ownerId: 'owner_default', role: 'supervisor-reader' }, 'fresh');
+  assert.equal(fresh.token.startsWith('kms_s_'), true);
+  const colliding = 'kms_g_legacyStaticGateCollision1234567';
+  const rawTokens = JSON.parse(fs.readFileSync(authStore.filePath, 'utf8'));
+  rawTokens.tokens.push({
+    id: 'tok_legacy_gate_collision',
+    tokenHash: sha256Hex(colliding),
+    tokenPrefix: colliding.slice(0, 10),
+    auth: { ownerId: 'owner_default', role: 'supervisor-reader' },
+    label: 'legacy-gate-collision',
+    createdAt: new Date().toISOString(),
+  });
+  fs.writeFileSync(authStore.filePath, JSON.stringify(rawTokens, null, 2) + '\n', { mode: 0o600 });
+  const daemon = await startMemoryDaemon({ dataDir: dir, port: 0, tokensFile: authStore.filePath });
+  try {
+    const baseUrl = `http://127.0.0.1:${daemon.port}`;
+    assert.equal((await fetch(`${baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${fresh.token}` } })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${colliding}` } })).status, 200);
+    const syncTok = authStore.issueToken({ ownerId: 'owner_default', role: 'sync-writer', sourceId: 'kith' }, 'sync');
+    const opened = await (await fetch(`${baseUrl}/v1/contexts/open`, {
+      method: 'POST', headers: { Authorization: `Bearer ${syncTok.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ principalId: 'kith:main', scopes: ['*'], sensitivities: ['public', 'private'], canWrite: false }),
+    })).json();
+    await fetch(`${baseUrl}/v1/grants/revoke`, {
+      method: 'POST', headers: { Authorization: `Bearer ${syncTok.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ grantId: opened.grant.grantId }),
+    });
+    const rev = await fetch(`${baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${opened.grant.token}` } });
+    assert.equal(rev.status, 401);
+    assert.equal((await rev.json()).code, 'GRANT_REVOKED');
+    return 'kms_s_ disjoint prefix, legacy kms_g_ static 200, revoked grant 401 GRANT_REVOKED';
+  } finally {
+    await daemon.stop();
+  }
+}
+
+async function check24RecallGateAndCjkTokens() {
+  const seen = [];
+  const bridge = new MemoryRecallBridge({
+    client: { recall: async (req) => { seen.push(req.query); return { items: [{ targetKind: 'memory', id: 'm1', revision: 1, text: '本周继续推进 CSDN。' }] }; } },
+    getSettings: () => ({ ...DEFAULT_MEMORY_SERVICE_SETTINGS, enabled: true, autoRecall: true }),
+  });
+  assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '你好' }), null);
+  assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '谢谢' }), null);
+  assert.equal(seen.length, 0);
+  const block = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '接着做上周任务' });
+  assert.ok(block && block.includes('CSDN'));
+  assert.deepEqual(seen, ['接着做上周任务']);
+  const zhTokens = estimateTokenCount('这是一段中文测试文本');
+  assert.equal(zhTokens, 15);
+  return `small-talk skipped (0 RPC), substantive recalled (1 RPC), CJK tokens=${zhTokens}`;
+}
+
 const CHECKS = [
   ['1. P0 #1 (Parent Delegation Fail-Closed & Standalone Schedule)', check1P0ParentFailClosed],
   ['2. P0 #2 (Empty Sensitivity Intersection 403 & [] Deny-All)', check2P0EmptySensitivity],
@@ -2537,6 +2629,9 @@ const CHECKS = [
   ['19. Wave2 P1 #3 (Append-Only Bitemporal asOf + knownAt Immutability)', check19P1BitemporalKnownAtImmutability],
   ['20. Wave2 P1 #4 (Scoped --project + --limit Collector Catchup Safety)', check20P1ScopedAndLimitedCatchup],
   ['21. Wave2 P1 #5 (Catchup Preserves Unresolved pendingConflicts)', check21P1CatchupPreservesPendingConflicts],
+  ['22. Mode-Aware Gateway Readiness (direct -> gateway re-sync)', check22ModeAwareGatewayReadiness],
+  ['23. Disjoint Static Token Prefix (kms_s_) & Legacy Collision Fallback', check23TokenPrefixDisjoint],
+  ['24. Recall Entry Gate & CJK-Aware Token Estimation', check24RecallGateAndCjkTokens],
 ];
 
 let passed = 0;

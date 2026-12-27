@@ -72,12 +72,36 @@ export class WorkstreamGatewaySync {
     return this.readiness.list();
   }
 
+  isGatewayEnabled(): boolean {
+    return this.deps.gatewayEnabled !== false;
+  }
+
+  isRecordReadyForCurrentMode(rec: WorkstreamReadinessRecord | undefined): boolean {
+    if (!rec) return false;
+    if (this.isGatewayEnabled()) {
+      return rec.state === 'ready' && rec.verifiedRead === true;
+    }
+    return rec.state === 'skipped_direct' || rec.state === 'ready';
+  }
+
+  getUnreadyActiveWorkstreams(activeSlugs: readonly string[]): Array<{ slug: string; state: string }> {
+    const bySlug = this.readiness.readAll();
+    const out: Array<{ slug: string; state: string }> = [];
+    for (const slug of activeSlugs) {
+      const rec = bySlug[slug];
+      if (!this.isRecordReadyForCurrentMode(rec)) {
+        const state = !rec ? 'missing' : (this.isGatewayEnabled() && rec.state === 'ready' && !rec.verifiedRead ? 'unverified' : rec.state);
+        out.push({ slug, state });
+      }
+    }
+    return out;
+  }
+
   async retryPending(targets: readonly WorkstreamSyncTarget[]) {
     const bySlug = this.readiness.readAll();
     const pending = targets.filter((t) => {
       if (t.status && t.status !== 'active') return false;
-      const rec = bySlug[t.slug];
-      return !rec || (rec.state !== 'ready' && rec.state !== 'skipped_direct');
+      return !this.isRecordReadyForCurrentMode(bySlug[t.slug]);
     });
     if (pending.length === 0) return { ok: true, synced: false, results: [] as WorkstreamGatewaySyncResult[], detail: 'no pending workstreams' };
     return this.syncAll(pending);

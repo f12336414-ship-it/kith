@@ -135,18 +135,14 @@ export function wireWorkstreamSyncAndAudit(deps: WorkstreamSyncWiringDeps): Work
       });
       if (gatewaySync) {
         const activeSlugs = deps.workstreamRepo.list().filter((w) => w.status === 'active').map((w) => w.slug);
-        const bySlug = new Map(gatewaySync.listReadiness().map((r) => [r.slug, r]));
-        const unready = activeSlugs.filter((slug) => {
-          const rec = bySlug.get(slug);
-          return rec && (rec.state === 'pending_sync' || rec.state === 'failed');
-        });
+        const unready = gatewaySync.getUnreadyActiveWorkstreams(activeSlugs);
         checks.push({
           id: 'workstream-gateway-readiness',
           label: 'Workstream Gateway Readiness',
           ok: unready.length === 0,
           detail: unready.length === 0
-            ? `${activeSlugs.length} active workstream(s) ready or unflagged`
-            : `unready: ${unready.map((s) => `${s}(${bySlug.get(s)?.state})`).join(', ')}`,
+            ? `${activeSlugs.length} active workstream(s) ready for current mode (${gatewaySync.isGatewayEnabled() ? 'gateway' : 'direct'})`
+            : `unready (${gatewaySync.isGatewayEnabled() ? 'gateway' : 'direct'}): ${unready.map((u) => `${u.slug}(${u.state})`).join(', ')}`,
           actionHint: unready.length === 0 ? undefined : 'Run POST /api/memory/v2/sync-workstreams or npm run recover:stack',
         });
       }

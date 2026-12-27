@@ -235,3 +235,65 @@ test('resolveMcpGatewayRoot obeys explicit > env > sibling > home_project withou
   assert.equal(fromSibling.source, 'sibling');
   assert.equal(fromSibling.root, path.resolve(siblingGw));
 });
+
+test('WorkstreamGatewaySync re-evaluates skipped_direct when switching from direct mode to gateway mode', async (t) => {
+  const gwDir = makeTempGateway();
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-mode-switch-'));
+  const workspaceDir = path.join(rootDir, 'workspace');
+  t.after(() => {
+    fs.rmSync(gwDir, { recursive: true, force: true });
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  let execCalls = 0;
+  let verifyCalls = 0;
+  const makeClient = () => ({
+    registerWork: async (i) => ({ ok: true, workId: i.workId, alias: i.alias }),
+    probeMcp: async (auth) => {
+      verifyCalls += 1;
+      return {
+        ok: true, viaGateway: true,
+        tools: ['memory_recall', 'memory_source', 'memory_timeline'],
+        toolCount: 3, roleKey: `work:${auth.workSlug}`, checkedAt: new Date().toISOString(),
+      };
+    },
+    recall: async () => ({
+      items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [],
+      committedSeq: 1, indexedThrough: 1, extractedThrough: 1, indexLagSeq: 0,
+      tailScanned: false, engineStatus: 'ok', degraded: false,
+    }),
+  });
+  const target = { slug: 'csdn-ops', workId: 'work_csdn', title: 'CSDN', status: 'active' };
+
+  // Instance 1: direct HTTP mode writes skipped_direct
+  const directSync = new WorkstreamGatewaySync({
+    rootDir, workspaceDir, gatewayRoot: gwDir, gatewayEnabled: false,
+    client: makeClient(), secrets: { get: () => undefined, reload: () => {} },
+    execFileImpl: async () => { execCalls += 1; return { stdout: 'ok', stderr: '' }; },
+  });
+  const directRes = await directSync.syncAll([target]);
+  assert.equal(directRes.ok, true);
+  assert.equal(directRes.results[0].state, 'skipped_direct');
+  assert.deepEqual(directSync.getUnreadyActiveWorkstreams(['csdn-ops']), []);
+  assert.equal(execCalls, 0);
+  assert.equal(verifyCalls, 0);
+
+  // Instance 2: gateway mode enabled on the SAME workspace must flag skipped_direct & missing, then sync + verify!
+  const gwSync = new WorkstreamGatewaySync({
+    rootDir, workspaceDir, gatewayRoot: gwDir, gatewayEnabled: true,
+    client: makeClient(), secrets: { get: () => undefined, reload: () => {} },
+    execFileImpl: async () => { execCalls += 1; return { stdout: 'ok', stderr: '' }; },
+  });
+  assert.deepEqual(gwSync.getUnreadyActiveWorkstreams(['csdn-ops', 'x-ops']), [
+    { slug: 'csdn-ops', state: 'skipped_direct' },
+    { slug: 'x-ops', state: 'missing' },
+  ]);
+
+  const retried = await gwSync.retryPending([target]);
+  assert.equal(retried.ok, true);
+  assert.equal(execCalls, 1);
+  assert.equal(verifyCalls, 1);
+  assert.equal(retried.results[0].state, 'ready');
+  assert.equal(retried.results[0].verifiedRead, true);
+  assert.deepEqual(gwSync.getUnreadyActiveWorkstreams(['csdn-ops']), []);
+});

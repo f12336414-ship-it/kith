@@ -12,6 +12,7 @@ import {
   type RecallResponseLike,
   type SessionInjectState,
 } from './memory-recall-format.js';
+import { shouldAutoRecallForChat } from './recall-entry-gate.js';
 
 export { MEMORY_REFERENCE_HEADER, type RecallItemLike, type RecallResponseLike };
 
@@ -117,6 +118,7 @@ export class MemoryRecallBridge {
   private readonly onTaskGrantInvalid?: (taskId: string, reason: string) => void;
   private readonly sessions = new Map<string, SessionInjectState>();
   private cacheGeneration = 0;
+  private skippedGateCount = 0;
 
   constructor(deps: MemoryRecallBridgeDeps) {
     this.client = deps.client;
@@ -140,12 +142,18 @@ export class MemoryRecallBridge {
       : { injectedCount: 0, totalChars: 0 };
   }
 
+  getSkippedGateCount(): number { return this.skippedGateCount; }
+
   async recallForChatTurn(req: ChatRecallRequest): Promise<string | null> {
     const settings = this.getSettings();
     if (!settings.enabled || !settings.autoRecall) return null;
     if (req.scopeId === 'ws:discovery') return null;
     const query = req.query.trim();
     if (!query) return null;
+    if (!shouldAutoRecallForChat(query).allow) {
+      this.skippedGateCount += 1;
+      return null;
+    }
 
     const auth: MemoryServiceClientAuth | undefined = req.delegatedAuth ?? this.getChatGrantAuth?.(req.scopeId) ?? undefined;
     const startGen = this.cacheGeneration;

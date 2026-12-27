@@ -12,7 +12,18 @@ export const DEFAULT_CONTEXT_SLOTS: ContextSlotConfig = {
   singleMsgFoldChars: 1000,
 };
 
-const CHARS_PER_TOKEN = 4;
+const CJK_OR_FULLWIDTH_RE = /[\u3000-\u303F\u3400-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
+
+export function estimateTokenCount(text: string): number {
+  if (!text) return 0;
+  let cjkCount = 0;
+  let otherCount = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (CJK_OR_FULLWIDTH_RE.test(text[i])) cjkCount += 1;
+    else otherCount += 1;
+  }
+  return Math.ceil(cjkCount * 1.5 + otherCount * 0.25);
+}
 
 const FALLBACK_IDENTITY = [
   'You are Kith: a single continuous, long-term AI partner—never a mirror or multi-bot router.',
@@ -21,10 +32,24 @@ const FALLBACK_IDENTITY = [
 ].join('\n');
 
 function truncateToTokenBudget(text: string, maxTokens: number): string {
-  const maxChars = Math.max(0, maxTokens * CHARS_PER_TOKEN);
-  if (text.length <= maxChars) return text;
-  if (maxChars <= 24) return text.slice(0, maxChars);
-  return `${text.slice(0, maxChars - 18)}\n...[truncated]`;
+  if (maxTokens <= 0) return '';
+  if (estimateTokenCount(text) <= maxTokens) return text;
+  const suffix = '\n...[truncated]';
+  const suffixTokens = estimateTokenCount(suffix);
+  if (maxTokens <= suffixTokens) {
+    let end = 0;
+    while (end < text.length && estimateTokenCount(text.slice(0, end + 1)) <= maxTokens) end += 1;
+    return text.slice(0, end);
+  }
+  const targetTokens = maxTokens - suffixTokens;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (estimateTokenCount(text.slice(0, mid)) <= targetTokens) lo = mid;
+    else hi = mid - 1;
+  }
+  return `${text.slice(0, lo)}${suffix}`;
 }
 
 function foldLongMessage(msg: ChatMessage, maxChars: number): ChatMessage {

@@ -326,11 +326,11 @@ test('P2 #3: memory-wiring recallClient rejects unknown non-ws callerScopeId ins
     startWorker: false,
   });
   try {
-    assert.equal(await wiring.recallBridge.recallForChatTurn({ scopeId: 'bogus', sessionId: 's1', query: 'hi' }), null);
-    assert.equal(await wiring.recallBridge.recallForChatTurn({ scopeId: 'ws:discovery', sessionId: 's2', query: 'hi' }), null);
+    assert.equal(await wiring.recallBridge.recallForChatTurn({ scopeId: 'bogus', sessionId: 's1', query: 'project status' }), null);
+    assert.equal(await wiring.recallBridge.recallForChatTurn({ scopeId: 'ws:discovery', sessionId: 's2', query: 'project status' }), null);
     assert.equal(seenAuth.length, 0, 'unknown scope must never reach server with supervisor token');
 
-    await wiring.recallBridge.recallForChatTurn({ scopeId: 'main', sessionId: 's3', query: 'hi' });
+    await wiring.recallBridge.recallForChatTurn({ scopeId: 'main', sessionId: 's3', query: 'project status' });
     assert.deepEqual(seenAuth, ['Bearer tok_sup']);
   } finally {
     wiring.dispose();
