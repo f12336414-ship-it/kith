@@ -2656,6 +2656,13 @@ async function check24RecallGateAndCjkTokens() {
         sourceId: 'src_c24',
         events: [
           { sourceEventId: 'c24_7d', kind: 'chat.user', actor: 'user', body: '完成 CSDN 排版校验，下一步补封面。', occurredAt: ev7d, sensitivity: 'public', context: { workId: 'main' } },
+          { sourceEventId: 'c24_int', kind: 'chat.user', actor: 'user', body: '完成候选人张三的技术面试评估。', occurredAt: ev7d, sensitivity: 'public', context: { workId: 'main' } },
+          { sourceEventId: 'c24_w1', kind: 'chat.user', actor: 'user', body: '今天天气晴朗。', occurredAt: new Date(now.getTime() - 1 * 86_400_000).toISOString(), sensitivity: 'public', context: { workId: 'main' } },
+          { sourceEventId: 'c24_w2', kind: 'chat.user', actor: 'user', body: '午饭吃了牛肉面。', occurredAt: new Date(now.getTime() - 2 * 86_400_000).toISOString(), sensitivity: 'public', context: { workId: 'main' } },
+          { sourceEventId: 'c24_w3', kind: 'chat.user', actor: 'user', body: '昨晚下雨降温。', occurredAt: new Date(now.getTime() - 3 * 86_400_000).toISOString(), sensitivity: 'public', context: { workId: 'main' } },
+          { sourceEventId: 'c24_w4', kind: 'chat.user', actor: 'user', body: '午饭清蒸鱼。', occurredAt: new Date(now.getTime() - 4 * 86_400_000).toISOString(), sensitivity: 'public', context: { workId: 'main' } },
+          { sourceEventId: 'c24_w5', kind: 'chat.user', actor: 'user', body: '明天天气多云。', occurredAt: new Date(now.getTime() - 5 * 86_400_000).toISOString(), sensitivity: 'public', context: { workId: 'main' } },
+          { sourceEventId: 'c24_w6', kind: 'chat.user', actor: 'user', body: '午饭粤菜早茶。', occurredAt: new Date(now.getTime() - 6 * 86_400_000).toISOString(), sensitivity: 'public', context: { workId: 'main' } },
           { sourceEventId: 'c24_63d', kind: 'chat.user', actor: 'user', body: '接着做上周任务，退税已经全部完成。', occurredAt: ev63d, sensitivity: 'public', context: { workId: 'main' } },
         ],
       }),
@@ -2676,9 +2683,11 @@ async function check24RecallGateAndCjkTokens() {
     assert.equal(rpcs, 0);
     const block = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '接着做上周任务', isWarmSession: false });
     assert.ok(block && block.includes('CSDN 排版校验') && !block.includes('退税'));
+    const intBlock = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24_int', query: '上周面试', isWarmSession: false });
+    assert.ok(intBlock && intBlock.includes('张三的技术面试') && !intBlock.includes('牛肉面'));
     const zhTokens = estimateTokenCount('这是一段中文测试文本');
     assert.equal(zhTokens, 15);
-    return `modal/warm skipped (0 RPC), relative last-week hit 7d task & excluded 63d literal, CJK tokens=${zhTokens}`;
+    return `modal/warm skipped (0 RPC), last-week hit 7d task & excluded 63d literal, 上周面试 hit interview, CJK tokens=${zhTokens}`;
   } finally {
     await daemon.stop();
   }

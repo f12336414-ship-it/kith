@@ -131,3 +131,113 @@ test('estimateTokenCount weights CJK higher than naive chars/4 and truncates Chi
   assert.ok(section.includes('[truncated]'));
   assert.ok(estimateTokenCount(`## Core Memory\n${section}`) <= 40);
 });
+
+test('dropped memory is NOT marked injected and acpCumulativeMaxChars strictly caps 12 continuation turns', async () => {
+  const longTaskTitle = 'A'.repeat(560);
+  const longMemoryText = '调研原始证据：' + 'M'.repeat(690);
+  let curTaskIdx = 1;
+  const getOpenTasks = () => [{
+    id: `task_repro_${curTaskIdx}`,
+    title: `${curTaskIdx}_${longTaskTitle}`,
+    status: 'running',
+    scopeId: 'main',
+    updatedAt: '2026-12-27T04:00:00.000Z',
+  }];
+  const bridge = new MemoryRecallBridge({
+    client: {
+      recall: async () => ({
+        items: [{ targetKind: 'event', id: 'ev_research_orig', kind: 'chat.user', text: longMemoryText, basis: 'event_record', occurredAt: '2026-12-26T04:00:00.000Z' }],
+        recentUnextractedEvents: [],
+        suppressedStaleMemoryIds: [],
+      }),
+    },
+    getSettings: () => ({
+      ...DEFAULT_MEMORY_SERVICE_SETTINGS, enabled: true, autoRecall: true,
+      maxCharsPerTurn: 1200, acpCumulativeMaxChars: 4800, maxItemsPerTurn: 5,
+    }),
+    listOpenTasks: getOpenTasks,
+  });
+
+  // Repro 1A: Turn 1 keeps ~644-char task and drops ~791-char memory; Turn 2 MUST still return the memory!
+  const turn1 = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'warm_1a', query: '继续做调研', isWarmSession: true, isAcpEngine: true });
+  assert.ok(turn1 && turn1.includes('task_repro_1'), 'Turn 1 must include open task');
+  assert.ok(!turn1.includes('ev_research_orig'), 'Turn 1 must drop overflowing memory');
+  assert.ok(turn1.length <= 1200, `Turn 1 exceeded maxCharsPerTurn: ${turn1.length}`);
+
+  const turn2 = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'warm_1a', query: '请找出调研相关原文', isWarmSession: true, isAcpEngine: true });
+  assert.ok(turn2 && turn2.includes('ev_research_orig'), 'Turn 2 must NOT skip memory that was dropped on Turn 1');
+
+  // Repro 1A-extra: unchanged task on a follow-up continuation turn is deduped (no duplicate injection)
+  const turn3 = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'warm_1a', query: '继续做调研', isWarmSession: true, isAcpEngine: true });
+  assert.equal(turn3, null, 'Already-injected task and memory must both be deduped');
+
+  // Repro 1B: 12 consecutive continuation turns with distinct new ~644-char tasks MUST stay <= 4800 cumulative chars
+  let sumChars = 0;
+  for (let i = 1; i <= 12; i += 1) {
+    curTaskIdx = 100 + i;
+    const block = await bridge.recallForChatTurn({
+      scopeId: 'main', sessionId: 'warm_1b', query: '继续做调研', isWarmSession: true, isAcpEngine: true,
+    });
+    if (block) {
+      assert.ok(block.length <= 1200, `turn ${i} exceeded turn cap: ${block.length}`);
+      sumChars += block.length;
+    }
+  }
+  assert.ok(sumChars <= 4800, `cumulative injected chars ${sumChars} exceeded 4800 cap`);
+  assert.equal(bridge.getSessionStats('warm_1b').totalChars, sumChars);
+});
+
+test('relative-date query with 2-char CJK topic ("上周面试") preserves topic against newer distractors on real memory daemon', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-recall-topic-'));
+  const { startMemoryDaemon } = await import(pathToFileURL(path.join(MEM_REPO, 'dist', 'daemon.js')).href);
+  const daemon = await startMemoryDaemon({ dataDir, port: 0, cognitionMode: 'rule_only', pollIntervalMs: 600_000 });
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const ownerId = 'owner_topic_real';
+  const syncTok = daemon.authStore.issueToken({ ownerId, role: 'sync-writer', sourceId: 'src_topic' }, 'sync').token;
+  const supTok = daemon.authStore.issueToken({ ownerId, role: 'supervisor-reader' }, 'sup').token;
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const now = new Date('2026-12-27T12:00:00.000Z');
+  const daysAgo = (d) => new Date(now.getTime() - d * 86_400_000).toISOString();
+
+  const events = [
+    { sourceEventId: 'ev_interview', kind: 'chat.user', actor: 'user', body: '完成候选人张三的技术面试评估，整体推荐录用。', occurredAt: daysAgo(7), sensitivity: 'public', context: { workId: 'main' } },
+    { sourceEventId: 'ev_w1', kind: 'chat.user', actor: 'user', body: '今天天气晴朗，适合出门散步。', occurredAt: daysAgo(1), sensitivity: 'public', context: { workId: 'main' } },
+    { sourceEventId: 'ev_w2', kind: 'chat.user', actor: 'user', body: '午饭吃了牛肉面，味道不错。', occurredAt: daysAgo(2), sensitivity: 'public', context: { workId: 'main' } },
+    { sourceEventId: 'ev_w3', kind: 'chat.user', actor: 'user', body: '昨晚下雨气温下降了五度。', occurredAt: daysAgo(3), sensitivity: 'public', context: { workId: 'main' } },
+    { sourceEventId: 'ev_w4', kind: 'chat.user', actor: 'user', body: '午饭点了一份清蒸鱼外卖。', occurredAt: daysAgo(4), sensitivity: 'public', context: { workId: 'main' } },
+    { sourceEventId: 'ev_w5', kind: 'chat.user', actor: 'user', body: '明天天气预报是多云转小雨。', occurredAt: daysAgo(5), sensitivity: 'public', context: { workId: 'main' } },
+    { sourceEventId: 'ev_w6', kind: 'chat.user', actor: 'user', body: '午饭和同事吃了粤菜早茶。', occurredAt: daysAgo(6), sensitivity: 'public', context: { workId: 'main' } },
+    { sourceEventId: 'ev_63d', kind: 'chat.user', actor: 'user', body: '接着做上周任务，退税已经全部完成。', occurredAt: daysAgo(63), sensitivity: 'public', context: { workId: 'main' } },
+  ];
+  const res = await fetch(`${baseUrl}/v1/sync/events`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${syncTok}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourceId: 'src_topic', events }),
+  });
+  assert.equal(res.status, 200);
+  await daemon.worker.extractPendingForOwner(ownerId, 50);
+
+  const client = new MemoryHttpClient({
+    baseUrl,
+    secrets: { get: (k) => (k === 'MEMORY_SUPERVISOR_TOKEN' ? supTok : undefined) },
+  });
+  const bridge = new MemoryRecallBridge({
+    client: {
+      recall: (req, opts) => client.recall(req, { role: 'supervisor' }, { signal: opts?.signal }),
+      timeline: (req, opts) => client.timeline(req, { role: 'supervisor' }, { signal: opts?.signal }),
+    },
+    getSettings: () => ({ ...DEFAULT_MEMORY_SERVICE_SETTINGS, enabled: true, autoRecall: true }),
+    now: () => now,
+  });
+
+  const interviewBlock = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 's_int', query: '上周面试', isWarmSession: false });
+  assert.ok(interviewBlock && interviewBlock.includes('张三的技术面试'), `expected interview record, got: ${interviewBlock}`);
+  assert.ok(!interviewBlock.includes('牛肉面') && !interviewBlock.includes('清蒸鱼'), 'should not return lunch distractors');
+
+  const taskBlock = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 's_task', query: '接着做上周任务', isWarmSession: false });
+  assert.ok(taskBlock && !taskBlock.includes('退税'), 'pure temporal continuation must still exclude 63-day-old literal phrase');
+});

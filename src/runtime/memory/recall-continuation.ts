@@ -1,4 +1,4 @@
-import { MEMORY_REFERENCE_HEADER, type RecallItemLike, type RecallResponseLike } from './memory-recall-format.js';
+import { MEMORY_REFERENCE_HEADER, type RecallItemLike, type RecallResponseLike, type SessionInjectState } from './memory-recall-format.js';
 
 export interface OpenTaskSummary {
   id: string;
@@ -88,11 +88,43 @@ export function isContinuationQuery(query: string): boolean {
   return CONTINUATION_RE.test(query.trim());
 }
 
+const RELATIVE_DATE_RE = /(?:上周|上星期|上礼拜|这周|本周|昨天|前天|今天|上个月|上月|最近\s*\d{1,2}\s*天|过去\s*\d{1,2}\s*天|近\s*\d{1,2}\s*天|\blast\s+week\b|\bthis\s+week\b|\byesterday\b|\btoday\b|\blast\s+month\b|\blast\s+\d{1,2}\s+days\b)/gi;
+const LEADING_CONT_PREFIX_RE = /^(?:接着做|继续做|继续之前|接着之前|续做|帮我查一下|查一下|找一下|找出)\s*/i;
+const EDGE_CLEAN_RE = /^[\s的,，、。:：]+|[\s,，、。?？!！]+$/g;
+
+export function extractTopicWithoutRelativeDate(query: string): string {
+  const stripped = query
+    .trim()
+    .replace(LEADING_CONT_PREFIX_RE, '')
+    .replace(RELATIVE_DATE_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(EDGE_CLEAN_RE, '')
+    .trim();
+  return stripped;
+}
+
 export function shouldPreferTemporalWindow(query: string, now = new Date()): boolean {
   if (!resolveRelativeDateWindow(query, now)) return false;
   const leftover = query.replace(TEMPORAL_BOILERPLATE_RE, ' ').replace(/\s+/g, '');
   const chars = leftover.match(MEANINGFUL_CHAR_RE) ?? [];
-  return chars.length <= 2;
+  return chars.length === 0;
+}
+
+export function prioritizeItemsInWindow(
+  items: readonly RecallItemLike[],
+  win: RelativeDateWindow,
+): RecallItemLike[] {
+  const fromMs = Date.parse(win.fromIso);
+  const toMs = Date.parse(win.toIso);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return [...items];
+  const inWin: RecallItemLike[] = [];
+  const outWin: RecallItemLike[] = [];
+  for (const item of items) {
+    const ms = item.occurredAt ? Date.parse(item.occurredAt) : NaN;
+    if (Number.isFinite(ms) && ms >= fromMs && ms <= toMs) inWin.push(item);
+    else outWin.push(item);
+  }
+  return [...inWin, ...outWin];
 }
 
 export function timelineEventsToRecallItems(events: readonly TimelineEventLike[], maxItems: number): RecallItemLike[] {
@@ -121,29 +153,49 @@ export function timelineToRecallResponse(events: readonly TimelineEventLike[], m
   };
 }
 
-export function prependOpenTasksToBlock(
-  baseBlock: string | null,
+export function prepareOpenTasksSection(
   openTasks: readonly OpenTaskSummary[],
-  maxItems: number,
-  maxChars: number,
-): string | null {
-  if (openTasks.length === 0) return baseBlock;
+  opts: { maxItems: number; maxChars: number; state?: SessionInjectState },
+): { section: string | null; addedKeys: string[] } {
+  if (openTasks.length === 0 || opts.maxChars <= 0) return { section: null, addedKeys: [] };
   const taskLines: string[] = [];
-  for (const t of openTasks.slice(0, maxItems)) {
+  const addedKeys: string[] = [];
+  for (const t of openTasks) {
+    if (taskLines.length >= opts.maxItems) break;
+    const key = `task:${t.id}@${t.status}@${t.updatedAt}`;
+    if (opts.state?.injectedKeys.has(key)) continue;
     const scopeTag = t.scopeId ? ` | ${t.scopeId}` : '';
-    taskLines.push(`- (task:${t.id} [${t.status}${scopeTag} | ${t.updatedAt}]) ${t.title.replace(/\r?\n/g, ' ').trim()}`);
+    const line = `- (task:${t.id} [${t.status}${scopeTag} | ${t.updatedAt}]) ${t.title.replace(/\r?\n/g, ' ').trim()}`;
+    const candidateSection = [OPEN_TASKS_HEADER, ...taskLines, line].join('\n');
+    if (`${MEMORY_REFERENCE_HEADER}\n${candidateSection}`.length > opts.maxChars) continue;
+    taskLines.push(line);
+    addedKeys.push(key);
   }
-  const section = [OPEN_TASKS_HEADER, ...taskLines].join('\n');
-  if (!baseBlock) {
-    const standalone = `${MEMORY_REFERENCE_HEADER}\n${section}`;
-    return standalone.length <= maxChars ? standalone : `${MEMORY_REFERENCE_HEADER}\n${OPEN_TASKS_HEADER}\n${taskLines[0]}`.slice(0, maxChars);
+  if (taskLines.length === 0) return { section: null, addedKeys: [] };
+  return { section: [OPEN_TASKS_HEADER, ...taskLines].join('\n'), addedKeys };
+}
+
+export function mergeTaskAndRecallBlocks(
+  taskSection: string | null,
+  recallBlock: string | null,
+  maxChars: number,
+): { text: string | null; includedTask: boolean; includedRecall: boolean } {
+  if (!taskSection && !recallBlock) return { text: null, includedTask: false, includedRecall: false };
+  if (!taskSection) return { text: recallBlock, includedTask: false, includedRecall: true };
+  const standaloneTask = `${MEMORY_REFERENCE_HEADER}\n${taskSection}`;
+  if (!recallBlock) {
+    return standaloneTask.length <= maxChars
+      ? { text: standaloneTask, includedTask: true, includedRecall: false }
+      : { text: null, includedTask: false, includedRecall: false };
   }
-  if (baseBlock.startsWith(`${MEMORY_REFERENCE_HEADER}\n`)) {
-    const rest = baseBlock.slice(MEMORY_REFERENCE_HEADER.length + 1);
-    const merged = `${MEMORY_REFERENCE_HEADER}\n${section}\n${rest}`;
-    if (merged.length <= maxChars) return merged;
-    return `${MEMORY_REFERENCE_HEADER}\n${section}`.slice(0, maxChars);
+  const rest = recallBlock.startsWith(`${MEMORY_REFERENCE_HEADER}\n`)
+    ? recallBlock.slice(MEMORY_REFERENCE_HEADER.length + 1)
+    : recallBlock;
+  const merged = `${MEMORY_REFERENCE_HEADER}\n${taskSection}\n${rest}`;
+  if (merged.length <= maxChars) {
+    return { text: merged, includedTask: true, includedRecall: true };
   }
-  const merged = `${MEMORY_REFERENCE_HEADER}\n${section}\n${baseBlock}`;
-  return merged.length <= maxChars ? merged : `${MEMORY_REFERENCE_HEADER}\n${section}`.slice(0, maxChars);
+  return standaloneTask.length <= maxChars
+    ? { text: standaloneTask, includedTask: true, includedRecall: false }
+    : { text: null, includedTask: false, includedRecall: false };
 }

@@ -13,7 +13,8 @@ import {
   type SessionInjectState,
 } from './memory-recall-format.js';
 import {
-  isContinuationQuery, prependOpenTasksToBlock, resolveRelativeDateWindow,
+  extractTopicWithoutRelativeDate, isContinuationQuery, mergeTaskAndRecallBlocks,
+  prepareOpenTasksSection, prioritizeItemsInWindow, resolveRelativeDateWindow,
   shouldPreferTemporalWindow, timelineToRecallResponse,
   type OpenTaskSummary, type TimelineEventLike,
 } from './recall-continuation.js';
@@ -185,36 +186,31 @@ export class MemoryRecallBridge {
     const openTasks = isCont ? (this.listOpenTasks?.(req.scopeId) ?? []) : [];
     const preferTemporal = shouldPreferTemporalWindow(query, now);
 
-    const fetchTimeline = (fromIso: string, toIso: string) =>
-      this.client.timeline
-        ? runWithTimeout(
-            (signal) => this.client.timeline!({
-              workHint, fromIso, toIso, order: 'desc', limit: settings.maxItemsPerTurn,
-              callerScopeId: req.scopeId, ...(auth ? { auth } : {}),
-            }, { signal, ...(auth ? { auth } : {}) }),
-            timeoutMs,
-          )
-        : Promise.resolve(null);
+    const fetchTimeline = (fromIso: string, toIso: string) => (this.client.timeline
+      ? runWithTimeout((signal) => this.client.timeline!({
+          workHint, fromIso, toIso, order: 'desc', limit: settings.maxItemsPerTurn,
+          callerScopeId: req.scopeId, ...(auth ? { auth } : {}),
+        }, { signal, ...(auth ? { auth } : {}) }), timeoutMs)
+      : Promise.resolve(null));
 
     let response: RecallResponseLike | null = null;
     if (preferTemporal && relWin && this.client.timeline) {
       const tl = await fetchTimeline(relWin.fromIso, relWin.toIso);
       response = tl ? timelineToRecallResponse(tl.events, settings.maxItemsPerTurn) : null;
     } else {
+      const recallQuery = relWin ? (extractTopicWithoutRelativeDate(query) || query) : query;
+      const recallLimit = relWin ? Math.max(settings.maxItemsPerTurn * 2, 10) : settings.maxItemsPerTurn;
       response = await runWithTimeout(
         (signal) => this.client.recall({
-          query, workHint, limit: settings.maxItemsPerTurn, maxChars: settings.maxCharsPerTurn,
+          query: recallQuery, workHint, limit: recallLimit, maxChars: settings.maxCharsPerTurn,
           callerScopeId: req.scopeId, sidecarBudgetMs, ...(auth ? { auth } : {}),
         }, { signal, ...(auth ? { auth } : {}) }),
         timeoutMs,
       );
+      if (response && relWin && response.items.length > 0) response = { ...response, items: prioritizeItemsInWindow(response.items, relWin) };
       if (response && response.items.length === 0 && (relWin || (isCont && !req.isWarmSession)) && this.client.timeline) {
-        const fallbackFrom = relWin?.fromIso ?? new Date(now.getTime() - 7 * 86_400_000).toISOString();
-        const fallbackTo = relWin?.toIso ?? now.toISOString();
-        const tl = await fetchTimeline(fallbackFrom, fallbackTo);
-        if (tl && tl.events.length > 0) {
-          response = { ...response, items: timelineToRecallResponse(tl.events, settings.maxItemsPerTurn).items };
-        }
+        const tl = await fetchTimeline(relWin?.fromIso ?? new Date(now.getTime() - 7 * 86_400_000).toISOString(), relWin?.toIso ?? now.toISOString());
+        if (tl && tl.events.length > 0) response = { ...response, items: timelineToRecallResponse(tl.events, settings.maxItemsPerTurn).items };
       }
     }
     if (this.cacheGeneration !== startGen) return null;
@@ -222,21 +218,21 @@ export class MemoryRecallBridge {
     const trackAcp = Boolean(req.isAcpEngine && req.isWarmSession);
     const state = trackAcp ? this.ensureSession(req.sessionId) : undefined;
     const remainingBudget = state ? Math.max(0, settings.acpCumulativeMaxChars - state.totalChars) : settings.maxCharsPerTurn;
-    const formatted = response && (!state || remainingBudget > 0 || response.activeConstraints?.length)
-      ? formatRecallBlock(response, {
-          turnMaxChars: settings.maxCharsPerTurn,
-          nonConstraintMaxChars: Math.min(settings.maxCharsPerTurn, remainingBudget),
-          maxItems: settings.maxItemsPerTurn,
-          state,
-        })
+    const taskPrep = prepareOpenTasksSection(openTasks, { maxItems: settings.maxItemsPerTurn, maxChars: Math.min(settings.maxCharsPerTurn, remainingBudget), state });
+    const taskOverhead = taskPrep.section ? taskPrep.section.length + 1 : 0;
+    const turnRecallBudget = Math.max(0, settings.maxCharsPerTurn - taskOverhead);
+    const nonConstraintRecallBudget = Math.max(0, Math.min(settings.maxCharsPerTurn, remainingBudget) - taskOverhead);
+    const formatted = response && (nonConstraintRecallBudget > 0 || (response.activeConstraints?.length && turnRecallBudget > 0))
+      ? formatRecallBlock(response, { turnMaxChars: turnRecallBudget, nonConstraintMaxChars: nonConstraintRecallBudget, maxItems: settings.maxItemsPerTurn, state })
       : null;
-    const finalBlock = prependOpenTasksToBlock(formatted?.text ?? null, openTasks, settings.maxItemsPerTurn, settings.maxCharsPerTurn);
-    if (!finalBlock) return null;
+    const merged = mergeTaskAndRecallBlocks(taskPrep.section, formatted?.text ?? null, settings.maxCharsPerTurn);
+    if (!merged.text) return null;
     if (state) {
-      for (const key of formatted?.addedKeys ?? []) state.injectedKeys.add(key);
-      state.totalChars += finalBlock.length;
+      if (merged.includedTask) for (const key of taskPrep.addedKeys) state.injectedKeys.add(key);
+      if (merged.includedRecall) for (const key of formatted?.addedKeys ?? []) state.injectedKeys.add(key);
+      state.totalChars += merged.text.length;
     }
-    return finalBlock;
+    return merged.text;
   }
 
   async recallForWorkerTask(req: WorkerRecallRequest): Promise<string | null> {
