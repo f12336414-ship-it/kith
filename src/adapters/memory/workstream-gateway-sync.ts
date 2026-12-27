@@ -5,7 +5,10 @@ import type { WorkstreamGatewaySyncResult, WorkstreamReadinessRecord } from '../
 import type { MemoryServiceClientPort } from '../../contracts/memory-service-ports.js';
 import type { SecretsPort } from '../../contracts/ports.js';
 import { resolveMcpGatewayRoot } from './gateway-root-resolver.js';
-import { WorkstreamReadinessStore } from './workstream-readiness-store.js';
+import {
+  checkReadinessRecordForTarget, normalizeEndpointUrl, WorkstreamReadinessStore,
+  type WorkstreamReadinessContext, type WorkstreamReadinessTarget,
+} from './workstream-readiness-store.js';
 
 const execFileAsync = promisify(execFile);
 const EXPECTED_WORK_TOOLS = ['memory_recall', 'memory_source', 'memory_timeline'] as const;
@@ -22,6 +25,8 @@ export interface WorkstreamGatewaySyncDeps {
   rootDir: string;
   workspaceDir: string;
   gatewayRoot?: string;
+  gatewayUrl?: string;
+  memoryBaseUrl?: string;
   gatewayEnabled?: boolean;
   client: MemoryServiceClientPort;
   secrets: Pick<SecretsPort, 'get'> & { reload?(): void };
@@ -62,8 +67,18 @@ export class WorkstreamGatewaySync {
     return resolveMcpGatewayRoot({ explicitRoot: this.deps.gatewayRoot, rootDir: this.deps.rootDir });
   }
 
+  private currentContext(): WorkstreamReadinessContext {
+    const gatewayEnabled = this.isGatewayEnabled();
+    return {
+      mode: gatewayEnabled ? 'gateway' : 'direct',
+      gatewayUrl: gatewayEnabled ? normalizeEndpointUrl(this.deps.gatewayUrl) : undefined,
+      gatewayRoot: gatewayEnabled ? path.resolve(this.resolveGateway().root) : undefined,
+      memoryBaseUrl: normalizeEndpointUrl(this.deps.memoryBaseUrl),
+    };
+  }
+
   private recordResult(res: WorkstreamGatewaySyncResult): WorkstreamGatewaySyncResult {
-    const stamped = { ...res, checkedAt: res.checkedAt ?? new Date().toISOString() };
+    const stamped = { ...this.currentContext(), ...res, checkedAt: res.checkedAt ?? new Date().toISOString() };
     this.readiness.record(stamped);
     return stamped;
   }
@@ -76,35 +91,43 @@ export class WorkstreamGatewaySync {
     return this.deps.gatewayEnabled !== false;
   }
 
-  isRecordReadyForCurrentMode(rec: WorkstreamReadinessRecord | undefined): boolean {
-    if (!rec) return false;
-    if (this.isGatewayEnabled()) {
-      return rec.state === 'ready' && rec.verifiedRead === true;
-    }
-    return rec.state === 'skipped_direct' || rec.state === 'ready';
+  isRecordReadyForCurrentMode(rec: WorkstreamReadinessRecord | undefined, target?: WorkstreamReadinessTarget): boolean {
+    return checkReadinessRecordForTarget(rec, target ?? { slug: rec?.slug ?? '' }, this.currentContext()).ready;
   }
 
-  getUnreadyActiveWorkstreams(activeSlugs: readonly string[]): Array<{ slug: string; state: string }> {
+  getUnreadyActiveWorkstreams(activeTargets: readonly (string | WorkstreamReadinessTarget)[]): Array<{ slug: string; state: string }> {
     const bySlug = this.readiness.readAll();
+    const ctx = this.currentContext();
     const out: Array<{ slug: string; state: string }> = [];
-    for (const slug of activeSlugs) {
-      const rec = bySlug[slug];
-      if (!this.isRecordReadyForCurrentMode(rec)) {
-        const state = !rec ? 'missing' : (this.isGatewayEnabled() && rec.state === 'ready' && !rec.verifiedRead ? 'unverified' : rec.state);
-        out.push({ slug, state });
-      }
+    for (const entry of activeTargets) {
+      const target = typeof entry === 'string' ? { slug: entry } : entry;
+      const check = checkReadinessRecordForTarget(bySlug[target.slug], target, ctx);
+      if (!check.ready) out.push({ slug: target.slug, state: check.reason });
     }
     return out;
   }
 
   async retryPending(targets: readonly WorkstreamSyncTarget[]) {
     const bySlug = this.readiness.readAll();
-    const pending = targets.filter((t) => {
-      if (t.status && t.status !== 'active') return false;
-      return !this.isRecordReadyForCurrentMode(bySlug[t.slug]);
-    });
-    if (pending.length === 0) return { ok: true, synced: false, results: [] as WorkstreamGatewaySyncResult[], detail: 'no pending workstreams' };
-    return this.syncAll(pending);
+    const ctx = this.currentContext();
+    const stale: WorkstreamSyncTarget[] = [];
+    const cachedReady: WorkstreamSyncTarget[] = [];
+    for (const t of targets) {
+      if (t.status && t.status !== 'active') continue;
+      if (checkReadinessRecordForTarget(bySlug[t.slug], t, ctx).ready) cachedReady.push(t);
+      else stale.push(t);
+    }
+    if (ctx.mode === 'gateway') {
+      for (const t of cachedReady) {
+        const probe = await this.verifyRestrictedRead(t);
+        if (!probe.ok) {
+          this.recordResult(probe);
+          stale.push(t);
+        }
+      }
+    }
+    if (stale.length === 0) return { ok: true, synced: false, results: [] as WorkstreamGatewaySyncResult[], detail: 'all workstreams verified ready' };
+    return this.syncAll(stale);
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {

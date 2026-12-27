@@ -2313,7 +2313,33 @@ async function check18P1SixPermutationConsolidation() {
       store.close();
     }
   }
-  return 'all 6 permutations of (A@2025-01, B@2025-06, C@2026-01) converged to sole active C & identical asOf slices (A/B/C)';
+
+  // Also verify A -> B -> A reconfirmation across all 6 permutations + mixed live(1,3)/backfill(2)
+  const abaEvents = [
+    { sourceEventId: 'c18aba:1', kind: 'chat.user', actor: 'user', body: '我偏好用中文简洁风格回复', occurredAt: '2025-01-01T00:00:00.000Z', context: { workId: 'main' } },
+    { sourceEventId: 'c18aba:2', kind: 'chat.user', actor: 'user', body: '我偏好用日文礼貌风格回复', occurredAt: '2025-06-01T00:00:00.000Z', context: { workId: 'main' } },
+    { sourceEventId: 'c18aba:3', kind: 'chat.user', actor: 'user', body: '我偏好用中文简洁风格回复', occurredAt: '2026-01-01T00:00:00.000Z', context: { workId: 'main' } },
+  ];
+  for (const perm of perms) {
+    const store = new MemoryCoreStore(mkDir(`c18-aba-${perm.join('')}`));
+    const worker = new MemoryJobWorker({ store, extractor: new RuleBasedMemoryExtractor() });
+    const query = new MemoryQueryEngine(store);
+    try {
+      for (const idx of perm) {
+        store.appendEvents(owner, 'kith_local', [abaEvents[idx]], { ingestMode: perm.join('') === '021' && idx !== 1 ? 'live' : 'backfill' });
+        await worker.extractPendingForOwner(owner);
+      }
+      const cur = query.recall({ query: '风格回复' }, sup).items.filter((i) => i.targetKind === 'memory');
+      assert.equal(cur.length, 1, `ABA perm ${perm} must have 1 active memory`);
+      assert.match(cur[0].text, /中文简洁/, `ABA perm ${perm} current must be 中文简洁`);
+      assert.match(query.recall({ query: '风格回复', asOf: '2025-03-01T00:00:00.000Z' }, sup).items.filter((i) => i.targetKind === 'memory')[0].text, /中文简洁/);
+      assert.match(query.recall({ query: '风格回复', asOf: '2025-08-01T00:00:00.000Z' }, sup).items.filter((i) => i.targetKind === 'memory')[0].text, /日文礼貌/);
+      assert.match(query.recall({ query: '风格回复', asOf: '2026-03-01T00:00:00.000Z' }, sup).items.filter((i) => i.targetKind === 'memory')[0].text, /中文简洁/);
+    } finally {
+      store.close();
+    }
+  }
+  return 'all 6 permutations of A->B->C AND A->B->A (incl. live 1,3 + backfill 2) converged to exact active & asOf slices';
 }
 
 // ---------------------------------------------------------------------------
@@ -2521,32 +2547,56 @@ async function check21P1CatchupPreservesPendingConflicts() {
 
 async function check22ModeAwareGatewayReadiness() {
   const dir = mkDir('c22-mode-switch');
-  const gwDir = path.join(dir, 'gw');
-  fs.mkdirSync(path.join(gwDir, 'scripts'), { recursive: true });
-  fs.writeFileSync(path.join(gwDir, 'scripts', 'sync-workstreams.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  const gwA = path.join(dir, 'gw-a');
+  const gwB = path.join(dir, 'gw-b');
+  for (const g of [gwA, gwB]) {
+    fs.mkdirSync(path.join(g, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(g, 'scripts', 'sync-workstreams.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  }
   const wsDir = path.join(dir, 'workspace');
   let execCalls = 0;
   let verifyCalls = 0;
+  let probeOk = true;
   const fakeClient = {
     registerWork: async (i) => ({ ok: true, workId: i.workId, alias: i.alias }),
     probeMcp: async (auth) => {
       verifyCalls += 1;
-      return { ok: true, viaGateway: true, tools: ['memory_recall', 'memory_source', 'memory_timeline'], toolCount: 3, roleKey: `work:${auth.workSlug}`, checkedAt: new Date().toISOString() };
+      return probeOk
+        ? { ok: true, viaGateway: true, tools: ['memory_recall', 'memory_source', 'memory_timeline'], toolCount: 3, roleKey: `work:${auth.workSlug}`, checkedAt: new Date().toISOString() }
+        : { ok: false, viaGateway: true, tools: [], toolCount: 0, roleKey: `work:${auth.workSlug}`, error: 'gw-b missing route', checkedAt: new Date().toISOString() };
     },
     recall: async () => ({ items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [], committedSeq: 1, indexedThrough: 1, extractedThrough: 1, indexLagSeq: 0, tailScanned: false, engineStatus: 'ok', degraded: false }),
   };
-  const target = { slug: 'csdn-ops', workId: 'work_csdn', title: 'CSDN', status: 'active' };
-  const direct = new WorkstreamGatewaySync({ rootDir: dir, workspaceDir: wsDir, gatewayRoot: gwDir, gatewayEnabled: false, client: fakeClient, secrets: { get: () => undefined, reload: () => {} }, execFileImpl: async () => { execCalls += 1; return { stdout: '', stderr: '' }; } });
-  assert.equal((await direct.syncAll([target])).results[0].state, 'skipped_direct');
-  const gw = new WorkstreamGatewaySync({ rootDir: dir, workspaceDir: wsDir, gatewayRoot: gwDir, gatewayEnabled: true, client: fakeClient, secrets: { get: () => undefined, reload: () => {} }, execFileImpl: async () => { execCalls += 1; return { stdout: '', stderr: '' }; } });
-  const unready = gw.getUnreadyActiveWorkstreams(['csdn-ops']);
-  assert.deepEqual(unready, [{ slug: 'csdn-ops', state: 'skipped_direct' }]);
-  const retried = await gw.retryPending([target]);
-  assert.equal(retried.ok, true);
+  const mkSync = (opts) => new WorkstreamGatewaySync({ rootDir: dir, workspaceDir: wsDir, client: fakeClient, secrets: { get: () => undefined, reload: () => {} }, execFileImpl: async () => { execCalls += 1; return { stdout: '', stderr: '' }; }, ...opts });
+  const targetV1 = { slug: 'csdn-ops', workId: 'work_csdn_v1', title: 'CSDN', status: 'active' };
+  const targetV2 = { slug: 'csdn-ops', workId: 'work_csdn_v2', title: 'CSDN', status: 'active' };
+
+  const direct = mkSync({ gatewayRoot: gwA, memoryBaseUrl: 'http://127.0.0.1:3195', gatewayEnabled: false });
+  assert.equal((await direct.syncAll([targetV1])).results[0].state, 'skipped_direct');
+
+  const syncA = mkSync({ gatewayRoot: gwA, gatewayUrl: 'http://127.0.0.1:3000', memoryBaseUrl: 'http://127.0.0.1:3195', gatewayEnabled: true });
+  assert.deepEqual(syncA.getUnreadyActiveWorkstreams([targetV1]), [{ slug: 'csdn-ops', state: 'skipped_direct' }]);
+  assert.equal((await syncA.retryPending([targetV1])).ok, true);
   assert.equal(execCalls, 1);
   assert.equal(verifyCalls, 1);
-  assert.equal(retried.results[0].state, 'ready');
-  return 'direct->gateway switch flags skipped_direct, runs sync+verify -> ready';
+
+  // Unchanged restart runs lightweight read probe only (0 sync-workstreams.sh calls)
+  assert.equal((await syncA.retryPending([targetV1])).ok, true);
+  assert.equal(execCalls, 1);
+  assert.equal(verifyCalls, 2);
+
+  // Same slug + changed workId flags work_id_changed and re-syncs
+  assert.deepEqual(syncA.getUnreadyActiveWorkstreams([targetV2]), [{ slug: 'csdn-ops', state: 'work_id_changed' }]);
+  assert.equal((await syncA.retryPending([targetV2])).ok, true);
+  assert.equal(execCalls, 2);
+
+  // Switch Gateway A -> Gateway B (probe fails) -> stays unready (failed)
+  probeOk = false;
+  const syncB = mkSync({ gatewayRoot: gwB, gatewayUrl: 'http://127.0.0.1:4000', memoryBaseUrl: 'http://127.0.0.1:3195', gatewayEnabled: true });
+  assert.deepEqual(syncB.getUnreadyActiveWorkstreams([targetV2]), [{ slug: 'csdn-ops', state: 'gateway_changed' }]);
+  assert.equal((await syncB.retryPending([targetV2])).ok, false);
+  assert.deepEqual(syncB.getUnreadyActiveWorkstreams([targetV2]), [{ slug: 'csdn-ops', state: 'failed' }]);
+  return 'direct->gwA, unchanged probe-only, workId change, and gwA->gwB fail-closed verified';
 }
 
 async function check23TokenPrefixDisjoint() {
@@ -2591,20 +2641,47 @@ async function check23TokenPrefixDisjoint() {
 }
 
 async function check24RecallGateAndCjkTokens() {
-  const seen = [];
-  const bridge = new MemoryRecallBridge({
-    client: { recall: async (req) => { seen.push(req.query); return { items: [{ targetKind: 'memory', id: 'm1', revision: 1, text: '本周继续推进 CSDN。' }] }; } },
-    getSettings: () => ({ ...DEFAULT_MEMORY_SERVICE_SETTINGS, enabled: true, autoRecall: true }),
-  });
-  assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '你好' }), null);
-  assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '谢谢' }), null);
-  assert.equal(seen.length, 0);
-  const block = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '接着做上周任务' });
-  assert.ok(block && block.includes('CSDN'));
-  assert.deepEqual(seen, ['接着做上周任务']);
-  const zhTokens = estimateTokenCount('这是一段中文测试文本');
-  assert.equal(zhTokens, 15);
-  return `small-talk skipped (0 RPC), substantive recalled (1 RPC), CJK tokens=${zhTokens}`;
+  const dir = mkDir('c24-recall-real');
+  const daemon = await startMemoryDaemon({ dataDir: dir, port: 0, cognitionMode: 'rule_only', pollIntervalMs: 600_000, registerSignalHandlers: false });
+  try {
+    const owner = 'owner_c24';
+    const syncTok = daemon.authStore.issueToken({ ownerId: owner, role: 'sync-writer', sourceId: 'src_c24' }, 'sync').token;
+    const supTok = daemon.authStore.issueToken({ ownerId: owner, role: 'supervisor-reader' }, 'sup').token;
+    const now = new Date('2026-12-27T12:00:00.000Z');
+    const ev7d = new Date(now.getTime() - 7 * 86_400_000).toISOString();
+    const ev63d = new Date(now.getTime() - 63 * 86_400_000).toISOString();
+    await fetch(`${daemon.url}/v1/sync/events`, {
+      method: 'POST', headers: { Authorization: `Bearer ${syncTok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceId: 'src_c24',
+        events: [
+          { sourceEventId: 'c24_7d', kind: 'chat.user', actor: 'user', body: '完成 CSDN 排版校验，下一步补封面。', occurredAt: ev7d, sensitivity: 'public', context: { workId: 'main' } },
+          { sourceEventId: 'c24_63d', kind: 'chat.user', actor: 'user', body: '接着做上周任务，退税已经全部完成。', occurredAt: ev63d, sensitivity: 'public', context: { workId: 'main' } },
+        ],
+      }),
+    });
+    const client = new MemoryHttpClient({ baseUrl: daemon.url, secrets: { get: (k) => (k === 'MEMORY_SUPERVISOR_TOKEN' ? supTok : undefined) } });
+    let rpcs = 0;
+    const bridge = new MemoryRecallBridge({
+      client: {
+        recall: async (req, opts) => { rpcs += 1; return client.recall(req, { role: 'supervisor' }, { signal: opts?.signal }); },
+        timeline: async (req, opts) => { rpcs += 1; return client.timeline(req, { role: 'supervisor' }, { signal: opts?.signal }); },
+      },
+      getSettings: () => ({ ...DEFAULT_MEMORY_SERVICE_SETTINGS, enabled: true, autoRecall: true }),
+      now: () => now,
+    });
+    assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '你好呀' }), null);
+    assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '谢谢啦' }), null);
+    assert.equal(await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '继续', isWarmSession: true }), null);
+    assert.equal(rpcs, 0);
+    const block = await bridge.recallForChatTurn({ scopeId: 'main', sessionId: 'c24', query: '接着做上周任务', isWarmSession: false });
+    assert.ok(block && block.includes('CSDN 排版校验') && !block.includes('退税'));
+    const zhTokens = estimateTokenCount('这是一段中文测试文本');
+    assert.equal(zhTokens, 15);
+    return `modal/warm skipped (0 RPC), relative last-week hit 7d task & excluded 63d literal, CJK tokens=${zhTokens}`;
+  } finally {
+    await daemon.stop();
+  }
 }
 
 const CHECKS = [

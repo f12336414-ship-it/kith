@@ -10,6 +10,7 @@ import type {
   MemoryOutboxRepo,
   MemoryReconcileActionResult,
   MemoryReconciliationResolution,
+  MemoryServiceClientAuth,
   MemoryServiceClientPort,
   MemorySyncStats,
   SecretsPort,
@@ -20,6 +21,7 @@ import { LocalConstraintStore } from '../runtime/memory/local-constraint-store.j
 import { MemoryConstraintGuard } from '../runtime/memory/memory-constraint-guard.js';
 import { MemoryDelegationManager } from '../runtime/memory/memory-delegation-manager.js';
 import { MemoryRecallBridge, type MemoryRecallClientLike } from '../runtime/memory/memory-recall-bridge.js';
+import type { OpenTaskSummary } from '../runtime/memory/recall-continuation.js';
 import { MemorySyncWorker, type MemorySyncWorkerStatus } from '../runtime/memory/memory-sync-worker.js';
 
 const INVALIDATING_OPS = new Set([
@@ -34,6 +36,7 @@ export interface MemoryWiringDeps {
   artifacts: Pick<ArtifactStorePort, 'readArtifactBinary'>;
   localConstraints?: LocalExecutionConstraintRepo;
   listKnownWorkstreams?: () => readonly KnownWorkstreamHint[];
+  listOpenTasks?: (scopeId: string) => readonly OpenTaskSummary[];
   onClearPermissionGrants?: () => void;
   onGenerationChange?: (lineage: MemoryDatasetLineage) => void | Promise<void>;
   onDatasetMismatch?: (info: { previousLineage: MemoryLineageFields; currentLineage: MemoryLineageFields }) => void | Promise<void>;
@@ -106,24 +109,25 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
     onWarning: (msg) => deps.onError?.(new Error(msg)),
   });
 
+  const resolveRecallAuth = (callerScopeId?: string, explicitAuth?: MemoryServiceClientAuth) => {
+    if (explicitAuth) return explicitAuth;
+    const scope = callerScopeId?.trim() ?? '';
+    if (scope === 'main' || scope === 'supervisor') return { role: 'supervisor' as const };
+    if (scope.startsWith('ws:') && scope.length > 3 && scope !== 'ws:discovery') {
+      return { role: 'work' as const, workSlug: scope.slice(3) };
+    }
+    throw new Error(`Forbidden: unsupported callerScopeId for memory recall (${scope || 'empty'})`);
+  };
   const recallClient: MemoryRecallClientLike = {
     recall: (req, opts) => {
       const { callerScopeId, auth: reqAuth, ...rest } = req;
-      const explicitAuth = reqAuth ?? opts?.auth;
       const forwardOpts = opts?.signal ? { signal: opts.signal } : undefined;
-      if (explicitAuth) {
-        return client.recall(rest, explicitAuth, forwardOpts);
-      }
-      const scope = callerScopeId?.trim() ?? '';
-      let auth: { role: 'supervisor' } | { role: 'work'; workSlug: string };
-      if (scope === 'main' || scope === 'supervisor') {
-        auth = { role: 'supervisor' };
-      } else if (scope.startsWith('ws:') && scope.length > 3 && scope !== 'ws:discovery') {
-        auth = { role: 'work', workSlug: scope.slice(3) };
-      } else {
-        throw new Error(`Forbidden: unsupported callerScopeId for memory recall (${scope || 'empty'})`);
-      }
-      return client.recall(rest, auth, forwardOpts);
+      return client.recall(rest, resolveRecallAuth(callerScopeId, reqAuth ?? opts?.auth), forwardOpts);
+    },
+    timeline: (req, opts) => {
+      const { callerScopeId, auth: reqAuth, ...rest } = req;
+      const forwardOpts = opts?.signal ? { signal: opts.signal } : undefined;
+      return client.timeline(rest, resolveRecallAuth(callerScopeId, reqAuth ?? opts?.auth), forwardOpts);
     },
   };
   const recallBridge = new MemoryRecallBridge({
@@ -133,6 +137,7 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
     getTaskGrantAuth: (taskId) => delegationManager.getTaskGrantAuth(taskId),
     getChatGrantAuth: (scopeId) => delegationManager.getChatGrantAuth(scopeId),
     onTaskGrantInvalid: (taskId, reason) => delegationManager.markTaskGrantInvalid(taskId, reason),
+    listOpenTasks: deps.listOpenTasks,
   });
 
   const constraintGuard = new MemoryConstraintGuard({

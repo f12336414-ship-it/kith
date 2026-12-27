@@ -94,6 +94,10 @@ export type WorkstreamReadinessState = 'ready' | 'pending_sync' | 'failed' | 'sk
 export interface WorkstreamGatewaySyncResult {
   ok: boolean;
   state?: WorkstreamReadinessState;
+  mode?: 'gateway' | 'direct';
+  gatewayUrl?: string;
+  gatewayRoot?: string;
+  memoryBaseUrl?: string;
   synced: boolean;
   verifiedRead: boolean;
   slug: string;
@@ -107,6 +111,10 @@ export interface WorkstreamGatewaySyncResult {
 export interface WorkstreamReadinessRecord {
   slug: string;
   workId?: string;
+  mode?: 'gateway' | 'direct';
+  gatewayUrl?: string;
+  gatewayRoot?: string;
+  memoryBaseUrl?: string;
   state: WorkstreamReadinessState;
   synced: boolean;
   verifiedRead: boolean;

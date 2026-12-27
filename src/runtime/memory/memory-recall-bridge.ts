@@ -12,6 +12,11 @@ import {
   type RecallResponseLike,
   type SessionInjectState,
 } from './memory-recall-format.js';
+import {
+  isContinuationQuery, prependOpenTasksToBlock, resolveRelativeDateWindow,
+  shouldPreferTemporalWindow, timelineToRecallResponse,
+  type OpenTaskSummary, type TimelineEventLike,
+} from './recall-continuation.js';
 import { shouldAutoRecallForChat } from './recall-entry-gate.js';
 
 export { MEMORY_REFERENCE_HEADER, type RecallItemLike, type RecallResponseLike };
@@ -27,11 +32,19 @@ export interface RecallQueryInput {
   auth?: MemoryServiceClientAuth;
 }
 
+export interface TimelineQueryInput {
+  workHint?: string;
+  fromIso?: string;
+  toIso?: string;
+  order?: 'asc' | 'desc';
+  limit?: number;
+  callerScopeId?: string;
+  auth?: MemoryServiceClientAuth;
+}
+
 export interface MemoryRecallClientLike {
-  recall(
-    req: RecallQueryInput,
-    opts?: { signal?: AbortSignal; auth?: MemoryServiceClientAuth },
-  ): Promise<RecallResponseLike | null>;
+  recall(req: RecallQueryInput, opts?: { signal?: AbortSignal; auth?: MemoryServiceClientAuth }): Promise<RecallResponseLike | null>;
+  timeline?(req: TimelineQueryInput, opts?: { signal?: AbortSignal; auth?: MemoryServiceClientAuth }): Promise<{ events: TimelineEventLike[] } | null>;
 }
 
 export interface ChatRecallRequest {
@@ -63,6 +76,8 @@ export interface MemoryRecallBridgeDeps {
   getTaskGrantAuth?: (taskId: string) => TaskDelegatedGrantAuth | null;
   getChatGrantAuth?: (scopeId: string) => ChatDelegatedGrantAuth | null;
   onTaskGrantInvalid?: (taskId: string, reason: string) => void;
+  listOpenTasks?: (scopeId: string) => readonly OpenTaskSummary[];
+  now?: () => Date;
 }
 
 function workHintFrom(scopeId: string, workId?: string): string | undefined {
@@ -116,6 +131,8 @@ export class MemoryRecallBridge {
   private readonly getTaskGrantAuth?: (taskId: string) => TaskDelegatedGrantAuth | null;
   private readonly getChatGrantAuth?: (scopeId: string) => ChatDelegatedGrantAuth | null;
   private readonly onTaskGrantInvalid?: (taskId: string, reason: string) => void;
+  private readonly listOpenTasks?: (scopeId: string) => readonly OpenTaskSummary[];
+  private readonly now: () => Date;
   private readonly sessions = new Map<string, SessionInjectState>();
   private cacheGeneration = 0;
   private skippedGateCount = 0;
@@ -127,6 +144,8 @@ export class MemoryRecallBridge {
     this.getTaskGrantAuth = deps.getTaskGrantAuth;
     this.getChatGrantAuth = deps.getChatGrantAuth;
     this.onTaskGrantInvalid = deps.onTaskGrantInvalid;
+    this.listOpenTasks = deps.listOpenTasks;
+    this.now = deps.now ?? (() => new Date());
   }
 
   clearSession(sessionId: string): void { this.sessions.delete(sessionId); }
@@ -150,7 +169,7 @@ export class MemoryRecallBridge {
     if (req.scopeId === 'ws:discovery') return null;
     const query = req.query.trim();
     if (!query) return null;
-    if (!shouldAutoRecallForChat(query).allow) {
+    if (!shouldAutoRecallForChat(query, { isWarmSession: req.isWarmSession }).allow) {
       this.skippedGateCount += 1;
       return null;
     }
@@ -159,44 +178,65 @@ export class MemoryRecallBridge {
     const startGen = this.cacheGeneration;
     const timeoutMs = Math.max(settings.primaryTimeoutMs, settings.semanticTimeoutMs);
     const sidecarBudgetMs = computeSidecarBudgetMs(settings.primaryTimeoutMs, timeoutMs);
-    const response = await runWithTimeout(
-      (signal) => this.client.recall(
-        {
-          query,
-          workHint: workHintFrom(req.scopeId, req.workId),
-          limit: settings.maxItemsPerTurn,
-          maxChars: settings.maxCharsPerTurn,
-          callerScopeId: req.scopeId,
-          sidecarBudgetMs,
-          ...(auth ? { auth } : {}),
-        },
-        { signal, ...(auth ? { auth } : {}) },
-      ),
-      timeoutMs,
-    );
-    if (!response || this.cacheGeneration !== startGen) return null;
+    const workHint = workHintFrom(req.scopeId, req.workId);
+    const now = this.now();
+    const relWin = resolveRelativeDateWindow(query, now);
+    const isCont = isContinuationQuery(query);
+    const openTasks = isCont ? (this.listOpenTasks?.(req.scopeId) ?? []) : [];
+    const preferTemporal = shouldPreferTemporalWindow(query, now);
+
+    const fetchTimeline = (fromIso: string, toIso: string) =>
+      this.client.timeline
+        ? runWithTimeout(
+            (signal) => this.client.timeline!({
+              workHint, fromIso, toIso, order: 'desc', limit: settings.maxItemsPerTurn,
+              callerScopeId: req.scopeId, ...(auth ? { auth } : {}),
+            }, { signal, ...(auth ? { auth } : {}) }),
+            timeoutMs,
+          )
+        : Promise.resolve(null);
+
+    let response: RecallResponseLike | null = null;
+    if (preferTemporal && relWin && this.client.timeline) {
+      const tl = await fetchTimeline(relWin.fromIso, relWin.toIso);
+      response = tl ? timelineToRecallResponse(tl.events, settings.maxItemsPerTurn) : null;
+    } else {
+      response = await runWithTimeout(
+        (signal) => this.client.recall({
+          query, workHint, limit: settings.maxItemsPerTurn, maxChars: settings.maxCharsPerTurn,
+          callerScopeId: req.scopeId, sidecarBudgetMs, ...(auth ? { auth } : {}),
+        }, { signal, ...(auth ? { auth } : {}) }),
+        timeoutMs,
+      );
+      if (response && response.items.length === 0 && (relWin || (isCont && !req.isWarmSession)) && this.client.timeline) {
+        const fallbackFrom = relWin?.fromIso ?? new Date(now.getTime() - 7 * 86_400_000).toISOString();
+        const fallbackTo = relWin?.toIso ?? now.toISOString();
+        const tl = await fetchTimeline(fallbackFrom, fallbackTo);
+        if (tl && tl.events.length > 0) {
+          response = { ...response, items: timelineToRecallResponse(tl.events, settings.maxItemsPerTurn).items };
+        }
+      }
+    }
+    if (this.cacheGeneration !== startGen) return null;
 
     const trackAcp = Boolean(req.isAcpEngine && req.isWarmSession);
     const state = trackAcp ? this.ensureSession(req.sessionId) : undefined;
-    const remainingBudget = state
-      ? Math.max(0, settings.acpCumulativeMaxChars - state.totalChars)
-      : settings.maxCharsPerTurn;
-
-    if (state && remainingBudget <= 0 && !response.activeConstraints?.length) return null;
-
-    const formatted = formatRecallBlock(response, {
-      turnMaxChars: settings.maxCharsPerTurn,
-      nonConstraintMaxChars: Math.min(settings.maxCharsPerTurn, remainingBudget),
-      maxItems: settings.maxItemsPerTurn,
-      state,
-    });
-    if (!formatted) return null;
-
+    const remainingBudget = state ? Math.max(0, settings.acpCumulativeMaxChars - state.totalChars) : settings.maxCharsPerTurn;
+    const formatted = response && (!state || remainingBudget > 0 || response.activeConstraints?.length)
+      ? formatRecallBlock(response, {
+          turnMaxChars: settings.maxCharsPerTurn,
+          nonConstraintMaxChars: Math.min(settings.maxCharsPerTurn, remainingBudget),
+          maxItems: settings.maxItemsPerTurn,
+          state,
+        })
+      : null;
+    const finalBlock = prependOpenTasksToBlock(formatted?.text ?? null, openTasks, settings.maxItemsPerTurn, settings.maxCharsPerTurn);
+    if (!finalBlock) return null;
     if (state) {
-      for (const key of formatted.addedKeys) state.injectedKeys.add(key);
-      state.totalChars += formatted.text.length;
+      for (const key of formatted?.addedKeys ?? []) state.injectedKeys.add(key);
+      state.totalChars += finalBlock.length;
     }
-    return formatted.text;
+    return finalBlock;
   }
 
   async recallForWorkerTask(req: WorkerRecallRequest): Promise<string | null> {

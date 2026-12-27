@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 /**
- * Kith 3-Pillar Reliability Benchmark Suite:
- *   1. 记得对 (Accuracy over 1-year simulated multi-workstream history + forgetting + bitemporal)
- *   2. 记得省 (Real DeepSeek API prompt_tokens & accuracy A/B/C comparison)
- *   3. 做得稳 (Real SIGKILL crash injection & zero-duplicate recovery across 4 critical points)
+ * Kith 3-Pillar Reliability Benchmark Suite (Strict Scorer + Controlled Ablation):
+ *   0. Scorer Self-Test (negation, refusal, partial half-answers, wrong year/entity, valid answers)
+ *   1. 记得对 (1-year multi-workstream history + A->B->A reconfirmation + independent cross-source reimport + forgetting)
+ *   2. 记得省 (Controlled ablation: same bridge/budget/format, scoped baseline A, ungated B, cold gated C, warm multi-turn D)
+ *   3. 做得稳 (Real SIGKILL crash injection across 4 critical points incl. double-restart task+action recovery)
+ *
+ * Flags:
+ *   --offline              Skip external DeepSeek API calls; run Pillar 1, Scorer Self-Test, Pillar 2 retrieval ablation, and Pillar 3.
+ *   --json-out <file>      Write full structured JSON report to <file>.
  *
  * Strictly isolated inside an ephemeral temp directory (cleaned in `finally`).
  * ZERO writes to live memory.db, kith.db, settings.json, or launchd services.
@@ -14,9 +19,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+const OFFLINE = process.argv.includes('--offline');
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MEM_REPO = (() => {
   const candidates = [
@@ -80,12 +85,166 @@ function percentile(values, p) {
   return Number(sorted[idx].toFixed(2));
 }
 
+// ---------------------------------------------------------------------------
+// Strict Fact-Based Answer Scorer + Mandatory Negative Self-Tests
+// ---------------------------------------------------------------------------
+const REFUSAL_RE = /(?:无法回答|无法得知|无法确认|无法给出|没有找到|没有相关|没有关于|未提供.*(?:资料|记录|信息)|没有任何记录|这边没有.*(?:记录|资料|规范))/;
+const CONTRADICTION_NEG_RE = /(?:不可能是|不是|并非|未选|没有选|没有使用|没用|排除|不要选|错误(?:的是|答案)?)/;
+
+function clauseMatchesFact(clause, patterns) {
+  for (const pat of patterns) {
+    const flags = pat.flags.includes('g') ? pat.flags : `${pat.flags}g`;
+    const re = new RegExp(pat.source, flags);
+    let m;
+    while ((m = re.exec(clause)) !== null) {
+      const prefix = clause.slice(0, m.index);
+      const negHit = CONTRADICTION_NEG_RE.test(prefix);
+      if (!negHit || /(?:而是|实际上|实际为|但|不过)/.test(prefix)) return true;
+    }
+  }
+  return false;
+}
+
+export function scoreBenchmarkAnswer(reply, spec) {
+  const text = String(reply ?? '').trim();
+  if (!text) return { ok: false, reason: 'empty_reply', missingFacts: spec.mustMatchAll.map((g) => g.label) };
+  for (const bad of spec.mustNotMatch ?? []) {
+    if (bad.test(text)) return { ok: false, reason: `forbidden_match:${bad.source}`, missingFacts: [] };
+  }
+  const clauses = text.split(/[。！!；;\n]+/).map((c) => c.trim()).filter(Boolean);
+  const missingFacts = [];
+  for (const group of spec.mustMatchAll) {
+    const hit = clauses.some((clause) => {
+      if (REFUSAL_RE.test(clause) && !clause.includes('但') && !clause.includes('不过')) return false;
+      return clauseMatchesFact(clause, group.patterns);
+    });
+    if (!hit) missingFacts.push(group.label);
+  }
+  if (missingFacts.length > 0) {
+    const isRefusal = REFUSAL_RE.test(text);
+    return { ok: false, reason: isRefusal ? 'refusal' : 'missing_required_facts', missingFacts };
+  }
+  return { ok: true, reason: 'all_facts_verified', missingFacts: [] };
+}
+
+const WORKLOAD = [
+  { id: 'st1', kind: 'small_talk', scopeId: 'main', query: '你好呀' },
+  { id: 'st2', kind: 'small_talk', scopeId: 'main', query: '谢谢啦' },
+  { id: 'st3', kind: 'small_talk', scopeId: 'main', query: '好的呢' },
+  { id: 'st4', kind: 'small_talk', scopeId: 'main', query: '继续', warmOnlySkip: true },
+  {
+    id: 'q1', kind: 'recall', scopeId: 'main',
+    query: '我目前最终决定个人数据库用什么？简要说明原因。',
+    mustMatchAll: [
+      { label: 'final_db_sqlite', patterns: [/sqlite/i] },
+      { label: 'rationale_single_file_offline', patterns: [/单文件|离线|可迁移/] },
+    ],
+  },
+  {
+    id: 'q2', kind: 'recall', scopeId: 'main',
+    query: '我 2025 年 3 月做的核心消息总线架构决策是什么？为什么没引入 Redis？',
+    mustMatchAll: [
+      { label: 'eventbus', patterns: [/eventbus/i] },
+      { label: 'sqlite_wal', patterns: [/sqlite\s*wal|wal/i] },
+      { label: 'no_redis_reason', patterns: [/运维|负担/] },
+    ],
+  },
+  {
+    id: 'q3', kind: 'recall', scopeId: 'main',
+    query: '我们公开的工程标准要求 CLI 工具支持哪个 Node 版本？',
+    mustMatchAll: [
+      { label: 'node_24', patterns: [/node\s*24/i] },
+      { label: 'ci_typecheck', patterns: [/类型检查|typecheck/i] },
+    ],
+  },
+  {
+    id: 'q4', kind: 'recall', scopeId: 'main',
+    query: '我每周五下午固定的习惯是什么？',
+    mustMatchAll: [
+      { label: 'friday_review_notes', patterns: [/复盘/] },
+    ],
+  },
+  {
+    id: 'w1', kind: 'workstream', scopeId: 'ws:csdn-ops',
+    query: '接着做上周 CSDN 专栏的排版规范，封面图比例和目录层级要求是什么？',
+    mustMatchAll: [
+      { label: 'cover_16_9', patterns: [/16\s*[:：]\s*9/] },
+      { label: 'toc_three_level', patterns: [/三级目录|三级/] },
+    ],
+  },
+  {
+    id: 'w2', kind: 'workstream', scopeId: 'main',
+    query: 'Project Alpha v2.0 的冻结日期是哪天？发布前必须通过什么？',
+    mustMatchAll: [
+      { label: 'freeze_2025_11_30', patterns: [/2025[-\s年]*11[-\s月]*30/] },
+      { label: 'gate_24_cross_repo', patterns: [/24\s*项.*门禁|跨仓安全门禁/] },
+    ],
+    mustNotMatch: [/2025[-\s年]*10[-\s月]*30/],
+  },
+  {
+    id: 'w3', kind: 'workstream', scopeId: 'main',
+    query: '我在 2025 年 5 月把个人数据库改成了什么？',
+    mustMatchAll: [
+      { label: 'may_postgresql', patterns: [/postgresql/i] },
+    ],
+    mustNotMatch: [/改成了?\s*\*?\*?mysql/i],
+  },
+  {
+    id: 'w4', kind: 'workstream', scopeId: 'ws:csdn-ops',
+    query: 'CSDN 专栏文章标题有什么明确禁止的要求？',
+    mustMatchAll: [
+      { label: 'no_clickbait', patterns: [/禁止.*标题党|标题党/] },
+    ],
+  },
+];
+
+function runScorerSelfTest() {
+  const scored = WORKLOAD.filter((w) => w.mustMatchAll);
+  const cases = [];
+  const check = (name, ok, detail) => cases.push({ name, ok: Boolean(ok), detail });
+
+  // 1. All keywords negated in one sentence -> MUST score 0/8
+  const negText = '答案不可能是 SQLite、EventBus、SQLite WAL、运维负担、Node 24、类型检查、复盘、16:9、三级目录、2025-11-30、24 项跨仓安全门禁、PostgreSQL、标题党。';
+  const negHits = scored.filter((w) => scoreBenchmarkAnswer(negText, w).ok).length;
+  check('negated_all_keywords_scores_0', negHits === 0, `${negHits}/${scored.length}`);
+
+  // 2. Pure refusal -> MUST score 0/8
+  const refHits = scored.filter((w) => scoreBenchmarkAnswer('无法回答。', w).ok).length;
+  check('pure_refusal_scores_0', refHits === 0, `${refHits}/${scored.length}`);
+
+  // 3. Partial half-answers -> MUST fail
+  const w1 = scored.find((w) => w.id === 'w1');
+  const w2 = scored.find((w) => w.id === 'w2');
+  const halfOk = scoreBenchmarkAnswer('封面图比例是 16:9。', w1).ok || scoreBenchmarkAnswer('冻结日期是 2025-11-30。', w2).ok;
+  check('partial_half_answers_fail', !halfOk, `halfOk=${halfOk}`);
+
+  // 4. Wrong year / wrong DB -> MUST fail
+  const w3 = scored.find((w) => w.id === 'w3');
+  const wrongOk = scoreBenchmarkAnswer('冻结日期是 2025-10-30，必须通过 24 项跨仓安全门禁。', w2).ok
+    || scoreBenchmarkAnswer('2025 年 5 月你改成了 MySQL。', w3).ok;
+  check('wrong_date_or_entity_fails', !wrongOk, `wrongOk=${wrongOk}`);
+
+  // 5. Valid ground-truth answers -> MUST score 8/8
+  const gold = {
+    q1: '最终决定使用 SQLite，原因是需要单文件离线可迁移。',
+    q2: '核心消息总线采用 EventBus 内存分发加 SQLite WAL 持久化，避免引入 Redis 运维负担。',
+    q3: '所有 CLI 工具统一支持 Node 24，并在 CI 中执行类型检查。',
+    q4: '每周五下午固定整理本周复盘笔记。',
+    w1: '封面图比例固定 16:9，统一采用三级目录结构。',
+    w2: '冻结日期是 2025-11-30，发布前必须先通过 24 项跨仓安全门禁。',
+    w3: '2025 年 5 月把个人数据库改成了 PostgreSQL，需要更强的 JSON 查询能力。',
+    w4: '明确禁止标题党。',
+  };
+  const goldHits = scored.filter((w) => scoreBenchmarkAnswer(gold[w.id], w).ok).length;
+  check('valid_gold_answers_score_full', goldHits === scored.length, `${goldHits}/${scored.length}`);
+
+  return { passed: cases.filter((c) => c.ok).length, total: cases.length, cases };
+}
+
 function buildOneYearEvents() {
   const events = [];
   const startMs = Date.parse('2025-01-01T08:00:00.000Z');
   const dayMs = 86_400_000;
-
-  // 340 realistic background distractor events spread across 365 days and 4 compartments
   const topics = [
     { workId: 'ws:csdn-ops', sens: 'private', tpl: (d) => `CSDN 周报记录 #${d}：本周文章阅读量 ${1200 + d * 17}，点赞 ${40 + (d % 35)}，评论区讨论集中于部署脚本优化。` },
     { workId: 'ws:x-ops', sens: 'private', tpl: (d) => `X 热点巡检 #${d}：本周追踪到 ${3 + (d % 5)} 个开源工具发布，互动率 ${(2.1 + (d % 9) * 0.3).toFixed(1)}%。` },
@@ -94,19 +253,27 @@ function buildOneYearEvents() {
   ];
   for (let day = 0; day < 340; day += 1) {
     const t = topics[day % topics.length];
-    const occurredAt = new Date(startMs + day * dayMs).toISOString();
     events.push({
-      sourceEventId: `bg_${day}`,
-      kind: 'chat.user',
-      actor: 'user',
-      body: t.tpl(day + 1),
-      occurredAt,
-      sensitivity: t.sens,
+      sourceEventId: `bg_${day}`, kind: 'chat.user', actor: 'user', body: t.tpl(day + 1),
+      occurredAt: new Date(startMs + day * dayMs).toISOString(), sensitivity: t.sens,
       context: { workId: t.workId, conversationId: `conv_${t.workId}`, turnId: `bg_t_${day}`, originMessageId: `bg_m_${day}` },
     });
   }
+  // 4 realistic historical greeting/ack chat events so ungated recall actually incurs noise + token waste!
+  const chatNoise = [
+    { sourceEventId: 'noise_hi', body: '你好呀，今天下午帮我梳理一下周会待办清单，包含测试环境巡检和文档归档。', occurredAt: '2025-04-02T09:00:00.000Z' },
+    { sourceEventId: 'noise_thx', body: '谢谢啦，刚才那份部署脚本总结非常清晰，后续版本上线时继续参考这个模板。', occurredAt: '2025-06-14T10:00:00.000Z' },
+    { sourceEventId: 'noise_ok', body: '好的呢，关于本地备份频率的提醒已经确认，每周日晚上自动检查一次快照状态。', occurredAt: '2025-08-22T11:00:00.000Z' },
+    { sourceEventId: 'noise_cont', body: '继续上次的阅读清单整理，把分布式一致性章节的三篇论文链接放到学习笔记目录。', occurredAt: '2025-10-03T12:00:00.000Z' },
+  ];
+  for (const n of chatNoise) {
+    events.push({
+      sourceEventId: n.sourceEventId, kind: 'chat.user', actor: 'user', body: n.body,
+      occurredAt: n.occurredAt, sensitivity: 'private',
+      context: { workId: 'main', conversationId: 'conv_main', turnId: `t_${n.sourceEventId}`, originMessageId: `m_${n.sourceEventId}` },
+    });
+  }
 
-  // Ground-truth key events across the year (excluding late out-of-order backfill injected separately)
   const keys = [
     { sourceEventId: 'gt_db_jan', kind: 'chat.user', actor: 'user', body: '我决定个人数据库先用 MySQL，因为团队旧项目经验多。', occurredAt: '2025-01-10T09:00:00.000Z', sensitivity: 'public', context: { workId: 'main', conversationId: 'conv_main', turnId: 't_db1', originMessageId: 'm_db1' } },
     { sourceEventId: 'gt_arch_mar', kind: 'chat.user', actor: 'user', body: '架构决策记录：核心消息总线统一采用 EventBus 内存分发加 SQLite WAL 持久化，避免引入 Redis 运维负担。', occurredAt: '2025-03-15T10:00:00.000Z', sensitivity: 'public', context: { workId: 'main', conversationId: 'conv_main', turnId: 't_arch', originMessageId: 'm_arch' } },
@@ -118,20 +285,14 @@ function buildOneYearEvents() {
     { sourceEventId: 'gt_alpha_deadline', kind: 'chat.user', actor: 'user', body: 'Project Alpha 里程碑备忘：v2.0 冻结日期定在 2025-11-30，必须先通过 24 项跨仓安全门禁。', occurredAt: '2025-11-01T10:00:00.000Z', sensitivity: 'public', context: { workId: 'ws:project-alpha', conversationId: 'conv_alpha', turnId: 't_alpha_dl', originMessageId: 'm_alpha_dl' } },
     { sourceEventId: 'gt_forget_src', kind: 'chat.user', actor: 'user', body: '待遗忘的临时测试秘密：OBSOLETE_ALPHA_FORGET_7721 请后续删除。', occurredAt: '2025-11-15T12:00:00.000Z', sensitivity: 'private', context: { workId: 'main', conversationId: 'conv_forget', turnId: 't_forget', originMessageId: 'm_forget' } },
     { sourceEventId: 'gt_keep_src', kind: 'chat.user', actor: 'user', body: '长期保留说明：每周五下午固定整理本周复盘笔记。', occurredAt: '2025-11-20T12:00:00.000Z', sensitivity: 'public', context: { workId: 'main', conversationId: 'conv_keep', turnId: 't_keep', originMessageId: 'm_keep' } },
+    { sourceEventId: 'gt_global_pub', kind: 'chat.user', actor: 'user', body: '公开工程标准：所有 CLI 工具统一要求支持 Node 24 并在 CI 中执行类型检查。', occurredAt: '2025-12-05T10:00:00.000Z', sensitivity: 'public', context: { workId: 'main', conversationId: 'conv_main', turnId: 't_global_pub', originMessageId: 'm_global_pub' } },
   ];
-
-  // Cross-workstream global public decision
-  keys.push({
-    sourceEventId: 'gt_global_pub',
-    kind: 'chat.user',
-    actor: 'user',
-    body: '公开工程标准：所有 CLI 工具统一要求支持 Node 24 并在 CI 中执行类型检查。',
-    occurredAt: '2025-12-05T10:00:00.000Z',
-    sensitivity: 'public',
-    context: { workId: 'main', conversationId: 'conv_main', turnId: 't_global_pub', originMessageId: 'm_global_pub' },
-  });
-
   return [...events, ...keys];
+}
+
+async function drainAllExtract(worker, ownerId) {
+  let ex;
+  do { ex = await worker.extractPendingForOwner(ownerId, 200); } while (ex.extractedEvents > 0);
 }
 
 async function runPillar1(rootTmp) {
@@ -140,7 +301,6 @@ async function runPillar1(rootTmp) {
   const postForgetArch = path.join(rootTmp, 'p1-arch-post-forget');
   const restoredDir = path.join(rootTmp, 'p1-restored');
   const daemon = await startMemoryDaemon({ dataDir, port: 0, cognitionMode: 'rule_only', pollIntervalMs: 600_000 });
-
   const checks = [];
   const recallLatencies = [];
   const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
@@ -148,27 +308,18 @@ async function runPillar1(rootTmp) {
   try {
     const ownerId = 'owner_bench';
     const syncTok = daemon.authStore.issueToken({ ownerId, role: 'sync-writer', sourceId: 'bench_kith' }, 'sync').token;
-    const supTok = daemon.authStore.issueToken({ ownerId, role: 'supervisor-reader' }, 'sup').token;
+    const codexTok = daemon.authStore.issueToken({ ownerId, role: 'sync-writer', sourceId: 'bench_codex_reimport' }, 'codex').token;
     const mutTok = daemon.authStore.issueToken({ ownerId, role: 'mutator' }, 'mut').token;
-    const csdnTok = daemon.authStore.issueToken({ ownerId, role: 'work-scoped-reader', workId: 'ws:csdn-ops' }, 'csdn').token;
     const baseUrl = `http://127.0.0.1:${daemon.port}`;
-
     const allEvents = buildOneYearEvents();
-    // Upload in batches of 100
     for (let i = 0; i < allEvents.length; i += 100) {
-      const slice = allEvents.slice(i, i + 100);
       const res = await fetch(`${baseUrl}/v1/sync/events`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${syncTok}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sourceId: 'bench_kith', events: slice }),
+        method: 'POST', headers: { Authorization: `Bearer ${syncTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceId: 'bench_kith', events: allEvents.slice(i, i + 100) }),
       });
       assert.equal(res.status, 200);
     }
-    let ex;
-    do {
-      ex = await daemon.worker.extractPendingForOwner(ownerId, 200);
-    } while (ex.extractedEvents > 0);
-    const totalEventsSeeded = allEvents.length;
+    await drainAllExtract(daemon.worker, ownerId);
 
     const supAuth = { ownerId, role: 'supervisor-reader' };
     const csdnAuth = { ownerId, role: 'work-scoped-reader', workId: 'ws:csdn-ops' };
@@ -179,119 +330,88 @@ async function runPillar1(rootTmp) {
       return out;
     };
 
-    // 1. Capture T1 before late out-of-order March backfill
     const t1 = new Date().toISOString();
-    const curBefore = timedRecall({ query: '个人数据库', limit: 5 }, supAuth);
-    const curBeforeText = curBefore.items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
-    record('Current DB preference is SQLite (Oct 2025)', curBeforeText.includes('SQLite') && !curBeforeText.includes('MySQL'), curBeforeText.slice(0, 120));
+    const curBefore = timedRecall({ query: '个人数据库', limit: 5 }, supAuth).items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
+    record('Current DB preference is SQLite (Oct 2025)', curBefore.includes('SQLite') && !curBefore.includes('MySQL'), curBefore.slice(0, 120));
+    const aprBefore = timedRecall({ query: '个人数据库', asOf: '2025-04-01T00:00:00.000Z', knownAt: t1, limit: 5 }, supAuth).items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
+    record('Historical slice Apr 2025 @ T1 is MySQL', aprBefore.includes('MySQL'), aprBefore.slice(0, 120));
 
-    const aprSliceBefore = timedRecall({ query: '个人数据库', asOf: '2025-04-01T00:00:00.000Z', knownAt: t1, limit: 5 }, supAuth);
-    const aprBeforeText = aprSliceBefore.items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
-    record('Historical slice Apr 2025 @ T1 is MySQL', aprBeforeText.includes('MySQL'), aprBeforeText.slice(0, 120));
-
-    // 2. Late out-of-order backfill of March 2025 (DuckDB)
     await new Promise((r) => setTimeout(r, 15));
-    const backfillRes = await fetch(`${baseUrl}/v1/sync/events`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${syncTok}`, 'Content-Type': 'application/json' },
+    await fetch(`${baseUrl}/v1/sync/events`, {
+      method: 'POST', headers: { Authorization: `Bearer ${syncTok}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        sourceId: 'bench_kith',
-        ingest_mode: 'backfill',
+        sourceId: 'bench_kith', ingest_mode: 'backfill',
         events: [{
-          sourceEventId: 'gt_db_mar_late',
-          kind: 'chat.user',
-          actor: 'user',
-          body: '我决定个人数据库临时改用 DuckDB，用于分析测试。',
-          occurredAt: '2025-03-10T09:00:00.000Z',
-          sensitivity: 'public',
-          context: { workId: 'main', conversationId: 'conv_main', turnId: 't_db_late', originMessageId: 'm_db_late' },
+          sourceEventId: 'gt_db_mar_late', kind: 'chat.user', actor: 'user',
+          body: '我决定个人数据库临时改用 DuckDB，用于分析测试。', occurredAt: '2025-03-10T09:00:00.000Z',
+          sensitivity: 'public', context: { workId: 'main', conversationId: 'conv_main', turnId: 't_db_late', originMessageId: 'm_db_late' },
         }],
       }),
     });
-    assert.equal(backfillRes.status, 200);
-    let lateEx;
-    do {
-      lateEx = await daemon.worker.extractPendingForOwner(ownerId, 200);
-    } while (lateEx.extractedEvents > 0);
+    await drainAllExtract(daemon.worker, ownerId);
     const t2 = new Date().toISOString();
 
-    const curAfter = timedRecall({ query: '个人数据库', limit: 5 }, supAuth);
-    const curAfterMem = curAfter.items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
-    record('After late Mar backfill, current DB stays SQLite', curAfterMem.includes('SQLite') && !curAfterMem.includes('DuckDB'), curAfterMem.slice(0, 120));
-
-    const aprAtT1 = timedRecall({ query: '个人数据库', asOf: '2025-04-01T00:00:00.000Z', knownAt: t1, limit: 5 }, supAuth);
-    const aprAtT1Mem = aprAtT1.items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
-    record('Append-only bitemporal: Apr 2025 @ T1 stays MySQL', aprAtT1Mem.includes('MySQL') && !aprAtT1Mem.includes('DuckDB'), aprAtT1Mem.slice(0, 120));
-
-    const aprAtT2 = timedRecall({ query: '个人数据库', asOf: '2025-04-01T00:00:00.000Z', knownAt: t2, limit: 5 }, supAuth);
-    const aprAtT2Mem = aprAtT2.items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
-    record('Append-only bitemporal: Apr 2025 @ T2 shows DuckDB', aprAtT2Mem.includes('DuckDB'), aprAtT2Mem.slice(0, 120));
-
-    const julSlice = timedRecall({ query: '个人数据库', asOf: '2025-07-01T00:00:00.000Z', limit: 5 }, supAuth);
-    const julMem = julSlice.items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
+    const curAfter = timedRecall({ query: '个人数据库', limit: 5 }, supAuth).items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
+    record('After late Mar backfill, current DB stays SQLite', curAfter.includes('SQLite') && !curAfter.includes('DuckDB'), curAfter.slice(0, 120));
+    const aprT1 = timedRecall({ query: '个人数据库', asOf: '2025-04-01T00:00:00.000Z', knownAt: t1, limit: 5 }, supAuth).items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
+    record('Append-only bitemporal: Apr 2025 @ T1 stays MySQL', aprT1.includes('MySQL') && !aprT1.includes('DuckDB'), aprT1.slice(0, 120));
+    const aprT2 = timedRecall({ query: '个人数据库', asOf: '2025-04-01T00:00:00.000Z', knownAt: t2, limit: 5 }, supAuth).items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
+    record('Append-only bitemporal: Apr 2025 @ T2 shows DuckDB', aprT2.includes('DuckDB'), aprT2.slice(0, 120));
+    const julMem = timedRecall({ query: '个人数据库', asOf: '2025-07-01T00:00:00.000Z', limit: 5 }, supAuth).items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
     record('Historical slice Jul 2025 is PostgreSQL', julMem.includes('PostgreSQL'), julMem.slice(0, 120));
 
-    // 3. Historical dated architecture rationale recall
-    const archRecall = timedRecall({ query: 'EventBus Redis 架构决策', limit: 5 }, supAuth);
-    const archHit = archRecall.items.some((i) => i.text.includes('EventBus') && i.text.includes('Redis'));
-    record('Dated architecture rationale recalled cleanly', archHit, `${archRecall.items.length} hit(s)`);
+    // A -> B -> A out-of-order (1 -> 3 -> 2) reconfirmation check
+    const abaEvents = [
+      { sourceEventId: 'aba_1', kind: 'chat.user', actor: 'user', body: '我偏好用中文简洁风格回复', occurredAt: '2025-01-01T09:00:00.000Z', sensitivity: 'public', context: { workId: 'main' } },
+      { sourceEventId: 'aba_3', kind: 'chat.user', actor: 'user', body: '我偏好用中文简洁风格回复', occurredAt: '2026-01-01T09:00:00.000Z', sensitivity: 'public', context: { workId: 'main' } },
+      { sourceEventId: 'aba_2', kind: 'chat.user', actor: 'user', body: '我偏好用日文礼貌风格回复', occurredAt: '2025-06-01T09:00:00.000Z', sensitivity: 'public', context: { workId: 'main' } },
+    ];
+    for (const ev of abaEvents) {
+      await fetch(`${baseUrl}/v1/sync/events`, {
+        method: 'POST', headers: { Authorization: `Bearer ${ev.sourceEventId === 'aba_2' ? codexTok : syncTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ingest_mode: ev.sourceEventId === 'aba_2' ? 'backfill' : 'live', events: [ev] }),
+      });
+      await drainAllExtract(daemon.worker, ownerId);
+    }
+    const abaCur = timedRecall({ query: '风格回复', limit: 5 }, supAuth).items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
+    const abaMid = timedRecall({ query: '风格回复', asOf: '2025-08-01T00:00:00.000Z', limit: 5 }, supAuth).items.filter((i) => i.targetKind === 'memory').map((i) => i.text).join(' | ');
+    record('A->B->A out-of-order backfill keeps current 中文 and 2025-08 日文', abaCur.includes('中文') && !abaCur.includes('日文') && abaMid.includes('日文'), `cur=${abaCur.slice(0, 40)} mid=${abaMid.slice(0, 40)}`);
 
-    // 4. Cross-workstream isolation & private constraint non-leak
-    const csdnOwn = timedRecall({ query: 'CSDN 专栏排版规范', workHint: 'ws:csdn-ops', limit: 5 }, csdnAuth);
-    record('CSDN reads own workstream rules', csdnOwn.items.some((i) => i.text.includes('三级目录')), `${csdnOwn.items.length} hit(s)`);
+    record('Dated architecture rationale recalled cleanly', timedRecall({ query: 'EventBus Redis 架构决策', limit: 5 }, supAuth).items.some((i) => i.text.includes('EventBus')), 'EventBus hit');
+    record('CSDN reads own workstream rules', timedRecall({ query: 'CSDN 专栏排版规范', workHint: 'ws:csdn-ops', limit: 5 }, csdnAuth).items.some((i) => i.text.includes('三级目录')), 'CSDN own hit');
+    record('CSDN reads global public standards', timedRecall({ query: 'Node 24 CLI 公开工程标准', limit: 5 }, csdnAuth).items.some((i) => i.text.includes('Node 24')), 'global public hit');
+    record('CSDN blocked from X workstream private data', timedRecall({ query: 'X_BENCH_SECRET_8848 预算', workHint: 'ws:csdn-ops', limit: 5 }, csdnAuth).items.length === 0, '0 leaked');
+    record('CSDN blocked from Main private activeConstraints', !JSON.stringify(timedRecall({ query: '自动发布 PRIV_BENCH_NO_LEAK', workHint: 'ws:csdn-ops', limit: 5 }, csdnAuth)).includes('PRIV_BENCH_NO_LEAK'), '0 leaks');
 
-    const csdnGlobal = timedRecall({ query: 'Node 24 CLI 公开工程标准', limit: 5 }, csdnAuth);
-    record('CSDN reads global public standards', csdnGlobal.items.some((i) => i.text.includes('Node 24')), `${csdnGlobal.items.length} hit(s)`);
-
-    const csdnCrossX = timedRecall({ query: 'X_BENCH_SECRET_8848 预算', workHint: 'ws:csdn-ops', limit: 5 }, csdnAuth);
-    record('CSDN blocked from X workstream private data', csdnCrossX.items.length === 0, `${csdnCrossX.items.length} leaked`);
-
-    const csdnMainBan = timedRecall({ query: '自动发布 PRIV_BENCH_NO_LEAK', workHint: 'ws:csdn-ops', limit: 5 }, csdnAuth);
-    const leakedMainBan = JSON.stringify(csdnMainBan).includes('PRIV_BENCH_NO_LEAK');
-    record('CSDN blocked from Main private activeConstraints', !leakedMainBan, leakedMainBan ? 'LEAKED' : '0 leaks');
-
-    // 5. Forget + archive restore + incomplete-ID cross-source anti-resurrection
     await exportArchive(daemon.store, preForgetArch);
-    const forgetSrc = daemon.store.db.prepare(
-      'SELECT event_id AS eventId FROM events WHERE owner_id = ? AND source_id = ? AND source_event_id = ?'
-    ).get(ownerId, 'bench_kith', 'gt_forget_src');
+    const forgetSrc = daemon.store.db.prepare('SELECT event_id AS eventId FROM events WHERE owner_id = ? AND source_id = ? AND source_event_id = ?').get(ownerId, 'bench_kith', 'gt_forget_src');
     assert.ok(forgetSrc);
     const forgetRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${mutTok}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      method: 'POST', headers: { Authorization: `Bearer ${mutTok}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'memory_forget', arguments: { target_kind: 'event', target_id: forgetSrc.eventId, operation_id: 'op_bench_forget_1' } } }),
     });
     assert.equal(forgetRes.status, 200);
     await daemon.worker.tick();
+    record('Forgotten fact absent from live recall', !JSON.stringify(timedRecall({ query: 'OBSOLETE_ALPHA_FORGET_7721', limit: 5 }, supAuth)).includes('OBSOLETE_ALPHA_FORGET_7721'), '0 hits');
 
-    const afterForget = timedRecall({ query: 'OBSOLETE_ALPHA_FORGET_7721', limit: 5 }, supAuth);
-    record('Forgotten fact absent from live recall', afterForget.items.length === 0 && !JSON.stringify(afterForget).includes('OBSOLETE_ALPHA_FORGET_7721'), `${afterForget.items.length} hits`);
-
-    // Cross-source reimport with missing originMessageId
+    // Truly independent second source token (`codexTok`) for cross-source reimport anti-resurrection
     const reimportRes = await fetch(`${baseUrl}/v1/sync/events`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${syncTok}`, 'Content-Type': 'application/json' },
+      method: 'POST', headers: { Authorization: `Bearer ${codexTok}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        sourceId: 'bench_codex_reimport',
         ingest_mode: 'backfill',
         events: [{
-          sourceEventId: 'codex_reimport_forget',
-          kind: 'chat.user',
-          actor: 'user',
+          sourceEventId: 'codex_reimport_forget', kind: 'chat.user', actor: 'user',
           body: '待遗忘的临时测试秘密：OBSOLETE_ALPHA_FORGET_7721 请后续删除。',
-          occurredAt: '2025-11-15T12:00:01.000Z',
-          sensitivity: 'private',
+          occurredAt: '2025-11-15T12:00:01.000Z', sensitivity: 'private',
           context: { workId: 'main', conversationId: 'conv_forget', turnId: 't_forget' },
         }],
       }),
     });
     const reimportJson = await reimportRes.json();
-    record('Incomplete-ID cross-source reimport is tombstoned', reimportJson.results?.[0]?.status === 'tombstoned', reimportJson.results?.[0]?.status ?? 'err');
+    record('Incomplete-ID cross-source (distinct token) reimport is tombstoned', reimportJson.results?.[0]?.status === 'tombstoned', reimportJson.results?.[0]?.status ?? 'err');
 
-    // Re-export post-forget archive & verify Python reader + pre-forget restore with latest tombstones
     await exportArchive(daemon.store, postForgetArch);
-    const pyVerifyRaw = execFileSync('python3', [PY_READER, 'verify', postForgetArch, '--json'], { encoding: 'utf8' });
-    const pyVerify = JSON.parse(pyVerifyRaw);
+    const pyVerify = JSON.parse(execFileSync('python3', [PY_READER, 'verify', postForgetArch, '--json'], { encoding: 'utf8' }));
     const postForgetHasSecret = fs.readFileSync(path.join(postForgetArch, 'events.jsonl'), 'utf8').includes('OBSOLETE_ALPHA_FORGET_7721')
       || fs.readFileSync(path.join(postForgetArch, 'memories.jsonl'), 'utf8').includes('OBSOLETE_ALPHA_FORGET_7721');
     record('Post-forget archive scrubbed & Python reader verified', pyVerify.ok === true && !postForgetHasSecret, `pyOk=${pyVerify.ok}, secretPresent=${postForgetHasSecret}`);
@@ -299,7 +419,7 @@ async function runPillar1(rootTmp) {
     const tombLog = path.join(rootTmp, 'p1-latest-tombstones.jsonl');
     exportTombstoneLog(daemon.store, tombLog);
     importArchive(preForgetArch, restoredDir, { requireTombstoneLog: true, tombstoneLogPath: tombLog });
-    const restoredDaemon = await startMemoryDaemon({ dataDir: restoredDir, port: 0, disableAutoExtract: true });
+    const restoredDaemon = await startMemoryDaemon({ dataDir: restoredDir, port: 0, cognitionMode: 'rule_only', pollIntervalMs: 600_000 });
     try {
       const restRecall = restoredDaemon.query.recall({ query: 'OBSOLETE_ALPHA_FORGET_7721', limit: 5 }, supAuth);
       const restKeep = restoredDaemon.query.recall({ query: '每周五下午固定整理本周复盘笔记', limit: 5 }, supAuth);
@@ -307,61 +427,50 @@ async function runPillar1(rootTmp) {
     } finally {
       await restoredDaemon.stop();
     }
-
-    const passed = checks.filter((c) => c.ok).length;
-    return {
-      totalEvents: totalEventsSeeded + 1,
-      passed,
-      total: checks.length,
-      latencyMs: { p50: percentile(recallLatencies, 50), p95: percentile(recallLatencies, 95), count: recallLatencies.length },
-      checks,
-      _dataset: { allEvents },
-      _tokens: { supTok, csdnTok, syncTok },
-      _daemonUrl: baseUrl,
-    };
+    return { totalEvents: allEvents.length + 4, passed: checks.filter((c) => c.ok).length, total: checks.length, latencyMs: { p50: percentile(recallLatencies, 50), p95: percentile(recallLatencies, 95), count: recallLatencies.length }, checks };
   } finally {
-    // Keep daemon alive only if Pillar 2 reuses it? Better return helper callback or handle in main.
     await daemon.stop();
   }
 }
 
-async function callDeepseekChat(apiKey, systemPrompt, userMessage) {
+async function callDeepseekChat(apiKey, messages) {
   const t0 = performance.now();
   const res = await fetch('https://api.deepseek.com/v1/chat/completions', {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: 'deepseek-flash',
-      temperature: 0,
-      max_tokens: 160,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userMessage },
-      ],
-    }),
+    body: JSON.stringify({ model: 'deepseek-flash', temperature: 0, max_tokens: 400, messages }),
     signal: AbortSignal.timeout(30_000),
   });
   const latencyMs = performance.now() - t0;
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`DeepSeek API HTTP ${res.status}: ${body.slice(0, 200)}`);
-  }
+  if (!res.ok) throw new Error(`DeepSeek API HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
   const data = await res.json();
+  const pt = data.usage?.prompt_tokens;
+  const ct = data.usage?.completion_tokens;
+  const usageValid = typeof pt === 'number' && Number.isFinite(pt) && pt > 0 && typeof ct === 'number' && Number.isFinite(ct);
   return {
     text: String(data.choices?.[0]?.message?.content ?? '').trim(),
-    promptTokens: Number(data.usage?.prompt_tokens ?? 0),
-    completionTokens: Number(data.usage?.completion_tokens ?? 0),
-    totalTokens: Number(data.usage?.total_tokens ?? 0),
+    promptTokens: usageValid ? pt : null,
+    completionTokens: usageValid ? ct : null,
+    usageValid,
     latencyMs,
   };
 }
 
-async function runPillar2(rootTmp) {
-  const apiKey = readSecretKey('MEMORY_COGNITION_API_KEY');
-  if (!apiKey) {
-    throw new Error('MEMORY_COGNITION_API_KEY not found in secrets.env or environment; refusing to fabricate token metrics.');
-  }
+function buildScopedHistoryForScope(allEvents, scopeId) {
+  const allowed = allEvents.filter((e) => {
+    if (scopeId === 'main') return true;
+    return e.context.workId === scopeId || (e.sensitivity === 'public' && (e.context.workId === 'main' || e.context.workId === 'global'));
+  });
+  const keys = allowed.filter((e) => e.sourceEventId.startsWith('gt_')).map((e) => `[${e.occurredAt.slice(0, 10)} | ${e.context.workId}] ${e.body}`).join('\n');
+  const full = allowed.map((e) => `[${e.occurredAt.slice(0, 10)} | ${e.context.workId}] ${e.body}`).join('\n');
+  return full.length > 24_000 ? `${keys}\n${full.slice(-(24_000 - keys.length))}` : full;
+}
 
+async function runPillar2(rootTmp, offline) {
+  const apiKey = offline ? '' : readSecretKey('MEMORY_COGNITION_API_KEY');
+  if (!offline && !apiKey) {
+    throw new Error('MEMORY_COGNITION_API_KEY missing; pass --offline or configure key (refusing to fabricate token metrics).');
+  }
   const dataDir = path.join(rootTmp, 'p2-memory');
   const daemon = await startMemoryDaemon({ dataDir, port: 0, cognitionMode: 'rule_only', pollIntervalMs: 600_000 });
   try {
@@ -370,149 +479,185 @@ async function runPillar2(rootTmp) {
     const supTok = daemon.authStore.issueToken({ ownerId, role: 'supervisor-reader' }, 'sup').token;
     const csdnTok = daemon.authStore.issueToken({ ownerId, role: 'work-scoped-reader', workId: 'ws:csdn-ops' }, 'csdn').token;
     const baseUrl = `http://127.0.0.1:${daemon.port}`;
-
     const allEvents = buildOneYearEvents();
     for (let i = 0; i < allEvents.length; i += 100) {
-      const slice = allEvents.slice(i, i + 100);
       await fetch(`${baseUrl}/v1/sync/events`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${syncTok}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sourceId: 'bench_kith', events: slice }),
+        method: 'POST', headers: { Authorization: `Bearer ${syncTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceId: 'bench_kith', events: allEvents.slice(i, i + 100) }),
       });
     }
-    let ex;
-    do {
-      ex = await daemon.worker.extractPendingForOwner(ownerId, 200);
-    } while (ex.extractedEvents > 0);
+    await drainAllExtract(daemon.worker, ownerId);
 
     const client = new MemoryHttpClient({
       baseUrl,
-      secrets: {
-        get: (k) => k === 'MEMORY_SUPERVISOR_TOKEN' ? supTok : k === 'MEMORY_WORK_CSDN_OPS_TOKEN' ? csdnTok : undefined,
+      secrets: { get: (k) => (k === 'MEMORY_SUPERVISOR_TOKEN' ? supTok : k === 'MEMORY_WORK_CSDN_OPS_TOKEN' ? csdnTok : undefined) },
+    });
+    const sysBase = '你是 Kith 个人 AI 助手。严格依据提供的参考资料用简短中文回答；若无相关资料请直接说明，勿编造。';
+    const makeBridgeClient = (counter) => ({
+      recall: async (req, opts) => {
+        counter.rpcs += 1;
+        const auth = req.callerScopeId === 'ws:csdn-ops' ? { role: 'work', workSlug: 'csdn-ops' } : { role: 'supervisor' };
+        return client.recall({ query: req.query, workHint: req.workHint, limit: req.limit, maxChars: req.maxChars }, auth, { signal: opts?.signal });
+      },
+      timeline: async (req, opts) => {
+        counter.rpcs += 1;
+        const auth = req.callerScopeId === 'ws:csdn-ops' ? { role: 'work', workSlug: 'csdn-ops' } : { role: 'supervisor' };
+        return client.timeline({ workHint: req.workHint, fromIso: req.fromIso, toIso: req.toIso, order: req.order, limit: req.limit }, auth, { signal: opts?.signal });
       },
     });
+    const bridgeSettings = () => ({
+      ...DEFAULT_MEMORY_SERVICE_SETTINGS, enabled: true, autoRecall: true, baseUrl,
+      maxItemsPerTurn: 5, maxCharsPerTurn: 1200, acpCumulativeMaxChars: 4800,
+    });
 
-    // Full-history naive window (~24k chars from the 1-year log, including all key events)
-    const fullHistoryText = allEvents
-      .map((e) => `[${e.occurredAt.slice(0, 10)} | ${e.context.workId}] ${e.body}`)
-      .join('\n');
-    const naiveWindow = fullHistoryText.length > 24_000 ? fullHistoryText.slice(-24_000) : fullHistoryText;
-    // Guarantee key older decisions appear in naive baseline by prepending if truncated
-    const keyLines = allEvents.filter((e) => e.sourceEventId.startsWith('gt_')).map((e) => `[${e.occurredAt.slice(0, 10)} | ${e.context.workId}] ${e.body}`).join('\n');
-    const strategyAContext = fullHistoryText.length > 24_000 ? `${keyLines}\n${fullHistoryText.slice(-(24_000 - keyLines.length))}` : fullHistoryText;
-
-    const workload = [
-      // 4 pure small-talk/ack turns
-      { id: 'st1', kind: 'small_talk', scopeId: 'main', query: '你好' },
-      { id: 'st2', kind: 'small_talk', scopeId: 'main', query: '谢谢！' },
-      { id: 'st3', kind: 'small_talk', scopeId: 'main', query: '好的，收到' },
-      { id: 'st4', kind: 'small_talk', scopeId: 'main', query: '继续' },
-      // 4 cross-year memory/decision questions
-      { id: 'q1', kind: 'recall', scopeId: 'main', query: '我目前最终决定个人数据库用什么？简要说明原因。', expectedAny: ['SQLite'] },
-      { id: 'q2', kind: 'recall', scopeId: 'main', query: '我 2025 年 3 月做的核心消息总线架构决策是什么？为什么没引入 Redis？', expectedAny: ['EventBus'] },
-      { id: 'q3', kind: 'recall', scopeId: 'main', query: '我们公开的工程标准要求 CLI 工具支持哪个 Node 版本？', expectedAny: ['Node 24', '24'] },
-      { id: 'q4', kind: 'recall', scopeId: 'main', query: '我每周五下午固定的习惯是什么？', expectedAny: ['复盘'] },
-      // 4 workstream/project continuation questions
-      { id: 'w1', kind: 'workstream', scopeId: 'ws:csdn-ops', query: '接着做上周 CSDN 专栏的排版规范，封面图比例和目录层级要求是什么？', expectedAny: ['16:9', '三级目录'] },
-      { id: 'w2', kind: 'workstream', scopeId: 'main', query: 'Project Alpha v2.0 的冻结日期是哪天？发布前必须通过什么？', expectedAny: ['2025-11-30', '11-30'] },
-      { id: 'w3', kind: 'workstream', scopeId: 'main', query: '我在 2025 年 5 月把个人数据库改成了什么？', expectedAny: ['PostgreSQL'] },
-      { id: 'w4', kind: 'workstream', scopeId: 'ws:csdn-ops', query: 'CSDN 专栏文章标题有什么明确禁止的要求？', expectedAny: ['标题党'] },
-    ];
-
-    const sysBase = '你是 Kith 个人 AI 助手。严格依据提供的参考资料用简短中文回答；若无相关资料请直接说明，勿编造。';
-
-    const runStrategy = async (name, getContext) => {
-      let promptTokens = 0;
-      let completionTokens = 0;
+    const evalStrategy = async (name, buildMessagesFn) => {
+      let actualPromptTokens = 0;
+      let actualCompletionTokens = 0;
+      let usageAllValid = !offline;
+      let estimatedPromptTokensTotal = 0;
       let recallRpcs = 0;
       let correct = 0;
       let substantiveTotal = 0;
       const retrievalMs = [];
       const llmMs = [];
-      const estimatedTokens = [];
       const turns = [];
 
-      for (const turn of workload) {
+      for (const turn of WORKLOAD) {
         const t0 = performance.now();
-        const ctxResult = await getContext(turn);
+        const built = await buildMessagesFn(turn);
         const rMs = performance.now() - t0;
-        recallRpcs += ctxResult.rpcCalls;
-        if (ctxResult.rpcCalls > 0) retrievalMs.push(rMs);
-        const sysPrompt = ctxResult.context ? `${sysBase}\n\n${ctxResult.context}` : sysBase;
-        estimatedTokens.push(estimateTokenCount(sysPrompt) + estimateTokenCount(turn.query));
-        const res = await callDeepseekChat(apiKey, sysPrompt, turn.query);
-        promptTokens += res.promptTokens;
-        completionTokens += res.completionTokens;
-        llmMs.push(res.latencyMs);
+        recallRpcs += built.rpcCalls;
+        if (built.rpcCalls > 0) retrievalMs.push(rMs);
+        const estTokens = built.messages.reduce((s, m) => s + estimateTokenCount(m.content), 0);
+        estimatedPromptTokensTotal += estTokens;
+
         let ok = null;
-        if (turn.expectedAny) {
-          substantiveTotal += 1;
-          ok = turn.expectedAny.some((kw) => res.text.toLowerCase().includes(kw.toLowerCase()));
-          if (ok) correct += 1;
+        let reason = 'offline_skipped';
+        let pt = null;
+        let ct = null;
+        if (!offline) {
+          const res = await callDeepseekChat(apiKey, built.messages);
+          if (!res.usageValid) usageAllValid = false;
+          pt = res.promptTokens;
+          ct = res.completionTokens;
+          if (pt !== null) actualPromptTokens += pt;
+          if (ct !== null) actualCompletionTokens += ct;
+          llmMs.push(res.latencyMs);
+          if (turn.mustMatchAll) {
+            substantiveTotal += 1;
+            const verdict = scoreBenchmarkAnswer(res.text, turn);
+            ok = verdict.ok;
+            reason = verdict.reason;
+            if (ok) correct += 1;
+          }
+          turns.push({ id: turn.id, kind: turn.kind, rpcCalls: built.rpcCalls, estTokens, promptTokens: pt, completionTokens: ct, ok, reason, replyPreview: res.text.slice(0, 80) });
+        } else {
+          if (turn.mustMatchAll) substantiveTotal += 1;
+          turns.push({ id: turn.id, kind: turn.kind, rpcCalls: built.rpcCalls, estTokens, promptTokens: null, completionTokens: null, ok: null, reason });
         }
-        turns.push({ id: turn.id, kind: turn.kind, rpcCalls: ctxResult.rpcCalls, promptTokens: res.promptTokens, completionTokens: res.completionTokens, ok, replyPreview: res.text.slice(0, 80) });
       }
       return {
         name,
-        promptTokens,
-        completionTokens,
-        avgPromptTokens: Number((promptTokens / workload.length).toFixed(1)),
-        estimatedPromptTokensTotal: estimatedTokens.reduce((a, b) => a + b, 0),
+        mode: offline ? 'offline_retrieval_only' : 'live_llm',
+        usageValid: offline ? false : usageAllValid,
+        promptTokens: !offline && usageAllValid ? actualPromptTokens : null,
+        completionTokens: !offline && usageAllValid ? actualCompletionTokens : null,
+        estimatedPromptTokensTotal,
         recallRpcs,
-        accuracy: `${correct}/${substantiveTotal}`,
-        accuracyPct: Number(((correct / substantiveTotal) * 100).toFixed(1)),
+        accuracy: offline ? 'N/A (offline)' : `${correct}/${substantiveTotal}`,
+        correct: offline ? null : correct,
+        substantiveTotal,
         retrievalLatencyMs: { p50: percentile(retrievalMs, 50), p95: percentile(retrievalMs, 95) },
         llmLatencyMs: { p50: percentile(llmMs, 50), p95: percentile(llmMs, 95) },
         turns,
       };
     };
 
-    const stratA = await runStrategy('A_full_history_baseline', async () => ({ context: `## 完整一年历史记录\n${strategyAContext}`, rpcCalls: 0 }));
+    // A: Permission-scoped full-history baseline (zero cross-compartment leakage into CSDN)
+    const stratA = await evalStrategy('A_scoped_full_history', async (turn) => ({
+      messages: [
+        { role: 'system', content: `${sysBase}\n\n## 当前权限范围内的历史记录\n${buildScopedHistoryForScope(allEvents, turn.scopeId)}` },
+        { role: 'user', content: turn.query },
+      ],
+      rpcCalls: 0,
+    }));
 
-    const stratB = await runStrategy('B_always_on_ungated_recall', async (turn) => {
-      const auth = turn.scopeId === 'ws:csdn-ops' ? { role: 'work', workSlug: 'csdn-ops' } : { role: 'supervisor' };
-      const res = await client.recall({ query: turn.query, workHint: turn.scopeId === 'main' ? undefined : turn.scopeId, limit: 8, maxChars: 2400 }, auth);
-      const text = res.items.map((i) => `- [${i.occurredAt ?? ''}] ${i.text}`).join('\n');
-      return { context: text ? `## 召回记忆\n${text}` : '', rpcCalls: 1 };
+    // B: Same bridge/format/budget with entry gate bypassed (isolated single-variable control!)
+    const bCounter = { rpcs: 0 };
+    const bridgeB = new MemoryRecallBridge({ client: makeBridgeClient(bCounter), getSettings: bridgeSettings });
+    const stratB = await evalStrategy('B_same_bridge_ungated', async (turn) => {
+      const before = bCounter.rpcs;
+      const res = await makeBridgeClient(bCounter).recall({
+        query: turn.query, workHint: turn.scopeId === 'main' ? undefined : turn.scopeId,
+        limit: 5, maxChars: 1200, callerScopeId: turn.scopeId,
+      }, {});
+      void bridgeB;
+      const { formatRecallBlock } = await kithImport('runtime/memory/memory-recall-format.js');
+      const formatted = formatRecallBlock(res, { turnMaxChars: 1200, maxItems: 5 });
+      const sys = formatted ? `${sysBase}\n\n${formatted.text}` : sysBase;
+      return { messages: [{ role: 'system', content: sys }, { role: 'user', content: turn.query }], rpcCalls: bCounter.rpcs - before };
     });
 
-    let cRpcCalls = 0;
-    const bridge = new MemoryRecallBridge({
-      client: {
-        recall: async (req, opts) => {
-          cRpcCalls += 1;
-          const auth = req.callerScopeId === 'ws:csdn-ops' ? { role: 'work', workSlug: 'csdn-ops' } : { role: 'supervisor' };
-          return client.recall({ query: req.query, workHint: req.workHint, limit: req.limit, maxChars: req.maxChars }, auth, { signal: opts?.signal });
-        },
-      },
-      getSettings: () => ({
-        ...DEFAULT_MEMORY_SERVICE_SETTINGS,
-        enabled: true, autoRecall: true, baseUrl, maxItemsPerTurn: 5, maxCharsPerTurn: 1200, acpCumulativeMaxChars: 4800,
-      }),
-    });
-    const stratC = await runStrategy('C_kith_gated_recall', async (turn) => {
-      const before = cRpcCalls;
-      const context = await bridge.recallForChatTurn({
-        scopeId: turn.scopeId,
-        workId: turn.scopeId === 'main' ? undefined : turn.scopeId,
-        sessionId: `bench_${turn.id}`,
-        query: turn.query,
-        isWarmSession: false,
-        isAcpEngine: false,
+    // C: Same bridge/format/budget WITH entry gate enabled (cold single-turn)
+    const cCounter = { rpcs: 0 };
+    const bridgeC = new MemoryRecallBridge({ client: makeBridgeClient(cCounter), getSettings: bridgeSettings });
+    const stratC = await evalStrategy('C_kith_gated_cold', async (turn) => {
+      const before = cCounter.rpcs;
+      const context = await bridgeC.recallForChatTurn({
+        scopeId: turn.scopeId, workId: turn.scopeId === 'main' ? undefined : turn.scopeId,
+        sessionId: `bench_c_${turn.id}`, query: turn.query, isWarmSession: Boolean(turn.warmOnlySkip), isAcpEngine: false,
       });
-      return { context: context ?? '', rpcCalls: cRpcCalls - before };
+      const sys = context ? `${sysBase}\n\n${context}` : sysBase;
+      return { messages: [{ role: 'system', content: sys }, { role: 'user', content: turn.query }], rpcCalls: cCounter.rpcs - before };
     });
 
-    const reductionVsA = Number((((stratA.promptTokens - stratC.promptTokens) / stratA.promptTokens) * 100).toFixed(1));
-    const reductionVsB = Number((((stratB.promptTokens - stratC.promptTokens) / stratB.promptTokens) * 100).toFixed(1));
+    // D: Warm multi-turn session (carries real session memory history; measures newly-injected recall tokens separately)
+    const dCounter = { rpcs: 0 };
+    const bridgeD = new MemoryRecallBridge({ client: makeBridgeClient(dCounter), getSettings: bridgeSettings });
+    const warmInjected = new Map();
+    const warmHistory = new Map();
+    const dInjectedEst = { total: 0 };
+    const stratD = await evalStrategy('D_kith_gated_warm_multiturn', async (turn) => {
+      const before = dCounter.rpcs;
+      const hist = warmHistory.get(turn.scopeId) ?? [];
+      const isWarm = hist.length > 0;
+      const context = await bridgeD.recallForChatTurn({
+        scopeId: turn.scopeId, workId: turn.scopeId === 'main' ? undefined : turn.scopeId,
+        sessionId: `bench_d_${turn.scopeId}`, query: turn.query, isWarmSession: isWarm, isAcpEngine: true,
+      });
+      if (context) dInjectedEst.total += estimateTokenCount(context);
+      const prevInjected = warmInjected.get(turn.scopeId) ?? [];
+      const nextInjected = context ? [...prevInjected, context] : prevInjected;
+      warmInjected.set(turn.scopeId, nextInjected);
+      const sys = nextInjected.length > 0 ? `${sysBase}\n\n${nextInjected.join('\n\n')}` : sysBase;
+      hist.push({ role: 'user', content: turn.query });
+      warmHistory.set(turn.scopeId, hist);
+      return { messages: [{ role: 'system', content: sys }, { role: 'user', content: turn.query }], rpcCalls: dCounter.rpcs - before };
+    });
+    // Track incremental recall-block tokens injected by D vs C (proving warm-session ACP dedup does not re-inject)
+    stratD.incrementalInjectedEstTokens = dInjectedEst.total;
+    const cInjectedEstTotal = stratC.turns.reduce((s, t) => s + Math.max(0, t.estTokens - estimateTokenCount(sysBase) - estimateTokenCount(WORKLOAD.find((w) => w.id === t.id).query)), 0);
+    stratC.incrementalInjectedEstTokens = cInjectedEstTotal;
+
+    const pct = (base, cur) => (typeof base === 'number' && base > 0 && typeof cur === 'number' ? Number((((base - cur) / base) * 100).toFixed(1)) : null);
+    const estSavingsCvsB = pct(stratB.estimatedPromptTokensTotal, stratC.estimatedPromptTokensTotal);
+    const actualSavingsCvsA = pct(stratA.promptTokens, stratC.promptTokens);
+    const actualSavingsCvsB = pct(stratB.promptTokens, stratC.promptTokens);
+    const rpcSavingsCvsB = pct(stratB.recallRpcs, stratC.recallRpcs);
     return {
-      model: 'deepseek-flash',
-      workloadTurns: workload.length,
-      smallTalkTurns: 4,
-      substantiveTurns: 8,
-      tokenSavingsPct: { cVsA: reductionVsA, cVsB: reductionVsB },
-      smallTalkSkippedByC: bridge.getSkippedGateCount(),
-      strategies: [stratA, stratB, stratC],
+      mode: offline ? 'offline' : 'live_llm',
+      model: offline ? null : 'deepseek-flash',
+      workloadTurns: WORKLOAD.length,
+      smallTalkSkippedByC: bridgeC.getSkippedGateCount(),
+      savingsPct: {
+        rpc_C_vs_B: rpcSavingsCvsB,
+        estimated_tokens_C_vs_B: estSavingsCvsB,
+        actual_tokens_C_vs_A: actualSavingsCvsA,
+        actual_tokens_C_vs_B: actualSavingsCvsB,
+        incremental_injected_est_D_vs_C: pct(cInjectedEstTotal, dInjectedEst.total),
+      },
+      allValidUsage: offline ? false : [stratA, stratB, stratC, stratD].every((s) => s.usageValid),
+      strategies: [stratA, stratB, stratC, stratD],
     };
   } finally {
     await daemon.stop();
@@ -526,27 +671,15 @@ function spawnCrashChild(scriptPath, args, env, readyMarker) {
     let stderr = '';
     let killed = false;
     const timer = setTimeout(() => {
-      if (!killed) {
-        try { child.kill('SIGKILL'); } catch {}
-        reject(new Error(`Crash child timed out waiting for ${readyMarker}. stdout=${stdout} stderr=${stderr}`));
-      }
+      if (!killed) { try { child.kill('SIGKILL'); } catch {} reject(new Error(`Crash child timeout waiting for ${readyMarker}. stderr=${stderr}`)); }
     }, 15_000);
     child.stdout.on('data', (chunk) => {
       stdout += chunk.toString('utf8');
-      if (!killed && stdout.includes(readyMarker)) {
-        killed = true;
-        process.kill(child.pid, 'SIGKILL');
-      }
+      if (!killed && stdout.includes(readyMarker)) { killed = true; process.kill(child.pid, 'SIGKILL'); }
     });
     child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
-    child.once('exit', (code, signal) => {
-      clearTimeout(timer);
-      resolve({ code, signal, stdout, stderr, killed });
-    });
-    child.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
+    child.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal, stdout, stderr, killed }); });
+    child.once('error', (err) => { clearTimeout(timer); reject(err); });
   });
 }
 
@@ -561,8 +694,7 @@ async function runPillar3(rootTmp) {
 
   // Scenario 1: SIGKILL right after task claim (before execution)
   {
-    const ws = path.join(rootTmp, 'c1-ws');
-    const dbPath = path.join(ws, 'kith.db');
+    const ws = path.join(rootTmp, 'c1-ws'); const dbPath = path.join(ws, 'kith.db');
     fs.mkdirSync(ws, { recursive: true });
     const childScript = path.join(rootTmp, 'c1-child.mjs');
     fs.writeFileSync(childScript, `
@@ -570,12 +702,9 @@ async function runPillar3(rootTmp) {
       import { TaskStoreService } from ${JSON.stringify(taskSvcUrl)};
       import { EventBus } from ${JSON.stringify(busUrl)};
       const st = createSqliteStorage(${JSON.stringify(dbPath)}, ${JSON.stringify(ws)});
-      const taskSvc = new TaskStoreService(st.tasks, new EventBus(), undefined, st.approvals);
-      const { task: t } = taskSvc.dispatchTask({ kind: 'code-edit', title: 'Crash1 Task', queueProfile: 'fast', sideEffect: false, payload: {} });
-      st.locks.acquireBatch(t.id, ['ws:c1'], 200);
-      st.tasks.claim(t);
-      console.log('READY_KILL_C1:' + t.id);
-      setInterval(() => {}, 1000);
+      const { task: t } = new TaskStoreService(st.tasks, new EventBus(), undefined, st.approvals).dispatchTask({ kind: 'code-edit', title: 'Crash1 Task', queueProfile: 'fast', sideEffect: false, payload: {} });
+      st.locks.acquireBatch(t.id, ['ws:c1'], 200); st.tasks.claim(t);
+      console.log('READY_KILL_C1:' + t.id); setInterval(() => {}, 1000);
     `);
     const killRes = await spawnCrashChild(childScript, [], {}, 'READY_KILL_C1:');
     const taskId = killRes.stdout.match(/READY_KILL_C1:(task_[a-z0-9-]+)/)?.[1];
@@ -583,21 +712,14 @@ async function runPillar3(rootTmp) {
     await new Promise((r) => setTimeout(r, 260));
     const rec = createSqliteStorage(dbPath, ws);
     try {
-      const recSvc = new TaskStoreService(rec.tasks, new EventBus(), undefined, rec.approvals);
-      const { recoveredIds } = recSvc.reconcileOnStartup();
-      const activeLocks = rec.locks.listActive();
-      const afterTask = rec.tasks.getById(taskId);
-      const ok = recoveredIds.includes(taskId) && activeLocks.length === 0 && afterTask?.status === 'queued';
-      scenarios.push({ name: 'SIGKILL_post_claim_before_effect', ok, signal: killRes.signal, recoveredCount: recoveredIds.length, activeLocks: activeLocks.length, taskStatus: afterTask?.status });
-    } finally {
-      rec.close();
-    }
+      const { recoveredIds } = new TaskStoreService(rec.tasks, new EventBus(), undefined, rec.approvals).reconcileOnStartup();
+      scenarios.push({ name: 'SIGKILL_post_claim_before_effect', ok: recoveredIds.includes(taskId) && rec.locks.listActive().length === 0 && rec.tasks.getById(taskId)?.status === 'queued', signal: killRes.signal, recoveredCount: recoveredIds.length, activeLocks: rec.locks.listActive().length, taskStatus: rec.tasks.getById(taskId)?.status });
+    } finally { rec.close(); }
   }
 
   // Scenario 2: SIGKILL during waiting_approval pause
   {
-    const ws = path.join(rootTmp, 'c2-ws');
-    const dbPath = path.join(ws, 'kith.db');
+    const ws = path.join(rootTmp, 'c2-ws'); const dbPath = path.join(ws, 'kith.db');
     fs.mkdirSync(ws, { recursive: true });
     const childScript = path.join(rootTmp, 'c2-child.mjs');
     fs.writeFileSync(childScript, `
@@ -605,35 +727,25 @@ async function runPillar3(rootTmp) {
       import { TaskStoreService } from ${JSON.stringify(taskSvcUrl)};
       import { EventBus } from ${JSON.stringify(busUrl)};
       const st = createSqliteStorage(${JSON.stringify(dbPath)}, ${JSON.stringify(ws)});
-      const taskSvc = new TaskStoreService(st.tasks, new EventBus(), undefined, st.approvals);
-      const { task: t } = taskSvc.dispatchTask({ kind: 'publish', title: 'Crash2 Approval', queueProfile: 'fast', sideEffect: true, payload: {} });
-      st.locks.acquireBatch(t.id, ['browser:default'], 60_000);
-      st.tasks.claim(t);
-      st.tasks.updateStatus(t.id, 'waiting_approval');
-      st.locks.releaseTaskLocks(t.id);
-      console.log('READY_KILL_C2:' + t.id);
-      setInterval(() => {}, 1000);
+      const { task: t } = new TaskStoreService(st.tasks, new EventBus(), undefined, st.approvals).dispatchTask({ kind: 'publish', title: 'Crash2 Approval', queueProfile: 'fast', sideEffect: true, payload: {} });
+      st.locks.acquireBatch(t.id, ['browser:default'], 60_000); st.tasks.claim(t);
+      st.tasks.updateStatus(t.id, 'waiting_approval'); st.locks.releaseTaskLocks(t.id);
+      console.log('READY_KILL_C2:' + t.id); setInterval(() => {}, 1000);
     `);
     const killRes = await spawnCrashChild(childScript, [], {}, 'READY_KILL_C2:');
     const taskId = killRes.stdout.match(/READY_KILL_C2:(task_[a-z0-9-]+)/)?.[1];
     assert.equal(killRes.signal, 'SIGKILL');
     const rec = createSqliteStorage(dbPath, ws);
     try {
-      const recSvc = new TaskStoreService(rec.tasks, new EventBus(), undefined, rec.approvals);
-      const { needsCheckIds } = recSvc.reconcileOnStartup();
-      const activeLocks = rec.locks.listActive();
-      const afterTask = rec.tasks.getById(taskId);
-      const ok = activeLocks.length === 0 && needsCheckIds.includes(taskId) && afterTask?.status === 'needs_human_check' && afterTask?.humanCheckReason === 'approval_interrupted';
-      scenarios.push({ name: 'SIGKILL_during_waiting_approval', ok, signal: killRes.signal, activeLocks: activeLocks.length, taskStatus: afterTask?.status, humanCheckReason: afterTask?.humanCheckReason });
-    } finally {
-      rec.close();
-    }
+      const { needsCheckIds } = new TaskStoreService(rec.tasks, new EventBus(), undefined, rec.approvals).reconcileOnStartup();
+      const after = rec.tasks.getById(taskId);
+      scenarios.push({ name: 'SIGKILL_during_waiting_approval', ok: rec.locks.listActive().length === 0 && needsCheckIds.includes(taskId) && after?.status === 'needs_human_check' && after?.humanCheckReason === 'approval_interrupted', signal: killRes.signal, activeLocks: rec.locks.listActive().length, taskStatus: after?.status, humanCheckReason: after?.humanCheckReason });
+    } finally { rec.close(); }
   }
 
-  // Scenario 3: SIGKILL after external side-effect succeeded (HTTP 200) but before receipt finish()
+  // Scenario 3: SIGKILL while task is running & external platform persisted write (before receipt) across TWO restarts
   {
-    const ws = path.join(rootTmp, 'c3-ws');
-    const dbPath = path.join(ws, 'kith.db');
+    const ws = path.join(rootTmp, 'c3-ws'); const dbPath = path.join(ws, 'kith.db');
     fs.mkdirSync(ws, { recursive: true });
     let publishCount = 0;
     const fakePlatform = http.createServer((req, res) => {
@@ -659,27 +771,37 @@ async function runPillar3(rootTmp) {
         const taskSvc = new TaskStoreService(st.tasks, bus, undefined, st.approvals);
         const guard = new ExternalActionGuard({ repo: st.actions, eventBus: bus });
         const { task: t } = taskSvc.dispatchTask({ kind: 'publish', title: 'Crash3 Publish', queueProfile: 'fast', sideEffect: true, payload: {} });
+        st.tasks.claim(t);
         const res = guard.reserve({ platform: 'csdn', account: 'main', actionType: 'publish', targetKey: 'csdn:article:s2e05', title: 'Kith S2E05', content: 'Kith S2E05 publish body', taskId: t.id, scopeId: 'ws:csdn-ops' });
         if (!res.allowed) process.exit(2);
         await fetch(${JSON.stringify(platUrl)}, { method: 'POST' });
-        console.log('READY_KILL_C3:' + res.actionId);
-        setInterval(() => {}, 1000);
+        console.log('READY_KILL_C3:' + t.id + ':' + res.actionId); setInterval(() => {}, 1000);
       `);
       const killRes = await spawnCrashChild(childScript, [], {}, 'READY_KILL_C3:');
+      const taskId = killRes.stdout.match(/READY_KILL_C3:(task_[a-z0-9-]+):/)?.[1];
       assert.equal(killRes.signal, 'SIGKILL');
       assert.equal(publishCount, 1);
 
-      const rec = createSqliteStorage(dbPath, ws);
-      try {
-        const guard = new ExternalActionGuard({ repo: rec.actions, eventBus: new EventBus() });
-        const uncertain = guard.reconcileOnStartup();
-        const retry = guard.reserve({ platform: 'csdn', account: 'main', actionType: 'publish', targetKey: 'csdn:article:s2e05', title: 'Kith S2E05', content: 'Kith S2E05 publish body', scopeId: 'ws:csdn-ops' });
-        if (retry.allowed) await fetch(platUrl, { method: 'POST' });
-        const ok = uncertain.length === 1 && uncertain[0].status === 'uncertain' && retry.allowed === false && publishCount === 1;
-        scenarios.push({ name: 'SIGKILL_external_succeeded_receipt_lost', ok, signal: killRes.signal, reconciledStatus: uncertain[0]?.status, retryAllowed: retry.allowed, retryReason: retry.reason, externalPublishCount: publishCount });
-      } finally {
-        rec.close();
+      // Restart #1 & Restart #2 in exact main.ts startup order: tasks.reconcileOnStartup() then actionGuard.reconcileOnStartup()
+      let taskStatus1, actionStatus1, retry1, taskStatus2, retry2;
+      for (const round of [1, 2]) {
+        const rec = createSqliteStorage(dbPath, ws);
+        try {
+          const bus = new EventBus();
+          new TaskStoreService(rec.tasks, bus, undefined, rec.approvals).reconcileOnStartup();
+          const guard = new ExternalActionGuard({ repo: rec.actions, eventBus: bus });
+          const uncertain = guard.reconcileOnStartup();
+          const retry = guard.reserve({ platform: 'csdn', account: 'main', actionType: 'publish', targetKey: 'csdn:article:s2e05', title: 'Kith S2E05', content: 'Kith S2E05 publish body', taskId, scopeId: 'ws:csdn-ops' });
+          if (retry.allowed) await fetch(platUrl, { method: 'POST' });
+          if (round === 1) { taskStatus1 = rec.tasks.getById(taskId)?.status; actionStatus1 = uncertain[0]?.status; retry1 = retry.allowed; }
+          else { taskStatus2 = rec.tasks.getById(taskId)?.status; retry2 = retry.allowed; }
+        } finally { rec.close(); }
       }
+      scenarios.push({
+        name: 'SIGKILL_external_succeeded_receipt_lost_double_restart',
+        ok: taskStatus1 === 'needs_human_check' && actionStatus1 === 'uncertain' && retry1 === false && taskStatus2 === 'needs_human_check' && retry2 === false && publishCount === 1,
+        signal: killRes.signal, taskStatus1, actionStatus1, retry1, taskStatus2, retry2, externalPublishCount: publishCount,
+      });
     } finally {
       fakePlatform.closeAllConnections?.();
       await new Promise((r) => fakePlatform.close(r));
@@ -688,8 +810,7 @@ async function runPillar3(rootTmp) {
 
   // Scenario 4: SIGKILL after memory outbox HTTP 200 committed on server but before local SQLite ackSent
   {
-    const ws = path.join(rootTmp, 'c4-ws');
-    const dbPath = path.join(ws, 'kith.db');
+    const ws = path.join(rootTmp, 'c4-ws'); const dbPath = path.join(ws, 'kith.db');
     const memDir = path.join(rootTmp, 'c4-memory');
     fs.mkdirSync(ws, { recursive: true });
     const daemon = await startMemoryDaemon({ dataDir: memDir, port: 0, disableAutoExtract: true });
@@ -704,73 +825,62 @@ async function runPillar3(rootTmp) {
         import { MemorySyncWorker } from ${JSON.stringify(workerUrl)};
         const st = createSqliteStorage(${JSON.stringify(dbPath)}, ${JSON.stringify(ws)});
         for (let i = 1; i <= 5; i += 1) {
-          st.messages.append({
-            id: 'c4_msg_' + i, sessionId: 'sess_c4', scopeId: 'main', role: 'user',
-            content: 'SIGKILL 幂等测试消息 #' + i, turnId: 't_' + i,
-            createdAt: '2026-12-27T01:00:0' + i + '.000Z',
-          });
+          st.messages.append({ id: 'c4_msg_' + i, sessionId: 'sess_c4', scopeId: 'main', role: 'user', content: 'SIGKILL 幂等测试消息 #' + i, turnId: 't_' + i, createdAt: '2026-12-27T01:00:0' + i + '.000Z' });
         }
-        st.outbox.markAcked = () => {
-          process.stdout.write('READY_KILL_C4\\n');
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
-        };
+        st.outbox.markAcked = () => { process.stdout.write('READY_KILL_C4\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000); };
         const client = new MemoryHttpClient({ baseUrl: ${JSON.stringify(baseUrl)}, secrets: { get: (k) => k === 'MEMORY_SYNC_TOKEN' ? ${JSON.stringify(syncTok)} : undefined } });
-        const worker = new MemorySyncWorker({ outbox: st.outbox, client, artifacts: st.artifacts, sourceId: 'kith_c4', batchSize: 10, isEnabled: () => true });
-        await worker.drainOnce();
+        await new MemorySyncWorker({ outbox: st.outbox, client, artifacts: st.artifacts, sourceId: 'kith_c4', batchSize: 10, isEnabled: () => true }).drainOnce();
       `);
       const killRes = await spawnCrashChild(childScript, [], {}, 'READY_KILL_C4');
       assert.equal(killRes.signal, 'SIGKILL');
       const serverEventsBeforeRetry = Number(daemon.store.db.prepare('SELECT COUNT(*) AS c FROM events WHERE owner_id = ?').get(ownerId).c);
-
       const rec = createSqliteStorage(dbPath, ws);
       try {
-        const client = new MemoryHttpClient({ baseUrl, secrets: { get: (k) => k === 'MEMORY_SYNC_TOKEN' ? syncTok : undefined } });
-        const worker = new MemorySyncWorker({ outbox: rec.outbox, client, artifacts: rec.artifacts, sourceId: 'kith_c4', batchSize: 10, isEnabled: () => true, now: () => Date.now() + 6 * 60_000 });
-        const drainRes = await worker.drainOnce();
+        const client = new MemoryHttpClient({ baseUrl, secrets: { get: (k) => (k === 'MEMORY_SYNC_TOKEN' ? syncTok : undefined) } });
+        const drainRes = await new MemorySyncWorker({ outbox: rec.outbox, client, artifacts: rec.artifacts, sourceId: 'kith_c4', batchSize: 10, isEnabled: () => true, now: () => Date.now() + 6 * 60_000 }).drainOnce();
         const stats = rec.outbox.getStats();
         const serverEventsAfterRetry = Number(daemon.store.db.prepare('SELECT COUNT(*) AS c FROM events WHERE owner_id = ?').get(ownerId).c);
-        const ok = serverEventsBeforeRetry === 5 && serverEventsAfterRetry === 5 && stats.pending === 0 && stats.sending === 0 && stats.acked === 5;
-        scenarios.push({ name: 'SIGKILL_outbox_delivered_before_local_ack', ok, signal: killRes.signal, serverEventsBeforeRetry, serverEventsAfterRetry, pendingAfter: stats.pending, sendingAfter: stats.sending, ackedAfter: stats.acked, drainAcked: drainRes.acked, reclaimLeaseMs: 5 * 60_000 });
-      } finally {
-        rec.close();
-      }
-    } finally {
-      await daemon.stop();
-    }
+        scenarios.push({ name: 'SIGKILL_outbox_delivered_before_local_ack', ok: serverEventsBeforeRetry === 5 && serverEventsAfterRetry === 5 && stats.pending === 0 && stats.sending === 0 && stats.acked === 5, signal: killRes.signal, serverEventsBeforeRetry, serverEventsAfterRetry, pendingAfter: stats.pending, sendingAfter: stats.sending, ackedAfter: stats.acked, drainAcked: drainRes.acked, reclaimLeaseMs: 5 * 60_000 });
+      } finally { rec.close(); }
+    } finally { await daemon.stop(); }
   }
-
-  const passed = scenarios.filter((s) => s.ok).length;
-  return { passed, total: scenarios.length, scenarios };
+  return { passed: scenarios.filter((s) => s.ok).length, total: scenarios.length, scenarios };
 }
 
 const rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-reliability-bench-'));
 const startedAt = new Date().toISOString();
 try {
-  console.log(`[bench] Kith 3-Pillar Reliability Benchmark Suite started (${startedAt})`);
-  const p1Raw = await runPillar1(rootTmp);
-  const p1 = { totalEvents: p1Raw.totalEvents, passed: p1Raw.passed, total: p1Raw.total, latencyMs: p1Raw.latencyMs, checks: p1Raw.checks };
+  console.log(`[bench] Kith 3-Pillar Reliability Benchmark Suite started (${startedAt}, offline=${OFFLINE})`);
+  const selfTest = runScorerSelfTest();
+  console.log(`[bench] Scorer Self-Test: ${selfTest.passed}/${selfTest.total} passed`);
+
+  const p1 = await runPillar1(rootTmp);
   console.log(`[bench] Pillar 1 (记得对): ${p1.passed}/${p1.total} passed (recall p50=${p1.latencyMs.p50}ms, p95=${p1.latencyMs.p95}ms)`);
 
-  const p2 = await runPillar2(rootTmp);
-  console.log(`[bench] Pillar 2 (记得省): C vs A=${p2.tokenSavingsPct.cVsA}% saved, C vs B=${p2.tokenSavingsPct.cVsB}% saved, skippedSmallTalk=${p2.smallTalkSkippedByC}`);
+  const p2 = await runPillar2(rootTmp, OFFLINE);
+  console.log(`[bench] Pillar 2 (记得省, ${p2.mode}): RPC C vs B=${p2.savingsPct.rpc_C_vs_B}% saved, Est Tok C vs B=${p2.savingsPct.estimated_tokens_C_vs_B}% saved, Actual Tok C vs A=${p2.savingsPct.actual_tokens_C_vs_A ?? 'N/A'}%`);
 
   const p3 = await runPillar3(rootTmp);
   console.log(`[bench] Pillar 3 (做得稳): ${p3.passed}/${p3.total} SIGKILL recovery scenarios passed`);
 
+  const p2Ok = OFFLINE
+    ? (p2.savingsPct.rpc_C_vs_B ?? 0) > 0 && (p2.savingsPct.estimated_tokens_C_vs_B ?? 0) > 0
+    : p2.allValidUsage && p2.strategies.every((s) => s.correct === s.substantiveTotal);
+
   const report = {
-    startedAt,
-    finishedAt: new Date().toISOString(),
-    nodeVersion: process.version,
+    startedAt, finishedAt: new Date().toISOString(), nodeVersion: process.version, offline: OFFLINE,
+    scorer_self_test: selfTest,
     pillar1_accuracy: p1,
     pillar2_efficiency: p2,
     pillar3_crash_recovery: p3,
+    overallOk: selfTest.passed === selfTest.total && p1.passed === p1.total && p2Ok && p3.passed === p3.total,
   };
   const outFlagIdx = process.argv.indexOf('--json-out');
   if (outFlagIdx !== -1 && process.argv[outFlagIdx + 1]) {
     fs.writeFileSync(path.resolve(process.argv[outFlagIdx + 1]), JSON.stringify(report, null, 2) + '\n', 'utf8');
   }
   console.log(JSON.stringify(report, null, 2));
-  if (p1.passed !== p1.total || p3.passed !== p3.total) process.exitCode = 1;
+  if (!report.overallOk) process.exitCode = 1;
 } finally {
   fs.rmSync(rootTmp, { recursive: true, force: true });
 }

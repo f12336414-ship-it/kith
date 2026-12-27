@@ -231,7 +231,8 @@ export interface MemoryServiceClientPort {
   ): Promise<MemoryRecallResultDto>;
   timeline(
     input: { workHint?: string; conversationId?: string; fromIso?: string; toIso?: string; order?: 'asc' | 'desc'; limit?: number; cursor?: string; includePlaybookHistory?: boolean },
-    auth?: MemoryServiceClientAuth
+    auth?: MemoryServiceClientAuth,
+    opts?: { signal?: AbortSignal }
   ): Promise<MemoryTimelineResultDto>;
   source(
     input: { targetKind: 'event' | 'memory' | 'artifact'; targetId: string; offset?: number; maxChars?: number },

@@ -250,8 +250,8 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
     return res;
   }
 
-  timeline(input: Parameters<MemoryServiceClientPort['timeline']>[0], auth: MemoryServiceClientAuth = { role: 'supervisor' }) {
-    return this.callMcpTool<MemoryTimelineResultDto>('memory_timeline', buildTimelineArgs(input), auth);
+  timeline(input: Parameters<MemoryServiceClientPort['timeline']>[0], auth: MemoryServiceClientAuth = { role: 'supervisor' }, opts?: { signal?: AbortSignal }) {
+    return this.callMcpTool<MemoryTimelineResultDto>('memory_timeline', buildTimelineArgs(input), auth, opts?.signal);
   }
 
   source(input: Parameters<MemoryServiceClientPort['source']>[0], auth: MemoryServiceClientAuth = { role: 'supervisor' }) {

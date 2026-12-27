@@ -132,7 +132,7 @@ async function bootstrap(): Promise<void> {
   const resolveWorkId = (slug: string) => storage.workstreams.getBySlug(slug)?.workId;
   const memoryService = createMemoryServiceWiring({
     getSettings: () => settings.get().memoryService, secrets, outbox: storage.outbox, artifacts: storage.artifacts,
-    localConstraints: storage.localConstraints, listKnownWorkstreams: () => storage.workstreams.list(),
+    localConstraints: storage.localConstraints, listKnownWorkstreams: () => storage.workstreams.list(), listOpenTasks: (s) => storage.tasks.listActive().filter((t) => s === 'main' || t.scopeId === s).map((t) => ({ id: t.id, title: t.title, status: t.status, scopeId: t.scopeId, updatedAt: t.updatedAt })),
     onClearPermissionGrants: () => clearPermissionGrants?.(),
     onGenerationChange: () => { eventBus.emit('memory.updated', { target: 'restore', detail: 'memory generation changed' }); },
     onRemoteChange: () => { eventBus.emit('memory.updated', { target: 'restore', detail: 'remote memory change' }); },

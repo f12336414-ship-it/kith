@@ -30,6 +30,8 @@ export function wireWorkstreamSyncAndAudit(deps: WorkstreamSyncWiringDeps): Work
         rootDir: deps.rootDir,
         workspaceDir: deps.workspaceDir,
         gatewayRoot: memCfg?.mcpGatewayRoot,
+        gatewayUrl: memCfg?.mcpGatewayUrl,
+        memoryBaseUrl: memCfg?.baseUrl,
         gatewayEnabled: Boolean(memCfg?.mcpGatewayUrl),
         client: deps.memoryService.client,
         secrets: deps.secrets,
@@ -134,14 +136,16 @@ export function wireWorkstreamSyncAndAudit(deps: WorkstreamSyncWiringDeps): Work
           : (outboxOk ? undefined : 'Inspect failed/conflict outbox items and trigger memory sync.'),
       });
       if (gatewaySync) {
-        const activeSlugs = deps.workstreamRepo.list().filter((w) => w.status === 'active').map((w) => w.slug);
-        const unready = gatewaySync.getUnreadyActiveWorkstreams(activeSlugs);
+        const activeTargets = deps.workstreamRepo.list()
+          .filter((w) => w.status === 'active')
+          .map((w) => ({ slug: w.slug, workId: w.workId }));
+        const unready = gatewaySync.getUnreadyActiveWorkstreams(activeTargets);
         checks.push({
           id: 'workstream-gateway-readiness',
           label: 'Workstream Gateway Readiness',
           ok: unready.length === 0,
           detail: unready.length === 0
-            ? `${activeSlugs.length} active workstream(s) ready for current mode (${gatewaySync.isGatewayEnabled() ? 'gateway' : 'direct'})`
+            ? `${activeTargets.length} active workstream(s) ready for current mode (${gatewaySync.isGatewayEnabled() ? 'gateway' : 'direct'})`
             : `unready (${gatewaySync.isGatewayEnabled() ? 'gateway' : 'direct'}): ${unready.map((u) => `${u.slug}(${u.state})`).join(', ')}`,
           actionHint: unready.length === 0 ? undefined : 'Run POST /api/memory/v2/sync-workstreams or npm run recover:stack',
         });

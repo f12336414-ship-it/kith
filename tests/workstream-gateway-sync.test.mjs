@@ -297,3 +297,93 @@ test('WorkstreamGatewaySync re-evaluates skipped_direct when switching from dire
   assert.equal(retried.results[0].verifiedRead, true);
   assert.deepEqual(gwSync.getUnreadyActiveWorkstreams(['csdn-ops']), []);
 });
+
+test('WorkstreamGatewaySync invalidates readiness across gateway A -> B, A -> direct -> B, workId change, and probes unchanged ready', async (t) => {
+  const gwA = makeTempGateway();
+  const gwB = makeTempGateway();
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-gw-target-'));
+  const workspaceDir = path.join(rootDir, 'workspace');
+  t.after(() => {
+    fs.rmSync(gwA, { recursive: true, force: true });
+    fs.rmSync(gwB, { recursive: true, force: true });
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  let execCalls = 0;
+  let probeCalls = 0;
+  let probeOk = true;
+  const makeClient = () => ({
+    registerWork: async (i) => ({ ok: true, workId: i.workId, alias: i.alias }),
+    probeMcp: async (auth) => {
+      probeCalls += 1;
+      return probeOk
+        ? {
+            ok: true, viaGateway: true,
+            tools: ['memory_recall', 'memory_source', 'memory_timeline'],
+            toolCount: 3, roleKey: `work:${auth.workSlug}`, checkedAt: new Date().toISOString(),
+          }
+        : {
+            ok: false, viaGateway: true, tools: [], toolCount: 0,
+            roleKey: `work:${auth.workSlug}`, error: '403 route missing on gateway B',
+            checkedAt: new Date().toISOString(),
+          };
+    },
+    recall: async () => ({
+      items: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [],
+      committedSeq: 1, indexedThrough: 1, extractedThrough: 1, indexLagSeq: 0,
+      tailScanned: false, engineStatus: 'ok', degraded: false,
+    }),
+  });
+  const makeSync = (opts) => new WorkstreamGatewaySync({
+    rootDir, workspaceDir, client: makeClient(),
+    secrets: { get: () => undefined, reload: () => {} },
+    execFileImpl: async () => { execCalls += 1; return { stdout: 'ok', stderr: '' }; },
+    ...opts,
+  });
+
+  const targetV1 = { slug: 'csdn-ops', workId: 'work_v1', title: 'CSDN', status: 'active' };
+  const targetV2 = { slug: 'csdn-ops', workId: 'work_v2', title: 'CSDN', status: 'active' };
+
+  // 1. Sync & verify on Gateway A
+  const syncA = makeSync({ gatewayRoot: gwA, gatewayUrl: 'http://127.0.0.1:3000', memoryBaseUrl: 'http://127.0.0.1:3195', gatewayEnabled: true });
+  assert.equal((await syncA.syncAll([targetV1])).ok, true);
+  assert.equal(execCalls, 1);
+  assert.equal(probeCalls, 1);
+  assert.deepEqual(syncA.getUnreadyActiveWorkstreams([targetV1]), []);
+
+  // 2. Unchanged restart on Gateway A performs lightweight read probe ONLY (0 sync-workstreams.sh calls)
+  const syncARestart = makeSync({ gatewayRoot: gwA, gatewayUrl: 'http://127.0.0.1:3000/', memoryBaseUrl: 'http://127.0.0.1:3195/', gatewayEnabled: true });
+  assert.deepEqual(syncARestart.getUnreadyActiveWorkstreams([targetV1]), []);
+  assert.equal((await syncARestart.retryPending([targetV1])).ok, true);
+  assert.equal(execCalls, 1);
+  assert.equal(probeCalls, 2);
+
+  // 3. Same slug with changed workId flags work_id_changed and re-syncs + verifies
+  assert.deepEqual(syncARestart.getUnreadyActiveWorkstreams([targetV2]), [{ slug: 'csdn-ops', state: 'work_id_changed' }]);
+  assert.equal((await syncARestart.retryPending([targetV2])).ok, true);
+  assert.equal(execCalls, 2);
+  assert.equal(probeCalls, 3);
+  assert.deepEqual(syncARestart.getUnreadyActiveWorkstreams([targetV2]), []);
+
+  // 4. Switch to Gateway B with failing probe -> flagged gateway_changed, retries, stays unready (failed)
+  probeOk = false;
+  const syncB = makeSync({ gatewayRoot: gwB, gatewayUrl: 'http://127.0.0.1:4000', memoryBaseUrl: 'http://127.0.0.1:3195', gatewayEnabled: true });
+  assert.deepEqual(syncB.getUnreadyActiveWorkstreams([targetV2]), [{ slug: 'csdn-ops', state: 'gateway_changed' }]);
+  const resB = await syncB.retryPending([targetV2]);
+  assert.equal(resB.ok, false);
+  assert.equal(execCalls, 3);
+  assert.equal(probeCalls, 4);
+  assert.deepEqual(syncB.getUnreadyActiveWorkstreams([targetV2]), [{ slug: 'csdn-ops', state: 'failed' }]);
+
+  // 5. Gateway A ready -> direct -> Gateway B invalidates stale ready during direct and re-syncs on B
+  probeOk = true;
+  assert.equal((await syncA.syncAll([targetV2])).ok, true);
+  const syncDirect = makeSync({ gatewayRoot: gwA, memoryBaseUrl: 'http://127.0.0.1:3195', gatewayEnabled: false });
+  assert.deepEqual(syncDirect.getUnreadyActiveWorkstreams([targetV2]), [{ slug: 'csdn-ops', state: 'mode_changed' }]);
+  assert.equal((await syncDirect.retryPending([targetV2])).ok, true);
+  assert.equal(syncDirect.listReadiness()[0].state, 'skipped_direct');
+  assert.deepEqual(syncB.getUnreadyActiveWorkstreams([targetV2]), [{ slug: 'csdn-ops', state: 'skipped_direct' }]);
+  const resB2 = await syncB.retryPending([targetV2]);
+  assert.equal(resB2.ok, true);
+  assert.deepEqual(syncB.getUnreadyActiveWorkstreams([targetV2]), []);
+});
