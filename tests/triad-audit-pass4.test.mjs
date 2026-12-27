@@ -51,7 +51,7 @@ function makeWorkstreamHarness(ws) {
     activity, eventBus: bus,
   });
   const runtime = new WorkstreamRuntime({
-    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions,
+    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions, verifications: store.verifications,
     monitors: store.monitors, subscriptions: store.subscriptions, events: store.events, proactive,
     schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
     sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
@@ -136,15 +136,19 @@ test('P0: manual trigger on receipt_unavailable/effectStarted keeps needs_human_
       assert.equal(humanChecks.length, 1);
       assert.equal(humanChecks[0].id, orig.id);
 
-      // Second manual trigger completes cleanly -> NOW original is cancelled 1:1
+      // Second manual trigger completes cleanly -> without trusted evidence original stays needs_human_check; after user confirmation it cancels 1:1
       const r2 = h.runtime.triggerStep('pub-ops', { source: 'user', actor: 'user', summary: '' });
       assert.equal(r2.accepted, true);
       assert.equal(JSON.parse(r2.task.payloadJson).supersedesTaskId, orig.id);
       h.store.tasks.claim(r2.task);
       const doneAt = new Date().toISOString();
-      h.store.tasks.finish({ taskId: r2.task.id, scopeId: 'ws:pub-ops', status: 'done', summary: 'reconciled ok', finishedAt: doneAt });
-      h.bus.emit('task.completed', { receipt: { taskId: r2.task.id, scopeId: 'ws:pub-ops', status: 'done', summary: 'reconciled ok', finishedAt: doneAt } });
+      const r2Done = { taskId: r2.task.id, scopeId: 'ws:pub-ops', status: 'done', summary: 'reconciled ok', finishedAt: doneAt };
+      h.store.tasks.finish(r2Done);
+      h.runtime.onTaskCompleted(r2.task, r2Done);
       await Promise.resolve();
+      assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check');
+      const confirmed = h.runtime.confirmVerification('pub-ops', { taskId: orig.id, outcome: 'confirmed', note: 'verified live' });
+      assert.equal(confirmed.settled, true);
       assert.equal(h.store.tasks.getById(orig.id).status, 'cancelled');
     } finally { h.close(); }
   });
@@ -181,9 +185,12 @@ test('P0: manual trigger with two interrupted loop tasks never bulk-cancels both
 
       h.store.tasks.claim(trig.task);
       const doneAt = new Date().toISOString();
-      h.store.tasks.finish({ taskId: trig.task.id, scopeId: 'ws:dual-ops', status: 'done', summary: 'checked', finishedAt: doneAt });
-      h.bus.emit('task.completed', { receipt: { taskId: trig.task.id, scopeId: 'ws:dual-ops', status: 'done', summary: 'checked', finishedAt: doneAt } });
+      const trigDone = { taskId: trig.task.id, scopeId: 'ws:dual-ops', status: 'done', summary: 'checked', finishedAt: doneAt };
+      h.store.tasks.finish(trigDone);
+      h.runtime.onTaskCompleted(trig.task, trigDone);
       await Promise.resolve();
+      assert.equal(h.store.tasks.getById(tEff.id).status, 'needs_human_check');
+      h.runtime.confirmVerification('dual-ops', { taskId: tEff.id, outcome: 'confirmed', note: 'verified live' });
       assert.equal(h.store.tasks.getById(tEff.id).status, 'cancelled');
       assert.equal(h.store.tasks.getById(tAppr.id).status, 'needs_human_check');
     } finally { h.close(); }
@@ -358,9 +365,13 @@ test('P1 pass5 (PROBE B/C/D): waitFor=user persists until done settlement, and n
       assert.equal(h.workstreams.getWorkstream('wait-ws').waitFor, 'user');
       h.store.tasks.claim(retry1.task);
       const doneAt = new Date().toISOString();
-      h.store.tasks.finish({ taskId: retry1.task.id, scopeId: 'ws:wait-ws', status: 'done', summary: 'reconciled', finishedAt: doneAt });
-      h.bus.emit('task.completed', { receipt: { taskId: retry1.task.id, scopeId: 'ws:wait-ws', status: 'done', summary: 'reconciled', finishedAt: doneAt } });
+      const retryDone = { taskId: retry1.task.id, scopeId: 'ws:wait-ws', status: 'done', summary: 'reconciled', finishedAt: doneAt };
+      h.store.tasks.finish(retryDone);
+      h.runtime.onTaskCompleted(retry1.task, retryDone);
       await Promise.resolve();
+      assert.equal(h.store.tasks.getById(tEff.id).status, 'needs_human_check');
+      assert.equal(h.workstreams.getWorkstream('wait-ws').waitFor, 'user');
+      h.runtime.confirmVerification('wait-ws', { taskId: tEff.id, outcome: 'confirmed', note: 'verified live' });
       assert.equal(h.store.tasks.getById(tEff.id).status, 'cancelled');
       assert.equal(h.workstreams.getWorkstream('wait-ws').waitFor ?? null, null);
 

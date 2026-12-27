@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { CircuitReason, PendingWorkAction, StepSettlementCommit, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 import { resolveEventOpsInTx } from './sqlite-event-store.js';
 import { clearWakeWhenInTx, saveNoticeInTx, setWakeWhenInTx } from './sqlite-proactive-store.js';
+import { settleHumanCheckTasksInTx, upsertTaskVerificationInTx } from './sqlite-verification-store.js';
 import { updateWorkstreamControlInTx } from './sqlite-workstream-store.js';
 
 export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
@@ -18,7 +19,7 @@ export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
     this.db.prepare('UPDATE workstream_runs SET applied=1 WHERE task_id=?').run(id);
   }
 
-  commitStepSettlement(input: StepSettlementCommit): boolean {
+  commitStepSettlement(input: StepSettlementCommit): boolean | 'conflict' {
     const now = new Date().toISOString();
     this.db.exec('BEGIN IMMEDIATE;');
     try {
@@ -27,6 +28,16 @@ export class SqliteWorkstreamSchedule implements WorkstreamScheduleRepo {
         this.db.exec('COMMIT;');
         return false;
       }
+      const guardSlug = input.controlPatch?.slug ?? input.clearCircuitSlug ?? input.settleHumanCheckTasks?.slug;
+      if (input.expectedControlRevision !== undefined && guardSlug) {
+        const wsRow = this.db.prepare('SELECT control_revision FROM workstreams WHERE lower(slug) = lower(?)').get(guardSlug) as { control_revision?: unknown } | undefined;
+        if (wsRow && Number(wsRow.control_revision ?? 1) !== input.expectedControlRevision) {
+          this.db.exec('ROLLBACK;');
+          return 'conflict';
+        }
+      }
+      for (const ver of input.recordVerifications ?? []) upsertTaskVerificationInTx(this.db, ver, now);
+      if (input.settleHumanCheckTasks) settleHumanCheckTasksInTx(this.db, input.settleHumanCheckTasks, now);
       if (input.eventOps?.length) resolveEventOpsInTx(this.db, input.eventOps, now);
       if (input.enqueue) this.enqueueAction(input.enqueue.action, input.enqueue.source);
       if (input.clearCircuitSlug) this.clearCircuit(input.clearCircuitSlug);

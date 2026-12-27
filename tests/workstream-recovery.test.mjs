@@ -55,7 +55,7 @@ function makeHarness(ws, opts = {}) {
     activity, eventBus: bus,
   });
   const runtime = new WorkstreamRuntime({
-    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions,
+    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions, verifications: store.verifications,
     monitors: store.monitors, subscriptions: store.subscriptions, events: store.events, proactive,
     schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
     sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
@@ -385,9 +385,13 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       assert.equal(h.store.tasks.getById(tAppr.id).status, 'needs_human_check');
       h.store.tasks.claim(userClick.task);
       const doneAt = new Date().toISOString();
-      h.store.tasks.finish({ taskId: userClick.task.id, scopeId: 'ws:approval-ops', status: 'done', summary: 'ok', finishedAt: doneAt });
-      h.bus.emit('task.completed', { receipt: { taskId: userClick.task.id, scopeId: 'ws:approval-ops', status: 'done', summary: 'ok', finishedAt: doneAt } });
+      const apprDone = { taskId: userClick.task.id, scopeId: 'ws:approval-ops', status: 'done', summary: 'ok', finishedAt: doneAt };
+      h.store.tasks.finish(apprDone);
+      h.runtime.onTaskCompleted(userClick.task, apprDone);
       await Promise.resolve();
+      // tAppr had markSideEffect=true: unverified done keeps it needs_human_check until explicit confirmation
+      assert.equal(h.store.tasks.getById(tAppr.id).status, 'needs_human_check');
+      h.runtime.confirmVerification('approval-ops', { taskId: tAppr.id, outcome: 'confirmed', note: 'verified live' });
       assert.equal(h.store.tasks.getById(tAppr.id).status, 'cancelled');
       assert.equal(h.store.tasks.getById(tAppr.id).humanCheckReason, undefined);
     } finally { h.close(); }
@@ -526,19 +530,16 @@ test('Startup recovery resumes interrupted readOnly reconcile task under circuit
       assert.equal(resumedPayload.recoveryMode, 'reconcile_readonly');
       assert.match(resumedPayload.trigger.summary, /172508267/);
 
-      // Completing reconcile_readonly after settling external action clears circuit_open AND flushes queued count:16 event
+      // Completing reconcile_readonly after trusted readonly settlement clears circuit_open AND flushes queued count:16 event
       guard.finish({
         actionId: res.actionId, status: 'confirmed', externalId: '172508267',
         externalUrl: 'https://blog.csdn.net/m0_59392335/article/details/172508267', note: 'confirmed live',
-      }, { taskId: resumedTask.id, scopeId: 'ws:blog-ops' }, 'uncertain', 'model_reconcile');
+      }, { taskId: resumedTask.id, scopeId: 'ws:blog-ops' }, 'uncertain', 'verified_readonly');
       h.store.tasks.claim(resumedTask);
       const doneAt = new Date().toISOString();
       const doneReceipt = { taskId: resumedTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'confirmed', finishedAt: doneAt };
       h.store.tasks.finish(doneReceipt);
-      h.bus.emit('task.completed', {
-        receipt: doneReceipt,
-        rawOutput: '```kith-next\n{"action":"continue","nextGoal":"继续评论处理"}\n```',
-      });
+      h.runtime.onTaskCompleted(resumedTask, doneReceipt, '```kith-next\n{"action":"continue","nextGoal":"继续评论处理"}\n```');
       await delay(30);
 
       assert.equal(h.store.schedule.getCircuit('blog-ops'), null);

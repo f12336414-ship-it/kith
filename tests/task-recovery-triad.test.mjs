@@ -190,8 +190,9 @@ test('P1: manual triggerStep dispatches before cancelling and keeps needs_human_
       assert.equal(JSON.parse(secondRetry.task.payloadJson).supersedesTaskId, orig.id);
       h.store.tasks.claim(secondRetry.task);
       const doneAt = new Date().toISOString();
-      h.store.tasks.finish({ taskId: secondRetry.task.id, scopeId: 'ws:manual-ops', status: 'done', summary: 'recovered', finishedAt: doneAt });
-      h.bus.emit('task.completed', { receipt: { taskId: secondRetry.task.id, scopeId: 'ws:manual-ops', status: 'done', summary: 'recovered', finishedAt: doneAt } });
+      const doneReceipt = { taskId: secondRetry.task.id, scopeId: 'ws:manual-ops', status: 'done', summary: 'recovered', finishedAt: doneAt };
+      h.store.tasks.finish(doneReceipt);
+      h.runtime.onTaskCompleted(secondRetry.task, doneReceipt);
       await Promise.resolve();
       assert.equal(h.store.tasks.getById(orig.id).status, 'cancelled');
     } finally { h.close(); }

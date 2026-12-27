@@ -167,3 +167,11 @@ export interface UpdateWorkstreamInput extends WorkstreamSettings {
   waitReason?: string;
   content?: string;
 }
+
+export interface ReconcileAuthContext {
+  rootTaskId?: string;
+  initiatedBy: 'user' | 'startup' | 'login' | 'system';
+  initiatedControlRevision: number;
+  initiatedWaitFor?: string;
+  initiatedStopGeneration: number;
+}

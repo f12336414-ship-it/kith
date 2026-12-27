@@ -98,7 +98,7 @@ async function bootstrap(): Promise<void> {
   tasks.reconcileOnStartup();
   const emailService = new EmailService(settings, secrets);
   const workstreamRuntime: WorkstreamRuntime = new WorkstreamRuntime({
-    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, taskRepo: storage.tasks, actionRepo: storage.actions,
+    workspaceDir: WORKSPACE_DIR, workstreams, activity: workstreamActivity, tasks, taskRepo: storage.tasks, actionRepo: storage.actions, verifications: storage.verifications,
     monitors: storage.monitors, subscriptions: storage.subscriptions, events: storage.events, schedulerControl: storage.schedulerControl,
     readToolScript: createMonitorScriptReader(WORKSPACE_DIR), proactive, messageRepo: storage.messages,
     schedule: storage.schedule, proactiveRepo: storage.proactive, email: emailService, eventBus,
@@ -109,11 +109,7 @@ async function bootstrap(): Promise<void> {
   const browserCoordinator = new BrowserSessionCoordinator({ locks, onLockReleased: () => taskLane.kick() });
   const browsers = new BrowserProfiles(WORKSPACE_DIR, () => settings.get().network.proxyUrl, browserCoordinator), browserLauncher = browsers.get();
   const builtinBrowserScript = path.join(ROOT_DIR, 'dist', 'adapters', 'browser', 'cdp-browser-mcp.js');
-  if (fs.existsSync(builtinBrowserScript)) {
-    externalMcps.ensureBuiltinBrowser({
-      command: process.execPath, scriptPath: builtinBrowserScript, cdpUrl: browserLauncher.cdpUrl, workspaceDir: WORKSPACE_DIR,
-    });
-  }
+  if (fs.existsSync(builtinBrowserScript)) externalMcps.ensureBuiltinBrowser({ command: process.execPath, scriptPath: builtinBrowserScript, cdpUrl: browserLauncher.cdpUrl, workspaceDir: WORKSPACE_DIR });
   const forScope = (scope: string) => {
     const slug = parseWorkstreamScopeSlug(scope);
     if (!slug) return browserLauncher;
@@ -217,7 +213,8 @@ async function bootstrap(): Promise<void> {
     },
     onReceiptSettled: (receipt, raw, payloadJson) => {
       discovery.onTaskCompleted(receipt, raw, payloadJson);
-      if (receipt.status === 'done' && receipt.scopeId?.startsWith('ws:')) workstreamRuntime.settleCompletedWorkstreamRecovery(receipt);
+      const t = storage.tasks.getById(receipt.taskId);
+      if (t?.kind !== 'workstream-step' && receipt.status === 'done' && receipt.scopeId?.startsWith('ws:')) workstreamRuntime.settleCompletedWorkstreamRecovery(receipt);
     },
     handleMissionCompleted: (task, receipt, raw) => missions.onTaskSettled(task, receipt, raw),
     handleMissionNonTerminal: (taskId, status) => missions.onTaskNonTerminal(taskId, status),
@@ -241,15 +238,14 @@ async function bootstrap(): Promise<void> {
   });
   const taskLane = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
+    actionRepo: storage.actions, scheduleRepo: storage.schedule,
     schedulerControl: storage.schedulerControl, onResume: () => { workstreamRuntime.resumeScheduling(); try { missions.reconcileOnStartup(); } catch {} },
     launchProfile: async name => {
       const l = browsers.get(name);
       if (!await l.ensureRunning()) throw new Error('独立浏览器未就绪，请核对档案和本机桥接服务'); return l.cdpUrl;
     },
     ensureBrowserRunning: async (cdpUrl) => {
-      if (cdpUrl === browserLauncher.cdpUrl && !await browserLauncher.ensureRunning()) {
-        throw new Error('内置浏览器未就绪，请核对 Chrome 安装或代理配置');
-      }
+      if (cdpUrl === browserLauncher.cdpUrl && !await browserLauncher.ensureRunning()) throw new Error('内置浏览器未就绪，请核对 Chrome 安装或代理配置');
     },
     beginBrowserLease: (cdpUrl) => browserCoordinator.beginTaskLease(cdpUrl, 2),
     isWaitingLogin: (id) => loginPrompts.hasPendingForTask(id), cancelTaskLogins: (id) => loginPrompts.cancelForTask(id),

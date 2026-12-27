@@ -2,6 +2,7 @@ import type { ModelChoice } from '../../contracts/model-types.js';
 import type { EventBusPort } from '../../contracts/events.js';
 import type { EventPriority } from '../../contracts/monitoring-types.js';
 import type { PendingWorkAction, WorkstreamScheduleRepo } from '../../contracts/ports.js';
+import type { ReconcileAuthContext } from '../../contracts/workstream-types.js';
 import { redactJson } from '../../kernel/dlp.js';
 
 type WorkstreamTriggerSource =
@@ -26,6 +27,8 @@ export interface WorkstreamTriggerOptions {
   recoveryMode?: RecoveryMode;
   halfOpenAttempt?: number;
   supersedesTaskId?: string;
+  parentTaskId?: string;
+  reconcileAuth?: ReconcileAuthContext;
 }
 
 const SOURCE_PRIORITY: Record<WorkstreamTriggerSource, EventPriority> = {
@@ -150,7 +153,8 @@ export class WorkstreamSchedule {
           const { actor: _discardActor, ...rawOpts } = JSON.parse(item.payloadJson) as WorkstreamTriggerOptions;
           const result = this.dispatch(item.slug, { ...rawOpts, actor: 'system', idempotencyKey: item.key });
           if (result.reason === 'scheduler_stopped') break;
-          if (result.accepted || result.reason === 'duplicate_event' || result.reason === 'not_found' || result.reason === 'closed') {
+          const doneReasons = ['duplicate_event', 'not_found', 'closed', 'obsolete', 'superseded_by_user_control', 'root_already_settled', 'stop_generation_changed'];
+          if (result.accepted || doneReasons.includes(result.reason ?? '')) {
             this.repo.finishAction(item.slug, item.key);
             if (!result.accepted) continue;
           }

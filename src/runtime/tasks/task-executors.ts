@@ -27,11 +27,11 @@ import { parseWorkstreamNextAction, stripWorkstreamNextBlock } from '../workstre
 export interface ExecutionServices {
   workspaceDir: string; billing: BillingRecorderPort;
   maintenance: Pick<MaintenancePort, 'offloadArtifact' | 'rewriteInlineImages'>;
-  taskRepo: Pick<TaskRepo, 'updateCheckpoint'> & Partial<Pick<TaskRepo, 'getById' | 'updateExecutionLineage'>>;
+  taskRepo: Pick<TaskRepo, 'updateCheckpoint'> & Partial<Pick<TaskRepo, 'getById' | 'updateExecutionLineage' | 'listActive'>>;
   eventBus: EventBusPort; observability?: ObservabilityPort;
 }
 
-export interface WorkerServices extends ExecutionServices, StepContextDeps {
+export interface WorkerServices extends ExecutionServices, Omit<StepContextDeps, 'taskRepo'> {
   listTaskActions?: (taskId: string) => ExternalActionRecord[];
   engine: AgentEnginePort;
   capabilityServer: CapabilityServerPort;

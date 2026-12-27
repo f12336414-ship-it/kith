@@ -3,7 +3,7 @@ import type { EventBusPort } from '../../contracts/events.js';
 import type { EmailPort } from '../../contracts/email-types.js';
 import type {
   EventInboxRepo, EventSubscriptionRepo, ExternalActionRepo, MessageRepo, MonitorPlanRepo,
-  PendingWorkAction, ProactivePort, ProactiveRepo, SandboxPort, SchedulerControlRepo, TaskDispatchPort, TaskRepo, WorkstreamMetaRow, WorkstreamScheduleRepo,
+  PendingWorkAction, ProactivePort, ProactiveRepo, SandboxPort, SchedulerControlRepo, TaskDispatchPort, TaskRepo, TaskVerificationRepo, WorkstreamMetaRow, WorkstreamScheduleRepo,
 } from '../../contracts/ports.js';
 import type { WorkstreamActivityTracker } from './workstream-activity.js';
 import type { WorkstreamService } from './workstream-service.js';
@@ -17,7 +17,8 @@ export interface WorkstreamRuntimeDeps {
   activity?: WorkstreamActivityTracker;
   tasks: TaskDispatchPort;
   taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'> & { getById?: TaskRepo['getById'] };
-  actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'>;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'> & { finish?: ExternalActionRepo['finish']; getById?: ExternalActionRepo['getById'] };
+  verifications?: TaskVerificationRepo;
   monitors: MonitorPlanRepo;
   subscriptions: EventSubscriptionRepo;
   events: EventInboxRepo;

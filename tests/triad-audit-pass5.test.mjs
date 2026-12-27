@@ -52,7 +52,7 @@ function makeWsHarness(ws, opts = {}) {
     activity, eventBus: bus,
   });
   const runtime = new WorkstreamRuntime({
-    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions,
+    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions, verifications: store.verifications,
     monitors: store.monitors, subscriptions: store.subscriptions, events: store.events, proactive,
     schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
     sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
@@ -116,12 +116,15 @@ test('Issue 1 (P0): startup recovery defers cancel until reconcile_readonly succ
       assert.equal(h.store.schedule.getCircuit('auto-pub')?.reason, 'effect_started');
       assert.equal(h.store.tasks.getById(origId).status, 'needs_human_check');
 
-      // Only once reconcile_readonly completes done does original cancel & circuit clear.
+      // Without trusted verification evidence, done MUST NOT cancel original or clear circuit; after user confirmation it settles cleanly.
       h.store.tasks.claim(manual.task);
       const doneAt = new Date().toISOString();
       const doneReceipt = { taskId: manual.task.id, scopeId: 'ws:auto-pub', status: 'done', summary: 'reconciled ok', finishedAt: doneAt };
       h.store.tasks.finish(doneReceipt);
-      h.bus.emit('task.completed', { receipt: doneReceipt });
+      h.runtime.onTaskCompleted(manual.task, doneReceipt);
+      assert.equal(h.store.tasks.getById(origId).status, 'needs_human_check');
+      assert.equal(h.store.schedule.getCircuit('auto-pub')?.reason, 'effect_started');
+      h.runtime.confirmVerification('auto-pub', { taskId: origId, outcome: 'confirmed', note: 'verified live' });
       assert.equal(h.store.tasks.getById(origId).status, 'cancelled');
       assert.equal(h.store.schedule.getCircuit('auto-pub'), null);
     } finally { h.close(); }

@@ -7,12 +7,14 @@ import { WorkstreamNotices } from './workstream-notices.js';
 import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } from './event-router.js';
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import { buildTriggerPayload, isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
-import { assessWorkstreamSafety, canDispatchOverHumanCheck, planManualHumanCheckTrigger } from './workstream-human-check.js';
+import { evaluateWorkstreamExecutionGate, type ReconcileAuthContext } from './workstream-execution-gate.js';
+import { assessWorkstreamSafety, parseWorkstreamTaskMeta, planManualHumanCheckTrigger, readSupersedesTaskId, resolveRootHumanCheckTarget } from './workstream-human-check.js';
 import { clearCircuitOnWorkstreamRecovery, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
-import { commitWorkstreamStep, prepareDoneEffect, prepareFailedEffect, type StepCommitEffect } from './workstream-step-commit.js';
+import { confirmWorkstreamVerification, collectRootActions } from './workstream-verification.js';
+import { commitWorkstreamStep, decideWorkstreamStepSettlement, evaluateRootVerification, type StepCommitEffect } from './workstream-step-commit.js';
 
 export type { WorkstreamRuntimeDeps };
 
@@ -77,7 +79,10 @@ export class WorkstreamRuntime {
           if (ws.waitFor === 'capability') this.triggerStep(ws.slug, { source: 'capability', summary: `新能力 ${ev.summary} 已就绪，继续推进。` });
         }
       }),
-      this.deps.eventBus.on('task.completed', ({ receipt }) => { this.settleCompletedWorkstreamRecovery(receipt); }),
+      this.deps.eventBus.on('task.completed', ({ receipt }) => {
+        if (this.deps.taskRepo?.getById?.(receipt.taskId)?.kind === 'workstream-step') return;
+        this.settleCompletedWorkstreamRecovery(receipt);
+      }),
       this.deps.eventBus.on('task.cancelled', ({ taskId }) => { this.handleTaskCancelled(taskId); }),
     ];
   }
@@ -97,7 +102,8 @@ export class WorkstreamRuntime {
     const recovered = this.deps.taskRepo
       ? recoverInterruptedWorkstreams({
           taskRepo: this.deps.taskRepo, workstreams: this.deps.workstreams, schedule: this.deps.schedule,
-          actionRepo: this.deps.actionRepo, messageRepo: this.deps.messageRepo, eventBus: this.deps.eventBus,
+          actionRepo: this.deps.actionRepo, verifications: this.deps.verifications, schedulerControl: this.deps.schedulerControl,
+          messageRepo: this.deps.messageRepo, eventBus: this.deps.eventBus,
           activity: this.deps.activity, triggerStep: (s, o) => this.triggerStep(s, o),
           onCancelledTask: (id) => this.deps.events?.resolveByTask(id, 'queued', '已清理中断任务，释放事件占用'),
         })
@@ -112,12 +118,8 @@ export class WorkstreamRuntime {
     this.schedule.dispose();
     this.notices.retryChatWrites();
   }
-  wasLoginHandled(loginRequestId: string): boolean {
-    return this.handledLoginIds.has(loginRequestId);
-  }
-  hasLoginWaiter(site: string, scopeId?: string): boolean {
-    return this.deps.workstreams.automaticTargets().some((ws) => matchesLoginWait(ws, site, scopeId));
-  }
+  wasLoginHandled(loginRequestId: string): boolean { return this.handledLoginIds.has(loginRequestId); }
+  hasLoginWaiter(site: string, scopeId?: string): boolean { return this.deps.workstreams.automaticTargets().some((ws) => matchesLoginWait(ws, site, scopeId)); }
 
   handleLoginResolved(site: string, scopeId?: string): boolean {
     if (this.isStopped()) return false;
@@ -137,9 +139,15 @@ export class WorkstreamRuntime {
           carry = { eventIds: queued.map((e) => e.id), events: queued.map((e) => ({ id: e.id, source: e.source, eventType: e.eventType, platform: e.platform, rawEventId: e.rawEventId, businessKey: e.businessKey, title: e.title, summary: e.summary, payload: JSON.parse(e.payloadJson) })) };
         }
       }
+      const circuit = this.deps.schedule.getCircuit(ws.slug);
+      const safety = this.deps.taskRepo ? assessWorkstreamSafety(ws.slug, { activeTasks: this.deps.taskRepo.listActive(), actionRepo: this.deps.actionRepo, circuit }) : null;
+      const needRO = Boolean(safety?.requiresReadOnly);
+      const rootTarget = safety ? resolveRootHumanCheckTarget(safety.loopHumanChecks, safety.allHumanChecks) : undefined;
+      const stopGen = this.deps.schedulerControl?.getControlState().stopGeneration ?? 0;
       const res = this.triggerStep(ws.slug, {
-        source: 'login', summary: `已完成 ${site} 登录，立即继续原工作。`,
-        autonomyLimit: prevAutonomy ? restrictAutonomy(prevAutonomy, ws.autonomy) : ws.autonomy,
+        source: 'login', summary: needRO ? `已完成 ${site} 登录，继续执行只读核验（禁止重复写入或发布）。` : `已完成 ${site} 登录，立即继续原工作。`,
+        autonomyLimit: needRO ? 'manual' : (prevAutonomy ? restrictAutonomy(prevAutonomy, ws.autonomy) : ws.autonomy),
+        ...(needRO ? { recoveryMode: 'reconcile_readonly' as const, ...(rootTarget ? { supersedesTaskId: rootTarget.id } : {}), reconcileAuth: { rootTaskId: rootTarget?.id, initiatedBy: 'login' as const, initiatedControlRevision: ws.controlRevision ?? 1, initiatedWaitFor: ws.waitFor, initiatedStopGeneration: stopGen } } : {}),
         ...(runIndex ? { runIndex } : {}), ...(carry ? { data: carry } : {}),
       });
       if (res.accepted || res.reason === 'already_running') triggered = true;
@@ -150,42 +158,35 @@ export class WorkstreamRuntime {
     if (this.isStopped()) return { accepted: false, reason: 'scheduler_stopped' };
     const ws = this.deps.workstreams.getWorkstream(slug);
     if (!ws) return { accepted: false, reason: 'not_found' };
-    if (ws.status === 'done' || ws.status === 'archived') return { accepted: false, reason: 'closed' };
-    if (ws.status !== 'active') return { accepted: false, reason: 'not_active' };
     const humanInitiated = opts.source === 'user' && opts.actor === 'user';
     const circuit = this.deps.schedule.getCircuit(ws.slug);
     const manualPlan = humanInitiated && this.deps.taskRepo ? planManualHumanCheckTrigger(this.deps.taskRepo, this.deps.actionRepo, ws.slug, opts, circuit) : { hasHumanCheck: false, needsReadOnly: false, opts };
     const effectiveOpts = manualPlan.opts;
-    const reconcileRecovery = effectiveOpts.recoveryMode === 'reconcile_readonly';
-    const reconcileRetry = reconcileRecovery && effectiveOpts.source === 'retry';
-    if (!humanInitiated && !reconcileRetry && ws.autonomy === 'manual') return { accepted: false, reason: 'manual_mode' };
-    const webhookRecovery = effectiveOpts.source === 'webhook' && circuit?.reason === 'transient';
-    const halfOpenRecovery = effectiveOpts.source === 'half_open' && circuit?.reason === 'transient';
-    if (!humanInitiated && !reconcileRetry && (ws.waitFor === 'user' || ((circuit || ws.waitFor === 'circuit_open') && !webhookRecovery && !halfOpenRecovery && !reconcileRecovery))) return { accepted: false, reason: 'waiting_user' };
-    const safety = this.deps.taskRepo ? assessWorkstreamSafety(ws.slug, { activeTasks: this.deps.taskRepo.listActive(), actionRepo: this.deps.actionRepo, circuit }) : null;
-    if (reconcileRetry && safety && effectiveOpts.supersedesTaskId && !safety.allHumanChecks.some((t) => t.id === effectiveOpts.supersedesTaskId) && !safety.requiresReadOnly) return { accepted: false, reason: 'duplicate_event' };
-    const allowOverHumanCheck = Boolean((humanInitiated && manualPlan.hasHumanCheck) || reconcileRecovery || (effectiveOpts.supersedesTaskId && safety && !safety.requiresReadOnly && safety.allHumanChecks.some((t) => t.id === effectiveOpts.supersedesTaskId)));
-    if (ws.activeRunCount && !canDispatchOverHumanCheck(this.deps.taskRepo, ws, allowOverHumanCheck)) return { accepted: false, reason: 'already_running' };
+    const stopState = this.deps.schedulerControl?.getControlState();
+    const gate = evaluateWorkstreamExecutionGate({ stage: 'dispatch', ws: { slug: ws.slug, status: ws.status, autonomy: ws.autonomy, currentWaitFor: ws.waitFor, controlRevision: ws.controlRevision, activeRunCount: ws.activeRunCount }, source: effectiveOpts.source, actor: effectiveOpts.actor, recoveryMode: effectiveOpts.recoveryMode, autonomyLimit: effectiveOpts.autonomyLimit, supersedesTaskId: effectiveOpts.supersedesTaskId, reconcileAuth: effectiveOpts.reconcileAuth, circuit, stopState, activeTasks: this.deps.taskRepo?.listActive(), actionRepo: this.deps.actionRepo });
+    if (gate.status !== 'allow') return { accepted: false, reason: gate.reason };
     const evData = (effectiveOpts.data as { eventIds?: unknown } | undefined)?.eventIds;
     if (Array.isArray(evData) && !effectiveOpts.recoveryMode && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) return { accepted: false, reason: 'duplicate_event' };
-    const summary = effectiveOpts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
-    const autonomy = restrictAutonomy(effectiveOpts.autonomyLimit ?? ws.autonomy, ws.autonomy);
+    const reconcileAuth: ReconcileAuthContext | undefined = effectiveOpts.reconcileAuth ?? (gate.reconcileRecovery ? { rootTaskId: effectiveOpts.supersedesTaskId, initiatedBy: humanInitiated ? 'user' : effectiveOpts.source === 'login' ? 'login' : 'system', initiatedControlRevision: ws.controlRevision ?? 1, initiatedWaitFor: ws.waitFor, initiatedStopGeneration: stopState?.stopGeneration ?? 0 } : undefined);
+    const dispatchOpts: WorkstreamTriggerOptions = { ...effectiveOpts, ...(reconcileAuth ? { reconcileAuth } : {}) };
+    const summary = dispatchOpts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
     const { task, deduplicated } = this.deps.tasks.dispatchTask({
       kind: 'workstream-step', title: `[${ws.title}] ${summary.slice(0, 48)}`, queueProfile: 'workspace', project: ws.slug,
-      sideEffect: reconcileRecovery ? false : autonomy !== 'manual', skillIds: ws.skills.map((s) => s.id),
-      forceRerun: !effectiveOpts.idempotencyKey, idempotencyKey: effectiveOpts.idempotencyKey, payload: buildTriggerPayload(ws, effectiveOpts, autonomy, summary),
-    }, effectiveOpts.modelChoice, {
-      origin: humanInitiated ? 'user_workstream' : effectiveOpts.source === 'monitor' ? 'event_router' : effectiveOpts.recoveryMode ? 'recovery' : 'workstream_schedule',
-    });
+      sideEffect: gate.readOnly ? false : gate.effectiveAutonomy !== 'manual', skillIds: ws.skills.map((s) => s.id),
+      forceRerun: !dispatchOpts.idempotencyKey, idempotencyKey: dispatchOpts.idempotencyKey, payload: buildTriggerPayload(ws, dispatchOpts, gate.effectiveAutonomy, summary),
+    }, dispatchOpts.modelChoice, { origin: humanInitiated ? 'user_workstream' : dispatchOpts.source === 'monitor' ? 'event_router' : dispatchOpts.recoveryMode ? 'recovery' : 'workstream_schedule' });
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
     this.monitorBridge.router?.onTaskDispatched(task);
-    const preserveWait = reconcileRecovery || manualPlan.hasHumanCheck || manualPlan.needsReadOnly;
+    const preserveWait = gate.reconcileRecovery || manualPlan.hasHumanCheck || manualPlan.needsReadOnly;
     if (!preserveWait && (ws.waitFor || ws.waitReason)) transitionWorkstreamWait(this.deps.workstreams, ws.slug, { type: 'trigger_started', hasWakeup: Boolean(ws.nextWakeup) });
-    if (effectiveOpts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
-    if (effectiveOpts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
+    if (dispatchOpts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
+    if (dispatchOpts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
     if (circuit && !preserveWait) this.deps.schedule.clearCircuit(ws.slug);
-    this.deps.activity?.recordTrigger(ws.slug, effectiveOpts.source, summary, task.id);
+    this.deps.activity?.recordTrigger(ws.slug, dispatchOpts.source, summary, task.id);
     return { accepted: true, task };
+  }
+  confirmVerification(slug: string, input: { taskId?: string; operationKey?: string; actionId?: string; outcome: 'confirmed' | 'failed_safe'; actor?: string; note?: string }) {
+    return confirmWorkstreamVerification(this.deps, slug, input);
   }
 
   ingestEvent(slug: string, input: { eventId?: string; summary: string; payload?: unknown }): { accepted: boolean; deduplicated?: boolean; reason?: string; task?: TaskRecord } {
@@ -248,47 +249,45 @@ export class WorkstreamRuntime {
   onTaskCompleted(task: TaskRecord, receipt: TaskReceipt, rawOutput?: string): void {
     const { slug, burstTurn, retryCount, autonomy } = readStep(task.payloadJson);
     if (!slug || !this.deps.schedule.canApplyStep(slug, task.id)) return;
-    if (receipt.status === 'done') clearCircuitOnWorkstreamRecovery(receipt, this.deps);
-    const current = this.deps.workstreams.getWorkstream(slug);
-    if (!current) return;
-    const plan = this.monitorBridge.router?.planTaskCompletion(task, receipt, rawOutput);
-    const carryData = plan?.carryData ?? extractCarryEventData(task.payloadJson, plan?.retryEventIds);
-    const runIndex = readStepRunIndex(task.payloadJson);
-    if (['done', 'archived'].includes(current.status)) { this.commitStep(task.id, slug, plan); return; }
-    const reconcile = isReconcileTask(task) && receipt.status === 'done' && current.autonomy !== 'manual';
-    const ws = { ...current, autonomy: reconcile ? current.autonomy : restrictAutonomy(autonomy, current.autonomy) };
-    if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && (task.effectStarted || isReconcileTask(task)))) {
-      this.commitStep(task.id, slug, plan);
-      return;
-    }
-    if (current.status === 'paused' && parseWorkstreamNextAction(rawOutput ?? '')?.action !== 'continue') {
-      this.commitStep(task.id, slug, plan);
-      return;
-    }
-    const effect = receipt.status === 'done'
-      ? prepareDoneEffect(this.deps, ws, burstTurn, retryCount, rawOutput ?? '', receipt, { retryBaseMs: this.retryBaseMs, defaultWakeFallbackMs: this.defaultWakeFallbackMs, carryData, runIndex })
-      : receipt.status === 'failed'
-        ? prepareFailedEffect(this.deps, ws, task, receipt, receipt.summary, burstTurn, retryCount, { retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, carryData, runIndex })
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const current = this.deps.workstreams.getWorkstream(slug);
+      if (!current) return;
+      const plan = this.monitorBridge.router?.planTaskCompletion(task, receipt, rawOutput);
+      const carryData = plan?.carryData ?? extractCarryEventData(task.payloadJson, plan?.retryEventIds);
+      const runIndex = readStepRunIndex(task.payloadJson);
+      if (['done', 'archived'].includes(current.status)) { this.commitStep(task.id, slug, plan); return; }
+      const meta = parseWorkstreamTaskMeta(task);
+      const activeTasks = this.deps.taskRepo?.listActive() ?? current.recentRuns;
+      const circuit = this.deps.schedule.getCircuit(slug);
+      const rootId = meta.supersedesTaskId ?? readSupersedesTaskId(task);
+      const rootTask = rootId ? (this.deps.taskRepo?.getById?.(rootId) ?? activeTasks.find((t) => t.id === rootId) ?? null) : null;
+      const rootActions = collectRootActions(rootTask, this.deps.actionRepo);
+      const scopePending = this.deps.actionRepo?.listRecent({ scopeId: `ws:${slug}`, statuses: ['reserved', 'uncertain'], limit: 100 }).filter((a) => a.scopeId === `ws:${slug}`) ?? [];
+      const taskVers = rootTask && this.deps.verifications ? this.deps.verifications.listByTask(rootTask.id) : [];
+      const verification = evaluateRootVerification({ rootTask, rootActions, scopePendingActions: scopePending, taskVerifications: taskVers, circuit });
+      const otherHumanCheckCount = activeTasks.filter((t) => t.status === 'needs_human_check' && t.scopeId === `ws:${slug}` && t.id !== rootTask?.id && !parseWorkstreamTaskMeta(t).isReadOnlyReconcile).length;
+      const roSettled = isReconcileTask(task) && verification.canSettleRoot && receipt.status === 'done' && current.autonomy !== 'manual';
+      const ws = { ...current, autonomy: roSettled ? current.autonomy : restrictAutonomy(autonomy, current.autonomy) };
+      if (ws.autonomy === 'manual' && !(isReconcileTask(task) || verification.requiresVerification || (receipt.status === 'failed' && task.effectStarted))) { this.commitStep(task.id, slug, plan); return; }
+      if (current.status === 'paused' && parseWorkstreamNextAction(rawOutput ?? '')?.action !== 'continue') { this.commitStep(task.id, slug, plan); return; }
+      const effect: StepCommitEffect = (receipt.status === 'done' || receipt.status === 'failed')
+        ? { ...decideWorkstreamStepSettlement({ ws, task, rootTask, receipt, rawOutput: rawOutput ?? '', burstTurn, retryCount, verification, pendingActions: scopePending, circuit, otherHumanCheckCount, retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, defaultWakeFallbackMs: this.defaultWakeFallbackMs, carryData, runIndex, reconcileAuth: meta.reconcileAuth, failoverModel: this.deps.failoverModel }), expectedControlRevision: current.controlRevision }
         : {};
-    const mustCommitFailureSafety = receipt.status === 'failed' && (
-      isReconcileTask(task)
-      || Boolean(effect.circuit)
-      || effect.enqueue?.options.recoveryMode === 'reconcile_readonly'
-    );
-    const normWait = (s?: string) => (s ?? '').trim().replace(/[\r\n]+/g, ' ');
-    if (current.waitFor === 'user' && !mustCommitFailureSafety && (!effect.patch || normWait(current.waitReason) !== normWait(effect.patch.waitReason))) {
-      this.commitStep(task.id, slug, plan);
+      const mustCommitSafety = receipt.status === 'failed' || (verification.requiresVerification && !verification.canSettleRoot) || Boolean(effect.settleHumanCheckTasks) || Boolean(effect.clearCircuitSlug);
+      const normWait = (s?: string) => (s ?? '').trim().replace(/[\r\n]+/g, ' ');
+      if (current.waitFor === 'user' && !mustCommitSafety && (!effect.patch || normWait(current.waitReason) !== normWait(effect.patch.waitReason))) { this.commitStep(task.id, slug, plan); return; }
+      const committed = this.commitStep(task.id, ws.slug, plan, effect);
+      if (committed === 'conflict') continue;
+      if (!committed) return;
+      if (effect.activity) this.deps.activity?.recordRecovery(ws.slug, effect.activity.text, effect.activity.level, task.id);
+      if (!this.isStopped()) {
+        if (effect.enqueue) this.schedule.wake();
+        if (plan?.shouldFlush && plan.slug) this.monitorBridge.router?.flushWorkstream(plan.slug);
+      }
       return;
-    }
-    if (!this.commitStep(task.id, ws.slug, plan, effect)) return;
-    if (effect.activity) this.deps.activity?.recordRecovery(ws.slug, effect.activity.text, effect.activity.level, task.id);
-    if (!this.isStopped()) {
-      if (effect.enqueue) this.schedule.wake();
-      if (plan?.shouldFlush && plan.slug) this.monitorBridge.router?.flushWorkstream(plan.slug);
     }
   }
-
-  private commitStep(taskId: string, slug: string, plan?: EventSettlementPlan, effect?: StepCommitEffect): boolean {
+  private commitStep(taskId: string, slug: string, plan?: EventSettlementPlan, effect?: StepCommitEffect): boolean | 'conflict' {
     return commitWorkstreamStep(this.deps, this.notices, this.isStopped(), taskId, slug, plan, effect);
   }
   private trackHandledLogin(id: string): void {

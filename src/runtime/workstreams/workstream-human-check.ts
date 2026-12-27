@@ -2,6 +2,7 @@ import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import type { ExternalActionRecord, ExternalActionRepo } from '../../contracts/external-action-types.js';
 import type { TaskRepo } from '../../contracts/ports.js';
 import type { TaskRecord } from '../../contracts/types.js';
+import type { ReconcileAuthContext } from '../../contracts/workstream-types.js';
 import { readStep } from './workstream-protocol.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 import { collectLiveTaskIds, partitionPendingActions } from './workstream-state-machine.js';
@@ -14,6 +15,8 @@ export interface ParsedWorkstreamTaskMeta {
   recoveryMode?: string;
   triggerSource?: string;
   supersedesTaskId?: string;
+  parentTaskId?: string;
+  reconcileAuth?: ReconcileAuthContext;
   runIndex?: number;
   originScopeId?: string;
   isReadOnlyReconcile: boolean;
@@ -41,6 +44,9 @@ export function parseWorkstreamTaskMeta(
   const rawSup = typeof parsed.supersedesTaskId === 'string'
     ? parsed.supersedesTaskId
     : (typeof trigger?.supersedesTaskId === 'string' ? trigger.supersedesTaskId : undefined);
+  const rawParent = typeof parsed.parentTaskId === 'string' ? parsed.parentTaskId.trim() : undefined;
+  const rawAuth = parsed.reconcileAuth && typeof parsed.reconcileAuth === 'object' && !Array.isArray(parsed.reconcileAuth)
+    ? parsed.reconcileAuth as ReconcileAuthContext : undefined;
   const rawOrigin = typeof parsed._originScopeId === 'string' ? parsed._originScopeId.trim() : undefined;
   const isReadOnlyReconcile = task.kind === 'workstream-reconcile'
     || task.capabilityCeiling?.readOnly === true
@@ -54,6 +60,8 @@ export function parseWorkstreamTaskMeta(
     recoveryMode,
     triggerSource,
     supersedesTaskId: rawSup?.trim() || undefined,
+    parentTaskId: rawParent || undefined,
+    reconcileAuth: rawAuth,
     runIndex: typeof parsed.runIndex === 'number' && Number.isFinite(parsed.runIndex) ? parsed.runIndex : undefined,
     originScopeId: rawOrigin || undefined,
     isReadOnlyReconcile,
@@ -94,7 +102,9 @@ export function assessWorkstreamSafety(
   },
 ): WorkstreamSafetyAssessment {
   const allSlugTasks = opts.activeTasks.filter((t) =>
-    (readStep(t.payloadJson).slug || parseWorkstreamScopeSlug(t.scopeId)) === slug
+    t.kind !== 'system-sandbox'
+    && (!opts.excludeTaskId || t.id !== opts.excludeTaskId)
+    && (readStep(t.payloadJson).slug || parseWorkstreamScopeSlug(t.scopeId)) === slug
   );
   const liveTasks = allSlugTasks.filter((t) =>
     t.status === 'queued' || t.status === 'running' || t.status === 'waiting_approval'

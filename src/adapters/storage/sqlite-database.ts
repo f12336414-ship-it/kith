@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   ApprovalRepo, ArchivePort, ArtifactStorePort, DiscoveryRepo, EvolutionRepo, EventInboxRepo, EventSubscriptionRepo,
   ExternalActionRepo, MaintenancePort, MemoryIndexRepo, MessageRepo, MissionRepo, MonitorPlanRepo, ProactiveRepo,
-  ResourceLockRepo, SchedulerControlRepo, TaskRepo, UsageRepo, WorkstreamRepo, WorkstreamScheduleRepo,
+  ResourceLockRepo, SchedulerControlRepo, TaskRepo, TaskVerificationRepo, UsageRepo, WorkstreamRepo, WorkstreamScheduleRepo,
 } from '../../contracts/ports.js';
 import type { LocalExecutionConstraintRepo, MemoryOutboxRepo } from '../../contracts/memory-service-ports.js';
 import { SqliteArchive } from './sqlite-archive.js';
@@ -24,6 +24,7 @@ import { SqliteProactiveStore } from './sqlite-proactive-store.js';
 import { SqliteRuntimeStore } from './sqlite-runtime-store.js';
 import { SqliteSchedulerControlStore } from './sqlite-scheduler-control.js';
 import { SqliteTaskStore } from './sqlite-task-store.js';
+import { SqliteVerificationStore } from './sqlite-verification-store.js';
 import { SqlitePermissionJournal } from './sqlite-permission-journal.js';
 import { SqliteUsageStore } from './sqlite-usage-store.js';
 import { SqliteWorkstreamSchedule } from './sqlite-workstream-schedule.js';
@@ -38,6 +39,7 @@ export interface SqliteStorageBundle {
   approvals: ApprovalRepo;
   journal: SqlitePermissionJournal;
   actions: ExternalActionRepo;
+  verifications: TaskVerificationRepo;
   locks: ResourceLockRepo;
   proactive: ProactiveRepo;
   evolution: EvolutionRepo;
@@ -133,6 +135,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     usage: new SqliteUsageStore(db),
     approvals: runtimeStore, journal,
     actions: new SqliteActionStore(db),
+    verifications: new SqliteVerificationStore(db),
     locks: runtimeStore,
     proactive: new SqliteProactiveStore(db),
     evolution: new SqliteEvolutionStore(db),

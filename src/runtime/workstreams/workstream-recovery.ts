@@ -246,14 +246,8 @@ export function pendingScopeActions(
     .filter((a) => a.scopeId === scopeId && (a.status === 'reserved' || a.status === 'uncertain'));
   return partitionPendingActions(raw, collectLiveTaskIds(liveTasks, scopeId, excludeTaskId)).unresolvedActions;
 }
-
-export function isHalfOpenTask(task: TaskRecord): boolean {
-  return parseWorkstreamTaskMeta(task).isHalfOpen;
-}
-
-export function isReconcileTask(task: TaskRecord): boolean {
-  return parseWorkstreamTaskMeta(task).isReadOnlyReconcile;
-}
+export function isHalfOpenTask(task: TaskRecord): boolean { return parseWorkstreamTaskMeta(task).isHalfOpen; }
+export function isReconcileTask(task: TaskRecord): boolean { return parseWorkstreamTaskMeta(task).isReadOnlyReconcile; }
 
 export function buildTriggerPayload(
   ws: WorkstreamRecord, opts: WorkstreamTriggerOptions, autonomy: WorkstreamAutonomy, summary: string
@@ -263,6 +257,8 @@ export function buildTriggerPayload(
     burstTurn: opts.burstTurn ?? 0, retryCount: opts.retryCount ?? 0, artifactDir: ws.artifactDir,
     ...(opts.runIndex ? { runIndex: opts.runIndex } : {}),
     ...(opts.supersedesTaskId ? { supersedesTaskId: opts.supersedesTaskId } : {}),
+    ...(opts.parentTaskId ? { parentTaskId: opts.parentTaskId } : {}),
+    ...(opts.reconcileAuth ? { reconcileAuth: opts.reconcileAuth } : {}),
     ...(opts.targetPlatforms?.length ? { targetPlatforms: opts.targetPlatforms } : {}),
     ...(opts.recoveryMode ? { recoveryMode: opts.recoveryMode } : {}),
     ...(opts.halfOpenAttempt ? { halfOpenAttempt: opts.halfOpenAttempt } : {}),

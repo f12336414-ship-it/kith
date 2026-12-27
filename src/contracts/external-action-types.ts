@@ -75,3 +75,25 @@ export interface ExternalActionRepo {
   markTaskReservedUncertain(taskId: string, note: string): ExternalActionRecord[];
   markAllReservedUncertain(note: string): ExternalActionRecord[];
 }
+
+export type TaskVerificationStatus = 'pending' | 'confirmed' | 'failed_safe';
+export type TaskVerificationEvidenceSource = 'runtime' | 'adapter' | 'verified_readonly' | 'user_reconcile';
+
+export interface TaskVerificationRecord {
+  taskId: string;
+  operationKey: string;
+  scopeId: string;
+  status: TaskVerificationStatus;
+  evidenceSource: TaskVerificationEvidenceSource;
+  evidenceRef?: string;
+  verifiedBy?: string;
+  note?: string;
+  verifiedAt?: string;
+  updatedAt: string;
+}
+
+export interface TaskVerificationRepo {
+  upsert(record: Omit<TaskVerificationRecord, 'updatedAt'>): TaskVerificationRecord;
+  listByTask(taskId: string): TaskVerificationRecord[];
+  listPendingByScope(scopeId: string): TaskVerificationRecord[];
+}

@@ -10,12 +10,11 @@ import { applyMemoryV20Migration } from './sqlite-v20-schema.js';
 import { applyMemoryV22Migration } from './sqlite-v22-schema.js';
 import { applyMemoryV23Migration } from './sqlite-v23-schema.js';
 import { applyMemoryV24Migration, applyMemoryV25Migration } from './sqlite-v24-schema.js';
-
+import { applyReliabilityV26Migration } from './sqlite-v26-schema.js';
 interface MigrationContext {
   projectSlug: (name: string) => string;
   readArtifact?: (path: string) => string | null;
 }
-
 interface SqliteMigration {
   version: number;
   name: string;
@@ -89,7 +88,7 @@ const MIGRATIONS: SqliteMigration[] = [
       const setScope = db.prepare('UPDATE tasks SET scope_id = ? WHERE id = ?');
       const link = db.prepare('INSERT OR IGNORE INTO workstream_runs VALUES (?, ?, ?)');
       const clear = db.prepare('DELETE FROM workstream_runs WHERE task_id = ?');
-      const rows = db.prepare(`SELECT id, created_at, CASE WHEN json_valid(payload_json)
+    const rows = db.prepare(`SELECT id, created_at, CASE WHEN json_valid(payload_json)
         THEN json_extract(payload_json,'$.project') END AS project,
         (SELECT workstream_slug FROM workstream_runs WHERE task_id = tasks.id ORDER BY created_at, rowid LIMIT 1) AS slug FROM tasks`);
       for (const row of rows.all()) {
@@ -270,6 +269,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 23, name: 'memory_reconcile_state_and_acked_tracking', apply(db) { applyMemoryV23Migration(db); } },
   { version: 24, name: 'task_execution_lineage', apply(db) { applyMemoryV24Migration(db); } },
   { version: 25, name: 'memory_reconcile_check_pending', apply(db) { applyMemoryV25Migration(db); } },
+  { version: 26, name: 'task_verifications_reliability_v26', apply(db) { applyReliabilityV26Migration(db); } },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

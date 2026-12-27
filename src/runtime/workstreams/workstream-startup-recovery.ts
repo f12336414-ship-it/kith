@@ -1,6 +1,6 @@
 import { parseWorkstreamScopeSlug, workstreamScopeId } from '../../contracts/context-types.js';
 import type { EventBusPort } from '../../contracts/events.js';
-import type { EventInboxRepo, ExternalActionRepo, MessageRepo, TaskRepo, WorkstreamScheduleRepo } from '../../contracts/ports.js';
+import type { EventInboxRepo, ExternalActionRepo, MessageRepo, SchedulerControlRepo, TaskRepo, TaskVerificationRepo, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
 import type { WorkstreamRecord } from '../../contracts/workstream-types.js';
 import { parseFrontmatter } from '../../domain/memory/frontmatter.js';
@@ -19,6 +19,7 @@ import {
   readSupersedesTaskId,
   resolveRootHumanCheckTarget,
 } from './workstream-human-check.js';
+import { evaluateRootVerification } from './workstream-verification.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 
 function readOriginScopeId(task: TaskRecord): string | undefined {
@@ -58,7 +59,8 @@ export function clearCircuitOnWorkstreamRecovery(
   deps: {
     workstreams: WorkstreamService;
     schedule: WorkstreamScheduleRepo;
-    actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+    actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'>;
+    verifications?: TaskVerificationRepo;
     taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'> & { getById?: TaskRepo['getById'] };
     events?: Pick<EventInboxRepo, 'resolveByTask'>;
     messageRepo?: Pick<MessageRepo, 'append' | 'getById'>;
@@ -73,6 +75,13 @@ export function clearCircuitOnWorkstreamRecovery(
   const activeTasks = deps.taskRepo?.listActive() ?? ws?.recentRuns;
   if (!ws || ws.status !== 'active' || pendingScopeActions(deps.actionRepo, slug, activeTasks, receipt.taskId).length > 0) return false;
   const task = deps.taskRepo?.getById?.(receipt.taskId);
+  const targetId = task ? readSupersedesTaskId(task) : undefined;
+  const targetTask = targetId ? deps.taskRepo?.getById?.(targetId) : undefined;
+  const scopePending = pendingScopeActions(deps.actionRepo, slug, activeTasks, receipt.taskId);
+  const rootActions = targetTask && deps.actionRepo?.listByTask ? deps.actionRepo.listByTask(targetTask.id) : [];
+  const taskVers = targetTask && deps.verifications ? deps.verifications.listByTask(targetTask.id) : [];
+  const ver = evaluateRootVerification({ rootTask: targetTask, rootActions, scopePendingActions: scopePending, taskVerifications: taskVers, circuit });
+  if (!ver.canSettleRoot) return false;
   const isUserTask = Boolean(task && task.kind !== 'workstream-step' && task.kind !== 'system-sandbox');
   let recovered = false;
   if (circuit || ws.waitFor === 'circuit_open') {
@@ -83,13 +92,11 @@ export function clearCircuitOnWorkstreamRecovery(
     recovered = true;
   }
   if (task && deps.taskRepo) {
-    const targetId = readSupersedesTaskId(task);
     const cancelledCount = targetId
-      ? clearSupersededHumanCheckTasks(deps.taskRepo, slug, [targetId], '后续接替任务已完成，已收口原中断任务。',
-          (id) => deps.events?.resolveByTask(id, 'queued', '后续任务已完成，释放事件占用'))
+      ? clearSupersededHumanCheckTasks(deps.taskRepo, slug, [targetId], '后续接替任务已完成并核验，已收口原中断任务。',
+          ver.status === 'failed_safe' ? (id) => deps.events?.resolveByTask(id, 'queued', '核验确认未生效，释放事件占用') : undefined)
       : 0;
     if (cancelledCount > 0) {
-      const targetTask = deps.taskRepo.getById?.(targetId!);
       if (targetTask) notifyCrossScopeSuperseded(deps, ws, task, [targetTask]);
       recovered = true;
     }
@@ -129,7 +136,9 @@ export function recoverInterruptedWorkstreams(deps: {
   taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>;
   workstreams: WorkstreamService;
   schedule: WorkstreamScheduleRepo;
-  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'>;
+  verifications?: TaskVerificationRepo;
+  schedulerControl?: SchedulerControlRepo;
   messageRepo?: Pick<MessageRepo, 'append' | 'getById'>;
   eventBus?: Pick<EventBusPort, 'emit'>;
   activity?: WorkstreamActivityTracker;
@@ -154,7 +163,16 @@ export function recoverInterruptedWorkstreams(deps: {
     const latest = ws?.recentRuns[0];
     if (!ws || ws.status !== 'active' || ws.activeRunCount || latest?.status !== 'done') continue;
     if (latest.receipt?.platformIssues?.length || (circuit && latest.id === circuit.taskId)) continue;
-    if (pendingScopeActions(deps.actionRepo, ws.slug, activeTasks).length > 0) continue;
+    const scopePending = pendingScopeActions(deps.actionRepo, ws.slug, activeTasks);
+    if (scopePending.length > 0) continue;
+    const loopVer = evaluateRootVerification({
+      rootTask: ws.recentRuns.find((r) => r.id === readSupersedesTaskId(latest)) ?? null,
+      rootActions: readSupersedesTaskId(latest) && deps.actionRepo?.listByTask ? deps.actionRepo.listByTask(readSupersedesTaskId(latest)!) : [],
+      scopePendingActions: scopePending,
+      taskVerifications: readSupersedesTaskId(latest) && deps.verifications ? deps.verifications.listByTask(readSupersedesTaskId(latest)!) : [],
+      circuit,
+    });
+    if (!loopVer.canSettleRoot) continue;
     if (circuit) deps.schedule.clearCircuit(ws.slug);
     transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'circuit_cleared', ws });
     deps.activity?.recordRecovery(ws.slug, '启动核对发现工位最新任务已成功完成，自动解除历史熔断', 'ok', latest.id);
@@ -171,7 +189,13 @@ export function recoverInterruptedWorkstreams(deps: {
       const targetId = readSupersedesTaskId(run);
       const targetTask = targetId ? staleList.find((t) => t.id === targetId) : undefined;
       if (!targetId || !targetTask) continue;
-      const count = clearSupersededHumanCheckTasks(deps.taskRepo, ws.slug, [targetId], '启动核对发现显式接替任务已完成，已收口原中断任务。', deps.onCancelledTask);
+      const tVer = evaluateRootVerification({
+        rootTask: targetTask,
+        rootActions: deps.actionRepo?.listByTask ? deps.actionRepo.listByTask(targetTask.id) : [],
+        taskVerifications: deps.verifications ? deps.verifications.listByTask(targetTask.id) : [],
+      });
+      if (!tVer.canSettleRoot) continue;
+      const count = clearSupersededHumanCheckTasks(deps.taskRepo, ws.slug, [targetId], '启动核对发现显式接替任务已完成并核验，已收口原中断任务。', tVer.status === 'failed_safe' ? deps.onCancelledTask : undefined);
       if (count > 0) {
         notifyCrossScopeSuperseded(deps, ws, run, [targetTask]);
         staleList = staleList.filter((t) => t.id !== targetId);
@@ -221,10 +245,21 @@ export function recoverInterruptedWorkstreams(deps: {
       const prevRunIndex = readStepRunIndex(latest.payloadJson);
       const prevCarry = extractCarryEventData(latest.payloadJson);
       const ckpt = readCheckpointDetail(latest);
-      const baseOpts = {
+      const stopGen = deps.schedulerControl?.getControlState().stopGeneration ?? 0;
+      const baseOpts: Omit<WorkstreamTriggerOptions, 'summary'> = {
         source: 'continue' as const,
         autonomyLimit: needReadOnly ? 'manual' as const : restrictAutonomy(latestMeta.autonomy, ws.autonomy),
         supersedesTaskId: target.id,
+        parentTaskId: latest.id,
+        ...(needReadOnly ? {
+          reconcileAuth: {
+            rootTaskId: target.id,
+            initiatedBy: 'startup' as const,
+            initiatedControlRevision: ws.controlRevision ?? 1,
+            initiatedWaitFor: ws.waitFor,
+            initiatedStopGeneration: stopGen,
+          },
+        } : {}),
         ...(prevRunIndex ? { runIndex: prevRunIndex } : {}), ...(prevCarry ? { data: prevCarry } : {}),
       };
       const refText = `${readPrevSummary(latest)}${ckpt ? `；检查点：${ckpt}` : ''}`;

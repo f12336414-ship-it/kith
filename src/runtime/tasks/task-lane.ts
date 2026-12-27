@@ -1,5 +1,5 @@
 import { SystemSandbox, type SystemSandboxRun } from './system-sandbox.js';
-import type { ApprovalRepo, NotifierPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, SchedulerControlRepo, SchedulerControlState, TaskRepo, TaskCancellation } from '../../contracts/ports.js';
+import type { ApprovalRepo, ExternalActionRepo, NotifierPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, SchedulerControlRepo, SchedulerControlState, TaskRepo, TaskCancellation, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 import type { ApprovalRecord } from '../../contracts/runtime-types.js';
 import type { TaskQueueProfile, PlatformStep, TaskReceipt, TaskRecord } from '../../contracts/types.js';
 import { redactSecrets } from '../../kernel/dlp.js';
@@ -16,6 +16,8 @@ interface TaskLaneDeps extends WorkerServices {
   admission?: (task: TaskRecord, active: Iterable<{ task: TaskRecord }>) => 'ready' | 'wait' | 'review';
   taskRepo: TaskRepo;
   approvalRepo: ApprovalRepo;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  scheduleRepo?: Pick<WorkstreamScheduleRepo, 'getCircuit'>;
   schedulerControl?: SchedulerControlRepo;
   locks: ResourceLockManager;
   sandbox: SandboxPort;

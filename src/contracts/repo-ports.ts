@@ -1,4 +1,5 @@
 import type { MemoryDelegationLineage } from './memory-delegation-types.js';
+import type { TaskVerificationRecord } from './external-action-types.js';
 import type { EventResolutionOp } from './monitoring-types.js';
 import type { ScopeContextState } from './context-types.js';
 import type { ConnectionUsageStats } from './model-types.js';
@@ -259,6 +260,14 @@ export interface PendingWorkAction {
 
 export interface StepSettlementCommit {
   taskId: string;
+  expectedControlRevision?: number;
+  settleHumanCheckTasks?: {
+    slug: string;
+    taskIds: string[];
+    reason: string;
+    releaseEventTaskIds?: string[];
+  };
+  recordVerifications?: Array<Omit<TaskVerificationRecord, 'updatedAt'>>;
   eventOps?: EventResolutionOp[];
   enqueue?: { action: PendingWorkAction; source: string };
   openCircuit?: { slug: string; taskId: string; reason: CircuitReason };
@@ -278,7 +287,7 @@ export interface WorkstreamScheduleRepo {
   canApplyStep(slug: string, id: string): boolean;
   markStepApplied(id: string): void;
   enqueueAction(action: PendingWorkAction, source: string): void;
-  commitStepSettlement?(input: StepSettlementCommit): boolean | void;
+  commitStepSettlement?(input: StepSettlementCommit): boolean | 'conflict' | void;
   pendingActions(): PendingWorkAction[];
   finishAction(slug: string, key: string): void;
   cancelActions(slug?: string, source?: string): void;

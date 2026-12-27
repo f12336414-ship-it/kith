@@ -45,7 +45,7 @@ function makeHarness(ws) {
     activity, eventBus: bus,
   });
   const runtime = new WorkstreamRuntime({
-    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions,
+    workspaceDir: ws, workstreams, activity, tasks, taskRepo: store.tasks, actionRepo: store.actions, verifications: store.verifications,
     monitors: store.monitors, subscriptions: store.subscriptions, events: store.events, proactive,
     schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
     sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
@@ -234,6 +234,8 @@ test('6. replayed done completion via TaskCompletionCoordinator.drain settles su
         payload: { project: 'rp-ops', autonomy: 'manual', recoveryMode: 'reconcile_readonly', supersedesTaskId: oldTask.id, trigger: { source: 'user', summary: 'reconcile' } },
       }, undefined, { origin: 'user_workstream' });
       h.store.tasks.claim(repTask);
+      // Record trusted verification evidence before replaying done completion.
+      h.store.verifications.upsert({ taskId: oldTask.id, operationKey: '__task__', scopeId: 'ws:rp-ops', status: 'confirmed', evidenceSource: 'verified_readonly', verifiedAt: new Date().toISOString() });
       const doneReceipt = { taskId: repTask.id, scopeId: 'ws:rp-ops', status: 'done', summary: 'reconciled', finishedAt: new Date().toISOString() };
       // Persist receipt directly without emitting task.completed to simulate crash before delivery ack.
       h.store.tasks.finish(doneReceipt);

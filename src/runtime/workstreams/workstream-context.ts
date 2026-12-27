@@ -2,7 +2,8 @@ import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import type { WorkstreamAutonomy } from '../../contracts/workstream-types.js';
 import { platformName } from './platform-catalog.js';
 import { buildWorkstreamWorkerPrompt, inferWorkstreamMcpTags } from './workstream-protocol.js';
-import type { MessageRepo, ProjectMemoryPort, WorkstreamMetaRow } from '../../contracts/ports.js';
+import { evaluateWorkstreamExecutionGate, type ReconcileAuthContext } from './workstream-execution-gate.js';
+import type { ExternalActionRepo, MessageRepo, ProjectMemoryPort, SchedulerControlRepo, TaskRepo, WorkstreamMetaRow, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 import type { TaskRecord } from '../../contracts/types.js';
 
 export interface WorkstreamContext extends WorkstreamMetaRow {
@@ -37,6 +38,10 @@ export function restrictAutonomy(queued: unknown, current: unknown): WorkstreamA
 
 export interface StepContextDeps {
   workstreams?: { getWorkContext(slug: string): WorkstreamContext | null; getRunSeq?(slug: string): number };
+  taskRepo?: Partial<Pick<TaskRepo, 'listActive'>>;
+  actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
+  scheduleRepo?: Pick<WorkstreamScheduleRepo, 'getCircuit'>;
+  schedulerControl?: SchedulerControlRepo;
   memory: Pick<ProjectMemoryPort, 'readCore'>;
   messageRepo?: Pick<MessageRepo, 'listRecent' | 'getScopeContext'>;
   memoryRecall?: unknown;
@@ -71,16 +76,28 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
     return ceiling?.readOnly ? { ...task, sideEffect: false } : task;
   }
   if (!ws || ws.status === 'done' || ws.status === 'archived') return 'cancel';
-  if (ws.status !== 'active') return 'defer';
   const payload = JSON.parse(task.payloadJson);
   if (payload.project !== slug) return 'cancel';
   const ceilingAutonomy = task.capabilityCeiling?.autonomy ?? payload.autonomy;
-  const autonomy = restrictAutonomy(ceilingAutonomy, ws.autonomy);
-  const readonlyReconcile = Boolean(task.capabilityCeiling?.readOnly) || payload.recoveryMode === 'reconcile_readonly';
-  if (payload.trigger?.source !== 'user') {
-    if (autonomy === 'manual' && !readonlyReconcile) return 'cancel';
-    if (ws.waitFor === 'user' || (ws.waitFor === 'circuit_open' && !readonlyReconcile)) return 'defer';
-  }
+  const gate = evaluateWorkstreamExecutionGate({
+    stage: 'claim',
+    ws: { slug: ws.slug, status: ws.status, autonomy: ws.autonomy, currentWaitFor: ws.waitFor, controlRevision: ws.controlRevision },
+    source: typeof payload.trigger?.source === 'string' ? payload.trigger.source : 'system',
+    actor: payload.trigger?.source === 'user' ? 'user' : 'system',
+    recoveryMode: typeof payload.recoveryMode === 'string' ? payload.recoveryMode : undefined,
+    autonomyLimit: ceilingAutonomy,
+    supersedesTaskId: typeof payload.supersedesTaskId === 'string' ? payload.supersedesTaskId : undefined,
+    reconcileAuth: payload.reconcileAuth as ReconcileAuthContext | undefined,
+    circuit: deps.scheduleRepo?.getCircuit(slug) ?? null,
+    stopState: deps.schedulerControl?.getControlState(),
+    activeTasks: deps.taskRepo?.listActive?.(),
+    actionRepo: deps.actionRepo,
+    excludeTaskId: task.id,
+  });
+  if (gate.status === 'obsolete') return 'cancel';
+  if (gate.status === 'wait') return 'defer';
+  const autonomy = gate.effectiveAutonomy;
+  const readonlyReconcile = gate.readOnly || Boolean(task.capabilityCeiling?.readOnly);
   const targets = Array.isArray(payload.targetPlatforms)
     ? payload.targetPlatforms.map((p: unknown) => platformName(String(p)).toLowerCase()).filter(Boolean) : [];
   const platforms = targets.length
