@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.mjs']);
@@ -364,7 +364,8 @@ export function checkArchitecture(rootDir = process.cwd()) {
   };
 }
 
-const isCli = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+const resolveReal = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+const isCli = Boolean(process.argv[1]) && resolveReal(process.argv[1]) === resolveReal(fileURLToPath(import.meta.url));
 if (isCli) {
   const result = checkArchitecture(process.cwd());
   if (!result.ok) {

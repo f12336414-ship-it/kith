@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -544,4 +545,13 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
   assert.ok(indexHtml.includes('data-library="constraints"') && indexHtml.includes('id="mem-constraints-count"'));
   assert.ok(memoryViewJs.includes("api('/api/memory/local-constraints')"));
   assert.ok(memoryLibraryJs.includes('data-revoke-constraint') && memoryLibraryJs.includes('/api/memory/local-constraints/') && memoryLibraryJs.includes('/revoke') && memoryLibraryJs.includes('>撤销<'));
+});
+
+test('CLI symlink guard: scripts/check-architecture.mjs executes cleanly when invoked through a symlink', (t) => {
+  const dir = makeTmpDir('kith-cli-symlink-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const linkPath = path.join(dir, 'check-arch-link.mjs');
+  fs.symlinkSync(path.join(ROOT_DIR, 'scripts', 'check-architecture.mjs'), linkPath);
+  const stdout = execFileSync(process.execPath, [linkPath], { cwd: ROOT_DIR, encoding: 'utf8' });
+  assert.match(stdout, /Architecture check passed/);
 });

@@ -52,6 +52,8 @@ for (const reqPath of [
 }
 
 const [
+  { createInternalToolSpecs },
+  { KithMcpServer },
   { MemoryDelegationClient },
   { MemoryHttpClient },
   { createSqliteStorage },
@@ -77,6 +79,8 @@ const [
   { attachTaskMemoryDelegation },
   { TaskStoreService },
 ] = await Promise.all([
+  kithImport('adapters/capabilities/internal-tools.js'),
+  kithImport('adapters/capabilities/kith-mcp-server.js'),
   kithImport('adapters/memory/memory-delegation-client.js'),
   kithImport('adapters/memory/memory-http-client.js'),
   kithImport('adapters/storage/sqlite-database.js'),
@@ -105,6 +109,7 @@ const [
 
 const [
   { exportArchive, exportTombstoneLog, importArchive, verifyArchive },
+  { consolidateOwnerMemory, listDigests },
   { startMemoryDaemon },
   { RuleBasedMemoryExtractor },
   { MemoryJobWorker },
@@ -112,6 +117,7 @@ const [
   { MemoryCoreStore },
 ] = await Promise.all([
   memImport('archive.js'),
+  memImport('cognition-synthesis.js'),
   memImport('daemon.js'),
   memImport('extractor.js'),
   memImport('job-worker.js'),
@@ -388,11 +394,15 @@ routes:
       assert.equal(recRes.status, 200);
       assert.ok(recRes.text.includes('GATE_C1_ALPHA_FACT'));
       const forgetRes = await mcpCall(gwEndpoint, workerToken, 'tools/call', { name: 'memory_forget', arguments: { target_kind: 'event', target_id: 'evt_x', operation_id: 'op_x' } });
-      assert.ok(forgetRes.status !== 200 || forgetRes.body?.error || forgetRes.body?.result?.isError === true, 'Gateway must block memory_forget');
-      // Revoke parent -> gateway call with old child token fails closed (401)!
+      assert.ok(forgetRes.status !== 200 || forgetRes.body?.error || forgetRes.body?.result?.isError === true, 'Gateway must block memory_forget for delegated grant');
+      // Also test memory_forget with an upstream mutator token to prove the GATEWAY deny rule (not just upstream role) blocks it!
+      const mutGwTok = daemon.authStore.issueToken({ ownerId: owner, role: 'mutator', allowedSensitivities: ['public', 'private', 'sensitive'] }, 'gw-mut').token;
+      const mutForgetGw = await mcpCall(gwEndpoint, mutGwTok, 'tools/call', { name: 'memory_forget', arguments: { target_kind: 'event', target_id: 'evt_x', operation_id: 'op_gw_mut' } });
+      assert.ok(mutForgetGw.status === 401 || mutForgetGw.status === 403 || Boolean(mutForgetGw.body?.error), 'Gateway deny rule must block memory_forget even for mutator token');
+      // Revoke parent -> gateway call with old child token fails closed with HTTP 401!
       await mainChat.release();
       const afterRevoke = await mcpCall(gwEndpoint, workerToken, 'tools/call', { name: 'memory_recall', arguments: { query: 'GATE_C1_ALPHA_FACT' } });
-      assert.notEqual(afterRevoke.status, 200, 'Revoked parent must invalidate child grant through gateway');
+      assert.equal(afterRevoke.status, 401, 'Revoked parent must return HTTP 401 for child grant through gateway');
       gwVerified = true;
     } else {
       await mainChat.release();
@@ -796,6 +806,9 @@ async function check5P0MultiSourceForget() {
   const preArc = mkDir('c5-prearc');
   const resDir = mkDir('c5-restored');
   const reExp = mkDir('c5-reexp');
+  const liveDir2 = mkDir('c5-provable-live');
+  const preArc2 = mkDir('c5-provable-prearc');
+  const resDir2 = mkDir('c5-provable-restored');
   const owner = 'owner_c5';
   const sup = { ownerId: owner, role: 'supervisor-reader', allowedSensitivities: ['public', 'private', 'sensitive'] };
   const store = new MemoryCoreStore(liveDir);
@@ -803,27 +816,32 @@ async function check5P0MultiSourceForget() {
   const query = new MemoryQueryEngine(store);
 
   try {
+    // --- Part A: Unprovable compound claim (A + B) -> digest purge + quarantine + withdrawn on regenerate & restore ---
     const [evA, evB] = store.appendEvents(owner, 'kith_local', [
-      { sourceEventId: 'c5:a', kind: 'chat.user', actor: 'user', body: '绝密项目代号星际海豚_SECRET_C5', occurredAt: '2026-12-01T00:00:00Z', sensitivity: 'sensitive', context: { workId: 'ws:a' } },
-      { sourceEventId: 'c5:b', kind: 'chat.user', actor: 'user', body: '常规站会时间每周三_SAFE_C5', occurredAt: '2026-12-01T01:00:00Z', sensitivity: 'public', context: { workId: 'ws:b' } },
+      { sourceEventId: 'c5:a', kind: 'chat.user', actor: 'user', body: '绝密项目代号星际海豚_SECRET_C5', occurredAt: '2026-12-01T00:00:00Z', sensitivity: 'private', context: { workId: 'ws:alpha' } },
+      { sourceEventId: 'c5:b', kind: 'chat.user', actor: 'user', body: '常规站会时间每周三_SAFE_C5', occurredAt: '2026-12-01T01:00:00Z', sensitivity: 'public', context: { workId: 'ws:alpha' } },
     ]);
     const comp = store.createMemory(owner, {
-      memoryId: 'mem_c5_ab', kind: 'fact', subjectKey: 'project:c5:summary',
+      memoryId: 'mem_c5_ab', kind: 'decision', subjectKey: 'decision:c5:summary',
       subject: '总结', value: '星际海豚_SECRET_C5 与 每周三_SAFE_C5',
-      appliesTo: 'global', basis: 'user_explicit', generatorVersion: 'synth-v1',
+      appliesTo: 'ws:alpha', basis: 'user_explicit', generatorVersion: 'synth-v1',
       validFrom: '2026-12-01T01:00:00Z', sourceEventIds: [evA.eventId, evB.eventId],
       metadata: { evidenceQuote: '绝密项目代号星际海豚_SECRET_C5' },
     });
     await worker.tick();
+    consolidateOwnerMemory(store, owner);
+    const digestsBefore = listDigests(store, owner);
+    assert.ok(digestsBefore.length >= 1 && digestsBefore.some((d) => JSON.stringify(d).includes('星际海豚_SECRET_C5')), 'Digest must contain compound claim before forget');
     await exportArchive(store, preArc);
 
-    // Forget A -> immediate quarantine -> worker regeneration withdraws unprovable compound claim!
+    // Forget A -> immediate quarantine + digest purge -> worker regeneration withdraws unprovable compound claim!
     store.forgetSource(owner, { targetKind: 'event', targetId: evA.eventId, operationId: 'op_c5_a' });
     const tombPath = path.join(liveDir, 'tomb-a.jsonl');
     exportTombstoneLog(store, tombPath);
 
     assert.equal(store.getMemoryById(owner, comp.memoryId, 1).status, 'quarantined');
     assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM memories_fts WHERE memory_id = ?').get(comp.memoryId).c, 0);
+    assert.equal(listDigests(store, owner).length, 0, 'memory_digests referencing forgotten source must be purged');
     assert.equal(query.recall({ query: '星际海豚_SECRET_C5' }, sup).items.length, 0);
     assert.throws(() => query.source({ targetKind: 'memory', targetId: comp.memoryId }, sup), (e) => e.code === 'NOT_FOUND');
 
@@ -864,7 +882,57 @@ async function check5P0MultiSourceForget() {
     const pyTrace = runPy(['trace', preArc, 'claim', comp.memoryId, '--tombstones', tombPath, '--json']);
     assert.equal(pyTrace.data.ok, false);
 
-    return 'multi-source quarantine, regeneration, archive restore & Python reference_reader.py closure verified';
+    // --- Part B: Provable multi-source claim (B alone proves SQLite decision) -> regenerates cleanly with 0 traces of A ---
+    const store2 = new MemoryCoreStore(liveDir2);
+    const worker2 = new MemoryJobWorker({ store: store2 });
+    const q2 = new MemoryQueryEngine(store2);
+    try {
+      const [eA2, eB2] = store2.appendEvents(owner, 'kith_local', [
+        { sourceEventId: 'c5b:a', kind: 'chat.user', actor: 'user', body: '我决定主库采用 SQLite，因为绝密代号火烈鸟_SECRET_C5B 需要离线部署', occurredAt: '2026-12-01T00:00:00Z', sensitivity: 'sensitive', context: { workId: 'ws:secret' } },
+        { sourceEventId: 'c5b:b', kind: 'chat.user', actor: 'user', body: '我决定主库采用 SQLite', occurredAt: '2026-12-02T00:00:00Z', sensitivity: 'public', context: { workId: 'ws:public_app' } },
+      ]);
+      const mDb = store2.createMemory(owner, {
+        memoryId: 'mem_c5_db_multi', kind: 'decision', subjectKey: 'decision:database:primary:global',
+        subject: '主库', value: '火烈鸟_SECRET_C5B + 我决定主库采用 SQLite',
+        appliesTo: 'global', basis: 'user_explicit', generatorVersion: 'rule-v2',
+        validFrom: '2026-12-01T00:00:00Z', sourceEventIds: [eA2.eventId, eB2.eventId],
+        metadata: { evidenceQuote: '火烈鸟_SECRET_C5B' },
+      });
+      await worker2.tick();
+      await exportArchive(store2, preArc2);
+
+      store2.forgetSource(owner, { targetKind: 'event', targetId: eA2.eventId, operationId: 'op_c5b_a' });
+      const tomb2 = path.join(liveDir2, 'tomb-a2.jsonl');
+      exportTombstoneLog(store2, tomb2);
+      await worker2.tick();
+
+      const regen = store2.getMemoryById(owner, mDb.memoryId, 1);
+      assert.equal(regen.status, 'active');
+      assert.equal(regen.value, '我决定主库采用 SQLite');
+      assert.equal(regen.value.includes('火烈鸟_SECRET_C5B'), false);
+      assert.equal(JSON.stringify(regen.metadata ?? {}).includes('火烈鸟_SECRET_C5B'), false);
+      assert.deepEqual(regen.sourceEventIds, [eB2.eventId]);
+      assert.equal(regen.appliesTo, 'ws:public_app');
+      assert.equal(regen.sensitivity, 'public');
+      assert.equal(q2.recall({ query: '火烈鸟_SECRET_C5B' }, sup).items.length, 0);
+
+      importArchive(preArc2, resDir2, { tombstoneLogPath: tomb2 });
+      const restored2 = new MemoryCoreStore(resDir2);
+      try {
+        const rm2 = restored2.getMemoryById(owner, mDb.memoryId, 1);
+        assert.equal(rm2.status, 'active');
+        assert.equal(rm2.value, '我决定主库采用 SQLite');
+        assert.equal(rm2.value.includes('火烈鸟_SECRET_C5B'), false);
+        assert.equal(rm2.appliesTo, 'ws:public_app');
+        assert.equal(rm2.sensitivity, 'public');
+      } finally {
+        restored2.close();
+      }
+    } finally {
+      store2.close();
+    }
+
+    return 'multi-source digest purge, unprovable withdrawal, provable regeneration, archive restore & Python reader closure verified';
   } finally {
     store.close();
   }
@@ -912,23 +980,34 @@ async function check6P0IdentityAndDedup() {
     ]);
     assert.equal(n4[0].status, 'inserted');
 
-    // Part C: Sensitivity dedup public -> sensitive upgrades monotonically; cross-compartment returns conflict.
+    // Part C: Sensitivity dedup public -> sensitive upgrades BOTH stored event AND existing derived memory monotonically; cross-compartment returns conflict.
     const [s1] = store.appendEvents(owner, 'kith_local', [
-      { sourceEventId: 'c6:sens', kind: 'chat.user', actor: 'user', body: 'shared secret fact', occurredAt: '2026-12-20T03:00:00Z', sensitivity: 'public', context: { conversationId: 'conv3', originMessageId: 'om_sens', workId: 'ws:a' } },
+      { sourceEventId: 'c6:sens', kind: 'chat.user', actor: 'user', body: 'shared secret fact C6_UPGRADE', occurredAt: '2026-12-20T03:00:00Z', sensitivity: 'public', context: { conversationId: 'conv3', originMessageId: 'om_sens', workId: 'ws:a' } },
     ]);
     assert.equal(s1.status, 'inserted');
+    const derivedMem = store.createMemory(owner, {
+      memoryId: 'mem_c6_upgrade', kind: 'fact', subjectKey: 'fact:c6:upgrade', subject: 'upgrade',
+      value: 'shared secret fact C6_UPGRADE', appliesTo: 'ws:a', basis: 'user_explicit', generatorVersion: 'rule-v2',
+      validFrom: '2026-12-20T03:00:00Z', sourceEventIds: [s1.eventId], sensitivity: 'public',
+    });
+    const q6 = new MemoryQueryEngine(store);
+    const nonSensAuth = { ownerId: owner, role: 'work-scoped-reader', workId: 'ws:a', allowedSensitivities: ['public', 'private'] };
+    assert.ok(q6.recall({ query: 'C6_UPGRADE', workHint: 'ws:a' }, nonSensAuth).items.some((i) => i.id === derivedMem.memoryId));
+
     const [s2] = store.appendEvents(owner, 'codex_local', [
-      { sourceEventId: 'codex:sens', kind: 'chat.user', actor: 'user', body: 'shared secret fact', occurredAt: '2026-12-20T03:00:00Z', sensitivity: 'sensitive', context: { conversationId: 'conv3', originMessageId: 'om_sens', workId: 'ws:a' } },
+      { sourceEventId: 'codex:sens', kind: 'chat.user', actor: 'user', body: 'shared secret fact C6_UPGRADE', occurredAt: '2026-12-20T03:00:00Z', sensitivity: 'sensitive', context: { conversationId: 'conv3', originMessageId: 'om_sens', workId: 'ws:a' } },
     ]);
     assert.equal(s2.status, 'deduplicated');
     assert.equal(store.db.prepare('SELECT sensitivity FROM events WHERE event_id = ?').get(s1.eventId).sensitivity, 'sensitive');
+    assert.equal(store.getMemoryById(owner, derivedMem.memoryId, 1).sensitivity, 'sensitive');
+    assert.equal(q6.recall({ query: 'C6_UPGRADE', workHint: 'ws:a' }, nonSensAuth).items.length, 0, 'Upgraded sensitive event & derived memory must be invisible to public/private caller');
 
     const [xComp] = store.appendEvents(owner, 'agy_local', [
-      { sourceEventId: 'agy:xcomp', kind: 'chat.user', actor: 'user', body: 'shared secret fact', occurredAt: '2026-12-20T03:00:00Z', sensitivity: 'public', context: { conversationId: 'conv3', originMessageId: 'om_sens', workId: 'ws:b' } },
+      { sourceEventId: 'agy:xcomp', kind: 'chat.user', actor: 'user', body: 'shared secret fact C6_UPGRADE', occurredAt: '2026-12-20T03:00:00Z', sensitivity: 'public', context: { conversationId: 'conv3', originMessageId: 'om_sens', workId: 'ws:b' } },
     ]);
     assert.equal(xComp.status, 'conflict');
 
-    return 'same-turn isolation (with/without originMessageId) + mirror tombstone + sensitivity upgrade + compartment conflict verified';
+    return 'same-turn isolation (with/without originMessageId) + mirror tombstone + event & derived memory sensitivity upgrade + compartment conflict verified';
   } finally {
     store.close();
   }
@@ -941,37 +1020,65 @@ async function check7P1BitemporalOrdering() {
   const dirRev = mkDir('c7-rev');
   const dirFwd = mkDir('c7-fwd');
   const owner = 'owner_c7';
+  const sup = { ownerId: owner, role: 'supervisor-reader', allowedSensitivities: ['public', 'private', 'sensitive'] };
   const sRev = new MemoryCoreStore(dirRev);
   const sFwd = new MemoryCoreStore(dirFwd);
   try {
-    const evNew = { sourceEventId: 'c7:new', kind: 'chat.user', actor: 'user', body: '以后不要自动发布', occurredAt: '2026-12-20T00:00:00.000Z', sensitivity: 'public', context: { workId: 'global' } };
-    const evOld = { sourceEventId: 'c7:old', kind: 'chat.user', actor: 'user', body: '允许自动发布', occurredAt: '2025-01-01T00:00:00.000Z', sensitivity: 'public', ingestMode: 'backfill', context: { workId: 'global' } };
+    const evNewRule = { sourceEventId: 'c7:rule:new', kind: 'chat.user', actor: 'user', body: '以后不要自动发布', occurredAt: '2026-12-20T00:00:00.000Z', sensitivity: 'public', context: { workId: 'main' } };
+    const evOldRule = { sourceEventId: 'c7:rule:old', kind: 'chat.user', actor: 'user', body: '允许自动发布', occurredAt: '2025-01-01T00:00:00.000Z', sensitivity: 'public', ingestMode: 'backfill', context: { workId: 'main' } };
+    const evNewLang = { sourceEventId: 'c7:lang:new', kind: 'chat.user', actor: 'user', body: '我偏好用英文直接风格回复', occurredAt: '2026-12-20T00:00:00.000Z', sensitivity: 'public', context: { workId: 'main' } };
+    const evOldLang = { sourceEventId: 'c7:lang:old', kind: 'chat.user', actor: 'user', body: '我偏好用中文简洁风格回复', occurredAt: '2025-01-01T00:00:00.000Z', sensitivity: 'public', ingestMode: 'backfill', context: { workId: 'main' } };
 
     // Reverse order: 2026-12-20 first, then 2025-01-01 backfill
     const wRev = new MemoryJobWorker({ store: sRev, extractor: new RuleBasedMemoryExtractor() });
-    sRev.appendEvents(owner, 'kith_local', [evNew]);
-    await wRev.tick();
-    sRev.appendEvents(owner, 'kith_local', [evOld], { ingestMode: 'backfill' });
-    await wRev.tick();
+    sRev.appendEvents(owner, 'kith_local', [evNewRule, evNewLang]);
+    await wRev.extractPendingForOwner(owner);
+    sRev.appendEvents(owner, 'kith_local', [evOldRule, evOldLang], { ingestMode: 'backfill' });
+    await wRev.extractPendingForOwner(owner);
 
     // Forward order: 2025-01-01 first, then 2026-12-20
     const wFwd = new MemoryJobWorker({ store: sFwd, extractor: new RuleBasedMemoryExtractor() });
-    sFwd.appendEvents(owner, 'kith_local', [evOld], { ingestMode: 'backfill' });
-    await wFwd.tick();
-    sFwd.appendEvents(owner, 'kith_local', [evNew]);
-    await wFwd.tick();
+    sFwd.appendEvents(owner, 'kith_local', [evOldRule, evOldLang], { ingestMode: 'backfill' });
+    await wFwd.extractPendingForOwner(owner);
+    sFwd.appendEvents(owner, 'kith_local', [evNewRule, evNewLang]);
+    await wFwd.extractPendingForOwner(owner);
 
-    const activeRev = sRev.db.prepare("SELECT * FROM memories WHERE owner_id = ? AND status = 'active'").all(owner);
-    const activeFwd = sFwd.db.prepare("SELECT * FROM memories WHERE owner_id = ? AND status = 'active'").all(owner);
-    assert.equal(activeRev.length, 1);
-    assert.equal(activeFwd.length, 1);
-    assert.equal(activeRev[0].value, activeFwd[0].value);
-    assert.equal(activeRev[0].valid_from, '2026-12-20T00:00:00.000Z');
-    assert.equal(activeRev[0].valid_to, null);
-    assert.ok(activeRev[0].value.includes('不要自动发布'));
+    // Active publish rule & active language preference match across forward and reverse orders:
+    const activeRuleRev = sRev.db.prepare("SELECT value, valid_from, valid_to FROM memories WHERE owner_id = ? AND kind = 'rule' AND status = 'active'").get(owner);
+    const activeRuleFwd = sFwd.db.prepare("SELECT value, valid_from, valid_to FROM memories WHERE owner_id = ? AND kind = 'rule' AND status = 'active'").get(owner);
+    assert.deepEqual({ ...activeRuleRev }, { ...activeRuleFwd });
+    assert.equal(activeRuleRev.valid_from, '2026-12-20T00:00:00.000Z');
+    assert.equal(activeRuleRev.valid_to, null);
+    assert.ok(activeRuleRev.value.includes('不要自动发布'));
 
-    const invertedRev = sRev.db.prepare('SELECT * FROM memories WHERE valid_to IS NOT NULL AND valid_to < valid_from').all();
-    assert.equal(invertedRev.length, 0, 'Zero rows may have valid_to < valid_from');
+    const activeLangRev = sRev.db.prepare("SELECT value, valid_from, valid_to FROM memories WHERE owner_id = ? AND kind = 'preference' AND status = 'active'").get(owner);
+    const activeLangFwd = sFwd.db.prepare("SELECT value, valid_from, valid_to FROM memories WHERE owner_id = ? AND kind = 'preference' AND status = 'active'").get(owner);
+    assert.deepEqual({ ...activeLangRev }, { ...activeLangFwd });
+    assert.equal(activeLangRev.valid_from, '2026-12-20T00:00:00.000Z');
+    assert.equal(activeLangRev.valid_to, null);
+    assert.match(activeLangRev.value, /英文/);
+
+    // Historical point-in-time slice (asOf 2025-06-01) matches in BOTH orders for BOTH publish rule & language preference!
+    const qRev = new MemoryQueryEngine(sRev);
+    const qFwd = new MemoryQueryEngine(sFwd);
+    const histRuleRev = qRev.recall({ query: '自动发布', asOf: '2025-06-01T00:00:00.000Z' }, sup).items.filter((i) => i.targetKind === 'memory');
+    const histRuleFwd = qFwd.recall({ query: '自动发布', asOf: '2025-06-01T00:00:00.000Z' }, sup).items.filter((i) => i.targetKind === 'memory');
+    assert.equal(histRuleRev.length, 1);
+    assert.equal(histRuleFwd.length, 1);
+    assert.equal(histRuleRev[0].text, histRuleFwd[0].text);
+    assert.match(histRuleRev[0].text, /允许/);
+
+    const histLangRev = qRev.recall({ query: '风格回复', asOf: '2025-06-01T00:00:00.000Z' }, sup).items.filter((i) => i.targetKind === 'memory');
+    const histLangFwd = qFwd.recall({ query: '风格回复', asOf: '2025-06-01T00:00:00.000Z' }, sup).items.filter((i) => i.targetKind === 'memory');
+    assert.equal(histLangRev.length, 1);
+    assert.equal(histLangFwd.length, 1);
+    assert.equal(histLangRev[0].text, histLangFwd[0].text);
+    assert.match(histLangRev[0].text, /中文/);
+
+    for (const st of [sRev, sFwd]) {
+      const inverted = st.db.prepare('SELECT * FROM memories WHERE valid_to IS NOT NULL AND valid_to < valid_from').all();
+      assert.equal(inverted.length, 0, 'Zero rows may have valid_to < valid_from');
+    }
 
     // Direct inverted interval throws INVALID_TEMPORAL_INTERVAL
     const [eDirect] = sRev.appendEvents(owner, 'kith_local', [
@@ -984,7 +1091,7 @@ async function check7P1BitemporalOrdering() {
       sourceEventIds: [eDirect.eventId],
     }), (e) => e.code === 'INVALID_TEMPORAL_INTERVAL');
 
-    return 'reverse == forward bitemporal order + zero inverted intervals + INVALID_TEMPORAL_INTERVAL verified';
+    return 'publish + language preference forward==reverse active & asOf historical slice parity + zero inverted intervals + INVALID_TEMPORAL_INTERVAL verified';
   } finally {
     sRev.close();
     sFwd.close();
@@ -1056,6 +1163,8 @@ async function check8P1RestoreGapReconciliation() {
       '--env-file', envSrc, '--state-file', stateBase, '--codex-root', codexRoot,
     ], { HOME: workDir });
     assert.equal(cxSync1.status, 0, cxSync1.stderr);
+    assert.ok(cxSync1.stdout.trim().length > 0, 'sync-harnesses.mjs must emit JSON output and never silently no-op');
+    assert.equal(JSON.parse(cxSync1.stdout).results[0].inserted, 1);
 
     // Checkpoint & close Kith base DB, then clone cleanly for catchup / rollback / foreign checks.
     kithStore.maintenance.runMaintenance();
@@ -1382,6 +1491,17 @@ async function check10P1LocalConstraintsManagement() {
   );
   await webChannel.start();
   const port = webChannel.getPort();
+  const apiToken = webChannel.getAuthToken();
+
+  const specs = createInternalToolSpecs({
+    memorySearch: async () => ({ memories: [], lessons: [] }),
+    memorySave: async () => ({ ok: true, detail: '' }),
+    dispatchTask: async () => { throw new Error('unused'); },
+    inspectTask: async () => null,
+    cancelTask: async () => ({ cancelled: false, task: null, cleanupPending: false }),
+  });
+  const mcpServer = new KithMcpServer(specs);
+  await mcpServer.start();
 
   try {
     // 1. Verified human chat captures CSDN publish constraint.
@@ -1394,7 +1514,7 @@ async function check10P1LocalConstraintsManagement() {
     const csdnReq = toolReq('kith_action_reserve', { platform: 'csdn', account: 'me', actionType: 'publish', content: 'post' });
     assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision, 'ask');
 
-    // 2. Pair browser session & list via authenticated GET /api/memory/local-constraints.
+    // 2. Pair browser session & verify auth/CSRF/MCP isolation!
     const unauth = await rawHttpRequest({ port, method: 'GET', path: '/api/memory/local-constraints', headers: { Host: `127.0.0.1:${port}` } });
     assert.equal(unauth.status, 401);
 
@@ -1411,6 +1531,45 @@ async function check10P1LocalConstraintsManagement() {
     assert.equal(listRes.status, 200);
     assert.equal(listRes.json.constraints.length, 1);
     const cid = listRes.json.constraints[0].id;
+
+    // Unauthenticated POST revoke -> 401; bad Origin -> 403; cookie POST without Origin -> 403!
+    const unauthRevoke = await rawHttpRequest({
+      port, method: 'POST', path: `/api/memory/local-constraints/${cid}/revoke`,
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'unauth' }),
+    });
+    assert.equal(unauthRevoke.status, 401);
+
+    const badOriginRevoke = await rawHttpRequest({
+      port, method: 'POST', path: `/api/memory/local-constraints/${cid}/revoke`,
+      headers: { Host: `127.0.0.1:${port}`, Authorization: `Bearer ${apiToken}`, Origin: 'http://evil.example.com', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'bad origin' }),
+    });
+    assert.equal(badOriginRevoke.status, 403);
+
+    const missingOriginRevoke = await rawHttpRequest({
+      port, method: 'POST', path: `/api/memory/local-constraints/${cid}/revoke`,
+      headers: { Host: `127.0.0.1:${port}`, Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'missing origin' }),
+    });
+    assert.equal(missingOriginRevoke.status, 403);
+
+    // Real KithMcpServer (/mcp/chat & /mcp/task tools/list) must NOT expose local-constraint revoke!
+    for (const lane of ['chat', 'task']) {
+      const cfg = mcpServer.getMcpServerConfig(lane);
+      const tok = cfg.headers[0].value.replace(/^Bearer\s+/i, '');
+      const listTools = await mcpCall(cfg.url, tok, 'tools/list', {});
+      assert.equal(listTools.status, 200);
+      const names = (listTools.body?.result?.tools ?? []).map((t) => t.name);
+      assert.ok(names.length > 0);
+      assert.equal(names.some((n) => /local.?constraint|revoke.?constraint/i.test(n)), false, `MCP ${lane} must not expose local constraint revoke`);
+    }
+    const mcpPort = Number(new URL(mcpServer.getMcpServerConfig('chat').url).port);
+    const mcpHttpProbe = await rawHttpRequest({
+      port: mcpPort, method: 'POST', path: `/api/memory/local-constraints/${cid}/revoke`,
+      headers: { Host: `127.0.0.1:${mcpPort}`, Authorization: mcpServer.getMcpServerConfig('chat').headers[0].value },
+    });
+    assert.equal(mcpHttpProbe.status, 404);
 
     // Seed reusable PermissionSession grant + provider ticket on unrelated juejin publish so revoke proves invalidation!
     const mainTask = tasks.dispatchTask({ kind: 'agent-job', scopeId: 'main', title: 'main-juejin', payload: {} }).task;
@@ -1451,6 +1610,7 @@ async function check10P1LocalConstraintsManagement() {
     allowAllGate.dispose();
     defaultGate.dispose();
     await chatLane.dispose();
+    await mcpServer.stop();
     await webChannel.stop();
     store.close();
   }

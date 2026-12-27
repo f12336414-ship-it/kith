@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -450,7 +450,8 @@ async function main() {
   process.exit(allOk ? 0 : 1);
 }
 
-const isCli = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+const resolveReal = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+const isCli = Boolean(process.argv[1]) && resolveReal(process.argv[1]) === resolveReal(fileURLToPath(import.meta.url));
 if (isCli) {
   main().catch((err) => {
     console.error(redact(err instanceof Error ? err.message : String(err)));
