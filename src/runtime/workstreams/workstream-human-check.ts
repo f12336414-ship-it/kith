@@ -87,8 +87,12 @@ export function planManualHumanCheckTrigger(
   const target = (opts.supersedesTaskId
     ? humanCheckTasks.find((t) => t.id === opts.supersedesTaskId)
     : undefined) ?? humanCheckTasks[0];
-  const uncertain = pendingScopeActions(actionRepo, slug, taskRepo.listActive());
-  const needsReadOnly = uncertain.length > 0 || humanCheckTasks.some(needsReadOnlyReconcileForTask);
+  const activeTasks = taskRepo.listActive();
+  const allSlugHumanChecks = activeTasks.filter((t) =>
+    t.status === 'needs_human_check' && (readStep(t.payloadJson).slug || parseWorkstreamScopeSlug(t.scopeId)) === slug
+  );
+  const uncertain = pendingScopeActions(actionRepo, slug, activeTasks);
+  const needsReadOnly = uncertain.length > 0 || allSlugHumanChecks.some(needsReadOnlyReconcileForTask);
   const cleanSummary = opts.summary.trim();
   const nextSummary = needsReadOnly
     ? cleanSummary

@@ -4,7 +4,8 @@ import type { UpdateWorkstreamInput, WorkstreamRecord } from '../../contracts/wo
 import type { CarryEventData, EventSettlementPlan } from './event-settlement.js';
 import { buildWorkstreamNoticeJob, type WorkstreamNotices } from './workstream-notices.js';
 import { parseWorkstreamNextAction } from './workstream-protocol.js';
-import { isHalfOpenTask, pendingScopeActions, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt } from './workstream-recovery.js';
+import { readSupersedesTaskId } from './workstream-human-check.js';
+import { isHalfOpenTask, isReconcileTask, pendingScopeActions, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt, TRANSIENT_FAILURE_RE } from './workstream-recovery.js';
 import { buildPendingAction, type WorkstreamTriggerOptions } from './workstream-schedule.js';
 import type { WorkstreamRuntimeDeps } from './monitoring-bridge.js';
 
@@ -92,9 +93,38 @@ export function prepareFailedEffect(
   opts: { retryBaseMs: number; halfOpenDelayMs: number; carryData?: CarryEventData; runIndex?: number }
 ): StepCommitEffect {
   const liveTasks = deps.taskRepo?.listActive() ?? ws.recentRuns;
+  const pendingActions = pendingScopeActions(deps.actionRepo, ws.slug, liveTasks, task.id);
+  if (isReconcileTask(task)) {
+    const supersedesTaskId = readSupersedesTaskId(task);
+    if (pendingActions.length === 0 && TRANSIENT_FAILURE_RE.test(summary) && retryCount < 2) {
+      return {
+        activity: { text: `只读核验遇到瞬时故障，保持只读模式重试（第 ${retryCount + 1} 次）`, level: 'warn' },
+        enqueue: {
+          key: `retry:${task.id}`,
+          delayMs: opts.retryBaseMs * (retryCount + 1),
+          options: carryOpts({
+            source: 'retry',
+            autonomyLimit: 'manual',
+            recoveryMode: 'reconcile_readonly',
+            burstTurn,
+            retryCount: retryCount + 1,
+            ...(supersedesTaskId ? { supersedesTaskId } : {}),
+            summary: '只读核验上次连接中断，本轮仍严格只读（严禁重复写入或发布），请核对线上状态与本地产物并收口。',
+          }, opts.carryData, opts.runIndex),
+        },
+      };
+    }
+    const reason = `只读核验失败，已熔断等待人工核对：${summary.slice(0, 100)}`;
+    return {
+      activity: { text: '只读核验失败，按安全规则熔断等待人工核对（禁止自动升级为可写任务）', level: 'error' },
+      circuit: 'effect_started',
+      patch: { waitFor: 'circuit_open', waitReason: reason },
+      notice: { title: `${ws.title} 只读核验受阻`, body: reason, urgency: 'urgent' },
+    };
+  }
   const dec = planFailureRecovery({
     ws, task, receipt, summary, burstTurn, retryCount,
-    pendingActions: pendingScopeActions(deps.actionRepo, ws.slug, liveTasks, task.id),
+    pendingActions,
     retryBaseMs: opts.retryBaseMs, halfOpenDelayMs: opts.halfOpenDelayMs,
     isHalfOpenRun: isHalfOpenTask(task), failoverModel: deps.failoverModel,
   });

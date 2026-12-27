@@ -12,6 +12,8 @@ import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { ChatLane } from '../dist/runtime/sessions/chat-lane.js';
+import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
+import { DEFAULT_CONTEXT_SLOTS } from '../dist/kernel/context-budget.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
@@ -297,6 +299,141 @@ test('P2: 12 active tasks with 124-char titles only exclude exact rendered IDs m
       assert.deepEqual(excludedIds, renderedIds, 'excludeTaskIds must match the exact rendered task IDs');
     } finally {
       storage.close();
+    }
+  });
+});
+
+test('P0 pass5 (PROBE A): failed reconcile_readonly with ECONNRESET stays read-only and never escalates to full/transient', async () => {
+  await withTempDir(async (ws) => {
+    const h = makeWorkstreamHarness(ws);
+    try {
+      h.workstreams.createWorkstream({ slug: 'esc-ws', title: 'Esc WS', autonomy: 'full' });
+      const { task: orig } = h.runtime.triggerStep('esc-ws', { source: 'user', actor: 'user', summary: 'publish post' });
+      h.store.tasks.claim(orig);
+      h.store.tasks.markSideEffect(orig.id);
+      h.tasks.reconcileOnStartup();
+      h.runtime.recoverInterruptedOnStartup();
+
+      const rec1 = h.workstreams.getWorkstream('esc-ws').recentRuns[0];
+      assert.equal(JSON.parse(rec1.payloadJson).recoveryMode, 'reconcile_readonly');
+      h.store.tasks.claim(rec1);
+      const f1 = { taskId: rec1.id, scopeId: 'ws:esc-ws', status: 'failed', summary: 'ECONNRESET during reconcile', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(f1);
+      h.runtime.onTaskCompleted(h.store.tasks.getById(rec1.id), f1, '');
+
+      const pending1 = h.store.schedule.pendingActions().filter((a) => a.slug === 'esc-ws');
+      assert.equal(pending1.length, 1);
+      const p1 = JSON.parse(pending1[0].payloadJson);
+      assert.equal(p1.recoveryMode, 'reconcile_readonly');
+      assert.equal(p1.autonomyLimit, 'manual');
+
+      // After retryCount reaches 2, must circuit_open(effect_started) with NO half_open
+      const r2 = h.runtime.triggerStep('esc-ws', { source: 'retry', recoveryMode: 'reconcile_readonly', autonomyLimit: 'manual', retryCount: 2, summary: 'final read-only check' });
+      assert.equal(r2.accepted, true);
+      assert.equal(r2.task.sideEffect, false);
+      h.store.tasks.claim(r2.task);
+      const f2 = { taskId: r2.task.id, scopeId: 'ws:esc-ws', status: 'failed', summary: 'ECONNRESET again', finishedAt: new Date().toISOString() };
+      h.store.tasks.finish(f2);
+      h.runtime.onTaskCompleted(h.store.tasks.getById(r2.task.id), f2, '');
+      assert.equal(h.store.schedule.getCircuit('esc-ws')?.reason, 'effect_started');
+      assert.equal(h.store.schedule.pendingActions().filter((a) => a.slug === 'esc-ws' && a.key.startsWith('half_open:')).length, 0);
+    } finally { h.close(); }
+  });
+});
+
+test('P1 pass5 (PROBE B/C/D): waitFor=user persists until done settlement, and non-loop effectStarted forces reconcile_readonly', async () => {
+  await withTempDir(async (ws) => {
+    const h = makeWorkstreamHarness(ws);
+    try {
+      // PROBE B/C
+      h.workstreams.createWorkstream({ slug: 'wait-ws', title: 'Wait WS', autonomy: 'full' });
+      const { task: tEff } = h.runtime.triggerStep('wait-ws', { source: 'user', actor: 'user', summary: 'pub' });
+      h.store.tasks.claim(tEff);
+      h.store.tasks.markSideEffect(tEff.id);
+      h.store.tasks.updateStatus(tEff.id, 'needs_human_check', undefined, 'receipt_unavailable');
+      h.workstreams.updateWorkstream('wait-ws', { waitFor: 'user', waitReason: '回执缺失待核对' });
+
+      const retry1 = h.runtime.triggerStep('wait-ws', { source: 'user', actor: 'user', summary: '' });
+      assert.equal(retry1.accepted, true);
+      assert.equal(h.workstreams.getWorkstream('wait-ws').waitFor, 'user');
+      h.store.tasks.claim(retry1.task);
+      const doneAt = new Date().toISOString();
+      h.store.tasks.finish({ taskId: retry1.task.id, scopeId: 'ws:wait-ws', status: 'done', summary: 'reconciled', finishedAt: doneAt });
+      h.bus.emit('task.completed', { receipt: { taskId: retry1.task.id, scopeId: 'ws:wait-ws', status: 'done', summary: 'reconciled', finishedAt: doneAt } });
+      await Promise.resolve();
+      assert.equal(h.store.tasks.getById(tEff.id).status, 'cancelled');
+      assert.equal(h.workstreams.getWorkstream('wait-ws').waitFor ?? null, null);
+
+      // PROBE D
+      h.workstreams.createWorkstream({ slug: 'mix-ws', title: 'Mix WS', autonomy: 'full' });
+      const tLoop = h.tasks.dispatchTask({ kind: 'workstream-step', title: 'Loop', project: 'mix-ws', scopeId: 'ws:mix-ws', sideEffect: true, payload: { project: 'mix-ws', autonomy: 'full' } }).task;
+      const tRes = h.tasks.dispatchTask({ kind: 'research', title: 'Res', project: 'mix-ws', scopeId: 'ws:mix-ws', sideEffect: true, payload: { project: 'mix-ws' } }).task;
+      h.store.tasks.claim(tLoop); h.store.tasks.updateStatus(tLoop.id, 'needs_human_check', undefined, 'approval_interrupted');
+      h.store.tasks.claim(tRes); h.store.tasks.markSideEffect(tRes.id); h.store.tasks.updateStatus(tRes.id, 'needs_human_check', undefined, 'receipt_unavailable');
+      const m = h.runtime.triggerStep('mix-ws', { source: 'user', actor: 'user', summary: '' });
+      assert.equal(m.accepted, true);
+      assert.equal(m.task.sideEffect, false);
+      assert.equal(JSON.parse(m.task.payloadJson).recoveryMode, 'reconcile_readonly');
+    } finally { h.close(); }
+  });
+});
+
+test('P0 pass5: spaced Chinese constraint compaction + warm reversal via real ModelProviderEngine', async () => {
+  await withTempDir(async (ws) => {
+    const captured = [];
+    const { server, baseUrl } = await makeMockOpenAiServer(captured);
+    const storage = createSqliteStorage(path.join(ws, 'kith.db'), ws);
+    try {
+      const ctxMgr = new ChatContextManager({
+        messageRepo: storage.messages,
+        maintenance: storage.maintenance,
+        slots: { ...DEFAULT_CONTEXT_SLOTS, recentTailChars: 120, compactTriggerChars: 180 },
+      });
+      const baseMs = Date.now() - 60_000;
+      const mk = (id, content, s) => ({
+        id, sessionId: 's_sp', scopeId: 'main', role: 'user', content,
+        createdAt: new Date(baseMs + s * 1000).toISOString(),
+      });
+      storage.messages.append(mk('u1', '日报用 A 方案，周报用 B 方案', 1));
+      for (let i = 1; i <= 6; i += 1) storage.messages.append(mk(`pad_${i}`, `常规确认第 ${i} 轮接口状态正常`, 10 + i));
+      ctxMgr.compactScope('main', true);
+
+      const engine = new ModelProviderEngine(
+        { provider: 'openai_compatible', baseUrl, model: 'mock-model', apiKeySecretName: 'MOCK_KEY' },
+        { get: () => 'test-key' },
+        [],
+      );
+      const lane = new ChatLane({
+        chatRoDir: ws,
+        engine,
+        contextManager: ctxMgr,
+        capabilityServer: { start: async () => {}, stop: async () => {}, getMcpServerConfig: () => ({ name: 'kith', type: 'http', url: 'http://127.0.0.1:1/mcp', headers: [] }) },
+        memory: { readCore: () => '', listLessons: () => [] },
+        tasks: { listActiveTasks: () => [] },
+        billing: { record: () => {}, summarize: () => ({}) },
+        messageRepo: storage.messages,
+        maintenance: storage.maintenance,
+        eventBus: new EventBus(),
+      });
+
+      await lane.sendMessage('你好', { scopeId: 'main' });
+      await lane.sendMessage('日报改用 C 方案', { scopeId: 'main' });
+      await lane.sendMessage('生成今天的日报', { scopeId: 'main' });
+      await lane.dispose();
+
+      assert.equal(captured.length, 3);
+      const turn1 = JSON.stringify(captured[0].messages ?? []);
+      const turn2 = JSON.stringify(captured[1].messages ?? []);
+      const turn3 = JSON.stringify(captured[2].messages ?? []);
+      assert.ok(turn1.includes('日报用 A 方案'), `Turn 1 must extract spaced constraint, got: ${turn1}`);
+      assert.ok(turn1.includes('周报用 B 方案'), `Turn 1 must extract spaced constraint B, got: ${turn1}`);
+      assert.ok(!turn2.includes('日报用 A 方案'), `Turn 2 must evict spaced A everywhere, got: ${turn2}`);
+      assert.ok(turn2.includes('周报用 B 方案') && turn2.includes('日报改用 C 方案'));
+      assert.ok(!turn3.includes('日报用 A 方案'), `Turn 3 must evict spaced A everywhere, got: ${turn3}`);
+      assert.ok(turn3.includes('周报用 B 方案') && turn3.includes('日报改用 C 方案'));
+    } finally {
+      storage.close();
+      await new Promise((resolve) => server.close(resolve));
     }
   });
 });

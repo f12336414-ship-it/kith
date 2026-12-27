@@ -27,7 +27,7 @@ export interface ConstraintClause {
 }
 
 const CONSTRAINT_RE = /仅限|只写|只能|只允许|未经|不得|不允许|禁止|必须|不要|绝不|先确认|一律|统一用|默认用|以后都|never\b|must\b|only\b|do not\b|don't\b/i;
-const ASSIGN_RULE_RE = /^[\u4e00-\u9fffA-Za-z0-9_-]{2,}(?:统一|默认|必须|一律|都)?用[^\s，。,.;；、]{1,14}$/i;
+const ASSIGN_RULE_RE = /^[\u4e00-\u9fffA-Za-z0-9_-]{2,}(?:统一|默认|必须|一律|都)?(?:改用|改为|改成|换成|换用|用)\s*[\u4e00-\u9fffA-Za-z0-9_.-]{1,14}(?:\s+[\u4e00-\u9fffA-Za-z0-9_.-]{1,14}){0,2}$/i;
 const REVISION_RE = /改用|改为|改成|换成|换用|作废|废弃|取消|不再|推翻|撤回|覆盖(?:掉|了)?(?:旧|原|之前|前面|上述|该|此)?(?:约定|规则|约束)|旧约定|旧规则|原约定|原规则|不用.*改|instead\b|override\s+(?:the\s+)?(?:previous|old|earlier|former|rule)|supersede|revoke|no longer/i;
 export const REPLACEMENT_RE = /改用|改为|改成|换成|换用|以后|必须|只|仅|一律|统一|默认|instead\b|use\b|no longer/i;
 export const GLOBAL_REVOKE_RE = /(?:旧约定|旧规则|原约定|原规则|之前.{0,8}(?:约定|规则|约束)|前面.{0,8}(?:约定|规则|约束)|(?:全部|所有)(?:约定|规则|约束)).{0,8}(?:作废|废弃|取消|推翻|撤回|覆盖)|(?:作废|废弃|推翻|撤回).{0,6}(?:全部|所有|上述)?(?:旧约定|旧规则|原约定|原规则)|(?:earlier|previous|former)\s+rules?\b.{0,12}(?:override|supersede|revoke)|(?:override|supersede|revoke)\s+(?:all|previous|old|earlier|former)\s+rules?/i;
@@ -59,7 +59,7 @@ function detectAttribute(clause: string): ConstraintAttribute {
   if (/模型|\bmodel\b/i.test(clause)) {
     return 'model';
   }
-  if (/改用|改为|改成|换成|换用|统一用|默认用|一律用|必须用|都用|用[^\s，。,.;；、]+|\b(?:use|instead)\b/i.test(clause)) {
+  if (/(?:改用|改为|改成|换成|换用|统一用|默认用|一律用|必须用|都用|用)\s*[^\s，。,.;；、]+|\b(?:use|instead)\b/i.test(clause)) {
     return 'tool_method';
   }
   return 'general';
@@ -92,7 +92,7 @@ function normalizeObjectCandidate(raw: string): string {
 }
 
 function extractObjectAndValue(clause: string): { object: string; value: string } {
-  const assignMatch = /^(.*?)(?:必须|统一|默认|一律|都)?(?:改用|改成用|改为|改成|换成|换用|用)\s*([^\s，。,.;；、]+)(.*)$/.exec(clause);
+  const assignMatch = /^(.*?)(?:必须|统一|默认|一律|都)?(?:改用|改成用|改为|改成|换成|换用|用)\s*([^\s，。,.;；、]+(?:\s+[^\s，。,.;；、]+){0,2})(.*)$/.exec(clause);
   if (assignMatch) {
     const obj = normalizeObjectCandidate(assignMatch[1]);
     const val = assignMatch[2].replace(/(?:吗|呢|了吧|吧)$/, '').trim().toLowerCase();

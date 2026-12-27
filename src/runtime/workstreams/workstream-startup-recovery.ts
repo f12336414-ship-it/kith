@@ -92,7 +92,7 @@ export function clearCircuitOnWorkstreamRecovery(
       recovered = true;
     }
     const latestWs = recovered ? deps.workstreams.getWorkstream(slug) : ws;
-    if (isUserTask && latestWs?.waitFor === 'user' && !latestWs.waitReason?.includes('定时未登记') && !hasRemainingHumanCheck(deps.taskRepo, slug)) {
+    if ((isUserTask || cancelledCount > 0) && latestWs?.waitFor === 'user' && !latestWs.waitReason?.includes('定时未登记') && !hasRemainingHumanCheck(deps.taskRepo, slug)) {
       transitionWorkstreamWait(deps.workstreams, slug, { type: 'user_wait_resolved', ws: latestWs });
       deps.activity?.recordRecovery(slug, '工位后续任务已完成且无待核对任务，自动解除等待确认状态', 'ok', receipt.taskId);
       recovered = true;
@@ -173,6 +173,7 @@ export function recoverInterruptedWorkstreams(deps: {
     const ws = deps.workstreams.getWorkstream(meta.slug);
     if (!ws || ws.status !== 'active' || pendingScopeActions(deps.actionRepo, ws.slug, activeTasks).length > 0) continue;
     let staleList = staleBySlug.get(meta.slug) ?? [];
+    let settledAny = false;
     for (const run of ws.recentRuns) {
       if (run.status !== 'done' || run.receipt?.platformIssues?.length) continue;
       const targetId = readSupersedesTaskId(run);
@@ -184,11 +185,12 @@ export function recoverInterruptedWorkstreams(deps: {
         staleList = staleList.filter((t) => t.id !== targetId);
         if (staleList.length) staleBySlug.set(meta.slug, staleList); else staleBySlug.delete(meta.slug);
         if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
+        settledAny = true;
       }
     }
     const latest = ws.recentRuns[0];
     const freshWs = deps.workstreams.getWorkstream(ws.slug) ?? ws;
-    if (latest?.status === 'done' && !latest.receipt?.platformIssues?.length && freshWs.waitFor === 'user' && !freshWs.waitReason?.includes('定时未登记') && latest.kind !== 'workstream-step' && latest.kind !== 'system-sandbox' && !hasRemainingHumanCheck(deps.taskRepo, ws.slug)) {
+    if (latest?.status === 'done' && !latest.receipt?.platformIssues?.length && freshWs.waitFor === 'user' && !freshWs.waitReason?.includes('定时未登记') && ((latest.kind !== 'workstream-step' && latest.kind !== 'system-sandbox') || settledAny) && !hasRemainingHumanCheck(deps.taskRepo, ws.slug)) {
       transitionWorkstreamWait(deps.workstreams, ws.slug, { type: 'user_wait_resolved', ws: freshWs });
       deps.activity?.recordRecovery(ws.slug, '启动核对发现工位后续任务已完成且无待核对任务，自动解除历史等待确认状态', 'ok', latest.id);
       if (!recovered.includes(ws.slug)) recovered.push(ws.slug);

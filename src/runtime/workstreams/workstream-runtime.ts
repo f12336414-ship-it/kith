@@ -183,10 +183,10 @@ export class WorkstreamRuntime {
       clearSupersededHumanCheckTasks(this.deps.taskRepo, ws.slug, explicitSupersedeIds, '服务重启后自动接管恢复，已清理中断任务。', (id) => this.deps.events?.resolveByTask(id, 'queued', '已清理中断任务，释放事件占用'));
     }
     this.monitorBridge.router?.onTaskDispatched(task);
-    if (!reconcileRecovery && (ws.waitFor || ws.waitReason)) transitionWorkstreamWait(this.deps.workstreams, ws.slug, { type: 'trigger_started', hasWakeup: Boolean(ws.nextWakeup) });
+    if (!reconcileRecovery && !manualPlan.hasHumanCheck && (ws.waitFor || ws.waitReason)) transitionWorkstreamWait(this.deps.workstreams, ws.slug, { type: 'trigger_started', hasWakeup: Boolean(ws.nextWakeup) });
     if (effectiveOpts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');
     if (effectiveOpts.source !== 'half_open') this.deps.schedule.cancelActions(ws.slug, 'half_open');
-    if (circuit && !reconcileRecovery) this.deps.schedule.clearCircuit(ws.slug);
+    if (circuit && !reconcileRecovery && !manualPlan.hasHumanCheck) this.deps.schedule.clearCircuit(ws.slug);
     this.deps.activity?.recordTrigger(ws.slug, effectiveOpts.source, summary, task.id);
     return { accepted: true, task };
   }
@@ -257,9 +257,9 @@ export class WorkstreamRuntime {
     const carryData = plan?.carryData ?? extractCarryEventData(task.payloadJson, plan?.retryEventIds);
     const runIndex = readStepRunIndex(task.payloadJson);
     if (['done', 'archived'].includes(current.status)) { this.commitStep(task.id, slug, plan); return; }
-    const reconcile = isReconcileTask(task) && current.autonomy !== 'manual';
+    const reconcile = isReconcileTask(task) && receipt.status === 'done' && current.autonomy !== 'manual';
     const ws = { ...current, autonomy: reconcile ? current.autonomy : restrictAutonomy(autonomy, current.autonomy) };
-    if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && task.effectStarted)) {
+    if (ws.autonomy === 'manual' && !(receipt.status === 'failed' && (task.effectStarted || isReconcileTask(task)))) {
       this.commitStep(task.id, slug, plan);
       return;
     }
