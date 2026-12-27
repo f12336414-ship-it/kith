@@ -16,6 +16,7 @@ import {
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
   Object.entries(INTERNAL_TOOLS).filter(([, tool]) => tool.lane === 'both').map(([name]) => name)
 );
+const NATIVE_FILE_EDIT_TOOL_RE = /^(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|patch_file|apply_patch)$/i;
 const PATH_INPUT_KEY_SET = new Set([
   'path', 'file_path', 'filepath', 'target', 'targetfile', 'targetpath',
   'destination', 'absolutepath', 'workdir', 'cwd', 'dir', 'directory', 'searchpath',
@@ -45,7 +46,7 @@ function extractTargetPathList(req: PermissionRequest): string[] {
   const out: string[] = [];
   for (const [key, val] of Object.entries(raw)) {
     // ACP edit_file uses Target for the old text, not a second destination.
-    if (key === 'Target' && req.toolName === 'edit_file' && req.kind === 'edit' &&
+    if (key === 'Target' && NATIVE_FILE_EDIT_TOOL_RE.test(req.toolName) && (req.kind === 'edit' || !req.kind || req.kind === 'other') &&
         typeof raw.Path === 'string' && raw.Path.trim() && typeof raw.Replacement === 'string') continue;
     if (PATH_INPUT_KEY_SET.has(key.toLowerCase())) {
       if (typeof val === 'string' && val.trim()) out.push(val.trim());
@@ -200,7 +201,8 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     return decide(category, category === 'read' || category === 'action' ? '内置工具' : RULES[category].label, tool);
   }
   const parsed = parseToolIdentifier(req.toolName);
-  const fileChange = req.kind === 'edit' || req.kind === 'move' || req.kind === 'delete';
+  const fileChange = req.kind === 'edit' || req.kind === 'move' || req.kind === 'delete'
+    || (!parsed?.server && NATIVE_FILE_EDIT_TOOL_RE.test(req.toolName));
   const native = isNativeShell(req.toolName);
   const command = extractCommandText(req);
   const inline = !!req.toolName && (req.rawInput as Record<string, unknown> | undefined)?.CommandLine === req.toolName;

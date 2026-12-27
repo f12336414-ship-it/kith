@@ -15,7 +15,7 @@ import type {
   ExternalActionRecord, BillingRecorderPort, CapabilityServerPort, ExternalMcpPort, MaintenancePort,
   ObservabilityPort, ProjectMemoryPort, SkillLoaderPort, TaskRepo,
 } from '../../contracts/ports.js';
-import { recoveryPromptForTrace, unresolvedRefusal, TASK_TOOL_GUIDANCE } from './task-shell.js';
+import { recoveryPromptForTrace, formatUnresolvedRefusal, TASK_TOOL_GUIDANCE } from './task-shell.js';
 import { combineTurns, isNormalStop, recoverEmptyWorkerReply, workerFailure } from '../model-turn.js';
 import { emitTaskTrace } from './task-trace.js';
 import { workerInstructions, type StepContextDeps } from '../workstreams/workstream-context.js';
@@ -273,7 +273,7 @@ export async function executeWorkerTask(
     const next = task.kind === 'workstream-step' && parseWorkstreamNextAction(rawOutput);
     const incomplete = issues.length && (!next || next.action === 'done');
     const failure = workerFailure(result, signal, promptError)
-      ?? (unresolvedRefusal(traceEvents, result.text) ? '操作被拒绝，任务未确认完成。' + summary : undefined)
+      ?? formatUnresolvedRefusal(traceEvents, result.text, summary)
       ?? (incomplete ? issues.map(i => '【' + i.platform + '】' + i.detail).join('，') : undefined);
     const artifactPath = saveOutput(deps, task.id, 'result.md', rawOutput);
     emitTaskTrace(deps.observability, task, payload, {
