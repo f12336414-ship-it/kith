@@ -7,7 +7,7 @@ import { WorkstreamNotices } from './workstream-notices.js';
 import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } from './event-router.js';
 import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
 import { buildTriggerPayload, isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
-import { clearCircuitOnWorkstreamRecovery, clearStaleHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
+import { clearCircuitOnWorkstreamRecovery, clearStaleHumanCheckTasks, clearSupersededHumanCheckTasks, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
 import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
@@ -163,8 +163,8 @@ export class WorkstreamRuntime {
     if (humanInitiated && ws.activeRunCount && this.deps.taskRepo
       && clearStaleHumanCheckTasks(this.deps.taskRepo, ws.slug, '用户手动触发重新执行，已清理中断状态。',
         (id) => this.deps.events?.resolveByTask(id, 'queued', '用户重跑，释放事件占用')) > 0) ws = this.deps.workstreams.getWorkstream(slug) ?? ws;
-    if (ws.activeRunCount) return { accepted: false, reason: 'already_running' };
-
+    const supersedeIds = opts.supersedeHumanCheckTaskIds?.filter(Boolean) ?? [];
+    if (ws.activeRunCount && !(supersedeIds.length && this.deps.taskRepo && !ws.recentRuns.some((r) => ['queued', 'running', 'waiting_approval', 'needs_human_check'].includes(r.status) && !(r.status === 'needs_human_check' && supersedeIds.includes(r.id))))) return { accepted: false, reason: 'already_running' };
     const evData = (opts.data as { eventIds?: unknown } | undefined)?.eventIds;
     if (Array.isArray(evData) && !opts.recoveryMode && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) {
       return { accepted: false, reason: 'duplicate_event' };
@@ -172,18 +172,16 @@ export class WorkstreamRuntime {
     const summary = opts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
     const autonomy = restrictAutonomy(opts.autonomyLimit ?? ws.autonomy, ws.autonomy);
     const { task, deduplicated } = this.deps.tasks.dispatchTask({
-      kind: 'workstream-step',
-      title: `[${ws.title}] ${summary.slice(0, 48)}`,
-      queueProfile: 'workspace',
-      project: ws.slug,
-      sideEffect: opts.recoveryMode === 'reconcile_readonly' ? false : autonomy !== 'manual',
-      skillIds: ws.skills.map((s) => s.id),
-      forceRerun: !opts.idempotencyKey, idempotencyKey: opts.idempotencyKey,
-      payload: buildTriggerPayload(ws, opts, autonomy, summary),
+      kind: 'workstream-step', title: `[${ws.title}] ${summary.slice(0, 48)}`, queueProfile: 'workspace', project: ws.slug,
+      sideEffect: opts.recoveryMode === 'reconcile_readonly' ? false : autonomy !== 'manual', skillIds: ws.skills.map((s) => s.id),
+      forceRerun: !opts.idempotencyKey, idempotencyKey: opts.idempotencyKey, payload: buildTriggerPayload(ws, opts, autonomy, summary),
     }, opts.modelChoice, {
       origin: humanInitiated ? 'user_workstream' : opts.source === 'monitor' ? 'event_router' : opts.recoveryMode ? 'recovery' : 'workstream_schedule',
     });
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
+    if (supersedeIds.length && this.deps.taskRepo) {
+      clearSupersededHumanCheckTasks(this.deps.taskRepo, ws.slug, supersedeIds, '服务重启后自动接管恢复，已清理中断任务。', (id) => this.deps.events?.resolveByTask(id, 'queued', '已清理中断任务，释放事件占用'));
+    }
     this.monitorBridge.router?.onTaskDispatched(task);
     if (!reconcileRecovery && (ws.waitFor || ws.waitReason)) transitionWorkstreamWait(this.deps.workstreams, ws.slug, { type: 'trigger_started', hasWakeup: Boolean(ws.nextWakeup) });
     if (opts.source !== 'retry') this.deps.schedule.cancelActions(ws.slug, 'retry');

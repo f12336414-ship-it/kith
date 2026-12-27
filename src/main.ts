@@ -90,7 +90,7 @@ async function bootstrap(): Promise<void> {
   const sandbox = new WslDockerSandbox(() => settings.get().sandbox), locks = new ResourceLockManager(storage.locks);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets, 'feishu'), new ImNotifier(settings, secrets, 'telegram')]);
   const isSchedulerStopped = () => storage.schedulerControl.getControlState().state === 'stopped';
-  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals, (s, p, o) => models.pinTask(s, p, o), { workstreams: storage.workstreams, schedulerControl: storage.schedulerControl });
+  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals, (s, p, o) => models.pinTask(s, p, o), { workstreams: storage.workstreams, schedulerControl: storage.schedulerControl, locks });
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, storage.evolution, sandbox, eventBus);
   const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus, undefined, undefined, isSchedulerStopped);
   const workstreamActivity = new WorkstreamActivityTracker({ eventBus, artifacts: storage.artifacts, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null });
@@ -132,7 +132,7 @@ async function bootstrap(): Promise<void> {
   const resolveWorkId = (slug: string) => storage.workstreams.getBySlug(slug)?.workId;
   const memoryService = createMemoryServiceWiring({
     getSettings: () => settings.get().memoryService, secrets, outbox: storage.outbox, artifacts: storage.artifacts,
-    localConstraints: storage.localConstraints, listKnownWorkstreams: () => storage.workstreams.list(), listOpenTasks: (s) => storage.tasks.listActive().filter((t) => s === 'main' || t.scopeId === s).map((t) => ({ id: t.id, title: t.title, status: t.status, scopeId: t.scopeId, updatedAt: t.updatedAt })),
+    localConstraints: storage.localConstraints, listKnownWorkstreams: () => storage.workstreams.list(), listOpenTasks: (s) => storage.tasks.listActive().filter((t) => t.scopeId !== 'ws:discovery' && t.kind !== 'system-sandbox' && !t.kind.startsWith('discovery-') && (s === 'main' || t.scopeId === s)).map((t) => ({ id: t.id, title: t.title, status: t.status, scopeId: t.scopeId, updatedAt: t.updatedAt })),
     onClearPermissionGrants: () => clearPermissionGrants?.(),
     onGenerationChange: () => { eventBus.emit('memory.updated', { target: 'restore', detail: 'memory generation changed' }); },
     onRemoteChange: () => { eventBus.emit('memory.updated', { target: 'restore', detail: 'remote memory change' }); },

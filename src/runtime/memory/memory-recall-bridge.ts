@@ -54,6 +54,7 @@ export interface ChatRecallRequest {
   query: string;
   isWarmSession?: boolean;
   isAcpEngine?: boolean;
+  excludeTaskIds?: readonly string[];
   workId?: string;
   delegatedAuth?: { role: 'delegated'; token: string; workSlug?: string };
 }
@@ -183,7 +184,10 @@ export class MemoryRecallBridge {
     const now = this.now();
     const relWin = resolveRelativeDateWindow(query, now);
     const isCont = isContinuationQuery(query);
-    const openTasks = isCont ? (this.listOpenTasks?.(req.scopeId) ?? []) : [];
+    const excludeSet = req.excludeTaskIds?.length ? new Set(req.excludeTaskIds) : null;
+    const openTasks = isCont
+      ? (this.listOpenTasks?.(req.scopeId) ?? []).filter((t) => !excludeSet?.has(t.id))
+      : [];
     const preferTemporal = shouldPreferTemporalWindow(query, now);
 
     const fetchTimeline = (fromIso: string, toIso: string) => (this.client.timeline
@@ -215,10 +219,14 @@ export class MemoryRecallBridge {
     }
     if (this.cacheGeneration !== startGen) return null;
 
-    const trackAcp = Boolean(req.isAcpEngine && req.isWarmSession);
+    const trackAcp = Boolean(req.isAcpEngine);
     const state = trackAcp ? this.ensureSession(req.sessionId) : undefined;
     const remainingBudget = state ? Math.max(0, settings.acpCumulativeMaxChars - state.totalChars) : settings.maxCharsPerTurn;
-    const taskPrep = prepareOpenTasksSection(openTasks, { maxItems: settings.maxItemsPerTurn, maxChars: Math.min(settings.maxCharsPerTurn, remainingBudget), state });
+    const constraintPreview = response?.activeConstraints?.length
+      ? formatRecallBlock({ items: [], activeConstraints: response.activeConstraints, recentUnextractedEvents: [], suppressedStaleMemoryIds: [] }, { turnMaxChars: settings.maxCharsPerTurn, nonConstraintMaxChars: 0, maxItems: settings.maxItemsPerTurn, state })
+      : null;
+    const constraintReservedChars = constraintPreview ? Math.max(0, constraintPreview.text.length - MEMORY_REFERENCE_HEADER.length) : 0;
+    const taskPrep = prepareOpenTasksSection(openTasks, { maxItems: settings.maxItemsPerTurn, maxChars: Math.max(0, Math.min(settings.maxCharsPerTurn - constraintReservedChars, remainingBudget)), state });
     const taskOverhead = taskPrep.section ? taskPrep.section.length + 1 : 0;
     const turnRecallBudget = Math.max(0, settings.maxCharsPerTurn - taskOverhead);
     const nonConstraintRecallBudget = Math.max(0, Math.min(settings.maxCharsPerTurn, remainingBudget) - taskOverhead);

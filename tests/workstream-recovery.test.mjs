@@ -278,12 +278,17 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
   await withTempDir(async (ws) => {
     const h = makeHarness(ws, { retryBaseMs: 15 });
     try {
-      // 1) Clean interrupted active workstream (effectStarted=1, no uncertain actions) -> auto-resumes full on continue
+      // 1a) Interrupted workstream with effectStarted=1 and no uncertain actions -> downgrades to reconcile_readonly
       h.workstreams.createWorkstream({ slug: 'social-ops', title: 'Social Ops', autonomy: 'full', platforms: ['X'] });
       const { task: tSoc } = h.runtime.triggerStep('social-ops', { source: 'user', summary: 'Ep04 US morning peak' });
       h.store.tasks.claim(tSoc);
       h.store.tasks.markSideEffect(tSoc.id);
       h.store.tasks.updateCheckpoint(tSoc.id, JSON.stringify({ stage: 'tool', detail: 'File artifacts/x/ep03-harness-diagram.png (completed)' }));
+
+      // 1b) Clean pre-effect interrupted active workstream (effectStarted=0, no uncertain actions) -> auto-resumes full on continue
+      h.workstreams.createWorkstream({ slug: 'clean-ops', title: 'Clean Ops', autonomy: 'full', platforms: ['X'] });
+      const { task: tClean } = h.runtime.triggerStep('clean-ops', { source: 'user', summary: 'Ep05 pre-effect' });
+      h.store.tasks.claim(tClean);
 
       // 2) Interrupted active workstream WITH uncertain external action -> read-only reconcile citing action ID
       h.workstreams.createWorkstream({ slug: 'blog-ops', title: 'Blog Ops', autonomy: 'full', platforms: ['CSDN', '博客园'] });
@@ -328,19 +333,30 @@ test('Startup auto-recovery resumes clean interrupted runs, reconciles uncertain
       assert.equal(h.store.tasks.getById(tAppr.id).humanCheckReason, 'approval_interrupted');
 
       const recovered = h.runtime.recoverInterruptedOnStartup();
-      assert.deepEqual(recovered.sort(), ['blog-ops', 'social-ops']);
+      assert.deepEqual(recovered.sort(), ['blog-ops', 'clean-ops', 'social-ops']);
 
-      // social-ops recovered to queued full continue run, clearing reason on cancelled stale task
+      // social-ops (effectStarted=1, uncertain=0) downgraded safely to reconcile_readonly, clearing reason on cancelled stale task
       assert.equal(h.store.tasks.getById(tSoc.id).status, 'cancelled');
       assert.equal(h.store.tasks.getById(tSoc.id).humanCheckReason, undefined);
       const nextSoc = h.workstreams.getWorkstream('social-ops').recentRuns[0];
       assert.equal(nextSoc.status, 'queued');
-      assert.equal(nextSoc.sideEffect, true);
+      assert.equal(nextSoc.sideEffect, false);
+      assert.equal(nextSoc.capabilityCeiling?.readOnly, true);
+      assert.equal(nextSoc.capabilityCeiling?.denyPlatformWrites, true);
       const socPayload = JSON.parse(nextSoc.payloadJson);
       assert.equal(socPayload.trigger.source, 'continue');
-      assert.equal(socPayload.recoveryMode, 'transient');
-      assert.equal(socPayload.autonomy, 'full');
+      assert.equal(socPayload.recoveryMode, 'reconcile_readonly');
       assert.match(socPayload.trigger.summary, /ep03-harness-diagram\.png/);
+
+      // clean-ops (effectStarted=0, uncertain=0) auto-resumed full continue run
+      assert.equal(h.store.tasks.getById(tClean.id).status, 'cancelled');
+      const nextClean = h.workstreams.getWorkstream('clean-ops').recentRuns[0];
+      assert.equal(nextClean.status, 'queued');
+      assert.equal(nextClean.sideEffect, true);
+      const cleanPayload = JSON.parse(nextClean.payloadJson);
+      assert.equal(cleanPayload.trigger.source, 'continue');
+      assert.equal(cleanPayload.recoveryMode, 'transient');
+      assert.equal(cleanPayload.autonomy, 'full');
 
       // blog-ops recovered to reconcile_readonly with uncertain action ID cited
       assert.equal(h.store.tasks.getById(tBlog.id).status, 'cancelled');

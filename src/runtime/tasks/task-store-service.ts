@@ -14,6 +14,7 @@ import { stableJson } from '../../kernel/stable-json.js';
 export interface TaskStoreAdmissionOptions {
   workstreams?: Pick<WorkstreamRepo, 'getBySlug'>;
   schedulerControl?: SchedulerControlRepo;
+  locks?: { releaseAll(taskId: string): number; releaseOrphaned?(): number };
 }
 
 const FORGED_PAYLOAD_KEYS = ['_model', '_originScopeId', '_originMessageId', '_capability', '_parentTaskId', '_stopGeneration', '_origin', '_trusted', '_memoryLineage'] as const;
@@ -37,6 +38,7 @@ export class TaskStoreService {
     for (const task of active) {
       if (task.kind === 'system-sandbox' && (task.status === 'queued' || task.status === 'waiting_approval')) {
         this.taskRepo.updateStatus(task.id, 'cancelled');
+        this.admission?.locks?.releaseAll(task.id);
         continue;
       }
       if (task.status === 'queued' && ctrl && (task.stopGeneration ?? 0) < ctrl.stopGeneration) {
@@ -44,6 +46,7 @@ export class TaskStoreService {
           taskId: task.id, scopeId: task.scopeId, status: 'cancelled',
           summary: 'Cancelled queued task from superseded stop generation.', finishedAt: new Date().toISOString(),
         }));
+        this.admission?.locks?.releaseAll(task.id);
         this.eventBus.emit('task.updated', {
           taskId: task.id, scopeId: task.scopeId, status: 'cancelled', summary: 'Cancelled stale queued task after stop generation advance.',
         });
@@ -54,6 +57,7 @@ export class TaskStoreService {
         const wasApproval = task.status === 'waiting_approval';
         const reason: TaskHumanCheckReason = wasApproval ? 'approval_interrupted' : 'crash_interrupted';
         this.taskRepo.updateStatus(task.id, 'needs_human_check', undefined, reason);
+        this.admission?.locks?.releaseAll(task.id);
         needsCheckIds.push(task.id);
         this.eventBus.emit('task.updated', {
           taskId: task.id, scopeId: task.scopeId,
@@ -64,6 +68,7 @@ export class TaskStoreService {
         });
       } else {
         this.taskRepo.updateStatus(task.id, 'queued');
+        this.admission?.locks?.releaseAll(task.id);
         recoveredIds.push(task.id);
         this.eventBus.emit('task.updated', {
           taskId: task.id, scopeId: task.scopeId,
@@ -72,6 +77,7 @@ export class TaskStoreService {
         });
       }
     }
+    this.admission?.locks?.releaseOrphaned?.();
     if (this.approvalRepo) {
       for (const appr of this.approvalRepo.listPending()) {
         this.approvalRepo.resolve(appr.id, 'denied', 'Cleared orphaned approval after service restart');

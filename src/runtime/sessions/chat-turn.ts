@@ -173,7 +173,7 @@ export function buildChatPrompt(deps: PromptSources, ctxMgr: ChatContextManager,
       ...scopeData, slots, persona,
     });
     entry.seeded = true;
-    return { payload: `${bootstrap}\n\n---\n\n${memBlock}User: ${buildTurnEnvelope(cleanInput, activeTasks, persona)}`, isBootstrap: true };
+    return { payload: `${bootstrap}\n\n---\n\n${memBlock}User: ${buildTurnEnvelope(cleanInput, [], persona)}`, isBootstrap: true };
   }
   const deltaNote = diffDynCapabilities(entry.lastCapSummaries, dynCaps);
   return { payload: `${memBlock}${buildTurnEnvelope(cleanInput, activeTasks, persona, deltaNote)}`, isBootstrap: false };

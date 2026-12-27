@@ -199,6 +199,11 @@ export class SqliteMemoryOutbox implements MemoryOutboxRepo {
     }
   }
 
+  resetStaleSending(): number {
+    const res = this.db.prepare("UPDATE memory_outbox SET status = 'pending', next_retry_at = NULL WHERE status = 'sending'").run();
+    return Number(res.changes);
+  }
+
   markAcked(ids: readonly number[], ackedAt = new Date().toISOString()): void {
     const getRow = this.db.prepare('SELECT entity_kind, payload_json FROM memory_outbox WHERE id = ?');
     const updScrub = this.db.prepare(

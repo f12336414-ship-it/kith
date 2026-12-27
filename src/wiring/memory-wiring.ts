@@ -94,6 +94,8 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
     };
   }
 
+  deps.outbox.resetStaleSending?.();
+
   const client = new MemoryHttpClient({
     baseUrl: initial.baseUrl,
     mcpGatewayUrl: initial.mcpGatewayUrl,

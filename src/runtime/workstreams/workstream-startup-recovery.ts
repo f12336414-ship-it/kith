@@ -148,6 +148,27 @@ export function clearStaleHumanCheckTasksWithRecords(
   return cancelled;
 }
 
+export function clearSupersededHumanCheckTasks(
+  taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>,
+  slug: string,
+  taskIds: readonly string[],
+  reason: string,
+  onCancelledTask?: (taskId: string) => void,
+): number {
+  const allow = new Set(taskIds);
+  const now = new Date().toISOString();
+  let count = 0;
+  for (const task of taskRepo.listActive()) {
+    if (task.status !== 'needs_human_check' || !allow.has(task.id)) continue;
+    const taskSlug = readStep(task.payloadJson).slug || parseWorkstreamScopeSlug(task.scopeId);
+    if (taskSlug !== slug) continue;
+    taskRepo.updateStatus(task.id, 'cancelled', JSON.stringify({ taskId: task.id, status: 'cancelled', summary: reason, finishedAt: now }));
+    onCancelledTask?.(task.id);
+    count += 1;
+  }
+  return count;
+}
+
 export function clearStaleHumanCheckTasks(
   taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>,
   slug: string,
@@ -235,16 +256,14 @@ export function recoverInterruptedWorkstreams(deps: {
   }
   for (const meta of deps.workstreams.automaticTargets()) {
     const stale = staleBySlug.get(meta.slug);
-    if (!stale?.length || liveSlugs.has(meta.slug)) continue;
-    if (stale.some((t) => t.humanCheckReason !== 'crash_interrupted')) continue;
-
+    if (!stale?.length || liveSlugs.has(meta.slug) || stale.some((t) => t.humanCheckReason !== 'crash_interrupted')) continue;
     const ws = deps.workstreams.getWorkstream(meta.slug);
     if (!ws || ws.status !== 'active' || ws.autonomy === 'manual') continue;
     const uncertain = pendingScopeActions(deps.actionRepo, ws.slug, activeTasks);
-    const readOnlyReconcile = stale.every(isReadOnlyReconcileTask) && uncertain.length > 0;
+    const anyEffectStarted = stale.some((t) => Boolean(t.effectStarted));
+    const readOnlyReconcile = stale.every(isReadOnlyReconcileTask) && (uncertain.length > 0 || anyEffectStarted);
     if (ws.waitFor === 'user' || ((ws.waitFor === 'circuit_open' || deps.schedule.getCircuit(ws.slug)) && !readOnlyReconcile)) continue;
 
-    clearStaleHumanCheckTasks(deps.taskRepo, ws.slug, '服务重启后自动接管恢复，已清理中断任务。', deps.onCancelledTask);
     const latest = stale[0];
     const prev = readStep(latest.payloadJson);
     const prevRunIndex = readStepRunIndex(latest.payloadJson);
@@ -252,37 +271,24 @@ export function recoverInterruptedWorkstreams(deps: {
     const autonomyLimit = restrictAutonomy(prev.autonomy, ws.autonomy);
     const prevStep = readPrevSummary(latest);
     const ckpt = readCheckpointDetail(latest);
-
+    const baseOpts = {
+      source: 'continue' as const, autonomyLimit, supersedeHumanCheckTaskIds: stale.map((t) => t.id),
+      ...(prevRunIndex ? { runIndex: prevRunIndex } : {}), ...(prevCarry ? { data: prevCarry } : {}),
+    };
+    const needReadOnly = uncertain.length > 0 || anyEffectStarted;
+    const refText = `${prevStep}${ckpt ? `；检查点：${ckpt}` : ''}`;
     const opts: WorkstreamTriggerOptions = uncertain.length > 0
-      ? {
-        source: 'continue',
-        recoveryMode: 'reconcile_readonly',
-        autonomyLimit,
-        ...(prevRunIndex ? { runIndex: prevRunIndex } : {}),
-        ...(prevCarry ? { data: prevCarry } : {}),
-        summary: `服务重启恢复只读核验：上次任务（${prevStep}${ckpt ? `；检查点：${ckpt}` : ''}）中断，存在未决台账 ${uncertain.map((a) => `${a.id}(${a.platform}${a.targetHint ? `:${a.targetHint}` : ''})`).join('、')}。请先只读核对线上状态并调用 kith_action_reconcile 收口，再输出下一步计划（严禁重复发帖）。`,
-      }
-      : {
-        source: 'continue',
-        recoveryMode: 'transient',
-        autonomyLimit,
-        ...(prevRunIndex ? { runIndex: prevRunIndex } : {}),
-        ...(prevCarry ? { data: prevCarry } : {}),
-        summary: `服务重启自动恢复：上次任务（${prevStep}${ckpt ? `；检查点：${ckpt}` : ''}）中断，当前无未决台账（uncertain=0）。请先核对检查点与近期记录确认是否已生效（避免重复发布），再继续完成当前工作流。`,
-      };
-
+      ? { ...baseOpts, recoveryMode: 'reconcile_readonly', summary: `服务重启恢复只读核验：上次任务（${refText}）中断，存在未决台账 ${uncertain.map((a) => `${a.id}(${a.platform}${a.targetHint ? `:${a.targetHint}` : ''})`).join('、')}。请先只读核对线上状态并调用 kith_action_reconcile 收口，再输出下一步计划（严禁重复发帖）。` }
+      : anyEffectStarted
+        ? { ...baseOpts, recoveryMode: 'reconcile_readonly', summary: `服务重启只读核验：上次任务（${refText}）已执行副作用操作（无未决台账）后中断。请先只读核对检查点、本地产物与线上状态确认是否已生效，再输出下一步计划（本轮只读，严禁重复写入或发布）。` }
+        : { ...baseOpts, recoveryMode: 'transient', summary: `服务重启自动恢复：上次任务（${refText}）中断，当前无未决台账（uncertain=0）。请先核对检查点与近期记录确认是否已生效（避免重复发布），再继续完成当前工作流。` };
     const res = deps.triggerStep(ws.slug, opts);
-    if (res.accepted) {
-      deps.activity?.recordRecovery(
-        ws.slug,
-        uncertain.length > 0
-          ? `检测到重启中断且存在 ${uncertain.length} 笔未决台账，已自动发起只读核对恢复`
-          : '检测到重启中断（无未决台账），已自动恢复继续推进',
-        uncertain.length > 0 ? 'warn' : 'ok',
-        res.task?.id,
-      );
-      recovered.push(ws.slug);
-    }
+    if (!res.accepted) continue;
+    const msg = uncertain.length > 0
+      ? `检测到重启中断且存在 ${uncertain.length} 笔未决台账，已自动发起只读核对恢复`
+      : anyEffectStarted ? '检测到重启中断且任务已产生副作用（无未决台账），已降级为只读核对恢复' : '检测到重启中断（无未决台账），已自动恢复继续推进';
+    deps.activity?.recordRecovery(ws.slug, msg, needReadOnly ? 'warn' : 'ok', res.task?.id);
+    recovered.push(ws.slug);
   }
   return recovered;
 }

@@ -181,8 +181,10 @@ export class ChatLane {
       ensureCurrent();
       tracker.recordStep('session', warmReused ? '复用温热会话' : '创建模型会话', sessStartMs, `${engine} · ${scopeId}`);
       const wsSlug = parseWorkstreamScopeSlug(scopeId);
+      const hasPriorTurns = entry.seeded || entry.turnsInSession > 0;
+      const activeTasks = this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId);
       const recallPromise = !systemTrigger && this.deps.memoryRecall
-        ? this.deps.memoryRecall.recallForChatTurn({ scopeId, sessionId: entry.handle.sessionId, query: cleanInput, isWarmSession: warmReused, isAcpEngine: engine.startsWith('acp:'), workId: wsSlug ? this.deps.resolveWorkId?.(wsSlug) : undefined }).catch(() => null)
+        ? this.deps.memoryRecall.recallForChatTurn({ scopeId, sessionId: entry.handle.sessionId, query: cleanInput, isWarmSession: hasPriorTurns, isAcpEngine: engine.startsWith('acp:'), excludeTaskIds: activeTasks.map((t) => t.id), workId: wsSlug ? this.deps.resolveWorkId?.(wsSlug) : undefined }).catch(() => null)
         : Promise.resolve(null);
       const { persisted, historySuffix, promptSuffix } = persistChatAttachments(attachments, entry.handle.sessionId, userMsgId, this.deps.maintenance);
       const discoveryHint = !systemTrigger ? this.deps.resolveDiscoveryHint?.(cleanInput, scopeId) : undefined;
@@ -190,9 +192,7 @@ export class ChatLane {
       const recordContent = systemTrigger ? (historyContent || cleanInput.slice(0, 200)) : `${cleanInput}${historySuffix}`;
       if (!systemTrigger && !taskId) this.deps.onVerifiedUserMessage?.({ text: cleanInput, scopeId, messageId: userMsgId });
       if (!this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, turnId, ...(this.activeTurnMemoryLineage ? { memoryLineage: this.activeTurnMemoryLineage } : {}), createdAt: new Date().toISOString() });
-
       const ctxStartMs = Date.now();
-      const activeTasks = this.deps.tasks.listActiveTasks().filter((t) => (t.scopeId ?? 'main') === scopeId);
       const dynCaps = this.deps.getDynamicCapabilities?.() ?? [];
       const recalledMemory = await recallPromise;
       const { payload, isBootstrap } = buildChatPrompt(this.deps, this.ctxMgr, this.slots, entry, userMsgId, turnInput, activeTasks, dynCaps, recalledMemory);

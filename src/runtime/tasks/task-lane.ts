@@ -215,6 +215,7 @@ export class TaskLaneManager {
     const attempt = this.running.get(taskId);
     if (!attempt) {
       this.systemRuns.reject(taskId, reason);
+      this.deps.locks.releaseAll(taskId);
       return;
     }
     attempt.acceptingTools = false;

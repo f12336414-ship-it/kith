@@ -99,6 +99,7 @@ export interface MemorySyncStats {
 
 export interface MemoryOutboxRepo {
   claimPending(limit?: number, nowIso?: string): MemoryOutboxItem[];
+  resetStaleSending?(): number;
   markAcked(ids: readonly number[], ackedAt?: string): void;
   markConflict(id: number, error: string): void;
   markRetry(id: number, error: string, nextRetryAt: string, permanent?: boolean): void;

@@ -152,7 +152,7 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
   }
 
   recentRuns(slug: string, limit: number) {
-    return this.db.prepare(SELECT_TASKS + " WHERE scope_id = ? AND kind != 'system-sandbox' ORDER BY updated_at DESC, rowid DESC LIMIT ?")
+    return this.db.prepare(SELECT_TASKS + " WHERE scope_id = ? AND kind != 'system-sandbox' ORDER BY created_at DESC, rowid DESC LIMIT ?")
       .all(workstreamScopeId(slug), limit).map(mapTaskRow);
   }
 

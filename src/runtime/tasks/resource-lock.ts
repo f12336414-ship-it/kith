@@ -46,6 +46,15 @@ export class ResourceLockManager {
     return this.repo.releaseTaskLocks(taskId);
   }
 
+  releaseOrphaned(): number {
+    const owners = new Set(this.repo.listActive().map((l) => l.ownerTaskId));
+    let released = 0;
+    for (const ownerTaskId of owners) {
+      if (!this.leases.has(ownerTaskId)) released += this.repo.releaseTaskLocks(ownerTaskId);
+    }
+    return released;
+  }
+
   retryDelayMs(blockedKeys: ReadonlySet<string>): number {
     if (!blockedKeys.size) return Infinity;
     const expirations = this.listActive()
