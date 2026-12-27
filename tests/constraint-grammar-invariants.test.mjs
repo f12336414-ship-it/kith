@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
+import { parseLocalTighteningDirectives } from '../dist/domain/permissions/local-tightening-parser.js';
+import { mergeActiveConstraints } from '../dist/runtime/memory/constraint-compaction.js';
+import { parseConstraintClause, splitRuleClauses } from '../dist/runtime/memory/constraint-parser.js';
+import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
+
+const msg = (id, content, minutesAgo = 1) => ({
+  id,
+  sessionId: 's1',
+  scopeId: 'main',
+  role: 'user',
+  content,
+  createdAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+});
+
+test('longest-match verb lexicon never splits 使用 as 使 + 用', () => {
+  const c1 = parseConstraintClause('日报使用 A 方案', 'm1', 0);
+  assert.equal(c1.isRule, true);
+  assert.equal(c1.object, '日报');
+  assert.equal(c1.value, 'a 方案');
+
+  const merged = mergeActiveConstraints([], [
+    msg('m1', '日报使用 A 方案，周报采用 B 方案', 5),
+    msg('m2', '日报改用 C 方案', 3),
+  ]);
+  assert.ok(merged.constraints.some((c) => c.includes('日报改用 C 方案')), merged.constraints.join(' | '));
+  assert.ok(merged.constraints.some((c) => c.includes('周报采用 B 方案')), merged.constraints.join(' | '));
+  assert.ok(!merged.constraints.some((c) => c.includes('A 方案')), merged.constraints.join(' | '));
+});
+
+test('subject carry-over binds 日报不用 A 方案了，改用 C 方案 without ambiguity', () => {
+  const clauses = splitRuleClauses('日报不用 A 方案了，改用 C 方案');
+  assert.equal(clauses.length, 1);
+  assert.equal(clauses[0], '日报改用 C 方案');
+
+  const merged = mergeActiveConstraints([], [
+    msg('m1', '日报用 A 方案，周报用 B 方案', 5),
+    msg('m2', '日报不用 A 方案了，改用 C 方案', 3),
+  ]);
+  assert.ok(merged.constraints.some((c) => c.includes('日报改用 C 方案') && !c.includes('指代未明确')), merged.constraints.join(' | '));
+  assert.ok(merged.constraints.some((c) => c.includes('周报用 B 方案')), merged.constraints.join(' | '));
+  assert.ok(!merged.constraints.some((c) => c.includes('A 方案')), merged.constraints.join(' | '));
+});
+
+test('handles 改成 / 保持 / parenthetical and plus-sign values', () => {
+  const m1 = mergeActiveConstraints([], [
+    msg('m1', '日报改成 Markdown 表格，周报保持纯文本', 5),
+    msg('m2', '周报改用 JSON 格式', 3),
+  ]);
+  assert.ok(m1.constraints.some((c) => c.includes('日报改成 Markdown 表格')), m1.constraints.join(' | '));
+  assert.ok(m1.constraints.some((c) => c.includes('周报改用 JSON 格式')), m1.constraints.join(' | '));
+  assert.ok(!m1.constraints.some((c) => c.includes('纯文本')), m1.constraints.join(' | '));
+
+  const m2 = mergeActiveConstraints([], [
+    msg('m1', '日报用 A 方案（含指标）', 5),
+    msg('m2', '日报改为 C 方案 + 图表', 3),
+  ]);
+  assert.ok(m2.constraints.some((c) => c.includes('C 方案 + 图表')), m2.constraints.join(' | '));
+  assert.ok(!m2.constraints.some((c) => c.includes('A 方案（含指标）')), m2.constraints.join(' | '));
+});
+
+test('questions, hypotheticals, and quoted examples never create or evict constraints', () => {
+  const base = mergeActiveConstraints([], [msg('m1', '日报用 A 方案', 10)]).constraints;
+  const after = mergeActiveConstraints(base, [
+    msg('m2', '日报用 A 方案吗？', 5),
+    msg('m3', '如果日报改用 C 方案会怎样？', 4),
+    msg('m4', '他说："日报改用 D 方案"', 3),
+  ]);
+  assert.equal(after.constraints.length, 1);
+  assert.ok(after.constraints[0].includes('日报用 A 方案'));
+});
+
+test('chained warm-turn revisions A -> C -> D reset warm session at every step', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-cg-'));
+  const store = createSqliteStorage(path.join(dir, 'kith.db'), dir);
+  try {
+    const mgr = new ChatContextManager({ messageRepo: store.messages, maintenance: store.maintenance });
+    store.messages.saveScopeContext({
+      scopeId: 'main',
+      constraints: ['[msg:m1] 日报用 A 方案'],
+      summaryText: '',
+      updatedAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+    });
+    // Step 1: A -> C supersedes compacted constraint m1 -> resetWarm=true
+    const r1 = mgr.resolveTurnScope('main', '日报改用 C 方案');
+    assert.equal(r1.resetWarm, true);
+    store.messages.append(msg('m2', '日报改用 C 方案', 2));
+
+    // Step 2: C -> D supersedes UNCOMPACTED tail constraint m2 -> resetWarm MUST still be true!
+    const r2 = mgr.resolveTurnScope('main', '日报改用 D 方案');
+    assert.equal(r2.resetWarm, true);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shared PLATFORM_ALIASES gives local-tightening-parser email scope matching', () => {
+  const parsed = parseLocalTighteningDirectives('禁止自动发送邮件', { defaultScopeId: 'main' });
+  assert.ok(parsed.some((d) => d.actionKey === 'mail' && d.scopeKey === 'email'), JSON.stringify(parsed));
+});
+
+test('trailing temporal adverbs normalize object cleanly and casual narrative chat creates 0 rules', () => {
+  const m1 = mergeActiveConstraints([], [
+    msg('m1', '日报用 A 方案，周报用 B 方案', 10),
+    msg('m2', '日报以后改用 C 方案', 5),
+  ]);
+  assert.ok(m1.constraints.some((c) => c.includes('日报以后改用 C 方案')), m1.constraints.join(' | '));
+  assert.ok(m1.constraints.some((c) => c.includes('周报用 B 方案')), m1.constraints.join(' | '));
+  assert.ok(!m1.constraints.some((c) => c.includes('A 方案')), m1.constraints.join(' | '));
+
+  const m2 = mergeActiveConstraints(m1.constraints, [msg('m3', '日报现在改为 D 方案', 2)]);
+  assert.ok(m2.constraints.some((c) => c.includes('日报现在改为 D 方案')), m2.constraints.join(' | '));
+  assert.ok(!m2.constraints.some((c) => c.includes('C 方案')), m2.constraints.join(' | '));
+
+  const casual = ['我今天用 Python 写了个脚本', '我昨天用手机拍了张照', '他刚才用微信发给我了'];
+  for (const line of casual) {
+    assert.equal(parseConstraintClause(line, 'mc', 0).isRule, false, `Expected isRule=false for: ${line}`);
+  }
+  const casualMerged = mergeActiveConstraints([], casual.map((text, idx) => msg(`c${idx}`, text, 3 - idx)));
+  assert.equal(casualMerged.constraints.length, 0, casualMerged.constraints.join(' | '));
+});

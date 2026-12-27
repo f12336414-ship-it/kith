@@ -76,7 +76,7 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
   if (payload.project !== slug) return 'cancel';
   const ceilingAutonomy = task.capabilityCeiling?.autonomy ?? payload.autonomy;
   const autonomy = restrictAutonomy(ceilingAutonomy, ws.autonomy);
-  const readonlyReconcile = (payload.recoveryMode === 'reconcile_readonly' && ws.autonomy !== 'manual') || Boolean(task.capabilityCeiling?.readOnly);
+  const readonlyReconcile = Boolean(task.capabilityCeiling?.readOnly) || payload.recoveryMode === 'reconcile_readonly';
   if (payload.trigger?.source !== 'user') {
     if (autonomy === 'manual' && !readonlyReconcile) return 'cancel';
     if (ws.waitFor === 'user' || (ws.waitFor === 'circuit_open' && !readonlyReconcile)) return 'defer';

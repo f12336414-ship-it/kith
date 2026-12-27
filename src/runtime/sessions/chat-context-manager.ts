@@ -75,10 +75,10 @@ export class ChatContextManager implements ContextLookupPort {
   }
 
   private turnSupersedesCompactedConstraint(scopeId: string, userText: string): boolean {
-    const saved = this.deps.messageRepo.getScopeContext?.(scopeId)?.constraints ?? [];
-    if (saved.length === 0) return false;
+    const active = this.getActiveScopeConstraints(scopeId);
+    if (active.length === 0) return false;
     const probe: ChatMessage = { id: '__pending_turn__', sessionId: '', scopeId, role: 'user', content: userText, createdAt: new Date().toISOString() };
-    const { supersededIds, evictedBodies } = filterActiveConstraints(saved, [probe]);
+    const { supersededIds, evictedBodies } = filterActiveConstraints(active, [probe]);
     return supersededIds.size > 0 || evictedBodies.size > 0;
   }
 

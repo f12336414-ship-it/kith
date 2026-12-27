@@ -2,6 +2,7 @@ import type {
   LocalExecutionConstraintEffect,
   MemoryConstraintActionCategory,
 } from '../../contracts/memory-constraints.js';
+import { PLATFORM_ALIASES } from '../../contracts/platform-aliases.js';
 
 export interface KnownWorkstreamHint {
   slug: string;
@@ -25,16 +26,6 @@ const HEDGED_RE = /(?:也许|可能|好像|似乎|大概|不确定|暂定|考虑
 const AUTO_GATE_RE = /(?:(?:不要|禁止|严禁|不允许|不可以|不能|不许|不可|不得|不准|别|不再|停止|取消|关闭)自动|(?:不要|禁止|严禁|不允许|不可以|不能|别)直接|先审|先确认|让我确认|需确认|需要确认|人工确认|审批后|确认后再|不要无人值守|\b(?:no\s+auto|not\s+auto|never\s+auto|forbid\s+auto|disable\s+auto|don't\s+auto|do\s+not\s+auto|confirm\s+before|ask\s+before|ask\s+first|require\s+approval|manual\s+approval)\b)/i;
 const HARD_TIGHTEN_RE = /(?:严禁|禁止|绝不|永远不要|永远不|不得|不准|不允许|不可以|不能|不许|不可|不让|切勿|勿|不要|别再|停止|暂停|取消|不再|\b(?:forbid|prohibit|ban|disallow|never|must\s+not|not\s+allowed|do\s+not|don't|cannot|can't)\b)/i;
 const GLOBAL_SCOPE_RE = /(?:所有平台|全部平台|所有工位|全部工位|所有渠道|全部渠道|全局|一律|任何平台|\ball\s+platforms\b|\bglobally\b)/i;
-
-const PLATFORM_ALIASES: Readonly<Record<string, readonly string[]>> = {
-  x: ['x', 'twitter', '推特', '推文'],
-  csdn: ['csdn'],
-  cnblogs: ['cnblogs', '博客园'],
-  juejin: ['juejin', '掘金'],
-  douyin: ['douyin', '抖音'],
-  zhihu: ['zhihu', '知乎'],
-  github: ['github'],
-};
 
 const ASCII_ALIAS_RE = /^[a-z0-9_-]+$/i;
 

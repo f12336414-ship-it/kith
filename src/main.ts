@@ -71,7 +71,6 @@ import { WorkstreamService } from './runtime/workstreams/workstream-service.js';
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_DIR = process.env.KITH_WORKSPACE_DIR ? path.resolve(process.env.KITH_WORKSPACE_DIR) : path.join(ROOT_DIR, 'workspace');
 const WEB_DIR = path.join(ROOT_DIR, 'web');
-
 async function bootstrap(): Promise<void> {
   const eventBus = new EventBus();
   const routes: ConstructorParameters<typeof WebChannel>[1] = [];
@@ -216,7 +215,10 @@ async function bootstrap(): Promise<void> {
       if (s) chatLane.invalidateScope(s);
       workstreamRuntime.onTaskCompleted(task, receipt, raw);
     },
-    onReceiptSettled: (receipt, raw, payloadJson) => { discovery.onTaskCompleted(receipt, raw, payloadJson); },
+    onReceiptSettled: (receipt, raw, payloadJson) => {
+      discovery.onTaskCompleted(receipt, raw, payloadJson);
+      if (receipt.status === 'done' && receipt.scopeId?.startsWith('ws:')) workstreamRuntime.settleCompletedWorkstreamRecovery(receipt);
+    },
     handleMissionCompleted: (task, receipt, raw) => missions.onTaskSettled(task, receipt, raw),
     handleMissionNonTerminal: (taskId, status) => missions.onTaskNonTerminal(taskId, status),
     recordScopeMirror: (receipt, raw) => { const s = chatContext.recordTaskReceiptToScope(receipt, raw); if (s) chatLane.invalidateScope(s); },
@@ -261,8 +263,8 @@ async function bootstrap(): Promise<void> {
     memoryRecall: memoryService.recallBridge, memoryDelegation: memoryService.delegationManager, resolveWorkId, isMemoryServiceEnabled: () => memoryService.enabled,
     resolveSiteCredentialEnv: (sites) => buildTaskCredentialEnv(sites, (k) => secrets.get(k)),
   });
-  workstreamRuntime.start(); workstreamRuntime.recoverInterruptedOnStartup();
-  taskCompletion.start();
+  workstreamRuntime.start(); taskCompletion.start();
+  workstreamRuntime.recoverInterruptedOnStartup();
   try { missions.reconcileOnStartup(); } catch (err) { console.warn('[kith] Mission startup reconcile error:', redactSecrets(err instanceof Error ? err.message : String(err))); }
   taskLane.kick();
   const workstreamSync = wireWorkstreamSyncAndAudit({
@@ -285,10 +287,8 @@ async function bootstrap(): Promise<void> {
   console.log(`[kith] Web UI ready on http://127.0.0.1:${webChannel.getPort()}`);
   if (authService.getAuthStatus().authorized) chatLane.warmUp(); browserLauncher.warmUp();
   const shutdown = async () => {
-    stopJobs();
-    signalWatcher.stop();
-    workstreamSync.dispose();
-    memoryService.dispose();
+    stopJobs(); signalWatcher.stop();
+    workstreamSync.dispose(); memoryService.dispose();
     for (const svc of [actionGuard, taskCompletion, loginResume, workstreams, workstreamActivity, proactive, workstreamRuntime, loginPrompts, oauthManager, qqQrBind, browserCoordinator, browsers]) svc.dispose();
     await Promise.all([webChannel.stop(), qqBotChannel.stop(), weixinChannel.stop(), taskLane.dispose(), chatLane.dispose(), mcpServer.stop()]);
     storage.close(); releaseLease();

@@ -53,14 +53,16 @@ export class WorkstreamRuntime {
   }
 
   isStopped(): boolean { return this.deps.schedulerControl?.getControlState().state === 'stopped'; }
-
   resumeScheduling(): void {
     if (this.isStopped()) return;
-    this.schedule.resume();
-    this.deps.proactive.kickDeliveries?.();
+    this.schedule.resume(); this.deps.proactive.kickDeliveries?.();
   }
   flushEvents(slug: string): void { if (!this.isStopped()) this.monitorBridge.router?.flushWorkstream(slug); }
-
+  settleCompletedWorkstreamRecovery(receipt: TaskReceipt): boolean {
+    const recovered = clearCircuitOnWorkstreamRecovery(receipt, this.deps);
+    if (recovered && receipt.scopeId?.startsWith('ws:')) this.monitorBridge.router?.flushWorkstream(receipt.scopeId.slice(3));
+    return recovered;
+  }
   start(): void {
     if (this.unsubs.length) return;
     this.schedule.start(this.deps.eventBus);
@@ -75,11 +77,7 @@ export class WorkstreamRuntime {
           if (ws.waitFor === 'capability') this.triggerStep(ws.slug, { source: 'capability', summary: `新能力 ${ev.summary} 已就绪，继续推进。` });
         }
       }),
-      this.deps.eventBus.on('task.completed', ({ receipt }) => {
-        if (clearCircuitOnWorkstreamRecovery(receipt, this.deps) && receipt.scopeId?.startsWith('ws:')) {
-          this.monitorBridge.router?.flushWorkstream(receipt.scopeId.slice(3));
-        }
-      }),
+      this.deps.eventBus.on('task.completed', ({ receipt }) => { this.settleCompletedWorkstreamRecovery(receipt); }),
       this.deps.eventBus.on('task.cancelled', ({ taskId }) => { this.handleTaskCancelled(taskId); }),
     ];
   }
@@ -251,6 +249,7 @@ export class WorkstreamRuntime {
   onTaskCompleted(task: TaskRecord, receipt: TaskReceipt, rawOutput?: string): void {
     const { slug, burstTurn, retryCount, autonomy } = readStep(task.payloadJson);
     if (!slug || !this.deps.schedule.canApplyStep(slug, task.id)) return;
+    if (receipt.status === 'done') clearCircuitOnWorkstreamRecovery(receipt, this.deps);
     const current = this.deps.workstreams.getWorkstream(slug);
     if (!current) return;
     const plan = this.monitorBridge.router?.planTaskCompletion(task, receipt, rawOutput);
@@ -272,8 +271,13 @@ export class WorkstreamRuntime {
       : receipt.status === 'failed'
         ? prepareFailedEffect(this.deps, ws, task, receipt, receipt.summary, burstTurn, retryCount, { retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, carryData, runIndex })
         : {};
+    const mustCommitFailureSafety = receipt.status === 'failed' && (
+      isReconcileTask(task)
+      || Boolean(effect.circuit)
+      || effect.enqueue?.options.recoveryMode === 'reconcile_readonly'
+    );
     const normWait = (s?: string) => (s ?? '').trim().replace(/[\r\n]+/g, ' ');
-    if (current.waitFor === 'user' && (!effect.patch || normWait(current.waitReason) !== normWait(effect.patch.waitReason))) {
+    if (current.waitFor === 'user' && !mustCommitFailureSafety && (!effect.patch || normWait(current.waitReason) !== normWait(effect.patch.waitReason))) {
       this.commitStep(task.id, slug, plan);
       return;
     }
@@ -290,8 +294,6 @@ export class WorkstreamRuntime {
   }
   private trackHandledLogin(id: string): void {
     this.handledLoginIds.add(id);
-    if (this.handledLoginIds.size <= 100) return;
-    const first = this.handledLoginIds.values().next().value;
-    if (first) this.handledLoginIds.delete(first);
+    if (this.handledLoginIds.size > 100) this.handledLoginIds.delete(this.handledLoginIds.values().next().value!);
   }
 }

@@ -12,9 +12,10 @@ import { pendingScopeActions } from './workstream-recovery.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 import type { WorkstreamService } from './workstream-service.js';
 import {
+  assessWorkstreamSafety,
   clearSupersededHumanCheckTasks,
   hasRemainingHumanCheck,
-  isWorkstreamLoopTask,
+  parseWorkstreamTaskMeta,
   readSupersedesTaskId,
 } from './workstream-human-check.js';
 import { transitionWorkstreamWait } from './workstream-state-machine.js';
@@ -99,16 +100,6 @@ export function clearCircuitOnWorkstreamRecovery(
     }
   }
   return recovered;
-}
-
-function isReadOnlyReconcileTask(task: TaskRecord): boolean {
-  if (task.kind === 'workstream-reconcile') return true;
-  try {
-    const parsed = JSON.parse(task.payloadJson) as { readOnly?: unknown; trigger?: { recoveryMode?: unknown } };
-    return parsed.readOnly === true || parsed.trigger?.recoveryMode === 'reconcile_readonly';
-  } catch {
-    return false;
-  }
 }
 
 function readPrevSummary(task: TaskRecord): string {
@@ -209,38 +200,42 @@ export function recoverInterruptedWorkstreams(deps: {
     deps.activity?.recordRecovery(ws.slug, '已清理过期的历史定时标记', 'ok', latest.id);
     if (!recovered.includes(ws.slug)) recovered.push(ws.slug);
   }
+  const freshActiveTasks = deps.taskRepo.listActive();
   for (const meta of deps.workstreams.automaticTargets()) {
     try {
-      const stale = (staleBySlug.get(meta.slug) ?? []).filter(isWorkstreamLoopTask);
-      if (!stale.length || liveSlugs.has(meta.slug) || stale.some((t) => t.humanCheckReason !== 'crash_interrupted')) continue;
+      const safety = assessWorkstreamSafety(meta.slug, { activeTasks: freshActiveTasks, actionRepo: deps.actionRepo });
+      const stale = safety.loopHumanChecks;
+      if (!stale.length || safety.liveTasks.length > 0 || stale.some((t) => t.humanCheckReason !== 'crash_interrupted')) continue;
       const ws = deps.workstreams.getWorkstream(meta.slug);
       if (!ws || ws.status !== 'active' || ws.autonomy === 'manual') continue;
-      const uncertain = pendingScopeActions(deps.actionRepo, ws.slug, activeTasks);
-      const anyEffectStarted = stale.some((t) => Boolean(t.effectStarted));
-      const readOnlyReconcile = stale.every(isReadOnlyReconcileTask) && (uncertain.length > 0 || anyEffectStarted);
+      const uncertain = safety.unresolvedActions;
+      const needReadOnly = safety.requiresReadOnly;
+      const readOnlyReconcile = stale.every((t) => parseWorkstreamTaskMeta(t).isReadOnlyReconcile) && needReadOnly;
       if (ws.waitFor === 'user' || ((ws.waitFor === 'circuit_open' || deps.schedule.getCircuit(ws.slug)) && !readOnlyReconcile)) continue;
 
       const latest = stale[0];
+      const latestMeta = parseWorkstreamTaskMeta(latest);
       const prevRunIndex = readStepRunIndex(latest.payloadJson);
       const prevCarry = extractCarryEventData(latest.payloadJson);
       const ckpt = readCheckpointDetail(latest);
       const baseOpts = {
-        source: 'continue' as const, autonomyLimit: restrictAutonomy(readStep(latest.payloadJson).autonomy, ws.autonomy),
+        source: 'continue' as const,
+        autonomyLimit: needReadOnly ? 'manual' as const : restrictAutonomy(latestMeta.autonomy, ws.autonomy),
         supersedeHumanCheckTaskIds: [latest.id], supersedesTaskId: latest.id,
         ...(prevRunIndex ? { runIndex: prevRunIndex } : {}), ...(prevCarry ? { data: prevCarry } : {}),
       };
-      const needReadOnly = uncertain.length > 0 || anyEffectStarted;
       const refText = `${readPrevSummary(latest)}${ckpt ? `；检查点：${ckpt}` : ''}`;
+      const anyEffectStarted = safety.allHumanChecks.some((t) => Boolean(t.effectStarted));
       const opts: WorkstreamTriggerOptions = uncertain.length > 0
         ? { ...baseOpts, recoveryMode: 'reconcile_readonly', summary: `服务重启恢复只读核验：上次任务（${refText}）中断，存在未决台账 ${uncertain.map((a) => `${a.id}(${a.platform}${a.targetHint ? `:${a.targetHint}` : ''})`).join('、')}。请先只读核对线上状态并调用 kith_action_reconcile 收口，再输出下一步计划（严禁重复发帖）。` }
-        : anyEffectStarted
-          ? { ...baseOpts, recoveryMode: 'reconcile_readonly', summary: `服务重启只读核验：上次任务（${refText}）已执行副作用操作（无未决台账）后中断。请先只读核对检查点、本地产物与线上状态确认是否已生效，再输出下一步计划（本轮只读，严禁重复写入或发布）。` }
+        : needReadOnly
+          ? { ...baseOpts, recoveryMode: 'reconcile_readonly', summary: `服务重启只读核验：上次任务（${refText}）${anyEffectStarted ? '已产生副作用操作' : '处于只读核验/待核对状态'}（无未决台账）后中断。请先只读核对检查点、本地产物与线上状态确认是否已生效，再输出下一步计划（本轮只读，严禁重复写入或发布）。` }
           : { ...baseOpts, recoveryMode: 'transient', summary: `服务重启自动恢复：上次任务（${refText}）中断，当前无未决台账（uncertain=0）。请先核对检查点与近期记录确认是否已生效（避免重复发布），再继续完成当前工作流。` };
       const res = deps.triggerStep(ws.slug, opts);
       if (!res.accepted) continue;
       const msg = uncertain.length > 0
         ? `检测到重启中断且存在 ${uncertain.length} 笔未决台账，已自动发起只读核对恢复`
-        : anyEffectStarted ? '检测到重启中断且任务已产生副作用（无未决台账），已降级为只读核对恢复' : '检测到重启中断（无未决台账），已自动恢复继续推进';
+        : needReadOnly ? '检测到重启中断且存在副作用/只读核验约束（无未决台账），已降级为只读核对恢复' : '检测到重启中断（无未决台账），已自动恢复继续推进';
       deps.activity?.recordRecovery(ws.slug, msg, needReadOnly ? 'warn' : 'ok', res.task?.id);
       recovered.push(ws.slug);
     } catch (err) {

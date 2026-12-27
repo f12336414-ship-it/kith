@@ -2,28 +2,30 @@ import type {
   MemoryConstraintActionCategory,
   MemoryConstraintCheckInput,
 } from '../../contracts/memory-constraints.js';
+import { PLATFORM_ALIASES } from '../../contracts/platform-aliases.js';
 
-const PLATFORM_MATCHERS: ReadonlyArray<{ platform: string; re: RegExp }> = [
-  { platform: 'x', re: /(?:^|[:_\-\s/])(?:x|twitter)(?:$|[:_\-\s/])|推特|推文/i },
-  { platform: 'csdn', re: /csdn/i },
-  { platform: 'cnblogs', re: /cnblogs|博客园/i },
-  { platform: 'juejin', re: /juejin|掘金/i },
-  { platform: 'douyin', re: /douyin|抖音/i },
-  { platform: 'zhihu', re: /zhihu|知乎/i },
-  { platform: 'email', re: /email|mail|邮件|邮箱/i },
-  { platform: 'github', re: /github/i },
-];
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-const PLATFORM_EXACT_MATCHERS: Readonly<Record<string, RegExp>> = {
-  x: /^(?:ws:)?(?:x|twitter|推特|推文)(?:[-_]ops)?$/i,
-  csdn: /^(?:ws:)?csdn(?:[-_]ops)?$/i,
-  cnblogs: /^(?:ws:)?(?:cnblogs|博客园)(?:[-_]ops)?$/i,
-  juejin: /^(?:ws:)?(?:juejin|掘金)(?:[-_]ops)?$/i,
-  douyin: /^(?:ws:)?(?:douyin|抖音)(?:[-_]ops)?$/i,
-  zhihu: /^(?:ws:)?(?:zhihu|知乎)(?:[-_]ops)?$/i,
-  email: /^(?:ws:)?(?:email|mail|邮件|邮箱)(?:[-_]ops)?$/i,
-  github: /^(?:ws:)?github(?:[-_]ops)?$/i,
-};
+function aliasGroup(platform: string): string {
+  const aliases = PLATFORM_ALIASES[platform] ?? [platform];
+  return aliases.map((a) => (/^[a-z0-9_-]+$/i.test(a) ? `(?:^|[:_\\-\\s/])${escapeRegExp(a)}(?:$|[:_\\-\\s/])` : escapeRegExp(a))).join('|');
+}
+
+function exactAliasGroup(platform: string): string {
+  const aliases = PLATFORM_ALIASES[platform] ?? [platform];
+  return `^(?:ws:)?(?:${aliases.map(escapeRegExp).join('|')})(?:[-_]ops)?$`;
+}
+
+const PLATFORM_MATCHERS: ReadonlyArray<{ platform: string; re: RegExp }> = Object.keys(PLATFORM_ALIASES).map((platform) => ({
+  platform,
+  re: new RegExp(aliasGroup(platform), 'i'),
+}));
+
+const PLATFORM_EXACT_MATCHERS: Readonly<Record<string, RegExp>> = Object.fromEntries(
+  Object.keys(PLATFORM_ALIASES).map((platform) => [platform, new RegExp(exactAliasGroup(platform), 'i')]),
+);
 
 const PUBLISH_EVIDENCE_RE = /(?:^|[^a-z])(?:publish|post_tweet|send_message|send_dm|tweet|upload)(?:$|[^a-z])|\bpost\b|git\s+push|发布|发文|发帖|推送|发表/i;
 const DELETE_EVIDENCE_RE = /(?:^|[^a-z])(?:delete|remove|drop|destroy|purge|wipe|rmdir|unlink)(?:$|[^a-z])|\brm\b|删除|删稿|删文|删帖|清空/i;
