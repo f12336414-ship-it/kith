@@ -2,6 +2,7 @@ import type {
   MemoryDaemonHealthDto,
   MemoryHealthSubsystems,
   MemoryMcpProbeResult,
+  MemoryReconciliationReport,
   MemoryRoleTelemetry,
   MemoryServiceClientPort,
   MemorySyncStats,
@@ -14,6 +15,7 @@ export function buildHealthPayload(
   healthSettled: PromiseSettledResult<MemoryDaemonHealthDto>,
   probeSettled: PromiseSettledResult<MemoryMcpProbeResult> | null,
   outbox: MemorySyncStats | undefined,
+  reconciliation?: MemoryReconciliationReport,
 ) {
   const telemetry = client.getTelemetry?.();
   const daemon = healthSettled.status === 'fulfilled' ? healthSettled.value : null;
@@ -24,7 +26,8 @@ export function buildHealthPayload(
   const pending = outbox?.pending ?? 0;
   const failed = outbox?.failed ?? 0;
   const conflict = outbox?.conflict ?? 0;
-  const syncHasErrors = conflict > 0 || failed > 0;
+  const reconcileDegraded = Boolean(reconciliation && reconciliation.status !== 'clean');
+  const syncHasErrors = conflict > 0 || failed > 0 || reconcileDegraded;
   const sync = {
     ok: syncOk,
     status: !syncOk
@@ -93,5 +96,8 @@ export function buildHealthPayload(
   const ok = sync.ok && mcpRead.ok;
   const degraded = !ok || mcpRead.degraded || !semantic.ok || syncHasErrors || (daemon?.indexLagSeq ?? 0) > 0;
   const subsystems: MemoryHealthSubsystems = { sync, mcpRead, semantic };
-  return { enabled: true, ok, degraded, daemon, outbox, subsystems };
+  return {
+    enabled: true, ok, degraded, daemon, outbox, subsystems,
+    ...(reconciliation ? { reconciliation } : {}),
+  };
 }

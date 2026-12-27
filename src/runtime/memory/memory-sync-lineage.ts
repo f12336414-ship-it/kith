@@ -76,6 +76,10 @@ export class MemorySyncLineageTracker {
     return toDatasetLineage(clean);
   }
 
+  bumpVersion(): void {
+    this.transitionVersion += 1;
+  }
+
   private writeState(state: MemorySyncLineageState): void {
     this.cachedLineage = extractLineageFields(state);
     if (this.outbox.setLineageState) {

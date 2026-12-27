@@ -1,15 +1,19 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import {
-  normalizeMemorySensitivity, sanitizeMemoryDelegationLineage, type MemoryEventBatchItem, type MemoryOutboxArtifactRef, type MemoryOutboxEntityKind,
-  type MemoryOutboxItem, type MemoryOutboxRepo, type MemoryOutboxStatus, type MemorySensitivity,
-  type MemorySyncLineageState, type MemorySyncStats, type PlaybookTransitionEvent, type PlaybookTransitionType,
+  normalizeMemorySensitivity, sanitizeMemoryDelegationLineage, type MemoryAckedOutboxRef, type MemoryEventBatchItem,
+  type MemoryOutboxArtifactRef, type MemoryOutboxEntityKind, type MemoryOutboxItem, type MemoryOutboxRepo,
+  type MemoryOutboxStatus, type MemoryReconciliationState, type MemorySensitivity, type MemorySyncLineageState,
+  type MemorySyncStats, type PlaybookTransitionEvent, type PlaybookTransitionType,
 } from '../../contracts/memory-service-ports.js';
 import type { MissionNodeRecord, MissionRecord } from '../../contracts/mission-types.js';
 import type { ChatMessage, LessonRecord, TaskRecord } from '../../contracts/types.js';
 import { classifyArtifactCategory, extractArtifactRefs } from './sqlite-memory-artifacts.js';
+import {
+  claimOutboxBySourceIds, classifyMissingSourceIds, discardBackfillEvents, getReconciliationState,
+  listAckedForReconcile, requeueBackfillEvents, resolveWorkIdInTx, scrubAckedPayloadJson, setReconciliationState,
+} from './sqlite-memory-reconcile.js';
 
-export { classifyArtifactCategory, extractArtifactRefs };
+export { classifyArtifactCategory, extractArtifactRefs, scrubAckedPayloadJson };
 
 const DEFAULT_CURSOR_KEY = 'changes_seq';
 const CLAIM_LEASE_MS = 5 * 60_000;
@@ -18,15 +22,6 @@ const enabledProviders = new WeakMap<DatabaseSync, () => boolean>();
 export function isOutboxCaptureEnabled(db: DatabaseSync): boolean {
   const provider = enabledProviders.get(db);
   return provider ? Boolean(provider()) : true;
-}
-
-function resolveWorkIdInTx(db: DatabaseSync, scopeId?: string): string | undefined {
-  if (!scopeId || scopeId === 'main') return 'main';
-  if (scopeId === 'global') return 'global';
-  const slug = parseWorkstreamScopeSlug(scopeId);
-  if (!slug) return undefined;
-  const row = db.prepare('SELECT work_id FROM workstreams WHERE lower(slug) = lower(?) LIMIT 1').get(slug) as { work_id?: unknown } | undefined;
-  return typeof row?.work_id === 'string' && row.work_id ? row.work_id : `ws:${slug}`;
 }
 
 function insertOutboxInTx(
@@ -44,22 +39,6 @@ function insertOutboxInTx(
     `INSERT OR IGNORE INTO memory_outbox (source_event_id, entity_kind, entity_id, payload_json, attachments_json, status, attempts, last_error, next_retry_at, created_at, acked_at, sensitivity)
      VALUES (?, ?, ?, ?, ?, 'pending', 0, NULL, NULL, ?, NULL, ?)`
   ).run(payload.sourceEventId, entityKind, entityId, JSON.stringify(enrichedPayload), JSON.stringify(attachments), createdAt, sensitivity);
-}
-
-export function scrubAckedPayloadJson(raw: string): string {
-  try {
-    const p = JSON.parse(raw) as Record<string, unknown>;
-    return JSON.stringify({
-      sourceEventId: p.sourceEventId,
-      kind: p.kind,
-      actor: p.actor,
-      occurredAt: p.occurredAt,
-      ...(typeof p.sensitivity === 'string' ? { sensitivity: p.sensitivity } : {}),
-      scrubbed: true,
-    });
-  } catch {
-    return JSON.stringify({ scrubbed: true });
-  }
 }
 
 export function enqueueMessageOutboxInTx(db: DatabaseSync, message: ChatMessage, workspaceDir?: string): void {
@@ -288,6 +267,14 @@ export class SqliteMemoryOutbox implements MemoryOutboxRepo {
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, dataset_id = excluded.dataset_id, epoch = excluded.epoch, generation_id = excluded.generation_id`
     ).run(key, String(cursorSeq), state.datasetId?.trim() || null, epoch, state.generationId?.trim() || null);
   }
+
+  getReconciliationState(key = DEFAULT_CURSOR_KEY): MemoryReconciliationState { return getReconciliationState(this.db, key); }
+  setReconciliationState(state: MemoryReconciliationState, key = DEFAULT_CURSOR_KEY): void { setReconciliationState(this.db, state, key); }
+  listAckedForReconcile(limit = 500, afterId = 0): MemoryAckedOutboxRef[] { return listAckedForReconcile(this.db, limit, afterId); }
+  classifyMissingSourceIds(sourceEventIds: readonly string[]) { return classifyMissingSourceIds(this.db, this.workspaceDir, sourceEventIds); }
+  requeueBackfillEvents(sourceEventIds: readonly string[]) { return requeueBackfillEvents(this.db, this.workspaceDir, sourceEventIds); }
+  discardBackfillEvents(sourceEventIds: readonly string[], nowIso = new Date().toISOString()): void { discardBackfillEvents(this.db, sourceEventIds, nowIso); }
+  claimBySourceIds(sourceEventIds: readonly string[], nowIso = new Date().toISOString()): MemoryOutboxItem[] { return claimOutboxBySourceIds(this.db, sourceEventIds, nowIso, CLAIM_LEASE_MS); }
 
   hasUnackedForEntity(entityKind: MemoryOutboxEntityKind, entityId: string): boolean {
     return Boolean(this.db.prepare(

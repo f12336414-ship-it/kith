@@ -1,4 +1,7 @@
-import type { MemoryServiceClientPort, MemorySyncStats } from '../../contracts/memory-service-ports.js';
+import type {
+  MemoryReconcileActionResult, MemoryReconciliationReport, MemoryReconciliationResolution,
+  MemoryServiceClientPort, MemorySyncLineageState, MemorySyncStats,
+} from '../../contracts/memory-service-ports.js';
 import type { WebRouteModule } from './web-http.js';
 import { buildHealthPayload } from './web-memory-health.js';
 
@@ -7,11 +10,21 @@ export interface MemoryServiceRoutesDeps {
   getClient: () => MemoryServiceClientPort | undefined;
   syncNow: () => Promise<unknown>;
   getOutboxStats?: () => MemorySyncStats;
+  getSyncStatus?: () => {
+    enabled: boolean;
+    outboundPaused: boolean;
+    pauseReason: 'dataset_mismatch' | 'gap_detected' | null;
+    lineage: MemorySyncLineageState;
+    outbox: MemorySyncStats;
+    reconciliation: MemoryReconciliationReport;
+  };
+  reconcile?: (action: MemoryReconciliationResolution) => Promise<MemoryReconcileActionResult>;
   getPermissionAudit?: () => unknown;
   syncWorkstreams?: () => Promise<unknown>;
 }
 
 const PREFIX = '/api/memory/v2/';
+const RECONCILE_PATH = '/api/memory/reconcile';
 
 function parseOptionalInt(raw: string | null): number | undefined {
   if (!raw || !raw.trim()) return undefined;
@@ -42,7 +55,8 @@ export function createMemoryServiceRoutes(deps: MemoryServiceRoutesDeps): WebRou
     name: 'memory-service-v2',
     async handle({ method, url, readJson, sendJson }) {
       const p = url.pathname;
-      if (!p.startsWith(PREFIX)) return false;
+      const isReconcile = p === RECONCILE_PATH;
+      if (!p.startsWith(PREFIX) && !isReconcile) return false;
 
       if (method === 'GET' && p === `${PREFIX}permission-audit`) {
         if (!deps.getPermissionAudit) {
@@ -51,6 +65,50 @@ export function createMemoryServiceRoutes(deps: MemoryServiceRoutesDeps): WebRou
         }
         sendJson(200, deps.getPermissionAudit());
         return true;
+      }
+
+      if (isReconcile) {
+        if (!deps.isEnabled()) {
+          sendJson(503, { enabled: false, error: 'Independent memory service is disabled.' });
+          return true;
+        }
+        try {
+          if (method === 'GET') {
+            if (!deps.getSyncStatus) {
+              sendJson(503, { error: 'Memory reconciliation is not configured.' });
+              return true;
+            }
+            const status = deps.getSyncStatus();
+            sendJson(200, {
+              ok: true,
+              ...status.reconciliation,
+              lineage: status.lineage,
+              outbox: status.outbox,
+              reconciliation: status.reconciliation,
+            });
+            return true;
+          }
+          if (method === 'POST') {
+            if (!deps.reconcile) {
+              sendJson(503, { error: 'Memory reconciliation is not configured.' });
+              return true;
+            }
+            const body = await readJson();
+            const action = body.action;
+            if (action !== 'catchup' && action !== 'accept_rollback') {
+              sendJson(400, { ok: false, error: "action must be 'catchup' or 'accept_rollback'." });
+              return true;
+            }
+            const result = await deps.reconcile(action);
+            sendJson(200, result);
+            return true;
+          }
+          return false;
+        } catch (err) {
+          const { status, message } = errorPayload(err);
+          sendJson(status, { ok: false, error: message });
+          return true;
+        }
       }
 
       const client = deps.isEnabled() ? deps.getClient() : undefined;
@@ -69,7 +127,9 @@ export function createMemoryServiceRoutes(deps: MemoryServiceRoutesDeps): WebRou
             Promise.allSettled([healthPromise]).then((r) => r[0]),
             probePromise ? Promise.allSettled([probePromise]).then((r) => r[0]) : Promise.resolve(null),
           ]);
-          sendJson(200, buildHealthPayload(client, healthSettled, probeSettled, deps.getOutboxStats?.()));
+          sendJson(200, buildHealthPayload(
+            client, healthSettled, probeSettled, deps.getOutboxStats?.(), deps.getSyncStatus?.().reconciliation,
+          ));
           return true;
         }
 

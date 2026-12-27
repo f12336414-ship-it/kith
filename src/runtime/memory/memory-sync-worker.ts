@@ -1,67 +1,33 @@
 import {
-  extractLineageFields, hasAnyLineage, isEpochMismatchError, lineagesDiffer,
-  type MemoryActiveConstraintDto, type MemoryChangeEvent, type MemoryDatasetLineage,
-  type MemoryLineageFields, type MemoryOutboxArtifactRef, type MemoryOutboxItem,
-  type MemoryOutboxRepo, type MemoryServiceClientPort, type MemorySyncLineageState,
+  extractLineageFields, hasAnyLineage, isEpochMismatchError, isForeignDatasetSwitch,
+  lineagesDiffer, MemoryReconciliationError, type MemoryDatasetLineage, type MemoryLineageFields,
+  type MemoryReconcileActionResult, type MemoryReconciliationReport,
+  type MemoryReconciliationResolution, type MemorySyncLineageState,
 } from '../../contracts/memory-service-ports.js';
-import type { ArtifactStorePort } from '../../contracts/repo-ports.js';
+import { MemoryReconciliationCoordinator } from './memory-reconciliation.js';
 import {
-  applySyncBatchResults, MemorySyncLineageTracker, verifyOutboxItemAttachments,
-} from './memory-sync-lineage.js';
+  checkForeignDatasetBeforeBlobUpload, markSendableBackoff, prepareSendableBatch,
+  requeueSendable, uploadAndSyncBatch,
+  type MemoryDrainResult, type MemoryPollResult, type MemorySyncWorkerOptions, type MemorySyncWorkerStatus,
+} from './memory-sync-batch.js';
+import { applySyncBatchResults, MemorySyncLineageTracker } from './memory-sync-lineage.js';
 
-export interface MemorySyncWorkerOptions {
-  outbox: MemoryOutboxRepo;
-  client: MemoryServiceClientPort;
-  artifacts: Pick<ArtifactStorePort, 'readArtifactBinary'>;
-  sourceId: string;
-  isEnabled?: () => boolean;
-  batchSize?: number;
-  changeLimit?: number;
-  baseBackoffMs?: number;
-  maxBackoffMs?: number;
-  maxAttempts?: number;
-  pollIntervalMs?: number;
-  cursorKey?: string;
-  now?: () => number;
-  onRemoteChange?: (changes: MemoryChangeEvent[], committedSeq: number) => void | Promise<void>;
-  onConstraintsSynced?: (constraints: MemoryActiveConstraintDto[], committedSeq: number, lineage?: MemoryLineageFields) => void;
-  onGenerationChange?: (lineage: MemoryDatasetLineage) => void | Promise<void>;
-  onError?: (err: unknown) => void;
-}
+export type { MemoryDrainResult, MemoryPollResult, MemorySyncWorkerOptions, MemorySyncWorkerStatus };
 
-export interface MemoryDrainResult {
-  claimed: number;
-  acked: number;
-  conflicts: number;
-  retried: number;
-  uploadedBlobs: number;
-  generationChanged?: boolean;
-}
-
-export interface MemoryPollResult {
-  received: number;
-  cursorSeq: number;
-  committedSeq: number;
-  generationChanged?: boolean;
-  lineage?: MemoryLineageFields;
-}
-
-function isSeqRegressed(committedSeq: number, cursorSeq: number): boolean {
-  return Number.isSafeInteger(committedSeq) && committedSeq >= 0 && committedSeq < cursorSeq;
-}
+const EMPTY_DRAIN: MemoryDrainResult = { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 };
+const isSeqRegressed = (committedSeq: number, cursorSeq: number): boolean =>
+  Number.isSafeInteger(committedSeq) && committedSeq >= 0 && committedSeq < cursorSeq;
 
 export class MemorySyncWorker {
-  private readonly batchSize: number;
-  private readonly changeLimit: number;
-  private readonly baseBackoffMs: number;
-  private readonly maxBackoffMs: number;
-  private readonly maxAttempts: number;
-  private readonly pollIntervalMs: number;
+  private readonly batchSize: number; private readonly changeLimit: number;
+  private readonly baseBackoffMs: number; private readonly maxBackoffMs: number;
+  private readonly maxAttempts: number; private readonly pollIntervalMs: number;
   private readonly now: () => number;
   private readonly lineage: MemorySyncLineageTracker;
+  private readonly reconciler: MemoryReconciliationCoordinator;
   private timer: NodeJS.Timeout | null = null;
-  private running = false;
-  private constraintsBootstrapped = false;
+  private running = false; private reconciling = false; private constraintsBootstrapped = false;
+  private pendingGapCheck: { prev: MemoryLineageFields; next: MemoryLineageFields } | null = null;
 
   constructor(private readonly opts: MemorySyncWorkerOptions) {
     this.batchSize = Math.max(1, Math.min(200, opts.batchSize ?? 50));
@@ -71,127 +37,185 @@ export class MemorySyncWorker {
     this.maxAttempts = Math.max(1, opts.maxAttempts ?? 8);
     this.pollIntervalMs = Math.max(250, opts.pollIntervalMs ?? 5000);
     this.now = opts.now ?? (() => Date.now());
-    this.lineage = new MemorySyncLineageTracker(opts.outbox, opts.cursorKey ?? 'changes_seq');
+    const cursorKey = opts.cursorKey ?? 'changes_seq';
+    this.lineage = new MemorySyncLineageTracker(opts.outbox, cursorKey);
+    this.reconciler = new MemoryReconciliationCoordinator({
+      outbox: opts.outbox, client: opts.client, artifacts: opts.artifacts, lineage: this.lineage,
+      sourceId: opts.sourceId, cursorKey, batchSize: this.batchSize, now: this.now,
+      nextRetryIso: (n) => this.nextRetryIso(n), onError: opts.onError,
+    });
   }
 
-  getLineageState(): MemorySyncLineageState {
-    return this.lineage.readState();
+  getLineageState(): MemorySyncLineageState { return this.lineage.readState(); }
+  getReconciliationState(): MemoryReconciliationReport { return this.reconciler.getReport(); }
+
+  getStatus(): MemorySyncWorkerStatus {
+    const reconciliation = this.reconciler.getReport();
+    const lineage = this.lineage.readState();
+    const outbox = this.opts.outbox.getStats
+      ? this.opts.outbox.getStats()
+      : { pending: 0, sending: 0, acked: 0, conflict: 0, failed: 0, lastCursorSeq: lineage.cursorSeq };
+    return {
+      enabled: this.enabled(), running: this.running, outboundPaused: reconciliation.outboundPaused,
+      pauseReason: reconciliation.pauseReason, lineage, outbox, reconciliation,
+    };
   }
 
-  private enabled(): boolean {
-    return this.opts.isEnabled ? Boolean(this.opts.isEnabled()) : true;
+  async reconcile(action: MemoryReconciliationResolution): Promise<MemoryReconcileActionResult> {
+    if (this.reconciling) throw new MemoryReconciliationError('Memory reconciliation is already in progress.', 409, 'RECONCILE_IN_PROGRESS');
+    this.reconciling = true;
+    try {
+      const res = await this.reconciler.reconcile(action, {
+        adoptBaseline: async (nextLineage) => {
+          const adopted = this.lineage.resetForGeneration(nextLineage);
+          this.constraintsBootstrapped = false;
+          await this.opts.onGenerationChange?.(adopted);
+          return adopted;
+        },
+        onForeignDataset: async (prev, next) => { await this.handleDatasetMismatch(prev, next); },
+        onSameDatasetDivergence: async (prev, next) => { await this.handleSameDatasetDivergence(prev, next); },
+      });
+      if (action === 'accept_rollback') this.pendingGapCheck = null;
+      return res;
+    } finally { this.reconciling = false; }
   }
+
+  acceptDatasetSwitch(): Promise<MemoryReconcileActionResult> { return this.reconcile('accept_rollback'); }
+  private enabled(): boolean { return this.opts.isEnabled ? Boolean(this.opts.isEnabled()) : true; }
 
   private nextRetryIso(attempts: number): { iso: string; permanent: boolean } {
     const delay = Math.min(this.maxBackoffMs, this.baseBackoffMs * Math.pow(2, Math.min(attempts, 12)));
     return { iso: new Date(this.now() + delay).toISOString(), permanent: attempts + 1 >= this.maxAttempts };
   }
 
-  private async handleGenerationChange(newLineage: MemoryLineageFields): Promise<MemoryDatasetLineage> {
-    const adopted = this.lineage.resetForGeneration(newLineage);
+  private async handleDatasetMismatch(prev: MemoryLineageFields, next: MemoryLineageFields): Promise<void> {
+    this.pendingGapCheck = null;
+    this.lineage.bumpVersion();
+    this.constraintsBootstrapped = false;
+    this.reconciler.recordDatasetMismatch(prev, next, new Date(this.now()).toISOString());
+    await this.opts.onDatasetMismatch?.({ previousLineage: prev, currentLineage: next });
+    this.opts.onError?.(new Error(
+      `Memory dataset mismatch: persisted datasetId=${prev.datasetId ?? 'unknown'}, server returned datasetId=${next.datasetId ?? 'unknown'}. Outbound sync paused until explicit reconciliation.`
+    ));
+  }
+
+  private async runGapDetection(prev: MemoryLineageFields, next: MemoryLineageFields): Promise<boolean> {
+    try {
+      const gapRes = await this.reconciler.detectRestoreGaps(prev, next, new Date(this.now()).toISOString());
+      this.pendingGapCheck = null;
+      if (gapRes.foreignLineage) await this.handleDatasetMismatch(prev, gapRes.foreignLineage);
+      else if (gapRes.report.status === 'gap_detected') {
+        this.opts.onError?.(new Error(
+          `Memory restore gap detected: ${gapRes.report.missingCount} confirmed event(s) missing (${gapRes.report.recoverableCount} recoverable, ${gapRes.report.unrecoverableCount} unrecoverable). Outbound sync paused pending /api/memory/reconcile.`
+        ));
+      }
+      return true;
+    } catch (err) {
+      this.pendingGapCheck = { prev, next };
+      this.opts.onError?.(err);
+      return false;
+    }
+  }
+
+  private async handleSameDatasetDivergence(prev: MemoryLineageFields, next: MemoryLineageFields): Promise<MemoryDatasetLineage> {
+    const adopted = this.lineage.resetForGeneration(next);
     this.constraintsBootstrapped = false;
     await this.opts.onGenerationChange?.(adopted);
+    await this.runGapDetection(prev, adopted);
     return adopted;
   }
 
-  private requeueForGenerationChange(sendable: ReadonlyArray<{ item: MemoryOutboxItem }>, msg: string): number {
-    const retryNow = new Date(this.now()).toISOString();
-    for (const { item } of sendable) this.opts.outbox.markRetry(item.id, msg, retryNow, false);
-    return sendable.length;
+  private async handleLineageDivergence(
+    prev: MemoryLineageFields,
+    next: MemoryLineageFields,
+  ): Promise<{ kind: 'dataset_mismatch' } | { kind: 'generation_changed'; lineage: MemoryDatasetLineage }> {
+    if (isForeignDatasetSwitch(prev, next)) {
+      await this.handleDatasetMismatch(prev, next);
+      return { kind: 'dataset_mismatch' };
+    }
+    return { kind: 'generation_changed', lineage: await this.handleSameDatasetDivergence(prev, next) };
   }
 
   async drainOnce(): Promise<MemoryDrainResult> {
-    if (!this.enabled()) return { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 };
-    const items = this.opts.outbox.claimPending(this.batchSize, new Date(this.now()).toISOString());
-    if (items.length === 0) return { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 };
-
-    const sendable: Array<{ item: MemoryOutboxItem; digests: string[] }> = [];
-    const uniqueBlobs = new Map<string, { meta: MemoryOutboxArtifactRef; data: Buffer }>();
-    let retried = 0;
-
-    for (const item of items) {
-      const check = verifyOutboxItemAttachments(item, this.opts.artifacts);
-      if (!check.ok) {
-        const retry = this.nextRetryIso(item.attempts);
-        this.opts.outbox.markRetry(item.id, check.error, retry.iso, retry.permanent);
-        retried += 1;
-        continue;
-      }
-      for (const ref of check.refs) {
-        const key = ref.digest.toLowerCase();
-        if (!uniqueBlobs.has(key)) uniqueBlobs.set(key, { meta: ref, data: check.blobs.get(key)! });
-      }
-      sendable.push({ item, digests: check.refs.map((r) => r.digest.toLowerCase()) });
+    if (!this.enabled()) return { ...EMPTY_DRAIN };
+    if (this.pendingGapCheck) {
+      const ok = await this.runGapDetection(this.pendingGapCheck.prev, this.pendingGapCheck.next);
+      if (!ok) return { ...EMPTY_DRAIN, paused: true, pauseReason: 'gap_detected' };
     }
-    if (sendable.length === 0) return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs: 0 };
+    const pauseReason = this.reconciler.getPauseReason();
+    if (pauseReason) {
+      return { ...EMPTY_DRAIN, paused: true, pauseReason, datasetMismatch: pauseReason === 'dataset_mismatch' };
+    }
+    const items = this.opts.outbox.claimPending(this.batchSize, new Date(this.now()).toISOString());
+    if (items.length === 0) return { ...EMPTY_DRAIN };
+
+    const { sendable, uniqueBlobs, attachmentFailedIds } = prepareSendableBatch(
+      items, this.opts.artifacts, this.opts.outbox, (n) => this.nextRetryIso(n),
+    );
+    let retried = attachmentFailedIds.length;
+    if (sendable.length === 0) return { ...EMPTY_DRAIN, claimed: items.length, retried };
 
     const startSnap = this.lineage.capture();
     let uploadedBlobs = 0;
     try {
-      const readyArtifacts: Array<Omit<MemoryOutboxArtifactRef, 'relPath'>> = [];
-      for (const [digest, entry] of uniqueBlobs) {
-        await this.opts.client.uploadBlob(digest, entry.data, { role: 'sync' });
-        uploadedBlobs += 1;
-        readyArtifacts.push({
-          digest, bytes: entry.meta.bytes, mediaType: entry.meta.mediaType,
-          filename: entry.meta.filename, category: entry.meta.category,
-        });
+      if (uniqueBlobs.size > 0) {
+        const foreign = await checkForeignDatasetBeforeBlobUpload(this.opts.client, startSnap.lineage);
+        if (foreign) {
+          await this.handleDatasetMismatch(startSnap.lineage, foreign);
+          retried += requeueSendable(this.opts.outbox, sendable, 'Dataset mismatch; outbound sync paused', new Date(this.now()).toISOString());
+          return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs: 0, generationChanged: false, datasetMismatch: true };
+        }
       }
-
-      const response = await this.opts.client.syncEvents(
-        {
-          sourceId: this.opts.sourceId,
-          ...(readyArtifacts.length > 0 ? { artifacts: readyArtifacts } : {}),
-          events: sendable.map(({ item, digests }) => ({
-            ...item.payload,
-            sensitivity: item.payload.sensitivity ?? item.sensitivity ?? 'private',
-            ...(digests.length > 0 ? { artifactDigests: digests } : {}),
-          })),
-        },
-        { role: 'sync' },
-        startSnap.lineage.generationId ? { expectedGenerationId: startSnap.lineage.generationId } : undefined,
-      );
-
-      const resLineage = extractLineageFields(response);
+      const allBackfill = sendable.every(({ item }) => item.payload.ingestMode === 'backfill');
+      const syncRes = await uploadAndSyncBatch(this.opts.client, this.opts.sourceId, sendable, uniqueBlobs, {
+        expectedGenerationId: startSnap.lineage.generationId, ...(allBackfill ? { ingestMode: 'backfill' } : {}),
+      });
+      uploadedBlobs = syncRes.uploadedBlobs;
+      const resLineage = extractLineageFields(syncRes.response);
       if (this.lineage.isStale(startSnap.version)) {
-        retried += this.requeueForGenerationChange(sendable, 'Stale write ack discarded after generation change');
+        retried += requeueSendable(this.opts.outbox, sendable, 'Stale write ack discarded after generation change', new Date(this.now()).toISOString());
         return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs, generationChanged: false };
       }
-      if (lineagesDiffer(startSnap.lineage, resLineage) || isSeqRegressed(response.committedSeq, startSnap.state.cursorSeq)) {
-        await this.handleGenerationChange(resLineage);
-        retried += this.requeueForGenerationChange(sendable, 'Write ack generation mismatch; retrying on new generation');
-        return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs, generationChanged: true };
+      if (lineagesDiffer(startSnap.lineage, resLineage) || isSeqRegressed(syncRes.response.committedSeq, startSnap.state.cursorSeq)) {
+        const div = await this.handleLineageDivergence(startSnap.lineage, resLineage);
+        const reason = div.kind === 'dataset_mismatch' ? 'Dataset mismatch; outbound sync paused' : 'Write ack generation mismatch; retrying on new generation';
+        retried += requeueSendable(this.opts.outbox, sendable, reason, new Date(this.now()).toISOString());
+        return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs, generationChanged: div.kind === 'generation_changed', datasetMismatch: div.kind === 'dataset_mismatch' };
       }
       if (hasAnyLineage(resLineage)) this.lineage.adoptLineageKeepingCursor(resLineage, startSnap.version);
-
-      const settled = applySyncBatchResults(
-        this.opts.outbox, sendable, response.results, (n) => this.nextRetryIso(n), new Date(this.now()).toISOString(),
-      );
-      return {
-        claimed: items.length, acked: settled.acked, conflicts: settled.conflicts,
-        retried: retried + settled.retried, uploadedBlobs, generationChanged: false,
-      };
+      const settled = applySyncBatchResults(this.opts.outbox, sendable, syncRes.response.results, (n) => this.nextRetryIso(n), new Date(this.now()).toISOString());
+      return { claimed: items.length, acked: settled.acked, conflicts: settled.conflicts, retried: retried + settled.retried, uploadedBlobs, generationChanged: false };
     } catch (err) {
       if (isEpochMismatchError(err)) {
         const current = this.lineage.readState();
         const shouldSwitch = !this.lineage.isStale(startSnap.version) || lineagesDiffer(current, err.lineage);
-        if (shouldSwitch) await this.handleGenerationChange(err.lineage);
-        retried += this.requeueForGenerationChange(sendable, err.message);
-        return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs, generationChanged: shouldSwitch };
+        const div = shouldSwitch ? await this.handleLineageDivergence(extractLineageFields(current), err.lineage) : null;
+        retried += requeueSendable(this.opts.outbox, sendable, err.message, new Date(this.now()).toISOString());
+        return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs, generationChanged: div?.kind === 'generation_changed', datasetMismatch: div?.kind === 'dataset_mismatch' };
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      for (const { item } of sendable) {
-        const retry = this.nextRetryIso(item.attempts);
-        this.opts.outbox.markRetry(item.id, msg, retry.iso, retry.permanent);
-        retried += 1;
-      }
+      retried += markSendableBackoff(this.opts.outbox, sendable, err instanceof Error ? err.message : String(err), (n) => this.nextRetryIso(n)).length;
       this.opts.onError?.(err);
       return { claimed: items.length, acked: 0, conflicts: 0, retried, uploadedBlobs };
     }
   }
 
+  private stalePollResult(committedSeq: number): MemoryPollResult {
+    const current = this.lineage.readState();
+    return { received: 0, cursorSeq: current.cursorSeq, committedSeq, generationChanged: false, lineage: extractLineageFields(current) };
+  }
+
+  private async pollDivergence(prev: MemoryLineageFields, next: MemoryLineageFields, prevCursor: number, committedSeq: number): Promise<MemoryPollResult> {
+    const div = await this.handleLineageDivergence(prev, next);
+    return div.kind === 'dataset_mismatch'
+      ? { received: 0, cursorSeq: prevCursor, committedSeq, generationChanged: false, datasetMismatch: true, lineage: next }
+      : { received: 0, cursorSeq: 0, committedSeq, generationChanged: true, lineage: div.lineage };
+  }
+
   async pollChangesOnce(): Promise<MemoryPollResult> {
     if (!this.enabled()) return { received: 0, cursorSeq: this.lineage.readState().cursorSeq, committedSeq: 0 };
+    if (this.reconciler.readState().status === 'dataset_mismatch') {
+      return { received: 0, cursorSeq: this.lineage.readState().cursorSeq, committedSeq: 0, generationChanged: false, datasetMismatch: true };
+    }
     const startSnap = this.lineage.capture();
     let res;
     try {
@@ -202,38 +226,29 @@ export class MemorySyncWorker {
     } catch (err) {
       if (isEpochMismatchError(err)) {
         const current = this.lineage.readState();
-        const shouldSwitch = !this.lineage.isStale(startSnap.version) || lineagesDiffer(current, err.lineage);
-        const adopted = shouldSwitch ? await this.handleGenerationChange(err.lineage) : current;
-        return { received: 0, cursorSeq: 0, committedSeq: err.committedSeq, generationChanged: shouldSwitch, lineage: adopted };
+        if (this.lineage.isStale(startSnap.version) && !lineagesDiffer(current, err.lineage)) return this.stalePollResult(err.committedSeq);
+        return this.pollDivergence(extractLineageFields(current), err.lineage, current.cursorSeq, err.committedSeq);
       }
       throw err;
     }
-
     const resLineage = extractLineageFields(res);
-    if (this.lineage.isStale(startSnap.version)) {
-      const current = this.lineage.readState();
-      return { received: 0, cursorSeq: current.cursorSeq, committedSeq: res.committedSeq, generationChanged: false, lineage: extractLineageFields(current) };
-    }
+    if (this.lineage.isStale(startSnap.version)) return this.stalePollResult(res.committedSeq);
     if (lineagesDiffer(startSnap.lineage, resLineage) || isSeqRegressed(res.committedSeq, startSnap.state.cursorSeq)) {
-      const adopted = await this.handleGenerationChange(resLineage);
-      return { received: 0, cursorSeq: 0, committedSeq: res.committedSeq, generationChanged: true, lineage: adopted };
+      return this.pollDivergence(startSnap.lineage, resLineage, startSnap.state.cursorSeq, res.committedSeq);
     }
     if (res.changes.length === 0) {
       if (hasAnyLineage(resLineage)) this.lineage.adoptLineageKeepingCursor(resLineage, startSnap.version);
       return { received: 0, cursorSeq: startSnap.state.cursorSeq, committedSeq: res.committedSeq, generationChanged: false, lineage: resLineage };
     }
     await this.opts.onRemoteChange?.(res.changes, res.committedSeq);
-    if (this.lineage.isStale(startSnap.version)) {
-      const current = this.lineage.readState();
-      return { received: 0, cursorSeq: current.cursorSeq, committedSeq: res.committedSeq, generationChanged: false, lineage: extractLineageFields(current) };
-    }
+    if (this.lineage.isStale(startSnap.version)) return this.stalePollResult(res.committedSeq);
     const maxSeq = res.changes.reduce((acc, ch) => Math.max(acc, ch.seq), startSnap.state.cursorSeq);
     this.lineage.advanceCursor(maxSeq, resLineage, startSnap.version);
     return { received: res.changes.length, cursorSeq: maxSeq, committedSeq: res.committedSeq, generationChanged: false, lineage: resLineage };
   }
 
   async syncActiveConstraintsOnce(): Promise<number> {
-    if (!this.enabled() || !this.opts.client.listActiveConstraints) return 0;
+    if (!this.enabled() || !this.opts.client.listActiveConstraints || this.reconciler.readState().status === 'dataset_mismatch') return 0;
     const startSnap = this.lineage.capture();
     const res = await this.opts.client.listActiveConstraints({ role: 'sync' });
     const resLineage = extractLineageFields(res);
@@ -241,7 +256,8 @@ export class MemorySyncWorker {
       const current = this.lineage.readState();
       if (!hasAnyLineage(resLineage) || lineagesDiffer(current, resLineage)) return 0;
     } else if (lineagesDiffer(startSnap.lineage, resLineage) || isSeqRegressed(res.committedSeq, startSnap.state.cursorSeq)) {
-      await this.handleGenerationChange(resLineage);
+      const div = await this.handleLineageDivergence(startSnap.lineage, resLineage);
+      if (div.kind === 'dataset_mismatch') return 0;
     } else if (hasAnyLineage(resLineage)) {
       this.lineage.adoptLineageKeepingCursor(resLineage, startSnap.version);
     }
@@ -251,9 +267,7 @@ export class MemorySyncWorker {
   }
 
   async tick(): Promise<{ drain: MemoryDrainResult; poll: MemoryPollResult | null }> {
-    if (this.running || !this.enabled()) {
-      return { drain: { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 }, poll: null };
-    }
+    if (this.running || !this.enabled()) return { drain: { ...EMPTY_DRAIN }, poll: null };
     this.running = true;
     try {
       const drain = await this.drainOnce();
@@ -263,16 +277,12 @@ export class MemorySyncWorker {
         const curBefore = this.lineage.readState().cursorSeq;
         poll = await this.pollChangesOnce();
         if (poll && (poll.cursorSeq > curBefore || poll.generationChanged)) shouldRefreshConstraints = true;
-      } catch (err) {
-        this.opts.onError?.(err);
-      }
-      if (shouldRefreshConstraints) {
+      } catch (err) { this.opts.onError?.(err); }
+      if (shouldRefreshConstraints && this.reconciler.readState().status !== 'dataset_mismatch') {
         try { await this.syncActiveConstraintsOnce(); } catch (err) { this.opts.onError?.(err); }
       }
       return { drain, poll };
-    } finally {
-      this.running = false;
-    }
+    } finally { this.running = false; }
   }
 
   start(): void {
@@ -282,8 +292,6 @@ export class MemorySyncWorker {
   }
 
   stop(): void {
-    if (!this.timer) return;
-    clearInterval(this.timer);
-    this.timer = null;
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
   }
 }

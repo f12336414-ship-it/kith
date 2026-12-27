@@ -1,5 +1,6 @@
 import {
   MemoryEpochMismatchError, MemoryHttpError, type MemoryActiveConstraintsResponse,
+  type MemoryCheckEventsRequest, type MemoryCheckEventsResponse,
   type MemoryClientTelemetrySnapshot, type MemoryDaemonHealthDto, type MemoryEventBatchItem,
   type MemoryIngestMode, type MemoryLineageFields, type MemoryMcpProbeResult,
   type MemoryOutboxArtifactRef, type MemoryRecallResultDto, type MemoryReflectResultDto,
@@ -13,7 +14,8 @@ import {
 } from './memory-http-telemetry.js';
 import {
   attachParsedLineage, buildChangesPath, buildCorrectArgs, buildForgetArgs,
-  buildRecallArgs, buildSourceArgs, buildTimelineArgs, maybeBuildEpochMismatchError, sanitizeSyncEventForWire,
+  buildRecallArgs, buildSourceArgs, buildTimelineArgs, maybeBuildEpochMismatchError,
+  parseCheckEventsResponse, sanitizeSyncEventForWire,
 } from './memory-lineage-http.js';
 
 export { MemoryEpochMismatchError, MemoryHttpError };
@@ -202,6 +204,28 @@ export class MemoryHttpClient implements MemoryServiceClientPort {
   ): Promise<MemorySyncChangesResponse> {
     const res = await this.requestJson<MemorySyncChangesResponse>('GET', buildChangesPath(afterSeq, limit, lineage), auth);
     return attachParsedLineage(res);
+  }
+
+  async checkEvents(
+    req: MemoryCheckEventsRequest,
+    auth: MemoryServiceClientAuth = { role: 'sync' },
+  ): Promise<MemoryCheckEventsResponse | null> {
+    const body = {
+      ...(req.ownerId ? { ownerId: req.ownerId } : {}),
+      sourceId: req.sourceId,
+      ...(req.sourceEventIds ? { sourceEventIds: req.sourceEventIds } : {}),
+      ...(req.items ? { items: req.items } : {}),
+    };
+    try {
+      const res = await this.requestJson<Record<string, unknown>>('POST', '/v1/sync/check-events', auth, {
+        contentType: 'application/json',
+        body: JSON.stringify(body),
+      });
+      return parseCheckEventsResponse(res);
+    } catch (err) {
+      if (err instanceof MemoryHttpError && err.statusCode === 404) return null;
+      throw err;
+    }
   }
 
   async listActiveConstraints(auth: MemoryServiceClientAuth = { role: 'sync' }): Promise<MemoryActiveConstraintsResponse> {

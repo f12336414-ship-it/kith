@@ -210,6 +210,8 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       getClient: () => d.memoryService?.client,
       syncNow: () => d.memoryService ? d.memoryService.syncNow() : Promise.resolve({ enabled: false }),
       getOutboxStats: d.memoryService ? () => d.memoryService!.getOutboxStats() : undefined,
+      getSyncStatus: d.memoryService?.getSyncStatus ? () => d.memoryService!.getSyncStatus!() : undefined,
+      reconcile: d.memoryService?.reconcile ? (action) => d.memoryService!.reconcile!(action) : undefined,
       getPermissionAudit: d.getPermissionAudit,
       syncWorkstreams: d.syncWorkstreams,
     }),

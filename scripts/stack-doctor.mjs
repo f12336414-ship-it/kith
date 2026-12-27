@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -94,6 +94,45 @@ function listActiveWorkstreams() {
   } finally {
     try { db?.close(); } catch { /* ignore */ }
   }
+}
+
+export function readMemoryReconciliationState(workspaceDir = WORKSPACE_DIR) {
+  const dbPath = path.join(workspaceDir, 'kith.db');
+  if (!fs.existsSync(dbPath)) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+    const row = db.prepare(
+      `SELECT status, missing_event_ids_json, recoverable_event_ids_json, unrecoverable_event_ids_json,
+              tombstoned_event_ids_json, detected_at, resolved_at, resolution
+       FROM memory_reconcile_state WHERE key = 'changes_seq'`
+    ).get();
+    if (!row) return { status: 'clean', missingCount: 0, recoverableCount: 0, unrecoverableCount: 0, tombstonedCount: 0, resolution: null };
+    const countJson = (raw) => { try { const a = JSON.parse(String(raw ?? '[]')); return Array.isArray(a) ? a.length : 0; } catch { return 0; } };
+    return {
+      status: String(row.status || 'clean'),
+      missingCount: countJson(row.missing_event_ids_json),
+      recoverableCount: countJson(row.recoverable_event_ids_json),
+      unrecoverableCount: countJson(row.unrecoverable_event_ids_json),
+      tombstonedCount: countJson(row.tombstoned_event_ids_json),
+      detectedAt: typeof row.detected_at === 'string' ? row.detected_at : null,
+      resolvedAt: typeof row.resolved_at === 'string' ? row.resolved_at : null,
+      resolution: typeof row.resolution === 'string' ? row.resolution : null,
+    };
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+export function formatReconciliationWarning(reconciliation) {
+  if (!reconciliation || reconciliation.status === 'clean') return null;
+  return (
+    `memory-reconciliation: status=${reconciliation.status}, missing=${reconciliation.missingCount} `
+    + `(recoverable=${reconciliation.recoverableCount}, unrecoverable=${reconciliation.unrecoverableCount}, tombstoned=${reconciliation.tombstonedCount}); `
+    + 'resolve via GET/POST /api/memory/reconcile'
+  );
 }
 
 async function runCmd(cmd, cmdArgs, timeoutMs = 4000) {
@@ -372,11 +411,16 @@ async function main() {
   }
 
   const allOk = components.every((c) => c.ok);
+  const reconciliation = readMemoryReconciliationState();
+  const warning = formatReconciliationWarning(reconciliation);
+  const warnings = warning ? [warning] : [];
   const payload = {
     checkedAt: new Date().toISOString(),
     ok: allOk,
     recovered,
     recoveryActions,
+    ...(reconciliation ? { reconciliation } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     components: components.map(({ id, ok, detail, lineage, cognition, delegatedRoute }) => ({
       id,
       ok,
@@ -395,6 +439,9 @@ async function main() {
     for (const c of payload.components) {
       console.log(`  [${c.ok ? 'OK' : 'FAIL'}] ${c.id} — ${c.detail}`);
     }
+    for (const w of warnings) {
+      console.log(`  [WARN] ${redact(w)}`);
+    }
     if (recoveryActions.length > 0) {
       console.log('Recovery actions:');
       for (const a of recoveryActions) console.log(`  - ${redact(a)}`);
@@ -403,7 +450,10 @@ async function main() {
   process.exit(allOk ? 0 : 1);
 }
 
-main().catch((err) => {
-  console.error(redact(err instanceof Error ? err.message : String(err)));
-  process.exit(1);
-});
+const isCli = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (isCli) {
+  main().catch((err) => {
+    console.error(redact(err instanceof Error ? err.message : String(err)));
+    process.exit(1);
+  });
+}

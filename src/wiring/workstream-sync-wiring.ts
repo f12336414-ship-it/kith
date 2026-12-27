@@ -121,13 +121,17 @@ export function wireWorkstreamSyncAndAudit(deps: WorkstreamSyncWiringDeps): Work
         });
       }
       const outbox = deps.memoryService.getOutboxStats();
-      const outboxOk = outbox.failed === 0 && outbox.conflict === 0;
+      const reconcile = deps.memoryService.syncWorker?.getReconciliationState();
+      const reconcileOk = !reconcile || reconcile.status === 'clean';
+      const outboxOk = outbox.failed === 0 && outbox.conflict === 0 && reconcileOk;
       checks.push({
         id: 'memory-outbox',
         label: 'Memory Outbox',
         ok: outboxOk,
-        detail: `pending=${outbox.pending}, failed=${outbox.failed}, conflict=${outbox.conflict}`,
-        actionHint: outboxOk ? undefined : 'Inspect failed/conflict outbox items and trigger memory sync.',
+        detail: `pending=${outbox.pending}, failed=${outbox.failed}, conflict=${outbox.conflict}${reconcile ? `, reconcile=${reconcile.status}(missing=${reconcile.missingCount})` : ''}`,
+        actionHint: !reconcileOk
+          ? `Memory reconciliation is ${reconcile!.status}; inspect GET /api/memory/reconcile and resolve via POST /api/memory/reconcile.`
+          : (outboxOk ? undefined : 'Inspect failed/conflict outbox items and trigger memory sync.'),
       });
       if (gatewaySync) {
         const activeSlugs = deps.workstreamRepo.list().filter((w) => w.status === 'active').map((w) => w.slug);

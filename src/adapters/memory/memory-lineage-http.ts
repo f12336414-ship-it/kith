@@ -1,5 +1,6 @@
 import {
   sanitizeMemoryDelegationLineage,
+  type MemoryCheckEventsResponse,
   type MemoryEventBatchItem,
   type MemoryOutboxEventContext,
 } from '../../contracts/memory-service-ports.js';
@@ -150,6 +151,20 @@ export function sanitizeSyncEventForWire(event: MemoryEventBatchItem): MemoryEve
     ...(lineage ?? {}),
   };
   return { ...event, context };
+}
+
+export function parseCheckEventsResponse(raw: Record<string, unknown>): MemoryCheckEventsResponse {
+  const lineage = parseLineageFields(raw);
+  const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string' && s.length > 0) : []);
+  return {
+    datasetId: lineage.datasetId ?? '',
+    epoch: lineage.epoch ?? 1,
+    generationId: lineage.generationId ?? '',
+    committedSeq: nonNegativeInt(raw.committedSeq ?? raw.committed_seq),
+    present: strList(raw.present),
+    tombstoned: strList(raw.tombstoned),
+    missing: strList(raw.missing),
+  };
 }
 
 export function buildForgetArgs(input: {

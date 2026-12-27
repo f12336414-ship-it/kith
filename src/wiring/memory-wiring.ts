@@ -6,7 +6,10 @@ import type {
   MemoryChangeEvent,
   MemoryDatasetLineage,
   MemoryDelegationPort,
+  MemoryLineageFields,
   MemoryOutboxRepo,
+  MemoryReconcileActionResult,
+  MemoryReconciliationResolution,
   MemoryServiceClientPort,
   MemorySyncStats,
   SecretsPort,
@@ -17,7 +20,7 @@ import { LocalConstraintStore } from '../runtime/memory/local-constraint-store.j
 import { MemoryConstraintGuard } from '../runtime/memory/memory-constraint-guard.js';
 import { MemoryDelegationManager } from '../runtime/memory/memory-delegation-manager.js';
 import { MemoryRecallBridge, type MemoryRecallClientLike } from '../runtime/memory/memory-recall-bridge.js';
-import { MemorySyncWorker } from '../runtime/memory/memory-sync-worker.js';
+import { MemorySyncWorker, type MemorySyncWorkerStatus } from '../runtime/memory/memory-sync-worker.js';
 
 const INVALIDATING_OPS = new Set([
   'memory_added', 'memory_corrected', 'memory_withdrawn', 'memory_deleted',
@@ -33,6 +36,7 @@ export interface MemoryWiringDeps {
   listKnownWorkstreams?: () => readonly KnownWorkstreamHint[];
   onClearPermissionGrants?: () => void;
   onGenerationChange?: (lineage: MemoryDatasetLineage) => void | Promise<void>;
+  onDatasetMismatch?: (info: { previousLineage: MemoryLineageFields; currentLineage: MemoryLineageFields }) => void | Promise<void>;
   onRemoteChange?: (changes: MemoryChangeEvent[], committedSeq: number) => void | Promise<void>;
   onError?: (err: unknown) => void;
   startWorker?: boolean;
@@ -49,6 +53,8 @@ export interface MemoryServiceWiring {
   readonly localConstraints: LocalConstraintStore | undefined;
   syncNow(): Promise<unknown>;
   getOutboxStats(): MemorySyncStats;
+  getSyncStatus?(): MemorySyncWorkerStatus;
+  reconcile?(action: MemoryReconciliationResolution): Promise<MemoryReconcileActionResult>;
   dispose(): void;
 }
 
@@ -140,6 +146,12 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
       await deps.onGenerationChange?.(newLineage);
       void constraintGuard.refresh().catch((err) => deps.onError?.(err));
     },
+    onDatasetMismatch: async (info) => {
+      recallBridge.clearAll();
+      constraintGuard.markResyncing(info.currentLineage);
+      deps.onClearPermissionGrants?.();
+      await deps.onDatasetMismatch?.(info);
+    },
     onRemoteChange: async (changes, committedSeq) => {
       const invalidating = changes.filter((c) => INVALIDATING_OPS.has(c.operation));
       if (invalidating.length === 0) return;
@@ -168,6 +180,8 @@ export function createMemoryServiceWiring(deps: MemoryWiringDeps): MemoryService
         : { enabled: false, drain: { claimed: 0, acked: 0, conflicts: 0, retried: 0, uploadedBlobs: 0 }, poll: null }
     ),
     getOutboxStats: () => deps.outbox.getStats(),
+    getSyncStatus: () => syncWorker.getStatus(),
+    reconcile: (action) => syncWorker.reconcile(action),
     dispose: () => {
       syncWorker.stop();
       void delegationManager.dispose();

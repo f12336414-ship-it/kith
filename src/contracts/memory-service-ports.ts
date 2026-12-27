@@ -5,10 +5,14 @@ import type {
 import type {
   MemoryIngestMode, MemoryLineageFields, MemorySensitivity, MemorySyncLineageState,
 } from './memory-lineage-types.js';
+import type {
+  MemoryAckedOutboxRef, MemoryCheckEventsRequest, MemoryCheckEventsResponse, MemoryReconciliationState,
+} from './memory-reconciliation-types.js';
 export * from './memory-constraints.js';
 export * from './memory-delegation-types.js';
 export * from './memory-health-types.js';
 export * from './memory-lineage-types.js';
+export * from './memory-reconciliation-types.js';
 
 export type MemoryOutboxStatus = 'pending' | 'sending' | 'acked' | 'conflict' | 'failed';
 export type MemoryOutboxEntityKind = 'message' | 'task' | 'mission' | 'mission_node' | 'playbook';
@@ -101,6 +105,13 @@ export interface MemoryOutboxRepo {
   setCursor(seq: number, key?: string): void;
   getLineageState?(key?: string): MemorySyncLineageState;
   setLineageState?(state: MemorySyncLineageState, key?: string): void;
+  getReconciliationState?(key?: string): MemoryReconciliationState;
+  setReconciliationState?(state: MemoryReconciliationState, key?: string): void;
+  listAckedForReconcile?(limit?: number, afterId?: number): MemoryAckedOutboxRef[];
+  classifyMissingSourceIds?(sourceEventIds: readonly string[]): { recoverable: string[]; unrecoverable: string[] };
+  requeueBackfillEvents?(sourceEventIds: readonly string[]): { requeued: string[]; unrecoverable: string[] };
+  discardBackfillEvents?(sourceEventIds: readonly string[], nowIso?: string): void;
+  claimBySourceIds?(sourceEventIds: readonly string[], nowIso?: string): MemoryOutboxItem[];
   hasUnackedForEntity(entityKind: MemoryOutboxEntityKind, entityId: string): boolean;
   setEnabledProvider?(fn: () => boolean): void;
 }
@@ -208,6 +219,10 @@ export interface MemoryServiceClientPort {
     auth?: MemoryServiceClientAuth,
     lineage?: MemoryLineageFields
   ): Promise<MemorySyncChangesResponse>;
+  checkEvents?(
+    req: MemoryCheckEventsRequest,
+    auth?: MemoryServiceClientAuth
+  ): Promise<MemoryCheckEventsResponse | null>;
   listActiveConstraints?(auth?: MemoryServiceClientAuth): Promise<MemoryActiveConstraintsResponse>;
   recall(
     input: { query: string; workHint?: string; asOf?: string; knownAt?: string; limit?: number; maxChars?: number; includePlaybookHistory?: boolean; sidecarBudgetMs?: number },
