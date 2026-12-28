@@ -346,7 +346,7 @@ test('9-10: Priority preemption + aging, cross-workstream permission boundary, a
         evolution: { applyL1Skill: () => { throw new Error('unused'); } },
         proactive: env.proactive,
         loginPrompts: { requestLogin: async () => ({ ok: false }) },
-        monitorRepo: env.store.monitors, getActiveWorkstreamSlug:()=> 'a-low', checkCoordinatorPolicy:()=>null,
+        monitorRepo: env.store.monitors, getActiveWorkstreamSlug:()=> 'a-low', isVerifiedCoordinatorTurn:()=>true,checkCoordinatorPolicy:()=>null,
       });
       const callerTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'X', project: 'a-low', payload: { project: 'a-low' } }).task;
       await assert.rejects(
@@ -561,7 +561,7 @@ test('13: Origin-scope completion routing, kith_notify_user rate-limited QQ/main
         evolution: { applyL1Skill: () => { throw new Error('unused'); } },
         proactive: env.proactive,
         loginPrompts: { requestLogin: async () => ({ ok: false }) },
-        subscriptionRepo: env.store.subscriptions, checkCoordinatorPolicy:()=>null,
+        subscriptionRepo: env.store.subscriptions, isVerifiedCoordinatorTurn:()=>true,checkCoordinatorPolicy:()=>null,
         recordChatNotice: (scopeId, text) => chatNotices.push({ scopeId, text }),
       });
       const specs = createInternalToolSpecs(handlers, { workspaceDir: ws, run: (_id, _name, _input, fn) => fn(new AbortController().signal) });

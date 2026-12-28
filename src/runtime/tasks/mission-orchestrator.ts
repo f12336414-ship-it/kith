@@ -10,8 +10,9 @@ import {
 } from '../../contracts/mission-types.js';
 import type { TaskCancellation, WorkstreamRepo } from '../../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
-import { assessMissionAttempt, canRetryMissionAttempt, missionTaskMatchesNode } from '../../contracts/mission-evidence.js';
+import { assessMissionAttempt, canRetryMissionAttempt, hasReplaySafeActions, missionTaskMatchesNode } from '../../contracts/mission-evidence.js';
 import { validateMissionPlan } from '../../domain/missions/mission-graph.js';
+import { reviewMissionNode } from './mission-review.js';
 import { summonLocalSpecialist } from './mission-local-specialist.js';
 import {
   buildTempRoleRunEntry,
@@ -151,7 +152,7 @@ export class MissionOrchestrator {
   private isSafeQueuedAttempt(task: TaskRecord): boolean {
     const live = this.deps.tasks.inspectTask(task.id);
     return live?.status === 'queued' && live.effectStarted === false
-      && this.deps.listTaskActions(task.id).every(a => a.status === 'failed_safe');
+      && hasReplaySafeActions(live,this.deps.listTaskActions(task.id));
   }
 
   private pauseAttempt(node: MissionNodeRecord, reason: string) {
@@ -221,11 +222,13 @@ export class MissionOrchestrator {
     if (!res) return null;
     if (res.transitioned) {
       this.emitUpdated(missionId, 'cancelled', reason);
-      for (const taskId of res.runningTaskIds) {
-        await this.deps.cancelTask(taskId, `mission:${missionId}`).catch(() => undefined);
-      }
+      await Promise.all(res.runningTaskIds.map(taskId => this.deps.cancelTask(taskId, `mission:${missionId}`).catch(() => undefined)));
     }
     return res.mission;
+  }
+
+  reviewNode(missionId: string,nodeId: string): MissionDetailRecord | null {
+    return reviewMissionNode(this.deps,missionId,nodeId);
   }
 
   retryNode(missionId: string, nodeId: string): MissionDetailRecord | null {

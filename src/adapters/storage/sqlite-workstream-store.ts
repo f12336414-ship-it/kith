@@ -162,7 +162,8 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
       count(*) FILTER (WHERE kind = 'workstream-step') AS goal_total,
       count(*) FILTER (WHERE kind = 'workstream-step' AND status = 'done' AND receipt_json IS NOT NULL
         AND json_extract(receipt_json, '$.status') = 'done'
-        AND COALESCE(json_extract(receipt_json, '$.reportedOutcome.status'), 'completed') = 'completed') AS goal_completed,
+        AND (json_extract(receipt_json, '$.reportedOutcome.status') = 'completed'
+          OR (json_type(payload_json, '$.executionSlice') IS NULL AND json_type(receipt_json, '$.reportedOutcome') IS NULL))) AS goal_completed,
       count(*) FILTER (WHERE status IN ('queued','running','waiting_approval','needs_human_check')) AS active,
       count(*) FILTER (WHERE status IN ('queued','running')) AS running,
       count(*) FILTER (WHERE status = 'failed') AS failed FROM tasks WHERE scope_id = ? AND kind != 'system-sandbox'`).get(scope)!;

@@ -1943,7 +1943,7 @@ async function check14P0MultiLevelNesting() {
     const mainChat = await wiring.delegationManager.openForChatSession({ scopeId: 'main', agentLabel: 'main-chat' });
     assert.equal(mainChat.active, true);
 
-    const tools = createInternalToolHandlers({
+    const tools = createInternalToolHandlers({isVerifiedCoordinatorTurn:()=>true,
       workspaceDir: wsDir,
       workstreams: { createWorkstream: () => { throw new Error('unused'); }, updateWorkstream: () => false },
       memory: { search: () => ({ memories: [], lessons: [] }), writeCore: () => {}, appendInbox: () => {}, upsertLesson: () => { throw new Error('unused'); } },

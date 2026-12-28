@@ -344,7 +344,7 @@ test('07, 08, 09 & P2 runIndex: atomic tx rollback, startup recovery preserving 
         payload: { project: 'manual-ops', autonomy: 'full', trigger: { source: 'user', summary: 's' } },
       }).task;
       env.store.tasks.claim(tStep);
-      const out = '```kith-next\n{"action":"ask_user","reason":"请确认文案"}\n```';
+      const out = '```kith-result\n{"status":"blocked","blocker":"user","summary":"请确认文案"}\n```';
       env.runtime.onTaskCompleted(tStep, { taskId: tStep.id, scopeId: 'ws:manual-ops', status: 'done', summary: 'wait', finishedAt: new Date().toISOString() }, out);
       assert.equal(env.notices.length, 1);
       assert.equal(env.workstreams.getWorkstream('manual-ops').waitFor, 'user');

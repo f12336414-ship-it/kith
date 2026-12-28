@@ -175,7 +175,7 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       listMissions: (l) => d.missions.listMissions(l),
       getMissionDetail: (id) => d.missions.getMissionDetail(id),
       cancelMission: (id, r) => d.missions.cancelMission(id, r),
-      retryNode: (mid, nid) => d.missions.retryNode(mid, nid),
+      retryNode: (mid, nid) => d.missions.retryNode(mid, nid), reviewNode: (mid, nid) => d.missions.reviewNode(mid, nid),
       listTempRoleCandidates: () => d.missionPromotion.listTempRoleCandidates(),
       promoteTempRole: (i) => d.missionPromotion.promoteTempRole(i),
     }),
@@ -206,7 +206,7 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       onMcpsSaved: () => { void d.chatLane.resetSession('mcp updated').then(() => d.chatLane.warmUp()); },
     }),
     createGoalRoutes(() => buildGoalOverview(d.workstreams.listWorkstreams(),
-      d.missions.listMissions(100).flatMap(m => d.missions.getMissionDetail(m.id) ?? []))),
+      [...new Map([...d.missions.listMissions(100), ...d.storage.missions.listActiveMissions()].map(m=>[m.id,m])).values()].flatMap(m => d.missions.getMissionDetail(m.id) ?? []))),
     createGoalPermissionRoutes({ localConstraints:d.storage.localConstraints, journal:d.storage.journal }),
     createMailMandateRoutes({
       store: d.storage.mailMandates, actions: d.storage.actions, localConstraints: d.storage.localConstraints,

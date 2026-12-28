@@ -7,7 +7,7 @@ test('workstream creation is coordinator-only and defaults to draft, never silen
   const writes=[];let blocked=false;
   const handlers=createInternalToolHandlers({
     workstreams:{createWorkstream(input){writes.push(input);return input;}},
-    checkCoordinatorPolicy:()=>blocked?{decision:'deny',reason:'fixture deny'}:null,
+    isVerifiedCoordinatorTurn:()=>true,checkCoordinatorPolicy:()=>blocked?{decision:'deny',reason:'fixture deny'}:null,
   });
   const tool=createInternalToolSpecs(handlers).find(s=>s.name==='kith_workstream_create');
   const input={slug:'x-ops',title:'X 运营',platforms:['x'],goal:'整理热点'};

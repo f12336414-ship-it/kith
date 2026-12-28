@@ -150,12 +150,12 @@ test('Batch 1 (P0): reconcile_readonly bounded coordinator retry keeps original 
       onPrompt: async ({ idx }) => {
         if (idx === 0) {
           return {
-            text: '本轮暂时查不到发布结果，下一步继续只读核对。\n```kith-next\n{"action":"continue","nextGoal":"继续只读核对线上状态"}\n```',
+            text: '本轮暂时查不到发布结果，下一步继续只读核对。\n```kith-result\n{"status":"incomplete","summary":"继续只读核对线上状态"}\n```',
             stopReason: 'end_turn', durationMs: 1, toolCalls: 0,
           };
         }
         return {
-          text: '仍未确认结果。\n```kith-next\n{"action":"ask_user","reason":"请人工核对线上是否已发布"}\n```',
+          text: '仍未确认结果。\n```kith-result\n{"status":"blocked","blocker":"user","summary":"请人工核对线上是否已发布"}\n```',
           stopReason: 'end_turn', durationMs: 1, toolCalls: 0,
         };
       },

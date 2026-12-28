@@ -124,7 +124,7 @@ export class AcpEngine implements AgentEnginePort {
           toolCalls
         );
         const decision = await options.onPermission(permReq, signal);
-        return !signal.aborted && decision.outcome === 'selected'
+        return !signal.aborted && (!options.isExecutionActive || options.isExecutionActive()) && decision.outcome === 'selected'
           ? { outcome: { outcome: 'selected', optionId: decision.optionId } }
           : { outcome: { outcome: 'cancelled' } };
       })

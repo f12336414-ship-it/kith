@@ -7,7 +7,7 @@ import type { CarryEventData, EventSettlementPlan } from './event-settlement.js'
 import type { WorkstreamRuntimeDeps } from './monitoring-bridge.js';
 import { parseWorkstreamTaskMeta } from './workstream-human-check.js';
 import { buildWorkstreamNoticeJob, type WorkstreamNotices } from './workstream-notices.js';
-import { readWorkstreamReport } from './workstream-result.js';
+import { executionReportForTask } from './workstream-result.js';
 import { isHalfOpenTask, isReconcileTask, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt, TRANSIENT_FAILURE_RE } from './workstream-recovery.js';
 import { buildPendingAction, type WorkstreamTriggerOptions } from './workstream-schedule.js';
 import { evaluateRootVerification, type RootVerificationSnapshot } from './workstream-verification.js';
@@ -90,7 +90,7 @@ export function decideWorkstreamStepSettlement(input: {
     };
   }
 
-  const report = receipt.reportedOutcome ?? readWorkstreamReport(rawOutput);
+  const report = executionReportForTask(task,receipt,rawOutput);
   const act = report && { ...report };
   if (isRO && !verification.canSettleRoot) {
     const missing = verification.missingReason || '尚未取得可信核验结论';

@@ -36,15 +36,21 @@ export function workerAuthorityDenial(tool: string, input: unknown, planWorker: 
   return null;
 }
 
-export function coordinatorOnly(ctx?: ToolExecutionContext): void {
+export function requiresVerifiedCoordinator(tool: string, input: unknown): boolean {
+  return COORDINATOR_ONLY.has(tool) || tool === 'kith_dispatch_task' || tool === 'kith_cancel_task'
+    || (tool === 'kith_memory_save' && (input as {target?:unknown}|undefined)?.target === 'project');
+}
+
+export function coordinatorOnly(ctx: ToolExecutionContext | undefined, isVerified?: () => boolean): void {
   if (ctx?.lane !== 'chat' || ctx.taskId) throw new Error('仅协调对话可修改全局计划及工位控制');
+  if (isVerified?.() !== true) throw new Error('全局操作仅允许已验证的本人协调对话');
 }
 
 export function assertLocalWorker(
   ctx: ToolExecutionContext | undefined, lookup: (id: string) => TaskRecord | null,
-  targetTaskId?: string,
+  targetTaskId?: string, isVerified?: () => boolean,
 ): void {
-  if (!ctx?.taskId && ctx?.lane === 'chat') return;
+  if (!ctx?.taskId && ctx?.lane === 'chat') { coordinatorOnly(ctx,isVerified); return; }
   const task = ctx?.taskId && lookup(ctx.taskId);
   if (!task || ctx?.lane !== 'task') throw new Error('Requires a trusted active worker context');
   if (isPlanWorker(task)) throw new Error('计划执行任务禁止自行编排、取消任务或播报全局进度');

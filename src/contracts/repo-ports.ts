@@ -56,8 +56,8 @@ export interface ArtifactStorePort {
   readArtifactBinary(relPath: string): { contentType: string; data: Buffer } | null;
   hashArtifact?(relPath: string): string | null;
   inspectArtifact?(relPath: string): ArtifactInspectResult | null;
+  verifyOwnedArtifact?(relPath: string, owner: import('./artifact-ownership.js').ArtifactOwner): boolean;
 }
-
 export interface MessageSearchInput {
   query: string;
   scopeId?: string;

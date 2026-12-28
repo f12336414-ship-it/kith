@@ -3,7 +3,7 @@ import type { EventInboxRecord, EventResolutionOp } from '../../contracts/monito
 import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
 import { isTrustedActionEvidence, normalizeExternalTargetKey } from '../tasks/external-action-guard.js';
 import { platformName } from './platform-catalog.js';
-import { readWorkstreamReport, stripWorkstreamReportBlock } from './workstream-result.js';
+import { executionReportForTask, stripWorkstreamReportBlock } from './workstream-result.js';
 import { LOGIN_REQUIRED_RE } from './workstream-recovery.js';
 export interface CarryEventData {
   eventIds: string[];
@@ -235,7 +235,7 @@ export function planEventSettlement(
 
   const remaining = dispatched.filter((e) => !handledIds.has(e.id));
   if (remaining.length === 0) return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: Boolean(slug && ops.some((o) => o.status === 'verified')) };
-  const act = receipt.reportedOutcome ?? readWorkstreamReport(rawOutput ?? '');
+  const act = executionReportForTask(task,receipt,rawOutput??'');
   const remIds = remaining.map((e) => e.id);
 
   if (receipt.status === 'done') {

@@ -57,18 +57,30 @@ async function fixture(t) {
   ]});
   function finish(taskId,status,summary) {
     const task=store.tasks.getById(taskId);
-    const receipt={taskId,scopeId:task.scopeId,status,summary,finishedAt:new Date().toISOString()};
+    const receipt={taskId,scopeId:task.scopeId,status,summary,...(status==='done'?{reportedOutcome:{status:'completed',summary}}:{}),finishedAt:new Date().toISOString()};
     store.tasks.finish(receipt,summary);
     missions.onTaskSettled(task,receipt,summary);
   }
   finish(fail.nodes[0].taskId,'failed','离线数据尚未准备');
   const rawTask=store.tasks.getById(review.nodes[0].taskId);
   missions.onTaskSettled(rawTask,{taskId:rawTask.id,scopeId:rawTask.scopeId,status:'done',summary:'Worker 自称完成',finishedAt:new Date().toISOString()},'Worker 自称完成');
+  const reconciled=missions.createMission({title:'核对原有回执',goal:'只依据可信证据继续后续计划',steps:[
+    {nodeKey:'source',title:'核对原有记录',objective:'已有结果核验',workerType:'temp',tempRole:'fixture-reader'},
+    {nodeKey:'next',title:'整理核验记录',objective:'仅整理核验后的记录',workerType:'temp',tempRole:'fixture-reader',dependsOn:['source']},
+  ]});
+  const original=store.tasks.getById(reconciled.nodes.find(n=>n.nodeKey==='source').taskId);
+  const actionId='synthetic-review-'+original.id;
+  assert.equal(store.actions.reserve({id:actionId,taskId:original.id,scopeId:original.scopeId,platform:'x',account:'fixture-only',
+    actionType:'publish',contentHash:original.id}).allowed,true);
+  store.actions.markAllReservedUncertain('合成测试记录，尚未核实');
+  finish(original.id,'done','原任务已有持久回执');
+  const resolveOriginal=()=>store.actions.finish({actionId,status:'confirmed',note:'合成的 owner 核验证据，未真实外发'},
+    {taskId:original.id,scopeId:original.scopeId},'uncertain','user_reconcile');
   const projection=()=>buildGoalOverview(workstreams.listWorkstreams(),missions.listMissions(100).map(m=>missions.getMissionDetail(m.id)));
   const sessions=new WebSessions(root,path.join(root,'sessions'));
   const routes=[createGoalRoutes(projection),createMissionRoutes({
     listMissions:n=>missions.listMissions(n),getMissionDetail:id=>missions.getMissionDetail(id),
-    retryNode:(id,n)=>missions.retryNode(id,n),cancelMission:(id,reason)=>missions.cancelMission(id,reason),
+    retryNode:(id,n)=>missions.retryNode(id,n),reviewNode:(id,n)=>missions.reviewNode(id,n),cancelMission:(id,reason)=>missions.cancelMission(id,reason),
     listTempRoleCandidates:()=>[],promoteTempRole:()=>{throw new Error('unused');},
   }),createKnowledgeRoutes({memory,skills,artifacts:store.artifacts,workstreams:{
     listWorkstreams:()=>workstreams.listWorkstreams(),getWorkstreamDetail:s=>workstreams.getWorkstreamDetail(s),
@@ -84,7 +96,7 @@ async function fixture(t) {
   const web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),routes,bus,{port:0,sessions,getHealthStatus:()=>({online:true})});
   await web.start();
   t.after(async()=>{runtime.dispose();await web.stop();store.close();fs.rmSync(root,{recursive:true,force:true});});
-  return {origin:'http://127.0.0.1:'+web.getPort(),sessions,store,missions,workstreams,part,fail,review,finish,projection};
+  return {origin:'http://127.0.0.1:'+web.getPort(),sessions,store,missions,workstreams,part,fail,review,reconciled,resolveOriginal,finish,projection};
 }
 
 test('real Chromium goal center: plan coordination, real progress, retry, stop, empty plan, diagnostics, responsive UI',async t=>{
@@ -112,6 +124,26 @@ test('real Chromium goal center: plan coordination, real progress, retry, stop, 
   await review.locator('summary').first().click();
   await review.getByText(/没有可验证的已落盘任务回执/).first().waitFor();
   assert.equal(await review.locator('[data-retry-node]').count(),0);
+  async function recheck(card){
+    const button=card.getByRole('button',{name:'重新核对已有证据'});
+    await Promise.all([page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/review')&&r.ok()),button.click()]);
+  }
+  await recheck(review);
+  await page.locator('#goal-overview [role=status]').filter({hasText:'保持待核对'}).waitFor();
+  assert.equal(h.missions.getMissionDetail(h.review.mission.id).nodes[0].status,'needs_review');
+  assert.equal(h.missions.getMissionDetail(h.review.mission.id).nodes[0].attempt,1);
+  const reconciled=goal(h.reconciled.mission.id);
+  await reconciled.locator('summary').first().click();
+  await recheck(reconciled);
+  await page.locator('#goal-overview [role=status]').filter({hasText:'保持待核对'}).waitFor();
+  assert.ok(h.resolveOriginal());
+  await recheck(reconciled);
+  await reconciled.getByText(/1\/2 步完成/).waitFor();
+  const verified=h.missions.getMissionDetail(h.reconciled.mission.id);
+  assert.equal(verified.nodes.find(n=>n.nodeKey==='source').taskId,h.reconciled.nodes.find(n=>n.nodeKey==='source').taskId);
+  assert.equal(verified.nodes.find(n=>n.nodeKey==='source').attempt,1);
+  assert.equal(verified.nodes.find(n=>n.nodeKey==='source').status,'done');
+  assert.equal(verified.nodes.find(n=>n.nodeKey==='next').status,'running');
   await failed.locator('summary').first().click();
   await failed.getByText(/离线数据尚未准备/).first().waitFor();
   assert.equal(await failed.locator('.goal-execution-detail').first().evaluate(e=>e.open),false);
@@ -121,7 +153,7 @@ test('real Chromium goal center: plan coordination, real progress, retry, stop, 
   const retried=h.missions.getMissionDetail(h.fail.mission.id).nodes[0];
   assert.notEqual(retried.taskId,oldTask);
   assert.equal(retried.attempt,2);
-  h.finish(h.part.nodes[0].taskId,'done','材料清单已写入任务回执');
+  h.finish(h.part.nodes.find(n=>n.nodeKey==='prepare').taskId,'done','材料清单已写入任务回执');
   const next=h.missions.getMissionDetail(h.part.mission.id).nodes.find(n=>n.nodeKey==='review');
   assert.equal(next.status,'running');
   await part.getByText(/1\/2 步完成/).waitFor();

@@ -37,7 +37,7 @@ function withTempWs(fn) {
     });
 }
 
-function createHarness(ws) {
+function createHarness(ws, mapActions = rows => rows) {
   const store = createSqliteStorage(path.join(ws, 'kith.db'), ws, { projectSlug });
   const bus = new EventBus();
   const mem = new MemoryService(ws, store.memory, bus, false);
@@ -70,9 +70,9 @@ function createHarness(ws) {
     proactive,
     eventBus: bus,
     schedulerControl: store.schedulerControl,
-    listTaskActions: id => store.actions.listByTask(id),
+    listTaskActions: id => mapActions(store.actions.listByTask(id)),
     readArtifact: p => store.artifacts.readArtifact(p),
-    verifyArtifact: p => store.artifacts.inspectArtifact(p)?.exists===true,
+    verifyArtifact: (p,owner) => store.artifacts.verifyOwnedArtifact(p,owner),
     ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }),
   });
   const promotion = new MissionPromotionService({
@@ -101,7 +101,7 @@ function createHarness(ws) {
 
   const finishTask = (taskId, status, summary, artifactPath) => {
     if (artifactPath) {fs.mkdirSync(path.dirname(path.join(ws,artifactPath)),{recursive:true});fs.writeFileSync(path.join(ws,artifactPath),summary);}
-    const receipt = { taskId, scopeId: store.tasks.getById(taskId).scopeId, status, summary, artifactPath, finishedAt: new Date().toISOString() };
+    const receipt = { taskId, scopeId: store.tasks.getById(taskId).scopeId, status, summary, artifactPath, reportedOutcome:{status:'completed',summary}, finishedAt: new Date().toISOString() };
     store.tasks.finish(receipt, summary);
     bus.emit('task.completed', { receipt, rawOutput: summary });
   };
@@ -369,7 +369,7 @@ test('Single-node retry, sibling failure convergence, manual retryNode, and star
         ],
       });
       const s1TaskId = m3.nodes.find((n) => n.nodeKey === 's1').taskId;
-      h.store.tasks.finish({ taskId: s1TaskId, scopeId: h.store.tasks.getById(s1TaskId).scopeId, status: 'done', summary: 'pre-crash finish', finishedAt: new Date().toISOString() }, 'pre-crash finish');
+      h.store.tasks.finish({ taskId: s1TaskId, scopeId: h.store.tasks.getById(s1TaskId).scopeId, status: 'done', summary: 'pre-crash finish', reportedOutcome:{status:'completed',summary:'pre-crash finish'}, finishedAt: new Date().toISOString() }, 'pre-crash finish');
       h.missions.reconcileOnStartup();
       const d3 = h.missions.getMissionDetail(m3.mission.id);
       assert.equal(d3.nodes.find((n) => n.nodeKey === 's1').status, 'done');
@@ -476,7 +476,7 @@ test('Regression P0-1 & P0-2: mid-mission dispatch throw isolates cleanly, onTas
         steps: [{ nodeKey: 'only', title: 'A-Title', objective: 'o', workerType: 'temp', tempRole: 'dedupe-role' }],
       });
       const t2Id = m2.nodes[0].taskId;
-      const receipt2 = { taskId: t2Id, scopeId: h.store.tasks.getById(t2Id).scopeId, status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
+      const receipt2 = { taskId: t2Id, scopeId: h.store.tasks.getById(t2Id).scopeId, status: 'done', summary: 'ok', reportedOutcome:{status:'completed',summary:'ok'}, finishedAt: new Date().toISOString() };
       h.store.tasks.finish(receipt2, 'ok');
       // First settle via reconcileOnStartup, then drain via TaskCompletionCoordinator replay
       h.missions.reconcileOnStartup();
@@ -499,7 +499,7 @@ test('Regression P0-1 & P0-2: mid-mission dispatch throw isolates cleanly, onTas
       });
       const t4Id = m4.nodes[0].taskId;
       const laterIso = new Date(Date.now() + 5000).toISOString();
-      const r4 = { taskId: t4Id, scopeId: h.store.tasks.getById(t4Id).scopeId, status: 'done', summary: 'second', finishedAt: laterIso };
+      const r4 = { taskId: t4Id, scopeId: h.store.tasks.getById(t4Id).scopeId, status: 'done', summary: 'second', reportedOutcome:{status:'completed',summary:'second'}, finishedAt: laterIso };
       h.store.tasks.finish(r4, 'second');
       h.bus.emit('task.completed', { receipt: r4, rawOutput: 'second' });
       assert.equal(h.promotion.listTempRoleCandidates().find((r) => r.roleSlug === 'title-role').latestTitle, 'A-Latest');
@@ -513,7 +513,7 @@ test('Regression P0-1 & P0-2: mid-mission dispatch throw isolates cleanly, onTas
         steps: [{ nodeKey: 'x', title: 'X', objective: 'o', workerType: 'temp', tempRole: 'noleak' }],
       });
       const oldTaskId = m5.nodes[0].taskId;
-      const failReceipt = { taskId: oldTaskId, scopeId: h.store.tasks.getById(oldTaskId).scopeId, status: 'failed', summary: 'internal failure', finishedAt: new Date().toISOString() };
+      const failReceipt = { taskId: oldTaskId, scopeId: h.store.tasks.getById(oldTaskId).scopeId, status: 'failed', summary: 'internal failure', reportedOutcome:{status:'completed',summary:'internal failure'}, finishedAt: new Date().toISOString() };
       h.store.tasks.finish(failReceipt, 'internal failure');
       // Reconcile retries node -> node.taskId replaced; then coordinator drains stale pending delivery
       h.missions.reconcileOnStartup();
@@ -883,7 +883,7 @@ test('revision: durable plan criteria, receipt evidence, real artifacts, review 
             assert.equal(h.store.actions.reserve({id,taskId:t.id,scopeId:t.scopeId,platform:'x',account:'synthetic',actionType:'publish',contentHash:'synthetic-'+t.id}).allowed,true);
             if(mode!=='reserved') assert.equal(h.store.actions.finish({actionId:id,status:mode,note:'synthetic'},{taskId:t.id,scopeId:t.scopeId},'reserved','runtime')?.status,mode);
           }
-          const receipt={taskId:t.id,scopeId:t.scopeId,finishedAt:new Date().toISOString(),summary:'synthetic terminal',
+          const receipt={taskId:t.id,scopeId:t.scopeId,finishedAt:new Date().toISOString(),summary:'synthetic terminal',reportedOutcome:{status:'completed',summary:'synthetic terminal'},
             status:mode==='platform-issue'||mode==='artifact-missing'||mode==='reserved'?'done':'failed',
             ...(mode==='platform-issue'?{platformIssues:[{platform:'x',status:'failed',detail:'synthetic failure'}]}:{}),
             ...(mode==='artifact-missing'?{artifactPath:`artifacts/missions/${created.mission.id}/source/fake.md`}:{})};
@@ -933,6 +933,174 @@ test('explicit worker incomplete/blocked outcomes override done receipts and ver
         assert.equal(h.missions.getMissionDetail(plan.mission.id).nodes.find(n=>n.nodeKey==='source').status,'needs_review');
         if(effect) assert.throws(()=>h.missions.retryNode(plan.mission.id,node.id),/禁止重跑/);
         else assert.equal(h.missions.retryNode(plan.mission.id,node.id).nodes.find(n=>n.nodeKey==='source').attempt,2);
+      }
+    }finally{h.coordinator.dispose();h.store.close();}
+  });
+});
+
+test('only trusted SQLite external outcome provenance can settle/retry a plan',async()=>{
+  await withTempWs(async ws=>{
+    const h=createHarness(ws);
+    try {
+      for (const status of ['confirmed','failed_safe']) for(const source of ['adapter','verified_readonly','user_reconcile','model_reported','model_reconcile',undefined]){
+        const trusted=['adapter','verified_readonly','user_reconcile'].includes(source);
+        const plan=h.missions.createMission({title:'Verify evidence',goal:'Evaluate',steps:[
+          {nodeKey:'source',title:'Source',objective:'Perform synthetic work',workerType:'temp',tempRole:'reader'},
+          {nodeKey:'next',title:'Next',objective:'Consume verified result',workerType:'temp',tempRole:'reader',dependsOn:['source']}
+        ]});
+        const node=plan.nodes.find(n=>n.nodeKey==='source'),task=h.store.tasks.getById(node.taskId);
+        const id='act_'+task.id;
+        assert.equal(h.store.actions.reserve({id,taskId:task.id,scopeId:task.scopeId,platform:'x',account:'synthetic',actionType:'publish',contentHash:task.id}).allowed,true);
+        assert.equal(h.store.actions.finish({actionId:id,status,note:'test evidence',externalUrl:'https://example.test/action'},{taskId:task.id,scopeId:task.scopeId},'reserved',source)?.evidenceSource,source);
+        assert.equal(h.missions.isActiveTask(task),status==='failed_safe'&&trusted,'queued admission requires proven replay safety');
+        const receipt={taskId:task.id,scopeId:task.scopeId,status:status==='confirmed'?'done':'failed',
+          summary:'Synthetic outcome',reportedOutcome:{status:'completed',summary:'Synthetic outcome'},finishedAt:new Date().toISOString()};
+        h.store.tasks.finish(receipt,receipt.summary);
+        if(!trusted){
+          assert.throws(()=>h.store.missions.settleNodeAttempt({nodeId:node.id,expectedTaskId:task.id,status:status==='confirmed'?'done':'pending'}),/not safe for settlement/,'DB proof gate');
+        }
+        h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+        const detail=h.missions.getMissionDetail(plan.mission.id),restored=detail.nodes.find(n=>n.nodeKey==='source');
+        if(!trusted){
+          assert.equal(restored.status,'needs_review');
+          assert.equal(detail.mission.status,'paused');
+          assert.equal(detail.nodes.find(n=>n.nodeKey==='next').status,'pending');
+          assert.throws(()=>h.missions.retryNode(plan.mission.id,node.id),/禁止重跑/);
+        }else if(status==='confirmed'){
+          assert.equal(restored.status,'done');
+          assert.equal(detail.nodes.find(n=>n.nodeKey==='next').status,'running');
+        }else{
+          assert.equal(restored.status,'running');
+          assert.equal(restored.attempt,2);
+          assert.notEqual(restored.taskId,task.id);
+        }
+      }
+    }finally{h.coordinator.dispose();h.store.close();}
+  });
+});
+
+test('new mission acceptance marker requires valid report, legacy receipts remain readable',async()=>{
+  await withTempWs(async ws=>{
+    const h=createHarness(ws);
+    try{
+      for(const report of [undefined,null,{status:'completed',summary:''},{status:'completed',summary:'ok',next:'escape'},{status:'blocked',summary:'blocked'},{status:'made_up',summary:'ok'}]){
+        const plan=h.missions.createMission({title:'Verify outcome',goal:'Generate report',steps:[{nodeKey:'source',title:'Source',objective:'Read inputs',workerType:'temp',tempRole:'reader'}]});
+        const node=plan.nodes[0],task=h.store.tasks.getById(node.taskId);
+        const receipt={taskId:task.id,scopeId:task.scopeId,status:'done',summary:'Worker run finished',
+          finishedAt:new Date().toISOString(),reportedOutcome:report};
+        h.store.tasks.finish(receipt,receipt.summary);
+        assert.throws(()=>h.store.missions.settleNodeAttempt({nodeId:node.id,expectedTaskId:task.id,status:'done'}),/not safe for settlement/);
+        h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+        assert.equal(h.missions.getMissionDetail(plan.mission.id).nodes[0].status,'needs_review');
+      }
+      const legacy=h.missions.createMission({title:'Old task',goal:'Legacy goal',steps:[{nodeKey:'source',title:'Source',objective:'Old worker',workerType:'temp',tempRole:'reader'}]});
+      const lnode=legacy.nodes[0],ltask=h.store.tasks.getById(lnode.taskId),db=new DatabaseSync(path.join(ws,'kith.db'));
+      try{const p=JSON.parse(ltask.payloadJson);delete p.acceptanceCriteria;db.prepare('UPDATE tasks SET payload_json=? WHERE id=?').run(JSON.stringify(p),ltask.id);}finally{db.close();}
+      const receipt={taskId:ltask.id,scopeId:ltask.scopeId,status:'done',summary:'Old durable receipt',finishedAt:new Date().toISOString()};
+      h.store.tasks.finish(receipt,receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+      assert.equal(h.missions.getMissionDetail(legacy.mission.id).nodes[0].status,'done');
+    }finally{h.coordinator.dispose();h.store.close();}
+  });
+});
+
+test('mission artifact ownership rejects symlink ancestors, hardlinks, directories, empty files and other nodes',async()=>{
+  await withTempWs(async ws=>{
+    const h=createHarness(ws);
+    try{
+      for(const mode of ['symlink-ancestor','symlink-root','file-symlink','hardlink','empty','directory','other-node','offload','regular']){
+        const plan=h.missions.createMission({title:'Ownership',goal:'Verify',steps:[{nodeKey:'source',title:'Source',objective:'Read',workerType:'temp',tempRole:'reader'}]});
+        const node=plan.nodes[0],task=h.store.tasks.getById(node.taskId);
+        const root=`artifacts/missions/${plan.mission.id}/source`, other=`artifacts/missions/${plan.mission.id}/other`, owner={taskId:task.id,missionId:plan.mission.id,nodeKey:node.nodeKey};
+        fs.mkdirSync(path.join(ws,other),{recursive:true});fs.writeFileSync(path.join(ws,other,'stolen.md'),'other node result');
+        let rel=root+'/result.md';
+        if(mode==='symlink-ancestor'){
+          fs.symlinkSync(path.join(ws,other),path.join(ws,root,'link'),'dir');rel=root+'/link/stolen.md';
+        }else if(mode==='symlink-root'){
+          fs.rmdirSync(path.join(ws,root));fs.symlinkSync(path.join(ws,other),path.join(ws,root),'dir');rel=root+'/stolen.md';
+        }else if(mode==='file-symlink')fs.symlinkSync(path.join(ws,other,'stolen.md'),path.join(ws,rel));
+        else if(mode==='hardlink')fs.linkSync(path.join(ws,other,'stolen.md'),path.join(ws,rel));
+        else if(mode==='empty')fs.writeFileSync(path.join(ws,rel),'');
+        else if(mode==='directory')fs.mkdirSync(path.join(ws,rel));
+        else if(mode==='other-node')rel=other+'/stolen.md';
+        else if(mode==='offload')rel=h.store.artifacts.offloadArtifact(task.id,'result.md','host-written result');
+        else fs.writeFileSync(path.join(ws,rel),'actual file');
+        const valid=mode==='offload'||mode==='regular';
+        assert.equal(h.store.artifacts.verifyOwnedArtifact(rel,owner),valid,mode);
+        const receipt={taskId:task.id,scopeId:task.scopeId,status:'done',summary:'Worker run finished',artifactPath:rel,
+          finishedAt:new Date().toISOString(),reportedOutcome:{status:'completed',summary:'Reported complete'}};
+        h.store.tasks.finish(receipt,receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:rel});
+        const after=h.missions.getMissionDetail(plan.mission.id).nodes[0];
+        assert.equal(after.status,valid?'done':'needs_review',mode);
+        assert.deepEqual(after.outputArtifacts,valid?[rel]:[],mode);
+      }
+    }finally{h.coordinator.dispose();h.store.close();}
+  });
+});
+
+test('host-detected execution failure without worker report may safely retry a bounded plan',async()=>{
+  await withTempWs(async ws=>{
+    const h=createHarness(ws);
+    try{
+      const plan=h.missions.createMission({title:'Retry host failure',goal:'Verify',maxRetries:1,steps:[{nodeKey:'source',title:'Source',objective:'Read',workerType:'temp',tempRole:'reader'}]});
+      const node=plan.nodes[0],task=h.store.tasks.getById(node.taskId);
+      const receipt={taskId:task.id,scopeId:task.scopeId,status:'failed',summary:'Provider connection failed',finishedAt:new Date().toISOString()};
+      h.store.tasks.finish(receipt,receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+      const retry=h.missions.getMissionDetail(plan.mission.id).nodes[0];
+      assert.equal(retry.attempt,2);assert.notEqual(retry.taskId,task.id);
+    }finally{h.coordinator.dispose();h.store.close();}
+  });
+});
+
+test('review verifies original unknown outcome after trusted recovery without replay',async()=>{
+  await withTempWs(async ws=>{
+    const h=createHarness(ws);
+    try{
+      const plan=h.missions.createMission({title:'Reconcile plan',goal:'Verify',steps:[
+        {nodeKey:'source',title:'Source',objective:'Read',workerType:'temp',tempRole:'reader'},
+        {nodeKey:'next',title:'Next',objective:'Consume',workerType:'temp',tempRole:'reader',dependsOn:['source']}
+      ]});
+      const node=plan.nodes.find(n=>n.nodeKey==='source'),task=h.store.tasks.getById(node.taskId),id='act_'+task.id;
+      h.store.tasks.markSideEffect(task.id);
+      assert.equal(h.store.actions.reserve({id,taskId:task.id,scopeId:task.scopeId,platform:'x',account:'synthetic',actionType:'publish',contentHash:task.id}).allowed,true);
+      assert.equal(h.store.actions.finish({actionId:id,status:'uncertain',note:'unknown'},{taskId:task.id,scopeId:task.scopeId},'reserved','adapter')?.status,'uncertain');
+      const artifactPath=h.store.artifacts.offloadArtifact(task.id,'result.md','Actual output');
+      const receipt={taskId:task.id,scopeId:task.scopeId,status:'done',summary:'Worker finished',artifactPath,
+        finishedAt:new Date().toISOString(),reportedOutcome:{status:'completed',summary:'Worker reported complete'}};
+      h.store.tasks.finish(receipt,receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+      const initial=h.missions.getMissionDetail(plan.mission.id);
+      assert.equal(initial.mission.status,'paused');
+      assert.equal(h.missions.reviewNode(plan.mission.id,node.id).nodes.find(n=>n.id===node.id).status,'needs_review');
+      assert.throws(()=>h.missions.retryNode(plan.mission.id,node.id),/禁止重跑/);
+      assert.equal(h.store.actions.finish({actionId:id,status:'confirmed',note:'Checked external result'},{taskId:task.id,scopeId:task.scopeId},'uncertain','user_reconcile')?.status,'confirmed');
+      const after=h.missions.reviewNode(plan.mission.id,node.id),source=after.nodes.find(n=>n.id===node.id),next=after.nodes.find(n=>n.nodeKey==='next');
+      assert.equal(source.status,'done');assert.equal(source.taskId,task.id);assert.equal(source.attempt,1);
+      assert.deepEqual(source.outputArtifacts,[artifactPath]);assert.equal(after.mission.status,'active');assert.equal(next.status,'running');
+      const replay=h.missions.reviewNode(plan.mission.id,node.id);
+      assert.equal(replay.nodes.find(n=>n.nodeKey==='next').taskId,next.taskId);
+    }finally{h.coordinator.dispose();h.store.close();}
+  });
+});
+
+test('external evidence must match the bound task, scope and immutable operation fields',async()=>{
+  await withTempWs(async ws=>{
+    let mode='wrong-scope';
+    const h=createHarness(ws,rows=>mode==='wrong-task'?rows.map(a=>({...a,taskId:'another-task'})):rows);
+    try{
+      for(mode of ['wrong-scope','wrong-task','malformed-operation']) for(const status of ['confirmed','failed_safe']){
+        const plan=h.missions.createMission({title:'Ledger identity',goal:'Verify',steps:[{nodeKey:'source',title:'Source',objective:'Read',workerType:'temp',tempRole:'reader'}]});
+        const node=plan.nodes[0],task=h.store.tasks.getById(node.taskId),id='act_'+task.id;
+        const scopeId=mode==='wrong-scope'?'ws:another':task.scopeId;
+        const actionType=mode==='malformed-operation'?'':'publish';
+        assert.equal(h.store.actions.reserve({id,taskId:task.id,scopeId,platform:'x',account:'synthetic',actionType,contentHash:task.id}).allowed,true);
+        assert.equal(h.store.actions.finish({actionId:id,status,note:'synthetic'},{taskId:task.id,scopeId},'reserved','adapter')?.status,status);
+        assert.equal(h.missions.isActiveTask(task),false,mode);
+        const receipt={taskId:task.id,scopeId:task.scopeId,status:status==='confirmed'?'done':'failed',summary:'Worker finished',
+          finishedAt:new Date().toISOString(),reportedOutcome:{status:'completed',summary:'Worker report'}};
+        h.store.tasks.finish(receipt,receipt.summary);
+        if(mode!=='wrong-task') assert.throws(()=>h.store.missions.settleNodeAttempt({nodeId:node.id,expectedTaskId:task.id,status:status==='confirmed'?'done':'pending'}),/not safe for settlement/);
+        h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+        const after=h.missions.getMissionDetail(plan.mission.id);
+        assert.equal(after.mission.status,'paused',mode);assert.equal(after.nodes[0].status,'needs_review',mode);
       }
     }finally{h.coordinator.dispose();h.store.close();}
   });

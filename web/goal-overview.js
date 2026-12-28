@@ -75,11 +75,13 @@ function goalCard(g,children=[],nested=false){
 
 function nodeRow(mission,node,nodes){
   const retry=canRetryPlanStep(mission,node,nodes);
+  const review=node.status==='needs_review'&&mission.status==='paused';
   return `<li class="goal-plan-node"><div class="goal-overview-title"><strong>${esc(node.title||'未命名步骤')}</strong><span class="goal-overview-state">${esc(label(node.status))}</span></div>
     ${node.outputSummary?`<p>${node.status==='needs_review'?'待核验的结果':'记录的结果'}：${esc(node.outputSummary)}</p>`:''}
     ${Array.isArray(node.acceptanceCriteria)&&node.acceptanceCriteria.length?`<p>核验标准：${node.acceptanceCriteria.map(esc).join('；')}</p>`:typeof node.acceptanceCriteria==='string'?`<p>核验标准：${esc(node.acceptanceCriteria)}</p>`:''}
     ${node.errorMessage?`<p class="goal-error">${esc(node.errorMessage)}</p>`:''}
     ${retry?`<button class="btn btn-sm" type="button" data-retry-node="${esc(node.id)}">让 Kith 重试这一步</button>`:''}
+    ${review?`<p>仅重新检查原任务的回执与已核实的证据，不会再次执行原步骤。</p><button class="btn btn-sm" type="button" data-review-node="${esc(node.id)}">重新核对已有证据</button>`:''}
     <details class="goal-execution-detail"><summary>任务执行信息</summary>
       <p>${esc(node.objective||'')}</p>
       <small>${esc([node.workerType==='workstream'?'工位':node.workerType==='temp'?'临时执行者':'执行者',node.targetSlug||node.tempRole,node.taskId,node.nodeKey].filter(Boolean).join(' · '))}</small>
@@ -131,6 +133,15 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
         if(b.dataset.retryNode)void mutate(b,async()=>{
           await post(api,'/api/missions/'+encodeURIComponent(missionId(g))+'/nodes/'+encodeURIComponent(b.dataset.retryNode)+'/retry');
           note('已请求重试，结果以新的计划状态为准。');
+        });
+        if(b.dataset.reviewNode)void mutate(b,async()=>{
+          const result=await post(api,'/api/missions/'+encodeURIComponent(missionId(g))+'/nodes/'+encodeURIComponent(b.dataset.reviewNode)+'/review');
+          const node=result.nodes?.find(n=>n.id===b.dataset.reviewNode);
+          if(!node)throw new Error('核对结果暂时无法读取');
+          const message=node.status==='needs_review'?'核对后仍缺少可靠证据，保持待核对，未重试原步骤。'
+            :node.status==='done'?'已有证据通过核对，原步骤未重复执行。'
+            :node.status==='failed'?'已有证据表明原步骤未完成，未重试原步骤。':'核对已返回，请查看最新计划状态。';
+          note('已请求核对：'+message);showToast?.(message);
         });
         if(b.hasAttribute('data-stop-mission')&&confirm('停止这个计划？进行中的任务将尝试取消，已执行的外部操作不会自动撤回。'))
           void mutate(b,async()=>{await post(api,'/api/missions/'+encodeURIComponent(missionId(g))+'/cancel');note('已请求停止计划。');});

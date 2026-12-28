@@ -8,6 +8,7 @@ interface CoordinatorMonitoringDeps {
   monitorRepo?: MonitorPlanRepo;
   subscriptionRepo?: EventSubscriptionRepo;
   checkCoordinatorPolicy?: CoordinatorPolicyCheck;
+  isVerifiedCoordinatorTurn?: () => boolean;
   resolveWorkId?: (slug:string)=>string|undefined;
 }
 export function createCoordinatorMonitoringHandlers(
@@ -18,7 +19,7 @@ export function createCoordinatorMonitoringHandlers(
       ? {
           monitorListPlans: async ({ slug }) => ({ plans: deps.monitorRepo!.listPlans(slug) }),
           monitorSavePlan: async (input, ctx) => {
-            coordinatorOnly(ctx);
+            coordinatorOnly(ctx,deps.isVerifiedCoordinatorTurn);
             const origin = scope(ctx);
             const targetSlug = projectSlug(input.slug);
             const ownerSlug = origin.startsWith('ws:') ? origin.slice(3) : undefined;
@@ -36,7 +37,7 @@ export function createCoordinatorMonitoringHandlers(
       ? {
           monitorListSubscriptions: async ({ targetSlug }) => ({ subscriptions: deps.subscriptionRepo!.listSubscriptions(targetSlug) }),
           monitorSaveSubscription: async (input, ctx) => {
-            coordinatorOnly(ctx);
+            coordinatorOnly(ctx,deps.isVerifiedCoordinatorTurn);
             const origin = scope(ctx);
             const targetSlug = projectSlug(input.targetSlug);
             const ownerSlug = origin.startsWith('ws:') ? origin.slice(3) : undefined;

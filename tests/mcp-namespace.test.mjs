@@ -96,6 +96,15 @@ test('LLM bridge and ACP reject ambiguous mounts before any connect/spawn; uniqu
     }
     assert.equal(permissions,2);assert.equal(calls,0);
   }finally{await bridge.close();}
+  let active=true;
+  const revoked=await connectExternalMcpTools([server('unique',url)],'revoked',{
+    onPermission:async()=>{ active=false;return {outcome:'selected',optionId:'allow'}; },
+    isExecutionActive:()=>active,
+  });
+  try {
+    const denied=await revoked.tools.mcp__unique__browser_get_state.execute({},{toolCallId:'stale',messages:[]});
+    assert.equal(denied.denied,true);assert.match(denied.reason,/plan no longer active/);assert.equal(calls,0);
+  } finally { await revoked.close(); }
   duplicateTools=true;
   const badTools=await connectExternalMcpTools([server('untrusted',url)],'duplicate-tools',{onPermission});
   try{

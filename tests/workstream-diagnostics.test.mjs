@@ -531,7 +531,7 @@ test('Human verification flow resolves needs_check events (verified/queued/dismi
         let status = 0;
         let json;
         await route.handle({
-          method: 'POST',
+          method: 'POST', ownerSessionKey: 'paired-owner-fixture',
           url: new URL(`http://127.0.0.1${pathname}`),
           readJson: async () => body,
           sendJson: (s, d) => { status = s; json = d; },

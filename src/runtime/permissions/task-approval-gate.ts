@@ -143,7 +143,7 @@ export class TaskApprovalGate {
     try {
       if (!this.isAvailable(active)) return cancelled('Task cancelled or inactive.');
       const allow = req.options.find(o => o.kind === 'allow_once');
-      if (!allow || !await this.admit(active, req, 'provider')) return this.deny(req);
+      if (!allow || !await this.admit(active, req, 'provider') || !this.isAvailable(active)) return this.deny(req);
       return { outcome: 'selected', optionId: allow.optionId };
     } finally {
       release();

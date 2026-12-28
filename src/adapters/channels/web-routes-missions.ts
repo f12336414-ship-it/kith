@@ -6,6 +6,7 @@ export interface MissionRoutesDeps {
   getMissionDetail(missionId: string): MissionDetailRecord | null;
   cancelMission(missionId: string, reason?: string): Promise<MissionRecord | null>;
   retryNode(missionId: string, nodeId: string): MissionDetailRecord | null;
+  reviewNode?(missionId: string, nodeId: string): MissionDetailRecord | null;
   listTempRoleCandidates(): TempRoleStatsRecord[];
   promoteTempRole(input: PromoteTempRoleInput): PromoteTempRoleResult;
 }
@@ -75,6 +76,17 @@ export function createMissionRoutes(deps: MissionRoutesDeps): WebRouteModule {
           if (err instanceof HttpError) throw err;
           throw new HttpError(400, err instanceof Error ? err.message : String(err));
         }
+        return true;
+      }
+
+      const reviewMatch = /^\/api\/missions\/([^/]+)\/nodes\/([^/]+)\/review$/.exec(p);
+      if (method === 'POST' && reviewMatch) {
+        const body = await readJson();
+        if (Object.keys(body).length) throw new HttpError(400, '核对只读取原有证据，不接受自报核验状态。');
+        if (!deps.reviewNode) throw new HttpError(501, '计划证据核对不可用。');
+        const detail = deps.reviewNode(decodePathParam(reviewMatch[1]), decodePathParam(reviewMatch[2]));
+        if (!detail) throw new HttpError(404, 'Mission or step not found');
+        sendJson(200, detail);
         return true;
       }
 

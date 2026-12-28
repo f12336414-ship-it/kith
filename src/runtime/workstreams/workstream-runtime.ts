@@ -6,7 +6,7 @@ import { createMonitoringBridge, type MonitoringBridge, type WorkstreamRuntimeDe
 import { WorkstreamNotices } from './workstream-notices.js';
 import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } from './event-router.js';
 import { readStep } from './workstream-protocol.js';
-import { readWorkstreamReport } from './workstream-result.js';
+import { executionReportForTask } from './workstream-result.js';
 import { isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
 import { buildTriggerPayload, taskExecutionSlice } from './workstream-task-contract.js';
 import { evaluateWorkstreamExecutionGate, type ReconcileAuthContext } from './workstream-execution-gate.js';
@@ -268,7 +268,7 @@ export class WorkstreamRuntime {
       const roSettled = isReconcileTask(task) && verification.canSettleRoot && receipt.status === 'done' && current.autonomy !== 'manual';
       const ws = { ...current, autonomy: roSettled ? current.autonomy : restrictAutonomy(autonomy, current.autonomy) };
       if (ws.autonomy === 'manual' && !(isReconcileTask(task) || verification.requiresVerification || (receipt.status === 'failed' && task.effectStarted))) { this.commitStep(task.id, slug, plan); return; }
-      if (current.status === 'paused' && (receipt.reportedOutcome ?? readWorkstreamReport(rawOutput ?? ''))?.status !== 'incomplete') { this.commitStep(task.id, slug, plan); return; }
+      if (current.status === 'paused' && (executionReportForTask(task,receipt,rawOutput??''))?.status !== 'incomplete') { this.commitStep(task.id, slug, plan); return; }
       const effect: StepCommitEffect = (receipt.status === 'done' || receipt.status === 'failed')
         ? { ...decideWorkstreamStepSettlement({ ws, task, rootTask, receipt, rawOutput: rawOutput ?? '', burstTurn, retryCount, verification, pendingActions: scopePending, hasRecurringMonitor: this.deps.monitors?.listPlans(slug).some(p => p.status === 'active' || p.status === 'error'), circuit, otherHumanCheckCount, retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, carryData, runIndex, reconcileAuth: meta.reconcileAuth, failoverModel: this.deps.failoverModel }), expectedControlRevision: current.controlRevision }
         : {};

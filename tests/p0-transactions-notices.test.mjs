@@ -37,7 +37,7 @@ test('T11: Transaction A/B/C atomicity under SQLite fault injection & replay pro
       const res = env.runtime.triggerStep('blog-ops', { source: 'user', summary: 'handle', data: { eventIds: [evt.id] } });
       assert.equal(res.accepted, true);
       env.store.events.markDispatched([evt.id], res.task.id);
-      const rawAsk = '需拍板\n```kith-next\n{"action":"ask_user","reason":"请拍板TxC"}\n```';
+      const rawAsk = '需拍板\n```kith-result\n{"status":"blocked","blocker":"user","summary":"请拍板TxC"}\n```';
       const receipt = { taskId: res.task.id, scopeId: 'ws:blog-ops', status: 'done', summary: '需拍板', finishedAt: new Date().toISOString() };
 
       await withSqliteFault(

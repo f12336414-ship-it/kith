@@ -124,6 +124,7 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
     name: 'chat-tasks',
     async handle({ method, url, readJson, sendJson, ownerSessionKey }) {
       const p = url.pathname;
+      if (method === 'POST' && p.startsWith('/api/chat/') && !ownerSessionKey) throw new HttpError(403, '修改本人连续对话需要已配对的用户会话。');
       if (method === 'GET' && p === '/api/chat/history') {
         const scopeId = readScopeId(url.searchParams.get('scopeId'), deps.chat);
         const requestedLimit = parseInt(url.searchParams.get('limit') || '50', 10);
@@ -171,7 +172,7 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         const attachments = readAttachments(body.attachments);
         const requestId = readRequestId(body.requestId);
         if (!text.trim() && !attachments?.length) throw new HttpError(400, '请输入消息或添加附件。');
-        const res = await deps.chat.sendMessage(text, { scopeId, attachments, requestId, ...(ownerSessionKey ? { ownerInput: true } : {}) });
+        const res = await deps.chat.sendMessage(text, { scopeId, attachments, requestId, ownerInput: true });
         sendJson(200, { messageId: res.messageId, scopeId: res.scopeId ?? scopeId });
         return true;
       }

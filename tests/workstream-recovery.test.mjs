@@ -141,8 +141,10 @@ test('P0: partial platform failure retries ONLY failed platform, budget exhausti
         platformIssues: [{ platform: '博客园', status: 'failed', detail: 'HTTP 502 Bad Gateway' }],
         finishedAt: new Date().toISOString(),
       };
-      h.store.tasks.finish(receipt1, 'partial');
-      h.bus.emit('task.completed', { receipt: receipt1, rawOutput: 'partial' });
+      const partial = 'partial\n```kith-result\n{"status":"incomplete","summary":"One assigned platform remains"}\n```';
+      receipt1.reportedOutcome={status:'incomplete',summary:'One assigned platform remains'};
+      h.store.tasks.finish(receipt1, partial);
+      h.bus.emit('task.completed', { receipt: receipt1, rawOutput: partial });
 
       await delay(50);
       const runs = h.workstreams.getWorkstream('blog').recentRuns;
@@ -154,7 +156,7 @@ test('P0: partial platform failure retries ONLY failed platform, budget exhausti
 
       // Worker cannot register a new schedule by reporting a time blocker.
       h.store.tasks.claim(t2);
-      const rawWait = '已收尾\n```kith-next\n{"action":"wait","waitFor":"time","reason":"稍后复检阅读量"}\n```';
+      const rawWait = '已收尾\n```kith-result\n{"status":"blocked","blocker":"time","summary":"稍后复检阅读量"}\n```';
       const receipt2 = { taskId: t2.id, scopeId: 'ws:blog', status: 'done', summary: 'done', finishedAt: new Date().toISOString() };
       h.store.tasks.finish(receipt2, rawWait);
       h.bus.emit('task.completed', { receipt: receipt2, rawOutput: rawWait });
@@ -263,7 +265,7 @@ test('P2: circuit_open from transient errors auto-schedules half-open probe afte
       // When the half-open probe succeeds, circuit stays clear and workstream returns healthy.
       h.store.tasks.claim(probeTask);
       const okRec = { taskId: probeTask.id, scopeId: 'ws:net-ws', status: 'done', summary: 'Recovered!', finishedAt: new Date().toISOString() };
-      const okRaw = 'ok\n```kith-next\n{"action":"done","summary":"All clear"}\n```';
+      const okRaw = 'ok\n```kith-result\n{"status":"completed","summary":"All clear"}\n```';
       h.store.tasks.finish(okRec, okRaw);
       h.bus.emit('task.completed', { receipt: okRec, rawOutput: okRaw });
       assert.equal(h.workstreams.getWorkstream('net-ws').status, 'active');
@@ -415,7 +417,7 @@ test('Clean recovery tasks clear circuit_open live and on startup without alteri
       h.store.tasks.finish({ taskId: fixTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'fixed', finishedAt: fixDoneAt });
       h.bus.emit('task.completed', {
         receipt: { taskId: fixTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'fixed', finishedAt: fixDoneAt },
-        rawOutput: '```kith-next\n{"action":"done","summary":"should not close"}\n```',
+        rawOutput: '```kith-result\n{"status":"completed","summary":"should not close"}\n```',
       });
       await Promise.resolve();
       assert.equal(h.store.schedule.getCircuit('blog-ops'), null);
@@ -537,7 +539,7 @@ test('Startup recovery resumes interrupted readOnly reconcile task under circuit
       const doneAt = new Date().toISOString();
       const doneReceipt = { taskId: resumedTask.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'confirmed', finishedAt: doneAt };
       h.store.tasks.finish(doneReceipt);
-      h.runtime.onTaskCompleted(resumedTask, doneReceipt, '```kith-next\n{"action":"continue","nextGoal":"继续评论处理"}\n```');
+      h.runtime.onTaskCompleted(resumedTask, doneReceipt, '```kith-result\n{"status":"incomplete","summary":"继续评论处理"}\n```');
       await delay(30);
 
       assert.equal(h.store.schedule.getCircuit('blog-ops'), null);
@@ -598,7 +600,7 @@ test('Autonomy full upgrade, non-step user task completion, and startup reconcil
 
       const { task: askStep } = h.runtime.triggerStep('douyin-ops', { source: 'user', actor: 'user', summary: 'step ask' });
       h.store.tasks.claim(askStep);
-      const askRaw = '请确认\n```kith-next\n{"action":"ask_user","reason":"请拍板发布时间"}\n```';
+      const askRaw = '请确认\n```kith-result\n{"status":"blocked","blocker":"user","summary":"请拍板发布时间"}\n```';
       const askReceipt = { taskId: askStep.id, scopeId: 'ws:douyin-ops', status: 'done', summary: 'waiting', finishedAt: new Date().toISOString() };
       h.store.tasks.finish(askReceipt, askRaw);
       h.bus.emit('task.completed', { receipt: askReceipt, rawOutput: askRaw });

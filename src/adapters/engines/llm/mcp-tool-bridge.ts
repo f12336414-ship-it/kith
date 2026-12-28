@@ -72,7 +72,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
 export async function connectExternalMcpTools(
   mcpServers: readonly AcpMcpServerConfig[],
   sessionId: string,
-  options: Pick<AgentSessionOptions, 'onPermission' | 'signal'>,
+  options: Pick<AgentSessionOptions, 'onPermission' | 'signal' | 'isExecutionActive'>,
   timeoutMs = CONNECT_TIMEOUT_MS,
 ): Promise<ExternalMcpBridge> {
   assertMcpNamespaces(mcpServers, true);
@@ -132,6 +132,7 @@ export async function connectExternalMcpTools(
             if (decision.outcome !== 'selected' || decision.optionId !== 'allow') {
               return { denied: true, tool: qualified, reason: decision.outcome === 'cancelled' ? decision.reason : 'Denied' };
             }
+            if (options.isExecutionActive && !options.isExecutionActive()) return {denied:true,tool:qualified,reason:'Task or plan no longer active'};
             const res = await client.callTool(
               { name: remote.name, arguments: (args && typeof args === 'object' ? args : {}) as Record<string, unknown> },
               undefined,

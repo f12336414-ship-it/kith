@@ -1,3 +1,4 @@
+import { requiresVerifiedCoordinator } from '../permissions/worker-authority.js';
 import { type ChatTurnOptions, type QueuedTurn, openChatSessionHandle, saveChatReply, buildChatPrompt, recoverEmptyReply, redactedStream, runChatSlashCommand } from './chat-turn.js';
 import { isNormalStop } from '../model-turn.js';
 import { recordUsage } from '../../domain/billing/billing-service.js';
@@ -23,8 +24,7 @@ import { shouldAutoRecallForChat } from '../memory/recall-entry-gate.js';
 import {captureOwnerPolicy, type VerifiedUserPolicy} from './chat-policy-turn.js';
 import { ChatSessionPool } from './chat-session-pool.js';
 import { ChatTurnTracker } from './chat-trace.js';
-import { DEFAULT_CHAT_INTERNAL_TOOLS, isL0ChatPermissionAllowed } from '../permissions/permission-policy.js';
-
+import { DEFAULT_CHAT_INTERNAL_TOOLS, isL0ChatPermissionAllowed, internalToolName } from '../permissions/permission-policy.js';
 export interface ChatLaneDeps {
   chatRoDir: string;
   canonicalizePath?: (target: string) => string;
@@ -53,7 +53,6 @@ export interface ChatLaneDeps {
   onVerifiedUserMessage?: VerifiedUserPolicy;
   onChatFailover?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;
 }
-
 export class ChatLane {
   private readonly slots: ContextSlotConfig;
   private readonly ctxMgr: ChatContextManager;
@@ -65,9 +64,9 @@ export class ChatLane {
   private readonly sessionLeases = new Map<string, DelegatedMemoryLease>();
   private activeTurnScopeId = DEFAULT_CHAT_SCOPE;
   private activeTurnMessageId: string | undefined;
+  private verifiedCoordinator = false;
   private activeTurnMemoryLineage: MemoryDelegationLineage | undefined;
   private turnQueue: Promise<unknown> = Promise.resolve();
-
   constructor(private readonly deps: ChatLaneDeps) {
     this.slots = deps.slots ?? DEFAULT_CONTEXT_SLOTS;
     this.ctxMgr = deps.contextManager ?? new ChatContextManager({ messageRepo: deps.messageRepo, maintenance: deps.maintenance, slots: this.slots });
@@ -86,6 +85,7 @@ export class ChatLane {
     ];
   }
   getActiveWorkstreamSlug(): string | undefined { return parseWorkstreamScopeSlug(this.activeTurnScopeId); }
+  isVerifiedCoordinatorTurn(): boolean { return this.verifiedCoordinator && !this.turnCancelled; }
   getActiveTurnMessageId(): string | undefined { return this.activeTurnMessageId; }
   getActiveTurnMemoryLineage(): MemoryDelegationLineage | undefined { return this.activeTurnMemoryLineage; }
   warmUp(scopeId = DEFAULT_CHAT_SCOPE): void { const c = normalizeScopeId(scopeId); if (!this.pool.getEntry(c)) void this.pool.acquire(c).catch(() => undefined); }
@@ -152,7 +152,6 @@ export class ChatLane {
     if (scopeId) await this.pool.resetScope(normalizeScopeId(scopeId), reason);
     else { this.deps.memoryRecall?.clearAll(); await this.pool.resetAll(reason); }
   }
-
   private async executeTurn(turn: QueuedTurn): Promise<string> {
     const { userMsgId, assistantMsgId, scopeId, cleanInput, attachments, taskId, requestId, systemTrigger, historyContent, epoch } = turn;
     const cmdReply = await runChatSlashCommand(cleanInput, scopeId, userMsgId, DEFAULT_CHAT_SCOPE, {
@@ -161,7 +160,6 @@ export class ChatLane {
       emitDone: (messageId, s, content) => this.deps.eventBus.emit('chat.done', { sessionId: 'command', scopeId: s, messageId, content, stopReason: 'end_turn' }),
     });
     if (cmdReply !== null) return cmdReply;
-
     this.turnCancelled = false;
     const sessStartMs = Date.now();
     const { entry, warmReused } = await this.pool.acquire(scopeId);
@@ -177,7 +175,6 @@ export class ChatLane {
     this.activeTurnMemoryLineage = this.sessionLeases.get(entry.handle.sessionId)?.lineage;
     this.ctxMgr.beginTurn(scopeId);
     this.deniedToolsInTurn = [];
-
     try {
       ensureCurrent();
       tracker.recordStep('session', warmReused ? '复用温热会话' : '创建模型会话', sessStartMs, `${engine} · ${scopeId}`);
@@ -209,7 +206,9 @@ export class ChatLane {
       tracker.recordStep('effort', `思考档位: ${effort.tier}`, effortStartMs, [switchedModel, effort.reason].filter(Boolean).join(' · '));
       const inferStartMs = tracker.emitRunning('inference', '引擎推理', engine);
       ensureCurrent();
+      this.verifiedCoordinator = turn.ownerInput === true && !systemTrigger && !taskId;
       let result = await entry.handle.prompt(payload, callbacks, persisted, { historyText: historyPayload });
+      this.verifiedCoordinator = false;
       ensureCurrent();
       if (!result.text.trim() && isNormalStop(result) && !systemTrigger) {
         result = await recoverEmptyReply(this.deniedToolsInTurn, this.deps.getPersona?.()?.userName?.trim(), entry, cleanInput, dynCaps, result, callbacks, tracker);
@@ -254,6 +253,7 @@ export class ChatLane {
       }
       return finalReply;
     } catch (err) {
+      this.verifiedCoordinator = false;
       if (this.pool.getEntry(scopeId) === entry) await this.pool.resetScope(scopeId, 'chat failed');
       const message = redactSecrets(err instanceof Error ? err.message : String(err));
       const failoverHit = !turn.retriedFailover && !this.turnCancelled && epoch === this.cancelEpoch
@@ -271,7 +271,7 @@ export class ChatLane {
     } finally {
       entry.busy = false;
       entry.lastUsedAt = Date.now();
-      this.activeTurnScopeId = DEFAULT_CHAT_SCOPE;
+      this.verifiedCoordinator = false; this.activeTurnScopeId = DEFAULT_CHAT_SCOPE;
       this.activeTurnMessageId = undefined;
       this.activeTurnMemoryLineage = undefined;
       this.ctxMgr.endTurn();
@@ -287,7 +287,8 @@ export class ChatLane {
       .filter(t => ['memory_recall','memory_timeline','memory_source','memory_reflect'].includes(t))
       .map(t => lease.mcpServer!.name.toLowerCase() + ':' + t) : []);
     const readRoots = this.deps.workspaceDir ? [this.deps.chatRoDir, this.deps.workspaceDir] : [this.deps.chatRoDir];
-    if (isL0ChatPermissionAllowed(req, allowedChatTools, new Set(), readRoots, this.deps.workspaceDir, this.deps.canonicalizePath, trustedMemory)) {
+    const internal = internalToolName(req.toolName);
+    if ((!internal || !requiresVerifiedCoordinator(internal,req.rawInput) || this.isVerifiedCoordinatorTurn()) && isL0ChatPermissionAllowed(req, allowedChatTools, new Set(), readRoots, this.deps.workspaceDir, this.deps.canonicalizePath, trustedMemory)) {
       const allowOpt = req.options.find((o) => o.kind === 'allow_once');
       if (allowOpt) return { outcome: 'selected', optionId: allowOpt.optionId };
     }

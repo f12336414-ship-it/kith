@@ -100,7 +100,7 @@ test('Bug 1a & 1d: ask_user (0 tools) and uncertain external action settle dispa
 
       const dispatched = env.store.tasks.listActive().find((t) => t.scopeId === 'ws:blog-ops');
       assert.ok(dispatched);
-      const askRaw = '请老板确认后再决定是否回复。\n```kith-next\n{"action":"ask_user","reason":"请老板确认是否回复这两条评论"}\n```';
+      const askRaw = '请老板确认后再决定是否回复。\n```kith-result\n{"status":"blocked","blocker":"user","summary":"请老板确认是否回复这两条评论"}\n```';
       const receipt = { taskId: dispatched.id, scopeId: 'ws:blog-ops', status: 'done', summary: '等待用户确认', finishedAt: new Date().toISOString() };
       env.store.tasks.finish(receipt, askRaw);
       env.runtime.onTaskCompleted(dispatched, receipt, askRaw);
@@ -189,7 +189,7 @@ test('Bug 1b & 1c: retry carries original eventIds to verified across restart, a
       const actRetry = env.store.actions.reserve({ id: 'act_retry_1', taskId: task2.id, scopeId: 'ws:blog-ops', platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'c_retry_1', contentHash: 'h_retry_1' });
       env.store.actions.finish({ actionId: actRetry.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/article/details/1#c_retry_1' }, { taskId: task2.id, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
       const okReceipt = { taskId: task2.id, scopeId: 'ws:blog-ops', status: 'done', summary: '已回复', finishedAt: new Date().toISOString() };
-      const okRaw = '已回复\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"done"}\n```';
+      const okRaw = '已回复\n```kith-result\n{"status":"blocked","blocker":"monitor","summary":"done"}\n```';
       env.store.tasks.finish(okReceipt, okRaw);
       env.bus.emit('task.completed', { receipt: okReceipt, rawOutput: okRaw });
       await until(() => env.store.events.listBySlug('blog-ops').find((e) => e.id === evt.id).status === 'verified', 'event verified');
@@ -424,7 +424,7 @@ test('Finding 1: Per-event settlement requires 1-to-1 confirmed evidence (A veri
       const revA = guard.reserve({ platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'comment:A1', content: '回复 A', taskId: task.id, scopeId: 'ws:blog-ops' });
       guard.finish({ actionId: revA.actionId, status: 'confirmed', externalId: 'A1', externalUrl: 'https://blog.csdn.net/me/article/details/1#A1' }, { taskId: task.id, scopeId: 'ws:blog-ops' });
 
-      const raw = '只处理 A\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"已回复 A"}\n```';
+      const raw = '只处理 A\n```kith-result\n{"status":"blocked","blocker":"monitor","summary":"已回复 A"}\n```';
       const receipt = { taskId: task.id, scopeId: 'ws:blog-ops', status: 'done', summary: '只处理 A', finishedAt: new Date().toISOString() };
       env.store.tasks.finish(receipt, raw);
       env.runtime.onTaskCompleted(task, receipt, raw);
@@ -483,7 +483,7 @@ test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and 
       assert.deepEqual(JSON.parse(t2.payloadJson).trigger?.data?.eventIds, [evt1.id]);
       const actAtomic = env.store.actions.reserve({ id: 'act_atomic_1', taskId: t2.id, scopeId: 'ws:blog-ops', platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'c_atomic_1', contentHash: 'h_atomic_1' });
       env.store.actions.finish({ actionId: actAtomic.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/article/details/1#c_atomic_1' }, { taskId: t2.id, scopeId: 'ws:blog-ops' }, 'reserved', 'adapter');
-      const okRaw = 'ok\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"done"}\n```';
+      const okRaw = 'ok\n```kith-result\n{"status":"blocked","blocker":"monitor","summary":"done"}\n```';
       const okReceipt = { taskId: t2.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'ok', finishedAt: new Date().toISOString() };
       env.store.tasks.finish(okReceipt, okRaw);
       env.bus.emit('task.completed', { receipt: okReceipt, rawOutput: okRaw });
@@ -506,7 +506,7 @@ test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and 
         }
         return origCommit2(input);
       };
-      const askRaw = '请确认\n```kith-next\n{"action":"ask_user","reason":"请拍板回复内容"}\n```';
+      const askRaw = '请确认\n```kith-result\n{"status":"blocked","blocker":"user","summary":"请拍板回复内容"}\n```';
       const askReceipt = { taskId: t3.id, scopeId: 'ws:blog-ops', status: 'done', summary: '请拍板', finishedAt: new Date().toISOString() };
       env.store.tasks.finish(askReceipt, askRaw);
       env.bus.emit('task.completed', { receipt: askReceipt, rawOutput: askRaw });

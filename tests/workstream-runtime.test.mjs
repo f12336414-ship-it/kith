@@ -102,7 +102,7 @@ function createRuntimeHarness(ws) {
   return { bus, store, mem, tasks, proactive, workstreams, runtime, coordinator, notices, sandboxCalls };
 }
 
-test('Legacy fences convert only to execution observations, never preserve a worker's schedule', () => {
+test('Legacy fences convert only to execution observations, never preserve worker schedules', () => {
   const raw = [
     '已完成初稿检查。',
     '```kith-next',
@@ -126,7 +126,11 @@ test('Legacy fences convert only to execution observations, never preserve a wor
   assert.deepEqual(inferWorkstreamMcpTags({ platforms: ['CSDN', 'X'] }), ['browser', 'web']);
 });
 
-const wrapNext = (body, nextObj) => `${body}\n\`\`\`kith-next\n${JSON.stringify(nextObj)}\n\`\`\``;
+const observation = (o) => o.action === 'continue' ? {status:'incomplete',summary:o.nextGoal}
+  : o.action === 'done' ? {status:'completed',summary:o.summary}
+  : {status:'blocked',blocker:o.action==='wait'?o.waitFor:'user',summary:o.reason};
+const wrapNext = (body, nextObj) => body+'\n```kith-result\n'+JSON.stringify(observation(nextObj))+'\n```';
+
 
 test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit breaker, and wakes on wakeup/login/capability', async () => {
   await withTempWs(async (ws) => {
@@ -294,7 +298,7 @@ test('Only scheduler steps affect work state. Busy webhooks, wakeups and monitor
       store.tasks.updateStatus(ordinary.id, 'done');
       const step = (task, action) => bus.emit('task.completed', {
         receipt: { taskId: task.id, scopeId: 'ws:review', summary: 'ok', status: 'done', finishedAt: new Date().toISOString() },
-        rawOutput: '```kith-next\n' + JSON.stringify(action) + '\n```',
+        rawOutput: wrapNext('',action),
       });
       step(ordinary, { action: 'done', summary: 'not authorized' });
       await Promise.resolve();
@@ -674,7 +678,7 @@ test('Partial platform issues survive historical reads and keep a premature done
       const {task} = h.runtime.triggerStep('blog', {source:'user', summary:'check platforms'});
       const receipt = {taskId:task.id, status:'done', finishedAt:new Date().toISOString(), summary:'稀土掘金受阻，博客园已确认',
         platformIssues:[{platform:'稀土掘金', status:'blocked', detail:'昵称核对需登录'}]};
-      const rawOutput = '\x60\x60\x60kith-next\n{"action":"done","summary":"all done"}\n\x60\x60\x60';
+      const rawOutput = '\x60\x60\x60kith-result\n{"status":"completed","summary":"all done"}\n\x60\x60\x60';
       h.store.tasks.finish(receipt,rawOutput);
       h.bus.emit('task.completed',{receipt,rawOutput});
       const detail = h.workstreams.getWorkstreamDetail('blog');
@@ -710,7 +714,7 @@ scenario('Only coordinator progress writes can update body; control fields and o
   const { runtime, workstreams, store, bus, mem, tasks } = h;
   const gate = new TaskApprovalGate(store.tasks, store.approvals, new ResourceLockManager(store.locks),
     { notify: async () => { } }, bus, ws, undefined,{isTaskPlanActive:()=>true,checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)});
-  const handlers = createInternalToolHandlers({ memory: mem, tasks, workstreams, workspaceDir: ws, getActiveWorkstreamSlug:()=> 'alpha', checkCoordinatorPolicy:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i) });
+  const handlers = createInternalToolHandlers({ memory: mem, tasks, workstreams, workspaceDir: ws, getActiveWorkstreamSlug:()=> 'alpha', isVerifiedCoordinatorTurn:()=>true,checkCoordinatorPolicy:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i) });
   const specs = createInternalToolSpecs(handlers, { workspaceDir: ws, run: (...args) => gate.runTaskTool(...args) });
   const save = specs.find(s => s.name === 'kith_memory_save');
   workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha', autonomy: 'draft' });
@@ -928,7 +932,7 @@ scenario('Scoped MCP wakeup updates the one editable timer and invalidates outda
   const initial = workstreams.createWorkstream({ slug: 'writer', title: 'Writer', wakeAt: '2027-03-30T00:10:00Z' });
   const handlers = createInternalToolHandlers({
     proactive, tasks: { inspectTask: () => ({ scopeId: 'ws:writer' }) },
-    getActiveWorkstreamSlug: () => 'writer', checkCoordinatorPolicy:()=>null,
+    getActiveWorkstreamSlug: () => 'writer', isVerifiedCoordinatorTurn:()=>true,checkCoordinatorPolicy:()=>null,
   });
   const ctx = { lane:'chat' };
   const input = { topicKey: 'daily', note: 'Review', wakeAtIso: '2027-03-30T10:15:00+08:00' };

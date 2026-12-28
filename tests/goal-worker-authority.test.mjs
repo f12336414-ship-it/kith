@@ -43,7 +43,7 @@ function fixture(t,{binding=true}={}) {
     monitorRepo:{upsertPlan:i=>{writes.push(['monitor',i]);return i;},listPlans:()=>[]},
     subscriptionRepo:{upsertSubscription:i=>{writes.push(['subscription',i]);return i;},listSubscriptions:()=>[]},
     authorizeToolCall:gate.authorizeToolCall.bind(gate),getTaskSignal:gate.getTaskSignal.bind(gate),
-    getActiveWorkstreamSlug:()=>coordinatorScope,checkCoordinatorPolicy:i=>check?local.checkAction(i):{decision:'deny',reason:'owner deny'},
+    getActiveWorkstreamSlug:()=>coordinatorScope,isVerifiedCoordinatorTurn:()=>true,checkCoordinatorPolicy:i=>check?local.checkAction(i):{decision:'deny',reason:'owner deny'},
   });
   t.after(()=>{gate.dispose();store.close();fs.rmSync(ws,{recursive:true,force:true});});
   return {store,bus,tasks,gate,active,handlers,ws,writes,add,setLive:b=>{live=b},setScope:s=>{coordinatorScope=s},setCheck:b=>{check=b}};

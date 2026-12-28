@@ -150,7 +150,7 @@ async function bootstrap(): Promise<void> {
   clearPermissionGrants = () => approvalGate.clearGrants();
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, mailMandates: storage.mailMandates, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
-  const missions: MissionOrchestrator = new MissionOrchestrator({ workspaceDir: WORKSPACE_DIR, missionRepo: storage.missions, tasks, cancelTask: (id, caller) => taskLane.cancelTask(id, caller), workstreams: storage.workstreams, messageRepo: storage.messages, proactive, eventBus, schedulerControl: storage.schedulerControl, readArtifact: (p) => storage.maintenance.readArtifact(p), listTaskActions: id => storage.actions.listByTask!(id), verifyArtifact: p => storage.artifacts.inspectArtifact?.(p)?.exists === true, ackTaskDelivery: (id) => storage.tasks.ackDelivery(id), invalidateChatScope: (s) => invalidateChatScope?.(s), ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }) });
+  const missions: MissionOrchestrator = new MissionOrchestrator({ workspaceDir: WORKSPACE_DIR, missionRepo: storage.missions, tasks, cancelTask: (id, caller) => taskLane.cancelTask(id, caller), workstreams: storage.workstreams, messageRepo: storage.messages, proactive, eventBus, schedulerControl: storage.schedulerControl, readArtifact: (p) => storage.maintenance.readArtifact(p), listTaskActions: id => storage.actions.listByTask!(id), verifyArtifact: (p, owner) => storage.artifacts.verifyOwnedArtifact?.(p, owner) === true, ackTaskDelivery: (id) => storage.tasks.ackDelivery(id), invalidateChatScope: (s) => invalidateChatScope?.(s), ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }) });
   const missionPromotion = new MissionPromotionService({ missionRepo: storage.missions, workstreamRepo: storage.workstreams, workstreams, memory, messageRepo: storage.messages, proactive, eventBus, invalidateChatScope: (s) => invalidateChatScope?.(s) });
   const discovery = new DiscoveryService({
     repo: storage.discovery,
@@ -170,10 +170,10 @@ async function bootstrap(): Promise<void> {
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller), reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
       email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions,
       discoveryRepo: storage.discovery, discoveryFeedback: (i, _ctx) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'kith' }) }),
-      recordChatNotice, getActiveWorkstreamSlug: () => chatContext.getActiveWorkstreamSlug(),
+      recordChatNotice, getActiveWorkstreamSlug: () => chatLane.getActiveWorkstreamSlug(), isVerifiedCoordinatorTurn: () => chatLane.isVerifiedCoordinatorTurn(),
       memoryServiceClient: memoryService.client, memoryDelegation: memoryService.delegationManager, resolveWorkId,
       getActiveTurnMessageId: () => getActiveTurnMessageId(), getActiveTurnMemoryLineage: () => chatLane.getActiveTurnMemoryLineage(), isMemoryServiceEnabled: () => memoryService.enabled,
-      missionHandlers: createMissionToolHandlers(missions, missionPromotion, (ctx) => ctx?.taskId ? (tasks.inspectTask(ctx.taskId)?.scopeId ?? 'main') : workstreams ? (chatContext.getActiveWorkstreamSlug() ? `ws:${chatContext.getActiveWorkstreamSlug()}` : 'main') : 'main'),
+      missionHandlers: createMissionToolHandlers(missions, missionPromotion, (ctx) => ctx?.taskId ? (tasks.inspectTask(ctx.taskId)?.scopeId ?? 'main') : chatLane.getActiveWorkstreamSlug() ? `ws:${chatLane.getActiveWorkstreamSlug()}` : 'main', () => chatLane.isVerifiedCoordinatorTurn()),
       checkCoordinatorPolicy: i => localPolicy.checkAction(i), authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     }),
     { workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier, proxyUrl: () => settings.get().network.proxyUrl, run: (id, tool, input, fn) => approvalGate.runTaskTool(id, tool, input, fn) },
@@ -188,7 +188,7 @@ async function bootstrap(): Promise<void> {
     tasks: storage.tasks, workstreams: storage.workstreams, usage: storage.usage, quotaProbe: probeConnectionQuota, onChange: () => taskLane.kick() });
   const chatEngine = new ModelRouter('chat', settings, factory, externalMcps, { resolveChatPin: (s) => models.pinChat(s), onChatLimit: (p, r, s) => models.reportConnectionLimit(p.connectionId, r, s, false, 'chat') });
   const taskEngine = new ModelRouter('task', settings, factory, externalMcps);
-  const chatLane = new ChatLane({
+  const chatLane: ChatLane = new ChatLane({
     chatRoDir, canonicalizePath: canonicalPath, workspaceDir: WORKSPACE_DIR, engine: chatEngine, capabilityServer: mcpServer, memory, tasks, billing,
     messageRepo: storage.messages, maintenance: storage.maintenance, eventBus, contextManager: chatContext,
     baseCapabilities: toCapabilityDescriptors(internalToolSpecs), prompts, observability,

@@ -27,8 +27,12 @@ const VALID_HUMAN_DECISIONS = new Set<HumanEventDecision>(['verified', 'queued',
 export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModule {
   return {
     name: 'monitoring',
-    async handle({ method, url, readJson, sendJson }) {
+    async handle({ method, url, readJson, sendJson, ownerSessionKey }) {
       const p = url.pathname;
+      const humanMutation = (method === 'POST' && /^\/api\/workstreams\/[^/]+\/(?:plans(?:\/[^/]+\/run)?|subscriptions|events\/[^/]+\/resolve)$/.test(p)) ||
+        (method === 'PATCH' && /^\/api\/workstreams\/[^/]+\/plans\/[^/]+$/.test(p)) ||
+        (method === 'DELETE' && /^\/api\/workstreams\/[^/]+\/(?:plans|subscriptions)\/[^/]+$/.test(p));
+      if (humanMutation && !ownerSessionKey) throw new HttpError(403, '修改监控、订阅或人工核验事件需要已配对的用户会话。');
 
       const getMatch = /^\/api\/workstreams\/([^/]+)\/monitoring$/.exec(p);
       if (method === 'GET' && getMatch) {
@@ -68,7 +72,7 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
           status,
         };
         if (!input.name || !input.target) throw new HttpError(400, 'name and target are required');
-        sendJson(200, { plan: deps.monitors.upsertPlan(input) });
+        sendJson(200, { plan: deps.monitors.upsertPlan(input, slug) });
         return true;
       }
 
@@ -114,7 +118,7 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
           enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
         };
         if (!input.eventType) throw new HttpError(400, 'eventType is required');
-        sendJson(200, { subscription: deps.subscriptions.upsertSubscription(input) });
+        sendJson(200, { subscription: deps.subscriptions.upsertSubscription(input, slug) });
         return true;
       }
 
@@ -141,7 +145,10 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
 
       const subDelMatch = /^\/api\/workstreams\/([^/]+)\/subscriptions\/([^/]+)$/.exec(p);
       if (method === 'DELETE' && subDelMatch) {
-        sendJson(200, { deleted: deps.subscriptions.deleteSubscription(decodePathParam(subDelMatch[2])) });
+        const slug = decodePathParam(subDelMatch[1]);
+        const id = decodePathParam(subDelMatch[2]);
+        const owned = deps.subscriptions.listSubscriptions(slug).some(sub => sub.id === id);
+        sendJson(200, { deleted: owned && deps.subscriptions.deleteSubscription(id, slug) });
         return true;
       }
 

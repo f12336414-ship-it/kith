@@ -1,3 +1,4 @@
+import { coordinatorOnly } from '../permissions/worker-authority.js';
 import path from 'node:path';
 import type { InternalToolHandlers, ToolExecutionContext } from '../../contracts/ports.js';
 import type { TaskRecord } from '../../contracts/types.js';
@@ -45,12 +46,14 @@ export function createMissionToolHandlers(
   orchestrator: MissionOrchestrator,
   promotion: MissionPromotionService,
   resolveScope: (ctx?: ToolExecutionContext) => string,
+  isVerifiedCoordinatorTurn?: () => boolean,
 ): Pick<InternalToolHandlers, 'missionCreate' | 'missionStatus' | 'missionCancel' | 'summonTempWorker' | 'promoteTempRole'> {
   return {
     missionCreate: async (input, ctx) => {
       if (ctx?.taskId || ctx?.lane === 'task') {
         throw new Error('仅主管对话通道可创建多步骤协作单；后台工作者不能创建新计划');
       }
+      coordinatorOnly(ctx,isVerifiedCoordinatorTurn);
       return orchestrator.createMission(input, resolveScope(ctx));
     },
     missionStatus: async ({ missionId, limit }) => {
@@ -64,6 +67,7 @@ export function createMissionToolHandlers(
       if (ctx?.taskId || ctx?.lane === 'task') {
         throw new Error('仅主管对话通道或管理台可取消协作单');
       }
+      coordinatorOnly(ctx,isVerifiedCoordinatorTurn);
       return {
         ok: true,
         mission: await orchestrator.cancelMission(missionId, reason),
@@ -77,6 +81,7 @@ export function createMissionToolHandlers(
       if (ctx?.taskId || ctx?.lane === 'task') {
         throw new Error('仅主管对话通道或管理台可审批外包转正');
       }
+      coordinatorOnly(ctx,isVerifiedCoordinatorTurn);
       return promotion.promoteTempRole(input);
     },
   };

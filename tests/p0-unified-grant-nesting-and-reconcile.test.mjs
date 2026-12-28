@@ -460,7 +460,7 @@ test('P0 #3: Multi-level nesting Main -> A -> B enforces strict direct-parent bi
     proactive: { scheduleWakeup: () => {} },
     loginPrompts: { request: async () => ({ ok: false }) },
     memoryDelegation: manager,
-    getActiveTurnMemoryLineage: () => mainChat.lineage,
+    getActiveTurnMemoryLineage: () => mainChat.lineage,isVerifiedCoordinatorTurn:()=>true,
     isMemoryServiceEnabled: () => true,
   });
 

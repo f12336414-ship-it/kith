@@ -107,6 +107,7 @@ export class SqliteMissionStore implements MissionRepo {
   settleNodeAttempt(input: {
     nodeId: string;
     expectedTaskId?: string;
+    expectedState?: 'running' | 'needs_review';
     status: MissionNodeStatus;
     outputSummary?: string;
     outputArtifacts?: string[];
@@ -116,7 +117,9 @@ export class SqliteMissionStore implements MissionRepo {
   }): MissionNodeRecord | null {
     return this.tx(() => {
       const now = new Date().toISOString();
-      const bound = this.db.prepare("SELECT * FROM mission_nodes WHERE id=? AND status='running' AND task_id IS ?").get(input.nodeId,input.expectedTaskId ?? null);
+      const expectedState = input.expectedState ?? 'running';
+      if (expectedState !== 'running' && (expectedState !== 'needs_review' || input.status !== 'done' || !input.expectedTaskId)) return null;
+      const bound = this.db.prepare('SELECT * FROM mission_nodes WHERE id=? AND status=? AND task_id IS ?').get(input.nodeId,expectedState,input.expectedTaskId ?? null);
       if (!bound || (!input.expectedTaskId && input.status !== 'needs_review')) return null;
       if (input.status === 'pending' || input.status === 'done') {
         if (!input.expectedTaskId) throw new Error('Mission settlement requires the bound attempt');
@@ -128,7 +131,7 @@ export class SqliteMissionStore implements MissionRepo {
       const isPending = input.status === 'pending';
       const isTerminal = input.status === 'done' || input.status === 'failed' || input.status === 'cancelled' || input.status === 'skipped';
       const finished = isTerminal ? (input.finishedAt ?? now) : null;
-      const whereGuard = input.expectedTaskId ? " AND status = 'running' AND task_id = ?" : input.status === 'needs_review' ? " AND status = 'running' AND task_id IS NULL" : '';
+      const whereGuard = ' AND status = ? AND task_id IS ?';
       const taskSet = isPending ? 'task_id = NULL, finished_at = NULL,' : 'finished_at = COALESCE(?, finished_at),';
       const sql = `UPDATE mission_nodes
          SET status = ?, output_summary = COALESCE(?, output_summary),
@@ -143,7 +146,7 @@ export class SqliteMissionStore implements MissionRepo {
         ...(isPending ? [] : [finished]),
         now,
         input.nodeId,
-        ...(input.expectedTaskId ? [input.expectedTaskId] : []),
+        expectedState,input.expectedTaskId ?? null,
       ];
       const res = this.db.prepare(sql).run(...params);
       if (Number(res.changes ?? 0) !== 1) return null;

@@ -22,7 +22,7 @@ import { workerInstructions, type StepContextDeps } from '../workstreams/workstr
 import { formatLessonSelection, selectScopedLessons } from '../memory/lesson-selector.js';
 import type { MemoryDelegationManager } from '../memory/memory-delegation-manager.js';
 import type { MemoryRecallBridge } from '../memory/memory-recall-bridge.js';
-import { readWorkstreamReport, stripWorkstreamReportBlock } from '../workstreams/workstream-result.js';
+import { readWorkstreamReport, stripWorkstreamReportBlock, requiresExecutionReport, missingExecutionReport } from '../workstreams/workstream-result.js';
 import { executionPayload } from '../workstreams/workstream-task-contract.js';
 export interface ExecutionServices {
   workspaceDir: string; billing: BillingRecorderPort;
@@ -56,7 +56,6 @@ export interface TaskOutcome {
   platformIssues?: PlatformStep[]; ok: boolean; summary: string; artifactPath?: string;
   rawOutput?: string; sandboxResult?: SandboxExecResult; appliedLessonIds?: string[]; reportedOutcome?: TaskExecutionReport;
 }
-
 export type TaskAttempt = ActiveTaskContext & Mounts & { controller: AbortController };
 
 export function saveOutput(deps: Pick<ExecutionServices, 'maintenance'>, taskId: string, filename: string, output: string): string | undefined {
@@ -70,7 +69,7 @@ export function saveOutput(deps: Pick<ExecutionServices, 'maintenance'>, taskId:
 }
 
 export async function executeWorkerTask(
-  deps: WorkerServices & { gate: Pick<TaskApprovalGate, 'requestPermission' | 'extendBudget'> },
+  deps: WorkerServices & { gate: Pick<TaskApprovalGate, 'requestPermission' | 'extendBudget'> & Partial<Pick<TaskApprovalGate,'getTaskSignal'>> },
   attempt: TaskAttempt, payload: Record<string, unknown>, extraEnv?: Readonly<Record<string, string>>
 ): Promise<TaskOutcome> {
   const { task, traceEvents, controller } = attempt;
@@ -112,6 +111,7 @@ export async function executeWorkerTask(
   }, traceEvents, () => controller.abort(new Error('已停止追加工具额度')));
   const session = await deps.engine.createSession({
     lane: 'task', taskId: task.id, scopeId: task.scopeId, pin, cwd, mcpServers: delegation.mcpServers, extraEnv, signal,
+    isExecutionActive: () => !signal.aborted && (!deps.gate.getTaskSignal || Boolean(deps.gate.getTaskSignal(task.id))),
     onPermission: async (req, providerSignal) => {
       platforms.observe(req);
       if (!await budget.permit(req.toolCallId)) return { outcome: 'cancelled', reason: 'Budget paused' };
@@ -268,8 +268,9 @@ export async function executeWorkerTask(
     const redacted = redactSecrets(result.text);
     const rawOutput = deps.maintenance.rewriteInlineImages ? deps.maintenance.rewriteInlineImages(redacted, task.id) : redacted;
     const planned = ['workstream-step','mission-step','temp-worker'].includes(task.kind);
-    const next = planned ? readWorkstreamReport(rawOutput) : undefined;
-    const summary = planned ? stripWorkstreamReportBlock(rawOutput) || next?.summary || rawOutput : rawOutput;
+    const required = requiresExecutionReport(task, payload);
+    const next = planned ? readWorkstreamReport(rawOutput, !required) : undefined;
+    const summary = planned ? stripWorkstreamReportBlock(rawOutput) || next?.summary || '执行结果缺少有效摘要' : rawOutput;
     const issues = platforms.issues(true);
     const incomplete = issues.length && (!next || next.status === 'completed');
     const failure = workerFailure(result, signal, promptError)
@@ -285,7 +286,7 @@ export async function executeWorkerTask(
     traceEvents.push({ step: failure ? 'worker_failed' : 'worker_done', stopReason: result.stopReason, toolCalls: result.toolCalls, artifactPath });
     const context = failure || issues.length ? platforms.summary() : '';
     return { ok: !failure && !budget.declined, cancelled: budget.declined, platformIssues: issues.length ? issues : undefined,
-      reportedOutcome: next, execution: pin && { ...pin, model: result.model ?? pin.model }, summary: context + (failure ?? summary), artifactPath, rawOutput,
+      reportedOutcome: next ?? (required && !failure ? missingExecutionReport() : undefined), execution: pin && { ...pin, model: result.model ?? pin.model }, summary: context + (failure ?? summary), artifactPath, rawOutput,
       ...(appliedLessonIds.length ? { appliedLessonIds } : {}) };
   } finally {
     signal.removeEventListener('abort', onAbort);

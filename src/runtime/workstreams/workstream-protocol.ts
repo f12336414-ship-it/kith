@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { profileName } from '../../contracts/browser-profiles.js';
 import type { EventRequiredOutcome, IngestEventInput, MonitorPlanRecord } from '../../contracts/ports.js';
+import { EXECUTION_REPORT_INSTRUCTION } from './workstream-result.js';
 import { webPlatform } from './platform-catalog.js';
 export { formatScopedLessonsSection } from '../memory/lesson-selector.js';
 
@@ -43,7 +44,7 @@ export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string
     `Current execution ceiling=${String(autonomy ?? 'manual')}. This is not authorization to publish, send, change a plan, schedule, or grant tools; all actual permission gates still apply.`,
     `Use dedicated tools/APIs first, sandbox commands only within "${sandboxDir}", browser automation only when needed. Observe actual results; external changes require the real permission/receipt path. Never re-send an uncertain action.`,
     `Return delivered artifacts, verified results and any missing evidence. ${opts?.coreRetired ? 'Personal long-term memory is managed by kith-memory-service.' : 'Do not edit core.md.'} Scoped lessons may record concrete evidence; do not write the global workstream Markdown/progress/next step, create a mission, dispatch another task, or change monitoring/wakeups. The coordinator decides what happens next.`,
-    'End with a fenced kith-result JSON observation: {"status":"completed","summary":"what this fragment actually produced"} | {"status":"incomplete","summary":"what is still unfulfilled"} | {"status":"blocked","summary":"observed blocker","blocker":"user|time|monitor|login:<site>|capability"}. A blocker is an observation, not a scheduler command. Never choose the next objective or announce the long-term goal complete.',
+    EXECUTION_REPORT_INSTRUCTION,
   ].join('\n');
 }
 

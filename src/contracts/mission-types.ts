@@ -128,6 +128,7 @@ export interface MissionRepo {
   settleNodeAttempt(input: {
     nodeId: string;
     expectedTaskId?: string;
+    expectedState?: 'running' | 'needs_review';
     status: MissionNodeStatus;
     outputSummary?: string;
     outputArtifacts?: string[];

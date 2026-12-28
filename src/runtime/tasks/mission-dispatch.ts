@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isOwnedArtifactPath, type ArtifactOwner } from '../../contracts/artifact-ownership.js';
 import { normalizeScopeId, tempWorkerScopeId } from '../../contracts/context-types.js';
 import type { EventBusPort } from '../../contracts/events.js';
 import type { MissionDetailRecord, MissionNodeRecord, MissionRecord, MissionRepo } from '../../contracts/mission-types.js';
@@ -17,30 +18,19 @@ export interface MissionDispatchDeps {
   eventBus: EventBusPort;
   schedulerControl?: SchedulerControlRepo;
   readArtifact?: (artifactPath: string) => string | null;
-  verifyArtifact?: (artifactPath: string) => boolean;
+  verifyArtifact?: (artifactPath: string, owner: ArtifactOwner) => boolean;
   listTaskActions(taskId: string): ExternalActionRecord[];
   ackTaskDelivery?: (taskId: string) => void;
   invalidateChatScope?: (scopeId: string) => void;
   ensureDir?: (absDir: string) => void;
 }
 
-const ARTIFACT_SEGMENT_RE = /^[\p{L}\p{N}._-]+$/u;
-
-function scopedArtifact(rel: string, taskId: string, missionId?: string, nodeKey?: string): boolean {
-  if (!rel || rel.includes('\\') || rel.includes('..') || rel.startsWith('/')) return false;
-  const parts = rel.split('/');
-  if (parts.length < 4 || parts[0] !== 'artifacts' ||
-      parts.some(seg => !seg || seg === '.' || seg === '..' || !ARTIFACT_SEGMENT_RE.test(seg))) return false;
-  return /^\d{4}-\d{2}$/.test(parts[1]) && parts[2] === taskId ||
-    parts[1] === 'missions' && !!missionId && parts[2] === missionId && !!nodeKey && parts[3] === nodeKey && parts.length >= 5;
-}
-
 export function extractMissionArtifacts(receipt: TaskReceipt, rawOutput?: string, missionId?: string,
-  nodeKey?: string, verify?: (artifactPath: string) => boolean): string[] {
-  const out = new Set<string>();
+  nodeKey?: string, verify?: (artifactPath: string, owner: ArtifactOwner) => boolean): string[] {
+  const out = new Set<string>(), owner = {taskId:receipt.taskId,missionId,nodeKey};
   const append = (rel: string) => {
-    if (out.size >= 12 || !scopedArtifact(rel, receipt.taskId, missionId, nodeKey)) return;
-    try { if (verify?.(rel) === true) out.add(rel); } catch { /* Unverified files are not deliverables. */ }
+    if (out.size >= 12 || !isOwnedArtifactPath(rel,owner)) return;
+    try { if (verify?.(rel,owner) === true) out.add(rel); } catch { /* Unverified files are not deliverables. */ }
   };
   if (receipt.artifactPath) append(receipt.artifactPath.trim());
   if (rawOutput && missionId && nodeKey) {

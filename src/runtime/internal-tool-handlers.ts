@@ -51,6 +51,7 @@ export interface ToolHandlerDeps extends MemoryDelegationToolCallbacks {
     Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void; mailPermit?: MailSendPermit }>;
   getTaskSignal?: (id?: string) => AbortSignal | undefined;
   checkCoordinatorPolicy?: CoordinatorPolicyCheck;
+  isVerifiedCoordinatorTurn?: () => boolean;
 }
 export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolHandlers {
   const notifyCounts = new Map<string, number>();
@@ -97,7 +98,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       getTaskGrantAuth: memDel.getTaskGrantAuth, getTaskMemoryDenialReason: memDel.getTaskMemoryDenialReason,
     }, query, limit, ctx),
     memorySave: async (input, ctx) => {
-      if (input.target === 'project') coordinatorOnly(ctx);
+      if (input.target === 'project') coordinatorOnly(ctx, deps.isVerifiedCoordinatorTurn);
       else if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
       const origin = scope(ctx);
       if (input.target === 'core') {
@@ -162,7 +163,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return { ok: true, lesson: updated, detail: `Lesson ${updated.id}: ${updated.status} (${updated.wins}/${updated.trials} wins)` };
     },
     dispatchTask: async (input, ctx) => {
-      assertLocalWorker(ctx, id => deps.tasks.inspectTask(id));
+      assertLocalWorker(ctx, id => deps.tasks.inspectTask(id),undefined,deps.isVerifiedCoordinatorTurn);
       if (['workstream-step','mission-step','temp-worker'].includes(input.kind.trim()) || input.payload?.autonomy != null) throw new Error('Reserved for workstream scheduler');
       const origin = scope(ctx);
       const project = input.project || (typeof input.payload?.project === 'string' ? input.payload.project : undefined);
@@ -199,7 +200,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return { ok: true, noticeId: item.id, detail: '已提交至系统通知通道（QQ/IM）' };
     },
     inspectTask: async (taskId) => deps.tasks.inspectTask(taskId),
-    cancelTask: async (taskId, ctx) => { assertLocalWorker(ctx, id => deps.tasks.inspectTask(id), taskId); return deps.cancelTask(taskId, ctx?.taskId); },
+    cancelTask: async (taskId, ctx) => { assertLocalWorker(ctx, id => deps.tasks.inspectTask(id), taskId,deps.isVerifiedCoordinatorTurn); return deps.cancelTask(taskId, ctx?.taskId); },
     sandboxExec: async (req, ctx) => {
       const mount = resolveTaskSandboxMount(deps.workspaceDir, req.workDir, ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId) : null, deps.canonicalizePath);
       const cleanReq = {
@@ -220,7 +221,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     registerL2Tool: async (i, ctx) => authorized(ctx, 'kith_register_l2_tool', i, (signal) =>
       deps.evolution.validateAndRegisterL2Tool(i.toolName, i.scriptFilename, i.scriptContent, i.testCommand, signal)),
     scheduleWakeup: async (i, ctx) => {
-      coordinatorOnly(ctx);
+      coordinatorOnly(ctx, deps.isVerifiedCoordinatorTurn);
       const owner = scope(ctx);
       const key = i.topicKey.trim();
       if (!key || (/^ws:/i.test(key) && key !== owner)) throw new Error('只能设置当前工位的定时唤醒');
@@ -269,12 +270,15 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     ...(memoryTools ?? {}),
     ...(deps.discoveryRepo ? createDiscoveryToolHandlers(deps.discoveryRepo, scope, deps.discoveryFeedback) : {}),
     createWorkstream: async (input, ctx) => {
-      coordinatorOnly(ctx);
+      coordinatorOnly(ctx, deps.isVerifiedCoordinatorTurn);
       if (input.autonomy === 'full') throw new Error('完全自治仅可由用户在管理台明确启用');
       if (!input.goal?.trim() || !input.slug?.trim()) throw new Error('工位标识和目标不能为空');
       enforceCoordinatorPolicy(deps.checkCoordinatorPolicy,{scopeId:scope(ctx),rule:'memory',toolName:'kith_workstream_create',rawInput:input},workstreamScopeId(projectSlug(input.slug)),deps.resolveWorkId);
       return deps.workstreams.createWorkstream({ ...input, autonomy: input.autonomy ?? 'draft' });
     },
     ...(deps.missionHandlers ?? {}),
+    ...(deps.missionHandlers?.missionCreate ? {missionCreate: async (input,ctx)=>{coordinatorOnly(ctx,deps.isVerifiedCoordinatorTurn);return deps.missionHandlers!.missionCreate!(input,ctx);}} : {}),
+    ...(deps.missionHandlers?.missionCancel ? {missionCancel: async (input,ctx)=>{coordinatorOnly(ctx,deps.isVerifiedCoordinatorTurn);return deps.missionHandlers!.missionCancel!(input,ctx);}} : {}),
+    ...(deps.missionHandlers?.promoteTempRole ? {promoteTempRole: async (input,ctx)=>{coordinatorOnly(ctx,deps.isVerifiedCoordinatorTurn);return deps.missionHandlers!.promoteTempRole!(input,ctx);}} : {}),
   };
 }

@@ -31,6 +31,8 @@ export interface AgentSessionOptions {
   mcpServers: AcpMcpServerConfig[];
   /** Task Lane least-privilege credential env only (never passed to Chat Lane). */
   extraEnv?: Readonly<Record<string, string>>;
+  /** Host-side final liveness check before a permissioned external tool starts. */
+  isExecutionActive?: () => boolean;
   onPermission: (req: PermissionRequest, signal?: AbortSignal) => Promise<PermissionDecision>;
 }
 

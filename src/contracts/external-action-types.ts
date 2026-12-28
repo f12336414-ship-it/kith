@@ -23,6 +23,12 @@ export interface ExternalActionRecord {
   updatedAt: string;
 }
 
+/** Strict external-result evidence; reported URLs/claims alone cannot prove completion or safe retry. */
+export function isTrustedVerificationEvidence(action: Pick<ExternalActionRecord,'status'|'evidenceSource'>): boolean {
+  return (action.status === 'confirmed' || action.status === 'failed_safe')
+    && (action.evidenceSource === 'adapter' || action.evidenceSource === 'verified_readonly' || action.evidenceSource === 'user_reconcile');
+}
+
 export interface ExternalActionReserveInput {
   platform: string;
   account: string;

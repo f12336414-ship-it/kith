@@ -289,7 +289,7 @@ test('requestId validation in web-routes-chat-tasks + ChatLane failover dedupe +
     let status = 0;
     let payload = null;
     await routes.handle({
-      method: 'POST',
+      method: 'POST', ownerSessionKey:'paired-owner-fixture',
       url: new URL('http://127.0.0.1/api/chat/send'),
       readJson: async () => bodyObj,
       sendJson: (s, p) => { status = s; payload = p; },

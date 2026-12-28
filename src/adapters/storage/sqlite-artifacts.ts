@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ArtifactInspectResult, ArtifactListQuery, ArtifactStorePort, ScopedArtifactInfo } from '../../contracts/repo-ports.js';
+import { isOwnedArtifactPath, type ArtifactOwner } from '../../contracts/artifact-ownership.js';
 import { CHAT_ATTACHMENT_LIMITS } from '../../contracts/chat-attachment-policy.js';
 import { validateVideoMedia } from './media-validate.js';
 
@@ -184,6 +185,28 @@ export class SqliteArtifactStore implements ArtifactStorePort {
     if (bin) return createHash('sha256').update(bin.data).digest('hex');
     const txt = this.readArtifact(relPath);
     return txt !== null ? createHash('sha256').update(txt).digest('hex') : null;
+  }
+
+  /** Check the configured artifact tree without traversing any symlinked descendant.
+   * Verifies current path ownership/existence, not contents or OS-enforced worker isolation. */
+  verifyOwnedArtifact(relPath: string, owner: ArtifactOwner): boolean {
+    if (!isOwnedArtifactPath(relPath,owner)) return false;
+    const root = path.resolve(this.artifactsDir);
+    const candidate = path.resolve(path.dirname(this.dbPath),relPath);
+    const relative = path.relative(root,candidate);
+    if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..'+path.sep)) return false;
+    try {
+      const rootStat = fs.lstatSync(root);
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return false;
+      let current = root;
+      const parts = relative.split(path.sep);
+      for (let i = 0; i < parts.length; i++) {
+        current = path.join(current,parts[i]);
+        const st = fs.lstatSync(current);
+        if (st.isSymbolicLink() || (i < parts.length-1 ? !st.isDirectory() : !st.isFile() || st.nlink !== 1 || st.size <= 0)) return false;
+      }
+      return fs.realpathSync(candidate) === path.join(fs.realpathSync(root),relative);
+    } catch { return false; }
   }
 
   inspectArtifact(relPath: string): ArtifactInspectResult | null {

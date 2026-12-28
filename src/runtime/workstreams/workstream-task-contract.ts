@@ -32,11 +32,12 @@ export function executionPayload(task: TaskRecord, payload: Record<string, unkno
   if (task.kind !== 'workstream-step' && task.kind !== 'mission-step' && task.kind !== 'temp-worker') return payload;
   const slice = executionSlice(payload);
   const keys = task.kind === 'workstream-step'
-    ? ['sandboxDir','artifactDir','platforms','targetPlatforms','recoveryMode','autonomy','trigger']
+    ? ['sandboxDir','artifactDir','platforms','targetPlatforms','recoveryMode','autonomy']
     : ['sandboxDir','deliverableDir','upstreamDeliverables','previousError','tempRole'];
   return {
     objective: slice?.objective ?? payload.objective ?? task.title,
     acceptanceCriteria: slice?.acceptanceCriteria ?? payload.acceptanceCriteria ?? ['交付本次片段的具体产物、事实和未完成事项。'],
+    ...(task.kind === 'workstream-step' && payload.trigger !== undefined ? { triggerEvidence:payload.trigger } : {}),
     ...Object.fromEntries(keys.filter(k => payload[k] !== undefined).map(k => [k,payload[k]])),
   };
 }

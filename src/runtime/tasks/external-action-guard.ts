@@ -35,15 +35,7 @@ export function isTrustedActionEvidence(action: ExternalActionRecord): boolean {
   return isValidPublicHttpUrl(action.externalUrl);
 }
 
-/**
- * Strict verification evidence for unlocking write autonomy or settling a
- * needs_human_check root task. Model-reported claims/URLs alone never qualify.
- */
-export function isTrustedVerificationEvidence(action: ExternalActionRecord): boolean {
-  if (action.status !== 'confirmed' && action.status !== 'failed_safe') return false;
-  const src = action.evidenceSource;
-  return src === 'adapter' || src === 'verified_readonly' || src === 'user_reconcile';
-}
+export { isTrustedVerificationEvidence } from '../../contracts/external-action-types.js';
 
 function normalizeText(raw: string | undefined): string {
   return (raw ?? '').replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();

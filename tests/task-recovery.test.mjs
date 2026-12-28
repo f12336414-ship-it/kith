@@ -210,7 +210,7 @@ test('MCP and HTTP cancellation wait for cleanup and self-cancellation never joi
       started.resolve();
       return new Promise(() => {});
     }, { close: () => close.promise });
-    const handlers = createInternalToolHandlers({ tasks, cancelTask: (id, caller) => manager.cancelTask(id, caller) });
+    const handlers = createInternalToolHandlers({ tasks, isVerifiedCoordinatorTurn:()=>true,cancelTask: (id, caller) => manager.cancelTask(id, caller) });
     const item = dispatch('cancel ' + origin);
     await started.promise;
     const response = origin === 'http' ? manager.cancelTask(item.id)
@@ -632,7 +632,7 @@ test('A running platform without an outcome cannot silently close the work', asy
   const h = managerFor(t, async req => {
     h.manager.reportPlatform(req.taskId, { platform: 'CSDN', status: 'done', detail: 'ok' });
     h.manager.reportPlatform(req.taskId, { platform: '稀土掘金', status: 'running', detail: 'checking' });
-    return reply('ok\n```kith-next\n{"action":"done","summary":"all done"}\n```');
+    return reply('ok\n```kith-result\n{"status":"completed","summary":"all done"}\n```');
   }, { workstreams: { getWorkContext: () => ws } });
   const task = h.dispatch('two sites', { project: 'blog', autonomy: 'full' }, { kind: 'workstream-step', project: 'blog' });
   await until(() => h.store.tasks.getById(task.id).receipt);

@@ -39,8 +39,8 @@ test('实际配对管理端：人类预览不签发，签发绑定会话/快照/
 
 test('账号令牌不能自报人类消息、直接邮件派单、批准或解除禁令；真实用户消息可立即收紧',async t=>{
   const h=await fixture(t), stop={text:'禁止发送邮件',requestId:'owner-stop',ownerInput:true,role:'user',origin:'user_chat'};
-  assert.equal((await h.call('/api/chat/send',stop,h.token)).status,200);
-  assert.equal(h.local.listActive().length,0);
+  assert.equal((await h.call('/api/chat/send',stop,h.token)).status,403);
+  assert.equal(h.chatTurns.length,0);assert.equal(h.local.listActive().length,0);
   assert.equal((await h.send('/api/chat/send',stop)).status,200);
   const [ban]=h.local.listActive();assert.equal(ban.sourceMessageId,'owner-stop');
   assert.equal((await h.send('/api/chat/send',{...stop,text:'允许发送邮件',requestId:'permissive'})).status,200);

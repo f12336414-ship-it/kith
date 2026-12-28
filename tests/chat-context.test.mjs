@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
 import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js';
+import { WebSessions } from '../dist/adapters/channels/web-sessions.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { createChatTaskRoutes } from '../dist/adapters/channels/web-routes-chat-tasks.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
@@ -618,10 +619,13 @@ test('KithMcpServer exposes context lookup tools on /mcp/chat and WebChannel ser
     fs.writeFileSync(path.join(webDir, 'index.html'), '<html></html>');
     const approvals = { listPending: () => [], resolve: async () => false };
     const routes = [createChatTaskRoutes({ chat, tasks, approvals, emergencyStopAll: async () => ({ cancelled: 0 }) })];
-    const web = new WebChannel(webDir, routes, bus, { port: 0, authToken: 'ctx-test-token' });
+    const sessions=new WebSessions(ws,path.join(ws,'paired-sessions'));
+    const web = new WebChannel(webDir, routes, bus, { port: 0, authToken: 'ctx-test-token',sessions });
     await web.start();
     const base = `http://127.0.0.1:${web.getPort()}`;
     const headers = { Authorization: 'Bearer ctx-test-token', 'Content-Type': 'application/json' };
+    const paired=await fetch(base+'/api/session/pair',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({code:sessions.issue()})});assert.equal(paired.status,200);
+    const ownerHeaders={Cookie:paired.headers.get('set-cookie').split(';')[0],Origin:base,'Content-Type':'application/json'};
 
     const scopesRes = await fetch(`${base}/api/chat/scopes`, { headers: { Authorization: 'Bearer ctx-test-token' } });
     assert.equal(scopesRes.status, 200);
@@ -642,7 +646,7 @@ test('KithMcpServer exposes context lookup tools on /mcp/chat and WebChannel ser
     assert.equal((await submit({ scopeId: 'ws:alpha', idempotencyKey: 'request', title: 'changed' })).status, 409);
 
     const sendRes = await fetch(`${base}/api/chat/send`, {
-      method: 'POST', headers, body: JSON.stringify({ text: 'Hello Alpha scope', scopeId: 'ws:alpha' }),
+      method: 'POST', headers:ownerHeaders, body: JSON.stringify({ text: 'Hello Alpha scope', scopeId: 'ws:alpha' }),
     });
     assert.equal(sendRes.status, 200);
     const sendData = await sendRes.json();
@@ -657,18 +661,18 @@ test('KithMcpServer exposes context lookup tools on /mcp/chat and WebChannel ser
     assert.ok(histData.messages.some((m) => m.content === 'Hello Alpha scope'));
 
     const compactRes = await fetch(`${base}/api/chat/compact`, {
-      method: 'POST', headers, body: JSON.stringify({ scopeId: 'ws:alpha' }),
+      method: 'POST', headers:ownerHeaders, body: JSON.stringify({ scopeId: 'ws:alpha' }),
     });
     assert.equal(compactRes.status, 200);
 
     const clearSumRes = await fetch(`${base}/api/chat/summary/clear`, {
-      method: 'POST', headers, body: JSON.stringify({ scopeId: 'ws:alpha' }),
+      method: 'POST', headers:ownerHeaders, body: JSON.stringify({ scopeId: 'ws:alpha' }),
     });
     assert.equal(clearSumRes.status, 200);
     assert.equal((await clearSumRes.json()).cleared, true);
 
     const newRes = await fetch(`${base}/api/chat/new`, {
-      method: 'POST', headers, body: JSON.stringify({ scopeId: 'ws:alpha' }),
+      method: 'POST', headers:ownerHeaders, body: JSON.stringify({ scopeId: 'ws:alpha' }),
     });
     assert.equal(newRes.status, 200);
     assert.equal((await newRes.json()).scopeId, 'ws:alpha');
@@ -743,6 +747,7 @@ test('Multimodal chat attachments sanitize cleanly, map to ACP ContentBlocks, pe
       messageRepo: storage.messages, maintenance: storage.maintenance, eventBus: bus,
     });
 
+    const sessions=new WebSessions(ws,path.join(ws,'paired-sessions'));
     const web = new WebChannel(
       path.resolve('web'),
       [
@@ -754,12 +759,13 @@ test('Multimodal chat attachments sanitize cleanly, map to ACP ContentBlocks, pe
         createKnowledgeRoutes({ memory, skills, artifacts: storage.artifacts }),
       ],
       bus,
-      { port: 0, authToken: 'mm-test-token' }
+      { port: 0, authToken: 'mm-test-token',sessions }
     );
     await web.start();
     try {
       const base = `http://127.0.0.1:${web.getPort()}`;
-      const headers = { Authorization: 'Bearer mm-test-token', 'Content-Type': 'application/json' };
+      const paired=await fetch(base+'/api/session/pair',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({code:sessions.issue()})});assert.equal(paired.status,200);
+      const headers={Cookie:paired.headers.get('set-cookie').split(';')[0],Origin:base,'Content-Type':'application/json'};
 
       // Send image attachment via /api/chat/send with empty text
       const sendRes = await fetch(`${base}/api/chat/send`, {
