@@ -236,9 +236,10 @@ test('real Chromium goal center: plan coordination, real progress, retry, stop, 
   await page.unroute('**/api/goals');
   await page.route('**/api/goals',r=>r.fulfill({status:200,contentType:'application/json',body:'{"goals":[]}'}));
   await page.route('**/api/tasks',r=>r.fulfill({status:200,contentType:'application/json',body:'{"tasks":[]}'}));
+  await page.route('**/api/tasks?progress=1',r=>r.fulfill({status:200,contentType:'application/json',body:'{"tasks":[]}'}));
   await page.locator('[data-view=chat]').click();await page.locator('[data-view=goals]').click();
   await page.locator('#goal-overview').getByText('还没有需要跟进的目标',{exact:true}).waitFor();
-  await page.unroute('**/api/goals');await page.unroute('**/api/tasks');
+  await page.unroute('**/api/goals');await page.unroute('**/api/tasks');await page.unroute('**/api/tasks?progress=1');
   await page.locator('[data-view=chat]').click();await page.locator('[data-view=goals]').click();await hospital.waitFor();
   await page.setViewportSize({width:390,height:844});await select(hospital);
   for(const {system,setting} of [{system:'dark',setting:'light dark'},{system:'light',setting:'light dark'},{system:'light',setting:'dark'},{system:'dark',setting:'light'}]){
