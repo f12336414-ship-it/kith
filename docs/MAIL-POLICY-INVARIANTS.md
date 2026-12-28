@@ -87,7 +87,7 @@ The upgrade first validates the complete cleaned settings, inserts restrictions 
 source IDs, then atomically renames the updated settings file. A storage or rename failure cannot
 remove the only old restriction: the scheduler does not start, and restarting safely retries
 without duplicating imported rows or reviving already-revoked restrictions. No task or mail receipt
-is rewritten. A missing mail store or sender identity rejects the request without a legacy
+is rewritten. A missing local policy checker, mail store or sender identity rejects the request without a legacy
 approval fallback. Stop an older
 binary before upgrading, back up the SQLite workspace (including WAL using an appropriate SQLite
 backup), and never re-run a pre-mandate binary on the same live workspace: it lacks these guards.

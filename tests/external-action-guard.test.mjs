@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -183,7 +184,7 @@ test('kith_send_email hard-enforces ExternalActionGuard, L0 isolates action tool
     const task = tasks.dispatchTask({ kind: 'ops', title: 'Email guard test', payload: { mailRequest: { mandateId: m.id, recipients: m.recipients } } }).task;
     storage.tasks.claim(task);
     const gate = new TaskApprovalGate(storage.tasks, storage.approvals, new ResourceLockManager(storage.locks), {notify: async()=>{}},
-      bus, ws, undefined, { senderIdentity: fakeEmail.senderIdentity, mailMandates: storage.mailMandates });
+      bus, ws, undefined, { senderIdentity: fakeEmail.senderIdentity, mailMandates: storage.mailMandates, checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:storage.localConstraints}).checkAction(i) });
     const active = {task,traceEvents:[],resourceKeys:[],signal:new AbortController().signal,onLocksReleased(){}};
     gate.bindActiveTaskLookup(id=>id===task.id?active:undefined);
     const specs = createInternalToolSpecs(

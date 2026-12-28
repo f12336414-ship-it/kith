@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -46,6 +47,7 @@ function fixture(t) {
       getPolicy:()=>settings.get().approvals, savePolicy:save,journal:store.journal,lookup:id=>store.actions.getById(id),
       recordChatNotice:(...args)=>chat.push(args),
       mailMandates:store.mailMandates,senderIdentity:()=>({id:'fixture',email:'mail@example.test'}),
+      checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i),
     });
   gate.bindActiveTaskLookup(id=>id===task.id?active:undefined);
   t.after(()=>{gate.dispose();store.close();fs.rmSync(dir,{recursive:true,force:true})});

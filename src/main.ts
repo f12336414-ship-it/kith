@@ -133,6 +133,8 @@ async function bootstrap(): Promise<void> {
     onRemoteChange: () => { eventBus.emit('memory.updated', { target: 'restore', detail: 'remote memory change' }); },
     onError: (err) => console.warn('[kith] Memory sync error:', redactSecrets(err instanceof Error ? err.message : String(err))),
   });
+  const localPolicy = memoryService.constraintGuard;
+  if (!localPolicy) throw new Error('Local execution policy store is required');
   const recordChatNotice = createChatNoticeRecorder(storage.messages, s => invalidateChatScope?.(s));
   const review = new PermissionReview(storage, WORKSPACE_DIR);
   const approvalGate = new TaskApprovalGate(
@@ -142,7 +144,7 @@ async function bootstrap(): Promise<void> {
       autonomy: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
       workstreamStatus: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.status,
       senderIdentity: selector => emailService.senderIdentity(selector), mailMandates: storage.mailMandates, recordChatNotice, resolveWorkId,
-      checkMemoryConstraint: i => memoryService.constraintGuard?.checkAction(i) ?? null },
+      checkMemoryConstraint: i => localPolicy.checkAction(i) },
   );
   clearPermissionGrants = () => approvalGate.clearGrants();
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, mailMandates: storage.mailMandates, eventBus, notifier });

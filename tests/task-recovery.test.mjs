@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import { until } from './wait-for.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -167,7 +168,7 @@ test('Email approval is bound to one task and exact content, and cannot be consu
     await assert.rejects(handlers.emailSend(input, ctx), /denied/);
     return reply('ok');
   }, { makeGate: (s,locks,bus,dir)=>new TaskApprovalGate(s.tasks,s.approvals,locks,{notify:async()=>{}},bus,dir,undefined,
-    {senderIdentity:()=>({id:'test',email:'mail@example.com'}),mailMandates:s.mailMandates}) });
+    {senderIdentity:()=>({id:'test',email:'mail@example.com'}),mailMandates:s.mailMandates,checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:s.localConstraints}).checkAction(i)}) });
   const task = dispatch('send');
   for (const decision of ['approved','denied','denied']) {
     await until(() => store.approvals.listPending().length, 'missing approval ' + decision);
@@ -311,7 +312,7 @@ test('An approved ACP overflow uses the original session and never grants anothe
     assert.equal(decision.optionId,'no');
     return reply('continued');
   }, { makeGate:(s,locks,bus,dir)=>new TaskApprovalGate(s.tasks,s.approvals,locks,{notify:async()=>{}},bus,dir,undefined,
-    {senderIdentity:()=>({id:'fixture',email:'mail@example.test'}),mailMandates:s.mailMandates}) });
+    {senderIdentity:()=>({id:'fixture',email:'mail@example.test'}),mailMandates:s.mailMandates,checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:s.localConstraints}).checkAction(i)}) });
   const task = h.dispatch('approved', {maxToolSteps:10});
   const pending = () => h.store.approvals.listPending()[0];
   await until(() => pending()?.toolName === 'task_budget');
@@ -594,7 +595,7 @@ test('Sender aliases deduplicate and recipient roles change the mail identity', 
   const keepAlive=Promise.withResolvers();
   const h = managerFor(t, async () => { await keepAlive.promise; return reply('ok'); }, {
     makeGate:(s,locks,bus,dir)=>new TaskApprovalGate(s.tasks,s.approvals,locks,{notify:async()=>{}},bus,dir,undefined,
-      {senderIdentity:()=>({id:account.id,email:account.email}),mailMandates:s.mailMandates}) });
+      {senderIdentity:()=>({id:account.id,email:account.email}),mailMandates:s.mailMandates,checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:s.localConstraints}).checkAction(i)}) });
   const recipients=['recipient@example.com','copy@example.com','hidden@example.com'];
   const mandate=h.store.mailMandates.issue({scopeId:'main',accountId:account.id,sender:account.email,recipients,timeZone:'UTC',
     dailyLimit:10,weekdays:[1,2,3,4,5,6,7],startMinute:0,endMinute:1440,expiresAt:new Date(Date.now()+86400000).toISOString()},'owner:mail-recovery');

@@ -210,8 +210,8 @@ export class TaskApprovalGate {
     phase: 'provider' | 'execute' | 'budget', details?: string, approvedOnce?: (id: string) => void, denied?: (reason: string) => void): Promise<boolean> {
     const { task, traceEvents } = active;
     if (internalToolName(req.toolName) === 'kith_send_email') {
-      if (!this.services.senderIdentity || !this.services.mailMandates) {
-        denied?.('DENY_SYSTEM: 邮件委托或发件身份服务不可用');
+      if (!this.services.senderIdentity || !this.services.mailMandates || !this.services.checkMemoryConstraint) {
+        denied?.('DENY_SYSTEM: 邮件委托、发件身份或本地执行策略服务不可用');
         traceEvents.push({ step: 'permission_auto_denied', toolName: req.toolName, decision: 'deny', source: 'DENY_SYSTEM' });
         return false;
       }

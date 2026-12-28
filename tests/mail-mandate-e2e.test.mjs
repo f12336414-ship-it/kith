@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -31,7 +32,7 @@ test('paired Web mandate → scheduled task → MCP → SMTP receipt; live owner
   const email=new EmailService({get:()=>({emails:[acct]})},{get:()=>'synthetic-test-password'},{
     createSmtpTransport:()=>({sendMail:async msg=>{sent.push(msg);return {messageId:'receipt-'+sent.length,accepted:[...msg.to,...(msg.cc??[]),...(msg.bcc??[])],rejected:[]}},close(){}})
   });
-  const notifier={notify:async()=>{}},gate=new TaskApprovalGate(s.tasks,s.approvals,locks,notifier,bus,ws,undefined,{mailMandates:s.mailMandates,senderIdentity:k=>email.senderIdentity(k)}), guard=new ExternalActionGuard({repo:s.actions,eventBus:bus,mailMandates:s.mailMandates});
+  const notifier={notify:async()=>{}},gate=new TaskApprovalGate(s.tasks,s.approvals,locks,notifier,bus,ws,undefined,{mailMandates:s.mailMandates,senderIdentity:k=>email.senderIdentity(k),checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:s.localConstraints}).checkAction(i)}), guard=new ExternalActionGuard({repo:s.actions,eventBus:bus,mailMandates:s.mailMandates});
   // These are the same constructor bindings used by production, not an alternate execution path.
   const tools=createInternalToolHandlers({workspaceDir:ws,tasks,email,actionGuard:guard,authorizeToolCall:gate.authorizeToolCall.bind(gate),getTaskSignal:gate.getTaskSignal.bind(gate)});
   const mcp=new KithMcpServer(createInternalToolSpecs(tools,{workspaceDir:ws,run:gate.runTaskTool.bind(gate)}));await mcp.start();guard.start();

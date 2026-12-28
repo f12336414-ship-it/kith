@@ -74,6 +74,9 @@ export class PermissionSession {
       allowedReadRoots = baseRoots;
     }
     let v = decideTaskPermission(req, { ...ctx, ...limits, allowedReadRoots, lookup: this.services.lookup, policy });
+    if (v.tool === 'kith_send_email' && v.decision !== 'deny' && !this.services.checkMemoryConstraint) {
+      return { ...v, decision: 'deny' as const, source: 'DENY_SYSTEM', detail: '本地执行策略服务不可用', reason: '本地执行策略服务不可用' };
+    }
     v = applyMailMandate(v, task.id, req, this.services.mailMandates, excludeMailReservation);
     if (v.decision === 'ask' && canReuse(v.facts, v.rule)) {
       const value = this.grants.get(task.id)?.get(targetKey(v.facts) + v.rule);

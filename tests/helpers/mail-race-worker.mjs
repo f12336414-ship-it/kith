@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../../dist/runtime/memory/memory-constraint-guard.js';
 // One isolated event loop and SQLite connection per competing task. No network or real mailbox.
 import { parentPort, workerData } from 'node:worker_threads';
 import { createSqliteStorage } from '../../dist/adapters/storage/sqlite-database.js';
@@ -10,7 +11,7 @@ import { createInternalToolHandlers } from '../../dist/runtime/internal-tool-han
 const {dir,dbFile,taskId,identity,mail,flag}=workerData;
 const a=new Int32Array(flag),s=createSqliteStorage(dbFile,dir),bus=new EventBus(),tasks=new TaskStoreService(s.tasks,bus);
 const gate=new TaskApprovalGate(s.tasks,s.approvals,new ResourceLockManager(s.locks),{notify:async()=>{}},bus,dir,undefined,{
-  mailMandates:s.mailMandates,senderIdentity:()=>identity});
+  mailMandates:s.mailMandates,senderIdentity:()=>identity,checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:s.localConstraints}).checkAction(i)});
 const task=s.tasks.getById(taskId),active={task,resourceKeys:[],traceEvents:[],onLocksReleased(){},signal:new AbortController().signal};
 gate.bindActiveTaskLookup(id=>id===taskId?active:undefined);
 const guard=new ExternalActionGuard({repo:s.actions,mailMandates:s.mailMandates,eventBus:bus});

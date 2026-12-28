@@ -28,7 +28,7 @@ const spec = (patch={}) => ({ scopeId:'main', accountId:identity.id, sender:iden
   recipients:[A,B], expiresAt:new Date(Date.now()+86400000).toISOString(), dailyLimit:4,
   timeZone:'UTC',weekdays:[1,2,3,4,5,6,7],startMinute:0,endMinute:1440, ...patch });
 
-function fixture(t) {
+function fixture(t, missingPolicy=false) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'kith-mail-'));
   const dbFile=path.join(dir,'kith.db'), s=createSqliteStorage(dbFile,dir);
   const bus=new EventBus(), tasks=new TaskStoreService(s.tasks,bus);
@@ -38,7 +38,7 @@ function fixture(t) {
   const gate=new TaskApprovalGate(s.tasks,s.approvals,new ResourceLockManager(s.locks),
     {notify:async (...n)=>{notices.push(n)}},bus,dir,undefined,{
       mailMandates:s.mailMandates,senderIdentity:()=>config.sender,getPolicy:()=>config.policy,
-      checkMemoryConstraint:i=>config.localRule??constraints.checkAction(i),journal:s.journal });
+      ...(missingPolicy?{}:{checkMemoryConstraint:i=>config.localRule??constraints.checkAction(i)}),journal:s.journal });
   gate.bindActiveTaskLookup(id=>active.get(id));
   const guard=new ExternalActionGuard({repo:s.actions,mailMandates:s.mailMandates,eventBus:bus});
   const sendTransport=async input=>{
@@ -219,4 +219,11 @@ test('lost acknowledgement is not a retry permission, even if text or task chang
   assert.equal(x.s.actions.listByTask(r.id)[0].dispatchPhase,'unknown');
   const another=x.task(m);await assert.rejects(x.send(another,mail('same operation, rewritten')),/未核实/);
   assert.equal(x.pending(),undefined);assert.equal(x.sent.length,1);
+});
+
+test('missing local policy checker denies even an existing valid mail mandate without approval or SMTP',async t=>{
+  const x=fixture(t,true), m=x.issue(), r=x.task(m);
+  await assert.rejects(x.send(r,mail('must not send')),/本地执行策略服务不可用/);
+  assert.equal(x.pending(),undefined);assert.equal(x.sent.length,0);
+  assert.equal(x.s.actions.listByTask(r.id).length,0);
 });

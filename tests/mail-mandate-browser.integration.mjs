@@ -18,7 +18,7 @@ test('真实 Chromium：配对 → 设置 → 邮件委托 → 预览/显式签�
   page.on('pageerror',e=>t.diagnostic('page error: '+e.message));
   await page.route('**/*',r=>r.request().url().startsWith(h.origin+'/')?r.continue():r.abort());
   await page.goto(h.origin+'/');await page.locator('#code').fill(h.sessions.issue());
-  await page.getByRole('button',{name:'配对并打开 Kith'}).click();
+  await Promise.all([page.waitForNavigation({waitUntil:'load'}),page.getByRole('button',{name:'配对并打开 Kith'}).click()]);
   await page.locator('#btn-open-settings').click();
   await page.getByRole('button',{name:'邮件委托'}).click();
   await page.getByText('添加发信限制',{exact:true}).click();
