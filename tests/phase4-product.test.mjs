@@ -584,10 +584,10 @@ test('createInternalToolSpecs exposes and runs self-autonomy tools (project memo
 
   const byName = new Map(specs.map((s) => [s.name, s]));
   const ctx = { lane:'task', taskId:'tool-test' };
-  await byName.get('kith_memory_save').execute({ target: 'project', projectName: 'growth-plan', content: '# Plan' }, ctx);
+  await byName.get('kith_memory_save').execute({ target: 'project', projectName: 'growth-plan', content: '# Plan' }, {lane:'chat'});
   await byName.get('kith_save_skill').execute({ name: 'workflow-ops', description: 'Run ops', scope: 'ops', content: '# Steps' }, ctx);
   await byName.get('kith_register_l2_tool').execute({ toolName: 'check', scriptFilename: 'run.py', scriptContent: 'print(1)', testCommand: 'python3 run.py' }, { lane: 'task', taskId: 'tool-test' });
-  await byName.get('kith_schedule_wakeup').execute({ topicKey: 'weekly-review', note: 'Review stats', wakeAtIso: '2026-12-10T08:00:00.000Z' });
+  await byName.get('kith_schedule_wakeup').execute({ topicKey: 'weekly-review', note: 'Review stats', wakeAtIso: '2026-12-10T08:00:00.000Z' }, {lane:'chat'});
   await byName.get('kith_dispatch_task').execute({ kind: 'social-ops', title: 'Draft post', payload: { topic: 'ai' }, skillIds: ['workflow-ops'], resourceKeys: ['browser:default'], sideEffect: true });
 
   assert.equal(calls.length, 5);

@@ -465,7 +465,7 @@ test('P0 #3: Multi-level nesting Main -> A -> B enforces strict direct-parent bi
   });
 
   // 1. Main dispatches A (default: canDelegate=false, maxDepth=0).
-  const taskA = (await tools.dispatchTask({ kind: 'research', project: 'alpha', title: 'Task A', payload: { project: 'alpha' } })).task;
+  const taskA = (await tools.dispatchTask({ kind: 'research', project: 'alpha', title: 'Task A', payload: { project: 'alpha' } }, {lane:'chat'})).task;
   const attachA = await attachTaskMemoryDelegation(
     { memoryDelegation: manager, resolveWorkId: (s) => `work_${s}`, engine: { name: 'acp:codex' } },
     taskA,

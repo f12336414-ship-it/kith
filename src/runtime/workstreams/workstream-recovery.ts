@@ -3,10 +3,9 @@ import type { ExternalActionRecord, ExternalActionRepo } from '../../contracts/e
 import type { ModelChoice, ModelPin } from '../../contracts/model-types.js';
 import type { CircuitReason, WorkstreamMetaRow } from '../../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
-import type { WorkstreamAutonomy, WorkstreamRecord } from '../../contracts/workstream-types.js';
+import type { WorkstreamRecord } from '../../contracts/workstream-types.js';
 import { taskPin } from '../model-routing.js';
 import { platformName } from './platform-catalog.js';
-import { inferWorkstreamMcpTags } from './workstream-protocol.js';
 import type { WorkstreamTriggerOptions } from './workstream-schedule.js';
 import { collectLiveTaskIds, partitionPendingActions } from './workstream-state-machine.js';
 import { parseWorkstreamTaskMeta } from './workstream-human-check.js';
@@ -72,6 +71,15 @@ export function planFailureRecovery(ctx: FailureRecoveryContext): RecoveryDecisi
       cause: 'effect_started',
       reason: `未决外发记录待核实（${ids}）：${summary.slice(0, 90)}`,
       logSummary: `只读核验未完全收口（${ids}），已熔断等待人工核对`,
+    };
+  }
+
+  if (task.effectStarted) {
+    return {
+      action: 'circuit_open',
+      cause: 'effect_started',
+      reason: `已产生外部副作用，执行失败后自动熔断：${summary.slice(0, 100)}`,
+      logSummary: '任务已触发外部操作且失败，按安全规则熔断防重',
     };
   }
 
@@ -164,14 +172,6 @@ export function planFailureRecovery(ctx: FailureRecoveryContext): RecoveryDecisi
     };
   }
 
-  if (task.effectStarted) {
-    return {
-      action: 'circuit_open',
-      cause: 'effect_started',
-      reason: `已产生外部副作用，执行失败后自动熔断：${summary.slice(0, 100)}`,
-      logSummary: '任务已触发外部操作且失败，按安全规则熔断防重',
-    };
-  }
 
   if (TRANSIENT_FAILURE_RE.test(summary)) {
     if (retryCount < 2) {
@@ -249,33 +249,10 @@ export function pendingScopeActions(
 export function isHalfOpenTask(task: TaskRecord): boolean { return parseWorkstreamTaskMeta(task).isHalfOpen; }
 export function isReconcileTask(task: TaskRecord): boolean { return parseWorkstreamTaskMeta(task).isReadOnlyReconcile; }
 
-export function buildTriggerPayload(
-  ws: WorkstreamRecord, opts: WorkstreamTriggerOptions, autonomy: WorkstreamAutonomy, summary: string
-): Record<string, unknown> {
-  return {
-    project: ws.slug, autonomy, sandboxDir: `sandbox/workstreams/${ws.slug}`,
-    burstTurn: opts.burstTurn ?? 0, retryCount: opts.retryCount ?? 0, artifactDir: ws.artifactDir,
-    ...(opts.runIndex ? { runIndex: opts.runIndex } : {}),
-    ...(opts.supersedesTaskId ? { supersedesTaskId: opts.supersedesTaskId } : {}),
-    ...(opts.parentTaskId ? { parentTaskId: opts.parentTaskId } : {}),
-    ...(opts.reconcileAuth ? { reconcileAuth: opts.reconcileAuth } : {}),
-    ...(opts.targetPlatforms?.length ? { targetPlatforms: opts.targetPlatforms } : {}),
-    ...(opts.recoveryMode ? { recoveryMode: opts.recoveryMode } : {}),
-    ...(opts.halfOpenAttempt ? { halfOpenAttempt: opts.halfOpenAttempt } : {}),
-    mcpTags: inferWorkstreamMcpTags(ws),
-    trigger: { source: opts.source, summary, data: opts.data, at: new Date().toISOString() },
-    objective: summary,
-  };
-}
-
-export function resolveWaitWakeAt(
-  act: { waitFor: string; wakeAtIso?: string },
-  ws: WorkstreamRecord,
-  fallbackMs: number
-): { ok: true; wakeAt?: string; autoFilled?: boolean } | { ok: false } {
-  if (act.waitFor !== 'time' && !act.wakeAtIso) return { ok: true };
-  if (!act.wakeAtIso && !ws.nextWakeup) return { ok: true, wakeAt: new Date(Date.now() + fallbackMs).toISOString(), autoFilled: true };
-  try { return { ok: true, wakeAt: wakeInstant(act.wakeAtIso ?? ws.nextWakeup?.wakeAtIso ?? '') }; }
+export function resolveWaitWakeAt(blocker: string, ws: WorkstreamRecord): { ok: true; wakeAt?: string } | { ok: false } {
+  if (blocker !== 'time') return { ok: true };
+  if (!ws.nextWakeup) return { ok: false };
+  try { return { ok: true, wakeAt: wakeInstant(ws.nextWakeup.wakeAtIso) }; }
   catch { return { ok: false }; }
 }
 

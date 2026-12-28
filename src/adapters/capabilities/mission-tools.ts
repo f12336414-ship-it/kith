@@ -21,7 +21,7 @@ export function createMissionToolSpecs(
         cadence: { type: 'string', max: 120, optional: true, description: 'Descriptive cadence only' },
         wakeAt: { type: 'string', min: 1, max: 64, optional: true, description: 'One wakeup at an ISO timestamp' },
       },
-      p => create(p as Parameters<typeof create>[0]),
+      (p, ctx) => create(p as Parameters<typeof create>[0], ctx),
     ));
   }
   if (handlers.missionCreate) {
@@ -36,7 +36,7 @@ export function createMissionToolSpecs(
           maxRetries: { type: 'number', integer: true, min: 0, max: 2, optional: true },
           steps: {
             type: 'record_array',
-            description: 'Steps [{nodeKey, title, objective, workerType: "workstream"|"temp", targetSlug?, tempRole?, dependsOn?: string[]}] (1..8 steps)',
+            description: 'Steps [{nodeKey, title, objective, workerType: "workstream"|"temp", targetSlug?, tempRole?, acceptanceCriteria?: string[], dependsOn?: string[]}] (1..8 steps)',
           },
         },
         (p, ctx) => fn(p as unknown as CreateMissionInput, ctx),
@@ -82,7 +82,7 @@ export function createMissionToolSpecs(
     specs.push(
       defineTool(
         'kith_summon_temp_worker',
-        'Summon ONE disposable isolated temp specialist (1-hop max, sandbox/read-only/deliverable-only) to assist the current formal task.',
+        'Summon one isolated local helper as a child Task (not a new Plan). Only standalone running tasks, no plan/workstream-step/recursive delegation; sandbox/deliverable-only.',
         {
           title: { type: 'string', min: 1, max: 80 },
           tempRole: { type: 'string', min: 1, max: 48, description: 'Role slug, e.g. repo-evaluator, competitor-analyst' },

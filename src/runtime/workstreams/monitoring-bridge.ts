@@ -34,7 +34,6 @@ export interface WorkstreamRuntimeDeps {
   failoverModel?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;
   retryBaseMs?: number;
   halfOpenDelayMs?: number;
-  defaultWakeFallbackMs?: number;
 }
 
 export interface MonitoringBridge {

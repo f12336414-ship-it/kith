@@ -227,6 +227,8 @@ export interface WorkstreamMetaRow {
 
 export interface WorkstreamRuns {
   total: number;
+  goalTotal?: number;
+  goalCompleted?: number;
   active: number;
   running: boolean;
   failed: number;

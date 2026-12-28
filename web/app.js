@@ -254,6 +254,7 @@ function switchView(name) {
   $('drawer-backdrop').classList.remove('open');
   if (name === 'memory') void refreshMemory();
   if (name === 'ops') void Promise.all([refreshStatus(), refreshOps()]);
+  if (name === 'work') void workView.refresh();
 }
 
 function openPreview(title, content, mode = 'text') {
@@ -454,6 +455,8 @@ let latestSites = [];
 async function refreshApprovals() {
   const [{ approvals }, loginRes] = await Promise.all([api('/api/approvals'), api('/api/login-requests')]);
   const requests = loginRes.requests || [];
+  const goalPending=$('goal-pending-count');
+  if(goalPending){goalPending.textContent=String(approvals.length);goalPending.classList.toggle('hidden',approvals.length===0);}
   latestLoginRequests = requests;
   const bar = $('approvals-bar');
   bar.classList.toggle('hidden', approvals.length === 0 && requests.length === 0);
@@ -653,6 +656,8 @@ const workView = initWorkView({
   openPreview,
   inspectorPane,
   onAfterMemoryChange: refreshMemory,
+  openDecisions:focus=>void openGoals(focus),
+  openDiscussion:goal=>void prefillGoalChat(goal.objective||goal.title),
 });
 const loginModal = initLoginModal({
   dialog: $('login-dialog'),
@@ -680,6 +685,10 @@ $('btn-close-drawer').addEventListener('click', closeDrawer);
 $('drawer-backdrop').addEventListener('click', closeDrawer);
 $('btn-open-settings').addEventListener('click', () => openSettings());
 $('btn-open-goals').addEventListener('click',()=>{closeDrawer();void openGoals();});
+$('btn-discuss-new-goal').addEventListener('click',async()=>{
+  switchView('chat');await switchChatScope('main').catch(err=>showToast(err.message));
+  $('chat-input').focus();
+});
 $('btn-close-goals').addEventListener('click',()=> $('goals-dialog').close());
 $('btn-mobile-settings').addEventListener('click', () => openSettings());
 $('btn-composer-engine').addEventListener('click', () => openSettings('engines',
@@ -923,6 +932,7 @@ function bindSseStream(stream) {
   const refreshApprovalViews = () => {
     void refreshApprovals();
     if ($("goals-dialog").open) goalCenter?.refresh();
+    workView.scheduleGoalRefresh?.();
   };
   stream.addEventListener('task.approval_needed', refreshApprovalViews);
   stream.addEventListener('task.approval_resolved', refreshApprovalViews);

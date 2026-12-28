@@ -3,8 +3,9 @@ import type { WorkstreamRecord } from './workstream-types.js';
 
 export type MissionWorkerType = 'workstream' | 'temp';
 export type MissionStatus = 'active' | 'paused' | 'done' | 'failed' | 'cancelled';
-export type MissionNodeStatus = 'pending' | 'running' | 'done' | 'failed' | 'cancelled' | 'skipped';
+export type MissionNodeStatus = 'pending' | 'running' | 'needs_review' | 'done' | 'failed' | 'cancelled' | 'skipped';
 
+export const DEFAULT_MISSION_ACCEPTANCE_CRITERIA = ['提交本步骤产物/结果，并如实说明未验收事项'] as const;
 export const DEFAULT_MAX_MISSION_NODES = 8;
 export const DEFAULT_MAX_NODE_RETRIES = 2;
 export const MAX_ACTIVE_WORKSTREAMS_FOR_PROMOTION = 8;
@@ -13,6 +14,7 @@ export interface MissionNodeInput {
   nodeKey: string;
   title: string;
   objective: string;
+  acceptanceCriteria?: string[];
   workerType: MissionWorkerType;
   targetSlug?: string;
   tempRole?: string;
@@ -51,6 +53,7 @@ export interface MissionNodeRecord {
   nodeKey: string;
   title: string;
   objective: string;
+  acceptanceCriteria: string[];
   workerType: MissionWorkerType;
   targetSlug?: string;
   tempRole?: string;
@@ -84,6 +87,7 @@ export interface MissionRecord {
   doneCount?: number;
   runningCount?: number;
   failedCount?: number;
+  reviewCount?: number;
 }
 
 export interface MissionDetailRecord {
@@ -140,7 +144,6 @@ export interface MissionRepo {
     status: MissionStatus,
     patch?: { summary?: string; failureReason?: string; finishedAt?: string }
   ): MissionRecord | null;
-  resetNodeForRetry(nodeId: string, errorMessage?: string): MissionNodeRecord | null;
   retryNodeAtomic(
     missionId: string,
     nodeId: string,

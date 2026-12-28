@@ -1,3 +1,4 @@
+import {taskExecutionSlice} from '../../dist/runtime/workstreams/workstream-task-contract.js';
 import { MemoryConstraintGuard } from '../../dist/runtime/memory/memory-constraint-guard.js';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -57,11 +58,11 @@ export async function withSqliteFault(dbPath, triggerName, createSql, fn) {
   }
 }
 
-export async function invokeRoute(routeModule, method, pathname, body, query = '') {
+export async function invokeRoute(routeModule, method, pathname, body, query = '', ownerSessionKey) {
   let statusCode = 0;
   let payload = null;
   const handled = await routeModule.handle({
-    method,
+    method, ownerSessionKey,
     url: new URL(`http://127.0.0.1${pathname}${query ? `?${query}` : ''}`),
     readJson: async () => body ?? {},
     sendJson: (code, data) => { statusCode = code; payload = data; },
@@ -133,6 +134,7 @@ export function bootP0Harness(ws, opts = {}) {
       {
         getNotices: () => settings.get().approvalNotices ?? [],
         checkMemoryConstraint: i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i),
+        isTaskPlanActive: task=>{ const slice=taskExecutionSlice(task); const live=workstreams.getWorkContext(parseWorkstreamScopeSlug(task.scopeId)??''); return Boolean(slice&&live&&slice.goalId===task.scopeId&&(JSON.parse(task.payloadJson).recoveryMode==='reconcile_readonly'||!slice.planBodyRevision||live.bodyRevision===slice.planBodyRevision)); },
         journal: store.journal,
         lookup: (id) => store.actions.getById(id),
         autonomy: (id) => store.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,

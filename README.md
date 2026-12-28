@@ -142,3 +142,5 @@ src/
 - [邮件委托：签发、派单、撤销与人工核验](docs/MAIL-MANDATES.md)
 - [安全与隔离模型 (docs/SECURITY.md)](docs/SECURITY.md) — Web 鉴权与 CSRF 防护、Chat/Task 物理工具隔离、L0/L1/L2 权限边界与 WSL2 Docker 沙箱加固
 - [工程与自演化规范 (AGENTS.md)](AGENTS.md) — 面向人类与编码 Agent 的硬性架构约束与预算规范
+
+目标、计划和执行任务的边界：见 [Goal → Plan → Task](docs/GOAL-PLAN-TASK.md)。

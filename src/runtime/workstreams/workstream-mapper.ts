@@ -211,7 +211,7 @@ export function buildWorkstreamRecord(
     updatedAt: latestRunAt > entry.updatedAt ? latestRunAt : entry.updatedAt,
     activeRunCount: runs.active,
     failedRunCount: runs.failed,
-    totalRunCount: runs.total,
+    totalRunCount: runs.total, goalRunCount: runs.goalTotal, goalReceiptCount: runs.goalCompleted,
     recentRuns: runs.recent,
     artifacts: artifacts.listScopedArtifacts({
       explicitDir: row.artifactDir,

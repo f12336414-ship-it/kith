@@ -7,7 +7,7 @@ import type { CarryEventData, EventSettlementPlan } from './event-settlement.js'
 import type { WorkstreamRuntimeDeps } from './monitoring-bridge.js';
 import { parseWorkstreamTaskMeta } from './workstream-human-check.js';
 import { buildWorkstreamNoticeJob, type WorkstreamNotices } from './workstream-notices.js';
-import { parseWorkstreamNextAction } from './workstream-protocol.js';
+import { readWorkstreamReport } from './workstream-result.js';
 import { isHalfOpenTask, isReconcileTask, planFailureRecovery, planPartialPlatformRecovery, resolveWaitWakeAt, TRANSIENT_FAILURE_RE } from './workstream-recovery.js';
 import { buildPendingAction, type WorkstreamTriggerOptions } from './workstream-schedule.js';
 import { evaluateRootVerification, type RootVerificationSnapshot } from './workstream-verification.js';
@@ -38,9 +38,9 @@ const carryOpts = (
 export function decideWorkstreamStepSettlement(input: {
   ws: WorkstreamRecord; task: TaskRecord; rootTask?: TaskRecord | null;
   receipt: TaskReceipt; rawOutput: string; burstTurn: number; retryCount: number;
-  verification: RootVerificationSnapshot; pendingActions: readonly ExternalActionRecord[];
+  verification: RootVerificationSnapshot; pendingActions: readonly ExternalActionRecord[]; hasRecurringMonitor?: boolean;
   circuit?: { taskId: string; reason: CircuitReason } | null; otherHumanCheckCount: number;
-  retryBaseMs: number; halfOpenDelayMs: number; defaultWakeFallbackMs: number;
+  retryBaseMs: number; halfOpenDelayMs: number;
   carryData?: CarryEventData; runIndex?: number; reconcileAuth?: ReconcileAuthContext;
   failoverModel?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;
 }): StepCommitEffect {
@@ -90,28 +90,29 @@ export function decideWorkstreamStepSettlement(input: {
     };
   }
 
-  const act = parseWorkstreamNextAction(rawOutput);
+  const report = receipt.reportedOutcome ?? readWorkstreamReport(rawOutput);
+  const act = report && { ...report };
   if (isRO && !verification.canSettleRoot) {
     const missing = verification.missingReason || '尚未取得可信核验结论';
-    if (act?.action === 'continue') {
+    if (act?.status === 'incomplete') {
       if (burstTurn + 1 < ws.maxTurnsPerBurst) {
         return {
           activity: { text: '核验仍为 pending，下一轮继续严格只读（禁止升级为可写任务）', level: 'warn' },
           enqueue: {
             key: `continue:${parentId}`, delayMs: 0,
-            options: carryOpts({ source: 'continue', autonomyLimit: 'manual', recoveryMode: 'reconcile_readonly', burstTurn: burstTurn + 1, summary: `[只读核验续查] ${act.nextGoal}（${missing}；本轮仍严禁写入或发布）` }, input.carryData, input.runIndex, supersedesTaskId, task.id, reconcileAuth),
+            options: carryOpts({ source: 'continue', autonomyLimit: 'manual', recoveryMode: 'reconcile_readonly', burstTurn: burstTurn + 1, summary: `[只读核验续查] 当前已登记核验片段仍未确认（${missing}；本轮仍严禁写入或发布）` }, input.carryData, input.runIndex, supersedesTaskId, task.id, reconcileAuth),
           },
         };
       }
       const reason = `只读核验已连续推进 ${ws.maxTurnsPerBurst} 步仍未确认，等待人工核对：${missing}`;
       return { circuit: 'effect_started', patch: { waitFor: 'circuit_open', waitReason: reason }, notice: { title: `${ws.title} 需人工核对`, body: reason, urgency: 'urgent' } };
     }
-    if (act?.action === 'wait') {
-      const resolved = resolveWaitWakeAt(act, ws, input.defaultWakeFallbackMs);
-      if (!resolved.ok) return { patch: { waitFor: 'user', waitReason: `${act.reason}（${missing}）`, wakeAt: null }, notice: { title: `${ws.title} 核验待人工确认`, body: `${act.reason}（${missing}）`, urgency: 'urgent' } };
-      return { patch: { waitFor: act.waitFor, waitReason: `${act.reason}（${missing}）`, wakeAt: resolved.wakeAt }, activity: { text: `核验仍为 pending，保留原任务待核对并等待 ${act.waitFor}`, level: 'warn' } };
+    if (act?.status === 'blocked' && act.blocker !== 'user') {
+      const resolved = resolveWaitWakeAt(act.blocker, ws);
+      if (!resolved.ok) return { patch: { waitFor: 'user', waitReason: `${act.summary}（${missing}）`, wakeAt: null }, notice: { title: `${ws.title} 核验待人工确认`, body: `${act.summary}（${missing}）`, urgency: 'urgent' } };
+      return { patch: { waitFor: act.blocker, waitReason: `${act.summary}（${missing}）`, wakeAt: resolved.wakeAt }, activity: { text: `核验仍为 pending，保留原任务待核对并等待 ${act.blocker}`, level: 'warn' } };
     }
-    const reason = act?.action === 'ask_user' ? `${act.reason}（${missing}）` : `只读核验已完成本轮但尚未确认结果：${missing}`;
+    const reason = (act?.status === 'blocked' && act.blocker === 'user') ? `${act.summary}（${missing}）` : `只读核验已完成本轮但尚未确认结果：${missing}`;
     return { patch: { waitFor: 'user', waitReason: reason }, notice: { title: `${ws.title} 需人工确认核验结果`, body: reason, urgency: 'urgent' } };
   }
 
@@ -123,36 +124,55 @@ export function decideWorkstreamStepSettlement(input: {
   const clearCircuitSlug = canClearCircuit ? ws.slug : undefined;
 
   if (receipt.platformIssues?.length) {
-    const partial = act?.action === 'ask_user' ? null : planPartialPlatformRecovery(ws, receipt, burstTurn, retryCount, pendingActions, input.retryBaseMs);
+    const partial = (act?.status === 'blocked' && act.blocker === 'user') || task.effectStarted ? null : planPartialPlatformRecovery(ws, receipt, burstTurn, retryCount, pendingActions, input.retryBaseMs);
     if (partial) return { activity: { text: partial.logSummary, level: 'warn' }, enqueue: { key: `retry:${parentId}`, options: carryOpts(partial.options, input.carryData, input.runIndex, supersedesTaskId, task.id), delayMs: partial.delayMs } };
     const reason = receipt.platformIssues.map((i) => `【${i.platform}】${i.detail}`).join('，').slice(0, 320);
-    const notice = act?.action !== 'ask_user' ? { title: `${ws.title} 部分平台受阻`, body: reason, urgency: 'urgent' as const } : undefined;
-    if (!act || act.action === 'done') return { notice, patch: { waitFor: 'user', waitReason: reason } };
-    if (act.action === 'wait' || act.action === 'ask_user') act.reason = `${reason}。${act.reason}`;
-    if (notice && act.action === 'wait') return { notice, ...(act.waitFor ? { patch: { waitFor: act.waitFor, waitReason: act.reason } } : {}) };
+    const notice = !(act?.status === 'blocked' && act.blocker === 'user') ? { title: `${ws.title} 部分平台受阻`, body: reason, urgency: 'urgent' as const } : undefined;
+    if (!act || act.status === 'completed') return { notice, patch: { waitFor: 'user', waitReason: reason } };
+    if (act.status === 'blocked') act.summary = `${reason}。${act.summary}`;
+    if (notice && act.status === 'blocked' && act.blocker !== 'user') return { notice, ...(act.blocker ? { patch: { waitFor: act.blocker, waitReason: act.summary } } : {}) };
   }
   if (!act) {
     const clearWait = (canClearCircuit || settleIds.length > 0) && input.otherHumanCheckCount === 0 && (ws.waitFor === 'circuit_open' || ws.waitFor === 'user');
-    const idlePatch: UpdateWorkstreamInput | undefined = ws.monitor
+    const idlePatch: UpdateWorkstreamInput | undefined = ws.monitor || input.hasRecurringMonitor
       ? { waitFor: 'monitor', waitReason: '等待内置监听检测到新变化' }
       : ws.nextWakeup ? { waitFor: 'time', waitReason: ws.nextWakeup.note }
       : clearWait ? { waitFor: '', waitReason: '', wakeAt: null } : undefined;
     return { settleHumanCheckTasks, clearCircuitSlug, ...(idlePatch ? { patch: idlePatch } : {}) };
   }
-  if (act.action === 'continue') {
+  if (act.status === 'incomplete') {
+    if (task.effectStarted) {
+      const reason = '本次片段已有外部副作用，未完成部分需要协调层凭真实回执决定，不能盲目重复。';
+      return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: 'user', waitReason: reason }, notice: { title: ws.title, body: reason, urgency: 'urgent' } };
+    }
     const clearWaitPatch: UpdateWorkstreamInput | undefined = (canClearCircuit || settleIds.length > 0) && input.otherHumanCheckCount === 0 && (ws.waitFor === 'circuit_open' || ws.waitFor === 'user')
       ? { waitFor: '', waitReason: '' } : undefined;
-    if (burstTurn + 1 < ws.maxTurnsPerBurst) return { settleHumanCheckTasks, clearCircuitSlug, ...(clearWaitPatch ? { patch: clearWaitPatch } : {}), enqueue: { key: `continue:${parentId}`, delayMs: 0, options: carryOpts({ source: 'continue', autonomyLimit: ws.autonomy, summary: act.nextGoal, burstTurn: burstTurn + 1 }, input.carryData, input.runIndex) } };
+    if (burstTurn + 1 < ws.maxTurnsPerBurst) return { settleHumanCheckTasks, clearCircuitSlug, ...(clearWaitPatch ? { patch: clearWaitPatch } : {}), enqueue: { key: `continue:${parentId}`, delayMs: 0, options: carryOpts({ source: 'continue', autonomyLimit: ws.autonomy, summary: '继续当前已登记且尚未完成的执行片段。', burstTurn: burstTurn + 1 }, input.carryData, input.runIndex, undefined, task.id) } };
     const reason = `已连续自主推进 ${ws.maxTurnsPerBurst} 步，达到单轮上限，可点击「立即跑一轮」继续`;
     return { settleHumanCheckTasks, circuit: 'burst', patch: { waitFor: 'circuit_open', waitReason: reason }, notice: { title: ws.title, body: reason, urgency: 'normal' } };
   }
-  if (act.action === 'wait') {
-    const resolved = resolveWaitWakeAt(act, ws, input.defaultWakeFallbackMs);
-    if (!resolved.ok) return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: 'user', waitReason: act.reason, wakeAt: null }, notice: { title: ws.title, body: '定时唤醒未登记，缺少有效时间或时区，已切换人工确认。', urgency: 'urgent' } };
-    return { settleHumanCheckTasks, clearCircuitSlug, ...(resolved.autoFilled ? { activity: { text: '未提供下次唤醒时间，已自动补登兜底定时', level: 'ok' } } : {}), patch: { waitFor: act.waitFor, waitReason: act.reason, wakeAt: resolved.wakeAt } };
+  if (act.status === 'blocked' && act.blocker !== 'user') {
+    if (act.blocker === 'monitor' && !ws.monitor && !input.hasRecurringMonitor) {
+      const reason = '本次执行报告需要监听，但协调层尚未登记监听计划。';
+      return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: 'user', waitReason: reason }, notice: { title: ws.title, body: reason, urgency: 'normal' } };
+    }
+    if (task.effectStarted && act.blocker === 'time' && !ws.nextWakeup) {
+      const reason = '此片段已经发生外部操作，不能仅凭执行报告登记下一次尝试。';
+      return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: 'user', waitReason: reason } };
+    }
+    const resolved = resolveWaitWakeAt(act.blocker, ws);
+    if (!resolved.ok) return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: 'user', waitReason: act.summary, wakeAt: null }, notice: { title: ws.title, body: '协调层未登记有效定时，执行报告不能自行设置唤醒，等待核对。', urgency: 'urgent' } };
+    return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: act.blocker, waitReason: act.summary, wakeAt: resolved.wakeAt } };
   }
-  if (act.action === 'ask_user') return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: 'user', waitReason: act.reason }, notice: { title: `${ws.title} 需要你拍板`, body: act.reason, urgency: 'urgent' } };
-  return { settleHumanCheckTasks, clearCircuitSlug, patch: { status: 'done', waitFor: '', waitReason: '' }, notice: { title: `${ws.title} 已完成`, body: act.summary, urgency: 'normal' } };
+  if ((act.status === 'blocked' && act.blocker === 'user')) return { settleHumanCheckTasks, clearCircuitSlug, patch: { waitFor: 'user', waitReason: act.summary }, notice: { title: `${ws.title} 需要你拍板`, body: act.summary, urgency: 'urgent' } };
+  // A worker finishes a fragment, never the long-term goal. Only the coordinator
+  // may mark a goal done or author its next objective.
+  const patch: UpdateWorkstreamInput = ws.monitor || input.hasRecurringMonitor
+    ? { waitFor: 'monitor', waitReason: '本次执行已提交，等待既定监听。' }
+    : ws.nextWakeup ? { waitFor: 'time', waitReason: ws.nextWakeup.note }
+    : { waitFor: 'user', waitReason: '本次片段已提交；等待协调层登记下一步或确认目标完成。' };
+  return { settleHumanCheckTasks, clearCircuitSlug, patch,
+    activity: { text: '本次片段已提交，长期目标仍由协调层管理。', level: 'ok' } };
 }
 
 /** Persist step settlement atomically (Transaction C) and project post-commit Markdown, chat mirror, and delivery kicks. */
@@ -168,7 +188,6 @@ export function commitWorkstreamStep(
   const noticeJobs: NonNullable<StepSettlementCommit['notices']> = [stepNotice, exhausted].filter((n): n is NonNullable<typeof stepNotice> => Boolean(n));
   const controlPatch = effect?.patch ? {
     slug,
-    ...(effect.patch.status ? { status: effect.patch.status } : {}),
     ...(effect.patch.autonomy ? { autonomy: effect.patch.autonomy } : {}),
     ...(effect.patch.waitFor !== undefined ? { waitFor: effect.patch.waitFor } : {}),
     ...(effect.patch.waitReason !== undefined ? { waitReason: effect.patch.waitReason } : {}),

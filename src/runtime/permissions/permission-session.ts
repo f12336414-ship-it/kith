@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isPlanWorker } from './worker-authority.js';
 import { applyMailMandate, type MailGateServices } from './mail-approval.js';
 import type { ApprovalNotice, PermissionJournal, RuleMatch } from '../../contracts/permissions.js';
 import type { MemoryConstraintCheckInput, MemoryConstraintCheckResult } from '../../contracts/memory-constraints.js';
@@ -16,6 +17,7 @@ export interface PermissionServices extends MailGateServices {
   workstreamStatus?: (scope: string) => string | undefined;
   recordChatNotice?: (scope: string, text: string) => void;
   resolveWorkId?: (slug: string) => string | undefined;
+  isTaskPlanActive?: (task: TaskRecord) => boolean;
   checkMemoryConstraint?: (input: MemoryConstraintCheckInput) => MemoryConstraintCheckResult | null;
 }
 
@@ -65,7 +67,7 @@ export class PermissionSession {
       }
       allowedReadRoots = baseRoots;
     }
-    let v = decideTaskPermission(req, { ...ctx, ...limits, allowedReadRoots, lookup: this.services.lookup, notices });
+    let v = decideTaskPermission(req, { ...ctx, ...limits, planWorker: isPlanWorker(task), allowedReadRoots, lookup: this.services.lookup, notices });
     const needsPolicy = v.facts.rules.some(rule => rule !== 'read' && rule !== 'action');
     if (v.decision !== 'deny' && needsPolicy && !this.services.checkMemoryConstraint) {
       return { ...v, decision: 'deny' as const, source: 'DENY_SYSTEM', detail: '本地执行策略服务不可用', reason: '本地执行策略服务不可用' };

@@ -4,12 +4,6 @@ import type { EventRequiredOutcome, IngestEventInput, MonitorPlanRecord } from '
 import { webPlatform } from './platform-catalog.js';
 export { formatScopedLessonsSection } from '../memory/lesson-selector.js';
 
-export type WorkstreamNextAction =
-  | { action: 'continue'; nextGoal: string }
-  | { action: 'wait'; waitFor: string; reason: string; wakeAtIso?: string }
-  | { action: 'ask_user'; reason: string }
-  | { action: 'done'; summary: string };
-
 export interface ResolvedMonitorCommand {
   relPath: string;
   runner: string;
@@ -17,7 +11,6 @@ export interface ResolvedMonitorCommand {
   command: string;
 }
 
-const NEXT_BLOCK_RE = /```kith-next\r?\n([\s\S]*?)\r?\n```/g;
 const SAFE_REL_RE = /^[a-zA-Z0-9._/-]+$/;
 
 export interface MonitorImageOverrides {
@@ -34,36 +27,6 @@ function getMonitorRunners(overrides?: MonitorImageOverrides): Record<string, { 
   };
 }
 
-export function parseWorkstreamNextAction(text: string): WorkstreamNextAction | undefined {
-  const matches = [...text.matchAll(NEXT_BLOCK_RE)];
-  const last = matches.at(-1)?.[1]?.trim();
-  if (!last) return undefined;
-  try {
-    const v = JSON.parse(last) as Record<string, unknown>;
-    if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
-    if (v.action === 'continue' && typeof v.nextGoal === 'string' && v.nextGoal.trim()) {
-      return { action: 'continue', nextGoal: v.nextGoal.trim() };
-    }
-    if (v.action === 'wait' && typeof v.waitFor === 'string' && v.waitFor.trim() && typeof v.reason === 'string' && v.reason.trim()) {
-      const wakeAtIso = typeof v.wakeAtIso === 'string' ? v.wakeAtIso.trim() : undefined;
-      return { action: 'wait', waitFor: v.waitFor.trim(), reason: v.reason.trim(), wakeAtIso };
-    }
-    if (v.action === 'ask_user' && typeof v.reason === 'string' && v.reason.trim()) {
-      return { action: 'ask_user', reason: v.reason.trim() };
-    }
-    if (v.action === 'done' && typeof v.summary === 'string' && v.summary.trim()) {
-      return { action: 'done', summary: v.summary.trim() };
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
-export function stripWorkstreamNextBlock(text: string): string {
-  return text.replace(/\r?\n?```kith-next\r?\n[\s\S]*?\r?\n```\s*$/g, '').trim();
-}
-
 export function inferWorkstreamMcpTags(ws: { platforms?: string[]; browserProfile?: string; monitor?: string }): string[] {
   if (ws.browserProfile === 'none') return [];
   if (ws.browserProfile) return ['browser:' + profileName(ws.browserProfile)];
@@ -75,18 +38,12 @@ export function inferWorkstreamMcpTags(ws: { platforms?: string[]; browserProfil
 export function buildWorkstreamWorkerPrompt(slug: string, payload: Record<string, unknown>, opts?: { coreRetired?: boolean }): string {
   const autonomy = payload.autonomy;
   const sandboxDir = typeof payload.sandboxDir === 'string' && payload.sandboxDir.trim() ? payload.sandboxDir.trim() : `sandbox/workstreams/${slug}`;
-  const authRule = autonomy === 'full'
-    ? 'Autonomy=FULL: User explicitly authorized full autonomous operation (publish posts, reply to comments, save drafts, update memory, and work within your assigned scope, subject to human approval of sandbox executions, email and restricted operations). Before any external publish/post, verify existing artifacts & live site state to avoid duplicate posts; call `kith_request_login` (waitForCompletion: true) if login/CAPTCHA is required.'
-    : autonomy === 'manual'
-      ? 'Autonomy=MANUAL: Execute only this explicit request. No autonomous continuation, external publication or sending. Ask the user before acting beyond this request.'
-      : 'Autonomy=DRAFT: Research, draft, save drafts, and prepare replies autonomously; pause with `ask_user` before public publishing.';
   return [
-    `This run advances long-term workstream "${slug}".`,
-    authRule,
-    `Method Selection (Efficiency First): Do NOT write custom monitor/polling scripts under \`workspace/tools/\` by default. Always evaluate the best path before acting: (1) Native capabilities, official APIs, or structured monitor plans (\`kith_monitor_plan_list\` / \`kith_monitor_plan_save\`, \`kith_subscription_list\` / \`kith_subscription_save\`, \`kith_notify_user\` for brief QQ/IM summaries, or \`builtin:email\` for bound IMAP mailboxes, \`kith_email_*\`, \`kith_schedule_wakeup\`, \`kith_memory_*\`, \`kith_sandbox_exec\` with workDir="${sandboxDir}"); (2) Dedicated external MCPs; (3) Browser automation (\`browser-use\`/\`playwright\` + \`kith_request_login\`) ONLY for web-only/interactive flows. If you need standalone sandbox evaluation, coding, or deep research without tying up your own context, call \`kith_summon_temp_worker\` to dispatch ONE isolated disposable specialist (1-hop max). Never claim monitoring is enabled unless a real plan ID exists in \`kith_monitor_plan_list\`, and use \`kith_notify_user\` ONLY after verified external outcomes or genuine blockers—never claim a QQ notification was sent without actually calling it.`,
-    `Outcome & Learning Loop: Completing an action (e.g. publishing) is NOT success by itself—track real results (views, likes, replies, conversions, errors) and break down available root-cause signals (traffic sources, search terms, trend, audience; note platform small-sample limits honestly without guessing) before concluding. Before repeating a pattern, review prior outcomes and apply any accumulated lessons below. ${opts?.coreRetired ? 'Personal long-term memory is managed by kith-memory-service (do NOT edit core.md or auto-write preferences from metrics).' : 'Keep `core.md` strictly for explicit user preferences/boundaries (do NOT auto-edit it from metrics).'} When results underperform or a new tactic is warranted, benchmark 2-5 external high-performing peers, save ONE hypothesis via \`kith_memory_save(target: "lesson", scope: "ws:${slug}", kind: "playbook"|"invariant"|"antipattern", niche: "...", avoidWhen: "...", replaceLessonId: "optional obsolete id", summary: "...", content: "...")\`, and settle prior \`trial\` lessons with objective external outcomes via \`kith_lesson_feedback(lessonId, outcome: "win"|"fail"|"neutral", note)\`.`,
-    `Always call kith_memory_save(target: "project", projectName: "${slug}") with Markdown body only to record verified progress, artifact paths, and next steps; control fields (\`autonomy\`/\`status\`) are managed strictly by Kith Workstream settings and must never be claimed as updated via Markdown.`,
-    'End your reply with one fenced `kith-next` JSON block choosing the next state: `{"action":"continue","nextGoal":"..."}` | `{"action":"wait","waitFor":"monitor|time|login:<site>|capability","reason":"...","wakeAtIso":"optional UTC ISO"}` | `{"action":"ask_user","reason":"..."}` | `{"action":"done","summary":"..."}`. Ongoing operations should return `wait` (or `continue` for next milestone), NOT `done`.',
+    `You are an execution worker for workstream "${slug}", NOT its coordinator. Execute only the assigned objective and acceptance criteria; local sequencing of tools is allowed.`,
+    `Current execution ceiling=${String(autonomy ?? 'manual')}. This is not authorization to publish, send, change a plan, schedule, or grant tools; all actual permission gates still apply.`,
+    `Use dedicated tools/APIs first, sandbox commands only within "${sandboxDir}", browser automation only when needed. Observe actual results; external changes require the real permission/receipt path. Never re-send an uncertain action.`,
+    `Return delivered artifacts, verified results and any missing evidence. ${opts?.coreRetired ? 'Personal long-term memory is managed by kith-memory-service.' : 'Do not edit core.md.'} Scoped lessons may record concrete evidence; do not write the global workstream Markdown/progress/next step, create a mission, dispatch another task, or change monitoring/wakeups. The coordinator decides what happens next.`,
+    'End with a fenced kith-result JSON observation: {"status":"completed","summary":"what this fragment actually produced"} | {"status":"incomplete","summary":"what is still unfulfilled"} | {"status":"blocked","summary":"observed blocker","blocker":"user|time|monitor|login:<site>|capability"}. A blocker is an observation, not a scheduler command. Never choose the next objective or announce the long-term goal complete.',
   ].join('\n');
 }
 

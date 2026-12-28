@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/model-settings.css" />
   <link rel="stylesheet" href="/permission-center.css" />
+  <link rel="stylesheet" href="/goal-overview.css" />
   <link rel="stylesheet" href="/growth-view.css" />
   <link rel="stylesheet" href="/memory-view.css" />
 </head>
@@ -39,11 +40,8 @@
           <span class="nav-icon" data-icon="chat"></span><span>对话</span>
         </button>
         <button type="button" class="nav-item" data-view="work">
-          <span class="nav-icon" data-icon="briefcase"></span><span>工作</span>
+          <span class="nav-icon" data-icon="briefcase"></span><span>我交给 Kith 的事</span>
           <span id="badge-work" class="pill hidden">0</span>
-        </button>
-        <button type="button" class="nav-item" id="btn-open-goals">
-          <span class="nav-icon" data-icon="shield"></span><span>我交给 Kith 的事</span>
         </button>
         <button type="button" class="nav-item" data-view="memory">
           <span class="nav-icon" data-icon="memory"></span><span>共同记忆</span>
@@ -140,60 +138,53 @@
       </section>
 
       <!-- View 2: Workstreams & Execution History -->
-      <section id="view-work" class="view" aria-label="长期工作">
-        <div class="page-wrap page-wrap-office">
+      <section id="view-work" class="view" aria-label="我交给 Kith 的事">
+        <div class="page-wrap page-wrap-office goal-work-page">
           <div class="page-head">
             <div>
-              <h2>打工人办公室</h2>
-              <p class="muted">点击工位查看右侧动态与对话 · 人物配色：橙色干活 / 黄色待确认 / 绿色摸鱼 / 红色生病</p>
+              <h2>我交给 Kith 的事</h2>
+              <p class="muted">目标、当前进展、下一步，以及需要你决定的事项。</p>
             </div>
             <div class="row-actions">
               <button type="button" id="btn-emergency" class="btn btn-danger-outline" title="停止当前对话并取消全部活跃任务">全部急停</button>
               <button type="button" id="btn-emergency-resume" class="btn btn-primary hidden" title="解除急停，恢复工位与定时自动调度">恢复自动运行</button>
               <button type="button" id="btn-refresh-work" class="btn">刷新</button>
-              <button type="button" id="btn-open-live-browser" class="btn">实时浏览器</button>
-              <button type="button" id="btn-new-work" class="btn btn-primary">+ 开设工位</button>
+              <button type="button" id="btn-open-goals" class="btn">授权与待决定 <span id="goal-pending-count" class="pill hidden"></span></button>
+              <button type="button" id="btn-discuss-new-goal" class="btn btn-primary">+ 告诉 Kith 一个目标</button>
             </div>
           </div>
           <div id="scheduler-stop-banner" class="auth-banner hidden" role="status"></div>
 
+          <section id="goal-overview" aria-label="目标列表"></section>
+          <details id="work-execution-details" class="goal-diagnostics-shell">
+            <summary>执行诊断与运行记录</summary>
+            <div class="row-actions goal-diagnostic-actions">
+              <button type="button" id="btn-open-live-browser" class="btn btn-sm">查看实时浏览器</button>
+              <button type="button" id="btn-new-work" class="btn btn-sm">目标运行设置</button>
+            </div>
           <div class="work-tabs-shell">
-            <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="工作视图切换">
-              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" aria-controls="work-panel-streams" focusgroupstart>工位 <span id="count-work-streams" class="tab-count">0</span></button>
-              <button type="button" role="tab" id="work-tab-missions" class="work-tab" aria-selected="false" aria-controls="work-panel-missions">协作单 <span id="count-work-missions" class="tab-count">0</span></button>
-              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false" aria-controls="work-panel-runs">执行记录 <span id="count-work-runs" class="tab-count">0</span></button>
+            <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="执行详情分类">
+              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" aria-controls="work-panel-streams" focusgroupstart>工位诊断 <span id="count-work-streams" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-missions" class="work-tab" aria-selected="false" aria-controls="work-panel-missions">执行者记录 <span id="count-work-missions" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false" aria-controls="work-panel-runs">任务记录 <span id="count-work-runs" class="tab-count">0</span></button>
             </div>
 
             <div class="work-panels">
               <div id="work-panel-streams" class="work-panel" role="tabpanel" aria-labelledby="work-tab-streams" tabindex="0">
                 <div class="work-panel-inner work-panel-office">
                   <div class="office-split">
-                    <div class="office-left-pane">
-                      <div id="work-streams-toolbar" class="work-toolbar">
-                        <div class="row-actions" role="group" aria-label="按工位状态筛选">
-                          <button type="button" class="filter-pill active" data-mood-filter="all">全部 <span id="mood-cnt-all">0</span></button>
-                          <button type="button" class="filter-pill" data-mood-filter="working"><span class="mood-dot dot-working"></span>干活 <span id="mood-cnt-working">0</span></button>
-                          <button type="button" class="filter-pill" data-mood-filter="attention"><span class="mood-dot dot-attention"></span>待确认 <span id="mood-cnt-attention">0</span></button>
-                          <button type="button" class="filter-pill" data-mood-filter="slacking"><span class="mood-dot dot-slacking"></span>摸鱼 <span id="mood-cnt-slacking">0</span></button>
-                          <button type="button" class="filter-pill" data-mood-filter="sick"><span class="mood-dot dot-sick"></span>生病 <span id="mood-cnt-sick">0</span></button>
-                        </div>
-                        <label class="check-row small">
-                          <input type="checkbox" id="chk-show-archived" />
-                          <span>含已归档</span>
-                        </label>
-                      </div>
-                      <div id="workstreams-list" class="office-zones"></div>
+                    <div class="goal-diagnostic-picker">
+                      <label>要查看哪个工位<select id="diagnostic-workstream"></select></label>
+                      <label class="check-row small"><input type="checkbox" id="chk-show-archived" /><span>含已归档的工位</span></label>
                     </div>
-                    <aside id="work-inspector-pane" class="office-right-pane" aria-label="选中打工人详情"></aside>
+                    <aside id="work-inspector-pane" class="office-right-pane" aria-label="当前工位的执行诊断"></aside>
                   </div>
                 </div>
               </div>
 
               <div id="work-panel-missions" class="work-panel" role="tabpanel" aria-labelledby="work-tab-missions" hidden="until-found">
                 <div class="work-panel-inner">
-                  <div class="mon-sec-title">协作单流水线（正式工位 + 外包临时工）</div>
-                  <div id="missions-list" class="stack-list"></div>
-                  <div class="mon-sec-title mon-sec-title-spaced">外包人才库 / 转正候选（主管审批后以草稿工位入职）</div>
+                  <div class="mon-sec-title">临时执行者记录与可复用角色</div>
                   <div id="temp-roles-list" class="stack-list"></div>
                 </div>
               </div>
@@ -226,6 +217,7 @@
               </div>
             </div>
           </div>
+          </details>
         </div>
       </section>
 
@@ -411,7 +403,7 @@
   <!-- One owner-facing goal and decision surface. -->
   <dialog id="goals-dialog" class="modal modal-lg goal-dialog" closedby="any" aria-labelledby="goals-title">
     <div class="modal-head">
-      <div class="modal-head-text"><h2 id="goals-title">我交给 Kith 的事</h2><p class="modal-sub">目标、授权和需要你决定的事</p></div>
+      <div class="modal-head-text"><h2 id="goals-title">授权与待决定</h2><p class="modal-sub">授权边界不等于目标已经完成</p></div>
       <button type="button" id="btn-close-goals" class="icon-btn" aria-label="关闭目标"></button>
     </div>
     <div id="goals-root" class="goal-dialog-body"></div>
@@ -444,7 +436,7 @@
   <!-- Workstream Create / Edit Modal -->
   <dialog id="work-dialog" class="modal" closedby="any" aria-labelledby="work-dialog-title">
     <div class="modal-head">
-      <h2 id="work-dialog-title">新建长期工作</h2>
+      <h2 id="work-dialog-title">目标运行设置</h2>
       <button type="button" id="btn-close-work-dialog" class="icon-btn" aria-label="关闭工作编辑窗口"></button>
     </div>
     <form id="work-dialog-form" class="work-form-body">
@@ -471,8 +463,8 @@
         <div class="field">
           <label for="wf-autonomy">自主模式</label>
           <select id="wf-autonomy" name="autonomy">
-            <option value="full">全自主（含正式发布/外发，遇登录或高危再介入）</option>
-            <option value="draft">仅存草稿（调研写稿自动，公开发布前请示）</option>
+            <option value="full">自动推进（外部操作仍需授权）</option>
+            <option value="draft">仅存草稿（禁止自动正式发布）</option>
             <option value="manual">手动控制</option>
           </select>
         </div>
@@ -495,18 +487,6 @@
             <option value="archived">已归档</option>
           </select>
         </div>
-      </div>
-      <div class="field" id="wf-goal-wrap">
-        <label for="wf-goal">长期目标与核心标准</label>
-        <textarea id="wf-goal" name="goal" rows="2" placeholder="说明这条工作线的长期产出方向与判断标准..."></textarea>
-      </div>
-      <div class="field" id="wf-next-wrap">
-        <label for="wf-next">当前下一步</label>
-        <input id="wf-next" name="nextStep" type="text" placeholder="例如: 完成第 1 篇审校并设置定时巡检" />
-      </div>
-      <div class="field hidden" id="wf-content-wrap">
-        <label for="wf-content">工作计划正文（Markdown，权限与调度在上方设置）</label>
-        <textarea id="wf-content" name="content" rows="10" class="doc-editor"></textarea>
       </div>
       <div class="login-actions">
         <button type="button" id="btn-cancel-work-dialog" class="btn">取消</button>

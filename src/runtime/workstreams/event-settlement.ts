@@ -3,9 +3,8 @@ import type { EventInboxRecord, EventResolutionOp } from '../../contracts/monito
 import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
 import { isTrustedActionEvidence, normalizeExternalTargetKey } from '../tasks/external-action-guard.js';
 import { platformName } from './platform-catalog.js';
-import { parseWorkstreamNextAction } from './workstream-protocol.js';
+import { readWorkstreamReport, stripWorkstreamReportBlock } from './workstream-result.js';
 import { LOGIN_REQUIRED_RE } from './workstream-recovery.js';
-
 export interface CarryEventData {
   eventIds: string[];
   events?: unknown[];
@@ -131,7 +130,7 @@ function hasReadOnlyProof(
     return true;
   }
   if (receipt.artifactPath) return true;
-  const text = (rawOutput ?? '').replace(/```kith-next[\s\S]*?```/g, '').trim();
+  const text = stripWorkstreamReportBlock(rawOutput ?? '');
   return receipt.status === 'done' && text.length >= 20;
 }
 
@@ -236,24 +235,28 @@ export function planEventSettlement(
 
   const remaining = dispatched.filter((e) => !handledIds.has(e.id));
   if (remaining.length === 0) return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: Boolean(slug && ops.some((o) => o.status === 'verified')) };
-  const act = parseWorkstreamNextAction(rawOutput ?? '');
+  const act = receipt.reportedOutcome ?? readWorkstreamReport(rawOutput ?? '');
   const remIds = remaining.map((e) => e.id);
 
   if (receipt.status === 'done') {
-    if (act?.action === 'ask_user') {
-      ops.push({ eventIds: remIds, status: 'needs_check', error: `等待人工确认：${act.reason.slice(0, 180)}`, settlementReason: 'ask_user' });
+    if ((act?.status === 'blocked' && act.blocker === 'user')) {
+      ops.push({ eventIds: remIds, status: 'needs_check', error: `等待人工确认：${act.summary.slice(0, 180)}`, settlementReason: 'ask_user' });
       return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
     }
-    if (act?.action === 'wait' && act.waitFor === 'user') {
-      ops.push({ eventIds: remIds, status: 'needs_check', error: `等待用户回复：${act.reason.slice(0, 180)}`, settlementReason: 'wait_user' });
+    if (act?.status === 'blocked' && (act.blocker.startsWith('login') || act.blocker === 'capability')) {
+      ops.push({ eventIds: remIds, status: 'queued', error: `等待环境恢复：${act.summary.slice(0, 180)}`, settlementReason: 'wait_env' });
       return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
     }
-    if (act?.action === 'wait' && (act.waitFor.startsWith('login') || act.waitFor === 'capability')) {
-      ops.push({ eventIds: remIds, status: 'queued', error: `等待环境恢复：${act.reason.slice(0, 180)}`, settlementReason: 'wait_env' });
-      return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
+    if (act?.status === 'blocked') {
+      ops.push({ eventIds:remIds,status:'needs_check',error:act.summary.slice(0,180),settlementReason:'execution_blocked' });
+      return {slug,ops:attachCond(ops),retryEventIds:[],shouldFlush:false};
     }
-    if (act?.action === 'continue') {
-      ops.push({ eventIds: remIds, status: 'queued', error: `等待下一步续跑：${act.nextGoal.slice(0, 180)}`, settlementReason: 'continue_step' });
+    if (act?.status === 'incomplete') {
+      if (task.effectStarted) {
+        ops.push({ eventIds: remIds, status: 'needs_check', error: '已有副作用，剩余事件须核对真实回执，不自动重复执行。', settlementReason: 'effect_started' });
+        return { slug, ops: attachCond(ops), retryEventIds: [], shouldFlush: false };
+      }
+      ops.push({ eventIds: remIds, status: 'queued', error: '当前已登记片段尚未完成，等待协调层安全续查。', settlementReason: 'continue_step' });
       return { slug, ops: attachCond(ops), retryEventIds: remIds, carryData: extractCarryEventData(task.payloadJson, remIds) ?? { eventIds: remIds }, shouldFlush: false };
     }
     if (receipt.platformIssues?.length) {
@@ -262,7 +265,7 @@ export function planEventSettlement(
       const succeeded = remaining.filter((e) => !affected.includes(e));
       if (succeeded.length > 0) ops.push(...planVerifiedOps(succeeded, actions, receipt, rawOutput));
       const loginBlocked = receipt.platformIssues.some((p) => LOGIN_REQUIRED_RE.test(p.detail));
-      const retryable = affected.filter((e) => !loginBlocked && e.attempts < 3);
+      const retryable = affected.filter((e) => !task.effectStarted && !loginBlocked && e.attempts < 3);
       const needCheck = affected.filter((e) => !retryable.includes(e));
       const issueMsg = receipt.platformIssues.map((p) => `${p.platform}:${p.detail}`).join('；').slice(0, 200);
       if (needCheck.length > 0) ops.push({ eventIds: needCheck.map((e) => e.id), status: 'needs_check', error: issueMsg, settlementReason: 'platform_issue' });
@@ -279,7 +282,7 @@ export function planEventSettlement(
 
   const errText = receipt.summary?.slice(0, 240) || '事件处理失败';
   const loginBlocked = LOGIN_REQUIRED_RE.test(errText);
-  const retryable = remaining.filter((e) => !loginBlocked && e.attempts < 3);
+  const retryable = remaining.filter((e) => !task.effectStarted && !loginBlocked && e.attempts < 3);
   const exhausted = remaining.filter((e) => !retryable.includes(e));
   let exhaustedNotice: EventSettlementPlan['exhaustedNotice'];
   if (exhausted.length > 0) {

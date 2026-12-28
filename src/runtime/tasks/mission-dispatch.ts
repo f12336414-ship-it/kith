@@ -5,6 +5,7 @@ import type { MissionDetailRecord, MissionNodeRecord, MissionRecord, MissionRepo
 import type { MessageRepo, ProactivePort, SchedulerControlRepo, TaskDispatchPort, TaskQueryPort } from '../../contracts/ports.js';
 import type { TaskTrustedContext } from '../../contracts/task-control-types.js';
 import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
+import type { ExternalActionRecord } from '../../contracts/external-action-types.js';
 import { buildUpstreamDeliverables, evaluateMissionState, findReadyNodes } from '../../domain/missions/mission-graph.js';
 
 export interface MissionDispatchDeps {
@@ -16,34 +17,41 @@ export interface MissionDispatchDeps {
   eventBus: EventBusPort;
   schedulerControl?: SchedulerControlRepo;
   readArtifact?: (artifactPath: string) => string | null;
+  verifyArtifact?: (artifactPath: string) => boolean;
+  listTaskActions(taskId: string): ExternalActionRecord[];
   ackTaskDelivery?: (taskId: string) => void;
   invalidateChatScope?: (scopeId: string) => void;
   ensureDir?: (absDir: string) => void;
 }
 
-const ARTIFACT_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
+const ARTIFACT_SEGMENT_RE = /^[\p{L}\p{N}._-]+$/u;
 
-function isSafeArtifactRel(rel: string, missionId?: string): boolean {
+function scopedArtifact(rel: string, taskId: string, missionId?: string, nodeKey?: string): boolean {
   if (!rel || rel.includes('\\') || rel.includes('..') || rel.startsWith('/')) return false;
   const parts = rel.split('/');
-  if (parts.some((seg) => !seg || seg === '.' || seg === '..' || !ARTIFACT_SEGMENT_RE.test(seg))) return false;
-  if (missionId && parts[0] === 'artifacts' && parts[1] === 'missions' && parts[2] !== missionId) return false;
-  return true;
+  if (parts.length < 4 || parts[0] !== 'artifacts' ||
+      parts.some(seg => !seg || seg === '.' || seg === '..' || !ARTIFACT_SEGMENT_RE.test(seg))) return false;
+  return /^\d{4}-\d{2}$/.test(parts[1]) && parts[2] === taskId ||
+    parts[1] === 'missions' && !!missionId && parts[2] === missionId && !!nodeKey && parts[3] === nodeKey && parts.length >= 5;
 }
 
-export function extractMissionArtifacts(receipt: TaskReceipt, rawOutput?: string, missionId?: string): string[] {
+export function extractMissionArtifacts(receipt: TaskReceipt, rawOutput?: string, missionId?: string,
+  nodeKey?: string, verify?: (artifactPath: string) => boolean): string[] {
   const out = new Set<string>();
-  const receiptPath = receipt.artifactPath?.trim();
-  if (receiptPath && isSafeArtifactRel(receiptPath)) out.add(receiptPath);
-  if (rawOutput && missionId) {
-    const escaped = missionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const scopedRe = new RegExp(`artifacts/missions/${escaped}/[a-zA-Z0-9._/-]+`, 'g');
-    for (const match of rawOutput.match(scopedRe) ?? []) {
-      const cleaned = match.replace(/[.,;:!?)]+$/, '');
-      if (isSafeArtifactRel(cleaned, missionId)) out.add(cleaned);
+  const append = (rel: string) => {
+    if (out.size >= 12 || !scopedArtifact(rel, receipt.taskId, missionId, nodeKey)) return;
+    try { if (verify?.(rel) === true) out.add(rel); } catch { /* Unverified files are not deliverables. */ }
+  };
+  if (receipt.artifactPath) append(receipt.artifactPath.trim());
+  if (rawOutput && missionId && nodeKey) {
+    const prefix = `artifacts/missions/${missionId}/${nodeKey}/`;
+    const candidates = rawOutput.match(/artifacts\/missions\/[\p{L}\p{N}._/-]+/gu) ?? [];
+    for (const candidate of new Set(candidates.slice(0, 100))) {
+      const cleaned = candidate.replace(/[.,;:!?)]+$/, '');
+      if (cleaned.startsWith(prefix)) append(cleaned);
     }
   }
-  return [...out].slice(0, 12);
+  return [...out];
 }
 
 export function summarizeMissionReceipt(receipt: TaskReceipt, rawOutput?: string): string {
@@ -115,7 +123,7 @@ export function convergeMissionState(
   }
   if (detail.mission.status === 'paused') {
     const stillNeedsCheck = detail.nodes.some(
-      (n) => n.status === 'running' && n.taskId && deps.tasks.inspectTask(n.taskId)?.status === 'needs_human_check',
+      (n) => n.status === 'needs_review' || n.status === 'running' && n.taskId && deps.tasks.inspectTask(n.taskId)?.status === 'needs_human_check',
     );
     if (stillNeedsCheck) return 'paused';
     deps.missionRepo.updateMissionStatus(missionId, 'active');
@@ -123,9 +131,14 @@ export function convergeMissionState(
     if (!detail) return 'cancelled';
   }
   const nextState = evaluateMissionState(detail.nodes);
+  if (nextState === 'paused') {
+    deps.missionRepo.updateMissionStatus(missionId,'paused',{failureReason:'存在需人工核对的步骤'});
+    return 'paused';
+  }
   if (nextState === 'done') {
     const report = buildConsolidatedMissionReport(detail, deps.missionRepo);
-    deps.missionRepo.updateMissionStatus(detail.mission.id, 'done', { summary: report, finishedAt: now });
+    const committed = deps.missionRepo.updateMissionStatus(detail.mission.id, 'done', { summary: report, finishedAt: now });
+    if (!committed || committed.status !== 'done') return committed?.status ?? 'cancelled';
     deliverMissionNotice(deps, detail.mission, `mission-done-${detail.mission.id}`, `协作任务完成 · ${detail.mission.title}`, report, false);
     deps.eventBus.emit('mission.updated', { missionId: detail.mission.id, status: 'done', summary: detail.mission.title });
     return 'done';
@@ -135,7 +148,8 @@ export function convergeMissionState(
     const reason = failed
       ? `步骤 [${failed.nodeKey}] ${failed.title} 执行失败（已尝试 ${failed.attempt} 次）：${(failed.errorMessage ?? '').slice(0, 240)}`
       : '协作任务存在失败步骤';
-    deps.missionRepo.updateMissionStatus(detail.mission.id, 'failed', { failureReason: reason, finishedAt: now });
+    const committed = deps.missionRepo.updateMissionStatus(detail.mission.id, 'failed', { failureReason: reason, finishedAt: now });
+    if (!committed || committed.status !== 'failed') return committed?.status ?? 'cancelled';
     deliverMissionNotice(
       deps, detail.mission, `mission-failed-${detail.mission.id}`,
       `协作任务异常 · ${detail.mission.title}`,
@@ -182,6 +196,7 @@ export function dispatchReadyMissionNodes(deps: MissionDispatchDeps, missionId: 
       missionNodeId: liveNode.id,
       nodeKey: liveNode.nodeKey,
       objective: liveNode.objective,
+      acceptanceCriteria: liveNode.acceptanceCriteria,
       upstreamDeliverables,
       ...(liveNode.errorMessage ? { previousError: liveNode.errorMessage } : {}),
     };

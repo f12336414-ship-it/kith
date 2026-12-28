@@ -62,7 +62,6 @@ function makeHarness(ws, opts = {}) {
     eventBus: bus,
     retryBaseMs: opts.retryBaseMs ?? 15,
     halfOpenDelayMs: opts.halfOpenDelayMs ?? 60_000,
-    defaultWakeFallbackMs: opts.defaultWakeFallbackMs ?? 4 * 3600_000,
     failoverModel: opts.failoverModel,
   });
   rtRef = runtime;
@@ -130,9 +129,9 @@ test('P0: uncertain external action triggers read-only reconciliation (never bli
   });
 });
 
-test('P0: partial platform failure retries ONLY failed platform, budget exhaustion splits once, and missing wakeAtIso auto-schedules fallback', async () => {
+test('P0: partial platform failure retries ONLY failed platform, budget exhaustion splits once, and time blocker without a coordinator timer requires review', async () => {
   await withTempDir(async (ws) => {
-    const h = makeHarness(ws, { retryBaseMs: 15, defaultWakeFallbackMs: 60_000 });
+    const h = makeHarness(ws, { retryBaseMs: 15 });
     try {
       h.workstreams.createWorkstream({ slug: 'blog', title: 'Blog', autonomy: 'full', platforms: ['CSDN', '博客园', '稀土掘金'] });
       const { task: t1 } = h.runtime.triggerStep('blog', { source: 'user', summary: 'Publish EP04' });
@@ -153,20 +152,19 @@ test('P0: partial platform failure retries ONLY failed platform, budget exhausti
       const prep2 = prepareTask(t2, { workstreams: h.workstreams, memory: h.mem });
       assert.deepEqual(JSON.parse(prep2.payloadJson).platforms, ['博客园']);
 
-      // Verify wait without wakeAtIso auto-fills a fallback wakeup.
+      // Worker cannot register a new schedule by reporting a time blocker.
       h.store.tasks.claim(t2);
       const rawWait = '已收尾\n```kith-next\n{"action":"wait","waitFor":"time","reason":"稍后复检阅读量"}\n```';
       const receipt2 = { taskId: t2.id, scopeId: 'ws:blog', status: 'done', summary: 'done', finishedAt: new Date().toISOString() };
       h.store.tasks.finish(receipt2, rawWait);
       h.bus.emit('task.completed', { receipt: receipt2, rawOutput: rawWait });
-      assert.ok(h.workstreams.getWorkstream('blog').nextWakeup?.wakeAtIso);
-      assert.ok(h.activity.listForSlug('blog').some((a) => a.kind === 'recovery' && /补登兜底定时/.test(a.summary)));
+      assert.equal(h.workstreams.getWorkstream('blog').nextWakeup,null);
+      assert.equal(h.workstreams.getWorkstream('blog').waitFor,'user');
 
       // Budget exhaustion on a new workstream triggers 1 budget_split continuation.
       h.workstreams.createWorkstream({ slug: 'bsplit', title: 'BSplit', autonomy: 'full' });
       const { task: b1 } = h.runtime.triggerStep('bsplit', { source: 'user', summary: 'Long task' });
       h.store.tasks.claim(b1);
-      h.store.tasks.markSideEffect(b1.id);
       const rBudget = { taskId: b1.id, scopeId: 'ws:bsplit', status: 'failed', summary: 'Task tool budget exhausted.', finishedAt: new Date().toISOString() };
       h.store.tasks.finish(rBudget);
       h.bus.emit('task.completed', { receipt: rBudget });
@@ -268,7 +266,7 @@ test('P2: circuit_open from transient errors auto-schedules half-open probe afte
       const okRaw = 'ok\n```kith-next\n{"action":"done","summary":"All clear"}\n```';
       h.store.tasks.finish(okRec, okRaw);
       h.bus.emit('task.completed', { receipt: okRec, rawOutput: okRaw });
-      assert.equal(h.workstreams.getWorkstream('net-ws').status, 'done');
+      assert.equal(h.workstreams.getWorkstream('net-ws').status, 'active');
       assert.equal(h.store.schedule.getCircuit('net-ws'), null);
     } finally { h.close(); }
   });

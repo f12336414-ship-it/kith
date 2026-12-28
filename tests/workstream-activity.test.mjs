@@ -748,10 +748,11 @@ test('TaskLaneManager requires sandbox approval and fails the step when the requ
 
 test('buildWorkstreamWorkerPrompt promotes efficiency-first execution and sandbox paths instead of default scripting', () => {
   const prompt = buildWorkstreamWorkerPrompt('csdn-ops', { autonomy: 'full', sandboxDir: 'sandbox/workstreams/csdn-ops' });
-  assert.match(prompt, /Efficiency First/);
-  assert.match(prompt, /Do NOT write custom monitor\/polling scripts/i);
+  assert.match(prompt, /Use dedicated tools\/APIs first/);
+  assert.match(prompt, /do not write the global workstream Markdown\/progress\/next step/);
   assert.match(prompt, /sandbox\/workstreams\/csdn-ops/);
-  assert.match(prompt, /builtin:email/);
+  assert.match(prompt, /kith-result/);
+  assert.doesNotMatch(prompt, /nextGoal|monitor_plan_save/);
   assert.equal(/write 0-token monitor scripts/i.test(prompt), false);
 });
 
@@ -894,8 +895,8 @@ test('formatScopedLessonsSection, outcome prompt, and TaskLaneManager inject act
   assert.equal(formatted.includes('Other workstream'), false);
 
   const workerPrompt = buildWorkstreamWorkerPrompt('x-csdn-ops', { autonomy: 'full' });
-  assert.match(workerPrompt, /Outcome & Learning Loop/);
-  assert.match(workerPrompt, /scope: "ws:x-csdn-ops"/);
+  assert.match(workerPrompt, /Scoped lessons may record concrete evidence/);
+  assert.match(workerPrompt, /workstream "x-csdn-ops"/);
 
   await withTempDir(async (ws) => {
     const bus = new EventBus();
@@ -954,7 +955,7 @@ test('formatScopedLessonsSection, outcome prompt, and TaskLaneManager inject act
     await doneP;
     assert.equal(capturedPrompts.length, 1);
     assert.match(capturedPrompts[0], /Ep01 low views/);
-    assert.match(capturedPrompts[0], /Outcome & Learning Loop/);
+    assert.match(capturedPrompts[0], /Scoped lessons may record concrete evidence/);
     assert.equal(capturedPrompts[0].includes('Unrelated lesson'), false);
 
     await manager.dispose();

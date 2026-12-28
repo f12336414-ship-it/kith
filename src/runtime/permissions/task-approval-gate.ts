@@ -1,3 +1,4 @@
+import { requiresPlanBinding } from './worker-authority.js';
 import { type Grant, type InternalToolName } from '../../contracts/permissions.js';
 import { ApprovalQueue, decisionEntry } from './approval-queue.js';
 import { PermissionSession, type PermissionServices } from './permission-session.js';
@@ -15,7 +16,6 @@ import type { PermissionDecision, PermissionRequest, TaskRecord } from '../../co
 import { type PermissionVerdict, internalToolName } from './permission-policy.js';
 import { ResourceLockManager } from '../tasks/resource-lock.js';
 import type { TaskPlatforms } from '../tasks/task-platforms.js';
-
 export interface ActiveTaskContext {
   platforms?: TaskPlatforms;
   task: TaskRecord;
@@ -29,13 +29,11 @@ export interface ActiveTaskContext {
   trustedMemoryTools?: ReadonlySet<string>;
   onLocksReleased: () => void;
 }
-
 const ALLOW_OPTIONS = [
   { optionId: 'allow', kind: 'allow_once', name: 'Allow once' },
   { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
 ];
 const cancelled = (reason: string): PermissionDecision => ({ outcome: 'cancelled', reason });
-
 export class TaskApprovalGate {
   private readonly queue: ApprovalQueue;
   private readonly session: PermissionSession;
@@ -45,7 +43,6 @@ export class TaskApprovalGate {
   private getControlState?: () => SchedulerControlState;
   private isStopping?: () => boolean;
   private disposed = false;
-
   constructor(
     private readonly taskRepo: TaskRepo,
     approvalRepo: ApprovalRepo,
@@ -60,7 +57,6 @@ export class TaskApprovalGate {
     this.queue = new ApprovalQueue(approvalRepo, eventBus, notifier, workspaceDir, services.journal, services.recordChatNotice);
     this.session = new PermissionSession(services);
   }
-
   bindActiveTaskLookup(lookup: (taskId: string) => ActiveTaskContext | undefined): void {
     this.activeTaskLookup = lookup;
   }
@@ -69,9 +65,9 @@ export class TaskApprovalGate {
     this.isStopping = isStopping;
   }
   getTaskSignal(taskId: string | undefined): AbortSignal | undefined {
-    return taskId ? this.activeTaskLookup?.(taskId)?.signal : undefined;
+    const active = taskId ? this.activeTaskLookup?.(taskId) : undefined;
+    return active && this.isAvailable(active) ? active.signal : undefined;
   }
-
   async runTaskTool(id: string, tool: InternalToolName, input: Record<string, unknown>,
     run: (signal: AbortSignal) => Promise<unknown>): Promise<unknown> {
     const signal = this.getTaskSignal(id);
@@ -79,7 +75,7 @@ export class TaskApprovalGate {
     const resultApproval = await this.authorizeToolCall(id, tool, input);
     if (!resultApproval.approved) throw new Error(resultApproval.reason);
     try {
-      if (this.isStopping?.()) throw new Error('Scheduler stopped');
+      if (!this.getTaskSignal(id)) throw new Error('Task or plan no longer active');
       signal.throwIfAborted();
       const result = await run(signal);
       resultApproval.completed?.();
@@ -87,7 +83,6 @@ export class TaskApprovalGate {
     } finally { resultApproval.release?.(); }
   }
   async waitForTaskTools(taskId: string): Promise<void> { await this.turns.get(taskId); }
-
   async approveDesktop(active: ActiveTaskContext, servers: string[]): Promise<boolean> {
     if (!this.isAvailable(active) || !active.task.sideEffect) return false;
     const req: PermissionRequest = { sessionId: active.task.id, toolName: 'desktop_mcp_mount', title: '授权本次任务查看和操作桌面', rawInput: { servers }, options: ALLOW_OPTIONS };
@@ -191,13 +186,17 @@ export class TaskApprovalGate {
       unlock();
     };
   }
+  isTaskPlanActive(task: TaskRecord): boolean {
+    if (!requiresPlanBinding(task)) return true;
+    try { return this.services.isTaskPlanActive?.(task) === true; } catch { return false; }
+  }
   private isAvailable(active: ActiveTaskContext): boolean {
     if (this.disposed || this.isStopping?.() || active.signal?.aborted || active.acceptingTools === false ||
         this.activeTaskLookup?.(active.task.id)?.acceptingTools === false) return false;
     const ctrl = this.getControlState?.();
     if (ctrl && (ctrl.state === 'stopped' || (active.task.stopGeneration ?? 0) !== ctrl.stopGeneration)) return false;
-    const status = this.taskRepo.getById(active.task.id)?.status;
-    return status === 'running' || status === 'waiting_approval';
+    const persisted = this.taskRepo.getById(active.task.id);
+    return !!persisted && this.isTaskPlanActive(persisted) && (persisted.status === 'running' || persisted.status === 'waiting_approval');
   }
 
   private evaluate(active: ActiveTaskContext, req: PermissionRequest, excludeMailReservation?: string) {
@@ -226,7 +225,7 @@ export class TaskApprovalGate {
     }
     const event = { toolCallId: req.toolCallId, toolName: approvalToolName(req), kind: req.kind, phase, scopeId: task.scopeId, decision, rule, source };
     if (decision === 'redirect' || decision === 'deny') {
-      if (tool === 'kith_send_email') denied?.(source + ': ' + (reason ?? verdict.detail));
+      denied?.((tool === 'kith_send_email' ? '' : 'Tool approval denied: ') + source + ': ' + (reason ?? verdict.detail));
       traceEvents.push({ step: 'permission_auto_denied', ...event, reason });
       return false;
     }

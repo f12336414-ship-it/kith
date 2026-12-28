@@ -17,7 +17,6 @@ import {
   deriveWorkstreamViewModel,
 } from '../web/work-view-model.js';
 import { createWorkStore } from '../web/work-store.js';
-import { renderHumanDeskScene } from '../web/office-desk-scene.js';
 import { formatTraceStep } from '../web/work-inspector-pane.js';
 import { createWorkChat } from '../web/work-chat.js';
 
@@ -62,11 +61,9 @@ test('work-view-model: running-state invariant, CTA mutual-exclusion guardrail, 
   assert.equal(askFix.primary, false);
   assert.match(askFix.disabledReason, /执行中/);
   assert.equal(openBrowser.disabled, false);
-  assert.equal(vmRunning.deskSubText, '正在合成 Style B 封面');
   // Platform actions: banner already covers act_1 so no duplicate reconcile button; read-only jump_trace remains enabled
   assert.equal(vmRunning.platforms[0].actions.some((a) => a.kind === 'reconcile'), false);
   assert.equal(vmRunning.platforms[0].actions.find((a) => a.kind === 'jump_trace')?.disabled, false);
-  assert.match(renderHumanDeskScene(vmRunning), /<svg/);
 
   // 2. Running + approval_pending: approval still surfaces as 'attention' / '待审批' and stays actionable
   const approvalRunningWs = {

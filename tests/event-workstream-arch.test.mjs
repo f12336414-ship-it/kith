@@ -346,21 +346,21 @@ test('9-10: Priority preemption + aging, cross-workstream permission boundary, a
         evolution: { applyL1Skill: () => { throw new Error('unused'); } },
         proactive: env.proactive,
         loginPrompts: { requestLogin: async () => ({ ok: false }) },
-        monitorRepo: env.store.monitors,
+        monitorRepo: env.store.monitors, getActiveWorkstreamSlug:()=> 'a-low', checkCoordinatorPolicy:()=>null,
       });
       const callerTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'X', project: 'a-low', payload: { project: 'a-low' } }).task;
       await assert.rejects(
         handlers.monitorSavePlan({ slug: 'b-high', name: 'Bad', platform: 'x', kind: 'l2_script', target: 'monitors/x.mjs', eventType: 'x' }, { taskId: callerTask.id, lane: 'task' }),
-        /只能管理当前工位/
+        /仅协调对话/
       );
       await assert.rejects(
-        handlers.monitorSavePlan({ slug: 'a-low', name: 'Traversal', platform: 'x', kind: 'l2_script', target: '../etc/passwd', eventType: 'x' }, { taskId: callerTask.id, lane: 'task' }),
+        handlers.monitorSavePlan({ slug: 'a-low', name: 'Traversal', platform: 'x', kind: 'l2_script', target: '../etc/passwd', eventType: 'x' }, { lane:'chat' }),
         /脚本路径无效/
       );
       const okPlan = await handlers.monitorSavePlan({
         slug: 'a-low', name: 'CSDN 巡检', platform: 'csdn', kind: 'l2_script',
         target: 'monitors/blog-csdn-comments.mjs', eventType: 'comment.new', intervalSec: 300, priority: 1, allowNetwork: true,
-      }, { taskId: callerTask.id, lane: 'task' });
+      }, { lane:'chat' });
       assert.equal(okPlan.ok, true);
       assert.ok(okPlan.plan.id.startsWith('plan_'));
     } finally { env.close(); }
@@ -561,7 +561,7 @@ test('13: Origin-scope completion routing, kith_notify_user rate-limited QQ/main
         evolution: { applyL1Skill: () => { throw new Error('unused'); } },
         proactive: env.proactive,
         loginPrompts: { requestLogin: async () => ({ ok: false }) },
-        subscriptionRepo: env.store.subscriptions,
+        subscriptionRepo: env.store.subscriptions, checkCoordinatorPolicy:()=>null,
         recordChatNotice: (scopeId, text) => chatNotices.push({ scopeId, text }),
       });
       const specs = createInternalToolSpecs(handlers, { workspaceDir: ws, run: (_id, _name, _input, fn) => fn(new AbortController().signal) });
@@ -591,7 +591,9 @@ test('13: Origin-scope completion routing, kith_notify_user rate-limited QQ/main
         byName.get('kith_notify_user').execute({ title: 'hi', body: 'chat cannot' }, { lane: 'chat' }),
         /Task required/
       );
-      const workerTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'Reply', project: 'blog-ops', payload: { project: 'blog-ops' } }).task;
+      const planTask = env.tasks.dispatchTask({ kind:'workstream-step',title:'Plan reply',project:'blog-ops',payload:{project:'blog-ops'} }).task;
+      await assert.rejects(handlers.notifyUser({title:'forged plan progress',body:'not verified'}, {lane:'task',taskId:planTask.id}), /计划执行任务/);
+      const workerTask = env.tasks.dispatchTask({ kind: 'agent-job', title: 'Reply', project: 'blog-ops', payload: { project: 'blog-ops' } }).task;
       const n1 = await handlers.notifyUser({ title: '回复已上线', body: '已回复 #5432824 token=sk-1234567890abcdef1234567890abcdef' }, { lane: 'task', taskId: workerTask.id });
       const n2 = await handlers.notifyUser({ title: '第二条播报', body: '汇总完成' }, { lane: 'task', taskId: workerTask.id });
       const n3 = await handlers.notifyUser({ title: '第三条被限流', body: '超额' }, { lane: 'task', taskId: workerTask.id });
@@ -612,19 +614,19 @@ test('13: Origin-scope completion routing, kith_notify_user rate-limited QQ/main
       await assert.rejects(
         byName.get('kith_subscription_save').execute({
           id: sub.id, source: 'email', eventType: 'comment.notification', platform: 'cnblogs', targetSlug: 'blog-ops', enabled: false,
-        }, { lane: 'chat' }),
-        /Task required/
+        }, { lane:'task',taskId:'not-coordinator' }),
+        /Coordinator chat/
       );
       const mainTask = env.tasks.dispatchTask({ kind: 'generic', title: 'Manage sub', payload: {} }).task;
       const savedMain = await byName.get('kith_subscription_save').execute({
         id: sub.id, source: 'email', eventType: 'comment.notification', platform: 'cnblogs', targetSlug: 'blog-ops', enabled: false,
-      }, { lane: 'task', taskId: mainTask.id });
+      }, { lane:'chat' });
       assert.equal(savedMain.subscription.enabled, false);
 
       const socialTask = env.tasks.dispatchTask({ kind: 'workstream-step', title: 'S', project: 'social-ops', payload: { project: 'social-ops' } }).task;
       await assert.rejects(
         handlers.monitorSaveSubscription({ source: 'email', eventType: 'comment.notification', targetSlug: 'blog-ops', enabled: true }, { lane: 'task', taskId: socialTask.id }),
-        /只能管理当前工位的事件订阅/
+        /仅协调对话/
       );
     } finally {
       coordinator.dispose();

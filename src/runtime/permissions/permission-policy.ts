@@ -1,3 +1,4 @@
+import { workerAuthorityDenial } from './worker-authority.js';
 import { isSandboxRuntimeProfile } from '../../contracts/sandbox-settings.js';
 import { targetsLocalControl } from '../../kernel/local-control.js';
 import { RULES, INTERNAL_TOOLS, type ApprovalNotice, type Rule, type RuleMatch, type PermissionFacts, type InternalToolName } from '../../contracts/permissions.js';
@@ -7,15 +8,14 @@ import {
 } from './permission-match.js';
 import { operationTarget, platformId, reserveRule, type ActionLookup } from './permission-target.js';
 import type { PermissionRequest } from '../../contracts/types.js';
-import { projectSlug } from '../../kernel/project-slug.js';
 import { isNativeShell, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
 import {
-  isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, managesWorkstreams,
+  isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, managesControlData,
   targetsLocalControlInput, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE,
 } from './permission-paths.js';
 
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
-  Object.entries(INTERNAL_TOOLS).filter(([, tool]) => tool.lane === 'both').map(([name]) => name)
+  Object.entries(INTERNAL_TOOLS).filter(([, tool]) => tool.lane !== 'task').map(([name]) => name)
 );
 const NATIVE_FILE_EDIT_TOOL_RE = /^(?:write|edit|multiedit|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|patch_file|apply_patch|move_file|delete_file|remove_file)$/i;
 const NATIVE_FILE_READ_TOOL_RE = /^(?:read|grep|read_file|view_file|read_files|list_dir|list_directory|search_files|grep_search|find_by_name|glob|file_search|search_code|view_file_outline)$/i;
@@ -77,7 +77,10 @@ export function isL0ChatPermissionAllowed(
 ): boolean {
   if (isNativeShell(req.toolName) || (req.kind && MUTATING_KINDS.has(req.kind))) return false;
   const tool = internalToolName(req.toolName);
-  if (tool) return INTERNAL_TOOLS[tool].lane === 'both' && allowedChatTools.has(tool);
+  if (tool) {
+    if (tool === 'kith_memory_save' && (req.rawInput as {target?:unknown}|undefined)?.target !== 'project') return false;
+    return INTERNAL_TOOLS[tool].lane !== 'task' && allowedChatTools.has(tool);
+  }
   if (reservedTool(req.toolName)) return false;
   if (targetsLocalControl(JSON.stringify(req.rawInput ?? ''))) return false;
   if (isTrustedMcpTool(req, trustedMemoryTools)) return !isSensitivePathAccess(req);
@@ -107,6 +110,7 @@ function reservedTool(name: string): boolean {
 
 export interface PermissionContext {
   scopeId?: string;
+  planWorker?: boolean;
   notices?: readonly ApprovalNotice[];
   trustedBrowserServers?: ReadonlySet<string>;
   trustedMemoryTools?: ReadonlySet<string>;
@@ -156,7 +160,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     const entry = INTERNAL_TOOLS[tool];
     const raw = req.rawInput as Record<string, unknown> | undefined;
     let category: Rule = 'category' in entry ? entry.category : entry.access;
-    const deniedReason = getInternalToolDenyReason(tool, ctx);
+    const deniedReason = workerAuthorityDenial(tool, req.rawInput, Boolean(ctx.planWorker)) ?? getInternalToolDenyReason(tool, ctx);
     if (deniedReason) return decide('protected', deniedReason, tool);
     if (tool === 'kith_action_reserve') {
       category = reserveRule(raw?.actionType);
@@ -165,23 +169,6 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     if (tool === 'kith_action_reconcile') {
       if (ctx.lookup && !target.platform) return decide('protected', '回执不存在或不属于当前工位');
       if (raw?.status === 'failed_safe') category = 'unlock';
-    }
-    if (tool === 'kith_workstream_create' && raw?.autonomy === 'full') {
-      const verdict = decide('memory', '创建完全自治工位', tool);
-      if (verdict.decision !== 'allow') return verdict;
-      return { ...verdict, decision: 'ask', reason: '创建完全自治工位需确认' };
-    }
-    if (tool === 'kith_memory_save') {
-      if (raw?.target === 'project') {
-        const rawName = typeof raw.projectName === 'string' && raw.projectName.trim()
-          ? raw.projectName
-          : (ctx.scopeId?.startsWith('ws:') ? ctx.scopeId.slice(3) : '');
-        let slug: string;
-        try { slug = projectSlug(rawName); }
-        catch { return decide('protected', '缺少有效的目标工位'); }
-        category = 'progress';
-        if (ctx.scopeId !== 'ws:' + slug) return decide('protected', '只能更新当前工位进展');
-      }
     }
     if (entry.access === 'guarded' && 'reason' in entry) {
       if ((tool === 'kith_sandbox_provision' && raw?.profile !== undefined && !isSandboxRuntimeProfile(raw.profile)) || (tool === 'kith_sandbox_exec' && raw?.runtime !== undefined && !isSandboxRuntimeProfile(raw.runtime))) return decide('protected', '非法的沙箱运行时配方', tool);
@@ -217,8 +204,8 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
   const roots = ctx.allowedWriteRoots ?? (workspaceDir ? [workspaceDir] : []);
   const base = ctx.cwd ?? roots[0];
   const managed = (target: string) => !!workspaceDir && !!base &&
-    managesWorkstreams(target, base, workspaceDir, canonicalizePath);
-  const projectOnly = () => decide('protected', '工位档案禁止直接写文件，请改用 kith_memory_save(target="project") 更新正文');
+    managesControlData(target, base, workspaceDir, canonicalizePath);
+  const projectOnly = () => decide('protected', '工位档案及运行配置由协调层维护，执行任务禁止直接写控制文件');
   if (fileChange && paths.some(managed)) return projectOnly();
   if (req.toolName === 'desktop_mcp_mount') {
     if (ctx.readOnly || ctx.denyPlatformWrites || ctx.limited || ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery') return decide('protected', '受限任务禁止控制桌面');

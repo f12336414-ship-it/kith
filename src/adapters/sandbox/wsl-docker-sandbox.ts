@@ -14,11 +14,11 @@ import type { SandboxExecRequest, SandboxExecResult, SandboxPort, SandboxProvisi
 const SAFE_CONTAINER_DIR_RE = /^\/[a-zA-Z0-9._/-]+$/;
 const SAFE_HOST_PATH_RE = /^[\p{L}\p{N}._:+\\/ -]+$/u;
 const FORBIDDEN_MOUNT_SEGMENTS = new Set([
-  'config', 'auth-profiles', 'browser-profile', 'browser-profiles', 'web-admin',
+  'config', 'memory', 'auth-profiles', 'browser-profile', 'browser-profiles', 'web-admin',
   '.git', 'archive', 'channels', 'secrets.env', 'kith.db', 'kith.db-wal', 'kith.db-shm',
 ]);
 const SENSITIVE_MOUNT_RE =
-  /(?:^|[\\/])(?:\.ssh|\.aws|\.kube|\.docker|\.env(?:\.[a-z0-9_-]+)?|secrets\.env|auth-profiles|browser-?profiles?|web-admin|kith\.db(?:-(?:wal|shm))?|src[\\/]watchdog)(?:[\\/]|$)/i;
+  /(?:^|[\\/])(?:\.ssh|\.aws|\.kube|\.docker|\.env(?:\.[a-z0-9_-]+)?|secrets\.env|auth-profiles|browser-?profiles?|web-admin|kith\.db(?:-(?:wal|shm))?|src[\\/]watchdog|memory[\\/]projects)(?:[\\/]|$)/i;
 
 export function shouldPassHostUser(platform: NodeJS.Platform = process.platform): boolean {
   return platform === 'linux';

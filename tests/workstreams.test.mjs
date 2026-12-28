@@ -1,3 +1,4 @@
+import { WebSessions } from '../dist/adapters/channels/web-sessions.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -168,11 +169,14 @@ test('WebChannel exposes workstreams CRUD, skill lookup, and binary artifact end
       }),
     ];
 
-    const web = new WebChannel(path.resolve('web'), routes, bus, { port: 0 });
+    const sessions = new WebSessions(ws,path.join(ws,'sessions'));
+    const web = new WebChannel(path.resolve('web'), routes, bus, { port: 0,sessions });
     await web.start();
     try {
       const base = `http://127.0.0.1:${web.getPort()}`;
-      const auth = { Authorization: `Bearer ${web.getAuthToken()}` };
+      const pair = await fetch(base+'/api/session/pair',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({code:sessions.issue()})});
+      assert.equal(pair.status,200);
+      const auth = { Cookie:pair.headers.get('set-cookie').split(';')[0],Origin:base };
       const createRes = await fetch(`${base}/api/workstreams`, {
         method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
         body: JSON.stringify({ title: 'Web 测试工作流', platforms: ['CSDN'], browserProfile: 'editor', artifactDir: 'web' }),

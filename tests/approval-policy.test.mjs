@@ -70,8 +70,9 @@ test('Tool catalog is the single source for lane visibility and permission mode'
     const row = INTERNAL_TOOLS[spec.name];
     assert.equal(spec.lane, row.lane);
     const req = tool('mcp__kith-core__'+spec.name, spec.name === 'kith_action_reserve' ? { actionType: 'publish' } : {});
-    assert.equal(isL0ChatPermissionAllowed(req), row.lane === 'both', spec.name);
+    assert.equal(isL0ChatPermissionAllowed(spec.name==='kith_memory_save'?{...req,rawInput:{target:'project'}}:req), row.lane !== 'task', spec.name);
     const result = decideTaskPermission(req);
+    if(row.lane==='chat'){assert.equal(result.decision,'deny',spec.name);continue;}
     assert.equal(result.rule, row.category ?? row.access, spec.name);
     assert.equal(result.effect, row.access !== 'read', spec.name);
     assert.equal(result.decision, ['sandbox','mail','install','publish','skill','memoryMutate','receipt'].includes(row.category) ? 'ask' : 'allow', spec.name);
@@ -135,8 +136,8 @@ test('Live policy is checked again before granting a pending operation. Provider
 
 test('Provider preflight and direct MCP execution converge on one policy and consume one matching approval',async t=>{
   const {propose,respond,effects,notices,gate,active,dir,restrictions}=fixture(t);
-  restrictions.set('progress','ask');
-  const input={target:'project',projectName:'alpha',content:'demo'};
+  restrictions.set('memory','ask');
+  const input={target:'lesson',scope:'ws:alpha',content:'demo'};
   const writes=[];
   const ctx={lane:'task',taskId:active.task.id};
   const specs=createInternalToolSpecs({memorySave:async args=>{writes.push(args);return {ok:true}}},
@@ -156,16 +157,16 @@ test('Provider preflight and direct MCP execution converge on one policy and con
   await respond('denied');
   await assert.rejects(replay,/denied/);
   assert.equal(notices.length,2);
-  restrictions.set('progress','deny');
+  restrictions.set('memory','deny');
   await assert.rejects(spec.execute(input,ctx),/denied/);
   assert.equal(writes.length,1);
   assert.equal(notices.length,2);
   assert.equal(effects.length,1);
 });
 
-test('kith_memory_save defaults omitted projectName inside ws:* scope while blocking main and cross-scope writes', () => {
+test('Workers cannot update project progress in any scope', () => {
   const saveReq = (rawInput) => tool('mcp__kith-core__kith_memory_save', rawInput);
-  assert.equal(decideTaskPermission(saveReq({ target: 'project', content: 'ok' }), { scopeId: 'ws:blog-ops' }).decision, 'allow');
+  assert.equal(decideTaskPermission(saveReq({ target: 'project', content: 'ok' }), { scopeId: 'ws:blog-ops' }).decision, 'deny');
   assert.equal(decideTaskPermission(saveReq({ target: 'project', content: 'ok' }), { scopeId: 'main' }).decision, 'deny');
   assert.equal(decideTaskPermission(saveReq({ target: 'project', projectName: 'other', content: 'bad' }), { scopeId: 'ws:blog-ops' }).decision, 'deny');
 });

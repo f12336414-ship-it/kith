@@ -1,3 +1,4 @@
+import { isPlanWorker } from '../permissions/worker-authority.js';
 import type { ModelChoice, ModelPin } from '../../contracts/model-types.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { projectSlug as canonicalSlug } from '../../kernel/project-slug.js';
@@ -100,7 +101,7 @@ export class TaskStoreService {
     const mergedPayload = { ...input.payload };
     for (const key of FORGED_PAYLOAD_KEYS) delete mergedPayload[key];
     const externalCaller = origin === 'user_web' || origin === 'user_im' || origin === 'user_chat' || origin === 'subtask';
-    if (externalCaller && (kind === 'workstream-step' || Object.hasOwn(mergedPayload, 'autonomy'))) {
+    if (externalCaller && (['workstream-step', 'mission-step', 'temp-worker'].includes(kind) || Object.hasOwn(mergedPayload, 'autonomy'))) {
       throw Object.assign(new Error('工作自动化须通过工位调度器运行'), { code: 'TASK_CONFLICT' });
     }
     for (const key of ['skillIds', 'cwd', 'sandboxCommand', 'allowNetwork'] as const) {
@@ -117,6 +118,7 @@ export class TaskStoreService {
     const parent = trusted?.parentTaskId ? this.taskRepo.getById(trusted.parentTaskId) : null;
     if (trusted?.parentTaskId && !parent) throw Object.assign(new Error('父任务不存在，拒绝委派'), { code: 'TASK_CONFLICT' });
     if (origin === 'subtask' && parent) {
+      if (isPlanWorker(parent)) throw Object.assign(new Error('计划执行任务禁止自行派发子任务'), { code: 'TASK_CONFLICT' });
       if (parent.capabilityCeiling?.ephemeralWorker || (parent.capabilityCeiling?.delegationDepth ?? 0) >= 1) {
         throw Object.assign(new Error('外包临时工禁止二次转包或派发子任务'), { code: 'TASK_CONFLICT' });
       }

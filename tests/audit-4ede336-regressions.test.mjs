@@ -159,7 +159,7 @@ test('Audit #2 & #6 JSON: model_reconcile requires public URL, local externalId 
   });
 });
 
-test('Audit #3: Atomic wakeup timer in Transaction C rolls back cleanly on seen_signals fault and recovers on replay', async () => {
+test('Audit #3: Atomic goal settlement rolls back and recovers on replay without letting worker create a wakeup timer', async () => {
   const wakeAt = new Date(Date.now() + 3_600_000).toISOString();
   const raw = '\n```kith-next\n' + JSON.stringify({ action: 'wait', waitFor: 'time', reason: 'next hour', wakeAtIso: wakeAt }) + '\n```';
   await withTempWs(async (ws) => {
@@ -168,7 +168,7 @@ test('Audit #3: Atomic wakeup timer in Transaction C rolls back cleanly on seen_
       let e = h.env;
       e.workstreams.createWorkstream({ slug: 'blog-ops', title: 'Blog', autonomy: 'full', status: 'active' });
       const db = new DatabaseSync(e.dbPath);
-      db.exec("CREATE TRIGGER stop_timer BEFORE INSERT ON seen_signals WHEN NEW.wake_when IS NOT NULL BEGIN SELECT RAISE(ABORT,'timer failure'); END;");
+      db.exec("CREATE TRIGGER stop_timer BEFORE UPDATE ON workstream_runs WHEN NEW.applied=1 BEGIN SELECT RAISE(ABORT,'settlement failure'); END;");
       const r = e.runtime.triggerStep('blog-ops', { source: 'user', actor: 'user', summary: 'test time' });
       await until(() => e.store.tasks.getById(r.task.id).status === 'done');
       await new Promise((res) => setTimeout(res, 60));
@@ -183,6 +183,7 @@ test('Audit #3: Atomic wakeup timer in Transaction C rolls back cleanly on seen_
       assert.notEqual(pre.w, 'time');
       assert.equal(pre.applied, 0);
       assert.equal(pre.unacked, 1);
+      assert.equal(pre.timers,0,'worker-supplied timer cannot become a coordinator schedule');
 
       db.exec('DROP TRIGGER stop_timer');
       db.close();
@@ -191,7 +192,7 @@ test('Audit #3: Atomic wakeup timer in Transaction C rolls back cleanly on seen_
         const db3 = new DatabaseSync(e.dbPath);
         try {
           const s = db3.prepare("SELECT wait_for AS w,(SELECT count(*) FROM seen_signals WHERE wake_when IS NOT NULL) AS timers,(SELECT count(*) FROM pending_task_deliveries) AS unacked,(SELECT applied FROM workstream_runs WHERE task_id=?) AS applied FROM workstreams WHERE slug='blog-ops'").get(r.task.id);
-          return s.timers === 1 && s.unacked === 0 && s.w === 'time' && s.applied === 1;
+          return s.timers === 0 && s.unacked === 0 && s.w === 'user' && s.applied === 1;
         } finally { db3.close(); }
       });
     } finally {
@@ -245,7 +246,8 @@ test('Audit #4 & #5: Idempotent resumeAll, cancelled event stays frozen, and man
           triggerWorkstream: (slug, note, limit) => e.runtime.triggerStep(slug, { source: 'user', actor: 'user', summary: note ?? '', autonomyLimit: limit }),
         },
       });
-      const webTrig = await invokeRoute(webRoutes, 'POST', '/api/workstreams/manual-work/trigger', { note: 'human click' });
+      await assert.rejects(invokeRoute(webRoutes, 'POST', '/api/workstreams/manual-work/trigger', { note:'program' }),{statusCode:403});
+      const webTrig = await invokeRoute(webRoutes, 'POST', '/api/workstreams/manual-work/trigger', { note: 'human click' }, '', 'fixture-owner');
       assert.equal(webTrig.statusCode, 200);
       assert.equal(webTrig.payload.accepted, true);
     } finally {

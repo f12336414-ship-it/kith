@@ -170,7 +170,7 @@ test('P2: workstream-context never reads or injects core.md when memoryService.e
   };
   const payload = { project: 'alpha', autonomy: 'draft' };
 
-  // 2a. Enabled: readCore() is NOT called and sentinel is NOT injected, while workstream brief + recent messages stay intact.
+  // 2a. Enabled: readCore() is NOT called and sentinel is NOT injected, while unrelated goal plan and recent conversation are not injected into a worker.
   let readCoreCalls = 0;
   const partsOn = workerInstructions(task, payload, {
     workstreams: { getWorkContext: () => wsContext },
@@ -182,9 +182,9 @@ test('P2: workstream-context never reads or injects core.md when memoryService.e
   assert.equal(readCoreCalls, 0);
   assert.doesNotMatch(textOn, new RegExp(sentinel));
   assert.doesNotMatch(textOn, /Core memory and constraints:/);
-  assert.match(textOn, /Active Workstream Scope: Alpha Editorial \(project: alpha\)/);
-  assert.match(textOn, /Draft technical analysis/);
-  assert.match(textOn, /Keep draft concise and cite sources\./);
+  assert.match(textOn, /execution worker for workstream "alpha"/);
+  assert.doesNotMatch(textOn, /Draft technical analysis/);
+  assert.doesNotMatch(textOn, /Keep draft concise and cite sources\./);
 
   // 2b. Disabled: offline mode still reads and injects core.md.
   let memEnabled = false;

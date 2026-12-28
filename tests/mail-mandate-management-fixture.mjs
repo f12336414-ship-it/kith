@@ -32,13 +32,17 @@ export async function fixture(t,{browser=false}={}) {
   const routes=[createGoalPermissionRoutes({localConstraints:store.localConstraints,journal:store.journal}),{name:'settings-authority',handle:c=>((c.url.pathname==='/api/settings'&&c.method==='PUT')||(c.url.pathname.startsWith('/api/secrets')&&c.method!=='GET'))?policyRoutes.handle(c):Promise.resolve(false)},createMailMandateRoutes({store:store.mailMandates,actions:store.actions,localConstraints:store.localConstraints,now:()=>now,
     senderIdentity:()=>bound,scopeAvailable:s=>s==='main'||workstreams.some(w=>'ws:'+w.slug===s)}),
     createLocalConstraintRoutes({localConstraints:local}),createChatTaskRoutes({
-      chat:{listScopes:()=>[{scopeId:'main'},...workstreams.map(w=>({scopeId:'ws:'+w.slug}))],sendMessage:async(text,o)=>{chatTurns.push(o);if(o.ownerInput)local.captureFromVerifiedUserTurn(text,{scopeId:o.scopeId,sourceMessageId:o.requestId});
+      chat:{getHistory:()=>[],getScopeContext:()=>null,listScopes:()=>[{scopeId:'main'},...workstreams.map(w=>({scopeId:'ws:'+w.slug}))],sendMessage:async(text,o)=>{chatTurns.push(o);if(o.ownerInput)local.captureFromVerifiedUserTurn(text,{scopeId:o.scopeId,sourceMessageId:o.requestId});
         return {messageId:o.requestId};}},
-      tasks:{dispatchTask:i=>{issuedTasks.push(i);return {task:{id:'synthetic-task-'+issuedTasks.length},deduplicated:false};}},
+      tasks:{listTasks:()=>[],listProgressTasks:()=>[],dispatchTask:i=>{issuedTasks.push(i);return {task:{id:'synthetic-task-'+issuedTasks.length},deduplicated:false};}},
       approvals:{listPending:()=>browser?[...pendingRows]:[pending],resolve:async(...r)=>{resolutions.push(r);if(browser){const i=pendingRows.findIndex(p=>p.id===r[0]);if(i>=0)pendingRows.splice(i,1);}return {...pending,status:r[1]};}}
     }),{name:'synthetic-settings-data',async handle(c){
-      const data={'/api/settings':{settings:{}},'/api/secrets':{secrets:[]},'/api/mcps':{servers:[]},'/api/tools':{},
-        '/api/emails':{accounts:[bound],presets:[]},'/api/workstreams':{workstreams}};
+      const data={'/api/settings':{settings:{}},'/api/login-requests':{requests:[]},'/api/scheduler-control':{state:'running',stopGeneration:0},'/api/usage':{},'/api/secrets':{secrets:[]},'/api/mcps':{servers:[]},'/api/tools':{},
+        '/api/emails':{accounts:[bound],presets:[]},'/api/workstreams':{workstreams},'/api/goals':{goals:[]},'/api/missions':{missions:[],tempRoles:[]}};
+      if(c.method==='GET'&&/^\/api\/workstreams\/[^/]+\/detail$/.test(c.url.pathname)){
+        const workstream=workstreams.find(w=>w.slug===c.url.pathname.split('/')[3]);if(!workstream)return false;
+        c.sendJson(200,{detail:{workstream,activity:[],monitors:[],subscriptions:[],events:[]}});return true;
+      }
       if(c.method!=='GET'||!Object.hasOwn(data,c.url.pathname))return false;
       c.sendJson(200,data[c.url.pathname]);return true;
     }}];

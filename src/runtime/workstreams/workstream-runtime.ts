@@ -5,8 +5,10 @@ import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
 import { createMonitoringBridge, type MonitoringBridge, type WorkstreamRuntimeDeps } from './monitoring-bridge.js';
 import { WorkstreamNotices } from './workstream-notices.js';
 import { extractCarryEventData, readStepRunIndex, type EventSettlementPlan } from './event-router.js';
-import { parseWorkstreamNextAction, readStep } from './workstream-protocol.js';
-import { buildTriggerPayload, isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
+import { readStep } from './workstream-protocol.js';
+import { readWorkstreamReport } from './workstream-result.js';
+import { isReconcileTask, matchesLoginWait } from './workstream-recovery.js';
+import { buildTriggerPayload, taskExecutionSlice } from './workstream-task-contract.js';
 import { evaluateWorkstreamExecutionGate, type ReconcileAuthContext } from './workstream-execution-gate.js';
 import { assessWorkstreamSafety, parseWorkstreamTaskMeta, planManualHumanCheckTrigger, readSupersedesTaskId, resolveRootHumanCheckTarget } from './workstream-human-check.js';
 import { clearCircuitOnWorkstreamRecovery, recoverInterruptedWorkstreams } from './workstream-startup-recovery.js';
@@ -15,11 +17,8 @@ import { restrictAutonomy } from './workstream-context.js';
 import { WorkstreamSchedule, type WorkstreamTriggerOptions } from './workstream-schedule.js';
 import { confirmWorkstreamVerification, collectRootActions } from './workstream-verification.js';
 import { commitWorkstreamStep, decideWorkstreamStepSettlement, evaluateRootVerification, type StepCommitEffect } from './workstream-step-commit.js';
-
 export type { WorkstreamRuntimeDeps };
-
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
-
 export class WorkstreamRuntime {
   private readonly schedule: WorkstreamSchedule;
   private readonly handledLoginIds = new Set<string>();
@@ -27,9 +26,7 @@ export class WorkstreamRuntime {
   private readonly notices: WorkstreamNotices;
   private readonly retryBaseMs: number;
   private readonly halfOpenDelayMs: number;
-  private readonly defaultWakeFallbackMs: number;
   private unsubs: Array<() => void> = [];
-
   constructor(private readonly deps: WorkstreamRuntimeDeps) {
     this.schedule = new WorkstreamSchedule(
       deps.schedule,
@@ -39,7 +36,6 @@ export class WorkstreamRuntime {
     );
     this.retryBaseMs = deps.retryBaseMs ?? 15_000;
     this.halfOpenDelayMs = deps.halfOpenDelayMs ?? 30 * 60_000;
-    this.defaultWakeFallbackMs = deps.defaultWakeFallbackMs ?? 4 * 3600_000;
     this.notices = new WorkstreamNotices(deps);
     this.monitorBridge = createMonitoringBridge({
       workspaceDir: deps.workspaceDir, monitors: deps.monitors, subscriptions: deps.subscriptions, events: deps.events,
@@ -169,11 +165,14 @@ export class WorkstreamRuntime {
     if (Array.isArray(evData) && !effectiveOpts.recoveryMode && this.monitorBridge.router && !this.monitorBridge.router.hasQueuedEvents(ws.slug, evData as string[])) return { accepted: false, reason: 'duplicate_event' };
     const reconcileAuth: ReconcileAuthContext | undefined = effectiveOpts.reconcileAuth ?? (gate.reconcileRecovery ? { rootTaskId: effectiveOpts.supersedesTaskId, initiatedBy: humanInitiated ? 'user' : effectiveOpts.source === 'login' ? 'login' : 'system', initiatedControlRevision: ws.controlRevision ?? 1, initiatedWaitFor: ws.waitFor, initiatedStopGeneration: stopState?.stopGeneration ?? 0 } : undefined);
     const dispatchOpts: WorkstreamTriggerOptions = { ...effectiveOpts, ...(reconcileAuth ? { reconcileAuth } : {}) };
-    const summary = dispatchOpts.summary.trim() || ws.nextStep || ws.focus || '继续当前下一步并自主推进。';
+    const parent = dispatchOpts.parentTaskId && this.deps.taskRepo?.getById?.(dispatchOpts.parentTaskId);
+    const inherited = parent && parent.scopeId === 'ws:' + ws.slug ? taskExecutionSlice(parent) : undefined;
+    if (inherited?.planBodyRevision && inherited.planBodyRevision !== ws.bodyRevision && !gate.readOnly) return { accepted: false, reason: 'superseded_by_user_control' };
+    const summary = dispatchOpts.source === 'continue' && !dispatchOpts.recoveryMode ? '继续当前已登记的执行片段。' : dispatchOpts.summary.trim() || ws.nextStep || '核对当前片段。';
     const { task, deduplicated } = this.deps.tasks.dispatchTask({
       kind: 'workstream-step', title: `[${ws.title}] ${summary.slice(0, 48)}`, queueProfile: 'workspace', project: ws.slug,
       sideEffect: gate.readOnly ? false : gate.effectiveAutonomy !== 'manual', skillIds: ws.skills.map((s) => s.id),
-      forceRerun: !dispatchOpts.idempotencyKey, idempotencyKey: dispatchOpts.idempotencyKey, payload: buildTriggerPayload(ws, dispatchOpts, gate.effectiveAutonomy, summary),
+      forceRerun: !dispatchOpts.idempotencyKey, idempotencyKey: dispatchOpts.idempotencyKey, payload: buildTriggerPayload(ws, dispatchOpts, gate.effectiveAutonomy, summary, inherited),
     }, dispatchOpts.modelChoice, { origin: humanInitiated ? 'user_workstream' : dispatchOpts.source === 'monitor' ? 'event_router' : dispatchOpts.recoveryMode ? 'recovery' : 'workstream_schedule' });
     if (deduplicated) return { accepted: false, reason: 'duplicate_event', task };
     this.monitorBridge.router?.onTaskDispatched(task);
@@ -269,11 +268,13 @@ export class WorkstreamRuntime {
       const roSettled = isReconcileTask(task) && verification.canSettleRoot && receipt.status === 'done' && current.autonomy !== 'manual';
       const ws = { ...current, autonomy: roSettled ? current.autonomy : restrictAutonomy(autonomy, current.autonomy) };
       if (ws.autonomy === 'manual' && !(isReconcileTask(task) || verification.requiresVerification || (receipt.status === 'failed' && task.effectStarted))) { this.commitStep(task.id, slug, plan); return; }
-      if (current.status === 'paused' && parseWorkstreamNextAction(rawOutput ?? '')?.action !== 'continue') { this.commitStep(task.id, slug, plan); return; }
+      if (current.status === 'paused' && (receipt.reportedOutcome ?? readWorkstreamReport(rawOutput ?? ''))?.status !== 'incomplete') { this.commitStep(task.id, slug, plan); return; }
       const effect: StepCommitEffect = (receipt.status === 'done' || receipt.status === 'failed')
-        ? { ...decideWorkstreamStepSettlement({ ws, task, rootTask, receipt, rawOutput: rawOutput ?? '', burstTurn, retryCount, verification, pendingActions: scopePending, circuit, otherHumanCheckCount, retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, defaultWakeFallbackMs: this.defaultWakeFallbackMs, carryData, runIndex, reconcileAuth: meta.reconcileAuth, failoverModel: this.deps.failoverModel }), expectedControlRevision: current.controlRevision }
+        ? { ...decideWorkstreamStepSettlement({ ws, task, rootTask, receipt, rawOutput: rawOutput ?? '', burstTurn, retryCount, verification, pendingActions: scopePending, hasRecurringMonitor: this.deps.monitors?.listPlans(slug).some(p => p.status === 'active' || p.status === 'error'), circuit, otherHumanCheckCount, retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, carryData, runIndex, reconcileAuth: meta.reconcileAuth, failoverModel: this.deps.failoverModel }), expectedControlRevision: current.controlRevision }
         : {};
+      const stalePlan = taskExecutionSlice(task)?.planBodyRevision && taskExecutionSlice(task)?.planBodyRevision !== current.bodyRevision;
       const mustCommitSafety = receipt.status === 'failed' || (verification.requiresVerification && !verification.canSettleRoot) || Boolean(effect.settleHumanCheckTasks) || Boolean(effect.clearCircuitSlug);
+      if (stalePlan && !(task.effectStarted || verification.requiresVerification || effect.settleHumanCheckTasks || effect.clearCircuitSlug)) { this.commitStep(task.id, slug, plan); return; }
       const normWait = (s?: string) => (s ?? '').trim().replace(/[\r\n]+/g, ' ');
       if (current.waitFor === 'user' && !mustCommitSafety && (!effect.patch || normWait(current.waitReason) !== normWait(effect.patch.waitReason))) { this.commitStep(task.id, slug, plan); return; }
       const committed = this.commitStep(task.id, ws.slug, plan, effect);

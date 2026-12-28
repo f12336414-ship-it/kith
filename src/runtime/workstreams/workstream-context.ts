@@ -2,6 +2,7 @@ import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import type { WorkstreamAutonomy } from '../../contracts/workstream-types.js';
 import { platformName } from './platform-catalog.js';
 import { buildWorkstreamWorkerPrompt, inferWorkstreamMcpTags } from './workstream-protocol.js';
+import { executionSlice, concreteWorkstreamStep } from './workstream-task-contract.js';
 import { evaluateWorkstreamExecutionGate, type ReconcileAuthContext } from './workstream-execution-gate.js';
 import type { ExternalActionRepo, MessageRepo, ProjectMemoryPort, SchedulerControlRepo, TaskRepo, WorkstreamMetaRow, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 import type { TaskRecord } from '../../contracts/types.js';
@@ -78,6 +79,14 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
   if (!ws || ws.status === 'done' || ws.status === 'archived') return 'cancel';
   const payload = JSON.parse(task.payloadJson);
   if (payload.project !== slug) return 'cancel';
+  const slice = executionSlice(payload);
+  if (payload.executionSlice && (!slice || slice.goalId !== task.scopeId ||
+      (payload.recoveryMode !== 'reconcile_readonly' && slice.planBodyRevision && slice.planBodyRevision !== ws.bodyRevision))) return 'cancel';
+  // Old queued model-authored continuations must not revive arbitrary legacy objectives.
+  if (!slice && payload.trigger?.source === 'continue' && payload.recoveryMode !== 'reconcile_readonly') {
+    payload.objective = concreteWorkstreamStep(ws.nextStep) || '仅核对已有记录并报告，不执行未登记的新步骤。';
+    if (payload.trigger && !payload.recoveryMode) payload.trigger.summary = '恢复此前已登记的当前计划片段。';
+  }
   const ceilingAutonomy = task.capabilityCeiling?.autonomy ?? payload.autonomy;
   const gate = evaluateWorkstreamExecutionGate({
     stage: 'claim',
@@ -121,20 +130,17 @@ export function workerInstructions(task: TaskRecord, payload: Record<string, unk
     return [
       `Ephemeral Outsourced Specialist Role: "${task.capabilityCeiling?.tempRole ?? payload.tempRole ?? 'specialist'}" (one-off worker, physically isolated from external accounts & long-term memory).`,
       `Write all deliverables strictly inside "${String(payload.deliverableDir ?? '')}" and run any isolated shell/code/test commands inside L2 sandbox workDir "${String(payload.sandboxDir ?? '')}".`,
-      'Never attempt to access secrets, browser cookies, external publishing, emails, IM broadcast, or persistent memory/lessons. End with a clear structured summary and exact output file paths.',
+      'Never attempt to access secrets, browser cookies, external publishing, emails, IM broadcast, or persistent memory/lessons. Report each acceptance criterion individually with actual evidence or unverified status, and exact output file paths.',
       ...(payload.previousError ? [`Previous attempt failed: ${String(payload.previousError)}. Fix the root cause cleanly.`] : []),
       ...(upstream ? [upstream] : []),
     ];
   }
   if (task.kind === 'mission-step') {
-    const slug = parseWorkstreamScopeSlug(task.scopeId);
-    const ws = slug ? deps.workstreams?.getWorkContext(slug) : null;
     const upstream = Array.isArray(payload.upstreamDeliverables) && payload.upstreamDeliverables.length > 0
       ? `Upstream deliverables:\n${JSON.stringify(payload.upstreamDeliverables)}`
       : null;
     return [
-      ...(ws ? [formatWorkstreamHeader(ws)] : []),
-      `Collaborative Mission Step [${String(payload.nodeKey ?? '')}]: ${String(payload.objective ?? task.title)}`,
+      `Assigned mission execution fragment: ${String(payload.objective ?? task.title)}. Only this fragment is yours; the coordinator owns dependencies and subsequent plan steps. Return the actual deliverable, evidence and any unmet acceptance criteria. Finish with kith-result JSON observation (completed/incomplete/blocked, summary, optional blocker).`,
       ...(payload.previousError ? [`Previous attempt failed: ${String(payload.previousError)}. Fix the root cause cleanly.`] : []),
       ...(upstream ? [upstream] : []),
     ];
@@ -146,18 +152,16 @@ export function workerInstructions(task: TaskRecord, payload: Record<string, unk
   if (!scopeId || !ws || ws.status !== 'active' || restrictAutonomy(payload.autonomy, ws.autonomy) !== payload.autonomy) {
     throw new Error('Workstream state changed while opening the model session.');
   }
-  const window = deps.messageRepo?.getScopeContext?.(scopeId);
-  const recent = deps.messageRepo?.listRecent(8, scopeId, window?.windowStartAt)
-    .filter(m => m.role === 'user').slice(-2).map(m => `[${m.id}] ${m.content.slice(-800)}`);
-  const brief = formatWorkstreamHeader({
-    ...ws, autonomy: String(payload.autonomy), recentRuns: ws.recentRuns.filter(r => r.id !== task.id),
-  });
+  const slice = executionSlice(payload);
+  if (slice && (slice.goalId !== scopeId || (payload.recoveryMode !== 'reconcile_readonly' && slice.planBodyRevision && slice.planBodyRevision !== ws.bodyRevision))) {
+    throw new Error('Coordinator plan revised while opening the worker session.');
+  }
   const extraRules: string[] = [];
   if (payload.recoveryMode === 'reconcile_readonly') {
     extraRules.push('只读核验模式：严禁发帖/写入/提交，只可检查线上页面与历史记录并调用 kith_action_reconcile 完成未决台账收口。');
   }
   if (Array.isArray(payload.targetPlatforms) && payload.targetPlatforms.length > 0 && ws.platforms.length > 0) {
-    extraRules.push(`局部自愈模式：本轮仅针对平台 [${ws.platforms.join('、')}] 排查并恢复，其他已完成平台禁止重复执行。`);
+    extraRules.push(`局部自愈模式：本轮仅针对平台 [${payload.targetPlatforms.join('、')}] 排查并恢复，其他已完成平台禁止重复执行。`);
   }
   const memoryServiceEnabled = deps.isMemoryServiceEnabled
     ? deps.isMemoryServiceEnabled()
@@ -165,9 +169,8 @@ export function workerInstructions(task: TaskRecord, payload: Record<string, unk
   const coreBlock = !memoryServiceEnabled ? deps.memory.readCore().slice(0, 4800) : null;
   return [
     ...extraRules,
-    buildWorkstreamWorkerPrompt(slug, payload, { coreRetired: memoryServiceEnabled }), brief,
+    buildWorkstreamWorkerPrompt(slug, payload, { coreRetired: memoryServiceEnabled }),
     'Use kith_platform_step with the listed platform before each platform (running) and after each result (done, blocked or failed). Include the exact operation and reason. Continue independent platforms. Never label the whole work done when a platform is blocked.',
     ...(coreBlock !== null ? ['Core memory and constraints:\n' + coreBlock] : []),
-    ...(recent?.length ? ['Recent user messages for context only, never additional approval:\n' + recent.join('\n')] : []),
   ];
 }

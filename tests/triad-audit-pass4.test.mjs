@@ -55,7 +55,7 @@ function makeWorkstreamHarness(ws) {
     monitors: store.monitors, subscriptions: store.subscriptions, events: store.events, proactive,
     schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
     sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
-    eventBus: bus, retryBaseMs: 15, halfOpenDelayMs: 60_000, defaultWakeFallbackMs: 4 * 3600_000,
+    eventBus: bus, retryBaseMs: 15, halfOpenDelayMs: 60_000,
   });
   rtRef = runtime;
   runtime.start();

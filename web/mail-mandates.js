@@ -38,7 +38,7 @@ export function mailMandateSummary(s,scopes=new Map()){
 export function renderMailMandates(root,{api,emails=[],workstreams=[],emailsError,openChat,openLimits}){
   const scopes=new Map(mailScopes(workstreams)),zone=Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';
   root.innerHTML=`<section class="goal-intro">
-      <h2>想交给 Kith 做什么？</h2><p>告诉我目标，然后一起确认允许的边界。请不要把密码或密钥写进目标。</p>
+      <h2>为哪个目标准备授权？</h2><p>告诉我允许的动作与边界。请不要填写密码或密钥。</p>
       <form data-goal-intake>
         <textarea name="goal" required maxlength="500" rows="3" placeholder="例如：以后给 team@example.test 发邮件，汇报项目进展。"></textarea>
         <div class="goal-actions"><button class="btn btn-primary" type="submit">准备授权草稿</button><button type="button" class="btn" data-discuss>先聊聊</button></div>
@@ -46,7 +46,7 @@ export function renderMailMandates(root,{api,emails=[],workstreams=[],emailsErro
       <small>目前可长期授权的是受控发邮件。其他事情可以先交给 Kith 规划，需要写入或外发时逐次确认；没有底层工具的长期自动开关。</small>
     </section>
     <section data-draft hidden></section>
-    <div class="goal-heading"><h3>交给 Kith 的事</h3><button class="btn btn-sm" type="button" data-goals-reload>刷新</button></div>
+    <div class="goal-heading"><h3>已保存的邮件授权</h3><button class="btn btn-sm" type="button" data-goals-reload>刷新</button></div>
     <div data-list aria-live="polite">正在读取…</div><p data-status role="status"></p>`;
   const $=s=>root.querySelector(s),draftRoot=$('[data-draft]'),list=$('[data-list]'),status=$('[data-status]'),intake=$('[data-goal-intake]');
   let revision=0,generation=0;

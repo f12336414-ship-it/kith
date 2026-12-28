@@ -1,3 +1,5 @@
+import {readWorkstreamReport,stripWorkstreamReportBlock} from '../dist/runtime/workstreams/workstream-result.js';
+import {taskExecutionSlice} from '../dist/runtime/workstreams/workstream-task-contract.js';
 import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,9 +16,7 @@ import { ProactiveEngine } from '../dist/runtime/proactive.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 import {
   inferWorkstreamMcpTags,
-  parseWorkstreamNextAction,
   resolveMonitorCommand,
-  stripWorkstreamNextBlock,
 } from '../dist/runtime/workstreams/workstream-protocol.js';
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
 import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
@@ -102,7 +102,7 @@ function createRuntimeHarness(ws) {
   return { bus, store, mem, tasks, proactive, workstreams, runtime, coordinator, notices, sandboxCalls };
 }
 
-test('parseWorkstreamNextAction and stripWorkstreamNextBlock handle kith-next fences cleanly', () => {
+test('Legacy fences convert only to execution observations, never preserve a worker's schedule', () => {
   const raw = [
     '已完成初稿检查。',
     '```kith-next',
@@ -113,12 +113,12 @@ test('parseWorkstreamNextAction and stripWorkstreamNextBlock handle kith-next fe
     '{"action":"wait","waitFor":"time","reason":"2小时后复检评论","wakeAtIso":"2026-12-10T02:00:00.000Z"}',
     '```',
   ].join('\n');
-  const parsed = parseWorkstreamNextAction(raw);
+  const parsed = readWorkstreamReport(raw);
   assert.deepEqual(parsed, {
-    action: 'wait', waitFor: 'time', reason: '2小时后复检评论', wakeAtIso: '2026-12-10T02:00:00.000Z',
+    status: 'blocked', blocker:'time', summary:'2小时后复检评论',
   });
-  assert.equal(stripWorkstreamNextBlock(raw).includes('```kith-next\n{"action":"wait"'), false);
-  assert.equal(parseWorkstreamNextAction('plain markdown response without next action'), undefined);
+  assert.equal(stripWorkstreamReportBlock(raw).includes('```kith-next\n{"action":"wait"'), false);
+  assert.equal(readWorkstreamReport('plain markdown response without next action'), undefined);
   assert.equal(resolveMonitorCommand('../secrets.env'), null);
   assert.equal(resolveMonitorCommand('a;rm -rf /'), null);
   assert.equal(resolveMonitorCommand('tools/csdn/mon.mjs')?.image, 'node:24.13.0-bookworm-slim');
@@ -131,7 +131,7 @@ const wrapNext = (body, nextObj) => `${body}\n\`\`\`kith-next\n${JSON.stringify(
 test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit breaker, and wakes on wakeup/login/capability', async () => {
   await withTempWs(async (ws) => {
     const { bus, store, tasks, proactive, workstreams, runtime, notices } = createRuntimeHarness(ws);
-    workstreams.createWorkstream({ title: 'CSDN 自动专栏', slug: 'csdn-auto', platforms: ['CSDN'], maxTurnsPerBurst: 2 });
+    workstreams.createWorkstream({ title: 'CSDN 自动专栏', slug: 'csdn-auto', platforms: ['CSDN'], nextStep:'已登记片段', maxTurnsPerBurst: 2 });
 
     const first = workstreams.getWorkstream('csdn-auto');
     assert.equal(first?.autonomy, 'full');
@@ -163,13 +163,16 @@ test('WorkstreamRuntime chains continue steps, enforces maxTurnsPerBurst circuit
     assert.equal(t3.accepted, true);
     store.tasks.updateStatus(t3.task.id, 'done');
     const wakeAtIso = '2026-12-09T23:30:00.000Z';
+    runtime.updateAndResume('csdn-auto',{wakeAt:'2027-01-15T00:00:00.000Z'});
     bus.emit('task.completed', {
       receipt: { taskId: t3.task.id, status: 'done', summary: 's3', finishedAt: new Date().toISOString() },
       rawOutput: wrapNext('s3', { action: 'wait', waitFor: 'time', reason: '夜间定点复检', wakeAtIso }),
     });
     assert.equal(workstreams.getWorkstream('csdn-auto').phase, 'waiting_event');
 
-    await proactive.checkTransitionWindow(new Date('2026-12-09T23:31:00.000Z'));
+    const configuredWake = workstreams.getWorkstream('csdn-auto').nextWakeup.wakeAtIso;
+    assert.notEqual(configuredWake, wakeAtIso, 'worker proposed deadline is not the coordinator schedule');
+    await proactive.checkTransitionWindow(new Date(Date.parse(configuredWake)+60_000));
     assert.equal(workstreams.getWorkstream('csdn-auto').recentRuns.length, 4);
 
     const t4 = workstreams.getWorkstream('csdn-auto').recentRuns[0];
@@ -360,7 +363,7 @@ test('A busy workstream keeps its continuation after delivery acknowledgement, r
   await withTempWs(async ws => {
     const { runtime, coordinator, workstreams, tasks, store, bus } = createRuntimeHarness(ws);
     try {
-      workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha' });
+      workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha', nextStep:'COORDINATOR_FRAGMENT' });
       const first = runtime.triggerStep('alpha', { source: 'user', summary: 'start' }).task;
       const other = tasks.dispatchTask({ project: 'alpha', kind: 'research', title: 'Read only' }).task;
       const rawOutput = wrapNext('ok', { action: 'continue', nextGoal: 'NEXT_GOAL' });
@@ -375,7 +378,8 @@ test('A busy workstream keeps its continuation after delivery acknowledgement, r
       await delay(20);
       assert.equal(tasks.listActiveTasks().length, 1);
       const next = tasks.listActiveTasks()[0];
-      assert.equal(JSON.parse(next.payloadJson).objective, 'NEXT_GOAL');
+      assert.equal(JSON.parse(next.payloadJson).objective, 'COORDINATOR_FRAGMENT');
+      assert.doesNotMatch(next.payloadJson,/NEXT_GOAL/);
       store.tasks.updateStatus(next.id, 'failed');
       runtime.onTaskCompleted(first, receipt, rawOutput);
       assert.equal(tasks.listActiveTasks().length, 0);
@@ -476,7 +480,7 @@ test('Local chat stop preserves unrelated scheduled retries across restart. Glob
 function startWorkers(h, ws, capture) {
   const { store, workstreams, bus, mem } = h;
   const manager = new TaskLaneManager({
-      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
+      permissionServices:{isTaskPlanActive:task=>{const slice=taskExecutionSlice(task);const live=workstreams.getWorkContext(task.scopeId?.slice(3)||'');return Boolean(slice&&live&&slice.goalId===task.scopeId&&(JSON.parse(task.payloadJson).recoveryMode==='reconcile_readonly'||!slice.planBodyRevision||live.bodyRevision===slice.planBodyRevision));},checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
     workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks: new ResourceLockManager(store.locks),
     workstreams, messageRepo: store.messages, memory: mem, maintenance: store.maintenance, eventBus: bus,
     capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) }, skills: { readSkill: () => null },
@@ -520,9 +524,8 @@ test('Work steps respect pause, closure and the narrower of queued and current p
         if (expected) {
           assert.equal(JSON.parse(result.payloadJson).autonomy, expected);
           assert.equal(result.sideEffect, expected !== 'manual');
-          for (const value of ['CORE_ONLY', 'GOAL_ONLY', 'STEP_ONLY', 'alpha_RULE', 'Autonomy=' + expected.toUpperCase()]) assert.ok(capture[0].includes(value), value);
-          assert.doesNotMatch(capture[0], /beta_RULE/);
-          assert.equal(capture[0].includes('Autonomy=FULL'), expected === 'full');
+          for (const value of ['CORE_ONLY', 'STEP_ONLY', 'Current execution ceiling=' + expected]) assert.ok(capture[0].includes(value), value);
+          assert.doesNotMatch(capture[0], /beta_RULE|alpha_RULE|GOAL_ONLY|User explicitly authorized full/);
         }
       } finally { await manager.dispose(); runtime.dispose(); store.close(); }
     });
@@ -533,7 +536,7 @@ test('A completion received during pause preserves the exact next step and origi
   for (const mode of ['draft', 'manual']) await withTempWs(async ws => {
     const { runtime, workstreams, store, tasks, bus } = createRuntimeHarness(ws);
     try {
-      workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha', autonomy: mode });
+      workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha', autonomy: mode, nextStep:'COORDINATOR_STEP' });
       const task = runtime.triggerStep('alpha', { source: 'user', actor: 'user', summary: 'start' }).task;
       runtime.updateAndResume('alpha', { status: 'paused' });
       const receipt = { taskId: task.id, status: 'done', summary: 'ready', finishedAt: new Date().toISOString() };
@@ -546,7 +549,8 @@ test('A completion received during pause preserves the exact next step and origi
       assert.equal(steps.length, 1);
       const data = JSON.parse(steps[0].payloadJson);
       if (mode === 'draft') {
-        assert.equal(data.objective, 'EXACT_NEXT');
+        assert.equal(data.objective, 'COORDINATOR_STEP');
+        assert.doesNotMatch(JSON.stringify(data),/EXACT_NEXT/);
         assert.equal(data.autonomy, 'draft');
       } else assert.notEqual(data.objective, 'EXACT_NEXT');
       assert.equal(store.schedule.pendingActions().length, 0);
@@ -702,11 +706,11 @@ function scenario(name, run) {
   }));
 }
 
-scenario('Progress writes cannot change control fields, write another workstream or use L0', async (h, ws) => {
+scenario('Only coordinator progress writes can update body; control fields and other scopes stay protected', async (h, ws) => {
   const { runtime, workstreams, store, bus, mem, tasks } = h;
   const gate = new TaskApprovalGate(store.tasks, store.approvals, new ResourceLockManager(store.locks),
-    { notify: async () => { } }, bus, ws, undefined,{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)});
-  const handlers = createInternalToolHandlers({ memory: mem, tasks, workstreams, workspaceDir: ws });
+    { notify: async () => { } }, bus, ws, undefined,{isTaskPlanActive:()=>true,checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)});
+  const handlers = createInternalToolHandlers({ memory: mem, tasks, workstreams, workspaceDir: ws, getActiveWorkstreamSlug:()=> 'alpha', checkCoordinatorPolicy:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i) });
   const specs = createInternalToolSpecs(handlers, { workspaceDir: ws, run: (...args) => gate.runTaskTool(...args) });
   const save = specs.find(s => s.name === 'kith_memory_save');
   workstreams.createWorkstream({ slug: 'alpha', title: 'Alpha', autonomy: 'draft' });
@@ -716,7 +720,8 @@ scenario('Progress writes cannot change control fields, write another workstream
   store.tasks.claim(task);
   gate.bindActiveTaskLookup(id => id === task.id ? { task, signal: new AbortController().signal, traceEvents: [], allowedWriteRoots: [ws] } : undefined);
   const input = { target: 'project', projectName: 'alpha', content: '# 进度' };
-  const ctx = { lane: 'task', taskId: task.id };
+  await assert.rejects(save.execute(input, {lane:'task',taskId:task.id}),/协调层/);
+  const ctx = { lane: 'chat' };
   await save.execute(input, ctx);
   assert.equal(workstreams.getWorkstream('alpha').autonomy, 'draft');
   await save.execute({ ...input, content: '---\nautonomy: full\nstatus: done\n---\n# update' }, ctx);
@@ -724,10 +729,8 @@ scenario('Progress writes cannot change control fields, write another workstream
   assert.equal(workstreams.getWorkstream('alpha').status, 'active');
   await assert.rejects(save.execute({ ...input, projectName: 'beta' }, ctx));
   assert.equal(workstreams.getWorkstream('beta').status, 'paused');
-  for (const spec of specs.filter(s => ['kith_memory_save', 'kith_save_skill'].includes(s.name))) {
-    assert.equal(isL0ChatPermissionAllowed({ sessionId: 'test', toolName: spec.name, kind: 'other', title: spec.name, options: [] }), false);
-    await assert.rejects(spec.execute(input, { lane: 'chat' }), /Task required/);
-  }
+  assert.equal(isL0ChatPermissionAllowed({sessionId:'test',toolName:'kith_memory_save',kind:'other',title:'save',rawInput:{target:'project'},options:[]}),true);
+  await assert.rejects(save.execute({target:'lesson',content:'no'},ctx),/Task required/);
 });
 
 scenario('Edit checks a single workstream revision and never resumes on stale body', ({ workstreams, runtime, store }) => {
@@ -925,9 +928,9 @@ scenario('Scoped MCP wakeup updates the one editable timer and invalidates outda
   const initial = workstreams.createWorkstream({ slug: 'writer', title: 'Writer', wakeAt: '2027-03-30T00:10:00Z' });
   const handlers = createInternalToolHandlers({
     proactive, tasks: { inspectTask: () => ({ scopeId: 'ws:writer' }) },
-    getActiveWorkstreamSlug: () => 'other',
+    getActiveWorkstreamSlug: () => 'writer', checkCoordinatorPolicy:()=>null,
   });
-  const ctx = { taskId: 'task' };
+  const ctx = { lane:'chat' };
   const input = { topicKey: 'daily', note: 'Review', wakeAtIso: '2027-03-30T10:15:00+08:00' };
   await assert.rejects(handlers.scheduleWakeup({ ...input, topicKey: 'ws:other' }, ctx), /当前工位/);
   const result = await handlers.scheduleWakeup(input, ctx);
@@ -953,4 +956,5 @@ scenario('A missing timer cannot silently strand an automatic worker or replay a
     rawOutput: wrapNext('pause', { action: 'wait', waitFor: 'time', reason: 'missing', wakeAtIso: 'unparsable' }),
   });
   assert.equal(workstreams.getWorkstream('legacy').waitFor, 'user');
+  assert.equal(workstreams.getWorkstream('legacy').nextWakeup,null);
 });

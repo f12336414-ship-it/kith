@@ -14,7 +14,7 @@
   "include": [
     "web/work-view-model.js",
     "web/work-store.js",
-    "web/office-desk-scene.js",
+    "web/goal-overview.js",
     "web/work-inspector-pane.js",
     "web/work-ui.js"
   ]

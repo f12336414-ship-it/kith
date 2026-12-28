@@ -214,7 +214,7 @@ test('MCP and HTTP cancellation wait for cleanup and self-cancellation never joi
     const item = dispatch('cancel ' + origin);
     await started.promise;
     const response = origin === 'http' ? manager.cancelTask(item.id)
-      : handlers.cancelTask(item.id, origin === 'self' ? { taskId: item.id } : undefined);
+      : handlers.cancelTask(item.id, origin === 'self' ? { lane:'task',taskId:item.id } : {lane:'chat'});
     try {
       const first = await Promise.race([response, delay(50, 'waiting')]);
       if (origin === 'self') assert.equal(first.cleanupPending, true);
@@ -224,7 +224,7 @@ test('MCP and HTTP cancellation wait for cleanup and self-cancellation never joi
     assert.equal((await response).cancelled, true);
     if (origin === 'self') await until(() => !store.locks.listActive().length);
     assert.equal(store.locks.listActive().length, 0);
-    assert.equal((await handlers.cancelTask(item.id)).cancelled, false);
+    assert.equal((await handlers.cancelTask(item.id,{lane:'chat'})).cancelled, false);
   }
 });
 
@@ -235,7 +235,7 @@ test('Sandbox tasks use the configured timeout by default and need no model, ski
   const deps = {
     workspaceDir: process.cwd(), taskRepo: { updateCheckpoint() {} }, billing: { record() {} },
     maintenance: { offloadArtifact: () => assert.fail('unexpected artifact') }, eventBus: new EventBus(),
-    gate: { authorizeToolCall: async (id, tool, request) => {
+    gate: { getTaskSignal:()=>new AbortController().signal,authorizeToolCall: async (id, tool, request) => {
       assert.equal(tool, 'kith_sandbox_exec');
       approvals.push(request);
       return { approved: true };
@@ -253,6 +253,9 @@ test('Sandbox tasks use the configured timeout by default and need no model, ski
     assert.equal(requests.at(-1).timeoutMs, timeoutMs);
   }
   assert.equal(requests.length, 2);
+  deps.gate.getTaskSignal=()=>undefined;
+  await assert.rejects(executeSandboxTask(deps,{task:{id:'stale',title:'Stale plan',kind:'test'},controller:new AbortController(),traceEvents:[]},{sandboxCommand:'echo forbidden'}),/no longer active/);
+  assert.equal(requests.length,2,'revoked plan after approval may not start sandbox');
 });
 
 test('Task budget pauses at the next call, releases locks and extends the same session only once', async t => {

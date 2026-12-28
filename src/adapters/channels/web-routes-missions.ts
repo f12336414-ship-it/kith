@@ -32,8 +32,11 @@ function optionalPlatforms(val: unknown): string[] | undefined {
 export function createMissionRoutes(deps: MissionRoutesDeps): WebRouteModule {
   return {
     name: 'missions',
-    async handle({ method, url, readJson, sendJson }) {
+    async handle({ method, url, readJson, sendJson, ownerSessionKey }) {
       const p = url.pathname;
+      if (method === 'POST' && p.startsWith('/api/missions/') && !ownerSessionKey) {
+        throw new HttpError(403, '修改、取消或重试计划需要已配对的用户会话。');
+      }
       if (method === 'GET' && p === '/api/missions') {
         const limitParam = url.searchParams.get('limit')?.trim();
         const rawLimit = limitParam ? Number(limitParam) : 30;

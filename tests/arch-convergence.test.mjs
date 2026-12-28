@@ -552,7 +552,7 @@ test('Sec 5.1-5.3: Workstream monitor syncs monitor_plans immediately, health fl
   });
 });
 
-test('Project-file write denial triggers actionable kith_memory_save recovery instead of silent task failure', async () => {
+test('Project-file write denial directs execution worker to report evidence, never rewrite coordinator plan', async () => {
   await withTempWs(async (ws) => {
     assert.match(TASK_TOOL_GUIDANCE, /kith_memory_save\(target="project"/);
     const verdict = decideTaskPermission({
@@ -563,7 +563,7 @@ test('Project-file write denial triggers actionable kith_memory_save recovery in
     }, { workspaceDir: ws, scopeId: 'ws:douyin-ops' });
     assert.equal(verdict.rule, 'protected');
     assert.equal(verdict.decision, 'deny');
-    assert.match(verdict.reason, /kith_memory_save/);
+    assert.match(verdict.reason, /协调层/);
 
     const trace = [{
       step: 'permission_auto_denied',
@@ -575,11 +575,11 @@ test('Project-file write denial triggers actionable kith_memory_save recovery in
     }];
     const recovery = recoveryPromptForTrace(trace, '写入被系统安全策略拒绝，任务未完成', 'douyin-ops');
     assert.ok(recovery);
-    assert.match(recovery, /kith_memory_save/);
-    assert.match(recovery, /projectName="douyin-ops"/);
+    assert.match(recovery, /协调层/);
+    assert.doesNotMatch(recovery, /projectName="douyin-ops"/);
 
-    // Once kith_memory_save executes cleanly, recovery is no longer needed and unresolvedRefusal clears
-    trace.push({ step: 'tool_executed', toolName: 'kith_memory_save' });
+    // Once the permitted local deliverable completes, unresolved refusal clears
+    trace.push({ step: 'tool_executed', toolName: 'write_file' });
     assert.equal(recoveryPromptForTrace(trace, '已完成档案保存与样片渲染', 'douyin-ops'), null);
     assert.equal(unresolvedRefusal(trace, '已完成档案保存与样片渲染'), false);
 

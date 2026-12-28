@@ -40,6 +40,8 @@ import type { MissionPromotionService } from '../runtime/tasks/mission-promotion
 import type { DoctorService } from '../runtime/doctor.js';
 import type { LoginPromptManager } from '../runtime/sessions/login-prompt-manager.js';
 import type { ModelService } from '../runtime/model-service.js';
+import { createGoalRoutes } from '../adapters/channels/web-routes-goals.js';
+import { buildGoalOverview } from '../runtime/workstreams/goal-overview.js';
 import { createGoalPermissionRoutes } from '../adapters/channels/web-routes-goal-permissions.js';
 import type { ProactiveEngine } from '../runtime/proactive.js';
 import type { ResourceLockManager } from '../runtime/tasks/resource-lock.js';
@@ -203,6 +205,8 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       },
       onMcpsSaved: () => { void d.chatLane.resetSession('mcp updated').then(() => d.chatLane.warmUp()); },
     }),
+    createGoalRoutes(() => buildGoalOverview(d.workstreams.listWorkstreams(),
+      d.missions.listMissions(100).flatMap(m => d.missions.getMissionDetail(m.id) ?? []))),
     createGoalPermissionRoutes({ localConstraints:d.storage.localConstraints, journal:d.storage.journal }),
     createMailMandateRoutes({
       store: d.storage.mailMandates, actions: d.storage.actions, localConstraints: d.storage.localConstraints,

@@ -92,7 +92,7 @@ test('Differentiate inline ACP commands, mixed scripts, controlled tools and har
   check(command('cat .env'),'protected','deny');
   check(command('touch /etc/config'),'outside','ask');
   check({...tool('delete_file',{path:'old.txt'}),kind:'delete'},'deleteFile','ask');
-  check(tool('kith_memory_save',{target:'project',projectName:'alpha'}),'progress','allow');
+  check(tool('kith_memory_save',{target:'project',projectName:'alpha'}),'protected','deny');
   check(tool('kith_memory_save',{target:'project',projectName:'other'}),'protected','deny');
   check(tool('kith_lesson_feedback'),'memory','allow');
   check(tool('kith_save_skill'),'skill','ask');
@@ -266,7 +266,7 @@ test('All formerly broad grants are now unverified/once-only while hard boundari
     ['skill',tool('kith_save_skill')],['memoryMutate',tool('kith_memory_forget')],['budget',tool('task_budget')],
     ['publish',tool('kith_action_reserve',post)],['draft',tool('kith_action_reserve',{...post,actionType:'draft_save'})],
     ['reply',tool('kith_action_reserve',{...post,actionType:'reply'})],['unlock',tool('kith_action_reconcile',{status:'failed_safe'})],
-    ['desktop_mcp_mount',tool('desktop_mcp_mount')],['kith_workstream_create',tool('kith_workstream_create',{autonomy:'full'})],
+    ['desktop_mcp_mount',tool('desktop_mcp_mount')],
     ['mail',tool('kith_send_email')],
     ['browser-click',tool('mcp__browser-use__browser_click',{element:1})],
   ]) assert.equal(decide(req,ctx).decision,'ask',label);

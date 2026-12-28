@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { DEFAULT_MISSION_ACCEPTANCE_CRITERIA } from '../../contracts/mission-types.js';
 import type {
   MissionNodeRecord,
   MissionNodeStatus,
@@ -11,7 +12,8 @@ export const SELECT_MISSION_COUNTS = `SELECT m.*,
   (SELECT COUNT(*) FROM mission_nodes n WHERE n.mission_id = m.id) AS node_count,
   (SELECT COUNT(*) FROM mission_nodes n WHERE n.mission_id = m.id AND n.status = 'done') AS done_count,
   (SELECT COUNT(*) FROM mission_nodes n WHERE n.mission_id = m.id AND n.status = 'running') AS running_count,
-  (SELECT COUNT(*) FROM mission_nodes n WHERE n.mission_id = m.id AND n.status = 'failed') AS failed_count
+  (SELECT COUNT(*) FROM mission_nodes n WHERE n.mission_id = m.id AND n.status = 'failed') AS failed_count,
+  (SELECT COUNT(*) FROM mission_nodes n WHERE n.mission_id = m.id AND n.status = 'needs_review') AS review_count
   FROM missions m`;
 
 export function parseStringArray(raw: unknown): string[] {
@@ -42,16 +44,19 @@ export function mapMissionRow(row: Record<string, unknown>): MissionRecord {
     ...(row.done_count != null ? { doneCount: Number(row.done_count) } : {}),
     ...(row.running_count != null ? { runningCount: Number(row.running_count) } : {}),
     ...(row.failed_count != null ? { failedCount: Number(row.failed_count) } : {}),
+    ...(row.review_count != null ? { reviewCount: Number(row.review_count) } : {}),
   };
 }
 
 export function mapNodeRow(row: Record<string, unknown>): MissionNodeRecord {
+  const acceptanceCriteria = parseStringArray(row.acceptance_criteria_json);
   return {
     id: String(row.id),
     missionId: String(row.mission_id),
     nodeKey: String(row.node_key),
     title: String(row.title),
     objective: String(row.objective),
+    acceptanceCriteria: acceptanceCriteria.length ? acceptanceCriteria : [...DEFAULT_MISSION_ACCEPTANCE_CRITERIA],
     workerType: String(row.worker_type) as 'workstream' | 'temp',
     ...(row.target_slug != null ? { targetSlug: String(row.target_slug) } : {}),
     ...(row.temp_role != null ? { tempRole: String(row.temp_role) } : {}),

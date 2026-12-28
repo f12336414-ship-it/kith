@@ -49,8 +49,13 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
   const isCoreRetired = () => Boolean(deps.isMemoryServiceEnabled?.() || deps.memory.isCoreMemoryRetired?.());
   return {
     name: 'knowledge',
-    async handle({ method, url, req, res, readJson, sendJson }) {
+    async handle({ method, url, req, res, readJson, sendJson, ownerSessionKey }) {
       const p = url.pathname;
+      // External event ingestion is separate: it submits data, never owner plan edits or user-triggered retries.
+      if ((method === 'POST' && (p === '/api/workstreams' || p === '/api/memory/revert' || /^\/api\/workstreams\/[^/]+\/trigger$/.test(p))) ||
+          (method === 'PATCH' && /^\/api\/workstreams\/[^/]+$/.test(p))) {
+        if (!ownerSessionKey) throw new HttpError(403, '修改或手动推进目标需要已配对的用户会话。');
+      }
       if (method === 'GET' && p === '/api/memory') {
         const retired = isCoreRetired();
         sendJson(200, {

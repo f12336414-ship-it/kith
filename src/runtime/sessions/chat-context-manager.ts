@@ -20,7 +20,7 @@ import {
   selectRecentTailByBudget,
 } from '../../kernel/context-budget.js';
 import { redactSecrets, shouldOffloadArtifact } from '../../kernel/dlp.js';
-import { stripWorkstreamNextBlock } from '../workstreams/workstream-protocol.js';
+import { stripWorkstreamReportBlock } from '../workstreams/workstream-result.js';
 import { runContextExpand, runContextSearch } from './chat-context-lookup.js';
 import { filterActiveConstraints, mergeActiveConstraints, stripSupersededSummaryLines } from '../memory/constraint-compaction.js';
 
@@ -246,7 +246,7 @@ export class ChatContextManager implements ContextLookupPort {
     const id = `task-receipt-${receipt.taskId}`;
     if (this.deps.messageRepo.getById?.(id)) return scopeId;
     const header = `[后台任务回执 ${receipt.taskId} | ${receipt.status}]`;
-    const answer = rawOutput && receipt.status === 'done' ? stripWorkstreamNextBlock(rawOutput) : '';
+    const answer = rawOutput && receipt.status === 'done' ? stripWorkstreamReportBlock(rawOutput) : '';
     const issues = receipt.platformIssues?.map(s => `【${s.platform}·${s.status === 'blocked' ? '受阻' : '失败'}】${s.detail}`).join('\n');
     const body = answer && issues ? issues + '\n\n' + answer : answer || receipt.summary;
     const full = redactSecrets(header + '\n\n' + body);

@@ -265,10 +265,10 @@ export function recoverInterruptedWorkstreams(deps: {
       const refText = `${readPrevSummary(latest)}${ckpt ? `；检查点：${ckpt}` : ''}`;
       const anyEffectStarted = safety.allHumanChecks.some((t) => Boolean(t.effectStarted));
       const opts: WorkstreamTriggerOptions = uncertain.length > 0
-        ? { ...baseOpts, recoveryMode: 'reconcile_readonly', summary: `服务重启恢复只读核验：上次任务（${refText}）中断，存在未决台账 ${uncertain.map((a) => `${a.id}(${a.platform}${a.targetHint ? `:${a.targetHint}` : ''})`).join('、')}。请先只读核对线上状态并调用 kith_action_reconcile 收口，再输出下一步计划（严禁重复发帖）。` }
+        ? { ...baseOpts, recoveryMode: 'reconcile_readonly', summary: `服务重启恢复只读核验：上次任务（${refText}）中断，存在未决台账 ${uncertain.map((a) => `${a.id}(${a.platform}${a.targetHint ? `:${a.targetHint}` : ''})`).join('、')}。请先只读核对线上状态并调用 kith_action_reconcile 收口，再报告核验结果与证据（严禁重复发帖）。` }
         : needReadOnly
-          ? { ...baseOpts, recoveryMode: 'reconcile_readonly', summary: `服务重启只读核验：上次任务（${refText}）${anyEffectStarted ? '已产生副作用操作' : '处于只读核验/待核对状态'}（无未决台账）后中断。请先只读核对检查点、本地产物与线上状态确认是否已生效，再输出下一步计划（本轮只读，严禁重复写入或发布）。` }
-          : { ...baseOpts, recoveryMode: 'transient', summary: `服务重启自动恢复：上次任务（${refText}）中断，当前无未决台账（uncertain=0）。请先核对检查点与近期记录确认是否已生效（避免重复发布），再继续完成当前工作流。` };
+          ? { ...baseOpts, recoveryMode: 'reconcile_readonly', summary: `服务重启只读核验：上次任务（${refText}）${anyEffectStarted ? '已产生副作用操作' : '处于只读核验/待核对状态'}（无未决台账）后中断。请先只读核对检查点、本地产物与线上状态确认是否已生效，再报告核验结果与证据（本轮只读，严禁重复写入或发布）。` }
+          : { ...baseOpts, recoveryMode: 'transient', summary: `服务重启自动恢复：上次任务（${refText}）中断，当前无未决台账（uncertain=0）。请先核对检查点与近期记录确认是否已生效（避免重复发布），再继续完成已登记的当前片段。` };
       const res = deps.triggerStep(ws.slug, opts);
       if (!res.accepted) continue;
       const msg = uncertain.length > 0

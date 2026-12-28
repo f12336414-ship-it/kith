@@ -7,7 +7,7 @@ import { saveOutput, type TaskAttempt, type TaskOutcome, type ExecutionServices 
 import { emitTaskTrace } from './task-trace.js';
 
 export async function executeSandboxTask(
-  deps: ExecutionServices & { gate: Pick<TaskApprovalGate, 'authorizeToolCall'>; sandbox: SandboxPort },
+  deps: ExecutionServices & { gate: Pick<TaskApprovalGate, 'authorizeToolCall' | 'getTaskSignal'>; sandbox: SandboxPort },
   attempt: TaskAttempt, payload: Record<string, unknown>, systemRequest?: SandboxExecRequest
 ): Promise<TaskOutcome> {
   const { task, traceEvents } = attempt;
@@ -32,6 +32,7 @@ export async function executeSandboxTask(
       stage: 'sandbox_exec', workDir: request.workDir, command: redactSecrets(request.command),
     }));
     deps.eventBus.emit('task.progress', { taskId: task.id, scopeId: task.scopeId, stage: 'sandbox_exec', detail: `Running in ${deps.sandbox.name}` });
+    if (!deps.gate.getTaskSignal(task.id)) throw new Error('Task or plan no longer active');
     signal.throwIfAborted();
     result = await deps.sandbox.exec({ ...request, signal });
   } finally {

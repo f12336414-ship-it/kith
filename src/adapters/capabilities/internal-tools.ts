@@ -82,7 +82,9 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
       name, lane, description, parameters,
       async execute(args, ctx) {
         if (lane === 'task' && ctx?.lane !== 'task') throw new Error('Task required');
+        if (lane === 'chat' && (ctx?.lane !== 'chat' || ctx.taskId)) throw new Error('Coordinator chat required');
         const input = validator.parse(args);
+        if (name === 'kith_memory_save' && ctx?.lane === 'chat' && input.target !== 'project') throw new Error('Task required');
         // Guarded handlers authorize normalized inputs at the execution boundary.
         // Never take a second lease for the same task in the outer wrapper.
         if (ctx?.lane !== 'task' || access === 'guarded') return handler(input, ctx);
@@ -115,7 +117,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
     ),
     defineTool(
       'kith_memory_save',
-      'Save memory, drafts or scoped lessons. Project updates are Markdown body only in the assigned workstream. Never edit project files directly.',
+      'Tasks may save scoped lessons or drafts; only coordinator chat may update workstream progress (target project). Never edit project files directly.',
       {
         target: { type: 'enum', values: ['core', 'inbox', 'lesson', 'project'], description: 'Destination memory layer' },
         content: { type: 'string', min: 1, description: 'Content or lesson detail to persist' },
@@ -146,7 +148,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
     ),
     defineTool(
       'kith_dispatch_task',
-      'Delegate work to a Task Lane. For an existing user-issued mail.send mandate request only the needed slice via payload.mailRequest={mandateId, recipients}; delegation never creates authority.',
+      'Coordinator delegates plan execution; ordinary ad-hoc tasks may delegate within their existing scope, never a plan executor. For an existing user-issued mail.send mandate request only the needed slice via payload.mailRequest={mandateId, recipients}; delegation never creates authority.',
       {
         kind: { type: 'string', min: 1, description: 'Task category (e.g. code-edit, research, video-edit)' },
         title: { type: 'string', min: 1, description: 'Concise human-readable task title' },
@@ -169,7 +171,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
     ),
     defineTool(
       'kith_cancel_task',
-      'Immediately cancel an active or queued background task.',
+      'Coordinator may cancel tasks; ordinary ad-hoc workers can cancel their own child tasks only.',
       { taskId: { type: 'string', min: 1, description: 'Task ID to cancel' } },
       (p, ctx) => handlers.cancelTask(p.taskId as string, ctx)
     ),
@@ -224,7 +226,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
     specs.push(
       defineTool(
         'kith_schedule_wakeup',
-        'Set a single timer for the current workstream, replacing its previous timer. Outside a workstream, schedule only a reminder for the given topic.',
+        'Coordinator chat: set a single timer for the current workstream, replacing its previous timer. Outside a workstream, schedule only a reminder for the given topic.',
         {
           topicKey: { type: 'string', min: 1, description: 'Stable topic identifier' },
           note: { type: 'string', min: 1, description: 'Follow-up prompt or objective when triggered' },

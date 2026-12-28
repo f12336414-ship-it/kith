@@ -1,5 +1,6 @@
 import {
   DEFAULT_MAX_MISSION_NODES,
+  DEFAULT_MISSION_ACCEPTANCE_CRITERIA,
   DEFAULT_MAX_NODE_RETRIES,
   type CreateMissionInput,
   type MissionNodeRecord,
@@ -13,6 +14,7 @@ export interface NormalizedMissionStep {
   nodeKey: string;
   title: string;
   objective: string;
+  acceptanceCriteria: string[];
   workerType: 'workstream' | 'temp';
   targetSlug?: string;
   tempRole?: string;
@@ -94,10 +96,18 @@ function normalizeStep(rawInput: unknown, defaultRetries: number): NormalizedMis
     throw new Error(`Mission step "${nodeKey}" dependsOn must be an array of strings`);
   }
   const dependsOn = [...new Set(((raw.dependsOn as string[] | undefined) ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean))];
+  const rawCriteria = raw.acceptanceCriteria;
+  if (rawCriteria !== undefined && (!Array.isArray(rawCriteria) || rawCriteria.length < 1 || rawCriteria.length > 6
+      || !rawCriteria.every(v => typeof v === 'string' && v.trim().length > 0 && v.trim().length <= 300))) {
+    throw new Error(`Mission step "${nodeKey}" acceptanceCriteria must have 1..6 nonempty entries of at most 300 characters`);
+  }
+  const acceptanceCriteria = rawCriteria === undefined ? [...DEFAULT_MISSION_ACCEPTANCE_CRITERIA]
+    : [...new Set((rawCriteria as string[]).map(v => v.trim()))];
   return {
     nodeKey,
     title,
     objective,
+    acceptanceCriteria,
     workerType: raw.workerType,
     targetSlug,
     tempRole,
@@ -169,8 +179,9 @@ export function findReadyNodes(nodes: readonly MissionNodeRecord[]): MissionNode
   });
 }
 
-export function evaluateMissionState(nodes: readonly MissionNodeRecord[]): Extract<MissionStatus, 'active' | 'done' | 'failed' | 'cancelled'> {
+export function evaluateMissionState(nodes: readonly MissionNodeRecord[]): Extract<MissionStatus, 'active' | 'paused' | 'done' | 'failed' | 'cancelled'> {
   if (nodes.length === 0) return 'done';
+  if (nodes.some((n) => n.status === 'needs_review')) return 'paused';
   if (nodes.every((n) => n.status === 'cancelled')) return 'cancelled';
   if (nodes.some((n) => n.status === 'done') && nodes.every((n) => n.status === 'done' || n.status === 'skipped')) {
     return 'done';

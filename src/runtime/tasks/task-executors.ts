@@ -4,7 +4,7 @@ import { taskPin } from '../model-routing.js';
 import { recordUsage } from '../../domain/billing/billing-service.js';
 import { TaskToolBudget } from './task-tool-budget.js';
 import { TaskPlatforms } from './task-platforms.js';
-import type { PlatformStep } from '../../contracts/types.js';
+import type { PlatformStep, TaskExecutionReport } from '../../contracts/types.js';
 import { redactSecrets, shouldOffloadArtifact } from '../../kernel/dlp.js';
 import { classifyTaskEffort } from '../../kernel/effort-router.js';
 import { resolveSafeWorkerCwd, samePath } from '../permissions/permission-paths.js';
@@ -22,15 +22,14 @@ import { workerInstructions, type StepContextDeps } from '../workstreams/workstr
 import { formatLessonSelection, selectScopedLessons } from '../memory/lesson-selector.js';
 import type { MemoryDelegationManager } from '../memory/memory-delegation-manager.js';
 import type { MemoryRecallBridge } from '../memory/memory-recall-bridge.js';
-import { parseWorkstreamNextAction, stripWorkstreamNextBlock } from '../workstreams/workstream-protocol.js';
-
+import { readWorkstreamReport, stripWorkstreamReportBlock } from '../workstreams/workstream-result.js';
+import { executionPayload } from '../workstreams/workstream-task-contract.js';
 export interface ExecutionServices {
   workspaceDir: string; billing: BillingRecorderPort;
   maintenance: Pick<MaintenancePort, 'offloadArtifact' | 'rewriteInlineImages'>;
   taskRepo: Pick<TaskRepo, 'updateCheckpoint'> & Partial<Pick<TaskRepo, 'getById' | 'updateExecutionLineage' | 'listActive'>>;
   eventBus: EventBusPort; observability?: ObservabilityPort;
 }
-
 export interface WorkerServices extends ExecutionServices, Omit<StepContextDeps, 'taskRepo'> {
   listTaskActions?: (taskId: string) => ExternalActionRecord[];
   engine: AgentEnginePort;
@@ -52,11 +51,10 @@ export interface WorkerServices extends ExecutionServices, Omit<StepContextDeps,
   memoryDelegation?: Pick<MemoryDelegationManager, 'forkForWorkerTask'> & Partial<Pick<MemoryDelegationManager, 'resolveActiveParentGrantId' | 'getTaskGrantAuth'>>;
   resolveWorkId?: (slug: string) => string | undefined;
 }
-
 export interface TaskOutcome {
   execution?: import('../../contracts/model-types.js').ModelPin; cancelled?: boolean;
   platformIssues?: PlatformStep[]; ok: boolean; summary: string; artifactPath?: string;
-  rawOutput?: string; sandboxResult?: SandboxExecResult; appliedLessonIds?: string[];
+  rawOutput?: string; sandboxResult?: SandboxExecResult; appliedLessonIds?: string[]; reportedOutcome?: TaskExecutionReport;
 }
 
 export type TaskAttempt = ActiveTaskContext & Mounts & { controller: AbortController };
@@ -159,7 +157,7 @@ export async function executeWorkerTask(
     }).catch(() => null);
     const promptText = [
       `Execute Task [${task.id}] (${task.kind}): ${task.title}`,
-      `Payload: ${JSON.stringify(payload)}`,
+      `Payload: ${JSON.stringify(executionPayload(task, payload))}`,
       `Use these Task Lane capabilities: ${deps.taskToolNames?.join(', ') || 'kith-core tools'}.`,
       TASK_TOOL_GUIDANCE,
       'Use browser automation for browser-only workflows. Request login with waitForCompletion=true for required QR codes, credentials or CAPTCHA.',
@@ -269,10 +267,11 @@ export async function executeWorkerTask(
     });
     const redacted = redactSecrets(result.text);
     const rawOutput = deps.maintenance.rewriteInlineImages ? deps.maintenance.rewriteInlineImages(redacted, task.id) : redacted;
-    const summary = task.kind === 'workstream-step' ? stripWorkstreamNextBlock(rawOutput) : rawOutput;
+    const planned = ['workstream-step','mission-step','temp-worker'].includes(task.kind);
+    const next = planned ? readWorkstreamReport(rawOutput) : undefined;
+    const summary = planned ? stripWorkstreamReportBlock(rawOutput) || next?.summary || rawOutput : rawOutput;
     const issues = platforms.issues(true);
-    const next = task.kind === 'workstream-step' && parseWorkstreamNextAction(rawOutput);
-    const incomplete = issues.length && (!next || next.action === 'done');
+    const incomplete = issues.length && (!next || next.status === 'completed');
     const failure = workerFailure(result, signal, promptError)
       ?? formatUnresolvedRefusal(traceEvents, result.text, summary)
       ?? (incomplete ? issues.map(i => '【' + i.platform + '】' + i.detail).join('，') : undefined);
@@ -286,7 +285,7 @@ export async function executeWorkerTask(
     traceEvents.push({ step: failure ? 'worker_failed' : 'worker_done', stopReason: result.stopReason, toolCalls: result.toolCalls, artifactPath });
     const context = failure || issues.length ? platforms.summary() : '';
     return { ok: !failure && !budget.declined, cancelled: budget.declined, platformIssues: issues.length ? issues : undefined,
-      execution: pin && { ...pin, model: result.model ?? pin.model }, summary: context + (failure ?? summary), artifactPath, rawOutput,
+      reportedOutcome: next, execution: pin && { ...pin, model: result.model ?? pin.model }, summary: context + (failure ?? summary), artifactPath, rawOutput,
       ...(appliedLessonIds.length ? { appliedLessonIds } : {}) };
   } finally {
     signal.removeEventListener('abort', onAbort);

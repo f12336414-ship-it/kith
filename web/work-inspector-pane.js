@@ -332,7 +332,7 @@ export function initWorkInspectorPane({
         <button type="button" role="tab" class="work-tab" data-insp-tab="monitoring" aria-selected="${currentTab === 'monitoring'}">监控与事件 (${(detail.monitorPlans || []).length})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="chat" aria-selected="${currentTab === 'chat'}">作业聊天 (${(detail.chatMessages || []).length})</button>
         <button type="button" role="tab" class="work-tab" data-insp-tab="runs" aria-selected="${currentTab === 'runs'}">执行步骤 (${(ws.recentRuns || []).length})</button>
-        <button type="button" role="tab" class="work-tab" data-insp-tab="plan" aria-selected="${currentTab === 'plan'}">计划与产出</button>
+        <button type="button" role="tab" class="work-tab" data-insp-tab="plan" aria-selected="${currentTab === 'plan'}">档案与产出</button>
       </div>
       <div class="inspector-body" ${currentTab === 'chat' ? 'data-chat' : ''}>${tabHtml}</div>`;
     chat.syncForm(root, currentTab === 'chat' ? ws : null, detail.chatMessages || []);

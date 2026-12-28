@@ -99,6 +99,8 @@ export interface WorkstreamRecord {
   activeRunCount: number;
   failedRunCount: number;
   totalRunCount: number;
+  goalRunCount?: number;
+  goalReceiptCount?: number;
   recentRuns: TaskRecord[];
   artifacts: WorkstreamArtifact[];
   skills: SkillSummary[];
@@ -174,4 +176,12 @@ export interface ReconcileAuthContext {
   initiatedControlRevision: number;
   initiatedWaitFor?: string;
   initiatedStopGeneration: number;
+}
+
+/** Coordinator-issued immutable execution fragment, not a worker-authored plan. */
+export interface WorkstreamExecutionSlice {
+  goalId: string;
+  planBodyRevision?: string;
+  objective: string;
+  acceptanceCriteria: string[];
 }

@@ -3,11 +3,10 @@ import { modelExecutionLabel } from './model-execution.js';
 import { ICONS } from './icons.js';
 import { escapeHtml } from './markdown.js';
 import { initMissionsUi } from './missions-ui.js';
-import { renderEmptyDeskSvg, renderHumanDeskScene } from './office-desk-scene.js';
+import {renderGoalOverview} from './goal-overview.js';
 import {
   ACTIVE_RUN_STATUSES,
   RUN_STATUS_LABELS,
-  deriveWorkstreamViewModel,
 } from './work-view-model.js';
 
 /** @type {(id: string) => any} */
@@ -31,7 +30,7 @@ export function workBody(ws) {
   return (ws.rawContent || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n+/, '');
 }
 
-export function initWorkView({ api, workStore, showToast, openPreview, onAfterMemoryChange, inspectorPane }) {
+export function initWorkView({ api, workStore, showToast, openPreview, onAfterMemoryChange, inspectorPane,openDecisions,openDiscussion }) {
   let activeTab = 'streams';
   let runFilter = 'all';
   let showSandbox = false;
@@ -78,12 +77,13 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
     });
   }
 
-  const openWorkDialog = (ws = null, opts = {}) => {
-    editingSlug = ws ? ws.slug : null;
+  const openWorkDialog = (ws, opts = {}) => {
+    if (!ws) return;
+    editingSlug = ws.slug;
     editingRevision = ws?.revision;
     $('wf-wake').value = localWakeValue(ws?.nextWakeup?.wakeAtIso);
     originalWake = $('wf-wake').value;
-    $('work-dialog-title').textContent = ws ? `编辑工位：${ws.title}` : '开设新工位';
+    $('work-dialog-title').textContent = `目标运行设置：${ws.title}`;
     $('wf-title').value = ws ? ws.title : '';
     $('wf-browser').value = ws?.browserProfile || '';
     $('wf-platforms').value = ws ? (ws.platforms || []).join(', ') : '';
@@ -91,12 +91,6 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
     $('wf-autonomy').value = ws ? (ws.autonomy || 'full') : 'full';
     $('wf-artifact-dir').value = ws ? (ws.artifactDir || '') : '';
     $('wf-status').value = ws ? ws.status : 'active';
-    $('wf-status-wrap').classList.toggle('hidden', !ws);
-    $('wf-goal-wrap').classList.toggle('hidden', Boolean(ws));
-    $('wf-next-wrap').classList.toggle('hidden', Boolean(ws));
-    $('wf-content-wrap').classList.toggle('hidden', !ws);
-    if (ws) $('wf-content').value = workBody(ws);
-    else { $('wf-goal').value = ''; $('wf-next').value = ''; }
     const wakeField = $('wf-wake');
     wakeField.classList.toggle('wake-focus-highlight', Boolean(opts.focusWake));
     $('work-dialog').showModal();
@@ -107,28 +101,24 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
   };
 
   function syncDeskSelectionAttributes() {
-    const selectedSlug = workStore.getSelectedSlug();
-    const selectedPlatform = workStore.getSelectedPlatform();
-    qAll(document, '.office-desk[data-work-slug]').forEach((el) => {
-      const isDesk = el.dataset.workSlug === selectedSlug;
-      el.setAttribute('data-selected', String(isDesk));
-      qAll(el, '.desk-plat-item[data-desk-platform]').forEach((btn) => {
-        btn.setAttribute('data-plat-active', String(isDesk && Boolean(selectedPlatform) && btn.dataset.deskPlatform === selectedPlatform));
-      });
-    });
+    $('diagnostic-workstream').value=workStore.getSelectedSlug()||'';
   }
 
   async function selectDesk(slug, tab = null, platform = null) {
+    const details=$('work-execution-details');
+    details.open=true;
+    selectTab('streams');
     if (tab) inspectorPane?.setTab?.(tab);
     else if (platform) inspectorPane?.setTab?.('activity');
     await workStore.selectDesk(slug, { platform });
+    details.scrollIntoView({block:'start',behavior:'smooth'});
   }
 
   async function runAction(action, ws) {
     if (!ws) return;
     if (action === 'trigger') {
       const r = await api(`/api/workstreams/${encodeURIComponent(ws.slug)}/trigger`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      showToast(r.accepted ? '已让打工人开始跑一轮' : `未启动：${r.reason || '当前不可触发'}`);
+      showToast(r.accepted ? '已请求推进目标' : `未启动：${r.reason || '当前不可触发'}`);
       await workStore.refreshAll();
     } else if (action === 'edit') {
       openWorkDialog(ws);
@@ -149,7 +139,7 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
     } else if (action === 'pause') {
       const nextStatus = ws.status === 'paused' ? 'active' : 'paused';
       await api(`/api/workstreams/${encodeURIComponent(ws.slug)}`, { method: 'PATCH', body: JSON.stringify({ status: nextStatus, revision: ws.revision }) });
-      showToast(nextStatus === 'paused' ? '工位已切到摸鱼暂停' : '打工人已返岗恢复');
+      showToast(nextStatus === 'paused' ? '目标已暂停' : '目标已恢复');
       await workStore.refreshAll();
       await onAfterMemoryChange?.();
     } else if (action === 'archive') {
@@ -161,77 +151,13 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
     }
   }
 
-  /** @param {import('../src/contracts/workstream-types.js').WorkstreamRecord} ws */
-  const renderOfficeDeskCard = (ws) => {
-    const vm = deriveWorkstreamViewModel(ws, workStore.getDetail(ws.slug));
-    const subTime = formatRelativeTime(vm.deskSubTimeIso);
-    const hasPlatforms = vm.platforms.length > 0;
-    const selectedSlug = workStore.getSelectedSlug();
-    const activePlat = selectedSlug === ws.slug ? workStore.getSelectedPlatform() : null;
-    const platStack = hasPlatforms
-      ? `<div class="desk-platform-stack" role="group" aria-label="平台运行状态">${vm.platforms.map((p) =>
-          `<button type="button" class="desk-plat-item plat-${escapeHtml(p.status)}" data-desk-select="${escapeHtml(ws.slug)}" data-desk-platform="${escapeHtml(p.platform)}" data-plat-active="${activePlat === p.platform}" title="${escapeHtml(p.tip)}"><span class="plat-dot"></span><span class="desk-plat-name">${escapeHtml(p.platform)}</span><span class="desk-plat-state">${escapeHtml(p.label)}</span></button>`
-        ).join('')}</div>`
-      : '';
-
-    return `
-      <article class="office-desk" data-work-slug="${escapeHtml(ws.slug)}" data-mood="${vm.mood}" data-selected="${selectedSlug === ws.slug}">
-        <div class="desk-stage">${renderHumanDeskScene(vm, { hideMonitor: hasPlatforms })}${platStack}</div>
-        <div class="desk-footer">
-          <div class="desk-title-row">
-            <button type="button" class="desk-primary-btn" data-desk-select="${escapeHtml(ws.slug)}">
-              <h3>${escapeHtml(ws.title)}</h3>
-            </button>
-            <span class="desk-mood-tag"><span class="mood-dot dot-${vm.mood}"></span>${escapeHtml(vm.statusLabel)}</span>
-          </div>
-          <div class="desk-meta-row">
-            <span class="desk-sub-text">${escapeHtml(vm.deskSubText)}</span>
-            <span class="desk-sub-time">${escapeHtml(subTime)}</span>
-          </div>
-        </div>
-      </article>`;
-  };
-
   const renderWorkstreams = () => {
-    const allWorkstreams = workStore.getWorkstreams();
-    const visible = workStore.getVisibleWorkstreams();
-    const activeCount = allWorkstreams.filter((w) => w.status === 'active').length;
-    $('badge-work').textContent = String(activeCount);
-    $('badge-work').classList.toggle('hidden', activeCount === 0);
-    $('count-work-streams').textContent = String(visible.length);
-
-    /** @type {Record<string, import('../src/contracts/workstream-types.js').WorkstreamRecord[]>} */
-    const grouped = { sick: [], attention: [], working: [], slacking: [] };
-    visible.forEach((ws) => {
-      const mood = deriveWorkstreamViewModel(ws, workStore.getDetail(ws.slug)).mood;
-      (grouped[mood] || grouped.slacking).push(ws);
-    });
-
-    $('mood-cnt-all').textContent = String(visible.length);
-    $('mood-cnt-working').textContent = String(grouped.working.length);
-    $('mood-cnt-attention').textContent = String(grouped.attention.length);
-    $('mood-cnt-slacking').textContent = String(grouped.slacking.length);
-    $('mood-cnt-sick').textContent = String(grouped.sick.length);
-
-    const ordered = [...grouped.sick, ...grouped.attention, ...grouped.working, ...grouped.slacking];
-    if (ordered.length === 0) {
-      $('workstreams-list').innerHTML = `<button type="button" class="office-desk office-desk-empty" id="btn-office-new-desk">${renderEmptyDeskSvg()}<strong>+ 开设第一个工位</strong><span class="muted small">点击创建长期自动运行的工位</span></button>`;
-      $('btn-office-new-desk')?.addEventListener('click', () => openWorkDialog());
-      return;
-    }
-
-    const moodFilter = workStore.getMoodFilter();
-    const filtered = moodFilter === 'all'
-      ? ordered
-      : ordered.filter((ws) => deriveWorkstreamViewModel(ws, workStore.getDetail(ws.slug)).mood === moodFilter);
-    const box = $('workstreams-list');
-    box.innerHTML = filtered.length
-      ? `<div class="office-desk-grid">${filtered.map(renderOfficeDeskCard).join('')}</div>`
-      : '<p class="office-zone-empty">当前筛选状态下暂无工位。</p>';
-    qAll(box, '[data-desk-select]').forEach((b) => b.addEventListener('click', (e) => {
-      if (b.classList.contains('desk-plat-item')) e.stopPropagation();
-      void selectDesk(b.dataset.deskSelect, b.dataset.deskTab || null, b.dataset.deskPlatform || null);
-    }));
+    const visible=workStore.getVisibleWorkstreams();
+    $('count-work-streams').textContent=String(visible.length);
+    const picker=$('diagnostic-workstream');
+    picker.innerHTML='<option value="">请选择</option>'+visible.map(w=>`<option value="${escapeHtml(w.slug)}">${escapeHtml(w.title)}</option>`).join('');
+    picker.disabled=visible.length===0;
+    syncDeskSelectionAttributes();
   };
 
   const renderRunRow = (r) => {
@@ -282,20 +208,16 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
     }));
   };
 
-  const missionsUi = initMissionsUi({ api, showToast, openPreview, onPromoted: async () => { await workStore.refreshAll(); await onAfterMemoryChange?.(); } });
-  workStore.setRefreshHook(() => missionsUi.refresh());
+  const missionsUi = initMissionsUi({ api, showToast, onPromoted: async () => { await workStore.refreshAll(); await onAfterMemoryChange?.(); } });
+  const goalOverview=renderGoalOverview($('goal-overview'),{api,showToast,openPreview,openDecisions,
+    openDiagnostics:slug=>void selectDesk(slug),openDiscussion,onCount:n=>{
+      $('badge-work').textContent=n==null?'':String(n);$('badge-work').classList.toggle('hidden',!n);
+    }});
+  workStore.setRefreshHook(() => Promise.all([missionsUi.refresh(),goalOverview.refresh()]));
 
   workStore.subscribe(({ reason, slug }) => {
     if (reason === 'activity' && slug) {
-      const ws = workStore.getWorkstream(slug);
-      const desk = document.querySelector(`.office-desk[data-work-slug="${CSS.escape(slug)}"]`);
-      if (ws && desk) {
-        const vm = deriveWorkstreamViewModel(ws, workStore.getDetail(slug));
-        const sText = desk.querySelector('.desk-sub-text');
-        const sTime = desk.querySelector('.desk-sub-time');
-        if (sText) sText.textContent = vm.deskSubText;
-        if (sTime) sTime.textContent = formatRelativeTime(vm.deskSubTimeIso);
-      }
+      goalOverview.scheduleRefresh();
       return;
     }
     if (reason === 'selection' || reason === 'platform') {
@@ -310,14 +232,12 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
   $('btn-close-work-dialog').addEventListener('click', () => $('work-dialog').close());
   $('btn-cancel-work-dialog').addEventListener('click', () => $('work-dialog').close());
   $('btn-refresh-work').addEventListener('click', () => workStore.refreshAll());
-  $('btn-new-work').addEventListener('click', () => openWorkDialog());
+  $('btn-new-work').addEventListener('click', () => {const ws=workStore.getWorkstream(workStore.getSelectedSlug());if(ws)openWorkDialog(ws);else showToast('请先在对话中交代目标，由 Kith 管理工位。');});
+  $('diagnostic-workstream').addEventListener('change',()=>{if($('diagnostic-workstream').value)void selectDesk($('diagnostic-workstream').value);});
   $('chk-show-archived').addEventListener('change', (e) => {
     workStore.setShowArchived(/** @type {HTMLInputElement} */ (e.target).checked);
   });
-  qAll(document, '[data-mood-filter]').forEach((btn) => btn.addEventListener('click', () => {
-    workStore.setMoodFilter(btn.dataset.moodFilter || 'all');
-    document.querySelectorAll('[data-mood-filter]').forEach((b) => b.classList.toggle('active', b === btn));
-  }));
+
   $('chk-show-sandbox').addEventListener('change', (e) => { showSandbox = /** @type {HTMLInputElement} */ (e.target).checked; renderRunsTab(); });
   qAll(document, '[data-run-filter]').forEach((btn) => btn.addEventListener('click', () => {
     runFilter = btn.dataset.runFilter;
@@ -335,18 +255,10 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
     const autonomy = $('wf-autonomy').value;
     const artifactDir = $('wf-artifact-dir').value.trim();
     try {
-      if (!editingSlug) {
-        const created = await api('/api/workstreams', {
-          method: 'POST',
-          body: JSON.stringify({ title: $('wf-title').value.trim(), platforms, browserProfile, wakeAt, cadence, autonomy, artifactDir, goal: $('wf-goal').value.trim(), nextStep: $('wf-next').value.trim() }),
-        });
-        if (created.workstream?.slug) workStore.setSelectedSlug(created.workstream.slug);
-        showToast('已开设新工位');
-      } else {
-        await api(`/api/workstreams/${encodeURIComponent(editingSlug)}`, { method: 'PATCH', body: JSON.stringify({
-          revision: editingRevision, content: $('wf-content').value, title: $('wf-title').value.trim(), status: $('wf-status').value, platforms, browserProfile, wakeAt, cadence, autonomy, artifactDir }) });
-        showToast('工位计划已保存');
-      }
+      if (!editingSlug) throw new Error('请先选择现有目标。');
+      await api(`/api/workstreams/${encodeURIComponent(editingSlug)}`, { method: 'PATCH', body: JSON.stringify({
+        revision: editingRevision, title: $('wf-title').value.trim(), status: $('wf-status').value, platforms, browserProfile, wakeAt, cadence, autonomy, artifactDir }) });
+      showToast('目标运行设置已保存');
       $('work-dialog').close();
       await workStore.refreshAll();
       await onAfterMemoryChange?.();
@@ -367,7 +279,8 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
   return {
     refresh: () => workStore.refreshAll(),
     scheduleRefresh: (delayMs) => workStore.scheduleRefresh(delayMs),
-    scheduleMissionsRefresh: () => missionsUi.scheduleRefresh(),
+    scheduleMissionsRefresh: () => {missionsUi.scheduleRefresh();goalOverview.scheduleRefresh();},
+    scheduleGoalRefresh: () => goalOverview.scheduleRefresh(),
     selectTab,
     selectDesk,
     runAction,

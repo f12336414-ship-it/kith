@@ -47,8 +47,7 @@ export class TaskLaneManager {
   private readonly unsubs: Array<() => void>;
   private readonly heartbeat: NodeJS.Timeout;
   private queueRetry?: NodeJS.Timeout;
-  private stopping = false;
-  private kicking = false; private disposed = false;
+  private stopping = false; private kicking = false; private disposed = false;
   constructor(private readonly deps: TaskLaneDeps) {
     this.systemRuns = new SystemSandbox(deps.taskRepo, () => this.kick(), id => this.cancelTask(id), () => this.controlState().stopGeneration);
     this.gate = deps.approvalGate ??
@@ -81,8 +80,7 @@ export class TaskLaneManager {
   getApprovalGate(): TaskApprovalGate { return this.gate; }
   kick(): void {
     if (this.kicking || this.disposed || this.isStopped()) return;
-    this.kicking = true;
-    const ctrlGen = this.controlState().stopGeneration;
+    this.kicking = true; const ctrlGen = this.controlState().stopGeneration;
     clearTimeout(this.queueRetry);
     this.queueRetry = undefined;
     const blockedKeys = new Set<string>();
@@ -108,6 +106,7 @@ export class TaskLaneManager {
           void this.cancelTask(queuedTask.id);
           continue;
         }
+        if (!this.gate.isTaskPlanActive(task)) { void this.cancelTask(task.id); continue; }
         const decision = this.deps.admission?.(task, this.running.values());
         if (decision === 'wait') continue;
         if (decision === 'review') {

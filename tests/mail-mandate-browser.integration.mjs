@@ -17,7 +17,11 @@ test('真实 Chromium：目标草拟、一次确认授权、待我决定、停�
   await page.route('**/*',r=>r.request().url().startsWith(h.origin+'/')?r.continue():r.abort());
   await page.goto(h.origin+'/');await page.locator('#code').fill(h.sessions.issue());
   await Promise.all([page.waitForNavigation({waitUntil:'load'}),page.getByRole('button',{name:'配对并打开 Kith'}).click()]);
-  async function openCenter(){await page.locator('#btn-open-goals').click();}
+  async function openCenter(){
+    if(!(await page.locator('#view-work').evaluate(el=>el.classList.contains('active'))))
+      await page.locator('[data-view=work]').click();
+    await page.locator('#btn-open-goals').click();
+  }
   await openCenter();
   const center=page.locator('.goal-center'),goals=page.locator('[data-goals]');
   await goals.getByText('还没有正在生效的目标授权',{exact:true}).waitFor();

@@ -12,6 +12,7 @@ export function resolveTaskSandboxMount(
   canonicalizePath?: (target: string) => string,
 ): { workDir: string; workspaceRoot: string } {
   const roots = task?.capabilityCeiling?.ephemeralWorker ? task.capabilityCeiling.allowedWriteRoots : undefined;
+  if (task?.capabilityCeiling?.ephemeralWorker && !roots?.length) throw new Error('外包任务没有有效的沙箱工作目录权限');
   const fallback = roots?.find((r) => r.includes(`${path.sep}sandbox${path.sep}`)) ?? roots?.[0] ?? 'sandbox/tool-exec';
   const safeDir = resolveSafeSandboxWorkDir(workspaceDir, requestedDir, fallback);
   if (roots?.length) {
@@ -48,7 +49,7 @@ export function createMissionToolHandlers(
   return {
     missionCreate: async (input, ctx) => {
       if (ctx?.taskId || ctx?.lane === 'task') {
-        throw new Error('仅主管对话通道可创建多步骤协作单，正式员工请使用 kith_summon_temp_worker 召唤单跳外包');
+        throw new Error('仅主管对话通道可创建多步骤协作单；后台工作者不能创建新计划');
       }
       return orchestrator.createMission(input, resolveScope(ctx));
     },

@@ -1,3 +1,4 @@
+import { assertLocalWorker, coordinatorOnly, enforceCoordinatorPolicy, isPlanWorker, workerAuthorityDenial, type CoordinatorPolicyCheck } from './permissions/worker-authority.js';
 import { parseSandboxRuntimeProfile } from '../contracts/sandbox-settings.js';
 import { wakeInstant } from '../contracts/wakeup.js';
 import type {
@@ -12,12 +13,11 @@ import { redactSecrets } from '../kernel/dlp.js';
 import type { PlatformStep } from '../contracts/types.js';
 import type { ExternalActionGuard } from './tasks/external-action-guard.js';
 import { resolveTaskSandboxMount } from './tasks/mission-tool-handlers.js';
-import { resolveMonitorCommand } from './workstreams/workstream-protocol.js';
+import { createCoordinatorMonitoringHandlers } from './coordinator-monitoring-handlers.js';
 import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
 import { createMemoryToolHandlers, executeUnifiedMemorySearch, resolveMemoryDelegationCallbacks, type MemoryDelegationToolCallbacks } from './memory/memory-tool-handlers.js';
 import type { MailSendPermit } from '../contracts/mail-mandates.js';
 import type { MemoryDelegationLineage } from '../contracts/memory-service-ports.js';
-
 export interface ToolHandlerDeps extends MemoryDelegationToolCallbacks {
   reportPlatform?: (taskId: string, step: PlatformStep) => void;
   workspaceDir: string;
@@ -50,8 +50,8 @@ export interface ToolHandlerDeps extends MemoryDelegationToolCallbacks {
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
     Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void; mailPermit?: MailSendPermit }>;
   getTaskSignal?: (id?: string) => AbortSignal | undefined;
+  checkCoordinatorPolicy?: CoordinatorPolicyCheck;
 }
-
 export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolHandlers {
   const notifyCounts = new Map<string, number>();
   function scope(ctx?: ToolExecutionContext): string {
@@ -65,11 +65,15 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
   async function authorized<T>(ctx: ToolExecutionContext | undefined, name: string, input: object,
     execute: (signal?: AbortSignal, mailPermit?: MailSendPermit) => Promise<T>): Promise<T> {
     if (!deps.authorizeToolCall || !ctx?.taskId) throw new Error('Task approval required');
+    const active = deps.tasks.inspectTask(ctx.taskId);
+    if (!active) throw new Error('Unknown task');
+    const denied = workerAuthorityDenial(name, input, isPlanWorker(active)); if (denied) throw new Error(denied);
     ctx.signal?.throwIfAborted();
     const decision = await deps.authorizeToolCall(ctx.taskId, name, { ...input });
     try {
       if (!decision.approved) throw new Error(decision.reason || 'Task approval denied');
       const signal = deps.getTaskSignal?.(ctx.taskId);
+      if (deps.getTaskSignal && !signal) throw new Error('Task or plan no longer active');
       ctx.signal?.throwIfAborted();
       signal?.throwIfAborted();
       const result = await execute(signal ?? ctx.signal, decision.mailPermit);
@@ -93,9 +97,11 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       getTaskGrantAuth: memDel.getTaskGrantAuth, getTaskMemoryDenialReason: memDel.getTaskMemoryDenialReason,
     }, query, limit, ctx),
     memorySave: async (input, ctx) => {
-      if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
+      if (input.target === 'project') coordinatorOnly(ctx);
+      else if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
       const origin = scope(ctx);
       if (input.target === 'core') {
+        assertLocalWorker(ctx,id=>deps.tasks.inspectTask(id));
         if (memSvcEnabled()) throw new Error('长期记忆已迁入独立记忆服务；请改用 kith_memory_correct。工位进展/经验仍使用 target="project"|"lesson"，短期草稿使用 target="inbox"。');
         deps.memory.writeCore(input.content, input.reason ?? 'agent update');
         return { ok: true, detail: 'Updated core.md' };
@@ -103,7 +109,8 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       if (input.target === 'project') {
         const rawName = input.projectName?.trim() || (origin.startsWith('ws:') ? origin.slice(3) : '');
         const slug = projectSlug(rawName);
-        if (workstreamScopeId(slug) !== origin) throw new Error('只能更新当前工位的进展，请将任务派到目标工位');
+        if (origin !== 'main' && workstreamScopeId(slug) !== origin) throw new Error('只能更新当前工位的进展，请将任务派到目标工位');
+        enforceCoordinatorPolicy(deps.checkCoordinatorPolicy, {scopeId:origin, rule:'progress',toolName:'kith_memory_save',rawInput:input}, workstreamScopeId(slug), deps.resolveWorkId);
         if (!deps.workstreams.updateWorkstream(slug, { content: input.content })) throw new Error('目标工位不存在');
         return { ok: true, detail: `Saved project ${slug}` };
       }
@@ -111,8 +118,9 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
         deps.memory.appendInbox(input.content, input.reason ?? 'agent draft');
         return { ok: true, detail: 'Appended to inbox.md' };
       }
-      const lessonScope = input.scope?.trim() || (origin === 'main' ? 'general' : origin);
-      if (origin.startsWith('ws:') && lessonScope !== origin && !lessonScope.startsWith(`${origin}:`)) {
+      const planWorker = !!ctx?.taskId && isPlanWorker(deps.tasks.inspectTask(ctx.taskId)!);
+      const lessonScope = input.scope?.trim() || (origin === 'main' && !planWorker ? 'general' : origin);
+      if ((origin.startsWith('ws:') || planWorker) && lessonScope !== origin && !lessonScope.startsWith(`${origin}:`)) {
         throw new Error('不能修改其他工位或全局的经验');
       }
       if (input.replaceLessonId) {
@@ -129,7 +137,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
         scope: lessonScope,
         summary: input.summary ?? input.content.slice(0, 80),
         detail: input.content,
-        sourceTaskId: ctx.taskId,
+        sourceTaskId: ctx!.taskId!,
         kind,
         status,
         niche: input.niche,
@@ -143,7 +151,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       const origin = scope(ctx);
       const existing = deps.memory.getLessonById?.(input.lessonId);
       if (!existing || existing.supersededBy) return { ok: false, detail: `Lesson not found: ${input.lessonId}` };
-      if (origin.startsWith('ws:') && existing.scope !== origin && !existing.scope.startsWith(`${origin}:`)) {
+      if ((origin.startsWith('ws:') || isPlanWorker(deps.tasks.inspectTask(ctx.taskId)!)) && existing.scope !== origin && !existing.scope.startsWith(`${origin}:`)) {
         throw new Error('不能评价其他工位的经验');
       }
       if (input.pinned === true || input.status === 'verified') {
@@ -154,7 +162,8 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return { ok: true, lesson: updated, detail: `Lesson ${updated.id}: ${updated.status} (${updated.wins}/${updated.trials} wins)` };
     },
     dispatchTask: async (input, ctx) => {
-      if (input.kind.trim() === 'workstream-step' || input.payload?.autonomy != null) throw new Error('Reserved for workstream scheduler');
+      assertLocalWorker(ctx, id => deps.tasks.inspectTask(id));
+      if (['workstream-step','mission-step','temp-worker'].includes(input.kind.trim()) || input.payload?.autonomy != null) throw new Error('Reserved for workstream scheduler');
       const origin = scope(ctx);
       const project = input.project || (typeof input.payload?.project === 'string' ? input.payload.project : undefined);
       const scopeId = project && origin === 'main' && !ctx?.taskId ? undefined : origin;
@@ -170,6 +179,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       });
     },
     notifyUser: async (input, ctx) => {
+      assertLocalWorker(ctx, id => deps.tasks.inspectTask(id));
       if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
       const task = deps.tasks.inspectTask(ctx.taskId);
       if (!task) throw new Error('Unknown task');
@@ -189,7 +199,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       return { ok: true, noticeId: item.id, detail: '已提交至系统通知通道（QQ/IM）' };
     },
     inspectTask: async (taskId) => deps.tasks.inspectTask(taskId),
-    cancelTask: (taskId, ctx) => deps.cancelTask(taskId, ctx?.taskId),
+    cancelTask: async (taskId, ctx) => { assertLocalWorker(ctx, id => deps.tasks.inspectTask(id), taskId); return deps.cancelTask(taskId, ctx?.taskId); },
     sandboxExec: async (req, ctx) => {
       const mount = resolveTaskSandboxMount(deps.workspaceDir, req.workDir, ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId) : null, deps.canonicalizePath);
       const cleanReq = {
@@ -210,11 +220,13 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     registerL2Tool: async (i, ctx) => authorized(ctx, 'kith_register_l2_tool', i, (signal) =>
       deps.evolution.validateAndRegisterL2Tool(i.toolName, i.scriptFilename, i.scriptContent, i.testCommand, signal)),
     scheduleWakeup: async (i, ctx) => {
+      coordinatorOnly(ctx);
       const owner = scope(ctx);
       const key = i.topicKey.trim();
       if (!key || (/^ws:/i.test(key) && key !== owner)) throw new Error('只能设置当前工位的定时唤醒');
       const topicKey = owner.startsWith('ws:') ? owner : key;
       const wakeAtIso = wakeInstant(i.wakeAtIso);
+      enforceCoordinatorPolicy(deps.checkCoordinatorPolicy, {scopeId:owner,rule:'action',toolName:'kith_schedule_wakeup',rawInput:i}, topicKey.startsWith('ws:') ? topicKey : owner, deps.resolveWorkId);
       deps.proactive.scheduleWakeup({ ...i, topicKey, wakeAtIso });
       return { ok: true, topicKey, wakeAtIso };
     },
@@ -253,46 +265,14 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       },
       actionList: async (query) => deps.actionGuard!.list(query),
     } : {}),
-    ...(deps.monitorRepo
-      ? {
-          monitorListPlans: async ({ slug }) => ({ plans: deps.monitorRepo!.listPlans(slug) }),
-          monitorSavePlan: async (input, ctx) => {
-            if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
-            const origin = scope(ctx);
-            const targetSlug = projectSlug(input.slug);
-            const ownerSlug = origin.startsWith('ws:') ? origin.slice(3) : undefined;
-            if (ownerSlug && workstreamScopeId(targetSlug) !== origin) {
-              throw new Error('只能管理当前工位的监控计划');
-            }
-            if (input.kind === 'l2_script' && !resolveMonitorCommand(input.target)) {
-              throw new Error('巡检脚本路径无效');
-            }
-            if (input.kind === 'builtin_email' && !input.target.startsWith('builtin:email')) {
-              throw new Error('邮箱巡检目标必须以 builtin:email 开头');
-            }
-            return { ok: true, plan: deps.monitorRepo!.upsertPlan({ ...input, slug: targetSlug }, ownerSlug) };
-          },
-        }
-      : {}),
-    ...(deps.subscriptionRepo
-      ? {
-          monitorListSubscriptions: async ({ targetSlug }) => ({ subscriptions: deps.subscriptionRepo!.listSubscriptions(targetSlug) }),
-          monitorSaveSubscription: async (input, ctx) => {
-            if (!ctx?.taskId || ctx.lane !== 'task') throw new Error('Task required');
-            const origin = scope(ctx);
-            const targetSlug = projectSlug(input.targetSlug);
-            const ownerSlug = origin.startsWith('ws:') ? origin.slice(3) : undefined;
-            if (ownerSlug && workstreamScopeId(targetSlug) !== origin) {
-              throw new Error('只能管理当前工位的事件订阅');
-            }
-            return { ok: true, subscription: deps.subscriptionRepo!.upsertSubscription({ ...input, targetSlug }, ownerSlug) };
-          },
-        }
-      : {}),
+    ...createCoordinatorMonitoringHandlers(deps, scope),
     ...(memoryTools ?? {}),
     ...(deps.discoveryRepo ? createDiscoveryToolHandlers(deps.discoveryRepo, scope, deps.discoveryFeedback) : {}),
-    createWorkstream: async input => {
+    createWorkstream: async (input, ctx) => {
+      coordinatorOnly(ctx);
+      if (input.autonomy === 'full') throw new Error('完全自治仅可由用户在管理台明确启用');
       if (!input.goal?.trim() || !input.slug?.trim()) throw new Error('工位标识和目标不能为空');
+      enforceCoordinatorPolicy(deps.checkCoordinatorPolicy,{scopeId:scope(ctx),rule:'memory',toolName:'kith_workstream_create',rawInput:input},workstreamScopeId(projectSlug(input.slug)),deps.resolveWorkId);
       return deps.workstreams.createWorkstream({ ...input, autonomy: input.autonomy ?? 'draft' });
     },
     ...(deps.missionHandlers ?? {}),

@@ -1,4 +1,5 @@
 import fs from 'node:fs'; import path from 'node:path';
+import { isLiveWorkstreamSlice } from './runtime/workstreams/workstream-task-contract.js';
 import { fileURLToPath } from 'node:url';
 import { startBackgroundJobs } from './runtime/background-jobs.js';
 import { BrowserSessionCoordinator } from './adapters/browser/browser-session-coordinator.js';
@@ -66,7 +67,6 @@ import { TaskStoreService } from './runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from './runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from './runtime/workstreams/workstream-runtime.js';
 import { WorkstreamService } from './runtime/workstreams/workstream-service.js';
-
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_DIR = process.env.KITH_WORKSPACE_DIR ? path.resolve(process.env.KITH_WORKSPACE_DIR) : path.join(ROOT_DIR, 'workspace');
 const WEB_DIR = path.join(ROOT_DIR, 'web');
@@ -135,19 +135,22 @@ async function bootstrap(): Promise<void> {
   const localPolicy = memoryService.constraintGuard;
   if (!localPolicy) throw new Error('Local execution policy store is required');
   const recordChatNotice = createChatNoticeRecorder(storage.messages, s => invalidateChatScope?.(s));
-  const approvalGate = new TaskApprovalGate(
+  const approvalGate: TaskApprovalGate = new TaskApprovalGate(
     storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath,
     { getNotices: () => settings.get().approvalNotices,
       journal: storage.journal, lookup: id => storage.actions.getById(id),
       autonomy: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
       workstreamStatus: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.status,
       senderIdentity: selector => emailService.senderIdentity(selector), mailMandates: storage.mailMandates, recordChatNotice, resolveWorkId,
-      checkMemoryConstraint: i => localPolicy.checkAction(i) },
+      checkMemoryConstraint: i => localPolicy.checkAction(i),
+      isTaskPlanActive: (task): boolean => task.kind === 'workstream-step'
+        ? isLiveWorkstreamSlice(task, workstreams.getWorkContext(parseWorkstreamScopeSlug(task.scopeId) ?? ''))
+        : missions.isActiveTask(task) },
   );
   clearPermissionGrants = () => approvalGate.clearGrants();
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, mailMandates: storage.mailMandates, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
-  const missions = new MissionOrchestrator({ workspaceDir: WORKSPACE_DIR, missionRepo: storage.missions, tasks, cancelTask: (id, caller) => taskLane.cancelTask(id, caller), workstreams: storage.workstreams, messageRepo: storage.messages, proactive, eventBus, schedulerControl: storage.schedulerControl, readArtifact: (p) => storage.maintenance.readArtifact(p), ackTaskDelivery: (id) => storage.tasks.ackDelivery(id), invalidateChatScope: (s) => invalidateChatScope?.(s), ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }) });
+  const missions: MissionOrchestrator = new MissionOrchestrator({ workspaceDir: WORKSPACE_DIR, missionRepo: storage.missions, tasks, cancelTask: (id, caller) => taskLane.cancelTask(id, caller), workstreams: storage.workstreams, messageRepo: storage.messages, proactive, eventBus, schedulerControl: storage.schedulerControl, readArtifact: (p) => storage.maintenance.readArtifact(p), listTaskActions: id => storage.actions.listByTask!(id), verifyArtifact: p => storage.artifacts.inspectArtifact?.(p)?.exists === true, ackTaskDelivery: (id) => storage.tasks.ackDelivery(id), invalidateChatScope: (s) => invalidateChatScope?.(s), ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }) });
   const missionPromotion = new MissionPromotionService({ missionRepo: storage.missions, workstreamRepo: storage.workstreams, workstreams, memory, messageRepo: storage.messages, proactive, eventBus, invalidateChatScope: (s) => invalidateChatScope?.(s) });
   const discovery = new DiscoveryService({
     repo: storage.discovery,
@@ -171,7 +174,7 @@ async function bootstrap(): Promise<void> {
       memoryServiceClient: memoryService.client, memoryDelegation: memoryService.delegationManager, resolveWorkId,
       getActiveTurnMessageId: () => getActiveTurnMessageId(), getActiveTurnMemoryLineage: () => chatLane.getActiveTurnMemoryLineage(), isMemoryServiceEnabled: () => memoryService.enabled,
       missionHandlers: createMissionToolHandlers(missions, missionPromotion, (ctx) => ctx?.taskId ? (tasks.inspectTask(ctx.taskId)?.scopeId ?? 'main') : workstreams ? (chatContext.getActiveWorkstreamSlug() ? `ws:${chatContext.getActiveWorkstreamSlug()}` : 'main') : 'main'),
-      authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
+      checkCoordinatorPolicy: i => localPolicy.checkAction(i), authorizeToolCall: (id, name, input) => approvalGate.authorizeToolCall(id, name, input), getTaskSignal: (id) => approvalGate.getTaskSignal(id),
     }),
     { workspaceDir: WORKSPACE_DIR, localTools, browser: browserLauncher, notifier, proxyUrl: () => settings.get().network.proxyUrl, run: (id, tool, input, fn) => approvalGate.runTaskTool(id, tool, input, fn) },
   );
@@ -199,7 +202,6 @@ async function bootstrap(): Promise<void> {
   });
   invalidateChatScope = (s) => chatLane.invalidateScope(s); isChatBusy = () => chatLane.getStatus().busy;
   getActiveTurnMessageId = () => chatLane.getActiveTurnMessageId();
-
   const loginResume = new LoginResumeCoordinator({ eventBus, wasLoginHandled: (id) => workstreamRuntime.wasLoginHandled(id),
     hasLoginWaiter: (site, scope) => workstreamRuntime.hasLoginWaiter(site, scope), sendChatMessage: (text, scopeId) => chatLane.sendMessage(text, { scopeId }) });
   loginResume.start();
@@ -235,7 +237,7 @@ async function bootstrap(): Promise<void> {
     inspector: { inspectAuthStatus: (cfg, home) => inspectAuthStatus(cfg, secrets.modelKeys, undefined, home), probeUpstreamNetwork },
     onSecretChanged: (key) => { if (key === (settings.get().im.qqBot?.appSecretName || 'QQBOT_APP_SECRET')) void qqBotChannel.reload(); loginPrompts.syncSecretSaved(key); },
   });
-  const taskLane = new TaskLaneManager({
+  const taskLane: TaskLaneManager = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
     actionRepo: storage.actions, scheduleRepo: storage.schedule,
     schedulerControl: storage.schedulerControl, onResume: () => { workstreamRuntime.resumeScheduling(); try { missions.reconcileOnStartup(); } catch {} },

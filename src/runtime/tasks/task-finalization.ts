@@ -35,7 +35,7 @@ export async function persistOutcome(
 ): Promise<TaskReceipt | null> {
   const receipt: TaskReceipt = {
     taskId: task.id, scopeId: task.scopeId, status: outcome.ok ? 'done' : 'failed',
-    platformIssues: outcome.platformIssues, execution: outcome.execution,
+    platformIssues: outcome.platformIssues, execution: outcome.execution, reportedOutcome: outcome.reportedOutcome,
     summary: redactSecrets(outcome.summary).slice(0, 600), artifactPath: outcome.artifactPath,
     finishedAt: new Date().toISOString(),
   };

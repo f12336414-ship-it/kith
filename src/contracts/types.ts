@@ -42,7 +42,13 @@ export interface PlatformStep {
   detail: string;
 }
 
+/** Host-parsed worker observation, not a verified business outcome or plan instruction. */
+export type TaskExecutionReport =
+  | { status: 'completed' | 'incomplete'; summary: string }
+  | { status: 'blocked'; summary: string; blocker: string };
+
 export interface TaskReceipt {
+  reportedOutcome?: TaskExecutionReport;
   execution?: ModelPin;
   platformIssues?: PlatformStep[];
   scopeId?: string;

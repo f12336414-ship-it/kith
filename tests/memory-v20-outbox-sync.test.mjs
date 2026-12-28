@@ -313,7 +313,8 @@ test('workstreams.work_id persists across content updates and mission hooks enqu
         targetSlug: 'growth', dependsOn: [], status: 'pending', attempt: 0, maxRetries: 2, outputArtifacts: [], createdAt: now, updatedAt: now,
       }]
     );
-    store.missions.bindNodeTaskInTx('node_1', 1, makeTask({ id: 'task_m1', scopeId: 'ws:growth', idempotencyKey: 'idem_m1', createdAt: now, updatedAt: now }));
+    store.missions.bindNodeTaskInTx('node_1', 1, makeTask({ id: 'task_m1', kind:'mission-step', originKind:'mission', capabilityCeiling:{origin:'mission',autonomy:'manual',missionId:'mis_1',missionNodeId:'node_1',delegationDepth:1}, scopeId: 'ws:growth', idempotencyKey: 'mis:mis_1:n1:a1', createdAt: now, updatedAt: now }));
+    store.tasks.finish({taskId:'task_m1',scopeId:'ws:growth',status:'done',summary:'Draft complete',finishedAt:now});
     store.missions.settleNodeAttempt({ nodeId: 'node_1', expectedTaskId: 'task_m1', status: 'done', outputSummary: 'Draft complete' });
     store.missions.updateMissionStatus('mis_1', 'done', { summary: 'All done' });
 

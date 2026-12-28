@@ -1962,7 +1962,7 @@ async function check14P0MultiLevelNesting() {
     });
 
     // Case A: Main -> A (canDelegate=false) -> B MUST fail closed (never bypass A to Main!)
-    const taskA1 = (await tools.dispatchTask({ kind: 'research', project: 'alpha', title: 'C14 A1', payload: { project: 'alpha' } })).task;
+    const taskA1 = (await tools.dispatchTask({ kind: 'research', project: 'alpha', title: 'C14 A1', payload: { project: 'alpha' } }, {lane:'chat'})).task;
     const attA1 = await attachTaskMemoryDelegation({ memoryDelegation: wiring.delegationManager, resolveWorkId: (s) => `ws:${s}`, engine: { name: 'worker' } }, taskA1, { project: 'alpha' }, []);
     assert.equal(attA1.lease?.active, true);
     assert.equal(attA1.lease?.canDelegate, false);

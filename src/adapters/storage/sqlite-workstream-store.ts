@@ -159,13 +159,17 @@ export class SqliteWorkstreamStore implements WorkstreamRepo {
   runSummary(slug: string) {
     const scope = workstreamScopeId(slug);
     const counts = this.db.prepare(`SELECT count(*) AS total,
+      count(*) FILTER (WHERE kind = 'workstream-step') AS goal_total,
+      count(*) FILTER (WHERE kind = 'workstream-step' AND status = 'done' AND receipt_json IS NOT NULL
+        AND json_extract(receipt_json, '$.status') = 'done'
+        AND COALESCE(json_extract(receipt_json, '$.reportedOutcome.status'), 'completed') = 'completed') AS goal_completed,
       count(*) FILTER (WHERE status IN ('queued','running','waiting_approval','needs_human_check')) AS active,
       count(*) FILTER (WHERE status IN ('queued','running')) AS running,
       count(*) FILTER (WHERE status = 'failed') AS failed FROM tasks WHERE scope_id = ? AND kind != 'system-sandbox'`).get(scope)!;
     const paths = this.db.prepare(`SELECT json_extract(receipt_json, '$.artifactPath') AS path FROM tasks
       WHERE scope_id = ? AND kind != 'system-sandbox' AND path IS NOT NULL ORDER BY updated_at DESC, rowid DESC LIMIT 30`).all(scope);
     return {
-      total: Number(counts.total), failed: Number(counts.failed), active: Number(counts.active), running: Boolean(counts.running),
+      total: Number(counts.total), goalTotal: Number(counts.goal_total), goalCompleted: Number(counts.goal_completed), failed: Number(counts.failed), active: Number(counts.active), running: Boolean(counts.running),
       recent: this.recentRuns(slug, 15), artifactPaths: paths.map(row => String(row.path)),
     };
   }

@@ -71,16 +71,16 @@ export function isPathAllowedWithinRoots(
   });
 }
 
-// A runner can read project files, but only the workstream service can write them.
-export function managesWorkstreams(
+// Runners may read permitted files, but only host control services write control data.
+export function managesControlData(
   target: string, base: string, workspace: string, canonicalize?: (file: string) => string
 ): boolean {
-  const projects = path.resolve(workspace, 'memory', 'projects');
+  const protectedRoots = [path.resolve(workspace, 'memory', 'projects'), path.resolve(workspace, 'config')];
   const resolved = path.resolve(base, target);
   const overlaps = (file: string, root: string) => isInsideRoot(file, root, false) || isInsideRoot(root, file, false);
-  if (overlaps(resolved, projects)) return true;
+  if (protectedRoots.some(root => overlaps(resolved, root))) return true;
   if (!canonicalize) return false;
-  try { return overlaps(canonicalize(resolved), canonicalize(projects)); }
+  try { return protectedRoots.some(root => overlaps(canonicalize(resolved), canonicalize(root))); }
   catch { return false; } // isPathAllowedWithinRoots rejects unresolved paths.
 }
 
@@ -110,7 +110,7 @@ export function resolveSafeSandboxWorkDir(
     throw new Error(`Sandbox workDir must stay inside a subdirectory of workspace: ${raw ?? fallbackSubdir}`);
   }
   const topSeg = rel.split(/[\\/]/)[0]?.toLowerCase() ?? '';
-  if (!topSeg || FORBIDDEN_WORKSPACE_ROOTS.has(topSeg) || SENSITIVE_PATH_RE.test(rel)) {
+  if (!topSeg || topSeg === 'memory' || FORBIDDEN_WORKSPACE_ROOTS.has(topSeg) || SENSITIVE_PATH_RE.test(rel)) {
     throw new Error(`Sandbox workDir cannot mount sensitive workspace folder '${topSeg || '/'}'.`);
   }
   return target;

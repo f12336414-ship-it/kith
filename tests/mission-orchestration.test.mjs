@@ -70,6 +70,9 @@ function createHarness(ws) {
     proactive,
     eventBus: bus,
     schedulerControl: store.schedulerControl,
+    listTaskActions: id => store.actions.listByTask(id),
+    readArtifact: p => store.artifacts.readArtifact(p),
+    verifyArtifact: p => store.artifacts.inspectArtifact(p)?.exists===true,
     ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }),
   });
   const promotion = new MissionPromotionService({
@@ -97,6 +100,7 @@ function createHarness(ws) {
   coordinator.start();
 
   const finishTask = (taskId, status, summary, artifactPath) => {
+    if (artifactPath) {fs.mkdirSync(path.dirname(path.join(ws,artifactPath)),{recursive:true});fs.writeFileSync(path.join(ws,artifactPath),summary);}
     const receipt = { taskId, scopeId: store.tasks.getById(taskId).scopeId, status, summary, artifactPath, finishedAt: new Date().toISOString() };
     store.tasks.finish(receipt, summary);
     bus.emit('task.completed', { receipt, rawOutput: summary });
@@ -262,6 +266,8 @@ test('Scheme A: formal workstream can summon 1-hop temp worker, but temp worker 
         payload: { objective: '调研工具并写脚本' },
       }, undefined, { origin: 'user_workstream' });
 
+      h.store.tasks.updateStatus(wsTask.id,'running');
+      const beforePlans=h.missions.listMissions().length;
       const summoned = h.missions.summonTempWorker({
         title: '调研并发模型框架',
         tempRole: 'framework-researcher',
@@ -269,6 +275,14 @@ test('Scheme A: formal workstream can summon 1-hop temp worker, but temp worker 
       }, wsTask.id);
       assert.equal(summoned.ok, true);
       assert.ok(summoned.taskId);
+      const helper=h.store.tasks.getById(summoned.taskId);
+      assert.equal(helper.parentTaskId,wsTask.id);
+      assert.equal(helper.capabilityCeiling.parentTaskId,wsTask.id);
+      assert.equal(helper.capabilityCeiling.missionId,undefined);
+      assert.equal(h.missions.listMissions().length,beforePlans);
+      assert.equal(h.missions.isActiveTask(helper),true);
+      h.store.tasks.updateStatus(wsTask.id,'cancelled');
+      assert.equal(h.missions.isActiveTask(helper),false);
 
       assert.throws(() => h.missions.summonTempWorker({
         title: '套娃',
@@ -606,7 +620,7 @@ test('Regression P0-3, P1-1, P1-2: partial cancel converges, paused needs_human_
       });
       h.finishTask(m3.nodes.find((n) => n.nodeKey === 'u1').taskId, 'failed', 'u1 failed');
       const u2Id = m3.nodes.find((n) => n.nodeKey === 'u2').id;
-      h.store.missions.settleNodeAttempt({ nodeId: u2Id, status: 'failed', errorMessage: 'synthetic' });
+      h.store.missions.markNodeDispatchFailed(u2Id,'synthetic');
       assert.throws(() => h.missions.retryNode(m3.mission.id, u2Id), /上游依赖未完成/);
 
       // Scheduler stopped blocks createMission / retryNode
@@ -758,7 +772,7 @@ test('Regression Sec P1-1, P1-2, P1-3 & P2-1: step type validation, web route re
   const scopedArts = extractMissionArtifacts(
     { taskId: 't1', status: 'done', summary: 'ok', artifactPath: 'artifacts/missions/mis_ok/s1/../../secrets.env', finishedAt: new Date().toISOString() },
     'See artifacts/missions/mis_ok/s1/report.md and artifacts/missions/mis_other/s1/leak.md and artifacts/missions/mis_ok/../secrets.env',
-    'mis_ok',
+    'mis_ok', 's1', candidate=>candidate==='artifacts/missions/mis_ok/s1/report.md',
   );
   assert.deepEqual(scopedArts, ['artifacts/missions/mis_ok/s1/report.md']);
 
@@ -790,25 +804,156 @@ test('Regression Sec P1-1, P1-2, P1-3 & P2-1: step type validation, web route re
   assert.equal(capturedLimit, 30);
 
   await assert.rejects(() => routes.handle({
-    method: 'POST',
+    method: 'POST', ownerSessionKey: 'verified-test-owner',
     url: new URL('http://127.0.0.1/api/missions/mis_1/cancel'),
     readJson: async () => { throw new HttpError(415, 'Content-Type must be application/json.'); },
     sendJson: () => {},
   }), (err) => err instanceof HttpError && err.statusCode === 415);
 
   await assert.rejects(() => routes.handle({
-    method: 'POST',
+    method: 'POST', ownerSessionKey: 'verified-test-owner',
     url: new URL('http://127.0.0.1/api/missions/mis_1/nodes/mnd_1/retry'),
     readJson: async () => { throw new HttpError(415, 'Content-Type must be application/json.'); },
     sendJson: () => {},
   }), (err) => err instanceof HttpError && err.statusCode === 415);
 
   await routes.handle({
-    method: 'POST',
+    method: 'POST', ownerSessionKey: 'verified-test-owner',
     url: new URL('http://127.0.0.1/api/missions/temp-roles/r1/promote'),
     readJson: async () => ({ title: 'Role 1', goal: 'Goal 1', platforms: ['juejin', 'csdn'] }),
     sendJson: (s) => { statusOut = s; },
   });
   assert.equal(statusOut, 200);
   assert.deepEqual(capturedPromote.platforms, ['juejin', 'csdn']);
+});
+
+
+test('revision: durable plan criteria, receipt evidence, real artifacts, review pause and safe retry', async()=>{
+  await withTempWs(async ws=>{
+    const h=createHarness(ws);
+    try {
+      const base=()=>({title:'Finite Plan',goal:'Evaluate locally',steps:[
+        {nodeKey:'source',title:'Source',objective:'Read inputs',workerType:'temp',tempRole:'reader',acceptanceCriteria:['Produce report','Report failures']},
+        {nodeKey:'next',title:'Next',objective:'Consume report',workerType:'temp',tempRole:'reader',dependsOn:['source']},
+      ]});
+      assert.throws(()=>validateMissionPlan({...base(),steps:[{...base().steps[0],acceptanceCriteria:['']}] }),/acceptanceCriteria/);
+      assert.throws(()=>validateMissionPlan({...base(),steps:[{...base().steps[0],acceptanceCriteria:Array(7).fill('a')}] }),/acceptanceCriteria/);
+      let plan=h.missions.createMission(base()), node=plan.nodes.find(n=>n.nodeKey==='source');
+      assert.deepEqual(node.acceptanceCriteria,['Produce report','Report failures']);
+      const task=h.store.tasks.getById(node.taskId);
+      assert.deepEqual(JSON.parse(task.payloadJson).acceptanceCriteria,node.acceptanceCriteria);
+      assert.equal(h.missions.isActiveTask(task),true);
+      const claimed=`artifacts/missions/${plan.mission.id}/source/claimed.md`;
+      const actual=`artifacts/missions/${plan.mission.id}/source/actual.md`;
+      fs.writeFileSync(path.join(ws,actual),'real deliverable');
+      h.finishTask(task.id,'done',`Worker mentions ${claimed} and ${actual}`);
+      plan=h.missions.getMissionDetail(plan.mission.id);
+      node=plan.nodes.find(n=>n.nodeKey==='source');
+      assert.equal(node.status,'done');
+      assert.deepEqual(node.outputArtifacts,[actual]);
+      const downstream=plan.nodes.find(n=>n.nodeKey==='next');
+      assert.deepEqual(JSON.parse(h.store.tasks.getById(downstream.taskId).payloadJson).upstreamDeliverables[0].artifacts,[actual]);
+      assert.equal(h.missions.isActiveTask(task),false,'stale finished binding denied');
+
+      // A requeued legacy task with live side-effect evidence may not start again under the same binding.
+      const replay = h.missions.createMission(base());
+      const replayNode = replay.nodes.find(n=>n.nodeKey==='source'), queued = h.store.tasks.getById(replayNode.taskId);
+      assert.equal(queued.status,'queued');
+      assert.equal(h.store.actions.reserve({id:'act_'+queued.id,taskId:queued.id,scopeId:queued.scopeId,platform:'x',account:'synthetic',actionType:'publish',contentHash:queued.id}).allowed,true);
+      assert.equal(h.missions.isActiveTask(queued),false);
+      h.missions.reconcileOnStartup();
+      assert.equal(h.missions.getMissionDetail(replay.mission.id).mission.status,'paused');
+      assert.equal(h.missions.getMissionDetail(replay.mission.id).nodes.find(n=>n.id===replayNode.id).status,'needs_review');
+
+      // Terminal status alone cannot invent completion. A missing bound task remains review, no auto replay.
+      for (const mode of ['missing','missing-receipt','platform-issue','artifact-missing','effect','reserved','uncertain','confirmed']) {
+        const created=h.missions.createMission(base());
+        const first=created.nodes.find(n=>n.nodeKey==='source'), t=h.store.tasks.getById(first.taskId);
+        if(mode==='missing'){
+          const db=new DatabaseSync(path.join(ws,'kith.db'));
+          try{db.prepare('DELETE FROM tasks WHERE id=?').run(t.id);}finally{db.close();}
+          h.missions.reconcileOnStartup();
+        }else if(mode==='missing-receipt'){
+          h.store.tasks.updateStatus(t.id,'done');
+          h.missions.reconcileOnStartup();
+        }else{
+          if(mode==='effect') h.store.tasks.markSideEffect(t.id);
+          if(['reserved','uncertain','confirmed'].includes(mode)){
+            const id='act_'+t.id;
+            assert.equal(h.store.actions.reserve({id,taskId:t.id,scopeId:t.scopeId,platform:'x',account:'synthetic',actionType:'publish',contentHash:'synthetic-'+t.id}).allowed,true);
+            if(mode!=='reserved') assert.equal(h.store.actions.finish({actionId:id,status:mode,note:'synthetic'},{taskId:t.id,scopeId:t.scopeId},'reserved','runtime')?.status,mode);
+          }
+          const receipt={taskId:t.id,scopeId:t.scopeId,finishedAt:new Date().toISOString(),summary:'synthetic terminal',
+            status:mode==='platform-issue'||mode==='artifact-missing'||mode==='reserved'?'done':'failed',
+            ...(mode==='platform-issue'?{platformIssues:[{platform:'x',status:'failed',detail:'synthetic failure'}]}:{}),
+            ...(mode==='artifact-missing'?{artifactPath:`artifacts/missions/${created.mission.id}/source/fake.md`}:{})};
+          h.store.tasks.finish(receipt,receipt.summary);h.bus.emit('task.completed',{receipt,rawOutput:receipt.summary});
+        }
+        const current=h.missions.getMissionDetail(created.mission.id), paused=current.nodes.find(n=>n.nodeKey==='source');
+        assert.equal(current.mission.status,'paused',mode);
+        assert.equal(paused.status,'needs_review',mode);
+        assert.equal(paused.attempt,1,mode);
+        assert.equal(current.nodes.find(n=>n.nodeKey==='next').status,'pending',mode);
+        h.missions.reconcileOnStartup();
+        assert.equal(h.missions.getMissionDetail(created.mission.id).mission.status,'paused',mode);
+        assert.equal(h.missions.isActiveTask(t),false,mode);
+        if(!['platform-issue','artifact-missing'].includes(mode)){
+          assert.throws(()=>h.missions.retryNode(created.mission.id,first.id),/禁止重跑|重跑安全/,mode);
+        }
+      }
+    }finally{h.coordinator.dispose();h.store.close();}
+  });
+});
+
+test('explicit worker incomplete/blocked outcomes override done receipts and verified artifacts',async()=>{
+  await withTempWs(async ws=>{
+    const h=createHarness(ws);
+    try{
+      for(const [outcome,effect] of [['incomplete',false],['blocked',true]]){
+        const plan=h.missions.createMission({title:'Verify outcome',goal:'Generate report',steps:[
+          {nodeKey:'source',title:'Source',objective:'Read inputs',workerType:'temp',tempRole:'reader'},
+          {nodeKey:'next',title:'Next',objective:'Consume result',workerType:'temp',tempRole:'reader',dependsOn:['source']}
+        ]});
+        const node=plan.nodes.find(n=>n.nodeKey==='source'), task=h.store.tasks.getById(node.taskId);
+        const artifactPath=`artifacts/missions/${plan.mission.id}/source/partial.md`;
+        fs.writeFileSync(path.join(ws,artifactPath),'Partial real result');
+        if(effect)h.store.tasks.markSideEffect(task.id);
+        const receipt={taskId:task.id,scopeId:task.scopeId,status:'done',summary:'Worker stopped normally',
+          finishedAt:new Date().toISOString(),artifactPath,reportedOutcome:{status:outcome,summary:'Missing source',...(outcome==='blocked'?{blocker:'Missing source'}:{})}};
+        h.store.tasks.finish(receipt,receipt.summary);
+        assert.deepEqual(h.store.tasks.getById(task.id).receipt.reportedOutcome,receipt.reportedOutcome);
+        assert.throws(()=>h.store.missions.settleNodeAttempt({nodeId:node.id,expectedTaskId:task.id,status:'done',outputArtifacts:[artifactPath]}),/not safe for settlement/);
+        h.bus.emit('task.completed',{receipt,rawOutput:artifactPath});
+        const paused=h.missions.getMissionDetail(plan.mission.id);
+        assert.equal(paused.mission.status,'paused');
+        assert.equal(paused.nodes.find(n=>n.nodeKey==='source').status,'needs_review');
+        assert.match(paused.nodes.find(n=>n.nodeKey==='source').errorMessage,/Missing source/);
+        assert.equal(paused.nodes.find(n=>n.nodeKey==='next').status,'pending');
+        h.missions.reconcileOnStartup();
+        assert.equal(h.missions.getMissionDetail(plan.mission.id).nodes.find(n=>n.nodeKey==='source').status,'needs_review');
+        if(effect) assert.throws(()=>h.missions.retryNode(plan.mission.id,node.id),/禁止重跑/);
+        else assert.equal(h.missions.retryNode(plan.mission.id,node.id).nodes.find(n=>n.nodeKey==='source').attempt,2);
+      }
+    }finally{h.coordinator.dispose();h.store.close();}
+  });
+});
+
+test('v30 actually upgrades an existing mission with default acceptance criteria without rewriting it',async()=>{
+  await withTempWs(async ws=>{
+    const file=path.join(ws,'kith.db'), old=new DatabaseSync(file);
+    runSqliteMigrations(old,{projectSlug},29);
+    const now=new Date().toISOString();
+    old.prepare("INSERT INTO missions(id,title,goal,origin_scope_id,status,max_nodes,max_retries,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)")
+      .run('mis_legacy','Old plan','Old goal','main','active',8,2,now,now);
+    old.prepare("INSERT INTO mission_nodes(id,mission_id,node_key,title,objective,worker_type,temp_role,depends_on_json,status,attempt,max_retries,output_artifacts_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run('node_old','mis_legacy','one','Old node','Existing objective','temp','reader','[]','pending',0,2,'[]',now,now);
+    old.close();
+    const storage=createSqliteStorage(file,ws,{projectSlug});
+    try{
+      assert.ok(storage.getSchemaVersion()>=30);
+      const detail=storage.missions.getMissionDetail('mis_legacy');
+      assert.equal(detail.nodes[0].objective,'Existing objective');
+      assert.deepEqual(detail.nodes[0].acceptanceCriteria,['提交本步骤产物/结果，并如实说明未验收事项']);
+    }finally{storage.close();}
+  });
 });

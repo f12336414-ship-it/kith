@@ -1,3 +1,4 @@
+import {isLiveWorkstreamSlice} from '../dist/runtime/workstreams/workstream-task-contract.js';
 import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -300,7 +301,7 @@ test('Bug 3a: Monotonic runIndex triggers Harness2 cleanBaseline on 10th/20th ru
 
     const seenRuns = [];
     const locks = new ResourceLockManager(env.store.locks);
-    const gate = new TaskApprovalGate(env.store.tasks, env.store.approvals, locks, { async notify() {} }, env.bus, ws,undefined,{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:env.store.localConstraints}).checkAction(i)});
+    const gate = new TaskApprovalGate(env.store.tasks, env.store.approvals, locks, { async notify() {} }, env.bus, ws,undefined,{isTaskPlanActive:t=>isLiveWorkstreamSlice(t,env.workstreams.getWorkContext(t.scopeId?.slice(3)||'')),checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:env.store.localConstraints}).checkAction(i)});
     const manager = new TaskLaneManager({
       workspaceDir: ws, taskRepo: env.store.tasks, approvalRepo: env.store.approvals, locks, approvalGate: gate,
       engine: {
@@ -311,7 +312,7 @@ test('Bug 3a: Monotonic runIndex triggers Harness2 cleanBaseline on 10th/20th ru
             async setEffort() { return 'low'; },
             async prompt(text) {
               seenRuns.push({ hasCleanMarker: text.includes('[Clean Baseline Run]'), hasPlaybook: text.includes('Playbook hook') });
-              return { text: 'ok\n```kith-next\n{"action":"wait","waitFor":"monitor","reason":"ok"}\n```', stopReason: 'end_turn', toolCalls: 0, durationMs: 2 };
+              return { text: 'ok', stopReason: 'end_turn', toolCalls: 0, durationMs: 2 };
             },
             async cancel() {},
             async close() {},
@@ -332,7 +333,7 @@ test('Bug 3a: Monotonic runIndex triggers Harness2 cleanBaseline on 10th/20th ru
         const doneP = new Promise((resolve) => {
           const off = env.bus.on('task.completed', (ev) => { off(); resolve(ev); });
         });
-        const trig = env.runtime.triggerStep('social-ops', { source: 'user', summary: `Run ${i}` });
+        const trig = env.runtime.triggerStep('social-ops', { source: 'user', actor:'user', summary: `Run ${i}` });
         assert.equal(trig.accepted, true);
         assert.equal(JSON.parse(trig.task.payloadJson).runIndex, i);
         await doneP;
@@ -441,6 +442,8 @@ test('Finding 2a & 2b: Atomic step settlement rolls back on enqueue failure and 
     const env = makeWorkstreamEnv(ws, { retryBaseMs: 10 });
     env.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: CSDN\n---\n# Blog');
     env.workstreams.syncAllFromMemory();
+    env.store.monitors.upsertPlan({slug:'blog-ops',name:'Configured comment listener',platform:'csdn',kind:'scheduled_task',
+      target:'periodic',eventType:'comment.new',intervalSec:3600,nextRunAt:'2099-01-01T00:00:00.000Z'});
     const coordinator = new TaskCompletionCoordinator({
       eventBus: env.bus,
       outbox: env.store.tasks,

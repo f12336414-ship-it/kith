@@ -1,3 +1,4 @@
+import {taskExecutionSlice} from '../dist/runtime/workstreams/workstream-task-contract.js';
 import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -64,14 +65,14 @@ function createFullHarness(ws, opts = {}) {
     monitors: store.monitors, subscriptions: store.subscriptions, events: store.events, proactive,
     schedule: store.schedule, proactiveRepo: store.proactive, messageRepo: store.messages,
     sandbox: { name: 'noop', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
-    eventBus: bus, retryBaseMs: opts.retryBaseMs ?? 25, halfOpenDelayMs: 60_000, defaultWakeFallbackMs: 4 * 3600_000,
+    eventBus: bus, retryBaseMs: opts.retryBaseMs ?? 25, halfOpenDelayMs: 60_000,
   });
   rtRef = runtime;
   runtime.start();
 
   const calls = [];
   const taskLane = new TaskLaneManager({
-      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
+      permissionServices:{isTaskPlanActive:task=>{const slice=taskExecutionSlice(task);const live=workstreams.getWorkContext(task.scopeId?.slice(3)||'');return Boolean(slice&&live&&slice.goalId===task.scopeId&&(JSON.parse(task.payloadJson).recoveryMode==='reconcile_readonly'||!slice.planBodyRevision||live.bodyRevision===slice.planBodyRevision));},checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
     workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks,
     actionRepo: store.actions, scheduleRepo: store.schedule, schedulerControl: store.schedulerControl,
     onResume: () => runtime.resumeScheduling(),
@@ -143,7 +144,7 @@ function seedInterruptedTask(store, { id, slug, title, reason = 'crash_interrupt
   return store.tasks.getById(task.id);
 }
 
-test('Batch 1 (P0): reconcile_readonly continue/ask_user/wait/done without trusted evidence NEVER clears root or escalates to writable', async () => {
+test('Batch 1 (P0): reconcile_readonly bounded coordinator retry keeps original root and ignores worker-supplied next goal', async () => {
   await withTempDir(async (ws) => {
     const h = createFullHarness(ws, {
       onPrompt: async ({ idx }) => {
@@ -165,10 +166,12 @@ test('Batch 1 (P0): reconcile_readonly continue/ask_user/wait/done without trust
 
       h.runtime.recoverInterruptedOnStartup();
       h.taskLane.kick();
-      await until(() => h.calls.length === 2, 4000, 'both read-only verification turns must execute');
-      await until(() => h.workstreams.getWorkstream('auto-pub').waitFor === 'user', 4000, 'waitFor=user after ask_user');
+      await until(() => h.calls.length === 2, 4000, 'two bounded read-only verification turns execute');
+      await until(() => h.workstreams.getWorkstream('auto-pub').waitFor === 'user', 4000, 'verification still awaits human evidence');
+      await delay(80);assert.equal(h.calls.length,2);
+      assert.notEqual(h.calls[1].payload.objective,'继续只读核对线上状态','worker nextGoal is not authoritative');
 
-      // Assert Round 1 AND Round 2 were strictly read-only!
+      // Both coordinator-owned verification slices remain strictly read-only.
       for (const c of h.calls) {
         assert.equal(c.payload.recoveryMode, 'reconcile_readonly');
         assert.equal(c.payload.autonomy, 'manual');
@@ -229,10 +232,8 @@ test('Batch 1 (P0): partial two-platform verification keeps root needs_human_che
       const m = h.runtime.triggerStep('multi-pub', { source: 'user', actor: 'user', summary: '' });
       assert.equal(m.accepted, true);
       assert.equal(m.task.sideEffect, false);
-      h.store.tasks.claim(m.task);
-      const r1 = { taskId: m.task.id, scopeId: 'ws:multi-pub', status: 'done', summary: 'checked', finishedAt: new Date().toISOString() };
-      h.store.tasks.finish(r1);
-      h.runtime.onTaskCompleted(m.task, r1);
+      await until(()=>h.store.tasks.getById(m.task.id).status==='done',4000,'real read-only worker completed');
+      assert.equal(h.calls[0].task.capabilityCeiling?.readOnly,true);
       assert.equal(h.store.tasks.getById(orig.id).status, 'needs_human_check', 'model_reconcile alone cannot settle root');
 
       // Explicit user confirmation settles root cleanly.

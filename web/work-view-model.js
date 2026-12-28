@@ -103,29 +103,7 @@ export function isWorkstreamRunning(ws) {
 }
 
 /**
- * Compute consistent desk subtitle and timestamp shared by full renders and live SSE events.
- * @param {Partial<WorkstreamRecord> | null | undefined} ws
- * @param {Partial<WorkstreamDetailRecord> | null | undefined} [detail]
- * @returns {{ text: string; at: string }}
- */
-export function computeDeskSubText(ws, detail = null) {
-  const running = isWorkstreamRunning(ws);
-  const wsLive = ws?.latestActivity || null;
-  const detLive = detail?.activity?.[0] || null;
-  const live = wsLive && detLive
-    ? ((detLive.at || '') > (wsLive.at || '') ? detLive : wsLive)
-    : (wsLive || detLive);
-  const liveSummary = cleanSummaryText(live?.summary);
-  const diagTitle = cleanSummaryText(ws?.diagnosis?.title);
-  const waitReason = cleanSummaryText(ws?.waitReason);
-  if (running) {
-    return { text: liveSummary || waitReason || '执行中', at: live?.at || ws?.updatedAt || '' };
-  }
-  return { text: diagTitle || liveSummary || waitReason || '空闲待命中', at: live?.at || ws?.updatedAt || '' };
-}
-
-/**
- * Derive a single consistent view-model for both desk card and inspector pane.
+ * Derive a single consistent view-model for the technical inspector pane.
  * Enforces running-state invariants, CTA mutual-exclusion guardrails, and unified terminology.
  *
  * @param {Partial<WorkstreamRecord> | null | undefined} ws
@@ -300,7 +278,6 @@ export function deriveWorkstreamViewModel(ws, detail = null) {
     return { ...p, status, label, tip, actions };
   });
 
-  const sub = computeDeskSubText(ws, detail);
   return {
     slug: ws?.slug || '',
     title: ws?.title || '',
@@ -316,8 +293,6 @@ export function deriveWorkstreamViewModel(ws, detail = null) {
     },
     banner,
     platforms,
-    deskSubText: sub.text,
-    deskSubTimeIso: sub.at,
   };
 }
 

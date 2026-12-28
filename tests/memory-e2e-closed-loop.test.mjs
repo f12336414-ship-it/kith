@@ -192,7 +192,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       getActiveTurnMessageId: () => chatLane.getActiveTurnMessageId(),
       isMemoryServiceEnabled: () => memoryWiring.enabled,
       authorizeToolCall: (taskId, name, input) => approvalGate.authorizeToolCall(taskId, name, input),
-      getTaskSignal: () => undefined,
+      getTaskSignal: id => approvalGate.getTaskSignal(id),
     });
 
     const specs = createInternalToolSpecs(toolHandlers, {
@@ -327,7 +327,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       resourceKeys: [],
       traceEvents: [],
       onLocksReleased: () => {},
-      acceptingTools: true,
+      acceptingTools: true, signal:new AbortController().signal,
     }]]);
     approvalGate.bindActiveTaskLookup((id) => activeMap.get(id));
     const chatMcp = mcpServer.getMcpServerConfig('chat');
