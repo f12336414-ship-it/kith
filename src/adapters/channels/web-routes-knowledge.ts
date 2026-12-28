@@ -157,9 +157,7 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
       }
       if (method === 'GET' && p === '/api/artifacts') {
         const rel = url.searchParams.get('path') ?? '';
-        // This flag is derived only from the authenticated paired session, not a query parameter.
-        const access = { includeDiagnostics: Boolean(ownerSessionKey) };
-        res.setHeader('Cache-Control', 'no-store');
+        const access = { includeDiagnostics: Boolean(ownerSessionKey) }; res.setHeader('Cache-Control', 'no-store');
         if (url.searchParams.get('raw') === '1') {
           const bin = deps.artifacts.readArtifactBinary(rel, access);
           if (!bin) {
@@ -171,7 +169,6 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
           res.setHeader('Content-Type', bin.contentType);
           res.setHeader('Accept-Ranges', 'bytes');
           res.setHeader('X-Content-Type-Options', 'nosniff');
-          res.setHeader('Cache-Control', 'no-store');
           if (typeof rangeHeader === 'string' && rangeHeader.trim()) {
             const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
             const start = match?.[1] ? Number(match[1]) : 0;

@@ -48,10 +48,7 @@ export interface ArtifactInspectResult {
   validMedia: boolean;
   reason?: string;
 }
-
-/** Diagnostic traces are not ordinary user/worker deliverables. Only a trusted host caller may opt in. */
-export interface ArtifactReadOptions { includeDiagnostics?: boolean }
-
+export interface ArtifactReadOptions { includeDiagnostics?: boolean } // Trusted host caller only.
 export interface ArtifactStorePort {
   offloadArtifact(taskOrSessionId: string, filename: string, content: string): string;
   readArtifact(relPath: string, options?: ArtifactReadOptions): string | null;
