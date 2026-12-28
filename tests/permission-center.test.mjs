@@ -425,6 +425,7 @@ test('Global allowAll mode allows every authorizable operation while preserving 
   assert.match(allowAllSummary(true), /已生效/);
   assert.match(allowAllSummary(false), /保存后生效/);
   assert.match(allowAllSummary(true), /系统保护红线始终生效/);
+  assert.match(allowAllSummary(true), /禁止与每次确认（deny\/ask）也会被覆盖/);
   const effective = { decision: 'allow', source: '全部放行', notification: 'push', notificationSource: '系统默认', choices: RULES.unlock.choices };
   const row = { ...target, ...effective, taskId: 't', time: new Date().toISOString(), rules: ['unlock'], rule: 'unlock', before: effective, after: effective, reason: 'r' };
   assert.doesNotMatch(reviewRows({ rows: [row], suggestions: [] }, RULES, new Map(), 5, true), /定位规则/);

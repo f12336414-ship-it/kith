@@ -581,6 +581,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
 
   return {
     render,
+    refreshApprovalsIfOpen:()=>{if(document.getElementById('settings-dialog')?.open&&activeSection==='approvals')permissionCenter?.refresh();},
     refreshIfOpen: () => { if (document.getElementById('settings-dialog')?.open) { if (activeSection === 'approvals') permissionCenter?.refresh(); else void render(); } },
   };
 }

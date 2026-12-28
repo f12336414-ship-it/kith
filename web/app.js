@@ -887,8 +887,12 @@ function bindSseStream(stream) {
     void refreshScopes();
     workView.scheduleRefresh();
   });
-  stream.addEventListener('task.approval_needed', refreshApprovals);
-  stream.addEventListener('task.approval_resolved', refreshApprovals);
+  const refreshApprovalViews = () => {
+    void refreshApprovals();
+    settingsModal.refreshApprovalsIfOpen?.();
+  };
+  stream.addEventListener('task.approval_needed', refreshApprovalViews);
+  stream.addEventListener('task.approval_resolved', refreshApprovalViews);
   stream.addEventListener('memory.updated', () => {
     void Promise.all([refreshMemory(), refreshScopes()]);
     workView.scheduleRefresh();

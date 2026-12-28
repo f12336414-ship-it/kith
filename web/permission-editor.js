@@ -69,7 +69,7 @@ export function ruleCard(key, spec, effective, override, highlight) {
 export function allowAllSummary(active) {
   return `<section class="perm-all-card">
     <div class="perm-all-head"><strong><i class="perm-dot perm-allow"></i>全部允许放行</strong><span>${active ? '已生效' : '保存后生效'}</span></div>
-    <p>所有可授权操作（命令脚本、工作区内外文件读写与删除、记忆修订、技能保存、沙箱与工具安装、追加预算、桌面控制、未迁移的平台外发等）将依旧策略执行；受控邮件只认业务委托或具体的单次批准。</p>
+    <p>未迁移且可自动放行的普通工具操作（命令脚本、文件、记忆、技能、沙箱、安装、预算、桌面控制与平台外发等）将可能直接执行，原有普通规则中的禁止与每次确认（deny/ask）也会被覆盖。受控邮件只认业务委托或具体的单次批准；独立本地执行禁令仍有效。</p>
     <p class="perm-all-redline"><strong>系统保护红线始终生效：</strong>敏感凭据与密钥（.env / .ssh / kith.db 等）、本机管理与浏览器调试端口、Watchdog、跨工位档案直写、主对话 L0 只读以及探索/只读/外包任务隔离仍会强制拦截。</p>
     <small>随时可切回「按规则细分」，你之前保存的细分规则会被保留。</small>
   </section>`;

@@ -188,9 +188,10 @@ export async function renderAdvancedSecurity(root, { api, showToast, emails = []
     form.onsubmit = async e => {
       e.preventDefault();
       if (save.disabled) return;
-      if (preview.total.expanded && !window.confirm('历史回放中有 ' + preview.total.expanded + ' 条操作会新增自动执行。确认保存这些规则？')) return;
-      else if (!preview.total.expanded && !saved.allowAll && draft.allowAll &&
-        !window.confirm('开启「全部允许放行」后，除受控邮件、显式禁令与系统保护红线外，尚未迁移且可自动放行的工具操作可能不再逐次确认。确认保存？')) return;
+      const impact = preview.total.expanded ? '历史回放中有 ' + preview.total.expanded + ' 条操作会新增自动执行。\n' : '';
+      if (!saved.allowAll && draft.allowAll) {
+        if (!window.confirm(impact + '开启「全部允许放行」将覆盖普通底层规则中已配置的禁止/每次确认（deny/ask），未迁移的可授权工具可能直接执行。受控邮件不受此模式授权；独立本地执行禁令及系统硬保护仍有效。确认保存？')) return;
+      } else if (impact && !window.confirm(impact + '确认保存这些规则？')) return;
       form.inert = true;
       save.disabled = true;
       try {

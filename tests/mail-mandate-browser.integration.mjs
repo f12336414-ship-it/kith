@@ -32,6 +32,12 @@ test('真实 Chromium：唯一权限中心的五个页面、审批、限制、�
   await page.locator('[data-pending] [data-no]').click();
   await page.getByText('目前没有待确认操作',{exact:true}).waitFor();
   assert.equal(h.resolutions[0][1],'denied');
+  // A newly queued approval appears in the open unified center via the real SSE stream.
+  h.offerApproval('next-synthetic-approval');
+  await page.locator('[data-pending] [data-no=next-synthetic-approval]').waitFor();
+  await page.locator('[data-pending] [data-no=next-synthetic-approval]').click();
+  await page.getByText('目前没有待确认操作',{exact:true}).waitFor();
+
   await page.locator('[data-perm-tab=restrictions]').click();
   const limit=page.locator('[data-restrict]');
   await limit.locator('[name=accountId]').selectOption('office');
@@ -77,6 +83,18 @@ test('真实 Chromium：唯一权限中心的五个页面、审批、限制、�
   await reload.waitFor({state:'hidden'});
   assert.equal(await rule.inputValue(),'deny');
   assert.equal(h.settings.get().approvals.defaults.shellRead,'deny');
+  h.store.journal.append({time:new Date().toISOString(),taskId:'old-shell',scopeId:'main',rules:['unverifiedShell'],
+    rule:'unverifiedShell',decision:'deny',source:'全局设置',notification:'push',notificationSource:'系统默认',reason:'synthetic'});
+  await page.locator('[data-mode=allowAll]').click();
+  await page.getByText(/新增自动执行 1/, {exact:false}).waitFor();
+  let warning='';
+  page.once('dialog',d=>{warning=d.message();return d.dismiss();});
+  await page.getByRole('button',{name:'保存更改'}).click();
+  assert.match(warning,/deny\/ask/);
+  assert.match(warning,/独立本地执行禁令/);
+  assert.ok(!h.settings.get().approvals.allowAll);
+  await page.getByRole('button',{name:'撤销草稿'}).click();
+
 
   await page.locator('[data-perm-tab=mandates]').click();
   await page.getByText('新建邮件委托',{exact:true}).click();
