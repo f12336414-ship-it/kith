@@ -40,6 +40,7 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
   const detailsBySlug = new Map();
   /** @type {TaskRecord[]} */
   let tasks = [];
+  let taskReadWarning = '';
   /** @type {string | null} */
   let selectedSlug = null;
   /** @type {string | null} */
@@ -175,9 +176,11 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
   async function refreshAll(opts = {}) {
     const { includeDetail = true } = opts;
     const version = ++refreshVersion;
-    const [wsRes, taskRes] = await Promise.all([
-      api('/api/workstreams'),
-      api('/api/tasks'),
+    // Recent receipts alone are insufficient: a long-running / human-review
+    // task can be older than the last 50 updates and must not disappear.
+    const readTasks=async url=>{try{const r=await api(url);if(!Array.isArray(r.tasks))throw new Error('无效任务记录');return {ok:true,rows:r.tasks};}catch{return {ok:false,rows:[]};}};
+    const [wsRes, recentRes, activeRes] = await Promise.all([
+      api('/api/workstreams'),readTasks('/api/tasks'),readTasks('/api/tasks?progress=1'),
       refreshExtra?.().catch(() => undefined),
     ]);
     if (version !== refreshVersion) return;
@@ -196,7 +199,13 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
     for (const slug of [...detailsBySlug.keys()]) {
       if (!present.has(slug)) detailsBySlug.delete(slug);
     }
-    tasks = taskRes.tasks || [];
+    const byTask=new Map();
+    for(const row of [...recentRes.rows,...activeRes.rows]){
+      const prior=byTask.get(row.id);
+      if(!prior||String(row.updatedAt||'')>=String(prior.updatedAt||''))byTask.set(row.id,row);
+    }
+    tasks=[...byTask.values()].sort((a,b)=>String(b.updatedAt||'').localeCompare(String(a.updatedAt||'')));
+    taskReadWarning=recentRes.ok&&activeRes.ok?'':'执行记录暂不完整：'+(!activeRes.ok?'未能读取全部待处理与未结束执行。':'未能读取近期记录。')+' 请刷新后核对。';
 
     const prevSlug = selectedSlug;
     const visible = getVisibleWorkstreams();
@@ -265,6 +274,7 @@ export function createWorkStore({ api, onRefreshExtra = undefined }) {
     getWorkstream: (/** @type {string | null} */ slug) => (slug ? workstreamsBySlug.get(slug) || null : null),
     getDetail: (/** @type {string | null} */ slug) => (slug ? detailsBySlug.get(slug) || null : null),
     getTasks: () => tasks,
+    getTaskReadWarning: () => taskReadWarning,
     getSelectedSlug: () => selectedSlug,
     getSelectedPlatform: () => selectedPlatform,
     getMoodFilter: () => moodFilter,

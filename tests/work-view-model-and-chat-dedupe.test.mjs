@@ -126,7 +126,7 @@ test('work-store: loadDetail atomically syncs detail.workstream into workstreams
     if (url === '/api/workstreams') {
       return { workstreams: [{ slug: 'douyin-ops', title: '抖音运营', status: 'active', phase: 'ready', mood: 'slacking', platformHealth: [{ platform: '抖音', status: 'ok' }] }] };
     }
-    if (url === '/api/tasks') return { tasks: [] };
+    if (url === '/api/tasks' || url === '/api/tasks?progress=1') return { tasks: [] };
     if (url === '/api/workstreams/douyin-ops/detail') {
       detailCalls += 1;
       return new Promise((r) => { resolveDetail = r; });
@@ -175,7 +175,7 @@ test('work-store: loadDetail atomically syncs detail.workstream into workstreams
   const store2 = createWorkStore({
     api: async (url) => {
       if (url === '/api/workstreams') return { workstreams: workstreamsResp };
-      if (url === '/api/tasks') return { tasks: [] };
+      if (url === '/api/tasks' || url === '/api/tasks?progress=1') return { tasks: [] };
       const m = /^\/api\/workstreams\/([^/]+)\/detail$/.exec(url);
       if (m) {
         loadedSlugs.push(m[1]);
@@ -220,7 +220,7 @@ test('work-store: loadDetail atomically syncs detail.workstream into workstreams
   const storeRace = createWorkStore({
     api: async (url) => {
       if (url === '/api/workstreams') return { workstreams: [socialWs, otherWs] };
-      if (url === '/api/tasks') return { tasks: [] };
+      if (url === '/api/tasks' || url === '/api/tasks?progress=1') return { tasks: [] };
       if (url === '/api/workstreams/social-ops/detail') {
         const res = { detail: { scopeId: 'ws:social-ops', workstream: socialWs, activity: [], chatMessages: [] } };
         if (!deferSocial) return res;
@@ -408,4 +408,18 @@ test('requestId validation in web-routes-chat-tasks + ChatLane failover dedupe +
   const pendingEls = [{ dataset: { pendingChat: reqId } }];
   const keptPending = pendingEls.filter((el) => !savedIds.has(el.dataset.pendingChat));
   assert.equal(persistedMsgs.length + keptPending.length, 1);
+});
+
+
+test('work-store: recent run history cannot hide older unresolved tasks, and incomplete reads are explicit',async()=>{
+  const old={id:'old-awaiting-review',title:'旧任务',status:'needs_human_check',updatedAt:'2026-01-01T00:00:00Z'};
+  const recent={id:'latest',status:'done',updatedAt:'2026-02-01T00:00:00Z'};let unavailable=false;
+  const store=createWorkStore({api:async url=>{
+    if(url==='/api/workstreams')return {workstreams:[]};
+    if(url==='/api/tasks')return {tasks:[recent]};
+    if(url==='/api/tasks?progress=1'){if(unavailable)throw new Error('temporarily unavailable');return {tasks:[old,{...recent,status:'running',updatedAt:'2026-02-01T00:00:01Z'}]};}
+    throw new Error('unexpected '+url);
+  }});
+  await store.refreshAll({includeDetail:false});assert.deepEqual(store.getTasks().map(t=>t.id),['latest','old-awaiting-review']);assert.equal(store.getTasks()[0].status,'running');assert.equal(store.getTaskReadWarning(),'');
+  unavailable=true;await store.refreshAll({includeDetail:false});assert.deepEqual(store.getTasks().map(t=>t.id),['latest']);assert.match(store.getTaskReadWarning(),/未能读取全部待处理/);
 });

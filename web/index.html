@@ -43,7 +43,7 @@
           <span class="nav-icon" data-icon="chat"></span><span>对话</span>
         </button>
         <button type="button" class="nav-item" data-view="goals">
-          <span class="nav-icon" data-icon="tasks"></span><span>我交给 Kith 的事</span>
+          <span class="nav-icon" data-icon="tasks"></span><span>Task 任务</span>
           <span id="badge-goals" class="pill hidden">0</span>
         </button>
         <button type="button" class="nav-item" data-view="work">
@@ -145,26 +145,26 @@
       </section>
 
       <!-- View 2: Goals, plans and task execution evidence -->
-      <section id="view-goals" class="view" aria-label="我交给 Kith 的事">
+      <section id="view-goals" class="view" aria-label="Task 任务">
         <div class="page-wrap page-wrap-office goal-work-page">
           <div class="page-head">
             <div>
-              <span class="eyebrow">你的委托与进展</span><h2>我交给 Kith 的事</h2>
-              <p class="muted">长期目标、每次执行记录，以及需要你决定的事项。</p>
+              <h2>Task <span class="page-title-cn">任务</span></h2>
+              <p class="muted">跟进长期任务、每次执行，以及需要你处理的事项。</p>
             </div>
             <div class="row-actions">
               <button type="button" id="btn-emergency" class="btn btn-danger-outline" title="停止当前对话并取消全部活跃任务">全部急停</button>
               <button type="button" id="btn-emergency-resume" class="btn btn-primary hidden" title="解除急停，恢复工位与定时自动调度">恢复自动运行</button>
               <button type="button" id="btn-refresh-work" class="btn">刷新</button>
               <button type="button" id="btn-open-goals" class="btn">授权与待决定 <span id="goal-pending-count" class="pill hidden"></span></button>
-              <button type="button" id="btn-discuss-new-goal" class="btn btn-primary">+ 告诉 Kith 一个目标</button>
+              <button type="button" id="btn-discuss-new-goal" class="btn btn-primary">＋ 新建任务</button>
             </div>
           </div>
           <div id="scheduler-stop-banner" class="auth-banner hidden" role="status"></div>
 
           <section id="goal-overview" aria-label="目标列表"></section>
           <details id="work-execution-details" class="goal-diagnostics-shell">
-            <summary>执行诊断与运行记录</summary>
+            <summary>高级执行诊断</summary>
             <div class="row-actions goal-diagnostic-actions">
               <button type="button" id="btn-open-live-browser" class="btn btn-sm">查看实时浏览器</button>
               <button type="button" id="btn-new-work" class="btn btn-sm">目标运行设置</button>
@@ -172,7 +172,7 @@
           <div class="work-tabs-shell">
             <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="执行详情分类">
               <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" aria-controls="work-panel-streams" focusgroupstart>长期目标诊断 <span id="count-work-streams" class="tab-count">0</span></button>
-              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false" aria-controls="work-panel-runs">任务记录 <span id="count-work-runs" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false" aria-controls="work-panel-runs">沙箱试跑</button>
             </div>
 
             <div class="work-panels">
@@ -190,18 +190,7 @@
 
               <div id="work-panel-runs" class="work-panel" role="tabpanel" aria-labelledby="work-tab-runs" hidden="until-found">
                 <div class="work-panel-inner">
-                  <div class="work-filter-bar">
-                    <div class="row-actions" role="group" aria-label="执行记录筛选">
-                      <button type="button" class="filter-pill active" data-run-filter="all">全部</button>
-                      <button type="button" class="filter-pill" data-run-filter="active">进行中</button>
-                      <button type="button" class="filter-pill" data-run-filter="issues">仅异常</button>
-                    </div>
-                    <label class="check-row small">
-                      <input type="checkbox" id="chk-show-sandbox" />
-                      <span>显示沙箱试跑</span>
-                    </label>
-                  </div>
-                  <div id="tasks-list" class="stack-list"></div>
+                  <p class="muted small">试跑后的真实执行记录统一在 Task 的「每次执行」中查看。</p>
                   <details class="work-details">
                     <summary>在隔离沙箱 (WSL2 Docker) 中试跑命令</summary>
                     <div class="work-details-body">
@@ -223,15 +212,15 @@
       <section id="view-work" class="view" aria-label="Work">
         <div class="page-wrap worker-page">
           <div class="page-head">
-            <div><span class="eyebrow">你的 AI 团队</span><h2>Work</h2><p class="muted">熟悉的执行伙伴，各有专长。由 Kith 根据目标和实际空余槽位协调任务。</p></div>
+            <div><h2>Work</h2><p class="muted">AI 团队办公室。点击工位查看分配与历史。</p></div>
             <div class="row-actions">
               <button type="button" id="btn-refresh-workers" class="btn">刷新</button>
               <button type="button" id="btn-add-worker" class="btn btn-primary">＋ 新增 Worker</button>
             </div>
           </div>
-          <div id="worker-pool" aria-label="Worker 列表"></div>
+          <div id="worker-pool" aria-label="AI Worker 办公室"></div>
           <details id="worker-role-history" class="worker-history">
-            <summary>过去的临时执行角色记录</summary>
+            <summary>临时角色历史</summary>
             <p class="muted small">历史统计不代表 Worker 在线，也不会自动建立新的目标。</p>
             <div id="temp-roles-list" class="stack-list"></div>
           </details>

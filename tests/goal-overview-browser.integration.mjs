@@ -76,7 +76,25 @@ async function fixture(t) {
   finish(original.id,'done','原任务已有持久回执');
   const resolveOriginal=()=>store.actions.finish({actionId,status:'confirmed',note:'合成的 owner 核验证据，未真实外发'},
     {taskId:original.id,scopeId:original.scopeId},'uncertain','user_reconcile');
-  const projection=()=>buildGoalOverview(workstreams.listWorkstreams(),missions.listMissions(100).map(m=>missions.getMissionDetail(m.id)));
+  // These are real persisted claims via the SQLite assignment transaction, not mocked rows.
+  // A synthetic model pin is recorded, but no model or outbound execution occurs.
+  const pin={connectionId:'board-fixture',name:'本地 fixture 模型',model:'offline',version:1,source:'default'};
+  const researcher=store.workers.create({name:'资料协作者',role:'research',enabled:true,maxConcurrency:2,mode:'general'});
+  const writer=store.workers.create({name:'整理协作者',role:'writer',enabled:true,maxConcurrency:2,mode:'general'});
+  function seedRun(id,title,worker,slot,status){
+    const now=new Date().toISOString();
+    const run={id,scopeId:'main',kind:'agent-job',title,queueProfile:'workspace',status:'queued',sideEffect:false,idempotencyKey:id,
+      payloadJson:JSON.stringify({_model:pin}),createdAt:now,updatedAt:now};
+    store.tasks.create(run);assert.equal(store.locks.acquireBatch(id,[`worker:${worker.id}:${slot}`],60000).acquired,true);
+    assert.equal(store.tasks.claim(run,{workerId:worker.id,workerName:worker.name,workerRole:worker.role,workerRevision:worker.revision,slot,assignedAt:now,model:pin}),true);
+    if(status==='done')store.tasks.finish({taskId:id,scopeId:'main',status:'done',summary:'已生成本地合成回执',finishedAt:now});
+    else if(status==='waiting_approval')store.tasks.updateStatus(id,status);
+    return store.tasks.getById(id);
+  }
+  const liveRun=seedRun('fixture-live-task','汇总本地研究资料',researcher,0,'running');
+  const approvalRun=seedRun('fixture-approval-task','整理待确认的邮件草稿',writer,0,'waiting_approval');
+  const completedRun=seedRun('fixture-finished-task','构建离线资料清单',researcher,1,'done');
+  const projection=()=>buildGoalOverview(workstreams.listWorkstreams(),missions.listMissions(100).map(m=>missions.getMissionDetail(m.id)),{task:id=>store.tasks.getById(id),waitingReason:()=>undefined});
   const sessions=new WebSessions(root,path.join(root,'sessions'));
   const routes=[createGoalRoutes(projection),createMissionRoutes({
     listMissions:n=>missions.listMissions(n),getMissionDetail:id=>missions.getMissionDetail(id),
@@ -96,7 +114,7 @@ async function fixture(t) {
   const web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),routes,bus,{port:0,sessions,getHealthStatus:()=>({online:true})});
   await web.start();
   t.after(async()=>{runtime.dispose();await web.stop();store.close();fs.rmSync(root,{recursive:true,force:true});});
-  return {origin:'http://127.0.0.1:'+web.getPort(),sessions,store,missions,workstreams,part,fail,review,reconciled,resolveOriginal,finish,projection};
+  return {origin:'http://127.0.0.1:'+web.getPort(),sessions,store,missions,workstreams,part,fail,review,reconciled,resolveOriginal,finish,projection,liveRun,approvalRun,completedRun};
 }
 
 test('real Chromium goal center: plan coordination, real progress, retry, stop, empty plan, diagnostics, responsive UI',async t=>{
@@ -112,64 +130,84 @@ test('real Chromium goal center: plan coordination, real progress, retry, stop, 
   await page.locator('[data-view=goals]').click();
   const goal=id=>page.locator('[data-overview-id="'+id+'"]');
   const hospital=goal('ws:hospital'),reading=goal('ws:reading'),part=goal(h.part.mission.id),failed=goal(h.fail.mission.id),review=goal(h.review.mission.id);
+  const panel=page.locator('#task-board-detail');
+  async function select(row){await row.locator('[data-select-task]').click();await panel.waitFor();return panel;}
   await hospital.getByText('跟进医疗项目',{exact:true}).waitFor();
-  await reading.getByText('尚无可执行的计划',{exact:true}).waitFor();
-  assert.equal(await reading.locator('[data-goal-action=trigger]').count(),0);
+  assert.equal(await page.locator('[data-board-key]').count(),9);
+  assert.equal(await page.locator('[data-run-id=fixture-live-task]').getAttribute('data-board-state'),'running');
+  assert.equal(await page.locator('[data-run-id=fixture-approval-task]').getAttribute('data-board-state'),'decision');
+  assert.equal(await page.locator('[data-run-id=fixture-finished-task]').getAttribute('data-board-state'),'ended');
   assert.equal(await part.count(),1);
-  assert.equal(await hospital.locator('[data-overview-id="'+h.part.mission.id+'"]').count(),1);
+  assert.equal(await hospital.locator('[data-overview-id="'+h.part.mission.id+'"]').count(),0);
   assert.equal(await page.locator('#work-execution-details').evaluate(e=>e.open),false);
   assert.equal(await page.locator('#diagnostic-workstream').isVisible(),false);
-  await part.getByText(/0\/2 步完成/).waitFor();
-  await review.getByText(/0\/1 步完成/).waitFor();
-  await review.locator('summary').first().click();
-  await review.getByText(/没有可验证的已落盘任务回执/).first().waitFor();
-  assert.equal(await review.locator('[data-retry-node]').count(),0);
+  assert.equal(await page.locator('.task-board-group').count()>=4,true);
+  if(process.env.KITH_TASK_SCREENSHOT){await page.setViewportSize({width:1440,height:1100});await page.screenshot({path:process.env.KITH_TASK_SCREENSHOT,animations:'disabled'});await page.setViewportSize({width:1280,height:800});}
+  await page.getByRole('searchbox',{name:'搜索任务'}).fill('医疗项目');
+  assert.equal(await hospital.isVisible(),true);assert.equal(await reading.count(),0);assert.equal(await part.count(),1);
+  await page.getByRole('searchbox',{name:'搜索任务'}).fill('');
+  await page.getByLabel('按状态筛选').selectOption('review');
+  assert.equal(await review.isVisible(),true);assert.equal(await hospital.count(),0);
+  await page.getByLabel('按状态筛选').selectOption('all');
+  await page.getByRole('button',{name:'每次执行',exact:true}).click();assert.ok(await page.locator('[data-run-id]').count()>0);
+  await page.getByRole('button',{name:'任务总览',exact:true}).click();
+  await select(reading);
+  await panel.getByText('尚无可执行的计划',{exact:true}).waitFor();
+  assert.equal(await panel.locator('[data-goal-action=trigger]').count(),0);
+  await page.keyboard.press('Escape');assert.equal(await panel.isVisible(),false);
+  assert.equal(await reading.locator('[data-select-task]').evaluate(e=>e===document.activeElement),true);
+  await select(part);await panel.getByText(/0\/2 步完成/).waitFor();
+  await select(review);await panel.getByText(/0\/1 步完成/).waitFor();
+  await panel.locator('summary').first().click();
+  await panel.getByText(/没有可验证的已落盘任务回执/).first().waitFor();
+  assert.equal(await panel.locator('[data-retry-node]').count(),0);
   async function recheck(card){
     const button=card.getByRole('button',{name:'重新核对已有证据'});
     await Promise.all([page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/review')&&r.ok()),button.click()]);
   }
-  await recheck(review);
+  await recheck(panel);
   await page.locator('#goal-overview [role=status]').filter({hasText:'保持待核对'}).waitFor();
   assert.equal(h.missions.getMissionDetail(h.review.mission.id).nodes[0].status,'needs_review');
   assert.equal(h.missions.getMissionDetail(h.review.mission.id).nodes[0].attempt,1);
   const reconciled=goal(h.reconciled.mission.id);
-  await reconciled.locator('summary').first().click();
-  await recheck(reconciled);
+  await select(reconciled);await panel.locator('summary').first().click();
+  await recheck(panel);
   await page.locator('#goal-overview [role=status]').filter({hasText:'保持待核对'}).waitFor();
   assert.ok(h.resolveOriginal());
-  await recheck(reconciled);
-  await reconciled.getByText(/1\/2 步完成/).waitFor();
+  await recheck(panel);
+  await panel.getByText(/1\/2 步完成/).waitFor();
   const verified=h.missions.getMissionDetail(h.reconciled.mission.id);
   assert.equal(verified.nodes.find(n=>n.nodeKey==='source').taskId,h.reconciled.nodes.find(n=>n.nodeKey==='source').taskId);
   assert.equal(verified.nodes.find(n=>n.nodeKey==='source').attempt,1);
   assert.equal(verified.nodes.find(n=>n.nodeKey==='source').status,'done');
   assert.equal(verified.nodes.find(n=>n.nodeKey==='next').status,'running');
-  await failed.locator('summary').first().click();
-  await failed.getByText(/离线数据尚未准备/).first().waitFor();
-  assert.equal(await failed.locator('.goal-execution-detail').first().evaluate(e=>e.open),false);
+  await select(failed);await panel.locator('summary').first().click();
+  await panel.getByText(/离线数据尚未准备/).first().waitFor();
+  assert.equal(await panel.locator('.goal-execution-detail').first().evaluate(e=>e.open),false);
   const oldTask=h.missions.getMissionDetail(h.fail.mission.id).nodes[0].taskId;
-  await failed.locator('[data-retry-node]').click();
-  await failed.getByText('正在推进',{exact:true}).first().waitFor();
+  await panel.locator('[data-retry-node]').click();
+  await panel.getByText('正在推进',{exact:true}).first().waitFor();
   const retried=h.missions.getMissionDetail(h.fail.mission.id).nodes[0];
   assert.notEqual(retried.taskId,oldTask);
   assert.equal(retried.attempt,2);
   h.finish(h.part.nodes.find(n=>n.nodeKey==='prepare').taskId,'done','材料清单已写入任务回执');
   const next=h.missions.getMissionDetail(h.part.mission.id).nodes.find(n=>n.nodeKey==='review');
   assert.equal(next.status,'running');
-  await part.getByText(/1\/2 步完成/).waitFor();
-  await part.getByText(/整理清单 · 正在推进/).waitFor();
-  await hospital.locator(':scope > .goal-overview-actions [data-goal-action=pause]').click();
-  await hospital.locator(':scope > .goal-overview-actions [data-goal-action=resume]').waitFor();
+  await select(part);await panel.getByText(/1\/2 步完成/).waitFor();
+  await panel.getByText(/整理清单 · 正在推进/).waitFor();
+  await select(hospital);
+  await panel.locator('.goal-overview-actions [data-goal-action=pause]').click();
+  await panel.locator('.goal-overview-actions [data-goal-action=resume]').waitFor();
   assert.equal(h.workstreams.getWorkstream('hospital').status,'paused');
-  await hospital.locator(':scope > .goal-overview-actions [data-goal-action=resume]').click();
-  await hospital.locator(':scope > .goal-overview-actions [data-goal-action=pause]').waitFor();
+  await panel.locator('.goal-overview-actions [data-goal-action=resume]').click();
+  await panel.locator('.goal-overview-actions [data-goal-action=pause]').waitFor();
   assert.equal(h.workstreams.getWorkstream('hospital').status,'active');
-  await hospital.locator(':scope > .goal-overview-actions [data-goal-action=trigger]').click();
-  await hospital.getByText(/核对本周交付材料 · 等待执行/).waitFor();
-  assert.equal(await hospital.locator(':scope > .goal-step').filter({hasText:'核对本周交付材料'}).count(),1);
+  await panel.locator('.goal-overview-actions [data-goal-action=trigger]').click();
+  await panel.getByText(/核对本周交付材料 · 等待执行/).waitFor();
+  assert.equal(await panel.locator('.goal-step').filter({hasText:'核对本周交付材料'}).count(),1);
   assert.equal(h.projection().find(g=>g.id==='ws:hospital').current.status,'queued');
-  await hospital.locator(':scope > .goal-work-detail > summary').click();
-  await hospital.getByRole('button',{name:'打开执行详情'}).click();
+  await panel.locator('.goal-work-detail > summary').click();
+  await panel.getByRole('button',{name:'打开执行详情'}).click();
   assert.equal(await page.locator('#work-execution-details').evaluate(e=>e.open),true);
   assert.equal(await page.locator('#diagnostic-workstream').inputValue(),'hospital');
   // Owner-only technical settings save; no raw plan or new worker creation form.
@@ -181,12 +219,12 @@ test('real Chromium goal center: plan coordination, real progress, retry, stop, 
   await page.locator('#work-dialog').waitFor({state:'hidden'});
   assert.equal(h.workstreams.getWorkstream('hospital').cadence,'每周整理一次');
   await page.locator('#work-execution-details > summary').click();
-  const detail=part.locator('[data-plan-detail]');
+  await select(part);const detail=panel.locator('[data-plan-detail]');
   if(!(await detail.evaluate(el=>el.open)))await detail.locator(':scope > summary').click();
   await detail.locator('[data-stop-mission]').waitFor();
   page.once('dialog',d=>d.accept());
   await detail.locator('[data-stop-mission]').click();
-  await part.locator(':scope > .goal-overview-title [data-state=cancelled]').waitFor();
+  await part.locator('[data-state=cancelled]').waitFor();
   assert.equal(h.missions.getMissionDetail(h.part.mission.id).mission.status,'cancelled');
   await page.locator('#btn-discuss-new-goal').click();
   assert.equal(await page.locator('#chat-input').isVisible(),true);
@@ -197,11 +235,12 @@ test('real Chromium goal center: plan coordination, real progress, retry, stop, 
   await page.locator('#goal-overview').getByText(/无法读取当前目标/).waitFor();
   await page.unroute('**/api/goals');
   await page.route('**/api/goals',r=>r.fulfill({status:200,contentType:'application/json',body:'{"goals":[]}'}));
+  await page.route('**/api/tasks',r=>r.fulfill({status:200,contentType:'application/json',body:'{"tasks":[]}'}));
   await page.locator('[data-view=chat]').click();await page.locator('[data-view=goals]').click();
   await page.locator('#goal-overview').getByText('还没有需要跟进的目标',{exact:true}).waitFor();
-  await page.unroute('**/api/goals');
+  await page.unroute('**/api/goals');await page.unroute('**/api/tasks');
   await page.locator('[data-view=chat]').click();await page.locator('[data-view=goals]').click();await hospital.waitFor();
-  await page.setViewportSize({width:390,height:844});
+  await page.setViewportSize({width:390,height:844});await select(hospital);
   for(const {system,setting} of [{system:'dark',setting:'light dark'},{system:'light',setting:'light dark'},{system:'light',setting:'dark'},{system:'dark',setting:'light'}]){
     await page.emulateMedia({colorScheme:system});
     await page.evaluate(value=>document.querySelector('meta[name=color-scheme]').setAttribute('content',value),setting);
@@ -215,11 +254,13 @@ test('real Chromium goal center: plan coordination, real progress, retry, stop, 
       }
       return buttons.map(b=>{const css=getComputedStyle(b),bg=rgba(css.backgroundColor),fg=rgba(css.color),a=luminance(bg),f=luminance(fg);return {label:b.textContent.trim(),opaque:bg[3]===255&&fg[3]===255,contrast:(Math.max(a,f)+.05)/(Math.min(a,f)+.05)};});
     });
-    assert.ok(colors.length>=5);
+    assert.ok(colors.length>=4);
     for(const c of colors)assert.ok(c.opaque&&c.contrast>=4.5,JSON.stringify(c));
   }
   await page.emulateMedia({colorScheme:'dark'});await page.evaluate(()=>document.querySelector('meta[name=color-scheme]').setAttribute('content','light dark'));
   assert.equal(await page.locator('#goal-overview').evaluate(e=>e.scrollWidth<=e.clientWidth+2),true);
   assert.equal(await page.locator('#btn-discuss-new-goal').isVisible(),true);
+  await page.locator('[data-board-close]').click();await page.locator('.goal-work-page').evaluate(e=>{e.scrollTop=0;});await page.locator('#toast-region .toast').waitFor({state:'hidden'});
   if(process.env.KITH_GOAL_SCREENSHOT)await page.screenshot({path:process.env.KITH_GOAL_SCREENSHOT,animations:'disabled'});
+  await select(hospital);assert.equal(await panel.isVisible(),true);assert.equal(await page.locator('.task-board-list').isVisible(),false);assert.equal(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth+2),true);if(process.env.KITH_TASK_DETAIL_SCREENSHOT)await page.screenshot({path:process.env.KITH_TASK_DETAIL_SCREENSHOT,animations:'disabled'});
 });

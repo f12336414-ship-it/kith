@@ -1,15 +1,16 @@
-/* Personal workspace: calm warm neutrals, high-contrast semantic accents, stable layout.
+/* Personal workspace: neutral slate, white surfaces and indigo semantic accents.
    No external fonts, imagery, animation libraries or marketing surfaces. */
-:root{--card-radius:16px;--gap-space:16px;}
+ :root{--card-radius:12px;--gap-space:16px;}
+.page-title-cn{font-size:.68em;font-weight:640;color:var(--text-muted);letter-spacing:0;}
 body{font-size:15px;font-variant-numeric:tabular-nums;}
-.sidebar{width:248px;padding:21px 13px 15px;gap:23px;border-right:1px solid var(--border);}
+.sidebar{width:216px;padding:19px 11px 13px;gap:24px;border-right:1px solid var(--border);}
 .sidebar-head{padding:4px 8px;}
 .brand{gap:12px;}
-.brand-mark{width:42px;height:42px;border-radius:13px;}
+.brand-mark{width:38px;height:38px;border-radius:10px;}
 .brand-name{font-size:19px;font-weight:720;}
 .brand-sub{font-size:12px;line-height:1.45;}
 .nav-list{gap:6px;}
-.nav-item{min-height:46px;font-size:14px;font-weight:550;padding:10px 12px;gap:10px;border-radius:11px;}
+.nav-item{min-height:44px;font-size:14px;font-weight:550;padding:10px 11px;gap:10px;border-radius:8px;}
 .nav-item.active{font-weight:680;background:var(--accent-soft);color:var(--accent);box-shadow:inset 3px 0 var(--accent);}
 .nav-icon svg{width:20px;height:20px;}
 .settings-trigger{min-height:51px;border-radius:11px;}
@@ -27,30 +28,11 @@ body{font-size:15px;font-variant-numeric:tabular-nums;}
 .button-icon{display:inline-flex;align-items:center;vertical-align:middle;}
 .button-icon svg{width:15px;height:15px;}
 .page-head{gap:18px;align-items:flex-start;}
-.page-head h2{font-size:29px;line-height:1.2;margin:5px 0 5px;font-weight:710;letter-spacing:-.025em;}
+.page-head h2{font-size:30px;line-height:1.2;margin:0 0 5px;font-weight:710;letter-spacing:-.025em;}
 .page-head .muted{font-size:14px;margin:0;max-width:61ch;}
 .page-head .row-actions{gap:8px;flex-wrap:wrap;}
-.goal-work-page,.worker-page{padding:29px clamp(18px,3vw,42px);gap:20px;}
+.goal-work-page,.worker-page{padding:24px clamp(16px,2.4vw,32px);gap:18px;}
 .worker-page,.goal-work-page{margin-inline:auto;width:100%;max-width:1500px;}
-#goal-overview [data-goal-overview-list],[data-worker-list]{gap:18px;grid-template-columns:repeat(auto-fit,minmax(min(100%,365px),1fr));}
-.goal-overview-card,.worker-card,.worker-history,.goal-diagnostics-shell{border-radius:var(--card-radius);padding:19px;box-shadow:0 2px 8px #1d292705;}
-.goal-overview-title{gap:9px;}
-.goal-overview-title strong{font-size:18px;font-weight:680;line-height:1.35;letter-spacing:-.01em;}
-.goal-overview-card .goal-objective{font-size:15px;line-height:1.5;}
-.goal-overview-card{gap:12px;}
-.goal-overview-progress{padding:13px 14px;border-radius:12px;background:var(--bg-canvas);}
-.goal-overview-card p,.goal-step span{font-size:14px;}
-.goal-plan-line,.goal-step small,.goal-overview-progress small,.goal-trigger-summary>small{font-size:12px;color:var(--text-muted);}
-.goal-overview-state,.worker-state{border-radius:8px;padding:4px 8px;font-size:12px;font-weight:610;max-width:43%;white-space:normal;}
-.goal-overview-state[data-state=active],.worker-state[data-worker-state=available]{color:var(--accent);background:var(--accent-soft);border-color:var(--border);}
-.goal-overview-state[data-state=paused],.goal-overview-state[data-state=failed],.goal-overview-state[data-state=needs_review],.worker-state[data-worker-state=busy]{color:var(--warn);}
-.goal-overview-state[data-state=cancelled],.worker-state[data-worker-state=disabled]{color:var(--text-muted);}
-.goal-step{gap:5px;}
-.goal-step .btn{width:fit-content;}
-.goal-child-list{border-top:1px solid var(--border);padding-top:13px;gap:10px;}
-.goal-overview-child{padding:13px;border-radius:12px;}
-.goal-overview-child .goal-overview-title strong{font-size:15px;}
-.goal-overview-card details summary,.goal-diagnostics-shell>summary{font-size:14px;min-height:28px;padding:4px 0;}
 .goal-run-list{display:grid;gap:8px;list-style:none;margin:8px 0 0;padding:0;}
 .goal-run-list li{border:1px solid var(--border);border-radius:11px;padding:11px;display:grid;gap:7px;min-width:0;}
 .goal-run-list li>button{width:fit-content;}
@@ -68,26 +50,6 @@ body{font-size:15px;font-variant-numeric:tabular-nums;}
 .worker-identity{display:flex;gap:12px;align-items:center;min-width:0;flex:1;}
 .worker-identity>div{min-width:0;}
 .worker-ai-label{font-size:11px;font-weight:700;letter-spacing:.04em;color:var(--accent);margin:0 0 3px;}
-.worker-card{gap:14px;position:relative;}
-.worker-card h3{font-size:19px;line-height:1.35;font-weight:700;letter-spacing:-.01em;}
-.worker-card-head p{font-size:13px;line-height:1.42;margin:3px 0 0;overflow-wrap:anywhere;}
-.worker-card-head{align-items:flex-start;gap:9px;}
-.worker-summary{gap:9px 11px;}
-.worker-summary>span{border-radius:11px;padding:10px 13px;font-size:13px;}
-.worker-summary strong{font-size:20px;letter-spacing:-.015em;}
-.worker-card .worker-capacity{display:flex;align-items:baseline;gap:9px;padding:10px 13px;background:var(--bg-canvas);border-radius:11px;}
-.worker-capacity strong{font-size:18px;color:var(--text-main);font-weight:680;}
-.worker-capacity>span{color:var(--text-muted);font-size:13px;}
-.worker-assigned h4{font-size:14px;font-weight:650;margin:0 0 7px;}
-.worker-assigned .worker-count{display:inline-flex;margin-left:4px;font-size:12px;border-radius:8px;background:var(--accent-soft);color:var(--accent);padding:1px 6px;}
-.worker-assigned>p{font-size:14px;color:var(--text-muted);}
-.worker-run{border-radius:11px;padding:11px;gap:7px;}
-.worker-run strong{font-size:14px;}
-.worker-facts{background:transparent;border-top:1px solid var(--border);border-radius:0;padding:12px 1px 0;gap:7px;}
-.worker-facts dd{font-size:13px;line-height:1.5;}
-.worker-facts dt{font-size:12px;}
-.worker-card details>summary,.worker-history>summary{min-height:28px;font-size:14px;padding:4px 0;font-weight:570;}
-.worker-card .row-actions{gap:8px;}
 .chat-scroll{padding:26px 20px 18px;}
 .chat-log{max-width:780px;gap:18px;}
 .welcome{margin:46px auto 28px;max-width:690px;}
@@ -107,20 +69,13 @@ body{font-size:15px;font-variant-numeric:tabular-nums;}
 .msg.meta:has(.task-link){border-radius:12px;align-self:stretch;max-width:100%;flex-wrap:wrap;justify-content:space-between;}
 .task-link{margin:5px 0;align-self:flex-start;}
 .activity-dot{font-size:10px;display:grid;place-items:center;}
-dialog.modal::backdrop{backdrop-filter:none;background:#0b1b19aa;}
+dialog.modal::backdrop{backdrop-filter:none;background:#0c1328a6;}
 @media(max-width:768px){
   .goal-work-page,.worker-page{padding:16px 13px 20px;gap:16px;}
   .page-head h2{font-size:24px;}
   .page-head .row-actions{gap:8px;}
-  .goal-overview-card,.worker-card,.worker-history,.goal-diagnostics-shell{padding:14px;border-radius:14px;}
   .worker-portrait-lg{width:53px;height:53px;border-radius:13px;}
   .worker-identity{gap:9px;}
-  .worker-card h3{font-size:17px;}
-  .worker-summary>span{padding:7px 9px;font-size:12px;}
-  .worker-summary strong{font-size:18px;}
-  .worker-card-head{gap:7px;}
-  .goal-overview-title strong{font-size:17px;}
-  .worker-card details>summary,.worker-history>summary,.goal-overview-card details>summary{min-height:32px;}
   .btn,.btn-sm,.icon-btn,.chip-btn,.send-btn{min-height:44px;}
   .mobile-bar{padding:8px 12px;}
   .chat-task-row{gap:7px;}
@@ -136,3 +91,7 @@ dialog.modal::backdrop{backdrop-filter:none;background:#0b1b19aa;}
 .btn,.nav-item,.scope-pill,.settings-trigger,.starter-card{transition:none;}
 .task-timeline-dialog .btn:not(.btn-primary):not(.btn-danger){color:var(--text-main);background:var(--bg-muted);transition:none;}
 .task-timeline-dialog .btn:not(.btn-primary):not(.btn-danger):hover{background:var(--bg-hover);}
+
+/* The emergency control remains directly reachable, but is not the everyday primary action. */
+#view-goals #btn-emergency{background:transparent;color:var(--text-muted);border-color:transparent;font-size:12px;font-weight:570;text-decoration:underline;text-underline-offset:3px;}
+#view-goals #btn-emergency:hover,#view-goals #btn-emergency:focus-visible{background:var(--bg-muted);color:var(--danger);border-color:var(--border);}

@@ -1,38 +1,16 @@
 import { localWakeValue, wakeChange } from './work-time.js';
-import { modelExecutionLabel } from './model-execution.js';
 import { ICONS } from './icons.js';
 import { escapeHtml } from './markdown.js';
 import {renderGoalOverview} from './goal-overview.js';
-import {
-  ACTIVE_RUN_STATUSES,
-  RUN_STATUS_LABELS,
-} from './work-view-model.js';
 
 /** @type {(id: string) => any} */
 const $ = (id) => document.getElementById(id);
-/** @param {ParentNode} root @param {string} sel @returns {HTMLElement[]} */
-const qAll = (root, sel) => Array.from(root.querySelectorAll(sel));
-
-function formatRelativeTime(iso) {
-  if (!iso) return '';
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return iso;
-  const diffMin = Math.round((Date.now() - ts) / 60000);
-  if (Math.abs(diffMin) < 1) return '刚刚';
-  if (diffMin > 0 && diffMin < 60) return `${diffMin} 分钟前`;
-  if (diffMin >= 60 && diffMin < 1440) return `${Math.floor(diffMin / 60)} 小时前`;
-  const d = new Date(ts);
-  return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
-
 export function workBody(ws) {
   return (ws.rawContent || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n+/, '');
 }
 
 export function initGoalsView({ api, workStore, showToast, openPreview, onAfterMemoryChange, inspectorPane,openDecisions,openDiscussion,openWorker,openTask }) {
   let activeTab = 'streams';
-  let runFilter = 'all';
-  let showSandbox = false;
   let editingSlug = null;
   let editingRevision;
   let originalWake = '';
@@ -159,54 +137,8 @@ export function initGoalsView({ api, workStore, showToast, openPreview, onAfterM
     syncDeskSelectionAttributes();
   };
 
-  const renderRunRow = (r) => {
-    const canCancel = ACTIVE_RUN_STATUSES.has(r.status);
-    const badgeCls = r.status === 'done' ? 'badge-ok' : (r.status === 'waiting_approval' || r.status === 'needs_human_check' || r.status === 'failed' ? 'badge-warn' : '');
-    const summaryText = r.receipt ? '<div class="muted small">已有执行回执，请打开轨迹核对结果。</div>' : '';
-    return `
-      <div class="work-run-row">
-        <div class="work-run-main">
-          <div class="work-run-head"><strong>${escapeHtml(r.title)}</strong><span class="badge-pill ${badgeCls}">${escapeHtml(RUN_STATUS_LABELS[r.status] || r.status)}</span></div>
-          ${modelExecutionLabel(r)}
-          ${r.workerAssignment?.workerId?`<div class="field-hint">分配时 Worker：<button type="button" class="btn btn-sm" data-run-worker="${escapeHtml(r.workerAssignment.workerId)}">${escapeHtml(r.workerAssignment.workerName||r.workerAssignment.workerId)}</button></div>`:''}
-          ${summaryText}
-          <span class="field-hint">${escapeHtml(r.id)} · ${escapeHtml(r.kind)} · ${escapeHtml(formatRelativeTime(r.updatedAt))}</span>
-        </div>
-        <div class="row-actions">
-          <button type="button" class="btn btn-sm" data-trace="${escapeHtml(r.id)}">查看任务轨迹</button>
-          ${r.receipt?.artifactPath ? `<button type="button" class="btn btn-sm" data-art="${escapeHtml(r.receipt.artifactPath)}">查看结果</button>` : ''}
-          ${canCancel ? `<button type="button" class="btn btn-sm btn-danger" data-cancel="${escapeHtml(r.id)}">取消</button>` : ''}
-        </div>
-      </div>`;
-  };
-
-  const renderRunsTab = () => {
-    const latestTasks = workStore.getTasks();
-    const nonSandboxCount = latestTasks.filter((t) => t.kind !== 'sandbox').length;
-    $('count-work-runs').textContent = String(showSandbox ? latestTasks.length : nonSandboxCount);
-    const filtered = latestTasks.filter((t) => {
-      if (!showSandbox && t.kind === 'sandbox') return false;
-      if (runFilter === 'active') return ACTIVE_RUN_STATUSES.has(t.status);
-      if (runFilter === 'issues') return t.status === 'failed' || t.status === 'waiting_approval' || t.status === 'needs_human_check';
-      return true;
-    });
-    const list = $('tasks-list');
-    list.innerHTML = filtered.length ? filtered.map((t) => `<div class="card">${renderRunRow(t)}</div>`).join('') : '<div class="card"><p class="muted">当前筛选下没有执行记录。</p></div>';
-    qAll(list, '[data-run-worker]').forEach(b=>b.addEventListener('click',()=>openWorker?.(b.dataset.runWorker)));
-    qAll(list, '[data-cancel]').forEach((b) => b.addEventListener('click', async () => {
-      await api(`/api/tasks/${encodeURIComponent(b.dataset.cancel)}/cancel`, { method: 'POST' });
-      showToast('已取消该执行任务');
-      await workStore.refreshAll();
-    }));
-    qAll(list, '[data-art]').forEach((b) => b.addEventListener('click', async () => {
-      const d = await api(`/api/artifacts?path=${encodeURIComponent(b.dataset.art)}`);
-      openPreview(d.path, d.content, d.path.endsWith('.md') ? 'markdown' : 'text');
-    }));
-    qAll(list, '[data-trace]').forEach(b=>b.addEventListener('click',()=>openTask?.(b.dataset.trace,b)));
-  };
-
   const goalOverview=renderGoalOverview($('goal-overview'),{api,showToast,openPreview,openDecisions,
-    openDiagnostics:slug=>void selectDesk(slug),openDiscussion,openWorker,openTask,onCount:n=>{
+    openDiagnostics:slug=>void selectDesk(slug),openDiscussion,openWorker,openTask,getRuns:()=>workStore.getTasks(),getRunsWarning:()=>workStore.getTaskReadWarning(),onRunsChanged:()=>workStore.refreshAll(),onCount:n=>{
       $('badge-goals').textContent=n==null?'':String(n);$('badge-goals').classList.toggle('hidden',!n);
     }});
   workStore.setRefreshHook(() => goalOverview.refresh());
@@ -221,7 +153,7 @@ export function initGoalsView({ api, workStore, showToast, openPreview, onAfterM
       return;
     }
     renderWorkstreams();
-    if (reason === 'refresh') renderRunsTab();
+    if (reason === 'refresh') goalOverview.runsChanged();
   });
 
   $('btn-close-work-dialog').innerHTML = ICONS.close;
@@ -234,12 +166,6 @@ export function initGoalsView({ api, workStore, showToast, openPreview, onAfterM
     workStore.setShowArchived(/** @type {HTMLInputElement} */ (e.target).checked);
   });
 
-  $('chk-show-sandbox').addEventListener('change', (e) => { showSandbox = /** @type {HTMLInputElement} */ (e.target).checked; renderRunsTab(); });
-  qAll(document, '[data-run-filter]').forEach((btn) => btn.addEventListener('click', () => {
-    runFilter = btn.dataset.runFilter;
-    document.querySelectorAll('[data-run-filter]').forEach((b) => b.classList.toggle('active', b === btn));
-    renderRunsTab();
-  }));
   $('work-dialog-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     let wakeAt;
@@ -267,9 +193,10 @@ export function initGoalsView({ api, workStore, showToast, openPreview, onAfterM
     $('sbx-cmd').value = '';
     await api('/api/tasks', { method: 'POST', body: JSON.stringify({ kind: 'sandbox', title: `沙箱执行: ${cmd.slice(0, 40)}`, queueProfile: 'workspace', payload: { sandboxCommand: cmd }, forceRerun: true }) });
     showToast('已派发到 WSL2 Docker 隔离沙箱');
-    showSandbox = true;
-    $('chk-show-sandbox').checked = true;
     await workStore.refreshAll();
+    goalOverview.showSandboxRuns();
+    $('work-execution-details').open = false;
+    $('goal-overview').scrollIntoView({block:'start'});
   });
 
   return {
