@@ -93,6 +93,12 @@ test('01 & 02: system-sandbox does not mark workstream busy; busy flush consolid
     try {
       env.mem.writeProject('blog-ops', '---\nstatus: active\nautonomy: full\nplatform: csdn, juejin, cnblogs\n---\n# Blog');
       env.workstreams.syncAllFromMemory();
+      // The long-running coordinator, not the worker, registered this monitor.
+      env.store.monitors.upsertPlan({
+        id: 'p_batch_monitor', slug: 'blog-ops', name: 'CSDN', platform: 'csdn', kind: 'l2_script',
+        target: 'monitors/blog-csdn-comments.mjs', eventType: 'comment.new', intervalSec: 300,
+        nextRunAt: new Date(Date.now() + 290_000).toISOString(),
+      }, 'blog-ops');
 
       // Active system-sandbox probes must NOT make workstream busy
       const now = new Date().toISOString();
@@ -128,8 +134,16 @@ test('01 & 02: system-sandbox does not mark workstream busy; busy flush consolid
       // Once task 1 settles, A+B+C flush into ONE single consolidated batch task
       const t1 = env.store.tasks.listActive().find((t) => t.kind === 'workstream-step');
       env.store.tasks.claim(t1);
-      env.store.tasks.finish({ taskId: t1.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'done 1', finishedAt: new Date().toISOString() });
-      env.runtime.onTaskCompleted(t1, { taskId: t1.id, scopeId: 'ws:blog-ops', status: 'done', summary: 'done 1', finishedAt: new Date().toISOString() }, 'Replied to c1');
+      // Synthetic adapter receipt for the first event, not a model claim of external success.
+      const guard = new ExternalActionGuard({ repo: env.store.actions });
+      const owner = { taskId: t1.id, scopeId: 'ws:blog-ops' };
+      const reserved = guard.reserve({ ...owner, platform: 'csdn', account: 'me', actionType: 'reply', targetKey: 'csdn:comment:c1', content: 'Thank you' });
+      assert.equal(reserved.allowed, true);
+      guard.finish({ actionId: reserved.actionId, status: 'confirmed', externalId: 'c1-reply' }, owner, 'reserved', 'adapter');
+      const receipt = { ...owner, status: 'done', summary: 'done 1', finishedAt: new Date().toISOString(), reportedOutcome: { status: 'completed', summary: 'First event handled; adapter confirmed reply' } };
+      env.store.tasks.finish(receipt);
+      env.runtime.onTaskCompleted(t1, receipt, 'Replied to c1');
+      assert.equal(env.store.events.listBySlug('blog-ops').find(e => e.id === first.routed[0].id)?.status, 'verified');
       const batchTask = env.store.tasks.listActive().find((t) => t.kind === 'workstream-step');
       assert.ok(batchTask);
       assert.equal(JSON.parse(batchTask.payloadJson).trigger.data.eventIds.length, 3);
