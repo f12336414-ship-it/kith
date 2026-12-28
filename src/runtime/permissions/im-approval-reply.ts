@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { MessageRepo } from '../../contracts/ports.js';
 import type { ApprovalRecord } from '../../contracts/runtime-types.js';
-import { internalToolName } from './permission-policy.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 
 export interface ImApprovalHandlerDeps {
@@ -60,23 +59,21 @@ export function createImApprovalHandler(deps: ImApprovalHandlerDeps): (text: str
     if (parsed.approvalId) {
       target = pending.find((a) => a.id.toLowerCase() === parsed.approvalId!.toLowerCase());
       if (!target) {
-        return `未找到待处理审批 ${parsed.approvalId}。当前待审：\n${summarizePending(pending)}\n请回复「确认 编号」或「拒绝 编号」。`;
+        return `未找到待处理审批 ${parsed.approvalId}。当前待审：\n${summarizePending(pending)}\n请到已配对网页核对完整操作后确认，或回复「拒绝 编号」。`;
       }
     } else if (pending.length > 1) {
-      return `当前有 ${pending.length} 条待审批请求：\n${summarizePending(pending)}\n请回复「确认 编号」或「拒绝 编号」指定处理。`;
+      return `当前有 ${pending.length} 条待审批请求：\n${summarizePending(pending)}\n请到已配对网页核对完整操作后确认，或回复「拒绝 编号」指定处理。`;
     } else {
       target = pending[0];
     }
 
-    if (parsed.decision === 'approved' && internalToolName(target.toolName) === 'kith_send_email') {
-      return '邮件摘要不能作为同意。请到已配对的 Kith 网页核对完整收件人、回复地址和正文后确认；在这里仍可回复「拒绝」。';
+    if (parsed.decision === 'approved') {
+      return '消息摘要不能作为同意。请到已配对的 Kith 网页核对完整操作后确认；在这里仍可回复「拒绝」。';
     }
     const updated = await deps.resolveApproval(target.id, parsed.decision, 'IM 回复处理');
     const shortTitle = target.title.replace(/\s+/g, ' ').slice(0, 80);
     if (!updated) return `审批 ${target.id} 不存在或已处理。`;
-    const reply = parsed.decision === 'approved'
-      ? `✅ 已同意审批 ${target.id}（${shortTitle}），后台任务已继续执行。`
-      : `⛔ 已拒绝审批 ${target.id}（${shortTitle}）。`;
+    const reply = `⛔ 已拒绝审批 ${target.id}（${shortTitle}）。`;
     deps.recordChatNotice?.('main', `[IM 审批已处理] ${reply}`);
     return reply;
   };

@@ -5,7 +5,6 @@ import path from 'node:path';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ModelService } from '../dist/runtime/model-service.js';
 import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
@@ -18,16 +17,7 @@ test('T01: Persistent emergency stop across restart blocks dispatch/monitors/app
     fs.mkdirSync(path.join(ws, 'tools', 'mon'), { recursive: true });
     const body = 'console.log(JSON.stringify({ ok: true, changed: false }));\n';
     fs.writeFileSync(path.join(ws, rel), body);
-    const { createHash } = await import('node:crypto');
-    const policy = structuredClone(DEFAULT_APPROVALS);
-    policy.registeredMonitors = [{
-      path: 'mon/ping.mjs',
-      sha256: createHash('sha256').update(body).digest('hex'),
-      allowNetwork: false,
-      runner: 'node',
-      scopeId: 'ws:blog-ops',
-    }];
-    const h = bootP0Harness(ws, { approvals: policy });
+    const h = bootP0Harness(ws);
     try {
       let env = h.env;
       env.workstreams.createWorkstream({ slug: 'blog-ops', title: 'Blog', status: 'active', autonomy: 'full' });
@@ -74,7 +64,10 @@ test('T01: Persistent emergency stop across restart blocks dispatch/monitors/app
       const resHttp = await invokeRoute(env.chatTaskRoutes, 'POST', '/api/emergency-resume', {});
       assert.equal(resHttp.statusCode, 200);
       assert.equal(resHttp.payload.control.state, 'running');
-      assert.equal(await env.runtime.tickMonitors(Date.now() + 120_000), 0);
+      const resumedTick=env.runtime.tickMonitors(Date.now()+120_000);
+      await until(()=>env.gate.listPending()[0]);
+      await env.taskLane.resolveApproval(env.gate.listPending()[0].id,'approved');
+      assert.equal(await resumedTick,0);
       assert.equal(env.sandboxCalls.length, 1);
       await until(() => env.tasks.listTasks(20).some((t) => t.kind === 'workstream-step'));
     } finally {
@@ -111,13 +104,13 @@ test('T02: Parent capability ceiling narrows subtasks, previewOnly permits local
       const localWrite = decideTaskPermission({
         sessionId: 's1', toolName: 'Write', kind: 'edit', title: 'Write mp4 preview',
         rawInput: { filePath: path.join(ws, 'artifacts', 'douyin-ops', 'day1.mp4') }, options: [],
-      }, { scopeId: 'ws:douyin-ops', workspaceDir: ws, allowedWriteRoots: [ws], policy: DEFAULT_APPROVALS, denyPlatformWrites: true });
+      }, { scopeId: 'ws:douyin-ops', workspaceDir: ws, allowedWriteRoots: [ws], denyPlatformWrites: true });
       assert.equal(localWrite.decision, 'allow');
 
       const pubDeny = decideTaskPermission({
         sessionId: 's2', toolName: 'kith_action_reserve', kind: 'other', title: 'Publish video',
         rawInput: { platform: 'douyin', account: 'me', actionType: 'publish', content: 'hi' }, options: [],
-      }, { scopeId: 'ws:douyin-ops', workspaceDir: ws, policy: DEFAULT_APPROVALS, fullWorkstream: true, denyPlatformWrites: true });
+      }, { scopeId: 'ws:douyin-ops', workspaceDir: ws, fullWorkstream: true, denyPlatformWrites: true });
       assert.equal(pubDeny.decision, 'deny');
 
       // Non-discovery schedule caller cannot dispatch ws:discovery; user caller is clamped to readOnly.
@@ -138,11 +131,8 @@ test('T02: Parent capability ceiling narrows subtasks, previewOnly permits local
 
 test('T03: Live workstream status (paused/manual) and policy deny override stale queued approvals', async () => {
   await withTempWs(async (ws) => {
-    const policy = structuredClone(DEFAULT_APPROVALS);
-    policy.targets = [{ scopeId: 'ws:blog-ops', platform: 'csdn', rules: { publish: 'deny' } }];
     let turnCheck;
     const h = bootP0Harness(ws, {
-      approvals: policy,
       onPrompt: async ({ taskId, gate }) => {
         await turnCheck(taskId, gate);
         return { text: 'OK', stopReason: 'end_turn', toolCalls: 0, durationMs: 1 };
@@ -151,6 +141,7 @@ test('T03: Live workstream status (paused/manual) and policy deny override stale
     try {
       const env = h.env;
       env.workstreams.createWorkstream({ slug: 'blog-ops', title: 'Blog', status: 'active', autonomy: 'full' });
+      env.store.localConstraints.upsert({scopeKey:'csdn',actionKey:'publish',effect:'forbid',sourceText:'owner prohibits CSDN publish'});
       const done = Promise.withResolvers();
       turnCheck = async (taskId, gate) => {
         try {
@@ -159,11 +150,13 @@ test('T03: Live workstream status (paused/manual) and policy deny override stale
             gate.runTaskTool(taskId, 'kith_action_reserve', { platform: 'csdn', account: 'me', actionType: 'publish', content: 'hello' }, async () => ({ ok: true })),
             /denied|拒绝/i,
           );
-          // 2. Active + full autonomy auto-allows reply on allowed platform before pause.
-          const prePause = await gate.runTaskTool(
+          // 2. Even with active/full autonomy, reply needs a fresh exact approval before pause.
+          const prePauseRun = gate.runTaskTool(
             taskId, 'kith_action_reserve', { platform: 'juejin', account: 'me', actionType: 'reply', content: 'reply before pause' }, async () => ({ ok: true }),
           );
-          assert.equal(prePause.ok, true);
+          await until(()=>gate.listPending()[0]);
+          gate.resolve(gate.listPending()[0].id,'approved');
+          assert.equal((await prePauseRun).ok,true);
           // 3. Pause workstream mid-flight -> live gate immediately blocks further platform writes!
           env.workstreams.updateWorkstream('blog-ops', { status: 'paused' });
           await assert.rejects(

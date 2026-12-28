@@ -10,7 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { CdpBrowserDriver, assertSafeNavigationUrl } from '../dist/adapters/browser/cdp-browser-driver.js';
 import { ExternalMcpManager } from '../dist/adapters/capabilities/mcp-manager.js';
 import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
-import { isExactExternalMcpTool } from '../dist/runtime/permissions/permission-match.js';
+import { isTrustedMcpTool } from '../dist/runtime/permissions/permission-match.js';
 import { taskResources, connectBrowser } from '../dist/runtime/tasks/task-resources.js';
 import { ModelService } from '../dist/runtime/model-service.js';
 import { executeWorkerTask } from '../dist/runtime/tasks/task-executors.js';
@@ -381,12 +381,12 @@ test('ExternalMcpManager.ensureBuiltinBrowser, taskResources, ModelService, perm
   assert.equal(models.list().connections[0].browser, true);
 
   // Permission gates
-  assert.equal(isExactExternalMcpTool({ toolName: 'browser_navigate', kind: 'other', rawInput: {}, options: [] }, new Set(['kith-browser'])), true);
-  assert.equal(decideTaskPermission({ toolName: 'mcp__kith-browser__browser_extract', kind: 'other', rawInput: {}, options: [] }, { readOnly: true }).decision, 'allow');
-  assert.equal(decideTaskPermission({ toolName: 'mcp__kith-browser__browser_navigate', kind: 'other', rawInput: { url: 'https://mp.csdn.net/' }, options: [] }, { scopeId: 'ws:discovery', readOnly: true }).decision, 'allow');
+  assert.equal(isTrustedMcpTool({ toolName: 'browser_navigate', kind: 'other', rawInput: {}, options: [] }, new Set(['kith-browser'])), false);
+  assert.equal(decideTaskPermission({ toolName: 'mcp__kith-browser__browser_extract', kind: 'other', rawInput: {}, options: [] }, { readOnly: true,trustedBrowserServers:new Set(['kith-browser']) }).decision, 'allow');
+  assert.equal(decideTaskPermission({ toolName: 'mcp__kith-browser__browser_navigate', kind: 'other', rawInput: { url: 'https://mp.csdn.net/' }, options: [] }, { scopeId: 'ws:discovery', readOnly: true,trustedBrowserServers:new Set(['kith-browser']) }).decision, 'allow');
   assert.equal(decideTaskPermission({ toolName: 'mcp__kith-browser__browser_navigate', kind: 'other', rawInput: { url: 'http://127.0.0.1:3190/' }, options: [] }).decision, 'deny');
   for (const mut of ['browser_click', 'browser_type', 'browser_evaluate', 'browser_upload']) {
-    assert.equal(decideTaskPermission({ toolName: `mcp__kith-browser__${mut}`, kind: 'other', rawInput: {}, options: [] }, { readOnly: true }).decision, 'deny', mut);
+    assert.equal(decideTaskPermission({ toolName: `mcp__kith-browser__${mut}`, kind: 'other', rawInput: {}, options: [] }, { readOnly: true,trustedBrowserServers:new Set(['kith-browser']) }).decision, 'deny', mut);
   }
   assert.equal(decideTaskPermission({ toolName: 'mcp__kith-browser__browser_upload', kind: 'other', rawInput: { files: ['config/secrets.env'] }, options: [] }).decision, 'deny');
   assert.equal(decideTaskPermission({ toolName: 'mcp__kith-browser__browser_screenshot', kind: 'other', rawInput: { path: '../config/secrets.env' }, options: [] }).decision, 'deny');

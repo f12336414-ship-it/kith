@@ -1,6 +1,8 @@
+import { PLATFORM_ALIASES } from '../../contracts/platform-aliases.js';
 import { mailDirectiveEffect } from '../../domain/permissions/mail-directive.js';
 import type {
   LocalExecutionConstraint,
+  ExactConstraintSelector,
   LocalExecutionConstraintRepo,
   MemoryActiveConstraintDto,
   MemoryConstraintActionCategory,
@@ -24,6 +26,29 @@ export interface MemoryConstraintGuardOptions {
   fetchActive?: () => Promise<{ committedSeq: number; constraints: MemoryActiveConstraintDto[] } & MemoryLineageFields>;
   localConstraints?: Pick<LocalExecutionConstraintRepo, 'listActive'>;
   defaultRefreshTimeoutMs?: number;
+}
+
+function matchesExact(selector: ExactConstraintSelector, input: MemoryConstraintCheckInput): boolean {
+  return (!selector.scopeId || selector.scopeId === input.scopeId)
+    && (!selector.platform || selector.platform === input.platform)
+    && (!selector.account || selector.account === input.account);
+}
+
+// An open-ended external operation does not establish its actual account, platform or
+// business action. If there is a potentially applicable prohibition, it cannot be
+// approved blindly. Exact known adapter actions continue to use the original selector.
+function couldViolateExternalBan(row: LocalExecutionConstraint, input: MemoryConstraintCheckInput): boolean {
+  if (!input.unverifiedExternal || row.effect !== 'forbid') return false;
+  const exactScope = row.scopeKey === 'global' || row.scopeKey === input.scopeId;
+  if (row.exactTarget) {
+    return exactScope && ['mail','publish','draft','reply','deleteFile','outside','restricted','externalTool'].includes(row.exactTarget.rule)
+      && !row.exactTarget.excluded?.some(s => !s.platform && !s.account && matchesExact(s,input));
+  }
+  if (row.mailTarget) return exactScope;
+  const scopeMatches = row.actionKey === 'mail' && row.scopeKey.startsWith('ws:') && mailDirectiveEffect(row.sourceText)
+    ? exactScope : [input.platform, ...Object.keys(PLATFORM_ALIASES)].some(platform =>
+      localConstraintAppliesToScope(row.scopeKey,input.scopeId,input.workId,platform));
+  return scopeMatches && localConstraintMatchesAction(row.actionKey,input.rule,['publish','draft','reply','mail','delete','external_write'],row.sourceText);
 }
 
 function toLocalConstraintDto(row: LocalExecutionConstraint): MemoryActiveConstraintDto {
@@ -173,21 +198,25 @@ export class MemoryConstraintGuard {
     const active = this.opts.localConstraints?.listActive() ?? [];
     if (active.length === 0) return null;
     const categories = actionCategoriesFor(input);
-    const matching = active.filter((row) =>
-      row.mailTarget ? input.rule === 'mail' && input.platform === 'email'
+    const matching = active.filter((row) => couldViolateExternalBan(row,input) || (
+      row.exactTarget ? input.rule === row.exactTarget.rule
+        && (row.scopeKey === 'global' || row.scopeKey === input.scopeId)
+        && matchesExact(row.exactTarget, input)
+        && !row.exactTarget.excluded?.some(selector => matchesExact(selector,input))
+      : row.mailTarget ? input.rule === 'mail' && input.platform === 'email'
         && (row.scopeKey === 'global' || row.scopeKey === input.scopeId)
         && (!row.mailTarget.account || !input.account || row.mailTarget.account === input.account)
       : (row.actionKey === 'mail' && row.scopeKey.startsWith('ws:') && mailDirectiveEffect(row.sourceText)
           ? row.scopeKey === input.scopeId : localConstraintAppliesToScope(row.scopeKey, input.scopeId, input.workId, input.platform))
         && localConstraintMatchesAction(row.actionKey, input.rule, categories, row.sourceText)
-    );
+    ));
     if (matching.length === 0) return null;
     const forbid = matching.find((row) => row.effect === 'forbid');
     const winner = forbid ?? matching[0];
     return {
       decision: winner.effect === 'forbid' ? 'deny' : 'ask',
       constraint: toLocalConstraintDto(winner),
-      reason: `[本地执行策略] ${winner.sourceText}`,
+      reason: `[本地执行策略] ${couldViolateExternalBan(winner,input) ? '开放操作无法证明不违反：' : ''}${winner.sourceText}`,
       source: 'local',
     };
   }

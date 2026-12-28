@@ -11,7 +11,7 @@ import { applyMemoryV22Migration } from './sqlite-v22-schema.js';
 import { applyMemoryV23Migration } from './sqlite-v23-schema.js';
 import { applyMemoryV24Migration, applyMemoryV25Migration } from './sqlite-v24-schema.js';
 import { applyReliabilityV26Migration } from './sqlite-v26-schema.js'; import { applyMailMandateMigration } from './sqlite-v27-schema.js';
-import { applyExactMailConstraintMigration } from './sqlite-v28-schema.js';
+import { applyExactMailConstraintMigration } from './sqlite-v28-schema.js'; import { applyExactPolicyConstraintMigration } from './sqlite-v29-schema.js';
 interface MigrationContext {
   projectSlug: (name: string) => string;
   readArtifact?: (path: string) => string | null;
@@ -271,7 +271,7 @@ const MIGRATIONS: SqliteMigration[] = [
   { version: 25, name: 'memory_reconcile_check_pending', apply(db) { applyMemoryV25Migration(db); } },
   { version: 26, name: 'task_verifications_reliability_v26', apply(db) { applyReliabilityV26Migration(db); } },
   { version: 27, name: 'mail_mandate_and_task_grants', apply: applyMailMandateMigration },
-  { version: 28, name: 'exact_mail_execution_constraint_target', apply: applyExactMailConstraintMigration },
+  { version: 28, name: 'exact_mail_execution_constraint_target', apply: applyExactMailConstraintMigration }, { version: 29, name: 'exact_policy_constraint_target', apply: applyExactPolicyConstraintMigration },
 ];
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
 

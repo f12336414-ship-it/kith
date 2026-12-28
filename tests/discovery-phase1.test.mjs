@@ -11,7 +11,6 @@ import { stripHtml } from '../dist/adapters/signals/feed-parser.js';
 import { FeedSignalSource } from '../dist/adapters/signals/signal-sources.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { canonicalizeUrl, extractEntityKey } from '../dist/domain/discovery/canonicalize.js';
 import { computeExplorationMix, scoreDiscoveryCandidate } from '../dist/domain/discovery/scoring.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
@@ -315,7 +314,7 @@ test('ws:discovery enforces strict read-only permissions and HTTP discovery endp
     const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     try {
       const scope = 'ws:discovery';
-      const baseCtx = { scopeId: scope, fullWorkstream: true, workspaceDir: ws, cwd: ws, allowedWriteRoots: [ws], policy: DEFAULT_APPROVALS };
+      const baseCtx = { scopeId: scope, fullWorkstream: true, workspaceDir: ws, cwd: ws, allowedWriteRoots: [ws], trustedBrowserServers:new Set(['browser-use']) };
       const denyTools = [
         { toolName: 'mcp__kith-core__kith_action_reserve', kind: 'other', title: 'publish', rawInput: { platform: 'douyin', account: 'kith', actionType: 'publish', content: 'hi' } },
         { toolName: 'mcp__kith-core__kith_action_reserve', kind: 'other', title: 'draft', rawInput: { platform: 'douyin', account: 'kith', actionType: 'draft_save', content: 'hi' } },

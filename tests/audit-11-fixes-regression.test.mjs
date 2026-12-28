@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -58,6 +59,7 @@ test('orphaned resource locks clear on startup reconciliation and cancelTask of 
     assert.equal(locks2.acquire(taskA.id, ['browser:default']).acquired, true);
     const fakeLocks = new ResourceLockManager(s2.locks);
     const lane = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:s2.localConstraints}).checkAction(i)},
       workspaceDir: ws, taskRepo: s2.tasks, approvalRepo: s2.approvals, locks: fakeLocks,
       sandbox: { name: 'mock', async exec() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false }; } },
       memory: { listLessons: () => [], upsertLesson: () => {}, readCore: () => '' },

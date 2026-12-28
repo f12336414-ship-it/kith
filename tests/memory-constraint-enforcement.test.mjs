@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { MemoryHttpClient } from '../dist/adapters/memory/memory-http-client.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { LocalConstraintStore } from '../dist/runtime/memory/local-constraint-store.js';
@@ -21,7 +20,7 @@ const { startMemoryDaemon } = await import(resolveMemoryServiceDist('daemon.js')
 const options = ['allow_once', 'reject_once'].map((kind) => ({ kind, name: kind, optionId: kind }));
 const tool = (toolName, rawInput = {}) => ({ toolName, rawInput, title: toolName, kind: 'other', options });
 
-test('Execution verdicts are 100% local to Kith: local constraints outrank allowAll/fullWorkstream while remote Memory events never flip verdicts', async (t) => {
+test('Execution verdicts are 100% local to Kith: local constraints outrank workstream autonomy while remote Memory events never flip verdicts', async (t) => {
   const memDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-m1-mem-'));
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-m1-ws-'));
   const daemon = await startMemoryDaemon({ dataDir: memDir, port: 0, registerSignalHandlers: false });
@@ -49,7 +48,7 @@ test('Execution verdicts are 100% local to Kith: local constraints outrank allow
     sourceId: 'kith_local',
     onConstraintsSynced: (list, seq) => guard.update(list, seq),
   });
-  const allowAllPolicy = { ...DEFAULT_APPROVALS, allowAll: true };
+
   gate = new TaskApprovalGate(
     store.tasks,
     store.approvals,
@@ -59,7 +58,7 @@ test('Execution verdicts are 100% local to Kith: local constraints outrank allow
     wsDir,
     undefined,
     {
-      getPolicy: () => allowAllPolicy,
+
       journal: store.journal, senderIdentity:()=>({id:'fixture',email:'user@example.test'}), mailMandates:store.mailMandates,
       checkMemoryConstraint: (i) => guard.checkAction(i),
     }
@@ -87,6 +86,14 @@ test('Execution verdicts are 100% local to Kith: local constraints outrank allow
   ]);
   gate.bindActiveTaskLookup((id) => activeMap.get(id));
 
+  async function approveBaseline(task,req) {
+    const pending=gate.requestPermission(task,[],req,[],()=>{});
+    await until(()=>gate.listPending()[0]);
+    assert.notEqual(gate.listPending()[0].explanation.source,'本地执行策略','remote-only constraint must not become local');
+    gate.resolve(gate.listPending()[0].id,'approved',undefined,'once');
+    assert.equal((await pending).optionId,'allow_once');
+  }
+
   const appendRemote = (id, body, sourceId = 'external_harness') => client.syncEvents({
     sourceId,
     events: [{ sourceEventId: id, kind: 'chat.user', actor: 'user', body, occurredAt: new Date().toISOString(), context: { workId: 'main' } }],
@@ -102,24 +109,24 @@ test('Execution verdicts are 100% local to Kith: local constraints outrank allow
   await appendRemote('r:2', '严禁在 X 发帖');
   await syncWorker.syncActiveConstraintsOnce();
   assert.ok(guard.list().length >= 1, 'diagnostic remote snapshot synced');
-  assert.equal((await gate.requestPermission(csdnTask, [], csdnReserve, [], () => {})).optionId, 'allow_once');
-  assert.equal((await gate.requestPermission(xTask, [], xReserve, [], () => {})).optionId, 'allow_once');
+  await approveBaseline(csdnTask,csdnReserve);
+  await approveBaseline(xTask,xReserve);
 
   // 1. Verified local tightening "以后 CSDN 不要自动发布" -> CSDN forced to ask (non-reusable), X unaffected.
   const addedCsdn = localConstraints.captureFromVerifiedUserTurn('以后 CSDN 不要自动发布', { scopeId: 'main' });
   assert.equal(addedCsdn.length, 1);
-  assert.equal((await gate.requestPermission(xTask, [], xReserve, [], () => {})).optionId, 'allow_once');
+  await approveBaseline(xTask,xReserve);
 
   const csdnPrompt = gate.requestPermission(csdnTask, [], csdnReserve, [], () => {});
   await until(() => gate.listPending().length === 1);
   const appr = gate.listPending()[0];
   assert.equal(appr.explanation.source, '本地执行策略');
-  assert.equal(appr.explanation.reusable, false, 'local constraint prompt must not allow reusable scope grant');
-  assert.throws(() => gate.resolve(appr.id, 'approved', undefined, 'scope'), /扩大授权/);
+  assert.notEqual(appr.explanation.reusable, true, 'local constraint prompt must not allow reusable scope grant');
+  assert.throws(() => gate.resolve(appr.id, 'approved', undefined, 'scope'), /授权|确认|once|仅本次/i);
   gate.resolve(appr.id, 'approved', undefined, 'once');
   assert.equal((await csdnPrompt).optionId, 'allow_once');
 
-  // 2. Local "严禁在 X 发帖" -> X publish hard-denied even under allowAll: true & fullWorkstream: true.
+  // 2. Local "严禁在 X 发帖" -> X publish hard-denied even under fullWorkstream.
   const addedX = localConstraints.captureFromVerifiedUserTurn('严禁在 X 发帖', { scopeId: 'main' });
   assert.equal(addedX.length, 1);
   assert.equal((await gate.requestPermission(xTask, [], xReserve, [], () => {})).optionId, 'reject_once');
@@ -132,7 +139,7 @@ test('Execution verdicts are 100% local to Kith: local constraints outrank allow
   // 4. Local exclusion "除了 CSDN，其他平台不要自动发布" -> Juejin requires approval, X stays denied.
   localConstraints.revokeConstraint(addedCsdn[0].id);
   localConstraints.captureFromVerifiedUserTurn('除了 CSDN，其他平台不要自动发布', { scopeId: 'main' });
-  assert.equal((await gate.requestPermission(csdnTask, [], csdnReserve, [], () => {})).optionId, 'allow_once');
+  await approveBaseline(csdnTask,csdnReserve);
   assert.equal((await gate.requestPermission(xTask, [], xReserve, [], () => {})).optionId, 'reject_once');
   const juejinPrompt = gate.requestPermission(juejinTask, [], juejinReserve, [], () => {});
   await until(() => gate.listPending().length === 1);

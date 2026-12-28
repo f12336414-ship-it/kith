@@ -107,8 +107,7 @@ export async function openChatSessionHandle(
     chatRoDir: string;
     engine: AgentEnginePort;
     capabilityServer: CapabilityServerPort;
-    getChatExternalMcps?: () => AcpMcpServerConfig[];
-    resolveWorkId?: (slug: string) => string | undefined;
+      resolveWorkId?: (slug: string) => string | undefined;
     memoryDelegation?: Pick<MemoryDelegationManager, 'openForChatSession'>;
   },
   scopeId: string,
@@ -125,7 +124,6 @@ export async function openChatSessionHandle(
     : undefined;
   const mcpServers = [
     deps.capabilityServer.getMcpServerConfig('chat'),
-    ...(deps.getChatExternalMcps?.() ?? []),
     ...(lease?.active && lease.mcpServer ? [lease.mcpServer] : []),
   ];
   try {

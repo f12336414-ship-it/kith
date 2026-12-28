@@ -18,7 +18,7 @@ function fixture(t) {
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const effects = [], notifications = [];
   const gate = new TaskApprovalGate({getById:()=>({status:'running'}),markSideEffect:id=>effects.push(id)},
-    {create(){throw Error('unexpected approval')}}, {}, {notify:async(...args)=>notifications.push(args)}, {},dir);
+    {create(){throw Error('unexpected approval')}}, {}, {notify:async(...args)=>notifications.push(args)}, {},dir,undefined,{checkMemoryConstraint:()=>null});
   const controller = new AbortController();
   const active = {traceEvents:[],task:{id:ctx.taskId,kind:'research',payloadJson:'{}'},signal:controller.signal,acceptingTools:true};
   gate.bindActiveTaskLookup(id=>id===ctx.taskId ? active : undefined);

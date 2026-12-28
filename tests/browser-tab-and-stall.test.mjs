@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -140,6 +141,7 @@ test('WorkerStallWatchdog pauses during waiting_approval and aborts hung worker 
     let releaseCalled = 0;
     let cancelledCalled = 0;
     const manager = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
       workspaceDir: ws,
       taskRepo: store.tasks,
       approvalRepo: store.approvals,

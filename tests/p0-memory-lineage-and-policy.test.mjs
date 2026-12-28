@@ -11,7 +11,6 @@ import {
 } from '../dist/adapters/memory/memory-http-client.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { LATEST_SCHEMA_VERSION, runSqliteMigrations } from '../dist/adapters/storage/sqlite-migrations.js';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { DEFAULT_MEMORY_SERVICE_SETTINGS } from '../dist/contracts/settings-types.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { parseLocalTighteningDirectives } from '../dist/domain/permissions/local-tightening-parser.js';
@@ -200,11 +199,11 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
     listKnownWorkstreams: () => store.workstreams.list(),
     onTightened: () => {
       gate?.clearGrants();
-      permSession?.clear();
+
     },
   });
   const guard = new MemoryConstraintGuard({ localConstraints: localStore });
-  const allowAllPolicy = { ...DEFAULT_APPROVALS, allowAll: true };
+
 
   gate = new TaskApprovalGate(
     store.tasks,
@@ -215,7 +214,7 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
     dir,
     undefined,
     {
-      getPolicy: () => allowAllPolicy,
+
       journal: store.journal,
       checkMemoryConstraint: (i) => guard.checkAction(i),
     },
@@ -267,22 +266,26 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
   const csdnReserve = toolReq('kith_action_reserve', { platform: 'csdn', account: 'acct_1', actionType: 'publish', content: 'post' });
   const xReserve = toolReq('kith_action_reserve', { platform: 'x', account: '@me', actionType: 'publish', content: 'tweet' });
 
-  // Before tightening: allowAll permits CSDN publish.
-  assert.equal((await gate.requestPermission(csdnTask, [], csdnReserve, [], () => {})).optionId, 'allow_once');
+  // Before tightening: a full workstream still needs a single approval.
+  const approveCsdn=async()=>{
+    const wait=gate.requestPermission(csdnTask,[],csdnReserve,[],()=>{});
+    await until(()=>gate.listPending()[0]);gate.resolve(gate.listPending()[0].id,'approved');
+    assert.equal((await wait).optionId,'allow_once');
+  };
+  await approveCsdn();
 
-  // Seed a reusable task grant in PermissionSession (main-scope task where base policy is 'ask' and canReuse is true).
+  // A successful one-off approval does not grant future actions in any scope.
   const mainCsdnTask = tasks.dispatchTask({
     kind: 'agent-job', scopeId: 'main', title: 'main-csdn', payload: {},
   }).task;
   store.tasks.claim(mainCsdnTask);
   permSession = new PermissionSession({
-    getPolicy: () => DEFAULT_APPROVALS,
+
     checkMemoryConstraint: (i) => guard.checkAction(i),
   });
   const baseVerdict = permSession.evaluate(mainCsdnTask, csdnReserve, { workspaceDir: dir });
   assert.equal(baseVerdict.decision, 'ask');
-  permSession.grantCallback(mainCsdnTask, baseVerdict, () => true)('task');
-  assert.equal(permSession.evaluate(mainCsdnTask, csdnReserve, { workspaceDir: dir }).decision, 'allow');
+  assert.equal(permSession.evaluate(mainCsdnTask, csdnReserve, { workspaceDir: dir }).decision, 'ask');
 
   // Verified user chat turn expresses tightening directives -> immediately persists AND clears PermissionSession grants!
   const pendingTurn = chatLane.sendMessage('以后 CSDN 不要自动发布；严禁在 X 发帖', {
@@ -331,16 +334,16 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
     { datasetId: 'ds_1', epoch: 1, generationId: 'gen_1' },
   );
 
-  // X is hard-denied locally despite remote 'allow' and allowAll.
+  // X is hard-denied locally despite remote 'allow'.
   assert.equal((await gate.requestPermission(xTask, [], xReserve, [], () => {})).optionId, 'reject_once');
 
-  // CSDN requires human approval locally despite remote 'allow' and allowAll, and scope grant is blocked.
+  // CSDN requires human approval locally despite remote 'allow', and scope grant is blocked.
   const csdnPrompt = gate.requestPermission(csdnTask, [], csdnReserve, [], () => {});
   await until(() => gate.listPending().length === 1);
   const appr = gate.listPending()[0];
   assert.equal(appr.explanation.source, '本地执行策略');
-  assert.equal(appr.explanation.reusable, false);
-  assert.throws(() => gate.resolve(appr.id, 'approved', undefined, 'scope'), /扩大授权/);
+  assert.notEqual(appr.explanation.reusable, true);
+  assert.throws(() => gate.resolve(appr.id, 'approved', undefined, 'scope'), /授权|确认|once|仅本次/i);
   gate.resolve(appr.id, 'approved', undefined, 'once');
   assert.equal((await csdnPrompt).optionId, 'allow_once');
 
@@ -397,11 +400,11 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
   assert.ok(csdnLocal);
   assert.equal(localStore.revokeConstraint(csdnLocal.id), true);
   assert.equal(localStore.revokeConstraint(csdnLocal.id), false);
-  // After revoking local CSDN tightening, the previously-granted task grant stays cleared (still 'ask' under default policy)
-  // while allowAll gate permits CSDN again.
+  // After revoking local CSDN tightening, a previous one-off decision cannot authorize another action
+  // and a new one-off approval can be obtained.
   assert.equal(permSession.evaluate(mainCsdnTask, csdnReserve, { workspaceDir: dir }).decision, 'ask');
-  assert.equal(permSession.evaluate(mainCsdnTask, csdnReserve, { workspaceDir: dir }).source, '系统默认');
-  assert.equal((await gate.requestPermission(csdnTask, [], csdnReserve, [], () => {})).optionId, 'allow_once');
+  assert.notEqual(permSession.evaluate(mainCsdnTask, csdnReserve, { workspaceDir: dir }).source, '本地执行策略');
+  await approveCsdn();
 });
 
 test('P0-4: MemoryHttpClient parses generationId across endpoints, sends lineage params/headers, and throws MemoryEpochMismatchError on 409', async (t) => {

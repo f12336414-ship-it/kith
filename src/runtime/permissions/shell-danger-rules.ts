@@ -2,7 +2,7 @@ import { targetsLocalControl } from '../../kernel/local-control.js';
 import { SENSITIVE_PATH_RE } from './permission-paths.js';
 
 interface ShellAssessment {
-  rule: 'protected' | 'restricted' | 'outside' | 'shellRead' | 'workspaceWrite' | 'unverifiedShell';
+  rule: 'protected' | 'restricted' | 'outside' | 'shellRead' | 'workspaceWrite' | 'deleteFile' | 'unverifiedShell';
   reason: string;
 }
 
@@ -246,5 +246,9 @@ export function classifyHostShellBoundary(command: string, allowsWrite: (target:
   const probe = fullWorkstream && ENV_NAME_PROBE.exec(command.trim());
   if (probe && (!probe[1] || allowsWrite(probe[1]))) return [READ];
   const segments = splitShellSegments(command);
-  return segments.length ? segments.map(({ text }) => classifySegment(text, allowsWrite)) : [UNKNOWN];
+  return segments.length ? segments.flatMap(({ text }) => {
+    const row = classifySegment(text, allowsWrite);
+    return row.rule === 'workspaceWrite' && /^(?:rm|rmdir)(?:\s|$)/.test(stripSafeRedirects(text).trim())
+      ? [row, { rule: 'deleteFile' as const, reason: '删除本次工作区文件' }] : [row];
+  }) : [UNKNOWN];
 }

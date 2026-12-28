@@ -5,6 +5,7 @@ import { approvalToolName } from './approval-title.js';
 import { targetKey } from './permission-match.js';
 import { canonicalMailRequest, prepareMailPermit } from './mail-approval.js';
 import type { MailSendPermit } from '../../contracts/mail-mandates.js';
+import { redactJson } from '../../kernel/dlp.js';
 import { ApprovalTickets } from './approval-tickets.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { EventBusPort } from '../../contracts/events.js';
@@ -24,6 +25,8 @@ export interface ActiveTaskContext {
   cwd?: string;
   signal?: AbortSignal;
   acceptingTools?: boolean;
+  trustedBrowserServers?: ReadonlySet<string>;
+  trustedMemoryTools?: ReadonlySet<string>;
   onLocksReleased: () => void;
 }
 
@@ -83,7 +86,6 @@ export class TaskApprovalGate {
       return result;
     } finally { resultApproval.release?.(); }
   }
-
   async waitForTaskTools(taskId: string): Promise<void> { await this.turns.get(taskId); }
 
   async approveDesktop(active: ActiveTaskContext, servers: string[]): Promise<boolean> {
@@ -138,9 +140,10 @@ export class TaskApprovalGate {
   async requestPermission(
     task: TaskRecord, resourceKeys: string[], req: PermissionRequest,
     traceEvents: Array<Record<string, unknown>>, onLocksReleased: () => void,
-    allowedWriteRoots?: readonly string[], signal?: AbortSignal, cwd?: string
+    allowedWriteRoots?: readonly string[], signal?: AbortSignal, cwd?: string,
+    trusted?: Pick<ActiveTaskContext,'trustedBrowserServers' | 'trustedMemoryTools'>
   ): Promise<PermissionDecision> {
-    const active: ActiveTaskContext = { task, resourceKeys, traceEvents, onLocksReleased, allowedWriteRoots, cwd, signal };
+    const active: ActiveTaskContext = { task, resourceKeys, traceEvents, onLocksReleased, allowedWriteRoots, cwd, signal, ...trusted };
     const release = await this.enter(task.id);
     try {
       if (!this.isAvailable(active)) return cancelled('Task cancelled or inactive.');
@@ -163,19 +166,16 @@ export class TaskApprovalGate {
 
   clearGrants(taskId?: string): void {
     this.tickets.clear(taskId);
-    this.session.clear(taskId);
   }
 
   cancelForTask(taskId: string): void {
     this.tickets.clear(taskId);
-    this.session.clear(taskId);
     this.queue.clear(taskId);
   }
 
   dispose(): void {
     this.disposed = true;
     this.tickets.clear();
-    this.session.clear();
     this.queue.clear();
   }
 
@@ -203,7 +203,8 @@ export class TaskApprovalGate {
   private evaluate(active: ActiveTaskContext, req: PermissionRequest, excludeMailReservation?: string) {
     const { task, allowedWriteRoots, cwd } = active;
     return this.session.evaluate(task, req, { allowedWriteRoots, cwd,
-      workspaceDir: this.workspaceDir, canonicalizePath: this.canonicalizePath }, excludeMailReservation);
+      workspaceDir: this.workspaceDir, canonicalizePath: this.canonicalizePath,
+      trustedBrowserServers: active.trustedBrowserServers, trustedMemoryTools: active.trustedMemoryTools }, excludeMailReservation);
   }
 
   private async admit(active: ActiveTaskContext, req: PermissionRequest,
@@ -230,6 +231,13 @@ export class TaskApprovalGate {
       return false;
     }
     if (decision === 'ask') {
+      // A single approval is only meaningful when the owner can see the actual parameters.
+      if (req.rawInput === undefined || redactJson(req.rawInput) !== JSON.stringify(req.rawInput)) {
+        denied?.('DENY_SYSTEM: 无法呈现完整未脱敏操作参数');
+        this.services.journal?.append(decisionEntry(task.id,{ ...verdict, decision: 'deny', source: 'DENY_SYSTEM', detail: '无法呈现完整未脱敏操作参数' }));
+        traceEvents.push({ step: 'permission_auto_denied', ...event, decision: 'deny', reason: '无法核对完整操作' });
+        return false;
+      }
       const key = tool && this.tickets.key(task.id, req);
       let receiptId = phase === 'execute' && key ? this.tickets.consumeReceipt(key) : undefined;
       if (!receiptId) {
@@ -262,12 +270,7 @@ export class TaskApprovalGate {
   private async prompt(active: ActiveTaskContext, req: PermissionRequest, reason: string, verdict: PermissionVerdict, receipt: (id: string) => void): Promise<'approved' | 'denied'> {
     const { task, signal } = active;
     const prefix = req.toolName === 'task_budget' ? '' : this.activeTaskLookup?.(task.id)?.platforms?.prefix() ?? '';
-    const grant = this.session.grantCallback(task, verdict, () => {
-      const evaluated = this.evaluate(active, req);
-      return this.isAvailable(active) && evaluated.decision === 'ask' && evaluated.rule === verdict.rule &&
-        targetKey(evaluated.facts) === targetKey(verdict.facts) && evaluated.facts.limited === verdict.facts.limited;
-    });
-    const { id: approvalId, toolName, title, announce, answer } = this.queue.create(task, req, verdict, reason, prefix, grant);
+    const { id: approvalId, toolName, title, announce, answer } = this.queue.create(task, req, verdict, reason, prefix);
     receipt(approvalId);
     const onAbort = () => this.queue.cancel(approvalId, 'Task cancelled');
     try {

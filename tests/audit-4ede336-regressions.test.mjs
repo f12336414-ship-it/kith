@@ -9,7 +9,6 @@ import { ImNotifier } from '../dist/adapters/channels/im-notifier.js';
 import { createKnowledgeRoutes } from '../dist/adapters/channels/web-routes-knowledge.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { isCreationCandidateReady } from '../dist/domain/discovery/creation.js';
 import { DEFAULT_CONTEXT_SLOTS } from '../dist/kernel/context-budget.js';
 import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
@@ -118,6 +117,10 @@ test('Audit #2 & #6 JSON: model_reconcile requires public URL, local externalId 
     });
     try {
       const e = h.env;
+      e.bus.on('task.approval_needed', ev => {
+        assert.equal(ev.toolName, 'kith_action_reconcile');
+        void e.taskLane.resolveApproval(ev.approvalId, 'approved');
+      });
       e.workstreams.createWorkstream({ slug: 'blog-ops', title: 'Blog', autonomy: 'full', status: 'active' });
       const evt = e.store.events.ingest({
         source: 'monitor', sourceAccount: 'csdn', eventType: 'comment.new', platform: 'csdn',
@@ -278,16 +281,12 @@ test('Audit #6: Paused email poll late result has 0 side effects and registered 
       assert.equal(e.tasks.listTasks(20).length, 0);
       assert.equal(e.deliveries.length, 0);
 
-      // Registered monitor dimension mismatch + tampered digest under generic sandbox=allow.
+      // Custom monitor script requires a fresh once approval.
       const rel = 'monitors/test-case.mjs';
       const full = path.join(ws, 'tools', rel);
       fs.mkdirSync(path.dirname(full), { recursive: true });
       const script = 'console.log(JSON.stringify({ok:true,changed:false,events:[]}))';
       fs.writeFileSync(full, script);
-      const pol = structuredClone(DEFAULT_APPROVALS);
-      pol.defaults.sandbox = 'allow';
-      pol.registeredMonitors = [{ path: rel, sha256: sha256(script), allowNetwork: false, runner: 'python3', scopeId: 'ws:blog-ops', platform: 'github' }];
-      e.settings.update({ approvals: pol });
       e.store.monitors.upsertPlan({
         id: 'p_reg', slug: 'blog-ops', name: 'Test', platform: 'csdn', kind: 'l2_script',
         target: rel, eventType: 'comment.new', intervalSec: 60, allowNetwork: false, nextRunAt: new Date(1000).toISOString(),

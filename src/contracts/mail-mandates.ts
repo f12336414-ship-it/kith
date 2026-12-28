@@ -2,6 +2,8 @@ import { isValidEmailAddress } from './email-presets.js';
 
 /** First business capability: one bound SMTP sender; no attachment, shell or browser capabilities. */
 export interface MailMandateSpec {
+  /** Descriptive user goal; never an input to the capability or permission predicate. */
+  goal?: string;
   scopeId: string;
   accountId: string;
   sender: string;
@@ -42,9 +44,10 @@ export type MailDecision = {
   reason: string;
   mandateId?: string;
   quotaDay?: string;
-  review?: { id: string; version: number; softCriteria: string[] };
+  review?: { id: string; version: number; goal?: string; softCriteria: string[] };
 };
 export interface MailMandateManagement {
+  preview(input: unknown, now?: Date): MailMandateSpec;
   list(): MailMandate[];
   issue(spec: MailMandateSpec, sourceMessageId: string): MailMandate;
   revoke(id: string, expectedVersion: number, sourceMessageId: string): MailMandate;
@@ -82,7 +85,9 @@ function integer(value: unknown, min: number, max: number, name: string): number
 export function normalizeMailMandateSpec(input: unknown, now = new Date()): MailMandateSpec {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid mail mandate');
   const v = input as Record<string, unknown>;
-  if (Object.keys(v).some(k => !['scopeId', 'accountId', 'sender', 'recipients', 'expiresAt', 'dailyLimit', 'timeZone', 'weekdays', 'startMinute', 'endMinute', 'softCriteria'].includes(k))) throw new Error('Unexpected mail mandate field');
+  if (Object.keys(v).some(k => !['goal', 'scopeId', 'accountId', 'sender', 'recipients', 'expiresAt', 'dailyLimit', 'timeZone', 'weekdays', 'startMinute', 'endMinute', 'softCriteria'].includes(k))) throw new Error('Unexpected mail mandate field');
+  const goal = v.goal;
+  if (goal !== undefined && (typeof goal !== 'string' || !goal.trim() || goal.length > 500)) throw new Error('Invalid descriptive goal');
   if (typeof v.scopeId !== 'string' || !/^(main|ws:[\p{L}\p{N}_-]{1,96})$/u.test(v.scopeId)) throw new Error('Invalid mail mandate scope');
   if (typeof v.accountId !== 'string' || !/^[\w.:-]{1,128}$/.test(v.accountId)) throw new Error('Invalid sender account ID');
   if (typeof v.expiresAt !== 'string' || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(v.expiresAt) || !(Date.parse(v.expiresAt) > now.getTime())) throw new Error('expiresAt must be a future timestamp with time zone');
@@ -96,7 +101,7 @@ export function normalizeMailMandateSpec(input: unknown, now = new Date()): Mail
   const weekdays = [...new Set(v.weekdays.map(n => integer(n, 1, 7, 'weekday')))].sort();
   const soft = v.softCriteria ?? [];
   if (!Array.isArray(soft) || soft.length > 12 || soft.some(s => typeof s !== 'string' || !s.trim() || s.length > 300)) throw new Error('Invalid softCriteria');
-  return { scopeId: v.scopeId, accountId: v.accountId, sender: mailAddress(v.sender), recipients: mailAddressList(v.recipients),
+  return { ...(typeof goal === 'string' ? { goal: goal.trim() } : {}), scopeId: v.scopeId, accountId: v.accountId, sender: mailAddress(v.sender), recipients: mailAddressList(v.recipients),
     dailyLimit: integer(v.dailyLimit, 1, 1000, 'dailyLimit'), expiresAt, timeZone, weekdays, startMinute, endMinute,
     ...(soft.length ? { softCriteria: soft.map(s => (s as string).trim()) } : {}) };
 }

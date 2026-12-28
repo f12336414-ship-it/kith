@@ -218,7 +218,7 @@ test('Temp workers are physically isolated from browser cookies, external action
       });
       assert.equal(mounted.servers.length, 0);
 
-      const permSession = new PermissionSession({});
+      const permSession = new PermissionSession({checkMemoryConstraint:()=>null});
       const allowedRoots = tempTask.capabilityCeiling.allowedWriteRoots;
       const deliverableFile = path.join(ws, 'artifacts', 'missions', detail.mission.id, 'eval', 'out.md');
       const outsideFile = path.join(ws, 'memory', 'core.md');
@@ -659,12 +659,12 @@ test('Regression Sec P0-1, P0-2, P0-3 & Arch P1-3: symlink escape, network/polic
       assert.equal(mount.workspaceRoot, path.resolve(ws, 'sandbox', 'temp', evalNode.id));
 
       // Temp worker sandbox allowNetwork=true denied; explicit sandbox:'deny' policy respected
-      const permDefault = new PermissionSession({});
+      const permDefault = new PermissionSession({checkMemoryConstraint:()=>null});
       assert.equal(
         permDefault.evaluate(tempTask, { sessionId: 's', toolName: 'kith_sandbox_exec', title: 'sbx', rawInput: { command: 'curl x', allowNetwork: true }, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] }).decision,
         'deny',
       );
-      const permDenySbx = new PermissionSession({ getPolicy: () => ({ defaults: { sandbox: 'deny' }, scopes: {} }) });
+      const permDenySbx = new PermissionSession({ checkMemoryConstraint: i=>i.rule==='sandbox'?{decision:'deny',reason:'owner constraint'}:null });
       assert.equal(
         permDenySbx.evaluate(tempTask, { sessionId: 's', toolName: 'kith_sandbox_exec', title: 'sbx', rawInput: { command: 'echo ok' }, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] }).decision,
         'deny',

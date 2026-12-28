@@ -1,61 +1,65 @@
 import {escapeHtml as esc} from './markdown.js';
-import {option} from './permission-editor.js';
-import {mailScopes, postPermission} from './mail-mandates.js';
+import {mailScopes,option,postPermission} from './mail-mandates.js';
 
-const listUrl = '/api/memory/local-constraints';
-const labels = {mail:'发送邮件',publish:'公开发布',reply:'评论和回复',draft:'保存草稿',delete:'删除',sandbox:'沙箱执行',external_write:'外部写入',general:'一般执行限制'};
+const listUrl='/api/memory/local-constraints';
+const labels={mail:'发邮件',publish:'公开发布',reply:'评论和回复',draft:'保存草稿',delete:'删除',sandbox:'运行脚本',external_write:'外部修改',general:'一般操作'};
 
-export async function renderRestrictions(root, {api, emails=[], workstreams=[]}) {
-  const scopes = new Map([['global','全部工位和主对话'],...mailScopes(workstreams)]);
-  root.innerHTML = `<article class="perm-callout perm-safety"><strong>禁令比委托优先</strong><p>在主对话中说“先别发邮件”可立即停止全范围受控发信；在工位内普通停发只限制该工位。其他动作的已识别禁令同样在这里查看。已在途的外部操作无法撤回。</p></article>
-    <details class="perm-record" open><summary>添加发信限制</summary>
-      <form data-restrict><div class="perm-filter">
-        <label>范围<select name="scopeId">${[...scopes].map(([id,n])=>option(id,n,'global')).join('')}</select></label>
-        <label>发件账号<select name="accountId"><option value="">全部账号</option>${emails.map(a=>option(a.id,a.email,'')).join('')}</select></label>
-        <label>执行限制<select name="effect"><option value="forbid">禁止发送</option><option value="ask">逐封确认</option></select></label>
-      </div><button type="submit" class="btn btn-danger">立即生效</button></form>
-      <p>表单仅支持受控邮件；其他已有禁令来自明确的用户指令。未迁移工具的基础限制在高级安全设置管理。</p>
-    </details>
-    <div class="perm-section-head"><h4>已生效的执行限制</h4><button type="button" class="btn btn-sm" data-reload>刷新</button></div>
+function selectorSummary(target,scopes){
+  if(!target)return '';
+  const scope=scopes.get(target.scopeId)||target.scopeId;
+  return [scope,target.platform,target.account].filter(Boolean).join(' / ')||'所有对象';
+}
+
+export function renderRestrictions(root,{api,emails=[],workstreams=[],onChanged}){
+  const scopes=new Map([['global','所有事情'],...mailScopes(workstreams)]);
+  root.innerHTML=`<p>你可以直接告诉 Kith “先别发邮件”。在主对话说时会停止全范围；在某一工位说时只限制该工位。明确的限制优先于已保存的授权。</p>
+    <div class="goal-actions"><button class="btn btn-danger" type="button" data-stop-mail>停止所有发信</button><button class="btn" type="button" data-confirm-mail>每封发信先问我</button></div>
+    <details><summary>只限制某个邮箱或工位</summary><form data-restrict>
+      <label>适用于<select name="scopeId">${[...scopes].map(([id,n])=>option(id,n,'global')).join('')}</select></label>
+      <label>发件邮箱<select name="accountId"><option value="">全部邮箱</option>${emails.map(a=>option(a.id,a.email,'')).join('')}</select></label>
+      <label>限制方式<select name="effect"><option value="forbid">停止发送</option><option value="ask">每封先问我</option></select></label>
+      <button type="submit" class="btn">确认添加限制</button>
+    </form></details>
     <div data-restrictions aria-live="polite">正在读取…</div><p role="status"></p>`;
-  const $ = s => root.querySelector(s);
-  const status = $('[role=status]'), list = $('[data-restrictions]'), form = $('[data-restrict]');
+  const $=s=>root.querySelector(s),list=$('[data-restrictions]'),status=$('[role=status]');
   let generation=0;
-  async function refresh() {
-    const seq=++generation;
-    list.inert=true;
-    try {
-      const {constraints} = await api(listUrl);
-      if (seq!==generation || !root.isConnected) return;
-      list.innerHTML=constraints.map(r=> {
-        const scope=scopes.get(r.scopeKey)||r.scopeKey;
-        const account=r.mailTarget?.account;
-        return `<article class="perm-record"><div class="perm-section-head"><strong>${esc(labels[r.actionKey]||r.actionKey)}</strong>
-          <span class="perm-state ${r.effect==='forbid'?'is-danger':'is-warning'}">${r.effect==='forbid'?'禁止':'需要确认'}</span></div>
-          <p>${esc(scope)} · ${esc(r.actionKey==='mail'?(account||'所有发件账号'):r.scopeKey)}</p>
-          <div>${esc(r.sourceText)}</div><p>生效时间：${esc(new Date(r.createdAt).toLocaleString())}</p>
-          <button type="button" class="btn btn-sm" data-lift="${esc(r.id)}">撤销此限制</button></article>`;
-      }).join('')||'<div class="perm-empty">暂无显式执行限制；系统硬边界与已有高级规则仍有效。</div>';
-      for(const btn of list.querySelectorAll('[data-lift]')) btn.onclick=async()=>{
-        const r=constraints.find(item=>item.id===btn.dataset.lift);
-        if(!r||!confirm('撤销此限制后，已有授权可能恢复自动执行。其余限制仍有效。确定撤销？\n'+r.sourceText)) return;
+  async function refresh(){
+    const seq=++generation;list.inert=true;
+    try{
+      const {restrictions}=await api('/api/permissions');
+      if(seq!==generation||!list.isConnected)return;
+      list.innerHTML=restrictions.map(r=>`<article class="goal-card goal-restriction">
+        <div class="goal-heading"><strong>${esc(labels[r.actionKey]||r.actionKey)}</strong><span class="goal-tag">${r.effect==='forbid'?'已停止':'需要确认'}</span></div>
+        <p>${esc(scopes.get(r.scopeKey)||r.scopeKey)}${r.mailTarget?.account?' · '+esc(r.mailTarget.account):''}
+          ${r.exactTarget?.platform?' · '+esc(r.exactTarget.platform):''}${r.exactTarget?.account?' · '+esc(r.exactTarget.account):''}</p>
+        ${r.exactTarget?.rule?`<small>保留的原操作限制：${esc(r.exactTarget.rule)}</small>`:''}
+        ${r.exactTarget?.excluded?.length?`<small>此限制不覆盖以下旧例外（例外本身不授权）：${r.exactTarget.excluded.map(x=>esc(selectorSummary(x,scopes))).join('；')}</small>`:''}
+        <p>${esc(r.sourceText)}</p><button type="button" class="btn btn-sm" data-lift="${esc(r.id)}">解除这项限制</button></article>`).join('')||'<p class="goal-empty">没有额外执行限制。Kith 的系统保护仍有效。</p>';
+      for(const btn of list.querySelectorAll('[data-lift]'))btn.onclick=async()=>{
+        const r=restrictions.find(item=>item.id===btn.dataset.lift);
+        if(!confirm('解除后，原本获准的目标可能恢复自动执行。确定解除？\n'+r.sourceText))return;
         btn.disabled=true;
-        try {
-          await postPermission(api,listUrl+'/'+encodeURIComponent(r.id)+'/revoke',{reason:'从统一权限中心人工撤销'});
-          status.textContent='限制已撤销，其余限制仍有效。';await refresh();
-        }catch(e){status.textContent=e.message;btn.disabled=false;}
+        try{
+          await postPermission(api,listUrl+'/'+encodeURIComponent(r.id)+'/revoke',{reason:'用户从目标详情解除限制'});
+          status.textContent='已解除，其余限制仍有效。';await refresh();onChanged?.();
+        }catch(err){status.textContent=err.message;btn.disabled=false;}
       };
-    }catch(e){if(seq===generation)list.textContent='读取执行限制失败：'+e.message;}
+    }catch(err){if(seq===generation)list.textContent='无法读取已生效限制：'+err.message;}
     finally{if(seq===generation)list.inert=false;}
   }
-  form.onsubmit=async e=>{
-    e.preventDefault();const data=new FormData(form),btn=form.querySelector('button');
+  async function apply(value,btn){
     btn.disabled=true;
     try{
-      await postPermission(api,'/api/mail-mandates/restrictions',{scopeId:data.get('scopeId'),accountId:data.get('accountId')||undefined,effect:data.get('effect')});
-      status.textContent='执行限制已生效。';await refresh();
+      await postPermission(api,'/api/mail-mandates/restrictions',value);
+      status.textContent='限制已立即生效；在途邮件需核实。';await refresh();onChanged?.();
     }catch(err){status.textContent=err.message;}
     finally{btn.disabled=false;}
+  }
+  $('[data-stop-mail]').onclick=e=>apply({scopeId:'global',effect:'forbid'},e.currentTarget);
+  $('[data-confirm-mail]').onclick=e=>apply({scopeId:'global',effect:'ask'},e.currentTarget);
+  $('[data-restrict]').onsubmit=e=>{
+    e.preventDefault();const d=new FormData(e.currentTarget);
+    void apply({scopeId:d.get('scopeId'),accountId:d.get('accountId')||undefined,effect:d.get('effect')},e.currentTarget.querySelector('button'));
   };
-  $('[data-reload]').onclick=()=>refresh();await refresh();
+  void refresh();return {refresh};
 }

@@ -1,8 +1,8 @@
 import { DEFAULT_MEMORY_SERVICE_SETTINGS, DEFAULT_QQBOT_CONFIG, type MemoryServiceSettings } from '../../contracts/settings-types.js';
 import { DEFAULT_DISCOVERY_SETTINGS } from '../../contracts/discovery-types.js';
 import { sanitizeDiscoverySettings } from './discovery-settings.js';
-import { DEFAULT_APPROVALS } from '../../contracts/permissions.js';
-import { approvalSettings, validateApprovalDraft } from './approval-settings.js';
+import { ApprovalConfigError } from '../../contracts/permissions.js';
+import { approvalNotices } from './approval-notices.js';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -12,7 +12,7 @@ import type { SettingsPort } from '../../contracts/ports.js';
 import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset, QqBotConfig, SiteBinding, WeixinConfig } from '../../contracts/settings-types.js';
 import { SandboxConfigError, sandboxSettings } from '../../contracts/sandbox-settings.js';
 import { sanitizeEmails } from './email-settings.js';
-import { extractLegacyMailRules, persistMigratedMailRules } from './legacy-mail-migration.js';
+import { extractLegacyApprovalRules, persistMigratedApprovalRules } from './legacy-approval-migration.js';
 import type { LocalExecutionConstraintRepo } from '../../contracts/memory-constraints.js';
 const DEFAULT_WEIXIN_CONFIG: WeixinConfig = {
   enabled: false,
@@ -171,7 +171,7 @@ function sanitizeMemoryService(base: MemoryServiceSettings, patch?: Partial<Memo
 
 function createDefaultSettings(): KithSettings {
   return {
-    approvals: structuredClone(DEFAULT_APPROVALS),
+    approvalNotices: [],
     models: { revision: 0, connections: [], defaults: {}, workstreams: {} },
     sandbox: sandboxSettings({}, process.env),
     network: {
@@ -210,7 +210,7 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
     throw new SandboxConfigError('Invalid sandbox settings');
   }
   return {
-    approvals: approvalSettings(patch.approvals !== undefined ? patch.approvals : base.approvals),
+    approvalNotices: approvalNotices(patch.approvalNotices !== undefined ? patch.approvalNotices : base.approvalNotices),
     models: structuredClone(patch.models ?? base.models),
     sandbox: sandboxSettings({ ...base.sandbox, ...patch.sandbox }),
     network: { ...base.network, ...(patch.network ?? {}) },
@@ -231,7 +231,6 @@ function mergeSettings(base: KithSettings, patch: Partial<KithSettings>): KithSe
 }
 
 export class SettingsStore implements SettingsPort {
-  readonly validateApprovalDraft = validateApprovalDraft;
   private readonly settingsPath: string;
   private current: KithSettings;
   private cliSnapshot?: { expires: number; tools: DetectedCliInfo[] };
@@ -247,6 +246,7 @@ export class SettingsStore implements SettingsPort {
   }
 
   update(patch: Partial<KithSettings>): KithSettings {
+    if (Object.hasOwn(patch, 'approvals')) throw new ApprovalConfigError('旧审批权限矩阵已移除；请使用目标委托。');
     const next = mergeSettings(this.current, patch);
     this.persist(next);
     this.current = next;
@@ -276,7 +276,7 @@ export class SettingsStore implements SettingsPort {
       return defaults;
     }
     const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) as Partial<KithSettings>;
-    const migration = extractLegacyMailRules(parsed);
+    const migration = extractLegacyApprovalRules(parsed);
     let next: KithSettings;
     try { next = mergeSettings(defaults, migration.patch); }
     catch (error) {
@@ -284,7 +284,7 @@ export class SettingsStore implements SettingsPort {
       console.warn('[kith] Sandbox disabled pending correction:', error.message);
       next = mergeSettings(defaults, { ...migration.patch, sandbox: { ...defaults.sandbox, enabled: false } });
     }
-    persistMigratedMailRules(next, migration, this.localConstraints, settings => this.persist(settings));
+    persistMigratedApprovalRules(next, migration, this.localConstraints, settings => this.persist(settings));
     return next;
   }
 

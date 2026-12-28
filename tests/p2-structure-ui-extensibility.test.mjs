@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,7 +10,6 @@ import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { createDefaultDiscoveryCollectors } from '../dist/adapters/signals/discovery-collectors.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { DiscoveryService } from '../dist/runtime/discovery-service.js';
@@ -274,8 +274,9 @@ test('T24: Brand-new forum RSS source integrates E2E without core edits; single 
       // 2. Single policy rule (ws:policy-ws -> sandbox: 'deny') applies identically across ALL 4 paths:
       //    (a) chat-dispatched task, (b) scheduled workstream-step, (c) delegated child task, (d) startup-recovered task.
       workstreams.createWorkstream({ slug: 'policy-ws', title: 'Policy WS', status: 'active', autonomy: 'full' });
-      const policy = { ...DEFAULT_APPROVALS, scopes: { ...DEFAULT_APPROVALS.scopes, 'ws:policy-ws': { sandbox: 'deny' } } };
-      const perm = new PermissionSession({ getPolicy: () => policy, autonomy: () => 'full' });
+      store.localConstraints.upsert({scopeKey:'ws:policy-ws',actionKey:'sandbox',effect:'forbid',sourceText:'owner sandbox restriction'});
+      const guard=new MemoryConstraintGuard({localConstraints:store.localConstraints});
+      const perm = new PermissionSession({ checkMemoryConstraint:i=>guard.checkAction(i), autonomy: () => 'full' });
       const sandboxCall = { sessionId: 's', options: [], toolName: 'kith_sandbox_exec', kind: 'execute', title: 'sb', rawInput: { workDir: ws, command: 'ls' } };
 
       const tChat = tasks.dispatchTask({ kind: 'ops', title: 'Chat task', project: 'policy-ws', sideEffect: false }, undefined, { origin: 'user_web' }).task;
@@ -288,7 +289,7 @@ test('T24: Brand-new forum RSS source integrates E2E without core edits; single 
       assert.equal(perm.evaluate(tChat, sandboxCall, { workspaceDir: ws, cwd: ws }).decision, 'deny');
       assert.equal(perm.evaluate(tStep, sandboxCall, { workspaceDir: ws, cwd: ws }).decision, 'deny');
       assert.equal(perm.evaluate(tChild, sandboxCall, { workspaceDir: ws, cwd: ws }).decision, 'deny');
-      assert.equal(decideTaskPermission(sandboxCall, { scopeId: 'ws:policy-ws', policy }).decision, 'deny');
+      assert.equal(decideTaskPermission(sandboxCall, { scopeId: 'ws:policy-ws' }).decision, 'ask');
 
       // Interrupted task reconciled + recovered on startup also hits same deny policy!
       for (const tid of [created.taskId, tChat.id, tChild.id]) {

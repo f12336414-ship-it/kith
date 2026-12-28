@@ -42,6 +42,9 @@
           <span class="nav-icon" data-icon="briefcase"></span><span>工作</span>
           <span id="badge-work" class="pill hidden">0</span>
         </button>
+        <button type="button" class="nav-item" id="btn-open-goals">
+          <span class="nav-icon" data-icon="shield"></span><span>我交给 Kith 的事</span>
+        </button>
         <button type="button" class="nav-item" data-view="memory">
           <span class="nav-icon" data-icon="memory"></span><span>共同记忆</span>
         </button>
@@ -403,6 +406,15 @@
         <button type="submit" class="btn btn-primary">保存技能</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- One owner-facing goal and decision surface. -->
+  <dialog id="goals-dialog" class="modal modal-lg goal-dialog" closedby="any" aria-labelledby="goals-title">
+    <div class="modal-head">
+      <div class="modal-head-text"><h2 id="goals-title">我交给 Kith 的事</h2><p class="modal-sub">目标、授权和需要你决定的事</p></div>
+      <button type="button" id="btn-close-goals" class="icon-btn" aria-label="关闭目标"></button>
+    </div>
+    <div id="goals-root" class="goal-dialog-body"></div>
   </dialog>
 
   <!-- Settings Modal -->

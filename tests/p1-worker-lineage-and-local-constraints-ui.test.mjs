@@ -14,13 +14,12 @@ import { WebSessions } from '../dist/adapters/channels/web-sessions.js';
 import { sanitizeSyncEventForWire } from '../dist/adapters/memory/memory-lineage-http.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { LATEST_SCHEMA_VERSION, runSqliteMigrations } from '../dist/adapters/storage/sqlite-migrations.js';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { DEFAULT_MEMORY_SERVICE_SETTINGS } from '../dist/contracts/settings-types.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { LocalConstraintStore } from '../dist/runtime/memory/local-constraint-store.js';
 import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import { MemoryDelegationManager } from '../dist/runtime/memory/memory-delegation-manager.js';
-import { PermissionReview } from '../dist/runtime/permissions/permission-review.js';
+import { auditGoalPolicy } from '../dist/runtime/permissions/permission-audit.js';
 import { PermissionSession } from '../dist/runtime/permissions/permission-session.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
 import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
@@ -284,24 +283,22 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
     listKnownWorkstreams: () => store.workstreams.list(),
     onTightened: () => {
       gate?.clearGrants();
-      permSession?.clear();
+
     },
   });
   const guard = new MemoryConstraintGuard({ localConstraints });
-  const review = new PermissionReview(store, dir);
 
-  const allowAllPolicy = { ...DEFAULT_APPROVALS, allowAll: true };
   gate = new TaskApprovalGate(
     store.tasks, store.approvals, new ResourceLockManager(store.locks),
     { notify: async () => {} }, bus, dir, undefined,
     {
-      getPolicy: () => allowAllPolicy,
+
       journal: store.journal,
       checkMemoryConstraint: (i) => guard.checkAction(i),
     },
   );
   permSession = new PermissionSession({
-    getPolicy: () => DEFAULT_APPROVALS,
+
     checkMemoryConstraint: (i) => guard.checkAction(i),
   });
 
@@ -315,7 +312,7 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
           clearGrantsCalls += 1;
           gate.clearGrants();
           defaultGate?.clearGrants();
-          permSession.clear();
+
         },
       }),
     ],
@@ -443,12 +440,12 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
   });
   assert.equal(unknownRes.status, 404);
 
-  // 4. Seed BOTH a reusable PermissionSession task grant AND a TaskApprovalGate provider ticket (on a default-policy gate) to prove revoke clears BOTH!
+  // 4. Seed a real TaskApprovalGate once-only provider ticket to prove revocation invalidates it.
   defaultGate = new TaskApprovalGate(
     store.tasks, store.approvals, new ResourceLockManager(store.locks),
     { notify: async () => {} }, bus, dir, undefined,
     {
-      getPolicy: () => DEFAULT_APPROVALS,
+
       journal: store.journal,
       checkMemoryConstraint: (i) => guard.checkAction(i),
     },
@@ -461,8 +458,7 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
   const juejinReq = toolReq('kith_action_reserve', { platform: 'juejin', account: 'me', actionType: 'publish', content: 'hi' });
   const vBefore = permSession.evaluate(mainTask, juejinReq, { workspaceDir: dir });
   assert.equal(vBefore.decision, 'ask');
-  permSession.grantCallback(mainTask, vBefore, () => true)('task');
-  assert.equal(permSession.evaluate(mainTask, juejinReq, { workspaceDir: dir }).decision, 'allow');
+  assert.equal(permSession.evaluate(mainTask, juejinReq, { workspaceDir: dir }).decision, 'ask');
 
   // Issue a real provider approval ticket on defaultGate (approving once in provider phase issues ticket for execute phase).
   const providerWait = defaultGate.requestPermission(mainTask, [], juejinReq, [], () => {});
@@ -470,7 +466,7 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
   defaultGate.resolve(defaultGate.listPending()[0].id, 'approved', undefined, 'once');
   assert.equal((await providerWait).optionId, 'allow_once');
 
-  // Verify CSDN publish is currently blocked ('ask') by local constraint even under allowAll.
+  // Verify CSDN publish is currently blocked ('ask') by local constraint.
   assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision, 'ask');
 
   // 5. Authenticated POST /api/memory/local-constraints/:id/revoke succeeds, audits, clears grants/tickets, and unblocks CSDN publish!
@@ -488,7 +484,7 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
   assert.ok(typeof revokeRes.json.constraint.revokedAt === 'string');
   assert.equal(clearGrantsCalls, 1);
 
-  // Cached task grant in PermissionSession was immediately invalidated!
+  // There is no reusable task grant: subsequent calls still require single approval.
   assert.equal(permSession.evaluate(mainTask, juejinReq, { workspaceDir: dir }).decision, 'ask');
   // And the issued provider approval ticket on defaultGate was also invalidated -> authorizeToolCall must re-prompt!
   const execAuth = defaultGate.authorizeToolCall(mainTask.id, 'kith_action_reserve', juejinReq.rawInput);
@@ -525,7 +521,7 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
   assert.equal(allAfter.json.constraints.length, 2);
   assert.ok(allAfter.json.constraints.find((c) => c.id === csdnConstraint.id)?.revokedAt);
 
-  // PermissionJournal recorded structured audit entry AND PermissionReview.preview() remains healthy.
+  // PermissionJournal recorded structured audit entry and the goal policy report observes it.
   const auditEntries = store.journal.recent(10);
   const revokeAudit = auditEntries.find((e) => e.outcome === 'local_constraint_revoked');
   assert.ok(revokeAudit);
@@ -535,8 +531,8 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
   assert.equal(revokeAudit.actionKey, 'publish');
   assert.ok(revokeAudit.sourceText?.includes('CSDN'));
   assert.equal(revokeAudit.reason, '误识别撤销测试');
-  const preview = review.preview(DEFAULT_APPROVALS, { scopeId: 'main' }, DEFAULT_APPROVALS);
-  assert.ok(preview && typeof preview.total.reviewed === 'number');
+  const audit=auditGoalPolicy(localConstraints.listActive(),store.journal);
+  assert.ok(audit.observedDecisions>=1);assert.equal(audit.activeRestrictions,1);
 
   // 6. The memory library links to the single permissions editor; it cannot revoke itself.
   const indexHtml = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');

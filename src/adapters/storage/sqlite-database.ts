@@ -78,8 +78,9 @@ export function acquireWorkspaceLease(workspace: string): () => void {
 }
 
 export function createSqliteStorage(dbPath: string, workspaceDir: string,
-  { sanitize = String, projectSlug = String }: { sanitize?: (text: string) => string; projectSlug?: (name: string) => string } = {}
+  { sanitize: suppliedSanitize, projectSlug = String }: { sanitize?: (text: string) => string; projectSlug?: (name: string) => string } = {}
 ): SqliteStorageBundle {
+  const sanitize = suppliedSanitize ?? String;
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const artifactsDir = path.join(workspaceDir, 'artifacts');
   const artifacts = new SqliteArtifactStore(dbPath, artifactsDir);
@@ -137,7 +138,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     localConstraints: new SqliteLocalConstraints(db),
     usage: new SqliteUsageStore(db),
     approvals: runtimeStore, journal,
-    actions: new SqliteActionStore(db), mailMandates: new SqliteMailMandates(db),
+    actions: new SqliteActionStore(db), mailMandates: new SqliteMailMandates(db, undefined, suppliedSanitize),
     verifications: new SqliteVerificationStore(db),
     locks: runtimeStore,
     proactive: new SqliteProactiveStore(db),

@@ -86,7 +86,8 @@ test('Both lanes reject direct local control navigation and protect credentials,
   for (const command of ['npm run pair', 'cat /home/user/.local/state/kith/web-admin/index', 'cat browser-profiles/writer/history']) {
     assert.equal(task({ toolName: 'run_command', kind: 'execute', rawInput: { command } }), 'deny', command);
   }
-  assert.equal(chat(req({ url: 'https://example.org:3190/' })), true);
+  assert.equal(chat(req({ url: 'https://example.org:3190/' })), false);
+  assert.equal(decideTaskPermission(req({url:'https://example.org:3190/'}),{trustedBrowserServers:new Set(['browser-use'])}).decision,'allow');
   await assert.rejects(new LoginPromptManager({}).request({ url: 'http://localhost:3190/' }), /管理端口/);
 });
 
@@ -126,7 +127,7 @@ test('Local control port scan skips pure file bodies and managed browser typing 
       { toolName: 'mcp__browser-use__browser_type', title: 'Type body', kind: 'other', rawInput: { index: 1, text: body } },
       { toolName: 'mcp__playwright__browser_fill', title: 'Fill body', kind: 'other', rawInput: { selector: 'textarea', value: body } },
     ]) {
-      assert.equal(decide(req).decision, 'allow', req.toolName);
+      assert.equal(decide(req).decision, 'ask', req.toolName);
     }
 
     for (const req of [

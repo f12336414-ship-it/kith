@@ -99,6 +99,7 @@ export async function executeWorkerTask(
   const pin = taskPin(task);
   const delegation = await attachTaskMemoryDelegation(deps, task, payload, [deps.capabilityServer.getMcpServerConfig('task', { taskId: task.id }), ...attempt.servers], pin?.name, signal);
   releaseDelegation = delegation.release;
+  attempt.trustedMemoryTools = new Set(delegation.lease?.active && delegation.lease.mcpServer ? (delegation.lease.allowedTools ?? []).map(tool => delegation.lease!.mcpServer!.name.toLowerCase() + ':' + tool.toLowerCase()) : []);
   if (delegation.executionLineage) {
     task.executionLineage = delegation.executionLineage;
     deps.taskRepo.updateExecutionLineage?.(task.id, delegation.executionLineage);
@@ -116,7 +117,7 @@ export async function executeWorkerTask(
     onPermission: async (req, providerSignal) => {
       platforms.observe(req);
       if (!await budget.permit(req.toolCallId)) return { outcome: 'cancelled', reason: 'Budget paused' };
-      return deps.gate.requestPermission(task, attempt.resourceKeys, req, traceEvents, attempt.onLocksReleased, allowedWriteRoots, providerSignal ? AbortSignal.any([signal, providerSignal]) : signal, cwd);
+      return deps.gate.requestPermission(task, attempt.resourceKeys, req, traceEvents, attempt.onLocksReleased, allowedWriteRoots, providerSignal ? AbortSignal.any([signal, providerSignal]) : signal, cwd, { trustedBrowserServers: attempt.trustedBrowserServers, trustedMemoryTools: attempt.trustedMemoryTools });
     },
   });
   const engine = session.engine ?? deps.engine.name;

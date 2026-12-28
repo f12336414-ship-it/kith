@@ -1,12 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {PermissionReview} from '../dist/runtime/permissions/permission-review.js';
-import {DEFAULT_APPROVALS} from '../dist/contracts/permissions.js';
 import {MemoryConstraintGuard} from '../dist/runtime/memory/memory-constraint-guard.js';
 import {fixture} from './mail-mandate-management-fixture.mjs';
 
 const base='/api/mail-mandates';
-const draft=()=>({scopeId:'main',accountId:'office',recipients:['first@example.test','second@example.test'],
+const draft=()=>({goal:'每周给已指定团队发送状态摘要',scopeId:'main',accountId:'office',recipients:['first@example.test','second@example.test'],
   expiresAt:new Date(Date.now()+48*3600000).toISOString(),dailyLimit:2,timeZone:'Asia/Shanghai',weekdays:[1,2,3,4,5],startMinute:480,endMinute:1020});
 test('实际配对管理端：人类预览不签发，签发绑定会话/快照/真实发件人，撤销有来源',async t=>{
   const h=await fixture(t), b=draft();
@@ -20,7 +18,7 @@ test('实际配对管理端：人类预览不签发，签发绑定会话/快照/
   assert.equal((await h.send(base+'/preview',{...b,accountId:'missing'})).status,409);
   assert.equal((await h.send(base+'/preview',{...b,scopeId:'ws:unknown'})).status,400);
   const preview=async()=>{const r=await h.send(base+'/preview',b);assert.equal(r.status,200);return r.json();};
-  let p=await preview();assert.equal(p.spec.sender,h.bound.email);assert.equal(h.store.mailMandates.list().length,0);
+  let p=await preview();assert.equal(p.spec.sender,h.bound.email);assert.equal(p.spec.goal,b.goal);assert.equal(h.store.mailMandates.list().length,0);
   const other=await h.pair();
   assert.equal((await h.call(base+'/issue',{previewId:p.previewId},other)).status,409);
   assert.equal((await h.send(base+'/issue',{previewId:p.previewId,dailyLimit:20})).status,400);
@@ -28,7 +26,7 @@ test('实际配对管理端：人类预览不签发，签发绑定会话/快照/
   assert.equal((await h.send(base+'/issue',{previewId:p.previewId})).status,409,'mailbox local part change invalidates preview');
   p=await preview(); const issue=await h.send(base+'/issue',{previewId:p.previewId});
   assert.equal(issue.status,201);
-  const {mandate}=await issue.json();assert.match(mandate.sourceMessageId,/^owner-web:issue:/);
+  const {mandate}=await issue.json();assert.match(mandate.sourceMessageId,/^owner-web:issue:/);assert.equal(mandate.goal,b.goal);
   assert.equal((await h.send(base+'/issue',{previewId:p.previewId})).status,409);
   const url=base+'/'+encodeURIComponent(mandate.id)+'/revoke';
   assert.equal((await h.call(url,{expectedVersion:mandate.version},h.token)).status,403);
@@ -89,24 +87,26 @@ test('邮件未知结果只可由配对用户凭依据核验，不触发重发�
 });
 
 test('权限中心仅展示已记录的发信裁决，不把历史批准计为提权建议',async t=>{
-  const h=await fixture(t),p=structuredClone(DEFAULT_APPROVALS);
+  const h=await fixture(t);
   for(let i=0;i<3;i++) h.store.journal.append({time:new Date().toISOString(),taskId:'t'+i,scopeId:'main',
     rules:['mail'],rule:'mail',decision:'ask',source:'邮件委托执行',outcome:'once',notification:'push',notificationSource:'系统默认',reason:'fixture'});
-  const r=new PermissionReview(h.store,process.cwd()).preview({...p,allowAll:true},{scopeId:'main'},p);
-  assert.equal(r.rows.length,3);assert.ok(r.rows.every(e=>e.observedOnly&&e.after.decision==='ask'));
-  assert.equal(r.suggestions.length,0);assert.equal(r.total.expanded,0);assert.equal(r.total.reviewed,0);
-  assert.equal(r.effective.mail.decision,'ask');
+  assert.equal((await h.call('/api/permissions',undefined,h.token)).status,403);
+  const r=await(await h.send('/api/permissions')).json();
+  assert.equal(r.audit.length,3);assert.ok(r.audit.every(e=>e.rule==='mail'&&e.decision==='ask'&&e.outcome==='once'));
+  assert.ok(!Object.hasOwn(r,'suggestions')&&!Object.hasOwn(r,'effective'));
+  assert.deepEqual(r.policy,{mode:'goal',onceOnly:true});
 });
 
 
-test('旧邮件规则不再可写，邮件限制只可由真人通过专用入口设置；非邮件规则和提醒兼容',async t=>{
+test('旧矩阵已删除，邮件限制只可由真人通过专用入口设置',async t=>{
   const h=await fixture(t), p='/api/approval-policy';
-  const read=async()=>(await(await h.send(p)).json()).policy;
-  const save=(previous, policy, auth)=>fetch(h.origin+p,{method:'PUT',headers:{Origin:h.origin,'Content-Type':'application/json',...auth},
-    body:JSON.stringify({previous,policy})});
-  const initial=await read(), deny={...initial,defaults:{...initial.defaults,mail:'deny'}};
-  assert.equal((await save(initial,deny,h.owner)).status,400);
-  assert.equal((await save(initial,deny,h.token)).status,400);
+  const obsolete={allowAll:true,defaults:{mail:'allow',sandbox:'allow'},scopes:{}};
+  for(const auth of [h.owner,h.token]){
+    assert.equal((await h.call(p,undefined,auth)).status,404);
+    const save=(url,body)=>fetch(h.origin+url,{method:'PUT',headers:{Origin:h.origin,'Content-Type':'application/json',...auth},body:JSON.stringify(body)});
+    assert.equal((await save(p,{policy:obsolete})).status,404);
+    assert.equal((await save('/api/settings',{approvals:obsolete})).status,400);
+  }
   const b={scopeId:'ws:office',accountId:'office',effect:'forbid'};
   assert.equal((await h.call(base+'/restrictions',b,h.token)).status,403);
   for(const patch of [{scopeId:'ws:unknown'},{accountId:'missing'},{effect:'allow'},{role:'user'}]) {
@@ -121,12 +121,9 @@ test('旧邮件规则不再可写，邮件限制只可由真人通过专用入�
   assert.equal(guard.checkAction({...action,scopeId:'ws:invoices'}),null);
   assert.equal((await h.send(base+'/restrictions',b)).status,201);
   assert.equal(h.local.listActive().length,1);
-  const notice={...initial,notifications:{'':{mail:'inbox'}}};
-  assert.equal((await save(initial,notice,h.token)).status,403);
-  assert.equal((await save(initial,notice,h.owner)).status,200);
-  const current=await read();assert.equal(current.notifications[''].mail,'inbox');
-  assert.equal((await save(current,{...current,defaults:{...current.defaults,shellRead:'ask'}},h.token)).status,200);
-  assert.equal(guard.checkAction(action).decision,'deny','saving old permissions cannot clear a new restriction');
+  const centre=await(await h.send('/api/permissions')).json();
+  assert.ok(centre.restrictions.some(row=>row.id===restriction.id));
+  assert.equal(guard.checkAction(action).decision,'deny','goal restriction remains authoritative');
   const listed=await(await h.send(base)).json();assert.equal(listed.restrictions[0].id,restriction.id);
   const revoke='/api/memory/local-constraints/'+restriction.id+'/revoke';
   assert.equal((await h.call(revoke,{},h.token)).status,403);

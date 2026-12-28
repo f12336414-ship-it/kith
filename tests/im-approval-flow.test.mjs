@@ -28,7 +28,7 @@ function withTempDir(fn) {
     });
 }
 
-test('kith_action_reconcile asks only for unlocking in task lane, stays blocked in chat lane, and reconciles uncertain records safely', async () => {
+test('kith_action_reconcile asks for manual confirmation and unlocking in task lane, stays blocked in chat lane, and reconciles uncertain records safely', async () => {
   await withTempDir(async (ws) => {
     const bus = new EventBus();
     const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
@@ -39,10 +39,10 @@ test('kith_action_reconcile asks only for unlocking in task lane, stays blocked 
       const proactive = new ProactiveEngine(store.proactive, mem, { async notify() {} }, bus);
       const guard = new ExternalActionGuard({ repo: store.actions, eventBus: bus });
 
-      // Policy check: task lane allows directly without approval; chat lane blocks.
+      // Policy check: task lane asks; chat lane blocks.
       const taskPerm = decideTaskPermission({ sessionId: 's', toolName: 'kith_action_reconcile', title: 'reconcile', kind: 'other', options: [] });
-      assert.equal(taskPerm.decision, 'allow');
-      assert.equal(taskPerm.reason, null);
+      assert.equal(taskPerm.decision, 'ask');
+      assert.ok(taskPerm.reason);
       assert.equal(isL0ChatPermissionAllowed({ sessionId: 's', toolName: 'kith_action_reconcile', title: 'reconcile', kind: 'read', options: [] }, DEFAULT_CHAT_INTERNAL_TOOLS), false);
 
       let promptCount = 0;
@@ -75,12 +75,12 @@ test('kith_action_reconcile asks only for unlocking in task lane, stays blocked 
       }, { lane: 'task', taskId: tRec.id, scopeId: 'ws:blog-ops' });
       assert.equal(rOk.updated, true);
       assert.equal(rOk.action.status, 'confirmed');
-      assert.equal(promptCount, 0);
+      assert.equal(promptCount, 1);
 
       const rSafe = await handlers.actionReconcile({
         actionId: resv2.actionId, status: 'failed_safe', note: 'Verified article absent from draft & published lists',
       }, { lane: 'task', taskId: tRec.id, scopeId: 'ws:blog-ops' });
-      assert.equal(promptCount, 1);
+      assert.equal(promptCount, 2);
       assert.equal(rSafe.updated, true);
       assert.equal(rSafe.action.status, 'failed_safe');
 
@@ -106,7 +106,7 @@ test('Approval notifications never truncate IDs/instructions, persist into main 
       const gate = new TaskApprovalGate(
         store.tasks, store.approvals, locks,
         { async notify(title, body, urgency) { sent.push({ title, body, urgency }); } },
-        bus, ws, undefined, { recordChatNotice: recorder }
+        bus, ws, undefined, { recordChatNotice: recorder, checkMemoryConstraint:()=>null }
       );
       const t = new TaskStoreService(store.tasks, bus).dispatchTask({
         kind: 'workstream-step',
@@ -117,7 +117,7 @@ test('Approval notifications never truncate IDs/instructions, persist into main 
 
       const longBody = formatApprovalNotification('appr_test9999', t.title, '操作摘要 '.repeat(80));
       assert.match(longBody, /审批编号：appr_test9999/);
-      assert.match(longBody, /回复「确认」同意执行/);
+      assert.match(longBody, /核对完整|权限中心|网页|Web/i);
 
       let approvalId = null;
       const off = bus.on('task.approval_needed', (ev) => { approvalId = ev.approvalId; });
@@ -133,7 +133,7 @@ test('Approval notifications never truncate IDs/instructions, persist into main 
       assert.equal(sent.length, 1);
       assert.equal(sent[0].urgency, 'urgent');
       assert.ok(sent[0].body.includes(`审批编号：${approvalId}`));
-      assert.match(sent[0].body, /回复「确认」同意执行/);
+      assert.match(sent[0].body, /核对完整|权限中心|网页|Web/i);
 
       const msgs = store.messages.listRecent(10, 'main');
       assert.equal(msgs.length, 1);
@@ -222,6 +222,10 @@ test('IM approval handler & QqBotChannel intercept 确认/拒绝 cleanly without
       assert.match(sentQqReplies.at(-1), /appr_two1/);
       assert.match(sentQqReplies.at(-1), /appr_two2/);
 
+      await dispatchQq('m_nonmail_confirm','确认 appr_two2');
+      await delay(30);
+      assert.equal(resolvedCalls.length,1,'non-mail summary never approves either');
+      assert.match(sentQqReplies.at(-1),/核对完整|权限中心|网页|Web/i);
       await qq['handleDispatch']('C2C_MESSAGE_CREATE', { id: 'm_spec', author: { user_openid: 'USER_1' }, content: '拒绝 appr_two2' }, 'e3');
       await delay(30);
       assert.equal(resolvedCalls.length, 2);

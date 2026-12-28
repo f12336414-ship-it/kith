@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../../dist/runtime/memory/memory-constraint-guard.js';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -80,7 +81,6 @@ export function bootP0Harness(ws, opts = {}) {
     const store = createSqliteStorage(dbPath, ws);
     const settings = new SettingsStore(ws);
     const secrets = new SecretsStore(ws);
-    if (opts.approvals) settings.update({ approvals: opts.approvals });
     const mem = new MemoryService(ws, store.memory, bus, false);
     mem.init();
     const skills = new SkillLoader(ws, parseFrontmatter);
@@ -131,8 +131,8 @@ export function bootP0Harness(ws, opts = {}) {
     const gate = new TaskApprovalGate(
       store.tasks, store.approvals, locks, notifier, bus, ws, undefined,
       {
-        getPolicy: () => settings.get().approvals,
-        savePolicy: (approvals) => settings.update({ approvals }),
+        getNotices: () => settings.get().approvalNotices ?? [],
+        checkMemoryConstraint: i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i),
         journal: store.journal,
         lookup: (id) => store.actions.getById(id),
         autonomy: (id) => store.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,

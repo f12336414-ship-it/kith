@@ -34,6 +34,7 @@ function managerFor(t, prompt, options = {}) {
   const calls = [];
   const sandboxCalls = [];
   const manager = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
     workstreams: options.workstreams, listTaskActions: taskId => store.actions.listRecent({ taskId }),
     approvalGate: options.makeGate?.(store, locks, bus, ws), workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks,
     canonicalizePath: canonicalPath,
@@ -401,6 +402,8 @@ test('Browser tools identify the failing platform by site without exposing reque
     throw Error('disconnected');
   },{workstreams:{getWorkContext:()=>ws}});
   const task = h.dispatch('blog',{project:'blog',autonomy:'full'},{kind:'workstream-step',project:'blog'});
+  await until(()=>h.store.approvals.listPending()[0]);
+  await h.manager.resolveApproval(h.store.approvals.listPending()[0].id,'approved');
   await until(() => h.tasks.inspectTask(task.id).receipt);
   assert.equal(h.tasks.inspectTask(task.id).receipt.summary,'【博客园】disconnected');
 });
@@ -524,15 +527,15 @@ test('A cancelled provider reply after an automatic refusal is not retried', asy
 });
 
 test('A policy denial cannot leave a successful idempotency key when the user retries', async t => {
-  const policy = { defaults: { shellRead: 'allow', workspaceWrite: 'deny', unverifiedShell: 'deny' }, scopes: {} };
+  let banned=true;
   let result;
   const h = managerFor(t, async req => {
     result = await req.onPermission(nativeCommand('python3 -c "print(42)"'));
     return { ...reply('权限被拒绝，无法执行，任务未完成'), toolCalls: 1 };
-  }, { makeGate: (s, l, b, w) => new TaskApprovalGate(s.tasks, s.approvals, l, { notify: async () => { } }, b, w, canonicalPath, { getPolicy: () => policy }) });
+  }, { makeGate: (s, l, b, w) => new TaskApprovalGate(s.tasks, s.approvals, l, { notify: async () => { } }, b, w, canonicalPath, { checkMemoryConstraint:i=>banned&&i.rule==='unverifiedShell'?{decision:'deny',reason:'owner ban'}:null }) });
   const task = h.dispatch('test block');
   await until(() => h.store.tasks.getById(task.id).receipt);
-  policy.defaults.unverifiedShell = 'ask';
+  banned=false;
   const next = h.dispatch('test block');
   assert.equal(result.optionId, 'reject_once');
   assert.equal(h.store.tasks.getById(task.id).status, 'failed');

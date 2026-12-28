@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -168,7 +169,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       schedulerControl: storage.schedulerControl,
     });
     const notifier = { notify: async () => {} };
-    const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, bus, wsDir);
+    const approvalGate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, notifier, bus, wsDir,undefined,{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:storage.localConstraints}).checkAction(i)});
 
     const noopEvolution = { applyL1Skill: async () => { throw new Error('unused'); }, validateAndRegisterL2Tool: async () => { throw new Error('unused'); } };
     const noopProactive = { scheduleWakeup: () => {} };

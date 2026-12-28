@@ -44,7 +44,6 @@ export interface ChatLaneDeps {
   contextManager?: ChatContextManager;
   maxWarmSessions?: number;
   getDynamicCapabilities?: () => CapabilityDescriptor[];
-  getChatExternalMcps?: () => AcpMcpServerConfig[];
   getPersona?: () => PersonaSettings | undefined;
   resolveDiscoveryHint?: (userText: string, scopeId: string) => string | undefined;
   memoryRecall?: Pick<MemoryRecallBridge, 'recallForChatTurn' | 'clearSession' | 'clearAll'>;
@@ -283,11 +282,12 @@ export class ChatLane {
     const allowedChatTools = this.deps.baseCapabilities?.length
       ? new Set(this.deps.baseCapabilities.filter((c) => c.lane !== 'task').map((c) => c.id.toLowerCase()))
       : DEFAULT_CHAT_INTERNAL_TOOLS;
-    const extNames = new Set((this.deps.getChatExternalMcps?.() ?? []).map((s) => s.name.toLowerCase()));
-    const delegatedServer = this.sessionLeases.get(req.sessionId)?.mcpServer;
-    if (delegatedServer) extNames.add(delegatedServer.name.toLowerCase());
+    const lease = this.sessionLeases.get(req.sessionId);
+    const trustedMemory = new Set(lease?.active && lease.mcpServer ? (lease.allowedTools ?? [])
+      .filter(t => ['memory_recall','memory_timeline','memory_source','memory_reflect'].includes(t))
+      .map(t => lease.mcpServer!.name.toLowerCase() + ':' + t) : []);
     const readRoots = this.deps.workspaceDir ? [this.deps.chatRoDir, this.deps.workspaceDir] : [this.deps.chatRoDir];
-    if (isL0ChatPermissionAllowed(req, allowedChatTools, extNames, readRoots, this.deps.workspaceDir, this.deps.canonicalizePath)) {
+    if (isL0ChatPermissionAllowed(req, allowedChatTools, new Set(), readRoots, this.deps.workspaceDir, this.deps.canonicalizePath, trustedMemory)) {
       const allowOpt = req.options.find((o) => o.kind === 'allow_once');
       if (allowOpt) return { outcome: 'selected', optionId: allowOpt.optionId };
     }

@@ -62,92 +62,55 @@ export type InternalToolName = keyof typeof INTERNAL_TOOLS;
 
 export class ApprovalConfigError extends Error {}
 
-const normal = ['allow', 'ask', 'deny'] as const;
-const shellChoices = ['redirect', 'allow', 'ask', 'deny'] as const;
 export const NOTIFICATIONS = ['push', 'inbox', 'digest'] as const;
 export type NotificationMode = typeof NOTIFICATIONS[number];
 export type PermissionMode = 'allow' | 'ask' | 'deny' | 'redirect';
 
-function category<const T extends readonly PermissionMode[]>(
-  group: string, label: string, impact: string, choices: T, initial: T[number], target = false,
-) {
-  return { group, label, impact, choices, initial, target };
+function operation(label: string, impact: string, initial: PermissionMode, target = false) {
+  return { label, impact, initial, target };
 }
 
-const tools = '命令与工具';
-const files = '文件与记忆';
-const external = '外发与回执';
-const fixed = '强制规则';
+// Internal operation classification and fixed safe defaults, NOT a user's permission matrix.
 export const RULES = {
-  shellRead: category(tools, '已验证的只读命令', '查询目录、磁盘、Git 历史等，不写入文件。', normal, 'allow'),
-  publicRead: category(tools, '受控公开查询', '读取公开文章、作者资料或公开模型文件列表。', normal, 'allow', true),
-  helper: category(tools, '管理授权辅助进程', '仅限受控的云盘授权工具。真实登录仍需本人操作。', normal, 'allow'),
-  unverifiedShell: category(tools, '无法验证的脚本', '换方案会拦截原脚本，引导任务改用受控工具。', shellChoices, 'redirect'),
-  desktopControl: category(tools, '桌面控制', '本次任务可以读取屏幕并操作键盘、鼠标。默认每次挂载前需确认。', normal, 'ask'),
-  externalTool: category(tools, '外部工具执行命令', '第三方工具请求执行命令，或执行范围无法核实。', normal, 'ask'),
-  workspaceWrite: category(files, '工作区文件写入', '生成或修改草稿、工作产物。也是未单独设置的记忆和技能的上限。', normal, 'allow'),
-  progress: category(files, '更新工位进度', '只允许更新本工位档案正文。', normal, 'allow'),
-  memory: category(files, '写入记忆与经验', '保存记忆、经验或调整经验反馈。', normal, 'allow'),
-  memoryMutate: category(files, '修订或遗忘长期记忆', '修订记忆版本或永久删除/墓碑化来源记录。', normal, 'ask'),
-  skill: category(files, '保存或更新技能', '会改变后续任务可执行的流程。', normal, 'ask'),
-  deleteFile: category(files, '删除工作区文件', '通过文件工具删除工作区内的文件。', normal, 'ask'),
-  receipt: category(external, '核实已发布', '把待核实的旧记录标记为已发布，继续防重。', normal, 'allow', true),
-  unlock: category(external, '解除防重复发布限制', '把待核实记录标为未发出，允许再次尝试。', normal, 'ask', true),
-  publish: category(external, '发布新内容', '在发布前申请防重占位。全授权工位默认允许，也可手动放行。', normal, 'ask', true),
-  draft: category(external, '保存平台草稿', '在平台草稿箱保存草稿前申请防重占位，不直接公开发布。', normal, 'ask', true),
-  reply: category(external, '回复评论', '在回复前申请防重占位。全授权工位默认允许，也可手动放行。', normal, 'ask', true),
-  mail: category(external, '发送邮件', '业务委托或单次确认；在此仅设置审批提醒。', ['ask'] as const, 'ask', true),
-  budget: category(fixed, '追加工具预算', '同意后追加本轮调用次数继续原任务。', normal, 'ask'),
-  sandbox: category(tools, '沙箱执行', '执行隔离脚本，可能包含网络请求。默认每次确认，可按工位放行。', normal, 'ask'),
-  install: category(fixed, '安装工具', '在沙箱验证并注册新的 L2 工具。', normal, 'ask'),
-  outside: category(fixed, '工作区外写入', '写入授权目录之外或无法确认位置的文件。', normal, 'ask'),
-  restricted: category(fixed, '危险命令与外部操作', '系统变更、危险命令或高风险工具。', normal, 'ask'),
-  siteCredential: category(fixed, '托管站点凭据注入', '按最小权限为本次任务注入托管站点令牌，每次必须人工确认，不可被全部放行覆盖。', ['ask', 'deny'] as const, 'ask'),
-  protected: category(fixed, '系统保护', '凭据、管理端口、看门狗、跨工位档案等操作不可授权。', ['deny'], 'deny'),
+  shellRead: operation('已验证的只读命令', '查询目录、磁盘、Git 历史等，不写入文件。', 'allow'),
+  publicRead: operation('受控公开查询', '通过受控读取能力浏览资料。', 'allow', true),
+  helper: operation('管理授权辅助进程', '仅启动受控授权助手；真实登录仍需要本人操作。', 'allow'),
+  unverifiedShell: operation('无法验证的脚本', '原脚本不执行，改用受控读取或隔离执行。', 'redirect'),
+  desktopControl: operation('桌面控制', '本次任务挂载桌面控制，具体外部动作仍须确认。', 'ask'),
+  externalTool: operation('外部工具操作', '调用未经受控适配器验证的外部工具。', 'ask'),
+  workspaceWrite: operation('工作区文件写入', '在已授权目录创建或修改工作产物。', 'allow'),
+  progress: operation('更新工位进度', '只更新本工位档案正文。', 'allow'),
+  memory: operation('写入记忆与经验', '保存新增记忆及经验记录。', 'allow'),
+  memoryMutate: operation('修订或遗忘长期记忆', '修订版本或永久删除/墓碑化来源记录。', 'ask'),
+  skill: operation('保存或更新技能', '会改变后续任务能力。', 'ask'),
+  deleteFile: operation('删除工作区文件', '删除已授权工作区内部文件。', 'ask'),
+  receipt: operation('核实已发布', '人工确认待核实的旧外部记录；受控适配器真实回执不需此审批。', 'ask', true),
+  unlock: operation('解除防重复发布限制', '标记明确未发出，允许重新尝试。', 'ask', true),
+  publish: operation('发布新内容', '申请防重占位，不是自动发布授权。', 'ask', true),
+  draft: operation('保存平台草稿', '申请平台草稿操作防重占位。', 'ask', true),
+  reply: operation('回复评论', '申请回复操作防重占位。', 'ask', true),
+  mail: operation('发送邮件', '受控业务委托，或核对完整邮件后的单次批准。', 'ask', true),
+  budget: operation('追加工具预算', '追加本轮有限调用次数。', 'ask'),
+  sandbox: operation('沙箱执行', '执行未经业务适配器验证的隔离脚本。', 'ask'),
+  install: operation('安装工具', '沙箱验证并注册新工具。', 'ask'),
+  outside: operation('工作区外访问', '访问授权目录之外或无法确认位置的文件。', 'ask'),
+  restricted: operation('危险命令与外部操作', '系统变更或未经适配器约束的高风险行为。', 'ask'),
+  siteCredential: operation('托管站点凭据注入', '本次任务临时最小权限挂载凭据，不代表批准后续外发。', 'ask'),
+  protected: operation('系统保护', '凭据、管理端口、看门狗、跨工位档案等操作不可授权。', 'deny'),
 };
 
 export type RuleId = keyof typeof RULES;
 export type Rule = RuleId | 'read' | 'action';
-export type ConfigurableRuleId = Exclude<RuleId, 'mail'>;
-export type ApprovalRules = { [K in ConfigurableRuleId]?: (typeof RULES)[K]['choices'][number] };
-export type Notifications = Partial<Record<RuleId, NotificationMode>>;
 export interface RuleTarget { scopeId: string; platform?: string; account?: string }
-
-export const PUBLISH_RULES = ['publish', 'reply'];
-export function appliesToTarget(rule: RuleId, t: RuleTarget) {
-  if (!t.platform) return true;
-  if (!RULES[rule].target) return false;
-  if (rule === 'mail') return t.platform === 'email';
-  if (rule === 'publicRead') return !t.account && ['cnblogs', 'csdn', 'juejin', 'huggingface', 'github', 'hackernews', 'rss', 'x'].includes(t.platform);
-  return t.platform !== 'email' || (!PUBLISH_RULES.includes(rule) && rule !== 'draft');
-}
-export interface TargetPolicy extends RuleTarget {
-  platform: string;
-  rules: ApprovalRules;
-  notifications?: Notifications;
-}
-export interface RegisteredMonitorScript {
-  path: string;
-  sha256: string;
-  executor?: 'node' | 'python3' | 'sh';
-  runner?: 'node' | 'python3' | 'sh';
-  platform?: string;
+/** Notification routing carries absolutely no execution authority. */
+export interface ApprovalNotice {
+  rule: RuleId;
+  mode: NotificationMode;
   scopeId?: string;
-  allowNetwork?: boolean;
-  registeredAt?: string;
+  platform?: string;
+  account?: string;
 }
-export interface ApprovalPolicy {
-  allowAll?: boolean;
-  defaults: ApprovalRules;
-  scopes: Record<string, ApprovalRules>;
-  notifications?: Record<string, Notifications>;
-  targets?: TargetPolicy[];
-  registeredMonitors?: RegisteredMonitorScript[];
-}
-export const DEFAULT_APPROVALS: ApprovalPolicy = {
-  defaults: { shellRead: 'allow', workspaceWrite: 'allow', unverifiedShell: 'redirect' },
-  scopes: {},
-};
+export const PUBLISH_RULES = ['publish', 'reply'];
 
 export interface PermissionFacts extends RuleTarget {
   rules: Rule[];
@@ -169,9 +132,8 @@ export interface ApprovalExplanation extends RuleMatch, RuleTarget {
   label: string;
   impact: string;
   reason: string;
-  reusable: boolean;
 }
-export type Grant = 'once' | 'task' | 'scope';
+export type Grant = 'once';
 export interface PermissionEntry extends PermissionFacts, RuleMatch {
   taskId: string;
   time: string;

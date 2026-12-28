@@ -4,6 +4,7 @@ import type { ApprovalRecord } from '../../contracts/runtime-types.js';
 import type { TaskQueueProfile, PlatformStep, TaskReceipt, TaskRecord } from '../../contracts/types.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 import { ResourceLockManager } from './resource-lock.js';
+import type { PermissionServices } from '../permissions/permission-session.js';
 import { TaskApprovalGate, type ActiveTaskContext } from '../permissions/task-approval-gate.js';
 import { executeSandboxTask } from './sandbox-executor.js';
 import { executeWorkerTask, type WorkerServices, type TaskOutcome } from './task-executors.js';
@@ -24,6 +25,7 @@ interface TaskLaneDeps extends WorkerServices {
   memory: Pick<ProjectMemoryPort, 'listLessons' | 'upsertLesson' | 'readCore' | 'recordLessonFeedback' | 'getLessonById'>;
   notifier: NotifierPort;
   approvalGate?: TaskApprovalGate;
+  permissionServices?: PermissionServices;
   resolveSiteCredentialEnv?: (sites: readonly import('../../contracts/site-credential-types.js').TaskCredentialSiteId[]) => Record<string, string>;
   onResume?: () => void;
 }
@@ -52,7 +54,7 @@ export class TaskLaneManager {
   constructor(private readonly deps: TaskLaneDeps) {
     this.systemRuns = new SystemSandbox(deps.taskRepo, () => this.kick(), id => this.cancelTask(id), () => this.controlState().stopGeneration);
     this.gate = deps.approvalGate ??
-      new TaskApprovalGate(deps.taskRepo, deps.approvalRepo, deps.locks, deps.notifier, deps.eventBus, deps.workspaceDir, deps.canonicalizePath);
+      new TaskApprovalGate(deps.taskRepo, deps.approvalRepo, deps.locks, deps.notifier, deps.eventBus, deps.workspaceDir, deps.canonicalizePath, deps.permissionServices);
     this.gate.bindActiveTaskLookup((taskId) => this.running.get(taskId));
     this.gate.bindSchedulerControl?.(() => this.controlState(), () => this.stopping || this.disposed);
     this.stopping = this.isStopped();
@@ -78,13 +80,11 @@ export class TaskLaneManager {
     return { state: this.stopping ? 'stopped' : 'running', stopGeneration: 0, updatedAt: new Date().toISOString() };
   }
   isStopped(): boolean { return this.stopping || this.deps.schedulerControl?.getControlState().state === 'stopped'; }
-
   getApprovalGate(): TaskApprovalGate { return this.gate; }
   kick(): void {
     if (this.kicking || this.disposed || this.isStopped()) return;
     this.kicking = true;
     const ctrlGen = this.controlState().stopGeneration;
-
     clearTimeout(this.queueRetry);
     this.queueRetry = undefined;
     const blockedKeys = new Set<string>();
@@ -142,7 +142,7 @@ export class TaskLaneManager {
         }
         const controller = new AbortController();
         const attempt: RunningTask = {
-          task, servers, desktopServers: resources.desktopServers, managedBrowser: resources.managedBrowser, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
+          task, servers, desktopServers: resources.desktopServers, managedBrowser: resources.managedBrowser, trustedBrowserServers: resources.trustedBrowserServers, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
           allowedWriteRoots: task.capabilityCeiling?.allowedWriteRoots ?? [this.deps.workspaceDir],
           traceEvents: [{ step: 'start', at: new Date().toISOString(), resourceKeys: keys }],
           onLocksReleased: () => this.kick(),

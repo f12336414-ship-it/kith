@@ -1,4 +1,4 @@
-import { ApprovalConfigError, DEFAULT_APPROVALS, RULES, type ApprovalPolicy, type RuleTarget } from '../../contracts/permissions.js';
+import { ApprovalConfigError } from '../../contracts/permissions.js';
 import type { AcpPreset } from '../../contracts/model-types.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { ExternalMcpPort, LocalToolsPort, SettingsPort } from '../../contracts/ports.js';
@@ -29,23 +29,13 @@ export interface AuthRouteService {
 }
 
 export interface AuthSettingsRoutesDeps {
-  settings: SettingsPort & {
-    validateApprovalDraft(policy: unknown, target: unknown): { policy: ApprovalPolicy; selection: RuleTarget };
-  };
-  previewPolicy?: (draft: ApprovalPolicy, selection: RuleTarget, saved: ApprovalPolicy) => unknown;
+  settings: SettingsPort;
   updateSettings(patch: Partial<KithSettings>): Promise<KithSettings>;
   auth: AuthRouteService;
   externalMcps: ExternalMcpPort;
   localTools?: LocalToolsPort;
   onMcpsSaved?: () => void;
   verifyBrowserSites?: (ensureBrowser?: boolean) => Promise<SiteBrowserVerifyReport>;
-}
-
-// Changing where a mail approval preview is announced is a privacy preference, not authority.
-function mailNotices(p: ApprovalPolicy) {
-  return { scopes: Object.fromEntries(Object.entries(p.notifications ?? {}).filter(([, n]) => n.mail).map(([scope, n]) => [scope, n.mail])),
-    targets: (p.targets ?? []).filter(t => t.notifications?.mail).map(t =>
-      JSON.stringify([t.scopeId, t.platform, t.account, t.notifications?.mail])).sort() };
 }
 
 export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRouteModule {
@@ -59,42 +49,6 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
           throw new HttpError(403, '更改邮箱绑定使用的密钥需要已配对的用户会话。');
         }
       };
-      if (p === '/api/approval-policy' && method === 'GET') {
-        sendJson(200, { policy: deps.settings.get().approvals ?? DEFAULT_APPROVALS, rules: RULES });
-        return true;
-      }
-      if (p === '/api/approval-policy/preview' && method === 'POST' && deps.previewPolicy) {
-        const body = await readJson();
-        const saved = deps.settings.get().approvals ?? DEFAULT_APPROVALS;
-        if (!isDeepStrictEqual(body.previous, saved)) throw new HttpError(409, '审批策略已更新，请重新加载。');
-        try {
-          const draft = deps.settings.validateApprovalDraft(body.policy, body.selection);
-          sendJson(200, deps.previewPolicy(draft.policy, draft.selection, saved));
-        } catch (error) {
-          if (error instanceof ApprovalConfigError) throw new HttpError(400, error.message);
-          throw error;
-        }
-        return true;
-      }
-      if (p === '/api/approval-policy' && method === 'PUT') {
-        const { previous, policy } = await readJson();
-        if (!isDeepStrictEqual(previous, deps.settings.get().approvals ?? DEFAULT_APPROVALS)) {
-          throw new HttpError(409, '审批策略已更新，请重新加载后再保存。');
-        }
-        if (!policy) throw new HttpError(400, '缺少审批策略');
-        try {
-          const validated = deps.settings.validateApprovalDraft(policy, { scopeId: 'main' }).policy;
-          if (!ownerSessionKey && !isDeepStrictEqual(mailNotices(validated), mailNotices(deps.settings.get().approvals ?? DEFAULT_APPROVALS))) {
-            throw new HttpError(403, '修改邮件审批通知需要已配对的用户会话。');
-          }
-          const updated = deps.settings.update({ approvals: validated });
-          sendJson(200, { policy: updated.approvals });
-        } catch (error) {
-          if (error instanceof ApprovalConfigError) throw new HttpError(400, error.message);
-          throw error;
-        }
-        return true;
-      }
       if (method === 'GET' && p === '/api/settings') {
         const s = deps.settings.get();
         sendJson(200, {
@@ -106,8 +60,9 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
       }
       if (method === 'PUT' && p === '/api/settings') {
         const { emails, models, approvals, ...body } = await readJson();
-        if (approvals !== undefined && !isDeepStrictEqual(approvals, deps.settings.get().approvals)) {
-          throw new HttpError(400, '请通过审批权限页面修改策略。');
+        if (approvals !== undefined) throw new HttpError(400, '旧审批规则已经退役，请使用目标与授权。');
+        if (!ownerSessionKey && Object.hasOwn(body, 'approvalNotices') && !isDeepStrictEqual(body.approvalNotices, deps.settings.get().approvalNotices)) {
+          throw new HttpError(403, '修改审批提醒需要已配对的用户会话。');
         }
         if (emails !== undefined && !isDeepStrictEqual(emails, deps.settings.get().emails ?? [])) {
           throw new HttpError(400, '请通过邮箱管理接口变更账号。');
@@ -118,7 +73,7 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         try {
           sendJson(200, { settings: await deps.updateSettings(body as Partial<KithSettings>) });
         } catch (error) {
-          if (error instanceof SandboxConfigError) throw new HttpError(400, error.message);
+          if (error instanceof SandboxConfigError || error instanceof ApprovalConfigError) throw new HttpError(400, error.message);
           throw error;
         }
         return true;
@@ -197,6 +152,7 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         return true;
       }
       if (method === 'PUT' && p === '/api/mcps') {
+        if (!ownerSessionKey) throw new HttpError(403, '修改或安装外部工具配置需要已配对的用户会话。');
         const body = await readJson();
         const servers = Array.isArray(body.servers) ? (body.servers as ExternalMcpConfig[]) : [];
         deps.externalMcps.saveConfigs(servers);

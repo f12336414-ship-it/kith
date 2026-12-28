@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import { WebSessions } from '../dist/adapters/channels/web-sessions.js';
 import { createModelRoutes } from '../dist/adapters/channels/web-routes-models.js';
 import test from 'node:test';
@@ -458,7 +459,7 @@ test('Permission policy blocks title substring spoofing, sensitive reads, and en
   });
   assert.ok(decideTaskPermission(quotedGrepShadow).reason);
 
-  assert.equal(isL0ChatPermissionAllowed(mkReq({ toolName: 'mcp__browser-use__browser_navigate', kind: 'other' }), undefined, new Set(['browser-use'])), true);
+  assert.equal(isL0ChatPermissionAllowed(mkReq({ toolName: 'mcp__browser-use__browser_navigate', kind: 'other' }), undefined, new Set(['browser-use'])), false);
   assert.equal(isL0ChatPermissionAllowed(mkReq({ toolName: 'mcp__browser-use__browser_navigate', kind: 'other' }), undefined, new Set()), false);
 
   // TaskLaneManager: sandboxCommand requires approval & defaults to isolated sandbox subdir; cancelTask protects terminal status
@@ -474,6 +475,7 @@ test('Permission policy blocks title substring spoofing, sensitive reads, and en
     const tasks = new TaskStoreService(store.tasks, bus);
     const sbxCalls = [];
     const manager = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
       workspaceDir: ws,
       taskRepo: store.tasks,
       approvalRepo: store.approvals,
@@ -656,7 +658,7 @@ test('Round 3 security & cohesion regressions: write/read containment, per-task 
     const locks = new ResourceLockManager(store.locks);
     const tasks = new TaskStoreService(store.tasks, bus);
     const proactive = new ProactiveEngine(store.proactive, mem, { async notify() {} }, bus);
-    const approvalGate = new TaskApprovalGate(store.tasks, store.approvals, locks, { async notify() {} }, bus, ws);
+    const approvalGate = new TaskApprovalGate(store.tasks, store.approvals, locks, { async notify() {} }, bus, ws,undefined,{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)});
     const sbxCalls = [];
     const stubSandbox = {
       name: 'stub-sbx',
@@ -710,6 +712,7 @@ test('Round 3 security & cohesion regressions: write/read containment, per-task 
     };
 
     const manager = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
       workspaceDir: ws,
       taskRepo: store.tasks,
       approvalRepo: store.approvals,
@@ -856,6 +859,7 @@ test('Round 3 security & cohesion regressions: write/read containment, per-task 
       async dispose() {},
     };
     const mgr2 = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
       workspaceDir: ws,
       taskRepo: store.tasks,
       approvalRepo: store.approvals,
@@ -1039,7 +1043,7 @@ test('AcpToolCallTracker and normalizeAcpPermissionRequest unwrap call_mcp_tool 
     },
     options: opts,
   });
-  assert.equal(isL0ChatPermissionAllowed(extReq, undefined, new Set(['browser-use'])), true);
+  assert.equal(isL0ChatPermissionAllowed(extReq, undefined, new Set(['browser-use'])), false);
   assert.equal(isL0ChatPermissionAllowed(extReq, undefined, new Set()), false);
 });
 

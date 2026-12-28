@@ -6,6 +6,7 @@ import { initLoginModal } from './login-modal.js';
 import { initMemoryView } from './memory-view.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { initSettingsModal } from './settings-ui.js';
+import {renderPermissionCenter} from './permission-center.js';
 import { initWorkInspectorPane } from './work-inspector-pane.js';
 import { createWorkStore } from './work-store.js';
 import { initWorkView, workBody } from './work-ui.js';
@@ -239,6 +240,7 @@ function hydrateIcons() {
   $('btn-open-drawer').innerHTML = ICONS.menu;
   $('btn-close-drawer').innerHTML = ICONS.close;
   $('btn-close-settings').innerHTML = ICONS.close;
+  $('btn-close-goals').innerHTML = ICONS.close;
   $('btn-close-preview').innerHTML = ICONS.close;
   $('btn-close-login').innerHTML = ICONS.close;
   document.querySelectorAll('[data-icon]').forEach((el) => { el.innerHTML = ICONS[el.dataset.icon] || ''; });
@@ -472,7 +474,7 @@ async function refreshApprovals() {
     </div>
   `).join('');
   bar.innerHTML = approvalHtml + loginHtml;
-  bindApprovalCards(bar, approvals, {api, showToast, locate: detail => openSettings('approvals', detail),
+  bindApprovalCards(bar, approvals, {api, showToast,
     onResolved: () => Promise.all([refreshApprovals(), workView.refresh(), refreshStatus()])});
   bar.querySelectorAll('[data-login-open]').forEach((b) => b.addEventListener('click', () => {
     const rec = latestLoginRequests.find((r) => r.id === b.dataset.loginOpen);
@@ -576,6 +578,7 @@ const { refreshActivity: refreshOps, updateUsage } = initGrowthView({
 
 hydrateIcons();
 wireLightDismissFallback($('settings-dialog'));
+wireLightDismissFallback($('goals-dialog'));
 wireLightDismissFallback($('mem-dialog'));
 wireLightDismissFallback($('growth-detail'));
 wireLightDismissFallback($('growth-skill'));
@@ -585,7 +588,32 @@ const settingsModal = initSettingsModal(api, refreshStatus, showToast, (rec) => 
   if ($('settings-dialog').open) $('settings-dialog').close();
   void refreshApprovals();
   loginModal.openRequest(rec);
-}, refreshApprovals);
+});
+let goalCenter,goalOpenVersion=0;
+async function prefillGoalChat(goal,{verbatim=false}={}){
+  if ($('goals-dialog').open) $('goals-dialog').close();
+  switchView('chat');
+  await switchChatScope('main').catch(err=>showToast(err.message));
+  const input=$('chat-input'),existing=input.value.trim();
+  input.value=(existing?existing+'\n\n':'')+(verbatim?goal:'我想交给你做这件事：'+goal+'。请先帮我规划并确认授权边界。');
+  input.dispatchEvent(new Event('input',{bubbles:true}));input.focus();
+}
+async function openGoals(focus){
+  const dialog=$('goals-dialog'),root=$('goals-root');
+  if($('settings-dialog').open)$('settings-dialog').close();
+  if(!dialog.open)dialog.showModal();
+  const seq=++goalOpenVersion;
+  goalCenter=undefined;root.textContent='正在读取你的目标…';
+  const [emailRes,wsRes]=await Promise.all([
+    api('/api/emails').catch(error=>({accounts:[],error:error.message})),
+    api('/api/workstreams').catch(error=>({workstreams:[],error:error.message})),
+  ]);
+  if(seq!==goalOpenVersion||!dialog.open)return;
+  goalCenter=renderPermissionCenter(root,{api,showToast,emails:emailRes.accounts||[],workstreams:wsRes.workstreams||[],
+    emailsError:emailRes.error,workstreamsError:wsRes.error,focus,onResolved:refreshApprovals,openChat:prefillGoalChat});
+}
+$('goals-dialog').addEventListener('close',()=>{goalOpenVersion++;goalCenter=undefined;});
+
 const openWorkInChat = async (ws) => {
   switchView('chat');
   await switchChatScope(`ws:${ws.slug}`);
@@ -636,18 +664,23 @@ const loginModal = initLoginModal({
   getSites: () => latestSites,
   getScopeId: () => activeScopeId,
 });
-const openSettings = (section, focus) => { $('settings-dialog').showModal(); void settingsModal.render(section, focus); };
+const openSettings = (section, focus) => {
+  if (section==='approvals'||section==='mailMandates') {void openGoals(focus);return;}
+  $('settings-dialog').showModal(); void settingsModal.render(section, focus);
+};
 document.addEventListener('click', e => {
   const target = e.target.closest('[data-model-scope]');
   if (target) openSettings('engines', { slug: target.dataset.modelScope, lane: 'task' });
 });
 
-document.querySelectorAll('.nav-item').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
+document.querySelectorAll('.nav-item[data-view]').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
 $('btn-open-drawer').addEventListener('click', () => { $('sidebar').classList.add('open'); $('drawer-backdrop').classList.add('open'); });
 const closeDrawer = () => { $('sidebar').classList.remove('open'); $('drawer-backdrop').classList.remove('open'); };
 $('btn-close-drawer').addEventListener('click', closeDrawer);
 $('drawer-backdrop').addEventListener('click', closeDrawer);
 $('btn-open-settings').addEventListener('click', () => openSettings());
+$('btn-open-goals').addEventListener('click',()=>{closeDrawer();void openGoals();});
+$('btn-close-goals').addEventListener('click',()=> $('goals-dialog').close());
 $('btn-mobile-settings').addEventListener('click', () => openSettings());
 $('btn-composer-engine').addEventListener('click', () => openSettings('engines',
   activeScopeId.startsWith('ws:') ? { slug: activeScopeId.slice(3), lane: 'chat' } : undefined));
@@ -889,7 +922,7 @@ function bindSseStream(stream) {
   });
   const refreshApprovalViews = () => {
     void refreshApprovals();
-    settingsModal.refreshApprovalsIfOpen?.();
+    if ($("goals-dialog").open) goalCenter?.refresh();
   };
   stream.addEventListener('task.approval_needed', refreshApprovalViews);
   stream.addEventListener('task.approval_resolved', refreshApprovalViews);

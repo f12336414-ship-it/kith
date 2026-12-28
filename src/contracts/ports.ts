@@ -245,6 +245,7 @@ export interface SkillLoaderPort {
 export interface ExternalMcpPort {
   getServersForLane(lane: 'chat' | 'task', tags?: string[], configs?: ExternalMcpConfig[]): AcpMcpServerConfig[];
   listConfigs(): ExternalMcpConfig[];
+  isTrustedReadOnlyBrowser?(server: AcpMcpServerConfig): boolean;
   saveConfigs(servers: ExternalMcpConfig[]): void;
 }
 

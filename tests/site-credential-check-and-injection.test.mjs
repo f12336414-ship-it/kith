@@ -7,7 +7,6 @@ import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-
 import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js';
 import { buildMinimalChildEnv } from '../dist/adapters/engines/acp/acp-launch.js';
 import { buildDynamicCapabilities } from '../dist/runtime/capability-catalog.js';
-import { canReuse } from '../dist/runtime/permissions/permission-match.js';
 import { decideTaskPermission, isL0ChatPermissionAllowed } from '../dist/runtime/permissions/permission-policy.js';
 import {
   buildTaskCredentialEnv,
@@ -226,7 +225,6 @@ test('site_credential_mount permission gating and task credential helpers', asyn
   const normal = decideTaskPermission(req, { scopeId: 'main', policy: { defaults: { restricted: 'ask' }, scopes: {} } });
   assert.equal(normal.decision, 'ask');
   assert.equal(normal.rule, 'siteCredential');
-  assert.equal(canReuse(normal.facts, normal.rule), false);
 
   // Immune to allowAll and defaults.restricted='allow' on main and eligible full workstreams.
   const allowAllPolicy = { allowAll: true, defaults: { restricted: 'allow' }, scopes: {} };
@@ -238,7 +236,6 @@ test('site_credential_mount permission gating and task credential helpers', asyn
     const verdict = decideTaskPermission(req, ctx);
     assert.equal(verdict.decision, 'ask');
     assert.equal(verdict.rule, 'siteCredential');
-    assert.equal(canReuse(verdict.facts, verdict.rule), false);
   }
 
   // Restricted / limited tasks are ALWAYS hard-denied ('protected'), even when allowAll=true!

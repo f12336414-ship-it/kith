@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -299,7 +300,7 @@ test('Bug 3a: Monotonic runIndex triggers Harness2 cleanBaseline on 10th/20th ru
 
     const seenRuns = [];
     const locks = new ResourceLockManager(env.store.locks);
-    const gate = new TaskApprovalGate(env.store.tasks, env.store.approvals, locks, { async notify() {} }, env.bus, ws);
+    const gate = new TaskApprovalGate(env.store.tasks, env.store.approvals, locks, { async notify() {} }, env.bus, ws,undefined,{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:env.store.localConstraints}).checkAction(i)});
     const manager = new TaskLaneManager({
       workspaceDir: ws, taskRepo: env.store.tasks, approvalRepo: env.store.approvals, locks, approvalGate: gate,
       engine: {

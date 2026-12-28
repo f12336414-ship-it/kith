@@ -158,7 +158,7 @@ export function isReadOnlyBrowserExec(command: string): boolean {
   if (verb === 'wait') return /^\d{1,4}$/.test(rest);
   if (verb === 'switch') return /^\d{1,3}$/.test(rest);
   if (verb === 'get') return /^(?:title|url|html|text)(?:\s+\d{1,4})?$/i.test(rest);
-  if (verb === 'screenshot') return !rest || (/^[a-zA-Z0-9._:/\\-]+$/.test(rest) && !SENSITIVE_PATH_RE.test(rest) && !WATCHDOG_PATH_RE.test(rest));
+  if (verb === 'screenshot') return !rest;
   return false;
 }
 

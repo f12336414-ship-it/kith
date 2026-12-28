@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -626,6 +627,7 @@ test('TaskLaneManager forwards enabled task-lane external MCPs to any task kind 
     };
 
     const manager = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
       workspaceDir: ws,
       taskRepo: store.tasks,
       approvalRepo: store.approvals,
@@ -891,6 +893,7 @@ test('TaskLaneManager exports full Task Lane traces with assembled prompt and to
       async recordTurnTrace(trace) { exportedTraces.push(trace); return { exported: true }; },
     };
     const mgr = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
       workspaceDir: ws,
       taskRepo: store.tasks,
       approvalRepo: store.approvals,

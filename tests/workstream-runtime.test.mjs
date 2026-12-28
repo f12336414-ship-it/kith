@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -475,6 +476,7 @@ test('Local chat stop preserves unrelated scheduled retries across restart. Glob
 function startWorkers(h, ws, capture) {
   const { store, workstreams, bus, mem } = h;
   const manager = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
     workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks: new ResourceLockManager(store.locks),
     workstreams, messageRepo: store.messages, memory: mem, maintenance: store.maintenance, eventBus: bus,
     capabilityServer: { getMcpServerConfig: () => ({}) }, skills: { readSkill: () => null },
@@ -702,12 +704,8 @@ function scenario(name, run) {
 
 scenario('Progress writes cannot change control fields, write another workstream or use L0', async (h, ws) => {
   const { runtime, workstreams, store, bus, mem, tasks } = h;
-  const policy = {
-    defaults: { workspaceWrite: 'deny', unverifiedShell: 'redirect', shellRead: 'allow' },
-    scopes: { 'ws:alpha': { workspaceWrite: 'allow' } }
-  };
   const gate = new TaskApprovalGate(store.tasks, store.approvals, new ResourceLockManager(store.locks),
-    { notify: async () => { } }, bus, ws, undefined, { getPolicy: () => policy });
+    { notify: async () => { } }, bus, ws, undefined,{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)});
   const handlers = createInternalToolHandlers({ memory: mem, tasks, workstreams, workspaceDir: ws });
   const specs = createInternalToolSpecs(handlers, { workspaceDir: ws, run: (...args) => gate.runTaskTool(...args) });
   const save = specs.find(s => s.name === 'kith_memory_save');

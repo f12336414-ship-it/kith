@@ -21,15 +21,17 @@ export class InMemoryLocalConstraintRepo implements LocalExecutionConstraintRepo
 
     if (input.sourceMessageId) {
       const same = [...this.rows.values()].find(r => r.sourceMessageId === input.sourceMessageId && r.scopeKey === scopeKey
-        && r.actionKey === actionKey && r.effect === effect && JSON.stringify(r.mailTarget) === JSON.stringify(input.mailTarget));
-      if (same) return { ...same };
+        && r.actionKey === actionKey && r.effect === effect && JSON.stringify(r.mailTarget) === JSON.stringify(input.mailTarget)
+        && JSON.stringify(r.exactTarget) === JSON.stringify(input.exactTarget));
+      if (same) return structuredClone(same);
     }
     if (!input.id) {
       for (const existing of this.rows.values()) {
         if (!existing.revokedAt && existing.scopeKey === scopeKey && existing.actionKey === actionKey
             && existing.effect === effect && existing.sourceText === sourceText
-            && JSON.stringify(existing.mailTarget) === JSON.stringify(input.mailTarget)) {
-          return { ...existing };
+            && JSON.stringify(existing.mailTarget) === JSON.stringify(input.mailTarget)
+            && JSON.stringify(existing.exactTarget) === JSON.stringify(input.exactTarget)) {
+          return structuredClone(existing);
         }
       }
     }
@@ -41,18 +43,19 @@ export class InMemoryLocalConstraintRepo implements LocalExecutionConstraintRepo
       id, scopeKey, actionKey, effect: finalEffect, sourceText, createdAt: prev?.createdAt ?? createdAt,
       ...(input.sourceMessageId ? { sourceMessageId: input.sourceMessageId } : {}),
       ...(input.mailTarget ? { mailTarget: { ...input.mailTarget } } : {}),
+      ...(input.exactTarget ? { exactTarget: structuredClone(input.exactTarget) } : {}),
     };
     this.rows.set(id, record);
-    return { ...record };
+    return structuredClone(record);
   }
 
   listActive(): LocalExecutionConstraint[] {
-    return [...this.rows.values()].filter((r) => !r.revokedAt).reverse().map((r) => ({ ...r }));
+    return [...this.rows.values()].filter((r) => !r.revokedAt).reverse().map((r) => structuredClone(r));
   }
 
   listAll(includeRevoked = true): LocalExecutionConstraint[] {
     if (!includeRevoked) return this.listActive();
-    return [...this.rows.values()].reverse().map((r) => ({ ...r }));
+    return [...this.rows.values()].reverse().map((r) => structuredClone(r));
   }
 
   revoke(id: string, revokedAt = new Date().toISOString()): boolean {

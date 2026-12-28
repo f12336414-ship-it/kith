@@ -58,7 +58,6 @@ import { LoginPromptManager } from './runtime/sessions/login-prompt-manager.js';
 import { MissionOrchestrator } from './runtime/tasks/mission-orchestrator.js'; import { MissionPromotionService } from './runtime/tasks/mission-promotion.js';
 import { createMissionToolHandlers } from './runtime/tasks/mission-tool-handlers.js';
 import { ProactiveEngine } from './runtime/proactive.js'; import { ResourceLockManager } from './runtime/tasks/resource-lock.js';
-import { PermissionReview } from './runtime/permissions/permission-review.js';
 import { TaskApprovalGate } from './runtime/permissions/task-approval-gate.js';
 import { createChatNoticeRecorder, createImApprovalHandler } from './runtime/permissions/im-approval-reply.js';
 import { TaskCompletionCoordinator, deliverTaskFallback } from './runtime/tasks/task-completion-coordinator.js';
@@ -136,10 +135,9 @@ async function bootstrap(): Promise<void> {
   const localPolicy = memoryService.constraintGuard;
   if (!localPolicy) throw new Error('Local execution policy store is required');
   const recordChatNotice = createChatNoticeRecorder(storage.messages, s => invalidateChatScope?.(s));
-  const review = new PermissionReview(storage, WORKSPACE_DIR);
   const approvalGate = new TaskApprovalGate(
     storage.tasks, storage.approvals, locks, notifier, eventBus, WORKSPACE_DIR, canonicalPath,
-    { getPolicy: () => settings.get().approvals, savePolicy: approvals => settings.update({ approvals }),
+    { getNotices: () => settings.get().approvalNotices,
       journal: storage.journal, lookup: id => storage.actions.getById(id),
       autonomy: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
       workstreamStatus: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.status,
@@ -193,7 +191,6 @@ async function bootstrap(): Promise<void> {
     baseCapabilities: toCapabilityDescriptors(internalToolSpecs), prompts, observability,
     getDynamicCapabilities: () =>
       buildDynamicCapabilities({ externalMcps, skillLoader, localTools, settings, secrets }),
-    getChatExternalMcps: () => externalMcps.getServersForLane('chat'),
     getPersona: () => settings.get().persona,
     resolveDiscoveryHint: (t, s) => (s === 'main' ? discovery.resolveChatContext(t) : undefined),
     memoryRecall: memoryService.recallBridge, memoryDelegation: memoryService.delegationManager, resolveWorkId, isMemoryServiceEnabled: () => memoryService.enabled,
@@ -266,7 +263,7 @@ async function bootstrap(): Promise<void> {
   try { missions.reconcileOnStartup(); } catch (err) { console.warn('[kith] Mission startup reconcile error:', redactSecrets(err instanceof Error ? err.message : String(err))); }
   taskLane.kick();
   const workstreamSync = wireWorkstreamSyncAndAudit({
-    rootDir: ROOT_DIR, workspaceDir: WORKSPACE_DIR, eventBus, memoryService, workstreamRepo: storage.workstreams, settings, secrets,
+    rootDir: ROOT_DIR, workspaceDir: WORKSPACE_DIR, eventBus, memoryService, workstreamRepo: storage.workstreams, settings, secrets, localConstraints:storage.localConstraints, journal:storage.journal,
   });
   const doctor = new DoctorService(settings, chatEngine, taskEngine, { name: sandbox.name, exec: (r) => taskLane.runSystemSandbox(r, 'doctor') }, storage.maintenance, locks, workstreamSync.doctorExtraChecks);
   const signalWatcher = new SignalWatcher(settings.get().radar, async (sig) => { workstreamRuntime.onExternalSignal(sig); await proactive.ingestSignal(sig); }); signalWatcher.start();
@@ -274,7 +271,7 @@ async function bootstrap(): Promise<void> {
   const getStatus = () => ({ ...chatLane.getStatus(), activeLocks: locks.listActive() });
   registerWebRoutes({
     routes, storage, settings, secrets, memory, skillLoader, localTools, externalMcps, billing, evolution,
-    proactive, doctor, backup, observability, observabilityUi, authService, models, review, discovery,
+    proactive, doctor, backup, observability, observabilityUi, authService, models, discovery,
     chatLane, taskLane, tasks, approvalGate, locks, workstreams, workstreamActivity, workstreamRuntime,
     missions, missionPromotion, loginPrompts, emailService, browserCoordinator, browserLauncher, forScope, signalWatcher,
     qqBotChannel, qqQrBind, weixinChannel, memoryService,

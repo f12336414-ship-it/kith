@@ -1,4 +1,4 @@
-import type { ApprovalPolicy } from './permissions.js';
+import type { ApprovalNotice } from './permissions.js';
 import type { AcpPreset, ModelCatalog } from './model-types.js';
 import type { DiscoverySettings } from './discovery-types.js';
 import type { EmailAccountConfig, EmailProviderId } from './email-types.js';
@@ -177,7 +177,7 @@ export const DEFAULT_MEMORY_SERVICE_SETTINGS: MemoryServiceSettings = {
 };
 
 export interface KithSettings {
-  approvals?: ApprovalPolicy;
+  approvalNotices?: ApprovalNotice[];
   models: ModelCatalog;
   sandbox: SandboxSettings;
   network: NetworkSettings;

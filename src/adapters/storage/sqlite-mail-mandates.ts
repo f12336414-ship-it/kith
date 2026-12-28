@@ -40,13 +40,19 @@ export function sliceMailGrantInTx(db: DatabaseSync, task: TaskRecord) {
 }
 
 export class SqliteMailMandates implements MailMandateStore {
-  constructor(private readonly db: DatabaseSync, private readonly clock: () => Date = () => new Date()) {}
+  constructor(private readonly db: DatabaseSync, private readonly clock: () => Date = () => new Date(),
+    private readonly sanitizeGoal?: (text:string)=>string) {}
+  preview(input:unknown, now=this.clock()): MailMandateSpec {
+    const clean=normalizeMailMandateSpec(input,now);
+    if (clean.goal && (!this.sanitizeGoal || this.sanitizeGoal(clean.goal) !== clean.goal)) throw new Error('目标文字不能包含密钥或凭据，或安全检查不可用。');
+    return clean;
+  }
   list(): MailMandate[] {
     return this.db.prepare('SELECT * FROM mail_mandates ORDER BY rowid DESC').all().map(readMandate);
   }
   issue(spec: MailMandateSpec, sourceMessageId: string): MailMandate {
     const now = this.clock();
-    const clean = normalizeMailMandateSpec(spec, now);
+    const clean = this.preview(spec, now);
     const id = 'mandate_' + randomUUID();
     this.db.prepare("INSERT INTO mail_mandates (id,spec_json,version,status,source_id,created_at) VALUES (?,?,1,'active',?,?)")
       .run(id, JSON.stringify(clean), source(sourceMessageId), now.toISOString());
@@ -89,7 +95,7 @@ export class SqliteMailMandates implements MailMandateStore {
       .get(m.id, local.day, excludeReservation ?? null);
     if (Number(used?.n) >= m.dailyLimit) return hard('邮件委托当天额度已用完');
     return { mode: m.softCriteria?.length ? 'ASK_UNCOVERED' : 'ALLOW', mandateId: m.id, quotaDay: local.day,
-      review: { id: m.id, version: m.version, softCriteria: m.softCriteria ?? [] },
+      review: { id: m.id, version: m.version, ...(m.goal ? { goal: m.goal } : {}), softCriteria: m.softCriteria ?? [] },
       reason: m.softCriteria?.length ? '请核对委托的语义条件：' + m.softCriteria.join('；') : '受控邮件委托' };
   }
   private validate(intent: MailActionIntent, permit: MailSendPermit, exclude?: string) {

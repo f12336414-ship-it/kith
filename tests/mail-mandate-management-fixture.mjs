@@ -1,3 +1,4 @@
+import {redactSecrets} from '../dist/kernel/dlp.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,24 +13,23 @@ import {createLocalConstraintRoutes} from '../dist/adapters/channels/web-routes-
 import {LocalConstraintStore} from '../dist/runtime/memory/local-constraint-store.js';
 import {SettingsStore} from '../dist/adapters/config/settings-store.js';
 import {createAuthSettingsRoutes} from '../dist/adapters/channels/web-routes-auth-settings.js';
-import {PermissionReview} from '../dist/runtime/permissions/permission-review.js';
+import {createGoalPermissionRoutes} from '../dist/adapters/channels/web-routes-goal-permissions.js';
 import {EventBus} from '../dist/kernel/event-bus.js';
 
 export async function fixture(t,{browser=false}={}) {
   let now=Date.now();
-  const root=fs.mkdtempSync(path.join(os.tmpdir(),'kith-mail-ui-')), store=createSqliteStorage(path.join(root,'state.sqlite'),root);
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'kith-mail-ui-')), store=createSqliteStorage(path.join(root,'state.sqlite'),root,{sanitize:redactSecrets});
   const bound={id:'office',email:'Owner@example.test'}, sessions=new WebSessions(root,path.join(root,'sessions'));
   const workstreams=[{slug:'office',title:'邮件工作台',platforms:['email'],status:'active'},
     {slug:'invoices',title:'财务邮件',platforms:['email'],status:'active'}];
   const local=new LocalConstraintStore(store.localConstraints,{listKnownWorkstreams:()=>workstreams}), issuedTasks=[], chatTurns=[], resolutions=[];
-  const settings=new SettingsStore(root);
+  const settings=new SettingsStore(root,store.localConstraints);
   const auth={setSecret:async()=>{},removeSecret:async()=>{},listMaskedSecrets:()=>[]};
-  const review=new PermissionReview(store,root);
-  const policyRoutes=createAuthSettingsRoutes({settings,auth,previewPolicy:(...args)=>review.preview(...args)});
+  const policyRoutes=createAuthSettingsRoutes({settings,auth});
   const pending={id:'wait',toolName:'kith_send_email',status:'pending',rawInputJson:JSON.stringify({account:'Owner@example.test',to:['ok@example.test'],bcc:['private@example.test'],text:'private draft'}),explanation:{rule:'mail',scopeId:'main',platform:'email',account:'Owner@example.test',label:'发送邮件',reusable:false,source:'业务委托逐封确认',impact:'外部发信',mailReview:{id:'synthetic-terms',version:1,softCriteria:['检查内容']}}};
   const pendingRows=[pending];
   const bus=new EventBus();
-  const routes=[{name:'legacy-policy',handle:c=>(c.url.pathname.startsWith('/api/approval-policy')||(c.url.pathname.startsWith('/api/secrets')&&c.method!=='GET'))?policyRoutes.handle(c):Promise.resolve(false)},createMailMandateRoutes({store:store.mailMandates,actions:store.actions,localConstraints:store.localConstraints,now:()=>now,
+  const routes=[createGoalPermissionRoutes({localConstraints:store.localConstraints,journal:store.journal}),{name:'settings-authority',handle:c=>((c.url.pathname==='/api/settings'&&c.method==='PUT')||(c.url.pathname.startsWith('/api/secrets')&&c.method!=='GET'))?policyRoutes.handle(c):Promise.resolve(false)},createMailMandateRoutes({store:store.mailMandates,actions:store.actions,localConstraints:store.localConstraints,now:()=>now,
     senderIdentity:()=>bound,scopeAvailable:s=>s==='main'||workstreams.some(w=>'ws:'+w.slug===s)}),
     createLocalConstraintRoutes({localConstraints:local}),createChatTaskRoutes({
       chat:{listScopes:()=>[{scopeId:'main'},...workstreams.map(w=>({scopeId:'ws:'+w.slug}))],sendMessage:async(text,o)=>{chatTurns.push(o);if(o.ownerInput)local.captureFromVerifiedUserTurn(text,{scopeId:o.scopeId,sourceMessageId:o.requestId});

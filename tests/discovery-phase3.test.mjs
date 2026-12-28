@@ -8,7 +8,6 @@ import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { createDefaultDiscoveryCollectors } from '../dist/adapters/signals/discovery-collectors.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { DEFAULT_DISCOVERY_SETTINGS } from '../dist/contracts/discovery-types.js';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { sanitizePublicText, normalizeAngleKey } from '../dist/domain/discovery/creation.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
@@ -133,7 +132,7 @@ test('Phase 3: Deduplicated single creation task, previewOnly boundary, zero ext
       assert.equal(store.actions.listRecent({}).length, 0);
 
       // Even if target workstream switches to 'full', PermissionSession MUST hard-deny publish/draft on previewOnly task!
-      const permSession = new PermissionSession({ getPolicy: () => DEFAULT_APPROVALS, autonomy: () => 'full' });
+      const permSession = new PermissionSession({ checkMemoryConstraint:()=>null, autonomy: () => 'full' });
       const pubCheck = permSession.evaluate(task, {
         sessionId: 's', options: [], toolName: 'mcp__kith-core__kith_action_reserve', kind: 'other', title: 'pub',
         rawInput: { platform: 'douyin', account: 'kith', actionType: 'publish', content: 'hi' },

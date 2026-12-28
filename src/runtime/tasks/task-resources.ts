@@ -31,7 +31,7 @@ export function browserForProfile(configs: ExternalMcpConfig[], profile?: string
 }
 
 type Servers = ReturnType<ExternalMcpPort['getServersForLane']>;
-export type Mounts = { servers: Servers; desktopServers?: string[]; managedBrowser?: { name: string; server: string }; browserCdpUrl?: string };
+export type Mounts = { servers: Servers; trustedBrowserServers?: ReadonlySet<string>; desktopServers?: string[]; managedBrowser?: { name: string; server: string }; browserCdpUrl?: string };
 
 export function resolveTaskBrowserCdpUrl(mounts: Mounts): string | undefined {
   for (const server of mounts.servers) {
@@ -109,7 +109,7 @@ export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts &
     }
   }
   return {
-    keys: [...keys].sort(), servers,
+    keys: [...keys].sort(), servers, trustedBrowserServers: new Set(servers.filter(s=>mcps.isTrustedReadOnlyBrowser?.(s)).map(s=>s.name.toLowerCase())),
     ...(desktopServers.length && { desktopServers }),
     ...(managedBrowser && { managedBrowser }),
     ...(browserCdpUrl && { browserCdpUrl }),

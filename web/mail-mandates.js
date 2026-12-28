@@ -1,142 +1,204 @@
-import { escapeHtml as esc } from './markdown.js';
-import { option } from './permission-editor.js';
+import {escapeHtml as esc} from './markdown.js';
 
-const url = '/api/mail-mandates';
-export const postPermission = (api, url, value) => api(url, { method: 'POST', body: JSON.stringify(value) });
-const days = ['一','二','三','四','五','六','日'];
-const hhmm = minute => String(Math.floor(minute / 60)).padStart(2, '0') + ':' + String(minute % 60).padStart(2, '0');
-const minuteOf = time => { const [h, m] = time.split(':').map(Number); return h * 60 + m; };
-const weekdayText = a => a.map(n => '周' + days[n - 1]).join('、');
+const url='/api/mail-mandates';
+export const postPermission=(api,url,value)=>api(url,{method:'POST',body:JSON.stringify(value)});
+export const option=(v,label,active)=>`<option value="${esc(v)}" ${v===active?'selected':''}>${esc(label)}</option>`;
+export const mailScopes=workstreams=>[['main','主对话'],...workstreams.filter(w=>w.status==='active'&&w.slug!=='discovery').map(w=>['ws:'+w.slug,w.title||w.slug])];
+const days=['一','二','三','四','五','六','日'];
+const hhmm=m=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
+const minuteOf=time=>{const [h,m]=time.split(':').map(Number);return h*60+m;};
+const localDate=date=>new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
+const stamp=value=>new Date(value).toLocaleString('zh-CN',{hourCycle:'h23'});
+const mailTitle=m=>m.goal?.trim()||'发送邮件';
+const recipientsText=m=>m.recipients.join('、');
+const dayText=weekdays=>weekdays.length===7?'每天':weekdays.join(',')==='1,2,3,4,5'?'工作日':weekdays.map(n=>'周'+days[n-1]).join('、');
 
-export const mailScopes = workstreams => [['main', '主对话派单'], ...workstreams.filter(w => w.status === 'active' && w.slug !== 'discovery').map(w => ['ws:' + w.slug, w.title || w.slug])];
-
-export function mailMandateSummary(s) {
-  return `<dl class="mandate-summary">
-    <dt>动作 / 范围</dt><dd>发送纯邮件（无附件） · ${esc(s.scopeId)}</dd>
-    <dt>发件身份</dt><dd>${esc(s.sender)} · ${esc(s.accountId)}</dd>
-    <dt>允许的目标地址</dt><dd>${s.recipients.map(esc).join('、')}（含抄送、密送和回复地址）</dd>
-    <dt>时间与配额</dt><dd>${esc(weekdayText(s.weekdays))} ${hhmm(s.startMinute)}–${hhmm(s.endMinute)}（${esc(s.timeZone)}），每天最多 ${esc(s.dailyLimit)} 次</dd>
-    <dt>到期</dt><dd>${esc(s.expiresAt)}（UTC）</dd>
-    ${s.softCriteria?.length ? '<dt>需逐封确认的语义条件</dt><dd>' + s.softCriteria.map(esc).join('；') + '</dd>' : ''}
-  </dl>`;
+export function draftMailGoal(text){
+  const value=String(text).trim().slice(0,500);
+  // This is an editable suggestion, never a semantic interpretation or an authorization.
+  const stopHint=/(?:先别|停止|暂停|禁止|不要|不再|取消|不许|别再|do not|don't|never).{0,180}(?:发(?:送)?邮件|发信|send|email)/iu.test(value);
+  const explicitSend=!stopHint&&/(?:发(?:送)?(?:一封|个)?邮件|邮件.{0,12}(?:发给|发送)|发送.{0,20}@|寄(?:送)?邮件|\bsend\b.{0,40}\b(?:mail|email)\b)/iu.test(value);
+  const found=value.match(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu)||[];
+  return {goal:value,explicitSend,recipients:[...new Set(found)],...(stopHint?{stopHint:true}:{})};
 }
 
-export async function renderMailMandates(root, { api, emails = [], workstreams = [], emailsError, openAdvanced = () => {} }) {
-  const scopes = mailScopes(workstreams);
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  root.innerHTML = `<article class="perm-callout"><strong>业务委托目前仅支持受控邮件</strong><p>这是长期委托，不是全权限。文件、浏览器、Shell、账号设置、其他外部发布仍遵守独立安全边界与高级规则，不能借邮件委托解锁。</p><button type="button" class="btn btn-sm" data-advanced-link>查看高级安全设置</button></article>
-    <div class="perm-section-head"><div><h4>授权 Kith 代发邮件</h4><p>先设定发件账号、收件人、有效期与上限。实际任务仍受禁令、运行环境和硬边界约束。</p></div></div>
-    <div data-list aria-live="polite">正在读取现有委托…</div>
-    <details class="perm-record"><summary>新建邮件委托</summary>
-    <form data-create>
-      <div class="perm-filter">
-        <label>执行范围<select name="scopeId">${scopes.map(([id,n]) => option(id,n,'main')).join('')}</select></label>
-        <label>发件账号<select name="accountId" required><option value="">请选择</option>${emails.map(a => option(a.id, a.email, '')).join('')}</select></label>
-        <label>每日上限<input name="dailyLimit" type="number" value="1" min="1" required></label>
-      </div>
-      <label>目标地址（仅完整邮箱地址，多个用逗号或换行）<textarea name="recipients" required maxlength="12000"></textarea></label>
-      <div class="perm-filter">
-        <label>有效截止（浏览器本地时间）<input name="expiresAt" type="datetime-local" required></label>
-        <label>每日开始<input name="start" type="time" value="08:00" required></label>
-        <label>每日结束（不含）<input name="end" type="time" value="17:00" required></label>
-        <label>规则时区<input name="timeZone" required maxlength="80" value="${esc(zone)}"></label>
-      </div>
-      <fieldset><legend>执行日</legend>${days.map((d,i) => `<label><input type="checkbox" name="day" value="${i+1}" ${i<5?'checked':''}>周${d}</label>`).join(' ')}</fieldset>
-      <label>可选任务准则（每行一条；填写后须逐封确认）<textarea name="criteria" maxlength="3600"></textarea></label>
-      <button type="submit" class="btn"${emails.length ? '' : ' disabled'}>预览委托</button>
-      ${emails.length ? '' : emailsError ? '<p>邮箱配置无法读取，暂不可新建委托。</p>' : '<p>先在“邮箱绑定”中添加自己的账号。</p>'}
-    </form><div data-preview aria-live="polite"></div></details>
-    <p data-status role="status"></p>`;
-  root.querySelector('[data-advanced-link]').onclick = () => openAdvanced();
-  const form = root.querySelector('[data-create]'), list = root.querySelector('[data-list]');
-  const preview = root.querySelector('[data-preview]'), status = root.querySelector('[data-status]');
-  let revision = 0;
-  const invalidate = () => { revision++; preview.replaceChildren(); };
-  form.addEventListener('input', invalidate);
-  form.addEventListener('change', invalidate);
+export function mailMandateSummary(s,scopes=new Map()){
+  const review=(s.softCriteria?.length||0)>0;
+  return `<dl class="goal-summary">
+    <dt>交给 Kith 的事</dt><dd>${esc(mailTitle(s))}</dd>
+    <dt>只能代谁发</dt><dd>${esc(s.sender)}</dd>
+    <dt>只能发给</dt><dd>${esc(recipientsText(s))}<small>包括抄送、密送和回复地址。</small></dd>
+    <dt>什么时候可以做</dt><dd>${esc(dayText(s.weekdays))} ${hhmm(s.startMinute)}–${hhmm(s.endMinute)}（${esc(s.timeZone)}），每天最多 ${esc(s.dailyLimit)} 封</dd>
+    <dt>授权截止</dt><dd>${esc(stamp(s.expiresAt))}</dd>
+    <dt>怎样做</dt><dd>${review?'每封先给我确认':'满足以上全部条件时，可以直接发'} ${s.softCriteria?.length?'<small>'+s.softCriteria.map(esc).join('；')+'</small>':''}</dd>
+    <dt>在哪里生效</dt><dd>${esc(scopes.get(s.scopeId)||s.scopeId)}</dd>
+  </dl><p>仅限受控纯邮件，不含附件；目标描述不能自动证明邮件正文符合你的意图。授权不是定时任务，也无法撤回已经交给邮件服务商的邮件。</p>`;
+}
 
-  async function refresh() {
-    const { mandates } = await api(url);
-    if (!root.isConnected) return;
-    list.innerHTML = mandates.map(m => {
-      const expired = Date.parse(m.expiresAt) <= Date.now();
-      const active = m.status === 'active' && !expired;
-      return `<details class="perm-record perm-mandate"><summary><strong>${esc(m.sender)}</strong><span>${esc(m.scopeId)}</span><span class="perm-state ${active ? 'is-active' : ''}">${active ? '已签发' : m.status === 'revoked' ? '已撤销' : '已到期'}</span></summary>
-        ${mailMandateSummary(m)}
-        <div>委托 ID <code>${esc(m.id)}</code> · 版本 ${esc(m.version)}</div>
-        ${active ? `<button type="button" class="btn btn-sm btn-danger" data-revoke="${esc(m.id)}">立即撤销委托</button>
-          <form data-dispatch="${esc(m.id)}"><fieldset><legend>用此委托派单</legend>
-            <p>只选择本次允许的目标。符合全部边界才可能直接发出；不要在任务描述中放密码。</p>
-            ${m.recipients.map(a => `<label><input type="checkbox" name="target" value="${esc(a)}">${esc(a)}</label>`).join(' ')}
-            <label>这封信要办什么事？<textarea name="objective" required maxlength="2000"></textarea></label>
-            <button type="submit" class="btn">派发邮件任务</button>
-          </fieldset></form>` : ''}
-      </details>`;
-    }).join('') || '<div class="perm-empty"><strong>还没有委托</strong><p>未覆盖的发信需要单次确认。你可以在下方创建第一份委托。</p></div>';
-    for (const f of list.querySelectorAll('[data-dispatch]')) {
-      const m = mandates.find(row => row.id === f.dataset.dispatch);
-      let key = crypto.randomUUID();
-      f.oninput = () => {key=crypto.randomUUID();};
-      f.onsubmit = async e => {
-        e.preventDefault();
-        const data = new FormData(f), recipients = data.getAll('target');
-        const objective = String(data.get('objective') ?? '').trim(), submit = f.querySelector('button');
-        if (!recipients.length || !objective) {status.textContent='请选择本次目标并填写任务。';return;}
-        submit.disabled = true;
-        try {
-          const r = await postPermission(api, '/api/tasks', {kind:'agent-job',scopeId:m.scopeId,title:'委托邮件任务',sideEffect:true,
-            idempotencyKey:'mail-ui:' + key,payload:{objective,mailRequest:{mandateId:m.id,recipients}}});
-          status.textContent = '任务已派发：' + r.task.id + '。派单不等于已发送，请到任务页查看实际回执。';
-          await refresh();
-        } catch (err) {status.textContent=err.message+'；如请求超时请先核对任务列表。';submit.disabled=false;}
-      };
-    }
-    for (const btn of list.querySelectorAll('[data-revoke]')) {
-      btn.onclick = async () => {
-        const m = mandates.find(row => row.id === btn.dataset.revoke);
-        btn.disabled = true;
-        try {
-          await postPermission(api, url + '/' + encodeURIComponent(m.id) + '/revoke', { expectedVersion: m.version });
-          status.textContent = '已撤销。系统不会再依此委托开始发送；在途邮件的结果需核实。';
-          await refresh();
-        } catch (e) { status.textContent = e.message; btn.disabled = false; }
-      };
-    }
-  }
-  form.onsubmit = async e => {
+export function renderMailMandates(root,{api,emails=[],workstreams=[],emailsError,openChat,openLimits}){
+  const scopes=new Map(mailScopes(workstreams)),zone=Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';
+  root.innerHTML=`<section class="goal-intro">
+      <h2>想交给 Kith 做什么？</h2><p>告诉我目标，然后一起确认允许的边界。请不要把密码或密钥写进目标。</p>
+      <form data-goal-intake>
+        <textarea name="goal" required maxlength="500" rows="3" placeholder="例如：以后给 team@example.test 发邮件，汇报项目进展。"></textarea>
+        <div class="goal-actions"><button class="btn btn-primary" type="submit">准备授权草稿</button><button type="button" class="btn" data-discuss>先聊聊</button></div>
+      </form><p data-intake-message role="status"></p>
+      <small>目前可长期授权的是受控发邮件。其他事情可以先交给 Kith 规划，需要写入或外发时逐次确认；没有底层工具的长期自动开关。</small>
+    </section>
+    <section data-draft hidden></section>
+    <div class="goal-heading"><h3>交给 Kith 的事</h3><button class="btn btn-sm" type="button" data-goals-reload>刷新</button></div>
+    <div data-list aria-live="polite">正在读取…</div><p data-status role="status"></p>`;
+  const $=s=>root.querySelector(s),draftRoot=$('[data-draft]'),list=$('[data-list]'),status=$('[data-status]'),intake=$('[data-goal-intake]');
+  let revision=0,generation=0;
+  const invalidate=()=>{revision++;draftRoot.querySelector('[data-preview]')?.replaceChildren();};
+  function discuss(){const text=intake.elements.goal.value.trim();if(text)openChat?.(text,{verbatim:Boolean(draftMailGoal(text).stopHint)});}
+  $('[data-discuss]').onclick=discuss;
+  intake.oninput=()=>{revision++;draftRoot.hidden=true;draftRoot.replaceChildren();$('[data-intake-message]').textContent='';};
+  intake.onsubmit=e=>{
     e.preventDefault();
-    invalidate(); status.textContent = '';
-    const seq = revision;
-    const data = new FormData(form);
-    const val = k => String(data.get(k) ?? '').trim();
-    const end = new Date(val('expiresAt'));
-    if (!Number.isFinite(end.getTime())) { status.textContent = '请选择有效截止时间。'; return; }
-    const draft = {
-      scopeId: val('scopeId'), accountId: val('accountId'), recipients: val('recipients').split(/[\s,，;；]+/).filter(Boolean),
-      dailyLimit: Number(val('dailyLimit')), timeZone: val('timeZone'), weekdays: data.getAll('day').map(Number),
-      startMinute: minuteOf(val('start')), endMinute: minuteOf(val('end')), expiresAt: end.toISOString(),
-      softCriteria: val('criteria').split(/\n/).map(x => x.trim()).filter(Boolean),
-    };
-    try {
-      const { previewId, spec } = await postPermission(api, url + '/preview', draft);
-      if (seq !== revision || !root.isConnected) return;
-      preview.innerHTML = `<article class="perm-tip"><div><strong>未签发：请核对以下权限</strong>${mailMandateSummary(spec)}
-        <p>签发后，匹配此委托和任务授权的受控发信可不再逐次询问。修改任一条件必须重新预览。</p>
-        <div class="row-actions"><button class="btn btn-primary" type="button" data-issue>确认并签发此委托</button><button class="btn" type="button" data-cancel-preview>取消预览</button></div></div></article>`;
-      const btn = preview.querySelector('[data-issue]');
-      preview.querySelector('[data-cancel-preview]').onclick = () => { invalidate(); status.textContent = '预览已取消，未签发任何委托。'; };
-      btn.onclick = async () => {
-        btn.disabled = true;
-        try {
-          await postPermission(api, url + '/issue', { previewId });
-          invalidate();
-          form.reset();
-          status.textContent = '委托已签发；尚未发送任何邮件。';
-          await refresh();
-        } catch (e) { invalidate(); status.textContent = e.message; }
-      };
-    } catch (e) { if (seq === revision) status.textContent = e.message; }
+    const suggested=draftMailGoal(intake.elements.goal.value);
+    if(!suggested.goal)return;
+    if(suggested.explicitSend){openDraft(suggested);return;}
+    draftRoot.hidden=true;draftRoot.replaceChildren();revision++;
+    if(suggested.stopHint){
+      const hint=$('[data-intake-message]');
+      hint.innerHTML='这听起来是想停止或收紧发信，不应创建新授权。 <button class="btn btn-sm" type="button" data-open-limits>查看暂停与限制</button>';
+      hint.querySelector('[data-open-limits]').onclick=()=>openLimits?.();return;
+    }
+    const hint=$('[data-intake-message]');
+    hint.innerHTML='这个目标还没有可直接签发的受控执行方式。你可以在主对话中讨论，并按实际操作逐次确认。 <button type="button" class="btn btn-sm" data-as-email>如果是代发邮件，继续准备邮件草稿</button>';
+    hint.querySelector('[data-as-email]').onclick=()=>openDraft(suggested);
   };
-  try { await refresh(); }
-  catch (e) { list.textContent = '无法读取邮件委托：' + e.message; }
+  function openDraft(suggested){
+    revision++;draftRoot.hidden=false;
+    $('[data-intake-message]').textContent='';
+    const expires=localDate(new Date(Date.now()+86400000));
+    draftRoot.innerHTML=`<article class="goal-card goal-draft">
+      <div class="goal-heading"><strong>先确认这个目标的边界</strong><button type="button" class="btn btn-sm" data-cancel-draft>取消</button></div>
+      <form data-create>
+        <strong>${esc(suggested.goal)}</strong><input type="hidden" name="goal" value="${esc(suggested.goal)}">
+        ${emails.length===1?`<p>用 ${esc(emails[0].email)} 代发（当前绑定的唯一邮箱）</p><input type="hidden" name="accountId" value="${esc(emails[0].id)}">`:`<label>用哪个邮箱<select name="accountId" required><option value="">请选择</option>${emails.map(a=>option(a.id,a.email,'')).join('')}</select></label>`}
+        <label>可以发给谁<textarea name="recipients" required rows="2" maxlength="12000">${esc(suggested.recipients.join(', '))}</textarea></label>
+        <label>怎么做<select name="sendMode"><option value="review">每封先让我确认</option><option value="automatic">满足授权卡的边界可以直接发</option></select></label>
+        <details data-edit-boundaries><summary data-boundary-summary>调整边界 · 默认工作日 08:00–17:00、每天 1 封、主对话</summary>
+          <div class="goal-fields">
+            <label>授权截止<input name="expiresAt" type="datetime-local" value="${esc(expires)}" required></label>
+            <label>每天最多发几封<input name="dailyLimit" type="number" value="1" min="1" max="1000" required></label>
+            <label>适用于<select name="scopeId">${[...scopes].map(([id,n])=>option(id,n,'main')).join('')}</select></label>
+            <label>时区<input name="timeZone" value="${esc(zone)}" maxlength="80" required></label>
+            <label>每天从<input name="start" type="time" value="08:00" required></label>
+            <label>每天到（不含）<input name="end" type="time" value="17:00" required></label>
+          </div>
+          <fieldset><legend>星期</legend>${days.map((d,i)=>`<label class="goal-check"><input type="checkbox" name="day" value="${i+1}" ${i<5?'checked':''}>周${d}</label>`).join('')}</fieldset>
+          <label>哪些内容要我检查（每行一条；填写后每封仍先确认）<textarea name="criteria" rows="2" maxlength="3600"></textarea></label>
+        </details>
+        ${emails.length?'':`<p>${emailsError?'无法读取邮箱配置，暂不能授权。':'还没绑定邮箱；先在设置的邮箱绑定里添加。'}</p>`}
+        <button class="btn btn-primary" type="submit" ${emails.length?'':'disabled'}>看看最终授权卡</button>
+      </form>
+      <div data-preview aria-live="polite"></div><p role="status" data-draft-status></p>
+    </article>`;
+    const form=draftRoot.querySelector('[data-create]'),preview=draftRoot.querySelector('[data-preview]'),notice=draftRoot.querySelector('[data-draft-status]');
+    function updateBoundarySummary(){
+      const d=new FormData(form),end=new Date(d.get('expiresAt'));
+      form.querySelector('[data-boundary-summary]').textContent='调整边界 · '+dayText(d.getAll('day').map(Number))+' '+d.get('start')+'–'+d.get('end')+' · 每天最多 '+d.get('dailyLimit')+' 封 · '+(Number.isFinite(+end)?stamp(end):'待设截止')+' 截止';
+    }
+    form.oninput=form.onchange=()=>{invalidate();updateBoundarySummary();};updateBoundarySummary();
+    form.addEventListener('invalid',()=>{form.querySelector('[data-edit-boundaries]').open=true;},true);
+    draftRoot.querySelector('[data-cancel-draft]').onclick=()=>{revision++;draftRoot.hidden=true;draftRoot.replaceChildren();$('[data-intake-message]').textContent='已取消草稿，没有产生授权。';};
+    form.onsubmit=async e=>{
+      e.preventDefault();invalidate();notice.textContent='';
+      const seq=revision,data=new FormData(form),val=k=>String(data.get(k)??'').trim();
+      const end=new Date(val('expiresAt'));
+      if(!Number.isFinite(+end)){notice.textContent='请选择授权截止时间。';return;}
+      const criteria=val('criteria').split(/\n/).map(x=>x.trim()).filter(Boolean);
+      if(val('sendMode')==='review'&&!criteria.length)criteria.push('每封邮件由本人核对完整草稿后确认。');
+      const value={goal:val('goal'),scopeId:val('scopeId'),accountId:val('accountId'),recipients:val('recipients').split(/[\s,，;；]+/).filter(Boolean),
+        dailyLimit:Number(val('dailyLimit')),timeZone:val('timeZone'),weekdays:data.getAll('day').map(Number),
+        startMinute:minuteOf(val('start')),endMinute:minuteOf(val('end')),expiresAt:end.toISOString(),softCriteria:criteria};
+      try{
+        const {previewId,spec}=await postPermission(api,url+'/preview',value);
+        if(seq!==revision||!draftRoot.isConnected)return;
+        preview.innerHTML=`<article class="goal-preview"><strong>请确认最终授权 · 还未生效</strong>
+          ${mailMandateSummary(spec,scopes)}
+          <div class="goal-actions"><button class="btn btn-primary" type="button" data-issue>确认这份授权</button><button class="btn" type="button" data-cancel-preview>取消预览</button></div></article>`;
+        preview.querySelector('[data-cancel-preview]').onclick=()=>{invalidate();notice.textContent='已取消预览，未签发任何授权。';};
+        const btn=preview.querySelector('[data-issue]');
+        btn.onclick=async()=>{
+          btn.disabled=true;draftRoot.inert=true;intake.inert=true;
+          try{
+            await postPermission(api,url+'/issue',{previewId});
+            revision++;draftRoot.hidden=true;draftRoot.replaceChildren();intake.reset();
+            status.textContent='授权已保存；还没有发出邮件。';await refresh();
+            draftRoot.inert=false;intake.inert=false;
+          }catch(err){invalidate();notice.textContent=err.message;draftRoot.inert=false;intake.inert=false;}
+        };
+      }catch(err){if(seq===revision)notice.textContent=err.message;}
+    };
+  }
+
+  async function refresh(){
+    const seq=++generation;list.inert=true;
+    try{
+      const {mandates,restrictions=[],unresolved=[]}=await api(url);
+      if(seq!==generation||!list.isConnected)return;
+      const card=m=>{
+        const expired=Date.parse(m.expiresAt)<=Date.now(),active=m.status==='active'&&!expired;
+        const review=(m.softCriteria?.length||0)>0;
+        // Only assert a pause when its whole selector is understood. Migrated
+        // exceptions are not permission grants, and a complex selector must not
+        // turn into a false "stopped" badge.
+        const matching=restrictions.filter(r=>{
+          const account=r.mailTarget?.account||r.exactTarget?.account;
+          return (!account||account.toLowerCase()===m.sender.toLowerCase())
+            && (!r.exactTarget?.platform||r.exactTarget.platform==='email')
+            && (!r.exactTarget?.rule||r.exactTarget.rule==='mail')
+            && !r.exactTarget?.excluded?.length && ['global','email',m.scopeId].includes(r.scopeKey);
+        });
+        const pause=matching.some(r=>r.effect==='forbid');
+        const ask=review||matching.some(r=>r.effect==='ask');
+        const unknown=unresolved.some(r=>r.scopeId===m.scopeId&&r.account.toLowerCase()===m.sender.toLowerCase());
+        const behavior=!active?'不可凭这项授权继续发送':pause?'发信已暂停':unknown?'待核验，暂不发送':ask?'每封先确认':restrictions.length?'有额外执行限制，详情见下方':'满足边界及其他限制才可自动发';
+        return `<article class="goal-card">
+          <div class="goal-heading"><strong>${esc(mailTitle(m))}</strong><span class="goal-tag">${active?'授权已保存':m.status==='revoked'?'已停止':'已到期'}</span></div>
+          <p>给 ${esc(recipientsText(m))}</p>
+          <p>${behavior} · 每天最多 ${esc(m.dailyLimit)} 封 · ${esc(stamp(m.expiresAt))} 截止</p>
+          ${active?'<div class="goal-actions"><button type="button" class="btn btn-sm" data-run="'+esc(m.id)+'">交给 Kith 处理一次</button><button type="button" class="btn btn-sm btn-danger" data-revoke="'+esc(m.id)+'">停止这项授权</button></div>':''}
+          <details><summary>查看完整边界与授权记录</summary>${mailMandateSummary(m,scopes)}<small>记录 ${esc(m.id)} · 版本 ${esc(m.version)}</small></details>
+          ${active?`<form data-dispatch="${esc(m.id)}" hidden><label>这次具体要做什么<textarea required name="objective" maxlength="2000">${esc(mailTitle(m))}</textarea></label>
+            <fieldset><legend>这次可以发给谁</legend>${m.recipients.map(a=>`<label class="goal-check"><input type="checkbox" name="target" value="${esc(a)}" ${m.recipients.length===1?'checked':''}>${esc(a)}</label>`).join('')}</fieldset>
+            <p>点确认后会派出任务；符合授权与禁令时，邮件可能直接发出。</p><button type="submit" class="btn btn-primary">确认交给 Kith</button></form>`:''}
+        </article>`;
+      };
+      const isActive=m=>m.status==='active'&&Date.parse(m.expiresAt)>Date.now();
+      const active=mandates.filter(isActive),ended=mandates.filter(m=>!isActive(m));
+      list.innerHTML=(active.map(card).join('')||'<div class="goal-empty"><strong>还没有正在生效的目标授权</strong><p>先告诉 Kith 想让它做什么，再核对具体授权。当前未覆盖的发信仍需单次确认。</p></div>')
+        +(ended.length?`<details data-ended><summary>已结束的目标（${ended.length}）</summary>${ended.map(card).join('')}</details>`:'');
+      for(const b of list.querySelectorAll('[data-run]'))b.onclick=()=>{
+        const f=b.closest('.goal-card').querySelector('[data-dispatch]');f.hidden=!f.hidden;
+      };
+      for(const f of list.querySelectorAll('[data-dispatch]')){
+        const m=mandates.find(row=>row.id===f.dataset.dispatch);
+        let key=crypto.randomUUID();f.oninput=()=>{key=crypto.randomUUID();};
+        f.onsubmit=async e=>{
+          e.preventDefault();const data=new FormData(f),recipients=data.getAll('target'),objective=String(data.get('objective')??'').trim(),btn=f.querySelector('button');
+          if(!recipients.length||!objective){status.textContent='请选择这次的对象并填写要做的事。';return;}
+          btn.disabled=true;
+          try{
+            const r=await postPermission(api,'/api/tasks',{kind:'agent-job',scopeId:m.scopeId,title:mailTitle(m),sideEffect:true,idempotencyKey:'mail-ui:'+key,payload:{objective,mailRequest:{mandateId:m.id,recipients}}});
+            status.textContent='已派出任务：'+r.task.id+'。尚不代表邮件已发送。';await refresh();
+          }catch(err){status.textContent=err.message+'；如果请求超时，请先核对任务记录。';btn.disabled=false;}
+        };
+      }
+      for(const btn of list.querySelectorAll('[data-revoke]'))btn.onclick=async()=>{
+        const m=mandates.find(row=>row.id===btn.dataset.revoke);btn.disabled=true;
+        try{
+          await postPermission(api,url+'/'+encodeURIComponent(m.id)+'/revoke',{expectedVersion:m.version});
+          status.textContent='已停止这项授权；还在途的邮件不能撤回。';await refresh();
+        }catch(err){status.textContent=err.message;btn.disabled=false;}
+      };
+    }catch(err){if(seq===generation)list.textContent='读取已交给 Kith 的事情失败：'+err.message;}
+    finally{if(seq===generation)list.inert=false;}
+  }
+  $('[data-goals-reload]').onclick=()=>void refresh();
+  void refresh();return {refresh};
 }

@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -236,6 +237,7 @@ test('TaskLaneManager counts unique toolCallIds against maxToolSteps instead of 
     };
 
     const manager = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
       workspaceDir: ws,
       taskRepo: store.tasks,
       approvalRepo: store.approvals,
@@ -304,6 +306,7 @@ test('TaskLaneManager recovers empty worker reply after denied tool call instead
     };
 
     const manager = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
       workspaceDir: ws,
       taskRepo: store.tasks,
       approvalRepo: store.approvals,

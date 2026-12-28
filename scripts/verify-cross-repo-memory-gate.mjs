@@ -61,7 +61,6 @@ const [
   { createLocalConstraintRoutes },
   { createChatTaskRoutes },
   { WebSessions },
-  { DEFAULT_APPROVALS },
   { DEFAULT_MEMORY_SERVICE_SETTINGS },
   { MemoryService },
   { EventBus },
@@ -93,7 +92,6 @@ const [
   kithImport('adapters/channels/web-routes-local-constraints.js'),
   kithImport('adapters/channels/web-routes-chat-tasks.js'),
   kithImport('adapters/channels/web-sessions.js'),
-  kithImport('contracts/permissions.js'),
   kithImport('contracts/settings-types.js'),
   kithImport('domain/memory/memory-service.js'),
   kithImport('kernel/event-bus.js'),
@@ -776,7 +774,6 @@ async function check4P0LocalVerdicts() {
     });
 
     const permSession = new PermissionSession({
-      getPolicy: () => ({ ...DEFAULT_APPROVALS, allowAll: true }),
       checkMemoryConstraint: (i) => guard.checkAction(i),
     });
     const csdnTask = {
@@ -785,7 +782,7 @@ async function check4P0LocalVerdicts() {
       payloadJson: JSON.stringify({ autonomy: 'full' }), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     };
     const req = toolReq('kith_action_reserve', { platform: 'csdn', account: 'me', actionType: 'publish', content: 'hi' });
-    assert.equal(permSession.evaluate(csdnTask, req, { workspaceDir: kithDir }).decision, 'allow', 'Remote forbid must NOT flip local Kith verdict');
+    assert.equal(permSession.evaluate(csdnTask, req, { workspaceDir: kithDir }).decision, 'ask', 'Remote forbid must NOT flip local Kith verdict');
 
     // Add local forbid -> even after remote allow, local forbid holds!
     localStore.addConstraint({ scopeKey: 'csdn', actionKey: 'publish', effect: 'forbid', sourceText: '本地严禁 CSDN 发布' });
@@ -1441,29 +1438,27 @@ async function check10P1LocalConstraintsManagement() {
 
   let permSession;
   let defaultGate;
-  let allowAllGate;
+  let ownerGate;
   const localConstraints = new LocalConstraintStore(store.localConstraints, {
     listKnownWorkstreams: () => store.workstreams.list(),
     onTightened: () => {
       defaultGate?.clearGrants();
-      allowAllGate?.clearGrants();
-      permSession?.clear();
+      ownerGate?.clearGrants();
     },
   });
   const guard = new MemoryConstraintGuard({ localConstraints });
 
-  allowAllGate = new TaskApprovalGate(
+  ownerGate = new TaskApprovalGate(
     store.tasks, store.approvals, new ResourceLockManager(store.locks),
     { notify: async () => {} }, bus, dir, undefined,
-    { getPolicy: () => ({ ...DEFAULT_APPROVALS, allowAll: true }), journal: store.journal, checkMemoryConstraint: (i) => guard.checkAction(i) },
+    { journal: store.journal, checkMemoryConstraint: (i) => guard.checkAction(i) },
   );
   defaultGate = new TaskApprovalGate(
     store.tasks, store.approvals, new ResourceLockManager(store.locks),
     { notify: async () => {} }, bus, dir, undefined,
-    { getPolicy: () => DEFAULT_APPROVALS, journal: store.journal, checkMemoryConstraint: (i) => guard.checkAction(i) },
+    { journal: store.journal, checkMemoryConstraint: (i) => guard.checkAction(i) },
   );
   permSession = new PermissionSession({
-    getPolicy: () => DEFAULT_APPROVALS,
     checkMemoryConstraint: (i) => guard.checkAction(i),
   });
 
@@ -1491,9 +1486,8 @@ async function check10P1LocalConstraintsManagement() {
         localConstraints,
         journal: store.journal,
         clearPermissionGrants: () => {
-          allowAllGate.clearGrants();
+          ownerGate.clearGrants();
           defaultGate.clearGrants();
-          permSession.clear();
         },
       }),
     ],
@@ -1538,7 +1532,7 @@ async function check10P1LocalConstraintsManagement() {
     const csdnTask = tasks.dispatchTask({ kind: 'workstream-step', project: 'csdn-ops', title: 'csdn step', payload: { autonomy: 'full' } }).task;
     store.tasks.claim(csdnTask);
     const activeCsdn = { task: csdnTask, resourceKeys: [], traceEvents: [], onLocksReleased() {} };
-    allowAllGate.bindActiveTaskLookup((id) => (id === csdnTask.id ? activeCsdn : undefined));
+    ownerGate.bindActiveTaskLookup((id) => (id === csdnTask.id ? activeCsdn : undefined));
     const csdnReq = toolReq('kith_action_reserve', { platform: 'csdn', account: 'me', actionType: 'publish', content: 'post' });
     assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision, 'ask');
 
@@ -1587,14 +1581,13 @@ async function check10P1LocalConstraintsManagement() {
     });
     assert.equal(mcpHttpProbe.status, 404);
 
-    // Seed reusable PermissionSession grant + provider ticket on unrelated juejin publish so revoke proves invalidation!
+    // Seed an exact provider ticket on unrelated juejin publish so revoke proves invalidation!
     const mainTask = tasks.dispatchTask({ kind: 'agent-job', scopeId: 'main', title: 'main-juejin', payload: {} }).task;
     store.tasks.claim(mainTask);
     defaultGate.bindActiveTaskLookup((id) => (id === mainTask.id ? { task: mainTask, resourceKeys: [], traceEvents: [], onLocksReleased() {} } : undefined));
     const juejinReq = toolReq('kith_action_reserve', { platform: 'juejin', account: 'me', actionType: 'publish', content: 'hi' });
     const vJ = permSession.evaluate(mainTask, juejinReq, { workspaceDir: dir });
-    permSession.grantCallback(mainTask, vJ, () => true)('task');
-    assert.equal(permSession.evaluate(mainTask, juejinReq, { workspaceDir: dir }).decision, 'allow');
+    assert.equal(vJ.decision,'ask');
 
     const provWait = defaultGate.requestPermission(mainTask, [], juejinReq, [], () => {});
     await waitUntil(() => defaultGate.listPending().length === 1);
@@ -1611,7 +1604,7 @@ async function check10P1LocalConstraintsManagement() {
     assert.equal(revokeRes.json.ok, true);
     assert.ok(revokeRes.json.constraint.revokedAt);
 
-    // 4. Audit logged, grants & tickets cleared, and CSDN publish unblocked!
+    // 4. Audit logged, tickets cleared, and CSDN publish unblocked!
     const audit = store.journal.recent(10).find((e) => e.outcome === 'local_constraint_revoked' && e.constraintId === cid);
     assert.ok(audit && audit.actor === 'human_web' && audit.reason === 'gate human revoke');
     assert.equal(permSession.evaluate(mainTask, juejinReq, { workspaceDir: dir }).decision, 'ask');
@@ -1620,10 +1613,13 @@ async function check10P1LocalConstraintsManagement() {
     defaultGate.resolve(defaultGate.listPending()[0].id, 'denied', 'ticket cleared');
     assert.equal((await reAuth).approved, false);
 
-    assert.equal((await allowAllGate.requestPermission(csdnTask, [], csdnReq, [], () => {})).optionId, 'allow_once');
-    return 'verified human chat capture -> authenticated list/revoke -> audit + grant/ticket clear -> publish unblocked';
+    const next=ownerGate.requestPermission(csdnTask,[],csdnReq,[],()=>{});
+    await waitUntil(()=>ownerGate.listPending()[0]);
+    ownerGate.resolve(ownerGate.listPending()[0].id,'approved');
+    assert.equal((await next).optionId,'allow_once');
+    return 'verified human chat capture -> authenticated list/revoke -> audit + ticket clear -> publish unblocked';
   } finally {
-    allowAllGate.dispose();
+    ownerGate.dispose();
     defaultGate.dispose();
     await chatLane.dispose();
     await mcpServer.stop();

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { planEventSettlement } from '../dist/runtime/workstreams/event-settlement.js';
+import { until } from './wait-for.mjs';
 import { ExternalActionGuard } from '../dist/runtime/tasks/external-action-guard.js';
 import { bootP0Harness, invokeRoute, withTempWs } from './helpers/p0-harness.mjs';
 
@@ -65,56 +66,64 @@ test('T05: Strict 1-to-1 per-event verification, zero prose/single-candidate gue
 
 test('T06: publishIntentId deduplication, model_reported URL/ID check, and read-only /api/monitoring/audit', async () => {
   await withTempWs(async (ws) => {
-    const h = bootP0Harness(ws);
-    try {
-      const env = h.env;
-      env.workstreams.createWorkstream({ slug: 'blog-ops', title: 'Blog', status: 'active', autonomy: 'full' });
-      const res = env.runtime.triggerStep('blog-ops', { source: 'user', summary: 'publish post' });
-      assert.equal(res.accepted, true);
-      env.store.tasks.claim(res.task);
-      const owner = { taskId: res.task.id, scopeId: 'ws:blog-ops' };
-      const ctx = { taskId: res.task.id, scopeId: 'ws:blog-ops' };
+    let actionId;
+    const h = bootP0Harness(ws, {onPrompt: async ({taskId, scopeId, handlers}) => {
+      const ctx = {taskId, scopeId, lane:'task'};
 
       // 1. model_reported confirmed without externalId or externalUrl -> downgraded to uncertain!
-      const a1 = await env.handlers.actionReserve({
+      const a1 = await handlers.actionReserve({
         platform: 'csdn', account: 'me', actionType: 'publish', publishIntentId: 'intent_01',
         title: 'Post 1', targetHint: 'article:1', content: 'body 1',
       }, ctx);
       assert.equal(a1.allowed, true);
-      const fBad = await env.handlers.actionFinish({
+      const fBad = await handlers.actionFinish({
         actionId: a1.actionId, status: 'confirmed', note: 'claimed done without proof',
       }, ctx);
       assert.equal(fBad.action?.status, 'uncertain');
       assert.equal(fBad.action?.evidenceSource, 'model_reported');
 
       // 2. Duplicate publishIntentId even with different contentHash is blocked!
-      const dupIntent = await env.handlers.actionReserve({
+      const dupIntent = await handlers.actionReserve({
         platform: 'csdn', account: 'me', actionType: 'publish', publishIntentId: 'intent_01',
         title: 'Post 1', targetHint: 'article:999', content: 'totally different content v2',
       }, ctx);
       assert.equal(dupIntent.allowed, false);
 
       // 3. Reconciling via explicit kith_action_reconcile with externalUrl unlocks cleanly, and model_reported WITH URL succeeds.
-      const rec = await env.handlers.actionReconcile({
+      const rec = await handlers.actionReconcile({
         actionId: a1.actionId, status: 'confirmed', externalUrl: 'https://blog.csdn.net/me/article/details/1001',
         note: 'verified live URL in browser',
       }, ctx);
       assert.equal(rec.action?.status, 'confirmed');
       assert.equal(rec.action?.evidenceSource, 'model_reconcile');
 
+      actionId = a1.actionId;
+      return {text:'ok', stopReason:'end_turn', durationMs:1, toolCalls:4};
+    }});
+    try {
+      const env = h.env;
+      env.bus.on('task.approval_needed', ev => {
+        assert.equal(ev.toolName, 'kith_action_reconcile');
+        void env.taskLane.resolveApproval(ev.approvalId, 'approved');
+      });
+      env.workstreams.createWorkstream({slug:'blog-ops',title:'Blog',status:'active',autonomy:'full'});
+      const res=env.runtime.triggerStep('blog-ops',{source:'user',summary:'publish post'});
+      assert.equal(res.accepted,true);
+      await until(()=>env.store.tasks.getById(res.task.id).status==='done');
+      assert.ok(actionId);
       // 4. Audit route lists verified vs needs_check events read-only.
       const evtVerified = env.store.events.ingest({
         source: 'monitor', sourceAccount: 'csdn', eventType: 'comment.new', platform: 'csdn',
         rawEventId: 'ev_aud_1', targetSlug: 'blog-ops', priority: 1, title: 'Aud1', summary: 'S1', payload: {},
       }).record;
       env.store.events.markDispatched([evtVerified.id], res.task.id);
-      env.store.events.resolveByIds([evtVerified.id], 'verified', undefined, a1.actionId);
+      env.store.events.resolveByIds([evtVerified.id], 'verified', undefined, actionId);
 
       const audit = await invokeRoute(env.monitoringRoutes, 'GET', '/api/monitoring/audit', undefined, 'slug=blog-ops');
       assert.equal(audit.statusCode, 200);
       assert.equal(audit.payload.items.length, 1);
       assert.equal(audit.payload.items[0].status, 'verified');
-      assert.equal(audit.payload.items[0].externalActionId, a1.actionId);
+      assert.equal(audit.payload.items[0].externalActionId, actionId);
     } finally {
       await h.close();
     }

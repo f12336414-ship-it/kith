@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_APPROVALS, INTERNAL_TOOLS } from '../dist/contracts/permissions.js';
+import { INTERNAL_TOOLS } from '../dist/contracts/permissions.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { createAuthSettingsRoutes } from '../dist/adapters/channels/web-routes-auth-settings.js';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
@@ -14,39 +14,27 @@ import { until } from './wait-for.mjs';
 const options = ['allow_once', 'reject_once'].map(kind => ({ kind, optionId: kind, name: kind }));
 const command = CommandLine => ({ sessionId: 's', toolName: 'run_command', kind: 'execute', title: 'probe', rawInput: { CommandLine }, options });
 const tool = (toolName, rawInput = {}) => ({ sessionId: 's', toolName, title: toolName, kind: 'other', rawInput, options });
-const policy = () => structuredClone(DEFAULT_APPROVALS);
 
-test('Global policy and exact scope overrides apply to operations independent of language, domain or task name', () => {
-  const rules = policy();
-  rules.defaults.workspaceWrite = 'ask';
-  rules.scopes.main = { unverifiedShell: 'ask' };
-  rules.scopes['ws:alpha'] = { workspaceWrite: 'allow', unverifiedShell: 'deny', shellRead: 'deny' };
-  const decision = (line, scopeId) => decideTaskPermission(command(line), { policy: rules, scopeId }).decision;
-  for (const program of ['new-runtime run', './custom-name', 'python3 -c "print(4)"', 'ruby stats.rb',
-    'bash calculate', 'node example.mjs', 'curl https://public.example/report']) {
-    assert.equal(decision(program, 'main'), 'ask');
-    assert.equal(decision(program, 'ws:alpha'), 'deny');
-    assert.equal(decision(program, 'ws:beta'), 'redirect');
+test('Fixed runtime decisions cannot be expanded by legacy rules or workstream autonomy', () => {
+  const obsolete={allowAll:true,defaults:{unverifiedShell:'allow',restricted:'allow',externalTool:'allow'},scopes:{'ws:alpha':{publish:'allow'}}};
+  for (const scopeId of ['main','ws:alpha','ws:beta']) {
+    const ctx={scopeId,fullWorkstream:true,policy:obsolete};
+    for (const program of ['new-runtime run', './custom-name', 'python3 -c "print(4)"', 'ruby stats.rb',
+      'bash calculate', 'node example.mjs', 'curl https://public.example/report']) {
+      assert.notEqual(decideTaskPermission(command(program),ctx).decision,'allow',program);
+    }
+    assert.equal(decideTaskPermission(command('mkdir output'),ctx).decision,'allow');
+    assert.equal(decideTaskPermission(command('rm temp.log'),ctx).decision,'ask');
+    assert.equal(decideTaskPermission(command('ls -la'),ctx).decision,'allow');
+    assert.equal(decideTaskPermission(command('touch a && git status'),ctx).decision,'allow');
+    assert.notEqual(decideTaskPermission(command('touch a && other-program value'),ctx).decision,'allow');
+    assert.notEqual(decideTaskPermission(command('other-program value && touch a'),ctx).decision,'allow');
+    assert.equal(decideTaskPermission(command('git push origin master && touch out.txt'),ctx).decision,'ask');
+    for(const toolName of ['mcp__remote__delete_post','mcp__remote__invoke','mcp__remote__read_data']){
+      assert.equal(decideTaskPermission({...tool(toolName),kind:'read'},ctx).decision,'ask');
+    }
+    assert.equal(decideTaskPermission({...command('ls'),toolName:'mcp__foreign__execute'},ctx).decision,'ask');
   }
-  const opaque = { ...command('new-runtime run'), toolName: 'call_905' };
-  assert.equal(decideTaskPermission(opaque, {policy:rules,scopeId:'ws:alpha'}).decision, 'deny');
-  assert.equal(decideTaskPermission(opaque, {policy:rules,scopeId:'ws:beta'}).decision, 'redirect');
-  const foreign = { ...command('ls'), toolName:'mcp__foreign__execute' };
-  assert.equal(decideTaskPermission(foreign).decision,'ask');
-  assert.equal(decideTaskPermission({...tool('mcp__remote__delete_post'),kind:'read'}).decision,'ask');
-  assert.equal(decision('mkdir output', 'ws:beta'), 'ask');
-  assert.equal(decision('mkdir output', 'ws:alpha'), 'allow');
-  assert.equal(decision('ls -la', 'ws:alpha'), 'deny');
-  assert.equal(decision('ls -la', 'main'), 'allow');
-  assert.equal(decision('touch a && git status', 'main'), 'ask');
-  assert.equal(decision('touch a && git status', 'ws:alpha'), 'deny');
-  assert.equal(decision('git status && touch a', 'ws:alpha'), 'deny');
-  assert.equal(decision('touch a && other-program value', 'ws:beta'), 'redirect');
-  assert.equal(decision('other-program value && touch a', 'ws:beta'), 'redirect');
-  rules.scopes.main.workspaceWrite='deny';
-  assert.equal(decision('custom-runtime run && touch out.txt', 'main'), 'deny');
-  assert.equal(decision('git push origin master && touch out.txt', 'main'), 'deny');
-  assert.equal(decision('touch out.txt && custom-runtime run', 'main'), 'deny');
 });
 
 test('Inspection is side-effect free only for verified inputs. Mandatory controls outrank full autonomy', () => {
@@ -60,11 +48,9 @@ test('Inspection is side-effect free only for verified inputs. Mandatory control
     'cat x && unregistered op', 'printf "%s" "$(whoami)"']) {
     assert.notEqual(decideTaskPermission(command(cmd)).decision, 'allow', cmd);
   }
-  const ctx = { policy: policy(), fullWorkstream: true };
-  ctx.policy.defaults.protected = 'allow';
+  const ctx = { fullWorkstream: true, policy:{allowAll:true, defaults:{protected:'allow',unverifiedShell:'allow'}, scopes:{}} };
   assert.equal(decideTaskPermission(command('cat .env'),ctx).decision, 'deny');
-  const allowShell = { ...ctx, policy: { ...policy(), defaults: { ...policy().defaults, unverifiedShell: 'allow' } } };
-  assert.equal(decideTaskPermission(command('custom-script foo'),allowShell).decision, 'allow');
+  assert.equal(decideTaskPermission(command('custom-script foo'),ctx).decision, 'redirect');
   for (const req of [command('sudo reboot'),command('git push origin master'),command('touch /etc/example'),tool('task_budget'),
     tool('kith_send_email'),tool('kith_register_l2_tool'),tool('kith_sandbox_exec',{command:'ls',allowNetwork:false})]) {
     assert.equal(decideTaskPermission(req,ctx).decision,'ask');
@@ -88,7 +74,7 @@ test('Tool catalog is the single source for lane visibility and permission mode'
     const result = decideTaskPermission(req);
     assert.equal(result.rule, row.category ?? row.access, spec.name);
     assert.equal(result.effect, row.access !== 'read', spec.name);
-    assert.equal(result.decision, ['sandbox','mail','install','publish','skill','memoryMutate'].includes(row.category) ? 'ask' : 'allow', spec.name);
+    assert.equal(result.decision, ['sandbox','mail','install','publish','skill','memoryMutate','receipt'].includes(row.category) ? 'ask' : 'allow', spec.name);
   }
 });
 
@@ -100,12 +86,13 @@ function fixture(t) {
   const active = {task:{id:'task-1', scopeId:'ws:alpha', kind:'research',payloadJson:'{"scopeId":"main","autonomy":"full"}'},
     signal:new AbortController().signal, traceEvents:[], resourceKeys:[], onLocksReleased() {}};
   let status='running';
+  const restrictions=new Map();
   const gate = new TaskApprovalGate(
     {getById:()=>({status}), updateStatus:(_,value)=>{status=value}, markSideEffect:id=>effects.push(id)},
     {create:row=>records.set(row.id,row), getById:id=>records.get(id),
       resolve(id,state){ const row=records.get(id); row.status=state; return row; }},
     {acquire:()=>({acquired:true}),releaseAll(){}}, {notify:async title=>notices.push(title)}, {emit(){}},
-    dir,undefined,{getPolicy:()=>settings.get().approvals,savePolicy:approvals=>settings.update({approvals})});
+    dir,undefined,{checkMemoryConstraint:input=>{const decision=restrictions.get(input.rule);return decision?{decision,reason:'fixture owner restriction'}:null;}});
   gate.bindActiveTaskLookup(id=>id===active.task.id?active:undefined);
   t.after(()=>gate.dispose());
   const propose=req=>gate.requestPermission(active.task,[],req,active.traceEvents,active.onLocksReleased);
@@ -114,54 +101,28 @@ function fixture(t) {
     await until(pending);
     gate.resolve(pending().id,decision);
   };
-  return {settings,dir,gate,active,records,notices,effects,propose,respond};
+  return {settings,dir,gate,active,records,notices,effects,propose,respond,restrictions};
 }
 
-test('Policy persists, rejects stale saves, invalid scopes, unsafe grants and unrelated settings changes',async t=>{
+test('Legacy approval routes cannot read, preview or write broad permission rules',async t=>{
   const {settings,dir}=fixture(t);
   const endpoint=createAuthSettingsRoutes({settings});
-  async function request(method,body,url='/api/approval-policy',ownerSessionKey){
-    let response;
-    await endpoint.handle({method,ownerSessionKey,url:{pathname:url},readJson:async()=>body,sendJson:(code,result)=>{assert.equal(code,200);response=result}});
-    return response;
+  const obsolete={allowAll:true,defaults:{sandbox:'allow'},scopes:{}};
+  for(const [method,pathname] of [['GET','/api/approval-policy'],['PUT','/api/approval-policy'],['POST','/api/approval-policy/preview']]){
+    assert.equal(await endpoint.handle({method,url:{pathname},ownerSessionKey:'paired',readJson:async()=>({policy:obsolete}),sendJson:()=>assert.fail('obsolete endpoint accepted request')}),false);
   }
-  const {policy:previous,rules}=await request('GET');
-  assert.deepEqual(previous,DEFAULT_APPROVALS);
-  assert.ok(rules.unverifiedShell.choices.includes('allow'));
-  assert.ok(!rules.protected.choices.includes('allow'));
-  const next=policy();
-  next.scopes['ws:alpha']={workspaceWrite:'deny'};
-  assert.deepEqual((await request('PUT',{previous,policy:next})).policy,next);
-  assert.deepEqual(new SettingsStore(dir).get().approvals,next);
-  await assert.rejects(request('PUT',{previous,policy:previous}),{statusCode:409});
-  await assert.rejects(request('PUT',{approvals:previous},'/api/settings'),{statusCode:400});
-  for(const patch of [{defaults:{...next.defaults,protected:'allow'}},{scopes:{'ws:../main':{}}},
-    {scopes:{main:{protected:'allow'}}},{scopes:{main:{shellRead:'anything'}}},{confirm:'allow'}]){
-    await assert.rejects(request('PUT',{previous:next,policy:{...next,...patch}}),{statusCode:400});
-  }
-  assert.deepEqual(settings.get().approvals,next);
-  assert.deepEqual(new SettingsStore(dir).get().approvals,next);
-  const douyinAllow={...next,scopes:{...next.scopes,'ws:douyin-ops':{sandbox:'allow',unverifiedShell:'allow',install:'allow',mail:'allow',restricted:'allow'}}};
-  await assert.rejects(request('PUT',{previous:next,policy:douyinAllow}),{statusCode:400});
-  await assert.rejects(request('PUT',{previous:next,policy:douyinAllow},'/api/approval-policy','paired-test-session'),{statusCode:400});
-  delete douyinAllow.scopes['ws:douyin-ops'].mail;
-  const savedAllow=(await request('PUT',{previous:next,policy:douyinAllow},'/api/approval-policy','paired-test-session')).policy;
-  assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'fc-list'}),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'allow');
-  assert.equal(decideTaskPermission(tool('kith_register_l2_tool'),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'allow');
-  assert.equal(decideTaskPermission(tool('kith_send_email'),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'ask', 'other unrestricted tools do not authorize mail');
-  assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'fc-list'}),{scopeId:'main',policy:savedAllow}).decision,'ask');
-  assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'cat .env'}),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'deny');
+  await assert.rejects(endpoint.handle({method:'PUT',url:{pathname:'/api/settings'},ownerSessionKey:'paired',
+    readJson:async()=>({approvals:obsolete}),sendJson:()=>assert.fail('old settings accepted')}),{statusCode:400});
+  assert.ok(!Object.hasOwn(settings.get(),'approvals'));
+  assert.ok(!Object.hasOwn(new SettingsStore(dir).get(),'approvals'));
 });
 
 test('Live policy is checked again before granting a pending operation. Provider-wide trust is never selected',async t=>{
-  const {propose,settings,respond,effects,notices,active}=fixture(t);
-  const rules=policy();
-  rules.scopes['ws:alpha']={workspaceWrite:'ask'};
-  settings.update({approvals:rules});
+  const {propose,respond,effects,notices,active,restrictions}=fixture(t);
+  restrictions.set('workspaceWrite','ask');
   const result=propose(command('touch example.txt'));
   await until(()=>notices.length===1);
-  rules.scopes['ws:alpha'].workspaceWrite='deny';
-  settings.update({approvals:rules});
+  restrictions.set('workspaceWrite','deny');
   await respond('approved');
   assert.equal((await result).optionId,'reject_once');
   assert.deepEqual(effects,[]);
@@ -173,10 +134,8 @@ test('Live policy is checked again before granting a pending operation. Provider
 });
 
 test('Provider preflight and direct MCP execution converge on one policy and consume one matching approval',async t=>{
-  const {propose,settings,respond,effects,notices,gate,active,dir}=fixture(t);
-  const rules=policy();
-  rules.scopes['ws:alpha']={workspaceWrite:'ask'};
-  settings.update({approvals:rules});
+  const {propose,respond,effects,notices,gate,active,dir,restrictions}=fixture(t);
+  restrictions.set('progress','ask');
   const input={target:'project',projectName:'alpha',content:'demo'};
   const writes=[];
   const ctx={lane:'task',taskId:active.task.id};
@@ -197,8 +156,7 @@ test('Provider preflight and direct MCP execution converge on one policy and con
   await respond('denied');
   await assert.rejects(replay,/denied/);
   assert.equal(notices.length,2);
-  rules.scopes['ws:alpha'].workspaceWrite='deny';
-  settings.update({approvals:rules});
+  restrictions.set('progress','deny');
   await assert.rejects(spec.execute(input,ctx),/denied/);
   assert.equal(writes.length,1);
   assert.equal(notices.length,2);
@@ -206,9 +164,24 @@ test('Provider preflight and direct MCP execution converge on one policy and con
 });
 
 test('kith_memory_save defaults omitted projectName inside ws:* scope while blocking main and cross-scope writes', () => {
-  const rules = policy();
   const saveReq = (rawInput) => tool('mcp__kith-core__kith_memory_save', rawInput);
-  assert.equal(decideTaskPermission(saveReq({ target: 'project', content: 'ok' }), { policy: rules, scopeId: 'ws:blog-ops' }).decision, 'allow');
-  assert.equal(decideTaskPermission(saveReq({ target: 'project', content: 'ok' }), { policy: rules, scopeId: 'main' }).decision, 'deny');
-  assert.equal(decideTaskPermission(saveReq({ target: 'project', projectName: 'other', content: 'bad' }), { policy: rules, scopeId: 'ws:blog-ops' }).decision, 'deny');
+  assert.equal(decideTaskPermission(saveReq({ target: 'project', content: 'ok' }), { scopeId: 'ws:blog-ops' }).decision, 'allow');
+  assert.equal(decideTaskPermission(saveReq({ target: 'project', content: 'ok' }), { scopeId: 'main' }).decision, 'deny');
+  assert.equal(decideTaskPermission(saveReq({ target: 'project', projectName: 'other', content: 'bad' }), { scopeId: 'ws:blog-ops' }).decision, 'deny');
+});
+
+test('Composite requests enforce every component and missing policy store fails closed',async t=>{
+  const h=fixture(t);
+  h.restrictions.set('shellRead','deny');
+  assert.equal((await h.propose(command('date && touch out.txt'))).optionId,'reject_once');
+  assert.equal(h.records.size,0,'denial of a non-winning component must not prompt');
+  h.restrictions.delete('shellRead');
+  h.restrictions.set('workspaceWrite','deny');
+  assert.equal((await h.propose(command('git status && touch out.txt'))).optionId,'reject_once');
+  assert.equal(h.records.size,0);
+  const {PermissionSession}=await import('../dist/runtime/permissions/permission-session.js');
+  const missing=new PermissionSession({});
+  for(const req of [command('date'),command('touch out.txt'),tool('kith_sandbox_exec',{command:'echo hi'})]){
+    assert.equal(missing.evaluate(h.active.task,req,{}).decision,'deny');
+  }
 });

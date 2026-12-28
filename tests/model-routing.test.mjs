@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import { modelExecutionLabel } from '../web/model-execution.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -212,13 +213,14 @@ test('approval releases business locks but still consumes the connection limit a
   assign(choice(a), choice(a));
   const locks = new ResourceLockManager(store.locks), runs = [];
   const manager = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
     workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks, eventBus: bus,
     admission: (task, active) => modelAdmission(settings.get().models, task, active),
     engine: { name: 'acp:fake', async createSession(options) {
       return { sessionId: options.taskId, close: async () => {}, cancel: async () => {}, async prompt(text) {
         assert.doesNotMatch(text, /_model/);
         runs.push(options.taskId);
-        if (text.includes('pause-me')) await options.onPermission({ sessionId: 's', toolName: 'git_push', kind: 'execute', title: 'Push',
+        if (text.includes('pause-me')) await options.onPermission({ sessionId: 's', toolName: 'git_push', kind: 'execute', title: 'Push', rawInput:{remote:'origin',branch:'test-branch'},
           options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }] });
         return { text: 'Done', durationMs: 1, toolCalls: 0, stopReason: 'end_turn', model: 'base' };
       } };

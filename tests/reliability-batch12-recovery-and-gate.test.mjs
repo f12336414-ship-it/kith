@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -70,6 +71,7 @@ function createFullHarness(ws, opts = {}) {
 
   const calls = [];
   const taskLane = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
     workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks,
     actionRepo: store.actions, scheduleRepo: store.schedule, schedulerControl: store.schedulerControl,
     onResume: () => runtime.resumeScheduling(),

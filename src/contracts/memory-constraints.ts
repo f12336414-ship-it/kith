@@ -1,3 +1,5 @@
+import type { RuleId } from './permissions.js';
+
 export type MemoryConstraintActionCategory =
   | 'publish'
   | 'draft'
@@ -36,6 +38,7 @@ export interface MemoryConstraintCheckInput {
   toolName: string;
   platform?: string;
   account?: string;
+  unverifiedExternal?: boolean;
   rawInput?: unknown;
 }
 
@@ -49,6 +52,15 @@ export interface MemoryConstraintCheckResult {
 /** Exact structured-mail restriction. Absence means the original general policy scope grammar. */
 export interface MailConstraintTarget { account?: string }
 
+/** Deterministic migrated restrictions only; exclusions remove no baseline boundary and grant no authority. */
+export interface ExactConstraintSelector { scopeId?: string; platform?: string; account?: string }
+export interface ExactConstraintTarget {
+  rule: RuleId;
+  platform?: string;
+  account?: string;
+  excluded?: ExactConstraintSelector[];
+}
+
 export type LocalExecutionConstraintEffect = 'forbid' | 'ask';
 
 export interface LocalExecutionConstraint {
@@ -59,6 +71,7 @@ export interface LocalExecutionConstraint {
   sourceText: string;
   sourceMessageId?: string;
   mailTarget?: MailConstraintTarget;
+  exactTarget?: ExactConstraintTarget;
   createdAt: string;
   revokedAt?: string;
 }
@@ -71,6 +84,7 @@ export interface LocalExecutionConstraintInput {
   sourceText: string;
   sourceMessageId?: string;
   mailTarget?: MailConstraintTarget;
+  exactTarget?: ExactConstraintTarget;
   createdAt?: string;
 }
 

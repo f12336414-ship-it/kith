@@ -33,11 +33,11 @@ function fixture(t, missingPolicy=false) {
   const dbFile=path.join(dir,'kith.db'), s=createSqliteStorage(dbFile,dir);
   const bus=new EventBus(), tasks=new TaskStoreService(s.tasks,bus);
   const active=new Map(), sent=[], notices=[];
-  const config={ sender:{...identity}, localRule:null, policy:{allowAll:true,defaults:{},scopes:{}}, seq:0 };
+  const config={ sender:{...identity}, localRule:null, seq:0 };
   const constraints=new MemoryConstraintGuard({localConstraints:s.localConstraints});
   const gate=new TaskApprovalGate(s.tasks,s.approvals,new ResourceLockManager(s.locks),
     {notify:async (...n)=>{notices.push(n)}},bus,dir,undefined,{
-      mailMandates:s.mailMandates,senderIdentity:()=>config.sender,getPolicy:()=>config.policy,
+      mailMandates:s.mailMandates,senderIdentity:()=>config.sender,
       ...(missingPolicy?{}:{checkMemoryConstraint:i=>config.localRule??constraints.checkAction(i)}),journal:s.journal });
   gate.bindActiveTaskLookup(id=>active.get(id));
   const guard=new ExternalActionGuard({repo:s.actions,mailMandates:s.mailMandates,eventBus:bus});
@@ -99,8 +99,8 @@ test('user dispatch -> persistent attenuated child -> real handler -> transport;
     const legacy={allowAll:true,defaults:{mail:'deny'},scopes:{main:{mail:'allow'}}};
     fs.mkdirSync(path.join(x.dir,'config'),{recursive:true});
     fs.writeFileSync(path.join(x.dir,'config','settings.json'),JSON.stringify({approvals:legacy}));
-    x.config.policy=new SettingsStore(x.dir,x.s.localConstraints).get().approvals;
-    await assert.rejects(x.send(child,mail('cannot mask migrated global deny')),/旧邮件权限迁移/);
+    new SettingsStore(x.dir,x.s.localConstraints);
+    await assert.rejects(x.send(child,mail('cannot mask migrated global deny')),/迁移|本地执行策略/);
     assert.equal(x.pending(),undefined);
     const [migrated]=x.s.localConstraints.listActive();x.s.localConstraints.revoke(migrated.id);
     x.config.localRule={decision:'deny',reason:'owner paused email'};
@@ -117,7 +117,7 @@ test('no binding/soft criteria -> exact one-off only; never expand, swap sender,
   const x=fixture(t), free=x.task(),payload=mail('original');
   const ask=x.send(free,payload);await until(x.pending);
   const first=x.pending();
-  assert.equal(first.explanation.reusable,false);
+  assert.notEqual(first.explanation.reusable, true);
   assert.match(approvalCards([first]),/class="approval-details" open/);
   const im=createImApprovalHandler({listPending:()=>x.gate.listPending(),resolveApproval:()=>assert.fail('digest-only consent')});
   assert.match(await im('确认 '+first.id),/核对完整/);

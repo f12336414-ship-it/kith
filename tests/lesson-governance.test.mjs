@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -228,7 +229,7 @@ test('TaskLaneManager stops task:* failure pollution, auto-fails non-transient t
     mem.init();
     const tasks = new TaskStoreService(store.tasks, bus);
     const locks = new ResourceLockManager(store.locks);
-    const gate = new TaskApprovalGate(store.tasks, store.approvals, locks, { async notify() {} }, bus, ws);
+    const gate = new TaskApprovalGate(store.tasks, store.approvals, locks, { async notify() {} }, bus, ws,undefined,{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)});
 
     let mode = 'hard_fail';
     const manager = new TaskLaneManager({

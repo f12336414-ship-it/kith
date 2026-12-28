@@ -1,136 +1,145 @@
-// Optional real-browser integration; supply an installed Chromium and Playwright ESM module.
-// No production dependency; no SMTP, personal profiles, or off-loopback network.
+// Uses a real locally installed Chromium; all accounts/tasks are synthetic.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture} from './mail-mandate-management-fixture.mjs';
 
-test('真实 Chromium：唯一权限中心的五个页面、审批、限制、回执、高级规则、业务委托的完整流程',async t=>{
+test('真实 Chromium：目标草拟、一次确认授权、待我决定、停发核验、停止目标（没有旧规则 UI）',async t=>{
   const {chromium}=await import(process.env.KITH_PLAYWRIGHT_MODULE||'playwright');
   const h=await fixture(t,{browser:true});
   h.store.actions.reserve({id:'ui-uncertain',scopeId:'main',taskId:'synthetic-task',platform:'email',account:'owner@example.test',
     actionType:'send',contentHash:'synthetic-only',title:'test receipt',targetHint:'recipient@example.test'});
   h.store.actions.markAllReservedUncertain('synthetic SMTP uncertainty');
-  const browser=await chromium.launch({executablePath:process.env.KITH_TEST_CHROMIUM||undefined,
-    args:['--disable-dev-shm-usage','--disable-gpu'],headless:true});
+  h.store.localConstraints.upsert({scopeKey:'global',actionKey:'mail',effect:'ask',sourceText:'历史用户限制：发信须确认',sourceMessageId:'migration-fixture'});
+  const browser=await chromium.launch({executablePath:process.env.KITH_TEST_CHROMIUM||undefined,headless:true,args:['--disable-dev-shm-usage','--disable-gpu']});
   t.after(()=>browser.close());
-  const page=await browser.newPage();
-  page.setDefaultTimeout(9000);
+  const page=await browser.newPage();page.setDefaultTimeout(9000);
   page.on('pageerror',e=>t.diagnostic('page error: '+e.message));
   await page.route('**/*',r=>r.request().url().startsWith(h.origin+'/')?r.continue():r.abort());
   await page.goto(h.origin+'/');await page.locator('#code').fill(h.sessions.issue());
   await Promise.all([page.waitForNavigation({waitUntil:'load'}),page.getByRole('button',{name:'配对并打开 Kith'}).click()]);
-  await page.locator('#btn-open-settings').click();
-  await page.getByRole('button',{name:'权限中心'}).click();
-  await page.locator('[data-perm-tab=mandates][aria-pressed=true]').waitFor();
-  assert.equal(await page.locator('[data-sec=mailMandates]').count(),0);
-  assert.equal(await page.locator('[data-key]').count(),0);
-  await page.locator('[data-perm-tab=pending]').click();
-  await page.locator('[data-pending] pre').filter({hasText:'private draft'}).waitFor();
-  assert.match(await page.locator('[data-pending]').innerText(),/private@example.test/);
-  assert.match(await page.locator('[data-pending]').innerText(),/检查内容/);
-  assert.equal(await page.locator('[data-pending] [data-grant]').count(),0);
-  await page.locator('[data-pending] [data-no]').click();
-  await page.getByText('目前没有待确认操作',{exact:true}).waitFor();
-  assert.equal(h.resolutions[0][1],'denied');
-  // A newly queued approval appears in the open unified center via the real SSE stream.
+  async function openCenter(){await page.locator('#btn-open-goals').click();}
+  await openCenter();
+  const center=page.locator('.goal-center'),goals=page.locator('[data-goals]');
+  await goals.getByText('还没有正在生效的目标授权',{exact:true}).waitFor();
+  assert.equal(await center.locator('[data-perm-tab],[data-mode],[data-rule],[data-key],[data-grant]').count(),0);
+  assert.equal(await center.locator('details[data-limit-details]').evaluate(e=>e.open),false);
+  assert.equal(await center.locator('details[data-history-details]').evaluate(e=>e.open),false);
+  const failMail=route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'synthetic temporarily unavailable'})});
+  await page.route('**/api/mail-mandates',failMail);
+  await goals.locator('[data-goals-reload]').click();
+  await goals.getByText(/读取已交给 Kith 的事情失败/).waitFor();
+  await page.unroute('**/api/mail-mandates',failMail);
+  await goals.locator('[data-goals-reload]').click();
+  await goals.getByText('还没有正在生效的目标授权',{exact:true}).waitFor();
+  const intake=goals.locator('[data-goal-intake]');
+  await intake.locator('[name=goal]').fill('停止发送邮件');
+  await intake.getByRole('button',{name:'准备授权草稿'}).click();
+  await goals.getByText(/不应创建新授权/).waitFor();
+  await goals.locator('[data-open-limits]').click();
+  await center.locator('[data-limit-details][open]').waitFor();
+  assert.equal(h.store.mailMandates.list().length,0);
+  await intake.locator('[name=goal]').fill('帮我在北京找到合适的工作');
+  await intake.getByRole('button',{name:'准备授权草稿'}).click();
+  await goals.getByText(/这个目标还没有可直接签发/).waitFor();
+  assert.equal(h.store.mailMandates.list().length,0);
+  await intake.getByRole('button',{name:'先聊聊'}).click();
+  assert.match(await page.locator('#chat-input').inputValue(),/北京找到合适的工作/);
+  assert.equal(h.chatTurns.length,0,'draft into chat does not send a user message');
+  await openCenter();
+  await page.locator('.goal-center').waitFor();
+  const pending=page.locator('[data-decisions]');
+  await pending.locator('[data-pending] pre').filter({hasText:'private draft'}).waitFor();
+  assert.match(await pending.innerText(),/private@example.test/);
+  assert.equal(await pending.locator('[data-grant]').count(),0);
+  await pending.locator('[data-no]').click();
+  await pending.getByText('目前没有需要你决定的操作。',{exact:true}).waitFor();
   h.offerApproval('next-synthetic-approval');
-  await page.locator('[data-pending] [data-no=next-synthetic-approval]').waitFor();
-  await page.locator('[data-pending] [data-no=next-synthetic-approval]').click();
-  await page.getByText('目前没有待确认操作',{exact:true}).waitFor();
+  await pending.locator('[data-ok=next-synthetic-approval]').waitFor();
+  await pending.locator('[data-ok=next-synthetic-approval]').click();
+  await pending.getByText('目前没有需要你决定的操作。',{exact:true}).waitFor();
+  assert.equal(h.resolutions[1][1],'approved');
 
-  await page.locator('[data-perm-tab=restrictions]').click();
-  const limit=page.locator('[data-restrict]');
-  await limit.locator('[name=accountId]').selectOption('office');
-  await limit.getByText('立即生效').click();
-  await page.locator('[data-restrictions] [data-lift]').waitFor();
-  assert.equal(h.local.listActive()[0].mailTarget.account,'owner@example.test');
-  page.once('dialog',d=>d.accept());
-  await page.getByText('撤销此限制').click();
-  await page.getByText(/暂无显式执行限制/).waitFor();
+  const limits=center.locator('[data-limit-details]'),history=center.locator('[data-history-details]');
+  await limits.locator('summary').first().click();
+  await limits.getByText('历史用户限制：发信须确认',{exact:true}).waitFor();
+  page.once('dialog',d=>d.accept());await limits.getByRole('button',{name:'解除这项限制'}).click();
+  await limits.getByText(/没有额外执行限制/).waitFor();
   assert.equal(h.local.listActive().length,0);
-  await page.locator('[data-perm-tab=records]').click();
-  const unknown=page.locator('[data-settle]');
+  await limits.locator('summary').first().click();
+  await history.locator('summary').first().click();
+  const unknown=history.locator('[data-settle]');
   await unknown.locator('[name=status]').selectOption('confirmed');
-  await unknown.locator('[name=evidence]').fill('Checked a synthetic receipt; no network send.');
-  await unknown.getByRole('button',{name:'记录人工核验'}).click();
-  try { await page.getByRole('status').filter({hasText:'不会触发重发'}).waitFor(); }
-  catch(e){ t.diagnostic(await page.locator('[data-perm-body]').innerText()); throw e; }
+  await unknown.locator('[name=evidence]').fill('Synthetic provider receipt; no actual send.');
+  await unknown.getByRole('button',{name:'记录核验结果'}).click();
+  await history.getByRole('status').filter({hasText:'不会触发重发'}).waitFor();
   assert.equal(h.store.actions.getById('ui-uncertain').evidenceSource,'user_reconcile');
   assert.equal(h.issuedTasks.length,0);
-  await page.getByText('已确认接收',{exact:true}).waitFor();
-  await page.locator('[data-perm-tab=advanced]').click();
-  await page.locator('.perm-row').first().waitFor();
-  await page.locator('.perm-tabs button').filter({hasText:'外发与回执'}).click();
-  await page.locator('[data-rule=mail][data-field=notifications]').waitFor();
-  assert.equal(await page.locator('[data-rule=mail][data-field=rules]').count(),0);
-  const shellTab=page.locator('.perm-tabs button').filter({hasText:'命令与工具'});
-  if(await shellTab.count())await shellTab.click();
-  const rule=page.locator('select[data-field=rules][data-rule=unverifiedShell]');
-  await rule.selectOption('deny');
-  await page.getByRole('button',{name:'保存更改'}).click();
-  await page.waitForFunction(()=>document.querySelector('.permission-center form button[type=submit]')?.disabled);
-  assert.equal(h.settings.get().approvals.defaults.unverifiedShell,'deny');
-  // A different owner session changes another rule before this UI can save its draft.
-  const latest=h.settings.get().approvals;
-  h.settings.update({approvals:{...latest,defaults:{...latest.defaults,shellRead:'deny'}}});
-  await rule.selectOption('ask');
-  const reload=page.getByRole('button',{name:'重新读取当前策略'});
-  await reload.waitFor();
-  assert.ok(await page.getByRole('button',{name:'保存更改'}).isDisabled());
-  assert.equal(h.settings.get().approvals.defaults.unverifiedShell,'deny');
-  page.once('dialog',d=>d.accept());
-  await reload.click();
-  await reload.waitFor({state:'hidden'});
-  assert.equal(await rule.inputValue(),'deny');
-  assert.equal(h.settings.get().approvals.defaults.shellRead,'deny');
-  h.store.journal.append({time:new Date().toISOString(),taskId:'old-shell',scopeId:'main',rules:['unverifiedShell'],
-    rule:'unverifiedShell',decision:'deny',source:'全局设置',notification:'push',notificationSource:'系统默认',reason:'synthetic'});
-  await page.locator('[data-mode=allowAll]').click();
-  await page.getByText(/新增自动执行 1/, {exact:false}).waitFor();
-  let warning='';
-  page.once('dialog',d=>{warning=d.message();return d.dismiss();});
-  await page.getByRole('button',{name:'保存更改'}).click();
-  assert.match(warning,/deny\/ask/);
-  assert.match(warning,/独立本地执行禁令/);
-  assert.ok(!h.settings.get().approvals.allowAll);
-  await page.getByRole('button',{name:'撤销草稿'}).click();
+  await history.getByText(/已确认接收/).waitFor();
+  await history.locator('summary').first().click();
 
-
-  await page.locator('[data-perm-tab=mandates]').click();
-  await page.getByText('新建邮件委托',{exact:true}).click();
-  const create=page.locator('[data-create]');
-  await create.locator('[name=accountId]').selectOption('office');
-  await create.locator('[name=recipients]').fill('first@example.test, second@example.test');
-  const expires=new Date(Date.now()+7*86400000).toISOString().slice(0,16);
-  await create.locator('[name=expiresAt]').fill(expires);await create.getByText('预览委托').click();
-  await page.locator('[data-issue]').waitFor();
+  const text='给 first@example.test 和 second@example.test 发邮件汇报项目进展';
+  await intake.locator('[name=goal]').fill(text);
+  await intake.getByRole('button',{name:'准备授权草稿'}).click();
+  const form=goals.locator('[data-create]'),preview=goals.locator('[data-preview]');
+  assert.equal(await form.locator('[name=goal]').inputValue(),text);
+  assert.match(await form.locator('[name=recipients]').inputValue(),/first@example.test, second@example.test/);
+  assert.equal(await form.locator('[name=accountId]').inputValue(),'office');
+  assert.equal(await form.locator('[name=sendMode]').inputValue(),'review');
+  await form.getByRole('button',{name:'看看最终授权卡'}).click();
+  await preview.locator('[data-issue]').waitFor();
+  assert.match(await preview.innerText(),/每封先给我确认/);
   assert.equal(h.store.mailMandates.list().length,0);
-  await page.locator('[data-cancel-preview]').click();
-  assert.equal(await page.locator('[data-issue]').count(),0);
-  await create.getByText('预览委托').click();
-  await page.locator('[data-issue]').waitFor();
-  await create.locator('[name=dailyLimit]').fill('2');
-  assert.equal(await page.locator('[data-issue]').count(),0);
-  await create.getByText('预览委托').click();await page.getByRole('button',{name:'确认并签发此委托'}).click();
-  const summary=page.locator('[data-list] summary');
-  await summary.filter({hasText:'已签发'}).waitFor();await summary.click();
-  const dispatch=page.locator('[data-dispatch]');await dispatch.getByLabel('first@example.test').check();
-  await dispatch.locator('[name=objective]').fill('Synthetic exercise. No actual messages.');
-  await dispatch.getByRole('button',{name:'派发邮件任务'}).click();
-  await page.getByRole('status').filter({hasText:'派单不等于已发送'}).waitFor();
+  await preview.locator('[data-cancel-preview]').click();
+  assert.equal(await preview.locator('[data-issue]').count(),0);
+  await form.locator('[name=sendMode]').selectOption('automatic');
+  await form.getByRole('button',{name:'看看最终授权卡'}).click();
+  await preview.locator('[data-issue]').waitFor();
+  await form.locator('[data-edit-boundaries] summary').click();
+  await form.locator('[name=dailyLimit]').fill('2');
+  assert.equal(await preview.locator('[data-issue]').count(),0);
+  await form.getByRole('button',{name:'看看最终授权卡'}).click();
+  await preview.getByRole('button',{name:'确认这份授权'}).click();
+  await goals.getByText('授权已保存',{exact:true}).waitFor();
+  const [m]=h.store.mailMandates.list();assert.equal(m.goal,text);assert.equal(m.dailyLimit,2);
+  assert.deepEqual(m.recipients,['first@example.test','second@example.test']);
+  await limits.locator('summary').first().click();await limits.getByRole('button',{name:'停止所有发信'}).click();
+  await goals.getByText(/发信已暂停/).waitFor();
+  assert.equal(h.local.listActive()[0].effect,'forbid');
+  page.once('dialog',d=>d.accept());await limits.getByRole('button',{name:'解除这项限制'}).click();
+  await goals.getByText(/满足边界及其他限制才可自动发/).waitFor();
+  await limits.locator('summary').first().click();
+  const card=goals.locator('[data-list] .goal-card');
+  await card.getByRole('button',{name:'交给 Kith 处理一次'}).click();
+  const run=card.locator('[data-dispatch]');await run.getByRole('checkbox',{name:'first@example.test',exact:true}).check();
+  await run.getByRole('button',{name:'确认交给 Kith'}).click();
+  await goals.getByRole('status').filter({hasText:'尚不代表邮件已发送'}).waitFor();
   assert.deepEqual(h.issuedTasks[0].payload.mailRequest.recipients,['first@example.test']);
-  assert.equal(h.issuedTasks[0].payload.mailRequest.mandateId,h.store.mailMandates.list()[0].id);
-  await summary.click();await page.getByRole('button',{name:'立即撤销委托'}).click();
-  await page.locator('[data-list] summary').filter({hasText:'已撤销'}).waitFor();
+  assert.equal(h.issuedTasks[0].payload.mailRequest.mandateId,m.id);
+  await goals.getByRole('button',{name:'停止这项授权'}).click();
+  await goals.locator('[data-ended] > summary').click();
+  await goals.getByText('已停止',{exact:true}).waitFor();
+  await goals.locator('[data-ended] > summary').click();
   assert.equal(h.store.mailMandates.list()[0].status,'revoked');
 
-  // A narrow, dark viewport must retain all five functional tabs without overflowing
-  // the content pane; the separate settings category is intentionally absent.
-  await page.emulateMedia({colorScheme:'dark'});
-  await page.setViewportSize({width:390,height:844});
-  await page.locator('[data-perm-tab=restrictions]').click();
-  await page.locator('[data-restrict]').waitFor();
-  assert.equal(await page.locator('[data-perm-tab]').count(),5);
-  const layout=await page.locator('[data-perm-body]').evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth}));
-  assert.ok(layout.scroll<=layout.width+2,JSON.stringify(layout));
+  await page.emulateMedia({colorScheme:'dark'});await page.setViewportSize({width:390,height:844});
+  const box=await center.evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth}));
+  assert.ok(box.scroll<=box.width+2,JSON.stringify(box));
+  await page.locator('#goals-root').evaluate(el=>{el.scrollTop=0;});
+  if(process.env.KITH_GOAL_SCREENSHOT)await page.screenshot({path:process.env.KITH_GOAL_SCREENSHOT,animations:'disabled'});
+  const colors=await goals.locator('[data-goals-reload]').evaluate(el=>{
+    const css=getComputedStyle(el);return {background:css.backgroundColor,color:css.color};
+  });
+  t.diagnostic('dark goal controls: '+JSON.stringify(colors));
+  // Old memory shortcut still opens the relevant detail, not the deleted matrix.
+  await page.locator('#btn-close-goals').click();
+  await page.setViewportSize({width:1200,height:900});
+  // Only the unrelated memory page data is synthetic; its real UI shortcut opens the
+  // same owner-goal component and actual permissions APIs.
+  await page.route('**/api/memory',route=>route.fulfill({status:200,contentType:'application/json',
+    body:JSON.stringify({projects:[],lessons:[],skills:[],core:'',inbox:''})}));
+  const mem=page.locator('[data-view=memory]');
+  if(await mem.count()){
+    await mem.first().click();await page.locator('#mem-open-restrictions').click();
+    await center.locator('[data-limit-details][open]').waitFor();
+  }
 });

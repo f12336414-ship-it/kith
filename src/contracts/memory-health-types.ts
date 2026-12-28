@@ -124,22 +124,12 @@ export interface WorkstreamReadinessRecord {
   attempts: number;
 }
 
-export interface PermissionAuditRiskItem {
-  scope: string;
-  rule: string;
-  label: string;
-  decision: string;
-  source: string;
-  persistsWithoutAllowAll: boolean;
-  reason: string;
-}
-
 export interface PermissionAuditReport {
-  allowAll: boolean;
-  protectedAndMemoryHardLimitsApply: boolean;
-  highRiskRulesChecked: string[];
-  persistentAllowRules: PermissionAuditRiskItem[];
-  activeScopeWarnings: PermissionAuditRiskItem[];
+  mode: 'goal';
+  oneOffOnly: true;
+  activeRestrictions: number;
+  goalCapabilities: string[];
+  observedDecisions: number;
   warnings: string[];
   summary: string;
 }

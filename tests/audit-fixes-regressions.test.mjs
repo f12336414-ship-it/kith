@@ -4,7 +4,6 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { DEFAULT_MEMORY_SERVICE_SETTINGS } from '../dist/contracts/settings-types.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
@@ -201,7 +200,6 @@ test('P1 #5: TaskApprovalGate enforces local constraints on provider writes and 
     wsDir,
     undefined,
     {
-      getPolicy: () => ({ ...DEFAULT_APPROVALS, allowAll: false }),
       journal: store.journal,
       checkMemoryConstraint: (i) => guard.checkAction(i),
     }

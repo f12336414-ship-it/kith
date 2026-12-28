@@ -72,16 +72,15 @@ access to the separately persisted control-plane approval detail must still be r
 
 ## Compatibility and verification
 
-Non-mail tools retain their existing policy gates. SQLite v28 adds an exact mailbox-target
-field to the existing local execution policy store. At boot, obsolete settings mail rule keys
-(accepted only by the disk reader, never the live settings API) are removed: positive legacy
-rules are discarded, while explicit ask/deny rules retain their exact global/scope/mailbox
-restriction. An equivalent scope-level and email-platform restriction is one policy. Existing
-chat-origin constraints retain their applicable policy semantics. Explicit deny always beats ask.
-The legacy notification preference is retained without granting authority, and changing its delivery
-mode is owner-only. Historic journal entries remain readable but cannot be replayed as generic
-permissions or used to recommend mail authorization. The paired mail page now manages both mandates
-and mail-specific restrictions; local policy revocation uses the existing audited owner route.
+SQLite v28 added exact mail restrictions, and v29 retires the legacy general permissions matrix
+through the upgrade reader and the same local policy store. Existing mail restrictions and revoked
+identities are preserved. Other legacy explicit restrictions migrate with exact selectors and old
+specificity exclusions. Neither positive legacy rules nor the old broad override become mandates.
+Notification preferences are retained independently from execution authority. Historic journal
+entries remain readable only as observed decisions; no policy replay is used to suggest widening.
+
+The new goal-centered UI supports the mail capability; other high-risk actions require a paired
+owner's single exact approval and have no persistent wildcard. See [goal authorization boundaries](GOAL-PERMISSIONS.md).
 
 The upgrade first validates the complete cleaned settings, inserts restrictions with deterministic
 source IDs, then atomically renames the updated settings file. A storage or rename failure cannot

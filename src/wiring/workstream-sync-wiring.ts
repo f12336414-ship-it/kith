@@ -1,9 +1,11 @@
 import { WorkstreamGatewaySync } from '../adapters/memory/workstream-gateway-sync.js';
 import type { EventBusPort } from '../contracts/events.js';
 import type { SecretsPort, SettingsPort, WorkstreamRepo } from '../contracts/ports.js';
+import type { LocalExecutionConstraintRepo } from '../contracts/memory-constraints.js';
+import type { PermissionJournal } from '../contracts/permissions.js';
 import type { DoctorCheckItem } from '../contracts/settings-types.js';
 import { redactSecrets } from '../kernel/dlp.js';
-import { auditApprovalPolicy } from '../runtime/permissions/permission-audit.js';
+import { auditGoalPolicy } from '../runtime/permissions/permission-audit.js';
 import type { MemoryServiceWiring } from './memory-wiring.js';
 
 export interface WorkstreamSyncWiringDeps {
@@ -11,6 +13,8 @@ export interface WorkstreamSyncWiringDeps {
   workspaceDir: string;
   eventBus: EventBusPort;
   memoryService: MemoryServiceWiring;
+  localConstraints: Pick<LocalExecutionConstraintRepo,'listActive'>;
+  journal?: PermissionJournal;
   workstreamRepo: Pick<WorkstreamRepo, 'list'>;
   settings: Pick<SettingsPort, 'get'>;
   secrets: Pick<SecretsPort, 'get'> & { reload?(): void };
@@ -18,7 +22,7 @@ export interface WorkstreamSyncWiringDeps {
 
 export interface WorkstreamSyncWiring {
   syncAllWorkstreams(): Promise<unknown>;
-  getPermissionAudit(): ReturnType<typeof auditApprovalPolicy>;
+  getPermissionAudit(): ReturnType<typeof auditGoalPolicy>;
   doctorExtraChecks(): Promise<DoctorCheckItem[]>;
   dispose(): void;
 }
@@ -70,12 +74,7 @@ export function wireWorkstreamSyncAndAudit(deps: WorkstreamSyncWiringDeps): Work
     });
   });
 
-  const getPermissionAudit = () => {
-    const activeSlugs = deps.workstreamRepo.list()
-      .filter((w) => w.status === 'active')
-      .map((w) => w.slug);
-    return auditApprovalPolicy(deps.settings.get().approvals, activeSlugs);
-  };
+  const getPermissionAudit = () => auditGoalPolicy(deps.localConstraints.listActive(), deps.journal);
 
   const syncAllWorkstreams = async () => {
     if (!gatewaySync || !deps.memoryService.enabled) {

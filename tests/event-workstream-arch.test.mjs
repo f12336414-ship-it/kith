@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -7,7 +8,6 @@ import path from 'node:path';
 import { createInternalToolSpecs } from '../dist/adapters/capabilities/internal-tools.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { SettingsStore } from '../dist/adapters/config/settings-store.js';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { runBuiltinEmailMonitor } from '../dist/runtime/workstreams/builtin-email-monitor.js';
@@ -367,7 +367,7 @@ test('9-10: Priority preemption + aging, cross-workstream permission boundary, a
   });
 });
 
-test('11: System L2 monitor probes follow publicRead policy without sandbox prompt; non-monitor & LLM sandbox keep sandbox ask', async () => {
+test('11: System L2 monitor probes, non-monitor & LLM sandbox all require exact once approval; live restrictions win', async () => {
   await withTempWs(async (ws) => {
     const store = createSqliteStorage(path.join(ws, 'kith.db'), ws);
     const settings = new SettingsStore(ws);
@@ -375,7 +375,7 @@ test('11: System L2 monitor probes follow publicRead policy without sandbox prom
     const locks = new ResourceLockManager(store.locks, 5000);
     const gate = new TaskApprovalGate(
       store.tasks, store.approvals, locks, { notify: async () => {} }, bus, ws, undefined,
-      { getPolicy: () => settings.get().approvals, savePolicy: (approvals) => settings.update({ approvals }) }
+      { checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i) }
     );
     const sandboxCalls = [];
     const manager = new TaskLaneManager({
@@ -400,9 +400,6 @@ test('11: System L2 monitor probes follow publicRead policy without sandbox prom
     const relScript = 'monitors/blog-juejin-comments.mjs';
     const scriptContent = 'console.log(JSON.stringify({ ok: true, changed: false, events: [] }));\n';
     const scriptHash = createHash('sha256').update(scriptContent).digest('hex');
-    const regPolicy = structuredClone(DEFAULT_APPROVALS);
-    regPolicy.registeredMonitors = [{ path: relScript, sha256: scriptHash, allowNetwork: true, runner: 'node', scopeId: 'ws:blog-ops' }];
-    settings.update({ approvals: regPolicy });
     const validCmd = '[ -f "/work/tools/monitors/blog-juejin-comments.mjs" ] && node "/work/tools/monitors/blog-juejin-comments.mjs"';
     const baseReq = {
       workspaceRoot: ws,
@@ -416,36 +413,28 @@ test('11: System L2 monitor probes follow publicRead policy without sandbox prom
     };
 
     try {
-      // 1. Registered SHA-256 + default publicRead='allow': system monitor runs with 0 pending approvals
-      const okRes = await manager.runSystemSandbox(baseReq, 'monitor');
-      assert.equal(okRes.exitCode, 0);
-      assert.equal(sandboxCalls.length, 1);
-      assert.equal(store.approvals.listPending().length, 0);
-
-      // 2. Target policy publicRead='deny' on ws:blog-ops/juejin denies without prompting
-      const denyPolicy = structuredClone(regPolicy);
-      denyPolicy.targets = [{ scopeId: 'ws:blog-ops', platform: 'juejin', rules: { publicRead: 'deny' } }];
-      settings.update({ approvals: denyPolicy });
-      await assert.rejects(manager.runSystemSandbox(baseReq, 'monitor'), /denied/i);
-      assert.equal(sandboxCalls.length, 1);
-      assert.equal(store.approvals.listPending().length, 0);
-
-      // 3. Global publicRead='ask' pauses for human approval with rule='publicRead'
-      const askPolicy = structuredClone(regPolicy);
-      askPolicy.defaults.publicRead = 'ask';
-      settings.update({ approvals: askPolicy });
-      const askRun = manager.runSystemSandbox(baseReq, 'monitor');
-      const pendingAsk = () => gate.listPending()[0];
+      // Script digest does not prove a network script is read-only.
+      const pendingAsk=()=>gate.listPending()[0];
+      const first=manager.runSystemSandbox(baseReq,'monitor');
       await until(pendingAsk);
-      assert.equal(pendingAsk().explanation.rule, 'publicRead');
-      assert.equal(pendingAsk().explanation.scopeId, 'ws:blog-ops');
-      await manager.resolveApproval(pendingAsk().id, 'approved');
-      const askRes = await askRun;
-      assert.equal(askRes.exitCode, 0);
-      assert.equal(sandboxCalls.length, 2);
+      assert.equal(pendingAsk().explanation.rule,'sandbox');
+      assert.equal(sandboxCalls.length,0);
+      await manager.resolveApproval(pendingAsk().id,'approved');
+      const okRes=await first;
+      assert.equal(okRes.exitCode,0);
+      assert.equal(sandboxCalls.length,1);
+      const ban=store.localConstraints.upsert({scopeKey:'ws:blog-ops',actionKey:'sandbox',effect:'forbid',sourceText:'owner sandbox restriction'});
+      await assert.rejects(manager.runSystemSandbox(baseReq,'monitor'), /denied/i);
+      assert.equal(sandboxCalls.length,1);
+      assert.equal(store.approvals.listPending().length,0);
+      store.localConstraints.revoke(ban.id);
 
-      // Restore registered policy
-      settings.update({ approvals: structuredClone(regPolicy) });
+      const next=manager.runSystemSandbox(baseReq,'monitor');
+      await until(pendingAsk);
+      assert.equal(pendingAsk().explanation.rule,'sandbox');
+      await manager.resolveApproval(pendingAsk().id,'approved');
+      assert.equal((await next).exitCode,0);
+      assert.equal(sandboxCalls.length,2);
 
       // 4. Non-monitor command via runSystemSandbox(..., 'monitor') MUST still require mandatory 'sandbox' approval
       for (const badCmd of ['echo hi', `${validCmd}; echo hi`]) {
@@ -464,7 +453,7 @@ test('11: System L2 monitor probes follow publicRead policy without sandbox prom
         title: 'kith_sandbox_exec',
         rawInput: { command: validCmd, allowNetwork: true },
         options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow once' }],
-      }, { scopeId: 'ws:blog-ops', policy: structuredClone(DEFAULT_APPROVALS) });
+      }, { scopeId: 'ws:blog-ops' });
       assert.equal(llmVerdict.rule, 'sandbox');
       assert.equal(llmVerdict.decision, 'ask');
     } finally {
@@ -513,10 +502,10 @@ test('12: Managed browser MCPs allow command-shaped open/navigate while blocking
     rawInput: { command },
     options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow once' }],
   });
-  const ctx = { scopeId: 'ws:blog-ops', policy: structuredClone(DEFAULT_APPROVALS) };
+  const ctx = { scopeId: 'ws:blog-ops', trustedBrowserServers:new Set(['browser-use']) };
 
   const openVerdict = decideTaskPermission(mkBrowserReq('mcp__browser-use__browser_exec', 'open https://www.cnblogs.com/smilexmr/p/23946497'), ctx);
-  assert.equal(openVerdict.rule, 'action');
+  assert.equal(openVerdict.rule, 'publicRead');
   assert.equal(openVerdict.decision, 'allow');
 
   const localVerdict = decideTaskPermission(mkBrowserReq('mcp__browser-use__browser_exec', 'open http://127.0.0.1:3190/api/health'), ctx);
@@ -528,7 +517,7 @@ test('12: Managed browser MCPs allow command-shaped open/navigate while blocking
   assert.equal(secretVerdict.decision, 'deny');
 
   const dangerVerdict = decideTaskPermission(mkBrowserReq('mcp__browser-use__browser_exec', 'sudo rm -rf /'), ctx);
-  assert.equal(dangerVerdict.rule, 'restricted');
+  assert.equal(dangerVerdict.rule, 'externalTool');
   assert.equal(dangerVerdict.decision, 'ask');
 
   const foreignVerdict = decideTaskPermission(mkBrowserReq('mcp__foreign__execute', 'open https://example.com'), ctx);

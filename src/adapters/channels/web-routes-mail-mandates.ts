@@ -3,7 +3,7 @@ import type { LocalExecutionConstraintRepo } from '../../contracts/memory-constr
 import type { ExternalActionRepo } from '../../contracts/external-action-types.js';
 import { randomUUID } from 'node:crypto';
 import {
-  mailAddress, normalizeMailMandateSpec, type MailMandateManagement, type MailMandateSpec,
+  mailAddress, type MailMandateManagement, type MailMandateSpec,
 } from '../../contracts/mail-mandates.js';
 import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
@@ -20,7 +20,7 @@ export interface MailMandateManagementDeps {
 const BASE = '/api/mail-mandates';
 const DRAFT_TTL = 5 * 60_000;
 const DRAFT_KEYS = new Set([
-  'scopeId', 'accountId', 'recipients', 'expiresAt', 'dailyLimit', 'timeZone', 'weekdays',
+  'goal', 'scopeId', 'accountId', 'recipients', 'expiresAt', 'dailyLimit', 'timeZone', 'weekdays',
   'startMinute', 'endMinute', 'softCriteria',
 ]);
 function exactKeys(body: Record<string, unknown>, keys: Set<string>) {
@@ -85,7 +85,7 @@ export function createMailMandateRoutes(d: MailMandateManagementDeps): WebRouteM
         exactKeys(body, DRAFT_KEYS);
         const sender = resolveSender(body.accountId);
         let spec: MailMandateSpec;
-        try { spec = normalizeMailMandateSpec({ ...body, sender }, new Date(now())); }
+        try { spec = d.store.preview({ ...body, sender }, new Date(now())); }
         catch (error) { throw new HttpError(400, error instanceof Error ? error.message : '委托条件无效。'); }
         if (!d.scopeAvailable(spec.scopeId)) throw new HttpError(400, '请选择有效的工作范围。');
         const t = now();

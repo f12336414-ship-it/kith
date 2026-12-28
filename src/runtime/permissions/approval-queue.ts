@@ -8,7 +8,6 @@ import type { PermissionRequest, TaskRecord } from '../../contracts/types.js';
 import type { EventBusPort } from '../../contracts/events.js';
 import { redactJson, redactSecrets } from '../../kernel/dlp.js';
 import { approvalToolName, formatApprovalNotification, formatApprovalTitle } from './approval-title.js';
-import { canReuse } from './permission-match.js';
 import type { PermissionVerdict } from './permission-policy.js';
 
 export function decisionEntry(taskId: string, v: PermissionVerdict): PermissionEntry {
@@ -21,7 +20,6 @@ interface Pending {
   entry: PermissionEntry;
   explanation: ApprovalExplanation;
   resolve: (decision: Status) => void;
-  grant: (grant: 'task' | 'scope') => void;
 }
 
 export class ApprovalQueue {
@@ -38,22 +36,21 @@ export class ApprovalQueue {
     return this.repo.listPending().map(row => ({ ...row, explanation: this.pending.get(row.id)?.explanation }));
   }
 
-  create(task: TaskRecord, req: PermissionRequest, v: PermissionVerdict, reason: string, prefix: string,
-    grant: Pending['grant']) {
+  create(task: TaskRecord, req: PermissionRequest, v: PermissionVerdict, reason: string, prefix: string) {
     const id = 'appr_' + randomUUID().slice(0, 8);
     const entry = { ...decisionEntry(task.id, v), approvalId: id };
     const { scopeId, platform, account, decision, source, notification, notificationSource, rule } = entry;
     if (rule === 'read' || rule === 'action') throw new Error('Unexpected permission prompt');
     const { label, impact } = RULES[rule];
     const explanation = { scopeId, platform, account, label, impact, rule, ...(v.mailReview ? { mailReview: v.mailReview } : {}), reason: redactSecrets(reason), decision, source, notification,
-      notificationSource, reusable: source !== '长期记忆约束' && source !== '本地执行策略' && canReuse(entry, rule) };
+      notificationSource };
     const target = [scopeId, platform, account].filter(Boolean).join(' / ');
     const title = prefix + formatApprovalTitle(reason, req, this.workspaceDir);
     const toolName = approvalToolName(req);
     const record: ApprovalRecord = { id, taskId: task.id, toolName, title,
       rawInputJson: req.rawInput !== undefined ? redactJson(req.rawInput) : undefined,
       status: 'pending', createdAt: entry.time };
-    const answer = new Promise<Status>(resolve => this.pending.set(id, { entry, explanation, resolve, grant }));
+    const answer = new Promise<Status>(resolve => this.pending.set(id, { entry, explanation, resolve }));
     try {
       this.journal?.append(entry);
       this.repo.create(record);
@@ -66,7 +63,7 @@ export class ApprovalQueue {
       if (!this.pending.has(id) || notification === 'inbox') return;
       const context = target + ' · ' + label + '（' + source + '）';
       if (notification === 'digest') this.enqueue(id, context);
-      else this.send('Kith 审批请求', formatApprovalNotification(id, task.title, context + ' ' + title, rule === 'mail'));
+      else this.send('Kith 审批请求', formatApprovalNotification(id, task.title, context + ' ' + title));
     };
     return { id, title, toolName, answer, announce };
   }
@@ -75,12 +72,7 @@ export class ApprovalQueue {
     const row = this.repo.getById(id);
     const waiter = this.pending.get(id);
     if (!row || row.status !== 'pending') return row;
-    if (grant !== 'once') {
-      if (!waiter?.explanation.reusable || decision !== 'approved' || !['task', 'scope'].includes(grant)) {
-        throw new ApprovalConfigError('此操作不支持扩大授权。');
-      }
-      waiter.grant(grant);
-    }
+    if (grant !== 'once') throw new ApprovalConfigError('只支持本次精确操作确认。');
     const updated = this.repo.resolve(id, decision, reason);
     this.pending.delete(id);
     this.digest.delete(id);
@@ -122,7 +114,7 @@ export class ApprovalQueue {
       if (!this.digest.size) return;
       const rows = [...this.digest].map(([key, line]) => key + ' · ' + line);
       this.digest.clear();
-      this.send('Kith 审批汇总', rows.join('\n') + '\n请在权限中心查看详情，或回复「确认 编号」「拒绝 编号」。');
+      this.send('Kith 审批汇总', rows.join('\n') + '\n请到已配对的 Kith 网页核对详情后确认；也可回复「拒绝 编号」。');
     }, this.digestMs).unref();
   }
 }

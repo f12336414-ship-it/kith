@@ -40,7 +40,7 @@ import type { MissionPromotionService } from '../runtime/tasks/mission-promotion
 import type { DoctorService } from '../runtime/doctor.js';
 import type { LoginPromptManager } from '../runtime/sessions/login-prompt-manager.js';
 import type { ModelService } from '../runtime/model-service.js';
-import type { PermissionReview } from '../runtime/permissions/permission-review.js';
+import { createGoalPermissionRoutes } from '../adapters/channels/web-routes-goal-permissions.js';
 import type { ProactiveEngine } from '../runtime/proactive.js';
 import type { ResourceLockManager } from '../runtime/tasks/resource-lock.js';
 import { updateRuntimeSettings } from '../runtime/settings.js';
@@ -71,7 +71,6 @@ export interface WebRouteWiringDeps {
   observabilityUi: LangfuseUiAuth;
   authService: AuthService;
   models: ModelService;
-  review: PermissionReview;
   discovery: DiscoveryService;
   missions: MissionOrchestrator;
   missionPromotion: MissionPromotionService;
@@ -196,7 +195,6 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
     }),
     createAuthSettingsRoutes({
       settings: d.settings, auth: d.authService, externalMcps: d.externalMcps, localTools: d.localTools,
-      previewPolicy: (...args) => d.review.preview(...args),
       updateSettings: (patch) => updateRuntimeSettings(patch, { settings: d.settings, chatLane: d.chatLane, signalWatcher: d.signalWatcher, qqBotChannel: d.qqBotChannel, weixinChannel: d.weixinChannel }),
       verifyBrowserSites: async (ensure) => {
         const r = await probeBrowserSiteSessions({ launcher: d.browserLauncher, settings: d.settings, secrets: d.secrets, ensureBrowser: ensure });
@@ -205,6 +203,7 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       },
       onMcpsSaved: () => { void d.chatLane.resetSession('mcp updated').then(() => d.chatLane.warmUp()); },
     }),
+    createGoalPermissionRoutes({ localConstraints:d.storage.localConstraints, journal:d.storage.journal }),
     createMailMandateRoutes({
       store: d.storage.mailMandates, actions: d.storage.actions, localConstraints: d.storage.localConstraints,
       clearPermissionGrants: () => d.approvalGate.clearGrants(), senderIdentity: (id) => d.emailService.senderIdentity(id),

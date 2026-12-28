@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import { until } from './wait-for.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -80,6 +81,7 @@ test('TaskLaneManager enforces heavy=1 concurrency and releases locks on approva
                 toolName: 'git_push',
                 title: 'Push branch',
                 kind: 'execute',
+                rawInput: {remote:'origin', branch:'test-branch'},
                 options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }],
               });
               const dec = await decisionPromise;
@@ -104,6 +106,7 @@ test('TaskLaneManager enforces heavy=1 concurrency and releases locks on approva
     };
 
     const manager = new TaskLaneManager({
+      permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
       workspaceDir: ws,
       taskRepo: store.tasks,
       approvalRepo: store.approvals,
@@ -301,7 +304,6 @@ test('decideTaskPermission auto-approves routine ops and flags dangerous command
     execReq('grep -rn -i "langchain\\|deepseek\\|dsh\\|harness\\|cordis" /home/fdl/kith/docs /home/fdl/kith/src /home/fdl/kith/AGENTS.md /home/fdl/kith/tests /home/fdl/kith/web 2>/dev/null | head -n 100; echo "--- WORKSPACE GREP ---"; grep -rn -i "langchain\\|deepseek\\|dsh\\|harness\\|cordis" /home/fdl/kith/workspace --exclude-dir=auth-profiles --exclude-dir=node_modules --exclude-dir=.git 2>/dev/null | head -n 100'),
     execReq('ls -la && git status -sb && git log --oneline -n 20'),
     execReq('grep -rn "rm -rf\\|git push" src/'),
-    execReq('rm temp.log'),
     {
       sessionId: 's',
       toolName: 'edit_file',
@@ -316,6 +318,8 @@ test('decideTaskPermission auto-approves routine ops and flags dangerous command
   }
 
   const dangerCases = [
+    execReq('rm temp.log'),
+    execReq('rmdir temp-dir'),
     execReq('npm test'),
     execReq('git commit -m "msg"'),
     execReq('node -e "import fs from \'node:fs\'; console.log(fs.readFileSync(\'src/watchdog/supervisor.ts\', \'utf8\').length)" && for f in AGENTS.md src/watchdog/supervisor.ts; do [ -e "$f" ] || echo "MISSING: $f"; done 2> /dev/null'),

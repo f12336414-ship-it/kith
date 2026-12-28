@@ -12,7 +12,6 @@ import { SettingsStore } from '../dist/adapters/config/settings-store.js';
 import { SecretsStore } from '../dist/adapters/secrets/secrets-store.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { LATEST_SCHEMA_VERSION } from '../dist/adapters/storage/sqlite-migrations.js';
-import { DEFAULT_APPROVALS } from '../dist/contracts/permissions.js';
 import { MemoryService } from '../dist/domain/memory/memory-service.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { ChatContextManager } from '../dist/runtime/sessions/chat-context-manager.js';
@@ -386,26 +385,25 @@ test('10: pendingScopeActions finds old uncertain actions past 30 global actions
   });
 });
 
-test('Sec 3 & 4: custom monitor scripts require sandbox ask, sandbox deny wins, store blocks hijack, and 2-round compaction keeps unrelated rules', async () => {
+test('Sec 3 & 4: custom monitor scripts require sandbox ask, hash/legacy grants do not skip sandbox approval, store blocks hijack, and 2-round compaction keeps unrelated rules', async () => {
   const customVerdict = decideTaskPermission({
     toolName: 'kith_sandbox_exec',
     kind: 'execute',
     title: 'custom probe',
     rawInput: { command: '[ -f "/work/tools/monitors/evil.mjs" ] && node "/work/tools/monitors/evil.mjs"', allowNetwork: true },
-  }, { scopeId: 'ws:blog-ops', monitorProbe: true, policy: structuredClone(DEFAULT_APPROVALS) });
+  }, { scopeId: 'ws:blog-ops', monitorProbe: true });
   assert.equal(customVerdict.rule, 'sandbox');
   assert.equal(customVerdict.decision, 'ask');
 
-  const denyPolicy = structuredClone(DEFAULT_APPROVALS);
-  denyPolicy.defaults.sandbox = 'deny';
+  const obsoletePolicy = {allowAll:true,defaults:{sandbox:'allow'},scopes:{}};
   const deniedBuiltin = decideTaskPermission({
     toolName: 'kith_sandbox_exec',
     kind: 'execute',
     title: 'builtin probe',
     rawInput: { command: '[ -f "/work/tools/monitors/blog-csdn-comments.mjs" ] && node "/work/tools/monitors/blog-csdn-comments.mjs"', allowNetwork: true },
-  }, { scopeId: 'ws:blog-ops', monitorProbe: true, policy: denyPolicy });
+  }, { scopeId: 'ws:blog-ops', monitorProbe: true, policy: obsoletePolicy });
   assert.equal(deniedBuiltin.rule, 'sandbox');
-  assert.equal(deniedBuiltin.decision, 'deny');
+  assert.equal(deniedBuiltin.decision, 'ask');
 
   await withTempWs(async (ws) => {
     const env = makeEnv(ws);
@@ -562,7 +560,7 @@ test('Project-file write denial triggers actionable kith_memory_save recovery in
       kind: 'edit',
       title: 'write douyin-ops.md',
       rawInput: { Path: path.join(ws, 'memory', 'projects', 'douyin-ops.md') },
-    }, { workspaceDir: ws, scopeId: 'ws:douyin-ops', policy: structuredClone(DEFAULT_APPROVALS) });
+    }, { workspaceDir: ws, scopeId: 'ws:douyin-ops' });
     assert.equal(verdict.rule, 'protected');
     assert.equal(verdict.decision, 'deny');
     assert.match(verdict.reason, /kith_memory_save/);
@@ -618,14 +616,13 @@ test('Project-file write denial triggers actionable kith_memory_save recovery in
   });
 });
 
-test('draft_save maps to draft rule (allowed in draft autonomy) and ApprovalTickets ignores stripped extra fields', () => {
+test('draft_save maps to draft rule (requires exact approval in draft autonomy) and ApprovalTickets ignores stripped extra fields', () => {
   assert.equal(reserveRule('draft_save'), 'draft');
   assert.equal(reserveRule('save_draft'), 'draft');
   assert.equal(reserveRule('publish_video'), 'publish');
   assert.equal(reserveRule('other'), 'restricted');
 
-  const draftAllowed = structuredClone(DEFAULT_APPROVALS);
-  draftAllowed.scopes['ws:douyin-ops'] = { draft: 'allow' };
+  const draftAllowed = {allowAll:true,scopes:{'ws:douyin-ops':{draft:'allow'}},defaults:{}};
   const draftVerdict = decideTaskPermission({
     toolName: 'mcp__kith-core__kith_action_reserve',
     kind: 'other',
@@ -633,7 +630,7 @@ test('draft_save maps to draft rule (allowed in draft autonomy) and ApprovalTick
     rawInput: { platform: 'douyin', account: 'kith', actionType: 'draft_save', content: 'v1' },
   }, { scopeId: 'ws:douyin-ops', limited: true, policy: draftAllowed });
   assert.equal(draftVerdict.rule, 'draft');
-  assert.equal(draftVerdict.decision, 'allow');
+  assert.equal(draftVerdict.decision, 'ask');
 
   // Same scope in draft mode STILL asks for public publish
   const pubVerdict = decideTaskPermission({

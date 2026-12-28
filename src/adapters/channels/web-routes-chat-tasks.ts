@@ -1,4 +1,4 @@
-import {mailApproval, visibleApproval, type PendingApproval} from './web-mail-approval-view.js';
+import {visibleApproval, type PendingApproval} from './web-mail-approval-view.js';
 import { ApprovalConfigError, type Grant } from '../../contracts/permissions.js';
 import type { ModelChoice } from '../../contracts/model-types.js';
 import { z } from 'zod';
@@ -245,13 +245,10 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
       if (method === 'GET' && p === '/api/approvals') { sendJson(200, { approvals: deps.approvals.listPending().map(r => visibleApproval(r, ownerSessionKey)) }); return true; }
       if (method === 'POST' && /^\/api\/approvals\/[^/]+\/resolve$/.test(p)) {
         const id = decodePathParam(p.split('/')[3]);
-        const parsed = z.strictObject({ decision: z.enum(['approved', 'denied']), grant: z.enum(['once', 'task', 'scope']).optional(),
+        const parsed = z.strictObject({ decision: z.enum(['approved', 'denied']), grant: z.literal('once').optional(),
           reason: z.string().max(500).optional() }).safeParse(await readJson());
         if (!parsed.success) throw new HttpError(400, '无效的审批请求');
-        if (parsed.data.decision === 'approved' && !ownerSessionKey) {
-          const row = deps.approvals.listPending().find(r => r.id === id);
-          if (row && mailApproval(row)) throw new HttpError(403, '邮件审批需要已配对的用户会话。');
-        }
+        if (parsed.data.decision === 'approved' && !ownerSessionKey) throw new HttpError(403, '确认实际操作需要已配对的用户会话。');
         try {
           const result = await deps.approvals.resolve(id, parsed.data.decision, parsed.data.reason, parsed.data.grant);
           sendJson(200, result ? visibleApproval(result, ownerSessionKey) : null);

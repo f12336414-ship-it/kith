@@ -12,6 +12,7 @@ interface McpConfigFile {
 
 export class ExternalMcpManager implements ExternalMcpPort {
   private readonly configPath: string;
+  private builtinBrowser?: { command: string; scriptPath: string; cdpUrl: string; workspaceDir: string };
 
   constructor(
     workspaceDir: string,
@@ -37,6 +38,7 @@ export class ExternalMcpManager implements ExternalMcpPort {
   }
 
   ensureBuiltinBrowser(opts: { command: string; scriptPath: string; cdpUrl: string; workspaceDir: string }): void {
+    this.builtinBrowser = { ...opts };
     const configs = this.listConfigs();
     const isBrowserTag = (t: string) => t === 'browser' || t === 'web' || /^browser:[\w.-]{1,64}$/.test(t);
     const existing = configs.find((c) => c.name === 'kith-browser');
@@ -79,6 +81,15 @@ export class ExternalMcpManager implements ExternalMcpPort {
       enabled: true,
     });
     this.saveConfigs(configs);
+  }
+
+  isTrustedReadOnlyBrowser(server: AcpMcpServerConfig): boolean {
+    const b = this.builtinBrowser;
+    if (!b || server.name !== 'kith-browser' || !('command' in server) || server.command !== b.command
+      || server.args?.length !== 1 || path.resolve(server.args[0]) !== path.resolve(b.scriptPath)) return false;
+    const env = Object.fromEntries((server.env ?? []).map(e => [e.name,e.value]));
+    return Object.keys(env).every(k => ['BU_CDP_URL','KITH_WORKSPACE_DIR','NO_PROXY','no_proxy'].includes(k))
+      && env.BU_CDP_URL === b.cdpUrl && env.KITH_WORKSPACE_DIR === b.workspaceDir;
   }
 
   getServersForLane(lane: 'chat' | 'task', tags?: string[], configs = this.listConfigs()): AcpMcpServerConfig[] {

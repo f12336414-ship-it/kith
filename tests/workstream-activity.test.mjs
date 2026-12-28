@@ -1,3 +1,4 @@
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -349,7 +350,7 @@ test('Permission classification eliminates false-positive approvals and auto-den
     const bus = new EventBus();
     const locks = new ResourceLockManager(storeMocks(storage));
     const tasks = new TaskStoreService(storage.tasks, bus);
-    const gate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, { async notify() {} }, bus, ws);
+    const gate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, { async notify() {} }, bus, ws,undefined,{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:storage.localConstraints}).checkAction(i)});
     const approvalEvents = [];
     bus.on('task.approval_needed', (e) => approvalEvents.push(e));
 
@@ -620,7 +621,7 @@ test('TaskLaneManager requires sandbox approval and fails the step when the requ
     const billing = new BillingService(store.usage);
     const locks = new ResourceLockManager(store.locks);
     const tasks = new TaskStoreService(store.tasks, bus);
-    const gate = new TaskApprovalGate(store.tasks, store.approvals, locks, { async notify() {} }, bus, ws);
+    const gate = new TaskApprovalGate(store.tasks, store.approvals, locks, { async notify() {} }, bus, ws,undefined,{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)});
     const sbxCalls = [];
     const stubSandbox = {
       name: 'stub-sbx',
@@ -905,7 +906,7 @@ test('formatScopedLessonsSection, outcome prompt, and TaskLaneManager inject act
     mem.upsertLesson({ scope: 'ws:other', summary: 'Unrelated lesson', detail: 'Should not appear.' });
     const tasks = new TaskStoreService(storage.tasks, bus);
     const locks = new ResourceLockManager(storage.locks);
-    const gate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, { async notify() {} }, bus, ws);
+    const gate = new TaskApprovalGate(storage.tasks, storage.approvals, locks, { async notify() {} }, bus, ws,undefined,{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:storage.localConstraints}).checkAction(i)});
     const capturedPrompts = [];
     const manager = new TaskLaneManager({
       workspaceDir: ws,
