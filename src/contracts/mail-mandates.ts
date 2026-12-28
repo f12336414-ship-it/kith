@@ -42,6 +42,7 @@ export type MailDecision = {
   reason: string;
   mandateId?: string;
   quotaDay?: string;
+  review?: { id: string; version: number; softCriteria: string[] };
 };
 export interface MailMandateManagement {
   list(): MailMandate[];

@@ -126,6 +126,7 @@ export interface PermissionVerdict extends RuleMatch {
   detail: string;
   effect: boolean;
   facts: PermissionFacts;
+  mailReview?: import('../../contracts/mail-mandates.js').MailDecision['review'];
   tool?: InternalToolName;
 }
 

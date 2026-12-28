@@ -26,7 +26,8 @@ deduplication entry, not permission to send or evidence that anything was sent.
   A revoked/expired grant, exceeded quota, mismatched sender or destination, explicit ban,
   discovery/preview/read-only task or child without a grant is refused, not offered for override.
   A once approval does not inherit or widen the grant. Only the paired Web app can approve a
-  one-off email: the full canonical envelope and both message bodies are visible as escaped text.
+  one-off email: the complete mandate ID/version and all soft criteria, the full canonical envelope
+  and both message bodies are visible as escaped text. A truncated notification/title is not the review.
   An IM summary cannot grant consent; it can still reject. Recognized credentials that Kith would
   redact from this preview are blocked rather than silently sent. This is not a general DLP guarantee.
   Workstations limited to draft/manual
@@ -57,7 +58,10 @@ by stamping `started_at`. If day or policy changed, SMTP is not invoked.
 The legacy ledger exposes `reserved` for both pre-dispatch phases and `uncertain` for `unknown`;
 use `dispatchPhase` on action inspection for the fine distinction. An unknown result blocks new
 sends by the same mailbox in that scope, even through another task with changed text, until the
-owner checks and records the outcome. A model's claim, URL, or retry cannot release this hold.
+owner checks and records the outcome. This hold is scoped, not a global exactly-once guarantee.
+If only some recipients were accepted, do not mark the entire message “not sent” or repeat the
+original envelope; reconcile **each recipient** against SMTP/provider records. A model's claim,
+URL, or retry cannot release this hold.
 Different mandates are independent budgets, not one implicit global sending cap.
 
 **No claim of exactly-once external delivery.** SQLite and SMTP share no atomic commit or undo.
@@ -75,6 +79,6 @@ backup), and never re-run a pre-mandate binary on the same live workspace: it la
 No current migration retrofits consent onto existing queued/running tasks.
 
 Run `npm run typecheck`, `npm run check:arch`, `npm run build`, then
-`node --test tests/mail-mandate-policy.test.mjs tests/mail-mandate-management.test.mjs tests/external-action-guard.test.mjs`.
+`node --test tests/mail-mandate-e2e.test.mjs tests/mail-mandate-policy.test.mjs tests/mail-mandate-management.test.mjs tests/external-action-guard.test.mjs`.
 The integration uses temporary SQLite state and synthetic/fake SMTP only, including a real local MCP
 connection. The broader `npm test` and `npm run verify:memory-gate` exercise adjacent boundaries.

@@ -89,6 +89,7 @@ export class SqliteMailMandates implements MailMandateStore {
       .get(m.id, local.day, excludeReservation ?? null);
     if (Number(used?.n) >= m.dailyLimit) return hard('邮件委托当天额度已用完');
     return { mode: m.softCriteria?.length ? 'ASK_UNCOVERED' : 'ALLOW', mandateId: m.id, quotaDay: local.day,
+      review: { id: m.id, version: m.version, softCriteria: m.softCriteria ?? [] },
       reason: m.softCriteria?.length ? '请核对委托的语义条件：' + m.softCriteria.join('；') : '受控邮件委托' };
   }
   private validate(intent: MailActionIntent, permit: MailSendPermit, exclude?: string) {

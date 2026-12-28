@@ -18,7 +18,9 @@ export async function fixture(t) {
   let now=Date.now();
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'kith-mail-ui-')), store=createSqliteStorage(path.join(root,'state.sqlite'),root);
   const bound={id:'office',email:'Owner@example.test'}, sessions=new WebSessions(root,path.join(root,'sessions'));
-  const local=new LocalConstraintStore(store.localConstraints), issuedTasks=[], chatTurns=[], resolutions=[];
+  const workstreams=[{slug:'office',title:'邮件工作台',platforms:['email'],status:'active'},
+    {slug:'invoices',title:'财务邮件',platforms:['email'],status:'active'}];
+  const local=new LocalConstraintStore(store.localConstraints,{listKnownWorkstreams:()=>workstreams}), issuedTasks=[], chatTurns=[], resolutions=[];
   const settings=new SettingsStore(root);
   const auth={setSecret:async()=>{},removeSecret:async()=>{},listMaskedSecrets:()=>[]};
   const policyRoutes=createAuthSettingsRoutes({settings,auth});
@@ -26,7 +28,7 @@ export async function fixture(t) {
   const routes=[{name:'legacy-policy',handle:c=>(c.url.pathname==='/api/approval-policy'||(c.url.pathname.startsWith('/api/secrets')&&c.method!=='GET'))?policyRoutes.handle(c):Promise.resolve(false)},createMailMandateRoutes({store:store.mailMandates,actions:store.actions,now:()=>now,
     senderIdentity:()=>bound,scopeAvailable:s=>s==='main'}),
     createLocalConstraintRoutes({localConstraints:local}),createChatTaskRoutes({
-      chat:{sendMessage:async(text,o)=>{chatTurns.push(o);if(o.ownerInput)local.captureFromVerifiedUserTurn(text,{scopeId:o.scopeId,sourceMessageId:o.requestId});
+      chat:{listScopes:()=>[{scopeId:'main'},...workstreams.map(w=>({scopeId:'ws:'+w.slug}))],sendMessage:async(text,o)=>{chatTurns.push(o);if(o.ownerInput)local.captureFromVerifiedUserTurn(text,{scopeId:o.scopeId,sourceMessageId:o.requestId});
         return {messageId:o.requestId};}},
       tasks:{dispatchTask:i=>{issuedTasks.push(i);return {task:{id:'synthetic-task-'+issuedTasks.length},deduplicated:false};}},
       approvals:{listPending:()=>[pending],resolve:async(...r)=>{resolutions.push(r);return {...pending,status:r[1]};}}

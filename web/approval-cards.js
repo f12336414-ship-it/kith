@@ -7,6 +7,9 @@ export function approvalCards(approvals) {
     const why = detail ? `<div class="perm-why"><b>${escapeHtml(target)} · ${escapeHtml(detail.label)}</b>
       <span>${escapeHtml(detail.source)}要求确认 · ${escapeHtml(detail.impact)}</span>
       <button type="button" data-rule-link="${escapeHtml(a.id)}">修改对应规则</button></div>` : '';
+    const review = detail?.mailReview;
+    const terms = review ? '<div class="perm-why"><b>本次依据：邮件委托 ' + escapeHtml(review.id) + ' · v' + escapeHtml(String(review.version)) + '</b>'
+      + (review.softCriteria.length ? '<div>逐条人工核对（不会自动判断）：</div><ul>' + review.softCriteria.map(c => '<li>' + escapeHtml(c) + '</li>').join('') + '</ul>' : '') + '</div>' : '';
     const m = /^\[([^\]]+)\]\s*(.*)$/.exec(a.title || '');
     const reason = m ? m[1] : '';
     const rawSummary = m ? m[2] : (a.title || a.toolName || '');
@@ -43,6 +46,7 @@ export function approvalCards(approvals) {
             <span class="field-hint">(${escapeHtml(a.taskId)})</span>
           </div>
           ${why}
+          ${terms}
           ${metaHtml}
           ${showDetails ? `<details class="approval-details" ${detail?.rule === 'mail' ? 'open' : ''}><summary>${detail?.rule === 'mail' ? '核对实际发件箱、所有收件人及完整邮件草稿' : '查看操作参数（已脱敏）'}</summary><pre class="approval-cmd">${escapeHtml(rawCmd)}</pre></details>` : ''}
         </div>

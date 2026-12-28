@@ -23,9 +23,10 @@ export function applyMailMandate(v: PermissionVerdict, taskId: string, req: Perm
     const d = store.inspect(taskId, intent, exclude);
     if (d.mode.startsWith('DENY')) return { ...v, decision: 'deny', source: d.mode, detail: d.reason, reason: d.reason };
     if (d.mode === 'ALLOW' && !v.facts.limited && (v.source === '系统默认' || v.source === '邮件委托执行')) {
-      return { ...v, decision: 'allow', source: '业务委托', detail: d.reason, reason: null };
+      return { ...v, decision: 'allow', mailReview: d.review, source: '业务委托', detail: d.reason, reason: null };
     }
-    return { ...v, decision: 'ask', detail: d.reason, reason: d.reason };
+    const reason = d.mode !== 'ALLOW' ? d.reason : v.facts.limited ? '当前工位受限，发信须逐次确认' : v.source + '要求逐次确认邮件';
+    return { ...v, decision: 'ask', mailReview: d.review, detail: reason, reason };
   } catch {
     return { ...v, decision: 'deny', source: 'DENY_SYSTEM', detail: '无法验证实际邮件信封', reason: '无法验证实际邮件信封' };
   }

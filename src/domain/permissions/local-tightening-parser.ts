@@ -160,8 +160,11 @@ export function parseLocalTighteningDirectives(
     const isAutoGate = AUTO_GATE_RE.test(sentence);
     if (!mailEffect && !isAutoGate && !HARD_TIGHTEN_RE.test(sentence)) continue;
     const effect: LocalExecutionConstraintEffect = mailEffect ?? (isAutoGate ? 'ask' : 'forbid');
-    const scopeKeys = mailEffect && opts?.defaultScopeId?.startsWith('ws:') && !GLOBAL_SCOPE_RE.test(sentence)
-      ? [opts.defaultScopeId] : resolveScopeKeys(sentence, opts?.defaultScopeId, opts?.knownWorkstreams);
+    // Exact mail directives act on the current workstream or the whole operation domain.
+    // A known email workstream/platform alias must not narrow a global owner stop.
+    const scopeKeys = mailEffect
+      ? [opts?.defaultScopeId?.startsWith('ws:') && !GLOBAL_SCOPE_RE.test(sentence) ? opts.defaultScopeId : 'global']
+      : resolveScopeKeys(sentence, opts?.defaultScopeId, opts?.knownWorkstreams);
     const sourceText = sentence.slice(0, 160);
     for (const scopeKey of scopeKeys) {
       const dedupeKey = `${scopeKey}|${actionKey}|${effect}`;

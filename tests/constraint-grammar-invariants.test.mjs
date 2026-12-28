@@ -100,9 +100,14 @@ test('chained warm-turn revisions A -> C -> D reset warm session at every step',
   }
 });
 
-test('shared PLATFORM_ALIASES gives local-tightening-parser email scope matching', () => {
-  const parsed = parseLocalTighteningDirectives('禁止自动发送邮件', { defaultScopeId: 'main' });
-  assert.ok(parsed.some((d) => d.actionKey === 'mail' && d.scopeKey === 'email'), JSON.stringify(parsed));
+test('main stop covers every mail scope even when known email workstreams match the action word', () => {
+  const knownWorkstreams = [{slug:'office',platforms:['email']},{slug:'invoices',platforms:['email']}];
+  const targets=(text,defaultScopeId)=>parseLocalTighteningDirectives(text,{defaultScopeId,knownWorkstreams})
+    .map(d=>[d.scopeKey,d.actionKey,d.effect]);
+  assert.deepEqual(targets('禁止自动发送邮件','main'),[['global','mail','ask']]);
+  assert.deepEqual(targets('禁止发送邮件','main'),[['global','mail','forbid']]);
+  assert.deepEqual(targets('禁止发送邮件','ws:office'),[['ws:office','mail','forbid']]);
+  assert.deepEqual(targets('全局禁止发送邮件','ws:office'),[['global','mail','forbid']]);
 });
 
 test('trailing temporal adverbs normalize object cleanly and casual narrative chat creates 0 rules', () => {

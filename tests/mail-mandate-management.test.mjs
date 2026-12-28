@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PermissionReview} from '../dist/runtime/permissions/permission-review.js';
 import {DEFAULT_APPROVALS} from '../dist/contracts/permissions.js';
+import {MemoryConstraintGuard} from '../dist/runtime/memory/memory-constraint-guard.js';
 import {fixture} from './mail-mandate-management-fixture.mjs';
 
 const base='/api/mail-mandates';
@@ -119,4 +120,27 @@ test('普通令牌不能通过通用密钥入口更改邮箱使用的凭据',asy
       assert.equal((await make(h.owner)).status,200);
     }
   }
+});
+
+test('真实已配对聊天：主对话/显式全局停发覆盖所有邮件工位，而单工位停发绝不泛化',async t=>{
+  const h=await fixture(t), guard=new MemoryConstraintGuard({localConstraints:h.store.localConstraints});
+  const scopes=['main','ws:office','ws:invoices','ws:unrelated'];
+  const decisions=()=>scopes.map(scopeId=>guard.checkAction({rule:'mail',toolName:'kith_send_email',scopeId,platform:'email'})?.decision);
+  const send=(text,scopeId,requestId)=>h.send('/api/chat/send',{text,scopeId,requestId});
+  async function revokeActive() {
+    const active=h.local.listActive();assert.equal(active.length,1);
+    assert.equal((await h.send('/api/memory/local-constraints/'+active[0].id+'/revoke',{})).status,200);
+    assert.deepEqual(decisions(),[undefined,undefined,undefined,undefined]);
+  }
+  assert.equal((await send('禁止发送邮件','main','stop-from-main')).status,200);
+  assert.equal(h.local.listActive()[0].scopeKey,'global');
+  assert.deepEqual(decisions(),['deny','deny','deny','deny']);
+  await revokeActive();
+  assert.equal((await send('先别发邮件','ws:office','stop-one-workstream')).status,200);
+  assert.equal(h.local.listActive()[0].scopeKey,'ws:office');
+  assert.deepEqual(decisions(),[undefined,'deny',undefined,undefined]);
+  await revokeActive();
+  assert.equal((await send('全局禁止自动发送邮件','ws:office','stop-from-workstream')).status,200);
+  assert.equal(h.local.listActive()[0].scopeKey,'global');
+  assert.deepEqual(decisions(),['ask','ask','ask','ask']);
 });

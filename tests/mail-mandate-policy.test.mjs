@@ -123,9 +123,12 @@ test('no binding/soft criteria -> exact one-off only; never expand, swap sender,
   x.config.sender={id:'different',email:identity.email};
   x.gate.resolve(x.pending().id,'approved');await assert.rejects(next,/发件账号/);
   x.config.sender=identity;
-  const m=x.issue({softCriteria:['正文符合团队约定']}),r=x.task(m);
+  const criterion='全文条件：'+ '核对正文后才发。'.repeat(14)+'<最后一个条件>';
+  const m=x.issue({softCriteria:['正文符合团队约定',criterion]}),r=x.task(m);
   const guarded=x.send(r,mail('soft'));await until(x.pending);
   assert.match(x.pending().explanation.reason,/团队约定/);
+  assert.deepEqual(x.pending().explanation.mailReview,{id:m.id,version:m.version,softCriteria:m.softCriteria});
+  assert.match(approvalCards([x.pending()]),/&lt;最后一个条件&gt;/);
   x.config.localRule={decision:'deny',reason:'owner paused email'};
   x.gate.resolve(x.pending().id,'approved');await assert.rejects(guarded);
   assert.equal(x.sent.length,1);

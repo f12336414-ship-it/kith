@@ -45,7 +45,7 @@ export class ApprovalQueue {
     const { scopeId, platform, account, decision, source, notification, notificationSource, rule } = entry;
     if (rule === 'read' || rule === 'action') throw new Error('Unexpected permission prompt');
     const { label, impact } = RULES[rule];
-    const explanation = { scopeId, platform, account, label, impact, rule, reason: redactSecrets(reason), decision, source, notification,
+    const explanation = { scopeId, platform, account, label, impact, rule, ...(v.mailReview ? { mailReview: v.mailReview } : {}), reason: redactSecrets(reason), decision, source, notification,
       notificationSource, reusable: source !== '长期记忆约束' && source !== '本地执行策略' && canReuse(entry, rule) };
     const target = [scopeId, platform, account].filter(Boolean).join(' / ');
     const title = prefix + formatApprovalTitle(reason, req, this.workspaceDir);

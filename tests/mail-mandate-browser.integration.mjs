@@ -7,6 +7,9 @@ import {fixture} from './mail-mandate-management-fixture.mjs';
 test('真实 Chromium：配对 → 设置 → 邮件委托 → 预览/显式签发 → 目标子集派单 → 撤销',async t=>{
   const {chromium}=await import(process.env.KITH_PLAYWRIGHT_MODULE||'playwright');
   const h=await fixture(t);
+  h.store.actions.reserve({id:'ui-uncertain',scopeId:'main',taskId:'synthetic-task',platform:'email',account:'owner@example.test',
+    actionType:'send',contentHash:'synthetic-only',title:'test receipt',targetHint:'recipient@example.test'});
+  h.store.actions.markAllReservedUncertain('synthetic SMTP uncertainty');
   const browser=await chromium.launch({executablePath:process.env.KITH_TEST_CHROMIUM||undefined,
     args:['--disable-dev-shm-usage','--disable-gpu'],headless:true});
   t.after(()=>browser.close());
@@ -18,6 +21,13 @@ test('真实 Chromium：配对 → 设置 → 邮件委托 → 预览/显式签�
   await page.getByRole('button',{name:'配对并打开 Kith'}).click();
   await page.locator('#btn-open-settings').click();
   await page.getByRole('button',{name:'邮件委托'}).click();
+  const unknown=page.locator('[data-settle]');
+  await unknown.locator('[name=status]').selectOption('confirmed');
+  await unknown.locator('[name=evidence]').fill('Checked a synthetic receipt; no network send.');
+  await unknown.getByRole('button',{name:'记录人工核验'}).click();
+  await page.getByRole('status').filter({hasText:'不会触发重发'}).waitFor();
+  assert.equal(h.store.actions.getById('ui-uncertain').evidenceSource,'user_reconcile');
+  assert.equal(h.issuedTasks.length,0);
   await page.getByText('新建邮件委托',{exact:true}).click();
   const create=page.locator('[data-create]');
   await create.locator('[name=accountId]').selectOption('office');

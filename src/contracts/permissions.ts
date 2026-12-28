@@ -164,6 +164,7 @@ export interface RuleMatch {
   notificationSource: string;
 }
 export interface ApprovalExplanation extends RuleMatch, RuleTarget {
+  mailReview?: import('./mail-mandates.js').MailDecision['review'];
   label: string;
   impact: string;
   reason: string;
