@@ -146,7 +146,18 @@ test('real Work browser: reusable profiles, independent goals, real daily and ev
       await timeline.locator('[data-timeline-kind=assigned]').getByText('Worker 已领取本次执行',{exact:true}).waitFor();
       assert.equal(await timeline.locator('[data-timeline-worker="'+w1.id+'"] svg').first().evaluate(el=>el.outerHTML),portrait);
       await page.keyboard.press('Tab');assert.equal(await timeline.evaluate(el=>el.contains(document.activeElement)),true);
-      await page.keyboard.press('Escape');await timeline.waitFor({state:'hidden'});
+      // Deliberately hold an actual owner goal read during Escape, then release
+      // after a persisted title change. A stale/inert list must never eat focus.
+      let readHeld=false;const releaseRead=Promise.withResolvers();
+      await page.route('**/api/goals',async route=>{readHeld=true;await releaseRead.promise;await route.continue();});
+      try{
+        e.workstreams.updateWorkstream('x-feed',{title:'X 信息跟进（状态刷新）'});
+        e.bus.emit('worker.updated',{});
+        await until(()=>readHeld);
+        await page.keyboard.press('Escape');await timeline.waitFor({state:'hidden'});
+        assert.equal(await taskAButton.evaluate(el=>el===document.activeElement),true);
+      }finally{releaseRead.resolve();await page.unroute('**/api/goals');}
+      await goal('x-feed').getByText('X 信息跟进（状态刷新）',{exact:true}).waitFor();
       assert.equal(await taskAButton.evaluate(el=>el===document.activeElement),true);
       await goal('x-feed').locator('[data-goal-worker="'+w1.id+'"]').click();
       await worker(w1.id).locator('[data-worker-state=busy]').waitFor();

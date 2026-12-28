@@ -41,3 +41,15 @@ Tests exercise paired HTTP, scheduling, duplicate occurrences, Worker replacemen
 SQLite restart, approval privacy, revocation and the controlled email adapter with a
 synthetic final SMTP transport, including the unknown-result case. No real external
 action is needed for verification.
+
+The generic artifact endpoint is not an alternative way to fetch a private trace.
+The storage adapter resolves a path under the canonical artifacts root, refuses symbolic
+link components and hard-linked files, and reserves the canonical `trace.json` filename
+for host diagnostics. Ordinary artifact reads, listings, hashes, attachment synchronization
+and deliverable checks exclude it. A generic HTTP text, binary or Range response may
+read a diagnostic only with a paired-owner session; adding a URL flag cannot grant this.
+The dedicated owner diagnostic reader uses an explicit host-only option. Task progress
+SSE supplies stage and task identifiers for invalidation, not raw model thought or tool
+detail, and the goal activity view records fixed stage descriptions. This is an application
+access boundary, not an assurance against an arbitrary external process that can copy data
+on the local host filesystem.

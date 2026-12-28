@@ -168,7 +168,8 @@ test('WorkspaceBackup excludes secrets.env, SignalWatcher detects new files, and
     new SettingsStore(ws);
 
     const artPath = store.artifacts.offloadArtifact('task_1', 'trace.json', '{"ok":true}');
-    assert.equal(store.artifacts.readArtifact(artPath), '{"ok":true}');
+    assert.equal(store.artifacts.readArtifact(artPath), null);
+    assert.equal(store.artifacts.readArtifact(artPath, {includeDiagnostics:true}), '{"ok":true}');
     assert.equal(store.artifacts.readArtifact('../config/secrets.env'), null);
     assert.ok(store.maintenance.getDbStats().dbSizeBytes >= 0);
 

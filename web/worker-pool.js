@@ -70,18 +70,19 @@ export function renderWorkerPool(root,{api,showToast,openTask,openConnections,op
   }
   async function refresh(){
     if(mutating)return;
-    const seq=++generation,opened=new Set([...list.querySelectorAll('[data-worker-history][open]')].map(d=>d.closest('[data-worker-id]').dataset.workerId));
-    const focused=document.activeElement instanceof HTMLElement&&list.contains(document.activeElement)?{
-      id:document.activeElement.closest('[data-worker-id]')?.getAttribute('data-worker-id'),
-      action:['data-edit-worker','data-toggle-worker','data-worker-trace','data-worker-goal'].find(a=>document.activeElement.hasAttribute(a)),
-      value:['data-worker-trace','data-worker-goal'].map(a=>document.activeElement.getAttribute(a)).find(Boolean),
-    }:null;
-    list.inert=true;if(add)add.disabled=true;
+    const seq=++generation;
+    if(add)add.disabled=true;
     try{
       const r=await api('/api/workers');
-      if(seq!==generation)return;
+      if(seq!==generation||mutating)return;
       if(!Array.isArray(r.workers)||!Array.isArray(r.connections)||!Array.isArray(r.availableTaskKinds))throw new Error('Worker 数据格式无效');
       data=r;
+      const opened=new Set([...list.querySelectorAll('[data-worker-history][open]')].map(d=>d.closest('[data-worker-id]').dataset.workerId));
+      const focused=document.activeElement instanceof HTMLElement&&list.contains(document.activeElement)?{
+        id:document.activeElement.closest('[data-worker-id]')?.getAttribute('data-worker-id'),
+        action:['data-edit-worker','data-toggle-worker','data-worker-trace','data-worker-goal'].find(a=>document.activeElement.hasAttribute(a)),
+        value:['data-worker-trace','data-worker-goal'].map(a=>document.activeElement.getAttribute(a)).find(Boolean),
+      }:null;
       const stats=workerStats(r.workers);
       summary.innerHTML=`<div class="worker-summary">${[['AI 执行者',stats.total],['当前占用槽位',r.workers.some(w=>!Number.isFinite(w.activeCount))?'未知':r.workers.reduce((n,w)=>n+w.activeCount,0)],['可分配',stats.available],['执行槽已满',stats.busy],['停用或未配置',stats.unavailable],...(stats.unknown?[['状态未知',stats.unknown]]:[])].map(([title,n])=>`<span><strong>${esc(n)}</strong> ${esc(title)}</span>`).join('')}</div><p class="muted small">状态来自已配置资源及实际任务占用，不代表连接在线或未来请求必然成功。</p>`;
       list.innerHTML=r.workers.length?r.workers.map(w=>workerCard(w,r.connections)).join(''):'<div class="worker-empty"><strong>还没有 Worker</strong><p>新增可复用执行资源后，协调层才可按实际能力分配任务。</p></div>';
@@ -93,11 +94,10 @@ export function renderWorkerPool(root,{api,showToast,openTask,openConnections,op
       if(focused?.id){
         const row=[...list.querySelectorAll('[data-worker-id]')].find(el=>el.dataset.workerId===focused.id);
         const button=row&&focused.action&&[...row.querySelectorAll('button')].find(el=>el.hasAttribute(focused.action)&&(!focused.value||el.getAttribute(focused.action)===focused.value));
-        if(button instanceof HTMLElement)queueMicrotask(()=>{if(button.isConnected&&(document.activeElement===document.body||list.contains(document.activeElement)))button.focus({preventScroll:true});});
+        if(button instanceof HTMLElement&&document.activeElement===document.body&&!document.querySelector('dialog[open]'))button.focus({preventScroll:true});
       }
       onCount?.(stats.total);note('');if(add)add.disabled=false;
     }catch(err){if(seq===generation){data=null;summary.textContent='';list.textContent='无法读取 Worker：'+err.message;note('当前状态未知，未将历史状态显示为可用。');onCount?.(null);}}
-    finally{if(seq===generation)list.inert=false;}
   }
   async function refreshRoles(){
     if(!roles?.open||!roleList)return;

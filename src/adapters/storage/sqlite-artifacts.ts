@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import type { ArtifactInspectResult, ArtifactListQuery, ArtifactStorePort, ScopedArtifactInfo } from '../../contracts/repo-ports.js';
+import type { ArtifactInspectResult, ArtifactListQuery, ArtifactReadOptions, ArtifactStorePort, ScopedArtifactInfo } from '../../contracts/repo-ports.js';
 import { isOwnedArtifactPath, type ArtifactOwner } from '../../contracts/artifact-ownership.js';
 import { CHAT_ATTACHMENT_LIMITS } from '../../contracts/chat-attachment-policy.js';
 import { validateVideoMedia } from './media-validate.js';
@@ -18,12 +18,38 @@ MIME_BY_EXT.set('.m4v', 'video/mp4');
 MIME_BY_EXT.set('.webm', 'video/webm');
 MIME_BY_EXT.set('.mov', 'video/quicktime');
 
-function contained(root: string, file: string): boolean {
-  if (!fs.existsSync(file) || fs.lstatSync(root).isSymbolicLink()) return false;
-  const stat = fs.lstatSync(file);
-  if (stat.isSymbolicLink() || (!stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1))) return false;
-  const rel = path.relative(fs.realpathSync(root), fs.realpathSync(file));
-  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+/** Resolve an existing entry without permitting symbolic links anywhere beneath the artifact root,
+ * or hard-linked files. Use the canonical result for both diagnostic authorization and the read.
+ * The local host filesystem itself is not an OS sandbox for arbitrary external processes. */
+function canonicalContained(root: string, file: string): string | null {
+  try {
+    const rel = path.relative(root, file);
+    if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('..' + path.sep)) return null;
+    const rootStat = fs.lstatSync(root);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return null;
+    let current = root;
+    const parts = rel ? rel.split(path.sep) : [];
+    for (let i = 0; i < parts.length; i++) {
+      current = path.join(current, parts[i]);
+      const st = fs.lstatSync(current);
+      if (st.isSymbolicLink() || (i < parts.length - 1 ? !st.isDirectory() : !st.isDirectory() && (!st.isFile() || st.nlink !== 1))) return null;
+    }
+    const canonical = fs.realpathSync(file);
+    const canonicalRel = path.relative(fs.realpathSync(root), canonical);
+    return canonicalRel === rel ? canonical : null;
+  } catch { return null; }
+}
+
+function contained(root: string, file: string): boolean { return canonicalContained(root, file) !== null; }
+
+// trace.json is the host's reserved diagnostic filename, including existing historical traces.
+// Check the resolved, canonical filename, never the untrusted URL/path spelling.
+function isDiagnosticArtifact(canonical: string): boolean { return path.basename(canonical).toLowerCase() === 'trace.json'; }
+
+function canonicalReadPath(dbPath: string, artifactsDir: string, relPath: string, options?: ArtifactReadOptions): string | null {
+  const candidate = path.resolve(path.dirname(dbPath), relPath.replace(/\\/g, '/').replace(/^\/+/, ''));
+  const canonical = canonicalContained(path.resolve(artifactsDir), candidate);
+  return canonical && (options?.includeDiagnostics === true || !isDiagnosticArtifact(canonical)) ? canonical : null;
 }
 
 function offloadArtifactFile(
@@ -47,23 +73,20 @@ function offloadArtifactFile(
   return path.relative(path.dirname(dbPath), fullPath).split(path.sep).join('/');
 }
 
-function readArtifactFile(dbPath: string, artifactsDir: string, relPath: string): string | null {
-  const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  const candidate = path.resolve(path.dirname(dbPath), cleaned);
-  const root = path.resolve(artifactsDir);
-  if (!candidate.startsWith(root + path.sep) && candidate !== root) return null;
-  if (!contained(root, candidate) || fs.statSync(candidate).isDirectory()) return null;
+function readArtifactFile(dbPath: string, artifactsDir: string, relPath: string, options?: ArtifactReadOptions): string | null {
+  const candidate = canonicalReadPath(dbPath, artifactsDir, relPath, options);
+  if (!candidate || !fs.statSync(candidate).isFile()) return null;
   return fs.readFileSync(candidate, 'utf8');
 }
 
 function readArtifactBinaryFile(
   dbPath: string,
   artifactsDir: string,
-  relPath: string
+  relPath: string,
+  options?: ArtifactReadOptions,
 ): { contentType: string; data: Buffer } | null {
-  const candidate = path.resolve(path.dirname(dbPath), relPath.replace(/\\/g, '/').replace(/^\/+/, ''));
-  const root = path.resolve(artifactsDir);
-  if (!candidate.startsWith(root + path.sep) || !contained(root, candidate)) return null;
+  const candidate = canonicalReadPath(dbPath, artifactsDir, relPath, options);
+  if (!candidate) return null;
   const st = fs.statSync(candidate);
   const ext = path.extname(candidate).toLowerCase();
   const rawMime = MIME_BY_EXT.get(ext);
@@ -82,8 +105,9 @@ function listScopedArtifactFiles(
   const seen = new Map<string, ScopedArtifactInfo & { mtimeMs: number }>();
 
   const addFile = (fullPath: string) => {
-    if (!contained(root, fullPath)) return;
-    const st = fs.statSync(fullPath);
+    const canonical = canonicalContained(root, fullPath);
+    if (!canonical || isDiagnosticArtifact(canonical)) return;
+    const st = fs.statSync(canonical);
     if (!st.isFile()) return;
     const relPath = path.relative(workspaceDir, fullPath).split(path.sep).join('/');
     if (seen.has(relPath)) return;
@@ -168,12 +192,12 @@ export class SqliteArtifactStore implements ArtifactStorePort {
     return offloadArtifactFile(this.dbPath, this.artifactsDir, taskOrSessionId, filename, data);
   }
 
-  readArtifact(relPath: string): string | null {
-    return readArtifactFile(this.dbPath, this.artifactsDir, relPath);
+  readArtifact(relPath: string, options?: ArtifactReadOptions): string | null {
+    return readArtifactFile(this.dbPath, this.artifactsDir, relPath, options);
   }
 
-  readArtifactBinary(relPath: string): { contentType: string; data: Buffer } | null {
-    return readArtifactBinaryFile(this.dbPath, this.artifactsDir, relPath);
+  readArtifactBinary(relPath: string, options?: ArtifactReadOptions): { contentType: string; data: Buffer } | null {
+    return readArtifactBinaryFile(this.dbPath, this.artifactsDir, relPath, options);
   }
 
   listScopedArtifacts(query: ArtifactListQuery): ScopedArtifactInfo[] {
@@ -205,15 +229,14 @@ export class SqliteArtifactStore implements ArtifactStorePort {
         const st = fs.lstatSync(current);
         if (st.isSymbolicLink() || (i < parts.length-1 ? !st.isDirectory() : !st.isFile() || st.nlink !== 1 || st.size <= 0)) return false;
       }
-      return fs.realpathSync(candidate) === path.join(fs.realpathSync(root),relative);
+      const canonical=fs.realpathSync(candidate);
+      return !isDiagnosticArtifact(canonical) && canonical === path.join(fs.realpathSync(root),relative);
     } catch { return false; }
   }
 
   inspectArtifact(relPath: string): ArtifactInspectResult | null {
-    const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-    const candidate = path.resolve(path.dirname(this.dbPath), cleaned);
-    const root = path.resolve(this.artifactsDir);
-    if (!candidate.startsWith(root + path.sep) || !contained(root, candidate)) return null;
+    const candidate = canonicalReadPath(this.dbPath, this.artifactsDir, relPath);
+    if (!candidate) return null;
     const st = fs.statSync(candidate);
     if (!st.isFile()) return null;
     const buf = fs.readFileSync(candidate);

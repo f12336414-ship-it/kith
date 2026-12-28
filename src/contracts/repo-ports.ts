@@ -49,11 +49,14 @@ export interface ArtifactInspectResult {
   reason?: string;
 }
 
+/** Diagnostic traces are not ordinary user/worker deliverables. Only a trusted host caller may opt in. */
+export interface ArtifactReadOptions { includeDiagnostics?: boolean }
+
 export interface ArtifactStorePort {
   offloadArtifact(taskOrSessionId: string, filename: string, content: string): string;
-  readArtifact(relPath: string): string | null;
+  readArtifact(relPath: string, options?: ArtifactReadOptions): string | null;
   listScopedArtifacts(query: ArtifactListQuery): ScopedArtifactInfo[];
-  readArtifactBinary(relPath: string): { contentType: string; data: Buffer } | null;
+  readArtifactBinary(relPath: string, options?: ArtifactReadOptions): { contentType: string; data: Buffer } | null;
   hashArtifact?(relPath: string): string | null;
   inspectArtifact?(relPath: string): ArtifactInspectResult | null;
   verifyOwnedArtifact?(relPath: string, owner: import('./artifact-ownership.js').ArtifactOwner): boolean;

@@ -106,7 +106,7 @@ export function createTaskTimeline({api,openGoal,openWorker,openDecisions,showTo
     if(!dialog.open||!taskId||(id&&id!==taskId))return;
     clearTimeout(timer);timer=setTimeout(()=>void refresh(),130);
   }
-  function closeForNavigation(fn){navigating=true;dialog.close();fn?.();}
+  function closeForNavigation(fn){navigating=true;dismiss();fn?.();}
   body.addEventListener('click',e=>{
     const b=e.target instanceof Element?e.target.closest('button'):null;if(!(b instanceof HTMLButtonElement))return;
     if(b.dataset.timelineTask)select(b.dataset.timelineTask,{remember:true});
@@ -114,20 +114,26 @@ export function createTaskTimeline({api,openGoal,openWorker,openDecisions,showTo
     else if(b.dataset.timelineWorker)closeForNavigation(()=>openWorker?.(b.dataset.timelineWorker));
     else if(b.hasAttribute('data-timeline-approvals'))closeForNavigation(()=>openDecisions?.());
   });
-  close.addEventListener('click',()=>dialog.close());refreshButton.addEventListener('click',()=>void refresh());
+  function dismiss(){
+    if(!dialog.open)return;
+    dialog.close();finishClose();
+  }
+  close.addEventListener('click',dismiss);refreshButton.addEventListener('click',()=>void refresh());
   back.addEventListener('click',()=>{const prev=trail.pop();if(prev)select(prev);});
-  dialog.addEventListener('close',()=>{
+  dialog.addEventListener('cancel',e=>{e.preventDefault();dismiss();});
+  dialog.addEventListener('close',()=>{if(!dialog.open&&taskId)finishClose();});
+  function finishClose(){
     gen++;clearTimeout(timer);clearInterval(poll);taskId=null;trail=[];lastSignature='';
     let target=opener;opener=null;
     if(!navigating){
-      if(!(target instanceof HTMLElement&&target.isConnected)&&openerKey){
-        target=[...document.querySelectorAll('.view.active button')].find(b=>b.getAttribute(openerKey.attr)===openerKey.value&&b.getClientRects().length);
+      if(!(target instanceof HTMLElement&&target.isConnected&&target.getClientRects().length&&!target.closest('[inert]'))&&openerKey){
+        target=[...document.querySelectorAll('.view.active button')].find(b=>b.getAttribute(openerKey.attr)===openerKey.value&&b.getClientRects().length&&!b.closest('[inert]'));
       }
-      if(target instanceof HTMLElement&&target.isConnected&&target.getClientRects().length)target.focus({preventScroll:true});
+      if(target instanceof HTMLElement&&target.isConnected&&target.getClientRects().length&&!target.closest('[inert]'))target.focus({preventScroll:true});
       else {const heading=document.querySelector('.view.active .page-head h2')||document.getElementById('chat-input');if(heading instanceof HTMLElement){if(!(heading instanceof HTMLTextAreaElement))heading.tabIndex=-1;heading.focus({preventScroll:true});}}
     }
     openerKey=null;navigating=false;
-  });
+  }
   return {open(id,source){
     if(!id){showToast?.('没有可追踪的任务标识。');return;}
     if(!dialog.open){

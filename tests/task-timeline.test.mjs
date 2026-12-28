@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import fs from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {bootP0Harness,withTempWs} from './helpers/p0-harness.mjs';
 import {until} from './wait-for.mjs';
 import {WebChannel} from '../dist/adapters/channels/web-channel.js';
 import {WebSessions} from '../dist/adapters/channels/web-sessions.js';
+import {createKnowledgeRoutes} from '../dist/adapters/channels/web-routes-knowledge.js';
 import {createTaskTimelineRoutes} from '../dist/adapters/channels/web-routes-task-timeline.js';
 import {buildTaskTimeline} from '../dist/runtime/tasks/task-timeline.js';
 
@@ -15,7 +17,7 @@ const profile=name=>({name,role:'General',mode:'general',enabled:true,maxConcurr
 function projection(env,id){const d=env.store.taskTimeline.read(id);return d?buildTaskTimeline(d,{live:env.taskLane.activeTaskIds().has(id),waitingReason:env.taskLane.workerWaitReason(id),trace:env.activity.readTaskTrace(d.task),verifyArtifact:(r,o)=>env.store.artifacts.verifyOwnedArtifact(r,o)}):null;}
 async function paired(h,ws){
   const sessions=new WebSessions(ws,path.join(ws,'timeline-sessions'));
-  const web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),[h.env.chatTaskRoutes,createTaskTimelineRoutes(id=>projection(h.env,id))],h.env.bus,{port:0,sessions,getHealthStatus:()=>({online:true})});await web.start();
+  const web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),[h.env.chatTaskRoutes,createTaskTimelineRoutes(id=>projection(h.env,id)),createKnowledgeRoutes({memory:h.env.mem,skills:{listSkills:()=>[]},artifacts:h.env.store.artifacts,workstreams:h.env.workstreams})],h.env.bus,{port:0,sessions,getHealthStatus:()=>({online:true})});await web.start();
   const origin=`http://127.0.0.1:${web.getPort()}`;
   const req=(method,url,body,headers={})=>fetch(origin+url,{method,headers:{Origin:origin,...headers,...(body===undefined?{}:{'Content-Type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)})});
   const pair=await req('POST','/api/session/pair',{code:sessions.issue()});assert.equal(pair.status,200);
@@ -81,4 +83,53 @@ test('legacy task without real worker or completion receipt preserves unknown ti
     assert.equal(v.entries.find(x=>x.kind==='trigger').at,undefined);assert.equal(v.entries.find(x=>x.kind==='result').at,undefined);
     assert.equal(v.entries.find(x=>x.kind==='queued').at,t.createdAt);
   }finally{await ui?.web.stop();await h.close();}
+}));
+
+test('real terminal trace cannot leak through public artifact text/binary/range, aliases, listing, or live task events',async()=>withTempWs(async ws=>{
+  const marker='SYNTHETIC_PRIVATE_TRACE_THOUGHT_REVIEW_ONLY';
+  const toolMarker='SYNTHETIC_PRIVATE_TOOL_DETAIL_ONLY';
+  const h=bootP0Harness(ws,{pinModel:()=>pin,engine:{name:'synthetic',async createSession(o){
+    return {sessionId:o.taskId,async prompt(_text,cb){cb.onThoughtDelta(marker);cb.onToolUpdate('fixture',toolMarker,'completed');return done();},async cancel(){},async close(){}};
+  }}});let ui,reader;
+  try {
+    const e=h.env;ui=await paired(h,ws);
+    e.workstreams.createWorkstream({slug:'private-trace',title:'Trace protection',autonomy:'full',goal:'Synthetic local check'});
+    e.store.monitors.upsertPlan({id:'private-trace-schedule',slug:'private-trace',name:'Scheduled',target:'Synthetic local check',kind:'scheduled_task',eventType:'schedule.due',platform:'general',intervalSec:86400,scheduleLocalTime:'08:30',scheduleTimeZone:'Asia/Shanghai',nextRunAt:'2026-12-28T00:30:00.000Z'});
+    const sse=await ui.req('GET','/api/events',undefined,ui.token);assert.equal(sse.status,200);reader=sse.body.getReader();
+    const events=(async()=>{let buf='';for(let i=0;i<100&&!buf.includes('event: task.completed');i++){const {done,value}=await reader.read();if(done)break;buf+=Buffer.from(value).toString('utf8');}return buf;})();
+    await e.runtime.tickMonitors(Date.parse('2026-12-28T00:31:00Z'));
+    const wire=await Promise.race([events,new Promise((_,reject)=>setTimeout(()=>reject(Error('SSE receipt timeout')),5000).unref())]);
+    const id=e.store.tasks.list(10).find(t=>t.scopeId==='ws:private-trace').id;
+    await until(()=>e.store.tasks.getById(id).receipt&&e.taskLane.activeRunCount()===0);
+    assert.match(wire,/event: task.progress/);assert.ok(!wire.includes(marker));assert.ok(!wire.includes(toolMarker));
+    assert.ok(!JSON.stringify(e.activity.listForSlug('private-trace')).includes(marker));assert.ok(!JSON.stringify(e.activity.listForSlug('private-trace')).includes(toolMarker));
+    const month=e.store.tasks.getById(id).updatedAt.slice(0,7),dir='artifacts/'+month+'/'+id,trace=dir+'/trace.json';
+    assert.match(e.store.artifacts.readArtifact(trace,{includeDiagnostics:true}),new RegExp(marker));
+    assert.equal(e.store.artifacts.readArtifact(trace),null);assert.equal(e.store.artifacts.readArtifactBinary(trace),null);
+    assert.equal(e.store.artifacts.hashArtifact(trace),null);assert.equal(e.store.artifacts.inspectArtifact(trace),null);
+    assert.equal(e.store.artifacts.verifyOwnedArtifact(trace,{taskId:id}),false);
+    const report=e.store.artifacts.offloadArtifact(id,'report.md','Ordinary deliverable');
+    fs.symlinkSync(path.join(ws,trace),path.join(ws,dir,'trace-copy.md'));
+    fs.symlinkSync(path.join(ws,dir),path.join(ws,'artifacts','trace-directory-alias'),'dir');
+    const requested=[trace,'/'+trace,dir+'/../'+id+'/trace.json',dir+'/./trace.json',trace.replaceAll('/','\\'),dir+'/trace-copy.md','artifacts/trace-directory-alias/trace.json'];
+    const query=(p,suffix='')=>'/api/artifacts?path='+encodeURIComponent(p)+suffix;
+    for(const p of requested)for(const suffix of ['','&raw=1','&raw=1&includeDiagnostics=true']){
+      const r=await ui.req('GET',query(p,suffix),undefined,{...ui.token,Range:'bytes=0-500'});
+      assert.equal(r.status,404,p+suffix);const body=await r.text();assert.ok(!body.includes(marker));assert.ok(!body.includes(toolMarker));
+    }
+    // A worker-created link with a benign extension must not be served even to a paired user.
+    assert.equal((await ui.req('GET',query(dir+'/trace-copy.md'),undefined,ui.owner)).status,404);
+    assert.equal((await ui.req('GET',query('artifacts/trace-directory-alias/trace.json','&raw=1'),undefined,ui.owner)).status,404);
+    const legit=await ui.req('GET',query(report),undefined,ui.token);assert.equal(legit.status,200);assert.equal((await legit.json()).content,'Ordinary deliverable');
+    const raw=await ui.req('GET',query(report,'&raw=1'),undefined,{...ui.token,Range:'bytes=0-7'});assert.equal(raw.status,206);assert.equal(await raw.text(),'Ordinary');
+    const owner=await ui.req('GET',query(trace),undefined,ui.owner);assert.equal(owner.status,200);assert.equal(owner.headers.get('cache-control'),'no-store');assert.match((await owner.json()).content,new RegExp(marker));
+    const ownerRaw=await ui.req('GET',query(trace,'&raw=1'),undefined,ui.owner);assert.equal(ownerRaw.status,200);assert.match(await ownerRaw.text(),new RegExp(marker));
+    // Even the store-level raw view refuses hard-linked files (whether requested by owner or program).
+    const hard=path.join(ws,dir,'hard-copy.txt');fs.linkSync(path.join(ws,trace),hard);
+    try{for(const p of [trace,dir+'/hard-copy.txt'])assert.equal((await ui.req('GET',query(p,'&raw=1'),undefined,ui.owner)).status,404);}finally{fs.unlinkSync(hard);}
+    const listing=e.store.artifacts.listScopedArtifacts({explicitDir:dir,extraRelPaths:[trace,dir+'/trace-copy.md','artifacts/trace-directory-alias/trace.json']});
+    assert.ok(listing.some(x=>x.name==='report.md'));assert.ok(listing.every(x=>!x.name.includes('trace')&&!x.name.includes('copy')));
+    assert.ok(!e.store.artifacts.listScopedArtifacts({explicitDir:'artifacts/trace-directory-alias'}).length);
+    assert.ok(!JSON.stringify(await ui.get(id)).includes(marker));
+  } finally {await reader?.cancel().catch(()=>{});await ui?.web.stop();await h.close();}
 }));

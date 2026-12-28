@@ -157,8 +157,11 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
       }
       if (method === 'GET' && p === '/api/artifacts') {
         const rel = url.searchParams.get('path') ?? '';
+        // This flag is derived only from the authenticated paired session, not a query parameter.
+        const access = { includeDiagnostics: Boolean(ownerSessionKey) };
+        res.setHeader('Cache-Control', 'no-store');
         if (url.searchParams.get('raw') === '1') {
-          const bin = deps.artifacts.readArtifactBinary(rel);
+          const bin = deps.artifacts.readArtifactBinary(rel, access);
           if (!bin) {
             sendJson(404, { error: 'Artifact not found' });
             return true;
@@ -191,7 +194,7 @@ export function createKnowledgeRoutes(deps: KnowledgeRoutesDeps): WebRouteModule
           res.end(bin.data);
           return true;
         }
-        const content = deps.artifacts.readArtifact(rel);
+        const content = deps.artifacts.readArtifact(rel, access);
         if (content === null) sendJson(404, { error: 'Artifact not found' });
         else sendJson(200, { path: rel, content });
         return true;

@@ -45,6 +45,10 @@ const SSE_EVENTS: KithEventName[] = [
 ];
 
 function projectSsePayload<K extends KithEventName>(event: K, payload: KithEventMap[K]): unknown {
+  if (event === 'task.progress') {
+    const p = payload as KithEventMap['task.progress'];
+    return { taskId:p.taskId, scopeId:p.scopeId, stage:p.stage };
+  }
   if (event === 'task.completed') {
     const p = payload as KithEventMap['task.completed'];
     return { receipt: p.receipt };

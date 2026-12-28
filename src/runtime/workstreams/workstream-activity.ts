@@ -50,7 +50,7 @@ export class WorkstreamActivityTracker {
             : ev.platformStep?.status === 'done' ? 'ok' : 'running',
           taskId: ev.taskId,
           platform: ev.platformStep?.platform,
-          summary: ev.detail.slice(0, 140),
+          summary: ev.stage === 'thought' ? '正在处理当前任务' : ev.stage === 'tool' ? '正在调用工具' : '已记录任务执行状态',
           detail: ev.stage,
         });
       }),
@@ -156,7 +156,7 @@ export class WorkstreamActivityTracker {
     const safeId = task.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const months = [...new Set([task.updatedAt.slice(0, 7), task.createdAt.slice(0, 7), new Date().toISOString().slice(0, 7)].filter(Boolean))];
     for (const ym of months) {
-      const raw = this.deps.artifacts?.readArtifact(`artifacts/${ym}/${safeId}/trace.json`);
+      const raw = this.deps.artifacts?.readArtifact(`artifacts/${ym}/${safeId}/trace.json`, { includeDiagnostics: true });
       if (!raw) continue;
       try {
         const parsed = JSON.parse(raw) as { taskId?:unknown; durationMs?: unknown; traceEvents?: unknown };
@@ -165,7 +165,7 @@ export class WorkstreamActivityTracker {
           taskId: task.id,
           durationMs: typeof parsed.durationMs === 'number' ? parsed.durationMs : undefined,
           checkpoint,
-          traceEvents: Array.isArray(parsed.traceEvents) ? (parsed.traceEvents as Array<Record<string, unknown>>) : [],
+          traceEvents: Array.isArray(parsed.traceEvents) ? parsed.traceEvents.filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object' && !Array.isArray(e))) : [],
         };
       } catch {
         break;

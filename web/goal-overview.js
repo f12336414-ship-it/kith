@@ -108,7 +108,7 @@ function nodeRow(mission,node,nodes){
 }
 
 export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnostics,openDiscussion,openPreview,openWorker,openTask,onCount}){
-  let revision=0,timer,busy=false,records=new Map();
+  let revision=0,timer,busy=false,records=new Map(),lastOverview='';
   root.innerHTML='<div class="goal-overview-status" role="status">正在读取目标…</div><div data-goal-overview-list aria-live="polite"></div>';
   const list=root.querySelector('[data-goal-overview-list]'),live=root.querySelector('[role=status]');
   const note=text=>live.textContent=text;
@@ -176,19 +176,27 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
   }
   async function refresh(){
     if(busy)return;
-    const seq=++revision,opened=new Set([...list.querySelectorAll('[data-plan-detail][open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
-    const diagnostics=new Set([...list.querySelectorAll('.goal-work-detail[open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
-    const endedOpen=Boolean(list.querySelector('[data-ended-goals][open]'));
-    const runsOpen=new Set([...list.querySelectorAll('[data-goal-runs][open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
-    const triggersOpen=new Set([...list.querySelectorAll('[data-goal-triggers][open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
-    list.inert=true;
+    const seq=++revision;
     try{
       const {goals}=await api('/api/goals');
-      if(seq!==revision||!root.isConnected)return;
+      if(seq!==revision||busy||!root.isConnected)return;
       if(!Array.isArray(goals))throw new Error('目标数据格式无效');
+      const opened=new Set([...list.querySelectorAll('[data-plan-detail][open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
+      const diagnostics=new Set([...list.querySelectorAll('.goal-work-detail[open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
+      const endedOpen=Boolean(list.querySelector('[data-ended-goals][open]'));
+      const runsOpen=new Set([...list.querySelectorAll('[data-goal-runs][open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
+      const triggersOpen=new Set([...list.querySelectorAll('[data-goal-triggers][open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
       records=new Map(goals.map(g=>[g.id,g]));
-      const groups=groupGoals(goals);
+      const groups=groupGoals(goals),signature=JSON.stringify(goals);
       onCount?.(groups.active.length);
+      // A network refresh must not make the still-rendered page inert. While a
+      // modal is open its native focus trap is the only necessary isolation.
+      if(signature===lastOverview&&!opened.size&&!runsOpen.size&&!triggersOpen.size){if(!live.textContent.startsWith('已请求')&&!live.textContent.startsWith('未能完成'))note('');return;}
+      const active=document.activeElement,anchor=active instanceof HTMLElement&&list.contains(active)?active:null;
+      const focusId=anchor?.closest('[data-overview-id]')?.getAttribute('data-overview-id');
+      const focusAttr=anchor&&['data-goal-task','data-goal-worker','data-goal-action','data-trigger-run'].find(a=>anchor.hasAttribute(a));
+      const focusValue=focusAttr?anchor.getAttribute(focusAttr):null;
+      lastOverview=signature;
       list.innerHTML=(groups.active.map(g=>goalCard(g,groups.children.get(g.id)||[])).join('')||'<div class="goal-empty"><strong>还没有需要跟进的目标</strong><p>在对话中交代想完成什么，等待 Kith 整理目标或计划。这里不会把未授权或尚未执行的提议当成进度。</p></div>')
         +(groups.ended.length?`<details data-ended-goals ${endedOpen?'open':''}><summary>已结束的目标（${groups.ended.length}）</summary>${groups.ended.map(g=>goalCard(g,groups.children.get(g.id)||[])).join('')}</details>`:'');
       for(const el of list.querySelectorAll('[data-plan-detail]')){
@@ -210,9 +218,14 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
       for(const el of list.querySelectorAll('.goal-work-detail')){
         if(diagnostics.has(el.closest('[data-overview-id]').dataset.overviewId))el.open=true;
       }
+      if(focusId&&anchor&&!anchor.isConnected&&document.activeElement===document.body&&!document.querySelector('dialog[open]')){
+        const card=[...list.querySelectorAll('[data-overview-id]')].find(el=>el.getAttribute('data-overview-id')===focusId);
+        const target=focusAttr&&card?[...card.querySelectorAll('button')].find(el=>el.closest('[data-overview-id]')===card&&el.getAttribute(focusAttr)===focusValue&&el.getClientRects().length):null;
+        if(target instanceof HTMLElement)target.focus({preventScroll:true});
+        else if(card instanceof HTMLElement){card.tabIndex=-1;card.focus({preventScroll:true});}
+      }
       if(!live.textContent.startsWith('已请求')&&!live.textContent.startsWith('未能完成'))note('');
-    }catch(err){if(seq===revision){records=new Map();list.textContent='无法读取当前目标：'+err.message;note('未能确认最新进展。');onCount?.(null);}}
-    finally{if(seq===revision)list.inert=false;}
+    }catch(err){if(seq===revision){lastOverview='';records=new Map();list.textContent='无法读取当前目标：'+err.message;note('未能确认最新进展。');onCount?.(null);}}
   }
   list.addEventListener('click',e=>{
     if(e.target instanceof Element){
