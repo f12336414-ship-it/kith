@@ -19,6 +19,7 @@ export interface MonitoringRoutesDeps {
   getDetail(slug: string): WorkstreamDetailRecord | null;
   runPlanNow(planId: string): Promise<{ plan: MonitorPlanRecord; inserted: number; deduplicated: number; error?: string }>;
   onEventRequeued?(slug: string): void;
+  onPlanChanged?(slug: string): void;
 }
 
 const VALID_KINDS = new Set(['builtin_email', 'l2_script', 'scheduled_task']);
@@ -82,7 +83,8 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
           status,
         };
         if (!input.name || !input.target) throw new HttpError(400, 'name and target are required');
-        sendJson(200, { plan: deps.monitors.upsertPlan(input, slug) });
+        const plan=deps.monitors.upsertPlan(input,slug); deps.onPlanChanged?.(slug);
+        sendJson(200,{plan});
         return true;
       }
 
@@ -104,11 +106,13 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
           const body = await readJson();
           const status = String(body.status ?? '') as MonitorPlanStatus;
           if (!VALID_STATUSES.has(status)) throw new HttpError(400, 'Invalid plan status');
-          sendJson(200, { plan: deps.monitors.setPlanStatus(planId, status, new Date().toISOString()) });
+          const plan=deps.monitors.setPlanStatus(planId,status,status==='active'&&existing.kind!=='scheduled_task'?new Date().toISOString():undefined);
+          deps.onPlanChanged?.(slug); sendJson(200,{plan});
           return true;
         }
         if (method === 'DELETE') {
-          sendJson(200, { deleted: deps.monitors.deletePlan(planId) });
+          const deleted=deps.monitors.deletePlan(planId); if(deleted) deps.onPlanChanged?.(slug);
+          sendJson(200,{deleted});
           return true;
         }
       }

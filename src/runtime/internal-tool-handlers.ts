@@ -35,7 +35,7 @@ export interface ToolHandlerDeps extends MemoryDelegationToolCallbacks {
   email?: EmailPort;
   contextLookup?: ContextLookupPort;
   actionGuard?: ExternalActionGuard;
-  monitorRepo?: MonitorPlanRepo;
+  monitorRepo?: MonitorPlanRepo; onPlanChanged?: (slug:string)=>void;
   subscriptionRepo?: EventSubscriptionRepo;
   discoveryRepo?: DiscoveryRepo;
   discoveryFeedback?: InternalToolHandlers['discoveryFeedback'];

@@ -36,7 +36,7 @@ function workerCard(w, connections){
       <span class="worker-state" data-worker-state="${esc(w.state)}">${esc(workerState(w.state))}</span>
     </div>
     <dl class="worker-facts"><div><dt>执行槽位</dt><dd>${Number.isFinite(w.activeCount)?esc(w.activeCount):'未知'} / ${esc(w.maxConcurrency)}</dd></div>
-      <div><dt>连接</dt><dd>${esc(modelLabel(w,connections))}</dd></div>
+      <div><dt>连接</dt><dd>${esc(modelLabel(w,connections))}${w.model?`<small class="muted"> · ${w.offerModel===true?'可为未指定模型的任务提供（已有明确连接不会替换）':'仅匹配任务已选模型'}</small>`:''}</dd></div>
       <div><dt>执行限制</dt><dd>${esc(modes[w.mode]||'未确认')} · ${esc(limits)}</dd></div></dl>
     <section class="worker-assigned"><h4>当前分配</h4>
       ${active.length?`<ul>${active.map(runRow).join('')}</ul>`:'<p class="muted">没有已记录的当前执行。</p>'}</section>
@@ -137,7 +137,8 @@ export function renderWorkerPool(root,{api,showToast,openPreview,openConnections
           ${connections.map(c=>`<option value="${esc(c.id)}">${esc(c.name)} · ${esc(c.kind)}</option>`).join('')}
           ${selected&&!hasSelected?`<option value="${esc(selected)}">已绑定连接不存在，请重新选择</option>`:''}</select></label>
         <label class="field" data-worker-model>模型<select name="model"></select></label>
-        <p class="muted small" data-worker-model-help>绑定连接须与任务已经选定的模型一致；实际并发还受连接和系统上限约束。</p>
+        <label class="check-row"><input type="checkbox" name="offerModel"${start.offerModel===true&&start.model?' checked':''}><span>允许为没有指定模型的任务提供此模型</span></label>
+        <p class="muted small" data-worker-model-help>默认仅匹配任务已经选定的模型。显式启用后可为尚未指定模型的任务提供；已有明确连接及已分配任务的模型不会替换。实际并发还受连接和系统上限约束。</p>
         <button type="button" class="btn btn-sm" data-worker-connections>管理模型连接</button>
         <label class="field">执行限制<select name="mode">${Object.entries(modes).map(([v,t])=>`<option value="${v}">${esc(t)}</option>`).join('')}</select></label>
         <fieldset class="worker-eligibility"><legend>可分配的任务类别</legend><p class="muted small">不筛选表示可接受所有兼容类别。不改变权限边界；专项模式只匹配协调层分配的同名受限角色。</p>
@@ -148,7 +149,7 @@ export function renderWorkerPool(root,{api,showToast,openPreview,openConnections
         <div class="row-actions worker-form-actions"><button type="button" class="btn" data-close-worker>取消</button><button type="submit" class="btn btn-primary">保存 Worker</button></div>
       </form>`;
     const form=dialog.querySelector('form'),connection=/** @type {HTMLSelectElement} */ (form.elements.namedItem('connection')),model=/** @type {HTMLSelectElement} */ (form.elements.namedItem('model'));
-    const mode=/** @type {HTMLSelectElement} */ (form.elements.namedItem('mode'));connection.value=selected;mode.value=start.mode;
+    const mode=/** @type {HTMLSelectElement} */ (form.elements.namedItem('mode')),offer=/** @type {HTMLInputElement} */ (form.elements.namedItem('offerModel'));connection.value=selected;mode.value=start.mode;
     const formStatus=form.querySelector('[data-worker-form-status]'),save=/** @type {HTMLButtonElement} */ (form.querySelector('[type=submit]'));
     function modelOptions(){
       const choice=connections.find(c=>c.id===connection.value);
@@ -160,9 +161,11 @@ export function renderWorkerPool(root,{api,showToast,openPreview,openConnections
       else if(connection.value===selected&&ids.includes(start.model?.model))model.value=start.model.model;
       formStatus.textContent=connection.value&&!choice?'请选择仍然存在的连接，或继承任务连接。':missingModel?'原模型不可用，需明确重新选择。':'';
       save.disabled=Boolean(connection.value&&(!choice||!ids.length||model.value==='__missing__'));
-      model.onchange=()=>{if(model.value!=='__missing__'){save.disabled=false;formStatus.textContent='';}};
+      const syncOffer=()=>{offer.disabled=!connection.value||!choice||!ids.length||model.value==='__missing__';if(offer.disabled)offer.checked=false;};
+      syncOffer();
+      model.onchange=()=>{offer.checked=false;syncOffer();if(model.value!=='__missing__'){save.disabled=false;formStatus.textContent='';}};
     }
-    connection.onchange=modelOptions;modelOptions();
+    connection.onchange=()=>{offer.checked=false;modelOptions();};modelOptions();
     dialog.querySelectorAll('[data-close-worker]').forEach(b=>b.addEventListener('click',()=>dialog.close()));
     form.querySelector('[data-worker-connections]').addEventListener('click',()=>{dialog.close();openConnections?.();});
     form.onsubmit=async e=>{
@@ -170,7 +173,8 @@ export function renderWorkerPool(root,{api,showToast,openPreview,openConnections
       const f=new FormData(form),name=String(f.get('name')||'').trim(),roleText=String(f.get('role')||'').trim();
       const patch={name,role:roleText,enabled:f.has('enabled'),maxConcurrency:Number(f.get('maxConcurrency')),
         mode:String(f.get('mode')),taskKinds:f.getAll('taskKind').map(String),
-        model:connection.value?{connectionId:connection.value,model:model.value}:null};
+        model:connection.value?{connectionId:connection.value,model:model.value}:null,
+        offerModel:Boolean(connection.value&&!offer.disabled&&f.has('offerModel'))};
       if(!name||!roleText){formStatus.textContent='请输入 Worker 名称和角色。';return;}
       save.disabled=true;formStatus.textContent='';
       const success=await saveMutation(async()=>{await request(api,w?'/api/workers/'+encodeURIComponent(w.id):'/api/workers',w?'PATCH':'POST',

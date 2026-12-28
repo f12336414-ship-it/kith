@@ -1,6 +1,6 @@
 import { escapeHtml } from './markdown.js';
 
-const source = { default: '全局默认', workstream: '工位指定', once: '单次指定' };
+const source = { default: '全局默认', workstream: '工位指定', once: '单次指定', worker: 'Worker 提供' };
 
 export function modelExecutionLabel(run) {
   let pin = run.receipt?.execution;

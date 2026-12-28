@@ -1,4 +1,4 @@
-import { isTrustedVerificationEvidence, type ExternalActionRecord } from './external-action-types.js';
+import { isBoundExternalAction, isTrustedVerificationEvidence, type ExternalActionRecord } from './external-action-types.js';
 import type { TaskReceipt, TaskRecord } from './types.js';
 import type { MissionNodeRecord } from './mission-types.js';
 import { tempWorkerScopeId } from './context-types.js';
@@ -21,13 +21,8 @@ export function durableMissionReceipt(task: TaskRecord | null): TaskReceipt | un
 }
 
 /** Only the durable runtime execution flag and the complete external ledger can prove a failed attempt replayable. */
-function isBoundAction(task: TaskRecord | null, action: AttemptAction): boolean {
-  return !!task?.scopeId && !!action && action.taskId === task.id && action.scopeId === task.scopeId
-    && [action.id,action.platform,action.account,action.actionType,action.contentHash].every(v => typeof v === 'string' && !!v.trim());
-}
-
 export function hasReplaySafeActions(task: TaskRecord, actions: readonly AttemptAction[]): boolean {
-  return actions.every(a => isBoundAction(task,a) && a.status === 'failed_safe' && isTrustedVerificationEvidence(a));
+  return actions.every(a => isBoundExternalAction(task,a) && a.status === 'failed_safe' && isTrustedVerificationEvidence(a));
 }
 
 export function canRetryMissionAttempt(task: TaskRecord | null, actions: readonly AttemptAction[], manual = false): boolean {
@@ -58,7 +53,7 @@ export function assessMissionAttempt(task: TaskRecord | null, actions: readonly 
 } {
   const receipt = durableMissionReceipt(task);
   if (!receipt) return { status: 'needs_review', reason: '没有可验证的已落盘任务回执，禁止推断成功或重跑' };
-  if (actions.some(a => !isBoundAction(task,a) || !isTrustedVerificationEvidence(a))) {
+  if (actions.some(a => !isBoundExternalAction(task,a) || !isTrustedVerificationEvidence(a))) {
     return { status: 'needs_review', receipt, reason: '存在未核实外部动作，请核对实际结果，禁止重复执行' };
   }
   const reported = receipt.reportedOutcome;

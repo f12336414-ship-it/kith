@@ -41,7 +41,8 @@ export function buildGoalOverview(workstreams: WorkstreamRecord[], missions: Mis
     const nextStep = alreadyDelivered ? '' : configuredStep;
     const waiting = current?.status === 'waiting_approval' ? '等待核对本次操作。'
       : current?.status === 'needs_human_check' ? '执行结果需人工核对。'
-      : ['waiting_user','circuit_open'].includes(ws.phase) ? ws.waitReason || '等待协调层或用户决定。' : undefined;
+      : ['waiting_user','circuit_open'].includes(ws.phase) ? ws.waitReason || '等待协调层或用户决定。'
+      : ws.businessHealth?.some(h=>(h.needsCheckCount??0)>0||(h.unresolvedActionCount??0)>0) ? '存在待核对的事件或外部执行结果。' : undefined;
     const busy = current?.status === 'queued' || current?.status === 'running' || current?.status === 'waiting_approval';
     return {
       id, kind:'workstream', scopeId:id, title:ws.title, objective:ws.focus, status:ws.status, updatedAt:ws.updatedAt, revision:ws.revision,

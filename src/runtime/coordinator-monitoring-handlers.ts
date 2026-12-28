@@ -10,6 +10,7 @@ interface CoordinatorMonitoringDeps {
   checkCoordinatorPolicy?: CoordinatorPolicyCheck;
   isVerifiedCoordinatorTurn?: () => boolean;
   resolveWorkId?: (slug:string)=>string|undefined;
+  onPlanChanged?: (slug:string)=>void;
 }
 export function createCoordinatorMonitoringHandlers(
   deps: CoordinatorMonitoringDeps, scope: (ctx?: ToolExecutionContext) => string,
@@ -29,7 +30,8 @@ export function createCoordinatorMonitoringHandlers(
               throw new Error('邮箱巡检目标必须以 builtin:email 开头');
             }
             enforceCoordinatorPolicy(deps.checkCoordinatorPolicy,{scopeId:origin,rule:'action',toolName:'kith_monitor_plan_save',platform:input.platform,rawInput:input},workstreamScopeId(targetSlug),deps.resolveWorkId);
-            return { ok: true, plan: deps.monitorRepo!.upsertPlan({ ...input, slug: targetSlug }, ownerSlug) };
+            const plan=deps.monitorRepo!.upsertPlan({ ...input,slug:targetSlug },ownerSlug);
+            deps.onPlanChanged?.(targetSlug); return {ok:true,plan};
           },
         }
       : {}),

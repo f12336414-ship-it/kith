@@ -1,3 +1,4 @@
+import {scheduledTaskState} from '../../dist/runtime/workstreams/scheduled-task-state.js';
 import {runContextSearch,runContextExpand} from '../../dist/runtime/sessions/chat-context-lookup.js';
 import {taskExecutionSlice} from '../../dist/runtime/workstreams/workstream-task-contract.js';
 import { MemoryConstraintGuard } from '../../dist/runtime/memory/memory-constraint-guard.js';
@@ -135,7 +136,7 @@ export function bootP0Harness(ws, opts = {}) {
       {
         getNotices: () => settings.get().approvalNotices ?? [],
         checkMemoryConstraint: i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i),
-        isTaskPlanActive: task=>{ const slice=taskExecutionSlice(task); const live=workstreams.getWorkContext(parseWorkstreamScopeSlug(task.scopeId)??''); return Boolean(slice&&live&&slice.goalId===task.scopeId&&(JSON.parse(task.payloadJson).recoveryMode==='reconcile_readonly'||!slice.planBodyRevision||live.bodyRevision===slice.planBodyRevision)); },
+        isTaskPlanActive: task=>{ const slice=taskExecutionSlice(task); const live=workstreams.getWorkContext(parseWorkstreamScopeSlug(task.scopeId)??''); return scheduledTaskState(task,{events:store.events,monitors:store.monitors})==='active' && Boolean(slice&&live&&slice.goalId===task.scopeId&&(JSON.parse(task.payloadJson).recoveryMode==='reconcile_readonly'||!slice.planBodyRevision||live.bodyRevision===slice.planBodyRevision)); },
         journal: store.journal,
         lookup: (id) => store.actions.getById(id),
         autonomy: (id) => store.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
@@ -205,7 +206,7 @@ export function bootP0Harness(ws, opts = {}) {
 
     taskLane = new TaskLaneManager({
       workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks, workerProfiles: store.workers,
-      admission:opts.admission, schedulerControl: store.schedulerControl, onResume: () => workstreamRuntime.resumeScheduling(),
+      admission:opts.admission, scheduledTaskState:task=>scheduledTaskState(task,{events:store.events,monitors:store.monitors}), schedulerControl: store.schedulerControl, onResume: () => workstreamRuntime.resumeScheduling(),
       engine, sandbox, capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) },
       externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
       skills, memory: mem, workstreams, messageRepo: store.messages,
@@ -245,6 +246,7 @@ export function bootP0Harness(ws, opts = {}) {
       monitors: store.monitors, subscriptions: store.subscriptions, events: store.events,
       getDetail: (s) => workstreams.getWorkstreamDetail(s),
       runPlanNow: (id) => workstreamRuntime.runMonitorPlanNow(id),
+      onPlanChanged:s=>{taskLane.kick();workstreamRuntime.flushEvents(s);},
     });
 
     return {

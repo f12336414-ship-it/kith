@@ -1,4 +1,5 @@
 import fs from 'node:fs'; import path from 'node:path';
+import { scheduledTaskState } from './runtime/workstreams/scheduled-task-state.js';
 import { pinTaskForWorkerPool } from './runtime/tasks/worker-model-routing.js'; import { isLiveWorkstreamSlice } from './runtime/workstreams/workstream-task-contract.js';
 import { fileURLToPath } from 'node:url';
 import { startBackgroundJobs } from './runtime/background-jobs.js';
@@ -144,7 +145,7 @@ async function bootstrap(): Promise<void> {
       senderIdentity: selector => emailService.senderIdentity(selector), mailMandates: storage.mailMandates, recordChatNotice, resolveWorkId,
       checkMemoryConstraint: i => localPolicy.checkAction(i),
       isTaskPlanActive: (task): boolean => task.kind === 'workstream-step'
-        ? isLiveWorkstreamSlice(task, workstreams.getWorkContext(parseWorkstreamScopeSlug(task.scopeId) ?? ''))
+        ? isLiveWorkstreamSlice(task, workstreams.getWorkContext(parseWorkstreamScopeSlug(task.scopeId) ?? '')) && scheduledTaskState(task,{events:storage.events,monitors:storage.monitors})==='active'
         : missions.isActiveTask(task) },
   );
   clearPermissionGrants = () => approvalGate.clearGrants();
@@ -168,7 +169,7 @@ async function bootstrap(): Promise<void> {
       workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, workstreams, memory, tasks, sandbox, skillLoader, evolution, proactive, loginPrompts,
       siteCredentialProbe: createSiteCredentialProbe({ settings, secrets, redact: redactSecrets, getProxyUrl: () => settings.get().network.proxyUrl }),
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller), reportPlatform: (id, step) => taskLane.reportPlatform(id, step),
-      email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions,
+      email: emailService, contextLookup: chatContext, actionGuard, monitorRepo: storage.monitors, subscriptionRepo: storage.subscriptions, onPlanChanged:s=>{taskLane.kick();workstreamRuntime.flushEvents(s);},
       discoveryRepo: storage.discovery, discoveryFeedback: (i, _ctx) => Promise.resolve({ ok: true, ...discovery.recordFeedback({ ...i, scope: 'kith' }) }),
       recordChatNotice, getActiveWorkstreamSlug: () => chatLane.getActiveWorkstreamSlug(), isVerifiedCoordinatorTurn: () => chatLane.isVerifiedCoordinatorTurn(),
       memoryServiceClient: memoryService.client, memoryDelegation: memoryService.delegationManager, resolveWorkId,
@@ -240,7 +241,7 @@ async function bootstrap(): Promise<void> {
   const taskLane: TaskLaneManager = new TaskLaneManager({
     workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks, workerProfiles: storage.workers,
     actionRepo: storage.actions, scheduleRepo: storage.schedule,
-    schedulerControl: storage.schedulerControl, onResume: () => { workstreamRuntime.resumeScheduling(); try { missions.reconcileOnStartup(); } catch {} },
+    scheduledTaskState:task=>scheduledTaskState(task,{events:storage.events,monitors:storage.monitors}), schedulerControl: storage.schedulerControl, onResume: () => { workstreamRuntime.resumeScheduling(); try { missions.reconcileOnStartup(); } catch {} },
     launchProfile: async name => {
       const l = browsers.get(name);
       if (!await l.ensureRunning()) throw new Error('独立浏览器未就绪，请核对档案和本机桥接服务'); return l.cdpUrl;

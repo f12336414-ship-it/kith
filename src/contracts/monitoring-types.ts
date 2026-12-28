@@ -22,6 +22,8 @@ export interface MonitorPlanRecord {
   configJson?: string;
   status: MonitorPlanStatus;
   planRevision?: number;
+  /** Stable execution generation; schedule changes/revocations rotate it, polling and pauses do not. */
+  scheduleGeneration?: string;
   cursor?: string;
   consecutiveFailures: number;
   lastCheckAt?: string;

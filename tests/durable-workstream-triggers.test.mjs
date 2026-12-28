@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {nextMonitorLocalOccurrence,parseMonitorLocalSchedule} from '../dist/contracts/monitor-calendar.js';
 import {commitScheduledOccurrence} from '../dist/runtime/workstreams/scheduled-occurrence.js';
-import {bootP0Harness,withTempWs} from './helpers/p0-harness.mjs';
+import {bootP0Harness,withTempWs,invokeRoute} from './helpers/p0-harness.mjs';
 import {until} from './wait-for.mjs';
 
 const result=summary=>({text:'完成合成任务\n```kith-result\n'+JSON.stringify({status:'completed',summary})+'\n```',stopReason:'end_turn',durationMs:1,toolCalls:0});
@@ -124,6 +124,91 @@ test('Completed scheduled run with pending receipt is never requeued across repe
       e=await h.reopen();
       await until(()=>e.store.events.listBySlug('receipt-clock')[0].status==='verified');
       assert.equal(e.store.events.listBySlug('receipt-clock')[0].taskId,event.taskId);assert.equal(calls.length,1);
+    }finally{await h.close();}
+  });
+});
+
+test('Scheduled execution cannot settle from model URL or another operation scope/task',async()=>{
+  const {scheduledExecutionOp}=await import('../dist/runtime/workstreams/scheduled-evidence.js');
+  const ev={id:'occur',taskId:'task1',targetSlug:'goal'};
+  const receipt={taskId:'task1',status:'done',reportedOutcome:{status:'completed'}};
+  const base={id:'action1',taskId:'task1',scopeId:'ws:goal',platform:'email',account:'sender',actionType:'send',contentHash:'abc',status:'confirmed',externalUrl:'https://example.invalid/model-claim'};
+  assert.equal(scheduledExecutionOp(ev,[{...base,evidenceSource:'model_reported'}],receipt).status,'needs_check');
+  assert.equal(scheduledExecutionOp(ev,[{...base,evidenceSource:'adapter',taskId:'other'}],receipt).status,'needs_check');
+  assert.equal(scheduledExecutionOp(ev,[{...base,evidenceSource:'adapter',scopeId:'ws:other'}],receipt).status,'needs_check');
+  assert.equal(scheduledExecutionOp(ev,[{...base,evidenceSource:'adapter',actionType:''}],receipt).status,'needs_check');
+  assert.equal(scheduledExecutionOp(ev,[{...base,evidenceSource:'adapter'}],receipt).status,'verified');
+  assert.equal(scheduledExecutionOp(ev,[{...base,evidenceSource:'adapter',account:''}],receipt).status,'needs_check');
+  assert.equal(scheduledExecutionOp(ev,[],{...receipt,scopeId:'ws:elsewhere'}).status,'needs_check');
+  assert.equal(scheduledExecutionOp(ev,[],{...receipt,platformIssues:[{status:'failed'}]}).status,'needs_check');
+  assert.equal(scheduledExecutionOp(ev,[],receipt).status,'verified');
+});
+
+test('A queued scheduled TaskRun cannot execute stale objective after editing and reverting plan; pause and resume retain generation',async()=>{
+  await withTempWs(async ws=>{
+    let h;const calls=[];
+    let allow=false;
+    h=bootP0Harness(ws,{
+      admission:()=>allow?'ready':'wait',
+      onPrompt:async({taskId})=>{calls.push(taskId);return result('schedule executed');}
+    });
+    try{
+      const e=h.env;
+      e.workstreams.createWorkstream({slug:'revise',title:'Revise',autonomy:'full',goal:'Synthetic'});
+      let p=createPlan(e,'revise','old-plan','2026-12-28T00:30:00.000Z','old objective');
+      assert.ok(p.scheduleGeneration);
+      assert.equal(await e.runtime.tickMonitors(Date.parse('2026-12-28T00:31:00Z')),1);
+      await until(()=>e.store.events.listBySlug('revise')[0]?.status==='dispatched');
+      const event=e.store.events.listBySlug('revise')[0];
+      assert.equal(e.store.tasks.getById(event.taskId).status,'queued');
+      const routes=e.monitoringRoutes;
+      const owner=(method,path,body)=>invokeRoute(routes,method,path,body,'','synthetic-owner');
+      const path='/api/workstreams/revise/plans';
+      let paused=(await owner('PATCH',path+'/'+p.id,{status:'paused'})).payload.plan;
+      assert.equal(paused.scheduleGeneration,p.scheduleGeneration);
+      allow=true;e.taskLane.kick();await new Promise(r=>setTimeout(r,80));
+      assert.equal(calls.length,0);assert.equal(e.store.tasks.getById(event.taskId).status,'queued');allow=false;
+      let resumed=(await owner('PATCH',path+'/'+p.id,{status:'active'})).payload.plan;
+      assert.equal(resumed.scheduleGeneration,p.scheduleGeneration);
+      let edited=(await owner('POST',path,{...resumed,target:'new objective'})).payload.plan;
+      assert.notEqual(edited.scheduleGeneration,p.scheduleGeneration);
+      let reverted=(await owner('POST',path,{...edited,target:'old objective'})).payload.plan;
+      assert.notEqual(reverted.scheduleGeneration,p.scheduleGeneration);
+      assert.equal(e.store.events.listBySlug('revise')[0].status,'failed');
+      allow=true;e.taskLane.kick();
+      await until(()=>e.store.tasks.getById(event.taskId).status==='cancelled');
+      assert.equal(calls.length,0);
+      await e.runtime.tickMonitors(Date.parse(reverted.nextRunAt));
+      await until(()=>e.store.events.listBySlug('revise').some(row=>row.status==='verified'));
+      assert.equal(calls.length,1);
+    }finally{await h.close();}
+  });
+});
+
+test('Legacy direct scheduled wake is cancelled rather than retroactively authorized; ordinary wake retained',async()=>{
+  const {scheduledTaskState}=await import('../dist/runtime/workstreams/scheduled-task-state.js');
+  const deps={events:{listByTask:()=>[]},monitors:{getPlan:()=>null}};
+  const task={id:'legacy',payloadJson:JSON.stringify({trigger:{source:'wakeup',summary:'[定时计划 旧计划] 执行 旧事项'}})};
+  assert.equal(scheduledTaskState(task,deps),'cancel');
+  assert.equal(scheduledTaskState({...task,payloadJson:JSON.stringify({trigger:{source:'wakeup',summary:'普通日程提醒'}})},deps),'active');
+});
+
+test('Paused unchanged queued schedule runs only after owner resumes, without new occurrence',async()=>{
+  await withTempWs(async ws=>{
+    let h;let allow=false;const calls=[];
+    h=bootP0Harness(ws,{admission:()=>allow?'ready':'wait',onPrompt:async({taskId})=>{calls.push(taskId);return result('resumed once');}});
+    try{
+      const e=h.env;e.workstreams.createWorkstream({slug:'pause-clock',title:'Pause clock',autonomy:'full',goal:'Synthetic'});
+      const p=createPlan(e,'pause-clock','pause-plan','2026-12-28T00:30:00.000Z','unchanged objective');
+      await e.runtime.tickMonitors(Date.parse('2026-12-28T00:31:00Z'));
+      await until(()=>e.store.events.listBySlug('pause-clock')[0]?.status==='dispatched');
+      const taskId=e.store.events.listBySlug('pause-clock')[0].taskId;
+      const edit=status=>invokeRoute(e.monitoringRoutes,'PATCH','/api/workstreams/pause-clock/plans/'+p.id,{status},'','synthetic-owner');
+      assert.equal((await edit('paused')).payload.plan.scheduleGeneration,p.scheduleGeneration);
+      allow=true;e.taskLane.kick();await new Promise(r=>setTimeout(r,80));assert.equal(calls.length,0);
+      assert.equal((await edit('active')).payload.plan.scheduleGeneration,p.scheduleGeneration);
+      await until(()=>e.store.events.listBySlug('pause-clock')[0]?.status==='verified');
+      assert.deepEqual(calls,[taskId]);assert.equal(e.store.events.listBySlug('pause-clock').length,1);
     }finally{await h.close();}
   });
 });

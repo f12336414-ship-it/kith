@@ -188,6 +188,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       proactive: noopProactive,
       loginPrompts: noopLogin,
       memoryServiceClient: memoryWiring.client,
+      memoryDelegation: memoryWiring.delegationManager,
       resolveWorkId,
       getActiveTurnMessageId: () => chatLane.getActiveTurnMessageId(),
       isMemoryServiceEnabled: () => memoryWiring.enabled,
@@ -208,10 +209,11 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     await mcpServer.start();
 
     const promptsSeen = [];
+    let liveChatLineage;
     chatLane = new ChatLane({
       chatRoDir,
       workspaceDir: wsDir,
-      engine: makeFakeEngine(promptsSeen),
+      engine: makeFakeEngine(promptsSeen, text=>{liveChatLineage=chatLane.getActiveTurnMemoryLineage();return `ack:${text.slice(0,40)}`;}),
       capabilityServer: mcpServer,
       memory,
       tasks: taskStore,
@@ -221,6 +223,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
       eventBus: bus,
       baseCapabilities: toCapabilityDescriptors(specs),
       memoryRecall: memoryWiring.recallBridge,
+      memoryDelegation: memoryWiring.delegationManager,
       resolveWorkId,
     });
 
@@ -248,6 +251,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     const chatRes = await chatLane.sendMessage('把上周 X 调研里那张图用到 CSDN 草稿里，标出原始出处，先别发', { scopeId: 'main' });
     const storedUserMsg = storage.messages.getById(chatRes.messageId);
     assert.ok(storedUserMsg?.turnId, 'chat turn should persist turnId on user message');
+    assert.ok(liveChatLineage, 'real Main chat lease must anchor dispatched task lineage');
     const mainMsgs = storage.messages.listRecent(10, 'main');
     const assistantMsg = mainMsgs.find((m) => m.role === 'assistant' && m.turnId === storedUserMsg.turnId);
     assert.ok(assistantMsg, 'assistant reply should share turnId with user message');
@@ -290,14 +294,29 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     });
     await memoryWiring.syncNow();
 
-    // Cross-work & main-scope isolation: CSDN cannot read X's report or main private chat, nor mutate/reflect.
-    const csdnRecall = await toolHandlers.memoryRecall({ query: 'X 调研 报告', workHint: 'work_x_ops' }, { lane: 'task', taskId: dispatched.task.id });
+    // Completed task has no active delegation and must not use a static fallback.
+    await assert.rejects(() => toolHandlers.memoryRecall({ query: 'X 调研' }, { lane:'task',taskId:dispatched.task.id }), /Forbidden: task has no active delegated memory grant/);
+
+    // Real, independently running CSDN task with the daemon-issued, work-scoped memory grant.
+    const csdnTask = taskStore.dispatchTask({ kind:'research',title:'CSDN evidence check',scopeId:'ws:csdn-ops',payload:{project:'csdn-ops'},sideEffect:false },
+      undefined,{origin:'user_chat',originMessageId:chatRes.messageId,memoryLineage:liveChatLineage}).task;
+    assert.equal(storage.tasks.claim(csdnTask),true);
+    const acquireMemoryLease=async(task,workId)=>{
+      const lineage=task.capabilityCeiling?.memoryLineage ?? task.memoryLineage;
+      assert.ok(lineage,'task must have trusted persisted memory lineage');
+      const lease=await memoryWiring.delegationManager.forkForWorkerTask({taskId:task.id,scopeId:task.scopeId,workId,
+        originKind:task.originKind,parentContextId:lineage.contextId,parentInvocationId:lineage.invocationId,capabilityCeiling:task.capabilityCeiling});
+      assert.equal(lease.active,true,lease.reason);return lease;
+    };
+    const csdnLease=await acquireMemoryLease(csdnTask,'work_csdn_ops');
+    const csdnCtx={lane:'task',taskId:csdnTask.id};
+    const csdnRecall = await toolHandlers.memoryRecall({ query: 'X 调研 报告', workHint: 'work_x_ops' }, csdnCtx);
     assert.equal(csdnRecall.items.some((i) => i.text.includes('https://x.example/post/42')), false);
-    const csdnMainLeak = await toolHandlers.memoryRecall({ query: '把上周 X 调研里那张图' }, { lane: 'task', taskId: dispatched.task.id });
+    const csdnMainLeak = await toolHandlers.memoryRecall({ query: '把上周 X 调研里那张图' }, csdnCtx);
     assert.equal(csdnMainLeak.items.length, 0);
-    await assert.rejects(() => toolHandlers.memoryCorrect({ memoryId: 'm_x', expectedRevision: 1, value: 'bad' }, { lane: 'task', taskId: dispatched.task.id }), /Forbidden/i);
-    await assert.rejects(() => toolHandlers.memoryForget({ targetKind: 'memory', targetId: 'm_x', operationId: 'op_bad' }, { lane: 'task', taskId: dispatched.task.id }), /Forbidden/i);
-    await assert.rejects(() => toolHandlers.memoryReflect({ query: 'X 调研' }, { lane: 'task', taskId: dispatched.task.id }), /Forbidden/i);
+    await assert.rejects(() => toolHandlers.memoryCorrect({ memoryId: 'm_x', expectedRevision: 1, value: 'bad' }, csdnCtx), /Forbidden/i);
+    await assert.rejects(() => toolHandlers.memoryForget({ targetKind: 'memory', targetId: 'm_x', operationId: 'op_bad' }, csdnCtx), /Forbidden/i);
+    await assert.rejects(() => toolHandlers.memoryReflect({ query: 'X 调研' }, csdnCtx), /Forbidden/i);
 
     const discTask = taskStore.dispatchTask({ kind: 'research', title: 'Discovery', scopeId: 'ws:discovery', payload: {} }, undefined, { origin: 'discovery', readOnly: true, denyPlatformWrites: true, allowDiscoveryReadOnly: true });
     await assert.rejects(() => toolHandlers.memoryRecall({ query: 'X 调研' }, { lane: 'task', taskId: discTask.task.id }), /Forbidden/i);
@@ -311,17 +330,20 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     assert.ok(unifiedSearch.memories.some((m) => m.snippet.includes('https://x.example/post/42')));
 
     // Long-term core writes refuse via kith_memory_save while short-term inbox/project/lesson stay allowed.
-    await assert.rejects(() => toolHandlers.memorySave({ target: 'core', content: 'legacy' }, { lane: 'task', taskId: dispatched.task.id }), /kith_memory_correct/);
-    const inboxRes = await toolHandlers.memorySave({ target: 'inbox', content: 'short-term draft note' }, { lane: 'task', taskId: dispatched.task.id });
+    await assert.rejects(() => toolHandlers.memorySave({ target: 'core', content: 'legacy' }, csdnCtx), /kith_memory_correct/);
+    const inboxRes = await toolHandlers.memorySave({ target: 'inbox', content: 'short-term draft note' }, csdnCtx);
     assert.equal(inboxRes.ok, true);
+    await csdnLease.release();
+    storage.tasks.finish({taskId:csdnTask.id,status:'done',summary:'Scoped evidence check finished',finishedAt:new Date().toISOString()});
 
     // 2. kith_memory_correct & kith_memory_forget via KithMcpServer + TaskApprovalGate (on an active task).
     const mutTask = taskStore.dispatchTask(
       { kind: 'memory-maintenance', title: '修订/遗忘记忆', scopeId: 'main', payload: {} },
       undefined,
-      { origin: 'user_chat', originMessageId: chatRes.messageId },
+      { origin: 'user_chat', originMessageId: chatRes.messageId,memoryLineage:liveChatLineage },
     );
     assert.equal(storage.tasks.claim(mutTask.task), true);
+    const mutLease=await acquireMemoryLease(mutTask.task);
     const activeMap = new Map([[mutTask.task.id, {
       task: { ...mutTask.task, status: 'running' },
       resourceKeys: [],
@@ -401,6 +423,7 @@ test('full-stack closed-loop E2E: daemon + Kith v20 + MCP + TaskApprovalGate + C
     unsubForget();
     assert.ok(forgetAppr && forgetAppr.toolName === 'kith_memory_forget');
     assert.ok(forgetRpc.result?.content?.[0]?.text);
+    await mutLease.release();
     assert.ok(fs.existsSync(tombstoneBackupPath) && fs.readFileSync(tombstoneBackupPath, 'utf8').trim().length > 0);
     await memoryWiring.syncNow();
     assert.ok(remoteChangesSeen.some((c) => c.operation === 'memory_deleted'));

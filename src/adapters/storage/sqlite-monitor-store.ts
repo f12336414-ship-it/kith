@@ -34,6 +34,7 @@ function mapPlanRow(row: Record<string, unknown>): MonitorPlanRecord {
     configJson: typeof row.config_json === 'string' ? row.config_json : undefined,
     status: String(row.status) as MonitorPlanStatus,
     planRevision: Number(row.plan_revision ?? 1),
+    scheduleGeneration: typeof row.schedule_generation === 'string' ? row.schedule_generation : undefined,
     cursor: typeof row.cursor === 'string' ? row.cursor : undefined,
     consecutiveFailures: Number(row.consecutive_failures ?? 0),
     lastCheckAt: typeof row.last_check_at === 'string' ? row.last_check_at : undefined,

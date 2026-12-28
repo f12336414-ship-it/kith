@@ -13,13 +13,13 @@ export function triggerPlanLabel(p){
   if(p.kind==='builtin_email')return `邮件巡检 · 每 ${minutes(p.intervalSec)} 分钟`;
   return `已有监控 · 每 ${minutes(p.intervalSec)} 分钟`;
 }
-function rows(plans,subs,editable){
+function rows(plans,subs,editable,goalActive){
   return (plans.map(p=>`<li class="goal-trigger-row"><strong>${esc(p.name)}</strong>
     <span>${esc(triggerPlanLabel(p))} · ${esc(stateText[p.status]||'状态未知')}</span>
     <small>下次记录：${esc(dateText(p.nextRunAt))}</small>
     ${p.lastError?`<p class="goal-error">${esc(p.lastError)}</p>`:''}
     ${editable&&['scheduled_task','builtin_email'].includes(p.kind)?`<div class="row-actions">
-      <button type="button" class="btn btn-sm" data-trigger-run="${esc(p.id)}">${p.kind==='builtin_email'?'立即检查邮件':'立即请求推进'}</button>
+      <button type="button" class="btn btn-sm" data-trigger-run="${esc(p.id)}" ${!goalActive||['paused','disabled'].includes(p.status)?'disabled':''}>${p.kind==='builtin_email'?'立即检查邮件':'立即请求推进'}</button>
       <button type="button" class="btn btn-sm" data-trigger-toggle="${esc(p.id)}" data-trigger-state="${esc(p.status)}">${['paused','disabled'].includes(p.status)?'启用':'暂停'}</button>
       <button type="button" class="btn btn-sm" data-trigger-delete="${esc(p.id)}">移除触发</button></div>`:''}</li>`).join(''))
     +subs.map(p=>`<li class="goal-trigger-row"><strong>事件订阅 · ${esc(eventTypes[p.eventType]||p.eventType)}</strong>
@@ -44,7 +44,7 @@ export function createGoalTriggerUi({api,showToast,onChanged}){
       if(!Array.isArray(r.plans)||!Array.isArray(r.subscriptions))throw new Error('触发数据格式无效');
       const editable=['active','paused'].includes(g.status);
       body.innerHTML=`<p>触发条件属于这个长期目标。到达时间或收到实际事件后，由 Kith 协调并分配 Worker。</p>
-        ${r.plans.length||r.subscriptions.length?`<ul class="goal-trigger-list">${rows(r.plans,r.subscriptions,editable)}</ul>`:'<p class="muted">尚无已登记的触发条件。</p>'}
+        ${r.plans.length||r.subscriptions.length?`<ul class="goal-trigger-list">${rows(r.plans,r.subscriptions,editable,g.status==='active')}</ul>`:'<p class="muted">尚无已登记的触发条件。</p>'}
         ${editable?'<button type="button" class="btn btn-sm btn-primary" data-add-trigger>＋ 新增触发条件</button>':''}`;
       body.onclick=async e=>{
         const b=e.target instanceof Element?e.target.closest('button'):null;

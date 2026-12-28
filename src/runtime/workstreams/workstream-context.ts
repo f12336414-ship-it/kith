@@ -44,6 +44,7 @@ export interface StepContextDeps {
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
   scheduleRepo?: Pick<WorkstreamScheduleRepo, 'getCircuit'>;
   schedulerControl?: SchedulerControlRepo;
+  scheduledTaskState?: (task:TaskRecord)=>'active'|'defer'|'cancel';
   memory: Pick<ProjectMemoryPort, 'readCore'>;
   messageRepo?: Pick<MessageRepo, 'listRecent' | 'getScopeContext'>;
   memoryRecall?: unknown;
@@ -80,6 +81,9 @@ export function prepareTask(task: TaskRecord, deps: StepContextDeps): TaskRecord
   if (!ws || ws.status === 'done' || ws.status === 'archived') return 'cancel';
   const payload = JSON.parse(task.payloadJson);
   if (payload.project !== slug) return 'cancel';
+  const scheduled=deps.scheduledTaskState?.(task);
+  if(scheduled==='defer'||scheduled==='cancel')return scheduled;
+  if(!scheduled&&Array.isArray(payload.trigger?.data?.events)&&payload.trigger.data.events.some((e:{source?:string})=>e?.source==='scheduled_task'))return 'cancel';
   const slice = executionSlice(payload);
   if (payload.executionSlice && (!slice || slice.goalId !== task.scopeId ||
       (payload.recoveryMode !== 'reconcile_readonly' && slice.planBodyRevision && slice.planBodyRevision !== ws.bodyRevision))) return 'cancel';

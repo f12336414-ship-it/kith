@@ -184,6 +184,7 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       monitors: d.storage.monitors, subscriptions: d.storage.subscriptions, events: d.storage.events,
       getDetail: (s) => d.workstreams.getWorkstreamDetail(s), runPlanNow: (id) => d.workstreamRuntime.runMonitorPlanNow(id),
       onEventRequeued: (s) => d.workstreamRuntime.flushEvents(s),
+      onPlanChanged:s=>{d.taskLane.kick();d.workstreamRuntime.flushEvents(s);},
     }),
     createDiscoveryRoutes({
       getSettings: () => d.discovery.getSettings(),

@@ -1,3 +1,4 @@
+import { scheduledOccurrenceState } from './scheduled-task-state.js';
 import type {
   EventInboxRecord,
   EventInboxRepo,
@@ -134,9 +135,7 @@ export class EventRouter {
 
   private canDispatch(event: EventInboxRecord): boolean {
     if(event.source!=='scheduled_task') return true;
-    if(!event.planId) return false;
-    const plan=this.deps.monitors?.getPlan(event.planId);
-    return !!plan && plan.slug===event.targetSlug && ['active','error'].includes(plan.status);
+    return !!this.deps.monitors && scheduledOccurrenceState(event,this.deps.monitors)==='active';
   }
 
   flushWorkstream(slug: string): boolean {

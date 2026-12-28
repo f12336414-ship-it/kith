@@ -23,7 +23,7 @@ export function commitScheduledOccurrence(deps: OccurrenceDeps, plan: MonitorPla
     source:'scheduled_task',sourceAccount:plan.id,eventType:plan.eventType || 'schedule.due',
     rawEventId:occurrenceId,businessKey:'schedule:'+occurrenceId,targetSlug:plan.slug,planId:plan.id,
     platform:plan.platform,priority:plan.priority,requiredOutcome:'scheduled_execution',title:plan.name,summary,
-    payload:{occurrenceId,dueAt,manual,objective:plan.target,planRevision:plan.planRevision??1},
+    payload:{occurrenceId,dueAt,manual,objective:plan.target,planRevision:plan.planRevision??1,scheduleGeneration:plan.scheduleGeneration},
   };
   const committed=deps.monitors.commitPoll({
     planId:plan.id,expectedRevision:plan.planRevision??1,expectedNextRunAt:plan.nextRunAt,

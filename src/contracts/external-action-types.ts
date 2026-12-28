@@ -29,6 +29,12 @@ export function isTrustedVerificationEvidence(action: Pick<ExternalActionRecord,
     && (action.evidenceSource === 'adapter' || action.evidenceSource === 'verified_readonly' || action.evidenceSource === 'user_reconcile');
 }
 
+/** Immutable operation identity must belong to the exact durable attempt and scope. */
+export function isBoundExternalAction(owner:{id:string;scopeId?:string}|null,action:Pick<ExternalActionRecord,'id'|'taskId'|'scopeId'|'platform'|'account'|'actionType'|'contentHash'>):boolean {
+  return !!owner?.scopeId && !!action && action.taskId===owner.id && action.scopeId===owner.scopeId
+    && [action.id,action.platform,action.account,action.actionType,action.contentHash].every(v=>typeof v==='string' && !!v.trim());
+}
+
 export interface ExternalActionReserveInput {
   platform: string;
   account: string;
