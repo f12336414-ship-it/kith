@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { applyMailMandate, type MailGateServices } from './mail-approval.js';
 import {
   ApprovalConfigError, DEFAULT_APPROVALS, type ApprovalPolicy, type PermissionJournal,
 } from '../../contracts/permissions.js';
@@ -10,14 +11,13 @@ import { canReuse, targetKey } from './permission-match.js';
 import type { ActionLookup } from './permission-target.js';
 import { restrictAutonomy } from '../workstreams/workstream-context.js';
 
-export interface PermissionServices {
+export interface PermissionServices extends MailGateServices {
   getPolicy?: () => ApprovalPolicy | undefined;
   savePolicy?: (policy: ApprovalPolicy) => void;
   journal?: PermissionJournal;
   lookup?: ActionLookup;
   autonomy?: (scope: string) => string | undefined;
   workstreamStatus?: (scope: string) => string | undefined;
-  senderIdentity?: (selector?: string) => { id: string; email: string };
   recordChatNotice?: (scope: string, text: string) => void;
   resolveWorkId?: (slug: string) => string | undefined;
   checkMemoryConstraint?: (input: MemoryConstraintCheckInput) => MemoryConstraintCheckResult | null;
@@ -62,7 +62,7 @@ export class PermissionSession {
     else this.grants.clear();
   }
 
-  evaluate(task: TaskRecord, req: PermissionRequest, ctx: PermissionContext) {
+  evaluate(task: TaskRecord, req: PermissionRequest, ctx: PermissionContext, excludeMailReservation?: string) {
     const policy = this.policy();
     const limits = taskLimits(task, this.services.autonomy, this.services.workstreamStatus);
     let allowedReadRoots = ctx.allowedReadRoots;
@@ -74,6 +74,7 @@ export class PermissionSession {
       allowedReadRoots = baseRoots;
     }
     let v = decideTaskPermission(req, { ...ctx, ...limits, allowedReadRoots, lookup: this.services.lookup, policy });
+    v = applyMailMandate(v, task.id, req, this.services.mailMandates, excludeMailReservation);
     if (v.decision === 'ask' && canReuse(v.facts, v.rule)) {
       const value = this.grants.get(task.id)?.get(targetKey(v.facts) + v.rule);
       if (value && value === stableJson(policy)) v = { ...v, decision: 'allow' as const, reason: null, source: '本任务授权' };

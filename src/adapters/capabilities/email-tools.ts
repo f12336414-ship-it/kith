@@ -62,7 +62,7 @@ export function createEmailToolSpecs(handlers: InternalToolHandlers, defineTool:
     specs.push(
       defineTool(
         'kith_send_email',
-        'Send an email through a bound SMTP mailbox (side-effecting external communication; Task Lane only with human confirmation).',
+        'Send an email through a bound SMTP mailbox (side-effecting external communication; Task Lane; matched mail.send mandate or exact one-time user confirmation).',
         {
           account: { type: 'string', optional: true, description: 'Sender mailbox ID, email address, or label (omit for default)' },
           to: { type: 'string_array', min: 1, description: 'Recipient email addresses' },

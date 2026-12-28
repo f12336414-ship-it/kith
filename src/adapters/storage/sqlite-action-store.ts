@@ -8,6 +8,11 @@ import type {
   ExternalActionStatus,
 } from '../../contracts/ports.js';
 
+const ACTION_ROWS = `SELECT external_actions.*, (SELECT CASE external_actions.status
+  WHEN 'reserved' THEN CASE WHEN r.started_at IS NULL THEN 'reserved' ELSE 'sending' END
+  WHEN 'uncertain' THEN 'unknown' ELSE external_actions.status END FROM mail_reservations r
+  WHERE r.action_id=external_actions.id) AS dispatch_phase FROM external_actions`;
+
 function mapActionRow(row: Record<string, unknown>): ExternalActionRecord {
   return {
     id: String(row.id),
@@ -23,6 +28,7 @@ function mapActionRow(row: Record<string, unknown>): ExternalActionRecord {
     publishIntentId: typeof row.publish_intent_id === 'string' ? row.publish_intent_id : undefined,
     evidenceSource: typeof row.evidence_source === 'string' ? row.evidence_source : undefined,
     status: String(row.status) as ExternalActionStatus,
+    ...(typeof row.dispatch_phase === 'string' ? { dispatchPhase: row.dispatch_phase as ExternalActionRecord['dispatchPhase'] } : {}),
     externalId: typeof row.external_id === 'string' ? row.external_id : undefined,
     externalUrl: typeof row.external_url === 'string' ? row.external_url : undefined,
     note: typeof row.note === 'string' ? row.note : undefined,
@@ -46,7 +52,8 @@ export class SqliteActionStore implements ExternalActionRepo {
   constructor(private readonly db: DatabaseSync) {}
 
   reserve(
-    entry: Omit<ExternalActionRecord, 'status' | 'externalId' | 'externalUrl' | 'note' | 'createdAt' | 'updatedAt'>
+    entry: Omit<ExternalActionRecord, 'status' | 'externalId' | 'externalUrl' | 'note' | 'createdAt' | 'updatedAt'>,
+    recordInTx?: (actionId: string) => void,
   ): ExternalActionReserveResult {
     const now = new Date().toISOString();
     const findStmt = this.db.prepare(
@@ -108,6 +115,7 @@ export class SqliteActionStore implements ExternalActionRepo {
         now,
         now
       );
+      recordInTx?.(entry.id);
       this.db.exec('COMMIT;');
       return { allowed: true, actionId: entry.id, status: 'reserved' };
     } catch (err) {
@@ -124,6 +132,7 @@ export class SqliteActionStore implements ExternalActionRepo {
   ): ExternalActionRecord | null {
     const previous = this.getById(input.actionId);
     if (!previous || previous.scopeId !== owner.scopeId || !owner.taskId) return null;
+    if (previous.platform === 'email' && previous.actionType === 'send' && !['adapter','user_reconcile','verified_readonly'].includes(evidenceSource ?? '')) return null;
     if (expected === 'reserved' && previous.taskId !== owner.taskId) return null;
     if (previous.status === 'confirmed' && input.status === 'confirmed' && previous.taskId === owner.taskId &&
         (!input.externalId || input.externalId === previous.externalId) &&
@@ -152,7 +161,7 @@ export class SqliteActionStore implements ExternalActionRepo {
   }
 
   getById(actionId: string): ExternalActionRecord | null {
-    const row = this.db.prepare('SELECT * FROM external_actions WHERE id = ?').get(actionId) as Record<string, unknown> | undefined;
+    const row = this.db.prepare(`${ACTION_ROWS} WHERE id = ?`).get(actionId) as Record<string, unknown> | undefined;
     return row ? mapActionRow(row) : null;
   }
 
@@ -187,14 +196,14 @@ export class SqliteActionStore implements ExternalActionRepo {
     const limit = Math.min(100, Math.max(1, query.limit ?? 30));
     params.push(limit);
     return this.db
-      .prepare(`SELECT * FROM external_actions ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
+      .prepare(`${ACTION_ROWS} ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
       .all(...params)
       .map((r) => mapActionRow(r as Record<string, unknown>));
   }
 
   listByTask(taskId: string): ExternalActionRecord[] {
     return this.db
-      .prepare(`SELECT * FROM external_actions WHERE task_id = ? ORDER BY created_at ASC, rowid ASC`)
+      .prepare(`${ACTION_ROWS} WHERE task_id = ? ORDER BY created_at ASC, rowid ASC`)
       .all(taskId)
       .map((r) => mapActionRow(r as Record<string, unknown>));
   }
@@ -211,6 +220,9 @@ export class SqliteActionStore implements ExternalActionRepo {
     const now = new Date().toISOString();
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      // A reserved-but-not-dispatched controlled email provably never crossed the SMTP boundary.
+      this.db.prepare(`UPDATE external_actions SET status='failed_safe', evidence_source='adapter', note='Mail not committed to SMTP', updated_at=? ${whereSql}
+        AND EXISTS (SELECT 1 FROM mail_reservations r WHERE r.action_id=external_actions.id AND r.started_at IS NULL)`).run(now, ...params);
       const rows = this.db.prepare(`SELECT * FROM external_actions ${whereSql}`).all(...params) as Array<Record<string, unknown>>;
       if (rows.length === 0) {
         this.db.exec('COMMIT;');

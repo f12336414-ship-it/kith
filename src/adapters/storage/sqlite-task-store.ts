@@ -4,6 +4,7 @@ import type { TaskRepo } from '../../contracts/ports.js';
 import type { TaskRecord, TaskStatus, TaskReceipt, TaskHumanCheckReason } from '../../contracts/types.js';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import { mapTaskRow } from './sqlite-schema.js';
+import { sliceMailGrantInTx } from './sqlite-mail-mandates.js';
 import { enqueueTaskOutboxInTx } from './sqlite-memory-outbox.js';
 
 export const SELECT_TASKS = `SELECT *, EXISTS (
@@ -40,6 +41,7 @@ export function createTaskInTx(db: DatabaseSync, task: TaskRecord, workspaceDir?
     }
   }
   insertTaskRowInTx(db, task);
+  sliceMailGrantInTx(db, task);
   enqueueTaskOutboxInTx(db, task, 'created', { workspaceDir, occurredAt: task.createdAt });
   if (cleanSlug) {
     db.prepare('INSERT INTO workstream_runs (workstream_slug, task_id, created_at) VALUES (?, ?, ?)').run(cleanSlug, task.id, task.createdAt);

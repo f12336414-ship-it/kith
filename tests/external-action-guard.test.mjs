@@ -18,6 +18,8 @@ import {
   decideTaskPermission,
   isL0ChatPermissionAllowed,
 } from '../dist/runtime/permissions/permission-policy.js';
+import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
+import { ResourceLockManager } from '../dist/runtime/tasks/resource-lock.js';
 import { TaskStoreService } from '../dist/runtime/tasks/task-store-service.js';
 
 function withTempDir(fn) {
@@ -158,7 +160,7 @@ test('kith_send_email hard-enforces ExternalActionGuard, L0 isolates action tool
     const mem = new MemoryService(ws, storage.memory, bus, false);
     mem.init();
     const tasks = new TaskStoreService(storage.tasks, bus, undefined, storage.workstreams);
-    const guard = new ExternalActionGuard({ repo: storage.actions, eventBus: bus });
+    const guard = new ExternalActionGuard({ repo: storage.actions, mailMandates: storage.mailMandates, eventBus: bus });
     guard.start();
 
     let smtpCalls = 0;
@@ -171,11 +173,19 @@ test('kith_send_email hard-enforces ExternalActionGuard, L0 isolates action tool
       sendEmail: async (input) => {
         smtpCalls += 1;
         if (shouldFailTransport) throw new Error('SMTP connection reset');
-        return { messageId: `msg_${smtpCalls}`, account: input.account || 'u@163.com', to: input.to, accepted: input.to };
+        return { ok: true, messageId: `msg_${smtpCalls}`, accountId: input.account, from: 'u@163.com', to: input.to, accepted: input.to, rejected: [] };
       },
       testAccount: async () => { throw new Error('unused'); },
     };
 
+    const m = storage.mailMandates.issue({ scopeId: 'main', accountId: 'acc1', sender: 'u@163.com', recipients: ['boss@example.com'],
+      weekdays: [1,2,3,4,5,6,7], startMinute: 0, endMinute: 1440, timeZone: 'UTC', dailyLimit: 10, expiresAt: new Date(Date.now()+86400000).toISOString() }, 'owner:integration');
+    const task = tasks.dispatchTask({ kind: 'ops', title: 'Email guard test', payload: { mailRequest: { mandateId: m.id, recipients: m.recipients } } }).task;
+    storage.tasks.claim(task);
+    const gate = new TaskApprovalGate(storage.tasks, storage.approvals, new ResourceLockManager(storage.locks), {notify: async()=>{}},
+      bus, ws, undefined, { senderIdentity: fakeEmail.senderIdentity, mailMandates: storage.mailMandates });
+    const active = {task,traceEvents:[],resourceKeys:[],signal:new AbortController().signal,onLocksReleased(){}};
+    gate.bindActiveTaskLookup(id=>id===task.id?active:undefined);
     const specs = createInternalToolSpecs(
       createInternalToolHandlers({
         workspaceDir: ws,
@@ -189,7 +199,7 @@ test('kith_send_email hard-enforces ExternalActionGuard, L0 isolates action tool
         loginPrompts: { request: async () => { throw new Error('unused'); } },
         email: fakeEmail,
         actionGuard: guard,
-        authorizeToolCall: async () => ({ approved: true }),
+        authorizeToolCall: gate.authorizeToolCall.bind(gate),
       })
     );
 
@@ -197,7 +207,6 @@ test('kith_send_email hard-enforces ExternalActionGuard, L0 isolates action tool
     await mcp.start();
 
     try {
-      const task = tasks.dispatchTask({ kind: 'ops', title: 'Email guard test', payload: {} }).task;
       const taskCfg = mcp.getMcpServerConfig('task', { taskId: task.id });
       const chatCfg = mcp.getMcpServerConfig('chat');
 
@@ -254,6 +263,7 @@ test('kith_send_email hard-enforces ExternalActionGuard, L0 isolates action tool
       await taskClient.close();
     } finally {
       await mcp.stop();
+      gate.dispose();
       guard.dispose();
       storage.close();
     }

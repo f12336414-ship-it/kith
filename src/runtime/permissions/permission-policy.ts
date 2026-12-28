@@ -154,7 +154,7 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     if (deniedReason) return decide('protected', deniedReason, tool);
     if (tool === 'kith_action_reserve') {
       category = reserveRule(raw?.actionType);
-      if (target.platform === 'email') category = 'mail';
+      if (target.platform === 'email') return decide('protected', '邮件占位由受控发信适配器管理', tool);
     }
     if (tool === 'kith_action_reconcile') {
       if (ctx.lookup && !target.platform) return decide('protected', '回执不存在或不属于当前工位');

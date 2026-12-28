@@ -11,6 +11,8 @@ import type {
   ExternalActionReserveResult,
   NotifierPort,
 } from '../../contracts/ports.js';
+import { mailAddress, mailAddressList, type MailMandateStore, type MailSendPermit } from '../../contracts/mail-mandates.js';
+import { buildMailAction } from '../permissions/mail-intent.js';
 import { redactSecrets } from '../../kernel/dlp.js';
 
 function isValidPublicHttpUrl(raw?: string): boolean {
@@ -62,6 +64,7 @@ export function computeExternalActionHash(input: ExternalActionReserveInput): st
 
 export interface ExternalActionGuardDeps {
   repo: ExternalActionRepo;
+  mailMandates?: MailMandateStore;
   eventBus: EventBusPort;
   notifier?: NotifierPort;
 }
@@ -141,8 +144,9 @@ export class ExternalActionGuard {
     return updated;
   }
 
-  reserve(input: ExternalActionReserveInput): ExternalActionReserveResult {
+  reserve(input: ExternalActionReserveInput, recordInTx?: (id: string) => void): ExternalActionReserveResult {
     const platform = input.platform.trim().toLowerCase();
+    if (platform === 'email' && !recordInTx) throw new Error('Email reservations belong to the SMTP adapter');
     const account = input.account.trim().toLowerCase();
     const actionType = normalizeExternalActionType(input.actionType);
     if (!platform || !account || !actionType || !input.content.trim()) {
@@ -163,7 +167,7 @@ export class ExternalActionGuard {
       targetHint: input.targetHint ? redactSecrets(input.targetHint.trim()).slice(0, 200) : undefined,
       targetKey,
       publishIntentId,
-    });
+    }, recordInTx);
   }
 
   finish(
@@ -213,15 +217,21 @@ export class ExternalActionGuard {
     input: EmailSendInput,
     taskId: string,
     scopeId: string,
-    sendFn: () => Promise<EmailSendResult>
+    sendFn: (input: EmailSendInput) => Promise<EmailSendResult>,
+    identity: {id: string; email: string}, permit?: MailSendPermit,
   ): Promise<EmailSendResult> {
+    const store = this.deps.mailMandates;
+    if (!store || !permit || permit.taskId !== taskId) throw new Error('Authenticated mail approval required');
+    const normalized = buildMailAction(input, identity);
+    const { intent } = normalized;
+    input = normalized.input;
     const addresses = (list: string[] = []) => [...new Set(list.map(s => s.trim().toLowerCase()))].sort();
     const recipients = addresses(input.to).join(',');
     const owner = { taskId, scopeId };
     const envelope = JSON.stringify([addresses(input.cc), addresses(input.bcc), input.replyTo?.trim().toLowerCase() ?? '']);
     const resv = this.reserve({
       platform: 'email',
-      account: (input.account || 'default').trim().toLowerCase(),
+      account: intent.sender,
       actionType: 'send',
       targetHint: recipients,
       title: input.subject,
@@ -229,19 +239,30 @@ export class ExternalActionGuard {
       content: `${input.text}\n${input.html ?? ''}`,
       taskId,
       scopeId,
-    });
+    }, id => store.recordReservation(id, intent, permit));
     if (!resv.allowed || !resv.actionId) {
       throw new Error(`Duplicate or uncertain email blocked (${resv.status}): ${resv.reason || 'check kith_action_list'}`);
     }
-    let sent: EmailSendResult;
     try {
-      sent = await sendFn();
+      store.commitToSend(resv.actionId, intent, permit);
+    } catch (err) {
+      this.finish({ actionId: resv.actionId, status: 'failed_safe', note: 'SMTP not started' }, owner, 'reserved', 'adapter');
+      throw err;
+    }
+    let sent: EmailSendResult;
+    let complete = false;
+    try {
+      sent = await sendFn(input);
+      const envelope = [...new Set([...input.to, ...(input.cc ?? []), ...(input.bcc ?? [])])].sort();
+      const accepted = mailAddressList(sent.accepted, 0);
+      complete = sent.ok && sent.accountId === identity.id && mailAddress(sent.from) === intent.sender && Boolean(sent.messageId) &&
+        Array.isArray(sent.rejected) && !sent.rejected.length && JSON.stringify(accepted) === JSON.stringify(envelope);
     } catch (err) {
       // SMTP errors may arrive after server acceptance. Never infer safe replay from error text.
       this.finish({ actionId: resv.actionId, status: 'uncertain', note: 'SMTP 未能核实发送结果' }, owner, 'reserved', 'adapter');
       throw err;
     }
-    const status = sent.rejected?.length ? 'uncertain' : 'confirmed';
+    const status = complete ? 'confirmed' : 'uncertain';
     const result = this.finish({ actionId: resv.actionId, status, externalId: sent.messageId, note: 'SMTP ' + status }, owner, 'reserved', 'adapter');
     if (!result.updated || status === 'uncertain') throw new Error('发送结果待核实，请勿重发');
     return sent;

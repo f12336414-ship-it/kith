@@ -9,7 +9,7 @@ const SCHEMA_KEYS: Partial<Record<string, readonly string[]>> = {
   kith_action_reconcile: ['actionId', 'status', 'note', 'externalId', 'externalUrl'],
   kith_sandbox_exec: ['workDir', 'command', 'timeoutMs', 'allowNetwork', 'runtime'],
   kith_sandbox_provision: ['profile', 'setAsDefault'],
-  kith_send_email: ['account', 'to', 'cc', 'bcc', 'subject', 'text', 'html', 'replyTo', 'attachments'],
+  kith_send_email: ['account', 'accountId', 'to', 'cc', 'bcc', 'subject', 'text', 'html', 'replyTo', 'attachments'],
   kith_register_l2_tool: ['toolName', 'scriptFilename', 'scriptContent', 'testCommand'],
 };
 
@@ -25,7 +25,7 @@ function pickSchemaKeys(tool: string, raw: Record<string, unknown>): Record<stri
 
 // One provider preflight may authorize exactly one matching internal invocation.
 export class ApprovalTickets {
-  private readonly tickets = new Map<string, number[]>();
+  private readonly tickets = new Map<string, Array<{expires: number; approvalId: string}>>();
   constructor(private readonly workspaceDir?: string) {}
 
   clear(taskId?: string): void {
@@ -55,17 +55,18 @@ export class ApprovalTickets {
     }
     return `${taskId}\0${tool}\0${createHash('sha256').update(stableJson(input)).digest('hex')}`;
   }
-  issue(key: string): void {
+  issue(key: string, approvalId = 'once'): void {
     const now = Date.now();
     for (const [k, issued] of this.tickets) {
-      if (issued.every((expiry) => expiry <= now)) this.tickets.delete(k);
+      if (issued.every(t => t.expires <= now)) this.tickets.delete(k);
     }
-    this.tickets.set(key, [...(this.tickets.get(key) ?? []), now + 30_000]);
+    this.tickets.set(key, [...(this.tickets.get(key) ?? []), { expires: now + 30_000, approvalId }]);
   }
-  consume(key: string): boolean {
-    const valid = (this.tickets.get(key) ?? []).filter((expiry) => expiry > Date.now());
+  consume(key: string): boolean { return Boolean(this.consumeReceipt(key)); }
+  consumeReceipt(key: string): string | undefined {
+    const valid = (this.tickets.get(key) ?? []).filter(t => t.expires > Date.now());
     if (valid.length > 1) this.tickets.set(key, valid.slice(1));
     else this.tickets.delete(key);
-    return valid.length > 0;
+    return valid[0]?.approvalId;
   }
 }

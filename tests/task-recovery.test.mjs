@@ -153,8 +153,9 @@ test('Email approval is bound to one task and exact content, and cannot be consu
     const handlers = createInternalToolHandlers({
       workspaceDir: ws, authorizeToolCall: (id, name, input) => gate.authorizeToolCall(id, name, input),
       tasks: { inspectTask: id => store.tasks.getById(id) },
-      actionGuard: new ExternalActionGuard({ repo: store.actions, eventBus: new EventBus() }),
-      email: { senderIdentity:()=>({id:'test',email:'mail@example.com'}), sendEmail: async () => { actualSends++; return {}; } },
+      actionGuard: new ExternalActionGuard({ repo: store.actions, mailMandates: store.mailMandates, eventBus: new EventBus() }),
+      email: { senderIdentity:()=>({id:'test',email:'mail@example.com'}), sendEmail: async input => ({ok:true,accountId:input.account,
+        from:'mail@example.com',accepted:input.to,to:input.to,rejected:[],messageId:'receipt-'+ ++actualSends}) },
     });
     const input = { to: ['test@example.invalid'], subject: 'approved', text: 'first draft' };
     const ctx = { lane: 'task', taskId: opts.taskId };
@@ -165,7 +166,8 @@ test('Email approval is bound to one task and exact content, and cannot be consu
     await handlers.emailSend(input, ctx);
     await assert.rejects(handlers.emailSend(input, ctx), /denied/);
     return reply('ok');
-  });
+  }, { makeGate: (s,locks,bus,dir)=>new TaskApprovalGate(s.tasks,s.approvals,locks,{notify:async()=>{}},bus,dir,undefined,
+    {senderIdentity:()=>({id:'test',email:'mail@example.com'}),mailMandates:s.mailMandates}) });
   const task = dispatch('send');
   for (const decision of ['approved','denied','denied']) {
     await until(() => store.approvals.listPending().length, 'missing approval ' + decision);
@@ -587,16 +589,24 @@ test('An unrelated worker cannot release an active or confirmed reservation', as
 });
 
 test('Sender aliases deduplicate and recipient roles change the mail identity', async t => {
-  const h = managerFor(t, async () => reply('ok'));
-  const task = h.dispatch('mail');
-  const ctx = { taskId: task.id, lane: 'task' };
   const account = { id: 'a1', isDefault: true, label: 'inbox', email: 'one@example.com' };
+  const keepAlive=Promise.withResolvers();
+  const h = managerFor(t, async () => { await keepAlive.promise; return reply('ok'); }, {
+    makeGate:(s,locks,bus,dir)=>new TaskApprovalGate(s.tasks,s.approvals,locks,{notify:async()=>{}},bus,dir,undefined,
+      {senderIdentity:()=>({id:account.id,email:account.email}),mailMandates:s.mailMandates}) });
+  const recipients=['recipient@example.com','copy@example.com','hidden@example.com'];
+  const mandate=h.store.mailMandates.issue({scopeId:'main',accountId:account.id,sender:account.email,recipients,timeZone:'UTC',
+    dailyLimit:10,weekdays:[1,2,3,4,5,6,7],startMinute:0,endMinute:1440,expiresAt:new Date(Date.now()+86400000).toISOString()},'owner:mail-recovery');
+  const task = h.dispatch('mail',{mailRequest:{mandateId:mandate.id,recipients}});
+  const ctx = { taskId: task.id, lane: 'task' };
+  await until(()=>h.store.tasks.getById(task.id).status==='running');
   let calls = 0;
   const email = new EmailService({ get: () => ({ emails: [account] }) }, { get: () => 'stub' }, {
-    createSmtpTransport: () => ({ sendMail: async msg => ({ messageId: 'id' + (++calls), accepted: msg.to, rejected: [] }), close() { } }),
+    createSmtpTransport: () => ({ sendMail: async msg => ({ messageId: 'id' + (++calls), accepted: [...msg.to,...(msg.cc??[]),...(msg.bcc??[])], rejected: [] }), close() { } }),
   });
-  const guard = new ExternalActionGuard({ repo: h.store.actions, eventBus: h.bus });
-  const handlers = createInternalToolHandlers({ tasks: h.tasks, email, actionGuard: guard, authorizeToolCall: async () => ({ approved: true }) });
+  const guard = new ExternalActionGuard({ repo: h.store.actions, mailMandates: h.store.mailMandates, eventBus: h.bus });
+  const gate=h.manager.getApprovalGate();
+  const handlers = createInternalToolHandlers({ tasks: h.tasks, email, actionGuard: guard, authorizeToolCall:gate.authorizeToolCall.bind(gate) });
   const input = { to: ['recipient@example.com'], subject: 'Hello', text: 'test' };
   await handlers.emailSend(input, ctx);
   for (const selector of [account.id, account.label, account.email]) {
@@ -606,6 +616,7 @@ test('Sender aliases deduplicate and recipient roles change the mail identity', 
   await handlers.emailSend({ ...input, bcc: ['hidden@example.com'] }, ctx);
   assert.equal(calls, 3);
   assert.doesNotMatch(JSON.stringify(guard.list()), /hidden@example.com/);
+  keepAlive.resolve();
 });
 
 test('A running platform without an outcome cannot silently close the work', async t => {

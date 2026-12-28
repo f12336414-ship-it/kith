@@ -15,6 +15,7 @@ import { resolveTaskSandboxMount } from './tasks/mission-tool-handlers.js';
 import { resolveMonitorCommand } from './workstreams/workstream-protocol.js';
 import { createDiscoveryToolHandlers } from './discovery-tool-handlers.js';
 import { createMemoryToolHandlers, executeUnifiedMemorySearch, resolveMemoryDelegationCallbacks, type MemoryDelegationToolCallbacks } from './memory/memory-tool-handlers.js';
+import type { MailSendPermit } from '../contracts/mail-mandates.js';
 import type { MemoryDelegationLineage } from '../contracts/memory-service-ports.js';
 
 export interface ToolHandlerDeps extends MemoryDelegationToolCallbacks {
@@ -47,7 +48,7 @@ export interface ToolHandlerDeps extends MemoryDelegationToolCallbacks {
   getActiveTurnMemoryLineage?: () => MemoryDelegationLineage | undefined;
   isMemoryServiceEnabled?: () => boolean;
   authorizeToolCall?: (taskId: string | undefined, name: string, input: Record<string, unknown>) =>
-    Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void }>;
+    Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void; mailPermit?: MailSendPermit }>;
   getTaskSignal?: (id?: string) => AbortSignal | undefined;
 }
 
@@ -62,7 +63,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
     return workstreamScopeId(deps.getActiveWorkstreamSlug?.() ?? '');
   }
   async function authorized<T>(ctx: ToolExecutionContext | undefined, name: string, input: object,
-    execute: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+    execute: (signal?: AbortSignal, mailPermit?: MailSendPermit) => Promise<T>): Promise<T> {
     if (!deps.authorizeToolCall || !ctx?.taskId) throw new Error('Task approval required');
     ctx.signal?.throwIfAborted();
     const decision = await deps.authorizeToolCall(ctx.taskId, name, { ...input });
@@ -71,7 +72,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       const signal = deps.getTaskSignal?.(ctx.taskId);
       ctx.signal?.throwIfAborted();
       signal?.throwIfAborted();
-      const result = await execute(signal ?? ctx.signal);
+      const result = await execute(signal ?? ctx.signal, decision.mailPermit);
       decision.completed?.();
       return result;
     } finally { decision.release?.(); }
@@ -224,12 +225,13 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       emailListMessages: async (i) => { const r = await deps.email!.listMessages(i); return { ...r, messages: r.messages.map((m) => ({ ...m, subject: redactSecrets(m.subject) })) }; },
       emailReadMessage: async (i) => { const r = await deps.email!.readMessage(i); return { ...r, message: { ...r.message, subject: redactSecrets(r.message.subject), text: redactSecrets(r.message.text) } }; },
       emailSend: async (input, ctx) => {
+        input = structuredClone(input);
         const sender = deps.email!.senderIdentity(input.account);
-        return authorized(ctx, 'kith_send_email', input, () => {
+        return authorized(ctx, 'kith_send_email', input, (_signal, permit) => {
           const now = deps.email!.senderIdentity(input.account);
           if (now.id !== sender.id || now.email !== sender.email) throw new Error('审批期间发件账号已变化');
           if (!deps.actionGuard) throw new Error('发信台账不可用');
-          return deps.actionGuard.guardEmailSend({ ...input, account: sender.email }, ctx!.taskId!, scope(ctx), () => deps.email!.sendEmail({ ...input, account: sender.id }));
+          return deps.actionGuard.guardEmailSend(input, ctx!.taskId!, scope(ctx), payload => deps.email!.sendEmail(payload), sender, permit);
         });
       },
     } : {}),

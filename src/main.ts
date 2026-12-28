@@ -141,11 +141,11 @@ async function bootstrap(): Promise<void> {
       journal: storage.journal, lookup: id => storage.actions.getById(id),
       autonomy: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.autonomy,
       workstreamStatus: id => storage.workstreams.getBySlug(parseWorkstreamScopeSlug(id) ?? '')?.status,
-      senderIdentity: selector => emailService.senderIdentity(selector), recordChatNotice, resolveWorkId,
+      senderIdentity: selector => emailService.senderIdentity(selector), mailMandates: storage.mailMandates, recordChatNotice, resolveWorkId,
       checkMemoryConstraint: i => memoryService.constraintGuard?.checkAction(i) ?? null },
   );
   clearPermissionGrants = () => approvalGate.clearGrants();
-  const actionGuard = new ExternalActionGuard({ repo: storage.actions, eventBus, notifier });
+  const actionGuard = new ExternalActionGuard({ repo: storage.actions, mailMandates: storage.mailMandates, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
   const missions = new MissionOrchestrator({ workspaceDir: WORKSPACE_DIR, missionRepo: storage.missions, tasks, cancelTask: (id, caller) => taskLane.cancelTask(id, caller), workstreams: storage.workstreams, messageRepo: storage.messages, proactive, eventBus, schedulerControl: storage.schedulerControl, readArtifact: (p) => storage.maintenance.readArtifact(p), ackTaskDelivery: (id) => storage.tasks.ackDelivery(id), invalidateChatScope: (s) => invalidateChatScope?.(s), ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }) });
   const missionPromotion = new MissionPromotionService({ missionRepo: storage.missions, workstreamRepo: storage.workstreams, workstreams, memory, messageRepo: storage.messages, proactive, eventBus, invalidateChatScope: (s) => invalidateChatScope?.(s) });
@@ -195,7 +195,7 @@ async function bootstrap(): Promise<void> {
     getPersona: () => settings.get().persona,
     resolveDiscoveryHint: (t, s) => (s === 'main' ? discovery.resolveChatContext(t) : undefined),
     memoryRecall: memoryService.recallBridge, memoryDelegation: memoryService.delegationManager, resolveWorkId, isMemoryServiceEnabled: () => memoryService.enabled,
-    onVerifiedUserMessage: ({ text, scopeId }) => memoryService.localConstraints?.captureFromVerifiedUserTurn(text, { scopeId }),
+    onVerifiedUserMessage: ({ text, scopeId, messageId }) => memoryService.localConstraints?.captureFromVerifiedUserTurn(text, { scopeId, sourceMessageId: messageId }),
     onChatFailover: (p, r, s) => models.reportConnectionLimit(p.connectionId, r, s, false, 'chat'),
   });
   invalidateChatScope = (s) => chatLane.invalidateScope(s); isChatBusy = () => chatLane.getStatus().busy;
@@ -226,7 +226,7 @@ async function bootstrap(): Promise<void> {
   });
   const { qqBotChannel, qqQrBind, weixinChannel } = createImChannels({
     workspaceDir: WORKSPACE_DIR, settings, secrets, stopActive: () => chatLane.stopActive('main'),
-    sendMessage: (text, requestId) => chatLane.sendMessage(text, { scopeId: 'main', requestId }),
+    sendMessage: (text, requestId) => chatLane.sendMessage(text, { scopeId: 'main', requestId, ownerInput: true }),
     tryHandleApproval: createImApprovalHandler({ listPending: () => storage.approvals.listPending(), resolveApproval: (id, d, r) => taskLane.resolveApproval(id, d, r), recordChatNotice }),
   });
   notifier.add(qqBotChannel); notifier.add(weixinChannel);

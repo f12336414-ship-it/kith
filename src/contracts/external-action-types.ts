@@ -14,6 +14,8 @@ export interface ExternalActionRecord {
   publishIntentId?: string;
   evidenceSource?: string;
   status: ExternalActionStatus;
+  /** Only controlled SMTP actions expose their dispatch boundary; legacy generic statuses stay compatible. */
+  dispatchPhase?: 'reserved' | 'sending' | 'confirmed' | 'unknown' | 'failed_safe';
   externalId?: string;
   externalUrl?: string;
   note?: string;
@@ -62,7 +64,7 @@ export interface ExternalActionListQuery {
 }
 
 export interface ExternalActionRepo {
-  reserve(entry: Omit<ExternalActionRecord, 'status' | 'externalId' | 'externalUrl' | 'note' | 'createdAt' | 'updatedAt'>): ExternalActionReserveResult;
+  reserve(entry: Omit<ExternalActionRecord, 'status' | 'externalId' | 'externalUrl' | 'note' | 'createdAt' | 'updatedAt'>, recordInTx?: (actionId: string) => void): ExternalActionReserveResult;
   finish(
     input: ExternalActionFinishInput,
     owner: { taskId: string; scopeId: string },

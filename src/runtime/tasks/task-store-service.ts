@@ -144,6 +144,9 @@ export class TaskStoreService {
 
     const checkExisting = (existing: TaskRecord): DispatchTaskResult => {
       const { _model, _originScopeId, ...original } = JSON.parse(existing.payloadJson);
+      if ((mergedPayload.mailRequest || original.mailRequest) && (existing.parentTaskId !== trusted?.parentTaskId || existing.originKind !== origin)) {
+        throw Object.assign(new Error('Duplicate mail task has different delegation ancestry'), { code: 'TASK_CONFLICT' });
+      }
       if (once && (_model?.connectionId !== once.connectionId || _model?.model !== once.model)) {
         throw Object.assign(new Error('已有任务使用其他模型，请核对原任务'), { code: 'TASK_CONFLICT' });
       }

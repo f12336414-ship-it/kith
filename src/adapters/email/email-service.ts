@@ -1,3 +1,4 @@
+import { mailAddress } from '../../contracts/mail-mandates.js';
 import type { FetchMessageObject } from 'imapflow';
 import { getEmailProviderPreset } from '../../contracts/email-presets.js';
 import type {
@@ -140,7 +141,7 @@ export class EmailService implements EmailPort {
 
   senderIdentity(selector?: string) {
     const { id, email } = this.resolveAccount(selector);
-    return { id, email: email.trim().toLowerCase() };
+    return { id, email: mailAddress(email) };
   }
 
   async sendEmail(input: EmailSendInput): Promise<EmailSendResult> {

@@ -16,6 +16,8 @@ import { SqliteDiscoveryStore } from './sqlite-discovery-store.js';
 import { SqliteEventStore } from './sqlite-event-store.js';
 import { SqliteEvolutionStore } from './sqlite-evolution-store.js';
 import { SqliteMemoryStore } from './sqlite-memory-store.js';
+import { SqliteMailMandates } from './sqlite-mail-mandates.js';
+import type { MailMandateStore } from '../../contracts/mail-mandates.js';
 import { SqliteMemoryOutbox } from './sqlite-memory-outbox.js';
 import { SqliteLocalConstraints } from './sqlite-local-constraints.js';
 import { SqliteMonitorStore } from './sqlite-monitor-store.js';
@@ -39,6 +41,7 @@ export interface SqliteStorageBundle {
   approvals: ApprovalRepo;
   journal: SqlitePermissionJournal;
   actions: ExternalActionRepo;
+  mailMandates: MailMandateStore;
   verifications: TaskVerificationRepo;
   locks: ResourceLockRepo;
   proactive: ProactiveRepo;
@@ -134,7 +137,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
     localConstraints: new SqliteLocalConstraints(db),
     usage: new SqliteUsageStore(db),
     approvals: runtimeStore, journal,
-    actions: new SqliteActionStore(db),
+    actions: new SqliteActionStore(db), mailMandates: new SqliteMailMandates(db),
     verifications: new SqliteVerificationStore(db),
     locks: runtimeStore,
     proactive: new SqliteProactiveStore(db),

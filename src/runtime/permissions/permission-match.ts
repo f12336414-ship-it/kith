@@ -133,7 +133,7 @@ export function targetKey(t: RuleTarget) {
 }
 
 export function canReuse(facts: PermissionFacts, rule: Rule): rule is RuleId {
-  if (rule === 'read' || rule === 'action' || facts.rules.length !== 1) return false;
+  if (rule === 'read' || rule === 'action' || rule === 'mail' || facts.rules.length !== 1) return false;
   if (RULES[rule].target && !facts.platform) return false;
   if (isPublish(rule) && (!facts.account || facts.limited || facts.readOnly)) return false;
   if (rule === 'receipt' && !facts.account) return false;
@@ -177,13 +177,14 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
   if ((t.readOnly || t.denyPlatformWrites) && (isPublish(key) || key === 'draft' || key === 'mail' || key === 'unlock')) {
     return fixed('deny', t.readOnly ? '只读核验任务' : '仅预览或受限任务禁止平台外发');
   }
-  if (policy.allowAll && RULES[key].choices.some(v => v === 'allow')) return fixed('allow', '全部放行');
+  if (key !== 'mail' && policy.allowAll && RULES[key].choices.some(v => v === 'allow')) return fixed('allow', '全部放行');
   const levels = layers(policy, t, key);
   const config = levels.find(v => v.rules?.[key]);
   const notice = levels.find(v => v.notices?.[key]);
   const full = isPublish(key) && t.full && t.platform && t.account;
   let source = config?.source ?? (full ? '工位全授权' : '系统默认');
   let decision: PermissionMode = config?.rules?.[key] ?? (full ? 'allow' : RULES[key].initial);
+  if (key === 'mail' && decision === 'allow') { decision = 'ask'; source = '邮件委托执行'; }
   if (!RULES[key].choices.some(v => v === decision)) return fixed('deny');
   if (isPublish(key) && decision === 'allow' && !config && (!t.account || !t.platform || t.limited)) {
     decision = 'ask';

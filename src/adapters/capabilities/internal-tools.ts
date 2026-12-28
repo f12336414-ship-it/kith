@@ -146,7 +146,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
     ),
     defineTool(
       'kith_dispatch_task',
-      'Delegate heavy, external, or side-effecting work to a background Task Lane.',
+      'Delegate work to a Task Lane. For an existing user-issued mail.send mandate request only the needed slice via payload.mailRequest={mandateId, recipients}; delegation never creates authority.',
       {
         kind: { type: 'string', min: 1, description: 'Task category (e.g. code-edit, research, video-edit)' },
         title: { type: 'string', min: 1, description: 'Concise human-readable task title' },

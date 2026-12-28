@@ -3,6 +3,8 @@ import { ApprovalQueue, decisionEntry } from './approval-queue.js';
 import { PermissionSession, type PermissionServices } from './permission-session.js';
 import { approvalToolName } from './approval-title.js';
 import { targetKey } from './permission-match.js';
+import { prepareMailPermit } from './mail-approval.js';
+import type { MailSendPermit } from '../../contracts/mail-mandates.js';
 import { ApprovalTickets } from './approval-tickets.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { EventBusPort } from '../../contracts/events.js';
@@ -111,7 +113,7 @@ export class TaskApprovalGate {
 
   async authorizeToolCall(
     taskId: string | undefined, toolName: string, input: Record<string, unknown>
-  ): Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void }> {
+  ): Promise<{ approved: boolean; reason?: string; completed?: () => void; release?: () => void; mailPermit?: MailSendPermit }> {
     const active = taskId ? this.activeTaskLookup?.(taskId) : undefined;
     const tool = internalToolName(toolName);
     if (!active || active.task.id !== taskId || !tool) return { approved: false, reason: 'Tool requires an active task.' };
@@ -122,9 +124,12 @@ export class TaskApprovalGate {
       const req: PermissionRequest = {
         sessionId: active.task.id, toolName: tool, title: tool, kind: 'other', rawInput: input, options: ALLOW_OPTIONS,
       };
-      if (!await this.admit(active, req, 'execute')) return { approved: false, reason: 'Tool approval denied or cancelled.' };
+      let receipt: string | undefined;
+      const bind = tool === 'kith_send_email' && prepareMailPermit(taskId!, req, this.services, (r, skip) => this.isAvailable(active) ? this.evaluate(active, r, skip) : null);
+      let rejection = 'Tool approval denied or cancelled.';
+      if (!await this.admit(active, req, 'execute', undefined, id => { receipt = id; }, reason => { rejection = reason; })) return { approved: false, reason: rejection };
       authorized = true;
-      return { approved: true, release, completed: () => { active.traceEvents.push({ step: 'tool_executed', toolName: tool }); } };
+      return { approved: true, release, ...(bind ? { mailPermit: bind(receipt) } : {}), completed: () => { active.traceEvents.push({ step: 'tool_executed', toolName: tool }); } };
     } finally {
       if (!authorized) release();
     }
@@ -195,14 +200,14 @@ export class TaskApprovalGate {
     return status === 'running' || status === 'waiting_approval';
   }
 
-  private evaluate(active: ActiveTaskContext, req: PermissionRequest) {
+  private evaluate(active: ActiveTaskContext, req: PermissionRequest, excludeMailReservation?: string) {
     const { task, allowedWriteRoots, cwd } = active;
     return this.session.evaluate(task, req, { allowedWriteRoots, cwd,
-      workspaceDir: this.workspaceDir, canonicalizePath: this.canonicalizePath });
+      workspaceDir: this.workspaceDir, canonicalizePath: this.canonicalizePath }, excludeMailReservation);
   }
 
   private async admit(active: ActiveTaskContext, req: PermissionRequest,
-    phase: 'provider' | 'execute' | 'budget', details?: string): Promise<boolean> {
+    phase: 'provider' | 'execute' | 'budget', details?: string, approvedOnce?: (id: string) => void, denied?: (reason: string) => void): Promise<boolean> {
     const { task, traceEvents } = active;
     if (this.services.senderIdentity && internalToolName(req.toolName) === 'kith_send_email') {
       const input = req.rawInput as Record<string, unknown>;
@@ -216,14 +221,15 @@ export class TaskApprovalGate {
     }
     const event = { toolCallId: req.toolCallId, toolName: approvalToolName(req), kind: req.kind, phase, scopeId: task.scopeId, decision, rule, source };
     if (decision === 'redirect' || decision === 'deny') {
+      if (tool === 'kith_send_email') denied?.(source + ': ' + (reason ?? verdict.detail));
       traceEvents.push({ step: 'permission_auto_denied', ...event, reason });
       return false;
     }
     if (decision === 'ask') {
       const key = tool && this.tickets.key(task.id, req);
-      const hasTicket = phase === 'execute' && key && this.tickets.consume(key);
-      if (!hasTicket) {
-        if (await this.prompt(active, req, details ?? reason!, verdict) !== 'approved' || !this.isAvailable(active)) {
+      let receiptId = phase === 'execute' && key ? this.tickets.consumeReceipt(key) : undefined;
+      if (!receiptId) {
+        if (await this.prompt(active, req, details ?? reason!, verdict, id => { receiptId = id; }) !== 'approved' || !this.isAvailable(active)) {
           traceEvents.push({ step: 'permission_refused', ...event });
           return false;
         }
@@ -234,8 +240,9 @@ export class TaskApprovalGate {
           traceEvents.push({ step: 'permission_auto_denied', ...event, decision: 'deny', reason: '等待期间审批策略已收紧' });
           return false;
         }
-        if (phase === 'provider' && key && current.decision === 'ask') this.tickets.issue(key);
+        if (phase === 'provider' && key && current.decision === 'ask') this.tickets.issue(key, receiptId);
       }
+      if (receiptId) approvedOnce?.(receiptId);
     } else if (phase !== 'provider' || !tool) {
       traceEvents.push({ step: 'permission_auto_approved', ...event });
     }
@@ -248,7 +255,7 @@ export class TaskApprovalGate {
     return reject ? { outcome: 'selected', optionId: reject.optionId } : cancelled('Denied by approval gate.');
   }
 
-  private async prompt(active: ActiveTaskContext, req: PermissionRequest, reason: string, verdict: PermissionVerdict): Promise<'approved' | 'denied'> {
+  private async prompt(active: ActiveTaskContext, req: PermissionRequest, reason: string, verdict: PermissionVerdict, receipt: (id: string) => void): Promise<'approved' | 'denied'> {
     const { task, signal } = active;
     const prefix = req.toolName === 'task_budget' ? '' : this.activeTaskLookup?.(task.id)?.platforms?.prefix() ?? '';
     const grant = this.session.grantCallback(task, verdict, () => {
@@ -257,6 +264,7 @@ export class TaskApprovalGate {
         targetKey(evaluated.facts) === targetKey(verdict.facts) && evaluated.facts.limited === verdict.facts.limited;
     });
     const { id: approvalId, toolName, title, announce, answer } = this.queue.create(task, req, verdict, reason, prefix, grant);
+    receipt(approvalId);
     const onAbort = () => this.queue.cancel(approvalId, 'Task cancelled');
     try {
       signal?.addEventListener('abort', onAbort, { once: true });
