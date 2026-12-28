@@ -198,13 +198,18 @@ test('IM approval handler & QqBotChannel intercept 确认/拒绝 cleanly without
       await delay(30);
       assert.deepEqual(chatMsgs, ['确认'], 'No pending approval -> falls through to chat');
 
-      // Now 1 pending approval -> "确认" resolves without hitting chat!
+      // A digest intentionally omits body/Bcc: IM confirmation cannot authorize an email.
       store.approvals.create({ id: 'appr_one1', taskId: t1.id, toolName: 'kith_send_email', title: '发送邮件 A', status: 'pending', createdAt: new Date().toISOString() });
       await qq['handleDispatch']('C2C_MESSAGE_CREATE', { id: 'm_one', author: { user_openid: 'USER_1' }, content: '确认' }, 'e1');
       await delay(30);
       assert.equal(chatMsgs.length, 1, 'Pending approval reply must NOT enter sendMessage chat');
+      assert.equal(resolvedCalls.length,0);
+      assert.match(sentQqReplies.at(-1),/核对完整/);
+      assert.equal(store.approvals.listPending()[0].id,'appr_one1');
+      await dispatchQq('m_deny_mail','拒绝 appr_one1');
+      await delay(30);
       assert.equal(resolvedCalls.length, 1);
-      assert.deepEqual(resolvedCalls[0], { id: 'appr_one1', decision: 'approved', reason: 'IM 回复处理' });
+      assert.deepEqual(resolvedCalls[0], { id: 'appr_one1', decision: 'denied', reason: 'IM 回复处理' });
       assert.match(sentQqReplies.at(-1), /appr_one1/);
       assert.ok(store.messages.listRecent(5, 'main').some((m) => m.content.includes('[IM 审批已处理]') && m.content.includes('appr_one1')));
 

@@ -3,7 +3,7 @@ import { ApprovalQueue, decisionEntry } from './approval-queue.js';
 import { PermissionSession, type PermissionServices } from './permission-session.js';
 import { approvalToolName } from './approval-title.js';
 import { targetKey } from './permission-match.js';
-import { prepareMailPermit } from './mail-approval.js';
+import { canonicalMailRequest, prepareMailPermit } from './mail-approval.js';
 import type { MailSendPermit } from '../../contracts/mail-mandates.js';
 import { ApprovalTickets } from './approval-tickets.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -212,7 +212,7 @@ export class TaskApprovalGate {
     if (this.services.senderIdentity && internalToolName(req.toolName) === 'kith_send_email') {
       const input = req.rawInput as Record<string, unknown>;
       const sender = this.services.senderIdentity(typeof input?.account === 'string' ? input.account : undefined);
-      req = { ...req, rawInput: { ...input, account: sender.email, accountId: sender.id } };
+      req = this.services.mailMandates ? canonicalMailRequest(req, sender) : { ...req, rawInput: { ...input, account: sender.email, accountId: sender.id } };
     }
     const verdict = this.evaluate(active, req);
     const { decision, rule, reason, effect, tool, source } = verdict;

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { localMailClock, mailAddressList, normalizeMailMandateSpec, type MailActionIntent, type MailDecision,
-  type MailMandate, type MailMandateSpec, type MailMandateStore, type MailSendPermit } from '../../contracts/mail-mandates.js';
+  type MailMandate, type MailMandateSpec, type MailMandateStore, type MailSendPermit, type MailTaskGrant } from '../../contracts/mail-mandates.js';
 import type { TaskRecord } from '../../contracts/types.js';
 
 type Row = Record<string, unknown>;
@@ -57,6 +57,11 @@ export class SqliteMailMandates implements MailMandateStore {
       .run(this.clock().toISOString(), source(sourceMessageId), id, expectedVersion);
     if (!r.changes) throw Object.assign(new Error('Mail mandate no longer active at this version'), { statusCode: 409 });
     return readMandate(this.db.prepare('SELECT * FROM mail_mandates WHERE id=?').get(id)!);
+  }
+  getTaskGrant(taskId: string): MailTaskGrant | null {
+    const row = this.db.prepare('SELECT * FROM mail_task_grants WHERE task_id=?').get(taskId);
+    return row ? { taskId, mandateId: String(row.mandate_id), mandateVersion: Number(row.mandate_version),
+      recipients: JSON.parse(String(row.recipients_json)) as string[] } : null;
   }
   inspect(taskId: string, intent: MailActionIntent, excludeReservation?: string): MailDecision {
     if (intent.operation !== 'mail.send' || !intent.destinations.length) return system('无有效的受控邮件动作');

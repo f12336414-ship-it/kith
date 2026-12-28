@@ -41,11 +41,26 @@ export interface AuthSettingsRoutesDeps {
   verifyBrowserSites?: (ensureBrowser?: boolean) => Promise<SiteBrowserVerifyReport>;
 }
 
+// Mail policy remains a ceiling on already-issued grants. Changing that ceiling is
+// a user action even if a caller possesses a general-purpose administration token.
+function mailCeilings(p: ApprovalPolicy) {
+  const scopes = Object.entries(p.scopes).filter(([, r]) => r.mail).map(([scope, r]) => [scope, r.mail]).sort();
+  const targets = (p.targets ?? []).filter(r => r.rules?.mail)
+    .map(r => [r.scopeId, r.platform ?? '', r.account ?? '', r.rules?.mail]);
+  return { global: p.defaults.mail, scopes, targets };
+}
+
 export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRouteModule {
   return {
     name: 'auth-settings',
-    async handle({ method, url, readJson, sendJson }) {
+    async handle({ method, url, readJson, sendJson, ownerSessionKey }) {
       const p = url.pathname;
+      const requireMailSecretOwner = (key: string) => {
+        const k = key.trim().toUpperCase();
+        if (!ownerSessionKey && (k.startsWith('EMAIL_') || deps.settings.get().emails?.some(a => a.secretKey.toUpperCase() === k))) {
+          throw new HttpError(403, '更改邮箱绑定使用的密钥需要已配对的用户会话。');
+        }
+      };
       if (p === '/api/approval-policy' && method === 'GET') {
         sendJson(200, { policy: deps.settings.get().approvals ?? DEFAULT_APPROVALS, rules: RULES });
         return true;
@@ -70,7 +85,11 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         }
         if (!policy) throw new HttpError(400, '缺少审批策略');
         try {
-          const updated = deps.settings.update({ approvals: policy as KithSettings['approvals'] });
+          const validated = deps.settings.validateApprovalDraft(policy, { scopeId: 'main' }).policy;
+          if (!ownerSessionKey && !isDeepStrictEqual(mailCeilings(validated), mailCeilings(deps.settings.get().approvals ?? DEFAULT_APPROVALS))) {
+            throw new HttpError(403, '变更旧邮件策略上限需要已配对的用户会话。');
+          }
+          const updated = deps.settings.update({ approvals: validated });
           sendJson(200, { policy: updated.approvals });
         } catch (error) {
           if (error instanceof ApprovalConfigError) throw new HttpError(400, error.message);
@@ -155,12 +174,16 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
       }
       if (method === 'PUT' && p === '/api/secrets') {
         const body = await readJson();
-        await deps.auth.setSecret(String(body.key ?? ''), String(body.value ?? ''));
+        const key = String(body.key ?? '');
+        requireMailSecretOwner(key);
+        await deps.auth.setSecret(key, String(body.value ?? ''));
         sendJson(200, { ok: true, secrets: deps.auth.listMaskedSecrets() });
         return true;
       }
       if (method === 'DELETE' && /^\/api\/secrets\/[^/]+$/.test(p)) {
-        await deps.auth.removeSecret(decodePathParam(p.split('/')[3]));
+        const key = decodePathParam(p.split('/')[3]);
+        requireMailSecretOwner(key);
+        await deps.auth.removeSecret(key);
         sendJson(200, { ok: true, secrets: deps.auth.listMaskedSecrets() });
         return true;
       }

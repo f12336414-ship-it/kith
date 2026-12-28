@@ -125,3 +125,10 @@ test('trailing temporal adverbs normalize object cleanly and casual narrative ch
   const casualMerged = mergeActiveConstraints([], casual.map((text, idx) => msg(`c${idx}`, text, 3 - idx)));
   assert.equal(casualMerged.constraints.length, 0, casualMerged.constraints.join(' | '));
 });
+
+test('mail stop commands stay in their workstream and never promote quoted, hypothetical or recipient-specific speech',()=>{
+  const parse=text=>parseLocalTighteningDirectives(text,{defaultScopeId:'ws:office'});
+  assert.deepEqual(parse('先别发邮件').map(r=>[r.scopeKey,r.effect]),[['ws:office','forbid']]);
+  assert.deepEqual(parse('禁止自动发送邮件').map(r=>r.effect),['ask']);
+  for(const text of ['假如我演示一下。先别发邮件。','她说：“先读这句话。别发邮件。”','不确定要不要暂停邮件','别给张三发邮件']) assert.deepEqual(parse(text),[]);
+});

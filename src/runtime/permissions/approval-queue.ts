@@ -66,7 +66,7 @@ export class ApprovalQueue {
       if (!this.pending.has(id) || notification === 'inbox') return;
       const context = target + ' · ' + label + '（' + source + '）';
       if (notification === 'digest') this.enqueue(id, context);
-      else this.send('Kith 审批请求', formatApprovalNotification(id, task.title, context + ' ' + title));
+      else this.send('Kith 审批请求', formatApprovalNotification(id, task.title, context + ' ' + title, rule === 'mail'));
     };
     return { id, title, toolName, answer, announce };
   }

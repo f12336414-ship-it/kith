@@ -45,6 +45,11 @@ export function change(policy, target, field, key, value) {
 
 export function ruleCard(key, spec, effective, override, highlight) {
   const { decision, source, notification, notificationSource, choices } = effective;
+  if (key === 'mail') {
+    const active = override.rules?.mail ?? '';
+    return `<article class="perm-row" data-key="mail"><div><strong>发邮件的旧策略上限</strong><p>请在“设置 → 邮件委托”授予可自动执行的业务范围。这里不能签发委托，“全部放行”也不能代替它。</p></div>
+      <label>旧规则限制<select data-field="rules" data-rule="mail">${option('', '继承', active)}${active === 'allow' ? option('allow', '旧允许（不授予权利）', active) : ''}${option('ask', '每次确认', active)}${option('deny', '禁止', active)}</select></label></article>`;
+  }
   const selector = (field, options, result, label, from) => {
     const conditional = field === 'rules' && effective.conditional;
     const active = override[field]?.[key] ?? '';
@@ -64,7 +69,7 @@ export function ruleCard(key, spec, effective, override, highlight) {
 export function allowAllSummary(active) {
   return `<section class="perm-all-card">
     <div class="perm-all-head"><strong><i class="perm-dot perm-allow"></i>全部允许放行</strong><span>${active ? '已生效' : '保存后生效'}</span></div>
-    <p>所有可授权操作（命令脚本、工作区内外文件读写与删除、记忆修订、技能保存、沙箱与工具安装、追加预算、桌面控制、平台外发与邮件等）将自动执行，不再弹窗确认。</p>
+    <p>所有可授权操作（命令脚本、工作区内外文件读写与删除、记忆修订、技能保存、沙箱与工具安装、追加预算、桌面控制、未迁移的平台外发等）将依旧策略执行；受控邮件只认业务委托或具体的单次批准。</p>
     <p class="perm-all-redline"><strong>系统保护红线始终生效：</strong>敏感凭据与密钥（.env / .ssh / kith.db 等）、本机管理与浏览器调试端口、Watchdog、跨工位档案直写、主对话 L0 只读以及探索/只读/外包任务隔离仍会强制拦截。</p>
     <small>随时可切回「按规则细分」，你之前保存的细分规则会被保留。</small>
   </section>`;
@@ -85,9 +90,9 @@ export function reviewRows(data, rules, scopes, pageSize, allowAll = false) {
       <div>${esc(targetName(row))} · ${esc(source)}${estimated ? '（缺少当时的工作目录与工具类型）' : ''}</div>
       <p>${esc(row.reason)}${decision === 'ask' ? ' · ' + names[notification] : ''}</p>
       <p>命中规则 · ${row.rules.map(k => esc(rules[k]?.label || k)).join('、')}</p>
-      <p>现行 ${explain(before)} → 草稿 ${explain(after)}（${esc(after.source)}）</p>
+      ${row.observedOnly ? '<p>受控邮件：这是当时的真实裁决，不参与旧规则回放。</p>' : `<p>现行 ${explain(before)} → 草稿 ${explain(after)}（${esc(after.source)}）</p>`}
       <small>${esc([row.taskId, row.approvalId].filter(Boolean).join(' · '))}</small>
-      ${allowAll ? '' : `<button type="button" class="btn btn-sm" data-locate="${i}">定位规则</button>`}
+      ${allowAll || row.observedOnly ? '' : `<button type="button" class="btn btn-sm" data-locate="${i}">定位规则</button>`}
     </details>`;
   }).join('');
   return tips + (records || '<p>当前范围还没有可回放的操作。</p>') +

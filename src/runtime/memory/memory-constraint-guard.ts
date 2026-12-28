@@ -31,7 +31,7 @@ function toLocalConstraintDto(row: LocalExecutionConstraint): MemoryActiveConstr
   return {
     constraintId: row.id,
     ownerId: 'local',
-    sourceEventId: row.id,
+    sourceEventId: row.sourceMessageId ?? row.id,
     originWorkId: null,
     appliesTo: row.scopeKey,
     actionKey: row.actionKey,

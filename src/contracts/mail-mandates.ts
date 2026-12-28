@@ -55,6 +55,7 @@ export interface MailSendPermit {
   check(excludeReservation?: string): { once: boolean; approvalId?: string };
 }
 export interface MailMandateStore extends MailMandateManagement {
+  getTaskGrant(taskId: string): MailTaskGrant | null;
   inspect(taskId: string, intent: MailActionIntent, excludeReservation?: string): MailDecision;
   recordReservation(actionId: string, intent: MailActionIntent, permit: MailSendPermit): void;
   commitToSend(actionId: string, intent: MailActionIntent, permit: MailSendPermit): void;

@@ -35,7 +35,7 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
           <strong>按规则细分</strong><span>按范围、平台和账号分别控制审批与通知</span>
         </button>
         <button type="button" data-mode="allowAll" aria-pressed="false">
-          <strong>全部允许放行</strong><span>所有可授权操作直接放行，仅保留系统安全红线</span>
+          <strong>全部允许放行</strong><span>未迁移工具依旧策略放行；受控邮件除外</span>
         </button>
       </div>
       <div class="perm-filter">

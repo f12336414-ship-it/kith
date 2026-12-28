@@ -1,3 +1,4 @@
+import { redactJson } from '../../kernel/dlp.js';
 import { createHash } from 'node:crypto';
 import type { EmailSendInput } from '../../contracts/email-types.js';
 import { mailAddress, mailAddressList, type MailActionIntent } from '../../contracts/mail-mandates.js';
@@ -16,6 +17,9 @@ export function buildMailAction(raw: EmailSendInput, identity: {id: string; emai
   const replyTo = raw.replyTo === undefined ? undefined : mailAddress(raw.replyTo);
   const input: EmailSendInput = { account: identity.id, to, ...(cc.length ? { cc } : {}), ...(bcc.length ? { bcc } : {}),
     subject, text: raw.text, ...(raw.html ? { html: raw.html } : {}), ...(replyTo ? { replyTo } : {}) };
+  // An owner must never approve a redacted preview while SMTP receives the hidden secret.
+  const preview = { ...input, account: sender, accountId: identity.id };
+  if (redactJson(preview) !== JSON.stringify(preview)) throw new Error('邮件含将被隐藏的敏感字段，不能自动发送或盲批');
   const digest = createHash('sha256').update(JSON.stringify([sender, input])).digest('hex');
   const intent: MailActionIntent = { operation: 'mail.send', accountId: identity.id, sender, digest,
     destinations: [...new Set([...to, ...cc, ...bcc, ...(replyTo ? [replyTo] : [])])].sort() };

@@ -28,6 +28,7 @@ export class PermissionReview {
       const rawInput = JSON.parse(row.rawInputJson);
       const toolName = row.toolName;
       const internal = internalToolName(toolName);
+      if (internal === 'kith_send_email') return; // Without the live grant an old prompt cannot be reconstructed truthfully.
       let kind = 'other';
       if (/^(?:write|edit)_file$/.test(toolName)) kind = 'edit';
       else if (toolName === 'run_command' || rawInput?.CommandLine === toolName) kind = 'execute';
@@ -89,6 +90,12 @@ export class PermissionReview {
     const counts = new Map<string, { target: RuleTarget; rule: RuleId; approved: number; denied: number }>();
     const rows = entries.filter(e => e.rule !== 'read' && e.rule !== 'action')
       .sort((a,b) => b.time.localeCompare(a.time)).map(e => {
+        if (e.rule === 'mail' || e.rules.includes('mail')) {
+          // A legacy policy draft cannot replay a prior mandate, quota or revocation.
+          const observed = { rule: e.rule, decision: e.decision, source: e.source,
+            notification: e.notification, notificationSource: e.notificationSource };
+          return { ...e, before: observed, after: observed, observedOnly: true };
+        }
         const before = matchPermissions(e, saved);
         const after = matchPermissions(e, draft);
         total.reviewed++;
@@ -98,11 +105,11 @@ export class PermissionReview {
         if (before.decision === 'ask' && before.notification === 'push') total.pushesBefore++;
         if (after.decision === 'ask' && after.notification === 'push') total.pushesAfter++;
         if (before.decision !== 'allow' && after.decision === 'allow') total.expanded++;
-        return { ...e, before, after };
+        return { ...e, before, after, observedOnly: false };
       }).filter(e => (!scopeId || scopeId === e.scopeId) && (!platform || platform === e.platform)
         && (!account || account === e.account));
     for (const e of rows) {
-      if (e.estimated || !e.outcome || e.after.decision !== 'ask' || !canReuse(e, e.rule)) continue;
+      if (e.observedOnly || e.estimated || !e.outcome || e.after.decision !== 'ask' || !canReuse(e, e.rule)) continue;
       const key = targetKey(e) + e.rule;
       const value = counts.get(key) ?? { target: { scopeId: e.scopeId, platform: e.platform, account: e.account },
         rule: e.rule, approved: 0, denied: 0 };

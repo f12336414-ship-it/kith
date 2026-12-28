@@ -25,7 +25,11 @@ deduplication entry, not permission to send or evidence that anything was sent.
   unverified soft criteria requests explicit consent to one message, never a task/scope wildcard.
   A revoked/expired grant, exceeded quota, mismatched sender or destination, explicit ban,
   discovery/preview/read-only task or child without a grant is refused, not offered for override.
-  A once approval does not inherit or widen the grant. Workstations limited to draft/manual
+  A once approval does not inherit or widen the grant. Only the paired Web app can approve a
+  one-off email: the full canonical envelope and both message bodies are visible as escaped text.
+  An IM summary cannot grant consent; it can still reject. Recognized credentials that Kith would
+  redact from this preview are blocked rather than silently sent. This is not a general DLP guarantee.
+  Workstations limited to draft/manual
   mode never auto-send even with a grant.
 * Time windows use ISO weekdays and an IANA zone: start inclusive, end exclusive. Midnight is
   represented by endMinute=1440; overnight windows must be split, not silently interpreted.

@@ -11,6 +11,7 @@ import { KithMcpServer } from '../dist/adapters/capabilities/kith-mcp-server.js'
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { createAuthSettingsRoutes } from '../dist/adapters/channels/web-routes-auth-settings.js';
 import { EmailAccounts } from '../dist/adapters/config/email-accounts.js';
+import { WebSessions } from '../dist/adapters/channels/web-sessions.js';
 import { createEmailRoutes } from '../dist/adapters/channels/web-routes-emails.js';
 import { sanitizeEmails } from '../dist/adapters/config/email-settings.js';
 import { OAuthManager } from '../dist/adapters/config/oauth-manager.js';
@@ -443,6 +444,7 @@ test('WebChannel /api/emails supports multi-account bind, default switch, live t
     });
     const emailSvc = new EmailService(settings, secrets, createMockMailFactory().factory);
 
+    const sessions = new WebSessions(ws, path.join(ws, 'web-state'));
     const web = new WebChannel(
       path.resolve('web'),
       [
@@ -455,14 +457,17 @@ test('WebChannel /api/emails supports multi-account bind, default switch, live t
         createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: emailSvc }),
       ],
       bus,
-      { port: 0 }
+      { port: 0, sessions }
     );
     await web.start();
     const base = `http://127.0.0.1:${web.getPort()}`;
-    const headers = {
-      Authorization: `Bearer ${web.getAuthToken()}`,
-      'Content-Type': 'application/json',
-    };
+    const pair = await fetch(base+'/api/session/pair', {method:'POST',headers:{Origin:base,'Content-Type':'application/json'},
+      body:JSON.stringify({code:sessions.issue()})});
+    assert.equal(pair.status,200);
+    const headers = {Cookie:pair.headers.get('set-cookie').split(';')[0],Origin:base,'Content-Type':'application/json'};
+    const rejected = await fetch(base+'/api/emails',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+web.getAuthToken()},
+      body:JSON.stringify({email:'synthetic@example.invalid'})});
+    assert.equal(rejected.status,403);
 
     try {
       const initRes = await (await fetch(`${base}/api/emails`, { headers })).json();
@@ -516,7 +521,7 @@ test('WebChannel /api/emails supports multi-account bind, default switch, live t
       // Deleting mailbox removes orphan secret
       const delRes = await (await fetch(`${base}/api/emails/${encodeURIComponent(r1.account.id)}`, {
         method: 'DELETE',
-        headers: { Authorization: headers.Authorization },
+        headers,
       })).json();
       assert.equal(delRes.deleted, true);
       assert.equal(delRes.accounts.length, 1);
@@ -560,7 +565,7 @@ test('an email account beyond the limit cannot overwrite a previously saved pass
     const route = createEmailRoutes({ bindings: new EmailAccounts(settings, secrets), email: {} });
     await assert.rejects(route.handle({
       method: 'POST',
-      url: new URL('http://127.0.0.1/api/emails'),
+      url: new URL('http://127.0.0.1/api/emails'), ownerSessionKey:'synthetic-owner',
       readJson: async () => ({
         account: { ...rows[0], email: 'new@example.invalid' }, password: 'different dummy password',
       }),
@@ -770,7 +775,7 @@ test('Mailbox save, credential rotation and deletion are consistent across stora
     const call = async (body, removeId) => {
       let response;
       await route.handle({
-        method: removeId ? 'DELETE' : 'POST', url: new URL('http://localhost/api/emails' + (removeId ? '/' + removeId : '')),
+        ownerSessionKey:'synthetic-owner', method: removeId ? 'DELETE' : 'POST', url: new URL('http://localhost/api/emails' + (removeId ? '/' + removeId : '')),
         readJson: async () => body, sendJson: (code, data) => { assert.equal(code, 200); response = data; },
       });
       return response;

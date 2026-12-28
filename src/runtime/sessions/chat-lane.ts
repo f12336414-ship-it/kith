@@ -20,6 +20,7 @@ import { ChatContextManager } from './chat-context-manager.js';
 import type { DelegatedMemoryLease, MemoryDelegationManager } from '../memory/memory-delegation-manager.js';
 import type { MemoryRecallBridge } from '../memory/memory-recall-bridge.js';
 import { shouldAutoRecallForChat } from '../memory/recall-entry-gate.js';
+import {captureOwnerPolicy, type VerifiedUserPolicy} from './chat-policy-turn.js';
 import { ChatSessionPool } from './chat-session-pool.js';
 import { ChatTurnTracker } from './chat-trace.js';
 import { DEFAULT_CHAT_INTERNAL_TOOLS, isL0ChatPermissionAllowed } from '../permissions/permission-policy.js';
@@ -50,7 +51,7 @@ export interface ChatLaneDeps {
   memoryDelegation?: Pick<MemoryDelegationManager, 'openForChatSession'>;
   isMemoryServiceEnabled?: () => boolean;
   resolveWorkId?: (slug: string) => string | undefined;
-  onVerifiedUserMessage?: (input: { text: string; scopeId: string; messageId: string }) => void;
+  onVerifiedUserMessage?: VerifiedUserPolicy;
   onChatFailover?: (pin: ModelPin, reason: string, scopeId?: string) => ModelChoice | null;
 }
 
@@ -125,6 +126,8 @@ export class ChatLane {
     const userMsgId = taskId ? `task-receipt-${taskId}` : requestId ?? randomUUID();
     const assistantMsgId = taskId ? `task-result-${taskId}` : requestId ? `reply-${requestId}` : randomUUID();
     const scopeId = normalizeScopeId(options.scopeId ?? this.ctxMgr.getActiveScopeId());
+    const policyReply = captureOwnerPolicy(this.deps, options, cleanInput, scopeId, userMsgId, assistantMsgId);
+    if (policyReply !== undefined) return {messageId:userMsgId,scopeId,reply:policyReply};
     const epoch = this.cancelEpoch;
     const job = this.turnQueue.then(async () => {
       if (epoch !== this.cancelEpoch) throw new Error('Chat cancelled');
@@ -190,7 +193,6 @@ export class ChatLane {
       const discoveryHint = !systemTrigger ? this.deps.resolveDiscoveryHint?.(cleanInput, scopeId) : undefined;
       const turnInput = discoveryHint ? `${cleanInput}${promptSuffix}\n\n${discoveryHint}` : `${cleanInput}${promptSuffix}`;
       const recordContent = systemTrigger ? (historyContent || cleanInput.slice(0, 200)) : `${cleanInput}${historySuffix}`;
-      if (!systemTrigger && !taskId) this.deps.onVerifiedUserMessage?.({ text: cleanInput, scopeId, messageId: userMsgId });
       if (!this.deps.messageRepo.getById?.(userMsgId)) this.deps.messageRepo.append({ id: userMsgId, sessionId: entry.handle.sessionId, scopeId, role: systemTrigger ? 'system' : 'user', content: recordContent, turnId, ...(this.activeTurnMemoryLineage ? { memoryLineage: this.activeTurnMemoryLineage } : {}), createdAt: new Date().toISOString() });
       const ctxStartMs = Date.now();
       const dynCaps = this.deps.getDynamicCapabilities?.() ?? [];

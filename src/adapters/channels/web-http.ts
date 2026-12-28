@@ -20,6 +20,8 @@ export interface WebRouteContext {
   req: IncomingMessage;
   res: ServerResponse;
   authenticated: boolean;
+  /** Server-derived fingerprint of a paired human browser, never the cookie itself. */
+  ownerSessionKey?: string;
   openEventStream: (subscribe: EventStreamSubscriber) => void;
   readRaw: (maxBytes?: number) => Promise<string>;
   readJson: (maxBytes?: number) => Promise<Record<string, unknown>>;

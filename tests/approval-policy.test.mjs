@@ -120,9 +120,9 @@ function fixture(t) {
 test('Policy persists, rejects stale saves, invalid scopes, unsafe grants and unrelated settings changes',async t=>{
   const {settings,dir}=fixture(t);
   const endpoint=createAuthSettingsRoutes({settings});
-  async function request(method,body,url='/api/approval-policy'){
+  async function request(method,body,url='/api/approval-policy',ownerSessionKey){
     let response;
-    await endpoint.handle({method,url:{pathname:url},readJson:async()=>body,sendJson:(code,result)=>{assert.equal(code,200);response=result}});
+    await endpoint.handle({method,ownerSessionKey,url:{pathname:url},readJson:async()=>body,sendJson:(code,result)=>{assert.equal(code,200);response=result}});
     return response;
   }
   const {policy:previous,rules}=await request('GET');
@@ -142,7 +142,8 @@ test('Policy persists, rejects stale saves, invalid scopes, unsafe grants and un
   assert.deepEqual(settings.get().approvals,next);
   assert.deepEqual(new SettingsStore(dir).get().approvals,next);
   const douyinAllow={...next,scopes:{...next.scopes,'ws:douyin-ops':{sandbox:'allow',unverifiedShell:'allow',install:'allow',mail:'allow',restricted:'allow'}}};
-  const savedAllow=(await request('PUT',{previous:next,policy:douyinAllow})).policy;
+  await assert.rejects(request('PUT',{previous:next,policy:douyinAllow}),{statusCode:403});
+  const savedAllow=(await request('PUT',{previous:next,policy:douyinAllow},'/api/approval-policy','paired-test-session')).policy;
   assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'fc-list'}),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'allow');
   assert.equal(decideTaskPermission(tool('kith_register_l2_tool'),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'allow');
   assert.equal(decideTaskPermission(tool('kith_send_email'),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'ask', 'legacy mail allow does not authorize an envelope');

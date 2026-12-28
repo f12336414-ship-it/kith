@@ -19,6 +19,11 @@ export class InMemoryLocalConstraintRepo implements LocalExecutionConstraintRepo
     const sourceText = input.sourceText.trim();
     const createdAt = input.createdAt ?? new Date().toISOString();
 
+    if (input.sourceMessageId) {
+      const same = [...this.rows.values()].find(r => r.sourceMessageId === input.sourceMessageId && r.scopeKey === scopeKey
+        && r.actionKey === actionKey && r.effect === effect);
+      if (same) return { ...same };
+    }
     if (!input.id) {
       for (const existing of this.rows.values()) {
         if (!existing.revokedAt && existing.scopeKey === scopeKey && existing.actionKey === actionKey
@@ -33,6 +38,7 @@ export class InMemoryLocalConstraintRepo implements LocalExecutionConstraintRepo
     const finalEffect = prev && !prev.revokedAt && prev.effect === 'forbid' ? 'forbid' : effect;
     const record: LocalExecutionConstraint = {
       id, scopeKey, actionKey, effect: finalEffect, sourceText, createdAt: prev?.createdAt ?? createdAt,
+      ...(input.sourceMessageId ? { sourceMessageId: input.sourceMessageId } : {}),
     };
     this.rows.set(id, record);
     return { ...record };
@@ -68,7 +74,7 @@ export class LocalConstraintStore {
 
   captureFromVerifiedUserTurn(
     text: string,
-    opts?: { scopeId?: string; createdAt?: string },
+    opts?: { scopeId?: string; createdAt?: string; sourceMessageId?: string },
   ): LocalExecutionConstraint[] {
     const parsed = parseLocalTighteningDirectives(text, {
       defaultScopeId: opts?.scopeId,
@@ -80,6 +86,7 @@ export class LocalConstraintStore {
       actionKey: item.actionKey,
       effect: item.effect,
       sourceText: item.sourceText,
+      sourceMessageId: opts?.sourceMessageId,
       createdAt: opts?.createdAt,
     }));
     if (added.length > 0) this.opts.onTightened?.(added);

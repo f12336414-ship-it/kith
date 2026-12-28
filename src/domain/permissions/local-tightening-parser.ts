@@ -2,6 +2,7 @@ import type {
   LocalExecutionConstraintEffect,
   MemoryConstraintActionCategory,
 } from '../../contracts/memory-constraints.js';
+import { mailDirectiveEffect } from './mail-directive.js';
 import { PLATFORM_ALIASES } from '../../contracts/platform-aliases.js';
 
 export interface KnownWorkstreamHint {
@@ -152,15 +153,15 @@ export function parseLocalTighteningDirectives(
 
   for (const sentence of sentences) {
     if (isNonCommittedClause(sentence)) continue;
-    const isAutoGate = AUTO_GATE_RE.test(sentence);
-    const isHardTighten = HARD_TIGHTEN_RE.test(sentence);
-    if (!isAutoGate && !isHardTighten) continue;
-
     const actionKey = classifyActionCategory(sentence);
     if (!actionKey) continue;
-
-    const effect: LocalExecutionConstraintEffect = isAutoGate ? 'ask' : 'forbid';
-    const scopeKeys = resolveScopeKeys(sentence, opts?.defaultScopeId, opts?.knownWorkstreams);
+    const mailEffect = actionKey === 'mail' ? mailDirectiveEffect(sentence) : undefined;
+    if (actionKey === 'mail' && (!mailEffect || /[“”「」『』`]/u.test(cleaned) || HYPOTHETICAL_RE.test(cleaned))) continue;
+    const isAutoGate = AUTO_GATE_RE.test(sentence);
+    if (!mailEffect && !isAutoGate && !HARD_TIGHTEN_RE.test(sentence)) continue;
+    const effect: LocalExecutionConstraintEffect = mailEffect ?? (isAutoGate ? 'ask' : 'forbid');
+    const scopeKeys = mailEffect && opts?.defaultScopeId?.startsWith('ws:') && !GLOBAL_SCOPE_RE.test(sentence)
+      ? [opts.defaultScopeId] : resolveScopeKeys(sentence, opts?.defaultScopeId, opts?.knownWorkstreams);
     const sourceText = sentence.slice(0, 160);
     for (const scopeKey of scopeKeys) {
       const dedupeKey = `${scopeKey}|${actionKey}|${effect}`;

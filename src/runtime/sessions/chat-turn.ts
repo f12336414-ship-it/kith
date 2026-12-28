@@ -15,6 +15,8 @@ import type { WarmSessionEntry } from './chat-session-pool.js';
 import type { ChatTurnTracker } from './chat-trace.js';
 
 export interface ChatTurnOptions {
+  /** Set by paired owner ingress only, never from the message body or a tool. */
+  ownerInput?: boolean;
   taskId?: string;
   requestId?: string;
   scopeId?: string;

@@ -4,6 +4,10 @@ import type { MailMandateStore, MailSendPermit } from '../../contracts/mail-mand
 import type { PermissionRequest } from '../../contracts/types.js';
 import type { PermissionVerdict } from './permission-policy.js';
 
+export function canonicalMailRequest(req: PermissionRequest, sender: {id: string; email: string}): PermissionRequest {
+  const { input, intent } = buildMailAction(req.rawInput as EmailSendInput, sender);
+  return { ...req, rawInput: { ...input, account: intent.sender, accountId: intent.accountId } };
+}
 type Identity = (selector?: string) => { id: string; email: string };
 export interface MailGateServices {
   senderIdentity?: Identity;

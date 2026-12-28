@@ -1,3 +1,4 @@
+import {mailApproval, visibleApproval, type PendingApproval} from './web-mail-approval-view.js';
 import { ApprovalConfigError, type Grant } from '../../contracts/permissions.js';
 import type { ModelChoice } from '../../contracts/model-types.js';
 import { z } from 'zod';
@@ -17,7 +18,7 @@ import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface ChatRouteService {
   getHistory(limit?: number, scopeId?: string): ChatMessage[];
-  sendMessage(text: string, options?: { scopeId?: string; attachments?: ChatAttachmentInput[]; requestId?: string }): Promise<{ messageId: string; scopeId?: string }>;
+  sendMessage(text: string, options?: { scopeId?: string; attachments?: ChatAttachmentInput[]; requestId?: string; ownerInput?: boolean }): Promise<{ messageId: string; scopeId?: string }>;
   stopActive(scopeId?: string): Promise<{ stopped: boolean }>;
   listScopes?(): ChatScopeSummary[];
   getScopeContext?(scopeId?: string): ScopeContextState | null;
@@ -35,7 +36,7 @@ export interface TaskRouteService {
 }
 
 export interface ApprovalRouteService {
-  listPending(): ApprovalRecord[];
+  listPending(): PendingApproval[];
   resolve(id: string, decision: 'approved' | 'denied', reason?: string, grant?: Grant): Promise<ApprovalRecord | null>;
 }
 
@@ -121,7 +122,7 @@ function readAttachments(value: unknown): ChatAttachmentInput[] | undefined {
 export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
   return {
     name: 'chat-tasks',
-    async handle({ method, url, readJson, sendJson }) {
+    async handle({ method, url, readJson, sendJson, ownerSessionKey }) {
       const p = url.pathname;
       if (method === 'GET' && p === '/api/chat/history') {
         const scopeId = readScopeId(url.searchParams.get('scopeId'), deps.chat);
@@ -170,7 +171,7 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         const attachments = readAttachments(body.attachments);
         const requestId = readRequestId(body.requestId);
         if (!text.trim() && !attachments?.length) throw new HttpError(400, '请输入消息或添加附件。');
-        const res = await deps.chat.sendMessage(text, { scopeId, attachments, requestId });
+        const res = await deps.chat.sendMessage(text, { scopeId, attachments, requestId, ...(ownerSessionKey ? { ownerInput: true } : {}) });
         sendJson(200, { messageId: res.messageId, scopeId: res.scopeId ?? scopeId });
         return true;
       }
@@ -212,6 +213,7 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         if (['workstream-step', 'system-sandbox'].includes(data.kind) || Object.hasOwn(data.payload, 'autonomy')) {
           throw new HttpError(403, '工作自动化须通过工位调度器运行。');
         }
+        if (Object.hasOwn(data.payload, 'mailRequest') && !ownerSessionKey) throw new HttpError(403, '直接派发邮件委托需要已配对的用户会话。');
         if (data.project && data.payload.project && data.project !== data.payload.project) throw new HttpError(409, '任务指定了不同的工作。');
         const project = data.project ?? data.payload.project;
         if (data.scopeId || !project) data.scopeId = readScopeId(data.scopeId, deps.chat);
@@ -240,13 +242,20 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         else sendJson(404, { error: 'Task not found' });
         return true;
       }
-      if (method === 'GET' && p === '/api/approvals') { sendJson(200, { approvals: deps.approvals.listPending() }); return true; }
+      if (method === 'GET' && p === '/api/approvals') { sendJson(200, { approvals: deps.approvals.listPending().map(r => visibleApproval(r, ownerSessionKey)) }); return true; }
       if (method === 'POST' && /^\/api\/approvals\/[^/]+\/resolve$/.test(p)) {
         const id = decodePathParam(p.split('/')[3]);
         const parsed = z.strictObject({ decision: z.enum(['approved', 'denied']), grant: z.enum(['once', 'task', 'scope']).optional(),
           reason: z.string().max(500).optional() }).safeParse(await readJson());
         if (!parsed.success) throw new HttpError(400, '无效的审批请求');
-        try { sendJson(200, await deps.approvals.resolve(id, parsed.data.decision, parsed.data.reason, parsed.data.grant)); }
+        if (parsed.data.decision === 'approved' && !ownerSessionKey) {
+          const row = deps.approvals.listPending().find(r => r.id === id);
+          if (row && mailApproval(row)) throw new HttpError(403, '邮件审批需要已配对的用户会话。');
+        }
+        try {
+          const result = await deps.approvals.resolve(id, parsed.data.decision, parsed.data.reason, parsed.data.grant);
+          sendJson(200, result ? visibleApproval(result, ownerSessionKey) : null);
+        }
         catch (error) { if (error instanceof ApprovalConfigError) throw new HttpError(409, error.message); throw error; }
         return true;
       }

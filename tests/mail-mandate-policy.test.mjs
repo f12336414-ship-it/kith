@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { SqliteMailMandates } from '../dist/adapters/storage/sqlite-mail-mandates.js';
 import { localMailClock, normalizeMailMandateSpec } from '../dist/contracts/mail-mandates.js';
+import { createImApprovalHandler } from '../dist/runtime/permissions/im-approval-reply.js';
+import { approvalCards } from '../web/approval-cards.js';
 import { buildMailAction } from '../dist/runtime/permissions/mail-intent.js';
 import { EventBus } from '../dist/kernel/event-bus.js';
 import { TaskApprovalGate } from '../dist/runtime/permissions/task-approval-gate.js';
@@ -62,6 +65,8 @@ test('hard envelope evidence and time window: no arbitrary fact, normalization p
   const {intent:i,input}=buildMailAction({...base,to:['team@EXAMPLE.TEST',A]},identity);
   assert.deepEqual(input.to,[A]);
   assert.notEqual(i.digest,buildMailAction({...base,html:'<b>hello</b>'},identity).intent.digest);
+  for (const text of ['password=sample_demo_value','password: "sample_demo_value"', '-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n-----END PRIVATE KEY-----'])
+    assert.throws(()=>buildMailAction({...base,text},identity),/敏感/);
   assert.notEqual(i.digest,buildMailAction({...base,text:'hello '},identity).intent.digest);
   assert.notEqual(buildMailAction({...base,cc:[B]},identity).intent.digest,buildMailAction({...base,bcc:[B]},identity).intent.digest);
   assert.notEqual(i.digest,buildMailAction(base,{...identity,id:'different'}).intent.digest);
@@ -80,6 +85,7 @@ test('user dispatch -> persistent attenuated child -> real handler -> transport;
   const rc=new DatabaseSync(x.dbFile);
   try{
     const independent=new SqliteMailMandates(rc);
+    assert.deepEqual(independent.getTaskGrant(child.id),{taskId:child.id,mandateId:m.id,mandateVersion:1,recipients:[A]});
     for(const p of [mail('1',{to:[B]}),mail('2',{cc:[B]}),mail('3',{bcc:[B]}),mail('4',{replyTo:B})]){
       assert.equal(independent.inspect(child.id,buildMailAction(p,identity).intent).mode,'DENY_USER_POLICY');
       await assert.rejects(x.send(child,p),/DENY_USER_POLICY/);
@@ -87,6 +93,9 @@ test('user dispatch -> persistent attenuated child -> real handler -> transport;
     await x.send(child,mail('authorized'));
     assert.equal(x.sent.length,1);
     assert.equal(x.s.actions.listByTask(child.id)[0].dispatchPhase,'confirmed');
+    x.config.policy={allowAll:true,defaults:{mail:'deny'},scopes:{main:{mail:'allow'}}};
+    await assert.rejects(x.send(child,mail('cannot mask global deny')));
+    x.config.policy={allowAll:true,defaults:{mail:'allow'},scopes:{}};
     x.config.localRule={decision:'deny',reason:'owner paused email'};
     await assert.rejects(x.send(child,mail('after the ban')),/owner paused/);
     x.config.localRule=null;
@@ -102,6 +111,10 @@ test('no binding/soft criteria -> exact one-off only; never expand, swap sender,
   const ask=x.send(free,payload);await until(x.pending);
   const first=x.pending();
   assert.equal(first.explanation.reusable,false);
+  assert.match(approvalCards([first]),/class="approval-details" open/);
+  const im=createImApprovalHandler({listPending:()=>x.gate.listPending(),resolveApproval:()=>assert.fail('digest-only consent')});
+  assert.match(await im('确认 '+first.id),/核对完整/);
+  assert.equal(x.pending().id,first.id);
   assert.throws(()=>x.gate.resolve(first.id,'approved',undefined,'scope'));
   payload.text='changed after prompt'; // caller cannot edit the captured action.
   x.gate.resolve(first.id,'approved');await ask;
@@ -116,6 +129,25 @@ test('no binding/soft criteria -> exact one-off only; never expand, swap sender,
   x.config.localRule={decision:'deny',reason:'owner paused email'};
   x.gate.resolve(x.pending().id,'approved');await assert.rejects(guarded);
   assert.equal(x.sent.length,1);
+});
+
+test('the store checks expiry and half-open local-time limits, including after dispatch and reopen',t=>{
+  const x=fixture(t),future=Date.UTC(new Date().getUTCFullYear()+2,1,2,0,0,0);
+  const first=new Date(future),w=localMailClock(first,'UTC').weekday;
+  const m=x.issue({weekdays:[w],timeZone:'UTC',startMinute:60,endMinute:120,expiresAt:new Date(future+75*60000).toISOString()}),r=x.task(m);
+  const reader=new DatabaseSync(x.dbFile);
+  try {
+    let at=future;
+    const p=new SqliteMailMandates(reader,()=>new Date(at)),i=buildMailAction(mail(),identity).intent;
+    for(const [minutes,mode] of [[59,'DENY_USER_POLICY'],[60,'ALLOW'],[74,'ALLOW'],[75,'DENY_USER_POLICY'],[120,'DENY_USER_POLICY']]){
+      at=future+minutes*60000;assert.equal(p.inspect(r.id,i).mode,mode);
+    }
+    const day=x.issue({dailyLimit:1,weekdays:[w],startMinute:0,endMinute:60,expiresAt:new Date(future+3*86400000).toISOString()}),r2=x.task(day);
+    at=future+60*60000;assert.equal(p.inspect(r2.id,i).mode,'DENY_USER_POLICY','end minute is excluded');
+    at=future+86400000;assert.equal(p.inspect(r2.id,i).mode,'DENY_USER_POLICY','weekday, independent of task dispatch time');
+    const bare=x.task(),kid=x.task(null,null,bare);
+    assert.equal(p.inspect(kid.id,i).mode,'DENY_SYSTEM','a grantless child cannot escalate to a one-time prompt');
+  }finally{reader.close()}
 });
 
 test('siblings share the same daily quota; racing intents cannot oversend, partial SMTP never frees it',async t=>{
@@ -148,6 +180,26 @@ test('reserve and debit are one write, revoke between reserve and dispatch block
   x.s.mailMandates.revoke(m.id,m.version,'user:urgent');
   assert.throws(()=>x.s.mailMandates.commitToSend(staged.actionId,intent,permit),/撤销/);
   a.release();assert.equal(x.sent.length,0);
+});
+
+test('independent worker threads / SQLite connections race for the final mandate slot',async t=>{
+  const x=fixture(t),m=x.issue({dailyLimit:1}),p=x.task(m),a=x.task(m,[A],p),b=x.task(m,[B],p);
+  const flag=new SharedArrayBuffer(8),view=new Int32Array(flag);
+  let ready=0;
+  const results=await Promise.all([[a,A],[b,B]].map(([r,target])=>new Promise((resolve,reject)=>{
+    const worker=new Worker(new URL('./helpers/mail-race-worker.mjs',import.meta.url),{workerData:{
+      dir:x.dir,dbFile:x.dbFile,taskId:r.id,identity,mail:mail(r.id,{to:[target]}),flag}});
+    let done=false;
+    worker.on('error',reject);
+    worker.on('exit',code=>{if(!done)reject(Error('Race worker exited '+code));});
+    worker.on('message',msg=>{
+      if(msg==='ready'){ if(++ready===2){Atomics.store(view,0,1);Atomics.notify(view,0);} }
+      else {done=true;resolve(msg);}
+    });
+  })));
+  assert.equal(results.filter(r=>r.ok).length,1);
+  assert.match(results.find(r=>!r.ok).reason,/额度/);
+  assert.equal(Atomics.load(view,1),1);assert.equal(x.s.actions.listRecent({platform:'email'}).length,1);
 });
 
 test('lost acknowledgement is not a retry permission, even if text or task changes',async t=>{

@@ -12,6 +12,7 @@ import { createAuthSettingsRoutes } from '../adapters/channels/web-routes-auth-s
 import { createBrowserRoutes } from '../adapters/channels/web-routes-browser.js';
 import { createChatTaskRoutes } from '../adapters/channels/web-routes-chat-tasks.js';
 import { createDiscoveryRoutes } from '../adapters/channels/web-routes-discovery.js';
+import { createMailMandateRoutes } from '../adapters/channels/web-routes-mail-mandates.js';
 import { createEmailRoutes } from '../adapters/channels/web-routes-emails.js';
 import { createKnowledgeRoutes } from '../adapters/channels/web-routes-knowledge.js';
 import { createLocalConstraintRoutes } from '../adapters/channels/web-routes-local-constraints.js';
@@ -203,6 +204,11 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
         return r;
       },
       onMcpsSaved: () => { void d.chatLane.resetSession('mcp updated').then(() => d.chatLane.warmUp()); },
+    }),
+    createMailMandateRoutes({
+      store: d.storage.mailMandates, actions: d.storage.actions, senderIdentity: (id) => d.emailService.senderIdentity(id),
+      scopeAvailable: scope => scope === 'main' || (scope.startsWith('ws:') && scope !== 'ws:discovery'
+        && d.workstreams.listWorkstreams().some(w => 'ws:' + w.slug === scope && w.status === 'active')),
     }),
     createEmailRoutes({ bindings: new EmailAccounts(d.settings, d.secrets), email: d.emailService }),
     createBrowserRoutes((params) => CdpLiveView.forRequest(params, { coordinator: d.browserCoordinator, forScope: d.forScope, getLoginSession: (id) => d.loginPrompts.getSessionContext(id) })),

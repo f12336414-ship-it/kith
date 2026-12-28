@@ -11,8 +11,12 @@ export function createEmailRoutes(deps: EmailRoutesDeps): WebRouteModule {
   const { bindings } = deps;
   return {
     name: 'emails',
-    async handle({ method, url, readJson, sendJson }) {
+    async handle({ method, url, readJson, sendJson, ownerSessionKey }) {
       const p = url.pathname;
+      // Do not let a program token redirect a user's already-authorized sender or credentials.
+      if ((p === '/api/emails' || p.startsWith('/api/emails/')) && ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method) && !ownerSessionKey) {
+        throw new HttpError(403, '变更或测试邮箱绑定需要已配对的本机浏览器。');
+      }
 
       if (method === 'GET' && p === '/api/emails') {
         sendJson(200, {

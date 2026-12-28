@@ -1,5 +1,5 @@
 import type { WebSessions } from './web-sessions.js';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { serveStatic } from './web-static.js';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { EventBusPort, KithEventMap, KithEventName } from '../../contracts/events.js';
@@ -197,7 +197,9 @@ export class WebChannel implements ChannelPort {
     }
 
     const apiToken = hasApiToken(req, this.authToken);
-    const authenticated = apiToken || !!this.options.sessions?.accepts(browserToken(req));
+    const cookie = browserToken(req);
+    const pairedBrowser = !apiToken && !!this.options.sessions?.accepts(cookie);
+    const authenticated = apiToken || pairedBrowser;
     if (method === 'POST' && url.pathname === '/api/session/pair' && this.options.sessions) {
       return this.options.sessions.pair(req, res, this.boundPort);
     }
@@ -246,6 +248,8 @@ export class WebChannel implements ChannelPort {
         req,
         res,
         authenticated,
+        // A programmatic API token is not a human's authority to issue a standing mandate.
+        ownerSessionKey: pairedBrowser ? createHash('sha256').update(cookie).digest('hex') : undefined,
         openEventStream: (subscribe: EventStreamSubscriber) => this.openEventStream(req, res, subscribe),
         readRaw: (maxBytes?: number) => readRawBody(req, maxBytes),
         readJson: (maxBytes?: number) => readJsonBody(req, maxBytes),

@@ -24,7 +24,7 @@ function parseIncludeRevoked(raw: string | null): boolean {
 export function createLocalConstraintRoutes(deps: LocalConstraintRoutesDeps): WebRouteModule {
   return {
     name: 'local-constraints',
-    async handle({ method, url, readJson, sendJson }) {
+    async handle({ method, url, readJson, sendJson, ownerSessionKey }) {
       const p = url.pathname;
       if (method === 'GET' && p === LIST_PATH) {
         const includeRevoked = parseIncludeRevoked(url.searchParams.get('includeRevoked'));
@@ -37,6 +37,11 @@ export function createLocalConstraintRoutes(deps: LocalConstraintRoutesDeps): We
 
       const revokeMatch = method === 'POST' ? REVOKE_RE.exec(p) : null;
       if (!revokeMatch) return false;
+      // Lifting a ban widens possible effects: a program token cannot claim human approval.
+      if (!ownerSessionKey) {
+        sendJson(403, { ok: false, error: '仅已配对的本机浏览器可撤销执行禁令。' });
+        return true;
+      }
 
       const id = decodePathParam(revokeMatch[1]).trim();
       if (!id) {

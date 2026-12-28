@@ -179,7 +179,9 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
   }
   if (key !== 'mail' && policy.allowAll && RULES[key].choices.some(v => v === 'allow')) return fixed('allow', '全部放行');
   const levels = layers(policy, t, key);
-  const config = levels.find(v => v.rules?.[key]);
+  // Migrated mail rules are ceilings only: a narrower legacy allow cannot mask a broader deny or ask.
+  const restrictive = key === 'mail' ? levels.find(v => v.rules?.mail === 'deny') ?? levels.find(v => v.rules?.mail === 'ask') : undefined;
+  const config = restrictive ?? levels.find(v => v.rules?.[key]);
   const notice = levels.find(v => v.notices?.[key]);
   const full = isPublish(key) && t.full && t.platform && t.account;
   let source = config?.source ?? (full ? '工位全授权' : '系统默认');

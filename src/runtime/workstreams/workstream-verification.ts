@@ -110,6 +110,8 @@ export function confirmWorkstreamVerification(
   const scopeId = `ws:${ws.slug}`;
   if (input.actionId && deps.actionRepo?.finish) {
     const act = deps.actionRepo.getById?.(input.actionId);
+    // Mail is reconciled only by the paired-owner management path, not a generic workstream resolution.
+    if (act?.platform === 'email' && act.actionType === 'send') return { ok: false, reason: 'mail_owner_review_required' as const };
     deps.actionRepo.finish(
       { actionId: input.actionId, status: input.outcome, note: input.note || `人工确认：${input.outcome}` },
       { taskId: act?.taskId ?? input.taskId ?? 'manual_verify', scopeId },

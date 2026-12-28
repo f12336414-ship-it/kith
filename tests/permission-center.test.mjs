@@ -55,7 +55,7 @@ function fixture(t) {
     createChatTaskRoutes({approvals:gate})];
   async function api(pathname,body,method=body?'POST':'GET'){
     let result;
-    for (const route of routes) if (await route.handle({method,url:{pathname},readJson:async()=>body,
+    for (const route of routes) if (await route.handle({method,url:{pathname},ownerSessionKey:"synthetic-owner",readJson:async()=>body,
       sendJson:(code,data)=>{assert.equal(code,200);result=data}}))return result;
     assert.fail('no route '+pathname);
   }
@@ -172,7 +172,14 @@ test('Scope consent is stored only on the server-selected target. Restricted or 
     h.gate.resolve(id,'denied');
     assert.equal((await r).optionId,'reject_once');
   }
-  for(const op of [tool('task_budget'),tool('kith_send_email'),tool('kith_register_l2_tool')]){
+  {
+    const r=h.run(tool('kith_send_email'));await until(h.pending);
+    const id=h.pending().id;
+    assert.equal(h.pending().explanation.reusable,false);
+    await assert.rejects(h.api('/api/approvals/'+id+'/resolve',{decision:'approved',grant:'scope'}),{statusCode:409});
+    h.gate.resolve(id,'denied');assert.equal((await r).optionId,'reject_once');
+  }
+  for(const op of [tool('task_budget'),tool('kith_register_l2_tool')]){
     const r=h.run(op);await until(h.pending);
     const id=h.pending().id;
     assert.equal(h.pending().explanation.reusable,true);
@@ -352,7 +359,6 @@ test('Global allowAll mode allows every authorizable operation while preserving 
     ['publish', tool('kith_action_reserve', { ...post, account: '' })],
     ['draft', tool('kith_action_reserve', { ...post, actionType: 'draft_save' })],
     ['reply', tool('kith_action_reserve', { ...post, actionType: 'reply' })],
-    ['mail', tool('kith_send_email')],
     ['unlock', tool('kith_action_reconcile', { status: 'failed_safe' })],
     ['desktop_mcp_mount', tool('desktop_mcp_mount')],
     ['kith_workstream_create', tool('kith_workstream_create', { autonomy: 'full' })],
@@ -362,6 +368,7 @@ test('Global allowAll mode allows every authorizable operation while preserving 
     assert.equal(v.source, '全部放行', label);
   }
 
+  assert.equal(decide(tool('kith_send_email'), ctx).decision, 'ask', 'legacy allowAll is not a mail mandate');
   // Hard boundaries remain denied even when allowAll is enabled.
   for (const [label, req, extraCtx = {}] of [
     ['env secret', command('cat .env')],
@@ -394,7 +401,7 @@ test('Global allowAll mode allows every authorizable operation while preserving 
   const draftAll = { ...granular, allowAll: true };
   const preview = await h.api('/api/approval-policy/preview', { selection: { scopeId: 'ws:alpha' }, previous: granular, policy: draftAll });
   for (const [key, spec] of Object.entries(RULES)) {
-    assert.equal(preview.effective[key].decision, spec.choices.includes('allow') ? 'allow' : spec.initial, spec.label);
+    assert.equal(preview.effective[key].decision, key === 'mail' ? 'ask' : spec.choices.includes('allow') ? 'allow' : spec.initial, spec.label);
     assert.equal(preview.effective[key].conditional, false, spec.label);
   }
   assert.equal(preview.total.expanded, 1);

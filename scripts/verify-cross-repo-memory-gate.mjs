@@ -59,6 +59,7 @@ const [
   { createSqliteStorage },
   { WebChannel },
   { createLocalConstraintRoutes },
+  { createChatTaskRoutes },
   { WebSessions },
   { DEFAULT_APPROVALS },
   { DEFAULT_MEMORY_SERVICE_SETTINGS },
@@ -90,6 +91,7 @@ const [
   kithImport('adapters/storage/sqlite-database.js'),
   kithImport('adapters/channels/web-channel.js'),
   kithImport('adapters/channels/web-routes-local-constraints.js'),
+  kithImport('adapters/channels/web-routes-chat-tasks.js'),
   kithImport('adapters/channels/web-sessions.js'),
   kithImport('contracts/permissions.js'),
   kithImport('contracts/settings-types.js'),
@@ -1478,12 +1480,13 @@ async function check10P1LocalConstraintsManagement() {
     },
     capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core', command: 'noop', args: [], env: [] }) },
     memory, tasks, billing: { record: () => {} }, messageRepo: store.messages, maintenance: store.maintenance, eventBus: bus,
-    onVerifiedUserMessage: ({ text, scopeId }) => localConstraints.captureFromVerifiedUserTurn(text, { scopeId }),
+    onVerifiedUserMessage: ({ text, scopeId, messageId }) => localConstraints.captureFromVerifiedUserTurn(text, { scopeId, sourceMessageId: messageId }),
   });
 
   const webChannel = new WebChannel(
     path.join(ROOT_DIR, 'web'),
     [
+      createChatTaskRoutes({chat: chatLane}),
       createLocalConstraintRoutes({
         localConstraints,
         journal: store.journal,
@@ -1512,16 +1515,6 @@ async function check10P1LocalConstraintsManagement() {
   await mcpServer.start();
 
   try {
-    // 1. Verified human chat captures CSDN publish constraint.
-    await chatLane.sendMessage('以后 CSDN 不要自动发布', { scopeId: 'main' });
-
-    const csdnTask = tasks.dispatchTask({ kind: 'workstream-step', project: 'csdn-ops', title: 'csdn step', payload: { autonomy: 'full' } }).task;
-    store.tasks.claim(csdnTask);
-    const activeCsdn = { task: csdnTask, resourceKeys: [], traceEvents: [], onLocksReleased() {} };
-    allowAllGate.bindActiveTaskLookup((id) => (id === csdnTask.id ? activeCsdn : undefined));
-    const csdnReq = toolReq('kith_action_reserve', { platform: 'csdn', account: 'me', actionType: 'publish', content: 'post' });
-    assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision, 'ask');
-
     // 2. Pair browser session & verify auth/CSRF/MCP isolation!
     const unauth = await rawHttpRequest({ port, method: 'GET', path: '/api/memory/local-constraints', headers: { Host: `127.0.0.1:${port}` } });
     assert.equal(unauth.status, 401);
@@ -1534,6 +1527,21 @@ async function check10P1LocalConstraintsManagement() {
     });
     assert.equal(pair.status, 200);
     const cookie = (Array.isArray(pair.headers['set-cookie']) ? pair.headers['set-cookie'][0] : String(pair.headers['set-cookie'])).split(';', 1)[0];
+    // 1. Verified human chat captures CSDN publish constraint.
+    const ownerTurn = await rawHttpRequest({
+      port, method: 'POST', path: '/api/chat/send',
+      headers: { Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${port}`, Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '以后 CSDN 不要自动发布', scopeId: 'main', requestId: 'owner-csdn-gate' }),
+    });
+    assert.equal(ownerTurn.status, 200);
+
+    const csdnTask = tasks.dispatchTask({ kind: 'workstream-step', project: 'csdn-ops', title: 'csdn step', payload: { autonomy: 'full' } }).task;
+    store.tasks.claim(csdnTask);
+    const activeCsdn = { task: csdnTask, resourceKeys: [], traceEvents: [], onLocksReleased() {} };
+    allowAllGate.bindActiveTaskLookup((id) => (id === csdnTask.id ? activeCsdn : undefined));
+    const csdnReq = toolReq('kith_action_reserve', { platform: 'csdn', account: 'me', actionType: 'publish', content: 'post' });
+    assert.equal(guard.checkAction({ rule: 'publish', toolName: 'kith_action_reserve', scopeId: 'ws:csdn-ops', platform: 'csdn' })?.decision, 'ask');
+
 
     const listRes = await rawHttpRequest({ port, method: 'GET', path: '/api/memory/local-constraints', headers: { Host: `127.0.0.1:${port}`, Cookie: cookie } });
     assert.equal(listRes.status, 200);

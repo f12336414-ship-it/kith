@@ -53,6 +53,7 @@ export interface LocalExecutionConstraint {
   actionKey: string;
   effect: LocalExecutionConstraintEffect;
   sourceText: string;
+  sourceMessageId?: string;
   createdAt: string;
   revokedAt?: string;
 }
@@ -63,6 +64,7 @@ export interface LocalExecutionConstraintInput {
   actionKey: string;
   effect: LocalExecutionConstraintEffect;
   sourceText: string;
+  sourceMessageId?: string;
   createdAt?: string;
 }
 

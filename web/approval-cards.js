@@ -44,7 +44,7 @@ export function approvalCards(approvals) {
           </div>
           ${why}
           ${metaHtml}
-          ${showDetails ? `<details class="approval-details"><summary>查看操作参数（已脱敏）</summary><pre class="approval-cmd">${escapeHtml(rawCmd)}</pre></details>` : ''}
+          ${showDetails ? `<details class="approval-details" ${detail?.rule === 'mail' ? 'open' : ''}><summary>${detail?.rule === 'mail' ? '核对实际发件箱、所有收件人及完整邮件草稿' : '查看操作参数（已脱敏）'}</summary><pre class="approval-cmd">${escapeHtml(rawCmd)}</pre></details>` : ''}
         </div>
         <div class="row-actions approval-actions">
           ${detail?.reusable ? `<select aria-label="授权有效范围" data-grant>

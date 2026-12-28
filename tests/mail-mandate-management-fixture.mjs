@@ -1,0 +1,48 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {createSqliteStorage} from '../dist/adapters/storage/sqlite-database.js';
+import {WebChannel} from '../dist/adapters/channels/web-channel.js';
+import {WebSessions} from '../dist/adapters/channels/web-sessions.js';
+import {createMailMandateRoutes} from '../dist/adapters/channels/web-routes-mail-mandates.js';
+import {createChatTaskRoutes} from '../dist/adapters/channels/web-routes-chat-tasks.js';
+import {createLocalConstraintRoutes} from '../dist/adapters/channels/web-routes-local-constraints.js';
+import {LocalConstraintStore} from '../dist/runtime/memory/local-constraint-store.js';
+import {SettingsStore} from '../dist/adapters/config/settings-store.js';
+import {createAuthSettingsRoutes} from '../dist/adapters/channels/web-routes-auth-settings.js';
+import {EventBus} from '../dist/kernel/event-bus.js';
+
+export async function fixture(t) {
+  let now=Date.now();
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'kith-mail-ui-')), store=createSqliteStorage(path.join(root,'state.sqlite'),root);
+  const bound={id:'office',email:'Owner@example.test'}, sessions=new WebSessions(root,path.join(root,'sessions'));
+  const local=new LocalConstraintStore(store.localConstraints), issuedTasks=[], chatTurns=[], resolutions=[];
+  const settings=new SettingsStore(root);
+  const auth={setSecret:async()=>{},removeSecret:async()=>{},listMaskedSecrets:()=>[]};
+  const policyRoutes=createAuthSettingsRoutes({settings,auth});
+  const pending={id:'wait',toolName:'kith_send_email',status:'pending',rawInputJson:JSON.stringify({bcc:['private@example.test'],text:'private draft'}),explanation:{rule:'mail'}};
+  const routes=[{name:'legacy-policy',handle:c=>(c.url.pathname==='/api/approval-policy'||(c.url.pathname.startsWith('/api/secrets')&&c.method!=='GET'))?policyRoutes.handle(c):Promise.resolve(false)},createMailMandateRoutes({store:store.mailMandates,actions:store.actions,now:()=>now,
+    senderIdentity:()=>bound,scopeAvailable:s=>s==='main'}),
+    createLocalConstraintRoutes({localConstraints:local}),createChatTaskRoutes({
+      chat:{sendMessage:async(text,o)=>{chatTurns.push(o);if(o.ownerInput)local.captureFromVerifiedUserTurn(text,{scopeId:o.scopeId,sourceMessageId:o.requestId});
+        return {messageId:o.requestId};}},
+      tasks:{dispatchTask:i=>{issuedTasks.push(i);return {task:{id:'synthetic-task-'+issuedTasks.length},deduplicated:false};}},
+      approvals:{listPending:()=>[pending],resolve:async(...r)=>{resolutions.push(r);return {...pending,status:r[1]};}}
+    }),{name:'synthetic-settings-data',async handle(c){
+      const data={'/api/settings':{settings:{}},'/api/secrets':{secrets:[]},'/api/mcps':{servers:[]},'/api/tools':{},
+        '/api/emails':{accounts:[bound],presets:[]},'/api/workstreams':{workstreams:[]}};
+      if(c.method!=='GET'||!Object.hasOwn(data,c.url.pathname))return false;
+      c.sendJson(200,data[c.url.pathname]);return true;
+    }}];
+  const web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),routes,new EventBus(),{port:0,sessions,getHealthStatus:()=>({online:true})});
+  await web.start(); const origin='http://127.0.0.1:'+web.getPort();
+  t.after(async()=>{await web.stop();store.close();fs.rmSync(root,{recursive:true,force:true});});
+  const token={Authorization:'Bearer '+web.getAuthToken()};
+  const call=async(p,b,h={})=>fetch(origin+p,{method:b===undefined?'GET':'POST',headers:{
+    ...(b===undefined?{}:{'Content-Type':'application/json',Origin:origin}),...h},...(b===undefined?{}:{body:JSON.stringify(b)})});
+  async function pair(){const r=await call('/api/session/pair',{code:sessions.issue()});assert.equal(r.status,200);return {Cookie:r.headers.get('set-cookie').split(';')[0]};}
+  const owner=await pair(), send=(p,b)=>call(p,b,owner);
+  return {store,settings,origin,bound,sessions,local,issuedTasks,chatTurns,resolutions,token,owner,call,pair,send,setNow:n=>{now=n;}};
+}

@@ -241,7 +241,7 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
     messageRepo: store.messages,
     maintenance: store.maintenance,
     eventBus: bus,
-    onVerifiedUserMessage: ({ text, scopeId }) => localStore.captureFromVerifiedUserTurn(text, { scopeId }),
+    onVerifiedUserMessage: ({ text, scopeId, messageId }) => localStore.captureFromVerifiedUserTurn(text, { scopeId, sourceMessageId: messageId }),
   });
 
   t.after(async () => {
@@ -285,7 +285,12 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
   assert.equal(permSession.evaluate(mainCsdnTask, csdnReserve, { workspaceDir: dir }).decision, 'allow');
 
   // Verified user chat turn expresses tightening directives -> immediately persists AND clears PermissionSession grants!
-  await chatLane.sendMessage('以后 CSDN 不要自动发布；严禁在 X 发帖', { scopeId: 'main' });
+  const pendingTurn = chatLane.sendMessage('以后 CSDN 不要自动发布；严禁在 X 发帖', {
+    scopeId: 'main', ownerInput: true, requestId: 'synthetic-owner-stop',
+  });
+  // Deliberately inspect before the async lane/model even starts.
+  assert.deepEqual(localStore.listActive().map(row => row.sourceMessageId), ['synthetic-owner-stop', 'synthetic-owner-stop']);
+  await pendingTurn;
   assert.equal(localStore.listActive().length, 2);
   assert.equal(permSession.evaluate(mainCsdnTask, csdnReserve, { workspaceDir: dir }).decision, 'ask');
   assert.equal(permSession.evaluate(mainCsdnTask, csdnReserve, { workspaceDir: dir }).source, '本地执行策略');
@@ -295,8 +300,26 @@ test('P0-3: Verified human chat tightening blocks action despite remote allow/ba
   assert.equal(localStore.listActive().length, 2);
 
   // Natural-language relaxing message in chat must NOT remove or weaken local constraints.
-  await chatLane.sendMessage('以后 CSDN 允许自动发布；允许在 X 发帖', { scopeId: 'main' });
+  await chatLane.sendMessage('以后 CSDN 允许自动发布；允许在 X 发帖', { scopeId: 'main', ownerInput: true });
   assert.equal(localStore.listActive().length, 2);
+
+  const quoted = await chatLane.sendMessage('朋友说“别发邮件”', {scopeId:'main',ownerInput:true});
+  assert.equal(localStore.listActive().length,2);
+  assert.doesNotMatch(quoted.reply,/已禁止受控邮件/);
+  for(const text of ['先别给小王发邮件','以后别给对方发邮件']){
+    const narrow=await chatLane.sendMessage(text,{scopeId:'main',ownerInput:true});
+    assert.match(narrow.reply,/没有改变/);assert.equal(localStore.listActive().length,2);
+  }
+  for(const text of ['如果我说先别发邮件会怎样？','禁止发送邮件吗？']){
+    await chatLane.sendMessage(text,{scopeId:'main',ownerInput:true});
+    assert.equal(localStore.listActive().length,2);
+  }
+  for(const text of ['别发邮件','先别发邮件','暂停发邮件']){
+    const receipt=await chatLane.sendMessage(text,{scopeId:'main',ownerInput:true});
+    assert.match(receipt.reply,/已禁止受控邮件发送/);
+    const mail=localStore.listActive().find(c=>c.actionKey==='mail');assert.ok(mail);
+    assert.equal(localStore.revokeConstraint(mail.id),true);
+  }
 
   // Remote Memory sync later sends 'allow' + historical backfill -> local tightenings MUST STILL HOLD!
   guard.update(
