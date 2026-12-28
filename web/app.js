@@ -704,8 +704,14 @@ $('drawer-backdrop').addEventListener('click', closeDrawer);
 $('btn-open-settings').addEventListener('click', () => openSettings());
 $('btn-open-goals').addEventListener('click',()=>{closeDrawer();void openGoals();});
 $('btn-discuss-new-goal').addEventListener('click',async()=>{
+  const mode=goalsView.taskMode();
   switchView('chat');await switchChatScope('main').catch(err=>showToast(err.message));
-  $('chat-input').focus();
+  const input=$('chat-input');
+  if(!input.value.trim()&&mode!=='runs'){
+    input.value=mode==='recurring'?'我想交给你一个长期任务：':'我想交给你一个临时任务：';
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  input.focus();
 });
 $('btn-close-goals').addEventListener('click',()=> $('goals-dialog').close());
 $('btn-mobile-settings').addEventListener('click', () => openSettings());

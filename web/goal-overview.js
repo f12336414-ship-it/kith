@@ -79,7 +79,7 @@ const shortDate=at=>at&&Number.isFinite(Date.parse(at))?new Intl.DateTimeFormat(
 const currentTaskId=g=>g.current?.taskId||(g.kind==='workstream'?g.current?.id:undefined);
 
 /** Each planned task is listed once. Execution records are individually accessible, never inferred. */
-export function buildTaskBoard(goals,runs,mode='tasks',showSandbox=false){
+export function buildTaskBoardViews(goals,runs,showSandbox=false){
   const allRuns=runs||[],byId=new Map(allRuns.map(r=>[r.id,r]));
   const normalRuns=allRuns.filter(r=>showSandbox||r.kind!=='sandbox');
   const planRows=goals.map(g=>{
@@ -95,7 +95,7 @@ export function buildTaskBoard(goals,runs,mode='tasks',showSandbox=false){
       :g.status==='active'&&g.kind==='mission'&&g.next?'queued'
       :g.pendingDecision?'waiting_user':rawState;
     const worker=actual?.status==='queued'?undefined:actual?.workerAssignment?.workerId?{id:actual.workerAssignment.workerId,name:actual.workerAssignment.workerName}:g.current?.worker;
-    const trigger=g.kind==='mission'?'一次性计划':(g.triggers||[]).length?(g.triggers||[]).map(t=>triggerKinds[t.kind]||'触发').filter((x,i,a)=>a.indexOf(x)===i).join(' / '):'长期目标';
+    const trigger=g.kind==='mission'?(g.progress?.total>0?g.progress.completed+'/'+g.progress.total+' 步完成':'尚无计划步骤'):(g.triggers||[]).length?(g.triggers||[]).map(t=>triggerKinds[t.kind]||'触发').filter((x,i,a)=>a.indexOf(x)===i).join(' / '):'未登记自动触发';
     const nextAt=(g.triggers||[]).filter(t=>!['paused','disabled'].includes(t.status)&&Number.isFinite(Date.parse(t.nextAt))).map(t=>t.nextAt).sort()[0]||g.next?.at;
     const parent=planChild(g,goals);
     const baseGroup=statusGroup(state,Boolean(g.pendingDecision));
@@ -104,25 +104,28 @@ export function buildTaskBoard(goals,runs,mode='tasks',showSandbox=false){
       state,group,stateLabel:label(state),pendingDecision:group==='decision'&&state!=='waiting_approval'&&state!=='waiting_user',worker,taskId:currentTaskId(g),trigger,
       schedule:nextAt&&rawState==='active'?'下次 '+shortDate(nextAt):'',
       latestAt:actual?.updatedAt||latestRun?.updatedAt||g.progress?.latest?.at,updatedAt:g.updatedAt,
-      search:[g.title,g.objective,g.current?.title,g.next?.title,parent?.title,worker?.name,trigger,g.pendingDecision].filter(Boolean).join(' ')};
+      search:[g.title,g.objective,g.current?.title,g.next?.title,parent?.title,worker?.name,trigger,...(g.triggers||[]).map(t=>t.label),g.pendingDecision].filter(Boolean).join(' ')};
   });
   const runRows=normalRuns.map(r=>{
     const owner=goals.find(g=>g.id===r.capabilityCeiling?.missionId)||goals.find(g=>g.scopeId===r.scopeId&&g.kind==='workstream');
-    return {id:runId(r.id),kind:'run',run:r,title:r.title||'未命名执行',subtitle:owner?.title||'独立执行',state:r.status,group:statusGroup(r.status),
+    const parent=r.parentTaskId&&byId.get(r.parentTaskId);
+    const source=r.capabilityCeiling?.missionId||r.kind==='mission-step'?'临时任务':r.kind==='workstream-step'?'长期任务':r.parentTaskId?'子任务执行':['sandbox','system-sandbox'].includes(r.kind)?'沙箱执行':'独立任务';
+    return {id:runId(r.id),kind:'run',run:r,title:r.title||'未命名执行',subtitle:parent?.title||owner?.title||(r.parentTaskId?'关联子任务':'独立执行'),state:r.status,group:statusGroup(r.status),
       stateLabel:r.status==='done'?'已结束':RUN_STATUS_LABELS[r.status]||label(r.status),worker:r.workerAssignment?.workerId?{id:r.workerAssignment.workerId,name:r.workerAssignment.workerName}:undefined,
-      taskId:r.id,trigger:owner?'目标执行':'任务执行',schedule:'',latestAt:r.receipt?.finishedAt||r.updatedAt,updatedAt:r.updatedAt,
-      search:[r.title,owner?.title,r.workerAssignment?.workerName,r.kind].filter(Boolean).join(' ')};
+      taskId:r.id,trigger:source,schedule:'',latestAt:r.receipt?.finishedAt||r.updatedAt,updatedAt:r.updatedAt,
+      search:[r.title,parent?.title,owner?.title,r.workerAssignment?.workerName,r.kind,source].filter(Boolean).join(' ')};
   });
-  const rows=mode==='runs'?runRows:[...planRows,...runRows.filter(r=>!['workstream-step','mission-step'].includes(r.run.kind)&&!r.run.capabilityCeiling?.missionId)];
-  return rows.sort((a,b)=>boardGroups.findIndex(x=>x.id===a.group)-boardGroups.findIndex(x=>x.id===b.group)||String(b.updatedAt||'').localeCompare(String(a.updatedAt||'')));
+  const standalone=runRows.filter(r=>!['workstream-step','mission-step','sandbox','system-sandbox'].includes(r.run.kind)&&!r.run.parentTaskId&&!r.run.capabilityCeiling?.missionId);
+  const ordered=rows=>rows.sort((a,b)=>boardGroups.findIndex(x=>x.id===a.group)-boardGroups.findIndex(x=>x.id===b.group)||String(b.updatedAt||'').localeCompare(String(a.updatedAt||'')));
+  return {temporary:ordered([...planRows.filter(r=>r.kind==='mission'),...standalone]),recurring:ordered(planRows.filter(r=>r.kind==='workstream')),runs:ordered(runRows)};
 }
-function boardRow(row,selected){
+function boardRow(row,selected,mode){
   const worker=row.worker?.id;
   return `<article class="task-board-row" ${row.kind==='run'?'data-run-id':'data-overview-id'}="${esc(row.kind==='run'?row.run.id:row.id)}" data-board-key="${esc(row.id)}" data-board-state="${esc(row.group)}">
-    <button type="button" class="task-board-title" data-select-task="${esc(row.id)}" aria-pressed="${selected===row.id}"><strong>${esc(row.title)}</strong><small>${esc(row.subtitle)}</small></button>
+    <button type="button" class="task-board-title" data-select-task="${esc(row.id)}" aria-pressed="${selected===row.id}"><strong>${esc(row.title)}</strong><small>${esc(row.subtitle)}</small>${mode==='recurring'?'<small class="task-board-mobile-trigger">'+esc([row.trigger,row.schedule].filter(Boolean).join(' · '))+'</small>':''}</button>
     <span class="task-board-state" data-state="${esc(row.state)}"><i aria-hidden="true"></i><span>${esc(row.stateLabel)}${row.pendingDecision?'<small class="task-board-pending">待你决定</small>':''}</span></span>
     <div class="task-board-worker">${worker?`<button type="button" class="task-board-inline" data-goal-worker="${esc(worker)}">${workerPortrait(worker,'sm')}<span>${esc(row.worker.name||'AI 执行者')}</span></button>`:'<span class="muted">未记录</span>'}</div>
-    <div class="task-board-trigger"><span>${esc(row.trigger)}</span>${row.schedule?`<small>${esc(row.schedule)}</small>`:''}</div>
+    <div class="task-board-trigger"><span>${esc(mode==='temporary'&&row.kind==='run'?'单次执行':row.trigger)}</span>${row.schedule?`<small>${esc(row.schedule)}</small>`:''}</div>
     <div class="task-board-recent"><span>${esc(shortDate(row.latestAt))}</span>${row.taskId?`<button type="button" class="task-board-inline task-board-trace" data-goal-task="${esc(row.taskId)}" title="查看本次任务轨迹">轨迹 <span aria-hidden="true">↗</span></button>`:''}</div>
   </article>`;
 }
@@ -178,20 +181,28 @@ function nodeRow(mission,node,nodes){
     </details></li>`;
 }
 
-export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnostics,openDiscussion,openPreview,openWorker,openTask,onCount,getRuns=()=>[],getRunsWarning=()=>'',onRunsChanged=()=>{}}){
-  let revision=0,timer,busy=false,records=new Map(),lastOverview='',lastDetail='',lastMetrics='',selected=null,mode='tasks',filter='all',query='',showSandbox=false,failed=false,ready=false;
-  root.innerHTML=`<div class="task-board-metrics" aria-label="任务统计" data-board-metrics></div>
-    <div class="task-board-toolbar"><div class="task-board-tabs" role="group" aria-label="任务类型"><button type="button" class="task-board-tab" data-board-mode="tasks" aria-pressed="true">任务总览</button><button type="button" class="task-board-tab" data-board-mode="runs" aria-pressed="false">每次执行</button><span class="task-board-total" data-board-total></span></div>
+const boardModes={
+  temporary:{title:'临时任务',description:'一次性委托，完成即结束',column:'任务进度',empty:'暂无临时任务',hint:'告诉 Kith 这次要完成什么。'},
+  recurring:{title:'长期任务',description:'持续跟进、定时或事件触发',column:'触发条件 / 下次',empty:'暂无长期任务',hint:'告诉 Kith 需要持续负责什么，可约定执行时间或触发事件。'},
+  runs:{title:'执行记录',description:'每次派工、回执与证据',column:'任务来源',empty:'暂无执行记录',hint:'任务触发或派工后，会在这里记录每一次执行。'},
+};
+
+export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnostics,openDiscussion,openPreview,openWorker,openTask,onCount,getRuns=()=>[],getRunsWarning=()=>'',onRunsChanged=()=>{},onModeChanged=(_mode)=>{}}){
+  let revision=0,timer,busy=false,records=new Map(),lastOverview='',lastDetail='',lastMetrics='',selected=null,mode='temporary',filter='all',query='',showSandbox=false,failed=false,ready=false;
+  root.innerHTML=`<nav class="task-board-tabs" aria-label="任务类型">${Object.entries(boardModes).map(([id,m])=>`<button type="button" class="task-board-tab" data-board-mode="${id}" aria-label="${m.title}" aria-pressed="${id===mode}"><span class="task-board-tab-head"><strong>${m.title}</strong><span class="task-board-tab-count" data-tab-count>—</span></span><span class="task-board-tab-desc">${m.description}</span><span class="task-board-tab-attention" data-tab-attention hidden></span></button>`).join('')}</nav>
+    <div class="task-board-metrics" aria-label="当前类型状态统计" data-board-metrics></div>
+    <div class="task-board-toolbar"><span class="task-board-total" data-board-total></span>
     <label class="task-board-search"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg><span class="visually-hidden">搜索任务</span><input type="search" aria-label="搜索任务" placeholder="搜索任务、执行者…" data-board-search></label>
     <label class="task-board-select"><span class="visually-hidden">按状态筛选</span><select aria-label="按状态筛选" data-board-filter><option value="all">全部状态</option>${boardGroups.map(g=>`<option value="${g.id}">${g.title}</option>`).join('')}</select></label><label class="task-board-sandbox" hidden><input type="checkbox" data-board-sandbox> 含沙箱</label></div>
     <p data-board-run-warning class="goal-error task-board-warning" role="status" hidden></p><div class="goal-overview-status" role="status">正在读取任务…</div>
-    <div class="task-board-layout"><div class="task-board-list"><div class="task-board-columns" aria-hidden="true"><span>任务名称</span><span>状态</span><span>执行者</span><span>触发条件</span><span>最近记录</span></div><div data-goal-overview-list></div></div>
+    <div class="task-board-layout"><div class="task-board-list"><div class="task-board-columns" aria-hidden="true"><span>任务名称</span><span>状态</span><span>执行者</span><span data-board-column>任务进度</span><span>最近记录</span></div><div data-goal-overview-list></div></div>
     <aside id="task-board-detail" class="task-board-detail" aria-label="选中任务详情" hidden><header><span>任务详情</span><button type="button" class="btn btn-sm" data-board-close aria-label="关闭任务详情">关闭</button></header><div data-board-detail-body></div></aside></div>`;
   const list=root.querySelector('[data-goal-overview-list]'),live=root.querySelector('.goal-overview-status'),metrics=root.querySelector('[data-board-metrics]');
   const detailPanel=/** @type {HTMLElement} */ (root.querySelector('#task-board-detail'));
   const detailBody=root.querySelector('[data-board-detail-body]'),layout=root.querySelector('.task-board-layout');
   const note=text=>live.textContent=text;
-  const rows=()=>buildTaskBoard([...records.values()],getRuns(),mode,showSandbox);
+  const views=()=>buildTaskBoardViews([...records.values()],getRuns(),showSandbox);
+  const rows=()=>views()[mode];
   const searchEl=/** @type {HTMLInputElement} */ (root.querySelector('[data-board-search]')),filterEl=/** @type {HTMLSelectElement} */ (root.querySelector('[data-board-filter]'));
   function preserveFocus(container,fn){
     const active=document.activeElement,anchor=active instanceof HTMLElement&&container.contains(active)?active:null;
@@ -208,19 +219,28 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
   }
   function renderList(){
     const warning=root.querySelector('[data-board-run-warning]'),warningText=getRunsWarning();if(warning){warning.textContent=warningText;warning.toggleAttribute('hidden',!warningText);}
-    if(!ready||failed){list.innerHTML='';lastMetrics='';metrics.innerHTML='';root.querySelector('[data-board-total]').textContent='';return;}
-    const all=rows(), counts=Object.fromEntries(boardGroups.map(g=>[g.id,all.filter(r=>r.group===g.id).length]));
-    const total=root.querySelector('[data-board-total]');total.textContent=all.length+(mode==='runs'?' 次（近期与未结束）':' 项');total.setAttribute('title','包含近 50 条执行记录和所有未结束/待处理执行，不代表全量历史。');
-    metrics.setAttribute('aria-label',mode==='runs'?'执行记录状态统计':'任务总览状态统计（长期目标、一次性计划与独立任务）');
-    const cards=[['decision','待你处理',counts.decision],['review','待核验',counts.review],['running','进行中',counts.running],['queued','等待执行',counts.queued],['ended','已结束',counts.ended]];
+    const tabs=root.querySelectorAll('[data-board-mode]');
+    if(!ready||failed){list.innerHTML='';lastMetrics='';metrics.innerHTML='';root.querySelector('[data-board-total]').textContent='';tabs.forEach(b=>{b.querySelector('[data-tab-count]').textContent='—';b.querySelector('[data-tab-attention]').setAttribute('hidden','');b.removeAttribute('aria-description');});return;}
+    const byMode=views();
+    tabs.forEach(b=>{
+      const id=b.getAttribute('data-board-mode'),items=byMode[id],attention=items.filter(r=>['decision','review'].includes(r.group)).length;
+      b.querySelector('[data-tab-count]').textContent=items.length+(id==='runs'?' 次':' 项');
+      const badge=b.querySelector('[data-tab-attention]');badge.textContent=attention?'需处理 '+attention+' 项':'';
+      badge.toggleAttribute('hidden',!attention);b.setAttribute('aria-description',items.length+' '+(id==='runs'?'次执行':'项任务')+(attention?'，'+attention+' 项需处理':''));
+    });
+    root.querySelector('[data-board-column]').textContent=boardModes[mode].column;
+    const all=byMode[mode], counts=Object.fromEntries(boardGroups.map(g=>[g.id,all.filter(r=>r.group===g.id).length]));
+    const total=root.querySelector('[data-board-total]');total.textContent=boardModes[mode].title+' · '+all.length+(mode==='runs'?' 次（近期与未结束）':' 项');total.setAttribute('title',mode==='recurring'?'已保存的长期任务':mode==='runs'?'包含近 50 条执行记录和所有未结束/待处理执行，不代表全量历史。':'已保存的一次性计划与近期、未结束的独立任务。');
+    metrics.setAttribute('aria-label',boardModes[mode].title+'状态统计');
+    const cards=mode==='recurring'?[['decision','待你处理',counts.decision],['review','待核验',counts.review],['running','进行中',counts.running],['recurring','长期跟进',counts.recurring],['paused','已暂停',counts.paused]]:[['decision','待你处理',counts.decision],['review','待核验',counts.review],['running','进行中',counts.running],['queued','等待执行',counts.queued],['ended','已结束',counts.ended]];
     const metricSignature=JSON.stringify([cards,filter]);
     if(metricSignature!==lastMetrics){lastMetrics=metricSignature;preserveFocus(metrics,()=>{metrics.innerHTML=cards.map(([id,title,n])=>`<button type="button" class="task-board-metric" data-board-stat="${id}" aria-pressed="${filter===id}"><span><i data-dot="${id}" aria-hidden="true"></i>${title}</span><strong>${n}</strong></button>`).join('');});}
     const match=all.filter(r=>(filter==='all'||r.group===filter)&&(!query||r.search.toLocaleLowerCase().includes(query)));
-    const signature=JSON.stringify([match,selected]);if(signature===lastOverview)return;lastOverview=signature;
+    const signature=JSON.stringify([mode,match,selected]);if(signature===lastOverview)return;lastOverview=signature;
     preserveFocus(list,()=>{list.innerHTML=match.length?boardGroups.filter(g=>match.some(r=>r.group===g.id)).map(g=>{
       const subset=match.filter(r=>r.group===g.id);
-      return `<section class="task-board-group" data-group="${g.id}"><header><i data-dot="${g.id}" aria-hidden="true"></i><h3>${g.title}</h3><span>${subset.length}</span></header>${subset.map(r=>boardRow(r,selected)).join('')}</section>`;
-    }).join(''):`<div class="goal-empty"><strong>${all.length?'当前筛选没有匹配的任务':mode==='runs'?'暂无执行记录':'还没有需要跟进的目标'}</strong><p>${all.length?'调整搜索或切换筛选查看其他任务。':'在对话中告诉 Kith 要完成什么，确认后会在这里显示。'}</p></div>`;});
+      return `<section class="task-board-group" data-group="${g.id}"><header><i data-dot="${g.id}" aria-hidden="true"></i><h3>${g.title}</h3><span>${subset.length}</span></header>${subset.map(r=>boardRow(r,selected,mode)).join('')}</section>`;
+    }).join(''):`<div class="goal-empty"><strong>${all.length?'当前筛选没有匹配的任务':boardModes[mode].empty}</strong><p>${all.length?'调整搜索或切换筛选查看其他任务。':boardModes[mode].hint}</p></div>`;});
   }
   function runDetail(row){
     const r=row.run;
@@ -260,7 +280,7 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
     const target=[...list.querySelectorAll('[data-select-task]')].find(el=>el.getAttribute('data-select-task')===previous);if(target instanceof HTMLElement)target.focus({preventScroll:true});else searchEl.focus();
   }
   function selectMode(value){
-    mode=value==='runs'?'runs':'tasks';selected=null;lastDetail='';detailBody.replaceChildren();filter='all';query='';searchEl.value='';filterEl.value='all';root.querySelector('.task-board-sandbox').toggleAttribute('hidden',mode!=='runs');
+    mode=Object.hasOwn(boardModes,value)?value:'temporary';onModeChanged(mode);selected=null;lastDetail='';detailBody.replaceChildren();filter='all';query='';searchEl.value='';filterEl.value='all';root.querySelector('.task-board-sandbox').toggleAttribute('hidden',mode!=='runs');
     root.querySelectorAll('[data-board-mode]').forEach(el=>el.setAttribute('aria-pressed',String(el.getAttribute('data-board-mode')===mode)));renderList();renderDetail();
   }
   searchEl.addEventListener('input',()=>{query=searchEl.value.trim().toLocaleLowerCase();renderList();});
@@ -340,7 +360,7 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
       const groups=groupGoals(goals);onCount?.(groups.active.length);
       renderList();renderDetail();
       if(!live.textContent.startsWith('已请求')&&!live.textContent.startsWith('未能完成'))note('');
-    }catch(err){if(seq===revision){failed=true;lastOverview='';lastMetrics='';records=new Map();list.textContent='';metrics.textContent='';root.querySelector('[data-board-total]').textContent='';note('无法读取当前目标：'+err.message+'。未能确认最新进展。');onCount?.(null);selected=null;renderDetail();}}
+    }catch(err){if(seq===revision){failed=true;lastOverview='';lastMetrics='';records=new Map();list.textContent='';metrics.textContent='';root.querySelector('[data-board-total]').textContent='';renderList();note('无法读取当前目标：'+err.message+'。未能确认最新进展。');onCount?.(null);selected=null;renderDetail();}}
   }
   root.addEventListener('click',e=>{
     const b=e.target instanceof Element?e.target.closest('button'):null;
@@ -381,8 +401,9 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
   async function focusGoal(id){
     await refresh();
     if(!records.has(id)){showToast?.('没有找到对应的目标，可能属于早期运行记录。');return;}
-    if(mode!=='tasks')selectMode('tasks');query='';searchEl.value='';filter='all';filterEl.value='all';select(id);
+    const nextMode=records.get(id).kind==='workstream'?'recurring':'temporary';if(mode!==nextMode)selectMode(nextMode);query='';searchEl.value='';filter='all';filterEl.value='all';select(id);
   }
-  return {refresh,scheduleRefresh(){clearTimeout(timer);timer=setTimeout(()=>void refresh(),150);},focusGoal,
+  onModeChanged(mode);
+  return {getMode:()=>mode,refresh,scheduleRefresh(){clearTimeout(timer);timer=setTimeout(()=>void refresh(),150);},focusGoal,
     runsChanged(){renderList();renderDetail();},showSandboxRuns(){selectMode('runs');showSandbox=true;root.querySelector('[data-board-sandbox]').checked=true;renderList();renderDetail();}};
 }

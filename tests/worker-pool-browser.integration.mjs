@@ -110,7 +110,7 @@ test('real Work browser: reusable profiles, independent goals, real daily and ev
       const before=e.workstreams.listWorkstreams().length,w1=await createWorker('复用执行者 A');
       assert.equal(e.workstreams.listWorkstreams().length,before,'creating worker does not create goal');
       assert.equal(e.store.monitors.listPlans('x-feed').length,0);
-      await page.locator('[data-view=goals]').click();await goal('x-feed').waitFor();
+      await page.locator('[data-view=goals]').click();await page.getByRole('button',{name:'长期任务',exact:true}).click();await goal('x-feed').waitFor();await goal('csdn-job').waitFor();
       assert.equal(await page.locator('#view-goals [data-worker-id]').count(),0);
       async function openTrigger(slug){
         await selectGoal(slug);const details=selectedGoal.locator('[data-goal-triggers]');
@@ -136,6 +136,14 @@ test('real Work browser: reusable profiles, independent goals, real daily and ev
       const sub=e.store.subscriptions.listSubscriptions('email-ops').find(s=>s.eventType==='email.inbound');
       assert.equal(sub.source,'email');assert.equal(sub.matchPattern,'面试通知（测试）');
       await selectedGoal.locator('.goal-trigger-summary').getByText(/已登记/).waitFor();
+      assert.match(await goal('x-feed').locator('.task-board-trigger').innerText(),/定时/);
+      assert.match(await goal('email-ops').locator('.task-board-trigger').innerText(),/事件/);
+      if(process.env.KITH_RECURRING_PLATFORM_SCREENSHOT){
+        await page.locator('[data-board-close]').click();
+        await page.locator('#toast-region .toast').waitFor({state:'hidden'});
+        await page.locator('.goal-work-page').evaluate(e=>{e.scrollTop=0;});
+        await page.screenshot({path:process.env.KITH_RECURRING_PLATFORM_SCREENSHOT,animations:'disabled'});
+      }
       // Actual daily occurrence via owner manual trigger, not mock progress.
       await selectGoal('x-feed');const dailyDetails=selectedGoal.locator('[data-goal-triggers]');
       if(!(await dailyDetails.evaluate(el=>el.open)))await dailyDetails.locator(':scope > summary').click();

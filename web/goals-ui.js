@@ -138,7 +138,9 @@ export function initGoalsView({ api, workStore, showToast, openPreview, onAfterM
   };
 
   const goalOverview=renderGoalOverview($('goal-overview'),{api,showToast,openPreview,openDecisions,
-    openDiagnostics:slug=>void selectDesk(slug),openDiscussion,openWorker,openTask,getRuns:()=>workStore.getTasks(),getRunsWarning:()=>workStore.getTaskReadWarning(),onRunsChanged:()=>workStore.refreshAll(),onCount:n=>{
+    openDiagnostics:slug=>void selectDesk(slug),openDiscussion,openWorker,openTask,getRuns:()=>workStore.getTasks(),getRunsWarning:()=>workStore.getTaskReadWarning(),onRunsChanged:()=>workStore.refreshAll(),onModeChanged:mode=>{
+      $('btn-discuss-new-goal').textContent=mode==='recurring'?'＋ 新建长期任务':mode==='temporary'?'＋ 新建临时任务':'＋ 新建任务';
+    },onCount:n=>{
       $('badge-goals').textContent=n==null?'':String(n);$('badge-goals').classList.toggle('hidden',!n);
     }});
   workStore.setRefreshHook(() => goalOverview.refresh());
@@ -207,6 +209,7 @@ export function initGoalsView({ api, workStore, showToast, openPreview, onAfterM
     selectTab,
     selectDesk,
     focusGoal: id => goalOverview.focusGoal(id),
+    taskMode: () => goalOverview.getMode(),
     runAction,
     handleLiveActivity: (ev) => workStore.applyLiveActivity(ev),
     selectedSlug: () => workStore.getSelectedSlug(),
