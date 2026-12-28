@@ -214,7 +214,7 @@ test('approval releases business locks but still consumes the connection limit a
   const locks = new ResourceLockManager(store.locks), runs = [];
   const manager = new TaskLaneManager({
       permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
-    workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks, eventBus: bus,
+    workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks, eventBus: bus, workerProfiles:store.workers,
     admission: (task, active) => modelAdmission(settings.get().models, task, active),
     engine: { name: 'acp:fake', async createSession(options) {
       return { sessionId: options.taskId, close: async () => {}, cancel: async () => {}, async prompt(text) {

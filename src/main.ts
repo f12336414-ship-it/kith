@@ -151,7 +151,7 @@ async function bootstrap(): Promise<void> {
   const actionGuard = new ExternalActionGuard({ repo: storage.actions, mailMandates: storage.mailMandates, eventBus, notifier });
   actionGuard.reconcileOnStartup(); actionGuard.start();
   const missions: MissionOrchestrator = new MissionOrchestrator({ workspaceDir: WORKSPACE_DIR, missionRepo: storage.missions, tasks, cancelTask: (id, caller) => taskLane.cancelTask(id, caller), workstreams: storage.workstreams, messageRepo: storage.messages, proactive, eventBus, schedulerControl: storage.schedulerControl, readArtifact: (p) => storage.maintenance.readArtifact(p), listTaskActions: id => storage.actions.listByTask!(id), verifyArtifact: (p, owner) => storage.artifacts.verifyOwnedArtifact?.(p, owner) === true, ackTaskDelivery: (id) => storage.tasks.ackDelivery(id), invalidateChatScope: (s) => invalidateChatScope?.(s), ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }) });
-  const missionPromotion = new MissionPromotionService({ missionRepo: storage.missions, workstreamRepo: storage.workstreams, workstreams, memory, messageRepo: storage.messages, proactive, eventBus, invalidateChatScope: (s) => invalidateChatScope?.(s) });
+  const missionPromotion = new MissionPromotionService({ missionRepo: storage.missions, workers: storage.workers, messageRepo: storage.messages, proactive, eventBus, invalidateChatScope: (s) => invalidateChatScope?.(s) });
   const discovery = new DiscoveryService({
     repo: storage.discovery,
     getSettings: () => settings.get().discovery ?? DEFAULT_DISCOVERY_SETTINGS,
@@ -238,7 +238,7 @@ async function bootstrap(): Promise<void> {
     onSecretChanged: (key) => { if (key === (settings.get().im.qqBot?.appSecretName || 'QQBOT_APP_SECRET')) void qqBotChannel.reload(); loginPrompts.syncSecretSaved(key); },
   });
   const taskLane: TaskLaneManager = new TaskLaneManager({
-    workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks,
+    workspaceDir: WORKSPACE_DIR, canonicalizePath: canonicalPath, taskRepo: storage.tasks, approvalRepo: storage.approvals, locks, workerProfiles: storage.workers,
     actionRepo: storage.actions, scheduleRepo: storage.schedule,
     schedulerControl: storage.schedulerControl, onResume: () => { workstreamRuntime.resumeScheduling(); try { missions.reconcileOnStartup(); } catch {} },
     launchProfile: async name => {

@@ -1,3 +1,4 @@
+import { parseMonitorLocalSchedule } from '../../contracts/monitor-calendar.js';
 import type {
   EventInboxRepo,
   EventSubscriptionRepo,
@@ -57,7 +58,16 @@ export function createMonitoringRoutes(deps: MonitoringRoutesDeps): WebRouteModu
         if (!VALID_KINDS.has(kind)) throw new HttpError(400, 'Invalid monitor plan kind');
         const status = body.status ? String(body.status) as MonitorPlanStatus : undefined;
         if (status && !VALID_STATUSES.has(status)) throw new HttpError(400, 'Invalid plan status');
-        const input: UpsertMonitorPlanInput = {
+        let daily: Pick<UpsertMonitorPlanInput,'scheduleLocalTime'|'scheduleTimeZone'> = {};
+        if (body.scheduleLocalTime !== undefined || body.scheduleTimeZone !== undefined) {
+          if (body.scheduleLocalTime === null && body.scheduleTimeZone === null) daily={scheduleLocalTime:null,scheduleTimeZone:null};
+          else {
+            if (kind!=='scheduled_task') throw new HttpError(400,'Daily schedule is only valid for scheduled_task');
+            try { daily=parseMonitorLocalSchedule(body.scheduleLocalTime,body.scheduleTimeZone); }
+            catch (error) { throw new HttpError(400, error instanceof Error ? error.message : 'Invalid daily schedule'); }
+          }
+        }
+        const input: UpsertMonitorPlanInput = { ...daily,
           id: typeof body.id === 'string' ? body.id : undefined,
           slug,
           name: String(body.name ?? '').trim(),

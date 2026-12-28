@@ -46,9 +46,12 @@ export function buildTriggerPayload(
   ws: WorkstreamRecord, opts: WorkstreamTriggerOptions, autonomy: WorkstreamAutonomy, summary: string,
   inherited?: WorkstreamExecutionSlice,
 ): Record<string, unknown> {
+  const events=(opts.data as {events?:Array<{source?:string;payload?:{objective?:unknown}}>})?.events;
+  const scheduled=opts.source==='wakeup' && Array.isArray(events) && events.find(e=>e?.source==='scheduled_task');
+  const scheduledObjective=scheduled && typeof scheduled.payload?.objective==='string' ? scheduled.payload.objective.trim() : '';
   const objective = opts.recoveryMode === 'reconcile_readonly'
     ? '只读核对当前未决外部记录与既有产物，不执行新的外部动作。'
-    : inherited?.objective || (opts.source === 'user' && opts.actor === 'user' ? summary : concreteWorkstreamStep(ws.nextStep) || '核对当前已登记触发事件和既有记录，仅报告本次结果与阻碍。');
+    : inherited?.objective || (opts.source === 'user' && opts.actor === 'user' ? summary : scheduledObjective || concreteWorkstreamStep(ws.nextStep) || '核对当前已登记触发事件和既有记录，仅报告本次结果与阻碍。');
   const executionSlice: WorkstreamExecutionSlice = {
     goalId: 'ws:' + ws.slug, planBodyRevision: ws.bodyRevision, objective,
     acceptanceCriteria: inherited?.acceptanceCriteria ?? [

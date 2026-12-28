@@ -1,6 +1,6 @@
 # Goal → Plan → Task: authority, evidence and lifecycle
 
-Kith exposes goals rather than workers as the primary work surface. A goal is the long-lived responsibility the person delegates; permission to perform real-world actions is still governed by the existing Mandate / TaskGrant / exact-once approval boundary. Goal text, a worker result, or a plan is never a new authority grant.
+Kith exposes goals and execution resources as separate work surfaces. See [Worker pool](WORKER-POOL.md). A goal is the long-lived responsibility the person delegates; permission to perform real-world actions is still governed by the existing Mandate / TaskGrant / exact-once approval boundary. Goal text, a worker result, or a plan is never a new authority grant.
 
 ## Responsibilities (one existing orchestration path per workflow)
 

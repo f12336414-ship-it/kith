@@ -25,6 +25,8 @@ import { getSchemaVersion, runSqliteMigrations } from './sqlite-migrations.js';
 import { SqliteProactiveStore } from './sqlite-proactive-store.js';
 import { SqliteRuntimeStore } from './sqlite-runtime-store.js';
 import { SqliteSchedulerControlStore } from './sqlite-scheduler-control.js';
+import { SqliteWorkerStore } from './sqlite-worker-store.js';
+import type { WorkerRepo } from '../../contracts/worker-types.js';
 import { SqliteTaskStore } from './sqlite-task-store.js';
 import { SqliteVerificationStore } from './sqlite-verification-store.js';
 import { SqlitePermissionJournal } from './sqlite-permission-journal.js';
@@ -36,6 +38,7 @@ import { SqliteMissionStore } from './sqlite-mission-store.js';
 export interface SqliteStorageBundle {
   messages: MessageRepo;
   tasks: TaskRepo;
+  workers: WorkerRepo;
   memory: MemoryIndexRepo;
   usage: UsageRepo;
   approvals: ApprovalRepo;
@@ -132,6 +135,7 @@ export function createSqliteStorage(dbPath: string, workspaceDir: string,
   const eventStore = new SqliteEventStore(db);
   return {
     messages: new SqliteChatStore(db, workspaceDir),
+    workers: new SqliteWorkerStore(db),
     tasks: new SqliteTaskStore(db, (scope, key) => archive.findCompleted(scope, key), workspaceDir),
     memory: new SqliteMemoryStore(db),
     outbox: new SqliteMemoryOutbox(db, workspaceDir),

@@ -62,6 +62,7 @@ export interface TaskReceipt {
 
 export interface TaskRecord {
   scopeId?: string;
+  workerAssignment?: import('./worker-types.js').WorkerAssignment;
   id: string;
   kind: string;
   title: string;

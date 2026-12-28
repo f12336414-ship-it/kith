@@ -1,3 +1,4 @@
+import { workerTaskModelPin } from '../contracts/worker-types.js';
 import { browserTag } from './workstreams/platform-catalog.js';
 import { parseWorkstreamScopeSlug } from '../contracts/context-types.js';
 import type { ModelCatalog, ModelChoice, ModelConnection, ModelPin } from '../contracts/model-types.js';
@@ -46,7 +47,7 @@ export function taskPin(task: TaskRecord): ModelPin | undefined {
 
 export function modelAdmission(catalog: ModelCatalog, task: TaskRecord, active: Iterable<{ task: TaskRecord }>) {
   if (task.kind === 'system-sandbox') return 'ready';
-  const pin = taskPin(task);
+  const pin = workerTaskModelPin(task);
   if (!pin) {
     try { if (typeof JSON.parse(task.payloadJson).sandboxCommand === 'string') return 'ready'; } catch {}
     return 'review';

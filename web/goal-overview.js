@@ -1,4 +1,5 @@
 import {escapeHtml as esc} from './markdown.js';
+import {createGoalTriggerUi} from './goal-triggers.js';
 
 const statusLabels={active:'跟进中',ready:'等待推进',running:'正在推进',waiting_event:'等待条件',waiting_user:'需要你决定',
   circuit_open:'暂时受阻',paused:'已暂停',done:'已完成',failed:'未能完成',cancelled:'已停止',archived:'已归档',
@@ -44,6 +45,15 @@ export function canRetryPlanStep(mission,node,nodes){
   return (node.dependsOn||[]).every(key=>states.get(key)==='done');
 }
 
+const triggerKinds={schedule:'定时',monitor:'监控',event:'事件',wakeup:'一次唤醒'};
+const triggerStates={active:'已启用',registered:'已登记',paused:'已暂停',disabled:'已停用',error:'异常'};
+function overviewTriggers(goal){
+  const items=Array.isArray(goal.triggers)?goal.triggers:[];
+  if(!items.length)return '';
+  return `<section class="goal-trigger-summary"><small>触发条件${goal.status==='paused'?'（目标已暂停）':''}</small>
+    <ul>${items.slice(0,3).map(t=>`<li><strong>${esc(triggerKinds[t.kind]||'触发')}</strong> ${esc(t.label)} · ${esc(triggerStates[t.status]||'状态未知')}${t.nextAt&&goal.status==='active'?' · 下次 '+esc(dateText(t.nextAt)):''}</li>`).join('')}</ul>
+    ${items.length>3?`<small>另有 ${items.length-3} 项，展开触发条件查看。</small>`:''}</section>`;
+}
 function goalCard(g,children=[],nested=false){
   const p=g.progress,hasPlan=Boolean(g.plan?.id&&!['unplanned','none'].includes(g.plan.state));
   const actions=g.actions||{},st=label(g.status),planState=g.plan?.state;
@@ -53,11 +63,13 @@ function goalCard(g,children=[],nested=false){
     <div class="goal-overview-title"><strong>${esc(g.title||g.objective||'未命名目标')}</strong><span class="goal-overview-state" data-state="${esc(g.status)}">${esc(st)}</span></div>
     ${g.objective&&g.objective!==g.title?`<p class="goal-objective">${esc(g.objective)}</p>`:''}
     <p class="goal-plan-line">${esc(planText)}</p>
+    ${overviewTriggers(g)}
     <div class="goal-overview-progress"><strong>${esc(goalProgressText(g))}</strong>
       ${p?.latest?.summary?`<p>${esc(p.latest.summary)}</p>`:''}
       ${p?.latest?.at?`<small>记录于 ${esc(dateText(p.latest.at))}</small>`:''}
     </div>
-    ${current?`<div class="goal-step"><small>当前在做</small><span>${esc(current)} · ${esc(label(g.current.status))}</span></div>`:''}
+    ${current?`<div class="goal-step"><small>当前在做</small><span>${esc(current)} · ${esc(label(g.current.status))}</span>
+      ${g.current?.worker?.id?`<span class="goal-assigned-worker">已分配 Worker：<button type="button" class="btn btn-sm" data-goal-worker="${esc(g.current.worker.id)}">${esc(g.current.worker.name||'查看 Worker')}</button></span>`:g.current?.waitingReason?`<small>${g.current.waitingReason==='worker_capacity'?'符合要求的 Worker 暂无空闲槽位':'暂时没有符合要求的可分配 Worker'} <button type="button" class="btn btn-sm" data-goal-worker="">查看 Work</button></small>`:'<small>尚无已记录的 Worker 分配</small>'}</div>`:''}
     ${next?`<div class="goal-step"><small>下一步</small><span>${esc(next)}${g.next.at?' · '+esc(dateText(g.next.at)):''}</span></div>`:inactive.has(g.status)?'<p>这个目标已结束。</p>':current?'<p>收到本步执行结果后再确定下一步。</p>':'<p>尚未记录下一步。</p>'}
     ${g.pendingDecision?`<div class="goal-decision"><strong>${g.current?.status==='waiting_approval'?'需要你决定':'待核对的情况'}</strong><p>${esc(g.pendingDecision)}</p>${['waiting_approval','needs_human_check'].includes(g.current?.status)?'<button class="btn btn-sm" type="button" data-goal-action="decide">查看待决定事项</button>':''}</div>`:''}
     ${g.status==='failed'?'<p class="goal-error">计划未能完成。请查看真实失败原因及可用的重试操作。</p>':''}
@@ -69,7 +81,7 @@ function goalCard(g,children=[],nested=false){
     </div>
     ${children.length?`<section class="goal-child-list" aria-label="此目标的有限计划"><h4>关联的计划</h4>${children.map(child=>goalCard(child,[],true)).join('')}</section>`:''}
     ${g.kind==='mission'?`<details class="goal-plan-detail" data-plan-detail><summary>计划详情、失败与重试</summary><div data-plan-body></div></details>`
-      :'<details class="goal-work-detail"><summary>执行诊断</summary><p>查看这个目标对应的工位、运行记录、配置和产出。</p><button class="btn btn-sm" type="button" data-goal-action="diagnostics">打开执行详情</button></details>'}
+      :'<details class="goal-trigger-details" data-goal-triggers><summary>触发条件（日程、事件）</summary><div data-trigger-body></div></details><details class="goal-work-detail"><summary>执行诊断</summary><p>查看这个目标的运行记录、平台状态与技术配置。</p><button class="btn btn-sm" type="button" data-goal-action="diagnostics">打开执行详情</button></details>'}
   </article>`;
 }
 
@@ -84,7 +96,7 @@ function nodeRow(mission,node,nodes){
     ${review?`<p>仅重新检查原任务的回执与已核实的证据，不会再次执行原步骤。</p><button class="btn btn-sm" type="button" data-review-node="${esc(node.id)}">重新核对已有证据</button>`:''}
     <details class="goal-execution-detail"><summary>任务执行信息</summary>
       <p>${esc(node.objective||'')}</p>
-      <small>${esc([node.workerType==='workstream'?'工位':node.workerType==='temp'?'临时执行者':'执行者',node.targetSlug||node.tempRole,node.taskId,node.nodeKey].filter(Boolean).join(' · '))}</small>
+      <small>${esc([node.workerType==='workstream'?'目标作用域':node.workerType==='temp'?'专项角色要求':'执行方式',node.targetSlug||node.tempRole,node.taskId,node.nodeKey].filter(Boolean).join(' · '))}</small>
       ${node.dependsOn?.length?`<p>依赖：${esc(node.dependsOn.join('、'))}</p>`:''}
       ${Number.isFinite(node.attempt)?`<p>执行尝试 ${esc(node.attempt)} 次</p>`:''}
       ${node.taskId?`<button type="button" class="btn btn-sm" data-run-trace="${esc(node.taskId)}">查看执行记录</button>`:''}
@@ -92,11 +104,12 @@ function nodeRow(mission,node,nodes){
     </details></li>`;
 }
 
-export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnostics,openDiscussion,openPreview,onCount}){
+export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnostics,openDiscussion,openPreview,openWorker,onCount}){
   let revision=0,timer,busy=false,records=new Map();
   root.innerHTML='<div class="goal-overview-status" role="status">正在读取目标…</div><div data-goal-overview-list aria-live="polite"></div>';
   const list=root.querySelector('[data-goal-overview-list]'),live=root.querySelector('[role=status]');
   const note=text=>live.textContent=text;
+  const triggerUi=createGoalTriggerUi({api,showToast,onChanged:()=>refresh()});
   async function showTrace(id){
     const {trace}=await api('/api/tasks/'+encodeURIComponent(id)+'/trace');
     if(!trace)throw new Error('尚无执行记录');
@@ -155,6 +168,7 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
     const seq=++revision,opened=new Set([...list.querySelectorAll('[data-plan-detail][open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
     const diagnostics=new Set([...list.querySelectorAll('.goal-work-detail[open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
     const endedOpen=Boolean(list.querySelector('[data-ended-goals][open]'));
+    const triggersOpen=new Set([...list.querySelectorAll('[data-goal-triggers][open]')].map(el=>el.closest('[data-overview-id]').dataset.overviewId));
     list.inert=true;
     try{
       const {goals}=await api('/api/goals');
@@ -171,6 +185,11 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
         el.ontoggle=()=>void loadPlan(el,g);
         if(opened.has(id))el.open=true;
       }
+      for(const el of list.querySelectorAll('[data-goal-triggers]')){
+        const id=el.closest('[data-overview-id]').dataset.overviewId;
+        if(triggersOpen.has(id))el.open=true;
+        triggerUi.bind(el,records.get(id));
+      }
       for(const el of list.querySelectorAll('.goal-work-detail')){
         if(diagnostics.has(el.closest('[data-overview-id]').dataset.overviewId))el.open=true;
       }
@@ -179,6 +198,7 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
     finally{if(seq===revision)list.inert=false;}
   }
   list.addEventListener('click',e=>{
+    if(e.target instanceof Element){const worker=e.target.closest('[data-goal-worker]');if(worker instanceof HTMLButtonElement){openWorker?.(worker.dataset.goalWorker);return;}}
     const b=e.target.closest('[data-goal-action]');if(!b)return;
     const g=records.get(b.closest('[data-overview-id]').dataset.overviewId);if(!g)return;
     const action=b.dataset.goalAction;
@@ -200,5 +220,12 @@ export function renderGoalOverview(root,{api,showToast,openDecisions,openDiagnos
       note(action==='pause'?'已请求暂停目标。':'已请求恢复目标。');
     });
   });
-  return {refresh,scheduleRefresh(){clearTimeout(timer);timer=setTimeout(()=>void refresh(),150);}};
+  return {refresh,scheduleRefresh(){clearTimeout(timer);timer=setTimeout(()=>void refresh(),150);},
+    async focusGoal(id){
+      await refresh();
+      const row=[...list.querySelectorAll('[data-overview-id]')].find(el=>el.dataset.overviewId===id);
+      if(!row){showToast?.('没有找到对应的目标，可能属于早期运行记录。');return;}
+      const ended=row.closest('[data-ended-goals]');if(ended)ended.open=true;
+      row.tabIndex=-1;row.focus();row.scrollIntoView({block:'start'});
+    }};
 }

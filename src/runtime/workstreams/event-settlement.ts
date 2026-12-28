@@ -1,3 +1,4 @@
+import { scheduledExecutionOp } from './scheduled-evidence.js';
 import type { ExternalActionRecord } from '../../contracts/external-action-types.js';
 import type { EventInboxRecord, EventResolutionOp } from '../../contracts/monitoring-types.js';
 import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
@@ -9,7 +10,6 @@ export interface CarryEventData {
   eventIds: string[];
   events?: unknown[];
 }
-
 export interface EventSettlementPlan {
   slug: string;
   ops: EventResolutionOp[];
@@ -18,11 +18,9 @@ export interface EventSettlementPlan {
   shouldFlush: boolean;
   exhaustedNotice?: { slug: string; title: string; body: string };
 }
-
 const normPlat = (p?: string): string => (p ? platformName(p).toLowerCase() : '');
 const GENERIC_SEGMENTS = new Set(['comment', 'post', 'reply', 'csdn', 'juejin', 'cnblogs', 'count', 'new', 'probe', 'email', 'event', 'comment_reply']);
 const POST_COUNT_KEY_RE = /^([^:]+):post:([^:]+):count:(\d+)$/i;
-
 export function parsePostCountKey(businessKey?: string): { platform: string; postId: string; count: number } | null {
   const m = businessKey ? POST_COUNT_KEY_RE.exec(businessKey.trim()) : null;
   if (!m) return null;
@@ -146,6 +144,7 @@ function planVerifiedOps(
 
   for (const ev of candidates) {
     const reqOutcome = ev.requiredOutcome ?? 'action_confirmed';
+    if (['scheduled_execution','trigger_execution'].includes(reqOutcome)) { ops.push(scheduledExecutionOp(ev,actions,receipt)); continue; }
     if (reqOutcome === 'read_only') {
       if (hasReadOnlyProof(ev, actions, receipt, rawOutput)) {
         ops.push({ eventIds: [ev.id], status: 'verified', settlementReason: 'read_only_checked' });
@@ -217,7 +216,7 @@ export function planEventSettlement(
   const confirmed = actions.filter((a) => a.status === 'confirmed');
   const usedConfirmed = new Set<string>();
   for (const ev of dispatched) {
-    if (handledIds.has(ev.id) || (ev.requiredOutcome ?? 'action_confirmed') === 'read_only') continue;
+    if (handledIds.has(ev.id) || ['read_only','scheduled_execution','trigger_execution'].includes(ev.requiredOutcome ?? 'action_confirmed')) continue;
     const hit = confirmed.find((a) => !usedConfirmed.has(a.id) && matchesEventAction(ev, a));
     if (!hit) continue;
     usedConfirmed.add(hit.id);

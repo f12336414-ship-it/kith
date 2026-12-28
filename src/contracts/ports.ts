@@ -173,7 +173,7 @@ export interface InternalToolHandlers extends MemoryProxyToolHandlers {
     context?: ToolExecutionContext
   ) => Promise<{ ok: boolean; lesson?: LessonRecord; detail: string }>;
   dispatchTask(input: DispatchTaskInput, context?: ToolExecutionContext): Promise<DispatchTaskResult>;
-  inspectTask(taskId: string): Promise<TaskRecord | null>;
+  inspectTask(taskId: string, context?: ToolExecutionContext): Promise<TaskRecord | null>;
   cancelTask(taskId: string, context?: ToolExecutionContext): Promise<TaskCancellation>;
   sandboxExec?: (req: SandboxExecRequest, context?: ToolExecutionContext) => Promise<SandboxExecResult>;
   sandboxProvision?: (input: { profile: SandboxRuntimeProfile; setAsDefault?: boolean }, context?: ToolExecutionContext) => Promise<SandboxProvisionResult>;
@@ -213,7 +213,7 @@ export interface InternalToolHandlers extends MemoryProxyToolHandlers {
   actionReserve?: (input: ExternalActionReserveInput, context?: ToolExecutionContext) => Promise<ExternalActionReserveResult>;
   actionFinish?: (input: ExternalActionFinishInput, context?: ToolExecutionContext) => Promise<{ updated: boolean; action: ExternalActionRecord | null }>;
   actionReconcile?: InternalToolHandlers['actionFinish'];
-  actionList?: (query: ExternalActionListQuery) => Promise<{ actions: ExternalActionRecord[] }>;
+  actionList?: (query: ExternalActionListQuery, context?: ToolExecutionContext) => Promise<{ actions: ExternalActionRecord[] }>;
   monitorListPlans?: (input: { slug?: string }) => Promise<{ plans: import('./monitoring-types.js').MonitorPlanRecord[] }>;
   monitorSavePlan?: (input: import('./monitoring-types.js').UpsertMonitorPlanInput, context?: ToolExecutionContext) => Promise<{ ok: boolean; plan: import('./monitoring-types.js').MonitorPlanRecord }>;
   monitorListSubscriptions?: (input: { targetSlug?: string }) => Promise<{ subscriptions: import('./monitoring-types.js').EventSubscriptionRecord[] }>;

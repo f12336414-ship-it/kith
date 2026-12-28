@@ -1,4 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { hasWorkerModelRequest, type WorkerAssignment } from '../../contracts/worker-types.js';
+import { reserveWorkerAttemptInTx } from './sqlite-worker-store.js';
 import { sanitizeMemoryDelegationLineage, type MemoryDelegationLineage } from '../../contracts/memory-delegation-types.js';
 import type { TaskRepo } from '../../contracts/ports.js';
 import type { TaskRecord, TaskStatus, TaskReceipt, TaskHumanCheckReason } from '../../contracts/types.js';
@@ -98,10 +100,22 @@ export class SqliteTaskStore implements TaskRepo {
     return row ? mapTaskRow(row) : this.archived?.(scopeId, key) ?? null;
   }
 
-  claim(task: TaskRecord): boolean {
-    return this.db.prepare(`UPDATE tasks SET status='running', human_check_reason=NULL, payload_json=?, side_effect=?, updated_at=?
-      WHERE id=? AND status='queued'`)
-      .run(task.payloadJson, task.sideEffect ? 1 : 0, new Date().toISOString(), task.id).changes === 1;
+  claim(task: TaskRecord, assignment?: WorkerAssignment): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const durable=this.getById(task.id), now=new Date().toISOString();
+      if (!durable || durable.status!=='queued' || durable.scopeId!==(task.scopeId??'main') || durable.kind!==task.kind) {this.db.exec('ROLLBACK');return false;}
+      let actual: WorkerAssignment | null = null;
+      if (assignment) {
+        actual=reserveWorkerAttemptInTx(this.db,durable,task,assignment,now);
+        if (!actual) {this.db.exec('ROLLBACK');return false;}
+      } else if (hasWorkerModelRequest(durable)||hasWorkerModelRequest(task)) {this.db.exec('ROLLBACK');return false;}
+      const changed=this.db.prepare(`UPDATE tasks SET status='running', human_check_reason=NULL, payload_json=?, side_effect=?, updated_at=?, worker_assignment_json=?
+        WHERE id=? AND status='queued'`).run(task.payloadJson, task.sideEffect?1:0,now,actual?JSON.stringify(actual):null,task.id).changes===1;
+      this.db.exec(changed?'COMMIT':'ROLLBACK');
+      if(changed)task.workerAssignment=actual??undefined;
+      return changed;
+    }catch(err){this.db.exec('ROLLBACK');throw err;}
   }
 
   markSideEffect(id: string): void {

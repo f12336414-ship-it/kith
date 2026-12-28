@@ -27,7 +27,7 @@ import { EmailService } from '../dist/adapters/email/email-service.js';
 // Real Web/SQLite/TaskLane/MCP/EmailService. Only provider text and the final SMTP transport are synthetic.
 // All HTTP requests are loopback and all state belongs to the temporary fixture.
 test('paired Web mandate → scheduled task → MCP → SMTP receipt; live owner revocation prevents the next send', {timeout:15000}, async t=>{
-  const ws=fs.mkdtempSync(path.join(os.tmpdir(),'kith-e2e-')); const s=createSqliteStorage(path.join(ws,'state.sqlite'),ws),bus=new EventBus(),locks=new ResourceLockManager(s.locks),tasks=new TaskStoreService(s.tasks,bus,undefined,s.approvals);
+  const ws=fs.mkdtempSync(path.join(os.tmpdir(),'kith-e2e-')); const s=createSqliteStorage(path.join(ws,'state.sqlite'),ws),bus=new EventBus(),locks=new ResourceLockManager(s.locks),tasks=new TaskStoreService(s.tasks,bus,undefined,s.approvals,()=>({connectionId:'synthetic',name:'Synthetic',model:'fixture',version:1,source:'default'}));
   const sent=[],outputs=[],acct={id:'office',email:'sender@example.test',label:'Test mailbox',secretKey:'MAIL_TEST',isDefault:true};
   const email=new EmailService({get:()=>({emails:[acct]})},{get:()=>'synthetic-test-password'},{
     createSmtpTransport:()=>({sendMail:async msg=>{sent.push(msg);return {messageId:'receipt-'+sent.length,accepted:[...msg.to,...(msg.cc??[]),...(msg.bcc??[])],rejected:[]}},close(){}})
@@ -37,7 +37,7 @@ test('paired Web mandate → scheduled task → MCP → SMTP receipt; live owner
   const tools=createInternalToolHandlers({workspaceDir:ws,tasks,email,actionGuard:guard,authorizeToolCall:gate.authorizeToolCall.bind(gate),getTaskSignal:gate.getTaskSignal.bind(gate)});
   const mcp=new KithMcpServer(createInternalToolSpecs(tools,{workspaceDir:ws,run:gate.runTaskTool.bind(gate)}));await mcp.start();guard.start();
   const beforeSecond=Promise.withResolvers(),releaseSecond=Promise.withResolvers();let runs=0;
-  const manager=new TaskLaneManager({workspaceDir:ws,taskRepo:s.tasks,approvalRepo:s.approvals,locks,eventBus:bus,approvalGate:gate,notifier,
+  const manager=new TaskLaneManager({workspaceDir:ws,taskRepo:s.tasks,approvalRepo:s.approvals,locks,eventBus:bus,approvalGate:gate,notifier,workerProfiles:s.workers,
     listTaskActions: taskId=>s.actions.listByTask(taskId),
     capabilityServer:mcp,externalMcps:{getServersForLane:()=>[],listConfigs:()=>[]},skills:{readSkill:()=>null},memory:{upsertLesson(){},listLessons:()=>[],readCore:()=>''},billing:{record(){}},maintenance:s.maintenance,
     sandbox:{name:'unused',exec:()=>{throw Error('unexpected sandbox')}},
@@ -70,5 +70,7 @@ test('paired Web mandate → scheduled task → MCP → SMTP receipt; live owner
     assert.equal(outputs[1].isError,true);assert.match(JSON.stringify(outputs[1]),/DENY_USER_POLICY|撤销/);assert.equal(sent.length,1);assert.equal(s.approvals.listPending().length,0);
     assert.equal(s.tasks.getById(one).receipt.status,'done');
     assert.equal(s.tasks.getById(two).receipt.status,'failed','the model cannot claim a refused send succeeded');
+    assert.equal(s.tasks.getById(one).workerAssignment.workerId,'default');assert.equal(s.tasks.getById(two).workerAssignment.workerId,'default');
+    assert.equal(s.workers.history('default').length,2); // Reusing the worker does not carry the earlier mail authority.
   }finally{releaseSecond.resolve();await manager.dispose();guard.dispose();await mcp.stop();await web.stop();s.close();fs.rmSync(ws,{recursive:true,force:true});}
 });

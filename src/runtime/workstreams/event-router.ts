@@ -5,6 +5,7 @@ import type {
   EventSubscriptionRepo,
   ExternalActionRepo,
   IngestEventInput,
+  MonitorPlanRepo,
   PendingWorkAction,
 } from '../../contracts/ports.js';
 import type { TaskReceipt, TaskRecord } from '../../contracts/types.js';
@@ -22,6 +23,7 @@ export { extractCarryEventData, readStepRunIndex, type CarryEventData, type Even
 export interface EventRouterDeps {
   events: EventInboxRepo;
   subscriptions: EventSubscriptionRepo;
+  monitors?: Pick<MonitorPlanRepo,'getPlan'>;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'>;
   listPendingActions?: () => PendingWorkAction[];
   enqueueWork: (slug: string, key: string, opts: WorkstreamTriggerOptions, dueAt?: number) => void;
@@ -53,6 +55,7 @@ function readEventIds(payloadJson: string): string[] {
 
 function buildBatchSummary(batch: readonly EventInboxRecord[]): string {
   const head = batch[0];
+  if (head.source==='scheduled_task'||head.source==='webhook') return head.summary;
   if (batch.length === 1) {
     return `[事件驱动 P${head.priority}] ${head.summary}（eventId=${head.id}${head.businessKey ? `, targetKey=${head.businessKey}` : ''}）。请先只读核对目标状态，再按工位权限执行；外发前必须调用 kith_action_reserve 并填写 targetKey。`;
   }
@@ -129,24 +132,31 @@ export class EventRouter {
     });
   }
 
+  private canDispatch(event: EventInboxRecord): boolean {
+    if(event.source!=='scheduled_task') return true;
+    if(!event.planId) return false;
+    const plan=this.deps.monitors?.getPlan(event.planId);
+    return !!plan && plan.slug===event.targetSlug && ['active','error'].includes(plan.status);
+  }
+
   flushWorkstream(slug: string): boolean {
     const pending = this.deps.events.listPendingBySlug(slug);
     if (pending.some((e) => e.status === 'dispatched')) return false;
     const owned = this.ownedEventIdsForSlug(slug);
-    const queued = pending.filter((e) => e.status === 'queued' && !owned.has(e.id));
+    const queued = pending.filter((e) => e.status === 'queued' && !owned.has(e.id) && this.canDispatch(e));
     if (queued.length === 0) return false;
 
     const top = queued[0];
     if (this.hasDelayedRetryForSlug(slug, top.eventType, Date.now())) return false;
-    const batch = queued
-      .filter((e) => e.eventType === top.eventType && e.priority === top.priority)
+    const batch = ['scheduled_task','webhook'].includes(top.source) ? [top] : queued
+      .filter((e) => !['scheduled_task','webhook'].includes(e.source) && e.eventType === top.eventType && e.priority === top.priority)
       .slice(0, MAX_BATCH_SIZE);
     const eventIds = batch.map((e) => e.id);
     const batchKey = `evt:${slug}:${eventIds.join(',')}`;
     const priority = Math.min(...batch.map((e) => e.priority)) as EventPriority;
     const dueAt = Math.min(Date.now(), Date.parse(batch[0].discoveredAt) || Date.now());
     this.deps.enqueueWork(slug, batchKey, {
-      source: top.source === 'monitor' ? 'monitor' : 'signal',
+      source: top.source==='scheduled_task' ? 'wakeup' : top.source === 'webhook' ? 'webhook' : top.source === 'monitor' ? 'monitor' : 'signal',
       priority,
       summary: buildBatchSummary(batch),
       targetPlatforms: [...new Set(batch.map((e) => e.platform).filter((p): p is string => Boolean(p)))],
@@ -164,7 +174,7 @@ export class EventRouter {
 
   hasQueuedEvents(slug: string, eventIds: readonly string[]): boolean {
     if (!eventIds.length) return false;
-    const queued = new Set(this.deps.events.listPendingBySlug(slug).filter((e) => e.status === 'queued').map((e) => e.id));
+    const queued = new Set(this.deps.events.listPendingBySlug(slug).filter((e) => e.status === 'queued' && this.canDispatch(e)).map((e) => e.id));
     return eventIds.some((id) => queued.has(id));
   }
 

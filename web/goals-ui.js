@@ -2,7 +2,6 @@ import { localWakeValue, wakeChange } from './work-time.js';
 import { modelExecutionLabel } from './model-execution.js';
 import { ICONS } from './icons.js';
 import { escapeHtml } from './markdown.js';
-import { initMissionsUi } from './missions-ui.js';
 import {renderGoalOverview} from './goal-overview.js';
 import {
   ACTIVE_RUN_STATUSES,
@@ -30,7 +29,7 @@ export function workBody(ws) {
   return (ws.rawContent || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n+/, '');
 }
 
-export function initWorkView({ api, workStore, showToast, openPreview, onAfterMemoryChange, inspectorPane,openDecisions,openDiscussion }) {
+export function initGoalsView({ api, workStore, showToast, openPreview, onAfterMemoryChange, inspectorPane,openDecisions,openDiscussion,openWorker }) {
   let activeTab = 'streams';
   let runFilter = 'all';
   let showSandbox = false;
@@ -38,9 +37,9 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
   let editingRevision;
   let originalWake = '';
 
-  const tabs = [$('work-tab-streams'), $('work-tab-missions'), $('work-tab-runs')];
-  const tabKeys = ['streams', 'missions', 'runs'];
-  const panels = { streams: $('work-panel-streams'), missions: $('work-panel-missions'), runs: $('work-panel-runs') };
+  const tabs = [$('work-tab-streams'), $('work-tab-runs')];
+  const tabKeys = ['streams', 'runs'];
+  const panels = { streams: $('work-panel-streams'), runs: $('work-panel-runs') };
 
   const selectTab = (name, focusTab = false) => {
     activeTab = tabKeys.includes(name) ? name : 'streams';
@@ -169,6 +168,7 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
         <div class="work-run-main">
           <div class="work-run-head"><strong>${escapeHtml(r.title)}</strong><span class="badge-pill ${badgeCls}">${escapeHtml(RUN_STATUS_LABELS[r.status] || r.status)}</span></div>
           ${modelExecutionLabel(r)}
+          ${r.workerAssignment?.workerId?`<div class="field-hint">分配时 Worker：<button type="button" class="btn btn-sm" data-run-worker="${escapeHtml(r.workerAssignment.workerId)}">${escapeHtml(r.workerAssignment.workerName||r.workerAssignment.workerId)}</button></div>`:''}
           ${summaryText}
           <span class="field-hint">${escapeHtml(r.id)} · ${escapeHtml(r.kind)} · ${escapeHtml(formatRelativeTime(r.updatedAt))}</span>
         </div>
@@ -192,6 +192,7 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
     });
     const list = $('tasks-list');
     list.innerHTML = filtered.length ? filtered.map((t) => `<div class="card">${renderRunRow(t)}</div>`).join('') : '<div class="card"><p class="muted">当前筛选下没有执行记录。</p></div>';
+    qAll(list, '[data-run-worker]').forEach(b=>b.addEventListener('click',()=>openWorker?.(b.dataset.runWorker)));
     qAll(list, '[data-cancel]').forEach((b) => b.addEventListener('click', async () => {
       await api(`/api/tasks/${encodeURIComponent(b.dataset.cancel)}/cancel`, { method: 'POST' });
       showToast('已取消该执行任务');
@@ -208,12 +209,11 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
     }));
   };
 
-  const missionsUi = initMissionsUi({ api, showToast, onPromoted: async () => { await workStore.refreshAll(); await onAfterMemoryChange?.(); } });
   const goalOverview=renderGoalOverview($('goal-overview'),{api,showToast,openPreview,openDecisions,
-    openDiagnostics:slug=>void selectDesk(slug),openDiscussion,onCount:n=>{
-      $('badge-work').textContent=n==null?'':String(n);$('badge-work').classList.toggle('hidden',!n);
+    openDiagnostics:slug=>void selectDesk(slug),openDiscussion,openWorker,onCount:n=>{
+      $('badge-goals').textContent=n==null?'':String(n);$('badge-goals').classList.toggle('hidden',!n);
     }});
-  workStore.setRefreshHook(() => Promise.all([missionsUi.refresh(),goalOverview.refresh()]));
+  workStore.setRefreshHook(() => goalOverview.refresh());
 
   workStore.subscribe(({ reason, slug }) => {
     if (reason === 'activity' && slug) {
@@ -279,10 +279,11 @@ export function initWorkView({ api, workStore, showToast, openPreview, onAfterMe
   return {
     refresh: () => workStore.refreshAll(),
     scheduleRefresh: (delayMs) => workStore.scheduleRefresh(delayMs),
-    scheduleMissionsRefresh: () => {missionsUi.scheduleRefresh();goalOverview.scheduleRefresh();},
+    scheduleMissionsRefresh: () => goalOverview.scheduleRefresh(),
     scheduleGoalRefresh: () => goalOverview.scheduleRefresh(),
     selectTab,
     selectDesk,
+    focusGoal: id => goalOverview.focusGoal(id),
     runAction,
     handleLiveActivity: (ev) => workStore.applyLiveActivity(ev),
     selectedSlug: () => workStore.getSelectedSlug(),

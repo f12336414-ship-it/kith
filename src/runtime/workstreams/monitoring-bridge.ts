@@ -16,7 +16,7 @@ export interface WorkstreamRuntimeDeps {
   workstreams: WorkstreamService;
   activity?: WorkstreamActivityTracker;
   tasks: TaskDispatchPort;
-  taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'> & { getById?: TaskRepo['getById'] };
+  taskRepo?: Pick<TaskRepo, 'listActive' | 'updateStatus'> & { getById?: TaskRepo['getById']; listPendingDeliveries?: TaskRepo['listPendingDeliveries'] };
   actionRepo?: Pick<ExternalActionRepo, 'listRecent' | 'listByTask'> & { finish?: ExternalActionRepo['finish']; getById?: ExternalActionRepo['getById'] };
   verifications?: TaskVerificationRepo;
   monitors: MonitorPlanRepo;
@@ -40,7 +40,7 @@ export interface MonitoringBridge {
   router: EventRouter;
   coordinator: MonitorCoordinator;
   tick(nowMs?: number): Promise<number>;
-  reconcileOnStartup(taskRepo: Pick<TaskRepo, 'listActive'> | undefined, activeSlugs: string[]): number;
+  reconcileOnStartup(taskRepo: (Pick<TaskRepo, 'listActive'> & Partial<Pick<TaskRepo,'listPendingDeliveries'>>) | undefined, activeSlugs: string[]): number;
 }
 
 export function createMonitoringBridge(deps: {
@@ -64,6 +64,7 @@ export function createMonitoringBridge(deps: {
   const router = new EventRouter({
     events: deps.events,
     subscriptions: deps.subscriptions,
+    monitors:deps.monitors,
     actionRepo: deps.actionRepo,
     listPendingActions: deps.listPendingActions,
     enqueueWork: deps.enqueueWork,
@@ -83,12 +84,6 @@ export function createMonitoringBridge(deps: {
     readToolScript: deps.readToolScript,
     isStopped: deps.isStopped,
     listWorkstreams: deps.listWorkstreams,
-    onTriggerScheduled: (plan) =>
-      deps.triggerStep(plan.slug, {
-        source: 'wakeup',
-        priority: plan.priority,
-        summary: `[定时计划 ${plan.name}] 执行 ${plan.platform} 例行运营工作。`,
-      }).accepted,
     onWakeMailWorker: (slug, summary, data) =>
       deps.triggerStep(slug, { source: 'monitor', priority: 1, summary, data }).accepted,
     onDirectNotify: deps.onDirectNotify,
@@ -100,7 +95,7 @@ export function createMonitoringBridge(deps: {
     coordinator,
     tick: (nowMs) => coordinator.tick(nowMs),
     reconcileOnStartup(taskRepo, activeSlugs) {
-      const activeIds = new Set((taskRepo?.listActive() ?? []).map((t) => t.id));
+      const activeIds = new Set([...(taskRepo?.listActive()??[]).map(t=>t.id),...(taskRepo?.listPendingDeliveries?.()??[]).map(r=>r.receipt.taskId)]);
       return router.reconcileOnStartup((id) => activeIds.has(id), activeSlugs);
     },
   };

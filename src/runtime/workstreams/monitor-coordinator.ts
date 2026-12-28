@@ -1,3 +1,4 @@
+import { commitScheduledOccurrence } from './scheduled-occurrence.js';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { EmailPort } from '../../contracts/email-types.js';
@@ -33,7 +34,6 @@ export interface MonitorCoordinatorDeps {
   readToolScript?: (relPath: string) => { content: string; sha256: string } | null;
   isStopped?: () => boolean;
   listWorkstreams: () => WorkstreamMetaRow[];
-  onTriggerScheduled: (plan: MonitorPlanRecord) => boolean;
   onWakeMailWorker: (slug: string, summary: string, data?: unknown) => boolean;
   onDirectNotify: (slug: string, title: string, body: string, dedupeKey?: string) => void;
   onMonitorTick?: (slug: string, info: { script: string; ok: boolean; triggered: boolean; summary: string; durationMs: number; at: string }) => void;
@@ -41,7 +41,7 @@ export interface MonitorCoordinatorDeps {
 
 export class MonitorCoordinator {
   private readonly activePlans = new Set<string>();
-  private readonly nextMonoAt = new Map<string, number>();
+  private readonly nextMonoAt = new Map<string, {at:number; due:string;revision:number}>();
   private readonly alertedSignatures = new Map<string, string>();
 
   constructor(private readonly deps: MonitorCoordinatorDeps) {}
@@ -51,17 +51,17 @@ export class MonitorCoordinator {
     const monoNow = performance.now();
     const effNow = nowMs ?? Date.now();
     const useMono = nowMs === undefined;
-    const activeSlugs = new Set(
-      this.deps.listWorkstreams().filter((w) => w.status === 'active').map((w) => w.slug)
-    );
+    const activeWorkstreams = new Map(this.deps.listWorkstreams().filter(w=>w.status==='active').map(w=>[w.slug,w]));
     const candidates = useMono
       ? this.deps.monitors.listPlans().filter((p) => p.status === 'active' || p.status === 'error')
       : this.deps.monitors.listDuePlans(new Date(effNow).toISOString());
     const due = candidates.filter((p) => {
-      if (!activeSlugs.has(p.slug) || this.activePlans.has(p.id)) return false;
+      const ws=activeWorkstreams.get(p.slug);
+      if (!ws || this.activePlans.has(p.id)) return false;
+      if(p.kind==='scheduled_task') return ws.autonomy!=='manual' && Date.parse(p.nextRunAt)<=effNow;
       if (!useMono) { this.nextMonoAt.delete(p.id); return Date.parse(p.nextRunAt) <= effNow; }
       const monoDue = this.nextMonoAt.get(p.id);
-      return monoDue !== undefined ? monoNow >= monoDue : Date.parse(p.nextRunAt) <= effNow;
+      return monoDue && monoDue.due===p.nextRunAt && monoDue.revision===(p.planRevision??1) ? monoNow >= monoDue.at : Date.parse(p.nextRunAt) <= effNow;
     });
     if (due.length === 0) return 0;
 
@@ -79,13 +79,14 @@ export class MonitorCoordinator {
     if (!plan) throw new Error(`Monitor plan not found: ${planId}`);
     const ws = this.deps.listWorkstreams().find((w) => w.slug === plan.slug);
     if (!ws || ws.status !== 'active') throw new Error(`工位 ${plan.slug} 未处于进行中状态`);
-    return this.executePlan(plan, Date.now(), false);
+    if(plan.status==='paused'||plan.status==='disabled') throw new Error('监控计划已暂停或禁用');
+    return this.executePlan(plan, Date.now(), false, true);
   }
 
   private async executePlan(
     plan: MonitorPlanRecord,
     nowMs: number,
-    useMono: boolean,
+    useMono: boolean, manual=false,
   ): Promise<{ plan: MonitorPlanRecord; inserted: number; deduplicated: number; triggered: boolean; error?: string }> {
     if (this.activePlans.has(plan.id) || this.deps.isStopped?.()) {
       return { plan, inserted: 0, deduplicated: 0, triggered: false };
@@ -93,14 +94,12 @@ export class MonitorCoordinator {
     this.activePlans.add(plan.id);
     const startedAt = performance.now();
     try {
-      const out = (plan.kind === 'builtin_email' || isBuiltinEmailMonitor(plan.target))
-        ? await this.runEmailPlan(plan, nowMs, startedAt)
-        : plan.kind === 'scheduled_task'
-          ? this.runScheduledPlan(plan, nowMs, startedAt)
-          : await this.runL2Plan(plan, nowMs, startedAt);
-      if (useMono) {
+      const out = plan.kind==='scheduled_task' ? commitScheduledOccurrence(this.deps,plan,nowMs,startedAt,manual)
+        : (plan.kind === 'builtin_email' || isBuiltinEmailMonitor(plan.target))
+          ? await this.runEmailPlan(plan, nowMs, startedAt) : await this.runL2Plan(plan, nowMs, startedAt);
+      if (useMono && plan.kind!=='scheduled_task') {
         const nextDelay = Date.parse(out.plan.nextRunAt) - nowMs;
-        this.nextMonoAt.set(plan.id, startedAt + (Number.isFinite(nextDelay) && nextDelay > 0 ? nextDelay : plan.intervalSec * 1000));
+        this.nextMonoAt.set(plan.id,{at:startedAt+(Number.isFinite(nextDelay)&&nextDelay>0?nextDelay:plan.intervalSec*1000),due:out.plan.nextRunAt,revision:out.plan.planRevision??1});
       }
       return out;
     } finally {
@@ -250,20 +249,6 @@ export class MonitorCoordinator {
       plan: committed.plan, inserted: committed.inserted.length, deduplicated: committed.deduplicatedCount,
       triggered: committed.inserted.length > 0, error: parsed.error,
     };
-  }
-
-  private runScheduledPlan(plan: MonitorPlanRecord, nowMs: number, startedAt: number) {
-    const checkedIso = new Date(nowMs).toISOString();
-    const ok = this.deps.onTriggerScheduled(plan);
-    const { plan: updated } = this.deps.monitors.commitPoll({
-      planId: plan.id, expectedRevision: plan.planRevision ?? 1, ok, checkedAt: checkedIso,
-      nextRunAt: this.nextIso(plan, ok, nowMs), error: ok ? undefined : '工位暂无法接收定时任务', events: [],
-    });
-    this.deps.onMonitorTick?.(plan.slug, {
-      script: plan.name, ok, triggered: ok, summary: ok ? `已触发定时计划 ${plan.name}` : '工位忙碌或暂停，顺延',
-      durationMs: Math.round(performance.now() - startedAt), at: checkedIso,
-    });
-    return { plan: updated, inserted: 0, deduplicated: 0, triggered: ok };
   }
 
   private filterOwnReplyEchoes(

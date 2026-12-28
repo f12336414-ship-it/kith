@@ -1,3 +1,4 @@
+import { lessonVisibleToScope } from '../../contracts/lesson-scope.js';
 import {
   MemoryHttpError,
   type ChatDelegatedGrantAuth,
@@ -47,6 +48,7 @@ export async function executeUnifiedMemorySearch(
     memoryRecall?: InternalToolHandlers['memoryRecall'];
     getTaskGrantAuth?: (taskId: string) => TaskDelegatedGrantAuth | null;
     getTaskMemoryDenialReason?: (taskId: string) => string | undefined;
+    taskScope?: (taskId: string) => string;
   },
   query: string,
   limit: number,
@@ -61,7 +63,9 @@ export async function executeUnifiedMemorySearch(
     if (denied) throw new Error(`Forbidden: task delegated memory access denied (${denied})`);
   }
   const trimmed = query.trim();
-  const local = deps.memory.search(trimmed, limit);
+  const scopeId = ctx?.taskId ? deps.taskScope?.(ctx.taskId) : undefined;
+  const local = deps.memory.search(trimmed, limit, scopeId);
+  if (scopeId !== undefined) { local.lessons=local.lessons.filter(l=>lessonVisibleToScope(l.scope,scopeId)); local.memories=[]; }
   if (!trimmed || !deps.memSvcEnabled() || !deps.memoryRecall) return local;
   const recalled = await deps.memoryRecall({ query: trimmed, limit }, ctx) as MemoryRecallResultDto;
   return { memories: mapRecallToSearchHits(recalled, limit), lessons: local.lessons };

@@ -103,12 +103,12 @@ export function createActionToolSpecs(handlers: InternalToolHandlers, defineTool
           status: { type: 'enum', values: ['reserved', 'uncertain', 'confirmed', 'failed_safe'], optional: true, description: 'Filter by state' },
           limit: { type: 'number', integer: true, min: 1, max: 50, optional: true, description: 'Max records to return (default 20)' },
         },
-        (p) => fn({
+        (p, ctx) => fn({
           platform: optStr(p.platform),
           account: optStr(p.account),
           status: optStr(p.status) as ExternalActionStatus | undefined,
           limit: typeof p.limit === 'number' ? p.limit : undefined,
-        }),
+        }, ctx),
       ),
     );
   }

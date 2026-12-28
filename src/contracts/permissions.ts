@@ -1,4 +1,5 @@
 const sharedRead = { lane: 'both', access: 'read' } as const;
+const coordinatorRead = { lane: 'chat', access: 'read' } as const;
 const coordinatorAction = { lane: 'chat', access: 'action' } as const;
 const sharedAction = { lane: 'both', access: 'action' } as const;
 const taskWrite = { lane: 'task', access: 'workspaceWrite' } as const;
@@ -20,7 +21,7 @@ export const INTERNAL_TOOLS = {
   kith_inspect_task: sharedRead,
   kith_cancel_task: sharedAction,
   kith_mission_create: coordinatorAction,
-  kith_mission_status: sharedRead,
+  kith_mission_status: coordinatorRead,
   kith_mission_cancel: coordinatorAction,
   kith_summon_temp_worker: taskAction,
   kith_workstream_create: coordinatorAction,
@@ -35,9 +36,9 @@ export const INTERNAL_TOOLS = {
   kith_context_search: sharedRead,
   kith_context_expand: sharedRead,
   kith_action_list: sharedRead,
-  kith_monitor_plan_list: sharedRead,
+  kith_monitor_plan_list: coordinatorRead,
   kith_monitor_plan_save: coordinatorAction,
-  kith_subscription_list: sharedRead,
+  kith_subscription_list: coordinatorRead,
   kith_subscription_save: coordinatorAction,
   kith_discovery_list: sharedRead,
   kith_discovery_detail: sharedRead,

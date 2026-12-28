@@ -20,16 +20,6 @@ function optionalBoundedString(val: unknown, maxLen: number, label: string): str
   return trimmed;
 }
 
-function optionalPlatforms(val: unknown): string[] | undefined {
-  if (val === undefined || val === null) return undefined;
-  if (!Array.isArray(val) || val.length > 16 || !val.every((v) => typeof v === 'string')) {
-    throw new HttpError(400, 'platforms must be an array of at most 16 strings');
-  }
-  const cleaned = val.map((v) => v.trim()).filter(Boolean);
-  if (cleaned.some((v) => v.length > 48)) throw new HttpError(400, 'platform entry exceeds 48 characters');
-  return cleaned.length > 0 ? cleaned : undefined;
-}
-
 export function createMissionRoutes(deps: MissionRoutesDeps): WebRouteModule {
   return {
     name: 'missions',
@@ -95,24 +85,8 @@ export function createMissionRoutes(deps: MissionRoutesDeps): WebRouteModule {
         const roleSlug = decodePathParam(promoteMatch[1]);
         const body = await readJson();
         const title = optionalBoundedString(body.title, 80, 'title') ?? roleSlug.slice(0, 80);
-        const goal = optionalBoundedString(body.goal, 800, 'goal')
-          ?? `由外包角色 ${roleSlug} 转正，负责同类专项调研与交付（草稿模式起步）`;
-        const targetSlug = optionalBoundedString(body.targetSlug, 48, 'targetSlug');
-        const nextStep = optionalBoundedString(body.nextStep, 240, 'nextStep');
-        const cadence = optionalBoundedString(body.cadence, 120, 'cadence');
-        const sop = optionalBoundedString(body.sop, 2000, 'sop');
-        const platforms = optionalPlatforms(body.platforms);
         try {
-          const result = deps.promoteTempRole({
-            roleSlug,
-            title,
-            targetSlug,
-            goal,
-            nextStep,
-            cadence,
-            platforms,
-            sop,
-          });
+          const result = deps.promoteTempRole({roleSlug,title});
           sendJson(200, result);
         } catch (err) {
           if (err instanceof HttpError) throw err;

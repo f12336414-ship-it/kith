@@ -18,7 +18,7 @@ export interface TaskStoreAdmissionOptions {
   locks?: { releaseAll(taskId: string): number; releaseOrphaned?(): number };
 }
 
-const FORGED_PAYLOAD_KEYS = ['_model', '_originScopeId', '_originMessageId', '_capability', '_parentTaskId', '_stopGeneration', '_origin', '_trusted', '_memoryLineage'] as const;
+const FORGED_PAYLOAD_KEYS = ['_model', '_originScopeId', '_originMessageId', '_capability', '_parentTaskId', '_stopGeneration', '_origin', '_trusted', '_memoryLineage', '_worker', 'workerAssignment', 'workerId', 'workerProfile'] as const;
 
 export class TaskStoreService {
   constructor(
@@ -140,6 +140,7 @@ export class TaskStoreService {
     const normalizedKeys = input.resourceKeys
       ? [...new Set(input.resourceKeys.map((k) => k.trim()).filter(Boolean))].sort()
       : undefined;
+    if (normalizedKeys?.some(k => /^worker:/i.test(k))) throw new Error('Worker slot locks are coordinator-owned');
     const sideEffect = ceiling.readOnly ? false : Boolean(input.sideEffect || mergedPayload.sandboxCommand);
     const payloadJson = redactJson(mergedPayload);
     const idempotencyKey = input.idempotencyKey?.trim() || this.computeIdempotencyKey({ ...input, resourceKeys: normalizedKeys, sideEffect, payload: mergedPayload });

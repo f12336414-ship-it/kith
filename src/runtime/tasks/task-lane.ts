@@ -13,9 +13,11 @@ import { persistOutcome, settleTrialLessons } from './task-finalization.js';
 import { taskResources } from './task-resources.js';
 import { prepareTask } from '../workstreams/workstream-context.js';
 import { resolveApprovedTaskCredentialEnv } from './task-site-credentials.js';
+import { claimExecution, type WorkerQueueReason } from './worker-assignment.js';
+import type { WorkerRepo } from '../../contracts/worker-types.js';
 interface TaskLaneDeps extends WorkerServices {
   admission?: (task: TaskRecord, active: Iterable<{ task: TaskRecord }>) => 'ready' | 'wait' | 'review';
-  taskRepo: TaskRepo;
+  taskRepo: TaskRepo; workerProfiles?: Pick<WorkerRepo, 'list'>;
   approvalRepo: ApprovalRepo;
   actionRepo?: Pick<ExternalActionRepo, 'listRecent'>;
   scheduleRepo?: Pick<WorkstreamScheduleRepo, 'getCircuit'>;
@@ -42,6 +44,7 @@ const TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled']);
 const errorMessage = (err: unknown) => redactSecrets(err instanceof Error ? err.message : String(err));
 export class TaskLaneManager {
   private readonly running = new Map<string, RunningTask>();
+  private readonly workerWaiting = new Map<string, WorkerQueueReason>();
   private readonly systemRuns: SystemSandbox;
   private readonly gate: TaskApprovalGate;
   private readonly unsubs: Array<() => void>;
@@ -87,6 +90,7 @@ export class TaskLaneManager {
     let retryMs = Infinity;
     try {
       const queued = this.deps.taskRepo.listActive().filter((t) => t.status === 'queued').reverse();
+      this.workerWaiting.clear();
       const counts: Record<TaskQueueProfile, number> = { fast: 0, workspace: 0, heavy: 0 };
       for (const { task } of this.running.values()) counts[task.queueProfile] += 1;
       for (const queuedTask of queued) {
@@ -120,21 +124,15 @@ export class TaskLaneManager {
           else { console.warn('[kith] MCP configuration unavailable', task.id); retryMs = 15_000; }
           continue;
         }
-        const { keys, servers } = resources;
-        const locked = this.deps.locks.acquire(task.id, keys);
-        if (!locked.acquired) {
-          if (locked.blockedBy) blockedKeys.add(locked.blockedBy.resourceKey);
+        const claim = claimExecution(task, resources.keys, this.running.values(), this.deps);
+        if (!('task' in claim)) {
+          if (claim.blockedKey) blockedKeys.add(claim.blockedKey);
+          if (claim.reason) this.workerWaiting.set(task.id, claim.reason);
+          if (claim.retry) retryMs = Math.min(retryMs, 250);
           continue;
         }
-        try {
-          if (!this.deps.taskRepo.claim(task)) {
-            this.deps.locks.releaseAll(task.id);
-            continue;
-          }
-        } catch (err) {
-          this.deps.locks.releaseAll(task.id);
-          throw err;
-        }
+        const { keys } = claim, { servers } = resources;
+        task = claim.task;
         const controller = new AbortController();
         const attempt: RunningTask = {
           task, servers, desktopServers: resources.desktopServers, managedBrowser: resources.managedBrowser, trustedBrowserServers: resources.trustedBrowserServers, resourceKeys: keys, controller, signal: controller.signal, acceptingTools: true,
@@ -199,6 +197,8 @@ export class TaskLaneManager {
     return state;
   }
   activeRunCount(): number { return this.running.size; }
+  activeTaskIds(): ReadonlySet<string> { return new Set(this.running.keys()); }
+  workerWaitReason(id: string): WorkerQueueReason | undefined { return this.workerWaiting.get(id); }
   async dispose(): Promise<void> {
     this.disposed = true;
     clearInterval(this.heartbeat);

@@ -9,7 +9,8 @@ import { initSettingsModal } from './settings-ui.js';
 import {renderPermissionCenter} from './permission-center.js';
 import { initWorkInspectorPane } from './work-inspector-pane.js';
 import { createWorkStore } from './work-store.js';
-import { initWorkView, workBody } from './work-ui.js';
+import { initGoalsView, workBody } from './goals-ui.js';
+import { renderWorkerPool } from './worker-pool.js';
 import { RUN_STATUS_LABELS } from './work-view-model.js';
 
 const PERSONA_LABELS = { default: '默认', patrick: '派大星', worker: '打工人', concise: '极简', warm: '温和', custom: '自定义' };
@@ -96,8 +97,8 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function openGrowthDesk(slug) {
-  switchView('work');
-  void workView.selectDesk(slug);
+  switchView('goals');
+  void goalsView.selectDesk(slug);
 }
 
 function renderNoticeBar() {
@@ -254,7 +255,8 @@ function switchView(name) {
   $('drawer-backdrop').classList.remove('open');
   if (name === 'memory') void refreshMemory();
   if (name === 'ops') void Promise.all([refreshStatus(), refreshOps()]);
-  if (name === 'work') void workView.refresh();
+  if (name === 'goals') void goalsView.refresh();
+  if (name === 'work') void workerView.refresh();
 }
 
 function openPreview(title, content, mode = 'text') {
@@ -478,7 +480,7 @@ async function refreshApprovals() {
   `).join('');
   bar.innerHTML = approvalHtml + loginHtml;
   bindApprovalCards(bar, approvals, {api, showToast,
-    onResolved: () => Promise.all([refreshApprovals(), workView.refresh(), refreshStatus()])});
+    onResolved: () => Promise.all([refreshApprovals(), goalsView.refresh(), refreshStatus()])});
   bar.querySelectorAll('[data-login-open]').forEach((b) => b.addEventListener('click', () => {
     const rec = latestLoginRequests.find((r) => r.id === b.dataset.loginOpen);
     if (rec) loginModal.openRequest(rec);
@@ -630,12 +632,12 @@ const inspectorPane = initWorkInspectorPane({
   showToast,
   openPreview,
   openWorkInChat,
-  onTrigger: (ws) => workView.runAction('trigger', ws),
-  onEdit: (ws) => workView.runAction('edit', ws),
-  onEditWake: (ws) => workView.runAction('edit-wake', ws),
-  onClearWait: (ws) => workView.runAction('clear-wait', ws),
-  onTogglePause: (ws) => workView.runAction('pause', ws),
-  onToggleArchive: (ws) => workView.runAction('archive', ws),
+  onTrigger: (ws) => goalsView.runAction('trigger', ws),
+  onEdit: (ws) => goalsView.runAction('edit', ws),
+  onEditWake: (ws) => goalsView.runAction('edit-wake', ws),
+  onClearWait: (ws) => goalsView.runAction('clear-wait', ws),
+  onTogglePause: (ws) => goalsView.runAction('pause', ws),
+  onToggleArchive: (ws) => goalsView.runAction('archive', ws),
   onOpenLogin: (ws, platform) => {
     const scope = `ws:${ws.slug}`;
     const pLower = String(platform || '').trim().toLowerCase();
@@ -649,7 +651,7 @@ const inspectorPane = initWorkInspectorPane({
     openSettings('approvals',{tab:'pending'});
   },
 });
-const workView = initWorkView({
+const goalsView = initGoalsView({
   api,
   workStore,
   showToast,
@@ -658,6 +660,11 @@ const workView = initWorkView({
   onAfterMemoryChange: refreshMemory,
   openDecisions:focus=>void openGoals(focus),
   openDiscussion:goal=>void prefillGoalChat(goal.objective||goal.title),
+  openWorker:id=>{switchView('work');if(id)void workerView.focusWorker(id);},
+});
+const workerView=renderWorkerPool($('worker-pool'),{api,showToast,openPreview,openConnections:()=>openSettings('engines'),
+  openGoal:id=>{switchView('goals');void goalsView.focusGoal(id);},onChanged:()=>goalsView.refresh(),
+  onCount:n=>{$('badge-work').textContent=n==null?'':String(n);$('badge-work').classList.toggle('hidden',!n);},
 });
 const loginModal = initLoginModal({
   dialog: $('login-dialog'),
@@ -665,7 +672,7 @@ const loginModal = initLoginModal({
   closeBtn: $('btn-close-login'),
   api,
   showToast,
-  onChanged: () => Promise.all([refreshApprovals(), workView.refresh(), refreshStatus(), settingsModal.refreshIfOpen?.()]),
+  onChanged: () => Promise.all([refreshApprovals(), goalsView.refresh(), refreshStatus(), settingsModal.refreshIfOpen?.()]),
   getSites: () => latestSites,
   getScopeId: () => activeScopeId,
 });
@@ -699,7 +706,7 @@ $('btn-composer-login').addEventListener('click', () => {
   if (pending) loginModal.openRequest(pending);
   else loginModal.openQuickStart();
 });
-$('btn-open-live-browser')?.addEventListener('click', () => loginModal.openLiveBrowser(workView.selectedSlug()));
+$('btn-open-live-browser')?.addEventListener('click', () => loginModal.openLiveBrowser(goalsView.selectedSlug()));
 $('btn-close-settings').addEventListener('click', () => $('settings-dialog').close());
 $('btn-close-preview').addEventListener('click', () => $('preview-dialog').close());
 $('preview-dialog').addEventListener('close', () => {
@@ -784,13 +791,13 @@ $('btn-emergency').addEventListener('click', async () => {
   if (!window.confirm('确认停止对话并持久化急停所有后台自动运行？')) return;
   const r = await api('/api/emergency-stop', { method: 'POST' });
   showToast(`已阻止新任务，取消 ${r.cancelledTasks} 个后台任务`);
-  await Promise.all([workView.refresh(), refreshApprovals(), refreshStatus()]);
+  await Promise.all([goalsView.refresh(), refreshApprovals(), refreshStatus()]);
 });
 $('btn-emergency-resume')?.addEventListener('click', async () => {
   if (!window.confirm('确认恢复自动运行？仅重新验过的安全待办与新事件将被调度，不会重放旧审批。')) return;
   await api('/api/emergency-resume', { method: 'POST' });
   showToast('已恢复自动调度');
-  await Promise.all([workView.refresh(), refreshApprovals(), refreshStatus()]);
+  await Promise.all([goalsView.refresh(), refreshApprovals(), refreshStatus()]);
 });
 
 function bindSseStream(stream) {
@@ -875,21 +882,22 @@ function bindSseStream(stream) {
     sseRetryDelayMs = 1000;
     if (sseDisconnected) {
       sseDisconnected = false;
-      void Promise.all([refreshHistory(), hydrateActiveChatTasks(), refreshApprovals(), refreshStatus(), refreshOps(), workView.refresh()]);
+      void Promise.all([refreshHistory(), hydrateActiveChatTasks(), refreshApprovals(), refreshStatus(), refreshOps(), goalsView.refresh(), workerView.refresh()]);
     }
   });
+  stream.addEventListener('worker.updated',()=>{workerView.scheduleRefresh();goalsView.scheduleGoalRefresh();});
   stream.addEventListener('workstream.activity', (e) => {
-    workView.handleLiveActivity(JSON.parse(e.data));
+    goalsView.handleLiveActivity(JSON.parse(e.data));
   });
   stream.addEventListener('mission.updated', (e) => {
     let status = '';
     try { status = JSON.parse(e.data)?.status || ''; } catch {}
-    if (status === 'promoted') workView.scheduleRefresh();
-    else workView.scheduleMissionsRefresh();
+    if (status === 'promoted') goalsView.scheduleRefresh();
+    else goalsView.scheduleMissionsRefresh();
   });
   stream.addEventListener('task.created', () => {
     void hydrateActiveChatTasks();
-    workView.scheduleRefresh();
+    goalsView.scheduleRefresh();workerView.scheduleRefresh();
   });
   stream.addEventListener('task.progress', (e) => {
     const d = JSON.parse(e.data);
@@ -901,12 +909,13 @@ function bindSseStream(stream) {
   });
   stream.addEventListener('task.updated', () => {
     void Promise.all([hydrateActiveChatTasks(), refreshStatus()]);
-    workStore.scheduleRefresh(120);
+    workStore.scheduleRefresh(120);workerView.scheduleRefresh();
   });
   stream.addEventListener('task.cancelled', (e) => {
-    markTaskDelivered(JSON.parse(e.data).taskId);
+    markTaskDelivered(JSON.parse(e.data).taskId);workerView.scheduleRefresh();
   });
   stream.addEventListener('task.completed', (e) => {
+    workerView.scheduleRefresh();
     const { receipt } = JSON.parse(e.data);
     void hydrateActiveChatTasks();
     const stText = RUN_STATUS_LABELS[receipt.status] || receipt.status;
@@ -927,18 +936,18 @@ function bindSseStream(stream) {
       }
     }
     void refreshScopes();
-    workView.scheduleRefresh();
+    goalsView.scheduleRefresh();
   });
   const refreshApprovalViews = () => {
     void refreshApprovals();
     if ($("goals-dialog").open) goalCenter?.refresh();
-    workView.scheduleGoalRefresh?.();
+    goalsView.scheduleGoalRefresh?.();
   };
   stream.addEventListener('task.approval_needed', refreshApprovalViews);
   stream.addEventListener('task.approval_resolved', refreshApprovalViews);
   stream.addEventListener('memory.updated', () => {
     void Promise.all([refreshMemory(), refreshScopes()]);
-    workView.scheduleRefresh();
+    goalsView.scheduleRefresh();
   });
   stream.addEventListener('proactive.notify', (e) => {
     const d = JSON.parse(e.data);
@@ -960,7 +969,7 @@ function bindSseStream(stream) {
       document.title = `(${unreadNoticeCount}条新消息) ${BASE_TITLE}`;
     }
     void refreshOps();
-    workView.scheduleRefresh();
+    goalsView.scheduleRefresh();
   });
   stream.addEventListener('evolution.updated', refreshOps);
   stream.addEventListener('login.requested', (e) => {
@@ -1019,7 +1028,7 @@ document.addEventListener('click', (e) => {
   }
 });
 
-Promise.all([refreshHistory(), refreshScopes(), refreshApprovals(), hydrateActiveChatTasks(), workView.refresh(), refreshOps(), refreshStatus()])
+Promise.all([refreshHistory(), refreshScopes(), refreshApprovals(), hydrateActiveChatTasks(), goalsView.refresh(), workerView.refresh(), refreshOps(), refreshStatus()])
   .then(([, , requests]) => {
     if (requests?.length && !$('settings-dialog').open && !$('preview-dialog').open && !$('login-dialog').open) {
       loginModal.openRequest(requests[0]);

@@ -16,6 +16,7 @@
     "web/work-store.js",
     "web/goal-overview.js",
     "web/work-inspector-pane.js",
-    "web/work-ui.js"
+    "web/goals-ui.js",
+    "web/worker-pool.js"
   ]
 }

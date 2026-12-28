@@ -4,7 +4,7 @@ export type MonitorPlanKind = 'builtin_email' | 'l2_script' | 'scheduled_task';
 
 export type MonitorPlanStatus = 'active' | 'paused' | 'error' | 'disabled';
 
-export type EventRequiredOutcome = 'action_confirmed' | 'read_only' | 'count_check' | 'dismissed';
+export type EventRequiredOutcome = 'action_confirmed' | 'read_only' | 'count_check' | 'dismissed' | 'scheduled_execution' | 'trigger_execution';
 
 export interface MonitorPlanRecord {
   id: string;
@@ -15,6 +15,8 @@ export interface MonitorPlanRecord {
   target: string;
   eventType: string;
   intervalSec: number;
+  scheduleLocalTime?: string;
+  scheduleTimeZone?: string;
   priority: EventPriority;
   allowNetwork: boolean;
   configJson?: string;
@@ -40,6 +42,9 @@ export interface UpsertMonitorPlanInput {
   target: string;
   eventType: string;
   intervalSec?: number;
+  /** Supply both fields to define a daily schedule; both null switches to interval. */
+  scheduleLocalTime?: string | null;
+  scheduleTimeZone?: string | null;
   priority?: EventPriority;
   allowNetwork?: boolean;
   configJson?: string;
@@ -146,6 +151,7 @@ export interface BusinessHealthRow {
 export interface MonitorPollCommitInput {
   planId: string;
   expectedRevision?: number;
+  expectedNextRunAt?: string;
   ok: boolean;
   checkedAt: string;
   nextRunAt: string;
@@ -162,7 +168,7 @@ export interface EventVerificationAuditRow {
   title: string;
   status: EventInboxStatus;
   externalActionId?: string;
-  classification: 'verified_with_action' | 'missing_action_link' | 'needs_check';
+  classification: 'verified_with_action' | 'missing_action_link' | 'needs_check' | 'completed_execution';
   updatedAt: string;
 }
 

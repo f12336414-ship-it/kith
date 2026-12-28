@@ -40,6 +40,7 @@ import type { MissionPromotionService } from '../runtime/tasks/mission-promotion
 import type { DoctorService } from '../runtime/doctor.js';
 import type { LoginPromptManager } from '../runtime/sessions/login-prompt-manager.js';
 import type { ModelService } from '../runtime/model-service.js';
+import { createWorkerRoutes } from '../adapters/channels/web-routes-workers.js';
 import { createGoalRoutes } from '../adapters/channels/web-routes-goals.js';
 import { buildGoalOverview } from '../runtime/workstreams/goal-overview.js';
 import { createGoalPermissionRoutes } from '../adapters/channels/web-routes-goal-permissions.js';
@@ -205,8 +206,12 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       },
       onMcpsSaved: () => { void d.chatLane.resetSession('mcp updated').then(() => d.chatLane.warmUp()); },
     }),
+    createWorkerRoutes({workers:d.storage.workers, connections:()=>d.settings.get().models.connections,
+      activeTaskIds:()=>d.taskLane.activeTaskIds(), onChanged:()=>d.taskLane.kick()}),
     createGoalRoutes(() => buildGoalOverview(d.workstreams.listWorkstreams(),
-      [...new Map([...d.missions.listMissions(100), ...d.storage.missions.listActiveMissions()].map(m=>[m.id,m])).values()].flatMap(m => d.missions.getMissionDetail(m.id) ?? []))),
+      [...new Map([...d.missions.listMissions(100), ...d.storage.missions.listActiveMissions()].map(m=>[m.id,m])).values()].flatMap(m => d.missions.getMissionDetail(m.id) ?? []),
+      {task:id=>d.storage.tasks.getById(id), waitingReason:id=>d.taskLane.workerWaitReason(id),
+        monitorPlans:slug=>d.storage.monitors.listPlans(slug), subscriptions:slug=>d.storage.subscriptions.listSubscriptions(slug)})),
     createGoalPermissionRoutes({ localConstraints:d.storage.localConstraints, journal:d.storage.journal }),
     createMailMandateRoutes({
       store: d.storage.mailMandates, actions: d.storage.actions, localConstraints: d.storage.localConstraints,

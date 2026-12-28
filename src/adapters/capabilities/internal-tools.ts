@@ -167,7 +167,7 @@ export function createInternalToolSpecs(handlers: InternalToolHandlers, runtime?
       'kith_inspect_task',
       'Inspect a background task status, 0-Token TaskReceipt, and artifact path.',
       { taskId: { type: 'string', min: 1, description: 'Task ID returned by kith_dispatch_task' } },
-      async (p) => (await handlers.inspectTask(p.taskId as string)) ?? { found: false, taskId: p.taskId }
+      async (p, ctx) => (await handlers.inspectTask(p.taskId as string, ctx)) ?? { found: false, taskId: p.taskId }
     ),
     defineTool(
       'kith_cancel_task',

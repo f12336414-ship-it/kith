@@ -18,6 +18,7 @@
   <link rel="stylesheet" href="/model-settings.css" />
   <link rel="stylesheet" href="/permission-center.css" />
   <link rel="stylesheet" href="/goal-overview.css" />
+  <link rel="stylesheet" href="/worker-pool.css" />
   <link rel="stylesheet" href="/growth-view.css" />
   <link rel="stylesheet" href="/memory-view.css" />
 </head>
@@ -39,8 +40,12 @@
         <button type="button" class="nav-item active" data-view="chat">
           <span class="nav-icon" data-icon="chat"></span><span>对话</span>
         </button>
+        <button type="button" class="nav-item" data-view="goals">
+          <span class="nav-icon" data-icon="tasks"></span><span>我交给 Kith 的事</span>
+          <span id="badge-goals" class="pill hidden">0</span>
+        </button>
         <button type="button" class="nav-item" data-view="work">
-          <span class="nav-icon" data-icon="briefcase"></span><span>我交给 Kith 的事</span>
+          <span class="nav-icon" data-icon="briefcase"></span><span>Work</span>
           <span id="badge-work" class="pill hidden">0</span>
         </button>
         <button type="button" class="nav-item" data-view="memory">
@@ -137,8 +142,8 @@
         </div>
       </section>
 
-      <!-- View 2: Workstreams & Execution History -->
-      <section id="view-work" class="view" aria-label="我交给 Kith 的事">
+      <!-- View 2: Goals, plans and task execution evidence -->
+      <section id="view-goals" class="view" aria-label="我交给 Kith 的事">
         <div class="page-wrap page-wrap-office goal-work-page">
           <div class="page-head">
             <div>
@@ -164,8 +169,7 @@
             </div>
           <div class="work-tabs-shell">
             <div class="work-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="执行详情分类">
-              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" aria-controls="work-panel-streams" focusgroupstart>工位诊断 <span id="count-work-streams" class="tab-count">0</span></button>
-              <button type="button" role="tab" id="work-tab-missions" class="work-tab" aria-selected="false" aria-controls="work-panel-missions">执行者记录 <span id="count-work-missions" class="tab-count">0</span></button>
+              <button type="button" role="tab" id="work-tab-streams" class="work-tab" aria-selected="true" aria-controls="work-panel-streams" focusgroupstart>长期目标诊断 <span id="count-work-streams" class="tab-count">0</span></button>
               <button type="button" role="tab" id="work-tab-runs" class="work-tab" aria-selected="false" aria-controls="work-panel-runs">任务记录 <span id="count-work-runs" class="tab-count">0</span></button>
             </div>
 
@@ -174,18 +178,11 @@
                 <div class="work-panel-inner work-panel-office">
                   <div class="office-split">
                     <div class="goal-diagnostic-picker">
-                      <label>要查看哪个工位<select id="diagnostic-workstream"></select></label>
-                      <label class="check-row small"><input type="checkbox" id="chk-show-archived" /><span>含已归档的工位</span></label>
+                      <label>选择长期目标<select id="diagnostic-workstream"></select></label>
+                      <label class="check-row small"><input type="checkbox" id="chk-show-archived" /><span>含已归档的目标</span></label>
                     </div>
-                    <aside id="work-inspector-pane" class="office-right-pane" aria-label="当前工位的执行诊断"></aside>
+                    <aside id="work-inspector-pane" class="office-right-pane" aria-label="当前目标的执行诊断"></aside>
                   </div>
-                </div>
-              </div>
-
-              <div id="work-panel-missions" class="work-panel" role="tabpanel" aria-labelledby="work-tab-missions" hidden="until-found">
-                <div class="work-panel-inner">
-                  <div class="mon-sec-title">临时执行者记录与可复用角色</div>
-                  <div id="temp-roles-list" class="stack-list"></div>
                 </div>
               </div>
 
@@ -220,6 +217,25 @@
           </details>
         </div>
       </section>
+      <!-- View 3: reusable Worker resources, independent of goals and task schedules -->
+      <section id="view-work" class="view" aria-label="Work">
+        <div class="page-wrap worker-page">
+          <div class="page-head">
+            <div><h2>Work</h2><p class="muted">管理可复用的 Worker。目标、计划及触发条件由 Kith 的协调层负责。</p></div>
+            <div class="row-actions">
+              <button type="button" id="btn-refresh-workers" class="btn">刷新</button>
+              <button type="button" id="btn-add-worker" class="btn btn-primary">＋ 新增 Worker</button>
+            </div>
+          </div>
+          <div id="worker-pool" aria-label="Worker 列表"></div>
+          <details id="worker-role-history" class="worker-history">
+            <summary>过去的临时执行角色记录</summary>
+            <p class="muted small">历史统计不代表 Worker 在线，也不会自动建立新的目标。</p>
+            <div id="temp-roles-list" class="stack-list"></div>
+          </details>
+        </div>
+      </section>
+
 
       <section id="view-memory" class="view" aria-label="共同记忆">
         <div class="mem-page">

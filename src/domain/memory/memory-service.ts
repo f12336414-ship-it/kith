@@ -1,3 +1,4 @@
+import { lessonVisibleToScope } from '../../contracts/lesson-scope.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { EventBusPort } from '../../contracts/events.js';
@@ -211,9 +212,9 @@ export class MemoryService implements ProjectMemoryPort {
     return removed;
   }
 
-  search(query: string, limit = 8): { memories: MemorySearchHit[]; lessons: LessonRecord[] } {
+  search(query: string, limit = 8, scopeId?: string): { memories: MemorySearchHit[]; lessons: LessonRecord[] } {
     const q = query.trim();
-    const active = (l: LessonRecord) => !l.supersededBy && l.status !== 'retired';
+    const active = (l: LessonRecord) => !l.supersededBy && l.status !== 'retired' && lessonVisibleToScope(l.scope,scopeId);
     if (!q) return { memories: [], lessons: this.indexRepo.listLessons().filter(active).slice(0, limit) };
     const lower = q.toLowerCase();
     const lessons = this.indexRepo

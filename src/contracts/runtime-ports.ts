@@ -124,7 +124,7 @@ export interface BillingRecorderPort {
 }
 
 export interface MemoryToolPort extends ProjectMemoryPort {
-  search(query: string, limit?: number): { memories: MemorySearchHit[]; lessons: LessonRecord[] };
+  search(query: string, limit?: number, scopeId?: string): { memories: MemorySearchHit[]; lessons: LessonRecord[] };
   writeCore(content: string, reason?: string): void;
   appendInbox(note: string, reason?: string): void;
 }

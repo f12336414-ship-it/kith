@@ -1,5 +1,5 @@
 import type { TaskRecord } from './types.js';
-import type { WorkstreamRecord } from './workstream-types.js';
+import type { WorkerProfile } from './worker-types.js';
 
 export type MissionWorkerType = 'workstream' | 'temp';
 export type MissionStatus = 'active' | 'paused' | 'done' | 'failed' | 'cancelled';
@@ -8,7 +8,6 @@ export type MissionNodeStatus = 'pending' | 'running' | 'needs_review' | 'done' 
 export const DEFAULT_MISSION_ACCEPTANCE_CRITERIA = ['提交本步骤产物/结果，并如实说明未验收事项'] as const;
 export const DEFAULT_MAX_MISSION_NODES = 8;
 export const DEFAULT_MAX_NODE_RETRIES = 2;
-export const MAX_ACTIVE_WORKSTREAMS_FOR_PROMOTION = 8;
 
 export interface MissionNodeInput {
   nodeKey: string;
@@ -36,16 +35,7 @@ export interface SummonTempWorkerInput {
   objective: string;
 }
 
-export interface PromoteTempRoleInput {
-  roleSlug: string;
-  title: string;
-  targetSlug?: string;
-  goal: string;
-  nextStep?: string;
-  cadence?: string;
-  platforms?: string[];
-  sop?: string;
-}
+export interface PromoteTempRoleInput { roleSlug: string; title: string }
 
 export interface MissionNodeRecord {
   id: string;
@@ -102,7 +92,9 @@ export interface TempRoleStatsRecord {
   wins: number;
   fails: number;
   latestSummary?: string;
+  /** Historical promoted workstream; retained read-only, not a Worker grant. */
   promotedSlug?: string;
+  promotedWorkerId?: string;
   lastRunAt: string;
   suggestedPromotion: boolean;
 }
@@ -162,7 +154,6 @@ export interface MissionRepo {
 
 export interface PromoteTempRoleResult {
   ok: boolean;
-  workstream: WorkstreamRecord;
-  lessonId?: string;
+  worker: WorkerProfile;
   notice: string;
 }

@@ -109,7 +109,7 @@ test('real Chromium goal center: plan coordination, real progress, retry, stop, 
   await page.route('**/*',r=>r.request().url().startsWith(h.origin+'/')?r.continue():r.abort());
   await page.goto(h.origin+'/');await page.locator('#code').fill(h.sessions.issue());
   await Promise.all([page.waitForNavigation({waitUntil:'load'}),page.getByRole('button',{name:'配对并打开 Kith'}).click()]);
-  await page.locator('[data-view=work]').click();
+  await page.locator('[data-view=goals]').click();
   const goal=id=>page.locator('[data-overview-id="'+id+'"]');
   const hospital=goal('ws:hospital'),reading=goal('ws:reading'),part=goal(h.part.mission.id),failed=goal(h.fail.mission.id),review=goal(h.review.mission.id);
   await hospital.getByText('跟进医疗项目',{exact:true}).waitFor();
@@ -190,17 +190,17 @@ test('real Chromium goal center: plan coordination, real progress, retry, stop, 
   assert.equal(h.missions.getMissionDetail(h.part.mission.id).mission.status,'cancelled');
   await page.locator('#btn-discuss-new-goal').click();
   assert.equal(await page.locator('#chat-input').isVisible(),true);
-  await page.locator('[data-view=work]').click();
+  await page.locator('[data-view=goals]').click();
   await hospital.waitFor();
   await page.route('**/api/goals',r=>r.fulfill({status:503,contentType:'application/json',body:'{"error":"synthetic unavailable"}'}));
-  await page.locator('[data-view=chat]').click();await page.locator('[data-view=work]').click();
+  await page.locator('[data-view=chat]').click();await page.locator('[data-view=goals]').click();
   await page.locator('#goal-overview').getByText(/无法读取当前目标/).waitFor();
   await page.unroute('**/api/goals');
   await page.route('**/api/goals',r=>r.fulfill({status:200,contentType:'application/json',body:'{"goals":[]}'}));
-  await page.locator('[data-view=chat]').click();await page.locator('[data-view=work]').click();
+  await page.locator('[data-view=chat]').click();await page.locator('[data-view=goals]').click();
   await page.locator('#goal-overview').getByText('还没有需要跟进的目标',{exact:true}).waitFor();
   await page.unroute('**/api/goals');
-  await page.locator('[data-view=chat]').click();await page.locator('[data-view=work]').click();await hospital.waitFor();
+  await page.locator('[data-view=chat]').click();await page.locator('[data-view=goals]').click();await hospital.waitFor();
   await page.setViewportSize({width:390,height:844});
   for(const {system,setting} of [{system:'dark',setting:'light dark'},{system:'light',setting:'light dark'},{system:'light',setting:'dark'},{system:'dark',setting:'light'}]){
     await page.emulateMedia({colorScheme:system});

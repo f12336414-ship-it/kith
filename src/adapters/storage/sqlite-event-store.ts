@@ -270,15 +270,15 @@ export class SqliteEventStore implements EventInboxRepo {
 
   auditEvents(slug?: string): EventVerificationAuditRow[] {
     const sql = slug
-      ? `SELECT id, target_slug, platform, title, status, external_action_id, updated_at FROM event_inbox WHERE target_slug = ? AND status IN ('verified', 'needs_check') ORDER BY updated_at DESC LIMIT 100`
-      : `SELECT id, target_slug, platform, title, status, external_action_id, updated_at FROM event_inbox WHERE status IN ('verified', 'needs_check') ORDER BY updated_at DESC LIMIT 100`;
+      ? `SELECT id, target_slug, platform, title, status, external_action_id, required_outcome, updated_at FROM event_inbox WHERE target_slug = ? AND status IN ('verified', 'needs_check') ORDER BY updated_at DESC LIMIT 100`
+      : `SELECT id, target_slug, platform, title, status, external_action_id, required_outcome, updated_at FROM event_inbox WHERE status IN ('verified', 'needs_check') ORDER BY updated_at DESC LIMIT 100`;
     const rows = (slug ? this.db.prepare(sql).all(slug) : this.db.prepare(sql).all()) as Array<Record<string, unknown>>;
     return rows.map((r) => {
       const status = String(r.status) as EventInboxStatus;
       const extId = typeof r.external_action_id === 'string' ? r.external_action_id : undefined;
       const classification = status === 'needs_check'
         ? 'needs_check'
-        : extId ? 'verified_with_action' : 'missing_action_link';
+        : ['scheduled_execution','trigger_execution'].includes(String(r.required_outcome)) ? 'completed_execution' : extId ? 'verified_with_action' : 'missing_action_link';
       return {
         eventId: String(r.id),
         slug: typeof r.target_slug === 'string' ? r.target_slug : undefined,

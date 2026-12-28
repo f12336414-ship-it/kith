@@ -1,3 +1,4 @@
+import { nextMonitorLocalOccurrence, parseMonitorLocalSchedule } from '../../contracts/monitor-calendar.js';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
@@ -26,6 +27,8 @@ function mapPlanRow(row: Record<string, unknown>): MonitorPlanRecord {
     target: String(row.target),
     eventType: String(row.event_type),
     intervalSec: Number(row.interval_sec),
+    scheduleLocalTime: typeof row.schedule_local_time==='string' ? row.schedule_local_time : undefined,
+    scheduleTimeZone: typeof row.schedule_time_zone==='string' ? row.schedule_time_zone : undefined,
     priority: Number(row.priority ?? 1) as EventPriority,
     allowNetwork: Boolean(row.allow_network),
     configJson: typeof row.config_json === 'string' ? row.config_json : undefined,
@@ -75,29 +78,35 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
     const priority = input.priority ?? existing?.priority ?? 1;
     const allowNetwork = input.allowNetwork ?? existing?.allowNetwork ?? false;
     const status = input.status ?? existing?.status ?? 'active';
-    const nextRunAt = input.nextRunAt ?? existing?.nextRunAt ?? now;
+    const supplied=input.scheduleLocalTime!==undefined || input.scheduleTimeZone!==undefined;
+    if (supplied && !(input.scheduleLocalTime===null && input.scheduleTimeZone===null) && input.kind!=='scheduled_task') throw new Error('Daily schedule is only valid for scheduled_task');
+    const daily = input.kind!=='scheduled_task' || (input.scheduleLocalTime===null && input.scheduleTimeZone===null)
+      ? undefined : supplied ? parseMonitorLocalSchedule(input.scheduleLocalTime,input.scheduleTimeZone)
+        : existing?.scheduleLocalTime ? parseMonitorLocalSchedule(existing.scheduleLocalTime,existing.scheduleTimeZone) : undefined;
+    const changed=existing?.scheduleLocalTime!==daily?.scheduleLocalTime || existing?.scheduleTimeZone!==daily?.scheduleTimeZone;
+    const nextRunAt = input.nextRunAt ?? (daily && (!existing || changed) ? nextMonitorLocalOccurrence(daily,Date.parse(now)) : changed ? now : existing?.nextRunAt ?? now);
 
     if (existing) {
       this.db.prepare(
         `UPDATE monitor_plans
          SET slug = ?, name = ?, platform = ?, kind = ?, target = ?, event_type = ?,
-             interval_sec = ?, priority = ?, allow_network = ?, config_json = ?,
+             interval_sec = ?, schedule_local_time = ?, schedule_time_zone = ?, priority = ?, allow_network = ?, config_json = ?,
              status = ?, next_run_at = ?, plan_revision = plan_revision + 1, updated_at = ?
          WHERE id = ?`
       ).run(
         input.slug, input.name, input.platform, input.kind, input.target, input.eventType,
-        intervalSec, priority, allowNetwork ? 1 : 0, input.configJson ?? existing.configJson ?? null,
+        intervalSec, daily?.scheduleLocalTime ?? null, daily?.scheduleTimeZone ?? null, priority, allowNetwork ? 1 : 0, input.configJson ?? existing.configJson ?? null,
         status, nextRunAt, now, id
       );
     } else {
       this.db.prepare(
         `INSERT INTO monitor_plans (
-          id, slug, name, platform, kind, target, event_type, interval_sec, priority,
+          id, slug, name, platform, kind, target, event_type, interval_sec, schedule_local_time, schedule_time_zone, priority,
           allow_network, config_json, status, plan_revision, consecutive_failures, next_run_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)`
       ).run(
         id, input.slug, input.name, input.platform, input.kind, input.target, input.eventType,
-        intervalSec, priority, allowNetwork ? 1 : 0, input.configJson ?? null,
+        intervalSec, daily?.scheduleLocalTime ?? null, daily?.scheduleTimeZone ?? null, priority, allowNetwork ? 1 : 0, input.configJson ?? null,
         status, nextRunAt, now, now
       );
     }
@@ -159,6 +168,7 @@ export class SqliteMonitorStore implements MonitorPlanRepo, EventSubscriptionRep
       if (!prev) throw new Error(`Monitor plan not found: ${input.planId}`);
       if (
         (input.expectedRevision !== undefined && (prev.planRevision ?? 1) !== input.expectedRevision) ||
+        (input.expectedNextRunAt !== undefined && prev.nextRunAt !== input.expectedNextRunAt) ||
         prev.status === 'paused' ||
         prev.status === 'disabled'
       ) {

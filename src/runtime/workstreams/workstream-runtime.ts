@@ -1,3 +1,4 @@
+import { persistWebhookOccurrence, type WebhookOccurrenceResult } from './durable-webhook.js';
 import { createHash } from 'node:crypto';
 import type { ProactiveSignalInput } from '../../contracts/runtime-types.js';
 import type { UpdateWorkstreamInput, WorkstreamRecord } from '../../contracts/workstream-types.js';
@@ -188,17 +189,11 @@ export class WorkstreamRuntime {
     return confirmWorkstreamVerification(this.deps, slug, input);
   }
 
-  ingestEvent(slug: string, input: { eventId?: string; summary: string; payload?: unknown }): { accepted: boolean; deduplicated?: boolean; reason?: string; task?: TaskRecord } {
-    const ws = this.deps.workstreams.getWorkstreamMeta(slug);
-    if (!ws) return { accepted: false, reason: 'not_found' };
-    const evId = input.eventId?.trim();
-    const key = evId ? `wsev:${ws.slug}:${sha256(evId)}` : undefined;
-    if (key && this.deps.proactiveRepo.getSignalCursor(key)) {
-      return { accepted: false, deduplicated: true, reason: 'duplicate_event' };
-    }
-    const res = this.triggerStep(ws.slug, { source: 'webhook', summary: input.summary.trim() || '收到外部事件', data: input.payload, idempotencyKey: key });
-    if (key && (res.accepted || res.reason === 'duplicate_event')) this.deps.proactiveRepo.recordSignalIfNew(key, 'webhook', 'accepted');
-    return res.reason === 'duplicate_event' ? { ...res, deduplicated: true } : res;
+  ingestEvent(slug: string, input: { eventId?: string; summary: string; payload?: unknown }): WebhookOccurrenceResult {
+    if(this.isStopped()) return {accepted:false,reason:'scheduler_stopped'};
+    const ws=this.deps.workstreams.getWorkstreamMeta(slug);
+    if(!ws) return {accepted:false,reason:'not_found'};
+    return persistWebhookOccurrence({...this.deps,router:this.monitorBridge.router},ws,input);
   }
   onWakeup(w: { topicKey: string; note: string; wakeAtIso: string }): boolean | 'defer' {
     if (!w.topicKey.startsWith('ws:')) return false;
@@ -270,7 +265,7 @@ export class WorkstreamRuntime {
       if (ws.autonomy === 'manual' && !(isReconcileTask(task) || verification.requiresVerification || (receipt.status === 'failed' && task.effectStarted))) { this.commitStep(task.id, slug, plan); return; }
       if (current.status === 'paused' && (executionReportForTask(task,receipt,rawOutput??''))?.status !== 'incomplete') { this.commitStep(task.id, slug, plan); return; }
       const effect: StepCommitEffect = (receipt.status === 'done' || receipt.status === 'failed')
-        ? { ...decideWorkstreamStepSettlement({ ws, task, rootTask, receipt, rawOutput: rawOutput ?? '', burstTurn, retryCount, verification, pendingActions: scopePending, hasRecurringMonitor: this.deps.monitors?.listPlans(slug).some(p => p.status === 'active' || p.status === 'error'), circuit, otherHumanCheckCount, retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, carryData, runIndex, reconcileAuth: meta.reconcileAuth, failoverModel: this.deps.failoverModel }), expectedControlRevision: current.controlRevision }
+        ? { ...decideWorkstreamStepSettlement({ ws, task, rootTask, receipt, rawOutput: rawOutput ?? '', burstTurn, retryCount, verification, pendingActions: scopePending, hasRecurringMonitor: this.deps.monitors?.listPlans(slug).some(p => p.status === 'active' || p.status === 'error') || this.deps.subscriptions?.listSubscriptions(slug).some(s=>s.enabled) || (JSON.parse(task.payloadJson).trigger?.source==='webhook'), circuit, otherHumanCheckCount, retryBaseMs: this.retryBaseMs, halfOpenDelayMs: this.halfOpenDelayMs, carryData, runIndex, reconcileAuth: meta.reconcileAuth, failoverModel: this.deps.failoverModel }), expectedControlRevision: current.controlRevision }
         : {};
       const stalePlan = taskExecutionSlice(task)?.planBodyRevision && taskExecutionSlice(task)?.planBodyRevision !== current.bodyRevision;
       const mustCommitSafety = receipt.status === 'failed' || (verification.requiresVerification && !verification.canSettleRoot) || Boolean(effect.settleHumanCheckTasks) || Boolean(effect.clearCircuitSlug);

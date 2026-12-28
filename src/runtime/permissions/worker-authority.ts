@@ -21,6 +21,7 @@ export function requiresPlanBinding(task: TaskRecord): boolean {
 const COORDINATOR_ONLY = new Set([
   'kith_workstream_create', 'kith_mission_create', 'kith_mission_cancel', 'kith_promote_temp_role',
   'kith_schedule_wakeup', 'kith_monitor_plan_save', 'kith_subscription_save',
+  'kith_mission_status', 'kith_monitor_plan_list', 'kith_subscription_list',
 ]);
 const PLAN_WORKER_DENIED = new Set([
   'kith_dispatch_task', 'kith_cancel_task', 'kith_summon_temp_worker', 'kith_notify_user',

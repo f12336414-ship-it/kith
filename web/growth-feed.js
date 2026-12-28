@@ -73,7 +73,7 @@ export function activityRow({data,type,pending}, index) {
         : `<p>${esc(body)}</p>` : ''}
       ${pending || slug ? `<div class="growth-event-actions">
         ${pending ? actions(notice) : ''}
-        ${slug ? `<button type="button" class="growth-link" data-desk="${esc(slug)}">查看工位 →</button>` : ''}
+        ${slug ? `<button type="button" class="growth-link" data-desk="${esc(slug)}">查看目标 →</button>` : ''}
       </div>` : ''}
     </div>
     <span class="growth-state growth-${tone}">${esc(badge)}</span>

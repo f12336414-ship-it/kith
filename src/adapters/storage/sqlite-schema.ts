@@ -45,6 +45,7 @@ export function mapTaskRow(row: Record<string, unknown>): TaskRecord {
   }
   return {
     id: String(row.id),
+    workerAssignment: typeof row.worker_assignment_json === 'string' ? JSON.parse(row.worker_assignment_json) : undefined,
     scopeId: String(row.scope_id ?? 'main'),
     deliveryStatus: receiptJson ? (row.pending ? 'pending' : 'delivered') : undefined,
     kind: String(row.kind),

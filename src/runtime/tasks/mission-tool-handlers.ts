@@ -82,7 +82,7 @@ export function createMissionToolHandlers(
         throw new Error('仅主管对话通道或管理台可审批外包转正');
       }
       coordinatorOnly(ctx,isVerifiedCoordinatorTurn);
-      return promotion.promoteTempRole(input);
+      throw new Error('请在已配对管理页明确保存专业执行者；模型不能自行创建 Worker');
     },
   };
 }

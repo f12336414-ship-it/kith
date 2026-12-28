@@ -90,20 +90,20 @@ export function renderMonitoringPanel(detail) {
         const isPaused = p.status === 'paused' || p.status === 'disabled';
         const isErr = p.status === 'error' || (Number(p.consecutiveFailures || 0) > 0 && Boolean(p.lastError));
         const stCls = isErr ? 'mon-pill-err' : isPaused ? 'mon-pill-idle' : 'mon-pill-ok';
-        const stTxt = isErr ? `异常(${p.consecutiveFailures || 1})` : isPaused ? '已暂停' : '运行中';
+        const stTxt = isErr ? `异常(${p.consecutiveFailures || 1})` : isPaused ? '已暂停' : '已启用';
         return `
           <div class="mon-plan-card">
             <div class="mon-plan-head">
               <div>
                 <strong>${escapeHtml(p.name)}</strong>
                 <span class="badge-pill">${escapeHtml(p.platform)}</span>
-                <span class="badge-pill">P${p.priority} · 每 ${escapeHtml(fmtInterval(p.intervalSec))}</span>
+                <span class="badge-pill">P${p.priority} · ${p.scheduleLocalTime&&p.scheduleTimeZone?escapeHtml('每天 '+p.scheduleLocalTime+' · '+p.scheduleTimeZone):'每 '+escapeHtml(fmtInterval(p.intervalSec))}</span>
                 <span class="badge-pill ${stCls}">${escapeHtml(stTxt)}</span>
               </div>
-              <div class="row-actions">
+              ${['scheduled_task','builtin_email'].includes(p.kind)?'<small class="muted">在目标的触发条件中管理</small>':`<div class="row-actions">
                 <button type="button" class="btn btn-sm" data-plan-run="${escapeHtml(p.id)}">立即巡检</button>
                 <button type="button" class="btn btn-sm" data-plan-toggle="${escapeHtml(p.id)}" data-plan-status="${escapeHtml(p.status)}">${isPaused ? '启用' : '暂停'}</button>
-              </div>
+              </div>`}
             </div>
             <div class="field-hint">ID: ${escapeHtml(p.id)} · 最近巡检 ${escapeHtml(fmtAgo(p.lastCheckAt))} · 下次 ${escapeHtml(fmtAgo(p.nextRunAt))}</div>
             ${p.lastError ? `<div class="mon-err-text">${escapeHtml(p.lastError)}</div>` : ''}

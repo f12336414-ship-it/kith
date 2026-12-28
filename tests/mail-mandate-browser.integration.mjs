@@ -18,8 +18,8 @@ test('真实 Chromium：目标草拟、一次确认授权、待我决定、停�
   await page.goto(h.origin+'/');await page.locator('#code').fill(h.sessions.issue());
   await Promise.all([page.waitForNavigation({waitUntil:'load'}),page.getByRole('button',{name:'配对并打开 Kith'}).click()]);
   async function openCenter(){
-    if(!(await page.locator('#view-work').evaluate(el=>el.classList.contains('active'))))
-      await page.locator('[data-view=work]').click();
+    if(!(await page.locator('#view-goals').evaluate(el=>el.classList.contains('active'))))
+      await page.locator('[data-view=goals]').click();
     await page.locator('#btn-open-goals').click();
   }
   await openCenter();

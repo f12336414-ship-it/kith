@@ -81,7 +81,7 @@ export interface MessageRepo {
 export interface TaskRepo {
   create(task: TaskRecord): void;
   getById(id: string): TaskRecord | null;
-  claim(task: TaskRecord): boolean;
+  claim(task: TaskRecord, assignment?: import('./worker-types.js').WorkerAssignment): boolean;
   markSideEffect(id: string): void;
   finish(receipt: TaskReceipt, rawOutput?: string): void;
   listPendingDeliveries(): Array<{ receipt: TaskReceipt; rawOutput?: string }>;

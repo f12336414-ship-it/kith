@@ -29,7 +29,7 @@ export interface WorkstreamRouteService {
   ingestWorkstreamEvent?(
     slug: string,
     input: { eventId?: string; summary: string; payload?: unknown }
-  ): { accepted: boolean; deduplicated?: boolean; reason?: string; task?: TaskRecord };
+  ): { accepted: boolean; deduplicated?: boolean; queued?:boolean; reason?: string; task?: TaskRecord };
 }
 
 export interface KnowledgeRoutesDeps {

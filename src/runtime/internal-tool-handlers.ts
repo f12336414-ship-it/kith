@@ -94,7 +94,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       deps.reportPlatform(ctx.taskId, step); return { ok: true };
     },
     memorySearch: (query, limit = 8, ctx) => executeUnifiedMemorySearch({
-      memory: deps.memory, memSvcEnabled, memoryRecall: memoryTools?.memoryRecall,
+      memory: deps.memory, memSvcEnabled, memoryRecall: memoryTools?.memoryRecall, taskScope:taskId=>scope({lane:'task',taskId}),
       getTaskGrantAuth: memDel.getTaskGrantAuth, getTaskMemoryDenialReason: memDel.getTaskMemoryDenialReason,
     }, query, limit, ctx),
     memorySave: async (input, ctx) => {
@@ -199,7 +199,14 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       if (owner !== 'main') deps.recordChatNotice?.('main', `[📢 ${safeTitle}]\n${safeBody}`);
       return { ok: true, noticeId: item.id, detail: '已提交至系统通知通道（QQ/IM）' };
     },
-    inspectTask: async (taskId) => deps.tasks.inspectTask(taskId),
+    inspectTask: async (taskId, ctx) => {
+      const target = deps.tasks.inspectTask(taskId);
+      if (!ctx?.taskId || !target) return target;
+      const caller = deps.tasks.inspectTask(ctx.taskId);
+      if (!caller) throw new Error('Unknown task');
+      if (target.id === caller.id || target.parentTaskId === caller.id || (caller.scopeId?.startsWith('ws:') && target.scopeId === caller.scopeId)) return target;
+      throw new Error('任务只能查看自身、直接子任务或本目标的执行记录');
+    },
     cancelTask: async (taskId, ctx) => { assertLocalWorker(ctx, id => deps.tasks.inspectTask(id), taskId,deps.isVerifiedCoordinatorTurn); return deps.cancelTask(taskId, ctx?.taskId); },
     sandboxExec: async (req, ctx) => {
       const mount = resolveTaskSandboxMount(deps.workspaceDir, req.workDir, ctx?.taskId ? deps.tasks.inspectTask(ctx.taskId) : null, deps.canonicalizePath);
@@ -264,7 +271,7 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
         return authorized(ctx, 'kith_action_reconcile', input, async () =>
           deps.actionGuard!.finish(input, owner, 'uncertain', 'model_reconcile'));
       },
-      actionList: async (query) => deps.actionGuard!.list(query),
+      actionList: async (query, ctx) => deps.actionGuard!.list(ctx?.taskId ? {...query,scopeId:scope(ctx)} : query),
     } : {}),
     ...createCoordinatorMonitoringHandlers(deps, scope),
     ...(memoryTools ?? {}),

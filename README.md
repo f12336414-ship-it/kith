@@ -144,3 +144,4 @@ src/
 - [工程与自演化规范 (AGENTS.md)](AGENTS.md) — 面向人类与编码 Agent 的硬性架构约束与预算规范
 
 目标、计划和执行任务的边界：见 [Goal → Plan → Task](docs/GOAL-PLAN-TASK.md)。
+- [独立 Worker 执行资源与长期目标](docs/WORKER-POOL.md)

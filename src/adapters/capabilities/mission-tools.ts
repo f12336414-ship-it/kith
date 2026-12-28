@@ -97,16 +97,10 @@ export function createMissionToolSpecs(
     specs.push(
       defineTool(
         'kith_promote_temp_role',
-        'Promote a repeatedly proven temp specialist role into a permanent workstream initialized strictly in draft autonomy.',
+        'After reviewing proven temp role history, direct the owner to the paired management page to save a restricted reusable specialist. This tool cannot create workers or goals.',
         {
           roleSlug: { type: 'string', min: 1, max: 48 },
           title: { type: 'string', min: 1, max: 80 },
-          targetSlug: { type: 'string', min: 1, max: 48, optional: true },
-          goal: { type: 'string', min: 1, max: 800 },
-          nextStep: { type: 'string', max: 240, optional: true },
-          cadence: { type: 'string', max: 120, optional: true },
-          platforms: { type: 'string_array', optional: true },
-          sop: { type: 'string', max: 2000, optional: true },
         },
         (p, ctx) => fn(p as unknown as PromoteTempRoleInput, ctx),
       ),

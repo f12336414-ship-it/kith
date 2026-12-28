@@ -77,9 +77,7 @@ function createHarness(ws, mapActions = rows => rows) {
   });
   const promotion = new MissionPromotionService({
     missionRepo: store.missions,
-    workstreamRepo: store.workstreams,
-    workstreams,
-    memory: mem,
+    workers:store.workers,
     messageRepo: store.messages,
     proactive,
     eventBus: bus,
@@ -381,7 +379,7 @@ test('Single-node retry, sibling failure convergence, manual retryNode, and star
   });
 });
 
-test('Temp-to-perm promotion enforces draft autonomy, seeds SOP lesson, and respects active workstream cap', async () => {
+test('Temporary role promotion creates a restricted reusable Worker without creating goals or copying SOP/lessons', async () => {
   await withTempWs(async (ws) => {
     const h = createHarness(ws);
     try {
@@ -399,44 +397,17 @@ test('Temp-to-perm promotion enforces draft autonomy, seeds SOP lesson, and resp
       assert.equal(tracker.wins, 3);
       assert.equal(tracker.suggestedPromotion, true);
 
-      const res = h.promotion.promoteTempRole({
-        roleSlug: 'competitor-tracker',
-        title: '竞品追踪专员',
-        goal: '长期追踪重点竞品动态',
-      });
-      assert.equal(res.ok, true);
-      assert.equal(res.workstream.autonomy, 'draft');
-      const wsLessons = h.mem.listLessons(`ws:${res.workstream.slug}`);
-      assert.equal(wsLessons.length, 1);
-      assert.equal(h.promotion.listTempRoleCandidates().find((c) => c.roleSlug === 'competitor-tracker').promotedSlug, res.workstream.slug);
-
-      // Reject unverified (0-win) and duplicate promotion
-      assert.throws(() => h.promotion.promoteTempRole({
-        roleSlug: 'never-ran-role',
-        title: '空角色',
-        goal: 'g',
-      }), /尚无成功交付记录/);
-      assert.throws(() => h.promotion.promoteTempRole({
-        roleSlug: 'competitor-tracker',
-        title: '重复转正',
-        goal: 'g',
-      }), /禁止重复转正/);
-
-      // Give another-role 1 win so it passes verification, then verify 9th active workstream cap
-      const dExtra = h.missions.createMission({
-        title: '验证候选',
-        goal: 'g',
-        steps: [{ nodeKey: 'ok', title: 'OK', objective: 'ok', workerType: 'temp', tempRole: 'another-role' }],
-      });
-      h.finishTask(dExtra.nodes[0].taskId, 'done', 'good');
-      for (let i = 2; i <= 8; i += 1) {
-        h.workstreams.createWorkstream({ slug: `extra-${i}`, title: `Extra ${i}`, status: 'active', autonomy: 'draft', goal: 'g' });
-      }
-      assert.throws(() => h.promotion.promoteTempRole({
-        roleSlug: 'another-role',
-        title: '超编工位',
-        goal: 'g',
-      }), /上限/);
+      const goalsBefore=h.workstreams.listWorkstreams().length, lessonsBefore=h.mem.listLessons().length;
+      const res=h.promotion.promoteTempRole({roleSlug:'competitor-tracker',title:'竞品追踪专员'});
+      assert.equal(res.ok,true);assert.deepEqual({mode:res.worker.mode,role:res.worker.role,taskKinds:res.worker.taskKinds,maxConcurrency:res.worker.maxConcurrency},
+        {mode:'specialist',role:'competitor-tracker',taskKinds:['temp-worker'],maxConcurrency:1});
+      assert.equal(h.workstreams.listWorkstreams().length,goalsBefore);assert.equal(h.mem.listLessons().length,lessonsBefore);
+      assert.equal(h.promotion.listTempRoleCandidates().find(c=>c.roleSlug==='competitor-tracker').promotedWorkerId,res.worker.id);
+      assert.throws(()=>h.promotion.promoteTempRole({roleSlug:'never-ran-role',title:'空角色'}),/尚无成功交付记录/);
+      assert.throws(()=>h.promotion.promoteTempRole({roleSlug:'competitor-tracker',title:'重复转正'}),/禁止重复转正/);
+      // A legacy promoted workstream still remains historical data; no migration of its permissions/goal.
+      h.store.missions.markTempRolePromoted('competitor-tracker','old-goal');
+      const current=h.promotion.listTempRoleCandidates().find(c=>c.roleSlug==='competitor-tracker');assert.equal(current.promotedSlug,'old-goal');assert.equal(current.promotedWorkerId,res.worker.id);
     } finally {
       h.coordinator.dispose();
       h.store.close();
@@ -791,7 +762,7 @@ test('Regression Sec P1-1, P1-2, P1-3 & P2-1: step type validation, web route re
     cancelMission: async () => null,
     retryNode: () => null,
     listTempRoleCandidates: () => [],
-    promoteTempRole: (input) => { capturedPromote = input; return { ok: true, workstream: {}, notice: 'ok' }; },
+    promoteTempRole: (input) => { capturedPromote = input; return { ok: true, worker: {}, notice: 'ok' }; },
   });
   let statusOut = 0;
   await routes.handle({
@@ -824,7 +795,7 @@ test('Regression Sec P1-1, P1-2, P1-3 & P2-1: step type validation, web route re
     sendJson: (s) => { statusOut = s; },
   });
   assert.equal(statusOut, 200);
-  assert.deepEqual(capturedPromote.platforms, ['juejin', 'csdn']);
+  assert.deepEqual(capturedPromote,{roleSlug:'r1',title:'Role 1'},'legacy goal/platform/SOP fields cannot enter worker authority');
 });
 
 
