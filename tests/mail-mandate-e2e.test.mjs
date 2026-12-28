@@ -11,6 +11,8 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { WebChannel } from '../dist/adapters/channels/web-channel.js';
 import { WebSessions } from '../dist/adapters/channels/web-sessions.js';
 import { createMailMandateRoutes } from '../dist/adapters/channels/web-routes-mail-mandates.js';
+import { createTaskTimelineRoutes } from '../dist/adapters/channels/web-routes-task-timeline.js';
+import { buildTaskTimeline } from '../dist/runtime/tasks/task-timeline.js';
 import { createChatTaskRoutes } from '../dist/adapters/channels/web-routes-chat-tasks.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { TaskLaneManager } from '../dist/runtime/tasks/task-lane.js';
@@ -30,7 +32,7 @@ test('paired Web mandate → scheduled task → MCP → SMTP receipt; live owner
   const ws=fs.mkdtempSync(path.join(os.tmpdir(),'kith-e2e-')); const s=createSqliteStorage(path.join(ws,'state.sqlite'),ws),bus=new EventBus(),locks=new ResourceLockManager(s.locks),tasks=new TaskStoreService(s.tasks,bus,undefined,s.approvals,()=>({connectionId:'synthetic',name:'Synthetic',model:'fixture',version:1,source:'default'}));
   const sent=[],outputs=[],acct={id:'office',email:'sender@example.test',label:'Test mailbox',secretKey:'MAIL_TEST',isDefault:true};
   const email=new EmailService({get:()=>({emails:[acct]})},{get:()=>'synthetic-test-password'},{
-    createSmtpTransport:()=>({sendMail:async msg=>{sent.push(msg);return {messageId:'receipt-'+sent.length,accepted:[...msg.to,...(msg.cc??[]),...(msg.bcc??[])],rejected:[]}},close(){}})
+    createSmtpTransport:()=>({sendMail:async msg=>{sent.push(msg);if(sent.length===2)throw Error('synthetic transport timeout');return {messageId:'receipt-'+sent.length,accepted:[...msg.to,...(msg.cc??[]),...(msg.bcc??[])],rejected:[]}},close(){}})
   });
   const notifier={notify:async()=>{}},gate=new TaskApprovalGate(s.tasks,s.approvals,locks,notifier,bus,ws,undefined,{mailMandates:s.mailMandates,senderIdentity:k=>email.senderIdentity(k),checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:s.localConstraints}).checkAction(i)}), guard=new ExternalActionGuard({repo:s.actions,eventBus:bus,mailMandates:s.mailMandates});
   // These are the same constructor bindings used by production, not an alternate execution path.
@@ -49,7 +51,7 @@ test('paired Web mandate → scheduled task → MCP → SMTP receipt; live owner
       return {text:'Synthetic run complete',stopReason:'end_turn',toolCalls:1,durationMs:1};
     },cancel:async()=>{},close:async()=>{}})}
   });
-  const sessions=new WebSessions(ws,path.join(ws,'sessions')),web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),[createMailMandateRoutes({store:s.mailMandates,actions:s.actions,localConstraints:s.localConstraints,senderIdentity:k=>email.senderIdentity(k),scopeAvailable:x=>x==='main'}),createChatTaskRoutes({tasks,chat:{},approvals:gate})],bus,{port:0,sessions,getHealthStatus:()=>({online:true})});
+  const sessions=new WebSessions(ws,path.join(ws,'sessions')),web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),[createMailMandateRoutes({store:s.mailMandates,actions:s.actions,localConstraints:s.localConstraints,senderIdentity:k=>email.senderIdentity(k),scopeAvailable:x=>x==='main'}),createChatTaskRoutes({tasks,chat:{},approvals:gate}),createTaskTimelineRoutes(id=>{const d=s.taskTimeline.read(id);return d?buildTaskTimeline(d,{live:manager.activeTaskIds().has(id)}):null;})],bus,{port:0,sessions,getHealthStatus:()=>({online:true})});
   let cookie;
   try {
     await web.start();const origin='http://127.0.0.1:'+web.getPort();
@@ -59,7 +61,7 @@ test('paired Web mandate → scheduled task → MCP → SMTP receipt; live owner
     const draft={scopeId:'main',accountId:'office',recipients:['team@example.test'],timeZone:'UTC',startMinute:0,endMinute:1440,weekdays:[1,2,3,4,5,6,7],dailyLimit:4,expiresAt:new Date(Date.now()+86400000).toISOString()};
     const [view]=await post('/api/mail-mandates/preview',draft),[issued]=await post('/api/mail-mandates/issue',{previewId:view.previewId});
     const m=issued.mandate;
-    async function dispatch(title){const [r]=await post('/api/tasks',{kind:'agent-job',title,sideEffect:true,scopeId:'main',payload:{objective:title,mailRequest:{mandateId:m.id,recipients:m.recipients}}});return r.task.id;}
+    async function dispatch(title,mandate=m){const [r]=await post('/api/tasks',{kind:'agent-job',title,sideEffect:true,scopeId:'main',payload:{objective:title,mailRequest:{mandateId:mandate.id,recipients:mandate.recipients}}});return r.task.id;}
     async function waitUntil(cb){for(let n=0;n<200&&!cb();n++)await delay(20);assert.ok(cb(),'timeout');}
     // The scheduler picks this up via task.created; the test never calls the handler directly.
     const one=await dispatch('First');await waitUntil(()=>s.tasks.getById(one).receipt);
@@ -72,5 +74,31 @@ test('paired Web mandate → scheduled task → MCP → SMTP receipt; live owner
     assert.equal(s.tasks.getById(two).receipt.status,'failed','the model cannot claim a refused send succeeded');
     assert.equal(s.tasks.getById(one).workerAssignment.workerId,'default');assert.equal(s.tasks.getById(two).workerAssignment.workerId,'default');
     assert.equal(s.workers.history('default').length,2); // Reusing the worker does not carry the earlier mail authority.
+    async function timeline(id) {
+      const response=await fetch(origin+'/api/tasks/'+id+'/timeline',{headers:{Cookie:cookie}});
+      assert.equal(response.status,200);assert.equal(response.headers.get('cache-control'),'no-store');
+      const data=await response.json(),wire=JSON.stringify(data);
+      for(const secret of ['team@example.test','sender@example.test','synthetic-test-password','Healthcheck','staging fixture','receipt-1','synthetic transport timeout'])assert.ok(!wire.includes(secret),secret);
+      return data;
+    }
+    const first=await timeline(one);
+    assert.equal(first.task.result.verification,'trusted_external_receipts');
+    assert.ok(first.entries.some(e=>e.source==='action'&&e.status==='confirmed'));
+    assert.ok(first.entries.some(e=>e.source==='action'&&e.status==='sending'&&e.at));
+    assert.equal((await timeline(two)).task.result.verification,'failed');
+    // Network ambiguity occurs after actual controlled adapter entry. It is not a safe retry.
+    const [replacement]=await post('/api/mail-mandates/preview',draft),[confirmed]=await post('/api/mail-mandates/issue',{previewId:replacement.previewId});
+    const three=await dispatch('Third - cannot verify external outcome',confirmed.mandate);
+    await waitUntil(()=>s.tasks.getById(three).receipt);
+    assert.equal(sent.length,2);assert.equal(s.actions.listByTask(three)[0].status,'uncertain');assert.equal(outputs[2].isError,true);
+    const unknown=await timeline(three);assert.equal(unknown.task.result.verification,'needs_review');
+    assert.ok(unknown.entries.some(e=>e.source==='action'&&e.status==='needs_review'));
+    assert.ok(!unknown.entries.some(e=>e.source==='action'&&e.status==='confirmed'));
+    // Reopen the same real database and observe exactly the same uncertain result, without re-sending.
+    const reopened=createSqliteStorage(path.join(ws,'state.sqlite'),ws);
+    try {const persisted=buildTaskTimeline(reopened.taskTimeline.read(three),{live:false});
+      assert.deepEqual(persisted.task.result,unknown.task.result);assert.equal(sent.length,2);
+    } finally {reopened.close();}
+
   }finally{releaseSecond.resolve();await manager.dispose();guard.dispose();await mcp.stop();await web.stop();s.close();fs.rmSync(ws,{recursive:true,force:true});}
 });

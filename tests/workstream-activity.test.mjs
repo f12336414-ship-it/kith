@@ -1,3 +1,4 @@
+import {WebSessions} from '../dist/adapters/channels/web-sessions.js';
 import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -196,6 +197,7 @@ test('WebChannel exposes GET /api/workstreams/:slug/detail and GET /api/tasks/:i
     const webDir = path.join(ws, 'web');
     fs.mkdirSync(webDir, { recursive: true });
     fs.writeFileSync(path.join(webDir, 'index.html'), '<html></html>');
+    const sessions=new WebSessions(ws,path.join(ws,'trace-sessions'));
     const web = new WebChannel(webDir, [
       createChatTaskRoutes({
         chat: { getHistory: () => [], sendMessage: async () => ({ messageId: 'm1' }), stopActive: async () => ({ stopped: false }) },
@@ -217,7 +219,7 @@ test('WebChannel exposes GET /api/workstreams/:slug/detail and GET /api/tasks/:i
           updateWorkstream: (s, p) => workstreams.updateWorkstream(s, p),
         },
       }),
-    ], bus, { port: 0, authToken: 'ws-act-tok' });
+    ], bus, { port: 0, authToken: 'ws-act-tok',sessions });
     await web.start();
     try {
       const base = `http://127.0.0.1:${web.getPort()}`;
@@ -231,13 +233,16 @@ test('WebChannel exposes GET /api/workstreams/:slug/detail and GET /api/tasks/:i
       assert.equal(detail.chatMessages[0].content, '今天工位先盯紧评论区');
       assert.equal(detail.workstream.chatMessageCount, 1);
 
-      const traceRes = await fetch(`${base}/api/tasks/${encodeURIComponent(task.id)}/trace`, { headers });
+      const bearerTrace=await fetch(`${base}/api/tasks/${encodeURIComponent(task.id)}/trace`,{headers});assert.equal(bearerTrace.status,403);
+      const pair=await fetch(`${base}/api/session/pair`,{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({code:sessions.issue()})});assert.equal(pair.status,200);
+      const owner={Cookie:pair.headers.get('set-cookie').split(';')[0]};
+      const traceRes = await fetch(`${base}/api/tasks/${encodeURIComponent(task.id)}/trace`, { headers:owner });
       assert.equal(traceRes.status, 200);
       const { trace } = await traceRes.json();
       assert.equal(trace.durationMs, 150);
       assert.equal(trace.traceEvents[0].title, 'kith_sites_list');
 
-      const missRes = await fetch(`${base}/api/tasks/missing_id/trace`, { headers });
+      const missRes = await fetch(`${base}/api/tasks/missing_id/trace`, { headers:owner });
       assert.equal(missRes.status, 404);
     } finally {
       await web.stop();

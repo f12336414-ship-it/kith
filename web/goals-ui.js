@@ -29,7 +29,7 @@ export function workBody(ws) {
   return (ws.rawContent || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n+/, '');
 }
 
-export function initGoalsView({ api, workStore, showToast, openPreview, onAfterMemoryChange, inspectorPane,openDecisions,openDiscussion,openWorker }) {
+export function initGoalsView({ api, workStore, showToast, openPreview, onAfterMemoryChange, inspectorPane,openDecisions,openDiscussion,openWorker,openTask }) {
   let activeTab = 'streams';
   let runFilter = 'all';
   let showSandbox = false;
@@ -162,7 +162,7 @@ export function initGoalsView({ api, workStore, showToast, openPreview, onAfterM
   const renderRunRow = (r) => {
     const canCancel = ACTIVE_RUN_STATUSES.has(r.status);
     const badgeCls = r.status === 'done' ? 'badge-ok' : (r.status === 'waiting_approval' || r.status === 'needs_human_check' || r.status === 'failed' ? 'badge-warn' : '');
-    const summaryText = r.receipt?.summary ? `<div class="muted small">${escapeHtml(r.receipt.summary)}</div>` : '';
+    const summaryText = r.receipt ? '<div class="muted small">已有执行回执，请打开轨迹核对结果。</div>' : '';
     return `
       <div class="work-run-row">
         <div class="work-run-main">
@@ -173,7 +173,7 @@ export function initGoalsView({ api, workStore, showToast, openPreview, onAfterM
           <span class="field-hint">${escapeHtml(r.id)} · ${escapeHtml(r.kind)} · ${escapeHtml(formatRelativeTime(r.updatedAt))}</span>
         </div>
         <div class="row-actions">
-          <button type="button" class="btn btn-sm" data-trace="${escapeHtml(r.id)}">执行步骤</button>
+          <button type="button" class="btn btn-sm" data-trace="${escapeHtml(r.id)}">查看任务轨迹</button>
           ${r.receipt?.artifactPath ? `<button type="button" class="btn btn-sm" data-art="${escapeHtml(r.receipt.artifactPath)}">查看结果</button>` : ''}
           ${canCancel ? `<button type="button" class="btn btn-sm btn-danger" data-cancel="${escapeHtml(r.id)}">取消</button>` : ''}
         </div>
@@ -202,15 +202,11 @@ export function initGoalsView({ api, workStore, showToast, openPreview, onAfterM
       const d = await api(`/api/artifacts?path=${encodeURIComponent(b.dataset.art)}`);
       openPreview(d.path, d.content, d.path.endsWith('.md') ? 'markdown' : 'text');
     }));
-    qAll(list, '[data-trace]').forEach((b) => b.addEventListener('click', async () => {
-      const { trace } = await api(`/api/tasks/${encodeURIComponent(b.dataset.trace)}/trace`);
-      const lines = (trace.traceEvents || []).map((ev) => `${ev.at || ''} [${ev.step || 'step'}] ${ev.title || ev.detail || ev.error || JSON.stringify(ev)}`);
-      openPreview(`执行步骤 (${b.dataset.trace})`, lines.join('\n') || '暂无步骤记录。', 'text');
-    }));
+    qAll(list, '[data-trace]').forEach(b=>b.addEventListener('click',()=>openTask?.(b.dataset.trace,b)));
   };
 
   const goalOverview=renderGoalOverview($('goal-overview'),{api,showToast,openPreview,openDecisions,
-    openDiagnostics:slug=>void selectDesk(slug),openDiscussion,openWorker,onCount:n=>{
+    openDiagnostics:slug=>void selectDesk(slug),openDiscussion,openWorker,openTask,onCount:n=>{
       $('badge-goals').textContent=n==null?'':String(n);$('badge-goals').classList.toggle('hidden',!n);
     }});
   workStore.setRefreshHook(() => goalOverview.refresh());

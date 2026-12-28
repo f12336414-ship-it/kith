@@ -1,6 +1,7 @@
 import { escapeHtml as esc } from './markdown.js';
+import {workerPortrait} from './worker-avatar.js';
 
-const states = {available:'可分配',busy:'繁忙',disabled:'已停用',unconfigured:'未配置连接',unknown:'状态未知'};
+const states = {available:'可继续分配',busy:'执行槽已满',disabled:'已停用',unconfigured:'未配置连接',unknown:'状态未知'};
 const modes = {general:'通用执行',read_only:'仅限可信只读任务',specialist:'指定角色的受限专项'};
 const kinds = {'workstream-step':'长期任务执行','mission-step':'计划步骤','temp-worker':'临时专项任务',sandbox:'沙箱任务','agent':'普通任务','research':'调研任务'};
 const taskLabels = {queued:'排队中',running:'执行中',waiting_approval:'等待确认',needs_human_check:'结果待核实',done:'已完成',failed:'失败',cancelled:'已取消',interrupted:'执行中断'};
@@ -25,28 +26,29 @@ function runRow(r){
     <p>分配于 ${esc(dateText(r.assignedAt))}${r.finishedAt?' · 结束于 '+esc(dateText(r.finishedAt)):''}</p>
     ${assignment?.workerRevision!==undefined?`<small>分配时配置版本 ${esc(assignment.workerRevision)}</small>`:''}
     <div class="row-actions">${scope?`<button type="button" class="btn btn-sm" data-worker-goal="${esc(scope)}">查看对应目标</button>`:''}
-       ${r.taskId?`<button type="button" class="btn btn-sm" data-worker-trace="${esc(r.taskId)}">查看执行记录</button>`:''}</div></li>`;
+       ${r.taskId?`<button type="button" class="btn btn-sm" data-worker-trace="${esc(r.taskId)}">查看任务轨迹</button>`:''}</div></li>`;
 }
 function workerCard(w, connections){
   const active=Array.isArray(w.runs)?w.runs:[];
   const limits=Array.isArray(w.taskKinds)&&w.taskKinds.length?w.taskKinds.map(kindLabel).join('、'):'可匹配所有任务类别';
   return `<article class="worker-card" data-worker-id="${esc(w.id)}" tabindex="-1">
     <div class="worker-card-head">
-      <div><h3>${esc(w.name||'未命名 Worker')}</h3>${w.role?`<p>${esc(w.role)}</p>`:''}</div>
+      <div class="worker-identity">${workerPortrait(w.id,'lg')}<div><div class="worker-ai-label">AI Worker</div><h3>${esc(w.name||'未命名 Worker')}</h3>${w.role?`<p>${esc(w.role)}</p>`:''}</div></div>
       <span class="worker-state" data-worker-state="${esc(w.state)}">${esc(workerState(w.state))}</span>
     </div>
-    <dl class="worker-facts"><div><dt>执行槽位</dt><dd>${Number.isFinite(w.activeCount)?esc(w.activeCount):'未知'} / ${esc(w.maxConcurrency)}</dd></div>
+    <div class="worker-capacity"><strong>${Number.isFinite(w.activeCount)?esc(w.activeCount):'未知'} / ${esc(w.maxConcurrency)}</strong><span>已占用执行槽位</span></div>
+    <section class="worker-assigned"><h4>当前工作 ${active.length?`<span class="worker-count">${active.length}</span>`:''}</h4>
+      ${active.length?`<ul>${active.map(runRow).join('')}</ul>`:'<p class="muted">没有已记录的当前执行。</p>'}</section>
+    <dl class="worker-facts">
       <div><dt>连接</dt><dd>${esc(modelLabel(w,connections))}${w.model?`<small class="muted"> · ${w.offerModel===true?'可为未指定模型的任务提供（已有明确连接不会替换）':'仅匹配任务已选模型'}</small>`:''}</dd></div>
       <div><dt>执行限制</dt><dd>${esc(modes[w.mode]||'未确认')} · ${esc(limits)}</dd></div></dl>
-    <section class="worker-assigned"><h4>当前分配</h4>
-      ${active.length?`<ul>${active.map(runRow).join('')}</ul>`:'<p class="muted">没有已记录的当前执行。</p>'}</section>
     <div class="worker-card-actions row-actions"><button class="btn btn-sm" type="button" data-edit-worker>编辑配置</button>
       <button class="btn btn-sm" type="button" data-toggle-worker>${w.enabled?'停用':'启用'}</button></div>
     <details data-worker-history><summary>运行历史</summary><div data-worker-history-body>展开后读取持久运行记录。</div></details>
   </article>`;
 }
 
-export function renderWorkerPool(root,{api,showToast,openPreview,openConnections,openGoal,onChanged,onCount}){
+export function renderWorkerPool(root,{api,showToast,openTask,openConnections,openGoal,onChanged,onCount}){
   let data=null,generation=0,timer,mutating=false;
   const add=/** @type {HTMLButtonElement|null} */ (document.getElementById('btn-add-worker')),reload=document.getElementById('btn-refresh-workers');
   const roles=/** @type {HTMLDetailsElement|null} */ (document.getElementById('worker-role-history')),roleList=document.getElementById('temp-roles-list');
@@ -69,6 +71,11 @@ export function renderWorkerPool(root,{api,showToast,openPreview,openConnections
   async function refresh(){
     if(mutating)return;
     const seq=++generation,opened=new Set([...list.querySelectorAll('[data-worker-history][open]')].map(d=>d.closest('[data-worker-id]').dataset.workerId));
+    const focused=document.activeElement instanceof HTMLElement&&list.contains(document.activeElement)?{
+      id:document.activeElement.closest('[data-worker-id]')?.getAttribute('data-worker-id'),
+      action:['data-edit-worker','data-toggle-worker','data-worker-trace','data-worker-goal'].find(a=>document.activeElement.hasAttribute(a)),
+      value:['data-worker-trace','data-worker-goal'].map(a=>document.activeElement.getAttribute(a)).find(Boolean),
+    }:null;
     list.inert=true;if(add)add.disabled=true;
     try{
       const r=await api('/api/workers');
@@ -76,12 +83,17 @@ export function renderWorkerPool(root,{api,showToast,openPreview,openConnections
       if(!Array.isArray(r.workers)||!Array.isArray(r.connections)||!Array.isArray(r.availableTaskKinds))throw new Error('Worker 数据格式无效');
       data=r;
       const stats=workerStats(r.workers);
-      summary.innerHTML=`<div class="worker-summary">${[['全部',stats.total],['可分配',stats.available],['繁忙',stats.busy],['不可用',stats.unavailable],['未知',stats.unknown]].map(([title,n])=>`<span><strong>${esc(n)}</strong> ${esc(title)}</span>`).join('')}</div><p class="muted small">状态来自已配置资源及实际任务占用，不代表连接在线或未来请求必然成功。</p>`;
+      summary.innerHTML=`<div class="worker-summary">${[['AI 执行者',stats.total],['当前占用槽位',r.workers.some(w=>!Number.isFinite(w.activeCount))?'未知':r.workers.reduce((n,w)=>n+w.activeCount,0)],['可分配',stats.available],['执行槽已满',stats.busy],['停用或未配置',stats.unavailable],...(stats.unknown?[['状态未知',stats.unknown]]:[])].map(([title,n])=>`<span><strong>${esc(n)}</strong> ${esc(title)}</span>`).join('')}</div><p class="muted small">状态来自已配置资源及实际任务占用，不代表连接在线或未来请求必然成功。</p>`;
       list.innerHTML=r.workers.length?r.workers.map(w=>workerCard(w,r.connections)).join(''):'<div class="worker-empty"><strong>还没有 Worker</strong><p>新增可复用执行资源后，协调层才可按实际能力分配任务。</p></div>';
       for(const d of list.querySelectorAll('[data-worker-history]')){
         const id=d.closest('[data-worker-id]').dataset.workerId;
         d.ontoggle=()=>{if(d.open)void readHistory(d,id);};
         if(opened.has(id))d.open=true;
+      }
+      if(focused?.id){
+        const row=[...list.querySelectorAll('[data-worker-id]')].find(el=>el.dataset.workerId===focused.id);
+        const button=row&&focused.action&&[...row.querySelectorAll('button')].find(el=>el.hasAttribute(focused.action)&&(!focused.value||el.getAttribute(focused.action)===focused.value));
+        if(button instanceof HTMLElement)queueMicrotask(()=>{if(button.isConnected&&(document.activeElement===document.body||list.contains(document.activeElement)))button.focus({preventScroll:true});});
       }
       onCount?.(stats.total);note('');if(add)add.disabled=false;
     }catch(err){if(seq===generation){data=null;summary.textContent='';list.textContent='无法读取 Worker：'+err.message;note('当前状态未知，未将历史状态显示为可用。');onCount?.(null);}}
@@ -197,12 +209,7 @@ export function renderWorkerPool(root,{api,showToast,openPreview,openConnections
       const ok=await saveMutation(()=>request(api,'/api/workers/'+encodeURIComponent(w.id),'PATCH',{enabled:!w.enabled,expectedRevision:w.revision}));
       b.disabled=false;if(ok){showToast(w.enabled?'已停用 Worker':'已启用 Worker');await changed();}else await refresh();
     }else if(b.dataset.workerGoal)openGoal?.(b.dataset.workerGoal);
-    else if(b.dataset.workerTrace){
-      try{const {trace}=await api('/api/tasks/'+encodeURIComponent(b.dataset.workerTrace)+'/trace');
-        const lines=(trace?.traceEvents||[]).map(v=>[v.at,v.step,v.title||v.detail||v.error].filter(Boolean).join(' · '));
-        openPreview?.('任务执行记录',lines.join('\n')||'暂无执行步骤记录。','text');}
-      catch(err){showToast(err.message);}
-    }
+    else if(b.dataset.workerTrace)openTask?.(b.dataset.workerTrace,b);
   });
   async function focusWorker(id){
     await refresh();const row=[...list.querySelectorAll('[data-worker-id]')].find(el=>el.dataset.workerId===id);

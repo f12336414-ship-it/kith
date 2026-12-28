@@ -17,6 +17,8 @@
     "web/goal-overview.js",
     "web/work-inspector-pane.js",
     "web/goals-ui.js",
-    "web/worker-pool.js"
+    "web/worker-pool.js",
+    "web/task-timeline.js",
+    "web/worker-avatar.js"
   ]
 }

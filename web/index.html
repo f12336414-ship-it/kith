@@ -21,6 +21,8 @@
   <link rel="stylesheet" href="/worker-pool.css" />
   <link rel="stylesheet" href="/growth-view.css" />
   <link rel="stylesheet" href="/memory-view.css" />
+  <link rel="stylesheet" href="/task-timeline.css" />
+  <link rel="stylesheet" href="/workspace-ui.css" />
 </head>
 <body>
   <div class="app-shell">
@@ -128,7 +130,7 @@
             <textarea id="chat-input" name="message" rows="1" placeholder="聊聊想法、直接粘贴截图 / 拖拽图片或文件，Enter 发送（Shift+Enter 换行）..."></textarea>
             <div class="composer-foot">
               <div class="row-actions">
-                <button type="button" id="btn-attach" class="chip-btn" title="添加图片、音频、PDF 或文档（也支持 Ctrl+V 粘贴截图 / 拖拽文件）">📎 附件</button>
+                <button type="button" id="btn-attach" class="chip-btn" title="添加图片、音频、PDF 或文档（也支持 Ctrl+V 粘贴截图 / 拖拽文件）"><span class="button-icon" data-icon="paperclip" aria-hidden="true"></span>附件</button>
                 <button type="button" id="btn-composer-engine" class="chip-btn">模型加载中</button>
                 <button type="button" id="btn-composer-persona" class="chip-btn">语气: 默认</button>
                 <button type="button" id="btn-composer-login" class="chip-btn">网站登录</button>
@@ -147,8 +149,8 @@
         <div class="page-wrap page-wrap-office goal-work-page">
           <div class="page-head">
             <div>
-              <h2>我交给 Kith 的事</h2>
-              <p class="muted">目标、当前进展、下一步，以及需要你决定的事项。</p>
+              <span class="eyebrow">你的委托与进展</span><h2>我交给 Kith 的事</h2>
+              <p class="muted">长期目标、每次执行记录，以及需要你决定的事项。</p>
             </div>
             <div class="row-actions">
               <button type="button" id="btn-emergency" class="btn btn-danger-outline" title="停止当前对话并取消全部活跃任务">全部急停</button>
@@ -221,7 +223,7 @@
       <section id="view-work" class="view" aria-label="Work">
         <div class="page-wrap worker-page">
           <div class="page-head">
-            <div><h2>Work</h2><p class="muted">管理可复用的 Worker。目标、计划及触发条件由 Kith 的协调层负责。</p></div>
+            <div><span class="eyebrow">你的 AI 团队</span><h2>Work</h2><p class="muted">熟悉的执行伙伴，各有专长。由 Kith 根据目标和实际空余槽位协调任务。</p></div>
             <div class="row-actions">
               <button type="button" id="btn-refresh-workers" class="btn">刷新</button>
               <button type="button" id="btn-add-worker" class="btn btn-primary">＋ 新增 Worker</button>

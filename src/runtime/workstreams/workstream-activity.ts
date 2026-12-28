@@ -137,7 +137,7 @@ export class WorkstreamActivityTracker {
     this.lastMonitorBySlug.delete(slug);
   }
 
-  readTaskTrace(task: TaskRecord): TaskTraceView {
+  readTaskTrace(task: TaskRecord, includeStoredTrace = true): TaskTraceView {
     let checkpoint: TaskTraceView['checkpoint'];
     if (task.checkpointJson) {
       try {
@@ -152,13 +152,15 @@ export class WorkstreamActivityTracker {
       }
     }
 
+    if (!includeStoredTrace) return { taskId: task.id, checkpoint, traceEvents: [] };
     const safeId = task.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const months = [...new Set([task.updatedAt.slice(0, 7), task.createdAt.slice(0, 7), new Date().toISOString().slice(0, 7)].filter(Boolean))];
     for (const ym of months) {
       const raw = this.deps.artifacts?.readArtifact(`artifacts/${ym}/${safeId}/trace.json`);
       if (!raw) continue;
       try {
-        const parsed = JSON.parse(raw) as { durationMs?: unknown; traceEvents?: unknown };
+        const parsed = JSON.parse(raw) as { taskId?:unknown; durationMs?: unknown; traceEvents?: unknown };
+        if(parsed.taskId!==task.id)continue;
         return {
           taskId: task.id,
           durationMs: typeof parsed.durationMs === 'number' ? parsed.durationMs : undefined,

@@ -31,5 +31,6 @@ export const ICONS = {
   key: `<svg ${SVG_BASE}><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>`,
   plug: `<svg ${SVG_BASE}><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>`,
   shield: `<svg ${SVG_BASE}><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
+  paperclip: `<svg ${SVG_BASE}><path d="M20 11.5 11.5 20a5 5 0 0 1-7.1-7.1L14 3.3a3 3 0 0 1 4.3 4.3l-9.4 9.4a1 1 0 0 1-1.4-1.4l8.6-8.6"/></svg>`,
   activity: `<svg ${SVG_BASE}><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>`,
 };

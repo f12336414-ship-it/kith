@@ -17,7 +17,8 @@ function matchesPlatformActivity(a, platform) {
   const sum = String(a.summary || '').toLowerCase();
   return sum.includes(`【${target}】`) || sum.includes(target);
 }
-const KIND_ICON = { monitor: '👀', trigger: '⚡', tool: '🔧', task_status: '📌', receipt: '📬', chat: '💬', recovery: '🩹' };
+const KIND_ICON = { monitor: '检', trigger: '触', tool: '执', task_status: '态', receipt: '回', chat: '谈', recovery: '复' };
+const activitySummary=a=>a.detail==='thought'?'模型处理中；实际执行事实请查看任务轨迹。':cleanSummaryText(a.summary);
 
 function fmtTime(iso) {
   if (!iso) return '';
@@ -32,7 +33,7 @@ export function formatTraceStep(ev) {
     `<div class="trace-step-row ${cls}"><span class="trace-step-tag">${tag}</span><div class="trace-step-body">${body}</div>${at}</div>`;
 
   if (ev.step === 'tool') return row('🔧 工具', `<strong>${escapeHtml(String(ev.title || 'tool'))}</strong> <span class="badge-pill">${escapeHtml(String(ev.status || ''))}</span>`);
-  if (ev.step === 'thought') return row('💭 思考', escapeHtml(String(ev.detail || '')));
+  if (ev.step === 'thought') return '';
   if (ev.step === 'effort') return row('⚙ 档位', `${escapeHtml(String(ev.tier || ''))}${ev.model ? ` · ${escapeHtml(String(ev.model))}` : ''}${ev.reason ? ` (${escapeHtml(String(ev.reason))})` : ''}`);
   if (ev.step === 'model') return row('🧠 模型', `${escapeHtml(String(ev.engine || ''))}${ev.model ? ` · ${escapeHtml(String(ev.model))}` : ''}`);
   if (ev.step === 'platform') {
@@ -58,7 +59,7 @@ export function formatTraceStep(ev) {
 }
 
 export function initWorkInspectorPane({
-  root, api, workStore = createWorkStore({ api }), showToast, openPreview, openWorkInChat,
+  root, api, workStore = createWorkStore({ api }), showToast, openPreview, openWorkInChat, openTask,
   onTrigger, onEdit, onEditWake, onClearWait, onTogglePause, onToggleArchive,
   onOpenLogin, onOpenLiveBrowser, onOpenApprovals,
 }) {
@@ -66,7 +67,6 @@ export function initWorkInspectorPane({
   let activityFilter = 'all';
   /** @type {string | null} */
   let lastSlug = null;
-  const traceCache = new Map();
   const panel = document.createElement('div');
   panel.className = 'inspector-content';
   root.replaceChildren(panel);
@@ -80,7 +80,7 @@ export function initWorkInspectorPane({
 
   const renderEmpty = () => {
     chat.syncForm(root, null);
-    panel.innerHTML = '<div class="inspector-empty"><strong>👈 选中左侧任意打工人</strong><p class="muted small">右侧会展示故障修复引导、多平台状态、异常自愈日志与专属聊天。</p></div>';
+    panel.innerHTML = '<div class="inspector-empty"><strong>请选择一个长期目标</strong><p class="muted small">查看目标的运行状态、平台诊断和执行记录。</p></div>';
   };
 
   /** @param {ReturnType<typeof deriveWorkstreamViewModel>} vm */
@@ -128,7 +128,7 @@ export function initWorkInspectorPane({
       : [];
     const recentHtml = activeItem
       ? matched.length
-        ? `<div class="platform-detail-events">${matched.map((a) => `<div class="platform-detail-ev"><span>${escapeHtml(cleanSummaryText(a.summary))}</span><span class="field-hint">${escapeHtml(fmtTime(a.at))}</span></div>`).join('')}</div>`
+        ? `<div class="platform-detail-events">${matched.map((a) => `<div class="platform-detail-ev"><span>${escapeHtml(activitySummary(a))}</span><span class="field-hint">${escapeHtml(fmtTime(a.at))}</span></div>`).join('')}</div>`
         : '<div class="field-hint">暂无该平台近期步骤记录</div>'
       : '';
     const actionBtns = activeItem
@@ -180,11 +180,11 @@ export function initWorkInspectorPane({
         <span class="activity-dot" aria-hidden="true">${KIND_ICON[a.kind] || '•'}</span>
         <div class="activity-content">
           <div class="activity-head">
-            <span class="activity-summary">${a.platform ? `<span class="badge-pill">${escapeHtml(a.platform)}</span> ` : ''}${escapeHtml(cleanSummaryText(a.summary))}</span>
+            <span class="activity-summary">${a.platform ? `<span class="badge-pill">${escapeHtml(a.platform)}</span> ` : ''}${escapeHtml(activitySummary(a))}</span>
             <span class="field-hint">${escapeHtml(fmtTime(a.at))}</span>
           </div>
           ${a.detail ? `<div class="field-hint">${escapeHtml(a.detail)}</div>` : ''}
-          ${a.taskId ? `<div class="row-actions"><button type="button" class="btn btn-sm" data-jump-trace="${escapeHtml(a.taskId)}">查看执行步骤</button></div>` : ''}
+          ${a.taskId ? `<div class="row-actions"><button type="button" class="btn btn-sm" data-jump-trace="${escapeHtml(a.taskId)}">查看任务轨迹</button></div>` : ''}
         </div>
       </div>`).join('');
     return `${mon}${filterBar}<div class="activity-timeline">${items}</div>`;
@@ -204,27 +204,23 @@ export function initWorkInspectorPane({
 
   const renderRuns = (detail) => {
     const runs = detail.workstream?.recentRuns || [];
-    if (!runs.length) return '<p class="muted small">该打工人暂未触发过后台任务。</p>';
+    if (!runs.length) return '<p class="muted small">这个目标暂无已记录的后台任务。</p>';
     return `<div class="stack-list">${runs.map((r) => {
-      const trace = traceCache.get(r.id);
       const badgeCls = r.status === 'done' ? 'badge-ok' : (r.status === 'failed' || r.status === 'waiting_approval' || r.status === 'needs_human_check' ? 'badge-warn' : '');
-      const traceHtml = trace
-        ? `<div class="trace-step-list">${trace.checkpoint ? `<div class="field-hint">当前检查点: ${escapeHtml(trace.checkpoint.detail || trace.checkpoint.stage || '')}</div>` : ''}${trace.traceEvents.length ? trace.traceEvents.map(formatTraceStep).join('') : '<p class="muted small">暂无更细工具步骤记录。</p>'}</div>` : '';
       return `
         <div class="card work-run-detail-card">
           <div class="work-run-row">
             <div class="work-run-main">
               <div class="work-run-head"><strong>${escapeHtml(r.title)}</strong><span class="badge-pill ${badgeCls}">${escapeHtml(RUN_STATUS_LABELS[r.status] || r.status)}</span></div>
               ${modelExecutionLabel(r)}
-              ${r.receipt?.summary ? `<div class="muted small">${escapeHtml(r.receipt.summary)}</div>` : ''}
+              ${r.receipt ? '<div class="muted small">已有回执；具体可核对事实请查看轨迹。</div>' : ''}
               <span class="field-hint">${escapeHtml(r.id)} · ${escapeHtml(fmtTime(r.updatedAt))}</span>
             </div>
             <div class="row-actions">
-              <button type="button" class="btn btn-sm" data-expand-trace="${escapeHtml(r.id)}">${trace ? '收起步骤' : '展开执行步骤'}</button>
+              <button type="button" class="btn btn-sm" data-expand-trace="${escapeHtml(r.id)}">查看任务轨迹</button>
               ${r.receipt?.artifactPath ? `<button type="button" class="btn btn-sm" data-insp-art="${escapeHtml(r.receipt.artifactPath)}">查看结果</button>` : ''}
             </div>
           </div>
-          ${traceHtml}
         </div>`;
     }).join('')}</div>`;
   };
@@ -253,7 +249,7 @@ export function initWorkInspectorPane({
     if (action.kind === 'open_trace') {
       currentTab = 'runs';
       const id = action.taskId || ws.recentRuns?.[0]?.id;
-      if (id) return toggleTrace(id, true);
+      if (id) return openTask?.(id);
       return render();
     }
     if (action.kind === 'ask_fix') {
@@ -275,7 +271,7 @@ export function initWorkInspectorPane({
     }
     if (action.kind === 'jump_trace' && action.taskId) {
       currentTab = 'runs';
-      return toggleTrace(action.taskId, true);
+      return openTask?.(action.taskId);
     }
     if (action.kind === 'reconcile') {
       currentTab = 'chat';
@@ -306,7 +302,7 @@ export function initWorkInspectorPane({
     panel.innerHTML = `
       <div class="inspector-head">
         <div class="inspector-title-wrap">
-          <div class="work-title-row"><h3>${escapeHtml(ws.title)}</h3><span class="badge-pill ${vm.moodMeta.cls}">${escapeHtml(vm.statusLabel)}</span></div>
+          <div class="work-title-row"><h3>${escapeHtml(ws.title)}</h3><span class="status-badge">${escapeHtml(vm.isRunning?'正在推进':vm.hasWaitingApproval?'待确认':({active:'跟进中',paused:'已暂停',done:'已结束',archived:'已归档'}[ws.status]||'状态待核实'))}</span></div>
           <div class="muted small">工位 ${escapeHtml(ws.slug)} · 聊天 ${(detail.chatMessages || []).length} 条 · 动态 ${(detail.activity || []).length} 条</div>
         </div>
         <div class="row-actions inspector-actions">
@@ -365,8 +361,8 @@ export function initWorkInspectorPane({
     root.querySelector('[data-insp-pause]')?.addEventListener('click', () => { closeMore(); onTogglePause?.(ws); });
     root.querySelector('[data-insp-archive]')?.addEventListener('click', () => { closeMore(); onToggleArchive?.(ws); });
     root.querySelector('[data-model-scope]')?.addEventListener('click', closeMore);
-    root.querySelectorAll('[data-jump-trace]').forEach((b) => b.addEventListener('click', async () => { currentTab = 'runs'; await toggleTrace(b.dataset.jumpTrace, true); }));
-    root.querySelectorAll('[data-expand-trace]').forEach((b) => b.addEventListener('click', () => toggleTrace(b.dataset.expandTrace)));
+    root.querySelectorAll('[data-jump-trace]').forEach(b=>b.addEventListener('click',()=>openTask?.(b.dataset.jumpTrace,b)));
+    root.querySelectorAll('[data-expand-trace]').forEach(b=>b.addEventListener('click',()=>openTask?.(b.dataset.expandTrace,b)));
     root.querySelectorAll('[data-insp-art]').forEach((b) => b.addEventListener('click', async () => {
       const rel = b.dataset.inspArt;
       const name = b.dataset.inspName || rel;
@@ -382,24 +378,16 @@ export function initWorkInspectorPane({
     }));
   };
 
-  async function toggleTrace(taskId, forceOpen = false) {
-    if (traceCache.has(taskId) && !forceOpen) { traceCache.delete(taskId); return render(); }
-    const { trace } = await api(`/api/tasks/${encodeURIComponent(taskId)}/trace`);
-    traceCache.set(taskId, trace);
-    render();
-  }
-
   workStore.subscribe(({ reason, slug }) => {
     const selectedSlug = workStore.getSelectedSlug();
     const slugChanged = selectedSlug !== lastSlug;
     if (slugChanged) {
       lastSlug = selectedSlug;
-      traceCache.clear();
       activityFilter = 'all';
       if (!selectedSlug) return renderEmpty();
       if (workStore.getDetail(selectedSlug)) return render();
       chat.syncForm(root, null);
-      panel.innerHTML = '<div class="inspector-empty" role="status">正在加载工位…</div>';
+      panel.innerHTML = '<div class="inspector-empty" role="status">正在加载目标…</div>';
       return;
     }
     if (!selectedSlug) return;

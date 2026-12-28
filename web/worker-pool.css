@@ -37,5 +37,5 @@
 .worker-form-actions{justify-content:flex-end;}
 .worker-page .btn,.worker-edit-dialog .btn{transition:none;white-space:normal;max-width:100%;}
 .worker-page .btn:not(.btn-primary),.worker-edit-dialog .btn:not(.btn-primary){color:var(--text-main);background-color:var(--bg-muted);}
-.worker-page .btn-primary,.worker-edit-dialog .btn-primary{background:#5b48d9;color:#fff;border-color:#5b48d9;}
+.worker-page .btn-primary,.worker-edit-dialog .btn-primary{background:var(--action-primary);color:#fff;border-color:var(--action-primary);}
 @media(max-width:620px){.worker-page{padding:12px;}.worker-card,.worker-history,.worker-empty{padding:12px;}.worker-edit-form{padding:12px;}.worker-summary span{padding:5px 7px;}}

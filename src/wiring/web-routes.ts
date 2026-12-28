@@ -1,3 +1,5 @@
+import { createTaskTimelineRoutes } from '../adapters/channels/web-routes-task-timeline.js';
+import { buildTaskTimeline } from '../runtime/tasks/task-timeline.js';
 import type { WebRouteModule } from '../adapters/channels/web-http.js';
 import { CdpLiveView } from '../adapters/browser/cdp-live-view.js';
 import type { BrowserSessionCoordinator } from '../adapters/browser/browser-session-coordinator.js';
@@ -209,6 +211,13 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
     }),
     createWorkerRoutes({workers:d.storage.workers, connections:()=>d.settings.get().models.connections,
       activeTaskIds:()=>d.taskLane.activeTaskIds(), onChanged:()=>d.taskLane.kick()}),
+    createTaskTimelineRoutes(id=>{
+      const source=d.storage.taskTimeline.read(id);
+      if(!source)return null;
+      const live=d.taskLane.activeTaskIds().has(id);
+      return buildTaskTimeline(source,{live,waitingReason:d.taskLane.workerWaitReason(id),
+        trace:d.workstreamActivity.readTaskTrace(source.task,!live),verifyArtifact:(rel,owner)=>d.storage.artifacts.verifyOwnedArtifact?.(rel,owner)===true});
+    }),
     createGoalRoutes(() => buildGoalOverview(d.workstreams.listWorkstreams(),
       [...new Map([...d.missions.listMissions(100), ...d.storage.missions.listActiveMissions()].map(m=>[m.id,m])).values()].flatMap(m => d.missions.getMissionDetail(m.id) ?? []),
       {task:id=>d.storage.tasks.getById(id), waitingReason:id=>d.taskLane.workerWaitReason(id),

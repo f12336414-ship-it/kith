@@ -122,7 +122,7 @@ function readAttachments(value: unknown): ChatAttachmentInput[] | undefined {
 export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
   return {
     name: 'chat-tasks',
-    async handle({ method, url, readJson, sendJson, ownerSessionKey }) {
+    async handle({ method, url, readJson, sendJson, ownerSessionKey, res }) {
       const p = url.pathname;
       if (method === 'POST' && p.startsWith('/api/chat/') && !ownerSessionKey) throw new HttpError(403, '修改本人连续对话需要已配对的用户会话。');
       if (method === 'GET' && p === '/api/chat/history') {
@@ -237,7 +237,9 @@ export function createChatTaskRoutes(deps: ChatTaskRoutesDeps): WebRouteModule {
         return true;
       }
       if (method === 'GET' && /^\/api\/tasks\/[^/]+\/trace$/.test(p)) {
+        if (!ownerSessionKey) throw new HttpError(403,'原始任务诊断仅对已配对用户开放');
         const id = decodePathParam(p.split('/')[3]);
+        res.setHeader('Cache-Control','no-store');
         const trace = deps.tasks.getTaskTrace?.(id) ?? null;
         if (trace) sendJson(200, { trace });
         else sendJson(404, { error: 'Task not found' });

@@ -1,3 +1,4 @@
+import type { TimelineDecisionInput } from '../../contracts/task-timeline.js';
 import { DatabaseSync } from 'node:sqlite';
 import type { PermissionEntry, PermissionJournal } from '../../contracts/permissions.js';
 
@@ -38,6 +39,12 @@ export class SqlitePermissionJournal implements PermissionJournal {
   recent(limit: number): PermissionEntry[] {
     return this.db.prepare('SELECT entry FROM decisions ORDER BY id DESC LIMIT ?')
       .all(limit).map(row => JSON.parse(String(row.entry)) as PermissionEntry);
+  }
+
+  timelineForTask(taskId:string,limit:number):TimelineDecisionInput[] {
+    return this.db.prepare(`SELECT id, json_extract(entry,'$.time') AS time,json_extract(entry,'$.decision') AS decision,
+      json_extract(entry,'$.rule') AS rule,approval_id FROM decisions WHERE json_valid(entry) AND json_extract(entry,'$.taskId')=? ORDER BY id DESC LIMIT ?`)
+      .all(taskId,limit).map(r=>({id:String(r.id),time:String(r.time??''),decision:String(r.decision??''),rule:String(r.rule??''),...(typeof r.approval_id==='string'?{approvalId:r.approval_id}:{})}));
   }
 
   private trim() {
