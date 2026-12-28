@@ -1,0 +1,50 @@
+import type {GoalDefinition,GoalTaskSpec} from '../../contracts/goal-runtime-types.js';
+const id=/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const cap=/^[a-z][a-z0-9_.-]{0,127}$/;
+const text=(s:unknown,max=6000):s is string=>typeof s==='string'&&!!s.trim()&&s.length<=max;
+const list=(v:readonly string[],max:number,predicate:(s:string)=>boolean)=>Array.isArray(v)&&v.length<=max&&new Set(v).size===v.length&&v.every(predicate);
+export function validateGoal(g:GoalDefinition){
+  if(!g||!id.test(g.id)||!['once','recurring'].includes(g.kind)||!text(g.title,200)||!text(g.objective)||
+    !list(g.acceptance,16,x=>text(x,1000))||!g.acceptance.length||!list(g.constraints,32,x=>text(x,1000))||
+    g.authorizationRef!==null&&!text(g.authorizationRef,256)||g.requiredCapabilities&&!list(g.requiredCapabilities,32,x=>cap.test(x))||
+    g.maxTasksPerRun!==undefined&&(!Number.isSafeInteger(g.maxTasksPerRun)||g.maxTasksPerRun<1||g.maxTasksPerRun>64))throw Error('Invalid Goal definition');
+  if(g.kind==='once'&&g.triggerSpec!==null||g.kind==='recurring'&&(!g.triggerSpec?.length||g.triggerSpec.length>16))throw Error('Invalid trigger lifecycle');
+  const keys=new Set<string>();
+  for(const t of g.triggerSpec??[]){
+    if(!id.test(t.id)||keys.has(t.id)||!['queue','skip'].includes(t.overlap))throw Error('Invalid trigger identity');
+    keys.add(t.id);
+    if(t.kind==='manual')continue;
+    if(t.kind==='event'){if(!text(t.eventType,128)||!text(t.sourceId,256))throw Error('Invalid event source');continue;}
+    if(!Number.isSafeInteger(t.startAt)||t.startAt<0)throw Error('Invalid schedule start');
+    if(t.kind==='interval'&&(!Number.isSafeInteger(t.intervalMs)||t.intervalMs<60000))throw Error('Invalid interval');
+    if(t.kind==='daily'){
+      if(!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(t.scheduleLocalTime))throw Error('Invalid daily time');
+      new Intl.DateTimeFormat('en-US',{timeZone:t.scheduleTimeZone});
+    }
+    if(t.kind!=='interval'&&t.kind!=='daily')throw Error('Unknown trigger kind');
+  }
+}
+export function validateGoalPlan(tasks:readonly GoalTaskSpec[],max=32){
+  if(!Array.isArray(tasks)||!tasks.length||tasks.length>max)throw Error('Invalid task count');
+  const byKey=new Map<string,GoalTaskSpec>();
+  for(const t of tasks){
+    if(!id.test(t.key)||byKey.has(t.key)||!text(t.objective)||!list(t.acceptance,16,x=>text(x,1000))||!t.acceptance.length||
+      !list(t.capabilities,16,x=>cap.test(x))||!t.capabilities.length||!list(t.dependsOn,32,x=>id.test(x))||
+      !['read_only','possible_write'].includes(t.effectRisk)||!Number.isSafeInteger(t.maxAttempts)||t.maxAttempts<1||t.maxAttempts>3||
+      t.outputs&&!list(t.outputs,8,x=>id.test(x))||t.inputs&&(!Array.isArray(t.inputs)||t.inputs.length>16||new Set(t.inputs.map((i:{taskKey:string;artifactKey:string})=>i.taskKey+'\0'+i.artifactKey)).size!==t.inputs.length))throw Error('Invalid task spec');
+    byKey.set(t.key,t);
+  }
+  const done=new Set<string>(),visiting=new Set<string>();
+  const visit=(key:string)=>{
+    if(done.has(key))return;
+    if(visiting.has(key))throw Error('Cyclic task dependency');
+    const task=byKey.get(key);
+    if(!task)throw Error('Unknown dependency');
+    visiting.add(key);
+    for(const dep of task.dependsOn)visit(dep);
+    for(const input of task.inputs??[])if(!task.dependsOn.includes(input.taskKey)||!byKey.get(input.taskKey)?.outputs?.includes(input.artifactKey))throw Error('Undeclared artifact dependency');
+    visiting.delete(key);
+    done.add(key);
+  };
+  for(const t of tasks)visit(t.key);
+}

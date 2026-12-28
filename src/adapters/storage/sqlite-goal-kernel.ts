@@ -1,0 +1,114 @@
+import type {DatabaseSync} from 'node:sqlite';
+import type {GoalRuntimePort} from '../../contracts/goal-runtime-port.js';
+import type {GoalDefinition,GoalTaskReducer,GoalTaskSpec} from '../../contracts/goal-runtime-types.js';
+import type {GoalWorkerRegistration} from '../../contracts/goal-capability-types.js';
+import type {GoalAuthorization,GoalEffectProof,GoalOperationRequest,TaskAuthorization} from '../../contracts/goal-authority-types.js';
+import {GOAL_SCHEMA} from './sqlite-goal-schema.js';
+import {getGoal,getRun,listTasks,listAttempts,attemptRow,runRow,safeTime} from './sqlite-goal-rows.js';
+import {SqliteGoalTransitions} from './sqlite-goal-transitions.js';
+import {SqliteGoalPlans} from './sqlite-goal-plans.js';
+import {SqliteGoalWorkerRegistry} from './sqlite-goal-worker-registry.js';
+import {SqliteGoalAttempts} from './sqlite-goal-attempts.js';
+import {SqliteGoalAuthority} from './sqlite-goal-authority.js';
+import {SqliteGoalSuspensions} from './sqlite-goal-suspensions.js';
+import {SqliteGoalArtifacts} from './sqlite-goal-artifacts.js';
+/** New runtime can open only a separate candidate database. Never mount an unaudited existing legacy workspace. */
+export class SqliteGoalKernel implements GoalRuntimePort{
+  private readonly transitions:SqliteGoalTransitions;
+  private readonly plans:SqliteGoalPlans;
+  private readonly registry:SqliteGoalWorkerRegistry;
+  private readonly execution:SqliteGoalAttempts;
+  private readonly authority:SqliteGoalAuthority;
+  private readonly suspensions:SqliteGoalSuspensions;
+  private readonly artifacts:SqliteGoalArtifacts;
+  constructor(private readonly db:DatabaseSync,reducer:GoalTaskReducer,limits={activeSlots:7,temporaryGlobal:4,temporaryPerRun:2}){
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('tasks','missions','workstreams')").get())throw Error('Legacy workspace requires audited cutover; no mixed runtime');
+    db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+    db.exec(GOAL_SCHEMA);
+    db.prepare("INSERT OR IGNORE INTO goal_runtime_identity VALUES(1,'isolated')").run();
+    if(db.prepare('SELECT mode FROM goal_runtime_identity').get()?.mode!=='isolated')throw Error('Candidate runtime cannot execute unaudited migration');
+    this.transitions=new SqliteGoalTransitions(db,reducer);
+    this.plans=new SqliteGoalPlans(db,this.transitions);
+    this.registry=new SqliteGoalWorkerRegistry(db,limits);
+    this.authority=new SqliteGoalAuthority(db,this.transitions);
+    this.execution=new SqliteGoalAttempts(db,this.transitions,this.registry,(t,n)=>this.authority.scopeValid(t,n));
+    this.suspensions=new SqliteGoalSuspensions(db,this.transitions,this.execution,this.authority);
+    this.artifacts=new SqliteGoalArtifacts(db);
+  }
+  private tx<T>(f:()=>T):T{
+    this.db.exec('BEGIN IMMEDIATE');
+    try{const r=f();this.db.exec('COMMIT');
+      return r;
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
+  createGoal(g:GoalDefinition){this.tx(()=>this.plans.create(g));}
+  reviseGoal(g:GoalDefinition,v:number){return this.tx(()=>this.plans.revise(g,v));}
+  getGoal(id:string){return getGoal(this.db,id);}
+  listGoals(){return this.plans.list();}
+  pauseGoal(id:string,p:boolean,v:number,n:number){return this.tx(()=>this.plans.pause(id,p,v,n));}
+  enqueue(id:string,k:string,t:string,n:number){return this.tx(()=>this.plans.enqueue(id,k,t,n));}
+  listOccurrences(n:number){return this.plans.occurrences(n);}
+  startRun(id:string,k:string,p:readonly GoalTaskSpec[],n:number){return this.tx(()=>this.plans.start(id,k,p,n));}
+  getRun(id:string){return getRun(this.db,id);}
+  listRuns(n:number){return this.db.prepare('SELECT * FROM goal_runs ORDER BY rowid DESC LIMIT ?').all(Math.max(1,Math.min(200,n))).map(runRow);}
+  listTasks(id:string){return listTasks(this.db,id);}
+  registerWorker(w:GoalWorkerRegistration,n:number,v:string|null){return this.tx(()=>this.registry.register(w,n,v));}
+  workers(){return this.registry.list();}
+  retireWorker(id:string,v:string){return this.tx(()=>this.registry.retire(id,v));}
+  reconcileWorkers(n:number){safeTime(n);return this.tx(()=>this.registry.reconcile(n));}
+  syncModelCapacity(v:number,c:readonly {connectionId:string;connectionVersion:number;capacity:number}[]){return this.tx(()=>this.registry.syncModelCapacity(v,c));}
+  claim(id:string,n:number,m:number){return this.tx(()=>this.execution.claim(id,n,m));}
+  renew(id:string,l:string,n:number,m:number){return this.tx(()=>this.execution.renew(id,l,n,m));}
+  observe(id:string,l:string,t:string,n:number){return this.tx(()=>this.execution.observe(id,l,t,n));}
+  interrupt(id:string,l:string,n:number,p=false){return this.tx(()=>this.execution.interrupt(id,l,n,p));}
+  expireLeases(n:number){return this.tx(()=>this.execution.expire(n));}
+  confirmStopped(id:string,e:string,n:number){return this.tx(()=>this.execution.stop(id,e,n));}
+  acceptTask(t:string,a:string,e:string,n:number){return this.tx(()=>this.execution.accept(t,a,e,n));}
+  rejectTask(t:string,a:string,e:string,n:number){return this.tx(()=>this.execution.accept(t,a,e,n,true));}
+  reconcileEffect(t:string,n:number){return this.tx(()=>this.execution.reconcileEffect(t,n));}
+  suspendApproval(id:string,l:string,p:string,r:string,c:readonly string[],e:string,n:number){return this.tx(()=>this.suspensions.suspend(id,l,p,r,c,e,n));}
+  reconcileApprovals(n:number){return this.tx(()=>this.suspensions.reconcile(n));}
+  stageArtifact(id:string,l:string,k:string,c:string,n:number){return this.tx(()=>this.artifacts.stage(id,l,k,c,n));}
+  readDeclaredInput(id:string,l:string,k:string,a:string,n:number){return this.artifacts.input(id,l,k,a,n);}
+  attempts(id:string){return listAttempts(this.db,id);}
+  pendingStops(limit:number){return this.db.prepare("SELECT * FROM goal_attempts WHERE state<>'running' AND stop_evidence IS NULL ORDER BY lease_until LIMIT ?").all(Math.max(1,Math.min(128,limit))).map(attemptRow);}
+  installOwnerAuthorization(root:GoalAuthorization){return this.tx(()=>this.authority.install(root));}
+  restrictTaskAuthorization(c:TaskAuthorization,n:number,v:(c:TaskAuthorization,r:GoalAuthorization,n:number)=>boolean){return this.tx(()=>this.authority.restrict(c,n,v));}
+  authorize(req:GoalOperationRequest,opValid:(op:GoalOperationRequest['operation'])=>boolean,v:(c:TaskAuthorization,r:GoalAuthorization,n:number)=>boolean){return this.tx(()=>this.authority.authorize(req,opValid,v));}
+  resolveApproval(id:string,key:string,yes:boolean,n:number){return this.tx(()=>this.authority.resolve(id,key,yes,n));}
+  approval(id:string){return this.authority.approval(id);}
+  root(id:string){return this.authority.root(id);}
+  settleEffect(a:string,t:string,p:GoalEffectProof,n:number){return this.tx(()=>this.authority.settleEffect(a,t,p,n));}
+  controlRun(id:string,mode:'running'|'paused'|'cancelling',revision:number,now:number){
+    safeTime(now);
+    return this.tx(()=>{
+      const run=getRun(this.db,id);
+      if(!run||!['active','verifying'].includes(run.state)||run.controlRevision!==revision||run.mode==='cancelling'||!['running','paused','cancelling'].includes(mode))return false;
+      this.db.prepare('UPDATE goal_runs SET mode=?,control_revision=control_revision+1 WHERE id=?').run(mode,id);
+      this.transitions.event(now,id,id,'run.control',{mode});
+      if(mode!=='running'){
+        for(const task of listTasks(this.db,id)){
+          const a=listAttempts(this.db,task.id).at(-1);
+          if(a&&!a.stopEvidence){if(a.state==='running')this.execution.interrupt(a.id,a.leaseToken,now,true);}
+          else if(mode==='cancelling'&&['ready','waiting','verifying'].includes(task.state)&&!['effect_unverified','execution_stopping'].includes(task.blocker??''))this.transitions.apply(task,{type:'cancelled'},now);
+        }
+        this.transitions.converge(id,now);
+      }
+      return true;
+    });
+  }
+  acceptRun(id:string,evidence:string,now:number){
+    safeTime(now);
+    return this.tx(()=>{
+      const r=getRun(this.db,id);
+      if(!r||r.state!=='verifying'||r.mode!=='running'||!evidence.trim()||evidence.length>6000||listTasks(this.db,id).some(t=>t.state!=='succeeded'||!t.acceptedEvidence))return false;
+      this.db.prepare("UPDATE goal_runs SET state='succeeded',accepted_evidence=? WHERE id=?").run(evidence,id);
+      this.transitions.event(now,id,id,'run.accepted');
+      this.transitions.finishOnce(r.goalId);
+      return true;
+    });
+  }
+  events(after:number,limit:number){
+    return this.db.prepare('SELECT * FROM goal_events WHERE seq>? ORDER BY seq LIMIT ?').all(after,Math.max(1,Math.min(1000,limit))).map(r=>({seq:Number(r.seq),at:Number(r.at),runId:r.run_id===null?null:String(r.run_id),subjectId:String(r.subject_id),type:String(r.type),detail:JSON.parse(String(r.detail_json))}));
+  }
+}
