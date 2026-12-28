@@ -1,3 +1,4 @@
+import { assertMcpNamespaces, McpNamespaceError, sanitizeMcpIdentifier } from '../../contracts/mcp-names.js';
 import { parseWorkstreamScopeSlug } from '../../contracts/context-types.js';
 import { sanitizeMemoryDelegationLineage, type MemoryDelegationLineage } from '../../contracts/memory-delegation-types.js';
 import { desktopTag } from '../../contracts/runtime-types.js';
@@ -43,6 +44,7 @@ export function resolveTaskBrowserCdpUrl(mounts: Mounts): string | undefined {
 }
 
 export async function connectBrowser(mounts: Mounts, launch?: (profile: string) => Promise<string>) {
+  assertMcpNamespaces(mounts.servers);
   const managed = mounts.managedBrowser;
   if (!managed) return;
   const server = mounts.servers.find(s => s.name === managed.server);
@@ -72,6 +74,7 @@ export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts &
   const requested = tags?.find(t => t.startsWith('browser:'))?.slice(8);
   const profile = profileName(payload._model?.browserProfile ?? requested ?? '');
   const all = mcps.listConfigs();
+  assertMcpNamespaces(all);
   const limits = taskLimits(task);
   const desktopAllowed = task.sideEffect === true && !limits.readOnly && !limits.denyPlatformWrites &&
     !limits.limited && task.scopeId !== 'ws:discovery' && !payload.readOnly && !payload.previewOnly &&
@@ -84,6 +87,7 @@ export function taskResources(task: TaskRecord, mcps: ExternalMcpPort): Mounts &
   const configs = eligible.filter(c => !c.tags.some(browserTag) || selected.includes(c));
   if (tags?.some(browserTag)) tags.push(...selected.flatMap(c => c.tags.filter(browserTag)));
   const servers = mcps.getServersForLane('task', tags, configs);
+  assertMcpNamespaces(servers);
   const desktopServers: string[] = [];
   for (const config of configs) {
     if (!config.enabled || !servers.some(s => s.name === config.name)) continue;
@@ -168,6 +172,10 @@ export async function attachTaskMemoryDelegation(
   memoryAccessDenied: boolean;
   release: () => Promise<void>;
 }> {
+  assertMcpNamespaces(baseServers, true);
+  if (baseServers.some(s => sanitizeMcpIdentifier(s.name).toLowerCase() === DELEGATED_MEMORY_MCP_NAME)) {
+    throw new McpNamespaceError('任务基础挂载不能占用受控记忆租约的命名空间。');
+  }
   if (!deps.memoryDelegation) return { mcpServers: baseServers, memoryAccessDenied: false, release: async () => {} };
   const scopeId = task.scopeId ?? 'main';
   const slug = parseWorkstreamScopeSlug(scopeId) ?? (typeof payload.project === 'string' && payload.project.trim() ? payload.project.trim() : undefined);
@@ -213,6 +221,8 @@ export async function attachTaskMemoryDelegation(
   const mcpServers = lease.active && lease.mcpServer
     ? [...baseServers.filter((s) => !isMemoryMcpServer(s)), lease.mcpServer]
     : baseServers;
+  try { assertMcpNamespaces(mcpServers, true); }
+  catch (error) { await lease.release(); throw error; }
   return {
     mcpServers,
     lease,

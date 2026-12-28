@@ -1,3 +1,4 @@
+import { assertMcpNamespaces } from '../../../contracts/mcp-names.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -62,6 +63,7 @@ export class AcpEngine implements AgentEnginePort {
 
   async createSession(options: AgentSessionOptions): Promise<AgentSessionHandle> {
     options.signal?.throwIfAborted();
+    assertMcpNamespaces(options.mcpServers, true);
     if (this.disposed) throw new Error('ACP engine is closed.');
     const acpCfg = this.cfg;
     const { command, args, authMethod } = resolveLaunch(acpCfg);

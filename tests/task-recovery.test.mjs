@@ -49,7 +49,7 @@ function managerFor(t, prompt, options = {}) {
       sandboxCalls.push(req);
       return { stdout: 'OK', stderr: '', timedOut: false, exitCode: 0 };
     } },
-    capabilityServer: { getMcpServerConfig: () => ({}) },
+    capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) },
     externalMcps: options.mcps ?? { getServersForLane: () => [], listConfigs: () => [] }, skills: { readSkill: () => null },
     memory: { upsertLesson() {}, listLessons: () => [], readCore: () => '' }, billing: { record() {} },
     maintenance: { ...store.maintenance, ...options.maintenance }, notifier: { notify: async () => {} }, eventBus: bus,
@@ -769,4 +769,20 @@ test('A model cannot report success while an external action still lacks a recei
   await until(() => h.tasks.inspectTask(task.id).receipt);
   assert.equal(h.tasks.inspectTask(task.id).status, 'failed');
   assert.equal(guard.list().actions[0].status, 'uncertain');
+});
+
+test('a conflicting MCP configuration pauses affected tasks without retry loops, leaving built-in-only work usable', async t => {
+  const cfg = { name: 'kith-browser', enabled: true, allowedLanes: ['task'], tags: ['browser'] };
+  let reads = 0;
+  const mcps = { listConfigs: () => { reads++; return [cfg, {...cfg, name: 'KITH-BROWSER'}]; },
+    getServersForLane: () => assert.fail('conflicting MCPs must not mount') };
+  const h = managerFor(t, async () => reply('safe local work'), { mcps });
+  const bad = h.dispatch('conflicting MCP');
+  const good = h.dispatch('local only', { mcpTags: [] });
+  await until(() => h.store.tasks.getById(good.id).status === 'done');
+  assert.equal(h.store.tasks.getById(bad.id).status, 'needs_human_check');
+  assert.equal(h.store.tasks.getById(bad.id).humanCheckReason, 'model_review');
+  h.manager.kick();
+  assert.equal(reads, 1);
+  assert.deepEqual(h.calls, [good.id]);
 });

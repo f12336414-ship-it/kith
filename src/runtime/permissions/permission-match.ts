@@ -25,9 +25,9 @@ export const isDiscoveryReadOnlyBrowser = (tool: string, command?: string, rawIn
 export function parseToolIdentifier(rawToolName: string): { server: string | null; tool: string } | null {
   const trimmed = rawToolName.trim();
   if (!trimmed || !VALID_TOOL_ID_RE.test(trimmed)) return null;
-  const mcpMatch = /^mcp__([a-zA-Z0-9._-]+)__([a-zA-Z0-9._-]+)$/.exec(trimmed);
+  const mcpMatch = /^mcp__([a-zA-Z0-9._-]+?)__([a-zA-Z0-9._-]+)$/.exec(trimmed);
   if (mcpMatch) return { server: mcpMatch[1].toLowerCase(), tool: mcpMatch[2].toLowerCase() };
-  const sepMatch = /^([a-zA-Z0-9._-]+)(?:__|:|\/)([a-zA-Z0-9._-]+)$/.exec(trimmed);
+  const sepMatch = /^([a-zA-Z0-9._-]+?)(?:__|:|\/)([a-zA-Z0-9._-]+)$/.exec(trimmed);
   if (sepMatch) return { server: sepMatch[1].toLowerCase(), tool: sepMatch[2].toLowerCase() };
   return { server: null, tool: trimmed.toLowerCase() };
 }

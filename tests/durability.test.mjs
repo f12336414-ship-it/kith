@@ -258,7 +258,7 @@ test('Chat never resumes a stopped blank turn and emits only redacted streams an
   let prompts = 0;
   const chat = new ChatLane({
     chatRoDir: ws, eventBus: bus, memory: mem, tasks, messageRepo: store.messages, maintenance: store.maintenance,
-    capabilityServer: { getMcpServerConfig: () => ({}) }, billing: { record() {} },
+    capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) }, billing: { record() {} },
     engine: { name: 'fake', createSession: async () => ({
       sessionId: 's', cancel: async () => finish.resolve(), close: async () => {},
       async prompt(text, cb) {
@@ -358,7 +358,7 @@ test('Stopping one scope preserves queued work in other scopes. A replay fetches
   let calls = 0;
   const make = () => new ChatLane({
     chatRoDir: ws, eventBus: bus, memory, tasks, messageRepo: store.messages, maintenance: store.maintenance,
-    capabilityServer: { getMcpServerConfig: () => ({}) }, billing: { record() {} },
+    capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) }, billing: { record() {} },
     engine: { name: 'fake', createSession: async () => ({
       sessionId: 'mock', cancel: async () => release.resolve(), close: async () => {},
       async prompt() {

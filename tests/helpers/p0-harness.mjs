@@ -202,7 +202,7 @@ export function bootP0Harness(ws, opts = {}) {
     taskLane = new TaskLaneManager({
       workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks,
       schedulerControl: store.schedulerControl, onResume: () => workstreamRuntime.resumeScheduling(),
-      engine, sandbox, capabilityServer: { getMcpServerConfig: () => ({}) },
+      engine, sandbox, capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) },
       externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
       skills, memory: mem, workstreams, messageRepo: store.messages,
       billing: { record() {} }, maintenance: store.maintenance, notifier,

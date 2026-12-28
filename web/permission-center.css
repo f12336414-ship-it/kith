@@ -60,10 +60,16 @@
 
 dialog.goal-dialog {width:min(720px,94vw);height:min(780px,90vh);}
 .goal-dialog-body{overflow:auto;min-height:0;flex:1;padding:20px;background:var(--bg-surface);}
-.goal-center .btn {appearance:none;color-scheme:inherit;background-image:none;}
-.goal-center .btn:not(.btn-primary):not(.btn-danger){color:var(--text-main);background-color:var(--bg-muted);border-color:var(--border);}
-@media(prefers-color-scheme:dark){
-  .goal-center .btn:not(.btn-primary):not(.btn-danger){color:inherit;background-color:color-mix(in srgb,currentColor 10%,transparent);}
+/* Pair foreground/background atomically when user or OS switches theme.
+   No background-only animation with an immediately switched text color. */
+.goal-center .btn {appearance:none;color-scheme:inherit;background-image:none;transition:none;}
+.goal-center .btn:not(.btn-primary):not(.btn-danger){
+  color:var(--text-main);background-color:var(--bg-muted);border-color:var(--border);
 }
+.goal-center .btn:not(.btn-primary):not(.btn-danger):hover{background-color:var(--bg-hover);}
+.goal-center .btn-primary{color:#fff;background-color:#5b48d9;border-color:#5b48d9;}
+.goal-center .btn-primary:hover{background-color:#4935c5;border-color:#4935c5;}
+.goal-center .btn-danger{color:#fff;background-color:#b91c1c;border-color:#b91c1c;}
+.goal-center .btn-danger:hover{background-color:#991b1b;border-color:#991b1b;}
 .goal-tag{flex-shrink:0;white-space:nowrap;}
 @media(max-width:560px){dialog.goal-dialog{width:96vw;height:90dvh;}.goal-dialog-body{padding:12px;}}

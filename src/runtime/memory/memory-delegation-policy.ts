@@ -7,7 +7,8 @@ import type { AcpMcpServerConfig } from '../../contracts/types.js';
 
 export type TaskOriginKind = TaskTrustedOrigin | 'monitor';
 
-export const DELEGATED_MEMORY_MCP_NAME = 'kith-memory-delegated';
+import { DELEGATED_MEMORY_MCP_NAME } from '../../contracts/mcp-names.js';
+export { DELEGATED_MEMORY_MCP_NAME };
 export const PARENT_TTL_MARGIN_SEC = 2;
 export const MIN_FORK_TTL_SEC = 10;
 

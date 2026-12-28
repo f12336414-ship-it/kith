@@ -1,4 +1,5 @@
 import { homedir } from 'node:os';
+import { assertMcpNamespaces, McpNamespaceError, sanitizeMcpIdentifier } from '../../contracts/mcp-names.js';
 import { desktopTag } from '../../contracts/runtime-types.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -32,6 +33,7 @@ export class ExternalMcpManager implements ExternalMcpPort {
   }
 
   saveConfigs(servers: ExternalMcpConfig[]): void {
+    assertMcpNamespaces(servers);
     const tmp = `${this.configPath}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ servers }, null, 2) + '\n', 'utf8');
     fs.renameSync(tmp, this.configPath);
@@ -40,6 +42,13 @@ export class ExternalMcpManager implements ExternalMcpPort {
   ensureBuiltinBrowser(opts: { command: string; scriptPath: string; cdpUrl: string; workspaceDir: string }): void {
     this.builtinBrowser = { ...opts };
     const configs = this.listConfigs();
+    try { assertMcpNamespaces(configs); }
+    catch (error) {
+      if (!(error instanceof McpNamespaceError)) throw error;
+      // Keep settings available to repair a legacy file; mounting still refuses it.
+      console.warn('[kith] MCP configuration rejected:', error.message);
+      return;
+    }
     const isBrowserTag = (t: string) => t === 'browser' || t === 'web' || /^browser:[\w.-]{1,64}$/.test(t);
     const existing = configs.find((c) => c.name === 'kith-browser');
     if (existing) {
@@ -63,7 +72,7 @@ export class ExternalMcpManager implements ExternalMcpPort {
       this.saveConfigs(configs);
       return;
     }
-    if (configs.some((c) => c.tags.some(isBrowserTag))) return;
+    if (configs.some((c) => c.tags.some(isBrowserTag) || sanitizeMcpIdentifier(c.name).toLowerCase() === 'kith-browser')) return;
     configs.push({
       name: 'kith-browser',
       transport: 'stdio',
@@ -93,6 +102,7 @@ export class ExternalMcpManager implements ExternalMcpPort {
   }
 
   getServersForLane(lane: 'chat' | 'task', tags?: string[], configs = this.listConfigs()): AcpMcpServerConfig[] {
+    assertMcpNamespaces(configs);
     if (tags !== undefined && tags.length === 0) return [];
     const tagSet = tags && tags.length > 0 ? new Set(tags) : null;
     const out: AcpMcpServerConfig[] = [];

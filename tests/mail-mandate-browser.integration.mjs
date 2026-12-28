@@ -121,15 +121,53 @@ test('真实 Chromium：目标草拟、一次确认授权、待我决定、停�
   await goals.locator('[data-ended] > summary').click();
   assert.equal(h.store.mailMandates.list()[0].status,'revoked');
 
-  await page.emulateMedia({colorScheme:'dark'});await page.setViewportSize({width:390,height:844});
+  await page.setViewportSize({width:390,height:844});
   const box=await center.evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth}));
   assert.ok(box.scroll<=box.width+2,JSON.stringify(box));
+  // Test real painted colors, not mere CSS variable names. Include explicit owner
+  // themes that disagree with OS media preference and all enabled button variants.
+  await limits.locator('summary').first().click();
+  await limits.locator('[data-stop-mail]').waitFor();
+  const themeCases=[
+    {system:'dark',setting:'light dark'},
+    {system:'light',setting:'light dark'},
+    {system:'light',setting:'dark'},
+    {system:'dark',setting:'light'},
+  ];
+  const variants=[goals.locator('[data-goal-intake] [type=submit]'),goals.locator('[data-goals-reload]'),limits.locator('[data-stop-mail]')];
+  async function verifyContrast(){
+    const colors=await center.locator('button.btn:visible:enabled').evaluateAll(buttons=>{
+      const canvas=document.createElement('canvas');canvas.width=canvas.height=1;
+      const ctx=canvas.getContext('2d',{willReadFrequently:true});
+      function rgba(color){
+        ctx.clearRect(0,0,1,1);ctx.fillStyle='transparent';ctx.fillStyle=color;
+        ctx.fillRect(0,0,1,1);return Array.from(ctx.getImageData(0,0,1,1).data);
+      }
+      function luminance([r,g,b]){
+        const linear=v=>{v/=255;return v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4;};
+        return .2126*linear(r)+.7152*linear(g)+.0722*linear(b);
+      }
+      return buttons.map(b=>{
+        const css=getComputedStyle(b),bg=rgba(css.backgroundColor),fg=rgba(css.color),a=luminance(bg),f=luminance(fg);
+        return {label:b.textContent.trim(),background:css.backgroundColor,color:css.color,
+          opaque:bg[3]===255&&fg[3]===255,contrast:(Math.max(a,f)+.05)/(Math.min(a,f)+.05)};
+      });
+    });
+    assert.ok(colors.length>=5);
+    for(const c of colors)assert.ok(c.opaque&&c.contrast>=4.5,JSON.stringify(c));
+  }
+  for(const {system,setting} of themeCases){
+    await page.emulateMedia({colorScheme:system});
+    await page.evaluate(value=>document.querySelector('meta[name=color-scheme]').setAttribute('content',value),setting);
+    // No artificial wait: controls must remain readable immediately after change.
+    await verifyContrast();
+    for(const button of variants){await button.hover();await verifyContrast();}
+  }
+  await page.emulateMedia({colorScheme:'dark'});
+  await page.evaluate(()=>document.querySelector('meta[name=color-scheme]').setAttribute('content','light dark'));
+  await limits.locator('summary').first().click();
   await page.locator('#goals-root').evaluate(el=>{el.scrollTop=0;});
   if(process.env.KITH_GOAL_SCREENSHOT)await page.screenshot({path:process.env.KITH_GOAL_SCREENSHOT,animations:'disabled'});
-  const colors=await goals.locator('[data-goals-reload]').evaluate(el=>{
-    const css=getComputedStyle(el);return {background:css.backgroundColor,color:css.color};
-  });
-  t.diagnostic('dark goal controls: '+JSON.stringify(colors));
   // Old memory shortcut still opens the relevant detail, not the deleted matrix.
   await page.locator('#btn-close-goals').click();
   await page.setViewportSize({width:1200,height:900});

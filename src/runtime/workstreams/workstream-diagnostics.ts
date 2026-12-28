@@ -6,7 +6,7 @@ import { platformName, webPlatform } from './platform-catalog.js';
 
 const HUMAN_CHECK_COPY: Partial<Record<TaskHumanCheckReason, readonly [title: string, cause: string, guide: string]>> = {
   approval_interrupted: ['审批因服务重启中断，需重新确认', '上次等待你审批敏感操作时服务重启，已暂停自动续跑。', '请确认是否仍要执行该操作；点「直接重跑一轮」会重新发起流程并在敏感步骤再次请求审批。'],
-  model_review: ['原模型连接或凭据不可用', '任务绑定的模型或凭据版本已失效，已暂停自动重跑。', '请先在「设置 → 模型与连接」核对配置，再手动重跑。'],
+  model_review: ['原模型连接、凭据或工具配置不可用', '任务绑定的模型、凭据版本或 MCP 配置需要核对，已暂停自动重跑。', '请先核对模型与连接、外部工具配置，再手动重跑。'],
   receipt_unavailable: ['任务结果落盘异常，需核实线上状态', '任务已执行结束但结果未能写入数据库，为防重复外发已暂停。', '请先让 Kith 只读核查线上实际状态，确认后再继续。'],
 };
 

@@ -1,3 +1,4 @@
+import { McpNamespaceError } from '../../contracts/mcp-names.js';
 import { SystemSandbox, type SystemSandboxRun } from './system-sandbox.js';
 import type { ApprovalRepo, ExternalActionRepo, NotifierPort, ProjectMemoryPort, SandboxExecRequest, SandboxExecResult, SandboxPort, SchedulerControlRepo, SchedulerControlState, TaskRepo, TaskCancellation, WorkstreamScheduleRepo } from '../../contracts/ports.js';
 import type { ApprovalRecord } from '../../contracts/runtime-types.js';
@@ -12,7 +13,6 @@ import { persistOutcome, settleTrialLessons } from './task-finalization.js';
 import { taskResources } from './task-resources.js';
 import { prepareTask } from '../workstreams/workstream-context.js';
 import { resolveApprovedTaskCredentialEnv } from './task-site-credentials.js';
-
 interface TaskLaneDeps extends WorkerServices {
   admission?: (task: TaskRecord, active: Iterable<{ task: TaskRecord }>) => 'ready' | 'wait' | 'review';
   taskRepo: TaskRepo;
@@ -40,7 +40,6 @@ interface RunningTask extends ActiveTaskContext {
 const PROFILE_LIMITS: Record<TaskQueueProfile, number> = { fast: 4, workspace: 2, heavy: 1 };
 const TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled']);
 const errorMessage = (err: unknown) => redactSecrets(err instanceof Error ? err.message : String(err));
-
 export class TaskLaneManager {
   private readonly running = new Map<string, RunningTask>();
   private readonly systemRuns: SystemSandbox;
@@ -49,8 +48,7 @@ export class TaskLaneManager {
   private readonly heartbeat: NodeJS.Timeout;
   private queueRetry?: NodeJS.Timeout;
   private stopping = false;
-  private kicking = false;
-  private disposed = false;
+  private kicking = false; private disposed = false;
   constructor(private readonly deps: TaskLaneDeps) {
     this.systemRuns = new SystemSandbox(deps.taskRepo, () => this.kick(), id => this.cancelTask(id), () => this.controlState().stopGeneration);
     this.gate = deps.approvalGate ??
@@ -113,16 +111,14 @@ export class TaskLaneManager {
         const decision = this.deps.admission?.(task, this.running.values());
         if (decision === 'wait') continue;
         if (decision === 'review') {
-          this.deps.taskRepo.updateStatus(task.id, 'needs_human_check', undefined, 'model_review');
-          this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check',
-            summary: '原模型或凭据版本不可用，请核对任务后再继续' });
+          this.pauseConnectionReview(task, '原模型或凭据版本不可用，请核对任务后再继续');
           continue;
         }
         let resources;
         try { resources = taskResources(task, this.deps.externalMcps); }
-        catch {
-          console.warn('[kith] MCP configuration unavailable', task.id);
-          retryMs = 15_000;
+        catch (error) {
+          if (error instanceof McpNamespaceError) this.pauseConnectionReview(task, 'MCP 配置冲突，请修正后手动重跑：' + error.message);
+          else { console.warn('[kith] MCP configuration unavailable', task.id); retryMs = 15_000; }
           continue;
         }
         const { keys, servers } = resources;
@@ -284,6 +280,10 @@ export class TaskLaneManager {
         }
       }
     }
+  }
+  private pauseConnectionReview(task: TaskRecord, summary: string): void {
+    this.deps.taskRepo.updateStatus(task.id, 'needs_human_check', undefined, 'model_review');
+    this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: 'needs_human_check', summary });
   }
   private complete(task: TaskRecord, receipt: TaskReceipt, outcome: TaskOutcome, system?: SystemSandboxRun): void {
     this.deps.eventBus.emit('task.updated', { taskId: task.id, scopeId: task.scopeId, status: receipt.status, summary: receipt.summary });

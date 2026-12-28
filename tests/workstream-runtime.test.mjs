@@ -440,7 +440,7 @@ test('Local chat stop preserves unrelated scheduled retries across restart. Glob
     const cancelled = Promise.withResolvers();
     const chat = new ChatLane({
       chatRoDir: ws, eventBus: bus, memory: mem, tasks, messageRepo: store.messages, maintenance: store.maintenance,
-      capabilityServer: { getMcpServerConfig: () => ({}) }, billing: { record() {} },
+      capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) }, billing: { record() {} },
       engine: { name: 'fake', createSession: async () => ({
         sessionId: 'mock', cancel: async () => cancelled.resolve(), close: async () => {},
         prompt: async () => { started.resolve(); await cancelled.promise; throw Error('cancelled'); },
@@ -479,7 +479,7 @@ function startWorkers(h, ws, capture) {
       permissionServices:{checkMemoryConstraint:i=>new MemoryConstraintGuard({localConstraints:store.localConstraints}).checkAction(i)},
     workspaceDir: ws, taskRepo: store.tasks, approvalRepo: store.approvals, locks: new ResourceLockManager(store.locks),
     workstreams, messageRepo: store.messages, memory: mem, maintenance: store.maintenance, eventBus: bus,
-    capabilityServer: { getMcpServerConfig: () => ({}) }, skills: { readSkill: () => null },
+    capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) }, skills: { readSkill: () => null },
     externalMcps: { getServersForLane: () => [], listConfigs: () => [] }, billing: { record() {} }, notifier: { notify: async () => {} },
     engine: { name: 'fake', createSession: async ({ taskId }) => ({
       sessionId: taskId, close: async () => {}, cancel: async () => {},
@@ -786,7 +786,7 @@ scenario('Frequent workstream switches compact persisted history without losing 
   let seq = 0;
   const chat = new ChatLane({
     chatRoDir: ws, workspaceDir: ws, memory: h.mem, tasks: h.tasks, eventBus: h.bus, messageRepo: h.store.messages,
-    maintenance: h.store.maintenance, capabilityServer: { getMcpServerConfig: () => ({}) }, billing: { record() { } }, maxWarmSessions: 1,
+    maintenance: h.store.maintenance, capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) }, billing: { record() { } }, maxWarmSessions: 1,
     engine: {
       name: 'fake', createSession: async ({ scopeId }) => ({
         sessionId: 'sess' + (++seq), cancel: async () => { }, close: async () => { },

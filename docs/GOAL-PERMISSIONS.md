@@ -23,3 +23,11 @@
 内置浏览器的读取自动化要求来自真实主机设置的已知脚本和受限参数；任意外部 MCP 的自报 `read` 不可信，Chat 不直接挂载任意外部 MCP，仅使用受控内置能力和实际签发的记忆访问租约。浏览器点击和第三方 MCP 没有可信业务适配器时，不能通过邮件委托或目标自动执行。调用层一次批准只授权本次所见请求；外部 ACP 进程是否诚实执行回调、第三方 stdio MCP 连接过程和任意脚本的隔离仍属于外部进程信任边界（配置写入需要配对本人）。不能把提供方回调或 `kith_action_reserve` 占位当成统一 OS 硬隔离或真实发布回执。
 
 邮件拥有独立实际发送适配器、事务配额/预留和回执恢复。其他外部业务未来必须新增这种真实能力适配器后才能签发自动目标。
+
+MCP namespaces are unique after case-folding and the model bridge's normalization.
+`kith-core` and `kith-memory-delegated` are reserved for the host; external
+server names cannot contain the qualified-name separator `__`. Configuration
+saving, persisted snapshots before mounting, and final engine mounts check
+these boundaries. Existing conflicting settings remain visible so the owner
+can repair them; affected tasks pause before mounting any conflicting tool.
+Different remote tools that normalize to the same name are not exposed.

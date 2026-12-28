@@ -388,7 +388,7 @@ test('11: System L2 monitor probes, non-monitor & LLM sandbox all require exact 
           return { exitCode: 0, stdout: JSON.stringify({ ok: true, changed: false, events: [] }), stderr: '', timedOut: false };
         },
       },
-      capabilityServer: { getMcpServerConfig: () => ({}) },
+      capabilityServer: { getMcpServerConfig: () => ({ name: 'kith-core' }) },
       externalMcps: { getServersForLane: () => [], listConfigs: () => [] },
       skills: { readSkill: () => null },
       memory: { upsertLesson() {}, listLessons: () => [], readCore: () => '' },

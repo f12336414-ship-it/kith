@@ -1,3 +1,4 @@
+import { assertMcpNamespaces, McpNamespaceError } from '../../contracts/mcp-names.js';
 import { ApprovalConfigError } from '../../contracts/permissions.js';
 import type { AcpPreset } from '../../contracts/model-types.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -155,7 +156,13 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         if (!ownerSessionKey) throw new HttpError(403, '修改或安装外部工具配置需要已配对的用户会话。');
         const body = await readJson();
         const servers = Array.isArray(body.servers) ? (body.servers as ExternalMcpConfig[]) : [];
-        deps.externalMcps.saveConfigs(servers);
+        try {
+          assertMcpNamespaces(servers);
+          deps.externalMcps.saveConfigs(servers);
+        } catch (error) {
+          if (error instanceof McpNamespaceError) throw new HttpError(400, error.message);
+          throw error;
+        }
         deps.onMcpsSaved?.();
         sendJson(200, { ok: true, servers: deps.externalMcps.listConfigs() });
         return true;

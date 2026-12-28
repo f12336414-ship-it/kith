@@ -46,7 +46,7 @@ export function shouldDeliverLifecycleNotice(task?: TaskRecord | null): task is 
 
 const INTERRUPT_REASON_COPY: Record<string, string> = {
   approval_interrupted: '等待你审批敏感操作时服务重启，已暂停自动续跑。',
-  model_review: '原绑定模型或凭据不可用，已暂停自动执行。',
+  model_review: '原绑定模型、凭据或工具配置不可用，已暂停自动执行。',
   receipt_unavailable: '任务结果落盘异常，为防重复外发已暂停。',
   crash_interrupted: '服务重启导致任务中断（因任务可能存在副作用，为防重复操作未自动重跑）。',
 };

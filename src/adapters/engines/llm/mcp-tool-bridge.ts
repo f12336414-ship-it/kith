@@ -1,3 +1,4 @@
+import { assertMcpNamespaces, CORE_MCP_NAME, sanitizeMcpIdentifier } from '../../../contracts/mcp-names.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -11,10 +12,6 @@ export interface ExternalMcpBridge {
   tools: ToolSet;
   warnings: string[];
   close(): Promise<void>;
-}
-
-function sanitizeToolPart(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'tool';
 }
 
 function formatToolResult(res: unknown, maxChars: number): unknown {
@@ -78,12 +75,13 @@ export async function connectExternalMcpTools(
   options: Pick<AgentSessionOptions, 'onPermission' | 'signal'>,
   timeoutMs = CONNECT_TIMEOUT_MS,
 ): Promise<ExternalMcpBridge> {
+  assertMcpNamespaces(mcpServers, true);
   const tools: ToolSet = {};
   const warnings: string[] = [];
   const closers: Array<() => Promise<void>> = [];
 
   for (const server of mcpServers) {
-    if (server.name === 'kith-core') continue;
+    if (server.name === CORE_MCP_NAME) continue;
     const client = new Client({ name: 'kith-model-provider', version: '0.1.0' });
     const transport = 'command' in server
       ? new StdioClientTransport({
@@ -101,9 +99,15 @@ export async function connectExternalMcpTools(
         try { await client.close(); } catch {}
         try { await transport.close(); } catch {}
       });
-      const safeServer = sanitizeToolPart(server.name);
+      const safeServer = sanitizeMcpIdentifier(server.name);
+      const keys = new Set<string>();
       for (const remote of listed.tools ?? []) {
-        const safeTool = sanitizeToolPart(remote.name);
+        const key = sanitizeMcpIdentifier(remote.name).toLowerCase();
+        if (keys.has(key)) throw new Error('MCP tool names collide after normalization');
+        keys.add(key);
+      }
+      for (const remote of listed.tools ?? []) {
+        const safeTool = sanitizeMcpIdentifier(remote.name);
         const qualified = `mcp__${safeServer}__${safeTool}`;
         const maxChars = remote.name.startsWith('browser_') ? 48_000 : 12_000;
         tools[qualified] = tool({
