@@ -24,6 +24,14 @@ export async function renderMailMandates(root, { api, emails = [], workstreams =
     .map(w => ['ws:' + w.slug, w.title || w.slug])];
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   root.innerHTML = `<div class="perm-tip">把“哪个账号，可以在什么时候，给谁发信”保存成可撤销委托。此处只涉及 Kith 受控邮件工具；不会发送测试邮件，也不会授权浏览器、Shell 或第三方邮箱工具。</div>
+    <h4>发信限制（优先于委托）</h4><div data-restrictions aria-live="polite"></div>
+    <details class="perm-record"><summary>添加发信限制</summary>
+      <form data-restrict><div class="perm-filter">
+        <label>范围<select name="scopeId">${[['global','全部工位和主对话'],...scopes].map(([id,n])=>option(id,n,'global')).join('')}</select></label>
+        <label>发件账号<select name="accountId"><option value="">全部账号</option>${emails.map(a=>option(a.id,a.email,'')).join('')}</select></label>
+        <label>执行限制<select name="effect"><option value="forbid">禁止发送</option><option value="ask">逐封确认</option></select></label>
+      </div><button type="submit" class="btn btn-danger">立即生效</button></form>
+    </details>
     <h4>待核验的邮件</h4><div data-unresolved aria-live="polite"></div><h4>现有委托</h4><div data-list aria-live="polite">正在读取…</div>
     <details class="perm-record"><summary>新建邮件委托</summary>
     <form data-create>
@@ -52,8 +60,35 @@ export async function renderMailMandates(root, { api, emails = [], workstreams =
   form.addEventListener('input', invalidate);
   form.addEventListener('change', invalidate);
 
+  const restrictionForm = root.querySelector('[data-restrict]');
+  restrictionForm.onsubmit = async e => {
+    e.preventDefault();
+    const data = new FormData(restrictionForm), btn = restrictionForm.querySelector('button');
+    btn.disabled = true;
+    try {
+      await post(api, url + '/restrictions', { scopeId: data.get('scopeId'), accountId: data.get('accountId') || undefined, effect: data.get('effect') });
+      status.textContent = '限制已生效；适用的邮件委托也受此限制。';
+      await refresh();
+    } catch (err) { status.textContent = err.message; }
+    finally { btn.disabled = false; }
+  };
+
   async function refresh() {
-    const { mandates, unresolved = [] } = await api(url);
+    const { mandates, unresolved = [], restrictions = [] } = await api(url);
+    const restricted = root.querySelector('[data-restrictions]');
+    restricted.innerHTML = restrictions.map(r => `<article class="perm-record">
+      <strong>${r.effect === 'forbid' ? '禁止发送' : '逐封确认'} · ${esc(r.scopeKey)}</strong>
+      <p>${esc(r.sourceText)}</p><button type="button" class="btn btn-sm" data-lift="${esc(r.id)}">撤销此限制</button></article>`).join('') || '暂无显式邮件限制。';
+    for (const btn of restricted.querySelectorAll('[data-lift]')) btn.onclick = async () => {
+      const r = restrictions.find(item => item.id === btn.dataset.lift);
+      if (!confirm('撤销这条执行限制？其适用范围内已有的邮件委托可能恢复自动执行：' + r.sourceText)) return;
+      btn.disabled = true;
+      try {
+        await post(api, '/api/memory/local-constraints/' + encodeURIComponent(r.id) + '/revoke', { reason: '从邮件委托设置人工撤销' });
+        status.textContent = '限制已撤销；其余限制仍生效。';
+        await refresh();
+      } catch (err) { status.textContent = err.message; btn.disabled = false; }
+    };
     const checks = root.querySelector('[data-unresolved]');
     checks.innerHTML = unresolved.map(r => `<form class="perm-record" data-settle="${esc(r.id)}">
       <strong>${esc(r.account)} · ${esc(r.scopeId)}</strong>

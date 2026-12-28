@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   DEFAULT_APPROVALS, RULES, PUBLISH_RULES, type ApprovalPolicy, type ApprovalRules, type PermissionFacts,
-  type PermissionMode, type Rule, type RuleId, type RuleMatch, type RuleTarget, type Notifications,
+  type PermissionMode, type Rule, type RuleId, type ConfigurableRuleId, type RuleMatch, type RuleTarget, type Notifications,
 } from '../../contracts/permissions.js';
 import type { PermissionRequest } from '../../contracts/types.js';
 import { isReadOnlyBrowserExec } from './permission-paths.js';
@@ -132,7 +132,7 @@ export function targetKey(t: RuleTarget) {
   return JSON.stringify([t.scopeId, t.platform, t.account]);
 }
 
-export function canReuse(facts: PermissionFacts, rule: Rule): rule is RuleId {
+export function canReuse(facts: PermissionFacts, rule: Rule): rule is ConfigurableRuleId {
   if (rule === 'read' || rule === 'action' || rule === 'mail' || facts.rules.length !== 1) return false;
   if (RULES[rule].target && !facts.platform) return false;
   if (isPublish(rule) && (!facts.account || facts.limited || facts.readOnly)) return false;
@@ -163,7 +163,7 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
     if (key !== 'budget' && !TEMP_WORKER_ALLOWED_RULES.has(key)) {
       return fixed('deny', '外包临时工权限隔离（仅允许隔离沙箱与授权目录读写）');
     }
-    if (key !== 'read' && key !== 'action' && key !== 'budget') {
+    if (key !== 'read' && key !== 'action' && key !== 'budget' && key !== 'mail') {
       const explicit = layers(policy, t, key).find((v) => v.rules?.[key]);
       if (!policy.allowAll && explicit?.rules?.[key] === 'deny') {
         return fixed('deny', explicit.source);
@@ -177,16 +177,17 @@ export function matchRule(key: Rule, t: Omit<PermissionFacts, 'rules'>, policy =
   if ((t.readOnly || t.denyPlatformWrites) && (isPublish(key) || key === 'draft' || key === 'mail' || key === 'unlock')) {
     return fixed('deny', t.readOnly ? '只读核验任务' : '仅预览或受限任务禁止平台外发');
   }
-  if (key !== 'mail' && policy.allowAll && RULES[key].choices.some(v => v === 'allow')) return fixed('allow', '全部放行');
   const levels = layers(policy, t, key);
-  // Migrated mail rules are ceilings only: a narrower legacy allow cannot mask a broader deny or ask.
-  const restrictive = key === 'mail' ? levels.find(v => v.rules?.mail === 'deny') ?? levels.find(v => v.rules?.mail === 'ask') : undefined;
-  const config = restrictive ?? levels.find(v => v.rules?.[key]);
   const notice = levels.find(v => v.notices?.[key]);
+  // Mail is not a configurable approval rule; only business grants or an exact
+  // single approval can authorize it. Retain notification preferences separately.
+  if (key === 'mail') return { ...fixed('ask', '系统默认'), notification: notice?.notices?.mail ?? 'push',
+    notificationSource: notice?.source ?? '系统默认' };
+  if (policy.allowAll && RULES[key].choices.some(v => v === 'allow')) return fixed('allow', '全部放行');
+  const config = levels.find(v => v.rules?.[key]);
   const full = isPublish(key) && t.full && t.platform && t.account;
   let source = config?.source ?? (full ? '工位全授权' : '系统默认');
   let decision: PermissionMode = config?.rules?.[key] ?? (full ? 'allow' : RULES[key].initial);
-  if (key === 'mail' && decision === 'allow') { decision = 'ask'; source = '邮件委托执行'; }
   if (!RULES[key].choices.some(v => v === decision)) return fixed('deny');
   if (isPublish(key) && decision === 'allow' && !config && (!t.account || !t.platform || t.limited)) {
     decision = 'ask';

@@ -80,7 +80,7 @@ async function bootstrap(): Promise<void> {
   const releaseLease = acquireWorkspaceLease(WORKSPACE_DIR);
   const storage = createSqliteStorage(path.join(WORKSPACE_DIR, 'kith.db'), WORKSPACE_DIR, { sanitize: redactSecrets, projectSlug });
   const backup = new WorkspaceBackup(WORKSPACE_DIR);
-  const settings = new SettingsStore(WORKSPACE_DIR), secrets = new SecretsStore(WORKSPACE_DIR);
+  const settings = new SettingsStore(WORKSPACE_DIR, storage.localConstraints), secrets = new SecretsStore(WORKSPACE_DIR);
   const memory = new MemoryService(WORKSPACE_DIR, storage.memory, eventBus, true, () => Boolean(settings.get().memoryService?.enabled)); memory.init();
   const prompts = new PromptLoader(WORKSPACE_DIR); prompts.init();
   const chatRoDir = path.join(WORKSPACE_DIR, 'sandbox', 'chat-ro'); fs.mkdirSync(chatRoDir, { recursive: true });

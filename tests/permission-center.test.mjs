@@ -45,6 +45,7 @@ function fixture(t) {
     {notify:async(...args)=>{notifications.push(args)}},bus,dir,undefined,{
       getPolicy:()=>settings.get().approvals, savePolicy:save,journal:store.journal,lookup:id=>store.actions.getById(id),
       recordChatNotice:(...args)=>chat.push(args),
+      mailMandates:store.mailMandates,senderIdentity:()=>({id:'fixture',email:'mail@example.test'}),
     });
   gate.bindActiveTaskLookup(id=>id===task.id?active:undefined);
   t.after(()=>{gate.dispose();store.close();fs.rmSync(dir,{recursive:true,force:true})});
@@ -173,7 +174,7 @@ test('Scope consent is stored only on the server-selected target. Restricted or 
     assert.equal((await r).optionId,'reject_once');
   }
   {
-    const r=h.run(tool('kith_send_email'));await until(h.pending);
+    const r=h.run(tool('kith_send_email',{to:['target@example.test'],subject:'test',text:'synthetic'}));await until(h.pending);
     const id=h.pending().id;
     assert.equal(h.pending().explanation.reusable,false);
     await assert.rejects(h.api('/api/approvals/'+id+'/resolve',{decision:'approved',grant:'scope'}),{statusCode:409});

@@ -10,7 +10,7 @@ const selection = z.strictObject({
 
 function fields(target: boolean, notifications: boolean) {
   return z.strictObject(Object.fromEntries(Object.entries(RULES)
-    .filter(([, r]) => (!target || r.target) && r.choices.length > 1)
+    .filter(([key, r]) => (!target || r.target) && (r.choices.length > 1 || (notifications && key === 'mail')))
     .map(([key, r]) => [key, z.enum(notifications ? NOTIFICATIONS : r.choices).optional()])));
 }
 const rules = fields(false, false);

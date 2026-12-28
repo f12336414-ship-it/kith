@@ -51,6 +51,6 @@ test('auditApprovalPolicy detects broad allow defaults that persist even if allo
   assert.ok(report.persistentAllowRules.some((r) => r.scope === 'main' && r.rule === 'unverifiedShell' && r.persistsWithoutAllowAll));
   assert.ok(report.persistentAllowRules.some((r) => r.scope === 'ws:csdn-ops' && r.rule === 'publish' && r.persistsWithoutAllowAll));
   assert.ok(report.persistentAllowRules.some((r) => r.scope === 'ws:csdn-ops' && r.rule === 'deleteFile' && r.persistsWithoutAllowAll));
-  assert.ok(report.persistentAllowRules.some((r) => r.scope === 'ws:x-ops:x:main' && r.rule === 'mail' && r.persistsWithoutAllowAll));
+  assert.ok(!report.persistentAllowRules.some((r) => r.rule === 'mail'), 'legacy allows are not real mail permissions');
   assert.ok(report.warnings.length >= 2);
 });

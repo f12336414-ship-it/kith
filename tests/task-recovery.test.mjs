@@ -307,10 +307,11 @@ test('An approved ACP overflow uses the original session and never grants anothe
     }
     assert.match(text, /kith_action_list/);
     const decision = await req.onPermission({ toolCallId:'next', sessionId:req.taskId, toolName:'kith_send_email',
-      title:'send', rawInput:{subject:'test'}, options:[{optionId:'yes',kind:'allow_once'},{optionId:'no',kind:'reject_once'}] });
+      title:'send', rawInput:{to:['one@example.test'],subject:'test',text:'test'}, options:[{optionId:'yes',kind:'allow_once'},{optionId:'no',kind:'reject_once'}] });
     assert.equal(decision.optionId,'no');
     return reply('continued');
-  });
+  }, { makeGate:(s,locks,bus,dir)=>new TaskApprovalGate(s.tasks,s.approvals,locks,{notify:async()=>{}},bus,dir,undefined,
+    {senderIdentity:()=>({id:'fixture',email:'mail@example.test'}),mailMandates:s.mailMandates}) });
   const task = h.dispatch('approved', {maxToolSteps:10});
   const pending = () => h.store.approvals.listPending()[0];
   await until(() => pending()?.toolName === 'task_budget');

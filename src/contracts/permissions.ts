@@ -96,7 +96,7 @@ export const RULES = {
   publish: category(external, '发布新内容', '在发布前申请防重占位。全授权工位默认允许，也可手动放行。', normal, 'ask', true),
   draft: category(external, '保存平台草稿', '在平台草稿箱保存草稿前申请防重占位，不直接公开发布。', normal, 'ask', true),
   reply: category(external, '回复评论', '在回复前申请防重占位。全授权工位默认允许，也可手动放行。', normal, 'ask', true),
-  mail: category(external, '发送邮件', '使用已绑定的发件账号向外发送邮件。', normal, 'ask', true),
+  mail: category(external, '发送邮件', '业务委托或单次确认；在此仅设置审批提醒。', ['ask'] as const, 'ask', true),
   budget: category(fixed, '追加工具预算', '同意后追加本轮调用次数继续原任务。', normal, 'ask'),
   sandbox: category(tools, '沙箱执行', '执行隔离脚本，可能包含网络请求。默认每次确认，可按工位放行。', normal, 'ask'),
   install: category(fixed, '安装工具', '在沙箱验证并注册新的 L2 工具。', normal, 'ask'),
@@ -108,7 +108,8 @@ export const RULES = {
 
 export type RuleId = keyof typeof RULES;
 export type Rule = RuleId | 'read' | 'action';
-export type ApprovalRules = { [K in RuleId]?: (typeof RULES)[K]['choices'][number] };
+export type ConfigurableRuleId = Exclude<RuleId, 'mail'>;
+export type ApprovalRules = { [K in ConfigurableRuleId]?: (typeof RULES)[K]['choices'][number] };
 export type Notifications = Partial<Record<RuleId, NotificationMode>>;
 export interface RuleTarget { scopeId: string; platform?: string; account?: string }
 

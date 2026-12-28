@@ -209,10 +209,14 @@ export class TaskApprovalGate {
   private async admit(active: ActiveTaskContext, req: PermissionRequest,
     phase: 'provider' | 'execute' | 'budget', details?: string, approvedOnce?: (id: string) => void, denied?: (reason: string) => void): Promise<boolean> {
     const { task, traceEvents } = active;
-    if (this.services.senderIdentity && internalToolName(req.toolName) === 'kith_send_email') {
+    if (internalToolName(req.toolName) === 'kith_send_email') {
+      if (!this.services.senderIdentity || !this.services.mailMandates) {
+        denied?.('DENY_SYSTEM: 邮件委托或发件身份服务不可用');
+        traceEvents.push({ step: 'permission_auto_denied', toolName: req.toolName, decision: 'deny', source: 'DENY_SYSTEM' });
+        return false;
+      }
       const input = req.rawInput as Record<string, unknown>;
-      const sender = this.services.senderIdentity(typeof input?.account === 'string' ? input.account : undefined);
-      req = this.services.mailMandates ? canonicalMailRequest(req, sender) : { ...req, rawInput: { ...input, account: sender.email, accountId: sender.id } };
+      req = canonicalMailRequest(req, this.services.senderIdentity(typeof input?.account === 'string' ? input.account : undefined));
     }
     const verdict = this.evaluate(active, req);
     const { decision, rule, reason, effect, tool, source } = verdict;

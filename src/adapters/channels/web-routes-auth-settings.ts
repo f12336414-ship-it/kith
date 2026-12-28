@@ -41,13 +41,11 @@ export interface AuthSettingsRoutesDeps {
   verifyBrowserSites?: (ensureBrowser?: boolean) => Promise<SiteBrowserVerifyReport>;
 }
 
-// Mail policy remains a ceiling on already-issued grants. Changing that ceiling is
-// a user action even if a caller possesses a general-purpose administration token.
-function mailCeilings(p: ApprovalPolicy) {
-  const scopes = Object.entries(p.scopes).filter(([, r]) => r.mail).map(([scope, r]) => [scope, r.mail]).sort();
-  const targets = (p.targets ?? []).filter(r => r.rules?.mail)
-    .map(r => [r.scopeId, r.platform ?? '', r.account ?? '', r.rules?.mail]);
-  return { global: p.defaults.mail, scopes, targets };
+// Changing where a mail approval preview is announced is a privacy preference, not authority.
+function mailNotices(p: ApprovalPolicy) {
+  return { scopes: Object.fromEntries(Object.entries(p.notifications ?? {}).filter(([, n]) => n.mail).map(([scope, n]) => [scope, n.mail])),
+    targets: (p.targets ?? []).filter(t => t.notifications?.mail).map(t =>
+      JSON.stringify([t.scopeId, t.platform, t.account, t.notifications?.mail])).sort() };
 }
 
 export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRouteModule {
@@ -86,8 +84,8 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         if (!policy) throw new HttpError(400, '缺少审批策略');
         try {
           const validated = deps.settings.validateApprovalDraft(policy, { scopeId: 'main' }).policy;
-          if (!ownerSessionKey && !isDeepStrictEqual(mailCeilings(validated), mailCeilings(deps.settings.get().approvals ?? DEFAULT_APPROVALS))) {
-            throw new HttpError(403, '变更旧邮件策略上限需要已配对的用户会话。');
+          if (!ownerSessionKey && !isDeepStrictEqual(mailNotices(validated), mailNotices(deps.settings.get().approvals ?? DEFAULT_APPROVALS))) {
+            throw new HttpError(403, '修改邮件审批通知需要已配对的用户会话。');
           }
           const updated = deps.settings.update({ approvals: validated });
           sendJson(200, { policy: updated.approvals });

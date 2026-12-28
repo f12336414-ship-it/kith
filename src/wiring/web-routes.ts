@@ -206,7 +206,8 @@ export function registerWebRoutes(d: WebRouteWiringDeps): void {
       onMcpsSaved: () => { void d.chatLane.resetSession('mcp updated').then(() => d.chatLane.warmUp()); },
     }),
     createMailMandateRoutes({
-      store: d.storage.mailMandates, actions: d.storage.actions, senderIdentity: (id) => d.emailService.senderIdentity(id),
+      store: d.storage.mailMandates, actions: d.storage.actions, localConstraints: d.storage.localConstraints,
+      clearPermissionGrants: () => d.approvalGate.clearGrants(), senderIdentity: (id) => d.emailService.senderIdentity(id),
       scopeAvailable: scope => scope === 'main' || (scope.startsWith('ws:') && scope !== 'ws:discovery'
         && d.workstreams.listWorkstreams().some(w => 'ws:' + w.slug === scope && w.status === 'active')),
     }),

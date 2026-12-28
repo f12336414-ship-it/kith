@@ -87,6 +87,7 @@ export class PermissionSession {
         rule: v.rule,
         toolName: req.toolName,
         platform: v.facts.platform,
+        account: v.rule === 'mail' ? (req.rawInput as { account?: string })?.account?.toLowerCase() : v.facts.account,
         rawInput: req.rawInput,
       });
       if (hit?.decision === 'deny') {

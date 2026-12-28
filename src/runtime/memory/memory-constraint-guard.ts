@@ -1,3 +1,4 @@
+import { mailDirectiveEffect } from '../../domain/permissions/mail-directive.js';
 import type {
   LocalExecutionConstraint,
   LocalExecutionConstraintRepo,
@@ -173,8 +174,12 @@ export class MemoryConstraintGuard {
     if (active.length === 0) return null;
     const categories = actionCategoriesFor(input);
     const matching = active.filter((row) =>
-      localConstraintAppliesToScope(row.scopeKey, input.scopeId, input.workId, input.platform)
-      && localConstraintMatchesAction(row.actionKey, input.rule, categories, row.sourceText)
+      row.mailTarget ? input.rule === 'mail' && input.platform === 'email'
+        && (row.scopeKey === 'global' || row.scopeKey === input.scopeId)
+        && (!row.mailTarget.account || !input.account || row.mailTarget.account === input.account)
+      : (row.actionKey === 'mail' && row.scopeKey.startsWith('ws:') && mailDirectiveEffect(row.sourceText)
+          ? row.scopeKey === input.scopeId : localConstraintAppliesToScope(row.scopeKey, input.scopeId, input.workId, input.platform))
+        && localConstraintMatchesAction(row.actionKey, input.rule, categories, row.sourceText)
     );
     if (matching.length === 0) return null;
     const forbid = matching.find((row) => row.effect === 'forbid');

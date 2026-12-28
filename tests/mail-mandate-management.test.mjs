@@ -93,17 +93,39 @@ test('权限中心仅展示已记录的发信裁决，不把历史批准计为�
 });
 
 
-test('旧策略中的邮件限制只有已配对的用户会话可变更；非邮件旧规则兼容',async t=>{
+test('旧邮件规则不再可写，邮件限制只可由真人通过专用入口设置；非邮件规则和提醒兼容',async t=>{
   const h=await fixture(t), p='/api/approval-policy';
   const read=async()=>(await(await h.send(p)).json()).policy;
   const save=(previous, policy, auth)=>fetch(h.origin+p,{method:'PUT',headers:{Origin:h.origin,'Content-Type':'application/json',...auth},
     body:JSON.stringify({previous,policy})});
   const initial=await read(), deny={...initial,defaults:{...initial.defaults,mail:'deny'}};
-  assert.equal((await save(initial,deny,h.owner)).status,200);
-  const current=await read();
-  assert.equal((await save(current,initial,h.token)).status,403);
-  assert.equal((await read()).defaults.mail,'deny');
+  assert.equal((await save(initial,deny,h.owner)).status,400);
+  assert.equal((await save(initial,deny,h.token)).status,400);
+  const b={scopeId:'ws:office',accountId:'office',effect:'forbid'};
+  assert.equal((await h.call(base+'/restrictions',b,h.token)).status,403);
+  for(const patch of [{scopeId:'ws:unknown'},{accountId:'missing'},{effect:'allow'},{role:'user'}]) {
+    assert.ok([400,409].includes((await h.send(base+'/restrictions',{...b,...patch})).status));
+  }
+  const res=await h.send(base+'/restrictions',b);assert.equal(res.status,201);
+  const {restriction}=await res.json();assert.equal(restriction.mailTarget.account,h.bound.email.toLowerCase());
+  const guard=new MemoryConstraintGuard({localConstraints:h.store.localConstraints});
+  const action={rule:'mail',scopeId:'ws:office',platform:'email',toolName:'kith_send_email',account:h.bound.email.toLowerCase()};
+  assert.equal(guard.checkAction(action).decision,'deny');
+  assert.equal(guard.checkAction({...action,account:'other@example.test'}),null);
+  assert.equal(guard.checkAction({...action,scopeId:'ws:invoices'}),null);
+  assert.equal((await h.send(base+'/restrictions',b)).status,201);
+  assert.equal(h.local.listActive().length,1);
+  const notice={...initial,notifications:{'':{mail:'inbox'}}};
+  assert.equal((await save(initial,notice,h.token)).status,403);
+  assert.equal((await save(initial,notice,h.owner)).status,200);
+  const current=await read();assert.equal(current.notifications[''].mail,'inbox');
   assert.equal((await save(current,{...current,defaults:{...current.defaults,shellRead:'ask'}},h.token)).status,200);
+  assert.equal(guard.checkAction(action).decision,'deny','saving old permissions cannot clear a new restriction');
+  const listed=await(await h.send(base)).json();assert.equal(listed.restrictions[0].id,restriction.id);
+  const revoke='/api/memory/local-constraints/'+restriction.id+'/revoke';
+  assert.equal((await h.call(revoke,{},h.token)).status,403);
+  assert.equal((await h.send(revoke,{})).status,200);
+  assert.equal(guard.checkAction(action),null);
 });
 
 test('普通令牌不能通过通用密钥入口更改邮箱使用的凭据',async t=>{

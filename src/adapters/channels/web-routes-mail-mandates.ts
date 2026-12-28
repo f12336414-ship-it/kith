@@ -1,4 +1,5 @@
 // Human-only management plane. Nothing in this module is registered as an agent tool.
+import type { LocalExecutionConstraintRepo } from '../../contracts/memory-constraints.js';
 import type { ExternalActionRepo } from '../../contracts/external-action-types.js';
 import { randomUUID } from 'node:crypto';
 import {
@@ -8,6 +9,8 @@ import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
 export interface MailMandateManagementDeps {
   store: MailMandateManagement;
+  localConstraints: Pick<LocalExecutionConstraintRepo, 'upsert' | 'listActive'>;
+  clearPermissionGrants?: () => void;
   actions: Pick<ExternalActionRepo, 'getById' | 'listRecent' | 'finish'>;
   senderIdentity(selector: string): { id: string; email: string };
   scopeAvailable(scopeId: string): boolean;
@@ -48,7 +51,27 @@ export function createMailMandateRoutes(d: MailMandateManagementDeps): WebRouteM
         const unresolved = d.actions.listRecent({ platform: 'email', status: 'uncertain', limit: 100 })
           .filter(row => row.actionType === 'send' && row.taskId)
           .map(({ id, taskId, scopeId, account, targetHint, title, updatedAt }) => ({ id, taskId, scopeId, account, targetHint, title, updatedAt }));
-        sendJson(200, { mandates: d.store.list(), unresolved });
+        const restrictions = d.localConstraints.listActive().filter(row => row.actionKey === 'mail');
+        sendJson(200, { mandates: d.store.list(), unresolved, restrictions });
+        return true;
+      }
+      if (p === BASE + '/restrictions' && method === 'POST') {
+        const body = await readJson(2048);
+        exactKeys(body, new Set(['scopeId', 'accountId', 'effect']));
+        if (typeof body.scopeId !== 'string' || (body.scopeId !== 'global' && !d.scopeAvailable(body.scopeId))
+          || (body.effect !== 'forbid' && body.effect !== 'ask')) throw new HttpError(400, '请选择有效的邮件限制范围与方式。');
+        const scopeKey = body.scopeId;
+        const account = body.accountId === undefined ? undefined : resolveSender(body.accountId).toLowerCase();
+        const effect = body.effect;
+        const previous = d.localConstraints.listActive().find(r => r.actionKey === 'mail' && r.scopeKey === scopeKey
+          && r.mailTarget && r.mailTarget.account === account && r.effect === effect);
+        const restriction = previous ?? d.localConstraints.upsert({
+          scopeKey, actionKey: 'mail', mailTarget: account ? { account } : {}, effect,
+          sourceText: '邮件执行限制：' + scopeKey + (account ? ' / 发件账号 ' + account : '') + (effect === 'forbid' ? ' / 禁止发送' : ' / 逐封确认'),
+          sourceMessageId: 'owner-web:mail-restrict:' + randomUUID(),
+        });
+        d.clearPermissionGrants?.();
+        sendJson(201, { restriction });
         return true;
       }
       if (p === BASE + '/preview' && method === 'POST') {

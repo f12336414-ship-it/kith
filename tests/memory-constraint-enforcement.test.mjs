@@ -60,7 +60,7 @@ test('Execution verdicts are 100% local to Kith: local constraints outrank allow
     undefined,
     {
       getPolicy: () => allowAllPolicy,
-      journal: store.journal,
+      journal: store.journal, senderIdentity:()=>({id:'fixture',email:'user@example.test'}), mailMandates:store.mailMandates,
       checkMemoryConstraint: (i) => guard.checkAction(i),
     }
   );
@@ -95,7 +95,7 @@ test('Execution verdicts are 100% local to Kith: local constraints outrank allow
   const csdnReserve = tool('kith_action_reserve', { platform: 'csdn', account: 'm0_test', actionType: 'publish', content: 'hi' });
   const xReserve = tool('kith_action_reserve', { platform: 'x', account: '@me', actionType: 'publish', content: 'hi' });
   const juejinReserve = tool('kith_action_reserve', { platform: 'juejin', account: 'me', actionType: 'publish', content: 'hi' });
-  const mailReq = tool('kith_send_email', { to: 'a@example.com', subject: 'hi', body: 'hi' });
+  const mailReq = tool('kith_send_email', { to: ['a@example.test'], subject: 'hi', text: 'hi' });
 
   // 0. Remote Memory events alone (external harness live sync / worker / backfill) NEVER flip Kith execution verdicts.
   await appendRemote('r:1', '以后 CSDN 不要自动发布');

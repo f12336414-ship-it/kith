@@ -142,11 +142,13 @@ test('Policy persists, rejects stale saves, invalid scopes, unsafe grants and un
   assert.deepEqual(settings.get().approvals,next);
   assert.deepEqual(new SettingsStore(dir).get().approvals,next);
   const douyinAllow={...next,scopes:{...next.scopes,'ws:douyin-ops':{sandbox:'allow',unverifiedShell:'allow',install:'allow',mail:'allow',restricted:'allow'}}};
-  await assert.rejects(request('PUT',{previous:next,policy:douyinAllow}),{statusCode:403});
+  await assert.rejects(request('PUT',{previous:next,policy:douyinAllow}),{statusCode:400});
+  await assert.rejects(request('PUT',{previous:next,policy:douyinAllow},'/api/approval-policy','paired-test-session'),{statusCode:400});
+  delete douyinAllow.scopes['ws:douyin-ops'].mail;
   const savedAllow=(await request('PUT',{previous:next,policy:douyinAllow},'/api/approval-policy','paired-test-session')).policy;
   assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'fc-list'}),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'allow');
   assert.equal(decideTaskPermission(tool('kith_register_l2_tool'),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'allow');
-  assert.equal(decideTaskPermission(tool('kith_send_email'),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'ask', 'legacy mail allow does not authorize an envelope');
+  assert.equal(decideTaskPermission(tool('kith_send_email'),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'ask', 'other unrestricted tools do not authorize mail');
   assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'fc-list'}),{scopeId:'main',policy:savedAllow}).decision,'ask');
   assert.equal(decideTaskPermission(tool('kith_sandbox_exec',{command:'cat .env'}),{scopeId:'ws:douyin-ops',policy:savedAllow}).decision,'deny');
 });

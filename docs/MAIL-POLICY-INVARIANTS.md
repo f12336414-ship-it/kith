@@ -72,13 +72,28 @@ access to the separately persisted control-plane approval detail must still be r
 
 ## Compatibility and verification
 
-Non-mail tools retain their existing policy gates. Mail rules may still tighten behavior (deny or
-ask); positive generic permissions do not migrate silently to business mandates. Stop an older
+Non-mail tools retain their existing policy gates. SQLite v28 adds an exact mailbox-target
+field to the existing local execution policy store. At boot, obsolete settings mail rule keys
+(accepted only by the disk reader, never the live settings API) are removed: positive legacy
+rules are discarded, while explicit ask/deny rules retain their exact global/scope/mailbox
+restriction. An equivalent scope-level and email-platform restriction is one policy. Existing
+chat-origin constraints retain their applicable policy semantics. Explicit deny always beats ask.
+The legacy notification preference is retained without granting authority, and changing its delivery
+mode is owner-only. Historic journal entries remain readable but cannot be replayed as generic
+permissions or used to recommend mail authorization. The paired mail page now manages both mandates
+and mail-specific restrictions; local policy revocation uses the existing audited owner route.
+
+The upgrade first validates the complete cleaned settings, inserts restrictions with deterministic
+source IDs, then atomically renames the updated settings file. A storage or rename failure cannot
+remove the only old restriction: the scheduler does not start, and restarting safely retries
+without duplicating imported rows or reviving already-revoked restrictions. No task or mail receipt
+is rewritten. A missing mail store or sender identity rejects the request without a legacy
+approval fallback. Stop an older
 binary before upgrading, back up the SQLite workspace (including WAL using an appropriate SQLite
 backup), and never re-run a pre-mandate binary on the same live workspace: it lacks these guards.
 No current migration retrofits consent onto existing queued/running tasks.
 
 Run `npm run typecheck`, `npm run check:arch`, `npm run build`, then
-`node --test tests/mail-mandate-e2e.test.mjs tests/mail-mandate-policy.test.mjs tests/mail-mandate-management.test.mjs tests/external-action-guard.test.mjs`.
+`node --test tests/legacy-mail-migration.test.mjs tests/mail-mandate-e2e.test.mjs tests/mail-mandate-policy.test.mjs tests/mail-mandate-management.test.mjs tests/external-action-guard.test.mjs`.
 The integration uses temporary SQLite state and synthetic/fake SMTP only, including a real local MCP
 connection. The broader `npm test` and `npm run verify:memory-gate` exercise adjacent boundaries.

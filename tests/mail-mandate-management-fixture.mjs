@@ -25,8 +25,8 @@ export async function fixture(t) {
   const auth={setSecret:async()=>{},removeSecret:async()=>{},listMaskedSecrets:()=>[]};
   const policyRoutes=createAuthSettingsRoutes({settings,auth});
   const pending={id:'wait',toolName:'kith_send_email',status:'pending',rawInputJson:JSON.stringify({bcc:['private@example.test'],text:'private draft'}),explanation:{rule:'mail'}};
-  const routes=[{name:'legacy-policy',handle:c=>(c.url.pathname==='/api/approval-policy'||(c.url.pathname.startsWith('/api/secrets')&&c.method!=='GET'))?policyRoutes.handle(c):Promise.resolve(false)},createMailMandateRoutes({store:store.mailMandates,actions:store.actions,now:()=>now,
-    senderIdentity:()=>bound,scopeAvailable:s=>s==='main'}),
+  const routes=[{name:'legacy-policy',handle:c=>(c.url.pathname==='/api/approval-policy'||(c.url.pathname.startsWith('/api/secrets')&&c.method!=='GET'))?policyRoutes.handle(c):Promise.resolve(false)},createMailMandateRoutes({store:store.mailMandates,actions:store.actions,localConstraints:store.localConstraints,now:()=>now,
+    senderIdentity:()=>bound,scopeAvailable:s=>s==='main'||workstreams.some(w=>'ws:'+w.slug===s)}),
     createLocalConstraintRoutes({localConstraints:local}),createChatTaskRoutes({
       chat:{listScopes:()=>[{scopeId:'main'},...workstreams.map(w=>({scopeId:'ws:'+w.slug}))],sendMessage:async(text,o)=>{chatTurns.push(o);if(o.ownerInput)local.captureFromVerifiedUserTurn(text,{scopeId:o.scopeId,sourceMessageId:o.requestId});
         return {messageId:o.requestId};}},

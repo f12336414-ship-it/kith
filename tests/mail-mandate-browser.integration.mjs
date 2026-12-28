@@ -21,6 +21,16 @@ test('真实 Chromium：配对 → 设置 → 邮件委托 → 预览/显式签�
   await page.getByRole('button',{name:'配对并打开 Kith'}).click();
   await page.locator('#btn-open-settings').click();
   await page.getByRole('button',{name:'邮件委托'}).click();
+  await page.getByText('添加发信限制',{exact:true}).click();
+  const limit=page.locator('[data-restrict]');
+  await limit.locator('[name=accountId]').selectOption('office');
+  await limit.getByText('立即生效').click();
+  await page.locator('[data-restrictions] [data-lift]').waitFor();
+  assert.equal(h.local.listActive()[0].mailTarget.account,'owner@example.test');
+  page.once('dialog',d=>d.accept());
+  await page.getByText('撤销此限制').click();
+  await page.getByText('暂无显式邮件限制。',{exact:true}).waitFor();
+  assert.equal(h.local.listActive().length,0);
   const unknown=page.locator('[data-settle]');
   await unknown.locator('[name=status]').selectOption('confirmed');
   await unknown.locator('[name=evidence]').fill('Checked a synthetic receipt; no network send.');

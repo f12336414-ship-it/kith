@@ -12,7 +12,8 @@ import type { SettingsPort } from '../../contracts/ports.js';
 import type { DetectedCliInfo, KithSettings, PersonaSettings, PersonaTonePreset, QqBotConfig, SiteBinding, WeixinConfig } from '../../contracts/settings-types.js';
 import { SandboxConfigError, sandboxSettings } from '../../contracts/sandbox-settings.js';
 import { sanitizeEmails } from './email-settings.js';
-
+import { extractLegacyMailRules, persistMigratedMailRules } from './legacy-mail-migration.js';
+import type { LocalExecutionConstraintRepo } from '../../contracts/memory-constraints.js';
 const DEFAULT_WEIXIN_CONFIG: WeixinConfig = {
   enabled: false,
   baseUrl: 'https://ilinkai.weixin.qq.com',
@@ -47,8 +48,6 @@ function sanitizeWeixin(base: WeixinConfig, patch?: Partial<WeixinConfig>): Weix
     notifyEnabled: patch.notifyEnabled !== undefined ? Boolean(patch.notifyEnabled) : base.notifyEnabled,
   };
 }
-
-
 function sanitizeQqBot(base: QqBotConfig, patch?: Partial<QqBotConfig>): QqBotConfig {
   if (!patch || typeof patch !== 'object') return base;
   const rawList = (patch as { allowedOpenIds?: unknown }).allowedOpenIds;
@@ -87,7 +86,6 @@ function sanitizePersona(base: PersonaSettings, patch?: Partial<PersonaSettings>
   const stylePrompt = typeof patch.stylePrompt === 'string' ? patch.stylePrompt.trim().slice(0, 1200) : base.stylePrompt;
   return { assistantName: assistantName || 'Kith', userName, tonePreset, stylePrompt };
 }
-
 const DEFAULT_SITE_BINDINGS: SiteBinding[] = [
   { id: 'github', name: 'GitHub', url: 'https://github.com/', authMode: 'token', secretPrefix: 'GITHUB', note: '推荐配置 Personal Access Token 或网页登录' },
   { id: 'gitee', name: 'Gitee', url: 'https://gitee.com/', authMode: 'token', secretPrefix: 'GITEE', note: '推荐配置私人令牌 (Token) 或网页登录' },
@@ -238,7 +236,7 @@ export class SettingsStore implements SettingsPort {
   private current: KithSettings;
   private cliSnapshot?: { expires: number; tools: DetectedCliInfo[] };
 
-  constructor(workspaceDir: string) {
+  constructor(workspaceDir: string, private readonly localConstraints?: Pick<LocalExecutionConstraintRepo, 'upsert'>) {
     this.settingsPath = path.join(workspaceDir, 'config', 'settings.json');
     fs.mkdirSync(path.dirname(this.settingsPath), { recursive: true });
     this.current = this.loadFromDisk();
@@ -278,13 +276,16 @@ export class SettingsStore implements SettingsPort {
       return defaults;
     }
     const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) as Partial<KithSettings>;
-    try {
-      return mergeSettings(defaults, parsed);
-    } catch (error) {
+    const migration = extractLegacyMailRules(parsed);
+    let next: KithSettings;
+    try { next = mergeSettings(defaults, migration.patch); }
+    catch (error) {
       if (!(error instanceof SandboxConfigError)) throw error;
       console.warn('[kith] Sandbox disabled pending correction:', error.message);
-      return mergeSettings(defaults, { ...parsed, sandbox: { ...defaults.sandbox, enabled: false } });
+      next = mergeSettings(defaults, { ...migration.patch, sandbox: { ...defaults.sandbox, enabled: false } });
     }
+    persistMigratedMailRules(next, migration, this.localConstraints, settings => this.persist(settings));
+    return next;
   }
 
   private persist(settings: KithSettings): void {

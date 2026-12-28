@@ -14,18 +14,19 @@ export interface MailGateServices {
   mailMandates?: Pick<MailMandateStore, 'inspect'>;
 }
 
-// Non-mail tools use their existing policies. For real mail an old "allow" is never a grant.
+// This receives the shared runtime hard-floor result, not a configurable mail approval rule.
 export function applyMailMandate(v: PermissionVerdict, taskId: string, req: PermissionRequest, store?: MailGateServices['mailMandates'], exclude?: string): PermissionVerdict {
-  if (v.tool !== 'kith_send_email' || v.decision === 'deny' || !store) return v;
+  if (v.tool !== 'kith_send_email' || v.decision === 'deny') return v;
+  if (!store) return { ...v, decision: 'deny', source: 'DENY_SYSTEM', detail: '邮件委托策略存储不可用', reason: '邮件委托策略存储不可用' };
   const raw = req.rawInput as EmailSendInput & { account: string; accountId: string };
   try {
     const { intent } = buildMailAction(raw, { id: raw.accountId, email: raw.account });
     const d = store.inspect(taskId, intent, exclude);
     if (d.mode.startsWith('DENY')) return { ...v, decision: 'deny', source: d.mode, detail: d.reason, reason: d.reason };
-    if (d.mode === 'ALLOW' && !v.facts.limited && (v.source === '系统默认' || v.source === '邮件委托执行')) {
+    if (d.mode === 'ALLOW' && !v.facts.limited) {
       return { ...v, decision: 'allow', mailReview: d.review, source: '业务委托', detail: d.reason, reason: null };
     }
-    const reason = d.mode !== 'ALLOW' ? d.reason : v.facts.limited ? '当前工位受限，发信须逐次确认' : v.source + '要求逐次确认邮件';
+    const reason = d.mode !== 'ALLOW' ? d.reason : '当前工位受限，发信须逐次确认';
     return { ...v, decision: 'ask', mailReview: d.review, detail: reason, reason };
   } catch {
     return { ...v, decision: 'deny', source: 'DENY_SYSTEM', detail: '无法验证实际邮件信封', reason: '无法验证实际邮件信封' };

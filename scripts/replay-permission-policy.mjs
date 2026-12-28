@@ -13,7 +13,7 @@ const JSON_MODE = process.argv.includes('--json');
 
 const HIGH_RISK_RULES = [
   'unverifiedShell', 'externalTool', 'desktopControl', 'skill', 'deleteFile',
-  'memoryMutate', 'unlock', 'publish', 'draft', 'reply', 'mail',
+  'memoryMutate', 'unlock', 'publish', 'draft', 'reply',
   'budget', 'sandbox', 'install', 'outside', 'restricted',
 ];
 
@@ -73,10 +73,11 @@ function main() {
   const byRule = new Map();
   const byScope = new Map();
   const persistentDefaultHits = new Map();
-  let allowAllSourceCount = 0;
+  let allowAllSourceCount = 0, mailObserved = 0;
 
   for (const row of rawRows) {
     const entry = JSON.parse(String(row.entry));
+    if (entry.rule === 'mail' || entry.rules?.includes('mail')) { mailObserved++; continue; }
     const isAllowAllSource = entry.source === '全部放行';
     if (isAllowAllSource) allowAllSourceCount += 1;
 
@@ -127,7 +128,7 @@ function main() {
   }
 
   const persistentAllowDefaults = Object.entries(current.defaults ?? {})
-    .filter(([, val]) => val === 'allow')
+    .filter(([rule, val]) => rule !== 'mail' && val === 'allow')
     .map(([rule]) => ({
       rule,
       label: RULES[rule]?.label ?? rule,
@@ -142,6 +143,7 @@ function main() {
     workspaceDir: WORKSPACE_DIR,
     currentAllowAll: Boolean(current.allowAll),
     totalRecords: rawRows.length,
+    mailObservedOnly: mailObserved,
     allowAllSourceRecords: allowAllSourceCount,
     totals,
     allowAllSubsetTotals,
@@ -158,7 +160,7 @@ function main() {
   const fmt = (c) => `allow=${c.allow} ask=${c.ask} redirect=${c.redirect} deny=${c.deny}`;
   console.log(`Permission Policy Replay (read-only) — ${payload.totalRecords} records (${payload.allowAllSourceRecords} originally decided by '全部放行')`);
   console.log(`Current settings.approvals.allowAll = ${payload.currentAllowAll}`);
-  console.log('\n[All Records]');
+  console.log('\n[Replayable Records] — ' + mailObserved + ' actual mail decisions excluded from simulations');
   for (const name of scenarioNames) console.log(`  ${name.padEnd(32)} ${fmt(totals[name])}`);
   console.log("\n[Subset Originally '全部放行']");
   for (const name of scenarioNames) console.log(`  ${name.padEnd(32)} ${fmt(allowAllSubsetTotals[name])}`);

@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
+import { SettingsStore } from '../dist/adapters/config/settings-store.js';
+import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import { createSqliteStorage } from '../dist/adapters/storage/sqlite-database.js';
 import { SqliteMailMandates } from '../dist/adapters/storage/sqlite-mail-mandates.js';
 import { localMailClock, normalizeMailMandateSpec } from '../dist/contracts/mail-mandates.js';
@@ -31,11 +33,12 @@ function fixture(t) {
   const dbFile=path.join(dir,'kith.db'), s=createSqliteStorage(dbFile,dir);
   const bus=new EventBus(), tasks=new TaskStoreService(s.tasks,bus);
   const active=new Map(), sent=[], notices=[];
-  const config={ sender:{...identity}, localRule:null, policy:{allowAll:true,defaults:{mail:'allow'},scopes:{}}, seq:0 };
+  const config={ sender:{...identity}, localRule:null, policy:{allowAll:true,defaults:{},scopes:{}}, seq:0 };
+  const constraints=new MemoryConstraintGuard({localConstraints:s.localConstraints});
   const gate=new TaskApprovalGate(s.tasks,s.approvals,new ResourceLockManager(s.locks),
     {notify:async (...n)=>{notices.push(n)}},bus,dir,undefined,{
       mailMandates:s.mailMandates,senderIdentity:()=>config.sender,getPolicy:()=>config.policy,
-      checkMemoryConstraint:()=>config.localRule,journal:s.journal });
+      checkMemoryConstraint:i=>config.localRule??constraints.checkAction(i),journal:s.journal });
   gate.bindActiveTaskLookup(id=>active.get(id));
   const guard=new ExternalActionGuard({repo:s.actions,mailMandates:s.mailMandates,eventBus:bus});
   const sendTransport=async input=>{
@@ -93,9 +96,13 @@ test('user dispatch -> persistent attenuated child -> real handler -> transport;
     await x.send(child,mail('authorized'));
     assert.equal(x.sent.length,1);
     assert.equal(x.s.actions.listByTask(child.id)[0].dispatchPhase,'confirmed');
-    x.config.policy={allowAll:true,defaults:{mail:'deny'},scopes:{main:{mail:'allow'}}};
-    await assert.rejects(x.send(child,mail('cannot mask global deny')));
-    x.config.policy={allowAll:true,defaults:{mail:'allow'},scopes:{}};
+    const legacy={allowAll:true,defaults:{mail:'deny'},scopes:{main:{mail:'allow'}}};
+    fs.mkdirSync(path.join(x.dir,'config'),{recursive:true});
+    fs.writeFileSync(path.join(x.dir,'config','settings.json'),JSON.stringify({approvals:legacy}));
+    x.config.policy=new SettingsStore(x.dir,x.s.localConstraints).get().approvals;
+    await assert.rejects(x.send(child,mail('cannot mask migrated global deny')),/旧邮件权限迁移/);
+    assert.equal(x.pending(),undefined);
+    const [migrated]=x.s.localConstraints.listActive();x.s.localConstraints.revoke(migrated.id);
     x.config.localRule={decision:'deny',reason:'owner paused email'};
     await assert.rejects(x.send(child,mail('after the ban')),/owner paused/);
     x.config.localRule=null;

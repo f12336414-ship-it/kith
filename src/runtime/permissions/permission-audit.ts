@@ -3,18 +3,17 @@ import {
   DEFAULT_APPROVALS,
   RULES,
   type ApprovalPolicy,
-  type RuleId,
+  type ConfigurableRuleId,
 } from '../../contracts/permissions.js';
 import { matchRule } from './permission-match.js';
 
-export const HIGH_RISK_RULES: readonly RuleId[] = [
+export const HIGH_RISK_RULES: readonly ConfigurableRuleId[] = [
   'publish',
   'outside',
   'sandbox',
   'unverifiedShell',
   'deleteFile',
   'restricted',
-  'mail',
   'install',
   'externalTool',
 ];
@@ -104,7 +103,7 @@ export function auditApprovalPolicy(
 
   const warnings: string[] = [];
   if (allowAll) {
-    warnings.push('已开启 allowAll=true：除系统保护（protected）与独立记忆硬约束外，所有可放行高风险规则当前均自动允许。');
+    warnings.push('已开启 allowAll=true：除系统保护（protected）与本地执行策略外，未迁移的可放行高风险规则当前均自动允许；受控邮件不受此开关授权。');
   }
   const persistentGlobals = persistentAllowRules.filter((i) => i.scope === 'main');
   if (persistentGlobals.length > 0) {

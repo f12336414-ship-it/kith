@@ -35,6 +35,7 @@ export interface MemoryConstraintCheckInput {
   rule: string;
   toolName: string;
   platform?: string;
+  account?: string;
   rawInput?: unknown;
 }
 
@@ -45,6 +46,9 @@ export interface MemoryConstraintCheckResult {
   source?: 'local';
 }
 
+/** Exact structured-mail restriction. Absence means the original general policy scope grammar. */
+export interface MailConstraintTarget { account?: string }
+
 export type LocalExecutionConstraintEffect = 'forbid' | 'ask';
 
 export interface LocalExecutionConstraint {
@@ -54,6 +58,7 @@ export interface LocalExecutionConstraint {
   effect: LocalExecutionConstraintEffect;
   sourceText: string;
   sourceMessageId?: string;
+  mailTarget?: MailConstraintTarget;
   createdAt: string;
   revokedAt?: string;
 }
@@ -65,6 +70,7 @@ export interface LocalExecutionConstraintInput {
   effect: LocalExecutionConstraintEffect;
   sourceText: string;
   sourceMessageId?: string;
+  mailTarget?: MailConstraintTarget;
   createdAt?: string;
 }
 

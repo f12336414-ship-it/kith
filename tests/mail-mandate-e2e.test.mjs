@@ -48,7 +48,7 @@ test('paired Web mandate → scheduled task → MCP → SMTP receipt; live owner
       return {text:'Synthetic run complete',stopReason:'end_turn',toolCalls:1,durationMs:1};
     },cancel:async()=>{},close:async()=>{}})}
   });
-  const sessions=new WebSessions(ws,path.join(ws,'sessions')),web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),[createMailMandateRoutes({store:s.mailMandates,actions:s.actions,senderIdentity:k=>email.senderIdentity(k),scopeAvailable:x=>x==='main'}),createChatTaskRoutes({tasks,chat:{},approvals:gate})],bus,{port:0,sessions,getHealthStatus:()=>({online:true})});
+  const sessions=new WebSessions(ws,path.join(ws,'sessions')),web=new WebChannel(fileURLToPath(new URL('../web/',import.meta.url)),[createMailMandateRoutes({store:s.mailMandates,actions:s.actions,localConstraints:s.localConstraints,senderIdentity:k=>email.senderIdentity(k),scopeAvailable:x=>x==='main'}),createChatTaskRoutes({tasks,chat:{},approvals:gate})],bus,{port:0,sessions,getHealthStatus:()=>({online:true})});
   let cookie;
   try {
     await web.start();const origin='http://127.0.0.1:'+web.getPort();

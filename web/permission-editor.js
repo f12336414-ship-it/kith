@@ -46,9 +46,9 @@ export function change(policy, target, field, key, value) {
 export function ruleCard(key, spec, effective, override, highlight) {
   const { decision, source, notification, notificationSource, choices } = effective;
   if (key === 'mail') {
-    const active = override.rules?.mail ?? '';
-    return `<article class="perm-row" data-key="mail"><div><strong>发邮件的旧策略上限</strong><p>请在“设置 → 邮件委托”授予可自动执行的业务范围。这里不能签发委托，“全部放行”也不能代替它。</p></div>
-      <label>旧规则限制<select data-field="rules" data-rule="mail">${option('', '继承', active)}${active === 'allow' ? option('allow', '旧允许（不授予权利）', active) : ''}${option('ask', '每次确认', active)}${option('deny', '禁止', active)}</select></label></article>`;
+    const active = override.notifications?.mail ?? '';
+    return `<article class="perm-row" data-key="mail"><div><strong>邮件审批提醒</strong><p>执行权限在“设置 → 邮件委托”管理；此处只选择未通过业务委托自动执行时的提醒方式。</p></div>
+      <label>通知方式<select data-field="notifications" data-rule="mail">${option('', '继承 · ' + names[notification], active)}${['push','inbox','digest'].map(v => option(v, names[v], active)).join('')}</select></label></article>`;
   }
   const selector = (field, options, result, label, from) => {
     const conditional = field === 'rules' && effective.conditional;

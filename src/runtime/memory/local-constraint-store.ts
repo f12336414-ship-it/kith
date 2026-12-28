@@ -21,13 +21,14 @@ export class InMemoryLocalConstraintRepo implements LocalExecutionConstraintRepo
 
     if (input.sourceMessageId) {
       const same = [...this.rows.values()].find(r => r.sourceMessageId === input.sourceMessageId && r.scopeKey === scopeKey
-        && r.actionKey === actionKey && r.effect === effect);
+        && r.actionKey === actionKey && r.effect === effect && JSON.stringify(r.mailTarget) === JSON.stringify(input.mailTarget));
       if (same) return { ...same };
     }
     if (!input.id) {
       for (const existing of this.rows.values()) {
         if (!existing.revokedAt && existing.scopeKey === scopeKey && existing.actionKey === actionKey
-            && existing.effect === effect && existing.sourceText === sourceText) {
+            && existing.effect === effect && existing.sourceText === sourceText
+            && JSON.stringify(existing.mailTarget) === JSON.stringify(input.mailTarget)) {
           return { ...existing };
         }
       }
@@ -39,6 +40,7 @@ export class InMemoryLocalConstraintRepo implements LocalExecutionConstraintRepo
     const record: LocalExecutionConstraint = {
       id, scopeKey, actionKey, effect: finalEffect, sourceText, createdAt: prev?.createdAt ?? createdAt,
       ...(input.sourceMessageId ? { sourceMessageId: input.sourceMessageId } : {}),
+      ...(input.mailTarget ? { mailTarget: { ...input.mailTarget } } : {}),
     };
     this.rows.set(id, record);
     return { ...record };
