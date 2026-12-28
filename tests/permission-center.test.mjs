@@ -302,7 +302,7 @@ test('Permission editor drops empty overrides, escapes untrusted summaries and h
   const prompt={title:injection,id:'appr_test',taskId:'t',explanation:{...target,...effective,label:injection,impact:injection}};
   const cards=approvalCards([prompt]);
   assert.doesNotMatch(cards,/data-grant|<img/);
-  assert.match(cards,/修改对应规则/);
+  assert.match(cards,/查看高级规则/);
   assert.match(approvalCards([{...prompt,explanation:{...prompt.explanation,reusable:true}}]),/data-grant/);
   const event={...target,...effective,taskId:'t',time:new Date().toISOString(),rules:['unlock'],rule:'unlock',
     before:effective,after:effective,reason:injection};

@@ -538,13 +538,14 @@ test('P1 #10: Authenticated Local Constraints Web API enforces loopback/Origin/a
   const preview = review.preview(DEFAULT_APPROVALS, { scopeId: 'main' }, DEFAULT_APPROVALS);
   assert.ok(preview && typeof preview.total.reviewed === 'number');
 
-  // 6. Verify static Web UI exposes the Local Constraints tab & revoke wiring cleanly.
+  // 6. The memory library links to the single permissions editor; it cannot revoke itself.
   const indexHtml = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
   const memoryViewJs = fs.readFileSync(path.join(WEB_DIR, 'memory-view.js'), 'utf8');
   const memoryLibraryJs = fs.readFileSync(path.join(WEB_DIR, 'memory-library.js'), 'utf8');
-  assert.ok(indexHtml.includes('data-library="constraints"') && indexHtml.includes('id="mem-constraints-count"'));
-  assert.ok(memoryViewJs.includes("api('/api/memory/local-constraints')"));
-  assert.ok(memoryLibraryJs.includes('data-revoke-constraint') && memoryLibraryJs.includes('/api/memory/local-constraints/') && memoryLibraryJs.includes('/revoke') && memoryLibraryJs.includes('>撤销<'));
+  const restrictionsJs = fs.readFileSync(path.join(WEB_DIR, 'permission-restrictions.js'), 'utf8');
+  assert.ok(indexHtml.includes('id="mem-open-restrictions"') && memoryViewJs.includes('openRestrictions'));
+  assert.ok(!memoryLibraryJs.includes('/api/memory/local-constraints/'));
+  assert.ok(restrictionsJs.includes('data-lift') && restrictionsJs.includes('/api/memory/local-constraints') && restrictionsJs.includes('/revoke'));
 });
 
 test('CLI symlink guard: scripts/check-architecture.mjs executes cleanly when invoked through a symlink', (t) => {

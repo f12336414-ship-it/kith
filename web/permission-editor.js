@@ -47,7 +47,7 @@ export function ruleCard(key, spec, effective, override, highlight) {
   const { decision, source, notification, notificationSource, choices } = effective;
   if (key === 'mail') {
     const active = override.notifications?.mail ?? '';
-    return `<article class="perm-row" data-key="mail"><div><strong>邮件审批提醒</strong><p>执行权限在“设置 → 邮件委托”管理；此处只选择未通过业务委托自动执行时的提醒方式。</p></div>
+    return `<article class="perm-row" data-key="mail"><div><strong>邮件审批提醒</strong><p>执行权限在权限中心的“业务委托 / 暂停与限制”管理；此处只选择未通过业务委托自动执行时的提醒方式。</p></div>
       <label>通知方式<select data-field="notifications" data-rule="mail">${option('', '继承 · ' + names[notification], active)}${['push','inbox','digest'].map(v => option(v, names[v], active)).join('')}</select></label></article>`;
   }
   const selector = (field, options, result, label, from) => {

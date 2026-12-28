@@ -77,6 +77,12 @@ test('邮件未知结果只可由配对用户凭依据核验，不触发重发�
   assert.equal((await h.send(p,{...e,scopeId:'ws:other'})).status,400);
   assert.equal((await h.send(p,{...e,evidence:' '})).status,400);
   assert.equal((await h.send(p,e)).status,200);
+  assert.equal((await h.call(base,undefined,h.token)).status,403);
+  const {receipts}=await(await h.send(base)).json();
+  assert.equal(receipts.find(r=>r.id==='uncertain-mail').status,'confirmed');
+  assert.equal(receipts.find(r=>r.id==='uncertain-mail').evidenceSource,'user_reconcile');
+  for(const forbidden of ['contentHash','targetHint','title','note','externalId','externalUrl','bcc','text'])
+    assert.equal(Object.hasOwn(receipts[0],forbidden),false);
   const row=h.store.actions.getById('uncertain-mail');assert.equal(row.evidenceSource,'user_reconcile');
   assert.equal(row.status,'confirmed');assert.equal(h.issuedTasks.length,0);
   assert.equal((await h.send(p,{...e,status:'failed_safe'})).status,409);

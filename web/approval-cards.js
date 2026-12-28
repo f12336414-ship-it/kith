@@ -6,7 +6,7 @@ export function approvalCards(approvals) {
     const target = detail && [detail.scopeId, detail.platform, detail.account].filter(Boolean).join(' / ');
     const why = detail ? `<div class="perm-why"><b>${escapeHtml(target)} · ${escapeHtml(detail.label)}</b>
       <span>${escapeHtml(detail.source)}要求确认 · ${escapeHtml(detail.impact)}</span>
-      <button type="button" data-rule-link="${escapeHtml(a.id)}">修改对应规则</button></div>` : '';
+      <button type="button" data-rule-link="${escapeHtml(a.id)}">${detail.rule === 'mail' ? '查看执行限制' : '查看高级规则'}</button></div>` : '';
     const review = detail?.mailReview;
     const terms = review ? '<div class="perm-why"><b>本次依据：邮件委托 ' + escapeHtml(review.id) + ' · v' + escapeHtml(String(review.version)) + '</b>'
       + (review.softCriteria.length ? '<div>逐条人工核对（不会自动判断）：</div><ul>' + review.softCriteria.map(c => '<li>' + escapeHtml(c) + '</li>').join('') + '</ul>' : '') + '</div>' : '';

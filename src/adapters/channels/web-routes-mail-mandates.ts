@@ -52,7 +52,13 @@ export function createMailMandateRoutes(d: MailMandateManagementDeps): WebRouteM
           .filter(row => row.actionType === 'send' && row.taskId)
           .map(({ id, taskId, scopeId, account, targetHint, title, updatedAt }) => ({ id, taskId, scopeId, account, targetHint, title, updatedAt }));
         const restrictions = d.localConstraints.listActive().filter(row => row.actionKey === 'mail');
-        sendJson(200, { mandates: d.store.list(), unresolved, restrictions });
+        // Owner-only, bounded execution receipts. Do not expose content hashes, subjects,
+        // recipients, provider identifiers, notes, credentials or transport details.
+        const receipts = d.actions.listRecent({ platform: 'email', limit: 100 })
+          .filter(row => row.actionType === 'send' && row.taskId)
+          .map(({ id, taskId, scopeId, account, status, dispatchPhase, evidenceSource, updatedAt }) =>
+            ({ id, taskId, scopeId, account, status, dispatchPhase, evidenceSource, updatedAt }));
+        sendJson(200, { mandates: d.store.list(), unresolved, restrictions, receipts });
         return true;
       }
       if (p === BASE + '/restrictions' && method === 'POST') {

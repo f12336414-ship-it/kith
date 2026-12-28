@@ -109,8 +109,6 @@
 .mem-tag.mem-warn { color: var(--warn); background: color-mix(in srgb,var(--warn) 11%,transparent); }
 .mem-tag.mem-danger { color: var(--danger); background: color-mix(in srgb,var(--danger) 12%,transparent); }
 .mem-tag.mem-muted { color: var(--text-muted); background: var(--bg-muted); }
-.mem-constraint { display: flex; align-items: center; gap: 12px; padding: 15px 2px; }
-.mem-constraint [data-revoke-constraint]:hover { color: var(--danger); }
 .mem-caret { width: 7px; height: 7px; margin: 0 5px; color: var(--text-muted); transform: rotate(45deg); border: solid currentColor; border-width: 1.5px 1.5px 0 0; }
 .mem-lesson[open] .mem-caret { transform: rotate(135deg); }
 .mem-lesson-body { margin: -2px 18px 16px 66px; color: var(--text-muted); font-size: 13px; line-height: 1.8; }

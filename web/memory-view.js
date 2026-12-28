@@ -85,7 +85,7 @@ function resultRow(item,index,query) {
   </${tag}>`;
 }
 
-export function initMemoryView({ api, workBody, showToast, openPreview }) {
+export function initMemoryView({ api, workBody, showToast, openPreview, openRestrictions }) {
   const view = $('view-memory'), modal = $('mem-dialog'), results = $('mem-results');
   const search = $('mem-search-form'), query = $('mem-query'), forget = $('mem-forget-form');
   const note = $('mem-dialog-note');
@@ -93,6 +93,7 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
   let timelineCursor = null, timelineCount = 0;
   const docs = initDocuments({api,workBody,showToast,refresh});
   const library = initLibrary({api,refresh,showToast,openPreview});
+  $('mem-open-restrictions')?.addEventListener('click',()=>openRestrictions?.());
 
   async function paint() {
     if (!snapshot) return;
@@ -141,15 +142,13 @@ export function initMemoryView({ api, workBody, showToast, openPreview }) {
   async function refresh() {
     if (!view.classList.contains('active')) return;
     const ticket = ++version;
-    const [data, health, constraintsRes] = await Promise.all([
+    const [data, health] = await Promise.all([
       api('/api/memory'),
       api('/api/memory/v2/health').catch(err => (err?.status === 503 ? null : { offline: true, error: err?.message })),
-      api('/api/memory/local-constraints').catch(() => ({ constraints: [] })),
     ]);
     if (version !== ticket) return;
     v2Health = health;
-    const localConstraints = Array.isArray(constraintsRes?.constraints) ? constraintsRes.constraints : [];
-    snapshot = {...data, lessons:data.lessons.filter(item=>!item.supersededBy), localConstraints};
+    snapshot = {...data, lessons:data.lessons.filter(item=>!item.supersededBy)};
     await paint();
   }
   function report(text, warning = false) {

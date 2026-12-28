@@ -1,18 +1,17 @@
-import { approvalCards, bindApprovalCards } from './approval-cards.js';
 import { escapeHtml as esc } from './markdown.js';
-import { option, current, change, ruleCard, reviewRows, allowAllSummary } from './permission-editor.js';
+import { option, current, change, ruleCard, allowAllSummary } from './permission-editor.js';
 
 const url = '/api/approval-policy';
-const historyTab = '决策记录';
 const allowAllTab = '全部放行';
 const asTarget = ({ scopeId = '', platform, account } = {}) => ({ scopeId, platform, account });
 const platforms = ['cnblogs', 'csdn', 'juejin', 'x', 'douyin', 'email', 'huggingface'];
 const labels = { cnblogs: '博客园', csdn: 'CSDN', juejin: '掘金', x: 'X', douyin: '抖音', email: '邮件', huggingface: 'Hugging Face' };
 
-export async function renderApprovalSettings(root, { api, showToast, emails = [], focus }) {
+export async function renderAdvancedSecurity(root, { api, showToast, emails = [], focus }) {
   root.innerHTML = '<div class="field-hint" role="status">正在读取权限策略…</div>';
   try {
     const [data, { workstreams }] = await Promise.all([api(url), api('/api/workstreams')]);
+    if (!root.isConnected) return;
     const { rules } = data;
     let saved = data.policy;
     let draft = structuredClone(saved), undo;
@@ -24,18 +23,18 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
     }
     let target = asTarget(focus);
     let selected = focus?.rule;
-    const groups = [...new Set(Object.values(rules).map(r => r.group)), historyTab];
+    const groups = [...new Set(Object.values(rules).map(r => r.group))];
     let group = saved.allowAll ? allowAllTab : (rules[selected]?.group || groups[0]);
-    let pageSize = 25;
-    let preview, generation = 0, pending = [];
+    let preview, generation = 0;
+    if (focus?.suggest && selected && selected !== 'mail' && rules[selected]?.choices.includes('allow') && !saved.allowAll) change(draft,target,'rules',selected,'allow');
     root.innerHTML = `<form class="permission-center">
-      <div data-pending hidden></div>
+      <article class="perm-callout perm-safety"><strong>高级安全设置 · 兼容尚未迁移的工具</strong><p>命令、文件、工作区、网络、沙箱、发布及其他底层动作仍受这些原有策略约束。系统强制保护始终存在。受控邮件的执行权只在业务委托和限制中管理；此页仅保留其审批提醒设置。</p></article>
       <div class="perm-mode" role="group" aria-label="权限模式">
         <button type="button" data-mode="custom" aria-pressed="false">
           <strong>按规则细分</strong><span>按范围、平台和账号分别控制审批与通知</span>
         </button>
         <button type="button" data-mode="allowAll" aria-pressed="false">
-          <strong>全部允许放行</strong><span>未迁移工具依旧策略放行；受控邮件除外</span>
+          <strong>全部允许放行（高级风险）</strong><span>旧工具自动执行；不授予邮件执行权</span>
         </button>
       </div>
       <div class="perm-filter">
@@ -65,28 +64,6 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
 
     function paint() {
       const { effective, total, targets } = preview;
-      const inbox = $('[data-pending]');
-      inbox.hidden = !pending.length;
-      inbox.innerHTML = '<strong>待我审批 · 全部范围</strong>' + approvalCards(pending);
-      if (dirty()) inbox.querySelectorAll('[data-grant] option[value="scope"]').forEach(el => el.disabled = true);
-      bindApprovalCards(inbox, pending, { api, showToast, async onResolved(grant) {
-        if (grant === 'scope') {
-          undo = saved;
-          saved = (await api(url)).policy;
-          draft = structuredClone(saved);
-        }
-        await refresh();
-      }, locate(detail) {
-        if (draft.allowAll) {
-          group = allowAllTab;
-          void refresh();
-          return;
-        }
-        target = asTarget(detail);
-        selected = detail.rule;
-        group = rules[selected].group;
-        void refresh();
-      } });
       const allowAll = Boolean(draft.allowAll);
       $('[data-mode="allowAll"]').setAttribute('aria-pressed', String(allowAll));
       $('[data-mode="custom"]').setAttribute('aria-pressed', String(!allowAll));
@@ -110,13 +87,10 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
         ? '仅展示能识别目标的操作。请使用台账中的账号标识，含 @ 的账号需保留 @。'
         : '账号优先于平台、工位和全局设置。仅留待办也会暂停，汇总提醒每 5 分钟合并未处理项。';
       const available = Object.entries(rules).filter(([key]) => effective[key].visible);
-      const tabs = allowAll ? [allowAllTab, historyTab] : groups.filter(g => g === historyTab || available.some(([,r]) => r.group === g));
+      const tabs = allowAll ? [allowAllTab] : groups.filter(g => available.some(([,r]) => r.group === g));
       if (!tabs.includes(group)) group = tabs[0];
-      $('.perm-tabs').innerHTML = tabs.map(g => `<button type="button" data-tab="${esc(g)}" aria-pressed="${group === g}">${esc(g)}${g === historyTab ? ' · ' + preview.rows.length : ''}</button>`).join('');
-      if (group === historyTab) {
-        $('[data-body]').innerHTML = `<div class="perm-tip"><p>显示当前范围的近期决策。历史估算仅供参考，不参与授权建议。</p>
-          <button type="button" class="btn btn-sm" data-reload>刷新</button></div>` + reviewRows(preview,rules,scopes,pageSize,allowAll);
-      } else if (allowAll) {
+      $('.perm-tabs').innerHTML = tabs.map(g => `<button type="button" data-tab="${esc(g)}" aria-pressed="${group === g}">${esc(g)}</button>`).join('');
+      if (allowAll) {
         $('[data-body]').innerHTML = allowAllSummary(Boolean(saved.allowAll));
       } else {
         const specific = current(draft, target);
@@ -142,10 +116,9 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
       reset.disabled = !dirty();
       status.textContent = '正在回放…';
       try {
-        const [result, inbox] = await Promise.all([api(url + '/preview', { method: 'POST',
-          body: JSON.stringify({ policy: draft, selection: target, previous: saved }) }), api('/api/approvals')]);
-        if (seq !== generation) return;
-        pending = inbox.approvals;
+        const result = await api(url + '/preview', { method: 'POST',
+          body: JSON.stringify({ policy: draft, selection: target, previous: saved }) });
+        if (seq !== generation || !root.isConnected) return;
         preview = result;
         $('[data-body]').inert = false;
         form.setAttribute('aria-busy', 'false');
@@ -165,12 +138,11 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
       else if (el === account) target.account = account.value.trim().toLowerCase() || undefined;
       else if (el.dataset.rule && form.getAttribute('aria-busy') !== 'true') change(draft, target, el.dataset.field, el.dataset.rule, el.value);
       else return;
-      pageSize = 25;
       void refresh();
     };
     form.onclick = e => {
       const btn = e.target.closest('button[type=button]');
-      if (!btn || !preview || btn.closest('[data-pending]')) return;
+      if (!btn || !preview) return;
       const fields = btn.dataset;
       if ('mode' in fields) {
         if (form.getAttribute('aria-busy') === 'true') return;
@@ -185,27 +157,18 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
           group = groups[0];
         }
         selected = undefined;
-        pageSize = 25;
-        void refresh();
+          void refresh();
         return;
       }
-      if ('tab' in fields || 'more' in fields) {
+      if ('tab' in fields) {
         if (form.getAttribute('aria-busy') === 'true') return;
-        if (fields.tab) group = fields.tab;
-        else pageSize += 25;
+        group = fields.tab;
         selected = undefined;
         paint();
         return;
       }
       if ('reset' in fields) draft = structuredClone(saved);
       if ('undo' in fields) draft = structuredClone(undo);
-      if ('suggest' in fields || 'locate' in fields) {
-        const item = 'suggest' in fields ? preview.suggestions[fields.suggest] : preview.rows[fields.locate];
-        selected = item.rule;
-        group = rules[selected].group;
-        target = asTarget(item.target || item);
-        if ('suggest' in fields) change(draft, target, 'rules', selected, 'allow');
-      }
       void refresh();
     };
     form.onsubmit = async e => {
@@ -213,7 +176,7 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
       if (save.disabled) return;
       if (preview.total.expanded && !window.confirm('历史回放中有 ' + preview.total.expanded + ' 条操作会新增自动执行。确认保存这些规则？')) return;
       else if (!preview.total.expanded && !saved.allowAll && draft.allowAll &&
-        !window.confirm('开启「全部允许放行」后，除系统保护红线外，所有可授权操作将自动执行且不再弹窗确认。确认保存？')) return;
+        !window.confirm('开启「全部允许放行」后，除受控邮件、显式禁令与系统保护红线外，尚未迁移且可自动放行的工具操作可能不再逐次确认。确认保存？')) return;
       form.inert = true;
       save.disabled = true;
       try {
@@ -229,6 +192,7 @@ export async function renderApprovalSettings(root, { api, showToast, emails = []
       } finally { form.inert = false; }
     };
     await refresh();
+    return {isDirty:dirty};
   } catch (error) {
     root.textContent = '读取权限策略失败。' + error.message;
   }

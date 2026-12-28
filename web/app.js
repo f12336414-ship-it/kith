@@ -566,7 +566,7 @@ async function refreshHistory() {
   if (scroller && msgs.length > 0) scroller.scrollTop = scroller.scrollHeight;
 }
 
-const memory = initMemoryView({ api, workBody, showToast, openPreview });
+const memory = initMemoryView({ api, workBody, showToast, openPreview, openRestrictions:()=>openSettings('approvals',{tab:'restrictions'}) });
 const refreshMemory = memory.refresh;
 const { refreshActivity: refreshOps, updateUsage } = initGrowthView({
   api, showToast, refreshMemory, refreshStatus,
@@ -585,7 +585,7 @@ const settingsModal = initSettingsModal(api, refreshStatus, showToast, (rec) => 
   if ($('settings-dialog').open) $('settings-dialog').close();
   void refreshApprovals();
   loginModal.openRequest(rec);
-});
+}, refreshApprovals);
 const openWorkInChat = async (ws) => {
   switchView('chat');
   await switchChatScope(`ws:${ws.slug}`);
@@ -614,14 +614,8 @@ const inspectorPane = initWorkInspectorPane({
     else loginModal.openQuickStart(platform || ws.platforms?.[0] || '');
   },
   onOpenLiveBrowser: (ws) => loginModal.openLiveBrowser(ws?.slug),
-  onOpenApprovals: async () => {
-    await refreshApprovals();
-    const bar = $('approvals-bar');
-    if (bar && !bar.classList.contains('hidden')) {
-      bar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    } else {
-      showToast('当前没有待处理的顶部审批项');
-    }
+  onOpenApprovals: () => {
+    openSettings('approvals',{tab:'pending'});
   },
 });
 const workView = initWorkView({

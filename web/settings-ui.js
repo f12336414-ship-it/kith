@@ -1,5 +1,4 @@
-import { renderMailMandates } from './mail-mandates.js';
-import { renderApprovalSettings } from './approval-settings.js';
+import { renderPermissionCenter } from './permission-center.js';
 import { renderModelSettings } from './model-settings.js';
 import { renderEmailsPane } from './email-settings.js';
 import { ICONS } from './icons.js';
@@ -89,7 +88,7 @@ function makeBusyRunner(showToast) {
   };
 }
 
-export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin) {
+export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin, onPermissionsChanged) {
   const root = document.getElementById('settings-root');
   if (!root) return { render: async () => {} };
   const withBusyButton = makeBusyRunner(showToast);
@@ -101,8 +100,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     { id: 'emails', label: '邮箱绑定', icon: 'mail', title: '多邮箱绑定与直接收发', desc: '可绑定多个常用/企业邮箱（IMAP/SMTP），授权码仅保存在本机 secrets.env；绑定后 Kith 可直接查收、检索与发送邮件' },
     { id: 'secrets', label: '密钥管理', icon: 'key', title: '密钥管理', desc: '所有密钥仅保存在本机 0600 权限文件 secrets.env 中，不进入 Git 与记忆库' },
     { id: 'mcps', label: '工具与插件', icon: 'plug', title: '已安装工具、插件与 MCP', desc: '统一查看本机已装 CLI 工具（如 rclone）、工作区工具/技能与外部 MCP，持久化自动复用' },
-    { id: 'mailMandates', label: '邮件委托', icon: 'mail', title: '授权 Kith 代发邮件', desc: '查看、签发或撤销按发件账号、具体目标、时间和数量限制的邮件委托。' },
-    { id: 'approvals', label: '权限中心', icon: 'shield', title: '统一权限中心', desc: '选择哪些操作需要确认，以及怎样提醒你。主对话只读限制始终有效。' },
+    { id: 'approvals', label: '权限中心', icon: 'shield', title: '统一权限中心', desc: '长期授权、待确认、限制与回执集中管理。系统保护始终有效。' },
     { id: 'sandbox', label: '沙箱与观测', icon: 'shield', title: '沙箱、推送与观测', desc: '管理本地 Langfuse 链路追踪、WSL2 Docker 隔离沙箱与 IM 主动通知' },
     { id: 'health', label: '外观与体检', icon: 'activity', title: '外观主题与系统体检', desc: '切换界面明暗主题、运行全方位健康检查与工作区备份归档' },
   ];
@@ -111,6 +109,8 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
   let lastDoctor = null;
   let focusModel;
   let cachedState = null;
+  let permissionCenter;
+  let renderVersion = 0;
   let sitesVerifiedOnOpen = false;
 
   window.addEventListener('storage', (e) => {
@@ -144,6 +144,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     root.querySelectorAll('.settings-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (activeSection === btn.dataset.sec) return;
+        if (activeSection === 'approvals' && permissionCenter?.canLeave() === false) return;
         activeSection = btn.dataset.sec;
         paint(true);
       });
@@ -191,9 +192,8 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
         },
       });
     }
-    if (activeSection === 'mailMandates') void renderMailMandates(contentEl, { api, emails, workstreams });
     if (activeSection === 'approvals') {
-      void renderApprovalSettings(contentEl, { api, showToast, emails: cachedState.emails, focus: focusModel });
+      permissionCenter = renderPermissionCenter(contentEl, { api, showToast, emails, workstreams, focus: focusModel, onResolved: onPermissionsChanged });
       focusModel = undefined;
     }
     if (activeSection === 'sandbox') renderSandboxPane(contentEl, settings, secrets);
@@ -204,6 +204,9 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
   }
 
   async function render(initialSection, modelFocus) {
+    if (activeSection === 'approvals' && permissionCenter && !permissionCenter.canLeave()) return;
+    const seq = ++renderVersion;
+    if (initialSection === 'mailMandates') initialSection = 'approvals';
     focusModel = modelFocus;
     if (typeof initialSection === 'string' && SECTIONS.some((s) => s.id === initialSection)) {
       activeSection = initialSection;
@@ -220,6 +223,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       api('/api/login-requests').catch(() => ({ requests: [] })),
       api('/api/workstreams').catch(() => ({ workstreams: [] })),
     ]);
+    if (seq !== renderVersion) return;
     cachedState = {
       settings,
       secrets,
@@ -577,6 +581,6 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
 
   return {
     render,
-    refreshIfOpen: () => { if (document.getElementById('settings-dialog')?.open) void render(); },
+    refreshIfOpen: () => { if (document.getElementById('settings-dialog')?.open) { if (activeSection === 'approvals') permissionCenter?.refresh(); else void render(); } },
   };
 }

@@ -12,9 +12,10 @@ import {createLocalConstraintRoutes} from '../dist/adapters/channels/web-routes-
 import {LocalConstraintStore} from '../dist/runtime/memory/local-constraint-store.js';
 import {SettingsStore} from '../dist/adapters/config/settings-store.js';
 import {createAuthSettingsRoutes} from '../dist/adapters/channels/web-routes-auth-settings.js';
+import {PermissionReview} from '../dist/runtime/permissions/permission-review.js';
 import {EventBus} from '../dist/kernel/event-bus.js';
 
-export async function fixture(t) {
+export async function fixture(t,{browser=false}={}) {
   let now=Date.now();
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'kith-mail-ui-')), store=createSqliteStorage(path.join(root,'state.sqlite'),root);
   const bound={id:'office',email:'Owner@example.test'}, sessions=new WebSessions(root,path.join(root,'sessions'));
@@ -23,18 +24,19 @@ export async function fixture(t) {
   const local=new LocalConstraintStore(store.localConstraints,{listKnownWorkstreams:()=>workstreams}), issuedTasks=[], chatTurns=[], resolutions=[];
   const settings=new SettingsStore(root);
   const auth={setSecret:async()=>{},removeSecret:async()=>{},listMaskedSecrets:()=>[]};
-  const policyRoutes=createAuthSettingsRoutes({settings,auth});
-  const pending={id:'wait',toolName:'kith_send_email',status:'pending',rawInputJson:JSON.stringify({bcc:['private@example.test'],text:'private draft'}),explanation:{rule:'mail'}};
-  const routes=[{name:'legacy-policy',handle:c=>(c.url.pathname==='/api/approval-policy'||(c.url.pathname.startsWith('/api/secrets')&&c.method!=='GET'))?policyRoutes.handle(c):Promise.resolve(false)},createMailMandateRoutes({store:store.mailMandates,actions:store.actions,localConstraints:store.localConstraints,now:()=>now,
+  const review=new PermissionReview(store,root);
+  const policyRoutes=createAuthSettingsRoutes({settings,auth,previewPolicy:(...args)=>review.preview(...args)});
+  const pending={id:'wait',toolName:'kith_send_email',status:'pending',rawInputJson:JSON.stringify({account:'Owner@example.test',to:['ok@example.test'],bcc:['private@example.test'],text:'private draft'}),explanation:{rule:'mail',scopeId:'main',platform:'email',account:'Owner@example.test',label:'发送邮件',reusable:false,source:'业务委托逐封确认',impact:'外部发信',mailReview:{id:'synthetic-terms',version:1,softCriteria:['检查内容']}}};
+  const routes=[{name:'legacy-policy',handle:c=>(c.url.pathname.startsWith('/api/approval-policy')||(c.url.pathname.startsWith('/api/secrets')&&c.method!=='GET'))?policyRoutes.handle(c):Promise.resolve(false)},createMailMandateRoutes({store:store.mailMandates,actions:store.actions,localConstraints:store.localConstraints,now:()=>now,
     senderIdentity:()=>bound,scopeAvailable:s=>s==='main'||workstreams.some(w=>'ws:'+w.slug===s)}),
     createLocalConstraintRoutes({localConstraints:local}),createChatTaskRoutes({
       chat:{listScopes:()=>[{scopeId:'main'},...workstreams.map(w=>({scopeId:'ws:'+w.slug}))],sendMessage:async(text,o)=>{chatTurns.push(o);if(o.ownerInput)local.captureFromVerifiedUserTurn(text,{scopeId:o.scopeId,sourceMessageId:o.requestId});
         return {messageId:o.requestId};}},
       tasks:{dispatchTask:i=>{issuedTasks.push(i);return {task:{id:'synthetic-task-'+issuedTasks.length},deduplicated:false};}},
-      approvals:{listPending:()=>[pending],resolve:async(...r)=>{resolutions.push(r);return {...pending,status:r[1]};}}
+      approvals:{listPending:()=>browser&&resolutions.length?[]:[pending],resolve:async(...r)=>{resolutions.push(r);return {...pending,status:r[1]};}}
     }),{name:'synthetic-settings-data',async handle(c){
       const data={'/api/settings':{settings:{}},'/api/secrets':{secrets:[]},'/api/mcps':{servers:[]},'/api/tools':{},
-        '/api/emails':{accounts:[bound],presets:[]},'/api/workstreams':{workstreams:[]}};
+        '/api/emails':{accounts:[bound],presets:[]},'/api/workstreams':{workstreams}};
       if(c.method!=='GET'||!Object.hasOwn(data,c.url.pathname))return false;
       c.sendJson(200,data[c.url.pathname]);return true;
     }}];
