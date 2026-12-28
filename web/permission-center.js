@@ -1,19 +1,21 @@
+import {escapeHtml as esc} from './markdown.js';
 import {approvalCards,bindApprovalCards} from './approval-cards.js';
 import {renderAdvancedSecurity} from './approval-settings.js';
 import {renderMailMandates} from './mail-mandates.js';
 import {renderRestrictions} from './permission-restrictions.js';
 import {renderPermissionRecords} from './permission-records.js';
 
-export function renderPermissionCenter(root,{api,showToast,emails=[],workstreams=[],focus,onResolved}) {
+export function renderPermissionCenter(root,{api,showToast,emails=[],workstreams=[],emailsError,workstreamsError,focus,onResolved}) {
   const tabs=[['mandates','业务委托'],['pending','待我确认'],['restrictions','暂停与限制'],['records','执行与审计'],['advanced','高级安全设置']];
   root.innerHTML=`<section class="permission-center">
     <div class="perm-overview"><strong>我的授权，我决定</strong><p>长期委托、单次确认和明确禁令分开管理。授权只在实际可验证的范围内生效。</p></div>
     <nav class="perm-main-tabs" aria-label="权限中心分类">${tabs.map(([id,label])=>`<button type="button" data-perm-tab="${id}" aria-pressed="false">${label}</button>`).join('')}</nav>
+    ${emailsError||workstreamsError?`<p role="alert">部分配置未能读取：${esc([emailsError?'邮箱：'+emailsError:'',workstreamsError?'工位：'+workstreamsError:''].filter(Boolean).join('；'))}。请关闭并重新打开设置后重试；不会假装这些配置为空。</p>`:''}
     <div data-perm-body></div>
   </section>`;
   let selected, controller, mount;
   const body=root.querySelector('[data-perm-body]');
-  const options={api,showToast,emails,workstreams,openAdvanced:detail=>void select('advanced',detail)};
+  const options={api,showToast,emails,workstreams,emailsError,openAdvanced:detail=>void select('advanced',detail)};
   function canLeave(){
     return !controller?.isDirty?.()||confirm('高级安全设置有未保存的草稿。确定丢弃并离开？');
   }

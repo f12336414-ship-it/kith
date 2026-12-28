@@ -122,7 +122,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
 
   function paint(resetScroll = false) {
     if (!cachedState) return;
-    const { settings, secrets, servers, toolsSnapshot, emails, emailPresets, loginRequests, workstreams } = cachedState;
+    const { settings, secrets, servers, toolsSnapshot, emails, emailPresets, loginRequests, workstreams, emailsError, workstreamsError } = cachedState;
     const prevScrollTop = resetScroll ? 0 : (root.querySelector('#settings-pane')?.scrollTop ?? 0);
     const sysIsDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
     const themeChoice = getThemeChoice();
@@ -193,7 +193,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       });
     }
     if (activeSection === 'approvals') {
-      permissionCenter = renderPermissionCenter(contentEl, { api, showToast, emails, workstreams, focus: focusModel, onResolved: onPermissionsChanged });
+      permissionCenter = renderPermissionCenter(contentEl, { api, showToast, emails, workstreams, emailsError, workstreamsError, focus: focusModel, onResolved: onPermissionsChanged });
       focusModel = undefined;
     }
     if (activeSection === 'sandbox') renderSandboxPane(contentEl, settings, secrets);
@@ -219,9 +219,9 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       api('/api/secrets'),
       api('/api/mcps'),
       api('/api/tools').catch(() => null),
-      api('/api/emails').catch(() => ({ accounts: [], presets: [] })),
+      api('/api/emails').catch(error => ({ accounts: [], presets: [], error: error.message })),
       api('/api/login-requests').catch(() => ({ requests: [] })),
-      api('/api/workstreams').catch(() => ({ workstreams: [] })),
+      api('/api/workstreams').catch(error => ({ workstreams: [], error: error.message })),
     ]);
     if (seq !== renderVersion) return;
     cachedState = {
@@ -229,10 +229,10 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       secrets,
       servers,
       toolsSnapshot,
-      emails: emailRes.accounts || [],
+      emails: emailRes.accounts || [], emailsError: emailRes.error,
       emailPresets: emailRes.presets || [],
       loginRequests: loginRes.requests || [],
-      workstreams: wsRes.workstreams || [],
+      workstreams: wsRes.workstreams || [], workstreamsError: wsRes.error,
     };
     paint(false);
   }

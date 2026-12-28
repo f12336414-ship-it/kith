@@ -51,7 +51,7 @@ export async function renderAdvancedSecurity(root, { api, showToast, emails = []
         <div class="row-actions">
           <button type="submit" class="btn btn-primary" disabled>保存更改</button>
           <button type="button" data-reset class="btn" disabled>撤销草稿</button>
-          <button type="button" data-undo class="btn" hidden>恢复上次保存前的规则</button>
+          <button type="button" data-undo class="btn" hidden>恢复上次保存前的规则</button><button type="button" data-refresh-policy class="btn" hidden>重新读取当前策略</button>
           <span role="status" aria-live="polite"></span>
         </div>
       </div>
@@ -122,11 +122,14 @@ export async function renderAdvancedSecurity(root, { api, showToast, emails = []
         preview = result;
         $('[data-body]').inert = false;
         form.setAttribute('aria-busy', 'false');
+        $('[data-refresh-policy]').hidden = true;
         paint();
       } catch (error) {
         if (seq !== generation) return;
         status.textContent = error.message;
         $('[data-impact]').textContent = '预览未完成，无法保存。';
+        form.setAttribute('aria-busy', 'false');
+        $('[data-refresh-policy]').hidden = false;
       }
     }
 
@@ -142,8 +145,19 @@ export async function renderAdvancedSecurity(root, { api, showToast, emails = []
     };
     form.onclick = e => {
       const btn = e.target.closest('button[type=button]');
-      if (!btn || !preview) return;
+      if (!btn) return;
       const fields = btn.dataset;
+      if ('refreshPolicy' in fields) {
+        if (dirty() && !confirm('丢弃未保存的草稿并读取当前策略？')) return;
+        btn.disabled = true;
+        void api(url).then(data => {
+          if(!root.isConnected)return;
+          saved=data.policy;draft=structuredClone(saved);undo=undefined;
+          selected=undefined;return refresh();
+        }).catch(error=>{status.textContent=error.message;}).finally(()=>{btn.disabled=false;});
+        return;
+      }
+      if (!preview) return;
       if ('mode' in fields) {
         if (form.getAttribute('aria-busy') === 'true') return;
         const enable = fields.mode === 'allowAll';
@@ -188,7 +202,9 @@ export async function renderAdvancedSecurity(root, { api, showToast, emails = []
         await refresh();
       } catch (error) {
         status.textContent = error.message;
-        save.disabled = false;
+        // Re-preview before retrying a write; a stale 409 can never be submitted as-is.
+        save.disabled = true;
+        $('[data-refresh-policy]').hidden = false;
       } finally { form.inert = false; }
     };
     await refresh();

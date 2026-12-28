@@ -64,6 +64,20 @@ test('真实 Chromium：唯一权限中心的五个页面、审批、限制、�
   await page.getByRole('button',{name:'保存更改'}).click();
   await page.waitForFunction(()=>document.querySelector('.permission-center form button[type=submit]')?.disabled);
   assert.equal(h.settings.get().approvals.defaults.unverifiedShell,'deny');
+  // A different owner session changes another rule before this UI can save its draft.
+  const latest=h.settings.get().approvals;
+  h.settings.update({approvals:{...latest,defaults:{...latest.defaults,shellRead:'deny'}}});
+  await rule.selectOption('ask');
+  const reload=page.getByRole('button',{name:'重新读取当前策略'});
+  await reload.waitFor();
+  assert.ok(await page.getByRole('button',{name:'保存更改'}).isDisabled());
+  assert.equal(h.settings.get().approvals.defaults.unverifiedShell,'deny');
+  page.once('dialog',d=>d.accept());
+  await reload.click();
+  await reload.waitFor({state:'hidden'});
+  assert.equal(await rule.inputValue(),'deny');
+  assert.equal(h.settings.get().approvals.defaults.shellRead,'deny');
+
   await page.locator('[data-perm-tab=mandates]').click();
   await page.getByText('新建邮件委托',{exact:true}).click();
   const create=page.locator('[data-create]');

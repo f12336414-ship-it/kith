@@ -21,7 +21,7 @@ export function mailMandateSummary(s) {
   </dl>`;
 }
 
-export async function renderMailMandates(root, { api, emails = [], workstreams = [], openAdvanced = () => {} }) {
+export async function renderMailMandates(root, { api, emails = [], workstreams = [], emailsError, openAdvanced = () => {} }) {
   const scopes = mailScopes(workstreams);
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   root.innerHTML = `<article class="perm-callout"><strong>业务委托目前仅支持受控邮件</strong><p>这是长期委托，不是全权限。文件、浏览器、Shell、账号设置、其他外部发布仍遵守独立安全边界与高级规则，不能借邮件委托解锁。</p><button type="button" class="btn btn-sm" data-advanced-link>查看高级安全设置</button></article>
@@ -44,7 +44,7 @@ export async function renderMailMandates(root, { api, emails = [], workstreams =
       <fieldset><legend>执行日</legend>${days.map((d,i) => `<label><input type="checkbox" name="day" value="${i+1}" ${i<5?'checked':''}>周${d}</label>`).join(' ')}</fieldset>
       <label>可选任务准则（每行一条；填写后须逐封确认）<textarea name="criteria" maxlength="3600"></textarea></label>
       <button type="submit" class="btn"${emails.length ? '' : ' disabled'}>预览委托</button>
-      ${emails.length ? '' : '<p>先在“邮箱绑定”中添加自己的账号。</p>'}
+      ${emails.length ? '' : emailsError ? '<p>邮箱配置无法读取，暂不可新建委托。</p>' : '<p>先在“邮箱绑定”中添加自己的账号。</p>'}
     </form><div data-preview aria-live="polite"></div></details>
     <p data-status role="status"></p>`;
   root.querySelector('[data-advanced-link]').onclick = () => openAdvanced();

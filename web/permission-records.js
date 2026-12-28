@@ -4,6 +4,9 @@ import {postPermission} from './mail-mandates.js';
 
 function receiptState(row) {
   if(row.dispatchPhase==='sending')return '发送中，结果未确认';
+  const verified=['adapter','user_reconcile','verified_readonly'].includes(row.evidenceSource);
+  if(!verified&&['confirmed','failed_safe'].includes(row.status))return '历史台账标记 · 未记录核验证据';
+  if(row.status==='reserved'&&!row.dispatchPhase)return '历史台账预留 · 发送边界未记录';
   return ({reserved:'已预留，尚无发送回执',uncertain:'结果不明 · 待核验',confirmed:'已确认接收',failed_safe:'已确认未发出'})[row.status]||'未知状态';
 }
 function evidenceLabel(row) {

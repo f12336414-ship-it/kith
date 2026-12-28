@@ -97,9 +97,7 @@ export function initMemoryView({ api, workBody, showToast, openPreview, openRest
 
   async function paint() {
     if (!snapshot) return;
-    const localConstraintCount = Array.isArray(snapshot.localConstraints) ? snapshot.localConstraints.length : 0;
     let countsText = `${snapshot.projects.length+2} 份文档 · ${snapshot.lessons.length} 条经验 · ${snapshot.skills.length} 项技能`;
-    if (localConstraintCount > 0) countsText += ` · ${localConstraintCount} 条本地约束`;
     const countsEl = $('mem-counts');
     let tooltip = '';
     if (v2Health && !v2Health.offline && v2Health.enabled !== false && (v2Health.subsystems || v2Health.daemon)) {
