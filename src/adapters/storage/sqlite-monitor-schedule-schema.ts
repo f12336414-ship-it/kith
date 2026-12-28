@@ -2,9 +2,9 @@ import type { DatabaseSync } from 'node:sqlite';
 
 /** Applied inside the host schema migration transaction. Legacy interval schedules are unchanged. */
 export function applyMonitorLocalScheduleMigration(db: DatabaseSync): void {
-  db.exec(`ALTER TABLE monitor_plans ADD COLUMN schedule_local_time TEXT;
-           ALTER TABLE monitor_plans ADD COLUMN schedule_time_zone TEXT;
-           CREATE TRIGGER IF NOT EXISTS scheduled_occurrence_delete AFTER DELETE ON monitor_plans BEGIN
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('monitor_plans') WHERE name='schedule_local_time'").get()) db.exec('ALTER TABLE monitor_plans ADD COLUMN schedule_local_time TEXT');
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('monitor_plans') WHERE name='schedule_time_zone'").get()) db.exec('ALTER TABLE monitor_plans ADD COLUMN schedule_time_zone TEXT');
+  db.exec(`CREATE TRIGGER IF NOT EXISTS scheduled_occurrence_delete AFTER DELETE ON monitor_plans BEGIN
              UPDATE event_inbox SET status='failed',settlement_reason='schedule_cancelled',last_error='定时计划已删除',resolved_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
              WHERE source='scheduled_task' AND plan_id=OLD.id AND status='queued';
            END;

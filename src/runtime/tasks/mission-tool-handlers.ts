@@ -4,7 +4,7 @@ import type { InternalToolHandlers, ToolExecutionContext } from '../../contracts
 import type { TaskRecord } from '../../contracts/types.js';
 import type { MissionOrchestrator } from './mission-orchestrator.js';
 import type { MissionPromotionService } from './mission-promotion.js';
-import { isPathAllowedWithinRoots, resolveSafeSandboxWorkDir } from '../permissions/permission-paths.js';
+import { isPathAllowedWithinRoots, resolveSafeSandboxWorkDir, targetsManagedMemory } from '../permissions/permission-paths.js';
 
 export function resolveTaskSandboxMount(
   workspaceDir: string,
@@ -16,6 +16,7 @@ export function resolveTaskSandboxMount(
   if (task?.capabilityCeiling?.ephemeralWorker && !roots?.length) throw new Error('外包任务没有有效的沙箱工作目录权限');
   const fallback = roots?.find((r) => r.includes(`${path.sep}sandbox${path.sep}`)) ?? roots?.[0] ?? 'sandbox/tool-exec';
   const safeDir = resolveSafeSandboxWorkDir(workspaceDir, requestedDir, fallback);
+  if (targetsManagedMemory(safeDir,workspaceDir,workspaceDir,canonicalizePath,true)) throw new Error('禁止越界：沙箱目录别名不能挂载宿主记忆');
   if (roots?.length) {
     const matchedRoot = roots.find((root) =>
       isPathAllowedWithinRoots(safeDir, path.resolve(root), [root], workspaceDir, canonicalizePath),

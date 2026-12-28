@@ -1,3 +1,4 @@
+import {runContextSearch,runContextExpand} from '../../dist/runtime/sessions/chat-context-lookup.js';
 import {taskExecutionSlice} from '../../dist/runtime/workstreams/workstream-task-contract.js';
 import { MemoryConstraintGuard } from '../../dist/runtime/memory/memory-constraint-guard.js';
 import { createHash } from 'node:crypto';
@@ -167,6 +168,7 @@ export function bootP0Harness(ws, opts = {}) {
       proactive, loginPrompts: { requestLogin: async () => ({ ok: false }) },
       cancelTask: (id, caller) => taskLane.cancelTask(id, caller),
       actionGuard, monitorRepo: store.monitors, subscriptionRepo: store.subscriptions,
+      contextLookup:{searchContext:i=>runContextSearch(store.messages,'main',i),expandContext:i=>runContextExpand(store.messages,store.maintenance,i)},
       discoveryRepo: store.discovery,
       authorizeToolCall: (id, name, input) => gate.authorizeToolCall(id, name, input),
       getTaskSignal: (id) => gate.getTaskSignal(id),

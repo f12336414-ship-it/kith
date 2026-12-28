@@ -292,7 +292,9 @@ test('Only scheduler steps affect work state. Busy webhooks, wakeups and monitor
       for (const status of ['waiting_approval', 'needs_human_check']) {
         store.tasks.updateStatus(ordinary.id, status);
         assert.equal(workstreams.listMonitorTargets()[0].isRunning, true);
-        assert.equal(runtime.ingestEvent('review', { eventId: 'pending', summary: 'upload' }).reason, 'already_running');
+        const queued = runtime.ingestEvent('review', { eventId: 'pending', summary: 'upload' });
+        if (status === 'waiting_approval') { assert.equal(queued.reason, 'already_running'); assert.equal(queued.accepted, true); assert.equal(queued.queued, true); }
+        else assert.equal(queued.deduplicated, true);
         assert.equal(runtime.onWakeup({ topicKey: 'ws:review', note: 'resume', wakeAtIso: new Date().toISOString() }), 'defer');
       }
       store.tasks.updateStatus(ordinary.id, 'done');
@@ -303,8 +305,10 @@ test('Only scheduler steps affect work state. Busy webhooks, wakeups and monitor
       step(ordinary, { action: 'done', summary: 'not authorized' });
       await Promise.resolve();
       assert.equal(workstreams.getWorkstream('review').status, 'active');
-      const event = runtime.ingestEvent('review', { eventId: 'pending', summary: 'upload' });
-      assert.ok(event.accepted);
+      runtime.flushEvents('review');
+      const eventTask = () => store.tasks.getById(store.events.listBySlug('review')[0]?.taskId ?? '');
+      await until(() => Boolean(eventTask()));
+      const event = { task: eventTask() };
       assert.equal(JSON.parse(event.task.payloadJson).autonomy, 'draft');
       assert.ok(runtime.ingestEvent('review', { eventId: 'pending', summary: 'upload' }).deduplicated);
       const notifications = [];
@@ -596,7 +600,8 @@ test('Reopening SQLite restores a scheduled retry once and keeps a different wor
       assert.equal(active.length, 1);
       assert.equal(active[0].scopeId, 'ws:recoverable');
       assert.equal(JSON.parse(active[0].payloadJson).retryCount, 1);
-      assert.deepEqual(second.store.schedule.pendingActions(), []);
+      assert.deepEqual(second.store.schedule.pendingActions().map(a => a.slug), ['protected']);
+      assert.equal(second.store.events.listBySlug('protected')[0].status, 'queued');
       second.store.tasks.updateStatus(active[0].id, 'done');
     } finally { close(second); }
     now += 60_000;

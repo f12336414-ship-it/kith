@@ -140,6 +140,7 @@ export class ModelService {
     return this.resolvePin(this.deps.settings.get().models, 'chat', scopeId);
   }
 
+  canOfferWorkerModel(connectionId:string):boolean { return !this.cooldowns.isCoolingDown(connectionId); }
   pinTask(scope: string, payload: Record<string, unknown>, once?: ModelChoice): ModelPin {
     const { models } = this.deps.settings.get();
     const slug = parseWorkstreamScopeSlug(scope);

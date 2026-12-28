@@ -27,7 +27,7 @@ export interface ModelChoice {
 export interface ModelPin extends ModelChoice {
   name: string;
   version: number;
-  source: 'default' | 'workstream' | 'once';
+  source: 'default' | 'workstream' | 'once' | 'worker';
   requiresBrowser?: boolean;
   builtInOnly?: boolean;
   browserProfile?: string;

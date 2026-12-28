@@ -1,5 +1,5 @@
 import fs from 'node:fs'; import path from 'node:path';
-import { isLiveWorkstreamSlice } from './runtime/workstreams/workstream-task-contract.js';
+import { pinTaskForWorkerPool } from './runtime/tasks/worker-model-routing.js'; import { isLiveWorkstreamSlice } from './runtime/workstreams/workstream-task-contract.js';
 import { fileURLToPath } from 'node:url';
 import { startBackgroundJobs } from './runtime/background-jobs.js';
 import { BrowserSessionCoordinator } from './adapters/browser/browser-session-coordinator.js';
@@ -88,7 +88,7 @@ async function bootstrap(): Promise<void> {
   const sandbox = new WslDockerSandbox(() => settings.get().sandbox, { onImageActivated: (image) => settings.update({ sandbox: { ...settings.get().sandbox, image } }) }), locks = new ResourceLockManager(storage.locks);
   const notifier = new CompositeNotifier([new ToastNotifier(), new ImNotifier(settings, secrets, 'feishu'), new ImNotifier(settings, secrets, 'telegram')]);
   const isSchedulerStopped = () => storage.schedulerControl.getControlState().state === 'stopped';
-  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals, (s, p, o) => models.pinTask(s, p, o), { workstreams: storage.workstreams, schedulerControl: storage.schedulerControl, locks });
+  const tasks = new TaskStoreService(storage.tasks, eventBus, undefined, storage.approvals, (s,p,o,r) => pinTaskForWorkerPool(settings.get().models,storage.workers,models.pinTask.bind(models),s,p,o,r,id=>models.canOfferWorkerModel(id)), { workstreams: storage.workstreams, schedulerControl: storage.schedulerControl, locks });
   const evolution = new EvolutionService(ROOT_DIR, WORKSPACE_DIR, storage.evolution, sandbox, eventBus);
   const proactive = new ProactiveEngine(storage.proactive, memory, notifier, eventBus, undefined, undefined, isSchedulerStopped);
   const workstreamActivity = new WorkstreamActivityTracker({ eventBus, artifacts: storage.artifacts, findWorkstreamByTaskId: (id) => storage.workstreams.findSlugByTaskId?.(id) ?? null });

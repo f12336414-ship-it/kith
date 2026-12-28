@@ -702,12 +702,13 @@ test('An error after commit does not duplicate the receipt or repeat execution',
   assert.equal(h.store.tasks.listPendingDeliveries().length, 1);
 });
 
-test('Managed workstream documents allow inspection but reject direct and shell writes', () => {
+test('Managed workstream documents require scoped memory tools rather than direct file inspection or writes', () => {
   const workspaceDir = path.resolve('workspace');
   const ctx = { workspaceDir, scopeId: 'ws:alpha' };
   const file = 'memory/projects/alpha.md';
   const decide = (kind, toolName, rawInput) => decideTaskPermission({ kind, toolName, title: toolName, rawInput }, ctx).decision;
-  assert.equal(decide('read', 'read_file', { path: file }), 'allow');
+  assert.equal(decide('read', 'read_file', { path: file }), 'deny');
+  assert.equal(decide('read', 'read_file', { path: 'src/runtime/memory/implementation.ts' }), 'allow');
   assert.equal(decide('edit', 'edit_file', { path: file }), 'deny');
   assert.equal(decide('delete', 'delete_file', { path: 'memory/projects' }), 'deny');
   assert.equal(decide('move', 'move_file', { source: 'draft.md', destination: file }), 'deny');

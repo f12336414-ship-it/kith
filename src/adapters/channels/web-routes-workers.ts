@@ -3,7 +3,7 @@ import { normalizeWorkerInput } from '../../contracts/worker-types.js';
 import { HttpError, decodePathParam, type WebRouteModule } from './web-http.js';
 
 const BASE='/api/workers';
-const fields=new Set(['name','role','enabled','maxConcurrency','model','mode','taskKinds']);
+const fields=new Set(['name','role','enabled','maxConcurrency','model','mode','taskKinds','offerModel']);
 export interface WorkerRoutesDeps {
   workers: WorkerRepo;
   connections(): WorkerConnectionSummary[];
@@ -80,7 +80,7 @@ export function createWorkerRoutes(d: WorkerRoutesDeps): WebRouteModule {
       if(current.revision!==revision)throw new HttpError(409,'Worker 已变更，请刷新');
       const checked=checkedProfile({...current,...input},publicConnections(d.connections()),Object.hasOwn(input,'model'));
       // Normalize clear-to-inherit and empty kind-list without reintroducing values during repo merge.
-      const worker=d.workers.update(id,Number(revision),{...checked,model:checked.model??null,taskKinds:checked.taskKinds??[]});
+      const worker=d.workers.update(id,Number(revision),{...checked,model:checked.model??null,taskKinds:checked.taskKinds??[],offerModel:checked.offerModel===true});
       if(!worker)throw new HttpError(409,'Worker 已变更，请刷新');
       d.onChanged?.();
       sendJson(200,{worker});return true;

@@ -1,3 +1,4 @@
+import {pinTaskForWorkerPool} from '../dist/runtime/tasks/worker-model-routing.js';
 import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import { modelExecutionLabel } from '../web/model-execution.js';
 import assert from 'node:assert/strict';
@@ -316,4 +317,35 @@ test('Chat-delegated jobs inherit the workstream browser profile even without ex
   assert.equal(taskPin(task).browserProfile, 'editor');
   assert.throws(() => svc.pinTask('ws:writer', { mcpTags: ['browser:other'] }), /浏览器档案/);
   assert.throws(() => svc.pinTask('ws:mail', { mcpTags: ['web'] }), /浏览器档案/);
+});
+
+
+test('owner-opted Worker model is chosen only when no explicit goal/one-time choice, and remains pinned across profile edits', async t=>{
+  const {add,assign,svc,store,bus,settings,ws}=setup(t);
+  const a=await add(acp('p1')),b=await add(acp('p2'));assign(choice(a),choice(a),{mail:{task:choice(a)}});
+  const worker=store.workers.create({name:'Offer B',role:'General',mode:'general',enabled:true,maxConcurrency:1,model:choice(b),offerModel:true});
+  const tasks=new TaskStoreService(store.tasks,bus,undefined,store.approvals,(s,p,o,r)=>pinTaskForWorkerPool(settings.get().models,store.workers,svc.pinTask.bind(svc),s,p,o,r));
+  const dispatch=(title,scopeId='main',once)=>tasks.dispatchTask({kind:'agent-job',title,scopeId,payload:{}},once).task;
+  const offered=dispatch('offer-compatible');assert.equal(taskPin(offered).connectionId,b);assert.equal(taskPin(offered).source,'worker');
+  assert.equal(pinTaskForWorkerPool(settings.get().models,store.workers,svc.pinTask.bind(svc),'main',{},undefined,{kind:'agent-job',sideEffect:false},id=>id!==b).connectionId,a);
+  const explicit=dispatch('explicit','main',choice(a));assert.equal(taskPin(explicit).connectionId,a);assert.equal(taskPin(explicit).source,'once');
+  const goal=dispatch('goal-specific','ws:mail');assert.equal(taskPin(goal).connectionId,a);assert.equal(taskPin(goal).source,'workstream');
+  store.workers.update(worker.id,worker.revision,{offerModel:false});
+  assert.equal(taskPin(dispatch('fallback')).connectionId,a);assert.equal(taskPin(store.tasks.getById(offered.id)).connectionId,b);
+  const narrow=store.workers.create({name:'Readonly offer',role:'viewer',mode:'read_only',enabled:true,maxConcurrency:1,model:choice(b),offerModel:true});
+  assert.equal(taskPin(dispatch('not readonly')).connectionId,a);
+  const read=tasks.dispatchTask({kind:'agent-job',title:'trusted readonly',payload:{}},undefined,{origin:'system',readOnly:true}).task;
+  assert.equal(taskPin(read).connectionId,b);assert.equal(taskPin(read).source,'worker');
+  assert.equal(store.workers.get(narrow.id).offerModel,true);
+  // Execute the actual frozen pins via TaskLane rather than verifying metadata only.
+  const seen=new Map(), manager=new TaskLaneManager({workspaceDir:ws,taskRepo:store.tasks,approvalRepo:store.approvals,
+    workerProfiles:store.workers,locks:new ResourceLockManager(store.locks),eventBus:bus,
+    admission:(task,active)=>modelAdmission(settings.get().models,task,active),
+    engine:{name:'synthetic',async createSession(o){seen.set(o.taskId,o.pin);return {sessionId:o.taskId,async prompt(){return {text:'local fixture',toolCalls:0,durationMs:1,stopReason:'end_turn'};},async cancel(){},async close(){}};}},
+    capabilityServer:{getMcpServerConfig:()=>({name:'kith-core'})},externalMcps:{listConfigs:()=>[],getServersForLane:()=>[]},skills:{readSkill:()=>null},memory:{listLessons:()=>[],readCore:()=>'',upsertLesson(){}},billing:{record(){}},maintenance:store.maintenance,notifier:{async notify(){}},sandbox:{name:'noop'}});
+  try{manager.kick();await until(()=>store.tasks.listActive().length===0);
+    assert.equal(seen.get(offered.id).connectionId,b);assert.equal(store.tasks.getById(offered.id).workerAssignment.workerId,worker.id);
+    assert.equal(seen.get(explicit.id).connectionId,a);assert.equal(seen.get(goal.id).connectionId,a);
+    assert.equal(store.tasks.getById(read.id).workerAssignment.workerId,narrow.id);
+  }finally{await manager.dispose();}
 });

@@ -84,6 +84,17 @@ export function managesControlData(
   catch { return false; } // isPathAllowedWithinRoots rejects unresolved paths.
 }
 
+/** Check direct (including canonical alias) access to host-managed memory, not
+ * source directories with similar names. A scoped recursive read may not scan an
+ * ancestor of the private tree. Arbitrary approved programs are not a filesystem sandbox. */
+export function targetsManagedMemory(target:string,base:string,workspace:string,canonicalize?: (file:string)=>string,scanAncestor=false):boolean {
+  const root=path.resolve(workspace,'memory'), resolved=path.resolve(base,target);
+  const hit=(file:string,dir:string)=>isInsideRoot(file,dir,false)||(scanAncestor&&isInsideRoot(dir,file,false));
+  if(hit(resolved,root))return true;
+  if(!canonicalize)return false;
+  try{return hit(canonicalize(resolved),canonicalize(root));}catch{return false;}
+}
+
 function hasDisallowedPathChars(raw: string): boolean {
   const body = /^[a-zA-Z]:[\\/]/.test(raw) ? raw.slice(2) : raw;
   return raw.startsWith('-') || body.includes(':') || !SAFE_PATH_CHARS_RE.test(raw);

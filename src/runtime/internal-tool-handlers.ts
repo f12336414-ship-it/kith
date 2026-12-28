@@ -256,8 +256,16 @@ export function createInternalToolHandlers(deps: ToolHandlerDeps): InternalToolH
       },
     } : {}),
     ...(deps.contextLookup ? {
-      contextSearch: (input, ctx) => deps.contextLookup!.searchContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
-      contextExpand: (input, ctx) => deps.contextLookup!.expandContext({ ...input, scopeId: input.scopeId ?? scope(ctx) }),
+      contextSearch: (input, ctx) => {
+        const owned=scope(ctx);
+        if (ctx?.taskId && (input.allScopes || input.scopeId && input.scopeId!==owned)) throw new Error('任务只能检索本目标对话');
+        return deps.contextLookup!.searchContext({ ...input, scopeId:ctx?.taskId?owned:input.scopeId??owned, ...(ctx?.taskId?{allScopes:false}:{}) });
+      },
+      contextExpand: (input, ctx) => {
+        const owned=scope(ctx);
+        if (ctx?.taskId && input.scopeId && input.scopeId!==owned) throw new Error('任务只能展开本目标对话');
+        return deps.contextLookup!.expandContext({ ...input, scopeId:ctx?.taskId?owned:input.scopeId??owned });
+      },
     } : {}),
     ...(deps.actionGuard ? {
       actionReserve: async (input, ctx) => deps.actionGuard!.reserve({ ...input, taskId: ctx?.taskId, scopeId: scope(ctx) }),

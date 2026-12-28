@@ -11,7 +11,7 @@ import type { PermissionRequest } from '../../contracts/types.js';
 import { isNativeShell, classifyDangerousShellCommand, classifyHostShellBoundary } from './shell-danger-rules.js';
 import {
   isExternalAbsoluteOrHomePath, isPathAllowedWithinRoots, managesControlData,
-  targetsLocalControlInput, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE,
+  targetsLocalControlInput, targetsManagedMemory, WATCHDOG_PATH_RE, SENSITIVE_PATH_RE,
 } from './permission-paths.js';
 
 export const DEFAULT_CHAT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(
@@ -207,6 +207,15 @@ export function decideTaskPermission(req: PermissionRequest, ctx: PermissionCont
     managesControlData(target, base, workspaceDir, canonicalizePath);
   const projectOnly = () => decide('protected', '工位档案及运行配置由协调层维护，执行任务禁止直接写控制文件');
   if (fileChange && paths.some(managed)) return projectOnly();
+  if (ctx.scopeId && workspaceDir && base && !parsed?.server) {
+    const privatePath=(p:string,scan=false)=>targetsManagedMemory(p,base,workspaceDir,canonicalizePath,scan);
+    const rawPaths=extractTargetPathList(req);
+    const readTree=/grep|search|glob|find/i.test(req.toolName) && NATIVE_FILE_READ_TOOL_RE.test(req.toolName);
+    const directShellPaths=(hasCommand?command.match(/"[^"]*"|'[^']*'|[^\s"']+/g)??[]:[]).map(p=>p.replace(/^['"]|['"]$/g,''));
+    if (rawPaths.some(p=>privatePath(p,readTree)) || (readTree&&!rawPaths.length&&privatePath(base,true)) || directShellPaths.some(p=>privatePath(p))) {
+      return decide('protected','任务必须通过受控本目标记忆工具，禁止直接访问宿主记忆目录');
+    }
+  }
   if (req.toolName === 'desktop_mcp_mount') {
     if (ctx.readOnly || ctx.denyPlatformWrites || ctx.limited || ctx.ephemeralWorker || ctx.scopeId === 'ws:discovery') return decide('protected', '受限任务禁止控制桌面');
     return evaluate([{ rule: 'desktopControl', reason: '桌面控制需要确认' }, { rule: 'externalTool', reason: '外部工具执行限制' }], true);

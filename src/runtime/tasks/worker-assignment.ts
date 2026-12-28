@@ -54,7 +54,15 @@ function tryClaim(task: TaskRecord, keys: string[], deps: Pick<Parameters<typeof
   const locked = deps.locks.acquire(task.id, keys);
   if (!locked.acquired) return { blockedKey: locked.blockedBy?.resourceKey };
   try {
-    if (deps.taskRepo.claim(task, assignment)) return { task: assignment && !task.workerAssignment ? { ...task, workerAssignment: assignment } : task, keys };
+    if (deps.taskRepo.claim(task, assignment)) {
+      if (!assignment) return {task,keys};
+      const stored=deps.taskRepo.getById(task.id)?.workerAssignment;
+      if (!stored || stored.workerId!==assignment.workerId || stored.slot!==assignment.slot || stored.workerRevision!==assignment.workerRevision) {
+        deps.taskRepo.updateStatus(task.id,'needs_human_check',undefined,'model_review');
+        throw new Error('Worker assignment was not durably claimed');
+      }
+      return {task:{...task,workerAssignment:stored},keys};
+    }
     deps.locks.releaseAll(task.id);
     return { retry: true };
   } catch (err) {

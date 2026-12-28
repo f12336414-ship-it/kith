@@ -1,3 +1,4 @@
+import {decideTaskPermission} from '../dist/runtime/permissions/permission-policy.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -68,6 +69,14 @@ test('two independent long-lived goals share a capacity-limited worker, never sc
       const memory=await client.callTool({name:'kith_memory_search',arguments:{query:'POOLTEST',limit:8}});
       assert.equal(memory.isError??false,false);assert.match(JSON.stringify(memory),/OWN_GOAL_VISIBLE_LESSON/);assert.doesNotMatch(JSON.stringify(memory),/OTHER_GOAL_PRIVATE_LESSON/);
       for(const tool of ['kith_mission_status','kith_monitor_plan_list','kith_subscription_list'])assert.ok(!(await client.listTools()).tools.some(t=>t.name===tool));
+      for(const [id,scopeId,content] of [['synthetic-a','ws:x-feed','POOLQUERY OWN_CONTEXT_ONLY'],['synthetic-b','ws:email-ops','POOLQUERY FOREIGN_CONTEXT_SECRET'],['synthetic-main','main','POOLQUERY MAIN_PRIVATE_CONTEXT']])e.store.messages.append({id,scopeId,sessionId:'fixture',role:'user',content,createdAt:new Date().toISOString()},content);
+      for(const arguments_ of [{query:'POOLQUERY',allScopes:true},{query:'POOLQUERY',scopeId:'ws:email-ops'}]){
+        const deniedSearch=await client.callTool({name:'kith_context_search',arguments:arguments_});assert.equal(deniedSearch.isError,true);assert.doesNotMatch(JSON.stringify(deniedSearch),/FOREIGN_CONTEXT_SECRET|MAIN_PRIVATE_CONTEXT/);
+      }
+      const ownContext=await client.callTool({name:'kith_context_search',arguments:{query:'POOLQUERY'}});assert.equal(ownContext.isError??false,false);assert.match(JSON.stringify(ownContext),/OWN_CONTEXT_ONLY/);assert.doesNotMatch(JSON.stringify(ownContext),/FOREIGN_CONTEXT_SECRET|MAIN_PRIVATE_CONTEXT/);
+      const forgedExpand=await client.callTool({name:'kith_context_expand',arguments:{messageId:'synthetic-b',scopeId:'ws:email-ops'}});assert.equal(forgedExpand.isError,true);
+      const missExpand=await client.callTool({name:'kith_context_expand',arguments:{messageId:'synthetic-b'}});assert.match(JSON.stringify(missExpand),/found.*false/);assert.doesNotMatch(JSON.stringify(missExpand),/FOREIGN_CONTEXT_SECRET/);
+      const ownExpand=await client.callTool({name:'kith_context_expand',arguments:{messageId:'synthetic-a',around:5}});assert.match(JSON.stringify(ownExpand),/OWN_CONTEXT_ONLY/);assert.doesNotMatch(JSON.stringify(ownExpand),/FOREIGN_CONTEXT_SECRET|MAIN_PRIVATE_CONTEXT/);
       const ledger=await client.callTool({name:'kith_action_list',arguments:{limit:20}});assert.equal(ledger.isError??false,false);assert.doesNotMatch(JSON.stringify(ledger),/fixture-draft|fixture-private|PRIVATE_OTHER_LEDGER/);
       releaseA.resolve();await until(()=>prompts.length===2);assert.equal(e.store.tasks.getById(b.id).workerAssignment.workerId,w1.id);
       assert.equal(e.store.tasks.getById(a).scopeId,'ws:x-feed');assert.equal(e.store.tasks.getById(b.id).scopeId,'ws:email-ops');
@@ -100,4 +109,51 @@ test('incompatible workers do not claim, queued task survives restart, profile a
       assert.equal(e.store.workers.history(worker.id).length,1);assert.equal(e.workstreams.getWorkstream('csdn-job').goalReceiptCount,1);
     }finally{await h.close();}
   });
+});
+
+test('waiting for one exact approval keeps worker capacity occupied after release of ordinary locks',async()=>{
+  await withTempWs(async ws=>{
+    let prompts=0;
+    const h=bootP0Harness(ws,{pinModel:()=>pin,engine:{name:'synthetic',async createSession(o){return {sessionId:o.taskId,async prompt(){
+      if(++prompts===1)await o.onPermission({sessionId:o.taskId,toolName:'git_push',kind:'execute',title:'Synthetic approval',rawInput:{remote:'origin',branch:'fixture'},options:[{optionId:'a',kind:'allow_once',name:'Allow'},{optionId:'d',kind:'reject_once',name:'Reject'}]});
+      return report();},async cancel(){},async close(){}}}}});
+    try{
+      const e=h.env,d=e.store.workers.get('default');e.store.workers.update('default',d.revision,{maxConcurrency:1});
+      const a=e.tasks.dispatchTask({kind:'agent-job',title:'first',payload:{},resourceKeys:['shared-fixture'],sideEffect:true}).task;
+      await until(()=>e.store.approvals.listPending().length===1);
+      assert.equal(e.store.tasks.getById(a.id).status,'waiting_approval');assert.equal(e.store.locks.listActive().length,0);
+      const b=e.tasks.dispatchTask({kind:'agent-job',title:'second',payload:{},resourceKeys:['shared-fixture']}).task;
+      assert.equal(e.store.tasks.getById(b.id).status,'queued');assert.equal(e.taskLane.workerWaitReason(b.id),'worker_capacity');assert.equal(prompts,1);
+      await e.taskLane.resolveApproval(e.store.approvals.listPending()[0].id,'denied');
+      await until(()=>prompts===2&&e.taskLane.activeRunCount()===0);
+      assert.equal(e.store.tasks.getById(b.id).workerAssignment.workerId,'default');assert.equal(e.store.workers.history('default').length,2);
+    }finally{await h.close();}
+  });
+});
+
+test('actual interrupted safe execution can change compatible worker on restart; started effect remains for review, never replayed',async()=>{
+  for(const startedEffect of [false,true])await withTempWs(async ws=>{
+    const release=Promise.withResolvers();let calls=0;
+    const h=bootP0Harness(ws,{pinModel:()=>pin,onPrompt:async()=>{if(++calls===1)await release.promise;return report();}});
+    try{
+      let e=h.env;const task=e.tasks.dispatchTask({kind:'agent-job',title:'interruption fixture',payload:{},sideEffect:startedEffect}).task;
+      await until(()=>calls===1);const old=e.store.tasks.getById(task.id).workerAssignment;
+      if(startedEffect)e.store.tasks.markSideEffect(task.id);
+      const d=e.store.workers.get('default');e.store.workers.update('default',d.revision,{enabled:false});
+      const next=e.store.workers.create(profile('compatible replacement'));
+      const reopened=h.reopen();release.resolve();await reopened;e=h.env;
+      if(startedEffect){assert.equal(e.store.tasks.getById(task.id).status,'needs_human_check');assert.equal(calls,1);assert.equal(e.store.workers.history(next.id).length,0);}
+      else{await until(()=>calls===2&&e.taskLane.activeRunCount()===0);const r=e.store.tasks.getById(task.id);assert.equal(r.status,'done');assert.equal(r.workerAssignment.workerId,next.id);assert.deepEqual(r.workerAssignment.model,pin);assert.equal(e.store.workers.history(old.workerId)[0].status,'interrupted');assert.equal(e.store.workers.history(next.id).length,1);}
+    }finally{release.resolve();await h.close();}
+  });
+});
+
+
+test('scoped task native reads and direct shell paths cannot open host-managed goal memory; source code remains distinct',()=>{
+  const ctx={scopeId:'ws:alpha',planWorker:true,workspaceDir:'/fixture/workspace',cwd:'/fixture/workspace'};
+  const read=p=>({toolName:'read_file',kind:'read',title:'Read',rawInput:{path:p},options:[]});
+  assert.equal(decideTaskPermission(read('memory/projects/beta.md'),ctx).decision,'deny');
+  assert.equal(decideTaskPermission({toolName:'run_command',kind:'execute',title:'cat',rawInput:{command:'cat memory/projects/beta.md'},options:[]},ctx).decision,'deny');
+  assert.equal(decideTaskPermission(read('src/runtime/memory/implementation.ts'),ctx).decision,'allow');
+  assert.equal(decideTaskPermission(read('sandbox/alias.md'),{...ctx,canonicalizePath:p=>p.endsWith('alias.md')?'/fixture/workspace/memory/projects/beta.md':p}).decision,'deny');
 });

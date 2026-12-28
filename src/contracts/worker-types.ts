@@ -1,7 +1,8 @@
 import type { ModelChoice, ModelPin } from './model-types.js';
 import type { TaskCapabilityCeiling } from './task-control-types.js';
 
-interface WorkerEligibleTask {kind:string;payloadJson:string;sideEffect:boolean;effectStarted?:boolean;capabilityCeiling?:TaskCapabilityCeiling}
+export interface WorkerRoutingRequirements {kind:string;sideEffect:boolean;effectStarted?:boolean;capabilityCeiling?:TaskCapabilityCeiling}
+interface WorkerEligibleTask extends WorkerRoutingRequirements {payloadJson:string}
 
 export type WorkerMode = 'general' | 'read_only' | 'specialist';
 export interface WorkerProfileInput {
@@ -10,6 +11,7 @@ export interface WorkerProfileInput {
   enabled: boolean;
   maxConcurrency: number;
   model?: ModelChoice | null;
+  offerModel?: boolean;
   mode: WorkerMode;
   taskKinds?: string[];
 }
@@ -68,10 +70,11 @@ export function normalizeWorkerInput(input: WorkerProfileInput): WorkerProfileIn
     !['general','read_only','specialist'].includes(input.mode)) throw new Error('无效 Worker 名称、角色、模式或并发上限（1–7）');
   if (input.mode === 'specialist' && !roleSlug(input.role)) throw new Error('专业角色需包含可匹配的英文/数字角色标识');
   if (input.model != null && (!token(input.model.connectionId,160) || typeof input.model.model !== 'string' || input.model.model.length > 200)) throw new Error('无效 Worker 模型');
+  if (input.offerModel !== undefined && typeof input.offerModel !== 'boolean') throw new Error('无效 Worker 模型提供设置');
   if (input.taskKinds !== undefined && (!Array.isArray(input.taskKinds) || input.taskKinds.length > 32 ||
     input.taskKinds.some(k => typeof k !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(k)))) throw new Error('无效任务类型限制');
   return {name:input.name.trim(),role:input.role.trim(),enabled:input.enabled,maxConcurrency:input.maxConcurrency,mode:input.mode,
-    ...(input.model ? {model:{connectionId:input.model.connectionId.trim(),model:input.model.model.trim()}} : {}),
+    ...(input.model ? {model:{connectionId:input.model.connectionId.trim(),model:input.model.model.trim()}, ...(input.offerModel?{offerModel:true}:{})} : {}),
     ...(input.taskKinds?.length ? {taskKinds:[...new Set(input.taskKinds)]} : {})};
 }
 
@@ -88,7 +91,7 @@ export function workerTaskModelPin(task: WorkerEligibleTask): ModelPin | undefin
     const p = JSON.parse(task.payloadJson), m = p?._model;
     if (task.kind === 'system-sandbox' || typeof p?.sandboxCommand === 'string' || !m || !token(m.connectionId,160) ||
       !token(m.name,160) || typeof m.model !== 'string' || m.model.length > 200 || !Number.isInteger(m.version) || m.version < 1 ||
-      !['default','workstream','once'].includes(m.source)) return;
+      !['default','workstream','once','worker'].includes(m.source)) return;
     return {connectionId:m.connectionId,model:m.model,name:m.name,version:m.version,source:m.source,
       ...(m.requiresBrowser === true ? {requiresBrowser:true} : {}),...(m.builtInOnly === true ? {builtInOnly:true} : {}),
       ...(typeof m.browserProfile === 'string' ? {browserProfile:m.browserProfile} : {})};
@@ -97,8 +100,11 @@ export function workerTaskModelPin(task: WorkerEligibleTask): ModelPin | undefin
 
 export function workerMatchesTask(profile: WorkerProfile, task: WorkerEligibleTask): boolean {
   const pin = workerTaskModelPin(task);
-  if (!profile.enabled || !pin || profile.taskKinds?.length && !profile.taskKinds.includes(task.kind)) return false;
-  if (profile.model && (profile.model.connectionId !== pin.connectionId || profile.model.model !== pin.model)) return false;
+  return !!pin && workerMatchesRequirements(profile,task) && (!profile.model || (profile.model.connectionId===pin.connectionId && profile.model.model===pin.model));
+}
+
+export function workerMatchesRequirements(profile:WorkerProfile,task:WorkerRoutingRequirements):boolean {
+  if (!profile.enabled || profile.taskKinds?.length && !profile.taskKinds.includes(task.kind)) return false;
   if (profile.mode === 'general') return true;
   const ceiling = task.capabilityCeiling;
   if (profile.mode === 'read_only') return ceiling?.readOnly === true && task.sideEffect === false && task.effectStarted !== true;

@@ -64,6 +64,7 @@ export async function executeUnifiedMemorySearch(
   }
   const trimmed = query.trim();
   const scopeId = ctx?.taskId ? deps.taskScope?.(ctx.taskId) : undefined;
+  if (ctx?.taskId && !scopeId) throw new Error('Forbidden: task goal scope unavailable');
   const local = deps.memory.search(trimmed, limit, scopeId);
   if (scopeId !== undefined) { local.lessons=local.lessons.filter(l=>lessonVisibleToScope(l.scope,scopeId)); local.memories=[]; }
   if (!trimmed || !deps.memSvcEnabled() || !deps.memoryRecall) return local;
@@ -132,9 +133,7 @@ export function createMemoryToolHandlers(
         return { auth: grantState.auth, isWork: grantState.isWork, workId: grantState.workId };
       }
       const deniedReason = deps.getTaskMemoryDenialReason?.(ctx.taskId);
-      if (deniedReason) {
-        throw new Error(`Forbidden: task delegated memory access denied (${deniedReason})`);
-      }
+      throw new Error(`Forbidden: task delegated memory access denied (${deniedReason ?? 'grant_service_unavailable'})`);
     }
     const origin = deps.resolveScope(ctx);
     if (origin === 'ws:discovery') {

@@ -1,5 +1,5 @@
 import { isPlanWorker } from '../permissions/worker-authority.js';
-import type { ModelChoice, ModelPin } from '../../contracts/model-types.js';
+import type { ModelChoice, ModelPin } from '../../contracts/model-types.js'; import type { WorkerRoutingRequirements } from '../../contracts/worker-types.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { projectSlug as canonicalSlug } from '../../kernel/project-slug.js';
 import { isTempScopeId, normalizeScopeId, parseWorkstreamScopeSlug, workstreamScopeId } from '../../contracts/context-types.js';
@@ -26,7 +26,7 @@ export class TaskStoreService {
     private readonly eventBus: EventBusPort,
     private readonly breaker = new CircuitBreaker(),
     private readonly approvalRepo?: ApprovalRepo,
-    private readonly pinModel?: (scope: string, payload: Record<string, unknown>, once?: ModelChoice) => ModelPin,
+    private readonly pinModel?: (scope: string, payload: Record<string, unknown>, once?: ModelChoice, requirements?: WorkerRoutingRequirements) => ModelPin,
     private readonly admission?: TaskStoreAdmissionOptions,
   ) {}
 
@@ -174,7 +174,7 @@ export class TaskStoreService {
       if (existing) return checkExisting(existing);
     }
 
-    const pin = typeof mergedPayload.sandboxCommand === 'string' ? undefined : this.pinModel?.(scopeId, mergedPayload, once);
+    const pin = typeof mergedPayload.sandboxCommand === 'string' ? undefined : this.pinModel?.(scopeId, mergedPayload, once, {kind,sideEffect,capabilityCeiling:ceiling});
     this.breaker.checkTaskDispatchQuota();
     const now = new Date().toISOString();
     const payloadObj = JSON.parse(payloadJson) as Record<string, unknown>;
