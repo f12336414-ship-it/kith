@@ -18,7 +18,7 @@ async function api(path='',body){
 function message(text){$('notice').textContent=text;$('notice').hidden=!text;}
 function render(){
   if(!snapshot)return;
-  $('status').textContent=snapshot.stopped?'调度已急停':'候选调度运行';
+  $('status').textContent=snapshot.stopped?'调度已急停':snapshot.mode==='active'?'目标调度运行':'候选调度运行';
   $('emergency').textContent=snapshot.stopped?'解除急停':'急停';
   $('task-panel').hidden=view!=='tasks';$('worker-panel').hidden=view!=='workers';$('chat-panel').hidden=view!=='chat';
   $('heading').textContent=view==='chat'?'对话':view==='tasks'?'任务':'Work 工位';

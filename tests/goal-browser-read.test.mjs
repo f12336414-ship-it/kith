@@ -59,7 +59,7 @@ test('real Chromium owned-page read and screenshot use one goal origin grant, bl
   const attempt=port.claim(task.id,3,800).attempt;
   const faults=[];
   const bound=tools.map(tool=>bindGoalTool(tool,attempt,'child',{authorize:r=>authority.authorize(r),active:r=>port.operationActive(r),readTargetAllowed:(r,u)=>port.readTargetAllowed(r,u),settle:(id,a,p,n)=>port.settleEffect(id,a,p,n),read:r=>evidence.recordRead(r),pending:()=>assert.fail('unexpected approval'),scopePending:()=>assert.fail('unexpected scope'),incident:e=>faults.push(e.detail),sanitize:x=>x,now:()=>10}));
-  const baseline=(await fetch(endpoint+'/json/list').then(r=>r.json())).length,signal=AbortSignal.timeout(30000);
+  const baseline=(await fetch(endpoint+'/json/list').then(r=>r.json())).filter(t=>t.type==='page').map(t=>t.id),signal=AbortSignal.timeout(30000);
   const read=await bound[0].invoke({url:origin+'/page'},signal);
   assert.equal(read.status,'completed',JSON.stringify(faults));assert.match(read.result,/verified read fixture/);
   const shot=await bound[1].invoke({url:origin+'/page'},signal);
@@ -67,7 +67,12 @@ test('real Chromium owned-page read and screenshot use one goal origin grant, bl
   const redirect=await bound[0].invoke({url:origin+'/redirect'},signal);
   assert.equal(redirect.status,'failed');assert.equal(otherCalls,0);assert.equal(writes,0);
   assert.equal(port.pendingApprovals().length,0);assert.equal(journal.outstanding().length,0);
-  assert.equal((await fetch(endpoint+'/json/list').then(r=>r.json())).length,baseline);
+  const owned=db.prepare('SELECT target_id FROM goal_browser_resources WHERE target_id IS NOT NULL').all().map(r=>r.target_id);
+  assert.equal(owned.length,3);
+  const after=(await fetch(endpoint+'/json/list').then(r=>r.json())).filter(t=>t.type==='page');
+  assert.ok(baseline.every(id=>after.some(t=>t.id===id)));
+  assert.ok(owned.every(id=>!after.some(t=>t.id===id)));
+  assert.ok(after.every(t=>!String(t.url).startsWith(origin)&&!String(t.url).startsWith('about:blank#kith-goal-')));
   assert.equal(port.observe(attempt.id,attempt.leaseToken,'read+capture',11),true);
   assert.equal(port.confirmStopped(attempt.id,'browser tabs stopped',12),true);
 });

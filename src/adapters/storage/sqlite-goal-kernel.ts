@@ -30,7 +30,8 @@ export class SqliteGoalKernel implements GoalRuntimePort{
     db.exec(GOAL_SCHEMA);
     if(!db.prepare('PRAGMA table_info(goal_action_intents)').all().some(r=>r.name==='operation_json'))db.exec('ALTER TABLE goal_action_intents ADD COLUMN operation_json TEXT');
     db.prepare("INSERT OR IGNORE INTO goal_runtime_identity VALUES(1,'isolated')").run();
-    if(db.prepare('SELECT mode FROM goal_runtime_identity').get()?.mode!=='isolated')throw Error('Candidate runtime cannot execute unaudited migration');
+    const mode=db.prepare('SELECT mode FROM goal_runtime_identity').get()?.mode;
+    if(mode!=='isolated'&&(mode!=='active'||!db.prepare("SELECT 1 FROM sqlite_master WHERE name='goal_cutover_receipt'").get()||!db.prepare('SELECT 1 FROM goal_cutover_receipt WHERE id=1').get()))throw Error('Candidate runtime cannot execute unaudited migration');
     this.transitions=new SqliteGoalTransitions(db,reducer);
     this.plans=new SqliteGoalPlans(db,this.transitions);
     this.registry=new SqliteGoalWorkerRegistry(db,limits);
@@ -46,6 +47,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
       return r;
     }catch(e){this.db.exec('ROLLBACK');throw e;}
   }
+  runtimeMode(){return String(this.db.prepare('SELECT mode FROM goal_runtime_identity').get()?.mode);}
   createGoal(g:GoalDefinition){this.tx(()=>this.plans.create(g));}
   reviseGoal(g:GoalDefinition,v:number){return this.tx(()=>this.plans.revise(g,v));}
   getGoal(id:string){return getGoal(this.db,id);}

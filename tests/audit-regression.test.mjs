@@ -161,10 +161,13 @@ test('Bug 1b & 1c: retry carries original eventIds to verified across restart, a
 
       // Bug 1c: simulate storage failure during commitStepSettlement -> delivery MUST remain pending (not acked)
       const origCommit = env.store.schedule.commitStepSettlement.bind(env.store.schedule);
-      let failOnce = true;
+      let failOnce = true, queuedAtDurableSettlement = false;
       env.store.schedule.commitStepSettlement = (...args) => {
         if (failOnce) { failOnce = false; throw new Error('sqlite busy'); }
-        return origCommit(...args);
+        const result = origCommit(...args);
+        // Observe the committed event before the retry timer can dispatch it, rather than racing the timer under CI load.
+        if (env.store.events.listBySlug('blog-ops').find(e => e.id === evt.id)?.status === 'queued') queuedAtDurableSettlement = true;
+        return result;
       };
       const failReceipt = { taskId: task1.id, scopeId: 'ws:blog-ops', status: 'failed', summary: 'ECONNRESET', finishedAt: new Date().toISOString() };
       env.store.tasks.finish(failReceipt, 'ECONNRESET');
@@ -174,7 +177,7 @@ test('Bug 1b & 1c: retry carries original eventIds to verified across restart, a
 
       // Replay pending delivery -> settles event to queued, schedules retry task2 carrying original eventIds, acks task1
       await until(() => env.store.tasks.listPendingDeliveries().length === 0, 'task1 acked after replay');
-      assert.equal(env.store.events.listBySlug('blog-ops').find((e) => e.id === evt.id).status, 'queued');
+      assert.equal(queuedAtDurableSettlement, true);
 
       let task2;
       await until(() => {
