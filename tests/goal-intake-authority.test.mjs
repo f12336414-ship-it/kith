@@ -30,5 +30,5 @@ test('explicit new-mail monitoring with a single verified account installs scope
   const a=await fixture(t,output,[{capability:'email.read',target:'mailbox:fixture:INBOX',label:'fixture',sourceId:'email:fixture',email:'fixture@example.test'}]);
   const g=await a.submit('mail','收到新邮件时通知我');
   const trigger=g.definition.triggerSpec.find(t=>t.kind==='event');
-  assert.equal(trigger.sourceId,'email:fixture');assert.equal(a.port.root(g.definition.authorizationRef).rules[0].mode,'notify');assert.equal(a.port.listOccurrences(10).length,0);
+  assert.equal(trigger.sourceId,'email:fixture');assert.equal(a.port.root(g.definition.authorizationRef).rules[0].mode,'notify');assert.equal(a.port.root(g.definition.authorizationRef).validUntil,253402300799999);assert.equal(a.port.listOccurrences(10).length,0);
 });

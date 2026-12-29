@@ -1,3 +1,4 @@
+export const GOAL_AUTHORIZATION_UNTIL_REVOKED=253402300799999;
 export type OperationRisk='low'|'medium'|'high'|'critical';
 export type GoalAuthorizationMode='automatic'|'notify'|'approve'|'deny';
 export interface GoalAuthorizationRule{id:string;capability:string;target:string;targetMatch?:'exact'|'origin';maxRisk:OperationRisk;mode:GoalAuthorizationMode}

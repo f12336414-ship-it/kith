@@ -192,3 +192,14 @@ test('schedule-only revision waits for an active run, then carries unchanged val
   assert.equal(f.port.applySchedules(9),1);assert.equal(f.port.getGoal('g').revision,2);assert.equal(f.port.pendingSchedule('g'),null);
   assert.deepEqual(f.port.root('root'),{...root,goalRevision:2,revision:2});assert.equal(f.port.getRun(run.id).goalRevision,1);
 });
+
+test('revoking a long-term root immediately fences active task authority without deleting goal or historical authorization',t=>{
+  const f=fixture(t);f.kernel.createGoal(goal({authorizationRef:'root',kind:'recurring',triggerSpec:[{id:'manual',kind:'manual',overlap:'skip'}]}));f.register('w');
+  const root={id:'root',goalId:'g',goalRevision:1,revision:1,validFrom:0,validUntil:253402300799999,revokedAt:null,rules:[{id:'r',capability:'fixture.read',target:'fixture:one',maxRisk:'low',mode:'automatic'}]};
+  assert.equal(f.authority.installOwnerAuthorization(root),true);
+  const run=f.kernel.trigger('g','first',[spec('one')],1),task=f.port.listTasks(run.id)[0],a=f.port.claim(task.id,2,100).attempt;
+  assert.equal(f.port.attemptActive(a.id,a.leaseToken,3),true);
+  assert.equal(f.authority.installOwnerAuthorization({...root,revision:2,revokedAt:4}),true);
+  assert.equal(f.port.attemptActive(a.id,a.leaseToken,5),false);assert.equal(f.port.renew(a.id,a.leaseToken,5,100),false);
+  assert.equal(f.port.getGoal('g').state,'active');assert.equal(f.db.prepare('SELECT count(*) n FROM goal_authorization_versions WHERE id=?').get('root').n,2);
+});

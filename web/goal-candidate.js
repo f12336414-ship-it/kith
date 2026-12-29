@@ -5,9 +5,23 @@ const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'�
 const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',budget:'目标预算已达上限'};
 let snapshot,view='chat',tab='once',loading=false,lastSnapshot='',lastChat='',lastFull=0;
 const btn=(text,action,id,revision='')=>`<button data-action="${esc(action)}" data-id="${esc(id)}" data-revision="${esc(revision)}">${esc(text)}</button>`;
-const permissionChoice=(risk,mode,id)=>'<select data-permission-rule="'+esc(id)+'" '+(risk==='critical'?'disabled':'')+'><option value="automatic" '+(mode==='automatic'&&risk!=='critical'?'selected':'')+'>目标内自动</option><option value="notify" '+(mode==='notify'&&risk!=='critical'?'selected':'')+'>操作提醒</option><option value="approve" '+(mode==='approve'||risk==='critical'?'selected':'')+'>逐次确认</option></select>';
+const UNTIL_REVOKED=253402300799999;
+const permissionChoice=(risk,mode,id,allowDeny=false)=>{
+  const modes=risk==='critical'?[['approve','逐次确认']]:[['automatic','目标内自动'],['notify','操作提醒'],['approve','逐次确认']];
+  if(allowDeny)modes.push(['deny','禁止']);
+  return '<select data-permission-rule="'+esc(id)+'">'+modes.map(([v,label])=>'<option value="'+v+'" '+(mode===v?'selected':'')+'>'+label+'</option>').join('')+'</select>';
+};
 const budgetButton=(r,id,action)=>r.budget?'<p class="meta">模型步数 '+r.budget.chargedSteps+'/'+r.budget.policy.maxModelSteps+' · 生成 Token '+r.budget.chargedGeneratedTokens+'/'+r.budget.policy.maxGeneratedTokens+'</p>'+btn('调整本次预算',action,id,r.budget.version):'';
-function goalAuthorization(g){if(g.state==='archived'||!g.authorizationRef)return '';const now=Date.now(),root=g.authorization,valid=root&&root.goalRevision===g.revision&&root.revokedAt===null&&root.validFrom<=now&&root.validUntil>now;if(valid)return '<p class="meta">目标范围已授权 · '+new Date(root.validUntil).toLocaleDateString()+' 到期</p>';if(!g.authorizationProposal?.length)return '<p class="meta">待明确外部能力和目标范围</p>';return '<details open><summary>目标授权（仅需确认一次）</summary>'+g.authorizationProposal.map(r=>'<p>'+esc(r.capability)+' · '+esc(r.target)+' · '+esc(r.maxRisk)+' '+permissionChoice(r.maxRisk,r.mode,r.id)+'</p>').join('')+btn('授权本目标','goal-authorize',g.id,g.revision)+'</details>';}
+function goalAuthorization(g){
+  if(g.state==='archived'||!g.authorizationRef)return '';
+  const now=Date.now(),root=g.authorization,valid=root&&root.goalRevision===g.revision&&root.revokedAt===null&&root.validFrom<=now&&root.validUntil>now;
+  const rules=root&&root.goalRevision===g.revision?root.rules:g.authorizationProposal??[];
+  if(!rules.length)return '<p class="meta">待明确外部能力和目标范围</p>';
+  const expiration=valid?(root.validUntil===UNTIL_REVOKED?'直到撤销':new Date(root.validUntil).toLocaleDateString()+' 到期'):'尚未授权';
+  return '<details '+(valid?'':'open')+'><summary>'+(valid?'目标范围已授权 · '+expiration:'目标授权（仅需确认一次）')+'</summary>'+rules.map(r=>'<p>'+esc(r.capability)+' · '+esc(r.target)+' · '+esc(r.maxRisk)+' '+permissionChoice(r.maxRisk,r.mode,r.id,true)+'</p>').join('')+
+    '<label>有效期<select data-grant-expiry>'+(valid?'<option value="keep" selected>保持当前有效期</option>':'')+'<option value="1" '+(!valid&&g.kind==='once'?'selected':'')+'>1 天</option><option value="30">30 天</option><option value="90">90 天</option><option value="365">1 年</option><option value="until" '+(!valid&&g.kind==='recurring'?'selected':'')+'>直到撤销</option></select></label>'+
+    btn(valid?'更新目标授权':'授权本目标','goal-authorize',g.id,g.revision)+(valid?btn('撤销授权','goal-revoke',g.id,g.revision):'')+'</details>';
+}
 function occurrenceBudget(g){const o=snapshot.occurrences.find(o=>o.goalId===g.id&&o.reason==='goal_budget_exhausted');return o?budgetButton(o,JSON.stringify([o.goalId,o.key]),'budget-occurrence'):'';}
 const chip=s=>`<span class="chip">${esc(states[s]??s)}</span>`;
 async function api(path='',body){
@@ -62,9 +76,21 @@ document.addEventListener('click',async e=>{
   else if(a==='budget-run'||a==='budget-occurrence'){let run;if(a==='budget-run')run=snapshot.runs.find(r=>r.id===b.dataset.id);else{const [g,k]=JSON.parse(b.dataset.id);const o=snapshot.occurrences.find(o=>o.goalId===g&&o.key===k);if(o)run={...o,goalRevision:o.goalRevision};}const u=run?.budget;if(!u)return;
     if(!window.confirm('将本次目标的模型步数、生成 Token 和执行时限上限增加一倍？'))return;
     route='/extend-budget';body={scope:{goalId:run.goalId,revision:run.goalRevision,key:run.key},version:u.version,policy:{maxModelSteps:Math.min(4096,u.policy.maxModelSteps*2),maxGeneratedTokens:Math.min(16777216,u.policy.maxGeneratedTokens*2),maxWallMs:Math.min(2592000000,u.policy.maxWallMs*2)}};}
-  else if(a==='goal-authorize'){const g=snapshot.goals.find(v=>v.id===b.dataset.id);if(!g?.authorizationProposal?.length)return;
-    if(!window.confirm('确认只授权此目标列出的对象和操作范围？关键风险仍会单独提醒。'))return;
-    route='/goals/'+id+'/authorization';const now=Date.now();body={authorization:{id:g.authorizationRef,revision:(g.authorization?.revision??0)+1,goalId:g.id,goalRevision:g.revision,validFrom:now,validUntil:now+(g.kind==='recurring'?30:1)*86400000,revokedAt:null,rules:g.authorizationProposal.map(r=>({...r,mode:r.maxRisk==='critical'?'approve':Array.from(b.closest('details').querySelectorAll('select')).find(el=>el.dataset.permissionRule===r.id)?.value??r.mode}))}};}
+  else if(a==='goal-authorize'){
+    const g=snapshot.goals.find(v=>v.id===b.dataset.id),now=Date.now(),root=g?.authorization,valid=root&&root.goalRevision===g.revision&&root.revokedAt===null&&root.validUntil>now;
+    const rules=root&&root.goalRevision===g.revision?root.rules:g?.authorizationProposal??[];if(!g||!rules.length)return;
+    const panel=b.closest('details'),expiry=panel.querySelector('[data-grant-expiry]').value;
+    const validUntil=expiry==='until'?UNTIL_REVOKED:expiry==='keep'&&valid?root.validUntil:now+Number(expiry)*86400000;
+    if(!Number.isSafeInteger(validUntil)||validUntil<=now)return message('请选择有效授权期限');
+    if(!window.confirm('确认只授权此目标列出的对象、操作范围及有效期？关键风险仍会单独确认。'))return;
+    route='/goals/'+id+'/authorization';
+    body={authorization:{id:g.authorizationRef,revision:(root?.revision??0)+1,goalId:g.id,goalRevision:g.revision,validFrom:now,validUntil,revokedAt:null,rules:rules.map(r=>({...r,mode:Array.from(panel.querySelectorAll('[data-permission-rule]')).find(el=>el.dataset.permissionRule===r.id)?.value??r.mode}))}};
+  }
+  else if(a==='goal-revoke'){
+    const g=snapshot.goals.find(v=>v.id===b.dataset.id),root=g?.authorization;if(!root||root.revokedAt!==null||root.goalRevision!==g.revision)return;
+    if(!window.confirm('撤销后将安全停止此目标的相关外部操作。已发生的操作不会撤回。'))return;
+    route='/goals/'+id+'/authorization';body={authorization:{...root,revision:root.revision+1,revokedAt:Date.now()}};
+  }
   else if(a==='goal-archive'){if(!window.confirm('停止后续触发并安全取消正在执行的工作？历史记录不会删除，已发生的外部操作不会撤回。'))return;route='/goals/'+id+'/archive';body={revision:Number(revision)};}
   else if(a==='goal-revise'){const g=snapshot.goals.find(v=>v.id===b.dataset.id);const current=g?.triggerSpec?.find(t=>t.kind==='interval');const raw=window.prompt('改为每隔多少分钟执行？填 0 表示仅手动触发。新计划将在当前运行结束后生效；原有每日或事件计划将被替换。',String(current?current.intervalMs/60000:0));if(raw===null)return;const interval=Number(raw);if(!Number.isInteger(interval)||interval<0||interval>43200){message('请输入 0 到 43200 分钟');return;}route='/goals/'+id+'/revise';body={revision:Number(revision),intervalMinutes:interval};}
   else if(a?.startsWith('goal-')){route='/goals/'+id+'/'+a.slice(5);body=a==='goal-run'?{requestId:crypto.randomUUID()}:{revision:Number(revision)};}

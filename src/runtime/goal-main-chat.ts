@@ -1,6 +1,6 @@
 import type {GoalChatClaim,GoalChatPort,GoalChatProposal} from '../contracts/goal-chat-types.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
-import type {GoalAuthorization,GoalAuthorizationRule} from '../contracts/goal-authority-types.js';
+import {GOAL_AUTHORIZATION_UNTIL_REVOKED,type GoalAuthorization,type GoalAuthorizationRule} from '../contracts/goal-authority-types.js';
 import type {GoalDefinition} from '../contracts/goal-runtime-types.js';
 import type {GoalProviderSession} from '../contracts/goal-execution-provider.js';
 import {estimateTokenCount} from '../kernel/context-priority.js';
@@ -112,12 +112,12 @@ export class GoalMainChat{
       if(goal.authorizationRef&&goal.authorizationProposal?.length&&this.d.installAuthorization&&/查看|读取|查询|监控|搜索|打开|read|monitor|look up/i.test(c.text)&&!/(?:不要|禁止|不需要|别|do not|don't)/i.test(c.text)){
         const allowed=new Set(this.d.readCapabilities?.()??[]),statedUrls=new Set((c.text.match(/https?:\/\/[^\s<>\"'，。；、）]+/g)??[]).map(x=>x.replace(/[.,;!)]+$/,'')));
         const rules=goal.authorizationProposal.filter(r=>allowed.has(r.capability)&&r.maxRisk==='low'&&r.mode!=='approve'&&r.targetMatch!=='origin'&&/^https?:\/\//.test(r.target)&&statedUrls.has(r.target));
-        if(rules.length===goal.authorizationProposal.length&&goal.requiredCapabilities?.every(x=>x==='goal.compute'||x.startsWith('goal.compute.')||rules.some(r=>r.capability===x)))automaticallyAuthorized=this.d.installAuthorization({id:goal.authorizationRef,goalId:goal.id,goalRevision:1,revision:1,validFrom:this.now(),validUntil:this.now()+(goal.kind==='recurring'?30:1)*86400000,revokedAt:null,rules});
+        if(rules.length===goal.authorizationProposal.length&&goal.requiredCapabilities?.every(x=>x==='goal.compute'||x.startsWith('goal.compute.')||rules.some(r=>r.capability===x)))automaticallyAuthorized=this.d.installAuthorization({id:goal.authorizationRef,goalId:goal.id,goalRevision:1,revision:1,validFrom:this.now(),validUntil:goal.kind==='recurring'?GOAL_AUTHORIZATION_UNTIL_REVOKED:this.now()+86400000,revokedAt:null,rules});
       }
       const event=goal.triggerSpec?.find(t=>t.kind==='event');
       if(!automaticallyAuthorized&&event?.kind==='event'&&goal.authorizationRef&&this.d.installAuthorization&&goal.authorizationProposal?.length===1&&goal.authorizationProposal[0].capability==='email.read'&&!/(?:不要|禁止|不需要|别|do not|don't)/i.test(c.text)){
         const resource=this.d.knownResources?.().find(r=>r.sourceId===event.sourceId&&r.capability==='email.read'&&r.target===goal.authorizationProposal![0].target);
-        if(resource)automaticallyAuthorized=this.d.installAuthorization({id:goal.authorizationRef,goalId:goal.id,goalRevision:1,revision:1,validFrom:this.now(),validUntil:this.now()+30*86400000,revokedAt:null,rules:[{...goal.authorizationProposal[0],maxRisk:'medium',mode:'notify'}]});
+        if(resource)automaticallyAuthorized=this.d.installAuthorization({id:goal.authorizationRef,goalId:goal.id,goalRevision:1,revision:1,validFrom:this.now(),validUntil:GOAL_AUTHORIZATION_UNTIL_REVOKED,revokedAt:null,rules:[{...goal.authorizationProposal[0],maxRisk:'medium',mode:'notify'}]});
       }
       const timing=goal.triggerSpec?.find(t=>t.kind==='daily'||t.kind==='interval'||t.kind==='event');
       const note=(goal.authorizationRef&&!automaticallyAuthorized?'；涉及外部能力，需要核对目标授权与能力。':automaticallyAuthorized?'，目标直接授权的读取范围已登记。':timing?'，已按目标周期登记。':'，正在准备执行。')+(timing?.kind==='daily'?' 每日 '+timing.scheduleLocalTime+'（'+timing.scheduleTimeZone+'）':'');
