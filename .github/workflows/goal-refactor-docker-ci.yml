@@ -1,5 +1,8 @@
 name: Goal runtime real Docker gate
 on:
+  push:
+    branches: [master]
+  pull_request:
   workflow_dispatch:
     inputs:
       free_acp_smoke:
@@ -21,6 +24,16 @@ jobs:
           cache: npm
       - name: Install Kith dependencies
         run: npm ci --ignore-scripts
+      - name: Detect Chromium binary for browser integration tests
+        run: |
+          for bin in google-chrome chromium chromium-browser; do
+            if command -v "$bin" >/dev/null 2>&1; then
+              echo "KITH_GOAL_BROWSER_BIN=$(command -v "$bin")" >> "$GITHUB_ENV"
+              echo "Detected browser binary: $(command -v "$bin")"
+              exit 0
+            fi
+          done
+          echo "No google-chrome/chromium binary found; Chrome integration tests will skip."
       - name: Build pinned memory fixture service
         run: |
           git clone https://github.com/f12336414-ship-it/kith-memory-service.git ../kith-memory-service
@@ -54,7 +67,7 @@ jobs:
   official-opencode-free-acp-smoke:
     # Explicitly opt in once; ordinary pushes never call a live provider.
     # Separate from regression and native credential gate; no user account, API key, or repo mount.
-    if: inputs.free_acp_smoke == true
+    if: github.event_name == 'workflow_dispatch' && inputs.free_acp_smoke == true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

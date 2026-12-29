@@ -26,14 +26,19 @@ export class SqliteGoalMemory{
     if(!Number.isSafeInteger(seq)||seq<0)return;
     this.db.prepare('INSERT INTO goal_memory_sync_cursor(singleton,seq) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET seq=excluded.seq').run(seq);
   }
-  trackedSourceEventIds(limit=500):string[]{
-    const n=Math.max(1,Math.min(500,limit));
+  trackedSourceEventIds(limit?:number,offset=0):string[]{
     const chatGuard=this.notTombstoned('goal-chat:','goal_memory_outbox','message_id');
     const runGuard=this.notTombstoned('goal-run:','goal_memory_run_outbox','run_id');
-    const chats=this.db.prepare(`SELECT 'goal-chat:'||goal_memory_outbox.message_id sid FROM goal_memory_outbox WHERE ${chatGuard} LIMIT ?`).all(n).map(r=>String(r.sid));
-    const remain=Math.max(0,n-chats.length);
-    const runs=remain>0?this.db.prepare(`SELECT 'goal-run:'||goal_memory_run_outbox.run_id sid FROM goal_memory_run_outbox WHERE ${runGuard} LIMIT ?`).all(remain).map(r=>String(r.sid)):[];
-    return [...chats,...runs];
+    const sql=`SELECT 'goal-chat:'||goal_memory_outbox.message_id sid FROM goal_memory_outbox WHERE ${chatGuard} UNION ALL SELECT 'goal-run:'||goal_memory_run_outbox.run_id sid FROM goal_memory_run_outbox WHERE ${runGuard} ORDER BY sid`;
+    const off=Number.isFinite(offset)?Math.max(0,Math.floor(offset)):0;
+    if(limit===undefined||!Number.isFinite(limit)){
+      return off>0
+        ?this.db.prepare(`${sql} LIMIT -1 OFFSET ?`).all(off).map(r=>String(r.sid))
+        :this.db.prepare(sql).all().map(r=>String(r.sid));
+    }
+    const n=Math.max(0,Math.floor(limit));
+    if(n===0)return [];
+    return this.db.prepare(`${sql} LIMIT ? OFFSET ?`).all(n,off).map(r=>String(r.sid));
   }
   private notTombstoned(prefix:'goal-chat:'|'goal-run:',table:'goal_memory_outbox'|'goal_memory_run_outbox',col:'message_id'|'run_id'){
     return `(${table}.reason IS NULL OR ${table}.reason!='forgotten') AND NOT EXISTS(SELECT 1 FROM goal_memory_tombstones t WHERE t.source_event_id='${prefix}'||${table}.${col} OR (${table}.remote_event_id IS NOT NULL AND t.remote_event_id=${table}.remote_event_id))`;

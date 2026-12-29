@@ -63,8 +63,9 @@ export class GoalMemoryBridge{
   private async pullRemoteTombstones(config:Config,binding:MemoryDatasetLineage):Promise<void>{
     if(typeof config.client.listChanges!=='function'||!this.store.recordTombstones||!this.store.changeCursor||!this.store.setChangeCursor)return;
     let cursor=this.store.changeCursor();
-    for(let pageIdx=0;pageIdx<10;pageIdx++){
+    for(let pageIdx=0;pageIdx<100;pageIdx++){
       if(this.closed||!goalMemoryConnectionCurrent(this.config,config))return;
+      const prevCursor=cursor;
       const page=await config.client.listChanges(cursor,200,{role:'sync'},binding);
       if(this.closed||!goalMemoryConnectionCurrent(this.config,config))return;
       const actual=lineage(page);
@@ -78,7 +79,7 @@ export class GoalMemoryBridge{
         this.store.setChangeCursor(nextSeq);
         cursor=nextSeq;
       }
-      if(changes.length<200||nextSeq<maxChangeSeq)break;
+      if(changes.length<200||nextSeq<=prevCursor)break;
     }
   }
   async sync(){

@@ -7,7 +7,7 @@ interface Store{
   recordOwnerCorrection(operationId:string,memoryId:string,value:string,now:number):MemoryEventBatchItem|null;
   settle(batch:readonly MemoryEventBatchItem[],result:MemorySyncEventsResponse,now:number):void;
   recordTombstones?(sourceEventIds:readonly string[],meta:{memoryId?:string;operationId?:string;at:number}):number;
-  trackedSourceEventIds?(limit?:number):string[];
+  trackedSourceEventIds?(limit?:number,offset?:number):string[];
 }
 const isRevisionConflict=(error:unknown)=>{
   if(!(error instanceof Error))return false;
@@ -109,16 +109,19 @@ export class GoalMemoryOwner{
       if(expectedGenerationId&&l.generationId!==expectedGenerationId)return {state:'conflict',reason:'memory_generation_mismatch'};
       if(this.store.recordTombstones){
         if(typeof c.client.checkEvents==='function'&&this.store.trackedSourceEventIds){
-          const tracked=this.store.trackedSourceEventIds(500);
-          if(tracked.length){
-            const checked=await c.client.checkEvents({sourceId:c.sourceId,sourceEventIds:tracked},{role:'sync'});
+          const tracked=this.store.trackedSourceEventIds();
+          for(let i=0;i<tracked.length;i+=500){
+            if(!goalMemoryConnectionCurrent(this.config,c))return {state:'unavailable',reason:'memory_lineage_unverified'};
+            const batch=tracked.slice(i,i+500);
+            const checked=await c.client.checkEvents({sourceId:c.sourceId,sourceEventIds:batch},{role:'sync'});
             if(!goalMemoryConnectionCurrent(this.config,c))return {state:'unavailable',reason:'memory_lineage_unverified'};
             if(checked?.tombstoned?.length)this.store.recordTombstones(checked.tombstoned,{at:this.now()});
           }
         }
         if(typeof c.client.listChanges==='function'){
           let cursor=0;
-          for(let i=0;i<10;i++){
+          for(let i=0;i<1000;i++){
+            if(!goalMemoryConnectionCurrent(this.config,c))return {state:'unavailable',reason:'memory_lineage_unverified'};
             const page=await c.client.listChanges(cursor,200,{role:'sync'},l);
             if(!goalMemoryConnectionCurrent(this.config,c))return {state:'unavailable',reason:'memory_lineage_unverified'};
             const changes=Array.isArray(page.changes)?page.changes:[];
