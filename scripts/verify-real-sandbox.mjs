@@ -21,7 +21,7 @@ try{
   const context=mkdtempSync(join(tmpdir(),'kith-goal-acp-image-'));
   try{
     for(const f of ['Dockerfile','acp-entry.mjs'])copyFileSync('tests/goal-acp-fixture/'+f,join(context,f));
-    for(const f of ['goal-acp-guest-relay.js','goal-acp-relay-frame.js'])copyFileSync('dist/adapters/sandbox/'+f,join(context,f));
+    for(const f of ['goal-acp-guest-relay.js','goal-acp-relay-frame.js','goal-acp-guest-tunnels.js'])copyFileSync('dist/adapters/sandbox/'+f,join(context,f));
     run('docker',['--host=unix:///var/run/docker.sock','build','-t','kith-goal-acp-fixture:local',context]);
   }finally{rmSync(context,{recursive:true,force:true});}
   const image=spawnSync('docker',['--host=unix:///var/run/docker.sock','image','inspect','kith-goal-acp-fixture:local','--format','{{.Id}}'],{encoding:'utf8'});

@@ -17,15 +17,32 @@ import {redactSecrets} from '../kernel/dlp.js';
 import {resolveModel} from '../runtime/model-routing.js';
 import {isLocalModelUrl,type ModelPin} from '../contracts/model-types.js';
 import {createGoalRuntimeHost} from './goal-runtime-host.js';
+import {nativeCodexConfig} from './goal-native-config.js';
 
 export async function startGoalApplication(workspace:string,webDir:string){
   const settings=new SettingsStore(workspace),secrets=new SecretsStore(workspace);
   const executionImageId=process.env.KITH_GOAL_ACP_IMAGE_ID?.replace(/^sha256:/,'');
   if(executionImageId&&!/^[a-f0-9]{64}$/.test(executionImageId))throw Error('Invalid reviewed ACP image identity');
-  const model=()=>{
-    const config=settings.get(),pin=resolveModel(config.models,'task'),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version);
-    if(!target||target.kind!=='api')throw Error('Goal candidate requires reviewed API connection; ACP sandbox pending validation');
-    return {pin,catalogRevision:config.models.revision,capacity:Math.min(7,target.maxTasks),executionImageId};
+  const nativeImageId=process.env.KITH_GOAL_NATIVE_CODEX_IMAGE_ID?.replace(/^sha256:/,'');
+  if(nativeImageId&&!/^[a-f0-9]{64}$/.test(nativeImageId))throw Error('Invalid reviewed native Codex image identity');
+  const nativeConnection=(pin:ModelPin)=>{
+    const config=settings.get(),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version&&(!pin.model||c.models.includes(pin.model)));
+    return nativeImageId&&target?.kind==='acp'&&target.acp.preset==='codex'?nativeCodexConfig(nativeImageId,target.id,target.acp.profileId,config.network.proxyUrl):null;
+  };
+  const selectModel=(lane:'chat'|'task')=>{
+    const config=settings.get(),pin=resolveModel(config.models,lane),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version);
+    if(!target)throw Error('Pinned model connection unavailable');
+    if(target.kind==='acp'){
+      if(!nativeConnection(pin))throw Error('Native ACP connection has no reviewed isolated adapter');
+      return {pin,catalogRevision:config.models.revision,capacity:1,executionImageId:nativeImageId,executionKind:'native-codex' as const};
+    }
+    const compatible=lane==='task'&&['openai','openai-compatible'].includes(target.provider)&&!!executionImageId;
+    return {pin,catalogRevision:config.models.revision,capacity:Math.min(7,target.maxTasks),executionImageId:compatible?executionImageId:undefined,executionKind:compatible?'acp-api' as const:'api' as const};
+  };
+  const model=()=>selectModel('task'),mainModel=()=>selectModel('chat');
+  const modelCapacity=()=>{
+    const config=settings.get();
+    return {revision:config.models.revision,connections:config.models.connections.filter(c=>c.kind==='api'||c.acp.preset==='codex').map(c=>({connectionId:c.id,connectionVersion:c.version,capacity:c.kind==='acp'?1:Math.min(7,c.maxTasks)}))};
   };
   const openModel=(pin:ModelPin)=>{
     const config=settings.get(),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version&&c.models.includes(pin.model));
@@ -67,7 +84,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
   };
   const emailPool=new GoalEmailPool(()=>settings.get().emails??[],key=>secrets.get(key),new EmailService(settings,secrets));
   const gateway=new GoalMcpPool(workspace,key=>secrets.get(key));
-  const host=createGoalRuntimeHost({workspace,model,openModel,acpConnection,memory,emailPool:()=>emailPool.snapshot(),browserProfiles:configuredBrowserProfiles,mcpPool:()=>gateway.snapshot(),refreshMcp:()=>gateway.refresh(),onError:code=>console.warn('[kith] Goal runtime:',code)});
+  const host=createGoalRuntimeHost({workspace,model,mainModel,modelCapacity,nativeConnection,openModel,acpConnection,memory,emailPool:()=>emailPool.snapshot(),browserProfiles:configuredBrowserProfiles,mcpPool:()=>gateway.snapshot(),refreshMcp:()=>gateway.refresh(),onError:code=>console.warn('[kith] Goal runtime:',code)});
   const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,chat:host.chat,createGoal:g=>host.kernel.createGoal(g),installRoot:r=>host.authority.installOwnerAuthorization(r),
     browserArtifacts:t=>host.browserJournal.listArtifacts(t),browserArtifact:id=>host.browserJournal.getArtifact(id),authorization:id=>host.port.root(id),skillVersions:()=>host.skills.versions(),incidents:t=>host.incidents.list(t),budgetUsage:s=>host.port.budgets.usage(s),extendBudget:(s,v,p,n)=>host.port.extendBudget(s,v,p,n),
     pendingScopeRequests:()=>host.port.pendingScopeRequests(),resolveScopeRequest:(id,v,a,n,m)=>host.port.resolveScopeRequest(id,v,a,n,m),

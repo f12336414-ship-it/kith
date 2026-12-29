@@ -1,0 +1,53 @@
+import type {ModelPin} from '../../../contracts/model-types.js';
+import type {GoalModelTool,GoalProviderSession,GoalModelResult} from '../../../contracts/goal-execution-provider.js';
+import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
+import {AcpEngine} from './acp-engine.js';
+import {GoalAcpMcpService} from './goal-acp-mcp-service.js';
+interface Services{
+  active():boolean;
+  model(body:Record<string,unknown>,signal:AbortSignal):Promise<unknown>;
+  mcp(body:Record<string,unknown>,signal:AbortSignal):Promise<unknown>;
+}
+export class GoalNativeAcpProvider implements GoalProviderSession{
+  private engine?:AcpEngine;
+  private mcp?:GoalAcpMcpService;
+  private running?:Promise<GoalModelResult>;
+  private closed=false;
+  private readonly abort=new AbortController();
+  private stopWork?:Promise<{confirmed:boolean;evidence:string}>;
+  constructor(readonly pin:ModelPin,private readonly taskId:string,private readonly factory:(services:Services)=>AcpTransportFactory,private readonly live:()=>boolean){}
+  prompt(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal){
+    if(this.closed||this.running||!this.live())throw Error('Native ACP scope inactive');
+    this.running=this.run(text,tools,limits,AbortSignal.any([signal,this.abort.signal]));
+    return this.running;
+  }
+  private async run(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal){
+    let prompting=false,calls=0,chars=0;
+    const started=Date.now(),active=()=>!signal.aborted&&!this.closed&&this.live(),promptActive=()=>active()&&prompting;
+    const managed=tools.map(t=>({...t,invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{calls++;return t.invoke(args,s);}}));
+    const mcp=new GoalAcpMcpService(managed,promptActive,limits.toolCalls);
+    this.mcp=mcp;
+    const transport=this.factory({active,model:async()=>{throw Error('Native provider cannot use API substitution');},mcp:(body,s)=>mcp.handle(body,s)});
+    const engine=new AcpEngine({preset:'custom',model:this.pin.model},undefined,undefined,45000,undefined,undefined,transport);
+    this.engine=engine;
+    const session=await engine.createSession({lane:'task',taskId:this.taskId,cwd:'/work',mcpServers:[],signal,isExecutionActive:active,
+      onPermission:async req=>{
+        const option=req.options.find(o=>o.kind==='allow_once'),permitted=tools.some(t=>req.toolName==='kith_goal_gateway_'+t.name||req.toolName==='mcp__kith_goal_gateway__'+t.name);
+        return promptActive()&&permitted&&option?{outcome:'selected',optionId:option.optionId}:{outcome:'cancelled',reason:'Only the verified Goal gateway is allowed'};
+      }});
+    prompting=true;
+    try{
+      const result=await session.prompt(text,{onTextDelta:s=>{chars+=s.length;if(chars>Math.min(120000,limits.outputTokens*8))this.abort.abort();},onToolUpdate:(_,__,status)=>{if(status==='pending'&&calls>=limits.toolCalls)this.abort.abort();}});
+      signal.throwIfAborted();
+      return {text:result.text,stopReason:result.stopReason,modelSteps:limits.steps,toolCalls:calls,inputTokens:result.inputTokens??null,outputTokens:result.outputTokens??null,durationMs:Date.now()-started};
+    }finally{prompting=false;}
+  }
+  stop(){return this.stopWork??=(async()=>{
+    this.closed=true;
+    this.abort.abort();
+    const work=Promise.allSettled([this.engine?.dispose(),this.mcp?.stop(),this.running]);
+    const result=await Promise.race([work,new Promise<null>(r=>setTimeout(()=>r(null),15000).unref())]);
+    const confirmed=!!result&&result[0].status==='fulfilled'&&result[1].status==='fulfilled';
+    return {confirmed,evidence:confirmed?'native_acp_and_managed_calls_stopped':'native_acp_stop_unverified'};
+  })().then(result=>{if(!result.confirmed)this.stopWork=undefined;return result;});}
+}

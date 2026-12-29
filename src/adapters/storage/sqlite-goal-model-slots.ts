@@ -11,6 +11,7 @@ export class SqliteGoalModelSlots{
       owner_json TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN('main','planner','verifier','evaluator')),created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_goal_aux_model ON goal_aux_model_slots(connection_id);`);
   }
+  active(id:string,pin:ModelPin){return !!this.db.prepare('SELECT 1 FROM goal_aux_model_slots WHERE id=? AND connection_id=? AND connection_version=? AND owner_json=?').get(id,pin.connectionId,pin.version,JSON.stringify(this.owner));}
   available(pin:ModelPin){
     const r=this.db.prepare('SELECT * FROM goal_model_capacity WHERE connection_id=?').get(pin.connectionId);
     if(!r||r.connection_version!==pin.version||Number(r.capacity)<1)return false;
@@ -32,10 +33,10 @@ export class SqliteGoalModelSlots{
   release(id:string){
     return this.db.prepare('DELETE FROM goal_aux_model_slots WHERE id=? AND owner_json=?').run(id,JSON.stringify(this.owner)).changes===1;
   }
-  recover(){
+  recover(canRelease:(id:string)=>boolean=()=>true){
     let count=0;
     for(const r of this.db.prepare('SELECT * FROM goal_aux_model_slots').all()){
-      if(hostProcessGone(JSON.parse(String(r.owner_json)) as GoalHostIdentity,this.owner))count+=Number(this.db.prepare('DELETE FROM goal_aux_model_slots WHERE id=?').run(String(r.id)).changes);
+      if(canRelease(String(r.id))&&hostProcessGone(JSON.parse(String(r.owner_json)) as GoalHostIdentity,this.owner))count+=Number(this.db.prepare('DELETE FROM goal_aux_model_slots WHERE id=?').run(String(r.id)).changes);
     }
     return count;
   }

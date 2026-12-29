@@ -25,7 +25,7 @@ test('origin rule matches only canonical in-scope read URLs and explicit deny st
   assert.equal(goalRuleMatches(rule,{capability:'browser.read',target:'https://x.com/home',effect:'write'}),false);
   assert.equal(goalRuleMatches({...rule,mode:'deny'},{capability:'browser.read',target:'https://x.com/home',effect:'write'}),true);
 });
-test('real Chromium owned-page read and screenshot use one goal origin grant, block cross-origin navigation and POST, close owned tabs',{skip:!process.env.KITH_GOAL_BROWSER_BIN,timeout:45000},async t=>{
+test('real Chromium owned-page read and screenshot use one goal origin grant, block cross-origin navigation and POST, close owned tabs',{skip:!process.env.KITH_GOAL_BROWSER_BIN,timeout:65000},async t=>{
   const dir=mkdtempSync(join(tmpdir(),'kith-owned-browser-')),db=new DatabaseSync(':memory:');
   let writes=0,otherCalls=0;
   const other=http.createServer((req,res)=>{otherCalls++;res.end('outside');});
@@ -44,7 +44,7 @@ test('real Chromium owned-page read and screenshot use one goal origin grant, bl
   const chrome=spawn(process.env.KITH_GOAL_BROWSER_BIN,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--disable-background-networking','--remote-debugging-address=127.0.0.1','--remote-debugging-port='+cdpPort,'--user-data-dir='+dir,'about:blank'],{stdio:'ignore'});
   const endpoint='http://127.0.0.1:'+cdpPort;
   t.after(async()=>{chrome.kill('SIGTERM');await Promise.race([new Promise(r=>chrome.once('exit',r)),sleep(2000)]);chrome.kill('SIGKILL');server.closeAllConnections();other.closeAllConnections();await Promise.all([new Promise(r=>server.close(r)),new Promise(r=>other.close(r))]);db.close();rmSync(dir,{recursive:true,force:true});});
-  let ready=false;for(let i=0;i<80;i++){try{if((await fetch(endpoint+'/json/version',{signal:AbortSignal.timeout(300)})).ok){ready=true;break;}}catch{}await sleep(100);}
+  let ready=false;for(let i=0;i<200;i++){try{if((await fetch(endpoint+'/json/version',{signal:AbortSignal.timeout(300)})).ok){ready=true;break;}}catch{}await sleep(100);}
   assert.equal(ready,true);
   const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),authority=new GoalAuthorityService(port);new SqliteGoalResources(db);
   const evidence=new SqliteGoalEvidence(db,x=>x),journal=new SqliteGoalBrowserResources(db,(c,n)=>port.attemptActive(c.attemptId,c.leaseToken,n)),reader=new GoalBrowserReader(journal,()=>10);

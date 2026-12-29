@@ -1,0 +1,5 @@
+allowed_approval_policies = ["on-request"]
+allowed_approvals_reviewers = ["user"]
+allowed_permission_profiles = ["kith_native"]
+[permissions.filesystem]
+deny_read = ["/home/kith/codex/auth.json", "/home/kith/codex/.kith-isolation-canary"]

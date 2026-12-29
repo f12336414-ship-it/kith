@@ -12,6 +12,9 @@ import {GoalEventPoller} from '../runtime/goal-event-poller.js';
 import type {GoalEmailEntry} from '../adapters/email/goal-email-pool.js';
 import {SqliteGoalBrowserResources} from '../adapters/storage/sqlite-goal-browser-resources.js';
 import {GoalBrowserReader} from '../adapters/browser/goal-browser-reader.js';
+import {SqliteGoalAuxAcpResources} from '../adapters/storage/sqlite-goal-aux-acp-resources.js';
+import {openGoalNativeProvider} from './goal-native-provider-wiring.js';
+import type {GoalExecutionKind,GoalNativeProviderConfig} from '../contracts/goal-native-provider.js';
 import {SqliteGoalAcpResources} from '../adapters/storage/sqlite-goal-acp-resources.js';
 import {GoalAcpDockerSandbox} from '../adapters/sandbox/goal-acp-docker-sandbox.js';
 import {GoalAcpProvider} from '../adapters/engines/acp/goal-acp-provider.js';
@@ -46,7 +49,10 @@ import type {ModelPin} from '../contracts/model-types.js';
 import type {GoalAttempt} from '../contracts/goal-runtime-types.js';
 export type {ReviewedGoalBlueprint} from './goal-worker-catalog.js';
 interface Options{
-  workspace:string;model():{pin:ModelPin;catalogRevision:number;capacity:number;executionImageId?:string};
+  workspace:string;model():{pin:ModelPin;catalogRevision:number;capacity:number;executionImageId?:string;executionKind?:GoalExecutionKind};
+  mainModel?():ReturnType<Options['model']>;
+  modelCapacity?():{revision:number;connections:readonly {connectionId:string;connectionVersion:number;capacity:number}[]};
+  nativeConnection?(pin:ModelPin):GoalNativeProviderConfig|null;
   openModel(pin:ModelPin):GoalProviderSession;
   acpConnection?(pin:ModelPin,imageId:string):{baseUrl:string;key:string;proxyUrl?:string};
   blueprints?():readonly ReviewedGoalBlueprint[];
@@ -68,7 +74,8 @@ export function createGoalRuntimeHost(o:Options){
     const incidents=new SqliteGoalIncidents(db,redactSecrets,canMoveIncident),skills=new SqliteGoalSkills(db,decideGoalSkill),pool=new GoalSkillPool(o.workspace);
     const harnessVersion=fingerprint(['goal-harness-v1',...['../runtime/goal-execution-supervisor.js','../runtime/goal-skill-evaluator.js','../runtime/goal-model-coordinator.js','../runtime/goal-tool-boundary.js','./goal-worker-catalog.js'].map(file=>fs.readFileSync(new URL(file,import.meta.url),'utf8'))]);
     const now=o.now??Date.now,slots=new SqliteGoalModelSlots(db);
-    slots.recover();
+    const auxAcp=new SqliteGoalAuxAcpResources(db),auxSandbox=new GoalAcpDockerSandbox(auxAcp,undefined,now);
+    slots.recover(id=>!auxAcp.activeForSlot(id));
     const scopeActive=(a:GoalAttempt,time:number)=>port.attemptActive(a.id,a.leaseToken,time);
     const acpJournal=new SqliteGoalAcpResources(db,scopeActive),sandbox=new GoalAcpDockerSandbox(acpJournal,undefined,now);
     const browserJournal=new SqliteGoalBrowserResources(db,(c,n)=>port.attemptActive(c.attemptId,c.leaseToken,n)),browserReader=new GoalBrowserReader(browserJournal,now);
@@ -85,7 +92,7 @@ export function createGoalRuntimeHost(o:Options){
         skillEvaluation=evaluateSkill().catch(()=>{}).finally(()=>{skillEvaluation=undefined;});
       }
       if(o.refreshMcp&&!mcpRefresh)mcpRefresh=o.refreshMcp().catch(()=>{}).finally(()=>{mcpRefresh=undefined;refresh();});
-      cleanup=Promise.allSettled([...acpJournal.cleanupCandidates().map(r=>sandbox.reclaim(r)),...browserJournal.cleanupCandidates().map(r=>browserReader.stop(r.id)),...Array.from(auxiliaryStops.values()).map(p=>p.stop())]).then(()=>{}).finally(()=>{cleanup=undefined;});
+      cleanup=Promise.allSettled([...auxAcp.recoverable().map(r=>auxSandbox.reclaim(r)),...acpJournal.cleanupCandidates().map(r=>sandbox.reclaim(r)),...browserJournal.cleanupCandidates().map(r=>browserReader.stop(r.id)),...Array.from(auxiliaryStops.values()).map(p=>p.stop())]).then(()=>{slots.recover(id=>!auxAcp.activeForSlot(id));}).finally(()=>{cleanup=undefined;});
     }
     const pendingProviderStops=new Map<string,()=>Promise<{confirmed:boolean;evidence:string}>>();
     const catalog=createGoalWorkerCatalog(o,{port,kernel,skills,pool,browserReader,now}),{refresh,scoped,ensureWorker}=catalog;
@@ -97,14 +104,19 @@ export function createGoalRuntimeHost(o:Options){
     function modelConfig(){return o.model();}
     const auxiliaryStops=new Map<string,GoalProviderSession>();
     function modelAvailable(){try{return slots.available(modelConfig().pin);}catch{return false;}}
+    function mainAvailable(){try{return slots.available((o.mainModel?.()??modelConfig()).pin);}catch{return false;}}
     function openAux(kind:'main'|'planner'|'verifier'|'evaluator',scope?:GoalBudgetScope):GoalProviderSession{
-      const pin=modelConfig().pin,id=slots.reserve(pin,kind,now());
+      const pin=(kind==='main'?o.mainModel?.()??modelConfig():modelConfig()).pin,id=slots.reserve(pin,kind,now());
       if(!id)throw Error('Shared model capacity exhausted');
       if(kind!=='main'&&kind!=='evaluator'&&(!scope||!port.budgets.reserve(scope,id,kind,COORDINATOR_MODEL_LIMITS.steps,COORDINATOR_MODEL_LIMITS.outputTokens,now()))){slots.release(id);throw new GoalBudgetExceededError();}
       let provider:GoalProviderSession;
-      try{provider=o.openModel(pin);}catch(e){slots.release(id);throw e;}
+      try{const native=o.nativeConnection?.(pin);
+        provider=native?openGoalNativeProvider(pin,{id,taskId:'aux:'+id,leaseToken:id},native,auxSandbox,()=>slots.active(id,pin)&&(kind==='main'||!port.isStopped())):o.openModel(pin);
+      }catch(e){slots.release(id);throw e;}
       let stopping:Promise<{confirmed:boolean;evidence:string}>|undefined;
-      const stop=()=>stopping??=provider.stop().then(proof=>{
+      const stop=()=>stopping??=provider.stop().then(async proof=>{
+        if(proof.confirmed&&auxAcp.activeForSlot(id)){for(const r of auxAcp.outstanding().filter(r=>r.attemptId===id))await auxSandbox.reclaim(r);}
+        proof={...proof,confirmed:proof.confirmed&&!auxAcp.activeForSlot(id)};
         if(proof.confirmed){slots.release(id);auxiliaryStops.delete(id);}
         else{auxiliaryStops.set(id,handle);stopping=undefined;}
         return proof;
@@ -150,7 +162,11 @@ export function createGoalRuntimeHost(o:Options){
       if(!resource)throw Error('Attempt resource admission denied');
       let provider:GoalProviderSession;
       try{
-        if(worker.executionImageId){
+        if(worker.executionKind==='native-codex'){
+          const native=o.nativeConnection?.(worker.modelPin);
+          if(!native||native.imageId!==worker.executionImageId)throw Error('Pinned native ACP configuration changed');
+          provider=openGoalNativeProvider(worker.modelPin,attempt,native,sandbox,()=>scopeActive(attempt,now()));
+        }else if(worker.executionImageId){
           if(!o.acpConnection)throw Error('Pinned ACP connection unavailable');
           provider=new GoalAcpProvider(worker.modelPin,task.id,s=>sandbox.factory(attempt,worker.executionImageId!,s,true),o.acpConnection(worker.modelPin,worker.executionImageId),()=>scopeActive(attempt,now()));
         }else provider=o.openModel(worker.modelPin);
@@ -196,7 +212,7 @@ export function createGoalRuntimeHost(o:Options){
       return {provider:wrapped,tools,inputContext,stop,recordTurn:(prompt,text)=>{evidence.recordTurn(task.id,attempt.id,prompt,text,worker.modelPin,now());}};
     }});
     const chatStore=new SqliteGoalChat(db),memoryStore=new SqliteGoalMemory(db),memory=new GoalMemoryBridge(memoryStore,o.memory??(()=>null),now);
-    const chat=new GoalMainChat({chat:chatStore,knownResources:()=>[...(o.emailPool?.()??[]).flatMap(e=>[{capability:'email.read',target:e.target,label:e.label,sourceId:e.sourceId,email:e.email},...(e.manifest.tools.some(t=>t.provides.includes('email.send'))?[{capability:'email.send',target:e.sourceId+':to:<exact-recipient>',label:e.label,email:e.email}]:[])]),...(o.browserProfiles?.()??[]).flatMap(b=>['browser.read','browser.screenshot'].map(capability=>({capability,target:b.origin,label:b.name})))],installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),port,model:()=>openAux('main'),canModel:modelAvailable,createGoal:g=>kernel.createGoal(g),
+    const chat=new GoalMainChat({chat:chatStore,knownResources:()=>[...(o.emailPool?.()??[]).flatMap(e=>[{capability:'email.read',target:e.target,label:e.label,sourceId:e.sourceId,email:e.email},...(e.manifest.tools.some(t=>t.provides.includes('email.send'))?[{capability:'email.send',target:e.sourceId+':to:<exact-recipient>',label:e.label,email:e.email}]:[])]),...(o.browserProfiles?.()??[]).flatMap(b=>['browser.read','browser.screenshot'].map(capability=>({capability,target:b.origin,label:b.name})))],installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),port,model:()=>openAux('main'),canModel:mainAvailable,createGoal:g=>kernel.createGoal(g),
       knownCapabilities:()=>[...new Set(catalog.current().flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],sanitize:redactSecrets,now});
     const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verify(i),
       recoverStopped:async a=>{

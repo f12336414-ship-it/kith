@@ -8,6 +8,7 @@ import type {GoalMcpPoolEntry} from '../adapters/capabilities/goal-mcp-pool.js';
 import type {GoalEmailEntry} from '../adapters/email/goal-email-pool.js';
 import type {GoalManagedAdapterTool} from '../contracts/goal-execution-provider.js';
 import type {CapabilityCatalogSnapshot,GoalWorkerRegistrationInput,WorkerBindingSpec,GoalWorkerRegistration} from '../contracts/goal-capability-types.js';
+import type {GoalExecutionKind} from '../contracts/goal-native-provider.js';
 import type {ModelPin} from '../contracts/model-types.js';
 import type {GoalDefinition,GoalTaskSnapshot} from '../contracts/goal-runtime-types.js';
 import {materializeWorkerCapabilities,proposeWorkerBindings} from '../domain/goals/worker-capabilities.js';
@@ -16,7 +17,8 @@ export interface ReviewedGoalBlueprint{
   tools:readonly GoalManagedAdapterTool[];procedures?:string;
 }
 export interface GoalWorkerCatalogOptions{
-  model():{pin:ModelPin;catalogRevision:number;capacity:number;executionImageId?:string};
+  model():{pin:ModelPin;catalogRevision:number;capacity:number;executionImageId?:string;executionKind?:GoalExecutionKind};
+  modelCapacity?():{revision:number;connections:readonly {connectionId:string;connectionVersion:number;capacity:number}[]};
   blueprints?():readonly ReviewedGoalBlueprint[];
   emailPool?():readonly GoalEmailEntry[];
   browserProfiles?():readonly {name:string;origin:string;subresourceOrigins:readonly string[];connect():Promise<string>}[];
@@ -31,8 +33,13 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
   const modelConfig=()=>o.model();
     function refresh(){
       let config:ReturnType<typeof modelConfig>;
-      try{config=modelConfig();}catch{current=[];return false;}
-      if(!port.syncModelCapacity(config.catalogRevision,[{connectionId:config.pin.connectionId,connectionVersion:config.pin.version,capacity:config.capacity}]))return false;
+      try{config=modelConfig();}catch{
+        const capacity=o.modelCapacity?.();
+        if(capacity)port.syncModelCapacity(capacity.revision,capacity.connections);
+        current=[];return false;
+      }
+      const capacity=o.modelCapacity?.()??{revision:config.catalogRevision,connections:[{connectionId:config.pin.connectionId,connectionVersion:config.pin.version,capacity:config.capacity}]};
+      if(!port.syncModelCapacity(capacity.revision,capacity.connections))return false;
       const entries=pool.scan();
       for(const e of entries)skills.register(e.manifest,now(),e.reviewed);
       const mcp=o.mcpPool?.()??[];
@@ -54,18 +61,18 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       for(const b of current){
         const previous=old.find(w=>w.registration.id===b.id);
         if(previous&&previous.state!=='eligible')continue;
-        const configFingerprint=fingerprint([config.pin,b.bindings,b.catalog,config.capacity,b.readOnly,config.executionImageId]);
+        const configFingerprint=fingerprint([config.pin,b.bindings,b.catalog,config.capacity,b.readOnly,config.executionImageId,config.executionKind]);
         if(previous?.registration.configFingerprint===configFingerprint)continue;
         const revision=configFingerprint+':'+randomUUID();
         kernel.registerWorker({id:b.id,displayName:b.title,role:b.role,revision,configFingerprint,lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:config.capacity,readOnly:b.readOnly,
-          modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,bindings:b.bindings},b.catalog,now(),previous?.registration.revision??null);
+          modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,executionKind:config.executionKind,bindings:b.bindings},b.catalog,now(),previous?.registration.revision??null);
       }
       for(const {registration:w,state} of old){
         if(state!=='eligible'||w.id===compute.id)continue;
         if(w.lifecycle==='temporary'&&!resolveWorker(w)){port.retireWorker(w.id,w.revision);continue;}
         if(w.lifecycle==='permanent'&&!current.some(b=>b.id===w.id)){
           const unavailable=fingerprint(['unavailable',w.id,config.pin]);
-          if(w.configFingerprint!==unavailable)kernel.registerWorker({id:w.id,revision:unavailable+':'+randomUUID(),configFingerprint:unavailable,displayName:w.displayName,role:w.role,lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:w.maxConcurrency,readOnly:w.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,bindings:w.capabilities.bindings},{skills:[],mcp:[]},now(),w.revision);
+          if(w.configFingerprint!==unavailable)kernel.registerWorker({id:w.id,revision:unavailable+':'+randomUUID(),configFingerprint:unavailable,displayName:w.displayName,role:w.role,lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:w.maxConcurrency,readOnly:w.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,executionKind:config.executionKind,bindings:w.capabilities.bindings},{skills:[],mcp:[]},now(),w.revision);
         }
       }
       return true;
@@ -117,10 +124,10 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       if(run.definition.authorizationRef){const r=port.root(run.definition.authorizationRef);if(!r||r.revokedAt!==null||r.validUntil<=now()||r.goalRevision!==run.goalRevision)return true;}
       const config=modelConfig(),b=choose(run.definition,run.goalRevision,t);
       if(!b)return false;
-      if(port.workers().some(({registration:w,state})=>state==='eligible'&&(w.lifecycle==='permanent'||w.runId===runId&&w.expiresAt!>now())&&w.modelPin?.connectionId===config.pin.connectionId&&w.modelPin.version===config.pin.version&&w.executionImageId===config.executionImageId&&
+      if(port.workers().some(({registration:w,state})=>state==='eligible'&&(w.lifecycle==='permanent'||w.runId===runId&&w.expiresAt!>now())&&w.modelPin?.connectionId===config.pin.connectionId&&w.modelPin.version===config.pin.version&&w.executionImageId===config.executionImageId&&w.executionKind===config.executionKind&&
         (!w.readOnly||t.effectRisk==='read_only')&&t.capabilities.every(c=>w.capabilities.available.includes(c))&&!!resolveWorker(w)))return true;
       return kernel.registerWorker({id:'goal-temp:'+randomUUID(),displayName:'临时 '+b.title,role:b.role,revision:fingerprint([b.bindings,b.catalog,config.pin])+':'+randomUUID(),lifecycle:'temporary',runId,expiresAt:now()+1800000,
-        maxConcurrency:1,readOnly:b.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,bindings:b.bindings},b.catalog,now());
+        maxConcurrency:1,readOnly:b.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,executionKind:config.executionKind,bindings:b.bindings},b.catalog,now());
     }
   return {refresh,scoped,choose,candidates,resolveWorker,ensureWorker,current:()=>current};
 }

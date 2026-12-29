@@ -1,7 +1,10 @@
 import type {AcpProcessTransport} from '../../contracts/acp-transport.js';
+import {GoalHostTunnels} from './goal-acp-host-tunnels.js';
+import type {NativeEgressTunnel} from './goal-native-egress.js';
 import {RelayFrameDecoder,RelayWriter,type RelayFrame} from './goal-acp-relay-frame.js';
 export interface RelayServices{
   active():boolean;
+  tunnel?(host:string,port:number,signal:AbortSignal):Promise<NativeEgressTunnel>;
   model(input:Record<string,unknown>,signal:AbortSignal):Promise<unknown>;
   mcp(input:Record<string,unknown>,signal:AbortSignal):Promise<unknown>;
 }
@@ -14,15 +17,17 @@ export function connectGoalAcpRelay(physical:AcpProcessTransport,services:RelayS
     closed=true;
     for(const c of pending.values())c.abort();
     pending.clear();
+    tunnels.close();
     try{controller?.error(Error('ACP relay closed'));}catch{}
     void input.cancel().catch(()=>{});
     await physical.stop();
   })();
   const fail=()=>{void stop().catch(()=>{});};
-  const output=new RelayWriter(physical.writable.getWriter(),fail);
+  const output=new RelayWriter(physical.writable.getWriter(),fail),tunnels=new GoalHostTunnels(output,services.tunnel,services.active,fail);
   const readable=new ReadableStream<Uint8Array>({start(c){controller=c;},cancel:stop},{highWaterMark:1048576,size:c=>c.byteLength});
   function frame(f:RelayFrame){
     if(closed)throw Error('Relay closed');
+    if(tunnels.handle(f))return;
     if(f.kind===1){
       if((controller.desiredSize??0)<f.body.length)throw Error('ACP unread bytes exceeded');
       controller.enqueue(f.body);

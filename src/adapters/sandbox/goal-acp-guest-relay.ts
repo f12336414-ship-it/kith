@@ -1,8 +1,10 @@
+import {GoalGuestTunnels,type GuestTunnel} from './goal-acp-guest-tunnels.js';
 import {RelayFrameDecoder,RelayWriter,type RelayFrame} from './goal-acp-relay-frame.js';
 type Pending={resolve:(x:unknown)=>void;reject:(e:Error)=>void;cleanup:()=>void};
 export interface GuestRelay{
   sendAcp(chunk:Uint8Array):Promise<void>;
   service(kind:2|3,body:Record<string,unknown>,signal:AbortSignal):Promise<unknown>;
+  tunnel(host:string,port:number,signal:AbortSignal,onData:(data:Uint8Array)=>Promise<void>,onClose:()=>void):Promise<GuestTunnel>;
   close():void;
 }
 export function startGoalAcpGuestRelay(input:ReadableStream<Uint8Array>,output:WritableStream<Uint8Array>,onAcp:(data:Uint8Array)=>Promise<void>,onClose:()=>void):GuestRelay{
@@ -13,11 +15,13 @@ export function startGoalAcpGuestRelay(input:ReadableStream<Uint8Array>,output:W
     closed=true;
     for(const p of pending.values()){p.cleanup();p.reject(Error('ACP relay closed'));}
     pending.clear();
+    tunnels.close();
     void reader.cancel().catch(()=>{});
     onClose();
   };
-  const writer=new RelayWriter(output.getWriter(),close);
+  const writer=new RelayWriter(output.getWriter(),close),tunnels=new GoalGuestTunnels(writer,close);
   async function frame(f:RelayFrame){
+    if(await tunnels.handle(f))return;
     if(f.kind===1){await onAcp(f.body);return;}
     const request=pending.get(f.id);
     if((f.kind!==5&&f.kind!==6)||!request)throw Error('Unexpected relay reply');
@@ -53,5 +57,5 @@ export function startGoalAcpGuestRelay(input:ReadableStream<Uint8Array>,output:W
       pending.set(id,{resolve,reject,cleanup:()=>bounded.removeEventListener('abort',cancel)});
       void writer.send({kind,id,body:Buffer.from(JSON.stringify(body))}).catch(close);
     });
-  },close};
+  },tunnel:(host,port,signal,onData,onClose)=>tunnels.open(host,port,signal,onData,onClose),close};
 }

@@ -39,10 +39,10 @@ function localFactory(t){
   const dir=mkdtempSync(join(tmpdir(),'kith-real-cli-')),work=join(dir,'work'),home=join(dir,'home');
   mkdirSync(work);mkdirSync(home);
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  for(const name of ['goal-acp-guest-entry','goal-acp-guest-http','goal-acp-guest-relay','goal-acp-relay-frame'])copyFileSync('dist/adapters/sandbox/'+name+'.js',join(dir,name+'.mjs'));
-  for(const name of ['goal-acp-guest-entry','goal-acp-guest-http','goal-acp-guest-relay']){
+  for(const name of ['goal-acp-guest-entry','goal-acp-guest-http','goal-acp-guest-relay','goal-acp-relay-frame','goal-acp-guest-tunnels'])copyFileSync('dist/adapters/sandbox/'+name+'.js',join(dir,name+'.mjs'));
+  for(const name of ['goal-acp-guest-entry','goal-acp-guest-http','goal-acp-guest-relay','goal-acp-guest-tunnels']){
     const p=join(dir,name+'.mjs');
-    writeFileSync(p,readFileSync(p,'utf8').replaceAll("./goal-acp-guest-http.js","./goal-acp-guest-http.mjs").replaceAll("./goal-acp-guest-relay.js","./goal-acp-guest-relay.mjs").replaceAll("./goal-acp-relay-frame.js","./goal-acp-relay-frame.mjs")
+    writeFileSync(p,readFileSync(p,'utf8').replaceAll("./goal-acp-guest-http.js","./goal-acp-guest-http.mjs").replaceAll("./goal-acp-guest-relay.js","./goal-acp-guest-relay.mjs").replaceAll("./goal-acp-relay-frame.js","./goal-acp-relay-frame.mjs").replaceAll("./goal-acp-guest-tunnels.js","./goal-acp-guest-tunnels.mjs")
       .replaceAll('/usr/local/bin/opencode',resolve(process.env.KITH_GOAL_OPENCODE_BIN)).replaceAll('/home/kith',home).replaceAll("cwd: '/work'","cwd: "+JSON.stringify(work)));
   }
   return services=>({open:async()=>{

@@ -23,6 +23,7 @@ export function validateWorker(w:GoalWorkerRegistration){
   if(!w.id.trim()||w.id.length>256||!w.revision.trim()||w.revision.length>256||!Number.isSafeInteger(w.maxConcurrency)||w.maxConcurrency<1||w.maxConcurrency>7||typeof w.readOnly!=='boolean'||w.capabilities.available.some(c=>typeof c!=='string'||!validCap.test(c)))throw Error('Invalid Worker registration');
   if(w.lifecycle==='permanent'?(w.runId!==null||w.expiresAt!==null):w.lifecycle!=='temporary'||!w.runId||!Number.isSafeInteger(w.expiresAt)||w.expiresAt!<=0)throw Error('Invalid Worker lifetime');
   if(w.configFingerprint!==undefined&&!/^[a-f0-9]{64}$/.test(w.configFingerprint))throw Error('Invalid Worker configuration fingerprint');
+  if(w.executionKind!==undefined&&!['api','acp-api','native-codex'].includes(w.executionKind))throw Error('Invalid Worker execution kind');
   if(w.executionImageId!==undefined&&!/^[a-f0-9]{64}$/.test(w.executionImageId))throw Error('Invalid execution image identity');
   if(w.modelPin&&(!w.modelPin.connectionId.trim()||!w.modelPin.model.trim()||!Number.isSafeInteger(w.modelPin.version)||w.modelPin.version<1))throw Error('Invalid model pin');
 }

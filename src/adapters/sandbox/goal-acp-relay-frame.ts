@@ -1,9 +1,9 @@
-export type RelayKind=1|2|3|4|5|6;
+export type RelayKind=1|2|3|4|5|6|7|8|9|10|11;
 export interface RelayFrame{kind:RelayKind;id:number;body:Buffer}
-const MAX:Record<RelayKind,number>={1:65536,2:524288,3:131072,4:0,5:1048576,6:0};
+const MAX:Record<RelayKind,number>={1:65536,2:524288,3:131072,4:0,5:1048576,6:0,7:512,8:65536,9:65536,10:0,11:0};
 const HEADER=12,MAX_FRAMES=4096,MAX_BYTES=32*1024*1024;
 function check(kind:number,id:number,length:number){
-  if(!Object.hasOwn(MAX,kind)||!Number.isSafeInteger(id)||id<0||id>0xffffffff||(kind===1)!==(id===0)||length<0||length>MAX[kind as RelayKind]||kind===1&&length===0)throw Error('Invalid relay frame');
+  if(!Object.hasOwn(MAX,kind)||!Number.isSafeInteger(id)||id<0||id>0xffffffff||(kind===1)!==(id===0)||length<0||length>MAX[kind as RelayKind]||kind===1&&length===0||(kind>=7)!==(id>=0x80000000))throw Error('Invalid relay frame');
 }
 export function encodeRelayFrame(frame:RelayFrame){
   check(frame.kind,frame.id,frame.body.length);

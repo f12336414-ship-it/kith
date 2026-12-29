@@ -156,6 +156,11 @@ export class AcpEngine implements AgentEnginePort {
         return conn.agent.request<acp.NewSessionResponse>('session/new', {cwd:child.cwd,mcpServers});
       };
       const created = await handshake();
+      if(child.requiredMode){
+        const mode=created.configOptions?.find(o=>o.category==='mode'&&o.type==='select');
+        const legacy=(created as {modes?:{currentModeId?:string}}).modes?.currentModeId;
+        if(mode?.currentValue!==child.requiredMode&&legacy!==child.requiredMode)throw Error('ACP required sandbox permission mode unverified');
+      }
 
       const modelMeta = (created as { models?: { currentModelId?: string; availableModels?: Array<{ modelId: string }> } }).models;
       const option = created.configOptions?.find(o => o.category === 'model' && o.type === 'select');

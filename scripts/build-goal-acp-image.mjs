@@ -23,7 +23,7 @@ try{
   if(hash.digest('base64')!==spec.sha)throw Error('ACP package integrity mismatch');
   cmd('tar',['-xf',pkg.filename,'package/bin/opencode'],{cwd:context});
   rmSync(join(context,pkg.filename));
-  for(const file of ['goal-acp-guest-entry','goal-acp-guest-http','goal-acp-guest-relay','goal-acp-relay-frame'])copyFileSync('dist/adapters/sandbox/'+file+'.js',join(context,file+'.js'));
+  for(const file of ['goal-acp-guest-entry','goal-acp-guest-http','goal-acp-guest-relay','goal-acp-relay-frame','goal-acp-guest-tunnels'])copyFileSync('dist/adapters/sandbox/'+file+'.js',join(context,file+'.js'));
   writeFileSync(join(context,'package.json'),JSON.stringify({type:'module'}));
   writeFileSync(join(context,'Dockerfile'),[
     'FROM node:24-bookworm-slim',

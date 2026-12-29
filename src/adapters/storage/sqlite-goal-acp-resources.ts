@@ -1,21 +1,22 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import type {GoalAttempt} from '../../contracts/goal-runtime-types.js';
-import type {GoalAcpResource,GoalAcpResourceJournal} from '../../contracts/goal-acp-sandbox.js';
+import type {GoalAcpResource,GoalAcpResourceJournal,GoalExecutionOwner,GoalNativeAuthVolume} from '../../contracts/goal-acp-sandbox.js';
 import {getAttempt,getTask,getRun} from './sqlite-goal-rows.js';
 
-function row(r:Record<string,unknown>):GoalAcpResource{return {id:String(r.id),attemptId:String(r.attempt_id),daemonId:String(r.daemon_id),name:String(r.container_name),imageId:String(r.image_id),containerId:r.container_id===null?null:String(r.container_id),startAdmitted:r.start_admitted===1,cleaned:r.cleaned===1};}
+function row(r:Record<string,unknown>):GoalAcpResource{return {id:String(r.id),attemptId:String(r.attempt_id),daemonId:String(r.daemon_id),name:String(r.container_name),imageId:String(r.image_id),authVolume:r.auth_volume_json?JSON.parse(String(r.auth_volume_json)):null,containerId:r.container_id===null?null:String(r.container_id),startAdmitted:r.start_admitted===1,cleaned:r.cleaned===1};}
 export class SqliteGoalAcpResources implements GoalAcpResourceJournal{
   constructor(private readonly db:DatabaseSync,private readonly scopeActive:(a:GoalAttempt,now:number)=>boolean){
     db.exec(`CREATE TABLE IF NOT EXISTS goal_acp_resources(id TEXT PRIMARY KEY REFERENCES goal_execution_resources(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),
       daemon_id TEXT NOT NULL,container_name TEXT NOT NULL UNIQUE,image_id TEXT NOT NULL,container_id TEXT UNIQUE,start_admitted INTEGER NOT NULL DEFAULT 0 CHECK(start_admitted IN(0,1)),cleaned INTEGER NOT NULL DEFAULT 0 CHECK(cleaned IN(0,1)),
       CHECK(start_admitted=0 OR container_id IS NOT NULL));`);
+    if(!db.prepare('PRAGMA table_info(goal_acp_resources)').all().some(r=>r.name==='auth_volume_json'))db.exec('ALTER TABLE goal_acp_resources ADD COLUMN auth_volume_json TEXT');
   }
-  private active(a:GoalAttempt,now:number){
+  private active(a:GoalExecutionOwner,now:number){
     const current=getAttempt(this.db,a.id),task=current?getTask(this.db,current.taskId):null,run=task?getRun(this.db,task.runId):null;
     return current&&task&&run&&current.state==='running'&&current.leaseToken===a.leaseToken&&current.leaseUntil>now&&task.state==='running'&&run.mode==='running'&&run.state==='active'&&this.scopeActive(current,now);
   }
-  reserve(a:GoalAttempt,daemonId:string,imageId:string,now:number){
+  reserve(a:GoalExecutionOwner,daemonId:string,imageId:string,now:number,authVolume?:GoalNativeAuthVolume){
     this.db.exec('BEGIN IMMEDIATE');
     try{
       if(!this.active(a,now)||!/^[a-f0-9]{64}$/.test(imageId)||!daemonId||daemonId.length>128||
@@ -24,7 +25,7 @@ export class SqliteGoalAcpResources implements GoalAcpResourceJournal{
         Number(this.db.prepare("SELECT count(*) n FROM goal_execution_resources WHERE kind='acp_docker' AND execution_state='active'").get()!.n)>=7){this.db.exec('ROLLBACK');return null;}
       const id=randomUUID(),name='kith-goal-'+id;
       this.db.prepare("INSERT INTO goal_execution_resources VALUES(?,?,'acp_docker','{}','active',NULL,?)").run(id,a.id,now);
-      this.db.prepare('INSERT INTO goal_acp_resources(id,attempt_id,daemon_id,container_name,image_id) VALUES(?,?,?,?,?)').run(id,a.id,daemonId,name,imageId);
+      this.db.prepare('INSERT INTO goal_acp_resources(id,attempt_id,daemon_id,container_name,image_id,auth_volume_json) VALUES(?,?,?,?,?,?)').run(id,a.id,daemonId,name,imageId,authVolume?JSON.stringify(authVolume):null);
       this.db.exec('COMMIT');
       return this.get(id);
     }catch(e){this.db.exec('ROLLBACK');throw e;}
@@ -32,7 +33,7 @@ export class SqliteGoalAcpResources implements GoalAcpResourceJournal{
   bind(id:string,containerId:string){
     return /^[a-f0-9]{64}$/.test(containerId)&&this.db.prepare("UPDATE goal_acp_resources SET container_id=? WHERE id=? AND container_id IS NULL AND cleaned=0 AND start_admitted=0 AND EXISTS(SELECT 1 FROM goal_execution_resources r WHERE r.id=? AND r.execution_state='active')").run(containerId,id,id).changes===1;
   }
-  admitStart(id:string,a:GoalAttempt,now:number){
+  admitStart(id:string,a:GoalExecutionOwner,now:number){
     return !!this.active(a,now)&&this.db.prepare("UPDATE goal_acp_resources SET start_admitted=1 WHERE id=? AND attempt_id=? AND cleaned=0 AND start_admitted=0 AND container_id IS NOT NULL AND EXISTS(SELECT 1 FROM goal_execution_resources r WHERE r.id=? AND r.execution_state='active')").run(id,a.id,id).changes===1;
   }
   markStopped(id:string,evidence:string,cleaned:boolean){

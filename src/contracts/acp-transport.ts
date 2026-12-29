@@ -7,7 +7,7 @@ export interface AcpProcessTransport {
   exited:Promise<Error>;
   cwd:string;
   mcpServers:AgentSessionOptions['mcpServers'];
-  authMethod:string;
+  authMethod:string;requiredMode?:string;
   diagnostic():string;
   stop():Promise<void>;
 }
