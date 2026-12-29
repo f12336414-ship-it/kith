@@ -7,6 +7,7 @@ import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve,sep} from 'node:path';
 import {CdpSessionClient} from '../dist/adapters/browser/cdp-session.js';
+import {CHAT_ATTACHMENT_LIMITS} from '../dist/contracts/chat-attachment-policy.js';
 import {nativeAdapterLabel,nativeCanAssign,nativeStatusMarkup} from '../web/model-native-status.js';
 
 const native=(adapter,detail)=>({adapter,binding:'retained',login:'unknown',model:'history_only',detail});
@@ -34,6 +35,7 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn,why,ms=10000){const end=Date.now()+ms;while(Date.now()<end){const v=await fn();if(v)return v;await wait(40);}throw Error(why);}
 test('actual Goal UI retains blocked synthetic AGY assignment; explicit configured ACP choice needs exact model',{skip:!process.env.KITH_GOAL_BROWSER_BIN,timeout:70000},async t=>{
   const temp=mkdtempSync(join(tmpdir(),'kith-native-ui-')),web=resolve('web'),writes=[],missing=[];
+  let attachmentLimitsRequests=0;
   const data=structuredClone(models);
   const snapshot=()=>({
     mode:'active',stopped:false,eventSeq:1,goals:[],runs:[],workers:[],skills:[],incidents:[],approvals:[],scopeRequests:[],occurrences:[],
@@ -47,6 +49,7 @@ test('actual Goal UI retains blocked synthetic AGY assignment; explicit configur
     if(pathname==='/api/goal-runtime')return json(snapshot());
     if(pathname==='/api/goal-runtime/events')return json({events:[],latest:1,resetRequired:false});
     if(pathname==='/api/goal-runtime/chat')return json({messages:[]});
+    if(pathname==='/api/goal-runtime/chat/attachment-limits'&&req.method==='GET'){attachmentLimitsRequests++;return json(CHAT_ATTACHMENT_LIMITS);}
     if(pathname==='/api/settings')return json(settings);
     if(pathname==='/api/secrets')return json({secrets:[]});
     if(pathname==='/api/mcps')return json({servers:[],availability:[],revision:'synthetic-mcp-1'});
@@ -79,6 +82,9 @@ test('actual Goal UI retains blocked synthetic AGY assignment; explicit configur
   await cdp.send('Emulation.setDeviceMetricsOverride',{width:1365,height:900,deviceScaleFactor:1,mobile:false});
   await cdp.send('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/'});
   await txt('#chat-health','适配资格待验证');
+  const expectedAccept=Object.values(CHAT_ATTACHMENT_LIMITS.mediaTypes).flat().map(ext=>'.'+ext).join(',');
+  await until(()=>evalJS('document.querySelector("#chat-file-input").accept==='+JSON.stringify(expectedAccept)),'Goal composer did not consume the actual attachment policy');
+  assert.equal(attachmentLimitsRequests,1,'startup loads the exact Goal attachment-limits GET once');
   await click('[data-view=workers]');await txt('#model-status','重新绑定不会解决');
   await click('#btn-open-settings');
   await txt('.model-cell[data-lane=chat]','原连接记录已保留');
