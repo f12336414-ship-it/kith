@@ -18,13 +18,13 @@ export interface CsdnWriteTransport{
   saveDraft(input:CsdnArticleInput,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext):Promise<{articleId:string;url:string}>;
   publishArticle(input:CsdnArticleInput,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext):Promise<{articleId:string;url:string}>;
   replyComment(input:CsdnReplyInput,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext):Promise<{articleId:string;commentId:string}>;
-  verifyArticle(account:string,articleId:string,expectedTitle:string,expectPublished:boolean,signal:AbortSignal):Promise<{confirmed:boolean;url?:string}>;
+  verifyArticle(account:string,articleId:string,expectedTitle:string,expectPublished:boolean,signal:AbortSignal,expectedBody?:string):Promise<{confirmed:boolean;url?:string}>;
   verifyCommentReply(account:string,articleId:string,parentCommentId:string,expectedSnippet:string,signal:AbortSignal):Promise<{confirmed:boolean;replyId?:string}>;
 }
 
 const SET_VAL_HELPER=`const setNativeVal=(el,val)=>{const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;const d=Object.getOwnPropertyDescriptor(proto,'value');if(d?.set)d.set.call(el,val);else el.value=val;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));};`;
-const ARTICLE_ID_RE=/\b(\d{4,20})\b/;
 const ID_ONLY_RE=/^\d{4,20}$/;
+const MIN_VERIFIED_BODY_CHARS=10;
 const CSDN_UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
 type TargetInfo={targetId:string;type:string;url:string};
 type CdpTab=Pick<CdpSessionClient,'send'|'onEvent'>;
@@ -69,14 +69,103 @@ function extractArticleIdFromUrl(url:string):string|null{
   }catch{return null;}
 }
 
-function extractArticleIdFromBody(raw:string,base64Encoded?:boolean):string|null{
+function parseSaveResponseBody(raw:string,base64Encoded?:boolean):{articleId:string|null;error?:string}{
   try{
     const text=base64Encoded?Buffer.from(raw,'base64').toString('utf8'):raw;
-    const body=JSON.parse(text) as {id?:unknown;articleId?:unknown;data?:{id?:unknown;articleId?:unknown}};
+    const body=JSON.parse(text) as {code?:unknown;success?:unknown;message?:unknown;msg?:unknown;id?:unknown;articleId?:unknown;data?:{id?:unknown;articleId?:unknown}};
+    if(body?.success===false)return {articleId:null,error:String(body.message??body.msg??'api_success_false')};
+    if(typeof body?.code==='number'&&body.code!==200&&body.code!==0)return {articleId:null,error:`api_code_${body.code}`};
     const candidate=body?.data?.id??body?.data?.articleId??body?.id??body?.articleId;
     const str=candidate===undefined||candidate===null?'':String(candidate);
-    return ID_ONLY_RE.test(str)?str:null;
-  }catch{return null;}
+    return {articleId:ID_ONLY_RE.test(str)?str:null};
+  }catch{return {articleId:null};}
+}
+
+function decodeHtmlEntities(raw:string):string{
+  return raw
+    .replace(/&nbsp;/gi,' ')
+    .replace(/&amp;/gi,'&')
+    .replace(/&lt;/gi,'<')
+    .replace(/&gt;/gi,'>')
+    .replace(/&quot;/gi,'"')
+    .replace(/&#39;|&#x27;/gi,"'");
+}
+
+function stripHtmlTags(raw:string):string{
+  return decodeHtmlEntities(
+    raw
+      .replace(/<!--[\s\S]*?-->/g,' ')
+      .replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1>/gi,' ')
+      .replace(/<[^>]+>/g,' '),
+  );
+}
+
+function normalizeForBodyMatch(raw:string):string{
+  return raw
+    .replace(/[\u200B-\u200D\uFEFF]/g,'')
+    .replace(/```[a-zA-Z0-9_-]*/g,'')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g,'$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')
+    .replace(/[#*_`>~|[\]]/g,'')
+    .replace(/\s+/g,'')
+    .toLowerCase();
+}
+
+/** Extract a normalized non-heading snippet from Markdown/HTML body for read-back verification. */
+export function extractCsdnBodySnippet(rawBody:string):string{
+  const lines=rawBody.replace(/\r\n?/g,'\n').split('\n');
+  const nonHeading=lines.filter(l=>l.trim()&&!/^\s{0,3}#+\s+/.test(l));
+  const source=(nonHeading.length>0?nonHeading:lines).join('\n');
+  return normalizeForBodyMatch(stripHtmlTags(source)).slice(0,32);
+}
+
+function extractBalancedInnerHtml(html:string,tag:string,openEndIndex:number):string{
+  const re=new RegExp(`<(\\/?)${tag}\\b[^>]*>`,'gi');
+  re.lastIndex=openEndIndex;
+  let depth=1;
+  let m:RegExpExecArray|null;
+  while((m=re.exec(html))){
+    if(m[0].endsWith('/>'))continue;
+    if(m[1]==='/'){
+      depth--;
+      if(depth===0)return html.slice(openEndIndex,m.index);
+    }else{
+      depth++;
+    }
+  }
+  return html.slice(openEndIndex);
+}
+
+function extractPublishedBodyText(html:string):string{
+  const containerPatterns:Array<[RegExp,string]>=[
+    [/<div\b[^>]*\bid=["']content_views["'][^>]*>/i,'div'],
+    [/<div\b[^>]*\bid=["']article_content["'][^>]*>/i,'div'],
+    [/<div\b[^>]*\bclass=["'][^"']*\b(?:markdown_views|htmledit_views)\b[^"']*["'][^>]*>/i,'div'],
+    [/<article\b[^>]*>/i,'article'],
+    [/<main\b[^>]*>/i,'main'],
+  ];
+  for(const [re,tag] of containerPatterns){
+    const m=re.exec(html);
+    if(m){
+      const inner=extractBalancedInnerHtml(html,tag,m.index+m[0].length);
+      return stripHtmlTags(inner);
+    }
+  }
+  const bodyMatch=/<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html);
+  const base=(bodyMatch?bodyMatch[1]:html)
+    .replace(/<(script|style|noscript|header|nav|footer|form|button|textarea|input|select|h1)\b[^>]*>[\s\S]*?<\/\1>/gi,' ')
+    .replace(/<(input|br|hr)\b[^>]*\/?>/gi,' ');
+  return stripHtmlTags(base);
+}
+
+function verifyBodyMatches(actualBodyText:string,expectedBody?:string):boolean{
+  const normalizedActual=normalizeForBodyMatch(stripHtmlTags(actualBodyText));
+  if(normalizedActual.length<MIN_VERIFIED_BODY_CHARS)return false;
+  if(expectedBody&&expectedBody.trim()){
+    const snippet=extractCsdnBodySnippet(expectedBody);
+    if(snippet&&!normalizedActual.includes(snippet))return false;
+  }
+  return true;
 }
 
 export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:GoalBrowserJournal,now=Date.now,endpoints?:CsdnEndpoints):CsdnWriteTransport{
@@ -180,27 +269,75 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
   async function runEditor(input:CsdnArticleInput,publish:boolean,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext){
     const targetUrl=input.articleId?`${editorOrigin}/md/?articleId=${encodeURIComponent(input.articleId)}`:`${editorOrigin}/md/`;
     return withTab(targetUrl,ctx,signal,confirm,async(cdp,targetId)=>{
-      let capturedId=input.articleId??'';
-      const saveReqIds=new Set<string>(),bodyReads:Promise<void>[]=[];
+      const reqMethods=new Map<string,string>();
+      const reqUrls=new Map<string,string>();
+      const preSubmitReqs=new Set<string>();
+      const writeReqs=new Map<string,{url:string;status:number;ok:boolean;error?:string;articleId:string|null}>();
+      const pendingBodyReqIds=new Set<string>(),bodyReads:Promise<void>[]=[];
+      let submitStarted=false;
+      const isExplicitSaveUrl=(url:string)=>/saveArticle|save_draft|publish/i.test(url);
+      const isWriteCandidateUrl=(url:string)=>isExplicitSaveUrl(url)||url.includes(apiPathHint);
+      const isReadMethod=(method?:string)=>method==='OPTIONS'||method==='GET'||method==='HEAD';
+      cdp.onEvent('Network.requestWillBeSent',ev=>{
+        const reqId=typeof ev.requestId==='string'?ev.requestId:'';
+        const req=ev.request as {url?:string;method?:string}|undefined;
+        if(!reqId||!req)return;
+        if(typeof req.method==='string')reqMethods.set(reqId,req.method.toUpperCase());
+        if(typeof req.url==='string')reqUrls.set(reqId,req.url);
+        if(!submitStarted)preSubmitReqs.add(reqId);
+      });
       cdp.onEvent('Network.responseReceived',ev=>{
         const resp=ev.response as {url?:string;status?:number}|undefined,reqId=typeof ev.requestId==='string'?ev.requestId:'';
-        if(!resp?.url||resp.status!==200)return;
-        if(resp.url.includes(apiPathHint)||/saveArticle|save_draft|publish/i.test(resp.url)){
-          if(reqId)saveReqIds.add(reqId);
-          const m=ARTICLE_ID_RE.exec(resp.url);
-          if(m&&!capturedId&&!reqId)capturedId=m[1];
+        if(!submitStarted||!resp?.url)return;
+        if(reqId&&preSubmitReqs.has(reqId))return;
+        if(!isWriteCandidateUrl(resp.url))return;
+        const method=reqId?reqMethods.get(reqId):undefined;
+        if(isReadMethod(method))return;
+        const status=typeof resp.status==='number'?resp.status:0;
+        const key=reqId||`url:${writeReqs.size}:${resp.url}`;
+        if(status<200||status>=300){
+          writeReqs.set(key,{url:resp.url,status,ok:false,error:`HTTP ${status}`,articleId:null});
+          return;
         }
+        writeReqs.set(key,{url:resp.url,status,ok:true,articleId:extractArticleIdFromUrl(resp.url)});
+        if(reqId)pendingBodyReqIds.add(reqId);
       });
       cdp.onEvent('Network.loadingFinished',ev=>{
         const reqId=typeof ev.requestId==='string'?ev.requestId:'';
-        if(!reqId||!saveReqIds.has(reqId))return;
-        saveReqIds.delete(reqId);
+        if(!reqId||!pendingBodyReqIds.has(reqId))return;
+        pendingBodyReqIds.delete(reqId);
+        const entry=writeReqs.get(reqId);
+        if(!entry)return;
         const work=cdp.send('Network.getResponseBody',{requestId:reqId},5000).then(raw=>{
           const r=raw as {body?:string;base64Encoded?:boolean};
-          const parsed=typeof r.body==='string'?extractArticleIdFromBody(r.body,r.base64Encoded):null;
-          if(parsed)capturedId=parsed;
+          if(typeof r.body!=='string')return;
+          const parsed=parseSaveResponseBody(r.body,r.base64Encoded);
+          if(parsed.error){
+            entry.ok=false;
+            entry.error=parsed.error;
+            entry.articleId=null;
+          }else if(parsed.articleId){
+            entry.articleId=parsed.articleId;
+          }
         }).catch(()=>undefined);
         bodyReads.push(work);
+      });
+      cdp.onEvent('Network.loadingFailed',ev=>{
+        const reqId=typeof ev.requestId==='string'?ev.requestId:'';
+        if(!submitStarted||!reqId||preSubmitReqs.has(reqId))return;
+        pendingBodyReqIds.delete(reqId);
+        const errText=typeof ev.errorText==='string'&&ev.errorText?ev.errorText:'network_failed';
+        const entry=writeReqs.get(reqId);
+        if(entry){
+          entry.ok=false;
+          entry.error=errText;
+          entry.articleId=null;
+          return;
+        }
+        const url=reqUrls.get(reqId),method=reqMethods.get(reqId);
+        if(url&&isWriteCandidateUrl(url)&&!isReadMethod(method)){
+          writeReqs.set(reqId,{url,status:0,ok:false,error:errText,articleId:null});
+        }
       });
       await importMarkdown(cdp,input.markdownContent,input.title);
       if(!confirm()||signal.aborted)throw Error('CSDN write cancelled before submit');
@@ -209,19 +346,31 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
       await sleep(300);
       const btnCls=publish?'button.btn-publish':'button.btn-save';
       const btnLabel=publish?'发布文章':'保存草稿';
+      if(!publish)submitStarted=true;
       const clicked=await evalCdpValue<boolean>(cdp,`(()=>{const b=document.querySelector(${JSON.stringify(btnCls)})||[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes(${JSON.stringify(btnLabel)}));if(!b)return false;b.click();return true;})()`);
       if(!clicked)throw Error('CSDN '+btnLabel+' button not found');
       await sleep(800);
       if(publish){
         await fillPublishModal(cdp,input);
         if(!confirm()||signal.aborted)throw Error('CSDN publish cancelled before final click');
+        submitStarted=true;
         const submitted=await evalCdpValue<boolean>(cdp,`(()=>{const primary=document.querySelector('.publish-article-modal__footer button.btn-b-red');if(primary&&(primary.textContent||'').trim()==='发布文章'){primary.click();return true;}const scoped=document.querySelector('.modal__button-bar button[data-csdn-modal-submit], .modal__button-bar button, .el-dialog__footer button');const candidates=scoped?[...document.querySelectorAll('.modal__button-bar button, .el-dialog__footer button, [data-csdn-modal-submit]')]:[...document.querySelectorAll('button')];const b=candidates.filter(x=>(x.textContent||'').trim()==='发布文章').at(-1);if(!b)return false;b.click();return true;})()`);
         if(!submitted)throw Error('CSDN final publish button not found');
       }
-      await sleep(1500);
+      const waitStart=Date.now();
+      while(Date.now()-waitStart<5000&&!signal.aborted){
+        await sleep(200);
+        if(writeReqs.size>0&&pendingBodyReqIds.size===0&&Date.now()-waitStart>=400)break;
+      }
       await Promise.allSettled(bodyReads);
+      const attempts=[...writeReqs.values()];
+      const failed=attempts.find(x=>!x.ok);
+      if(failed)throw Error(`CSDN ${publish?'publish':'save'} failed: ${failed.error??`HTTP ${failed.status}`}`);
+      const succeeded=attempts.filter(x=>x.ok);
+      if(succeeded.length===0)throw Error(`CSDN ${publish?'publish':'save'} response not confirmed (no 2xx response)`);
       const after=await readCdpMeta(cdp,targetId);
-      const articleId=capturedId||extractArticleIdFromUrl(after.url);
+      const bodyArticleId=[...succeeded].reverse().find(x=>x.articleId)?.articleId??null;
+      const articleId=bodyArticleId||extractArticleIdFromUrl(after.url)||input.articleId||null;
       if(!articleId)throw Error('CSDN articleId not observed after submit');
       return {articleId,url:`${blogOrigin}/${profile.account}/article/details/${articleId}`};
     });
@@ -237,21 +386,29 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
       await sleep(1000);
       return {articleId:input.articleId,commentId:input.commentId};
     }),
-    async verifyArticle(account,articleId,expectedTitle,expectPublished,signal){
+    async verifyArticle(account,articleId,expectedTitle,expectPublished,signal,expectedBody){
       const titleHead=expectedTitle.trim().slice(0,24);
       if(expectPublished){
         const listUrl=`${blogOrigin}/community/home-api/v1/get-business-list?page=1&size=20&businessType=blog&username=${encodeURIComponent(account)}`;
         const list=await fetchText(listUrl,blogOrigin,`${blogOrigin}/${encodeURIComponent(account)}`,signal,profile.proxyUrl?.());
+        let detailUrl=`${blogOrigin}/${encodeURIComponent(account)}/article/details/${encodeURIComponent(articleId)}`;
+        let listTitleOk=false;
         if(list.ok){
           try{
             const body=JSON.parse(list.text) as {data?:{list?:Array<{articleId?:string|number;title?:string;url?:string}>}};
             const hit=body.data?.list?.find(x=>String(x.articleId)===articleId);
-            if(hit&&(!titleHead||String(hit.title??'').includes(titleHead)))return {confirmed:true,url:hit.url||`${blogOrigin}/${account}/article/details/${articleId}`};
+            if(hit){
+              if(hit.url)detailUrl=hit.url;
+              if(!titleHead||String(hit.title??'').includes(titleHead))listTitleOk=true;
+            }
           }catch{}
         }
-        const detailUrl=`${blogOrigin}/${encodeURIComponent(account)}/article/details/${encodeURIComponent(articleId)}`;
         const page=await fetchText(detailUrl,blogOrigin,`${blogOrigin}/${encodeURIComponent(account)}`,signal,profile.proxyUrl?.());
-        return page.ok&&(!titleHead||page.text.includes(titleHead))?{confirmed:true,url:detailUrl}:{confirmed:false};
+        if(!page.ok)return {confirmed:false};
+        const titleOk=listTitleOk||(!titleHead||page.text.includes(titleHead));
+        if(!titleOk)return {confirmed:false};
+        const bodyText=extractPublishedBodyText(page.text);
+        return verifyBodyMatches(bodyText,expectedBody)?{confirmed:true,url:detailUrl}:{confirmed:false};
       }
       try{
         const {endpoint,verifiedWs}=await profile.connect();
@@ -270,8 +427,28 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
             await sleep(400);
             const meta=await readCdpMeta(cdp,targetId);
             if(meta.url.includes('passport.csdn.net'))return {confirmed:false};
-            found=await evalCdpValue<boolean>(cdp,`(()=>{const el=document.querySelector('input.article-bar__title--input, input.article-bar__title, input[placeholder*="标题"]');return !!el&&(el.value||'').includes(${JSON.stringify(titleHead)});})()`);
-            if(found)break;
+            const snap=await evalCdpValue<{hasTitleEl:boolean;title:string;body:string}>(cdp,`(()=>{
+              const titleEl=document.querySelector('input.article-bar__title--input, input.article-bar__title, input[placeholder*="标题"]');
+              const sels=['pre.editor__inner','div.editor__inner','textarea.editor__inner','.editor__inner','.CodeMirror-code','.CodeMirror','.markdown-body','#content-input','textarea#md-editor','.article-editor__content','[data-editor-body]'];
+              let body='';
+              for(const sel of sels){
+                const el=document.querySelector(sel);
+                if(!el)continue;
+                const txt=('value' in el&&typeof el.value==='string'?el.value:(el.textContent||''))||'';
+                if(txt.trim().length>body.trim().length)body=txt;
+              }
+              if(!body.trim()){
+                for(const el of document.querySelectorAll('[contenteditable="true"]')){
+                  if(el.closest('.modal, .el-dialog, .publish-article-modal'))continue;
+                  const txt=el.textContent||'';
+                  if(txt.trim().length>body.trim().length)body=txt;
+                }
+              }
+              return {hasTitleEl:!!titleEl,title:titleEl?(titleEl.value||''):'',body:body.slice(0,200000)};
+            })()`);
+            if(snap&&snap.hasTitleEl&&(!titleHead||snap.title.includes(titleHead))&&verifyBodyMatches(snap.body,expectedBody)){
+              found=true;break;
+            }
           }
           return found?{confirmed:true,url:`${editorOrigin}/md/?articleId=${articleId}`}:{confirmed:false};
         }finally{

@@ -24,17 +24,26 @@ const ACCOUNT='local_fixture_user';
 const MARKDOWN='# 本地实测标题\n\n这是一段通过真实 Google Chrome CDP DOM.setFileInputFiles 上传的 Markdown 正文内容，用于验证保存草稿、发布弹窗填标签摘要专栏和读回响应体。';
 const SUMMARY='用于本地真实 Chrome CDP 端到端测试的技术文章摘要。';
 
+const escapeHtml=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+
 function startMockCsdnServer(t){
   let nextId=173299901;
   const saved=[],published=[],replies=[];
   const articles=new Map();
+  const state={nextSaveStatus:200,forceEmptyStoredBody:false};
   const server=http.createServer(async(req,res)=>{
     const u=new URL(req.url,'http://127.0.0.1');
     if(req.method==='POST'&&u.pathname==='/blog-console-api/v3/mdeditor/saveArticle'){
       const chunks=[];for await(const c of req)chunks.push(c);
       const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if(state.nextSaveStatus!==200){
+        const st=state.nextSaveStatus;state.nextSaveStatus=200;
+        res.writeHead(st,{'content-type':'application/json'}).end(JSON.stringify({code:st,message:'mock failure'}));
+        return;
+      }
       const id=body.articleId&&articles.has(body.articleId)?body.articleId:String(nextId++);
-      const rec={articleId:id,status:body.status,title:body.title,markdownContent:body.markdownContent,tags:body.tags??[],summary:body.summary??'',column:body.column??'',url:`http://127.0.0.1:${server.address().port}/${ACCOUNT}/article/details/${id}`};
+      const storedBody=state.forceEmptyStoredBody?'':body.markdownContent;
+      const rec={articleId:id,status:body.status,title:body.title,markdownContent:storedBody,rawSubmittedBody:body.markdownContent,tags:body.tags??[],summary:body.summary??'',column:body.column??'',url:`http://127.0.0.1:${server.address().port}/${ACCOUNT}/article/details/${id}`};
       articles.set(id,rec);
       if(body.status===2)saved.push(rec);else published.push(rec);
       res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({code:200,data:{id}}));
@@ -60,11 +69,14 @@ function startMockCsdnServer(t){
       return;
     }
     if(req.method==='GET'&&u.pathname==='/md/'){
-      const existing=articles.get(u.searchParams.get('articleId')??'');
+      const existingId=u.searchParams.get('articleId')??'';
+      const existing=articles.get(existingId);
       const initTitle=JSON.stringify(existing?.title??'');
+      const initBody=existing?.markdownContent??'';
       res.writeHead(200,{'content-type':'text/html; charset=utf-8'}).end(`<!doctype html><html><body>
         <input id="import-markdown-file-input" type="file" accept=".md">
         <input class="article-bar__title" placeholder="请输入文章标题" value="">
+        <div class="editor__inner" contenteditable="true">${escapeHtml(initBody)}</div>
         <button id="btn-save">保存草稿</button>
         <button id="btn-open-pub">发布文章</button>
         <div id="modal" style="display:none">
@@ -75,11 +87,16 @@ function startMockCsdnServer(t){
           <div class="modal__button-bar publish-article-modal__footer"><button id="btn-submit-pub" class="button btn-b-red" data-csdn-modal-submit>发布文章</button></div>
         </div>
         <script>
-          let mdContent='';const tags=[];
+          let mdContent=${JSON.stringify(initBody)};const tags=[];
+          const initialArticleId=${JSON.stringify(existingId)};
           document.querySelector('.article-bar__title').value=${initTitle};
           document.querySelector('#import-markdown-file-input').addEventListener('change',e=>{
             const f=e.target.files[0];if(!f)return;
-            const r=new FileReader();r.onload=()=>{mdContent=String(r.result||'');};r.readAsText(f);
+            const r=new FileReader();r.onload=()=>{
+              mdContent=String(r.result||'');
+              document.querySelector('.editor__inner').textContent=mdContent;
+              document.querySelector('.article-bar__title').value=f.name.replace(/\.md$/i,'');
+            };r.readAsText(f);
           });
           document.querySelector('#btn-add-tag').addEventListener('click',()=>{document.querySelector('#tag-box').style.display='block';});
           document.querySelector('input[placeholder*="Enter键入"]').addEventListener('keydown',e=>{
@@ -87,7 +104,7 @@ function startMockCsdnServer(t){
           });
           document.querySelector('#btn-save').addEventListener('click',async()=>{
             const title=document.querySelector('.article-bar__title').value;
-            await fetch('/blog-console-api/v3/mdeditor/saveArticle',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({status:2,title,markdownContent:mdContent})});
+            await fetch('/blog-console-api/v3/mdeditor/saveArticle',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({articleId:initialArticleId||undefined,status:2,title,markdownContent:mdContent})});
           });
           document.querySelector('#btn-open-pub').addEventListener('click',()=>{document.querySelector('#modal').style.display='block';});
           document.querySelector('#btn-submit-pub').addEventListener('click',async()=>{
@@ -95,7 +112,7 @@ function startMockCsdnServer(t){
             const summary=document.querySelector('textarea.el-textarea__inner').value;
             const checked=document.querySelector('input[type=checkbox]:checked');
             const column=checked?checked.value:'';
-            await fetch('/blog-console-api/v3/mdeditor/saveArticle',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({status:0,title,markdownContent:mdContent,tags,summary,column})});
+            await fetch('/blog-console-api/v3/mdeditor/saveArticle',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({articleId:initialArticleId||undefined,status:0,title,markdownContent:mdContent,tags,summary,column})});
           });
         </script>
       </body></html>`);
@@ -105,7 +122,8 @@ function startMockCsdnServer(t){
     if(req.method==='GET'&&detail){
       const art=articles.get(detail[1]);
       res.writeHead(200,{'content-type':'text/html; charset=utf-8'}).end(`<!doctype html><html><body>
-        <h1>${art?.title??'文章'}</h1>
+        <h1>${escapeHtml(art?.title??'文章')}</h1>
+        <div id="content_views" class="markdown_views">${escapeHtml(art?.markdownContent??'')}</div>
         <div id="comment_99001" data-commentid="99001"><button class="reply-btn">回复</button></div>
         <textarea class="comment-content"></textarea>
         <button class="btn-comment">提交</button>
@@ -125,7 +143,7 @@ function startMockCsdnServer(t){
   return new Promise(resolve=>{
     server.listen(0,'127.0.0.1',()=>{
       t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));});
-      resolve({base:`http://127.0.0.1:${server.address().port}`,saved,published,replies});
+      resolve({base:`http://127.0.0.1:${server.address().port}`,saved,published,replies,articles,state});
     });
   });
 }
@@ -211,5 +229,27 @@ test('real local Google Chrome CDP executes CSDN saveDraft, publish (with tags/s
   assert.equal(mock.replies.length,1);
   assert.equal(mock.replies[0].content,'谢谢支持，已补充本地真浏览器验证。');
   assert.equal(await countPages(),baseTabs,'reply tabs leaked');
+
+  // 5. HTTP 503 save with an existing articleId must fail closed (never fall back to stale input.articleId or URL ID)
+  const existingDraftId=mock.saved[0].articleId;
+  mock.state.nextSaveStatus=503;
+  const fail503=await r2.invoke('csdn_save_draft',{articleKey:'local-draft-503',articleId:existingDraftId,title:'HTTP503应失败',markdownContent:MARKDOWN,tags:['ai']});
+  assert.equal(fail503.status,'uncertain',JSON.stringify(fail503));
+  assert.equal(mock.saved.length,1,'503 response must not be recorded as a saved draft');
+  assert.equal(await countPages(),baseTabs,'503 draft tabs leaked');
+
+  // 6. Duplicate draft blocked across runs
+  const dupDraft=await r2.invoke('csdn_save_draft',{articleKey:'local-draft-1',title:'本地草稿实测标题',markdownContent:MARKDOWN,tags:['人工智能','架构']});
+  assert.equal(dupDraft.status,'uncertain',JSON.stringify(dupDraft));
+  assert.equal(mock.saved.length,1,'duplicate draft must be blocked');
+
+  // 7. 0-length saved body must fail verification for both draft editor and published detail page
+  mock.state.forceEmptyStoredBody=true;
+  const emptyDraft=await r2.invoke('csdn_save_draft',{articleKey:'local-draft-empty',title:'空正文草稿测试',markdownContent:MARKDOWN,tags:['ai']});
+  assert.equal(emptyDraft.status,'unknown',JSON.stringify(emptyDraft));
+  const emptyPub=await r2.invoke('csdn_publish',{articleKey:'local-pub-empty',title:'空正文发布测试',markdownContent:MARKDOWN,summary:SUMMARY,tags:['ai']});
+  assert.equal(emptyPub.status,'unknown',JSON.stringify(emptyPub));
+  mock.state.forceEmptyStoredBody=false;
+  assert.equal(await countPages(),baseTabs,'empty-body tabs leaked');
   r2.finish();
 });

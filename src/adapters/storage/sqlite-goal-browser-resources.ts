@@ -7,7 +7,13 @@ export class SqliteGoalBrowserResources implements GoalBrowserJournal,GoalCsdnWr
   constructor(private readonly db:DatabaseSync,private readonly active:(c:GoalBrowserContext,now:number)=>boolean){
     db.exec(`CREATE TABLE IF NOT EXISTS goal_browser_resources(id TEXT PRIMARY KEY REFERENCES goal_execution_resources(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),daemon TEXT NOT NULL,endpoint TEXT NOT NULL,marker TEXT NOT NULL UNIQUE,target_id TEXT,navigation_admitted INTEGER NOT NULL DEFAULT 0,cleaned INTEGER NOT NULL DEFAULT 0,CHECK(navigation_admitted=0 OR target_id IS NOT NULL));
       CREATE TABLE IF NOT EXISTS goal_browser_artifacts(id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),task_id TEXT NOT NULL REFERENCES goal_tasks(id),target TEXT NOT NULL,data BLOB NOT NULL,created_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS goal_csdn_writes(logical_key TEXT PRIMARY KEY,capability TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('reserved','confirmed','unknown','failed_safe')),external_id TEXT,action_id TEXT,meta TEXT,at INTEGER NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS goal_csdn_writes(logical_key TEXT PRIMARY KEY,capability TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('reserved','confirmed','unknown','failed_safe')),external_id TEXT,action_id TEXT,meta TEXT,at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS goal_csdn_write_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT,logical_key TEXT NOT NULL,capability TEXT NOT NULL,account TEXT NOT NULL,action_id TEXT,at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_goal_csdn_write_attempts_cap_acct_at ON goal_csdn_write_attempts(capability,account,at);
+      INSERT INTO goal_csdn_write_attempts(logical_key,capability,account,action_id,at)
+        SELECT w.logical_key,w.capability,w.account,w.action_id,w.at FROM goal_csdn_writes w
+        WHERE w.state IN ('reserved','confirmed','unknown')
+          AND NOT EXISTS(SELECT 1 FROM goal_csdn_write_attempts a WHERE a.logical_key=w.logical_key);`);
   }
   reserve(c:GoalBrowserContext,daemon:string,endpoint:string,now:number){
     this.db.exec('BEGIN IMMEDIATE');
@@ -54,12 +60,20 @@ export class SqliteGoalBrowserResources implements GoalBrowserJournal,GoalCsdnWr
     return r?csdnRow(r):null;
   }
   countCsdnWritesSince(capability:string,account:string,sinceMs:number):number{
-    const r=this.db.prepare("SELECT count(*) n FROM goal_csdn_writes WHERE capability=? AND account=? AND at>=? AND state IN ('reserved','confirmed','unknown')").get(capability,account,sinceMs);
+    const r=this.db.prepare('SELECT count(*) n FROM goal_csdn_write_attempts WHERE capability=? AND account=? AND at>=?').get(capability,account,sinceMs);
     return Number(r?.n??0);
   }
   recordCsdnWrite(record:GoalCsdnWriteRecord):void{
-    this.db.prepare(`INSERT INTO goal_csdn_writes(logical_key,capability,account,state,external_id,action_id,meta,at) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(logical_key) DO UPDATE SET state=excluded.state,external_id=COALESCE(excluded.external_id,goal_csdn_writes.external_id),action_id=COALESCE(excluded.action_id,goal_csdn_writes.action_id),meta=COALESCE(excluded.meta,goal_csdn_writes.meta),at=excluded.at`)
-      .run(record.logicalKey,record.capability,record.account,record.state,record.externalId,record.actionId??null,record.meta??null,record.at);
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      if(record.state==='reserved'){
+        this.db.prepare('INSERT INTO goal_csdn_write_attempts(logical_key,capability,account,action_id,at) VALUES(?,?,?,?,?)')
+          .run(record.logicalKey,record.capability,record.account,record.actionId??null,record.at);
+      }
+      this.db.prepare(`INSERT INTO goal_csdn_writes(logical_key,capability,account,state,external_id,action_id,meta,at) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(logical_key) DO UPDATE SET state=excluded.state,external_id=COALESCE(excluded.external_id,goal_csdn_writes.external_id),action_id=COALESCE(excluded.action_id,goal_csdn_writes.action_id),meta=COALESCE(excluded.meta,goal_csdn_writes.meta),at=excluded.at`)
+        .run(record.logicalKey,record.capability,record.account,record.state,record.externalId,record.actionId??null,record.meta??null,record.at);
+      this.db.exec('COMMIT');
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
   }
 }
