@@ -9,9 +9,11 @@ function row(r:Record<string,unknown>):GoalAcpResource{return {id:String(r.id),a
 export class SqliteGoalAcpResources implements GoalAcpResourceJournal{
   constructor(private readonly db:DatabaseSync,private readonly scopeActive:(a:GoalAttempt,now:number)=>boolean){
     db.exec(`CREATE TABLE IF NOT EXISTS goal_acp_resources(id TEXT PRIMARY KEY REFERENCES goal_execution_resources(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),
-      daemon_id TEXT NOT NULL,container_name TEXT NOT NULL UNIQUE,image_id TEXT NOT NULL,container_id TEXT UNIQUE,start_admitted INTEGER NOT NULL DEFAULT 0 CHECK(start_admitted IN(0,1)),cleaned INTEGER NOT NULL DEFAULT 0 CHECK(cleaned IN(0,1)),
+      daemon_id TEXT NOT NULL,container_name TEXT NOT NULL UNIQUE,image_id TEXT NOT NULL,container_id TEXT UNIQUE,start_admitted INTEGER NOT NULL DEFAULT 0 CHECK(start_admitted IN(0,1)),cleaned INTEGER NOT NULL DEFAULT 0 CHECK(cleaned IN(0,1)),prompt_succeeded INTEGER NOT NULL DEFAULT 0 CHECK(prompt_succeeded IN(0,1)),
       CHECK(start_admitted=0 OR container_id IS NOT NULL));`);
-    if(!db.prepare('PRAGMA table_info(goal_acp_resources)').all().some(r=>r.name==='auth_volume_json'))db.exec('ALTER TABLE goal_acp_resources ADD COLUMN auth_volume_json TEXT');
+    const cols=db.prepare('PRAGMA table_info(goal_acp_resources)').all();
+    if(!cols.some(r=>r.name==='auth_volume_json'))db.exec('ALTER TABLE goal_acp_resources ADD COLUMN auth_volume_json TEXT');
+    if(!cols.some(r=>r.name==='prompt_succeeded'))db.exec('ALTER TABLE goal_acp_resources ADD COLUMN prompt_succeeded INTEGER NOT NULL DEFAULT 0 CHECK(prompt_succeeded IN(0,1))');
   }
   private active(a:GoalExecutionOwner,now:number){
     const current=getAttempt(this.db,a.id),task=current?getTask(this.db,current.taskId):null,run=task?getRun(this.db,task.runId):null;
@@ -36,6 +38,9 @@ export class SqliteGoalAcpResources implements GoalAcpResourceJournal{
   }
   admitStart(id:string,a:GoalExecutionOwner,now:number){
     return !!this.active(a,now)&&this.db.prepare("UPDATE goal_acp_resources SET start_admitted=1 WHERE id=? AND attempt_id=? AND cleaned=0 AND start_admitted=0 AND container_id IS NOT NULL AND EXISTS(SELECT 1 FROM goal_execution_resources r WHERE r.id=? AND r.execution_state='active')").run(id,a.id,id).changes===1;
+  }
+  markPromptSucceeded(attemptId:string){
+    return this.db.prepare("UPDATE goal_acp_resources SET prompt_succeeded=1 WHERE id=(SELECT id FROM goal_acp_resources WHERE attempt_id=? AND start_admitted=1 AND EXISTS(SELECT 1 FROM goal_execution_resources r WHERE r.id=goal_acp_resources.id AND r.execution_state='active') ORDER BY rowid DESC LIMIT 1)").run(attemptId).changes===1;
   }
   markStopped(id:string,evidence:string,cleaned:boolean){
     if(!evidence.trim()||evidence.length>500)return false;

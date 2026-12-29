@@ -38,14 +38,13 @@ function readMemoryEndpointBound(db:DatabaseSync):boolean{
 
 function readNativeExecutionVerified(db:DatabaseSync,imageId:string,volumeProfile:string):boolean{
   const hasTable=(name:string)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  const hasColumn=(table:string,col:string)=>hasTable(table)&&db.prepare(`PRAGMA table_info(${table})`).all().some(r=>r.name===col);
   if(hasTable('goal_provider_health')&&db.prepare('SELECT 1 FROM goal_provider_health WHERE retry_at>? LIMIT 1').get(Date.now()))return false;
-  const auxOk=hasTable('goal_aux_acp_resources')&&hasTable('goal_chat_requests')&&
-    !!db.prepare("SELECT 1 FROM goal_aux_acp_resources WHERE image_id=? AND json_extract(auth_volume_json,'$.profile')=? AND start_admitted=1 AND execution_stopped=1 AND cleaned=1 LIMIT 1").get(imageId,volumeProfile)&&
-    !!db.prepare("SELECT 1 FROM goal_chat_requests WHERE state='completed' LIMIT 1").get();
+  const auxOk=hasColumn('goal_aux_acp_resources','prompt_succeeded')&&
+    !!db.prepare("SELECT 1 FROM goal_aux_acp_resources WHERE image_id=? AND json_extract(auth_volume_json,'$.profile')=? AND start_admitted=1 AND execution_stopped=1 AND cleaned=1 AND prompt_succeeded=1 LIMIT 1").get(imageId,volumeProfile);
   if(auxOk)return true;
-  return hasTable('goal_acp_resources')&&hasTable('goal_attempts')&&
-    !!db.prepare("SELECT 1 FROM goal_acp_resources WHERE image_id=? AND json_extract(auth_volume_json,'$.profile')=? AND start_admitted=1 AND cleaned=1 LIMIT 1").get(imageId,volumeProfile)&&
-    !!db.prepare('SELECT 1 FROM goal_attempts WHERE stop_evidence IS NOT NULL LIMIT 1').get();
+  return hasColumn('goal_acp_resources','prompt_succeeded')&&
+    !!db.prepare("SELECT 1 FROM goal_acp_resources WHERE image_id=? AND json_extract(auth_volume_json,'$.profile')=? AND start_admitted=1 AND cleaned=1 AND prompt_succeeded=1 LIMIT 1").get(imageId,volumeProfile);
 }
 
 /** Reuse the live open Goal SQLite handle instead of reopening read-only connections per request. */

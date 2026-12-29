@@ -118,3 +118,98 @@ test('configuration disable or transport switch during health never sends privat
   assert.equal(store.bind('old',lineage),true);config={identity:'new',sourceId:'fixture',client:replacement};
   await bridge.sync();assert.equal(newHealth,0,'changed endpoint must not receive even a health credential');assert.equal(store.health().blocked,'memory_dataset_or_endpoint_changed');
 });
+
+test('P0-3: sync 6 events -> forget 1 -> switch to clean DB -> rebind() never resurrects forgotten text',async t=>{
+  const {randomUUID}=await import('node:crypto');
+  const {GoalMemoryOwner}=await import('../dist/runtime/goal-memory-owner.js');
+  const {startMemoryDaemon}=await import(resolveMemoryServiceDist('daemon.js'));
+  const dir1=mkdtempSync(join(tmpdir(),'kith-p03-db1-')),dir2=mkdtempSync(join(tmpdir(),'kith-p03-db2-'));
+  const db=new DatabaseSync(':memory:');
+  const daemon1=await startMemoryDaemon({dataDir:dir1,port:0,pollIntervalMs:50});
+  let daemon2;
+  t.after(async()=>{
+    await daemon1.stop();
+    if(daemon2)await daemon2.stop();
+    db.close();
+    rmSync(dir1,{recursive:true,force:true});
+    rmSync(dir2,{recursive:true,force:true});
+  });
+  const ownerId='p03_owner',sourceId='goal_source';
+  const makeClient=(d)=>{
+    const sync=d.authStore.issueToken({ownerId,role:'sync-writer',sourceId},'sync');
+    const sup=d.authStore.issueToken({ownerId,role:'supervisor-reader'},'sup');
+    const mut=d.authStore.issueToken({ownerId,role:'mutator'},'mut');
+    return new MemoryHttpClient({baseUrl:d.url,secrets:{get:k=>({MEMORY_SYNC_TOKEN:sync.token,MEMORY_SUPERVISOR_TOKEN:sup.token,MEMORY_MUTATOR_TOKEN:mut.token})[k]}});
+  };
+  const chat=new SqliteGoalChat(db),store=new SqliteGoalMemory(db);
+  let activeConfig={identity:'p03-db1',sourceId,client:makeClient(daemon1)};
+  const cfg=()=>activeConfig;
+  const bridge=new GoalMemoryBridge(store,cfg),owner=new GoalMemoryOwner(store,cfg);
+  const t0=Date.now()-60000,msgs=[];
+  for(let i=1;i<=6;i++)msgs.push(chat.submit('m-'+i,`P03消息_${i}_${i===3?'SECRET_FORGET_TOKEN':'KEEP_TOKEN'}`,t0+i*1000));
+  const msg3=msgs[2];
+  await bridge.sync();
+  assert.equal(store.health().counts.acked,6);
+  const tl1=await activeConfig.client.timeline({conversationId:'goal-main',limit:20},{role:'supervisor'});
+  const ev3=tl1.events.find(e=>e.sourceEventId==='goal-chat:'+msg3.id);
+  assert.ok(ev3?.eventId);
+  const mem=daemon1.store.createMemory(ownerId,{kind:'fact',subjectKey:'p03:secret',subject:'敏感记忆',value:'SECRET_FORGET_TOKEN',appliesTo:'global',basis:'user_explicit',generatorVersion:'fixture',validFrom:new Date(t0+3000).toISOString(),sourceEventIds:[ev3.eventId],sensitivity:'private'});
+  const forgot=await owner.forget(mem.memoryId,mem.revision,randomUUID());
+  assert.equal(forgot.state,'confirmed',JSON.stringify(forgot));
+  assert.equal(db.prepare('SELECT count(*) n FROM goal_memory_tombstones WHERE source_event_id=?').get('goal-chat:'+msg3.id).n,1);
+  assert.equal(store.health().counts.forgotten,1);
+
+  // Switch to a completely clean second Handsight DB and rebind.
+  daemon2=await startMemoryDaemon({dataDir:dir2,port:0,pollIntervalMs:50});
+  activeConfig={identity:'p03-db2',sourceId,client:makeClient(daemon2)};
+  const h2=await activeConfig.client.health({role:'sync'});
+  const rebound=await owner.rebind(h2.generationId);
+  assert.equal(rebound.state,'confirmed',JSON.stringify(rebound));
+  assert.equal(store.health().counts.pending,5,'only the 5 non-forgotten events may be reset to pending');
+  assert.equal(store.health().counts.forgotten,1);
+  const pending=store.pending(Date.now(),16);
+  assert.equal(pending.length,5);
+  assert.ok(pending.every(e=>!e.body.includes('SECRET_FORGET_TOKEN')&&e.sourceEventId!=='goal-chat:'+msg3.id));
+  await bridge.sync();
+  const tl2=await activeConfig.client.timeline({conversationId:'goal-main',limit:20},{role:'supervisor'});
+  assert.equal(tl2.events.length,5);
+  assert.ok(tl2.events.every(e=>!(e.body??'').includes('SECRET_FORGET_TOKEN')&&e.sourceEventId!=='goal-chat:'+msg3.id));
+  for(const m of msgs.filter((_,idx)=>idx!==2))assert.ok(tl2.events.some(e=>e.sourceEventId==='goal-chat:'+m.id));
+  // A second rebind must also never resurrect the tombstoned event.
+  assert.equal((await owner.rebind(h2.generationId)).state,'confirmed');
+  assert.equal(store.pending(Date.now(),16).length,0);
+});
+
+test('memory recall ranks latest user preference ahead of 4 historical goal runs on same topic',async t=>{
+  const {startMemoryDaemon}=await import(resolveMemoryServiceDist('daemon.js'));
+  const {SqliteGoalKernel}=await import('../dist/adapters/storage/sqlite-goal-kernel.js');
+  const {GoalKernel}=await import('../dist/runtime/goal-kernel.js');
+  const {reduceGoalTask}=await import('../dist/domain/goals/task-state-machine.js');
+  const dir=mkdtempSync(join(tmpdir(),'kith-pref-rank-')),db=new DatabaseSync(':memory:');
+  const daemon=await startMemoryDaemon({dataDir:dir,port:0,pollIntervalMs:50});
+  t.after(async()=>{await daemon.stop();db.close();rmSync(dir,{recursive:true,force:true});});
+  const ownerId='pref_rank_owner',sourceId='goal_source';
+  const sync=daemon.authStore.issueToken({ownerId,role:'sync-writer',sourceId},'sync');
+  const sup=daemon.authStore.issueToken({ownerId,role:'supervisor-reader'},'sup');
+  const client=new MemoryHttpClient({baseUrl:daemon.url,secrets:{get:k=>({MEMORY_SYNC_TOKEN:sync.token,MEMORY_SUPERVISOR_TOKEN:sup.token})[k]}});
+  const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),chat=new SqliteGoalChat(db),store=new SqliteGoalMemory(db);
+  const bridge=new GoalMemoryBridge(store,()=>({identity:'pref-rank',sourceId,client}));
+  const t0=Date.now()-600000;
+  const s={id:'compute',version:'1',enabled:true,provides:['goal.compute'],requiresMcp:[]};
+  kernel.registerWorker({id:'w',revision:'1',lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:1,readOnly:true,bindings:{skills:[{id:s.id,version:s.version}],mcp:[]}},{skills:[s],mcp:[]},t0);
+  for(let i=1;i<=4;i++){
+    kernel.createGoal({id:'g-'+i,kind:'once',title:'周报排版历史任务'+i,objective:'fixture',acceptance:['ok'],constraints:[],authorizationRef:null,triggerSpec:null});
+    const run=kernel.trigger('g-'+i,'once',[{key:'t',objective:'fixture',acceptance:['ok'],capabilities:['goal.compute'],dependsOn:[],effectRisk:'read_only',maxAttempts:1}],t0+i*1000);
+    const task=port.listTasks(run.id)[0],a=port.claim(task.id,t0+i*1000+1,60000).attempt;
+    port.observe(a.id,a.leaseToken,'obs',t0+i*1000+2);port.confirmStopped(a.id,'stopped',t0+i*1000+3);
+    port.acceptTask(task.id,a.id,'done',t0+i*1000+4);port.acceptRun(run.id,'历史 周报排版 已完成 '+i,t0+i*1000+5);
+  }
+  const prefMsg=chat.submit('pref-1','周报排版 偏好改为简洁表格',t0+100000);
+  await bridge.sync();
+  const tl=await client.timeline({conversationId:'goal-main',limit:20},{role:'supervisor'});
+  const prefEv=tl.events.find(e=>e.sourceEventId==='goal-chat:'+prefMsg.id);
+  daemon.store.createMemory(ownerId,{kind:'preference',subjectKey:'report:format',subject:'周报排版',value:'偏好改为简洁表格',appliesTo:'global',basis:'user_explicit',generatorVersion:'fixture',validFrom:new Date(t0+100000).toISOString(),sourceEventIds:[prefEv.eventId],sensitivity:'private'});
+  const recalled=await bridge.recall('周报排版',AbortSignal.timeout(5000));
+  assert.ok(recalled.length>0);
+  assert.ok(recalled[0].text.includes('简洁表格'),'latest user preference must rank first, not be crowded out by 4 historical runs');
+});

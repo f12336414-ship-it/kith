@@ -409,3 +409,59 @@ test('Goal control plane enforces owner-only session on /api/auth/oauth/start',a
     res:{setHeader:()=>{}},sendJson:()=>{},readJson:async()=>({connectionId:'x'}),
   }),e=>e.statusCode===403);
 });
+
+test('AGY nativeExecutionVerified rejects failed planner + failed chat fallback and requires single-row prompt_succeeded proof',async t=>{
+  const {createGoalControlPlaneReader,goalNativeExecutionVerified}=await import('../dist/adapters/storage/sqlite-goal-control-plane-read.js');
+  const workspace=fs.mkdtempSync(join(tmpdir(),'agy-verified-proof-'));
+  t.after(()=>fs.rmSync(workspace,{recursive:true,force:true}));
+  const dbPath=join(workspace,'kith.db'),db=new DatabaseSync(dbPath);
+  t.after(()=>{try{db.close();}catch{}});
+  const volJson=JSON.stringify(account);
+  const reader=createGoalControlPlaneReader(db,workspace);
+
+  // Legacy tables without prompt_succeeded column must fail closed even with completed chat & stopped attempt.
+  db.exec(`CREATE TABLE goal_aux_acp_resources(id TEXT PRIMARY KEY,slot_id TEXT NOT NULL,owner_json TEXT NOT NULL,daemon_id TEXT NOT NULL,container_name TEXT UNIQUE NOT NULL,image_id TEXT NOT NULL,auth_volume_json TEXT,container_id TEXT UNIQUE,start_admitted INTEGER NOT NULL DEFAULT 0,cleaned INTEGER NOT NULL DEFAULT 0,execution_stopped INTEGER NOT NULL DEFAULT 0,evidence TEXT);
+    CREATE TABLE goal_chat_requests(request_id TEXT PRIMARY KEY,state TEXT NOT NULL);
+    CREATE TABLE goal_acp_resources(id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL,daemon_id TEXT NOT NULL,container_name TEXT UNIQUE NOT NULL,image_id TEXT NOT NULL,auth_volume_json TEXT,container_id TEXT UNIQUE,start_admitted INTEGER NOT NULL DEFAULT 0,cleaned INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE goal_attempts(id TEXT PRIMARY KEY,stop_evidence TEXT);
+    CREATE TABLE goal_provider_health(profile_key TEXT PRIMARY KEY,reason TEXT NOT NULL,checked_at INTEGER NOT NULL,retry_at INTEGER NOT NULL,failures INTEGER NOT NULL);`);
+  db.prepare('INSERT INTO goal_aux_acp_resources VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run('aux-legacy','s0','{}','d','c0',image,volJson,'b'.repeat(64),1,1,1,'stopped');
+  db.prepare("INSERT INTO goal_chat_requests VALUES('chat-fallback','completed')").run();
+  db.prepare('INSERT INTO goal_acp_resources VALUES(?,?,?,?,?,?,?,?,?)').run('w-legacy','a0','d',image+'-w',image,volJson,'c'.repeat(64),1,1);
+  db.prepare("INSERT INTO goal_attempts VALUES('other-attempt','stopped')").run();
+  assert.equal(reader.nativeExecutionVerified(image,account.profile),false,'missing prompt_succeeded column must fail closed');
+  assert.equal(goalNativeExecutionVerified(workspace,image,account.profile),false);
+
+  // Add prompt_succeeded=0: failed planner + completed chat fallback + unrelated stopped attempt MUST stay false.
+  db.exec('ALTER TABLE goal_aux_acp_resources ADD COLUMN prompt_succeeded INTEGER NOT NULL DEFAULT 0');
+  db.exec('ALTER TABLE goal_acp_resources ADD COLUMN prompt_succeeded INTEGER NOT NULL DEFAULT 0');
+  assert.equal(reader.nativeExecutionVerified(image,account.profile),false,'failed planner + completed chat fallback must NOT verify');
+  assert.equal(goalNativeExecutionVerified(workspace,image,account.profile),false);
+
+  // Different image/profile with prompt_succeeded=1 must NOT verify the target (image, profile).
+  db.prepare('INSERT INTO goal_aux_acp_resources(id,slot_id,owner_json,daemon_id,container_name,image_id,auth_volume_json,container_id,start_admitted,cleaned,execution_stopped,evidence,prompt_succeeded) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('aux-other','s1','{}','d','c1','f'.repeat(64),volJson,'d'.repeat(64),1,1,1,'stopped',1);
+  assert.equal(reader.nativeExecutionVerified(image,account.profile),false);
+
+  // Same row with prompt_succeeded=1 but not cleaned yet must NOT verify.
+  db.prepare('INSERT INTO goal_aux_acp_resources(id,slot_id,owner_json,daemon_id,container_name,image_id,auth_volume_json,container_id,start_admitted,cleaned,execution_stopped,evidence,prompt_succeeded) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('aux-uncleaned','s2','{}','d','c2',image,volJson,'e'.repeat(64),1,0,1,'uncleaned',1);
+  assert.equal(reader.nativeExecutionVerified(image,account.profile),false);
+
+  // Exact matching aux row with start_admitted=1, execution_stopped=1, cleaned=1, prompt_succeeded=1 verifies.
+  db.prepare('INSERT INTO goal_aux_acp_resources(id,slot_id,owner_json,daemon_id,container_name,image_id,auth_volume_json,container_id,start_admitted,cleaned,execution_stopped,evidence,prompt_succeeded) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('aux-ok','s3','{}','d','c3',image,volJson,'1'.repeat(64),1,1,1,'verified',1);
+  assert.equal(reader.nativeExecutionVerified(image,account.profile),true);
+  assert.equal(goalNativeExecutionVerified(workspace,image,account.profile),true);
+
+  // Active provider health blocker overrides even a succeeded row.
+  db.prepare('INSERT INTO goal_provider_health VALUES(?,?,?,?,?)').run('pk','native_login_unavailable',Date.now(),Date.now()+60000,1);
+  assert.equal(reader.nativeExecutionVerified(image,account.profile),false);
+  db.prepare('DELETE FROM goal_provider_health').run();
+
+  // Verify worker table path independently as well.
+  db.prepare('DELETE FROM goal_aux_acp_resources').run();
+  assert.equal(reader.nativeExecutionVerified(image,account.profile),false);
+  db.prepare('UPDATE goal_acp_resources SET prompt_succeeded=1 WHERE id=?').run('w-legacy');
+  assert.equal(reader.nativeExecutionVerified(image,account.profile),true);
+});

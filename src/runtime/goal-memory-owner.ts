@@ -6,6 +6,7 @@ interface Store{
   rebind?(identity:string,lineage:MemoryDatasetLineage):boolean;
   recordOwnerCorrection(operationId:string,memoryId:string,value:string,now:number):MemoryEventBatchItem|null;
   settle(batch:readonly MemoryEventBatchItem[],result:MemorySyncEventsResponse,now:number):void;
+  recordTombstones?(sourceEventIds:readonly string[],meta:{memoryId?:string;operationId?:string;at:number}):number;
 }
 const isRevisionConflict=(error:unknown)=>{
   if(!(error instanceof Error))return false;
@@ -79,8 +80,19 @@ export class GoalMemoryOwner{
       if(!current||current.revision!==expectedRevision)return {state:'conflict',reason:'memory_revision_changed'};
       if(!await this.verified(c))return {state:'unavailable',reason:'memory_lineage_unverified'};
       mutating=true;
-      const result=await c.client.forget({targetKind:'memory',targetId:id,operationId,expectedRevision,reason:'explicit_owner_memory_withdrawal'},{role:'mutator'},{signal:c.signal}) as {operationId?:string;revokedMemoryIds?:string[]};
+      const result=await c.client.forget({targetKind:'memory',targetId:id,operationId,expectedRevision,reason:'explicit_owner_memory_withdrawal'},{role:'mutator'},{signal:c.signal}) as {operationId?:string;revokedMemoryIds?:string[];affectedEventIds?:string[]};
       if(!await this.verified(c)||result.operationId!==operationId||!result.revokedMemoryIds?.includes(id))return {state:'uncertain',reason:'memory_forget_receipt_unverified'};
+      const rawIds=[...new Set([...(Array.isArray(current.sourceEventIds)?current.sourceEventIds:[]),...(Array.isArray(result.affectedEventIds)?result.affectedEventIds:[])].filter((x):x is string=>typeof x==='string'&&x.length>0))];
+      const resolvedIds=new Set<string>(rawIds);
+      for(const eid of rawIds){
+        if(!goalMemoryConnectionCurrent(this.config,c))break;
+        if(eid.startsWith('goal-chat:')||eid.startsWith('goal-run:'))continue;
+        try{
+          const evRes=await c.client.source({targetKind:'event',targetId:eid,maxChars:100},{role:'supervisor'},{signal:c.signal}) as {event?:{sourceEventId?:unknown}};
+          if(typeof evRes?.event?.sourceEventId==='string'&&evRes.event.sourceEventId)resolvedIds.add(evRes.event.sourceEventId);
+        }catch{}
+      }
+      if(resolvedIds.size>0)this.store.recordTombstones?.([...resolvedIds],{memoryId:id,operationId,at:this.now()});
       return {state:'confirmed',reason:'owner_memory_withdrawal_verified'};
     }catch(error){
       if(isRevisionConflict(error))return {state:'conflict',reason:'memory_revision_changed'};
