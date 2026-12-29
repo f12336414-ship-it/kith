@@ -1,3 +1,6 @@
+import {GoalMcpPool} from '../adapters/capabilities/goal-mcp-pool.js';
+import {MemoryHttpClient} from '../adapters/memory/memory-http-client.js';
+import {createHash} from 'node:crypto';
 import {SettingsStore} from '../adapters/config/settings-store.js';
 import {SecretsStore} from '../adapters/secrets/secrets-store.js';
 import {GoalApiModel} from '../adapters/engines/llm/goal-api-model.js';
@@ -36,9 +39,20 @@ export async function startGoalApplication(workspace:string,webDir:string){
     if(!key)throw Error('ACP API credential missing');
     return {baseUrl,key,proxyUrl:local?undefined:config.network.proxyUrl};
   };
-  const host=createGoalRuntimeHost({workspace,model,openModel,acpConnection,onError:code=>console.warn('[kith] Goal runtime:',code)});
+  let memoryClient:MemoryHttpClient|undefined,memoryIdentity='';
+  const memory=()=>{
+    const cfg=settings.get().memoryService;
+    if(!cfg?.enabled)return null;
+    const url=new URL(cfg.baseUrl);
+    if(url.username||url.password||url.search||url.hash||url.protocol!=='https:'&&!isLocalModelUrl(cfg.baseUrl))return null;
+    const identity=createHash('sha256').update(JSON.stringify([cfg.baseUrl,cfg.sourceId,cfg.ownerId])).digest('hex');
+    if(!memoryClient||memoryIdentity!==identity){memoryClient=new MemoryHttpClient({baseUrl:cfg.baseUrl,mcpGatewayUrl:cfg.mcpGatewayUrl,secrets});memoryIdentity=identity;}
+    return {identity,sourceId:cfg.sourceId,client:memoryClient};
+  };
+  const gateway=new GoalMcpPool(workspace,key=>secrets.get(key));
+  const host=createGoalRuntimeHost({workspace,model,openModel,acpConnection,memory,mcpPool:()=>gateway.snapshot(),refreshMcp:()=>gateway.refresh(),onError:code=>console.warn('[kith] Goal runtime:',code)});
   const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,chat:host.chat,createGoal:g=>host.kernel.createGoal(g),installRoot:r=>host.authority.installOwnerAuthorization(r),
-    budgetUsage:s=>host.port.budgets.usage(s),extendBudget:(s,v,p,n)=>host.port.extendBudget(s,v,p,n),
+    skillVersions:()=>host.skills.versions(),incidents:t=>host.incidents.list(t),budgetUsage:s=>host.port.budgets.usage(s),extendBudget:(s,v,p,n)=>host.port.extendBudget(s,v,p,n),
     pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
   const web=new WebChannel(webDir,routes,new EventBus(),{port:process.env.KITH_PORT!==undefined?Number(process.env.KITH_PORT):undefined,
     sessions:new WebSessions(workspace),entryPage:'goal-candidate.html',getHealthStatus:()=>({online:true,mode:'goal-candidate'})});

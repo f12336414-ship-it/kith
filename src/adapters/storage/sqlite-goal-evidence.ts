@@ -46,7 +46,7 @@ export class SqliteGoalEvidence{
       const capability=row.operation_json?JSON.parse(String(row.operation_json)).capability:undefined;
       facts.push({ref:'action:'+row.id,kind:'action_receipt',text:String(row.evidence),capability});
     }
-    return {criteria:t.acceptance,facts,requiredCapabilities:t.capabilities.filter(c=>c!=='goal.compute'),requiresWrite:t.effectRisk==='possible_write'};
+    return {criteria:t.acceptance,facts,requiredCapabilities:t.capabilities.filter(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.')),requiresWrite:t.effectRisk==='possible_write'};
   }
   run(id:string):GoalEvidence|null{
     const r=getRun(this.db,id);
@@ -58,6 +58,6 @@ export class SqliteGoalEvidence{
       const a=this.db.prepare('SELECT id FROM goal_attempts WHERE task_id=? AND number=?').get(t.id,t.attemptCount);
       if(a)facts.push(...(this.task(t.id,String(a.id))?.facts??[]));
     }
-    return {criteria:r.definition.acceptance,facts,requiredCapabilities:(r.definition.requiredCapabilities??[]).filter(c=>c!=='goal.compute'),requiresWrite:tasks.some(t=>t.effectRisk==='possible_write')};
+    return {criteria:r.definition.acceptance,facts,requiredCapabilities:(r.definition.requiredCapabilities??[]).filter(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.')),requiresWrite:tasks.some(t=>t.effectRisk==='possible_write')};
   }
 }

@@ -1,0 +1,52 @@
+import type {DatabaseSync} from 'node:sqlite';
+import type {SkillCapabilityManifest} from '../../contracts/goal-capability-types.js';
+import type {GoalSkillEvaluation,GoalSkillState,GoalSkillVersion,SkillDecision} from '../../contracts/goal-skill-lifecycle.js';
+function row(r:Record<string,unknown>):GoalSkillVersion{return {manifest:JSON.parse(String(r.manifest_json)),state:r.state as GoalSkillState,revision:Number(r.revision),registeredAt:Number(r.registered_at),lastReviewAt:r.last_review_at===null?null:Number(r.last_review_at),reviewFingerprint:r.review_fingerprint===null?null:String(r.review_fingerprint),reviewReason:r.review_reason===null?null:String(r.review_reason)};}
+export class SqliteGoalSkills{
+  constructor(private readonly db:DatabaseSync,private readonly evaluate:(e:GoalSkillEvaluation,state:'candidate'|'active')=>SkillDecision){
+    db.exec(`CREATE TABLE IF NOT EXISTS goal_skill_versions(skill_id TEXT NOT NULL,version TEXT NOT NULL,manifest_json TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN('candidate','active','retired','quarantined')),revision INTEGER NOT NULL,registered_at INTEGER NOT NULL,last_review_at INTEGER,review_fingerprint TEXT,review_reason TEXT,PRIMARY KEY(skill_id,version));
+      CREATE TABLE IF NOT EXISTS goal_skill_trials(skill_id TEXT NOT NULL,version TEXT NOT NULL,fingerprint TEXT NOT NULL,evaluation_json TEXT NOT NULL,decision TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(skill_id,version,fingerprint,at));
+      CREATE TABLE IF NOT EXISTS goal_skill_outcomes(skill_id TEXT NOT NULL,version TEXT NOT NULL,attempt_id TEXT NOT NULL,accepted INTEGER NOT NULL,workload TEXT NOT NULL,fingerprint TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(skill_id,version,attempt_id));`);
+  }
+  register(manifest:SkillCapabilityManifest,now:number,initiallyReviewed=false){
+    const json=JSON.stringify(manifest),state=initiallyReviewed?'active':'candidate';
+    const result=this.db.prepare('INSERT OR IGNORE INTO goal_skill_versions VALUES(?,?,?,?,1,?,NULL,NULL,NULL)').run(manifest.id,manifest.version,json,state,now);
+    const old=this.get(manifest.id,manifest.version);
+    if(!old||JSON.stringify(old.manifest)!==json)throw Error('Skill version identity collision');
+    if(initiallyReviewed&&old.state==='candidate')this.db.prepare("UPDATE goal_skill_versions SET state='active',revision=revision+1,review_reason='owner_reviewed_manifest' WHERE skill_id=? AND version=? AND state='candidate'").run(manifest.id,manifest.version);
+    return result.changes===1;
+  }
+  get(id:string,version:string){const r=this.db.prepare('SELECT * FROM goal_skill_versions WHERE skill_id=? AND version=?').get(id,version);return r?row(r):null;}
+  versions(){return this.db.prepare('SELECT * FROM goal_skill_versions ORDER BY skill_id,registered_at DESC').all().map(row);}
+  recordOutcome(id:string,version:string,attemptId:string,accepted:boolean,workload:string,fingerprint:string,now:number){
+    if(!this.get(id,version))return false;
+    return this.db.prepare('INSERT OR IGNORE INTO goal_skill_outcomes VALUES(?,?,?,?,?,?,?)').run(id,version,attemptId,accepted?1:0,workload,fingerprint,now).changes===1;
+  }
+  reviewReasons(id:string,version:string,fingerprint:string,now:number){
+    const s=this.get(id,version);
+    if(!s||!['candidate','active'].includes(s.state))return [];
+    const recent=this.db.prepare('SELECT * FROM goal_skill_outcomes WHERE skill_id=? AND version=? ORDER BY at DESC LIMIT 10').all(id,version);
+    const reasons:string[]=[];
+    if(s.state==='candidate'&&(!s.lastReviewAt||now-s.lastReviewAt>=86400000))reasons.push('new_version');
+    if(s.state==='active'&&!s.lastReviewAt)reasons.push('never_evaluated');
+    if(s.reviewFingerprint&&s.reviewFingerprint!==fingerprint)reasons.push('model_harness_or_catalog_changed');
+    if(recent.filter(r=>r.accepted===0&&Number(r.at)>(s.lastReviewAt??0)).length>=3)reasons.push('repeated_failed_acceptance');
+    if(recent.length&&s.lastReviewAt!==null&&now-s.lastReviewAt>=30*86400000)reasons.push('used_skill_review_due');
+    if(new Set(recent.filter(r=>Number(r.at)>(s.lastReviewAt??0)).map(r=>r.fingerprint)).size>1)reasons.push('execution_context_changed');
+    if(s.lastReviewAt!==null&&recent.some(r=>Number(r.at)>s.lastReviewAt!&&!this.db.prepare('SELECT 1 FROM goal_skill_outcomes WHERE skill_id=? AND version=? AND workload=? AND at<=?').get(id,version,String(r.workload),s.lastReviewAt)))reasons.push('new_workload');
+    return reasons;
+  }
+  applyEvaluation(id:string,version:string,expectedRevision:number,e:GoalSkillEvaluation){
+    const old=this.get(id,version);
+    if(!old||old.revision!==expectedRevision||!['candidate','active'].includes(old.state))return false;
+    const decision=this.evaluate(e,old.state as 'candidate'|'active');
+    if(decision==='insufficient'&&!e.independent)return false;
+    const state:GoalSkillState=decision==='insufficient'?old.state:decision==='promote'||decision==='retain'?'active':decision==='retire'?'retired':'quarantined';
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      this.db.prepare('INSERT INTO goal_skill_trials VALUES(?,?,?,?,?,?)').run(id,version,e.fingerprint,JSON.stringify(e),decision,e.at);
+      this.db.prepare('UPDATE goal_skill_versions SET state=?,revision=revision+1,last_review_at=?,review_fingerprint=?,review_reason=? WHERE skill_id=? AND version=? AND revision=?').run(state,e.at,e.fingerprint,decision,id,version,expectedRevision);
+      this.db.exec('COMMIT');return true;
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
+}

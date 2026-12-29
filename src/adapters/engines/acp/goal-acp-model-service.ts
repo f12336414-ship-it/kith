@@ -8,6 +8,8 @@ export class GoalAcpModelService{
   private count=0;
   private totalInput=0;
   private totalOutput=0;
+  private unknownInput=false;
+  private unknownOutput=false;
   private queue:Promise<unknown>=Promise.resolve();
   private closed=false;
   private readonly url:string;
@@ -51,11 +53,11 @@ export class GoalAcpModelService{
     const data=JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if(!Array.isArray(data?.choices)||!data.choices.length)throw Error('Invalid pinned model result');
     const usage=data.usage;
-    this.totalInput+=Number.isSafeInteger(usage?.prompt_tokens)?usage.prompt_tokens:0;
-    this.totalOutput+=Number.isSafeInteger(usage?.completion_tokens)?usage.completion_tokens:0;
+    if(Number.isSafeInteger(usage?.prompt_tokens)&&usage.prompt_tokens>=0)this.totalInput+=usage.prompt_tokens;else this.unknownInput=true;
+    if(Number.isSafeInteger(usage?.completion_tokens)&&usage.completion_tokens>=0)this.totalOutput+=usage.completion_tokens;else this.unknownOutput=true;
     return data;
   }
-  usage(){return {steps:this.count,inputTokens:this.totalInput||null,outputTokens:this.totalOutput||null};}
+  usage(){return {steps:this.count,inputTokens:this.unknownInput?null:this.totalInput,outputTokens:this.unknownOutput?null:this.totalOutput};}
   async stop(){this.closed=true;
     await this.queue;
     await this.proxy?.destroy();}

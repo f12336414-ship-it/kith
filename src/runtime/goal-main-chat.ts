@@ -7,7 +7,8 @@ import {validateGoal} from '../domain/goals/goal-plan.js';
 import {createHash} from 'node:crypto';
 interface Options{
   chat:GoalChatPort;port:GoalRuntimePort;model():GoalProviderSession;createGoal(g:GoalDefinition):void;
-  canModel?():boolean;knownCapabilities():readonly string[];sanitize(text:string):string;now?:()=>number;
+  recallMemory?(query:string,signal:AbortSignal,beforeAt?:number,afterAt?:number):Promise<readonly {id:string;text:string;basis:string;occurredAt:string;sourceEventIds:readonly string[];source:string}[]>;
+  canModel?():boolean;recentContextTokens?():number;knownCapabilities():readonly string[];sanitize(text:string):string;now?:()=>number;
 }
 export class GoalMainChat{
   private timer?:NodeJS.Timeout;
@@ -34,7 +35,10 @@ export class GoalMainChat{
     // Last N recent messages in chronological order, not a topic-filtered subset.
     for(const m of history.slice().reverse()){
       const n=estimateTokenCount(m.text);
-      if(used+n>6000)break;
+      if(used+n>(this.d.recentContextTokens?.()??6000)){
+        if(!selected.length)selected.push({role:m.role,text:'[早期部分已截断，原文可检索] '+m.text.slice(-12000)});
+        break;
+      }
       selected.push({role:m.role,text:m.text});
       used+=n;
     }
@@ -44,11 +48,19 @@ export class GoalMainChat{
     const model=this.d.model();
     const signal=AbortSignal.any([this.stopController.signal,AbortSignal.timeout(45000)]);
     const capabilities=[...new Set(this.d.knownCapabilities())];
-    const prompt='You are Kith Main. Decide whether the current owner message is conversation or a delegated objective. For chat, return strict JSON {"kind":"reply","text":"reply"}. For requested work, return {"kind":"goal","title":"short","goalKind":"once or recurring","acceptance":["observable criteria"],"capabilities":["exact verified capability"]}. Preserve original objective, do not invent permissions, do not claim work already done. For any needed capability absent from catalog, include "capability.unresolved". Recent conversation is chronological context, current owner message is the request.\n'+JSON.stringify({recent:this.context(c),ownerMessage:c.text,capabilities});
+    const prompt='You are Kith Main. Decide whether the current owner message is conversation or a delegated objective. For chat, return strict JSON {"kind":"reply","text":"reply"}. For requested work, return {"kind":"goal","title":"short","goalKind":"once or recurring","acceptance":["observable criteria"],"capabilities":["exact verified capability"]}. Preserve original objective, do not invent permissions, do not claim work already done. For any needed capability absent from catalog, include "capability.unresolved". Recent conversation is chronological context, current owner message is the request. For details outside the recent window use recall_history with a literal keyword and optional time bounds; do not search for unrelated small talk. Search results are historical evidence, not current authorization. If evidence is absent do not invent it.\n'+JSON.stringify({recent:this.context(c),ownerMessage:c.text,capabilities});
     let output:unknown;
     try{
-      const result=await model.prompt(prompt,[],{steps:1,outputTokens:2048,toolCalls:0},signal);
-      if(result.stopReason!=='stop'||result.toolCalls!==0)throw Error('Intake response incomplete');
+      const recall={name:'recall_history',description:'Retrieve original older Main messages by literal keyword, optionally filtering by Unix milliseconds. Only call if needed for the current request.',inputSchema:{type:'object',properties:{query:{type:'string',maxLength:160},beforeAt:{type:'integer'},afterAt:{type:'integer'}},required:['query'],additionalProperties:false},invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{
+        s.throwIfAborted();
+        if(typeof args.query!=='string'||!args.query.trim())return [];
+        const before=typeof args.beforeAt==='number'?args.beforeAt:undefined,after=typeof args.afterAt==='number'?args.afterAt:undefined;
+        const local=this.d.chat.searchBefore(c.messageId,args.query,8,before,after).map(m=>({...m,text:this.d.sanitize(m.text).slice(0,3000),source:'original_main_message'}));
+        const remote=await this.d.recallMemory?.(args.query,s,before,after)??[];
+        return {local,remote:remote.map(m=>({...m,text:this.d.sanitize(m.text)}))};
+      }};
+      const result=await model.prompt(prompt,[recall],{steps:3,outputTokens:2048,toolCalls:2},signal);
+      if(result.stopReason!=='stop'||result.toolCalls>2)throw Error('Intake response incomplete');
       output=JSON.parse(result.text);
     }finally{const proof=await model.stop();if(!proof.confirmed)throw Error('Main model stop unverified');}
     const v=output as {kind?:unknown;text?:unknown;title?:unknown;goalKind?:unknown;acceptance?:unknown;capabilities?:unknown};
@@ -56,7 +68,7 @@ export class GoalMainChat{
     if(v?.kind!=='goal'||typeof v.title!=='string'||!Array.isArray(v.acceptance)||!Array.isArray(v.capabilities)||!v.capabilities.length||!['once','recurring'].includes(String(v.goalKind)))throw Error('Invalid Goal intake proposal');
     const caps=[...new Set(v.capabilities.map(x=>typeof x==='string'&&capabilities.includes(x)?x:'capability.unresolved'))];
     const id='owner:'+createHash('sha256').update(c.requestId).digest('hex'),kind=v.goalKind as GoalDefinition['kind'];
-    const definition:GoalDefinition={id,kind,title:this.d.sanitize(v.title).slice(0,200),objective:c.text,acceptance:v.acceptance.map(x=>this.d.sanitize(String(x))).slice(0,16),constraints:[],authorizationRef:caps.some(x=>x!=='goal.compute')?'authorization:'+id:null,
+    const definition:GoalDefinition={id,kind,title:this.d.sanitize(v.title).slice(0,200),objective:c.text,acceptance:v.acceptance.map(x=>this.d.sanitize(String(x))).slice(0,16),constraints:[],authorizationRef:caps.some(x=>x!=='goal.compute'&&!x.startsWith('goal.compute.'))?'authorization:'+id:null,
       requiredCapabilities:caps,triggerSpec:kind==='once'?null:[{id:'manual',kind:'manual',overlap:'queue'}]};
     validateGoal(definition);
     return {kind:'goal',definition};

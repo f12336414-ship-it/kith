@@ -1,3 +1,4 @@
+import type {GoalFaultEvidence} from '../contracts/goal-incident.js';
 import {WORKER_MODEL_LIMITS} from '../contracts/goal-budget.js';
 import type {GoalClaim} from '../contracts/goal-runtime-types.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
@@ -12,6 +13,7 @@ export interface GoalPreparedExecution{
 interface Options{
   port:GoalRuntimePort;
   prepare(claim:GoalClaim,signal:AbortSignal,onApproval:(id:string)=>void):Promise<GoalPreparedExecution>;
+  incident?(e:GoalFaultEvidence):void;
   now?:()=>number;
 }
 export class GoalExecutionSupervisor{
@@ -19,6 +21,8 @@ export class GoalExecutionSupervisor{
   async execute(claim:GoalClaim,signal:AbortSignal){
     const {port}=this.d,{attempt:a,task:t}=claim,now=this.d.now??Date.now;
     const controller=new AbortController(),bounded=AbortSignal.any([signal,controller.signal,AbortSignal.timeout(120000)]);
+    let phase:'prepare'|'prompt'|'validate'|'stop'='prepare';
+    const incident=(code:string,error:unknown)=>{try{this.d.incident?.({attemptId:a.id,taskId:t.id,layer:phase==='stop'?'environment':phase==='prompt'?'model':'unknown',code,detail:error instanceof Error?error.message:String(error),at:now()});}catch{}};
     let prep:GoalPreparedExecution|undefined,pending:string|undefined,observed=false,stopped=false,interrupted=false;
     const heartbeat=setInterval(()=>{if(!port.renew(a.id,a.leaseToken,now(),30000))controller.abort();},5000).unref();
     const interrupt=()=>{if(!interrupted){interrupted=true;port.interrupt(a.id,a.leaseToken,now(),signal.aborted);}};
@@ -27,16 +31,20 @@ export class GoalExecutionSupervisor{
       bounded.throwIfAborted();
       const prompt=[t.objective,'Acceptance: '+JSON.stringify(t.acceptance),prep.inputContext].filter(Boolean).join('\n');
       let result;
+      phase='prompt';
       try{result=await prep.provider.prompt(prompt,prep.tools,WORKER_MODEL_LIMITS,bounded);}
       catch(e){if(!pending)throw e;}
       if(pending){
+        phase='stop';
         const proof=await prep.stop();
         stopped=proof.confirmed;
+        if(!stopped)incident('execution_stop_unverified',proof.evidence);
         if(stopped&&port.suspendApproval(a.id,a.leaseToken,pending,t.objective,[],proof.evidence,now()))return;
         interrupt();
         if(stopped)port.confirmStopped(a.id,proof.evidence,now());
         return;
       }
+      phase='validate';
       if(!result||bounded.aborted||!['stop','end_turn'].includes(result.stopReason)||!result.text.trim())throw Error('Incomplete Worker result');
       if(t.outputs?.length){
         const data=JSON.parse(result.text);
@@ -45,10 +53,13 @@ export class GoalExecutionSupervisor{
       observed=port.observe(a.id,a.leaseToken,result.text,now());
       if(!observed)throw Error('Fenced Worker observation');
       prep.recordTurn(prompt,result.text);
+      phase='stop';
       const proof=await prep.stop();
       stopped=proof.confirmed;
+      if(!stopped)incident('execution_stop_unverified',proof.evidence);
       if(stopped)port.confirmStopped(a.id,proof.evidence,now());
-    }catch{
+    }catch(e){
+      if(!signal.aborted&&!pending&&!controller.signal.aborted)incident('execution_'+phase+'_failed',e);
       if(!observed)interrupt();
       if(prep&&!stopped){
         const proof=await prep.stop().catch(()=>({confirmed:false,evidence:'stop_unverified'}));

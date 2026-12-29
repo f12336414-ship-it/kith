@@ -10,6 +10,16 @@ import {GoalAcpDockerSandbox} from '../adapters/sandbox/goal-acp-docker-sandbox.
 import {GoalAcpProvider} from '../adapters/engines/acp/goal-acp-provider.js';
 import {SqliteGoalModelSlots} from '../adapters/storage/sqlite-goal-model-slots.js';
 import {SqliteGoalResources} from '../adapters/storage/sqlite-goal-resources.js';
+import {SqliteGoalSkills} from '../adapters/storage/sqlite-goal-skills.js';
+import type {GoalMcpPoolEntry} from '../adapters/capabilities/goal-mcp-pool.js';
+import {GoalSkillEvaluator} from '../runtime/goal-skill-evaluator.js';
+import {GoalSkillPool} from '../adapters/capabilities/goal-skill-pool.js';
+import {canMoveIncident} from '../domain/goals/goal-incident-state.js';
+import {decideGoalSkill} from '../domain/goals/goal-skill-evaluation.js';
+import {SqliteGoalIncidents} from '../adapters/storage/sqlite-goal-incidents.js';
+import {SqliteGoalMemory} from '../adapters/storage/sqlite-goal-memory.js';
+import {GoalMemoryBridge} from '../runtime/goal-memory-bridge.js';
+import type {MemoryServiceClientPort} from '../contracts/memory-service-ports.js';
 import {SqliteGoalChat} from '../adapters/storage/sqlite-goal-chat.js';
 import {GoalMainChat} from '../runtime/goal-main-chat.js';
 import {SqliteGoalEvidence} from '../adapters/storage/sqlite-goal-evidence.js';
@@ -37,6 +47,8 @@ interface Options{
   openModel(pin:ModelPin):GoalProviderSession;
   acpConnection?(pin:ModelPin,imageId:string):{baseUrl:string;key:string;proxyUrl?:string};
   blueprints?():readonly ReviewedGoalBlueprint[];
+  mcpPool?():readonly GoalMcpPoolEntry[];refreshMcp?():Promise<void>;
+  memory?():{identity:string;sourceId:string;client:MemoryServiceClientPort}|null;
   now?:()=>number;intervalMs?:number;onError?(code:string):void;
 }
 const compute:ReviewedGoalBlueprint={id:'goal-compute',title:'综合执行',role:'分析与合成',readOnly:true,bindings:{skills:[{id:'goal-compute',version:'v1'}],mcp:[]},
@@ -50,15 +62,23 @@ export function createGoalRuntimeHost(o:Options){
   try{
     db=openGoalDatabase(path.join(o.workspace,'kith.db'));
     const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),authority=new GoalAuthorityService(port),store=new SqliteGoalScheduling(db),resources=new SqliteGoalResources(db),evidence=new SqliteGoalEvidence(db,redactSecrets);
+    const incidents=new SqliteGoalIncidents(db,redactSecrets,canMoveIncident),skills=new SqliteGoalSkills(db,decideGoalSkill),pool=new GoalSkillPool(o.workspace);
     const now=o.now??Date.now,slots=new SqliteGoalModelSlots(db);
     slots.recover();
     const scopeActive=(a:GoalAttempt,time:number)=>port.attemptActive(a.id,a.leaseToken,time);
     const acpJournal=new SqliteGoalAcpResources(db,scopeActive),sandbox=new GoalAcpDockerSandbox(acpJournal,undefined,now);
-    let cleanup:Promise<void>|undefined;
-    let cleanupAt=0;
+    let cleanup:Promise<void>|undefined,mcpRefresh:Promise<void>|undefined,skillEvaluation:Promise<void>|undefined;
+    const evaluationAbort=new AbortController();
+    let nextEvaluationAt=0;
+    let cleanupAt=0,refreshAt=0;
     function sweep(){
       if(cleanup||now()<cleanupAt)return;
       cleanupAt=now()+10000;
+      if(!skillEvaluation&&now()>=nextEvaluationAt&&modelAvailable()&&!port.isStopped()&&!port.listRuns(20).some(r=>['active','verifying'].includes(r.state))&&!port.listOccurrences(20).some(o=>['queued','planning'].includes(o.state))){
+        nextEvaluationAt=now()+300000;
+        skillEvaluation=evaluateSkill().catch(()=>{}).finally(()=>{skillEvaluation=undefined;});
+      }
+      if(o.refreshMcp&&!mcpRefresh)mcpRefresh=o.refreshMcp().catch(()=>{}).finally(()=>{mcpRefresh=undefined;refresh();});
       cleanup=Promise.allSettled([...acpJournal.cleanupCandidates().map(r=>sandbox.reclaim(r)),...Array.from(auxiliaryStops.values()).map(p=>p.stop())]).then(()=>{}).finally(()=>{cleanup=undefined;});
     }
     const pendingProviderStops=new Map<string,()=>Promise<{confirmed:boolean;evidence:string}>>();
@@ -66,10 +86,10 @@ export function createGoalRuntimeHost(o:Options){
     function modelConfig(){return o.model();}
     const auxiliaryStops=new Map<string,GoalProviderSession>();
     function modelAvailable(){try{return slots.available(modelConfig().pin);}catch{return false;}}
-    function openAux(kind:'main'|'planner'|'verifier',scope?:GoalBudgetScope):GoalProviderSession{
+    function openAux(kind:'main'|'planner'|'verifier'|'evaluator',scope?:GoalBudgetScope):GoalProviderSession{
       const pin=modelConfig().pin,id=slots.reserve(pin,kind,now());
       if(!id)throw Error('Shared model capacity exhausted');
-      if(kind!=='main'&&(!scope||!port.budgets.reserve(scope,id,kind,COORDINATOR_MODEL_LIMITS.steps,COORDINATOR_MODEL_LIMITS.outputTokens,now()))){slots.release(id);throw new GoalBudgetExceededError();}
+      if(kind!=='main'&&kind!=='evaluator'&&(!scope||!port.budgets.reserve(scope,id,kind,COORDINATOR_MODEL_LIMITS.steps,COORDINATOR_MODEL_LIMITS.outputTokens,now()))){slots.release(id);throw new GoalBudgetExceededError();}
       let provider:GoalProviderSession;
       try{provider=o.openModel(pin);}catch(e){slots.release(id);throw e;}
       let stopping:Promise<{confirmed:boolean;evidence:string}>|undefined;
@@ -88,11 +108,32 @@ export function createGoalRuntimeHost(o:Options){
       },stop};
       return handle;
     }
+    async function evaluateSkill(){
+      const config=modelConfig();
+      for(const e of pool.scan().filter(e=>e.fixtures.length>=5&&e.manifest.requiresMcp.length===0)){
+        const v=skills.get(e.manifest.id,e.manifest.version),key=fingerprint([config.pin,config.executionImageId,e.fixtures,'goal-evaluator-v1']);
+        if(!v||!skills.reviewReasons(e.manifest.id,e.manifest.version,key,now()).length)continue;
+        const evaluation=await new GoalSkillEvaluator(()=>openAux('evaluator'),now).evaluate({id:e.manifest.id,version:e.manifest.version,content:e.content,fixtures:e.fixtures},key,AbortSignal.any([evaluationAbort.signal,AbortSignal.timeout(120000)]));
+        skills.applyEvaluation(e.manifest.id,e.manifest.version,v.revision,evaluation);
+        refresh();return;
+      }
+    }
     function refresh(){
       let config:ReturnType<typeof modelConfig>;
       try{config=modelConfig();}catch{current=[];return false;}
       if(!port.syncModelCapacity(config.catalogRevision,[{connectionId:config.pin.connectionId,connectionVersion:config.pin.version,capacity:config.capacity}]))return false;
-      current=[compute,...(o.blueprints?.()??[])];
+      const entries=pool.scan();
+      for(const e of entries)skills.register(e.manifest,now(),e.reviewed);
+      const mcp=o.mcpPool?.()??[];
+      const services:ReviewedGoalBlueprint[]=mcp.map(e=>({id:'mcp:'+e.manifest.id+':'+e.manifest.version.slice(0,20),title:e.manifest.id,role:'已核实 MCP 读取',readOnly:true,bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.manifest.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
+      const standalone:ReviewedGoalBlueprint[]=entries.filter(e=>e.manifest.provides.length&&skills.get(e.manifest.id,e.manifest.version)?.state==='active').flatMap(e=>{
+        const deps=mcp.filter(m=>e.manifest.requiresMcp.some(d=>d.serviceId===m.manifest.id));
+        if(e.manifest.requiresMcp.some(d=>!deps.some(m=>m.manifest.id===d.serviceId&&m.manifest.tools.some(t=>t.name===d.tool))))return [];
+        if(!deps.length&&e.manifest.provides.some(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.')))return [];
+        return [{id:'skill:'+e.manifest.id+':'+fingerprint([e.manifest.version,deps.map(d=>d.manifest.version)]).slice(0,20),title:e.manifest.id,role:e.manifest.id,readOnly:true,bindings:{skills:[{id:e.manifest.id,version:e.manifest.version}],mcp:deps.map(d=>({id:d.manifest.id,version:d.manifest.version}))},
+          catalog:{skills:[e.manifest],mcp:deps.map(d=>d.manifest)},tools:deps.flatMap(d=>d.tools),procedures:e.content.slice(0,30000)}];
+      });
+      current=[compute,...standalone,...services,...(o.blueprints?.()??[])];
       const old=port.workers();
       for(const b of current){
         const previous=old.find(w=>w.registration.id===b.id);
@@ -109,7 +150,7 @@ export function createGoalRuntimeHost(o:Options){
       const available=materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available;
       const root=g.authorizationRef?port.root(g.authorizationRef):null;
       const rules=root&&root.goalId===g.id&&root.goalRevision===revision&&root.revokedAt===null&&root.validUntil>now()&&root.validFrom<=now()?root.rules.filter(r=>r.mode!=='deny'):[];
-      return available.filter(c=>c==='goal.compute'||rules.some(r=>r.capability===c&&b.tools.some(t=>b.bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version))));
+      return available.filter(c=>c==='goal.compute'||c.startsWith('goal.compute.')||rules.some(r=>r.capability===c&&b.tools.some(t=>b.bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version))));
     }
     function choose(g:GoalDefinition,revision:number,t:GoalTaskSnapshot){return current.find(b=>(!b.readOnly||t.effectRisk==='read_only')&&t.capabilities.every(c=>scoped(g,revision,b).includes(c)));}
     function ensureWorker(runId:string,taskId:string){
@@ -126,7 +167,7 @@ export function createGoalRuntimeHost(o:Options){
     const coordinator=new GoalModelCoordinator({model:(kind,scope)=>openAux(kind,scope),candidates:i=>current.map(b=>({capabilities:scoped(i.definition,i.occurrence.goalRevision,b),readOnly:b.readOnly})).filter(b=>b.capabilities.length),
       writeAllowed:(i,t)=>current.some(b=>!b.readOnly&&t.capabilities.every(c=>scoped(i.definition,i.occurrence.goalRevision,b).includes(c))),
       evidence:i=>i.claim.subject==='task'&&i.task&&i.attempt?evidence.task(i.task.id,i.attempt.id):i.claim.subject==='run'?evidence.run(i.run.id):null});
-    const execution=new GoalExecutionSupervisor({port,now,async prepare(claim,signal,pending){
+    const execution=new GoalExecutionSupervisor({port,now,incident:e=>{incidents.report(e);},async prepare(claim,signal,pending){
       const {attempt,task,worker}=claim,run=port.getRun(task.runId);
       if(!run||!worker.modelPin||signal.aborted)throw Error('Pinned Worker unavailable');
       const b=current.find(b=>fingerprint(b.bindings)===fingerprint(worker.capabilities.bindings));
@@ -148,7 +189,7 @@ export function createGoalRuntimeHost(o:Options){
           provider=new GoalAcpProvider(worker.modelPin,task.id,s=>sandbox.factory(attempt,worker.executionImageId!,s,true),o.acpConnection(worker.modelPin,worker.executionImageId),()=>scopeActive(attempt,now()));
         }else provider=o.openModel(worker.modelPin);
       }catch(e){resources.closeApi(resource,'provider_not_started');throw e;}
-      const tools=b.tools.map(tool=>bindGoalTool(tool,attempt,grantId,{authorize:r=>authority.authorize(r),active:r=>port.operationActive(r),settle:(id,a,p,n)=>port.settleEffect(id,a,p,n),read:r=>evidence.recordRead(r),pending,sanitize:redactSecrets,now}));
+      const tools=b.tools.map(tool=>bindGoalTool(tool,attempt,grantId,{authorize:r=>authority.authorize(r),active:r=>port.operationActive(r),settle:(id,a,p,n)=>port.settleEffect(id,a,p,n),read:r=>evidence.recordRead(r),pending,incident:e=>{incidents.report(e);},sanitize:redactSecrets,now}));
       const inputs=(task.inputs??[]).map(i=>port.readDeclaredInput(attempt.id,attempt.leaseToken,i.taskKey,i.artifactKey,now()));
       if(inputs.some(i=>!i)){
         await provider.stop();
@@ -178,7 +219,8 @@ export function createGoalRuntimeHost(o:Options){
       }};
       return {provider:wrapped,tools,inputContext,stop,recordTurn:(prompt,text)=>{evidence.recordTurn(task.id,attempt.id,prompt,text,worker.modelPin,now());}};
     }});
-    const chat=new GoalMainChat({chat:new SqliteGoalChat(db),port,model:()=>openAux('main'),canModel:modelAvailable,createGoal:g=>kernel.createGoal(g),
+    const chatStore=new SqliteGoalChat(db),memoryStore=new SqliteGoalMemory(db),memory=new GoalMemoryBridge(memoryStore,o.memory??(()=>null),now);
+    const chat=new GoalMainChat({chat:chatStore,recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),port,model:()=>openAux('main'),canModel:modelAvailable,createGoal:g=>kernel.createGoal(g),
       knownCapabilities:()=>[...new Set(current.flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],sanitize:redactSecrets,now});
     const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,plan:i=>coordinator.plan(i),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verify(i),
       recoverStopped:async a=>{
@@ -186,14 +228,23 @@ export function createGoalRuntimeHost(o:Options){
         if(local&&!(await local()).confirmed)return null;
         for(const r of acpJournal.outstanding().filter(r=>r.attemptId===a.id))if(!await sandbox.reclaim(r))return null;
         return resources.recover(a);
+      },verified:(input,accepted)=>{
+        if(!input.attempt||!input.task)return;
+        const worker=port.workerVersion(input.attempt.workerId,input.attempt.workerRevision);
+        for(const binding of worker?.capabilities.bindings.skills??[])skills.recordOutcome(binding.id,binding.version,input.attempt.id,accepted,fingerprint(input.task.capabilities),fingerprint([worker?.modelPin,worker?.executionImageId,worker?.revision]),now());
       },fenceDeadOwners:()=>{sweep();
+        if(now()>=refreshAt){refreshAt=now()+10000;refresh();}
         for(const a of resources.deadRunning())port.interrupt(a.id,a.leaseToken,now());},ensureWorker,stopped:()=>port.isStopped(),now,intervalMs:o.intervalMs,onError:o.onError});
     refresh();
     let closed=false;
-    return {port,kernel,authority,store,evidence,resources,chat,scheduler,refresh,start(){if(closed)throw Error('Runtime closed');scheduler.start();
-      chat.start();},async close(){if(closed)return;closed=true;
+    return {port,kernel,authority,store,evidence,resources,chat,memoryStore,incidents,skills,scheduler,refresh,start(){if(closed)throw Error('Runtime closed');scheduler.start();
+      chat.start();memory.start();},async close(){if(closed)return;closed=true;
+      evaluationAbort.abort();
       try{await chat.dispose();
-        await scheduler.dispose();await cleanup;}finally{db!.close();release();}}};
+        await scheduler.dispose();await cleanup;
+        await mcpRefresh;
+        await skillEvaluation;
+        await memory.close();}finally{db!.close();release();}}};
   }catch(e){db?.close();release();
     throw e;}
 }

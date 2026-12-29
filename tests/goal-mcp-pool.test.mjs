@@ -1,0 +1,46 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {createHash} from 'node:crypto';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {Server} from '@modelcontextprotocol/sdk/server/index.js';
+import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import {ListToolsRequestSchema,CallToolRequestSchema} from '@modelcontextprotocol/sdk/types.js';
+import {GoalMcpPool} from '../dist/adapters/capabilities/goal-mcp-pool.js';
+const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
+test('real reviewed HTTP MCP pool preserves exact version, demands scope check, rejects schema/credential changes',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'kith-goal-mcp-pool-'));mkdirSync(join(root,'config'));
+  let calls=0,credential='fixture',schema={type:'object',properties:{url:{type:'string',maxLength:128}},required:['url'],additionalProperties:false};
+  const srv=http.createServer(async(req,res)=>{
+    if(req.headers.authorization!==credential){res.writeHead(401).end();return;}
+    const mcp=new Server({name:'fixture',version:'1'},{capabilities:{tools:{}}});
+    mcp.setRequestHandler(ListToolsRequestSchema,async()=>({tools:[{name:'read',description:'Fixture read',inputSchema:schema}]}));
+    mcp.setRequestHandler(CallToolRequestSchema,async req=>{calls++;return {content:[{type:'text',text:'read '+req.params.arguments.url}]};});
+    const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined});
+    res.on('close',()=>{void transport.close();void mcp.close();});
+    await mcp.connect(transport);await transport.handleRequest(req,res);
+  });
+  await new Promise(r=>srv.listen(0,'127.0.0.1',r));
+  t.after(()=>{srv.closeAllConnections();rmSync(root,{recursive:true,force:true});return new Promise(r=>srv.close(r));});
+  const url='http://127.0.0.1:'+srv.address().port+'/mcp',c={name:'fixture',transport:'http',url,allowedLanes:['task'],tags:[],riskLevel:'low',enabled:true,headerSecrets:{Authorization:'FIXTURE'}};
+  writeFileSync(join(root,'config','mcp.json'),JSON.stringify({servers:[c]}));
+  const rule={service:c.name,tool:'read',capability:'fixture.read',targetArgument:'url',reviewedDigest:digest([c.name,c.url,c.headerSecrets,'read',schema,'fixture.read','url'])};
+  writeFileSync(join(root,'config','goal-mcp.json'),JSON.stringify({readTools:[rule]}));
+  let hostSecret=credential;
+  const pool=new GoalMcpPool(root,()=>hostSecret);
+  await pool.refresh();
+  const entry=pool.snapshot()[0];assert.ok(entry);assert.equal(entry.manifest.health,'available');
+  const tool=entry.tools[0],args={url:'https://fixture.example/one'},signal=AbortSignal.timeout(10000);
+  assert.equal(tool.classify(args).operation.target,args.url);
+  assert.equal(tool.classify({...args,other:'bad'}),null);
+  assert.equal(tool.classify({url:123}),null);
+  await assert.rejects(tool.call(args,signal,()=>false),/scope changed/);assert.equal(calls,0);
+  assert.match((await tool.call(args,signal,()=>true)).content[0].text,/fixture.example/);assert.equal(calls,1);
+  schema={...schema,properties:{url:{type:'string',maxLength:256}}};
+  await assert.rejects(tool.call(args,signal,()=>true),/version or scope/);assert.equal(calls,1);
+  await pool.refresh();assert.equal(pool.snapshot().length,0);
+  hostSecret='new-credential';
+  await assert.rejects(tool.call(args,signal,()=>true),/credential changed/);
+});

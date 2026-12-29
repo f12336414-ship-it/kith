@@ -8,7 +8,7 @@ export class SqliteGoalModelSlots{
   private readonly owner=currentGoalHostIdentity();
   constructor(private readonly db:DatabaseSync){
     db.exec(`CREATE TABLE IF NOT EXISTS goal_aux_model_slots(id TEXT PRIMARY KEY,connection_id TEXT NOT NULL,connection_version INTEGER NOT NULL,
-      owner_json TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN('main','planner','verifier')),created_at INTEGER NOT NULL);
+      owner_json TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN('main','planner','verifier','evaluator')),created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_goal_aux_model ON goal_aux_model_slots(connection_id);`);
   }
   available(pin:ModelPin){
@@ -19,7 +19,7 @@ export class SqliteGoalModelSlots{
     const aux=Number(this.db.prepare('SELECT count(*) n FROM goal_aux_model_slots WHERE connection_id=?').get(pin.connectionId)!.n);
     return workers+aux<Number(r.capacity);
   }
-  reserve(pin:ModelPin,kind:'main'|'planner'|'verifier',now:number){
+  reserve(pin:ModelPin,kind:'main'|'planner'|'verifier'|'evaluator',now:number){
     this.db.exec('BEGIN IMMEDIATE');
     try{
       if(!this.available(pin)){this.db.exec('ROLLBACK');return null;}

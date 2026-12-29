@@ -1,5 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import type {GoalAuthorization} from '../../contracts/goal-authority-types.js';
+import type {GoalSkillVersion} from '../../contracts/goal-skill-lifecycle.js';
+import type {GoalIncident} from '../../contracts/goal-incident.js';
 import type {GoalBudgetPolicy,GoalBudgetScope,GoalBudgetUsage} from '../../contracts/goal-budget.js';
 import type {GoalDefinition} from '../../contracts/goal-runtime-types.js';
 import type {GoalRuntimePort} from '../../contracts/goal-runtime-port.js';
@@ -12,6 +14,8 @@ interface Options{
   createGoal(g:GoalDefinition):void;installRoot(root:GoalAuthorization):boolean;
   pendingApprovals():readonly GoalApproval[];resolveApproval(id:string,key:string,approved:boolean,now:number):boolean;
   isStopped():boolean;emergencyStop(stopped:boolean,now:number):boolean;
+  skillVersions?():readonly GoalSkillVersion[];
+  incidents?(taskId:string):readonly GoalIncident[];
   budgetUsage?(scope:GoalBudgetScope):GoalBudgetUsage|null;extendBudget?(scope:GoalBudgetScope,version:number,policy:GoalBudgetPolicy,now:number):boolean;
   sanitize(text:string):string;now?:()=>number;
 }
@@ -20,9 +24,10 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
     stopped:d.isStopped(),mode:'isolated',
     goals:d.port.listGoals().map(g=>({id:g.definition.id,revision:g.revision,state:g.state,kind:g.definition.kind,title:d.sanitize(g.definition.title),objective:d.sanitize(g.definition.objective)})),
     runs:d.port.listRuns(100).map(r=>({id:r.id,goalId:r.goalId,goalRevision:r.goalRevision,key:r.triggerKey,verifications:d.store.verificationStatus?.(r.id),budget:d.budgetUsage?.({goalId:r.goalId,revision:r.goalRevision,key:r.triggerKey}),title:d.sanitize(r.definition.title),state:r.state,mode:r.mode,revision:r.controlRevision,accepted:!!r.acceptedEvidence,
-      tasks:d.port.listTasks(r.id).map(t=>({id:t.id,title:d.sanitize(t.objective),state:t.state,blocker:t.blocker,accepted:!!t.acceptedEvidence,
+      tasks:d.port.listTasks(r.id).map(t=>({id:t.id,title:d.sanitize(t.objective),state:t.state,blocker:t.blocker,incidents:d.incidents?.(t.id),accepted:!!t.acceptedEvidence,
         attempts:d.port.attempts(t.id).map(a=>({id:a.id,workerId:a.workerId,number:a.number,state:a.state,stopped:!!a.stopEvidence,observation:a.observation?d.sanitize(a.observation).slice(0,6000):null}))}))})),
     workers:d.port.workers().filter(w=>w.state!=='reclaimed').map(w=>({id:w.registration.id,title:d.sanitize(w.registration.displayName??w.registration.id),revision:w.registration.revision,role:w.registration.role,lifecycle:w.registration.lifecycle,state:w.state,capacity:w.registration.maxConcurrency,occupied:w.occupied,capabilities:w.registration.capabilities.available})),
+    skills:d.skillVersions?.().map(s=>({id:s.manifest.id,version:s.manifest.version,state:s.state,provides:s.manifest.provides,reviewReason:s.reviewReason,lastReviewAt:s.lastReviewAt})),
     approvals:d.pendingApprovals().map(a=>({id:a.id,taskId:a.taskId,operationKey:a.operationKey,capability:a.operation.capability,target:d.sanitize(a.operation.target),risk:a.operation.risk,preview:d.sanitize(a.operation.reviewPreview??''),expiresAt:a.expiresAt})),
     occurrences:d.port.listOccurrences(100).map(o=>({...o,budget:d.budgetUsage?.({goalId:o.goalId,revision:o.goalRevision,key:o.key})}))
   });

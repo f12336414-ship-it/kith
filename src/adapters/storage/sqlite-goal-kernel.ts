@@ -59,6 +59,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   listTasks(id:string){return listTasks(this.db,id);}
   registerWorker(w:GoalWorkerRegistration,n:number,v:string|null){return this.tx(()=>this.registry.register(w,n,v));}
   workers(){return this.registry.list();}
+  workerVersion(id:string,revision:string){const r=this.db.prepare('SELECT profile_json FROM goal_worker_versions WHERE worker_id=? AND revision=?').get(id,revision);return r?JSON.parse(String(r.profile_json)) as GoalWorkerRegistration:null;}
   retireWorker(id:string,v:string){return this.tx(()=>this.registry.retire(id,v));}
   reconcileWorkers(n:number){safeTime(n);return this.tx(()=>this.registry.reconcile(n));}
   syncModelCapacity(v:number,c:readonly {connectionId:string;connectionVersion:number;capacity:number}[]){return this.tx(()=>this.registry.syncModelCapacity(v,c));}

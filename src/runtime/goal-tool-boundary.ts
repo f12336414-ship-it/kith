@@ -1,3 +1,4 @@
+import type {GoalFaultEvidence} from '../contracts/goal-incident.js';
 import type {GoalAttempt} from '../contracts/goal-runtime-types.js';
 import type {GoalEffectProof,GoalOperationAdmission,GoalOperationRequest} from '../contracts/goal-authority-types.js';
 import type {GoalManagedAdapterTool,GoalModelTool,GoalReadReceipt} from '../contracts/goal-execution-provider.js';
@@ -6,7 +7,7 @@ interface Hooks{
   active(req:GoalOperationRequest):boolean;
   settle(actionId:string,attemptId:string,proof:GoalEffectProof,now:number):boolean;
   read(receipt:GoalReadReceipt):string|null;
-  pending(id:string):void;
+  pending(id:string):void;incident?(e:GoalFaultEvidence):void;
   sanitize(text:string):string;
   now():number;
 }
@@ -38,7 +39,8 @@ export function bindGoalTool(tool:GoalManagedAdapterTool,attempt:GoalAttempt,tas
       if(!active())return {status:'denied',reason:'scope_ended'};
       const ref=h.read({attemptId:attempt.id,capability:classified.operation.capability,bindingId:tool.binding.id,bindingVersion:tool.binding.version,target:classified.operation.target,result:text});
       return ref?{status:'completed',result:text,receipt:ref}:{status:'denied',reason:'read_receipt_fenced'};
-    }catch{
+    }catch(e){
+      try{if(!signal.aborted)h.incident?.({attemptId:attempt.id,taskId:attempt.taskId,layer:'mcp',code:'managed_adapter_invocation_failed',detail:e instanceof Error?e.message:String(e),binding:tool.binding,at:h.now()});}catch{}
       if(admission.actionId)h.settle(admission.actionId,attempt.id,{state:'unknown',evidenceRef:'adapter_invoked_receipt_unavailable'},h.now());
       return {status:admission.actionId?'uncertain':'failed',reason:'adapter_call_failed'};
     }
