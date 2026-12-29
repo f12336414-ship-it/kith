@@ -34,12 +34,18 @@ export class GoalMainChat{
     if(claim)this.active=this.process(claim).finally(()=>{this.active=undefined;});
   }
   private context(c:GoalChatClaim){
-    const history=this.d.chat.recentBefore(c.messageId,128),selected=[];let used=0;
-    // Last N recent messages in chronological order, not a topic-filtered subset.
+    const budget=this.d.recentContextTokens?.()??6000,history=this.d.chat.recentBefore(c.messageId,Math.min(2048,Math.ceil(budget/4)+1)),selected=[];let used=0;
+    // Include every chronological message within the recent-window budget, including small talk.
     for(const m of history.slice().reverse()){
-      const n=estimateTokenCount(m.text);
-      if(used+n>(this.d.recentContextTokens?.()??6000)){
-        if(!selected.length)selected.push({role:m.role,text:'[早期部分已截断，原文可检索] '+m.text.slice(-12000)});
+      const n=estimateTokenCount(m.text)+4;
+      if(used+n>budget){
+        const marker='[早期部分已截断，原文可检索] ',remaining=budget-used-4-estimateTokenCount(marker);
+        if(remaining>0){
+          let lo=0,hi=m.text.length;
+          while(lo<hi){const mid=Math.ceil((lo+hi)/2);
+            if(estimateTokenCount(m.text.slice(-mid))<=remaining)lo=mid;else hi=mid-1;}
+          if(lo>0)selected.push({role:m.role,text:marker+m.text.slice(-lo)});
+        }
         break;
       }
       selected.push({role:m.role,text:m.text});

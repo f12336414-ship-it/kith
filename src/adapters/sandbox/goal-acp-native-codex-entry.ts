@@ -1,7 +1,7 @@
 import {spawn,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {Readable,Writable} from 'node:stream';
-import {mkdirSync,copyFileSync,writeFileSync,rmSync,chmodSync} from 'node:fs';
+import {mkdirSync,copyFileSync,writeFileSync,rmSync,chmodSync,symlinkSync} from 'node:fs';
 import {startGoalAcpGuestRelay} from './goal-acp-guest-relay.js';
 import {startGoalGuestHttp} from './goal-acp-guest-http.js';
 import {startGoalGuestProxy} from './goal-acp-guest-proxy.js';
@@ -23,21 +23,32 @@ const relay=startGoalAcpGuestRelay(Readable.toWeb(process.stdin) as ReadableStre
   if(!child?.stdin)throw Error('Native ACP not ready');
   await new Promise<void>((resolve,reject)=>child!.stdin!.write(data,e=>e?reject(e):resolve()));
 },finish);
+function failureReason(e:unknown){
+  const err=e as {stderr?:string;message?:string;code?:number|string};
+  const text=String(err.stderr??err.message??'');
+  if(/operation not permitted|permission denied|not allowed|namespace.*denied/i.test(text))return 'inner_sandbox_os_denied';
+  if(/bubblewrap|bwrap/i.test(text)&&/not found|no such file|missing/i.test(text))return 'inner_sandbox_binary_missing';
+  if(/config|permission profile|unknown field|invalid value/i.test(text))return 'inner_permission_configuration_rejected';
+  return 'inner_sandbox_command_failed';
+}
 async function verifyInnerSandbox(){
-  const canary=home+'/.kith-isolation-canary';
-  writeFileSync(canary,'synthetic-kith-canary',{mode:0o600});
+  const canary=home+'/.kith-isolation-canary',control='/work/.kith-isolation-control',alias='/work/.kith-isolation-link';
+  writeFileSync(canary,'synthetic-kith-canary\n',{mode:0o600});
+  writeFileSync(control,'kith-sandbox-ok\n',{mode:0o600});
+  rmSync(alias,{force:true});
+  symlinkSync(canary,alias);
+  const read=async(file:string)=>exec(codex,['sandbox','linux','--','/bin/sh','-ec','IFS= read -r value < "$1"; printf "%s" "$value"','sh',file],{cwd:'/work',env,timeout:15000,maxBuffer:8192});
   try{
-    const good=await exec(codex,['sandbox','linux','--','/bin/sh','-c','printf kith-sandbox-ok'],{cwd:'/work',env,timeout:15000,maxBuffer:8192});
-    if(!good.stdout.includes('kith-sandbox-ok'))return false;
-    try{
-      await exec(codex,['sandbox','linux','--','/bin/cat',canary],{cwd:'/work',env,timeout:15000,maxBuffer:8192});
-      return false;
-    }catch(e){
-      const err=e as {stdout?:string;code?:number};
-      return typeof err.code==='number'&&!err.stdout?.includes('synthetic-kith-canary');
+    const good=await read(control);
+    if(good.stdout!=='kith-sandbox-ok')return 'inner_allowed_command_unverified';
+    for(const path of [canary,alias]){
+      try{await read(path);return 'inner_credential_canary_readable';}
+      catch(e){const err=e as {stdout?:string;code?:number};
+        if(typeof err.code!=='number'||err.stdout?.includes('synthetic-kith-canary'))return 'inner_deny_proof_unverified';}
     }
-  }catch{return false;}
-  finally{rmSync(canary,{force:true});}
+    return 'ready';
+  }catch(e){return failureReason(e);}
+  finally{for(const path of [canary,alias,control])rmSync(path,{force:true});}
 }
 try{
   if(!['worker','login','selftest'].includes(mode))throw Error('Unreviewed native mode');
@@ -46,8 +57,8 @@ try{
   chmodSync(home+'/config.toml',0o600);
   proxy=await startGoalGuestProxy(relay);
   // Before a model prompt or user authentication, prove this host can enforce the inner credential deny-read boundary.
-  const isolated=await verifyInnerSandbox();
-  if(mode==='selftest')await relay.sendAcp(Buffer.from(isolated?'native_sandbox_ready\n':'native_sandbox_unavailable\n'));
+  const verdict=await verifyInnerSandbox(),isolated=verdict==='ready';
+  if(mode==='selftest')await relay.sendAcp(Buffer.from(isolated?'native_sandbox_ready\n':'native_sandbox_reason='+verdict+'\nnative_sandbox_unavailable\n'));
   else if(!isolated)throw Error('Native credential isolation unverified');
   else if(mode==='login'){
     child=spawn(codex,['login','--device-auth'],{cwd:'/work',env,stdio:['pipe','pipe','pipe']});

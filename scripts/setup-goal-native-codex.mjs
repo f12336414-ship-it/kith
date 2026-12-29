@@ -47,7 +47,8 @@ try{
   if(selftest){
     const state=output.includes('native_sandbox_ready\n')?'ready':output.includes('native_sandbox_unavailable\n')?'unavailable':null;
     if(!state)throw Error('Native sandbox returned no isolation verdict');
-    console.log('Native Codex sandbox: '+state+(state==='unavailable'?' (credential-backed execution remains disabled)':''));
+    const reason=output.match(/native_sandbox_reason=([a-z_]+)/)?.[1];
+    console.log('Native Codex sandbox: '+state+(state==='unavailable'?' ('+(reason??'isolation unverified')+'; credential-backed execution remains disabled)':''));
   }else if(!output.includes('native_login_complete\n'))throw Error('Native login was not confirmed');
 }finally{
   if(transport)await transport.stop().catch(()=>{});

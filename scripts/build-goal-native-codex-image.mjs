@@ -14,6 +14,7 @@ try{
   for(const f of ['goal-acp-native-codex-entry','goal-acp-guest-relay','goal-acp-guest-http','goal-acp-guest-proxy','goal-acp-guest-tunnels','goal-acp-relay-frame'])copyFileSync('dist/adapters/sandbox/'+f+'.js',join(context,f+'.js'));
   writeFileSync(join(context,'Dockerfile'),[
     'FROM node:24-bookworm-slim',
+    'RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap && rm -rf /var/lib/apt/lists/*',
     'WORKDIR /opt/kith/native',
     'COPY package.json package-lock.json ./',
     'RUN npm ci --ignore-scripts --no-audit --no-fund && groupadd -g 65532 kith && useradd -M -d /home/kith -u 65532 -g 65532 kith',

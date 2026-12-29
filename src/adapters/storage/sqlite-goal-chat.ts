@@ -66,6 +66,6 @@ export class SqliteGoalChat implements GoalChatPort{
   }
   recentBefore(id:string,limit:number){
     const r=this.db.prepare('SELECT rowid cursor FROM goal_chat_messages WHERE id=?').get(id);
-    return r?this.db.prepare('SELECT * FROM goal_chat_messages WHERE rowid<? ORDER BY rowid DESC LIMIT ?').all(Number(r.cursor),Math.max(1,Math.min(128,limit))).map(row).reverse():[];
+    return r?this.db.prepare('SELECT * FROM goal_chat_messages WHERE rowid<? ORDER BY rowid DESC LIMIT ?').all(Number(r.cursor),Math.max(1,Math.min(2048,limit))).map(row).reverse():[];
   }
 }

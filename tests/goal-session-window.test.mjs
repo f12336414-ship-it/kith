@@ -1,0 +1,21 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {SqliteGoalChat} from '../dist/adapters/storage/sqlite-goal-chat.js';
+import {GoalMainChat} from '../dist/runtime/goal-main-chat.js';
+import {estimateTokenCount} from '../dist/kernel/context-priority.js';
+test('recent Main window preserves chronology across 128-message boundary and bounds long CJK suffix',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const chat=new SqliteGoalChat(db);
+  const insert=db.prepare('INSERT INTO goal_chat_messages VALUES(?,?,?,?)');
+  for(let i=0;i<180;i++)insert.run('m'+i,i%2?'assistant':'user',i===90?'今天天气如何':'message '+i,i);
+  insert.run('current','user','continue',181);
+  const main=new GoalMainChat({chat,recentContextTokens:()=>6000});
+  const history=main.context({messageId:'current'});
+  assert.equal(history.length,180);assert.equal(history[90].text,'今天天气如何');assert.equal(history[0].text,'message 0');assert.equal(history.at(-1).text,'message 179');
+  insert.run('long','assistant','中'.repeat(10000),182);insert.run('next','user','continue',183);
+  const bounded=main.context({messageId:'next'});
+  assert.equal(bounded.length,1);assert.match(bounded[0].text,/早期部分已截断/);
+  assert.ok(bounded.reduce((sum,m)=>sum+estimateTokenCount(m.text)+4,0)<=6000);
+  assert.ok(chat.searchBefore('next','中中中',1).length);
+});
