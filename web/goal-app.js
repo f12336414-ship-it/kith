@@ -308,6 +308,7 @@ document.addEventListener('click',async e=>{
   }
   else if(a==='model-retry'){route='/models/retry';body={lane:b.dataset.id};}
   else if(a==='retry-verification'){const target=JSON.parse(b.dataset.id);route='/retry-verification';body={subject:target.subject,id:target.id};}
+  else if(a==='retry-plan'){const target=JSON.parse(b.dataset.id);route='/retry-plan';body={goalId:target.goalId,key:target.key};}
   else if(a==='goal-archive'){if(!window.confirm('停止后续触发并安全取消正在执行的工作？历史记录不会删除，已发生的外部操作不会撤回。'))return;route='/goals/'+id+'/archive';body={revision:Number(revision)};}
   else if(a?.startsWith('goal-')){route='/goals/'+id+'/'+a.slice(5);body=a==='goal-run'?{requestId:crypto.randomUUID()}:{revision:Number(revision)};}
   else if(a?.startsWith('run-')){route='/runs/'+id+'/'+a.slice(4);body={revision:Number(revision)};}

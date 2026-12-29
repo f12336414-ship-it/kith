@@ -524,7 +524,7 @@ export function createTasksController(deps) {
 
       ${actionButtons.length ? `<div class="task-detail-actions">${actionButtons.join('')}</div>` : ''}
       ${runIssue ? `<div class="task-callout compact" data-tone="warn">${ICONS.alert}<div>${runIssue.details.map((d) => `<p>${esc(d)}</p>`).join('')}</div><button type="button" class="btn btn-sm" data-run-link="${esc(runIssue.runId)}">查看卡点执行</button></div>` : ''}
-      ${alerts.length ? `<div class="task-callout" data-tone="warn">${ICONS.alert}<div>${alerts.map((a) => `<p>${esc(a)}</p>`).join('')}${occurrenceBudget(g)}</div></div>` : occurrenceBudget(g)}
+      ${alerts.length ? `<div class="task-callout" data-tone="warn">${ICONS.alert}<div>${alerts.map((a) => `<p>${esc(a)}</p>`).join('')}${occurrenceBudget(g)}</div>${occ && occ.state === 'blocked' && occ.reason !== 'goal_budget_exhausted' && g.state === 'active' ? btn('重试规划', 'retry-plan', JSON.stringify({ goalId: occ.goalId, key: occ.key })) : ''}</div>` : occurrenceBudget(g)}
 
       <div class="task-facts-grid">
         <div class="task-fact"><dt>调度计划</dt><dd>${esc(g.kind === 'recurring' ? (scheduleText(g) || formatShortSchedule(g)) : '一次性委托')}${nextDueList.length && g.state === 'active' ? `<small>下次：${esc(formatDateTime(nextDueList[0].at))}</small>` : ''}</dd></div>

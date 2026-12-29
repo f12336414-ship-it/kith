@@ -208,7 +208,7 @@ export class GoalMainChat{
   }
   private async propose(c:GoalChatClaim,turnSignal:AbortSignal):Promise<GoalChatProposal>{
     const model=this.d.model();
-    const signal=AbortSignal.any([this.stopController.signal,turnSignal,AbortSignal.timeout(45000)]);
+    const signal=AbortSignal.any([this.stopController.signal,turnSignal,AbortSignal.timeout(90000)]);
     const capabilities=[...new Set(this.d.knownCapabilities())];
     const p=this.d.persona?.(),presentation=p?{assistantName:this.d.sanitize(p.assistantName).slice(0,40),userName:this.d.sanitize(p.userName).slice(0,40),tonePreset:p.tonePreset,stylePrompt:this.d.sanitize(p.stylePrompt).slice(0,1200)}:undefined;
     const promptLines = [

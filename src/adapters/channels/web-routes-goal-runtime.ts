@@ -237,6 +237,11 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
       }else if(p==='/api/goal-runtime/retry-verification'){
         if(!['task','run'].includes(String(body.subject))||typeof body.id!=='string')throw new HttpError(400,'验收请求无效');
         accepted=d.store.wakeVerification(body.subject as 'task'|'run',body.id,now);
+      }else if(p==='/api/goal-runtime/retry-plan'){
+        if(typeof body.goalId!=='string'||typeof body.key!=='string'||!body.goalId.trim()||!body.key.trim())throw new HttpError(400,'规划重试参数无效');
+        const g=d.port.getGoal(body.goalId);
+        if(!g||g.state!=='active')throw new HttpError(409,'目标当前不是跟进中状态，请刷新后重试');
+        accepted=d.store.wakePlan(body.goalId,body.key);
       }else return false;
       ctx.sendJson(accepted?200:409,{accepted});
       return true;

@@ -27,6 +27,7 @@ export class GoalRuntimeScheduler{
   private readonly planning=new Map<string,Promise<void>>();
   private readonly recovering=new Map<string,Promise<void>>();
   private readonly backoff=new Map<string,number>();
+  private readonly planRetries=new Map<string,{count:number;nextAt:number}>();
   private verifyingTask?:Promise<void>;
   private verifyingRun?:Promise<void>;
   private ticking?:Promise<void>;
@@ -77,10 +78,14 @@ export class GoalRuntimeScheduler{
     for(const blocked of store.blockedPlans(16)){
       const g=port.getGoal(blocked.goalId);
       if(blocked.reason==='goal_capability_unavailable'&&g?.state==='active'&&g.revision===blocked.goalRevision&&this.d.canPlan?.({occurrence:blocked,definition:scopeGoalForTrigger(g.definition,blocked.triggerId),signal:this.controller.signal}))store.wakePlan(blocked.goalId,blocked.key);
+      else if(blocked.reason==='goal_plan_timeout'&&g?.state==='active'&&g.revision===blocked.goalRevision&&(!this.d.canModel||this.d.canModel())){
+        const entry=this.planRetries.get(blocked.goalId+':'+blocked.key);
+        if(entry&&entry.count<=2&&now>=entry.nextAt)store.wakePlan(blocked.goalId,blocked.key);
+      }
     }
     const yielding=!!this.d.shouldYield?.();
     while(!yielding&&this.planning.size<2&&(!this.d.canModel||this.d.canModel())){
-      const c=store.claimPlan(now,60000);
+      const c=store.claimPlan(now,120000);
       if(!c)break;
       const key=c.occurrence.goalId+':'+c.occurrence.key;
       if(this.planning.has(key))break;
@@ -106,11 +111,17 @@ export class GoalRuntimeScheduler{
   }
   private async plan(c:GoalPlanClaim){
     const {port,store}=this.d,g=port.getGoal(c.occurrence.goalId);
+    const retryKey=c.occurrence.goalId+':'+c.occurrence.key;
+    const planTimeout=AbortSignal.timeout(110000);
     try{
       if(!g||g.revision!==c.occurrence.goalRevision||g.state!=='active')return;
-      if(c.tasks){port.startRun(g.definition.id,c.occurrence.key,c.tasks,this.now());return;}
+      if(c.tasks){
+        this.planRetries.delete(retryKey);
+        port.startRun(g.definition.id,c.occurrence.key,c.tasks,this.now());
+        return;
+      }
       const definition=scopeGoalForTrigger(g.definition,c.occurrence.triggerId);
-      const input={occurrence:c.occurrence,definition,signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(55000)])};
+      const input={occurrence:c.occurrence,definition,signal:AbortSignal.any([this.controller.signal,planTimeout])};
       if(this.d.canPlan&&!this.d.canPlan(input)){store.settlePlan(c,null,'goal_capability_unavailable',this.now());return;}
       const tasks=await this.d.plan(input);
       if(tasks){
@@ -118,10 +129,26 @@ export class GoalRuntimeScheduler{
         if(definition.requiredCapabilities?.some(cap=>!tasks.some(t=>t.capabilities.includes(cap))))throw Error('Missing required capability');
       }
       if(this.controller.signal.aborted)return;
-      if(store.settlePlan(c,tasks,tasks?'validated':'goal_plan_requires_input',this.now())&&tasks)port.startRun(g.definition.id,c.occurrence.key,tasks,this.now());
-    }catch(e){const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_plan_output_invalid':'goal_plan_failed';
+      if(store.settlePlan(c,tasks,tasks?'validated':'goal_plan_requires_input',this.now())){
+        if(tasks){this.planRetries.delete(retryKey);port.startRun(g.definition.id,c.occurrence.key,tasks,this.now());}
+        else this.d.onError?.('goal_plan_requires_input:'+c.occurrence.goalId);
+      }
+    }catch(e){
+      const timedOut=!this.controller.signal.aborted&&(planTimeout.aborted||(e instanceof Error&&(e.name==='TimeoutError'||e.name==='AbortError')));
+      const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_plan_output_invalid':timedOut?'goal_plan_timeout':'goal_plan_failed';
       store.settlePlan(c,null,reason,this.now());
-      if(reason==='goal_plan_failed')this.d.onError?.(reason);}
+      if(reason==='goal_plan_timeout'){
+        const count=(this.planRetries.get(retryKey)?.count??0)+1;
+        if(count<=2){
+          this.planRetries.set(retryKey,{count,nextAt:this.now()+count*10000});
+          if(this.planRetries.size>256)this.planRetries.delete(this.planRetries.keys().next().value!);
+        }
+      }
+      if(reason==='goal_plan_failed'||reason==='goal_plan_timeout'||reason==='goal_plan_output_invalid'){
+        const detail=(e instanceof Error?`${e.name}: ${e.message}`:String(e)).replace(/\s+/g,' ').slice(0,240);
+        this.d.onError?.(`${reason}:${detail}`);
+      }
+    }
   }
   private async verify(c:GoalVerificationClaim){
     const run=this.d.port.getRun(c.runId);

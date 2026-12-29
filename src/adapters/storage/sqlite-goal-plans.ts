@@ -65,6 +65,14 @@ export class SqliteGoalPlans{
     const trigger=goal.definition.triggerSpec?.find(t=>t.id===triggerId);
     if(goal.definition.kind==='once'&&triggerId!=='manual'||goal.definition.kind==='recurring'&&!trigger)return null;
     if(goal.definition.kind==='once'&&this.db.prepare("SELECT 1 FROM goal_occurrences WHERE goal_id=? AND state<>'skipped'").get(id))return null;
+    const STALE_PLAN_REASONS="('goal_plan_failed','goal_plan_timeout','goal_plan_output_invalid','goal_plan_requires_input')";
+    if(goal.definition.kind==='recurring'&&trigger?.overlap==='skip'){
+      const hasActiveRun=!!this.db.prepare("SELECT 1 FROM goal_runs WHERE goal_id=? AND state IN ('active','verifying')").get(id);
+      const hasPendingOrWait=!!this.db.prepare(`SELECT 1 FROM goal_occurrences WHERE goal_id=? AND (state IN ('queued','planning') OR (state='blocked' AND (reason IS NULL OR reason NOT IN ${STALE_PLAN_REASONS})))`).get(id);
+      if(!hasActiveRun&&!hasPendingOrWait){
+        this.db.prepare(`UPDATE goal_occurrences SET state='skipped',reason=reason||':superseded',lease_token=NULL,lease_until=NULL WHERE goal_id=? AND state='blocked' AND reason IN ${STALE_PLAN_REASONS}`).run(id);
+      }
+    }
     const busy=trigger?.overlap==='skip'&&(this.db.prepare("SELECT 1 FROM goal_runs WHERE goal_id=? AND state IN ('active','verifying')").get(id)||this.db.prepare("SELECT 1 FROM goal_occurrences WHERE goal_id=? AND state IN ('queued','planning','blocked')").get(id));
     this.db.prepare('INSERT INTO goal_occurrences(goal_id,goal_revision,trigger_key,trigger_id,at,state,reason) VALUES(?,?,?,?,?,?,?)').run(id,goal.revision,key,triggerId,at,busy?'skipped':'queued',busy?'overlap':null);
     this.transitions.event(at,null,id,busy?'occurrence.skipped':'occurrence.queued',{key});
