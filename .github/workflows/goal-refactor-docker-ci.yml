@@ -29,6 +29,7 @@ jobs:
         env:
           KITH_MEMORY_SERVICE_ROOT: ${{ github.workspace }}/../kith-memory-service
       - name: Native Codex image and credential isolation proof (no login)
+        if: always()
         run: |
           IMAGE=$(node scripts/build-goal-native-codex-image.mjs | tail -n 1)
           node scripts/setup-goal-native-codex.mjs --selftest "$IMAGE"

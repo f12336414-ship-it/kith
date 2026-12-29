@@ -20,6 +20,8 @@ function message(text){$('notice').textContent=text;$('notice').hidden=!text;}
 function render(){
   if(!snapshot)return;
   $('status').textContent=snapshot.stopped?'调度已急停':snapshot.mode==='active'?'目标调度运行':'候选调度运行';
+  if(snapshot.models&&!snapshot.models.chat.configured)$('status').textContent+=' · 对话模型待配置';
+  if(snapshot.models&&!snapshot.models.task.configured)$('status').textContent+=' · 任务模型待配置';
   if(snapshot.memory?.enabled&&snapshot.memory.blocked)$('status').textContent+=' · 记忆数据集待核实';
   else if(snapshot.memory?.enabled&&snapshot.memory.counts.pending)$('status').textContent+=' · 记忆待同步 '+snapshot.memory.counts.pending;
   $('emergency').textContent=snapshot.stopped?'解除急停':'急停';

@@ -39,7 +39,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
     const compatible=lane==='task'&&['openai','openai-compatible'].includes(target.provider)&&!!executionImageId;
     return {pin,catalogRevision:config.models.revision,capacity:Math.min(7,target.maxTasks),executionImageId:compatible?executionImageId:undefined,executionKind:compatible?'acp-api' as const:'api' as const};
   };
-  const model=()=>selectModel('task'),mainModel=()=>selectModel('chat');
+  const model=()=>selectModel('task'),mainModel=()=>selectModel(settings.get().models.defaults.chat?'chat':'task');
   const modelCapacity=()=>{
     const config=settings.get();
     return {revision:config.models.revision,connections:config.models.connections.filter(c=>c.kind==='api'||c.acp.preset==='codex').map(c=>({connectionId:c.id,connectionVersion:c.version,capacity:c.kind==='acp'?1:Math.min(7,c.maxTasks)}))};
@@ -50,6 +50,15 @@ export async function startGoalApplication(workspace:string,webDir:string){
     const local=isLocalModelUrl(target.baseUrl),key=target.secretName?secrets.modelKeys.get(target.secretName):local&&target.provider==='openai-compatible'?'local':undefined;
     if(!key)throw Error('Reviewed API credential missing');
     return new GoalApiModel(pin,{provider:target.provider,model:pin.model,baseUrl:target.baseUrl,temperature:target.temperature,apiKeySecretName:target.secretName},key,local?undefined:config.network.proxyUrl);
+  };
+  const modelStatus=(lane:'chat'|'task')=>{
+    try{
+      const m=lane==='chat'?mainModel():model(),target=settings.get().models.connections.find(c=>c.id===m.pin.connectionId&&c.version===m.pin.version);
+      if(!target)return {configured:false,label:'',status:'模型连接已失效'};
+      if(target.kind==='acp')return {configured:true,label:target.name,status:'原生 Codex：执行时核实隔离和登录'};
+      if(!target.secretName&&!isLocalModelUrl(target.baseUrl)||target.secretName&&!secrets.modelKeys.get(target.secretName))return {configured:false,label:target.name,status:'模型凭据缺失'};
+      return {configured:true,label:target.name,status:'已配置，运行时核实连接'};
+    }catch{return {configured:false,label:'',status:'未分配兼容模型或原生 ACP 尚未验证'};}
   };
   const acpConnection=(pin:ModelPin,imageId:string)=>{
     if(!executionImageId||executionImageId!==imageId)throw Error('ACP image configuration changed');
@@ -88,7 +97,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
   const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,chat:host.chat,createGoal:g=>host.kernel.createGoal(g),installRoot:r=>host.authority.installOwnerAuthorization(r),
     browserArtifacts:t=>host.browserJournal.listArtifacts(t),browserArtifact:id=>host.browserJournal.getArtifact(id),authorization:id=>host.port.root(id),skillVersions:()=>host.skills.versions(),incidents:t=>host.incidents.list(t),budgetUsage:s=>host.port.budgets.usage(s),extendBudget:(s,v,p,n)=>host.port.extendBudget(s,v,p,n),
     pendingScopeRequests:()=>host.port.pendingScopeRequests(),resolveScopeRequest:(id,v,a,n,m)=>host.port.resolveScopeRequest(id,v,a,n,m),
-    pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),memoryHealth:()=>({enabled:!!settings.get().memoryService?.enabled,...host.memoryStore.health()}),mode:()=>host.port.runtimeMode(),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
+    pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),modelHealth:()=>({chat:modelStatus('chat'),task:modelStatus('task')}),memoryHealth:()=>({enabled:!!settings.get().memoryService?.enabled,...host.memoryStore.health()}),mode:()=>host.port.runtimeMode(),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
   const web=new WebChannel(webDir,routes,new EventBus(),{port:process.env.KITH_PORT!==undefined?Number(process.env.KITH_PORT):undefined,
     sessions:new WebSessions(workspace),entryPage:'goal-candidate.html',getHealthStatus:()=>({online:true,mode:host.port.runtimeMode()==='active'?'goal-active':'goal-candidate'})});
   try{
