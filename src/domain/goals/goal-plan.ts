@@ -18,6 +18,7 @@ export function validateGoal(g:GoalDefinition){
     keys.add(t.id);
     if(t.kind==='manual')continue;
     if(t.kind==='event'){if(!text(t.eventType,128)||!text(t.sourceId,256))throw Error('Invalid event source');continue;}
+    if(t.objective!==undefined&&!text(t.objective))throw Error('Invalid trigger objective');
     if(!Number.isSafeInteger(t.startAt)||t.startAt<0)throw Error('Invalid schedule start');
     if(t.kind==='interval'&&(!Number.isSafeInteger(t.intervalMs)||t.intervalMs<60000))throw Error('Invalid interval');
     if(t.kind==='daily'){

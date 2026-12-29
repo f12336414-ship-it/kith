@@ -36,3 +36,38 @@ test('legacy CSDN/X, uncertain tasks and original chat history are preserved by 
   candidate.close();
   await assert.rejects(rehearseLegacyGoals({legacyDb:old,destination:dest},reduceGoalTask),/EEXIST/);
 });
+
+test('legacy Work schedule objectives and historical task receipts are preserved without replay; review revises paused Goal in place',async t=>{
+  const {SqliteGoalLegacyHistory}=await import('../dist/adapters/storage/sqlite-goal-legacy-history.js');
+  const {GoalLegacyReview}=await import('../dist/runtime/goal-legacy-review.js');
+  const {GoalKernel}=await import('../dist/runtime/goal-kernel.js');
+  const root=mkdtempSync(join(tmpdir(),'kith-legacy-plan-')),old=join(root,'old.db'),dest=join(root,'candidate');
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const source=new DatabaseSync(old);
+  source.exec(`CREATE TABLE workstreams(slug TEXT PRIMARY KEY,title TEXT,status TEXT,cadence TEXT,autonomy TEXT,platforms_json TEXT,skill_ids_json TEXT);
+      INSERT INTO workstreams VALUES('csdn','CSDN','active','每天','full','["csdn"]','["research"]');
+      CREATE TABLE tasks(id TEXT PRIMARY KEY,title TEXT,status TEXT,receipt_json TEXT,created_at TEXT,updated_at TEXT);
+      INSERT INTO tasks VALUES('t','历史发布','done','{"result":"historical confirmed link"}','2026-01-01T00:00:00Z','2026-01-01T00:01:00Z');
+      CREATE TABLE workstream_runs(workstream_slug TEXT,task_id TEXT,created_at TEXT);INSERT INTO workstream_runs VALUES('csdn','t','2026-01-01T00:00:00Z');
+      CREATE TABLE monitor_plans(id TEXT PRIMARY KEY,slug TEXT,name TEXT,kind TEXT,target TEXT,event_type TEXT,status TEXT,interval_sec INTEGER,schedule_local_time TEXT,schedule_time_zone TEXT,next_run_at TEXT);
+      INSERT INTO monitor_plans VALUES('p1','csdn','每日研究','scheduled_task','read CSDN page','schedule.due','active',86400,'09:00','Asia/Shanghai','2026-12-28T01:00:00Z');`);
+  source.close();
+  const report=await rehearseLegacyGoals({legacyDb:old,destination:dest},reduceGoalTask);
+  assert.equal(report.pausedGoals,1);
+  const candidate=new DatabaseSync(join(dest,'kith.db'));
+  const g=JSON.parse(candidate.prepare('SELECT definition_json FROM goals').get().definition_json);
+  assert.equal(g.triggerSpec[1].kind,'daily');assert.equal(g.triggerSpec[1].objective,'read CSDN page');assert.equal(g.triggerSpec[1].scheduleLocalTime,'09:00');
+  const history=new SqliteGoalLegacyHistory(candidate,x=>x).goal(g.id);
+  assert.equal(history.metadata.plans[0].target,'read CSDN page');assert.match(history.history.find(r=>r.table==='tasks').receiptPreview,/historical confirmed link/);
+  assert.equal(candidate.prepare('SELECT count(*) n FROM goal_occurrences').get().n,0);
+  candidate.close();
+  // Review is independently exercised on a paused candidate, not activation of legacy data.
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port);
+  kernel.createGoal(g);port.pauseGoal(g.id,true,1,5);
+  const now=Date.now(),review=new GoalLegacyReview({goal:id=>port.getGoal(id),legacy:()=>history,open:()=>({prompt:async()=>({text:JSON.stringify({acceptance:['read proof'],capabilities:['browser.read'],authorizationTargets:[{capability:'browser.read',target:'https://blog.csdn.net',maxRisk:'low',mode:'automatic',targetMatch:'origin'}]}),stopReason:'stop',toolCalls:0}),stop:async()=>({confirmed:true,evidence:'fixture'})}),capabilities:()=>['browser.read'],resources:()=>[{capability:'browser.read',target:'https://blog.csdn.net',label:'fixture'}],revise:(v,r)=>kernel.reviseGoal(v,r),sanitize:x=>x,now:()=>now});
+  assert.equal(await review.prepare(g.id,1),true);
+  const revised=port.getGoal(g.id);assert.equal(revised.revision,2);assert.equal(revised.state,'paused');assert.equal(revised.definition.id,g.id);
+  assert.deepEqual(revised.definition.requiredCapabilities,['browser.read']);assert.equal(revised.definition.triggerSpec[1].objective,'read CSDN page');assert.ok(revised.definition.triggerSpec[1].startAt>=now);
+  assert.equal(port.root(revised.definition.authorizationRef),null);assert.equal(port.listOccurrences(10).length,0);
+});

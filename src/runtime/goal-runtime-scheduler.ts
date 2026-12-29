@@ -44,7 +44,7 @@ export class GoalRuntimeScheduler{
       for(const trigger of g.definition.triggerSpec??[]){
         if(trigger.kind==='manual'||trigger.kind==='event')continue;
         const previous=this.d.store.cursor(g.definition.id,g.revision,trigger.id);
-        const due=previous??nextGoalDue(trigger,trigger.startAt-1);
+        const due=previous??nextGoalDue(trigger,g.definition.id.startsWith('legacy:')?Math.max(now,trigger.startAt-1):trigger.startAt-1);
         if(due===null)continue;
         if(due>now){
           if(previous===null)this.d.store.advanceCursor(g.definition.id,g.revision,trigger.id,null,due);

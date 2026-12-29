@@ -11,8 +11,8 @@ export type EffectRisk='read_only'|'possible_write';
 export type GoalBlocker='dependencies'|'execution_stopping'|'effect_unverified'|'approval'|'authorization'|'authorization_missing'|'capability'|'budget'|null;
 export type GoalTriggerSpec=
   |{id:string;kind:'manual';overlap:'queue'|'skip'}
-  |{id:string;kind:'interval';startAt:number;intervalMs:number;overlap:'queue'|'skip'}
-  |{id:string;kind:'daily';startAt:number;scheduleLocalTime:string;scheduleTimeZone:string;overlap:'queue'|'skip'}
+  |{id:string;kind:'interval';startAt:number;intervalMs:number;objective?:string;overlap:'queue'|'skip'}
+  |{id:string;kind:'daily';startAt:number;scheduleLocalTime:string;scheduleTimeZone:string;objective?:string;overlap:'queue'|'skip'}
   |{id:string;kind:'event';eventType:string;sourceId:string;overlap:'queue'|'skip'};
 export interface GoalDefinition{
   id:string;kind:GoalKind;title:string;objective:string;acceptance:readonly string[];constraints:readonly string[];

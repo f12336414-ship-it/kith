@@ -32,3 +32,10 @@ test('explicit new-mail monitoring with a single verified account installs scope
   const trigger=g.definition.triggerSpec.find(t=>t.kind==='event');
   assert.equal(trigger.sourceId,'email:fixture');assert.equal(a.port.root(g.definition.authorizationRef).rules[0].mode,'notify');assert.equal(a.port.root(g.definition.authorizationRef).validUntil,253402300799999);assert.equal(a.port.listOccurrences(10).length,0);
 });
+test('unknown required capability retains the semantic name without fabricating a verified Worker or implicit authorization',async t=>{
+  const a=await fixture(t,{kind:'goal',title:'publish',goalKind:'once',acceptance:['confirmed publication'],capabilities:['csdn.publish']});
+  const g=await a.submit('missing','帮我发布 CSDN 文章');
+  assert.deepEqual(g.definition.requiredCapabilities,['csdn.publish']);assert.equal(a.port.root(g.definition.authorizationRef),null);
+  const {goalCapabilityGaps}=await import('../dist/domain/goals/goal-capability-gap.js');
+  assert.deepEqual(goalCapabilityGaps(g.definition,1,['goal.compute'],[],[],null,1000),[{capability:'csdn.publish',reason:'not_in_pool',candidates:[]}]);
+});
