@@ -14,12 +14,13 @@ export class SqliteGoalAuxAcpResources implements GoalAcpResourceJournal{
     return a.leaseToken===a.id&&a.taskId==='aux:'+a.id&&!!this.db.prepare('SELECT 1 FROM goal_aux_model_slots WHERE id=? AND owner_json=?').get(a.id,JSON.stringify(this.owner));
   }
   reserve(a:GoalExecutionOwner,daemonId:string,imageId:string,_now:number,volume?:GoalNativeAuthVolume){
-    if(!this.active(a)||!volume||!/^[a-f0-9]{64}$/.test(imageId))return null;
+    if(!this.active(a)||!/^[a-f0-9]{64}$/.test(imageId)||!daemonId||daemonId.length>128||
+      volume&&(!/^kith-native-auth-[a-f0-9]{32}$/.test(volume.name)||! /^[a-f0-9]{64}$/.test(volume.profile)))return null;
     this.db.exec('BEGIN IMMEDIATE');
     try{
       if(this.db.prepare('SELECT 1 FROM goal_aux_acp_resources WHERE slot_id=? AND execution_stopped=0').get(a.id)||Number(this.db.prepare('SELECT count(*) n FROM goal_aux_acp_resources WHERE cleaned=0').get()!.n)>=32){this.db.exec('ROLLBACK');return null;}
       const id=randomUUID();
-      this.db.prepare('INSERT INTO goal_aux_acp_resources(id,slot_id,owner_json,daemon_id,container_name,image_id,auth_volume_json) VALUES(?,?,?,?,?,?,?)').run(id,a.id,JSON.stringify(this.owner),daemonId,'kith-goal-aux-'+id,imageId,JSON.stringify(volume));
+      this.db.prepare('INSERT INTO goal_aux_acp_resources(id,slot_id,owner_json,daemon_id,container_name,image_id,auth_volume_json) VALUES(?,?,?,?,?,?,?)').run(id,a.id,JSON.stringify(this.owner),daemonId,'kith-goal-aux-'+id,imageId,volume?JSON.stringify(volume):null);
       this.db.exec('COMMIT');
       return this.get(id);
     }catch(e){this.db.exec('ROLLBACK');throw e;}

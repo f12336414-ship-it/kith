@@ -15,7 +15,7 @@ export function createGoalSkillEvaluationDriver(d:Options){
   const abort=new AbortController();
   let active:Promise<boolean>|undefined,nextPeriodic=0;
   async function evaluate(ticket?:GoalDiscoveryTicket,guard?:SkillReviewGuard){
-    const config=d.model(),profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId),mcp=d.mcpPool();
+    const config=d.model(),profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId,config.sandboxProfile),mcp=d.mcpPool();
     if(ticket&&(ticket.proposal.profileKey!==profile||guard?.signal.aborted||guard&&!guard.stillCurrent()))return false;
     for(const e of d.pool.scan().filter(e=>e.fixtures.length>=5)){
       if(ticket&&!ticket.proposal.evidence.some(s=>s.kind==='skill'&&s.id===e.manifest.id&&s.version===e.manifest.version&&s.fixtureDigest===fingerprint(e.fixtures)))continue;

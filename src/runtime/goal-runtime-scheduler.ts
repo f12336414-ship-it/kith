@@ -3,7 +3,7 @@ import {scopeGoalForTrigger} from '../contracts/goal-runtime-types.js';
 import type {GoalAttempt,GoalClaim,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
 import type {GoalOccurrencePlanInput,GoalPlanClaim,GoalSchedulingPort,GoalVerificationClaim,GoalVerificationInput} from '../contracts/goal-scheduling-types.js';
 import {GoalBudgetExceededError} from '../contracts/goal-budget.js';
-import {nativeProviderBlocker} from '../contracts/goal-provider-health.js';
+import {goalProviderBlocker} from '../contracts/goal-provider-health.js';
 import {validateGoalPlan} from '../domain/goals/goal-plan.js';
 import {nextGoalDue} from '../domain/goals/goal-trigger.js';
 interface Options{
@@ -117,7 +117,7 @@ export class GoalRuntimeScheduler{
       }
       if(this.controller.signal.aborted)return;
       if(store.settlePlan(c,tasks,tasks?'validated':'goal_plan_requires_input',this.now())&&tasks)port.startRun(g.definition.id,c.occurrence.key,tasks,this.now());
-    }catch(e){const reason=nativeProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':'goal_plan_failed';
+    }catch(e){const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':'goal_plan_failed';
       store.settlePlan(c,null,reason,this.now());
       if(reason==='goal_plan_failed')this.d.onError?.(reason);}
   }
@@ -132,7 +132,7 @@ export class GoalRuntimeScheduler{
       const accepted=!!evidence&&(c.subject==='run'?this.d.port.acceptRun(c.id,evidence,this.now(),c.token):!!attempt&&this.d.port.acceptTask(c.id,attempt.id,evidence,this.now(),c.token));
       if(c.subject==='task')this.d.verified?.(input,accepted);
       if(!accepted)this.d.store.settleVerification(c,false,'acceptance_not_verified',this.now());
-    }catch(e){this.d.store.settleVerification(c,false,nativeProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':'verifier_unavailable',this.now());}
+    }catch(e){this.d.store.settleVerification(c,false,goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':'verifier_unavailable',this.now());}
   }
   private recover(now:number){
     if(!this.d.recoverStopped)return;

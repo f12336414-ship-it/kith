@@ -1,4 +1,4 @@
-import {nativeProviderBlocker,type NativeProviderBlocker} from '../contracts/goal-provider-health.js';
+import {goalProviderBlocker,type GoalProviderBlocker} from '../contracts/goal-provider-health.js';
 import type {GoalFaultEvidence} from '../contracts/goal-incident.js';
 import {WORKER_MODEL_LIMITS} from '../contracts/goal-budget.js';
 import type {GoalCollaborationRequest} from '../contracts/goal-collaboration.js';
@@ -17,7 +17,7 @@ interface Options{
   port:GoalRuntimePort;
   prepare(claim:GoalClaim,signal:AbortSignal,onApproval:(id:string)=>void,onScope:(id:string)=>void,onCollaboration:(r:GoalCollaborationRequest)=>void):Promise<GoalPreparedExecution>;
   incident?(e:GoalFaultEvidence):void;
-  providerUnavailable?(claim:GoalClaim,reason:NativeProviderBlocker):void;
+  providerUnavailable?(claim:GoalClaim,reason:GoalProviderBlocker):void;
   now?:()=>number;
 }
 export class GoalExecutionSupervisor{
@@ -28,7 +28,7 @@ export class GoalExecutionSupervisor{
     let providerBlocked=false;
     let phase:'prepare'|'prompt'|'validate'|'stop'='prepare';
     const incident=(code:string,error:unknown)=>{try{
-      const reason=claim.worker.executionKind==='native-codex'?nativeProviderBlocker(error):null;
+      const reason=claim.worker.executionKind==='native-codex'||claim.worker.executionKind==='acp-api'?goalProviderBlocker(error):null;
       if(reason){providerBlocked=true;this.d.providerUnavailable?.(claim,reason);}
       this.d.incident?.({attemptId:a.id,taskId:t.id,layer:reason||phase==='stop'?'environment':phase==='prompt'?'model':'unknown',code:reason??code,detail:reason??(error instanceof Error?error.message:String(error)),at:now()});
     }catch{}};

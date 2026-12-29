@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import type {GoalSandboxOwnerRoute} from '../../contracts/goal-sandbox-backend.js';
 import type {GoalDiscoveryRecord} from '../../contracts/goal-capability-discovery.js';
 import type {GoalAuthorization} from '../../contracts/goal-authority-types.js';
 import type {GoalSkillVersion} from '../../contracts/goal-skill-lifecycle.js';
@@ -23,8 +24,10 @@ interface Options{
   memorySearch?(query:string,signal:AbortSignal):Promise<unknown>;
   memoryMutate?(action:'correct'|'forget',id:string,revision:number,operationId:string,value?:string):Promise<{state:string;reason:string}>;
   recentIncidents?():readonly (GoalIncident&{diagnostic?:GoalDiagnosticRecord|null;issueDraft?:unknown})[];
-  modelHealth?():{chat:{configured:boolean;label:string;status:string;blocked?:boolean;retryAt?:number};task:{configured:boolean;label:string;status:string;blocked?:boolean;retryAt?:number}};
+  modelHealth?():{chat:{configured:boolean;label:string;status:string;blocked?:boolean;retryAt?:number;policyBlocked?:boolean};task:{configured:boolean;label:string;status:string;blocked?:boolean;retryAt?:number;policyBlocked?:boolean}};
   modelRetry?(lane:'chat'|'task'):boolean;
+  sandboxPlacement?(attemptId:string):GoalSandboxOwnerRoute|null;
+  sandboxCandidates?():readonly {name:string;version:string;ready:boolean;status:string}[];
   memoryHealth?():{enabled:boolean;counts:Record<string,number>;blocked:unknown};
   mode?():string;isStopped():boolean;emergencyStop(stopped:boolean,now:number):boolean;
   browserArtifacts?(taskId:string):readonly {id:string;target:string;createdAt:number;bytes:number}[];browserArtifact?(id:string):Uint8Array|null;
@@ -35,11 +38,11 @@ interface Options{
 }
 export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
   const snapshot=()=>({
-    eventSeq:d.port.latestEventSeq?.()??0,stopped:d.isStopped(),mode:d.mode?.()??'isolated',memory:d.memoryHealth?.(),models:d.modelHealth?.(),
+    eventSeq:d.port.latestEventSeq?.()??0,stopped:d.isStopped(),mode:d.mode?.()??'isolated',memory:d.memoryHealth?.(),models:d.modelHealth?.(),sandboxCandidates:d.sandboxCandidates?.(),
     goals:d.port.listGoals().map(g=>({id:g.definition.id,revision:g.revision,state:g.state,kind:g.definition.kind,title:d.sanitize(g.definition.title),objective:d.sanitize(g.definition.objective),requiredCapabilities:g.definition.requiredCapabilities,capabilityGaps:d.capabilityGaps?.(g.definition,g.revision),discovery:d.discovery?.(g.definition.id,g.revision),legacy: g.definition.id.startsWith('legacy:'),triggerSpec:g.definition.triggerSpec,nextDue:g.definition.triggerSpec?.map(t=>({id:t.id,at:d.store.cursor(g.definition.id,g.revision,t.id)})),pendingSchedule:d.port.pendingSchedule?.(g.definition.id)?.definition.triggerSpec,acceptance:g.definition.acceptance.map(d.sanitize),authorizationRef:g.definition.authorizationRef,authorizationProposal:g.definition.authorizationProposal?.map(r=>({...r,target:d.sanitize(r.target)})),authorization:g.definition.authorizationRef?d.authorization?.(g.definition.authorizationRef):null})),
     runs:d.port.listRuns(100).map(r=>({id:r.id,goalId:r.goalId,goalRevision:r.goalRevision,key:r.triggerKey,verifications:d.store.verificationStatus?.(r.id),budget:d.budgetUsage?.({goalId:r.goalId,revision:r.goalRevision,key:r.triggerKey}),title:d.sanitize(r.definition.title),state:r.state,mode:r.mode,revision:r.controlRevision,accepted:!!r.acceptedEvidence,
       tasks:d.port.listTasks(r.id).map(t=>({id:t.id,title:d.sanitize(t.objective),state:t.state,blocker:t.blocker,incidents:d.incidents?.(t.id),artifacts:d.browserArtifacts?.(t.id).map(a=>({...a,target:d.sanitize(a.target)})),accepted:!!t.acceptedEvidence,
-        attempts:d.port.attempts(t.id).map(a=>({id:a.id,workerId:a.workerId,number:a.number,state:a.state,stopped:!!a.stopEvidence,observation:a.observation?d.sanitize(a.observation).slice(0,6000):null}))}))})),
+        attempts:d.port.attempts(t.id).map(a=>({id:a.id,workerId:a.workerId,number:a.number,state:a.state,stopped:!!a.stopEvidence,sandbox:d.sandboxPlacement?.(a.id),observation:a.observation?d.sanitize(a.observation).slice(0,6000):null}))}))})),
     workers:d.port.workers().filter(w=>w.state!=='reclaimed').map(w=>({id:w.registration.id,title:d.sanitize(w.registration.displayName??w.registration.id),revision:w.registration.revision,role:w.registration.role,lifecycle:w.registration.lifecycle,state:w.state,capacity:w.registration.maxConcurrency,occupied:w.occupied,capabilities:w.registration.capabilities.available})),
     incidents:d.recentIncidents?.(),
     skills:d.skillVersions?.().map(s=>({id:s.manifest.id,version:s.manifest.version,state:s.state,provides:s.manifest.provides,reviewReason:s.reviewReason,lastReviewAt:s.lastReviewAt,currentProfile:s.currentProfile})),

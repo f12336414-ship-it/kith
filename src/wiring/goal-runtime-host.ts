@@ -12,14 +12,12 @@ import {GoalEventPoller} from '../runtime/goal-event-poller.js';
 import type {GoalEmailEntry} from '../adapters/email/goal-email-pool.js';
 import {SqliteGoalBrowserResources} from '../adapters/storage/sqlite-goal-browser-resources.js';
 import {GoalBrowserReader} from '../adapters/browser/goal-browser-reader.js';
-import {SqliteGoalAuxAcpResources} from '../adapters/storage/sqlite-goal-aux-acp-resources.js';
-import {openGoalNativeProvider} from './goal-native-provider-wiring.js';
-import type {GoalExecutionKind,GoalNativeProviderConfig} from '../contracts/goal-native-provider.js';
-import {SqliteGoalAcpResources} from '../adapters/storage/sqlite-goal-acp-resources.js';
-import {GoalAcpDockerSandbox} from '../adapters/sandbox/goal-acp-docker-sandbox.js';
-import {GoalAcpProvider} from '../adapters/engines/acp/goal-acp-provider.js';
+import {createGoalSandboxBackends} from './goal-sandbox-backend-wiring.js';
+import {SqliteGoalSandboxPolicy} from '../adapters/storage/sqlite-goal-sandbox-policy.js';
+import {createGoalSandboxModelSelection,type GoalConfiguredModel} from './goal-sandbox-model-selection.js';
+import {openGoalSandboxSession,validateGoalSandboxSelection} from './goal-sandbox-session-wiring.js';
 import {SqliteGoalProviderHealth} from '../adapters/storage/sqlite-goal-provider-health.js';
-import {nativeProviderBlocker} from '../contracts/goal-provider-health.js';
+import {goalProviderBlocker} from '../contracts/goal-provider-health.js';
 import {SqliteGoalModelSlots} from '../adapters/storage/sqlite-goal-model-slots.js';
 import {SqliteGoalResources} from '../adapters/storage/sqlite-goal-resources.js';
 import {SqliteGoalSkills} from '../adapters/storage/sqlite-goal-skills.js';
@@ -45,7 +43,7 @@ import {reduceGoalTask} from '../domain/goals/task-state-machine.js';
 import {goalCapabilityGaps} from '../domain/goals/goal-capability-gap.js';
 import {operationInGoalScope,ruleInGoalScope,scopeGoalForTrigger,type GoalDefinition} from '../contracts/goal-runtime-types.js';
 import {materializeWorkerCapabilities} from '../domain/goals/worker-capabilities.js';
-import {createGoalWorkerCatalog,fingerprint,skillProfileKey,type ReviewedGoalBlueprint} from './goal-worker-catalog.js';
+import {createGoalWorkerCatalog,fingerprint,sameSandboxProfile,skillProfileKey,type ReviewedGoalBlueprint} from './goal-worker-catalog.js';
 import {GoalKernel} from '../runtime/goal-kernel.js';
 import {GoalAuthorityService} from '../runtime/goal-authority-service.js';
 import {GoalRuntimeScheduler} from '../runtime/goal-runtime-scheduler.js';
@@ -61,12 +59,12 @@ import {parseGoalCollaboration,collaborationTask} from '../contracts/goal-collab
 import type {GoalAttempt} from '../contracts/goal-runtime-types.js';
 export type {ReviewedGoalBlueprint} from './goal-worker-catalog.js';
 interface Options{
-  workspace:string;model():{pin:ModelPin;catalogRevision:number;capacity:number;executionImageId?:string;executionKind?:GoalExecutionKind};
+  workspace:string;model():GoalConfiguredModel;
   mainModel?():ReturnType<Options['model']>;
   modelCapacity?():{revision:number;connections:readonly {connectionId:string;connectionVersion:number;capacity:number}[]};
-  nativeConnection?(pin:ModelPin):GoalNativeProviderConfig|null;
+  sandboxBackends?(d:{db:ReturnType<typeof openGoalDatabase>;scopeActive(a:GoalAttempt,time:number):boolean;now:()=>number}):ReturnType<typeof createGoalSandboxBackends>;
   openModel(pin:ModelPin):GoalProviderSession;
-  acpConnection?(pin:ModelPin,imageId:string):{baseUrl:string;key:string;proxyUrl?:string};
+  acpConnection?(pin:ModelPin):{baseUrl:string;key:string;proxyUrl?:string};
   blueprints?():readonly ReviewedGoalBlueprint[];
   emailPool?():readonly GoalEmailEntry[];
   browserProfiles?():readonly {name:string;origin:string;subresourceOrigins:readonly string[];connect():Promise<string>}[];
@@ -86,10 +84,11 @@ export function createGoalRuntimeHost(o:Options){
     const incidents=new SqliteGoalIncidents(db,redactSecrets,canMoveIncident),skills=new SqliteGoalSkills(db,decideGoalSkill),pool=new GoalSkillPool(o.workspace);
     const harnessVersion=fingerprint(['goal-harness-v1',...['../runtime/goal-execution-supervisor.js','../runtime/goal-skill-evaluator.js','../runtime/goal-model-coordinator.js','../runtime/goal-tool-boundary.js','./goal-worker-catalog.js','./goal-skill-evaluation-wiring.js'].map(file=>fs.readFileSync(new URL(file,import.meta.url),'utf8'))]);
     const now=o.now??Date.now,slots=new SqliteGoalModelSlots(db),providerHealth=new SqliteGoalProviderHealth(db);
-    const auxAcp=new SqliteGoalAuxAcpResources(db),auxSandbox=new GoalAcpDockerSandbox(auxAcp,undefined,now);
-    slots.recover(id=>!auxAcp.activeForSlot(id));
     const scopeActive=(a:GoalAttempt,time:number)=>port.attemptActive(a.id,a.leaseToken,time);
-    const acpJournal=new SqliteGoalAcpResources(db,scopeActive),sandbox=new GoalAcpDockerSandbox(acpJournal,undefined,now);
+    const sandbox=(o.sandboxBackends??createGoalSandboxBackends)({db,scopeActive,now});
+    const {modelConfig,auxiliaryConfig,policyBlocked}=createGoalSandboxModelSelection(o,new SqliteGoalSandboxPolicy(db,now));
+    const auxActive=(id:string)=>sandbox.ownerActive({scope:'auxiliary',id});
+    slots.recover(id=>sandbox.ownerReconciled({scope:'auxiliary',id}));
     const browserJournal=new SqliteGoalBrowserResources(db,(c,n)=>port.attemptActive(c.attemptId,c.leaseToken,n)),browserReader=new GoalBrowserReader(browserJournal,now);
     let cleanup:Promise<void>|undefined,mcpRefresh:Promise<void>|undefined;
     let cleanupAt=0,refreshAt=0,gatewayRevision=0;
@@ -100,32 +99,32 @@ export function createGoalRuntimeHost(o:Options){
       void discovery.kick();
       if(!discovery.busy()&&!port.listRuns(20).some(r=>['active','verifying'].includes(r.state)))skillEvaluation.kick();
       if(o.refreshMcp&&!mcpRefresh)void refreshGateway();
-      cleanup=Promise.allSettled([...auxAcp.recoverable().map(r=>auxSandbox.reclaim(r)),...acpJournal.cleanupCandidates().map(r=>sandbox.reclaim(r)),...browserJournal.cleanupCandidates().map(r=>browserReader.stop(r.id)),...Array.from(auxiliaryStops.values()).map(p=>p.stop())]).then(()=>{slots.recover(id=>!auxAcp.activeForSlot(id));}).finally(()=>{cleanup=undefined;});
+      cleanup=Promise.allSettled([sandbox.sweep(),...browserJournal.cleanupCandidates().map(r=>browserReader.stop(r.id)),...Array.from(auxiliaryStops.values()).map(p=>p.stop())]).then(()=>{slots.recover(id=>sandbox.ownerReconciled({scope:'auxiliary',id}));}).finally(()=>{cleanup=undefined;});
     }
     const pendingProviderStops=new Map<string,()=>Promise<{confirmed:boolean;evidence:string}>>();
-    const catalog=createGoalWorkerCatalog(o,{port,kernel,skills,pool,browserReader,now,harnessVersion}),{refresh,scoped,ensureWorker}=catalog;
+    const catalog=createGoalWorkerCatalog({...o,model:modelConfig},{port,kernel,skills,pool,browserReader,now,harnessVersion}),{refresh,scoped,ensureWorker}=catalog;
     const reconcile=new GoalActionReconciler(new SqliteGoalActionReconciliation(db,(a,p,n)=>port.settleReconciliation(a,p,n)),a=>{
       if(!port.unknownActionScope(a,now()))return null;
       const worker=port.workerVersion(a.workerId,a.workerRevision);
       return catalog.current().flatMap(b=>b.tools).find(t=>t.binding.id===a.operation.adapterId&&worker?.capabilities.bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version)&&!!t.reconcileEffect&&t.matchesEffect?.(a.operation)===true)??null;
     },now);
-    function modelConfig(){return o.model();}
     const auxiliaryStops=new Map<string,GoalProviderSession>();
-    function modelAvailable(){try{const c=modelConfig();return providerHealth.available(c,now())&&slots.available(c.pin);}catch{return false;}}
+    function modelAvailable(){try{const c=auxiliaryConfig();return providerHealth.available(c,now())&&slots.available(c.pin);}catch{return false;}}
     function canExecute(){try{return providerHealth.available(modelConfig(),now());}catch{return false;}}
-    function mainAvailable(){try{const c=o.mainModel?.()??modelConfig();return providerHealth.available(c,now())&&slots.available(c.pin);}catch{return false;}}
+    function mainAvailable(){try{const c=auxiliaryConfig(true);return providerHealth.available(c,now())&&slots.available(c.pin);}catch{return false;}}
     function openAux(kind:'main'|'planner'|'verifier'|'evaluator',scope?:GoalBudgetScope):GoalProviderSession{
-      const config=kind==='main'?o.mainModel?.()??modelConfig():modelConfig(),pin=config.pin,id=providerHealth.available(config,now())?slots.reserve(pin,kind,now()):null;
+      const config=auxiliaryConfig(kind==='main'),pin=config.pin,id=providerHealth.available(config,now())?slots.reserve(pin,kind,now()):null;
       if(!id)throw Error('Shared model capacity exhausted');
       if(kind!=='main'&&kind!=='evaluator'&&(!scope||!port.budgets.reserve(scope,id,kind,COORDINATOR_MODEL_LIMITS.steps,COORDINATOR_MODEL_LIMITS.outputTokens,now()))){slots.release(id);throw new GoalBudgetExceededError();}
       let provider:GoalProviderSession;
-      try{const native=o.nativeConnection?.(pin);
-        provider=native?openGoalNativeProvider(pin,{id,taskId:'aux:'+id,leaseToken:id},native,auxSandbox,()=>slots.active(id,pin)&&(kind==='main'||!port.isStopped())):o.openModel(pin);
-      }catch(e){slots.release(id);throw e;}
+      try{validateGoalSandboxSelection(config);
+        provider=config.executionKind&&config.executionKind!=='api'?openGoalSandboxSession(sandbox,config,{scope:'auxiliary',id,taskId:'aux:'+id,leaseToken:id},()=>slots.active(id,pin)&&(kind==='main'||!port.isStopped()),o.acpConnection):o.openModel(pin);
+      }catch(e){const reason=goalProviderBlocker(e);if(reason){providerHealth.block(config,reason,now());if(scope)port.budgets.releaseUnstarted(id);}
+        slots.release(id);throw e;}
       let stopping:Promise<{confirmed:boolean;evidence:string}>|undefined;
       const stop=()=>stopping??=provider.stop().then(async proof=>{
-        if(proof.confirmed&&auxAcp.activeForSlot(id)){for(const r of auxAcp.outstanding().filter(r=>r.attemptId===id))await auxSandbox.reclaim(r);}
-        proof={...proof,confirmed:proof.confirmed&&!auxAcp.activeForSlot(id)};
+        const physical=proof.confirmed?await sandbox.recoverOwner({scope:'auxiliary',id}):null;
+        proof={...proof,confirmed:proof.confirmed&&!!physical?.confirmed&&!auxActive(id)};
         if(proof.confirmed){slots.release(id);auxiliaryStops.delete(id);}
         else{auxiliaryStops.set(id,handle);stopping=undefined;}
         return proof;
@@ -135,10 +134,10 @@ export function createGoalRuntimeHost(o:Options){
         const budget=scope?port.budgets.usage(scope):null;
         const bounded=budget?AbortSignal.any([signal,AbortSignal.timeout(Math.min(120000,Math.max(1,budget.startedAt+budget.policy.maxWallMs-now())))]):signal;
         try{const result=await provider.prompt(text,tools,limits,bounded);
-          if(config.executionKind==='native-codex')providerHealth.clear(config);
+          if(config.executionKind&&config.executionKind!=='api')providerHealth.clear(config);
           if(scope)port.budgets.settle(id,result);
           return result;
-        }catch(e){const reason=config.executionKind==='native-codex'?nativeProviderBlocker(e):null;
+        }catch(e){const reason=config.executionKind&&config.executionKind!=='api'?goalProviderBlocker(e):null;
           if(reason){providerHealth.block(config,reason,now());if(scope)port.budgets.releaseUnstarted(id);}
           throw e;}
       },stop};
@@ -158,7 +157,7 @@ export function createGoalRuntimeHost(o:Options){
     const coordinator=new GoalModelCoordinator({model:(kind,scope)=>openAux(kind,scope),candidates:i=>catalog.candidates(i.definition,i.occurrence.goalRevision),
       writeAllowed:(i,t)=>!!catalog.choose(i.definition,i.occurrence.goalRevision,t)&&t.effectRisk==='possible_write',
       evidence:i=>i.claim.subject==='task'&&i.task&&i.attempt?evidence.task(i.task.id,i.attempt.id):i.claim.subject==='run'?evidence.run(i.run.id):null});
-    const execution=new GoalExecutionSupervisor({port,now,providerUnavailable:(claim,reason)=>{if(claim.worker.modelPin)providerHealth.block({pin:claim.worker.modelPin,executionKind:claim.worker.executionKind,executionImageId:claim.worker.executionImageId},reason,now());},incident:e=>{incidents.report(e);},async prepare(claim,signal,pending,scopePending,collaborationPending){
+    const execution=new GoalExecutionSupervisor({port,now,providerUnavailable:(claim,reason)=>{if(claim.worker.modelPin)providerHealth.block({pin:claim.worker.modelPin,executionKind:claim.worker.executionKind,executionImageId:claim.worker.executionImageId,sandboxProfile:claim.worker.sandboxProfile},reason,now());port.budgets.releaseUnstarted(claim.attempt.id);},incident:e=>{incidents.report(e);},async prepare(claim,signal,pending,scopePending,collaborationPending){
       const {attempt,task,worker}=claim,run=port.getRun(task.runId);
       if(!run||!worker.modelPin||signal.aborted)throw Error('Pinned Worker unavailable');
       const b=catalog.resolveWorker(worker);
@@ -175,14 +174,10 @@ export function createGoalRuntimeHost(o:Options){
       if(!resource)throw Error('Attempt resource admission denied');
       let provider:GoalProviderSession;
       try{
-        if(worker.executionKind==='native-codex'){
-          const native=o.nativeConnection?.(worker.modelPin);
-          if(!native||native.imageId!==worker.executionImageId)throw Error('Pinned native ACP configuration changed');
-          provider=openGoalNativeProvider(worker.modelPin,attempt,native,sandbox,()=>scopeActive(attempt,now()));
-        }else if(worker.executionImageId){
-          if(!o.acpConnection)throw Error('Pinned ACP connection unavailable');
-          provider=new GoalAcpProvider(worker.modelPin,task.id,s=>sandbox.factory(attempt,worker.executionImageId!,s,true),o.acpConnection(worker.modelPin,worker.executionImageId),()=>scopeActive(attempt,now()));
-        }else provider=o.openModel(worker.modelPin);
+        const c=modelConfig();
+        if(!sameSandboxProfile(c.sandboxProfile,worker.sandboxProfile)||c.sandboxRequirement!==worker.sandboxRequirement||c.executionKind!==worker.executionKind)throw Error('Pinned Worker sandbox changed');
+        const selected={...c,pin:worker.modelPin};
+        provider=selected.executionKind&&selected.executionKind!=='api'?openGoalSandboxSession(sandbox,selected,{scope:'attempt',...attempt},()=>scopeActive(attempt,now()),o.acpConnection):o.openModel(worker.modelPin);
       }catch(e){resources.closeApi(resource,'provider_not_started');throw e;}
       const tools=b.tools.map(tool=>bindGoalTool(tool,attempt,grantId,{authorize:r=>authority.authorize(r),active:r=>port.operationActive(r),readTargetAllowed:(r,t)=>port.readTargetAllowed(r,t),settle:(id,a,p,n)=>port.settleEffect(id,a,p,n),read:r=>evidence.recordRead(r),pending,scopePending,incident:e=>{incidents.report(e);},sanitize:redactSecrets,now}));
       if(!task.key.startsWith('collab:'))tools.push({name:'request_collaboration',description:'Request an independent read-only supporting task only when required to complete the current Goal. The current task suspends safely and resumes with the accepted collaboration_result artifact. Do not use for external writes.',
@@ -218,8 +213,9 @@ export function createGoalRuntimeHost(o:Options){
         evidence.checkpoint(task.id)?'Resume remaining task only: '+JSON.stringify(evidence.checkpoint(task.id)):'',
         'Recent committed task turns: '+JSON.stringify(evidence.recent(task.id))].filter(Boolean).join('\n');
       let stopPromise:Promise<{confirmed:boolean;evidence:string}>|undefined;
-      const stop=()=>stopPromise??=provider.stop().then(proof=>{
-        const confirmed=proof.confirmed&&resources.closeApi(resource,proof.evidence);
+      const stop=()=>stopPromise??=provider.stop().then(async proof=>{
+        const owner={scope:'attempt' as const,id:attempt.id},physical=proof.confirmed?await sandbox.recoverOwner(owner):null;
+        const confirmed=proof.confirmed&&!!physical?.confirmed&&!sandbox.ownerActive(owner)&&resources.closeApi(resource,proof.evidence+';'+physical.evidence);
         if(confirmed)pendingProviderStops.delete(attempt.id);
         else stopPromise=undefined;
         return {confirmed,evidence:proof.evidence};
@@ -229,8 +225,8 @@ export function createGoalRuntimeHost(o:Options){
       const wrapped:GoalProviderSession={pin:provider.pin,stop,prompt:async(text,tools,limits,signal)=>{
         const budget=port.budgets.usage(scope);
         if(!budget)throw Error('Worker budget reservation missing');
-        const result=await provider.prompt(text,tools,limits,AbortSignal.any([signal,AbortSignal.timeout(Math.min(120000,Math.max(1,budget.startedAt+budget.policy.maxWallMs-now())))] )).catch(e=>{if(worker.executionKind==='native-codex'&&nativeProviderBlocker(e))port.budgets.releaseUnstarted(attempt.id);throw e;});
-        if(worker.executionKind==='native-codex')providerHealth.clear({pin:worker.modelPin!,executionKind:worker.executionKind,executionImageId:worker.executionImageId});
+        const result=await provider.prompt(text,tools,limits,AbortSignal.any([signal,AbortSignal.timeout(Math.min(120000,Math.max(1,budget.startedAt+budget.policy.maxWallMs-now())))] )).catch(e=>{if(worker.executionKind&&worker.executionKind!=='api'&&goalProviderBlocker(e))port.budgets.releaseUnstarted(attempt.id);throw e;});
+        if(worker.executionKind&&worker.executionKind!=='api')providerHealth.clear({pin:worker.modelPin!,executionKind:worker.executionKind,executionImageId:worker.executionImageId,sandboxProfile:worker.sandboxProfile});
         port.budgets.settle(attempt.id,result);
         return result;
       }};
@@ -247,13 +243,13 @@ export function createGoalRuntimeHost(o:Options){
       recoverStopped:async a=>{
         const local=pendingProviderStops.get(a.id);
         if(local&&!(await local()).confirmed)return null;
-        for(const r of acpJournal.outstanding().filter(r=>r.attemptId===a.id))if(!await sandbox.reclaim(r))return null;
+        if(!(await sandbox.recoverOwner({scope:'attempt',id:a.id})).confirmed)return null;
         for(const r of browserJournal.outstanding().filter(r=>r.attemptId===a.id))if(!await browserReader.stop(r.id))return null;
         return resources.recover(a);
       },verified:(input,accepted)=>{
         if(!input.attempt||!input.task)return;
         const worker=port.workerVersion(input.attempt.workerId,input.attempt.workerRevision);
-        for(const binding of worker?.capabilities.bindings.skills??[])skills.recordOutcome(binding.id,binding.version,input.attempt.id,accepted,fingerprint(input.task.capabilities),skillProfileKey(worker?.modelPin,worker?.executionKind,worker?.executionImageId),now());
+        for(const binding of worker?.capabilities.bindings.skills??[])skills.recordOutcome(binding.id,binding.version,input.attempt.id,accepted,fingerprint(input.task.capabilities),skillProfileKey(worker?.modelPin,worker?.executionKind,worker?.executionImageId,worker?.sandboxProfile),now());
       },fenceDeadOwners:()=>{void diagnostics.kick(lowPriority()&&!discovery.busy());sweep();
         port.applySchedules(now());
         if(now()>=refreshAt){refreshAt=now()+10000;refresh();}
@@ -274,17 +270,17 @@ export function createGoalRuntimeHost(o:Options){
     const capabilityGaps=(g:GoalDefinition,revision:number)=>goalCapabilityGaps(g,revision,knownCapabilities(),skills.versions(),(o.mcpPool?.()??[]).map(e=>e.manifest),g.authorizationRef?port.root(g.authorizationRef):null,now());
     function skillView(){
       let profile:string|undefined;
-      try{const c=modelConfig();profile=skillProfileKey(c.pin,c.executionKind,c.executionImageId);}catch{}
+      try{const c=modelConfig();profile=skillProfileKey(c.pin,c.executionKind,c.executionImageId,c.sandboxProfile);}catch{}
       return skills.versions().map(s=>{
         const p=profile?skills.profile(s.manifest.id,s.manifest.version,profile):null;
         return {...s,currentProfile:p&&profile?{decision:p.decision,reason:p.reason,at:p.at,usable:catalog.current().some(b=>b.bindings.skills.some(x=>x.id===s.manifest.id&&x.version===s.manifest.version))}:null};
       });
     }
-    const providerStatus=(lane:'chat'|'task')=>{try{return providerHealth.status(lane==='chat'?o.mainModel?.()??modelConfig():modelConfig());}catch{return null;}};
-    const retryProvider=(lane:'chat'|'task')=>{try{providerHealth.clear(lane==='chat'?o.mainModel?.()??modelConfig():modelConfig());return true;}catch{return false;}};
+    const providerStatus=(lane:'chat'|'task')=>{try{return providerHealth.status(lane==='chat'?auxiliaryConfig(true):modelConfig());}catch{return null;}};
+    const retryProvider=(lane:'chat'|'task')=>{try{providerHealth.clear(lane==='chat'?auxiliaryConfig(true):modelConfig());return true;}catch{return false;}};
     refresh();
     let closed=false;
-    return {port,kernel,authority,store,evidence,resources,chat,chatStore,memoryStore,memoryOwner,legacyHistory,legacyReview,incidents,skills,skillView,capabilityGaps,discovery,diagnostics,providerStatus,retryProvider,browserJournal,scheduler,refresh,start(){if(closed)throw Error('Runtime closed');scheduler.start();
+    return {port,kernel,authority,store,evidence,resources,chat,chatStore,memoryStore,memoryOwner,legacyHistory,legacyReview,incidents,skills,skillView,capabilityGaps,discovery,diagnostics,providerStatus,retryProvider,policyBlocked,sandboxPlacement:(id:string)=>sandbox.placement({scope:'attempt',id}),browserJournal,scheduler,refresh,start(){if(closed)throw Error('Runtime closed');scheduler.start();
       chat.start();memory.start();
       events.start();},async close(){if(closed)return;closed=true;
       try{await chat.dispose();

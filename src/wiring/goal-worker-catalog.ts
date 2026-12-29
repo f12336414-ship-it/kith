@@ -9,6 +9,7 @@ import type {GoalEmailEntry} from '../adapters/email/goal-email-pool.js';
 import type {GoalManagedAdapterTool} from '../contracts/goal-execution-provider.js';
 import type {CapabilityCatalogSnapshot,GoalWorkerRegistrationInput,WorkerBindingSpec,GoalWorkerRegistration} from '../contracts/goal-capability-types.js';
 import type {GoalExecutionKind} from '../contracts/goal-native-provider.js';
+import type {GoalSandboxProfileRef} from '../contracts/goal-sandbox-backend.js';
 import type {ModelPin} from '../contracts/model-types.js';
 import {capabilityInGoalScope,ruleInGoalScope,type GoalDefinition,type GoalTaskSnapshot} from '../contracts/goal-runtime-types.js';
 import {materializeWorkerCapabilities,proposeWorkerBindings} from '../domain/goals/worker-capabilities.js';
@@ -17,7 +18,7 @@ export interface ReviewedGoalBlueprint{
   tools:readonly GoalManagedAdapterTool[];procedures?:string;
 }
 export interface GoalWorkerCatalogOptions{
-  model():{pin:ModelPin;catalogRevision:number;capacity:number;executionImageId?:string;executionKind?:GoalExecutionKind};
+  model():{pin:ModelPin;catalogRevision:number;capacity:number;executionImageId?:string;executionKind?:GoalExecutionKind;sandboxProfile?:GoalSandboxProfileRef;sandboxRequirement?:'local_isolated'|'isolated_environment'};
   modelCapacity?():{revision:number;connections:readonly {connectionId:string;connectionVersion:number;capacity:number}[]};
   blueprints?():readonly ReviewedGoalBlueprint[];
   emailPool?():readonly GoalEmailEntry[];
@@ -27,7 +28,8 @@ export interface GoalWorkerCatalogOptions{
 const compute:ReviewedGoalBlueprint={id:'goal-compute',title:'综合执行',role:'分析与合成',readOnly:true,bindings:{skills:[{id:'goal-compute',version:'v1'}],mcp:[]},
   catalog:{skills:[{id:'goal-compute',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]}],mcp:[]},tools:[],procedures:'Use only supplied facts. Separate observations and verified results.'};
 export const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-export const skillProfileKey=(pin?:ModelPin,kind?:GoalExecutionKind,imageId?:string)=>fingerprint([pin?.connectionId,pin?.version,pin?.model,kind??'api',imageId??null]);
+export const sameSandboxProfile=(a?:GoalSandboxProfileRef,b?:GoalSandboxProfileRef)=>a?.backendId===b?.backendId&&a?.profileId===b?.profileId;
+export const skillProfileKey=(pin?:ModelPin,kind?:GoalExecutionKind,imageId?:string,sandbox?:GoalSandboxProfileRef)=>fingerprint([pin?.connectionId,pin?.version,pin?.model,kind??'api',imageId??null,...(sandbox?[sandbox.backendId,sandbox.profileId]:[])]);
 export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:SqliteGoalKernel;kernel:GoalKernel;skills:SqliteGoalSkills;pool:GoalSkillPool;browserReader:GoalBrowserReader;now:()=>number;harnessVersion?:string}){
   const {port,kernel,skills,pool,browserReader,now}=d;
   let current:readonly ReviewedGoalBlueprint[]=[];
@@ -45,7 +47,7 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       for(const e of entries)skills.register(e.manifest,now(),e.reviewed);
       const mcp=o.mcpPool?.()??[];
       const services:ReviewedGoalBlueprint[]=mcp.map(e=>({id:'mcp:'+e.manifest.id,title:e.manifest.id,role:'已核实 MCP 服务',readOnly:!e.tools.some(t=>!!t.verifyEffect),bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.manifest.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
-      const profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId);
+      const profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId,config.sandboxProfile);
       const standalone:ReviewedGoalBlueprint[]=entries.filter(e=>e.manifest.provides.length&&skills.usable(e.manifest.id,e.manifest.version,profile)&&(!e.staged||!!d.harnessVersion&&stagedSkillReviewAccepted(stagedSkillReviewFingerprint(e,profile,d.harnessVersion,mcp.map(m=>m.manifest)),skills.profile(e.manifest.id,e.manifest.version,profile)))).flatMap(e=>{
         const deps=mcp.filter(m=>e.manifest.requiresMcp.some(d=>d.serviceId===m.manifest.id));
         if(e.manifest.requiresMcp.some(d=>!deps.some(m=>m.manifest.id===d.serviceId&&m.manifest.tools.some(t=>t.name===d.tool))))return [];
@@ -63,18 +65,18 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       for(const b of current){
         const previous=old.find(w=>w.registration.id===b.id);
         if(previous&&previous.state!=='eligible')continue;
-        const configFingerprint=fingerprint([config.pin,b.bindings,b.catalog,config.capacity,b.readOnly,config.executionImageId,config.executionKind]);
+        const configFingerprint=fingerprint([config.pin,b.bindings,b.catalog,config.capacity,b.readOnly,config.executionImageId,config.executionKind,...(config.sandboxProfile?[config.sandboxProfile.backendId,config.sandboxProfile.profileId,config.sandboxRequirement??null]:[])]);
         if(previous?.registration.configFingerprint===configFingerprint)continue;
         const revision=configFingerprint+':'+randomUUID();
         kernel.registerWorker({id:b.id,displayName:b.title,role:b.role,revision,configFingerprint,lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:config.capacity,readOnly:b.readOnly,
-          modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,executionKind:config.executionKind,bindings:b.bindings},b.catalog,now(),previous?.registration.revision??null);
+          modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,executionKind:config.executionKind,sandboxProfile:config.sandboxProfile,sandboxRequirement:config.sandboxRequirement,bindings:b.bindings},b.catalog,now(),previous?.registration.revision??null);
       }
       for(const {registration:w,state} of old){
         if(state!=='eligible'||w.id===compute.id)continue;
         if(w.lifecycle==='temporary'&&!resolveWorker(w)){port.retireWorker(w.id,w.revision);continue;}
         if(w.lifecycle==='permanent'&&!current.some(b=>b.id===w.id)){
-          const unavailable=fingerprint(['unavailable',w.id,config.pin]);
-          if(w.configFingerprint!==unavailable)kernel.registerWorker({id:w.id,revision:unavailable+':'+randomUUID(),configFingerprint:unavailable,displayName:w.displayName,role:w.role,lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:w.maxConcurrency,readOnly:w.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,executionKind:config.executionKind,bindings:w.capabilities.bindings},{skills:[],mcp:[]},now(),w.revision);
+          const unavailable=fingerprint(['unavailable',w.id,config.pin,...(config.sandboxProfile?[config.sandboxProfile.backendId,config.sandboxProfile.profileId,config.sandboxRequirement??null]:[])]);
+          if(w.configFingerprint!==unavailable)kernel.registerWorker({id:w.id,revision:unavailable+':'+randomUUID(),configFingerprint:unavailable,displayName:w.displayName,role:w.role,lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:w.maxConcurrency,readOnly:w.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,executionKind:config.executionKind,sandboxProfile:config.sandboxProfile,sandboxRequirement:config.sandboxRequirement,bindings:w.capabilities.bindings},{skills:[],mcp:[]},now(),w.revision);
         }
       }
       return true;
@@ -102,7 +104,7 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       // Candidate and local Skill files/pins can change between catalog refreshes. Do not admit an old binding.
       const managed=w.capabilities.bindings.skills.filter(s=>current.some(b=>b.id==='skill:'+s.id&&b.bindings.skills.some(x=>x.id===s.id&&x.version===s.version)));
       if(managed.length){
-        const config=modelConfig(),profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId),entries=pool.scan(),mcp=(o.mcpPool?.()??[]).map(m=>m.manifest);
+        const config=modelConfig(),profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId,config.sandboxProfile),entries=pool.scan(),mcp=(o.mcpPool?.()??[]).map(m=>m.manifest);
         for(const s of managed){
           const e=entries.find(e=>e.manifest.id===s.id&&e.manifest.version===s.version);
           if(!e||!skills.usable(s.id,s.version,profile)||e.staged&&(!d.harnessVersion||!stagedSkillReviewAccepted(stagedSkillReviewFingerprint(e,profile,d.harnessVersion,mcp),skills.profile(s.id,s.version,profile))))return null;
@@ -132,7 +134,7 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       if(!run||!t||run.mode!=='running'||port.isStopped())return [];
       const config=modelConfig();
       return port.workers().flatMap(({registration:w,state})=>{
-        if(state!=='eligible'||w.lifecycle==='temporary'&&(w.runId!==runId||w.expiresAt!<=now())||w.modelPin?.connectionId!==config.pin.connectionId||w.modelPin.version!==config.pin.version||w.modelPin.model!==config.pin.model||w.executionImageId!==config.executionImageId||w.executionKind!==config.executionKind||w.readOnly&&t.effectRisk!=='read_only')return [];
+        if(state!=='eligible'||w.lifecycle==='temporary'&&(w.runId!==runId||w.expiresAt!<=now())||w.modelPin?.connectionId!==config.pin.connectionId||w.modelPin.version!==config.pin.version||w.modelPin.model!==config.pin.model||w.executionImageId!==config.executionImageId||w.executionKind!==config.executionKind||!sameSandboxProfile(w.sandboxProfile,config.sandboxProfile)||w.sandboxRequirement!==config.sandboxRequirement||w.readOnly&&t.effectRisk!=='read_only')return [];
         const b=resolveWorker(w);
         if(!b||!t.capabilities.every(c=>w.capabilities.available.includes(c)&&scoped(run.definition,run.goalRevision,b).includes(c)))return [];
         return [{id:w.id,revision:w.revision}];
@@ -148,7 +150,7 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       if(!b)return false;
       if(eligibleWorkers(runId,taskId).length)return true;
       return kernel.registerWorker({id:'goal-temp:'+randomUUID(),displayName:'临时 '+b.title,role:b.role,revision:fingerprint([b.bindings,b.catalog,config.pin])+':'+randomUUID(),lifecycle:'temporary',runId,expiresAt:now()+1800000,
-        maxConcurrency:1,readOnly:b.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,executionKind:config.executionKind,bindings:b.bindings},b.catalog,now());
+        maxConcurrency:1,readOnly:b.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,executionKind:config.executionKind,sandboxProfile:config.sandboxProfile,sandboxRequirement:config.sandboxRequirement,bindings:b.bindings},b.catalog,now());
     }
   return {refresh,scoped,choose,candidates,resolveWorker,ensureWorker,eligibleWorkers,current:()=>current};
 }

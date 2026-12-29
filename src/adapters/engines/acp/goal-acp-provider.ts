@@ -46,7 +46,7 @@ export class GoalAcpProvider implements GoalProviderSession{
     try{
       const result=await session.prompt(text);
       const usage=model.usage();
-      return {text:result.text,stopReason:result.stopReason,modelSteps:usage.steps,toolCalls:calls,inputTokens:usage.inputTokens,outputTokens:usage.outputTokens,durationMs:Date.now()-started};
+      return {text:result.text,stopReason:result.stopReason==='end_turn'?'stop':result.stopReason,modelSteps:usage.steps,toolCalls:calls,inputTokens:usage.inputTokens,outputTokens:usage.outputTokens,durationMs:Date.now()-started};
     }finally{prompting=false;}
   }
   stop(){
@@ -55,7 +55,7 @@ export class GoalAcpProvider implements GoalProviderSession{
       this.abort.abort();
       const settled=Promise.allSettled([this.engine?.dispose(),this.model?.stop(),this.mcp?.stop(),this.running]);
       const result=await Promise.race([settled,new Promise<null>(resolve=>setTimeout(()=>resolve(null),15000).unref())]);
-      return {confirmed:!!result&&result[0].status==='fulfilled'&&result[1].status==='fulfilled'&&result[2].status==='fulfilled',evidence:result&&result[0].status==='fulfilled'&&result[1].status==='fulfilled'&&result[2].status==='fulfilled'?'acp_container_and_model_calls_stopped':'acp_stop_unverified'};
+      return {confirmed:!!result&&result[0].status==='fulfilled'&&result[1].status==='fulfilled'&&result[2].status==='fulfilled',evidence:result&&result[0].status==='fulfilled'&&result[1].status==='fulfilled'&&result[2].status==='fulfilled'?'acp_transport_and_model_calls_stopped':'acp_stop_unverified'};
     })().then(result=>{if(!result.confirmed)this.stopWork=undefined;return result;});
   }
 }

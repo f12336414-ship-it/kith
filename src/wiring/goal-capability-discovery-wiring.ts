@@ -6,7 +6,7 @@ import {stagedSkillReviewAccepted,stagedSkillReviewFingerprint,type GoalSkillPoo
 import {SqliteGoalCapabilityDiscovery} from '../adapters/storage/sqlite-goal-capability-discovery.js';
 import {materializeWorkerCapabilities} from '../domain/goals/worker-capabilities.js';
 import {GoalCapabilityDiscovery,planGoalCapabilityDiscovery,uniqueGoalDiscoveryCatalog} from '../runtime/goal-capability-discovery.js';
-import {fingerprint,skillProfileKey,type GoalWorkerCatalogOptions,type createGoalWorkerCatalog} from './goal-worker-catalog.js';
+import {fingerprint,sameSandboxProfile,skillProfileKey,type GoalWorkerCatalogOptions,type createGoalWorkerCatalog} from './goal-worker-catalog.js';
 
 interface Options{
   db:ConstructorParameters<typeof SqliteGoalCapabilityDiscovery>[0];port:Pick<GoalRuntimePort,'workers'|'getGoal'>;catalog:Pick<ReturnType<typeof createGoalWorkerCatalog>,'current'|'resolveWorker'>;
@@ -17,7 +17,7 @@ interface Options{
   canEvaluate?():boolean;canProbe?():boolean;canRefresh?():boolean;onError?(code:string):void;
 }
 function snapshot(d:Options){
-  const config=d.model(),profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId),blueprints=d.catalog.current();
+  const config=d.model(),profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId,config.sandboxProfile),blueprints=d.catalog.current();
   const gateway=(d.mcpPool?.()??[]).map(e=>e.manifest),entries=d.pool.scan();
   // The real gateway snapshot supersedes old positive blueprints, including a service now removed/offline.
   const managed=new Set([...gateway.map(m=>m.id),...blueprints.filter(b=>b.id.startsWith('mcp:')).map(b=>b.id.slice(4))]);
@@ -29,7 +29,7 @@ function snapshot(d:Options){
   const verified=uniqueGoalDiscoveryCatalog({skills:refs,mcp:[...blueprints.flatMap(b=>b.catalog.mcp).filter(m=>!managed.has(m.id)),...gateway]});
   const registered=new Set<string>();
   for(const {registration:w,state} of d.port.workers()){
-    if(state!=='eligible'||w.lifecycle!=='permanent'||w.modelPin?.connectionId!==config.pin.connectionId||w.modelPin.version!==config.pin.version||w.modelPin.model!==config.pin.model||w.executionKind!==config.executionKind||w.executionImageId!==config.executionImageId||!d.catalog.resolveWorker(w))continue;
+    if(state!=='eligible'||w.lifecycle!=='permanent'||w.modelPin?.connectionId!==config.pin.connectionId||w.modelPin.version!==config.pin.version||w.modelPin.model!==config.pin.model||w.executionKind!==config.executionKind||w.executionImageId!==config.executionImageId||!sameSandboxProfile(w.sandboxProfile,config.sandboxProfile)||w.sandboxRequirement!==config.sandboxRequirement||!d.catalog.resolveWorker(w))continue;
     const actual=materializeWorkerCapabilities(w.capabilities.bindings,verified.skills,verified.mcp);
     if(!actual.unavailable.length)for(const c of actual.available)if(w.capabilities.available.includes(c))registered.add(c);
   }

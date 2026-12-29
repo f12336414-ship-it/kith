@@ -2,7 +2,7 @@ import type {GoalEvidence,GoalEvidenceFact,GoalProviderSession} from '../contrac
 import type {GoalOccurrencePlanInput,GoalVerificationInput} from '../contracts/goal-scheduling-types.js';
 import {capabilityInGoalScope,type GoalTaskSpec} from '../contracts/goal-runtime-types.js';
 import {COORDINATOR_MODEL_LIMITS,type GoalBudgetScope} from '../contracts/goal-budget.js';
-import {nativeProviderBlocker} from '../contracts/goal-provider-health.js';
+import {goalProviderBlocker} from '../contracts/goal-provider-health.js';
 import {validateGoalPlan} from '../domain/goals/goal-plan.js';
 interface WorkerCandidate{capabilities:readonly string[];readOnly:boolean}
 interface Options{
@@ -43,7 +43,7 @@ export class GoalModelCoordinator{
       }catch(e){
         // Preserve the known pre-prompt blocker. The host still fences and retains any unverified
         // transport slot; successful provider health alone cannot release a physical resource.
-        if(!nativeProviderBlocker(failure))throw e;
+        if(!goalProviderBlocker(failure))throw e;
       }
     }
   }

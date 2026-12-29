@@ -52,6 +52,7 @@ export class SqliteGoalAcpResources implements GoalAcpResourceJournal{
     const r=this.db.prepare('SELECT * FROM goal_acp_resources WHERE id=?').get(id);
     return r?row(r):null;
   }
+  activeForAttempt(id:string){return !!this.db.prepare("SELECT 1 FROM goal_acp_resources a JOIN goal_execution_resources r ON r.id=a.id WHERE a.attempt_id=? AND r.execution_state='active'").get(id);}
   cleanupCandidates(){return this.db.prepare("SELECT a.* FROM goal_acp_resources a JOIN goal_execution_resources r ON r.id=a.id WHERE a.cleaned=0 AND r.execution_state='stopped' ORDER BY a.rowid LIMIT 8").all().map(row);}
   outstanding(){return this.db.prepare('SELECT * FROM goal_acp_resources WHERE cleaned=0 ORDER BY rowid').all().map(row);}
 }
