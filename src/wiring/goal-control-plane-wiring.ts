@@ -133,6 +133,16 @@ export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
     if(/^\/api\/auth\/oauth\/[^/]+\/cancel$/.test(p)&&method==='POST'){
       send(200,await agyLogin.cancel(decodePathParam(p.split('/')[4])));return true;
     }
+    if(p==='/api/sites/open'&&method==='POST'){
+      const body=await ctx.readJson(4000);
+      const siteId=typeof body.siteId==='string'?body.siteId.trim():'';
+      const site=(settings.get().sites??[]).find(s=>s.id===siteId);
+      if(!site)throw new HttpError(404,'未找到对应站点配置');
+      const result=await o.browsers.get('').openUrlForLogin(site.url);
+      if(!result.launched)throw new HttpError(409,result.message||'专用浏览器未能启动');
+      send(200,{ok:true,...result,siteId:site.id,url:site.url});
+      return true;
+    }
     if(p==='/api/sites/verify-browser'&&method==='POST'){
       const body=await ctx.readJson(4000);
       const report=await probeBrowserSiteSessions({launcher:o.browsers.get(''),settings,secrets,ensureBrowser:body.ensureBrowser===true});

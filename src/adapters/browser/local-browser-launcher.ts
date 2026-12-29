@@ -1,6 +1,6 @@
 import {proveBrowserLaunch,stopUnprovenBrowser,type BrowserLaunchIdentity} from './browser-launch-proof.js';
 import {beginBrowserLaunch,browserLaunchPending,browserProfileIdentity,recordBrowserRoute,verifiedBrowserRoute} from './browser-route-proof.js';
-import { hideProfileWindow, macBackground } from './mac-background.js';
+import { hideProfileWindow, macBackground, showProfileWindow } from './mac-background.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -116,6 +116,13 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     const targetId=await openOrFocusCdpTab(this.cdpUrl,safeUrl,{protectedIds:this.coordinator?.getProtectedTargetIds(this.cdpUrl)});
     await this.hideWindow();
     return {launched:true,alreadyRunning,cdpUrl:this.cdpUrl,targetId,message:'专用浏览器已打开目标页面（档案登录态保留）'};
+  }
+  async openUrlForLogin(rawUrl: string): Promise<BrowserLaunchResult> {
+    const safeUrl=validateHttpUrl(rawUrl),alreadyRunning=await this.isRunning();
+    if(!await this.ensureRunning()||!await this.isRunning())return {launched:false,alreadyRunning:false,cdpUrl:this.cdpUrl,message:browserLaunchPending(this.profileDir)?'上次专用浏览器退出未核实。请确认专用档案进程全部退出，再按文档清理启动待核实标记。':'浏览器路由未核实或已发生变化，请安全关闭原专用浏览器后重试，并检查代理配置'};
+    const targetId=await openOrFocusCdpTab(this.cdpUrl,safeUrl,{protectedIds:this.coordinator?.getProtectedTargetIds(this.cdpUrl)});
+    await showProfileWindow(this.profileDir,this.cdpPort).catch(()=>undefined);
+    return {launched:true,alreadyRunning,cdpUrl:this.cdpUrl,targetId,message:'已在专用浏览器打开登录页，登录完成后请点击「核对浏览器登录记录」'};
   }
   private async spawnLocalBrowser(route:{globalProxy:string;effectiveProxy:string}): Promise<{ ok: boolean; error?: string }> {
     const proxyUrl=route.effectiveProxy;

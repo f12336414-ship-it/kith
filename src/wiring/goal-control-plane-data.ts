@@ -19,7 +19,7 @@ const mask='[已隐藏]';
 const record=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
 const unavailable=(message:string):never=>{throw new HttpError(409,message);};
 export const goalControlPlaneFeatures={
-  modelProbe:true,modelQuotas:false,sitesVerify:true,loginRequests:false,im:false,observability:false,
+  modelProbe:true,modelQuotas:false,sitesVerify:true,sitesOpen:true,loginRequests:false,im:false,observability:false,
   health:true,backup:false,maintenance:false,archive:false,emailConnect:true,secretsWrite:true,mcpWrite:true,
   persona:true,toolsInspect:false,modelFallbacks:false,legacyAssignments:false,networkProbe:false,sandbox:false,
   oauth:false,nativeAcpDirectory:true,memoryService:true,approvalNotices:false,

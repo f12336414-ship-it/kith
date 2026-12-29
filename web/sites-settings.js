@@ -258,9 +258,9 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
   `;
 
   if(features){
-    const note=document.createElement('p');note.className='candidate-feature-note';note.textContent='已保存的站点及账号凭据保留。历史浏览器登录状态不代表当前 Goal 沙箱已登录；旧登录执行不自动启用。';
+    const note=document.createElement('p');note.className='candidate-feature-note';note.textContent='点击「打开 / 登录」会在本机专用浏览器中打开站点供扫码或账号登录；登录完成后请点击「核对浏览器登录记录」刷新状态。';
     pane.prepend(note);
-    if(!features.loginRequests)pane.querySelectorAll('[data-site-open]').forEach(b=>{b.disabled=true;b.title='登录执行尚未接入已验证 Goal 沙箱';});
+    if(!features.loginRequests&&!features.sitesOpen)pane.querySelectorAll('[data-site-open]').forEach(b=>{b.disabled=true;b.title='登录执行尚未接入已验证 Goal 沙箱';});
     const verify=pane.querySelector('#btn-verify-browser-sites');verify.textContent='核对浏览器登录记录';if(!features.sitesVerify)verify.disabled=true;
   }
   pane.querySelectorAll('[data-eye-for]').forEach((btn) => {
@@ -320,9 +320,28 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
 
   pane.querySelectorAll('[data-site-open]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      if (!features.loginRequests) return;
       const s = sites.find((item) => item.id === btn.dataset.siteOpen);
       if (!s) return;
+      if (features && features.sitesOpen && !features.loginRequests) {
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '打开中...';
+        try {
+          const res = await api('/api/sites/open', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ siteId: s.id }),
+          });
+          showToast(res.message || '已在专用浏览器打开登录页');
+        } catch (err) {
+          showToast(`打开失败：${err.message}`);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+        return;
+      }
+      if (!features.loginRequests) return;
       const sync = siteSyncInfo(s);
       if (sync.pendingReq) {
         onOpenLogin?.(sync.pendingReq);
