@@ -1,3 +1,4 @@
+import {isDeepStrictEqual} from 'node:util';
 import {goalControlPlaneStats,goalMemoryEndpointBound,type GoalControlPlaneReader} from '../adapters/storage/sqlite-goal-control-plane-read.js';
 import {createGoalEmailTestRoute} from './goal-control-plane-email.js';
 import {createModelRoutes} from '../adapters/channels/web-routes-models.js';
@@ -138,14 +139,25 @@ export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
       const siteId=typeof body.siteId==='string'?body.siteId.trim():'';
       const site=(settings.get().sites??[]).find(s=>s.id===siteId);
       if(!site)throw new HttpError(404,'未找到对应站点配置');
-      const result=await o.browsers.get('').openUrlForLogin(site.url);
+      const launcher=o.browsers.get('');
+      const result=await launcher.openUrlForLogin(site.url);
       if(!result.launched)throw new HttpError(409,result.message||'专用浏览器未能启动');
-      send(200,{ok:true,...result,siteId:site.id,url:site.url});
+      let verifyReport:Awaited<ReturnType<typeof probeBrowserSiteSessions>>|undefined;
+      if(typeof launcher.isRunning==='function'||typeof launcher.verifiedBrowserWs==='function'){
+        try{
+          const beforeSites=settings.get().sites;
+          verifyReport=await probeBrowserSiteSessions({launcher,settings,secrets,ensureBrowser:false});
+          if(!isDeepStrictEqual(beforeSites,settings.get().sites))o.refresh();
+        }catch{}
+      }
+      send(200,{ok:true,...result,siteId:site.id,url:site.url,...(verifyReport?{verifyReport}:{}),...settingsView(settings)});
       return true;
     }
     if(p==='/api/sites/verify-browser'&&method==='POST'){
       const body=await ctx.readJson(4000);
+      const beforeSites=settings.get().sites;
       const report=await probeBrowserSiteSessions({launcher:o.browsers.get(''),settings,secrets,ensureBrowser:body.ensureBrowser===true});
+      if(!isDeepStrictEqual(beforeSites,settings.get().sites))o.refresh();
       send(200,{...report,...settingsView(settings),verificationScope:'default_browser_cookie_metadata'});
       return true;
     }

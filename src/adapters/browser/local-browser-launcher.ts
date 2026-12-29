@@ -122,7 +122,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     if(!await this.ensureRunning()||!await this.isRunning())return {launched:false,alreadyRunning:false,cdpUrl:this.cdpUrl,message:browserLaunchPending(this.profileDir)?'上次专用浏览器退出未核实。请确认专用档案进程全部退出，再按文档清理启动待核实标记。':'浏览器路由未核实或已发生变化，请安全关闭原专用浏览器后重试，并检查代理配置'};
     const targetId=await openOrFocusCdpTab(this.cdpUrl,safeUrl,{protectedIds:this.coordinator?.getProtectedTargetIds(this.cdpUrl)});
     await showProfileWindow(this.profileDir,this.cdpPort).catch(()=>undefined);
-    return {launched:true,alreadyRunning,cdpUrl:this.cdpUrl,targetId,message:'已在专用浏览器打开登录页，登录完成后请点击「核对浏览器登录记录」'};
+    return {launched:true,alreadyRunning,cdpUrl:this.cdpUrl,targetId,message:'已在专用浏览器打开登录页，登录完成后状态会自动刷新'};
   }
   private async spawnLocalBrowser(route:{globalProxy:string;effectiveProxy:string}): Promise<{ ok: boolean; error?: string }> {
     const proxyUrl=route.effectiveProxy;

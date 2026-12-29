@@ -77,7 +77,69 @@ function siteMatchesName(site, candidate) {
   return Boolean(b && (a === b || id === b || prefix === b || a.includes(b) || b.includes(a)));
 }
 
+let stopSiteLoginWatch = null;
+
+function clearSiteLoginWatch() {
+  if (typeof stopSiteLoginWatch === 'function') {
+    stopSiteLoginWatch();
+    stopSiteLoginWatch = null;
+  }
+}
+
+function startSiteLoginWatch(site, pane, api, refresh, showToast) {
+  clearSiteLoginWatch();
+  let stopped = false;
+  let inFlight = false;
+  let attempts = 0;
+  const maxAttempts = 20;
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+    window.removeEventListener('focus', onReturn);
+    document.removeEventListener('visibilitychange', onVisibility);
+    if (stopSiteLoginWatch === stop) stopSiteLoginWatch = null;
+  };
+
+  const check = async () => {
+    if (stopped || inFlight) return;
+    if (!pane.isConnected) { stop(); return; }
+    if (attempts >= maxAttempts) { stop(); return; }
+    attempts += 1;
+    inFlight = true;
+    try {
+      const res = await api('/api/sites/verify-browser', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ensureBrowser: false }),
+      });
+      if (stopped || !pane.isConnected) { stop(); return; }
+      const item = res?.items?.find((i) => i.id === site.id);
+      if (item?.loggedIn) {
+        stop();
+        await refresh();
+        showToast(`${site.name} 登录已确认`);
+      } else if (attempts >= maxAttempts) {
+        stop();
+      }
+    } catch {
+      if (attempts >= maxAttempts) stop();
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  const onReturn = () => { void check(); };
+  const onVisibility = () => { if (!document.hidden) void check(); };
+  const timer = setInterval(() => { void check(); }, 3000);
+  window.addEventListener('focus', onReturn);
+  document.addEventListener('visibilitychange', onVisibility);
+  stopSiteLoginWatch = stop;
+}
+
 export function renderSitesPane(pane, settings, secrets, { api, showToast, refresh, onOpenLogin, loginRequests = [], workstreams = [], features }) {
+  clearSiteLoginWatch();
   const sites = Array.isArray(settings.sites) ? settings.sites : [];
   const secMap = Object.fromEntries((secrets || []).map((s) => [s.key, s]));
   const existingOrigins = new Set(sites.map((s) => { try { return new URL(s.url).origin; } catch { return ''; } }).filter(Boolean));
@@ -111,15 +173,16 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
         alert: wsNames ? `等待恢复工位：${wsNames} · ${alertReason}` : alertReason,
       };
     }
+    const verifiedBadge = !features || features.sitesVerify;
     if (s.authMode === 'token') {
       if (hasTok) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Token' };
       if (hasCookie) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Cookie' };
-      if (s.lastVerifiedAt) return { cls: features ? 'badge-warn' : 'badge-ok', icon: features ? ICONS.alert : ICONS.check, text: `已登录 · ${formatShortTime(s.lastVerifiedAt)}` };
+      if (s.lastVerifiedAt) return { cls: verifiedBadge ? 'badge-ok' : 'badge-warn', icon: verifiedBadge ? ICONS.check : ICONS.alert, text: `已登录 · ${formatShortTime(s.lastVerifiedAt)}` };
       return { cls: 'badge-warn', icon: ICONS.alert, text: '待配置 / 登录', needAction: true };
     }
     if (hasCookie) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Cookie' };
     if (s.lastVerifiedAt) {
-      return { cls: features ? 'badge-warn' : 'badge-ok', icon: features ? ICONS.alert : ICONS.check, text: `浏览器历史核实 · ${formatShortTime(s.lastVerifiedAt)}`, credTag: hasPwd ? '已存账密' : '' };
+      return { cls: verifiedBadge ? 'badge-ok' : 'badge-warn', icon: verifiedBadge ? ICONS.check : ICONS.alert, text: verifiedBadge ? `已登录 · ${formatShortTime(s.lastVerifiedAt)}` : `浏览器历史核实 · ${formatShortTime(s.lastVerifiedAt)}`, credTag: hasPwd ? '已存账密' : '' };
     }
     return {
       cls: 'badge-warn', icon: ICONS.alert, text: '待浏览器登录', needAction: true,
@@ -258,10 +321,10 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
   `;
 
   if(features){
-    const note=document.createElement('p');note.className='candidate-feature-note';note.textContent='点击「打开 / 登录」会在本机专用浏览器中打开站点供扫码或账号登录；登录完成后请点击「核对浏览器登录记录」刷新状态。';
+    const note=document.createElement('p');note.className='candidate-feature-note';note.textContent='点击「打开 / 登录」会在本机专用浏览器中打开站点供扫码或账号登录；登录完成后状态会自动刷新，也可手动点击「刷新登录状态」。';
     pane.prepend(note);
     if(!features.loginRequests&&!features.sitesOpen)pane.querySelectorAll('[data-site-open]').forEach(b=>{b.disabled=true;b.title='登录执行尚未接入已验证 Goal 沙箱';});
-    const verify=pane.querySelector('#btn-verify-browser-sites');verify.textContent='核对浏览器登录记录';if(!features.sitesVerify)verify.disabled=true;
+    const verify=pane.querySelector('#btn-verify-browser-sites');verify.textContent='刷新登录状态';if(!features.sitesVerify)verify.disabled=true;
   }
   pane.querySelectorAll('[data-eye-for]').forEach((btn) => {
     wireEyeToggle(pane.querySelector(`#${btn.dataset.eyeFor}`), btn);
@@ -332,7 +395,14 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ siteId: s.id }),
           });
-          showToast(res.message || '已在专用浏览器打开登录页');
+          const alreadyLoggedIn = Boolean(res.verifyReport?.items?.find((i) => i.id === s.id)?.loggedIn);
+          if (alreadyLoggedIn) {
+            await refresh();
+            showToast(`${s.name} 已在专用浏览器登录，状态已同步`);
+          } else {
+            showToast(res.message || '已在专用浏览器打开登录页，登录完成后状态会自动刷新');
+            startSiteLoginWatch(s, pane, api, refresh, showToast);
+          }
         } catch (err) {
           showToast(`打开失败：${err.message}`);
         } finally {
@@ -362,16 +432,15 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
         body: JSON.stringify({ ensureBrowser: !features }),
       });
       await refresh();
-      if(res.browserRunning&&res.loginStateVerified===false)showToast('浏览器已就绪，登录状态暂未核实；原登录记录保留。');
-      else if (features) showToast(res.browserRunning?'已核对默认浏览器登录记录，不代表 Goal 沙箱已登录。':'默认浏览器未运行，未启动新浏览器。原登录记录保留。');
-      else if (!res.browserRunning) showToast('浏览器未就绪，请先点击任意站点的「打开 / 登录」');
-      else if (res.needsLogin?.length) showToast(`检测完成，需要重新登录：${res.needsLogin.join('、')}`);
-      else showToast('检测完成，全部浏览器站点登录态有效');
+      if(res.browserRunning&&res.loginStateVerified===false)showToast('专用浏览器已就绪，登录状态暂未核实；原登录记录保留。');
+      else if (!res.browserRunning) showToast('专用浏览器未运行，请先点击对应站点的「打开 / 登录」');
+      else if (res.needsLogin?.length) showToast(`检测完成，以下站点待登录：${res.needsLogin.join('、')}`);
+      else showToast('检测完成，全部浏览器站点已登录');
     } catch (err) {
       showToast(`检测失败：${err.message}`);
     } finally {
       btn.disabled = false;
-      btn.textContent = features?'核对浏览器登录记录':'刷新登录状态';
+      btn.textContent = '刷新登录状态';
     }
   });
 

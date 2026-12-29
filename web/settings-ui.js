@@ -204,16 +204,24 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
         api:paneApi, showToast, refresh: async () => { await render(undefined,undefined,owner); await onSettingsApplied?.(); },
         onOpenLogin, loginRequests, workstreams, features,
       });
-      if (!sitesVerifiedOnOpen && (!goalRuntime || features.loginRequests)) {
+      if (!sitesVerifiedOnOpen && (!goalRuntime || features.loginRequests || features.sitesVerify)) {
         sitesVerifiedOnOpen = true;
+        const sitesBefore = JSON.stringify(cachedState.settings?.sites ?? []);
         void api('/api/sites/verify-browser', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ensureBrowser: false }),
         }).then(async (res) => {
           if (!res?.browserRunning || !root.isConnected || activeSection !== 'sites' || !owns(owner)) return;
           if (!cachedState || !owns(owner)) return;
+          const hasDirtyInput = [...contentEl.querySelectorAll('#add-site-form input[type="text"], #add-site-form input[type="url"], .site-inline-form input, .site-inline-form textarea')].some((el) => (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && el.value.trim().length > 0);
+          if (hasDirtyInput) return;
+          const nextSites = res.settings?.sites ?? cachedState.settings?.sites ?? [];
+          const changed = JSON.stringify(nextSites) !== sitesBefore;
           if (res.settings) cachedState.settings = res.settings;
-          paint(false);
-          void onSettingsApplied?.();
+          if (res.revision) cachedState.settingsRevision = res.revision;
+          if (changed) {
+            paint(false);
+            void onSettingsApplied?.();
+          }
         }).catch(() => undefined);
       }
     }
