@@ -134,3 +134,68 @@ always stays qualification_required with productionReady=false, even with synthe
 and successful model-free protocol or login-only observations. No automatic real login path is
 enabled in the offline preparer. The next owner authorization, trusted image, isolated
 credential/tool proof, actual personal egress and exact account/model tests remain separate gates.
+
+## Unauthenticated authorization metadata and one-time private owner handoff
+
+The official docs do not establish exact OAuth client/redirect values. Do not trust a live account's
+first observed URL merely because it contains accounts.google.com. For an already reviewed immutable
+qualification-only image, an additional host-only controller stage, `authorization_metadata`, may
+attempt the fixed no-browser login guest using a **new synthetic volume**, never the user's cache.
+All model, MCP and network relay requests are denied, including the otherwise allowed login domains;
+no owner callback, browser opening, authorization code or OAuth exchange is permitted. Docker's
+network-none boundary remains in place. The guest is stopped immediately after the first bounded
+complete URL event. A digest of the stable URL request fields is returned only on physical stop
+confirmation. It includes the exact client ID, redirect URI, OAuth route, code response type,
+scope, and other stable request parameters; dynamic state, nonce and PKCE challenge are deliberately
+not retained. An unknown or duplicated field that represents a token/code or invalid framing fails
+closed. No full URL is retained or printed, even in a diagnostic log.
+
+Run that stage twice on independently prepared fresh synthetic volumes using the same audited image
+and exact reviewed daemon. Require both `authorization_metadata_observed` with
+`stopped=confirmed`, identical metadata digests, distinct volume profiles, and no unresolved
+resource/volume lease. The account-free protocol selftest must also have succeeded on a third
+distinct synthetic volume with the same image and daemon. This is an observable, pinned-artifact
+basis for the exact URL metadata only, not an authenticated provider/inner-isolation proof. It is
+an optional qualification experiment: if the actual CLI requires network before it can emit its
+authorization URL or its stable metadata changes between these isolated runs, stop. Do not
+enable live OAuth network just to discover the application's expected metadata.
+
+There is no installed executable that admits actual owner login. A separately source-reviewed
+owner-local launcher can use `agyOwnerLoginScope(review)` and
+`runAgyOwnerLoginAtLocalTerminal(options)` after the above actual proof and **explicit owner
+authorization** for the exact existing connection. The trusted review includes immutable local image,
+official artifact/base/build manifest digests, review digest, exact daemon ID, the three independent
+proof receipts, existing connection ID/revision/profile ID, and the newly prepared stable dedicated
+volume profile. This is not a generic user-supplied JSON readiness receipt. The reviewer must
+independently verify these fields against actual evidence. The local private SQLite ticket table
+records only a digest of the one user decision and the exact reviewed scope, its approval/expiry
+times (at most 15 minutes), and consumption time. Issue once after a verified user instruction;
+atomic compare-and-set consumption occurs immediately before container admission. Changing any
+review evidence, connection metadata, target volume, daemon or image invalidates the scope; a
+consumed decision is never refunded or reissued on failure or restart.
+
+Before either the metadata experiment or actual owner login, the required nonroot ownership of a
+fresh empty named volume must be established by a separately approved, auditable bootstrap,
+without mounting any real profile or host directory. Do not use an arbitrary privileged
+container or an unreviewed host path as a workaround. The runner does not initialize or copy
+credentials, and verifies the volume labels, absence of other container consumers and outstanding
+resource claims. Cleanup of any interrupted prior operation requires independent owner-stop proof
+and verified physical container absence; unresolved state blocks the new setup.
+
+The user must personally run the reviewed local launcher on their own Mac terminal, not in a
+tool-captured terminal/browser session or screen sharing. The private terminal edge rejects
+noninteractive, SSH and multiplexed terminal use, opens only the controlling /dev/tty, requires
+the user to confirm LOGIN, and writes the validated authorization URL only there. The owner opens
+that exact URL locally and pastes the code at the private no-echo, bounded, single-line input.
+The code is never a command argument, environment variable, stdout event, DB field, or recorded
+message. A TTY check is not a guarantee of human identity or absence of screen recording; the
+caller must honor this operational boundary. Ctrl-C, signal handling and normal input completion
+restore terminal mode and trigger bounded controller cleanup; a forced kill can only be
+recovered through the durable physical-stop journal. The launcher must emit only the controller's
+fixed result fields, not arbitrary error strings. A failed login ticket requires a new verified
+owner decision; never run automatic real-account retries or copy the historical profile on failure.
+
+These edges are synthetic-test-qualified only. The reviewed immutable image preflight, offline
+URL observation, bootstrap, official login interaction and post-restart status of the actual
+isolated cache still need real target-host evidence. Even a local-authenticated status remains
+`qualification_required`, with no production registration, model prompt, tools, or worker admission.

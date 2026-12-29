@@ -164,3 +164,91 @@ test('qualification SQLite lease survives unverified stop/reopen and blocks a se
     assert.equal(result.productionReady,false);
   }finally{db.close();}
 });
+
+import {agyAuthorizationMetadataDigest} from '../dist/adapters/sandbox/goal-agy-qualification-protocol.js';
+import {SqliteGoalAgyOwnerTickets} from '../dist/adapters/storage/sqlite-goal-agy-owner-ticket.js';
+import {agyOwnerLoginScope,runAgyOwnerLogin} from '../dist/wiring/goal-agy-owner-login.js';
+
+const metadataUrl=authUrl+'&response_type=code&scope=synthetic_scope&state=transient_state&code_challenge=one-time_challenge';
+const metadataDigest=agyAuthorizationMetadataDigest(metadataUrl);
+test('credential-free OAuth metadata excludes only designated transient values and binds stable request parameters',async t=>{
+  assert.match(metadataDigest,/^[a-f0-9]{64}$/);
+  assert.equal(agyAuthorizationMetadataDigest(metadataUrl.replace('transient_state','next_state').replace('one-time_challenge','next_challenge')),metadataDigest);
+  for(const altered of [metadataUrl.replace('synthetic-client','different-client'),metadataUrl.replace('synthetic_scope','different_scope'),
+    metadataUrl.replace('urn%3Aietf%3Awg%3Aoauth%3A2.0%3Aoob','https%3A%2F%2Fother.invalid')])assert.notEqual(agyAuthorizationMetadataDigest(altered),metadataDigest);
+  for(const invalid of [metadataUrl+'&state=second',metadataUrl+'&access_token=synthetic_secret',metadataUrl.replace('response_type=code','response_type=token'),authUrl])assert.equal(agyAuthorizationMetadataDigest(invalid),null);
+  const f=controller(t,[{kind:'authorization_url',url:metadataUrl}],{...approved,authorizeLogin:async()=>{assert.fail('metadata must not authorize login');},reviewAuthorizationUrl:()=>{assert.fail('metadata must not expose live URL');}});
+  let result=await f.controller.run({stage:'authorization_metadata',imageId:image,volume:account,signal:signal()});
+  assert.equal(result.reason,'unreviewed_image');assert.equal(f.state.created,0);
+  result=await f.controller.run({stage:'authorization_metadata',imageId:image,volume:newAgyProtocolProbeVolume(),signal:signal(),ownerCode:async()=>{assert.fail('metadata must not ask for code');}});
+  assert.equal(result.observation,'authorization_metadata_observed');assert.equal(result.authorizationMetadataDigest,metadataDigest);
+  assert.equal(result.stopped,'confirmed');assert.equal(result.productionReady,false);assert.equal(f.state.codeSent,null);
+  assert.ok(!JSON.stringify(result).includes('transient_state'));
+  f.state.removeAllowed=false;
+  result=await f.controller.run({stage:'authorization_metadata',imageId:image,volume:newAgyProtocolProbeVolume(),signal:signal()});
+  assert.equal(result.stopped,'unverified');assert.equal(result.authorizationMetadataDigest,undefined,'unproved stop cannot supply reviewed digest');
+});
+
+function reviewedLogin(){
+  const receipt=observation=>({imageId:image,daemonId:'fixture-daemon',probeVolumeProfile:newAgyProtocolProbeVolume().profile,stopped:'confirmed',observation,
+    ...(observation==='authorization_metadata_observed'?{authorizationMetadataDigest:metadataDigest}:{})});
+  return {platform:'linux/arm64',imageId:image,baseImageId:'b'.repeat(64),artifactSha256:agyArtifact('linux/arm64').sha256,buildManifestDigest:'c'.repeat(64),
+    daemonId:'fixture-daemon',reviewDigest:'d'.repeat(64),protocol:receipt('protocol_preflight_passed_auth_required'),
+    metadata:[receipt('authorization_metadata_observed'),receipt('authorization_metadata_observed')],
+    connectionId:'fixture-account',connectionRevision:'fixture-revision',profileId:'historical-profile',freshVolumeProfile:account.profile};
+}
+test('reviewed login scope requires independent same-image daemon stopped probes and never trusts a caller URL alone',()=>{
+  const r=reviewedLogin(),scope=agyOwnerLoginScope(r);assert.match(scope,/^[a-f0-9]{64}$/);
+  assert.equal(agyOwnerLoginScope({...r,metadata:[r.metadata[0],r.metadata[0]]}),null);
+  assert.equal(agyOwnerLoginScope({...r,metadata:[r.metadata[0],{...r.metadata[1],authorizationMetadataDigest:'e'.repeat(64)}]}),null);
+  assert.equal(agyOwnerLoginScope({...r,protocol:{...r.protocol,stopped:'unverified'}}),null);
+  assert.equal(agyOwnerLoginScope({...r,protocol:{...r.protocol,daemonId:'other'}}),null);
+  assert.equal(agyOwnerLoginScope({...r,connectionId:'different'}),null);
+  assert.notEqual(agyOwnerLoginScope({...r,connectionRevision:'different'}),scope);
+});
+
+test('owner login tickets are durable single-use and bound to exact scope/expiry',t=>{
+  const dir=fs.mkdtempSync(join(tmpdir(),'agy-owner-ticket-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const f=join(dir,'ticket.sqlite'),db=new DatabaseSync(f),tickets=new SqliteGoalAgyOwnerTickets(db);
+  const decision='e'.repeat(64),scope=agyOwnerLoginScope(reviewedLogin());
+  assert.equal(tickets.issue(decision,scope,1000,999999999),false);
+  assert.ok(tickets.issue(decision,scope,1000,2000));
+  assert.equal(tickets.issue(decision,scope,1000,3000),false);
+  assert.equal(tickets.consume(decision,'f'.repeat(64),1500),false);
+  assert.equal(tickets.consume(decision,scope,2000),false);
+  assert.equal(tickets.consume(decision,scope,1500),true);
+  db.close();
+  const reopened=new DatabaseSync(f),again=new SqliteGoalAgyOwnerTickets(reopened);
+  try{assert.equal(again.eligible(decision,scope,1501),false);assert.equal(again.consume(decision,scope,1501),false);}
+  finally{reopened.close();}
+});
+
+test('local owner runner fails closed on review, connection, daemon, ticket, URL mismatch and stop; a valid synthetic decision cannot be repeated',async t=>{
+  const r=reviewedLogin(),scope=agyOwnerLoginScope(r),f=controller(t,[{kind:'authorization_url',url:metadataUrl}]);
+  const tickets=new SqliteGoalAgyOwnerTickets(f.db),decision='e'.repeat(64);
+  let confirmation=0,codePrompts=0;
+  const req={review:r,decisionDigest:decision,tickets,resources:f.resources,cli:f.cli,now:()=>1500,signal:signal(),
+    currentConnection:async()=>({id:r.connectionId,revision:r.connectionRevision,profileId:r.profileId}),
+    terminal:{confirm:async()=>{confirmation++;return true;},code:async url=>{codePrompts++;assert.equal(url,metadataUrl);return code;}}};
+  let result=await runAgyOwnerLogin({...req,review:null});
+  assert.equal(result.reason,'unreviewed_image');assert.equal(f.state.created,0);
+  result=await runAgyOwnerLogin(req);
+  assert.equal(result.reason,'owner_authorization_required');assert.equal(f.state.created,0);assert.equal(confirmation,0);
+  assert.ok(tickets.issue(decision,scope,1000,2000));
+  result=await runAgyOwnerLogin({...req,currentConnection:async()=>({id:r.connectionId,revision:'changed',profileId:r.profileId})});
+  assert.equal(result.reason,'unreviewed_image');assert.equal(f.state.created,0);
+  result=await runAgyOwnerLogin({...req,cli:{...f.cli,daemon:async()=> 'not-reviewed'}});
+  assert.equal(result.reason,'unreviewed_image');assert.equal(confirmation,0);
+  result=await runAgyOwnerLogin({...req,terminal:{...req.terminal,confirm:async()=>false}});
+  assert.equal(result.reason,'owner_authorization_required');assert.equal(tickets.eligible(decision,scope,1500),true);
+  result=await runAgyOwnerLogin(req);
+  assert.equal(result.observation,'local_auth_present');assert.equal(result.productionReady,false);assert.equal(result.stopped,'confirmed');assert.equal(codePrompts,1);
+  result=await runAgyOwnerLogin(req);
+  assert.equal(result.reason,'owner_authorization_required');assert.equal(confirmation,1);assert.equal(f.state.created,1);
+  assert.ok(!JSON.stringify(result).includes(code));
+  const bad=controller(t,[{kind:'authorization_url',url:metadataUrl.replace('synthetic-client','wrong-client')}]);
+  const badTickets=new SqliteGoalAgyOwnerTickets(bad.db);assert.ok(badTickets.issue(decision,scope,1000,2000));
+  result=await runAgyOwnerLogin({...req,cli:bad.cli,resources:bad.resources,tickets:badTickets});
+  assert.equal(result.observation,'none');assert.equal(result.stopped,'confirmed');assert.equal(codePrompts,1);
+  assert.equal(badTickets.eligible(decision,scope,1500),false,'failed URL does not refund owner decision');
+});

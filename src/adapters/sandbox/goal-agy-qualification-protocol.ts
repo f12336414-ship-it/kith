@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 /** No protocol observation is an isolation or account-readiness attestation. */
 export type AgyQualificationEvent=
   |{kind:'protocol';state:'initialize_passed_auth_required'}
@@ -30,6 +31,27 @@ export function agyAuthorizationUrl(text:string):string|null{
     }catch{}
   }
   return null;
+}
+/** Credential-free local URL observation from an already reviewed image, not proof of login.
+ * Hash all stable request fields, never retain dynamic state/nonce/PKCE challenge or the URL.
+ * The same exact digest must be independently reviewed before exposing a live URL. */
+export function agyAuthorizationMetadataDigest(value:string):string|null{
+  if(agyAuthorizationUrl(value)!==value)return null;
+  try{
+    const url=new URL(value),keys=[...url.searchParams.keys()];
+    const dynamic=new Set(['state','nonce','code_challenge']);
+    const forbidden=new Set(['client_secret','code','access_token','id_token','refresh_token','assertion','password']);
+    if(keys.length>32||new Set(keys).size!==keys.length||url.searchParams.get('response_type')!=='code'||
+      keys.some(k=>!(/^[a-zA-Z0-9_-]{1,64}$/.test(k))||forbidden.has(k.toLowerCase())))return null;
+    const stable:[string,string][]=[];
+    for(const [k,v] of url.searchParams){
+      if(v.length>4096||/[\x00-\x1f\x7f]/.test(v))return null;
+      if(dynamic.has(k)){if(!/^[A-Za-z0-9._~+/=-]{1,2048}$/.test(v))return null;continue;}
+      stable.push([k,v]);
+    }
+    stable.sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
+    return createHash('sha256').update(JSON.stringify([url.origin,url.pathname,stable])).digest('hex');
+  }catch{return null;}
 }
 /** Exactly one paste of a bounded authorization code, not a shell command or an OAuth callback exchange. */
 export function agyAuthorizationCode(value:unknown):string|null{

@@ -4,13 +4,15 @@ import type {AcpProcessTransport} from '../contracts/acp-transport.js';
 import {GoalAcpDockerCli} from '../adapters/sandbox/goal-acp-docker-cli.js';
 import {GoalAcpDockerSandbox} from '../adapters/sandbox/goal-acp-docker-sandbox.js';
 import {GoalNativeEgress} from '../adapters/sandbox/goal-native-egress.js';
-import {agyAuthorizationCode,parseAgyQualificationEvent} from '../adapters/sandbox/goal-agy-qualification-protocol.js';
+import {agyAuthorizationCode,agyAuthorizationMetadataDigest,parseAgyQualificationEvent} from '../adapters/sandbox/goal-agy-qualification-protocol.js';
 import type {SqliteGoalAgyQualificationResources} from '../adapters/storage/sqlite-goal-agy-qualification.js';
 import {AGY_LOGIN_HOSTS} from './goal-native-agy-qualification.js';
-type Stage='selftest'|'login';
+type Stage='selftest'|'authorization_metadata'|'login';
 interface ReviewAuthority{
   /** Trusted source-reviewed image policy, not a caller-supplied manifest or environment flag. */
   reviewedImage(imageId:string):boolean;
+  /** Optional hard daemon pin for explicitly reviewed local setup entrypoints. */
+  reviewedDaemon?(daemonId:string):boolean;
   /** One explicit local-owner decision for this login-only operation. Never called by a scheduler. */
   authorizeLogin(imageId:string,volume:GoalNativeAuthVolume):Promise<boolean>;
   /** The accounts.google.com hostname alone is not enough: review the pinned client and redirect URI. */
@@ -28,7 +30,8 @@ interface Request{
 }
 export interface AgyQualificationResult{
   state:'qualification_required';productionReady:false;
-  observation:'none'|'protocol_preflight_passed_auth_required'|'local_auth_present';
+  observation:'none'|'protocol_preflight_passed_auth_required'|'authorization_metadata_observed'|'local_auth_present';
+  authorizationMetadataDigest?:string;
   stopped:'not_started'|'confirmed'|'unverified';reason:'unreviewed_image'|'owner_authorization_required'|'protocol_unverified'|'login_unverified'|'physical_stop_unverified'|'qualification_incomplete';
 }
 /** Setup-only controller; tests inject a synthetic reviewed-image authority and fake Docker CLI.
@@ -38,21 +41,22 @@ export class GoalAgyQualificationController{
   constructor(private readonly d:Options){}
   async run(r:Request):Promise<AgyQualificationResult>{
     const blank:AgyQualificationResult={state:'qualification_required',productionReady:false,observation:'none',stopped:'not_started',reason:'unreviewed_image'};
-    if(!/^[a-f0-9]{64}$/.test(r.imageId)||r.stage!=='selftest'&&r.stage!=='login'||!this.d.authority.reviewedImage(r.imageId)||
-      nativeAuthMountTarget(r.volume)!=='/home/kith/native-auth'||r.volume.providerId!==(r.stage==='selftest'?'agy-qualification-probe':'agy'))return blank;
+    if(!/^[a-f0-9]{64}$/.test(r.imageId)||!['selftest','authorization_metadata','login'].includes(r.stage)||!this.d.authority.reviewedImage(r.imageId)||
+      nativeAuthMountTarget(r.volume)!=='/home/kith/native-auth'||r.volume.providerId!==(r.stage==='login'?'agy':'agy-qualification-probe'))return blank;
     if(r.stage==='login'&&(!r.ownerCode||!await this.d.authority.authorizeLogin(r.imageId,r.volume)))return {...blank,reason:'owner_authorization_required'};
-    const control=new AbortController(),signal=AbortSignal.any([r.signal,control.signal,AbortSignal.timeout(r.stage==='selftest'?60000:900000)]);
+    const control=new AbortController(),signal=AbortSignal.any([r.signal,control.signal,AbortSignal.timeout(r.stage==='login'?900000:60000)]);
     signal.throwIfAborted();
     const id=randomUUID(),owner={id,taskId:'qualification:'+id,leaseToken:id},cli=this.d.cli;
     // Reuse the verified container admission and durable cleanup path, but only the two fixed setup modes.
     const setupCli:GoalAcpDockerCli={
-      command:cli.command.bind(cli),daemon:cli.daemon.bind(cli),checkImage:cli.checkImage.bind(cli),checkAuthVolume:cli.checkAuthVolume.bind(cli),
-      create:(name,resource,image,attempt,volume)=>{signal.throwIfAborted();return cli.create(name,resource,image,attempt,volume,r.stage);},
+      command:cli.command.bind(cli),daemon:async()=>{const daemon=await cli.daemon();
+        if(this.d.authority.reviewedDaemon&&!this.d.authority.reviewedDaemon(daemon))throw Error('Qualification daemon not reviewed');return daemon;},checkImage:cli.checkImage.bind(cli),checkAuthVolume:cli.checkAuthVolume.bind(cli),
+      create:(name,resource,image,attempt,volume)=>{signal.throwIfAborted();return cli.create(name,resource,image,attempt,volume,r.stage==='selftest'?'selftest':'login');},
       find:cli.find.bind(cli),owned:cli.owned.bind(cli),absent:cli.absent.bind(cli),attach:(container,stop)=>{signal.throwIfAborted();return cli.attach(container,stop);},
     };
     const sandbox=new GoalAcpDockerSandbox(this.d.resources,setupCli,this.d.now??Date.now);
     const egress=new GoalNativeEgress(AGY_LOGIN_HOSTS,undefined,undefined,r.proxyUrl);
-    let transport:AcpProcessTransport|undefined,observation:AgyQualificationResult['observation']='none',stopped:AgyQualificationResult['stopped']='not_started';
+    let transport:AcpProcessTransport|undefined,metadataDigest:string|undefined,observation:AgyQualificationResult['observation']='none',stopped:AgyQualificationResult['stopped']='not_started';
     const abort=()=>{void transport?.stop().catch(()=>{});};
     signal.addEventListener('abort',abort,{once:true});
     try{
@@ -60,7 +64,7 @@ export class GoalAgyQualificationController{
         mcp:async()=>{throw Error('Qualification MCP denied');},tunnel:(host,port,s)=>r.stage==='login'?egress.open(host,port,AbortSignal.any([signal,s])):Promise.reject(Error('Protocol preflight has no network'))},
         false,{volume:r.volume,requiredMode:'qualification-only'}).open({lane:'task',taskId:owner.taskId,cwd:'/work',mcpServers:[],signal,onPermission:async()=>({outcome:'cancelled',reason:'Qualification has no tools'})});
       signal.throwIfAborted();
-      observation=await this.observe(transport,r,signal);
+      observation=await this.observe(transport,r,signal,digest=>{metadataDigest=digest;});
     }catch{}
     finally{
       control.abort();
@@ -71,9 +75,9 @@ export class GoalAgyQualificationController{
       }catch{stopped='unverified';}
     }
     if(stopped!=='confirmed')return {...blank,stopped,reason:stopped==='unverified'?'physical_stop_unverified':r.stage==='login'?'login_unverified':'protocol_unverified'};
-    return {...blank,observation,stopped,reason:observation==='none'?r.stage==='login'?'login_unverified':'protocol_unverified':'qualification_incomplete'};
+    return {...blank,observation,stopped,...(metadataDigest&&observation==='authorization_metadata_observed'?{authorizationMetadataDigest:metadataDigest}:{}),reason:observation==='none'?r.stage==='login'?'login_unverified':'protocol_unverified':'qualification_incomplete'};
   }
-  private async observe(transport:AcpProcessTransport,r:Request,signal:AbortSignal):Promise<AgyQualificationResult['observation']>{
+  private async observe(transport:AcpProcessTransport,r:Request,signal:AbortSignal,metadata:(digest:string)=>void):Promise<AgyQualificationResult['observation']>{
     const reader=transport.readable.getReader(),decoder=new TextDecoder(),encoder=new TextEncoder();
     let buffer='',used=0,urlSeen=false;
     try{
@@ -91,6 +95,11 @@ export class GoalAgyQualificationController{
           if(event.kind==='protocol')return r.stage==='selftest'&&!buffer.trim()?'protocol_preflight_passed_auth_required':'none';
           if(event.kind==='login_status')return r.stage==='login'&&!buffer.trim()?'local_auth_present':'none';
           if(event.kind==='authorization_url'){
+            if(r.stage==='authorization_metadata'){
+              const digest=agyAuthorizationMetadataDigest(event.url);
+              if(!digest||buffer.trim())return 'none';
+              metadata(digest);return 'authorization_metadata_observed';
+            }
             if(r.stage!=='login'||urlSeen||!r.ownerCode||!this.d.authority.reviewAuthorizationUrl(event.url,r.imageId))return 'none';
             urlSeen=true;
             signal.throwIfAborted();
