@@ -1,3 +1,4 @@
+import {nativeAdapterLabel,nativeStatusMarkup} from './model-native-status.js';
 import {scheduleText,renderGrowth,bindMemory} from './goal-user-panels.js';
 import {renderOffice} from './goal-app-work.js';
 import {initGoalSettings} from './goal-app-settings.js';
@@ -92,13 +93,13 @@ window.addEventListener('unhandledrejection',e=>{message(e.reason?.message||'操
 function render(){
   if(!snapshot)return;
   const chat=snapshot.models?.chat,task=snapshot.models?.task;
-  const issue=chat?.blocked||task?.blocked||snapshot.memory?.blocked||chat?.configured===false||task?.configured===false;
+  const issue=chat?.blocked||task?.blocked||snapshot.memory?.blocked||chat?.configured===false||task?.configured===false||!!chat?.native||!!task?.native;
   $('status').textContent=snapshot.stopped?'调度已急停':issue?'有条件待核实':'已就绪';
   $('status-dot').classList.toggle('busy',!!issue||snapshot.stopped);
   $('engine-label').textContent=chat?.label||'对话与后台模型';
   $('btn-composer-engine').textContent=chat?.label||'配置模型';
   $('chat-active-label').textContent=(snapshot.runs??[]).filter(r=>['active','verifying'].includes(r.state)).length+' 项后台执行';
-  const chatProblem=chat&&!chat.configured?'尚未完成对话模型配置':chat?.blocked?'对话模型或执行环境待恢复':null;
+  const chatProblem=chat?.native?(chat.native.adapter!=='configured'?nativeAdapterLabel(chat)+' · 原连接记录已保留':chat.blocked?chat.status||'执行环境待恢复':'当前隔离、登录和模型仍待核实'):chat&&!chat.configured?'尚未完成对话模型配置':chat?.blocked?'对话模型或执行环境待恢复':null;
   $('chat-health').hidden=!chatProblem;
   if(chatProblem)$('chat-health').innerHTML='<div class="auth-banner-text"><strong>'+ICONS.alert+' '+esc(chatProblem)+'</strong></div><button type="button" class="btn btn-sm" data-settings-open="engines">模型与连接</button>';
   $('emergency').textContent=snapshot.stopped?'恢复自动运行':'全部急停';
@@ -126,7 +127,7 @@ function render(){
   <details><summary>执行步骤与实际回执</summary>${r.tasks.map(t=>`<div class="meta"><strong>${esc(t.title)}</strong> ${chip(t.state)} ${esc(blockers[t.blocker]??'')}${(t.incidents??[]).map(i=>'<p class="meta">问题记录：'+esc(i.suspectedLayer)+' · '+esc(i.state)+' · '+esc(i.evidence.code)+'</p>').join('')}${(t.artifacts??[]).map(a=>'<p><a target="_blank" rel="noopener" href="/api/goal-runtime/browser-artifacts/'+encodeURIComponent(a.id)+'">查看本次截图</a> · '+esc(a.target)+'</p>').join('')}${t.attempts.map(a=>`<p>${esc(a.workerId)} · 第 ${a.number} 次 · ${a.stopped?'执行已停止':'停止未核实'}</p>${a.sandbox?'<p class="meta">隔离后端 '+esc(a.sandbox.ref.backendId)+' · '+esc(a.sandbox.enforcementVerified?'外层执行隔离已核实':'仅登记或隔离待核实')+(a.sandbox.executionStopped&&a.sandbox.state==='active'?' · 执行已证实停止，清理待完成':'')+'</p>':''}${a.observation?`<pre>${esc(a.observation)}</pre>`:''}`).join('')}</div>`).join('')}</details></article>`).join(''):goals.map(g=>`<article class="card"><div class="card-head"><strong>${esc(g.title)}</strong>${chip(g.state)}</div><p>${esc(g.objective)}</p><p class="meta">${esc(scheduleText(g))}</p><div class="meta">${snapshot.runs.filter(r=>r.goalId===g.id).length} 次执行 · ${esc(snapshot.occurrences.find(o=>o.goalId===g.id)?.reason==='goal_provider_unavailable'?'等待模型执行环境恢复':snapshot.occurrences.find(o=>o.goalId===g.id)?.reason==='goal_budget_exhausted'?'目标预算已达上限':snapshot.occurrences.find(o=>o.goalId===g.id)?.reason??'')}</div><div class="actions">${g.state==='active'||g.state==='paused'&&!(g.legacy&&g.requiredCapabilities?.includes('capability.unresolved'))?btn(g.state==='paused'?'恢复目标':'暂停目标',g.state==='paused'?'goal-resume':'goal-pause',g.id,g.revision):''}${g.kind==='recurring'&&g.state==='active'?btn('执行一次','goal-run',g.id):''}${g.kind==='recurring'&&['active','paused'].includes(g.state)&&!(g.triggerSpec??[]).some(t=>t.kind==='event'||t.objective)&&(g.triggerSpec??[]).filter(t=>t.kind!=='manual').length<=1?btn('调整计划','goal-revise',g.id,g.revision):''}${g.state!=='archived'?btn('停止并归档','goal-archive',g.id,g.revision):''}${goalAuthorization(g)}${triggerScopes(g)}${capabilityGaps(g)}${legacyPanel(g)}${occurrenceBudget(g)}</div></article>`).join('');
   if(!$('task-list').innerHTML)$('task-list').innerHTML=tab==='runs'?empty('history','暂无执行记录','当目标被触发后，每次执行与验收证据将在这里展示。'):empty('tasks',tab==='once'?'还没有临时任务':'还没有长期任务',tab==='once'?'把一次性委托交给 Kith，执行完后保留结果。':'交给 Kith 一个持续关注的目标，按计划执行。','<button type="button" class="btn btn-primary" data-new-goal>＋ 新建任务</button>');
   filterTasks();
-  $('model-status').innerHTML=snapshot.models?'<details class="card"><summary>模型与执行环境</summary>'+['chat','task'].map(lane=>{const m=snapshot.models[lane];return '<p class="meta">'+(lane==='chat'?'对话':'任务')+' · '+esc(m.label)+' · '+esc(m.status)+'</p>'+(m.policyBlocked?'<p class="meta">请恢复原隔离配置，禁止自动降级。</p>':m.blocked&&Number.isFinite(m.retryAt)?'<p class="meta">预计重新探测 '+esc(new Date(m.retryAt).toLocaleString())+'</p>'+btn('重新核实','model-retry',lane):'');}).join('')+(snapshot.sandboxCandidates??[]).map(s=>'<p class="meta">'+esc(s.name)+' '+esc(s.version)+' · '+esc(s.status)+'</p>').join('')+'</details>':'';
+  $('model-status').innerHTML=snapshot.models?'<details class="card"><summary>模型与执行环境</summary>'+['chat','task'].map(lane=>{const m=snapshot.models[lane];return '<p class="meta">'+(lane==='chat'?'对话':'任务')+' · '+esc(m.label)+' · '+esc(m.status)+'</p>'+(m.native?nativeStatusMarkup(m):'')+(m.policyBlocked?'<p class="meta">请恢复原隔离配置，禁止自动降级。</p>':m.blocked&&(!m.native||m.native.adapter==='configured')&&Number.isFinite(m.retryAt)?'<p class="meta">预计重新探测 '+esc(new Date(m.retryAt).toLocaleString())+'</p>'+btn('重新核实','model-retry',lane):'');}).join('')+(snapshot.sandboxCandidates??[]).map(s=>'<p class="meta">'+esc(s.name)+' '+esc(s.version)+' · '+esc(s.status)+'</p>').join('')+'</details>':'';
   renderOffice(snapshot,esc,chip,btn);
   renderGrowth(snapshot,esc,chip);
 }

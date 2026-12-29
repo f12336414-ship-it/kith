@@ -1,5 +1,6 @@
 import { escapeHtml as esc } from './markdown.js';
 import { renderConnectionForm, renderConnectionList } from './model-connection.js';
+import {isGoalNative,nativeAdapterLabel,nativeAssignmentProblem,nativeCanAssign,nativeStatusMarkup} from './model-native-status.js';
 
 const lanes = { chat: '对话', task: '后台执行' };
 const defaults = { slug: '', title: '全局默认' };
@@ -94,14 +95,16 @@ export async function renderModelSettings(root, ctx, focus) {
       const inherited = slug && !draft.workstreams[slug]?.[lane];
       const before = effective(data, slug, lane);
       const changed = !equal(selected, before) || (slug && !!inherited !== !data.workstreams[slug]?.[lane]);
-      const problem = !target ? '尚未分配' : target.goalSupported===false ? '隔离环境待核实' : needsBrowser(ws, lane) && !target.browser ? '缺少浏览器工具' : '';
+      const native=isGoalNative(target,features);
+      const problem = !target ? '尚未分配' : native ? nativeAssignmentProblem(target,selected?.model) : target.goalSupported===false ? (target.status||'执行配置待核实') : needsBrowser(ws, lane) && !target.browser ? '缺少浏览器工具' : '';
       const title = ws.title + ' · ' + lanes[lane];
       if (changed) changes.push(title + '　' + describe(before) + ' → ' + describe(selected) + (inherited ? '（继承）' : '（指定）'));
-      if (problem && (target?.goalSupported!==false || changed)) invalid.push(title + '　' + problem);
+      if (problem && (native ? changed : target?.goalSupported!==false || changed)) invalid.push(title + '　' + problem);
       return `<button type="button" aria-label="${esc(title + ' ' + describe(selected))}" data-slug="${esc(slug)}" data-lane="${lane}"
         class="model-cell ${inherited ? 'inherited' : ''} ${changed ? 'changed' : ''} ${problem ? 'invalid' : ''}">
         <span class="model-cell-heading"><b>${esc(target?.name || '选择连接')}</b><span>⌄</span></span>
-        <span class="model-caption">${esc(problem || selected?.model || '自动')}${inherited ? ' · 跟随全局' : slug ? ' · 已指定' : ''}</span>
+        ${native?nativeStatusMarkup(target,{choice:selected,compact:true}):`<span class="model-caption">${esc(problem || selected?.model || '自动')}${inherited ? ' · 跟随全局' : slug ? ' · 已指定' : ''}</span>`}
+        ${native&&problem?`<span class="model-caption">${esc(problem)} · 原分配保留</span>`:''}
       </button>`;
     }
     const hidden = rows.filter(inactive).length;
@@ -147,11 +150,12 @@ export async function renderModelSettings(root, ctx, focus) {
       <label class="field">使用连接
         <select id="model-target">
           ${slug ? `<option value="">跟随全局 · ${esc(describe(global))}</option>` : '<option value="" disabled>请选择连接</option>'}
-          ${data.connections.map(c => `<option value="${esc(c.id)}" ${required && !c.browser ? 'disabled' : ''}>${esc(c.name)} · ${c.kind.toUpperCase()}${required && !c.browser ? '（缺少浏览器）' : ''}</option>`).join('')}
+          ${data.connections.map(c => `<option value="${esc(c.id)}" ${required && !c.browser ? 'disabled' : ''}>${esc(c.name)} · ${c.kind.toUpperCase()}${isGoalNative(c,features)?' · '+esc(nativeAdapterLabel(c)):required && !c.browser ? '（缺少浏览器）' : ''}</option>`).join('')}
         </select>
       </label>
       <label class="field">模型<select id="model-id"></select></label>
       <div class="model-caption" role="status"></div>
+      <div data-native-picker></div>
       <div class="model-actions"><span class="model-caption">${slug ? '仅调整这个工位的' + lanes[lane] : '影响所有跟随全局的工位'}</span>
         <button class="btn btn-primary" data-apply>应用到分配表</button></div>
     </div>`;
@@ -159,23 +163,32 @@ export async function renderModelSettings(root, ctx, focus) {
     const model = content.querySelector('#model-id');
     const apply = content.querySelector('[data-apply]');
     const back = () => { picker = undefined; paint(); };
+    const current=()=>find(target.value ? {connectionId:target.value}:global);
+    const updateAvailability=()=>{
+      const item=current(),native=isGoalNative(item,features);
+      const unavailable=!item||item.goalSupported===false||(required&&!item.browser)||(native&&!nativeCanAssign(item,model.value));
+      const message=!item?'请先添加或选择连接':native?(nativeAssignmentProblem(item,model.value)||'所选固定模型来自已保存配置；隔离、登录和实际模型仍待执行核实'):item.goalSupported===false?(item.status||'执行配置待核实，不能作为新分配'):unavailable?'该操作需要浏览器 MCP，请选择支持的连接':[item.status,item.browser?'支持浏览器 MCP':'内置工具','后台并发 '+item.maxTasks].join(' · ');
+      content.querySelector('[role=status]').textContent=message;
+      content.querySelector('[data-native-picker]').innerHTML=native?nativeStatusMarkup(item,{choice:{model:model.value}}):'';
+      apply.disabled=unavailable||(!target.value&&!slug);
+    };
     const sync = () => {
       const item = find(target.value ? { connectionId: target.value } : global);
-      const unavailable = !item || item.goalSupported===false || (required && !item.browser);
+      const native=isGoalNative(item,features);
       model.parentElement.hidden = !target.value;
       const ids = item ? [...(item.kind === 'acp' ? [''] : []), ...item.models] : [];
-      model.innerHTML = ids.map(id => `<option value="${esc(id)}">${esc(id || '自动 · 客户端默认')}</option>`).join('');
-      if (target.value === selected?.connectionId && ids.includes(selected.model)) model.value = selected.model;
-      const message = !item ? '请先添加或选择连接' : item.goalSupported===false ? '隔离执行环境尚未核实，不能作为新分配' : unavailable ? '该操作需要浏览器 MCP，请选择支持的 ACP 连接'
-        : [item.status, item.browser ? '支持浏览器 MCP' : '内置工具', '后台并发 ' + item.maxTasks].join(' · ');
-      content.querySelector('[role=status]').textContent = message;
-      apply.disabled = unavailable || (!target.value && !slug);
+      model.innerHTML = ids.map(id => `<option value="${esc(id)}" ${native&&!id?'disabled':''}>${esc(id || (native?'请选择固定模型（原自动配置不能执行）':'自动 · 客户端默认'))}</option>`).join('');
+      if(native)model.value=target.value===selected?.connectionId&&ids.includes(selected.model)?selected.model:'';
+      else if (target.value === selected?.connectionId && ids.includes(selected.model)) model.value = selected.model;
+      updateAvailability();
     };
     target.value = selected?.connectionId || '';
     target.onchange = sync;
+    model.onchange=updateAvailability;
     sync();
     content.querySelector('[data-back]').onclick = back;
     apply.onclick = () => {
+      if(apply.disabled)return;
       const pair = slug ? (draft.workstreams[slug] ??= {}) : draft.defaults;
       if (target.value) pair[lane] = { connectionId: target.value, model: model.value };
       else delete pair[lane];

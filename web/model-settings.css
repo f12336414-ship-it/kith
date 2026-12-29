@@ -115,3 +115,17 @@
 .quota-money span { color: var(--text-muted); font-size: 12px; }
 .quota-cool { font-size: 12px; color: var(--warn); font-weight: 550; }
 @container (max-width: 480px) { .quota-row { grid-template-columns: 68px minmax(60px, 1fr) 36px; } .quota-reset { grid-column: 1 / -1; } }
+
+/* Separate saved identity, adapter qualification, login and model facts.
+   All four stay readable in the model matrix, connection card and mobile view. */
+.model-native-state{display:grid;gap:6px;min-width:0;font-size:12px;color:var(--text-main);line-height:1.48}
+.model-native-row{display:grid;grid-template-columns:68px minmax(0,1fr);gap:8px;align-items:start;overflow-wrap:anywhere}
+.model-native-row>span:first-child{color:var(--text-muted);font-size:11px}
+.model-native-row[data-native-dimension=adapter]>span:last-child{color:var(--warn);font-weight:600}
+.model-native-note{font-size:11px;color:var(--text-muted);overflow-wrap:anywhere}
+.model-native-note[data-native-detail]{border-top:1px solid var(--border);padding-top:7px;color:var(--warn)}
+.model-native-state.is-compact{font-size:11px;gap:4px}
+.model-native-state.is-compact .model-native-row{display:block}
+.model-native-state.is-compact .model-native-row>span:first-child{display:block;font-size:10px}
+.model-native-state.is-compact .model-native-note{font-size:10px}
+[data-native-picker]:empty{display:none}

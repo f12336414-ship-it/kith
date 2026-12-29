@@ -1,3 +1,4 @@
+import {nativeStatusMarkup} from './model-native-status.js';
 import {ICONS} from './icons.js';
 import {escapeHtml as esc} from './markdown.js';
 export function renderGoalEnvironmentPane(pane,settings,features,{api,showToast,withBusyButton,onSettingsApplied,render}){
@@ -12,7 +13,7 @@ export function renderGoalEnvironmentPane(pane,settings,features,{api,showToast,
   void api('/api/goal-runtime').then(result=>{
     const root=pane.querySelector('#goal-env-status');if(!root)return;
     root.innerHTML=['chat','task'].map(lane=>{
-      const item=result.models?.[lane];return '<div class="status-banner '+(item?.configured&&!item.blocked?'ok':'err')+'"><span>'+ICONS.cpu+'</span><div><strong>'+(lane==='chat'?'主对话':'后台执行')+'</strong><div>'+esc(item?.label??'未配置')+' · '+esc(item?.status??'待核实')+'</div></div></div>';
+      const item=result.models?.[lane];return '<div class="status-banner '+(item?.native?(item.blocked||!item.configured?'err':''):(item?.configured&&!item.blocked?'ok':'err'))+'"><span>'+ICONS.cpu+'</span><div><strong>'+(lane==='chat'?'主对话':'后台执行')+'</strong><div>'+esc(item?.label??'未配置')+' · '+esc(item?.status??'待核实')+'</div>'+(item?.native?nativeStatusMarkup(item):'')+'</div></div>';
     }).join('')+(result.sandboxCandidates??[]).map(item=>'<div class="field-hint">'+esc(item.name)+' '+esc(item.version)+' · '+esc(item.status)+'</div>').join('');
   }).catch(error=>{const el=pane.querySelector('#goal-env-status');if(el)el.textContent='无法核实执行环境：'+error.message;});
   pane.querySelector('#goal-memory-config').addEventListener('submit',e=>{

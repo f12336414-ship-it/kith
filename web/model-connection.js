@@ -1,4 +1,5 @@
 import { escapeHtml as esc } from './markdown.js';
+import {isGoalNative,nativeAdapterLabel,nativeStatusMarkup} from './model-native-status.js';
 
 const providers = { google: 'Google', openai: 'OpenAI', anthropic: 'Anthropic', 'openai-compatible': 'OpenAI 兼容 / 本地服务' };
 const option = (id, name, current) => `<option value="${esc(id)}" ${id === current ? 'selected' : ''}>${esc(name)}</option>`;
@@ -69,18 +70,19 @@ export function renderConnectionList(root, ctx) {
   const { api, data, send, uses, refresh, openForm, addedId, assign, withBusyButton } = ctx;
   const { connections, clients, revision } = data;
   function row(c) {
-    const usage = uses(c.id);
+    const usage = uses(c.id), goalNative=isGoalNative(c,ctx.features);
     const busy = c.active.length;
-    const caption = [identity(c, clients), c.browser ? '浏览器 MCP' : c.kind === 'api' ? '仅内置工具' : '无浏览器', '并发 ' + c.maxTasks];
-    const detail = c.models.join('、') || '客户端自动选择';
+    const caption = goalNative?[clients.find(p=>p.id===c.acp.preset)?.name||'原生 ACP','历史连接记录保留','历史配置并发 '+c.maxTasks]:[identity(c, clients), c.browser ? '浏览器 MCP' : c.kind === 'api' ? '仅内置工具' : '无浏览器', '并发 ' + c.maxTasks];
+    const detail = c.models.join('、') || (goalNative?'尚无固定模型记录':'客户端自动选择');
     return `<article class="model-panel" data-id="${esc(c.id)}">
       <div class="model-actions"><strong>${esc(c.name)}</strong>
-        <span class="badge-pill ${c.status === '已验证' ? 'badge-ok' : 'badge-warn'}">${esc(c.status)}</span>
-        <span class="model-caption">${c.verifiedAt ? esc(new Date(c.verifiedAt).toLocaleString()) : ''}</span>
+        ${goalNative?`<span class="badge-pill badge-warn">${esc(nativeAdapterLabel(c))}</span>`:`<span class="badge-pill ${c.status === '已验证' ? 'badge-ok' : 'badge-warn'}">${esc(c.status)}</span>
+        <span class="model-caption">${c.verifiedAt ? esc(new Date(c.verifiedAt).toLocaleString()) : ''}</span>`}
       </div>
       <div class="model-caption">${esc(caption.join(' · '))}</div>
+      ${goalNative?nativeStatusMarkup(c,{history:true}):''}
       <div class="model-quota" data-quota>${renderQuotaHtml(c, c.quota, !c.quota)}</div>
-      <details><summary>${c.models.length ? '模型 ' + c.models.length + ' 个' : '自动选择模型'} · 分配 ${usage.length} 项 · 未结束任务 ${busy}</summary>
+      <details><summary>${c.models.length ? '模型 ' + c.models.length + ' 个' : goalNative?'无固定模型记录':'自动选择模型'} · 分配 ${usage.length} 项 · 未结束任务 ${busy}</summary>
         <p>${esc(detail)}</p>${usage.map(t => `<div>${esc(t)}</div>`).join('')}
         ${c.active.map(t => `<div>${esc(t.scopeId)} · ${esc(t.model || '自动')} · ${esc(t.status)} · ${esc(t.taskId)}</div>`).join('')}
       </details>
@@ -98,7 +100,7 @@ export function renderConnectionList(root, ctx) {
     ${['acp', 'api'].map(kind => {
       const items = connections.filter(c => c.kind === kind);
       return `<div class="model-group"><b>${kind === 'acp' ? 'ACP 客户端' : '直连 API'} · ${items.length}</b>
-        ${items.length ? items.map(row).join('') : `<div class="model-caption">${kind === 'acp' ? (ctx.features?.oauth===false?'历史 ACP 连接保留；新原生执行连接须先核实安全环境。':'可添加已登录的客户端或新账号') : '支持官方接口、兼容网关与本地模型'}</div>`}</div>`;
+        ${items.length ? items.map(row).join('') : `<div class="model-caption">${kind === 'acp' ? (ctx.features?.oauth===false?'原生 ACP 接入需要适配资格、隔离和账号核实；历史连接记录不需要重新绑定。':'可添加已登录的客户端或新账号') : '支持官方接口、兼容网关与本地模型'}</div>`}</div>`;
     }).join('')}`;
   root.querySelector('[data-now]')?.addEventListener('click', assign);
   root.querySelector('[data-later]')?.addEventListener('click', e => e.currentTarget.parentElement.remove());
@@ -131,7 +133,7 @@ export function renderConnectionList(root, ctx) {
         if (box) box.innerHTML = `<div class="model-caption">${esc(err.message || '额度刷新失败')}</div>`;
       }
     });
-    if(ctx.features?.oauth===false&&c.kind==='acp'){card.querySelector('[data-test]').disabled=true;card.querySelector('[data-test]').title='历史 ACP 连接保留，尚无已核实原生执行环境';}
+    if(isGoalNative(c,ctx.features)){const check=card.querySelector('[data-test]');check.disabled=true;check.textContent='验证暂不可用';check.title=c.native?.detail||'当前隔离适配、登录与模型尚未核实，原连接记录保留。';}
     card.querySelector('[data-test]').onclick = () => openForm(c);
     card.querySelector('[data-edit]').onclick = () => edit(false);
     card.querySelector('[data-remove]').onclick = () => edit(true);
@@ -180,7 +182,7 @@ export function renderConnectionForm(root, ctx, existing) {
     </form>
   </div>`;
   const get = sel => root.querySelector(sel);
-  if(ctx.features?.oauth===false){const acp=root.querySelector('[data-kind=acp]');if(acp){acp.disabled=true;acp.title='原生 ACP 沙箱尚未核实，历史连接保留';}}
+  if(ctx.features?.oauth===false){const acp=root.querySelector('[data-kind=acp]');if(acp){acp.disabled=true;acp.title='原生 ACP 新连接尚未开放核实流程；原连接记录保留，无需重新绑定';}}
   const form = get('form'), fields = get('[data-fields]'), result = get('[data-result]'), save = get('[data-save]');
   const value = name => form.elements.namedItem(name)?.value.trim() || '';
   let kind, flow, version = 0, token;
