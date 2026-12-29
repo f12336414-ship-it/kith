@@ -1,5 +1,21 @@
 allowed_approval_policies = ["on-request"]
 allowed_approvals_reviewers = ["user"]
-allowed_permission_profiles = ["kith_native"]
+allowed_login_methods = ["chatgpt"]
+allowed_web_search_modes = ["disabled"]
+allow_browser_and_computer_use = false
+allow_remote_control = false
+cli_auth_credentials_store = "file"
+default_permissions = "kith_native"
+[allowed_permission_profiles]
+kith_native = true
 [permissions.filesystem]
 deny_read = ["/home/kith/codex/auth.json", "/home/kith/codex/.kith-isolation-canary"]
+[permissions.kith_native.filesystem]
+":root" = "deny"
+":minimal" = "read"
+"/work" = "write"
+"/home/kith/codex" = "deny"
+"/proc" = "deny"
+"/sys" = "deny"
+[permissions.kith_native.network]
+enabled = false
