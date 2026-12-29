@@ -39,7 +39,7 @@ export function bindGoalTool(tool:GoalManagedAdapterTool,attempt:GoalAttempt,tas
         return {status:proof.state,result:text,receipt:proof.evidenceRef};
       }
       if(!active())return {status:'denied',reason:'scope_ended'};
-      const ref=h.read({attemptId:attempt.id,capability:classified.operation.capability,bindingId:tool.binding.id,bindingVersion:tool.binding.version,target:classified.operation.target,result:text});
+      const ref=h.read({attemptId:attempt.id,capability:classified.operation.capability,bindingId:tool.binding.id,bindingVersion:tool.binding.version,target:classified.operation.target,result:text,argumentDigest:classified.operation.argumentDigest,risk:classified.operation.risk,at:h.now()});
       return ref?{status:'completed',result:text,receipt:ref}:{status:'denied',reason:'read_receipt_fenced'};
     }catch(e){
       try{if(!signal.aborted)h.incident?.({attemptId:attempt.id,taskId:attempt.taskId,layer:'mcp',code:'managed_adapter_invocation_failed',detail:e instanceof Error?e.message:String(e),binding:tool.binding,at:h.now()});}catch{}

@@ -9,6 +9,7 @@ export interface GoalPreparedExecution{
   tools:readonly GoalModelTool[];
   inputContext:string;
   stop():Promise<{confirmed:boolean;evidence:string}>;
+  checkpoint?():readonly string[];
   recordTurn(prompt:string,text:string):void;
 }
 interface Options{
@@ -40,7 +41,7 @@ export class GoalExecutionSupervisor{
         const proof=await prep.stop();
         stopped=proof.confirmed;
         if(!stopped)incident('execution_stop_unverified',proof.evidence);
-        if(stopped&&('collaboration' in pending?port.suspendCollaboration?.(a.id,a.leaseToken,pending.collaboration,proof.evidence,now()):pending.scope?port.suspendScope?.(a.id,a.leaseToken,pending.id,t.objective,proof.evidence,now()):port.suspendApproval(a.id,a.leaseToken,pending.id,t.objective,[],proof.evidence,now())))return;
+        if(stopped&&('collaboration' in pending?port.suspendCollaboration?.(a.id,a.leaseToken,pending.collaboration,proof.evidence,now()):pending.scope?port.suspendScope?.(a.id,a.leaseToken,pending.id,t.objective,proof.evidence,now()):port.suspendApproval(a.id,a.leaseToken,pending.id,t.objective,prep.checkpoint?.()??[],proof.evidence,now())))return;
         interrupt();
         if(stopped)port.confirmStopped(a.id,proof.evidence,now());
         return;

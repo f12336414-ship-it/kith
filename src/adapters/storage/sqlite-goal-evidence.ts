@@ -6,13 +6,23 @@ export class SqliteGoalEvidence{
   constructor(private readonly db:DatabaseSync,private readonly sanitize:(text:string)=>string){
     db.exec(`CREATE TABLE IF NOT EXISTS goal_read_receipts(id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),capability TEXT NOT NULL,binding_id TEXT NOT NULL,binding_version TEXT NOT NULL,target TEXT NOT NULL,result_text TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS goal_session_turns(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),user_text TEXT NOT NULL,answer_text TEXT NOT NULL,model_json TEXT NOT NULL,created_at INTEGER NOT NULL);`);
+    for(const [name,type] of [['argument_digest','TEXT'],['risk','TEXT'],['observed_at','INTEGER']])if(!db.prepare('PRAGMA table_info(goal_read_receipts)').all().some(r=>r.name===name))db.exec('ALTER TABLE goal_read_receipts ADD COLUMN '+name+' '+type);
   }
   recordRead(r:GoalReadReceipt){
     const a=getAttempt(this.db,r.attemptId),t=a?getTask(this.db,a.taskId):null;
     if(!a||!t||a.state!=='running'||!t.capabilities.includes(r.capability)||!r.result.trim()||r.result.length>60000)return null;
     const id=randomUUID();
-    this.db.prepare('INSERT INTO goal_read_receipts VALUES(?,?,?,?,?,?,?)').run(id,r.attemptId,r.capability,r.bindingId,r.bindingVersion,r.target,this.sanitize(r.result));
+    this.db.prepare('INSERT INTO goal_read_receipts(id,attempt_id,capability,binding_id,binding_version,target,result_text,argument_digest,risk,observed_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,r.attemptId,r.capability,r.bindingId,r.bindingVersion,r.target,this.sanitize(r.result),r.argumentDigest??null,r.risk??null,r.at??null);
     return id;
+  }
+  priorReads(taskId:string,beforeAttempt:number,limit=12){
+    return this.db.prepare(`SELECT r.*,a.number,a.started_at FROM goal_read_receipts r JOIN goal_attempts a ON a.id=r.attempt_id
+      WHERE a.task_id=? AND a.number<? AND a.stop_evidence IS NOT NULL AND r.argument_digest IS NOT NULL AND r.risk IS NOT NULL ORDER BY r.rowid DESC LIMIT ?`).all(taskId,beforeAttempt,Math.max(1,Math.min(24,limit))).map(r=>({id:String(r.id),attempt:Number(r.number),capability:String(r.capability),bindingId:String(r.binding_id),bindingVersion:String(r.binding_version),target:String(r.target),argumentDigest:String(r.argument_digest),risk:String(r.risk),observedAt:Number(r.observed_at??r.started_at),content:String(r.result_text)}));
+  }
+  completedRefs(attemptId:string){
+    const reads=this.db.prepare('SELECT id FROM goal_read_receipts WHERE attempt_id=? ORDER BY rowid LIMIT 16').all(attemptId).map(r=>'read:'+String(r.id));
+    const actions=this.db.prepare("SELECT action_id FROM goal_action_attempts WHERE attempt_id=? AND state='confirmed' ORDER BY rowid LIMIT 16").all(attemptId).map(r=>'action:'+String(r.action_id));
+    return [...reads,...actions];
   }
   recordTurn(taskId:string,attemptId:string,user:string,answer:string,pin:unknown,now:number){
     const a=getAttempt(this.db,attemptId);
