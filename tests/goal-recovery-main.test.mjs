@@ -9,7 +9,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {WebSessions} from '../dist/adapters/channels/web-sessions.js';
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn,ms=20000){const end=Date.now()+ms;while(Date.now()<end){const v=await fn();if(v)return v;await wait(50);}throw Error('fixture timeout');}
-test('reconstructed actual Main uses one Goal scheduler, real API streaming/artifact DAG, verifies, restarts and provisions temporary Worker',{timeout:70000},async t=>{
+for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])test('reconstructed actual Main '+mode+' uses one Goal scheduler, artifact DAG, verifies, restarts and provisions temporary Worker',{timeout:90000},async t=>{
   const root=mkdtempSync(join(tmpdir(),'kith-recovery-main-')),workspace=join(root,'work'),home=join(root,'home');
   mkdirSync(join(workspace,'config'),{recursive:true});mkdirSync(home);
   const seen=[];
@@ -29,6 +29,7 @@ test('reconstructed actual Main uses one Goal scheduler, real API streaming/arti
     }else if(prompt.includes('Return strict JSON'))answer=JSON.stringify({answer:'42',artifacts:{value:'synthetic upstream 42'}});
     else answer='final 42';
     const base={id:'fixture-'+seen.length,object:'chat.completion.chunk',created:1,model:'fixture'};
+    if(body.stream===false){res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({...base,object:'chat.completion',choices:[{index:0,message:{role:'assistant',content:answer},finish_reason:'stop'}],usage:{prompt_tokens:10,completion_tokens:4,total_tokens:14}}));return;}
     res.writeHead(200,{'content-type':'text/event-stream'});
     res.write('data: '+JSON.stringify({...base,choices:[{index:0,delta:{role:'assistant',content:answer},finish_reason:null}]})+'\n\n');
     res.end('data: '+JSON.stringify({...base,choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:10,completion_tokens:4,total_tokens:14}})+'\n\ndata: [DONE]\n\n');
@@ -42,6 +43,7 @@ test('reconstructed actual Main uses one Goal scheduler, real API streaming/arti
   async function start(explicit){
     logs='';const env={...process.env,HOME:home,KITH_WORKSPACE_DIR:workspace,KITH_PORT:'0'};
     if(explicit)env.KITH_RUNTIME_MODE='goal';else delete env.KITH_RUNTIME_MODE;
+    if(mode==='acp')env.KITH_GOAL_ACP_IMAGE_ID=process.env.KITH_GOAL_OPENCODE_IMAGE;else delete env.KITH_GOAL_ACP_IMAGE_ID;
     child=spawn(process.execPath,['dist/main.js'],{env,stdio:['ignore','pipe','pipe']});
     child.stdout.on('data',c=>logs+=c);child.stderr.on('data',c=>logs+=c);
     return until(()=>{if(child.exitCode!==null)throw Error(logs);return /Goal runtime ready on (http:\/\/127\.0\.0\.1:\d+)/.exec(logs)?.[1];},10000);
@@ -62,7 +64,8 @@ test('reconstructed actual Main uses one Goal scheduler, real API streaming/arti
   const first=await create('first');
   let view;try{await until(async()=>{view=await request('').then(r=>r.json());return view.runs.find(r=>r.goalId===first)?.state==='succeeded';});}catch(e){throw Error(JSON.stringify({logs,view,calls:seen.map(s=>s.prompt.slice(0,120))}));}
   assert.ok(seen.some(x=>x.prompt.includes('Declared upstream evidence')&&x.prompt.includes('synthetic upstream 42')));
-  assert.ok(seen.every(x=>!x.body.tools?.length));
+  if(mode==='api')assert.ok(seen.every(x=>!x.body.tools?.length));
+  else assert.ok(seen.some(x=>x.body.stream===false));
   if(process.env.KITH_MAIN_BROWSER==='1'){
     const {chromium}=await import(process.env.KITH_PLAYWRIGHT_MODULE);
     const browser=await chromium.launch({executablePath:process.env.KITH_TEST_CHROMIUM,headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-gpu']});
@@ -87,6 +90,7 @@ test('reconstructed actual Main uses one Goal scheduler, real API streaming/arti
   const db=new DatabaseSync(join(workspace,'kith.db'),{readOnly:true});
   assert.equal(db.prepare("SELECT COUNT(*) n FROM goal_artifacts WHERE state='accepted'").get().n,1);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM goal_execution_resources WHERE execution_state<>'stopped'").get().n,0);
+  if(mode==='acp')assert.equal(db.prepare("SELECT COUNT(*) n FROM goal_acp_resources WHERE cleaned=1").get().n,2);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name='tasks'").get().n,0);db.close();
   await stop();
   const prior=seen.length;base=await start(false);

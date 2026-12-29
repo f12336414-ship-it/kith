@@ -10,6 +10,8 @@ export function reduceGoalTask(t:GoalTaskSnapshot,e:GoalTaskEvent):GoalTaskSnaps
   switch(e.type){
     case 'dependencies_ready':if(t.state==='waiting'&&t.blocker==='dependencies')return next(t,'ready');break;
     case 'dependency_failed':if(t.state==='waiting'&&t.blocker==='dependencies')return next(t,'cancelled');break;
+    case 'budget_blocked':if(t.state==='ready')return next(t,'waiting','budget');break;
+    case 'budget_extended':if(t.state==='waiting'&&t.blocker==='budget')return next(t,'ready');break;
     case 'claimed':if(t.state==='ready'&&t.failedAttempts<t.maxAttempts&&t.attemptCount<12)return next(t,'running',null,{attemptCount:t.attemptCount+1});break;
     case 'observed':if(t.state==='running')return next(t,'verifying');break;
     case 'interrupted':if(t.state==='running'||t.state==='verifying')return next(t,'waiting','execution_stopping');break;

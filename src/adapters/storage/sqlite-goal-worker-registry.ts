@@ -52,7 +52,8 @@ export class SqliteGoalWorkerRegistry{
     if(r.connection_version!==w.modelPin.version||Number(r.capacity)<1)return false;
     const n=Number(this.db.prepare(`SELECT COUNT(*) n FROM goal_attempts a JOIN goal_worker_versions v ON v.worker_id=a.worker_id AND v.revision=a.worker_revision
       WHERE a.stop_evidence IS NULL AND json_extract(v.profile_json,'$.modelPin.connectionId')=?`).get(w.modelPin.connectionId)!.n);
-    return n<Number(r.capacity);
+    const aux=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_aux_model_slots'").get()?Number(this.db.prepare('SELECT count(*) n FROM goal_aux_model_slots WHERE connection_id=?').get(w.modelPin.connectionId)!.n):0;
+    return n+aux<Number(r.capacity);
   }
   select(t:GoalTaskSnapshot,now:number):GoalWorkerRegistration|null{
     if(this.occupied()>=this.limits.activeSlots)return null;

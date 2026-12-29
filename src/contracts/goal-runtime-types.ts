@@ -1,3 +1,4 @@
+import type {GoalBudgetPolicy} from './goal-budget.js';
 import type {GoalWorkerRegistration} from './goal-capability-types.js';
 export type GoalKind='once'|'recurring';
 export type GoalState='active'|'paused'|'completed'|'archived';
@@ -6,7 +7,7 @@ export type GoalRunMode='running'|'paused'|'cancelling';
 export type GoalTaskState='waiting'|'ready'|'running'|'verifying'|'succeeded'|'failed'|'cancelled';
 export type AttemptState='running'|'ended'|'interrupted'|'suspended';
 export type EffectRisk='read_only'|'possible_write';
-export type GoalBlocker='dependencies'|'execution_stopping'|'effect_unverified'|'approval'|'authorization'|null;
+export type GoalBlocker='dependencies'|'execution_stopping'|'effect_unverified'|'approval'|'authorization'|'budget'|null;
 export type GoalTriggerSpec=
   |{id:string;kind:'manual';overlap:'queue'|'skip'}
   |{id:string;kind:'interval';startAt:number;intervalMs:number;overlap:'queue'|'skip'}
@@ -15,7 +16,7 @@ export type GoalTriggerSpec=
 export interface GoalDefinition{
   id:string;kind:GoalKind;title:string;objective:string;acceptance:readonly string[];constraints:readonly string[];
   authorizationRef:string|null;triggerSpec:readonly GoalTriggerSpec[]|null;requiredCapabilities?:readonly string[];
-  maxTasksPerRun?:number;
+  maxTasksPerRun?:number;budget?:GoalBudgetPolicy;
 }
 export interface GoalRecord{definition:GoalDefinition;revision:number;state:GoalState}
 export interface GoalTaskSpec{
@@ -41,6 +42,8 @@ export interface GoalRuntimeEvent{seq:number;at:number;runId:string|null;subject
 export type GoalTaskEvent=
  |{type:'dependencies_ready'}
  |{type:'dependency_failed'}
+ |{type:'budget_blocked'}
+ |{type:'budget_extended'}
  |{type:'claimed'}
  |{type:'observed'}
  |{type:'interrupted'}

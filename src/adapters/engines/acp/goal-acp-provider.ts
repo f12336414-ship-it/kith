@@ -56,6 +56,6 @@ export class GoalAcpProvider implements GoalProviderSession{
       const settled=Promise.allSettled([this.engine?.dispose(),this.model?.stop(),this.mcp?.stop(),this.running]);
       const result=await Promise.race([settled,new Promise<null>(resolve=>setTimeout(()=>resolve(null),15000).unref())]);
       return {confirmed:!!result&&result[0].status==='fulfilled'&&result[1].status==='fulfilled'&&result[2].status==='fulfilled',evidence:result&&result[0].status==='fulfilled'&&result[1].status==='fulfilled'&&result[2].status==='fulfilled'?'acp_container_and_model_calls_stopped':'acp_stop_unverified'};
-    })();
+    })().then(result=>{if(!result.confirmed)this.stopWork=undefined;return result;});
   }
 }

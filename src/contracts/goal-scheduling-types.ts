@@ -11,6 +11,7 @@ export interface GoalSchedulingPort{
   runnableTasks(limit:number):readonly {taskId:string;runId:string}[];
   claimVerification(subject:'task'|'run',now:number,leaseMs:number):GoalVerificationClaim|null;
   settleVerification(claim:GoalVerificationClaim,accepted:boolean,reason:string,now:number):boolean;
+  verificationStatus?(runId:string):readonly {subject:'task'|'run';id:string;state:string;reason:string|null}[];
   wakeVerification(subject:'task'|'run',id:string,now:number):boolean;
 }
 export interface GoalOccurrencePlanInput{occurrence:GoalOccurrence;definition:GoalDefinition;signal:AbortSignal}

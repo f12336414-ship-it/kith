@@ -11,6 +11,8 @@ import {SqliteGoalWorkerRegistry} from './sqlite-goal-worker-registry.js';
 import {SqliteGoalAttempts} from './sqlite-goal-attempts.js';
 import {SqliteGoalAuthority} from './sqlite-goal-authority.js';
 import {SqliteGoalSuspensions} from './sqlite-goal-suspensions.js';
+import {SqliteGoalBudget} from './sqlite-goal-budget.js';
+import type {GoalBudgetPolicy,GoalBudgetScope} from '../../contracts/goal-budget.js';
 import {SqliteGoalArtifacts} from './sqlite-goal-artifacts.js';
 /** New runtime can open only a separate candidate database. Never mount an unaudited existing legacy workspace. */
 export class SqliteGoalKernel implements GoalRuntimePort{
@@ -21,6 +23,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   private readonly authority:SqliteGoalAuthority;
   private readonly suspensions:SqliteGoalSuspensions;
   private readonly artifacts:SqliteGoalArtifacts;
+  readonly budgets:SqliteGoalBudget;
   constructor(private readonly db:DatabaseSync,reducer:GoalTaskReducer,limits={activeSlots:7,temporaryGlobal:4,temporaryPerRun:2}){
     if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('tasks','missions','workstreams')").get())throw Error('Legacy workspace requires audited cutover; no mixed runtime');
     db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
@@ -32,7 +35,8 @@ export class SqliteGoalKernel implements GoalRuntimePort{
     this.plans=new SqliteGoalPlans(db,this.transitions);
     this.registry=new SqliteGoalWorkerRegistry(db,limits);
     this.authority=new SqliteGoalAuthority(db,this.transitions);
-    this.execution=new SqliteGoalAttempts(db,this.transitions,this.registry,(t,n)=>this.authority.scopeValid(t,n));
+    this.budgets=new SqliteGoalBudget(db);
+    this.execution=new SqliteGoalAttempts(db,this.transitions,this.registry,(t,n)=>this.authority.scopeValid(t,n),this.budgets);
     this.suspensions=new SqliteGoalSuspensions(db,this.transitions,this.execution,this.authority);
     this.artifacts=new SqliteGoalArtifacts(db);
   }
@@ -59,6 +63,18 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   reconcileWorkers(n:number){safeTime(n);return this.tx(()=>this.registry.reconcile(n));}
   syncModelCapacity(v:number,c:readonly {connectionId:string;connectionVersion:number;capacity:number}[]){return this.tx(()=>this.registry.syncModelCapacity(v,c));}
   claim(id:string,n:number,m:number){return this.tx(()=>this.isStopped()?null:this.execution.claim(id,n,m));}
+  extendBudget(scope:GoalBudgetScope,expected:number,policy:GoalBudgetPolicy,now:number){
+    return this.tx(()=>{
+      if(!this.budgets.extendInTransaction(scope,expected,policy))return false;
+      this.db.prepare("UPDATE goal_occurrences SET state='queued',reason=NULL WHERE goal_id=? AND goal_revision=? AND trigger_key=? AND state='blocked' AND reason='goal_budget_exhausted'").run(scope.goalId,scope.revision,scope.key);
+      for(const r of this.db.prepare('SELECT id FROM goal_runs WHERE goal_id=? AND goal_revision=? AND trigger_key=?').all(scope.goalId,scope.revision,scope.key)){
+        for(const t of listTasks(this.db,String(r.id)))if(t.state==='waiting'&&t.blocker==='budget')this.transitions.apply(t,{type:'budget_extended'},now);
+        if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='goal_verifications'").get())this.db.prepare("UPDATE goal_verifications SET state='retry_wait',next_at=? WHERE run_id=? AND state='blocked' AND reason='goal_budget_exhausted'").run(now,String(r.id));
+      }
+      return true;
+    });
+  }
+  attemptActive(id:string,token:string,now:number){return !this.isStopped()&&this.execution.active(id,token,now);}
   renew(id:string,l:string,n:number,m:number){return this.tx(()=>this.execution.renew(id,l,n,m));}
   observe(id:string,l:string,t:string,n:number){return this.tx(()=>this.execution.observe(id,l,t,n));}
   interrupt(id:string,l:string,n:number,p=false){return this.tx(()=>this.execution.interrupt(id,l,n,p));}

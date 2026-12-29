@@ -71,5 +71,6 @@ export class SqliteGoalScheduling implements GoalSchedulingPort{
     return this.db.prepare("UPDATE goal_verifications SET state=?,token=NULL,lease_until=NULL,reason=? WHERE subject=? AND subject_id=? AND state='checking' AND token=? AND lease_until>?")
       .run(accepted?'verified':'blocked',reason,c.subject,c.id,c.token,now).changes===1;
   }
+  verificationStatus(runId:string){return this.db.prepare('SELECT subject,subject_id,state,reason FROM goal_verifications WHERE run_id=? ORDER BY subject,subject_id').all(runId).map(r=>({subject:r.subject as 'task'|'run',id:String(r.subject_id),state:String(r.state),reason:r.reason===null?null:String(r.reason)}));}
   wakeVerification(s:'task'|'run',id:string,now:number){return this.db.prepare("UPDATE goal_verifications SET state='retry_wait',next_at=? WHERE subject=? AND subject_id=? AND state='blocked'").run(now,s,id).changes===1;}
 }

@@ -1,4 +1,5 @@
 import type {GoalDefinition,GoalTaskSpec} from '../../contracts/goal-runtime-types.js';
+import {validGoalBudget} from '../../contracts/goal-budget.js';
 const id=/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const cap=/^[a-z][a-z0-9_.-]{0,127}$/;
 const text=(s:unknown,max=6000):s is string=>typeof s==='string'&&!!s.trim()&&s.length<=max;
@@ -7,7 +8,7 @@ export function validateGoal(g:GoalDefinition){
   if(!g||!id.test(g.id)||!['once','recurring'].includes(g.kind)||!text(g.title,200)||!text(g.objective)||
     !list(g.acceptance,16,x=>text(x,1000))||!g.acceptance.length||!list(g.constraints,32,x=>text(x,1000))||
     g.authorizationRef!==null&&!text(g.authorizationRef,256)||g.requiredCapabilities&&!list(g.requiredCapabilities,32,x=>cap.test(x))||
-    g.maxTasksPerRun!==undefined&&(!Number.isSafeInteger(g.maxTasksPerRun)||g.maxTasksPerRun<1||g.maxTasksPerRun>64))throw Error('Invalid Goal definition');
+    g.budget!==undefined&&!validGoalBudget(g.budget)||g.maxTasksPerRun!==undefined&&(!Number.isSafeInteger(g.maxTasksPerRun)||g.maxTasksPerRun<1||g.maxTasksPerRun>64))throw Error('Invalid Goal definition');
   if(g.kind==='once'&&g.triggerSpec!==null||g.kind==='recurring'&&(!g.triggerSpec?.length||g.triggerSpec.length>16))throw Error('Invalid trigger lifecycle');
   const keys=new Set<string>();
   for(const t of g.triggerSpec??[]){

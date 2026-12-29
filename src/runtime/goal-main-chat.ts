@@ -7,7 +7,7 @@ import {validateGoal} from '../domain/goals/goal-plan.js';
 import {createHash} from 'node:crypto';
 interface Options{
   chat:GoalChatPort;port:GoalRuntimePort;model():GoalProviderSession;createGoal(g:GoalDefinition):void;
-  knownCapabilities():readonly string[];sanitize(text:string):string;now?:()=>number;
+  canModel?():boolean;knownCapabilities():readonly string[];sanitize(text:string):string;now?:()=>number;
 }
 export class GoalMainChat{
   private timer?:NodeJS.Timeout;
@@ -25,7 +25,7 @@ export class GoalMainChat{
   }
   history(n=100){return this.d.chat.history(n);}
   private kick(){
-    if(this.active||this.stopController.signal.aborted)return;
+    if(this.active||this.stopController.signal.aborted||this.d.canModel&&!this.d.canModel())return;
     const claim=this.d.chat.claim(this.now());
     if(claim)this.active=this.process(claim).finally(()=>{this.active=undefined;});
   }

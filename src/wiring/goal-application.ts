@@ -12,10 +12,12 @@ import {createGoalRuntimeHost} from './goal-runtime-host.js';
 
 export async function startGoalApplication(workspace:string,webDir:string){
   const settings=new SettingsStore(workspace),secrets=new SecretsStore(workspace);
+  const executionImageId=process.env.KITH_GOAL_ACP_IMAGE_ID?.replace(/^sha256:/,'');
+  if(executionImageId&&!/^[a-f0-9]{64}$/.test(executionImageId))throw Error('Invalid reviewed ACP image identity');
   const model=()=>{
     const config=settings.get(),pin=resolveModel(config.models,'task'),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version);
     if(!target||target.kind!=='api')throw Error('Goal candidate requires reviewed API connection; ACP sandbox pending validation');
-    return {pin,catalogRevision:config.models.revision,capacity:Math.min(7,target.maxTasks)};
+    return {pin,catalogRevision:config.models.revision,capacity:Math.min(7,target.maxTasks),executionImageId};
   };
   const openModel=(pin:ModelPin)=>{
     const config=settings.get(),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version&&c.models.includes(pin.model));
@@ -24,8 +26,19 @@ export async function startGoalApplication(workspace:string,webDir:string){
     if(!key)throw Error('Reviewed API credential missing');
     return new GoalApiModel(pin,{provider:target.provider,model:pin.model,baseUrl:target.baseUrl,temperature:target.temperature,apiKeySecretName:target.secretName},key,local?undefined:config.network.proxyUrl);
   };
-  const host=createGoalRuntimeHost({workspace,model,openModel,onError:code=>console.warn('[kith] Goal runtime:',code)});
+  const acpConnection=(pin:ModelPin,imageId:string)=>{
+    if(!executionImageId||executionImageId!==imageId)throw Error('ACP image configuration changed');
+    const config=settings.get(),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version&&c.models.includes(pin.model));
+    if(!target||target.kind!=='api'||!['openai','openai-compatible'].includes(target.provider))throw Error('ACP relay requires a pinned OpenAI-compatible API connection');
+    const baseUrl=target.baseUrl??(target.provider==='openai'?'https://api.openai.com/v1':'');
+    if(!baseUrl)throw Error('ACP upstream URL missing');
+    const local=isLocalModelUrl(baseUrl),key=target.secretName?secrets.modelKeys.get(target.secretName):local?'local':undefined;
+    if(!key)throw Error('ACP API credential missing');
+    return {baseUrl,key,proxyUrl:local?undefined:config.network.proxyUrl};
+  };
+  const host=createGoalRuntimeHost({workspace,model,openModel,acpConnection,onError:code=>console.warn('[kith] Goal runtime:',code)});
   const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,chat:host.chat,createGoal:g=>host.kernel.createGoal(g),installRoot:r=>host.authority.installOwnerAuthorization(r),
+    budgetUsage:s=>host.port.budgets.usage(s),extendBudget:(s,v,p,n)=>host.port.extendBudget(s,v,p,n),
     pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
   const web=new WebChannel(webDir,routes,new EventBus(),{port:process.env.KITH_PORT!==undefined?Number(process.env.KITH_PORT):undefined,
     sessions:new WebSessions(workspace),entryPage:'goal-candidate.html',getHealthStatus:()=>({online:true,mode:'goal-candidate'})});

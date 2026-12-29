@@ -1,3 +1,4 @@
+import {WORKER_MODEL_LIMITS} from '../contracts/goal-budget.js';
 import type {GoalClaim} from '../contracts/goal-runtime-types.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
 import type {GoalModelTool,GoalProviderSession} from '../contracts/goal-execution-provider.js';
@@ -26,7 +27,7 @@ export class GoalExecutionSupervisor{
       bounded.throwIfAborted();
       const prompt=[t.objective,'Acceptance: '+JSON.stringify(t.acceptance),prep.inputContext].filter(Boolean).join('\n');
       let result;
-      try{result=await prep.provider.prompt(prompt,prep.tools,{steps:8,outputTokens:4096,toolCalls:24},bounded);}
+      try{result=await prep.provider.prompt(prompt,prep.tools,WORKER_MODEL_LIMITS,bounded);}
       catch(e){if(!pending)throw e;}
       if(pending){
         const proof=await prep.stop();

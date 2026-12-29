@@ -19,7 +19,7 @@ export class SqliteGoalAcpResources implements GoalAcpResourceJournal{
     this.db.exec('BEGIN IMMEDIATE');
     try{
       if(!this.active(a,now)||!/^[a-f0-9]{64}$/.test(imageId)||!daemonId||daemonId.length>128||
-        this.db.prepare("SELECT 1 FROM goal_execution_resources WHERE attempt_id=? AND execution_state='active'").get(a.id)||
+        this.db.prepare("SELECT 1 FROM goal_execution_resources WHERE attempt_id=? AND kind='acp_docker' AND execution_state='active'").get(a.id)||
         Number(this.db.prepare("SELECT count(*) n FROM goal_acp_resources WHERE cleaned=0").get()!.n)>=32||
         Number(this.db.prepare("SELECT count(*) n FROM goal_execution_resources WHERE kind='acp_docker' AND execution_state='active'").get()!.n)>=7){this.db.exec('ROLLBACK');return null;}
       const id=randomUUID(),name='kith-goal-'+id;
@@ -51,5 +51,6 @@ export class SqliteGoalAcpResources implements GoalAcpResourceJournal{
     const r=this.db.prepare('SELECT * FROM goal_acp_resources WHERE id=?').get(id);
     return r?row(r):null;
   }
+  cleanupCandidates(){return this.db.prepare("SELECT a.* FROM goal_acp_resources a JOIN goal_execution_resources r ON r.id=a.id WHERE a.cleaned=0 AND r.execution_state='stopped' ORDER BY a.rowid LIMIT 8").all().map(row);}
   outstanding(){return this.db.prepare('SELECT * FROM goal_acp_resources WHERE cleaned=0 ORDER BY rowid').all().map(row);}
 }
