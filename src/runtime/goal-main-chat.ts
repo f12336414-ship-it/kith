@@ -42,11 +42,17 @@ export class GoalMainChat{
     const message=this.submit(requestId,text);
     if(!message)throw Error('Invalid or conflicting chat request');
     if(!this.d.chat.getReply)throw Error('Chat store does not support reply polling');
+    if(this.d.chat.getRequestState?.(requestId)==='cancelled'){
+      throw Error('Goal main chat reply timed out (request cancelled)');
+    }
     const deadline=Date.now()+Math.max(100,timeoutMs);
     while(Date.now()<deadline){
       if(this.stopController.signal.aborted)throw Error('Goal main chat shutting down');
       const reply=this.d.chat.getReply(requestId);
       if(reply)return {messageId:reply.id,reply:reply.text};
+      if(this.d.chat.getRequestState?.(requestId)==='cancelled'){
+        throw Error('Goal main chat reply timed out (request cancelled)');
+      }
       await new Promise<void>(resolve=>{
         const onAbort=()=>{clearTimeout(timer);resolve();};
         const timer=setTimeout(()=>{
@@ -59,6 +65,9 @@ export class GoalMainChat{
     }
     const lateReply=this.d.chat.getReply(requestId);
     if(lateReply)return {messageId:lateReply.id,reply:lateReply.text};
+    if(this.d.chat.getRequestState?.(requestId)==='cancelled'){
+      throw Error('Goal main chat reply timed out (request cancelled)');
+    }
     const cancelled=this.d.chat.cancelQueued?.(requestId)??false;
     if(cancelled&&this.activeRequestId===requestId)this.abortActive();
     throw Error(cancelled?'Goal main chat reply timed out (request cancelled)':'Goal main chat reply timed out (request still in progress; avoid duplicate retry)');

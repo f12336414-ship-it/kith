@@ -10,6 +10,7 @@ export interface GoalChatPort{
   cancelQueued?(requestId:string):boolean;
   finish(claim:GoalChatClaim,text:string,goalId:string|null,now:number):boolean;
   getReply?(requestId:string):GoalChatMessage|null;
+  getRequestState?(requestId:string):'queued'|'running'|'completed'|'cancelled'|null;
   history(limit:number):readonly GoalChatMessage[];
   recentBefore(messageId:string,limit:number):readonly GoalChatMessage[];
   searchHistory?(query:string,limit:number):readonly GoalChatMessage[];
