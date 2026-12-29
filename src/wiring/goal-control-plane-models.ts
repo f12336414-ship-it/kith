@@ -31,7 +31,7 @@ export function createGoalModelManagement(o:ModelControlOptions){
   };
   const bridge=goalAcpApiBridgeStatus(o.acpApiBridgeConfigured);
   const readActive=()=>o.controlPlaneRead?o.controlPlaneRead.activeModelConnections():activeGoalModelConnections(o.workspace);
-  const isVerified=(imageId:string,volumeProfile:string)=>o.controlPlaneRead?o.controlPlaneRead.nativeExecutionVerified(imageId,volumeProfile):goalNativeExecutionVerified(o.workspace,imageId,volumeProfile);
+  const isVerified=(imageId:string,volumeProfile:string,connectionId?:string)=>o.controlPlaneRead?o.controlPlaneRead.nativeExecutionVerified(imageId,volumeProfile,connectionId):goalNativeExecutionVerified(o.workspace,imageId,volumeProfile,connectionId);
   const service=new ModelService({
     goalAcpApiBridgeConfigured:()=>o.acpApiBridgeConfigured,
     settings:o.settings,keys:o.secrets.modelKeys,oauth,
@@ -54,7 +54,7 @@ export function createGoalModelManagement(o:ModelControlOptions){
       const safeInfo=c.kind==='acp'?{...info,acp:{preset:c.acp.preset,profileId:c.acp.profileId,apiKeyEnv:c.acp.apiKeyEnv}}:{...info,baseUrl:c.baseUrl&&cleanGoalSettingText(c.baseUrl)};
       const rawNative=c.kind==='acp'?o.nativeProviders.connectionStatus(c,config.network.proxyUrl):undefined;
       const prof=c.kind==='acp'&&rawNative?.adapter==='configured'?o.nativeProviders.profile(c,config.network.proxyUrl):null;
-      const native=c.kind==='acp'&&rawNative&&prof&&isVerified(prof.config.imageId,prof.config.volume.profile)?{...rawNative,login:'verified' as const,model:'verified' as const,detail:'已核实原生 '+c.acp.preset.toUpperCase()+' 隔离执行与登录。'}:rawNative;
+      const native=c.kind==='acp'&&rawNative&&prof&&isVerified(prof.config.imageId,prof.config.volume.profile,c.id)?{...rawNative,login:'verified' as const,model:'verified' as const,detail:'已核实原生 '+c.acp.preset.toUpperCase()+' 隔离执行与登录。'}:rawNative;
       const bridgeRequired=c.kind==='api'&&c.requiredTransport==='acp-api';
       const bridgeAvailable=c.kind==='api'&&o.acpApiBridgeConfigured&&isGoalAcpApiProvider(c.provider);
       const supported=c.kind==='api'?safeGoalApiEndpoint(c)&&(!bridgeRequired||bridgeAvailable):native?.adapter==='configured';

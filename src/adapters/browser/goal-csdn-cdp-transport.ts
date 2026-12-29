@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {createHash} from 'node:crypto';
 import {ProxyAgent,fetch as undiciFetch} from 'undici';
 import {proxyDriverOptions} from '../../contracts/configured-proxy.js';
 import type {GoalBrowserContext,GoalBrowserJournal,GoalCsdnWriteProfile} from '../../contracts/goal-browser.js';
@@ -14,11 +15,12 @@ export interface CsdnArticleInput{
 }
 export interface CsdnReplyInput{articleId:string;commentId:string;content:string}
 export interface CsdnEndpoints{editorOrigin?:string;blogOrigin?:string;apiPathHint?:string}
+export interface CsdnBodyProof{length:number;segments:readonly string[];sha256:string}
 export interface CsdnWriteTransport{
   saveDraft(input:CsdnArticleInput,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext):Promise<{articleId:string;url:string}>;
   publishArticle(input:CsdnArticleInput,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext):Promise<{articleId:string;url:string}>;
   replyComment(input:CsdnReplyInput,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext):Promise<{articleId:string;commentId:string}>;
-  verifyArticle(account:string,articleId:string,expectedTitle:string,expectPublished:boolean,signal:AbortSignal,expectedBody?:string):Promise<{confirmed:boolean;url?:string}>;
+  verifyArticle(account:string,articleId:string,expectedTitle:string,expectPublished:boolean,signal:AbortSignal,expectedBody?:string|CsdnBodyProof):Promise<{confirmed:boolean;url?:string}>;
   verifyCommentReply(account:string,articleId:string,parentCommentId:string,expectedSnippet:string,signal:AbortSignal):Promise<{confirmed:boolean;replyId?:string}>;
 }
 
@@ -111,12 +113,51 @@ function normalizeForBodyMatch(raw:string):string{
     .toLowerCase();
 }
 
-/** Extract a normalized non-heading snippet from Markdown/HTML body for read-back verification. */
-export function extractCsdnBodySnippet(rawBody:string):string{
+function normalizeBodySource(rawBody:string):string{
   const lines=rawBody.replace(/\r\n?/g,'\n').split('\n');
   const nonHeading=lines.filter(l=>l.trim()&&!/^\s{0,3}#+\s+/.test(l));
   const source=(nonHeading.length>0?nonHeading:lines).join('\n');
-  return normalizeForBodyMatch(stripHtmlTags(source)).slice(0,32);
+  return normalizeForBodyMatch(stripHtmlTags(source));
+}
+
+/** Extract a normalized non-heading snippet from Markdown/HTML body for read-back verification. */
+export function extractCsdnBodySnippet(rawBody:string):string{
+  return normalizeBodySource(rawBody).slice(0,32);
+}
+
+/** Build ordered multi-anchor body proof covering head, ~25%, ~75%, tail, length and SHA-256. */
+export function buildCsdnBodyProof(rawBody:string):CsdnBodyProof{
+  const normalized=normalizeBodySource(rawBody);
+  const length=normalized.length;
+  const sha256=createHash('sha256').update(normalized).digest('hex');
+  const rawSegments:string[]=[];
+  if(length>0)rawSegments.push(normalized.slice(0,32));
+  if(length>64){
+    const q1=Math.floor(length*0.25);
+    rawSegments.push(normalized.slice(q1,q1+32));
+  }
+  if(length>96){
+    const q3=Math.max(0,Math.floor(length*0.75)-16);
+    rawSegments.push(normalized.slice(q3,q3+32));
+  }
+  if(length>32)rawSegments.push(normalized.slice(length-32));
+  const segments:string[]=[];
+  for(const seg of rawSegments){
+    if(seg&&!segments.includes(seg))segments.push(seg);
+  }
+  return {length,segments,sha256};
+}
+
+async function closeTabConfirmed(browser:CdpSessionClient,targetId:string):Promise<void>{
+  await browser.send('Target.closeTarget',{targetId}).catch(()=>undefined);
+  const deadline=Date.now()+1500;
+  while(Date.now()<deadline){
+    try{
+      const still=(await listTargets(browser)).some(t=>t.targetId===targetId);
+      if(!still)return;
+    }catch{return;}
+    await sleep(100);
+  }
 }
 
 function extractBalancedInnerHtml(html:string,tag:string,openEndIndex:number):string{
@@ -158,12 +199,19 @@ function extractPublishedBodyText(html:string):string{
   return stripHtmlTags(base);
 }
 
-function verifyBodyMatches(actualBodyText:string,expectedBody?:string):boolean{
+function verifyBodyMatches(actualBodyText:string,expectedBody?:string|CsdnBodyProof):boolean{
   const normalizedActual=normalizeForBodyMatch(stripHtmlTags(actualBodyText));
   if(normalizedActual.length<MIN_VERIFIED_BODY_CHARS)return false;
-  if(expectedBody&&expectedBody.trim()){
-    const snippet=extractCsdnBodySnippet(expectedBody);
-    if(snippet&&!normalizedActual.includes(snippet))return false;
+  if(!expectedBody)return true;
+  if(typeof expectedBody==='string'&&!expectedBody.trim())return true;
+  const proof=typeof expectedBody==='string'?buildCsdnBodyProof(expectedBody):expectedBody;
+  if(proof.length>0&&normalizedActual.length<Math.max(MIN_VERIFIED_BODY_CHARS,Math.floor(proof.length*0.85)))return false;
+  let cursor=0;
+  for(const seg of proof.segments){
+    if(!seg)continue;
+    const idx=normalizedActual.indexOf(seg,cursor);
+    if(idx<0)return false;
+    cursor=idx;
   }
   return true;
 }
@@ -200,10 +248,9 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
       return await fn(cdp,id);
     }finally{
       try{
-        const target=(await listTargets(browser!)).find(t=>t.targetId===journal.get(res.id)?.targetId||t.url===res.marker);
-        if(target){
-          await browser?.send('Target.closeTarget',{targetId:target.targetId}).catch(()=>undefined);
-          await sleep(100);
+        const target=browser?(await listTargets(browser)).find(t=>t.targetId===journal.get(res.id)?.targetId||t.url===res.marker):undefined;
+        if(target&&browser){
+          await closeTabConfirmed(browser,target.targetId);
           journal.markStopped(res.id,'verified_browser_tab_absent:'+target.targetId,true);
         }else journal.markStopped(res.id,'browser_tab_not_present',true);
       }catch{}
@@ -452,7 +499,7 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
           }
           return found?{confirmed:true,url:`${editorOrigin}/md/?articleId=${articleId}`}:{confirmed:false};
         }finally{
-          if(targetId)await browser.send('Target.closeTarget',{targetId}).catch(()=>undefined);
+          if(targetId)await closeTabConfirmed(browser,targetId);
           browser.close();
         }
       }catch{return {confirmed:false};}
@@ -463,9 +510,10 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
       if(!res.ok)return {confirmed:false};
       try{
         const body=JSON.parse(res.text) as {data?:{list?:Array<{info?:{commentId?:string|number};sub?:Array<{commentId?:string|number;userName?:string;content?:string}>}>}};
-        const snippet=expectedSnippet.trim().slice(0,24);
+        const expectedNorm=normalizeForBodyMatch(expectedSnippet);
+        if(!expectedNorm)return {confirmed:false};
         const parent=body.data?.list?.find(x=>String(x.info?.commentId)===parentCommentId);
-        const hit=parent?.sub?.find(s=>String(s.userName??'').toLowerCase()===account.toLowerCase()&&String(s.content??'').includes(snippet));
+        const hit=parent?.sub?.find(s=>String(s.userName??'').toLowerCase()===account.toLowerCase()&&normalizeForBodyMatch(String(s.content??'')).includes(expectedNorm));
         return hit?{confirmed:true,replyId:String(hit.commentId??parentCommentId)}:{confirmed:false};
       }catch{return {confirmed:false};}
     },

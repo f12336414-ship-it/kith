@@ -47,6 +47,11 @@ export class SqliteGoalPlans{
     if(!r||r.revision!==revision||!['active','paused'].includes(r.state))return false;
     this.db.prepare('UPDATE goals SET state=? WHERE id=?').run(paused?'paused':'active',id);
     this.transitions.event(now,null,id,paused?'goal.paused':'goal.resumed');
+    if(!paused&&r.definition.kind==='once'){
+      const hasOcc=!!this.db.prepare("SELECT 1 FROM goal_occurrences WHERE goal_id=? AND state<>'skipped'").get(id);
+      const hasRun=!!this.db.prepare('SELECT 1 FROM goal_runs WHERE goal_id=?').get(id);
+      if(!hasOcc&&!hasRun)this.enqueue(id,'initial','manual',now);
+    }
     return true;
   }
   list(){return this.db.prepare('SELECT * FROM goals ORDER BY rowid DESC').all().map(goalRow);}

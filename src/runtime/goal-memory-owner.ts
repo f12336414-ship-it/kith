@@ -7,6 +7,7 @@ interface Store{
   recordOwnerCorrection(operationId:string,memoryId:string,value:string,now:number):MemoryEventBatchItem|null;
   settle(batch:readonly MemoryEventBatchItem[],result:MemorySyncEventsResponse,now:number):void;
   recordTombstones?(sourceEventIds:readonly string[],meta:{memoryId?:string;operationId?:string;at:number}):number;
+  trackedSourceEventIds?(limit?:number):string[];
 }
 const isRevisionConflict=(error:unknown)=>{
   if(!(error instanceof Error))return false;
@@ -106,6 +107,29 @@ export class GoalMemoryOwner{
       const h=await c.client.health({role:'sync'},{signal:c.signal}),l=lineage(h);
       if(!goalMemoryConnectionCurrent(this.config,c)||!h.ok||!l)return {state:'unavailable',reason:'memory_engine_unavailable'};
       if(expectedGenerationId&&l.generationId!==expectedGenerationId)return {state:'conflict',reason:'memory_generation_mismatch'};
+      if(this.store.recordTombstones){
+        if(typeof c.client.checkEvents==='function'&&this.store.trackedSourceEventIds){
+          const tracked=this.store.trackedSourceEventIds(500);
+          if(tracked.length){
+            const checked=await c.client.checkEvents({sourceId:c.sourceId,sourceEventIds:tracked},{role:'sync'});
+            if(!goalMemoryConnectionCurrent(this.config,c))return {state:'unavailable',reason:'memory_lineage_unverified'};
+            if(checked?.tombstoned?.length)this.store.recordTombstones(checked.tombstoned,{at:this.now()});
+          }
+        }
+        if(typeof c.client.listChanges==='function'){
+          let cursor=0;
+          for(let i=0;i<10;i++){
+            const page=await c.client.listChanges(cursor,200,{role:'sync'},l);
+            if(!goalMemoryConnectionCurrent(this.config,c))return {state:'unavailable',reason:'memory_lineage_unverified'};
+            const changes=Array.isArray(page.changes)?page.changes:[];
+            const deletedIds=changes.filter(ch=>ch.targetKind==='event'&&(ch.operation==='event_deleted'||ch.operation==='event_tombstoned')).map(ch=>ch.targetId);
+            if(deletedIds.length)this.store.recordTombstones(deletedIds,{at:this.now()});
+            const next=changes.length?Math.max(...changes.map(ch=>ch.seq),cursor):cursor;
+            if(changes.length<200||next<=cursor)break;
+            cursor=next;
+          }
+        }
+      }
       if(!this.store.rebind?.(c.identity,l))return {state:'unavailable',reason:'memory_rebind_unsupported'};
       return {state:'confirmed',reason:'memory_binding_recovered'};
     }catch{return {state:'unavailable',reason:'memory_engine_unavailable'};}

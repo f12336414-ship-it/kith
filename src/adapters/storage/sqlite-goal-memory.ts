@@ -12,10 +12,28 @@ export class SqliteGoalMemory{
       CREATE TABLE IF NOT EXISTS goal_memory_binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1),identity TEXT NOT NULL,lineage_json TEXT NOT NULL,blocked TEXT);
       CREATE TABLE IF NOT EXISTS goal_memory_tombstones(source_event_id TEXT PRIMARY KEY,remote_event_id TEXT,memory_id TEXT,operation_id TEXT,at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_goal_memory_tombstones_remote ON goal_memory_tombstones(remote_event_id);
+      CREATE TABLE IF NOT EXISTS goal_memory_sync_cursor(singleton INTEGER PRIMARY KEY CHECK(singleton=1),seq INTEGER NOT NULL);
       INSERT OR IGNORE INTO goal_memory_outbox(message_id,state) SELECT id,'pending' FROM goal_chat_messages WHERE id NOT LIKE 'legacy:%';`);
     if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_events'").get())db.exec(`CREATE TRIGGER IF NOT EXISTS goal_memory_run_capture AFTER INSERT ON goal_events WHEN new.type='run.accepted' BEGIN
       INSERT OR IGNORE INTO goal_memory_run_outbox(run_id,state,at) VALUES(new.subject_id,'pending',new.at); END;
       INSERT OR IGNORE INTO goal_memory_run_outbox(run_id,state,at) SELECT subject_id,'pending',at FROM goal_events WHERE type='run.accepted';`);
+  }
+  changeCursor():number{
+    const row=this.db.prepare('SELECT seq FROM goal_memory_sync_cursor WHERE singleton=1').get();
+    return row?Number(row.seq):0;
+  }
+  setChangeCursor(seq:number):void{
+    if(!Number.isSafeInteger(seq)||seq<0)return;
+    this.db.prepare('INSERT INTO goal_memory_sync_cursor(singleton,seq) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET seq=excluded.seq').run(seq);
+  }
+  trackedSourceEventIds(limit=500):string[]{
+    const n=Math.max(1,Math.min(500,limit));
+    const chatGuard=this.notTombstoned('goal-chat:','goal_memory_outbox','message_id');
+    const runGuard=this.notTombstoned('goal-run:','goal_memory_run_outbox','run_id');
+    const chats=this.db.prepare(`SELECT 'goal-chat:'||goal_memory_outbox.message_id sid FROM goal_memory_outbox WHERE ${chatGuard} LIMIT ?`).all(n).map(r=>String(r.sid));
+    const remain=Math.max(0,n-chats.length);
+    const runs=remain>0?this.db.prepare(`SELECT 'goal-run:'||goal_memory_run_outbox.run_id sid FROM goal_memory_run_outbox WHERE ${runGuard} LIMIT ?`).all(remain).map(r=>String(r.sid)):[];
+    return [...chats,...runs];
   }
   private notTombstoned(prefix:'goal-chat:'|'goal-run:',table:'goal_memory_outbox'|'goal_memory_run_outbox',col:'message_id'|'run_id'){
     return `(${table}.reason IS NULL OR ${table}.reason!='forgotten') AND NOT EXISTS(SELECT 1 FROM goal_memory_tombstones t WHERE t.source_event_id='${prefix}'||${table}.${col} OR (${table}.remote_event_id IS NOT NULL AND t.remote_event_id=${table}.remote_event_id))`;
@@ -88,6 +106,7 @@ export class SqliteGoalMemory{
       const chatGuard=this.notTombstoned('goal-chat:','goal_memory_outbox','message_id');
       const runGuard=this.notTombstoned('goal-run:','goal_memory_run_outbox','run_id');
       if(changed){
+        this.db.prepare('INSERT INTO goal_memory_sync_cursor(singleton,seq) VALUES(1,0) ON CONFLICT(singleton) DO UPDATE SET seq=0').run();
         this.db.prepare(`UPDATE goal_memory_outbox SET state='pending',attempts=0,next_at=0,reason=NULL WHERE ${chatGuard}`).run();
         this.db.prepare(`UPDATE goal_memory_run_outbox SET state='pending',attempts=0,next_at=0,reason=NULL WHERE ${runGuard}`).run();
       }else{
@@ -126,7 +145,12 @@ export class SqliteGoalMemory{
       for(const event of batch){
         const {table,column,id}=this.target(event.sourceEventId),r=refs.get(event.sourceEventId);
         if(r&&(r.status==='inserted'||r.status==='deduplicated')&&r.eventId)this.db.prepare(`UPDATE ${table} SET state='acked',remote_event_id=?,reason=NULL WHERE ${column}=? AND state='pending' AND (reason IS NULL OR reason!='forgotten')`).run(r.eventId,id);
-        else if(r&&['conflict','tombstoned','missing_artifact'].includes(r.status))this.db.prepare(`UPDATE ${table} SET state='blocked',reason=? WHERE ${column}=? AND state='pending' AND (reason IS NULL OR reason!='forgotten')`).run(r.status,id);
+        else if(r&&r.status==='tombstoned'){
+          const row=this.db.prepare(`SELECT remote_event_id FROM ${table} WHERE ${column}=?`).get(id);
+          this.db.prepare('INSERT INTO goal_memory_tombstones(source_event_id,remote_event_id,memory_id,operation_id,at) VALUES(?,?,NULL,NULL,?) ON CONFLICT(source_event_id) DO UPDATE SET remote_event_id=COALESCE(excluded.remote_event_id,goal_memory_tombstones.remote_event_id)').run(event.sourceEventId,row?.remote_event_id??null,now);
+          this.db.prepare(`UPDATE ${table} SET state='acked',reason='forgotten' WHERE ${column}=?`).run(id);
+        }
+        else if(r&&['conflict','missing_artifact'].includes(r.status))this.db.prepare(`UPDATE ${table} SET state='blocked',reason=? WHERE ${column}=? AND state='pending' AND (reason IS NULL OR reason!='forgotten')`).run(r.status,id);
         else this.db.prepare(`UPDATE ${table} SET attempts=attempts+1,next_at=?,reason='receipt_unverified' WHERE ${column}=? AND state='pending' AND (reason IS NULL OR reason!='forgotten')`).run(now+30000,id);
       }
       this.db.exec('COMMIT');

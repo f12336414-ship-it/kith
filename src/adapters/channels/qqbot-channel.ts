@@ -1,6 +1,6 @@
 import { DEFAULT_QQBOT_CONFIG } from '../../contracts/settings-types.js';
 import { handleQqWebhook } from './qqbot-webhook.js';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { ChannelPort, NotifierPort, SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import type { ConnectionTestResult, QqBotConfig, QqBotStatus } from '../../contracts/settings-types.js';
 import { QqBotClient, type QqTarget, extractQqInbound, splitQqText } from './qqbot-client.js';
@@ -9,7 +9,7 @@ export type { QqSocketLike };
 export interface QqBotChannelDeps {
   settings: SettingsPort;
   secrets: SecretsPort;
-  sendMessage: (text: string) => Promise<{ messageId: string; reply: string }>;
+  sendMessage: (text: string, requestId?: string) => Promise<{ messageId: string; reply: string }>;
   stopActive: () => Promise<{ stopped: boolean }>;
   tryHandleApproval?: (text: string) => Promise<string | null>;
   tokenUrl?: string;
@@ -251,10 +251,11 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
       return;
     }
 
+    const requestId = 'qqbot:' + createHash('sha256').update(msgId).digest('hex').slice(0, 32);
     const job = this.replyQueue.then(async () => {
       if (!current()) return;
       try {
-        const { reply } = await this.deps.sendMessage(promptText);
+        const { reply } = await this.deps.sendMessage(promptText, requestId);
         await this.replySafely(target, reply, msgId, current);
       } catch (err) {
         this.lastError = err instanceof Error ? err.message : String(err);

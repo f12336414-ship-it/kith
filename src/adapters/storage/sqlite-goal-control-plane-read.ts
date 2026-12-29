@@ -8,7 +8,26 @@ export interface GoalControlPlaneReader{
   activeModelConnections():TaskRecord[];
   stats():{dbSizeBytes:number;messageCount:number;taskCount:number;lessonCount:null};
   memoryEndpointBound():boolean;
-  nativeExecutionVerified(imageId:string,volumeProfile:string):boolean;
+  nativeExecutionVerified(imageId:string,volumeProfile:string,connectionId?:string):boolean;
+}
+
+export function ensureAcpPromptSucceededColumns(db:DatabaseSync):void{
+  for(const table of ['goal_aux_acp_resources','goal_acp_resources'] as const){
+    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))continue;
+    if(!db.prepare(`PRAGMA table_info(${table})`).all().some(r=>r.name==='prompt_succeeded')){
+      db.exec(`ALTER TABLE ${table} ADD COLUMN prompt_succeeded INTEGER NOT NULL DEFAULT 0 CHECK(prompt_succeeded IN(0,1))`);
+    }
+  }
+}
+
+export function markAuxAcpPromptSucceeded(db:DatabaseSync,slotId:string):void{
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_aux_acp_resources'").get())return;
+  db.prepare('UPDATE goal_aux_acp_resources SET prompt_succeeded=1 WHERE id=(SELECT id FROM goal_aux_acp_resources WHERE slot_id=? AND start_admitted=1 AND execution_stopped=0 ORDER BY rowid DESC LIMIT 1)').run(slotId);
+}
+
+export function markAttemptAcpPromptSucceeded(db:DatabaseSync,attemptId:string):void{
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_acp_resources'").get())return;
+  db.prepare("UPDATE goal_acp_resources SET prompt_succeeded=1 WHERE id=(SELECT id FROM goal_acp_resources WHERE attempt_id=? AND start_admitted=1 AND EXISTS(SELECT 1 FROM goal_execution_resources r WHERE r.id=goal_acp_resources.id AND r.execution_state='active') ORDER BY rowid DESC LIMIT 1)").run(attemptId);
 }
 
 function readActiveModelConnections(db:DatabaseSync):TaskRecord[]{
@@ -36,10 +55,19 @@ function readMemoryEndpointBound(db:DatabaseSync):boolean{
   return !!db.prepare('SELECT 1 FROM goal_memory_binding WHERE singleton=1').get();
 }
 
-function readNativeExecutionVerified(db:DatabaseSync,imageId:string,volumeProfile:string):boolean{
+function readNativeExecutionVerified(db:DatabaseSync,imageId:string,volumeProfile:string,connectionId?:string):boolean{
   const hasTable=(name:string)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
   const hasColumn=(table:string,col:string)=>hasTable(table)&&db.prepare(`PRAGMA table_info(${table})`).all().some(r=>r.name===col);
-  if(hasTable('goal_provider_health')&&db.prepare('SELECT 1 FROM goal_provider_health WHERE retry_at>? LIMIT 1').get(Date.now()))return false;
+  if(hasTable('goal_provider_health')){
+    const now=Date.now();
+    const scoped=hasColumn('goal_provider_health','connection_id')&&hasColumn('goal_provider_health','image_id');
+    const blocked=scoped
+      ? (connectionId
+          ? db.prepare('SELECT 1 FROM goal_provider_health WHERE retry_at>? AND (connection_id=? OR (connection_id IS NULL AND image_id=?)) LIMIT 1').get(now,connectionId,imageId)
+          : db.prepare('SELECT 1 FROM goal_provider_health WHERE retry_at>? AND (image_id=? OR (image_id IS NULL AND connection_id IS NULL)) LIMIT 1').get(now,imageId))
+      : db.prepare('SELECT 1 FROM goal_provider_health WHERE retry_at>? LIMIT 1').get(now);
+    if(blocked)return false;
+  }
   const auxOk=hasColumn('goal_aux_acp_resources','prompt_succeeded')&&
     !!db.prepare("SELECT 1 FROM goal_aux_acp_resources WHERE image_id=? AND json_extract(auth_volume_json,'$.profile')=? AND start_admitted=1 AND execution_stopped=1 AND cleaned=1 AND prompt_succeeded=1 LIMIT 1").get(imageId,volumeProfile);
   if(auxOk)return true;
@@ -53,8 +81,8 @@ export function createGoalControlPlaneReader(db:DatabaseSync,workspace:string):G
     activeModelConnections:()=>readActiveModelConnections(db),
     stats:()=>readStats(db,workspace),
     memoryEndpointBound:()=>readMemoryEndpointBound(db),
-    nativeExecutionVerified:(imageId,volumeProfile)=>{
-      try{return readNativeExecutionVerified(db,imageId,volumeProfile);}
+    nativeExecutionVerified:(imageId,volumeProfile,connectionId)=>{
+      try{return readNativeExecutionVerified(db,imageId,volumeProfile,connectionId);}
       catch{return false;}
     },
   };
@@ -78,14 +106,14 @@ export function goalMemoryEndpointBound(workspace:string){
   finally{db.close();}
 }
 
-/** True only when the exact current (imageId, volumeProfile) completed a real Docker-isolated run with zero active health blockers. */
-export function goalNativeExecutionVerified(workspace:string,imageId:string,volumeProfile:string):boolean{
+/** True only when the exact current (imageId, volumeProfile) completed a real Docker-isolated run with zero active health blockers for that connection/image. */
+export function goalNativeExecutionVerified(workspace:string,imageId:string,volumeProfile:string,connectionId?:string):boolean{
   const filename=path.join(workspace,'kith.db');
   if(!fs.existsSync(filename))return false;
   let db:DatabaseSync|undefined;
   try{
     db=new DatabaseSync(filename,{readOnly:true});
-    return readNativeExecutionVerified(db,imageId,volumeProfile);
+    return readNativeExecutionVerified(db,imageId,volumeProfile,connectionId);
   }catch{return false;}
   finally{try{db?.close();}catch{}}
 }

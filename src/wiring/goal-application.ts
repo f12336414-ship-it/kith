@@ -85,7 +85,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
       if(target.kind==='acp'){
         const health=host.providerStatus(lane);
         const prof=!health&&native?.adapter==='configured'?nativeProviders.profile(target,config.network.proxyUrl):null;
-        const verified=!!prof&&controlPlaneRead.nativeExecutionVerified(prof.config.imageId,prof.config.volume.profile);
+        const verified=!!prof&&controlPlaneRead.nativeExecutionVerified(prof.config.imageId,prof.config.volume.profile,target.id);
         const detail=verified?'已核实原生 '+target.acp.preset.toUpperCase()+' 隔离执行与登录。':native!.detail;
         const projected=verified?{...native!,login:'verified' as const,model:'verified' as const,detail}:native!;
         return {configured:true,label:target.name,status:health?health.retryAt>Date.now()?'原生隔离或登录待恢复：'+health.reason:'原生连接等待重新核实':detail,blocked:!!health,retryAt:health?.retryAt,native:projected,modelPin:'fixed' as const};

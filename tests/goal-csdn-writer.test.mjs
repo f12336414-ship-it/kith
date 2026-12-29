@@ -47,7 +47,17 @@ function setupHarness(t,opts={}){
       const norm=s=>String(s??'').replace(/^\s{0,3}#+\s+.*$/gm,'').replace(/[#*_`>~|[\]\s]/g,'').toLowerCase();
       const actual=norm(rec.body);
       if(actual.length<10)return {confirmed:false};
-      if(expectedBody&&expectedBody.trim()&&!actual.includes(norm(expectedBody).slice(0,32)))return {confirmed:false};
+      if(expectedBody){
+        if(typeof expectedBody==='object'){
+          if(expectedBody.length>0&&actual.length<Math.max(10,Math.floor(expectedBody.length*0.85)))return {confirmed:false};
+          let cursor=0;
+          for(const seg of expectedBody.segments??[]){
+            const idx=actual.indexOf(seg,cursor);
+            if(idx<0)return {confirmed:false};
+            cursor=idx;
+          }
+        }else if(expectedBody.trim()&&!actual.includes(norm(expectedBody).slice(0,32)))return {confirmed:false};
+      }
       return {confirmed:true,url:'https://blog.csdn.net/'+ACCOUNT+'/article/details/'+articleId};
     },
     async verifyCommentReply(_acct,articleId,parentCommentId,snippet){calls.verifyReply++;const rec=verifiedReplies.get(articleId+':'+parentCommentId);return rec&&rec.snippet.includes(snippet.slice(0,16))?{confirmed:true,replyId:rec.replyId}:{confirmed:false};},

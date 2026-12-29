@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {acquireWorkspaceLease,openGoalDatabase} from '../adapters/storage/sqlite-goal-database.js';
+import {ensureAcpPromptSucceededColumns,markAttemptAcpPromptSucceeded,markAuxAcpPromptSucceeded} from '../adapters/storage/sqlite-goal-control-plane-read.js';
 import {SqliteGoalKernel} from '../adapters/storage/sqlite-goal-kernel.js';
 import {SqliteGoalScheduling} from '../adapters/storage/sqlite-goal-scheduling.js';
 import {SqliteGoalActionReconciliation} from '../adapters/storage/sqlite-goal-action-reconciliation.js';
@@ -88,16 +89,11 @@ export function createGoalRuntimeHost(o:Options){
     const now=o.now??Date.now,slots=new SqliteGoalModelSlots(db),providerHealth=new SqliteGoalProviderHealth(db);
     const scopeActive=(a:GoalAttempt,time:number)=>port.attemptActive(a.id,a.leaseToken,time);
     const sandbox=(o.sandboxBackends??createGoalSandboxBackends)({db,scopeActive,now});
-    const ensurePromptSucceededColumn=(table:'goal_aux_acp_resources'|'goal_acp_resources')=>{
-      if(!db!.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))return;
-      if(!db!.prepare(`PRAGMA table_info(${table})`).all().some(r=>r.name==='prompt_succeeded'))db!.exec(`ALTER TABLE ${table} ADD COLUMN prompt_succeeded INTEGER NOT NULL DEFAULT 0 CHECK(prompt_succeeded IN(0,1))`);
-    };
     const isValidPromptOutput=(result:{text?:unknown;stopReason?:unknown})=>{
       const stop=typeof result.stopReason==='string'?result.stopReason.toLowerCase():'';
       return typeof result.text==='string'&&result.text.trim().length>0&&!['error','failed','cancelled','refusal'].includes(stop);
     };
-    ensurePromptSucceededColumn('goal_aux_acp_resources');
-    ensurePromptSucceededColumn('goal_acp_resources');
+    ensureAcpPromptSucceededColumns(db);
     const {modelConfig,auxiliaryConfig,policyBlocked}=createGoalSandboxModelSelection(o,new SqliteGoalSandboxPolicy(db,now));
     const auxActive=(id:string)=>sandbox.ownerActive({scope:'auxiliary',id});
     slots.recover(id=>sandbox.ownerReconciled({scope:'auxiliary',id}));
@@ -147,7 +143,7 @@ export function createGoalRuntimeHost(o:Options){
         const bounded=budget?AbortSignal.any([signal,AbortSignal.timeout(Math.min(120000,Math.max(1,budget.startedAt+budget.policy.maxWallMs-now())))]):signal;
         try{const result=await provider.prompt(text,tools,limits,bounded);
           if(config.executionKind&&config.executionKind!=='api'&&isValidPromptOutput(result)){
-            if(db!.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_aux_acp_resources'").get())db!.prepare("UPDATE goal_aux_acp_resources SET prompt_succeeded=1 WHERE id=(SELECT id FROM goal_aux_acp_resources WHERE slot_id=? AND start_admitted=1 AND execution_stopped=0 ORDER BY rowid DESC LIMIT 1)").run(id);
+            markAuxAcpPromptSucceeded(db!,id);
             providerHealth.clear(config);
           }
           if(scope)port.budgets.settle(id,result);
@@ -246,7 +242,7 @@ export function createGoalRuntimeHost(o:Options){
         if(!budget)throw Error('Worker budget reservation missing');
         const result=await provider.prompt(text,tools,limits,AbortSignal.any([signal,AbortSignal.timeout(Math.min(120000,Math.max(1,budget.startedAt+budget.policy.maxWallMs-now())))] )).catch(e=>{if(worker.executionKind&&worker.executionKind!=='api'&&goalProviderBlocker(e))port.budgets.releaseUnstarted(attempt.id);throw e;});
         if(worker.executionKind&&worker.executionKind!=='api'&&isValidPromptOutput(result)){
-          if(db!.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_acp_resources'").get())db!.prepare("UPDATE goal_acp_resources SET prompt_succeeded=1 WHERE id=(SELECT id FROM goal_acp_resources WHERE attempt_id=? AND start_admitted=1 AND EXISTS(SELECT 1 FROM goal_execution_resources r WHERE r.id=goal_acp_resources.id AND r.execution_state='active') ORDER BY rowid DESC LIMIT 1)").run(attempt.id);
+          markAttemptAcpPromptSucceeded(db!,attempt.id);
           providerHealth.clear({pin:worker.modelPin!,executionKind:worker.executionKind,executionImageId:worker.executionImageId,sandboxProfile:worker.sandboxProfile});
         }
         port.budgets.settle(attempt.id,result);

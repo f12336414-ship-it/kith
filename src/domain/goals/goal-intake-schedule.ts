@@ -1,10 +1,19 @@
 import type {GoalTriggerSpec} from '../../contracts/goal-runtime-types.js';
-function isNegatedInClause(text:string,index:number):boolean{
+export type OwnerScheduleClarificationReason='invalid_time'|'unsupported_cadence'|'ambiguous_time_of_day';
+export interface OwnerScheduleParseResult{
+  triggers:readonly GoalTriggerSpec[];
+  clarificationReason?:OwnerScheduleClarificationReason;
+}
+function isNegatedInClause(text:string,index:number,matchLen=0):boolean{
   const prefix=text.slice(0,index);
   const boundary=Math.max(prefix.lastIndexOf('，'),prefix.lastIndexOf(','),prefix.lastIndexOf('。'),prefix.lastIndexOf('.'),prefix.lastIndexOf(';'),prefix.lastIndexOf('；'),prefix.lastIndexOf('!'),prefix.lastIndexOf('！'),prefix.lastIndexOf('?'),prefix.lastIndexOf('？'),prefix.lastIndexOf('\n'));
   const clause=prefix.slice(boundary+1);
-  return /(?:不要|不用|别再?|不再|不需要|取消|停止|暂停|并非|不是)[^，,。.;；!！?？\n]{0,8}$/.test(clause)
-    ||/(?:\b(?:don't|do\s+not|not|no\s+longer|stop|never|without)\b[^,.;!?\n]{0,16})$/i.test(clause);
+  if(/(?:不要|不用|别再?|不再|不需要|取消|停止|暂停|并非|不是)[^，,。.;；!！?？\n]{0,8}$/.test(clause))return true;
+  if(/(?:\b(?:don't|do\s+not|not|no\s+longer|stop|never|without)\b[^,.;!?\n]{0,16})$/i.test(clause))return true;
+  const suffix=text.slice(index+matchLen);
+  const endMatch=/[，,。.;；!！?？\n]/.exec(suffix);
+  const afterClause=endMatch?suffix.slice(0,endMatch.index):suffix;
+  return /^[^，,。.;；!！?？\n]{0,10}(?:就算了|算了|不用了?|不需要|不要|免了|别跑|不行|取消|停止|暂停)/.test(afterClause);
 }
 const CN_DIGIT:Record<string,number>={'零':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9};
 function parseCnNumber(raw:string):number{
@@ -42,40 +51,50 @@ function applyTimeOfDayModifier(hour:number,modifier:string|undefined):number{
   return NaN;
 }
 const TIME_OF_DAY_RE='(?:早上|早晨|清晨|上午|中午|午后|下午|傍晚|晚间|晚上|夜里|夜晚|半夜|午夜|凌晨)';
+const MINUTE_RE='(?:半|三刻|3刻|一刻|1刻|零\\s*\\d(?:\\s*分(?!钟))?|零\\s*[一二三四五六七八九](?:\\s*分(?!钟))?|\\d{1,2}(?:\\s*分(?!钟))?|[零一二三四五六七八九十]{1,3}\\s*分(?!钟)|整)';
 const DAILY_MODIFIER_RE=new RegExp(`^(?:每天|每日)\\s*${TIME_OF_DAY_RE}`);
-const DAILY_EXPLICIT_TIME_RE=new RegExp(`^(?:每天|每日)\\s*(${TIME_OF_DAY_RE})?\\s*(?:的)?\\s*(\\d{1,2}|[零一二两三四五六七八九十]{1,3})\\s*([:：点时])(?:\\s*(半|三刻|3刻|一刻|1刻|零\\s*\\d(?:\\s*分(?!钟))?|零\\s*[一二三四五六七八九](?:\\s*分(?!钟))?|\\d{1,2}(?:\\s*分(?!钟))?|[零一二三四五六七八九十]{1,3}\\s*分(?!钟)|整))?`);
-/** Schedule only the cadence stated by the owner, with a documented default daily hour. */
-export function ownerGoalTriggers(text:string,now:number,zone:string,sources:readonly {id:string;email:string}[]=[]):readonly GoalTriggerSpec[]{
+const DAILY_EXPLICIT_TIME_RE=new RegExp(`^(?:每天|每日)\\s*(${TIME_OF_DAY_RE})?\\s*(?:的)?\\s*(\\d{1,2}|[零一二两三四五六七八九十]{1,3})\\s*([:：点时])(?:\\s*(${MINUTE_RE}))?`);
+const STANDALONE_EXPLICIT_TIME_RE=new RegExp(`(${TIME_OF_DAY_RE})?\\s*(?:的)?\\s*(\\d{1,2}|[零一二两三四五六七八九十]{1,3})\\s*([:：点时])(?:\\s*(${MINUTE_RE}))?`);
+const STANDALONE_MODIFIER_RE=new RegExp(TIME_OF_DAY_RE);
+const UNSUPPORTED_CADENCE_RE=/(?:每周|每星期|每礼拜|每月|每年|每个?工作日|每逢|\bevery\s+(?:week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|\b(?:weekly|monthly)\b)/gi;
+/** Parse owner-stated schedule cadence and flag invalid, ambiguous, or unsupported requests for clarification. */
+export function parseOwnerGoalSchedule(text:string,now:number,zone:string,sources:readonly {id:string;email:string}[]=[]):OwnerScheduleParseResult{
   const manual:GoalTriggerSpec={id:'manual',kind:'manual',overlap:'skip'};
+  for(const unsupported of text.matchAll(UNSUPPORTED_CADENCE_RE)){
+    if(isNegatedInClause(text,unsupported.index??0,unsupported[0].length))continue;
+    return {triggers:[manual],clarificationReason:'unsupported_cadence'};
+  }
   for(const interval of text.matchAll(/(?:每隔|每)\s*(\d{1,4})\s*(分钟|小时|天)/g)){
-    if(isNegatedInClause(text,interval.index??0))continue;
+    if(isNegatedInClause(text,interval.index??0,interval[0].length))continue;
     const n=Number(interval[1]),unit=interval[2]==='分钟'?60000:interval[2]==='小时'?3600000:86400000,ms=n*unit;
-    if(Number.isSafeInteger(ms)&&ms>=60000&&ms<=30*86400000)return [manual,{id:'schedule',kind:'interval',startAt:now+ms,intervalMs:ms,overlap:'skip'}];
+    if(Number.isSafeInteger(ms)&&ms>=60000&&ms<=30*86400000)return {triggers:[manual,{id:'schedule',kind:'interval',startAt:now+ms,intervalMs:ms,overlap:'skip'}]};
   }
   for(const daily of text.matchAll(/每天|每日|every\s+day|daily/gi)){
     const at=daily.index??0;
-    if(isNegatedInClause(text,at))continue;
+    if(isNegatedInClause(text,at,daily[0].length))continue;
     const rest=text.slice(at);
     const hasModifier=DAILY_MODIFIER_RE.test(rest);
-    const explicit=DAILY_EXPLICIT_TIME_RE.exec(rest);
+    const explicit=DAILY_EXPLICIT_TIME_RE.exec(rest)??STANDALONE_EXPLICIT_TIME_RE.exec(text);
     if(explicit){
       const rawH=parseCnNumber(explicit[2]);
       const h=applyTimeOfDayModifier(rawH,explicit[1]);
       const m=parseChineseMinutes(explicit[4]);
       if(Number.isInteger(h)&&h>=0&&h<24&&Number.isInteger(m)&&m>=0&&m<60){
-        return [manual,{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:String(h).padStart(2,'0')+':'+String(m).padStart(2,'0'),scheduleTimeZone:zone,overlap:'skip'}];
+        return {triggers:[manual,{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:String(h).padStart(2,'0')+':'+String(m).padStart(2,'0'),scheduleTimeZone:zone,overlap:'skip'}]};
       }
-      // Do not silently coerce an explicit/modified invalid time to 09:00.
-      continue;
+      return {triggers:[manual],clarificationReason:'invalid_time'};
     }
-    if(hasModifier)continue;
-    return [manual,{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:'09:00',scheduleTimeZone:zone,overlap:'skip'}];
+    if(hasModifier||STANDALONE_MODIFIER_RE.test(rest))return {triggers:[manual],clarificationReason:'ambiguous_time_of_day'};
+    return {triggers:[manual,{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:'09:00',scheduleTimeZone:zone,overlap:'skip'}]};
   }
   if(/(?:收到|新到|新来|有新).{0,8}(?:邮件|来信)|(?:new|incoming)\s+(?:email|mail)/i.test(text)){
     const named=sources.filter(s=>text.toLowerCase().includes(s.email.toLowerCase()));
     const source=named.length===1?named[0]:sources.length===1?sources[0]:null;
-    if(source)return [manual,{id:'incoming-email',kind:'event',eventType:'email.received',sourceId:source.id,overlap:'queue'}];
+    if(source)return {triggers:[manual,{id:'incoming-email',kind:'event',eventType:'email.received',sourceId:source.id,overlap:'queue'}]};
   }
-  // Event sources need a separately verified connector, not an invented source ID.
-  return [manual];
+  return {triggers:[manual]};
+}
+/** Schedule only the cadence stated by the owner, with a documented default daily hour. */
+export function ownerGoalTriggers(text:string,now:number,zone:string,sources:readonly {id:string;email:string}[]=[]):readonly GoalTriggerSpec[]{
+  return parseOwnerGoalSchedule(text,now,zone,sources).triggers;
 }

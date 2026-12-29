@@ -6,7 +6,7 @@ import type {GoalDefinition} from '../contracts/goal-runtime-types.js';
 import type {GoalProviderSession} from '../contracts/goal-execution-provider.js';
 import type {PersonaSettings} from '../contracts/settings-types.js';
 import {estimateTokenCount} from '../kernel/context-priority.js';
-import {ownerGoalTriggers} from '../domain/goals/goal-intake-schedule.js';
+import {parseOwnerGoalSchedule} from '../domain/goals/goal-intake-schedule.js';
 import {validateGoal} from '../domain/goals/goal-plan.js';
 import {createHash} from 'node:crypto';
 interface Options{
@@ -158,7 +158,16 @@ export class GoalMainChat{
     const caps=[...new Set(v.capabilities)];
     const id='owner:'+createHash('sha256').update(c.requestId).digest('hex');
     const resources=this.d.knownResources?.()??[],sources=resources.filter(r=>r.capability==='email.read'&&r.sourceId&&r.email).map(r=>({id:r.sourceId!,email:r.email!}));
-    const triggers=ownerGoalTriggers(c.text,this.now(),Intl.DateTimeFormat().resolvedOptions().timeZone,sources),kind=(c.text.startsWith('请创建一次性目标：')?'once':c.text.startsWith('请创建长期目标（')||triggers.length>1?'recurring':v.goalKind) as GoalDefinition['kind'];
+    const parsedSchedule=parseOwnerGoalSchedule(c.text,this.now(),Intl.DateTimeFormat().resolvedOptions().timeZone,sources);
+    if(parsedSchedule.clarificationReason){
+      const msg=parsedSchedule.clarificationReason==='invalid_time'
+        ?'你指定的时间无效，未登记或立即执行。请提供有效的 24 小时制时间（如 20:00 或 晚上8点半）。'
+        :parsedSchedule.clarificationReason==='unsupported_cadence'
+          ?'当前定时触发仅支持按固定间隔或每日固定时间，暂不支持每周/每月等周期，未立即执行。请确认是否改为每日/固定间隔，或仅手动执行一次。'
+          :'你指定了时间段但未明确具体几点，未登记或立即执行。请补充具体时间（如 20:00 或 晚上8点半）。';
+      return {kind:'reply',text:msg};
+    }
+    const triggers=parsedSchedule.triggers,kind=(c.text.startsWith('请创建一次性目标：')?'once':c.text.startsWith('请创建长期目标（')||triggers.length>1?'recurring':v.goalKind) as GoalDefinition['kind'];
     const suggested:GoalAuthorizationRule[]=(v.authorizationTargets??[]).filter(r=>caps.includes(r.capability)&&r.capability!=='capability.unresolved').map((r,i)=>({id:'rule-'+i,capability:r.capability,target:r.target,targetMatch:r.targetMatch==='origin'?'origin':'exact',maxRisk:r.maxRisk,mode:r.maxRisk==='critical'?'approve':r.mode}));
     const emailTrigger=triggers.find(t=>t.kind==='event');
     if(emailTrigger?.kind==='event'){
