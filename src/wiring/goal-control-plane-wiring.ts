@@ -22,7 +22,7 @@ interface Options{
   workspace:string;settings:SettingsStore;secrets:SecretsStore;browsers:BrowserProfiles;
   email:EmailService;emailIdentities:SqliteGoalEmailIdentities;refresh:()=>void;mcp:()=>readonly GoalMcpPoolEntry[];
   skillVersions:()=>readonly {manifest:{id:string;version:string};currentProfile?:unknown}[];
-  nativeProviders:GoalNativeProviderRegistry;modelStatus(lane:'chat'|'task'):GoalModelHealthStatus;
+  nativeProviders:GoalNativeProviderRegistry;acpApiBridgeConfigured:boolean;modelStatus(lane:'chat'|'task'):GoalModelHealthStatus;
   runtimeMode:()=>string;stopped:()=>boolean;
 }
 function ownerOnly(route:WebRouteModule,prefix:string):WebRouteModule{
@@ -48,7 +48,7 @@ function doctor(o:Options){
 /** One owner-only configuration plane for the Goal application; never instantiate a retired lane/scheduler. */
 export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
   const {settings,secrets}=o,mcps=createGoalMcpSettings(o.workspace,secrets,o.mcp,o.refresh);
-  const models=createGoalModelManagement({workspace:o.workspace,settings,secrets,mcps:mcps.manager,refresh:o.refresh,nativeProviders:o.nativeProviders});
+  const models=createGoalModelManagement({workspace:o.workspace,settings,secrets,mcps:mcps.manager,refresh:o.refresh,nativeProviders:o.nativeProviders,acpApiBridgeConfigured:o.acpApiBridgeConfigured});
   const skills=goalSkillDocuments(o.workspace,o.skillVersions);
   const emails=new EmailAccounts(settings,secrets,{cleanupOrphans:false,reserveIdentity:a=>o.emailIdentities.reserve(a),retireIdentity:id=>o.emailIdentities.retire(id)});
   const emailBindings={views:()=>emails.views().map(a=>({...a,maskedPassword:a.hasPassword?'******':undefined})),

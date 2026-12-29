@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getCliProvider } from '../contracts/cli-providers.js';
-import { isLocalModelUrl, type ModelCatalog, type ModelConnection } from '../contracts/model-types.js';
+import { isLocalModelUrl, isGoalAcpApiProvider, type ModelCatalog, type ModelConnection } from '../contracts/model-types.js';
 import type { OAuthPort, SecretsPort } from '../contracts/ports.js';
 import { redactSecrets } from '../kernel/dlp.js';
 
@@ -22,7 +22,7 @@ export const probeRequest = z.union([
   z.strictObject({ revision, id, model, key, apiKeyEnv, profileId: profileId.optional() }),
   z.strictObject({
     ...common, kind: z.literal('api'), provider: z.enum(['google', 'openai', 'anthropic', 'openai-compatible']),
-    baseUrl: clean(512).optional(), temperature: z.number().min(0).max(2).optional(),
+    baseUrl: clean(512).optional(), temperature: z.number().min(0).max(2).optional(), requiredTransport:z.literal('acp-api').optional(),
   }),
   z.strictObject({
     ...common, kind: z.literal('acp'), preset: clean(32), apiKeyEnv, profileId: profileId.optional(),
@@ -95,6 +95,10 @@ export function buildCandidate(input: Candidate, catalog: ModelCatalog, oauth: O
     item = { ...base, kind: 'api', name, maxTasks, provider };
     if (baseUrl) item.baseUrl = baseUrl;
     if (temperature !== undefined) item.temperature = temperature;
+    if(input.requiredTransport){
+      if(!isGoalAcpApiProvider(provider))throw Error('ACP API 中继仅支持 OpenAI 兼容接口');
+      item.requiredTransport=input.requiredTransport;
+    }
   } else {
     const { preset, customCommand, customArgs, name, maxTasks } = input;
     const provider = getCliProvider(preset);

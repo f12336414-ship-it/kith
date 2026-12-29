@@ -18,7 +18,7 @@ import {createGoalRuntimeRoutes} from '../adapters/channels/web-routes-goal-runt
 import {EventBus} from '../kernel/event-bus.js';
 import {redactSecrets} from '../kernel/dlp.js';
 import {resolveModel} from '../runtime/model-routing.js';
-import {isLocalModelUrl,safeGoalApiEndpoint,type ModelPin} from '../contracts/model-types.js';
+import {isLocalModelUrl,safeGoalApiEndpoint,isGoalAcpApiProvider,goalAcpApiBridgeStatus,type ModelPin} from '../contracts/model-types.js';
 import {createGoalRuntimeHost} from './goal-runtime-host.js';
 import {createGoalSandboxBackends,dockerSandboxProfileRef,type DockerSandboxProfile} from './goal-sandbox-backend-wiring.js';
 import {GoalNativeProviderRegistry} from './goal-native-provider-registry.js';
@@ -39,7 +39,8 @@ export async function startGoalApplication(workspace:string,webDir:string){
       return {pin,catalogRevision:config.models.revision,capacity:1,executionImageId:native.config.imageId,executionKind:native.kind,sandboxProfile:dockerSandboxProfileRef(native),sandboxRequirement:'isolated_environment' as const};
     }
     if(!safeGoalApiEndpoint(target))throw Error('Reviewed API endpoint unavailable');
-    const compatible=lane==='task'&&['openai','openai-compatible'].includes(target.provider)&&!!executionImageId;
+    const compatible=lane==='task'&&isGoalAcpApiProvider(target.provider)&&!!executionImageId;
+    if(target.requiredTransport==='acp-api'&&!compatible)throw Error('Required isolated ACP API transport unavailable');
     return {pin,catalogRevision:config.models.revision,capacity:Math.min(7,target.maxTasks),executionImageId:compatible?executionImageId:undefined,executionKind:compatible?'acp-api' as const:'api' as const,...(compatible&&executionImageId?{sandboxProfile:dockerSandboxProfileRef({kind:'acp-api',imageId:executionImageId}),sandboxRequirement:'isolated_environment' as const}:{})};
   };
   const dockerProfiles=():DockerSandboxProfile[]=>{
@@ -47,14 +48,17 @@ export async function startGoalApplication(workspace:string,webDir:string){
     const config=settings.get();
     return [...profiles,...nativeProviders.profiles(config.models.connections,config.network.proxyUrl)];
   };
-  const model=()=>selectModel('task'),mainModel=()=>selectModel(settings.get().models.defaults.chat?'chat':'task');
+  const model=()=>selectModel('task'),mainModel=()=>{
+    const models=settings.get().models,task=models.connections.find(c=>c.id===models.defaults.task?.connectionId);
+    return selectModel(models.defaults.chat||task?.kind==='api'&&task.requiredTransport==='acp-api'?'chat':'task');
+  };
   const modelCapacity=()=>{
     const config=settings.get();
-    return {revision:config.models.revision,connections:config.models.connections.filter(c=>c.kind==='api'?safeGoalApiEndpoint(c):c.models.length>0&&!!nativeProviders.profile(c,config.network.proxyUrl)).map(c=>({connectionId:c.id,connectionVersion:c.version,capacity:c.kind==='acp'?1:Math.min(7,c.maxTasks)}))};
+    return {revision:config.models.revision,connections:config.models.connections.filter(c=>c.kind==='api'?safeGoalApiEndpoint(c)&&(c.requiredTransport!=='acp-api'||!!executionImageId&&isGoalAcpApiProvider(c.provider)):c.models.length>0&&!!nativeProviders.profile(c,config.network.proxyUrl)).map(c=>({connectionId:c.id,connectionVersion:c.version,capacity:c.kind==='acp'?1:Math.min(7,c.maxTasks)}))};
   };
   const openModel=(pin:ModelPin)=>{
     const config=settings.get(),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version&&c.models.includes(pin.model));
-    if(!target||target.kind!=='api'||!safeGoalApiEndpoint(target))throw Error('Pinned API connection unavailable');
+    if(!target||target.kind!=='api'||!safeGoalApiEndpoint(target)||target.requiredTransport==='acp-api')throw Error('Pinned direct API connection unavailable');
     const local=isLocalModelUrl(target.baseUrl),key=target.secretName?secrets.modelKeys.get(target.secretName):local&&target.provider==='openai-compatible'?'local':undefined;
     if(!key)throw Error('Reviewed API credential missing');
     return new GoalApiModel(pin,{provider:target.provider,model:pin.model,baseUrl:target.baseUrl,temperature:target.temperature,apiKeySecretName:target.secretName},key,local?undefined:config.network.proxyUrl);
@@ -85,13 +89,14 @@ export async function startGoalApplication(workspace:string,webDir:string){
         const status=native.adapter!=='configured'?native.detail:modelPin!=='fixed'?'原生 ACP 需要固定且存在于保存列表的模型，运行时另行核实':'隔离执行配置待恢复';
         return {configured:false,label:target.name,status,blocked:true,policyBlocked:!!blocked,native,modelPin};
       }
+      if(target?.kind==='api'&&target.requiredTransport==='acp-api')return {configured:false,label:target.name,status:lane==='chat'?'受控 ACP API 连接仅用于后台执行，请分配独立主对话模型':goalAcpApiBridgeStatus(!!executionImageId).detail,blocked:true,policyBlocked:!!blocked};
       if(blocked)return {configured:false,label:target?.name??'',status:'隔离执行配置待恢复',blocked:true,policyBlocked:true};
       return {configured:false,label:target?.name??'',status:target?.kind==='api'&&!safeGoalApiEndpoint(target)?'历史接口地址不安全，原配置已保留':'未分配兼容模型'};
     }
   };
   const acpConnection=(pin:ModelPin)=>{
     const config=settings.get(),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version&&c.models.includes(pin.model));
-    if(!target||target.kind!=='api'||!safeGoalApiEndpoint(target)||!['openai','openai-compatible'].includes(target.provider))throw Error('ACP relay requires a pinned OpenAI-compatible API connection');
+    if(!target||target.kind!=='api'||!safeGoalApiEndpoint(target)||!isGoalAcpApiProvider(target.provider))throw Error('ACP relay requires a pinned OpenAI-compatible API connection');
     const baseUrl=target.baseUrl??(target.provider==='openai'?'https://api.openai.com/v1':'');
     if(!baseUrl)throw Error('ACP upstream URL missing');
     const local=isLocalModelUrl(baseUrl),key=target.secretName?secrets.modelKeys.get(target.secretName):local?'local':undefined;
@@ -149,7 +154,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
   for(const account of settings.get().emails??[])emailIdentities.reserve(account);
   host.refresh();
   routes.push(...createGoalControlPlaneRoutes({workspace,settings,secrets,browsers,email:emailService,emailIdentities,refresh:()=>{revokeMemory();host.refresh();},mcp:()=>gateway.snapshot(),skillVersions:host.skillView,
-    nativeProviders,modelStatus,runtimeMode:()=>host.port.runtimeMode(),stopped:()=>host.port.isStopped()}));
+    nativeProviders,acpApiBridgeConfigured:!!executionImageId,modelStatus,runtimeMode:()=>host.port.runtimeMode(),stopped:()=>host.port.isStopped()}));
   const web=new WebChannel(webDir,routes,new EventBus(),{port:process.env.KITH_PORT!==undefined?Number(process.env.KITH_PORT):undefined,
     sessions:new WebSessions(workspace),entryPage:'goal-app.html',getHealthStatus:()=>({online:true,mode:host.port.runtimeMode()==='active'?'goal-active':'goal-candidate'})});
   try{

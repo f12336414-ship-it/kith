@@ -97,7 +97,7 @@ export async function renderModelSettings(root, ctx, focus) {
       const changed = !equal(selected, before) || (slug && !!inherited !== !data.workstreams[slug]?.[lane]);
       const native=isGoalNative(target,features);
       const missingHistorical = features?.legacyAssignments===false && !!selected && !target;
-      const problem = !target ? (missingHistorical?'历史连接已不可用 · 原分配保留':'尚未分配') : native ? nativeAssignmentProblem(target,selected?.model) : target.goalSupported===false ? (target.status||'执行配置待核实') : needsBrowser(ws, lane) && !target.browser ? '缺少浏览器工具' : '';
+      const problem = !target ? (missingHistorical?'历史连接已不可用 · 原分配保留':'尚未分配') : native ? nativeAssignmentProblem(target,selected?.model) : target.requiredTransport==='acp-api'&&lane==='chat'?'仅用于后台 ACP 执行':target.goalSupported===false ? (target.status||'执行配置待核实') : needsBrowser(ws, lane) && !target.browser ? '缺少浏览器工具' : '';
       const title = ws.title + ' · ' + lanes[lane];
       if (changed) changes.push(title + '　' + describe(before) + ' → ' + describe(selected) + (inherited ? '（继承）' : '（指定）'));
       // Goal keeps unresolved historical lanes unchanged while an independent lane is assigned.
@@ -105,7 +105,7 @@ export async function renderModelSettings(root, ctx, focus) {
       return `<button type="button" aria-label="${esc(title + ' ' + describe(selected))}" data-slug="${esc(slug)}" data-lane="${lane}"
         class="model-cell ${inherited ? 'inherited' : ''} ${changed ? 'changed' : ''} ${problem ? 'invalid' : ''}">
         <span class="model-cell-heading"><b>${esc(target?.name || (missingHistorical?'原连接记录':'选择连接'))}</b><span>⌄</span></span>
-        ${native?nativeStatusMarkup(target,{choice:selected,compact:true}):`<span class="model-caption">${esc(missingHistorical?problem+' · '+(selected.model||'未固定模型'):problem || selected?.model || '自动')}${inherited ? ' · 跟随全局' : slug ? ' · 已指定' : ''}</span>`}
+        ${native?nativeStatusMarkup(target,{choice:selected,compact:true}):`<span class="model-caption">${esc(missingHistorical?problem+' · '+(selected.model||'未固定模型'):problem || selected?.model || '自动')}${target?.requiredTransport==='acp-api'?' · 受控 ACP API 中继':''}${inherited ? ' · 跟随全局' : slug ? ' · 已指定' : ''}</span>`}
         ${native&&problem?`<span class="model-caption">${esc(problem)} · 原分配保留</span>`:''}
       </button>`;
     }
@@ -152,7 +152,7 @@ export async function renderModelSettings(root, ctx, focus) {
       <label class="field">使用连接
         <select id="model-target">
           ${slug ? `<option value="">跟随全局 · ${esc(describe(global))}</option>` : '<option value="" disabled>请选择连接</option>'}
-          ${data.connections.map(c => `<option value="${esc(c.id)}" ${required && !c.browser ? 'disabled' : ''}>${esc(c.name)} · ${c.kind.toUpperCase()}${isGoalNative(c,features)?' · '+esc(nativeAdapterLabel(c)):required && !c.browser ? '（缺少浏览器）' : ''}</option>`).join('')}
+          ${data.connections.map(c => `<option value="${esc(c.id)}" ${required && !c.browser || c.requiredTransport==='acp-api'&&lane==='chat' ? 'disabled' : ''}>${esc(c.name)} · ${c.requiredTransport==='acp-api'?'受控 ACP API 中继':c.kind.toUpperCase()}${isGoalNative(c,features)?' · '+esc(nativeAdapterLabel(c)):required && !c.browser ? '（缺少浏览器）' : ''}</option>`).join('')}
         </select>
       </label>
       <label class="field">模型<select id="model-id"></select></label>
@@ -168,8 +168,9 @@ export async function renderModelSettings(root, ctx, focus) {
     const current=()=>find(target.value ? {connectionId:target.value}:global);
     const updateAvailability=()=>{
       const item=current(),native=isGoalNative(item,features);
-      const unavailable=!item||item.goalSupported===false||(required&&!item.browser)||(native&&!nativeCanAssign(item,model.value));
-      const message=!item?'请先添加或选择连接':native?(nativeAssignmentProblem(item,model.value)||'所选固定模型来自已保存配置；隔离、登录和实际模型仍待执行核实'):item.goalSupported===false?(item.status||'执行配置待核实，不能作为新分配'):unavailable?'该操作需要浏览器 MCP，请选择支持的连接':[item.status,item.browser?'支持浏览器 MCP':'内置工具','后台并发 '+item.maxTasks].join(' · ');
+      const chatBridge=item?.requiredTransport==='acp-api'&&lane==='chat';
+      const unavailable=!item||chatBridge||item.goalSupported===false||(required&&!item.browser)||(native&&!nativeCanAssign(item,model.value));
+      const message=!item?'请先添加或选择连接':chatBridge?'受控 ACP API 连接仅用于后台执行':native?(nativeAssignmentProblem(item,model.value)||'所选固定模型来自已保存配置；隔离、登录和实际模型仍待执行核实'):item.goalSupported===false?(item.status||'执行配置待核实，不能作为新分配'):unavailable?'该操作需要浏览器 MCP，请选择支持的连接':[item.status,item.browser?'支持浏览器 MCP':'内置工具','后台并发 '+item.maxTasks].join(' · ');
       content.querySelector('[role=status]').textContent=message;
       content.querySelector('[data-native-picker]').innerHTML=native?nativeStatusMarkup(item,{choice:{model:model.value}}):'';
       apply.disabled=unavailable||(!target.value&&!slug);

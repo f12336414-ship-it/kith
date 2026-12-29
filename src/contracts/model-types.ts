@@ -51,7 +51,7 @@ export type ModelConnection = {
   secretName?: string;
 } & (
   | { kind: 'acp'; acp: Omit<AcpSettings, 'model'> }
-  | { kind: 'api'; provider: ModelProviderKind; baseUrl?: string; temperature?: number }
+  | { kind: 'api'; provider: ModelProviderKind; baseUrl?: string; temperature?: number; requiredTransport?: 'acp-api' }
 );
 
 export interface ModelCatalog {
@@ -118,4 +118,14 @@ export function safeGoalApiEndpoint(c:Pick<ModelProviderSettings,'provider'|'bas
     const url=new URL(c.baseUrl);
     return !url.username&&!url.password&&!url.search&&!url.hash&&(url.protocol==='https:'||url.protocol==='http:'&&isLocalModelUrl(c.baseUrl));
   }catch{return false;}
+}
+
+
+export const GOAL_ACP_API_PROVIDERS = ['openai','openai-compatible'] as const;
+export function isGoalAcpApiProvider(provider:ModelProviderKind):boolean {
+  return GOAL_ACP_API_PROVIDERS.some(p=>p===provider);
+}
+export function goalAcpApiBridgeStatus(configured:boolean) {
+  return {state:configured?'configured' as const:'image_required' as const,compatibleProviders:GOAL_ACP_API_PROVIDERS,lane:'task' as const,
+    detail:configured?'已配置受审镜像；实际执行时核实隔离环境。上游仍使用 API 凭据及计费。':'需要配置经过审核的 ACP 镜像；不会自动降级为直连 API。'};
 }

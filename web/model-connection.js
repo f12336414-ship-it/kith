@@ -72,7 +72,7 @@ export function renderConnectionList(root, ctx) {
   function row(c) {
     const usage = uses(c.id), goalNative=isGoalNative(c,ctx.features);
     const busy = c.active.length;
-    const caption = goalNative?[clients.find(p=>p.id===c.acp.preset)?.name||'原生 ACP','历史连接记录保留','历史配置并发 '+c.maxTasks]:[identity(c, clients), c.browser ? '浏览器 MCP' : c.kind === 'api' ? '仅内置工具' : '无浏览器', '并发 ' + c.maxTasks];
+    const caption = goalNative?[clients.find(p=>p.id===c.acp.preset)?.name||'原生 ACP','历史连接记录保留','历史配置并发 '+c.maxTasks]:[c.requiredTransport==='acp-api'?'受控 ACP API 中继':identity(c, clients), c.browser ? '浏览器 MCP' : c.kind === 'api' ? '仅内置工具' : '无浏览器', '并发 ' + c.maxTasks];
     const detail = c.models.join('、') || (goalNative?'尚无固定模型记录':'客户端自动选择');
     return `<article class="model-panel" data-id="${esc(c.id)}">
       <div class="model-actions"><strong>${esc(c.name)}</strong>
@@ -97,9 +97,9 @@ export function renderConnectionList(root, ctx) {
   }
   root.innerHTML = `${addedId ? `<div class="model-notice model-actions"><b>连接已保存，现有分配保持不变</b>
       <button class="btn btn-sm" data-later>稍后</button><button class="btn btn-sm btn-primary" data-now>立即分配</button></div>` : ''}
-    ${['acp', 'api'].map(kind => {
-      const items = connections.filter(c => c.kind === kind);
-      return `<div class="model-group"><b>${kind === 'acp' ? 'ACP 客户端' : '直连 API'} · ${items.length}</b>
+    ${['acp', 'acp-api', 'api'].filter(kind=>kind!=='acp-api'||ctx.features?.nativeAcpDirectory).map(kind => {
+      const items = connections.filter(c => (c.requiredTransport==='acp-api'?'acp-api':c.kind) === kind);
+      return `<div class="model-group"><b>${kind === 'acp' ? 'ACP 原生客户端' : kind==='acp-api'?'受控 ACP API 中继':'直连 API'} · ${items.length}</b>
         ${items.length ? items.map(row).join('') : `<div class="model-caption">${kind === 'acp' ? (ctx.features?.oauth===false?'原生 ACP 接入需要适配资格、隔离和账号核实；历史连接记录不需要重新绑定。':'可添加已登录的客户端或新账号') : '支持官方接口、兼容网关与本地模型'}</div>`}</div>`;
     }).join('')}`;
   root.querySelector('[data-now]')?.addEventListener('click', assign);
@@ -182,10 +182,12 @@ export function renderConnectionForm(root, ctx, existing) {
     </form>
   </div>`;
   const get = sel => root.querySelector(sel);
-  if(ctx.features?.oauth===false){const acp=root.querySelector('[data-kind=acp]');if(acp){acp.disabled=true;acp.title='原生 ACP 新连接尚未开放核实流程；原连接记录保留，无需重新绑定';}}
-  const form = get('form'), fields = get('[data-fields]'), result = get('[data-result]'), save = get('[data-save]');
+  const directoryMode=ctx.features?.nativeAcpDirectory===true;
+  if(ctx.features?.oauth===false&&!directoryMode){const acp=get('[data-kind=acp]');if(acp){acp.disabled=true;acp.title='原生 ACP 新连接尚未开放核实流程；原连接记录保留，无需重新绑定';}}
+  const form = get('form'), fields = get('[data-fields]'), result = get('[data-result]');
+  let save=get('[data-save]');
   const value = name => form.elements.namedItem(name)?.value.trim() || '';
-  let kind, flow, version = 0, token;
+  let kind, flow, version = 0, token, bridgeMode=false, directory=false;
   function invalidate() {
     version++;
     token = undefined;
@@ -205,19 +207,55 @@ export function renderConnectionForm(root, ctx, existing) {
   form.oninput = invalidate;
   const keyInput = (optional = false) => `<label class="field">API Key${optional ? '（留空沿用）' : ''}
     <input type="password" name="key" autocomplete="new-password" placeholder="${optional ? '填写新密钥可更新授权' : '仅保存在本机'}"></label>`;
+  function renderDirectory(){
+    const bridge=data.acpApiBridge??{};
+    const ready=bridge.state==='configured';
+    fields.innerHTML=`<div class="model-caption">原生客户端的账号绑定与运行隔离是两回事。已有账号无需在此重新绑定；当前仅允许经过审核的执行配置。</div>
+      ${clients.map(c=>`<article class="model-panel" data-acp-provider="${esc(c.id)}" data-native-adapter="${esc(c.native?.adapter||'unknown')}">
+        <strong>${esc(c.name)}</strong> <span class="badge-pill badge-warn">${esc(nativeAdapterLabel(c))}</span>
+        <p class="model-caption">${esc(c.native?.detail||'运行隔离尚未核实。')}</p>
+        ${c.native?.adapter==='configured'?'<p class="model-caption">新增账号仍须单独的隔离验证和本人授权；当前页面不启动登录或探测本机客户端。</p>':''}
+      </article>`).join('')}
+      <article class="model-panel" data-bridge-state="${esc(bridge.state||'unknown')}">
+        <strong>受控 ACP API 中继（OpenCode）</strong><p class="model-caption">${esc(bridge.detail||'执行配置待核实')}</p>
+        <p class="model-caption">后台任务在受控隔离环境执行，上游 API 凭据由主机中继；不是原生订阅登录，也不是免费调用。</p>
+        <button type="button" class="btn btn-primary" data-bridge-add ${ready?'':'disabled'}>添加受控 ACP API 连接</button>
+      </article>`;
+    get('[data-bridge-add]').onclick=()=>{if(ready)choose('bridge');};
+  }
   function choose(next) {
     cancel();
     invalidate();
-    kind = next;
+    bridgeMode=next==='bridge'||!!existing?.requiredTransport;
+    directory=directoryMode&&!existing&&next==='acp';
+    kind=bridgeMode?'api':next;
     const isApi = kind === 'api';
-    root.querySelectorAll('[data-kind]').forEach(btn => btn.setAttribute('aria-pressed', String(kind === btn.dataset.kind)));
+    const currentTab=bridgeMode?'acp':next;
+    root.querySelectorAll('[data-kind]').forEach(btn => btn.setAttribute('aria-pressed', String(currentTab === btn.dataset.kind)));
+    // Detach the previous probe button; an in-flight busy runner must never
+    // re-enable the directory's controls after a mode switch.
+    const probe=get('[data-test]');
+    const fresh=probe.cloneNode(true);
+    fresh.textContent='验证连接';
+    fresh.disabled=directory;
+    probe.replaceWith(fresh);
+    const previousSave=save;
+    save=previousSave.cloneNode(true);
+    save.disabled=true;
+    save.textContent='保存连接';
+    previousSave.replaceWith(save);
+    save.onclick=handleSave;
+    form.elements.model.closest('label').hidden=directory;
+    if(!existing){const pair=form.querySelector('.model-pair');pair.hidden=directory;for(const control of pair.querySelectorAll('input,select'))control.disabled=directory;}
+    if(directory){form.elements.model.required=false;form.elements.model.disabled=true;get('[data-cost]').textContent='请选择已配置的接入方式。';renderDirectory();return;}
+    form.elements.model.disabled=false;
     form.elements.model.required = isApi;
     form.elements.model.value = isApi ? existing?.models[0] || '' : '';
     form.elements.model.placeholder = isApi ? '输入服务商提供的模型 ID' : '留空使用自动选择，验证时获取模型列表';
-    get('[data-cost]').textContent = isApi ? '验证会发送一次简短请求，可能计费。' : '验证只建立会话，不发送对话。';
+    get('[data-cost]').textContent = bridgeMode?'验证上游 API，可能计费；隔离执行在实际任务中另行核实。':isApi ? '验证会发送一次简短请求，可能计费。' : '验证只建立会话，不发送对话。';
     fields.innerHTML = `<label class="field">${isApi ? '服务商' : '本地客户端'}
       <select name="provider" ${existing ? 'disabled' : ''}>${isApi
-        ? Object.entries(providers).map(([k, name]) => option(k, name, provider)).join('')
+        ? Object.entries(providers).filter(([k])=>!bridgeMode||['openai','openai-compatible'].includes(k)).map(([k, name]) => option(k, name, bridgeMode&&!existing?'openai-compatible':provider)).join('')
         : clients.map(c => option(c.id, c.name + (c.available ? ' · 已检测' : ' · 未检测到'), current)).join('') + option('custom', '自定义 ACP 命令', current)}
       </select></label><div data-identity class="model-content"></div>`;
     form.elements.provider.onchange = identityFields;
@@ -304,6 +342,7 @@ export function renderConnectionForm(root, ctx, existing) {
 
   form.onsubmit = event => {
     event.preventDefault();
+    if(directory)return;
     invalidate();
     const seq = version;
     void withBusyButton(get('[data-test]'), '验证中…', async () => {
@@ -311,7 +350,7 @@ export function renderConnectionForm(root, ctx, existing) {
       if (existing) request.id = existing.id;
       else {
         Object.assign(request, { name: value('name'), maxTasks: Number(value('maxTasks')), kind });
-        if (kind === 'api') Object.assign(request, { provider: value('provider'), baseUrl: value('url') || undefined });
+        if (kind === 'api') Object.assign(request, { provider: value('provider'), baseUrl: value('url') || undefined,...(bridgeMode?{requiredTransport:'acp-api'}:{}) });
         else if (value('provider') === 'custom') Object.assign(request, { preset: 'custom', customCommand: value('command'), customArgs: value('args').split(/\r?\n/).filter(Boolean) });
         else request.preset = value('provider');
       }
@@ -325,16 +364,16 @@ export function renderConnectionForm(root, ctx, existing) {
       if (seq !== version) return;
       if (!checked.ok) throw new Error([checked.detail, checked.actionHint].filter(Boolean).join(' · '));
       token = checked.token;
-      result.textContent = ['验证成功', checked.latencyMs + ' ms', checked.currentModel, checked.models?.length && checked.models.length + ' 个模型'].filter(Boolean).join(' · ');
+      result.textContent = [bridgeMode?'上游 API 验证成功（隔离运行尚待核实）':'验证成功', checked.latencyMs + ' ms', checked.currentModel, checked.models?.length && checked.models.length + ' 个模型'].filter(Boolean).join(' · ');
       get('#known-models').innerHTML = (checked.models || []).map(id => option(id, id)).join('');
       save.disabled = !token;
     }, err => { if (seq === version) fail(err); });
   };
-  save.onclick = () => withBusyButton(save, '保存中…', async () => {
-    if (!token) throw new Error('请先验证');
+  function handleSave(){return withBusyButton(save, '保存中…', async () => {
+    if (directory||!token) throw new Error('请先验证');
     const { id } = await send('/api/models/connections', { token });
     await refresh('connections', existing ? undefined : id);
-  }, fail);
+  }, fail);}
   root.querySelectorAll('[data-kind]').forEach(btn => btn.onclick = () => choose(btn.dataset.kind));
   choose(existing?.kind || (ctx.features?.oauth===false?'api':'acp'));
 }

@@ -33,5 +33,6 @@ try{
   const chrome=process.env.KITH_GOAL_BROWSER_BIN??spawnSync('sh',['-c','command -v google-chrome || command -v chromium || command -v chromium-browser'],{encoding:'utf8'}).stdout?.trim();
   if(!chrome)throw Error('Actual Chromium binary unavailable for browser acceptance');
   process.env.KITH_GOAL_BROWSER_BIN=chrome;
+  process.env.KITH_GOAL_REQUIRE_ONBOARDING_MATRIX='1';
   run(process.execPath,['--test','tests/*.test.mjs']);
 } catch(e){console.error('Real Docker acceptance gate failed:',e.message);process.exitCode=1;}

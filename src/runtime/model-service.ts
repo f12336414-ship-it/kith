@@ -25,6 +25,7 @@ interface Dependencies {
   usage?: Pick<UsageRepo, 'summaryByConnection'>;
   quotaProbe?: ConnectionQuotaProbe;
   onChange: () => void;
+  goalAcpApiBridgeConfigured?:()=>boolean;
 }
 
 interface Verified {
@@ -43,30 +44,25 @@ export class ModelService {
   constructor(private readonly deps: Dependencies) {
     this.quotaCache = new ModelQuotaCache(deps.quotaProbe);
   }
-
   private load(revision: number) {
     const { models } = this.deps.settings.get();
     if (models.revision !== revision) throw new Error('配置已更新，请刷新后重试');
     return models;
   }
-
   private commit(models: ModelCatalog) {
     models.revision++;
     this.deps.settings.update({ models });
     return { revision: models.revision };
   }
-
   private workstreams() {
     return this.deps.workstreams.list().map(ws => ({
       slug: ws.slug, title: ws.title, status: ws.status, browserProfile: ws.browserProfile,
       requiresBrowser: inferWorkstreamMcpTags(ws).some(browserTag),
     }));
   }
-
   private active(id: string) {
     return this.deps.tasks.listActive().filter(t => taskPin(t)?.connectionId === id);
   }
-
   private profile(c: ModelConnection) {
     if (c.kind !== 'acp' || c.secretName || c.acp.preset === 'custom') return undefined;
     return this.deps.oauth.listProfiles(c.acp.preset).find(p => p.id === c.acp.profileId);
@@ -121,7 +117,9 @@ export class ModelService {
     }));
     return { quotas };
   }
-
+  private assertBridgeConfigured(item:ModelConnection){
+    if(item.kind==='api'&&item.requiredTransport==='acp-api'&&!this.deps.goalAcpApiBridgeConfigured?.())throw Error('此连接要求受控 ACP 执行环境，镜像未配置；不会降级为直连 API');
+  }
   private resolvePin(models: ModelCatalog, lane: 'chat' | 'task', scopeId?: string, once?: ModelChoice, requiresBrowser = false, profile?: string): ModelPin {
     let pin = resolveModel(models, lane, scopeId, once);
     if (!once && this.cooldowns.isCoolingDown(pin.connectionId)) {
@@ -132,7 +130,9 @@ export class ModelService {
       });
       if (backup) pin = resolveModel(models, lane, scopeId, backup);
     }
-    if (models.connections.find(c => c.id === pin.connectionId)?.kind === 'api') pin.builtInOnly = true;
+    const selected=models.connections.find(c=>c.id===pin.connectionId)!;
+    this.assertBridgeConfigured(selected);
+    if (selected.kind === 'api') pin.builtInOnly = true;
     return pin;
   }
 
@@ -176,7 +176,6 @@ export class ModelService {
     this.cooldowns.clear(connectionId);
     this.failures.delete(connectionId);
   }
-
   private checkBrowser(models: ModelCatalog, pin: ModelPin, label: string, profile?: string) {
     const target = models.connections.find(c => c.id === pin.connectionId)!;
     const servers = browserServers(this.deps.mcps, target);
@@ -189,6 +188,7 @@ export class ModelService {
     const input = parse(probeRequest, body);
     const models = this.load(input.revision);
     const item = buildCandidate(input, models, this.deps.oauth, this.deps.keys);
+    this.assertBridgeConfigured(item);
     const proxy = this.deps.settings.get().network.proxyUrl;
     const engine = this.deps.factory(item, input.model, proxy, input.key);
     const result = await engine.testConnection!().finally(() => engine.dispose());
@@ -216,6 +216,7 @@ export class ModelService {
     clearTimeout(candidate.timer);
     this.verified.delete(token);
     const { item, revision, key, proxy } = candidate;
+    this.assertBridgeConfigured(item);
     const models = this.load(revision);
     if (proxy !== this.deps.settings.get().network.proxyUrl) throw new Error('网络配置已变化，请重新验证');
     if (item.kind === 'acp' && item.acp.profileId && item.acp.profileId !== 'default' && !item.secretName && !this.profile(item)?.loggedIn) {

@@ -5,12 +5,17 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import {spawn} from 'node:child_process';
-import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {CdpSessionClient} from '../dist/adapters/browser/cdp-session.js';
 import {WebSessions} from '../dist/adapters/channels/web-sessions.js';
+import {GoalAcpDockerCli} from '../dist/adapters/sandbox/goal-acp-docker-cli.js';
+if(process.env.KITH_GOAL_REQUIRE_ONBOARDING_MATRIX==='1'){
+  assert.ok(process.env.KITH_GOAL_BROWSER_BIN,'Release onboarding gate requires real Chromium');
+  assert.match(process.env.KITH_GOAL_OPENCODE_IMAGE??'',/^(sha256:)?[a-f0-9]{64}$/,'Release onboarding gate requires the reviewed real OpenCode Docker image');
+}
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(check,description,ms=12000){const limit=Date.now()+ms;let issue;while(Date.now()<limit){try{const value=await check();if(value)return value;}catch(e){issue=e;}await wait(75);}throw Error(description+(issue?': '+issue.message:''));}
 function localModel(t,model,key){
@@ -232,4 +237,215 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   await cdp.send('Fetch.disable');failInitialApi();
   await see('#notice');await text('#notice','合成启动数据暂时不可用');
   assert.deepEqual(browser.errors,[]);assert.deepEqual(browser.notFound,[]);
+});
+
+// Release coverage: real paired owner browser + backend, never a mock status-only
+// page. No native account is opened; unqualified native providers must fail closed.
+const historyAgy={id:'croa-history-fixture',name:'croa AGY 合成档案',kind:'acp',version:5,maxTasks:1,models:['historical-agy-model'],
+  verifiedAt:'2025-01-01T00:00:00.000Z',httpMcp:true,acp:{preset:'agy',profileId:'history-only-fixture'}};
+
+async function onboarding(t,{legacy=false,bridgeImage,configuredOnly=false,fakeExecution=false}={}){
+  const root=mkdtempSync(join(tmpdir(),'kith-onboarding-ui-')),workspace=join(root,'work'),home=join(root,'home'),marker=join(root,'unexpected-native-command');
+  mkdirSync(workspace);mkdirSync(home);
+  const choice={connectionId:historyAgy.id,model:historyAgy.models[0]};
+  const saved=legacy?{revision:7,connections:[historyAgy],defaults:{chat:choice,task:choice,chatFallbacks:[choice]},workstreams:{legacy:{task:choice}}}:null;
+  if(saved){mkdirSync(join(workspace,'config'));writeFileSync(join(workspace,'config','settings.json'),JSON.stringify({models:saved,memoryService:{enabled:false}}));}
+  if(legacy||fakeExecution)for(const name of ['agy','antigravity','codex','gemini','claude','opencode','docker'])writeFileSync(join(root,name),'#!/bin/sh\nprintf invoked >> "'+marker+'"\nexit 1\n',{mode:0o700});
+  let child,logs='',base;
+  const stop=async()=>{if(!child||child.exitCode!==null||child.signalCode!==null)return;child.kill('SIGTERM');await Promise.race([new Promise(r=>child.once('exit',r)),wait(4000)]);if(child.exitCode===null&&child.signalCode===null){child.kill('SIGKILL');await Promise.race([new Promise(r=>child.once('exit',r)),wait(1500)]);}};
+  t.after(async()=>{await stop();rmSync(root,{recursive:true,force:true});});
+  async function launch(image=bridgeImage){
+    logs='';
+    const env={...process.env,HOME:home,KITH_WORKSPACE_DIR:workspace,KITH_PORT:'0',KITH_RUNTIME_MODE:'goal'};
+    delete env.KITH_GOAL_ACP_IMAGE_ID;delete env.KITH_GOAL_NATIVE_CODEX_IMAGE_ID;delete env.KITH_GOAL_NATIVE_AGY_IMAGE_ID;
+    if(image)env.KITH_GOAL_ACP_IMAGE_ID=image;
+    if(legacy||fakeExecution)env.PATH=root+':'+process.env.PATH;
+    if(legacy){env.KITH_GOAL_NATIVE_AGY_IMAGE_ID='a'.repeat(64);if(configuredOnly)env.KITH_GOAL_NATIVE_CODEX_IMAGE_ID='b'.repeat(64);}
+    child=spawn(process.execPath,['dist/main.js'],{env,stdio:['ignore','pipe','pipe']});
+    child.stdout.on('data',c=>logs+=c);child.stderr.on('data',c=>logs+=c);
+    base=await until(()=>{if(child.exitCode!==null)throw Error(logs);return /Goal runtime ready on (http:\/\/127\.0\.0\.1:\d+)/.exec(logs)?.[1];},'onboarding actual Goal runtime failed');
+    return base;
+  }
+  await launch();
+  const browser=await startBrowser(t,root),sessions=new WebSessions(workspace,join(home,'.local','state','kith'));
+  await browser.viewport(1440,900);
+  async function pair(){
+    const {cdp,evaluate,see,fill,click,visible}=browser;
+    await cdp.send('Page.navigate',{url:base+'/'});
+    await until(()=>evaluate(`location.origin===${JSON.stringify(base)}&&document.readyState==='complete'&&(!!document.querySelector('.app-shell')||!!document.querySelector('#code'))`),'paired entry loaded');
+    if(await evaluate(visible('#code'))){await fill('#code',sessions.issue());await click('#pair button');}
+    await see('.app-shell:not([inert])[aria-busy=false]');
+  }
+  await pair();
+  return {browser,workspace,saved,marker,stop,launch,pair,get base(){return base;},get logs(){return logs;}};
+}
+
+async function addViaUi(b,item,name,key,bridge=false){
+  const {click,fill,text,fetchJson,see}=b;
+  await click('#settings-root [data-add]');
+  if(bridge){await click('#settings-root [data-kind=acp]');await see('#settings-root [data-bridge-add]:not([disabled])');await click('#settings-root [data-bridge-add]');}
+  else await click('#settings-root [data-kind=api]');
+  await fill('#settings-root input[name=name]',name);await fill('#settings-root select[name=provider]','openai-compatible');
+  await fill('#settings-root input[name=url]',item.url);await fill('#settings-root input[name=model]',item.model);await fill('#settings-root input[name=key]',key);
+  await click('#settings-root [data-test]:not([disabled])');await text('#settings-root [data-result]',bridge?'上游 API 验证成功（隔离运行尚待核实）':'验证成功');
+  await click('#settings-root [data-save]:not([disabled])');
+  return until(async()=>{const s=(await fetchJson('/api/models')).body;return s.connections?.find(c=>c.name===name);},'real added connection missing '+name);
+}
+
+for(const configuredOnly of [false,true])test('real Goal ACP directory keeps historical account, truthful provider status and isolated form state ('+(configuredOnly?'configured, not qualified':'image required')+')',{skip:!process.env.KITH_GOAL_BROWSER_BIN,timeout:75000},async t=>{
+  const f=await onboarding(t,{legacy:true,configuredOnly,bridgeImage:configuredOnly?'c'.repeat(64):undefined});
+  const b=f.browser,{cdp,evaluate,see,click,fill,text,fetchJson}=b;
+  const catalog=(await fetchJson('/api/models')).body;
+  assert.deepEqual(catalog.defaults,f.saved.defaults);assert.deepEqual(catalog.workstreams,f.saved.workstreams);
+  const old=catalog.connections.find(c=>c.id===historyAgy.id);assert.equal(old.native.adapter,'qualification_required');assert.equal(old.native.login,'unknown');
+  await click('#btn-open-settings');await click('#settings-root [data-add]');
+  // Regression: OAuth=false is account-transition policy, not a ban on discovering ACP choices.
+  await see('#settings-root [data-kind=acp]');
+  assert.equal(await evaluate("document.querySelector('#settings-root [data-kind=acp]').disabled"),false,'Goal ACP directory must be openable independently of OAuth');
+  await click('#settings-root [data-kind=acp]');
+  assert.equal((await fetchJson('/api/settings')).body.features.nativeAcpDirectory,true);
+  assert.equal(catalog.acpApiBridge.state,configuredOnly?'configured':'image_required');assert.equal(catalog.acpApiBridge.lane,'task');
+  assert.deepEqual([...catalog.acpApiBridge.compatibleProviders].sort(),['openai','openai-compatible']);
+  const expected={agy:'qualification_required',codex:configuredOnly?'configured':'image_required',gemini:'unsupported',claude:'unsupported',opencode:'unsupported'};
+  // Every advertised provider requires an explicit QA classification; newly advertised providers cannot silently inherit another provider's result.
+  assert.deepEqual(Object.fromEntries(catalog.clients.map(c=>[c.id,c.native.adapter])),expected);
+  for(const [id,adapter] of Object.entries(expected)){
+    const row='#settings-root [data-acp-provider='+id+']';await see(row);
+    assert.equal(await evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(row)});return e.dataset.nativeAdapter??e.querySelector('[data-native-adapter]')?.dataset.nativeAdapter})()`),adapter);
+    assert.equal(await evaluate(`!!document.querySelector(${JSON.stringify(row+' .badge-ok')})`),false);
+  }
+  const directoryLocked=()=>evaluate(`(()=>{const root=document.querySelector('#settings-root');return ['[data-test]','[data-save]'].every(s=>{const e=root.querySelector(s);return !e||e.disabled||!e.getClientRects().length})&&!root.querySelector('[data-login-new],input[name=command],input[name=key],input[name=code]')})()`);
+  assert.equal(await directoryLocked(),true,'directory cannot expose fake verification, login, arbitrary command or credential input');
+  assert.equal(await evaluate(`(()=>{const b=document.querySelector('#settings-root [data-bridge-add]');return !!b&&!b.disabled&&b.getClientRects().length>0})()`),configuredOnly,'bridge availability must be separate from native providers');
+  if(configuredOnly){
+    await click('#settings-root [data-bridge-add]');await see('#settings-root select[name=provider]');
+    assert.deepEqual(await evaluate("Array.from(document.querySelector('#settings-root select[name=provider]').options).map(o=>o.value).sort()"),['openai','openai-compatible']);
+    await click('#settings-root [data-kind=acp]');await see('#settings-root [data-acp-provider=agy]');assert.equal(await directoryLocked(),true);
+  }
+  const fixture=await localModel(t,'directory-api-fixture','synthetic-directory-key');
+  await click('#settings-root [data-kind=api]');
+  await fill('#settings-root input[name=name]','合成 API 目录切换');await fill('#settings-root select[name=provider]','openai-compatible');
+  await fill('#settings-root input[name=url]',fixture.url);await fill('#settings-root input[name=model]',fixture.model);await fill('#settings-root input[name=key]','synthetic-directory-key');
+  let pending,done=false;
+  const hold=cdp.onEvent('Fetch.requestPaused',e=>{if(!pending)pending=e;else void cdp.send('Fetch.continueRequest',{requestId:e.requestId});});
+  const loaded=cdp.onEvent('Network.loadingFinished',e=>{if(e.requestId===pending?.networkId)done=true;});
+  await cdp.send('Fetch.enable',{patterns:[{urlPattern:f.base+'/api/models/probe',requestStage:'Request'}]});
+  await click('#settings-root [data-test]:not([disabled])');await until(()=>pending,'actual API validation request did not pause');
+  await click('#settings-root [data-kind=acp]');await see('#settings-root [data-acp-provider=agy]');
+  await cdp.send('Fetch.continueRequest',{requestId:pending.requestId});await cdp.send('Fetch.disable');hold();
+  await until(()=>done,'old API validation did not complete');loaded();assert.ok(fixture.seen.length>0,'a genuine synthetic provider request had completed');
+  await evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
+  assert.equal(await directoryLocked(),true,'a late real API probe must not enable any ACP validation or saving');
+  await click('#settings-root [data-kind=api]');await see('#settings-root select[name=provider]');
+  assert.equal(await evaluate("document.querySelector('#settings-root [data-save]').disabled"),true,'a new API mode must not inherit previous probe token');
+  assert.ok(await evaluate("!document.querySelector('#settings-root input[name=key]')||document.querySelector('#settings-root input[name=key]').value===''"),'previous credential must not leak into a new mode');
+  assert.deepEqual((await fetchJson('/api/models')).body.defaults,f.saved.defaults);
+  assert.deepEqual((await fetchJson('/api/models')).body.workstreams,f.saved.workstreams);
+  const denied=await fetchJson('/api/models/probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:catalog.revision,kind:'acp',name:'not-qualified',preset:'agy',maxTasks:1,model:historyAgy.models[0]})});
+  assert.equal(denied.status,200);assert.equal(denied.body.ok,false);assert.equal(denied.body.token,undefined);assert.equal(denied.body.native.adapter,'qualification_required');
+  await click('#settings-root [data-back]');await click('#settings-root [data-tab=connections]');await text('article[data-id='+historyAgy.id+']','原连接记录已保留');
+  const after=await fetchJson('/api/models');assert.deepEqual(after.body.defaults,f.saved.defaults);assert.deepEqual(after.body.workstreams,f.saved.workstreams);
+  assert.equal(after.body.revision,f.saved.revision);assert.deepEqual(after.body.connections.map(c=>[c.id,c.version,c.verifiedAt,c.models,c.acp?.profileId]),[[historyAgy.id,historyAgy.version,historyAgy.verifiedAt,historyAgy.models,historyAgy.acp.profileId]]);
+  assert.equal(existsSync(f.marker),false,'candidate or catalog inspection must not launch native CLI or Docker');
+  assert.deepEqual(b.errors,[]);assert.deepEqual(b.notFound,[]);
+});
+
+test('actual bridge UI verifies only synthetic upstream, persists task-only intent and blocks when its image is removed',{skip:!process.env.KITH_GOAL_BROWSER_BIN,timeout:90000},async t=>{
+  // An image-shaped identifier tests configured (not proven operational) state. Any actual
+  // Docker/CLI command is a local sentinel, not a container or native-account test.
+  const f=await onboarding(t,{bridgeImage:'d'.repeat(64),fakeExecution:true}),b=f.browser,{click,fill,see,evaluate,fetchJson}=b;
+  const upstream=await localModel(t,'partial-bridge-fixture','synthetic-bridge-fixture-key');
+  await click('#btn-open-settings');
+  const bridge=await addViaUi(b,upstream,'明确受控 ACP 测试连接','synthetic-bridge-fixture-key',true);
+  assert.equal(bridge.kind,'api');assert.equal(bridge.requiredTransport,'acp-api');
+  assert.equal(bridge.acpApiBridge.state,'configured');assert.equal(bridge.acpApiBridge.required,true);
+  assert.ok(upstream.seen.length>0);let catalog=(await fetchJson('/api/models')).body;
+  assert.deepEqual(catalog.defaults,{},'saving must not silently assign an existing or new lane');
+  const incompatible=await fetchJson('/api/models/probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:catalog.revision,kind:'api',provider:'google',name:'incompatible',key:'synthetic-test-key',model:'not-real',requiredTransport:'acp-api',maxTasks:1})});
+  assert.equal(incompatible.status,200);assert.equal(incompatible.body.ok,false);assert.equal(incompatible.body.token,undefined);
+  const choice={connectionId:bridge.id,model:upstream.model};
+  const main=await fetchJson('/api/models/routes',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:catalog.revision,defaults:{chat:choice},workstreams:catalog.workstreams})});
+  assert.equal(main.status,400);
+  await click('#settings-root [data-tab=routes]');await click('#settings-root [data-slug=""][data-lane=chat]');await see('#model-target');
+  assert.equal(await evaluate(`Array.from(document.querySelector('#model-target').options).find(o=>o.value===${JSON.stringify(bridge.id)}).disabled`),true);
+  await click('#settings-root [data-back]');await click('#settings-root [data-slug=""][data-lane=task]');await fill('#model-target',bridge.id);
+  await click('#settings-root [data-apply]:not([disabled])');await click('#settings-root .model-save [data-save]:not([disabled])');
+  await until(async()=>{catalog=(await fetchJson('/api/models')).body;return catalog.defaults?.task?.connectionId===bridge.id;},'explicit task-only assignment was not persisted');
+  assert.equal(catalog.defaults.chat,undefined);
+  await f.stop();const count=upstream.seen.length;await f.launch(null);await f.pair();
+  catalog=(await fetchJson('/api/models')).body;
+  assert.equal(catalog.connections.find(c=>c.id===bridge.id).requiredTransport,'acp-api');assert.deepEqual(catalog.defaults.task,choice);
+  assert.equal(catalog.acpApiBridge.state,'image_required');assert.equal(catalog.connections.find(c=>c.id===bridge.id).goalSupported,false);
+  const health=(await fetchJson('/api/goal-runtime')).body.models;assert.equal(health.task.configured,false);assert.equal(health.task.blocked,true);assert.equal(health.chat.configured,false);
+  const rejected=await fetchJson('/api/models/probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:catalog.revision,id:bridge.id,model:upstream.model})});
+  assert.equal(rejected.status,200);assert.equal(rejected.body.ok,false);assert.equal(rejected.body.token,undefined);
+  const goal=await fetchJson('/api/goal-runtime/goals',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({goal:{kind:'once',title:'must stay blocked',objective:'compute synthetic marker',acceptance:['marker'],constraints:[],authorizationRef:null,triggerSpec:null,requiredCapabilities:['goal.compute']}})});
+  assert.equal(goal.status,201);await wait(1700);
+  const snapshot=(await fetchJson('/api/goal-runtime')).body;assert.equal(snapshot.runs.some(r=>r.goalId===goal.body.goalId&&r.state==='succeeded'),false);
+  assert.equal(upstream.seen.length,count,'missing bridge image must not perform a direct API call');
+  const db=new DatabaseSync(join(f.workspace,'kith.db'),{readOnly:true});try{assert.equal(db.prepare("SELECT count(*) n FROM goal_sandbox_owner_routes").get().n,0);assert.equal(db.prepare("SELECT count(*) n FROM goal_attempts").get().n,0);}finally{db.close();}
+  assert.deepEqual(b.errors,[]);assert.deepEqual(b.notFound,[]);
+});
+
+// Mandatory when verify-real-sandbox supplies the actual reviewed OpenCode image. This is
+// specifically the UI onboarding-to-real-runtime path, not the separate preseeded ACP test.
+test('actual Goal UI adds a reviewed ACP bridge connection, verifies/saves, assigns task lane, physically executes and recovers',{skip:!(process.env.KITH_GOAL_BROWSER_BIN&&process.env.KITH_GOAL_OPENCODE_IMAGE),timeout:150000},async t=>{
+  const image=process.env.KITH_GOAL_OPENCODE_IMAGE,main=await localModel(t,'onboarding-main','synthetic-main-key'),task=await localModel(t,'onboarding-task','synthetic-bridge-key');
+  const f=await onboarding(t,{bridgeImage:image}),b=f.browser,{click,fill,text,fetchJson}=b;
+  await click('#btn-open-settings');
+  const mainConnection=await addViaUi(b,main,'真实验收 Main API','synthetic-main-key');
+  const taskConnection=await addViaUi(b,task,'真实验收 ACP Bridge','synthetic-bridge-key',true);
+  assert.equal(taskConnection.requiredTransport,'acp-api','explicit ACP choice must persist independently of environment configuration');
+  const catalog=(await fetchJson('/api/models')).body;
+  const changed=await fetchJson('/api/models/routes',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:catalog.revision,defaults:{chat:{connectionId:taskConnection.id,model:task.model}},workstreams:catalog.workstreams})});
+  assert.equal(changed.status,400,'task-only ACP-bridge selection cannot be converted to a Main direct API');
+  await click('#settings-root [data-tab=routes]');
+  for(const [lane,id] of [['chat',mainConnection.id],['task',taskConnection.id]]){await click('#settings-root [data-slug=""][data-lane='+lane+']');await fill('#model-target',id);await click('#settings-root [data-apply]:not([disabled])');}
+  await click('#settings-root .model-save [data-save]:not([disabled])');
+  const assignments=await until(async()=>{const r=(await fetchJson('/api/models')).body;return r.defaults.chat?.connectionId===mainConnection.id&&r.defaults.task?.connectionId===taskConnection.id?r.defaults:false;},'real lane assignments not saved');
+  await click('#btn-close-settings');await click('.nav-item[data-view=chat]');
+  await fill('#chat-input','你好，检查配置');await click('#chat-form button[type=submit]');await text('#chat-history','配置验收通过');
+  await fill('#chat-input','创建临时验收目标');await click('#chat-form button[type=submit]');
+  // Distinct planner/worker/verifier containers may progress asynchronously; never treat a stuck stage as success.
+  let run,progress='',last=Date.now();const deadline=Date.now()+65000;
+  while(Date.now()<deadline){
+    const state=(await fetchJson('/api/goal-runtime')).body;
+    run=state.runs.find(r=>r.title==='浏览器配置验收');
+    if(run?.state==='succeeded'&&run.accepted)break;
+    const stage=JSON.stringify([state.occurrences.map(o=>[o.goalId,o.state,o.reason]),run?.state,run?.tasks.map(t=>[t.id,t.state,t.attempts.map(a=>[a.id,a.state,a.stopped])]),run?.verifications?.map(v=>[v.id,v.state,v.reason])]);
+    if(stage!==progress){progress=stage;last=Date.now();}
+    if(Date.now()-last>20000)throw Error('ACP Goal stopped progressing: '+progress+' logs='+f.logs);
+    await wait(100);
+  }
+  assert.ok(run?.state==='succeeded'&&run.accepted,'configured ACP bridge Goal did not actually succeed: '+progress);
+  assert.ok(main.seen.some(c=>c.prompt.includes('You are Kith Main')&&c.model===main.model));
+  assert.ok(task.seen.some(c=>c.prompt.includes('You are the Goal planner')&&c.model===task.model));
+  assert.ok(task.seen.some(c=>c.prompt.includes('Owner Goal and current constraints')&&c.model===task.model));
+  assert.ok(task.seen.some(c=>c.prompt.includes('Independently verify')&&c.model===task.model));
+  const attempts=run.tasks.flatMap(t=>t.attempts);assert.ok(attempts.length>0);
+  for(const a of attempts){assert.equal(a.stopped,true);assert.equal(a.sandbox.ref.backendId,'docker');assert.equal(a.sandbox.enforcementVerified,true);assert.equal(a.sandbox.executionStopped,true);}
+  const db=new DatabaseSync(join(f.workspace,'kith.db'),{readOnly:true});let resources;
+  try{
+    const workers=db.prepare('SELECT * FROM goal_acp_resources').all(),aux=db.prepare('SELECT * FROM goal_aux_acp_resources').all();
+    assert.equal(workers.length,attempts.length);assert.ok(aux.length>=2,'planner and verifier need physical auxiliary resources');
+    resources=[...workers,...aux];
+    const routes=db.prepare('SELECT * FROM goal_sandbox_owner_routes').all();
+    assert.equal(routes.length,resources.length);
+    for(const r of routes){assert.equal(r.backend_id,'docker');assert.equal(r.state,'stopped');assert.equal(r.enforcement_verified,1);assert.equal(r.execution_stopped,1);assert.ok(r.instance_id&&r.proof_revision);}
+    for(const r of resources){assert.equal(r.image_id,image.replace(/^sha256:/,''));assert.equal(r.start_admitted,1);assert.equal(r.cleaned,1);assert.equal(r.auth_volume_json,null);assert.match(r.container_id,/^[a-f0-9]{64}$/);}
+  }finally{db.close();}
+  const cli=new GoalAcpDockerCli(),daemon=await cli.daemon();
+  for(const r of resources){assert.equal(r.daemon_id,daemon);assert.equal(await cli.absent(r.container_id),true,'physical container stop must be independently observed');}
+  await f.stop();const count=main.seen.length+task.seen.length;
+  // Recover with the original image/configuration and retained selected models; do not repeat a completed Goal.
+  await f.launch(image);await f.pair();assert.deepEqual((await fetchJson('/api/models')).body.defaults,assignments);
+  let recovered=(await fetchJson('/api/goal-runtime')).body;assert.equal(recovered.runs.find(r=>r.id===run.id).state,'succeeded');
+  await wait(1700);assert.equal(main.seen.length+task.seen.length,count,'completed Goal was replayed after restart');
+  await f.stop();await f.launch(null);await f.pair();
+  recovered=(await fetchJson('/api/goal-runtime')).body;
+  assert.equal(recovered.runs.find(r=>r.id===run.id).state,'succeeded');assert.equal(recovered.models.task.configured,false);
+  assert.equal(recovered.models.task.blocked,true,'removed bridge image must block rather than downgrade');
+  const retained=(await fetchJson('/api/models')).body;assert.deepEqual(retained.defaults,assignments);
+  assert.equal(retained.connections.find(c=>c.id===taskConnection.id).requiredTransport,'acp-api');assert.equal(main.seen.length+task.seen.length,count);
+  assert.deepEqual(b.errors,[]);assert.deepEqual(b.notFound,[]);
 });

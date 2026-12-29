@@ -25,6 +25,7 @@ export function createEngineFactory(
         : undefined;
       return new AcpEngine({ ...target.acp, model }, key, home, 12000, proxy, managedHome);
     }
+    if(target.requiredTransport==='acp-api')throw Error('Required isolated ACP API transport unavailable in this engine');
     const { provider, baseUrl, temperature, secretName } = target;
     const local = isLocalModelUrl(baseUrl);
     if (!key && !(local && provider === 'openai-compatible')) throw new Error('缺少 API 密钥');

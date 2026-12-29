@@ -21,7 +21,7 @@ export const goalControlPlaneFeatures={
   modelProbe:true,modelQuotas:false,sitesVerify:true,loginRequests:false,im:false,observability:false,
   health:true,backup:false,maintenance:false,archive:false,emailConnect:true,secretsWrite:true,mcpWrite:true,
   persona:true,toolsInspect:false,modelFallbacks:false,legacyAssignments:false,networkProbe:false,sandbox:false,
-  oauth:false,memoryService:true,approvalNotices:false,
+  oauth:false,nativeAcpDirectory:true,memoryService:true,approvalNotices:false,
 } as const;
 
 export function cleanGoalSettingText(v:string):string{

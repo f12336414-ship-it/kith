@@ -53,7 +53,7 @@ export function modelAdmission(catalog: ModelCatalog, task: TaskRecord, active: 
     return 'review';
   }
   const target = catalog.connections.find(c => c.id === pin.connectionId);
-  if (!target || target.version !== pin.version || (pin.model ? !target.models.includes(pin.model) : target.kind !== 'acp')) return 'review';
+  if (!target || target.kind==='api'&&target.requiredTransport==='acp-api' || target.version !== pin.version || (pin.model ? !target.models.includes(pin.model) : target.kind !== 'acp')) return 'review';
   let used = 0;
   for (const item of active) {
     if (taskPin(item.task)?.connectionId === pin.connectionId && ++used >= target.maxTasks) return 'wait';

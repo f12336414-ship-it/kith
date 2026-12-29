@@ -62,6 +62,10 @@ test('Goal application actual paired HTTP settings, model verification and runti
   const post=async(method,url,body)=>{const r=await api(method,url,body,owner);assert.equal(r.status,200,JSON.stringify(r.body));return r.body;};
   let settings=await get('/api/settings'),catalog=await get('/api/models');
   assert.ok(settings.features.modelProbe);assert.equal(settings.features.oauth,false);
+  assert.equal(settings.features.nativeAcpDirectory,true);assert.equal(catalog.acpApiBridge.state,'image_required');
+  assert.deepEqual(catalog.acpApiBridge.compatibleProviders,['openai','openai-compatible']);
+  const bridgeDenied=await post('POST','/api/models/probe',{revision:catalog.revision,name:'Unavailable bridge',kind:'api',provider:'openai-compatible',model:'fixture-model',maxTasks:1,baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',requiredTransport:'acp-api'});
+  assert.equal(bridgeDenied.ok,false);assert.equal(bridgeDenied.token,undefined);assert.equal(prompts.length,0);
   assert.equal(settings.settings.models.connections.length,2);
   assert.doesNotMatch(JSON.stringify([catalog,settings]),/SECRET-PROXY|PRIVATE-URL|hidden-payload/);
   assert.ok(readFileSync(join(workspace,'config','secrets.env'),'utf8').includes('historical-secret-preserve'));
