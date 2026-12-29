@@ -25,7 +25,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
     return new GoalApiModel(pin,{provider:target.provider,model:pin.model,baseUrl:target.baseUrl,temperature:target.temperature,apiKeySecretName:target.secretName},key,local?undefined:config.network.proxyUrl);
   };
   const host=createGoalRuntimeHost({workspace,model,openModel,onError:code=>console.warn('[kith] Goal runtime:',code)});
-  const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,createGoal:g=>host.kernel.createGoal(g),installRoot:r=>host.authority.installOwnerAuthorization(r),
+  const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,chat:host.chat,createGoal:g=>host.kernel.createGoal(g),installRoot:r=>host.authority.installOwnerAuthorization(r),
     pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
   const web=new WebChannel(webDir,routes,new EventBus(),{port:process.env.KITH_PORT!==undefined?Number(process.env.KITH_PORT):undefined,
     sessions:new WebSessions(workspace),entryPage:'goal-candidate.html',getHealthStatus:()=>({online:true,mode:'goal-candidate'})});

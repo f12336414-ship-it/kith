@@ -18,7 +18,8 @@ test('reconstructed actual Main uses one Goal scheduler, real API streaming/arti
     const body=JSON.parse(Buffer.concat(parts).toString()),raw=body.messages.at(-1).content,prompt=typeof raw==='string'?raw:JSON.stringify(raw);
     seen.push({prompt,body,path:req.url});
     let answer;
-    if(prompt.includes('You are the Goal planner'))answer=JSON.stringify({tasks:[
+    if(prompt.includes('You are Kith Main'))answer=JSON.stringify({kind:'goal',title:'second',goalKind:'once',acceptance:['final 42'],capabilities:['goal.compute']});
+    else if(prompt.includes('You are the Goal planner'))answer=JSON.stringify({tasks:[
       {key:'first',objective:'produce fixture',acceptance:['value 42'],capabilities:['goal.compute'],dependsOn:[],outputs:['value'],effectRisk:'read_only',maxAttempts:1},
       {key:'second',objective:'summarize fixture',acceptance:['final 42'],capabilities:['goal.compute'],dependsOn:['first'],inputs:[{taskKey:'first',artifactKey:'value'}],effectRisk:'read_only',maxAttempts:1}
     ]});
@@ -62,6 +63,27 @@ test('reconstructed actual Main uses one Goal scheduler, real API streaming/arti
   let view;try{await until(async()=>{view=await request('').then(r=>r.json());return view.runs.find(r=>r.goalId===first)?.state==='succeeded';});}catch(e){throw Error(JSON.stringify({logs,view,calls:seen.map(s=>s.prompt.slice(0,120))}));}
   assert.ok(seen.some(x=>x.prompt.includes('Declared upstream evidence')&&x.prompt.includes('synthetic upstream 42')));
   assert.ok(seen.every(x=>!x.body.tools?.length));
+  if(process.env.KITH_MAIN_BROWSER==='1'){
+    const {chromium}=await import(process.env.KITH_PLAYWRIGHT_MODULE);
+    const browser=await chromium.launch({executablePath:process.env.KITH_TEST_CHROMIUM,headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-gpu']});
+    try{
+      const page=await browser.newPage({viewport:{width:1280,height:800}}),errors=[];
+      page.on('pageerror',e=>errors.push(e.message));
+      await page.route('**/*',r=>r.request().url().startsWith(base+'/')?r.continue():r.abort());
+      await page.goto(base+'/');
+      await page.locator('#code').fill(sessions.issue());
+      await Promise.all([page.waitForNavigation({waitUntil:'load'}),page.getByRole('button',{name:'配对并打开 Kith'}).click()]);
+      await page.getByRole('heading',{name:'对话',exact:true}).waitFor();
+      await page.locator('[data-view=tasks]').click();
+      await page.getByRole('button',{name:'执行记录',exact:true}).click();
+      await page.getByText('业务目标已验收', {exact:false}).first().waitFor();
+      await page.locator('[data-view=workers]').click();
+      await page.getByText('综合执行',{exact:true}).waitFor();
+      await page.setViewportSize({width:390,height:844});
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+2),false);
+      assert.deepEqual(errors,[]);
+    }finally{await browser.close();}
+  }
   const db=new DatabaseSync(join(workspace,'kith.db'),{readOnly:true});
   assert.equal(db.prepare("SELECT COUNT(*) n FROM goal_artifacts WHERE state='accepted'").get().n,1);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM goal_execution_resources WHERE execution_state<>'stopped'").get().n,0);
@@ -72,9 +94,17 @@ test('reconstructed actual Main uses one Goal scheduler, real API streaming/arti
   const permanent=view.workers.find(w=>w.id==='goal-compute');assert.ok(permanent);
   assert.equal((await request('/workers/goal-compute/retire',{revision:'stale'})).status,409);
   assert.equal((await request('/workers/goal-compute/retire',{revision:permanent.revision})).status,200);
-  const second=await create('second');
+  assert.equal((await request('/chat',{requestId:'second-owner-message',text:'请再次计算合成资料并完成 final 42'})).status,202);
+  assert.equal((await request('/chat',{requestId:'second-owner-message',text:'请再次计算合成资料并完成 final 42'})).status,202);
+  const second=await until(async()=>{const snapshot=await request('').then(r=>r.json());return snapshot.goals.find(g=>g.title==='second')?.id;});
   try{await until(async()=>{view=await request('').then(r=>r.json());return view.runs.find(r=>r.goalId===second)?.state==='succeeded'&&!view.workers.some(w=>w.lifecycle==='temporary');});}catch(e){throw Error(JSON.stringify({logs,view,calls:seen.map(s=>s.prompt.slice(0,120))}));}
   const run=view.runs.find(r=>r.goalId===second),ids=run.tasks.flatMap(t=>t.attempts.map(a=>a.workerId));
   assert.ok(ids.length===2&&ids.every(id=>id.startsWith('goal-temp:')));assert.equal(new Set(ids).size,1);
   assert.equal(view.workers.some(w=>w.id==='goal-compute'),false);
+  assert.equal(view.goals.filter(g=>g.title==='second').length,1);
+  const chat=await request('/chat').then(r=>r.json());
+  assert.equal(chat.messages.filter(m=>m.role==='user'&&m.text.includes('再次')).length,1);
+  assert.ok(chat.messages.some(m=>m.role==='assistant'&&m.text.includes('已登记目标')));
+  assert.ok(seen.some(s=>s.prompt.includes('You are Kith Main')&&s.prompt.includes('请再次计算')));
+
 });

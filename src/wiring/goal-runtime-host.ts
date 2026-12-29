@@ -6,6 +6,8 @@ import {openGoalDatabase} from '../adapters/storage/sqlite-goal-database.js';
 import {SqliteGoalKernel} from '../adapters/storage/sqlite-goal-kernel.js';
 import {SqliteGoalScheduling} from '../adapters/storage/sqlite-goal-scheduling.js';
 import {SqliteGoalResources} from '../adapters/storage/sqlite-goal-resources.js';
+import {SqliteGoalChat} from '../adapters/storage/sqlite-goal-chat.js';
+import {GoalMainChat} from '../runtime/goal-main-chat.js';
 import {SqliteGoalEvidence} from '../adapters/storage/sqlite-goal-evidence.js';
 import {reduceGoalTask} from '../domain/goals/task-state-machine.js';
 import {materializeWorkerCapabilities} from '../domain/goals/worker-capabilities.js';
@@ -116,12 +118,15 @@ export function createGoalRuntimeHost(o:Options){
       const stop=()=>stopPromise??=provider.stop().then(proof=>({confirmed:proof.confirmed&&resources.closeApi(resource,proof.evidence),evidence:proof.evidence}));
       return {provider,tools,inputContext,stop,recordTurn:(prompt,text)=>{evidence.recordTurn(task.id,attempt.id,prompt,text,worker.modelPin,now());}};
     }});
+    const chat=new GoalMainChat({chat:new SqliteGoalChat(db),port,model:()=>o.openModel(modelConfig().pin),createGoal:g=>kernel.createGoal(g),
+      knownCapabilities:()=>[...new Set(current.flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],sanitize:redactSecrets,now});
     const scheduler=new GoalRuntimeScheduler({port,store,plan:i=>coordinator.plan(i),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verify(i),
       recoverStopped:async a=>resources.recover(a),fenceDeadOwners:()=>{for(const a of resources.deadRunning())port.interrupt(a.id,a.leaseToken,now());},ensureWorker,stopped:()=>port.isStopped(),now,intervalMs:o.intervalMs,onError:o.onError});
     refresh();
     let closed=false;
-    return {port,kernel,authority,store,evidence,resources,scheduler,refresh,start(){if(closed)throw Error('Runtime closed');scheduler.start();},async close(){if(closed)return;closed=true;
-      try{await scheduler.dispose();}finally{db!.close();release();}}};
+    return {port,kernel,authority,store,evidence,resources,chat,scheduler,refresh,start(){if(closed)throw Error('Runtime closed');scheduler.start();
+      chat.start();},async close(){if(closed)return;closed=true;
+      try{await chat.dispose();await scheduler.dispose();}finally{db!.close();release();}}};
   }catch(e){db?.close();release();
     throw e;}
 }

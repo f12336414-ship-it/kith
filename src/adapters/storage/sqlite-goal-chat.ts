@@ -1,0 +1,54 @@
+import type {DatabaseSync} from 'node:sqlite';
+import {randomUUID} from 'node:crypto';
+import type {GoalChatClaim,GoalChatMessage,GoalChatPort,GoalChatProposal} from '../../contracts/goal-chat-types.js';
+const row=(r:Record<string,unknown>):GoalChatMessage=>({id:String(r.id),role:r.role as GoalChatMessage['role'],text:String(r.text),at:Number(r.at)});
+export class SqliteGoalChat implements GoalChatPort{
+  constructor(private readonly db:DatabaseSync){
+    db.exec(`CREATE TABLE IF NOT EXISTS goal_chat_messages(id TEXT PRIMARY KEY,role TEXT NOT NULL CHECK(role IN ('user','assistant')),text TEXT NOT NULL,at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS goal_chat_requests(request_id TEXT PRIMARY KEY,message_id TEXT NOT NULL REFERENCES goal_chat_messages(id),state TEXT NOT NULL CHECK(state IN ('queued','running','completed')),token TEXT,lease_until INTEGER,proposal_json TEXT,goal_id TEXT);`);
+  }
+  private tx<T>(f:()=>T):T{
+    this.db.exec('BEGIN IMMEDIATE');
+    try{const v=f();this.db.exec('COMMIT');
+      return v;
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
+  submit(requestId:string,text:string,now:number){
+    if(!/^[A-Za-z0-9_.:-]{1,128}$/.test(requestId)||!text.trim()||text.length>24000||!Number.isSafeInteger(now)||now<0)return null;
+    return this.tx(()=>{
+      const old=this.db.prepare('SELECT m.* FROM goal_chat_requests r JOIN goal_chat_messages m ON m.id=r.message_id WHERE r.request_id=?').get(requestId);
+      if(old)return old.text===text?row(old):null;
+      const id=randomUUID();
+      this.db.prepare("INSERT INTO goal_chat_messages VALUES(?,'user',?,?)").run(id,text,now);
+      this.db.prepare("INSERT INTO goal_chat_requests VALUES(?,?,'queued',NULL,NULL,NULL,NULL)").run(requestId,id);
+      return {id,role:'user' as const,text,at:now};
+    });
+  }
+  claim(now:number){
+    return this.tx(()=>{
+      if(this.db.prepare("SELECT 1 FROM goal_chat_requests WHERE state='running' AND lease_until>?").get(now))return null;
+      const r=this.db.prepare(`SELECT r.*,m.text FROM goal_chat_requests r JOIN goal_chat_messages m ON m.id=r.message_id
+        WHERE r.state='queued' OR r.state='running' AND r.lease_until<=? ORDER BY m.rowid LIMIT 1`).get(now);
+      if(!r)return null;
+      const token=randomUUID();
+      this.db.prepare("UPDATE goal_chat_requests SET state='running',token=?,lease_until=? WHERE request_id=?").run(token,now+60000,String(r.request_id));
+      return {requestId:String(r.request_id),messageId:String(r.message_id),text:String(r.text),token,proposal:r.proposal_json?JSON.parse(String(r.proposal_json)):null};
+    });
+  }
+  saveProposal(c:GoalChatClaim,proposal:GoalChatProposal,now:number){
+    return this.db.prepare("UPDATE goal_chat_requests SET proposal_json=? WHERE request_id=? AND token=? AND state='running' AND lease_until>? AND proposal_json IS NULL").run(JSON.stringify(proposal),c.requestId,c.token,now).changes===1;
+  }
+  finish(c:GoalChatClaim,text:string,goalId:string|null,now:number){
+    if(!text.trim()||text.length>24000)return false;
+    return this.tx(()=>{
+      if(this.db.prepare("UPDATE goal_chat_requests SET state='completed',token=NULL,lease_until=NULL,goal_id=? WHERE request_id=? AND token=? AND state='running' AND lease_until>?").run(goalId,c.requestId,c.token,now).changes!==1)return false;
+      this.db.prepare("INSERT INTO goal_chat_messages VALUES(?,'assistant',?,?)").run(randomUUID(),text,now);
+      return true;
+    });
+  }
+  history(limit:number){return this.db.prepare('SELECT * FROM goal_chat_messages ORDER BY rowid DESC LIMIT ?').all(Math.max(1,Math.min(200,limit))).map(row).reverse();}
+  recentBefore(id:string,limit:number){
+    const r=this.db.prepare('SELECT rowid cursor FROM goal_chat_messages WHERE id=?').get(id);
+    return r?this.db.prepare('SELECT * FROM goal_chat_messages WHERE rowid<? ORDER BY rowid DESC LIMIT ?').all(Number(r.cursor),Math.max(1,Math.min(128,limit))).map(row).reverse():[];
+  }
+}

@@ -18,7 +18,8 @@
     "verify:memory-gate": "node scripts/verify-cross-repo-memory-gate.mjs",
     "bench:reliability": "node scripts/benchmark-reliability-suite.mjs",
     "start:supervised": "node dist/watchdog/supervisor.js",
-    "test": "npm run build && node --test tests/*.test.mjs"
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "verify:sandbox": "node scripts/verify-real-sandbox.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.13.2",

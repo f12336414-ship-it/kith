@@ -2,7 +2,7 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'等待执行',running:'执行中',waiting:'等待条件',verifying:'待独立验收',succeeded:'已验收',failed:'未完成',cancelled:'已取消',eligible:'可用',draining:'回收中',quarantined:'已隔离',archived:'已归档'};
 const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复'};
-let snapshot,view='tasks',tab='once',loading=false;
+let snapshot,view='chat',tab='once',loading=false,lastSnapshot='',lastChat='';
 const btn=(text,action,id,revision='')=>`<button data-action="${esc(action)}" data-id="${esc(id)}" data-revision="${esc(revision)}">${esc(text)}</button>`;
 const chip=s=>`<span class="chip">${esc(states[s]??s)}</span>`;
 async function api(path='',body){
@@ -17,8 +17,8 @@ function render(){
   if(!snapshot)return;
   $('status').textContent=snapshot.stopped?'调度已急停':'候选调度运行';
   $('emergency').textContent=snapshot.stopped?'解除急停':'急停';
-  $('task-panel').hidden=view!=='tasks';$('worker-panel').hidden=view!=='workers';
-  $('heading').textContent=view==='tasks'?'任务':'Work 工位';
+  $('task-panel').hidden=view!=='tasks';$('worker-panel').hidden=view!=='workers';$('chat-panel').hidden=view!=='chat';
+  $('heading').textContent=view==='chat'?'对话':view==='tasks'?'任务':'Work 工位';
   $('approvals').innerHTML=snapshot.approvals.map(a=>`<article class="card approval"><div class="card-head"><strong>需要你决定 · ${esc(a.risk)}</strong>${chip('待审批')}</div><p>${esc(a.capability)} · ${esc(a.target)}</p><details><summary>具体操作</summary><pre>${esc(a.preview)}</pre></details><div class="actions">${btn('同意本次','approve',a.id,a.operationKey)}${btn('拒绝','reject',a.id,a.operationKey)}</div></article>`).join('');
   const goals=snapshot.goals.filter(g=>g.kind===tab);
   $('task-list').innerHTML=tab==='runs'?snapshot.runs.map(r=>`<article class="card"><div class="card-head"><strong>${esc(r.title)}</strong>${chip(r.state)}</div><p class="meta">${r.accepted?'业务目标已验收':'业务目标未验收'} · ${r.tasks.filter(t=>t.accepted).length}/${r.tasks.length} 项已验收</p>
@@ -27,7 +27,7 @@ function render(){
   if(!$('task-list').innerHTML)$('task-list').innerHTML='<p class="muted">暂时没有记录。</p>';
   $('worker-list').innerHTML=snapshot.workers.map(w=>`<article class="card"><div class="card-head"><strong>${esc(w.title)}</strong>${chip(w.state)}</div><p class="meta">${w.lifecycle==='temporary'?'临时协作者':'长期协作者'} · ${esc(w.role)}</p><progress value="${w.occupied}" max="${w.capacity}"></progress><p>${w.occupied}/${w.capacity} 工位占用</p><details><summary>已登记能力（${w.capabilities.length}）</summary><p>${esc(w.capabilities.join(' · '))}</p>${w.state==='eligible'?btn('下线并回收','worker-retire',w.id,w.revision):''}</details></article>`).join('')||'<p class="muted">没有已登记工位。候选模式需要在配置中选择已验证 API 模型。</p>';
 }
-async function refresh(){if(loading)return;loading=true;try{snapshot=await api();render();}catch(e){message(e.message);}finally{loading=false;}}
+async function refresh(){if(loading)return;loading=true;try{snapshot=await api();const json=JSON.stringify(snapshot);if(json!==lastSnapshot){lastSnapshot=json;render();}if(view==='chat'){const data=await api('/chat');const history=JSON.stringify(data);if(history!==lastChat){lastChat=history;$('chat-history').innerHTML=data.messages.map(m=>`<article class="message ${esc(m.role)}"><small>${m.role==='user'?'你':'Kith'}</small><p>${esc(m.text)}</p></article>`).join('');}}}catch(e){message(e.message);}finally{loading=false;}}
 $('new-goal').kind.addEventListener('change',e=>{$('interval-label').hidden=e.target.value!=='recurring';});
 $('new-goal').addEventListener('submit',async e=>{
   e.preventDefault();const f=new FormData(e.target),objective=String(f.get('objective')).trim(),kind=String(f.get('kind')),interval=Number(f.get('interval'));
@@ -37,7 +37,7 @@ $('new-goal').addEventListener('submit',async e=>{
 document.addEventListener('click',async e=>{
   const b=e.target.closest('button');if(!b||!snapshot)return;
   if(b.dataset.tab){tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(x=>x.setAttribute('aria-pressed',String(x.dataset.tab===tab)));render();return;}
-  if(b.dataset.view){view=b.dataset.view;document.querySelectorAll('[data-view]').forEach(x=>x.setAttribute('aria-pressed',String(x.dataset.view===view)));render();return;}
+  if(b.dataset.view){view=b.dataset.view;document.querySelectorAll('[data-view]').forEach(x=>x.setAttribute('aria-pressed',String(x.dataset.view===view)));render();void refresh();return;}
   const a=b.dataset.action,id=encodeURIComponent(b.dataset.id??''),revision=b.dataset.revision;let route,body;
   if(b.id==='emergency'){route='/emergency-stop';body={stopped:!snapshot.stopped};}
   else if(a?.startsWith('goal-')){route='/goals/'+id+'/'+a.slice(5);body=a==='goal-run'?{requestId:crypto.randomUUID()}:{revision:Number(revision)};}
@@ -47,3 +47,7 @@ document.addEventListener('click',async e=>{
   if(!route)return;b.disabled=true;try{await api(route,body);message('');await refresh();}catch(error){message(error.message);}finally{b.disabled=false;}
 });
 void refresh();setInterval(refresh,1500);
+
+$('chat-form').addEventListener('submit',async e=>{e.preventDefault();const input=e.target.querySelector('textarea'),text=input.value.trim();if(!text)return;
+  try{await api('/chat',{requestId:crypto.randomUUID(),text});input.value='';await refresh();}catch(error){message(error.message);}
+});

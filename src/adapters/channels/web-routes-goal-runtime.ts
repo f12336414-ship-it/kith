@@ -3,10 +3,11 @@ import type {GoalAuthorization} from '../../contracts/goal-authority-types.js';
 import type {GoalDefinition} from '../../contracts/goal-runtime-types.js';
 import type {GoalRuntimePort} from '../../contracts/goal-runtime-port.js';
 import type {GoalSchedulingPort} from '../../contracts/goal-scheduling-types.js';
+import type {GoalChatMessage} from '../../contracts/goal-chat-types.js';
 import type {GoalApproval} from '../../contracts/goal-authority-types.js';
 import {HttpError,type WebRouteModule} from './web-http.js';
 interface Options{
-  port:GoalRuntimePort;store:GoalSchedulingPort;
+  port:GoalRuntimePort;store:GoalSchedulingPort;chat?:{submit(id:string,text:string):GoalChatMessage|null;history(n?:number):readonly GoalChatMessage[]};
   createGoal(g:GoalDefinition):void;installRoot(root:GoalAuthorization):boolean;
   pendingApprovals():readonly GoalApproval[];resolveApproval(id:string,key:string,approved:boolean,now:number):boolean;
   isStopped():boolean;emergencyStop(stopped:boolean,now:number):boolean;
@@ -28,11 +29,18 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
     if(p!=='/api/goal-runtime'&&!p.startsWith('/api/goal-runtime/'))return false;
     if(!ctx.ownerSessionKey||!ctx.authenticated)throw new HttpError(403,'仅配对本人可管理目标。');
     ctx.res.setHeader('Cache-Control','no-store');
+    if(ctx.method==='GET'&&p==='/api/goal-runtime/chat'&&d.chat){ctx.sendJson(200,{messages:d.chat.history()});return true;}
     if(ctx.method==='GET'&&p==='/api/goal-runtime'){ctx.sendJson(200,snapshot());return true;}
     if(ctx.method!=='POST')return false;
     const body=await ctx.readJson(32000),now=(d.now??Date.now)();
     let accepted=false;
     try{
+      if(p==='/api/goal-runtime/chat'&&d.chat){
+        if(typeof body.requestId!=='string'||typeof body.text!=='string')throw new HttpError(400,'缺少对话内容');
+        const m=d.chat.submit(body.requestId,body.text);
+        ctx.sendJson(m?202:409,{accepted:!!m,message:m});
+        return true;
+      }
       if(p==='/api/goal-runtime/goals'){
         const g={...body.goal as GoalDefinition,id:randomUUID()};
         d.createGoal(g);

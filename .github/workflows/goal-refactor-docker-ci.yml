@@ -1,0 +1,30 @@
+name: Goal refactor real Docker gate
+on:
+  push:
+    branches: [goal-refactor-docker-ci-20261229]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install Kith dependencies
+        run: npm ci --ignore-scripts
+      - name: Build pinned memory fixture service
+        run: |
+          git clone https://github.com/f12336414-ship-it/kith-memory-service.git ../kith-memory-service
+          git -C ../kith-memory-service checkout 42ca2e8a315519b33037b77a02c5de946f2406f8
+          cd ../kith-memory-service
+          npm ci --ignore-scripts
+          npm run build
+      - name: Real Docker isolation and complete test suite
+        run: npm run verify:sandbox
+        env:
+          KITH_MEMORY_SERVICE_ROOT: ${{ github.workspace }}/../kith-memory-service
