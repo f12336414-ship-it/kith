@@ -1,12 +1,12 @@
 import {createHash} from 'node:crypto';
-import type {GoalBrowserContext,GoalBrowserJournal,GoalBrowserResource} from '../../contracts/goal-browser.js';
+import type {GoalBrowserContext,GoalBrowserJournal,GoalBrowserResource,GoalReviewedBrowserProfile} from '../../contracts/goal-browser.js';
 import type {GoalManagedAdapterTool} from '../../contracts/goal-execution-provider.js';
 import {CdpSessionClient} from './cdp-session.js';
 import {resolveBrowserWsUrl} from './cdp-profile.js';
-import {evalCdpValue,fetchCdpTargets,readCdpMeta,waitForCdpReady,sleep} from './cdp-browser-guards.js';
+import {evalCdpValue,readCdpMeta,waitForCdpReady,sleep} from './cdp-browser-guards.js';
 import {buildExtractScript} from './cdp-browser-scripts.js';
 const digest=(x:unknown)=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
-interface Profile{origin:string;subresourceOrigins:readonly string[];connect():Promise<string>;name:string}
+type Profile=GoalReviewedBrowserProfile;
 type TargetInfo={targetId:string;type:string;url:string};
 const isLocalEndpoint=(v:string)=>/^http:\/\/127\.0\.0\.1:\d+$/.test(v);
 async function browserIdentity(endpoint:string){
@@ -47,27 +47,25 @@ export class GoalBrowserReader{
       }}));
   }
   private async read(profile:Profile,url:string,screenshot:boolean,context:GoalBrowserContext,signal:AbortSignal,confirm:()=>boolean){
-    const endpoint=await profile.connect(),daemon=await browserIdentity(endpoint);
+    const {endpoint,verifiedWs:daemon}=await profile.connect();
+    if(daemon!==await browserIdentity(endpoint))throw Error('Browser identity changed since route review');
     signal.throwIfAborted();
     if(!confirm())throw Error('Browser scope ended');
     const r=this.journal.reserve(context,daemon,endpoint,this.now());
     if(!r)throw Error('Browser resource admission denied');
-    let page:CdpSessionClient|undefined;
+    let browser:CdpSessionClient|undefined;
     try{
-      const browser=await CdpSessionClient.connect(daemon);
-      let id:string;
-      try{
-        const created=await browser.send('Target.createTarget',{url:r.marker,background:true},5000) as {targetId:string};
-        id=created.targetId;
-      }finally{browser.close();}
+      browser=await CdpSessionClient.connect(daemon);
+      const created=await browser.send('Target.createTarget',{url:r.marker,background:true},5000) as {targetId:string};
+      const id=created.targetId;
       if(!this.journal.bind(r.id,id))throw Error('Owned browser target not bound');
-      const target=(await fetchCdpTargets(endpoint)).find(t=>t.id===id);
+      const target=(await targets(browser)).find(t=>t.targetId===id);
       if(!target||target.url!==r.marker)throw Error('Owned browser target unavailable');
-      page=await CdpSessionClient.connect(endpoint.replace('http:','ws:')+'/devtools/page/'+id);
+      const attached=await browser.send('Target.attachToTarget',{targetId:id,flatten:true}) as {sessionId:string};
+      const cdp=browser.session(attached.sessionId);
       const permitted=(target:string)=>urlFor(target,profile.origin)!==null&&(target===url||context.canReadTarget?.(target)===true)&&confirm()&&!signal.aborted;
       let filterFailed=false;
       const resources=new Set([profile.origin,...profile.subresourceOrigins]);
-      const cdp=page;
       cdp.onEvent('Fetch.requestPaused',event=>{
         const req=event.request as {url:string;method:string},requestId=event.requestId;
         let allowed=false;
@@ -98,7 +96,7 @@ export class GoalBrowserReader{
       return {url:after.url,title:after.title,artifactId:artifact,mimeType:'image/jpeg'};
     }finally{
       try{if(!await this.stop(r.id))throw Error('Browser target stop unverified');}
-      finally{page?.close();}
+      finally{browser?.close();}
     }
   }
   async stop(id:string){

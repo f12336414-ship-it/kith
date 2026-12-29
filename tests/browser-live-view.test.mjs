@@ -389,7 +389,7 @@ test('probeBrowserSiteSessions clears stale badges, preserves tokens, and wires 
     let sent;
     const handled = await route.handle({
       method: 'POST',
-      url: new URL('http://127.0.0.1/api/sites/verify-browser'),
+      url: new URL('http://127.0.0.1/api/sites/verify-browser'),ownerSessionKey:'synthetic-owner',
       readJson: async () => ({ ensureBrowser: true }),
       sendJson: (code, data) => { sent = { code, data }; },
     });
@@ -579,5 +579,31 @@ test('LocalBrowserLauncher initializes mode to xvfb when KITH_BROWSER_MODE=xvfb'
   } finally {
     if (prev === undefined) delete process.env.KITH_BROWSER_MODE;
     else process.env.KITH_BROWSER_MODE = prev;
+  }
+});
+
+test('managed browser returns only a live, route-bound CDP identity; old route or unknown process is never launched/navigated over',async t=>{
+  const {recordBrowserRoute}=await import('../dist/adapters/browser/browser-route-proof.js');
+  const cdp=await startMockCdpServer([]),wsDir=fs.mkdtempSync(path.join(os.tmpdir(),'kith-route-'));
+  t.after(async()=>{await cdp.close();fs.rmSync(wsDir,{recursive:true,force:true});});
+  const port=Number(new URL(cdp.cdpUrl).port),ws=cdp.cdpUrl.replace('http:','ws:')+'/devtools/browser/mock';
+  let route='socks5h://127.0.0.1:1080';
+  for(const profile of ['','writer']){
+    const dir=profile?path.join(wsDir,'browser-profiles',profile):path.join(wsDir,'browser-profile');
+    const sentinel=ensureProfileSentinel(dir);
+    assert.equal(await stampProfile(ws,sentinel),true);
+    const launcher=new LocalBrowserLauncher(wsDir,port,()=>route,profile);
+    assert.equal(await launcher.ensureRunning(),false,'existing CDP is not proof of network configuration');
+    assert.equal((await launcher.openUrl('https://never-navigated.invalid/')).launched,false);
+    recordBrowserRoute(dir,ws,route,route);
+    assert.equal(await new LocalBrowserLauncher(wsDir,port,()=>route,profile).ensureRunning(),true,'same process and pinned route survive restart');
+    route='socks5h://127.0.0.1:1081';
+    assert.equal(await launcher.isRunning(),false);
+    assert.equal(await launcher.ensureRunning(),false);
+    assert.equal((await launcher.openUrl('https://never-navigated.invalid/')).launched,false);
+    assert.doesNotMatch(fs.readFileSync(path.join(dir,'.kith-browser-route.json'),'utf8'),/socks5|1080/);
+    route='socks5h://127.0.0.1:1080';
+    recordBrowserRoute(dir,ws.replace('/mock','/other-browser'),route,route);
+    assert.equal(await launcher.ensureRunning(),false,'same profile, new CDP process is not the proof');
   }
 });

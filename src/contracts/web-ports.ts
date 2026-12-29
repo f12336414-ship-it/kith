@@ -73,6 +73,8 @@ export interface BrowserLauncherPort {
   readonly mode?: BrowserLaunchMode;
   readonly profileName?: string;
   isRunning(): Promise<boolean>;
+  /** Exact current profile/route/browser proof, where managed browser launches are used. */
+  verifiedBrowserWs?():Promise<string|null>;
   ensureRunning?(): Promise<boolean>;
   openUrl(url: string): Promise<BrowserLaunchResult>;
   dispose?(): void;

@@ -1,10 +1,12 @@
 import net from 'node:net';
+import {configuredProxyUrl} from '../../contracts/configured-proxy.js';
 import tls from 'node:tls';
 function connect(proxy:URL,signal:AbortSignal):Promise<net.Socket>{
   return new Promise((resolve,reject)=>{
     signal.throwIfAborted();
     const secure=proxy.protocol==='https:',port=Number(proxy.port||(secure?443:proxy.protocol==='http:'?80:1080));
-    const socket=secure?tls.connect({host:proxy.hostname,port,servername:net.isIP(proxy.hostname)?undefined:proxy.hostname}):net.createConnection({host:proxy.hostname,port});
+    const host=proxy.hostname.replace(/^\[|\]$/g,'');
+    const socket=secure?tls.connect({host,port,servername:net.isIP(host)?undefined:host,rejectUnauthorized:true}):net.createConnection({host,port});
     const deadline=setTimeout(()=>socket.destroy(Error('Configured proxy connection timed out')),10000).unref();
     const abort=()=>socket.destroy(Error('Provider proxy cancelled'));
     signal.addEventListener('abort',abort,{once:true});
@@ -61,8 +63,7 @@ async function socksConnect(socket:net.Socket,proxy:URL,host:string,signal:Abort
 }
 /** The upstream proxy is owner configuration, never supplied by the guest. */
 export async function dialConfiguredNativeProxy(proxyUrl:string,host:string,signal:AbortSignal){
-  const proxy=new URL(proxyUrl);
-  if(!['http:','https:','socks5:','socks5h:'].includes(proxy.protocol)||proxy.search||proxy.hash||proxy.pathname&&proxy.pathname!=='/')throw Error('Unsupported configured provider proxy');
+  const proxy=configuredProxyUrl(proxyUrl);
   const bounded=AbortSignal.any([signal,AbortSignal.timeout(15000)]),socket=await connect(proxy,signal);
   // Handshake timer must not close a successful long-lived TLS tunnel.
   try{if(proxy.protocol.startsWith('socks'))await socksConnect(socket,proxy,host,bounded);else await httpConnect(socket,proxy,host,bounded);}

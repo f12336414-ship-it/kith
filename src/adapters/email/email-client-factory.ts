@@ -13,6 +13,8 @@ import {
 } from 'imapflow';
 import { simpleParser, type AddressObject } from 'mailparser';
 import nodemailer from 'nodemailer';
+import {SocksClient} from 'socks';
+import {proxyDriverOptions} from '../../contracts/configured-proxy.js';
 import type { EmailAccountConfig, EmailAttachmentInfo } from '../../contracts/email-types.js';
 
 export interface ImapClientLike {
@@ -113,7 +115,7 @@ export const defaultEmailClientFactory: EmailClientFactory = {
       connectionTimeout: 15_000,
       greetingTimeout: 15_000,
       socketTimeout: 30_000,
-      ...(proxyUrl ? { proxy: proxyUrl } : {}),
+      ...(proxyUrl ? { proxy: proxyDriverOptions(proxyUrl).uri } : {}),
     });
     // ImapFlow closes the connection and rejects pending commands. Its separate error event needs a listener.
     client.on('error', () => console.warn('[kith] IMAP connection interrupted'));
@@ -121,6 +123,7 @@ export const defaultEmailClientFactory: EmailClientFactory = {
   },
 
   createSmtpTransport(account, password, proxyUrl) {
+    const proxy = proxyUrl ? proxyDriverOptions(proxyUrl).uri : undefined;
     const transport = nodemailer.createTransport({
       host: account.smtpHost,
       port: account.smtpPort,
@@ -133,8 +136,9 @@ export const defaultEmailClientFactory: EmailClientFactory = {
       connectionTimeout: 15_000,
       greetingTimeout: 15_000,
       socketTimeout: 30_000,
-      ...(proxyUrl ? { proxy: proxyUrl } : {}),
+      ...(proxy ? { proxy } : {}),
     });
+    if(proxy?.startsWith('socks5:'))transport.set('proxy_socks_module',{SocksClient});
     return {
       verify: () => transport.verify(),
       sendMail: (mail) => transport.sendMail(mail),

@@ -112,3 +112,12 @@ test('Callback ownership is checked without killing foreign listeners',async t=>
   assert.equal((await drive.connect(signal,signal)).status,status.available?'port_busy':'rclone_unavailable');
   assert.equal(spawn.mock.callCount(),0);
 });
+
+test('unsupported SOCKS or malformed Drive proxy never spawns login helper, including no direct fallback',async t=>{
+  const {opts,spawn,start}=setup(t);
+  for(const raw of ['socks5://127.0.0.1:1080','socks5h://127.0.0.1:1080','bad://127.0.0.1:1080','http://user@127.0.0.1']){
+    opts.proxyUrl=()=>raw;
+    await assert.rejects(start(),/代理|Invalid proxy URL/);
+  }
+  assert.equal(spawn.mock.callCount(),0);
+});

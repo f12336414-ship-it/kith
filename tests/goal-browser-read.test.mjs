@@ -48,7 +48,9 @@ test('real Chromium owned-page read and screenshot use one goal origin grant, bl
   assert.equal(ready,true);
   const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),authority=new GoalAuthorityService(port);new SqliteGoalResources(db);
   const evidence=new SqliteGoalEvidence(db,x=>x),journal=new SqliteGoalBrowserResources(db,(c,n)=>port.attemptActive(c.attemptId,c.leaseToken,n)),reader=new GoalBrowserReader(journal,()=>10);
-  const tools=reader.tools({name:'fixture',origin,subresourceOrigins:[],connect:async()=>endpoint});
+  const verifiedWs=(await fetch(endpoint+'/json/version').then(r=>r.json())).webSocketDebuggerUrl;
+  let expectedWs=verifiedWs;
+  const tools=reader.tools({name:'fixture',origin,subresourceOrigins:[],connect:async()=>({endpoint,verifiedWs:expectedWs})});
   const binding=tools[0].binding;
   kernel.createGoal({id:'g',kind:'once',title:'browser',objective:'read screenshot',acceptance:['proof'],constraints:[],authorizationRef:'root',triggerSpec:null});
   kernel.registerWorker({id:'w',revision:'v1',lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:1,readOnly:true,bindings:{skills:[],mcp:[binding]}},{skills:[],mcp:[{...binding,health:'available',tools:[{name:'read',provides:['browser.read']},{name:'screenshot',provides:['browser.screenshot']}]}]},0);
@@ -60,6 +62,10 @@ test('real Chromium owned-page read and screenshot use one goal origin grant, bl
   const faults=[];
   const bound=tools.map(tool=>bindGoalTool(tool,attempt,'child',{authorize:r=>authority.authorize(r),active:r=>port.operationActive(r),readTargetAllowed:(r,u)=>port.readTargetAllowed(r,u),settle:(id,a,p,n)=>port.settleEffect(id,a,p,n),read:r=>evidence.recordRead(r),pending:()=>assert.fail('unexpected approval'),scopePending:()=>assert.fail('unexpected scope'),incident:e=>faults.push(e.detail),sanitize:x=>x,now:()=>10}));
   const baseline=(await fetch(endpoint+'/json/list').then(r=>r.json())).filter(t=>t.type==='page').map(t=>t.id),signal=AbortSignal.timeout(30000);
+  expectedWs=verifiedWs.replace(/[^/]+$/,'previous-browser-id');
+  const denied=await bound[0].invoke({url:origin+'/never-admitted'},signal);
+  assert.equal(denied.status,'failed');assert.equal(db.prepare('SELECT COUNT(*) AS n FROM goal_browser_resources').get().n,0);
+  expectedWs=verifiedWs;
   const read=await bound[0].invoke({url:origin+'/page'},signal);
   assert.equal(read.status,'completed',JSON.stringify(faults));assert.match(read.result,/verified read fixture/);
   const shot=await bound[1].invoke({url:origin+'/page'},signal);

@@ -1,5 +1,6 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import {proxyDriverOptions} from '../../contracts/configured-proxy.js';
 import { ProxyAgent } from 'undici';
 import type { ToolExecutionContext } from '../../contracts/ports.js';
 import { extractPage } from './public-blog.js';
@@ -48,7 +49,7 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   return false;
 }
 
-async function assertSafePublicUrl(rawUrl: string): Promise<string> {
+async function assertSafePublicUrl(rawUrl: string, remoteNames: boolean): Promise<string> {
   if (!rawUrl || rawUrl.length > 512) throw new Error('Invalid discovery URL');
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
@@ -60,6 +61,8 @@ async function assertSafePublicUrl(rawUrl: string): Promise<string> {
     if (isPrivateOrReservedIp(host)) throw new Error('Private or reserved IP blocked');
     return parsed.toString();
   }
+  // User-selected destinations need a public-address check. Never leak target DNS to do it.
+  if (remoteNames) throw new Error('Proxy public discovery requires a prevalidated public IP; arbitrary hostnames are not supported');
   const addrs = await lookup(host, { all: true });
   if (!addrs.length || addrs.some((a) => isPrivateOrReservedIp(a.address))) {
     throw new Error('Hostname resolves to private or disallowed IP');
@@ -81,8 +84,10 @@ async function readTextExcerpt(body: ReadableStream<Uint8Array>): Promise<string
 
 export async function fetchPublicDiscoveryPage(url: string, ctx?: ToolExecutionContext, proxyUrl?: string) {
   if (ctx?.lane !== 'task' || !ctx.taskId) throw new Error('Task required');
-  let current = await assertSafePublicUrl(url);
-  const dispatcher = proxyUrl?.trim() ? new ProxyAgent(proxyUrl.trim()) : undefined;
+  const options = proxyUrl?.trim() ? proxyDriverOptions(proxyUrl) : undefined;
+  const remoteNames = Boolean(options);
+  let current = await assertSafePublicUrl(url, remoteNames);
+  const dispatcher = options ? new ProxyAgent(options) : undefined;
   try {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const timeout = AbortSignal.timeout(12_000);
@@ -96,7 +101,7 @@ export async function fetchPublicDiscoveryPage(url: string, ctx?: ToolExecutionC
         await res.body?.cancel();
         const loc = res.headers.get('location');
         if (!loc || hop === MAX_REDIRECTS) throw new Error('Too many redirects');
-        current = await assertSafePublicUrl(new URL(loc, current).toString());
+        current = await assertSafePublicUrl(new URL(loc, current).toString(), remoteNames);
         continue;
       }
       const ct = res.headers.get('content-type') ?? '';

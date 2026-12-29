@@ -1053,7 +1053,7 @@ test('Settings reject invalid sandbox candidates before persistence, including H
     const route = createAuthSettingsRoutes({ settings, updateSettings: async patch => settings.update(patch) });
     const before = settings.get().sandbox;
     for (const patch of [null, [], "invalid", { pidsLimit: 0 }, { cpus: '0' }, { memory: '0g' }, { image: '--bad' }, { defaultTimeoutMs: -1 }, { enabled: 'no' }]) {
-      await assert.rejects(route.handle({ method: 'PUT', url: new URL('http://localhost/api/settings'),
+      await assert.rejects(route.handle({ method: 'PUT', ownerSessionKey:'synthetic-owner',url: new URL('http://localhost/api/settings'),
         readJson: async () => ({ sandbox: patch }), sendJson: () => {} }), e => e.statusCode === 400);
       assert.deepEqual(settings.get().sandbox, before);
       assert.deepEqual(new SettingsStore(ws).get().sandbox, before);

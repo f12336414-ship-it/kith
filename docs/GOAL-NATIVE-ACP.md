@@ -161,7 +161,7 @@ authorization URL or its stable metadata changes between these isolated runs, st
 enable live OAuth network just to discover the application's expected metadata.
 
 There is no installed executable that admits actual owner login. A separately source-reviewed
-owner-local launcher can use `agyOwnerLoginScope(review)` and
+owner-local launcher can use `agyOwnerLoginScope(review, proxyUrl)` and
 `runAgyOwnerLoginAtLocalTerminal(options)` after the above actual proof and **explicit owner
 authorization** for the exact existing connection. The trusted review includes immutable local image,
 official artifact/base/build manifest digests, review digest, exact daemon ID, the three independent
@@ -192,10 +192,76 @@ message. A TTY check is not a guarantee of human identity or absence of screen r
 caller must honor this operational boundary. Ctrl-C, signal handling and normal input completion
 restore terminal mode and trigger bounded controller cleanup; a forced kill can only be
 recovered through the durable physical-stop journal. The launcher must emit only the controller's
-fixed result fields, not arbitrary error strings. A failed login ticket requires a new verified
+fixed result fields, not arbitrary error strings. A consumed login ticket requires a new verified
 owner decision; never run automatic real-account retries or copy the historical profile on failure.
 
 These edges are synthetic-test-qualified only. The reviewed immutable image preflight, offline
 URL observation, bootstrap, official login interaction and post-restart status of the actual
 isolated cache still need real target-host evidence. Even a local-authenticated status remains
 `qualification_required`, with no production registration, model prompt, tools, or worker admission.
+
+### Login-only network gate
+
+Reviewed local owner launchers must read the current Kith network route together with the connection
+metadata. Pass the explicit route (empty string = direct) to `agyOwnerLoginScope(review, proxyUrl)`,
+to `runAgyOwnerLoginAtLocalTerminal({..., proxyUrl, currentConnection})`, and re-read it inside
+`currentConnection` alongside the account's ID, revision and profile. Missing or changed routes,
+including changed proxy credentials, do not match the ticket. Old network-unbound tickets do not work.
+Only the scope digest is stored; do not log or persist the proxy URL in the ticket, receipts or launcher.
+
+After private owner confirmation and eligibility checks, the host checks the TLS certificate and
+hostname of the three exact reviewed login hosts through the selected route; it sends no HTTP request,
+OAuth parameters, codes, model calls or account credentials. A configured upstream proxy may receive
+its own proxy authentication; the guest receives none. If that preflight fails, no guest/log-in starts
+and the unused ticket retains its original expiry. A successful preflight is not authentication and
+does not guarantee a later connection will work. The ticket is still consumed exactly once before
+the login container can start; failures after consumption do not refund it.
+
+Native ACP, remote API and ACP relay accept HTTP, HTTPS, SOCKS5 and SOCKS5H upstreams. Both SOCKS
+spellings send domain-name targets to the proxy rather than resolving provider names on the host.
+Proxy failure is not permission to fall back to a direct connection. Browser launches use Chromium's
+SOCKS5 spelling; embedded proxy credentials are not supported for Chromium and are never put on its command line.
+
+Arbitrary public-page discovery cannot safely validate proxy-resolved names without leaking host DNS.
+It refuses such HTTP(S)/SOCKS requests before lookup, including redirects; its private-IP guard remains in force.
+Likewise, dynamically added Goal browser sites without an independently reviewed origin cannot
+use a configured proxy until an owner-reviewed browser origin is available; this performs no host
+DNS lookup. Existing reviewed CSDN/X origins and the direct-network public-address checks are unchanged.
+
+A proxy requires both authentication fields or neither; partial credentials are rejected, not
+silently omitted by individual adapters. The legacy Drive login connector only accepts HTTP(S)
+proxies and fails before spawning if SOCKS is configured. Local Chromium refuses authenticated
+proxy URLs, binds launch proof to exact CDP browser identity, profile and selected route, and
+uses an explicit direct flag when no route is configured. A pre-existing process with no launch
+proof or one under an obsolete route is not reused; the user may close that dedicated browser
+safely and reopen it without losing its profile. An already active operator is not interrupted.
+For WSL Windows host Chrome, explicit Windows-side proxy configuration is required when a
+Kith proxy is configured; WSL loopback is not automatically reused.
+
+SOCKS5/SOCKS5H support proxy names or IPv4 proxy addresses. Literal IPv6 SOCKS upstreams
+are rejected because the installed model relay's SOCKS driver cannot connect to bracketed
+IPv6 proxy addresses. No component silently switches to direct. Legacy ACP/OAuth CLI
+launch paths have no verified SOCKS support and reject those choices before spawning;
+use the isolated native/relay path for SOCKS. Legacy settings, browser verification, network
+probe and authorization routes require a paired owner session; embedded proxy credentials
+are masked in settings views, and saving the mask preserves the existing secret.
+
+Goal browser reads and site-cookie verification both require current launch proof. An external
+standalone Chromium/noVNC container started by the legacy shell script does not provide that
+proof and is not admitted for Goal Workers or cookie verification. An unverified browser is
+reported offline; Kith does not close it, inspect its cookies, or update login badges.
+A fresh local browser's launch proof additionally requires a blank-target challenge through
+the child-owned DevTools pipe, and the exact same target in the fixed TCP browser's own CDP
+session. A port race or unrelated live PID cannot be stamped as the managed browser. WSL
+Windows launch paths which cannot provide both channels are unavailable until separately
+qualified; the existing external/browser-container profile is preserved, not silently adopted.
+An interrupted, unverified launch has a private profile-level pending marker. Kith closes
+the private pipe and stops only the exact child process it just created, never an unknown
+browser on the port; if that exit cannot be verified the marker blocks further starts.
+After a host crash, an unresolved pending marker must be reconciled against the dedicated
+profile's process by the local owner/administrator; do not kill a saved PID or remove
+the marker while an unverified process may still be running.
+
+On POSIX local launches the dedicated detached process group's absence must also be proven.
+Windows host/WSL process-tree absence is not assumed from a wrapper exit. The pending
+marker is named `.kith-browser-launch-pending` within the dedicated browser profile.

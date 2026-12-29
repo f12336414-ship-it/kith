@@ -1,3 +1,5 @@
+import {proveBrowserLaunch,stopUnprovenBrowser} from './browser-launch-proof.js';
+import {beginBrowserLaunch,browserLaunchPending,recordBrowserRoute,verifiedBrowserRoute} from './browser-route-proof.js';
 import { hideProfileWindow, macBackground } from './mac-background.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -19,7 +21,6 @@ import {
 import {
   ensureProfileSentinel,
   openOrFocusCdpTab,
-  readProfileSentinel,
   resolveBrowserWsUrl,
   stampProfile,
   verifyProfile,
@@ -36,7 +37,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       ? 'xvfb'
       : (isWindowsHostBrowserMode() && !resolveWindowsHostConfig().background ? 'desktop' : 'headless');
   private launchedPid: number | null = null;
-  private launchedProxyUrl: string | null = null;
+  private launching:Promise<boolean>|null=null;
   private xvfbChild: ChildProcess | null = null;
   private xvfbDisplay: string | null = null;
 
@@ -69,89 +70,64 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
   private async fetchVersionWs(): Promise<string | null> {
     this.ensureBridge?.();
     try {
-      const res = await fetch(`${this.cdpUrl}/json/version`, { signal: AbortSignal.timeout(1500) });
+      const res = await fetch(`${this.cdpUrl}/json/version`, { signal: AbortSignal.timeout(1500),redirect:'error' });
       return res.ok ? await resolveBrowserWsUrl(res) : null;
     } catch {
       return null;
     }
   }
 
-  async isRunning(): Promise<boolean> {
-    this.ensureBridge?.();
-    try {
-      if (!this.profile) {
-        const res = await fetch(`${this.cdpUrl}/json/version`, { signal: AbortSignal.timeout(1500) });
-        return res.ok;
-      }
-      const sentinel = readProfileSentinel(this.profileDir);
-      if (!sentinel) return false;
-      const wsUrl = await this.fetchVersionWs();
-      return wsUrl ? await verifyProfile(wsUrl, sentinel) : false;
-    } catch {
-      return false;
-    }
+  private networkRoute() {
+    const globalProxy=resolveBrowserProxyUrl(this.getProxyUrl?.(),this.getProxyUrl?{}:process.env)??'';
+    const effectiveProxy=isWindowsHostBrowserMode()?this.windowsConfig().proxyUrl??'':globalProxy;
+    if(isWindowsHostBrowserMode()&&globalProxy&&!effectiveProxy)throw Error('Windows 宿主浏览器需明确配置可达代理');
+    return {globalProxy,effectiveProxy};
   }
+  async verifiedBrowserWs():Promise<string|null>{
+    try{
+      const route=this.networkRoute(),ws=await this.fetchVersionWs();
+      if(!ws||!await verifiedBrowserRoute(this.profileDir,ws,route.globalProxy,route.effectiveProxy))return null;
+      const current=this.networkRoute();
+      return current.globalProxy===route.globalProxy&&current.effectiveProxy===route.effectiveProxy?ws:null;
+    }catch{return null;}
+  }
+  async isRunning(): Promise<boolean> {return Boolean(await this.verifiedBrowserWs());}
 
   warmUp(): void {
-    if (isWindowsHostBrowserMode()) {
-      void this.ensureRunning().catch(() => undefined);
-    }
+    if (isWindowsHostBrowserMode()) void this.ensureRunning().catch(() => undefined);
   }
 
   async ensureRunning(): Promise<boolean> {
-    if (await this.isRunning()) return true;
-    if (isWindowsHostBrowserMode()) return (await this.spawnWindowsHost()).ok;
-    const proxyUrl = resolveBrowserProxyUrl(this.getProxyUrl?.());
-    return (await this.spawnLocalBrowser(proxyUrl)).ok;
+    if(!this.launching)this.launching=this.startOrVerify().finally(()=>{this.launching=null;});
+    return this.launching;
+  }
+  private async startOrVerify():Promise<boolean>{
+    try{
+      if(await this.isRunning())return true;
+      // Do not kill an active owner browser, attach to an unverified process, or start a second one on its port.
+      if(await this.fetchVersionWs())return false;
+      const route=this.networkRoute();
+      const started=isWindowsHostBrowserMode()?await this.spawnWindowsHost(route):await this.spawnLocalBrowser(route);
+      return started.ok&&await this.isRunning();
+    }catch{return false;}
   }
 
   async openUrl(rawUrl: string): Promise<BrowserLaunchResult> {
-    const safeUrl = validateHttpUrl(rawUrl);
-    if (isWindowsHostBrowserMode()) return this.openWindowsHostUrl(safeUrl);
-
-    const proxyUrl = resolveBrowserProxyUrl(this.getProxyUrl?.());
-    if (await this.isRunning()) {
-      if (this.launchedProxyUrl !== null && this.launchedProxyUrl !== (proxyUrl ?? '') && this.launchedPid) {
-        try { process.kill(this.launchedPid, 'SIGTERM'); } catch {}
-        const stopAt = Date.now() + 2000;
-        while (Date.now() < stopAt && (await this.isRunning())) await new Promise((r) => setTimeout(r, 150));
-        this.launchedPid = null;
-      } else {
-        const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl, { protectedIds: this.coordinator?.getProtectedTargetIds(this.cdpUrl) });
-        await this.hideWindow();
-        const message = this.mode === 'desktop' && !macBackground()
-          ? '已在专用浏览器窗口中打开登录页'
-          : '已在 Kith 内置浏览器中打开目标页面';
-        return { launched: true, alreadyRunning: true, cdpUrl: this.cdpUrl, targetId, message };
-      }
-    }
-
-    const started = await this.spawnLocalBrowser(proxyUrl);
-    if (!started.ok) {
-      return { launched: false, alreadyRunning: false, cdpUrl: this.cdpUrl, message: started.error! };
-    }
-    const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl, { protectedIds: this.coordinator?.getProtectedTargetIds(this.cdpUrl) });
+    const safeUrl=validateHttpUrl(rawUrl),alreadyRunning=await this.isRunning();
+    if(!await this.ensureRunning()||!await this.isRunning())return {launched:false,alreadyRunning:false,cdpUrl:this.cdpUrl,message:browserLaunchPending(this.profileDir)?'上次专用浏览器退出未核实。请确认专用档案进程全部退出，再按文档清理启动待核实标记。':'浏览器路由未核实或已发生变化，请安全关闭原专用浏览器后重试，并检查代理配置'};
+    const targetId=await openOrFocusCdpTab(this.cdpUrl,safeUrl,{protectedIds:this.coordinator?.getProtectedTargetIds(this.cdpUrl)});
     await this.hideWindow();
-    const message = this.mode === 'desktop' && !macBackground()
-      ? '已自动弹出专用登录浏览器，完成后点击下方确认（登录态将持久保留）'
-      : '内置浏览器已在后台就绪，可直接在下方实时窗口操作登录（登录态将持久保留）';
-    return { launched: true, alreadyRunning: false, cdpUrl: this.cdpUrl, targetId, message };
+    return {launched:true,alreadyRunning,cdpUrl:this.cdpUrl,targetId,message:'专用浏览器已打开目标页面（档案登录态保留）'};
   }
-  private async spawnLocalBrowser(proxyUrl?: string): Promise<{ ok: boolean; error?: string }> {
+  private async spawnLocalBrowser(route:{globalProxy:string;effectiveProxy:string}): Promise<{ ok: boolean; error?: string }> {
+    const proxyUrl=route.effectiveProxy;
     const bin = resolveLocalBrowserBinary();
     if (!bin) {
       return { ok: false, error: '未找到本地 Chromium/Chrome，请安装 Playwright Chromium 或设置 KITH_BROWSER_BIN' };
     }
     fs.mkdirSync(this.profileDir, { recursive: true });
     const env: NodeJS.ProcessEnv = { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' };
-    if (proxyUrl) {
-      env.HTTP_PROXY = proxyUrl;
-      env.HTTPS_PROXY = proxyUrl;
-      env.ALL_PROXY = proxyUrl;
-      env.http_proxy = proxyUrl;
-      env.https_proxy = proxyUrl;
-      env.all_proxy = proxyUrl;
-    }
+    for(const key of ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'])delete env[key];
     const headless = await this.configureDisplayMode(env);
     const args = buildBrowserLaunchArgs({
       cdpPort: this.cdpPort,
@@ -161,7 +137,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       headless,
       disableDevShm: process.platform === 'linux',
     });
-    const ok = await this.spawnAndWaitForCdp(bin, args, env, proxyUrl ?? '', 8000);
+    const ok = await this.spawnAndWaitForCdp(bin, args, env, route, 8000);
     if (ok && macBackground() && this.launchedPid) {
       try { await this.hideWindow(); }
       catch { return { ok: false, error: 'Chrome 已启动，但未能隐藏独立窗口' }; }
@@ -172,32 +148,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       : '浏览器已拉起但调试端口暂未就绪，请稍候点击「重新连接」';
     return { ok: false, error: msg };
   }
-  private async openWindowsHostUrl(safeUrl: string): Promise<BrowserLaunchResult> {
-    const protectedIds = this.coordinator?.getProtectedTargetIds(this.cdpUrl);
-    if (await this.isRunning()) {
-      const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl, { protectedIds });
-      const message = this.mode === 'headless'
-        ? '已在 Windows 后台 Chrome 中打开目标页面'
-        : '已在 Windows 桌面浏览器中打开目标页面';
-      return { launched: true, alreadyRunning: true, cdpUrl: this.cdpUrl, targetId, message };
-    }
-    const started = await this.spawnWindowsHost();
-    if (!started.ok) {
-      return { launched: false, alreadyRunning: false, cdpUrl: this.cdpUrl, message: started.error! };
-    }
-    const targetId = await openOrFocusCdpTab(this.cdpUrl, safeUrl, { protectedIds });
-    const message = this.mode === 'headless'
-      ? 'Windows 后台 Chrome 已就绪，可直接在下方实时窗口操作登录（登录态将持久保留）'
-      : '已自动启动 Windows 原生 Chrome，可直接操作或在下方实时窗口登录（登录态将持久保留）';
-    return {
-      launched: true,
-      alreadyRunning: false,
-      cdpUrl: this.cdpUrl,
-      targetId,
-      message,
-    };
-  }
-  private async spawnWindowsHost(): Promise<{ ok: boolean; error?: string; cdpPort: number }> {
+  private async spawnWindowsHost(route:{globalProxy:string;effectiveProxy:string}): Promise<{ ok: boolean; error?: string; cdpPort: number }> {
     const cfg = this.windowsConfig();
     if (!cfg.bin) {
       return { ok: false, cdpPort: cfg.cdpPort, error: '未找到 Windows Chrome/Edge，请安装 Chrome 或设置 KITH_BROWSER_WIN_BIN' };
@@ -207,13 +158,13 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       cdpPort: cfg.cdpPort,
       profileDir: cfg.profileDir,
       url: 'about:blank',
-      proxyUrl: cfg.proxyUrl,
+      proxyUrl: route.effectiveProxy,
       headless: cfg.background,
       hideAutomation: !cfg.background,
       disableDevShm: false,
       userAgent: cfg.userAgent,
     });
-    const ok = await this.spawnAndWaitForCdp(cfg.bin, args, undefined, cfg.proxyUrl ?? '', 12_000);
+    const ok = await this.spawnAndWaitForCdp(cfg.bin, args, undefined, route, 12_000);
     if (ok) return { ok: true, cdpPort: cfg.cdpPort };
     const msg = this.profile
       ? `独立 Windows Chrome 档案（端口 ${cfg.cdpPort}）未能启动或校验通过，请检查端口是否被其他浏览器占用`
@@ -224,38 +175,45 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     bin: string,
     args: string[],
     env: NodeJS.ProcessEnv | undefined,
-    proxyKey: string,
+    route:{globalProxy:string;effectiveProxy:string},
     timeoutMs: number
   ): Promise<boolean> {
-    if (this.profile) {
-      const existingWs = await this.fetchVersionWs();
-      if (existingWs) {
-        const sentinel = readProfileSentinel(this.profileDir);
-        return Boolean(sentinel && (await verifyProfile(existingWs, sentinel)));
-      }
-    }
-    const child = spawn(bin, args, { detached: true, stdio: 'ignore', ...(env ? { env } : {}) });
-    let launchError: Error | undefined;
-    child.once('error', (err) => { launchError = err; });
-    this.launchedPid = child.pid ?? null;
-    this.launchedProxyUrl = proxyKey;
-    child.unref();
-
-    const deadline = Date.now() + timeoutMs;
-    while (!launchError && Date.now() < deadline) {
-      if (!this.profile) {
-        if (await this.isRunning()) return true;
-      } else {
-        const wsUrl = await this.fetchVersionWs();
-        if (wsUrl) {
-          const sentinel = ensureProfileSentinel(this.profileDir);
-          if (await verifyProfile(wsUrl, sentinel)) return true;
-          if (await stampProfile(wsUrl, sentinel)) return true;
+    if(await this.fetchVersionWs())return false;
+    const settle=beginBrowserLaunch(this.profileDir),ownedPosixGroup=process.platform!=='win32'&&!isWindowsHostBrowserMode();
+    let child:ChildProcess|undefined,admitted=false;
+    try{
+      child=spawn(bin,['--remote-debugging-pipe',...args],{detached:true,stdio:['ignore','ignore','ignore','pipe','pipe'],...(env?{env}:{})});
+      let launchError:Error|undefined;
+      child.once('error',err=>{launchError=err;});
+      this.launchedPid=child.pid??null;
+      child.unref();
+      const deadline=Date.now()+timeoutMs;
+      while(!launchError&&child.exitCode===null&&child.signalCode===null&&Date.now()<deadline){
+        const ws=await this.fetchVersionWs();
+        if(ws){
+          if(!await proveBrowserLaunch(child,ws))return false;
+          const sentinel=ensureProfileSentinel(this.profileDir);
+          if(child.exitCode!==null||child.signalCode!==null)return false;
+          if(await verifyProfile(ws,sentinel)||await stampProfile(ws,sentinel)){
+            if(child.exitCode!==null||child.signalCode!==null||ws!==await this.fetchVersionWs())return false;
+            recordBrowserRoute(this.profileDir,ws,route.globalProxy,route.effectiveProxy);
+            admitted=true;return true;
+          }
         }
+        await new Promise(r=>setTimeout(r,250));
       }
-      await new Promise((r) => setTimeout(r, 250));
+      return false;
+    }finally{
+      // A previous or unrelated CDP is never terminated. This child has not been handed to a user.
+      if(admitted||!child||await stopUnprovenBrowser(child,ownedPosixGroup)){
+        if(!admitted)this.launchedPid=null;
+        settle();
+      }else{
+        // A crash or unverified exit keeps the profile quarantined; never spin up more children.
+        const own=child;
+        own.once('exit',()=>{void stopUnprovenBrowser(own,ownedPosixGroup).then(ok=>{if(ok)settle();}).catch(()=>{});});
+      }
     }
-    return false;
   }
   private async configureDisplayMode(env: NodeJS.ProcessEnv): Promise<boolean> {
     if (process.platform === 'win32') {

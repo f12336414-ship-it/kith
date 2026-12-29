@@ -1,3 +1,4 @@
+import type {GoalReviewedBrowserProfile} from '../contracts/goal-browser.js';
 import {createHash,randomUUID} from 'node:crypto';
 import type {SqliteGoalKernel} from '../adapters/storage/sqlite-goal-kernel.js';
 import type {GoalKernel} from '../runtime/goal-kernel.js';
@@ -22,7 +23,7 @@ export interface GoalWorkerCatalogOptions{
   modelCapacity?():{revision:number;connections:readonly {connectionId:string;connectionVersion:number;capacity:number}[]};
   blueprints?():readonly ReviewedGoalBlueprint[];
   emailPool?():readonly GoalEmailEntry[];
-  browserProfiles?():readonly {name:string;origin:string;subresourceOrigins:readonly string[];connect():Promise<string>}[];
+  browserProfiles?():readonly GoalReviewedBrowserProfile[];
   mcpPool?():readonly GoalMcpPoolEntry[];
 }
 const compute:ReviewedGoalBlueprint={id:'goal-compute',title:'综合执行',role:'分析与合成',readOnly:true,bindings:{skills:[{id:'goal-compute',version:'v1'}],mcp:[]},

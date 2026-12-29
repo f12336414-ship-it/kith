@@ -12,7 +12,6 @@ interface CdpListEntry {
   url?: string;
   webSocketDebuggerUrl?: string;
 }
-
 export interface CdpLiveSessionContext {
   ownerId?: string;
   desiredUrl?: string;
@@ -79,6 +78,7 @@ export class CdpLiveView implements BrowserLiveViewPort {
   }
 
   async dispatchAction(input: BrowserLiveAction): Promise<BrowserLiveState> {
+    if(!await this.launcher.isRunning())throw Error('浏览器路由未核实，请安全关闭原浏览器并重新打开');
     if (input.action === 'new_tab') {
       const targetUrl = input.url?.trim() ? validateHttpUrl(input.url) : 'about:blank';
       const url = `${this.launcher.cdpUrl}/json/new?${encodeURIComponent(targetUrl)}`;
@@ -288,6 +288,7 @@ export class CdpLiveView implements BrowserLiveViewPort {
 
   private async fetchTargets(): Promise<CdpListEntry[]> {
     try {
+      if(!await this.launcher.isRunning())return [];
       const res = await fetch(`${this.launcher.cdpUrl}/json/list`, { signal: AbortSignal.timeout(1500) });
       if (!res.ok) return [];
       const list = (await res.json()) as CdpListEntry[];

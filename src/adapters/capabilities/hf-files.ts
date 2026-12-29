@@ -1,3 +1,4 @@
+import {proxyDriverOptions} from '../../contracts/configured-proxy.js';
 import { ProxyAgent } from 'undici';
 
 const REPO = /^[a-zA-Z0-9_][\w.-]{0,95}\/[a-zA-Z0-9_][\w.-]{0,95}$/;
@@ -34,7 +35,7 @@ export async function publicModelFiles(query: FileQuery, signal: AbortSignal, pr
     throw new Error('Expected owner/model');
   }
   signal.throwIfAborted();
-  const dispatcher = proxyUrl?.trim() ? new ProxyAgent(proxyUrl.trim()) : undefined;
+  const dispatcher = proxyUrl?.trim() ? new ProxyAgent(proxyDriverOptions(proxyUrl)) : undefined;
   try {
     const options: RequestInit & { dispatcher?: ProxyAgent } = {
       redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer', dispatcher,

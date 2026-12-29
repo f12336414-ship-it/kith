@@ -1,3 +1,4 @@
+import {configuredProxyUrl} from '../../contracts/configured-proxy.js';
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -126,8 +127,12 @@ export class DriveAuthorization {
 export async function runDriveAuthorization(opts: DriveOptions, bin: string, cwd: string, signal: AbortSignal): Promise<boolean> {
   signal.throwIfAborted();
   const env: NodeJS.ProcessEnv = { HOME: cwd, PATH: '/usr/bin:/bin', NO_PROXY: '127.0.0.1,localhost' };
-  const proxy = opts.proxyUrl();
-  if (proxy && /^https?:\/\//i.test(proxy)) env.HTTPS_PROXY = proxy;
+  const rawProxy = opts.proxyUrl()?.trim();
+  if(rawProxy){
+    const proxy=configuredProxyUrl(rawProxy);
+    if(!['http:','https:'].includes(proxy.protocol))throw Error('Google Drive 登录暂不支持 SOCKS 代理；未启动授权，也不会改为直连');
+    env.HTTPS_PROXY=proxy.href;
+  }
   const child = childProcess.spawn(bin, ['config', 'create', remote, 'drive', 'scope=drive.file',
     'config_is_local=true', 'config_auth_no_browser=true', '--config', path.join(cwd, 'rclone.conf'), '--no-output'],
     { cwd, env, shell: false, stdio: ['ignore', 'ignore', 'pipe'] });

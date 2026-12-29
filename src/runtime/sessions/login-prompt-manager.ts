@@ -24,7 +24,7 @@ interface PendingEntry {
 
 export class LoginPromptManager {
   private readonly pending = new Map<string, PendingEntry>();
-  private probeSiteLoggedIn?: (cdpUrl: string, siteUrl: string) => Promise<string | null>;
+  private probeSiteLoggedIn?: (browser: BrowserLauncherPort, siteUrl: string) => Promise<string | null>;
 
   constructor(
     private readonly browser: BrowserLauncherPort | ((scope: string) => BrowserLauncherPort),
@@ -37,7 +37,7 @@ export class LoginPromptManager {
     private readonly coordinator?: BrowserSessionCoordinatorPort
   ) {}
 
-  setSessionProbe(probe: (cdpUrl: string, siteUrl: string) => Promise<string | null>): void {
+  setSessionProbe(probe: (browser: BrowserLauncherPort, siteUrl: string) => Promise<string | null>): void {
     this.probeSiteLoggedIn = probe;
   }
 
@@ -93,7 +93,7 @@ export class LoginPromptManager {
     const secretPrefix = toSecretPrefix(input.site, parsed, input.secretPrefix);
     const resolvedBrowser = typeof this.browser === 'function' ? this.browser(scopeId) : this.browser;
     if (input.skipIfLoggedIn && this.probeSiteLoggedIn) {
-      const matched = await this.probeSiteLoggedIn(resolvedBrowser.cdpUrl, parsed.toString()).catch(() => null);
+      const matched = await this.probeSiteLoggedIn(resolvedBrowser, parsed.toString()).catch(() => null);
       if (matched) {
         markSiteVerifiedInSettings(this.settings, {
           id: 'probe', scopeId, site: siteName, url: parsed.toString(), reason: '',

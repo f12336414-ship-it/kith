@@ -1,3 +1,4 @@
+import {WebSessions} from '../dist/adapters/channels/web-sessions.js';
 import { MemoryConstraintGuard } from '../dist/runtime/memory/memory-constraint-guard.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -252,20 +253,33 @@ test('WebChannel exposes mature settings, doctor, memory history, and backup end
       }),
     ];
 
-    const web = new WebChannel(path.resolve('web'), routes, bus, { port: 0 });
+    const sessions=new WebSessions(ws,ws);
+    const web = new WebChannel(path.resolve('web'), routes, bus, { port: 0,sessions });
     await web.start();
     const base = `http://127.0.0.1:${web.getPort()}`;
     const auth = { Authorization: `Bearer ${web.getAuthToken()}` };
 
+    const paired=await fetch(base+'/api/session/pair',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({code:sessions.issue()})});
+    assert.equal(paired.status,200);
+    const owner={Cookie:paired.headers.get('set-cookie').split(';')[0],Origin:base};
+    assert.equal((await fetch(base+'/api/settings',{headers:auth})).status,403);
+    assert.equal((await fetch(base+'/api/settings',{method:'PUT',headers:{...auth,'Content-Type':'application/json'},body:JSON.stringify({network:{proxyUrl:'http://127.0.0.1:7897'}})})).status,403);
+    const proxyFixture='http://fixture:dummy-secret@127.0.0.1:7897';
+    const setNetwork=proxyUrl=>fetch(base+'/api/settings',{method:'PUT',headers:{...owner,'Content-Type':'application/json'},body:JSON.stringify({network:{proxyUrl}})});
+    const redacted=await (await setNetwork(proxyFixture)).json();
+    assert.equal(redacted.settings.network.proxyUrl,'[已隐藏]');assert.doesNotMatch(JSON.stringify(redacted),/dummy-secret/);
+    assert.equal((await setNetwork('[已隐藏]')).status,200);assert.equal(settings.get().network.proxyUrl,new URL(proxyFixture).href);
+    assert.doesNotMatch(JSON.stringify(await (await fetch(base+'/api/settings',{headers:owner})).json()),/dummy-secret/);
+    assert.equal((await setNetwork('socks5://[::1]:1080')).status,400);
     const setRes = await fetch(`${base}/api/settings`, {
       method: 'PUT',
-      headers: { ...auth, 'Content-Type': 'application/json' },
+      headers: { ...owner, 'Content-Type': 'application/json' },
       body: JSON.stringify({ network: { proxyUrl: 'http://127.0.0.1:7897' } }),
     });
     assert.equal(setRes.status, 200);
-    assert.equal((await setRes.json()).settings.network.proxyUrl, 'http://127.0.0.1:7897');
+    assert.equal((await setRes.json()).settings.network.proxyUrl, 'http://127.0.0.1:7897/');
     const send = async (path, body, method = 'POST') => fetch(base + path, {
-      method, headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method, headers: { ...(path==='/api/settings'?owner:auth), 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
     assert.equal((await send('/api/settings', { models: { revision: 3 } }, 'PUT')).status, 400);
     const test = await (await send('/api/models/probe', { revision: 0, kind: 'api', name: 'test', maxTasks: 2,
@@ -276,7 +290,7 @@ test('WebChannel exposes mature settings, doctor, memory history, and backup end
     const choice = { connectionId: saved.id, model: 'sample' };
     const assigned = await send('/api/models/routes', { revision: 1, defaults: { chat: choice, task: choice }, workstreams: {} }, 'PUT');
     assert.equal(assigned.status, 200);
-    const authJson = await (await fetch(base + '/api/settings', { headers: auth })).json();
+    const authJson = await (await fetch(base + '/api/settings', { headers: owner })).json();
     assert.equal(authJson.authStatus.authorized, true);
     assert.doesNotMatch(JSON.stringify(authJson), /AIzaInlineAuth98765/);
 
@@ -299,15 +313,15 @@ test('WebChannel exposes mature settings, doctor, memory history, and backup end
     assert.equal(bakRes.status, 200);
     assert.match(bakRes.headers.get('content-disposition'), /kith-workspace-backup-/);
 
-    const profList = await (await fetch(`${base}/api/auth/profiles?preset=gemini`, { headers: auth })).json();
+    const profList = await (await fetch(`${base}/api/auth/profiles?preset=gemini`, { headers: owner })).json();
     assert.ok(Array.isArray(profList.profiles) && profList.profiles[0].id === 'default');
 
     const netProbe = await (await fetch(`${base}/api/network/probe`, {
       method: 'POST',
-      headers: { ...auth, 'Content-Type': 'application/json' },
+      headers: { ...owner, 'Content-Type': 'application/json' },
       body: JSON.stringify({ proxyUrl: 'http://127.0.0.1:7897' }),
     })).json();
-    assert.equal(netProbe.detail, 'tested:http://127.0.0.1:7897');
+    assert.equal(netProbe.detail, 'tested:http://127.0.0.1:7897/');
 
     const lfProbe = await (await fetch(`${base}/api/observability/test`, { method: 'POST', headers: auth })).json();
     assert.equal(lfProbe.ok, true);
@@ -836,7 +850,7 @@ test('SettingsStore seeds default sites, sanitizes updates, tracks lastVerifiedA
 test('LocalBrowserLauncher resolves configured or env proxy and injects Chromium proxy flags safely', () => {
   assert.equal(resolveBrowserProxyUrl('http://127.0.0.1:17897', { HTTPS_PROXY: 'http://10.0.0.1:8080' }), 'http://127.0.0.1:17897');
   assert.equal(resolveBrowserProxyUrl('', { https_proxy: 'socks5h://127.0.0.1:1080' }), 'socks5h://127.0.0.1:1080');
-  assert.equal(resolveBrowserProxyUrl('javascript:alert(1)', {}), undefined);
+  assert.throws(()=>resolveBrowserProxyUrl('javascript:alert(1)', {}),/Invalid proxy URL/);
 
   const withProxy = buildBrowserLaunchArgs({ cdpPort: 9222, profileDir: '/tmp/prof', url: 'https://x.com/', proxyUrl: 'http://127.0.0.1:17897' });
   assert.equal(withProxy.includes('--proxy-server=http://127.0.0.1:17897'), true);
@@ -947,5 +961,21 @@ test('TaskLaneManager exports full Task Lane traces with assembled prompt and to
     assert.equal(exportedTraces[0].toolCalls[0].title, 'browser_navigate');
     await mgr.dispose();
     store.close();
+  });
+});
+
+test('retired OAuth launch rejects SOCKS and classifies a synthetic CLI network error without reflecting proxy credentials',{skip:process.platform==='win32'},async()=>{
+  await withTempWs(async ws=>{
+    const settings=new SettingsStore(ws),mgr=new OAuthManager(ws,settings);
+    const prior=process.env.PATH;
+    fs.writeFileSync(path.join(ws,'claude'),'#!/bin/sh\nprintf "%s\\n" "ECONNREFUSED http://fixture:dummy-never-return@127.0.0.1:9" >&2\nexit 41\n',{mode:0o700});
+    process.env.PATH=ws;
+    try{
+      await assert.rejects(mgr.startFlow({preset:'claude',proxyUrl:'socks5h://127.0.0.1:1080'}),/未核实 SOCKS/);
+      const info=await mgr.startFlow({preset:'claude',proxyUrl:'http://fixture:dummy-never-return@127.0.0.1:9'});
+      assert.equal(info.status,'failed');
+      assert.match(info.detail,/网络或代理连接失败.*41/);
+      assert.doesNotMatch(JSON.stringify(info),/dummy-never-return|fixture|127.0.0.1/);
+    }finally{if(prior===undefined)delete process.env.PATH;else process.env.PATH=prior;mgr.dispose();}
   });
 });

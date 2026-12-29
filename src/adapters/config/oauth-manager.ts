@@ -1,3 +1,4 @@
+import {configuredProxyUrl} from '../../contracts/configured-proxy.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -30,6 +31,15 @@ interface ActiveFlow {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function loginLaunchFailure(log:string,exit:number|string|null){
+  const kind=/ENOENT|command not found/i.test(log)?'CLI 未安装'
+    :/EACCES|permission denied/i.test(log)?'CLI 无法执行'
+    :/ETIMEDOUT|ECONNREFUSED|ENOTFOUND|fetch failed|proxy/i.test(log)?'网络或代理连接失败'
+    :/invalid_grant|authentication required|Failed to authenticate/i.test(log)?'CLI 授权失败':'CLI 未能生成授权链接';
+  const code=typeof exit==='number'?String(exit):typeof exit==='string'&&/^(?:ENOENT|EACCES|EPERM|ECONNREFUSED|ETIMEDOUT|ENOTFOUND)$/.test(exit)?exit:'unknown';
+  return kind+'（退出/错误码：'+code+'）';
+}
 
 export class OAuthManager implements OAuthPort {
   private readonly flows = new Map<string, ActiveFlow>();
@@ -77,14 +87,15 @@ export class OAuthManager implements OAuthPort {
     if (oauth.requiresUnixPty && process.platform !== 'linux' && process.platform !== 'darwin') {
       throw new Error('Google 网页授权 URL 生成依赖 macOS/Linux/WSL2 终端环境，请在 macOS、Linux 或 WSL2 中运行 Kith 服务。');
     }
+    const rawProxy=input.proxyUrl?.trim()??this.settings.get().network.proxyUrl?.trim();
+    const proxy=rawProxy?configuredProxyUrl(rawProxy):undefined;
+    if(proxy&&!['http:','https:'].includes(proxy.protocol))throw Error('此旧版 CLI 登录未核实 SOCKS 支持；不会启动或改为直连');
     const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-oauth-stage-'));
     try { fs.chmodSync(stageDir, 0o700); } catch {}
-
-    const proxy = input.proxyUrl?.trim() ?? this.settings.get().network.proxyUrl?.trim();
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
       ...profileEnv(preset, stageDir, process.platform), NO_BROWSER: 'true', TERM: 'xterm-256color',
-      ...(proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, https_proxy: proxy, ALL_PROXY: proxy } : {}),
+      ...(proxy ? { HTTP_PROXY: proxy.href, HTTPS_PROXY: proxy.href, http_proxy: proxy.href, https_proxy: proxy.href, ALL_PROXY: proxy.href } : {}),
     };
     const child = spawnOAuthProcess(preset, oauth, stageDir, env);
     const flowId = `oauth_${crypto.randomUUID().slice(0, 10)}`;
@@ -106,10 +117,10 @@ export class OAuthManager implements OAuthPort {
     };
     child.stdout.on('data', onChunk);
     child.stderr.on('data', onChunk);
-    child.once('error', (err) => { if (flow.info.status === 'starting' || flow.info.status === 'exchanging') this.finishFlow(flow, 'failed', err.message); });
+    child.once('error', (err) => { if (flow.info.status === 'starting' || flow.info.status === 'exchanging') this.finishFlow(flow, 'failed', loginLaunchFailure(String((err as NodeJS.ErrnoException).code??''),(err as NodeJS.ErrnoException).code??null)); });
     child.once('exit', (code) => {
       flow.child = null;
-      if (flow.info.status === 'starting') this.finishFlow(flow, 'failed', `未能获取授权链接 (exit=${code ?? 'null'}): ${flow.cleanLog.slice(-300).trim()}`);
+      if (flow.info.status === 'starting') this.finishFlow(flow, 'failed', loginLaunchFailure(flow.cleanLog,code));
     });
 
     const deadline = Date.now() + 12_000;

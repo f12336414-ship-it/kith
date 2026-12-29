@@ -1,3 +1,4 @@
+import type {GoalReviewedBrowserProfile} from '../contracts/goal-browser.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -68,7 +69,7 @@ interface Options{
   acpConnection?(pin:ModelPin):{baseUrl:string;key:string;proxyUrl?:string};
   blueprints?():readonly ReviewedGoalBlueprint[];
   emailPool?():readonly GoalEmailEntry[];
-  browserProfiles?():readonly {name:string;origin:string;subresourceOrigins:readonly string[];connect():Promise<string>}[];
+  browserProfiles?():readonly GoalReviewedBrowserProfile[];
   mcpPool?():readonly GoalMcpPoolEntry[];refreshMcp?():Promise<void>;
   memory?():{identity:string;sourceId:string;client:MemoryServiceClientPort;signal?:AbortSignal}|null;
   persona?():PersonaSettings|undefined;

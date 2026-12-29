@@ -9,3 +9,5 @@ export interface GoalBrowserJournal{
   outstanding():readonly GoalBrowserResource[];
   saveScreenshot(context:GoalBrowserContext,target:string,bytes:Uint8Array,now:number):string|null;
 }
+
+export interface GoalReviewedBrowserProfile{name:string;origin:string;subresourceOrigins:readonly string[];connect():Promise<{endpoint:string;verifiedWs:string}>}

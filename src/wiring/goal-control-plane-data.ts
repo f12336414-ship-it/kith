@@ -4,6 +4,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {HttpError} from '../adapters/channels/web-http.js';
 import type {SettingsStore} from '../adapters/config/settings-store.js';
+import {configuredProxyUrl} from '../contracts/configured-proxy.js';
 import {assertMcpNamespaces} from '../contracts/mcp-names.js';
 import {GoalSkillPool} from '../adapters/capabilities/goal-skill-pool.js';
 import type {GoalMcpPoolEntry} from '../adapters/capabilities/goal-mcp-pool.js';
@@ -49,12 +50,15 @@ const supported=new Set(['persona','network','sites','memoryService']);
 const memoryKeys=new Set(['enabled','baseUrl','mcpGatewayUrl','ownerId','sourceId']);
 function endpoint(v:unknown,allowProxy=false):string{
   if(typeof v!=='string'||v.length>2048)throw new HttpError(400,'地址格式无效');
-  if(!v.trim()&&allowProxy)return '';
+  if(allowProxy){
+    if(!v.trim())return '';
+    try{return configuredProxyUrl(v.trim()).href;}
+    catch{throw new HttpError(400,'代理仅支持 HTTP、HTTPS、SOCKS5 或 SOCKS5H，认证须同时填写用户名和密码，不含路径、参数或片段（SOCKS 暂不支持 IPv6 字面地址）');}
+  }
   try{
     const u=new URL(v);
-    if(!['https:','http:'].includes(u.protocol)||u.search||u.hash||!allowProxy&&(u.username||u.password))throw Error();
-    if(!allowProxy&&u.protocol==='http:'&&!['localhost','127.0.0.1','[::1]'].includes(u.hostname))throw Error();
-    if(allowProxy&&u.pathname!=='/')throw Error();
+    if(!['https:','http:'].includes(u.protocol)||u.search||u.hash||u.username||u.password)throw Error();
+    if(u.protocol==='http:'&&!['localhost','127.0.0.1','[::1]'].includes(u.hostname))throw Error();
     return u.href;
   }catch{throw new HttpError(400,'请使用安全有效的 HTTP(S) 地址，不含参数或片段');}
 }

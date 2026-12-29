@@ -1,6 +1,7 @@
 // Mandatory real Chromium acceptance when verify:sandbox provides KITH_GOAL_BROWSER_BIN.
 // No external provider, no user data, no old scheduler, no preconfigured model catalog.
 import {test} from 'node:test';
+import {verifyPairedProxySettings} from './helpers/goal-proxy-settings-ui.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
@@ -145,6 +146,7 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   const labels=await evaluate("Array.from(document.querySelectorAll('#settings-root .settings-tab')).map(e=>e.innerText.trim())");
   for(const label of ['模型与连接','人设与语气','网站与账号','邮箱绑定','密钥管理','工具与插件','沙箱与观测','外观与体检'])assert.ok(labels.includes(label),label);
   await screenshot('settings-desktop-empty');
+  await verifyPairedProxySettings({click,fill,see,evaluate,fetchJson,until});
   async function addConnection(item,name,key){
     await see('#settings-root [data-add]');await click('#settings-root [data-add]');await click('#settings-root [data-kind=api]');await fill('#settings-root input[name=name]',name);await fill('#settings-root select[name=provider]','openai-compatible');
     await fill('#settings-root input[name=url]',item.url);await fill('#settings-root input[name=model]',item.model);

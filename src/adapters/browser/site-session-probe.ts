@@ -148,8 +148,21 @@ async function fetchBrowserCookieMeta(cdpUrl: string): Promise<CdpCookieMeta[] |
   }
 }
 
-export async function probeSingleSiteCookie(cdpUrl: string, siteUrl: string): Promise<string | null> {
-  const cookies = await fetchBrowserCookieMeta(cdpUrl);
+async function verifiedCookies(launcher:BrowserLauncherPort):Promise<CdpCookieMeta[]|null>{
+  if(launcher.verifiedBrowserWs){
+    const ws=await launcher.verifiedBrowserWs();
+    if(!ws)return null;
+    try{
+      const cookies=await queryCookiesOnSocket(ws,'Storage.getCookies');
+      return await launcher.verifiedBrowserWs()===ws?cookies:null;
+    }catch{return null;}
+  }
+  if(!await launcher.isRunning())return null;
+  const cookies=await fetchBrowserCookieMeta(launcher.cdpUrl);
+  return await launcher.isRunning()?cookies:null;
+}
+export async function probeSingleSiteCookie(launcher: BrowserLauncherPort, siteUrl: string): Promise<string | null> {
+  const cookies = await verifiedCookies(launcher);
   return cookies ? matchSiteAuthCookie(siteUrl, cookies) : null;
 }
 
@@ -163,7 +176,7 @@ export async function probeBrowserSiteSessions(deps: {
   if (deps.ensureBrowser !== false && !(await deps.launcher.isRunning())) {
     await deps.launcher.ensureRunning?.();
   }
-  const cookies = await fetchBrowserCookieMeta(deps.launcher.cdpUrl);
+  const cookies = await verifiedCookies(deps.launcher);
   const checkedAt = new Date().toISOString();
   const sites = deps.settings.get().sites ?? [];
   const needsLogin: string[] = [];

@@ -867,7 +867,7 @@ test('A mailbox target change needs a new credential, and generic settings canno
     assert.equal(accounts.save(target).status, 400);
     assert.equal(accounts.views()[0].imapHost, original.imapHost);
     const route = createAuthSettingsRoutes({ settings, updateSettings: async patch => settings.update(patch) });
-    const put = emails => route.handle({ method: 'PUT', url: new URL('http://localhost/api/settings'),
+    const put = emails => route.handle({ method: 'PUT', ownerSessionKey:'synthetic-owner',url: new URL('http://localhost/api/settings'),
       readJson: async () => ({ emails }), sendJson: () => {} });
     await assert.rejects(put([]), e => e.statusCode === 400);
     await put(JSON.parse(JSON.stringify(settings.get().emails)));

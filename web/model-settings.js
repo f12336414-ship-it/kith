@@ -204,8 +204,8 @@ export async function renderModelSettings(root, ctx, focus) {
 
   function network(content) {
     content.insertAdjacentHTML('beforeend', `<details class="model-panel"><summary>网络代理</summary>
-      <label class="field">HTTP / HTTPS 代理<input placeholder="留空使用默认网络" value="${esc(settings.network?.proxyUrl || '')}"></label>
-      <div class="model-actions"><span class="model-caption">影响已连接的客户端和远程 API</span>
+      <label class="field">HTTP / HTTPS / SOCKS5 / SOCKS5H 代理<input placeholder="留空使用默认网络" value="${esc(settings.network?.proxyUrl || '')}"></label>
+      <div class="model-actions"><span class="model-caption">原生 ACP 和远程 API 使用 SOCKS 时由代理解析域名；暂不支持 SOCKS 的 IPv6 字面地址。</span>
         <button class="btn btn-sm" data-probe>测试网络</button><button class="btn btn-sm" data-network>保存代理</button></div></details>`);
     const box = content.lastElementChild;
     const read = () => ({ proxyUrl: box.querySelector('input').value.trim() });

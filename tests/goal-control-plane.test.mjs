@@ -19,8 +19,17 @@ const fakeMail={id:'fixture-mail',label:'Fixture',email:'synthetic@example.com',
 test('Goal application actual paired HTTP settings, model verification and runtime selection; no retired scheduler or secret exposure',{timeout:60000},async t=>{
   const root=mkdtempSync(join(tmpdir(),'goal-control-plane-')),workspace=join(root,'workspace'),home=join(root,'home');
   mkdirSync(workspace);mkdirSync(home);
-  const original=Object.fromEntries(['HOME','KITH_PORT','KITH_GOAL_ACP_IMAGE_ID','KITH_GOAL_NATIVE_CODEX_IMAGE_ID'].map(k=>[k,process.env[k]]));
+  const original=Object.fromEntries(['HOME','KITH_PORT','KITH_GOAL_ACP_IMAGE_ID','KITH_GOAL_NATIVE_CODEX_IMAGE_ID','KITH_BROWSER_CDP_PORT'].map(k=>[k,process.env[k]]));
   process.env.HOME=home;process.env.KITH_PORT='0';delete process.env.KITH_GOAL_ACP_IMAGE_ID;delete process.env.KITH_GOAL_NATIVE_CODEX_IMAGE_ID;
+  let cdpTouches=0;
+  const foreignBrowser=http.createServer((req,res)=>{
+    if(req.url==='/json/version'){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({webSocketDebuggerUrl:'ws://127.0.0.1:'+foreignBrowser.address().port+'/devtools/browser/foreign'}));}
+    else {cdpTouches++;res.end('[]');}
+  });
+  foreignBrowser.on('upgrade',(_req,socket)=>{cdpTouches++;socket.destroy();});
+  await new Promise(r=>foreignBrowser.listen(0,'127.0.0.1',r));
+  process.env.KITH_BROWSER_CDP_PORT=String(foreignBrowser.address().port);
+  t.after(()=>new Promise(r=>{foreignBrowser.closeAllConnections();foreignBrowser.close(r);}));
   let app;
   const prompts=[],server=http.createServer(async(req,res)=>{
     try{
@@ -113,6 +122,25 @@ test('Goal application actual paired HTTP settings, model verification and runti
   const db=new DatabaseSync(join(workspace,'kith.db'),{readOnly:true});
   try{assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('tasks','missions','workstreams')").get().n,0);}
   finally{db.close();}
+  const persistedBefore=(await get('/api/settings')).settings.sites;
+  for(const ensureBrowser of [false,true]){
+    const foreign=await post('POST','/api/sites/verify-browser',{ensureBrowser});
+    assert.equal(foreign.browserRunning,false);
+    assert.equal(cdpTouches,0,'foreign browser cookie/list endpoints must never be touched');
+    assert.deepEqual((await get('/api/settings')).settings.sites,persistedBefore);
+  }
+  // The actual paired settings route must agree with the native dialer; do not echo proxy credentials.
+  let network=await get('/api/settings');
+  for(const proxyUrl of ['socks5://127.0.0.1:1080','socks5h://127.0.0.1:1080/','https://127.0.0.1:443','http://127.0.0.1:8080/']){
+    network=await post('PUT','/api/settings',{revision:network.revision,network:{proxyUrl}});
+    assert.equal(network.settings.network.proxyUrl,new URL(proxyUrl).href);
+  }
+  network=await post('PUT','/api/settings',{revision:network.revision,network:{proxyUrl:'socks5h://fixture:dummy-pass@127.0.0.1:1080'}});
+  assert.equal(network.settings.network.proxyUrl,'[已隐藏]');assert.doesNotMatch(JSON.stringify(network),/dummy-pass/);
+  for(const bad of ['socks4://127.0.0.1:1080','socks5h://localhost/path','socks5://localhost?x=1']){
+    assert.equal((await api('PUT','/api/settings',{revision:network.revision,network:{proxyUrl:bad}},owner)).status,400);
+  }
+  assert.equal((await api('PUT','/api/settings',{revision:network.revision,sites:[{...site,url:'socks5://localhost:1080'}]},owner)).status,400,'SOCKS is only a proxy, not a site endpoint');
   await app.close();app=null;
   const reopened=new SettingsStore(workspace);
   assert.equal(reopened.get().persona.assistantName,'FixtureName');

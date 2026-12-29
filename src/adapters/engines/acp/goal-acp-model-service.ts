@@ -1,3 +1,4 @@
+import {proxyDriverOptions} from '../../../contracts/configured-proxy.js';
 import {isLocalModelUrl} from '../../../contracts/model-types.js';
 import type {ModelPin} from '../../../contracts/model-types.js';
 import {fetch as proxyFetch,ProxyAgent} from 'undici';
@@ -18,7 +19,7 @@ export class GoalAcpModelService{
     const url=new URL(baseUrl);
     if(url.username||url.password||url.search||url.hash||!isLocalModelUrl(baseUrl)&&url.protocol!=='https:'||!key)throw Error('Invalid pinned ACP endpoint');
     this.url=baseUrl.replace(/\/+$/,'')+'/chat/completions';
-    this.proxy=proxyUrl?new ProxyAgent(proxyUrl):undefined;
+    this.proxy=proxyUrl?new ProxyAgent(proxyDriverOptions(proxyUrl)):undefined;
   }
   call(input:JsonObject,signal:AbortSignal){
     const work=this.queue.then(()=>this.execute(input,signal));

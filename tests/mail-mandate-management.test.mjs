@@ -105,7 +105,7 @@ test('旧矩阵已删除，邮件限制只可由真人通过专用入口设置',
     assert.equal((await h.call(p,undefined,auth)).status,404);
     const save=(url,body)=>fetch(h.origin+url,{method:'PUT',headers:{Origin:h.origin,'Content-Type':'application/json',...auth},body:JSON.stringify(body)});
     assert.equal((await save(p,{policy:obsolete})).status,404);
-    assert.equal((await save('/api/settings',{approvals:obsolete})).status,400);
+    assert.equal((await save('/api/settings',{approvals:obsolete})).status,auth===h.owner?400:403);
   }
   const b={scopeId:'ws:office',accountId:'office',effect:'forbid'};
   assert.equal((await h.call(base+'/restrictions',b,h.token)).status,403);

@@ -6,8 +6,7 @@ import {BrowserProfiles} from '../adapters/browser/browser-profiles.js';
 import {GoalMcpPool} from '../adapters/capabilities/goal-mcp-pool.js';
 import {MemoryHttpClient} from '../adapters/memory/memory-http-client.js';
 import {createHash} from 'node:crypto';
-import {lookup} from 'node:dns/promises';
-import {publicNativeAddress} from '../adapters/sandbox/goal-native-egress.js';
+import {assertGoalBrowserOriginRoute,reviewGoalBrowserOrigin} from './goal-browser-origin-review.js';
 import {SettingsStore} from '../adapters/config/settings-store.js';
 import {SecretsStore} from '../adapters/secrets/secrets-store.js';
 import {GoalMxcQualification} from '../adapters/sandbox/goal-mxc-qualification.js';
@@ -135,11 +134,15 @@ export async function startGoalApplication(workspace:string,webDir:string){
         entries=[...entries,{name:'站点 '+site.id+' · '+site.name.slice(0,20),origin:u.origin,profile:'',subresourceOrigins:[]}];
         seen.add(u.origin);ownerSites.add(u.origin);}}catch{}
     }
-    return entries.filter(e=>e&&typeof e.name==='string'&&e.name.length<=100&&typeof e.profile==='string'&&origin(e.origin)&&Array.isArray(e.subresourceOrigins)&&e.subresourceOrigins.length<=32&&e.subresourceOrigins.every(origin)).slice(0,16).map(e=>({name:e.name+' ['+(e.profile||'default')+']',origin:e.origin,subresourceOrigins:e.subresourceOrigins,connect:async()=>{if(ownerSites.has(e.origin)){const addresses=await lookup(new URL(e.origin).hostname,{all:true,verbatim:true});
-      if(!addresses.length||addresses.some(a=>!publicNativeAddress(a.address,a.family)))throw Error('Owner site resolved outside public network');}
+    return entries.filter(e=>e&&typeof e.name==='string'&&e.name.length<=100&&typeof e.profile==='string'&&origin(e.origin)&&Array.isArray(e.subresourceOrigins)&&e.subresourceOrigins.length<=32&&e.subresourceOrigins.every(origin)).slice(0,16).map(e=>({name:e.name+' ['+(e.profile||'default')+']',origin:e.origin,subresourceOrigins:e.subresourceOrigins,connect:async()=>{
+      const ownerAdded=ownerSites.has(e.origin),getProxy=()=>settings.get().network.proxyUrl;
+      await reviewGoalBrowserOrigin(e.origin,ownerAdded,getProxy);
       const launcher=browsers.get(e.profile);
       if(!await launcher.ensureRunning())throw Error('Reviewed browser profile unavailable');
-      return launcher.cdpUrl;}}));
+      const verifiedWs=await launcher.verifiedBrowserWs();
+      if(!verifiedWs)throw Error('Browser route identity changed');
+      assertGoalBrowserOriginRoute(ownerAdded,getProxy);
+      return {endpoint:launcher.cdpUrl,verifiedWs};}}));
   };
   const emailService=new EmailService(settings,secrets);
   let emailIdentities:SqliteGoalEmailIdentities|undefined;

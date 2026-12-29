@@ -144,7 +144,7 @@ export async function createBackgroundCdpTab(cdpUrl: string, url: string, profil
 }
 
 export async function evalCdpValue<T>(
-  cdp: CdpSessionClient,
+  cdp: Pick<CdpSessionClient,'send'>,
   expression: string,
   timeoutMs = 10_000,
   awaitPromise = false
@@ -156,7 +156,7 @@ export async function evalCdpValue<T>(
   return res?.result?.value as T;
 }
 
-export async function readCdpMeta(cdp: CdpSessionClient, targetId: string) {
+export async function readCdpMeta(cdp: Pick<CdpSessionClient,'send'>, targetId: string) {
   try {
     const meta = await evalCdpValue<{ url: string; title: string }>(
       cdp,
@@ -169,7 +169,7 @@ export async function readCdpMeta(cdp: CdpSessionClient, targetId: string) {
   }
 }
 
-export async function waitForCdpReady(cdp: CdpSessionClient, waitMs: number): Promise<void> {
+export async function waitForCdpReady(cdp: Pick<CdpSessionClient,'send'>, waitMs: number): Promise<void> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     try {

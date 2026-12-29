@@ -27,12 +27,13 @@ interface Request{
   stage:Stage;imageId:string;volume:GoalNativeAuthVolume;proxyUrl?:string;signal:AbortSignal;
   /** Explicit private owner handoff. The controller never logs the URL or pasted code. */
   ownerCode?:(officialAuthorizationUrl:string,signal:AbortSignal)=>Promise<string>;
+  networkStillReviewed?:()=>Promise<boolean>;
 }
 export interface AgyQualificationResult{
   state:'qualification_required';productionReady:false;
   observation:'none'|'protocol_preflight_passed_auth_required'|'authorization_metadata_observed'|'local_auth_present';
   authorizationMetadataDigest?:string;
-  stopped:'not_started'|'confirmed'|'unverified';reason:'unreviewed_image'|'owner_authorization_required'|'protocol_unverified'|'login_unverified'|'physical_stop_unverified'|'qualification_incomplete';
+  stopped:'not_started'|'confirmed'|'unverified';reason:'unreviewed_image'|'owner_authorization_required'|'protocol_unverified'|'login_unverified'|'login_route_unavailable'|'physical_stop_unverified'|'qualification_incomplete';
 }
 /** Setup-only controller; tests inject a synthetic reviewed-image authority and fake Docker CLI.
  * Never instantiate from Goal application or register a schedulable descriptor.
@@ -56,12 +57,20 @@ export class GoalAgyQualificationController{
     };
     const sandbox=new GoalAcpDockerSandbox(this.d.resources,setupCli,this.d.now??Date.now);
     const egress=new GoalNativeEgress(AGY_LOGIN_HOSTS,undefined,undefined,r.proxyUrl);
+    const routeReviewed=async()=>!signal.aborted&&(!r.networkStillReviewed||await r.networkStillReviewed())&&!signal.aborted;
     let transport:AcpProcessTransport|undefined,metadataDigest:string|undefined,observation:AgyQualificationResult['observation']='none',stopped:AgyQualificationResult['stopped']='not_started';
     const abort=()=>{void transport?.stop().catch(()=>{});};
     signal.addEventListener('abort',abort,{once:true});
     try{
+      if(!await routeReviewed())throw Error('Reviewed route changed');
       transport=await sandbox.factory(owner,r.imageId,{active:()=>!signal.aborted,model:async()=>{throw Error('Qualification model denied');},
-        mcp:async()=>{throw Error('Qualification MCP denied');},tunnel:(host,port,s)=>r.stage==='login'?egress.open(host,port,AbortSignal.any([signal,s])):Promise.reject(Error('Protocol preflight has no network'))},
+        mcp:async()=>{throw Error('Qualification MCP denied');},tunnel:async(host,port,s)=>{
+          if(r.stage!=='login'||!await routeReviewed())throw Error('Qualification network denied');
+          const tunnel=await egress.open(host,port,AbortSignal.any([signal,s]));
+          let allowed=false;
+          try{allowed=await routeReviewed();if(allowed)return tunnel;}
+          finally{if(!allowed)tunnel.close();}
+          throw Error('Reviewed route changed');}},
         false,{volume:r.volume,requiredMode:'qualification-only'}).open({lane:'task',taskId:owner.taskId,cwd:'/work',mcpServers:[],signal,onPermission:async()=>({outcome:'cancelled',reason:'Qualification has no tools'})});
       signal.throwIfAborted();
       observation=await this.observe(transport,r,signal,digest=>{metadataDigest=digest;});

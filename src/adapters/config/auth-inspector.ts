@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process';
+import {ProxyAgent,fetch} from 'undici';
+import {proxyDriverOptions} from '../../contracts/configured-proxy.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,42 +58,14 @@ export async function probeUpstreamNetwork(
   const proxy = proxyUrl?.trim() || '';
   const isWsl = process.platform === 'linux' && (Boolean(process.env.WSL_DISTRO_NAME) || fs.existsSync('/mnt/c/Windows'));
   const hostLabel = isWsl ? 'WSL2' : '本机';
-  const args = [
-    ...(proxy ? ['-x', proxy] : []),
-    '-sS',
-    '-o',
-    '/dev/null',
-    '-w',
-    '%{http_code}',
-    '--max-time',
-    '4',
-    'https://oauth2.googleapis.com/token',
-  ];
-  return new Promise((resolve) => {
-    execFile('curl', args, { encoding: 'utf8', windowsHide: true }, (err, stdout, stderr) => {
-      const latencyMs = Date.now() - started;
-      const code = (stdout || '').trim();
-      if (!err && code && code !== '000') {
-        resolve({
-          ok: true,
-          latencyMs,
-          detail: `${hostLabel}已成功连通 Google OAuth 服务 (HTTP ${code}${proxy ? ` · 经由代理 ${proxy}` : ' · 直连'})`,
-        });
-        return;
-      }
-      const errMsg = (stderr || err?.message || '连接超时').trim();
-      const noProxyHint = isWsl
-        ? '请在下方代理框填写 Windows 宿主机可达代理（如 http://172.25.192.1:7897 并开启 Allow LAN），或切换「API / 中转站」。'
-        : '请在下方代理框填写本机可达代理（如 http://127.0.0.1:7890），或切换「API / 中转站」。';
-      const failedProxyHint = isWsl
-        ? `代理 ${proxy} 未连通：请确认宿主机代理软件已开启「允许局域网连接 (Allow LAN)」，且 Windows 防火墙放行该端口。`
-        : `代理 ${proxy} 未连通：请确认本地代理服务已启动且端口配置正确。`;
-      resolve({
-        ok: false,
-        latencyMs,
-        detail: `无法从${hostLabel}访问 Google OAuth (${errMsg || 'HTTP 000'})`,
-        actionHint: proxy ? failedProxyHint : noProxyHint,
-      });
-    });
-  });
+  let dispatcher:ProxyAgent|undefined;
+  try {
+    if(proxy)dispatcher=new ProxyAgent(proxyDriverOptions(proxy));
+    const response=await fetch('https://oauth2.googleapis.com/token',{method:'HEAD',redirect:'error',signal:AbortSignal.timeout(4000),dispatcher});
+    await response.body?.cancel();
+    return {ok:true,latencyMs:Date.now()-started,detail:hostLabel+'已连通 Google OAuth (HTTP '+response.status+(proxy?' · 经由已配置代理)':' · 直连)')};
+  } catch {
+    const hint=proxy?'请确认已配置的代理协议、认证和网络连通性。':'请检查本机网络或配置可访问 Google OAuth 的代理。';
+    return {ok:false,latencyMs:Date.now()-started,detail:'无法从'+hostLabel+'访问 Google OAuth',actionHint:hint};
+  } finally { await dispatcher?.destroy(); }
 }

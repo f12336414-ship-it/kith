@@ -1,3 +1,4 @@
+import {proxyDriverOptions} from '../../contracts/configured-proxy.js';
 import { ProxyAgent } from 'undici';
 import type {
   SecretsPort,
@@ -69,7 +70,7 @@ async function fetchWithOptionalProxy(
 ): Promise<Response> {
   if (deps.fetchFn) return deps.fetchFn(url, init);
   const proxy = deps.getProxyUrl?.()?.trim();
-  const dispatcher = proxy ? new ProxyAgent(proxy) : undefined;
+  const dispatcher = proxy ? new ProxyAgent(proxyDriverOptions(proxy)) : undefined;
   try {
     const reqInit: RequestInit & { dispatcher?: ProxyAgent } = dispatcher ? { ...init, dispatcher } : init;
     return await fetch(url, reqInit);

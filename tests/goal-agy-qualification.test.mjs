@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
@@ -10,6 +11,7 @@ import {GoalNativeProviderRegistry} from '../dist/wiring/goal-native-provider-re
 import {reviewedNativeAuthVolume} from '../dist/wiring/goal-native-config.js';
 import {copyVerifiedArchive,prepareAgyContext} from '../scripts/prepare-goal-native-agy.mjs';
 import {agyInitializePassed,agyAuthenticationRequired,agyAuthorizationUrl,agyAuthorizationCode,parseAgyQualificationEvent} from '../dist/adapters/sandbox/goal-agy-qualification-protocol.js';
+import {GoalNativeEgress} from '../dist/adapters/sandbox/goal-native-egress.js';
 import {GoalAgyQualificationController,UNQUALIFIED_AGY_AUTHORITY} from '../dist/wiring/goal-agy-qualification-controller.js';
 import {SqliteGoalAgyQualificationResources} from '../dist/adapters/storage/sqlite-goal-agy-qualification.js';
 import {GoalAcpDockerSandbox} from '../dist/adapters/sandbox/goal-acp-docker-sandbox.js';
@@ -198,19 +200,23 @@ function reviewedLogin(){
     connectionId:'fixture-account',connectionRevision:'fixture-revision',profileId:'historical-profile',freshVolumeProfile:account.profile};
 }
 test('reviewed login scope requires independent same-image daemon stopped probes and never trusts a caller URL alone',()=>{
-  const r=reviewedLogin(),scope=agyOwnerLoginScope(r);assert.match(scope,/^[a-f0-9]{64}$/);
-  assert.equal(agyOwnerLoginScope({...r,metadata:[r.metadata[0],r.metadata[0]]}),null);
-  assert.equal(agyOwnerLoginScope({...r,metadata:[r.metadata[0],{...r.metadata[1],authorizationMetadataDigest:'e'.repeat(64)}]}),null);
-  assert.equal(agyOwnerLoginScope({...r,protocol:{...r.protocol,stopped:'unverified'}}),null);
-  assert.equal(agyOwnerLoginScope({...r,protocol:{...r.protocol,daemonId:'other'}}),null);
-  assert.equal(agyOwnerLoginScope({...r,connectionId:'different'}),null);
-  assert.notEqual(agyOwnerLoginScope({...r,connectionRevision:'different'}),scope);
+  const r=reviewedLogin(),scope=agyOwnerLoginScope(r,'');assert.match(scope,/^[a-f0-9]{64}$/);
+  assert.equal(agyOwnerLoginScope({...r,metadata:[r.metadata[0],r.metadata[0]]},''),null);
+  assert.equal(agyOwnerLoginScope({...r,metadata:[r.metadata[0],{...r.metadata[1],authorizationMetadataDigest:'e'.repeat(64)}]},''),null);
+  assert.equal(agyOwnerLoginScope({...r,protocol:{...r.protocol,stopped:'unverified'}},''),null);
+  assert.equal(agyOwnerLoginScope({...r,protocol:{...r.protocol,daemonId:'other'}},''),null);
+  assert.equal(agyOwnerLoginScope({...r,connectionId:'different'},''),null);
+  assert.equal(agyOwnerLoginScope(r,undefined),null,'no implicit direct route');
+  assert.equal(agyOwnerLoginScope(r,'bad://example.org'),null);
+  assert.notEqual(scope,agyOwnerLoginScope(r,'socks5h://127.0.0.1:1080'));
+  assert.notEqual(agyOwnerLoginScope(r,'socks5://u:a@127.0.0.1'),agyOwnerLoginScope(r,'socks5://u:b@127.0.0.1'));
+  assert.notEqual(agyOwnerLoginScope({...r,connectionRevision:'different'},''),scope);
 });
 
 test('owner login tickets are durable single-use and bound to exact scope/expiry',t=>{
   const dir=fs.mkdtempSync(join(tmpdir(),'agy-owner-ticket-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const f=join(dir,'ticket.sqlite'),db=new DatabaseSync(f),tickets=new SqliteGoalAgyOwnerTickets(db);
-  const decision='e'.repeat(64),scope=agyOwnerLoginScope(reviewedLogin());
+  const decision='e'.repeat(64),scope=agyOwnerLoginScope(reviewedLogin(),'');
   assert.equal(tickets.issue(decision,scope,1000,999999999),false);
   assert.ok(tickets.issue(decision,scope,1000,2000));
   assert.equal(tickets.issue(decision,scope,1000,3000),false);
@@ -224,11 +230,12 @@ test('owner login tickets are durable single-use and bound to exact scope/expiry
 });
 
 test('local owner runner fails closed on review, connection, daemon, ticket, URL mismatch and stop; a valid synthetic decision cannot be repeated',async t=>{
-  const r=reviewedLogin(),scope=agyOwnerLoginScope(r),f=controller(t,[{kind:'authorization_url',url:metadataUrl}]);
+  const r=reviewedLogin(),scope=agyOwnerLoginScope(r,''),f=controller(t,[{kind:'authorization_url',url:metadataUrl}]);
   const tickets=new SqliteGoalAgyOwnerTickets(f.db),decision='e'.repeat(64);
+  t.mock.method(GoalNativeEgress.prototype,'verifyTls',async()=>{});
   let confirmation=0,codePrompts=0;
-  const req={review:r,decisionDigest:decision,tickets,resources:f.resources,cli:f.cli,now:()=>1500,signal:signal(),
-    currentConnection:async()=>({id:r.connectionId,revision:r.connectionRevision,profileId:r.profileId}),
+  const req={review:r,proxyUrl:'',decisionDigest:decision,tickets,resources:f.resources,cli:f.cli,now:()=>1500,signal:signal(),
+    currentConnection:async()=>({id:r.connectionId,revision:r.connectionRevision,profileId:r.profileId,proxyUrl:''}),
     terminal:{confirm:async()=>{confirmation++;return true;},code:async url=>{codePrompts++;assert.equal(url,metadataUrl);return code;}}};
   let result=await runAgyOwnerLogin({...req,review:null});
   assert.equal(result.reason,'unreviewed_image');assert.equal(f.state.created,0);
@@ -251,4 +258,83 @@ test('local owner runner fails closed on review, connection, daemon, ticket, URL
   result=await runAgyOwnerLogin({...req,cli:bad.cli,resources:bad.resources,tickets:badTickets});
   assert.equal(result.observation,'none');assert.equal(result.stopped,'confirmed');assert.equal(codePrompts,1);
   assert.equal(badTickets.eligible(decision,scope,1500),false,'failed URL does not refund owner decision');
+});
+
+
+test('owner network preflight uses the configured route; non-OAuth connectivity failure leaves ticket and volume untouched',async t=>{
+  const calls=[],sockets=new Set();
+  const server=net.createServer(s=>{
+    sockets.add(s);s.on('close',()=>sockets.delete(s));
+    s.once('data',bytes=>{calls.push(String(bytes));s.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');});
+  });
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  t.after(async()=>{for(const s of sockets)s.destroy();await new Promise(r=>server.close(r));});
+  const r=reviewedLogin(),f=controller(t,[authPresent]),tickets=new SqliteGoalAgyOwnerTickets(f.db),decision='f'.repeat(64);
+  const proxyUrl='http://fixture:dummy-pass@127.0.0.1:'+server.address().port;
+  const scope=agyOwnerLoginScope(r,proxyUrl);assert.ok(tickets.issue(decision,scope,1000,2000));
+  const req={review:r,proxyUrl,decisionDigest:decision,tickets,resources:f.resources,cli:f.cli,signal:signal(),now:()=>1200,
+    currentConnection:async()=>({id:r.connectionId,revision:r.connectionRevision,profileId:r.profileId,proxyUrl}),
+    terminal:{confirm:async()=>true,code:async()=>assert.fail('No OAuth handoff in network preflight')}};
+  let result=await runAgyOwnerLogin({...req,proxyUrl:''});
+  assert.equal(result.reason,'owner_authorization_required');assert.equal(calls.length,0);
+  result=await runAgyOwnerLogin(req);assert.equal(result.reason,'login_route_unavailable');
+  assert.equal(result.stopped,'not_started');assert.equal(result.productionReady,false);assert.equal(f.state.created,0);
+  assert.ok(tickets.eligible(decision,scope,1200));
+  assert.ok(calls.length>0);for(const req of calls){
+    assert.ok(AGY_LOGIN_HOSTS.includes(req.split(' ')[1].split(':')[0]));
+    assert.ok(req.startsWith('CONNECT '));assert.doesNotMatch(req,/GET |POST |client_id=|access_token/i);
+  }
+  assert.doesNotMatch(JSON.stringify(result),/dummy-pass|127.0.0.1|fixture/);
+  t.mock.method(GoalNativeEgress.prototype,'verifyTls',async()=>{});
+  let forwarded;
+  // Intercept only the private invocation: verify owner entry passes the SAME route to the real controller.
+  const run=GoalAgyQualificationController.prototype.run;
+  t.mock.method(GoalAgyQualificationController.prototype,'run',function(request){forwarded=request.proxyUrl;return run.call(this,request);});
+  result=await runAgyOwnerLogin(req);assert.equal(forwarded,new URL(proxyUrl).href);
+  assert.equal(f.state.created,1);assert.equal(result.stopped,'confirmed');assert.equal(tickets.eligible(decision,scope,1200),false);
+});
+
+
+test('owner consumes only after eligibility and immutable route re-check; expiry, config change and concurrent preflights are fenced',async t=>{
+  const r=reviewedLogin(),scope=agyOwnerLoginScope(r,''),f=controller(t,[authPresent]),tickets=new SqliteGoalAgyOwnerTickets(f.db);
+  let clock=1100,currentRoute='',probe=()=>{};
+  t.mock.method(GoalNativeEgress.prototype,'verifyTls',async()=>probe());
+  const req={review:r,proxyUrl:'',tickets,resources:f.resources,cli:f.cli,signal:signal(),now:()=>clock,
+    currentConnection:async()=>({id:r.connectionId,revision:r.connectionRevision,profileId:r.profileId,proxyUrl:currentRoute}),
+    terminal:{confirm:async()=>true,code:async()=>assert.fail('no external code in fixture')}};
+  const run=decisionDigest=>runAgyOwnerLogin({...req,decisionDigest});
+  const expired='1'.repeat(64),changed='2'.repeat(64),shared='3'.repeat(64);
+  for(const key of [expired,changed,shared])assert.ok(tickets.issue(key,scope,1000,1800));
+  const consumed=d=>f.db.prepare('SELECT consumed_at FROM agy_qualification_owner_tickets WHERE decision_digest=?').get(d).consumed_at;
+  probe=()=>{clock=1800;};assert.equal((await run(expired)).reason,'owner_authorization_required');
+  assert.equal(consumed(expired),null);assert.equal(f.state.created,0);clock=1200;
+  probe=()=>{currentRoute='socks5h://127.0.0.1:1080';};assert.equal((await run(changed)).reason,'owner_authorization_required');
+  assert.equal(consumed(changed),null);assert.equal(f.state.created,0);currentRoute='';
+  let count=0,release;const gate=new Promise(r=>release=r);
+  probe=async()=>{if(++count===2*AGY_LOGIN_HOSTS.length)release();await gate;};
+  const result=await Promise.all([run(shared),run(shared)]);
+  assert.deepEqual(result.map(x=>x.reason).sort(),['owner_authorization_required','qualification_incomplete']);
+  assert.equal(f.state.created,1);assert.equal(consumed(shared),1200);assert.equal(f.resources.outstanding().length,0);
+  assert.equal((await run(shared)).reason,'owner_authorization_required');assert.equal(f.state.created,1);
+});
+
+test('owner changes route or cancels while local code is being entered; consumed decision is not refunded and code never reaches guest',async t=>{
+  const r=reviewedLogin(),scope=agyOwnerLoginScope(r,'');
+  t.mock.method(GoalNativeEgress.prototype,'verifyTls',async()=>{});
+  for(const action of ['route','revision','abort','daemon']){
+    const f=controller(t,[{kind:'authorization_url',url:metadataUrl}]),tickets=new SqliteGoalAgyOwnerTickets(f.db),decision='c'.repeat(64);
+    assert.ok(tickets.issue(decision,scope,1000,2000));
+    let connection={id:r.connectionId,revision:r.connectionRevision,profileId:r.profileId,proxyUrl:''},daemon=r.daemonId;
+    const abort=new AbortController();
+    const result=await runAgyOwnerLogin({review:r,proxyUrl:'',decisionDigest:decision,tickets,resources:f.resources,cli:{...f.cli,daemon:async()=>daemon},signal:abort.signal,now:()=>1500,
+      currentConnection:async()=>connection,terminal:{confirm:async()=>true,code:async()=>{
+        if(action==='route')connection={...connection,proxyUrl:'http://127.0.0.1:1080'};
+        if(action==='revision')connection={...connection,revision:'changed'};
+        if(action==='abort')abort.abort();
+        if(action==='daemon')daemon='changed-daemon';
+        return code;
+      }}});
+    assert.equal(f.state.codeSent,null,action);assert.equal(result.observation,'none');assert.equal(f.state.created,1);
+    assert.equal(tickets.eligible(decision,scope,1500),false);
+  }
 });

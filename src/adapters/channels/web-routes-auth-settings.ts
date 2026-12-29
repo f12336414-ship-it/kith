@@ -1,3 +1,4 @@
+import {configuredProxyUrl} from '../../contracts/configured-proxy.js';
 import { assertMcpNamespaces, McpNamespaceError } from '../../contracts/mcp-names.js';
 import { ApprovalConfigError } from '../../contracts/permissions.js';
 import type { AcpPreset } from '../../contracts/model-types.js';
@@ -39,11 +40,29 @@ export interface AuthSettingsRoutesDeps {
   verifyBrowserSites?: (ensureBrowser?: boolean) => Promise<SiteBrowserVerifyReport>;
 }
 
+const proxyMask='[已隐藏]';
+function publicSettings(s:KithSettings):KithSettings{
+  let proxyUrl=s.network?.proxyUrl??'';
+  if(proxyUrl){
+    try{const u=configuredProxyUrl(proxyUrl);if(u.username||u.password)proxyUrl=proxyMask;}
+    catch{proxyUrl=proxyMask;}
+  }
+  return {...s,network:{...s.network,proxyUrl}};
+}
+function safeProxyInput(raw:unknown,stored:string){
+  if(raw===proxyMask)return stored;
+  if(typeof raw!=='string')throw new HttpError(400,'代理地址格式无效');
+  if(!raw.trim())return '';
+  try{return configuredProxyUrl(raw.trim()).href;}
+  catch{throw new HttpError(400,'代理地址无效或暂不支持');}
+}
+
 export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRouteModule {
   return {
     name: 'auth-settings',
     async handle({ method, url, readJson, sendJson, ownerSessionKey }) {
       const p = url.pathname;
+      if((p==='/api/settings'||p==='/api/sites/verify-browser'||p==='/api/network/probe'||p.startsWith('/api/auth/'))&&!ownerSessionKey)throw new HttpError(403,'设置和授权需要已配对的用户会话。');
       const requireMailSecretOwner = (key: string) => {
         const k = key.trim().toUpperCase();
         if (!ownerSessionKey && (k.startsWith('EMAIL_') || deps.settings.get().emails?.some(a => a.secretKey.toUpperCase() === k))) {
@@ -53,7 +72,7 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
       if (method === 'GET' && p === '/api/settings') {
         const s = deps.settings.get();
         sendJson(200, {
-          settings: s,
+          settings: publicSettings(s),
           clis: deps.settings.detectAcpClis(),
           authStatus: deps.auth.getAuthStatus(),
         });
@@ -71,8 +90,12 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         if (models !== undefined && !isDeepStrictEqual(models, deps.settings.get().models)) {
           throw new HttpError(400, '请通过模型与连接页面修改分配。');
         }
+        if(body.network!==undefined){
+          if(!body.network||typeof body.network!=='object'||Array.isArray(body.network)||Object.keys(body.network).some(k=>k!=='proxyUrl'))throw new HttpError(400,'网络配置无效');
+          body.network={proxyUrl:safeProxyInput((body.network as Record<string,unknown>).proxyUrl,deps.settings.get().network.proxyUrl)};
+        }
         try {
-          sendJson(200, { settings: await deps.updateSettings(body as Partial<KithSettings>) });
+          sendJson(200, { settings: publicSettings(await deps.updateSettings(body as Partial<KithSettings>)) });
         } catch (error) {
           if (error instanceof SandboxConfigError || error instanceof ApprovalConfigError) throw new HttpError(400, error.message);
           throw error;
@@ -95,7 +118,7 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         const flow = await deps.auth.startOAuthFlow({
           preset,
           label: typeof body.label === 'string' ? body.label : undefined,
-          proxyUrl: typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined,
+          proxyUrl: typeof body.proxyUrl === 'string' ? safeProxyInput(body.proxyUrl,deps.settings.get().network.proxyUrl) : undefined,
         });
         sendJson(200, { flow });
         return true;
@@ -118,7 +141,7 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
       }
       if (method === 'POST' && p === '/api/network/probe') {
         const body = await readJson();
-        const proxyUrl = typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined;
+        const proxyUrl = typeof body.proxyUrl === 'string' ? safeProxyInput(body.proxyUrl,deps.settings.get().network.proxyUrl) : undefined;
         sendJson(200, await deps.auth.probeNetwork(proxyUrl));
         return true;
       }
@@ -175,7 +198,7 @@ export function createAuthSettingsRoutes(deps: AuthSettingsRoutesDeps): WebRoute
         const body = await readJson();
         const ensureBrowser = body.ensureBrowser !== false;
         const report = await deps.verifyBrowserSites(ensureBrowser);
-        sendJson(200, { ...report, settings: deps.settings.get() });
+        sendJson(200, { ...report, settings: publicSettings(deps.settings.get()) });
         return true;
       }
       return false;

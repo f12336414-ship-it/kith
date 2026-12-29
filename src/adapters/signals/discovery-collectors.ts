@@ -1,3 +1,4 @@
+import {proxyDriverOptions} from '../../contracts/configured-proxy.js';
 import { ProxyAgent } from 'undici';
 import type { DiscoveryCollectorPort } from '../../contracts/discovery-repo.js';
 import type {
@@ -28,7 +29,7 @@ async function withProxyFetch<T>(
 ): Promise<T> {
   if (deps.fetchImpl) return consume(await deps.fetchImpl(url, init));
   const proxy = deps.getProxyUrl?.()?.trim();
-  const dispatcher = proxy ? new ProxyAgent(proxy) : undefined;
+  const dispatcher = proxy ? new ProxyAgent(proxyDriverOptions(proxy)) : undefined;
   try {
     const reqInit: RequestInit & { dispatcher?: ProxyAgent } = dispatcher ? { ...init, dispatcher } : init;
     return await consume(await fetch(url, reqInit));
