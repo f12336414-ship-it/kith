@@ -4,6 +4,11 @@ import {startGoalAcpGuestRelay} from './goal-acp-guest-relay.js';
 import {startGoalGuestHttp} from './goal-acp-guest-http.js';
 const config={
   providers:{kith:{env:['KITH_RELAY_API_KEY'],package:'@opencode/ai/providers/openai-compatible',settings:{baseURL:'http://127.0.0.1:18765/v1'},models:{worker:{modelID:'worker',name:'Kith Worker',capabilities:{tools:true},limit:{context:65536,output:4096}}}}},
+  // Kith owns the user-visible session title and coordinator's hard model-call budget.
+  // OpenCode's otherwise hidden title generation would consume a one-shot planner/verifier turn.
+  agents:{title:{disabled:true}},
+  // Context and maintenance are handled by Kith; the guest never launches background compression.
+  compaction:{auto:false,background:false},
   model:'kith/worker',permissions:[{action:'*',resource:'*',effect:'deny'},{action:'kith_goal_gateway_*',resource:'*',effect:'allow'}],
   policies:[{action:'provider.use',resource:'kith',effect:'allow'},{action:'mcp.use',resource:'kith_goal_gateway',effect:'allow'}]
 };

@@ -67,7 +67,12 @@ for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])t
   if(mode==='api'){
     assert.ok(seen.filter(x=>!x.prompt.includes('You are Kith Main')).every(x=>!x.body.tools?.some(t=>!['read_goal_input','request_collaboration'].includes(t.function?.name))));
     assert.ok(seen.filter(x=>!x.prompt.includes('You are Kith Main')&&!x.prompt.includes('Owner Goal and current constraints:')).every(x=>!x.body.tools?.length));
-  }else assert.ok(seen.some(x=>x.body.stream===false));
+  }else {
+    assert.ok(seen.some(x=>x.body.stream===false));
+    assert.equal(seen.filter(x=>x.prompt.includes('You are the Goal planner')).length,1,'the isolated planner must execute one business model request');
+    assert.equal(seen.filter(x=>x.prompt.includes('Independently verify')).length,3,'each task and run verifier must execute exactly one business model request');
+    assert.ok(seen.every(x=>!x.prompt.startsWith('Here is the first message of the conversation:')),'Kith, not the ACP guest, owns session title generation');
+  }
   if(process.env.KITH_MAIN_BROWSER==='1'){
     const {chromium}=await import(process.env.KITH_PLAYWRIGHT_MODULE);
     const browser=await chromium.launch({executablePath:process.env.KITH_TEST_CHROMIUM,headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-gpu']});
@@ -122,5 +127,10 @@ for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])t
   assert.equal(chat.messages.filter(m=>m.role==='user'&&m.text.includes('再次')).length,1);
   assert.ok(chat.messages.some(m=>m.role==='assistant'&&m.text.includes('已登记目标')));
   assert.ok(seen.some(s=>s.prompt.includes('You are Kith Main')&&s.prompt.includes('请再次计算')));
+  if(mode==='acp'){
+    assert.equal(seen.filter(x=>x.prompt.includes('You are the Goal planner')).length,2);
+    assert.equal(seen.filter(x=>x.prompt.includes('Independently verify')).length,6);
+    assert.ok(seen.every(x=>!x.prompt.startsWith('Here is the first message of the conversation:')));
+  }
 
 });

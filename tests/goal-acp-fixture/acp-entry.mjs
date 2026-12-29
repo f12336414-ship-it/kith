@@ -9,8 +9,13 @@ const send=x=>relay.sendAcp(Buffer.from(JSON.stringify({jsonrpc:'2.0',...x})+'\n
 for await(const line of createInterface({input:stream})){
   const m=JSON.parse(line);
   if(m.id==null)continue;
-  if(m.method==='initialize')await send({id:m.id,result:{protocolVersion:1,agentCapabilities:{}}});
-  else if(m.method==='session/new')await send({id:m.id,result:{sessionId:'isolated'}});
+  if(m.method==='initialize')await send({id:m.id,result:{protocolVersion:1,agentCapabilities:{mcpCapabilities:{http:true}}}});
+  else if(m.method==='session/new'){
+    // The legacy raw transport has no MCP servers; the managed route uses exactly this HTTP gateway.
+    const servers=m.params?.mcpServers, valid=Array.isArray(servers)&&(servers.length===0||servers.length===1&&servers[0].type==='http'&&servers[0].name==='kith_goal_gateway'&&servers[0].url==='http://127.0.0.1:18765/mcp'&&Array.isArray(servers[0].headers)&&servers[0].headers.length===0);
+    if(!valid||m.params?.cwd!=='/work')await send({id:m.id,error:{code:-32602,message:'unexpected fixture workspace or managed gateway'}});
+    else await send({id:m.id,result:{sessionId:'isolated'}});
+  }
   else if(m.method==='session/prompt'){
     let readonly=false;
     try{writeFileSync('/opt/kith/should-not-write','bad');}catch(e){readonly=e.code==='EROFS'||e.code==='EACCES';}
