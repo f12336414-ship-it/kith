@@ -27,5 +27,8 @@ try{
   const image=spawnSync('docker',['--host=unix:///var/run/docker.sock','image','inspect','kith-goal-acp-fixture:local','--format','{{.Id}}'],{encoding:'utf8'});
   if(image.status!==0||!/^sha256:[a-f0-9]{64}$/.test(image.stdout.trim()))throw Error('ACP fixture image identity unavailable');
   process.env.KITH_GOAL_ACP_FIXTURE_IMAGE=image.stdout.trim();
+  const opencode=spawnSync(process.execPath,['scripts/build-goal-acp-image.mjs'],{encoding:'utf8',stdio:['ignore','pipe','inherit']});
+  if(opencode.status!==0||!/^sha256:[a-f0-9]{64}$/.test(opencode.stdout.trim()))throw Error('Pinned actual ACP image unavailable');
+  process.env.KITH_GOAL_OPENCODE_IMAGE=opencode.stdout.trim();
   run(process.execPath,['--test','tests/*.test.mjs']);
 } catch(e){console.error('Real Docker acceptance gate failed:',e.message);process.exitCode=1;}

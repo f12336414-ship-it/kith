@@ -1,0 +1,61 @@
+import type {ModelPin} from '../../../contracts/model-types.js';
+import type {GoalModelTool,GoalProviderSession,GoalModelResult} from '../../../contracts/goal-execution-provider.js';
+import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
+import {AcpEngine} from './acp-engine.js';
+import {GoalAcpMcpService} from './goal-acp-mcp-service.js';
+import {GoalAcpModelService} from './goal-acp-model-service.js';
+
+interface Services{
+  active():boolean;
+  model(body:Record<string,unknown>,signal:AbortSignal):Promise<unknown>;
+  mcp(body:Record<string,unknown>,signal:AbortSignal):Promise<unknown>;
+}
+export class GoalAcpProvider implements GoalProviderSession{
+  private engine?:AcpEngine;
+  private model?:GoalAcpModelService;
+  private mcp?:GoalAcpMcpService;
+  private running?:Promise<GoalModelResult>;
+  private closed=false;
+  private readonly abort=new AbortController();
+  private stopWork?:Promise<{confirmed:boolean;evidence:string}>;
+  constructor(readonly pin:ModelPin,private readonly taskId:string,private readonly factory:(services:Services)=>AcpTransportFactory,private readonly config:{baseUrl:string;key:string;proxyUrl?:string},private readonly live:()=>boolean){}
+  prompt(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal){
+    if(this.closed||this.running||!this.live())throw Error('ACP attempt inactive');
+    const work=this.run(text,tools,limits,AbortSignal.any([signal,this.abort.signal]));
+    this.running=work;
+    return work;
+  }
+  private async run(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal){
+    const started=Date.now();
+    let prompting=false,calls=0;
+    const active=()=>!signal.aborted&&!this.closed&&this.live(),promptActive=()=>active()&&prompting;
+    const managed=tools.map(t=>({...t,invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{calls++;return t.invoke(args,s);}}));
+    const mcp=new GoalAcpMcpService(managed,promptActive,limits.toolCalls);
+    this.mcp=mcp;
+    const model=new GoalAcpModelService(this.pin,this.config.baseUrl,this.config.key,limits,promptActive,this.config.proxyUrl);
+    this.model=model;
+    const transport=this.factory({active,model:(body,s)=>model.call(body,s),mcp:(body,s)=>mcp.handle(body,s)});
+    const engine=new AcpEngine({preset:'custom'},undefined,undefined,30000,undefined,undefined,transport);
+    this.engine=engine;
+    const session=await engine.createSession({lane:'task',taskId:this.taskId,cwd:'/work',mcpServers:[],signal,isExecutionActive:active,
+      onPermission:async req=>{
+        const option=req.options.find(o=>o.kind==='allow_once');
+        const permitted=tools.some(t=>req.toolName==='kith_goal_gateway_'+t.name||req.toolName==='mcp__kith_goal_gateway__'+t.name);
+        return promptActive()&&permitted&&option?{outcome:'selected',optionId:option.optionId}:{outcome:'cancelled',reason:'Goal boundary controls effects'};}});
+    prompting=true;
+    try{
+      const result=await session.prompt(text);
+      const usage=model.usage();
+      return {text:result.text,stopReason:result.stopReason,modelSteps:usage.steps,toolCalls:calls,inputTokens:usage.inputTokens,outputTokens:usage.outputTokens,durationMs:Date.now()-started};
+    }finally{prompting=false;}
+  }
+  stop(){
+    return this.stopWork??=(async()=>{
+      this.closed=true;
+      this.abort.abort();
+      const settled=Promise.allSettled([this.engine?.dispose(),this.model?.stop(),this.mcp?.stop(),this.running]);
+      const result=await Promise.race([settled,new Promise<null>(resolve=>setTimeout(()=>resolve(null),15000).unref())]);
+      return {confirmed:!!result&&result[0].status==='fulfilled'&&result[1].status==='fulfilled'&&result[2].status==='fulfilled',evidence:result&&result[0].status==='fulfilled'&&result[1].status==='fulfilled'&&result[2].status==='fulfilled'?'acp_container_and_model_calls_stopped':'acp_stop_unverified'};
+    })();
+  }
+}

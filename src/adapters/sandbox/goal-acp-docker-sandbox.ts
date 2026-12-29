@@ -8,8 +8,10 @@ import {connectGoalAcpRelay,type RelayServices} from './goal-acp-host-relay.js';
 /** Only host-reviewed images, no host filesystem, credentials, network or arbitrary commands. */
 export class GoalAcpDockerSandbox{
   constructor(private readonly journal:GoalAcpResourceJournal,private readonly cli=new GoalAcpDockerCli(),private readonly now=Date.now){}
-  factory(attempt:GoalAttempt,imageId:string,services?:RelayServices):AcpTransportFactory{
-    return {open:async options=>{const raw=await this.open(attempt,imageId,options);return services?connectGoalAcpRelay(raw,services):raw;}};
+  factory(attempt:GoalAttempt,imageId:string,services?:RelayServices,gateway=false):AcpTransportFactory{
+    return {open:async options=>{const raw=await this.open(attempt,imageId,options);if(!services)return raw;
+      const relay=connectGoalAcpRelay(raw,services);
+      return gateway?{...relay,mcpServers:[{type:'http',name:'kith_goal_gateway',url:'http://127.0.0.1:18765/mcp',headers:[]}]}:relay;}};
   }
   private async open(a:GoalAttempt,imageId:string,o:AgentSessionOptions):Promise<AcpProcessTransport>{
     if(o.lane!=='task'||o.taskId!==a.taskId||o.mcpServers.length||Object.keys(o.extraEnv??{}).length)throw Error('Invalid isolated ACP context');
