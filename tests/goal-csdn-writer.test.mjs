@@ -9,6 +9,7 @@ import {GoalAuthorityService} from '../dist/runtime/goal-authority-service.js';
 import {bindGoalTool} from '../dist/runtime/goal-tool-boundary.js';
 import {reduceGoalTask} from '../dist/domain/goals/task-state-machine.js';
 import {GoalCsdnWriter,utc8DayStartMs} from '../dist/adapters/browser/goal-csdn-writer.js';
+import {buildCsdnBodyProof,CsdnPreSubmitError} from '../dist/adapters/browser/goal-csdn-cdp-transport.js';
 
 const ACCOUNT='fixture_user';
 const VALID_BODY='# 测试标题\n\n这是一篇足够长的真实技术正文，用于验证受控 CSDN 写入适配器的质检规则、幂等性、每日限额和写后回读核验逻辑。';
@@ -23,10 +24,14 @@ function setupHarness(t,opts={}){
   const calls={draft:0,publish:0,reply:0,verifyArticle:0,verifyReply:0};
   const verifiedArticles=new Map(),verifiedReplies=new Map();
   let nextId=173200001;
+  let failDraftWith=opts.failDraftWith??null;
+  let failPublishWith=opts.failPublishWith??null;
+  let failReplyWith=opts.failReplyWith??null;
+  const throwIf=(err)=>{if(err)throw err instanceof Error?err:Error(String(err));};
   const transport={
     async saveDraft(input){
       calls.draft++;
-      if(opts.failDraftWith)throw Error(opts.failDraftWith);
+      throwIf(failDraftWith);
       const id=input.articleId??String(nextId++);
       const body=opts.emptyDraftBody?'':input.markdownContent;
       verifiedArticles.set(id,{title:input.title,body,published:false});
@@ -34,12 +39,17 @@ function setupHarness(t,opts={}){
     },
     async publishArticle(input){
       calls.publish++;
-      if(opts.failPublishWith)throw Error(opts.failPublishWith);
+      throwIf(failPublishWith);
       const id=String(nextId++);
       if(!opts.skipPublishReadback)verifiedArticles.set(id,{title:input.title,body:opts.emptyPublishBody?'':input.markdownContent,published:true});
       return {articleId:id,url:'https://blog.csdn.net/'+ACCOUNT+'/article/details/'+id};
     },
-    async replyComment(input){calls.reply++;verifiedReplies.set(input.articleId+':'+input.commentId,{snippet:input.content.slice(0,24),replyId:'rep_'+input.commentId});return {articleId:input.articleId,commentId:input.commentId};},
+    async replyComment(input){
+      calls.reply++;
+      throwIf(failReplyWith);
+      verifiedReplies.set(input.articleId+':'+input.commentId,{snippet:input.content.slice(0,24),replyId:'rep_'+input.commentId});
+      return {articleId:input.articleId,commentId:input.commentId};
+    },
     async verifyArticle(_acct,articleId,expectedTitle,expectPublished,_signal,expectedBody){
       calls.verifyArticle++;
       const rec=verifiedArticles.get(articleId);
@@ -97,7 +107,7 @@ function setupHarness(t,opts={}){
     };
     return {run,task,attempt,invoke,finish};
   }
-  return {db,port,journal,tools,calls,verifiedArticles,runTool,setClock:v=>{clock=v;},getClock:()=>clock};
+  return {db,port,journal,tools,calls,verifiedArticles,runTool,setClock:v=>{clock=v;},getClock:()=>clock,setFailDraft:v=>{failDraftWith=v;},setFailPublish:v=>{failPublishWith=v;},setFailReply:v=>{failReplyWith=v;}};
 }
 
 test('CSDN writer QA hard gates reject incomplete or malformed payloads and expose no delete/account tools',t=>{
@@ -223,10 +233,13 @@ test('daily cap=2 strictly blocks 3rd write even across UPSERT overwrites on log
   const h=setupHarness(t,{now:day1,dailyLimits:{draft:2,publish:2,reply:2}});
   const r=h.runTool('draft-cap-1');
 
-  // Attempt 1: save reserved -> failed_safe -> reserved again (same logical_key overwrites goal_csdn_writes, NOT attempts).
-  h.journal.recordCsdnWrite({logicalKey:'csdn:draft:reuse:000000000001',capability:'csdn.save_draft',account:ACCOUNT,state:'reserved',externalId:null,at:day1});
-  h.journal.recordCsdnWrite({logicalKey:'csdn:draft:reuse:000000000001',capability:'csdn.save_draft',account:ACCOUNT,state:'failed_safe',externalId:null,at:day1+1000});
-  h.journal.recordCsdnWrite({logicalKey:'csdn:draft:reuse:000000000001',capability:'csdn.save_draft',account:ACCOUNT,state:'reserved',externalId:null,at:day1+2000});
+  // Attempt 1: reserved -> failed_safe frees daily cap; subsequent reserved -> unknown -> reserved counts as 2 active attempts.
+  h.journal.recordCsdnWrite({logicalKey:'csdn:draft:reuse:000000000001',capability:'csdn.save_draft',account:ACCOUNT,state:'reserved',externalId:null,actionId:'a-fs',at:day1});
+  h.journal.recordCsdnWrite({logicalKey:'csdn:draft:reuse:000000000001',capability:'csdn.save_draft',account:ACCOUNT,state:'failed_safe',externalId:null,actionId:'a-fs',at:day1+500});
+  assert.equal(h.journal.countCsdnWritesSince('csdn.save_draft',ACCOUNT,utc8DayStartMs(day1)),0);
+  h.journal.recordCsdnWrite({logicalKey:'csdn:draft:reuse:000000000001',capability:'csdn.save_draft',account:ACCOUNT,state:'reserved',externalId:null,actionId:'a-1',at:day1+1000});
+  h.journal.recordCsdnWrite({logicalKey:'csdn:draft:reuse:000000000001',capability:'csdn.save_draft',account:ACCOUNT,state:'unknown',externalId:null,actionId:'a-1',at:day1+1500});
+  h.journal.recordCsdnWrite({logicalKey:'csdn:draft:reuse:000000000001',capability:'csdn.save_draft',account:ACCOUNT,state:'reserved',externalId:null,actionId:'a-2',at:day1+2000});
   assert.equal(h.journal.countCsdnWritesSince('csdn.save_draft',ACCOUNT,utc8DayStartMs(day1)),2);
 
   // Even though goal_csdn_writes has only 1 row, 3rd remote draft attempt must be blocked.
@@ -282,4 +295,135 @@ test('explicit deny rule blocks csdn.publish at claim time and at tool boundary'
   assert.equal(res.status,'denied');
   assert.equal(res.reason,'explicit_deny');
   assert.equal(h2.calls.publish,0);
+});
+
+test('P1-3a dense multi-anchor body proof rejects 1500+ char middle-section edit while head/25%/75%/tail stay identical',async t=>{
+  // Construct 36 distinct ~46-char sections (~1656 normalized chars total) so 0%/25%/50%/75%/100% are distinct.
+  const sections=Array.from({length:36},(_,i)=>`第${String(i+1).padStart(2,'0')}节系统边界校验内容${String.fromCharCode(65+(i%26)).repeat(4)}关于架构一致性幂等性与状态机收敛的独立描述文本${String(i*73+19).padStart(4,'0')}完毕。`);
+  const originalBody='# 深度技术长文\n\n'+sections.join('\n\n');
+  const editedSections=[...sections];
+  // Alter only the middle (~50%) section while keeping head, 25%, 75%, and tail untouched and total length identical.
+  editedSections[17]=sections[17].replace(/独立描述文本\d{4}/,'篡改中间段落9999');
+  editedSections[18]=sections[18].replace(/独立描述文本\d{4}/,'篡改中间段落8888');
+  const editedBody='# 深度技术长文\n\n'+editedSections.join('\n\n');
+
+  const proof=buildCsdnBodyProof(originalBody);
+  assert.ok(proof.length>=1500,`expected >=1500 chars, got ${proof.length}`);
+  assert.ok(proof.segments.length>=7&&proof.segments.length<=12,`expected 7..12 segments, got ${proof.segments.length}`);
+  assert.equal(new Set(proof.segments).size,proof.segments.length,'segments must be unique');
+  const normalizedOrig=sections.join('').replace(/\s+/g,'').toLowerCase();
+  const normalizedEdit=editedSections.join('').replace(/\s+/g,'').toLowerCase();
+  const midStart=Math.floor((normalizedOrig.length-32)/2);
+  assert.ok(proof.segments.includes(normalizedOrig.slice(0,32)),'head anchor required');
+  assert.ok(proof.segments.includes(normalizedOrig.slice(midStart,midStart+32)),'50% midpoint anchor required');
+  assert.ok(proof.segments.includes(normalizedOrig.slice(normalizedOrig.length-32)),'tail anchor required');
+  // Confirm head, 25%, 75%, and tail regions remain identical in editedBody.
+  const q1=Math.floor(normalizedOrig.length*0.25),q3=Math.floor(normalizedOrig.length*0.75)-16;
+  assert.equal(normalizedEdit.slice(0,32),normalizedOrig.slice(0,32));
+  assert.equal(normalizedEdit.slice(q1,q1+32),normalizedOrig.slice(q1,q1+32));
+  assert.equal(normalizedEdit.slice(q3,q3+32),normalizedOrig.slice(q3,q3+32));
+  assert.equal(normalizedEdit.slice(-32),normalizedOrig.slice(-32));
+
+  const h=setupHarness(t);
+  const pub=h.tools.find(x=>x.name==='csdn_publish');
+  const r=h.runTool('mid-edit-run');
+  const pubArgs={articleKey:'mid-edit-1',title:'深度技术长文',markdownContent:originalBody,summary:VALID_SUMMARY,tags:['架构']};
+  const callRes=await pub.call(pubArgs,AbortSignal.timeout(5000),()=>true,{attemptId:r.attempt.id,taskId:r.task.id,leaseToken:r.attempt.leaseToken,actionId:'act-mid-edit'});
+  // Replace stored body with middle-tampered version before verifyEffect and reconcileEffect.
+  h.verifiedArticles.set(callRes.articleId,{title:pubArgs.title,body:editedBody,published:true});
+  assert.equal((await pub.verifyEffect(pubArgs,callRes,AbortSignal.timeout(5000))).state,'unknown');
+  assert.equal((await pub.reconcileEffect(pub.classify(pubArgs).operation,'act-mid-edit',AbortSignal.timeout(5000),()=>true)).state,'unknown');
+  // Restoring original intact body passes verification.
+  h.verifiedArticles.set(callRes.articleId,{title:pubArgs.title,body:originalBody,published:true});
+  assert.equal((await pub.verifyEffect(pubArgs,callRes,AbortSignal.timeout(5000))).state,'confirmed');
+  assert.equal((await pub.reconcileEffect(pub.classify(pubArgs).operation,'act-mid-edit',AbortSignal.timeout(5000),()=>true)).state,'confirmed');
+});
+
+test('P1-3b CsdnPreSubmitError records failed_safe, does not burn daily cap, allows retry, and settles reconcileEffect without browser read-back',async t=>{
+  const h=setupHarness(t,{dailyLimits:{publish:1,draft:1,reply:1}});
+  const pubArgs={articleKey:'pre-sub-pub',title:'提交前失败重试测试',markdownContent:VALID_BODY,summary:VALID_SUMMARY,tags:['ai']};
+  const draftArgs={articleKey:'pre-sub-draft',title:'草稿提交前失败重试',markdownContent:VALID_BODY,tags:['ai']};
+  const replyArgs={articleId:'173200099',commentId:'88001',content:'回复提交前失败测试内容'};
+
+  h.setFailPublish(new CsdnPreSubmitError('CSDN final publish button not found'));
+  h.setFailDraft(new CsdnPreSubmitError('CSDN title input not found'));
+  h.setFailReply(new CsdnPreSubmitError('CSDN comment reply controls not found'));
+
+  const r1=h.runTool('pre-submit-1');
+  assert.equal((await r1.invoke('csdn_publish',pubArgs)).status,'uncertain');
+  assert.equal((await r1.invoke('csdn_save_draft',draftArgs)).status,'uncertain');
+  assert.equal((await r1.invoke('csdn_reply_comment',replyArgs)).status,'uncertain');
+
+  const pubKey=h.tools.find(x=>x.name==='csdn_publish').classify(pubArgs).logicalActionKey;
+  const draftKey=h.tools.find(x=>x.name==='csdn_save_draft').classify(draftArgs).logicalActionKey;
+  const replyKey=h.tools.find(x=>x.name==='csdn_reply_comment').classify(replyArgs).logicalActionKey;
+  const pubRec=h.journal.findCsdnWrite(pubKey);
+  const draftRec=h.journal.findCsdnWrite(draftKey);
+  const replyRec=h.journal.findCsdnWrite(replyKey);
+  assert.equal(pubRec?.state,'failed_safe');
+  assert.equal(draftRec?.state,'failed_safe');
+  assert.equal(replyRec?.state,'failed_safe');
+
+  // Daily cap must NOT be burned by failed_safe pre-submit attempts.
+  const dayStart=utc8DayStartMs(h.getClock());
+  assert.equal(h.journal.countCsdnWritesSince('csdn.publish',ACCOUNT,dayStart),0);
+  assert.equal(h.journal.countCsdnWritesSince('csdn.save_draft',ACCOUNT,dayStart),0);
+  assert.equal(h.journal.countCsdnWritesSince('csdn.reply_comment',ACCOUNT,dayStart),0);
+
+  // reconcileEffect must settle directly to failed_safe with zero read-back calls.
+  const beforeVerify={a:h.calls.verifyArticle,r:h.calls.verifyReply};
+  const pubTool=h.tools.find(x=>x.name==='csdn_publish');
+  const draftTool=h.tools.find(x=>x.name==='csdn_save_draft');
+  const replyTool=h.tools.find(x=>x.name==='csdn_reply_comment');
+  assert.deepEqual(await pubTool.reconcileEffect(pubTool.classify(pubArgs).operation,pubRec.actionId,AbortSignal.timeout(5000),()=>true),{state:'failed_safe',evidenceRef:'csdn_pre_submit_failed_safe'});
+  assert.deepEqual(await draftTool.reconcileEffect(draftTool.classify(draftArgs).operation,draftRec.actionId,AbortSignal.timeout(5000),()=>true),{state:'failed_safe',evidenceRef:'csdn_pre_submit_failed_safe'});
+  assert.deepEqual(await replyTool.reconcileEffect(replyTool.classify(replyArgs).operation,replyRec.actionId,AbortSignal.timeout(5000),()=>true),{state:'failed_safe',evidenceRef:'csdn_pre_submit_failed_safe'});
+  assert.deepEqual({a:h.calls.verifyArticle,r:h.calls.verifyReply},beforeVerify,'reconcileEffect must skip browser read-back for failed_safe');
+  r1.finish();
+
+  // Retrying the exact same articleKey / comment after fixing the pre-submit condition succeeds within cap=1.
+  h.setFailPublish(null);
+  h.setFailDraft(null);
+  h.setFailReply(null);
+  const r2=h.runTool('pre-submit-2');
+  assert.equal((await r2.invoke('csdn_publish',pubArgs)).status,'confirmed');
+  assert.equal((await r2.invoke('csdn_save_draft',draftArgs)).status,'confirmed');
+  assert.equal((await r2.invoke('csdn_reply_comment',replyArgs)).status,'confirmed');
+  assert.equal(h.journal.countCsdnWritesSince('csdn.publish',ACCOUNT,dayStart),1);
+  assert.equal(h.journal.countCsdnWritesSince('csdn.save_draft',ACCOUNT,dayStart),1);
+  assert.equal(h.journal.countCsdnWritesSince('csdn.reply_comment',ACCOUNT,dayStart),1);
+});
+
+test('P1-3b post-submit HTTP 503 stays uncertain/unknown and consumes daily cap, and legacy attempts table migrates cleanly',async t=>{
+  // Post-submit HTTP 503 (non-CsdnPreSubmitError) consumes cap and blocks retry.
+  const h=setupHarness(t,{dailyLimits:{publish:1,draft:1,reply:1},failPublishWith:'CSDN publish failed: HTTP 503'});
+  const pubArgs={articleKey:'post-503-pub',title:'提交后 503 保持不确定',markdownContent:VALID_BODY,summary:VALID_SUMMARY,tags:['ai']};
+  const r1=h.runTool('post-503-1');
+  const first=await r1.invoke('csdn_publish',pubArgs);
+  assert.equal(first.status,'uncertain');
+  const pubTool=h.tools.find(x=>x.name==='csdn_publish');
+  const pubKey=pubTool.classify(pubArgs).logicalActionKey;
+  const rec=h.journal.findCsdnWrite(pubKey);
+  assert.notEqual(rec?.state,'failed_safe');
+  assert.equal(h.journal.countCsdnWritesSince('csdn.publish',ACCOUNT,utc8DayStartMs(h.getClock())),1);
+  const reconciled=await pubTool.reconcileEffect(pubTool.classify(pubArgs).operation,rec.actionId,AbortSignal.timeout(5000),()=>true);
+  assert.equal(reconciled.state,'unknown');
+  r1.finish();
+
+  h.setFailPublish(null);
+  const r2=h.runTool('post-503-2');
+  const retry=await r2.invoke('csdn_publish',pubArgs);
+  assert.equal(retry.status,'uncertain');
+  assert.equal(h.calls.publish,1,'post-submit 503 must block blind retry of same articleKey');
+
+  // Legacy migration: existing goal_csdn_write_attempts without status column upgrades cleanly to DEFAULT 'active'.
+  const legacyDb=new DatabaseSync(':memory:');
+  t.after(()=>legacyDb.close());
+  legacyDb.exec(`CREATE TABLE goal_csdn_writes(logical_key TEXT PRIMARY KEY,capability TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL,external_id TEXT,action_id TEXT,meta TEXT,at INTEGER NOT NULL);
+    CREATE TABLE goal_csdn_write_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT,logical_key TEXT NOT NULL,capability TEXT NOT NULL,account TEXT NOT NULL,action_id TEXT,at INTEGER NOT NULL);
+    INSERT INTO goal_csdn_write_attempts(logical_key,capability,account,action_id,at) VALUES('legacy:k1','csdn.publish','${ACCOUNT}','leg-1',1000);`);
+  const migrated=new SqliteGoalBrowserResources(legacyDb,()=>true);
+  assert.equal(migrated.countCsdnWritesSince('csdn.publish',ACCOUNT,0),1);
+  migrated.recordCsdnWrite({logicalKey:'legacy:k1',capability:'csdn.publish',account:ACCOUNT,state:'failed_safe',externalId:null,actionId:'leg-1',at:2000});
+  assert.equal(migrated.countCsdnWritesSince('csdn.publish',ACCOUNT,0),0);
 });

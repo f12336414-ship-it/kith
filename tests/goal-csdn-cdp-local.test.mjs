@@ -236,6 +236,8 @@ test('real local Google Chrome CDP executes CSDN saveDraft, publish (with tags/s
   const fail503=await r2.invoke('csdn_save_draft',{articleKey:'local-draft-503',articleId:existingDraftId,title:'HTTP503应失败',markdownContent:MARKDOWN,tags:['ai']});
   assert.equal(fail503.status,'uncertain',JSON.stringify(fail503));
   assert.equal(mock.saved.length,1,'503 response must not be recorded as a saved draft');
+  const attempt503=db.prepare("SELECT status FROM goal_csdn_write_attempts WHERE logical_key LIKE 'csdn:draft:local-draft-503:%'").get();
+  assert.equal(attempt503?.status,'active','post-submit 503 must remain active and consume daily cap');
   assert.equal(await countPages(),baseTabs,'503 draft tabs leaked');
 
   // 6. Duplicate draft blocked across runs

@@ -16,6 +16,15 @@ export interface CsdnArticleInput{
 export interface CsdnReplyInput{articleId:string;commentId:string;content:string}
 export interface CsdnEndpoints{editorOrigin?:string;blogOrigin?:string;apiPathHint?:string}
 export interface CsdnBodyProof{length:number;segments:readonly string[];sha256:string}
+
+/** Deterministic failure strictly before clicking the final CSDN save/publish/reply submit button. */
+export class CsdnPreSubmitError extends Error{
+  constructor(message:string){
+    super(message);
+    this.name='CsdnPreSubmitError';
+  }
+}
+
 export interface CsdnWriteTransport{
   saveDraft(input:CsdnArticleInput,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext):Promise<{articleId:string;url:string}>;
   publishArticle(input:CsdnArticleInput,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext):Promise<{articleId:string;url:string}>;
@@ -125,24 +134,31 @@ export function extractCsdnBodySnippet(rawBody:string):string{
   return normalizeBodySource(rawBody).slice(0,32);
 }
 
-/** Build ordered multi-anchor body proof covering head, ~25%, ~75%, tail, length and SHA-256. */
+/** Build ordered multi-anchor body proof covering head, midpoint, interior (~250 chars), tail, length and SHA-256. */
 export function buildCsdnBodyProof(rawBody:string):CsdnBodyProof{
   const normalized=normalizeBodySource(rawBody);
   const length=normalized.length;
   const sha256=createHash('sha256').update(normalized).digest('hex');
-  const rawSegments:string[]=[];
-  if(length>0)rawSegments.push(normalized.slice(0,32));
-  if(length>64){
-    const q1=Math.floor(length*0.25);
-    rawSegments.push(normalized.slice(q1,q1+32));
+  const positions=new Set<number>();
+  if(length>0)positions.add(0);
+  if(length>32){
+    const maxStart=length-32;
+    positions.add(maxStart);
+    if(length>96){
+      const mid=Math.floor(maxStart/2);
+      positions.add(mid);
+      const rawCount=Math.ceil(maxStart/250)+1;
+      const total=Math.min(11,Math.max(3,rawCount%2===0?rawCount+1:rawCount));
+      const intervals=total-1;
+      for(let i=1;i<intervals;i++){
+        positions.add(Math.round((maxStart*i)/intervals));
+      }
+    }
   }
-  if(length>96){
-    const q3=Math.max(0,Math.floor(length*0.75)-16);
-    rawSegments.push(normalized.slice(q3,q3+32));
-  }
-  if(length>32)rawSegments.push(normalized.slice(length-32));
+  const ordered=[...positions].sort((a,b)=>a-b);
   const segments:string[]=[];
-  for(const seg of rawSegments){
+  for(const pos of ordered){
+    const seg=normalized.slice(pos,pos+32);
     if(seg&&!segments.includes(seg))segments.push(seg);
   }
   return {length,segments,sha256};
@@ -223,11 +239,11 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
 
   async function withTab<T>(url:string,ctx:GoalBrowserContext,signal:AbortSignal,confirm:()=>boolean,fn:(cdp:CdpTab,targetId:string)=>Promise<T>):Promise<T>{
     const {endpoint,verifiedWs}=await profile.connect();
-    if(verifiedWs!==await browserIdentity(endpoint))throw Error('Browser identity changed since route review');
+    if(verifiedWs!==await browserIdentity(endpoint))throw new CsdnPreSubmitError('Browser identity changed since route review');
     signal.throwIfAborted();
     if(!confirm())throw Error('CSDN write scope ended');
     const res=journal.reserve(ctx,verifiedWs,endpoint,now());
-    if(!res)throw Error('Browser resource admission denied');
+    if(!res)throw new CsdnPreSubmitError('Browser resource admission denied');
     let browser:CdpSessionClient|undefined;
     try{
       browser=await CdpSessionClient.connect(verifiedWs);
@@ -241,10 +257,10 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
       await cdp.send('DOM.enable');
       if(!confirm()||!journal.admitNavigation(res.id,ctx,now()))throw Error('Browser navigation fenced');
       const nav=await cdp.send('Page.navigate',{url},15000) as {errorText?:string};
-      if(nav.errorText)throw Error('CSDN navigation failed');
+      if(nav.errorText)throw new CsdnPreSubmitError('CSDN navigation failed');
       await waitForCdpReady(cdp,1200);
       const meta=await readCdpMeta(cdp,id);
-      if(meta.url.includes('passport.csdn.net'))throw Error('CSDN login expired; please sign in again');
+      if(meta.url.includes('passport.csdn.net'))throw new CsdnPreSubmitError('CSDN login expired; please sign in again');
       return await fn(cdp,id);
     }finally{
       try{
@@ -266,7 +282,7 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
     try{
       const doc=await cdp.send('DOM.getDocument',{depth:1}) as {root:{nodeId:number}};
       const node=await cdp.send('DOM.querySelector',{nodeId:doc.root.nodeId,selector:'#import-markdown-file-input'}) as {nodeId:number};
-      if(!node.nodeId)throw Error('CSDN markdown import input not found');
+      if(!node.nodeId)throw new CsdnPreSubmitError('CSDN markdown import input not found');
       await cdp.send('DOM.setFileInputFiles',{nodeId:node.nodeId,files:[filePath]});
       // CSDN asynchronously imports .md and overwrites the title with the filename. Wait for it to settle.
       const prefix=safeName.slice(0,12);
@@ -288,7 +304,7 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
       if(await evalCdpValue<boolean>(cdp,`!!document.querySelector(${JSON.stringify(tagSel)})`)){hasTagInput=true;break;}
       await sleep(250);
     }
-    if(input.tags.length>0&&!hasTagInput)throw Error('CSDN publish modal incomplete: tag_input_missing');
+    if(input.tags.length>0&&!hasTagInput)throw new CsdnPreSubmitError('CSDN publish modal incomplete: tag_input_missing');
     for(const tag of input.tags){
       await evalCdpValue(cdp,`(()=>{${SET_VAL_HELPER}const el=document.querySelector(${JSON.stringify(tagSel)});if(!el)return false;el.focus();setNativeVal(el,${JSON.stringify(tag)});return true;})()`);
       await sleep(300);
@@ -310,7 +326,7 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
       return {ok:true};
     })()`;
     const filled=await evalCdpValue<{ok:boolean}>(cdp,restScript);
-    if(!filled?.ok)throw Error('CSDN publish modal incomplete: summary_or_column');
+    if(!filled?.ok)throw new CsdnPreSubmitError('CSDN publish modal incomplete: summary_or_column');
   }
 
   async function runEditor(input:CsdnArticleInput,publish:boolean,signal:AbortSignal,confirm:()=>boolean,ctx:GoalBrowserContext){
@@ -387,22 +403,22 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
         }
       });
       await importMarkdown(cdp,input.markdownContent,input.title);
-      if(!confirm()||signal.aborted)throw Error('CSDN write cancelled before submit');
+      if(!confirm()||signal.aborted)throw new CsdnPreSubmitError('CSDN write cancelled before submit');
       const setTitle=`(()=>{${SET_VAL_HELPER}const el=document.querySelector('input.article-bar__title--input, input.article-bar__title, input[placeholder*="标题"]');if(!el)return false;setNativeVal(el,${JSON.stringify(input.title)});return true;})()`;
-      if(!await evalCdpValue<boolean>(cdp,setTitle))throw Error('CSDN title input not found');
+      if(!await evalCdpValue<boolean>(cdp,setTitle))throw new CsdnPreSubmitError('CSDN title input not found');
       await sleep(300);
       const btnCls=publish?'button.btn-publish':'button.btn-save';
       const btnLabel=publish?'发布文章':'保存草稿';
       if(!publish)submitStarted=true;
       const clicked=await evalCdpValue<boolean>(cdp,`(()=>{const b=document.querySelector(${JSON.stringify(btnCls)})||[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes(${JSON.stringify(btnLabel)}));if(!b)return false;b.click();return true;})()`);
-      if(!clicked)throw Error('CSDN '+btnLabel+' button not found');
+      if(!clicked)throw new CsdnPreSubmitError('CSDN '+btnLabel+' button not found');
       await sleep(800);
       if(publish){
         await fillPublishModal(cdp,input);
-        if(!confirm()||signal.aborted)throw Error('CSDN publish cancelled before final click');
+        if(!confirm()||signal.aborted)throw new CsdnPreSubmitError('CSDN publish cancelled before final click');
         submitStarted=true;
         const submitted=await evalCdpValue<boolean>(cdp,`(()=>{const primary=document.querySelector('.publish-article-modal__footer button.btn-b-red');if(primary&&(primary.textContent||'').trim()==='发布文章'){primary.click();return true;}const scoped=document.querySelector('.modal__button-bar button[data-csdn-modal-submit], .modal__button-bar button, .el-dialog__footer button');const candidates=scoped?[...document.querySelectorAll('.modal__button-bar button, .el-dialog__footer button, [data-csdn-modal-submit]')]:[...document.querySelectorAll('button')];const b=candidates.filter(x=>(x.textContent||'').trim()==='发布文章').at(-1);if(!b)return false;b.click();return true;})()`);
-        if(!submitted)throw Error('CSDN final publish button not found');
+        if(!submitted)throw new CsdnPreSubmitError('CSDN final publish button not found');
       }
       const waitStart=Date.now();
       while(Date.now()-waitStart<5000&&!signal.aborted){
@@ -427,9 +443,9 @@ export function createCsdnCdpTransport(profile:GoalCsdnWriteProfile,journal:Goal
     saveDraft:(input,signal,confirm,ctx)=>runEditor(input,false,signal,confirm,ctx),
     publishArticle:(input,signal,confirm,ctx)=>runEditor(input,true,signal,confirm,ctx),
     replyComment:(input,signal,confirm,ctx)=>withTab(`${blogOrigin}/${encodeURIComponent(profile.account)}/article/details/${encodeURIComponent(input.articleId)}`,ctx,signal,confirm,async cdp=>{
-      if(!confirm()||signal.aborted)throw Error('CSDN reply cancelled');
+      if(!confirm()||signal.aborted)throw new CsdnPreSubmitError('CSDN reply cancelled');
       const ok=await evalCdpValue<boolean>(cdp,`(()=>{${SET_VAL_HELPER}const row=document.querySelector('[data-commentid="${input.commentId}"], #comment_${input.commentId}');const btn=row?.querySelector('button.reply-btn, a.btn-reply');if(btn)btn.click();const ta=document.querySelector('textarea.comment-content, textarea#comment_content');if(!ta)return false;setNativeVal(ta,${JSON.stringify(input.content)});const submit=document.querySelector('input.btn-comment, button.btn-comment');if(!submit)return false;submit.click();return true;})()`);
-      if(!ok)throw Error('CSDN comment reply controls not found');
+      if(!ok)throw new CsdnPreSubmitError('CSDN comment reply controls not found');
       await sleep(1000);
       return {articleId:input.articleId,commentId:input.commentId};
     }),

@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import type {GoalBrowserJournal,GoalCsdnWriteLedger,GoalCsdnWriteProfile} from '../../contracts/goal-browser.js';
 import type {GoalManagedAdapterTool} from '../../contracts/goal-execution-provider.js';
 import type {GoalEffectProof,VerifiedGoalOperation} from '../../contracts/goal-authority-types.js';
-import {buildCsdnBodyProof,createCsdnCdpTransport,extractCsdnBodySnippet,type CsdnArticleInput,type CsdnBodyProof,type CsdnReplyInput,type CsdnWriteTransport} from './goal-csdn-cdp-transport.js';
+import {buildCsdnBodyProof,createCsdnCdpTransport,CsdnPreSubmitError,extractCsdnBodySnippet,type CsdnArticleInput,type CsdnBodyProof,type CsdnReplyInput,type CsdnWriteTransport} from './goal-csdn-cdp-transport.js';
 
 const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const ACCOUNT_RE=/^[a-zA-Z0-9_-]{2,64}$/;
@@ -107,7 +107,15 @@ export class GoalCsdnWriter{
         if(this.journal.countCsdnWritesSince('csdn.save_draft',account,dayStart())>=draftCap)throw Error('CSDN daily draft cap reached');
         const meta=JSON.stringify({title:v.title,bodySnippet:extractCsdnBodySnippet(v.markdownContent),bodyProof:buildCsdnBodyProof(v.markdownContent)});
         this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.save_draft',account,state:'reserved',externalId:v.articleId??null,actionId:ctx.actionId??null,meta,at:this.now()});
-        const saved=await transport.saveDraft(v,signal,confirm,ctx);
+        let saved:{articleId:string;url:string};
+        try{
+          saved=await transport.saveDraft(v,signal,confirm,ctx);
+        }catch(err){
+          if(err instanceof CsdnPreSubmitError){
+            this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.save_draft',account,state:'failed_safe',externalId:v.articleId??null,actionId:ctx.actionId??null,meta,at:this.now()});
+          }
+          throw err;
+        }
         this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.save_draft',account,state:'unknown',externalId:saved.articleId,actionId:ctx.actionId??null,meta,at:this.now()});
         return {...saved,logicalKey:key};
       },
@@ -122,6 +130,7 @@ export class GoalCsdnWriter{
       reconcileEffect:async(_op,actionId,signal,confirm)=>{
         if(!confirm())return {state:'unknown',evidenceRef:'csdn_reconcile_scope_ended'};
         const rec=this.journal.findCsdnWriteByActionId?.(actionId);
+        if(rec?.state==='failed_safe')return {state:'failed_safe',evidenceRef:'csdn_pre_submit_failed_safe'};
         if(!rec?.externalId)return {state:'unknown',evidenceRef:'csdn_draft_id_missing'};
         const meta=rec.meta?JSON.parse(rec.meta) as {title?:string;bodySnippet?:string;bodyProof?:CsdnBodyProof}:{};
         const proof=await transport.verifyArticle(account,rec.externalId,meta.title??'',false,signal,meta.bodyProof??meta.bodySnippet);
@@ -147,7 +156,15 @@ export class GoalCsdnWriter{
         if(this.journal.countCsdnWritesSince('csdn.publish',account,dayStart())>=publishCap)throw Error('CSDN daily publish cap reached');
         const meta=JSON.stringify({title:v.title,bodySnippet:extractCsdnBodySnippet(v.markdownContent),bodyProof:buildCsdnBodyProof(v.markdownContent)});
         this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.publish',account,state:'reserved',externalId:null,actionId:ctx.actionId??null,meta,at:this.now()});
-        const pub=await transport.publishArticle(v,signal,confirm,ctx);
+        let pub:{articleId:string;url:string};
+        try{
+          pub=await transport.publishArticle(v,signal,confirm,ctx);
+        }catch(err){
+          if(err instanceof CsdnPreSubmitError){
+            this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.publish',account,state:'failed_safe',externalId:null,actionId:ctx.actionId??null,meta,at:this.now()});
+          }
+          throw err;
+        }
         this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.publish',account,state:'unknown',externalId:pub.articleId,actionId:ctx.actionId??null,meta,at:this.now()});
         return {...pub,logicalKey:key};
       },
@@ -162,6 +179,7 @@ export class GoalCsdnWriter{
       reconcileEffect:async(_op,actionId,signal,confirm)=>{
         if(!confirm())return {state:'unknown',evidenceRef:'csdn_reconcile_scope_ended'};
         const rec=this.journal.findCsdnWriteByActionId?.(actionId);
+        if(rec?.state==='failed_safe')return {state:'failed_safe',evidenceRef:'csdn_pre_submit_failed_safe'};
         if(!rec?.externalId)return {state:'unknown',evidenceRef:'csdn_publish_id_missing'};
         const meta=rec.meta?JSON.parse(rec.meta) as {title?:string;bodySnippet?:string;bodyProof?:CsdnBodyProof}:{};
         const proof=await transport.verifyArticle(account,rec.externalId,meta.title??'',true,signal,meta.bodyProof??meta.bodySnippet);
@@ -187,7 +205,15 @@ export class GoalCsdnWriter{
         if(this.journal.countCsdnWritesSince('csdn.reply_comment',account,dayStart())>=replyCap)throw Error('CSDN daily reply cap reached');
         const replyMeta=JSON.stringify({articleId:v.articleId,commentId:v.commentId,snippet:v.content.slice(0,24),content:v.content});
         this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.reply_comment',account,state:'reserved',externalId:null,actionId:ctx.actionId??null,meta:replyMeta,at:this.now()});
-        const rep=await transport.replyComment(v,signal,confirm,ctx);
+        let rep:{articleId:string;commentId:string};
+        try{
+          rep=await transport.replyComment(v,signal,confirm,ctx);
+        }catch(err){
+          if(err instanceof CsdnPreSubmitError){
+            this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.reply_comment',account,state:'failed_safe',externalId:null,actionId:ctx.actionId??null,meta:replyMeta,at:this.now()});
+          }
+          throw err;
+        }
         this.journal.recordCsdnWrite({logicalKey:key,capability:'csdn.reply_comment',account,state:'unknown',externalId:rep.commentId,actionId:ctx.actionId??null,meta:replyMeta,at:this.now()});
         return {...rep,logicalKey:key};
       },
@@ -202,6 +228,7 @@ export class GoalCsdnWriter{
       reconcileEffect:async(_op,actionId,signal,confirm)=>{
         if(!confirm())return {state:'unknown',evidenceRef:'csdn_reconcile_scope_ended'};
         const rec=this.journal.findCsdnWriteByActionId?.(actionId);
+        if(rec?.state==='failed_safe')return {state:'failed_safe',evidenceRef:'csdn_pre_submit_failed_safe'};
         if(!rec?.meta)return {state:'unknown',evidenceRef:'csdn_reply_meta_missing'};
         const meta=JSON.parse(rec.meta) as {articleId:string;commentId:string;snippet:string;content?:string};
         const proof=await transport.verifyCommentReply(account,meta.articleId,meta.commentId,meta.content??meta.snippet,signal);

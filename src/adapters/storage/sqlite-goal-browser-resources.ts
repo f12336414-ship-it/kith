@@ -8,9 +8,13 @@ export class SqliteGoalBrowserResources implements GoalBrowserJournal,GoalCsdnWr
     db.exec(`CREATE TABLE IF NOT EXISTS goal_browser_resources(id TEXT PRIMARY KEY REFERENCES goal_execution_resources(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),daemon TEXT NOT NULL,endpoint TEXT NOT NULL,marker TEXT NOT NULL UNIQUE,target_id TEXT,navigation_admitted INTEGER NOT NULL DEFAULT 0,cleaned INTEGER NOT NULL DEFAULT 0,CHECK(navigation_admitted=0 OR target_id IS NOT NULL));
       CREATE TABLE IF NOT EXISTS goal_browser_artifacts(id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),task_id TEXT NOT NULL REFERENCES goal_tasks(id),target TEXT NOT NULL,data BLOB NOT NULL,created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS goal_csdn_writes(logical_key TEXT PRIMARY KEY,capability TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('reserved','confirmed','unknown','failed_safe')),external_id TEXT,action_id TEXT,meta TEXT,at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS goal_csdn_write_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT,logical_key TEXT NOT NULL,capability TEXT NOT NULL,account TEXT NOT NULL,action_id TEXT,at INTEGER NOT NULL);
-      CREATE INDEX IF NOT EXISTS idx_goal_csdn_write_attempts_cap_acct_at ON goal_csdn_write_attempts(capability,account,at);
-      INSERT INTO goal_csdn_write_attempts(logical_key,capability,account,action_id,at)
+      CREATE TABLE IF NOT EXISTS goal_csdn_write_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT,logical_key TEXT NOT NULL,capability TEXT NOT NULL,account TEXT NOT NULL,action_id TEXT,at INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'active');
+      CREATE INDEX IF NOT EXISTS idx_goal_csdn_write_attempts_cap_acct_at ON goal_csdn_write_attempts(capability,account,at);`);
+    const attemptCols=db.prepare('PRAGMA table_info(goal_csdn_write_attempts)').all() as Array<{name?:string}>;
+    if(!attemptCols.some(c=>c.name==='status')){
+      db.exec("ALTER TABLE goal_csdn_write_attempts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
+    }
+    db.exec(`INSERT INTO goal_csdn_write_attempts(logical_key,capability,account,action_id,at)
         SELECT w.logical_key,w.capability,w.account,w.action_id,w.at FROM goal_csdn_writes w
         WHERE w.state IN ('reserved','confirmed','unknown')
           AND NOT EXISTS(SELECT 1 FROM goal_csdn_write_attempts a WHERE a.logical_key=w.logical_key);`);
@@ -60,15 +64,23 @@ export class SqliteGoalBrowserResources implements GoalBrowserJournal,GoalCsdnWr
     return r?csdnRow(r):null;
   }
   countCsdnWritesSince(capability:string,account:string,sinceMs:number):number{
-    const r=this.db.prepare('SELECT count(*) n FROM goal_csdn_write_attempts WHERE capability=? AND account=? AND at>=?').get(capability,account,sinceMs);
+    const r=this.db.prepare("SELECT count(*) n FROM goal_csdn_write_attempts WHERE capability=? AND account=? AND at>=? AND status!='failed_safe'").get(capability,account,sinceMs);
     return Number(r?.n??0);
   }
   recordCsdnWrite(record:GoalCsdnWriteRecord):void{
     this.db.exec('BEGIN IMMEDIATE');
     try{
       if(record.state==='reserved'){
-        this.db.prepare('INSERT INTO goal_csdn_write_attempts(logical_key,capability,account,action_id,at) VALUES(?,?,?,?,?)')
+        this.db.prepare("INSERT INTO goal_csdn_write_attempts(logical_key,capability,account,action_id,at,status) VALUES(?,?,?,?,?,'active')")
           .run(record.logicalKey,record.capability,record.account,record.actionId??null,record.at);
+      }else if(record.state==='failed_safe'){
+        if(record.actionId){
+          this.db.prepare("UPDATE goal_csdn_write_attempts SET status='failed_safe' WHERE logical_key=? AND action_id=? AND status!='failed_safe'")
+            .run(record.logicalKey,record.actionId);
+        }else{
+          this.db.prepare("UPDATE goal_csdn_write_attempts SET status='failed_safe' WHERE logical_key=? AND status!='failed_safe'")
+            .run(record.logicalKey);
+        }
       }
       this.db.prepare(`INSERT INTO goal_csdn_writes(logical_key,capability,account,state,external_id,action_id,meta,at) VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(logical_key) DO UPDATE SET state=excluded.state,external_id=COALESCE(excluded.external_id,goal_csdn_writes.external_id),action_id=COALESCE(excluded.action_id,goal_csdn_writes.action_id),meta=COALESCE(excluded.meta,goal_csdn_writes.meta),at=excluded.at`)
