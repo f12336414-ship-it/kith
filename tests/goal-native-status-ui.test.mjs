@@ -52,6 +52,8 @@ test('actual Goal UI retains blocked synthetic AGY assignment; explicit configur
     if(pathname==='/api/mcps')return json({servers:[],availability:[],revision:'synthetic-mcp-1'});
     if(pathname==='/api/tools')return json({cliTools:[],workspaceTools:[],skills:[]});
     if(pathname==='/api/emails')return json({accounts:[],presets:[]});
+    if(pathname==='/api/channels/weixin/status')return json({enabled:false,configured:false,connected:false,botId:'',allowedCount:0});
+    if(pathname==='/api/channels/qqbot/status')return json({enabled:false,configured:false,mode:'websocket',sandbox:false,connected:false,pairedCount:0,webhookPath:'/api/channels/qqbot/webhook'});
     if(pathname==='/api/models')return json(data);
     if(pathname==='/api/models/routes'&&req.method==='PUT'){
       const chunks=[];for await(const c of req)chunks.push(c);
