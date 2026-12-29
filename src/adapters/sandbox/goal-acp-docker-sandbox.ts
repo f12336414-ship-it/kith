@@ -3,12 +3,13 @@ import type {GoalAcpResource,GoalAcpResourceJournal} from '../../contracts/goal-
 import type {GoalAttempt} from '../../contracts/goal-runtime-types.js';
 import type {AgentSessionOptions} from '../../contracts/ports.js';
 import {GoalAcpDockerCli} from './goal-acp-docker-cli.js';
+import {connectGoalAcpRelay,type RelayServices} from './goal-acp-host-relay.js';
 
 /** Only host-reviewed images, no host filesystem, credentials, network or arbitrary commands. */
 export class GoalAcpDockerSandbox{
   constructor(private readonly journal:GoalAcpResourceJournal,private readonly cli=new GoalAcpDockerCli(),private readonly now=Date.now){}
-  factory(attempt:GoalAttempt,imageId:string):AcpTransportFactory{
-    return {open:options=>this.open(attempt,imageId,options)};
+  factory(attempt:GoalAttempt,imageId:string,services?:RelayServices):AcpTransportFactory{
+    return {open:async options=>{const raw=await this.open(attempt,imageId,options);return services?connectGoalAcpRelay(raw,services):raw;}};
   }
   private async open(a:GoalAttempt,imageId:string,o:AgentSessionOptions):Promise<AcpProcessTransport>{
     if(o.lane!=='task'||o.taskId!==a.taskId||o.mcpServers.length||Object.keys(o.extraEnv??{}).length)throw Error('Invalid isolated ACP context');

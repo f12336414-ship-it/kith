@@ -55,11 +55,13 @@ test('lost create is fenced from ever starting, late container cleanup remains d
 test('real Docker ACP handshake and prompt, isolation proof, confirmed teardown',{skip:!process.env.KITH_GOAL_ACP_FIXTURE_IMAGE},async t=>{
   const {port,journal,attempt,task}=setup(t);
   const sandbox=new GoalAcpDockerSandbox(journal,undefined,()=>3);
-  const transport=sandbox.factory(attempt,process.env.KITH_GOAL_ACP_FIXTURE_IMAGE.replace(/^sha256:/,''));
+  let modelCalls=0,mcpCalls=0;
+  const transport=sandbox.factory(attempt,process.env.KITH_GOAL_ACP_FIXTURE_IMAGE.replace(/^sha256:/,''),{active:()=>true,model:async input=>{modelCalls++;assert.equal(input.messages[0].content,'fixture');return {text:'host-model'};},mcp:async input=>{mcpCalls++;assert.equal(input.name,'fixture.read');return {text:'host-tool'};}});
   const engine=new AcpEngine({preset:'custom'},undefined,undefined,15000,undefined,undefined,transport);
   t.after(async()=>engine.dispose());
   const session=await engine.createSession({lane:'task',taskId:task.id,cwd:'/ignored',mcpServers:[],onPermission:async()=>({outcome:'cancelled'})});
   const result=JSON.parse((await session.prompt('isolate')).text);
+  assert.equal(modelCalls,1);assert.equal(mcpCalls,1);assert.deepEqual(result.model,{text:'host-model'});assert.deepEqual(result.tool,{text:'host-tool'});
   assert.equal(result.uid,65532);assert.equal(result.readonly,true);
   assert.deepEqual(result.network,['lo']);assert.equal(result.hostMount,false);assert.equal(result.credential,false);assert.match(result.caps,/^0+$/);
   assert.equal(port.observe(attempt.id,attempt.leaseToken,'evidence',4),true);

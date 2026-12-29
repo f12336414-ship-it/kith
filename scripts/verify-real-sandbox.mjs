@@ -1,4 +1,7 @@
 import {spawnSync} from 'node:child_process';
+import {mkdtempSync,copyFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 function run(cmd,args){
   const r=spawnSync(cmd,args,{stdio:'inherit'});
   if(r.error||r.status!==0)throw Error(cmd+' '+args.join(' ')+' failed: '+(r.error?.message??r.status));
@@ -15,7 +18,12 @@ try{
     if(!result.ok)throw Error('Actual sandbox provisioning failed: '+profile);
     console.log('Actual verified Docker profile',profile,result.image);
   }
-  run('docker',['--host=unix:///var/run/docker.sock','build','-t','kith-goal-acp-fixture:local','tests/goal-acp-fixture']);
+  const context=mkdtempSync(join(tmpdir(),'kith-goal-acp-image-'));
+  try{
+    for(const f of ['Dockerfile','acp-entry.mjs'])copyFileSync('tests/goal-acp-fixture/'+f,join(context,f));
+    for(const f of ['goal-acp-guest-relay.js','goal-acp-relay-frame.js'])copyFileSync('dist/adapters/sandbox/'+f,join(context,f));
+    run('docker',['--host=unix:///var/run/docker.sock','build','-t','kith-goal-acp-fixture:local',context]);
+  }finally{rmSync(context,{recursive:true,force:true});}
   const image=spawnSync('docker',['--host=unix:///var/run/docker.sock','image','inspect','kith-goal-acp-fixture:local','--format','{{.Id}}'],{encoding:'utf8'});
   if(image.status!==0||!/^sha256:[a-f0-9]{64}$/.test(image.stdout.trim()))throw Error('ACP fixture image identity unavailable');
   process.env.KITH_GOAL_ACP_FIXTURE_IMAGE=image.stdout.trim();
