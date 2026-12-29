@@ -210,7 +210,7 @@ test('one long-term Goal with independently reviewed trigger scopes executes and
   const two={id:'write',kind:'interval',startAt:1,intervalMs:60000,overlap:'queue',objective:'write only',scope:{objective:'write only',acceptance:['write verified'],requiredCapabilities:['fixture.write']}};
   f.kernel.createGoal(goal({kind:'recurring',triggerSpec:[one,two],requiredCapabilities:['fixture.read','fixture.write']}));
   assert.ok(f.port.enqueue('g','read-once','read',1));
-  assert.throws(()=>f.kernel.trigger('g','read-once',[spec('wrong',{capabilities:['fixture.write']})],1),/required capability/);
+  assert.throws(()=>f.kernel.trigger('g','read-once',[spec('wrong',{capabilities:['fixture.write']})],1),/trigger capability scope|required capability/);
   const r=f.kernel.trigger('g','read-once',[spec('read')],1);
   assert.equal(r.definition.objective,'read only');
   assert.deepEqual(r.definition.acceptance,['read verified']);assert.deepEqual(r.definition.requiredCapabilities,['fixture.read']);

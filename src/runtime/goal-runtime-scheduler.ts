@@ -3,6 +3,7 @@ import {scopeGoalForTrigger} from '../contracts/goal-runtime-types.js';
 import type {GoalAttempt,GoalClaim,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
 import type {GoalOccurrencePlanInput,GoalPlanClaim,GoalSchedulingPort,GoalVerificationClaim,GoalVerificationInput} from '../contracts/goal-scheduling-types.js';
 import {GoalBudgetExceededError} from '../contracts/goal-budget.js';
+import {nativeProviderBlocker} from '../contracts/goal-provider-health.js';
 import {validateGoalPlan} from '../domain/goals/goal-plan.js';
 import {nextGoalDue} from '../domain/goals/goal-trigger.js';
 interface Options{
@@ -15,6 +16,7 @@ interface Options{
   verified?(input:GoalVerificationInput,accepted:boolean):void;
   recoverStopped?(a:GoalAttempt):Promise<string|null>;
   ensureWorker?(runId:string,taskId:string):boolean|void;
+  eligibleWorkers?(runId:string,taskId:string):readonly {id:string;revision:string}[];
   stopped?():boolean;fenceDeadOwners?():void;onError?(code:string):void;now?:()=>number;intervalMs?:number;maxConcurrent?:number;
 }
 export class GoalRuntimeScheduler{
@@ -70,6 +72,7 @@ export class GoalRuntimeScheduler{
     this.recover(now);
     if(this.d.stopped?.()||this.controller.signal.aborted)return;
     this.collect(now);
+    if(!this.d.canModel||this.d.canModel())store.wakeProviderWaits(now);
     for(const blocked of store.blockedPlans(16)){
       const g=port.getGoal(blocked.goalId);
       if(blocked.reason==='goal_capability_unavailable'&&g?.state==='active'&&g.revision===blocked.goalRevision&&this.d.canPlan?.({occurrence:blocked,definition:scopeGoalForTrigger(g.definition,blocked.triggerId),signal:this.controller.signal}))store.wakePlan(blocked.goalId,blocked.key);
@@ -88,7 +91,7 @@ export class GoalRuntimeScheduler{
       if(this.d.canExecute&&!this.d.canExecute()){port.waitProvider?.(row.taskId,now);continue;}
       port.restoreProvider?.(row.taskId,now);
       if(this.d.ensureWorker?.(row.runId,row.taskId)===false){port.waitCapability?.(row.taskId,now);continue;}
-      const claim=port.claim(row.taskId,now,30000);
+      const claim=port.claim(row.taskId,now,30000,this.d.eligibleWorkers?.(row.runId,row.taskId));
       if(!claim)continue;
       const controller=new AbortController();
       const promise=Promise.resolve().then(()=>this.d.execute(claim,AbortSignal.any([controller.signal,this.controller.signal])))
@@ -114,8 +117,9 @@ export class GoalRuntimeScheduler{
       }
       if(this.controller.signal.aborted)return;
       if(store.settlePlan(c,tasks,tasks?'validated':'goal_plan_requires_input',this.now())&&tasks)port.startRun(g.definition.id,c.occurrence.key,tasks,this.now());
-    }catch(e){const reason=e instanceof GoalBudgetExceededError?'goal_budget_exhausted':'goal_plan_failed';store.settlePlan(c,null,reason,this.now());
-      if(reason!=='goal_budget_exhausted')this.d.onError?.(reason);}
+    }catch(e){const reason=nativeProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':'goal_plan_failed';
+      store.settlePlan(c,null,reason,this.now());
+      if(reason==='goal_plan_failed')this.d.onError?.(reason);}
   }
   private async verify(c:GoalVerificationClaim){
     const run=this.d.port.getRun(c.runId);
@@ -128,7 +132,7 @@ export class GoalRuntimeScheduler{
       const accepted=!!evidence&&(c.subject==='run'?this.d.port.acceptRun(c.id,evidence,this.now(),c.token):!!attempt&&this.d.port.acceptTask(c.id,attempt.id,evidence,this.now(),c.token));
       if(c.subject==='task')this.d.verified?.(input,accepted);
       if(!accepted)this.d.store.settleVerification(c,false,'acceptance_not_verified',this.now());
-    }catch(e){this.d.store.settleVerification(c,false,e instanceof GoalBudgetExceededError?'goal_budget_exhausted':'verifier_unavailable',this.now());}
+    }catch(e){this.d.store.settleVerification(c,false,nativeProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':'verifier_unavailable',this.now());}
   }
   private recover(now:number){
     if(!this.d.recoverStopped)return;

@@ -33,6 +33,7 @@ export class GoalBrowserReader{
     const version=digest(['goal-browser-reader-v1',profile.name,profile.origin,profile.subresourceOrigins]),binding={id:'browser:'+profile.name,version};
     const names=[{name:'browser_read_'+digest(profile.name).slice(0,8),capability:'browser.read',screenshot:false},{name:'browser_screenshot_'+digest(profile.name).slice(0,8),capability:'browser.screenshot',screenshot:true}];
     return names.map(s=>({name:s.name,description:(s.screenshot?'Capture an owned-page screenshot from ':'Read visible page text and links from ')+profile.origin,inputSchema:{type:'object',properties:{url:{type:'string',maxLength:2048}},required:['url'],additionalProperties:false},binding,
+      acceptsTarget:r=>r.capability===s.capability&&!!urlFor(r.target,profile.origin),
       classify:args=>{
         const url=urlFor(args.url,profile.origin);
         if(!url||Object.keys(args).some(k=>k!=='url'))return null;

@@ -6,7 +6,7 @@ const cap=/^[a-z][a-z0-9_.-]{0,127}$/;
 const text=(s:unknown,max=6000):s is string=>typeof s==='string'&&!!s.trim()&&s.length<=max;
 const list=(v:readonly string[],max:number,predicate:(s:string)=>boolean)=>Array.isArray(v)&&v.length<=max&&new Set(v).size===v.length&&v.every(predicate);
 export function validateGoal(g:GoalDefinition){
-  if(!g||!id.test(g.id)||!['once','recurring'].includes(g.kind)||!text(g.title,200)||!text(g.objective)||
+  if(!g||g.executionScope!==undefined||!id.test(g.id)||!['once','recurring'].includes(g.kind)||!text(g.title,200)||!text(g.objective)||
     !list(g.acceptance,16,x=>text(x,1000))||!g.acceptance.length||!list(g.constraints,32,x=>text(x,1000))||
     g.authorizationRef!==null&&!text(g.authorizationRef,256)||g.requiredCapabilities&&!list(g.requiredCapabilities,32,x=>cap.test(x))||
     g.budget!==undefined&&!validGoalBudget(g.budget)||g.maxTasksPerRun!==undefined&&(!Number.isSafeInteger(g.maxTasksPerRun)||g.maxTasksPerRun<1||g.maxTasksPerRun>64))throw Error('Invalid Goal definition');
@@ -17,6 +17,9 @@ export function validateGoal(g:GoalDefinition){
     if(!id.test(t.id)||keys.has(t.id)||!['queue','skip'].includes(t.overlap))throw Error('Invalid trigger identity');
     keys.add(t.id);
     if(t.scope&&(!text(t.scope.objective)||!list(t.scope.acceptance,16,x=>text(x,1000))||!t.scope.acceptance.length||!list(t.scope.requiredCapabilities,32,x=>cap.test(x))||!t.scope.requiredCapabilities.length||t.scope.requiredCapabilities.some(c=>!g.requiredCapabilities?.includes(c))||'objective' in t&&t.objective!==undefined&&t.scope.objective!==t.objective))throw Error('Invalid trigger goal scope');
+    const targets=t.scope?.authorizationTargets;
+    if(targets!==undefined&&(!Array.isArray(targets)||targets.length>32||new Set(targets.map(r=>JSON.stringify([r.capability,r.target,r.targetMatch??'exact']))).size!==targets.length||
+      targets.some(r=>!r||!cap.test(r.capability)||!t.scope?.requiredCapabilities.includes(r.capability)||!text(r.target,2048)||r.targetMatch!==undefined&&!['exact','origin'].includes(r.targetMatch))))throw Error('Invalid trigger authorization targets');
     if(t.kind==='manual')continue;
     if(t.kind==='event'){if(!text(t.eventType,128)||!text(t.sourceId,256))throw Error('Invalid event source');continue;}
     if(t.objective!==undefined&&!text(t.objective))throw Error('Invalid trigger objective');

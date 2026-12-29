@@ -6,8 +6,9 @@ import {openGoalDatabase} from './sqlite-goal-database.js';
 import {SqliteGoalKernel} from './sqlite-goal-kernel.js';
 import {SqliteGoalChat} from './sqlite-goal-chat.js';
 import {databaseContentFingerprint} from './goal-migration-fingerprint.js';
-import {LEGACY_INVENTORY_SCHEMA,mapLegacyPlan,mapLegacySubscription,outstandingLegacyWork,recordLegacyEffect,recordLegacyMapping} from './goal-legacy-inventory.js';
+import {LEGACY_INVENTORY_SCHEMA,mapLegacyPlan,mapLegacySubscription,legacySchedulerControl,outstandingLegacyWork,recordLegacyEffect,recordLegacyMapping} from './goal-legacy-inventory.js';
 import {LEGACY_SOURCES_SCHEMA,historicalMessageText,readArchivedHistory,recordLegacyTaskKey,verifyReceiptArtifact} from './goal-legacy-sources.js';
+import {workstreamScopeId} from '../../contracts/context-types.js';
 import type {GoalDefinition,GoalTaskReducer,GoalTriggerSpec} from '../../contracts/goal-runtime-types.js';
 
 const digest=(s:string)=>createHash('sha256').update(s).digest('hex');
@@ -47,6 +48,8 @@ export async function rehearseLegacyGoals(input:{legacyDb:string;destination:str
     new SqliteGoalChat(db);
     db.exec(`CREATE TABLE goal_legacy_index(source_table TEXT NOT NULL,source_id TEXT NOT NULL,goal_id TEXT,original_state TEXT,title TEXT,PRIMARY KEY(source_table,source_id));
       CREATE TABLE goal_legacy_task_receipts(task_id TEXT PRIMARY KEY,receipt_preview TEXT NOT NULL,created_at TEXT,updated_at TEXT);
+      CREATE TABLE goal_legacy_work_messages(message_id TEXT PRIMARY KEY,goal_id TEXT NOT NULL REFERENCES goals(id),role TEXT NOT NULL CHECK(role IN ('user','assistant')),created_at TEXT,created_at_ms INTEGER,body_text TEXT NOT NULL,source_month TEXT);
+      CREATE INDEX goal_legacy_work_message_scope ON goal_legacy_work_messages(goal_id,created_at_ms);
       CREATE TABLE goal_legacy_work_config(goal_id TEXT PRIMARY KEY,metadata_json TEXT NOT NULL);
       CREATE TABLE goal_legacy_project_sources(goal_id TEXT PRIMARY KEY REFERENCES goals(id),source_sha256 TEXT NOT NULL,source_text TEXT NOT NULL);
       CREATE TABLE goal_legacy_manifest(id INTEGER PRIMARY KEY CHECK(id=1),source_hash TEXT NOT NULL,summary_json TEXT NOT NULL);`);
@@ -81,7 +84,11 @@ export async function rehearseLegacyGoals(input:{legacyDb:string;destination:str
       const slug=String(plan.slug),group=bySlug.get(slug)??[];
       group.push(plan);bySlug.set(slug,group);
     }
-    const taskGoals=new Map<string,Set<string>>();
+    const taskGoals=new Map<string,Set<string>>(),scopeCounts=new Map<string,number>();
+    for(const ws of rows(legacy,'workstreams')){
+      const scope=workstreamScopeId(String(ws.slug));
+      if(scope!=='main')scopeCounts.set(scope,(scopeCounts.get(scope)??0)+1);
+    }
     function bindTask(id:string,goalId:string){
       const goals=taskGoals.get(id)??new Set<string>();
       goals.add(goalId);taskGoals.set(id,goals);
@@ -125,14 +132,21 @@ export async function rehearseLegacyGoals(input:{legacyDb:string;destination:str
       if(goalId&&row.task_id)bindTask(String(row.task_id),goalId);
       if(row.id!==undefined)save('mission_nodes',String(row.id),goalId,row.status,row.title);
     }
-    let importedMessages=0,archivedTasks=0,archivedMessages=0;
-    function saveMessage(row:Record<string,unknown>){
+    let importedMessages=0,archivedTasks=0,archivedMessages=0,importedWorkMessages=0;
+    function saveMessage(row:Record<string,unknown>,month:string|null=null){
       const id=String(row.id),scope=String(row.scope_id??'main'),at=Date.parse(String(row.created_at));
       if(scope==='main'&&['user','assistant'].includes(String(row.role))&&Number.isFinite(at)&&at>=0&&typeof row.content==='string'){
         db.prepare('INSERT INTO goal_chat_messages VALUES(?,?,?,?)').run('legacy:'+digest(id),String(row.role),historicalMessageText(db,dirname(source),row),at);
         importedMessages++;
       }
-      save('messages',id,null,scope,row.role);
+      // Do not guess owners from a normalized/case-folded alias; a duplicate canonical scope is ambiguous.
+      const goalId=scope.startsWith('ws:')&&scopeCounts.get(scope)===1?mapped.get('workstreams:'+scope.slice(3))??null:null;
+      if(goalId&&['user','assistant'].includes(String(row.role))&&typeof row.content==='string'){
+        const rawTime=typeof row.created_at==='string'?row.created_at:null,body=historicalMessageText(db,dirname(source),row);
+        db.prepare('INSERT INTO goal_legacy_work_messages VALUES(?,?,?,?,?,?,?)').run(id,goalId,String(row.role),rawTime,Number.isSafeInteger(at)&&at>=0?at:null,body,month);
+        importedWorkMessages++;
+      }
+      save('messages',id,goalId,scope,row.role);
     }
     function saveHistory(table:string,row:Record<string,unknown>,month:string|null=null){
         if(row.id===undefined)return;
@@ -149,12 +163,14 @@ export async function rehearseLegacyGoals(input:{legacyDb:string;destination:str
     }
     // Cold months precede the hot tail; retaining row order matters to Main context recovery.
     await readArchivedHistory(db,legacy,dirname(source),destination,(table,row,month)=>{
-      if(table==='messages'){saveMessage(row);archivedMessages++;}
+      if(table==='messages'){saveMessage(row,month);archivedMessages++;}
       else{saveHistory('tasks',row,month);archivedTasks++;}
     });
     for(const row of rows(legacy,'messages'))saveMessage(row);
     for(const table of ['tasks','approvals','external_actions','worker_profiles','worker_runs','monitor_plans','event_subscriptions','event_inbox','memory_outbox','lessons'] as const)for(const row of rows(legacy,table))saveHistory(table,row);
-    const summary={legacySnapshotSha256:sourceHash,legacyCounts:counts,pausedGoals:mapped.size,importedMainMessages:importedMessages,warnings,
+    const legacyControl=legacySchedulerControl(legacy);
+    const summary={legacySnapshotSha256:sourceHash,legacyCounts:counts,pausedGoals:mapped.size,importedMainMessages:importedMessages,importedWorkMessages,warnings,
+      legacySchedulerState:legacyControl.state,legacyStopGeneration:legacyControl.stopGeneration,
       archivedMessages,archivedTasks,verifiedArchives:Number(db.prepare("SELECT count(*) n FROM goal_legacy_external_sources WHERE kind='archive'").get()!.n),
       verifiedOffloadedTexts:Number(db.prepare("SELECT count(*) n FROM goal_legacy_external_sources WHERE kind='artifact'").get()!.n),
       unresolvedHistorySources:Number(db.prepare('SELECT count(*) n FROM goal_legacy_source_issues').get()!.n),

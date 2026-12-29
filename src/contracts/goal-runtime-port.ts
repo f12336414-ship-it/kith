@@ -19,7 +19,7 @@ export interface GoalRuntimePort{
   restoreProvider?(taskId:string,now:number):boolean;
   waitCapability?(taskId:string,now:number):boolean;
   executionScopeValid?(taskId:string,now:number):boolean;
-  claim(taskId:string,now:number,leaseMs:number):GoalClaim|null;renew(id:string,lease:string,now:number,leaseMs:number):boolean;
+  claim(taskId:string,now:number,leaseMs:number,eligible?:readonly {id:string;revision:string}[]):GoalClaim|null;renew(id:string,lease:string,now:number,leaseMs:number):boolean;
   observe(id:string,lease:string,text:string,now:number):boolean;interrupt(id:string,lease:string,now:number,planned?:boolean):boolean;expireLeases(now:number):number;
   canCollaborate?(id:string,lease:string,request:GoalCollaborationRequest,now:number):boolean;
   suspendCollaboration?(id:string,lease:string,request:GoalCollaborationRequest,proof:string,now:number):boolean;

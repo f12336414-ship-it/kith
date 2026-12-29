@@ -3,7 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {goalRuleMatches} from '../../contracts/goal-authority-types.js';
 import type {GoalAuthorization,TaskAuthorization,GoalApproval,GoalOperationRequest,GoalOperationAdmission,GoalEffectProof,GoalScopeRequest} from '../../contracts/goal-authority-types.js';
 import {getAttempt,getGoal,getRun,getTask,safeTime} from './sqlite-goal-rows.js';
-import type {GoalTaskSnapshot} from '../../contracts/goal-runtime-types.js';
+import {capabilityInGoalScope,operationInGoalScope,ruleInGoalScope,type GoalTaskSnapshot} from '../../contracts/goal-runtime-types.js';
 import type {SqliteGoalTransitions} from './sqlite-goal-transitions.js';
 import {GOAL_AUTHORITY_SCHEMA} from './sqlite-goal-authority-schema.js';
 const risks=['low','medium','high','critical'];
@@ -21,10 +21,10 @@ export class SqliteGoalAuthority{
   }
   scopeValid(task:GoalTaskSnapshot,now:number){
     const run=getRun(this.db,task.runId);
-    if(!run)return false;
-    if(!run.definition.authorizationRef)return task.effectRisk==='read_only';
+    if(!run||task.capabilities.some(c=>!capabilityInGoalScope(run.definition,c)))return false;
+    if(!run.definition.authorizationRef)return task.effectRisk==='read_only'&&(!run.definition.executionScope||task.capabilities.every(c=>c==='goal.compute'||c.startsWith('goal.compute.')));
     const root=this.currentRoot(run.definition.authorizationRef,run.goalId,run.goalRevision,now);
-    return !!root&&task.capabilities.every(c=>c==='goal.compute'||c.startsWith('goal.compute.')||root.rules.some(r=>r.capability===c&&r.mode!=='deny'));
+    return !!root&&task.capabilities.every(c=>c==='goal.compute'||c.startsWith('goal.compute.')||root.rules.some(r=>r.capability===c&&r.mode!=='deny'&&ruleInGoalScope(run.definition,r)));
   }
   install(root:GoalAuthorization){
     const goal=getGoal(this.db,root.goalId),prior=this.root(root.id);
@@ -37,8 +37,8 @@ export class SqliteGoalAuthority{
   }
   restrict(child:TaskAuthorization,now:number,validate:(child:TaskAuthorization,root:GoalAuthorization,now:number)=>boolean){
     const task=getTask(this.db,child.taskId),run=task?getRun(this.db,task.runId):null,root=this.root(child.rootId);
-    if(!root||!task||!run||run.id!==child.runId||run.goalId!==child.goalId||run.goalRevision!==child.goalRevision||!validate(child,root,now)||run.definition.authorizationRef!==root.id)return false;
-    if(child.ruleIds.some(id=>{const rule=root.rules.find(r=>r.id===id);return !rule||!task.capabilities.includes(rule.capability);}))return false;
+    if(!root||!task||!run||run.id!==child.runId||run.goalId!==child.goalId||run.goalRevision!==child.goalRevision||!validate(child,root,now)||run.definition.authorizationRef!==root.id||task.capabilities.some(c=>!capabilityInGoalScope(run.definition,c)))return false;
+    if(child.ruleIds.some(id=>{const rule=root.rules.find(r=>r.id===id);return !rule||!task.capabilities.includes(rule.capability)||!ruleInGoalScope(run.definition,rule);}))return false;
     const old=this.db.prepare('SELECT child_json FROM goal_task_authorizations WHERE id=?').get(child.id);
     if(old)return old.child_json===JSON.stringify(child);
     this.db.prepare('INSERT INTO goal_task_authorizations VALUES(?,?,?)').run(child.id,child.taskId,JSON.stringify(child));
@@ -58,13 +58,13 @@ export class SqliteGoalAuthority{
     const child=this.child(req.taskAuthorizationId),root=child?this.root(child.rootId):null,op=req.operation;
     if(!opValid(op)||!req.logicalActionKey.trim()||req.logicalActionKey.length>256)return deny('system_boundary');
     if(!a||!task||!run||a.state!=='running'||a.leaseToken!==req.leaseToken||a.leaseUntil<=req.now||a.number!==task.attemptCount||task.state!=='running'||run.state!=='active'||run.mode!=='running'||
-       !child||!root||child.taskId!==task.id||child.runId!==run.id||run.definition.authorizationRef!==root.id||!validate(child,root,req.now)||!task.capabilities.includes(op.capability)||
+       !child||!root||child.taskId!==task.id||child.runId!==run.id||run.definition.authorizationRef!==root.id||!validate(child,root,req.now)||!task.capabilities.includes(op.capability)||!operationInGoalScope(run.definition,op)||
        op.effect==='write'&&task.effectRisk!=='possible_write')return deny('scope_unavailable');
     const risk=risks.indexOf(op.risk);
     if(risk>risks.indexOf(child.maxRisk))return deny('risk_outside_task_scope');
     const matching=root.rules.filter(r=>goalRuleMatches(r,op));
     if(matching.some(r=>r.mode==='deny'))return deny('explicit_deny');
-    const permitted=matching.filter(r=>child.ruleIds.includes(r.id)&&risk<=risks.indexOf(r.maxRisk));
+    const permitted=matching.filter(r=>child.ruleIds.includes(r.id)&&ruleInGoalScope(run.definition,r)&&risk<=risks.indexOf(r.maxRisk));
     if(!permitted.length){
       this.db.prepare("UPDATE goal_scope_requests SET state='cancelled' WHERE task_id=? AND attempt_id<>? AND state='pending' AND checkpoint_id IS NULL").run(task.id,a.id);
       const existing=this.db.prepare("SELECT id FROM goal_scope_requests WHERE task_id=? AND attempt_id=? AND state='pending'").get(task.id,a.id);
@@ -117,7 +117,7 @@ export class SqliteGoalAuthority{
     const request=this.scopeRequest(id),t=request?getTask(this.db,request.taskId):null,run=t?getRun(this.db,t.runId):null;
     if(!request||!t||!run||getAttempt(this.db,request.attemptId)?.state!=='suspended'||request.state!=='pending'||request.rootRevision!==rootRevision||t.state!=='waiting'||t.blocker!=='authorization'||run.mode!=='running')return false;
     const root=this.root(request.rootId),op=request.operation;
-    if(!root||root.revision!==rootRevision||root.revokedAt!==null||root.validUntil<=now||root.goalRevision!==run.goalRevision)return false;
+    if(!operationInGoalScope(run.definition,op)||!root||root.revision!==rootRevision||root.revokedAt!==null||root.validUntil<=now||root.goalRevision!==run.goalRevision)return false;
     if(approved){
       if(root.rules.length>=128||root.rules.some(r=>goalRuleMatches(r,op)&&r.mode==='deny'))return false;
       const selected=op.risk==='critical'?'approve':mode??(op.risk==='low'?'automatic':op.risk==='medium'?'notify':'approve');
@@ -134,9 +134,13 @@ export class SqliteGoalAuthority{
     for(const p of this.pendingScopeRequests()){
       const t=getTask(this.db,p.taskId),r=t?getRun(this.db,t.runId):null,root=this.root(p.rootId);
       if(!t||!r||!root||r.mode!=='running'||root.revokedAt!==null||root.validUntil<=now||root.goalRevision!==r.goalRevision||root.revision===p.rootRevision)continue;
+      if(!operationInGoalScope(r.definition,p.operation)){
+        this.db.prepare("UPDATE goal_scope_requests SET state='rejected' WHERE id=?").run(p.id);
+        continue;
+      }
       const matching=root.rules.filter(rule=>goalRuleMatches(rule,p.operation));
       if(matching.some(rule=>rule.mode==='deny'))this.db.prepare("UPDATE goal_scope_requests SET state='rejected' WHERE id=?").run(p.id);
-      else if(matching.some(rule=>risks.indexOf(rule.maxRisk)>=risks.indexOf(p.operation.risk))){
+      else if(matching.some(rule=>ruleInGoalScope(r.definition,rule)&&risks.indexOf(rule.maxRisk)>=risks.indexOf(p.operation.risk))){
         this.db.prepare("UPDATE goal_scope_requests SET state='approved' WHERE id=?").run(p.id);
         this.transitions.apply(t,{type:'authorization_restored'},now);
       }else this.db.prepare('UPDATE goal_scope_requests SET root_revision=? WHERE id=?').run(root.revision,p.id);
@@ -149,16 +153,19 @@ export class SqliteGoalAuthority{
     if(req.operation.effect!=='read'||!this.operationActive(req))return false;
     const child=this.child(req.taskAuthorizationId),root=child?this.root(child.rootId):null;
     if(!child||!root)return false;
-    const operation={...req.operation,target},matching=root.rules.filter(r=>goalRuleMatches(r,operation));
+    const a=getAttempt(this.db,req.attemptId),t=a?getTask(this.db,a.taskId):null,run=t?getRun(this.db,t.runId):null;
+    const operation={...req.operation,target};
+    if(!run||!operationInGoalScope(run.definition,operation))return false;
+    const matching=root.rules.filter(r=>goalRuleMatches(r,operation));
     if(matching.some(r=>r.mode==='deny'))return false;
-    const permitted=matching.filter(r=>child.ruleIds.includes(r.id)&&risks.indexOf(operation.risk)<=risks.indexOf(r.maxRisk));
+    const permitted=matching.filter(r=>child.ruleIds.includes(r.id)&&ruleInGoalScope(run.definition,r)&&risks.indexOf(operation.risk)<=risks.indexOf(r.maxRisk));
     return operation.risk!=='critical'&&permitted.length>0&&!permitted.some(r=>r.mode==='approve');
   }
   operationActive(req:GoalOperationRequest):boolean{
     const a=getAttempt(this.db,req.attemptId),t=a?getTask(this.db,a.taskId):null,r=t?getRun(this.db,t.runId):null;
     const c=this.child(req.taskAuthorizationId),root=c?this.root(c.rootId):null;
     return !!a&&!!t&&!!r&&!!c&&!!root&&a.state==='running'&&a.leaseToken===req.leaseToken&&a.leaseUntil>req.now&&a.number===t.attemptCount&&t.state==='running'&&r.mode==='running'&&
-      c.taskId===t.id&&c.runId===r.id&&root.revision===c.rootRevision&&c.revokedAt===null&&c.validUntil>req.now&&root.revokedAt===null&&root.validUntil>req.now&&root.validFrom<=req.now&&r.definition.authorizationRef===root.id;
+      c.taskId===t.id&&c.runId===r.id&&root.revision===c.rootRevision&&c.revokedAt===null&&c.validUntil>req.now&&root.revokedAt===null&&root.validUntil>req.now&&root.validFrom<=req.now&&r.definition.authorizationRef===root.id&&operationInGoalScope(r.definition,req.operation);
   }
   resolve(id:string,operationKey:string,approved:boolean,now:number){
     const row=this.db.prepare("SELECT * FROM goal_approvals WHERE id=? AND state='pending' AND operation_key=? AND expires_at>?").get(id,operationKey,now);

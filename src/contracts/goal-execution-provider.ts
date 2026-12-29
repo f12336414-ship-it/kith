@@ -1,5 +1,5 @@
 import type {ModelPin} from './model-types.js';
-import type {GoalEffectProof,VerifiedGoalOperation} from './goal-authority-types.js';
+import type {GoalAuthorizationRule,GoalEffectProof,VerifiedGoalOperation} from './goal-authority-types.js';
 export interface GoalModelTool {name:string;description:string;inputSchema:Record<string,unknown>;invoke(args:Readonly<Record<string,unknown>>,signal:AbortSignal):Promise<unknown>}
 export interface GoalModelResult{text:string;stopReason:string;modelSteps:number;toolCalls:number;inputTokens:number|null;outputTokens:number|null;durationMs:number}
 export interface GoalProviderSession{
@@ -9,10 +9,12 @@ export interface GoalProviderSession{
 }
 export interface GoalManagedAdapterTool{
   name:string;description:string;inputSchema:Record<string,unknown>;binding:{id:string;version:string};
+  /** Host-trusted static target admission for dispatch; execution still requires the operation boundary. */
+  acceptsTarget?(rule:Pick<GoalAuthorizationRule,'capability'|'target'|'targetMatch'>):boolean;
   classify(args:Readonly<Record<string,unknown>>):{operation:VerifiedGoalOperation;logicalActionKey:string}|null;
   call(args:Readonly<Record<string,unknown>>,signal:AbortSignal,confirm:()=>boolean,context?:{attemptId:string;taskId:string;leaseToken:string;canReadTarget?:(target:string)=>boolean;actionId?:string}):Promise<unknown>;
   matchesEffect?(operation:VerifiedGoalOperation):boolean;
-  reconcileEffect?(operation:VerifiedGoalOperation,actionId:string,signal:AbortSignal):Promise<GoalEffectProof>;
+  reconcileEffect?(operation:VerifiedGoalOperation,actionId:string,signal:AbortSignal,confirm:()=>boolean):Promise<GoalEffectProof>;
   verifyEffect?(args:Readonly<Record<string,unknown>>,result:unknown,signal:AbortSignal):Promise<GoalEffectProof>;
 }
 export interface GoalReadReceipt{attemptId:string;capability:string;bindingId:string;bindingVersion:string;target:string;result:string;argumentDigest?:string;risk?:VerifiedGoalOperation['risk'];at?:number}

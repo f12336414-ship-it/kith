@@ -58,6 +58,7 @@ export class GoalMcpPool{
           if(!properties||!Object.hasOwn(properties,rule.targetArgument))continue;
           const target=(args:Readonly<Record<string,unknown>>)=>typeof args[rule.targetArgument]==='string'?String(args[rule.targetArgument]):null;
           tools.push({name:'mcp_'+digest([c.name,rule.tool]).slice(0,14),description:remote.description??rule.tool,inputSchema:schema,binding:{id:c.name,version},
+            acceptsTarget:r=>{const spec=properties[rule.targetArgument] as {type?:string;enum?:unknown[];maxLength?:number};return r.capability===rule.capability&&r.targetMatch!=='origin'&&spec?.type==='string'&&r.target.length<=(spec.maxLength??2048)&&(!spec.enum||spec.enum.includes(r.target));},
             classify:args=>{
               const value=target(args);
               if(!value||value.length>2048||Object.keys(args).some(k=>!Object.hasOwn(properties,k))||Array.isArray(schema.required)&&schema.required.some(k=>typeof k!=='string'||!Object.hasOwn(args,k)))return null;

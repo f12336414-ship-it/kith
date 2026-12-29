@@ -60,19 +60,20 @@ export function makeGoalMcpWriteTool(c:ExternalMcpConfig,r:GoalMcpWriteRule,vers
     return !!w&&!!v&&writeReviewDigest(c,r,w,v)===r.reviewedDigest&&live();
   };
   const receipt=async(op:VerifiedGoalOperation,id:string,signal:AbortSignal,confirm:()=>boolean):Promise<GoalEffectProof>=>{
-    if(!live()||!confirm()||op.adapterId!==c.name||op.capability!==r.capability||!r.targets.includes(op.target))return unknown('mcp_receipt_scope_unavailable');
+    if(signal.aborted||!live()||!confirm()||op.adapterId!==c.name||op.capability!==r.capability||!r.targets.includes(op.target))return unknown('mcp_receipt_scope_unavailable');
     const request={actionId:id,target:op.target,argumentDigest:op.argumentDigest};
     if(!valid(check,request))return unknown('mcp_receipt_query_invalid');
     const client=await connect(signal);
     try{
-      if(!await current(client,signal)||!confirm())return unknown('mcp_receipt_version_changed');
+      if(signal.aborted||!confirm()||!await current(client,signal)||signal.aborted||!confirm())return unknown('mcp_receipt_version_changed');
       const result=await client.callTool({name:r.verifierTool,arguments:request},undefined,{signal,timeout:20000});
+      if(signal.aborted||!live()||!confirm())return unknown('mcp_receipt_scope_ended');
       const proof=result.structuredContent as {status?:string;actionId?:string;target?:string;argumentDigest?:string;externalId?:string}|undefined;
       if(result.isError||!proof||proof.status!=='confirmed'||proof.actionId!==id||proof.target!==op.target||proof.argumentDigest!==op.argumentDigest||typeof proof.externalId!=='string'||!proof.externalId.trim()||proof.externalId.length>512)return unknown('mcp_external_receipt_unverified');
       return {state:'confirmed',evidenceRef:'mcp_verified:'+digest([c.name,id,op.target,op.argumentDigest,proof.externalId])};
     }finally{await client.close();}
   };
-  return {name:'mcp_'+digest([c.name,r.tool]).slice(0,14),description:'Reviewed external write: '+r.capability+' · '+r.targets.join(', '),inputSchema:modelSchema,binding:{id:c.name,version},classify,
+  return {name:'mcp_'+digest([c.name,r.tool]).slice(0,14),description:'Reviewed external write: '+r.capability+' · '+r.targets.join(', '),inputSchema:modelSchema,binding:{id:c.name,version},acceptsTarget:rule=>rule.capability===r.capability&&rule.targetMatch!=='origin'&&r.targets.includes(rule.target),classify,
     call:async(args,signal,confirm,ctx)=>{
       const op=classify(args)?.operation,id=ctx?.actionId;
       if(!op||!id||!live()||!confirm())throw Error('MCP write scope ended');
@@ -91,5 +92,5 @@ export function makeGoalMcpWriteTool(c:ExternalMcpConfig,r:GoalMcpWriteRule,vers
       return p?.state==='confirmed'&&/^mcp_verified:[a-f0-9]{64}$/.test(p.evidenceRef)?p:unknown('mcp_external_receipt_unverified');
     },
     matchesEffect:op=>op.adapterId===c.name&&op.capability===r.capability&&r.targets.includes(op.target),
-    reconcileEffect:(op,id,signal)=>receipt(op,id,signal,()=>true)};
+    reconcileEffect:(op,id,signal,confirm)=>receipt(op,id,signal,confirm)};
 }

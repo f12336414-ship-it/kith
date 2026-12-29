@@ -16,6 +16,7 @@ function source(t){
   mkdirSync(join(workspace,'browser-profile'));writeFileSync(join(workspace,'browser-profile','fixture'),'profile');
   const old=new DatabaseSync(live);
   old.exec(`PRAGMA journal_mode=WAL;
+    CREATE TABLE scheduler_control(id INTEGER PRIMARY KEY,state TEXT,stop_generation INTEGER,updated_at TEXT);INSERT INTO scheduler_control VALUES(1,'running',0,'2026-01-01');
     CREATE TABLE workstreams(slug TEXT PRIMARY KEY,title TEXT,status TEXT);INSERT INTO workstreams VALUES('csdn','CSDN','active');
     CREATE TABLE tasks(id TEXT PRIMARY KEY,title TEXT,status TEXT);INSERT INTO tasks VALUES('t','old','done');
     CREATE TABLE external_actions(id TEXT PRIMARY KEY,status TEXT);INSERT INTO external_actions VALUES('a','confirmed');
@@ -135,4 +136,48 @@ test('actual legacy Kith schema can rehearse and cut over, and a changed origina
   assert.equal((await activateGoalMigration(activation({workspace,rehearsal},r))).activated,true);
   const active=new DatabaseSync(live,{readOnly:true});
   assert.equal(active.prepare('SELECT source_text FROM goal_legacy_project_sources').get().source_text,'已经变更的目标，只做资料整理。');active.close();
+});
+test('legacy emergency-stop remains stopped on candidate activation; rollback cannot discard a new stop',async t=>{
+  const {createSqliteStorage}=await import('../dist/adapters/storage/sqlite-database.js');
+  for(const initial of ['stopped','running'])await t.test(initial,async x=>{
+    const base=mkdtempSync(join(tmpdir(),'kith-cutover-stop-')),workspace=join(base,'workspace'),live=join(workspace,'kith.db'),rehearsal=join(base,'rehearsal');
+    x.after(()=>rmSync(base,{recursive:true,force:true}));
+    const storage=createSqliteStorage(live,workspace);
+    if(initial==='stopped')storage.schedulerControl.stopAll('fixture-owner','explicit safety stop');
+    storage.close();
+    const r=await rehearseLegacyGoals({legacyDb:live,destination:rehearsal},reduceGoalTask),input=activation({workspace,rehearsal},r),result=await activateGoalMigration(input);
+    const db=new DatabaseSync(live),port=new SqliteGoalKernel(db,reduceGoalTask);
+    assert.equal(port.isStopped(),initial==='stopped');
+    if(initial==='running'){
+      port.emergencyStop(true,1);db.close();
+      await assert.rejects(rollbackUnusedGoalMigration(input),/owner edits/);assert.equal(selectWorkspaceRuntime(workspace),'goal');
+    }else{
+      db.close();await rollbackUnusedGoalMigration(input);
+      const restored=createSqliteStorage(live,workspace);
+      assert.equal(restored.schedulerControl.getControlState().state,'stopped');restored.close();
+    }
+    assert.equal(result.runtimeStopped,initial==='stopped');
+  });
+});
+test('failed/cancelled legacy tasks with possible side effects must retain exact keys; conflicting hot/cold effect flags block migration',async t=>{
+  const {SqliteGoalLegacyHistory}=await import('../dist/adapters/storage/sqlite-goal-legacy-history.js');
+  for(const conflict of [false,true])await t.test(String(conflict),async x=>{
+    const p=source(x),a=archiveFixture(p),hot=new DatabaseSync(p.live);
+    hot.exec("ALTER TABLE tasks ADD COLUMN side_effect INTEGER DEFAULT 0; ALTER TABLE tasks ADD COLUMN effect_started INTEGER DEFAULT 0; ALTER TABLE tasks ADD COLUMN scope_id TEXT DEFAULT 'ws:csdn'; ALTER TABLE tasks ADD COLUMN idempotency_key TEXT; ALTER TABLE tasks ADD COLUMN receipt_json TEXT;");
+    hot.exec("INSERT INTO tasks(id,title,status,side_effect,effect_started,idempotency_key,receipt_json) VALUES('failed-only','failed','failed',0,1,'failure-after-effect','{}')");
+    hot.exec("INSERT INTO tasks(id,title,status,side_effect,effect_started,idempotency_key,receipt_json) VALUES('cancelled-only','cancelled','cancelled',1,1,'cancel-after-effect','{}')");
+    if(conflict){
+      const cold=new DatabaseSync(a.location);cold.exec("ALTER TABLE tasks ADD COLUMN title TEXT;UPDATE tasks SET title='duplicated'");cold.close();
+      hot.exec("INSERT INTO tasks(id,title,status,side_effect,effect_started,idempotency_key,receipt_json) VALUES('cold-t','duplicated','done',0,0,'unique-legacy-key','{\"summary\":\"历史回执\"}')");
+    }
+    hot.close();
+    const r=await rehearseLegacyGoals({legacyDb:p.live,destination:p.rehearsal},reduceGoalTask),db=new DatabaseSync(join(p.rehearsal,'kith.db'),{readOnly:true});
+    x.after(()=>db.close());
+    const history=new SqliteGoalLegacyHistory(db,x=>x).goal(db.prepare('SELECT id FROM goals').get().id);
+    const key=db.prepare("SELECT task_key,possible_write FROM goal_legacy_task_effect_keys WHERE task_id='failed-only'").get();
+    assert.equal(key?.task_key,'failure-after-effect');assert.equal(key?.possible_write,1);
+    assert.equal(db.prepare("SELECT original_state FROM goal_legacy_task_effect_keys WHERE task_id='cancelled-only'").get().original_state,'cancelled');
+    if(conflict){assert.ok(r.unresolvedHistorySources>0);await assert.rejects(activateGoalMigration(activation(p,r)),/history still unresolved/);}
+    else{assert.equal(history.historicalWriteTaskCount,3);assert.equal(r.unresolvedHistorySources,0);}
+  });
 });

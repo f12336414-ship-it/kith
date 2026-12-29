@@ -1,5 +1,6 @@
 import type * as acp from '@agentclientprotocol/sdk';
 import type {ChatAttachmentInput} from '../../../contracts/types.js';
+import {NATIVE_PROVIDER_BLOCKERS,type NativeProviderBlocker} from '../../../contracts/goal-provider-health.js';
 
 /** The managed sandbox mode is a precondition, not a preference. Never pick one side of contradictory evidence. */
 export function assertRequiredMode(required:string|undefined, options?:readonly acp.SessionConfigOption[]|null, legacy?:string){
@@ -11,18 +12,13 @@ export function assertRequiredMode(required:string|undefined, options?:readonly 
 }
 
 // Closed worker failure contract: callers must never surface raw process stderr.
-const nativeCodes=new Set([
-  'inner_namespace_unavailable','inner_daemon_directory_unavailable','inner_sandbox_os_denied',
-  'inner_sandbox_binary_missing','inner_permission_configuration_rejected','inner_sandbox_command_failed',
-  'inner_allowed_command_unverified','inner_pid_namespace_unverified','inner_credential_canary_readable',
-  'inner_deny_proof_unverified','native_startup_unavailable','native_login_unavailable','native_adapter_unavailable',
-]);
-export function nativeFailureCode(stderr:string):string|undefined{
+const nativeCodes=new Set<string>(NATIVE_PROVIDER_BLOCKERS);
+export function nativeFailureCode(stderr:string):NativeProviderBlocker|undefined{
   const prefix='kith_native_error=';
   const matches=stderr.split(/\r?\n/).filter(line=>line.startsWith(prefix));
   if(matches.length!==1)return;
   const code=matches[0].slice(prefix.length);
-  return nativeCodes.has(code)?code:undefined;
+  return nativeCodes.has(code)?code as NativeProviderBlocker:undefined;
 }
 
 const TEXT_MIME_RE=/^(?:text\/|application\/(?:json|xml|javascript|x-yaml))/i;

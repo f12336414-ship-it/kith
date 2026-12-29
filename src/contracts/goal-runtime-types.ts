@@ -1,4 +1,4 @@
-import type {GoalAuthorizationRule} from './goal-authority-types.js';
+import {goalRuleMatches,type GoalAuthorizationRule,type VerifiedGoalOperation} from './goal-authority-types.js';
 import type {GoalBudgetPolicy} from './goal-budget.js';
 import type {GoalWorkerRegistration} from './goal-capability-types.js';
 export type GoalKind='once'|'recurring';
@@ -9,7 +9,8 @@ export type GoalTaskState='waiting'|'ready'|'running'|'verifying'|'succeeded'|'f
 export type AttemptState='running'|'ended'|'interrupted'|'suspended';
 export type EffectRisk='read_only'|'possible_write';
 export type GoalBlocker='dependencies'|'execution_stopping'|'effect_unverified'|'approval'|'authorization'|'authorization_missing'|'capability'|'provider'|'budget'|null;
-export interface GoalTriggerScope{objective:string;acceptance:readonly string[];requiredCapabilities:readonly string[]}
+export type GoalTriggerTarget=Pick<GoalAuthorizationRule,'capability'|'target'|'targetMatch'>;
+export interface GoalTriggerScope{objective:string;acceptance:readonly string[];requiredCapabilities:readonly string[];authorizationTargets?:readonly GoalTriggerTarget[]}
 export type GoalTriggerSpec=
   |{id:string;kind:'manual';scope?:GoalTriggerScope;overlap:'queue'|'skip'}
   |{id:string;kind:'interval';startAt:number;intervalMs:number;objective?:string;scope?:GoalTriggerScope;overlap:'queue'|'skip'}
@@ -19,10 +20,30 @@ export interface GoalDefinition{
   id:string;kind:GoalKind;title:string;objective:string;acceptance:readonly string[];constraints:readonly string[];
   authorizationRef:string|null;authorizationProposal?:readonly GoalAuthorizationRule[];triggerSpec:readonly GoalTriggerSpec[]|null;requiredCapabilities?:readonly string[];
   maxTasksPerRun?:number;budget?:GoalBudgetPolicy;
+  /** Runtime-only immutable selected scope; owner Goal definitions may not supply this. */
+  executionScope?:GoalTriggerScope;
 }
 export function scopeGoalForTrigger(goal:GoalDefinition,triggerId:string):GoalDefinition{
+  if(goal.executionScope)return goal;
   const scope=goal.triggerSpec?.find(t=>t.id===triggerId)?.scope;
-  return scope?{...goal,objective:scope.objective,acceptance:scope.acceptance,requiredCapabilities:scope.requiredCapabilities}:goal;
+  return scope?{...goal,objective:scope.objective,acceptance:scope.acceptance,requiredCapabilities:scope.requiredCapabilities,executionScope:scope}:goal;
+}
+/** An explicit scope is a ceiling. Only generic pure computation is always permitted. */
+export function capabilityInGoalScope(g:GoalDefinition,capability:string){
+  return !g.executionScope||capability==='goal.compute'||g.executionScope.requiredCapabilities.includes(capability);
+}
+const scopeRule=(t:GoalTriggerTarget):GoalAuthorizationRule=>({...t,id:'trigger-scope',mode:'automatic',maxRisk:'critical'});
+const readProbe=(t:GoalTriggerTarget):VerifiedGoalOperation=>({adapterId:'scope',capability:t.capability,target:t.target,argumentDigest:'',risk:'low',effect:'read',verified:true,systemBoundary:'permitted'});
+/** This tests intersection only. Concrete actions must independently satisfy operationInGoalScope. */
+export function ruleInGoalScope(g:GoalDefinition,rule:GoalAuthorizationRule){
+  if(!g.executionScope)return true;
+  if(!capabilityInGoalScope(g,rule.capability))return false;
+  return !!g.executionScope.authorizationTargets?.some(t=>t.capability===rule.capability&&(
+    rule.targetMatch==='origin'&&t.targetMatch==='origin'?rule.target.replace(/\/$/,'')===t.target.replace(/\/$/,''):
+    rule.targetMatch==='origin'?goalRuleMatches(rule,readProbe(t)):goalRuleMatches(scopeRule(t),readProbe(rule))));
+}
+export function operationInGoalScope(g:GoalDefinition,operation:VerifiedGoalOperation){
+  return !g.executionScope||capabilityInGoalScope(g,operation.capability)&&!!g.executionScope.authorizationTargets?.some(t=>goalRuleMatches(scopeRule(t),operation));
 }
 export interface GoalRecord{definition:GoalDefinition;revision:number;state:GoalState}
 export interface GoalTaskSpec{

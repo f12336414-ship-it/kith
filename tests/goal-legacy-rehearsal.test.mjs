@@ -74,7 +74,7 @@ test('legacy Work schedule objectives and historical task receipts are preserved
   assert.equal(await review.prepare(g.id,1),true);
   const revised=port.getGoal(g.id);assert.equal(revised.revision,2);assert.equal(revised.state,'paused');assert.equal(revised.definition.id,g.id);
   assert.deepEqual(revised.definition.requiredCapabilities,['browser.read']);assert.equal(revised.definition.triggerSpec[1].objective,'read CSDN page');assert.ok(revised.definition.triggerSpec[1].startAt>=now);
-  assert.deepEqual(revised.definition.triggerSpec[1].scope,{objective:scoped.objective,acceptance:scoped.acceptance,requiredCapabilities:scoped.requiredCapabilities});
+  assert.deepEqual(revised.definition.triggerSpec[1].scope,{objective:scoped.objective,acceptance:scoped.acceptance,requiredCapabilities:scoped.requiredCapabilities,authorizationTargets:[{capability:"browser.read",target:"https://blog.csdn.net",targetMatch:"origin"}]});
   assert.equal(port.root(revised.definition.authorizationRef),null);assert.equal(port.listOccurrences(10).length,0);
 });
 

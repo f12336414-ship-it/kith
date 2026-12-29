@@ -39,7 +39,7 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
     try{
       const result=await session.prompt(text,{onTextDelta:s=>{chars+=s.length;if(chars>Math.min(120000,limits.outputTokens*8))this.abort.abort();},onToolUpdate:(_,__,status)=>{if(status==='pending'&&calls>=limits.toolCalls)this.abort.abort();}});
       signal.throwIfAborted();
-      return {text:result.text,stopReason:result.stopReason,modelSteps:limits.steps,toolCalls:calls,inputTokens:result.inputTokens??null,outputTokens:result.outputTokens??null,durationMs:Date.now()-started};
+      return {text:result.text,stopReason:result.stopReason==='end_turn'?'stop':result.stopReason,modelSteps:limits.steps,toolCalls:calls,inputTokens:result.inputTokens??null,outputTokens:result.outputTokens??null,durationMs:Date.now()-started};
     }finally{prompting=false;}
   }
   stop(){return this.stopWork??=(async()=>{

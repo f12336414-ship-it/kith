@@ -7,6 +7,7 @@ import {GoalKernel} from '../dist/runtime/goal-kernel.js';
 import {GoalAuthorityService} from '../dist/runtime/goal-authority-service.js';
 import {reduceGoalTask} from '../dist/domain/goals/task-state-machine.js';
 import {decideGoalSkill} from '../dist/domain/goals/goal-skill-evaluation.js';
+import {GoalEmailPool} from '../dist/adapters/email/goal-email-pool.js';
 import {createGoalWorkerCatalog} from '../dist/wiring/goal-worker-catalog.js';
 test('MCP health loss disables capability without deleting permanent Worker; same verified version recovers with fresh immutable revision; explicit retire remains final',t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
@@ -49,4 +50,47 @@ test('composite task assembles only necessary verified Skill and MCP into a temp
   assert.equal(port.listTasks(r.id)[0].failedAttempts,0);
   online=true;catalog.refresh();port.reconcileWorkers(11);
   assert.equal(catalog.ensureWorker(r.id,task.id),true);assert.ok(port.claim(task.id,12,100));
+});
+test('actual claim uses exact current catalog revision allowlist even if stale registry update is fenced by occupied slots',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),skills=new SqliteGoalSkills(db,decideGoalSkill),auth=new GoalAuthorityService(port);
+  const pin={connectionId:'fixture-model',version:1,name:'fixture',model:'fixture',source:'worker'};
+  let capacity=3,catalogRevision=1,aOffline=false;
+  const service=(id,health)=>({manifest:{id,version:'v1',health,tools:[{name:'lookup',provides:['fixture.read']}]},tools:health==='available'?[{name:'lookup_'+id,description:'fixture',inputSchema:{type:'object'},binding:{id,version:'v1'},classify:()=>null,call:async()=>null}]:[]});
+  const catalog=createGoalWorkerCatalog({model:()=>({pin,capacity,catalogRevision}),mcpPool:()=>[service('a',aOffline?'offline':'available'),service('b','available')]},{port,kernel,skills,pool:{scan:()=>[]},browserReader:{tools:()=>[]},now:()=>10});
+  catalog.refresh();
+  kernel.createGoal({id:'g',kind:'once',title:'fixture',objective:'three reads',acceptance:['proof'],constraints:[],authorizationRef:'root',triggerSpec:null});
+  assert.ok(auth.installOwnerAuthorization({id:'root',goalId:'g',goalRevision:1,revision:1,validFrom:0,validUntil:1000,revokedAt:null,rules:[{id:'read',capability:'fixture.read',target:'fixture://one',maxRisk:'low',mode:'automatic'}]}));
+  const r=kernel.trigger('g','once',Array.from({length:3},(_,i)=>({key:'read'+i,objective:'read fixture '+i,acceptance:['proof'],capabilities:['fixture.read'],dependsOn:[],effectRisk:'read_only',maxAttempts:2})),1);
+  const tasks=port.listTasks(r.id),a=port.workers().find(w=>w.registration.id==='mcp:a').registration;
+  const allowed=[{id:a.id,revision:a.revision}];
+  const first=port.claim(tasks[0].id,2,100,allowed),second=port.claim(tasks[1].id,2,100,allowed);
+  assert.equal(first.worker.id,a.id);assert.equal(second.worker.id,a.id);
+  // Lower capacity and mark A offline while still occupied -> cannot replace its old worker revision.
+  capacity=1;catalogRevision=2;aOffline=true;catalog.refresh();
+  assert.equal(port.workers().find(w=>w.registration.id===a.id).registration.revision,a.revision);
+  for(const c of [first,second]){assert.ok(port.observe(c.attempt.id,c.attempt.leaseToken,'fixture result',3));assert.ok(port.confirmStopped(c.attempt.id,'synthetic stop receipt',4));}
+  assert.equal(catalog.ensureWorker(r.id,tasks[2].id),true);
+  const eligible=catalog.eligibleWorkers(r.id,tasks[2].id);
+  assert.deepEqual(eligible.map(w=>w.id),['mcp:b']);
+  assert.equal(port.claim(tasks[2].id,5,100,[]),null);
+  const claim=port.claim(tasks[2].id,5,100,eligible);
+  assert.equal(claim.worker.id,'mcp:b');assert.equal(port.listTasks(r.id).find(t=>t.id===tasks[2].id).attemptCount,1);
+});
+
+test('catalog selects only the account whose actual target is covered by current Goal authorization',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),skills=new SqliteGoalSkills(db,decideGoalSkill),auth=new GoalAuthorityService(port);
+  const accounts=['a','b'].map(id=>({id,email:id+'@example.test',label:id,imapSecure:true,lastVerifiedAt:'2026-01-01',secretKey:'fixture',imapHost:'fixture',imapPort:993}));
+  const pool=new GoalEmailPool(()=>accounts,()=> 'synthetic',{listMessages:async()=>({messages:[],total:0}),readMessage:async()=>({}),pollInbox:async()=>({})});
+  const catalog=createGoalWorkerCatalog({model:()=>({pin:{connectionId:'fixture',version:1,name:'fixture',model:'fixed',source:'worker'},catalogRevision:1,capacity:2}),emailPool:()=>pool.snapshot()},{port,kernel,skills,pool:{scan:()=>[]},browserReader:{tools:()=>[]},now:()=>1});
+  catalog.refresh();
+  kernel.createGoal({id:'g',kind:'once',title:'mailbox b',objective:'read authorized inbox only',acceptance:['proof'],constraints:[],authorizationRef:'root',triggerSpec:null});
+  assert.ok(auth.installOwnerAuthorization({id:'root',goalId:'g',goalRevision:1,revision:1,validFrom:0,validUntil:1000,revokedAt:null,rules:[{id:'read-b',capability:'email.read',target:'mailbox:b:INBOX',maxRisk:'medium',mode:'automatic'}]}));
+  const r=kernel.trigger('g','once',[{key:'mail',objective:'read inbox b',acceptance:['proof'],capabilities:['email.read'],dependsOn:[],effectRisk:'read_only',maxAttempts:1}],1),task=port.listTasks(r.id)[0];
+  assert.equal(catalog.choose(r.definition,r.goalRevision,task).id,'email:b');
+  assert.equal(catalog.ensureWorker(r.id,task.id),true);
+  const eligible=catalog.eligibleWorkers(r.id,task.id);
+  assert.deepEqual(eligible.map(w=>w.id),['email:b']);
+  assert.equal(port.claim(task.id,2,100,eligible).worker.id,'email:b');
 });

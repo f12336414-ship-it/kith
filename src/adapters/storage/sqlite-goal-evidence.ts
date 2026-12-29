@@ -1,9 +1,11 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import type {GoalEvidence,GoalEvidenceFact,GoalReadReceipt} from '../../contracts/goal-execution-provider.js';
+import {goalRuleMatches,type GoalAuthorization,type OperationRisk,type VerifiedGoalOperation} from '../../contracts/goal-authority-types.js';
+import {operationInGoalScope,ruleInGoalScope,type GoalRunSnapshot,type GoalTaskSnapshot} from '../../contracts/goal-runtime-types.js';
 import {getAttempt,getRun,getTask,listTasks} from './sqlite-goal-rows.js';
 export class SqliteGoalEvidence{
-  constructor(private readonly db:DatabaseSync,private readonly sanitize:(text:string)=>string){
+  constructor(private readonly db:DatabaseSync,private readonly sanitize:(text:string)=>string,private readonly now=Date.now){
     db.exec(`CREATE TABLE IF NOT EXISTS goal_read_receipts(id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),capability TEXT NOT NULL,binding_id TEXT NOT NULL,binding_version TEXT NOT NULL,target TEXT NOT NULL,result_text TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS goal_session_turns(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),user_text TEXT NOT NULL,answer_text TEXT NOT NULL,model_json TEXT NOT NULL,created_at INTEGER NOT NULL);`);
     for(const [name,type] of [['argument_digest','TEXT'],['risk','TEXT'],['observed_at','INTEGER']])if(!db.prepare('PRAGMA table_info(goal_read_receipts)').all().some(r=>r.name===name))db.exec('ALTER TABLE goal_read_receipts ADD COLUMN '+name+' '+type);
@@ -45,11 +47,60 @@ export class SqliteGoalEvidence{
     }
     return out.reverse();
   }
+  private historicalReads(t:GoalTaskSnapshot,run:GoalRunSnapshot,number:number,now:number):GoalEvidenceFact[]{
+    if(!run.definition.authorizationRef)return [];
+    const row=this.db.prepare('SELECT root_json FROM goal_authorizations WHERE id=?').get(run.definition.authorizationRef);
+    const root=row?JSON.parse(String(row.root_json)) as GoalAuthorization:null;
+    if(!root||root.id!==run.definition.authorizationRef||root.goalId!==run.goalId||root.goalRevision!==run.goalRevision||root.revokedAt!==null||root.validFrom>now||root.validUntil<=now)return [];
+    const risks=['low','medium','high','critical'],eligible:GoalEvidenceFact[]=[];
+    const rows=this.db.prepare(`SELECT r.*,a.number,a.started_at FROM goal_read_receipts r JOIN goal_attempts a ON a.id=r.attempt_id
+      WHERE a.task_id=? AND a.number<? AND a.stop_evidence IS NOT NULL AND r.argument_digest IS NOT NULL AND r.risk IS NOT NULL
+      ORDER BY r.rowid DESC LIMIT 384`).all(t.id,number);
+    for(const row of rows){
+      const capability=String(row.capability),risk=risks.indexOf(String(row.risk));
+      if(!t.capabilities.includes(capability)||risk<0)continue;
+      const op:VerifiedGoalOperation={adapterId:String(row.binding_id),capability,target:String(row.target),argumentDigest:String(row.argument_digest),risk:String(row.risk) as OperationRisk,effect:'read',verified:true,systemBoundary:'permitted'};
+      if(!operationInGoalScope(run.definition,op))continue;
+      const matching=root.rules.filter(rule=>goalRuleMatches(rule,op));
+      if(matching.some(r=>r.mode==='deny')||!matching.some(r=>ruleInGoalScope(run.definition,r)&&risks.indexOf(r.maxRisk)>=risk))continue;
+      const ref='read:'+String(row.id),at=row.observed_at===null?'not recorded; Attempt started at '+row.started_at:'observed at '+row.observed_at;
+      const prefix='Historical verified read (not current state; Attempt '+row.number+', '+at+', binding '+row.binding_id+'@'+row.binding_version+', target '+row.target+'): ';
+      eligible.push({ref,kind:'read_receipt',text:this.sanitize(prefix).slice(0,1000)+this.sanitize(String(row.result_text)).slice(0,5000),capability});
+    }
+    // Reserve one distinct receipt per capability before other recent historical detail can consume
+    // the acceptance window. An omitted fact is not silently asserted to have been observed.
+    const first=new Map<string,GoalEvidenceFact>();
+    for(const f of eligible)if(!first.has(f.capability!))first.set(f.capability!,f);
+    const selected=new Set([...first.values()].map(f=>f.ref));
+    return [...first.values(),...eligible.filter(f=>!selected.has(f.ref))].slice(0,64);
+  }
+  private actionFacts(task:GoalTaskSnapshot,run:GoalRunSnapshot|null,currentNumber:number):GoalEvidenceFact[]{
+    const rows=this.db.prepare(`SELECT i.id,i.evidence,i.operation_json,a.number,a.started_at FROM goal_action_intents i
+      JOIN goal_action_attempts x ON x.action_id=i.id AND x.state='confirmed' JOIN goal_attempts a ON a.id=x.attempt_id
+      WHERE i.task_id=? AND a.task_id=i.task_id AND i.state='confirmed' AND i.evidence IS NOT NULL
+      AND a.number<=? AND a.stop_evidence IS NOT NULL ORDER BY a.number DESC,x.rowid DESC LIMIT 384`).all(task.id,currentNumber);
+    const facts:GoalEvidenceFact[]=[];
+    for(const row of rows){
+      const op=row.operation_json?JSON.parse(String(row.operation_json)) as VerifiedGoalOperation:null;
+      const capability=op?.capability;
+      const past=Number(row.number)<currentNumber;
+      if(past&&(!op||op.effect!=='write'||!task.capabilities.includes(op.capability)||!run||!operationInGoalScope(run.definition,op)))continue;
+      // The ledger does not store historical action confirmation time. Attempt start is explicitly
+      // labelled, never substituted for a remote send/commit timestamp.
+      const prefix=past?'Historical independently confirmed action (Attempt '+row.number+' started '+row.started_at+'; actual effect timestamp not recorded): ':'';
+      facts.push({ref:'action:'+String(row.id),kind:'action_receipt',text:this.sanitize(prefix+String(row.evidence)),capability});
+    }
+    // Stable refs are one per logical effect, never re-counted as multiple writes.
+    return [...new Map(facts.map(f=>[f.ref,f])).values()];
+  }
   task(taskId:string,attemptId:string):GoalEvidence|null{
     const t=getTask(this.db,taskId),a=getAttempt(this.db,attemptId);
     if(!t||!a||a.taskId!==t.id||a.number!==t.attemptCount||!a.stopEvidence)return null;
     const facts:GoalEvidenceFact[]=[];
     const run=getRun(this.db,t.runId);
+    // Confirmed effects remain durable across suspensions; keeping them does NOT make unknown or
+    // reserved effects successful, nor grant a new action or disclose its original arguments.
+    facts.push(...this.actionFacts(t,run,a.number));
     if(run&&t.capabilities.includes('email.read')&&this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='goal_event_deliveries'").get()){
       const event=this.db.prepare("SELECT e.source_id,e.event_id,e.data_json FROM goal_event_deliveries d JOIN goal_source_events e ON e.source_id=d.source_id AND e.event_id=d.event_id WHERE d.goal_id=? AND d.trigger_key=? AND e.event_type='email.received'").get(run.goalId,run.triggerKey);
       if(event)facts.push({ref:'event:'+event.source_id+':'+event.event_id,kind:'read_receipt',capability:'email.read',text:'Verified inbox event metadata: '+this.sanitize(String(event.data_json))});
@@ -57,22 +108,25 @@ export class SqliteGoalEvidence{
     if(a.observation)facts.push({ref:'observation:'+a.id,kind:'observation',text:this.sanitize(a.observation).slice(0,60000)});
     for(const row of this.db.prepare("SELECT id,content FROM goal_artifacts WHERE attempt_id=? AND state IN ('staged','accepted')").all(a.id))facts.push({ref:'artifact:'+row.id,kind:'artifact',text:this.sanitize(String(row.content))});
     for(const row of this.db.prepare('SELECT id,capability,result_text FROM goal_read_receipts WHERE attempt_id=?').all(a.id))facts.push({ref:'read:'+row.id,kind:'read_receipt',text:String(row.result_text),capability:String(row.capability)});
-    for(const row of this.db.prepare("SELECT i.id,i.evidence,i.operation_json FROM goal_action_intents i JOIN goal_action_attempts a ON a.action_id=i.id WHERE i.task_id=? AND i.state='confirmed' AND a.attempt_id=?").all(t.id,a.id)){
-      const capability=row.operation_json?JSON.parse(String(row.operation_json)).capability:undefined;
-      facts.push({ref:'action:'+row.id,kind:'action_receipt',text:String(row.evidence),capability});
-    }
-    return {criteria:t.acceptance,facts,requiredCapabilities:t.capabilities.filter(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.')),requiresWrite:t.effectRisk==='possible_write'};
+    if(run)facts.push(...this.historicalReads(t,run,a.number,this.now()));
+    const requiredCapabilities=t.capabilities.filter(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.'));
+    const mustSee=requiredCapabilities.flatMap(capability=>facts.find(f=>f.capability===capability&&['read_receipt','action_receipt'].includes(f.kind))??[]);
+    const refs=new Set(mustSee.map(f=>f.ref));
+    return {criteria:t.acceptance,facts:[...mustSee,...facts.filter(f=>!refs.has(f.ref))].slice(0,128),requiredCapabilities,requiresWrite:t.effectRisk==='possible_write'};
   }
   run(id:string):GoalEvidence|null{
     const r=getRun(this.db,id);
     if(!r)return null;
     const tasks=listTasks(this.db,id);
     if(tasks.some(t=>t.state!=='succeeded'||!t.acceptedEvidence))return null;
-    const facts:GoalEvidenceFact[]=tasks.map(t=>({ref:'accepted:'+t.id,kind:'task_acceptance',text:this.sanitize(t.acceptedEvidence!)}));
+    const facts:GoalEvidenceFact[]=tasks.map(t=>({ref:'accepted:'+t.id,kind:'task_acceptance',text:this.sanitize(t.acceptedEvidence!)})),groups:GoalEvidenceFact[][]=[];
     for(const t of tasks){
       const a=this.db.prepare('SELECT id FROM goal_attempts WHERE task_id=? AND number=?').get(t.id,t.attemptCount);
-      if(a)facts.push(...(this.task(t.id,String(a.id))?.facts??[]));
+      if(a)groups.push([...(this.task(t.id,String(a.id))?.facts??[])]);
     }
+    // Preserve inter-worker coverage after the coordinator reserves essential receipts and each
+    // accepted Task summary. An early verbose task cannot monopolize the remaining detail slots.
+    for(let index=0;index<128;index++)for(const group of groups)if(group[index])facts.push(group[index]);
     return {criteria:r.definition.acceptance,facts,requiredCapabilities:(r.definition.requiredCapabilities??[]).filter(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.')),requiresWrite:tasks.some(t=>t.effectRisk==='possible_write')};
   }
 }

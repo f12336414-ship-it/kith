@@ -35,6 +35,14 @@ export function mapLegacySubscription(p:Row,owner:boolean):Mapping{
   if(p.enabled!==undefined&&p.enabled!==null&&Number(p.enabled)===0)return {state:'inactive',reason:'originally_disabled'};
   return {state:'untranslated',reason:owner?'event_source_filter_and_cursor_unverified':'owner_missing'};
 }
+/** Preserve the owner's real scheduler state, not the rehearsal's intentionally stopped switch. */
+export function legacySchedulerControl(db:DatabaseSync):{state:'running'|'stopped'|'unknown';stopGeneration:number|null}{
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scheduler_control'").get())return {state:'unknown',stopGeneration:null};
+  if(Number(db.prepare("SELECT count(*) n FROM pragma_table_info('scheduler_control') WHERE name IN ('id','state','stop_generation')").get()!.n)!==3)return {state:'unknown',stopGeneration:null};
+  const row=db.prepare('SELECT state,stop_generation FROM scheduler_control WHERE id=1').get();
+  if((row?.state!=='running'&&row?.state!=='stopped')||!Number.isSafeInteger(row.stop_generation)||Number(row.stop_generation)<0)return {state:'unknown',stopGeneration:null};
+  return {state:row.state,stopGeneration:Number(row.stop_generation)};
+}
 export function recordLegacyMapping(db:DatabaseSync,table:string,row:Row,goal:string|null,m:Mapping){
   const fields=table==='event_subscriptions'?['source','event_type','platform_key','platform','match_pattern','priority','enabled']:table==='monitor_plans'?['name','kind','platform','target','event_type','interval_sec','schedule_local_time','schedule_time_zone','next_run_at','priority','status']:['monitor','wait_for','wait_reason','wake_when'];
   const details=Object.fromEntries(fields.map(k=>[k,row[k]??null]));

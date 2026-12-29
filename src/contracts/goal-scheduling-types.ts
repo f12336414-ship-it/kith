@@ -9,6 +9,8 @@ export interface GoalSchedulingPort{
   claimPlan(now:number,leaseMs:number):GoalPlanClaim|null;
   settlePlan(claim:GoalPlanClaim,tasks:readonly GoalTaskSpec[]|null,reason:string,now:number):boolean;
   blockedPlans(limit:number):readonly GoalOccurrence[];wakePlan(goalId:string,key:string):boolean;
+  /** Requeue only the exact transient pre-prompt provider blockers after host health recovery. */
+  wakeProviderWaits(now:number):number;
   runnableTasks(limit:number):readonly {taskId:string;runId:string}[];
   claimVerification(subject:'task'|'run',now:number,leaseMs:number):GoalVerificationClaim|null;
   settleVerification(claim:GoalVerificationClaim,accepted:boolean,reason:string,now:number):boolean;

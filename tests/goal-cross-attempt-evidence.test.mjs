@@ -1,0 +1,93 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {DatabaseSync} from 'node:sqlite';
+import {SqliteGoalKernel} from '../dist/adapters/storage/sqlite-goal-kernel.js';
+import {SqliteGoalEvidence} from '../dist/adapters/storage/sqlite-goal-evidence.js';
+import {GoalKernel} from '../dist/runtime/goal-kernel.js';
+import {GoalAuthorityService} from '../dist/runtime/goal-authority-service.js';
+import {GoalModelCoordinator} from '../dist/runtime/goal-model-coordinator.js';
+import {reduceGoalTask} from '../dist/domain/goals/task-state-machine.js';
+
+test('persisted first-attempt read and confirmed write survive approval/restart and independently verify alongside the approved second write',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'kith-cross-attempt-evidence-')),path=join(dir,'fixture.db');
+  let db,port,kernel,authority,evidence,now=1;
+  const reopen=()=>{
+    db?.close();
+    db=new DatabaseSync(path);port=new SqliteGoalKernel(db,reduceGoalTask);
+    kernel=new GoalKernel(port);authority=new GoalAuthorityService(port);evidence=new SqliteGoalEvidence(db,x=>x,()=>now);
+  };
+  reopen();t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+  const read='fixture.read',firstWrite='fixture.write.first',secondWrite='fixture.write.second',capabilities=[read,firstWrite,secondWrite];
+  const target='fixture://account/one',otherTarget='fixture://account/two';
+  kernel.createGoal({id:'g',kind:'once',title:'fixture',objective:'read then two writes',acceptance:['verified'],constraints:[],authorizationRef:'root',triggerSpec:null});
+  const root={id:'root',revision:1,goalId:'g',goalRevision:1,validFrom:0,validUntil:1000,revokedAt:null,rules:[
+    {id:'read',capability:read,target,maxRisk:'low',mode:'automatic'},
+    {id:'other-read',capability:read,target:otherTarget,maxRisk:'low',mode:'automatic'},
+    {id:'first',capability:firstWrite,target,maxRisk:'high',mode:'automatic'},
+    {id:'second',capability:secondWrite,target,maxRisk:'high',mode:'approve'}]};
+  assert.equal(authority.installOwnerAuthorization(root),true);
+  const skill={id:'fixture',version:'v1',enabled:true,provides:capabilities,requiresMcp:[]};
+  assert.equal(kernel.registerWorker({id:'w',revision:'1',lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:2,readOnly:false,bindings:{skills:[{id:skill.id,version:skill.version}],mcp:[]}},{skills:[skill],mcp:[]},0),true);
+  const spec=(key,caps,effectRisk)=>({key,objective:key,acceptance:['verified'],capabilities:caps,dependsOn:[],effectRisk,maxAttempts:2});
+  const run=kernel.trigger('g','once',[spec('combined',capabilities,'possible_write'),spec('other',[read],'read_only')],1),[task,other]=port.listTasks(run.id);
+  const grant=(id,taskId,ruleIds)=>authority.restrictToTask({id,rootId:'root',rootRevision:1,goalId:'g',goalRevision:1,runId:run.id,taskId,ruleIds,maxRisk:'high',validUntil:900,revokedAt:null},2);
+  assert.equal(grant('child',task.id,['read','other-read','first','second']),true);
+  assert.equal(grant('other-child',other.id,['read','other-read']),true);
+  const op=(capability,effect,key,targetId=target)=>({adapterId:'fixture-adapter',capability,target:targetId,argumentDigest:key.repeat(64),risk:effect==='read'?'low':'high',effect,verified:true,systemBoundary:'permitted',reviewPreview:'synthetic fixture'});
+  const readOp=op(read,'read','a'),firstOp=op(firstWrite,'write','b'),secondOp=op(secondWrite,'write','c');
+  const request=(a,operation,key,n,child='child')=>({taskAuthorizationId:child,attemptId:a.id,leaseToken:a.leaseToken,logicalActionKey:key,operation,now:n});
+  const receipt=(a,operation,result,n)=>evidence.recordRead({attemptId:a.id,capability:operation.capability,bindingId:operation.adapterId,bindingVersion:'v1',target:operation.target,argumentDigest:operation.argumentDigest,risk:operation.risk,result,at:n});
+  const a=port.claim(task.id,3,100).attempt;
+  assert.equal(authority.authorize(request(a,readOp,'read',4)).admitted,true);
+  const readId=receipt(a,readOp,'first observed value',4);
+  const otherPriorOp=op(read,'read','d',otherTarget);
+  assert.equal(authority.authorize(request(a,otherPriorOp,'other-target',4)).admitted,true);
+  const restrictedId=receipt(a,otherPriorOp,'different target prior value',4);
+  const first=authority.authorize(request(a,firstOp,'first',5));
+  assert.equal(first.admitted,true);assert.equal(port.settleEffect(first.actionId,a.id,{state:'confirmed',evidenceRef:'real synthetic first receipt'},6),true);
+  const pending=authority.authorize(request(a,secondOp,'second',7));
+  assert.equal(pending.reason,'approval_pending');
+  assert.equal(port.suspendApproval(a.id,a.leaseToken,pending.approvalId,'second only',evidence.completedRefs(a.id),'verified stop',8),true);
+  const outside=port.claim(other.id,9,100).attempt;
+  assert.equal(authority.authorize(request(outside,readOp,'read',10,'other-child')).admitted,true);
+  const outsideId=receipt(outside,readOp,'unrelated task private value',10);
+  assert.ok(outsideId);
+  assert.equal(port.observe(outside.id,outside.leaseToken,'other',11),true);assert.equal(port.confirmStopped(outside.id,'verified stop',12),true);
+  reopen();now=13;
+  const approval=port.approval(pending.approvalId);
+  assert.equal(approval.state,'pending');assert.equal(port.resolveApproval(approval.id,approval.operationKey,true,13),true);
+  assert.equal(port.reconcileApprovals(14),1);
+  const b=port.claim(task.id,15,100).attempt;
+  assert.equal(b.number,2);assert.notEqual(b.id,a.id);
+  assert.equal(authority.authorize(request(b,firstOp,'first',16)).reason,'effect_already_confirmed');
+  const second=authority.authorize(request(b,secondOp,'second',16));
+  assert.equal(second.admitted,true);assert.equal(port.settleEffect(second.actionId,b.id,{state:'confirmed',evidenceRef:'real synthetic second receipt'},17),true);
+  assert.equal(port.observe(b.id,b.leaseToken,'all done',18),true);assert.equal(port.confirmStopped(b.id,'verified stop',19),true);
+  now=20;
+  const facts=evidence.task(task.id,b.id).facts;
+  assert.ok(facts.some(f=>f.ref==='read:'+readId&&/Historical verified read.*observed at 4/.test(f.text)));
+  assert.ok(facts.some(f=>f.ref==='action:'+first.actionId&&/Historical independently confirmed action/.test(f.text)));
+  assert.ok(facts.some(f=>f.ref==='action:'+second.actionId&&f.text==='real synthetic second receipt'));
+  assert.ok(!facts.some(f=>f.ref==='read:'+outsideId));
+  assert.doesNotMatch(JSON.stringify(facts),/unrelated task private value/);
+  const coordinator=new GoalModelCoordinator({model:()=>({pin:{},prompt:async prompt=>{
+    const p=JSON.parse(prompt.slice(prompt.lastIndexOf('\n')+1));
+    assert.ok(capabilities.every(c=>p.facts.some(f=>f.capability===c)));
+    return {stopReason:'stop',toolCalls:0,text:JSON.stringify({criteria:[{index:0,passed:true,refs:p.facts.filter(f=>['read_receipt','action_receipt'].includes(f.kind)).map(f=>f.ref),reason:'read and both distinct receipts'}]})};
+  },stop:async()=>({confirmed:true,evidence:'stopped'})}),candidates:()=>[],evidence:()=>evidence.task(task.id,b.id)});
+  const accepted=await coordinator.verify({claim:{subject:'task',id:task.id,attemptId:b.id},run:port.getRun(run.id),task:port.listTasks(run.id)[0],attempt:b,signal:new AbortController().signal});
+  assert.ok(accepted);
+  // Narrow authorization after the fact: only the allowed previous target remains visible.
+  assert.equal(authority.installOwnerAuthorization({...root,revision:2,rules:root.rules.filter(r=>r.id!=='other-read')}),true);
+  const narrowed=evidence.task(task.id,b.id).facts;
+  assert.ok(narrowed.some(f=>f.ref==='read:'+readId));assert.ok(!narrowed.some(f=>f.ref==='read:'+restrictedId));
+  assert.equal(authority.installOwnerAuthorization({...root,revision:3,revokedAt:21}),true);
+  now=22;
+  const revoked=evidence.task(task.id,b.id).facts;
+  assert.ok(!revoked.some(f=>f.kind==='read_receipt'));
+  assert.ok(revoked.some(f=>f.ref==='action:'+first.actionId));
+  assert.ok(revoked.some(f=>f.ref==='action:'+second.actionId));
+});

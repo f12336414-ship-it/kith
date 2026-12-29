@@ -18,6 +18,7 @@ import {openLegacyAcpProcess} from './acp-process.js';
 import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
 import { AcpToolCallTracker, normalizeAcpPermissionRequest } from './acp-tool-call.js';
 import {assertRequiredMode,buildAcpPromptBlocks,nativeFailureCode} from './acp-session-protocol.js';
+import {NativeProviderUnavailableError} from '../../../contracts/goal-provider-health.js';
 export {buildAcpPromptBlocks} from './acp-session-protocol.js';
 
 export class AcpEngine implements AgentEnginePort {
@@ -235,7 +236,7 @@ export class AcpEngine implements AgentEnginePort {
       await close();
       const stderr=child.diagnostic();
       const nativeCode=child.requiredMode&&nativeFailureCode(stderr);
-      if(nativeCode)throw Error('Native ACP unavailable: '+nativeCode);
+      if(nativeCode)throw new NativeProviderUnavailableError(nativeCode);
       const diagnostic = detail + ' ' + stderr;
       if (/no longer supported for Gemini Code Assist|IneligibleTierError/i.test(diagnostic)) {
         throw new Error('ACP authorization failed (IneligibleTierError).');

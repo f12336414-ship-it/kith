@@ -55,10 +55,10 @@ export class SqliteGoalWorkerRegistry{
     const aux=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_aux_model_slots'").get()?Number(this.db.prepare('SELECT count(*) n FROM goal_aux_model_slots WHERE connection_id=?').get(w.modelPin.connectionId)!.n):0;
     return n+aux<Number(r.capacity);
   }
-  select(t:GoalTaskSnapshot,now:number):GoalWorkerRegistration|null{
+  select(t:GoalTaskSnapshot,now:number,eligible?:readonly {id:string;revision:string}[]):GoalWorkerRegistration|null{
     if(this.occupied()>=this.limits.activeSlots)return null;
     const candidates=this.list().filter(r=>r.state==='eligible'&&r.occupied<r.registration.maxConcurrency).filter(({registration:w})=>
-      (w.lifecycle==='permanent'||w.runId===t.runId&&w.expiresAt!>now)&&(!w.readOnly||t.effectRisk==='read_only')&&
+      (!eligible||eligible.some(e=>e.id===w.id&&e.revision===w.revision))&&(w.lifecycle==='permanent'||w.runId===t.runId&&w.expiresAt!>now)&&(!w.readOnly||t.effectRisk==='read_only')&&
       t.capabilities.every(c=>w.capabilities.available.includes(c))&&this.modelAvailable(w));
     candidates.sort((a,b)=>a.occupied/a.registration.maxConcurrency-b.occupied/b.registration.maxConcurrency||Number(a.registration.lifecycle==='temporary')-Number(b.registration.lifecycle==='temporary')||a.registration.id.localeCompare(b.registration.id));
     return candidates[0]?.registration??null;

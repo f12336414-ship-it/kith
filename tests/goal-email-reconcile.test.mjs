@@ -9,6 +9,7 @@ import {GoalKernel} from '../dist/runtime/goal-kernel.js';
 import {GoalAuthorityService} from '../dist/runtime/goal-authority-service.js';
 import {reduceGoalTask} from '../dist/domain/goals/task-state-machine.js';
 import {bindGoalTool} from '../dist/runtime/goal-tool-boundary.js';
+import {EmailService} from '../dist/adapters/email/email-service.js';
 for(const cancelling of [false,true])test('SMTP lost acknowledgement is reconciled from exact post-send read receipt; never resend blindly'+(cancelling?' after Goal cancellation':''),async t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
   let sends=0,visible=false,sent;
@@ -38,4 +39,56 @@ for(const cancelling of [false,true])test('SMTP lost acknowledgement is reconcil
   assert.equal(store.dueUnknown(now,1).length,0);
   if(cancelling){assert.equal(port.getRun(run.id).state,'cancelled');assert.equal(port.getGoal('g').state,'archived');}
   else assert.equal(port.acceptTask(task.id,attempt.id,'exact verified sent receipt',now+1),true);
+});
+test('read-only reconciliation is fenced again at actual IMAP read, even if authority is restored before connection finishes',async t=>{
+  for(const scenario of ['revoke','stop','revoke_restore','stop_restore'])await t.test(scenario,async x=>{
+    const db=new DatabaseSync(':memory:');x.after(()=>db.close());
+    let entered,release,mailboxLocks=0,searches=0,fetches=0,closed=0;
+    const started=new Promise(r=>{entered=r;});
+    const account={id:'mail',email:'fixture@example.test',label:'fixture',provider:'custom',imapSecure:true,smtpSecure:true,lastVerifiedAt:'2026-01-01',secretKey:'key',imapHost:'fixture',imapPort:993,smtpHost:'fixture',smtpPort:465};
+    const service=new EmailService({get:()=>({emails:[account]})},{get:()=> 'synthetic'},{createImapClient:()=>({
+      connect:()=>{entered();return new Promise(r=>{release=r;});},getMailboxLock:async()=>{mailboxLocks++;return {release(){}};},search:async()=>{searches++;return [1];},
+      fetchOne:async()=>{fetches++;return {source:Buffer.from('fake')};},close(){closed++;},logout:async()=>{},mailbox:false
+    }),parseRawEmail:async()=>assert.fail('revoked request must never fetch/parse')});
+    const entry=new GoalEmailPool(()=>[account],()=> 'synthetic',service).snapshot()[0],send=entry.tools.find(t=>t.name.startsWith('email_send_'));
+    const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),authority=new GoalAuthorityService(port);
+    kernel.createGoal({id:'g',kind:'once',title:'send',objective:'send exact message',acceptance:['receipt'],constraints:[],authorizationRef:'root',triggerSpec:null});
+    const classified=send.classify({to:'receiver@example.test',subject:'fixture',text:'body'}),op=classified.operation;
+    const root={id:'root',goalId:'g',goalRevision:1,revision:1,validFrom:0,validUntil:1000000,revokedAt:null,rules:[{id:'send',capability:'email.send',target:op.target,maxRisk:'high',mode:'automatic'}]};
+    assert.equal(authority.installOwnerAuthorization(root),true);
+    kernel.registerWorker({id:'w',revision:'1',lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:1,readOnly:false,bindings:{skills:[],mcp:[send.binding]}},{skills:[],mcp:[entry.manifest]},0);
+    const run=kernel.trigger('g','once',[{key:'send',objective:'send once',acceptance:['proof'],capabilities:['email.send'],dependsOn:[],effectRisk:'possible_write',maxAttempts:2}],1),task=port.listTasks(run.id)[0];
+    assert.equal(authority.restrictToTask({id:'child',rootId:'root',rootRevision:1,goalId:'g',goalRevision:1,runId:run.id,taskId:task.id,ruleIds:['send'],maxRisk:'high',validUntil:900000,revokedAt:null},2),true);
+    const attempt=port.claim(task.id,3,100).attempt;
+    const disposition=authority.authorize({taskAuthorizationId:'child',attemptId:attempt.id,leaseToken:attempt.leaseToken,logicalActionKey:classified.logicalActionKey,operation:op,now:4});
+    assert.equal(disposition.admitted,true);port.interrupt(attempt.id,attempt.leaseToken,5);port.confirmStopped(attempt.id,'transport stopped',6);
+    let now=8;
+    const store=new SqliteGoalActionReconciliation(db,(act,proof,n)=>port.settleReconciliation(act,proof,n)),reconciler=new GoalActionReconciler(store,act=>port.unknownActionScope(act,now)?send:null,()=>now);
+    const flight=reconciler.run();assert.equal(reconciler.run(),flight);
+    await started;now=9;
+    if(scenario.startsWith('revoke')){
+      assert.equal(authority.installOwnerAuthorization({...root,revision:2,revokedAt:now}),true);
+      if(scenario.endsWith('restore'))assert.equal(authority.installOwnerAuthorization({...root,revision:3}),true);
+    }else{
+      port.emergencyStop(true,now);
+      if(scenario.endsWith('restore')){port.emergencyStop(false,now);assert.equal(port.controlRun(run.id,'running',port.getRun(run.id).controlRevision,now),true);}
+    }
+    release();await flight;
+    assert.equal(mailboxLocks,0);assert.equal(searches,0);assert.equal(fetches,0);assert.ok(closed>0);
+    assert.equal(db.prepare('SELECT state FROM goal_action_intents WHERE id=?').get(disposition.actionId).state,'unknown');
+    assert.equal(port.listTasks(run.id)[0].blocker,'effect_unverified');
+    await reconciler.close();
+  });
+});
+test('IMAP command fences reject an ordinary read/list/monitor after delayed connection',async t=>{
+  for(const operation of ['listMessages','readMessage','pollInbox'])await t.test(operation,async()=>{
+    let enter,release,allowed=true,mailboxLocks=0;
+    const started=new Promise(r=>{enter=r;}),account={id:'mail',email:'fixture@example.test',label:'fixture',provider:'custom',imapSecure:true,lastVerifiedAt:'2026-01-01',secretKey:'key'};
+    const service=new EmailService({get:()=>({emails:[account]})},{get:()=> 'synthetic'},{createImapClient:()=>({
+      connect:()=>{enter();return new Promise(r=>{release=r;});},getMailboxLock:async()=>{mailboxLocks++;throw Error('Unexpected IMAP access');},close(){},logout:async()=>{}
+    })});
+    const guard={signal:AbortSignal.timeout(1000),confirm:()=>allowed},flight=operation==='pollInbox'?service.pollInbox('mail',undefined,guard):service[operation]({account:'mail',uid:1},guard);
+    await started;allowed=false;release();
+    await assert.rejects(flight,/scope ended/);assert.equal(mailboxLocks,0);
+  });
 });

@@ -15,13 +15,13 @@ const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 test('real MCP write requires exact reviewed target, host action ID and independent receipt; reconcile never repeats write',async t=>{
   const root=mkdtempSync(join(tmpdir(),'kith-mcp-write-'));mkdirSync(join(root,'config'));
   const target='account:fixture-csdn',receipts=new Map(),trace=[];
-  let writes=0,reads=0,unavailable=false,wrong=false,credential='fixture';
+  let writes=0,reads=0,unavailable=false,wrong=false,credential='fixture',delayList;
   const write={name:'publish',inputSchema:{type:'object',properties:{account:{type:'string',maxLength:128},text:{type:'string',maxLength:10000},actionId:{type:'string',maxLength:128}},required:['account','text','actionId'],additionalProperties:false}};
   const verify={name:'verify_publish',inputSchema:{type:'object',properties:{actionId:{type:'string',maxLength:128},target:{type:'string',maxLength:128},argumentDigest:{type:'string',maxLength:64}},required:['actionId','target','argumentDigest'],additionalProperties:false}};
   const srv=http.createServer(async(req,res)=>{
     if(req.headers.authorization!==credential){res.writeHead(401).end();return;}
     const mcp=new Server({name:'fixture-write',version:'1'},{capabilities:{tools:{}}});
-    mcp.setRequestHandler(ListToolsRequestSchema,async()=>({tools:[write,verify]}));
+    mcp.setRequestHandler(ListToolsRequestSchema,async()=>{if(delayList)await delayList();return {tools:[write,verify]};});
     mcp.setRequestHandler(CallToolRequestSchema,async req=>{
       const x=req.params.arguments;trace.push(req.params.name);
       if(req.params.name==='publish'){
@@ -65,10 +65,17 @@ test('real MCP write requires exact reviewed target, host action ID and independ
   assert.equal((await model.invoke({...args,text:'second synthetic post'},signal)).status,'unknown');assert.equal(settled.state,'unknown');assert.equal(writes,2);
   const operation=tool.classify({...args,text:'second synthetic post'}).operation;
   unavailable=false;wrong=true;
-  assert.equal((await tool.reconcileEffect(operation,'action-002',signal)).state,'unknown');assert.equal(writes,2);
+  assert.equal((await tool.reconcileEffect(operation,'action-002',signal,()=>true)).state,'unknown');assert.equal(writes,2);
   wrong=false;
-  assert.equal((await tool.reconcileEffect(operation,'action-002',signal)).state,'confirmed');assert.equal(writes,2);
-  assert.equal((await tool.reconcileEffect({...operation,argumentDigest:'0'.repeat(64)},'action-002',signal)).state,'unknown');assert.equal(writes,2);assert.ok(reads>=5);
+  assert.equal((await tool.reconcileEffect(operation,'action-002',signal,()=>true)).state,'confirmed');assert.equal(writes,2);
+  assert.equal((await tool.reconcileEffect({...operation,argumentDigest:'0'.repeat(64)},'action-002',signal,()=>true)).state,'unknown');assert.equal(writes,2);assert.ok(reads>=5);
+  let release,entered,allowed=true;
+  const waiting=new Promise(r=>{entered=r;}),before=reads;
+  delayList=()=>{entered();return new Promise(r=>{release=r;});};
+  const pending=tool.reconcileEffect(operation,'action-002',signal,()=>allowed);
+  await waiting;allowed=false;release();
+  assert.equal((await pending).state,'unknown');assert.equal(reads,before,'revocation while reloading metadata must prevent the verifier tool call');assert.equal(writes,2);
+  delayList=undefined;
   writeFileSync(join(root,'config','goal-mcp.json'),JSON.stringify({writeTools:[]}));
   await assert.rejects(tool.call(args,signal,()=>true,{...context,actionId:'action-003'}));assert.equal(writes,2);
   await pool.refresh();assert.equal(pool.snapshot().length,0);

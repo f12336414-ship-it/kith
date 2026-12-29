@@ -10,7 +10,7 @@ const has=(db:DatabaseSync,t:string)=>!!db.prepare("SELECT 1 FROM sqlite_master 
 export const LEGACY_SOURCES_SCHEMA=`
 CREATE TABLE goal_legacy_external_sources(kind TEXT NOT NULL,source_key TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(kind,source_key));
 CREATE TABLE goal_legacy_source_issues(kind TEXT NOT NULL,source_key TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(kind,source_key));
-CREATE TABLE goal_legacy_task_effect_keys(task_id TEXT PRIMARY KEY,scope_id TEXT,task_key TEXT,source_month TEXT,possible_write INTEGER NOT NULL);
+CREATE TABLE goal_legacy_task_effect_keys(task_id TEXT PRIMARY KEY,scope_id TEXT,task_key TEXT,source_month TEXT,possible_write INTEGER NOT NULL,original_state TEXT,side_effect INTEGER,effect_started INTEGER);
 `;
 function issue(db:DatabaseSync,kind:string,key:string,reason:string){
   db.prepare('INSERT OR IGNORE INTO goal_legacy_source_issues VALUES(?,?,?)').run(kind,key,reason);
@@ -81,7 +81,8 @@ export async function readArchivedHistory(db:DatabaseSync,hot:DatabaseSync,works
       for(const table of ['messages','tasks'] as const)for(const r of cold.prepare('SELECT * FROM '+table+' ORDER BY rowid').iterate()){
         const id=String(r.id),inHot=(table==='messages'?hotMessage:hotTask)?.get(id);
         if(inHot){
-          const fields=table==='messages'?['scope_id','role','content','artifact_path','created_at']:['scope_id','status','idempotency_key','receipt_json'];
+          const fields=table==='messages'?['scope_id','session_id','role','content','artifact_path','created_at']:
+            ['scope_id','status','idempotency_key','receipt_json','side_effect','effect_started','payload_json','checkpoint_json','resource_keys_json','kind','queue_profile','title','created_at','updated_at'];
           if(fields.some(k=>(inHot[k]??null)!==(r[k]??null)))issue(db,table,id,'hot_and_archive_disagree');
           continue;
         }
@@ -98,9 +99,11 @@ export async function readArchivedHistory(db:DatabaseSync,hot:DatabaseSync,works
   }
 }
 export function recordLegacyTaskKey(db:DatabaseSync,row:Row,month:string|null){
-  if(row.status!=='done')return;
   const possibleWrite=Number(row.side_effect)===1||Number(row.effect_started)===1;
-  db.prepare('INSERT INTO goal_legacy_task_effect_keys VALUES(?,?,?,?,?)').run(String(row.id),typeof row.scope_id==='string'?row.scope_id:null,typeof row.idempotency_key==='string'?row.idempotency_key:null,month,possibleWrite?1:0);
+  // A failed, cancelled or interrupted Task does not prove its possible external effect never occurred.
+  if(row.status!=='done'&&!possibleWrite)return;
+  const flag=(value:unknown)=>value===0||value===1?value:null;
+  db.prepare('INSERT INTO goal_legacy_task_effect_keys VALUES(?,?,?,?,?,?,?,?)').run(String(row.id),typeof row.scope_id==='string'?row.scope_id:null,typeof row.idempotency_key==='string'?row.idempotency_key:null,month,possibleWrite?1:0,typeof row.status==='string'?row.status:null,flag(row.side_effect),flag(row.effect_started));
 }
 export function checkExternalHistory(candidate:DatabaseSync,workspace:string){
   const root=realpathSync(workspace),expected=candidate.prepare('SELECT * FROM goal_legacy_external_sources ORDER BY kind,source_key').all();

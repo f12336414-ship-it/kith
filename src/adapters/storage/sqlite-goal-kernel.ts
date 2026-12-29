@@ -1,6 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {GoalRuntimePort} from '../../contracts/goal-runtime-port.js';
-import type {GoalDefinition,GoalTaskReducer,GoalTaskSpec} from '../../contracts/goal-runtime-types.js';
+import {operationInGoalScope,ruleInGoalScope,type GoalDefinition,type GoalTaskReducer,type GoalTaskSpec} from '../../contracts/goal-runtime-types.js';
 import type {GoalWorkerRegistration} from '../../contracts/goal-capability-types.js';
 import type {GoalAuthorization,GoalEffectProof,GoalOperationRequest,TaskAuthorization} from '../../contracts/goal-authority-types.js';
 import {GOAL_SCHEMA} from './sqlite-goal-schema.js';
@@ -103,7 +103,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   waitCapability(id:string,n:number){return this.tx(()=>{const t=getTask(this.db,id);if(!t||t.state!=='ready')return false;
     this.transitions.apply(t,{type:'capability_blocked'},n);return true;});}
   executionScopeValid(id:string,n:number){const t=getTask(this.db,id);return !!t&&this.authority.scopeValid(t,n);}
-  claim(id:string,n:number,m:number){return this.tx(()=>this.isStopped()?null:this.execution.claim(id,n,m));}
+  claim(id:string,n:number,m:number,eligible?:readonly {id:string;revision:string}[]){return this.tx(()=>this.isStopped()?null:this.execution.claim(id,n,m,eligible));}
   extendBudget(scope:GoalBudgetScope,expected:number,policy:GoalBudgetPolicy,now:number){
     return this.tx(()=>{
       if(!this.budgets.extendInTransaction(scope,expected,policy))return false;
@@ -139,9 +139,9 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   rejectTask(t:string,a:string,e:string,n:number){return this.tx(()=>this.execution.accept(t,a,e,n,true));}
   unknownActionScope(a:GoalUnknownAction,now:number){
     const t=this.db.prepare('SELECT run_id FROM goal_tasks WHERE id=?').get(a.taskId),r=t?getRun(this.db,String(t.run_id)):null,root=r?.definition.authorizationRef?this.root(r.definition.authorizationRef):null;
-    if(this.isStopped()||!r||!['running','cancelling'].includes(r.mode)||!root||root.revokedAt!==null||root.goalRevision!==r.goalRevision||root.validFrom>now||root.validUntil<=now)return false;
+    if(this.isStopped()||!r||!operationInGoalScope(r.definition,a.operation)||!['running','cancelling'].includes(r.mode)||!root||root.revokedAt!==null||root.goalRevision!==r.goalRevision||root.validFrom>now||root.validUntil<=now)return false;
     const matches=root.rules.filter(rule=>goalRuleMatches(rule,a.operation)),risks=['low','medium','high','critical'];
-    return !matches.some(rule=>rule.mode==='deny')&&matches.some(rule=>risks.indexOf(rule.maxRisk)>=risks.indexOf(a.operation.risk));
+    return !matches.some(rule=>rule.mode==='deny')&&matches.some(rule=>ruleInGoalScope(r.definition,rule)&&risks.indexOf(rule.maxRisk)>=risks.indexOf(a.operation.risk));
   }
   settleReconciliation(a:GoalUnknownAction,proof:GoalEffectProof,n:number){
     return this.tx(()=>{if(!this.unknownActionScope(a,n)||!this.authority.settleEffect(a.id,a.attemptId,proof,n))return false;

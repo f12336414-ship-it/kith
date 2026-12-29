@@ -305,6 +305,8 @@ test('EmailService supports multiple accounts, search, read truncation, send val
       () => svc.sendEmail({ to: ['bad\r\n@example.com'], subject: 'Hi', text: 'Body' }),
       /Invalid email address/
     );
+    await assert.rejects(()=>svc.sendEmail({account:'公司163',to:['bob@example.com'],subject:'guarded',text:'fixture'},{signal:AbortSignal.timeout(1000),confirm:()=>false}),/scope ended before dispatch/);
+    assert.equal(calls.sent.length,0);
     const sent = await svc.sendEmail({
       account: '公司163',
       to: ['bob@example.com'],

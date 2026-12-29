@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {SqliteGoalProviderHealth} from '../dist/adapters/storage/sqlite-goal-provider-health.js';
-import {nativeProviderBlocker} from '../dist/contracts/goal-provider-health.js';
+import {NativeProviderUnavailableError,nativeProviderBlocker} from '../dist/contracts/goal-provider-health.js';
 import {SqliteGoalKernel} from '../dist/adapters/storage/sqlite-goal-kernel.js';
 import {GoalKernel} from '../dist/runtime/goal-kernel.js';
 import {reduceGoalTask} from '../dist/domain/goals/task-state-machine.js';
@@ -11,7 +11,8 @@ const pin={connectionId:'fixture',version:1,name:'fixture',model:'fixed-test',so
 test('native namespace failure is environment health, durable cooldown and no implicit API substitution',t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
   const h=new SqliteGoalProviderHealth(db);
-  assert.equal(nativeProviderBlocker(Error('Native ACP unavailable: inner_namespace_unavailable')),'inner_namespace_unavailable');
+  assert.equal(nativeProviderBlocker(new NativeProviderUnavailableError('inner_namespace_unavailable')),'inner_namespace_unavailable');
+  assert.equal(nativeProviderBlocker(Error('Native ACP unavailable: inner_namespace_unavailable')),null);
   assert.equal(nativeProviderBlocker(Error('raw stdout Native ACP unavailable: inner_namespace_unavailable')),null);
   assert.equal(nativeProviderBlocker(Error('Native ACP unavailable: arbitrary')),null);
   h.block(profile,'inner_namespace_unavailable',10);
@@ -31,11 +32,22 @@ test('known native environment failure releases proven stopped Attempt without c
   const run=kernel.trigger('g','once',[{key:'one',objective:'test',acceptance:['proof'],capabilities:['goal.compute'],dependsOn:[],effectRisk:'read_only',maxAttempts:1}],1),task=port.listTasks(run.id)[0],claim=port.claim(task.id,2,100);
   assert.ok(claim);
   let layer,stopped=false;
-  const provider={pin,prompt:async()=>{throw Error('Native ACP unavailable: inner_namespace_unavailable');},stop:async()=>{stopped=true;return {confirmed:true,evidence:'synthetic physical proof'};}};
+  const provider={pin,prompt:async()=>{throw new NativeProviderUnavailableError('inner_namespace_unavailable');},stop:async()=>{stopped=true;return {confirmed:true,evidence:'synthetic physical proof'};}};
   const supervisor=new GoalExecutionSupervisor({port,now:()=>3,incident:e=>{layer=e.layer;},providerUnavailable:(_c,reason)=>health.block(profile,reason,3),prepare:async()=>({provider,tools:[],inputContext:'',stop:provider.stop,recordTurn:()=>{}})});
   await supervisor.execute(claim,new AbortController().signal);
   assert.equal(layer,'environment');assert.equal(stopped,true);assert.equal(health.available(profile,4),false);
   assert.equal(port.listTasks(run.id)[0].failedAttempts,0);assert.equal(port.waitProvider(task.id,4),true);assert.equal(port.listTasks(run.id)[0].blocker,'provider');
   assert.equal(port.claim(task.id,5,100),null);
   health.clear(profile);assert.equal(port.restoreProvider(task.id,6),true);assert.ok(port.claim(task.id,7,100));
+});
+
+test('only a trusted pre-prompt reservation release charges zero; unknown usage remains conservatively reserved',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const k=new SqliteGoalKernel(db,reduceGoalTask),scope={goalId:'g',revision:1,key:'run'};
+  assert.ok(k.budgets.reserve(scope,'known-unstarted','planner',1,1000,1));
+  assert.ok(k.budgets.reserve(scope,'actual-unknown','worker',8,2000,1));
+  assert.ok(k.budgets.releaseUnstarted('known-unstarted'));
+  assert.equal(k.budgets.releaseUnstarted('known-unstarted'),false);
+  const usage=k.budgets.usage(scope);
+  assert.equal(usage.chargedSteps,8);assert.equal(usage.chargedGeneratedTokens,2000);assert.equal(usage.unknownUsage,1);
 });

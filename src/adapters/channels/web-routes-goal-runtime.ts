@@ -19,7 +19,7 @@ interface Options{
   pendingApprovals():readonly GoalApproval[];resolveApproval(id:string,key:string,approved:boolean,now:number):boolean;
   discovery?(goalId:string,revision:number):readonly GoalDiscoveryRecord[];
   capabilityGaps?(goal:GoalDefinition,revision:number):readonly {capability:string;reason:string;candidates:readonly string[]}[];
-  legacyHistory?(id:string):unknown;legacyReview?(id:string,revision:number):Promise<boolean>;
+  legacyHistory?(id:string,workMessagesBefore?:number):unknown;legacyReview?(id:string,revision:number):Promise<boolean>;
   memorySearch?(query:string,signal:AbortSignal):Promise<unknown>;
   memoryMutate?(action:'correct'|'forget',id:string,revision:number,operationId:string,value?:string):Promise<{state:string;reason:string}>;
   recentIncidents?():readonly (GoalIncident&{diagnostic?:GoalDiagnosticRecord|null;issueDraft?:unknown})[];
@@ -57,7 +57,9 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
       ctx.res.writeHead(200,{'Content-Type':'image/jpeg','Content-Length':data.byteLength,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}).end(data);return true;}
     const legacy=/^\/api\/goal-runtime\/legacy-history\/([^/]+)$/.exec(p);
     if(ctx.method==='GET'&&legacy&&d.legacyHistory){
-      const data=d.legacyHistory(decodeURIComponent(legacy[1]));
+      const cursor=ctx.url.searchParams.get('before'),before=cursor===null?undefined:Number(cursor);
+      if(before!==undefined&&(!Number.isSafeInteger(before)||before<1))throw new HttpError(400,'历史对话游标无效');
+      const data=d.legacyHistory(decodeURIComponent(legacy[1]),before);
       if(!data)throw new HttpError(404,'旧目标记录不存在');
       ctx.sendJson(200,data);return true;
     }

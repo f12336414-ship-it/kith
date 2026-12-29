@@ -43,7 +43,7 @@ import {GoalMainChat} from '../runtime/goal-main-chat.js';
 import {SqliteGoalEvidence} from '../adapters/storage/sqlite-goal-evidence.js';
 import {reduceGoalTask} from '../domain/goals/task-state-machine.js';
 import {goalCapabilityGaps} from '../domain/goals/goal-capability-gap.js';
-import type {GoalDefinition} from '../contracts/goal-runtime-types.js';
+import {operationInGoalScope,ruleInGoalScope,scopeGoalForTrigger,type GoalDefinition} from '../contracts/goal-runtime-types.js';
 import {materializeWorkerCapabilities} from '../domain/goals/worker-capabilities.js';
 import {createGoalWorkerCatalog,fingerprint,skillProfileKey,type ReviewedGoalBlueprint} from './goal-worker-catalog.js';
 import {GoalKernel} from '../runtime/goal-kernel.js';
@@ -81,7 +81,7 @@ export function createGoalRuntimeHost(o:Options){
   let db:ReturnType<typeof openGoalDatabase>|undefined;
   try{
     db=openGoalDatabase(path.join(o.workspace,'kith.db'));
-    const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),authority=new GoalAuthorityService(port),store=new SqliteGoalScheduling(db),resources=new SqliteGoalResources(db),evidence=new SqliteGoalEvidence(db,redactSecrets);
+    const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),authority=new GoalAuthorityService(port),store=new SqliteGoalScheduling(db),resources=new SqliteGoalResources(db),evidence=new SqliteGoalEvidence(db,redactSecrets,o.now??Date.now);
     const eventInbox=new SqliteGoalEventInbox(db,redactSecrets);
     const incidents=new SqliteGoalIncidents(db,redactSecrets,canMoveIncident),skills=new SqliteGoalSkills(db,decideGoalSkill),pool=new GoalSkillPool(o.workspace);
     const harnessVersion=fingerprint(['goal-harness-v1',...['../runtime/goal-execution-supervisor.js','../runtime/goal-skill-evaluator.js','../runtime/goal-model-coordinator.js','../runtime/goal-tool-boundary.js','./goal-worker-catalog.js','./goal-skill-evaluation-wiring.js'].map(file=>fs.readFileSync(new URL(file,import.meta.url),'utf8'))]);
@@ -139,7 +139,7 @@ export function createGoalRuntimeHost(o:Options){
           if(scope)port.budgets.settle(id,result);
           return result;
         }catch(e){const reason=config.executionKind==='native-codex'?nativeProviderBlocker(e):null;
-          if(reason)providerHealth.block(config,reason,now());
+          if(reason){providerHealth.block(config,reason,now());if(scope)port.budgets.releaseUnstarted(id);}
           throw e;}
       },stop};
       return handle;
@@ -168,7 +168,7 @@ export function createGoalRuntimeHost(o:Options){
         const root=run.definition.authorizationRef?port.root(run.definition.authorizationRef):null;
         if(!root)throw Error('Owner authorization unavailable');
         grantId=fingerprint([root.id,root.revision,task.id]);
-        const rules=root.rules.filter(r=>task.capabilities.includes(r.capability)&&r.mode!=='deny');
+        const rules=root.rules.filter(r=>task.capabilities.includes(r.capability)&&r.mode!=='deny'&&ruleInGoalScope(run.definition,r));
         if(!authority.restrictToTask({id:grantId,rootId:root.id,rootRevision:root.revision,goalId:root.goalId,goalRevision:root.goalRevision,runId:run.id,taskId:task.id,ruleIds:rules.map(r=>r.id),maxRisk:'critical',validUntil:root.validUntil,revokedAt:null},now()))throw Error('Task authority narrowing failed');
       }
       const resource=resources.reserveApi(attempt,now());
@@ -229,7 +229,7 @@ export function createGoalRuntimeHost(o:Options){
       const wrapped:GoalProviderSession={pin:provider.pin,stop,prompt:async(text,tools,limits,signal)=>{
         const budget=port.budgets.usage(scope);
         if(!budget)throw Error('Worker budget reservation missing');
-        const result=await provider.prompt(text,tools,limits,AbortSignal.any([signal,AbortSignal.timeout(Math.min(120000,Math.max(1,budget.startedAt+budget.policy.maxWallMs-now())))]));
+        const result=await provider.prompt(text,tools,limits,AbortSignal.any([signal,AbortSignal.timeout(Math.min(120000,Math.max(1,budget.startedAt+budget.policy.maxWallMs-now())))] )).catch(e=>{if(worker.executionKind==='native-codex'&&nativeProviderBlocker(e))port.budgets.releaseUnstarted(attempt.id);throw e;});
         if(worker.executionKind==='native-codex')providerHealth.clear({pin:worker.modelPin!,executionKind:worker.executionKind,executionImageId:worker.executionImageId});
         port.budgets.settle(attempt.id,result);
         return result;
@@ -257,18 +257,18 @@ export function createGoalRuntimeHost(o:Options){
       },fenceDeadOwners:()=>{void diagnostics.kick(lowPriority()&&!discovery.busy());sweep();
         port.applySchedules(now());
         if(now()>=refreshAt){refreshAt=now()+10000;refresh();}
-        for(const a of resources.deadRunning())port.interrupt(a.id,a.leaseToken,now());},ensureWorker,stopped:()=>port.isStopped(),now,intervalMs:o.intervalMs,onError:o.onError});
-    function eventScoped(goalId:string,revision:number,target:string){
+        for(const a of resources.deadRunning())port.interrupt(a.id,a.leaseToken,now());},ensureWorker,eligibleWorkers:catalog.eligibleWorkers,stopped:()=>port.isStopped(),now,intervalMs:o.intervalMs,onError:o.onError});
+    function eventScoped(goalId:string,revision:number,target:string,triggerId:string){
       const g=port.getGoal(goalId),r=g?.definition.authorizationRef?port.root(g.definition.authorizationRef):null;
-      return !!g&&g.state==='active'&&g.revision===revision&&!!r&&r.goalRevision===revision&&r.revokedAt===null&&r.validFrom<=now()&&r.validUntil>now()&&r.rules.some(x=>x.capability==='email.read'&&x.target===target&&['automatic','notify'].includes(x.mode)&&['medium','high','critical'].includes(x.maxRisk))&&!r.rules.some(x=>x.capability==='email.read'&&x.target===target&&x.mode==='deny');
+      return !!g&&g.state==='active'&&g.revision===revision&&operationInGoalScope(scopeGoalForTrigger(g.definition,triggerId),{adapterId:'email-event',capability:'email.read',target,argumentDigest:'',risk:'medium',effect:'read',verified:true,systemBoundary:'permitted'})&&!!r&&r.goalRevision===revision&&r.revokedAt===null&&r.validFrom<=now()&&r.validUntil>now()&&r.rules.some(x=>x.capability==='email.read'&&x.target===target&&['automatic','notify'].includes(x.mode)&&['medium','high','critical'].includes(x.maxRisk))&&!r.rules.some(x=>x.capability==='email.read'&&x.target===target&&x.mode==='deny');
     }
     const events=new GoalEventPoller(eventInbox,o.emailPool??(()=>[]),(s)=>{
       if(port.isStopped())return [];
-      return port.listGoals().flatMap(g=>eventScoped(g.definition.id,g.revision,s.target)?(g.definition.triggerSpec??[]).filter(t=>t.kind==='event'&&t.eventType==='email.received'&&t.sourceId===s.sourceId).map(t=>({goalId:g.definition.id,goalRevision:g.revision,triggerId:t.id})):[]);
+      return port.listGoals().flatMap(g=>(g.definition.triggerSpec??[]).filter(t=>t.kind==='event'&&t.eventType==='email.received'&&t.sourceId===s.sourceId&&eventScoped(g.definition.id,g.revision,s.target,t.id)).map(t=>({goalId:g.definition.id,goalRevision:g.revision,triggerId:t.id,authorizationRevision:g.definition.authorizationRef?port.root(g.definition.authorizationRef)?.revision:undefined})));
     },delivery=>{
       const g=port.getGoal(delivery.goalId),source=o.emailPool?.().find(s=>s.sourceId===delivery.event.sourceId);
       if(!g||g.revision!==delivery.goalRevision||g.state==='completed'||g.state==='archived')return 'skip';
-      if(!source||port.isStopped()||!eventScoped(g.definition.id,g.revision,source.target))return 'wait';
+      if(!source||port.isStopped()||!eventScoped(g.definition.id,g.revision,source.target,delivery.triggerId))return 'wait';
       return port.enqueue(delivery.goalId,delivery.key,delivery.triggerId,delivery.event.at)?'dispatched':'wait';
     },now);
     const capabilityGaps=(g:GoalDefinition,revision:number)=>goalCapabilityGaps(g,revision,knownCapabilities(),skills.versions(),(o.mcpPool?.()??[]).map(e=>e.manifest),g.authorizationRef?port.root(g.authorizationRef):null,now());

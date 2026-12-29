@@ -10,7 +10,7 @@ import type {GoalManagedAdapterTool} from '../contracts/goal-execution-provider.
 import type {CapabilityCatalogSnapshot,GoalWorkerRegistrationInput,WorkerBindingSpec,GoalWorkerRegistration} from '../contracts/goal-capability-types.js';
 import type {GoalExecutionKind} from '../contracts/goal-native-provider.js';
 import type {ModelPin} from '../contracts/model-types.js';
-import type {GoalDefinition,GoalTaskSnapshot} from '../contracts/goal-runtime-types.js';
+import {capabilityInGoalScope,ruleInGoalScope,type GoalDefinition,type GoalTaskSnapshot} from '../contracts/goal-runtime-types.js';
 import {materializeWorkerCapabilities,proposeWorkerBindings} from '../domain/goals/worker-capabilities.js';
 export interface ReviewedGoalBlueprint{
   id:string;title:string;role:string;readOnly:boolean;bindings:GoalWorkerRegistrationInput['bindings'];catalog:CapabilityCatalogSnapshot;
@@ -40,7 +40,7 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
         current=[];return false;
       }
       const capacity=o.modelCapacity?.()??{revision:config.catalogRevision,connections:[{connectionId:config.pin.connectionId,connectionVersion:config.pin.version,capacity:config.capacity}]};
-      if(!port.syncModelCapacity(capacity.revision,capacity.connections))return false;
+      if(!port.syncModelCapacity(capacity.revision,capacity.connections)){current=[];return false;}
       const entries=pool.scan();
       for(const e of entries)skills.register(e.manifest,now(),e.reviewed);
       const mcp=o.mcpPool?.()??[];
@@ -82,8 +82,8 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
     function scoped(g:GoalDefinition,revision:number,b:ReviewedGoalBlueprint){
       const available=materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available;
       const root=g.authorizationRef?port.root(g.authorizationRef):null;
-      const rules=root&&root.goalId===g.id&&root.goalRevision===revision&&root.revokedAt===null&&root.validUntil>now()&&root.validFrom<=now()?root.rules.filter(r=>r.mode!=='deny'):[];
-      return available.filter(c=>c==='goal.compute'||c.startsWith('goal.compute.')||rules.some(r=>r.capability===c&&b.tools.some(t=>b.bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version))));
+      const rules=root&&root.goalId===g.id&&root.goalRevision===revision&&root.revokedAt===null&&root.validUntil>now()&&root.validFrom<=now()?root.rules.filter(r=>r.mode!=='deny'&&ruleInGoalScope(g,r)):[];
+      return available.filter(c=>capabilityInGoalScope(g,c)&&(c==='goal.compute'||c.startsWith('goal.compute.')||rules.some(r=>r.capability===c&&b.tools.some(t=>b.bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version)&&(t.acceptsTarget?t.acceptsTarget(r):b.catalog.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version&&m.tools.some(t=>t.provides.includes(c))))))));
     }
     function poolCatalog():CapabilityCatalogSnapshot{
       const skills=new Map(current.flatMap(b=>b.catalog.skills).map(s=>[s.id+':'+s.version,s])),mcp=new Map(current.flatMap(b=>b.catalog.mcp).map(m=>[m.id+':'+m.version,m]));
@@ -99,6 +99,15 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       return {id:'composite:'+fingerprint(bindings).slice(0,24),title:'按需能力组合',role:'临时协作执行',readOnly,bindings,catalog:{skills:selectedSkills,mcp:selectedMcp},tools,procedures};
     }
     function resolveWorker(w:GoalWorkerRegistration){
+      // Candidate and local Skill files/pins can change between catalog refreshes. Do not admit an old binding.
+      const managed=w.capabilities.bindings.skills.filter(s=>current.some(b=>b.id==='skill:'+s.id&&b.bindings.skills.some(x=>x.id===s.id&&x.version===s.version)));
+      if(managed.length){
+        const config=modelConfig(),profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId),entries=pool.scan(),mcp=(o.mcpPool?.()??[]).map(m=>m.manifest);
+        for(const s of managed){
+          const e=entries.find(e=>e.manifest.id===s.id&&e.manifest.version===s.version);
+          if(!e||!skills.usable(s.id,s.version,profile)||e.staged&&(!d.harnessVersion||!stagedSkillReviewAccepted(stagedSkillReviewFingerprint(e,profile,d.harnessVersion,mcp),skills.profile(s.id,s.version,profile))))return null;
+        }
+      }
       const direct=current.find(b=>fingerprint(b.bindings)===fingerprint(w.capabilities.bindings)&&b.readOnly===w.readOnly);
       if(direct)return materializeWorkerCapabilities(direct.bindings,direct.catalog.skills,direct.catalog.mcp).unavailable.length?null:direct;
       if(w.lifecycle!=='temporary')return null;
@@ -118,6 +127,17 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       if(union.length)choices.push({readOnly:choices.every(b=>b.readOnly),capabilities:union});
       return choices;
     }
+    function eligibleWorkers(runId:string,taskId:string){
+      const run=port.getRun(runId),t=port.listTasks(runId).find(t=>t.id===taskId);
+      if(!run||!t||run.mode!=='running'||port.isStopped())return [];
+      const config=modelConfig();
+      return port.workers().flatMap(({registration:w,state})=>{
+        if(state!=='eligible'||w.lifecycle==='temporary'&&(w.runId!==runId||w.expiresAt!<=now())||w.modelPin?.connectionId!==config.pin.connectionId||w.modelPin.version!==config.pin.version||w.modelPin.model!==config.pin.model||w.executionImageId!==config.executionImageId||w.executionKind!==config.executionKind||w.readOnly&&t.effectRisk!=='read_only')return [];
+        const b=resolveWorker(w);
+        if(!b||!t.capabilities.every(c=>w.capabilities.available.includes(c)&&scoped(run.definition,run.goalRevision,b).includes(c)))return [];
+        return [{id:w.id,revision:w.revision}];
+      });
+    }
     function ensureWorker(runId:string,taskId:string){
       const run=port.getRun(runId),t=port.listTasks(runId).find(t=>t.id===taskId);
       if(!run||!t||run.mode!=='running'||port.isStopped())return false;
@@ -126,10 +146,9 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       if(run.definition.authorizationRef){const r=port.root(run.definition.authorizationRef);if(!r||r.revokedAt!==null||r.validUntil<=now()||r.goalRevision!==run.goalRevision)return true;}
       const config=modelConfig(),b=choose(run.definition,run.goalRevision,t);
       if(!b)return false;
-      if(port.workers().some(({registration:w,state})=>state==='eligible'&&(w.lifecycle==='permanent'||w.runId===runId&&w.expiresAt!>now())&&w.modelPin?.connectionId===config.pin.connectionId&&w.modelPin.version===config.pin.version&&w.executionImageId===config.executionImageId&&w.executionKind===config.executionKind&&
-        (!w.readOnly||t.effectRisk==='read_only')&&t.capabilities.every(c=>w.capabilities.available.includes(c))&&!!resolveWorker(w)))return true;
+      if(eligibleWorkers(runId,taskId).length)return true;
       return kernel.registerWorker({id:'goal-temp:'+randomUUID(),displayName:'临时 '+b.title,role:b.role,revision:fingerprint([b.bindings,b.catalog,config.pin])+':'+randomUUID(),lifecycle:'temporary',runId,expiresAt:now()+1800000,
         maxConcurrency:1,readOnly:b.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,executionKind:config.executionKind,bindings:b.bindings},b.catalog,now());
     }
-  return {refresh,scoped,choose,candidates,resolveWorker,ensureWorker,current:()=>current};
+  return {refresh,scoped,choose,candidates,resolveWorker,ensureWorker,eligibleWorkers,current:()=>current};
 }

@@ -44,6 +44,19 @@ export class SqliteGoalScheduling implements GoalSchedulingPort{
   }
   blockedPlans(limit:number):readonly GoalOccurrence[]{return this.db.prepare("SELECT * FROM goal_occurrences WHERE state='blocked' ORDER BY at LIMIT ?").all(Math.max(1,Math.min(128,limit))).map(occurrenceRow);}
   wakePlan(g:string,k:string){return this.db.prepare("UPDATE goal_occurrences SET state='queued',reason=NULL WHERE goal_id=? AND trigger_key=? AND state='blocked'").run(g,k).changes===1;}
+  wakeProviderWaits(now:number){
+    safeTime(now);
+    return this.tx(()=>{
+      const plans=this.db.prepare(`UPDATE goal_occurrences SET state='queued',reason=NULL
+        WHERE rowid IN(SELECT o.rowid FROM goal_occurrences o JOIN goals g ON g.id=o.goal_id
+          WHERE o.state='blocked' AND o.reason='goal_provider_unavailable' AND g.state='active' AND g.revision=o.goal_revision ORDER BY o.at,o.rowid LIMIT 32)`).run().changes;
+      const checks=this.db.prepare(`UPDATE goal_verifications SET state='retry_wait',next_at=?
+        WHERE rowid IN(SELECT v.rowid FROM goal_verifications v JOIN goal_runs r ON r.id=v.run_id
+          WHERE v.state='blocked' AND v.reason='goal_provider_unavailable' AND r.mode='running' AND r.state IN('active','verifying')
+          ORDER BY v.rowid LIMIT 32)`).run(now).changes;
+      return Number(plans)+Number(checks);
+    });
+  }
   runnableTasks(limit:number){
     return this.db.prepare(`SELECT task_id,run_id FROM (SELECT t.id task_id,t.run_id,row_number() OVER(PARTITION BY t.run_id ORDER BY t.rowid) position
       FROM goal_tasks t JOIN goal_runs r ON r.id=t.run_id WHERE (t.state='ready' OR t.state='waiting' AND t.blocker IN ('authorization_missing','capability','provider')) AND r.state='active' AND r.mode='running')

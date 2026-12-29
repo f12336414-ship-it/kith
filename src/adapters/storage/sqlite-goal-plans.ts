@@ -1,6 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
-import {scopeGoalForTrigger,type GoalDefinition,type GoalTaskSpec} from '../../contracts/goal-runtime-types.js';
+import {capabilityInGoalScope,scopeGoalForTrigger,type GoalDefinition,type GoalTaskSpec} from '../../contracts/goal-runtime-types.js';
 import {getGoal,getRun,goalRow,occurrenceRow,runRow,safeTime} from './sqlite-goal-rows.js';
 import type {SqliteGoalTransitions} from './sqlite-goal-transitions.js';
 export class SqliteGoalPlans{
@@ -81,6 +81,7 @@ export class SqliteGoalPlans{
     }
     if(!occurrence||occurrence.goal_revision!==goal.revision||!['queued','planning','blocked'].includes(String(occurrence.state)))throw Error('Stale or skipped occurrence');
     const definition=scopeGoalForTrigger(goal.definition,String(occurrence.trigger_id));
+    if(tasks.some(t=>t.capabilities.some(c=>!capabilityInGoalScope(definition,c))))throw Error('Run plan exceeds trigger capability scope');
     if(definition.requiredCapabilities?.some(c=>!tasks.some(t=>t.capabilities.includes(c))))throw Error('Run plan lacks trigger capability');
     const runId=randomUUID();
     this.db.prepare("INSERT INTO goal_runs VALUES(?,?,?,?,?,'active','running',1,NULL,?)").run(runId,id,goal.revision,key,JSON.stringify(definition),now);

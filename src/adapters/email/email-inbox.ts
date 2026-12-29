@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import type { EmailAccountConfig, EmailInboxCursor, EmailInboxPollResult, EmailMessageSummary } from '../../contracts/email-types.js';
+import type { EmailAccountConfig, EmailInboxCursor, EmailInboxPollResult, EmailMessageSummary,EmailReadGuard } from '../../contracts/email-types.js';
 import type { ImapClientLike } from './email-client-factory.js';
-import { closeImapQuietly, summarizeFetchedMessage } from './email-helpers.js';
+import { summarizeFetchedMessage } from './email-helpers.js';
+import {guardImapRead} from './email-read-guard.js';
 
 const PAGE_SIZE = 50;
 
@@ -21,12 +22,16 @@ async function highWatermark(client: ImapClientLike, inbox: Exclude<ImapClientLi
 }
 
 export async function pollInbox(
-  client: ImapClientLike, account: EmailAccountConfig, previous?: EmailInboxCursor
+  client: ImapClientLike, account: EmailAccountConfig, previous?: EmailInboxCursor,guard?:EmailReadGuard
 ): Promise<EmailInboxPollResult> {
+  const fence=guardImapRead(client,guard);
   try {
+    fence.check();
     await client.connect();
+    fence.check();
     const lock = await client.getMailboxLock('INBOX', { readOnly: true });
     try {
+      fence.check();
       const inbox = client.mailbox;
       if (!inbox || typeof inbox.uidValidity !== 'bigint' || inbox.uidValidity <= 0n) {
         throw new Error('IMAP server did not provide a valid inbox UIDVALIDITY.');
@@ -35,6 +40,7 @@ export async function pollInbox(
         account.imapHost, account.imapPort, account.username || account.email, 'INBOX',
       ])).digest('hex');
       const { throughUid, syncMethod } = await highWatermark(client, inbox);
+      fence.check();
       const cursor = { mailboxId, uidValidity: String(inbox.uidValidity), throughUid };
       const baseline = previous?.mailboxId !== mailboxId || previous.uidValidity !== cursor.uidValidity;
       if (baseline) return { baseline, syncMethod, cursor, messages: [] };
@@ -42,12 +48,15 @@ export async function pollInbox(
 
       const uidRange = String(previous.throughUid + 1) + ':' + cursor.throughUid;
       const found = await client.search({ uid: uidRange }, { uid: true });
+      fence.check();
       if (!Array.isArray(found)) throw new Error('IMAP UID search did not complete.');
       const uids = [...new Set(found)].filter((uid) => uid > previous.throughUid && uid <= cursor.throughUid).sort((a, b) => a - b);
       const messages: EmailMessageSummary[] = [];
       for (let offset = 0; offset < uids.length; offset += PAGE_SIZE) {
+        fence.check();
         const page = uids.slice(offset, offset + PAGE_SIZE);
         const rows = await client.fetchAll(page, { uid: true, envelope: true, flags: true, bodyStructure: true }, { uid: true });
+        fence.check();
         const byUid = new Map(rows.map(row => [row.uid, row]));
         for (const uid of page) {
           const row = byUid.get(uid);
@@ -60,6 +69,6 @@ export async function pollInbox(
       lock.release();
     }
   } finally {
-    await closeImapQuietly(client);
+    await fence.close();
   }
 }

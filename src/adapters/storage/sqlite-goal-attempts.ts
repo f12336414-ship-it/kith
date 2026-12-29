@@ -14,7 +14,7 @@ export class SqliteGoalAttempts{
     return attempt&&task&&run&&leaseValid(attempt,token,now)&&task.state==='running'&&task.attemptCount===attempt.number&&run.state==='active'&&run.mode==='running'&&this.scopeValid(task,now)?{attempt,task,run}:null;
   }
   active(id:string,token:string,now:number){return !!this.live(id,token,now);}
-  claim(taskId:string,now:number,leaseMs:number):GoalClaim|null{
+  claim(taskId:string,now:number,leaseMs:number,eligible?:readonly {id:string;revision:string}[]):GoalClaim|null{
     safeTime(now);
     if(!Number.isSafeInteger(leaseMs)||leaseMs<1||leaseMs>3600000||!Number.isSafeInteger(now+leaseMs))throw Error('Invalid Attempt lease');
     let task=getTask(this.db,taskId);
@@ -25,7 +25,7 @@ export class SqliteGoalAttempts{
     if(task.state!=='ready')return null;
     if(!this.scopeValid(task,now)){this.transitions.apply(task,{type:'authorization_missing'},now);return null;}
     if(this.db.prepare('SELECT 1 FROM goal_attempts WHERE task_id=? AND stop_evidence IS NULL').get(taskId))return null;
-    const worker=this.workers.select(task,now);
+    const worker=this.workers.select(task,now,eligible);
     if(!worker)return null;
     const id=randomUUID(),token=randomUUID();
     if(!this.budget.reserveInTransaction({goalId:run.goalId,revision:run.goalRevision,key:run.triggerKey,policy:run.definition.budget},id,'worker',WORKER_MODEL_LIMITS.steps,WORKER_MODEL_LIMITS.steps*WORKER_MODEL_LIMITS.outputTokens,now)){this.transitions.apply(task,{type:'budget_blocked'},now);return null;}

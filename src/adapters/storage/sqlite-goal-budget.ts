@@ -34,6 +34,8 @@ export class SqliteGoalBudget{
     const value=(v:unknown,max:number)=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0&&v<=max?v:null;
     return this.db.prepare('UPDATE goal_budget_reservations SET actual_steps=?,actual_generated=?,actual_input=?,settled=1 WHERE id=? AND settled=0').run(value(result.modelSteps,4096),value(result.outputTokens,16777216),value(result.inputTokens,1000000000),id).changes===1;
   }
+  /** Only callable on trusted pre-prompt proof: no model invocation occurred. */
+  releaseUnstarted(id:string){return this.db.prepare('UPDATE goal_budget_reservations SET actual_steps=0,actual_generated=0,actual_input=0,settled=1 WHERE id=? AND settled=0').run(id).changes===1;}
   extendInTransaction(scope:GoalBudgetScope,expected:number,policy:GoalBudgetPolicy){
     const old=this.usage(scope);
     if(!old||!validGoalBudget(policy)||old.version!==expected||policy.maxModelSteps<old.policy.maxModelSteps||policy.maxGeneratedTokens<old.policy.maxGeneratedTokens||policy.maxWallMs<old.policy.maxWallMs||
