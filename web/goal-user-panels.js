@@ -8,6 +8,8 @@ const outputReasons={
   goal_plan_requires_input:'规划方案未通过工位/权限范围校验（尚未启动执行），可点击「重试规划」或编辑目标说明后再试。',
   goal_capability_unavailable:'当前所需能力或工位暂未就绪，就绪后会自动继续规划。',
   goal_worker_output_invalid:'执行模型已回复，但成果格式无效，本次结果未登记。',
+  verifier_unavailable:'独立验收阶段调用失败（尚未验收，不会重做外部操作），可排查模型或环境后重新触发验收。',
+  verifier_timeout:'独立验收超时（模型响应较慢），系统将自动重试验收，不会重做外部操作。',
   acceptance_not_verified:'独立验收未通过：执行产出未满足验收标准，不会自动重放外部操作。',
   goal_provider_unavailable:'等待模型执行环境恢复',
   goal_budget_exhausted:'目标预算已达上限',

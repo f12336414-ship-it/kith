@@ -28,11 +28,16 @@ export class GoalRuntimeScheduler{
   private readonly recovering=new Map<string,Promise<void>>();
   private readonly backoff=new Map<string,number>();
   private readonly planRetries=new Map<string,{count:number;nextAt:number}>();
+  private readonly verifyRetries=new Map<string,{count:number}>();
   private verifyingTask?:Promise<void>;
   private verifyingRun?:Promise<void>;
   private ticking?:Promise<void>;
   constructor(private readonly d:Options){}
   private now(){return (this.d.now??Date.now)();}
+  private reportError(code:string,e:unknown){
+    const detail=(e instanceof Error?`${e.name}: ${e.message}`:String(e)).replace(/\s+/g,' ').slice(0,240);
+    this.d.onError?.(`${code}:${detail}`);
+  }
   start(){
     if(this.timer||this.controller.signal.aborted)return;
     this.timer=setInterval(()=>{void this.tick();},this.d.intervalMs??1000).unref();
@@ -40,7 +45,7 @@ export class GoalRuntimeScheduler{
   }
   tick(){
     if(this.controller.signal.aborted)return Promise.resolve();
-    this.ticking??=Promise.resolve().then(()=>this.cycle()).catch(()=>this.d.onError?.('goal_scheduler_tick')).finally(()=>{this.ticking=undefined;});
+    this.ticking??=Promise.resolve().then(()=>this.cycle()).catch(e=>this.reportError('goal_scheduler_tick',e)).finally(()=>{this.ticking=undefined;});
     return this.ticking;
   }
   private collect(now:number){
@@ -102,12 +107,21 @@ export class GoalRuntimeScheduler{
       if(!claim)continue;
       const controller=new AbortController();
       const promise=Promise.resolve().then(()=>this.d.execute(claim,AbortSignal.any([controller.signal,this.controller.signal])))
-        .catch(()=>{port.interrupt(claim.attempt.id,claim.attempt.leaseToken,this.now());this.d.onError?.('goal_worker_failure');})
+        .catch(e=>{
+          port.interrupt(claim.attempt.id,claim.attempt.leaseToken,this.now());
+          this.reportError('goal_worker_failure',e);
+        })
         .finally(()=>this.running.delete(row.taskId));
       this.running.set(row.taskId,{promise,controller,claim});
     }
-    if(!yielding&&!this.verifyingTask&&(!this.d.canModel||this.d.canModel())){const c=store.claimVerification('task',now,60000);if(c)this.verifyingTask=this.verify(c).finally(()=>{this.verifyingTask=undefined;});}
-    if(!yielding&&!this.verifyingRun&&(!this.d.canModel||this.d.canModel())){const c=store.claimVerification('run',now,60000);if(c)this.verifyingRun=this.verify(c).finally(()=>{this.verifyingRun=undefined;});}
+    if(!yielding&&!this.verifyingTask&&(!this.d.canModel||this.d.canModel())){
+      const c=store.claimVerification('task',now,120000);
+      if(c)this.verifyingTask=this.verify(c).finally(()=>{this.verifyingTask=undefined;});
+    }
+    if(!yielding&&!this.verifyingRun&&(!this.d.canModel||this.d.canModel())){
+      const c=store.claimVerification('run',now,120000);
+      if(c)this.verifyingRun=this.verify(c).finally(()=>{this.verifyingRun=undefined;});
+    }
   }
   private async plan(c:GoalPlanClaim){
     const {port,store}=this.d,g=port.getGoal(c.occurrence.goalId);
@@ -145,8 +159,7 @@ export class GoalRuntimeScheduler{
         }
       }
       if(reason==='goal_plan_failed'||reason==='goal_plan_timeout'||reason==='goal_plan_output_invalid'){
-        const detail=(e instanceof Error?`${e.name}: ${e.message}`:String(e)).replace(/\s+/g,' ').slice(0,240);
-        this.d.onError?.(`${reason}:${detail}`);
+        this.reportError(reason,e);
       }
     }
   }
@@ -154,8 +167,10 @@ export class GoalRuntimeScheduler{
     const run=this.d.port.getRun(c.runId);
     if(!run)return;
     const task=c.subject==='task'?this.d.port.listTasks(c.runId).find(t=>t.id===c.id):undefined,attempt=task?this.d.port.attempts(task.id).find(a=>a.id===c.attemptId):undefined;
+    const verifyKey=c.subject+':'+c.id;
+    const verifyTimeout=AbortSignal.timeout(110000);
     try{
-      const input={claim:c,run,task,attempt,signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(55000)])};
+      const input={claim:c,run,task,attempt,signal:AbortSignal.any([this.controller.signal,verifyTimeout])};
       // A confirmed external write is not proof of its missing output. Block without replaying the write or charging a verifier.
       if(c.subject==='run'&&!this.d.port.hasCommittedRunOutputs(run.id)||task?.outputs?.length&&(!attempt||!this.d.port.hasCommittedOutputs(task.id,attempt.id))){
         this.d.store.settleVerification(c,false,'declared_output_uncommitted',this.now());return;
@@ -166,8 +181,24 @@ export class GoalRuntimeScheduler{
       const rejectReason=typeof res==='object'&&res&&res.reason?res.reason:'acceptance_not_verified';
       const accepted=!!evidence&&(c.subject==='run'?this.d.port.acceptRun(c.id,evidence,this.now(),c.token):!!attempt&&this.d.port.acceptTask(c.id,attempt.id,evidence,this.now(),c.token));
       if(c.subject==='task')this.d.verified?.(input,accepted);
-      if(!accepted)this.d.store.settleVerification(c,false,rejectReason,this.now());
-    }catch(e){this.d.store.settleVerification(c,false,goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_verifier_output_invalid':'verifier_unavailable',this.now());}
+      if(accepted)this.verifyRetries.delete(verifyKey);
+      else this.d.store.settleVerification(c,false,rejectReason,this.now());
+    }catch(e){
+      const timedOut=!this.controller.signal.aborted&&(verifyTimeout.aborted||(e instanceof Error&&(e.name==='TimeoutError'||e.name==='AbortError')));
+      const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_verifier_output_invalid':timedOut?'verifier_timeout':'verifier_unavailable';
+      const settled=this.d.store.settleVerification(c,false,reason,this.now());
+      if(settled&&reason==='verifier_timeout'){
+        const count=(this.verifyRetries.get(verifyKey)?.count??0)+1;
+        if(count<=2){
+          this.verifyRetries.set(verifyKey,{count});
+          if(this.verifyRetries.size>256)this.verifyRetries.delete(this.verifyRetries.keys().next().value!);
+          this.d.store.wakeVerification(c.subject,c.id,this.now()+count*10000);
+        }
+      }
+      if(reason==='verifier_unavailable'||reason==='verifier_timeout'||reason==='goal_verifier_output_invalid'){
+        this.reportError(reason,e);
+      }
+    }
   }
   private recover(now:number){
     if(!this.d.recoverStopped)return;
@@ -176,7 +207,7 @@ export class GoalRuntimeScheduler{
       if(this.running.has(a.taskId)||this.recovering.has(a.id)||(this.backoff.get(a.id)??0)>now)continue;
       const promise=Promise.resolve().then(async()=>{
         try{const evidence=await this.d.recoverStopped!(a);if(evidence&&this.d.port.confirmStopped(a.id,evidence,this.now())){this.backoff.delete(a.id);return;}}
-        catch{this.d.onError?.('goal_cleanup_failed');}
+        catch(e){this.reportError('goal_cleanup_failed',e);}
         this.backoff.set(a.id,this.now()+10000);
         if(this.backoff.size>256)this.backoff.delete(this.backoff.keys().next().value!);
       }).finally(()=>this.recovering.delete(a.id));

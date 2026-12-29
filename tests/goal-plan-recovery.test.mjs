@@ -171,4 +171,172 @@ test('POST /api/goal-runtime/retry-plan wakes blocked occurrence and UI translat
   assert.ok(goalReasonText('goal_plan_timeout').includes('自动重试'));
   assert.ok(goalReasonText('goal_plan_requires_input').includes('工位/权限范围校验'));
   assert.ok(goalReasonText('goal_capability_unavailable').includes('暂未就绪'));
+  assert.ok(goalReasonText('verifier_unavailable').includes('独立验收阶段调用失败'));
+  assert.ok(goalReasonText('verifier_timeout').includes('自动重试验收'));
+});
+
+const testPin = { connectionId: 'fixture', version: 1, name: 'fixture', model: 'test', source: 'worker' };
+const computeSkill = { id: 'compute', version: '1', enabled: true, provides: ['goal.compute'], requiresMcp: [] };
+
+function registerComputeWorker(kernel, id, now) {
+  assert.equal(kernel.registerWorker({
+    id, revision: '1', modelPin: testPin, lifecycle: 'permanent', runId: null,
+    expiresAt: null, maxConcurrency: 1, readOnly: true,
+    bindings: { skills: [{ id: computeSkill.id, version: computeSkill.version }], mcp: [] },
+  }, { skills: [computeSkill], mcp: [] }, now), true);
+}
+
+function seedVerifyingTask(port, now) {
+  const kernel = new GoalKernel(port);
+  registerComputeWorker(kernel, 'w1', now);
+  kernel.createGoal({
+    ...recurringGoal,
+    id: 'g-verify',
+    kind: 'once',
+    triggerSpec: null,
+  });
+  port.enqueue('g-verify', 'once-1', 'manual', now);
+  const run = port.startRun('g-verify', 'once-1', [
+    { key: 't1', objective: 'work', acceptance: ['proof'], capabilities: ['goal.compute'], dependsOn: [], effectRisk: 'read_only', maxAttempts: 1 },
+  ], now);
+  const task = port.listTasks(run.id)[0];
+  const claim = port.claim(task.id, now, 30000);
+  assert.ok(claim);
+  assert.equal(port.observe(claim.attempt.id, claim.attempt.leaseToken, 'done-output', now + 1), true);
+  assert.equal(port.confirmStopped(claim.attempt.id, 'stopped-ok', now + 2), true);
+  return { run, task };
+}
+
+test('scheduler retries verifier timeouts with backoff without re-executing worker', async (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const port = new SqliteGoalKernel(db, reduceGoalTask);
+  const store = new SqliteGoalScheduling(db);
+  let now = 1000;
+  const { run, task } = seedVerifyingTask(port, now);
+
+  let verifyCalls = 0;
+  let executeCalls = 0;
+  const errors = [];
+  const scheduler = new GoalRuntimeScheduler({
+    port,
+    store,
+    now: () => now,
+    onError: (msg) => errors.push(msg),
+    plan: async () => null,
+    execute: async () => { executeCalls++; },
+    verify: async (input) => {
+      verifyCalls++;
+      if (verifyCalls === 1) {
+        const err = new Error('verifier slow timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      return input.claim.subject === 'task' ? 'task-verified-proof' : 'run-verified-proof';
+    },
+  });
+
+  // First tick: verifier times out, enters retry_wait for +10s, logs detail.
+  await scheduler.tick();
+  await setImmediate();
+  assert.equal(verifyCalls, 1);
+  assert.equal(executeCalls, 0);
+  assert.ok(errors.some((e) => e.startsWith('verifier_timeout:TimeoutError: verifier slow timeout')));
+  assert.deepEqual(store.verificationStatus(run.id), [
+    { subject: 'task', id: task.id, state: 'retry_wait', reason: 'verifier_timeout' },
+  ]);
+
+  // Before 10s backoff elapses, do not retry.
+  now = 6000;
+  await scheduler.tick();
+  await setImmediate();
+  assert.equal(verifyCalls, 1);
+
+  // After 10s backoff, retry succeeds without re-running worker.
+  now = 11005;
+  await scheduler.tick();
+  await setImmediate();
+  assert.equal(verifyCalls, 2);
+  assert.equal(executeCalls, 0);
+  assert.equal(port.listTasks(run.id)[0].state, 'succeeded');
+  await scheduler.dispose();
+});
+
+test('scheduler logs non-timeout verifier failures, stays blocked until manual wake, and logs worker/cleanup failures', async (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const port = new SqliteGoalKernel(db, reduceGoalTask);
+  const store = new SqliteGoalScheduling(db);
+  const now = 2000;
+  const { run, task } = seedVerifyingTask(port, now);
+
+  let verifyCalls = 0;
+  const errors = [];
+  const scheduler = new GoalRuntimeScheduler({
+    port,
+    store,
+    now: () => now,
+    onError: (msg) => errors.push(msg),
+    plan: async () => null,
+    execute: async () => {},
+    verify: async () => {
+      verifyCalls++;
+      if (verifyCalls === 1) throw new Error('bad verifier socket');
+      return 'manual-retry-proof';
+    },
+  });
+
+  await scheduler.tick();
+  await setImmediate();
+  await scheduler.tick();
+  await setImmediate();
+  assert.equal(verifyCalls, 1);
+  assert.ok(errors.some((e) => e === 'verifier_unavailable:Error: bad verifier socket'));
+  assert.deepEqual(store.verificationStatus(run.id), [
+    { subject: 'task', id: task.id, state: 'blocked', reason: 'verifier_unavailable' },
+  ]);
+
+  // Manual wakeVerification unlocks retry.
+  assert.equal(store.wakeVerification('task', task.id, now), true);
+  await scheduler.tick();
+  await setImmediate();
+  assert.equal(verifyCalls, 2);
+  assert.equal(port.listTasks(run.id)[0].state, 'succeeded');
+  await scheduler.dispose();
+
+  // Worker failure & cleanup failure log sanitized error details.
+  const db2 = new DatabaseSync(':memory:');
+  t.after(() => db2.close());
+  const port2 = new SqliteGoalKernel(db2, reduceGoalTask);
+  const store2 = new SqliteGoalScheduling(db2);
+  const kernel2 = new GoalKernel(port2);
+  registerComputeWorker(kernel2, 'w2', 0);
+  kernel2.createGoal({
+    ...recurringGoal,
+    id: 'g-fail',
+    kind: 'once',
+    triggerSpec: null,
+  });
+  port2.enqueue('g-fail', 'once-fail', 'manual', 100);
+  port2.startRun('g-fail', 'once-fail', [
+    { key: 't1', objective: 'boom', acceptance: ['ok'], capabilities: ['goal.compute'], dependsOn: [], effectRisk: 'read_only', maxAttempts: 1 },
+  ], 100);
+  const failErrors = [];
+  const scheduler2 = new GoalRuntimeScheduler({
+    port: port2,
+    store: store2,
+    now: () => 200,
+    onError: (msg) => failErrors.push(msg),
+    plan: async () => null,
+    execute: async () => { throw new Error('worker crashed hard'); },
+    recoverStopped: async () => { throw new Error('cleanup rpc failed'); },
+    verify: async () => null,
+  });
+  await scheduler2.tick();
+  await setImmediate();
+  assert.ok(failErrors.some((e) => e === 'goal_worker_failure:Error: worker crashed hard'));
+  await scheduler2.tick();
+  await setImmediate();
+  assert.ok(failErrors.some((e) => e === 'goal_cleanup_failed:Error: cleanup rpc failed'));
+  await scheduler2.dispose();
 });

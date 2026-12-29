@@ -26,7 +26,7 @@ export class GoalExecutionSupervisor{
   constructor(private readonly d:Options){}
   async execute(claim:GoalClaim,signal:AbortSignal){
     const {port}=this.d,{attempt:a,task:t}=claim,now=this.d.now??Date.now;
-    const controller=new AbortController(),bounded=AbortSignal.any([signal,controller.signal,AbortSignal.timeout(120000)]);
+    const controller=new AbortController(),bounded=AbortSignal.any([signal,controller.signal,AbortSignal.timeout(300000)]);
     let providerBlocked=false;
     let phase:'prepare'|'prompt'|'validate'|'stop'='prepare';
     const incident=(code:string,error:unknown)=>{try{
