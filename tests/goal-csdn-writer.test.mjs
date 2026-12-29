@@ -427,3 +427,44 @@ test('P1-3b post-submit HTTP 503 stays uncertain/unknown and consumes daily cap,
   migrated.recordCsdnWrite({logicalKey:'legacy:k1',capability:'csdn.publish',account:ACCOUNT,state:'failed_safe',externalId:null,actionId:'leg-1',at:2000});
   assert.equal(migrated.countCsdnWritesSince('csdn.publish',ACCOUNT,0),0);
 });
+
+test('P1-3b failed_safe never downgrades confirmed/unknown writes or wipes prior attempts on the same logical_key',t=>{
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  const journal=new SqliteGoalBrowserResources(db,()=>true);
+
+  // Repro 1: actionId null/undefined branch with prior unknown + externalId must not wipe prior attempts.
+  journal.recordCsdnWrite({logicalKey:'k1',capability:'csdn.publish',account:'a1',state:'reserved',externalId:null,actionId:null,meta:null,at:100});
+  journal.recordCsdnWrite({logicalKey:'k1',capability:'csdn.publish',account:'a1',state:'unknown',externalId:'art1',actionId:null,meta:null,at:110});
+  journal.recordCsdnWrite({logicalKey:'k1',capability:'csdn.publish',account:'a1',state:'reserved',externalId:null,actionId:null,meta:null,at:120});
+  journal.recordCsdnWrite({logicalKey:'k1',capability:'csdn.publish',account:'a1',state:'failed_safe',externalId:null,actionId:null,meta:null,at:130});
+  assert.equal(journal.findCsdnWrite('k1')?.state,'unknown');
+  assert.equal(journal.findCsdnWrite('k1')?.externalId,'art1');
+  assert.ok(journal.countCsdnWritesSince('csdn.publish','a1',0)>=1);
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM goal_csdn_write_attempts WHERE logical_key='k1' AND status='failed_safe'").get().n),0);
+
+  // Repro 2 (A): same actionId already unknown with externalId must not transition to failed_safe or drop count.
+  journal.recordCsdnWrite({logicalKey:'k2',capability:'csdn.publish',account:'a1',state:'reserved',externalId:null,actionId:'act1',meta:null,at:200});
+  journal.recordCsdnWrite({logicalKey:'k2',capability:'csdn.publish',account:'a1',state:'unknown',externalId:'art3',actionId:'act1',meta:null,at:210});
+  journal.recordCsdnWrite({logicalKey:'k2',capability:'csdn.publish',account:'a1',state:'failed_safe',externalId:null,actionId:'act1',meta:null,at:220});
+  assert.equal(journal.findCsdnWrite('k2')?.state,'unknown');
+  assert.equal(journal.findCsdnWrite('k2')?.externalId,'art3');
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM goal_csdn_write_attempts WHERE logical_key='k2' AND status='active'").get().n),1);
+
+  // Repro 3 (B): confirmed (act1, art2) followed by reserved (act2) -> failed_safe (act2) must not downgrade confirmed.
+  journal.recordCsdnWrite({logicalKey:'k3',capability:'csdn.publish',account:'a1',state:'reserved',externalId:null,actionId:'act1',meta:null,at:300});
+  journal.recordCsdnWrite({logicalKey:'k3',capability:'csdn.publish',account:'a1',state:'confirmed',externalId:'art2',actionId:'act1',meta:null,at:310});
+  journal.recordCsdnWrite({logicalKey:'k3',capability:'csdn.publish',account:'a1',state:'reserved',externalId:null,actionId:'act2',meta:null,at:320});
+  journal.recordCsdnWrite({logicalKey:'k3',capability:'csdn.publish',account:'a1',state:'failed_safe',externalId:null,actionId:'act2',meta:null,at:330});
+  assert.equal(journal.findCsdnWrite('k3')?.state,'confirmed');
+  assert.equal(journal.findCsdnWrite('k3')?.externalId,'art2');
+  assert.equal(journal.findCsdnWrite('k3')?.actionId,'act1');
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM goal_csdn_write_attempts WHERE logical_key='k3' AND action_id='act1' AND status='active'").get().n),1);
+
+  // Repro 4: when actionId is null on a pure reserved row (no externalId), failed_safe marks only the single latest active row.
+  journal.recordCsdnWrite({logicalKey:'k4',capability:'csdn.publish',account:'a1',state:'reserved',externalId:null,actionId:null,meta:null,at:400});
+  journal.recordCsdnWrite({logicalKey:'k4',capability:'csdn.publish',account:'a1',state:'reserved',externalId:null,actionId:null,meta:null,at:410});
+  journal.recordCsdnWrite({logicalKey:'k4',capability:'csdn.publish',account:'a1',state:'failed_safe',externalId:null,actionId:null,meta:null,at:420});
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM goal_csdn_write_attempts WHERE logical_key='k4' AND status='active'").get().n),1);
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM goal_csdn_write_attempts WHERE logical_key='k4' AND status='failed_safe'").get().n),1);
+});

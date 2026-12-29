@@ -74,16 +74,26 @@ export class SqliteGoalBrowserResources implements GoalBrowserJournal,GoalCsdnWr
         this.db.prepare("INSERT INTO goal_csdn_write_attempts(logical_key,capability,account,action_id,at,status) VALUES(?,?,?,?,?,'active')")
           .run(record.logicalKey,record.capability,record.account,record.actionId??null,record.at);
       }else if(record.state==='failed_safe'){
+        const existing=this.findCsdnWrite(record.logicalKey);
+        if(existing&&(existing.state==='confirmed'||existing.state==='unknown'||existing.externalId!==null)){
+          this.db.exec('COMMIT');
+          return;
+        }
         if(record.actionId){
-          this.db.prepare("UPDATE goal_csdn_write_attempts SET status='failed_safe' WHERE logical_key=? AND action_id=? AND status!='failed_safe'")
+          this.db.prepare("UPDATE goal_csdn_write_attempts SET status='failed_safe' WHERE logical_key=? AND action_id=? AND status='active'")
             .run(record.logicalKey,record.actionId);
         }else{
-          this.db.prepare("UPDATE goal_csdn_write_attempts SET status='failed_safe' WHERE logical_key=? AND status!='failed_safe'")
+          this.db.prepare("UPDATE goal_csdn_write_attempts SET status='failed_safe' WHERE id=(SELECT id FROM goal_csdn_write_attempts WHERE logical_key=? AND action_id IS NULL AND status='active' ORDER BY id DESC LIMIT 1)")
             .run(record.logicalKey);
         }
       }
       this.db.prepare(`INSERT INTO goal_csdn_writes(logical_key,capability,account,state,external_id,action_id,meta,at) VALUES(?,?,?,?,?,?,?,?)
-        ON CONFLICT(logical_key) DO UPDATE SET state=excluded.state,external_id=COALESCE(excluded.external_id,goal_csdn_writes.external_id),action_id=COALESCE(excluded.action_id,goal_csdn_writes.action_id),meta=COALESCE(excluded.meta,goal_csdn_writes.meta),at=excluded.at`)
+        ON CONFLICT(logical_key) DO UPDATE SET
+          state=CASE WHEN excluded.state='reserved' AND goal_csdn_writes.state IN ('confirmed','unknown') THEN goal_csdn_writes.state ELSE excluded.state END,
+          external_id=COALESCE(excluded.external_id,goal_csdn_writes.external_id),
+          action_id=CASE WHEN excluded.state='reserved' AND goal_csdn_writes.state IN ('confirmed','unknown') THEN goal_csdn_writes.action_id ELSE COALESCE(excluded.action_id,goal_csdn_writes.action_id) END,
+          meta=COALESCE(excluded.meta,goal_csdn_writes.meta),
+          at=excluded.at`)
         .run(record.logicalKey,record.capability,record.account,record.state,record.externalId,record.actionId??null,record.meta??null,record.at);
       this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}
