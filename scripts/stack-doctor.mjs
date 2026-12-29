@@ -17,7 +17,6 @@ const RECOVER_MODE = args.has('--recover');
 
 const SUPERVISOR_TOOLS = ['memory_recall', 'memory_reflect', 'memory_source', 'memory_timeline'];
 const MUTATOR_TOOLS = ['memory_correct', 'memory_forget', 'memory_recall', 'memory_reflect', 'memory_source', 'memory_timeline'];
-const WORK_TOOLS = ['memory_recall', 'memory_source', 'memory_timeline'];
 const SECRET_RE = /\b(?:mgw|kms|medge|sk|ghp|xox[abp])_[A-Za-z0-9._-]{6,}\b|Bearer\s+[A-Za-z0-9._-]+/gi;
 
 function loadSecrets(filePath) {
@@ -77,62 +76,194 @@ function getSecret(key) {
   return (secrets.get(key) || process.env[key] || '').trim();
 }
 
-function slugToKeySuffix(slug) {
-  return slug.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+function readStateCounts(db, table) {
+  const counts = {};
+  let total = 0;
+  for (const row of db.prepare(`SELECT state, COUNT(*) AS n FROM ${table} GROUP BY state`).all()) {
+    const state = String(row.state ?? 'unknown');
+    const n = Number(row.n ?? 0);
+    counts[state] = n;
+    total += n;
+  }
+  return { total, counts };
 }
 
-function listActiveWorkstreams() {
-  const dbPath = path.join(WORKSPACE_DIR, 'kith.db');
-  if (!fs.existsSync(dbPath)) return [];
-  let db;
+function readBlockedOutboxRows(db, table, idColumn) {
+  return db
+    .prepare(`SELECT ${idColumn} AS id, attempts, reason FROM ${table} WHERE state = 'blocked' ORDER BY attempts DESC, ${idColumn} ASC LIMIT 10`)
+    .all()
+    .map((r) => ({
+      id: redact(String(r.id ?? '')),
+      attempts: Number(r.attempts ?? 0),
+      reason: r.reason == null ? null : redact(String(r.reason)),
+    }));
+}
+
+function parseLineageJson(raw) {
   try {
-    db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    const rows = db.prepare("SELECT slug FROM workstreams WHERE status = 'active' ORDER BY slug ASC").all();
-    return rows.map((r) => String(r.slug)).filter(Boolean);
+    const parsed = JSON.parse(String(raw ?? '{}'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      datasetId: typeof parsed.datasetId === 'string' && parsed.datasetId.trim() ? parsed.datasetId.trim() : null,
+      epoch: Number.isInteger(parsed.epoch) ? parsed.epoch : null,
+      generationId: typeof parsed.generationId === 'string' && parsed.generationId.trim() ? parsed.generationId.trim() : null,
+    };
   } catch {
-    return [];
-  } finally {
-    try { db?.close(); } catch { /* ignore */ }
+    return null;
   }
 }
 
-export function readMemoryReconciliationState(workspaceDir = WORKSPACE_DIR) {
+export function readGoalDbHealth(workspaceDir = WORKSPACE_DIR) {
   const dbPath = path.join(workspaceDir, 'kith.db');
   if (!fs.existsSync(dbPath)) return null;
   let db;
   try {
     db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    const row = db.prepare(
-      `SELECT status, missing_event_ids_json, recoverable_event_ids_json, unrecoverable_event_ids_json,
-              tombstoned_event_ids_json, detected_at, resolved_at, resolution
-       FROM memory_reconcile_state WHERE key = 'changes_seq'`
-    ).get();
-    if (!row) return { status: 'clean', missingCount: 0, recoverableCount: 0, unrecoverableCount: 0, tombstonedCount: 0, resolution: null };
-    const countJson = (raw) => { try { const a = JSON.parse(String(raw ?? '[]')); return Array.isArray(a) ? a.length : 0; } catch { return 0; } };
+    const tableSet = new Set(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => String(r.name)),
+    );
+    const hasGoals = tableSet.has('goals');
+    const hasBinding = tableSet.has('goal_memory_binding');
+    const hasChatOutbox = tableSet.has('goal_memory_outbox');
+    const hasRunOutbox = tableSet.has('goal_memory_run_outbox');
+
+    const goals = hasGoals
+      ? { present: true, ...readStateCounts(db, 'goals') }
+      : { present: false, total: 0, counts: {} };
+
+    let memoryBinding = { present: hasBinding, identity: null, lineage: null, blocked: null };
+    if (hasBinding) {
+      const row = db.prepare('SELECT identity, lineage_json, blocked FROM goal_memory_binding WHERE singleton = 1').get();
+      if (row) {
+        memoryBinding = {
+          present: true,
+          identity: typeof row.identity === 'string' ? redact(row.identity) : null,
+          lineage: parseLineageJson(row.lineage_json),
+          blocked: row.blocked == null || String(row.blocked).trim() === '' ? null : redact(String(row.blocked)),
+        };
+      }
+    }
+
+    const chatOutbox = hasChatOutbox
+      ? {
+          present: true,
+          ...readStateCounts(db, 'goal_memory_outbox'),
+          blockedRows: readBlockedOutboxRows(db, 'goal_memory_outbox', 'message_id'),
+        }
+      : { present: false, total: 0, counts: {}, blockedRows: [] };
+
+    const runOutbox = hasRunOutbox
+      ? {
+          present: true,
+          ...readStateCounts(db, 'goal_memory_run_outbox'),
+          blockedRows: readBlockedOutboxRows(db, 'goal_memory_run_outbox', 'run_id'),
+        }
+      : { present: false, total: 0, counts: {}, blockedRows: [] };
+
+    const issues = [];
+    if (!hasGoals) {
+      issues.push('goal-db: missing goals table');
+    }
+    if (memoryBinding.blocked) {
+      issues.push(`goal_memory_binding.blocked=${memoryBinding.blocked}`);
+    }
+    const chatBlocked = Number(chatOutbox.counts.blocked ?? 0);
+    if (chatBlocked > 0) {
+      const reasons = [...new Set(chatOutbox.blockedRows.map((r) => r.reason || 'unknown'))].join(',');
+      issues.push(`goal_memory_outbox: ${chatBlocked} blocked row(s) (${reasons})`);
+    }
+    const runBlocked = Number(runOutbox.counts.blocked ?? 0);
+    if (runBlocked > 0) {
+      const reasons = [...new Set(runOutbox.blockedRows.map((r) => r.reason || 'unknown'))].join(',');
+      issues.push(`goal_memory_run_outbox: ${runBlocked} blocked row(s) (${reasons})`);
+    }
+
     return {
-      status: String(row.status || 'clean'),
-      missingCount: countJson(row.missing_event_ids_json),
-      recoverableCount: countJson(row.recoverable_event_ids_json),
-      unrecoverableCount: countJson(row.unrecoverable_event_ids_json),
-      tombstonedCount: countJson(row.tombstoned_event_ids_json),
-      detectedAt: typeof row.detected_at === 'string' ? row.detected_at : null,
-      resolvedAt: typeof row.resolved_at === 'string' ? row.resolved_at : null,
-      resolution: typeof row.resolution === 'string' ? row.resolution : null,
+      ok: issues.length === 0,
+      tables: {
+        goals: hasGoals,
+        goal_memory_binding: hasBinding,
+        goal_memory_outbox: hasChatOutbox,
+        goal_memory_run_outbox: hasRunOutbox,
+      },
+      goals,
+      memoryBinding,
+      chatOutbox,
+      runOutbox,
+      issues,
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      ok: false,
+      tables: {
+        goals: false,
+        goal_memory_binding: false,
+        goal_memory_outbox: false,
+        goal_memory_run_outbox: false,
+      },
+      goals: { present: false, total: 0, counts: {} },
+      memoryBinding: { present: false, identity: null, lineage: null, blocked: null },
+      chatOutbox: { present: false, total: 0, counts: {}, blockedRows: [] },
+      runOutbox: { present: false, total: 0, counts: {}, blockedRows: [] },
+      issues: [`goal-db: failed to read kith.db (${redact(err instanceof Error ? err.message : String(err))})`],
+    };
   } finally {
     try { db?.close(); } catch { /* ignore */ }
   }
 }
 
-export function formatReconciliationWarning(reconciliation) {
-  if (!reconciliation || reconciliation.status === 'clean') return null;
-  return (
-    `memory-reconciliation: status=${reconciliation.status}, missing=${reconciliation.missingCount} `
-    + `(recoverable=${reconciliation.recoverableCount}, unrecoverable=${reconciliation.unrecoverableCount}, tombstoned=${reconciliation.tombstonedCount}); `
-    + 'resolve via GET/POST /api/memory/reconcile'
-  );
+export function formatGoalDbWarnings(goalDb, liveMemoryLineage = null) {
+  if (!goalDb) return [];
+  const warnings = [...(Array.isArray(goalDb.issues) ? goalDb.issues : [])];
+  const bound = goalDb.memoryBinding?.lineage;
+  if (bound && liveMemoryLineage) {
+    const mismatches = [];
+    if (bound.datasetId && liveMemoryLineage.datasetId && bound.datasetId !== liveMemoryLineage.datasetId) {
+      mismatches.push(`datasetId(db=${bound.datasetId},live=${liveMemoryLineage.datasetId})`);
+    }
+    if (bound.epoch !== null && liveMemoryLineage.epoch !== null && bound.epoch !== liveMemoryLineage.epoch) {
+      mismatches.push(`epoch(db=${bound.epoch},live=${liveMemoryLineage.epoch})`);
+    }
+    if (bound.generationId && liveMemoryLineage.generationId && bound.generationId !== liveMemoryLineage.generationId) {
+      mismatches.push(`generationId(db=${bound.generationId},live=${liveMemoryLineage.generationId})`);
+    }
+    if (mismatches.length > 0 && !goalDb.memoryBinding?.blocked) {
+      warnings.push(`goal_memory_binding lineage mismatch vs com.kith.memory: ${mismatches.join(', ')}`);
+    }
+  }
+  return warnings;
+}
+
+function formatGoalDbComponent(goalDb, warnings) {
+  if (!goalDb) {
+    return { id: 'goal-db', kind: 'sqlite', ok: true, detail: 'kith.db not present (skipped)' };
+  }
+  const fmtCounts = (counts) => Object.entries(counts)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join(',') || 'none';
+  const bindingSummary = !goalDb.memoryBinding.present
+    ? 'table-missing'
+    : !goalDb.memoryBinding.lineage && !goalDb.memoryBinding.blocked
+      ? 'unbound'
+      : goalDb.memoryBinding.blocked
+        ? `blocked(${goalDb.memoryBinding.blocked})`
+        : 'bound';
+  const detailParts = [
+    `goals=${goalDb.goals.total}(${fmtCounts(goalDb.goals.counts)})`,
+    `binding=${bindingSummary}`,
+    `chatOutbox=${goalDb.chatOutbox.present ? `${goalDb.chatOutbox.total}(${fmtCounts(goalDb.chatOutbox.counts)})` : 'table-missing'}`,
+    `runOutbox=${goalDb.runOutbox.present ? `${goalDb.runOutbox.total}(${fmtCounts(goalDb.runOutbox.counts)})` : 'table-missing'}`,
+  ];
+  if (warnings.length > 0) {
+    detailParts.push(`issues=${warnings.join('; ')}`);
+  }
+  return {
+    id: 'goal-db',
+    kind: 'sqlite',
+    ok: warnings.length === 0,
+    detail: detailParts.join('; '),
+  };
 }
 
 async function runCmd(cmd, cmdArgs, timeoutMs = 4000) {
@@ -235,10 +366,9 @@ async function probeDelegatedRouteClosed(gatewayBase) {
 }
 
 async function checkAll() {
-  const kithPort = Number(process.env.KITH_WEB_PORT || 3190);
+  const kithPort = Number(process.env.KITH_PORT || process.env.KITH_WEB_PORT || 3190);
   const memBase = (settings?.memoryService?.baseUrl || 'http://127.0.0.1:3195').replace(/\/+$/, '');
   const gwBase = (settings?.memoryService?.mcpGatewayUrl || 'http://127.0.0.1:3000/mcp/kith/memory').replace(/\/+$/, '');
-  const activeSlugs = listActiveWorkstreams();
   const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
 
   const [agent, memory, hub, edge, hindsight, pg, llama] = await Promise.all([
@@ -303,7 +433,6 @@ async function checkAll() {
       const checks = [
         ['supervisor', '/supervisor', getSecret('GW_KEY_KITH_MEM_SUPERVISOR'), SUPERVISOR_TOOLS],
         ['mutator', '/mutator', getSecret('GW_KEY_KITH_MEM_MUTATOR'), MUTATOR_TOOLS],
-        ...activeSlugs.map((slug) => [`work:${slug}`, `/work/${encodeURIComponent(slug)}`, getSecret(`GW_KEY_KITH_MEM_WORK_${slugToKeySuffix(slug)}`), WORK_TOOLS]),
       ];
       const [settled, delegated] = await Promise.all([
         Promise.all(checks.map(async ([label, route, tok, exp]) => ({ label, ...(await probeMcpRole(gwBase, route, tok, exp)) }))),
@@ -311,14 +440,13 @@ async function checkAll() {
       ]);
       const failed = settled.filter((c) => !c.ok);
       const syncScriptOk = fs.existsSync(GATEWAY_SYNC_SCRIPT);
-      const needsSync = failed.some((f) => f.label.startsWith('work:') && (f.code === 'auth_or_route' || f.code === 'missing_token' || f.code === 'rbac_mismatch'));
       const ok = failed.length === 0 && delegated.ok && syncScriptOk;
       return {
         id: 'mcp-gateway-hub',
         kind: 'docker',
         ok,
         dockerState: d,
-        needsSync,
+        needsSync: false,
         delegatedRoute: { path: '/mcp/memory/delegated', unauthenticatedStatus: delegated.status ?? 0, ok: delegated.ok },
         detail: ok
           ? `container ${d.detail}; RBAC OK (${settled.length} role(s)); delegated=/mcp/memory/delegated(unauth=401); syncScript=ok (${GATEWAY_ROOT})`
@@ -410,18 +538,19 @@ async function main() {
     }
   }
 
-  const allOk = components.every((c) => c.ok);
-  const reconciliation = readMemoryReconciliationState();
-  const warning = formatReconciliationWarning(reconciliation);
-  const warnings = warning ? [warning] : [];
+  const goalDb = readGoalDbHealth();
+  const liveMemoryLineage = components.find((c) => c.id === 'com.kith.memory')?.lineage ?? null;
+  const warnings = formatGoalDbWarnings(goalDb, liveMemoryLineage);
+  const allComponents = [...components, formatGoalDbComponent(goalDb, warnings)];
+  const allOk = allComponents.every((c) => c.ok);
   const payload = {
     checkedAt: new Date().toISOString(),
     ok: allOk,
     recovered,
     recoveryActions,
-    ...(reconciliation ? { reconciliation } : {}),
+    ...(goalDb ? { goalDb } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
-    components: components.map(({ id, ok, detail, lineage, cognition, delegatedRoute }) => ({
+    components: allComponents.map(({ id, ok, detail, lineage, cognition, delegatedRoute }) => ({
       id,
       ok,
       detail: redact(detail),
@@ -440,7 +569,7 @@ async function main() {
       console.log(`  [${c.ok ? 'OK' : 'FAIL'}] ${c.id} — ${c.detail}`);
     }
     for (const w of warnings) {
-      console.log(`  [WARN] ${redact(w)}`);
+      console.log(`  [ERROR] ${redact(w)}`);
     }
     if (recoveryActions.length > 0) {
       console.log('Recovery actions:');

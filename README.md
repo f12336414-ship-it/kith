@@ -108,7 +108,6 @@ npm ci
 npm run build
 
 export KITH_WORKSPACE_DIR="$PWD/workspace-goal"
-export KITH_RUNTIME_MODE=goal
 npm start
 ```
 
@@ -121,9 +120,9 @@ npm run pair
 
 打开 **http://127.0.0.1:3190**，输入一次性配对码（5 分钟有效）。Web 服务只监听回环地址；浏览器配对会话默认有效 30 天。进入「模型与设置 → 模型与连接」，添加并验证 API 连接，再分别分配主对话和后台任务模型。验证远程 API 会发出一次短请求，可能计费；本机回环 OpenAI 兼容接口可免密。
 
-> 新建数据库时不指定运行时，程序默认仍选择旧版 legacy 路径以兼容既有部署。使用 Goal 请明确设置 `KITH_RUNTIME_MODE=goal`。已有合法 Goal 数据库可自动识别；旧数据库、混合库或未审核的演练库不会被强行当作 Goal 执行。
+> 当前 `src/main.ts` 仅启动 Goal 运行时；旧版 legacy 运行时入口已移除。已有合法 Goal 数据库可直接打开；不要将旧数据库或混合库强行当作 Goal 数据库运行。
 
-可选守护启动：在相同工作区、运行时与环境变量配置下运行 `npm run start:supervised`。Watchdog 提供进程健康核实、重启与有条件源码回滚；**源码回滚不是数据迁移回滚**。旧版 macOS 部署脚本 `bash scripts/setup-macos.sh` 仍可用于已有部署的依赖和 launchd 管理，但不是 Goal 模式切换或新 ACP 镜像配置工具，请检查实际启动环境。
+可选守护启动：在相同工作区、运行时与环境变量配置下运行 `npm run start:supervised`。Watchdog 提供进程健康核实、重启与有条件源码回滚；**源码回滚不是数据迁移回滚**。旧版 macOS 部署脚本 `bash scripts/setup-macos.sh` 仍可用于已有部署的依赖和 launchd 管理，请检查实际启动环境。
 
 ### 启用可选 Docker 执行
 
@@ -140,7 +139,6 @@ node scripts/build-goal-acp-image.mjs
 | 环境变量 | 用途 |
 | --- | --- |
 | `KITH_WORKSPACE_DIR` | 数据工作区；默认项目下的 `workspace/`，建议使用独立路径 |
-| `KITH_RUNTIME_MODE` | `goal` 或 `legacy`；不得强制覆盖数据库运行时身份 |
 | `KITH_PORT` | Web 回环监听端口，默认 `3190` |
 | `KITH_GOAL_ACP_IMAGE_ID` | 经审核的 OpenCode ACP 精确 Docker 镜像 ID |
 | `KITH_GOAL_NATIVE_CODEX_IMAGE_ID` | 经审核的原生 Codex 精确 Docker 镜像 ID |
@@ -148,25 +146,9 @@ node scripts/build-goal-acp-image.mjs
 
 已有 macOS 独立工作浏览器还可参考 `bash scripts/browser-container.sh up` 的容器浏览器部署方式（本机 CDP/noVNC，需独立配置登录、代理与实际连接核实）。浏览器启动或登录成功不代表新的 Goal 写操作已经获得授权。
 
-## 现有工作区迁移
+## 现有工作区与历史数据
 
-**更新代码不等于已迁移真实用户数据。** 旧 Workstream、Mission、Task 和历史对话不会由普通启动命令自动转换或自动重放。先停止旧运行时，备份整个工作区（数据库、原始消息与冷库、附件、配置、技能、凭据和浏览器档案），再在独立位置演练，避免破坏历史。
-
-构建后运行只读来源演练（目标目录必须是独立的新目录）：
-
-```bash
-node scripts/rehearse-goal-migration.mjs LEGACY_DB NEW_DESTINATION [PROJECTS_DIR]
-```
-
-演练生成独立的暂停候选库、原数据库备份及 `migration-report.json`，审核历史数量、原计划/触发映射、外部正文证据、未结操作以及两份精确摘要。旧 CSDN、X、邮箱等 Work 的目标和可核实历史可被映射；不支持或证据不足的旧语义保留为待核实，不沿用旧授权，也不执行旧任务回放。
-
-核实所有阻断并由所有者明确确认两份摘要后，才允许使用：
-
-```bash
-node scripts/activate-goal-migration.mjs activate WORKSPACE REHEARSAL LEGACY_SNAPSHOT_SHA256 REVIEWED_CANDIDATE_SHA256 --confirm-exact-snapshot
-```
-
-切换程序检查独占工作区、来源库未变化、候选库内容封印、外部历史以及未结执行；原配置和档案保持原位，备份留存。迁移目标保持暂停、能力和授权待核实，可在 Task 中浏览原有 Work 历史、发起复评并在核实后恢复。没有新业务活动且满足严格回滚条件时，才允许由迁移工具回退；不要用旧版程序直接打开已切换的 Goal 数据库。详细见 [迁移实现与审核记录](docs/GOAL-RUNTIME-REFORM.md)。
+**更新代码不会自动转换旧版工作区数据，也不会自动重放历史任务。** 旧版 legacy 迁移演练与切换脚本已从仓库移除；升级前请先停止运行中进程并完整备份工作区（数据库、原始消息与冷库、附件、配置、技能、凭据和浏览器档案）。已有 Goal 数据库可直接启动，如涉及旧版归档库审计，请参阅历史记录及 [Goal 运行时改造记录](docs/GOAL-RUNTIME-REFORM.md)。
 
 ## 当前支持范围与限制
 
@@ -185,8 +167,7 @@ node scripts/activate-goal-migration.mjs activate WORKSPACE REHEARSAL LEGACY_SNA
 | `npm run check:arch` | 分层、依赖方向与架构约束 |
 | `npm run typecheck` | 服务端与前端类型检查 |
 | `npm run build` | 编译到 `dist/` |
-| `npm test` | 自动化测试；真实容器/浏览器门禁需要对应环境 |
-| `npm run verify:sandbox` | 实际 Docker、镜像与 ACP、真实 Chromium及完整测试套件；需要可用 Docker 和浏览器，内存服务交叉测试按 CI 配置准备 |
+| `npm test` | 构建并运行自动化测试（`node --test tests/*.test.mjs`）；真实容器/浏览器门禁按对应环境变量启用 |
 | `npm run pair` | 本机生成一次性浏览器配对码 |
 | `npm run start:supervised` | Watchdog 守护运行 |
 
@@ -202,12 +183,12 @@ src/
 ├── runtime/        Main、Goal 调度/执行、恢复、授权、诊断和复评
 ├── adapters/       SQLite、模型、ACP、浏览器、MCP、沙箱及记忆服务适配
 ├── wiring/         Goal 运行时与 Web 控制面的组合装配
-├── main.ts         按工作区身份选择运行时；不同时运行新旧调度器
+├── main.ts         Goal 运行时唯一启动入口
 └── watchdog/       独立进程守护
 web/                正式工作台与设置界面（Goal: goal-app.html）
 ```
 
-源码与运行数据分离，工作区内的数据库、配置、成果、日志和凭据不应提交到 Git。代码中的旧版运行路径仅用于兼容尚未迁移的工作区；目标运行时以新的持久化契约为准。
+源码与运行数据分离，工作区内的数据库、配置、成果、日志和凭据不应提交到 Git。
 
 ## 延伸文档
 

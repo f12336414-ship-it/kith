@@ -40,9 +40,21 @@ function localModel(t,model,key){
 async function startBrowser(t,root){
   const listen=net.createServer();await new Promise(r=>listen.listen(0,'127.0.0.1',r));const port=listen.address().port;await new Promise(r=>listen.close(r));
   const child=spawn(process.env.KITH_GOAL_BROWSER_BIN,['--headless=new','--no-sandbox','--use-mock-keychain','--disable-dev-shm-usage','--disable-gpu','--no-first-run','--disable-background-networking','--remote-debugging-address=127.0.0.1','--remote-debugging-port='+port,'--user-data-dir='+join(root,'chrome'),'about:blank'],{stdio:'ignore'});
-  t.after(async()=>{child.kill('SIGTERM');if(child.exitCode===null)await Promise.race([new Promise(r=>child.once('exit',r)),wait(1500)]);if(child.exitCode===null)child.kill('SIGKILL');});
+  let cdp,closing;
+  const close=()=>closing??=(async()=>{
+    try{cdp?.close();}catch{}
+    if(child.exitCode===null&&child.signalCode===null){
+      try{child.kill('SIGTERM');}catch{}
+      await Promise.race([new Promise(r=>child.once('exit',r)),wait(1500)]);
+      if(child.exitCode===null&&child.signalCode===null){
+        try{child.kill('SIGKILL');}catch{}
+        await Promise.race([new Promise(r=>child.once('exit',r)),wait(1000)]);
+      }
+    }
+  })();
+  t.after(close);
   const target=await until(async()=>{const r=await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(800)});return (await r.json()).find(x=>x.type==='page');},'Chromium page not available',12000);
-  const cdp=await CdpSessionClient.connect(target.webSocketDebuggerUrl);t.after(()=>cdp.close());
+  cdp=await CdpSessionClient.connect(target.webSocketDebuggerUrl);
   const errors=[],notFound=[];cdp.onEvent('Runtime.exceptionThrown',e=>errors.push(e.exceptionDetails?.exception?.description??e.exceptionDetails?.text));cdp.onEvent('Network.responseReceived',e=>{if(e.response?.status===404&&e.response.url.includes('/api/'))notFound.push(e.response.url);});
   await cdp.send('Runtime.enable');await cdp.send('Page.enable');await cdp.send('Network.enable');await cdp.send('Network.setBlockedURLs',{urls:['https://*']});
   async function evaluate(code){const r=await cdp.send('Runtime.evaluate',{expression:code,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description??r.exceptionDetails.text);return r.result.value;}
@@ -59,7 +71,7 @@ async function startBrowser(t,root){
     await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',x:point.x,y:point.y,button:'left',buttons:1,clickCount:1});await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x,y:point.y,button:'left',buttons:0,clickCount:1});};
   const fill=async (s,v)=>{await see(s);const tag=await evaluate(`document.querySelector(${JSON.stringify(s)}).tagName`);
     if(tag==='SELECT'){await evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(s)});el.scrollIntoView({block:'center'});el.focus();el.value=${JSON.stringify(v)};el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));})()`);}
-    else{await click(s);assert.equal(await evaluate(`document.activeElement===document.querySelector(${JSON.stringify(s)})`),true,'input focus '+s);await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'a',code:'KeyA',modifiers:2,windowsVirtualKeyCode:65});await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'a',code:'KeyA',modifiers:2,windowsVirtualKeyCode:65});if(v)await cdp.send('Input.insertText',{text:v});else {await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});}}
+    else{await click(s);assert.equal(await evaluate(`document.activeElement===document.querySelector(${JSON.stringify(s)})`),true,'input focus '+s);const selectAllMod=process.platform==='darwin'?4:2;await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'a',code:'KeyA',modifiers:selectAllMod,windowsVirtualKeyCode:65,commands:['selectAll']});await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'a',code:'KeyA',modifiers:selectAllMod,windowsVirtualKeyCode:65});if(v)await cdp.send('Input.insertText',{text:v});else {await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});}}
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(s)}).value`),v,'input changed '+s);};
   const text=async(s,value)=>until(()=>evaluate(`document.querySelector(${JSON.stringify(s)})?.textContent.includes(${JSON.stringify(value)})`),'missing text '+value);
   const fetchJson=(url,opts={})=>evaluate(`fetch(${JSON.stringify(url)},${JSON.stringify(opts)}).then(async r=>({status:r.status,body:await r.json()}))`);
@@ -85,22 +97,22 @@ async function startBrowser(t,root){
     },'active view did not acquire a stable layout: '+name);}catch(error){throw Error(error.message+' '+JSON.stringify(latest));}
   }
   const screenshot=async name=>{if(!process.env.KITH_UI_SCREENSHOT_DIR)return;mkdirSync(process.env.KITH_UI_SCREENSHOT_DIR,{recursive:true});const r=await cdp.send('Page.captureScreenshot',{format:'png'});writeFileSync(join(process.env.KITH_UI_SCREENSHOT_DIR,name+'.png'),Buffer.from(r.data,'base64'));};
-  return {cdp,evaluate,visible,see,click,fill,text,fetchJson,viewport,viewLayout,screenshot,errors,notFound};
+  return {cdp,close,evaluate,visible,see,click,fill,text,fetchJson,viewport,viewLayout,screenshot,errors,notFound};
 }
 
 test('actual Goal homepage restores formal shell, owner settings, model changes, persona and mobile layout',{skip:!process.env.KITH_GOAL_BROWSER_BIN,timeout:150000},async t=>{
   const root=mkdtempSync(join(tmpdir(),'kith-production-ui-')),workspace=join(root,'work'),home=join(root,'home');mkdirSync(workspace);mkdirSync(home);
   const chat=await localModel(t,'ui-chat-fixture','synthetic-ui-main-secret-9876'),task=await localModel(t,'ui-task-fixture','synthetic-ui-task-secret-9876');
-  let processHandle,logs='';
+  let processHandle,browserHandle,logs='';
   async function stop(){if(!processHandle||processHandle.exitCode!==null||processHandle.signalCode!==null)return;processHandle.kill('SIGTERM');await Promise.race([new Promise(r=>processHandle.once('exit',r)),wait(4000)]);if(processHandle.exitCode===null&&processHandle.signalCode===null){processHandle.kill('SIGKILL');await Promise.race([new Promise(r=>processHandle.once('exit',r)),wait(1500)]);}}
-  t.after(async()=>{await stop();rmSync(root,{recursive:true,force:true});});
+  t.after(async()=>{await browserHandle?.close();await stop();rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});});
   async function launch(){logs='';const env={...process.env,HOME:home,KITH_WORKSPACE_DIR:workspace,KITH_PORT:'0',KITH_RUNTIME_MODE:'goal'};delete env.KITH_GOAL_ACP_IMAGE_ID;delete env.KITH_GOAL_NATIVE_CODEX_IMAGE_ID;
     processHandle=spawn(process.execPath,['dist/main.js'],{env,stdio:['ignore','pipe','pipe']});processHandle.stdout.on('data',c=>logs+=c);processHandle.stderr.on('data',c=>logs+=c);
     return until(()=>{if(processHandle.exitCode!==null)throw Error(logs);return /Goal runtime ready on (http:\/\/127\.0\.0\.1:\d+)/.exec(logs)?.[1];},'actual Goal runtime failed to start');}
   let base=await launch();const sessions=new WebSessions(workspace,join(home,'.local','state','kith'));
   assert.ok([401,403].includes((await fetch(base+'/api/settings')).status),'unpaired settings must be denied');
   for(const endpoint of ['/api/settings','/api/models/routes','/api/secrets','/api/mcps'])assert.ok([401,403].includes((await fetch(base+endpoint,{method:'PUT',headers:{Origin:base,'Content-Type':'application/json'},body:'{}'})).status),'unpaired mutation '+endpoint);
-  const browser=await startBrowser(t,root);const {cdp,evaluate,see,click,fill,text,fetchJson,viewport,viewLayout,screenshot}=browser;
+  const browser=await startBrowser(t,root);browserHandle=browser;const {cdp,evaluate,see,click,fill,text,fetchJson,viewport,viewLayout,screenshot}=browser;
   await viewport(1440,900);await cdp.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'dark'}]});
   async function pair(){await cdp.send('Page.navigate',{url:base+'/'});await see('#code');await until(()=>evaluate("document.readyState==='complete'"),'pair form module not loaded');await fill('#code',sessions.issue());await click('#pair button');await see('.app-shell',16000);}
   // Separate display of the static shell from actual module readiness. Hold the real
@@ -203,7 +215,7 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   await click('#settings-root [data-sec=mcps]');await see('#mcp-form');await fill('#mcp-name','ui-fixture-readonly');await fill('#mcp-transport','http');await fill('#mcp-url','http://127.0.0.1:9/mcp');await click('#mcp-form button[type=submit]');
   await until(async()=>{const r=(await fetchJson('/api/mcps')).body;return r.servers?.some(x=>x.name==='ui-fixture-readonly')&&r.availability?.some(x=>x.name==='ui-fixture-readonly'&&x.status==='review_required');},'new MCP config must remain awaiting review');await text('#settings-pane-content','ui-fixture-readonly');
   await click('#settings-root [data-sec=sandbox]');await see('#goal-env-status');await see('#goal-memory-config');
-  await click('#settings-root [data-sec=health]');await see('#btn-run-doctor');assert.equal(await evaluate("document.querySelector('#btn-maint').disabled"),true);await click('#btn-run-doctor');await text('#settings-pane-content','Goal 运行时');
+  await click('#settings-root [data-sec=health]');await see('#btn-run-doctor');assert.equal(await evaluate("document.querySelector('#btn-maint')"),null);await click('#btn-run-doctor');await text('#settings-pane-content','Goal 运行时');
   await click('#btn-close-settings');await click('.nav-item[data-view=chat]');await fill('#chat-input','你好，检查配置');await click('#chat-form button[type=submit]');
   await until(()=>chat.seen.some(x=>x.model===chat.model&&x.prompt.includes('You are Kith Main')&&x.prompt.includes('界面验收语气标记')),'Main did not use saved model and persona');await text('#chat-history','配置验收通过');
   await fill('#chat-input','创建临时验收目标');await click('#chat-form button[type=submit]');
@@ -253,9 +265,9 @@ async function onboarding(t,{legacy=false,bridgeImage,configuredOnly=false,fakeE
   const saved=legacy?{revision:7,connections:[historyAgy],defaults:{chat:choice,task:choice,chatFallbacks:[choice]},workstreams:{legacy:{task:choice}}}:null;
   if(saved){mkdirSync(join(workspace,'config'));writeFileSync(join(workspace,'config','settings.json'),JSON.stringify({models:saved,memoryService:{enabled:false}}));}
   if(legacy||fakeExecution)for(const name of ['agy','antigravity','codex','gemini','claude','opencode','docker'])writeFileSync(join(root,name),'#!/bin/sh\nprintf invoked >> "'+marker+'"\nexit 1\n',{mode:0o700});
-  let child,logs='',base;
+  let child,browserHandle,logs='',base;
   const stop=async()=>{if(!child||child.exitCode!==null||child.signalCode!==null)return;child.kill('SIGTERM');await Promise.race([new Promise(r=>child.once('exit',r)),wait(4000)]);if(child.exitCode===null&&child.signalCode===null){child.kill('SIGKILL');await Promise.race([new Promise(r=>child.once('exit',r)),wait(1500)]);}};
-  t.after(async()=>{await stop();rmSync(root,{recursive:true,force:true});});
+  t.after(async()=>{await browserHandle?.close();await stop();rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});});
   async function launch(image=bridgeImage){
     logs='';
     const env={...process.env,HOME:home,KITH_WORKSPACE_DIR:workspace,KITH_PORT:'0',KITH_RUNTIME_MODE:'goal'};
@@ -270,6 +282,7 @@ async function onboarding(t,{legacy=false,bridgeImage,configuredOnly=false,fakeE
   }
   await launch();
   const browser=await startBrowser(t,root),sessions=new WebSessions(workspace,join(home,'.local','state','kith'));
+  browserHandle=browser;
   await browser.viewport(1440,900);
   async function pair(){
     const {cdp,evaluate,see,fill,click,visible}=browser;
