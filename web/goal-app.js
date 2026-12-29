@@ -186,11 +186,10 @@ document.addEventListener('click',async e=>{
   else if(a==='worker-retire'){if(!window.confirm('此工位停止接单，已有执行安全收尾；共享能力不会删除。'))return;route='/workers/'+id+'/retire';body={revision};}
   if(!route)return;b.disabled=true;try{await api(route,body);message('');await refresh(true);}catch(error){message(error.message);}finally{b.disabled=false;}
 });
-void refresh();setInterval(()=>void refresh(false),1500);
-
 $('chat-form').addEventListener('submit',async e=>{e.preventDefault();const input=e.target.querySelector('textarea'),text=input.value.trim();if(!text)return;
   const send=$('btn-send');if(send.disabled)return;send.disabled=true;try{await api('/chat',{requestId:crypto.randomUUID(),text});input.value='';await refresh(true);}catch(error){message(error.message);}finally{send.disabled=false;}
 });
 
 $('chat-input').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('chat-form').requestSubmit();}});
 bindMemory(api,esc,message);
+void refresh();setInterval(()=>void refresh(false),1500);

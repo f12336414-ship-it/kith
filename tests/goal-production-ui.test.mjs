@@ -42,7 +42,14 @@ async function startBrowser(t,root){
   async function evaluate(code){const r=await cdp.send('Runtime.evaluate',{expression:code,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description??r.exceptionDetails.text);return r.result.value;}
   const visible=s=>`(()=>{const el=document.querySelector(${JSON.stringify(s)});return !!el&&el.getClientRects().length>0&&getComputedStyle(el).visibility!=='hidden'})()`;
   const see=async(s,ms)=>{try{return await until(()=>evaluate(visible(s)),'missing visible '+s,ms);}catch(e){let state;try{state=await evaluate(`({active:document.querySelector('.settings-tab.active')?.dataset.sec,notice:document.querySelector('#settings-dialog [role=status]')?.textContent,pane:document.querySelector('#settings-pane-content')?.innerText.slice(0,350)})`);}catch{}throw Error(e.message+' '+JSON.stringify({state,errors}));}};
-  const click=async s=>{await see(s);const point=await until(()=>evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(s)});if(!el||el.disabled)return null;el.scrollIntoView({block:'center',inline:'center'});const r=el.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,node=document.elementFromPoint(x,y);return node&&(node===el||el.contains(node))?{x,y}:null;})()`),'element is not mouse-reachable: '+s);
+  const click=async s=>{await see(s);const point=await until(async()=>{
+      const hit=await evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(s)});if(!el||el.disabled||el.closest('[inert]'))return null;el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});const r=el.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,node=document.elementFromPoint(x,y);return node&&(node===el||el.contains(node))?{x,y}:null;})()`);
+      if(!hit)return false;
+      await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',x:hit.x,y:hit.y,button:'none',buttons:0});
+      const stillReachable=await evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(s)}),node=document.elementFromPoint(${hit.x},${hit.y});return !!el&&!el.disabled&&!el.closest('[inert]')&&!!node&&(node===el||el.contains(node))})()`);
+      return stillReachable?hit:false;
+    },'element is not mouse-reachable: '+s);
+    // Only pre-press reachability can retry. Once pressed, never repeat a user action.
     await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',x:point.x,y:point.y,button:'left',buttons:1,clickCount:1});await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x,y:point.y,button:'left',buttons:0,clickCount:1});};
   const fill=async (s,v)=>{await see(s);const tag=await evaluate(`document.querySelector(${JSON.stringify(s)}).tagName`);
     if(tag==='SELECT'){await evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(s)});el.scrollIntoView({block:'center'});el.focus();el.value=${JSON.stringify(v)};el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));})()`);}
@@ -89,8 +96,23 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   for(const endpoint of ['/api/settings','/api/models/routes','/api/secrets','/api/mcps'])assert.ok([401,403].includes((await fetch(base+endpoint,{method:'PUT',headers:{Origin:base,'Content-Type':'application/json'},body:'{}'})).status),'unpaired mutation '+endpoint);
   const browser=await startBrowser(t,root);const {cdp,evaluate,see,click,fill,text,fetchJson,viewport,viewLayout,screenshot}=browser;
   await viewport(1440,900);await cdp.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'dark'}]});
-  async function pair(){await cdp.send('Page.navigate',{url:base+'/'});await see('#code');await fill('#code',sessions.issue());await click('#pair button');await see('.app-shell',16000);}
-  await pair();
+  async function pair(){await cdp.send('Page.navigate',{url:base+'/'});await see('#code');await until(()=>evaluate("document.readyState==='complete'"),'pair form module not loaded');await fill('#code',sessions.issue());await click('#pair button');await see('.app-shell',16000);}
+  // Separate display of the static shell from actual module readiness. Hold the real
+  // startup module and the first real snapshot independently, just as a loaded CI host may.
+  let heldModule,heldSnapshot;
+  const holdStartup=cdp.onEvent('Fetch.requestPaused',e=>{
+    if(e.request.url===base+'/goal-app.js'&&!heldModule)heldModule=e;
+    else if(e.request.url===base+'/api/goal-runtime'&&!heldSnapshot)heldSnapshot=e;
+    else void cdp.send('Fetch.continueRequest',{requestId:e.requestId});
+  });
+  await cdp.send('Fetch.enable',{patterns:[{urlPattern:base+'/goal-app.js',requestStage:'Request'},{urlPattern:base+'/api/goal-runtime',requestStage:'Request'}]});
+  await pair();await until(()=>heldModule,'real startup module did not pause');
+  await see('#goal-ui-startup');
+  assert.deepEqual(await evaluate(`(()=>{const shell=document.querySelector('.app-shell'),nav=document.querySelector('.nav-item[data-view=growth]'),r=nav.getBoundingClientRect(),hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return {inert:shell.inert,busy:shell.getAttribute('aria-busy'),hit:hit===nav||nav.contains(hit)}})()`),{inert:true,busy:'true',hit:false},'static shell must not expose an unbound interactive navigation');
+  await cdp.send('Fetch.continueRequest',{requestId:heldModule.requestId});
+  await until(()=>heldSnapshot,'initial snapshot request did not pause');
+  await see('.app-shell:not([inert])[aria-busy=false]');
+  assert.equal(await evaluate(browser.visible('#goal-ui-startup')),false,'handler readiness removes loading hint even while the first API is pending');
   const cookie=(await cdp.send('Network.getCookies',{urls:[base+'/']})).cookies.map(c=>c.name+'='+c.value).join('; ');assert.ok(cookie);
   assert.equal((await fetch(base+'/api/settings',{method:'PUT',headers:{Cookie:cookie,Origin:'https://untrusted.example','Content-Type':'application/json'},body:'{}'})).status,403,'cross-origin mutation denied');
   assert.equal(await evaluate("document.title"),'Kith — 长期共行的 AI 伙伴');
@@ -100,7 +122,15 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   await viewport(2048,1060);
   // The hidden panel already contains the text “故障”; textContent alone cannot acknowledge navigation.
   assert.equal(await evaluate(browser.visible('#growth-panel')),false,'growth is initially hidden');
+  // A real input action must arrive at the same active button, not merely be ACKed by CDP.
+  await evaluate(`(()=>{const nav=document.querySelector('.nav-item[data-view=growth]');window.__growthPointerEvidence=[];for(const type of ['pointerdown','pointerup','click'])document.addEventListener(type,e=>{const target=e.target.closest('.nav-item');window.__growthPointerEvidence.push({type:e.type,trusted:e.isTrusted,target:target?.dataset.view,same:target===nav,viewport:[innerWidth,innerHeight]});},true);return true})()`);
   await click('.nav-item[data-view=growth]');
+  await until(()=>evaluate('window.__growthPointerEvidence.length>=3'),'trusted growth mouse events did not reach the renderer');
+  assert.deepEqual(await evaluate('window.__growthPointerEvidence'),['pointerdown','pointerup','click'].map(type=>({type,trusted:true,target:'growth',same:true,viewport:[2048,1060]})));
+  // Navigation completed despite the outstanding first data request; let real data populate the visible view.
+  assert.equal(await evaluate("document.querySelector('.nav-item[data-view=growth]').getAttribute('aria-pressed')"),'true','one trusted click navigates after handler readiness');
+  await cdp.send('Fetch.continueRequest',{requestId:heldSnapshot.requestId});await cdp.send('Fetch.disable');holdStartup();
+  await text('#growth-metrics','故障记录');
   const growth=await viewLayout('growth','#growth-panel','.growth-top');
   assert.deepEqual(growth.viewport,[2048,1060],'growth measured at requested desktop viewport');
   await text('#growth-panel','故障');
@@ -179,6 +209,27 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   await click('#btn-open-drawer');await see('.nav-item[data-view=tasks]');await click('.nav-item[data-view=tasks]');await see('#task-panel');assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth+2'),true);await screenshot('task-mobile');
   assert.deepEqual(browser.errors,[],'browser uncaught JS errors');assert.deepEqual(browser.notFound,[],'unknown API calls in production UI');
   const db=new DatabaseSync(join(workspace,'kith.db'),{readOnly:true});assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('tasks','missions','workstreams')").get().n,0);db.close();
-  await stop();base=await launch();await viewport(1440,900);await cdp.send('Page.navigate',{url:base+'/index.html'});await until(()=>evaluate(`location.origin===${JSON.stringify(base)}&&document.readyState==='complete'&&(document.querySelector('.app-shell')||document.querySelector('#code'))?true:false`),'index entry did not initialize');if(await evaluate(browser.visible('#code'))){await fill('#code',sessions.issue());await click('#pair button');}await see('#btn-open-settings');
-  const after=(await fetchJson('/api/models')).body;assert.equal(after.defaults.chat.connectionId,mainId);assert.equal(after.defaults.task.connectionId,taskId);assert.equal((await fetchJson('/api/settings')).body.settings.persona.stylePrompt,'界面验收语气标记');assert.deepEqual(browser.errors,[]);assert.deepEqual(browser.notFound,[]);
+  await stop();base=await launch();await viewport(1440,900);await cdp.send('Page.navigate',{url:base+'/index.html'});await until(()=>evaluate(`location.origin===${JSON.stringify(base)}&&document.readyState==='complete'&&(document.querySelector('.app-shell')||document.querySelector('#code'))?true:false`),'index entry did not initialize');if(await evaluate(browser.visible('#code'))){await fill('#code',sessions.issue());await click('#pair button');}await see('.app-shell:not([inert])[aria-busy=false]');await see('#btn-open-settings');
+  const after=(await fetchJson('/api/models')).body;assert.equal(after.defaults.chat.connectionId,mainId);assert.equal(after.defaults.task.connectionId,taskId);assert.equal((await fetchJson('/api/settings')).body.settings.persona.stylePrompt,'界面验收语气标记');
+  // A failed module must leave a real, recoverable startup error rather than a live-looking inert shell.
+  let failedStartup;
+  const failedLoad=cdp.onEvent('Fetch.requestPaused',e=>{failedStartup=e;});
+  await cdp.send('Fetch.enable',{patterns:[{urlPattern:base+'/goal-app.js',requestStage:'Request'}]});
+  await cdp.send('Page.reload',{ignoreCache:true});await until(()=>failedStartup,'startup failure fixture not reached');
+  await cdp.send('Fetch.failRequest',{requestId:failedStartup.requestId,errorReason:'Failed'});
+  await see('#goal-ui-startup[role=alert]');await text('#goal-ui-startup','界面初始化失败');await see('#goal-ui-reload');
+  assert.equal(await evaluate("document.querySelector('.app-shell').inert"),true,'failed initialization must not enable controls');
+  await cdp.send('Fetch.disable');failedLoad();
+  // Retry only via the visibly exposed reload link: no synthetic click or silent action replay.
+  // A separate backend failure after handlers bind must appear in the ordinary notice, not hide behind startup.
+  let failedSnapshot;
+  const failInitialApi=cdp.onEvent('Fetch.requestPaused',e=>{if(!failedSnapshot)failedSnapshot=e;else void cdp.send('Fetch.continueRequest',{requestId:e.requestId});});
+  await cdp.send('Fetch.enable',{patterns:[{urlPattern:base+'/api/goal-runtime',requestStage:'Request'}]});
+  await click('#goal-ui-reload');await until(()=>failedSnapshot,'initial API failure fixture not reached');
+  await see('.app-shell:not([inert])[aria-busy=false]');await see('#btn-open-settings');
+  assert.equal(await evaluate(browser.visible('#goal-ui-startup')),false);
+  await cdp.send('Fetch.fulfillRequest',{requestId:failedSnapshot.requestId,responseCode:503,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify({error:'合成启动数据暂时不可用'})).toString('base64')});
+  await cdp.send('Fetch.disable');failInitialApi();
+  await see('#notice');await text('#notice','合成启动数据暂时不可用');
+  assert.deepEqual(browser.errors,[]);assert.deepEqual(browser.notFound,[]);
 });
