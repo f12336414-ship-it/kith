@@ -63,12 +63,16 @@ test('Goal application actual paired HTTP settings, model verification and runti
   };
   const pair=await api('POST','/api/session/pair',{code:new WebSessions(workspace).issue()});
   assert.equal(pair.status,200);const owner={Cookie:pair.cookie.split(';')[0]},program={Authorization:'Bearer '+app.web.getAuthToken()};
-  for(const [method,url,body] of [['GET','/api/settings'],['PUT','/api/settings',{}],['GET','/api/models'],['POST','/api/models/probe',{}],['GET','/api/emails'],['POST','/api/emails',{}],['GET','/api/mcps'],['PUT','/api/mcps',{}],['GET','/api/secrets'],['PUT','/api/secrets',{}]]){
+  for(const [method,url,body] of [['GET','/api/settings'],['PUT','/api/settings',{}],['GET','/api/models'],['POST','/api/models/probe',{}],['GET','/api/emails'],['POST','/api/emails',{}],['GET','/api/mcps'],['PUT','/api/mcps',{}],['GET','/api/secrets'],['PUT','/api/secrets',{}],['GET','/api/channels/weixin/status'],['GET','/api/channels/qqbot/status']]){
     assert.equal((await api(method,url,body,program)).status,403,method+' '+url);
   }
   assert.equal((await api('PUT','/api/settings',{}, {...owner,Origin:'https://evil.invalid'})).status,403);
   const get=async url=>{const r=await api('GET',url,undefined,owner);assert.equal(r.status,200);return r.body;};
   const post=async(method,url,body)=>{const r=await api(method,url,body,owner);assert.equal(r.status,200,JSON.stringify(r.body));return r.body;};
+  const weixinStatus=await get('/api/channels/weixin/status');
+  const qqStatus=await get('/api/channels/qqbot/status');
+  assert.equal(typeof weixinStatus.enabled,'boolean');
+  assert.equal(typeof qqStatus.enabled,'boolean');
   let settings=await get('/api/settings'),catalog=await get('/api/models');
   assert.ok(settings.features.modelProbe);assert.equal(settings.features.oauth,false);
   assert.equal(settings.features.nativeAcpDirectory,true);assert.equal(catalog.acpApiBridge.state,'image_required');

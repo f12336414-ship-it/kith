@@ -15,7 +15,6 @@ import {GoalNativeEgress} from '../dist/adapters/sandbox/goal-native-egress.js';
 import {GoalAcpModelService} from '../dist/adapters/engines/acp/goal-acp-model-service.js';
 import {defaultEmailClientFactory} from '../dist/adapters/email/email-client-factory.js';
 import {buildBrowserLaunchArgs} from '../dist/adapters/browser/browser-launch-config.js';
-import {fetchPublicDiscoveryPage} from '../dist/adapters/capabilities/discovery-fetch.js';
 
 async function readN(s,n){
   if(!n)return Buffer.alloc(0);
@@ -71,13 +70,6 @@ test('both SOCKS spellings feed the actual native, model, IMAP and SMTP drivers 
     assert.deepEqual(seen.splice(0),[['native.example.invalid',443],['api.example.invalid',80],['127.0.0.1',12345],['mail.example.invalid',993],['mail.example.invalid',465]]);
   }
 });
-test('unreviewed public discovery refuses local DNS for all proxy routes instead of dropping public IP checks',async()=>{
-  for(const scheme of ['http','https','socks5','socks5h']){
-    const opts={lane:'task',taskId:'synthetic'},route=scheme+'://127.0.0.1:9';
-    await assert.rejects(fetchPublicDiscoveryPage('https://not-resolved.invalid/',opts,route),/prevalidated public IP/);
-    await assert.rejects(fetchPublicDiscoveryPage('https://127.0.0.1/',opts,route),/Private or reserved IP/);
-  }
-});
 test('browser never embeds proxy credentials in launch arguments and names both SOCKS routes for Chromium',()=>{
   const args={cdpPort:1111,profileDir:'synthetic',url:'about:blank'};
   assert.throws(()=>buildBrowserLaunchArgs({...args,proxyUrl:'socks5h://u:dummy-value@127.0.0.1:1080'}),e=>!e.message.includes('dummy-value'));
@@ -120,19 +112,6 @@ test('all supported schemes reject half-filled credentials before opening any co
       assert.throws(()=>createProviderProxy(raw),e=>/both credentials/.test(e.message)&&!e.message.includes('only-'));
     }
   }
-});
-test('legacy network probe uses the configured route without argv or UI credential leakage',async t=>{
-  const {probeUpstreamNetwork}=await import('../dist/adapters/config/auth-inspector.js');
-  let connection=0;
-  const port=await listener(t,async s=>{
-    let req='';while(!req.includes('\r\n\r\n'))req+=(await readN(s,1)).toString();
-    assert.match(req,/CONNECT oauth2.googleapis.com:443 HTTP\/1.1/);
-    assert.ok(req.toLowerCase().includes('proxy-authorization: basic '+Buffer.from('fixture:dummy-only').toString('base64').toLowerCase()));
-    connection++;s.end('HTTP/1.1 502 Rejected\r\nContent-Length: 0\r\n\r\n');
-  });
-  const result=await probeUpstreamNetwork('http://fixture:dummy-only@127.0.0.1:'+port);
-  assert.equal(result.ok,false);assert.equal(connection,1);
-  assert.doesNotMatch(JSON.stringify(result),/dummy-only|fixture|127.0.0.1/);
 });
 test('browser container rejects embedded proxy credentials before invoking Docker or starting display services',()=>{
   const opts={env:{...process.env,KITH_CONTAINER_BROWSER_PROXY:'http://fixture:do-not-print@127.0.0.1:1080'},encoding:'utf8',timeout:5000};

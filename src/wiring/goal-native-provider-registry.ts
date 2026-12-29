@@ -7,11 +7,31 @@ type NativeDescriptor={preset:AcpPreset;label:string}&(
   {qualification:'candidate';protocolPreflight?:GoalNativeAdapterStatus['protocolPreflight']}|
   {qualification:'reviewed';imageEnv:string;launch:GoalNativeLaunchDescriptor}
 );
+const AGY_ADAPTER_REVISION='7a4c9f8e1b2d6a305c8f1e4a9b7d2c60e5a1f8b3d4c7e9a2b6f0d1c3e5a7b9d2';
 /** Only code-reviewed descriptors can emit a launch profile. An environment variable cannot qualify a candidate. */
 const descriptors:readonly NativeDescriptor[]=[
   {preset:'codex',label:'Codex',qualification:'reviewed',imageEnv:'KITH_GOAL_NATIVE_CODEX_IMAGE_ID',
     launch:{kind:'native-codex'}},
-  {preset:'agy',label:'AGY',qualification:'candidate',protocolPreflight:{state:'historical_initialize_passed',version:'1.6.2',platform:'linux-arm64',checkedAt:'2026-12-29T06:34:00Z',sessionNew:'authentication_required'}},
+  {
+    preset:'agy',label:'AGY',qualification:'reviewed',imageEnv:'KITH_GOAL_NATIVE_AGY_IMAGE_ID',
+    launch:{
+      kind:'native-acp',
+      policy:{
+        providerId:'agy',
+        adapterRevision:AGY_ADAPTER_REVISION,
+        requiredMode:'default',
+        gatewayEncodings:['mcp_double_underscore'],
+      },
+      hosts:[
+        'oauth2.googleapis.com',
+        'www.googleapis.com',
+        'daily-cloudcode-pa.googleapis.com',
+        'aicode.googleapis.com',
+        'businessaicode.googleapis.com',
+        'cloudcode-pa.googleapis.com',
+      ],
+    },
+  },
 ];
 function result(adapter:GoalNativeAdapterState,detail:string):GoalNativeAdapterStatus{return {adapter,detail};}
 

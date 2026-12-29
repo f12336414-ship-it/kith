@@ -172,7 +172,7 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
                 ${st.credTag ? `<span class="badge-pill">${escapeHtml(st.credTag)}</span>` : ''}
               </div>
               <div class="row-actions">
-                <button type="button" class="btn btn-sm btn-primary" data-site-open="${escapeHtml(s.id)}">${sync.pendingReq || sync.blockedWs.length ? '立即处理登录' : '打开 / 登录'}</button>
+                <button type="button" class="btn btn-sm ${features.loginRequests ? 'btn-primary' : ''}" data-site-open="${escapeHtml(s.id)}">${sync.pendingReq || sync.blockedWs.length ? '立即处理登录' : '打开 / 登录'}</button>
                 <button type="button" class="btn btn-sm" aria-expanded="false" aria-controls="${panelId}" data-site-cred-btn="${panelId}">配 Token / 凭据</button>
                 <button type="button" class="btn btn-sm btn-danger" data-site-del="${escapeHtml(s.id)}">删除</button>
               </div>
@@ -320,6 +320,7 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
 
   pane.querySelectorAll('[data-site-open]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (!features.loginRequests) return;
       const s = sites.find((item) => item.id === btn.dataset.siteOpen);
       if (!s) return;
       const sync = siteSyncInfo(s);
@@ -327,25 +328,7 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
         onOpenLogin?.(sync.pendingReq);
         return;
       }
-      const origLabel = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = '正在拉起...';
-      try {
-        const scopeId = sync.blockedWs[0] ? `ws:${sync.blockedWs[0].slug}` : 'main';
-        const { result } = await api('/api/login-requests', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ site: s.name, url: s.url, reason: `打开并登录 ${s.name}`, secretPrefix: s.secretPrefix, scopeId }),
-        });
-        const listRes = await api('/api/login-requests');
-        const found = (listRes.requests || []).find((r) => r.id === result.requestId);
-        if (found && onOpenLogin) onOpenLogin(found);
-      } catch (err) {
-        showToast(`打开失败：${err.message}`);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = origLabel || '打开 / 登录';
-      }
+      showToast('登录执行尚未接入已验证 Goal 沙箱');
     });
   });
 

@@ -1,11 +1,15 @@
-import {createHash} from 'node:crypto';
+import {lstatSync,readFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {createHash,randomUUID} from 'node:crypto';
+import {HttpError} from '../adapters/channels/web-http.js';
+import type {SettingsStore} from '../adapters/config/settings-store.js';
 import {GoalNativeEgress} from '../adapters/sandbox/goal-native-egress.js';
 import {configuredProxyUrl} from '../contracts/configured-proxy.js';
-import type {GoalAcpDockerCli} from '../adapters/sandbox/goal-acp-docker-cli.js';
+import {GoalAcpDockerCli} from '../adapters/sandbox/goal-acp-docker-cli.js';
 import {GoalAcpDockerSandbox} from '../adapters/sandbox/goal-acp-docker-sandbox.js';
-import {agyAuthorizationMetadataDigest} from '../adapters/sandbox/goal-agy-qualification-protocol.js';
+import {agyAuthorizationCode,agyAuthorizationMetadataDigest} from '../adapters/sandbox/goal-agy-qualification-protocol.js';
 import {GoalAgyPrivateTerminal,type AgyOwnerTerminal} from '../adapters/sandbox/goal-agy-private-terminal.js';
-import type {SqliteGoalAgyOwnerTickets} from '../adapters/storage/sqlite-goal-agy-owner-ticket.js';
+import {openGoalAgyQualificationStore,type SqliteGoalAgyOwnerTickets} from '../adapters/storage/sqlite-goal-agy-owner-ticket.js';
 import type {SqliteGoalAgyQualificationResources} from '../adapters/storage/sqlite-goal-agy-qualification.js';
 import {AGY_LOGIN_HOSTS,agyArtifact,type AgyQualificationPlatform} from './goal-native-agy-qualification.js';
 import {reviewedNativeAuthVolume} from './goal-native-config.js';
@@ -57,6 +61,7 @@ interface OwnerLoginOptions{
   proxyUrl:string;
   /** Re-read connection metadata and the current route from the trusted store, never an account credential. */
   currentConnection:()=>Promise<{id:string;revision:string;profileId?:string;proxyUrl:string}|null>;
+  onBlockedHost?:(host:string)=>void;onDiagnostic?:(code:string)=>void;
 }
 /** Actual caller must be the person in their private local terminal, not a remote assistant.
  * Does not create a volume, copy old profiles, expand egress/proxy or enable runtime admission.
@@ -96,7 +101,7 @@ export async function runAgyOwnerLogin(d:OwnerLoginOptions):Promise<AgyQualifica
         !d.signal.aborted&&d.tickets.consume(d.decisionDigest,scope,now()),
       reviewAuthorizationUrl:(url,image)=>image===r.imageId&&agyAuthorizationMetadataDigest(url)===r.metadata[0].authorizationMetadataDigest,
     }});
-    return await controller.run({stage:'login',imageId:r.imageId,volume,proxyUrl,signal:d.signal,networkStillReviewed:stillReviewed,ownerCode:async(url,s)=>{
+    return await controller.run({stage:'login',imageId:r.imageId,volume,proxyUrl,signal:d.signal,networkStillReviewed:stillReviewed,onBlockedHost:d.onBlockedHost,onDiagnostic:d.onDiagnostic,ownerCode:async(url,s)=>{
       if(s.aborted||!await stillReviewed())throw Error('Reviewed connection changed');
       const code=await d.terminal.code(url,s);
       if(!await stillReviewed()||s.aborted)throw Error('Reviewed connection changed');
@@ -117,5 +122,172 @@ export async function runAgyOwnerLoginAtLocalTerminal(d:Omit<OwnerLoginOptions,'
   finally{
     process.removeListener('SIGINT',abort);process.removeListener('SIGTERM',abort);
     process.removeListener('SIGHUP',abort);
+  }
+}
+
+/** Accept either a bare Google authorization code or an official/loopback callback URL containing `code`. */
+export function extractAgyAuthorizationCode(raw:unknown):string|null{
+  if(typeof raw!=='string')return null;
+  const trimmed=raw.trim();
+  if(!trimmed)return null;
+  const direct=agyAuthorizationCode(trimmed);
+  if(direct)return direct;
+  try{
+    const u=new URL(trimmed);
+    const official=u.protocol==='https:'&&u.hostname==='antigravity.google'&&!u.port;
+    const loopback=u.protocol==='http:'&&(u.hostname==='localhost'||u.hostname==='127.0.0.1');
+    if((!official&&!loopback)||u.username||u.password)return null;
+    return agyAuthorizationCode(u.searchParams.get('code'));
+  }catch{return null;}
+}
+
+export interface AgyWebLoginFlow{
+  flowId:string;
+  connectionId:string;
+  status:'awaiting_code'|'succeeded'|'failed';
+  authUrl?:string;
+  detail?:string;
+}
+function formatLoginFailure(reason:AgyQualificationResult['reason'],hosts?:ReadonlySet<string>,diag?:string):string{
+  const extra=[hosts?.size?'被拦/失败域名：'+[...hosts].join(', '):'',diag?'诊断：'+diag:''].filter(Boolean).join('；');
+  const suffix=extra?'（'+extra+'）':'';
+  if(reason==='login_route_unavailable')return '无法通过当前网络代理访问 Google 登录域名，请检查代理配置'+suffix;
+  if(reason==='physical_stop_unverified')return '登录容器停止状态待核实，请稍后重试'+suffix;
+  if(reason==='unreviewed_image')return '审查镜像或连接配置已变更，请重新校验'+suffix;
+  return '登录未完成（'+reason+'），请确认授权码有效后重试'+suffix;
+}
+interface ActiveWebLogin{
+  flowId:string;connectionId:string;abort:AbortController;
+  submitCode?:(code:string)=>void;rejectCode?:(err:Error)=>void;
+  done:Promise<AgyQualificationResult>;blockedHosts:Set<string>;diag:string;
+  status:'starting'|'awaiting_code'|'submitting';
+}
+
+/** Paired-owner Web UI facade over the audited Docker-isolated AGY login controller. */
+export class GoalAgyWebLoginManager{
+  private active:ActiveWebLogin|null=null;
+  constructor(
+    private readonly workspace:string,
+    private readonly settings:SettingsStore,
+    private readonly deps?:{cli?:GoalAcpDockerCli;now?:()=>number;urlTimeoutMs?:number},
+  ){}
+  private loadReview():AgyReviewedOwnerLogin|null{
+    try{
+      const file=join(this.workspace,'agy-qualification-review.json');
+      const stat=lstatSync(file);
+      if(!stat.isFile()||stat.isSymbolicLink()||stat.size>=65536)return null;
+      return JSON.parse(readFileSync(file,'utf8')) as AgyReviewedOwnerLogin;
+    }catch{return null;}
+  }
+  private currentConnection(connectionId:string){
+    const cfg=this.settings.get(),models=cfg.models;
+    const c=models.connections.find(x=>x.id===connectionId&&x.kind==='acp'&&x.acp.preset==='agy');
+    if(!c||c.kind!=='acp')return null;
+    const proxyUrl=typeof cfg.network?.proxyUrl==='string'?cfg.network.proxyUrl:'';
+    return {id:c.id,revision:String(models.revision),profileId:c.acp.profileId||undefined,proxyUrl};
+  }
+  private openDb(){
+    return openGoalAgyQualificationStore(join(this.workspace,'agy-qualification.db'));
+  }
+  isReady(connectionId:string,revision:number,profileId?:string,proxyUrl?:string):boolean{
+    const review=this.loadReview();
+    if(!review||review.connectionId!==connectionId||review.connectionRevision!==String(revision))return false;
+    if(review.profileId!==(profileId||undefined))return false;
+    return agyOwnerLoginScope(review,typeof proxyUrl==='string'?proxyUrl:'')!==null;
+  }
+  async start(connectionId:string):Promise<AgyWebLoginFlow>{
+    if(this.active)throw new HttpError(409,'已有进行中的隔离登录会话，请先完成或取消');
+    const review=this.loadReview(),cur=this.currentConnection(connectionId);
+    const scope=review&&cur?agyOwnerLoginScope(review,cur.proxyUrl):null;
+    if(!review||!cur||!scope||review.connectionId!==cur.id||review.connectionRevision!==cur.revision||review.profileId!==cur.profileId)
+      throw new HttpError(400,'当前连接尚未完成隔离登录前置审查，请先执行准备校验');
+    const store=this.openDb(),{resources,tickets}=store;
+    const now=(this.deps?.now??Date.now)();
+    const decisionDigest=digest(randomUUID());
+    if(!tickets.issue(decisionDigest,scope,now,now+15*60_000)){
+      store.close();
+      throw new HttpError(500,'无法创建登录票据');
+    }
+    const flowId=randomUUID(),abort=new AbortController();
+    let resolveUrl!:(url:string)=>void;
+    const urlPromise=new Promise<string>(r=>{resolveUrl=r;});
+    let submitCode!:(code:string)=>void,rejectCode!:(err:Error)=>void;
+    const codePromise=new Promise<string>((res,rej)=>{submitCode=res;rejectCode=rej;});
+    void codePromise.catch(()=>{});
+    const terminal:AgyOwnerTerminal={
+      confirm:async()=>true,
+      code:async(url,signal)=>{
+        resolveUrl(url);
+        let onAbort:()=>void=()=>{};
+        const aborted=new Promise<never>((_,rej)=>{
+          onAbort=()=>rej(Error('aborted'));
+          signal.addEventListener('abort',onAbort,{once:true});
+          if(signal.aborted)onAbort();
+        });
+        try{return await Promise.race([codePromise,aborted]);}
+        finally{signal.removeEventListener('abort',onAbort);}
+      },
+    };
+    const blockedHosts=new Set<string>();
+    const entry:ActiveWebLogin={flowId,connectionId,abort,submitCode,rejectCode,done:Promise.resolve({state:'qualification_required',productionReady:false,observation:'none',stopped:'not_started',reason:'login_unverified'}),blockedHosts,diag:'',status:'starting'};
+    const done=runAgyOwnerLogin({
+      review,decisionDigest,tickets,resources,cli:this.deps?.cli??new GoalAcpDockerCli(),
+      terminal,signal:abort.signal,now:this.deps?.now,proxyUrl:cur.proxyUrl,
+      onBlockedHost:h=>{if(blockedHosts.size<8)blockedHosts.add(h);},
+      onDiagnostic:c=>{entry.diag=c;},
+      currentConnection:async()=>this.currentConnection(connectionId),
+    }).finally(()=>{
+      store.close();
+      if(this.active?.flowId===flowId)this.active=null;
+    });
+    entry.done=done;
+    this.active=entry;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    const timedOut=new Promise<{kind:'timeout'}>(r=>{timer=setTimeout(()=>r({kind:'timeout'}),this.deps?.urlTimeoutMs??45_000);timer.unref();});
+    const outcome=await Promise.race([
+      urlPromise.then(authUrl=>({kind:'url' as const,authUrl})),
+      done.then(res=>({kind:'done' as const,res})),
+      timedOut,
+    ]);
+    if(timer)clearTimeout(timer);
+    if(outcome.kind==='url'){
+      entry.status='awaiting_code';
+      return {flowId,connectionId,status:'awaiting_code',authUrl:outcome.authUrl};
+    }
+    if(outcome.kind==='done'){
+      const res=outcome.res;
+      return res.observation==='local_auth_present'&&res.stopped==='confirmed'
+        ?{flowId,connectionId,status:'succeeded',detail:'隔离卷已有有效登录状态，登录容器已安全停止。'}
+        :{flowId,connectionId,status:'failed',detail:formatLoginFailure(res.reason,blockedHosts,entry.diag)};
+    }
+    abort.abort();
+    rejectCode(Error('timeout'));
+    await done.catch(()=>{});
+    return {flowId,connectionId,status:'failed',detail:'启动隔离登录容器超时，已停止并清理容器。'};
+  }
+  async submitCode(flowId:string,rawInput:unknown):Promise<AgyWebLoginFlow>{
+    const flow=this.active;
+    if(!flow||flow.flowId!==flowId)throw new HttpError(404,'登录会话不存在或已结束，请重新点击登录');
+    if(flow.status!=='awaiting_code')throw new HttpError(409,'登录会话正在处理中，请稍候');
+    const code=extractAgyAuthorizationCode(rawInput);
+    if(!code)throw new HttpError(400,'授权码格式无效：请粘贴 Google 返回的授权码（如 4/0A...）或完整回调链接');
+    flow.status='submitting';
+    flow.submitCode!(code);
+    const res=await flow.done;
+    return res.observation==='local_auth_present'&&res.stopped==='confirmed'
+      ?{flowId,connectionId:flow.connectionId,status:'succeeded',detail:'隔离账号登录成功，登录容器已安全停止。'}
+      :{flowId,connectionId:flow.connectionId,status:'failed',detail:formatLoginFailure(res.reason,flow.blockedHosts,flow.diag)};
+  }
+  async cancel(flowId:string):Promise<{ok:true}>{
+    const flow=this.active;
+    if(flow&&flow.flowId===flowId){
+      flow.abort.abort();
+      flow.rejectCode?.(Error('cancelled'));
+      await Promise.race([flow.done.catch(()=>{}),new Promise(r=>setTimeout(r,10_000).unref())]);
+    }
+    return {ok:true};
+  }
+  async close():Promise<void>{
+    if(this.active)await this.cancel(this.active.flowId);
   }
 }

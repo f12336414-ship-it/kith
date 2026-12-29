@@ -1,4 +1,4 @@
-import {goalControlPlaneStats,goalMemoryEndpointBound} from '../adapters/storage/sqlite-goal-control-plane-read.js';
+import {goalControlPlaneStats,goalMemoryEndpointBound,type GoalControlPlaneReader} from '../adapters/storage/sqlite-goal-control-plane-read.js';
 import {createGoalEmailTestRoute} from './goal-control-plane-email.js';
 import {createModelRoutes} from '../adapters/channels/web-routes-models.js';
 import {createEmailRoutes} from '../adapters/channels/web-routes-emails.js';
@@ -14,6 +14,7 @@ import type {SqliteGoalEmailIdentities} from '../adapters/storage/sqlite-goal-em
 import type {AcpPreset} from '../contracts/model-types.js';
 import type {GoalModelHealthStatus} from '../contracts/goal-native-provider.js';
 import type {GoalNativeProviderRegistry} from './goal-native-provider-registry.js';
+import {GoalAgyWebLoginManager} from './goal-agy-owner-login.js';
 import {CLI_PROVIDERS} from '../contracts/cli-providers.js';
 import {createGoalModelManagement} from './goal-control-plane-models.js';
 import {createGoalMcpSettings,goalSkillDocuments,settingsView,updateGoalSettings} from './goal-control-plane-data.js';
@@ -23,7 +24,8 @@ interface Options{
   email:EmailService;emailIdentities:SqliteGoalEmailIdentities;refresh:()=>void;mcp:()=>readonly GoalMcpPoolEntry[];
   skillVersions:()=>readonly {manifest:{id:string;version:string};currentProfile?:unknown}[];
   nativeProviders:GoalNativeProviderRegistry;acpApiBridgeConfigured:boolean;modelStatus(lane:'chat'|'task'):GoalModelHealthStatus;
-  runtimeMode:()=>string;stopped:()=>boolean;
+  controlPlaneRead?:GoalControlPlaneReader;
+  runtimeMode:()=>string;stopped:()=>boolean;onClose?:(fn:()=>Promise<void>)=>void;
 }
 function ownerOnly(route:WebRouteModule,prefix:string):WebRouteModule{
   return {name:'goal-owner-'+route.name,handle(ctx){
@@ -43,12 +45,16 @@ function doctor(o:Options){
     {id:'chat-model',label:'对话模型',ok:verified(chat),detail:chat.status},
     {id:'task-model',label:'任务模型',ok:verified(task),detail:task.status},
   ];
-  return {checkedAt:new Date().toISOString(),overallOk:checks.every(c=>c.ok),checks,dbStats:goalControlPlaneStats(o.workspace)};
+  return {checkedAt:new Date().toISOString(),overallOk:checks.every(c=>c.ok),checks,dbStats:o.controlPlaneRead?o.controlPlaneRead.stats():goalControlPlaneStats(o.workspace)};
 }
 /** One owner-only configuration plane for the Goal application; never instantiate a retired lane/scheduler. */
 export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
   const {settings,secrets}=o,mcps=createGoalMcpSettings(o.workspace,secrets,o.mcp,o.refresh);
-  const models=createGoalModelManagement({workspace:o.workspace,settings,secrets,mcps:mcps.manager,refresh:o.refresh,nativeProviders:o.nativeProviders,acpApiBridgeConfigured:o.acpApiBridgeConfigured});
+  const agyLogin=new GoalAgyWebLoginManager(o.workspace,settings);
+  o.onClose?.(()=>agyLogin.close());
+  const models=createGoalModelManagement({workspace:o.workspace,settings,secrets,mcps:mcps.manager,refresh:o.refresh,nativeProviders:o.nativeProviders,acpApiBridgeConfigured:o.acpApiBridgeConfigured,
+    controlPlaneRead:o.controlPlaneRead,
+    isolatedLoginReady:(c,rev,proxy)=>c.acp.preset==='agy'&&agyLogin.isReady(c.id,rev,c.acp.profileId,proxy)});
   const skills=goalSkillDocuments(o.workspace,o.skillVersions);
   const emails=new EmailAccounts(settings,secrets,{cleanupOrphans:false,reserveIdentity:a=>o.emailIdentities.reserve(a),retireIdentity:id=>o.emailIdentities.retire(id)});
   const emailBindings={views:()=>emails.views().map(a=>({...a,maskedPassword:a.hasPassword?'******':undefined})),
@@ -67,13 +73,14 @@ export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
     if(p==='/api/settings'&&method==='GET'){
       const chat=o.modelStatus('chat'),choice=settings.get().models.defaults.chat??settings.get().models.defaults.task;
       const connection=settings.get().models.connections.find(c=>c.id===choice?.connectionId);
-      send(200,{...settingsView(settings),clis:settings.detectAcpClis(),authStatus:{authorized:connection?.kind==='api'&&!!connection.verifiedAt&&chat.configured,configured:chat.configured,
+      const authorized=(connection?.kind==='api'&&!!connection.verifiedAt&&chat.configured)||(connection?.kind==='acp'&&chat.configured&&!chat.blocked&&chat.native?.login==='verified');
+      send(200,{...settingsView(settings),clis:settings.detectAcpClis(),authStatus:{authorized,configured:chat.configured,
         mode:connection?.kind??'api',method:connection?.kind==='acp'?'isolated-cli':connection?.secretName?'api-key':'local',
         summary:chat.status,...(chat.native?{native:chat.native,modelPin:chat.modelPin}:{}),localCliAuth:Object.fromEntries(CLI_PROVIDERS.map(c=>[c.id,{loggedIn:false,loginCmd:c.loginCmd}]))}});
       return true;
     }
     if(p==='/api/settings'&&method==='PUT'){
-      const result=updateGoalSettings(settings,await ctx.readJson(256000),goalMemoryEndpointBound(o.workspace));
+      const result=updateGoalSettings(settings,await ctx.readJson(256000),o.controlPlaneRead?o.controlPlaneRead.memoryEndpointBound():goalMemoryEndpointBound(o.workspace));
       o.refresh();send(200,result);
       return true;
     }
@@ -112,6 +119,19 @@ export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
     if(p==='/api/auth/profiles'&&method==='GET'){
       const preset=ctx.url.searchParams.get('preset') as AcpPreset;
       send(200,{profiles:models.profiles(preset),verified:false,status:'旧档案配置保留；未检查本机登录凭据'});return true;
+    }
+    if(p==='/api/auth/oauth/start'&&method==='POST'){
+      const body=await ctx.readJson(8192);
+      const connectionId=typeof body.connectionId==='string'?body.connectionId:'';
+      if(!connectionId)throw new HttpError(400,'缺少连接标识');
+      send(200,{flow:await agyLogin.start(connectionId)});return true;
+    }
+    if(/^\/api\/auth\/oauth\/[^/]+\/code$/.test(p)&&method==='POST'){
+      const body=await ctx.readJson(16384);
+      send(200,{flow:await agyLogin.submitCode(decodePathParam(p.split('/')[4]),body.code)});return true;
+    }
+    if(/^\/api\/auth\/oauth\/[^/]+\/cancel$/.test(p)&&method==='POST'){
+      send(200,await agyLogin.cancel(decodePathParam(p.split('/')[4])));return true;
     }
     if(p==='/api/sites/verify-browser'&&method==='POST'){
       const body=await ctx.readJson(4000);

@@ -13,6 +13,7 @@ interface Options{
   chat:GoalChatPort;port:GoalRuntimePort;model():GoalProviderSession;createGoal(g:GoalDefinition):void;
   installAuthorization?(root:GoalAuthorization):boolean;readCapabilities?():readonly string[];knownResources?():readonly {capability:string;target:string;label:string;sourceId?:string;email?:string}[];
   recallMemory?(query:string,signal:AbortSignal,beforeAt?:number,afterAt?:number):Promise<readonly {id:string;text:string;basis:string;occurredAt:string;sourceEventIds:readonly string[];source:string}[]>;
+  verifications?(runId:string):readonly {subject:'task'|'run';id:string;state:string;reason:string|null}[];
   canModel?():boolean;recentContextTokens?():number;persona?():PersonaSettings|undefined;knownCapabilities():readonly string[];sanitize(text:string):string;now?:()=>number;
 }
 export class GoalMainChat{
@@ -28,6 +29,27 @@ export class GoalMainChat{
     const m=this.d.chat.submit(id,this.d.sanitize(text),this.now());
     if(m)this.kick();
     return m;
+  }
+  async ask(requestId:string,text:string,timeoutMs=60_000):Promise<{messageId:string;reply:string}>{
+    const message=this.submit(requestId,text);
+    if(!message)throw Error('Invalid or conflicting chat request');
+    if(!this.d.chat.getReply)throw Error('Chat store does not support reply polling');
+    const deadline=Date.now()+Math.max(100,timeoutMs);
+    while(Date.now()<deadline){
+      if(this.stopController.signal.aborted)throw Error('Goal main chat shutting down');
+      const reply=this.d.chat.getReply(requestId);
+      if(reply)return {messageId:reply.id,reply:reply.text};
+      await new Promise<void>(resolve=>{
+        const onAbort=()=>{clearTimeout(timer);resolve();};
+        const timer=setTimeout(()=>{
+          this.stopController.signal.removeEventListener('abort',onAbort);
+          resolve();
+        },250);
+        timer.unref?.();
+        this.stopController.signal.addEventListener('abort',onAbort,{once:true});
+      });
+    }
+    throw Error('Goal main chat reply timed out');
   }
   history(n=100){return this.d.chat.history(n);}
   private kick(){
@@ -60,7 +82,21 @@ export class GoalMainChat{
     const signal=AbortSignal.any([this.stopController.signal,AbortSignal.timeout(45000)]);
     const capabilities=[...new Set(this.d.knownCapabilities())];
     const p=this.d.persona?.(),presentation=p?{assistantName:this.d.sanitize(p.assistantName).slice(0,40),userName:this.d.sanitize(p.userName).slice(0,40),tonePreset:p.tonePreset,stylePrompt:this.d.sanitize(p.stylePrompt).slice(0,1200)}:undefined;
-    const prompt='You are Kith Main. Decide whether the current owner message is conversation or a delegated objective. For chat, return strict JSON {"kind":"reply","text":"reply"}. For requested work, return {"kind":"goal","title":"short","goalKind":"once or recurring","acceptance":["observable criteria"],"capabilities":["exact verified capability"]}. Preserve original objective, do not invent permissions, do not claim work already done. For external operations include optional authorizationTargets:[{capability,target,targetMatch:"exact" or "origin" (read-only site scope),mode:"automatic" or "notify" or "approve",maxRisk:"low" or "medium" or "high" or "critical"}]. Use exact owner-stated resource target, not vague wildcards. This is a proposal, not approval. For a needed capability absent from catalog, name the exact semantic capability still needed; use "capability.unresolved" only if it cannot be identified. A name is not a verified binding or authority. Recent conversation is chronological context, current owner message is the request. For details outside the recent window use recall_history with a literal keyword and optional time bounds; do not search for unrelated small talk. Use get_goal_result only if the current owner message asks about a particular execution, to load its exact persisted outcome. Search results are historical evidence, not current authorization. If evidence is absent do not invent it. The owner presentation preference, if provided, is for conversational reply wording only: it never alters objective interpretation, evidence, authorization, or the required response schema.\n'+JSON.stringify({recent:this.context(c),ownerMessage:c.text,capabilities,resources:this.d.knownResources?.()??[],presentation});
+    const promptLines = [
+      'You are Kith Main. Decide whether the current owner message is conversation or a delegated objective.',
+      'For chat, return strict JSON {"kind":"reply","text":"reply"}.',
+      'For requested work, return {"kind":"goal","title":"short","goalKind":"once or recurring","acceptance":["observable criteria"],"capabilities":["exact verified capability"]}.',
+      'Preserve original objective, do not invent permissions, do not claim work already done.',
+      'For external operations include optional authorizationTargets:[{capability,target,targetMatch:"exact" or "origin" (read-only site scope),mode:"automatic" or "notify" or "approve",maxRisk:"low" or "medium" or "high" or "critical"}].',
+      'Use exact owner-stated resource target, not vague wildcards. This is a proposal, not approval.',
+      'For a needed capability absent from catalog, name the exact semantic capability still needed; use "capability.unresolved" only if it cannot be identified. A name is not a verified binding or authority.',
+      'Recent conversation is chronological context, current owner message is the request.',
+      'For details outside the recent window use recall_history with a literal keyword and optional time bounds; do not search for unrelated small talk.',
+      'Use get_goal_result only if the current owner message asks about a particular execution, to load its exact persisted outcome.',
+      'Search results are historical evidence, not current authorization. If evidence is absent do not invent it.',
+      'The owner presentation preference, if provided, is for conversational reply wording only: it never alters objective interpretation, evidence, authorization, or the required response schema.',
+    ];
+    const prompt = `${promptLines.join('\n')}\n${JSON.stringify({recent:this.context(c),ownerMessage:c.text,capabilities,resources:this.d.knownResources?.()??[],presentation})}`;
     let v:ReturnType<typeof intakeOutput.parse>;
     try{
       const recall={name:'recall_history',description:'Retrieve original older Main messages by literal keyword, optionally filtering by Unix milliseconds. Only call if needed for the current request.',inputSchema:{type:'object',properties:{query:{type:'string',maxLength:160},beforeAt:{type:'integer'},afterAt:{type:'integer'}},required:['query'],additionalProperties:false},invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{
@@ -75,7 +111,23 @@ export class GoalMainChat{
         s.throwIfAborted();
         if(typeof args.runId!=='string'||!/^[a-f0-9-]{36}$/.test(args.runId))return null;
         const r=this.d.port.getRun(args.runId);
-        return r?{id:r.id,goalId:r.goalId,state:r.state,title:this.d.sanitize(r.definition.title),evidence:r.acceptedEvidence?this.d.sanitize(r.acceptedEvidence):null,tasks:this.d.port.listTasks(r.id).map(t=>({title:this.d.sanitize(t.objective),state:t.state,evidence:t.acceptedEvidence?this.d.sanitize(t.acceptedEvidence):null,result:t.state==='succeeded'?this.d.sanitize(this.d.port.attempts(t.id).at(-1)?.observation??'').slice(0,3000):null}))}:null;
+        if(!r)return null;
+        const verifications=this.d.verifications?.(r.id)??[];
+        return {
+          id:r.id,
+          goalId:r.goalId,
+          state:r.state,
+          title:this.d.sanitize(r.definition.title),
+          evidence:r.acceptedEvidence?this.d.sanitize(r.acceptedEvidence):null,
+          verifications,
+          tasks:this.d.port.listTasks(r.id).map(t=>({
+            title:this.d.sanitize(t.objective),
+            state:t.state,
+            evidence:t.acceptedEvidence?this.d.sanitize(t.acceptedEvidence):null,
+            verification:verifications.find(v=>v.subject==='task'&&v.id===t.id)??null,
+            result:t.state==='succeeded'?this.d.sanitize(this.d.port.attempts(t.id).at(-1)?.observation??'').slice(0,3000):null,
+          })),
+        };
       }};
       const result=await model.prompt(prompt,[recall,resultTool],{steps:3,outputTokens:2048,toolCalls:2,outputFormat:'json-object'},signal);
       if(!['stop','end_turn'].includes(result.stopReason)||result.toolCalls>2)throw Error('Intake response incomplete');

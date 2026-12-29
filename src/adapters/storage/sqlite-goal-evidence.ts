@@ -109,6 +109,26 @@ export class SqliteGoalEvidence{
     if(a.observation)facts.push({ref:'observation:'+a.id,kind:'observation',text:this.sanitize(a.observation).slice(0,60000)});
     for(const row of committedGoalArtifacts(this.db,a,t)??[])facts.push({ref:'artifact:'+row.id,kind:'artifact',text:this.sanitize(String(row.content))});
     for(const row of this.db.prepare('SELECT id,capability,result_text FROM goal_read_receipts WHERE attempt_id=?').all(a.id))facts.push({ref:'read:'+row.id,kind:'read_receipt',text:String(row.result_text),capability:String(row.capability)});
+    const hasTable=(name:string)=>!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+    const readReceiptsCount=Number(this.db.prepare('SELECT count(*) n FROM goal_read_receipts WHERE attempt_id=?').get(a.id)?.n??0);
+    const actionAttemptsCount=hasTable('goal_action_attempts')
+      ? Number(this.db.prepare('SELECT count(*) n FROM goal_action_attempts WHERE attempt_id=?').get(a.id)?.n??0)
+      : 0;
+    const isolatedContainer=hasTable('goal_acp_resources')
+      ? !!this.db.prepare('SELECT 1 FROM goal_acp_resources WHERE attempt_id=? AND start_admitted=1 LIMIT 1').get(a.id)
+      : false;
+    facts.push({
+      ref:'host-execution:'+a.id,
+      kind:'execution_attestation',
+      text:JSON.stringify({
+        isolatedContainer,
+        capabilities:t.capabilities,
+        effectRisk:t.effectRisk,
+        hostReadReceipts:readReceiptsCount,
+        hostActionAttempts:actionAttemptsCount,
+        stopEvidence:a.stopEvidence,
+      }),
+    });
     if(run)facts.push(...this.historicalReads(t,run,a.number,this.now()));
     const requiredCapabilities=t.capabilities.filter(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.'));
     const mustSee=requiredCapabilities.flatMap(capability=>facts.find(f=>f.capability===capability&&['read_receipt','action_receipt'].includes(f.kind))??[]);

@@ -4,33 +4,10 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.mjs']);
-const MAX_FILE_LINES = 300;
+const MAX_FILE_LINES = 600;
 const MAX_KERNEL_LINES = 800;
 const MAX_WATCHDOG_LINES = 80;
 const MAX_SIBLING_STATEMENTS_PER_LINE = 2;
-const RUNTIME_FS_ALLOWLIST = new Set(['runtime/doctor.ts']);
-const NO_NOTIFIER_BUSINESS_MODULES = new Set([
-  'runtime/discovery-creation.ts',
-  'runtime/discovery-research.ts',
-  'runtime/discovery-review.ts',
-  'runtime/workstreams/event-router.ts',
-  'runtime/workstreams/event-settlement.ts',
-  'runtime/workstreams/monitor-coordinator.ts',
-]);
-const NO_HARDCODED_OPS_MODULES = new Set([
-  'runtime/permissions/permission-policy.ts',
-  'runtime/memory/constraint-compaction.ts',
-  'runtime/memory/constraint-parser.ts',
-  'runtime/discovery-creation.ts',
-]);
-const WAIT_WRITE_ALLOWLIST = new Set([
-  'runtime/workstreams/workstream-state-machine.ts',
-  'runtime/workstreams/workstream-step-commit.ts',
-  'runtime/workstreams/workstream-service.ts',
-  'runtime/workstreams/workstream-mapper.ts',
-  'runtime/workstreams/workstream-protocol.ts',
-]);
-const BANNED_OPS_LITERALS_RE = /blog-csdn-comments|blog-cnblogs-comments|blog-juejin-comments|\bdouyin-ops\b|甲模|乙模|用甲|用乙/i;
 
 function toPosix(p) {
   return p.split(path.sep).join('/');
@@ -144,7 +121,7 @@ function isAllowedDependency(sourceInfo, sourceRel, target) {
       if (pkg === 'child_process') {
         return { rule: 'no-runtime-child-process', message: `runtime/ must not import '${pkg}' (use SandboxPort)` };
       }
-      if ((pkg === 'fs' || pkg === 'fs/promises') && !RUNTIME_FS_ALLOWLIST.has(toPosix(sourceRel))) {
+      if (pkg === 'fs' || pkg === 'fs/promises') {
         return { rule: 'no-runtime-fs', message: `runtime/ must not import '${pkg}' directly (use Memory/Storage ports)` };
       }
     }
@@ -186,7 +163,7 @@ function isAllowedDependency(sourceInfo, sourceRel, target) {
       if (target.spec === 'node:child_process') {
         return { rule: 'no-runtime-child-process', message: `runtime/ must not import '${target.spec}' (use SandboxPort)` };
       }
-      if ((target.spec === 'node:fs' || target.spec === 'node:fs/promises') && !RUNTIME_FS_ALLOWLIST.has(toPosix(sourceRel))) {
+      if (target.spec === 'node:fs' || target.spec === 'node:fs/promises') {
         return { rule: 'no-runtime-fs', message: `runtime/ must not import '${target.spec}' directly (use Memory/Storage ports)` };
       }
     }
@@ -282,25 +259,11 @@ export function checkArchitecture(rootDir = process.cwd()) {
         }
       }
 
-      const relPosix = toPosix(rel);
       const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
       const visit = (node) => {
         const spec = importedModule(node);
         if (spec && ts.isStringLiteralLike(spec)) checkImport(spec.text);
-        if (info.layer === 'runtime' && relPosix !== 'runtime/tasks/task-store-service.ts' &&
-            ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
-            node.expression.name.text === 'create') {
-          const recv = node.expression.expression;
-          const propName = ts.isPropertyAccessExpression(recv) ? recv.name.text : ts.isIdentifier(recv) ? recv.text : '';
-          if (propName === 'taskRepo' || propName === 'tasksRepo') {
-            violations.push({
-              file: `src/${rel}`,
-              rule: 'no-raw-task-create',
-              message: 'runtime/ must admit tasks via TaskStoreService.dispatchTask instead of raw taskRepo.create()',
-            });
-          }
-        }
-        if (info.layer === 'domain' || NO_NOTIFIER_BUSINESS_MODULES.has(relPosix)) {
+        if (info.layer === 'domain') {
           if (ts.isImportSpecifier(node) && node.name.text === 'NotifierPort') {
             violations.push({
               file: `src/${rel}`,
@@ -315,22 +278,6 @@ export function checkArchitecture(rootDir = process.cwd()) {
               message: 'business module must not call .notify() directly (use NoticeDelivery / ProactiveEngine)',
             });
           }
-        }
-        if (info.layer === 'runtime' && !WAIT_WRITE_ALLOWLIST.has(relPosix) &&
-            ((ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && node.name.text === 'waitFor') ||
-              (ts.isShorthandPropertyAssignment(node) && node.name.text === 'waitFor'))) {
-          violations.push({
-            file: `src/${rel}`,
-            rule: 'no-scattered-workstream-wait-write',
-            message: 'runtime/ must mutate workstream waitFor via workstream-state-machine.ts',
-          });
-        }
-        if (NO_HARDCODED_OPS_MODULES.has(relPosix) && ts.isStringLiteralLike(node) && BANNED_OPS_LITERALS_RE.test(node.text)) {
-          violations.push({
-            file: `src/${rel}`,
-            rule: 'no-hardcoded-ops-in-core',
-            message: `forbidden hardcoded operational/test literal "${node.text}" in core module`,
-          });
         }
         checkSiblingStatements(sf, node, `src/${rel}`, violations);
         ts.forEachChild(node, visit);

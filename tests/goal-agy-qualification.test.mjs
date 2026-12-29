@@ -33,12 +33,14 @@ test('AGY plan pins official platforms and separates OAuth-only, consumer model 
   assert.throws(()=>agyArtifact('toString'));
   assert.equal(p.productionReady,false);assert.equal(p.login.actualLoginAllowed,false);
   assert.deepEqual(p.candidateVolume,account);
-  assert.ok(!AGY_LOGIN_HOSTS.some(h=>AGY_CONSUMER_MODEL_HOSTS.includes(h)||h.includes('*')||h==='storage.googleapis.com'));
+  assert.ok(AGY_LOGIN_HOSTS.every(h=>/^(?:accounts\.google\.com|antigravity\.google|[a-z0-9-]+\.googleapis\.com)$/.test(h)&&!h.includes('*')&&h!=='storage.googleapis.com'));
+  assert.ok(['oauth2.googleapis.com','daily-cloudcode-pa.googleapis.com','businessaicode.googleapis.com'].every(h=>AGY_LOGIN_HOSTS.includes(h)));
   assert.equal(newAgyProtocolProbeVolume().providerId,'agy-qualification-probe');
   assert.notDeepEqual(newAgyProtocolProbeVolume(),account);
-  const registry=new GoalNativeProviderRegistry({KITH_GOAL_NATIVE_AGY_IMAGE_ID:image});
-  assert.equal(registry.adapter('agy').adapter,'qualification_required');
-  assert.equal(registry.profile({kind:'acp',id:'fixture-account',acp:{preset:'agy',profileId:'historical-profile'}}),null);
+  assert.equal(new GoalNativeProviderRegistry({}).adapter('agy').adapter,'image_required');
+  const reviewedProfile=new GoalNativeProviderRegistry({KITH_GOAL_NATIVE_AGY_IMAGE_ID:image}).profile({kind:'acp',id:'fixture-account',acp:{preset:'agy',profileId:'historical-profile'}});
+  assert.equal(reviewedProfile?.kind,'native-acp');
+  assert.deepEqual(reviewedProfile.config.volume,account);
 });
 test('offline archive copy checks the exact bytes, no overwrite, symlink or spoofed pinned archive',async t=>{
   const dir=fs.mkdtempSync(join(tmpdir(),'agy-offline-fixture-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
@@ -169,7 +171,9 @@ test('qualification SQLite lease survives unverified stop/reopen and blocks a se
 
 import {agyAuthorizationMetadataDigest} from '../dist/adapters/sandbox/goal-agy-qualification-protocol.js';
 import {SqliteGoalAgyOwnerTickets} from '../dist/adapters/storage/sqlite-goal-agy-owner-ticket.js';
-import {agyOwnerLoginScope,runAgyOwnerLogin} from '../dist/wiring/goal-agy-owner-login.js';
+import {agyOwnerLoginScope,runAgyOwnerLogin,extractAgyAuthorizationCode,GoalAgyWebLoginManager} from '../dist/wiring/goal-agy-owner-login.js';
+import {SettingsStore} from '../dist/adapters/config/settings-store.js';
+import {createGoalControlPlaneRoutes} from '../dist/wiring/goal-control-plane-wiring.js';
 
 const metadataUrl=authUrl+'&response_type=code&scope=synthetic_scope&state=transient_state&code_challenge=one-time_challenge';
 const metadataDigest=agyAuthorizationMetadataDigest(metadataUrl);
@@ -337,4 +341,71 @@ test('owner changes route or cancels while local code is being entered; consumed
     assert.equal(f.state.codeSent,null,action);assert.equal(result.observation,'none');assert.equal(f.state.created,1);
     assert.equal(tickets.eligible(decision,scope,1500),false);
   }
+});
+
+test('extractAgyAuthorizationCode accepts raw code, official callback URL, and loopback callback URL only',()=>{
+  assert.equal(extractAgyAuthorizationCode('4/0A_test-code~1'), '4/0A_test-code~1');
+  assert.equal(extractAgyAuthorizationCode('  4/0A_test-code~1  '), '4/0A_test-code~1');
+  assert.equal(extractAgyAuthorizationCode('https://antigravity.google/oauth-callback?code=4%2F0A_test-1&state=xyz'), '4/0A_test-1');
+  assert.equal(extractAgyAuthorizationCode('http://localhost:8080/cb?code=abc_123'), 'abc_123');
+  assert.equal(extractAgyAuthorizationCode('http://127.0.0.1:9999/cb?code=abc_123'), 'abc_123');
+  assert.equal(extractAgyAuthorizationCode('https://evil.invalid/oauth-callback?code=abc_123'), null);
+  assert.equal(extractAgyAuthorizationCode('https://antigravity.google:8443/oauth-callback?code=abc_123'), null);
+  assert.equal(extractAgyAuthorizationCode('https://user:pass@antigravity.google/oauth-callback?code=abc_123'), null);
+  assert.equal(extractAgyAuthorizationCode(''), null);
+  assert.equal(extractAgyAuthorizationCode('abc\nrun'), null);
+  assert.equal(extractAgyAuthorizationCode(null), null);
+});
+
+test('GoalAgyWebLoginManager gates readiness, keeps flow alive on bad code, and completes on callback URL',async t=>{
+  const workspace=fs.mkdtempSync(join(tmpdir(),'agy-web-login-'));
+  t.after(()=>fs.rmSync(workspace,{recursive:true,force:true}));
+  const settings=new SettingsStore(workspace);
+  const conn={id:'fixture-account',name:'croa',kind:'acp',version:1,models:['gemini-4-neon'],maxTasks:1,
+    verifiedAt:'2026-12-21T00:00:00Z',httpMcp:true,acp:{preset:'agy',profileId:'historical-profile',authMethod:''}};
+  settings.update({models:{revision:9,connections:[conn],defaults:{chat:{connectionId:conn.id,model:''},task:{connectionId:conn.id,model:''}},workstreams:{}},network:{proxyUrl:''}});
+  const review={...reviewedLogin(),connectionRevision:'9'};
+  const {cli,state}=fakeCli([{kind:'authorization_url',url:metadataUrl}]);
+  t.mock.method(GoalNativeEgress.prototype,'verifyTls',async()=>{});
+  const mgr=new GoalAgyWebLoginManager(workspace,settings,{cli,now:()=>1500,urlTimeoutMs:5000});
+  t.after(()=>mgr.close());
+
+  assert.equal(mgr.isReady(conn.id,9,conn.acp.profileId,''),false);
+  await assert.rejects(()=>mgr.start(conn.id),e=>e.statusCode===400);
+  await assert.rejects(()=>mgr.submitCode('nonexistent',code),e=>e.statusCode===404);
+
+  fs.writeFileSync(join(workspace,'agy-qualification-review.json'),JSON.stringify(review),{mode:0o600});
+  assert.equal(mgr.isReady(conn.id,9,conn.acp.profileId,''),true);
+  assert.equal(mgr.isReady(conn.id,10,conn.acp.profileId,''),false);
+  assert.equal(mgr.isReady(conn.id,9,'other-profile',''),false);
+  assert.equal(mgr.isReady(conn.id,9,conn.acp.profileId,'bad://example.org'),false);
+
+  const started=await mgr.start(conn.id);
+  assert.equal(started.status,'awaiting_code');
+  assert.equal(started.authUrl,metadataUrl);
+  await assert.rejects(()=>mgr.start(conn.id),e=>e.statusCode===409);
+  await assert.rejects(()=>mgr.submitCode(started.flowId,'https://evil.invalid/cb?code=bad'),e=>e.statusCode===400);
+  assert.equal(state.codeSent,null);
+
+  const done=await mgr.submitCode(started.flowId,'https://antigravity.google/oauth-callback?code='+encodeURIComponent(code)+'&state=xyz');
+  assert.equal(done.status,'succeeded');
+  assert.equal(state.codeSent,code);
+});
+
+test('Goal control plane enforces owner-only session on /api/auth/oauth/start',async t=>{
+  const workspace=fs.mkdtempSync(join(tmpdir(),'agy-web-route-'));
+  t.after(()=>fs.rmSync(workspace,{recursive:true,force:true}));
+  const settings=new SettingsStore(workspace);
+  const routes=createGoalControlPlaneRoutes({
+    workspace,settings,secrets:{listMasked:()=>[],modelKeys:{get:()=>undefined}},
+    browsers:{get:()=>{throw Error('unused');}},email:{},emailIdentities:{reserve:()=>{},retire:()=>{},matches:()=>false},
+    refresh:()=>{},mcp:()=>[],skillVersions:()=>[],nativeProviders:new GoalNativeProviderRegistry({}),
+    acpApiBridgeConfigured:false,modelStatus:()=>({configured:false,label:'',status:'none'}),
+    runtimeMode:()=>'active',stopped:()=>false,
+  });
+  const basic=routes[0];
+  await assert.rejects(()=>basic.handle({
+    url:new URL('http://127.0.0.1:3190/api/auth/oauth/start'),method:'POST',ownerSessionKey:undefined,
+    res:{setHeader:()=>{}},sendJson:()=>{},readJson:async()=>({connectionId:'x'}),
+  }),e=>e.statusCode===403);
 });

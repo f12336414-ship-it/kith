@@ -66,6 +66,11 @@
 .send-btn{background:var(--action-primary);color:white}
 .send-btn:hover{background:var(--action-primary-hover)}
 .send-btn:disabled,.btn:disabled{opacity:.6;cursor:not-allowed}
+.btn-primary:disabled{background:var(--bg-muted);color:var(--text-muted);border-color:var(--border);opacity:.65;cursor:not-allowed}
+.growth-scroll{flex:1;min-height:0;overflow-y:auto;scrollbar-gutter:stable}
+.growth-page{margin:auto;max-width:1380px;padding:26px clamp(18px,2.55vw,42px) 38px;display:grid;grid-template-columns:minmax(0,1fr);gap:18px;font-size:14px;font-variant-numeric:tabular-nums}
+.growth-page h2{margin:0;font-size:23px;font-weight:650;letter-spacing:-.02em}
+.growth-top{display:flex;justify-content:space-between;align-items:center;gap:12px}
 #settings-root>.candidate-settings-error{grid-column:1/-1;padding:20px}
 .candidate-feature-note{border:1px solid var(--border);background:var(--bg-muted);border-radius:9px;padding:10px 12px;color:var(--text-muted);font-size:13px;margin:0 0 12px}
 @media(max-width:900px){.chat-scroll{padding:16px 12px}.composer-shell{padding:8px 12px 12px}.welcome{margin:24px auto 16px}.welcome h1{font-size:22px}.candidate-worker-page{padding:16px}.page-wrap-office{overflow-y:auto}.candidate-content-page{padding:16px}.chat-scope-bar{padding:7px 12px}.repo-link{display:none}.msg.user{max-width:90%}.composer .row-actions{flex-wrap:wrap}.candidate-task-grid{grid-template-columns:1fr}}

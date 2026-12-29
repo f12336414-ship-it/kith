@@ -8,6 +8,7 @@ export interface GoalChatPort{
   saveProposal(claim:GoalChatClaim,proposal:GoalChatProposal,now:number):boolean;
   defer?(claim:GoalChatClaim,retryAt:number):boolean;
   finish(claim:GoalChatClaim,text:string,goalId:string|null,now:number):boolean;
+  getReply?(requestId:string):GoalChatMessage|null;
   history(limit:number):readonly GoalChatMessage[];
   recentBefore(messageId:string,limit:number):readonly GoalChatMessage[];
   searchHistory?(query:string,limit:number):readonly GoalChatMessage[];

@@ -76,7 +76,7 @@ export function renderConnectionList(root, ctx) {
     const detail = c.models.join('、') || (goalNative?'尚无固定模型记录':'客户端自动选择');
     return `<article class="model-panel" data-id="${esc(c.id)}">
       <div class="model-actions"><strong>${esc(c.name)}</strong>
-        ${goalNative?`<span class="badge-pill badge-warn">${esc(nativeAdapterLabel(c))}</span>`:`<span class="badge-pill ${c.status === '已验证' ? 'badge-ok' : 'badge-warn'}">${esc(c.status)}</span>
+        ${goalNative?`<span class="badge-pill ${c.native?.adapter==='configured'&&c.native?.login==='verified'?'badge-ok':'badge-warn'}">${esc(nativeAdapterLabel(c))}</span>`:`<span class="badge-pill ${c.status === '已验证' ? 'badge-ok' : 'badge-warn'}">${esc(c.status)}</span>
         <span class="model-caption">${c.verifiedAt ? esc(new Date(c.verifiedAt).toLocaleString()) : ''}</span>`}
       </div>
       <div class="model-caption">${esc(caption.join(' · '))}</div>
@@ -87,12 +87,14 @@ export function renderConnectionList(root, ctx) {
         ${c.active.map(t => `<div>${esc(t.scopeId)} · ${esc(t.model || '自动')} · ${esc(t.status)} · ${esc(t.taskId)}</div>`).join('')}
       </details>
       <div class="model-actions">
+        ${c.isolatedLoginReady===true?'<button class="btn btn-sm btn-primary" data-isolated-login>登录隔离账号</button>':''}
         <button class="btn btn-sm" data-quota-refresh>刷新额度</button>
         <button class="btn btn-sm" data-test>验证 / 添加模型</button>
         <button class="btn btn-sm" data-edit>编辑</button>
         <button class="btn btn-sm btn-danger" data-remove ${busy || usage.length ? 'disabled title="请先改派并等任务结束"' : ''}>移除</button>
       </div>
       <div data-editor hidden></div>
+      <div data-isolated-oauth></div>
     </article>`;
   }
   root.innerHTML = `${addedId ? `<div class="model-notice model-actions"><b>连接已保存，现有分配保持不变</b>
@@ -134,6 +136,60 @@ export function renderConnectionList(root, ctx) {
       }
     });
     if(isGoalNative(c,ctx.features)){const check=card.querySelector('[data-test]');check.disabled=true;check.textContent='验证暂不可用';check.title=c.native?.detail||'当前隔离适配、登录与模型尚未核实，原连接记录保留。';}
+    if(c.isolatedLoginReady===true){
+      const loginBtn=card.querySelector('[data-isolated-login]');
+      const oauthBox=card.querySelector('[data-isolated-oauth]');
+      loginBtn?.addEventListener('click',e=>withBusyButton(e.currentTarget,'启动隔离登录…',async()=>{
+        const {flow}=await send('/api/auth/oauth/start',{connectionId:id});
+        if(!oauthBox.isConnected)return;
+        if(flow.status==='succeeded'){
+          oauthBox.innerHTML=`<div class="model-notice">${esc(flow.detail||'隔离账号已登录。')}</div>`;
+          return;
+        }
+        if(flow.status==='failed'||!flow.authUrl){
+          oauthBox.innerHTML=`<div role="alert" class="model-alert">${esc(flow.detail||'启动隔离登录失败')}</div>`;
+          return;
+        }
+        oauthBox.innerHTML=`<div class="model-notice">
+          <p>1. 点击下方链接在浏览器中登录 Google 账号；2. 复制页面给出的<strong>授权码</strong>或<strong>完整回调链接</strong>粘贴到下方并提交。</p>
+          <div class="model-actions">
+            <a class="btn btn-sm btn-primary" target="_blank" rel="noopener noreferrer" href="${esc(flow.authUrl)}">打开 Google 授权页面 ↗</a>
+          </div>
+          <label class="field">授权码或回调链接
+            <input type="password" name="isolatedCode" autocomplete="off" placeholder="粘贴 4/0A... 授权码或整条回调 URL">
+          </label>
+          <div class="model-actions">
+            <button type="button" class="btn btn-sm" data-oauth-cancel>取消</button>
+            <button type="button" class="btn btn-sm btn-primary" data-oauth-submit>完成登录</button>
+          </div>
+          <div class="model-caption" role="status" data-oauth-status></div>
+        </div>`;
+        const statusEl=oauthBox.querySelector('[data-oauth-status]');
+        oauthBox.querySelector('[data-oauth-cancel]').onclick=()=>withBusyButton(oauthBox.querySelector('[data-oauth-cancel]'),'取消中…',async()=>{
+          await send('/api/auth/oauth/'+encodeURIComponent(flow.flowId)+'/cancel',{});
+          if(oauthBox.isConnected)oauthBox.replaceChildren();
+        });
+        oauthBox.querySelector('[data-oauth-submit]').onclick=ev=>withBusyButton(ev.currentTarget,'登录中…',async()=>{
+          const code=oauthBox.querySelector('input[name=isolatedCode]').value;
+          try{
+            const {flow:done}=await send('/api/auth/oauth/'+encodeURIComponent(flow.flowId)+'/code',{code});
+            if(!oauthBox.isConnected)return;
+            if(done.status==='succeeded'){
+              oauthBox.innerHTML=`<div class="model-notice">${esc(done.detail||'隔离账号登录成功，容器已安全停止。')}</div>`;
+            }else{
+              oauthBox.innerHTML=`<div role="alert" class="model-alert">${esc(done.detail||'登录未完成')}</div>`;
+            }
+          }catch(err){
+            if(statusEl?.isConnected){
+              statusEl.className='model-alert';
+              statusEl.textContent=err?.message||'提交授权码失败';
+            }
+          }
+        });
+      },err=>{
+        if(oauthBox.isConnected)oauthBox.innerHTML=`<div role="alert" class="model-alert">${esc(err?.message||'启动隔离登录失败')}</div>`;
+      }));
+    }
     card.querySelector('[data-test]').onclick = () => openForm(c);
     card.querySelector('[data-edit]').onclick = () => edit(false);
     card.querySelector('[data-remove]').onclick = () => edit(true);

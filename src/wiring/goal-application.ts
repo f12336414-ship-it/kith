@@ -5,12 +5,14 @@ import {EmailService} from '../adapters/email/email-service.js';
 import {BrowserProfiles} from '../adapters/browser/browser-profiles.js';
 import {GoalMcpPool} from '../adapters/capabilities/goal-mcp-pool.js';
 import {MemoryHttpClient} from '../adapters/memory/memory-http-client.js';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {assertGoalBrowserOriginRoute,reviewGoalBrowserOrigin} from './goal-browser-origin-review.js';
 import {SettingsStore} from '../adapters/config/settings-store.js';
 import {SecretsStore} from '../adapters/secrets/secrets-store.js';
-import {GoalMxcQualification} from '../adapters/sandbox/goal-mxc-qualification.js';
 import {GoalApiModel} from '../adapters/engines/llm/goal-api-model.js';
+import {createImChannels} from '../adapters/channels/im-channels.js';
+import {bindImChannelRoutes} from '../adapters/channels/im-routes.js';
+import {HttpError,type WebRouteModule} from '../adapters/channels/web-http.js';
 import {WebChannel} from '../adapters/channels/web-channel.js';
 import {WebSessions} from '../adapters/channels/web-sessions.js';
 import {createGoalRuntimeRoutes} from '../adapters/channels/web-routes-goal-runtime.js';
@@ -23,6 +25,7 @@ import {createGoalSandboxBackends,dockerSandboxProfileRef,type DockerSandboxProf
 import {GoalNativeProviderRegistry} from './goal-native-provider-registry.js';
 import {createGoalControlPlaneRoutes} from './goal-control-plane-wiring.js';
 import {SqliteGoalEmailIdentities} from '../adapters/storage/sqlite-goal-email-identities.js';
+import {createGoalControlPlaneReader} from '../adapters/storage/sqlite-goal-control-plane-read.js';
 
 import type {GoalCsdnWriteProfile} from '../contracts/goal-browser.js';
 export const DEFAULT_GOAL_BROWSER_PROFILES=[
@@ -81,7 +84,11 @@ export async function startGoalApplication(workspace:string,webDir:string){
       if(blocked)return {configured:false,label:target.name,status:blocked.reason==='sandbox_minimum_incompatible'?'原隔离要求仍生效，当前执行环境配置不符合':'隔离执行后端尚未核实',blocked:true,policyBlocked:true,...nativeFields};
       if(target.kind==='acp'){
         const health=host.providerStatus(lane);
-        return {configured:true,label:target.name,status:health?health.retryAt>Date.now()?'原生隔离或登录待恢复：'+health.reason:'原生连接等待重新核实':native!.detail,blocked:!!health,retryAt:health?.retryAt,...nativeFields};
+        const prof=!health&&native?.adapter==='configured'?nativeProviders.profile(target,config.network.proxyUrl):null;
+        const verified=!!prof&&controlPlaneRead.nativeExecutionVerified(prof.config.imageId,prof.config.volume.profile);
+        const detail=verified?'已核实原生 '+target.acp.preset.toUpperCase()+' 隔离执行与登录。':native!.detail;
+        const projected=verified?{...native!,login:'verified' as const,model:'verified' as const,detail}:native!;
+        return {configured:true,label:target.name,status:health?health.retryAt>Date.now()?'原生隔离或登录待恢复：'+health.reason:'原生连接等待重新核实':detail,blocked:!!health,retryAt:health?.retryAt,native:projected,modelPin:'fixed' as const};
       }
       if(!target.secretName&&!(target.provider==='openai-compatible'&&isLocalModelUrl(target.baseUrl))||target.secretName&&!secrets.modelKeys.get(target.secretName))return {configured:false,label:target.name,status:'模型凭据缺失'};
       const health=host.providerStatus(lane);
@@ -132,8 +139,18 @@ export async function startGoalApplication(workspace:string,webDir:string){
   const browsers=new BrowserProfiles(workspace,()=>settings.get().network.proxyUrl);
   const configuredBrowserProfiles=()=>{
     let entries=DEFAULT_GOAL_BROWSER_PROFILES;
-    try{const file=path.join(workspace,'config','goal-browser.json'),stat=fs.lstatSync(file);if(stat.isFile()&&!stat.isSymbolicLink()&&stat.size<100000){
-      const value=JSON.parse(fs.readFileSync(file,'utf8'));if(Array.isArray(value.profiles))entries=value.profiles;}}catch{}
+    const browserCfgFile=path.join(workspace,'config','goal-browser.json');
+    try{
+      if(fs.existsSync(browserCfgFile)){
+        const stat=fs.lstatSync(browserCfgFile);
+        if(stat.isFile()&&!stat.isSymbolicLink()&&stat.size<100000){
+          const value=JSON.parse(fs.readFileSync(browserCfgFile,'utf8'));
+          if(Array.isArray(value.profiles))entries=value.profiles;
+        }
+      }
+    }catch{
+      console.warn('[kith] Goal runtime: browser_config_invalid');
+    }
     const origin=(s:string)=>{try{const u=new URL(s);return u.protocol==='https:'&&u.origin===s&&!u.username&&!u.password&&/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(u.hostname)&&!/^\d|\.(?:local|localhost|internal)$/.test(u.hostname);}catch{return false;}};
     const seen=new Set(entries.filter(e=>e&&typeof e.origin==='string').map(e=>e.origin)),ownerSites=new Set<string>();
     for(const site of settings.get().sites??[])if(site.authMode==='browser'){
@@ -152,10 +169,12 @@ export async function startGoalApplication(workspace:string,webDir:string){
       return {endpoint:launcher.cdpUrl,verifiedWs};}}));
   };
   const configuredCsdnWriteProfiles=():GoalCsdnWriteProfile[]=>{
+    const csdnSite=(settings.get().sites??[]).find(s=>s.id==='csdn'&&s.authMode==='browser'&&s.lastVerifiedAt);
+    if(!csdnSite)return [];
+    const file=path.join(workspace,'config','goal-csdn.json');
     try{
-      const csdnSite=(settings.get().sites??[]).find(s=>s.id==='csdn'&&s.authMode==='browser'&&s.lastVerifiedAt);
-      if(!csdnSite)return [];
-      const file=path.join(workspace,'config','goal-csdn.json'),stat=fs.lstatSync(file);
+      if(!fs.existsSync(file))return [];
+      const stat=fs.lstatSync(file);
       if(!stat.isFile()||stat.isSymbolicLink()||stat.size>16384)return [];
       const cfg=JSON.parse(fs.readFileSync(file,'utf8')) as {account?:unknown;profile?:unknown;defaultColumn?:unknown;dailyLimits?:{publish?:number;draft?:number;reply?:number}};
       if(typeof cfg.account!=='string'||!/^[a-zA-Z0-9_-]{2,64}$/.test(cfg.account))return [];
@@ -167,36 +186,136 @@ export async function startGoalApplication(workspace:string,webDir:string){
         if(!verifiedWs)throw Error('CSDN browser route identity changed');
         return {endpoint:launcher.cdpUrl,verifiedWs};
       }}];
-    }catch{return [];}
+    }catch{
+      console.warn('[kith] Goal runtime: csdn_config_invalid');
+      return [];
+    }
   };
   const emailService=new EmailService(settings,secrets);
   let emailIdentities:SqliteGoalEmailIdentities|undefined;
   const emailPool=new GoalEmailPool(()=>(settings.get().emails??[]).filter(a=>emailIdentities?.matches(a)),key=>secrets.get(key),emailService);
   const gateway=new GoalMcpPool(workspace,key=>secrets.get(key));
   const host=createGoalRuntimeHost({workspace,model,mainModel,modelCapacity,persona:()=>settings.get().persona,sandboxBackends:d=>createGoalSandboxBackends({...d,dockerProfiles}),openModel,acpConnection,memory,emailPool:()=>emailPool.snapshot(),browserProfiles:configuredBrowserProfiles,csdnWriteProfiles:configuredCsdnWriteProfiles,mcpPool:()=>gateway.snapshot(),refreshMcp:()=>gateway.refresh(),onError:code=>console.warn('[kith] Goal runtime:',code)});
-  const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,chat:host.chat,createGoal:g=>host.kernel.createGoal(g),requestSchedule:(g,r,n)=>host.kernel.requestSchedule(g,r,n),installRoot:r=>host.authority.installOwnerAuthorization(r),
-    browserArtifacts:t=>host.browserJournal.listArtifacts(t),browserArtifact:id=>host.browserJournal.getArtifact(id),authorization:id=>host.port.root(id),skillVersions:host.skillView,incidents:t=>host.incidents.list(t),budgetUsage:s=>host.port.budgets.usage(s),extendBudget:(s,v,p,n)=>host.port.extendBudget(s,v,p,n),
-    pendingScopeRequests:()=>host.port.pendingScopeRequests(),resolveScopeRequest:(id,v,a,n,m)=>host.port.resolveScopeRequest(id,v,a,n,m),
-    pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),modelHealth:()=>({chat:modelStatus('chat'),task:modelStatus('task')}),modelRetry:lane=>host.retryProvider(lane),sandboxPlacement:host.sandboxPlacement,sandboxCandidates:()=>{const m=new GoalMxcQualification().report();return [{name:'MXC',version:m.pinnedSdkVersion,ready:m.productionReady,status:'本机候选，未启用；原生隔离与停止证明待核实'}];},capabilityGaps:host.capabilityGaps,discovery:host.discovery.list,legacyHistory:(id,before)=>host.legacyHistory.goal(id,before),legacyReview:(id,r)=>host.legacyReview.prepare(id,r),recentIncidents:()=>host.incidents.recent().map(i=>({...i,diagnostic:host.diagnostics.status(i.id),issueDraft:host.diagnostics.issueDraft(i.id)})),memorySearch:async(q,s)=>({local:host.chatStore.searchHistory(q,20).map(m=>({...m,text:redactSecrets(m.text)})),remote:await host.memoryOwner.search(q,s).then(r=>({...r,items:r.items.map(i=>({...i,text:redactSecrets(i.text)}))}))}),memoryMutate:(a,id,r,o,v)=>a==='correct'?host.memoryOwner.correct(id,r,v??'',o):host.memoryOwner.forget(id,r,o),memoryRebind:g=>host.memoryOwner.rebind(g),memoryHealth:()=>({enabled:!!settings.get().memoryService?.enabled,...host.memoryStore.health()}),mode:()=>host.port.runtimeMode(),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
+  const controlPlaneRead=createGoalControlPlaneReader(host.db,workspace);
+  const routes:WebRouteModule[]=[createGoalRuntimeRoutes({
+    port:host.port,
+    store:host.store,
+    chat:host.chat,
+    createGoal:g=>host.kernel.createGoal(g),
+    requestSchedule:(g,r,n)=>host.kernel.requestSchedule(g,r,n),
+    installRoot:r=>host.authority.installOwnerAuthorization(r),
+    browserArtifacts:t=>host.browserJournal.listArtifacts(t),
+    browserArtifact:id=>host.browserJournal.getArtifact(id),
+    authorization:id=>host.port.root(id),
+    skillVersions:host.skillView,
+    incidents:t=>host.incidents.list(t),
+    budgetUsage:s=>host.port.budgets.usage(s),
+    extendBudget:(s,v,p,n)=>host.port.extendBudget(s,v,p,n),
+    pendingScopeRequests:()=>host.port.pendingScopeRequests(),
+    resolveScopeRequest:(id,v,a,n,m)=>host.port.resolveScopeRequest(id,v,a,n,m),
+    pendingApprovals:()=>host.port.pendingApprovals(),
+    resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),
+    modelHealth:()=>({chat:modelStatus('chat'),task:modelStatus('task')}),
+    modelRetry:lane=>host.retryProvider(lane),
+    sandboxPlacement:host.sandboxPlacement,
+    sandboxCandidates:()=>[],
+    capabilityGaps:host.capabilityGaps,
+    discovery:host.discovery.list,
+    legacyHistory:(id,before)=>host.legacyHistory.goal(id,before),
+    legacyReview:(id,r)=>host.legacyReview.prepare(id,r),
+    recentIncidents:()=>host.incidents.recent().map(i=>({...i,diagnostic:host.diagnostics.status(i.id),issueDraft:host.diagnostics.issueDraft(i.id)})),
+    memorySearch:async(q,s)=>({
+      local:host.chatStore.searchHistory(q,20).map(m=>({...m,text:redactSecrets(m.text)})),
+      remote:await host.memoryOwner.search(q,s).then(r=>({...r,items:r.items.map(i=>({...i,text:redactSecrets(i.text)}))})),
+    }),
+    memoryMutate:(a,id,r,o,v)=>a==='correct'?host.memoryOwner.correct(id,r,v??'',o):host.memoryOwner.forget(id,r,o),
+    memoryRebind:g=>host.memoryOwner.rebind(g),
+    memoryHealth:()=>({enabled:!!settings.get().memoryService?.enabled,...host.memoryStore.health()}),
+    mode:()=>host.port.runtimeMode(),
+    isStopped:()=>host.port.isStopped(),
+    emergencyStop:(s,n)=>host.port.emergencyStop(s,n),
+    sanitize:redactSecrets,
+  })];
   emailIdentities=new SqliteGoalEmailIdentities(workspace);
   for(const account of settings.get().emails??[])emailIdentities.reserve(account);
   host.refresh();
-  routes.push(...createGoalControlPlaneRoutes({workspace,settings,secrets,browsers,email:emailService,emailIdentities,refresh:()=>{revokeMemory();host.refresh();},mcp:()=>gateway.snapshot(),skillVersions:host.skillView,
-    nativeProviders,acpApiBridgeConfigured:!!executionImageId,modelStatus,runtimeMode:()=>host.port.runtimeMode(),stopped:()=>host.port.isStopped()}));
+  const cleanups:Array<()=>Promise<void>>=[];
+  const im=createImChannels({
+    workspaceDir:workspace,
+    settings,
+    secrets,
+    sendMessage:(text,requestId)=>host.chat.ask(requestId??'im-'+randomUUID(),text),
+    stopActive:async()=>({stopped:host.port.emergencyStop(true,Date.now())}),
+    tryHandleApproval:async text=>{
+      const normalized=text.trim().toLowerCase();
+      const decision=/^(同意|允许|批准|approve|yes)$/.test(normalized)
+        ? true
+        : /^(拒绝|禁止|deny|no)$/.test(normalized)
+          ? false
+          : null;
+      if(decision===null)return null;
+      const pending=host.port.pendingApprovals();
+      if(pending.length!==1)return '当前有 '+pending.length+' 项待审批操作，请在网页端逐项处理。';
+      const item=pending[0];
+      const ok=host.port.resolveApproval(item.id,item.operationKey,decision,Date.now());
+      return ok?(decision?'已批准该操作。':'已拒绝该操作。'):'审批状态已变化，请在网页端核实。';
+    },
+  });
+  const imRoutes=bindImChannelRoutes({qqBot:im.qqBotChannel,qqQrBind:im.qqQrBind,weixin:im.weixinChannel});
+  const guardedImRoutes:WebRouteModule={
+    name:'goal-im-channels',
+    handle(ctx){
+      const p=ctx.url.pathname;
+      if(!p.startsWith('/api/channels/'))return false;
+      const isWebhook=ctx.method==='POST'&&p==='/api/channels/qqbot/webhook';
+      if(!isWebhook&&!ctx.ownerSessionKey)throw new HttpError(403,'IM 通道管理仅允许已配对的用户浏览器');
+      if(!isWebhook)ctx.res.setHeader('Cache-Control','no-store');
+      return imRoutes.handle(ctx);
+    },
+  };
+  routes.push(guardedImRoutes);
+  routes.push(...createGoalControlPlaneRoutes({
+    workspace,settings,secrets,browsers,email:emailService,emailIdentities,
+    controlPlaneRead,
+    refresh:()=>{revokeMemory();host.refresh();},
+    mcp:()=>gateway.snapshot(),
+    skillVersions:host.skillView,
+    nativeProviders,
+    acpApiBridgeConfigured:!!executionImageId,
+    modelStatus,
+    runtimeMode:()=>host.port.runtimeMode(),
+    stopped:()=>host.port.isStopped(),
+    onClose:fn=>cleanups.push(fn),
+  }));
   const web=new WebChannel(webDir,routes,new EventBus(),{port:process.env.KITH_PORT!==undefined?Number(process.env.KITH_PORT):undefined,
     sessions:new WebSessions(workspace),entryPage:'goal-app.html',getHealthStatus:()=>({online:true,mode:host.port.runtimeMode()==='active'?'goal-active':'goal-candidate'})});
+  const stopIm=async()=>{
+    im.qqQrBind.dispose();
+    await Promise.allSettled([im.qqBotChannel.stop(),im.weixinChannel.stop()]);
+  };
   try{
     await web.start();
     host.start();
+    await Promise.all([im.qqBotChannel.start(),im.weixinChannel.start()]);
     console.log('[kith] Goal runtime ready on http://127.0.0.1:'+web.getPort()+' ('+host.port.runtimeMode()+')');
-    const close=async()=>{revokeMemory();await web.stop();
+    const close=async()=>{
+      revokeMemory();
+      await Promise.allSettled(cleanups.map(fn=>fn()));
+      await stopIm();
+      await web.stop();
       await host.close();
-      browsers.dispose();};
+      browsers.dispose();
+    };
     process.once('SIGINT',()=>void close());
     process.once('SIGTERM',()=>void close());
     return {host,web,close};
-  }catch(e){revokeMemory();await web.stop();
-      await host.close();
-      browsers.dispose();
-    throw e;}
+  }catch(e){
+    revokeMemory();
+    await Promise.allSettled(cleanups.map(fn=>fn()));
+    await stopIm();
+    await web.stop();
+    await host.close();
+    browsers.dispose();
+    throw e;
+  }
 }

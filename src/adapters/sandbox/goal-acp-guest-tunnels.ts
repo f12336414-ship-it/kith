@@ -17,7 +17,7 @@ export class GoalGuestTunnels{
   }
   close(){this.closed=true;for(const id of this.live.keys())this.closeOne(id,false);}
   open(host:string,port:number,signal:AbortSignal,onData:(data:Uint8Array)=>Promise<void>,onClose:()=>void){
-    if(this.closed||signal.aborted||this.live.size>=4||this.id>=0x80000040)return Promise.reject(Error('Provider tunnel unavailable'));
+    if(this.closed||signal.aborted||this.live.size>=16||this.id>=0x80000400)return Promise.reject(Error('Provider tunnel unavailable'));
     const id=++this.id;
     return new Promise<GuestTunnel>((resolve,reject)=>{
       const aborted=()=>this.closeOne(id,true);

@@ -2,8 +2,7 @@ import type {GoalCsdnWriteProfile,GoalReviewedBrowserProfile} from '../contracts
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {acquireWorkspaceLease} from '../adapters/storage/sqlite-database.js';
-import {openGoalDatabase} from '../adapters/storage/sqlite-goal-database.js';
+import {acquireWorkspaceLease,openGoalDatabase} from '../adapters/storage/sqlite-goal-database.js';
 import {SqliteGoalKernel} from '../adapters/storage/sqlite-goal-kernel.js';
 import {SqliteGoalScheduling} from '../adapters/storage/sqlite-goal-scheduling.js';
 import {SqliteGoalActionReconciliation} from '../adapters/storage/sqlite-goal-action-reconciliation.js';
@@ -150,7 +149,12 @@ export function createGoalRuntimeHost(o:Options){
     const skillEvaluation=createGoalSkillEvaluationDriver({skills,pool,mcpPool:o.mcpPool??(()=>[]),model:modelConfig,harnessVersion,open:()=>openAux('evaluator'),refresh,now,
       canRun:()=>modelAvailable()&&lowPriority()});
     const refreshGateway=()=>{
-      if(o.refreshMcp&&!mcpRefresh)mcpRefresh=o.refreshMcp().then(()=>{gatewayRevision++;}).catch(()=>{}).finally(()=>{mcpRefresh=undefined;refresh();});
+      if(o.refreshMcp&&!mcpRefresh){
+        mcpRefresh=o.refreshMcp()
+          .then(()=>{gatewayRevision++;})
+          .catch(()=>o.onError?.('mcp_refresh_failed'))
+          .finally(()=>{mcpRefresh=undefined;refresh();});
+      }
       return mcpRefresh;
     };
     const discovery=createGoalCapabilityDiscoveryDriver({db,port,catalog,skills,pool,reviewedSource:new GoalReviewedSkillSource(o.workspace),model:modelConfig,mcpPool:o.mcpPool,harnessVersion,now,stopped:()=>port.isStopped(),
@@ -237,12 +241,30 @@ export function createGoalRuntimeHost(o:Options){
     }});
     const chatStore=new SqliteGoalChat(db),memoryStore=new SqliteGoalMemory(db,redactSecrets),memory=new GoalMemoryBridge(memoryStore,o.memory??(()=>null),now);
     const memoryOwner=new GoalMemoryOwner(memoryStore,o.memory??(()=>null),now);
-    const knownResources=()=>[...(o.mcpPool?.()??[]).flatMap(e=>e.resources??[]),...(o.emailPool?.()??[]).flatMap(e=>[{capability:'email.read',target:e.target,label:e.label,sourceId:e.sourceId,email:e.email},...(e.manifest.tools.some(t=>t.provides.includes('email.send'))?[{capability:'email.send',target:e.sourceId+':to:<exact-recipient>',label:e.label,email:e.email}]:[])]),...(o.browserProfiles?.()??[]).flatMap(b=>['browser.read','browser.screenshot'].map(capability=>({capability,target:b.origin,label:b.name}))),...(o.csdnWriteProfiles?.()??[]).flatMap(p=>['csdn.save_draft','csdn.publish','csdn.reply_comment'].map(capability=>({capability,target:'csdn:'+p.account,label:'CSDN · '+p.account})))];
+    const knownResources=()=>[
+      ...(o.mcpPool?.()??[]).flatMap(e=>e.resources??[]),
+      ...(o.emailPool?.()??[]).flatMap(e=>[
+        {capability:'email.read',target:e.target,label:e.label,sourceId:e.sourceId,email:e.email},
+        ...(e.manifest.tools.some(t=>t.provides.includes('email.send'))
+          ? [{capability:'email.send',target:e.sourceId+':to:<exact-recipient>',label:e.label,email:e.email}]
+          : []),
+      ]),
+      ...(o.browserProfiles?.()??[]).flatMap(b=>
+        ['browser.read','browser.screenshot'].map(capability=>({capability,target:b.origin,label:b.name}))
+      ),
+      ...(o.csdnWriteProfiles?.()??[]).flatMap(p=>
+        ['csdn.save_draft','csdn.publish','csdn.reply_comment'].map(capability=>({
+          capability,
+          target:'csdn:'+p.account,
+          label:'CSDN · '+p.account,
+        }))
+      ),
+    ];
     const knownCapabilities=()=>[...new Set(catalog.current().flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))];
     const legacyHistory=new SqliteGoalLegacyHistory(db,redactSecrets),legacyReview=new GoalLegacyReview({goal:id=>port.getGoal(id),legacy:id=>legacyHistory.goal(id),open:()=>openAux('main'),capabilities:knownCapabilities,resources:knownResources,revise:(g,r)=>kernel.reviseGoal(g,r),sanitize:redactSecrets,now});
-    const chat=new GoalMainChat({chat:chatStore,knownResources,installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),port,model:()=>openAux('main'),canModel:mainAvailable,createGoal:g=>kernel.createGoal(g),
+    const chat=new GoalMainChat({chat:chatStore,knownResources,installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),verifications:runId=>store.verificationStatus(runId),port,model:()=>openAux('main'),canModel:mainAvailable,createGoal:g=>kernel.createGoal(g),
       knownCapabilities,persona:o.persona,sanitize:redactSecrets,now});
-    const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,canExecute,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verify(i),
+    const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,canExecute,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verifyDetailed(i),
       recoverStopped:async a=>{
         const local=pendingProviderStops.get(a.id);
         if(local&&!(await local()).confirmed)return null;
@@ -273,7 +295,12 @@ export function createGoalRuntimeHost(o:Options){
     const capabilityGaps=(g:GoalDefinition,revision:number)=>goalCapabilityGaps(g,revision,knownCapabilities(),skills.versions(),(o.mcpPool?.()??[]).map(e=>e.manifest),g.authorizationRef?port.root(g.authorizationRef):null,now());
     function skillView(){
       let profile:string|undefined;
-      try{const c=modelConfig();profile=skillProfileKey(c.pin,c.executionKind,c.executionImageId,c.sandboxProfile);}catch{}
+      try{
+        const c=modelConfig();
+        profile=skillProfileKey(c.pin,c.executionKind,c.executionImageId,c.sandboxProfile);
+      }catch{
+        o.onError?.('skill_profile_unavailable');
+      }
       return skills.versions().map(s=>{
         const p=profile?skills.profile(s.manifest.id,s.manifest.version,profile):null;
         return {...s,currentProfile:p&&profile?{decision:p.decision,reason:p.reason,at:p.at,usable:catalog.current().some(b=>b.bindings.skills.some(x=>x.id===s.manifest.id&&x.version===s.manifest.version))}:null};
@@ -283,7 +310,7 @@ export function createGoalRuntimeHost(o:Options){
     const retryProvider=(lane:'chat'|'task')=>{try{providerHealth.clear(lane==='chat'?auxiliaryConfig(true):modelConfig());return true;}catch{return false;}};
     refresh();
     let closed=false;
-    return {port,kernel,authority,store,evidence,resources,chat,chatStore,memoryStore,memoryOwner,legacyHistory,legacyReview,incidents,skills,skillView,capabilityGaps,discovery,diagnostics,providerStatus,retryProvider,policyBlocked,sandboxPlacement:(id:string)=>sandbox.placement({scope:'attempt',id}),browserJournal,scheduler,refresh,start(){if(closed)throw Error('Runtime closed');scheduler.start();
+    return {db,port,kernel,authority,store,evidence,resources,chat,chatStore,memoryStore,memoryOwner,legacyHistory,legacyReview,incidents,skills,skillView,capabilityGaps,discovery,diagnostics,providerStatus,retryProvider,policyBlocked,sandboxPlacement:(id:string)=>sandbox.placement({scope:'attempt',id}),browserJournal,scheduler,refresh,start(){if(closed)throw Error('Runtime closed');scheduler.start();
       chat.start();memory.start();
       events.start();},async close(){if(closed)return;closed=true;
       try{await chat.dispose();

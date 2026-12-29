@@ -50,6 +50,7 @@ export async function prepareAgyContext({archive,destination,platform,baseImageI
     files['qualification-policy.json']=sha(join(dir,'qualification-policy.json'));
     const dockerfile=[
       'FROM --platform='+platform+' sha256:'+base,
+      'RUN mkdir -p /etc/ssl/certs && /usr/local/bin/node -e "const fs=require(\'node:fs\'),tls=require(\'node:tls\');fs.writeFileSync(\'/etc/ssl/certs/ca-certificates.crt\',tls.rootCertificates.join(\'\\n\')+\'\\n\',{mode:0o644})"',
       'WORKDIR /opt/kith/native',
       'COPY agy.tar.gz /opt/kith/agy.tar.gz',
       'RUN echo "'+artifact.sha256+'  /opt/kith/agy.tar.gz" | sha256sum -c - && tar --no-same-owner --no-same-permissions -xzf /opt/kith/agy.tar.gz -C /opt/kith/native && test -f /opt/kith/native/antigravity && test ! -L /opt/kith/native/antigravity && test -x /opt/kith/native/antigravity && rm /opt/kith/agy.tar.gz',

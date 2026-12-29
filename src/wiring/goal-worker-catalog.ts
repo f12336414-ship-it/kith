@@ -29,7 +29,7 @@ export interface GoalWorkerCatalogOptions{
   mcpPool?():readonly GoalMcpPoolEntry[];
 }
 const compute:ReviewedGoalBlueprint={id:'goal-compute',title:'综合执行',role:'分析与合成',readOnly:true,bindings:{skills:[{id:'goal-compute',version:'v1'}],mcp:[]},
-  catalog:{skills:[{id:'goal-compute',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]}],mcp:[]},tools:[],procedures:'Use only supplied facts. Separate observations and verified results.'};
+  catalog:{skills:[{id:'goal-compute',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]}],mcp:[]},tools:[],procedures:'Use only supplied facts and approved Kith gateway tools. Never call built-in subagents, shell commands, or local workspace filesystem tools; /work does not contain the host repository. Separate observations from verified results and return the complete final answer directly in this turn.'};
 export const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const sameSandboxProfile=(a?:GoalSandboxProfileRef,b?:GoalSandboxProfileRef)=>a?.backendId===b?.backendId&&a?.profileId===b?.profileId;
 export const skillProfileKey=(pin?:ModelPin,kind?:GoalExecutionKind,imageId?:string,sandbox?:GoalSandboxProfileRef)=>fingerprint([pin?.connectionId,pin?.version,pin?.model,kind??'api',imageId??null,...(sandbox?[sandbox.backendId,sandbox.profileId]:[])]);
@@ -51,13 +51,36 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       const mcp=o.mcpPool?.()??[];
       const services:ReviewedGoalBlueprint[]=mcp.map(e=>({id:'mcp:'+e.manifest.id,title:e.manifest.id,role:'已核实 MCP 服务',readOnly:!e.tools.some(t=>!!t.verifyEffect),bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.manifest.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
       const profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId,config.sandboxProfile);
-      const standalone:ReviewedGoalBlueprint[]=entries.filter(e=>e.manifest.provides.length&&skills.usable(e.manifest.id,e.manifest.version,profile)&&(!e.staged||!!d.harnessVersion&&stagedSkillReviewAccepted(stagedSkillReviewFingerprint(e,profile,d.harnessVersion,mcp.map(m=>m.manifest)),skills.profile(e.manifest.id,e.manifest.version,profile)))).flatMap(e=>{
-        const deps=mcp.filter(m=>e.manifest.requiresMcp.some(d=>d.serviceId===m.manifest.id));
-        if(e.manifest.requiresMcp.some(d=>!deps.some(m=>m.manifest.id===d.serviceId&&m.manifest.tools.some(t=>t.name===d.tool))))return [];
-        if(!deps.length&&e.manifest.provides.some(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.')))return [];
-        return [{id:'skill:'+e.manifest.id,title:e.manifest.id,role:e.manifest.id,readOnly:!deps.some(d=>d.tools.some(t=>!!t.verifyEffect)),bindings:{skills:[{id:e.manifest.id,version:e.manifest.version}],mcp:deps.map(d=>({id:d.manifest.id,version:d.manifest.version}))},
-          catalog:{skills:[e.manifest],mcp:deps.map(d=>d.manifest)},tools:deps.flatMap(d=>d.tools),procedures:e.content.slice(0,30000)}];
-      });
+      const standalone:ReviewedGoalBlueprint[]=entries
+        .filter(e =>
+          e.manifest.provides.length &&
+          skills.usable(e.manifest.id, e.manifest.version, profile) &&
+          (!e.staged || (
+            !!d.harnessVersion &&
+            stagedSkillReviewAccepted(
+              stagedSkillReviewFingerprint(e, profile, d.harnessVersion, mcp.map(m => m.manifest)),
+              skills.profile(e.manifest.id, e.manifest.version, profile),
+            )
+          ))
+        )
+        .flatMap(e => {
+          const deps = mcp.filter(m => e.manifest.requiresMcp.some(dep => dep.serviceId === m.manifest.id));
+          if (e.manifest.requiresMcp.some(dep => !deps.some(m => m.manifest.id === dep.serviceId && m.manifest.tools.some(t => t.name === dep.tool)))) return [];
+          if (!deps.length && e.manifest.provides.some(c => c !== 'goal.compute' && !c.startsWith('goal.compute.'))) return [];
+          return [{
+            id: 'skill:' + e.manifest.id,
+            title: e.manifest.id,
+            role: e.manifest.id,
+            readOnly: !deps.some(dep => dep.tools.some(t => !!t.verifyEffect)),
+            bindings: {
+              skills: [{ id: e.manifest.id, version: e.manifest.version }],
+              mcp: deps.map(dep => ({ id: dep.manifest.id, version: dep.manifest.version })),
+            },
+            catalog: { skills: [e.manifest], mcp: deps.map(dep => dep.manifest) },
+            tools: deps.flatMap(dep => dep.tools),
+            procedures: e.content.slice(0, 30000),
+          }];
+        });
       const browsers:ReviewedGoalBlueprint[]=(o.browserProfiles?.()??[]).map(p=>{
         const tools=browserReader.tools(p),binding=tools[0].binding,manifest={id:binding.id,version:binding.version,health:'available' as const,tools:[{name:tools[0].name,provides:['browser.read']},{name:tools[1].name,provides:['browser.screenshot']}]};
         return {id:'browser:'+fingerprint(p.name).slice(0,24),title:p.name,role:'受控网页读取与截图',readOnly:true,bindings:{skills:[],mcp:[binding]},catalog:{skills:[],mcp:[manifest]},tools};
@@ -89,10 +112,38 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       return true;
     }
     function scoped(g:GoalDefinition,revision:number,b:ReviewedGoalBlueprint){
-      const available=materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available;
-      const root=g.authorizationRef?port.root(g.authorizationRef):null;
-      const rules=root&&root.goalId===g.id&&root.goalRevision===revision&&root.revokedAt===null&&root.validUntil>now()&&root.validFrom<=now()?root.rules.filter(r=>r.mode!=='deny'&&ruleInGoalScope(g,r)):[];
-      return available.filter(c=>capabilityInGoalScope(g,c)&&(c==='goal.compute'||c.startsWith('goal.compute.')||rules.some(r=>r.capability===c&&b.tools.some(t=>b.bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version)&&(t.acceptsTarget?t.acceptsTarget(r):b.catalog.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version&&m.tools.some(t=>t.provides.includes(c))))))));
+      const available = materializeWorkerCapabilities(b.bindings, b.catalog.skills, b.catalog.mcp).available;
+      const root = g.authorizationRef ? port.root(g.authorizationRef) : null;
+      const rules = root &&
+        root.goalId === g.id &&
+        root.goalRevision === revision &&
+        root.revokedAt === null &&
+        root.validUntil > now() &&
+        root.validFrom <= now()
+        ? root.rules.filter(r => r.mode !== 'deny' && ruleInGoalScope(g, r))
+        : [];
+      return available.filter(c =>
+        capabilityInGoalScope(g, c) &&
+        (
+          c === 'goal.compute' ||
+          c.startsWith('goal.compute.') ||
+          rules.some(r =>
+            r.capability === c &&
+            b.tools.some(t =>
+              b.bindings.mcp.some(m => m.id === t.binding.id && m.version === t.binding.version) &&
+              (
+                t.acceptsTarget
+                  ? t.acceptsTarget(r)
+                  : b.catalog.mcp.some(m =>
+                      m.id === t.binding.id &&
+                      m.version === t.binding.version &&
+                      m.tools.some(mt => mt.provides.includes(c))
+                    )
+              )
+            )
+          )
+        )
+      );
     }
     function poolCatalog():CapabilityCatalogSnapshot{
       const skills=new Map(current.flatMap(b=>b.catalog.skills).map(s=>[s.id+':'+s.version,s])),mcp=new Map(current.flatMap(b=>b.catalog.mcp).map(m=>[m.id+':'+m.version,m]));

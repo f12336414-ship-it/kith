@@ -2,7 +2,6 @@ import {renderGoalEnvironmentPane} from './goal-app-environment.js';
 import { renderModelSettings } from './model-settings.js';
 import { renderEmailsPane } from './email-settings.js';
 import { ICONS } from './icons.js';
-import { readQqBotFormPatch, renderImConnectMarkup, wireImConnectControls } from './im-settings.js';
 import { escapeHtml } from './markdown.js';
 import { renderSitesPane } from './sites-settings.js';
 import { renderToolsPane } from './tools-settings.js';
@@ -211,11 +210,8 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ensureBrowser: false }),
         }).then(async (res) => {
           if (!res?.browserRunning || !root.isConnected || activeSection !== 'sites' || !owns(owner)) return;
-          const [lr, ws] = await Promise.all([api('/api/login-requests').catch(() => null), api('/api/workstreams').catch(() => null)]);
           if (!cachedState || !owns(owner)) return;
           if (res.settings) cachedState.settings = res.settings;
-          if (lr?.requests) cachedState.loginRequests = lr.requests;
-          if (ws?.workstreams) cachedState.workstreams = ws.workstreams;
           paint(false);
           void onSettingsApplied?.();
         }).catch(() => undefined);
@@ -240,8 +236,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       });
     }
     if (activeSection === 'sandbox') {
-      if (goalRuntime) renderGoalEnvironmentPane(contentEl, settings, features, {api:paneApi,showToast,withBusyButton,onSettingsApplied,render:()=>render(undefined,undefined,owner)});
-      else renderSandboxPane(contentEl, settings, secrets);
+      renderGoalEnvironmentPane(contentEl, settings, features, {api:paneApi,showToast,withBusyButton,onSettingsApplied,render:()=>render(undefined,undefined,owner)});
     }
     if (activeSection === 'health') renderHealthPane(contentEl, themeChoice, sysIsDark, features, owner);
 
@@ -266,13 +261,11 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     const settingsRes=await api('/api/settings');
     const {settings}=settingsRes;
     const features=goalRuntime?(settingsRes.features??{}):undefined;
-    const [{ secrets }, mcpRes, toolsSnapshot, emailRes, loginRes, wsRes] = await Promise.all([
+    const [{ secrets }, mcpRes, toolsSnapshot, emailRes] = await Promise.all([
       api('/api/secrets'),
       api('/api/mcps'),
       api('/api/tools').catch(() => null),
       api('/api/emails').catch(error => goalRuntime?{error:error.message}:{accounts: [], presets: []}),
-      goalRuntime&&!features.loginRequests?Promise.resolve({}):api('/api/login-requests').catch(() => ({ requests: [] })),
-      goalRuntime&&!features.legacyAssignments?Promise.resolve({}):api('/api/workstreams').catch(() => ({ workstreams: [] })),
     ]);
     if (!goalRuntime && seq !== renderVersion) return;
     if(!goalRuntime || seq>=cacheVersion){
@@ -280,7 +273,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       cachedState = {settings,secrets,servers:mcpRes.servers,availability:mcpRes.availability,features,toolsSnapshot,
         settingsRevision:settingsRes.revision,mcpRevision:mcpRes.revision,
         emailError:emailRes.error,emails:emailRes.accounts||[],emailPresets:emailRes.presets||[],
-        loginRequests:loginRes.requests||[],workstreams:wsRes.workstreams||[]};
+        loginRequests:[],workstreams:[]};
     }
     // Background reads from previous panes can finish at any time. The newer
     // pane's node, form and focus remain intact, even when returning to same tab.
@@ -420,148 +413,6 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     }));
   }
 
-  function renderSandboxPane(pane, settings, secrets) {
-    const obs = settings.observability || {
-      langfuseEnabled: false,
-      langfuseBaseUrl: 'http://127.0.0.1:3001',
-      langfusePublicKeySecretName: 'LANGFUSE_PUBLIC_KEY',
-      langfuseSecretKeySecretName: 'LANGFUSE_SECRET_KEY',
-    };
-    const secMap = Object.fromEntries((secrets || []).map((s) => [s.key, s]));
-    const pubSec = secMap[obs.langfusePublicKeySecretName];
-    const secSec = secMap[obs.langfuseSecretKeySecretName];
-    const lfUrl = escapeHtml(obs.langfuseBaseUrl || 'http://127.0.0.1:3001');
-    const qq = settings.im.qqBot || {
-      enabled: false,
-      mode: 'websocket',
-      appId: '',
-      appSecretName: 'QQBOT_APP_SECRET',
-      sandbox: false,
-      allowedOpenIds: [],
-      allowGroupAt: false,
-      notifyEnabled: true,
-    };
-
-    pane.innerHTML = `
-      <form id="sbx-im-form" class="stack-form">
-        <fieldset class="group">
-          <legend>本地 Langfuse 全链路观测</legend>
-          <div class="card-head">
-            <label class="check-row"><input id="set-lf-enabled" type="checkbox" ${obs.langfuseEnabled ? 'checked' : ''} /> <span>启用本地 Langfuse Trace / Span / Generation 上报</span></label>
-            <a href="/api/observability/open" target="_blank" rel="noopener noreferrer" class="trace-link">打开 Langfuse ↗</a>
-          </div>
-          <div class="field">
-            <label for="set-lf-url">Langfuse 地址</label>
-            <input id="set-lf-url" type="url" value="${lfUrl}" placeholder="http://127.0.0.1:3001" autocorrect="off" autocapitalize="none" spellcheck="false" />
-          </div>
-          <div class="field-row">
-            <div class="field">
-              <label for="set-lf-pub">Public Key <span class="badge-pill ${pubSec?.configured ? 'badge-ok' : ''}">${pubSec?.configured ? `已保存 ${escapeHtml(pubSec.masked)}` : '未配置'}</span></label>
-              <div class="pw-wrap">
-                <input id="set-lf-pub" type="password" autocomplete="new-password" placeholder="pk-lf-...（留空保留已存）" />
-                <button type="button" id="btn-toggle-lf-pub" class="icon-btn" aria-pressed="false" aria-label="显示密钥">${ICONS.eye}</button>
-              </div>
-            </div>
-            <div class="field">
-              <label for="set-lf-sec">Secret Key <span class="badge-pill ${secSec?.configured ? 'badge-ok' : ''}">${secSec?.configured ? `已保存 ${escapeHtml(secSec.masked)}` : '未配置'}</span></label>
-              <div class="pw-wrap">
-                <input id="set-lf-sec" type="password" autocomplete="new-password" placeholder="sk-lf-...（留空保留已存）" />
-                <button type="button" id="btn-toggle-lf-sec" class="icon-btn" aria-pressed="false" aria-label="显示密钥">${ICONS.eye}</button>
-              </div>
-            </div>
-          </div>
-          <div class="row-actions">
-            <button type="button" id="btn-test-lf" class="btn btn-sm">保存并测试 Langfuse 连接</button>
-          </div>
-          <div id="lf-probe-result"></div>
-        </fieldset>
-
-        <fieldset class="group">
-          <legend>Docker 容器隔离沙箱</legend>
-          <div class="field">
-            <label for="set-sbx-img">沙箱基础镜像</label>
-            <input id="set-sbx-img" type="text" value="${escapeHtml(settings.sandbox.image)}" autocorrect="off" autocapitalize="none" spellcheck="false" />
-            <span class="field-hint">不可信脚本与测试会在只读、断网的容器内运行，不接触宿主机。</span>
-          </div>
-        </fieldset>
-        ${renderImConnectMarkup(settings, secMap)}
-
-        <fieldset class="group">
-          <legend>其他推送 (飞书 / Telegram)</legend>
-          <label class="check-row"><input id="set-im-feishu" type="checkbox" ${settings.im.feishuEnabled ? 'checked' : ''} /> <span>启用飞书 Webhook 主动通知与审批提醒</span></label>
-          <label class="check-row"><input id="set-im-tg" type="checkbox" ${settings.im.telegramEnabled ? 'checked' : ''} /> <span>启用 Telegram Bot 主动通知与审批提醒</span></label>
-          <div class="field">
-            <label for="set-im-tg-chat">Telegram Chat ID</label>
-            <input id="set-im-tg-chat" type="text" value="${escapeHtml(settings.im.telegramChatId || '')}" placeholder="在 @userinfobot 获取的数字 ID" autocorrect="off" autocapitalize="none" spellcheck="false" />
-          </div>
-        </fieldset>
-        <button type="submit" class="btn btn-primary">保存沙箱与观测设置</button>
-      </form>
-    `;
-
-    wirePasswordToggle(pane.querySelector('#set-lf-pub'), pane.querySelector('#btn-toggle-lf-pub'));
-    wirePasswordToggle(pane.querySelector('#set-lf-sec'), pane.querySelector('#btn-toggle-lf-sec'));
-
-    async function saveObsAndSandbox(section = 'all') {
-      const read = (id) => pane.querySelector(id);
-      const diff = (previous, next) => Object.fromEntries(Object.entries(next).filter(([key, value]) => previous[key] !== value));
-      const patch = {};
-      if (section !== 'qq') {
-        const pubVal = read('#set-lf-pub').value.trim();
-        const secVal = read('#set-lf-sec').value.trim();
-        const observability = diff(obs, {
-          langfuseEnabled: read('#set-lf-enabled').checked,
-          langfuseBaseUrl: read('#set-lf-url').value.trim() || 'http://127.0.0.1:3001',
-        });
-        if (pubVal) await api('/api/secrets', { method: 'PUT', body: JSON.stringify({ key: obs.langfusePublicKeySecretName, value: pubVal }) });
-        if (secVal) await api('/api/secrets', { method: 'PUT', body: JSON.stringify({ key: obs.langfuseSecretKeySecretName, value: secVal }) });
-        if (Object.keys(observability).length) patch.observability = observability;
-      }
-      if (section !== 'observability') {
-        const qqPatch = readQqBotFormPatch(pane, qq);
-        const im = section === 'all' ? diff(settings.im, {
-          feishuEnabled: read('#set-im-feishu').checked,
-          telegramEnabled: read('#set-im-tg').checked,
-          telegramChatId: read('#set-im-tg-chat').value.trim(),
-        }) : {};
-        if (qqPatch.secretValue) await api('/api/secrets', { method: 'PUT', body: JSON.stringify({ key: qqPatch.secretKey, value: qqPatch.secretValue }) });
-        if (Object.keys(qqPatch.qqBot).length) im.qqBot = qqPatch.qqBot;
-        if (Object.keys(im).length) patch.im = im;
-      }
-      if (section === 'all') {
-        const sandbox = diff(settings.sandbox, { image: read('#set-sbx-img').value.trim() || 'local/debian:13' });
-        if (Object.keys(sandbox).length) patch.sandbox = sandbox;
-      }
-      if (Object.keys(patch).length) await api('/api/settings', { method: 'PUT', body: JSON.stringify(patch) });
-    }
-
-    wireImConnectControls(pane, {
-      api,
-      wirePasswordToggle,
-      saveAll: () => saveObsAndSandbox('qq'),
-      showToast,
-      onConnected: () => render(),
-    });
-
-    pane.querySelector('#btn-test-lf').addEventListener('click', async (ev) => {
-      const box = pane.querySelector('#lf-probe-result');
-      await withBusyButton(ev.currentTarget, '测试中...', async () => {
-        await saveObsAndSandbox('observability');
-        const r = await api('/api/observability/test', { method: 'POST' });
-        box.innerHTML = `<div class="status-banner ${r.ok ? 'ok' : 'err'}"><span>${r.ok ? ICONS.check : ICONS.alert}</span><div><strong>${r.ok ? 'Langfuse 已连通' : 'Langfuse 未通过'} (${r.latencyMs}ms)</strong><div>${escapeHtml(r.detail)}</div>${r.actionHint ? `<div class="field-hint">${escapeHtml(r.actionHint)}</div>` : ''}</div></div>`;
-      }, (err) => {
-        box.innerHTML = `<div class="status-banner err"><span>${ICONS.alert}</span><div><strong>Langfuse 测试失败</strong><div>${escapeHtml(err.message)}</div></div></div>`;
-      });
-    });
-
-    pane.querySelector('#sbx-im-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      await saveObsAndSandbox();
-      showToast('沙箱、推送与 Langfuse 设置已保存');
-      await render();
-    });
-  }
-
   function renderHealthPane(pane, themeChoice, sysIsDark, features, owner) {
     const docHtml = lastDoctor
       ? lastDoctor.checks.map((c) => `
@@ -592,18 +443,16 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
 
       <fieldset class="group">
         <legend>数据维护与安全备份</legend>
-        <p class="muted small">备份包包含你的所有记忆、经验、技能和设置，自动排除明文密钥与临时缓存。</p>
-        <div class="row-actions">
-          <a class="btn" href="/api/backup/export" download>${ICONS.download} 导出工作区备份 (.tar.gz)</a>
-          <button type="button" id="btn-maint" class="btn">整理数据库碎片</button>
-          <button type="button" id="btn-archive" class="btn">归档 90 天前记录</button>
-        </div>
+        <p class="muted small">备份导出、碎片整理与记录归档尚未接入新 Goal 控制面，历史数据已保留。</p>
       </fieldset>
     `;
 
-    if(goalRuntime){
-      if(!features.backup){const link=pane.querySelector('a[href="/api/backup/export"]');if(link){const text=document.createElement('span');text.className='field-hint';text.textContent='备份导出尚未接入 Goal 控制面，历史备份保留。';link.replaceWith(text);}}
-      for(const [id,allowed] of [['btn-run-doctor',features.health],['btn-maint',features.maintenance],['btn-archive',features.archive]]){const btn=pane.querySelector('#'+id);if(!allowed){btn.disabled=true;btn.title='尚未接入新 Goal 控制面';}}
+    if (goalRuntime && !features.health) {
+      const btn = pane.querySelector('#btn-run-doctor');
+      if (btn) {
+        btn.disabled = true;
+        btn.title = '尚未接入新 Goal 控制面';
+      }
     }
     pane.querySelectorAll('input[name="theme"]').forEach((r) => {
       r.addEventListener('change', () => {
@@ -616,20 +465,6 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       await withBusyButton(ev.currentTarget, '体检中...', async () => {
         lastDoctor = await api('/api/doctor');
         await render(undefined,undefined,owner);
-      });
-    });
-
-    pane.querySelector('#btn-maint').addEventListener('click', async (ev) => {
-      await withBusyButton(ev.currentTarget, '整理中...', async () => {
-        await api('/api/maintenance', { method: 'POST' });
-        showToast('SQLite WAL 瘦身与索引优化完成');
-      });
-    });
-
-    pane.querySelector('#btn-archive').addEventListener('click', async (ev) => {
-      await withBusyButton(ev.currentTarget, '归档中...', async () => {
-        const res = await api('/api/archive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        showToast(`归档完成：迁移 ${res.archivedMessages} 条对话、${res.archivedTasks} 个任务`);
       });
     });
   }

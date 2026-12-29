@@ -4,10 +4,14 @@ const outputReasons={
   goal_verifier_output_invalid:'验收模型已回复，但返回格式无效。任务尚未验收，不会因此重做外部操作。',
   goal_plan_output_invalid:'规划模型已回复，但返回格式无效；本次没有开始执行。',
   goal_worker_output_invalid:'执行模型已回复，但成果格式无效，本次结果未登记。',
+  acceptance_not_verified:'独立验收未通过：执行产出未满足验收标准，不会自动重放外部操作。',
   goal_provider_unavailable:'等待模型执行环境恢复',
   goal_budget_exhausted:'目标预算已达上限',
 };
-export function goalReasonText(code){return Object.hasOwn(outputReasons,code)?outputReasons[code]:(code??'');}
+export function goalReasonText(code){
+  if(typeof code==='string'&&code.startsWith('acceptance_not_verified:'))return '独立验收未通过：'+code.slice('acceptance_not_verified:'.length).trim();
+  return Object.hasOwn(outputReasons,code)?outputReasons[code]:(code??'');
+}
 const diagnosticLabels={queued:'等待诊断',running:'正在检查',backoff:'冷却后重试',complete:'诊断已结束',exhausted:'自主诊断已达限额'};
 const labels={observed:'待诊断',investigating:'诊断中',reproduced:'已复现',mitigated:'已缓解',verifying:'核实恢复',resolved:'已解决',blocked:'条件不足',closed_unresolved:'未解决关闭',active:'全局可用',candidate:'候选',retired:'已退役',quarantined:'隔离',promote:'本模型启用',retain:'本模型保留',retire:'本模型不再绑定',quarantine:'本模型禁用',insufficient:'证据不足'};
 export function scheduleText(g){

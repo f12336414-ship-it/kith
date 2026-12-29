@@ -50,8 +50,8 @@ export interface GoalNativeAdapterStatus{
   protocolPreflight?:{state:'historical_initialize_passed';version:string;platform:string;checkedAt:string;sessionNew?:'authentication_required'};
 }
 export interface GoalNativeConnectionStatus extends GoalNativeAdapterStatus{
-  /** The connection record is retained, not proof of current account authentication. */
-  binding:'retained';login:'unknown';model:'history_only'|'not_checked';
+  /** The connection record is retained; login/model become verified only after real isolated execution proof. */
+  binding:'retained';login:'unknown'|'verified';model:'history_only'|'not_checked'|'verified';
 }
 export interface GoalModelHealthStatus{
   configured:boolean;label:string;status:string;blocked?:boolean;retryAt?:number;policyBlocked?:boolean;

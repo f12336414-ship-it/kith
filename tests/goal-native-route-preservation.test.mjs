@@ -29,7 +29,7 @@ for(const scenario of cases)test('actual paired Goal route preserves '+scenario.
   const prev=Object.fromEntries(envkeys.map(k=>[k,process.env[k]]));
   for(const cmd of ['agy','antigravity','codex','docker'])writeFileSync(join(temp,cmd),'#!/bin/sh\nprintf invoked >> '+marker+'\nexit 1\n',{mode:0o700});
   process.env.HOME=home;process.env.PATH=temp+':'+(prev.PATH??'');process.env.KITH_PORT='0';
-  delete process.env.KITH_GOAL_ACP_IMAGE_ID;delete process.env.KITH_GOAL_NATIVE_CODEX_IMAGE_ID;process.env.KITH_GOAL_NATIVE_AGY_IMAGE_ID='a'.repeat(64);
+  delete process.env.KITH_GOAL_ACP_IMAGE_ID;delete process.env.KITH_GOAL_NATIVE_CODEX_IMAGE_ID;delete process.env.KITH_GOAL_NATIVE_AGY_IMAGE_ID;
   const saved=new SettingsStore(workspace).update({models:{revision:7,connections:[agy,apiConnection],
     defaults:{...(scenario.chat===undefined?{}:{chat:scenario.chat}),task:agyChoice,chatFallbacks:[agyChoice]},workstreams:{old:{task:agyChoice}}}}).models;
   let app;
@@ -43,13 +43,13 @@ for(const scenario of cases)test('actual paired Goal route preserves '+scenario.
   const current=()=>new SettingsStore(workspace).get().models;
   const verifySaved=()=>{const after=current();assert.equal(after.revision,saved.revision+1);assert.deepEqual(after.defaults.chat,saved.defaults.chat);assert.equal(Object.hasOwn(after.defaults,'chat'),Object.hasOwn(saved.defaults,'chat'));assert.deepEqual(after.defaults.task,newChoice);assert.deepEqual(after.defaults.chatFallbacks,saved.defaults.chatFallbacks);assert.deepEqual(after.workstreams,saved.workstreams);assert.deepEqual(after.connections,saved.connections);assert.equal(existsSync(marker),false,'candidate must never launch a CLI or Docker');};
   const get=async path=>{const r=await fetch(origin+path,{headers:{Cookie:cookie}});assert.equal(r.status,200,path);return r.json();};
-  const verifyHealth=async()=>{if(!scenario.chat)return;const m=(await get('/api/goal-runtime')).models.chat;assert.equal(m.configured,false,'historical pin must still be blocked');if(scenario.pin){assert.equal(m.blocked,true);assert.equal(m.modelPin,scenario.pin);assert.equal(m.native.adapter,'qualification_required');}};
+  const verifyHealth=async()=>{if(!scenario.chat)return;const m=(await get('/api/goal-runtime')).models.chat;assert.equal(m.configured,false,'historical pin must still be blocked');if(scenario.pin){assert.equal(m.blocked,true);assert.equal(m.modelPin,scenario.pin);assert.equal(m.native.adapter,'image_required');}};
   const catalog=await get('/api/models'),context=await get('/api/goal-runtime'),ss=await get('/api/settings');
   const native=catalog.connections.find(c=>c.id===agy.id).native;
-  assert.equal(native.adapter,'qualification_required');assert.equal(native.protocolPreflight.state,'historical_initialize_passed');assert.equal(native.protocolPreflight.sessionNew,'authentication_required');
+  assert.equal(native.adapter,'image_required');
   assert.equal(native.login,'unknown');assert.equal(native.binding,'retained');assert.equal(native.model,'history_only');assert.equal(catalog.connections.find(c=>c.id===agy.id).goalSupported,false);
   assert.deepEqual(catalog.defaults,saved.defaults);assert.deepEqual(catalog.workstreams,saved.workstreams);
-  const expectLane=(lane,pin)=>{const m=context.models[lane];assert.equal(m.configured,false);assert.equal(m.blocked,true);assert.equal(m.native.adapter,'qualification_required');assert.equal(m.modelPin,pin);};
+  const expectLane=(lane,pin)=>{const m=context.models[lane];assert.equal(m.configured,false);assert.equal(m.blocked,true);assert.equal(m.native.adapter,'image_required');assert.equal(m.modelPin,pin);};
   expectLane('task','fixed');if(scenario.pin)expectLane('chat',scenario.pin);
   assert.equal(ss.authStatus.authorized,false);
   for(const defaults of [{...saved.defaults,chat:{connectionId:agy.id,model:agy.models[1]}},{...saved.defaults,task:{...newChoice,model:'not-in-saved-list'}},{...saved.defaults,task:null},{...saved.defaults,task:newChoice,chatFallbacks:[newChoice]}]){
@@ -85,10 +85,10 @@ for(const scenario of cases)test('actual paired Goal route preserves '+scenario.
   cdp.onEvent('Network.requestWillBeSent',e=>{if(e.request.method!=='GET'&&e.request.url.startsWith(origin+'/api/'))writes.push(e.request);});
   const routeResults=[];cdp.onEvent('Network.responseReceived',e=>{if(e.response.url.endsWith('/api/models/routes'))routeResults.push(e.response.status);if(e.response.status===404&&e.response.url.includes('/api/'))missing.push(e.response.url);});
   await cdp.send('Page.navigate',{url:origin+'/'});
-  await txt('#chat-health','适配资格待验证');
+  await txt('#chat-health','需要已审核隔离镜像');
   await click('#btn-open-settings');
   await txt('.model-cell[data-lane=chat]','原连接记录已保留');
-  assert.equal(await evalJS('document.querySelector(".model-cell[data-lane=chat] [data-native-adapter]").dataset.nativeAdapter'),'qualification_required');
+  assert.equal(await evalJS('document.querySelector(".model-cell[data-lane=chat] [data-native-adapter]").dataset.nativeAdapter'),'image_required');
   for(const dimension of ['binding','adapter','login','model'])assert.equal(await evalJS('!!document.querySelector(\'.model-cell[data-lane=chat] [data-native-dimension="'+dimension+'"]\')'),true);
   await txt('.model-cell[data-lane=chat]',scenario.pin==='unavailable'?'historical-missing-model 不在已保存列表中':'agy-history-model · 已固定，未核验');
   assert.equal(await evalJS('document.querySelector("[data-save]").disabled'),true);
@@ -104,9 +104,9 @@ for(const scenario of cases)test('actual paired Goal route preserves '+scenario.
   assert.equal(await evalJS('!!document.querySelector('+JSON.stringify(card+' .badge-ok')+')'),false,'historical verifiedAt must not create a green verification badge');
   assert.equal(await evalJS('document.querySelector('+JSON.stringify(card+' [data-test]')+').disabled'),true);
   assert.equal(await evalJS('document.querySelector('+JSON.stringify(card+' [data-remove]')+').disabled'),true,'current assigned connection retained');
-  await click('[data-sec=sandbox]');await txt('#goal-env-status','适配资格待验证');
+  await click('[data-sec=sandbox]');await txt('#goal-env-status','需要已审核隔离镜像');
   assert.equal(await evalJS('document.querySelectorAll("#goal-env-status .status-banner")[0].classList.contains("ok")'),false);
-  await click('[data-sec=engines]');await txt('.model-cell[data-lane=chat]','适配资格待验证');
+  await click('[data-sec=engines]');await txt('.model-cell[data-lane=chat]','需要已审核隔离镜像');
   assert.equal(writes.length,0,'opening/reading blocked connection must not change any assignment');
   await click('.model-cell[data-lane=task]');await txt('[data-native-picker]','原连接记录已保留');await select('#model-target',apiConnection.id);
   assert.equal(await evalJS('document.querySelector("#model-id").value'),apiConnection.models[0]);

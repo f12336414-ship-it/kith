@@ -262,7 +262,7 @@ async function onboarding(t,{legacy=false,bridgeImage,configuredOnly=false,fakeE
     delete env.KITH_GOAL_ACP_IMAGE_ID;delete env.KITH_GOAL_NATIVE_CODEX_IMAGE_ID;delete env.KITH_GOAL_NATIVE_AGY_IMAGE_ID;
     if(image)env.KITH_GOAL_ACP_IMAGE_ID=image;
     if(legacy||fakeExecution)env.PATH=root+':'+process.env.PATH;
-    if(legacy){env.KITH_GOAL_NATIVE_AGY_IMAGE_ID='a'.repeat(64);if(configuredOnly)env.KITH_GOAL_NATIVE_CODEX_IMAGE_ID='b'.repeat(64);}
+    if(legacy&&configuredOnly){env.KITH_GOAL_NATIVE_AGY_IMAGE_ID='a'.repeat(64);env.KITH_GOAL_NATIVE_CODEX_IMAGE_ID='b'.repeat(64);}
     child=spawn(process.execPath,['dist/main.js'],{env,stdio:['ignore','pipe','pipe']});
     child.stdout.on('data',c=>logs+=c);child.stderr.on('data',c=>logs+=c);
     base=await until(()=>{if(child.exitCode!==null)throw Error(logs);return /Goal runtime ready on (http:\/\/127\.0\.0\.1:\d+)/.exec(logs)?.[1];},'onboarding actual Goal runtime failed');
@@ -299,7 +299,7 @@ for(const configuredOnly of [false,true])test('real Goal ACP directory keeps his
   const b=f.browser,{cdp,evaluate,see,click,fill,text,fetchJson}=b;
   const catalog=(await fetchJson('/api/models')).body;
   assert.deepEqual(catalog.defaults,f.saved.defaults);assert.deepEqual(catalog.workstreams,f.saved.workstreams);
-  const old=catalog.connections.find(c=>c.id===historyAgy.id);assert.equal(old.native.adapter,'qualification_required');assert.equal(old.native.login,'unknown');
+  const old=catalog.connections.find(c=>c.id===historyAgy.id);assert.equal(old.native.adapter,configuredOnly?'configured':'image_required');assert.equal(old.native.login,'unknown');
   await click('#btn-open-settings');await click('#settings-root [data-add]');
   // Regression: OAuth=false is account-transition policy, not a ban on discovering ACP choices.
   await see('#settings-root [data-kind=acp]');
@@ -308,7 +308,7 @@ for(const configuredOnly of [false,true])test('real Goal ACP directory keeps his
   assert.equal((await fetchJson('/api/settings')).body.features.nativeAcpDirectory,true);
   assert.equal(catalog.acpApiBridge.state,configuredOnly?'configured':'image_required');assert.equal(catalog.acpApiBridge.lane,'task');
   assert.deepEqual([...catalog.acpApiBridge.compatibleProviders].sort(),['openai','openai-compatible']);
-  const expected={agy:'qualification_required',codex:configuredOnly?'configured':'image_required',gemini:'unsupported',claude:'unsupported',opencode:'unsupported'};
+  const expected={agy:configuredOnly?'configured':'image_required',codex:configuredOnly?'configured':'image_required',gemini:'unsupported',claude:'unsupported',opencode:'unsupported'};
   // Every advertised provider requires an explicit QA classification; newly advertised providers cannot silently inherit another provider's result.
   assert.deepEqual(Object.fromEntries(catalog.clients.map(c=>[c.id,c.native.adapter])),expected);
   for(const [id,adapter] of Object.entries(expected)){
@@ -344,7 +344,7 @@ for(const configuredOnly of [false,true])test('real Goal ACP directory keeps his
   assert.deepEqual((await fetchJson('/api/models')).body.defaults,f.saved.defaults);
   assert.deepEqual((await fetchJson('/api/models')).body.workstreams,f.saved.workstreams);
   const denied=await fetchJson('/api/models/probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:catalog.revision,kind:'acp',name:'not-qualified',preset:'agy',maxTasks:1,model:historyAgy.models[0]})});
-  assert.equal(denied.status,200);assert.equal(denied.body.ok,false);assert.equal(denied.body.token,undefined);assert.equal(denied.body.native.adapter,'qualification_required');
+  assert.equal(denied.status,200);assert.equal(denied.body.ok,false);assert.equal(denied.body.token,undefined);assert.equal(denied.body.native.adapter,configuredOnly?'configured':'image_required');
   await click('#settings-root [data-back]');await click('#settings-root [data-tab=connections]');await text('article[data-id='+historyAgy.id+']','原连接记录已保留');
   const after=await fetchJson('/api/models');assert.deepEqual(after.body.defaults,f.saved.defaults);assert.deepEqual(after.body.workstreams,f.saved.workstreams);
   assert.equal(after.body.revision,f.saved.revision);assert.deepEqual(after.body.connections.map(c=>[c.id,c.version,c.verifiedAt,c.models,c.acp?.profileId]),[[historyAgy.id,historyAgy.version,historyAgy.verifiedAt,historyAgy.models,historyAgy.acp.profileId]]);

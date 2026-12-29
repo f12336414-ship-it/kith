@@ -77,6 +77,16 @@ async function localStatus(){
   try{await exec(binary,['login','--status'],{cwd:'/work',env,timeout:15000,maxBuffer:32768});return true;}
   catch(e){if((e as {code?:unknown}).code===1)return false;throw Error('Login status unavailable');}
 }
+function loginDiag(text:string,status:number|null):string{
+  if(/select a plan/i.test(text))return 'plan_selection_required';
+  if(/x509:|tls:/i.test(text))return 'tls_error';
+  if(/502|bad gateway|tunnel/i.test(text))return 'bad_gateway';
+  if(/token exchange failed|invalid_grant/i.test(text))return 'token_exchange_failed';
+  if(/keyring|keychain|secret\.service|failed to save/i.test(text))return 'keyring_error';
+  if(/no license|ineligible|not eligible|tos_violation/i.test(text))return 'account_ineligible';
+  if(/login cancelled/i.test(text))return 'login_cancelled';
+  return 'exit_'+(status??'null');
+}
 async function loginOnly(){
   const dir=lstatSync(home);
   if(!dir.isDirectory()||dir.isSymbolicLink()||dir.uid!==process.getuid?.())throw Error('Dedicated qualification HOME not writable by guest user');
@@ -85,9 +95,9 @@ async function loginOnly(){
   // No ACP process or model prompt is launched by the login mode.
   const p=spawn(binary,['login','--no-browser'],{cwd:'/work',env,stdio:['pipe','pipe','pipe']});
   child=p;
-  let output='',urlWork:Promise<void>|undefined;
+  let output='',postOutput='',urlWork:Promise<void>|undefined;
   const inspect=(bytes:Buffer)=>{
-    if(urlIssued)return;
+    if(urlIssued){postOutput=(postOutput+bytes.toString('utf8')).slice(-4096);return;}
     output=(output+bytes.toString('utf8')).slice(-16384);
     // Wait for a complete line before extracting the URL, never emit a partial authorization URL.
     const end=output.lastIndexOf('\n');
@@ -102,8 +112,14 @@ async function loginOnly(){
   p.stdout.on('data',inspect);p.stderr.on('data',inspect);
   const status=await waitExit(p,14*60_000);
   await urlWork;
-  if(status!==0||!urlIssued||!codeUsed)throw Error('Login interaction unverified');
-  if(!await localStatus()){await emit({kind:'blocked',reason:'login_status_unverified'});return;}
+  if(status!==0||!urlIssued||!codeUsed){
+    process.stderr.write('kith_agy_login_diag='+loginDiag(postOutput,status)+'\n');
+    throw Error('Login interaction unverified');
+  }
+  if(!await localStatus()){
+    process.stderr.write('kith_agy_login_diag=status_unverified\n');
+    await emit({kind:'blocked',reason:'login_status_unverified'});return;
+  }
   await emit({kind:'login_status',state:'local_auth_present'});
 }
 try{

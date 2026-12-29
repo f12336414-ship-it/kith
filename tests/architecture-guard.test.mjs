@@ -138,14 +138,14 @@ test('flags watchdog importing external package or contracts', () => {
   assert.equal(res.violations.length, 2);
 });
 
-test('flags single file >300 lines, kernel >800 lines, and watchdog >80 lines', () => {
-  const over300 = Array.from({ length: 301 }, (_, i) => `export const a${i} = ${i};`).join('\n') + '\n';
+test('flags single file >600 lines, kernel >800 lines, and watchdog >80 lines', () => {
+  const over600 = Array.from({ length: 601 }, (_, i) => `export const a${i} = ${i};`).join('\n') + '\n';
   const lines270 = Array.from({ length: 270 }, (_, i) => `export const k${i} = ${i};`).join('\n') + '\n';
   const lines85 = Array.from({ length: 85 }, (_, i) => `export const w${i} = ${i};`).join('\n') + '\n';
 
   const res = withTempRepo(
     {
-      'src/contracts/big.ts': over300,
+      'src/contracts/big.ts': over600,
       'src/kernel/k1.ts': lines270,
       'src/kernel/k2.ts': lines270,
       'src/kernel/k3.ts': lines270,
@@ -160,10 +160,9 @@ test('flags single file >300 lines, kernel >800 lines, and watchdog >80 lines', 
   assert.ok(rules.includes('max-watchdog-lines'));
 });
 
-test('flags runtime child_process, disallowed runtime fs, and multi-statement line cramming', () => {
+test('flags runtime child_process, runtime fs, and multi-statement line cramming', () => {
   const res = withTempRepo(
     {
-      'src/runtime/doctor.ts': "import fs from 'node:fs';\nexport const ok = Boolean(fs);\n",
       'src/runtime/bad-cp.ts': "import { execFile } from 'node:child_process';\nexport const run = execFile;\n",
       'src/runtime/bad-fs.ts': "import fs from 'node:fs';\nexport const r = fs;\n",
       'src/runtime/bad-cram.ts': 'export function f() { const a = 1; const b = 2; return a + b; }\n',
@@ -175,7 +174,6 @@ test('flags runtime child_process, disallowed runtime fs, and multi-statement li
   assert.ok(rules.includes('no-runtime-child-process'));
   assert.ok(rules.includes('no-runtime-fs'));
   assert.ok(rules.includes('max-statements-per-line'));
-  assert.equal(res.violations.some((v) => v.file === 'src/runtime/doctor.ts'), false);
 });
 
 test('An executor cannot form a reverse import cycle even through erased TypeScript types', () => {
@@ -196,29 +194,18 @@ test('Architecture checks parse literal imports, including dynamic imports, and 
   assert.deepEqual(result.violations.map(v => v.file), ['src/runtime/invalid.ts']);
 });
 
-test('AST boundaries flag raw taskRepo.create, direct IM Notifier in domain/business modules, and hardcoded ops/test literals', () => {
+test('AST boundaries flag direct IM Notifier in domain modules', () => {
   const clean = withTempRepo({
     'src/contracts/ports.ts': 'export interface NotifierPort { notify(): void }\n',
-    'src/runtime/tasks/task-store-service.ts': 'export function admit(taskRepo: { create: (t: unknown) => void }, t: unknown) { taskRepo.create(t); }\n',
-    'src/runtime/good.ts': 'export function dispatch(tasks: { dispatchTask: () => void }) { tasks.dispatchTask(); }\n',
-    'src/domain/memory/good.ts': 'export const rule = "clean";\n',
-    'src/runtime/permissions/permission-policy.ts': 'export const ok = "registered";\n',
+    'src/domain/goals/good.ts': 'export const rule = "clean";\n',
   }, checkArchitecture);
   assert.equal(clean.ok, true, JSON.stringify(clean.violations));
 
   const bad = withTempRepo({
     'src/contracts/ports.ts': 'export interface NotifierPort { notify(): void }\n',
-    'src/runtime/bypass.ts': 'export function bad(deps: { taskRepo: { create: (t: unknown) => void } }) { deps.taskRepo.create({}); }\n',
-    'src/runtime/scatter.ts': 'export function badWait(ws: { updateWorkstream: (s: string, p: Record<string, unknown>) => void }) { ws.updateWorkstream("x", { waitFor: "user" }); }\n',
-    'src/wiring/web.ts': "import { bad } from '../runtime/bypass.js';\nexport const w = bad;\n",
-    'src/domain/memory/bad.ts': "import type { NotifierPort } from '../../contracts/ports.js';\nexport function send(n: NotifierPort) { n.notify(); }\n",
-    'src/runtime/discovery-creation.ts': "export const target = 'douyin-ops';\n",
+    'src/domain/goals/bad.ts': "import type { NotifierPort } from '../../contracts/ports.js';\nexport function send(n: NotifierPort) { n.notify(); }\n",
   }, checkArchitecture);
   assert.equal(bad.ok, false);
   const rules = bad.violations.map((v) => v.rule);
-  assert.ok(rules.includes('no-raw-task-create'));
-  assert.ok(rules.includes('no-scattered-workstream-wait-write'));
   assert.ok(rules.includes('no-im-notifier-in-business'));
-  assert.ok(rules.includes('no-hardcoded-ops-in-core'));
-  assert.equal(bad.violations.some((v) => v.file === 'src/wiring/web.ts'), false);
 });

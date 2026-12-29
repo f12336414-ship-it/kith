@@ -206,14 +206,9 @@ export async function renderModelSettings(root, ctx, focus) {
     content.insertAdjacentHTML('beforeend', `<details class="model-panel"><summary>网络代理</summary>
       <label class="field">HTTP / HTTPS / SOCKS5 / SOCKS5H 代理<input placeholder="留空使用默认网络" value="${esc(settings.network?.proxyUrl || '')}"></label>
       <div class="model-actions"><span class="model-caption">原生 ACP 和远程 API 使用 SOCKS 时由代理解析域名；暂不支持 SOCKS 的 IPv6 字面地址。</span>
-        <button class="btn btn-sm" data-probe>测试网络</button><button class="btn btn-sm" data-network>保存代理</button></div></details>`);
+        <button class="btn btn-sm" data-network>保存代理</button></div></details>`);
     const box = content.lastElementChild;
     const read = () => ({ proxyUrl: box.querySelector('input').value.trim() });
-    if(features?.networkProbe===false){box.querySelector('[data-probe]').disabled=true;box.querySelector('[data-probe]').title='新 Goal 控制面尚未接入独立网络探测';}
-    box.querySelector('[data-probe]').onclick = e => withBusyButton(e.currentTarget, '测试中…', async () => {
-      const result = await send('/api/network/probe', read());
-      box.querySelector('span').textContent = result.detail;
-    });
     box.querySelector('[data-network]').onclick = e => withBusyButton(e.currentTarget, '保存中…', async () => {
       const { settings: updated } = await send('/api/settings', { network: read() }, 'PUT');
       settings.network = updated.network;

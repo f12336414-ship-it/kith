@@ -3,7 +3,7 @@ import type {GuestRelay} from './goal-acp-guest-relay.js';
 /** Loopback CONNECT only; the outer host separately verifies every DNS destination and port. */
 export async function startGoalGuestProxy(relay:GuestRelay,port=18766){
   const server=http.createServer((_req,res)=>res.writeHead(405).end());
-  server.maxConnections=8;
+  server.maxConnections=32;
   server.headersTimeout=5000;
   server.on('connect',(req,socket,head)=>{
     const match=/^([a-z0-9.-]{1,253}):443$/.exec(req.url??'');

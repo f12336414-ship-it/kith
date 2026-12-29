@@ -11,6 +11,7 @@ const adapterLabels={
 };
 export const isGoalNative=(connection,features)=>connection?.kind==='acp'&&(!!connection.native||features?.oauth===false);
 export function nativeAdapterLabel(record){
+  if(record?.native?.adapter==='configured'&&record?.native?.login==='verified')return '已核实 · 隔离就绪';
   return Object.hasOwn(adapterLabels,record?.native?.adapter)?adapterLabels[record.native.adapter]:'适配状态待核实';
 }
 export function nativeCanAssign(connection,model){
@@ -23,19 +24,21 @@ export function nativeAssignmentProblem(connection,model){
   return nativeCanAssign(connection,model)?'':'配置模型不在已保存列表中';
 }
 function nativeModelLabel(record,choice){
+  const verified=record?.native?.login==='verified';
   if(choice!==undefined){
     const model=choice?.model;
     if(!model)return '未固定模型';
     if(!Array.isArray(record.models)||!record.models.includes(model))return '配置模型 '+model+' 不在已保存列表中';
-    return model+' · 已固定，未核验';
+    return model+(verified?' · 已固定，已核验':' · 已固定，未核验');
   }
-  if(record.modelPin==='fixed')return '已固定 · 未核验';
+  if(record.modelPin==='fixed')return verified?'已固定 · 已核验':'已固定 · 未核验';
   if(record.modelPin==='missing')return '未固定模型';
   if(record.modelPin==='unavailable')return '固定配置不可用 · 待核实';
+  if(record.native?.model==='verified')return '当前模型已核验';
   if(record.native?.model==='history_only')return Array.isArray(record.models)?'历史列表 '+record.models.length+' 个 · 尚未核验':'历史模型记录 · 尚未核验';
   return '当前模型尚未核验';
 }
-/** @param {{ native?: {binding?:string,adapter?:string,model?:string,detail?:string}, verifiedAt?:string, modelPin?:string, models?:readonly string[] }} record
+/** @param {{ native?: {binding?:string,adapter?:string,login?:string,model?:string,detail?:string}, verifiedAt?:string, modelPin?:string, models?:readonly string[] }} record
  * @param {{ choice?:{model?:string}|null, history?:boolean, compact?:boolean }} [options] */
 export function nativeStatusMarkup(record,{choice,history=false,compact=false}={}){
   const n=record?.native??{};
@@ -45,7 +48,7 @@ export function nativeStatusMarkup(record,{choice,history=false,compact=false}={
   const items=[
     ['binding','账号档案',bound],
     ['adapter','执行适配',nativeAdapterLabel(record)],
-    ['login','登录状态','当前隔离账号尚未核实'],
+    ['login','登录状态',n.login==='verified'?'隔离账号已核实':'当前隔离账号尚未核实'],
     ['model','模型状态',nativeModelLabel(record,choice)],
   ];
   const when=history&&record.verifiedAt&&Number.isFinite(Date.parse(record.verifiedAt))?'历史连接验证：'+new Date(record.verifiedAt).toLocaleString()+'（不是当前隔离或登录证明）':'';

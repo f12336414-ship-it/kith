@@ -91,3 +91,61 @@ test('persisted first-attempt read and confirmed write survive approval/restart 
   assert.ok(revoked.some(f=>f.ref==='action:'+first.actionId));
   assert.ok(revoked.some(f=>f.ref==='action:'+second.actionId));
 });
+
+test('host execution_attestation reports exact zero tool counts without satisfying external receipts, and verifyDetailed persists rejection reason',async t=>{
+  const {SqliteGoalScheduling}=await import('../dist/adapters/storage/sqlite-goal-scheduling.js');
+  const {GoalRuntimeScheduler}=await import('../dist/runtime/goal-runtime-scheduler.js');
+  const db=new DatabaseSync(':memory:'),port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),store=new SqliteGoalScheduling(db),evidence=new SqliteGoalEvidence(db,x=>x,()=>10);
+  t.after(()=>db.close());
+  const skill={id:'goal-compute',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]};
+  kernel.registerWorker({id:'goal-compute',revision:'1',lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:1,readOnly:true,bindings:{skills:[{id:skill.id,version:skill.version}],mcp:[]}},{skills:[skill],mcp:[]},0);
+  kernel.createGoal({id:'g-compute',kind:'once',title:'compute',objective:'summarize facts',acceptance:['four rows','no external access'],constraints:[],authorizationRef:null,requiredCapabilities:['goal.compute'],triggerSpec:null});
+  const run=kernel.trigger('g-compute','initial',[{key:'t1',objective:'summarize',acceptance:['four rows','no external access'],capabilities:['goal.compute'],dependsOn:[],effectRisk:'read_only',maxAttempts:1}],1);
+  const task=port.listTasks(run.id)[0],attempt=port.claim(task.id,2,100).attempt;
+  assert.equal(port.observe(attempt.id,attempt.leaseToken,'4 rows summarized',3),true);
+  assert.equal(port.confirmStopped(attempt.id,'native_acp_and_managed_calls_stopped',4),true);
+
+  const ev=evidence.task(task.id,attempt.id);
+  const att=ev.facts.find(f=>f.ref==='host-execution:'+attempt.id);
+  assert.ok(att);
+  assert.equal(att.kind,'execution_attestation');
+  const parsed=JSON.parse(att.text);
+  assert.equal(parsed.hostReadReceipts,0);
+  assert.equal(parsed.hostActionAttempts,0);
+  assert.equal(parsed.isolatedContainer,false);
+  assert.equal(parsed.stopEvidence,'native_acp_and_managed_calls_stopped');
+
+  // External requiredCapabilities / requiresWrite must NOT be satisfied by execution_attestation alone
+  const strictCoordinator=new GoalModelCoordinator({
+    model:()=>{throw Error('should not call model without required receipts');},
+    candidates:()=>[],
+    evidence:()=>({criteria:['done'],facts:[att],requiredCapabilities:['browser.read'],requiresWrite:false}),
+  });
+  const missingCap=await strictCoordinator.verifyDetailed({claim:{subject:'task',id:task.id,attemptId:attempt.id},run:port.getRun(run.id),task,attempt,signal:new AbortController().signal});
+  assert.equal(missingCap.evidence,null);
+
+  // verifyDetailed preserves exact per-criterion rejection reasons and scheduler persists them
+  const rejectCoordinator=new GoalModelCoordinator({
+    model:()=>({
+      pin:{},
+      prompt:async()=>({stopReason:'stop',toolCalls:0,text:JSON.stringify({criteria:[
+        {index:0,passed:true,refs:['observation:'+attempt.id],reason:'table ok'},
+        {index:1,passed:false,refs:[att.ref],reason:'missing isolation proof'},
+      ]})}),
+      stop:async()=>({confirmed:true,evidence:'stopped'}),
+    }),
+    candidates:()=>[],
+    evidence:()=>evidence.task(task.id,attempt.id),
+  });
+  const detailed=await rejectCoordinator.verifyDetailed({claim:{subject:'task',id:task.id,attemptId:attempt.id},run:port.getRun(run.id),task,attempt,signal:new AbortController().signal});
+  assert.equal(detailed.evidence,null);
+  assert.equal(detailed.reason,'acceptance_not_verified: [#1] missing isolation proof');
+
+  const scheduler=new GoalRuntimeScheduler({
+    port,store,plan:async()=>null,execute:async()=>{},verify:i=>rejectCoordinator.verifyDetailed(i),now:()=>20,
+  });
+  await scheduler.tick();
+  await scheduler.dispose();
+  const status=store.verificationStatus(run.id);
+  assert.deepEqual(status,[{subject:'task',id:task.id,state:'blocked',reason:'acceptance_not_verified: [#1] missing isolation proof'}]);
+});

@@ -39,3 +39,42 @@ test('unknown required capability retains the semantic name without fabricating 
   const {goalCapabilityGaps}=await import('../dist/domain/goals/goal-capability-gap.js');
   assert.deepEqual(goalCapabilityGaps(g.definition,1,['goal.compute'],[],[],null,1000),[{capability:'csdn.publish',reason:'not_in_pool',candidates:[]}]);
 });
+
+test('get_goal_result exposes run verifications and blocked per-task verification reason',async t=>{
+  const db=new DatabaseSync(':memory:'),port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),chat=new SqliteGoalChat(db);
+  const goal={id:'goal-ver-test',kind:'once',title:'Verify visibility',objective:'Verify visibility',acceptance:['done'],constraints:[],authorizationRef:null,requiredCapabilities:['goal.compute'],triggerSpec:null};
+  kernel.createGoal(goal);
+  assert.ok(port.enqueue(goal.id,'initial','manual',1000));
+  const {SqliteGoalScheduling}=await import('../dist/adapters/storage/sqlite-goal-scheduling.js');
+  const store=new SqliteGoalScheduling(db);
+  const planClaim=store.claimPlan(1000,60000);
+  const tasks=[{key:'t1',objective:'check',acceptance:['done'],capabilities:['goal.compute'],dependsOn:[],effectRisk:'read_only',maxAttempts:1}];
+  store.settlePlan(planClaim,tasks,'planned',1000);
+  const run=port.startRun(goal.id,'initial',tasks,1000);
+  const task=port.listTasks(run.id)[0];
+  db.prepare("INSERT INTO goal_verifications VALUES('task',?,?,?,?,NULL,NULL,NULL,'acceptance_not_verified')").run(task.id,run.id,null,'blocked');
+  let toolResult;
+  const main=new GoalMainChat({
+    chat,
+    port,
+    verifications:runId=>store.verificationStatus(runId),
+    model:()=>({
+      prompt:async(_prompt,tools)=>{
+        const getGoalResult=tools.find(x=>x.name==='get_goal_result');
+        toolResult=await getGoalResult.invoke({runId:run.id},new AbortController().signal);
+        return {text:JSON.stringify({kind:'reply',text:'checked'}),stopReason:'stop',toolCalls:1};
+      },
+      stop:async()=>({confirmed:true,evidence:'stopped'}),
+    }),
+    createGoal:g=>kernel.createGoal(g),
+    knownCapabilities:()=>['goal.compute'],
+    sanitize:x=>x,
+    now:()=>2000,
+  });
+  t.after(async()=>{await main.dispose();db.close();});
+  main.submit('check-run','查询结果');
+  for(let i=0;i<100;i++){if(toolResult&&main.history().some(m=>m.role==='assistant'))break;await new Promise(r=>setTimeout(r,10));}
+  assert.equal(toolResult.state,run.state);
+  assert.deepEqual(toolResult.verifications,[{subject:'task',id:task.id,state:'blocked',reason:'acceptance_not_verified'}]);
+  assert.deepEqual(toolResult.tasks[0].verification,{subject:'task',id:task.id,state:'blocked',reason:'acceptance_not_verified'});
+});

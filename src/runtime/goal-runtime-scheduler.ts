@@ -13,7 +13,7 @@ interface Options{
   canModel?():boolean;canExecute?():boolean;
   canPlan?(input:GoalOccurrencePlanInput):boolean;
   execute(claim:GoalClaim,signal:AbortSignal):Promise<void>;
-  verify(input:GoalVerificationInput):Promise<string|null>;
+  verify(input:GoalVerificationInput):Promise<string|null|{evidence:string|null;reason?:string}>;
   verified?(input:GoalVerificationInput,accepted:boolean):void;
   recoverStopped?(a:GoalAttempt):Promise<string|null>;
   ensureWorker?(runId:string,taskId:string):boolean|void;
@@ -132,11 +132,13 @@ export class GoalRuntimeScheduler{
       if(c.subject==='run'&&!this.d.port.hasCommittedRunOutputs(run.id)||task?.outputs?.length&&(!attempt||!this.d.port.hasCommittedOutputs(task.id,attempt.id))){
         this.d.store.settleVerification(c,false,'declared_output_uncommitted',this.now());return;
       }
-      const evidence=await this.d.verify(input);
+      const res=await this.d.verify(input);
       if(this.controller.signal.aborted)return;
+      const evidence=typeof res==='string'||res===null?res:res.evidence;
+      const rejectReason=typeof res==='object'&&res&&res.reason?res.reason:'acceptance_not_verified';
       const accepted=!!evidence&&(c.subject==='run'?this.d.port.acceptRun(c.id,evidence,this.now(),c.token):!!attempt&&this.d.port.acceptTask(c.id,attempt.id,evidence,this.now(),c.token));
       if(c.subject==='task')this.d.verified?.(input,accepted);
-      if(!accepted)this.d.store.settleVerification(c,false,'acceptance_not_verified',this.now());
+      if(!accepted)this.d.store.settleVerification(c,false,rejectReason,this.now());
     }catch(e){this.d.store.settleVerification(c,false,goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_verifier_output_invalid':'verifier_unavailable',this.now());}
   }
   private recover(now:number){

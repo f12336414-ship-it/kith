@@ -19,5 +19,5 @@ export interface GoalManagedAdapterTool{
   verifyEffect?(args:Readonly<Record<string,unknown>>,result:unknown,signal:AbortSignal):Promise<GoalEffectProof>;
 }
 export interface GoalReadReceipt{attemptId:string;capability:string;bindingId:string;bindingVersion:string;target:string;result:string;argumentDigest?:string;risk?:VerifiedGoalOperation['risk'];at?:number}
-export interface GoalEvidenceFact{ref:string;kind:'observation'|'artifact'|'read_receipt'|'action_receipt'|'task_acceptance';text:string;capability?:string}
+export interface GoalEvidenceFact{ref:string;kind:'observation'|'artifact'|'read_receipt'|'action_receipt'|'task_acceptance'|'execution_attestation';text:string;capability?:string}
 export interface GoalEvidence{criteria:readonly string[];facts:readonly GoalEvidenceFact[];requiredCapabilities:readonly string[];requiresWrite:boolean}

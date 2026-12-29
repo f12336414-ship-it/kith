@@ -13,14 +13,23 @@ export function agyArtifact(platform:string){
   if(!Object.hasOwn(AGY_QUALIFICATION_ARTIFACTS,platform))throw Error('Unsupported pinned AGY qualification platform');
   return AGY_QUALIFICATION_ARTIFACTS[platform as AgyQualificationPlatform];
 }
-/** Google documents these OAuth hosts. Actual personal login minimum is not yet verified. */
-export const AGY_LOGIN_HOSTS=Object.freeze(['accounts.google.com','oauth2.googleapis.com','antigravity.google']);
+/** Google OAuth + plan-discovery endpoints empirically required by antigravity 1.6.2 `login --no-browser`. */
+export const AGY_LOGIN_HOSTS=Object.freeze([
+  'accounts.google.com',
+  'oauth2.googleapis.com',
+  'antigravity.google',
+  'www.googleapis.com',
+  'daily-cloudcode-pa.googleapis.com',
+  'businessaicode.googleapis.com',
+  'cloudcode-pa.googleapis.com',
+  'aicode.googleapis.com',
+]);
 /** Google explicitly identifies these as personal consumer API endpoints. Never open them for login-only. */
 export const AGY_CONSUMER_MODEL_HOSTS=Object.freeze(['daily-cloudcode-pa.googleapis.com','aicode.googleapis.com']);
 /** Published client-service hosts, but their necessity for personal CLI login remains unproved. */
 /** A protocol probe never mounts the eventual account volume. */
 export const newAgyProtocolProbeVolume=()=>reviewedNativeAuthVolume('agy-qualification-probe',randomUUID());
-export const AGY_UNVERIFIED_ADJACENT_HOSTS=Object.freeze(['cloudcode-pa.googleapis.com','www.googleapis.com']);
+export const AGY_UNVERIFIED_ADJACENT_HOSTS=Object.freeze([] as string[]);
 export function agyQualificationPlan(platform:string,connectionId?:string,profileId?:string){
   return {
     provider:'agy',version:AGY_QUALIFICATION_VERSION,platform,artifact:agyArtifact(platform),

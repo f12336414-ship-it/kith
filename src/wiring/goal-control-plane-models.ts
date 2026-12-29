@@ -7,14 +7,16 @@ import {ModelService} from '../runtime/model-service.js';
 import {parse,probeRequest,routeRequest,goalRouteRequest} from '../runtime/model-validation.js';
 import {resolveModel} from '../runtime/model-routing.js';
 import {CLI_PROVIDERS} from '../contracts/cli-providers.js';
-import {isLocalModelUrl,safeGoalApiEndpoint,goalAcpApiBridgeStatus,isGoalAcpApiProvider,type AcpPreset} from '../contracts/model-types.js';
+import {isLocalModelUrl,safeGoalApiEndpoint,goalAcpApiBridgeStatus,isGoalAcpApiProvider,type AcpPreset,type ModelConnection} from '../contracts/model-types.js';
 import type {OAuthPort,ExternalMcpPort} from '../contracts/ports.js';
-import {activeGoalModelConnections} from '../adapters/storage/sqlite-goal-control-plane-read.js';
+import {activeGoalModelConnections,goalNativeExecutionVerified,type GoalControlPlaneReader} from '../adapters/storage/sqlite-goal-control-plane-read.js';
 import {cleanGoalSettingText} from './goal-control-plane-data.js';
 
 interface ModelControlOptions {
   workspace:string; settings:SettingsStore; secrets:SecretsStore; mcps:ExternalMcpPort;
   refresh():void; nativeProviders:GoalNativeProviderRegistry; acpApiBridgeConfigured:boolean;
+  controlPlaneRead?:GoalControlPlaneReader;
+  isolatedLoginReady?:(c:Extract<ModelConnection,{kind:'acp'}>,revision:number,proxyUrl?:string)=>boolean;
 }
 const unavailable=()=>{throw Error('当前仅支持经过隔离验证的原生连接，不能启动本机 ACP 或授权程序');};
 const blockedProbe={ok:false,engine:'acp',latencyMs:0,detail:'原生 ACP 尚未完成隔离和登录核实；不会启动本机客户端。'};
@@ -28,11 +30,12 @@ export function createGoalModelManagement(o:ModelControlOptions){
     submitCode:async()=>unavailable(),cancelFlow:unavailable,deleteProfile:unavailable,
   };
   const bridge=goalAcpApiBridgeStatus(o.acpApiBridgeConfigured);
+  const readActive=()=>o.controlPlaneRead?o.controlPlaneRead.activeModelConnections():activeGoalModelConnections(o.workspace);
+  const isVerified=(imageId:string,volumeProfile:string)=>o.controlPlaneRead?o.controlPlaneRead.nativeExecutionVerified(imageId,volumeProfile):goalNativeExecutionVerified(o.workspace,imageId,volumeProfile);
   const service=new ModelService({
     goalAcpApiBridgeConfigured:()=>o.acpApiBridgeConfigured,
-    settings:o.settings,keys:o.secrets.modelKeys,oauth,mcps:o.mcps,
-    tasks:{listActive:()=>activeGoalModelConnections(o.workspace)},
-    workstreams:{list:()=>[],getBySlug:()=>null},
+    settings:o.settings,keys:o.secrets.modelKeys,oauth,
+    tasks:{listActive:readActive},
     onChange:o.refresh,
     factory(target,model,proxy,testKey){
       if(target.kind!=='api')return unavailable();
@@ -45,17 +48,19 @@ export function createGoalModelManagement(o:ModelControlOptions){
   });
   function list(){
     const config=o.settings.get(),models=config.models;
-    const active=activeGoalModelConnections(o.workspace);
+    const active=readActive();
     const connections=models.connections.map(c=>{
       const {secretName,...info}=c;
       const safeInfo=c.kind==='acp'?{...info,acp:{preset:c.acp.preset,profileId:c.acp.profileId,apiKeyEnv:c.acp.apiKeyEnv}}:{...info,baseUrl:c.baseUrl&&cleanGoalSettingText(c.baseUrl)};
-      const native=c.kind==='acp'?o.nativeProviders.connectionStatus(c,config.network.proxyUrl):undefined;
+      const rawNative=c.kind==='acp'?o.nativeProviders.connectionStatus(c,config.network.proxyUrl):undefined;
+      const prof=c.kind==='acp'&&rawNative?.adapter==='configured'?o.nativeProviders.profile(c,config.network.proxyUrl):null;
+      const native=c.kind==='acp'&&rawNative&&prof&&isVerified(prof.config.imageId,prof.config.volume.profile)?{...rawNative,login:'verified' as const,model:'verified' as const,detail:'已核实原生 '+c.acp.preset.toUpperCase()+' 隔离执行与登录。'}:rawNative;
       const bridgeRequired=c.kind==='api'&&c.requiredTransport==='acp-api';
       const bridgeAvailable=c.kind==='api'&&o.acpApiBridgeConfigured&&isGoalAcpApiProvider(c.provider);
       const supported=c.kind==='api'?safeGoalApiEndpoint(c)&&(!bridgeRequired||bridgeAvailable):native?.adapter==='configured';
       const credential=c.kind==='api'&&(secretName?!!o.secrets.modelKeys.get(secretName):isLocalModelUrl(c.baseUrl)&&c.provider==='openai-compatible');
       const status=native?native.detail:bridgeRequired&&!bridgeAvailable?bridge.detail:!supported?'旧接口地址不安全（仅保留配置）':!credential?'凭据缺失':c.verifiedAt?'已保存验证记录，运行时核实':'已配置，尚待验证';
-      return {...safeInfo,name:cleanGoalSettingText(c.name),usesKey:!!secretName,status,goalSupported:supported,...(native?{native}:{}),...(bridgeRequired?{acpApiBridge:{...bridge,required:true}}:{}),usageVerified:false,browser:false,
+      return {...safeInfo,name:cleanGoalSettingText(c.name),usesKey:!!secretName,status,goalSupported:supported,...(native?{native}:{}),...(c.kind==='acp'&&o.isolatedLoginReady?.(c,models.revision,config.network.proxyUrl)?{isolatedLoginReady:true}:{}),...(bridgeRequired?{acpApiBridge:{...bridge,required:true}}:{}),usageVerified:false,browser:false,
         active:active.filter(t=>JSON.parse(t.payloadJson)._model.connectionId===c.id).map(t=>({taskId:t.id,scopeId:t.scopeId,status:t.status,model:JSON.parse(t.payloadJson)._model.model}))};
     });
     return {...models,connections,acpApiBridge:bridge,scopes:[],clients:CLI_PROVIDERS.map(p=>({id:p.id,name:p.displayName,oauth:false,profile:false,

@@ -28,6 +28,8 @@ interface Request{
   /** Explicit private owner handoff. The controller never logs the URL or pasted code. */
   ownerCode?:(officialAuthorizationUrl:string,signal:AbortSignal)=>Promise<string>;
   networkStillReviewed?:()=>Promise<boolean>;
+  onBlockedHost?:(host:string)=>void;
+  onDiagnostic?:(code:string)=>void;
 }
 export interface AgyQualificationResult{
   state:'qualification_required';productionReady:false;
@@ -65,8 +67,17 @@ export class GoalAgyQualificationController{
       if(!await routeReviewed())throw Error('Reviewed route changed');
       transport=await sandbox.factory(owner,r.imageId,{active:()=>!signal.aborted,model:async()=>{throw Error('Qualification model denied');},
         mcp:async()=>{throw Error('Qualification MCP denied');},tunnel:async(host,port,s)=>{
-          if(r.stage!=='login'||!await routeReviewed())throw Error('Qualification network denied');
-          const tunnel=await egress.open(host,port,AbortSignal.any([signal,s]));
+          if(r.stage!=='login'||!await routeReviewed()){
+            if(r.stage==='login'){r.onBlockedHost?.(host);console.warn('[kith] AGY login egress blocked or failed for host:',host);}
+            throw Error('Qualification network denied');
+          }
+          let tunnel;
+          try{tunnel=await egress.open(host,port,AbortSignal.any([signal,s]));}
+          catch(e){
+            r.onBlockedHost?.(host);
+            console.warn('[kith] AGY login egress blocked or failed for host:',host);
+            throw e;
+          }
           let allowed=false;
           try{allowed=await routeReviewed();if(allowed)return tunnel;}
           finally{if(!allowed)tunnel.close();}
@@ -79,7 +90,14 @@ export class GoalAgyQualificationController{
       control.abort();
       signal.removeEventListener('abort',abort);
       try{
-        if(transport){await transport.stop();stopped='confirmed';}
+        if(transport){
+          const diag=transport.diagnostic().match(/^kith_agy_login_diag=([a-z0-9_]{1,40})$/m)?.[1];
+          if(diag&&r.stage==='login'){
+            r.onDiagnostic?.(diag);
+            console.warn('[kith] AGY login diagnostic:',diag);
+          }
+          await transport.stop();stopped='confirmed';
+        }
         else if(this.d.resources.outstanding().some(x=>x.attemptId===id))stopped='unverified';
       }catch{stopped='unverified';}
     }

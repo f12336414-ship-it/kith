@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { bridgeHttpMcpServers, resolveEffortModelId } from './acp-launch.js';
 import {openLegacyAcpProcess} from './acp-process.js';
 import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
-import { AcpToolCallTracker, normalizeAcpPermissionRequest } from './acp-tool-call.js';
+import { AcpToolCallTracker, normalizeAcpPermissionRequest, resolveAcpToolName } from './acp-tool-call.js';
 import {AcpRequiredModeError,assertRequiredMode,buildAcpPromptBlocks,nativeFailureCode} from './acp-session-protocol.js';
 import {NativeProviderUnavailableError} from '../../../contracts/goal-provider-health.js';
 export {buildAcpPromptBlocks} from './acp-session-protocol.js';
@@ -115,11 +115,23 @@ export class AcpEngine implements AgentEnginePort {
         } else if (u.sessionUpdate === 'tool_call') {
           toolCalls.record(u);
           activeToolCalls += 1;
-          activeCallbacks?.onToolUpdate?.(u.toolCallId, u.title, u.status ?? 'pending','open');
+          activeCallbacks?.onToolUpdate?.(
+            u.toolCallId,
+            u.title,
+            u.status ?? 'pending',
+            'open',
+            resolveAcpToolName(u),
+          );
         } else if (u.sessionUpdate === 'tool_call_update') {
-          toolCalls.record(u);
           const resolved = toolCalls.resolve(u);
-          activeCallbacks?.onToolUpdate?.(u.toolCallId, resolved.title ?? u.toolCallId, u.status ?? 'in_progress','update');
+          toolCalls.record(u);
+          activeCallbacks?.onToolUpdate?.(
+            u.toolCallId,
+            resolved.title ?? u.toolCallId,
+            u.status ?? 'in_progress',
+            'update',
+            resolveAcpToolName(resolved),
+          );
         }
       });
 

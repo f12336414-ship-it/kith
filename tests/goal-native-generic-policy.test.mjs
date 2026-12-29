@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {GoalNativeAcpProvider} from '../dist/adapters/engines/acp/goal-native-acp-provider.js';
+import {GoalModelOutputError} from '../dist/contracts/goal-model-output.js';
 import {NativeProviderUnavailableError} from '../dist/contracts/goal-provider-health.js';
 import {GoalAcpDockerCli} from '../dist/adapters/sandbox/goal-acp-docker-cli.js';
 import {nativeLaunchProfile} from '../dist/wiring/goal-native-config.js';
@@ -127,4 +128,157 @@ test('generic native session requires its exact declared mode and authorizes onl
     assert.deepEqual(w.decisions['permission-0'],{outcome:'selected',optionId:'once'});
     for(let i=1;i<5;i++)assert.deepEqual(w.decisions['permission-'+i],{outcome:'cancelled'});
   }finally{assert.ok((await provider.stop()).confirmed);}
+});
+
+function structuredWire(scenario, gatewayPolicy, callMcp) {
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  let out, buffer = '', stopped = 0;
+  const readable = new ReadableStream({ start(c) { out = c; } });
+  const send = (o) => out.enqueue(enc.encode(JSON.stringify(o) + '\n'));
+  const writable = new WritableStream({
+    write(bytes) {
+      buffer += dec.decode(bytes, { stream: true });
+      for (let end; (end = buffer.indexOf('\n')) !== -1;) {
+        const m = JSON.parse(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        if (m.id === undefined || typeof m.method !== 'string') continue;
+        if (m.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (m.method === 'session/new') {
+          send({
+            jsonrpc: '2.0',
+            id: m.id,
+            result: {
+              sessionId: 's',
+              configOptions: [
+                { id: 'model', name: 'model', category: 'model', type: 'select', currentValue: pin.model, options: [{ value: pin.model, name: pin.model }] },
+                { id: 'mode', name: 'mode', category: 'mode', type: 'select', currentValue: gatewayPolicy.requiredMode, options: [{ value: gatewayPolicy.requiredMode, name: gatewayPolicy.requiredMode }] },
+              ],
+            },
+          });
+        } else if (m.method === 'session/prompt') {
+          void (async () => {
+            if (scenario === 'builtin-before-gateway') {
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call', toolCallId: 'builtin-1', title: 'read_file', name: 'read_file', status: 'pending' } } });
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call_update', toolCallId: 'builtin-1', status: 'completed' } } });
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call', toolCallId: 'gw-1', title: 'call_mcp_tool', name: 'call_mcp_tool', status: 'in_progress', rawInput: { ServerName: 'kith_goal_gateway', ToolName: 'recall_history', Arguments: { query: 'test' } } } } });
+              await callMcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'recall_history', arguments: { query: 'test' } } }, new AbortController().signal);
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call_update', toolCallId: 'gw-1', status: 'completed' } } });
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"reply":"ok"}' } } } });
+            } else {
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call', toolCallId: 'spoof-1', title: 'call_mcp_tool', name: 'call_mcp_tool', status: 'in_progress', rawInput: { ServerName: 'kith_goal_gateway', ToolName: 'recall_history', Arguments: {} } } } });
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call_update', toolCallId: 'spoof-1', status: 'completed' } } });
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"reply":"spoofed"}' } } } });
+            }
+            send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+          })();
+        } else {
+          throw Error('Unexpected fixture method');
+        }
+      }
+    },
+  });
+  const stop = async () => { if (!stopped++) { try { out.close(); } catch {} } };
+  return { readable, writable, exited: new Promise(() => {}), cwd: '/work', mcpServers: [], requiredMode: gatewayPolicy.requiredMode, authMethod: '', diagnostic: () => '', stop };
+}
+
+test('structured ACP output ignores built-in read_file notifications but still rejects spoofed gateway tool completions', { timeout: 5000 }, async () => {
+  const agyPolicy = { providerId: 'agy-fixture', adapterRevision: hash('e'), requiredMode: 'default', gatewayEncodings: ['mcp_double_underscore'] };
+  const limits = { steps: 1, outputTokens: 200, toolCalls: 1, outputFormat: 'json-object' };
+  let invokedArgs;
+  const tools = [{
+    name: 'recall_history',
+    description: 'Search history',
+    inputSchema: { type: 'object' },
+    invoke: async (args) => { invokedArgs = args; return { hits: ['ok'] }; },
+  }];
+  const okProvider = new GoalNativeAcpProvider(pin, 'fixture-ok', (services) => ({ open: async () => structuredWire('builtin-before-gateway', agyPolicy, services.mcp) }), () => true, agyPolicy);
+  try {
+    const res = await okProvider.prompt('fixture', tools, limits, new AbortController().signal);
+    assert.equal(res.text, '{"reply":"ok"}');
+    assert.deepEqual(invokedArgs, { query: 'test' });
+  } finally {
+    assert.ok((await okProvider.stop()).confirmed);
+  }
+
+  const spoofProvider = new GoalNativeAcpProvider(pin, 'fixture-spoof', (services) => ({ open: async () => structuredWire('spoofed-gateway', agyPolicy, services.mcp) }), () => true, agyPolicy);
+  try {
+    await assert.rejects(
+      spoofProvider.prompt('fixture', tools, limits, new AbortController().signal),
+      (err) => err instanceof GoalModelOutputError,
+    );
+  } finally {
+    assert.ok((await spoofProvider.stop()).confirmed);
+  }
+});
+
+test('non-gateway invoke_subagent fails closed when completed but allows recovery when denied/failed', { timeout: 5000 }, async () => {
+  const agyPolicy = { providerId: 'agy-fixture', adapterRevision: hash('e'), requiredMode: 'default', gatewayEncodings: ['mcp_double_underscore'] };
+  const makeWire = (terminalStatus, replyText) => {
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    let out, buffer = '', stopped = 0;
+    const readable = new ReadableStream({ start(c) { out = c; } });
+    const send = (o) => { if (!stopped) { try { out.enqueue(enc.encode(JSON.stringify(o) + '\n')); } catch {} } };
+    const writable = new WritableStream({
+      write(bytes) {
+        buffer += dec.decode(bytes, { stream: true });
+        for (let end; (end = buffer.indexOf('\n')) !== -1;) {
+          const m = JSON.parse(buffer.slice(0, end));
+          buffer = buffer.slice(end + 1);
+          if (m.id === undefined || typeof m.method !== 'string') continue;
+          if (m.method === 'initialize') {
+            send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === 'session/new') {
+            send({
+              jsonrpc: '2.0',
+              id: m.id,
+              result: {
+                sessionId: 's',
+                configOptions: [
+                  { id: 'model', name: 'model', category: 'model', type: 'select', currentValue: pin.model, options: [{ value: pin.model, name: pin.model }] },
+                  { id: 'mode', name: 'mode', category: 'mode', type: 'select', currentValue: agyPolicy.requiredMode, options: [{ value: agyPolicy.requiredMode, name: agyPolicy.requiredMode }] },
+                ],
+              },
+            });
+          } else if (m.method === 'session/prompt') {
+            void (async () => {
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call', toolCallId: 'sub-1', title: 'invoke_subagent', name: 'invoke_subagent', status: 'pending' } } });
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call_update', toolCallId: 'sub-1', status: terminalStatus } } });
+              await new Promise((r) => setTimeout(r, 10));
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replyText } } } });
+              send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+            })();
+          }
+        }
+      },
+    });
+    const stop = async () => { if (!stopped++) { try { out.close(); } catch {} } };
+    return { readable, writable, exited: new Promise(() => {}), cwd: '/work', mcpServers: [], requiredMode: agyPolicy.requiredMode, authMethod: '', diagnostic: () => '', stop };
+  };
+
+  // Denied/failed subagent should allow recovery in both structured & unstructured calls
+  for (const outputFormat of [undefined, 'json-object']) {
+    const limits = { steps: 1, outputTokens: 200, toolCalls: 0, ...(outputFormat ? { outputFormat } : {}) };
+    const p = new GoalNativeAcpProvider(pin, 'fixture-sub-failed', () => ({ open: async () => makeWire('failed', '{"reply":"recovered"}') }), () => true, agyPolicy);
+    try {
+      const res = await p.prompt('fixture', [], limits, new AbortController().signal);
+      assert.equal(res.text, '{"reply":"recovered"}');
+    } finally {
+      assert.ok((await p.stop()).confirmed);
+    }
+  }
+
+  // Completed subagent must abort and throw GoalModelOutputError in both modes
+  for (const outputFormat of [undefined, 'json-object']) {
+    const limits = { steps: 1, outputTokens: 200, toolCalls: 0, ...(outputFormat ? { outputFormat } : {}) };
+    const p = new GoalNativeAcpProvider(pin, 'fixture-sub-completed', () => ({ open: async () => makeWire('completed', '{"reply":"bad"}') }), () => true, agyPolicy);
+    try {
+      await assert.rejects(
+        p.prompt('fixture', [], limits, new AbortController().signal),
+        (err) => err instanceof GoalModelOutputError && /invoke_subagent/.test(err.message),
+      );
+    } finally {
+      assert.ok((await p.stop()).confirmed);
+    }
+  }
 });

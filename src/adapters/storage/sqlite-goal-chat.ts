@@ -59,6 +59,12 @@ export class SqliteGoalChat implements GoalChatPort{
       return true;
     });
   }
+  getReply(requestId:string):GoalChatMessage|null{
+    const r=this.db.prepare(`SELECT m.* FROM goal_chat_requests req
+      JOIN goal_chat_messages m ON m.id=req.reply_message_id
+      WHERE req.request_id=? AND req.state='completed'`).get(requestId);
+    return r?row(r):null;
+  }
   history(limit:number){
     return this.db.prepare(`SELECT m.* FROM goal_chat_messages m LEFT JOIN goal_chat_requests req ON req.reply_message_id=m.id LEFT JOIN goal_chat_messages parent ON parent.id=req.message_id
       ORDER BY COALESCE(parent.rowid,m.rowid) DESC,CASE m.role WHEN 'assistant' THEN 1 ELSE 0 END DESC,m.rowid DESC LIMIT ?`).all(Math.max(1,Math.min(200,limit))).map(row).reverse();

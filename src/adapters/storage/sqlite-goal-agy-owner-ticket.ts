@@ -1,4 +1,6 @@
-import type {DatabaseSync} from 'node:sqlite';
+import {chmodSync} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
+import {SqliteGoalAgyQualificationResources} from './sqlite-goal-agy-qualification.js';
 const hex=/^[a-f0-9]{64}$/;
 const validTime=(x:number)=>Number.isSafeInteger(x)&&x>0;
 /** Only trusted local owner-control glue may issue these tickets. A unique decision digest is
@@ -24,4 +26,12 @@ export class SqliteGoalAgyOwnerTickets{
     return this.db.prepare('UPDATE agy_qualification_owner_tickets SET consumed_at=? WHERE decision_digest=? AND scope_digest=? AND consumed_at IS NULL AND approved_at<=? AND expires_at>?')
       .run(now,decisionDigest,scopeDigest,now,now).changes===1;
   }
+}
+
+export function openGoalAgyQualificationStore(file:string){
+  const db=new DatabaseSync(file);
+  chmodSync(file,0o600);
+  const resources=new SqliteGoalAgyQualificationResources(db,a=>a.taskId==='qualification:'+a.id&&a.leaseToken===a.id);
+  const tickets=new SqliteGoalAgyOwnerTickets(db);
+  return {resources,tickets,close:()=>{try{db.close();}catch{}}};
 }

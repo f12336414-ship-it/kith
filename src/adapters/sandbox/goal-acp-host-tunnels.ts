@@ -21,7 +21,7 @@ export class GoalHostTunnels{
     if(this.closed||!this.open||!this.active())throw Error('Provider tunnel unavailable');
     const {kind,id,body}=frame;
     if(kind===7){
-      if(id!==this.last+1||id>0x80000040||this.live.size>=4)throw Error('Provider tunnel budget exceeded');
+      if(id!==this.last+1||id>0x80000400||this.live.size>=16)throw Error('Provider tunnel budget exceeded');
       this.last=id;
       const params=JSON.parse(body.toString('utf8'));
       if(!params||typeof params.host!=='string'||params.port!==443||Object.keys(params).length!==2)throw Error('Invalid provider tunnel destination');

@@ -1,3 +1,4 @@
+import {GoalModelOutputError} from '../../../contracts/goal-model-output.js';
 import {NativeProviderUnavailableError} from '../../../contracts/goal-provider-health.js';
 import {canonicalNativeProtocolPolicy,LEGACY_NATIVE_CODEX_MODE,LEGACY_NATIVE_GATEWAY_ENCODINGS,nativeGatewayToolName,type GoalNativeProtocolPolicy} from '../../../contracts/goal-native-provider.js';
 import type {ModelPin} from '../../../contracts/model-types.js';
@@ -26,6 +27,7 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
   }
   private async run(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal){
     let prompting=false,calls=0,chars=0;
+    let disallowedBuiltInTool:string|undefined;
     const started=Date.now(),active=()=>!signal.aborted&&!this.closed&&this.live(),promptActive=()=>active()&&prompting;
     const final=limits.outputFormat==='json-object'?new GoalAcpFinalOutput(limits.toolCalls):undefined;
     const managed=tools.map(t=>({...t,invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{calls++;return final?final.invoke(t,args,s):t.invoke(args,s);}}));
@@ -52,12 +54,42 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
         const option=req.options.find(o=>o.kind==='allow_once'),permitted=req.toolName!==req.toolCallId&&tools.some(t=>encodings.some(e=>req.toolName===nativeGatewayToolName(e,t.name)));
         return promptActive()&&permitted&&option?{outcome:'selected',optionId:option.optionId}:{outcome:'cancelled',reason:'Only the verified Goal gateway is allowed'};
       }});
+    const isGatewayTool = (name: string) =>
+      name === 'call_mcp_tool' ||
+      tools.some((t) => encodings.some((e) => name === nativeGatewayToolName(e, t.name)));
     prompting=true;
     try{
-      const result=await session.prompt(text,{onTextDelta:s=>{chars+=s.length;if(chars>Math.min(120000,limits.outputTokens*8))this.abort.abort();else final?.text(s);},onForeignSessionUpdate:()=>final?.foreign(),onToolUpdate:(id,_,status,origin)=>{final?.tool(id,status,origin);if(status==='pending'&&calls>=limits.toolCalls)this.abort.abort();}});
+      const result = await session.prompt(text, {
+        onTextDelta: (s) => {
+          chars += s.length;
+          if (chars > Math.min(120000, limits.outputTokens * 8)) this.abort.abort();
+          else final?.text(s);
+        },
+        onForeignSessionUpdate: () => final?.foreign(),
+        onToolUpdate: (id, _, status, origin, toolName) => {
+          if (toolName && !isGatewayTool(toolName)) {
+            if (toolName === 'read_file') return;
+            if (status === 'completed') {
+              disallowedBuiltInTool = toolName;
+              this.abort.abort();
+            }
+            return;
+          }
+          final?.tool(id, status, origin);
+          if (status === 'pending' && calls >= limits.toolCalls) this.abort.abort();
+        },
+      });
+      if (disallowedBuiltInTool) {
+        throw new GoalModelOutputError('Disallowed built-in ACP tool completed: ' + disallowedBuiltInTool);
+      }
       signal.throwIfAborted();
       return {text:final?final.result():result.text,stopReason:result.stopReason==='end_turn'?'stop':result.stopReason,modelSteps:limits.steps,toolCalls:calls,inputTokens:result.inputTokens??null,outputTokens:result.outputTokens??null,durationMs:Date.now()-started};
-    }finally{prompting=false;}
+    } catch (err) {
+      if (disallowedBuiltInTool) {
+        throw new GoalModelOutputError('Disallowed built-in ACP tool completed: ' + disallowedBuiltInTool);
+      }
+      throw err;
+    } finally { prompting = false; }
   }
   stop(){return this.stopWork??=(async()=>{
     this.closed=true;
