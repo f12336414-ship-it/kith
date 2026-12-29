@@ -15,5 +15,9 @@ try{
     if(!result.ok)throw Error('Actual sandbox provisioning failed: '+profile);
     console.log('Actual verified Docker profile',profile,result.image);
   }
+  run('docker',['--host=unix:///var/run/docker.sock','build','-t','kith-goal-acp-fixture:local','tests/goal-acp-fixture']);
+  const image=spawnSync('docker',['--host=unix:///var/run/docker.sock','image','inspect','kith-goal-acp-fixture:local','--format','{{.Id}}'],{encoding:'utf8'});
+  if(image.status!==0||!/^sha256:[a-f0-9]{64}$/.test(image.stdout.trim()))throw Error('ACP fixture image identity unavailable');
+  process.env.KITH_GOAL_ACP_FIXTURE_IMAGE=image.stdout.trim();
   run(process.execPath,['--test','tests/*.test.mjs']);
 } catch(e){console.error('Real Docker acceptance gate failed:',e.message);process.exitCode=1;}

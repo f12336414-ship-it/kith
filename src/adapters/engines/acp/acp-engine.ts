@@ -1,9 +1,7 @@
 import { assertMcpNamespaces } from '../../../contracts/mcp-names.js';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 import type {
   AgentEnginePort,
@@ -15,7 +13,9 @@ import type { AcpSettings } from '../../../contracts/model-types.js';
 import type { ConnectionTestResult } from '../../../contracts/settings-types.js';
 import type { ChatAttachmentInput, EffortTier } from '../../../contracts/types.js';
 import { fileURLToPath } from 'node:url';
-import { buildMinimalChildEnv, bridgeHttpMcpServers, killProcessTree, resolveEffortModelId, resolveLaunch } from './acp-launch.js';
+import { bridgeHttpMcpServers, resolveEffortModelId } from './acp-launch.js';
+import {openLegacyAcpProcess} from './acp-process.js';
+import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
 import { AcpToolCallTracker, normalizeAcpPermissionRequest } from './acp-tool-call.js';
 
 const TEXT_MIME_RE = /^(?:text\/|application\/(?:json|xml|javascript|x-yaml))/i;
@@ -55,6 +55,7 @@ export class AcpEngine implements AgentEnginePort {
     private readonly initTimeoutMs = 12_000,
     private readonly proxyUrl?: string,
     private readonly managedHome?: { workspaceDir?: string; connectionId?: string; sourceHomeDir?: string },
+    private readonly transport?: AcpTransportFactory,
   ) {}
 
   get name(): string {
@@ -66,23 +67,9 @@ export class AcpEngine implements AgentEnginePort {
     assertMcpNamespaces(options.mcpServers, true);
     if (this.disposed) throw new Error('ACP engine is closed.');
     const acpCfg = this.cfg;
-    const { command, args, authMethod } = resolveLaunch(acpCfg);
-    const child = spawn(command, args, {
-      cwd: options.cwd,
-      env: buildMinimalChildEnv(acpCfg, this.apiKey, this.profileHome, this.proxyUrl, {
-        ...this.managedHome,
-        extraEnv: options.lane === 'task' ? options.extraEnv : undefined,
-      }),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      detached: process.platform !== 'win32',
-    });
-
-    let stderrLog = '';
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderrLog = `${stderrLog}${chunk.toString('utf8')}`.slice(-2000);
-    });
-
+    const child = this.transport ? await this.transport.open(options) : openLegacyAcpProcess(acpCfg,options,this.apiKey,this.profileHome,this.proxyUrl,this.managedHome);
+    if(this.disposed || options.signal?.aborted){await child.stop();throw Error('ACP session cancelled.');}
+    try{assertMcpNamespaces(child.mcpServers,true);}catch(e){await child.stop();throw e;}
     let closeConnection: ((error: Error) => void) | undefined;
     let closeReason: Error | undefined;
     let cleanup: Promise<void> | undefined;
@@ -92,20 +79,14 @@ export class AcpEngine implements AgentEnginePort {
       clearTimeout(initTimer);
       options.signal?.removeEventListener('abort', onAbort);
       closeConnection?.(reason);
-      cleanup = killProcessTree(child).finally(() => { this.sessions.delete(close); });
+      cleanup = child.stop().finally(() => { this.sessions.delete(close); });
       return cleanup;
     };
-    const onAbort = () => { void close(new Error('ACP session cancelled.')); };
-    const initTimer = setTimeout(() => { void close(new Error('ACP initialization timeout.')); }, this.initTimeoutMs);
+    const onAbort = () => { void close(new Error('ACP session cancelled.')).catch(()=>{}); };
+    const initTimer = setTimeout(() => { void close(new Error('ACP initialization timeout.')).catch(()=>{}); }, this.initTimeoutMs);
     this.sessions.add(close);
     options.signal?.addEventListener('abort', onAbort, { once: true });
-    child.on('error', (err) => {
-      void close(new Error('ACP process error (' + (err as NodeJS.ErrnoException).code + ').'));
-    });
-    child.once('exit', (code, signal) => {
-      void close(new Error('ACP process exited (code=' + code + ', signal=' + signal + ').'));
-    });
-
+    void child.exited.then(reason=>close(reason)).catch(()=>{});
     let activeCallbacks: AgentPromptCallbacks | undefined;
     let activeText = '';
     let activeToolCalls = 0;
@@ -153,8 +134,7 @@ export class AcpEngine implements AgentEnginePort {
 
     try {
       const stream = acp.ndJsonStream(
-        Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
-        Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+        child.writable,child.readable,
       );
       const conn = clientApp.connect(stream);
       closeConnection = (error) => conn.close(error);
@@ -166,15 +146,14 @@ export class AcpEngine implements AgentEnginePort {
         if (pc) {
           promptCaps = { image: Boolean(pc.image), audio: Boolean(pc.audio), embedded: Boolean(pc.embeddedContext) };
         }
-        if (authMethod) {
-          await conn.agent.request('authenticate', { methodId: authMethod });
+        if (child.authMethod) {
+          await conn.agent.request('authenticate', { methodId: child.authMethod });
         }
         supportsHttpMcp = Boolean(initRes.agentCapabilities?.mcpCapabilities?.http);
         const shimPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'capabilities', 'mcp-stdio-shim.js');
-        return conn.agent.request<acp.NewSessionResponse>('session/new', {
-          cwd: options.cwd,
-          mcpServers: supportsHttpMcp ? options.mcpServers : bridgeHttpMcpServers(options.mcpServers, shimPath),
-        });
+        if(this.transport&&!supportsHttpMcp&&child.mcpServers.length)throw Error('Isolated ACP requires HTTP MCP support');
+        const mcpServers = supportsHttpMcp || this.transport ? child.mcpServers : bridgeHttpMcpServers(child.mcpServers, shimPath);
+        return conn.agent.request<acp.NewSessionResponse>('session/new', {cwd:child.cwd,mcpServers});
       };
       const created = await handshake();
 
@@ -248,7 +227,7 @@ export class AcpEngine implements AgentEnginePort {
     } catch (err) {
       const detail = closeReason?.message ?? String(err);
       await close();
-      const diagnostic = detail + ' ' + stderrLog;
+      const diagnostic = detail + ' ' + child.diagnostic();
       if (/no longer supported for Gemini Code Assist|IneligibleTierError/i.test(diagnostic)) {
         throw new Error('ACP authorization failed (IneligibleTierError).');
       }
