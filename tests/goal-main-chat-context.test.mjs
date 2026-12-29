@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { GoalMainChat } from '../dist/runtime/goal-main-chat.js';
+import { GoalMainChat, findOverlappingRecurringGoal } from '../dist/runtime/goal-main-chat.js';
 
 function makeChatStore() {
   const messages = [];
@@ -198,4 +198,72 @@ test('GoalMainChat emits sanitized diagnostic error when propose fails', async (
   assert.equal(logged.length, 1);
   assert.ok(logged[0].startsWith('main_chat_failed:Error: upstream timeout token=[REDACTED]'));
   assert.ok(!logged[0].includes('SECRET_VALUE_123'));
+});
+
+test('GoalMainChat asks for confirmation instead of creating an overlapping recurring goal', async () => {
+  const existing = [{
+    id: 'owner:csdn-read',
+    revision: 1,
+    state: 'active',
+    definition: {
+      id: 'owner:csdn-read',
+      kind: 'recurring',
+      title: 'CSDN 内容运营（账号 m0_59392335 定时追踪）',
+      objective: 'read',
+      acceptance: ['ok'],
+      constraints: [],
+      authorizationRef: 'auth:csdn-read',
+      requiredCapabilities: ['goal.compute', 'browser.read'],
+      authorizationProposal: [{ id: 'r1', capability: 'browser.read', target: 'https://mp.csdn.net', targetMatch: 'origin', maxRisk: 'low', mode: 'automatic' }],
+      triggerSpec: [{ id: 'manual', kind: 'manual', overlap: 'skip' }],
+    },
+  }];
+
+  // Pure helper checks
+  assert.equal(findOverlappingRecurringGoal(existing, { kind: 'once', capabilities: ['csdn.publish'], targets: ['csdn:m0_59392335'] }, '帮我发一篇')?.id ?? null, null);
+  assert.equal(findOverlappingRecurringGoal(existing, { kind: 'recurring', capabilities: ['browser.read'], targets: ['https://x.com'] }, '每天看 X')?.id ?? null, null);
+  assert.equal(findOverlappingRecurringGoal(existing, { kind: 'recurring', capabilities: ['csdn.publish'], targets: ['csdn:m0_59392335'] }, '每天都要去发帖，优先 kith')?.id, 'owner:csdn-read');
+  assert.equal(findOverlappingRecurringGoal(existing, { kind: 'recurring', capabilities: ['csdn.publish'], targets: ['csdn:m0_59392335'] }, '确认新建：每天 20:00 发 CSDN 帖子')?.id ?? null, null);
+  assert.equal(findOverlappingRecurringGoal(existing, { kind: 'recurring', capabilities: ['csdn.publish'], targets: ['csdn:m0_59392335'] }, '请创建长期目标（每隔 360 分钟）：CSDN')?.id ?? null, null);
+
+  // End-to-end GoalMainChat gate
+  const chat = makeChatStore();
+  let created = 0;
+  const main = new GoalMainChat({
+    chat,
+    port: {
+      listGoals: () => existing,
+      getGoal: () => null,
+      listRuns: () => [],
+      enqueue: () => ({}),
+    },
+    model: () => ({
+      prompt: async () => ({
+        text: JSON.stringify({
+          kind: 'goal',
+          title: 'CSDN 每日发帖（优先 Kith 选题）',
+          goalKind: 'recurring',
+          acceptance: ['每天发帖'],
+          capabilities: ['goal.compute', 'csdn.publish'],
+          authorizationTargets: [{ capability: 'csdn.publish', target: 'csdn:m0_59392335', maxRisk: 'high', mode: 'automatic' }],
+        }),
+        stopReason: 'stop',
+        toolCalls: 0,
+      }),
+      stop: async () => ({ confirmed: true, evidence: 'stopped' }),
+    }),
+    createGoal: () => { created++; },
+    knownCapabilities: () => ['goal.compute', 'browser.read', 'csdn.publish'],
+    sanitize: (s) => s,
+    now: () => 1_800_000_000_000,
+  });
+
+  const blocked = await main.ask('req-overlap', '每天都要去发帖，优先 kith', 3000);
+  assert.equal(created, 0);
+  assert.ok(blocked.reply.includes('CSDN 内容运营（账号 m0_59392335 定时追踪）'));
+  assert.ok(blocked.reply.includes('确认新建'));
+
+  const allowed = await main.ask('req-explicit', '确认新建：每天 20:00 发 CSDN 帖子，优先 Kith', 3000);
+  assert.equal(created, 1);
+  assert.ok(allowed.reply.includes('已登记目标：CSDN 每日发帖'));
 });

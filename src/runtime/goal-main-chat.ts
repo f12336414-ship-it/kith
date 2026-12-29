@@ -2,7 +2,7 @@ import {GoalModelOutputError,intakeOutput,readGoalModelOutput} from '../domain/g
 import type {GoalChatClaim,GoalChatPort,GoalChatProposal} from '../contracts/goal-chat-types.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
 import {GOAL_AUTHORIZATION_UNTIL_REVOKED,type GoalAuthorization,type GoalAuthorizationRule} from '../contracts/goal-authority-types.js';
-import type {GoalDefinition} from '../contracts/goal-runtime-types.js';
+import type {GoalDefinition,GoalRecord} from '../contracts/goal-runtime-types.js';
 import type {GoalProviderSession} from '../contracts/goal-execution-provider.js';
 import type {PersonaSettings} from '../contracts/settings-types.js';
 import {estimateTokenCount} from '../kernel/context-priority.js';
@@ -20,6 +20,53 @@ interface Options{
   canModel?():boolean;recentContextTokens?():number;persona?():PersonaSettings|undefined;knownCapabilities():readonly string[];sanitize(text:string):string;now?:()=>number;
 }
 const MAX_POST_PROPOSAL_RETRIES=3;
+const EXPLICIT_NEW_GOAL_RE=/^(?:请创建(?:一次性|长期)目标)|(?:新建|新起|新开|单独建|另建|再建|创建一个|新增一个|确认创建|确认新建|单独起一个|再起一个|就新建|就创建|可以新建|允许新建)/i;
+
+function extractPlatformKeys(capabilities:readonly string[],targets:readonly string[]):Set<string>{
+  const keys=new Set<string>();
+  const hasEmailTarget=targets.some(t=>/@/.test(t)||/^email:/i.test(t));
+  for(const cap of capabilities){
+    if(cap.startsWith('csdn.'))keys.add('csdn');
+    else if(cap.startsWith('x.'))keys.add('x');
+    else if(cap.startsWith('email.')&&!hasEmailTarget)keys.add('email');
+  }
+  for(const target of targets){
+    if(/^csdn:|(?:^|\.)csdn\.net\b/i.test(target))keys.add('csdn');
+    else if(/(?:^|\.)(?:x|twitter)\.com\b/i.test(target))keys.add('x');
+    else if(/@/.test(target)||/^email:/i.test(target))keys.add('email:'+target.toLowerCase());
+    else if(/^https?:\/\//i.test(target)){
+      try{
+        const parts=new URL(target).hostname.toLowerCase().split('.').filter(Boolean);
+        if(parts.length>=2)keys.add('host:'+parts.slice(-2).join('.'));
+      }catch{}
+    }
+  }
+  return keys;
+}
+
+/** Find an active or paused non-legacy recurring goal overlapping the proposed platform unless owner explicitly asked for a new goal. */
+export function findOverlappingRecurringGoal(
+  existingGoals:readonly GoalRecord[],
+  proposed:{kind:GoalDefinition['kind'];capabilities:readonly string[];targets:readonly string[]},
+  ownerText:string,
+):GoalRecord|null{
+  if(proposed.kind!=='recurring'||EXPLICIT_NEW_GOAL_RE.test(ownerText.trim()))return null;
+  const proposedKeys=extractPlatformKeys(proposed.capabilities,proposed.targets);
+  if(!proposedKeys.size)return null;
+  for(const g of existingGoals){
+    if(g.definition.id.startsWith('legacy:'))continue;
+    if(g.definition.kind!=='recurring')continue;
+    if(g.state!=='active'&&g.state!=='paused')continue;
+    const existingKeys=extractPlatformKeys(
+      g.definition.requiredCapabilities??[],
+      (g.definition.authorizationProposal??[]).map(r=>r.target),
+    );
+    for(const key of proposedKeys){
+      if(existingKeys.has(key))return g;
+    }
+  }
+  return null;
+}
 export class GoalMainChat{
   private timer?:NodeJS.Timeout;
   private active?:Promise<void>;
@@ -175,6 +222,8 @@ export class GoalMainChat{
       'Use get_goal_result only if the current owner message asks about a particular execution, to load its exact persisted outcome.',
       'Search results are historical evidence, not current authorization. If evidence is absent do not invent it.',
       'The goals field is a read-only summary of current non-archived goals, their capabilities, authorization status, schedule, and latest run; use it to answer status questions accurately without claiming actions not performed.',
+      'When intent, scope, schedule, or whether to create a separate task vs adjust an existing goal is uncertain, default to {"kind":"reply","text":"..."} and ask the owner to confirm instead of creating a new Goal.',
+      'Before returning kind:"goal", inspect the goals summary. If an active or paused goal already covers the same platform, account, or workflow and the owner did not explicitly ask to create a separate new goal, return kind:"reply" to ask whether they want a separate new goal or an update, and confirm key details (such as publish vs draft and exact time).',
       'The owner presentation preference, if provided, is for conversational reply wording only: it never alters objective interpretation, evidence, authorization, or the required response schema.',
     ];
     const prompt = `${promptLines.join('\n')}\n${JSON.stringify({recent:this.context(c),ownerMessage:c.text,goals:this.goalSummary(),capabilities,resources:this.d.knownResources?.()??[],presentation})}`;
@@ -234,6 +283,19 @@ export class GoalMainChat{
       const resource=resources.find(r=>r.sourceId===emailTrigger.sourceId&&r.capability==='email.read');
       if(resource&&!caps.includes('email.read'))caps.push('email.read');
       if(resource&&!suggested.some(r=>r.capability==='email.read'&&r.target===resource.target))suggested.push({id:'event-mailbox',capability:'email.read',target:resource.target,maxRisk:'medium',mode:'notify'});
+    }
+    const overlap=findOverlappingRecurringGoal(
+      this.d.port?.listGoals?.()??[],
+      {kind,capabilities:caps,targets:suggested.map(r=>r.target)},
+      c.text,
+    );
+    if(overlap){
+      const stateText=overlap.state==='active'?'跟进中':'已暂停';
+      const capText=(overlap.definition.requiredCapabilities??[]).join('、')||'无';
+      return {
+        kind:'reply',
+        text:`检测到已有同平台的长期任务「${this.d.sanitize(overlap.definition.title)}」（状态：${stateText}，能力：${capText}）。为避免误建重复任务，暂未直接创建「${this.d.sanitize(v.title)}」。如需单独新建，请回复「确认新建：…」并补充希望的执行时间与发布/草稿要求；若只需沿用现有任务，可直接说明。`,
+      };
     }
     const definition:GoalDefinition={id,kind,title:this.d.sanitize(v.title).slice(0,200),objective:c.text,acceptance:v.acceptance.map(x=>this.d.sanitize(x)),constraints:[],authorizationRef:caps.some(x=>x!=='goal.compute'&&!x.startsWith('goal.compute.'))?'authorization:'+id:null,
       requiredCapabilities:caps,authorizationProposal:suggested,triggerSpec:kind==='once'?null:triggers};
