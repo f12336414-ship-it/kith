@@ -7,6 +7,7 @@ import {
   humanCapability,
   buildAdoptDraft,
   findAdoptedGoal,
+  matchesStateFilter,
 } from '../web/goal-app-tasks.js';
 import { GoalLegacyReview } from '../dist/runtime/goal-legacy-review.js';
 import { createGoalRuntimeRoutes } from '../dist/adapters/channels/web-routes-goal-runtime.js';
@@ -220,4 +221,17 @@ test('findAdoptedGoal ignores existing and legacy goals and prefers expected kin
     { id: 'owner:once-only', kind: 'once', legacy: false },
   ], existingIds, 'recurring');
   assert.equal(fallback?.id, 'owner:once-only');
+});
+
+test('matchesStateFilter hides archived goals from default view while keeping runs and explicit archived filter working', () => {
+  assert.equal(matchesStateFilter({ state: 'active' }, 'recurring', 'all'), true);
+  assert.equal(matchesStateFilter({ state: 'paused' }, 'recurring', 'all'), true);
+  assert.equal(matchesStateFilter({ state: 'completed' }, 'once', 'all'), true);
+  assert.equal(matchesStateFilter({ state: 'archived' }, 'recurring', 'all'), false);
+  assert.equal(matchesStateFilter({ state: 'archived' }, 'recurring', 'archived'), true);
+  assert.equal(matchesStateFilter({ state: 'active' }, 'recurring', 'archived'), false);
+  assert.equal(matchesStateFilter({ state: 'active', accepted: false }, 'runs', 'all'), true);
+  assert.equal(matchesStateFilter({ state: 'verifying', accepted: false }, 'runs', 'running'), true);
+  assert.equal(matchesStateFilter({ state: 'succeeded', accepted: true }, 'runs', 'accepted'), true);
+  assert.equal(matchesStateFilter({ state: 'cancelled', accepted: false }, 'runs', 'failed'), true);
 });

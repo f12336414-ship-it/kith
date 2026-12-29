@@ -133,7 +133,7 @@ function render(){
   $('scheduler-stop-banner').hidden=!snapshot.stopped;
   const activeGoals=snapshot.goals.filter(g=>g.state==='active');
   const pending=snapshot.approvals.length+(snapshot.scopeRequests??[]).length;
-  const counts={once:snapshot.goals.filter(g=>g.kind==='once').length,recurring:snapshot.goals.filter(g=>g.kind==='recurring').length,runs:snapshot.runs.length};
+  const counts={once:snapshot.goals.filter(g=>g.kind==='once'&&g.state!=='archived').length,recurring:snapshot.goals.filter(g=>g.kind==='recurring'&&g.state!=='archived').length,runs:snapshot.runs.length};
   $('tabs').querySelectorAll('[data-count]').forEach(x=>x.textContent=String(counts[x.getAttribute('data-count')]));
   badge('badge-goals',activeGoals.length+pending);badge('badge-work',snapshot.workers.filter(w=>w.state==='eligible').length);
   const mem=snapshot.memory;

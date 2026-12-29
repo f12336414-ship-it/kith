@@ -164,14 +164,16 @@ function goalStateGroup(state) {
   return 'archived';
 }
 
-function matchesStateFilter(item, tab, filter) {
-  if (!filter || filter === 'all') return true;
+/** Check whether a Goal or Run matches the active tab and status filter. */
+export function matchesStateFilter(item, tab, filter) {
   if (tab === 'runs') {
+    if (!filter || filter === 'all') return true;
     if (filter === 'running') return ['active', 'verifying', 'ready', 'running'].includes(item.state);
     if (filter === 'accepted') return Boolean(item.accepted);
     if (filter === 'failed') return ['failed', 'cancelled'].includes(item.state);
     return true;
   }
+  if (!filter || filter === 'all') return item.state !== 'archived';
   return item.state === filter;
 }
 
@@ -290,12 +292,16 @@ export function createTasksController(deps) {
       ];
     } else {
       const goals = snapshot.goals.filter((g) => g.kind === tab);
+      const visibleGoals = goals.filter((g) => g.state !== 'archived');
+      const archivedCount = goals.length - visibleGoals.length;
+      if (statusFilter === 'archived' && archivedCount === 0) statusFilter = 'all';
       defs = [
-        ['all', '全部', goals.length],
+        ['all', '全部', visibleGoals.length],
         ['active', '跟进中', goals.filter((g) => g.state === 'active').length],
         ['paused', '暂停', goals.filter((g) => g.state === 'paused').length],
         ['completed', '已完成', goals.filter((g) => g.state === 'completed').length],
       ];
+      if (archivedCount > 0) defs.push(['archived', '已归档', archivedCount]);
     }
     host.innerHTML = defs.map(([key, label, count]) => (
       `<button type="button" class="task-filter-pill" data-state-filter="${key}" aria-pressed="${statusFilter === key}">${esc(label)} <span>${count}</span></button>`
