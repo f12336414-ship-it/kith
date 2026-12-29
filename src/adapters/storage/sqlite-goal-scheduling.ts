@@ -22,13 +22,30 @@ export class SqliteGoalScheduling implements GoalSchedulingPort{
     return previous===null?this.db.prepare('INSERT OR IGNORE INTO goal_trigger_cursors VALUES(?,?,?,?)').run(g,r,t,next).changes===1:
       this.db.prepare('UPDATE goal_trigger_cursors SET due_at=? WHERE goal_id=? AND revision=? AND trigger_id=? AND due_at=?').run(next,g,r,t,previous).changes===1;
   }
+  private tableExists(name:string):boolean{
+    return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  }
+  private occurrencePrioritySql(defExpr:string,triggerIdExpr:string):string{
+    return `CASE
+      WHEN json_extract(${defExpr},'$.kind')='once'
+        OR ${triggerIdExpr}='manual'
+        OR EXISTS(
+          SELECT 1 FROM json_each(COALESCE(json_extract(${defExpr},'$.triggerSpec'),'[]'))
+          WHERE json_extract(value,'$.id')=${triggerIdExpr}
+            AND json_extract(value,'$.kind')='manual'
+        )
+      THEN 1
+      ELSE 2
+    END`;
+  }
   claimPlan(now:number,leaseMs:number):GoalPlanClaim|null{
     safeTime(now);
+    const priority=this.occurrencePrioritySql('g.definition_json','o.trigger_id');
     return this.tx(()=>{
       const row=this.db.prepare(`SELECT o.* FROM goal_occurrences o JOIN goals g ON g.id=o.goal_id
         WHERE g.state='active' AND g.revision=o.goal_revision AND o.at<=? AND (o.state='queued' OR o.state='planning' AND o.lease_until<=?)
         AND NOT EXISTS(SELECT 1 FROM goal_runs r WHERE r.goal_id=o.goal_id AND r.state IN ('active','verifying'))
-        ORDER BY o.at,o.rowid LIMIT 1`).get(now,now);
+        ORDER BY ${priority},o.at,o.rowid LIMIT 1`).get(now,now);
       if(!row)return null;
       const token=randomUUID();
       this.db.prepare("UPDATE goal_occurrences SET state='planning',lease_token=?,lease_until=? WHERE goal_id=? AND trigger_key=?").run(token,now+leaseMs,String(row.goal_id),String(row.trigger_key));
@@ -58,19 +75,37 @@ export class SqliteGoalScheduling implements GoalSchedulingPort{
     });
   }
   runnableTasks(limit:number){
-    return this.db.prepare(`SELECT task_id,run_id FROM (SELECT t.id task_id,t.run_id,row_number() OVER(PARTITION BY t.run_id ORDER BY t.rowid) position
-      FROM goal_tasks t JOIN goal_runs r ON r.id=t.run_id WHERE (t.state='ready' OR t.state='waiting' AND t.blocker IN ('authorization_missing','capability','provider')) AND r.state='active' AND r.mode='running')
-      ORDER BY position,run_id LIMIT ?`).all(Math.max(1,Math.min(128,limit))).map(r=>({taskId:String(r.task_id),runId:String(r.run_id)}));
+    const p0Checks:string[]=[];
+    if(this.tableExists('goal_approvals')){
+      p0Checks.push("EXISTS(SELECT 1 FROM goal_approvals a WHERE a.task_id=t.id AND a.state='approved' AND a.used_at IS NULL)");
+    }
+    if(this.tableExists('goal_scope_requests')){
+      p0Checks.push("EXISTS(SELECT 1 FROM goal_scope_requests s JOIN goal_attempts a ON a.id=s.attempt_id WHERE s.task_id=t.id AND s.state='approved' AND a.number=t.attempt_count)");
+    }
+    const basePriority=this.occurrencePrioritySql('r.definition_json',"COALESCE(o.trigger_id,'')");
+    const priority=p0Checks.length?`CASE WHEN ${p0Checks.join(' OR ')} THEN 0 ELSE ${basePriority} END`:basePriority;
+    return this.db.prepare(`SELECT task_id,run_id FROM (
+      SELECT t.id task_id,t.run_id,r.created_at,${priority} priority,
+        row_number() OVER(PARTITION BY t.run_id ORDER BY t.rowid) position
+      FROM goal_tasks t
+      JOIN goal_runs r ON r.id=t.run_id
+      LEFT JOIN goal_occurrences o ON o.goal_id=r.goal_id AND o.trigger_key=r.trigger_key
+      WHERE (t.state='ready' OR t.state='waiting' AND t.blocker IN ('authorization_missing','capability','provider'))
+        AND r.state='active' AND r.mode='running')
+      ORDER BY priority,position,created_at,run_id LIMIT ?`).all(Math.max(1,Math.min(128,limit))).map(r=>({taskId:String(r.task_id),runId:String(r.run_id)}));
   }
   claimVerification(subject:'task'|'run',now:number,leaseMs:number):GoalVerificationClaim|null{
     safeTime(now);
+    const priority=this.occurrencePrioritySql('r.definition_json',"COALESCE(o.trigger_id,'')");
     return this.tx(()=>{
       const row=subject==='task'?this.db.prepare(`SELECT t.id subject_id,t.run_id,a.id attempt_id FROM goal_tasks t JOIN goal_runs r ON r.id=t.run_id
-        JOIN goal_attempts a ON a.task_id=t.id AND a.number=t.attempt_count LEFT JOIN goal_verifications v ON v.subject='task' AND v.subject_id=t.id
+        JOIN goal_attempts a ON a.task_id=t.id AND a.number=t.attempt_count LEFT JOIN goal_occurrences o ON o.goal_id=r.goal_id AND o.trigger_key=r.trigger_key
+        LEFT JOIN goal_verifications v ON v.subject='task' AND v.subject_id=t.id
         WHERE t.state='verifying' AND r.mode='running' AND a.stop_evidence IS NOT NULL AND (a.state='ended' OR a.effect_resolution='confirmed')
-        AND (v.subject_id IS NULL OR v.state='checking' AND v.lease_until<=? OR v.state='retry_wait' AND v.next_at<=?) ORDER BY t.rowid LIMIT 1`).get(now,now):
-        this.db.prepare(`SELECT r.id subject_id,r.id run_id,NULL attempt_id FROM goal_runs r LEFT JOIN goal_verifications v ON v.subject='run' AND v.subject_id=r.id
-        WHERE r.state='verifying' AND r.mode='running' AND (v.subject_id IS NULL OR v.state='checking' AND v.lease_until<=? OR v.state='retry_wait' AND v.next_at<=?) ORDER BY r.rowid LIMIT 1`).get(now,now);
+        AND (v.subject_id IS NULL OR v.state='checking' AND v.lease_until<=? OR v.state='retry_wait' AND v.next_at<=?) ORDER BY ${priority},t.rowid LIMIT 1`).get(now,now):
+        this.db.prepare(`SELECT r.id subject_id,r.id run_id,NULL attempt_id FROM goal_runs r LEFT JOIN goal_occurrences o ON o.goal_id=r.goal_id AND o.trigger_key=r.trigger_key
+        LEFT JOIN goal_verifications v ON v.subject='run' AND v.subject_id=r.id
+        WHERE r.state='verifying' AND r.mode='running' AND (v.subject_id IS NULL OR v.state='checking' AND v.lease_until<=? OR v.state='retry_wait' AND v.next_at<=?) ORDER BY ${priority},r.rowid LIMIT 1`).get(now,now);
       if(!row)return null;
       const id=String(row.subject_id),runId=String(row.run_id),attemptId=row.attempt_id===null?null:String(row.attempt_id),token=randomUUID();
       this.db.prepare(`INSERT INTO goal_verifications VALUES(?,?,?,?,'checking',?,?,NULL,NULL)

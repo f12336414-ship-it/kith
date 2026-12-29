@@ -158,7 +158,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
         entries=[...entries,{name:'站点 '+site.id+' · '+site.name.slice(0,20),origin:u.origin,profile:'',subresourceOrigins:[]}];
         seen.add(u.origin);ownerSites.add(u.origin);}}catch{}
     }
-    return entries.filter(e=>e&&typeof e.name==='string'&&e.name.length<=100&&typeof e.profile==='string'&&origin(e.origin)&&Array.isArray(e.subresourceOrigins)&&e.subresourceOrigins.length<=32&&e.subresourceOrigins.every(origin)).slice(0,16).map(e=>({name:e.name+' ['+(e.profile||'default')+']',origin:e.origin,subresourceOrigins:e.subresourceOrigins,connect:async()=>{
+    return entries.filter(e=>e&&typeof e.name==='string'&&e.name.length<=100&&typeof e.profile==='string'&&origin(e.origin)&&Array.isArray(e.subresourceOrigins)&&e.subresourceOrigins.length<=32&&e.subresourceOrigins.every(origin)).slice(0,16).map(e=>({name:e.name+' ['+(e.profile||'default')+']',origin:e.origin,profile:e.profile||'default',subresourceOrigins:e.subresourceOrigins,connect:async()=>{
       const ownerAdded=ownerSites.has(e.origin),getProxy=()=>settings.get().network.proxyUrl;
       await reviewGoalBrowserOrigin(e.origin,ownerAdded,getProxy);
       const launcher=browsers.get(e.profile);

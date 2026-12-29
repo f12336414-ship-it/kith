@@ -10,7 +10,7 @@ export interface GoalBrowserJournal{
   saveScreenshot(context:GoalBrowserContext,target:string,bytes:Uint8Array,now:number):string|null;
 }
 
-export interface GoalReviewedBrowserProfile{name:string;origin:string;subresourceOrigins:readonly string[];connect():Promise<{endpoint:string;verifiedWs:string}>}
+export interface GoalReviewedBrowserProfile{name:string;origin:string;profile?:string;subresourceOrigins:readonly string[];connect():Promise<{endpoint:string;verifiedWs:string}>}
 
 export type GoalCsdnWriteState='reserved'|'confirmed'|'unknown'|'failed_safe';
 export interface GoalCsdnWriteRecord{

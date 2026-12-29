@@ -48,6 +48,13 @@ export class SqliteGoalChat implements GoalChatPort{
       return {id,role:'user' as const,text,at:now};
     });
   }
+  hasPending(now:number):boolean{
+    return !!this.db.prepare(`SELECT 1 FROM goal_chat_requests
+      WHERE state='queued'
+         OR (state='running' AND token IS NULL AND COALESCE(retry_after,lease_until)<=?)
+         OR (state='running' AND lease_until<=?)
+      LIMIT 1`).get(now,now);
+  }
   claim(now:number){
     return this.tx(()=>{
       if(this.db.prepare("SELECT 1 FROM goal_chat_requests WHERE state='running' AND token IS NOT NULL AND lease_until>?").get(now))return null;

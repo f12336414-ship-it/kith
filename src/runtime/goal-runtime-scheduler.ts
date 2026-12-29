@@ -10,7 +10,7 @@ import {nextGoalDue} from '../domain/goals/goal-trigger.js';
 interface Options{
   port:GoalRuntimePort;store:GoalSchedulingPort;
   plan(input:GoalOccurrencePlanInput):Promise<readonly GoalTaskSpec[]|null>;
-  canModel?():boolean;canExecute?():boolean;
+  canModel?():boolean;canExecute?():boolean;shouldYield?():boolean;
   canPlan?(input:GoalOccurrencePlanInput):boolean;
   execute(claim:GoalClaim,signal:AbortSignal):Promise<void>;
   verify(input:GoalVerificationInput):Promise<string|null|{evidence:string|null;reason?:string}>;
@@ -78,7 +78,8 @@ export class GoalRuntimeScheduler{
       const g=port.getGoal(blocked.goalId);
       if(blocked.reason==='goal_capability_unavailable'&&g?.state==='active'&&g.revision===blocked.goalRevision&&this.d.canPlan?.({occurrence:blocked,definition:scopeGoalForTrigger(g.definition,blocked.triggerId),signal:this.controller.signal}))store.wakePlan(blocked.goalId,blocked.key);
     }
-    while(this.planning.size<2&&(!this.d.canModel||this.d.canModel())){
+    const yielding=!!this.d.shouldYield?.();
+    while(!yielding&&this.planning.size<2&&(!this.d.canModel||this.d.canModel())){
       const c=store.claimPlan(now,60000);
       if(!c)break;
       const key=c.occurrence.goalId+':'+c.occurrence.key;
@@ -86,7 +87,7 @@ export class GoalRuntimeScheduler{
       const p=this.plan(c).finally(()=>this.planning.delete(key));
       this.planning.set(key,p);
     }
-    for(const row of store.runnableTasks(128)){
+    if(!yielding)for(const row of store.runnableTasks(128)){
       if(this.running.size>=(this.d.maxConcurrent??7)||this.controller.signal.aborted)break;
       if(this.running.has(row.taskId))continue;
       if(this.d.canExecute&&!this.d.canExecute()){port.waitProvider?.(row.taskId,now);continue;}
@@ -100,8 +101,8 @@ export class GoalRuntimeScheduler{
         .finally(()=>this.running.delete(row.taskId));
       this.running.set(row.taskId,{promise,controller,claim});
     }
-    if(!this.verifyingTask&&(!this.d.canModel||this.d.canModel())){const c=store.claimVerification('task',now,60000);if(c)this.verifyingTask=this.verify(c).finally(()=>{this.verifyingTask=undefined;});}
-    if(!this.verifyingRun&&(!this.d.canModel||this.d.canModel())){const c=store.claimVerification('run',now,60000);if(c)this.verifyingRun=this.verify(c).finally(()=>{this.verifyingRun=undefined;});}
+    if(!yielding&&!this.verifyingTask&&(!this.d.canModel||this.d.canModel())){const c=store.claimVerification('task',now,60000);if(c)this.verifyingTask=this.verify(c).finally(()=>{this.verifyingTask=undefined;});}
+    if(!yielding&&!this.verifyingRun&&(!this.d.canModel||this.d.canModel())){const c=store.claimVerification('run',now,60000);if(c)this.verifyingRun=this.verify(c).finally(()=>{this.verifyingRun=undefined;});}
   }
   private async plan(c:GoalPlanClaim){
     const {port,store}=this.d,g=port.getGoal(c.occurrence.goalId);

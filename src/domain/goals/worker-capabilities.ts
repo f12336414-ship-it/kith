@@ -29,6 +29,10 @@ export function validateWorker(w:GoalWorkerRegistration){
   if(w.sandboxRequirement!==undefined&&!['local_isolated','isolated_environment'].includes(w.sandboxRequirement)||!!w.sandboxRequirement!==!!w.sandboxProfile||w.sandboxProfile&&w.executionKind==='api')throw Error('Invalid sandbox placement requirement');
   if(w.executionKind==='native-acp'&&(!w.modelPin||!w.sandboxProfile||!w.sandboxRequirement))throw Error('Generic native ACP requires an exact sandbox profile');
   if(w.executionImageId!==undefined&&!/^[a-f0-9]{64}$/.test(w.executionImageId))throw Error('Invalid execution image identity');
+  if(w.resourceLocks!==undefined){
+    const validLock=/^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
+    if(!Array.isArray(w.resourceLocks)||w.resourceLocks.length>16||new Set(w.resourceLocks).size!==w.resourceLocks.length||w.resourceLocks.some(l=>typeof l!=='string'||!validLock.test(l)))throw Error('Invalid Worker resource locks');
+  }
   if(w.modelPin&&(!w.modelPin.connectionId.trim()||!w.modelPin.model.trim()||!Number.isSafeInteger(w.modelPin.version)||w.modelPin.version<1))throw Error('Invalid model pin');
 }
 export function proposeWorkerBindings(required:readonly string[],catalog:CapabilityCatalogSnapshot,existing:WorkerBindingSpec={skills:[],mcp:[]}){

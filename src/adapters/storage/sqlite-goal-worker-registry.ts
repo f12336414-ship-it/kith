@@ -55,10 +55,31 @@ export class SqliteGoalWorkerRegistry{
     const aux=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_aux_model_slots'").get()?Number(this.db.prepare('SELECT count(*) n FROM goal_aux_model_slots WHERE connection_id=?').get(w.modelPin.connectionId)!.n):0;
     return n+aux<Number(r.capacity);
   }
+  private workerLocks(w:GoalWorkerRegistration):readonly string[]{
+    if(w.resourceLocks?.length)return w.resourceLocks;
+    if(!w.readOnly&&w.capabilities.bindings.mcp.length)return w.capabilities.bindings.mcp.map(m=>'binding:'+m.id);
+    return [];
+  }
+  private heldWriteLocks():Set<string>{
+    const held=new Set<string>();
+    const rows=this.db.prepare(`SELECT v.profile_json,t.spec_json FROM goal_attempts a
+      JOIN goal_worker_versions v ON v.worker_id=a.worker_id AND v.revision=a.worker_revision
+      JOIN goal_tasks t ON t.id=a.task_id
+      WHERE a.stop_evidence IS NULL`).all();
+    for(const row of rows){
+      const spec=JSON.parse(String(row.spec_json)) as {effectRisk?:string};
+      if(spec.effectRisk==='read_only')continue;
+      const w=JSON.parse(String(row.profile_json)) as GoalWorkerRegistration;
+      for(const lock of this.workerLocks(w))held.add(lock);
+    }
+    return held;
+  }
   select(t:GoalTaskSnapshot,now:number,eligible?:readonly {id:string;revision:string}[]):GoalWorkerRegistration|null{
     if(this.occupied()>=this.limits.activeSlots)return null;
+    const held=t.effectRisk!=='read_only'?this.heldWriteLocks():null;
     const candidates=this.list().filter(r=>r.state==='eligible'&&r.occupied<r.registration.maxConcurrency).filter(({registration:w})=>
       (!eligible||eligible.some(e=>e.id===w.id&&e.revision===w.revision))&&(w.lifecycle==='permanent'||w.runId===t.runId&&w.expiresAt!>now)&&(!w.readOnly||t.effectRisk==='read_only')&&
+      (!held||!this.workerLocks(w).some(lock=>held.has(lock)))&&
       t.capabilities.every(c=>w.capabilities.available.includes(c))&&this.modelAvailable(w));
     candidates.sort((a,b)=>a.occupied/a.registration.maxConcurrency-b.occupied/b.registration.maxConcurrency||Number(a.registration.lifecycle==='temporary')-Number(b.registration.lifecycle==='temporary')||a.registration.id.localeCompare(b.registration.id));
     return candidates[0]?.registration??null;

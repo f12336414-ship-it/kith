@@ -158,7 +158,6 @@ export function createGoalRuntimeHost(o:Options){
       },stop};
       return handle;
     }
-    const lowPriority=()=>!port.isStopped()&&!port.listOccurrences(20).some(o=>['queued','planning'].includes(o.state))&&!port.listRuns(20).some(r=>['active','verifying'].includes(r.state)&&port.listTasks(r.id).some(t=>['ready','running','verifying'].includes(t.state)));
     const skillEvaluation=createGoalSkillEvaluationDriver({skills,pool,mcpPool:o.mcpPool??(()=>[]),model:modelConfig,harnessVersion,open:()=>openAux('evaluator'),refresh,now,
       canRun:()=>modelAvailable()&&lowPriority()});
     const refreshGateway=()=>{
@@ -256,6 +255,14 @@ export function createGoalRuntimeHost(o:Options){
       return {provider:wrapped,tools,inputContext,stop,checkpoint:()=>evidence.completedRefs(attempt.id),recordTurn:(prompt,text)=>{evidence.recordTurn(task.id,attempt.id,prompt,text,worker.modelPin,now());}};
     }});
     const chatStore=new SqliteGoalChat(db),memoryStore=new SqliteGoalMemory(db,redactSecrets),memory=new GoalMemoryBridge(memoryStore,o.memory??(()=>null),now);
+    const lowPriority=()=>!port.isStopped()&&!chatStore.hasPending(now())&&!port.listOccurrences(20).some(o=>['queued','planning'].includes(o.state))&&!port.listRuns(20).some(r=>['active','verifying'].includes(r.state)&&port.listTasks(r.id).some(t=>['ready','running','verifying'].includes(t.state)));
+    function sharedChatWaiting(){
+      if(!chatStore.hasPending(now()))return false;
+      try{
+        const chatCfg=auxiliaryConfig(true),taskCfg=modelConfig();
+        return chatCfg.pin.connectionId===taskCfg.pin.connectionId&&providerHealth.available(chatCfg,now());
+      }catch{return false;}
+    }
     const memoryOwner=new GoalMemoryOwner(memoryStore,o.memory??(()=>null),now);
     const knownResources=()=>[
       ...(o.mcpPool?.()??[]).flatMap(e=>e.resources??[]),
@@ -280,7 +287,7 @@ export function createGoalRuntimeHost(o:Options){
     const legacyHistory=new SqliteGoalLegacyHistory(db,redactSecrets),legacyReview=new GoalLegacyReview({goal:id=>port.getGoal(id),legacy:id=>legacyHistory.goal(id),open:()=>openAux('main'),capabilities:knownCapabilities,resources:knownResources,revise:(g,r)=>kernel.reviseGoal(g,r),sanitize:redactSecrets,now});
     const chat=new GoalMainChat({chat:chatStore,knownResources,installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),verifications:runId=>store.verificationStatus(runId),port,model:()=>openAux('main'),canModel:mainAvailable,createGoal:g=>kernel.createGoal(g),
       knownCapabilities,persona:o.persona,sanitize:redactSecrets,now});
-    const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,canExecute,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verifyDetailed(i),
+    const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,canExecute,shouldYield:sharedChatWaiting,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verifyDetailed(i),
       recoverStopped:async a=>{
         const local=pendingProviderStops.get(a.id);
         if(local&&!(await local()).confirmed)return null;

@@ -46,6 +46,62 @@ export class GoalBrowserReader{
         return this.read(profile,url,s.screenshot,context,signal,confirm);
       }}));
   }
+  groupTools(profileKey:string,profiles:readonly Profile[]):GoalManagedAdapterTool[]{
+    const key=profileKey.trim()||'default';
+    const byOrigin=new Map<string,Profile>();
+    for(const p of profiles){
+      if(!byOrigin.has(p.origin))byOrigin.set(p.origin,p);
+    }
+    const sorted=[...byOrigin.values()].sort((a,b)=>a.origin.localeCompare(b.origin));
+    if(!sorted.length)return [];
+    const version=digest(['goal-browser-reader-group-v1',key,sorted.map(p=>[p.name,p.origin,p.subresourceOrigins])]);
+    const binding={id:'browser-profile:'+key,version};
+    const matchProfile=(raw:unknown)=>{
+      for(const p of sorted){
+        const url=urlFor(raw,p.origin);
+        if(url)return {profile:p,url};
+      }
+      return null;
+    };
+    const originList=sorted.map(p=>p.origin).join(', ');
+    const names=[
+      {name:'browser_read_'+digest(key).slice(0,8),capability:'browser.read',screenshot:false},
+      {name:'browser_screenshot_'+digest(key).slice(0,8),capability:'browser.screenshot',screenshot:true},
+    ];
+    return names.map(s=>({
+      name:s.name,
+      description:(s.screenshot?'Capture an owned-page screenshot from reviewed origins (':'Read visible page text and links from reviewed origins (')+originList+')',
+      inputSchema:{type:'object',properties:{url:{type:'string',maxLength:2048}},required:['url'],additionalProperties:false},
+      binding,
+      acceptsTarget:r=>r.capability===s.capability&&sorted.some(p=>!!urlFor(r.target,p.origin)),
+      classify:args=>{
+        if(Object.keys(args).some(k=>k!=='url'))return null;
+        const matched=matchProfile(args.url);
+        if(!matched)return null;
+        const argumentDigest=digest([matched.url,s.screenshot,key]);
+        return {
+          logicalActionKey:s.capability+':'+argumentDigest,
+          operation:{
+            adapterId:binding.id,
+            capability:s.capability,
+            target:matched.url,
+            argumentDigest,
+            risk:'low',
+            effect:'read',
+            verified:true,
+            systemBoundary:'permitted',
+            reviewPreview:(s.screenshot?'截图 ':'读取 ')+matched.url,
+          },
+        };
+      },
+      call:async(args,signal,confirm,context)=>{
+        if(Object.keys(args).some(k=>k!=='url'))throw Error('Scoped browser read denied');
+        const matched=matchProfile(args.url);
+        if(!matched||!context||!confirm())throw Error('Scoped browser read denied');
+        return this.read(matched.profile,matched.url,s.screenshot,context,signal,confirm);
+      },
+    }));
+  }
   private async read(profile:Profile,url:string,screenshot:boolean,context:GoalBrowserContext,signal:AbortSignal,confirm:()=>boolean){
     const {endpoint,verifiedWs:daemon}=await profile.connect();
     if(daemon!==await browserIdentity(endpoint))throw Error('Browser identity changed since route review');
