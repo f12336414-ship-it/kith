@@ -5,9 +5,15 @@ import {CdpSessionClient} from './cdp-session.js';
 /** Independent DevTools pipe belongs to the exact child we launched; a fixed TCP port alone
  * is not evidence. Challenge with an owned blank Target, match the exact Target through
  * the TCP browser-level CDP session, then close the challenge through the child pipe. */
-export async function proveBrowserLaunch(child:ChildProcess,ws:string):Promise<boolean>{
+export interface BrowserLaunchIdentity{contextId:string;dispose():Promise<boolean>}
+export const validBrowserContextId=(id:unknown):id is string=>typeof id==='string'&&/^[a-z0-9-]{16,128}$/i.test(id);
+export async function hasBrowserContext(browser:CdpSessionClient,contextId:string){
+  const result=await browser.send('Target.getBrowserContexts') as {browserContextIds?:unknown};
+  return Array.isArray(result.browserContextIds)&&result.browserContextIds.includes(contextId);
+}
+export async function proveBrowserLaunch(child:ChildProcess,ws:string):Promise<BrowserLaunchIdentity|null>{
   const writer=child.stdio[3] as Writable|null,reader=child.stdio[4] as Readable|null;
-  if(!writer||!reader||child.exitCode!==null||child.signalCode!==null)return false;
+  if(!writer||!reader||child.exitCode!==null||child.signalCode!==null)return null;
   const command=(id:number,method:string,params:Record<string,unknown>)=>new Promise<Record<string,unknown>>((resolve,reject)=>{
     let buffer='',finished=false;
     const done=(error:Error|null,result?:Record<string,unknown>)=>{
@@ -35,25 +41,38 @@ export async function proveBrowserLaunch(child:ChildProcess,ws:string):Promise<b
     reader.once('end',ended);writer.once('error',failed);
     writer.write(JSON.stringify({id,method,params})+'\0',error=>{if(error)failed();});
   });
-  let targetId:string|undefined,matched=false;
+  let targetId:string|undefined,contextId:string|undefined,matched=false;
+  const dispose=async()=>{try{
+    if(!contextId)return true;
+    await command(4,'Target.disposeBrowserContext',{browserContextId:contextId});
+    const result=await command(5,'Target.getBrowserContexts',{});
+    return Array.isArray(result.browserContextIds)&&!result.browserContextIds.includes(contextId);
+  }catch{return false;}};
   try{
     const result=await command(1,'Target.createTarget',{url:'about:blank',background:true});
-    if(typeof result.targetId!=='string'||!/^[a-z0-9-]{16,128}$/i.test(result.targetId))return false;
+    if(!validBrowserContextId(result.targetId))return null;
     targetId=result.targetId;
     const browser=await CdpSessionClient.connect(ws);
     try{
       const observed=await browser.send('Target.getTargets') as {targetInfos?:Array<{targetId:string;type:string;url:string}>};
-      matched=Array.isArray(observed.targetInfos)&&observed.targetInfos.some(t=>t.targetId===targetId&&t.type==='page'&&t.url==='about:blank');
+      const seen=Array.isArray(observed.targetInfos)&&observed.targetInfos.some(t=>t.targetId===targetId&&t.type==='page'&&t.url==='about:blank');
+      if(!seen)return null;
+      // Empty non-secret process marker: no pages, cookies, credentials or Keychain access.
+      const marker=await command(3,'Target.createBrowserContext',{disposeOnDetach:false});
+      if(!validBrowserContextId(marker.browserContextId))return null;
+      contextId=marker.browserContextId;
+      matched=await hasBrowserContext(browser,contextId);
     }finally{browser.close();}
-  }catch{return false;}
+  }catch{return null;}
   finally{
     if(targetId)try{const result=await command(2,'Target.closeTarget',{targetId});if(result.success!==true)matched=false;}
     catch{matched=false;}
+    if(contextId&&(!matched||child.exitCode!==null||child.signalCode!==null))await dispose();
     // The pipe stays open for the launched browser but must not hold the Kith event loop.
     reader.on('error',()=>{});writer.on('error',()=>{});
     for(const pipe of [reader,writer] as Array<Readable&{unref?:()=>void}>)pipe.unref?.();
   }
-  return matched&&child.exitCode===null&&child.signalCode===null;
+  return matched&&contextId&&child.exitCode===null&&child.signalCode===null?{contextId,dispose}:null;
 }
 
 /** Only this invocation's ChildProcess is controllable; never use an arbitrary port or saved PID

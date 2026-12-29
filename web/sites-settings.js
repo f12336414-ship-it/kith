@@ -360,7 +360,8 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
         body: JSON.stringify({ ensureBrowser: !features }),
       });
       await refresh();
-      if (features) showToast(res.browserRunning?'已核对默认浏览器登录记录，不代表 Goal 沙箱已登录。':'默认浏览器未运行，未启动新浏览器。原登录记录保留。');
+      if(res.browserRunning&&res.loginStateVerified===false)showToast('浏览器已就绪，登录状态暂未核实；原登录记录保留。');
+      else if (features) showToast(res.browserRunning?'已核对默认浏览器登录记录，不代表 Goal 沙箱已登录。':'默认浏览器未运行，未启动新浏览器。原登录记录保留。');
       else if (!res.browserRunning) showToast('浏览器未就绪，请先点击任意站点的「打开 / 登录」');
       else if (res.needsLogin?.length) showToast(`检测完成，需要重新登录：${res.needsLogin.join('、')}`);
       else showToast('检测完成，全部浏览器站点登录态有效');

@@ -114,13 +114,14 @@ export interface SiteBrowserVerifyItem {
   name: string;
   url: string;
   authMode: 'browser' | 'token';
-  status: 'logged_in' | 'needs_login' | 'token_configured' | 'browser_offline';
+  status: 'logged_in' | 'needs_login' | 'token_configured' | 'browser_offline' | 'login_unverified';
   loggedIn: boolean;
   matchedCookie?: string;
 }
 
 export interface SiteBrowserVerifyReport {
   browserRunning: boolean;
+  loginStateVerified: boolean;
   checkedAt: string;
   items: SiteBrowserVerifyItem[];
   needsLogin: string[];

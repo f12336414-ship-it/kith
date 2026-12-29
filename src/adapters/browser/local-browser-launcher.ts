@@ -1,5 +1,5 @@
-import {proveBrowserLaunch,stopUnprovenBrowser} from './browser-launch-proof.js';
-import {beginBrowserLaunch,browserLaunchPending,recordBrowserRoute,verifiedBrowserRoute} from './browser-route-proof.js';
+import {proveBrowserLaunch,stopUnprovenBrowser,type BrowserLaunchIdentity} from './browser-launch-proof.js';
+import {beginBrowserLaunch,browserLaunchPending,browserProfileIdentity,recordBrowserRoute,verifiedBrowserRoute} from './browser-route-proof.js';
 import { hideProfileWindow, macBackground } from './mac-background.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -19,11 +19,8 @@ import {
   validateHttpUrl,
 } from './browser-launch-config.js';
 import {
-  ensureProfileSentinel,
   openOrFocusCdpTab,
   resolveBrowserWsUrl,
-  stampProfile,
-  verifyProfile,
 } from './cdp-profile.js';
 
 export { buildBrowserLaunchArgs, resolveBrowserProxyUrl, resolveWindowsProfileDir };
@@ -77,6 +74,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     }
   }
 
+  private launchProfilePath(){return isWindowsHostBrowserMode()?path.win32.normalize(this.windowsConfig().profileDir):fs.realpathSync(this.profileDir);}
   private networkRoute() {
     const globalProxy=resolveBrowserProxyUrl(this.getProxyUrl?.(),this.getProxyUrl?{}:process.env)??'';
     const effectiveProxy=isWindowsHostBrowserMode()?this.windowsConfig().proxyUrl??'':globalProxy;
@@ -85,10 +83,10 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
   }
   async verifiedBrowserWs():Promise<string|null>{
     try{
-      const route=this.networkRoute(),ws=await this.fetchVersionWs();
-      if(!ws||!await verifiedBrowserRoute(this.profileDir,ws,route.globalProxy,route.effectiveProxy))return null;
+      const route=this.networkRoute(),launchProfile=this.launchProfilePath(),ws=await this.fetchVersionWs();
+      if(!ws||!await verifiedBrowserRoute(this.profileDir,launchProfile,ws,route.globalProxy,route.effectiveProxy))return null;
       const current=this.networkRoute();
-      return current.globalProxy===route.globalProxy&&current.effectiveProxy===route.effectiveProxy?ws:null;
+      return current.globalProxy===route.globalProxy&&current.effectiveProxy===route.effectiveProxy&&this.launchProfilePath()===launchProfile?ws:null;
     }catch{return null;}
   }
   async isRunning(): Promise<boolean> {return Boolean(await this.verifiedBrowserWs());}
@@ -131,7 +129,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     const headless = await this.configureDisplayMode(env);
     const args = buildBrowserLaunchArgs({
       cdpPort: this.cdpPort,
-      profileDir: this.profileDir,
+      profileDir: this.launchProfilePath(),
       url: 'about:blank',
       proxyUrl,
       headless,
@@ -156,7 +154,7 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
     this.mode = cfg.background ? 'headless' : 'desktop';
     const args = buildBrowserLaunchArgs({
       cdpPort: cfg.cdpPort,
-      profileDir: cfg.profileDir,
+      profileDir: path.win32.normalize(cfg.profileDir),
       url: 'about:blank',
       proxyUrl: route.effectiveProxy,
       headless: cfg.background,
@@ -180,8 +178,11 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
   ): Promise<boolean> {
     if(await this.fetchVersionWs())return false;
     const settle=beginBrowserLaunch(this.profileDir),ownedPosixGroup=process.platform!=='win32'&&!isWindowsHostBrowserMode();
-    let child:ChildProcess|undefined,admitted=false;
+    let child:ChildProcess|undefined,admitted=false,proof:BrowserLaunchIdentity|null=null;
     try{
+      const launchProfileDir=this.launchProfilePath(),profileIdentity=browserProfileIdentity(this.profileDir,launchProfileDir);
+      const profileArgs=args.filter(arg=>arg.startsWith('--user-data-dir='));
+      if(profileArgs.length!==1||profileArgs[0]!=='--user-data-dir='+launchProfileDir)return false;
       child=spawn(bin,['--remote-debugging-pipe',...args],{detached:true,stdio:['ignore','ignore','ignore','pipe','pipe'],...(env?{env}:{})});
       let launchError:Error|undefined;
       child.once('error',err=>{launchError=err;});
@@ -191,23 +192,23 @@ export class LocalBrowserLauncher implements BrowserLauncherPort {
       while(!launchError&&child.exitCode===null&&child.signalCode===null&&Date.now()<deadline){
         const ws=await this.fetchVersionWs();
         if(ws){
-          if(!await proveBrowserLaunch(child,ws))return false;
-          const sentinel=ensureProfileSentinel(this.profileDir);
-          if(child.exitCode!==null||child.signalCode!==null)return false;
-          if(await verifyProfile(ws,sentinel)||await stampProfile(ws,sentinel)){
-            if(child.exitCode!==null||child.signalCode!==null||ws!==await this.fetchVersionWs())return false;
-            recordBrowserRoute(this.profileDir,ws,route.globalProxy,route.effectiveProxy);
-            admitted=true;return true;
-          }
+          proof=await proveBrowserLaunch(child,ws);
+          if(!proof||child.exitCode!==null||child.signalCode!==null||ws!==await this.fetchVersionWs())return false;
+          if(this.launchProfilePath()!==launchProfileDir)return false;
+          recordBrowserRoute(this.profileDir,{launchProfileDir,profileIdentity,wsUrl:ws,...route,contextId:proof.contextId});
+          settle();
+          admitted=true;return true;
         }
         await new Promise(r=>setTimeout(r,250));
       }
       return false;
     }finally{
       // A previous or unrelated CDP is never terminated. This child has not been handed to a user.
-      if(admitted||!child||await stopUnprovenBrowser(child,ownedPosixGroup)){
-        if(!admitted)this.launchedPid=null;
-        settle();
+      if(!admitted&&proof)await proof.dispose();
+      if(admitted){/* receipt and pending marker settled together before admission */}
+      else if(!child||await stopUnprovenBrowser(child,ownedPosixGroup)){
+        this.launchedPid=null;
+        try{settle();}catch{}
       }else{
         // A crash or unverified exit keeps the profile quarantined; never spin up more children.
         const own=child;

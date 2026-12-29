@@ -15,12 +15,6 @@ import {
   LocalBrowserLauncher,
   resolveWindowsProfileDir,
 } from '../dist/adapters/browser/local-browser-launcher.js';
-import {
-  ensureProfileSentinel,
-  readProfileSentinel,
-  stampProfile,
-  verifyProfile,
-} from '../dist/adapters/browser/cdp-profile.js';
 import { isWindowsHostBrowserMode, resolveWindowsHostConfig } from '../dist/adapters/browser/browser-launch-config.js';
 import { matchSiteAuthCookie, probeBrowserSiteSessions } from '../dist/adapters/browser/site-session-probe.js';
 import { createAuthSettingsRoutes } from '../dist/adapters/channels/web-routes-auth-settings.js';
@@ -70,7 +64,8 @@ function decodeClientFrames(buf) {
   return { msgs, rest: buf.subarray(offset) };
 }
 
-async function startMockCdpServer(cookies = []) {
+const mockBrowserId='a1234567-1234-1234-1234-123456789abc';
+async function startMockCdpServer(cookies = [],options={}) {
   const recorded = [];
   const sockets = new Set();
   const fakeJpegB64 = Buffer.from('fake-jpeg-frame').toString('base64');
@@ -82,7 +77,7 @@ async function startMockCdpServer(cookies = []) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         Browser: 'MockChrome/130.0',
-        webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/mock`,
+        webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/${mockBrowserId}`,
       }));
       return;
     }
@@ -120,14 +115,13 @@ async function startMockCdpServer(cookies = []) {
         recorded.push({ method: msg.method, params: msg.params });
         if (msg.method === 'Page.captureScreenshot') {
           socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: { data: fakeJpegB64 } })));
-        } else if (msg.method === 'Storage.setCookies') {
-          for (const c of msg.params?.cookies || []) {
-            const domain = c.domain || (c.url ? new URL(c.url).hostname : 'localhost');
-            cookies.push({ ...c, domain });
-          }
-          socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: { success: true } })));
-        } else if (msg.method === 'Storage.getCookies' || msg.method === 'Network.getAllCookies') {
-          socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: { cookies } })));
+        } else if(msg.method==='Target.getBrowserContexts'){
+          socket.write(encodeServerTextFrame(JSON.stringify({id:msg.id,result:{browserContextIds:options.contextIds??[]}})));
+        } else if(msg.method==='Storage.setCookies'){
+          socket.write(encodeServerTextFrame(JSON.stringify({id:msg.id,error:{message:'cookie writes forbidden in fixture'}})));
+        } else if(msg.method==='Storage.getCookies'||msg.method==='Network.getAllCookies'){
+          const response=options.cookieError?{id:msg.id,error:{message:'cookie metadata unavailable'}}:{id:msg.id,result:{cookies}};
+          socket.write(encodeServerTextFrame(JSON.stringify(response)));
         } else if (msg.method === 'Page.startScreencast') {
           socket.write(encodeServerTextFrame(JSON.stringify({ id: msg.id, result: {} })));
           socket.write(encodeServerTextFrame(JSON.stringify({
@@ -402,22 +396,12 @@ test('probeBrowserSiteSessions clears stale badges, preserves tokens, and wires 
   }
 });
 
-test('Isolated browser profiles verify via sentinel cookie, fail closed on foreign port, and normalize Windows path without --enable-automation', async () => {
+test('Isolated browser profiles fail closed on foreign port and normalize Windows path without --enable-automation', async () => {
   const cdp = await startMockCdpServer([]);
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-prof-'));
   try {
     const port = Number(new URL(cdp.cdpUrl).port);
-    const profDir = path.join(wsDir, 'browser-profiles', 'writer');
-    const sentinel = ensureProfileSentinel(profDir);
-    assert.equal(readProfileSentinel(profDir), sentinel);
-
-    const wsUrl = `ws://127.0.0.1:${port}/devtools/browser/mock`;
-    assert.equal(await verifyProfile(wsUrl, sentinel), false);
-    assert.equal(await stampProfile(wsUrl, sentinel), true);
-    assert.equal(await verifyProfile(wsUrl, sentinel), true);
-    assert.equal(await verifyProfile(wsUrl, '0'.repeat(64)), false);
-
-    // Foreign Chrome without matching sentinel on the named profile's CDP port must fail closed.
+    // A foreign browser with no host launch receipt must be refused.
     const launcher = new LocalBrowserLauncher(wsDir, port, undefined, 'foreign');
     assert.equal(await launcher.isRunning(), false);
     assert.equal(await launcher.ensureRunning(), false);
@@ -583,19 +567,20 @@ test('LocalBrowserLauncher initializes mode to xvfb when KITH_BROWSER_MODE=xvfb'
 });
 
 test('managed browser returns only a live, route-bound CDP identity; old route or unknown process is never launched/navigated over',async t=>{
-  const {recordBrowserRoute}=await import('../dist/adapters/browser/browser-route-proof.js');
-  const cdp=await startMockCdpServer([]),wsDir=fs.mkdtempSync(path.join(os.tmpdir(),'kith-route-'));
+  const {recordBrowserRoute,browserProfileIdentity}=await import('../dist/adapters/browser/browser-route-proof.js');
+  const contextId='ABCD1234ABCD1234ABCD1234ABCD1234';
+  const cdp=await startMockCdpServer([],{contextIds:[contextId],cookieError:true}),wsDir=fs.mkdtempSync(path.join(os.tmpdir(),'kith-route-'));
   t.after(async()=>{await cdp.close();fs.rmSync(wsDir,{recursive:true,force:true});});
-  const port=Number(new URL(cdp.cdpUrl).port),ws=cdp.cdpUrl.replace('http:','ws:')+'/devtools/browser/mock';
+  const port=Number(new URL(cdp.cdpUrl).port),ws=cdp.cdpUrl.replace('http:','ws:')+'/devtools/browser/'+mockBrowserId;
   let route='socks5h://127.0.0.1:1080';
   for(const profile of ['','writer']){
     const dir=profile?path.join(wsDir,'browser-profiles',profile):path.join(wsDir,'browser-profile');
-    const sentinel=ensureProfileSentinel(dir);
-    assert.equal(await stampProfile(ws,sentinel),true);
+    fs.mkdirSync(dir,{recursive:true});
+    const receipt=wsUrl=>({launchProfileDir:fs.realpathSync(dir),profileIdentity:browserProfileIdentity(dir,fs.realpathSync(dir)),wsUrl,globalProxy:route,effectiveProxy:route,contextId});
     const launcher=new LocalBrowserLauncher(wsDir,port,()=>route,profile);
     assert.equal(await launcher.ensureRunning(),false,'existing CDP is not proof of network configuration');
     assert.equal((await launcher.openUrl('https://never-navigated.invalid/')).launched,false);
-    recordBrowserRoute(dir,ws,route,route);
+    recordBrowserRoute(dir,receipt(ws));
     assert.equal(await new LocalBrowserLauncher(wsDir,port,()=>route,profile).ensureRunning(),true,'same process and pinned route survive restart');
     route='socks5h://127.0.0.1:1081';
     assert.equal(await launcher.isRunning(),false);
@@ -603,7 +588,23 @@ test('managed browser returns only a live, route-bound CDP identity; old route o
     assert.equal((await launcher.openUrl('https://never-navigated.invalid/')).launched,false);
     assert.doesNotMatch(fs.readFileSync(path.join(dir,'.kith-browser-route.json'),'utf8'),/socks5|1080/);
     route='socks5h://127.0.0.1:1080';
-    recordBrowserRoute(dir,ws.replace('/mock','/other-browser'),route,route);
+    recordBrowserRoute(dir,receipt(ws.replace(mockBrowserId,'b1234567-1234-1234-1234-123456789abc')));
     assert.equal(await launcher.ensureRunning(),false,'same profile, new CDP process is not the proof');
   }
+  assert.equal(cdp.recorded.filter(x=>x.method.startsWith('Storage.')).length,0,'identity proof never reads or writes cookies');
+});
+
+test('verified browser identity and unavailable site cookies report independent unknown login state without erasing history',async t=>{
+  const cdp=await startMockCdpServer([],{cookieError:true});
+  t.after(()=>cdp.close());
+  const ws=cdp.cdpUrl.replace('http:','ws:')+'/devtools/browser/'+mockBrowserId;
+  const site={id:'x',name:'X',url:'https://x.com/',secretPrefix:'X',authMode:'browser',lastVerifiedAt:'2026-01-01T00:00:00Z'};
+  const launcher={cdpUrl:cdp.cdpUrl,isRunning:async()=>true,verifiedBrowserWs:async()=>ws};
+  let updated=false;
+  const result=await probeBrowserSiteSessions({launcher,ensureBrowser:false,settings:{get:()=>({sites:[site]}),update:()=>{updated=true;}},secrets:{get:()=>undefined}});
+  assert.equal(result.browserRunning,true);assert.equal(result.loginStateVerified,false);
+  assert.equal(result.items[0].status,'login_unverified');assert.equal(result.items[0].loggedIn,false);
+  assert.deepEqual(result.needsLogin,[]);assert.equal(updated,false);
+  assert.equal(site.lastVerifiedAt,'2026-01-01T00:00:00Z');
+  assert.equal(cdp.recorded.filter(x=>x.method==='Storage.setCookies').length,0);
 });

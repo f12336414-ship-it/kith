@@ -265,3 +265,15 @@ the marker while an unverified process may still be running.
 On POSIX local launches the dedicated detached process group's absence must also be proven.
 Windows host/WSL process-tree absence is not assumed from a wrapper exit. The pending
 marker is named `.kith-browser-launch-pending` within the dedicated browser profile.
+
+Browser identity v2 no longer uses a cookie sentinel or writes to site login data. Once the
+private pipe proves the exact browser-level TCP websocket with a blank-target challenge, it
+creates one empty browser context (no pages; persists across CDP transport detach). The same
+browser websocket must list its exact context ID. The atomic host receipt binds the context,
+browser identity, selected route, canonical profile path and local directory device/inode.
+Only the exact still-running process/context can reuse the receipt; a missing marker,
+profile replacement, route mismatch, unresolved launch or old v1 receipt all fail closed.
+Old sentinel files/cookies remain untouched; safely close the dedicated browser once and
+reopen to obtain v2 proof. No Keychain permissions are needed for identity.
+Site login verification remains separate: unavailable cookie metadata reports login unverified
+even when browser identity is valid, without changing historical login records or claiming login.
