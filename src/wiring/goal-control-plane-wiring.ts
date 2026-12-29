@@ -11,17 +11,18 @@ import type {SettingsStore} from '../adapters/config/settings-store.js';
 import type {SecretsStore} from '../adapters/secrets/secrets-store.js';
 import type {GoalMcpPoolEntry} from '../adapters/capabilities/goal-mcp-pool.js';
 import type {SqliteGoalEmailIdentities} from '../adapters/storage/sqlite-goal-email-identities.js';
-import type {ModelConnection,AcpPreset} from '../contracts/model-types.js';
+import type {AcpPreset} from '../contracts/model-types.js';
+import type {GoalModelHealthStatus} from '../contracts/goal-native-provider.js';
+import type {GoalNativeProviderRegistry} from './goal-native-provider-registry.js';
 import {CLI_PROVIDERS} from '../contracts/cli-providers.js';
 import {createGoalModelManagement} from './goal-control-plane-models.js';
 import {createGoalMcpSettings,goalSkillDocuments,settingsView,updateGoalSettings} from './goal-control-plane-data.js';
 
-type ModelStatus={configured:boolean;label:string;status:string;blocked?:boolean};
 interface Options{
   workspace:string;settings:SettingsStore;secrets:SecretsStore;browsers:BrowserProfiles;
   email:EmailService;emailIdentities:SqliteGoalEmailIdentities;refresh:()=>void;mcp:()=>readonly GoalMcpPoolEntry[];
   skillVersions:()=>readonly {manifest:{id:string;version:string};currentProfile?:unknown}[];
-  nativeSupported(c:ModelConnection):boolean;modelStatus(lane:'chat'|'task'):ModelStatus;
+  nativeProviders:GoalNativeProviderRegistry;modelStatus(lane:'chat'|'task'):GoalModelHealthStatus;
   runtimeMode:()=>string;stopped:()=>boolean;
 }
 function ownerOnly(route:WebRouteModule,prefix:string):WebRouteModule{
@@ -36,17 +37,18 @@ function ownerOnly(route:WebRouteModule,prefix:string):WebRouteModule{
 const unavailable=()=>{throw new HttpError(501,'该功能尚未接入已核实的 Goal 运行时；原有配置未删除。');};
 function doctor(o:Options){
   const chat=o.modelStatus('chat'),task=o.modelStatus('task'),stopped=o.stopped();
+  const verified=(m:GoalModelHealthStatus)=>m.configured&&!m.blocked&&m.native?.login!=='unknown';
   const checks=[
     {id:'runtime',label:'Goal 运行时',ok:o.runtimeMode()==='active'&&!stopped,detail:stopped?'已暂停执行':o.runtimeMode()==='active'?'正式运行模式':'当前模式：'+o.runtimeMode()},
-    {id:'chat-model',label:'对话模型',ok:chat.configured&&!chat.blocked,detail:chat.status},
-    {id:'task-model',label:'任务模型',ok:task.configured&&!task.blocked,detail:task.status},
+    {id:'chat-model',label:'对话模型',ok:verified(chat),detail:chat.status},
+    {id:'task-model',label:'任务模型',ok:verified(task),detail:task.status},
   ];
   return {checkedAt:new Date().toISOString(),overallOk:checks.every(c=>c.ok),checks,dbStats:goalControlPlaneStats(o.workspace)};
 }
 /** One owner-only configuration plane for the Goal application; never instantiate a retired lane/scheduler. */
 export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
   const {settings,secrets}=o,mcps=createGoalMcpSettings(o.workspace,secrets,o.mcp,o.refresh);
-  const models=createGoalModelManagement({workspace:o.workspace,settings,secrets,mcps:mcps.manager,refresh:o.refresh,nativeSupported:o.nativeSupported});
+  const models=createGoalModelManagement({workspace:o.workspace,settings,secrets,mcps:mcps.manager,refresh:o.refresh,nativeProviders:o.nativeProviders});
   const skills=goalSkillDocuments(o.workspace,o.skillVersions);
   const emails=new EmailAccounts(settings,secrets,{cleanupOrphans:false,reserveIdentity:a=>o.emailIdentities.reserve(a),retireIdentity:id=>o.emailIdentities.retire(id)});
   const emailBindings={views:()=>emails.views().map(a=>({...a,maskedPassword:a.hasPassword?'******':undefined})),
@@ -67,7 +69,7 @@ export function createGoalControlPlaneRoutes(o:Options):WebRouteModule[]{
       const connection=settings.get().models.connections.find(c=>c.id===choice?.connectionId);
       send(200,{...settingsView(settings),clis:settings.detectAcpClis(),authStatus:{authorized:connection?.kind==='api'&&!!connection.verifiedAt&&chat.configured,configured:chat.configured,
         mode:connection?.kind??'api',method:connection?.kind==='acp'?'isolated-cli':connection?.secretName?'api-key':'local',
-        summary:chat.status,localCliAuth:Object.fromEntries(CLI_PROVIDERS.map(c=>[c.id,{loggedIn:false,loginCmd:c.loginCmd}]))}});
+        summary:chat.status,...(chat.native?{native:chat.native,modelPin:chat.modelPin}:{}),localCliAuth:Object.fromEntries(CLI_PROVIDERS.map(c=>[c.id,{loggedIn:false,loginCmd:c.loginCmd}]))}});
       return true;
     }
     if(p==='/api/settings'&&method==='PUT'){

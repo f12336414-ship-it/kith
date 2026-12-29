@@ -1,3 +1,4 @@
+import type {GoalModelHealthStatus} from '../../contracts/goal-native-provider.js';
 import {randomUUID} from 'node:crypto';
 import type {GoalSandboxOwnerRoute} from '../../contracts/goal-sandbox-backend.js';
 import type {GoalDiscoveryRecord} from '../../contracts/goal-capability-discovery.js';
@@ -24,7 +25,7 @@ interface Options{
   memorySearch?(query:string,signal:AbortSignal):Promise<unknown>;
   memoryMutate?(action:'correct'|'forget',id:string,revision:number,operationId:string,value?:string):Promise<{state:string;reason:string}>;
   recentIncidents?():readonly (GoalIncident&{diagnostic?:GoalDiagnosticRecord|null;issueDraft?:unknown})[];
-  modelHealth?():{chat:{configured:boolean;label:string;status:string;blocked?:boolean;retryAt?:number;policyBlocked?:boolean};task:{configured:boolean;label:string;status:string;blocked?:boolean;retryAt?:number;policyBlocked?:boolean}};
+  modelHealth?():{chat:GoalModelHealthStatus;task:GoalModelHealthStatus};
   modelRetry?(lane:'chat'|'task'):boolean;
   sandboxPlacement?(attemptId:string):GoalSandboxOwnerRoute|null;
   sandboxCandidates?():readonly {name:string;version:string;ready:boolean;status:string}[];
