@@ -6,6 +6,7 @@ import {
   formatShortSchedule,
   humanCapability,
   buildAdoptDraft,
+  findAdoptedGoal,
 } from '../web/goal-app-tasks.js';
 import { GoalLegacyReview } from '../dist/runtime/goal-legacy-review.js';
 import { createGoalRuntimeRoutes } from '../dist/adapters/channels/web-routes-goal-runtime.js';
@@ -195,4 +196,28 @@ test('GoalLegacyReview.inspect reports blocker reasons and review-legacy route s
   unmapped = 0;
   evidence = 'project_snapshot';
   assert.deepEqual(review.inspect('legacy:x-ops'), { canAutoReview: true, reasons: [], originalState: 'active' });
+});
+
+test('findAdoptedGoal ignores existing and legacy goals and prefers expected kind', () => {
+  const existingIds = new Set(['owner:old', 'legacy:csdn']);
+  assert.equal(
+    findAdoptedGoal([
+      { id: 'owner:old', kind: 'recurring', legacy: false },
+      { id: 'legacy:csdn', kind: 'recurring', legacy: true },
+      { id: 'legacy:new', kind: 'recurring', legacy: true },
+    ], existingIds, 'recurring'),
+    null
+  );
+
+  const match = findAdoptedGoal([
+    { id: 'owner:old', kind: 'recurring', legacy: false },
+    { id: 'owner:once-new', kind: 'once', legacy: false },
+    { id: 'owner:rec-new', kind: 'recurring', legacy: false },
+  ], existingIds, 'recurring');
+  assert.equal(match?.id, 'owner:rec-new');
+
+  const fallback = findAdoptedGoal([
+    { id: 'owner:once-only', kind: 'once', legacy: false },
+  ], existingIds, 'recurring');
+  assert.equal(fallback?.id, 'owner:once-only');
 });

@@ -120,6 +120,13 @@ export function humanCapability(cap) {
 const PLACEHOLDER_ACCEPTANCE = '原目标及验收条件需核实；历史记录不视为新执行证明';
 const TERMINAL_LEGACY_STATES = new Set(['done', 'completed', 'archived', 'cancelled', 'failed']);
 
+/** Find a newly created non-legacy Goal relative to a prior ID snapshot. */
+export function findAdoptedGoal(goals, existingIds, expectedKind) {
+  const created = (goals ?? []).filter((g) => g && !g.legacy && !existingIds.has(g.id));
+  if (!created.length) return null;
+  return created.find((g) => g.kind === expectedKind) ?? created[0];
+}
+
 /** Build a concise editable draft so the owner can confirm and reactivate a legacy paused Goal. */
 export function buildAdoptDraft(g) {
   const kind = g?.kind === 'recurring' ? 'recurring' : 'once';
@@ -689,6 +696,13 @@ export function createTasksController(deps) {
     mobileDetailOpen = false;
   }
 
+  function selectGoal(goalId, kind) {
+    selectedGoalId = goalId;
+    statusFilter = 'all';
+    mobileDetailOpen = false;
+    onSelectTab(kind === 'recurring' ? 'recurring' : 'once', true);
+  }
+
   function selectRun(runId) {
     selectedRunId = runId;
     statusFilter = 'all';
@@ -768,5 +782,5 @@ export function createTasksController(deps) {
     }
   }
 
-  return { render, filterTasks, handleTabChanged, selectRun, handleClick, handleKeydown };
+  return { render, filterTasks, handleTabChanged, selectGoal, selectRun, handleClick, handleKeydown };
 }

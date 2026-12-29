@@ -1,6 +1,6 @@
 import {nativeAdapterLabel,nativeStatusMarkup} from './model-native-status.js';
 import {renderGrowth,bindMemory} from './goal-user-panels.js';
-import {createTasksController,buildAdoptDraft} from './goal-app-tasks.js';
+import {createTasksController,buildAdoptDraft,findAdoptedGoal} from './goal-app-tasks.js';
 import {renderOffice} from './goal-app-work.js';
 import {initGoalSettings} from './goal-app-settings.js';
 import {ICONS} from './icons.js';
@@ -18,7 +18,7 @@ const sendButton=requiredControl('btn-send',HTMLButtonElement);
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'等待执行',running:'执行中',waiting:'等待条件',verifying:'待独立验收',succeeded:'已验收',failed:'未完成',cancelled:'已取消',eligible:'可用',draining:'回收中',quarantined:'已隔离',archived:'已归档'};
 const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',provider:'等待模型执行环境恢复',budget:'目标预算已达上限'};
-let snapshot,view='chat',tab='once',loading=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null;const legacyCache=new Map();
+let snapshot,view='chat',tab='once',loading=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null,pendingGoalCreate=null;const legacyCache=new Map();
 const btn=(text,action,id,revision='')=>`<button type="button" class="btn btn-sm" data-action="${esc(action)}" data-id="${esc(id)}" data-revision="${esc(revision)}">${esc(text)}</button>`;
 const UNTIL_REVOKED=253402300799999;
 const permissionChoice=(risk,mode,id,allowDeny=false)=>{
@@ -147,10 +147,43 @@ function render(){
   renderOffice(snapshot,esc,chip,btn);
   renderGrowth(snapshot,esc,chip);
 }
+function renderPendingBanner(){
+  const banner=$('task-pending-banner');if(!banner)return;
+  banner.hidden=!pendingGoalCreate;
+  if(pendingGoalCreate)banner.textContent='正在由 Kith 理解目标、装配能力并创建新版任务「'+pendingGoalCreate.label+'」（通常 5–15 秒）…';
+}
+function reconcilePendingGoal(snap){
+  if(!pendingGoalCreate||!snap)return;
+  const created=findAdoptedGoal(snap.goals,pendingGoalCreate.existingIds,pendingGoalCreate.expectedKind);
+  if(created){
+    const pending=pendingGoalCreate;
+    pendingGoalCreate=null;
+    renderPendingBanner();
+    tasks.selectGoal(created.id,created.kind);
+    if(pending.adopt?.shouldArchive){
+      void api('/goals/'+encodeURIComponent(pending.adopt.id)+'/archive',{revision:pending.adopt.revision})
+        .then(()=>refresh(true))
+        .catch(()=>undefined);
+    }
+    message(pending.adopt?.shouldArchive
+      ?'新版任务「'+created.title+'」已创建并启用，原旧版记录已归档。'
+      :'新版任务「'+created.title+'」已创建并启用。');
+    return;
+  }
+  if(Date.now()-pendingGoalCreate.startedAt>60000){
+    const pending=pendingGoalCreate;
+    pendingGoalCreate=null;
+    renderPendingBanner();
+    message(pending.adopt
+      ?'新版任务尚未自动登记，请前往「对话」查看 Kith 回复；原旧版记录已保留未归档。'
+      :'目标仍在处理或需补充信息，请前往「对话」查看 Kith 回复。');
+  }
+}
 async function refresh(force=false){if(loading)return;loading=true;try{
-  let full=force||!snapshot||Date.now()-lastFull>=10000;
+  let full=force||!!pendingGoalCreate||!snapshot||Date.now()-lastFull>=10000;
   if(!full){try{const events=await api('/events?after='+snapshot.eventSeq);full=events.resetRequired||events.events.length>0||events.latest!==snapshot.eventSeq;}catch{full=true;}}
   if(full){snapshot=await api();lastFull=Date.now();const json=JSON.stringify(snapshot);if(json!==lastSnapshot){lastSnapshot=json;render();}}
+  if(snapshot)reconcilePendingGoal(snapshot);
   if(view==='chat'){const data=await api('/chat');const history=JSON.stringify(data);if(history!==lastChat){const scroll=$('chat-scroll'),nearBottom=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<130;lastChat=history;$('chat-welcome').hidden=data.messages.length>0;$('chat-history').innerHTML=data.messages.map(m=>`<article class="msg message ${esc(m.role)}"><div class="meta">${m.role==='user'?'你':'Kith'}</div><div class="candidate-message-body">${esc(m.text)}</div></article>`).join('');if(nearBottom)scroll.scrollTop=scroll.scrollHeight;}}}catch(e){message(e.message);}finally{loading=false;}}
 goalKind.addEventListener('change',()=>{$('interval-label').hidden=goalKind.value!=='recurring';});
 newGoalForm.addEventListener('submit',async e=>{
@@ -160,15 +193,25 @@ newGoalForm.addEventListener('submit',async e=>{
   const prefix=kind==='once'?'请创建一次性目标：':interval>=1?'请创建长期目标（每隔 '+interval+' 分钟）：':'请创建长期目标（手动触发）：';
   const submit=newGoalForm.querySelector('button[type=submit]');if(!(submit instanceof HTMLButtonElement)||submit.disabled)return;submit.disabled=true;
   try{
-    await api('/chat',{requestId:crypto.randomUUID(),text:prefix+objective+'\n验收标准：'+acceptance});
     const adopted=adoptLegacyTarget;
-    const shouldArchive=adopted&&requiredControl('adopt-archive-old',HTMLInputElement).checked;
-    if(shouldArchive)await api('/goals/'+encodeURIComponent(adopted.id)+'/archive',{revision:adopted.revision}).catch(()=>undefined);
+    const shouldArchive=Boolean(adopted&&requiredControl('adopt-archive-old',HTMLInputElement).checked);
+    const existingIds=new Set((snapshot?.goals??[]).map(g=>g.id));
+    await api('/chat',{requestId:crypto.randomUUID(),text:prefix+objective+'\n验收标准：'+acceptance});
+    pendingGoalCreate={
+      existingIds,
+      expectedKind:kind,
+      label:objective.split('\n')[0].slice(0,40),
+      startedAt:Date.now(),
+      adopt:adopted?{id:adopted.id,revision:adopted.revision,shouldArchive}:null,
+    };
+    renderPendingBanner();
     adoptLegacyTarget=null;$('adopt-legacy-wrap').hidden=true;
     newGoalForm.reset();$('interval-label').hidden=true;
     $('new-goal-title').textContent='交给 Kith 一个目标';
     submit.textContent='提交目标';
-    message(adopted?(shouldArchive?'已提交新版任务并归档原旧版暂停记录。':'已提交新版任务，原旧版记录保留在暂停列表。'):'已交给 Kith 理解目标及装配能力，登记后会出现在任务列表。');
+    message(adopted
+      ?'已提交新版任务，正在等待 Kith 登记完成后再'+(shouldArchive?'归档原旧版记录。':'展示新任务。')
+      :'已交给 Kith 理解目标及装配能力，登记后会出现在任务列表。');
     selectTab(kind);newGoalDialog.close();await refresh(true);
   }catch(error){message(error.message);}finally{submit.disabled=false;}
 });
