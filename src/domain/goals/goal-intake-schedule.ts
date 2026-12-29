@@ -51,7 +51,7 @@ function applyTimeOfDayModifier(hour:number,modifier:string|undefined):number{
   if(modifier==='早上'||modifier==='早晨'||modifier==='清晨'||modifier==='上午')return hour<=12?hour:NaN;
   if(modifier==='中午')return hour===12||hour===11?hour:(hour>=1&&hour<=10?hour+12:NaN);
   if(modifier==='下午'||modifier==='午后'||modifier==='傍晚')return hour>=1&&hour<=11?hour+12:(hour>=12&&hour<=23?hour:NaN);
-  if(modifier==='晚上'||modifier==='晚间'||modifier==='夜里'||modifier==='夜晚')return hour===12?0:(hour>=1&&hour<=11?hour+12:(hour>=13&&hour<=23?hour:NaN));
+  if(modifier==='晚上'||modifier==='晚间'||modifier==='夜里'||modifier==='夜晚')return hour===12?0:(hour>=5&&hour<=11?hour+12:(hour>=1&&hour<=4?hour:(hour>=13&&hour<=23?hour:NaN)));
   return NaN;
 }
 const TIME_OF_DAY_RE='(?:早上|早晨|清晨|上午|中午|午后|下午|傍晚|晚间|晚上|夜里|夜晚|半夜|午夜|凌晨)';
@@ -62,7 +62,7 @@ const QUANTITY_AFTER_RE=/^\s*(?:时间|建议|问题|心得|意见|要求|原因
 const QUANTITY_BEFORE_RE=/(?:花|用|有|这|那|几|哪|提|给|列|整理|总结|梳理|说明|写|看|讲|说|分析|汇报)\s*$/;
 const UNSUPPORTED_CADENCE_RE=/(?:每周|每星期|每礼拜|每月|每年|每个?工作日|每逢|\bevery\s+(?:week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|\b(?:weekly|monthly)\b)/gi;
 const UNSUPPORTED_DATA_NOUN_RE=/^\s*的\s*(?!\s*(?:周[一二三四五六七日天]|星期|礼拜|早上|早晨|清晨|上午|中午|午后|下午|傍晚|晚间|晚上|夜里|夜晚|半夜|午夜|凌晨|\d|[零一二两三四五六七八九十]{1,3}\s*[:：点时]))(?:[\u4e00-\u9fa5A-Za-z0-9]{0,6})(?:数据|报告|周报|月报|年报|报表|统计|汇总|指标|记录|日志|账单|趋势|摘要|总结|结果|内容|情况|信息|列表|清单|新闻|动态|邮件|文章|帖子|视频|评论|订单|销售|业绩|开销|支出|收入|费用|成本|变化|对比|分析|表格|文件|资料|素材|汇报|复盘|工作)/;
-const ONE_TIME_INTENT_RE=/(?:只整理这一次|只跑这一次|只做这一次|仅这一次|跑一次|做一次|执行一次|这一次)/;
+const ONE_TIME_INTENT_RE=/(?:只(?:整理|跑|做|执行)?这一次|仅这一次|这一次)/;
 const RECURRING_CADENCE_VERB_RE=/(?:定时|定期|自动|循环|重复|按时|准时|固定)/;
 const UNSUPPORTED_SPECIFIC_DAY_RE=/^\s*(?:[一二三四五六七日天末]|\d{1,2}\s*[号日])/;
 function isQuantityIdiom(text:string,match:RegExpExecArray):boolean{

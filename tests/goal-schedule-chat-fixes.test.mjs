@@ -67,9 +67,13 @@ test('P1-1 does not reject weekly/monthly data nouns or explicit one-time intent
   assert.equal(oneTime.clarificationReason,undefined);
   assert.deepEqual(oneTime.triggers.map(t=>t.kind),['manual']);
 
-  const oneTimeRun=parseOwnerGoalSchedule('每月统计账单，执行一次',1000,'Asia/Shanghai');
-  assert.equal(oneTimeRun.clarificationReason,undefined);
-  assert.deepEqual(oneTimeRun.triggers.map(t=>t.kind),['manual']);
+  const oneTimeOnly=parseOwnerGoalSchedule('每月统计账单，仅这一次',1000,'Asia/Shanghai');
+  assert.equal(oneTimeOnly.clarificationReason,undefined);
+  assert.deepEqual(oneTimeOnly.triggers.map(t=>t.kind),['manual']);
+
+  for(const recurring of ['每年跑一次','每月跑一次','每周跑一次','每月统计账单，执行一次']){
+    assert.equal(parseOwnerGoalSchedule(recurring,1000,'Asia/Shanghai').clarificationReason,'unsupported_cadence',recurring);
+  }
 
   const genuineRecurring=parseOwnerGoalSchedule('每周一早上8点整理周报',1000,'Asia/Shanghai');
   assert.equal(genuineRecurring.clarificationReason,'unsupported_cadence');
@@ -82,6 +86,11 @@ test('P1-1 does not reject weekly/monthly data nouns or explicit one-time intent
 
   const weeklyWithRecurringVerb=parseOwnerGoalSchedule('每周定时跑一次报表',1000,'Asia/Shanghai');
   assert.equal(weeklyWithRecurringVerb.clarificationReason,'unsupported_cadence');
+});
+
+test('P1-1 maps 晚上1-4点 to 01:00-04:00 instead of afternoon 13:00-16:00',()=>{
+  assert.equal(parseOwnerGoalSchedule('每天晚上两点总结',1000,'Asia/Shanghai').triggers[1].scheduleLocalTime,'02:00');
+  assert.equal(parseOwnerGoalSchedule('每天晚上八点总结',1000,'Asia/Shanghai').triggers[1].scheduleLocalTime,'20:00');
 });
 
 test('P2-1 SqliteGoalChat.getRequestState reports lifecycle states and GoalMainChat.ask fast-fails when cancelled',async t=>{
