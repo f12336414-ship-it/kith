@@ -1,5 +1,6 @@
 import {nativeAdapterLabel,nativeStatusMarkup} from './model-native-status.js';
-import {scheduleText,renderGrowth,bindMemory,goalReasonText} from './goal-user-panels.js';
+import {renderGrowth,bindMemory} from './goal-user-panels.js';
+import {createTasksController} from './goal-app-tasks.js';
 import {renderOffice} from './goal-app-work.js';
 import {initGoalSettings} from './goal-app-settings.js';
 import {ICONS} from './icons.js';
@@ -80,16 +81,9 @@ function switchView(next){
   document.querySelectorAll('.nav-item[data-view]').forEach(x=>{const active=x.getAttribute('data-view')===view;x.setAttribute('aria-pressed',String(active));x.classList.toggle('active',active);});
   render();void refresh(true);
 }
-function selectTab(next){tab=next;$('tabs').querySelectorAll('[data-tab]').forEach(x=>x.setAttribute('aria-pressed',String(x.getAttribute('data-tab')===tab)));render();}
-function filterTasks(){
-  const q=taskFilter.value.trim().toLocaleLowerCase();
-  const cards=Array.from($('task-list').querySelectorAll(':scope>article'));
-  let count=0;
-  for(const card of cards){if(!(card instanceof HTMLElement))continue;card.hidden=!!q&&!card.textContent.toLocaleLowerCase().includes(q);if(!card.hidden)count++;}
-  $('task-list-count').textContent='共 '+cards.length+' 项'+(q?' · 匹配 '+count:'');
-  $('task-list').querySelector('[data-search-empty]')?.remove();
-  if(q&&cards.length&&!count)$('task-list').insertAdjacentHTML('beforeend','<div data-search-empty>'+empty('search','未找到匹配记录','换一个关键词试试。')+'</div>');
-}
+function selectTab(next,preserveFilter=false){tab=next;if(!preserveFilter)tasks.handleTabChanged(next);$('tabs').querySelectorAll('[data-tab]').forEach(x=>x.setAttribute('aria-pressed',String(x.getAttribute('data-tab')===tab)));render();}
+const tasks=createTasksController({esc,chip,btn,empty,states,blockers,goalAuthorization,triggerScopes,capabilityGaps,legacyPanel,occurrenceBudget,onSelectTab:(next,preserveFilter)=>selectTab(next,preserveFilter)});
+function filterTasks(){tasks.filterTasks();}
 function openNewGoal(){
   goalKind.value=tab==='recurring'?'recurring':'once';$('interval-label').hidden=goalKind.value!=='recurring';
   if(!newGoalDialog.open)newGoalDialog.showModal();objectiveField.focus();
@@ -118,11 +112,9 @@ function render(){
   $('emergency').classList.toggle('btn-danger-outline',!snapshot.stopped);
   $('scheduler-stop-banner').hidden=!snapshot.stopped;
   const activeGoals=snapshot.goals.filter(g=>g.state==='active');
-  const activeRuns=snapshot.runs.filter(r=>['active','verifying'].includes(r.state));
   const pending=snapshot.approvals.length+(snapshot.scopeRequests??[]).length;
-  $('task-metrics').innerHTML=[['进行中',activeGoals.length],['后台执行',activeRuns.length],['待你决定',pending],['暂停',snapshot.goals.filter(g=>g.state==='paused').length],['已验收执行',snapshot.runs.filter(r=>r.accepted).length]].map(([l,c])=>metric(l,c)).join('');
   const counts={once:snapshot.goals.filter(g=>g.kind==='once').length,recurring:snapshot.goals.filter(g=>g.kind==='recurring').length,runs:snapshot.runs.length};
-  $('tabs').querySelectorAll('[data-count]').forEach(x=>x.textContent=counts[x.getAttribute('data-count')]+' 项');
+  $('tabs').querySelectorAll('[data-count]').forEach(x=>x.textContent=String(counts[x.getAttribute('data-count')]));
   badge('badge-goals',activeGoals.length+pending);badge('badge-work',snapshot.workers.filter(w=>w.state==='eligible').length);
   const mem=snapshot.memory;
   $('memory-status').textContent=mem?.enabled?(mem.blocked?'长期记忆数据集待核实 · 原始对话仍可查询':'长期记忆已连接 · 原始对话可追溯'):'原始对话可查询 · 长期记忆引擎未配置';
@@ -130,15 +122,7 @@ function render(){
   $('approvals').hidden=!pending;
   $('approvals').innerHTML=snapshot.approvals.map(a=>`<article class="card approval"><div class="card-head"><strong>需要你决定 · ${esc(a.risk)}</strong>${chip('待审批')}</div><p>${esc(a.capability)} · ${esc(a.target)}</p><details><summary>具体操作</summary><pre>${esc(a.preview)}</pre></details><div class="actions">${btn('同意本次','approve',a.id,a.operationKey)}${btn('拒绝','reject',a.id,a.operationKey)}</div></article>`).join('');
   for(const q of snapshot.scopeRequests??[]){$('approvals').insertAdjacentHTML('beforeend','<article class="card approval"><div class="card-head"><strong>需要扩大目标授权 · '+esc(q.risk)+'</strong></div><p>'+esc(q.capability)+' · '+esc(q.target)+'</p><details><summary>具体范围</summary><pre>'+esc(q.preview)+'</pre></details><div class="actions">'+permissionChoice(q.risk,q.risk==='low'?'automatic':q.risk==='medium'?'notify':'approve',q.id)+btn('允许此范围','scope-approve',q.id,q.rootRevision)+btn('拒绝','scope-reject',q.id,q.rootRevision)+'</div></article>');}
-  const goals=snapshot.goals.filter(g=>g.kind===tab);
-  $('task-list').innerHTML=tab==='runs'?snapshot.runs.map(r=>`<article class="card" data-run-id="${esc(r.id)}"><div class="card-head"><strong>${esc(r.title)}</strong>${chip(r.state)}</div><p class="meta">${r.accepted?'业务目标已验收':'业务目标未验收'} · ${r.tasks.filter(t=>t.accepted).length}/${r.tasks.length} 项已验收</p>
-  ${r.verifications?.some(v=>v.reason==='goal_provider_unavailable')?'<p class="meta">等待模型环境恢复后继续验收，不会重复执行外部操作。</p>':''}
-  ${[...new Set((r.verifications??[]).filter(v=>v.state==='blocked'&&v.reason&&v.reason!=='goal_provider_unavailable').map(v=>goalReasonText(v.reason)))].map(msg=>'<p class="meta">'+esc(msg)+'</p>').join('')}
-  ${r.tasks.some(t=>t.blocker==='budget')||r.verifications?.some(v=>v.reason==='goal_budget_exhausted')?budgetButton(r,r.id,'budget-run'):''}
-  ${r.state==='active'||r.state==='verifying'?`<div class="actions">${btn(r.mode==='paused'?'恢复执行':'暂停执行',r.mode==='paused'?'run-resume':'run-pause',r.id,r.revision)}${btn('取消执行','run-cancel',r.id,r.revision)}</div>`:''}
-  <details><summary>执行步骤与实际回执</summary>${r.tasks.map(t=>{const tv=(r.verifications??[]).find(v=>v.subject==='task'&&v.id===t.id);return `<div class="meta"><strong>${esc(t.title)}</strong> ${chip(t.state)} ${esc(blockers[t.blocker]??'')}${tv&&tv.state==='blocked'?'<p class="meta">验收阻塞：'+esc(goalReasonText(tv.reason))+' '+btn('重新验收','retry-verification',JSON.stringify({subject:tv.subject,id:tv.id}))+'</p>':''}${(t.incidents??[]).map(i=>'<p class="meta">问题记录：'+esc(i.suspectedLayer)+' · '+esc(i.state)+' · '+esc(goalReasonText(i.evidence.code))+'</p>').join('')}${(t.artifacts??[]).map(a=>'<p><a target="_blank" rel="noopener" href="/api/goal-runtime/browser-artifacts/'+encodeURIComponent(a.id)+'">查看本次截图</a> · '+esc(a.target)+'</p>').join('')}${t.attempts.map(a=>`<p>${esc(a.workerId)} · 第 ${a.number} 次 · ${a.stopped?'执行已停止':'停止未核实'}</p>${a.sandbox?'<p class="meta">隔离后端 '+esc(a.sandbox.ref.backendId)+' · '+esc(a.sandbox.enforcementVerified?'外层执行隔离已核实':'仅登记或隔离待核实')+(a.sandbox.executionStopped&&a.sandbox.state==='active'?' · 执行已证实停止，清理待完成':'')+'</p>':''}${a.observation?`<pre>${esc(a.observation)}</pre>`:''}`).join('')}</div>`;}).join('')}</details></article>`).join(''):goals.map(g=>{const occReason=goalReasonText(snapshot.occurrences.find(o=>o.goalId===g.id)?.reason);return `<article class="card"><div class="card-head"><strong>${esc(g.title)}</strong>${chip(g.state)}</div><p>${esc(g.objective)}</p><p class="meta">${esc(scheduleText(g))}</p><div class="meta">${snapshot.runs.filter(r=>r.goalId===g.id).length} 次执行${occReason?' · '+esc(occReason):''}</div><div class="actions">${g.state==='active'||g.state==='paused'&&!(g.legacy&&g.requiredCapabilities?.includes('capability.unresolved'))?btn(g.state==='paused'?'恢复目标':'暂停目标',g.state==='paused'?'goal-resume':'goal-pause',g.id,g.revision):''}${g.kind==='recurring'&&g.state==='active'?btn('执行一次','goal-run',g.id):''}${g.kind==='recurring'&&['active','paused'].includes(g.state)&&!(g.triggerSpec??[]).some(t=>t.kind==='event'||t.objective)&&(g.triggerSpec??[]).filter(t=>t.kind!=='manual').length<=1?btn('调整计划','goal-revise',g.id,g.revision):''}${g.state!=='archived'?btn('停止并归档','goal-archive',g.id,g.revision):''}${goalAuthorization(g)}${triggerScopes(g)}${capabilityGaps(g)}${legacyPanel(g)}${occurrenceBudget(g)}</div></article>`;}).join('');
-  if(!$('task-list').innerHTML)$('task-list').innerHTML=tab==='runs'?empty('history','暂无执行记录','当目标被触发后，每次执行与验收证据将在这里展示。'):empty('tasks',tab==='once'?'还没有临时任务':'还没有长期任务',tab==='once'?'把一次性委托交给 Kith，执行完后保留结果。':'交给 Kith 一个持续关注的目标，按计划执行。','<button type="button" class="btn btn-primary" data-new-goal>＋ 新建任务</button>');
-  filterTasks();
+  tasks.render(snapshot,tab);
   $('model-status').innerHTML=snapshot.models?'<details class="card"><summary>模型与执行环境</summary>'+['chat','task'].map(lane=>{const m=snapshot.models[lane];return '<p class="meta">'+(lane==='chat'?'对话':'任务')+' · '+esc(m.label)+' · '+esc(m.status)+'</p>'+(m.native?nativeStatusMarkup(m):'')+(m.policyBlocked?'<p class="meta">请恢复原隔离配置，禁止自动降级。</p>':m.blocked&&(!m.native||m.native.adapter==='configured')&&Number.isFinite(m.retryAt)?'<p class="meta">预计重新探测 '+esc(new Date(m.retryAt).toLocaleString())+'</p>'+btn('重新核实','model-retry',lane):'');}).join('')+(snapshot.sandboxCandidates??[]).map(s=>'<p class="meta">'+esc(s.name)+' '+esc(s.version)+' · '+esc(s.status)+'</p>').join('')+'</details>':'';
   renderOffice(snapshot,esc,chip,btn);
   renderGrowth(snapshot,esc,chip);
@@ -157,15 +141,17 @@ newGoalForm.addEventListener('submit',async e=>{
   const submit=newGoalForm.querySelector('button[type=submit]');if(!(submit instanceof HTMLButtonElement)||submit.disabled)return;submit.disabled=true;
   try{await api('/chat',{requestId:crypto.randomUUID(),text:prefix+objective+'\n验收标准：'+acceptance});newGoalForm.reset();$('interval-label').hidden=true;message('已交给 Kith 理解目标及装配能力，登记后会出现在任务列表。');selectTab(kind);newGoalDialog.close();await refresh(true);}catch(error){message(error.message);}finally{submit.disabled=false;}
 });
+document.addEventListener('keydown',e=>{tasks.handleKeydown(e);});
 document.addEventListener('click',async e=>{
   if(!(e.target instanceof Element))return;
+  if(tasks.handleClick(e.target))return;
   const b=e.target.closest('button');if(!b)return;
   if(b.dataset.settingsOpen){closeDrawer();void settings.open(b.dataset.settingsOpen);return;}
   if(b.hasAttribute('data-refresh')){void refresh(true);return;}
   if(b.dataset.prompt){chatInput.value=b.dataset.prompt;chatInput.focus();return;}
   if(b.dataset.viewLink||b.matches('.nav-item[data-view]')){switchView(b.dataset.viewLink||b.dataset.view);return;}
   if(b.hasAttribute('data-new-goal')){openNewGoal();return;}
-  if(b.dataset.runLink){switchView('tasks');taskFilter.value='';selectTab('runs');const el=Array.from($('task-list').querySelectorAll('[data-run-id]')).find(x=>x.getAttribute('data-run-id')===b.dataset.runLink);el?.scrollIntoView({block:'center'});el?.querySelector('details')?.setAttribute('open','');return;}
+  if(b.dataset.runLink){switchView('tasks');taskFilter.value='';tasks.selectRun(b.dataset.runLink);return;}
   if(!snapshot)return;
   if(b.dataset.tab&&b.closest('#tabs')){selectTab(b.dataset.tab);return;}
   const a=b.dataset.action,id=encodeURIComponent(b.dataset.id??''),revision=b.dataset.revision;let route,body;

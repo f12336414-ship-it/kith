@@ -71,15 +71,24 @@
       <div class="page-wrap page-wrap-office goal-work-page">
         <div class="page-head"><div><h2>Task <span class="page-title-cn">任务</span></h2><p class="muted">临时委托与长期任务独立管理，每次执行均可追踪。</p></div><div class="row-actions"><button type="button" id="emergency" class="btn btn-danger-outline">全部急停</button><button type="button" class="btn" data-refresh>刷新</button><button type="button" class="btn btn-primary" id="btn-new-goal">＋ 新建任务</button></div></div>
         <div id="scheduler-stop-banner" class="auth-banner" hidden role="status">调度已急停。正在执行的外部操作需核实停止，未核实回执不会重放。</div>
-        <div id="goal-overview">
-          <div id="task-metrics" class="task-board-metrics" aria-label="任务概览"></div>
-          <div id="tabs" class="task-board-tabs" role="group" aria-label="任务分类">
-            <button type="button" class="task-board-tab" data-tab="once" aria-label="临时任务" aria-pressed="true"><span class="task-board-tab-head"><strong>临时任务</strong><span class="task-board-tab-count" data-count="once">—</span></span><span class="task-board-tab-desc">一次性委托，完成后保留记录。</span></button>
-            <button type="button" class="task-board-tab" data-tab="recurring" aria-label="长期任务" aria-pressed="false"><span class="task-board-tab-head"><strong>长期任务</strong><span class="task-board-tab-count" data-count="recurring">—</span></span><span class="task-board-tab-desc">持续关注、定时和事件触发。</span></button>
-            <button type="button" class="task-board-tab" data-tab="runs" aria-label="执行记录" aria-pressed="false"><span class="task-board-tab-head"><strong>执行记录</strong><span class="task-board-tab-count" data-count="runs">—</span></span><span class="task-board-tab-desc">执行过程、工位、回执与验收。</span></button>
+        <div id="goal-overview" class="task-workbench">
+          <div id="task-metrics" class="task-kpi-strip" aria-label="任务概览"></div>
+          <div class="task-control-bar">
+            <div id="tabs" class="task-seg-tabs" role="group" aria-label="任务分类">
+              <button type="button" class="task-seg-tab" data-tab="once" aria-label="临时任务" aria-pressed="true"><span>临时任务</span><span class="task-seg-count" data-count="once">—</span></button>
+              <button type="button" class="task-seg-tab" data-tab="recurring" aria-label="长期任务" aria-pressed="false"><span>长期任务</span><span class="task-seg-count" data-count="recurring">—</span></button>
+              <button type="button" class="task-seg-tab" data-tab="runs" aria-label="执行记录" aria-pressed="false"><span>执行记录</span><span class="task-seg-count" data-count="runs">—</span></button>
+            </div>
+            <div id="task-state-filters" class="task-filter-pills" role="group" aria-label="状态筛选"></div>
+            <div class="task-control-right">
+              <span id="task-list-count" class="task-board-total"></span>
+              <label class="task-board-search"><span data-icon="search"></span><input id="task-filter" type="search" aria-label="搜索当前任务" placeholder="搜索任务…"/></label>
+            </div>
           </div>
-          <div class="task-board-toolbar"><span id="task-list-count" class="task-board-total"></span><label class="task-board-search"><span data-icon="search"></span><input id="task-filter" type="search" aria-label="搜索当前任务" placeholder="搜索当前任务"/></label></div>
-          <div id="task-list" class="candidate-task-grid"></div>
+          <div id="task-split" class="task-split">
+            <div id="task-list" class="task-list-pane" aria-label="任务列表"></div>
+            <aside id="task-detail" class="task-detail-pane" aria-label="任务详情"></aside>
+          </div>
         </div>
       </div>
     </section>

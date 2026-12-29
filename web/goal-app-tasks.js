@@ -1,0 +1,718 @@
+import { ICONS } from './icons.js';
+import { renderMarkdown } from './markdown.js';
+import { goalReasonText, scheduleText } from './goal-user-panels.js';
+
+const GENERIC_HEADING_RE = /^(?:目标与定位|目标|定位|背景|说明|概述|简介|摘要|任务目标|核心目标|SOP|规则|约束|执行说明)$/i;
+const INTAKE_PREFIX_RE = /^\s*请创建(?:一次性|长期)目标(?:（[^）]*）|\([^)]*\))?[：:]\s*/;
+
+const CAPABILITY_LABELS = {
+  'goal.compute': '本地分析与计算',
+  'capability.unresolved': '待核实能力',
+  'browser.read': '网页只读',
+  'browser.write': '网页写入',
+  'csdn.write': 'CSDN 发布 / 草稿',
+  'csdn.read': 'CSDN 只读',
+  'x.read': 'X 热点只读',
+  'email.read': '邮件读取',
+  'email.send': '邮件发送',
+};
+
+const FRONTMATTER_LABELS = {
+  status: '档案状态',
+  autonomy: '自治模式',
+  platform: '平台',
+  account: '账号',
+  category: '专栏',
+  owner: '负责人',
+};
+
+const FRONTMATTER_VALUES = {
+  active: '启用',
+  paused: '暂停',
+  draft: '草稿确认',
+  full: '自动执行',
+  manual: '仅手动',
+};
+
+/** Parse leading YAML frontmatter into key-value pairs and body text. */
+export function extractFrontmatter(raw) {
+  const src = String(raw ?? '');
+  const match = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(src);
+  if (!match) return { meta: [], body: src };
+  const meta = [];
+  for (const line of match[1].split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const idx = trimmed.indexOf(':');
+    if (idx <= 0) continue;
+    const key = trimmed.slice(0, idx).trim();
+    const value = trimmed.slice(idx + 1).trim().replace(/^['"]|['"]$/g, '');
+    if (key && value) meta.push([key, value]);
+  }
+  return { meta, body: src.slice(match[0].length).replace(/^\s+/, '') };
+}
+
+function stripInlineMarkdown(text) {
+  return String(text ?? '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1');
+}
+
+/** Produce a concise 1–2 sentence plain-text summary for list rows. */
+export function summarizeObjective(raw, title = '') {
+  const { body } = extractFrontmatter(raw);
+  const cleaned = body.replace(INTAKE_PREFIX_RE, '');
+  const normTitle = String(title ?? '').trim().toLowerCase();
+  const parts = [];
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^```/.test(trimmed) || /^[-*_]{3,}$/.test(trimmed)) continue;
+    const headingMatch = /^#{1,6}\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      const heading = stripInlineMarkdown(headingMatch[1]).trim();
+      if (!heading || heading.toLowerCase() === normTitle || GENERIC_HEADING_RE.test(heading)) continue;
+      continue;
+    }
+    const line = stripInlineMarkdown(
+      trimmed
+        .replace(/^>\s*/, '')
+        .replace(/^[-*+]\s+/, '')
+        .replace(/^\d+\.\s+/, '')
+    ).replace(/\s+/g, ' ').trim();
+    if (!line || line.toLowerCase() === normTitle) continue;
+    parts.push(line);
+    if (parts.join(' ').length >= 180) break;
+  }
+  const summary = parts.join(' ').replace(/\s+/g, ' ').trim();
+  if (!summary) return '暂无目标说明';
+  return summary.length > 160 ? `${summary.slice(0, 159).trimEnd()}…` : summary;
+}
+
+/** Format a compact schedule badge label for a Goal definition. */
+export function formatShortSchedule(g) {
+  if (!g || g.kind !== 'recurring') return '一次性';
+  const specs = (g.triggerSpec ?? []).filter((t) => t && t.kind !== 'manual');
+  if (!specs.length) return '手动触发';
+  const labels = specs.map((t) => {
+    if (t.kind === 'interval' && Number.isFinite(t.intervalMs) && t.intervalMs > 0) {
+      const minutes = t.intervalMs / 60000;
+      if (minutes >= 1440 && minutes % 1440 === 0) return `每 ${minutes / 1440} 天`;
+      if (minutes >= 60 && minutes % 60 === 0) return `每 ${minutes / 60} 小时`;
+      return `每 ${Math.round(minutes)} 分钟`;
+    }
+    if (t.kind === 'daily') return `每天 ${t.scheduleLocalTime ?? ''}`.trim();
+    return '事件触发';
+  });
+  return labels.length > 2 ? `${labels[0]} 等 ${labels.length} 项` : labels.join(' · ');
+}
+
+/** Convert internal capability identifiers into readable Chinese labels. */
+export function humanCapability(cap) {
+  const key = String(cap ?? '').trim();
+  return Object.hasOwn(CAPABILITY_LABELS, key) ? CAPABILITY_LABELS[key] : key;
+}
+
+function goalStateGroup(state) {
+  if (state === 'active') return 'active';
+  if (state === 'paused') return 'paused';
+  if (state === 'completed') return 'completed';
+  return 'archived';
+}
+
+function matchesStateFilter(item, tab, filter) {
+  if (!filter || filter === 'all') return true;
+  if (tab === 'runs') {
+    if (filter === 'running') return ['active', 'verifying', 'ready', 'running'].includes(item.state);
+    if (filter === 'accepted') return Boolean(item.accepted);
+    if (filter === 'failed') return ['failed', 'cancelled'].includes(item.state);
+    return true;
+  }
+  return item.state === filter;
+}
+
+function goalHintPills(g, occReason) {
+  const pills = [];
+  if (g.legacy && g.requiredCapabilities?.includes('capability.unresolved')) {
+    pills.push({ text: '迁移待核实', cls: 'warn' });
+  } else if ((g.capabilityGaps ?? []).length > 0) {
+    pills.push({ text: '能力待就绪', cls: 'warn' });
+  }
+  if (g.authorizationRef) {
+    const now = Date.now();
+    const root = g.authorization;
+    const valid = root && root.goalRevision === g.revision && root.revokedAt === null && root.validFrom <= now && root.validUntil > now;
+    if (!valid && g.state !== 'archived') pills.push({ text: '待授权', cls: 'warn' });
+  }
+  if (occReason && String(occReason).includes('预算')) {
+    pills.push({ text: '预算受限', cls: 'danger' });
+  }
+  return pills;
+}
+
+function formatDateTime(ts) {
+  if (!Number.isFinite(ts) || ts <= 0) return '—';
+  return new Date(ts).toLocaleString();
+}
+
+function formatFrontmatterEntry(key, value) {
+  const kLabel = Object.hasOwn(FRONTMATTER_LABELS, key) ? FRONTMATTER_LABELS[key] : key;
+  const vLabel = Object.hasOwn(FRONTMATTER_VALUES, value) ? FRONTMATTER_VALUES[value] : value;
+  return [kLabel, vLabel];
+}
+
+function runCountsLabel(tasks) {
+  const list = tasks ?? [];
+  const accepted = list.filter((t) => t.accepted).length;
+  return { accepted, total: list.length, pct: list.length ? Math.round((accepted / list.length) * 100) : 0 };
+}
+
+/**
+ * Create a stateful master-detail Task workbench controller.
+ * Preserves selection, status filter, expanded markdown objectives, and mobile detail mode across refreshes.
+ */
+export function createTasksController(deps) {
+  const {
+    esc,
+    chip,
+    btn,
+    empty,
+    states,
+    blockers,
+    goalAuthorization,
+    triggerScopes,
+    capabilityGaps,
+    legacyPanel,
+    occurrenceBudget,
+    onSelectTab,
+  } = deps;
+
+  let selectedGoalId = null;
+  let selectedRunId = null;
+  let statusFilter = 'all';
+  let mobileDetailOpen = false;
+  let currentTab = 'once';
+  let lastSnapshot = null;
+  const expandedObjectives = new Set();
+
+  const el = (id) => document.getElementById(id);
+
+  function workerName(snapshot, workerId) {
+    const match = (snapshot.workers ?? []).find((w) => w.id === workerId);
+    return match?.title || workerId;
+  }
+
+  function metricMatches(key, tab, filter) {
+    if (key === 'active' && tab !== 'runs' && filter === 'active') return true;
+    if (key === 'running' && tab === 'runs' && filter === 'running') return true;
+    if (key === 'paused' && tab !== 'runs' && filter === 'paused') return true;
+    if (key === 'accepted' && tab === 'runs' && filter === 'accepted') return true;
+    return false;
+  }
+
+  function renderMetrics(snapshot, tab) {
+    const host = el('task-metrics');
+    if (!host) return;
+    const activeGoals = snapshot.goals.filter((g) => g.state === 'active').length;
+    const activeRuns = snapshot.runs.filter((r) => ['active', 'verifying'].includes(r.state)).length;
+    const pending = snapshot.approvals.length + (snapshot.scopeRequests ?? []).length;
+    const pausedGoals = snapshot.goals.filter((g) => g.state === 'paused').length;
+    const acceptedRuns = snapshot.runs.filter((r) => r.accepted).length;
+
+    const items = [
+      { key: 'active', label: '跟进中', count: activeGoals, tone: 'accent' },
+      { key: 'running', label: '后台执行', count: activeRuns, tone: 'accent' },
+      { key: 'pending', label: '待你决定', count: pending, tone: pending > 0 ? 'warn' : 'muted' },
+      { key: 'paused', label: '暂停', count: pausedGoals, tone: pausedGoals > 0 ? 'warn' : 'muted' },
+      { key: 'accepted', label: '已验收', count: acceptedRuns, tone: 'ok' },
+    ];
+    host.innerHTML = items.map((item) => {
+      const pressed = metricMatches(item.key, tab, statusFilter);
+      return `<button type="button" class="task-kpi-pill" data-kpi="${item.key}" data-tone="${item.tone}" aria-pressed="${pressed}"><i></i><span>${esc(item.label)}</span><strong>${item.count}</strong></button>`;
+    }).join('');
+  }
+
+  function renderStateFilters(snapshot, tab) {
+    const host = el('task-state-filters');
+    if (!host) return;
+    let defs;
+    if (tab === 'runs') {
+      const runs = snapshot.runs;
+      defs = [
+        ['all', '全部', runs.length],
+        ['running', '执行中', runs.filter((r) => ['active', 'verifying', 'ready', 'running'].includes(r.state)).length],
+        ['accepted', '已验收', runs.filter((r) => r.accepted).length],
+        ['failed', '未完成', runs.filter((r) => ['failed', 'cancelled'].includes(r.state)).length],
+      ];
+    } else {
+      const goals = snapshot.goals.filter((g) => g.kind === tab);
+      defs = [
+        ['all', '全部', goals.length],
+        ['active', '跟进中', goals.filter((g) => g.state === 'active').length],
+        ['paused', '暂停', goals.filter((g) => g.state === 'paused').length],
+        ['completed', '已完成', goals.filter((g) => g.state === 'completed').length],
+      ];
+    }
+    host.innerHTML = defs.map(([key, label, count]) => (
+      `<button type="button" class="task-filter-pill" data-state-filter="${key}" aria-pressed="${statusFilter === key}">${esc(label)} <span>${count}</span></button>`
+    )).join('');
+  }
+
+  function renderGoalRow(snapshot, g) {
+    const occReason = goalReasonText(snapshot.occurrences.find((o) => o.goalId === g.id)?.reason);
+    const runCount = snapshot.runs.filter((r) => r.goalId === g.id).length;
+    const latestRun = snapshot.runs.find((r) => r.goalId === g.id);
+    const summary = summarizeObjective(g.objective, g.title);
+    const schedule = formatShortSchedule(g);
+    const pills = goalHintPills(g, occReason);
+    const selected = g.id === selectedGoalId;
+    const unresolvedLegacy = g.legacy && g.requiredCapabilities?.includes('capability.unresolved');
+    const quickBtns = [];
+    if (g.kind === 'recurring' && g.state === 'active') quickBtns.push(btn('执行一次', 'goal-run', g.id));
+    if (g.state === 'active') quickBtns.push(btn('暂停', 'goal-pause', g.id, g.revision));
+    else if (g.state === 'paused' && !unresolvedLegacy) quickBtns.push(btn('恢复', 'goal-resume', g.id, g.revision));
+
+    return `<article class="task-row" data-goal-id="${esc(g.id)}" data-state="${esc(g.state)}" data-selected="${selected}" tabindex="0" role="button" aria-pressed="${selected}">
+      <div class="task-row-head">
+        <span class="task-dot" data-state="${esc(g.state)}" aria-hidden="true"></span>
+        <strong class="task-row-title">${esc(g.title)}</strong>
+        ${chip(g.state)}
+        ${pills.map((p) => `<span class="task-mini-pill" data-tone="${p.cls}">${esc(p.text)}</span>`).join('')}
+      </div>
+      <p class="task-row-summary">${esc(summary)}</p>
+      <div class="task-row-foot">
+        <div class="task-row-meta">
+          <span class="task-meta-chip">${esc(schedule)}</span>
+          <span class="task-meta-text">${runCount} 次执行${latestRun ? ` · 最近${esc(states[latestRun.state] ?? latestRun.state)}` : ''}</span>
+          ${occReason ? `<span class="task-meta-warn">${esc(occReason)}</span>` : ''}
+        </div>
+        ${quickBtns.length ? `<div class="task-row-actions">${quickBtns.join('')}</div>` : ''}
+      </div>
+    </article>`;
+  }
+
+  function renderRunRow(r) {
+    const progress = runCountsLabel(r.tasks);
+    const selected = r.id === selectedRunId;
+    const activeRun = r.state === 'active' || r.state === 'verifying';
+    const quickBtns = activeRun
+      ? [
+          btn(r.mode === 'paused' ? '恢复' : '暂停', r.mode === 'paused' ? 'run-resume' : 'run-pause', r.id, r.revision),
+          btn('取消', 'run-cancel', r.id, r.revision),
+        ]
+      : [];
+
+    return `<article class="task-row" data-run-id="${esc(r.id)}" data-state="${esc(r.state)}" data-selected="${selected}" tabindex="0" role="button" aria-pressed="${selected}">
+      <div class="task-row-head">
+        <span class="task-dot" data-state="${esc(r.state)}" aria-hidden="true"></span>
+        <strong class="task-row-title">${esc(r.title)}</strong>
+        ${chip(r.state)}
+      </div>
+      <div class="task-run-progress">
+        <div class="task-progress-bar" aria-hidden="true"><span style="width:${progress.pct}%"></span></div>
+        <span class="task-meta-text">${r.accepted ? '业务目标已验收' : '业务目标未验收'} · ${progress.accepted}/${progress.total} 项已验收</span>
+      </div>
+      <div class="task-row-foot">
+        <div class="task-row-meta">
+          ${r.mode === 'paused' ? '<span class="task-mini-pill" data-tone="warn">已暂停</span>' : ''}
+          ${r.verifications?.some((v) => v.state === 'blocked') ? '<span class="task-mini-pill" data-tone="warn">验收待处理</span>' : ''}
+          <span class="task-meta-text">${r.tasks?.length ?? 0} 个步骤</span>
+        </div>
+        ${quickBtns.length ? `<div class="task-row-actions">${quickBtns.join('')}</div>` : ''}
+      </div>
+    </article>`;
+  }
+
+  function renderGoalDetail(snapshot, g) {
+    const { meta, body } = extractFrontmatter(g.objective);
+    const cleanedBody = body.replace(INTAKE_PREFIX_RE, '').trim();
+    const isLong = cleanedBody.length > 420;
+    const isExpanded = expandedObjectives.has(g.id);
+    const occ = snapshot.occurrences.find((o) => o.goalId === g.id);
+    const occReason = goalReasonText(occ?.reason);
+    const goalRuns = snapshot.runs.filter((r) => r.goalId === g.id);
+    const acceptedCount = goalRuns.filter((r) => r.accepted).length;
+    const unresolvedLegacy = g.legacy && g.requiredCapabilities?.includes('capability.unresolved');
+    const now = Date.now();
+    const root = g.authorization;
+    const authValid = root && root.goalRevision === g.revision && root.revokedAt === null && root.validFrom <= now && root.validUntil > now;
+    const authLabel = !g.authorizationRef
+      ? '无需额外授权'
+      : authValid
+        ? (root.validUntil === 253402300799999 ? '已授权 · 直到撤销' : `已授权 · ${new Date(root.validUntil).toLocaleDateString()} 到期`)
+        : '待你授权';
+
+    const actionButtons = [];
+    if (g.kind === 'recurring' && g.state === 'active') actionButtons.push(btn('执行一次', 'goal-run', g.id));
+    if (g.state === 'active' || (g.state === 'paused' && !unresolvedLegacy)) {
+      actionButtons.push(btn(g.state === 'paused' ? '恢复目标' : '暂停目标', g.state === 'paused' ? 'goal-resume' : 'goal-pause', g.id, g.revision));
+    }
+    if (g.kind === 'recurring' && ['active', 'paused'].includes(g.state) && !(g.triggerSpec ?? []).some((t) => t.kind === 'event' || t.objective) && (g.triggerSpec ?? []).filter((t) => t.kind !== 'manual').length <= 1) {
+      actionButtons.push(btn('调整计划', 'goal-revise', g.id, g.revision));
+    }
+    if (unresolvedLegacy && g.state === 'paused') {
+      actionButtons.push(btn('核实能力并准备恢复', 'goal-review-legacy', g.id, g.revision));
+    }
+    if (g.state !== 'archived') actionButtons.push(btn('停止并归档', 'goal-archive', g.id, g.revision));
+
+    const alerts = [];
+    if (unresolvedLegacy && g.state === 'paused') {
+      alerts.push('此任务来自旧版迁移，当前默认暂停。请先核实能力与执行范围后再恢复，不会自动重放历史操作。');
+    } else if (occReason) {
+      alerts.push(`最近触发状态：${occReason}`);
+    }
+    if ((g.capabilityGaps ?? []).length > 0 && !unresolvedLegacy) {
+      alerts.push(`有 ${g.capabilityGaps.length} 项执行条件尚未满足，请在下方查看详情。`);
+    }
+
+    const triggerDetails = (g.triggerSpec ?? []).filter((t) => t && (t.objective || t.scope || t.kind !== 'manual'));
+    const nextDueList = (g.nextDue ?? []).filter((n) => n.at !== null).sort((a, b) => a.at - b.at);
+
+    return `<div class="task-detail-inner">
+      <button type="button" class="btn btn-sm task-mobile-back" data-task-back>← 返回任务列表</button>
+      <header class="task-detail-head">
+        <div class="task-detail-kicker">
+          <span class="task-kind-pill">${g.kind === 'recurring' ? '长期任务' : '临时任务'}</span>
+          ${chip(g.state)}
+          <span class="task-id-hint">v${esc(g.revision)}</span>
+        </div>
+        <h3>${esc(g.title)}</h3>
+      </header>
+
+      ${actionButtons.length ? `<div class="task-detail-actions">${actionButtons.join('')}</div>` : ''}
+      ${alerts.length ? `<div class="task-callout" data-tone="warn">${ICONS.alert}<div>${alerts.map((a) => `<p>${esc(a)}</p>`).join('')}${occurrenceBudget(g)}</div></div>` : occurrenceBudget(g)}
+
+      <div class="task-facts-grid">
+        <div class="task-fact"><dt>调度计划</dt><dd>${esc(g.kind === 'recurring' ? (scheduleText(g) || formatShortSchedule(g)) : '一次性委托')}${nextDueList.length && g.state === 'active' ? `<small>下次：${esc(formatDateTime(nextDueList[0].at))}</small>` : ''}</dd></div>
+        <div class="task-fact"><dt>执行统计</dt><dd>${goalRuns.length} 次执行 · ${acceptedCount} 次已验收</dd></div>
+        <div class="task-fact"><dt>所需能力</dt><dd class="task-cap-list">${(g.requiredCapabilities ?? []).length ? (g.requiredCapabilities ?? []).map((c) => `<span class="task-meta-chip">${esc(humanCapability(c))}</span>`).join('') : '<span>待装配</span>'}</dd></div>
+        <div class="task-fact"><dt>授权状态</dt><dd>${esc(authLabel)}</dd></div>
+      </div>
+
+      ${meta.length ? `<div class="task-fm-row">${meta.map(([k, v]) => {
+        const [kl, vl] = formatFrontmatterEntry(k, v);
+        return `<span class="task-fm-badge"><em>${esc(kl)}</em><strong>${esc(vl)}</strong></span>`;
+      }).join('')}</div>` : ''}
+
+      <section class="task-detail-section">
+        <h4>目标说明</h4>
+        <div class="task-md-wrap${isLong && !isExpanded ? ' clamped' : ''}">
+          <div class="task-md-prose">${renderMarkdown(cleanedBody || '暂无目标说明')}</div>
+        </div>
+        ${isLong ? `<button type="button" class="btn btn-sm task-expand-btn" data-toggle-objective="${esc(g.id)}">${isExpanded ? '收起说明' : '展开完整说明'}</button>` : ''}
+      </section>
+
+      ${(g.acceptance ?? []).length ? `<section class="task-detail-section">
+        <h4>验收标准</h4>
+        <ol class="task-checklist">${g.acceptance.map((item) => `<li>${esc(item)}</li>`).join('')}</ol>
+      </section>` : ''}
+
+      ${triggerDetails.length ? `<section class="task-detail-section">
+        <h4>触发计划明细（${triggerDetails.length}）</h4>
+        <div class="task-trigger-cards">${triggerDetails.map((t) => {
+          const single = formatShortSchedule({ kind: 'recurring', triggerSpec: [t] });
+          const next = (g.nextDue ?? []).find((n) => n.id === t.id && n.at !== null);
+          return `<div class="task-trigger-card">
+            <div class="task-trigger-card-head"><strong>${esc(single)}</strong>${next ? `<span>下次 ${esc(formatDateTime(next.at))}</span>` : ''}</div>
+            ${t.objective ? `<p>${esc(t.objective)}</p>` : ''}
+          </div>`;
+        }).join('')}</div>
+      </section>` : ''}
+
+      ${triggerScopes(g)}
+      ${goalAuthorization(g)}
+      ${capabilityGaps(g)}
+
+      <section class="task-detail-section">
+        <h4>关联执行记录（${goalRuns.length}）</h4>
+        ${goalRuns.length
+          ? `<ul class="task-linked-runs">${goalRuns.slice(0, 6).map((r) => `<li>
+              <button type="button" class="task-linked-run" data-run-link="${esc(r.id)}">
+                <span class="task-dot" data-state="${esc(r.state)}" aria-hidden="true"></span>
+                <span class="task-linked-run-title">${esc(r.title)}</span>
+                ${chip(r.state)}
+                <span class="task-meta-text">${r.accepted ? '已验收' : '未验收'}</span>
+              </button>
+            </li>`).join('')}</ul>`
+          : '<p class="meta">暂无执行记录，触发后将在此展示。</p>'}
+      </section>
+
+      ${legacyPanel(g)}
+    </div>`;
+  }
+
+  function renderRunDetail(snapshot, r) {
+    const progress = runCountsLabel(r.tasks);
+    const activeRun = r.state === 'active' || r.state === 'verifying';
+    const hasProviderBlock = r.verifications?.some((v) => v.reason === 'goal_provider_unavailable');
+    const otherBlocked = [...new Set((r.verifications ?? []).filter((v) => v.state === 'blocked' && v.reason && v.reason !== 'goal_provider_unavailable').map((v) => goalReasonText(v.reason)))];
+    const hasBudgetBlock = r.tasks.some((t) => t.blocker === 'budget') || r.verifications?.some((v) => v.reason === 'goal_budget_exhausted');
+    const showBudget = hasBudgetBlock ? btn('调整本次预算', 'budget-run', r.id, r.budget?.version ?? '') : '';
+
+    return `<div class="task-detail-inner">
+      <button type="button" class="btn btn-sm task-mobile-back" data-task-back>← 返回执行记录</button>
+      <header class="task-detail-head">
+        <div class="task-detail-kicker">
+          <span class="task-kind-pill">执行记录</span>
+          ${chip(r.state)}
+          <span class="task-mini-pill" data-tone="${r.accepted ? 'ok' : 'muted'}">${r.accepted ? '业务目标已验收' : '业务目标未验收'}</span>
+        </div>
+        <h3>${esc(r.title)}</h3>
+      </header>
+
+      ${activeRun || (hasBudgetBlock && r.budget) ? `<div class="task-detail-actions">
+        ${activeRun ? btn(r.mode === 'paused' ? '恢复执行' : '暂停执行', r.mode === 'paused' ? 'run-resume' : 'run-pause', r.id, r.revision) : ''}
+        ${activeRun ? btn('取消执行', 'run-cancel', r.id, r.revision) : ''}
+        ${r.budget && hasBudgetBlock ? showBudget : ''}
+      </div>` : ''}
+
+      <div class="task-run-summary-card">
+        <div class="task-run-summary-head">
+          <strong>步骤进度</strong>
+          <span>${progress.accepted} / ${progress.total} 项已验收</span>
+        </div>
+        <div class="task-progress-bar lg" aria-hidden="true"><span style="width:${progress.pct}%"></span></div>
+        ${r.budget ? `<p class="meta">模型步数 ${esc(r.budget.chargedSteps)}/${esc(r.budget.policy.maxModelSteps)} · 生成 Token ${esc(r.budget.chargedGeneratedTokens)}/${esc(r.budget.policy.maxGeneratedTokens)}</p>` : ''}
+      </div>
+
+      ${hasProviderBlock ? `<div class="task-callout" data-tone="warn">${ICONS.alert}<div><p>等待模型环境恢复后继续验收，不会重复执行外部操作。</p></div></div>` : ''}
+      ${otherBlocked.length ? `<div class="task-callout" data-tone="warn">${ICONS.alert}<div>${otherBlocked.map((msg) => `<p>${esc(msg)}</p>`).join('')}</div></div>` : ''}
+
+      <section class="task-detail-section">
+        <h4>执行步骤时间线（${r.tasks.length}）</h4>
+        <ol class="run-timeline">
+          ${r.tasks.map((t) => {
+            const tv = (r.verifications ?? []).find((v) => v.subject === 'task' && v.id === t.id);
+            const autoOpenObs = r.tasks.length <= 2;
+            return `<li class="run-step" data-state="${esc(t.state)}">
+              <span class="run-step-dot" aria-hidden="true"></span>
+              <div class="run-step-body">
+                <div class="run-step-head">
+                  <strong>${esc(t.title)}</strong>
+                  ${chip(t.state)}
+                  ${t.blocker ? `<span class="task-mini-pill" data-tone="warn">${esc(blockers[t.blocker] ?? t.blocker)}</span>` : ''}
+                </div>
+                ${tv && tv.state === 'blocked' ? `<div class="task-callout compact" data-tone="warn"><div><p>验收阻塞：${esc(goalReasonText(tv.reason))}</p></div>${btn('重新验收', 'retry-verification', JSON.stringify({ subject: tv.subject, id: tv.id }))}</div>` : ''}
+                ${(t.incidents ?? []).map((i) => `<p class="task-step-incident">问题记录：${esc(i.suspectedLayer)} · ${esc(i.state)} · ${esc(goalReasonText(i.evidence.code))}</p>`).join('')}
+                ${(t.artifacts ?? []).map((a) => `<p class="meta"><a target="_blank" rel="noopener" href="/api/goal-runtime/browser-artifacts/${encodeURIComponent(a.id)}">查看本次截图</a> · ${esc(a.target)}</p>`).join('')}
+                ${(t.attempts ?? []).map((a) => {
+                  const obs = a.observation ? String(a.observation) : '';
+                  const openObs = autoOpenObs && obs.length > 0 && obs.length <= 240;
+                  return `<div class="run-attempt">
+                    <div class="run-attempt-meta">
+                      <span class="task-meta-chip">${esc(workerName(snapshot, a.workerId))}</span>
+                      <span>第 ${esc(a.number)} 次</span>
+                      <span class="task-mini-pill" data-tone="${a.stopped ? 'ok' : 'warn'}">${a.stopped ? '执行已停止' : '停止未核实'}</span>
+                      ${a.sandbox ? `<span class="task-mini-pill" data-tone="${a.sandbox.enforcementVerified ? 'ok' : 'muted'}">${esc(a.sandbox.ref.backendId)} · ${a.sandbox.enforcementVerified ? '隔离已核实' : '隔离待核实'}</span>` : ''}
+                    </div>
+                    ${obs ? `<details class="run-obs"${openObs ? ' open' : ''}><summary>执行回执预览</summary><pre>${esc(obs)}</pre></details>` : ''}
+                  </div>`;
+                }).join('')}
+              </div>
+            </li>`;
+          }).join('')}
+        </ol>
+      </section>
+    </div>`;
+  }
+
+  function visibleIds(tab) {
+    const listEl = el('task-list');
+    if (!listEl) return [];
+    const attr = tab === 'runs' ? 'data-run-id' : 'data-goal-id';
+    return Array.from(listEl.querySelectorAll(`.task-row[${attr}]`))
+      .filter((row) => row instanceof HTMLElement && !row.hidden)
+      .map((row) => row.getAttribute(attr))
+      .filter(Boolean);
+  }
+
+  function renderDetail(snapshot, tab) {
+    const detail = el('task-detail');
+    const split = el('task-split');
+    if (!detail || !split) return;
+    const ids = visibleIds(tab);
+
+    if (tab === 'runs') {
+      if (!selectedRunId || !ids.includes(selectedRunId)) {
+        selectedRunId = ids[0] ?? null;
+      }
+      const run = snapshot.runs.find((r) => r.id === selectedRunId);
+      detail.innerHTML = run ? renderRunDetail(snapshot, run) : empty('history', '选择一条执行记录', '点击左侧任意执行记录，查看步骤时间线、工位回执与验收证据。');
+    } else {
+      if (!selectedGoalId || !ids.includes(selectedGoalId)) {
+        selectedGoalId = ids[0] ?? null;
+      }
+      const goal = snapshot.goals.find((g) => g.id === selectedGoalId && g.kind === tab);
+      detail.innerHTML = goal ? renderGoalDetail(snapshot, goal) : empty('tasks', '选择一个任务', '点击左侧任意任务，查看结构化目标、验收标准、计划与授权状态。');
+    }
+
+    const listEl = el('task-list');
+    if (listEl) {
+      const attr = tab === 'runs' ? 'data-run-id' : 'data-goal-id';
+      const activeId = tab === 'runs' ? selectedRunId : selectedGoalId;
+      listEl.querySelectorAll(`.task-row[${attr}]`).forEach((row) => {
+        const hit = row.getAttribute(attr) === activeId;
+        row.setAttribute('data-selected', String(hit));
+        row.setAttribute('aria-pressed', String(hit));
+      });
+    }
+    split.classList.toggle('mobile-detail-open', mobileDetailOpen && ids.length > 0);
+  }
+
+  function filterTasks() {
+    const listEl = el('task-list');
+    const filterInput = el('task-filter');
+    const countEl = el('task-list-count');
+    if (!listEl || !countEl) return;
+    const q = filterInput instanceof HTMLInputElement ? filterInput.value.trim().toLocaleLowerCase() : '';
+    const rows = Array.from(listEl.querySelectorAll('.task-row'));
+    let visible = 0;
+    for (const row of rows) {
+      if (!(row instanceof HTMLElement)) continue;
+      const match = !q || row.textContent.toLocaleLowerCase().includes(q);
+      row.hidden = !match;
+      if (match) visible++;
+    }
+    listEl.querySelectorAll('.task-group').forEach((group) => {
+      if (!(group instanceof HTMLElement)) return;
+      const anyVisible = Array.from(group.querySelectorAll('.task-row')).some((r) => r instanceof HTMLElement && !r.hidden);
+      group.hidden = !anyVisible;
+    });
+    countEl.textContent = `共 ${rows.length} 项${q ? ` · 匹配 ${visible}` : ''}`;
+    listEl.querySelector('[data-search-empty]')?.remove();
+    if (q && rows.length && !visible) {
+      listEl.insertAdjacentHTML('beforeend', `<div data-search-empty>${empty('search', '未找到匹配记录', '换一个关键词或切换状态筛选试试。')}</div>`);
+    }
+    if (lastSnapshot) renderDetail(lastSnapshot, currentTab);
+  }
+
+  function render(snapshot, tab) {
+    lastSnapshot = snapshot;
+    currentTab = tab;
+    renderMetrics(snapshot, tab);
+    renderStateFilters(snapshot, tab);
+
+    const listEl = el('task-list');
+    if (!listEl) return;
+    if (tab === 'runs') {
+      const runs = snapshot.runs.filter((r) => matchesStateFilter(r, tab, statusFilter));
+      listEl.innerHTML = runs.length
+        ? runs.map((r) => renderRunRow(r)).join('')
+        : empty('history', statusFilter === 'all' ? '暂无执行记录' : '当前筛选下无执行记录', statusFilter === 'all' ? '当目标被触发后，每次执行与验收证据将在这里展示。' : '切换筛选条件或等待目标触发。');
+    } else {
+      const goals = snapshot.goals.filter((g) => g.kind === tab && matchesStateFilter(g, tab, statusFilter));
+      const groups = [
+        ['active', '跟进中', goals.filter((g) => goalStateGroup(g.state) === 'active')],
+        ['paused', '暂停 / 待核实', goals.filter((g) => goalStateGroup(g.state) === 'paused')],
+        ['completed', '已完成', goals.filter((g) => goalStateGroup(g.state) === 'completed')],
+        ['archived', '已归档', goals.filter((g) => goalStateGroup(g.state) === 'archived')],
+      ].filter(([, , items]) => items.length > 0);
+      listEl.innerHTML = groups.length
+        ? groups.map(([key, label, items]) => `<section class="task-group" data-group="${key}">
+            <header class="task-group-head"><span class="task-dot" data-state="${key}" aria-hidden="true"></span><strong>${esc(label)}</strong><span>${items.length}</span></header>
+            <div class="task-group-rows">${items.map((g) => renderGoalRow(snapshot, g)).join('')}</div>
+          </section>`).join('')
+        : empty(
+            'tasks',
+            statusFilter === 'all' ? (tab === 'once' ? '还没有临时任务' : '还没有长期任务') : '当前筛选下无任务',
+            statusFilter === 'all'
+              ? (tab === 'once' ? '把一次性委托交给 Kith，执行完后保留结果。' : '交给 Kith 一个持续关注的目标，按计划执行。')
+              : '切换筛选条件或新建任务。',
+            '<button type="button" class="btn btn-primary" data-new-goal>＋ 新建任务</button>'
+          );
+    }
+
+    filterTasks();
+  }
+
+  function handleTabChanged(nextTab) {
+    currentTab = nextTab;
+    statusFilter = 'all';
+    mobileDetailOpen = false;
+  }
+
+  function selectRun(runId) {
+    selectedRunId = runId;
+    statusFilter = 'all';
+    mobileDetailOpen = true;
+    onSelectTab('runs', true);
+  }
+
+  function handleClick(target) {
+    const kpi = target.closest('[data-kpi]');
+    if (kpi instanceof HTMLElement) {
+      const key = kpi.dataset.kpi;
+      if (key === 'pending') {
+        el('approvals')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        return true;
+      }
+      if (key === 'running' || key === 'accepted') {
+        const nextFilter = currentTab === 'runs' && statusFilter === key ? 'all' : key;
+        statusFilter = nextFilter;
+        mobileDetailOpen = false;
+        onSelectTab('runs', true);
+        return true;
+      }
+      const nextFilter = currentTab !== 'runs' && statusFilter === key ? 'all' : key;
+      statusFilter = nextFilter;
+      mobileDetailOpen = false;
+      onSelectTab(currentTab === 'runs' ? 'recurring' : currentTab, true);
+      return true;
+    }
+
+    const filterBtn = target.closest('[data-state-filter]');
+    if (filterBtn instanceof HTMLElement) {
+      statusFilter = filterBtn.dataset.stateFilter || 'all';
+      mobileDetailOpen = false;
+      if (lastSnapshot) render(lastSnapshot, currentTab);
+      return true;
+    }
+
+    if (target.closest('[data-task-back]')) {
+      mobileDetailOpen = false;
+      el('task-split')?.classList.remove('mobile-detail-open');
+      return true;
+    }
+
+    const toggleObj = target.closest('[data-toggle-objective]');
+    if (toggleObj instanceof HTMLElement) {
+      const id = toggleObj.dataset.toggleObjective;
+      if (id) {
+        if (expandedObjectives.has(id)) expandedObjectives.delete(id);
+        else expandedObjectives.add(id);
+        if (lastSnapshot) renderDetail(lastSnapshot, currentTab);
+      }
+      return true;
+    }
+
+    if (target.closest('[data-action], [data-run-link], [data-new-goal], a, summary, select, input, textarea')) {
+      return false;
+    }
+
+    const row = target.closest('.task-row');
+    if (row instanceof HTMLElement && el('task-list')?.contains(row)) {
+      const goalId = row.dataset.goalId;
+      const runId = row.dataset.runId;
+      if (goalId) selectedGoalId = goalId;
+      if (runId) selectedRunId = runId;
+      mobileDetailOpen = true;
+      if (lastSnapshot) renderDetail(lastSnapshot, currentTab);
+      return true;
+    }
+    return false;
+  }
+
+  function handleKeydown(e) {
+    if (!(e.target instanceof HTMLElement)) return;
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.task-row')) {
+      e.preventDefault();
+      handleClick(e.target);
+    }
+  }
+
+  return { render, filterTasks, handleTabChanged, selectRun, handleClick, handleKeydown };
+}
