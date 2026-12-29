@@ -3,14 +3,14 @@ import {ICONS} from './icons.js';
 import {escapeHtml as esc} from './markdown.js';
 /** Reuse production settings with the Goal owner-control-plane revisions. */
 export function initGoalSettings({message,refresh}){
-  let settingsRevision,mcpRevision;
   async function api(path,options={}){
     const {method='GET',body,...rest}=options;
     let payload=body;
     if(method==='PUT'&&(path==='/api/settings'||path==='/api/mcps')){
-      const revision=path==='/api/settings'?settingsRevision:mcpRevision;
+      const payloadBody=JSON.parse(body??'{}');
+      const revision=payloadBody.revision;
       if(!revision)throw Error('尚未读取配置版本，请刷新后重试。');
-      payload=JSON.stringify({...JSON.parse(body??'{}'),revision});
+      payload=JSON.stringify(payloadBody);
     }
     const headers=new Headers(rest.headers);
     if(payload!==undefined&&!headers.has('Content-Type'))headers.set('Content-Type','application/json');
@@ -18,8 +18,6 @@ export function initGoalSettings({message,refresh}){
     const text=await res.text();
     let data;try{data=text?JSON.parse(text):{};}catch{throw Error('服务器未返回有效配置。');}
     if(!res.ok)throw Error((res.status===409?'配置已变化，请关闭并重新打开设置。':data.error)||('操作失败（'+res.status+'）'));
-    if(path==='/api/settings'&&data.revision)settingsRevision=data.revision;
-    if(path==='/api/mcps'&&data.revision)mcpRevision=data.revision;
     return data;
   }
   const modal=initSettingsModal(api,refresh,message,()=>message('旧网站登录执行尚未接入新调度，账号配置仍保留。'),{goalRuntime:true});

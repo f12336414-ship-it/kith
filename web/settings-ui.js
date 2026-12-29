@@ -108,7 +108,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
   let lastDoctor = null;
   let focusModel;
   let cachedState = null;
-  let renderVersion = 0, interactionVersion = 0;
+  let renderVersion = 0, interactionVersion = 0, viewVersion = 0, cacheVersion = 0;
   if(goalRuntime)for(const type of ['pointerdown','input','keydown'])root.addEventListener(type,()=>{interactionVersion++;});
   let sitesVerifiedOnOpen = false;
 
@@ -119,8 +119,27 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     }
   });
 
+  function owns(owner) {
+    return !goalRuntime || !!owner && owner.section === activeSection && owner.version === viewVersion && root.contains(owner.pane);
+  }
+
+  // Configuration revision travels with the actual displayed snapshot, not a
+  // late read in a different pane. Otherwise a stale form could overwrite newer settings.
+  function bindPaneApi(state) {
+    if (!goalRuntime) return api;
+    const settingsRevision=state.settingsRevision,mcpRevision=state.mcpRevision;
+    return async (path,options={}) => {
+      const key=options.method==='PUT'&&(path==='/api/settings'||path==='/api/mcps')?path:null;
+      const revision=key==='/api/settings'?settingsRevision:mcpRevision;
+      if(key&&!revision)throw Error('配置版本未核实，请重新打开设置。');
+      const request=key?{...options,body:JSON.stringify({...JSON.parse(options.body??'{}'),revision})}:options;
+      return api(path,request);
+    };
+  }
+
   function paint(resetScroll = false) {
     if (!cachedState) return;
+    const version=++viewVersion;
     const { settings, secrets, servers, toolsSnapshot, emails, emailPresets, loginRequests, workstreams, features, availability } = cachedState;
     const prevScrollTop = resetScroll ? 0 : (root.querySelector('#settings-pane')?.scrollTop ?? 0);
     const sysIsDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -145,24 +164,44 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       root.querySelectorAll('.settings-tab').forEach(btn=>btn.classList.toggle('active',btn.dataset.sec===activeSection));
       root.querySelector('.pane-head h3').textContent=activeMeta.title;
       root.querySelector('.pane-head p').textContent=activeMeta.desc;
-      root.querySelector('#settings-pane-content').replaceChildren();
+      // Never reuse a live content element: a component may be awaiting its
+      // own network request. Detached components cannot overwrite the new pane.
+      const previous=root.querySelector('#settings-pane-content');
+      previous.replaceWith(previous.cloneNode(false));
     } else root.querySelectorAll('.settings-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (activeSection === btn.dataset.sec) return;
         activeSection = btn.dataset.sec;
-        paint(true);
+        if (!goalRuntime) { paint(true); return; }
+        // A prior setting may have been committed before its background refresh
+        // has resolved. Mount each new pane only from a fresh owner snapshot.
+        const version=++viewVersion;
+        const meta=SECTIONS.find(s=>s.id===activeSection);
+        root.querySelectorAll('.settings-tab').forEach(el=>el.classList.toggle('active',el===btn));
+        root.querySelector('.pane-head h3').textContent=meta.title;
+        root.querySelector('.pane-head p').textContent=meta.desc;
+        const previous=root.querySelector('#settings-pane-content'),next=previous.cloneNode(false);
+        next.innerHTML='<div class="field-hint" role="status">正在读取当前设置…</div>';
+        previous.replaceWith(next);
+        root.querySelector('#settings-pane').scrollTop=0;
+        void render().catch(error=>{
+          if(version!==viewVersion||!next.isConnected)return;
+          next.textContent='设置读取失败：'+error.message;
+        });
       });
     });
 
     const contentEl = root.querySelector('#settings-pane-content');
+    const owner={section:activeSection,pane:contentEl,version};
+    const paneApi=bindPaneApi(cachedState);
     if (activeSection === 'engines') {
-      void renderModelSettings(contentEl, { api, showToast, onSettingsApplied, withBusyButton, settings, features }, focusModel);
+      void renderModelSettings(contentEl, { api:paneApi, showToast, onSettingsApplied, withBusyButton, settings, features }, focusModel);
       focusModel = undefined;
     }
-    if (activeSection === 'persona') renderPersonaPane(contentEl, settings);
+    if (activeSection === 'persona') renderPersonaPane(contentEl, settings, owner, paneApi);
     if (activeSection === 'sites') {
       renderSitesPane(contentEl, settings, secrets, {
-        api, showToast, refresh: async () => { await render(undefined,undefined,'sites'); await onSettingsApplied?.(); },
+        api:paneApi, showToast, refresh: async () => { await render(undefined,undefined,owner); await onSettingsApplied?.(); },
         onOpenLogin, loginRequests, workstreams, features,
       });
       if (!sitesVerifiedOnOpen && (!goalRuntime || features.loginRequests)) {
@@ -170,9 +209,9 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
         void api('/api/sites/verify-browser', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ensureBrowser: false }),
         }).then(async (res) => {
-          if (!res?.browserRunning || !root.isConnected || activeSection !== 'sites') return;
+          if (!res?.browserRunning || !root.isConnected || activeSection !== 'sites' || !owns(owner)) return;
           const [lr, ws] = await Promise.all([api('/api/login-requests').catch(() => null), api('/api/workstreams').catch(() => null)]);
-          if (!cachedState) return;
+          if (!cachedState || !owns(owner)) return;
           if (res.settings) cachedState.settings = res.settings;
           if (lr?.requests) cachedState.loginRequests = lr.requests;
           if (ws?.workstreams) cachedState.workstreams = ws.workstreams;
@@ -182,40 +221,47 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       }
     }
     if (activeSection === 'emails' && cachedState.emailError) contentEl.textContent='邮箱配置读取失败：'+cachedState.emailError;
-    else if (activeSection === 'emails') renderEmailsPane(contentEl, emails, emailPresets, settings, { api, showToast, features, refresh: async () => { await render(undefined,undefined,'emails'); await onSettingsApplied?.(); } });
-    if (activeSection === 'secrets') renderSecretsPane(contentEl, secrets);
+    else if (activeSection === 'emails') renderEmailsPane(contentEl, emails, emailPresets, settings, { api:paneApi, showToast, features, refresh: async () => { await render(undefined,undefined,owner); await onSettingsApplied?.(); } });
+    if (activeSection === 'secrets') renderSecretsPane(contentEl, secrets, owner);
     if (activeSection === 'mcps') {
       renderToolsPane(contentEl, {
         servers,
         toolsSnapshot, features, availability,
-        api,
+        api:paneApi,
         showToast,
-        refresh:()=>render(undefined,undefined,'mcps'),
+        refresh:()=>render(undefined,undefined,owner),
         onRefreshTools: async () => {
-          cachedState.toolsSnapshot = await api('/api/tools?refresh=1').catch(() => cachedState.toolsSnapshot);
+          const result = await api('/api/tools?refresh=1').catch(() => null);
+          if(!owns(owner))return;
+          if(result)cachedState.toolsSnapshot=result;
           paint(false);
         },
       });
     }
     if (activeSection === 'sandbox') {
-      if (goalRuntime) renderGoalEnvironmentPane(contentEl, settings, features, {api,showToast,withBusyButton,onSettingsApplied,render:()=>render(undefined,undefined,'sandbox')});
+      if (goalRuntime) renderGoalEnvironmentPane(contentEl, settings, features, {api:paneApi,showToast,withBusyButton,onSettingsApplied,render:()=>render(undefined,undefined,owner)});
       else renderSandboxPane(contentEl, settings, secrets);
     }
-    if (activeSection === 'health') renderHealthPane(contentEl, themeChoice, sysIsDark, features);
+    if (activeSection === 'health') renderHealthPane(contentEl, themeChoice, sysIsDark, features, owner);
 
     const paneEl = root.querySelector('#settings-pane');
     if (paneEl) paneEl.scrollTop = prevScrollTop;
   }
 
-  async function render(initialSection, modelFocus, sourceSection) {
+  async function render(initialSection, modelFocus, source) {
     const seq = ++renderVersion, interactionAtStart=interactionVersion;
-    focusModel = modelFocus;
+    // Opening settings supersedes older views; callbacks from a retired pane
+    // may refresh the cache but must never win ownership of a newly opened view.
+    if (!goalRuntime || !source) focusModel = modelFocus;
     if (typeof initialSection === 'string' && SECTIONS.some((s) => s.id === initialSection)) {
+      if(goalRuntime)viewVersion++;
       activeSection = initialSection;
       sitesVerifiedOnOpen = false;
     } else if (initialSection !== undefined) {
+      if(goalRuntime)viewVersion++;
       sitesVerifiedOnOpen = false;
     }
+    const requestedView=viewVersion;
     const settingsRes=await api('/api/settings');
     const {settings}=settingsRes;
     const features=goalRuntime?(settingsRes.features??{}):undefined;
@@ -227,17 +273,21 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       goalRuntime&&!features.loginRequests?Promise.resolve({}):api('/api/login-requests').catch(() => ({ requests: [] })),
       goalRuntime&&!features.legacyAssignments?Promise.resolve({}):api('/api/workstreams').catch(() => ({ workstreams: [] })),
     ]);
-    if (seq !== renderVersion) return;
-    cachedState = {settings,secrets,servers:mcpRes.servers,availability:mcpRes.availability,features,toolsSnapshot,
-      emailError:emailRes.error,emails:emailRes.accounts||[],emailPresets:emailRes.presets||[],
-      loginRequests:loginRes.requests||[],workstreams:wsRes.workstreams||[]};
-    // A save or scan initiated on another pane may complete after the owner switches panes.
-    // Refresh the cache, never replace an unrelated form or focused input while they are editing.
-    if(goalRuntime&&sourceSection&&(activeSection!==sourceSection||interactionVersion!==interactionAtStart))return;
+    if (!goalRuntime && seq !== renderVersion) return;
+    if(!goalRuntime || seq>=cacheVersion){
+      cacheVersion=seq;
+      cachedState = {settings,secrets,servers:mcpRes.servers,availability:mcpRes.availability,features,toolsSnapshot,
+        settingsRevision:settingsRes.revision,mcpRevision:mcpRes.revision,
+        emailError:emailRes.error,emails:emailRes.accounts||[],emailPresets:emailRes.presets||[],
+        loginRequests:loginRes.requests||[],workstreams:wsRes.workstreams||[]};
+    }
+    // Background reads from previous panes can finish at any time. The newer
+    // pane's node, form and focus remain intact, even when returning to same tab.
+    if(goalRuntime&&(requestedView!==viewVersion||source&&(!owns(source)||interactionVersion!==interactionAtStart)))return;
     paint(false);
   }
 
-  function renderPersonaPane(pane, settings) {
+  function renderPersonaPane(pane, settings, owner, paneApi=api) {
     const p = settings.persona || { assistantName: 'Kith', userName: '', tonePreset: 'default', stylePrompt: '' };
     pane.innerHTML = `
       <form id="persona-form" class="stack-form">
@@ -292,7 +342,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     pane.querySelector('#persona-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const tonePreset = pane.querySelector('input[name="personaPreset"]:checked')?.value || 'default';
-      await api('/api/settings', {
+      await paneApi('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -305,12 +355,12 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
         }),
       });
       showToast('人设与语气已保存，下一条主对话即生效');
-      await render(undefined,undefined,'persona');
+      await render(undefined,undefined,owner);
       await onSettingsApplied?.();
     });
   }
 
-  function renderSecretsPane(pane, secrets) {
+  function renderSecretsPane(pane, secrets, owner) {
     const emailLabelByKey = Object.fromEntries(
       (cachedState?.emails || []).map((e) => [e.secretKey, `邮箱授权码 (${e.label} · ${e.email})`])
     );
@@ -359,13 +409,13 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       });
       showToast('密钥已安全保存并重置连接');
       await onSettingsApplied();
-      await render(undefined,undefined,'secrets');
+      await render(undefined,undefined,owner);
     });
 
     pane.querySelectorAll('[data-del-sec]').forEach((b) => b.addEventListener('click', async () => {
       await api(`/api/secrets/${encodeURIComponent(b.dataset.delSec)}`, { method: 'DELETE' });
       showToast('密钥已清除');
-      await render(undefined,undefined,'secrets');
+      await render(undefined,undefined,owner);
     }));
   }
 
@@ -511,7 +561,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     });
   }
 
-  function renderHealthPane(pane, themeChoice, sysIsDark, features) {
+  function renderHealthPane(pane, themeChoice, sysIsDark, features, owner) {
     const docHtml = lastDoctor
       ? lastDoctor.checks.map((c) => `
           <div class="status-banner ${c.ok ? 'ok' : 'err'}">
@@ -564,7 +614,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     pane.querySelector('#btn-run-doctor').addEventListener('click', async (ev) => {
       await withBusyButton(ev.currentTarget, '体检中...', async () => {
         lastDoctor = await api('/api/doctor');
-        await render(undefined,undefined,'health');
+        await render(undefined,undefined,owner);
       });
     });
 
@@ -583,8 +633,10 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     });
   }
 
+  const dialog=document.getElementById('settings-dialog');
+  if(goalRuntime)dialog?.addEventListener('close',()=>{viewVersion++;});
   return {
     render,
-    refreshIfOpen: () => { if (document.getElementById('settings-dialog')?.open) void render(); },
+    refreshIfOpen: () => { if (dialog?.open) void render(undefined,undefined,goalRuntime?{section:activeSection,pane:root.querySelector('#settings-pane-content'),version:viewVersion}:undefined); },
   };
 }

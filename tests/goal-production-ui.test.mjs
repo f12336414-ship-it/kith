@@ -106,10 +106,34 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   await until(async()=>{const r=(await fetchJson('/api/settings')).body;return r.settings.persona?.stylePrompt==='界面验收语气标记';},'persona setting did not persist');
   await click('#settings-root [data-sec=sites]');await see('#add-site-form');await fill('#site-new-name','合成网站');await fill('#site-new-url','https://example.invalid/fixture');await fill('#site-new-prefix','UI_TEST_SITE');await click('#btn-add-site');
   await until(async()=>{const r=(await fetchJson('/api/settings')).body;return r.settings.sites?.some(x=>x.name==='合成网站'&&x.url.includes('example.invalid'));},'site config not saved');await text('#settings-pane-content','合成网站');
+  // Hold a real backend model read, leave its owning pane, and then type into Email.
+  let oldModelRequest,oldModelComplete=false;
+  const unpause=cdp.onEvent('Fetch.requestPaused',e=>{if(!oldModelRequest){oldModelRequest=e;}else void cdp.send('Fetch.continueRequest',{requestId:e.requestId});});
+  const complete=cdp.onEvent('Network.loadingFinished',e=>{if(e.requestId===oldModelRequest?.networkId)oldModelComplete=true;});
+  await cdp.send('Fetch.enable',{patterns:[{urlPattern:base+'/api/models',requestStage:'Request'}]});
+  await click('#settings-root [data-sec=engines]');await until(()=>oldModelRequest,'model pane request did not pause');
   await click('#settings-root [data-sec=emails]');await see('#add-email-form');await fill('#email-new-addr','fixture@example.invalid');await fill('#email-new-label','合成邮箱');await fill('#email-new-pwd','synthetic-ui-email-password-9876');
   if(!await evaluate(browser.visible('#email-new-imap-host')))await click('#email-adv-details > summary');
-  await fill('#email-new-provider','custom');await fill('#email-new-imap-host','imap.example.invalid');await fill('#email-new-smtp-host','smtp.example.invalid');await click('#btn-email-save');
-  await until(async()=>{const r=(await fetchJson('/api/emails')).body;return r.accounts?.some(x=>x.label==='合成邮箱'&&!x.lastVerifiedAt);},'unverified email config not saved');await text('#settings-pane-content','合成邮箱');
+  await fill('#email-new-provider','custom');await fill('#email-new-imap-host','imap.example.invalid');await fill('#email-new-smtp-host','smtp.example.invalid');await evaluate("window.__ownedEmailForm=document.querySelector('#add-email-form');true");
+  await cdp.send('Fetch.continueRequest',{requestId:oldModelRequest.requestId});await cdp.send('Fetch.disable');unpause();
+  await until(()=>oldModelComplete,'old model response not received');complete();
+  await evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
+  const ownership=await evaluate("({same:window.__ownedEmailForm===document.querySelector('#add-email-form'),active:document.querySelector('.settings-tab.active')?.dataset.sec,modelPanel:!!document.querySelector('#settings-pane-content .model-bar')})");assert.deepEqual(ownership,{same:true,active:'emails',modelPanel:false},'late response must not replace active email form');
+  const emailRequests=new Set(),emailStatuses=[];
+  const requestUnsubscribe=cdp.onEvent('Network.requestWillBeSent',e=>{if(e.request.url===base+'/api/emails'&&e.request.method==='POST')emailRequests.add(e.requestId);});
+  const responseUnsubscribe=cdp.onEvent('Network.responseReceived',e=>{if(emailRequests.has(e.requestId))emailStatuses.push(e.response.status);});
+  await evaluate("window.__emailFormEvents=[];for(const type of ['submit','invalid'])document.querySelector('#add-email-form').addEventListener(type,e=>window.__emailFormEvents.push({type:e.type,id:e.target.id}),true);true");
+  try{
+    await click('#btn-email-save');
+    await until(()=>emailStatuses.length>0,'email form did not complete a real POST');
+    assert.deepEqual(emailStatuses,[200],'email binding HTTP result');
+    assert.deepEqual(await evaluate('window.__emailFormEvents'),[{type:'submit',id:'add-email-form'}],'email binding is submitted exactly once with no invalid fields');
+    await until(async()=>{const r=(await fetchJson('/api/emails')).body;return r.accounts?.some(x=>x.label==='合成邮箱'&&!x.lastVerifiedAt);},'unverified email config not saved');await text('#settings-pane-content','合成邮箱');
+  }catch(error){
+    const diagnostic=await evaluate("({events:window.__emailFormEvents,active:document.querySelector('.settings-tab.active')?.dataset.sec,formPresent:!!document.querySelector('#add-email-form'),invalid:[...(document.querySelector('#add-email-form')?.elements??[])].filter(e=>e.validity&&!e.validity.valid).map(e=>e.id)})");
+    throw Error(error.message+' '+JSON.stringify({diagnostic,postRequests:emailRequests.size,statuses:emailStatuses}));
+  }finally{requestUnsubscribe();responseUnsubscribe();}
+
   assert.ok(!JSON.stringify((await fetchJson('/api/emails')).body).includes('synthetic-ui-email-password-9876'));
   await click('#settings-root [data-sec=secrets]');await see('#secret-form');await fill('#sec-key','KITH_UI_SYNTHETIC_SECRET');await fill('#sec-val','synthetic-ui-extra-key-9876');await click('#secret-form button[type=submit]');
   await until(async()=>{const r=(await fetchJson('/api/secrets')).body;return r.secrets?.some(x=>x.key==='KITH_UI_SYNTHETIC_SECRET'&&x.configured);},'synthetic secret not saved');await text('#settings-pane-content','KITH_UI_SYNTHETIC_SECRET');assert.ok(!JSON.stringify((await fetchJson('/api/secrets')).body).includes('synthetic-ui-extra-key-9876'));

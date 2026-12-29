@@ -10,7 +10,7 @@ const needsBrowser = (ws, lane) => lane === 'task' && ws.requiresBrowser && !ina
 
 export async function renderModelSettings(root, ctx, focus) {
   const { api, withBusyButton, showToast, onSettingsApplied, settings, features } = ctx;
-  let data, draft, rows, tab = 'routes', picker, showAll = false, addedId;
+  let data, draft, rows, tab = 'routes', picker, showAll = false, addedId, refreshVersion=0;
   const send = (url, body, method = 'POST') => api(url, { method, body: JSON.stringify(body) });
   const find = value => data.connections.find(c => c.id === value?.connectionId);
   const describe = v => find(v) ? find(v).name + ' · ' + (v.model || '自动') : '未分配';
@@ -28,9 +28,13 @@ export async function renderModelSettings(root, ctx, focus) {
     }
   };
   async function refresh(next, savedId) {
+    const seq=++refreshVersion;
+    if(!root.isConnected){if(next)await onSettingsApplied?.();return;}
     root.innerHTML = '<div class="field-hint" role="status">正在读取模型分配…</div>';
     try {
-      data = await api('/api/models');
+      const loaded=await api('/api/models');
+      if(!root.isConnected||seq!==refreshVersion){if(next)await onSettingsApplied?.();return;}
+      data=loaded;
       rows = [defaults, ...(features?.legacyAssignments === false ? [] : data.scopes)];
       reset();
       tab = next || (data.connections.length ? 'routes' : 'connections');
@@ -40,6 +44,7 @@ export async function renderModelSettings(root, ctx, focus) {
       paint();
       if (next) await onSettingsApplied?.();
     } catch (error) {
+      if(!root.isConnected||seq!==refreshVersion)return;
       root.innerHTML = `<p role="alert">${esc(error.message)}</p><button class="btn">重新加载</button>`;
       root.querySelector('button').onclick = () => refresh();
     }
@@ -52,6 +57,7 @@ export async function renderModelSettings(root, ctx, focus) {
   }
 
   function paint() {
+    if(!root.isConnected)return;
     root.innerHTML = `<div class="model-bar">
       <nav aria-label="模型设置">
         <button aria-pressed="${tab === 'routes'}" data-tab="routes">工位分配</button>
