@@ -153,10 +153,9 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       }
       return true;
     }
-    function scoped(g:GoalDefinition,revision:number,b:ReviewedGoalBlueprint){
-      const available = materializeWorkerCapabilities(b.bindings, b.catalog.skills, b.catalog.mcp).available;
+    function activeRules(g:GoalDefinition,revision:number){
       const root = g.authorizationRef ? port.root(g.authorizationRef) : null;
-      const rules = root &&
+      return root &&
         root.goalId === g.id &&
         root.goalRevision === revision &&
         root.revokedAt === null &&
@@ -164,6 +163,10 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
         root.validFrom <= now()
         ? root.rules.filter(r => r.mode !== 'deny' && ruleInGoalScope(g, r))
         : [];
+    }
+    function scoped(g:GoalDefinition,revision:number,b:ReviewedGoalBlueprint){
+      const available = materializeWorkerCapabilities(b.bindings, b.catalog.skills, b.catalog.mcp).available;
+      const rules = activeRules(g, revision);
       return available.filter(c =>
         capabilityInGoalScope(g, c) &&
         (
@@ -186,6 +189,54 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
           )
         )
       );
+    }
+    function scopedCatalog(g:GoalDefinition,revision:number,required:readonly string[]):CapabilityCatalogSnapshot{
+      const needed = new Set(required);
+      const rules = activeRules(g, revision);
+      const skillMap = new Map<string,CapabilityCatalogSnapshot['skills'][number]>();
+      const mcpMap = new Map<string,CapabilityCatalogSnapshot['mcp'][number]>();
+      for (const b of current) {
+        const allowed = new Set(scoped(g, revision, b).filter(c => needed.has(c)));
+        if (!allowed.size) continue;
+        for (const s of b.catalog.skills) {
+          if (!s.enabled || !b.bindings.skills.some(bs => bs.id === s.id && bs.version === s.version)) continue;
+          const provides = s.provides.filter(c => allowed.has(c));
+          const key = s.id + ':' + s.version;
+          const prev = skillMap.get(key);
+          if (prev) {
+            skillMap.set(key, { ...prev, provides: [...new Set([...prev.provides, ...provides])] });
+          } else if (provides.length) {
+            skillMap.set(key, { ...s, provides });
+          }
+        }
+        for (const m of b.catalog.mcp) {
+          if (m.health !== 'available' || !b.bindings.mcp.some(bm => bm.id === m.id && bm.version === m.version)) continue;
+          const boundTools = b.tools.filter(t => t.binding.id === m.id && t.binding.version === m.version);
+          const filteredTools = m.tools.map(mt => {
+            const runtimeTool = boundTools.find(t => t.name === mt.name);
+            const provides = mt.provides.filter(c => {
+              if (!allowed.has(c)) return false;
+              if (c === 'goal.compute' || c.startsWith('goal.compute.')) return true;
+              if (!runtimeTool?.acceptsTarget) return true;
+              return rules.some(r => r.capability === c && runtimeTool.acceptsTarget!(r));
+            });
+            return { ...mt, provides };
+          });
+          const key = m.id + ':' + m.version;
+          const prev = mcpMap.get(key);
+          if (prev) {
+            const toolMap = new Map(prev.tools.map(t => [t.name, t]));
+            for (const t of filteredTools) {
+              const existing = toolMap.get(t.name);
+              toolMap.set(t.name, existing ? { ...existing, provides: [...new Set([...existing.provides, ...t.provides])] } : t);
+            }
+            mcpMap.set(key, { ...prev, tools: [...toolMap.values()] });
+          } else {
+            mcpMap.set(key, { ...m, tools: filteredTools });
+          }
+        }
+      }
+      return { skills: [...skillMap.values()], mcp: [...mcpMap.values()] };
     }
     function poolCatalog():CapabilityCatalogSnapshot{
       const skills=new Map(current.flatMap(b=>b.catalog.skills).map(s=>[s.id+':'+s.version,s])),mcp=new Map(current.flatMap(b=>b.catalog.mcp).map(m=>[m.id+':'+m.version,m]));
@@ -232,7 +283,7 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
     function choose(g:GoalDefinition,revision:number,t:Pick<GoalTaskSnapshot,'effectRisk'|'capabilities'>){
       const direct=current.find(b=>(!b.readOnly||t.effectRisk==='read_only')&&t.capabilities.every(c=>scoped(g,revision,b).includes(c)));
       if(direct)return direct;
-      const proposed=proposeWorkerBindings(t.capabilities,poolCatalog());
+      const proposed=proposeWorkerBindings(t.capabilities,scopedCatalog(g,revision,t.capabilities));
       if(proposed.missing.length)return null;
       const b=composite(proposed.bindings,t.effectRisk==='read_only');
       return b&&t.capabilities.every(c=>scoped(g,revision,b).includes(c))?b:null;

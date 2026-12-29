@@ -8,6 +8,7 @@ import {SqliteGoalChat} from '../dist/adapters/storage/sqlite-goal-chat.js';
 import {SqliteGoalBrowserResources} from '../dist/adapters/storage/sqlite-goal-browser-resources.js';
 import {GoalBrowserReader} from '../dist/adapters/browser/goal-browser-reader.js';
 import {GoalCsdnWriter} from '../dist/adapters/browser/goal-csdn-writer.js';
+import {GoalEmailPool} from '../dist/adapters/email/goal-email-pool.js';
 import {GoalKernel} from '../dist/runtime/goal-kernel.js';
 import {GoalAuthorityService} from '../dist/runtime/goal-authority-service.js';
 import {GoalRuntimeScheduler} from '../dist/runtime/goal-runtime-scheduler.js';
@@ -341,4 +342,118 @@ test('cross-Goal write resource locks serialize same CSDN account across permane
   const cB=port.claim(tB.id,14,10000,catalog.eligibleWorkers(rB.id,tB.id));
   assert.ok(cB);
   assert.equal(cB.worker.id,tempB.registration.id);
+});
+
+test('composite worker selection scopes catalog per Goal for multi-profile browser, multi-account email, CSDN combos and partial-capability blueprints',t=>{
+  const {db,port,kernel,skills,auth}=setupKernel(t);
+  const journal=new SqliteGoalBrowserResources(db,()=>true);
+  const browserReader=new GoalBrowserReader(journal,()=>10);
+  const csdnWriter=new GoalCsdnWriter(journal,()=>10,()=>({
+    saveDraft:async()=>({articleId:'1',confirmed:true}),
+    publish:async()=>({articleId:'1',url:'https://blog.csdn.net/a/article/details/1',confirmed:true}),
+    replyComment:async()=>({replyId:'1',confirmed:true}),
+  }));
+  const dummyConnect=async()=>({endpoint:'http://127.0.0.1:9222',verifiedWs:'ws://127.0.0.1:9222/devtools/browser/test'});
+  const browserProfiles=()=>[
+    {name:'CSDN · 浏览 [default]',origin:'https://blog.csdn.net',profile:'default',subresourceOrigins:[],connect:dummyConnect},
+    {name:'Work Docs [work]',origin:'https://docs.example.com',profile:'work',subresourceOrigins:[],connect:dummyConnect},
+  ];
+  const csdnWriteProfiles=()=>[
+    {account:'m0_59392335',profile:'default',connect:dummyConnect},
+    {account:'other_acct',profile:'work',connect:dummyConnect},
+  ];
+  const emailAccounts=['a','b'].map(id=>({id,email:id+'@example.test',label:id,imapSecure:true,lastVerifiedAt:'2026-01-01',secretKey:'fixture',imapHost:'fixture',imapPort:993}));
+  const emailPool=new GoalEmailPool(()=>emailAccounts,()=>'synthetic',{listMessages:async()=>({messages:[],total:0}),readMessage:async()=>({}),pollInbox:async()=>({})});
+  const mcpPool=()=>[
+    {
+      manifest:{id:'a-combo',version:'v1',health:'available',tools:[{name:'combo_x',provides:['cap.x']},{name:'combo_y',provides:['cap.y']}]},
+      tools:[
+        {name:'combo_x',description:'x',inputSchema:{type:'object'},binding:{id:'a-combo',version:'v1'},acceptsTarget:r=>r.capability==='cap.x'&&r.target==='combo:x',classify:()=>null,call:async()=>null},
+        {name:'combo_y',description:'y',inputSchema:{type:'object'},binding:{id:'a-combo',version:'v1'},acceptsTarget:r=>r.capability==='cap.y'&&r.target==='combo:y-blocked',classify:()=>null,call:async()=>null},
+      ],
+    },
+    {
+      manifest:{id:'b-other',version:'v1',health:'available',tools:[{name:'other_y',provides:['cap.y']}]},
+      tools:[
+        {name:'other_y',description:'y2',inputSchema:{type:'object'},binding:{id:'b-other',version:'v1'},acceptsTarget:r=>r.capability==='cap.y'&&r.target==='combo:y-allowed',classify:()=>null,call:async()=>null},
+      ],
+    },
+  ];
+  const catalog=createGoalWorkerCatalog(
+    {model:()=>({pin:testPin,catalogRevision:1,capacity:4}),browserProfiles,csdnWriteProfiles,emailPool:()=>emailPool.snapshot(),mcpPool},
+    {port,kernel,skills,pool:{scan:()=>[]},browserReader,csdnWriter,now:()=>10},
+  );
+  assert.equal(catalog.refresh(),true);
+
+  const install=(goalId,authId,rules)=>{
+    assert.ok(auth.installOwnerAuthorization({id:authId,goalId,goalRevision:1,revision:1,validFrom:0,validUntil:10000,revokedAt:null,rules}));
+  };
+
+  // 1. goal.compute + browser.read targeting 2nd profile `work` / `https://docs.example.com`.
+  kernel.createGoal({id:'g-work-br',kind:'once',title:'work browser combo',objective:'read work docs',acceptance:['ok'],constraints:[],authorizationRef:'auth-work-br',triggerSpec:null});
+  install('g-work-br','auth-work-br',[{id:'r-br',capability:'browser.read',target:'https://docs.example.com',targetMatch:'origin',maxRisk:'low',mode:'automatic'}]);
+  const r1=kernel.trigger('g-work-br','once',[{key:'t1',objective:'read and summarize',acceptance:['ok'],capabilities:['goal.compute','browser.read'],dependsOn:[],effectRisk:'read_only',maxAttempts:2}],1);
+  const t1=port.listTasks(r1.id)[0];
+  assert.equal(catalog.ensureWorker(r1.id,t1.id),true);
+  const e1=catalog.eligibleWorkers(r1.id,t1.id);
+  assert.equal(e1.length,1);
+  const w1=port.workers().find(w=>w.registration.id===e1[0].id).registration;
+  assert.equal(w1.lifecycle,'temporary');
+  assert.deepEqual(w1.capabilities.bindings.mcp.map(m=>m.id),['browser-profile:work']);
+  assert.deepEqual(w1.capabilities.bindings.skills.map(s=>s.id),['goal-compute']);
+  assert.deepEqual(w1.resourceLocks??[],[]);
+  const c1=port.claim(t1.id,10,10000,e1);
+  assert.ok(c1);
+  assert.equal(c1.worker.id,w1.id);
+
+  // 2. goal.compute + email.read targeting 2nd mailbox `email:b`.
+  kernel.createGoal({id:'g-mail-b',kind:'once',title:'email b combo',objective:'read mailbox b',acceptance:['ok'],constraints:[],authorizationRef:'auth-mail-b',triggerSpec:null});
+  install('g-mail-b','auth-mail-b',[{id:'r-mail',capability:'email.read',target:'mailbox:b:INBOX',maxRisk:'medium',mode:'automatic'}]);
+  const r2=kernel.trigger('g-mail-b','once',[{key:'t2',objective:'read and summarize inbox b',acceptance:['ok'],capabilities:['goal.compute','email.read'],dependsOn:[],effectRisk:'read_only',maxAttempts:2}],1);
+  const t2=port.listTasks(r2.id)[0];
+  assert.equal(catalog.ensureWorker(r2.id,t2.id),true);
+  const e2=catalog.eligibleWorkers(r2.id,t2.id);
+  assert.equal(e2.length,1);
+  const w2=port.workers().find(w=>w.registration.id===e2[0].id).registration;
+  assert.equal(w2.lifecycle,'temporary');
+  assert.deepEqual(w2.capabilities.bindings.mcp.map(m=>m.id),['email:b']);
+  assert.deepEqual(w2.capabilities.bindings.skills.map(s=>s.id),['goal-compute']);
+  assert.deepEqual(w2.resourceLocks??[],[]);
+  const c2=port.claim(t2.id,10,10000,e2);
+  assert.ok(c2);
+  assert.equal(c2.worker.id,w2.id);
+
+  // 3. browser.read + csdn.save_draft targeting 2nd profile `work` + 2nd CSDN account `other_acct`.
+  kernel.createGoal({id:'g-csdn-2',kind:'once',title:'work csdn combo',objective:'draft on other_acct',acceptance:['ok'],constraints:[],authorizationRef:'auth-csdn-2',triggerSpec:null});
+  install('g-csdn-2','auth-csdn-2',[
+    {id:'r-br2',capability:'browser.read',target:'https://docs.example.com',targetMatch:'origin',maxRisk:'low',mode:'automatic'},
+    {id:'r-csdn2',capability:'csdn.save_draft',target:'csdn:other_acct',maxRisk:'medium',mode:'automatic'},
+  ]);
+  const r3=kernel.trigger('g-csdn-2','once',[{key:'t3',objective:'read docs and save draft',acceptance:['ok'],capabilities:['browser.read','csdn.save_draft'],dependsOn:[],effectRisk:'possible_write',maxAttempts:2}],1);
+  const t3=port.listTasks(r3.id)[0];
+  assert.equal(catalog.ensureWorker(r3.id,t3.id),true);
+  const e3=catalog.eligibleWorkers(r3.id,t3.id);
+  assert.equal(e3.length,1);
+  const w3=port.workers().find(w=>w.registration.id===e3[0].id).registration;
+  assert.equal(w3.lifecycle,'temporary');
+  assert.deepEqual(w3.capabilities.bindings.mcp.map(m=>m.id).sort(),['browser-profile:work','csdn-writer:other_acct']);
+  assert.deepEqual(w3.resourceLocks,['browser-write:work','csdn-account:other_acct']);
+  const c3=port.claim(t3.id,10,10000,e3);
+  assert.ok(c3);
+  assert.equal(c3.worker.id,w3.id);
+
+  // 4. Multi-capability blueprint partial authorization does not hide the second authorized blueprint.
+  kernel.createGoal({id:'g-partial',kind:'once',title:'partial combo',objective:'combine partial caps',acceptance:['ok'],constraints:[],authorizationRef:'auth-partial',triggerSpec:null});
+  install('g-partial','auth-partial',[
+    {id:'r-x',capability:'cap.x',target:'combo:x',maxRisk:'low',mode:'automatic'},
+    {id:'r-y',capability:'cap.y',target:'combo:y-allowed',maxRisk:'low',mode:'automatic'},
+  ]);
+  const r4=kernel.trigger('g-partial','once',[{key:'t4',objective:'use cap.x and cap.y',acceptance:['ok'],capabilities:['cap.x','cap.y'],dependsOn:[],effectRisk:'read_only',maxAttempts:2}],1);
+  const t4=port.listTasks(r4.id)[0];
+  assert.equal(catalog.ensureWorker(r4.id,t4.id),true);
+  const e4=catalog.eligibleWorkers(r4.id,t4.id);
+  assert.equal(e4.length,1);
+  const w4=port.workers().find(w=>w.registration.id===e4[0].id).registration;
+  assert.deepEqual(w4.capabilities.bindings.mcp.map(m=>m.id).sort(),['a-combo','b-other']);
+  assert.ok(port.claim(t4.id,10,10000,e4));
 });
