@@ -1,0 +1,166 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {createHash,randomUUID} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import {agyArtifact,agyQualificationPlan,newAgyProtocolProbeVolume,AGY_LOGIN_HOSTS,AGY_CONSUMER_MODEL_HOSTS} from '../dist/wiring/goal-native-agy-qualification.js';
+import {GoalNativeProviderRegistry} from '../dist/wiring/goal-native-provider-registry.js';
+import {reviewedNativeAuthVolume} from '../dist/wiring/goal-native-config.js';
+import {copyVerifiedArchive,prepareAgyContext} from '../scripts/prepare-goal-native-agy.mjs';
+import {agyInitializePassed,agyAuthenticationRequired,agyAuthorizationUrl,agyAuthorizationCode,parseAgyQualificationEvent} from '../dist/adapters/sandbox/goal-agy-qualification-protocol.js';
+import {GoalAgyQualificationController,UNQUALIFIED_AGY_AUTHORITY} from '../dist/wiring/goal-agy-qualification-controller.js';
+import {SqliteGoalAgyQualificationResources} from '../dist/adapters/storage/sqlite-goal-agy-qualification.js';
+import {GoalAcpDockerSandbox} from '../dist/adapters/sandbox/goal-acp-docker-sandbox.js';
+import {encodeRelayFrame,RelayFrameDecoder} from '../dist/adapters/sandbox/goal-acp-relay-frame.js';
+
+const image='a'.repeat(64),account=reviewedNativeAuthVolume('agy','fixture-account','historical-profile');
+const authUrl='https://accounts.google.com/o/oauth2/v2/auth?client_id=synthetic-client&redirect_uri=urn%3Aietf%3Awg%3Aoauth%3A2.0%3Aoob';
+const code='synthetic_code_ONLY';
+const protocol={kind:'protocol',state:'initialize_passed_auth_required'};
+const authPresent={kind:'login_status',state:'local_auth_present'};
+const approved={reviewedImage:i=>i===image,authorizeLogin:async()=>true,reviewAuthorizationUrl:url=>url===authUrl};
+const signal=()=>new AbortController().signal;
+
+test('AGY plan pins official platforms and separates OAuth-only, consumer model and unverified domains; registry stays disabled',()=>{
+  const p=agyQualificationPlan('linux/arm64','fixture-account','historical-profile');
+  assert.equal(p.artifact.sha256,'857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69');
+  assert.equal(agyArtifact('linux/amd64').sha256,'5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a');
+  assert.throws(()=>agyArtifact('darwin/arm64'));
+  assert.throws(()=>agyArtifact('toString'));
+  assert.equal(p.productionReady,false);assert.equal(p.login.actualLoginAllowed,false);
+  assert.deepEqual(p.candidateVolume,account);
+  assert.ok(!AGY_LOGIN_HOSTS.some(h=>AGY_CONSUMER_MODEL_HOSTS.includes(h)||h.includes('*')||h==='storage.googleapis.com'));
+  assert.equal(newAgyProtocolProbeVolume().providerId,'agy-qualification-probe');
+  assert.notDeepEqual(newAgyProtocolProbeVolume(),account);
+  const registry=new GoalNativeProviderRegistry({KITH_GOAL_NATIVE_AGY_IMAGE_ID:image});
+  assert.equal(registry.adapter('agy').adapter,'qualification_required');
+  assert.equal(registry.profile({kind:'acp',id:'fixture-account',acp:{preset:'agy',profileId:'historical-profile'}}),null);
+});
+test('offline archive copy checks the exact bytes, no overwrite, symlink or spoofed pinned archive',async t=>{
+  const dir=fs.mkdtempSync(join(tmpdir(),'agy-offline-fixture-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const input=join(dir,'synthetic.bin'),out=join(dir,'out'),bad=join(dir,'bad');
+  fs.writeFileSync(input,'synthetic only');
+  const digest=createHash('sha256').update('synthetic only').digest('hex');
+  assert.equal(await copyVerifiedArchive(input,out,digest),14);
+  assert.equal(fs.readFileSync(out,'utf8'),'synthetic only');
+  await assert.rejects(copyVerifiedArchive(input,out,digest));
+  assert.equal(fs.readFileSync(out,'utf8'),'synthetic only');
+  await assert.rejects(copyVerifiedArchive(input,bad,'f'.repeat(64)),/integrity mismatch/);
+  assert.equal(fs.existsSync(bad),false);
+  const link=join(dir,'link');fs.symlinkSync(input,link);
+  await assert.rejects(copyVerifiedArchive(link,bad,digest));assert.equal(fs.existsSync(bad),false);
+  await assert.rejects(copyVerifiedArchive(input,bad,digest,3));
+  const context=join(dir,'new-context');
+  await assert.rejects(prepareAgyContext({archive:input,destination:context,platform:'linux/arm64',baseImageId:image}),/integrity mismatch/);
+  assert.equal(fs.existsSync(context),false,'failed official check cannot leave a build-ready directory');
+});
+test('strict protocol evidence and authorization URL/code framing do not prove readiness or pass arbitrary inputs',()=>{
+  const init={jsonrpc:'2.0',id:1,result:{protocolVersion:1,agentInfo:{name:'Antigravity ACP Server',version:'1.6.2'},
+    agentCapabilities:{mcpCapabilities:{http:true}},authMethods:[{id:'oauth-personal'}]}};
+  assert.ok(agyInitializePassed(init));
+  assert.equal(agyInitializePassed({...init,result:{...init.result,agentInfo:{...init.result.agentInfo,version:'unreviewed'}}}),false);
+  assert.ok(agyAuthenticationRequired({jsonrpc:'2.0',id:2,error:{code:-32000}}));
+  assert.equal(agyAuthenticationRequired({jsonrpc:'2.0',id:2,result:{sessionId:'not-expected'},error:{code:-32000}}),false);
+  assert.equal(agyAuthorizationUrl(authUrl),authUrl);
+  assert.equal(agyAuthorizationUrl(authUrl+'&redirect_uri=https%3A%2F%2Fevil.invalid'),null);
+  assert.equal(agyAuthorizationUrl('https://accounts.google.com.evil.invalid/o/oauth2/v2/auth?client_id=x&redirect_uri=y'),null);
+  assert.equal(agyAuthorizationCode('synthetic_code\nrun'),null);
+  assert.equal(agyAuthorizationCode(code),code);
+  assert.deepEqual(parseAgyQualificationEvent(JSON.stringify(protocol)),protocol);
+  assert.equal(parseAgyQualificationEvent('{"kind":"protocol","state":"ready"}'),null);
+  assert.equal(parseAgyQualificationEvent('{"kind":"login_status","state":"local_auth_present","token":"SECRET"}'),null);
+});
+
+function fakeCli(events){
+  const state={exists:false,mode:null,created:0,attached:0,ownerChecks:0,removeAllowed:true,codeSent:null,commands:0};
+  let output;
+  const emit=event=>output.enqueue(encodeRelayFrame({kind:1,id:0,body:Buffer.from(JSON.stringify(event)+'\n')}));
+  const cli={
+    daemon:async()=> 'fixture-daemon',checkImage:async()=>{},checkAuthVolume:async()=>{},
+    create:async(name,resource,img,attempt,volume,mode)=>{
+      state.mode=mode;state.volume=structuredClone(volume);state.created++;state.exists=true;
+      state.identity={name,resource,img,attempt};state.containerId=createHash('sha256').update('fixture-container:'+state.created).digest('hex');return state.containerId;
+    },
+    find:async()=>state.exists?state.containerId:null,
+    owned:async(id,resource,attempt,img,name,volume)=>{
+      state.ownerChecks++;
+      return id===state.containerId&&state.exists&&JSON.stringify({name,resource,img,attempt})===JSON.stringify(state.identity)&&JSON.stringify(volume)===JSON.stringify(state.volume);
+    },
+    absent:async()=>!state.exists,
+    command:async()=>{state.commands++;if(state.removeAllowed)state.exists=false;return '';},
+    attach:(_id,stop)=>{
+      state.attached++;
+      const reader=new ReadableStream({start(c){output=c;for(const event of events)emit(event);}});
+      const parser=new RelayFrameDecoder();
+      const writer=new WritableStream({write(bytes){
+        for(const f of parser.push(bytes)){
+          assert.equal(f.kind,1);const input=JSON.parse(f.body.toString());assert.equal(input.kind,'authorization_code');
+          state.codeSent=input.code;emit(authPresent);
+        }
+      }});
+      return {readable:reader,writable:writer,exited:new Promise(()=>{}),cwd:'/work',mcpServers:[],authMethod:'',diagnostic:()=>'',stop:async()=>{await stop();try{output.close();}catch{}}};
+    },
+  };
+  return {cli,state};
+}
+const active=a=>a.taskId==='qualification:'+a.id&&a.leaseToken===a.id;
+function controller(t,events,authority=approved,file=':memory:'){
+  const db=new DatabaseSync(file),resources=new SqliteGoalAgyQualificationResources(db,active),{cli,state}=fakeCli(events);
+  t.after(()=>{try{db.close();}catch{}});
+  return {db,resources,cli,state,controller:new GoalAgyQualificationController({cli,resources,authority})};
+}
+test('real controller authority is closed; synthetic protocol probe is network/model-free and uses a distinct volume',async t=>{
+  const f=controller(t,[protocol],UNQUALIFIED_AGY_AUTHORITY);
+  let result=await f.controller.run({stage:'login',imageId:image,volume:account,signal:signal(),ownerCode:async()=>code});
+  assert.equal(result.reason,'unreviewed_image');assert.equal(f.state.created,0);
+  const qualified=new GoalAgyQualificationController({cli:f.cli,resources:f.resources,authority:approved});
+  result=await qualified.run({stage:'selftest',imageId:image,volume:account,signal:signal()});
+  assert.equal(result.reason,'unreviewed_image');assert.equal(f.state.created,0,'account volume cannot be mounted for protocol probe');
+  const volume=newAgyProtocolProbeVolume();
+  result=await qualified.run({stage:'selftest',imageId:image,volume,signal:signal()});
+  assert.equal(result.observation,'protocol_preflight_passed_auth_required');assert.equal(result.stopped,'confirmed');assert.equal(result.productionReady,false);
+  assert.equal(f.state.mode,'selftest');assert.deepEqual(f.state.volume,volume);assert.equal(f.state.codeSent,null);
+  assert.equal(f.resources.outstanding().length,0);
+});
+test('synthetic owner decision and reviewed client/redirect are required, single paste never becomes execution readiness',async t=>{
+  const f=controller(t,[{kind:'authorization_url',url:authUrl}],{...approved,authorizeLogin:async()=>false});
+  let asks=0;
+  const request={stage:'login',imageId:image,volume:account,signal:signal(),ownerCode:async url=>{asks++;assert.equal(url,authUrl);return code;}};
+  let result=await f.controller.run(request);
+  assert.equal(result.reason,'owner_authorization_required');assert.equal(f.state.created,0);assert.equal(asks,0);
+  const rejected=new GoalAgyQualificationController({cli:f.cli,resources:f.resources,authority:{...approved,reviewAuthorizationUrl:()=>false}});
+  result=await rejected.run(request);
+  assert.equal(result.observation,'none');assert.equal(result.stopped,'confirmed');assert.equal(asks,0);
+  const accepted=new GoalAgyQualificationController({cli:f.cli,resources:f.resources,authority:approved});
+  result=await accepted.run(request);
+  assert.equal(result.observation,'local_auth_present');assert.equal(result.productionReady,false);assert.equal(result.stopped,'confirmed');
+  assert.equal(asks,1);assert.equal(f.state.codeSent,code);assert.equal(f.state.mode,'login');
+  assert.equal(f.resources.outstanding().length,0);
+});
+test('qualification SQLite lease survives unverified stop/reopen and blocks a second same-volume launch',async t=>{
+  const dir=fs.mkdtempSync(join(tmpdir(),'agy-qualification-lease-')),file=join(dir,'state.sqlite');
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const f=controller(t,[authPresent],approved,file);
+  f.state.removeAllowed=false;
+  const req={stage:'login',imageId:image,volume:account,signal:signal(),ownerCode:async()=>code};
+  let result=await f.controller.run(req);
+  assert.equal(result.stopped,'unverified');assert.equal(result.observation,'none');assert.equal(result.productionReady,false);
+  assert.equal(f.resources.outstanding().length,1);assert.equal(f.resources.outstanding()[0].startAdmitted,true);
+  const db=new DatabaseSync(file),reopened=new SqliteGoalAgyQualificationResources(db,active);
+  try{
+    const next=new GoalAgyQualificationController({cli:f.cli,resources:reopened,authority:approved});
+    result=await next.run(req);
+    assert.equal(result.observation,'none');assert.equal(f.state.created,1,'lease prevents another credential-backed setup container');
+    assert.equal(reopened.recoveryCandidates().length,0,'the original host is still alive');
+    // The first synthetic controller is no longer running. Independently verify physical stop.
+    f.state.removeAllowed=true;
+    const sandbox=new GoalAcpDockerSandbox(reopened,f.cli);
+    assert.ok(await sandbox.reclaim(reopened.outstanding()[0]));
+    assert.equal(reopened.outstanding().length,0);
+    result=await next.run(req);
+    assert.equal(result.observation,'local_auth_present');assert.equal(result.stopped,'confirmed');
+    assert.equal(result.productionReady,false);
+  }finally{db.close();}
+});
