@@ -57,3 +57,29 @@ test('automatic Skill evaluator uses paired fixed cases, no tools and measured i
   const result=await evaluator.evaluate({id:'skill',version:'1',content:'Return 42',fixtures:Array.from({length:5},(_,i)=>({id:'fixture'+i,prompt:'compute',expected:'42'}))},'model-harness',AbortSignal.timeout(1000));
   assert.equal(calls,10);assert.equal(stops,10);assert.equal(result.trials.length,5);assert.equal(decideGoalSkill(result,'candidate'),'promote');
 });
+
+test('Skill redundancy is profile scoped; model upgrade or MCP dependency change triggers only affected profile',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const s=new SqliteGoalSkills(db,decideGoalSkill);
+  const manifest={id:'procedure',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]};
+  s.register(manifest,1,true);
+  assert.equal(s.usable('procedure','v1','strong'),true);
+  const redundant=evalCase({baselineTokens:100,skillTokens:200,baselineMs:100,skillMs:200});
+  assert.equal(s.applyProfileEvaluation('procedure','v1','strong',0,redundant),true);
+  assert.equal(s.profile('procedure','v1','strong').decision,'retire');
+  assert.equal(s.usable('procedure','v1','strong'),false);
+  assert.equal(s.usable('procedure','v1','weak'),true);
+  assert.equal(s.get('procedure','v1').state,'active');
+  assert.equal(s.applyProfileEvaluation('procedure','v1','weak',0,{...evalCase(),fingerprint:'weak-model-different'}),true);
+  assert.equal(s.usable('procedure','v1','weak'),true);
+  assert.deepEqual(s.profileReviewReasons('procedure','v1','weak','weak-model-different',200),[]);
+  assert.deepEqual(s.profileReviewReasons('procedure','v1','strong','changed-mcp',200),['profile_dependencies_or_harness_changed']);
+  assert.equal(s.deferProfile('procedure','v1','strong',1,'changed-mcp',200),true);
+  assert.equal(s.usable('procedure','v1','strong'),false,'unavailable measurement cannot restore retired binding');
+  assert.deepEqual(s.profileReviewReasons('procedure','v1','strong','changed-mcp',300),[]);
+  const candidate={...manifest,id:'new'};
+  s.register(candidate,1,false);
+  assert.equal(s.usable('new','v1','weak'),false);
+  assert.equal(s.applyProfileEvaluation('new','v1','weak',0,evalCase({baselineAccepted:false,skillAccepted:true})),true);
+  assert.equal(s.usable('new','v1','weak'),true);assert.equal(s.usable('new','v1','strong'),false);
+});

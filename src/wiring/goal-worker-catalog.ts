@@ -27,6 +27,7 @@ export interface GoalWorkerCatalogOptions{
 const compute:ReviewedGoalBlueprint={id:'goal-compute',title:'综合执行',role:'分析与合成',readOnly:true,bindings:{skills:[{id:'goal-compute',version:'v1'}],mcp:[]},
   catalog:{skills:[{id:'goal-compute',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]}],mcp:[]},tools:[],procedures:'Use only supplied facts. Separate observations and verified results.'};
 export const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export const skillProfileKey=(pin?:ModelPin,kind?:GoalExecutionKind,imageId?:string)=>fingerprint([pin?.connectionId,pin?.version,pin?.model,kind??'api',imageId??null]);
 export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:SqliteGoalKernel;kernel:GoalKernel;skills:SqliteGoalSkills;pool:GoalSkillPool;browserReader:GoalBrowserReader;now:()=>number}){
   const {port,kernel,skills,pool,browserReader,now}=d;
   let current:readonly ReviewedGoalBlueprint[]=[];
@@ -44,7 +45,7 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       for(const e of entries)skills.register(e.manifest,now(),e.reviewed);
       const mcp=o.mcpPool?.()??[];
       const services:ReviewedGoalBlueprint[]=mcp.map(e=>({id:'mcp:'+e.manifest.id,title:e.manifest.id,role:'已核实 MCP 服务',readOnly:!e.tools.some(t=>!!t.verifyEffect),bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.manifest.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
-      const standalone:ReviewedGoalBlueprint[]=entries.filter(e=>e.manifest.provides.length&&skills.get(e.manifest.id,e.manifest.version)?.state==='active').flatMap(e=>{
+      const standalone:ReviewedGoalBlueprint[]=entries.filter(e=>e.manifest.provides.length&&skills.usable(e.manifest.id,e.manifest.version,skillProfileKey(config.pin,config.executionKind,config.executionImageId))).flatMap(e=>{
         const deps=mcp.filter(m=>e.manifest.requiresMcp.some(d=>d.serviceId===m.manifest.id));
         if(e.manifest.requiresMcp.some(d=>!deps.some(m=>m.manifest.id===d.serviceId&&m.manifest.tools.some(t=>t.name===d.tool))))return [];
         if(!deps.length&&e.manifest.provides.some(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.')))return [];

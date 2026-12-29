@@ -35,7 +35,7 @@ import {GoalMainChat} from '../runtime/goal-main-chat.js';
 import {SqliteGoalEvidence} from '../adapters/storage/sqlite-goal-evidence.js';
 import {reduceGoalTask} from '../domain/goals/task-state-machine.js';
 import {materializeWorkerCapabilities} from '../domain/goals/worker-capabilities.js';
-import {createGoalWorkerCatalog,fingerprint,type ReviewedGoalBlueprint} from './goal-worker-catalog.js';
+import {createGoalWorkerCatalog,fingerprint,skillProfileKey,type ReviewedGoalBlueprint} from './goal-worker-catalog.js';
 import {GoalKernel} from '../runtime/goal-kernel.js';
 import {GoalAuthorityService} from '../runtime/goal-authority-service.js';
 import {GoalRuntimeScheduler} from '../runtime/goal-runtime-scheduler.js';
@@ -134,12 +134,16 @@ export function createGoalRuntimeHost(o:Options){
     }
     async function evaluateSkill(){
       const config=modelConfig();
-      for(const e of pool.scan().filter(e=>e.fixtures.length>=5&&e.manifest.requiresMcp.length===0)){
-        const v=skills.get(e.manifest.id,e.manifest.version),key=fingerprint([config.pin,config.executionImageId,e.fixtures,harnessVersion]);
-        if(!v||!skills.reviewReasons(e.manifest.id,e.manifest.version,key,now()).length)continue;
+      const profile=skillProfileKey(config.pin,config.executionKind,config.executionImageId);
+      const mcp=o.mcpPool?.()??[];
+      for(const e of pool.scan().filter(e=>e.fixtures.length>=5)){
+        const deps=e.manifest.requiresMcp.map(dep=>mcp.find(m=>m.manifest.id===dep.serviceId&&m.manifest.health==='available'&&m.manifest.tools.some(t=>t.name===dep.tool))?.manifest);
+        if(deps.some(d=>!d))continue;
+        const key=fingerprint([profile,e.fixtures,harnessVersion,deps]),review=skills.profile(e.manifest.id,e.manifest.version,profile);
+        if(!skills.profileReviewReasons(e.manifest.id,e.manifest.version,profile,key,now()).length)continue;
         try{const evaluation=await new GoalSkillEvaluator(()=>openAux('evaluator'),now).evaluate({id:e.manifest.id,version:e.manifest.version,content:e.content,fixtures:e.fixtures},key,AbortSignal.any([evaluationAbort.signal,AbortSignal.timeout(120000)]));
-        skills.applyEvaluation(e.manifest.id,e.manifest.version,v.revision,evaluation);
-        }catch{if(!evaluationAbort.signal.aborted)skills.deferEvaluation(e.manifest.id,e.manifest.version,v.revision,key,now());}
+          skills.applyProfileEvaluation(e.manifest.id,e.manifest.version,profile,review?.revision??0,evaluation);
+        }catch{if(!evaluationAbort.signal.aborted)skills.deferProfile(e.manifest.id,e.manifest.version,profile,review?.revision??0,key,now());}
         refresh();return;
       }
     }
@@ -235,7 +239,7 @@ export function createGoalRuntimeHost(o:Options){
       },verified:(input,accepted)=>{
         if(!input.attempt||!input.task)return;
         const worker=port.workerVersion(input.attempt.workerId,input.attempt.workerRevision);
-        for(const binding of worker?.capabilities.bindings.skills??[])skills.recordOutcome(binding.id,binding.version,input.attempt.id,accepted,fingerprint(input.task.capabilities),fingerprint([worker?.modelPin,worker?.executionImageId,worker?.revision]),now());
+        for(const binding of worker?.capabilities.bindings.skills??[])skills.recordOutcome(binding.id,binding.version,input.attempt.id,accepted,fingerprint(input.task.capabilities),skillProfileKey(worker?.modelPin,worker?.executionKind,worker?.executionImageId),now());
       },fenceDeadOwners:()=>{sweep();
         if(now()>=refreshAt){refreshAt=now()+10000;refresh();}
         for(const a of resources.deadRunning())port.interrupt(a.id,a.leaseToken,now());},ensureWorker,stopped:()=>port.isStopped(),now,intervalMs:o.intervalMs,onError:o.onError});

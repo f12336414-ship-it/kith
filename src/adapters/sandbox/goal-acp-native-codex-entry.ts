@@ -10,7 +10,7 @@ const mode=process.env.KITH_NATIVE_MODE??'worker';
 const env={PATH:'/usr/local/bin:/usr/bin:/bin',HOME:'/home/kith',CODEX_HOME:home,XDG_RUNTIME_DIR:'/home/kith/runtime',CODEX_PATH:codex,
   NO_BROWSER:'1',INITIAL_AGENT_MODE:'permission-profile:kith_native',HTTPS_PROXY:'http://127.0.0.1:18766',HTTP_PROXY:'http://127.0.0.1:18766',ALL_PROXY:'http://127.0.0.1:18766',NO_PROXY:'127.0.0.1,localhost',LC_ALL:'C'};
 let child:ReturnType<typeof spawn>|undefined,proxy:Awaited<ReturnType<typeof startGoalGuestProxy>>|undefined,http:Awaited<ReturnType<typeof startGoalGuestHttp>>|undefined,closed=false;
-let ready:()=>void;
+let ready:()=>void,syntheticDiagnostic='';
 const started=new Promise<void>(r=>{ready=r;});
 const finish=()=>{
   if(closed)return;
@@ -25,7 +25,9 @@ const relay=startGoalAcpGuestRelay(Readable.toWeb(process.stdin) as ReadableStre
 },finish);
 function failureReason(e:unknown){
   const err=e as {stderr?:string;message?:string;code?:number|string};
-  const text=String(err.stderr??err.message??'');
+  const text=String(err.stderr||err.message||'');
+  if(mode==='selftest')syntheticDiagnostic=text.replace(/[\x00-\x1f\x7f]+/g,' ').slice(0,320);
+  if(/app-server socket directory/i.test(text))return 'inner_daemon_directory_unavailable';
   if(/operation not permitted|permission denied|not allowed|namespace.*denied/i.test(text))return 'inner_sandbox_os_denied';
   if(/bubblewrap|bwrap/i.test(text)&&/not found|no such file|missing/i.test(text))return 'inner_sandbox_binary_missing';
   if(/config|permission profile|unknown field|invalid value/i.test(text))return 'inner_permission_configuration_rejected';
@@ -58,7 +60,7 @@ try{
   proxy=await startGoalGuestProxy(relay);
   // Before a model prompt or user authentication, prove this host can enforce the inner credential deny-read boundary.
   const verdict=await verifyInnerSandbox(),isolated=verdict==='ready';
-  if(mode==='selftest')await relay.sendAcp(Buffer.from(isolated?'native_sandbox_ready\n':'native_sandbox_reason='+verdict+'\nnative_sandbox_unavailable\n'));
+  if(mode==='selftest')await relay.sendAcp(Buffer.from(isolated?'native_sandbox_ready\n':'native_sandbox_reason='+verdict+'\nnative_sandbox_diagnostic='+syntheticDiagnostic+'\nnative_sandbox_unavailable\n'));
   else if(!isolated)throw Error('Native credential isolation unverified');
   else if(mode==='login'){
     child=spawn(codex,['login','--device-auth'],{cwd:'/work',env,stdio:['pipe','pipe','pipe']});
