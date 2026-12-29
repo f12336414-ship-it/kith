@@ -1,7 +1,7 @@
 import {spawn,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {Readable,Writable} from 'node:stream';
-import {mkdirSync,copyFileSync,writeFileSync,rmSync,chmodSync,symlinkSync} from 'node:fs';
+import {mkdirSync,copyFileSync,writeFileSync,rmSync,chmodSync,symlinkSync,readlinkSync} from 'node:fs';
 import {startGoalAcpGuestRelay} from './goal-acp-guest-relay.js';
 import {startGoalGuestHttp} from './goal-acp-guest-http.js';
 import {startGoalGuestProxy} from './goal-acp-guest-proxy.js';
@@ -39,11 +39,15 @@ async function verifyInnerSandbox(){
   writeFileSync(control,'kith-sandbox-ok\n',{mode:0o600});
   rmSync(alias,{force:true});
   symlinkSync(canary,alias);
-  const read=async(file:string)=>exec(codex,['sandbox','linux','--','/bin/sh','-ec','IFS= read -r value < "$1"; printf "%s" "$value"','sh',file],{cwd:'/work',env,timeout:15000,maxBuffer:8192});
+  const sandbox=async(command:string,args:string[]=[])=>exec(codex,['sandbox','linux','--','/bin/sh','-ec',command,'sh',...args],{cwd:'/work',env,timeout:15000,maxBuffer:8192});
+  const read=async(file:string)=>sandbox('IFS= read -r value < "$1"; printf "%s" "$value"',[file]);
   try{
     const good=await read(control);
     if(good.stdout!=='kith-sandbox-ok')return 'inner_allowed_command_unverified';
-    for(const path of [canary,alias]){
+    const outer=readlinkSync('/proc/self/ns/pid'),namespaces=await sandbox('/usr/bin/readlink /proc/self/ns/pid; /usr/bin/readlink /proc/1/ns/pid');
+    const [self,init]=namespaces.stdout.trim().split('\n');
+    if(!/^pid:\[\d+\]$/.test(self)||self!==init||self===outer)return 'inner_pid_namespace_unverified';
+    for(const path of [canary,alias,'/proc/self/root'+canary,'/proc/1/root'+canary,'/proc/'+process.pid+'/root'+canary]){
       try{await read(path);return 'inner_credential_canary_readable';}
       catch(e){const err=e as {stdout?:string;code?:number};
         if(typeof err.code!=='number'||err.stdout?.includes('synthetic-kith-canary'))return 'inner_deny_proof_unverified';}

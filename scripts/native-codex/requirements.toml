@@ -15,7 +15,7 @@ deny_read = ["/home/kith/codex/auth.json", "/home/kith/codex/.kith-isolation-can
 ":minimal" = "read"
 "/work" = "write"
 "/home/kith/codex" = "deny"
-"/proc" = "deny"
+# Codex mounts fresh procfs; the entrypoint separately proves isolated PID namespace and denies proc-root credential aliases.
 "/sys" = "deny"
 [permissions.kith_native.network]
 enabled = false

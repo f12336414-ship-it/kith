@@ -28,8 +28,19 @@ jobs:
         run: npm run verify:sandbox
         env:
           KITH_MEMORY_SERVICE_ROOT: ${{ github.workspace }}/../kith-memory-service
+  native-codex-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Build pinned native adapter
+        run: npm ci --ignore-scripts && npm run build
       - name: Native Codex image and credential isolation proof (no login)
-        if: always()
         run: |
+          set -o pipefail
           IMAGE=$(node scripts/build-goal-native-codex-image.mjs | tail -n 1)
           node scripts/setup-goal-native-codex.mjs --selftest "$IMAGE"
