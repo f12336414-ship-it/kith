@@ -122,6 +122,20 @@
     <div class="row-actions candidate-form-actions"><button type="button" class="btn" data-close-dialog="new-goal-dialog">取消</button><button type="submit" class="btn btn-primary">提交目标</button></div>
   </form>
 </dialog>
+<dialog id="edit-goal-dialog" class="modal" aria-labelledby="edit-goal-title">
+  <header class="modal-head"><div class="modal-head-text"><h2 id="edit-goal-title">编辑目标</h2><p class="modal-sub">修改调度时间会保留现有授权；修改目标内容或验收标准会生成新版本，涉及外部能力需重新确认授权。</p></div><button type="button" class="icon-btn" data-close-dialog="edit-goal-dialog" data-icon="close" aria-label="关闭"></button></header>
+  <form id="edit-goal" class="work-form-body candidate-new-goal">
+    <div class="field"><label for="edit-goal-title-input">目标标题</label><input id="edit-goal-title-input" name="title" type="text" required maxlength="200"/></div>
+    <div class="field"><label for="edit-goal-objective">目标说明</label><textarea id="edit-goal-objective" name="objective" required rows="5" maxlength="12000"></textarea></div>
+    <div class="field"><label for="edit-goal-acceptance">验收标准（每行一条）</label><textarea id="edit-goal-acceptance" name="acceptance" required rows="3" placeholder="每行一条验收标准"></textarea></div>
+    <div id="edit-goal-schedule-box" class="field-row" hidden>
+      <div class="field"><label for="edit-goal-sched-mode">触发方式</label><select id="edit-goal-sched-mode" name="scheduleMode"><option value="daily">每日固定时间</option><option value="interval">固定间隔</option><option value="manual">仅手动触发</option></select></div>
+      <div id="edit-goal-daily-wrap" class="field"><label for="edit-goal-daily-time">每日时间</label><input id="edit-goal-daily-time" name="dailyTime" type="time"/></div>
+      <div id="edit-goal-interval-wrap" class="field" hidden><label for="edit-goal-interval">间隔（分钟）</label><input id="edit-goal-interval" name="interval" type="number" min="1" max="43200"/></div>
+    </div>
+    <div class="row-actions candidate-form-actions"><button type="button" class="btn" data-close-dialog="edit-goal-dialog">取消</button><button type="submit" class="btn btn-primary">保存修改</button></div>
+  </form>
+</dialog>
 <dialog id="settings-dialog" class="modal modal-lg" aria-labelledby="settings-title">
   <header class="modal-head"><div class="modal-head-text"><h2 id="settings-title">模型与系统设置</h2><p class="modal-sub">模型分配、账号绑定与运行环境</p></div><button type="button" id="btn-close-settings" class="icon-btn" data-close-dialog="settings-dialog" data-icon="close" aria-label="关闭设置"></button></header>
   <div id="settings-feedback" class="notice-bar" hidden role="status" aria-live="polite"></div>

@@ -15,6 +15,7 @@ const authority=target.extend({maxRisk:z.enum(['low','medium','high','critical']
 export const intakeOutput=z.discriminatedUnion('kind',[
   z.strictObject({kind:z.literal('reply'),text:nonempty(12000)}),
   z.strictObject({kind:z.literal('goal'),title:nonempty(200),goalKind:z.enum(['once','recurring']),acceptance:criteria,capabilities,authorizationTargets:z.array(authority).max(16).optional()}),
+  z.strictObject({kind:z.literal('revise_goal'),goalId:nonempty(200),title:nonempty(200).optional(),objective:nonempty(6000).optional(),acceptance:criteria.optional(),capabilities:capabilities.optional(),authorizationTargets:z.array(authority).max(16).optional()}),
 ]);
 export const plannerOutput=z.strictObject({tasks:z.array(z.strictObject({key,objective:nonempty(6000),acceptance:criteria,
   capabilities:z.array(capability).min(1).max(16),dependsOn:z.array(key).max(32),effectRisk:z.enum(['read_only','possible_write']),

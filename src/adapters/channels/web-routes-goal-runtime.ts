@@ -7,7 +7,7 @@ import type {GoalSkillVersion} from '../../contracts/goal-skill-lifecycle.js';
 import type {GoalDiagnosticRecord} from '../../contracts/goal-incident-diagnostics.js';
 import type {GoalIncident} from '../../contracts/goal-incident.js';
 import type {GoalBudgetPolicy,GoalBudgetScope,GoalBudgetUsage} from '../../contracts/goal-budget.js';
-import type {GoalDefinition} from '../../contracts/goal-runtime-types.js';
+import type {GoalDefinition,GoalTriggerSpec} from '../../contracts/goal-runtime-types.js';
 import type {GoalRuntimePort} from '../../contracts/goal-runtime-port.js';
 import type {GoalSchedulingPort} from '../../contracts/goal-scheduling-types.js';
 import type {GoalChatMessage} from '../../contracts/goal-chat-types.js';
@@ -15,7 +15,7 @@ import type {GoalApproval,GoalScopeRequest} from '../../contracts/goal-authority
 import {HttpError,type WebRouteModule} from './web-http.js';
 interface Options{
   port:GoalRuntimePort;store:GoalSchedulingPort;chat?:{submit(id:string,text:string):GoalChatMessage|null;history(n?:number):readonly GoalChatMessage[]};
-  createGoal(g:GoalDefinition):void;requestSchedule?(g:GoalDefinition,revision:number,now:number):boolean;installRoot(root:GoalAuthorization):boolean;
+  createGoal(g:GoalDefinition):void;reviseGoal?(g:GoalDefinition,revision:number):number|null;requestSchedule?(g:GoalDefinition,revision:number,now:number):boolean;installRoot(root:GoalAuthorization):boolean;
   authorization?(id:string):GoalAuthorization|null;
   pendingScopeRequests?():readonly GoalScopeRequest[];resolveScopeRequest?(id:string,revision:number,approved:boolean,now:number,mode?:'automatic'|'notify'|'approve'):boolean;
   pendingApprovals():readonly GoalApproval[];resolveApproval(id:string,key:string,approved:boolean,now:number):boolean;
@@ -140,15 +140,75 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
           if(!accepted)throw new HttpError(409,'自动核实未通过（可能涉及未认证外部写入或触发范围不匹配），请点击「确认并恢复为新版任务」手动确认');
         }else if(goal[2]==='archive'&&d.port.archiveGoal){
           accepted=Number.isSafeInteger(body.revision)&&d.port.archiveGoal(id,Number(body.revision),now);
-        }else if(goal[2]==='revise'&&d.requestSchedule){
+        }else if(goal[2]==='revise'){
           const prior=d.port.getGoal(id);
-          if(!prior||!Number.isSafeInteger(body.revision)||prior.revision!==body.revision||prior.definition.kind!=='recurring')throw new HttpError(409,'目标已变更或不是长期目标');
-          if(prior.definition.triggerSpec?.some(t=>t.kind==='event'||'objective' in t&&t.objective)||(prior.definition.triggerSpec?.filter(t=>t.kind!=='manual').length??0)>1)throw new HttpError(409,'该目标含独立子计划或事件条件，请保留并逐项核实');
-          const interval=Number(body.intervalMinutes);
-          if(!Number.isSafeInteger(interval)||interval<0||interval>43200)throw new HttpError(400,'间隔必须为 0 到 43200 分钟');
-          const triggerSpec=interval===0?[{id:'manual' as const,kind:'manual' as const,overlap:'skip' as const}]:[{id:'manual' as const,kind:'manual' as const,overlap:'skip' as const},{id:'schedule',kind:'interval' as const,startAt:now+interval*60000,intervalMs:interval*60000,overlap:'skip' as const}];
-          accepted=d.requestSchedule({...prior.definition,triggerSpec},Number(body.revision),now);
-          if(accepted)d.port.applySchedules?.(now);
+          if(!prior||!Number.isSafeInteger(body.revision)||prior.revision!==body.revision||!['active','paused'].includes(prior.state))throw new HttpError(409,'目标状态或版本已变化，请刷新后重试');
+          if(prior.definition.id.startsWith('legacy:')&&prior.definition.requiredCapabilities?.includes('capability.unresolved'))throw new HttpError(409,'旧版迁移任务请使用「确认并恢复为新版任务」');
+          let title=prior.definition.title;
+          if(body.title!==undefined){
+            if(typeof body.title!=='string'||!body.title.trim()||body.title.trim().length>200)throw new HttpError(400,'目标标题须为 1 到 200 个字符');
+            title=d.sanitize(body.title.trim());
+          }
+          let objective=prior.definition.objective;
+          if(body.objective!==undefined){
+            if(typeof body.objective!=='string'||!body.objective.trim()||body.objective.trim().length>12000)throw new HttpError(400,'目标内容须为 1 到 12000 个字符');
+            objective=d.sanitize(body.objective.trim());
+          }
+          let acceptance=prior.definition.acceptance;
+          if(body.acceptance!==undefined){
+            if(!Array.isArray(body.acceptance)||body.acceptance.length<1||body.acceptance.length>16)throw new HttpError(400,'验收标准须为 1 到 16 条');
+            const cleaned=body.acceptance.map(x=>typeof x==='string'?d.sanitize(x.trim()):'');
+            if(cleaned.some(x=>!x||x.length>1000)||new Set(cleaned).size!==cleaned.length)throw new HttpError(400,'验收标准须为不重复的非空文本（每条不超过 1000 字）');
+            acceptance=cleaned;
+          }
+          let triggerSpec=prior.definition.triggerSpec;
+          const wantsSchedule=body.intervalMinutes!==undefined||body.schedule!==undefined;
+          if(wantsSchedule){
+            if(prior.definition.kind!=='recurring')throw new HttpError(409,'仅长期目标支持调整调度计划');
+            if(prior.definition.triggerSpec?.some(t=>t.kind==='event'||'objective' in t&&t.objective)||(prior.definition.triggerSpec?.filter(t=>t.kind!=='manual').length??0)>1)throw new HttpError(409,'该目标含独立子计划或事件条件，请保留并逐项核实');
+            const manual:GoalTriggerSpec={id:'manual',kind:'manual',overlap:'skip'};
+            if(body.schedule!==undefined){
+              const sched=body.schedule as {mode?:unknown;intervalMinutes?:unknown;dailyTime?:unknown;timeZone?:unknown};
+              if(!sched||typeof sched!=='object')throw new HttpError(400,'调度参数无效');
+              if(sched.mode==='manual'){
+                triggerSpec=[manual];
+              }else if(sched.mode==='interval'){
+                const interval=Number(sched.intervalMinutes);
+                if(!Number.isSafeInteger(interval)||interval<1||interval>43200)throw new HttpError(400,'间隔必须为 1 到 43200 分钟');
+                triggerSpec=[manual,{id:'schedule',kind:'interval',startAt:now+interval*60000,intervalMs:interval*60000,overlap:'skip'}];
+              }else if(sched.mode==='daily'){
+                const dailyTime=typeof sched.dailyTime==='string'?sched.dailyTime.trim():'';
+                if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(dailyTime))throw new HttpError(400,'每日时间格式须为 HH:mm');
+                const timeZone=typeof sched.timeZone==='string'&&sched.timeZone.trim()?sched.timeZone.trim():Intl.DateTimeFormat().resolvedOptions().timeZone;
+                try{new Intl.DateTimeFormat('en-US',{timeZone});}catch{throw new HttpError(400,'时区格式无效');}
+                triggerSpec=[manual,{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:dailyTime,scheduleTimeZone:timeZone,overlap:'skip'}];
+              }else{
+                throw new HttpError(400,'不支持的调度模式');
+              }
+            }else{
+              const interval=Number(body.intervalMinutes);
+              if(!Number.isSafeInteger(interval)||interval<0||interval>43200)throw new HttpError(400,'间隔必须为 0 到 43200 分钟');
+              triggerSpec=interval===0?[manual]:[manual,{id:'schedule',kind:'interval',startAt:now+interval*60000,intervalMs:interval*60000,overlap:'skip'}];
+            }
+          }
+          const nextDef:GoalDefinition={...prior.definition,title,objective,acceptance,triggerSpec};
+          const contentChanged=title!==prior.definition.title||objective!==prior.definition.objective||JSON.stringify(acceptance)!==JSON.stringify(prior.definition.acceptance);
+          const scheduleChanged=JSON.stringify(nextDef.triggerSpec)!==JSON.stringify(prior.definition.triggerSpec);
+          if(!contentChanged&&!scheduleChanged){
+            ctx.sendJson(200,{accepted:true,revision:prior.revision,unchanged:true,requiresReauthorization:false});
+            return true;
+          }
+          if(!contentChanged&&scheduleChanged&&d.requestSchedule){
+            accepted=d.requestSchedule(nextDef,Number(body.revision),now);
+            if(!accepted)throw new HttpError(409,'目标状态或版本已变化，请刷新后重试');
+            d.port.applySchedules?.(now);
+            ctx.sendJson(200,{accepted:true,revision:d.port.getGoal(id)?.revision??prior.revision+1,requiresReauthorization:false});
+            return true;
+          }
+          const nextRev=d.reviseGoal?d.reviseGoal(nextDef,Number(body.revision)):d.port.reviseGoal(nextDef,Number(body.revision));
+          if(nextRev===null)throw new HttpError(409,'目标状态或版本已变化，请刷新后重试');
+          ctx.sendJson(200,{accepted:true,revision:nextRev,requiresReauthorization:Boolean(nextDef.authorizationRef)});
+          return true;
         }else {
           const prior=d.port.getGoal(id);
           if(goal[2]==='resume'&&prior?.definition.id.startsWith('legacy:')&&prior.definition.requiredCapabilities?.includes('capability.unresolved'))throw new HttpError(409,'请先核实迁移目标的能力和触发条件');

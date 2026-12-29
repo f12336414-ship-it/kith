@@ -1,6 +1,9 @@
 import type {GoalDefinition} from './goal-runtime-types.js';
 export interface GoalChatMessage{id:string;role:'user'|'assistant';text:string;at:number}
-export type GoalChatProposal={kind:'reply';text:string}|{kind:'goal';definition:GoalDefinition};
+export type GoalChatProposal=
+  |{kind:'reply';text:string}
+  |{kind:'goal';definition:GoalDefinition}
+  |{kind:'revise_goal';goalId:string;expectedRevision:number;definition:GoalDefinition;cadenceOnly:boolean};
 export interface GoalChatClaim{requestId:string;messageId:string;text:string;token:string;proposal:GoalChatProposal|null;retryCount?:number}
 export interface GoalChatPort{
   submit(requestId:string,text:string,now:number):GoalChatMessage|null;

@@ -148,6 +148,42 @@ export function latestRunIssue(snapshot, goalId, blockerLabels = {}) {
   return { runId: run.id, paused, blockedVerifications: blockedVerifications.length, pills, details };
 }
 
+/** Extract editable schedule state for a Goal detail modal. */
+export function extractEditableSchedule(g) {
+  const defaultTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (!g || g.kind !== 'recurring') {
+    return { editable: false, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz };
+  }
+  const specs = g.triggerSpec ?? [];
+  const nonManual = specs.filter((t) => t && t.kind !== 'manual');
+  if (specs.some((t) => t && (t.kind === 'event' || t.objective)) || nonManual.length > 1) {
+    return { editable: false, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz };
+  }
+  const first = nonManual[0];
+  if (!first) {
+    return { editable: true, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz };
+  }
+  if (first.kind === 'daily') {
+    return {
+      editable: true,
+      mode: 'daily',
+      dailyTime: String(first.scheduleLocalTime || '09:00'),
+      intervalMinutes: '360',
+      timeZone: String(first.scheduleTimeZone || defaultTz),
+    };
+  }
+  if (first.kind === 'interval' && Number.isFinite(first.intervalMs) && first.intervalMs > 0) {
+    return {
+      editable: true,
+      mode: 'interval',
+      dailyTime: '09:00',
+      intervalMinutes: String(Math.max(1, Math.round(first.intervalMs / 60000))),
+      timeZone: defaultTz,
+    };
+  }
+  return { editable: false, mode: 'manual', dailyTime: '09:00', intervalMinutes: '360', timeZone: defaultTz };
+}
+
 /** Find a newly created non-legacy Goal relative to a prior ID snapshot. */
 export function findAdoptedGoal(goals, existingIds, expectedKind) {
   const created = (goals ?? []).filter((g) => g && !g.legacy && !existingIds.has(g.id));
@@ -438,8 +474,8 @@ export function createTasksController(deps) {
     if (g.state === 'active' || (g.state === 'paused' && !unresolvedLegacy)) {
       actionButtons.push(btn(g.state === 'paused' ? '恢复目标' : '暂停目标', g.state === 'paused' ? 'goal-resume' : 'goal-pause', g.id, g.revision));
     }
-    if (g.kind === 'recurring' && ['active', 'paused'].includes(g.state) && !(g.triggerSpec ?? []).some((t) => t.kind === 'event' || t.objective) && (g.triggerSpec ?? []).filter((t) => t.kind !== 'manual').length <= 1) {
-      actionButtons.push(btn('调整计划', 'goal-revise', g.id, g.revision));
+    if (['active', 'paused'].includes(g.state) && !unresolvedLegacy) {
+      actionButtons.push(`<button type="button" class="btn btn-sm" data-edit-goal="${esc(g.id)}">编辑目标</button>`);
     }
     const reviewStatus = g.legacyReviewStatus;
     const terminalLegacy = TERMINAL_LEGACY_STATES.has(reviewStatus?.originalState ?? '');
@@ -802,7 +838,7 @@ export function createTasksController(deps) {
       return true;
     }
 
-    if (target.closest('[data-action], [data-run-link], [data-new-goal], [data-adopt-legacy], a, summary, select, input, textarea')) {
+    if (target.closest('[data-action], [data-run-link], [data-new-goal], [data-adopt-legacy], [data-edit-goal], a, summary, select, input, textarea')) {
       return false;
     }
 

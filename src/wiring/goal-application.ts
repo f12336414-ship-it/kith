@@ -202,6 +202,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
     store:host.store,
     chat:host.chat,
     createGoal:g=>host.kernel.createGoal(g),
+    reviseGoal:(g,r)=>host.kernel.reviseGoal(g,r),
     requestSchedule:(g,r,n)=>host.kernel.requestSchedule(g,r,n),
     installRoot:r=>host.authority.installOwnerAuthorization(r),
     browserArtifacts:t=>host.browserJournal.listArtifacts(t),

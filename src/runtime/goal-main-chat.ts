@@ -11,6 +11,8 @@ import {validateGoal} from '../domain/goals/goal-plan.js';
 import {createHash} from 'node:crypto';
 interface Options{
   chat:GoalChatPort;port:GoalRuntimePort;model():GoalProviderSession;createGoal(g:GoalDefinition):void;
+  reviseGoal?(g:GoalDefinition,revision:number):number|null;
+  requestSchedule?(g:GoalDefinition,revision:number,now:number):boolean;
   installAuthorization?(root:GoalAuthorization):boolean;readCapabilities?():readonly string[];knownResources?():readonly {capability:string;target:string;label:string;sourceId?:string;email?:string}[];
   recallMemory?(query:string,signal:AbortSignal,beforeAt?:number,afterAt?:number):Promise<readonly {id:string;text:string;basis:string;occurredAt:string;sourceEventIds:readonly string[];source:string}[]>;
   verifications?(runId:string):readonly {subject:'task'|'run';id:string;state:string;reason:string|null}[];
@@ -213,6 +215,7 @@ export class GoalMainChat{
       'You are Kith Main. Decide whether the current owner message is conversation or a delegated objective.',
       'For chat, return strict JSON {"kind":"reply","text":"reply"}.',
       'For requested work, return {"kind":"goal","title":"short","goalKind":"once or recurring","acceptance":["observable criteria"],"capabilities":["exact verified capability"]}.',
+      'To modify an existing active or paused non-legacy goal from the goals summary (title, objective, acceptance, capabilities, or schedule), return {"kind":"revise_goal","goalId":"exact id from goals","title":"optional","objective":"optional","acceptance":["optional"],"capabilities":["optional"]}; omit unchanged fields and never revise legacy:* or completed/archived goals.',
       'Preserve original objective, do not invent permissions, do not claim work already done.',
       'For external operations include optional authorizationTargets:[{capability,target,targetMatch:"exact" or "origin" (read-only site scope),mode:"automatic" or "notify" or "approve",maxRisk:"low" or "medium" or "high" or "critical"}].',
       'Use exact owner-stated resource target, not vague wildcards. This is a proposal, not approval.',
@@ -264,9 +267,63 @@ export class GoalMainChat{
       v=readGoalModelOutput(result.text,intakeOutput);
     }finally{const proof=await model.stop();if(!proof.confirmed)throw Error('Main model stop unverified');}
     if(v.kind==='reply')return {kind:'reply',text:this.d.sanitize(v.text)};
+    const resources=this.d.knownResources?.()??[],sources=resources.filter(r=>r.capability==='email.read'&&r.sourceId&&r.email).map(r=>({id:r.sourceId!,email:r.email!}));
+    if(v.kind==='revise_goal'){
+      const existing=this.d.port.getGoal(v.goalId);
+      if(!existing||existing.definition.id.startsWith('legacy:')||!['active','paused'].includes(existing.state)){
+        return {kind:'reply',text:'未找到可修改的跟进中/暂停目标（历史迁移或已结束任务不支持直接修订）。'};
+      }
+      const parsedSchedule=parseOwnerGoalSchedule(c.text,this.now(),Intl.DateTimeFormat().resolvedOptions().timeZone,sources);
+      if(parsedSchedule.clarificationReason){
+        const msg=parsedSchedule.clarificationReason==='invalid_time'
+          ?'你指定的时间无效，未修改目标。请提供有效的 24 小时制时间（如 20:00 或 晚上8点半）。'
+          :parsedSchedule.clarificationReason==='unsupported_cadence'
+            ?'当前定时触发仅支持按固定间隔或每日固定时间，暂不支持每周/每月等周期，未修改目标。请确认是否改为每日/固定间隔，或仅手动执行。'
+            :'你指定了时间段但未明确具体几点，未修改目标。请补充具体时间（如 20:00 或 晚上8点半）。';
+        return {kind:'reply',text:msg};
+      }
+      const manualSwitch=/(?:改为|改成|换成|仅|只).{0,4}手动/i.test(c.text);
+      let nextTriggers=existing.definition.triggerSpec;
+      if(existing.definition.kind==='recurring'&&(parsedSchedule.triggers.length>1||manualSwitch)){
+        if(existing.definition.triggerSpec?.some(t=>t.kind==='event'||'objective' in t&&t.objective)||(existing.definition.triggerSpec?.filter(t=>t.kind!=='manual').length??0)>1){
+          return {kind:'reply',text:`目标「${this.d.sanitize(existing.definition.title)}」包含独立子计划或事件条件，暂不支持在对话中整体替换触发计划。`};
+        }
+        nextTriggers=manualSwitch?[{id:'manual',kind:'manual',overlap:'skip'}]:parsedSchedule.triggers;
+      }
+      const nextCaps=v.capabilities?[...new Set(v.capabilities)]:existing.definition.requiredCapabilities??[];
+      const nextTitle=v.title?this.d.sanitize(v.title).slice(0,200):existing.definition.title;
+      const nextObjective=v.objective?this.d.sanitize(v.objective):existing.definition.objective;
+      const nextAcceptance=v.acceptance?v.acceptance.map(x=>this.d.sanitize(x)):existing.definition.acceptance;
+      const nextProposals:readonly GoalAuthorizationRule[]=v.authorizationTargets
+        ?v.authorizationTargets.filter(r=>nextCaps.includes(r.capability)&&r.capability!=='capability.unresolved').map((r,i)=>({id:'rule-'+i,capability:r.capability,target:r.target,targetMatch:r.targetMatch==='origin'?'origin':'exact',maxRisk:r.maxRisk,mode:r.maxRisk==='critical'?'approve':r.mode}))
+        :existing.definition.authorizationProposal??[];
+      const needsAuth=nextCaps.some(x=>x!=='goal.compute'&&!x.startsWith('goal.compute.'));
+      const nextAuthRef=needsAuth?(existing.definition.authorizationRef??'authorization:'+existing.definition.id):null;
+      const nextDef:GoalDefinition={
+        ...existing.definition,
+        title:nextTitle,
+        objective:nextObjective,
+        acceptance:nextAcceptance,
+        requiredCapabilities:nextCaps,
+        authorizationProposal:nextProposals,
+        authorizationRef:nextAuthRef,
+        triggerSpec:nextTriggers,
+      };
+      const contentSame=nextTitle===existing.definition.title
+        &&nextObjective===existing.definition.objective
+        &&JSON.stringify(nextAcceptance)===JSON.stringify(existing.definition.acceptance)
+        &&JSON.stringify(nextCaps)===JSON.stringify(existing.definition.requiredCapabilities??[])
+        &&JSON.stringify(nextProposals)===JSON.stringify(existing.definition.authorizationProposal??[])
+        &&nextAuthRef===existing.definition.authorizationRef;
+      const scheduleSame=JSON.stringify(nextTriggers)===JSON.stringify(existing.definition.triggerSpec);
+      if(contentSame&&scheduleSame){
+        return {kind:'reply',text:'未识别到具体的目标修改内容，请说明想调整的标题、内容、验收标准或触发时间。'};
+      }
+      validateGoal(nextDef);
+      return {kind:'revise_goal',goalId:existing.definition.id,expectedRevision:existing.revision,definition:nextDef,cadenceOnly:contentSame&&!scheduleSame};
+    }
     const caps=[...new Set(v.capabilities)];
     const id='owner:'+createHash('sha256').update(c.requestId).digest('hex');
-    const resources=this.d.knownResources?.()??[],sources=resources.filter(r=>r.capability==='email.read'&&r.sourceId&&r.email).map(r=>({id:r.sourceId!,email:r.email!}));
     const parsedSchedule=parseOwnerGoalSchedule(c.text,this.now(),Intl.DateTimeFormat().resolvedOptions().timeZone,sources);
     if(parsedSchedule.clarificationReason){
       const msg=parsedSchedule.clarificationReason==='invalid_time'
@@ -317,6 +374,32 @@ export class GoalMainChat{
       proposalSaved=true;
       if(this.stopController.signal.aborted)return;
       if(proposal.kind==='reply'){this.d.chat.finish(c,proposal.text,null,this.now());return;}
+      if(proposal.kind==='revise_goal'){
+        if(proposal.cadenceOnly&&this.d.requestSchedule){
+          const ok=this.d.requestSchedule(proposal.definition,proposal.expectedRevision,this.now());
+          if(!ok){
+            this.d.chat.finish(c,'目标状态或版本已变化，未能应用调度修改，请刷新后重试。',proposal.goalId,this.now());
+            return;
+          }
+          this.d.port.applySchedules?.(this.now());
+          this.d.chat.finish(c,'已更新目标调度计划：'+proposal.definition.title+'（原有授权已自动保留）。',proposal.goalId,this.now());
+          return;
+        }
+        const newRev=this.d.reviseGoal
+          ?this.d.reviseGoal(proposal.definition,proposal.expectedRevision)
+          :this.d.port.reviseGoal(proposal.definition,proposal.expectedRevision);
+        if(newRev===null){
+          this.d.chat.finish(c,'目标状态或版本已变化，未能保存修改，请刷新后重试。',proposal.goalId,this.now());
+          return;
+        }
+        this.d.chat.finish(
+          c,
+          `已修订目标「${proposal.definition.title}」（v${newRev}）${proposal.definition.authorizationRef?'；涉及外部能力，请在「Task 任务」中重新确认授权。':'。'}`,
+          proposal.goalId,
+          this.now(),
+        );
+        return;
+      }
       const goal=proposal.definition;
       const existing=this.d.port.getGoal(goal.id);
       if(!existing){

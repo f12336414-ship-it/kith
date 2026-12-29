@@ -267,3 +267,97 @@ test('GoalMainChat asks for confirmation instead of creating an overlapping recu
   assert.equal(created, 1);
   assert.ok(allowed.reply.includes('已登记目标：CSDN 每日发帖'));
 });
+
+test('GoalMainChat revise_goal handles cadence-only edits, content edits, and rejects legacy/archived goals', async () => {
+  const existing = [
+    {
+      id: 'owner:csdn-post',
+      revision: 1,
+      state: 'active',
+      definition: {
+        id: 'owner:csdn-post',
+        kind: 'recurring',
+        title: 'CSDN 每日发帖',
+        objective: '每天发帖',
+        acceptance: ['每天发布 1 篇'],
+        constraints: [],
+        authorizationRef: 'auth:csdn-post',
+        requiredCapabilities: ['goal.compute', 'csdn.publish'],
+        authorizationProposal: [{ id: 'r1', capability: 'csdn.publish', target: 'csdn:m0_59392335', targetMatch: 'exact', maxRisk: 'high', mode: 'automatic' }],
+        triggerSpec: [
+          { id: 'manual', kind: 'manual', overlap: 'skip' },
+          { id: 'schedule', kind: 'daily', startAt: 1000, scheduleLocalTime: '09:00', scheduleTimeZone: 'Asia/Shanghai', overlap: 'skip' },
+        ],
+      },
+    },
+    {
+      id: 'legacy:old-csdn',
+      revision: 1,
+      state: 'paused',
+      definition: {
+        id: 'legacy:old-csdn',
+        kind: 'recurring',
+        title: '旧版 CSDN',
+        objective: 'old',
+        acceptance: ['ok'],
+        constraints: [],
+        authorizationRef: null,
+        requiredCapabilities: ['capability.unresolved'],
+        authorizationProposal: [],
+        triggerSpec: null,
+      },
+    },
+  ];
+
+  const scheduleCalls = [];
+  const reviseCalls = [];
+  let modelReply = null;
+  const chat = makeChatStore();
+  const main = new GoalMainChat({
+    chat,
+    port: {
+      listGoals: () => existing,
+      getGoal: (id) => existing.find((g) => g.id === id) ?? null,
+      listRuns: () => [],
+      applySchedules: () => 1,
+    },
+    requestSchedule: (def, rev) => { scheduleCalls.push({ def, rev }); return true; },
+    reviseGoal: (def, rev) => { reviseCalls.push({ def, rev }); return rev + 1; },
+    model: () => ({
+      prompt: async () => ({ text: JSON.stringify(modelReply), stopReason: 'stop', toolCalls: 0 }),
+      stop: async () => ({ confirmed: true, evidence: 'stopped' }),
+    }),
+    createGoal: () => { throw Error('should not create a new goal'); },
+    knownCapabilities: () => ['goal.compute', 'csdn.publish'],
+    sanitize: (s) => s,
+    now: () => 1_800_000_000_000,
+  });
+
+  // 1. Cadence-only change routes through requestSchedule and preserves authority.
+  modelReply = { kind: 'revise_goal', goalId: 'owner:csdn-post' };
+  const cadenceRes = await main.ask('rev-cadence', '把 CSDN 每日发帖改成每天晚上 20:00', 3000);
+  assert.equal(scheduleCalls.length, 1);
+  assert.equal(reviseCalls.length, 0);
+  assert.equal(scheduleCalls[0].def.triggerSpec[1].scheduleLocalTime, '20:00');
+  assert.ok(cadenceRes.reply.includes('原有授权已自动保留'));
+
+  // 2. Content change routes through reviseGoal and prompts re-authorization.
+  modelReply = {
+    kind: 'revise_goal',
+    goalId: 'owner:csdn-post',
+    objective: '每天围绕 Kith 架构实战发布一篇技术文章',
+    acceptance: ['发布 1 篇原创文章', '附代码依据'],
+  };
+  const contentRes = await main.ask('rev-content', '修改 CSDN 每日发帖目标为聚焦 Kith 架构实战', 3000);
+  assert.equal(reviseCalls.length, 1);
+  assert.equal(reviseCalls[0].def.objective, '每天围绕 Kith 架构实战发布一篇技术文章');
+  assert.deepEqual(reviseCalls[0].def.acceptance, ['发布 1 篇原创文章', '附代码依据']);
+  assert.ok(contentRes.reply.includes('v2'));
+  assert.ok(contentRes.reply.includes('重新确认授权'));
+
+  // 3. Legacy goal rejected cleanly.
+  modelReply = { kind: 'revise_goal', goalId: 'legacy:old-csdn', title: '新标题' };
+  const legacyRes = await main.ask('rev-legacy', '修改旧版 CSDN 标题', 3000);
+  assert.equal(reviseCalls.length, 1);
+  assert.ok(legacyRes.reply.includes('不支持直接修订'));
+});

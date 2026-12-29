@@ -9,6 +9,7 @@ import {
   findAdoptedGoal,
   matchesStateFilter,
   latestRunIssue,
+  extractEditableSchedule,
 } from '../web/goal-app-tasks.js';
 import { GoalLegacyReview } from '../dist/runtime/goal-legacy-review.js';
 import { createGoalRuntimeRoutes } from '../dist/adapters/channels/web-routes-goal-runtime.js';
@@ -268,4 +269,112 @@ test('latestRunIssue surfaces paused and verification-blocked active runs and ig
   assert.deepEqual(issue.pills, ['执行已暂停', '验收未通过']);
   assert.ok(issue.details.some((d) => d.includes('已暂停')));
   assert.ok(issue.details.some((d) => d.includes('独立验收未通过')));
+});
+
+test('extractEditableSchedule and POST /goals/:id/revise handle daily schedule and full content edits', async () => {
+  assert.equal(extractEditableSchedule({ kind: 'once' }).editable, false);
+  assert.deepEqual(
+    extractEditableSchedule({
+      kind: 'recurring',
+      triggerSpec: [{ id: 'manual', kind: 'manual' }, { id: 'schedule', kind: 'daily', scheduleLocalTime: '09:00', scheduleTimeZone: 'Asia/Shanghai' }],
+    }),
+    { editable: true, mode: 'daily', dailyTime: '09:00', intervalMinutes: '360', timeZone: 'Asia/Shanghai' }
+  );
+  assert.equal(
+    extractEditableSchedule({
+      kind: 'recurring',
+      triggerSpec: [{ id: 'manual', kind: 'manual' }, { id: 'p1', kind: 'interval', intervalMs: 21600000 }],
+    }).intervalMinutes,
+    '360'
+  );
+  assert.equal(
+    extractEditableSchedule({
+      kind: 'recurring',
+      triggerSpec: [{ id: 'manual', kind: 'manual' }, { id: 'p1', kind: 'interval', intervalMs: 3600000, objective: 'scoped' }],
+    }).editable,
+    false
+  );
+
+  let goal = {
+    id: 'owner:csdn-post',
+    revision: 1,
+    state: 'active',
+    definition: {
+      id: 'owner:csdn-post',
+      kind: 'recurring',
+      title: 'CSDN 每日发帖',
+      objective: '每天发帖',
+      acceptance: ['发布 1 篇'],
+      constraints: [],
+      authorizationRef: 'auth:csdn-post',
+      requiredCapabilities: ['goal.compute', 'csdn.publish'],
+      authorizationProposal: [],
+      triggerSpec: [
+        { id: 'manual', kind: 'manual', overlap: 'skip' },
+        { id: 'schedule', kind: 'daily', startAt: 1000, scheduleLocalTime: '09:00', scheduleTimeZone: 'Asia/Shanghai', overlap: 'skip' },
+      ],
+    },
+  };
+  let schedCalls = 0;
+  let reviseCalls = 0;
+  const route = createGoalRuntimeRoutes({
+    port: {
+      getGoal: () => goal,
+      listGoals: () => [goal],
+      listRuns: () => [],
+      listTasks: () => [],
+      attempts: () => [],
+      workers: () => [],
+      listOccurrences: () => [],
+      events: () => [],
+      applySchedules: () => 1,
+      reviseGoal: (def, rev) => { reviseCalls++; goal = { ...goal, revision: rev + 1, definition: def }; return rev + 1; },
+    },
+    store: { cursor: () => null },
+    createGoal: () => {},
+    reviseGoal: (def, rev) => { reviseCalls++; goal = { ...goal, revision: rev + 1, definition: def }; return rev + 1; },
+    requestSchedule: (def, rev) => { schedCalls++; goal = { ...goal, revision: rev + 1, definition: def }; return true; },
+    installRoot: () => false,
+    pendingApprovals: () => [],
+    resolveApproval: () => false,
+    isStopped: () => false,
+    emergencyStop: () => false,
+    sanitize: (s) => s,
+  });
+
+  const callRevise = async (body) => {
+    let status = 0;
+    let payload = null;
+    await route.handle({
+      url: new URL('http://127.0.0.1:3190/api/goal-runtime/goals/owner%3Acsdn-post/revise'),
+      method: 'POST',
+      ownerSessionKey: 'owner-1',
+      authenticated: true,
+      readJson: async () => body,
+      res: { setHeader: () => {} },
+      sendJson: (s, p) => { status = s; payload = p; },
+    });
+    return { status, payload };
+  };
+
+  // 1. Daily schedule-only edit preserves authorization via requestSchedule
+  const schedRes = await callRevise({ revision: 1, schedule: { mode: 'daily', dailyTime: '20:00', timeZone: 'Asia/Shanghai' } });
+  assert.equal(schedRes.status, 200);
+  assert.equal(schedRes.payload.requiresReauthorization, false);
+  assert.equal(schedCalls, 1);
+  assert.equal(reviseCalls, 0);
+  assert.equal(goal.definition.triggerSpec[1].scheduleLocalTime, '20:00');
+
+  // 2. Content edit increments revision via reviseGoal and flags re-authorization
+  const contentRes = await callRevise({
+    revision: 2,
+    title: 'CSDN 每日发帖（晚间版）',
+    objective: '每天 20:00 围绕 Kith 发布一篇原创',
+    acceptance: ['原创且通过质检'],
+  });
+  assert.equal(contentRes.status, 200);
+  assert.equal(contentRes.payload.revision, 3);
+  assert.equal(contentRes.payload.requiresReauthorization, true);
+  assert.equal(reviseCalls, 1);
+  assert.equal(goal.definition.title, 'CSDN 每日发帖（晚间版）');
 });

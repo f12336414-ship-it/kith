@@ -1,6 +1,6 @@
 import {nativeAdapterLabel,nativeStatusMarkup} from './model-native-status.js';
 import {renderGrowth,bindMemory} from './goal-user-panels.js';
-import {createTasksController,buildAdoptDraft,findAdoptedGoal} from './goal-app-tasks.js';
+import {createTasksController,buildAdoptDraft,findAdoptedGoal,extractEditableSchedule} from './goal-app-tasks.js';
 import {renderOffice} from './goal-app-work.js';
 import {initGoalSettings} from './goal-app-settings.js';
 import {ICONS} from './icons.js';
@@ -9,6 +9,9 @@ const $=id=>document.getElementById(id);
 const settingsDialog=requiredControl('settings-dialog',HTMLDialogElement);
 const newGoalDialog=requiredControl('new-goal-dialog',HTMLDialogElement);
 const newGoalForm=requiredControl('new-goal',HTMLFormElement);
+const editGoalDialog=requiredControl('edit-goal-dialog',HTMLDialogElement);
+const editGoalForm=requiredControl('edit-goal',HTMLFormElement);
+const editSchedMode=requiredControl('edit-goal-sched-mode',HTMLSelectElement);
 const goalKind=requiredControl('goal-kind',HTMLSelectElement);
 const objectiveField=requiredControl('goal-objective',HTMLTextAreaElement);
 const taskFilter=requiredControl('task-filter',HTMLInputElement);
@@ -18,7 +21,7 @@ const sendButton=requiredControl('btn-send',HTMLButtonElement);
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'等待执行',running:'执行中',waiting:'等待条件',verifying:'待独立验收',succeeded:'已验收',failed:'未完成',cancelled:'已取消',eligible:'可用',draining:'回收中',quarantined:'已隔离',archived:'已归档'};
 const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',provider:'等待模型执行环境恢复',budget:'目标预算已达上限'};
-let snapshot,view='chat',tab='once',loading=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null,pendingGoalCreate=null;const legacyCache=new Map();
+let snapshot,view='chat',tab='once',loading=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null,editGoalTarget=null,pendingGoalCreate=null;const legacyCache=new Map();
 const btn=(text,action,id,revision='')=>`<button type="button" class="btn btn-sm" data-action="${esc(action)}" data-id="${esc(id)}" data-revision="${esc(revision)}">${esc(text)}</button>`;
 const UNTIL_REVOKED=253402300799999;
 const permissionChoice=(risk,mode,id,allowDeny=false)=>{
@@ -93,6 +96,57 @@ function openNewGoal(){
   goalKind.value=tab==='recurring'?'recurring':'once';$('interval-label').hidden=goalKind.value!=='recurring';
   if(!newGoalDialog.open)newGoalDialog.showModal();objectiveField.focus();
 }
+function syncEditScheduleFields(){
+  const mode=editSchedMode.value;
+  $('edit-goal-daily-wrap').hidden=mode!=='daily';
+  $('edit-goal-interval-wrap').hidden=mode!=='interval';
+}
+function openEditGoal(goalId){
+  const g=snapshot?.goals.find(x=>x.id===goalId);if(!g)return;
+  const sched=extractEditableSchedule(g);
+  editGoalTarget={id:g.id,revision:g.revision,scheduleEditable:sched.editable,timeZone:sched.timeZone};
+  requiredControl('edit-goal-title-input',HTMLInputElement).value=g.title??'';
+  requiredControl('edit-goal-objective',HTMLTextAreaElement).value=g.objective??'';
+  requiredControl('edit-goal-acceptance',HTMLTextAreaElement).value=(g.acceptance??[]).join('\n');
+  $('edit-goal-schedule-box').hidden=!sched.editable;
+  editSchedMode.value=sched.mode;
+  requiredControl('edit-goal-daily-time',HTMLInputElement).value=sched.dailyTime;
+  requiredControl('edit-goal-interval',HTMLInputElement).value=sched.intervalMinutes;
+  syncEditScheduleFields();
+  if(!editGoalDialog.open)editGoalDialog.showModal();
+  requiredControl('edit-goal-title-input',HTMLInputElement).focus();
+}
+editSchedMode.addEventListener('change',syncEditScheduleFields);
+editGoalForm.addEventListener('submit',async e=>{
+  e.preventDefault();
+  if(!editGoalTarget)return;
+  const title=requiredControl('edit-goal-title-input',HTMLInputElement).value.trim();
+  const objective=requiredControl('edit-goal-objective',HTMLTextAreaElement).value.trim();
+  const acceptance=requiredControl('edit-goal-acceptance',HTMLTextAreaElement).value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  if(!title||!objective||!acceptance.length){message('请填写标题、目标说明和至少一条验收标准。');return;}
+  const payload={revision:editGoalTarget.revision,title,objective,acceptance};
+  if(editGoalTarget.scheduleEditable){
+    const mode=editSchedMode.value;
+    if(mode==='manual')payload.schedule={mode:'manual'};
+    else if(mode==='daily'){
+      const dailyTime=requiredControl('edit-goal-daily-time',HTMLInputElement).value.trim();
+      if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(dailyTime)){message('请选择有效的每日执行时间。');return;}
+      payload.schedule={mode:'daily',dailyTime,timeZone:editGoalTarget.timeZone};
+    }else if(mode==='interval'){
+      const intervalMinutes=Number(requiredControl('edit-goal-interval',HTMLInputElement).value);
+      if(!Number.isInteger(intervalMinutes)||intervalMinutes<1||intervalMinutes>43200){message('间隔必须为 1 到 43200 分钟。');return;}
+      payload.schedule={mode:'interval',intervalMinutes};
+    }
+  }
+  const submit=editGoalForm.querySelector('button[type=submit]');if(!(submit instanceof HTMLButtonElement)||submit.disabled)return;submit.disabled=true;
+  try{
+    const res=await api('/goals/'+encodeURIComponent(editGoalTarget.id)+'/revise',payload);
+    editGoalTarget=null;
+    editGoalDialog.close();
+    message(res.unchanged?'目标内容未发生变化。':res.requiresReauthorization?'已保存目标修改（v'+res.revision+'）；涉及外部能力，请在详情中重新确认授权。':'已保存目标修改（v'+res.revision+'）。');
+    await refresh(true);
+  }catch(error){message(error.message);}finally{submit.disabled=false;}
+});
 function openAdoptLegacy(goalId){
   const g=snapshot?.goals.find(x=>x.id===goalId);if(!g)return;
   const draft=buildAdoptDraft(g);
@@ -226,6 +280,7 @@ document.addEventListener('click',async e=>{
   if(b.dataset.viewLink||b.matches('.nav-item[data-view]')){switchView(b.dataset.viewLink||b.dataset.view);return;}
   if(b.hasAttribute('data-new-goal')){openNewGoal();return;}
   if(b.dataset.adoptLegacy){openAdoptLegacy(b.dataset.adoptLegacy);return;}
+  if(b.dataset.editGoal){openEditGoal(b.dataset.editGoal);return;}
   if(b.dataset.runLink){switchView('tasks');taskFilter.value='';tasks.selectRun(b.dataset.runLink);return;}
   if(!snapshot)return;
   if(b.dataset.tab&&b.closest('#tabs')){selectTab(b.dataset.tab);return;}
@@ -254,7 +309,6 @@ document.addEventListener('click',async e=>{
   else if(a==='model-retry'){route='/models/retry';body={lane:b.dataset.id};}
   else if(a==='retry-verification'){const target=JSON.parse(b.dataset.id);route='/retry-verification';body={subject:target.subject,id:target.id};}
   else if(a==='goal-archive'){if(!window.confirm('停止后续触发并安全取消正在执行的工作？历史记录不会删除，已发生的外部操作不会撤回。'))return;route='/goals/'+id+'/archive';body={revision:Number(revision)};}
-  else if(a==='goal-revise'){const g=snapshot.goals.find(v=>v.id===b.dataset.id);const current=g?.triggerSpec?.find(t=>t.kind==='interval');const raw=window.prompt('改为每隔多少分钟执行？填 0 表示仅手动触发。新计划将在当前运行结束后生效；原有每日或事件计划将被替换。',String(current?current.intervalMs/60000:0));if(raw===null)return;const interval=Number(raw);if(!Number.isInteger(interval)||interval<0||interval>43200){message('请输入 0 到 43200 分钟');return;}route='/goals/'+id+'/revise';body={revision:Number(revision),intervalMinutes:interval};}
   else if(a?.startsWith('goal-')){route='/goals/'+id+'/'+a.slice(5);body=a==='goal-run'?{requestId:crypto.randomUUID()}:{revision:Number(revision)};}
   else if(a?.startsWith('run-')){route='/runs/'+id+'/'+a.slice(4);body={revision:Number(revision)};}
   else if(a==='scope-approve'||a==='scope-reject'){route='/scope-requests/'+id+'/decision';body={approved:a==='scope-approve',rootRevision:Number(revision),mode:b.parentElement.querySelector('select')?.value};}
