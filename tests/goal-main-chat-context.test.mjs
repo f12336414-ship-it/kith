@@ -361,3 +361,105 @@ test('GoalMainChat revise_goal handles cadence-only edits, content edits, and re
   assert.equal(reviseCalls.length, 1);
   assert.ok(legacyRes.reply.includes('不支持直接修订'));
 });
+
+test('GoalMainChat supports run_goal, pause_goal, and resume_goal with authorization and legacy guards', async () => {
+  const now = 1_800_000_000_000;
+  const goals = [
+    {
+      id: 'owner:csdn-post',
+      revision: 1,
+      state: 'active',
+      definition: {
+        id: 'owner:csdn-post',
+        kind: 'recurring',
+        title: 'CSDN 每日发帖（优先 Kith 选题）',
+        objective: 'post',
+        acceptance: ['ok'],
+        constraints: [],
+        authorizationRef: 'auth:csdn-post',
+        requiredCapabilities: ['goal.compute', 'csdn.publish'],
+        authorizationProposal: [],
+        triggerSpec: [{ id: 'manual', kind: 'manual', overlap: 'skip' }],
+      },
+    },
+    {
+      id: 'legacy:unresolved',
+      revision: 1,
+      state: 'paused',
+      definition: {
+        id: 'legacy:unresolved',
+        kind: 'recurring',
+        title: '旧版未核实任务',
+        objective: 'old',
+        acceptance: ['ok'],
+        constraints: [],
+        authorizationRef: null,
+        requiredCapabilities: ['capability.unresolved'],
+        authorizationProposal: [],
+        triggerSpec: null,
+      },
+    },
+  ];
+  let authValid = true;
+  const enqueued = [];
+  const pauseCalls = [];
+  let modelReply = null;
+  const chat = makeChatStore();
+  const main = new GoalMainChat({
+    chat,
+    port: {
+      listGoals: () => goals,
+      getGoal: (id) => goals.find((g) => g.id === id) ?? null,
+      listRuns: () => [],
+      enqueue: (g, key, trig) => { enqueued.push({ g, key, trig }); return { goalId: g, key }; },
+      pauseGoal: (g, paused, rev) => {
+        pauseCalls.push({ g, paused, rev });
+        const target = goals.find((x) => x.id === g);
+        if (target) target.state = paused ? 'paused' : 'active';
+        return true;
+      },
+    },
+    authorization: () => authValid
+      ? { id: 'auth:csdn-post', goalId: 'owner:csdn-post', goalRevision: 1, revision: 1, validFrom: now - 1000, validUntil: now + 86400_000, revokedAt: null, rules: [] }
+      : null,
+    model: () => ({
+      prompt: async () => ({ text: JSON.stringify(modelReply), stopReason: 'stop', toolCalls: 0 }),
+      stop: async () => ({ confirmed: true, evidence: 'stopped' }),
+    }),
+    createGoal: () => { throw Error('should not create a new goal'); },
+    knownCapabilities: () => ['goal.compute', 'csdn.publish'],
+    sanitize: (s) => s,
+    now: () => now,
+  });
+
+  // 1. Authorized active goal executes immediately.
+  modelReply = { kind: 'run_goal', goalId: 'owner:csdn-post' };
+  const runRes = await main.ask('run-now', '现在就可以让 csdn 发帖看看', 3000);
+  assert.deepEqual(enqueued, [{ g: 'owner:csdn-post', key: 'chat:run-now', trig: 'manual' }]);
+  assert.ok(runRes.reply.includes('已立即触发目标'));
+
+  // 2. Unauthorized goal refuses to enqueue.
+  authValid = false;
+  const blockedRes = await main.ask('run-unauth', '再跑一次 csdn', 3000);
+  assert.equal(enqueued.length, 1);
+  assert.ok(blockedRes.reply.includes('尚未完成当前版本授权'));
+
+  // 3. Pause and resume work directly.
+  modelReply = { kind: 'pause_goal', goalId: 'owner:csdn-post' };
+  const pauseRes = await main.ask('pause-1', '先暂停 csdn', 3000);
+  assert.ok(pauseRes.reply.includes('已暂停目标'));
+
+  modelReply = { kind: 'resume_goal', goalId: 'owner:csdn-post' };
+  const resumeRes = await main.ask('resume-1', '恢复 csdn', 3000);
+  assert.ok(resumeRes.reply.includes('已恢复目标'));
+  assert.deepEqual(pauseCalls, [
+    { g: 'owner:csdn-post', paused: true, rev: 1 },
+    { g: 'owner:csdn-post', paused: false, rev: 1 },
+  ]);
+
+  // 4. Unresolved legacy goal cannot be resumed from chat.
+  modelReply = { kind: 'resume_goal', goalId: 'legacy:unresolved' };
+  const legacyRes = await main.ask('resume-legacy', '恢复旧版任务', 3000);
+  assert.equal(pauseCalls.length, 2);
+  assert.ok(legacyRes.reply.includes('尚未核实能力'));
+});

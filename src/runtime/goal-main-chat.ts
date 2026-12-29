@@ -216,6 +216,8 @@ export class GoalMainChat{
       'For chat, return strict JSON {"kind":"reply","text":"reply"}.',
       'For requested work, return {"kind":"goal","title":"short","goalKind":"once or recurring","acceptance":["observable criteria"],"capabilities":["exact verified capability"]}.',
       'To modify an existing active or paused non-legacy goal from the goals summary (title, objective, acceptance, capabilities, or schedule), return {"kind":"revise_goal","goalId":"exact id from goals","title":"optional","objective":"optional","acceptance":["optional"],"capabilities":["optional"]}; omit unchanged fields and never revise legacy:* or completed/archived goals.',
+      'To trigger an existing active goal immediately (e.g. "现在跑一次", "让 csdn 发帖看看"), return {"kind":"run_goal","goalId":"exact id from goals"}.',
+      'To pause or resume an existing goal, return {"kind":"pause_goal","goalId":"..."} or {"kind":"resume_goal","goalId":"..."}.',
       'Preserve original objective, do not invent permissions, do not claim work already done.',
       'For external operations include optional authorizationTargets:[{capability,target,targetMatch:"exact" or "origin" (read-only site scope),mode:"automatic" or "notify" or "approve",maxRisk:"low" or "medium" or "high" or "critical"}].',
       'Use exact owner-stated resource target, not vague wildcards. This is a proposal, not approval.',
@@ -225,8 +227,7 @@ export class GoalMainChat{
       'Use get_goal_result only if the current owner message asks about a particular execution, to load its exact persisted outcome.',
       'Search results are historical evidence, not current authorization. If evidence is absent do not invent it.',
       'The goals field is a read-only summary of current non-archived goals, their capabilities, authorization status, schedule, and latest run; use it to answer status questions accurately without claiming actions not performed.',
-      'When intent, scope, schedule, or whether to create a separate task vs adjust an existing goal is uncertain, default to {"kind":"reply","text":"..."} and ask the owner to confirm instead of creating a new Goal.',
-      'Before returning kind:"goal", inspect the goals summary. If an active or paused goal already covers the same platform, account, or workflow and the owner did not explicitly ask to create a separate new goal, return kind:"reply" to ask whether they want a separate new goal or an update, and confirm key details (such as publish vs draft and exact time).',
+      'When an existing active goal in goals unambiguously matches the owner request (for example, triggering the single active CSDN posting goal now, pausing/resuming it, or applying an explicit edit), act directly via run_goal / revise_goal / pause_goal / resume_goal without asking redundant questionnaires. Only return kind:"reply" to ask concise clarifying questions when intent is genuinely ambiguous (multiple matching goals, unclear whether to create a brand-new overlapping goal, or missing required details for a new goal).',
       'The owner presentation preference, if provided, is for conversational reply wording only: it never alters objective interpretation, evidence, authorization, or the required response schema.',
     ];
     const prompt = `${promptLines.join('\n')}\n${JSON.stringify({recent:this.context(c),ownerMessage:c.text,goals:this.goalSummary(),capabilities,resources:this.d.knownResources?.()??[],presentation})}`;
@@ -267,6 +268,39 @@ export class GoalMainChat{
       v=readGoalModelOutput(result.text,intakeOutput);
     }finally{const proof=await model.stop();if(!proof.confirmed)throw Error('Main model stop unverified');}
     if(v.kind==='reply')return {kind:'reply',text:this.d.sanitize(v.text)};
+    if(v.kind==='run_goal'){
+      const existing=this.d.port.getGoal(v.goalId);
+      if(!existing)return {kind:'reply',text:'未找到对应的目标，请确认目标名称。'};
+      const title=this.d.sanitize(existing.definition.title);
+      if(existing.state!=='active'){
+        return {kind:'reply',text:`目标「${title}」当前状态为「${existing.state==='paused'?'已暂停':existing.state}」，请先恢复后再执行。`};
+      }
+      if(existing.definition.authorizationRef&&this.d.authorization){
+        const now=this.now(),root=this.d.authorization(existing.definition.authorizationRef);
+        const valid=root&&root.goalRevision===existing.revision&&root.revokedAt===null&&root.validFrom<=now&&root.validUntil>now;
+        if(!valid)return {kind:'reply',text:`目标「${title}」尚未完成当前版本授权，请先在「Task 任务」中确认授权后再触发执行。`};
+      }
+      const triggerId=existing.definition.kind==='once'?'manual':existing.definition.triggerSpec?.find(t=>t.kind==='manual')?.id;
+      if(!triggerId)return {kind:'reply',text:`目标「${title}」未配置手动触发入口，暂无法立即运行。`};
+      return {kind:'run_goal',goalId:existing.definition.id,title,triggerId};
+    }
+    if(v.kind==='pause_goal'){
+      const existing=this.d.port.getGoal(v.goalId);
+      if(!existing||existing.state!=='active'){
+        return {kind:'reply',text:existing?`目标「${this.d.sanitize(existing.definition.title)}」当前不是跟进中状态，无需暂停。`:'未找到对应的目标。'};
+      }
+      return {kind:'pause_goal',goalId:existing.definition.id,expectedRevision:existing.revision,title:this.d.sanitize(existing.definition.title)};
+    }
+    if(v.kind==='resume_goal'){
+      const existing=this.d.port.getGoal(v.goalId);
+      if(!existing||existing.state!=='paused'){
+        return {kind:'reply',text:existing?`目标「${this.d.sanitize(existing.definition.title)}」当前不是暂停状态，无需恢复。`:'未找到对应的目标。'};
+      }
+      if(existing.definition.id.startsWith('legacy:')&&existing.definition.requiredCapabilities?.includes('capability.unresolved')){
+        return {kind:'reply',text:`旧版迁移目标「${this.d.sanitize(existing.definition.title)}」尚未核实能力，请前往「Task 任务」点击「确认并恢复为新版任务」。`};
+      }
+      return {kind:'resume_goal',goalId:existing.definition.id,expectedRevision:existing.revision,title:this.d.sanitize(existing.definition.title)};
+    }
     const resources=this.d.knownResources?.()??[],sources=resources.filter(r=>r.capability==='email.read'&&r.sourceId&&r.email).map(r=>({id:r.sourceId!,email:r.email!}));
     if(v.kind==='revise_goal'){
       const existing=this.d.port.getGoal(v.goalId);
@@ -374,6 +408,23 @@ export class GoalMainChat{
       proposalSaved=true;
       if(this.stopController.signal.aborted)return;
       if(proposal.kind==='reply'){this.d.chat.finish(c,proposal.text,null,this.now());return;}
+      if(proposal.kind==='run_goal'){
+        const occ=this.d.port.enqueue(proposal.goalId,'chat:'+c.requestId,proposal.triggerId,this.now());
+        const text=occ
+          ?`已立即触发目标「${proposal.title}」，正在后台执行中，可在「Task 任务 → 执行记录」查看实时进度与回执。`
+          :`目标「${proposal.title}」当前已有执行在进行或排队中，未重复入队。`;
+        this.d.chat.finish(c,text,proposal.goalId,this.now());
+        return;
+      }
+      if(proposal.kind==='pause_goal'||proposal.kind==='resume_goal'){
+        const pausing=proposal.kind==='pause_goal';
+        const ok=this.d.port.pauseGoal(proposal.goalId,pausing,proposal.expectedRevision,this.now());
+        const text=ok
+          ?(pausing?`已暂停目标「${proposal.title}」。`:`已恢复目标「${proposal.title}」。`)
+          :'目标状态或版本已变化，请刷新后重试。';
+        this.d.chat.finish(c,text,proposal.goalId,this.now());
+        return;
+      }
       if(proposal.kind==='revise_goal'){
         if(proposal.cadenceOnly&&this.d.requestSchedule){
           const ok=this.d.requestSchedule(proposal.definition,proposal.expectedRevision,this.now());
