@@ -15,6 +15,8 @@ import type {GoalUnknownAction} from '../../contracts/goal-action-reconciliation
 import {goalRuleMatches} from '../../contracts/goal-authority-types.js';
 import {SqliteGoalBudget} from './sqlite-goal-budget.js';
 import type {GoalBudgetPolicy,GoalBudgetScope} from '../../contracts/goal-budget.js';
+import type {GoalCollaborationRequest} from '../../contracts/goal-collaboration.js';
+import {SqliteGoalCollaboration} from './sqlite-goal-collaboration.js';
 import {SqliteGoalArtifacts} from './sqlite-goal-artifacts.js';
 /** New runtime can open only a separate candidate database. Never mount an unaudited existing legacy workspace. */
 export class SqliteGoalKernel implements GoalRuntimePort{
@@ -24,6 +26,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   private readonly execution:SqliteGoalAttempts;
   private readonly authority:SqliteGoalAuthority;
   private readonly suspensions:SqliteGoalSuspensions;
+  private readonly collaboration:SqliteGoalCollaboration;
   private readonly artifacts:SqliteGoalArtifacts;
   readonly budgets:SqliteGoalBudget;
   constructor(private readonly db:DatabaseSync,reducer:GoalTaskReducer,limits={activeSlots:7,temporaryGlobal:4,temporaryPerRun:2}){
@@ -42,6 +45,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
     this.execution=new SqliteGoalAttempts(db,this.transitions,this.registry,(t,n)=>this.authority.scopeValid(t,n),this.budgets);
     this.suspensions=new SqliteGoalSuspensions(db,this.transitions,this.execution,this.authority);
     this.artifacts=new SqliteGoalArtifacts(db);
+    this.collaboration=new SqliteGoalCollaboration(db,this.transitions,this.execution,this.authority);
   }
   private tx<T>(f:()=>T):T{
     this.db.exec('BEGIN IMMEDIATE');
@@ -115,6 +119,8 @@ export class SqliteGoalKernel implements GoalRuntimePort{
       return this.execution.reconcileEffect(a.taskId,n);});
   }
   reconcileEffect(t:string,n:number){return this.tx(()=>this.execution.reconcileEffect(t,n));}
+  canCollaborate(id:string,l:string,r:GoalCollaborationRequest,n:number){return !this.isStopped()&&this.collaboration.canRequest(id,l,r,n);}
+  suspendCollaboration(id:string,l:string,r:GoalCollaborationRequest,e:string,n:number){return this.tx(()=>!this.isStopped()&&this.collaboration.suspend(id,l,r,e,n));}
   suspendApproval(id:string,l:string,p:string,r:string,c:readonly string[],e:string,n:number){return this.tx(()=>this.suspensions.suspend(id,l,p,r,c,e,n));}
   suspendScope(id:string,l:string,p:string,r:string,e:string,n:number){return this.tx(()=>this.suspensions.suspendScope(id,l,p,r,e,n));}
   pendingScopeRequests(){return this.authority.pendingScopeRequests();}

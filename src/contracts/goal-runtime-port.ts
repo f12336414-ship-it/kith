@@ -1,4 +1,5 @@
 import type {GoalAttempt,GoalClaim,GoalDefinition,GoalOccurrence,GoalRecord,GoalRunSnapshot,GoalRuntimeEvent,GoalTaskSnapshot,GoalTaskSpec} from './goal-runtime-types.js';
+import type {GoalCollaborationRequest} from './goal-collaboration.js';
 import type {GoalWorkerRegistration,GoalWorkerState} from './goal-capability-types.js';
 export interface GoalRuntimePort{
   createGoal(goal:GoalDefinition):void;reviseGoal(goal:GoalDefinition,revision:number):number|null;getGoal(id:string):GoalRecord|null;listGoals():readonly GoalRecord[];
@@ -14,6 +15,8 @@ export interface GoalRuntimePort{
   executionScopeValid?(taskId:string,now:number):boolean;
   claim(taskId:string,now:number,leaseMs:number):GoalClaim|null;renew(id:string,lease:string,now:number,leaseMs:number):boolean;
   observe(id:string,lease:string,text:string,now:number):boolean;interrupt(id:string,lease:string,now:number,planned?:boolean):boolean;expireLeases(now:number):number;
+  canCollaborate?(id:string,lease:string,request:GoalCollaborationRequest,now:number):boolean;
+  suspendCollaboration?(id:string,lease:string,request:GoalCollaborationRequest,proof:string,now:number):boolean;
   suspendApproval(id:string,lease:string,approvalId:string,remaining:string,completed:readonly string[],stopEvidence:string,now:number):boolean;
   suspendScope?(id:string,lease:string,requestId:string,remaining:string,stopEvidence:string,now:number):boolean;
   reconcileApprovals(now:number):number;reconcileEffect(taskId:string,now:number):boolean;

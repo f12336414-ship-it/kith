@@ -24,6 +24,7 @@ export function reduceGoalTask(t:GoalTaskSnapshot,e:GoalTaskEvent):GoalTaskSnaps
         if(e.effect==='confirmed')return next(t,e.cancel?'cancelled':'verifying');
         return retry(t,e.planned,e.cancel);
       }break;
+    case 'collaboration_suspended':if(t.state==='running')return next(t,'waiting','dependencies');break;
     case 'scope_suspended':if(t.state==='running')return next(t,'waiting','authorization');break;
     case 'suspended':if(t.state==='running')return next(t,'waiting','approval');break;
     case 'approval_resolved':

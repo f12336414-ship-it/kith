@@ -1,5 +1,6 @@
 import type {GoalFaultEvidence} from '../contracts/goal-incident.js';
 import {WORKER_MODEL_LIMITS} from '../contracts/goal-budget.js';
+import type {GoalCollaborationRequest} from '../contracts/goal-collaboration.js';
 import type {GoalClaim} from '../contracts/goal-runtime-types.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
 import type {GoalModelTool,GoalProviderSession} from '../contracts/goal-execution-provider.js';
@@ -12,7 +13,7 @@ export interface GoalPreparedExecution{
 }
 interface Options{
   port:GoalRuntimePort;
-  prepare(claim:GoalClaim,signal:AbortSignal,onApproval:(id:string)=>void,onScope:(id:string)=>void):Promise<GoalPreparedExecution>;
+  prepare(claim:GoalClaim,signal:AbortSignal,onApproval:(id:string)=>void,onScope:(id:string)=>void,onCollaboration:(r:GoalCollaborationRequest)=>void):Promise<GoalPreparedExecution>;
   incident?(e:GoalFaultEvidence):void;
   now?:()=>number;
 }
@@ -23,11 +24,11 @@ export class GoalExecutionSupervisor{
     const controller=new AbortController(),bounded=AbortSignal.any([signal,controller.signal,AbortSignal.timeout(120000)]);
     let phase:'prepare'|'prompt'|'validate'|'stop'='prepare';
     const incident=(code:string,error:unknown)=>{try{this.d.incident?.({attemptId:a.id,taskId:t.id,layer:phase==='stop'?'environment':phase==='prompt'?'model':'unknown',code,detail:error instanceof Error?error.message:String(error),at:now()});}catch{}};
-    let prep:GoalPreparedExecution|undefined,pending:{id:string;scope:boolean}|undefined,observed=false,stopped=false,interrupted=false,authorizationStopped=false;
+    let prep:GoalPreparedExecution|undefined,pending:{id:string;scope:boolean}|{collaboration:GoalCollaborationRequest}|undefined,observed=false,stopped=false,interrupted=false,authorizationStopped=false;
     const heartbeat=setInterval(()=>{if(!port.renew(a.id,a.leaseToken,now(),30000)){authorizationStopped=port.executionScopeValid?.(t.id,now())===false;controller.abort();}},5000).unref();
     const interrupt=()=>{if(!interrupted){interrupted=true;port.interrupt(a.id,a.leaseToken,now(),signal.aborted||authorizationStopped);}};
     try{
-      prep=await this.d.prepare(claim,bounded,id=>{pending??={id,scope:false};queueMicrotask(()=>controller.abort());},id=>{pending??={id,scope:true};queueMicrotask(()=>controller.abort());});
+      prep=await this.d.prepare(claim,bounded,id=>{pending??={id,scope:false};queueMicrotask(()=>controller.abort());},id=>{pending??={id,scope:true};queueMicrotask(()=>controller.abort());},r=>{pending??={collaboration:r};queueMicrotask(()=>controller.abort());});
       bounded.throwIfAborted();
       const prompt=[t.objective,'Acceptance: '+JSON.stringify(t.acceptance),prep.inputContext].filter(Boolean).join('\n');
       let result;
@@ -39,7 +40,7 @@ export class GoalExecutionSupervisor{
         const proof=await prep.stop();
         stopped=proof.confirmed;
         if(!stopped)incident('execution_stop_unverified',proof.evidence);
-        if(stopped&&(pending.scope?port.suspendScope?.(a.id,a.leaseToken,pending.id,t.objective,proof.evidence,now()):port.suspendApproval(a.id,a.leaseToken,pending.id,t.objective,[],proof.evidence,now())))return;
+        if(stopped&&('collaboration' in pending?port.suspendCollaboration?.(a.id,a.leaseToken,pending.collaboration,proof.evidence,now()):pending.scope?port.suspendScope?.(a.id,a.leaseToken,pending.id,t.objective,proof.evidence,now()):port.suspendApproval(a.id,a.leaseToken,pending.id,t.objective,[],proof.evidence,now())))return;
         interrupt();
         if(stopped)port.confirmStopped(a.id,proof.evidence,now());
         return;

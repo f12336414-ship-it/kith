@@ -135,3 +135,30 @@ test('legacy database cannot be silently opened by new runtime',t=>{
   assert.throws(()=>new SqliteGoalKernel(db,reduceGoalTask),/Legacy workspace/);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name LIKE 'goal_%'").get().n,0);
 });
+
+test('dynamic collaboration pauses only requester after stop proof, persists one child and resumes on accepted artifact after restart',t=>{
+  const f=fixture(t);f.kernel.createGoal(goal());
+  const manifest={id:'compute',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]};
+  assert.equal(f.kernel.registerWorker({id:'compute',revision:'v1',lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:2,readOnly:true,bindings:{skills:[{id:'compute',version:'v1'}],mcp:[]}},{skills:[manifest],mcp:[]},0),true);
+  const r=f.kernel.trigger('g','once',[spec('parent',{capabilities:['goal.compute']}),spec('independent',{capabilities:['goal.compute']})],1);
+  const [parent,independent]=f.port.listTasks(r.id),a=f.port.claim(parent.id,2,100).attempt;
+  const req={objective:'independently verify fixture',acceptance:['verified data'],capabilities:['goal.compute'],remaining:'integrate returned proof'};
+  assert.equal(f.port.canCollaborate(a.id,a.leaseToken,{...req,capabilities:['external.write']},3),false);
+  assert.equal(f.port.canCollaborate(a.id,a.leaseToken,req,3),true);
+  assert.equal(f.port.suspendCollaboration(a.id,'wrong',req,'physical stop',4),false);
+  assert.equal(f.port.suspendCollaboration(a.id,a.leaseToken,req,'physical stop',4),true);
+  assert.equal(f.port.suspendCollaboration(a.id,a.leaseToken,req,'physical stop',4),false);
+  assert.equal(f.port.claim(parent.id,5,100),null);
+  assert.equal(f.port.observe(a.id,a.leaseToken,'stale parent',5),false);
+  f.reopen();const tasks=f.port.listTasks(r.id),child=tasks.find(x=>x.key.startsWith('collab:'));
+  assert.equal(tasks.length,3);assert.equal(tasks.find(x=>x.id===parent.id).blocker,'dependencies');assert.equal(tasks.find(x=>x.id===independent.id).state,'ready');
+  const b=f.port.claim(child.id,6,100).attempt;
+  assert.equal(f.port.canCollaborate(b.id,b.leaseToken,req,7),false);
+  assert.ok(f.port.stageArtifact(b.id,b.leaseToken,'collaboration_result','verified synthetic result',7));
+  assert.equal(f.port.observe(b.id,b.leaseToken,'done',8),true);
+  assert.equal(f.port.confirmStopped(b.id,'child stopped',9),true);assert.equal(f.port.acceptTask(child.id,b.id,'independent proof',10),true);
+  const next=f.port.claim(parent.id,11,100).attempt;
+  assert.equal(next.number,2);assert.equal(f.port.canCollaborate(next.id,next.leaseToken,req,12),false);
+  assert.equal(f.port.readDeclaredInput(next.id,next.leaseToken,child.key,'collaboration_result',12).content,'verified synthetic result');
+  assert.equal(f.port.listTasks(r.id).find(x=>x.id===parent.id).failedAttempts,0);
+});

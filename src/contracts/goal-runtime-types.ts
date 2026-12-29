@@ -52,6 +52,7 @@ export type GoalTaskEvent=
  |{type:'observed'}
  |{type:'interrupted'}
  |{type:'stopped';effect:'none'|'unknown'|'confirmed';planned:boolean;cancel:boolean}
+ |{type:'collaboration_suspended'}
  |{type:'scope_suspended'}
  |{type:'suspended'}
  |{type:'approval_resolved';approved:boolean}
