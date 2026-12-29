@@ -1,11 +1,22 @@
 // Explicit local-owner setup only. No existing host credential files are read or copied.
 import {randomUUID} from 'node:crypto';
+import {pathToFileURL} from 'node:url';
 import {GoalAcpDockerCli} from '../dist/adapters/sandbox/goal-acp-docker-cli.js';
 import {connectGoalAcpRelay} from '../dist/adapters/sandbox/goal-acp-host-relay.js';
 import {GoalNativeEgress} from '../dist/adapters/sandbox/goal-native-egress.js';
 import {nativeCodexConfig} from '../dist/wiring/goal-native-config.js';
-const [mode,image,connection,profile='']=process.argv.slice(2);
-if(!['--selftest','--confirm-native-login'].includes(mode)||!image||mode==='--confirm-native-login'&&!connection)throw Error('Usage: setup-goal-native-codex.mjs --selftest|--confirm-native-login IMAGE_ID [connection-id] [profile-id]');
+/** Only standalone result markers are evidence; never count diagnostic prose as an attestation. */
+export function nativeSelftestResult(output,requireReady=false){
+  const verdicts=output.split('\n').filter(line=>line==='native_sandbox_ready'||line==='native_sandbox_unavailable');
+  if(verdicts.length!==1)throw Error('Native sandbox returned no unambiguous isolation verdict');
+  const state=verdicts[0]==='native_sandbox_ready'?'ready':'unavailable';
+  if(requireReady&&state!=='ready')throw Error('Native Codex target requires verified isolation: unavailable');
+  return state;
+}
+async function setup(args){
+const requireReady=args.includes('--require-ready');
+const [mode,image,connection,profile='']=args.filter(arg=>arg!=='--require-ready');
+if(!['--selftest','--confirm-native-login'].includes(mode)||!image||mode==='--confirm-native-login'&&(!connection||requireReady))throw Error('Usage: setup-goal-native-codex.mjs --selftest [--require-ready] IMAGE_ID | --confirm-native-login IMAGE_ID CONNECTION_ID [PROFILE_ID]');
 const cfg=nativeCodexConfig(image.replace(/^sha256:/,''),mode==='--selftest'?'selftest:'+randomUUID():connection,profile,process.env.KITH_NATIVE_PROXY_URL);
 const cli=new GoalAcpDockerCli(),daemon=await cli.daemon(),id=randomUUID(),name='kith-native-setup-'+id;
 const selftest=mode==='--selftest',volume=cfg.volume,abort=new AbortController();
@@ -45,11 +56,10 @@ try{
   }catch(e){if(!/native_(sandbox_ready|sandbox_unavailable|login_complete)\n/.test(output))throw e;}
   finally{clearTimeout(timer);process.removeListener('SIGINT',interrupt);process.removeListener('SIGTERM',interrupt);}
   if(selftest){
-    const state=output.includes('native_sandbox_ready\n')?'ready':output.includes('native_sandbox_unavailable\n')?'unavailable':null;
-    if(!state)throw Error('Native sandbox returned no isolation verdict');
     const reason=output.match(/native_sandbox_reason=([a-z_]+)/)?.[1];
     const diagnostic=output.match(/native_sandbox_diagnostic=([^\n]*)/)?.[1];
     if(selftest&&diagnostic)console.log('Synthetic isolation diagnostic: '+diagnostic);
+    const state=nativeSelftestResult(output,requireReady);
     console.log('Native Codex sandbox: '+state+(state==='unavailable'?' ('+(reason??'isolation unverified')+'; credential-backed execution remains disabled)':''));
   }else if(!output.includes('native_login_complete\n'))throw Error('Native login was not confirmed');
 }finally{
@@ -61,3 +71,5 @@ try{
   }
   if(selftest&&created)await cli.command(['volume','rm',volume.name]);
 }
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)await setup(process.argv.slice(2));

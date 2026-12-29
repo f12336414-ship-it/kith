@@ -3,16 +3,20 @@ import {chmodSync,existsSync,lstatSync,mkdirSync,copyFileSync,constants,fsyncSyn
 import {dirname,join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {acquireWorkspaceLease} from './sqlite-database.js';
-import {fileSha256,legacyDatabaseFingerprint} from './goal-migration-fingerprint.js';
+import {fileSha256,databaseContentFingerprint} from './goal-migration-fingerprint.js';
+import {outstandingLegacyWork} from './goal-legacy-inventory.js';
+import {checkExternalHistory} from './goal-legacy-sources.js';
 function regularFile(file:string){const s=lstatSync(file);if(!s.isFile()||s.isSymbolicLink())throw Error('Migration database must be a regular local file');}
 function has(db:DatabaseSync,table:string){return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);}
 function count(db:DatabaseSync,sql:string){return Number(db.prepare(sql).get()!.n);}
+// Background health/catalog refreshes may run without owner use. Consent, goals, schedules and conversation edits may not disappear on rollback.
+const ownerTruth=new Set(['goals','goal_revisions','goal_pending_schedule_revisions','goal_chat_messages','goal_chat_requests','goal_authorizations','goal_authorization_versions']);
 function syncFile(file:string){const fd=openSync(file,'r');try{fsyncSync(fd);}finally{closeSync(fd);}}
 function syncDirectory(dir:string){try{syncFile(dir);}catch{/* Windows does not fsync directory handles. */}}
 function checkLegacyQuiet(db:DatabaseSync){
-  if(count(db,"SELECT count(*) n FROM tasks WHERE status IN ('queued','running','waiting_approval','needs_human_check')"))throw Error('Legacy tasks must be settled before cutover');
-  if(has(db,'external_actions')&&count(db,"SELECT count(*) n FROM external_actions WHERE status IN ('reserved','uncertain')"))throw Error('Uncertain legacy actions must be independently reconciled');
-  if(has(db,'worker_runs')&&count(db,'SELECT count(*) n FROM worker_runs WHERE finished_at IS NULL'))throw Error('Legacy Worker execution not proven stopped');
+  const open=outstandingLegacyWork(db);
+  const blockers=Object.entries(open).filter(([,n])=>n>0);
+  if(blockers.length)throw Error('Unsettled legacy work must be independently reconciled before cutover: '+blockers.map(([k,n])=>k+'='+n).join(', '));
 }
 async function stageDatabase(from:DatabaseSync,workspace:string){
   const stage=join(workspace,'.kith-goal-stage-'+randomUUID()+'.db');
@@ -33,8 +37,8 @@ function ensureNoWal(live:string){
   if(existsSync(live+'-wal')||existsSync(live+'-shm'))throw Error('Database WAL/SHM remains; stop all runtimes and retry');
 }
 /** Atomic in-place database switch under the workspace lease; all browser profiles, secrets, configs and artifacts stay in place. */
-export async function activateGoalMigration(input:{workspace:string;rehearsal:string;expectedSnapshotSha256:string;confirm:boolean}){
-  if(!input.confirm||!/^[a-f0-9]{64}$/.test(input.expectedSnapshotSha256))throw Error('Exact owner-approved snapshot required');
+export async function activateGoalMigration(input:{workspace:string;rehearsal:string;expectedSnapshotSha256:string;expectedCandidateLogicalSha256:string;confirm:boolean}){
+  if(!input.confirm||!/^[a-f0-9]{64}$/.test(input.expectedSnapshotSha256)||!/^[a-f0-9]{64}$/.test(input.expectedCandidateLogicalSha256))throw Error('Exact owner-approved snapshot and candidate seal required');
   const workspace=resolve(input.workspace),rehearsal=resolve(input.rehearsal),live=join(workspace,'kith.db'),old=join(rehearsal,'legacy-backup.db'),candidate=join(rehearsal,'kith.db');
   if(workspace===rehearsal)throw Error('Rehearsal must be separate');
   regularFile(live);regularFile(old);
@@ -46,13 +50,18 @@ export async function activateGoalMigration(input:{workspace:string;rehearsal:st
     source=new DatabaseSync(live);
     backupDb=new DatabaseSync(old,{readOnly:true});
     next=new DatabaseSync(candidate,{readOnly:true});
+    source.exec('BEGIN IMMEDIATE');
+    next.exec('BEGIN'); // pin exactly the snapshot being compared and copied
     if(!has(source,'tasks')||has(source,'goal_runtime_identity')||!has(next,'goal_legacy_manifest')||next.prepare('SELECT mode FROM goal_runtime_identity').get()?.mode!=='rehearsal')throw Error('Wrong database migration mode');
     checkLegacyQuiet(source);
-    if(legacyDatabaseFingerprint(source)!==legacyDatabaseFingerprint(backupDb))throw Error('Legacy data changed after rehearsal; repeat rehearsal');
+    if(databaseContentFingerprint(source)!==databaseContentFingerprint(backupDb))throw Error('Legacy data changed after rehearsal; repeat rehearsal');
+    if(databaseContentFingerprint(next)!==input.expectedCandidateLogicalSha256)throw Error('Candidate seal mismatch; repeat rehearsal and review');
+    checkExternalHistory(next,workspace);
     const manifest=next.prepare('SELECT * FROM goal_legacy_manifest WHERE id=1').get();
     if(manifest?.source_hash!==input.expectedSnapshotSha256||count(next,"SELECT count(*) n FROM goals WHERE state<>'paused'")||count(next,'SELECT count(*) n FROM goal_attempts')||count(next,'SELECT count(*) n FROM goal_occurrences'))throw Error('Rehearsal changed or active');
     const summary=JSON.parse(String(manifest.summary_json));
-    if(count(next,'SELECT count(*) n FROM goals')!==summary.pausedGoals||summary.pendingExternalActions||summary.activeLegacyTasks)throw Error('Rehearsal contains unresolved work or count mismatch');
+    if(count(next,'SELECT count(*) n FROM goals')!==summary.pausedGoals||summary.orphanedLegacyTriggers||summary.pendingExternalActions||summary.activeLegacyTasks||
+      summary.pendingEventInbox||summary.pendingWorkstreamActions||summary.openWorkerRuns)throw Error('Rehearsal contains unresolved work or count mismatch');
     const backupDir=join(workspace,'migration-backups');
     mkdirSync(backupDir,{recursive:true,mode:0o700});
     if(lstatSync(backupDir).isSymbolicLink())throw Error('Migration backup directory may not be a symlink');
@@ -64,11 +73,14 @@ export async function activateGoalMigration(input:{workspace:string;rehearsal:st
     stage=await stageDatabase(next,workspace);
     const staged=new DatabaseSync(stage);
     try{
-      staged.exec("CREATE TABLE goal_cutover_receipt(id INTEGER PRIMARY KEY CHECK(id=1),legacy_snapshot_sha256 TEXT NOT NULL,activated_at INTEGER NOT NULL);");
-      staged.prepare('INSERT INTO goal_cutover_receipt VALUES(1,?,?)').run(input.expectedSnapshotSha256,Date.now());
+      if(databaseContentFingerprint(staged)!==input.expectedCandidateLogicalSha256)throw Error('Staged candidate seal mismatch');
+      const ownerData=databaseContentFingerprint(staged,ownerTruth);
+      staged.exec("CREATE TABLE goal_cutover_receipt(id INTEGER PRIMARY KEY CHECK(id=1),legacy_snapshot_sha256 TEXT NOT NULL,reviewed_candidate_sha256 TEXT NOT NULL,owner_data_sha256 TEXT NOT NULL,activated_at INTEGER NOT NULL);");
+      staged.prepare('INSERT INTO goal_cutover_receipt VALUES(1,?,?,?,?)').run(input.expectedSnapshotSha256,input.expectedCandidateLogicalSha256,ownerData,Date.now());
       staged.exec("UPDATE goal_runtime_identity SET mode='active' WHERE singleton=1; UPDATE goal_runtime_switch SET stopped=0 WHERE singleton=1;");
       checkpoint(staged);
     }finally{staged.close();}
+    source.exec('COMMIT');
     checkpoint(source);
     source.close();
     source=undefined;
@@ -76,22 +88,25 @@ export async function activateGoalMigration(input:{workspace:string;rehearsal:st
     ensureNoWal(stage);
     atomicReplace(stage,live);
     stage=undefined;
-    return {activated:true,pausedGoals:summary.pausedGoals,snapshotSha256:input.expectedSnapshotSha256,backup:durableBackup};
+    return {activated:true,pausedGoals:summary.pausedGoals,snapshotSha256:input.expectedSnapshotSha256,candidateLogicalSha256:input.expectedCandidateLogicalSha256,backup:durableBackup};
   }finally{source?.close();backupDb?.close();
     next?.close();if(stage)rmSync(stage,{force:true});
     release();}
 }
 /** Rollback is deliberately limited to a never-executed candidate; real effects require separate audit. */
 export async function rollbackUnusedGoalMigration(input:{workspace:string;rehearsal:string;expectedSnapshotSha256:string;confirm:boolean}){
-  if(!input.confirm)throw Error('Explicit rollback approval required');
-  const workspace=resolve(input.workspace),live=join(workspace,'kith.db'),old=join(resolve(input.rehearsal),'legacy-backup.db');
+  if(!input.confirm||!/^[a-f0-9]{64}$/.test(input.expectedSnapshotSha256))throw Error('Explicit rollback approval required');
+  const workspace=resolve(input.workspace),live=join(workspace,'kith.db'),old=join(workspace,'migration-backups','legacy-'+input.expectedSnapshotSha256+'.db');
   regularFile(live);regularFile(old);
   if(await fileSha256(old)!==input.expectedSnapshotSha256)throw Error('Backup digest mismatch');
   const release=acquireWorkspaceLease(workspace);
   let source:DatabaseSync|undefined,legacy:DatabaseSync|undefined,stage:string|undefined;
   try{
     source=new DatabaseSync(live);
-    if(!has(source,'goal_cutover_receipt')||source.prepare('SELECT legacy_snapshot_sha256 FROM goal_cutover_receipt').get()?.legacy_snapshot_sha256!==input.expectedSnapshotSha256||count(source,'SELECT count(*) n FROM goal_attempts')||count(source,'SELECT count(*) n FROM goal_runs')||count(source,'SELECT count(*) n FROM goal_action_intents')||count(source,'SELECT count(*) n FROM goal_occurrences'))throw Error('Candidate has execution or unknown provenance; manual rollback audit required');
+    const receipt=has(source,'goal_cutover_receipt')?source.prepare('SELECT * FROM goal_cutover_receipt WHERE id=1').get():null;
+    if(receipt?.legacy_snapshot_sha256!==input.expectedSnapshotSha256||receipt.owner_data_sha256!==databaseContentFingerprint(source,ownerTruth)||
+      ['goal_attempts','goal_runs','goal_action_intents','goal_occurrences','goal_event_deliveries','goal_aux_model_slots'].some(t=>has(source!,t)&&count(source!,'SELECT count(*) n FROM '+t))||
+      ['goal_aux_acp_resources','goal_browser_resources','goal_acp_resources'].some(t=>has(source!,t)&&count(source!,'SELECT count(*) n FROM '+t+' WHERE cleaned=0')))throw Error('Candidate has owner edits, execution or uncertain resources; manual rollback audit required');
     legacy=new DatabaseSync(old,{readOnly:true});
     stage=await stageDatabase(legacy,workspace);
     const returnTo=join(workspace,'goal-unused-backup-'+randomUUID()+'.db');

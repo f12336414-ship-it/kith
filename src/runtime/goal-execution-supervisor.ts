@@ -1,3 +1,4 @@
+import {nativeProviderBlocker,type NativeProviderBlocker} from '../contracts/goal-provider-health.js';
 import type {GoalFaultEvidence} from '../contracts/goal-incident.js';
 import {WORKER_MODEL_LIMITS} from '../contracts/goal-budget.js';
 import type {GoalCollaborationRequest} from '../contracts/goal-collaboration.js';
@@ -16,6 +17,7 @@ interface Options{
   port:GoalRuntimePort;
   prepare(claim:GoalClaim,signal:AbortSignal,onApproval:(id:string)=>void,onScope:(id:string)=>void,onCollaboration:(r:GoalCollaborationRequest)=>void):Promise<GoalPreparedExecution>;
   incident?(e:GoalFaultEvidence):void;
+  providerUnavailable?(claim:GoalClaim,reason:NativeProviderBlocker):void;
   now?:()=>number;
 }
 export class GoalExecutionSupervisor{
@@ -23,14 +25,20 @@ export class GoalExecutionSupervisor{
   async execute(claim:GoalClaim,signal:AbortSignal){
     const {port}=this.d,{attempt:a,task:t}=claim,now=this.d.now??Date.now;
     const controller=new AbortController(),bounded=AbortSignal.any([signal,controller.signal,AbortSignal.timeout(120000)]);
+    let providerBlocked=false;
     let phase:'prepare'|'prompt'|'validate'|'stop'='prepare';
-    const incident=(code:string,error:unknown)=>{try{this.d.incident?.({attemptId:a.id,taskId:t.id,layer:phase==='stop'?'environment':phase==='prompt'?'model':'unknown',code,detail:error instanceof Error?error.message:String(error),at:now()});}catch{}};
+    const incident=(code:string,error:unknown)=>{try{
+      const reason=claim.worker.executionKind==='native-codex'?nativeProviderBlocker(error):null;
+      if(reason){providerBlocked=true;this.d.providerUnavailable?.(claim,reason);}
+      this.d.incident?.({attemptId:a.id,taskId:t.id,layer:reason||phase==='stop'?'environment':phase==='prompt'?'model':'unknown',code:reason??code,detail:reason??(error instanceof Error?error.message:String(error)),at:now()});
+    }catch{}};
     let prep:GoalPreparedExecution|undefined,pending:{id:string;scope:boolean}|{collaboration:GoalCollaborationRequest}|undefined,observed=false,stopped=false,interrupted=false,authorizationStopped=false;
     const heartbeat=setInterval(()=>{if(!port.renew(a.id,a.leaseToken,now(),30000)){authorizationStopped=port.executionScopeValid?.(t.id,now())===false;controller.abort();}},5000).unref();
-    const interrupt=()=>{if(!interrupted){interrupted=true;port.interrupt(a.id,a.leaseToken,now(),signal.aborted||authorizationStopped);}};
+    const interrupt=()=>{if(!interrupted){interrupted=true;port.interrupt(a.id,a.leaseToken,now(),signal.aborted||authorizationStopped||providerBlocked);}};
     try{
       prep=await this.d.prepare(claim,bounded,id=>{pending??={id,scope:false};queueMicrotask(()=>controller.abort());},id=>{pending??={id,scope:true};queueMicrotask(()=>controller.abort());},r=>{pending??={collaboration:r};queueMicrotask(()=>controller.abort());});
       bounded.throwIfAborted();
+      if(port.executionScopeValid?.(t.id,now())===false){authorizationStopped=true;throw Error('Task authorization changed before prompt');}
       const prompt=[t.objective,'Acceptance: '+JSON.stringify(t.acceptance),prep.inputContext].filter(Boolean).join('\n');
       let result;
       phase='prompt';

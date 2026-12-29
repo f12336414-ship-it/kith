@@ -33,7 +33,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
     const config=settings.get(),pin=resolveModel(config.models,lane),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version);
     if(!target)throw Error('Pinned model connection unavailable');
     if(target.kind==='acp'){
-      if(!nativeConnection(pin))throw Error('Native ACP connection has no reviewed isolated adapter');
+      if(!nativeConnection(pin)||!pin.model)throw Error('Native ACP connection requires a reviewed isolated adapter and fixed model');
       return {pin,catalogRevision:config.models.revision,capacity:1,executionImageId:nativeImageId,executionKind:'native-codex' as const};
     }
     const compatible=lane==='task'&&['openai','openai-compatible'].includes(target.provider)&&!!executionImageId;
@@ -55,10 +55,16 @@ export async function startGoalApplication(workspace:string,webDir:string){
     try{
       const m=lane==='chat'?mainModel():model(),target=settings.get().models.connections.find(c=>c.id===m.pin.connectionId&&c.version===m.pin.version);
       if(!target)return {configured:false,label:'',status:'模型连接已失效'};
-      if(target.kind==='acp')return {configured:true,label:target.name,status:'原生 Codex：执行时核实隔离和登录'};
+      if(target.kind==='acp'){
+        const health=host.providerStatus(lane);
+        return {configured:true,label:target.name,status:health?health.retryAt>Date.now()?'原生隔离或登录待恢复：'+health.reason:'原生连接等待重新核实':'原生 Codex：执行时核实隔离和登录',blocked:!!health,retryAt:health?.retryAt};
+      }
       if(!target.secretName&&!isLocalModelUrl(target.baseUrl)||target.secretName&&!secrets.modelKeys.get(target.secretName))return {configured:false,label:target.name,status:'模型凭据缺失'};
       return {configured:true,label:target.name,status:'已配置，运行时核实连接'};
-    }catch{return {configured:false,label:'',status:'未分配兼容模型或原生 ACP 尚未验证'};}
+    }catch{
+      const models=settings.get().models,choice=lane==='chat'?models.defaults.chat??models.defaults.task:models.defaults.task,target=models.connections.find(c=>c.id===choice?.connectionId);
+      return {configured:false,label:target?.name??'',status:target?.kind==='acp'?'原生 '+target.acp.preset+' 尚未接入已验证隔离适配器或未固定模型':'未分配兼容模型'};
+    }
   };
   const acpConnection=(pin:ModelPin,imageId:string)=>{
     if(!executionImageId||executionImageId!==imageId)throw Error('ACP image configuration changed');
@@ -97,7 +103,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
   const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,chat:host.chat,createGoal:g=>host.kernel.createGoal(g),requestSchedule:(g,r,n)=>host.kernel.requestSchedule(g,r,n),installRoot:r=>host.authority.installOwnerAuthorization(r),
     browserArtifacts:t=>host.browserJournal.listArtifacts(t),browserArtifact:id=>host.browserJournal.getArtifact(id),authorization:id=>host.port.root(id),skillVersions:host.skillView,incidents:t=>host.incidents.list(t),budgetUsage:s=>host.port.budgets.usage(s),extendBudget:(s,v,p,n)=>host.port.extendBudget(s,v,p,n),
     pendingScopeRequests:()=>host.port.pendingScopeRequests(),resolveScopeRequest:(id,v,a,n,m)=>host.port.resolveScopeRequest(id,v,a,n,m),
-    pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),modelHealth:()=>({chat:modelStatus('chat'),task:modelStatus('task')}),capabilityGaps:host.capabilityGaps,legacyHistory:id=>host.legacyHistory.goal(id),legacyReview:(id,r)=>host.legacyReview.prepare(id,r),recentIncidents:()=>host.incidents.recent(),memorySearch:async(q,s)=>({local:host.chatStore.searchHistory(q,20).map(m=>({...m,text:redactSecrets(m.text)})),remote:await host.memoryOwner.search(q,s).then(r=>({...r,items:r.items.map(i=>({...i,text:redactSecrets(i.text)}))}))}),memoryMutate:(a,id,r,o,v)=>a==='correct'?host.memoryOwner.correct(id,r,v??'',o):host.memoryOwner.forget(id,r,o),memoryHealth:()=>({enabled:!!settings.get().memoryService?.enabled,...host.memoryStore.health()}),mode:()=>host.port.runtimeMode(),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
+    pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),modelHealth:()=>({chat:modelStatus('chat'),task:modelStatus('task')}),modelRetry:lane=>host.retryProvider(lane),capabilityGaps:host.capabilityGaps,discovery:host.discovery.list,legacyHistory:id=>host.legacyHistory.goal(id),legacyReview:(id,r)=>host.legacyReview.prepare(id,r),recentIncidents:()=>host.incidents.recent().map(i=>({...i,diagnostic:host.diagnostics.status(i.id),issueDraft:host.diagnostics.issueDraft(i.id)})),memorySearch:async(q,s)=>({local:host.chatStore.searchHistory(q,20).map(m=>({...m,text:redactSecrets(m.text)})),remote:await host.memoryOwner.search(q,s).then(r=>({...r,items:r.items.map(i=>({...i,text:redactSecrets(i.text)}))}))}),memoryMutate:(a,id,r,o,v)=>a==='correct'?host.memoryOwner.correct(id,r,v??'',o):host.memoryOwner.forget(id,r,o),memoryHealth:()=>({enabled:!!settings.get().memoryService?.enabled,...host.memoryStore.health()}),mode:()=>host.port.runtimeMode(),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
   const web=new WebChannel(webDir,routes,new EventBus(),{port:process.env.KITH_PORT!==undefined?Number(process.env.KITH_PORT):undefined,
     sessions:new WebSessions(workspace),entryPage:'goal-candidate.html',getHealthStatus:()=>({online:true,mode:host.port.runtimeMode()==='active'?'goal-active':'goal-candidate'})});
   try{

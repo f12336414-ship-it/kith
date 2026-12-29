@@ -65,9 +65,80 @@ test('legacy Work schedule objectives and historical task receipts are preserved
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
   const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port);
   kernel.createGoal(g);port.pauseGoal(g.id,true,1,5);
-  const now=Date.now(),review=new GoalLegacyReview({goal:id=>port.getGoal(id),legacy:()=>history,open:()=>({prompt:async()=>({text:JSON.stringify({acceptance:['read proof'],capabilities:['browser.read'],authorizationTargets:[{capability:'browser.read',target:'https://blog.csdn.net',maxRisk:'low',mode:'automatic',targetMatch:'origin'}]}),stopReason:'stop',toolCalls:0}),stop:async()=>({confirmed:true,evidence:'fixture'})}),capabilities:()=>['browser.read'],resources:()=>[{capability:'browser.read',target:'https://blog.csdn.net',label:'fixture'}],revise:(v,r)=>kernel.reviseGoal(v,r),sanitize:x=>x,now:()=>now});
+  const scoped={triggerId:g.triggerSpec[1].id,objective:'read CSDN page',acceptance:['CSDN read evidence'],requiredCapabilities:['browser.read']};
+  const now=Date.now(),makeReview=triggerScopes=>new GoalLegacyReview({goal:id=>port.getGoal(id),legacy:()=>history,open:()=>({prompt:async()=>({text:JSON.stringify({acceptance:['read proof'],capabilities:['browser.read'],triggerScopes,authorizationTargets:[{capability:'browser.read',target:'https://blog.csdn.net',maxRisk:'low',mode:'automatic',targetMatch:'origin'}]}),stopReason:'stop',toolCalls:0}),stop:async()=>({confirmed:true,evidence:'fixture'})}),capabilities:()=>['browser.read'],resources:()=>[{capability:'browser.read',target:'https://blog.csdn.net',label:'fixture'}],revise:(v,r)=>kernel.reviseGoal(v,r),sanitize:x=>x,now:()=>now});
+  for(const proposed of [undefined,[],[{...scoped,objective:'changed'}],[{...scoped,requiredCapabilities:['email.send']}],[{...scoped,requiredCapabilities:['capability.unresolved']}],[scoped,scoped]]){
+    assert.equal(await makeReview(proposed).prepare(g.id,1),false);assert.equal(port.getGoal(g.id).state,'paused');assert.ok(port.getGoal(g.id).definition.requiredCapabilities.includes('capability.unresolved'));
+  }
+  const review=makeReview([scoped]);
   assert.equal(await review.prepare(g.id,1),true);
   const revised=port.getGoal(g.id);assert.equal(revised.revision,2);assert.equal(revised.state,'paused');assert.equal(revised.definition.id,g.id);
   assert.deepEqual(revised.definition.requiredCapabilities,['browser.read']);assert.equal(revised.definition.triggerSpec[1].objective,'read CSDN page');assert.ok(revised.definition.triggerSpec[1].startAt>=now);
+  assert.deepEqual(revised.definition.triggerSpec[1].scope,{objective:scoped.objective,acceptance:scoped.acceptance,requiredCapabilities:scoped.requiredCapabilities});
   assert.equal(port.root(revised.definition.authorizationRef),null);assert.equal(port.listOccurrences(10).length,0);
+});
+
+test('migration audits every schedule and enabled subscription, including beyond preview limits; unsupported work cannot resume',async t=>{
+  const {SqliteGoalLegacyHistory}=await import('../dist/adapters/storage/sqlite-goal-legacy-history.js');
+  const {GoalLegacyReview}=await import('../dist/runtime/goal-legacy-review.js');
+  const root=mkdtempSync(join(tmpdir(),'kith-legacy-all-triggers-')),old=join(root,'old.db'),dest=join(root,'rehearsal');
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const source=new DatabaseSync(old);
+  source.exec(`CREATE TABLE workstreams(slug TEXT PRIMARY KEY,title TEXT,status TEXT,autonomy TEXT);
+    INSERT INTO workstreams VALUES('csdn','CSDN','active','full'),('email','邮箱','active','full');
+    CREATE TABLE tasks(id TEXT PRIMARY KEY,status TEXT);
+    CREATE TABLE monitor_plans(id TEXT PRIMARY KEY,slug TEXT,name TEXT,kind TEXT,target TEXT,status TEXT,interval_sec INTEGER,schedule_local_time TEXT,schedule_time_zone TEXT,next_run_at TEXT);
+    CREATE TABLE event_subscriptions(id TEXT PRIMARY KEY,target_slug TEXT,enabled INTEGER,event_type TEXT);
+    INSERT INTO event_subscriptions VALUES('mail','email',1,'email.received'),('inactive','email',0,'email.received'),('orphan','gone',1,'email.received');`);
+  const add=source.prepare("INSERT INTO monitor_plans VALUES(?,'csdn','plan','scheduled_task','read only',?,900,?,?,?)");
+  add.run('invalid','active','07:30','No/Such/Zone','2026-01-01T00:00:00Z');
+  for(let i=0;i<38;i++)add.run('p'+i,'active',null,null,'2026-01-01T00:00:00Z');
+  add.run('paused','paused',null,null,'2026-01-01T00:00:00Z');source.close();
+  const r=await rehearseLegacyGoals({legacyDb:old,destination:dest},reduceGoalTask);
+  assert.equal(r.orphanedLegacyTriggers,1);
+  const db=new DatabaseSync(join(dest,'kith.db'),{readOnly:true});t.after(()=>db.close());
+  const history=new SqliteGoalLegacyHistory(db,x=>x);
+  const idFor=slug=>db.prepare("SELECT goal_id FROM goal_legacy_index WHERE source_table='workstreams' AND source_id=?").get(slug).goal_id;
+  const blog=idFor('csdn'),mail=idFor('email');
+  assert.equal(history.goal(blog).unmappedTriggerCount,24); // 38 - 15 + invalid zone, not bounded by metadata previews
+  assert.equal(history.goal(mail).unmappedTriggerCount,1); // inbox subscription without any monitor_plan
+  assert.equal(db.prepare("SELECT count(*) n FROM goal_legacy_trigger_mappings").get().n,43);
+  assert.equal(db.prepare("SELECT reason FROM goal_legacy_trigger_mappings WHERE source_id='invalid'").get().reason,'invalid_time_zone');
+  assert.equal(db.prepare("SELECT reason FROM goal_legacy_trigger_mappings WHERE source_id='p37'").get().reason,'goal_trigger_limit');
+  assert.equal(db.prepare("SELECT disposition FROM goal_legacy_trigger_mappings WHERE source_id='inactive'").get().disposition,'inactive');
+  for(const id of [blog,mail]){
+    const raw=db.prepare('SELECT * FROM goals WHERE id=?').get(id),definition=JSON.parse(raw.definition_json);
+    const review=new GoalLegacyReview({goal:()=>({state:raw.state,revision:1,definition}),legacy:()=>history.goal(id),open:()=>assert.fail('incomplete mapping must block before model access'),revise:()=>assert.fail('must not revise or resume')});
+    assert.equal(await review.prepare(id,1),false);assert.equal(raw.state,'paused');assert.ok(definition.requiredCapabilities.includes('capability.unresolved'));
+  }
+});
+test('a receipt and historical write belong to both the Mission and the Work; exact legacy effect keys are evidence, not authority',async t=>{
+  const {SqliteGoalLegacyHistory}=await import('../dist/adapters/storage/sqlite-goal-legacy-history.js');
+  const {GoalLegacyReview}=await import('../dist/runtime/goal-legacy-review.js');
+  const root=mkdtempSync(join(tmpdir(),'kith-legacy-multi-history-')),old=join(root,'old.db'),dest=join(root,'rehearsal');
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  mkdirSync(join(root,'memory','projects'),{recursive:true});writeFileSync(join(root,'memory','projects','email.md'),'按原要求处理历史邮件。');
+  const source=new DatabaseSync(old);
+  source.exec(`CREATE TABLE workstreams(slug TEXT PRIMARY KEY,title TEXT,status TEXT); INSERT INTO workstreams VALUES('email','邮箱','active');
+    CREATE TABLE missions(id TEXT PRIMARY KEY,title TEXT,goal TEXT,status TEXT); INSERT INTO missions VALUES('m','邮件任务','具体目标','active');
+    CREATE TABLE tasks(id TEXT PRIMARY KEY,status TEXT,receipt_json TEXT); INSERT INTO tasks VALUES('t','done','{"result":"old proof"}');
+    CREATE TABLE workstream_runs(workstream_slug TEXT,task_id TEXT,created_at TEXT);INSERT INTO workstream_runs VALUES('email','t','2026-01-01');
+    CREATE TABLE mission_nodes(id TEXT PRIMARY KEY,mission_id TEXT,task_id TEXT);INSERT INTO mission_nodes VALUES('n','m','t');
+    CREATE TABLE external_actions(id TEXT PRIMARY KEY,task_id TEXT,scope_id TEXT,status TEXT,platform TEXT,account TEXT,action_type TEXT,content_hash TEXT,target_key TEXT,external_id TEXT);
+    INSERT INTO external_actions VALUES('effect','t','ws:email','confirmed','mail','fixture-account','send','legacy-hash','exact-business-key','verified-id');`);
+  source.close();await rehearseLegacyGoals({legacyDb:old,destination:dest},reduceGoalTask);
+  const db=new DatabaseSync(join(dest,'kith.db'),{readOnly:true});t.after(()=>db.close());
+  const history=new SqliteGoalLegacyHistory(db,x=>x),prior=db.prepare('SELECT * FROM goal_legacy_confirmed_effects').get();
+  assert.equal(prior.content_hash,'legacy-hash');assert.equal(prior.target_key,'exact-business-key');assert.equal(prior.external_id,'verified-id');
+  for(const row of db.prepare('SELECT * FROM goals').all()){
+    const id=row.id,h=history.goal(id),definition=JSON.parse(row.definition_json);
+    assert.equal(h.historicalEffectCount,1);assert.match(h.history.find(r=>r.table==='tasks'&&r.id==='t').receiptPreview,/old proof/);
+    assert.ok(h.history.some(r=>r.table==='external_actions'&&r.id==='effect'));
+    const rule={capability:'email.send',target:'mail:fixture:to:r@example.test',targetMatch:'exact',mode:'approve',maxRisk:'high'};
+    const review=new GoalLegacyReview({goal:()=>({state:'paused',revision:1,definition}),legacy:()=>h,resources:()=>[{...rule,label:'fixture'}],capabilities:()=>['email.send'],sanitize:x=>x,
+      open:()=>({prompt:async()=>({text:JSON.stringify({acceptance:['发送成功'],capabilities:['email.send'],authorizationTargets:[rule]}),toolCalls:0,stopReason:'stop'}),stop:async()=>({confirmed:true})}),
+      revise:()=>assert.fail('no verified cross-runtime dedupe mapping; never clear write requirement')});
+    assert.equal(await review.prepare(id,1),false);
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM goal_action_intents').get().n,0);assert.equal(db.prepare('SELECT count(*) n FROM goal_authorizations').get().n,0);
 });

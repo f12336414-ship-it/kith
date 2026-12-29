@@ -203,3 +203,17 @@ test('revoking a long-term root immediately fences active task authority without
   assert.equal(f.port.attemptActive(a.id,a.leaseToken,5),false);assert.equal(f.port.renew(a.id,a.leaseToken,5,100),false);
   assert.equal(f.port.getGoal('g').state,'active');assert.equal(f.db.prepare('SELECT count(*) n FROM goal_authorization_versions WHERE id=?').get('root').n,2);
 });
+
+test('one long-term Goal with independently reviewed trigger scopes executes and verifies only the matched sub-goal',t=>{
+  const f=fixture(t);
+  const one={id:'read',kind:'interval',startAt:1,intervalMs:60000,overlap:'queue',objective:'read only',scope:{objective:'read only',acceptance:['read verified'],requiredCapabilities:['fixture.read']}};
+  const two={id:'write',kind:'interval',startAt:1,intervalMs:60000,overlap:'queue',objective:'write only',scope:{objective:'write only',acceptance:['write verified'],requiredCapabilities:['fixture.write']}};
+  f.kernel.createGoal(goal({kind:'recurring',triggerSpec:[one,two],requiredCapabilities:['fixture.read','fixture.write']}));
+  assert.ok(f.port.enqueue('g','read-once','read',1));
+  assert.throws(()=>f.kernel.trigger('g','read-once',[spec('wrong',{capabilities:['fixture.write']})],1),/required capability/);
+  const r=f.kernel.trigger('g','read-once',[spec('read')],1);
+  assert.equal(r.definition.objective,'read only');
+  assert.deepEqual(r.definition.acceptance,['read verified']);assert.deepEqual(r.definition.requiredCapabilities,['fixture.read']);
+  assert.deepEqual(f.port.getGoal('g').definition.requiredCapabilities,['fixture.read','fixture.write']);
+  f.reopen();assert.deepEqual(f.port.getRun(r.id).definition.requiredCapabilities,['fixture.read']);
+});

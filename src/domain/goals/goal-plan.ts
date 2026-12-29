@@ -16,6 +16,7 @@ export function validateGoal(g:GoalDefinition){
   for(const t of g.triggerSpec??[]){
     if(!id.test(t.id)||keys.has(t.id)||!['queue','skip'].includes(t.overlap))throw Error('Invalid trigger identity');
     keys.add(t.id);
+    if(t.scope&&(!text(t.scope.objective)||!list(t.scope.acceptance,16,x=>text(x,1000))||!t.scope.acceptance.length||!list(t.scope.requiredCapabilities,32,x=>cap.test(x))||!t.scope.requiredCapabilities.length||t.scope.requiredCapabilities.some(c=>!g.requiredCapabilities?.includes(c))||'objective' in t&&t.objective!==undefined&&t.scope.objective!==t.objective))throw Error('Invalid trigger goal scope');
     if(t.kind==='manual')continue;
     if(t.kind==='event'){if(!text(t.eventType,128)||!text(t.sourceId,256))throw Error('Invalid event source');continue;}
     if(t.objective!==undefined&&!text(t.objective))throw Error('Invalid trigger objective');

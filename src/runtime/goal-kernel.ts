@@ -1,5 +1,5 @@
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
-import type {GoalDefinition,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
+import {scopeGoalForTrigger,type GoalDefinition,type GoalTaskSpec} from '../contracts/goal-runtime-types.js';
 import type {CapabilityCatalogSnapshot,GoalWorkerRegistrationInput} from '../contracts/goal-capability-types.js';
 import {validateGoal,validateGoalPlan} from '../domain/goals/goal-plan.js';
 import {materializeWorkerCapabilities,validateWorker} from '../domain/goals/worker-capabilities.js';
@@ -11,8 +11,9 @@ export class GoalKernel{
   trigger(id:string,key:string,tasks:readonly GoalTaskSpec[],now:number){
     const goal=this.port.getGoal(id);
     if(!goal)throw Error('Goal unavailable');
-    validateGoalPlan(tasks,goal.definition.maxTasksPerRun);
-    if(goal.definition.requiredCapabilities?.some(c=>!tasks.some(t=>t.capabilities.includes(c))))throw Error('Plan lacks required capability');
+    const occurrence=this.port.listOccurrences(200).find(o=>o.goalId===id&&o.key===key),definition=scopeGoalForTrigger(goal.definition,occurrence?.triggerId??goal.definition.triggerSpec?.find(t=>t.kind==='manual')?.id??goal.definition.triggerSpec?.[0]?.id??'manual');
+    validateGoalPlan(tasks,definition.maxTasksPerRun);
+    if(definition.requiredCapabilities?.some(c=>!tasks.some(t=>t.capabilities.includes(c))))throw Error('Plan lacks required capability');
     return this.port.startRun(id,key,tasks,now);
   }
   registerWorker(input:GoalWorkerRegistrationInput,catalog:CapabilityCatalogSnapshot,now:number,expectedRevision:string|null=null){

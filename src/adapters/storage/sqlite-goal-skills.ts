@@ -47,13 +47,14 @@ export class SqliteGoalSkills{
     return this.db.prepare(`INSERT INTO goal_skill_profile_reviews VALUES(?,?,?,?,?,?,?,'measurement_unavailable')
       ON CONFLICT(skill_id,version,profile_key) DO UPDATE SET revision=excluded.revision,review_fingerprint=excluded.review_fingerprint,last_review_at=excluded.last_review_at,review_reason=excluded.review_reason`).run(id,version,key,expected+1,p?.decision??null,fingerprint,now).changes===1;
   }
-  applyProfileEvaluation(id:string,version:string,key:string,expected:number,e:GoalSkillEvaluation){
+  applyProfileEvaluation(id:string,version:string,key:string,expected:number,e:GoalSkillEvaluation,requireFresh=false){
     const s=this.get(id,version),p=this.profile(id,version,key);
     if(!s||!['candidate','active'].includes(s.state)||(p?.revision??0)!==expected)return false;
-    const decision=this.evaluate(e,this.usable(id,version,key)?'active':'candidate');
+    const usable=this.usable(id,version,key)&&(!requireFresh||p?.fingerprint===e.fingerprint&&['promote','retain'].includes(p.reason));
+    const decision=this.evaluate(e,usable?'active':'candidate');
     if(decision==='insufficient'&&!e.independent)return false;
     // A profile-specific redundancy judgment must not disable the Skill for other models.
-    const effective=decision==='insufficient'?p?.decision??null:decision;
+    const effective=decision==='insufficient'?(requireFresh&&!usable?null:p?.decision??null):decision;
     this.db.exec('BEGIN IMMEDIATE');
     try{
       this.db.prepare('INSERT INTO goal_skill_profile_trials VALUES(?,?,?,?,?,?,?)').run(id,version,key,e.fingerprint,JSON.stringify(e),decision,e.at);

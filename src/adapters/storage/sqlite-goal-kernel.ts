@@ -96,6 +96,10 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   retireWorker(id:string,v:string){return this.tx(()=>this.registry.retire(id,v));}
   reconcileWorkers(n:number){safeTime(n);return this.tx(()=>this.registry.reconcile(n));}
   syncModelCapacity(v:number,c:readonly {connectionId:string;connectionVersion:number;capacity:number}[]){return this.tx(()=>this.registry.syncModelCapacity(v,c));}
+  waitProvider(id:string,n:number){return this.tx(()=>{const t=getTask(this.db,id);if(!t||t.state!=='ready'&&!(t.state==='waiting'&&t.blocker==='capability'))return false;
+    this.transitions.apply(t,{type:'provider_blocked'},n);return true;});}
+  restoreProvider(id:string,n:number){return this.tx(()=>{const t=getTask(this.db,id);if(!t||t.state!=='waiting'||t.blocker!=='provider')return false;
+    this.transitions.apply(t,{type:'provider_restored'},n);return true;});}
   waitCapability(id:string,n:number){return this.tx(()=>{const t=getTask(this.db,id);if(!t||t.state!=='ready')return false;
     this.transitions.apply(t,{type:'capability_blocked'},n);return true;});}
   executionScopeValid(id:string,n:number){const t=getTask(this.db,id);return !!t&&this.authority.scopeValid(t,n);}

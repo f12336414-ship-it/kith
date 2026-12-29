@@ -46,7 +46,7 @@ export class SqliteGoalScheduling implements GoalSchedulingPort{
   wakePlan(g:string,k:string){return this.db.prepare("UPDATE goal_occurrences SET state='queued',reason=NULL WHERE goal_id=? AND trigger_key=? AND state='blocked'").run(g,k).changes===1;}
   runnableTasks(limit:number){
     return this.db.prepare(`SELECT task_id,run_id FROM (SELECT t.id task_id,t.run_id,row_number() OVER(PARTITION BY t.run_id ORDER BY t.rowid) position
-      FROM goal_tasks t JOIN goal_runs r ON r.id=t.run_id WHERE (t.state='ready' OR t.state='waiting' AND t.blocker IN ('authorization_missing','capability')) AND r.state='active' AND r.mode='running')
+      FROM goal_tasks t JOIN goal_runs r ON r.id=t.run_id WHERE (t.state='ready' OR t.state='waiting' AND t.blocker IN ('authorization_missing','capability','provider')) AND r.state='active' AND r.mode='running')
       ORDER BY position,run_id LIMIT ?`).all(Math.max(1,Math.min(128,limit))).map(r=>({taskId:String(r.task_id),runId:String(r.run_id)}));
   }
   claimVerification(subject:'task'|'run',now:number,leaseMs:number):GoalVerificationClaim|null{

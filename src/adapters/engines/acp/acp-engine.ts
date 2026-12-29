@@ -11,38 +11,14 @@ import type {
 } from '../../../contracts/ports.js';
 import type { AcpSettings } from '../../../contracts/model-types.js';
 import type { ConnectionTestResult } from '../../../contracts/settings-types.js';
-import type { ChatAttachmentInput, EffortTier } from '../../../contracts/types.js';
+import type { EffortTier } from '../../../contracts/types.js';
 import { fileURLToPath } from 'node:url';
 import { bridgeHttpMcpServers, resolveEffortModelId } from './acp-launch.js';
 import {openLegacyAcpProcess} from './acp-process.js';
 import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
 import { AcpToolCallTracker, normalizeAcpPermissionRequest } from './acp-tool-call.js';
-
-const TEXT_MIME_RE = /^(?:text\/|application\/(?:json|xml|javascript|x-yaml))/i;
-
-export function buildAcpPromptBlocks(
-  text: string,
-  attachments: readonly ChatAttachmentInput[] | undefined,
-  caps: { image: boolean; audio: boolean; embedded: boolean }
-): acp.ContentBlock[] {
-  const blocks: acp.ContentBlock[] = [{ type: 'text', text }];
-  for (const att of attachments ?? []) {
-    if (att.mimeType.startsWith('image/') && caps.image) {
-      blocks.push({ type: 'image', data: att.dataBase64, mimeType: att.mimeType });
-    } else if (att.mimeType.startsWith('audio/') && caps.audio) {
-      blocks.push({ type: 'audio', data: att.dataBase64, mimeType: att.mimeType });
-    } else if (caps.embedded) {
-      const uri = `kith://upload/${encodeURIComponent(att.name)}`;
-      if (TEXT_MIME_RE.test(att.mimeType)) {
-        const decoded = Buffer.from(att.dataBase64, 'base64').toString('utf8').slice(0, 40_000);
-        blocks.push({ type: 'resource', resource: { uri, mimeType: att.mimeType, text: decoded } });
-      } else {
-        blocks.push({ type: 'resource', resource: { uri, mimeType: att.mimeType, blob: att.dataBase64 } });
-      }
-    }
-  }
-  return blocks;
-}
+import {assertRequiredMode,buildAcpPromptBlocks,nativeFailureCode} from './acp-session-protocol.js';
+export {buildAcpPromptBlocks} from './acp-session-protocol.js';
 
 export class AcpEngine implements AgentEnginePort {
   private readonly sessions = new Set<() => Promise<void>>();
@@ -92,10 +68,12 @@ export class AcpEngine implements AgentEnginePort {
     let activeToolCalls = 0;
     let activeFirstDeltaAt: number | null = null;
     const toolCalls = new AcpToolCallTracker();
+    let boundSessionId:string|undefined,modeVerified=!child.requiredMode;
 
     const clientApp = acp
       .client({ name: 'kith-core' })
       .onRequest(acp.CLIENT_METHODS.session_request_permission, async ({ params, signal }) => {
+        if(child.requiredMode&&(!modeVerified||params.sessionId!==boundSessionId||closeReason))return {outcome:{outcome:'cancelled'}};
         const permReq = normalizeAcpPermissionRequest(
           {
             sessionId: params.sessionId,
@@ -105,12 +83,23 @@ export class AcpEngine implements AgentEnginePort {
           toolCalls
         );
         const decision = await options.onPermission(permReq, signal);
-        return !signal.aborted && (!options.isExecutionActive || options.isExecutionActive()) && decision.outcome === 'selected'
+        return !signal.aborted && (!child.requiredMode||(modeVerified&&!closeReason)) && (!options.isExecutionActive || options.isExecutionActive()) && decision.outcome === 'selected'
           ? { outcome: { outcome: 'selected', optionId: decision.optionId } }
           : { outcome: { outcome: 'cancelled' } };
       })
       .onNotification(acp.CLIENT_METHODS.session_update, ({ params }) => {
         const u = params.update;
+        if(child.requiredMode&&(u.sessionUpdate==='current_mode_update'||u.sessionUpdate==='config_option_update')){
+          try{
+            if(boundSessionId&&boundSessionId!==params.sessionId)throw Error('ACP mode update for a different session');
+            if(u.sessionUpdate==='current_mode_update')assertRequiredMode(child.requiredMode,undefined,u.currentModeId);
+            else assertRequiredMode(child.requiredMode,u.configOptions);
+          }catch(e){
+            modeVerified=false;
+            void close(e instanceof Error?e:Error('ACP mode unverified')).catch(()=>{});
+          }
+          return;
+        }
         if (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text') {
           if (activeFirstDeltaAt === null) activeFirstDeltaAt = Date.now();
           activeText += u.content.text;
@@ -156,11 +145,10 @@ export class AcpEngine implements AgentEnginePort {
         return conn.agent.request<acp.NewSessionResponse>('session/new', {cwd:child.cwd,mcpServers});
       };
       const created = await handshake();
-      if(child.requiredMode){
-        const mode=created.configOptions?.find(o=>o.category==='mode'&&o.type==='select');
-        const legacy=(created as {modes?:{currentModeId?:string}}).modes?.currentModeId;
-        if(mode?.currentValue!==child.requiredMode&&legacy!==child.requiredMode)throw Error('ACP required sandbox permission mode unverified');
-      }
+      boundSessionId=created.sessionId;
+      assertRequiredMode(child.requiredMode,created.configOptions,created.modes?.currentModeId);
+      if(closeReason)throw closeReason;
+      modeVerified=true;
 
       const modelMeta = (created as { models?: { currentModelId?: string; availableModels?: Array<{ modelId: string }> } }).models;
       const option = created.configOptions?.find(o => o.category === 'model' && o.type === 'select');
@@ -172,14 +160,26 @@ export class AcpEngine implements AgentEnginePort {
       const setModel = async (modelId: string) => {
         const sessionId = created.sessionId;
         const timeout = { cancellationSignal: AbortSignal.timeout(5000), stopWaitingOnCancel: true };
-        if (select) {
-          const result = await conn.agent.request<acp.SetSessionConfigOptionResponse>('session/set_config_option',
-            { sessionId, configId: select.id, value: modelId }, timeout);
-          if (!result.configOptions.some(o => o.id === select.id && o.currentValue === modelId)) throw new Error('ACP model rejected');
-        } else {
-          await conn.agent.request('session/set_model', { sessionId, modelId }, timeout);
+        if(child.requiredMode)modeVerified=false;
+        try {
+          if (select) {
+            const result = await conn.agent.request<acp.SetSessionConfigOptionResponse>('session/set_config_option',
+              { sessionId, configId: select.id, value: modelId }, timeout);
+            if (!result.configOptions.some(o => o.id === select.id && o.currentValue === modelId)) throw new Error('ACP model rejected');
+            // ACP returns the full current configuration here. The old session/new attestation is stale.
+            assertRequiredMode(child.requiredMode,result.configOptions);
+          } else {
+            // Legacy set_model returns no current configuration: do not issue an unverifiable mutation.
+            if(child.requiredMode)throw Error('ACP model switch cannot verify sandbox permission mode');
+            await conn.agent.request('session/set_model', { sessionId, modelId }, timeout);
+          }
+          if(closeReason)throw closeReason;
+          modeVerified=true;
+          activeModel = modelId;
+        } catch(e) {
+          if(child.requiredMode)await close(e instanceof Error?e:Error('ACP mode unverified'));
+          throw e;
         }
-        activeModel = modelId;
       };
       const desiredModel = acpCfg.model?.trim();
       if (desiredModel && desiredModel !== activeModel) {
@@ -194,10 +194,11 @@ export class AcpEngine implements AgentEnginePort {
         setEffort: async (tier: EffortTier) => {
           const target = resolveEffortModelId(activeModel, availableModels, tier, acpCfg.model);
           if (!target || target === activeModel) return activeModel;
-          try { await setModel(target); } catch {}
+          try { await setModel(target); } catch(e) { if(child.requiredMode)throw e; }
           return activeModel;
         },
         prompt: async (text, callbacks, attachments) => {
+          if(child.requiredMode&&(!modeVerified||closeReason))throw Error('ACP required sandbox permission mode unverified');
           const startedAt = Date.now();
           activeCallbacks = callbacks;
           activeText = '';
@@ -232,7 +233,10 @@ export class AcpEngine implements AgentEnginePort {
     } catch (err) {
       const detail = closeReason?.message ?? String(err);
       await close();
-      const diagnostic = detail + ' ' + child.diagnostic();
+      const stderr=child.diagnostic();
+      const nativeCode=child.requiredMode&&nativeFailureCode(stderr);
+      if(nativeCode)throw Error('Native ACP unavailable: '+nativeCode);
+      const diagnostic = detail + ' ' + stderr;
       if (/no longer supported for Gemini Code Assist|IneligibleTierError/i.test(diagnostic)) {
         throw new Error('ACP authorization failed (IneligibleTierError).');
       }

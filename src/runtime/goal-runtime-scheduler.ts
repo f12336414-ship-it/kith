@@ -1,4 +1,5 @@
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
+import {scopeGoalForTrigger} from '../contracts/goal-runtime-types.js';
 import type {GoalAttempt,GoalClaim,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
 import type {GoalOccurrencePlanInput,GoalPlanClaim,GoalSchedulingPort,GoalVerificationClaim,GoalVerificationInput} from '../contracts/goal-scheduling-types.js';
 import {GoalBudgetExceededError} from '../contracts/goal-budget.js';
@@ -7,7 +8,7 @@ import {nextGoalDue} from '../domain/goals/goal-trigger.js';
 interface Options{
   port:GoalRuntimePort;store:GoalSchedulingPort;
   plan(input:GoalOccurrencePlanInput):Promise<readonly GoalTaskSpec[]|null>;
-  canModel?():boolean;
+  canModel?():boolean;canExecute?():boolean;
   canPlan?(input:GoalOccurrencePlanInput):boolean;
   execute(claim:GoalClaim,signal:AbortSignal):Promise<void>;
   verify(input:GoalVerificationInput):Promise<string|null>;
@@ -71,7 +72,7 @@ export class GoalRuntimeScheduler{
     this.collect(now);
     for(const blocked of store.blockedPlans(16)){
       const g=port.getGoal(blocked.goalId);
-      if(blocked.reason==='goal_capability_unavailable'&&g?.state==='active'&&g.revision===blocked.goalRevision&&this.d.canPlan?.({occurrence:blocked,definition:g.definition,signal:this.controller.signal}))store.wakePlan(blocked.goalId,blocked.key);
+      if(blocked.reason==='goal_capability_unavailable'&&g?.state==='active'&&g.revision===blocked.goalRevision&&this.d.canPlan?.({occurrence:blocked,definition:scopeGoalForTrigger(g.definition,blocked.triggerId),signal:this.controller.signal}))store.wakePlan(blocked.goalId,blocked.key);
     }
     while(this.planning.size<2&&(!this.d.canModel||this.d.canModel())){
       const c=store.claimPlan(now,60000);
@@ -84,6 +85,8 @@ export class GoalRuntimeScheduler{
     for(const row of store.runnableTasks(128)){
       if(this.running.size>=(this.d.maxConcurrent??7)||this.controller.signal.aborted)break;
       if(this.running.has(row.taskId))continue;
+      if(this.d.canExecute&&!this.d.canExecute()){port.waitProvider?.(row.taskId,now);continue;}
+      port.restoreProvider?.(row.taskId,now);
       if(this.d.ensureWorker?.(row.runId,row.taskId)===false){port.waitCapability?.(row.taskId,now);continue;}
       const claim=port.claim(row.taskId,now,30000);
       if(!claim)continue;
@@ -101,12 +104,13 @@ export class GoalRuntimeScheduler{
     try{
       if(!g||g.revision!==c.occurrence.goalRevision||g.state!=='active')return;
       if(c.tasks){port.startRun(g.definition.id,c.occurrence.key,c.tasks,this.now());return;}
-      const input={occurrence:c.occurrence,definition:g.definition,signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(55000)])};
+      const definition=scopeGoalForTrigger(g.definition,c.occurrence.triggerId);
+      const input={occurrence:c.occurrence,definition,signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(55000)])};
       if(this.d.canPlan&&!this.d.canPlan(input)){store.settlePlan(c,null,'goal_capability_unavailable',this.now());return;}
       const tasks=await this.d.plan(input);
       if(tasks){
-        validateGoalPlan(tasks,g.definition.maxTasksPerRun);
-        if(g.definition.requiredCapabilities?.some(cap=>!tasks.some(t=>t.capabilities.includes(cap))))throw Error('Missing required capability');
+        validateGoalPlan(tasks,definition.maxTasksPerRun);
+        if(definition.requiredCapabilities?.some(cap=>!tasks.some(t=>t.capabilities.includes(cap))))throw Error('Missing required capability');
       }
       if(this.controller.signal.aborted)return;
       if(store.settlePlan(c,tasks,tasks?'validated':'goal_plan_requires_input',this.now())&&tasks)port.startRun(g.definition.id,c.occurrence.key,tasks,this.now());

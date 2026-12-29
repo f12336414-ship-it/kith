@@ -2,7 +2,7 @@ import {scheduleText,renderGrowth,renderWork,bindMemory} from './goal-user-panel
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'等待执行',running:'执行中',waiting:'等待条件',verifying:'待独立验收',succeeded:'已验收',failed:'未完成',cancelled:'已取消',eligible:'可用',draining:'回收中',quarantined:'已隔离',archived:'已归档'};
-const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',budget:'目标预算已达上限'};
+const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',provider:'等待模型执行环境恢复',budget:'目标预算已达上限'};
 let snapshot,view='chat',tab='once',loading=false,lastSnapshot='',lastChat='',lastFull=0;const legacyCache=new Map();
 const btn=(text,action,id,revision='')=>`<button data-action="${esc(action)}" data-id="${esc(id)}" data-revision="${esc(revision)}">${esc(text)}</button>`;
 const UNTIL_REVOKED=253402300799999;
@@ -24,7 +24,7 @@ function goalAuthorization(g){
 }
 function capabilityGaps(g){
   const reasons={intent_unresolved:'目标能力待识别',authorization_required:'待目标授权',service_offline:'服务暂不可用，等待恢复',candidate_skill:'候选 Skill 待独立评估',binding_unavailable:'绑定或依赖暂不可用',not_in_pool:'能力池没有已验证的实现'};
-  return (g.capabilityGaps??[]).length?'<details><summary>未满足的执行条件（'+g.capabilityGaps.length+'）</summary>'+g.capabilityGaps.map(c=>'<p class="meta">'+esc(c.capability)+' · '+esc(reasons[c.reason]??c.reason)+(c.candidates?.length?' · '+esc(c.candidates.join('、')):'')+'</p>').join('')+'</details>':'';
+  return (g.capabilityGaps??[]).length?'<details><summary>未满足的执行条件（'+g.capabilityGaps.length+'）</summary>'+g.capabilityGaps.map(c=>'<p class="meta">'+esc(c.capability)+' · '+esc(reasons[c.reason]??c.reason)+(g.discovery?.some(d=>d.capability===c.capability)?' · 发现状态 '+esc(({resolved:'已恢复',cooldown:'等待重试',submitted:'已提交核验',proposed:'已准备获取方案',exhausted:'自主尝试已达限额',stopped:'已停止'})[g.discovery.find(d=>d.capability===c.capability).state]??'待核实'):'')+(c.candidates?.length?' · '+esc(c.candidates.join('、')):'')+'</p>').join('')+'</details>':'';
 }
 function legacyPanel(g){
   if(!g.legacy)return '';
@@ -46,6 +46,8 @@ function message(text){$('notice').textContent=text;$('notice').hidden=!text;}
 function render(){
   if(!snapshot)return;
   $('status').textContent=snapshot.stopped?'调度已急停':snapshot.mode==='active'?'目标调度运行':'候选调度运行';
+  if(snapshot.models?.chat.blocked)$('status').textContent+=' · 对话模型待恢复';
+  if(snapshot.models?.task.blocked)$('status').textContent+=' · 任务模型待恢复';
   if(snapshot.models&&!snapshot.models.chat.configured)$('status').textContent+=' · 对话模型待配置';
   if(snapshot.models&&!snapshot.models.task.configured)$('status').textContent+=' · 任务模型待配置';
   if(snapshot.memory?.enabled&&snapshot.memory.blocked)$('status').textContent+=' · 记忆数据集待核实';
@@ -62,6 +64,7 @@ function render(){
   ${r.state==='active'||r.state==='verifying'?`<div class="actions">${btn(r.mode==='paused'?'恢复执行':'暂停执行',r.mode==='paused'?'run-resume':'run-pause',r.id,r.revision)}${btn('取消执行','run-cancel',r.id,r.revision)}</div>`:''}
   <details><summary>执行步骤与实际回执</summary>${r.tasks.map(t=>`<div class="meta"><strong>${esc(t.title)}</strong> ${chip(t.state)} ${esc(blockers[t.blocker]??'')}${(t.incidents??[]).map(i=>'<p class="meta">问题记录：'+esc(i.suspectedLayer)+' · '+esc(i.state)+' · '+esc(i.evidence.code)+'</p>').join('')}${(t.artifacts??[]).map(a=>'<p><a target="_blank" rel="noopener" href="/api/goal-runtime/browser-artifacts/'+encodeURIComponent(a.id)+'">查看本次截图</a> · '+esc(a.target)+'</p>').join('')}${t.attempts.map(a=>`<p>${esc(a.workerId)} · 第 ${a.number} 次 · ${a.stopped?'执行已停止':'停止未核实'}</p>${a.observation?`<pre>${esc(a.observation)}</pre>`:''}`).join('')}</div>`).join('')}</details></article>`).join(''):goals.map(g=>`<article class="card"><div class="card-head"><strong>${esc(g.title)}</strong>${chip(g.state)}</div><p>${esc(g.objective)}</p><p class="meta">${esc(scheduleText(g))}</p><div class="meta">${snapshot.runs.filter(r=>r.goalId===g.id).length} 次执行 · ${esc(snapshot.occurrences.find(o=>o.goalId===g.id)?.reason==='goal_budget_exhausted'?'目标预算已达上限':snapshot.occurrences.find(o=>o.goalId===g.id)?.reason??'')}</div><div class="actions">${g.state==='active'||g.state==='paused'&&!(g.legacy&&g.requiredCapabilities?.includes('capability.unresolved'))?btn(g.state==='paused'?'恢复目标':'暂停目标',g.state==='paused'?'goal-resume':'goal-pause',g.id,g.revision):''}${g.kind==='recurring'&&g.state==='active'?btn('执行一次','goal-run',g.id):''}${g.kind==='recurring'&&['active','paused'].includes(g.state)&&!(g.triggerSpec??[]).some(t=>t.kind==='event'||t.objective)&&(g.triggerSpec??[]).filter(t=>t.kind!=='manual').length<=1?btn('调整计划','goal-revise',g.id,g.revision):''}${g.state!=='archived'?btn('停止并归档','goal-archive',g.id,g.revision):''}${goalAuthorization(g)}${capabilityGaps(g)}${legacyPanel(g)}${occurrenceBudget(g)}</div></article>`).join('');
   if(!$('task-list').innerHTML)$('task-list').innerHTML='<p class="muted">暂时没有记录。</p>';
+  $('model-status').innerHTML=snapshot.models?'<details class="card"><summary>模型与执行环境</summary>'+['chat','task'].map(lane=>{const m=snapshot.models[lane];return '<p class="meta">'+(lane==='chat'?'对话':'任务')+' · '+esc(m.label)+' · '+esc(m.status)+'</p>'+(m.blocked?'<p class="meta">预计重新探测 '+esc(new Date(m.retryAt).toLocaleString())+'</p>'+btn('重新核实','model-retry',lane):'');}).join('')+'</details>':'';
   renderWork(snapshot,esc,chip,btn);
   renderGrowth(snapshot,esc,chip);
 }
@@ -103,6 +106,7 @@ document.addEventListener('click',async e=>{
     if(!window.confirm('撤销后将安全停止此目标的相关外部操作。已发生的操作不会撤回。'))return;
     route='/goals/'+id+'/authorization';body={authorization:{...root,revision:root.revision+1,revokedAt:Date.now()}};
   }
+  else if(a==='model-retry'){route='/models/retry';body={lane:b.dataset.id};}
   else if(a==='goal-archive'){if(!window.confirm('停止后续触发并安全取消正在执行的工作？历史记录不会删除，已发生的外部操作不会撤回。'))return;route='/goals/'+id+'/archive';body={revision:Number(revision)};}
   else if(a==='goal-revise'){const g=snapshot.goals.find(v=>v.id===b.dataset.id);const current=g?.triggerSpec?.find(t=>t.kind==='interval');const raw=window.prompt('改为每隔多少分钟执行？填 0 表示仅手动触发。新计划将在当前运行结束后生效；原有每日或事件计划将被替换。',String(current?current.intervalMs/60000:0));if(raw===null)return;const interval=Number(raw);if(!Number.isInteger(interval)||interval<0||interval>43200){message('请输入 0 到 43200 分钟');return;}route='/goals/'+id+'/revise';body={revision:Number(revision),intervalMinutes:interval};}
   else if(a?.startsWith('goal-')){route='/goals/'+id+'/'+a.slice(5);body=a==='goal-run'?{requestId:crypto.randomUUID()}:{revision:Number(revision)};}
