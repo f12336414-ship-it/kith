@@ -1,6 +1,6 @@
 import {nativeAdapterLabel,nativeStatusMarkup} from './model-native-status.js';
 import {renderGrowth,bindMemory} from './goal-user-panels.js';
-import {createTasksController} from './goal-app-tasks.js';
+import {createTasksController,buildAdoptDraft} from './goal-app-tasks.js';
 import {renderOffice} from './goal-app-work.js';
 import {initGoalSettings} from './goal-app-settings.js';
 import {ICONS} from './icons.js';
@@ -18,7 +18,7 @@ const sendButton=requiredControl('btn-send',HTMLButtonElement);
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'等待执行',running:'执行中',waiting:'等待条件',verifying:'待独立验收',succeeded:'已验收',failed:'未完成',cancelled:'已取消',eligible:'可用',draining:'回收中',quarantined:'已隔离',archived:'已归档'};
 const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',provider:'等待模型执行环境恢复',budget:'目标预算已达上限'};
-let snapshot,view='chat',tab='once',loading=false,lastSnapshot='',lastChat='',lastFull=0;const legacyCache=new Map();
+let snapshot,view='chat',tab='once',loading=false,lastSnapshot='',lastChat='',lastFull=0,adoptLegacyTarget=null;const legacyCache=new Map();
 const btn=(text,action,id,revision='')=>`<button type="button" class="btn btn-sm" data-action="${esc(action)}" data-id="${esc(id)}" data-revision="${esc(revision)}">${esc(text)}</button>`;
 const UNTIL_REVOKED=253402300799999;
 const permissionChoice=(risk,mode,id,allowDeny=false)=>{
@@ -85,7 +85,27 @@ function selectTab(next,preserveFilter=false){tab=next;if(!preserveFilter)tasks.
 const tasks=createTasksController({esc,chip,btn,empty,states,blockers,goalAuthorization,triggerScopes,capabilityGaps,legacyPanel,occurrenceBudget,onSelectTab:(next,preserveFilter)=>selectTab(next,preserveFilter)});
 function filterTasks(){tasks.filterTasks();}
 function openNewGoal(){
+  adoptLegacyTarget=null;
+  newGoalForm.reset();
+  $('adopt-legacy-wrap').hidden=true;
+  $('new-goal-title').textContent='交给 Kith 一个目标';
+  const submit=newGoalForm.querySelector('button[type=submit]');if(submit)submit.textContent='提交目标';
   goalKind.value=tab==='recurring'?'recurring':'once';$('interval-label').hidden=goalKind.value!=='recurring';
+  if(!newGoalDialog.open)newGoalDialog.showModal();objectiveField.focus();
+}
+function openAdoptLegacy(goalId){
+  const g=snapshot?.goals.find(x=>x.id===goalId);if(!g)return;
+  const draft=buildAdoptDraft(g);
+  adoptLegacyTarget={id:g.id,revision:g.revision};
+  objectiveField.value=draft.objective;
+  goalKind.value=draft.kind;
+  $('interval-label').hidden=draft.kind!=='recurring';
+  requiredControl('goal-interval',HTMLInputElement).value=draft.intervalMinutes?String(draft.intervalMinutes):'';
+  requiredControl('goal-acceptance',HTMLInputElement).value=draft.acceptance;
+  requiredControl('adopt-archive-old',HTMLInputElement).checked=true;
+  $('adopt-legacy-wrap').hidden=false;
+  $('new-goal-title').textContent='确认并恢复为新版任务';
+  const submit=newGoalForm.querySelector('button[type=submit]');if(submit)submit.textContent='确认并启用';
   if(!newGoalDialog.open)newGoalDialog.showModal();objectiveField.focus();
 }
 $('btn-open-drawer').addEventListener('click',()=>{$('sidebar').classList.add('open');$('drawer-backdrop').classList.add('open');});
@@ -139,7 +159,18 @@ newGoalForm.addEventListener('submit',async e=>{
   const acceptance=String(f.get('acceptance')).trim()||'完成目标并提供可核实的结果';
   const prefix=kind==='once'?'请创建一次性目标：':interval>=1?'请创建长期目标（每隔 '+interval+' 分钟）：':'请创建长期目标（手动触发）：';
   const submit=newGoalForm.querySelector('button[type=submit]');if(!(submit instanceof HTMLButtonElement)||submit.disabled)return;submit.disabled=true;
-  try{await api('/chat',{requestId:crypto.randomUUID(),text:prefix+objective+'\n验收标准：'+acceptance});newGoalForm.reset();$('interval-label').hidden=true;message('已交给 Kith 理解目标及装配能力，登记后会出现在任务列表。');selectTab(kind);newGoalDialog.close();await refresh(true);}catch(error){message(error.message);}finally{submit.disabled=false;}
+  try{
+    await api('/chat',{requestId:crypto.randomUUID(),text:prefix+objective+'\n验收标准：'+acceptance});
+    const adopted=adoptLegacyTarget;
+    const shouldArchive=adopted&&requiredControl('adopt-archive-old',HTMLInputElement).checked;
+    if(shouldArchive)await api('/goals/'+encodeURIComponent(adopted.id)+'/archive',{revision:adopted.revision}).catch(()=>undefined);
+    adoptLegacyTarget=null;$('adopt-legacy-wrap').hidden=true;
+    newGoalForm.reset();$('interval-label').hidden=true;
+    $('new-goal-title').textContent='交给 Kith 一个目标';
+    submit.textContent='提交目标';
+    message(adopted?(shouldArchive?'已提交新版任务并归档原旧版暂停记录。':'已提交新版任务，原旧版记录保留在暂停列表。'):'已交给 Kith 理解目标及装配能力，登记后会出现在任务列表。');
+    selectTab(kind);newGoalDialog.close();await refresh(true);
+  }catch(error){message(error.message);}finally{submit.disabled=false;}
 });
 document.addEventListener('keydown',e=>{tasks.handleKeydown(e);});
 document.addEventListener('click',async e=>{
@@ -151,6 +182,7 @@ document.addEventListener('click',async e=>{
   if(b.dataset.prompt){chatInput.value=b.dataset.prompt;chatInput.focus();return;}
   if(b.dataset.viewLink||b.matches('.nav-item[data-view]')){switchView(b.dataset.viewLink||b.dataset.view);return;}
   if(b.hasAttribute('data-new-goal')){openNewGoal();return;}
+  if(b.dataset.adoptLegacy){openAdoptLegacy(b.dataset.adoptLegacy);return;}
   if(b.dataset.runLink){switchView('tasks');taskFilter.value='';tasks.selectRun(b.dataset.runLink);return;}
   if(!snapshot)return;
   if(b.dataset.tab&&b.closest('#tabs')){selectTab(b.dataset.tab);return;}

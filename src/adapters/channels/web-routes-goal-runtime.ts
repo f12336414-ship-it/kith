@@ -22,6 +22,7 @@ interface Options{
   discovery?(goalId:string,revision:number):readonly GoalDiscoveryRecord[];
   capabilityGaps?(goal:GoalDefinition,revision:number):readonly {capability:string;reason:string;candidates:readonly string[]}[];
   legacyHistory?(id:string,workMessagesBefore?:number):unknown;legacyReview?(id:string,revision:number):Promise<boolean>;
+  legacyReviewStatus?(id:string):{canAutoReview:boolean;reasons:string[];originalState?:string}|null;
   memorySearch?(query:string,signal:AbortSignal):Promise<unknown>;
   memoryMutate?(action:'correct'|'forget',id:string,revision:number,operationId:string,value?:string):Promise<{state:string;reason:string}>;
   memoryRebind?(expectedGenerationId?:string):Promise<{state:string;reason:string}>;
@@ -41,7 +42,7 @@ interface Options{
 export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
   const snapshot=()=>({
     eventSeq:d.port.latestEventSeq?.()??0,stopped:d.isStopped(),mode:d.mode?.()??'isolated',memory:d.memoryHealth?.(),models:d.modelHealth?.(),sandboxCandidates:d.sandboxCandidates?.(),
-    goals:d.port.listGoals().map(g=>({id:g.definition.id,revision:g.revision,state:g.state,kind:g.definition.kind,title:d.sanitize(g.definition.title),objective:d.sanitize(g.definition.objective),requiredCapabilities:g.definition.requiredCapabilities,capabilityGaps:d.capabilityGaps?.(g.definition,g.revision),discovery:d.discovery?.(g.definition.id,g.revision),legacy: g.definition.id.startsWith('legacy:'),triggerSpec:g.definition.triggerSpec,nextDue:g.definition.triggerSpec?.map(t=>({id:t.id,at:d.store.cursor(g.definition.id,g.revision,t.id)})),pendingSchedule:d.port.pendingSchedule?.(g.definition.id)?.definition.triggerSpec,acceptance:g.definition.acceptance.map(d.sanitize),authorizationRef:g.definition.authorizationRef,authorizationProposal:g.definition.authorizationProposal?.map(r=>({...r,target:d.sanitize(r.target)})),authorization:g.definition.authorizationRef?d.authorization?.(g.definition.authorizationRef):null})),
+    goals:d.port.listGoals().map(g=>({id:g.definition.id,revision:g.revision,state:g.state,kind:g.definition.kind,title:d.sanitize(g.definition.title),objective:d.sanitize(g.definition.objective),requiredCapabilities:g.definition.requiredCapabilities,capabilityGaps:d.capabilityGaps?.(g.definition,g.revision),discovery:d.discovery?.(g.definition.id,g.revision),legacy: g.definition.id.startsWith('legacy:'),legacyReviewStatus:g.definition.id.startsWith('legacy:')?(d.legacyReviewStatus?.(g.definition.id)??null):null,triggerSpec:g.definition.triggerSpec,nextDue:g.definition.triggerSpec?.map(t=>({id:t.id,at:d.store.cursor(g.definition.id,g.revision,t.id)})),pendingSchedule:d.port.pendingSchedule?.(g.definition.id)?.definition.triggerSpec,acceptance:g.definition.acceptance.map(d.sanitize),authorizationRef:g.definition.authorizationRef,authorizationProposal:g.definition.authorizationProposal?.map(r=>({...r,target:d.sanitize(r.target)})),authorization:g.definition.authorizationRef?d.authorization?.(g.definition.authorizationRef):null})),
     runs:d.port.listRuns(100).map(r=>({id:r.id,goalId:r.goalId,goalRevision:r.goalRevision,key:r.triggerKey,verifications:d.store.verificationStatus?.(r.id),budget:d.budgetUsage?.({goalId:r.goalId,revision:r.goalRevision,key:r.triggerKey}),title:d.sanitize(r.definition.title),state:r.state,mode:r.mode,revision:r.controlRevision,accepted:!!r.acceptedEvidence,
       tasks:d.port.listTasks(r.id).map(t=>({id:t.id,title:d.sanitize(t.objective),state:t.state,blocker:t.blocker,incidents:d.incidents?.(t.id),artifacts:d.browserArtifacts?.(t.id).map(a=>({...a,target:d.sanitize(a.target)})),accepted:!!t.acceptedEvidence,
         attempts:d.port.attempts(t.id).map(a=>({id:a.id,workerId:a.workerId,number:a.number,state:a.state,stopped:!!a.stopEvidence,sandbox:d.sandboxPlacement?.(a.id),observation:a.observation?d.sanitize(a.observation).slice(0,6000):null}))}))})),
@@ -133,7 +134,10 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
           if(!root||root.goalId!==id)throw new HttpError(400,'目标授权不匹配');
           accepted=d.installRoot(root);
         }else if(goal[2]==='review-legacy'&&d.legacyReview){
+          const status=d.legacyReviewStatus?.(id);
+          if(status&&!status.canAutoReview)throw new HttpError(409,status.reasons.join('；')||'此迁移任务无法自动核实，请点击「确认并恢复为新版任务」');
           accepted=Number.isSafeInteger(body.revision)&&await d.legacyReview(id,Number(body.revision));
+          if(!accepted)throw new HttpError(409,'自动核实未通过（可能涉及未认证外部写入或触发范围不匹配），请点击「确认并恢复为新版任务」手动确认');
         }else if(goal[2]==='archive'&&d.port.archiveGoal){
           accepted=Number.isSafeInteger(body.revision)&&d.port.archiveGoal(id,Number(body.revision),now);
         }else if(goal[2]==='revise'&&d.requestSchedule){

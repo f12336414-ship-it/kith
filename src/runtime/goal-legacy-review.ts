@@ -47,6 +47,21 @@ function triggerReviews(g:GoalDefinition,raw:unknown,required:readonly string[],
 /** Reconcile a paused imported goal in-place. Review cannot dispatch, mutate an account or grant authority. */
 export class GoalLegacyReview{
   constructor(private readonly d:Options){}
+  inspect(id:string):{canAutoReview:boolean;reasons:string[];originalState?:string}|null{
+    const g=this.d.goal(id),legacy=this.d.legacy(id);
+    if(!g||!legacy)return null;
+    const reasons:string[]=[];
+    if(g.state!=='paused')reasons.push('当前任务不是暂停状态');
+    if(['done','completed','archived','cancelled','failed'].includes(legacy.originalState??''))reasons.push('原旧版任务已结束，仅作历史存档');
+    if(legacy.sourceTable==='workstreams'&&legacy.unmappedTriggerCount!==0){
+      reasons.push(legacy.unmappedTriggerCount===null?'旧版触发条件覆盖不完整，无法自动核实':`存在 ${legacy.unmappedTriggerCount} 条旧版触发条件未自动迁移，需你确认新的执行计划`);
+    }
+    const meta=legacy.metadata as {objectiveEvidence?:string;autonomy?:string}|null;
+    if(legacy.sourceTable==='workstreams'&&!['project_snapshot','exact_scheduled_objectives'].includes(meta?.objectiveEvidence??'')){
+      reasons.push('原工位说明过长或受限，无法自动原位核实，需由你确认新目标内容');
+    }
+    return {canAutoReview:reasons.length===0,reasons,originalState:legacy.originalState};
+  }
   async prepare(id:string,revision:number){
     const g=this.d.goal(id),legacy=this.d.legacy(id);
     if(!g||!legacy||g.revision!==revision||g.state!=='paused'||['done','completed','archived','cancelled','failed'].includes(legacy.originalState??''))return false;

@@ -117,6 +117,39 @@ export function humanCapability(cap) {
   return Object.hasOwn(CAPABILITY_LABELS, key) ? CAPABILITY_LABELS[key] : key;
 }
 
+const PLACEHOLDER_ACCEPTANCE = '原目标及验收条件需核实；历史记录不视为新执行证明';
+const TERMINAL_LEGACY_STATES = new Set(['done', 'completed', 'archived', 'cancelled', 'failed']);
+
+/** Build a concise editable draft so the owner can confirm and reactivate a legacy paused Goal. */
+export function buildAdoptDraft(g) {
+  const kind = g?.kind === 'recurring' ? 'recurring' : 'once';
+  const intervalTrigger = (g?.triggerSpec ?? []).find((t) => t && t.kind === 'interval' && Number.isFinite(t.intervalMs) && t.intervalMs > 0);
+  const intervalMinutes = intervalTrigger ? Math.max(1, Math.round(intervalTrigger.intervalMs / 60000)) : '';
+  const title = String(g?.title ?? '').trim();
+  const summary = summarizeObjective(g?.objective, title);
+  const lines = [];
+  if (title) lines.push(title);
+  if (summary && summary !== '暂无目标说明' && summary !== title) lines.push(summary);
+  const triggerObjectives = (g?.triggerSpec ?? [])
+    .map((t) => (t && typeof t.objective === 'string' ? t.objective.trim() : ''))
+    .filter((o) => o && o !== summary);
+  if (triggerObjectives.length) {
+    const joined = triggerObjectives.join('；');
+    lines.push(`定时计划：${joined.length > 260 ? `${joined.slice(0, 259).trimEnd()}…` : joined}`);
+  }
+  const realAcceptance = (g?.acceptance ?? [])
+    .map((x) => String(x ?? '').trim())
+    .filter((x) => x && x !== PLACEHOLDER_ACCEPTANCE);
+  const acceptance = realAcceptance.length ? realAcceptance.join('；') : '按计划完成目标并提供可核实的结果';
+  const objective = lines.join('\n').trim();
+  return {
+    kind,
+    intervalMinutes: kind === 'recurring' ? intervalMinutes : '',
+    objective: objective.length > 600 ? `${objective.slice(0, 599).trimEnd()}…` : objective,
+    acceptance,
+  };
+}
+
 function goalStateGroup(state) {
   if (state === 'active') return 'active';
   if (state === 'paused') return 'paused';
@@ -274,7 +307,12 @@ export function createTasksController(deps) {
     const quickBtns = [];
     if (g.kind === 'recurring' && g.state === 'active') quickBtns.push(btn('执行一次', 'goal-run', g.id));
     if (g.state === 'active') quickBtns.push(btn('暂停', 'goal-pause', g.id, g.revision));
-    else if (g.state === 'paused' && !unresolvedLegacy) quickBtns.push(btn('恢复', 'goal-resume', g.id, g.revision));
+    else if (g.state === 'paused' && unresolvedLegacy) {
+      const rs = g.legacyReviewStatus;
+      if (rs && !rs.canAutoReview && !TERMINAL_LEGACY_STATES.has(rs.originalState ?? '')) {
+        quickBtns.push(`<button type="button" class="btn btn-sm btn-primary" data-adopt-legacy="${esc(g.id)}">确认恢复</button>`);
+      }
+    } else if (g.state === 'paused') quickBtns.push(btn('恢复', 'goal-resume', g.id, g.revision));
 
     return `<article class="task-row" data-goal-id="${esc(g.id)}" data-state="${esc(g.state)}" data-selected="${selected}" tabindex="0" role="button" aria-pressed="${selected}">
       <div class="task-row-head">
@@ -354,14 +392,30 @@ export function createTasksController(deps) {
     if (g.kind === 'recurring' && ['active', 'paused'].includes(g.state) && !(g.triggerSpec ?? []).some((t) => t.kind === 'event' || t.objective) && (g.triggerSpec ?? []).filter((t) => t.kind !== 'manual').length <= 1) {
       actionButtons.push(btn('调整计划', 'goal-revise', g.id, g.revision));
     }
+    const reviewStatus = g.legacyReviewStatus;
+    const terminalLegacy = TERMINAL_LEGACY_STATES.has(reviewStatus?.originalState ?? '');
     if (unresolvedLegacy && g.state === 'paused') {
-      actionButtons.push(btn('核实能力并准备恢复', 'goal-review-legacy', g.id, g.revision));
+      if (reviewStatus && !reviewStatus.canAutoReview) {
+        actionButtons.push(`<button type="button" class="btn btn-sm ${terminalLegacy ? '' : 'btn-primary'}" data-adopt-legacy="${esc(g.id)}">${terminalLegacy ? '以此为模板新建' : '确认并恢复为新版任务'}</button>`);
+      } else {
+        actionButtons.push(btn('核实能力并准备恢复', 'goal-review-legacy', g.id, g.revision));
+        actionButtons.push(`<button type="button" class="btn btn-sm" data-adopt-legacy="${esc(g.id)}">确认并重建启用</button>`);
+      }
     }
     if (g.state !== 'archived') actionButtons.push(btn('停止并归档', 'goal-archive', g.id, g.revision));
 
     const alerts = [];
     if (unresolvedLegacy && g.state === 'paused') {
-      alerts.push('此任务来自旧版迁移，当前默认暂停。请先核实能力与执行范围后再恢复，不会自动重放历史操作。');
+      if (reviewStatus && !reviewStatus.canAutoReview) {
+        for (const reason of reviewStatus.reasons ?? []) alerts.push(reason);
+        alerts.push(
+          terminalLegacy
+            ? '此记录在旧版中已结束，不会自动恢复；如需再次执行，可点击「以此为模板新建」。'
+            : '点击上方「确认并恢复为新版任务」确认目标与周期，即可作为新版任务立即启用（提交时可自动归档原旧版暂停记录）。'
+        );
+      } else {
+        alerts.push('此任务来自旧版迁移，当前默认暂停。请先核实能力与执行范围后再恢复，不会自动重放历史操作。');
+      }
     } else if (occReason) {
       alerts.push(`最近触发状态：${occReason}`);
     }
@@ -689,7 +743,7 @@ export function createTasksController(deps) {
       return true;
     }
 
-    if (target.closest('[data-action], [data-run-link], [data-new-goal], a, summary, select, input, textarea')) {
+    if (target.closest('[data-action], [data-run-link], [data-new-goal], [data-adopt-legacy], a, summary, select, input, textarea')) {
       return false;
     }
 

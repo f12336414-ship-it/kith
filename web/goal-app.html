@@ -117,6 +117,7 @@
     <div class="field"><label for="goal-objective">你希望完成什么？</label><textarea id="goal-objective" name="objective" required rows="4" placeholder="例如：整理资料，并给出可核实的结论"></textarea></div>
     <div class="field-row"><div class="field"><label for="goal-kind">类型</label><select id="goal-kind" name="kind"><option value="once">临时任务</option><option value="recurring">长期任务</option></select></div><div id="interval-label" class="field" hidden><label for="goal-interval">间隔（分钟，留空手动）</label><input id="goal-interval" name="interval" min="1" type="number"/></div></div>
     <div class="field"><label for="goal-acceptance">验收标准（可选）</label><input id="goal-acceptance" name="acceptance" placeholder="完成目标并提供可核实的结果"/></div>
+    <label id="adopt-legacy-wrap" class="adopt-legacy-opt" hidden><input type="checkbox" id="adopt-archive-old" name="archiveOld" checked/><span>提交新版任务后，自动归档原旧版暂停记录</span></label>
     <div class="row-actions candidate-form-actions"><button type="button" class="btn" data-close-dialog="new-goal-dialog">取消</button><button type="submit" class="btn btn-primary">提交目标</button></div>
   </form>
 </dialog>

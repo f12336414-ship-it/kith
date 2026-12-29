@@ -223,6 +223,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
     discovery:host.discovery.list,
     legacyHistory:(id,before)=>host.legacyHistory.goal(id,before),
     legacyReview:(id,r)=>host.legacyReview.prepare(id,r),
+    legacyReviewStatus:id=>host.legacyReview.inspect(id),
     recentIncidents:()=>host.incidents.recent().map(i=>({...i,diagnostic:host.diagnostics.status(i.id),issueDraft:host.diagnostics.issueDraft(i.id)})),
     memorySearch:async(q,s)=>({
       local:host.chatStore.searchHistory(q,20).map(m=>({...m,text:redactSecrets(m.text)})),

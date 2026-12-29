@@ -354,3 +354,4 @@
   .task-facts-grid{grid-template-columns:minmax(0,1fr)}
   .task-kpi-pill{padding:5px 10px;font-size:11.5px}
 }
+.adopt-legacy-opt{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-muted);cursor:pointer}

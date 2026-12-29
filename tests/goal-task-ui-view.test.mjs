@@ -5,7 +5,11 @@ import {
   summarizeObjective,
   formatShortSchedule,
   humanCapability,
+  buildAdoptDraft,
 } from '../web/goal-app-tasks.js';
+import { GoalLegacyReview } from '../dist/runtime/goal-legacy-review.js';
+import { createGoalRuntimeRoutes } from '../dist/adapters/channels/web-routes-goal-runtime.js';
+import { HttpError } from '../dist/adapters/channels/web-http.js';
 
 test('extractFrontmatter parses YAML key-value pairs and strips header cleanly', () => {
   const raw = [
@@ -102,4 +106,93 @@ test('humanCapability maps known identifiers and preserves unknown ones', () => 
   assert.equal(humanCapability('capability.unresolved'), '待核实能力');
   assert.equal(humanCapability('csdn.write'), 'CSDN 发布 / 草稿');
   assert.equal(humanCapability('custom.tool'), 'custom.tool');
+});
+
+test('buildAdoptDraft extracts clean editable objective, interval, and real acceptance', () => {
+  const legacyRecurring = {
+    kind: 'recurring',
+    title: 'X 热点雷达与运营',
+    objective: '---\nstatus: active\nautonomy: draft\n---\n\n# X 热点雷达与运营\n\n## 目标与定位\n定期只读浏览 X 抓取 AI 热点。',
+    acceptance: ['原目标及验收条件需核实；历史记录不视为新执行证明'],
+    triggerSpec: [
+      { id: 'manual', kind: 'manual' },
+      { id: 'p1', kind: 'interval', intervalMs: 14400000, objective: '@MBene99866 只读巡检' },
+    ],
+  };
+  const draft = buildAdoptDraft(legacyRecurring);
+  assert.equal(draft.kind, 'recurring');
+  assert.equal(draft.intervalMinutes, 240);
+  assert.ok(draft.objective.includes('X 热点雷达与运营'));
+  assert.ok(draft.objective.includes('定期只读浏览 X 抓取 AI 热点。'));
+  assert.ok(draft.objective.includes('定时计划：@MBene99866 只读巡检'));
+  assert.ok(!draft.objective.includes('autonomy: draft'));
+  assert.equal(draft.acceptance, '按计划完成目标并提供可核实的结果');
+
+  const onceGoal = {
+    kind: 'once',
+    title: '整理报告',
+    objective: '请创建一次性目标：整理今天的实验报告。',
+    acceptance: ['输出 Markdown 总结'],
+    triggerSpec: null,
+  };
+  const onceDraft = buildAdoptDraft(onceGoal);
+  assert.equal(onceDraft.kind, 'once');
+  assert.equal(onceDraft.intervalMinutes, '');
+  assert.equal(onceDraft.acceptance, '输出 Markdown 总结');
+});
+
+test('GoalLegacyReview.inspect reports blocker reasons and review-legacy route surfaces clear 409 message', async () => {
+  const pausedGoal = { id: 'legacy:x-ops', revision: 1, state: 'paused', definition: { id: 'legacy:x-ops', kind: 'recurring', title: 'X', objective: 'obj', acceptance: [], constraints: [], requiredCapabilities: ['capability.unresolved'], authorizationRef: null, triggerSpec: null } };
+  let unmapped = 1;
+  let evidence = 'requires_bounded_review';
+  const review = new GoalLegacyReview({
+    goal: () => pausedGoal,
+    legacy: () => ({ sourceTable: 'workstreams', originalState: 'active', unmappedTriggerCount: unmapped, historicalEffectCount: 0, historicalWriteTaskCount: 0, metadata: { objectiveEvidence: evidence }, history: [] }),
+    open: () => { throw Error('should not invoke model when blocked'); },
+    capabilities: () => [],
+    resources: () => [],
+    revise: () => 2,
+    sanitize: (s) => s,
+    now: () => Date.now(),
+  });
+
+  const blocked = review.inspect('legacy:x-ops');
+  assert.equal(blocked?.canAutoReview, false);
+  assert.equal(blocked?.reasons.length, 2);
+  assert.ok(blocked?.reasons[0].includes('1 条旧版触发条件未自动迁移'));
+  assert.ok(blocked?.reasons[1].includes('原工位说明过长或受限'));
+
+  const route = createGoalRuntimeRoutes({
+    port: {
+      listGoals: () => [pausedGoal], listRuns: () => [], listTasks: () => [], attempts: () => [],
+      workers: () => [], listOccurrences: () => [], events: () => [],
+    },
+    store: { cursor: () => null },
+    createGoal: () => {},
+    installRoot: () => false,
+    pendingApprovals: () => [],
+    resolveApproval: () => false,
+    legacyReview: (id, r) => review.prepare(id, r),
+    legacyReviewStatus: (id) => review.inspect(id),
+    isStopped: () => false,
+    emergencyStop: () => false,
+    sanitize: (s) => s,
+  });
+
+  await assert.rejects(
+    () => route.handle({
+      url: new URL('http://127.0.0.1:3190/api/goal-runtime/goals/legacy%3Ax-ops/review-legacy'),
+      method: 'POST',
+      ownerSessionKey: 'owner-1',
+      authenticated: true,
+      readJson: async () => ({ revision: 1 }),
+      res: { setHeader: () => {} },
+      sendJson: () => {},
+    }),
+    (err) => err instanceof HttpError && err.statusCode === 409 && err.message.includes('1 条旧版触发条件未自动迁移')
+  );
+
+  unmapped = 0;
+  evidence = 'project_snapshot';
+  assert.deepEqual(review.inspect('legacy:x-ops'), { canAutoReview: true, reasons: [], originalState: 'active' });
 });

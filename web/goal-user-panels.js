@@ -16,7 +16,15 @@ const diagnosticLabels={queued:'等待诊断',running:'正在检查',backoff:'�
 const labels={observed:'待诊断',investigating:'诊断中',reproduced:'已复现',mitigated:'已缓解',verifying:'核实恢复',resolved:'已解决',blocked:'条件不足',closed_unresolved:'未解决关闭',active:'全局可用',candidate:'候选',retired:'已退役',quarantined:'隔离',promote:'本模型启用',retain:'本模型保留',retire:'本模型不再绑定',quarantine:'本模型禁用',insufficient:'证据不足'};
 export function scheduleText(g){
   if(g.kind!=='recurring')return '';
-  const formatted=(g.triggerSpec??[]).filter(t=>t.kind!=='manual').map(t=>t.kind==='interval'?'每 '+t.intervalMs/60000+' 分钟':t.kind==='daily'?'每天 '+t.scheduleLocalTime+' ('+t.scheduleTimeZone+')':'事件触发');
+  const formatted=(g.triggerSpec??[]).filter(t=>t.kind!=='manual').map(t=>{
+    if(t.kind==='interval'){
+      const minutes=t.intervalMs/60000;
+      if(minutes>=1440&&minutes%1440===0)return '每 '+minutes/1440+' 天';
+      if(minutes>=60&&minutes%60===0)return '每 '+minutes/60+' 小时';
+      return '每 '+Math.round(minutes)+' 分钟';
+    }
+    return t.kind==='daily'?'每天 '+t.scheduleLocalTime+' ('+t.scheduleTimeZone+')':'事件触发';
+  });
   const at=(g.nextDue??[]).filter(t=>t.at!==null).map(t=>t.at).sort((a,b)=>a-b)[0];
   return (formatted.join(' · ')||'手动触发')+(g.state==='active'&&at?' · 下次 '+new Date(at).toLocaleString():'')+(g.pendingSchedule?' · 新计划将在本次结束后生效':'');
 }
