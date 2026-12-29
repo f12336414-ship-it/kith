@@ -6,7 +6,7 @@ export function materializeWorkerCapabilities(bindings:WorkerBindingSpec,skills:
   const services=bindings.mcp.flatMap(b=>{
     const matches=mcp.filter(s=>s.id===b.id&&s.version===b.version&&s.health==='available');
     if(matches.length!==1){unavailable.push({kind:'mcp',id:b.id,reason:'unverified_or_unavailable'});return [];}
-    for(const tool of matches[0].tools)for(const c of tool.provides)if(validCap.test(c))result.add(c);
+    for(const tool of matches[0].tools)for(const c of tool.provides)if(typeof c==='string'&&validCap.test(c))result.add(c);
     return matches;
   });
   for(const b of bindings.skills){
@@ -15,12 +15,12 @@ export function materializeWorkerCapabilities(bindings:WorkerBindingSpec,skills:
     if(!skill||skill.requiresMcp.some(d=>!services.some(m=>m.id===d.serviceId&&m.tools.some(t=>t.name===d.tool)))){
       unavailable.push({kind:'skill',id:b.id,reason:'unverified_or_missing_dependency'});continue;
     }
-    for(const c of skill.provides)if(validCap.test(c))result.add(c);
+    for(const c of skill.provides)if(typeof c==='string'&&validCap.test(c))result.add(c);
   }
   return {bindings,available:[...result].sort(),unavailable};
 }
 export function validateWorker(w:GoalWorkerRegistration){
-  if(!w.id.trim()||w.id.length>256||!w.revision.trim()||w.revision.length>256||!Number.isSafeInteger(w.maxConcurrency)||w.maxConcurrency<1||w.maxConcurrency>7||typeof w.readOnly!=='boolean'||w.capabilities.available.some(c=>!validCap.test(c)))throw Error('Invalid Worker registration');
+  if(!w.id.trim()||w.id.length>256||!w.revision.trim()||w.revision.length>256||!Number.isSafeInteger(w.maxConcurrency)||w.maxConcurrency<1||w.maxConcurrency>7||typeof w.readOnly!=='boolean'||w.capabilities.available.some(c=>typeof c!=='string'||!validCap.test(c)))throw Error('Invalid Worker registration');
   if(w.lifecycle==='permanent'?(w.runId!==null||w.expiresAt!==null):w.lifecycle!=='temporary'||!w.runId||!Number.isSafeInteger(w.expiresAt)||w.expiresAt!<=0)throw Error('Invalid Worker lifetime');
   if(w.configFingerprint!==undefined&&!/^[a-f0-9]{64}$/.test(w.configFingerprint))throw Error('Invalid Worker configuration fingerprint');
   if(w.executionImageId!==undefined&&!/^[a-f0-9]{64}$/.test(w.executionImageId))throw Error('Invalid execution image identity');

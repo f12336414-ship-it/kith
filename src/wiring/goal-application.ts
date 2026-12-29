@@ -71,7 +71,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
   const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,chat:host.chat,createGoal:g=>host.kernel.createGoal(g),installRoot:r=>host.authority.installOwnerAuthorization(r),
     browserArtifacts:t=>host.browserJournal.listArtifacts(t),browserArtifact:id=>host.browserJournal.getArtifact(id),authorization:id=>host.port.root(id),skillVersions:()=>host.skills.versions(),incidents:t=>host.incidents.list(t),budgetUsage:s=>host.port.budgets.usage(s),extendBudget:(s,v,p,n)=>host.port.extendBudget(s,v,p,n),
     pendingScopeRequests:()=>host.port.pendingScopeRequests(),resolveScopeRequest:(id,v,a,n,m)=>host.port.resolveScopeRequest(id,v,a,n,m),
-    pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),mode:()=>host.port.runtimeMode(),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
+    pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),memoryHealth:()=>({enabled:!!settings.get().memoryService?.enabled,...host.memoryStore.health()}),mode:()=>host.port.runtimeMode(),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
   const web=new WebChannel(webDir,routes,new EventBus(),{port:process.env.KITH_PORT!==undefined?Number(process.env.KITH_PORT):undefined,
     sessions:new WebSessions(workspace),entryPage:'goal-candidate.html',getHealthStatus:()=>({online:true,mode:host.port.runtimeMode()==='active'?'goal-active':'goal-candidate'})});
   try{

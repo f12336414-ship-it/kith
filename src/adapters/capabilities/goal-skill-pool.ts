@@ -28,7 +28,7 @@ export class GoalSkillPool{
         const stat=fs.lstatSync(file);
         if(!stat.isFile()||stat.isSymbolicLink()||stat.size>128000)continue;
         const content=fs.readFileSync(file,'utf8');
-        const matches=rules.filter(r=>r?.id===entry.name&&Array.isArray(r.provides)&&r.provides.length<=32&&r.provides.every(x=>cap.test(x))&&Array.isArray(r.requiresMcp)&&r.requiresMcp.length<=16&&r.requiresMcp.every(x=>id.test(x.serviceId)&&id.test(x.tool)));
+        const matches=rules.filter(r=>r?.id===entry.name&&Array.isArray(r.provides)&&r.provides.length<=32&&r.provides.every(x=>typeof x==='string'&&cap.test(x))&&new Set(r.provides).size===r.provides.length&&Array.isArray(r.requiresMcp)&&r.requiresMcp.length<=16&&r.requiresMcp.every(x=>x&&typeof x.serviceId==='string'&&typeof x.tool==='string'&&id.test(x.serviceId)&&id.test(x.tool)));
         const rule=matches.length===1?matches[0]:undefined;
         const version=createHash('sha256').update(JSON.stringify([content,rule?.provides??[],rule?.requiresMcp??[]])).digest('hex');
         out.push({manifest:{id:entry.name,version,enabled:true,provides:rule?.provides??[],requiresMcp:rule?.requiresMcp??[]},content,reviewed:rule?.reviewedVersion===version,fixtures:Array.isArray(rule?.fixtures)?rule.fixtures.filter(f=>f&&id.test(f.id)&&typeof f.prompt==='string'&&f.prompt.length<=4000&&typeof f.expected==='string'&&f.expected.trim()&&f.expected.length<=1000).slice(0,12):[]});

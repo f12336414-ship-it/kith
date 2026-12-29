@@ -39,8 +39,8 @@ export class GoalMcpPool{
   }
   async refresh(){
     const configs=file<ExternalMcpConfig>(path.join(this.workspace,'config','mcp.json'),'servers'),rules=file<Rule>(path.join(this.workspace,'config','goal-mcp.json'),'readTools'),next:GoalMcpPoolEntry[]=[];
-    for(const c of configs.filter(c=>c.enabled&&c.transport==='http'&&c.url&&c.allowedLanes?.includes('task')&&name.test(c.name)).slice(0,16)){
-      const selected=rules.filter(r=>r.service===c.name&&name.test(r.tool)&&cap.test(r.capability)&&r.capability!=='goal.compute'&&!r.capability.startsWith('goal.compute.')&&name.test(r.targetArgument));
+    for(const c of configs.filter(c=>c&&c.enabled===true&&c.transport==='http'&&typeof c.url==='string'&&Array.isArray(c.allowedLanes)&&c.allowedLanes.includes('task')&&typeof c.name==='string'&&name.test(c.name)&&configs.filter(x=>x?.name===c.name).length===1).slice(0,16)){
+      const selected=rules.filter(r=>r&&r.service===c.name&&typeof r.tool==='string'&&typeof r.capability==='string'&&typeof r.targetArgument==='string'&&typeof r.reviewedDigest==='string'&&/^[a-f0-9]{64}$/.test(r.reviewedDigest)&&rules.filter(x=>x?.service===r.service&&x.tool===r.tool).length===1&&name.test(r.tool)&&cap.test(r.capability)&&r.capability!=='goal.compute'&&!r.capability.startsWith('goal.compute.')&&name.test(r.targetArgument));
       if(!selected.length)continue;
       let client:Client|undefined;
       const credentialStamp=()=>digest(Object.values(c.headerSecrets??{}).map(k=>this.secret(k)??'')),credential=credentialStamp(),version=digest([c,selected,credential]);
