@@ -8,6 +8,7 @@ import {
   buildAdoptDraft,
   findAdoptedGoal,
   matchesStateFilter,
+  latestRunIssue,
 } from '../web/goal-app-tasks.js';
 import { GoalLegacyReview } from '../dist/runtime/goal-legacy-review.js';
 import { createGoalRuntimeRoutes } from '../dist/adapters/channels/web-routes-goal-runtime.js';
@@ -234,4 +235,37 @@ test('matchesStateFilter hides archived goals from default view while keeping ru
   assert.equal(matchesStateFilter({ state: 'verifying', accepted: false }, 'runs', 'running'), true);
   assert.equal(matchesStateFilter({ state: 'succeeded', accepted: true }, 'runs', 'accepted'), true);
   assert.equal(matchesStateFilter({ state: 'cancelled', accepted: false }, 'runs', 'failed'), true);
+});
+
+test('latestRunIssue surfaces paused and verification-blocked active runs and ignores finished runs', () => {
+  assert.equal(latestRunIssue({ runs: [] }, 'g1'), null);
+  assert.equal(
+    latestRunIssue({
+      runs: [{ id: 'r-ok', goalId: 'g1', state: 'succeeded', mode: 'running', verifications: [], tasks: [] }],
+    }, 'g1'),
+    null
+  );
+  assert.equal(
+    latestRunIssue({
+      runs: [{ id: 'r-cancel', goalId: 'g1', state: 'cancelled', mode: 'paused', verifications: [{ state: 'blocked', reason: 'acceptance_not_verified' }], tasks: [] }],
+    }, 'g1'),
+    null
+  );
+  const issue = latestRunIssue({
+    runs: [{
+      id: 'r-stuck',
+      goalId: 'g1',
+      state: 'active',
+      mode: 'paused',
+      verifications: [{ state: 'blocked', reason: 'acceptance_not_verified' }],
+      tasks: [{ blocker: null }],
+    }],
+  }, 'g1');
+  assert.ok(issue);
+  assert.equal(issue.runId, 'r-stuck');
+  assert.equal(issue.paused, true);
+  assert.equal(issue.blockedVerifications, 1);
+  assert.deepEqual(issue.pills, ['执行已暂停', '验收未通过']);
+  assert.ok(issue.details.some((d) => d.includes('已暂停')));
+  assert.ok(issue.details.some((d) => d.includes('独立验收未通过')));
 });

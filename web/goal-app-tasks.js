@@ -120,6 +120,34 @@ export function humanCapability(cap) {
 const PLACEHOLDER_ACCEPTANCE = '原目标及验收条件需核实；历史记录不视为新执行证明';
 const TERMINAL_LEGACY_STATES = new Set(['done', 'completed', 'archived', 'cancelled', 'failed']);
 
+/** Detect paused or verification-blocked status on a Goal's latest active/verifying Run. */
+export function latestRunIssue(snapshot, goalId, blockerLabels = {}) {
+  const run = (snapshot?.runs ?? []).find((r) => r.goalId === goalId && ['active', 'verifying'].includes(r.state));
+  if (!run) return null;
+  const paused = run.mode === 'paused';
+  const blockedVerifications = (run.verifications ?? []).filter((v) => v.state === 'blocked');
+  const blockedReasons = [...new Set(
+    blockedVerifications
+      .map((v) => (v.reason === 'goal_provider_unavailable' ? '等待模型环境恢复后继续验收' : goalReasonText(v.reason)))
+      .filter(Boolean)
+  )];
+  const taskBlockers = [...new Set(
+    (run.tasks ?? [])
+      .filter((t) => t.blocker)
+      .map((t) => blockerLabels[t.blocker] ?? t.blocker)
+  )];
+  if (!paused && !blockedReasons.length && !taskBlockers.length) return null;
+  const pills = [];
+  if (paused) pills.push('执行已暂停');
+  if (blockedVerifications.length) pills.push('验收未通过');
+  else if (taskBlockers.length) pills.push(taskBlockers[0]);
+  const details = [];
+  if (paused) details.push('最近一次执行已暂停，未在后台继续运行。');
+  for (const reason of blockedReasons) details.push(`验收阻塞：${reason}`);
+  for (const blocker of taskBlockers) details.push(`步骤阻塞：${blocker}`);
+  return { runId: run.id, paused, blockedVerifications: blockedVerifications.length, pills, details };
+}
+
 /** Find a newly created non-legacy Goal relative to a prior ID snapshot. */
 export function findAdoptedGoal(goals, existingIds, expectedKind) {
   const created = (goals ?? []).filter((g) => g && !g.legacy && !existingIds.has(g.id));
@@ -315,6 +343,13 @@ export function createTasksController(deps) {
     const summary = summarizeObjective(g.objective, g.title);
     const schedule = formatShortSchedule(g);
     const pills = goalHintPills(g, occReason);
+    const runIssue = latestRunIssue(snapshot, g.id, blockers);
+    if (runIssue) {
+      for (const text of runIssue.pills) pills.push({ text, cls: 'warn' });
+    }
+    const latestRunText = latestRun
+      ? (runIssue?.paused ? ' · 最近执行已暂停' : runIssue?.blockedVerifications ? ' · 最近验收阻塞' : ` · 最近${states[latestRun.state] ?? latestRun.state}`)
+      : '';
     const selected = g.id === selectedGoalId;
     const unresolvedLegacy = g.legacy && g.requiredCapabilities?.includes('capability.unresolved');
     const quickBtns = [];
@@ -338,7 +373,7 @@ export function createTasksController(deps) {
       <div class="task-row-foot">
         <div class="task-row-meta">
           <span class="task-meta-chip">${esc(schedule)}</span>
-          <span class="task-meta-text">${runCount} 次执行${latestRun ? ` · 最近${esc(states[latestRun.state] ?? latestRun.state)}` : ''}</span>
+          <span class="task-meta-text">${runCount} 次执行${latestRunText}</span>
           ${occReason ? `<span class="task-meta-warn">${esc(occReason)}</span>` : ''}
         </div>
         ${quickBtns.length ? `<div class="task-row-actions">${quickBtns.join('')}</div>` : ''}
@@ -386,6 +421,7 @@ export function createTasksController(deps) {
     const occ = snapshot.occurrences.find((o) => o.goalId === g.id);
     const occReason = goalReasonText(occ?.reason);
     const goalRuns = snapshot.runs.filter((r) => r.goalId === g.id);
+    const runIssue = latestRunIssue(snapshot, g.id, blockers);
     const acceptedCount = goalRuns.filter((r) => r.accepted).length;
     const unresolvedLegacy = g.legacy && g.requiredCapabilities?.includes('capability.unresolved');
     const now = Date.now();
@@ -451,6 +487,7 @@ export function createTasksController(deps) {
       </header>
 
       ${actionButtons.length ? `<div class="task-detail-actions">${actionButtons.join('')}</div>` : ''}
+      ${runIssue ? `<div class="task-callout compact" data-tone="warn">${ICONS.alert}<div>${runIssue.details.map((d) => `<p>${esc(d)}</p>`).join('')}</div><button type="button" class="btn btn-sm" data-run-link="${esc(runIssue.runId)}">查看卡点执行</button></div>` : ''}
       ${alerts.length ? `<div class="task-callout" data-tone="warn">${ICONS.alert}<div>${alerts.map((a) => `<p>${esc(a)}</p>`).join('')}${occurrenceBudget(g)}</div></div>` : occurrenceBudget(g)}
 
       <div class="task-facts-grid">
@@ -502,6 +539,8 @@ export function createTasksController(deps) {
                 <span class="task-dot" data-state="${esc(r.state)}" aria-hidden="true"></span>
                 <span class="task-linked-run-title">${esc(r.title)}</span>
                 ${chip(r.state)}
+                ${r.mode === 'paused' && ['active', 'verifying'].includes(r.state) ? '<span class="task-mini-pill" data-tone="warn">已暂停</span>' : ''}
+                ${r.verifications?.some((v) => v.state === 'blocked') ? '<span class="task-mini-pill" data-tone="warn">验收阻塞</span>' : ''}
                 <span class="task-meta-text">${r.accepted ? '已验收' : '未验收'}</span>
               </button>
             </li>`).join('')}</ul>`
