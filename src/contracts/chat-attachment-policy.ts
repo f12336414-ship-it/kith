@@ -42,3 +42,21 @@ export function chatAttachmentByteLength(dataBase64: string): number {
   const padding = dataBase64.endsWith('==') ? 2 : dataBase64.endsWith('=') ? 1 : 0;
   return dataBase64.length / 4 * 3 - padding;
 }
+
+import type {ChatAttachmentInput} from './types.js';
+/** One strict shared policy; never silently drop a submitted file or honor caller paths. */
+export function validateChatAttachments(raw:unknown):ChatAttachmentInput[]{
+  if(raw===undefined)return [];
+  const {maxCount,maxTotalBytes,maxFileBytes,mediaTypes}=CHAT_ATTACHMENT_LIMITS;
+  if(!Array.isArray(raw)||raw.length>maxCount)throw Error('附件数量或格式无效');
+  let total=0;
+  return raw.map(x=>{
+    if(!x||typeof x!=='object'||Array.isArray(x)||Object.keys(x).some(k=>!['name','mimeType','dataBase64'].includes(k))||typeof x.name!=='string'||typeof x.mimeType!=='string'||typeof x.dataBase64!=='string')throw Error('附件格式无效');
+    const mimeType=chatAttachmentMimeType(x.mimeType),size=chatAttachmentByteLength(x.dataBase64);
+    if(!mimeType||!size||size>maxFileBytes||(total+=size)>maxTotalBytes)throw Error('附件类型、内容或大小超限');
+    const ext=mediaTypes[mimeType as keyof typeof mediaTypes][0],name=x.name.trim().replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g,'_').slice(0,80)||'attachment';
+    const extensions:readonly string[]=mediaTypes[mimeType as keyof typeof mediaTypes];
+    const safe=extensions.some(e=>name.toLowerCase().endsWith('.'+e))?name:name+'.'+ext;
+    return {name:safe,mimeType,dataBase64:x.dataBase64};
+  });
+}

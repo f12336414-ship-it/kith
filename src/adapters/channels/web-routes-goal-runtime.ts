@@ -10,11 +10,13 @@ import type {GoalBudgetPolicy,GoalBudgetScope,GoalBudgetUsage} from '../../contr
 import type {GoalDefinition} from '../../contracts/goal-runtime-types.js';
 import type {GoalRuntimePort} from '../../contracts/goal-runtime-port.js';
 import type {GoalSchedulingPort} from '../../contracts/goal-scheduling-types.js';
-import type {GoalChatMessage} from '../../contracts/goal-chat-types.js';
+import {CHAT_ATTACHMENT_LIMITS,validateChatAttachments} from '../../contracts/chat-attachment-policy.js';
+import type {ChatAttachmentInput} from '../../contracts/types.js';
+import type {GoalChatAttachment,GoalChatMessage} from '../../contracts/goal-chat-types.js';
 import type {GoalApproval,GoalScopeRequest} from '../../contracts/goal-authority-types.js';
 import {HttpError,type WebRouteModule} from './web-http.js';
 interface Options{
-  port:GoalRuntimePort;store:GoalSchedulingPort;chat?:{submit(id:string,text:string):GoalChatMessage|null;history(n?:number):readonly GoalChatMessage[]};
+  port:GoalRuntimePort;store:GoalSchedulingPort;chat?:{submit(id:string,text:string,attachments?:readonly ChatAttachmentInput[]):GoalChatMessage|null;history(n?:number):readonly GoalChatMessage[];attachment?(id:string):(GoalChatAttachment&{data:Uint8Array})|null};
   createGoal(g:GoalDefinition):void;requestSchedule?(g:GoalDefinition,revision:number,now:number):boolean;installRoot(root:GoalAuthorization):boolean;
   authorization?(id:string):GoalAuthorization|null;
   pendingScopeRequests?():readonly GoalScopeRequest[];resolveScopeRequest?(id:string,revision:number,approved:boolean,now:number,mode?:'automatic'|'notify'|'approve'):boolean;
@@ -59,6 +61,15 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
     const artifact=/^\/api\/goal-runtime\/browser-artifacts\/([a-f0-9-]{36})$/.exec(p);
     if(ctx.method==='GET'&&artifact&&d.browserArtifact){const data=d.browserArtifact(artifact[1]);if(!data)throw new HttpError(404,'截图不存在');
       ctx.res.writeHead(200,{'Content-Type':'image/jpeg','Content-Length':data.byteLength,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}).end(data);return true;}
+    if(ctx.method==='GET'&&p==='/api/goal-runtime/chat/attachment-limits'){ctx.sendJson(200,CHAT_ATTACHMENT_LIMITS);return true;}
+    const upload=/^\/api\/goal-runtime\/chat\/attachments\/([a-f0-9-]{36})$/.exec(p);
+    if(ctx.method==='GET'&&upload&&d.chat?.attachment){
+      const a=d.chat.attachment(upload[1]);
+      if(!a)throw new HttpError(404,'附件不存在或已损坏');
+      const image=a.mimeType.startsWith('image/');
+      ctx.res.writeHead(200,{'Content-Type':image?a.mimeType:'application/octet-stream','Content-Length':a.data.byteLength,'Content-Disposition':(image?'inline':'attachment')+"; filename*=UTF-8''"+encodeURIComponent(a.name),'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; sandbox",'X-Content-Type-Options':'nosniff'}).end(a.data);
+      return true;
+    }
     const legacy=/^\/api\/goal-runtime\/legacy-history\/([^/]+)$/.exec(p);
     if(ctx.method==='GET'&&legacy&&d.legacyHistory){
       const cursor=ctx.url.searchParams.get('before'),before=cursor===null?undefined:Number(cursor);
@@ -83,7 +94,7 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
     if(ctx.method==='GET'&&p==='/api/goal-runtime/chat'&&d.chat){ctx.sendJson(200,{messages:d.chat.history()});return true;}
     if(ctx.method==='GET'&&p==='/api/goal-runtime'){ctx.sendJson(200,snapshot());return true;}
     if(ctx.method!=='POST')return false;
-    const body=await ctx.readJson(32000),now=(d.now??Date.now)();
+    const body=await ctx.readJson(p==='/api/goal-runtime/chat'?CHAT_ATTACHMENT_LIMITS.maxBodyBytes:32000),now=(d.now??Date.now)();
     let accepted=false;
     try{
       if(p==='/api/goal-runtime/models/retry'&&d.modelRetry){
@@ -100,7 +111,8 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
       }
       if(p==='/api/goal-runtime/chat'&&d.chat){
         if(typeof body.requestId!=='string'||typeof body.text!=='string')throw new HttpError(400,'缺少对话内容');
-        const m=d.chat.submit(body.requestId,body.text);
+        let a;try{a=validateChatAttachments(body.attachments);}catch(e){throw new HttpError(400,e instanceof Error?e.message:'附件无效');}
+        const m=d.chat.submit(body.requestId,body.text,a);
         ctx.sendJson(m?202:409,{accepted:!!m,message:m});
         return true;
       }

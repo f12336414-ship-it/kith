@@ -1,11 +1,11 @@
+import {requiredControl} from './form-element.js';
 export function initChatComposer({ api, showToast, appendPending, onStart, onComplete, onSettled }) {
-  const get = (id) => document.getElementById(id);
-  const input = get('chat-input');
-  const form = get('chat-form');
-  const fileInput = get('chat-file-input');
-  const attachmentBox = get('composer-attachments');
-  const attachButton = get('btn-attach');
-  const sendButton = get('btn-send');
+  const input = requiredControl('chat-input',HTMLTextAreaElement);
+  const form = requiredControl('chat-form',HTMLFormElement);
+  const fileInput = requiredControl('chat-file-input',HTMLInputElement);
+  const attachmentBox = requiredControl('composer-attachments',HTMLElement);
+  const attachButton = requiredControl('btn-attach',HTMLButtonElement);
+  const sendButton = requiredControl('btn-send',HTMLButtonElement);
   const drafts = new Map();
   let scopeId = 'main';
   let limitsRequest;
@@ -89,7 +89,7 @@ export function initChatComposer({ api, showToast, appendPending, onStart, onCom
         showToast(`附件过大。单个最多 ${limits.maxFileBytes / 1048576} MiB，总计最多 ${limits.maxTotalBytes / 1048576} MiB。`);
         continue;
       }
-      const att = { name: file.name || 'pasted-image', mimeType, size: file.size };
+      const att = { name:file.name||'pasted-image',mimeType,size:file.size,dataBase64:'',previewUrl:'' };
       draft.files.push(att);
       jobs.push(new Promise((resolve) => {
         const reader = new FileReader();
@@ -120,8 +120,8 @@ export function initChatComposer({ api, showToast, appendPending, onStart, onCom
 
   attachButton.addEventListener('click', () => fileInput.click());
   fileInput.addEventListener('change', (event) => {
-    enqueueFiles(event.target.files);
-    event.target.value = '';
+    enqueueFiles(fileInput.files??[]);
+    fileInput.value = '';
   });
   input.addEventListener('paste', (event) => {
     const files = [...(event.clipboardData?.files || [])];
@@ -169,9 +169,10 @@ export function initChatComposer({ api, showToast, appendPending, onStart, onCom
     let bubble;
     try {
       const limits = await loadLimits();
-      const requestId = globalThis.crypto?.randomUUID?.() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const attachments = prevFiles.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }));
-      const body = JSON.stringify({ text, scopeId: destination, requestId, ...(attachments.length ? { attachments } : {}) });
+      const payload={text,scopeId:destination,...(attachments.length?{attachments}:{})},fingerprint=JSON.stringify(payload);
+      if(draft.pendingPayload!==fingerprint){draft.pendingPayload=fingerprint;draft.requestId=globalThis.crypto?.randomUUID?.()??'req-'+Date.now()+'-'+Math.random().toString(36).slice(2,10);}
+      const requestId=draft.requestId,body=JSON.stringify({...payload,requestId});
       if (new TextEncoder().encode(body).byteLength > limits.maxBodyBytes) throw new Error('消息和附件合计超过请求上限。');
       if (destination === scopeId) bubble = appendPending(text, prevFiles, requestId);
       onStart(destination);

@@ -1,3 +1,5 @@
+import {legacyPlanMarkup,legacyReviewBlock} from './goal-legacy-plans.js';
+import {initChatComposer} from './chat-composer.js';
 import {nativeAdapterLabel,nativeStatusMarkup} from './model-native-status.js';
 import {scheduleText,renderGrowth,bindMemory,goalReasonText} from './goal-user-panels.js';
 import {renderOffice} from './goal-app-work.js';
@@ -12,8 +14,6 @@ const goalKind=requiredControl('goal-kind',HTMLSelectElement);
 const objectiveField=requiredControl('goal-objective',HTMLTextAreaElement);
 const taskFilter=requiredControl('task-filter',HTMLInputElement);
 const chatInput=requiredControl('chat-input',HTMLTextAreaElement);
-const chatForm=requiredControl('chat-form',HTMLFormElement);
-const sendButton=requiredControl('btn-send',HTMLButtonElement);
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'等待执行',running:'执行中',waiting:'等待条件',verifying:'待独立验收',succeeded:'已验收',failed:'未完成',cancelled:'已取消',eligible:'可用',draining:'回收中',quarantined:'已隔离',archived:'已归档'};
 const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',provider:'等待模型执行环境恢复',budget:'目标预算已达上限'};
@@ -50,10 +50,10 @@ function legacyWorkMessages(g,data){
 }
 function legacyPanel(g){
   if(!g.legacy)return '';
-  const data=legacyCache.get(g.id),unresolved=g.requiredCapabilities?.includes('capability.unresolved');
+  const data=legacyCache.get(g.id),unresolved=g.requiredCapabilities?.includes('capability.unresolved'),block=legacyReviewBlock(data);
   return '<details '+(data?'open':'')+'><summary>原有 Work 历史'+(unresolved?' · 迁移待核实':'')+'</summary>'+btn('查看历史和原计划','legacy-history',g.id)+
-    (g.state==='paused'?btn('核实能力并准备恢复','goal-review-legacy',g.id,g.revision):'')+
-    (data?'<p class="meta">原状态 '+esc(data.originalState)+' · 历史仅供核实，不会自动重放</p>'+(data.metadata?'<h2>原有计划</h2><pre>'+esc(JSON.stringify(data.metadata,null,2))+'</pre>':'')+legacyWorkMessages(g,data)+data.history.map(r=>'<div class="meta">'+esc(r.title)+' · '+esc(r.state)+' '+esc(r.updatedAt??'')+(r.receiptPreview?'<details><summary>历史回执</summary><pre>'+esc(r.receiptPreview)+'</pre></details>':'')+'</div>').join(''):'')+'</details>';
+    (g.state==='paused'?(block?'<p class="meta" data-legacy-review-block>'+esc(block)+'</p>':btn('核实能力并准备恢复','goal-review-legacy',g.id,g.revision)):'')+
+    (data?'<p class="meta">原状态 '+esc(data.originalState)+' · 历史仅供核实，不会自动重放</p>'+legacyPlanMarkup(data)+legacyWorkMessages(g,data)+data.history.map(r=>'<div class="meta">'+esc(r.title)+' · '+esc(r.state)+' '+esc(r.updatedAt??'')+(r.receiptPreview?'<details><summary>历史回执</summary><pre>'+esc(r.receiptPreview)+'</pre></details>':'')+'</div>').join(''):'')+'</details>';
 }
 function occurrenceBudget(g){const o=snapshot.occurrences.find(o=>o.goalId===g.id&&o.reason==='goal_budget_exhausted');return o?budgetButton(o,JSON.stringify([o.goalId,o.key]),'budget-occurrence'):'';}
 const chip=s=>`<span class="chip" data-status="${esc(s)}">${esc(states[s]??s)}</span>`;
@@ -100,6 +100,10 @@ $('btn-new-goal').addEventListener('click',openNewGoal);taskFilter.addEventListe
 document.querySelectorAll('[data-close-dialog]').forEach(el=>el.addEventListener('click',()=>requiredControl(el.getAttribute('data-close-dialog'),HTMLDialogElement).close()));
 window.addEventListener('unhandledrejection',e=>{message(e.reason?.message||'操作未完成');});
 
+function chatAttachmentMarkup(a){
+  const url='/api/goal-runtime/chat/attachments/'+encodeURIComponent(a.id);
+  return '<a class="composer-att-chip" href="'+esc(url)+'" target="_blank" rel="noopener">'+(String(a.mimeType).startsWith('image/')?'<img class="composer-att-thumb" src="'+esc(url)+'" alt="'+esc(a.name)+'">':'')+'<span class="composer-att-name">'+esc(a.name)+'</span></a>';
+}
 function render(){
   if(!snapshot)return;
   const chat=snapshot.models?.chat,task=snapshot.models?.task;
@@ -146,7 +150,7 @@ async function refresh(force=false){if(loading)return;loading=true;try{
   let full=force||!snapshot||Date.now()-lastFull>=10000;
   if(!full){try{const events=await api('/events?after='+snapshot.eventSeq);full=events.resetRequired||events.events.length>0||events.latest!==snapshot.eventSeq;}catch{full=true;}}
   if(full){snapshot=await api();lastFull=Date.now();const json=JSON.stringify(snapshot);if(json!==lastSnapshot){lastSnapshot=json;render();}}
-  if(view==='chat'){const data=await api('/chat');const history=JSON.stringify(data);if(history!==lastChat){const scroll=$('chat-scroll'),nearBottom=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<130;lastChat=history;$('chat-welcome').hidden=data.messages.length>0;$('chat-history').innerHTML=data.messages.map(m=>`<article class="msg message ${esc(m.role)}"><div class="meta">${m.role==='user'?'你':'Kith'}</div><div class="candidate-message-body">${esc(m.text)}</div></article>`).join('');if(nearBottom)scroll.scrollTop=scroll.scrollHeight;}}}catch(e){message(e.message);}finally{loading=false;}}
+  if(view==='chat'){const data=await api('/chat');const history=JSON.stringify(data);if(history!==lastChat){const scroll=$('chat-scroll'),nearBottom=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<130;lastChat=history;$('chat-welcome').hidden=data.messages.length>0;$('chat-history').innerHTML=data.messages.map(m=>`<article class="msg message ${esc(m.role)}"><div class="meta">${m.role==='user'?'你':'Kith'}</div><div class="candidate-message-body">${esc(m.text)}</div>${(m.attachments??[]).map(chatAttachmentMarkup).join('')}</article>`).join('');if(nearBottom)scroll.scrollTop=scroll.scrollHeight;}}}catch(e){message(e.message);}finally{loading=false;}}
 goalKind.addEventListener('change',()=>{$('interval-label').hidden=goalKind.value!=='recurring';});
 newGoalForm.addEventListener('submit',async e=>{
   e.preventDefault();const f=new FormData(newGoalForm),objective=String(f.get('objective')).trim(),kind=String(f.get('kind')),interval=Number(f.get('interval'));
@@ -169,6 +173,18 @@ document.addEventListener('click',async e=>{
   if(b.dataset.tab&&b.closest('#tabs')){selectTab(b.dataset.tab);return;}
   const a=b.dataset.action,id=encodeURIComponent(b.dataset.id??''),revision=b.dataset.revision;let route,body;
   if(a==='legacy-history'||a==='legacy-history-before'){try{legacyCache.set(b.dataset.id,await api('/legacy-history/'+id+(a==='legacy-history-before'?'?before='+encodeURIComponent(revision):'')));render();}catch(error){message(error.message);}return;}
+  if(a==='goal-review-legacy'){
+    b.disabled=true;
+    try{
+      // A cached zero is not an authorization: the owner API rechecks the Goal
+      // revision, evidence, action history and capabilities before any change.
+      const raw=legacyCache.get(b.dataset.id)??await api('/legacy-history/'+id),block=legacyReviewBlock(raw);
+      legacyCache.set(b.dataset.id,raw);
+      if(block){render();message(block);return;}
+      await api('/goals/'+id+'/review-legacy',{revision:Number(revision)});message('已核实准备条件；恢复执行仍需满足目标授权。');await refresh(true);
+    }catch(error){message(error.message);}finally{b.disabled=false;}
+    return;
+  }
   if(b.id==='emergency'){if(!snapshot.stopped&&!window.confirm('停止新的后台调度并安全停止当前执行？已发生的外部操作不会撤回。'))return;route='/emergency-stop';body={stopped:!snapshot.stopped};}
   else if(a==='budget-run'||a==='budget-occurrence'){let run;if(a==='budget-run')run=snapshot.runs.find(r=>r.id===b.dataset.id);else{const [g,k]=JSON.parse(b.dataset.id);const o=snapshot.occurrences.find(o=>o.goalId===g&&o.key===k);if(o)run={...o,goalRevision:o.goalRevision};}const u=run?.budget;if(!u)return;
     if(!window.confirm('将本次目标的模型步数、生成 Token 和执行时限上限增加一倍？'))return;
@@ -199,10 +215,9 @@ document.addEventListener('click',async e=>{
   else if(a==='worker-retire'){if(!window.confirm('此工位停止接单，已有执行安全收尾；共享能力不会删除。'))return;route='/workers/'+id+'/retire';body={revision};}
   if(!route)return;b.disabled=true;try{await api(route,body);message('');await refresh(true);}catch(error){message(error.message);}finally{b.disabled=false;}
 });
-chatForm.addEventListener('submit',async e=>{e.preventDefault();const input=chatInput,text=input.value.trim();if(!text)return;
-  const send=sendButton;if(send.disabled)return;send.disabled=true;try{await api('/chat',{requestId:crypto.randomUUID(),text});input.value='';await refresh(true);}catch(error){message(error.message);}finally{send.disabled=false;}
+initChatComposer({
+  api:(route,options)=>route==='/api/chat/attachment-limits'?api('/chat/attachment-limits'):api('/chat',JSON.parse(options.body)),
+  showToast:message,appendPending:()=>null,onStart:()=>message(''),onComplete:()=>{void refresh(true);},onSettled:()=>{}
 });
-
-chatInput.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();chatForm.requestSubmit();}});
 bindMemory(api,esc,message);
 void refresh();setInterval(()=>void refresh(false),1500);

@@ -150,10 +150,6 @@ export function hasRemainingHumanCheck(taskRepo: Pick<TaskRepo, 'listActive'>, s
   return assessWorkstreamSafety(slug, { activeTasks: taskRepo.listActive() }).allHumanChecks.length > 0;
 }
 
-export function listWorkstreamHumanCheckTasks(taskRepo: Pick<TaskRepo, 'listActive'>, slug: string): TaskRecord[] {
-  return assessWorkstreamSafety(slug, { activeTasks: taskRepo.listActive() }).loopHumanChecks;
-}
-
 export function clearSupersededHumanCheckTasks(
   taskRepo: Pick<TaskRepo, 'listActive' | 'updateStatus'>,
   slug: string,
@@ -240,16 +236,4 @@ export function planManualHumanCheckTrigger(
       ...(needsReadOnly ? { recoveryMode: 'reconcile_readonly' as const, autonomyLimit: 'manual', summary: nextSummary } : {}),
     },
   };
-}
-
-export function canDispatchOverHumanCheck(
-  taskRepo: Pick<TaskRepo, 'listActive'> | undefined,
-  ws: { slug: string; recentRuns: readonly { id: string; status: string }[] },
-  allowOverHumanCheck: boolean,
-): boolean {
-  const slugActive = taskRepo
-    ? assessWorkstreamSafety(ws.slug, { activeTasks: taskRepo.listActive() }).allSlugTasks
-    : ws.recentRuns.filter((r) => ['queued', 'running', 'waiting_approval', 'needs_human_check'].includes(r.status));
-  if (slugActive.some((r) => r.status === 'queued' || r.status === 'running' || r.status === 'waiting_approval')) return false;
-  return allowOverHumanCheck && slugActive.every((r) => r.status === 'needs_human_check');
 }

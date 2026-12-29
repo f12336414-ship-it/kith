@@ -60,18 +60,6 @@ export const PLATFORM_STATUS_META = {
 };
 
 /** @type {Record<string, string>} */
-export const TRACE_PLATFORM_STATUS_LABELS = {
-  done: '正常',
-  running: '执行中',
-  blocked: '受阻',
-  failed: '失败',
-  ok: '正常',
-  warn: '待核实',
-  error: '异常',
-  idle: '待命',
-};
-
-/** @type {Record<string, string>} */
 export const RUN_STATUS_LABELS = {
   queued: '排队中',
   running: '执行中',
@@ -294,13 +282,4 @@ export function deriveWorkstreamViewModel(ws, detail = null) {
     banner,
     platforms,
   };
-}
-
-/**
- * Resolve normalized UI mood for a workstream record.
- * @param {Partial<WorkstreamRecord> | null | undefined} ws
- * @returns {WorkstreamMood}
- */
-export function classifyWorkerMood(ws) {
-  return deriveWorkstreamViewModel(ws).mood;
 }

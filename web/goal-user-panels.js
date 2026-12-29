@@ -1,5 +1,6 @@
 import {requiredControl} from './form-element.js';
 const outputReasons={
+  goal_attachment_unavailable:'附件原件已保留，当前模型或文件处理范围待核实，请选择支持该附件的连接或缩小附件文本。',
   declared_output_uncommitted:'约定的成果没有完整保存，暂不能验收。已确认的外部操作保留，不会重复执行。',
   goal_verifier_output_invalid:'验收模型已回复，但返回格式无效。任务尚未验收，不会因此重做外部操作。',
   goal_plan_output_invalid:'规划模型已回复，但返回格式无效；本次没有开始执行。',
@@ -14,6 +15,9 @@ export function scheduleText(g){
   if(g.kind!=='recurring')return '';
   const formatted=(g.triggerSpec??[]).filter(t=>t.kind!=='manual').map(t=>t.kind==='interval'?'每 '+t.intervalMs/60000+' 分钟':t.kind==='daily'?'每天 '+t.scheduleLocalTime+' ('+t.scheduleTimeZone+')':'事件触发');
   const at=(g.nextDue??[]).filter(t=>t.at!==null).map(t=>t.at).sort((a,b)=>a-b)[0];
+  // A manual fallback in the new schema is not evidence that the old Work was manual.
+  if(g.legacy&&g.state==='paused'&&g.requiredCapabilities?.includes('capability.unresolved'))
+    return formatted.length?'原计划：'+formatted.join(' · ')+'（目标暂停，未启用）':'迁移后暂无已核实的自动触发；可查看原有 Work 历史。';
   return (formatted.join(' · ')||'手动触发')+(g.state==='active'&&at?' · 下次 '+new Date(at).toLocaleString():'')+(g.pendingSchedule?' · 新计划将在本次结束后生效':'');
 }
 export function renderGrowth(snapshot,esc,chip){

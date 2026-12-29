@@ -98,6 +98,8 @@ export interface EmailReadInput {
   account?: string;
   folder?: string;
   uid: number;
+  /** Host-attested IMAP mailbox epoch for reads originating from a durable Goal event. */
+  expectedUidValidity?: string;
   maxChars?: number;
 }
 

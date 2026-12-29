@@ -18,6 +18,7 @@ import {openLegacyAcpProcess} from './acp-process.js';
 import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
 import { AcpToolCallTracker, normalizeAcpPermissionRequest } from './acp-tool-call.js';
 import {AcpRequiredModeError,assertRequiredMode,buildAcpPromptBlocks,nativeFailureCode} from './acp-session-protocol.js';
+import {GoalAttachmentUnavailable} from '../../../contracts/goal-attachment.js';
 import {NativeProviderUnavailableError} from '../../../contracts/goal-provider-health.js';
 export {buildAcpPromptBlocks} from './acp-session-protocol.js';
 
@@ -130,12 +131,13 @@ export class AcpEngine implements AgentEnginePort {
       const conn = clientApp.connect(stream);
       closeConnection = (error) => conn.close(error);
       let promptCaps = { image: true, audio: false, embedded: true };
+      let declaredPromptCaps={image:false,audio:false,embedded:false};
       let supportsHttpMcp = false;
       const handshake = async () => {
         const initRes = await conn.agent.request<acp.InitializeResponse>('initialize', { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
         const pc = initRes.agentCapabilities?.promptCapabilities;
         if (pc) {
-          promptCaps = { image: Boolean(pc.image), audio: Boolean(pc.audio), embedded: Boolean(pc.embeddedContext) };
+          promptCaps = declaredPromptCaps = { image: Boolean(pc.image), audio: Boolean(pc.audio), embedded: Boolean(pc.embeddedContext) };
         }
         if (child.authMethod) {
           await conn.agent.request('authenticate', { methodId: child.authMethod });
@@ -199,7 +201,7 @@ export class AcpEngine implements AgentEnginePort {
           try { await setModel(target); } catch(e) { if(child.requiredMode)throw e; }
           return activeModel;
         },
-        prompt: async (text, callbacks, attachments) => {
+        prompt: async (text, callbacks, attachments,promptOpts) => {
           if(child.requiredMode&&(!modeVerified||closeReason))throw Error('ACP required sandbox permission mode unverified');
           const startedAt = Date.now();
           activeCallbacks = callbacks;
@@ -207,9 +209,11 @@ export class AcpEngine implements AgentEnginePort {
           activeToolCalls = 0;
           activeFirstDeltaAt = null;
           try {
+            const blocks=buildAcpPromptBlocks(text,attachments,promptOpts?.strictAttachments?declaredPromptCaps:promptCaps);
+            if(promptOpts?.strictAttachments&&attachments?.length&&blocks.length!==attachments.length+1)throw new GoalAttachmentUnavailable('附件原件已保存，当前 ACP 客户端未声明该附件类型的支持。');
             const res = await conn.agent.request<acp.PromptResponse>('session/prompt', {
               sessionId: created.sessionId,
-              prompt: buildAcpPromptBlocks(text, attachments, promptCaps),
+              prompt: blocks,
             });
             const usage = (res as { usage?: { inputTokens?: number; outputTokens?: number; thoughtTokens?: number } }).usage;
             return {

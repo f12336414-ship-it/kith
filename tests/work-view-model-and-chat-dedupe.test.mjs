@@ -13,11 +13,10 @@ import {
   MOOD_META,
   PLATFORM_STATUS_META,
   RUN_STATUS_LABELS,
-  TRACE_PLATFORM_STATUS_LABELS,
   deriveWorkstreamViewModel,
 } from '../web/work-view-model.js';
 import { createWorkStore } from '../web/work-store.js';
-import { formatTraceStep } from '../web/work-inspector-pane.js';
+import { timelineStatus } from '../web/task-timeline.js';
 import { createWorkChat } from '../web/work-chat.js';
 
 test('work-view-model: running-state invariant, CTA mutual-exclusion guardrail, no duplicate verify button, unified labels', () => {
@@ -112,11 +111,11 @@ test('work-view-model: running-state invariant, CTA mutual-exclusion guardrail, 
   assert.equal(MOOD_META.sick.label, '生病');
   assert.equal(PLATFORM_STATUS_META.running.label, '执行中');
   assert.equal(RUN_STATUS_LABELS.running, '执行中');
-  assert.equal(TRACE_PLATFORM_STATUS_LABELS.done, '正常');
-  assert.equal(TRACE_PLATFORM_STATUS_LABELS.blocked, '受阻');
-  assert.equal(TRACE_PLATFORM_STATUS_LABELS.failed, '失败');
-  assert.match(formatTraceStep({ step: 'platform', platform: '抖音', status: 'done', detail: 'ok' }), /正常/);
-  assert.match(formatTraceStep({ step: 'platform', platform: '抖音', status: 'blocked', detail: 'captcha' }), /受阻/);
+  // The actual Inspector opens the one Task Timeline; these status labels apply to that operation.
+  assert.equal(timelineStatus('done'), '已结束');
+  assert.equal(timelineStatus('blocked'), '受阻');
+  assert.equal(timelineStatus('failed'), '失败');
+
 });
 
 test('work-store: loadDetail atomically syncs detail.workstream into workstreamsBySlug and deduplicates in-flight fetches', async () => {

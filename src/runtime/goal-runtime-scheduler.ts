@@ -1,3 +1,4 @@
+import {GoalAttachmentUnavailable} from '../contracts/goal-attachment.js';
 import {GoalModelOutputError} from '../contracts/goal-model-output.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
 import {scopeGoalForTrigger} from '../contracts/goal-runtime-types.js';
@@ -118,7 +119,7 @@ export class GoalRuntimeScheduler{
       }
       if(this.controller.signal.aborted)return;
       if(store.settlePlan(c,tasks,tasks?'validated':'goal_plan_requires_input',this.now())&&tasks)port.startRun(g.definition.id,c.occurrence.key,tasks,this.now());
-    }catch(e){const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_plan_output_invalid':'goal_plan_failed';
+    }catch(e){const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalAttachmentUnavailable?'goal_attachment_unavailable':e instanceof GoalModelOutputError?'goal_plan_output_invalid':'goal_plan_failed';
       store.settlePlan(c,null,reason,this.now());
       if(reason==='goal_plan_failed')this.d.onError?.(reason);}
   }

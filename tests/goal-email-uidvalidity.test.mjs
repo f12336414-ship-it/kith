@@ -1,0 +1,24 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {GoalEmailPool} from '../dist/adapters/email/goal-email-pool.js';
+import {EmailService} from '../dist/adapters/email/email-service.js';
+import {bindGoalTool} from '../dist/runtime/goal-tool-boundary.js';
+const account={id:'mail1',label:'fixture',email:'fixture@example.test',username:'fixture@example.test',provider:'custom',imapHost:'imap.example.test',imapPort:993,imapSecure:true,secretKey:'key',lastVerifiedAt:'2026-01-01'};
+const signal=AbortSignal.timeout(5000),event={sourceId:'email:mail1',eventType:'email.received',eventId:'fixture',at:1,data:{uid:11,uidValidity:'42'}};
+for(const scenario of ['valid','stale_before_fetch','epoch_changes_during_fetch','wrong_uid_result','wrong_event_account','wrong_event_uid','missing_epoch','ordinary_read'])test('Goal event UID identity fence: '+scenario,async()=>{
+  let epoch=scenario==='stale_before_fetch'?43n:42n,connects=0,fetches=0,parses=0,receipts=0;
+  const fixture={get mailbox(){return {uidValidity:epoch};},connect:async()=>{connects++;},getMailboxLock:async(folder,options)=>{assert.equal(folder,'INBOX');assert.equal(options.readOnly,true);return {release(){}};},fetchOne:async(uid,query,opts)=>{fetches++;assert.equal(uid,'11');assert.equal(opts.uid,true);
+    if(scenario==='epoch_changes_during_fetch')epoch=43n;
+    return {uid:scenario==='wrong_uid_result'?12:11,source:Buffer.from('synthetic only')};},close(){},logout:async()=>{}};
+  const service=new EmailService({get:()=>({emails:[account]})},{get:()=> 'synthetic-local-fixture'},{createImapClient:()=>fixture,parseRawEmail:async()=>{parses++;return {subject:'fixture',text:'verified synthetic',from:'sender@example.test',to:[],cc:[],attachments:[]};}});
+  const adapter=new GoalEmailPool(()=>[account],()=> 'synthetic-local-fixture',service).snapshot()[0].tools.find(t=>t.name.startsWith('email_read_'));
+  const scoped=scenario==='ordinary_read'?undefined:scenario==='wrong_event_account'?{...event,sourceId:'email:other'}:scenario==='missing_epoch'?{...event,data:{uid:11}}:event;
+  const attempt={id:'a',taskId:'t',leaseToken:'l'};
+  const tool=bindGoalTool(adapter,attempt,'auth',{event:scoped,authorize:()=>({admitted:true}),active:()=>true,settle:()=>assert.fail(),read:r=>{receipts++;if(scoped)assert.notEqual(r.argumentDigest,adapter.classify({uid:11}).operation.argumentDigest);return 'read-proof';},pending:()=>assert.fail(),sanitize:x=>x,now:()=>2});
+  const result=await tool.invoke({uid:scenario==='wrong_event_uid'?12:11},signal);
+  const allowed=['valid','ordinary_read'].includes(scenario);
+  assert.equal(receipts,allowed?1:0);assert.equal(parses,allowed?1:0);
+  assert.equal(result.status,allowed?'completed':['wrong_event_account','wrong_event_uid','missing_epoch'].includes(scenario)?'denied':'failed');
+  assert.equal(connects,['wrong_event_account','wrong_event_uid','missing_epoch'].includes(scenario)?0:1);
+  assert.equal(fetches,['wrong_event_account','wrong_event_uid','missing_epoch','stale_before_fetch'].includes(scenario)?0:1);
+});

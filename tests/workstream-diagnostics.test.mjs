@@ -26,7 +26,7 @@ import {
 } from '../dist/runtime/workstreams/workstream-diagnostics.js';
 import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 import { partitionPendingActions } from '../dist/runtime/workstreams/workstream-state-machine.js';
-import { classifyWorkerMood } from '../web/work-view-model.js';
+import { deriveWorkstreamViewModel } from '../web/work-view-model.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-diag-'));
@@ -355,14 +355,14 @@ test('parsePlatformList + monitor health merge unifies desk mood, platform pills
     ]);
     assert.equal(emailErrWs.diagnosis.code, 'platform_issue');
     assert.equal(emailErrWs.diagnosis.actions.some((a) => a.kind === 'open_login'), false);
-    assert.equal(classifyWorkerMood(emailErrWs), 'sick');
+    assert.equal(deriveWorkstreamViewModel(emailErrWs).mood, 'sick');
 
     // 2. Email monitor recovers -> all 3 pills ok, diagnosis null, mood=slacking even with stale historical error activity
     store.monitors.commitPoll({ planId: 'mon_email', ok: true, checkedAt: new Date(Date.now() + 1000).toISOString(), nextRunAt: nextIso, events: [] });
     const emailOkWs = service.getWorkstream('email-ops');
     assert.deepEqual(emailOkWs.platformHealth.map((p) => p.status), ['ok', 'ok', 'ok']);
     assert.equal(emailOkWs.diagnosis, null);
-    assert.equal(classifyWorkerMood({ ...emailOkWs, latestActivity: { status: 'error', summary: 'old error' } }), 'slacking');
+    assert.equal(deriveWorkstreamViewModel({ ...emailOkWs, latestActivity: { status: 'error', summary: 'old error' } }).mood, 'slacking');
 
     // 3. blog-ops: active healthy Juejin monitor upgrades idle -> ok, needs_check CNBlogs event escalates idle -> error, merge preserves run statuses
     service.createWorkstream({ slug: 'blog-ops', title: 'Blog', autonomy: 'full', status: 'active', platforms: ['CSDN', '博客园', '稀土掘金'] });
@@ -388,7 +388,7 @@ test('parsePlatformList + monitor health merge unifies desk mood, platform pills
       ['博客园', 'error'],
       ['稀土掘金', 'ok'],
     ]);
-    assert.equal(classifyWorkerMood(blogWs), 'sick');
+    assert.equal(deriveWorkstreamViewModel(blogWs).mood, 'sick');
 
     // Also test direct mergeBusinessHealthIntoPlatformHealth boundary for unconfigured platforms
     const merged = mergeBusinessHealthIntoPlatformHealth(

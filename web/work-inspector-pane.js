@@ -5,7 +5,6 @@ import { bindMonitoringPanel, renderMonitoringPanel } from './work-monitoring-pa
 import { createWorkStore } from './work-store.js';
 import {
   RUN_STATUS_LABELS,
-  TRACE_PLATFORM_STATUS_LABELS,
   cleanSummaryText,
   deriveWorkstreamViewModel,
 } from './work-view-model.js';
@@ -25,37 +24,6 @@ function fmtTime(iso) {
   const d = new Date(Date.parse(iso));
   if (Number.isNaN(d.getTime())) return iso;
   return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
-}
-
-export function formatTraceStep(ev) {
-  const at = ev.at ? `<span class="field-hint">${escapeHtml(fmtTime(ev.at))}</span>` : '';
-  const row = (tag, body, cls = '') =>
-    `<div class="trace-step-row ${cls}"><span class="trace-step-tag">${tag}</span><div class="trace-step-body">${body}</div>${at}</div>`;
-
-  if (ev.step === 'tool') return row('🔧 工具', `<strong>${escapeHtml(String(ev.title || 'tool'))}</strong> <span class="badge-pill">${escapeHtml(String(ev.status || ''))}</span>`);
-  if (ev.step === 'thought') return '';
-  if (ev.step === 'effort') return row('⚙ 档位', `${escapeHtml(String(ev.tier || ''))}${ev.model ? ` · ${escapeHtml(String(ev.model))}` : ''}${ev.reason ? ` (${escapeHtml(String(ev.reason))})` : ''}`);
-  if (ev.step === 'model') return row('🧠 模型', `${escapeHtml(String(ev.engine || ''))}${ev.model ? ` · ${escapeHtml(String(ev.model))}` : ''}`);
-  if (ev.step === 'platform') {
-    const cls = ev.status === 'failed' || ev.status === 'blocked' ? 'trace-step-err' : '';
-    const statusText = TRACE_PLATFORM_STATUS_LABELS[String(ev.status || '')] || String(ev.status || '');
-    return row('🌐 平台', `<strong>${escapeHtml(String(ev.platform || ''))}</strong> <span class="badge-pill">${escapeHtml(statusText)}</span> ${escapeHtml(String(ev.detail || ''))}`, cls);
-  }
-  if (ev.step === 'shell_recovery') return row('🩹 自愈', '宿主机命令被拦截，已自动切换内置工具方案继续执行', 'trace-step-warn');
-  if (ev.step === 'lessons') {
-    const n = Array.isArray(ev.lessonIds) ? ev.lessonIds.length : 0;
-    return row('📚 经验', ev.cleanBaseline ? '洁净基线对照轮（跳过既有套路）' : `已注入 ${n} 条历史经验规则`);
-  }
-  if (ev.step === 'budget_extended') return row('➕ 额度', `已追加工具步数额度（当前 ${Number(ev.limit || ev.extra || 0)}）`);
-  if (ev.step === 'budget_paused') return row('⏸ 额度', '工具调用达到本轮上限，已停下等待处理', 'trace-step-warn');
-  if (ev.step === 'acp_done' || ev.step === 'worker_done') return row('✅ 完成', `调用工具 ${Number(ev.toolCalls || 0)} 次 · ${escapeHtml(String(ev.stopReason || 'end_turn'))}`);
-  if (ev.step === 'worker_failed') return row('❌ 中断', `执行失败 · 共调用工具 ${Number(ev.toolCalls || 0)} 次 · ${escapeHtml(String(ev.stopReason || ''))}`, 'trace-step-err');
-  if (ev.step === 'error') return row('❌ 异常', escapeHtml(String(ev.error || '')), 'trace-step-err');
-  if (ev.step === 'permission_auto_approved') return row('✓ 放行', `${escapeHtml(String(ev.toolName || 'tool'))}${ev.kind ? ` (${escapeHtml(String(ev.kind))})` : ''}`);
-  if (ev.step === 'permission_auto_denied') return row(ev.decision === 'redirect' ? '🩹 改道' : '⛔ 拦截', `${escapeHtml(String(ev.toolName || 'tool'))}${ev.reason ? ` · ${escapeHtml(String(ev.reason))}` : ''}`, ev.decision === 'redirect' ? 'trace-step-warn' : 'trace-step-err');
-  if (ev.step === 'approval_paused' || ev.step === 'approval_resolved') return row(ev.step === 'approval_paused' ? '⏸ 待审' : '✔ 审批', escapeHtml(String(ev.title || ev.toolName || ev.decision || '')));
-  if (ev.step === 'start') return row('▶ 启动', escapeHtml(Array.isArray(ev.resourceKeys) && ev.resourceKeys.length ? ev.resourceKeys.join(', ') : '无锁冲突'));
-  return row(`• ${escapeHtml(String(ev.step || 'step'))}`, escapeHtml(JSON.stringify(ev)));
 }
 
 export function initWorkInspectorPane({

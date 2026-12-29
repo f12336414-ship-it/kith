@@ -12,6 +12,7 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {CdpSessionClient} from '../dist/adapters/browser/cdp-session.js';
 import {WebSessions} from '../dist/adapters/channels/web-sessions.js';
+import {migrateSyntheticWorkHistory} from './helpers/legacy-work-ui-fixture.mjs';
 import {GoalAcpDockerCli} from '../dist/adapters/sandbox/goal-acp-docker-cli.js';
 if(process.env.KITH_GOAL_REQUIRE_ONBOARDING_MATRIX==='1'){
   assert.ok(process.env.KITH_GOAL_BROWSER_BIN,'Release onboarding gate requires real Chromium');
@@ -206,6 +207,26 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   await click('#settings-root [data-sec=health]');await see('#btn-run-doctor');assert.equal(await evaluate("document.querySelector('#btn-maint').disabled"),true);await click('#btn-run-doctor');await text('#settings-pane-content','Goal 运行时');
   await click('#btn-close-settings');await click('.nav-item[data-view=chat]');await fill('#chat-input','你好，检查配置');await click('#chat-form button[type=submit]');
   await until(()=>chat.seen.some(x=>x.model===chat.model&&x.prompt.includes('You are Kith Main')&&x.prompt.includes('界面验收语气标记')),'Main did not use saved model and persona');await text('#chat-history','配置验收通过');
+  // Real Chromium File objects, not an injected render or mocked API. Remove previewed image
+  // before sending; retained text must reach the actual selected Main model and survive restart.
+  const uploadMarker='synthetic owner attachment 314159';
+  await evaluate(`(()=>{const d=new DataTransfer(),png=Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/6U4Xf0AAAAASUVORK5CYII='),c=>c.charCodeAt(0));d.items.add(new File([png],'remove-fixture.png',{type:'image/png'}));d.items.add(new File(['${uploadMarker}'],'kept-fixture.txt',{type:'text/plain'}));d.items.add(new File([png],'kept-fixture.png',{type:'image/png'}));const i=document.querySelector('#chat-file-input');i.files=d.files;i.dispatchEvent(new Event('change'));return true;})()`);
+  await see('#composer-attachments img.composer-att-thumb');await text('#composer-attachments','kept-fixture.txt');await click('#composer-attachments button[aria-label="移除附件 remove-fixture.png"]');
+  assert.equal(await evaluate("document.querySelectorAll('#composer-attachments .composer-att-chip').length"),2);
+  await fill('#chat-input','检查附件');await click('#chat-form button[type=submit]');
+  await until(()=>chat.seen.some(x=>x.prompt.includes(uploadMarker)),'actual Main did not receive attachment bytes');
+  await text('#chat-history','kept-fixture.txt');await see('#chat-history img[alt="kept-fixture.png"]');await until(()=>evaluate(`document.querySelector('#chat-history img[alt="kept-fixture.png"]').naturalWidth===1`),'persisted image did not decode');assert.equal(await evaluate("document.querySelector('#chat-history').textContent.includes('remove-fixture.png')"),false);
+  const attachmentLink=await evaluate("document.querySelector('#chat-history a[href*=attachments]').getAttribute('href')");
+  const attachmentPayload=await evaluate(`fetch(${JSON.stringify(attachmentLink)}).then(r=>r.text())`);assert.equal(attachmentPayload,uploadMarker);
+  assert.ok([401,403].includes((await fetch(base+attachmentLink)).status),'unpaired client cannot download attachment');
+  assert.equal((await fetch(base+'/api/goal-runtime/chat/attachments/00000000-0000-0000-0000-000000000000',{headers:{Cookie:cookie,Origin:base}})).status,404);
+  const duplicate={requestId:'fixture-attachment-retry',text:'fixture retry chat',attachments:[{name:'retry.txt',mimeType:'text/plain',dataBase64:Buffer.from('fixture retry').toString('base64')}]};
+  const resend=body=>fetchJson('/api/goal-runtime/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const firstUpload=await resend(duplicate),again=await resend(duplicate);
+  assert.equal(firstUpload.status,202);assert.equal(again.status,202);assert.deepEqual(firstUpload.body.message,again.body.message);
+  assert.equal((await resend({...duplicate,text:'different request payload'})).status,409);
+  const historyRetry=(await fetchJson('/api/goal-runtime/chat')).body.messages.filter(m=>m.text==='fixture retry chat');
+  assert.equal(historyRetry.length,1);
   await fill('#chat-input','创建临时验收目标');await click('#chat-form button[type=submit]');
   await until(async()=>{const r=(await fetchJson('/api/goal-runtime')).body;return r.runs?.some(run=>run.title==='浏览器配置验收'&&run.state==='succeeded');},'Goal not completed with configured task model',45000);
   assert.ok(task.seen.some(x=>x.model===task.model&&x.prompt.includes('You are the Goal planner')));assert.ok(task.seen.some(x=>x.model===task.model&&x.prompt.includes('Owner Goal and current constraints')));assert.ok(task.seen.every(x=>!x.prompt.includes('界面验收语气标记')),'persona leaked into Worker task');
@@ -216,7 +237,7 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   await click('#btn-open-drawer');await see('.nav-item[data-view=tasks]');await click('.nav-item[data-view=tasks]');await see('#task-panel');assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth+2'),true);await screenshot('task-mobile');
   assert.deepEqual(browser.errors,[],'browser uncaught JS errors');assert.deepEqual(browser.notFound,[],'unknown API calls in production UI');
   const db=new DatabaseSync(join(workspace,'kith.db'),{readOnly:true});assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('tasks','missions','workstreams')").get().n,0);db.close();
-  await stop();base=await launch();await viewport(1440,900);await cdp.send('Page.navigate',{url:base+'/index.html'});await until(()=>evaluate(`location.origin===${JSON.stringify(base)}&&document.readyState==='complete'&&(document.querySelector('.app-shell')||document.querySelector('#code'))?true:false`),'index entry did not initialize');if(await evaluate(browser.visible('#code'))){await fill('#code',sessions.issue());await click('#pair button');}await see('.app-shell:not([inert])[aria-busy=false]');await see('#btn-open-settings');
+  await stop();base=await launch();await viewport(1440,900);await cdp.send('Page.navigate',{url:base+'/index.html'});await until(()=>evaluate(`location.origin===${JSON.stringify(base)}&&document.readyState==='complete'&&(document.querySelector('.app-shell')||document.querySelector('#code'))?true:false`),'index entry did not initialize');if(await evaluate(browser.visible('#code'))){await fill('#code',sessions.issue());await click('#pair button');}await see('.app-shell:not([inert])[aria-busy=false]');await see('#btn-open-settings');await text('#chat-history','kept-fixture.txt');assert.equal(await evaluate(`fetch(${JSON.stringify(attachmentLink)}).then(r=>r.text())`),uploadMarker);
   const after=(await fetchJson('/api/models')).body;assert.equal(after.defaults.chat.connectionId,mainId);assert.equal(after.defaults.task.connectionId,taskId);assert.equal((await fetchJson('/api/settings')).body.settings.persona.stylePrompt,'界面验收语气标记');
   // A failed module must leave a real, recoverable startup error rather than a live-looking inert shell.
   let failedStartup;
@@ -246,7 +267,7 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
 const historyAgy={id:'croa-history-fixture',name:'croa AGY 合成档案',kind:'acp',version:5,maxTasks:1,models:['historical-agy-model'],
   verifiedAt:'2025-01-01T00:00:00.000Z',httpMcp:true,acp:{preset:'agy',profileId:'history-only-fixture'}};
 
-async function onboarding(t,{legacy=false,bridgeImage,configuredOnly=false,fakeExecution=false}={}){
+async function onboarding(t,{legacy=false,bridgeImage,configuredOnly=false,fakeExecution=false,prepareWorkspace}={}){
   const root=mkdtempSync(join(tmpdir(),'kith-onboarding-ui-')),workspace=join(root,'work'),home=join(root,'home'),marker=join(root,'unexpected-native-command');
   mkdirSync(workspace);mkdirSync(home);
   const choice={connectionId:historyAgy.id,model:historyAgy.models[0]};
@@ -268,6 +289,7 @@ async function onboarding(t,{legacy=false,bridgeImage,configuredOnly=false,fakeE
     base=await until(()=>{if(child.exitCode!==null)throw Error(logs);return /Goal runtime ready on (http:\/\/127\.0\.0\.1:\d+)/.exec(logs)?.[1];},'onboarding actual Goal runtime failed');
     return base;
   }
+  if(prepareWorkspace)await prepareWorkspace(workspace,root);
   await launch();
   const browser=await startBrowser(t,root),sessions=new WebSessions(workspace,join(home,'.local','state','kith'));
   await browser.viewport(1440,900);
@@ -450,4 +472,75 @@ test('actual Goal UI adds a reviewed ACP bridge connection, verifies/saves, assi
   const retained=(await fetchJson('/api/models')).body;assert.deepEqual(retained.defaults,assignments);
   assert.equal(retained.connections.find(c=>c.id===taskConnection.id).requiredTransport,'acp-api');assert.equal(main.seen.length+task.seen.length,count);
   assert.deepEqual(b.errors,[]);assert.deepEqual(b.notFound,[]);
+});
+
+test('migration CLI to a real paired browser: old CSDN/X desks, history and stop survive restart without new authority or work',{skip:!process.env.KITH_GOAL_BROWSER_BIN,timeout:100000},async t=>{
+  const fixture=await onboarding(t,{fakeExecution:true,prepareWorkspace:migrateSyntheticWorkHistory});
+  const {click,see,evaluate,text,fetchJson,cdp}=fixture.browser;
+  const reviewPosts=[];
+  const watch=cdp.onEvent('Network.requestWillBeSent',e=>{if(e.request.method==='POST'&&new URL(e.request.url).pathname.endsWith('/review-legacy'))reviewPosts.push(e.request.url);});
+  t.after(watch);
+  async function verify(){
+    await text('#chat-history','MAIN private history only');
+    assert.doesNotMatch(await evaluate("document.querySelector('#chat-history').textContent"),/CSDN work history|X work history/);
+    await click('.nav-item[data-view=tasks]');await click('#tabs [data-tab=recurring]');
+    const {body:state,status}=await fetchJson('/api/goal-runtime');assert.equal(status,200);assert.equal(state.mode,'active');assert.equal(state.stopped,true);
+    assert.deepEqual(state.goals.map(g=>g.title).sort(),['CSDN archival desk','X archival desk']);
+    assert.ok(state.goals.every(g=>g.legacy&&g.kind==='recurring'&&g.state==='paused'&&g.authorization===null));
+    assert.equal(state.runs.length,0);assert.equal(state.occurrences.length,0);
+    const ids={};
+    for(const [site,expected,foreign] of [['CSDN','CSDN work history 480','X work history 249'],['X','X work history 249','CSDN work history 480']]){
+      const goal=state.goals.find(g=>g.title===site+' archival desk');ids[site]=goal.id;
+      const card='#task-list>article:has(button[data-action="legacy-history"][data-id="'+goal.id+'"])';
+      await see(card);
+      if(site==='X'){assert.deepEqual(goal.triggerSpec.map(t=>t.kind),['manual']);await text(card,'迁移后暂无已核实的自动触发');}
+      assert.equal(await evaluate("document.querySelector("+JSON.stringify(card+" .card-head strong")+").textContent"),goal.title);
+      assert.equal(await evaluate("document.querySelector("+JSON.stringify(card+" .card-head [data-status=paused]")+")!==null"),true);
+      await click(card+' details:has(>button[data-action=legacy-history])>summary');
+      if(site==='X'){
+        // An owner may click review before opening the raw history. This is a
+        // read-only intake for untranslatable evidence, not a doomed POST/model call.
+        await click(card+' button[data-action=goal-review-legacy]');await see(card+' [data-legacy-review-block]');
+        assert.equal(await evaluate("document.querySelector("+JSON.stringify(card+' button[data-action=goal-review-legacy]')+")===null"),true);
+      }else await click(card+' button[data-action=legacy-history]');
+      await text(card,expected);
+      assert.doesNotMatch(await evaluate("document.querySelector("+JSON.stringify(card)+").textContent"),new RegExp(foreign+'|MAIN private history only'));
+      const reviewed=await fetchJson('/api/goal-runtime/legacy-history/'+encodeURIComponent(goal.id));
+      assert.equal(reviewed.status,200);assert.equal(reviewed.body.unmappedTriggerCount,1);
+      const coverage=reviewed.body.metadata.triggerCoverage;
+      const summary=card+' [data-legacy-trigger-summary]';
+      await see(summary);const rendered=await evaluate("document.querySelector("+JSON.stringify(summary)+").innerText");
+      if(site==='X'){
+        assert.ok(coverage.some(r=>r.details.event_type==='x.new.post'&&r.disposition==='untranslated'&&r.reason==='event_source_filter_and_cursor_unverified'));
+        assert.match(rendered,/x\.new\.post/);assert.match(rendered,/未转换/);assert.match(rendered,/来源、筛选条件和读取位置尚未核实/);
+      }else{
+        assert.deepEqual([...new Set(coverage.map(r=>r.disposition))].sort(),['inactive','mapped','untranslated']);
+        assert.match(rendered,/已转换/);assert.match(rendered,/09:00/);assert.match(rendered,/Asia\/Shanghai/);
+        assert.match(rendered,/原已停用/);assert.match(rendered,/csdn\.retired/);assert.match(rendered,/csdn\.feed\.change/);assert.match(rendered,/未转换/);
+        await see(card+' [data-legacy-review-block]');
+      }
+      const messages=card+' article.meta>details';
+      const originals=await evaluate("Array.from(document.querySelectorAll("+JSON.stringify(messages+">pre")+")).map(n=>n.textContent)");
+      assert.deepEqual(originals,site==='X'?[expected]:['CSDN cold archive 613',expected]);
+      // Detached, hidden detail text is not enough. Open each original by real input and see its <pre>.
+      for(let i=0;i<originals.length;i++){
+        const item=card+' article.meta:nth-of-type('+(i+1)+')>details';
+        await click(item+'>summary');await see(item+'>pre');
+      }
+      if(site==='CSDN'){
+        assert.ok(goal.triggerSpec.some(tr=>tr.kind==='daily'&&tr.scheduleLocalTime==='09:00'&&tr.scheduleTimeZone==='Asia/Shanghai'));
+        const receipt=card+' div.meta>details:has(>pre)';
+        await click(receipt+'>summary');await see(receipt+'>pre');await text(receipt+'>pre','CSDN receipt 173');
+      }
+    }
+    return ids;
+  }
+  const ids=await verify();await fixture.stop();await fixture.launch();await fixture.pair();
+  assert.deepEqual(await verify(),ids);
+  const db=new DatabaseSync(join(fixture.workspace,'kith.db'),{readOnly:true});
+  try{for(const table of ['goal_authorizations','goal_runs','goal_attempts','goal_occurrences','goal_action_intents'])
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM '+table).get().n,0,table);
+  }finally{db.close();}
+  assert.deepEqual(reviewPosts,[],'unsupported original event never entered the model-backed review API');
+  assert.equal(existsSync(fixture.marker),false,'no host CLI or native account used');assert.deepEqual(fixture.browser.errors,[]);assert.deepEqual(fixture.browser.notFound,[]);
 });

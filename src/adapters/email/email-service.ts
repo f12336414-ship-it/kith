@@ -19,7 +19,7 @@ import type {
 } from '../../contracts/email-types.js';
 import type { SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import { defaultEmailClientFactory, type EmailClientFactory } from './email-client-factory.js';
-import { pollInbox } from './email-inbox.js';
+import { pollInbox,assertEmailReadEpoch } from './email-inbox.js';
 import {
   closeImapQuietly,
   formatEnvelopeAddresses,
@@ -113,16 +113,16 @@ export class EmailService implements EmailPort {
       fence.check();
       const lock = await client.getMailboxLock(folder, { readOnly: true });
       try {
-        fence.check();
+        fence.check();assertEmailReadEpoch(client,input.expectedUidValidity);
         const msg = await client.fetchOne(
           String(uid),
           { uid: true, envelope: true, flags: true, source: true },
           { uid: true }
         );
-        fence.check();
-        if (!msg || !msg.source) throw new Error(`Email UID ${uid} not found in folder '${folder}'.`);
+        fence.check();assertEmailReadEpoch(client,input.expectedUidValidity);
+        if (!msg || msg.uid!==uid || !msg.source) throw new Error(`Email UID ${uid} not found in folder '${folder}'.`);
         const parsed = await this.factory.parseRawEmail(msg.source);
-        fence.check();
+        fence.check();assertEmailReadEpoch(client,input.expectedUidValidity);
         const truncated = parsed.text.length > maxChars;
         const detail: EmailMessageDetail = {
           uid: msg.uid,

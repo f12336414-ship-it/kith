@@ -1,3 +1,4 @@
+import type {ChatAttachmentInput} from '../contracts/types.js';
 import type {z} from 'zod';
 import {plannerOutput,readGoalModelOutput,verifierOutput} from '../domain/goals/goal-model-output.js';
 import type {GoalEvidence,GoalEvidenceFact,GoalProviderSession} from '../contracts/goal-execution-provider.js';
@@ -8,6 +9,7 @@ import {goalProviderBlocker} from '../contracts/goal-provider-health.js';
 import {validateGoalPlan} from '../domain/goals/goal-plan.js';
 interface WorkerCandidate{capabilities:readonly string[];readOnly:boolean}
 interface Options{
+  attachments?(goalId:string):readonly ChatAttachmentInput[];
   model(kind:'planner'|'verifier',scope:GoalBudgetScope):GoalProviderSession;
   candidates(input:GoalOccurrencePlanInput):readonly WorkerCandidate[];
   evidence(input:GoalVerificationInput):GoalEvidence|null;
@@ -34,7 +36,7 @@ export class GoalModelCoordinator{
     const model=this.d.model(kind,scope);
     let failure:unknown;
     try{
-      const result=await model.prompt(prompt,[],{...COORDINATOR_MODEL_LIMITS,outputFormat:'json-object'},signal);
+      const result=await model.prompt(prompt,[],{...COORDINATOR_MODEL_LIMITS,outputFormat:'json-object'},signal,kind==='planner'?this.d.attachments?.(scope.goalId):undefined);
       if(!['stop','end_turn'].includes(result.stopReason)||result.toolCalls!==0||!result.text.trim())return null;
       return readGoalModelOutput(result.text,schema);
     }catch(e){failure=e;throw e;}

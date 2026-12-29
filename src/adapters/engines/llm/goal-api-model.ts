@@ -1,7 +1,9 @@
 import {Output,jsonSchema,stepCountIs,streamText,tool,type JSONSchema7,type ToolSet} from 'ai';
 import type {ModelPin,ModelProviderSettings} from '../../../contracts/model-types.js';
 import type {GoalModelResult,GoalModelTool,GoalProviderSession,GoalPromptLimits} from '../../../contracts/goal-execution-provider.js';
-import {createLanguageModel,createProviderProxy,safeModelError} from './model-provider-client.js';
+import {prepareGoalAttachments} from '../goal-attachment-prompt.js';
+import type {ChatAttachmentInput} from '../../../contracts/types.js';
+import {createLanguageModel,createProviderProxy,safeModelError,buildUserMessage} from './model-provider-client.js';
 // Reviewed first-party Profiles only. A custom URL or a shared family prefix is not evidence
 // that the pinned endpoint implements JSON mode. Never retry a business/tool turn to probe it.
 // https://developers.openai.com/api/docs/guides/structured-outputs#supported-models
@@ -13,16 +15,17 @@ export class GoalApiModel implements GoalProviderSession{
   private abort:AbortController|undefined;
   private closed=false;
   constructor(readonly pin:ModelPin,private readonly cfg:ModelProviderSettings,private readonly key:string,private readonly proxyUrl?:string){}
-  prompt(text:string,managed:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal):Promise<GoalModelResult>{
+  prompt(text:string,managed:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal,attachments?:readonly ChatAttachmentInput[]):Promise<GoalModelResult>{
     if(this.closed||this.running||signal.aborted||!text.trim()||text.length>240000||managed.length>128||new Set(managed.map(t=>t.name)).size!==managed.length||
       !Number.isSafeInteger(limits.steps)||limits.steps<1||limits.steps>32||!Number.isSafeInteger(limits.outputTokens)||limits.outputTokens<128||limits.outputTokens>32768||
       !Number.isSafeInteger(limits.toolCalls)||limits.toolCalls<0||limits.toolCalls>128)throw Error('Invalid Goal API scope');
     this.abort=new AbortController();
-    const work=this.run(text,managed,limits,AbortSignal.any([this.abort.signal,signal]));
+    const work=this.run(text,managed,limits,AbortSignal.any([this.abort.signal,signal]),attachments);
     this.running=work;
     return work.finally(()=>{this.running=undefined;this.abort=undefined;});
   }
-  private async run(text:string,managed:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal):Promise<GoalModelResult>{
+  private async run(text:string,managed:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal,attachments?:readonly ChatAttachmentInput[]):Promise<GoalModelResult>{
+    const prepared=prepareGoalAttachments(text,attachments);
     const started=Date.now(),proxy=createProviderProxy(this.proxyUrl),tools:ToolSet={};
     let calls=0,active=0,characters=0,failure:Error|undefined;
     const live=new Set<Promise<unknown>>();
@@ -40,7 +43,7 @@ export class GoalApiModel implements GoalProviderSession{
     }
     try{
       const result=streamText({model:createLanguageModel(this.cfg,this.key,proxy),
-        ...(limits.outputFormat==='json-object'&&supportsJsonObject(this.cfg)?{output:Output.json()}:{}),messages:[{role:'user',content:text}],tools,
+        ...(limits.outputFormat==='json-object'&&supportsJsonObject(this.cfg)?{output:Output.json()}:{}),messages:[buildUserMessage(prepared.text,prepared.binary)],tools,
         maxOutputTokens:limits.outputTokens,stopWhen:stepCountIs(limits.steps),temperature:this.cfg.temperature,maxRetries:0,abortSignal:signal,onError:({error})=>{failure??=safeModelError(error);}});
       for await(const part of result.fullStream){
         if(part.type==='text-delta'){

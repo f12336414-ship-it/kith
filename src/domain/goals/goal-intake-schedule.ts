@@ -12,11 +12,17 @@ export function ownerGoalTriggers(text:string,now:number,zone:string,sources:rea
     const h=explicit?Number(explicit[1]):9,m=explicit?.[2]?Number(explicit[2]):0;
     if(h>=0&&h<24&&m>=0&&m<60)return [manual,{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:String(h).padStart(2,'0')+':'+String(m).padStart(2,'0'),scheduleTimeZone:zone,overlap:'skip'}];
   }
-  if(/(?:收到|新到|新来|有新).{0,8}(?:邮件|来信)|(?:new|incoming)\s+(?:email|mail)/i.test(text)){
-    const named=sources.filter(s=>text.toLowerCase().includes(s.email.toLowerCase()));
-    const source=named.length===1?named[0]:sources.length===1?sources[0]:null;
+  if(requestsEmailEvent(text)){
+    const addresses=new Set((text.toLowerCase().match(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}/g)??[]).map(s=>s.replace(/\.+$/,'')));
+    const named=sources.filter(s=>addresses.has(s.email.toLowerCase()));
+    const source=named.length===1?named[0]:addresses.size===0&&sources.length===1?sources[0]:null;
     if(source)return [manual,{id:'incoming-email',kind:'event',eventType:'email.received',sourceId:source.id,overlap:'queue'}];
   }
   // Event sources need a separately verified connector, not an invented source ID.
   return [manual];
+}
+
+/** A missing/ambiguous mailbox is not a manual or immediate recurring task. */
+export function requestsEmailEvent(text:string){
+  return /(?:收到|新到|新来|有新).{0,8}(?:邮件|来信)|(?:new|incoming)\s+(?:email|mail)/i.test(text);
 }

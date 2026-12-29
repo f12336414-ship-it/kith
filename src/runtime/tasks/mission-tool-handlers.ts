@@ -34,15 +34,6 @@ export function resolveTaskSandboxMount(
   return { workDir: safeDir, workspaceRoot: path.resolve(workspaceDir) };
 }
 
-export function resolveTaskSandboxWorkDir(
-  workspaceDir: string,
-  requestedDir: string | undefined,
-  task: TaskRecord | null,
-  canonicalizePath?: (target: string) => string,
-): string {
-  return resolveTaskSandboxMount(workspaceDir, requestedDir, task, canonicalizePath).workDir;
-}
-
 export function createMissionToolHandlers(
   orchestrator: MissionOrchestrator,
   promotion: MissionPromotionService,

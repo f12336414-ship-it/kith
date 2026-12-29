@@ -69,7 +69,7 @@ function offloadArtifactFile(
   if (baseName === '.' || baseName === '..') throw new Error('Invalid artifact name');
   const fullPath = path.join(dir, baseName);
   if (fs.lstatSync(fullPath, { throwIfNoEntry: false }) && !contained(artifactsDir, fullPath)) throw new Error('Unsafe artifact path');
-  fs.writeFileSync(fullPath, content);
+  fs.writeFileSync(fullPath, content,{mode:0o600});
   return path.relative(path.dirname(dbPath), fullPath).split(path.sep).join('/');
 }
 

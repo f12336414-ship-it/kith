@@ -66,8 +66,9 @@
       </div>
       <div class="composer-shell">
         <form id="chat-form" class="composer">
-          <label for="chat-input" class="visually-hidden">给 Kith 发消息</label><textarea id="chat-input" name="text" rows="2" required placeholder="聊聊想法，或直接告诉 Kith 想完成什么（Enter 发送，Shift+Enter 换行）…"></textarea>
-          <div class="composer-foot"><div class="row-actions"><button type="button" class="chip-btn" data-settings-open="engines" id="btn-composer-engine">模型加载中</button><button type="button" class="chip-btn" data-settings-open="persona">人设与语气</button><button type="button" class="chip-btn" data-settings-open="sites">网站账号</button></div><button type="submit" id="btn-send" class="send-btn" aria-label="发送消息" data-icon="send"></button></div>
+          <label for="chat-input" class="visually-hidden">给 Kith 发消息</label><textarea id="chat-input" name="text" rows="2" placeholder="聊聊想法，或直接告诉 Kith 想完成什么（Enter 发送，Shift+Enter 换行）…"></textarea>
+          <input type="file" id="chat-file-input" multiple hidden><div id="composer-attachments" class="composer-attachments hidden" aria-label="待发送的附件"></div>
+          <div class="composer-foot"><div class="row-actions"><button type="button" class="chip-btn" id="btn-attach" aria-label="添加附件">＋ 附件</button><button type="button" class="chip-btn" data-settings-open="engines" id="btn-composer-engine">模型加载中</button><button type="button" class="chip-btn" data-settings-open="persona">人设与语气</button><button type="button" class="chip-btn" data-settings-open="sites">网站账号</button></div><button type="submit" id="btn-send" class="send-btn" aria-label="发送消息" data-icon="send"></button></div>
         </form>
       </div>
     </section>

@@ -104,7 +104,7 @@ export interface AgentSessionHandle {
   readonly metadata?: { models: string[]; httpMcp: boolean; currentModel?: string };
   readonly sessionId: string;
   setEffort?(tier: EffortTier): Promise<string | undefined>;
-  prompt(text: string, callbacks?: AgentPromptCallbacks, attachments?: readonly ChatAttachmentInput[], promptOpts?: { historyText?: string }): Promise<AgentPromptResult>;
+  prompt(text: string, callbacks?: AgentPromptCallbacks, attachments?: readonly ChatAttachmentInput[], promptOpts?: { historyText?: string; strictAttachments?: boolean }): Promise<AgentPromptResult>;
   cancel(): Promise<void>;
   close(): Promise<void>;
 }

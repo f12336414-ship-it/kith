@@ -72,8 +72,10 @@ for(const structured of [false,true])test('actual pinned OpenCode ACP CLI uses o
   const f=await fixture(t,structured),d=process.env.KITH_GOAL_OPENCODE_IMAGE?dockerFactory(t):{taskId:'fixture-task',factory:localFactory(t),verifyStop:()=>{}};
   const provider=new GoalAcpProvider(pin,d.taskId,d.factory,{baseUrl:f.baseUrl,key:'synthetic-host-only'},()=>true);
   let calls=0;
+  const marker='Exact ACP source attachment fixture 918273';
   try{
-    const result=await provider.prompt('Use lookup once, then return its verified evidence.',[{name:'lookup',description:'Read fixture',inputSchema:{type:'object',properties:{},additionalProperties:false},invoke:async()=>{calls++;return {data:'fixture-evidence'};}}],{steps:6,outputTokens:1024,toolCalls:2,...(structured?{outputFormat:'json-object'}:{})},AbortSignal.timeout(60000));
+    const result=await provider.prompt('Use lookup once, then return its verified evidence.',[{name:'lookup',description:'Read fixture',inputSchema:{type:'object',properties:{},additionalProperties:false},invoke:async()=>{calls++;return {data:'fixture-evidence'};}}],{steps:6,outputTokens:1024,toolCalls:2,...(structured?{outputFormat:'json-object'}:{})},AbortSignal.timeout(60000),[{name:'fixture-source.txt',mimeType:'text/plain',dataBase64:Buffer.from(marker).toString('base64')}]);
+    assert.ok(f.seen.length>=2&&f.seen.every(body=>JSON.stringify(body.messages).includes(marker)),'actual ACP loop carries exact source attachment across tool continuation');
     if(structured)assert.equal(readArtifactOutput(result.text,['proof']).artifacts.proof,'fixture-evidence');
     assert.match(result.text,/verified fixture-evidence/);assert.equal(calls,1);
     assert.equal(result.toolCalls,1);assert.ok(f.seen.length>=2);assert.ok(f.seen.length<=6);

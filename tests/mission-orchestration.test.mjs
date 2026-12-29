@@ -16,7 +16,7 @@ import { projectSlug } from '../dist/kernel/project-slug.js';
 import { extractMissionArtifacts } from '../dist/runtime/tasks/mission-dispatch.js';
 import { MissionOrchestrator } from '../dist/runtime/tasks/mission-orchestrator.js';
 import { MissionPromotionService } from '../dist/runtime/tasks/mission-promotion.js';
-import { createMissionToolHandlers, resolveTaskSandboxMount, resolveTaskSandboxWorkDir } from '../dist/runtime/tasks/mission-tool-handlers.js';
+import { createMissionToolHandlers, resolveTaskSandboxMount } from '../dist/runtime/tasks/mission-tool-handlers.js';
 import { isPathAllowedWithinRoots } from '../dist/runtime/permissions/permission-paths.js';
 import { decideTaskPermission } from '../dist/runtime/permissions/permission-policy.js';
 import { PermissionSession } from '../dist/runtime/permissions/permission-session.js';
@@ -242,8 +242,8 @@ test('Temp workers are physically isolated from browser cookies, external action
       const writeOutside = permSession.evaluate(tempTask, { sessionId: 's1', toolName: 'write_file', title: 'escape', kind: 'edit', rawInput: { Path: outsideFile, Content: 'hack' }, options: [] }, { workspaceDir: ws, allowedWriteRoots: allowedRoots, cwd: allowedRoots[0] });
       assert.equal(writeOutside.decision, 'deny');
 
-      assert.throws(() => resolveTaskSandboxWorkDir(ws, 'tools/private', tempTask), /禁止越界/);
-      const okDir = resolveTaskSandboxWorkDir(ws, `sandbox/temp/${evalNode.id}/sub`, tempTask);
+      assert.throws(() => resolveTaskSandboxMount(ws, 'tools/private', tempTask), /禁止越界/);
+      const okDir = resolveTaskSandboxMount(ws, `sandbox/temp/${evalNode.id}/sub`, tempTask).workDir;
       assert.ok(okDir.includes(evalNode.id));
     } finally {
       h.coordinator.dispose();

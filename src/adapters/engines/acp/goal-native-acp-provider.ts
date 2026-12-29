@@ -1,5 +1,8 @@
 import {NativeProviderUnavailableError} from '../../../contracts/goal-provider-health.js';
 import {canonicalNativeProtocolPolicy,LEGACY_NATIVE_CODEX_MODE,LEGACY_NATIVE_GATEWAY_ENCODINGS,nativeGatewayToolName,type GoalNativeProtocolPolicy} from '../../../contracts/goal-native-provider.js';
+import {prepareGoalAttachments} from '../goal-attachment-prompt.js';
+import {GoalAttachmentUnavailable} from '../../../contracts/goal-attachment.js';
+import type {ChatAttachmentInput} from '../../../contracts/types.js';
 import type {ModelPin} from '../../../contracts/model-types.js';
 import {GoalAcpFinalOutput} from './goal-acp-final-output.js';
 import type {GoalPromptLimits,GoalModelTool,GoalProviderSession,GoalModelResult} from '../../../contracts/goal-execution-provider.js';
@@ -19,12 +22,14 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
   private readonly abort=new AbortController();
   private stopWork?:Promise<{confirmed:boolean;evidence:string}>;
   constructor(readonly pin:ModelPin,private readonly taskId:string,private readonly factory:(services:Services)=>AcpTransportFactory,private readonly live:()=>boolean,private readonly policy?:GoalNativeProtocolPolicy){}
-  prompt(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal){
+  prompt(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal,attachments?:readonly ChatAttachmentInput[]){
     if(this.closed||this.running||!this.live())throw Error('Native ACP scope inactive');
-    this.running=this.run(text,tools,limits,AbortSignal.any([signal,this.abort.signal]));
+    this.running=this.run(text,tools,limits,AbortSignal.any([signal,this.abort.signal]),attachments);
     return this.running;
   }
-  private async run(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal){
+  private async run(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal,attachments?:readonly ChatAttachmentInput[]){
+    const prepared=prepareGoalAttachments(text,attachments);
+    text=prepared.text;
     let prompting=false,calls=0,chars=0;
     const started=Date.now(),active=()=>!signal.aborted&&!this.closed&&this.live(),promptActive=()=>active()&&prompting;
     const final=limits.outputFormat==='json-object'?new GoalAcpFinalOutput(limits.toolCalls):undefined;
@@ -54,7 +59,7 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
       }});
     prompting=true;
     try{
-      const result=await session.prompt(text,{onTextDelta:s=>{chars+=s.length;if(chars>Math.min(120000,limits.outputTokens*8))this.abort.abort();else final?.text(s);},onForeignSessionUpdate:()=>final?.foreign(),onToolUpdate:(id,_,status,origin)=>{final?.tool(id,status,origin);if(status==='pending'&&calls>=limits.toolCalls)this.abort.abort();}});
+      const result=await session.prompt(text,{onTextDelta:s=>{chars+=s.length;if(chars>Math.min(120000,limits.outputTokens*8))this.abort.abort();else final?.text(s);},onForeignSessionUpdate:()=>final?.foreign(),onToolUpdate:(id,_,status,origin)=>{final?.tool(id,status,origin);if(status==='pending'&&calls>=limits.toolCalls)this.abort.abort();}},prepared.binary,{strictAttachments:true});
       signal.throwIfAborted();
       return {text:final?final.result():result.text,stopReason:result.stopReason==='end_turn'?'stop':result.stopReason,modelSteps:limits.steps,toolCalls:calls,inputTokens:result.inputTokens??null,outputTokens:result.outputTokens??null,durationMs:Date.now()-started};
     }finally{prompting=false;}

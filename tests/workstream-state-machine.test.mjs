@@ -16,7 +16,7 @@ import { WorkstreamActivityTracker } from '../dist/runtime/workstreams/workstrea
 import { WorkstreamRuntime } from '../dist/runtime/workstreams/workstream-runtime.js';
 import { WorkstreamService } from '../dist/runtime/workstreams/workstream-service.js';
 import { pendingScopeActions } from '../dist/runtime/workstreams/workstream-recovery.js';
-import { classifyWorkerMood } from '../web/work-view-model.js';
+import { deriveWorkstreamViewModel } from '../web/work-view-model.js';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-sm-'));
@@ -88,12 +88,12 @@ test('WorkstreamService projects all 4 authoritative mood states and frontend mi
       // 1. slacking: idle active workstream waiting for scheduled wakeup
       let ws = h.workstreams.getWorkstream('alpha');
       assert.equal(ws.mood, 'slacking');
-      assert.equal(classifyWorkerMood(ws), 'slacking');
+      assert.equal(deriveWorkstreamViewModel(ws).mood, 'slacking');
 
       // 2. attention: waitFor='user', needs_human_check, or uncertain external action (no error)
       ws = h.workstreams.updateWorkstream('alpha', { waitFor: 'user', waitReason: '请确认文案' });
       assert.equal(ws.mood, 'attention');
-      assert.equal(classifyWorkerMood(ws), 'attention');
+      assert.equal(deriveWorkstreamViewModel(ws).mood, 'attention');
       ws = h.workstreams.updateWorkstream('alpha', { waitFor: 'time', waitReason: '已确认', wakeAt });
       assert.equal(ws.mood, 'slacking');
 
@@ -104,7 +104,7 @@ test('WorkstreamService projects all 4 authoritative mood states and frontend mi
       h.store.actions.finish({ actionId: 'act_unc_mood', status: 'uncertain', note: 'timeout' }, { taskId: 't_act_mood', scopeId: 'ws:alpha' }, 'reserved');
       ws = h.workstreams.getWorkstream('alpha');
       assert.equal(ws.mood, 'attention');
-      assert.equal(classifyWorkerMood(ws), 'attention');
+      assert.equal(deriveWorkstreamViewModel(ws).mood, 'attention');
       h.store.actions.finish({ actionId: 'act_unc_mood', status: 'confirmed', note: 'confirmed live' }, { taskId: 't_act_mood', scopeId: 'ws:alpha' }, 'uncertain');
 
       // 3. working: active + running task
@@ -112,14 +112,14 @@ test('WorkstreamService projects all 4 authoritative mood states and frontend mi
       h.store.tasks.claim(task);
       ws = h.workstreams.getWorkstream('alpha');
       assert.equal(ws.mood, 'working');
-      assert.equal(classifyWorkerMood(ws), 'working');
+      assert.equal(deriveWorkstreamViewModel(ws).mood, 'working');
 
       // 4. sick: failed run, circuit_open, or login:*
       const failReceipt = { taskId: task.id, scopeId: 'ws:alpha', status: 'failed', summary: 'fatal', finishedAt: new Date().toISOString() };
       h.store.tasks.finish(failReceipt);
       ws = h.workstreams.updateWorkstream('alpha', { waitFor: 'login:douyin', waitReason: '需要登录' });
       assert.equal(ws.mood, 'sick');
-      assert.equal(classifyWorkerMood(ws), 'sick');
+      assert.equal(deriveWorkstreamViewModel(ws).mood, 'sick');
     } finally { h.close(); }
   });
 });
@@ -262,7 +262,7 @@ test('SSOT projection: live reserved lock stays working/running, concurrent sibl
       // Pausing while taskA is still mid-flight keeps backend and frontend mood aligned ('working')
       const wsPausedRunning = h.workstreams.updateWorkstream('douyin-ops', { status: 'paused' });
       assert.equal(wsPausedRunning.mood, 'working');
-      assert.equal(classifyWorkerMood(wsPausedRunning), 'working');
+      assert.equal(deriveWorkstreamViewModel(wsPausedRunning).mood, 'working');
       h.workstreams.updateWorkstream('douyin-ops', { status: 'active' });
 
       // Once taskA finishes and only real uncertain action remains -> attention with unified label '待核实'

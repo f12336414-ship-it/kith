@@ -72,3 +72,8 @@ export async function pollInbox(
     await fence.close();
   }
 }
+
+/** UID numbers are only identities inside a specific mailbox's UIDVALIDITY epoch. */
+export function assertEmailReadEpoch(client:ImapClientLike,expected?:string){
+  if(expected!==undefined&&(!client.mailbox||typeof client.mailbox.uidValidity!=='bigint'||String(client.mailbox.uidValidity)!==expected))throw Error('Original email event belongs to a different mailbox UIDVALIDITY; no message read');
+}

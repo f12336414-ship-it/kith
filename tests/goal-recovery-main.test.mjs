@@ -157,8 +157,10 @@ for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])t
   const permanent=view.workers.find(w=>w.id==='goal-compute');assert.ok(permanent);
   assert.equal((await request('/workers/goal-compute/retire',{revision:'stale'})).status,409);
   assert.equal((await request('/workers/goal-compute/retire',{revision:permanent.revision})).status,200);
-  assert.equal((await request('/chat',{requestId:'second-owner-message',text:'请再次计算合成资料并完成 final 42'})).status,202);
-  assert.equal((await request('/chat',{requestId:'second-owner-message',text:'请再次计算合成资料并完成 final 42'})).status,202);
+  const marker='Exact owner attachment fixture 847391';
+  const ownerMessage={requestId:'second-owner-message',text:'请再次计算合成资料并完成 final 42',attachments:[{name:'fixture.txt',mimeType:'text/plain',dataBase64:Buffer.from(marker).toString('base64')}]};
+  assert.equal((await request('/chat',ownerMessage)).status,202);
+  assert.equal((await request('/chat',ownerMessage)).status,202);
   const second=await until(async()=>{const snapshot=await request('').then(r=>r.json());return snapshot.goals.find(g=>g.title==='second')?.id;}).catch(async e=>{throw Error(JSON.stringify({error:e.message,logs,models:(await request('').then(r=>r.json())).models,chat:await request('/chat').then(r=>r.json()),calls:seen.map(s=>s.prompt.slice(0,120))}));});
   await waitForGoal(second,true);
   const run=view.runs.find(r=>r.goalId===second),ids=run.tasks.flatMap(t=>t.attempts.map(a=>a.workerId));
@@ -169,6 +171,12 @@ for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])t
   assert.equal(chat.messages.filter(m=>m.role==='user'&&m.text.includes('再次')).length,1);
   assert.ok(chat.messages.some(m=>m.role==='assistant'&&m.text.includes('已登记目标')));
   assert.ok(seen.some(s=>s.prompt.includes('You are Kith Main')&&s.prompt.includes('请再次计算')));
+  const secondCalls=seen.slice(prior);
+  for(const role of ['You are Kith Main','You are the Goal planner','Owner Goal and current constraints:']){
+    const calls=secondCalls.filter(x=>x.prompt.includes(role));
+    assert.ok(calls.length&&calls.every(x=>x.prompt.includes(marker)),mode+' exact owner attachment at '+role);
+  }
+  assert.ok(secondCalls.filter(x=>x.prompt.includes('Independently verify')).every(x=>!x.prompt.includes(marker)),'verifiers only use persisted evidence');
   if(mode==='acp'){
     assert.equal(seen.filter(x=>x.prompt.includes('You are the Goal planner')).length,2);
     assert.equal(seen.filter(x=>x.prompt.includes('Independently verify')).length,6);

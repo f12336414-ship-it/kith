@@ -1,3 +1,4 @@
+import type {GoalSourceEvent} from '../contracts/goal-event-trigger.js';
 import type {GoalFaultEvidence} from '../contracts/goal-incident.js';
 import type {GoalAttempt} from '../contracts/goal-runtime-types.js';
 import type {GoalEffectProof,GoalOperationAdmission,GoalOperationRequest} from '../contracts/goal-authority-types.js';
@@ -10,13 +11,13 @@ interface Hooks{
   read(receipt:GoalReadReceipt):string|null;
   pending(id:string):void;scopePending?(id:string):void;incident?(e:GoalFaultEvidence):void;
   sanitize(text:string):string;
-  now():number;
+  now():number;event?:GoalSourceEvent;
 }
 /** Model output selects only declared tool parameters. The host independently classifies actual effect, target and scope. */
 export function bindGoalTool(tool:GoalManagedAdapterTool,attempt:GoalAttempt,taskAuthorizationId:string,h:Hooks):GoalModelTool{
   return {name:tool.name,description:tool.description,inputSchema:tool.inputSchema,async invoke(args,signal){
     signal.throwIfAborted();
-    const classified=tool.classify(args);
+    const classified=tool.classify(args,h.event);
     if(!classified||classified.operation.effect==='write'&&!tool.verifyEffect)return {status:'denied',reason:'unverified_adapter'};
     const req:GoalOperationRequest={taskAuthorizationId,attemptId:attempt.id,leaseToken:attempt.leaseToken,logicalActionKey:classified.logicalActionKey,operation:classified.operation,now:h.now()};
     const admission=h.authorize(req);
@@ -31,7 +32,7 @@ export function bindGoalTool(tool:GoalManagedAdapterTool,attempt:GoalAttempt,tas
       return {status:'denied',reason:'scope_ended'};
     }
     try{
-      const result=await tool.call(args,signal,active,{attemptId:attempt.id,taskId:attempt.taskId,leaseToken:attempt.leaseToken,actionId:admission.actionId,canReadTarget:target=>active()&&h.readTargetAllowed?.({...req,now:h.now()},target)===true});
+      const result=await tool.call(args,signal,active,{attemptId:attempt.id,taskId:attempt.taskId,leaseToken:attempt.leaseToken,actionId:admission.actionId,event:h.event,canReadTarget:target=>active()&&h.readTargetAllowed?.({...req,now:h.now()},target)===true});
       const text=h.sanitize(JSON.stringify(result)??'null').slice(0,30000);
       if(admission.actionId){
         const proof=await tool.verifyEffect!(args,result,signal);

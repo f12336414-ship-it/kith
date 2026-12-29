@@ -1,3 +1,6 @@
+import {prepareGoalAttachments} from '../goal-attachment-prompt.js';
+import {GoalAttachmentUnavailable} from '../../../contracts/goal-attachment.js';
+import type {ChatAttachmentInput} from '../../../contracts/types.js';
 import type {ModelPin} from '../../../contracts/model-types.js';
 import {GoalAcpFinalOutput} from './goal-acp-final-output.js';
 import type {GoalPromptLimits,GoalModelTool,GoalProviderSession,GoalModelResult} from '../../../contracts/goal-execution-provider.js';
@@ -20,13 +23,16 @@ export class GoalAcpProvider implements GoalProviderSession{
   private readonly abort=new AbortController();
   private stopWork?:Promise<{confirmed:boolean;evidence:string}>;
   constructor(readonly pin:ModelPin,private readonly taskId:string,private readonly factory:(services:Services)=>AcpTransportFactory,private readonly config:{baseUrl:string;key:string;proxyUrl?:string},private readonly live:()=>boolean){}
-  prompt(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal){
+  prompt(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal,attachments?:readonly ChatAttachmentInput[]){
     if(this.closed||this.running||!this.live())throw Error('ACP attempt inactive');
-    const work=this.run(text,tools,limits,AbortSignal.any([signal,this.abort.signal]));
+    const work=this.run(text,tools,limits,AbortSignal.any([signal,this.abort.signal]),attachments);
     this.running=work;
     return work;
   }
-  private async run(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal){
+  private async run(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal,attachments?:readonly ChatAttachmentInput[]){
+    const prepared=prepareGoalAttachments(text,attachments);
+    if(prepared.binary.length)throw new GoalAttachmentUnavailable('附件原件已保存，当前 ACP API 中转仅支持文本附件。请使用支持该附件的连接。');
+    text=prepared.text;
     const started=Date.now();
     let prompting=false,calls=0;
     const active=()=>!signal.aborted&&!this.closed&&this.live(),promptActive=()=>active()&&prompting;
