@@ -32,5 +32,5 @@ export function renderOffice(snapshot,esc,chip,btn){
     '</div><dl class="worker-facts"><div><dt>登记能力</dt><dd>'+esc(w.capabilities.join(' · ')||'等待能力验证')+'</dd></div><div><dt>工位状态</dt><dd>'+esc(({eligible:'可接任务',draining:'回收中',quarantined:'已隔离',archived:'已归档'})[w.state]??w.state)+'</dd></div></dl>'+
     (w.state==='eligible'?'<div class="worker-card-actions row-actions">'+btn('下线并回收','worker-retire',w.id,w.revision)+'</div>':'')+'</div>':'<div class="office-detail-empty">'+ICONS.briefcase+'<strong>工位详情</strong><p>工位登记后可查看能力、分配与执行历史。</p></div>';
   host.innerHTML=summary+'<div class="worker-office-layout">'+room+'<aside id="worker-office-detail" class="office-inspector" aria-label="工位详情">'+detail+'</aside></div>';
-  host.querySelectorAll('[data-worker-id]').forEach(el=>el.addEventListener('click',()=>{selectedId=el.dataset.workerId;renderOffice(snapshot,esc,chip,btn);host.querySelector('[data-worker-id="'+CSS.escape(selectedId)+'"]')?.focus();}));
+  host.querySelectorAll('[data-worker-id]').forEach(el=>el.addEventListener('click',()=>{selectedId=el.getAttribute('data-worker-id');renderOffice(snapshot,esc,chip,btn);const replacement=host.querySelector('[data-worker-id="'+CSS.escape(selectedId)+'"]');if(replacement instanceof HTMLElement)replacement.focus();}));
 }

@@ -35,6 +35,8 @@ function nativeModelLabel(record,choice){
   if(record.native?.model==='history_only')return Array.isArray(record.models)?'历史列表 '+record.models.length+' 个 · 尚未核验':'历史模型记录 · 尚未核验';
   return '当前模型尚未核验';
 }
+/** @param {{ native?: {binding?:string,adapter?:string,model?:string,detail?:string}, verifiedAt?:string, modelPin?:string, models?:readonly string[] }} record
+ * @param {{ choice?:{model?:string}|null, history?:boolean, compact?:boolean }} [options] */
 export function nativeStatusMarkup(record,{choice,history=false,compact=false}={}){
   const n=record?.native??{};
   const bound=n.binding==='retained'?'原连接记录已保留':'连接记录保留 · 当前状态未核实';

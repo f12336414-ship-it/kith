@@ -28,6 +28,8 @@ for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])t
       answer=JSON.stringify({criteria:data.criteria.map((_,index)=>({index,passed:true,refs:[data.facts[0].ref],reason:'actual fixture evidence'}))});
     }else if(prompt.includes('Return strict JSON'))answer=JSON.stringify({answer:'42',artifacts:{value:'synthetic upstream 42'}});
     else answer='final 42';
+    // Some compatible models wrap every structured response. Exercise intake, plan, artifact and both verification layers.
+    if(mode==='api'&&answer.startsWith('{'))answer='```json\r\n'+answer+'\r\n```';
     const base={id:'fixture-'+seen.length,object:'chat.completion.chunk',created:1,model:'fixture'};
     if(body.stream!==true){res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({...base,object:'chat.completion',choices:[{index:0,message:{role:'assistant',content:answer},finish_reason:'stop'}],usage:{prompt_tokens:10,completion_tokens:4,total_tokens:14}}));return;}
     res.writeHead(200,{'content-type':'text/event-stream'});

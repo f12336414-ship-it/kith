@@ -39,7 +39,8 @@ export interface AgentSessionOptions {
 export interface AgentPromptCallbacks {
   onTextDelta?: (delta: string) => void;
   onThoughtDelta?: (delta: string) => void;
-  onToolUpdate?: (toolCallId: string, title: string, status: string) => void;
+  onToolUpdate?: (toolCallId: string, title: string, status: string, origin?: 'open'|'update') => void;
+  onForeignSessionUpdate?: () => void;
 }
 
 export interface AgentPromptResult {

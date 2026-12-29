@@ -31,9 +31,8 @@ test('Goal DAG uses immutable revision, unique occurrence, declared artifact han
   let [a,b]=f.port.listTasks(r.id);
   assert.equal(f.port.claim(b.id,2,100),null);
   const first=f.port.claim(a.id,2,100).attempt;
-  assert.equal(f.port.stageArtifact(first.id,first.leaseToken,'unknown','bad',3),null);
-  assert.ok(f.port.stageArtifact(first.id,first.leaseToken,'data','actual value',3));
-  assert.equal(f.port.observe(first.id,first.leaseToken,'one',4),true);
+  assert.throws(()=>f.port.observe(first.id,first.leaseToken,JSON.stringify({answer:'one',artifacts:{unknown:'bad'}}),3));
+  assert.equal(f.port.observe(first.id,first.leaseToken,JSON.stringify({answer:'one',artifacts:{data:'actual value'}}),4),true);
   assert.equal(f.port.acceptTask(a.id,first.id,'premature',5),false);
   assert.equal(f.port.confirmStopped(first.id,'host transport stopped',6),true);
   assert.equal(f.port.acceptTask(a.id,first.id,'independent evidence',7),true);
@@ -154,8 +153,7 @@ test('dynamic collaboration pauses only requester after stop proof, persists one
   assert.equal(tasks.length,3);assert.equal(tasks.find(x=>x.id===parent.id).blocker,'dependencies');assert.equal(tasks.find(x=>x.id===independent.id).state,'ready');
   const b=f.port.claim(child.id,6,100).attempt;
   assert.equal(f.port.canCollaborate(b.id,b.leaseToken,req,7),false);
-  assert.ok(f.port.stageArtifact(b.id,b.leaseToken,'collaboration_result','verified synthetic result',7));
-  assert.equal(f.port.observe(b.id,b.leaseToken,'done',8),true);
+  assert.equal(f.port.observe(b.id,b.leaseToken,JSON.stringify({answer:'done',artifacts:{collaboration_result:'verified synthetic result'}}),8),true);
   assert.equal(f.port.confirmStopped(b.id,'child stopped',9),true);assert.equal(f.port.acceptTask(child.id,b.id,'independent proof',10),true);
   const next=f.port.claim(parent.id,11,100).attempt;
   assert.equal(next.number,2);assert.equal(f.port.canCollaborate(next.id,next.leaseToken,req,12),false);

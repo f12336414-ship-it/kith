@@ -1,3 +1,4 @@
+import {GoalModelOutputError} from '../contracts/goal-model-output.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
 import {scopeGoalForTrigger} from '../contracts/goal-runtime-types.js';
 import type {GoalAttempt,GoalClaim,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
@@ -117,7 +118,7 @@ export class GoalRuntimeScheduler{
       }
       if(this.controller.signal.aborted)return;
       if(store.settlePlan(c,tasks,tasks?'validated':'goal_plan_requires_input',this.now())&&tasks)port.startRun(g.definition.id,c.occurrence.key,tasks,this.now());
-    }catch(e){const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':'goal_plan_failed';
+    }catch(e){const reason=goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_plan_output_invalid':'goal_plan_failed';
       store.settlePlan(c,null,reason,this.now());
       if(reason==='goal_plan_failed')this.d.onError?.(reason);}
   }
@@ -127,12 +128,16 @@ export class GoalRuntimeScheduler{
     const task=c.subject==='task'?this.d.port.listTasks(c.runId).find(t=>t.id===c.id):undefined,attempt=task?this.d.port.attempts(task.id).find(a=>a.id===c.attemptId):undefined;
     try{
       const input={claim:c,run,task,attempt,signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(55000)])};
+      // A confirmed external write is not proof of its missing output. Block without replaying the write or charging a verifier.
+      if(c.subject==='run'&&!this.d.port.hasCommittedRunOutputs(run.id)||task?.outputs?.length&&(!attempt||!this.d.port.hasCommittedOutputs(task.id,attempt.id))){
+        this.d.store.settleVerification(c,false,'declared_output_uncommitted',this.now());return;
+      }
       const evidence=await this.d.verify(input);
       if(this.controller.signal.aborted)return;
       const accepted=!!evidence&&(c.subject==='run'?this.d.port.acceptRun(c.id,evidence,this.now(),c.token):!!attempt&&this.d.port.acceptTask(c.id,attempt.id,evidence,this.now(),c.token));
       if(c.subject==='task')this.d.verified?.(input,accepted);
       if(!accepted)this.d.store.settleVerification(c,false,'acceptance_not_verified',this.now());
-    }catch(e){this.d.store.settleVerification(c,false,goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':'verifier_unavailable',this.now());}
+    }catch(e){this.d.store.settleVerification(c,false,goalProviderBlocker(e)?'goal_provider_unavailable':e instanceof GoalBudgetExceededError?'goal_budget_exhausted':e instanceof GoalModelOutputError?'goal_verifier_output_invalid':'verifier_unavailable',this.now());}
   }
   private recover(now:number){
     if(!this.d.recoverStopped)return;

@@ -1,8 +1,10 @@
+import {requiredControl} from './form-element.js';
 import {initSettingsModal} from './settings-ui.js';
 import {ICONS} from './icons.js';
 import {escapeHtml as esc} from './markdown.js';
 /** Reuse production settings with the Goal owner-control-plane revisions. */
 export function initGoalSettings({message,refresh}){
+  /** @param {string} path @param {Omit<RequestInit,'body'> & {body?:string}} [options] */
   async function api(path,options={}){
     const {method='GET',body,...rest}=options;
     let payload=body;
@@ -21,7 +23,7 @@ export function initGoalSettings({message,refresh}){
     return data;
   }
   const modal=initSettingsModal(api,refresh,message,()=>message('旧网站登录执行尚未接入新调度，账号配置仍保留。'),{goalRuntime:true});
-  const dialog=document.getElementById('settings-dialog'),root=document.getElementById('settings-root');
+  const dialog=requiredControl('settings-dialog',HTMLDialogElement),root=document.getElementById('settings-root');
   let version=0;
   async function open(section='engines'){
     const seq=++version;

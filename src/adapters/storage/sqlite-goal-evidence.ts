@@ -1,4 +1,5 @@
 import type {DatabaseSync} from 'node:sqlite';
+import {committedGoalArtifacts,hasAcceptedGoalBundles} from './sqlite-goal-artifacts.js';
 import {randomUUID} from 'node:crypto';
 import type {GoalEvidence,GoalEvidenceFact,GoalReadReceipt} from '../../contracts/goal-execution-provider.js';
 import {goalRuleMatches,type GoalAuthorization,type OperationRisk,type VerifiedGoalOperation} from '../../contracts/goal-authority-types.js';
@@ -106,7 +107,7 @@ export class SqliteGoalEvidence{
       if(event)facts.push({ref:'event:'+event.source_id+':'+event.event_id,kind:'read_receipt',capability:'email.read',text:'Verified inbox event metadata: '+this.sanitize(String(event.data_json))});
     }
     if(a.observation)facts.push({ref:'observation:'+a.id,kind:'observation',text:this.sanitize(a.observation).slice(0,60000)});
-    for(const row of this.db.prepare("SELECT id,content FROM goal_artifacts WHERE attempt_id=? AND state IN ('staged','accepted')").all(a.id))facts.push({ref:'artifact:'+row.id,kind:'artifact',text:this.sanitize(String(row.content))});
+    for(const row of committedGoalArtifacts(this.db,a,t)??[])facts.push({ref:'artifact:'+row.id,kind:'artifact',text:this.sanitize(String(row.content))});
     for(const row of this.db.prepare('SELECT id,capability,result_text FROM goal_read_receipts WHERE attempt_id=?').all(a.id))facts.push({ref:'read:'+row.id,kind:'read_receipt',text:String(row.result_text),capability:String(row.capability)});
     if(run)facts.push(...this.historicalReads(t,run,a.number,this.now()));
     const requiredCapabilities=t.capabilities.filter(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.'));
@@ -118,7 +119,7 @@ export class SqliteGoalEvidence{
     const r=getRun(this.db,id);
     if(!r)return null;
     const tasks=listTasks(this.db,id);
-    if(tasks.some(t=>t.state!=='succeeded'||!t.acceptedEvidence))return null;
+    if(tasks.some(t=>t.state!=='succeeded'||!t.acceptedEvidence)||!hasAcceptedGoalBundles(this.db,tasks))return null;
     const facts:GoalEvidenceFact[]=tasks.map(t=>({ref:'accepted:'+t.id,kind:'task_acceptance',text:this.sanitize(t.acceptedEvidence!)})),groups:GoalEvidenceFact[][]=[];
     for(const t of tasks){
       const a=this.db.prepare('SELECT id FROM goal_attempts WHERE task_id=? AND number=?').get(t.id,t.attemptCount);

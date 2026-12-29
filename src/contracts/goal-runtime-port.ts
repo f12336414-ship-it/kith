@@ -26,7 +26,8 @@ export interface GoalRuntimePort{
   suspendApproval(id:string,lease:string,approvalId:string,remaining:string,completed:readonly string[],stopEvidence:string,now:number):boolean;
   suspendScope?(id:string,lease:string,requestId:string,remaining:string,stopEvidence:string,now:number):boolean;
   reconcileApprovals(now:number):number;reconcileEffect(taskId:string,now:number):boolean;
-  stageArtifact(id:string,lease:string,key:string,content:string,now:number):string|null;
+  hasCommittedRunOutputs(runId:string):boolean;
+  hasCommittedOutputs(taskId:string,attemptId:string):boolean;
   readDeclaredInput(id:string,lease:string,taskKey:string,artifactKey:string,now:number):{id:string;content:string;digest:string}|null;
   confirmStopped(id:string,evidence:string,now:number):boolean;acceptTask(taskId:string,attemptId:string,evidence:string,now:number,verificationToken?:string):boolean;
   rejectTask(taskId:string,attemptId:string,evidence:string,now:number):boolean;acceptRun(id:string,evidence:string,now:number,verificationToken?:string):boolean;

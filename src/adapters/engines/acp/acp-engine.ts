@@ -101,6 +101,7 @@ export class AcpEngine implements AgentEnginePort {
           }
           return;
         }
+        if(!boundSessionId||params.sessionId!==boundSessionId){activeCallbacks?.onForeignSessionUpdate?.();return;}
         if (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text') {
           if (activeFirstDeltaAt === null) activeFirstDeltaAt = Date.now();
           activeText += u.content.text;
@@ -114,11 +115,11 @@ export class AcpEngine implements AgentEnginePort {
         } else if (u.sessionUpdate === 'tool_call') {
           toolCalls.record(u);
           activeToolCalls += 1;
-          activeCallbacks?.onToolUpdate?.(u.toolCallId, u.title, u.status ?? 'pending');
+          activeCallbacks?.onToolUpdate?.(u.toolCallId, u.title, u.status ?? 'pending','open');
         } else if (u.sessionUpdate === 'tool_call_update') {
           toolCalls.record(u);
           const resolved = toolCalls.resolve(u);
-          activeCallbacks?.onToolUpdate?.(u.toolCallId, resolved.title ?? u.toolCallId, u.status ?? 'in_progress');
+          activeCallbacks?.onToolUpdate?.(u.toolCallId, resolved.title ?? u.toolCallId, u.status ?? 'in_progress','update');
         }
       });
 

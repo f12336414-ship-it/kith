@@ -1,7 +1,8 @@
 import {NativeProviderUnavailableError} from '../../../contracts/goal-provider-health.js';
 import {canonicalNativeProtocolPolicy,LEGACY_NATIVE_CODEX_MODE,LEGACY_NATIVE_GATEWAY_ENCODINGS,nativeGatewayToolName,type GoalNativeProtocolPolicy} from '../../../contracts/goal-native-provider.js';
 import type {ModelPin} from '../../../contracts/model-types.js';
-import type {GoalModelTool,GoalProviderSession,GoalModelResult} from '../../../contracts/goal-execution-provider.js';
+import {GoalAcpFinalOutput} from './goal-acp-final-output.js';
+import type {GoalPromptLimits,GoalModelTool,GoalProviderSession,GoalModelResult} from '../../../contracts/goal-execution-provider.js';
 import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
 import {AcpEngine} from './acp-engine.js';
 import {GoalAcpMcpService} from './goal-acp-mcp-service.js';
@@ -18,15 +19,16 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
   private readonly abort=new AbortController();
   private stopWork?:Promise<{confirmed:boolean;evidence:string}>;
   constructor(readonly pin:ModelPin,private readonly taskId:string,private readonly factory:(services:Services)=>AcpTransportFactory,private readonly live:()=>boolean,private readonly policy?:GoalNativeProtocolPolicy){}
-  prompt(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal){
+  prompt(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal){
     if(this.closed||this.running||!this.live())throw Error('Native ACP scope inactive');
     this.running=this.run(text,tools,limits,AbortSignal.any([signal,this.abort.signal]));
     return this.running;
   }
-  private async run(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal){
+  private async run(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal){
     let prompting=false,calls=0,chars=0;
     const started=Date.now(),active=()=>!signal.aborted&&!this.closed&&this.live(),promptActive=()=>active()&&prompting;
-    const managed=tools.map(t=>({...t,invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{calls++;return t.invoke(args,s);}}));
+    const final=limits.outputFormat==='json-object'?new GoalAcpFinalOutput(limits.toolCalls):undefined;
+    const managed=tools.map(t=>({...t,invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{calls++;return final?final.invoke(t,args,s):t.invoke(args,s);}}));
     const mcp=new GoalAcpMcpService(managed,promptActive,limits.toolCalls);
     this.mcp=mcp;
     const policy=this.policy===undefined?null:canonicalNativeProtocolPolicy(this.policy);
@@ -52,9 +54,9 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
       }});
     prompting=true;
     try{
-      const result=await session.prompt(text,{onTextDelta:s=>{chars+=s.length;if(chars>Math.min(120000,limits.outputTokens*8))this.abort.abort();},onToolUpdate:(_,__,status)=>{if(status==='pending'&&calls>=limits.toolCalls)this.abort.abort();}});
+      const result=await session.prompt(text,{onTextDelta:s=>{chars+=s.length;if(chars>Math.min(120000,limits.outputTokens*8))this.abort.abort();else final?.text(s);},onForeignSessionUpdate:()=>final?.foreign(),onToolUpdate:(id,_,status,origin)=>{final?.tool(id,status,origin);if(status==='pending'&&calls>=limits.toolCalls)this.abort.abort();}});
       signal.throwIfAborted();
-      return {text:result.text,stopReason:result.stopReason==='end_turn'?'stop':result.stopReason,modelSteps:limits.steps,toolCalls:calls,inputTokens:result.inputTokens??null,outputTokens:result.outputTokens??null,durationMs:Date.now()-started};
+      return {text:final?final.result():result.text,stopReason:result.stopReason==='end_turn'?'stop':result.stopReason,modelSteps:limits.steps,toolCalls:calls,inputTokens:result.inputTokens??null,outputTokens:result.outputTokens??null,durationMs:Date.now()-started};
     }finally{prompting=false;}
   }
   stop(){return this.stopWork??=(async()=>{

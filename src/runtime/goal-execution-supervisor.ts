@@ -1,3 +1,4 @@
+import {GoalModelOutputError,readArtifactOutput} from '../domain/goals/goal-model-output.js';
 import {isNativeExecutionKind} from '../contracts/goal-native-provider.js';
 import {goalProviderBlocker,type GoalProviderBlocker} from '../contracts/goal-provider-health.js';
 import type {GoalFaultEvidence} from '../contracts/goal-incident.js';
@@ -31,7 +32,7 @@ export class GoalExecutionSupervisor{
     const incident=(code:string,error:unknown)=>{try{
       const reason=isNativeExecutionKind(claim.worker.executionKind)||claim.worker.executionKind==='acp-api'?goalProviderBlocker(error):null;
       if(reason){providerBlocked=true;this.d.providerUnavailable?.(claim,reason);}
-      this.d.incident?.({attemptId:a.id,taskId:t.id,layer:reason||phase==='stop'?'environment':phase==='prompt'?'model':'unknown',code:reason??code,detail:reason??(error instanceof Error?error.message:String(error)),at:now()});
+      this.d.incident?.({attemptId:a.id,taskId:t.id,layer:reason||phase==='stop'?'environment':phase==='prompt'||error instanceof GoalModelOutputError?'model':'unknown',code:reason??(error instanceof GoalModelOutputError?'goal_worker_output_invalid':code),detail:reason??(error instanceof Error?error.message:String(error)),at:now()});
     }catch{}};
     let prep:GoalPreparedExecution|undefined,pending:{id:string;scope:boolean}|{collaboration:GoalCollaborationRequest}|undefined,observed=false,stopped=false,interrupted=false,authorizationStopped=false;
     const heartbeat=setInterval(()=>{if(!port.renew(a.id,a.leaseToken,now(),30000)){authorizationStopped=port.executionScopeValid?.(t.id,now())===false;controller.abort();}},5000).unref();
@@ -43,7 +44,7 @@ export class GoalExecutionSupervisor{
       const prompt=[t.objective,'Acceptance: '+JSON.stringify(t.acceptance),prep.inputContext].filter(Boolean).join('\n');
       let result;
       phase='prompt';
-      try{result=await prep.provider.prompt(prompt,prep.tools,WORKER_MODEL_LIMITS,bounded);}
+      try{result=await prep.provider.prompt(prompt,prep.tools,t.outputs?.length?{...WORKER_MODEL_LIMITS,outputFormat:'json-object'}:WORKER_MODEL_LIMITS,bounded);}
       catch(e){if(!pending)throw e;}
       if(pending){
         phase='stop';
@@ -57,10 +58,8 @@ export class GoalExecutionSupervisor{
       }
       phase='validate';
       if(!result||bounded.aborted||!['stop','end_turn'].includes(result.stopReason)||!result.text.trim())throw Error('Incomplete Worker result');
-      if(t.outputs?.length){
-        const data=JSON.parse(result.text);
-        if(!data||typeof data.answer!=='string'||!data.answer.trim()||!data.artifacts||Object.keys(data.artifacts).length!==t.outputs.length||t.outputs.some(k=>typeof data.artifacts[k]!=='string'||!port.stageArtifact(a.id,a.leaseToken,k,data.artifacts[k],now())))throw Error('Declared output is missing');
-      }
+      if(t.outputs?.length)readArtifactOutput(result.text,t.outputs);
+      // One host transaction commits the entire declared output set with its observation and lease fence.
       observed=port.observe(a.id,a.leaseToken,result.text,now());
       if(!observed)throw Error('Fenced Worker observation');
       prep.recordTurn(prompt,result.text);

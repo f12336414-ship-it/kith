@@ -12,6 +12,8 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },
   "include": [
+    "web/goal-app-bootstrap.js",
+    "web/pair.js",
     "web/work-view-model.js",
     "web/work-store.js",
     "web/goal-overview.js",

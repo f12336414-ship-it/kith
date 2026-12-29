@@ -4,7 +4,7 @@ import {operationInGoalScope,ruleInGoalScope,type GoalDefinition,type GoalTaskRe
 import type {GoalWorkerRegistration} from '../../contracts/goal-capability-types.js';
 import type {GoalAuthorization,GoalEffectProof,GoalOperationRequest,TaskAuthorization} from '../../contracts/goal-authority-types.js';
 import {GOAL_SCHEMA} from './sqlite-goal-schema.js';
-import {getGoal,getRun,getTask,listTasks,listAttempts,attemptRow,runRow,safeTime} from './sqlite-goal-rows.js';
+import {getAttempt,getGoal,getRun,getTask,listTasks,listAttempts,attemptRow,runRow,safeTime} from './sqlite-goal-rows.js';
 import {SqliteGoalTransitions} from './sqlite-goal-transitions.js';
 import {SqliteGoalControls} from './sqlite-goal-controls.js';
 import {SqliteGoalPlans} from './sqlite-goal-plans.js';
@@ -18,7 +18,7 @@ import {SqliteGoalBudget} from './sqlite-goal-budget.js';
 import type {GoalBudgetPolicy,GoalBudgetScope} from '../../contracts/goal-budget.js';
 import type {GoalCollaborationRequest} from '../../contracts/goal-collaboration.js';
 import {SqliteGoalCollaboration} from './sqlite-goal-collaboration.js';
-import {SqliteGoalArtifacts} from './sqlite-goal-artifacts.js';
+import {SqliteGoalArtifacts,committedGoalArtifacts,hasAcceptedGoalBundles} from './sqlite-goal-artifacts.js';
 /** New runtime can open only a separate candidate database. Never mount an unaudited existing legacy workspace. */
 export class SqliteGoalKernel implements GoalRuntimePort{
   private readonly transitions:SqliteGoalTransitions;
@@ -117,7 +117,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   }
   attemptActive(id:string,token:string,now:number){return !this.isStopped()&&this.execution.active(id,token,now);}
   renew(id:string,l:string,n:number,m:number){return this.tx(()=>this.execution.renew(id,l,n,m));}
-  observe(id:string,l:string,t:string,n:number){return this.tx(()=>this.execution.observe(id,l,t,n));}
+  observe(id:string,l:string,t:string,n:number){return this.tx(()=>!this.isStopped()&&this.execution.observe(id,l,t,n));}
   interrupt(id:string,l:string,n:number,p=false){return this.tx(()=>this.execution.interrupt(id,l,n,p));}
   expireLeases(n:number){return this.tx(()=>this.execution.expire(n));}
   confirmStopped(id:string,e:string,n:number){return this.tx(()=>this.execution.stop(id,e,n));}
@@ -155,7 +155,11 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   pendingScopeRequests(){return this.authority.pendingScopeRequests();}
   resolveScopeRequest(id:string,v:number,approved:boolean,n:number,mode?:'automatic'|'notify'|'approve'){return this.tx(()=>this.authority.resolveScopeRequest(id,v,approved,n,mode));}
   reconcileApprovals(n:number){return this.tx(()=>this.suspensions.reconcile(n));}
-  stageArtifact(id:string,l:string,k:string,c:string,n:number){return this.tx(()=>this.artifacts.stage(id,l,k,c,n));}
+  hasCommittedRunOutputs(id:string){return hasAcceptedGoalBundles(this.db,listTasks(this.db,id));}
+  hasCommittedOutputs(taskId:string,attemptId:string){
+    const t=getTask(this.db,taskId),a=getAttempt(this.db,attemptId);
+    return !!t&&!!a&&a.taskId===t.id&&a.number===t.attemptCount&&!!a.stopEvidence&&!!committedGoalArtifacts(this.db,a,t);
+  }
   readDeclaredInput(id:string,l:string,k:string,a:string,n:number){return this.artifacts.input(id,l,k,a,n);}
   attempts(id:string){return listAttempts(this.db,id);}
   pendingStops(limit:number){return this.db.prepare("SELECT * FROM goal_attempts WHERE state<>'running' AND stop_evidence IS NULL ORDER BY lease_until LIMIT ?").all(Math.max(1,Math.min(128,limit))).map(attemptRow);}
@@ -193,7 +197,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
     safeTime(now);
     return this.tx(()=>{
       const r=getRun(this.db,id);
-      if(!this.verificationValid('run',id,token,now)||!r||r.state!=='verifying'||r.mode!=='running'||!evidence.trim()||evidence.length>6000||listTasks(this.db,id).some(t=>t.state!=='succeeded'||!t.acceptedEvidence))return false;
+      if(!this.verificationValid('run',id,token,now)||!this.hasCommittedRunOutputs(id)||!r||r.state!=='verifying'||r.mode!=='running'||!evidence.trim()||evidence.length>6000||listTasks(this.db,id).some(t=>t.state!=='succeeded'||!t.acceptedEvidence))return false;
       this.db.prepare("UPDATE goal_runs SET state='succeeded',accepted_evidence=? WHERE id=?").run(evidence,id);
       this.transitions.event(now,id,id,'run.accepted');
       this.transitions.finishOnce(r.goalId);

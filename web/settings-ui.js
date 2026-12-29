@@ -52,10 +52,10 @@ function applyThemeChoice(choice) {
   const meta = document.querySelector('meta[name="color-scheme"]');
   if (choice === 'light' || choice === 'dark') {
     try { localStorage.setItem('color-scheme', choice); } catch {}
-    if (meta) meta.content = choice;
+    if (meta instanceof HTMLMetaElement) meta.content = choice;
   } else {
     try { localStorage.removeItem('color-scheme'); } catch {}
-    if (meta) meta.content = 'light dark';
+    if (meta instanceof HTMLMetaElement) meta.content = 'light dark';
   }
 }
 
@@ -115,7 +115,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
   window.addEventListener('storage', (e) => {
     if (e.key === 'color-scheme') {
       const meta = document.querySelector('meta[name="color-scheme"]');
-      if (meta) meta.content = e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'light dark';
+      if (meta instanceof HTMLMetaElement) meta.content = e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'light dark';
     }
   });
 
@@ -161,7 +161,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     `;
 
     if(keepNavigation){
-      root.querySelectorAll('.settings-tab').forEach(btn=>btn.classList.toggle('active',btn.dataset.sec===activeSection));
+      root.querySelectorAll('.settings-tab').forEach(btn=>btn.classList.toggle('active',btn.getAttribute('data-sec')===activeSection));
       root.querySelector('.pane-head h3').textContent=activeMeta.title;
       root.querySelector('.pane-head p').textContent=activeMeta.desc;
       // Never reuse a live content element: a component may be awaiting its
@@ -170,8 +170,8 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       previous.replaceWith(previous.cloneNode(false));
     } else root.querySelectorAll('.settings-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (activeSection === btn.dataset.sec) return;
-        activeSection = btn.dataset.sec;
+        if (activeSection === btn.getAttribute('data-sec')) return;
+        activeSection = btn.getAttribute('data-sec');
         if (!goalRuntime) { paint(true); return; }
         // A prior setting may have been committed before its background refresh
         // has resolved. Mount each new pane only from a fresh owner snapshot.
@@ -181,6 +181,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
         root.querySelector('.pane-head h3').textContent=meta.title;
         root.querySelector('.pane-head p').textContent=meta.desc;
         const previous=root.querySelector('#settings-pane-content'),next=previous.cloneNode(false);
+        if(!(next instanceof HTMLElement))throw Error('设置面板无效');
         next.innerHTML='<div class="field-hint" role="status">正在读取当前设置…</div>';
         previous.replaceWith(next);
         root.querySelector('#settings-pane').scrollTop=0;
@@ -637,6 +638,6 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
   if(goalRuntime)dialog?.addEventListener('close',()=>{viewVersion++;});
   return {
     render,
-    refreshIfOpen: () => { if (dialog?.open) void render(undefined,undefined,goalRuntime?{section:activeSection,pane:root.querySelector('#settings-pane-content'),version:viewVersion}:undefined); },
+    refreshIfOpen: () => { if (dialog instanceof HTMLDialogElement && dialog.open) void render(undefined,undefined,goalRuntime?{section:activeSection,pane:root.querySelector('#settings-pane-content'),version:viewVersion}:undefined); },
   };
 }

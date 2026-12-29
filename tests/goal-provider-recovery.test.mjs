@@ -106,3 +106,25 @@ test('ordinary malformed planner error is not automatically retried even if its 
   assert.equal(calls,1);assert.equal(store.blockedPlans(5)[0].reason,'goal_plan_failed');
   await scheduler.dispose();
 });
+
+// A wire/schema failure is neither a missing provider nor an authorization failure. No automatic replays.
+test('planner and verifier persist distinct format reasons and do not reprobe the provider',async t=>{
+  const {GoalModelOutputError}=await import('../dist/contracts/goal-model-output.js');
+  for(const stage of ['plan','verify']){
+    const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+    const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port),store=new SqliteGoalScheduling(db);
+    kernel.createGoal(definition);port.enqueue('g','once','manual',1);
+    const goalSpec={key:'g1',objective:'check',acceptance:['proof'],capabilities:['goal.compute'],dependsOn:[],effectRisk:'read_only',maxAttempts:1};
+    const skill={id:'s',version:'v',enabled:true,provides:['goal.compute'],requiresMcp:[]};
+    kernel.registerWorker({id:'w',revision:'v',lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:1,readOnly:true,bindings:{skills:[{id:'s',version:'v'}],mcp:[]}},{skills:[skill],mcp:[]},0);
+    let bad=0;
+    const invalid=()=>{bad++;throw new GoalModelOutputError('Invalid synthetic wire response');};
+    const scheduler=new GoalRuntimeScheduler({port,store,now:()=>10,plan:async()=>stage==='plan'?invalid():[goalSpec],
+      execute:async({attempt:a})=>{assert.ok(port.observe(a.id,a.leaseToken,'ok',10));assert.ok(port.confirmStopped(a.id,'physical stop',10));},verify:async()=>invalid()});
+    for(let n=0;n<5;n++){await scheduler.tick();await setImmediate();}
+    assert.equal(bad,1);
+    if(stage==='plan')assert.equal(store.blockedPlans(5)[0].reason,'goal_plan_output_invalid');
+    else assert.equal(store.verificationStatus(port.listRuns(1)[0].id)[0].reason,'goal_verifier_output_invalid');
+    await scheduler.dispose();
+  }
+});

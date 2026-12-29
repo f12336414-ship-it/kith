@@ -1,4 +1,5 @@
 import type {DatabaseSync} from 'node:sqlite';
+import {committedGoalArtifacts,stageGoalResult} from './sqlite-goal-artifacts.js';
 import {randomUUID} from 'node:crypto';
 import type {GoalAttempt,GoalClaim,GoalTaskSnapshot} from '../../contracts/goal-runtime-types.js';
 import {getAttempt,getRun,getTask,listAttempts,safeTime} from './sqlite-goal-rows.js';
@@ -45,7 +46,8 @@ export class SqliteGoalAttempts{
     const x=this.live(id,token,now);
     if(!x||typeof text!=='string'||!text.trim()||text.length>120000)return false;
     // An observation is not proof. Physical resources must stop before independent acceptance.
-    this.db.prepare("UPDATE goal_attempts SET state='ended',observation=? WHERE id=?").run(text,id);
+    if(!stageGoalResult(this.db,x.attempt,x.task,text))return false;
+    if(this.db.prepare("UPDATE goal_attempts SET state='ended',observation=? WHERE id=?").run(text,id).changes!==1)throw Error('Worker observation transaction incomplete');
     this.transitions.apply(x.task,{type:'observed'},now);
     return true;
   }
@@ -53,6 +55,7 @@ export class SqliteGoalAttempts{
     safeTime(now);
     const a=getAttempt(this.db,id),t=a?getTask(this.db,a.taskId):null;
     if(!a||!t||a.leaseToken!==token||a.stopEvidence||a.state!=='running'&&a.state!=='ended'||t.attemptCount!==a.number||!['running','verifying'].includes(t.state))return false;
+    if(!a.observation)this.db.prepare("UPDATE goal_artifacts SET state='discarded' WHERE attempt_id=? AND state='staged'").run(id);
     this.db.prepare("UPDATE goal_attempts SET state='interrupted',planned_stop=? WHERE id=?").run(planned?1:0,id);
     this.db.prepare("UPDATE goal_action_intents SET state='unknown' WHERE id IN (SELECT action_id FROM goal_action_attempts WHERE attempt_id=? AND state='reserved') AND state='reserved'").run(id);
     this.db.prepare("UPDATE goal_action_attempts SET state='unknown' WHERE attempt_id=? AND state='reserved'").run(id);
@@ -100,7 +103,7 @@ export class SqliteGoalAttempts{
     if(!t||!a||!r||r.mode!=='running'||t.state!=='verifying'||a.taskId!==taskId||a.number!==t.attemptCount||!a.stopEvidence||a.state!=='ended'&&a.effectResolution!=='confirmed'||!evidence.trim()||evidence.length>6000)return false;
     if(!reject){
       if(this.effect(t.id)==='unknown'||t.effectRisk==='possible_write'&&this.effect(t.id)!=='confirmed')return false;
-      if(t.outputs?.some(k=>!this.db.prepare("SELECT 1 FROM goal_artifacts WHERE attempt_id=? AND artifact_key=? AND state='staged'").get(a.id,k)))return false;
+      if(!committedGoalArtifacts(this.db,a,t,'staged'))return false;
       this.db.prepare("UPDATE goal_artifacts SET state='accepted' WHERE attempt_id=? AND state='staged'").run(a.id);
     }else this.db.prepare("UPDATE goal_artifacts SET state='discarded' WHERE attempt_id=? AND state='staged'").run(a.id);
     this.transitions.apply(t,{type:reject?'rejected':'accepted',evidence},now);

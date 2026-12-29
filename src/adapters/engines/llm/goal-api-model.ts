@@ -1,14 +1,19 @@
-import {jsonSchema,stepCountIs,streamText,tool,type JSONSchema7,type ToolSet} from 'ai';
+import {Output,jsonSchema,stepCountIs,streamText,tool,type JSONSchema7,type ToolSet} from 'ai';
 import type {ModelPin,ModelProviderSettings} from '../../../contracts/model-types.js';
-import type {GoalModelResult,GoalModelTool,GoalProviderSession} from '../../../contracts/goal-execution-provider.js';
+import type {GoalModelResult,GoalModelTool,GoalProviderSession,GoalPromptLimits} from '../../../contracts/goal-execution-provider.js';
 import {createLanguageModel,createProviderProxy,safeModelError} from './model-provider-client.js';
+// Reviewed first-party Profiles only. A custom URL or a shared family prefix is not evidence
+// that the pinned endpoint implements JSON mode. Never retry a business/tool turn to probe it.
+// https://developers.openai.com/api/docs/guides/structured-outputs#supported-models
+const jsonObjectModels=new Set(['gpt-4o','gpt-4o-2024-08-06','gpt-4o-mini','gpt-4o-mini-2024-07-18','gpt-4.1','gpt-4.1-mini','gpt-4.1-nano','gpt-6.3-astra']);
+function supportsJsonObject(cfg:ModelProviderSettings){return cfg.provider==='openai'&&!cfg.baseUrl&&!process.env.OPENAI_BASE_URL&&jsonObjectModels.has(cfg.model);}
 /** Goal-specific tool-only session. It never opens external MCP/host commands or legacy built-in tools. */
 export class GoalApiModel implements GoalProviderSession{
   private running:Promise<GoalModelResult>|undefined;
   private abort:AbortController|undefined;
   private closed=false;
   constructor(readonly pin:ModelPin,private readonly cfg:ModelProviderSettings,private readonly key:string,private readonly proxyUrl?:string){}
-  prompt(text:string,managed:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal):Promise<GoalModelResult>{
+  prompt(text:string,managed:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal):Promise<GoalModelResult>{
     if(this.closed||this.running||signal.aborted||!text.trim()||text.length>240000||managed.length>128||new Set(managed.map(t=>t.name)).size!==managed.length||
       !Number.isSafeInteger(limits.steps)||limits.steps<1||limits.steps>32||!Number.isSafeInteger(limits.outputTokens)||limits.outputTokens<128||limits.outputTokens>32768||
       !Number.isSafeInteger(limits.toolCalls)||limits.toolCalls<0||limits.toolCalls>128)throw Error('Invalid Goal API scope');
@@ -17,9 +22,9 @@ export class GoalApiModel implements GoalProviderSession{
     this.running=work;
     return work.finally(()=>{this.running=undefined;this.abort=undefined;});
   }
-  private async run(text:string,managed:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal):Promise<GoalModelResult>{
+  private async run(text:string,managed:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal):Promise<GoalModelResult>{
     const started=Date.now(),proxy=createProviderProxy(this.proxyUrl),tools:ToolSet={};
-    let calls=0,active=0,fullText='',failure:Error|undefined;
+    let calls=0,active=0,characters=0,failure:Error|undefined;
     const live=new Set<Promise<unknown>>();
     for(const t of managed){
       if(!/^[A-Za-z0-9_-]{1,128}$/.test(t.name))throw Error('Invalid managed tool name');
@@ -34,18 +39,21 @@ export class GoalApiModel implements GoalProviderSession{
       }});
     }
     try{
-      const result=streamText({model:createLanguageModel(this.cfg,this.key,proxy),messages:[{role:'user',content:text}],tools,
+      const result=streamText({model:createLanguageModel(this.cfg,this.key,proxy),
+        ...(limits.outputFormat==='json-object'&&supportsJsonObject(this.cfg)?{output:Output.json()}:{}),messages:[{role:'user',content:text}],tools,
         maxOutputTokens:limits.outputTokens,stopWhen:stepCountIs(limits.steps),temperature:this.cfg.temperature,maxRetries:0,abortSignal:signal,onError:({error})=>{failure??=safeModelError(error);}});
       for await(const part of result.fullStream){
         if(part.type==='text-delta'){
-          fullText+=part.text;
-          if(fullText.length>120000)throw Error('Goal response exceeds bounded output');
+          characters+=part.text.length;
+          if(characters>120000)throw Error('Goal response exceeds bounded output');
         }else if(part.type==='error')failure??=safeModelError(part.error);
       }
       signal.throwIfAborted();
       if(failure)throw failure;
-      const [usage,finishReason,steps]=await Promise.all([result.totalUsage,result.finishReason,result.steps]);
-      return {text:fullText,stopReason:finishReason,modelSteps:steps.length,toolCalls:calls,inputTokens:usage.inputTokens??null,outputTokens:usage.outputTokens??null,durationMs:Date.now()-started};
+      const [usage,finishReason,steps,lastText]=await Promise.all([result.totalUsage,result.finishReason,result.steps,result.text]);
+      // Structured callers consume the *final* assistant step, not narration preceding tool calls.
+      // Preserve the historical aggregate text contract for unstructured Worker/evaluation turns.
+      return {text:limits.outputFormat==='json-object'?lastText:steps.map(s=>s.text).join(''),stopReason:finishReason,modelSteps:steps.length,toolCalls:calls,inputTokens:usage.inputTokens??null,outputTokens:usage.outputTokens??null,durationMs:Date.now()-started};
     }finally{
       // The host never hands out stop evidence while a managed adapter invocation is still running.
       await Promise.allSettled([...live]);

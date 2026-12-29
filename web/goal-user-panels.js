@@ -1,3 +1,13 @@
+import {requiredControl} from './form-element.js';
+const outputReasons={
+  declared_output_uncommitted:'约定的成果没有完整保存，暂不能验收。已确认的外部操作保留，不会重复执行。',
+  goal_verifier_output_invalid:'验收模型已回复，但返回格式无效。任务尚未验收，不会因此重做外部操作。',
+  goal_plan_output_invalid:'规划模型已回复，但返回格式无效；本次没有开始执行。',
+  goal_worker_output_invalid:'执行模型已回复，但成果格式无效，本次结果未登记。',
+  goal_provider_unavailable:'等待模型执行环境恢复',
+  goal_budget_exhausted:'目标预算已达上限',
+};
+export function goalReasonText(code){return Object.hasOwn(outputReasons,code)?outputReasons[code]:(code??'');}
 const diagnosticLabels={queued:'等待诊断',running:'正在检查',backoff:'冷却后重试',complete:'诊断已结束',exhausted:'自主诊断已达限额'};
 const labels={observed:'待诊断',investigating:'诊断中',reproduced:'已复现',mitigated:'已缓解',verifying:'核实恢复',resolved:'已解决',blocked:'条件不足',closed_unresolved:'未解决关闭',active:'全局可用',candidate:'候选',retired:'已退役',quarantined:'隔离',promote:'本模型启用',retain:'本模型保留',retire:'本模型不再绑定',quarantine:'本模型禁用',insufficient:'证据不足'};
 export function scheduleText(g){
@@ -17,7 +27,7 @@ export function renderWork(snapshot,esc,chip,btn){
   document.getElementById('worker-list').innerHTML=(permanent.map(card).join('')||'<p class="muted">暂无长期工位。请检查已配置模型及能力池。</p>')+(temps.length?`<details class="card temporary-group"><summary>临时协作者（${temps.length}）</summary><div class="worker-grid">${temps.map(card).join('')}</div></details>`:'');
 }
 export function bindMemory(api,esc,message){
-  const form=document.getElementById('memory-search'),results=document.getElementById('memory-results');let query='',busy=false;
+  const form=requiredControl('memory-search',HTMLFormElement),results=document.getElementById('memory-results');let query='',busy=false;
   async function search(){
     if(!query)return;
     const data=await api('/memory?query='+encodeURIComponent(query));
@@ -32,6 +42,6 @@ export function bindMemory(api,esc,message){
       await search();
     }catch(error){message(error.message);}finally{busy=false;}
   }
-  results.addEventListener('submit',e=>{const f=e.target.closest('.memory-correction');if(!f)return;e.preventDefault();const value=String(new FormData(f).get('value')).trim();if(value)void mutate('correct',f.dataset.id,Number(f.dataset.revision),value);});
-  results.addEventListener('click',e=>{const b=e.target.closest('[data-memory-forget]');if(!b)return;if(window.confirm('删除此条提炼记忆？原始对话仍将保留。'))void mutate('forget',b.dataset.memoryForget,Number(b.dataset.revision));});
+  results.addEventListener('submit',e=>{if(!(e.target instanceof Element))return;const f=e.target.closest('.memory-correction');if(!(f instanceof HTMLFormElement))return;e.preventDefault();const value=String(new FormData(f).get('value')).trim();if(value)void mutate('correct',f.dataset.id,Number(f.dataset.revision),value);});
+  results.addEventListener('click',e=>{if(!(e.target instanceof Element))return;const b=e.target.closest('[data-memory-forget]');if(!(b instanceof HTMLButtonElement))return;if(window.confirm('删除此条提炼记忆？原始对话仍将保留。'))void mutate('forget',b.dataset.memoryForget,Number(b.dataset.revision));});
 }

@@ -1,5 +1,6 @@
 import type {ModelPin} from '../../../contracts/model-types.js';
-import type {GoalModelTool,GoalProviderSession,GoalModelResult} from '../../../contracts/goal-execution-provider.js';
+import {GoalAcpFinalOutput} from './goal-acp-final-output.js';
+import type {GoalPromptLimits,GoalModelTool,GoalProviderSession,GoalModelResult} from '../../../contracts/goal-execution-provider.js';
 import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
 import {AcpEngine} from './acp-engine.js';
 import {GoalAcpMcpService} from './goal-acp-mcp-service.js';
@@ -19,22 +20,26 @@ export class GoalAcpProvider implements GoalProviderSession{
   private readonly abort=new AbortController();
   private stopWork?:Promise<{confirmed:boolean;evidence:string}>;
   constructor(readonly pin:ModelPin,private readonly taskId:string,private readonly factory:(services:Services)=>AcpTransportFactory,private readonly config:{baseUrl:string;key:string;proxyUrl?:string},private readonly live:()=>boolean){}
-  prompt(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal){
+  prompt(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal){
     if(this.closed||this.running||!this.live())throw Error('ACP attempt inactive');
     const work=this.run(text,tools,limits,AbortSignal.any([signal,this.abort.signal]));
     this.running=work;
     return work;
   }
-  private async run(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal){
+  private async run(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal){
     const started=Date.now();
     let prompting=false,calls=0;
     const active=()=>!signal.aborted&&!this.closed&&this.live(),promptActive=()=>active()&&prompting;
-    const managed=tools.map(t=>({...t,invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{calls++;return t.invoke(args,s);}}));
+    const final=limits.outputFormat==='json-object'?new GoalAcpFinalOutput(limits.toolCalls):undefined;
+    const managed=tools.map(t=>({...t,invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{calls++;return final?final.invoke(t,args,s):t.invoke(args,s);}}));
     const mcp=new GoalAcpMcpService(managed,promptActive,limits.toolCalls);
     this.mcp=mcp;
     const model=new GoalAcpModelService(this.pin,this.config.baseUrl,this.config.key,limits,promptActive,this.config.proxyUrl);
     this.model=model;
-    const transport=this.factory({active,model:(body,s)=>model.call(body,s),mcp:(body,s)=>mcp.handle(body,s)});
+    const transport=this.factory({active,model:async(body,s)=>{
+      const reply=await model.call(body,s);
+      final?.trustedModelReply(reply,tools);return reply;
+    },mcp:(body,s)=>mcp.handle(body,s)});
     const engine=new AcpEngine({preset:'custom'},undefined,undefined,30000,undefined,undefined,transport);
     this.engine=engine;
     const session=await engine.createSession({lane:'task',taskId:this.taskId,cwd:'/work',mcpServers:[],signal,isExecutionActive:active,
@@ -44,9 +49,12 @@ export class GoalAcpProvider implements GoalProviderSession{
         return promptActive()&&permitted&&option?{outcome:'selected',optionId:option.optionId}:{outcome:'cancelled',reason:'Goal boundary controls effects'};}});
     prompting=true;
     try{
-      const result=await session.prompt(text);
+      let chars=0;
+      const result=await session.prompt(text,final?{onTextDelta:s=>{chars+=s.length;if(chars>Math.min(120000,limits.outputTokens*8))this.abort.abort();else final.text(s);},
+        onToolUpdate:(id,_,status,origin)=>final.tool(id,status,origin),onForeignSessionUpdate:()=>final.foreign()}:undefined);
+      signal.throwIfAborted();
       const usage=model.usage();
-      return {text:result.text,stopReason:result.stopReason==='end_turn'?'stop':result.stopReason,modelSteps:usage.steps,toolCalls:calls,inputTokens:usage.inputTokens,outputTokens:usage.outputTokens,durationMs:Date.now()-started};
+      return {text:final?final.result():result.text,stopReason:result.stopReason==='end_turn'?'stop':result.stopReason,modelSteps:usage.steps,toolCalls:calls,inputTokens:usage.inputTokens,outputTokens:usage.outputTokens,durationMs:Date.now()-started};
     }finally{prompting=false;}
   }
   stop(){

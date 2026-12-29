@@ -2,9 +2,10 @@ import type {ModelPin} from './model-types.js';
 import type {GoalAuthorizationRule,GoalEffectProof,VerifiedGoalOperation} from './goal-authority-types.js';
 export interface GoalModelTool {name:string;description:string;inputSchema:Record<string,unknown>;invoke(args:Readonly<Record<string,unknown>>,signal:AbortSignal):Promise<unknown>}
 export interface GoalModelResult{text:string;stopReason:string;modelSteps:number;toolCalls:number;inputTokens:number|null;outputTokens:number|null;durationMs:number}
+export interface GoalPromptLimits{steps:number;outputTokens:number;toolCalls:number;outputFormat?:'json-object'}
 export interface GoalProviderSession{
   pin:ModelPin;
-  prompt(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal):Promise<GoalModelResult>;
+  prompt(text:string,tools:readonly GoalModelTool[],limits:GoalPromptLimits,signal:AbortSignal):Promise<GoalModelResult>;
   stop():Promise<{confirmed:boolean;evidence:string}>;
 }
 export interface GoalManagedAdapterTool{

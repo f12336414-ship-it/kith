@@ -1,9 +1,19 @@
 import {nativeAdapterLabel,nativeStatusMarkup} from './model-native-status.js';
-import {scheduleText,renderGrowth,bindMemory} from './goal-user-panels.js';
+import {scheduleText,renderGrowth,bindMemory,goalReasonText} from './goal-user-panels.js';
 import {renderOffice} from './goal-app-work.js';
 import {initGoalSettings} from './goal-app-settings.js';
 import {ICONS} from './icons.js';
+import {requiredControl} from './form-element.js';
 const $=id=>document.getElementById(id);
+const settingsDialog=requiredControl('settings-dialog',HTMLDialogElement);
+const newGoalDialog=requiredControl('new-goal-dialog',HTMLDialogElement);
+const newGoalForm=requiredControl('new-goal',HTMLFormElement);
+const goalKind=requiredControl('goal-kind',HTMLSelectElement);
+const objectiveField=requiredControl('goal-objective',HTMLTextAreaElement);
+const taskFilter=requiredControl('task-filter',HTMLInputElement);
+const chatInput=requiredControl('chat-input',HTMLTextAreaElement);
+const chatForm=requiredControl('chat-form',HTMLFormElement);
+const sendButton=requiredControl('btn-send',HTMLButtonElement);
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const states={active:'跟进中',paused:'暂停',completed:'已完成',ready:'等待执行',running:'执行中',waiting:'等待条件',verifying:'待独立验收',succeeded:'已验收',failed:'未完成',cancelled:'已取消',eligible:'可用',draining:'回收中',quarantined:'已隔离',archived:'已归档'};
 const blockers={dependencies:'等待上游成果',execution_stopping:'等待实际停止',effect_unverified:'外部回执待核实',approval:'等待审批',authorization:'等待目标授权恢复',authorization_missing:'等待目标授权生效',capability:'等待可用 Skill / MCP 能力',provider:'等待模型执行环境恢复',budget:'目标预算已达上限'};
@@ -54,9 +64,9 @@ async function api(path='',body){
   if(!response.ok)throw Error(value.error??'状态已变化，请刷新');
   return value;
 }
-function message(text){const feedback=$('settings-dialog').open?$('settings-feedback'):$('notice');feedback.textContent=text;feedback.hidden=!text;}
+function message(text){const feedback=settingsDialog.open?$('settings-feedback'):$('notice');feedback.textContent=text;feedback.hidden=!text;}
 const settings=initGoalSettings({message,refresh:()=>refresh(true)});
-document.querySelectorAll('[data-icon]').forEach(el=>{el.innerHTML=ICONS[el.dataset.icon]||'';});
+document.querySelectorAll('[data-icon]').forEach(el=>{el.innerHTML=ICONS[el.getAttribute('data-icon')]||'';});
 const empty=(icon,title,body,action='')=>'<div class="candidate-empty"><span>'+ICONS[icon]+'</span><strong>'+esc(title)+'</strong><p>'+esc(body)+'</p>'+action+'</div>';
 const metric=(label,count)=>'<div class="candidate-task-metric"><span>'+esc(label)+'</span><strong>'+esc(count)+'</strong></div>';
 const badge=(id,value)=>{$(id).textContent=value;$(id).classList.toggle('hidden',!value);};
@@ -67,27 +77,27 @@ function switchView(next){
   for(const [name,id] of Object.entries({chat:'chat-panel',tasks:'task-panel',workers:'worker-panel',memory:'memory-panel',growth:'growth-panel'})){
     $(id).hidden=name!==view;$(id).classList.toggle('active',name===view);
   }
-  document.querySelectorAll('.nav-item[data-view]').forEach(x=>{const active=x.dataset.view===view;x.setAttribute('aria-pressed',String(active));x.classList.toggle('active',active);});
+  document.querySelectorAll('.nav-item[data-view]').forEach(x=>{const active=x.getAttribute('data-view')===view;x.setAttribute('aria-pressed',String(active));x.classList.toggle('active',active);});
   render();void refresh(true);
 }
-function selectTab(next){tab=next;$('tabs').querySelectorAll('[data-tab]').forEach(x=>x.setAttribute('aria-pressed',String(x.dataset.tab===tab)));render();}
+function selectTab(next){tab=next;$('tabs').querySelectorAll('[data-tab]').forEach(x=>x.setAttribute('aria-pressed',String(x.getAttribute('data-tab')===tab)));render();}
 function filterTasks(){
-  const q=$('task-filter').value.trim().toLocaleLowerCase();
+  const q=taskFilter.value.trim().toLocaleLowerCase();
   const cards=Array.from($('task-list').querySelectorAll(':scope>article'));
   let count=0;
-  for(const card of cards){card.hidden=!!q&&!card.textContent.toLocaleLowerCase().includes(q);if(!card.hidden)count++;}
+  for(const card of cards){if(!(card instanceof HTMLElement))continue;card.hidden=!!q&&!card.textContent.toLocaleLowerCase().includes(q);if(!card.hidden)count++;}
   $('task-list-count').textContent='共 '+cards.length+' 项'+(q?' · 匹配 '+count:'');
   $('task-list').querySelector('[data-search-empty]')?.remove();
   if(q&&cards.length&&!count)$('task-list').insertAdjacentHTML('beforeend','<div data-search-empty>'+empty('search','未找到匹配记录','换一个关键词试试。')+'</div>');
 }
 function openNewGoal(){
-  const form=$('new-goal');form.kind.value=tab==='recurring'?'recurring':'once';$('interval-label').hidden=form.kind.value!=='recurring';
-  if(!$('new-goal-dialog').open)$('new-goal-dialog').showModal();form.objective.focus();
+  goalKind.value=tab==='recurring'?'recurring':'once';$('interval-label').hidden=goalKind.value!=='recurring';
+  if(!newGoalDialog.open)newGoalDialog.showModal();objectiveField.focus();
 }
 $('btn-open-drawer').addEventListener('click',()=>{$('sidebar').classList.add('open');$('drawer-backdrop').classList.add('open');});
 $('btn-close-drawer').addEventListener('click',closeDrawer);$('drawer-backdrop').addEventListener('click',closeDrawer);
-$('btn-new-goal').addEventListener('click',openNewGoal);$('task-filter').addEventListener('input',filterTasks);
-document.querySelectorAll('[data-close-dialog]').forEach(el=>el.addEventListener('click',()=>$(el.dataset.closeDialog).close()));
+$('btn-new-goal').addEventListener('click',openNewGoal);taskFilter.addEventListener('input',filterTasks);
+document.querySelectorAll('[data-close-dialog]').forEach(el=>el.addEventListener('click',()=>requiredControl(el.getAttribute('data-close-dialog'),HTMLDialogElement).close()));
 window.addEventListener('unhandledrejection',e=>{message(e.reason?.message||'操作未完成');});
 
 function render(){
@@ -111,7 +121,7 @@ function render(){
   const pending=snapshot.approvals.length+(snapshot.scopeRequests??[]).length;
   $('task-metrics').innerHTML=[['进行中',activeGoals.length],['后台执行',activeRuns.length],['待你决定',pending],['暂停',snapshot.goals.filter(g=>g.state==='paused').length],['已验收执行',snapshot.runs.filter(r=>r.accepted).length]].map(([l,c])=>metric(l,c)).join('');
   const counts={once:snapshot.goals.filter(g=>g.kind==='once').length,recurring:snapshot.goals.filter(g=>g.kind==='recurring').length,runs:snapshot.runs.length};
-  $('tabs').querySelectorAll('[data-count]').forEach(x=>x.textContent=counts[x.dataset.count]+' 项');
+  $('tabs').querySelectorAll('[data-count]').forEach(x=>x.textContent=counts[x.getAttribute('data-count')]+' 项');
   badge('badge-goals',activeGoals.length+pending);badge('badge-work',snapshot.workers.filter(w=>w.state==='eligible').length);
   const mem=snapshot.memory;
   $('memory-status').textContent=mem?.enabled?(mem.blocked?'长期记忆数据集待核实 · 原始对话仍可查询':'长期记忆已连接 · 原始对话可追溯'):'原始对话可查询 · 长期记忆引擎未配置';
@@ -122,9 +132,10 @@ function render(){
   const goals=snapshot.goals.filter(g=>g.kind===tab);
   $('task-list').innerHTML=tab==='runs'?snapshot.runs.map(r=>`<article class="card" data-run-id="${esc(r.id)}"><div class="card-head"><strong>${esc(r.title)}</strong>${chip(r.state)}</div><p class="meta">${r.accepted?'业务目标已验收':'业务目标未验收'} · ${r.tasks.filter(t=>t.accepted).length}/${r.tasks.length} 项已验收</p>
   ${r.verifications?.some(v=>v.reason==='goal_provider_unavailable')?'<p class="meta">等待模型环境恢复后继续验收，不会重复执行外部操作。</p>':''}
+  ${[...new Set((r.verifications??[]).filter(v=>['declared_output_uncommitted','goal_verifier_output_invalid'].includes(v.reason)).map(v=>goalReasonText(v.reason)))].map(msg=>'<p class="meta">'+esc(msg)+'</p>').join('')}
   ${r.tasks.some(t=>t.blocker==='budget')||r.verifications?.some(v=>v.reason==='goal_budget_exhausted')?budgetButton(r,r.id,'budget-run'):''}
   ${r.state==='active'||r.state==='verifying'?`<div class="actions">${btn(r.mode==='paused'?'恢复执行':'暂停执行',r.mode==='paused'?'run-resume':'run-pause',r.id,r.revision)}${btn('取消执行','run-cancel',r.id,r.revision)}</div>`:''}
-  <details><summary>执行步骤与实际回执</summary>${r.tasks.map(t=>`<div class="meta"><strong>${esc(t.title)}</strong> ${chip(t.state)} ${esc(blockers[t.blocker]??'')}${(t.incidents??[]).map(i=>'<p class="meta">问题记录：'+esc(i.suspectedLayer)+' · '+esc(i.state)+' · '+esc(i.evidence.code)+'</p>').join('')}${(t.artifacts??[]).map(a=>'<p><a target="_blank" rel="noopener" href="/api/goal-runtime/browser-artifacts/'+encodeURIComponent(a.id)+'">查看本次截图</a> · '+esc(a.target)+'</p>').join('')}${t.attempts.map(a=>`<p>${esc(a.workerId)} · 第 ${a.number} 次 · ${a.stopped?'执行已停止':'停止未核实'}</p>${a.sandbox?'<p class="meta">隔离后端 '+esc(a.sandbox.ref.backendId)+' · '+esc(a.sandbox.enforcementVerified?'外层执行隔离已核实':'仅登记或隔离待核实')+(a.sandbox.executionStopped&&a.sandbox.state==='active'?' · 执行已证实停止，清理待完成':'')+'</p>':''}${a.observation?`<pre>${esc(a.observation)}</pre>`:''}`).join('')}</div>`).join('')}</details></article>`).join(''):goals.map(g=>`<article class="card"><div class="card-head"><strong>${esc(g.title)}</strong>${chip(g.state)}</div><p>${esc(g.objective)}</p><p class="meta">${esc(scheduleText(g))}</p><div class="meta">${snapshot.runs.filter(r=>r.goalId===g.id).length} 次执行 · ${esc(snapshot.occurrences.find(o=>o.goalId===g.id)?.reason==='goal_provider_unavailable'?'等待模型执行环境恢复':snapshot.occurrences.find(o=>o.goalId===g.id)?.reason==='goal_budget_exhausted'?'目标预算已达上限':snapshot.occurrences.find(o=>o.goalId===g.id)?.reason??'')}</div><div class="actions">${g.state==='active'||g.state==='paused'&&!(g.legacy&&g.requiredCapabilities?.includes('capability.unresolved'))?btn(g.state==='paused'?'恢复目标':'暂停目标',g.state==='paused'?'goal-resume':'goal-pause',g.id,g.revision):''}${g.kind==='recurring'&&g.state==='active'?btn('执行一次','goal-run',g.id):''}${g.kind==='recurring'&&['active','paused'].includes(g.state)&&!(g.triggerSpec??[]).some(t=>t.kind==='event'||t.objective)&&(g.triggerSpec??[]).filter(t=>t.kind!=='manual').length<=1?btn('调整计划','goal-revise',g.id,g.revision):''}${g.state!=='archived'?btn('停止并归档','goal-archive',g.id,g.revision):''}${goalAuthorization(g)}${triggerScopes(g)}${capabilityGaps(g)}${legacyPanel(g)}${occurrenceBudget(g)}</div></article>`).join('');
+  <details><summary>执行步骤与实际回执</summary>${r.tasks.map(t=>`<div class="meta"><strong>${esc(t.title)}</strong> ${chip(t.state)} ${esc(blockers[t.blocker]??'')}${(t.incidents??[]).map(i=>'<p class="meta">问题记录：'+esc(i.suspectedLayer)+' · '+esc(i.state)+' · '+esc(goalReasonText(i.evidence.code))+'</p>').join('')}${(t.artifacts??[]).map(a=>'<p><a target="_blank" rel="noopener" href="/api/goal-runtime/browser-artifacts/'+encodeURIComponent(a.id)+'">查看本次截图</a> · '+esc(a.target)+'</p>').join('')}${t.attempts.map(a=>`<p>${esc(a.workerId)} · 第 ${a.number} 次 · ${a.stopped?'执行已停止':'停止未核实'}</p>${a.sandbox?'<p class="meta">隔离后端 '+esc(a.sandbox.ref.backendId)+' · '+esc(a.sandbox.enforcementVerified?'外层执行隔离已核实':'仅登记或隔离待核实')+(a.sandbox.executionStopped&&a.sandbox.state==='active'?' · 执行已证实停止，清理待完成':'')+'</p>':''}${a.observation?`<pre>${esc(a.observation)}</pre>`:''}`).join('')}</div>`).join('')}</details></article>`).join(''):goals.map(g=>`<article class="card"><div class="card-head"><strong>${esc(g.title)}</strong>${chip(g.state)}</div><p>${esc(g.objective)}</p><p class="meta">${esc(scheduleText(g))}</p><div class="meta">${snapshot.runs.filter(r=>r.goalId===g.id).length} 次执行 · ${esc(goalReasonText(snapshot.occurrences.find(o=>o.goalId===g.id)?.reason))}</div><div class="actions">${g.state==='active'||g.state==='paused'&&!(g.legacy&&g.requiredCapabilities?.includes('capability.unresolved'))?btn(g.state==='paused'?'恢复目标':'暂停目标',g.state==='paused'?'goal-resume':'goal-pause',g.id,g.revision):''}${g.kind==='recurring'&&g.state==='active'?btn('执行一次','goal-run',g.id):''}${g.kind==='recurring'&&['active','paused'].includes(g.state)&&!(g.triggerSpec??[]).some(t=>t.kind==='event'||t.objective)&&(g.triggerSpec??[]).filter(t=>t.kind!=='manual').length<=1?btn('调整计划','goal-revise',g.id,g.revision):''}${g.state!=='archived'?btn('停止并归档','goal-archive',g.id,g.revision):''}${goalAuthorization(g)}${triggerScopes(g)}${capabilityGaps(g)}${legacyPanel(g)}${occurrenceBudget(g)}</div></article>`).join('');
   if(!$('task-list').innerHTML)$('task-list').innerHTML=tab==='runs'?empty('history','暂无执行记录','当目标被触发后，每次执行与验收证据将在这里展示。'):empty('tasks',tab==='once'?'还没有临时任务':'还没有长期任务',tab==='once'?'把一次性委托交给 Kith，执行完后保留结果。':'交给 Kith 一个持续关注的目标，按计划执行。','<button type="button" class="btn btn-primary" data-new-goal>＋ 新建任务</button>');
   filterTasks();
   $('model-status').innerHTML=snapshot.models?'<details class="card"><summary>模型与执行环境</summary>'+['chat','task'].map(lane=>{const m=snapshot.models[lane];return '<p class="meta">'+(lane==='chat'?'对话':'任务')+' · '+esc(m.label)+' · '+esc(m.status)+'</p>'+(m.native?nativeStatusMarkup(m):'')+(m.policyBlocked?'<p class="meta">请恢复原隔离配置，禁止自动降级。</p>':m.blocked&&(!m.native||m.native.adapter==='configured')&&Number.isFinite(m.retryAt)?'<p class="meta">预计重新探测 '+esc(new Date(m.retryAt).toLocaleString())+'</p>'+btn('重新核实','model-retry',lane):'');}).join('')+(snapshot.sandboxCandidates??[]).map(s=>'<p class="meta">'+esc(s.name)+' '+esc(s.version)+' · '+esc(s.status)+'</p>').join('')+'</details>':'';
@@ -136,23 +147,24 @@ async function refresh(force=false){if(loading)return;loading=true;try{
   if(!full){try{const events=await api('/events?after='+snapshot.eventSeq);full=events.resetRequired||events.events.length>0||events.latest!==snapshot.eventSeq;}catch{full=true;}}
   if(full){snapshot=await api();lastFull=Date.now();const json=JSON.stringify(snapshot);if(json!==lastSnapshot){lastSnapshot=json;render();}}
   if(view==='chat'){const data=await api('/chat');const history=JSON.stringify(data);if(history!==lastChat){const scroll=$('chat-scroll'),nearBottom=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<130;lastChat=history;$('chat-welcome').hidden=data.messages.length>0;$('chat-history').innerHTML=data.messages.map(m=>`<article class="msg message ${esc(m.role)}"><div class="meta">${m.role==='user'?'你':'Kith'}</div><div class="candidate-message-body">${esc(m.text)}</div></article>`).join('');if(nearBottom)scroll.scrollTop=scroll.scrollHeight;}}}catch(e){message(e.message);}finally{loading=false;}}
-$('new-goal').kind.addEventListener('change',e=>{$('interval-label').hidden=e.target.value!=='recurring';});
-$('new-goal').addEventListener('submit',async e=>{
-  e.preventDefault();const f=new FormData(e.target),objective=String(f.get('objective')).trim(),kind=String(f.get('kind')),interval=Number(f.get('interval'));
+goalKind.addEventListener('change',()=>{$('interval-label').hidden=goalKind.value!=='recurring';});
+newGoalForm.addEventListener('submit',async e=>{
+  e.preventDefault();const f=new FormData(newGoalForm),objective=String(f.get('objective')).trim(),kind=String(f.get('kind')),interval=Number(f.get('interval'));
   if(!objective)return;
   const acceptance=String(f.get('acceptance')).trim()||'完成目标并提供可核实的结果';
   const prefix=kind==='once'?'请创建一次性目标：':interval>=1?'请创建长期目标（每隔 '+interval+' 分钟）：':'请创建长期目标（手动触发）：';
-  const submit=e.target.querySelector('button[type=submit]');if(submit.disabled)return;submit.disabled=true;
-  try{await api('/chat',{requestId:crypto.randomUUID(),text:prefix+objective+'\n验收标准：'+acceptance});e.target.reset();$('interval-label').hidden=true;message('已交给 Kith 理解目标及装配能力，登记后会出现在任务列表。');selectTab(kind);$('new-goal-dialog').close();await refresh(true);}catch(error){message(error.message);}finally{submit.disabled=false;}
+  const submit=newGoalForm.querySelector('button[type=submit]');if(!(submit instanceof HTMLButtonElement)||submit.disabled)return;submit.disabled=true;
+  try{await api('/chat',{requestId:crypto.randomUUID(),text:prefix+objective+'\n验收标准：'+acceptance});newGoalForm.reset();$('interval-label').hidden=true;message('已交给 Kith 理解目标及装配能力，登记后会出现在任务列表。');selectTab(kind);newGoalDialog.close();await refresh(true);}catch(error){message(error.message);}finally{submit.disabled=false;}
 });
 document.addEventListener('click',async e=>{
+  if(!(e.target instanceof Element))return;
   const b=e.target.closest('button');if(!b)return;
   if(b.dataset.settingsOpen){closeDrawer();void settings.open(b.dataset.settingsOpen);return;}
   if(b.hasAttribute('data-refresh')){void refresh(true);return;}
-  if(b.dataset.prompt){$('chat-input').value=b.dataset.prompt;$('chat-input').focus();return;}
+  if(b.dataset.prompt){chatInput.value=b.dataset.prompt;chatInput.focus();return;}
   if(b.dataset.viewLink||b.matches('.nav-item[data-view]')){switchView(b.dataset.viewLink||b.dataset.view);return;}
   if(b.hasAttribute('data-new-goal')){openNewGoal();return;}
-  if(b.dataset.runLink){switchView('tasks');$('task-filter').value='';selectTab('runs');const el=Array.from($('task-list').querySelectorAll('[data-run-id]')).find(x=>x.dataset.runId===b.dataset.runLink);el?.scrollIntoView({block:'center'});el?.querySelector('details')?.setAttribute('open','');return;}
+  if(b.dataset.runLink){switchView('tasks');taskFilter.value='';selectTab('runs');const el=Array.from($('task-list').querySelectorAll('[data-run-id]')).find(x=>x.getAttribute('data-run-id')===b.dataset.runLink);el?.scrollIntoView({block:'center'});el?.querySelector('details')?.setAttribute('open','');return;}
   if(!snapshot)return;
   if(b.dataset.tab&&b.closest('#tabs')){selectTab(b.dataset.tab);return;}
   const a=b.dataset.action,id=encodeURIComponent(b.dataset.id??''),revision=b.dataset.revision;let route,body;
@@ -164,12 +176,13 @@ document.addEventListener('click',async e=>{
   else if(a==='goal-authorize'){
     const g=snapshot.goals.find(v=>v.id===b.dataset.id),now=Date.now(),root=g?.authorization,valid=root&&root.goalRevision===g.revision&&root.revokedAt===null&&root.validUntil>now;
     const rules=root&&root.goalRevision===g.revision?root.rules:g?.authorizationProposal??[];if(!g||!rules.length)return;
-    const panel=b.closest('details'),expiry=panel.querySelector('[data-grant-expiry]').value;
+    const panel=b.closest('details'),control=panel?.querySelector('[data-grant-expiry]');if(!(control instanceof HTMLSelectElement))return;
+    const expiry=control.value;
     const validUntil=expiry==='until'?UNTIL_REVOKED:expiry==='keep'&&valid?root.validUntil:now+Number(expiry)*86400000;
     if(!Number.isSafeInteger(validUntil)||validUntil<=now)return message('请选择有效授权期限');
     if(!window.confirm('确认只授权此目标列出的对象、操作范围及有效期？关键风险仍会单独确认。'))return;
     route='/goals/'+id+'/authorization';
-    body={authorization:{id:g.authorizationRef,revision:(root?.revision??0)+1,goalId:g.id,goalRevision:g.revision,validFrom:now,validUntil,revokedAt:null,rules:rules.map(r=>({...r,mode:Array.from(panel.querySelectorAll('[data-permission-rule]')).find(el=>el.dataset.permissionRule===r.id)?.value??r.mode}))}};
+    body={authorization:{id:g.authorizationRef,revision:(root?.revision??0)+1,goalId:g.id,goalRevision:g.revision,validFrom:now,validUntil,revokedAt:null,rules:rules.map(r=>({...r,mode:Array.from(panel.querySelectorAll('select')).find(el=>el.dataset.permissionRule===r.id)?.value??r.mode}))}};
   }
   else if(a==='goal-revoke'){
     const g=snapshot.goals.find(v=>v.id===b.dataset.id),root=g?.authorization;if(!root||root.revokedAt!==null||root.goalRevision!==g.revision)return;
@@ -186,10 +199,10 @@ document.addEventListener('click',async e=>{
   else if(a==='worker-retire'){if(!window.confirm('此工位停止接单，已有执行安全收尾；共享能力不会删除。'))return;route='/workers/'+id+'/retire';body={revision};}
   if(!route)return;b.disabled=true;try{await api(route,body);message('');await refresh(true);}catch(error){message(error.message);}finally{b.disabled=false;}
 });
-$('chat-form').addEventListener('submit',async e=>{e.preventDefault();const input=e.target.querySelector('textarea'),text=input.value.trim();if(!text)return;
-  const send=$('btn-send');if(send.disabled)return;send.disabled=true;try{await api('/chat',{requestId:crypto.randomUUID(),text});input.value='';await refresh(true);}catch(error){message(error.message);}finally{send.disabled=false;}
+chatForm.addEventListener('submit',async e=>{e.preventDefault();const input=chatInput,text=input.value.trim();if(!text)return;
+  const send=sendButton;if(send.disabled)return;send.disabled=true;try{await api('/chat',{requestId:crypto.randomUUID(),text});input.value='';await refresh(true);}catch(error){message(error.message);}finally{send.disabled=false;}
 });
 
-$('chat-input').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('chat-form').requestSubmit();}});
+chatInput.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();chatForm.requestSubmit();}});
 bindMemory(api,esc,message);
 void refresh();setInterval(()=>void refresh(false),1500);
