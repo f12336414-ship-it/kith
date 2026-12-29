@@ -1,7 +1,7 @@
 import { ICONS } from './icons.js';
 import { escapeHtml } from './markdown.js';
 
-export function renderToolsPane(pane, { servers, toolsSnapshot, api, showToast, refresh, onRefreshTools }) {
+export function renderToolsPane(pane, { servers, toolsSnapshot, api, showToast, refresh, onRefreshTools, features, availability }) {
   const cliTools = toolsSnapshot?.cliTools || [];
   const wsTools = toolsSnapshot?.workspaceTools || [];
   const skills = toolsSnapshot?.skills || [];
@@ -23,7 +23,7 @@ export function renderToolsPane(pane, { servers, toolsSnapshot, api, showToast, 
         </div></div>
       `;
     }).join('')
-    : '<div class="card"><p class="muted">暂未扫描到已安装的常用 CLI 工具。</p></div>';
+    : '<div class="card"><p class="muted">'+(features?.toolsInspect===false?'本机 CLI 执行版本尚未经过审核，暂不进行扫描。':'暂未扫描到已安装的常用 CLI 工具。')+'</p></div>';
 
   const mcpHtml = servers.length
     ? servers.map((m, i) => {
@@ -46,7 +46,7 @@ export function renderToolsPane(pane, { servers, toolsSnapshot, api, showToast, 
         </div></div>
       `;
     }).join('')
-    : '<div class="card"><p class="muted">暂未连接外部 MCP。接入 browser-use、Playwright、GitHub 等后即可直接调用。</p></div>';
+    : '<div class="card"><p class="muted">'+(features?'暂无 MCP 配置。新增配置后，需核实工具版本和目标授权。':'暂未连接外部 MCP。接入 browser-use、Playwright、GitHub 等后即可直接调用。')+'</p></div>';
 
   const wsChips = [
     ...wsTools.map((w) => `<span class="badge-pill">${escapeHtml(w.name)} (${escapeHtml(w.path)})</span>`),
@@ -81,6 +81,17 @@ export function renderToolsPane(pane, { servers, toolsSnapshot, api, showToast, 
     </form>
   `;
 
+  if(features){
+    const note=document.createElement('p');note.className='candidate-feature-note';note.textContent='配置与能力注册分离。新 MCP 只有经过验证并装配到 Worker 后才可被目标使用。';
+    pane.prepend(note);
+    if(!toolsSnapshot){const warning=document.createElement('p');warning.className='field-hint';warning.textContent='工具池读取失败，请重新打开设置核实。';pane.prepend(warning);}
+    if(!features.toolsInspect){const btn=pane.querySelector('#btn-refresh-tools');btn.disabled=true;btn.title='未审核的本机 CLI 版本探测不执行';}
+    (availability??[]).forEach(item=>{
+      const index=servers.findIndex(server=>server.name===item.name);
+      const row=pane.querySelector('[data-toggle-mcp="'+index+'"]')?.closest('.card');
+      if(row){const status=document.createElement('p');status.className='field-hint';status.textContent=({'available':'已核实可用','offline':'离线','review_required':'待核实','unsupported':'未接入','disabled':'已停用'})[item.status]+(item.reason?' · '+item.reason:'');row.append(status);}
+    });
+  }
   pane.querySelector('#btn-refresh-tools')?.addEventListener('click', async () => {
     await onRefreshTools();
     showToast('已重新扫描本机与工作区工具');
@@ -92,6 +103,7 @@ export function renderToolsPane(pane, { servers, toolsSnapshot, api, showToast, 
     pane.querySelector('#mcp-http-box').classList.toggle('hidden', !isHttp);
     pane.querySelector('#mcp-stdio-box').classList.toggle('hidden', isHttp);
   };
+  if(features){trEl.value='http';const stdio=trEl.querySelector('option[value=stdio]');stdio.disabled=true;stdio.textContent='本地命令（需独立审核；暂不可新增）';}
   trEl.addEventListener('change', syncMcpType);
   syncMcpType();
 
@@ -103,7 +115,7 @@ export function renderToolsPane(pane, { servers, toolsSnapshot, api, showToast, 
       : { name: pane.querySelector('#mcp-name').value.trim(), transport: 'stdio', command: pane.querySelector('#mcp-cmd').value.trim(), args: pane.querySelector('#mcp-args').value.trim().split(/\s+/).filter(Boolean), allowedLanes: ['chat', 'task'], tags: [], riskLevel: 'medium', enabled: true };
     const next = [...servers, entry];
     await api('/api/mcps', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ servers: next }) });
-    showToast('已添加外部 MCP 并热重载');
+    showToast(features?'已保存 MCP 配置；能力可用性以核实状态为准。':'已添加外部 MCP 并热重载');
     await refresh();
   });
 

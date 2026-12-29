@@ -3,11 +3,13 @@ import { MAX_EMAIL_ACCOUNTS, type EmailAccountConfig, type EmailAccountsPort } f
 import type { SecretsPort, SettingsPort } from '../../contracts/ports.js';
 import { sanitizeEmails } from './email-settings.js';
 
-const LOGIN_FIELDS = ['email', 'username', 'imapHost', 'imapPort', 'imapSecure', 'smtpHost', 'smtpPort', 'smtpSecure'] as const;
+const LOGIN_FIELDS = ['email', 'username', 'imapHost', 'imapPort', 'imapSecure', 'smtpHost', 'smtpPort', 'smtpSecure', 'useProxy'] as const;
 const OWNED_KEY = /^EMAIL_KITH_[A-F0-9]{32}_PASSWORD$/;
 
 export class EmailAccounts implements EmailAccountsPort {
-  constructor(private readonly settings: SettingsPort, private readonly secrets: SecretsPort) {
+  constructor(private readonly settings: SettingsPort, private readonly secrets: SecretsPort, private readonly options:{cleanupOrphans?:boolean;reserveIdentity?:(a:EmailAccountConfig)=>boolean;retireIdentity?:(id:string)=>boolean}={}) {
+    // Goal cutover preserves historical credentials; cleanup requires a separately reviewed migration.
+    if(this.options.cleanupOrphans===false)return;
     // After a crash the atomically published account list determines which versions are live.
     const active = new Set(this.list().map(a => a.secretKey));
     for (const { key } of secrets.listMasked([])) {
@@ -45,6 +47,7 @@ export class EmailAccounts implements EmailAccountsPort {
     if (normalized.length !== next.length) return { status: 400, error: '请输入有效的邮箱地址及 IMAP、SMTP 服务器信息。' };
     const saved = normalized[index < 0 ? normalized.length - 1 : index];
     const targetChanged = previous && LOGIN_FIELDS.some(field => previous[field] !== saved[field]);
+    if(this.options.reserveIdentity&&!this.options.reserveIdentity(saved))return {status:409,error:'该邮箱绑定 ID 的身份已经固定或退休，请使用新 ID 添加新身份。'};
     if (targetChanged && !password && this.secrets.get(previous.secretKey)) {
       return { status: 400, error: '变更邮箱账号或收发服务器时，请重新提供邮箱密码或授权码。' };
     }
@@ -64,6 +67,7 @@ export class EmailAccounts implements EmailAccountsPort {
     const current = this.list();
     const target = current.find(a => a.id === id);
     if (!target) return false;
+    if(this.options.retireIdentity&&!this.options.retireIdentity(id))return false;
     this.commit(current, current.filter(a => a.id !== id), target.secretKey);
     return true;
   }

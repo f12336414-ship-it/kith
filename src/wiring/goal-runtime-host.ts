@@ -55,6 +55,7 @@ import {redactSecrets} from '../kernel/dlp.js';
 import {GoalBudgetExceededError,COORDINATOR_MODEL_LIMITS,type GoalBudgetScope} from '../contracts/goal-budget.js';
 import type {GoalProviderSession} from '../contracts/goal-execution-provider.js';
 import type {ModelPin} from '../contracts/model-types.js';
+import type {PersonaSettings} from '../contracts/settings-types.js';
 import {parseGoalCollaboration,collaborationTask} from '../contracts/goal-collaboration.js';
 import type {GoalAttempt} from '../contracts/goal-runtime-types.js';
 export type {ReviewedGoalBlueprint} from './goal-worker-catalog.js';
@@ -69,7 +70,8 @@ interface Options{
   emailPool?():readonly GoalEmailEntry[];
   browserProfiles?():readonly {name:string;origin:string;subresourceOrigins:readonly string[];connect():Promise<string>}[];
   mcpPool?():readonly GoalMcpPoolEntry[];refreshMcp?():Promise<void>;
-  memory?():{identity:string;sourceId:string;client:MemoryServiceClientPort}|null;
+  memory?():{identity:string;sourceId:string;client:MemoryServiceClientPort;signal?:AbortSignal}|null;
+  persona?():PersonaSettings|undefined;
   now?:()=>number;intervalMs?:number;onError?(code:string):void;
 }
 /** Sole candidate runtime; existing legacy storage remains closed. */
@@ -238,7 +240,7 @@ export function createGoalRuntimeHost(o:Options){
     const knownCapabilities=()=>[...new Set(catalog.current().flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))];
     const legacyHistory=new SqliteGoalLegacyHistory(db,redactSecrets),legacyReview=new GoalLegacyReview({goal:id=>port.getGoal(id),legacy:id=>legacyHistory.goal(id),open:()=>openAux('main'),capabilities:knownCapabilities,resources:knownResources,revise:(g,r)=>kernel.reviseGoal(g,r),sanitize:redactSecrets,now});
     const chat=new GoalMainChat({chat:chatStore,knownResources,installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),port,model:()=>openAux('main'),canModel:mainAvailable,createGoal:g=>kernel.createGoal(g),
-      knownCapabilities,sanitize:redactSecrets,now});
+      knownCapabilities,persona:o.persona,sanitize:redactSecrets,now});
     const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,canExecute,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verify(i),
       recoverStopped:async a=>{
         const local=pendingProviderStops.get(a.id);

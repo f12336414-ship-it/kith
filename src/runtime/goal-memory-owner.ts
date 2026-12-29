@@ -1,10 +1,12 @@
-import type {MemoryDatasetLineage,MemoryEventBatchItem,MemoryServiceClientPort,MemorySyncEventsResponse} from '../contracts/memory-service-ports.js';
+import type {MemoryDatasetLineage,MemoryEventBatchItem,MemorySyncEventsResponse} from '../contracts/memory-service-ports.js';
+import {goalMemoryConnectionCurrent,goalMemorySignal,type GoalMemoryConnection} from './goal-memory-connection.js';
 interface Store{
+  allowsEndpoint(identity:string):boolean;
   bind(identity:string,lineage:MemoryDatasetLineage):boolean;
   recordOwnerCorrection(operationId:string,memoryId:string,value:string,now:number):MemoryEventBatchItem|null;
   settle(batch:readonly MemoryEventBatchItem[],result:MemorySyncEventsResponse,now:number):void;
 }
-interface Config{identity:string;sourceId:string;client:MemoryServiceClientPort}
+type Config=GoalMemoryConnection
 type Result={state:'confirmed'|'conflict'|'unavailable'|'uncertain';reason:string};
 type RawMemory={memoryId:string;revision:number;value:string;status:string;sourceEventIds?:string[]};
 function lineage(r:{datasetId?:string;epoch?:number;generationId?:string}):MemoryDatasetLineage|null{
@@ -14,21 +16,24 @@ function lineage(r:{datasetId?:string;epoch?:number;generationId?:string}):Memor
 export class GoalMemoryOwner{
   constructor(private readonly store:Store,private readonly config:()=>Config|null,private readonly now=Date.now){}
   private async verified(c:Config){
-    const h=await c.client.health({role:'sync'}),l=lineage(h);
-    return this.config()?.identity===c.identity&&h.ok&&l&&this.store.bind(c.identity,l)?l:null;
+    if(!goalMemoryConnectionCurrent(this.config,c)||!this.store.allowsEndpoint(c.identity))return null;
+    const h=await c.client.health({role:'sync'},{signal:c.signal}),l=lineage(h);
+    return goalMemoryConnectionCurrent(this.config,c)&&h.ok&&l&&this.store.bind(c.identity,l)?l:null;
   }
   async search(query:string,signal:AbortSignal){
     const c=this.config();
     if(!c)return {available:false,reason:'memory_not_configured',items:[]};
     try{
       if(!await this.verified(c)||signal.aborted)return {available:false,reason:'memory_lineage_unverified',items:[]};
-      const r=await c.client.recall({query,limit:12,maxChars:12000},{role:'supervisor'},{signal});
+      const r=await c.client.recall({query,limit:12,maxChars:12000},{role:'supervisor'},{signal:goalMemorySignal(c,signal)});
       if(!await this.verified(c)||signal.aborted)return {available:false,reason:'memory_lineage_unverified',items:[]};
       return {available:true,reason:null,items:r.items.filter(i=>!i.historicalOnly&&i.lifecycleStatus!=='retired').slice(0,12).map(i=>({id:i.id,targetKind:i.targetKind,kind:i.kind,revision:i.revision,text:i.text.slice(0,4000),basis:i.basis,occurredAt:i.occurredAt,sourceEventIds:i.sourceEventIds.slice(0,20)}))};
     }catch{return {available:false,reason:'memory_engine_unavailable',items:[]};}
   }
   private async source(c:Config,id:string){
-    const r=await c.client.source({targetKind:'memory',targetId:id,maxChars:4000},{role:'supervisor'});
+    if(!goalMemoryConnectionCurrent(this.config,c))return null;
+    const r=await c.client.source({targetKind:'memory',targetId:id,maxChars:4000},{role:'supervisor'},{signal:c.signal});
+    if(!goalMemoryConnectionCurrent(this.config,c))return null;
     const memory=(r as unknown as {memory?:RawMemory}).memory;
     return memory?.memoryId===id&&memory.status==='active'&&Number.isSafeInteger(memory.revision)?memory:null;
   }
@@ -41,14 +46,15 @@ export class GoalMemoryOwner{
       if(!l)return {state:'unavailable',reason:'memory_lineage_unverified'};
       const current=await this.source(c,id);
       if(!current||current.revision!==expectedRevision)return {state:'conflict',reason:'memory_revision_changed'};
+      if(!goalMemoryConnectionCurrent(this.config,c))return {state:'unavailable',reason:'memory_lineage_unverified'};
       const event=this.store.recordOwnerCorrection(operationId,id,value,this.now());
       if(!event)return {state:'conflict',reason:'invalid_owner_correction'};
-      const r=await c.client.syncEvents({sourceId:c.sourceId,events:[event]},{role:'sync'},{expectedGenerationId:l.generationId});
+      const r=await c.client.syncEvents({sourceId:c.sourceId,events:[event]},{role:'sync'},{expectedGenerationId:l.generationId,signal:c.signal});
       const receipt=r.results.find(x=>x.sourceEventId===event.sourceEventId),actual=lineage(r);
-      if(!actual||!this.store.bind(c.identity,actual)||!receipt?.eventId||!['inserted','deduplicated'].includes(receipt.status)||!await this.verified(c))return {state:'unavailable',reason:'correction_evidence_not_confirmed'};
+      if(!goalMemoryConnectionCurrent(this.config,c)||!actual||!this.store.bind(c.identity,actual)||!receipt?.eventId||!['inserted','deduplicated'].includes(receipt.status)||!await this.verified(c))return {state:'unavailable',reason:'correction_evidence_not_confirmed'};
       this.store.settle([event],r,this.now());
       mutating=true;
-      await c.client.correct({memoryId:id,expectedRevision,value,basis:'user_explicit',effectiveFrom:event.occurredAt,sourceEventIds:[receipt.eventId]},{role:'mutator'});
+      await c.client.correct({memoryId:id,expectedRevision,value,basis:'user_explicit',effectiveFrom:event.occurredAt,sourceEventIds:[receipt.eventId]},{role:'mutator'},{signal:c.signal});
       const saved=await this.source(c,id);
       if(!await this.verified(c)||!saved||saved.revision<=expectedRevision||saved.value!==value||!saved.sourceEventIds?.includes(receipt.eventId))return {state:'uncertain',reason:'memory_revision_receipt_unverified'};
       return {state:'confirmed',reason:'owner_correction_verified'};
@@ -64,7 +70,7 @@ export class GoalMemoryOwner{
       if(!current||current.revision!==expectedRevision)return {state:'conflict',reason:'memory_revision_changed'};
       if(!await this.verified(c))return {state:'unavailable',reason:'memory_lineage_unverified'};
       mutating=true;
-      const result=await c.client.forget({targetKind:'memory',targetId:id,operationId,reason:'explicit_owner_memory_withdrawal'},{role:'mutator'}) as {operationId?:string;revokedMemoryIds?:string[]};
+      const result=await c.client.forget({targetKind:'memory',targetId:id,operationId,reason:'explicit_owner_memory_withdrawal'},{role:'mutator'},{signal:c.signal}) as {operationId?:string;revokedMemoryIds?:string[]};
       if(!await this.verified(c)||result.operationId!==operationId||!result.revokedMemoryIds?.includes(id))return {state:'uncertain',reason:'memory_forget_receipt_unverified'};
       return {state:'confirmed',reason:'owner_memory_withdrawal_verified'};
     }catch{return {state:mutating?'uncertain':'unavailable',reason:mutating?'memory_forget_receipt_unverified':'memory_withdrawal_unavailable'};}

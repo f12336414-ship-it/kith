@@ -98,7 +98,7 @@ export function renderConnectionList(root, ctx) {
     ${['acp', 'api'].map(kind => {
       const items = connections.filter(c => c.kind === kind);
       return `<div class="model-group"><b>${kind === 'acp' ? 'ACP 客户端' : '直连 API'} · ${items.length}</b>
-        ${items.length ? items.map(row).join('') : `<div class="model-caption">${kind === 'acp' ? '可添加已登录的客户端或新账号' : '支持官方接口、兼容网关与本地模型'}</div>`}</div>`;
+        ${items.length ? items.map(row).join('') : `<div class="model-caption">${kind === 'acp' ? (ctx.features?.oauth===false?'历史 ACP 连接保留；新原生执行连接须先核实安全环境。':'可添加已登录的客户端或新账号') : '支持官方接口、兼容网关与本地模型'}</div>`}</div>`;
     }).join('')}`;
   root.querySelector('[data-now]')?.addEventListener('click', assign);
   root.querySelector('[data-later]')?.addEventListener('click', e => e.currentTarget.parentElement.remove());
@@ -119,6 +119,7 @@ export function renderConnectionList(root, ctx) {
         await refresh('connections');
       });
     };
+    if(ctx.features?.modelQuotas===false){card.querySelector('[data-quota-refresh]').disabled=true;card.querySelector('[data-quota-refresh]').title='Goal 控制面尚未接入模型额度查询';const box=card.querySelector('[data-quota]');if(box)box.innerHTML='<div class="model-caption">当前未接入额度查询</div>';}
     card.querySelector('[data-quota-refresh]').onclick = e => withBusyButton(e.currentTarget, '查询中…', async () => {
       const box = card.querySelector('[data-quota]');
       try {
@@ -130,11 +131,12 @@ export function renderConnectionList(root, ctx) {
         if (box) box.innerHTML = `<div class="model-caption">${esc(err.message || '额度刷新失败')}</div>`;
       }
     });
+    if(ctx.features?.oauth===false&&c.kind==='acp'){card.querySelector('[data-test]').disabled=true;card.querySelector('[data-test]').title='历史 ACP 连接保留，尚无已核实原生执行环境';}
     card.querySelector('[data-test]').onclick = () => openForm(c);
     card.querySelector('[data-edit]').onclick = () => edit(false);
     card.querySelector('[data-remove]').onclick = () => edit(true);
   });
-  if (connections.length && typeof api === 'function') {
+  if (ctx.features?.modelQuotas!==false && connections.length && typeof api === 'function') {
     api('/api/models/quotas').then(res => {
       const map = res?.quotas || {};
       root.querySelectorAll('article[data-id]').forEach(card => {
@@ -178,6 +180,7 @@ export function renderConnectionForm(root, ctx, existing) {
     </form>
   </div>`;
   const get = sel => root.querySelector(sel);
+  if(ctx.features?.oauth===false){const acp=root.querySelector('[data-kind=acp]');if(acp){acp.disabled=true;acp.title='原生 ACP 沙箱尚未核实，历史连接保留';}}
   const form = get('form'), fields = get('[data-fields]'), result = get('[data-result]'), save = get('[data-save]');
   const value = name => form.elements.namedItem(name)?.value.trim() || '';
   let kind, flow, version = 0, token;
@@ -331,5 +334,5 @@ export function renderConnectionForm(root, ctx, existing) {
     await refresh('connections', existing ? undefined : id);
   }, fail);
   root.querySelectorAll('[data-kind]').forEach(btn => btn.onclick = () => choose(btn.dataset.kind));
-  choose(existing?.kind || 'acp');
+  choose(existing?.kind || (ctx.features?.oauth===false?'api':'acp'));
 }

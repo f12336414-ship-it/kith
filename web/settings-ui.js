@@ -1,3 +1,4 @@
+import {renderGoalEnvironmentPane} from './goal-app-environment.js';
 import { renderModelSettings } from './model-settings.js';
 import { renderEmailsPane } from './email-settings.js';
 import { ICONS } from './icons.js';
@@ -87,19 +88,19 @@ function makeBusyRunner(showToast) {
   };
 }
 
-export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin) {
+export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin, { goalRuntime = false } = {}) {
   const root = document.getElementById('settings-root');
   if (!root) return { render: async () => {} };
   const withBusyButton = makeBusyRunner(showToast);
 
   const SECTIONS = [
-    { id: 'engines', label: '模型与连接', icon: 'cpu', title: '模型与连接', desc: '每个工位可以单独选择对话和后台模型。切换后保留工位记忆与网站登录。' },
+    { id: 'engines', label: '模型与连接', icon: 'cpu', title: '模型与连接', desc: goalRuntime ? '配置主对话与后台执行模型，保留历史连接与旧工位分配。' : '每个工位可以单独选择对话和后台模型。切换后保留工位记忆与网站登录。' },
     { id: 'persona', label: '人设与语气', icon: 'chat', title: '伙伴人设与对话语气', desc: '自定义主对话 (Main) 的称呼、性格与说话风格，不影响后台任务产出与外部文章语气' },
-    { id: 'sites', label: '网站与账号', icon: 'globe', title: '网站与账号绑定', desc: '专用浏览器会持久保留扫码/Cookie 登录态；GitHub / Gitee 等也可直接配置 Token' },
+    { id: 'sites', label: '网站与账号', icon: 'globe', title: '网站与账号绑定', desc: goalRuntime ? '管理网站和账号凭据；历史登录配置保留，实际登录态以核实结果为准。' : '专用浏览器会持久保留扫码/Cookie 登录态；GitHub / Gitee 等也可直接配置 Token' },
     { id: 'emails', label: '邮箱绑定', icon: 'mail', title: '多邮箱绑定与直接收发', desc: '可绑定多个常用/企业邮箱（IMAP/SMTP），授权码仅保存在本机 secrets.env；绑定后 Kith 可直接查收、检索与发送邮件' },
     { id: 'secrets', label: '密钥管理', icon: 'key', title: '密钥管理', desc: '所有密钥仅保存在本机 0600 权限文件 secrets.env 中，不进入 Git 与记忆库' },
-    { id: 'mcps', label: '工具与插件', icon: 'plug', title: '已安装工具、插件与 MCP', desc: '统一查看本机已装 CLI 工具（如 rclone）、工作区工具/技能与外部 MCP，持久化自动复用' },
-    { id: 'sandbox', label: '沙箱与观测', icon: 'shield', title: '沙箱、推送与观测', desc: '管理本地 Langfuse 链路追踪、WSL2 Docker 隔离沙箱与 IM 主动通知' },
+    { id: 'mcps', label: '工具与插件', icon: 'plug', title: '已安装工具、插件与 MCP', desc: goalRuntime ? '查看已登记技能、外部 MCP 配置与已验证的可用状态。' : '统一查看本机已装 CLI 工具（如 rclone）、工作区工具/技能与外部 MCP，持久化自动复用' },
+    { id: 'sandbox', label: '沙箱与观测', icon: 'shield', title: '沙箱、推送与观测', desc: goalRuntime ? '查看当前隔离执行环境，保留原有 Langfuse 与消息渠道配置。' : '管理本地 Langfuse 链路追踪、WSL2 Docker 隔离沙箱与 IM 主动通知' },
     { id: 'health', label: '外观与体检', icon: 'activity', title: '外观主题与系统体检', desc: '切换界面明暗主题、运行全方位健康检查与工作区备份归档' },
   ];
 
@@ -107,7 +108,8 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
   let lastDoctor = null;
   let focusModel;
   let cachedState = null;
-  let renderVersion = 0;
+  let renderVersion = 0, interactionVersion = 0;
+  if(goalRuntime)for(const type of ['pointerdown','input','keydown'])root.addEventListener(type,()=>{interactionVersion++;});
   let sitesVerifiedOnOpen = false;
 
   window.addEventListener('storage', (e) => {
@@ -119,13 +121,14 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
 
   function paint(resetScroll = false) {
     if (!cachedState) return;
-    const { settings, secrets, servers, toolsSnapshot, emails, emailPresets, loginRequests, workstreams } = cachedState;
+    const { settings, secrets, servers, toolsSnapshot, emails, emailPresets, loginRequests, workstreams, features, availability } = cachedState;
     const prevScrollTop = resetScroll ? 0 : (root.querySelector('#settings-pane')?.scrollTop ?? 0);
     const sysIsDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
     const themeChoice = getThemeChoice();
     const activeMeta = SECTIONS.find((s) => s.id === activeSection) || SECTIONS[0];
 
-    root.innerHTML = `
+    const keepNavigation=goalRuntime&&root.querySelector('.settings-nav')&&root.querySelector('#settings-pane-content');
+    if(!keepNavigation)root.innerHTML = `
       <nav class="settings-nav" aria-label="设置分类">
         ${SECTIONS.map((s) => `<button type="button" class="settings-tab ${activeSection === s.id ? 'active' : ''}" data-sec="${s.id}"><span class="nav-icon">${ICONS[s.icon] || ''}</span><span>${s.label}</span></button>`).join('')}
       </nav>
@@ -138,7 +141,12 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       </div>
     `;
 
-    root.querySelectorAll('.settings-tab').forEach((btn) => {
+    if(keepNavigation){
+      root.querySelectorAll('.settings-tab').forEach(btn=>btn.classList.toggle('active',btn.dataset.sec===activeSection));
+      root.querySelector('.pane-head h3').textContent=activeMeta.title;
+      root.querySelector('.pane-head p').textContent=activeMeta.desc;
+      root.querySelector('#settings-pane-content').replaceChildren();
+    } else root.querySelectorAll('.settings-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (activeSection === btn.dataset.sec) return;
         activeSection = btn.dataset.sec;
@@ -148,16 +156,16 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
 
     const contentEl = root.querySelector('#settings-pane-content');
     if (activeSection === 'engines') {
-      void renderModelSettings(contentEl, { api, showToast, onSettingsApplied, withBusyButton, settings }, focusModel);
+      void renderModelSettings(contentEl, { api, showToast, onSettingsApplied, withBusyButton, settings, features }, focusModel);
       focusModel = undefined;
     }
     if (activeSection === 'persona') renderPersonaPane(contentEl, settings);
     if (activeSection === 'sites') {
       renderSitesPane(contentEl, settings, secrets, {
-        api, showToast, refresh: async () => { await render(); await onSettingsApplied?.(); },
-        onOpenLogin, loginRequests, workstreams,
+        api, showToast, refresh: async () => { await render(undefined,undefined,'sites'); await onSettingsApplied?.(); },
+        onOpenLogin, loginRequests, workstreams, features,
       });
-      if (!sitesVerifiedOnOpen) {
+      if (!sitesVerifiedOnOpen && (!goalRuntime || features.loginRequests)) {
         sitesVerifiedOnOpen = true;
         void api('/api/sites/verify-browser', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ensureBrowser: false }),
@@ -173,30 +181,34 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
         }).catch(() => undefined);
       }
     }
-    if (activeSection === 'emails') renderEmailsPane(contentEl, emails, emailPresets, settings, { api, showToast, refresh: async () => { await render(); await onSettingsApplied?.(); } });
+    if (activeSection === 'emails' && cachedState.emailError) contentEl.textContent='邮箱配置读取失败：'+cachedState.emailError;
+    else if (activeSection === 'emails') renderEmailsPane(contentEl, emails, emailPresets, settings, { api, showToast, features, refresh: async () => { await render(undefined,undefined,'emails'); await onSettingsApplied?.(); } });
     if (activeSection === 'secrets') renderSecretsPane(contentEl, secrets);
     if (activeSection === 'mcps') {
       renderToolsPane(contentEl, {
         servers,
-        toolsSnapshot,
+        toolsSnapshot, features, availability,
         api,
         showToast,
-        refresh: render,
+        refresh:()=>render(undefined,undefined,'mcps'),
         onRefreshTools: async () => {
           cachedState.toolsSnapshot = await api('/api/tools?refresh=1').catch(() => cachedState.toolsSnapshot);
           paint(false);
         },
       });
     }
-    if (activeSection === 'sandbox') renderSandboxPane(contentEl, settings, secrets);
-    if (activeSection === 'health') renderHealthPane(contentEl, themeChoice, sysIsDark);
+    if (activeSection === 'sandbox') {
+      if (goalRuntime) renderGoalEnvironmentPane(contentEl, settings, features, {api,showToast,withBusyButton,onSettingsApplied,render:()=>render(undefined,undefined,'sandbox')});
+      else renderSandboxPane(contentEl, settings, secrets);
+    }
+    if (activeSection === 'health') renderHealthPane(contentEl, themeChoice, sysIsDark, features);
 
     const paneEl = root.querySelector('#settings-pane');
     if (paneEl) paneEl.scrollTop = prevScrollTop;
   }
 
-  async function render(initialSection, modelFocus) {
-    const seq = ++renderVersion;
+  async function render(initialSection, modelFocus, sourceSection) {
+    const seq = ++renderVersion, interactionAtStart=interactionVersion;
     focusModel = modelFocus;
     if (typeof initialSection === 'string' && SECTIONS.some((s) => s.id === initialSection)) {
       activeSection = initialSection;
@@ -204,26 +216,24 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     } else if (initialSection !== undefined) {
       sitesVerifiedOnOpen = false;
     }
-    const [{ settings }, { secrets }, { servers }, toolsSnapshot, emailRes, loginRes, wsRes] = await Promise.all([
-      api('/api/settings'),
+    const settingsRes=await api('/api/settings');
+    const {settings}=settingsRes;
+    const features=goalRuntime?(settingsRes.features??{}):undefined;
+    const [{ secrets }, mcpRes, toolsSnapshot, emailRes, loginRes, wsRes] = await Promise.all([
       api('/api/secrets'),
       api('/api/mcps'),
       api('/api/tools').catch(() => null),
-      api('/api/emails').catch(() => ({ accounts: [], presets: [] })),
-      api('/api/login-requests').catch(() => ({ requests: [] })),
-      api('/api/workstreams').catch(() => ({ workstreams: [] })),
+      api('/api/emails').catch(error => goalRuntime?{error:error.message}:{accounts: [], presets: []}),
+      goalRuntime&&!features.loginRequests?Promise.resolve({}):api('/api/login-requests').catch(() => ({ requests: [] })),
+      goalRuntime&&!features.legacyAssignments?Promise.resolve({}):api('/api/workstreams').catch(() => ({ workstreams: [] })),
     ]);
     if (seq !== renderVersion) return;
-    cachedState = {
-      settings,
-      secrets,
-      servers,
-      toolsSnapshot,
-      emails: emailRes.accounts || [],
-      emailPresets: emailRes.presets || [],
-      loginRequests: loginRes.requests || [],
-      workstreams: wsRes.workstreams || [],
-    };
+    cachedState = {settings,secrets,servers:mcpRes.servers,availability:mcpRes.availability,features,toolsSnapshot,
+      emailError:emailRes.error,emails:emailRes.accounts||[],emailPresets:emailRes.presets||[],
+      loginRequests:loginRes.requests||[],workstreams:wsRes.workstreams||[]};
+    // A save or scan initiated on another pane may complete after the owner switches panes.
+    // Refresh the cache, never replace an unrelated form or focused input while they are editing.
+    if(goalRuntime&&sourceSection&&(activeSection!==sourceSection||interactionVersion!==interactionAtStart))return;
     paint(false);
   }
 
@@ -295,7 +305,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
         }),
       });
       showToast('人设与语气已保存，下一条主对话即生效');
-      await render();
+      await render(undefined,undefined,'persona');
       await onSettingsApplied?.();
     });
   }
@@ -349,13 +359,13 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       });
       showToast('密钥已安全保存并重置连接');
       await onSettingsApplied();
-      await render();
+      await render(undefined,undefined,'secrets');
     });
 
     pane.querySelectorAll('[data-del-sec]').forEach((b) => b.addEventListener('click', async () => {
       await api(`/api/secrets/${encodeURIComponent(b.dataset.delSec)}`, { method: 'DELETE' });
       showToast('密钥已清除');
-      await render();
+      await render(undefined,undefined,'secrets');
     }));
   }
 
@@ -501,14 +511,14 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     });
   }
 
-  function renderHealthPane(pane, themeChoice, sysIsDark) {
+  function renderHealthPane(pane, themeChoice, sysIsDark, features) {
     const docHtml = lastDoctor
       ? lastDoctor.checks.map((c) => `
           <div class="status-banner ${c.ok ? 'ok' : 'err'}">
             <span>${c.ok ? ICONS.check : ICONS.alert}</span>
             <div><strong>${escapeHtml(c.label)}</strong><div>${escapeHtml(c.detail)}</div>${c.actionHint ? `<div class="field-hint">${escapeHtml(c.actionHint)}</div>` : ''}</div>
           </div>
-        `).join('') + `<div class="field-hint">数据库体积: ${(lastDoctor.dbStats.dbSizeBytes / 1024).toFixed(1)} KB · 对话 ${lastDoctor.dbStats.messageCount} 条 · 任务 ${lastDoctor.dbStats.taskCount} 个 · 经验 ${lastDoctor.dbStats.lessonCount} 条</div>`
+        `).join('') + `<div class="field-hint">数据库体积: ${((lastDoctor.dbStats?.dbSizeBytes??0) / 1024).toFixed(1)} KB · 对话 ${lastDoctor.dbStats?.messageCount??"未核实"} 条 · 任务 ${lastDoctor.dbStats?.taskCount??"未核实"} 个 · 经验 ${lastDoctor.dbStats?.lessonCount??"未核实"} 条</div>`
       : '<p class="muted">点击“运行全面体检”查看引擎、Docker 沙箱、锁和数据库健康状态。</p>';
 
     pane.innerHTML = `
@@ -540,6 +550,10 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
       </fieldset>
     `;
 
+    if(goalRuntime){
+      if(!features.backup){const link=pane.querySelector('a[href="/api/backup/export"]');if(link){const text=document.createElement('span');text.className='field-hint';text.textContent='备份导出尚未接入 Goal 控制面，历史备份保留。';link.replaceWith(text);}}
+      for(const [id,allowed] of [['btn-run-doctor',features.health],['btn-maint',features.maintenance],['btn-archive',features.archive]]){const btn=pane.querySelector('#'+id);if(!allowed){btn.disabled=true;btn.title='尚未接入新 Goal 控制面';}}
+    }
     pane.querySelectorAll('input[name="theme"]').forEach((r) => {
       r.addEventListener('change', () => {
         applyThemeChoice(r.value);
@@ -550,7 +564,7 @@ export function initSettingsModal(api, onSettingsApplied, showToast, onOpenLogin
     pane.querySelector('#btn-run-doctor').addEventListener('click', async (ev) => {
       await withBusyButton(ev.currentTarget, '体检中...', async () => {
         lastDoctor = await api('/api/doctor');
-        await render();
+        await render(undefined,undefined,'health');
       });
     });
 

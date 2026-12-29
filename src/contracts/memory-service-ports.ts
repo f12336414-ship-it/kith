@@ -212,7 +212,7 @@ export interface MemoryServiceClientPort {
   syncEvents(
     req: { sourceId: string; artifacts?: Array<Omit<MemoryOutboxArtifactRef, 'relPath'>>; events: MemoryEventBatchItem[]; ingestMode?: MemoryIngestMode },
     auth?: MemoryServiceClientAuth,
-    opts?: { expectedGenerationId?: string }
+    opts?: { expectedGenerationId?: string;signal?:AbortSignal }
   ): Promise<MemorySyncEventsResponse>;
   listChanges(
     afterSeq: number,
@@ -237,7 +237,7 @@ export interface MemoryServiceClientPort {
   ): Promise<MemoryTimelineResultDto>;
   source(
     input: { targetKind: 'event' | 'memory' | 'artifact'; targetId: string; offset?: number; maxChars?: number },
-    auth?: MemoryServiceClientAuth
+    auth?: MemoryServiceClientAuth,opts?:{signal?:AbortSignal}
   ): Promise<MemorySourceResultDto>;
   reflect(input: { query: string; workHint?: string; maxChars?: number }, auth?: MemoryServiceClientAuth): Promise<MemoryReflectResultDto>;
   correct(
@@ -246,13 +246,13 @@ export interface MemoryServiceClientPort {
       basis: 'user_explicit' | 'verified_receipt' | 'model_inferred';
       effectiveFrom: string; retroactive?: boolean; sourceEventIds: string[];
     },
-    auth?: MemoryServiceClientAuth
+    auth?: MemoryServiceClientAuth,opts?:{signal?:AbortSignal}
   ): Promise<unknown>;
   forget(
     input: { targetKind: 'event' | 'memory' | 'artifact'; targetId: string; operationId: string; reason?: string },
-    auth?: MemoryServiceClientAuth
+    auth?: MemoryServiceClientAuth,opts?:{signal?:AbortSignal}
   ): Promise<unknown>;
-  health(auth?: MemoryServiceClientAuth): Promise<MemoryDaemonHealthDto>;
+  health(auth?: MemoryServiceClientAuth,opts?:{signal?:AbortSignal}): Promise<MemoryDaemonHealthDto>;
   probeMcp?(auth: MemoryServiceClientAuth, opts?: { timeoutMs?: number }): Promise<MemoryMcpProbeResult>;
   registerWork?(input: { workId: string; alias: string; title?: string }, auth?: MemoryServiceClientAuth): Promise<{ ok: boolean; workId: string; alias: string }>;
   getTelemetry?(): MemoryClientTelemetrySnapshot;

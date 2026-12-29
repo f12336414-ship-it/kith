@@ -15,7 +15,15 @@ export class SqliteGoalMemory{
       INSERT OR IGNORE INTO goal_memory_run_outbox(run_id,state,at) VALUES(new.subject_id,'pending',new.at); END;
       INSERT OR IGNORE INTO goal_memory_run_outbox(run_id,state,at) SELECT subject_id,'pending',at FROM goal_events WHERE type='run.accepted';`);
   }
+  /** Fence a previously bound endpoint before even sending a health request with credentials. */
+  allowsEndpoint(identity:string){
+    const row=this.db.prepare('SELECT identity,blocked FROM goal_memory_binding').get();
+    if(!row)return true;
+    if(row.identity!==identity){this.db.prepare("UPDATE goal_memory_binding SET blocked='memory_dataset_or_endpoint_changed'").run();return false;}
+    return row.blocked===null;
+  }
   bind(identity:string,lineage:MemoryDatasetLineage){
+    if(!this.allowsEndpoint(identity))return false;
     const json=JSON.stringify(lineage),row=this.db.prepare('SELECT * FROM goal_memory_binding').get();
     if(!row){this.db.prepare('INSERT INTO goal_memory_binding VALUES(1,?,?,NULL)').run(identity,json);return true;}
     if(row.identity!==identity||row.lineage_json!==json){this.db.prepare("UPDATE goal_memory_binding SET blocked='memory_dataset_or_endpoint_changed'").run();return false;}

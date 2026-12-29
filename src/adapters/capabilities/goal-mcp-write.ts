@@ -6,7 +6,7 @@ import type {GoalManagedAdapterTool} from '../../contracts/goal-execution-provid
 import type {GoalEffectProof,VerifiedGoalOperation} from '../../contracts/goal-authority-types.js';
 export interface GoalMcpWriteRule{
   service:string;tool:string;verifierTool:string;capability:string;targetArgument:string;
-  targets:string[];risk?:'high'|'critical';reviewedDigest:string;
+  targets:string[];risk?:'high'|'critical';reviewedDigest:string;reviewedEndpointDigest?:string;
 }
 const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const name=/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;

@@ -102,12 +102,16 @@ for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])t
       await page.goto(base+'/');
       await page.locator('#code').fill(sessions.issue());
       await Promise.all([page.waitForNavigation({waitUntil:'load'}),page.getByRole('button',{name:'配对并打开 Kith'}).click()]);
-      await page.getByRole('heading',{name:'对话',exact:true}).waitFor();
+      await page.locator('#chat-panel').waitFor();
+      await page.locator('#btn-open-settings').click();
+      await page.getByRole('heading',{name:'模型与系统设置',exact:true}).waitFor();
+      await page.locator('#settings-root [data-sec=engines]').waitFor();
+      await page.locator('#btn-close-settings').click();
       await page.locator('[data-view=tasks]').click();
       await page.getByRole('button',{name:'执行记录',exact:true}).click();
       await page.getByText('业务目标已验收', {exact:false}).first().waitFor();
       await page.locator('[data-view=workers]').click();
-      await page.getByText('综合执行',{exact:true}).waitFor();
+      await page.getByText('综合执行',{exact:true}).first().waitFor();
       await page.locator('[data-view=memory]').click();
       await page.getByRole('heading',{name:'共同记忆',exact:true}).waitFor();
       await page.locator('#memory-search input').fill('fixture');

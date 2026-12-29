@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {Server} from '@modelcontextprotocol/sdk/server/index.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {ListToolsRequestSchema,CallToolRequestSchema} from '@modelcontextprotocol/sdk/types.js';
-import {GoalMcpPool} from '../dist/adapters/capabilities/goal-mcp-pool.js';
+import {GoalMcpPool,goalMcpEndpointDigest} from '../dist/adapters/capabilities/goal-mcp-pool.js';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 test('real reviewed HTTP MCP pool preserves exact version, demands scope check, rejects schema/credential changes',async t=>{
   const root=mkdtempSync(join(tmpdir(),'kith-goal-mcp-pool-'));mkdirSync(join(root,'config'));
@@ -26,7 +26,7 @@ test('real reviewed HTTP MCP pool preserves exact version, demands scope check, 
   t.after(()=>{srv.closeAllConnections();rmSync(root,{recursive:true,force:true});return new Promise(r=>srv.close(r));});
   const url='http://127.0.0.1:'+srv.address().port+'/mcp',c={name:'fixture',transport:'http',url,allowedLanes:['task'],tags:[],riskLevel:'low',enabled:true,headerSecrets:{Authorization:'FIXTURE'}};
   writeFileSync(join(root,'config','mcp.json'),JSON.stringify({servers:[c]}));
-  const rule={service:c.name,tool:'read',capability:'fixture.read',targetArgument:'url',reviewedDigest:digest([c.name,c.url,c.headerSecrets,'read',schema,'fixture.read','url'])};
+  const rule={service:c.name,reviewedEndpointDigest:goalMcpEndpointDigest(c),tool:'read',capability:'fixture.read',targetArgument:'url',reviewedDigest:digest([c.name,c.url,c.headerSecrets,'read',schema,'fixture.read','url'])};
   writeFileSync(join(root,'config','goal-mcp.json'),JSON.stringify({readTools:[rule]}));
   let hostSecret=credential;
   const pool=new GoalMcpPool(root,()=>hostSecret);
@@ -43,4 +43,25 @@ test('real reviewed HTTP MCP pool preserves exact version, demands scope check, 
   await pool.refresh();assert.equal(pool.snapshot().length,0);
   hostSecret='new-credential';
   await assert.rejects(tool.call(args,signal,()=>true),/credential changed/);
+});
+
+test('credentialed MCP needs an exact endpoint seal before any HTTP request, including old review and redirected config',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'kith-mcp-preconnect-'));mkdirSync(join(root,'config'));
+  const hits=[0,0],servers=hits.map((_,i)=>http.createServer((_req,res)=>{hits[i]++;res.writeHead(401).end();}));
+  for(const srv of servers)await new Promise(r=>srv.listen(0,'127.0.0.1',r));
+  t.after(async()=>{for(const srv of servers){srv.closeAllConnections();await new Promise(r=>srv.close(r));}rmSync(root,{recursive:true,force:true});});
+  const c={name:'reviewed',transport:'http',url:'http://127.0.0.1:'+servers[0].address().port+'/mcp',allowedLanes:['task'],tags:[],riskLevel:'low',enabled:true,headerSecrets:{Authorization:'TEST_KEY'}};
+  const rule={service:c.name,tool:'read',capability:'fixture.read',targetArgument:'url',reviewedDigest:'a'.repeat(64)};
+  const config=v=>writeFileSync(join(root,'config','mcp.json'),JSON.stringify({servers:[v]}));
+  const reviewed=v=>writeFileSync(join(root,'config','goal-mcp.json'),JSON.stringify({readTools:[v]}));
+  config(c);reviewed(rule);
+  const pool=new GoalMcpPool(root,()=> 'test-only-credential');
+  await pool.refresh();assert.deepEqual(hits,[0,0]);
+  reviewed({...rule,reviewedEndpointDigest:goalMcpEndpointDigest(c)});
+  await pool.refresh();assert.ok(hits[0]>0,'exact sealed endpoint must be contacted');
+  const prior=hits[0];
+  config({...c,url:'http://127.0.0.1:'+servers[1].address().port+'/mcp'});
+  await pool.refresh();assert.deepEqual(hits,[prior,0],'changed endpoint must not receive credential or request');
+  config({...c,headerSecrets:{Authorization:'OTHER_KEY'}});
+  await pool.refresh();assert.deepEqual(hits,[prior,0],'changed credential reference must be reviewed before contacting endpoint');
 });

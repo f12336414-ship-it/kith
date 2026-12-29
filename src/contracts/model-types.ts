@@ -108,3 +108,14 @@ export interface ConnectionQuotaSnapshot {
   localUsage?: ConnectionUsageStats;
   cooldownUntil?: string;
 }
+
+/** Goal may retain old connection metadata without sending credentials to an unsafe historical URL. */
+export function safeGoalApiEndpoint(c:Pick<ModelProviderSettings,'provider'|'baseUrl'>):boolean{
+  if(!['google','openai','anthropic','openai-compatible'].includes(c.provider))return false;
+  if(c.baseUrl===undefined||c.baseUrl==='')return c.provider!=='openai-compatible';
+  if(typeof c.baseUrl!=='string'||c.baseUrl.length>2048)return false;
+  try{
+    const url=new URL(c.baseUrl);
+    return !url.username&&!url.password&&!url.search&&!url.hash&&(url.protocol==='https:'||url.protocol==='http:'&&isLocalModelUrl(c.baseUrl));
+  }catch{return false;}
+}

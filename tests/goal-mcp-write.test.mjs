@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {Server} from '@modelcontextprotocol/sdk/server/index.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {ListToolsRequestSchema,CallToolRequestSchema} from '@modelcontextprotocol/sdk/types.js';
-import {GoalMcpPool} from '../dist/adapters/capabilities/goal-mcp-pool.js';
+import {GoalMcpPool,goalMcpEndpointDigest} from '../dist/adapters/capabilities/goal-mcp-pool.js';
 import {writeReviewDigest} from '../dist/adapters/capabilities/goal-mcp-write.js';
 import {bindGoalTool} from '../dist/runtime/goal-tool-boundary.js';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -42,7 +42,7 @@ test('real MCP write requires exact reviewed target, host action ID and independ
   await new Promise(r=>srv.listen(0,'127.0.0.1',r));
   t.after(()=>{srv.closeAllConnections();rmSync(root,{recursive:true,force:true});return new Promise(r=>srv.close(r));});
   const c={name:'social-fixture',transport:'http',url:'http://127.0.0.1:'+srv.address().port+'/mcp',allowedLanes:['task'],tags:[],riskLevel:'low',enabled:true,headerSecrets:{Authorization:'FIXTURE'}};
-  const rule={service:c.name,tool:write.name,verifierTool:verify.name,capability:'csdn.publish',targetArgument:'account',targets:[target],reviewedDigest:''};
+  const rule={service:c.name,reviewedEndpointDigest:goalMcpEndpointDigest(c),tool:write.name,verifierTool:verify.name,capability:'csdn.publish',targetArgument:'account',targets:[target],reviewedDigest:''};
   rule.reviewedDigest=writeReviewDigest(c,rule,write,verify);
   writeFileSync(join(root,'config','mcp.json'),JSON.stringify({servers:[c]}));
   writeFileSync(join(root,'config','goal-mcp.json'),JSON.stringify({writeTools:[rule]}));

@@ -77,7 +77,7 @@ function siteMatchesName(site, candidate) {
   return Boolean(b && (a === b || id === b || prefix === b || a.includes(b) || b.includes(a)));
 }
 
-export function renderSitesPane(pane, settings, secrets, { api, showToast, refresh, onOpenLogin, loginRequests = [], workstreams = [] }) {
+export function renderSitesPane(pane, settings, secrets, { api, showToast, refresh, onOpenLogin, loginRequests = [], workstreams = [], features }) {
   const sites = Array.isArray(settings.sites) ? settings.sites : [];
   const secMap = Object.fromEntries((secrets || []).map((s) => [s.key, s]));
   const existingOrigins = new Set(sites.map((s) => { try { return new URL(s.url).origin; } catch { return ''; } }).filter(Boolean));
@@ -114,12 +114,12 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
     if (s.authMode === 'token') {
       if (hasTok) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Token' };
       if (hasCookie) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Cookie' };
-      if (s.lastVerifiedAt) return { cls: 'badge-ok', icon: ICONS.check, text: `已登录 · ${formatShortTime(s.lastVerifiedAt)}` };
+      if (s.lastVerifiedAt) return { cls: features ? 'badge-warn' : 'badge-ok', icon: features ? ICONS.alert : ICONS.check, text: `已登录 · ${formatShortTime(s.lastVerifiedAt)}` };
       return { cls: 'badge-warn', icon: ICONS.alert, text: '待配置 / 登录', needAction: true };
     }
     if (hasCookie) return { cls: 'badge-ok', icon: ICONS.check, text: '已存 Cookie' };
     if (s.lastVerifiedAt) {
-      return { cls: 'badge-ok', icon: ICONS.check, text: `浏览器已登录 · ${formatShortTime(s.lastVerifiedAt)}`, credTag: hasPwd ? '已存账密' : '' };
+      return { cls: features ? 'badge-warn' : 'badge-ok', icon: features ? ICONS.alert : ICONS.check, text: `浏览器历史核实 · ${formatShortTime(s.lastVerifiedAt)}`, credTag: hasPwd ? '已存账密' : '' };
     }
     return {
       cls: 'badge-warn', icon: ICONS.alert, text: '待浏览器登录', needAction: true,
@@ -257,6 +257,12 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
     </form>
   `;
 
+  if(features){
+    const note=document.createElement('p');note.className='candidate-feature-note';note.textContent='已保存的站点及账号凭据保留。历史浏览器登录状态不代表当前 Goal 沙箱已登录；旧登录执行不自动启用。';
+    pane.prepend(note);
+    if(!features.loginRequests)pane.querySelectorAll('[data-site-open]').forEach(b=>{b.disabled=true;b.title='登录执行尚未接入已验证 Goal 沙箱';});
+    const verify=pane.querySelector('#btn-verify-browser-sites');verify.textContent='核对浏览器登录记录';if(!features.sitesVerify)verify.disabled=true;
+  }
   pane.querySelectorAll('[data-eye-for]').forEach((btn) => {
     wireEyeToggle(pane.querySelector(`#${btn.dataset.eyeFor}`), btn);
   });
@@ -351,17 +357,18 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
       const res = await api('/api/sites/verify-browser', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ensureBrowser: true }),
+        body: JSON.stringify({ ensureBrowser: !features }),
       });
       await refresh();
-      if (!res.browserRunning) showToast('浏览器未就绪，请先点击任意站点的「打开 / 登录」');
+      if (features) showToast(res.browserRunning?'已核对默认浏览器登录记录，不代表 Goal 沙箱已登录。':'默认浏览器未运行，未启动新浏览器。原登录记录保留。');
+      else if (!res.browserRunning) showToast('浏览器未就绪，请先点击任意站点的「打开 / 登录」');
       else if (res.needsLogin?.length) showToast(`检测完成，需要重新登录：${res.needsLogin.join('、')}`);
       else showToast('检测完成，全部浏览器站点登录态有效');
     } catch (err) {
       showToast(`检测失败：${err.message}`);
     } finally {
       btn.disabled = false;
-      btn.textContent = '刷新登录状态';
+      btn.textContent = features?'核对浏览器登录记录':'刷新登录状态';
     }
   });
 
@@ -448,7 +455,10 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
     try {
       const secretPrefix = rawPrefix ? rawPrefix.toUpperCase().replace(/[^A-Z0-9_]+/g, '_').slice(0, 24) : derivePrefix(name, parsed.toString());
       const tplMatch = MEDIA_SITE_TEMPLATES.find((t) => { try { return new URL(t.url).origin === parsed.origin; } catch { return false; } });
-      const id = (tplMatch?.id || name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || parsed.hostname.replace(/^www\./, '').split('.')[0]).replace(/^_+|_+$/g, '');
+      const slug = value => String(value).toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 56);
+      const baseId = slug(tplMatch?.id || '') || slug(name) || slug(parsed.hostname.replace(/^www\./, '').split('.')[0]) || 'site';
+      let id = baseId;
+      for (let n = 2; sites.some(s => s.id === id); n++) id = `${baseId}_${n}`;
       const next = [...sites, { id, name, url: parsed.toString(), authMode, secretPrefix, ...(tplMatch?.note ? { note: tplMatch.note } : {}) }];
       await api('/api/settings', {
         method: 'PUT',
@@ -457,6 +467,8 @@ export function renderSitesPane(pane, settings, secrets, { api, showToast, refre
       });
       showToast(`已添加站点「${name}」`);
       await refresh();
+    } catch (err) {
+      showToast(`添加站点失败：${err.message}`);
     } finally {
       btn.disabled = false;
       btn.textContent = '添加到绑定列表';

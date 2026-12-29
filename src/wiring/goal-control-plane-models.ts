@@ -1,0 +1,94 @@
+import {isDeepStrictEqual} from 'node:util';
+import type {SettingsStore} from '../adapters/config/settings-store.js';
+import type {SecretsStore} from '../adapters/secrets/secrets-store.js';
+import {ModelProviderEngine} from '../adapters/engines/llm/model-provider-engine.js';
+import {ModelService} from '../runtime/model-service.js';
+import {parse,probeRequest,routeRequest} from '../runtime/model-validation.js';
+import {resolveModel} from '../runtime/model-routing.js';
+import {CLI_PROVIDERS} from '../contracts/cli-providers.js';
+import {isLocalModelUrl,safeGoalApiEndpoint,type AcpPreset,type ModelConnection} from '../contracts/model-types.js';
+import type {OAuthPort,ExternalMcpPort} from '../contracts/ports.js';
+import {activeGoalModelConnections} from '../adapters/storage/sqlite-goal-control-plane-read.js';
+import {cleanGoalSettingText} from './goal-control-plane-data.js';
+
+interface ModelControlOptions {
+  workspace:string; settings:SettingsStore; secrets:SecretsStore; mcps:ExternalMcpPort;
+  refresh():void; nativeSupported(c:ModelConnection):boolean;
+}
+const unavailable=()=>{throw Error('当前仅支持经过隔离验证的原生连接，不能启动本机 ACP 或授权程序');};
+const blockedProbe={ok:false,engine:'acp',latencyMs:0,detail:'原生 ACP 尚未完成隔离和登录核实；不会启动本机客户端。'};
+
+export function createGoalModelManagement(o:ModelControlOptions){
+  const profiles=(preset:AcpPreset)=>
+    o.settings.get().models.connections.flatMap(c=>c.kind==='acp'&&c.acp.preset===preset&&c.acp.profileId?
+      [{id:c.acp.profileId,preset,label:c.name,loggedIn:false,isSystem:false}]:[]);
+  const oauth:OAuthPort={
+    resolveProfileHome:unavailable,listProfiles:profiles,startFlow:async()=>unavailable(),getFlow:()=>null,
+    submitCode:async()=>unavailable(),cancelFlow:unavailable,deleteProfile:unavailable,
+  };
+  const service=new ModelService({
+    settings:o.settings,keys:o.secrets.modelKeys,oauth,mcps:o.mcps,
+    tasks:{listActive:()=>activeGoalModelConnections(o.workspace)},
+    workstreams:{list:()=>[],getBySlug:()=>null},
+    onChange:o.refresh,
+    factory(target,model,proxy,testKey){
+      if(target.kind!=='api')return unavailable();
+      if(!safeGoalApiEndpoint(target))throw Error('旧接口地址不安全，已保留但不能验证');
+      const key=target.secretName?(testKey??o.secrets.modelKeys.get(target.secretName)):undefined;
+      const cfg={provider:target.provider,model,baseUrl:target.baseUrl,temperature:target.temperature,apiKeySecretName:target.secretName};
+      if(!key&&(!isLocalModelUrl(target.baseUrl)||target.provider!=='openai-compatible'))throw Error('模型凭据缺失');
+      return new ModelProviderEngine(cfg,{get:()=>key},[],isLocalModelUrl(target.baseUrl)?undefined:proxy);
+    }
+  });
+  function list(){
+    const models=o.settings.get().models,active=activeGoalModelConnections(o.workspace);
+    const connections=models.connections.map(c=>{
+      const {secretName,...info}=c;
+      const safeInfo=c.kind==='acp'?{...info,acp:{preset:c.acp.preset,profileId:c.acp.profileId,apiKeyEnv:c.acp.apiKeyEnv}}:{...info,baseUrl:c.baseUrl&&cleanGoalSettingText(c.baseUrl)};
+      const supported=c.kind==='api'?safeGoalApiEndpoint(c):o.nativeSupported(c);
+      const credential=c.kind==='api'&&(secretName?!!o.secrets.modelKeys.get(secretName):isLocalModelUrl(c.baseUrl)&&c.provider==='openai-compatible');
+      const status=!supported?(c.kind==='api'?'旧接口地址不安全（仅保留配置）':'原生隔离后端未核实'):c.kind==='acp'?'隔离与登录待运行时核实':!credential?'凭据缺失':c.verifiedAt?'已保存验证记录，运行时核实':'已配置，尚待验证';
+      return {...safeInfo,name:cleanGoalSettingText(c.name),usesKey:!!secretName,status,goalSupported:supported,usageVerified:false,browser:false,
+        active:active.filter(t=>JSON.parse(t.payloadJson)._model.connectionId===c.id).map(t=>({taskId:t.id,scopeId:t.scopeId,status:t.status,model:JSON.parse(t.payloadJson)._model.model}))};
+    });
+    return {...models,connections,scopes:[],clients:CLI_PROVIDERS.map(p=>({id:p.id,name:p.displayName,oauth:false,profile:false,
+      keyTargets:[],available:false,goalSupported:p.id==='codex'&&models.connections.some(c=>c.kind==='acp'&&c.acp.preset===p.id&&o.nativeSupported(c)),login:p.loginCmd}))};
+  }
+  return {
+    list,profiles,
+    async inspectQuotas(ids?:string[]){
+      return {quotas:Object.fromEntries(o.settings.get().models.connections.filter(c=>!ids?.length||ids.includes(c.id)).map(c=>[c.id,{connectionId:c.id,kind:c.kind,status:'unsupported',fetchedAt:new Date().toISOString(),detail:'Goal 尚未接入上游余额核实'}]))};
+    },
+    async probe(body:unknown){
+      const input=parse(probeRequest,body),models=o.settings.get().models;
+      if(models.revision!==input.revision)throw Error('配置已更新，请刷新后重试');
+      const c='id' in input?models.connections.find(c=>c.id===input.id):input;
+      if(c?.kind==='acp')return blockedProbe;
+      if(c?.kind==='api'&&!safeGoalApiEndpoint(c))return {ok:false,engine:'api',latencyMs:0,detail:'接口地址不符合安全边界，未发起网络请求。'};
+      return service.probe(body);
+    },
+    save(body:unknown){const result=service.save(body);o.refresh();
+      return result;},
+    edit(body:unknown){return service.edit(body);},
+    remove(body:unknown){const result=service.remove(body);o.refresh();
+      return result;},
+    assign(body:unknown){
+      const {revision,defaults,workstreams}=parse(routeRequest,body),models=o.settings.get().models;
+      if(models.revision!==revision)throw Error('配置已更新，请刷新后重试');
+      // Retain retired overrides and fallbacks as history, never pretend the new Goal scheduler consumes them.
+      if(Object.keys(workstreams).length&&!isDeepStrictEqual(workstreams,models.workstreams))throw Error('旧工位分配已保留；当前请使用 Goal 的默认对话及任务模型');
+      for(const lane of ['chat','task'] as const){
+        const fallback=lane==='chat'?'chatFallbacks':'taskFallbacks';
+        if(defaults[fallback]!==undefined&&!isDeepStrictEqual(defaults[fallback]??[],models.defaults[fallback]??[]))throw Error('备用模型配置已保留，当前尚未接入 Goal 调度');
+        const pin=resolveModel(models,lane,undefined,defaults[lane]),target=models.connections.find(c=>c.id===pin.connectionId)!;
+        if(target.kind==='acp'&&(!o.nativeSupported(target)||!pin.model)&&!isDeepStrictEqual(defaults[lane],models.defaults[lane]))throw Error('该 ACP 尚未接入已核实的隔离后端');
+        if(target.kind==='api'&&!safeGoalApiEndpoint(target)&&!isDeepStrictEqual(defaults[lane],models.defaults[lane]))throw Error('旧接口地址不安全，已保留但不能分配');
+      }
+      models.defaults={...models.defaults,chat:defaults.chat,task:defaults.task};
+      models.revision++;
+      o.settings.update({models});
+      o.refresh();
+      return {revision:models.revision};
+    },
+  };
+}

@@ -62,7 +62,7 @@ export interface WebChannelOptions {
   sessions?: WebSessions;
   getHealthStatus?: () => unknown;
   isReady?: () => boolean;
-  entryPage?: 'goal-candidate.html';
+  entryPage?: 'goal-app.html';
 }
 
 export class WebChannel implements ChannelPort {
@@ -267,12 +267,12 @@ export class WebChannel implements ChannelPort {
       return;
     }
 
-    const home = url.pathname === '/' || url.pathname === '/index.html';
+    const home = url.pathname === '/' || url.pathname === '/index.html' || this.options.entryPage!==undefined&&url.pathname==='/'+this.options.entryPage;
     if (home && !authenticated && this.options.sessions) {
       res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'");
       return serveStatic(this.webRootDir, '/pair.html', res);
     }
-    serveStatic(this.webRootDir, url.pathname==='/'&&this.options.entryPage?'/'+this.options.entryPage:url.pathname, res);
+    serveStatic(this.webRootDir, home&&this.options.entryPage?'/'+this.options.entryPage:url.pathname, res);
   }
 
 }

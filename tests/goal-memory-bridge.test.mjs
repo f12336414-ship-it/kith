@@ -103,3 +103,18 @@ test('actual Handsight receives only accepted Run result summaries with durable 
   assert.equal(timeline.events.filter(e=>e.sourceEventId==='goal-run:'+run.id).length,1);
   assert.equal(memory.health().counts.acked,1);
 });
+
+test('configuration disable or transport switch during health never sends private pending history; bound endpoint cannot receive existing credentials after replacement',async t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());const chat=new SqliteGoalChat(db),store=new SqliteGoalMemory(db);
+  chat.submit('private-synthetic','synthetic private history',100);
+  const lineage={datasetId:'fixture-dataset',epoch:1,generationId:'fixture-generation'},health={ok:true,...lineage};
+  let release,started,oldSync=0,newHealth=0;
+  const entered=new Promise(r=>{started=r;}),held=new Promise(r=>{release=r;});
+  const old={health:async()=>{started();await held;return health;},syncEvents:async()=>{oldSync++;throw Error('never send');}};
+  const replacement={health:async()=>{newHealth++;return health;},syncEvents:async()=>{throw Error('never send');}};
+  const abort=new AbortController();let config={identity:'old',sourceId:'fixture',client:old,signal:abort.signal};const bridge=new GoalMemoryBridge(store,()=>config,()=>200);
+  const pending=bridge.sync();await entered;config=null;abort.abort();release();await pending;
+  assert.equal(oldSync,0);assert.equal(store.health().counts.pending,1);assert.equal(store.health().blocked,null);
+  assert.equal(store.bind('old',lineage),true);config={identity:'new',sourceId:'fixture',client:replacement};
+  await bridge.sync();assert.equal(newHealth,0,'changed endpoint must not receive even a health credential');assert.equal(store.health().blocked,'memory_dataset_or_endpoint_changed');
+});

@@ -9,7 +9,7 @@ const inactive = ws => ['archived', 'done'].includes(ws.status);
 const needsBrowser = (ws, lane) => lane === 'task' && ws.requiresBrowser && !inactive(ws);
 
 export async function renderModelSettings(root, ctx, focus) {
-  const { api, withBusyButton, showToast, onSettingsApplied, settings } = ctx;
+  const { api, withBusyButton, showToast, onSettingsApplied, settings, features } = ctx;
   let data, draft, rows, tab = 'routes', picker, showAll = false, addedId;
   const send = (url, body, method = 'POST') => api(url, { method, body: JSON.stringify(body) });
   const find = value => data.connections.find(c => c.id === value?.connectionId);
@@ -24,14 +24,14 @@ export async function renderModelSettings(root, ctx, focus) {
   const reset = () => {
     draft = structuredClone({ revision: data.revision, defaults: data.defaults, workstreams: data.workstreams });
     for (const slug of Object.keys(draft.workstreams)) {
-      if (!rows.some(ws => ws.slug === slug)) delete draft.workstreams[slug];
+      if (features?.legacyAssignments !== false && !rows.some(ws => ws.slug === slug)) delete draft.workstreams[slug];
     }
   };
   async function refresh(next, savedId) {
     root.innerHTML = '<div class="field-hint" role="status">正在读取模型分配…</div>';
     try {
       data = await api('/api/models');
-      rows = [defaults, ...data.scopes];
+      rows = [defaults, ...(features?.legacyAssignments === false ? [] : data.scopes)];
       reset();
       tab = next || (data.connections.length ? 'routes' : 'connections');
       addedId = savedId;
@@ -60,6 +60,7 @@ export async function renderModelSettings(root, ctx, focus) {
       <button class="btn btn-sm ${tab === 'connections' ? 'btn-primary' : ''}" data-add>＋ 添加连接</button>
     </div><div class="model-content"></div>`;
     const content = root.querySelector('.model-content');
+    if(features?.legacyAssignments===false){const tip=document.createElement('p');tip.className='candidate-feature-note';tip.textContent='当前主对话和后台任务使用全局分配，历史工位配置保留。';root.insertBefore(tip,content);}
     root.querySelectorAll('[data-tab]').forEach(btn => btn.onclick = () => {
       if (btn.dataset.tab !== tab && isDirty()) return showToast('请先保存或撤销本次分配');
       tab = btn.dataset.tab;
@@ -87,10 +88,10 @@ export async function renderModelSettings(root, ctx, focus) {
       const inherited = slug && !draft.workstreams[slug]?.[lane];
       const before = effective(data, slug, lane);
       const changed = !equal(selected, before) || (slug && !!inherited !== !data.workstreams[slug]?.[lane]);
-      const problem = !target ? '尚未分配' : needsBrowser(ws, lane) && !target.browser ? '缺少浏览器工具' : '';
+      const problem = !target ? '尚未分配' : target.goalSupported===false ? '隔离环境待核实' : needsBrowser(ws, lane) && !target.browser ? '缺少浏览器工具' : '';
       const title = ws.title + ' · ' + lanes[lane];
       if (changed) changes.push(title + '　' + describe(before) + ' → ' + describe(selected) + (inherited ? '（继承）' : '（指定）'));
-      if (problem) invalid.push(title + '　' + problem);
+      if (problem && (target?.goalSupported!==false || changed)) invalid.push(title + '　' + problem);
       return `<button type="button" aria-label="${esc(title + ' ' + describe(selected))}" data-slug="${esc(slug)}" data-lane="${lane}"
         class="model-cell ${inherited ? 'inherited' : ''} ${changed ? 'changed' : ''} ${problem ? 'invalid' : ''}">
         <span class="model-cell-heading"><b>${esc(target?.name || '选择连接')}</b><span>⌄</span></span>
@@ -154,12 +155,12 @@ export async function renderModelSettings(root, ctx, focus) {
     const back = () => { picker = undefined; paint(); };
     const sync = () => {
       const item = find(target.value ? { connectionId: target.value } : global);
-      const unavailable = !item || (required && !item.browser);
+      const unavailable = !item || item.goalSupported===false || (required && !item.browser);
       model.parentElement.hidden = !target.value;
       const ids = item ? [...(item.kind === 'acp' ? [''] : []), ...item.models] : [];
       model.innerHTML = ids.map(id => `<option value="${esc(id)}">${esc(id || '自动 · 客户端默认')}</option>`).join('');
       if (target.value === selected?.connectionId && ids.includes(selected.model)) model.value = selected.model;
-      const message = !item ? '请先添加或选择连接' : unavailable ? '该操作需要浏览器 MCP，请选择支持的 ACP 连接'
+      const message = !item ? '请先添加或选择连接' : item.goalSupported===false ? '隔离执行环境尚未核实，不能作为新分配' : unavailable ? '该操作需要浏览器 MCP，请选择支持的 ACP 连接'
         : [item.status, item.browser ? '支持浏览器 MCP' : '内置工具', '后台并发 ' + item.maxTasks].join(' · ');
       content.querySelector('[role=status]').textContent = message;
       apply.disabled = unavailable || (!target.value && !slug);
@@ -186,6 +187,7 @@ export async function renderModelSettings(root, ctx, focus) {
         <button class="btn btn-sm" data-probe>测试网络</button><button class="btn btn-sm" data-network>保存代理</button></div></details>`);
     const box = content.lastElementChild;
     const read = () => ({ proxyUrl: box.querySelector('input').value.trim() });
+    if(features?.networkProbe===false){box.querySelector('[data-probe]').disabled=true;box.querySelector('[data-probe]').title='新 Goal 控制面尚未接入独立网络探测';}
     box.querySelector('[data-probe]').onclick = e => withBusyButton(e.currentTarget, '测试中…', async () => {
       const result = await send('/api/network/probe', read());
       box.querySelector('span').textContent = result.detail;
