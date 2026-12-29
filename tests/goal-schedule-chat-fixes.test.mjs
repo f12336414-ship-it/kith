@@ -52,6 +52,22 @@ test('P1-1 scopes ambiguous_time_of_day to the same clause as the non-negated da
   const r2=parseOwnerGoalSchedule('每天晚上检查状态',1000,'Asia/Shanghai');
   assert.equal(r2.clarificationReason,'ambiguous_time_of_day');
   assert.deepEqual(r2.triggers.map(t=>t.kind),['manual']);
+
+  const r3=parseOwnerGoalSchedule('每天整理三点问题，早上提醒',1000,'Asia/Shanghai');
+  assert.equal(r3.clarificationReason,'ambiguous_time_of_day');
+  assert.deepEqual(r3.triggers.map(t=>t.kind),['manual']);
+
+  const postNeg1=parseOwnerGoalSchedule('每天不要9点，改到20:00',1000,'Asia/Shanghai');
+  assert.equal(postNeg1.clarificationReason,undefined);
+  assert.equal(postNeg1.triggers[1].scheduleLocalTime,'20:00');
+
+  const postNeg2=parseOwnerGoalSchedule('每天8点不要，改为晚上9点',1000,'Asia/Shanghai');
+  assert.equal(postNeg2.clarificationReason,undefined);
+  assert.equal(postNeg2.triggers[1].scheduleLocalTime,'21:00');
+
+  const postNeg3=parseOwnerGoalSchedule('每天不要三点意见，20:00发',1000,'Asia/Shanghai');
+  assert.equal(postNeg3.clarificationReason,undefined);
+  assert.equal(postNeg3.triggers[1].scheduleLocalTime,'20:00');
 });
 
 test('P1-1 does not reject weekly/monthly data nouns or explicit one-time intent, still rejects genuine recurring',()=>{
@@ -62,6 +78,13 @@ test('P1-1 does not reject weekly/monthly data nouns or explicit one-time intent
   const dailyWithWeeklyData=parseOwnerGoalSchedule('每天晚上8点整理每周的销售数据',1000,'Asia/Shanghai');
   assert.equal(dailyWithWeeklyData.clarificationReason,undefined);
   assert.equal(dailyWithWeeklyData.triggers[1].scheduleLocalTime,'20:00');
+
+  const directWeeklyData=parseOwnerGoalSchedule('每天自动整理每周数据',1000,'Asia/Shanghai');
+  assert.equal(directWeeklyData.clarificationReason,undefined);
+  assert.equal(directWeeklyData.triggers[1].scheduleLocalTime,'09:00');
+
+  const weeklyAction=parseOwnerGoalSchedule('每周整理数据',1000,'Asia/Shanghai');
+  assert.equal(weeklyAction.clarificationReason,'unsupported_cadence');
 
   const oneTime=parseOwnerGoalSchedule('每周汇总报表，只整理这一次',1000,'Asia/Shanghai');
   assert.equal(oneTime.clarificationReason,undefined);
