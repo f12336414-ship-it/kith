@@ -24,11 +24,13 @@ import {GoalNativeProviderRegistry} from './goal-native-provider-registry.js';
 import {createGoalControlPlaneRoutes} from './goal-control-plane-wiring.js';
 import {SqliteGoalEmailIdentities} from '../adapters/storage/sqlite-goal-email-identities.js';
 
+import type {GoalCsdnWriteProfile} from '../contracts/goal-browser.js';
 export const DEFAULT_GOAL_BROWSER_PROFILES=[
   {name:'X · 浏览',origin:'https://x.com',profile:'',subresourceOrigins:['https://abs.twimg.com','https://pbs.twimg.com','https://video.twimg.com','https://api.x.com','https://api.twitter.com']},
   {name:'CSDN · 浏览',origin:'https://blog.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://www.csdn.net']},
   {name:'CSDN · 主页',origin:'https://www.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://blog.csdn.net']},
   {name:'CSDN · 创作者中心',origin:'https://mp.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://bizapi.csdn.net','https://blog.csdn.net','https://www.csdn.net']},
+  {name:'CSDN · 编辑器',origin:'https://editor.csdn.net',profile:'',subresourceOrigins:['https://csdnimg.cn','https://g.csdnimg.cn','https://img-blog.csdnimg.cn','https://bizapi.csdn.net','https://mp.csdn.net','https://blog.csdn.net','https://www.csdn.net']},
 ];
 export async function startGoalApplication(workspace:string,webDir:string){
   const settings=new SettingsStore(workspace),secrets=new SecretsStore(workspace);
@@ -149,11 +151,29 @@ export async function startGoalApplication(workspace:string,webDir:string){
       assertGoalBrowserOriginRoute(ownerAdded,getProxy);
       return {endpoint:launcher.cdpUrl,verifiedWs};}}));
   };
+  const configuredCsdnWriteProfiles=():GoalCsdnWriteProfile[]=>{
+    try{
+      const csdnSite=(settings.get().sites??[]).find(s=>s.id==='csdn'&&s.authMode==='browser'&&s.lastVerifiedAt);
+      if(!csdnSite)return [];
+      const file=path.join(workspace,'config','goal-csdn.json'),stat=fs.lstatSync(file);
+      if(!stat.isFile()||stat.isSymbolicLink()||stat.size>16384)return [];
+      const cfg=JSON.parse(fs.readFileSync(file,'utf8')) as {account?:unknown;profile?:unknown;defaultColumn?:unknown;dailyLimits?:{publish?:number;draft?:number;reply?:number}};
+      if(typeof cfg.account!=='string'||!/^[a-zA-Z0-9_-]{2,64}$/.test(cfg.account))return [];
+      const profileName=typeof cfg.profile==='string'?cfg.profile:'';
+      return [{account:cfg.account,profile:profileName,defaultColumn:typeof cfg.defaultColumn==='string'?cfg.defaultColumn:undefined,dailyLimits:cfg.dailyLimits,proxyUrl:()=>settings.get().network.proxyUrl,connect:async()=>{
+        const launcher=browsers.get(profileName);
+        if(!await launcher.ensureRunning())throw Error('Managed CSDN browser profile unavailable');
+        const verifiedWs=await launcher.verifiedBrowserWs();
+        if(!verifiedWs)throw Error('CSDN browser route identity changed');
+        return {endpoint:launcher.cdpUrl,verifiedWs};
+      }}];
+    }catch{return [];}
+  };
   const emailService=new EmailService(settings,secrets);
   let emailIdentities:SqliteGoalEmailIdentities|undefined;
   const emailPool=new GoalEmailPool(()=>(settings.get().emails??[]).filter(a=>emailIdentities?.matches(a)),key=>secrets.get(key),emailService);
   const gateway=new GoalMcpPool(workspace,key=>secrets.get(key));
-  const host=createGoalRuntimeHost({workspace,model,mainModel,modelCapacity,persona:()=>settings.get().persona,sandboxBackends:d=>createGoalSandboxBackends({...d,dockerProfiles}),openModel,acpConnection,memory,emailPool:()=>emailPool.snapshot(),browserProfiles:configuredBrowserProfiles,mcpPool:()=>gateway.snapshot(),refreshMcp:()=>gateway.refresh(),onError:code=>console.warn('[kith] Goal runtime:',code)});
+  const host=createGoalRuntimeHost({workspace,model,mainModel,modelCapacity,persona:()=>settings.get().persona,sandboxBackends:d=>createGoalSandboxBackends({...d,dockerProfiles}),openModel,acpConnection,memory,emailPool:()=>emailPool.snapshot(),browserProfiles:configuredBrowserProfiles,csdnWriteProfiles:configuredCsdnWriteProfiles,mcpPool:()=>gateway.snapshot(),refreshMcp:()=>gateway.refresh(),onError:code=>console.warn('[kith] Goal runtime:',code)});
   const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,chat:host.chat,createGoal:g=>host.kernel.createGoal(g),requestSchedule:(g,r,n)=>host.kernel.requestSchedule(g,r,n),installRoot:r=>host.authority.installOwnerAuthorization(r),
     browserArtifacts:t=>host.browserJournal.listArtifacts(t),browserArtifact:id=>host.browserJournal.getArtifact(id),authorization:id=>host.port.root(id),skillVersions:host.skillView,incidents:t=>host.incidents.list(t),budgetUsage:s=>host.port.budgets.usage(s),extendBudget:(s,v,p,n)=>host.port.extendBudget(s,v,p,n),
     pendingScopeRequests:()=>host.port.pendingScopeRequests(),resolveScopeRequest:(id,v,a,n,m)=>host.port.resolveScopeRequest(id,v,a,n,m),

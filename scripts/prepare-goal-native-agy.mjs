@@ -78,4 +78,4 @@ async function main(args){
   }
   usage();
 }
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)await main(process.argv.slice(2));
+if(process.argv[1]&&import.meta.url===pathToFileURL(fs.realpathSync(process.argv[1])).href)await main(process.argv.slice(2));

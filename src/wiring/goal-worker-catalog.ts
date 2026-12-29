@@ -1,10 +1,11 @@
-import type {GoalReviewedBrowserProfile} from '../contracts/goal-browser.js';
+import type {GoalCsdnWriteProfile,GoalReviewedBrowserProfile} from '../contracts/goal-browser.js';
 import {createHash,randomUUID} from 'node:crypto';
 import type {SqliteGoalKernel} from '../adapters/storage/sqlite-goal-kernel.js';
 import type {GoalKernel} from '../runtime/goal-kernel.js';
 import type {SqliteGoalSkills} from '../adapters/storage/sqlite-goal-skills.js';
 import {stagedSkillReviewAccepted,stagedSkillReviewFingerprint,type GoalSkillPool} from '../adapters/capabilities/goal-skill-pool.js';
 import type {GoalBrowserReader} from '../adapters/browser/goal-browser-reader.js';
+import type {GoalCsdnWriter} from '../adapters/browser/goal-csdn-writer.js';
 import type {GoalMcpPoolEntry} from '../adapters/capabilities/goal-mcp-pool.js';
 import type {GoalEmailEntry} from '../adapters/email/goal-email-pool.js';
 import type {GoalManagedAdapterTool} from '../contracts/goal-execution-provider.js';
@@ -24,6 +25,7 @@ export interface GoalWorkerCatalogOptions{
   blueprints?():readonly ReviewedGoalBlueprint[];
   emailPool?():readonly GoalEmailEntry[];
   browserProfiles?():readonly GoalReviewedBrowserProfile[];
+  csdnWriteProfiles?():readonly GoalCsdnWriteProfile[];
   mcpPool?():readonly GoalMcpPoolEntry[];
 }
 const compute:ReviewedGoalBlueprint={id:'goal-compute',title:'综合执行',role:'分析与合成',readOnly:true,bindings:{skills:[{id:'goal-compute',version:'v1'}],mcp:[]},
@@ -31,8 +33,8 @@ const compute:ReviewedGoalBlueprint={id:'goal-compute',title:'综合执行',role
 export const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const sameSandboxProfile=(a?:GoalSandboxProfileRef,b?:GoalSandboxProfileRef)=>a?.backendId===b?.backendId&&a?.profileId===b?.profileId;
 export const skillProfileKey=(pin?:ModelPin,kind?:GoalExecutionKind,imageId?:string,sandbox?:GoalSandboxProfileRef)=>fingerprint([pin?.connectionId,pin?.version,pin?.model,kind??'api',imageId??null,...(sandbox?[sandbox.backendId,sandbox.profileId]:[])]);
-export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:SqliteGoalKernel;kernel:GoalKernel;skills:SqliteGoalSkills;pool:GoalSkillPool;browserReader:GoalBrowserReader;now:()=>number;harnessVersion?:string}){
-  const {port,kernel,skills,pool,browserReader,now}=d;
+export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:SqliteGoalKernel;kernel:GoalKernel;skills:SqliteGoalSkills;pool:GoalSkillPool;browserReader:GoalBrowserReader;csdnWriter?:GoalCsdnWriter;now:()=>number;harnessVersion?:string}){
+  const {port,kernel,skills,pool,browserReader,csdnWriter,now}=d;
   let current:readonly ReviewedGoalBlueprint[]=[];
   const modelConfig=()=>o.model();
     function refresh(){
@@ -60,8 +62,12 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
         const tools=browserReader.tools(p),binding=tools[0].binding,manifest={id:binding.id,version:binding.version,health:'available' as const,tools:[{name:tools[0].name,provides:['browser.read']},{name:tools[1].name,provides:['browser.screenshot']}]};
         return {id:'browser:'+fingerprint(p.name).slice(0,24),title:p.name,role:'受控网页读取与截图',readOnly:true,bindings:{skills:[],mcp:[binding]},catalog:{skills:[],mcp:[manifest]},tools};
       });
+      const csdnWriters:ReviewedGoalBlueprint[]=csdnWriter?(o.csdnWriteProfiles?.()??[]).map(p=>{
+        const tools=csdnWriter.tools(p),binding=tools[0].binding,manifest={id:binding.id,version:binding.version,health:'available' as const,tools:[{name:tools[0].name,provides:['csdn.save_draft']},{name:tools[1].name,provides:['csdn.publish']},{name:tools[2].name,provides:['csdn.reply_comment']}]};
+        return {id:'csdn-writer:'+fingerprint(p.account).slice(0,24),title:'CSDN · 自主写作与发布 ('+p.account+')',role:'受控 CSDN 草稿、发布与评论回复',readOnly:false,bindings:{skills:[],mcp:[binding]},catalog:{skills:[],mcp:[manifest]},tools};
+      }):[];
       const email:ReviewedGoalBlueprint[]=(o.emailPool?.()??[]).map(e=>({id:e.sourceId,title:e.label,role:'受控收件箱及精确收件人邮件操作',readOnly:!e.manifest.tools.some(t=>t.provides.includes('email.send')),bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
-      current=[compute,...standalone,...services,...browsers,...email,...(o.blueprints?.()??[])];
+      current=[compute,...standalone,...services,...browsers,...csdnWriters,...email,...(o.blueprints?.()??[])];
       const old=port.workers();
       for(const b of current){
         const previous=old.find(w=>w.registration.id===b.id);

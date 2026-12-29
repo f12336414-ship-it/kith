@@ -1,11 +1,13 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
-import type {GoalBrowserContext,GoalBrowserJournal,GoalBrowserResource} from '../../contracts/goal-browser.js';
+import type {GoalBrowserContext,GoalBrowserJournal,GoalBrowserResource,GoalCsdnWriteLedger,GoalCsdnWriteRecord} from '../../contracts/goal-browser.js';
 function row(r:Record<string,unknown>):GoalBrowserResource{return {id:String(r.id),attemptId:String(r.attempt_id),daemon:String(r.daemon),endpoint:String(r.endpoint),marker:String(r.marker),targetId:r.target_id===null?null:String(r.target_id),navigationAdmitted:r.navigation_admitted===1,cleaned:r.cleaned===1};}
-export class SqliteGoalBrowserResources implements GoalBrowserJournal{
+function csdnRow(r:Record<string,unknown>):GoalCsdnWriteRecord{return {logicalKey:String(r.logical_key),capability:String(r.capability),account:String(r.account),state:r.state as GoalCsdnWriteRecord['state'],externalId:r.external_id===null?null:String(r.external_id),actionId:r.action_id===null?null:String(r.action_id),meta:r.meta===null?null:String(r.meta),at:Number(r.at)};}
+export class SqliteGoalBrowserResources implements GoalBrowserJournal,GoalCsdnWriteLedger{
   constructor(private readonly db:DatabaseSync,private readonly active:(c:GoalBrowserContext,now:number)=>boolean){
     db.exec(`CREATE TABLE IF NOT EXISTS goal_browser_resources(id TEXT PRIMARY KEY REFERENCES goal_execution_resources(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),daemon TEXT NOT NULL,endpoint TEXT NOT NULL,marker TEXT NOT NULL UNIQUE,target_id TEXT,navigation_admitted INTEGER NOT NULL DEFAULT 0,cleaned INTEGER NOT NULL DEFAULT 0,CHECK(navigation_admitted=0 OR target_id IS NOT NULL));
-      CREATE TABLE IF NOT EXISTS goal_browser_artifacts(id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),task_id TEXT NOT NULL REFERENCES goal_tasks(id),target TEXT NOT NULL,data BLOB NOT NULL,created_at INTEGER NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS goal_browser_artifacts(id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),task_id TEXT NOT NULL REFERENCES goal_tasks(id),target TEXT NOT NULL,data BLOB NOT NULL,created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS goal_csdn_writes(logical_key TEXT PRIMARY KEY,capability TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('reserved','confirmed','unknown','failed_safe')),external_id TEXT,action_id TEXT,meta TEXT,at INTEGER NOT NULL);`);
   }
   reserve(c:GoalBrowserContext,daemon:string,endpoint:string,now:number){
     this.db.exec('BEGIN IMMEDIATE');
@@ -43,4 +45,21 @@ export class SqliteGoalBrowserResources implements GoalBrowserJournal{
   }
   listArtifacts(taskId:string){return this.db.prepare('SELECT id,target,created_at,length(data) bytes FROM goal_browser_artifacts WHERE task_id=? ORDER BY rowid LIMIT 20').all(taskId).map(r=>({id:String(r.id),target:String(r.target),createdAt:Number(r.created_at),bytes:Number(r.bytes)}));}
   getArtifact(id:string){const r=this.db.prepare('SELECT data FROM goal_browser_artifacts WHERE id=?').get(id);return r?.data instanceof Uint8Array?r.data:null;}
+  findCsdnWrite(logicalKey:string):GoalCsdnWriteRecord|null{
+    const r=this.db.prepare('SELECT * FROM goal_csdn_writes WHERE logical_key=?').get(logicalKey);
+    return r?csdnRow(r):null;
+  }
+  findCsdnWriteByActionId(actionId:string):GoalCsdnWriteRecord|null{
+    const r=this.db.prepare('SELECT * FROM goal_csdn_writes WHERE action_id=? ORDER BY at DESC LIMIT 1').get(actionId);
+    return r?csdnRow(r):null;
+  }
+  countCsdnWritesSince(capability:string,account:string,sinceMs:number):number{
+    const r=this.db.prepare("SELECT count(*) n FROM goal_csdn_writes WHERE capability=? AND account=? AND at>=? AND state IN ('reserved','confirmed','unknown')").get(capability,account,sinceMs);
+    return Number(r?.n??0);
+  }
+  recordCsdnWrite(record:GoalCsdnWriteRecord):void{
+    this.db.prepare(`INSERT INTO goal_csdn_writes(logical_key,capability,account,state,external_id,action_id,meta,at) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(logical_key) DO UPDATE SET state=excluded.state,external_id=COALESCE(excluded.external_id,goal_csdn_writes.external_id),action_id=COALESCE(excluded.action_id,goal_csdn_writes.action_id),meta=COALESCE(excluded.meta,goal_csdn_writes.meta),at=excluded.at`)
+      .run(record.logicalKey,record.capability,record.account,record.state,record.externalId,record.actionId??null,record.meta??null,record.at);
+  }
 }

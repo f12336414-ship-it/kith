@@ -1,4 +1,4 @@
-import type {GoalReviewedBrowserProfile} from '../contracts/goal-browser.js';
+import type {GoalCsdnWriteProfile,GoalReviewedBrowserProfile} from '../contracts/goal-browser.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -12,7 +12,7 @@ import {SqliteGoalEventInbox} from '../adapters/storage/sqlite-goal-events-inbox
 import {GoalEventPoller} from '../runtime/goal-event-poller.js';
 import type {GoalEmailEntry} from '../adapters/email/goal-email-pool.js';
 import {SqliteGoalBrowserResources} from '../adapters/storage/sqlite-goal-browser-resources.js';
-import {GoalBrowserReader} from '../adapters/browser/goal-browser-reader.js';
+import {GoalBrowserReader} from '../adapters/browser/goal-browser-reader.js';import {GoalCsdnWriter} from '../adapters/browser/goal-csdn-writer.js';
 import {createGoalSandboxBackends} from './goal-sandbox-backend-wiring.js';
 import {SqliteGoalSandboxPolicy} from '../adapters/storage/sqlite-goal-sandbox-policy.js';
 import {createGoalSandboxModelSelection,type GoalConfiguredModel} from './goal-sandbox-model-selection.js';
@@ -69,7 +69,7 @@ interface Options{
   acpConnection?(pin:ModelPin):{baseUrl:string;key:string;proxyUrl?:string};
   blueprints?():readonly ReviewedGoalBlueprint[];
   emailPool?():readonly GoalEmailEntry[];
-  browserProfiles?():readonly GoalReviewedBrowserProfile[];
+  browserProfiles?():readonly GoalReviewedBrowserProfile[];csdnWriteProfiles?():readonly GoalCsdnWriteProfile[];
   mcpPool?():readonly GoalMcpPoolEntry[];refreshMcp?():Promise<void>;
   memory?():{identity:string;sourceId:string;client:MemoryServiceClientPort;signal?:AbortSignal}|null;
   persona?():PersonaSettings|undefined;
@@ -92,7 +92,7 @@ export function createGoalRuntimeHost(o:Options){
     const {modelConfig,auxiliaryConfig,policyBlocked}=createGoalSandboxModelSelection(o,new SqliteGoalSandboxPolicy(db,now));
     const auxActive=(id:string)=>sandbox.ownerActive({scope:'auxiliary',id});
     slots.recover(id=>sandbox.ownerReconciled({scope:'auxiliary',id}));
-    const browserJournal=new SqliteGoalBrowserResources(db,(c,n)=>port.attemptActive(c.attemptId,c.leaseToken,n)),browserReader=new GoalBrowserReader(browserJournal,now);
+    const browserJournal=new SqliteGoalBrowserResources(db,(c,n)=>port.attemptActive(c.attemptId,c.leaseToken,n)),browserReader=new GoalBrowserReader(browserJournal,now),csdnWriter=new GoalCsdnWriter(browserJournal,now);
     let cleanup:Promise<void>|undefined,mcpRefresh:Promise<void>|undefined;
     let cleanupAt=0,refreshAt=0,gatewayRevision=0;
     function sweep(){
@@ -105,7 +105,7 @@ export function createGoalRuntimeHost(o:Options){
       cleanup=Promise.allSettled([sandbox.sweep(),...browserJournal.cleanupCandidates().map(r=>browserReader.stop(r.id)),...Array.from(auxiliaryStops.values()).map(p=>p.stop())]).then(()=>{slots.recover(id=>sandbox.ownerReconciled({scope:'auxiliary',id}));}).finally(()=>{cleanup=undefined;});
     }
     const pendingProviderStops=new Map<string,()=>Promise<{confirmed:boolean;evidence:string}>>();
-    const catalog=createGoalWorkerCatalog({...o,model:modelConfig},{port,kernel,skills,pool,browserReader,now,harnessVersion}),{refresh,scoped,ensureWorker}=catalog;
+    const catalog=createGoalWorkerCatalog({...o,model:modelConfig},{port,kernel,skills,pool,browserReader,csdnWriter,now,harnessVersion}),{refresh,scoped,ensureWorker}=catalog;
     const reconcile=new GoalActionReconciler(new SqliteGoalActionReconciliation(db,(a,p,n)=>port.settleReconciliation(a,p,n)),a=>{
       if(!port.unknownActionScope(a,now()))return null;
       const worker=port.workerVersion(a.workerId,a.workerRevision);
@@ -237,7 +237,7 @@ export function createGoalRuntimeHost(o:Options){
     }});
     const chatStore=new SqliteGoalChat(db),memoryStore=new SqliteGoalMemory(db,redactSecrets),memory=new GoalMemoryBridge(memoryStore,o.memory??(()=>null),now);
     const memoryOwner=new GoalMemoryOwner(memoryStore,o.memory??(()=>null),now);
-    const knownResources=()=>[...(o.mcpPool?.()??[]).flatMap(e=>e.resources??[]),...(o.emailPool?.()??[]).flatMap(e=>[{capability:'email.read',target:e.target,label:e.label,sourceId:e.sourceId,email:e.email},...(e.manifest.tools.some(t=>t.provides.includes('email.send'))?[{capability:'email.send',target:e.sourceId+':to:<exact-recipient>',label:e.label,email:e.email}]:[])]),...(o.browserProfiles?.()??[]).flatMap(b=>['browser.read','browser.screenshot'].map(capability=>({capability,target:b.origin,label:b.name})))];
+    const knownResources=()=>[...(o.mcpPool?.()??[]).flatMap(e=>e.resources??[]),...(o.emailPool?.()??[]).flatMap(e=>[{capability:'email.read',target:e.target,label:e.label,sourceId:e.sourceId,email:e.email},...(e.manifest.tools.some(t=>t.provides.includes('email.send'))?[{capability:'email.send',target:e.sourceId+':to:<exact-recipient>',label:e.label,email:e.email}]:[])]),...(o.browserProfiles?.()??[]).flatMap(b=>['browser.read','browser.screenshot'].map(capability=>({capability,target:b.origin,label:b.name}))),...(o.csdnWriteProfiles?.()??[]).flatMap(p=>['csdn.save_draft','csdn.publish','csdn.reply_comment'].map(capability=>({capability,target:'csdn:'+p.account,label:'CSDN · '+p.account})))];
     const knownCapabilities=()=>[...new Set(catalog.current().flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))];
     const legacyHistory=new SqliteGoalLegacyHistory(db,redactSecrets),legacyReview=new GoalLegacyReview({goal:id=>port.getGoal(id),legacy:id=>legacyHistory.goal(id),open:()=>openAux('main'),capabilities:knownCapabilities,resources:knownResources,revise:(g,r)=>kernel.reviseGoal(g,r),sanitize:redactSecrets,now});
     const chat=new GoalMainChat({chat:chatStore,knownResources,installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),port,model:()=>openAux('main'),canModel:mainAvailable,createGoal:g=>kernel.createGoal(g),
