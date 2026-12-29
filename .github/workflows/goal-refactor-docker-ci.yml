@@ -44,3 +44,24 @@ jobs:
           set -o pipefail
           IMAGE=$(node scripts/build-goal-native-codex-image.mjs | tail -n 1)
           node scripts/setup-goal-native-codex.mjs --selftest "$IMAGE"
+  official-opencode-free-acp-smoke:
+    # Explicitly opt in once; ordinary pushes never call a live provider.
+    # Separate from regression and native credential gate; no user account, API key, or repo mount.
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[free-acp-smoke]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Build Kith and pinned reviewed OpenCode
+        run: npm ci --ignore-scripts && npm run build
+      - name: One synthetic official free-model ACP session through network-none and exact egress
+        run: |
+          set -o pipefail
+          IMAGE=$(node scripts/build-goal-acp-image.mjs | tail -n 1)
+          KITH_GOAL_OPENCODE_IMAGE="$IMAGE" node scripts/verify-opencode-free-acp.mjs
