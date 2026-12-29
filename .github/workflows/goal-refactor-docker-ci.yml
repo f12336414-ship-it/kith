@@ -37,7 +37,7 @@ jobs:
       - name: Build pinned memory fixture service
         run: |
           git clone https://github.com/f12336414-ship-it/kith-memory-service.git ../kith-memory-service
-          git -C ../kith-memory-service checkout 20208e5fb64101fe8b7a5f59972280e7fe2db075
+          git -C ../kith-memory-service checkout fd789d6056bec74d2c408fcff5f38fa3547aee1d
           cd ../kith-memory-service
           npm ci --ignore-scripts
           npm run build
