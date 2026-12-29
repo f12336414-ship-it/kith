@@ -29,8 +29,10 @@ function syntheticAnswer(text){
   if(text.includes('You are Kith Main'))return JSON.stringify({kind:'reply',text:'Synthetic Main reply'});
   return 'synthetic verified proof 42';
 }
+const fixturePolicy={providerId:'fixture-reviewed',adapterRevision:sha('c'),requiredMode:'fixture-restricted',gatewayEncodings:['mcp_single_underscore']};
+const nativeKind=kind=>kind==='native-codex'||kind==='native-acp';
 function backend(ref,kind,state){
-  const desc={ref,isolation:'container',location:'owner-local',executionKinds:[kind],features};
+  const desc={ref,isolation:'container',location:'owner-local',executionKinds:[kind],features,...(kind==='native-acp'?{nativePolicy:fixturePolicy}:{})};
   const proof={instanceId:ref.backendId+'-instance',proofRevision:ref.profileId};
   const ownerKey=o=>o.scope+':'+o.id;
   return {id:ref.backendId,describe:r=>r.profileId===ref.profileId&&state.configured?desc:null,
@@ -48,7 +50,7 @@ function backend(ref,kind,state){
         state.opens.push({scope:o.scope,id:o.id,ref:{...r}});
         state.active.add(ownerKey(o));
         if(o.scope==='attempt'&&state.loseWorkerOpen)throw Error('synthetic resource started but launch acknowledgement lost');
-        const enc=new TextEncoder(),dec=new TextDecoder(),requiredMode='permission-profile:kith_native',sessionId='fixture:'+o.id;
+        const enc=new TextEncoder(),dec=new TextDecoder(),requiredMode=kind==='native-acp'?fixturePolicy.requiredMode:'permission-profile:kith_native',sessionId='fixture:'+o.id;
         let output,buffer='',closed=false;
         const readable=new ReadableStream({start(c){output=c;}});
         const send=m=>output.enqueue(enc.encode(JSON.stringify(m)+'\n'));
@@ -61,7 +63,7 @@ function backend(ref,kind,state){
             if(m.method==='initialize')result={protocolVersion:1,agentCapabilities:{}};
             else if(m.method==='session/new'){
               result={sessionId,configOptions:[{id:'model',name:'Model',category:'model',type:'select',currentValue:pin.model,options:[{value:pin.model,name:pin.model}]}]};
-              if(kind==='native-codex')result.configOptions.push({id:'mode',name:'Mode',category:'mode',type:'select',currentValue:requiredMode,options:[{value:requiredMode,name:requiredMode}]});
+              if(nativeKind(kind))result.configOptions.push({id:'mode',name:'Mode',category:'mode',type:'select',currentValue:requiredMode,options:[{value:requiredMode,name:requiredMode}]});
             }else if(m.method==='session/prompt'){
               assert.ok(services.active());
               const text=m.params.prompt.filter(p=>p.type==='text').map(p=>p.text).join('\n');
@@ -73,7 +75,7 @@ function backend(ref,kind,state){
           }
         }});
         const stop=async()=>{if(!closed){closed=true;state.active.delete(ownerKey(o));state.stops++;try{output.close();}catch{}}};
-        return {readable,writable,exited:new Promise(()=>{}),cwd:'/work',mcpServers:[],authMethod:'',...(kind==='native-codex'?{requiredMode}:{}),diagnostic:()=>'',stop,
+        return {readable,writable,exited:new Promise(()=>{}),cwd:'/work',mcpServers:[],authMethod:'',...(nativeKind(kind)?{requiredMode}:{}),diagnostic:()=>'',stop,
           sandboxAttestation:{descriptor:desc,availability:{state:'ready',stage:'enforced',reason:'synthetic enforcement',...proof}}};
       }};
     },
@@ -105,7 +107,7 @@ function fixture(t,kind='acp-api',opts={}){
   const summary=()=>JSON.stringify({errors:state.errors,apiCalls:state.apiCalls,runs:runtime.port.listRuns(10),blocked:runtime.store.blockedPlans(10),prompts:a.prompts.map(p=>p.text.slice(0,90)),opens:a.opens});
   return {runtime,state,a,b,workspace,readRoutes,summary};
 }
-for(const kind of ['acp-api','native-codex'])test('real host routes '+kind+' Main, planner, Worker and verifier through the exact selected backend', {timeout:15000},async t=>{
+for(const kind of ['acp-api','native-codex','native-acp'])test('real host routes '+kind+' Main, planner, Worker and verifier through the exact selected backend', {timeout:15000},async t=>{
   const f=fixture(t,kind),h=f.runtime;
   h.kernel.createGoal(goal('g'));assert.ok(h.port.enqueue('g','manual','manual',Date.now()));
   h.start();
@@ -117,7 +119,7 @@ for(const kind of ['acp-api','native-codex'])test('real host routes '+kind+' Mai
   const run=h.port.listRuns(5)[0],task=h.port.listTasks(run.id)[0],attempt=h.port.attempts(task.id)[0];
   assert.ok(attempt.stopEvidence);
   const worker=h.port.workerVersion(attempt.workerId,attempt.workerRevision);
-  assert.deepEqual(worker.sandboxProfile,refA);
+  assert.deepEqual(worker.sandboxProfile,refA);assert.equal(worker.executionKind,kind);
   assert.equal(f.a.opens.filter(o=>o.scope==='attempt').length,1);
   assert.ok(f.a.opens.filter(o=>o.scope==='auxiliary').length>=4,'Main, planner and both verifiers are actual ACP auxiliary owners');
   assert.equal(f.a.active.size,0);

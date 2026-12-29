@@ -28,6 +28,8 @@ test('Native registry preserves exact Codex launch identity and never qualifies 
   assert.equal(known.connectionStatus(codex).adapter,'configured');
   assert.equal(known.connectionStatus(codex).login,'unknown');
   assert.equal(known.connectionStatus(agy).adapter,'qualification_required');
+  assert.equal(known.connectionStatus(agy).protocolPreflight.state,'historical_initialize_passed');
+  assert.equal(known.connectionStatus(agy).protocolPreflight.sessionNew,'authentication_required');
   assert.equal(known.connectionStatus(agy).model,'history_only');
   assert.equal(known.connectionStatus(agy).binding,'retained');
   assert.equal(known.profile(agy),null);

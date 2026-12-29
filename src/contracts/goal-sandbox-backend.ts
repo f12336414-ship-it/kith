@@ -1,5 +1,5 @@
 import type {AcpProcessTransport,AcpTransportFactory} from './acp-transport.js';
-import type {GoalExecutionKind} from './goal-native-provider.js';
+import type {GoalExecutionKind,GoalNativeProtocolPolicy} from './goal-native-provider.js';
 import type {AgentSessionOptions} from './ports.js';
 
 /** The only launch selection runtime can carry: an immutable host-reviewed profile identity. */
@@ -9,6 +9,8 @@ export type GoalSandboxFeature='filesystem-isolation'|'network-egress-control'|'
 export interface GoalSandboxDescriptor{
   ref:GoalSandboxProfileRef;isolation:'host-process'|'container';location:'owner-local'|'independent'|'host-api';
   executionKinds:readonly GoalExecutionKind[];features:readonly GoalSandboxFeature[];
+  /** Required for native-acp, absent in legacy profiles. Included in the exact attestation. */
+  nativePolicy?:GoalNativeProtocolPolicy;
 }
 export interface GoalSandboxAvailability{
   state:'unavailable'|'unverified'|'ready';reason:string;stage:'preflight'|'enforced';instanceId:string|null;proofRevision:string|null;

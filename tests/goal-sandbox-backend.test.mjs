@@ -88,8 +88,8 @@ test('unready or inconsistent selected backend cannot substitute a transport or 
   await assert.rejects(router.transport(ref,o,services).open(options(o)),/enforcement unverified/);
   assert.equal(state.stops,1);assert.equal(journal.get(o).state,'stopped');assert.equal(router.placement(o).enforcementVerified,false);
 });
-function docker(t,profile={kind:'acp-api',imageId:hash('a')}){
-  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+function docker(t,profile={kind:'acp-api',imageId:hash('a')},dbFile=':memory:'){
+  const db=new DatabaseSync(dbFile);t.after(()=>{try{db.close();}catch{}});
   const port=new SqliteGoalKernel(db,reduceGoalTask),kernel=new GoalKernel(port);
   new SqliteGoalResources(db);
   const worker=new SqliteGoalAcpResources(db,(a,n)=>port.attemptActive(a.id,a.leaseToken,n)),auxiliary=new SqliteGoalAuxAcpResources(db);
@@ -102,10 +102,10 @@ function docker(t,profile={kind:'acp-api',imageId:hash('a')}){
   const container=hash('b');
   const cli={daemon:async()=>s.daemon,checkImage:async()=>{if(!s.imageOK)throw Error('image not available');},checkAuthVolume:async()=>{if(!s.volumeOK)throw Error('credential binding unavailable');},
     create:async(_name,_id,_image,_owner,volume)=>{s.lastVolume=volume;s.exists=true;s.created++;if(s.swapOnCreate)s.daemon='daemon-B';return container;},
-    find:async()=>s.exists?container:null,owned:async()=>s.owned,absent:async()=>!s.exists,
+    find:async()=>s.exists?container:null,owned:async(_id,_resource,_attempt,_image,_name,volume)=>{s.ownedVolume=volume;return s.owned;},absent:async()=>!s.exists,
     command:async()=>{s.exists=false;s.removed++;},attach:(_id,stop)=>{s.attached++;return raw(stop);}};
   const backend=new GoalDockerSandboxBackend({profiles:()=>s.profiles,worker,auxiliary,now:()=>3,cli}),journal=new SqliteGoalSandboxRoutes(db),router=new GoalSandboxBackends([backend],journal);
-  return {db,port,worker,auxiliary,router,backend,journal,o,s,profile,ref:dockerSandboxProfileRef(profile)};
+  return {db,port,worker,auxiliary,router,backend,journal,o,s,cli,profile,ref:dockerSandboxProfileRef(profile)};
 }
 test('Docker trusted immutable profile is selected only after current checks and exact container ownership; never exposes raw image/volume',async t=>{
   const f=docker(t),d=f.backend.describe(f.ref);
@@ -206,4 +206,70 @@ test('recovery never applies a persisted placement from one daemon to an inconsi
   assert.equal(stop.confirmed,false);assert.equal(f.s.removed,0);assert.equal(f.worker.activeForAttempt(f.o.id),true);
   assert.deepEqual(f.router.placement(f.o).placement,p);
   assert.equal(f.router.placement(f.o).enforcementVerified,false);
+});
+
+
+const genericPolicy={providerId:'fixture-reviewed',adapterRevision:hash('e'),requiredMode:'fixture-mode',gatewayEncodings:['mcp_single_underscore']};
+const genericVolume={name:'kith-native-auth-'+'d'.repeat(32),profile:hash('d'),providerId:genericPolicy.providerId,mountTarget:'/home/kith/native-auth'};
+const genericNative={kind:'native-acp',config:{imageId:hash('c'),volume:genericVolume,policy:genericPolicy,hosts:['api.example.com']}};
+const legacyNative={kind:'native-codex',config:{imageId:hash('c'),volume:{name:'kith-native-auth-'+'d'.repeat(32),profile:hash('d')},requiredMode:'permission-profile:kith_native',hosts:['auth.openai.com']}};
+test('native credential volume exclusivity crosses worker and auxiliary journals, retains dirty tombstone and rejects invalid mount',async t=>{
+  const f=docker(t,genericNative),pin={connectionId:'other-connection',version:1,model:'fixture',source:'worker'};
+  assert.ok(f.port.syncModelCapacity(2,[{connectionId:pin.connectionId,connectionVersion:1,capacity:1}]));
+  const slots=new SqliteGoalModelSlots(f.db),id=slots.reserve(pin,'main',2);
+  assert.ok(id);
+  const aux={scope:'auxiliary',id,taskId:'aux:'+id,leaseToken:id};
+  const v=genericVolume;
+  const worker=f.worker.reserve(f.o,'daemon-A',hash('c'),3,v);
+  assert.ok(worker);
+  assert.equal(f.auxiliary.reserve(aux,'daemon-A',hash('c'),3,v),null);
+  assert.equal(f.auxiliary.reserve(aux,'daemon-A',hash('c'),3,legacyNative.config.volume),null,'same durable volume name across old and new identities');
+  assert.ok(f.worker.markStopped(worker.id,'start-never-admitted',false));
+  assert.equal(f.auxiliary.reserve(aux,'daemon-A',hash('c'),3,v),null,'dirty tombstone keeps the credential lock');
+  assert.ok(f.worker.markStopped(worker.id,'physical absence',true));
+  assert.equal(f.auxiliary.reserve(aux,'daemon-A',hash('c'),3,{...v,mountTarget:'/etc'}),null);
+  const a=f.auxiliary.reserve(aux,'daemon-A',hash('c'),3,v);
+  assert.ok(a);
+  assert.equal(f.worker.reserve(f.o,'daemon-A',hash('c'),3,v),null);
+  assert.ok(f.auxiliary.markStopped(a.id,'verified absence',true));
+  const resumed=f.worker.reserve(f.o,'daemon-A',hash('c'),3,v);
+  assert.ok(resumed);assert.deepEqual(resumed.authVolume,v);
+});
+test('reviewed generic Docker profile supplies exact mode and policy and the durable mount, never inner readiness from preflight',async t=>{
+  const f=docker(t,genericNative);
+  const d=f.router.describe(f.ref);
+  assert.deepEqual(d.nativePolicy,genericPolicy);
+  assert.deepEqual(d.executionKinds,['native-acp']);
+  assert.equal(d.features.includes('native-inner-isolation'),false);
+  const transport=await f.router.transport(f.ref,f.o,services).open(options(f.o));
+  assert.deepEqual(transport.sandboxAttestation.descriptor.nativePolicy,genericPolicy);
+  assert.equal(transport.requiredMode,genericPolicy.requiredMode);
+  assert.deepEqual(f.worker.outstanding()[0].authVolume,genericVolume);
+  await transport.stop();assert.equal(f.worker.outstanding().length,0);
+});
+test('old and generic native journals recover exact persisted volume after real SQLite reopen without current profile',async t=>{
+  for(const profile of [legacyNative,genericNative]){
+    const dir=fs.mkdtempSync(path.join(tmpdir(),'goal-native-volume-reopen-'));
+    const file=path.join(dir,'db.sqlite'),f=docker(t,profile,file);
+    const a=await f.router.availability(f.ref),proof={instanceId:a.instanceId,proofRevision:a.proofRevision};
+    assert.ok(f.journal.pin(f.o,f.ref,proof));
+    const r=f.worker.reserve(f.o,'daemon-A',profile.config.imageId,3,profile.config.volume);
+    assert.ok(r);assert.ok(f.worker.bind(r.id,hash('b')));assert.ok(f.worker.admitStart(r.id,f.o,3));
+    assert.ok(f.journal.markEnforced(f.o,f.ref,proof));
+    f.s.exists=true;f.db.close();
+    const db=new DatabaseSync(file);
+    try{
+      const worker=new SqliteGoalAcpResources(db,()=>false),auxiliary=new SqliteGoalAuxAcpResources(db);
+      const journal=new SqliteGoalSandboxRoutes(db),backend=new GoalDockerSandboxBackend({profiles:()=>[],worker,auxiliary,cli:f.cli});
+      const router=new GoalSandboxBackends([backend],journal);
+      assert.equal(router.describe(f.ref),null);
+      assert.deepEqual(worker.outstanding()[0].authVolume,profile.config.volume);
+      f.s.owned=false;assert.equal((await router.recoverOwner(f.o)).confirmed,false);
+      assert.equal(worker.activeForAttempt(f.o.id),true);assert.equal(journal.get(f.o).state,'active');
+      f.s.owned=true;assert.equal((await router.recoverOwner(f.o)).confirmed,true);
+      assert.deepEqual(f.s.ownedVolume,profile.config.volume);
+      assert.deepEqual(journal.get(f.o).placement,proof);assert.deepEqual(journal.get(f.o).ref,f.ref);
+      assert.equal(journal.get(f.o).state,'stopped');assert.equal(worker.outstanding().length,0);
+    }finally{db.close();fs.rmSync(dir,{recursive:true,force:true});}
+  }
 });

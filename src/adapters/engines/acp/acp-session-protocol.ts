@@ -2,13 +2,15 @@ import type * as acp from '@agentclientprotocol/sdk';
 import type {ChatAttachmentInput} from '../../../contracts/types.js';
 import {NATIVE_PROVIDER_BLOCKERS,type NativeProviderBlocker} from '../../../contracts/goal-provider-health.js';
 
+export class AcpRequiredModeError extends Error{}
+
 /** The managed sandbox mode is a precondition, not a preference. Never pick one side of contradictory evidence. */
 export function assertRequiredMode(required:string|undefined, options?:readonly acp.SessionConfigOption[]|null, legacy?:string){
   if(!required)return;
   const modes=(options??[]).filter(o=>o.category==='mode');
   if((!modes.length&&legacy===undefined)||modes.length>1||
      modes.some(o=>o.type!=='select'||o.currentValue!==required)||(legacy!==undefined&&legacy!==required))
-    throw Error('ACP required sandbox permission mode unverified');
+    throw new AcpRequiredModeError('ACP required sandbox permission mode unverified');
 }
 
 // Closed worker failure contract: callers must never surface raw process stderr.

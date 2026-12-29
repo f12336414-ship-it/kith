@@ -1,3 +1,4 @@
+import {isGoalExecutionKind} from '../../contracts/goal-native-provider.js';
 import type {CapabilityCatalogSnapshot,GoalWorkerRegistration,WorkerBindingSpec,WorkerCapabilitySet} from '../../contracts/goal-capability-types.js';
 const validCap=/^[a-z][a-z0-9_.-]{0,127}$/;
 export function materializeWorkerCapabilities(bindings:WorkerBindingSpec,skills:CapabilityCatalogSnapshot['skills'],mcp:CapabilityCatalogSnapshot['mcp']):WorkerCapabilitySet{
@@ -23,9 +24,10 @@ export function validateWorker(w:GoalWorkerRegistration){
   if(!w.id.trim()||w.id.length>256||!w.revision.trim()||w.revision.length>256||!Number.isSafeInteger(w.maxConcurrency)||w.maxConcurrency<1||w.maxConcurrency>7||typeof w.readOnly!=='boolean'||w.capabilities.available.some(c=>typeof c!=='string'||!validCap.test(c)))throw Error('Invalid Worker registration');
   if(w.lifecycle==='permanent'?(w.runId!==null||w.expiresAt!==null):w.lifecycle!=='temporary'||!w.runId||!Number.isSafeInteger(w.expiresAt)||w.expiresAt!<=0)throw Error('Invalid Worker lifetime');
   if(w.configFingerprint!==undefined&&!/^[a-f0-9]{64}$/.test(w.configFingerprint))throw Error('Invalid Worker configuration fingerprint');
-  if(w.executionKind!==undefined&&!['api','acp-api','native-codex'].includes(w.executionKind))throw Error('Invalid Worker execution kind');
+  if(w.executionKind!==undefined&&!isGoalExecutionKind(w.executionKind))throw Error('Invalid Worker execution kind');
   if(w.sandboxProfile!==undefined&&(!w.sandboxProfile||!/^[a-z][a-z0-9_.-]{0,63}$/.test(w.sandboxProfile.backendId)||!/^[a-f0-9]{64}$/.test(w.sandboxProfile.profileId)))throw Error('Invalid sandbox profile identity');
   if(w.sandboxRequirement!==undefined&&!['local_isolated','isolated_environment'].includes(w.sandboxRequirement)||!!w.sandboxRequirement!==!!w.sandboxProfile||w.sandboxProfile&&w.executionKind==='api')throw Error('Invalid sandbox placement requirement');
+  if(w.executionKind==='native-acp'&&(!w.modelPin||!w.sandboxProfile||!w.sandboxRequirement))throw Error('Generic native ACP requires an exact sandbox profile');
   if(w.executionImageId!==undefined&&!/^[a-f0-9]{64}$/.test(w.executionImageId))throw Error('Invalid execution image identity');
   if(w.modelPin&&(!w.modelPin.connectionId.trim()||!w.modelPin.model.trim()||!Number.isSafeInteger(w.modelPin.version)||w.modelPin.version<1))throw Error('Invalid model pin');
 }

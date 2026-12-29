@@ -1,29 +1,35 @@
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
-import type {GoalAcpResource,GoalAcpResourceJournal} from '../../contracts/goal-acp-sandbox.js';
-import type {GoalNativeProviderConfig} from '../../contracts/goal-native-provider.js';
+import {nativeAuthMountTarget,type GoalAcpResource,type GoalAcpResourceJournal} from '../../contracts/goal-acp-sandbox.js';
+import {canonicalNativeProtocolPolicy,LEGACY_NATIVE_CODEX_MODE,type GoalNativeLaunchProfile} from '../../contracts/goal-native-provider.js';
 import type {GoalSandboxAvailability,GoalSandboxBackend,GoalSandboxDescriptor,GoalSandboxOwner,GoalSandboxOwnerRef,GoalSandboxOwnerRoute,GoalSandboxPlacementProof,GoalSandboxProfileRef,GoalSandboxServices,GoalSandboxStopProof,GoalSandboxTransportFactory} from '../../contracts/goal-sandbox-backend.js';
 import {GoalAcpDockerCli} from './goal-acp-docker-cli.js';
 import {GoalAcpDockerSandbox} from './goal-acp-docker-sandbox.js';
 import {GoalNativeEgress} from './goal-native-egress.js';
 
-export type DockerSandboxProfile={kind:'acp-api';imageId:string}|{kind:'native-codex';config:GoalNativeProviderConfig};
+export type DockerSandboxProfile={kind:'acp-api';imageId:string}|GoalNativeLaunchProfile;
 type WorkerJournal=GoalAcpResourceJournal&{activeForAttempt(id:string):boolean;cleanupCandidates():readonly GoalAcpResource[]};
 type AuxJournal=GoalAcpResourceJournal&{activeForSlot(id:string):boolean;recoverable():readonly GoalAcpResource[]};
 const backend='docker';
 const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const sha=/^[a-f0-9]{64}$/;
-const implementation=digest(['goal-docker-backend-v1',...['./goal-docker-sandbox-backend.js','./goal-acp-docker-cli.js','./goal-acp-docker-sandbox.js','./goal-acp-host-relay.js','./goal-acp-host-tunnels.js','./goal-acp-relay-frame.js','./goal-native-egress.js','./goal-native-proxy-dial.js'].map(name=>createHash('sha256').update(readFileSync(new URL(name,import.meta.url))).digest('hex'))]);
+const implementation=digest(['goal-docker-backend-v1',...['./goal-docker-sandbox-backend.js','./goal-acp-docker-cli.js','./goal-acp-docker-sandbox.js','./goal-acp-host-relay.js','./goal-acp-host-tunnels.js','./goal-acp-relay-frame.js','./goal-native-egress.js','./goal-native-proxy-dial.js','../../contracts/goal-acp-sandbox.js','../../contracts/goal-native-provider.js','../engines/acp/goal-native-acp-provider.js','../engines/acp/acp-engine.js','../engines/acp/acp-session-protocol.js','../engines/acp/acp-tool-call.js'].map(name=>createHash('sha256').update(readFileSync(new URL(name,import.meta.url))).digest('hex'))]);
 function canonical(p:DockerSandboxProfile):DockerSandboxProfile{
   if(p?.kind==='acp-api'&&sha.test(p.imageId))return {kind:p.kind,imageId:p.imageId};
-  if(p?.kind!=='native-codex')throw Error('Invalid reviewed Docker profile');
-  const c=p.config;
-  if(!c||!sha.test(c.imageId)||!c.volume||!/^kith-native-auth-[a-f0-9]{32}$/.test(c.volume.name)||!sha.test(c.volume.profile)||c.requiredMode!=='permission-profile:kith_native'||
+  if(p?.kind!=='native-codex'&&p?.kind!=='native-acp')throw Error('Invalid reviewed Docker profile');
+  const c=p.config,mount=nativeAuthMountTarget(c?.volume);
+  if(!c||!sha.test(c.imageId)||!mount||
     !Array.isArray(c.hosts)||!c.hosts.length||c.hosts.length>32||new Set(c.hosts).size!==c.hosts.length||c.proxyUrl!==undefined&&(typeof c.proxyUrl!=='string'||c.proxyUrl.length>2048))throw Error('Invalid reviewed native Docker profile');
-  const config={imageId:c.imageId,volume:{name:c.volume.name,profile:c.volume.profile},requiredMode:c.requiredMode,hosts:[...c.hosts].sort(),proxyUrl:c.proxyUrl};
+  const hosts=[...c.hosts].sort();
   // Validates the exact host allowlist without making a network request.
-  new GoalNativeEgress(config.hosts,undefined,undefined,config.proxyUrl);
-  return {kind:p.kind,config};
+  new GoalNativeEgress(hosts,undefined,undefined,c.proxyUrl);
+  if(p.kind==='native-codex'){
+    if(mount!=='/home/kith/codex'||p.config.requiredMode!==LEGACY_NATIVE_CODEX_MODE)throw Error('Invalid legacy native Docker profile');
+    return {kind:p.kind,config:{imageId:c.imageId,volume:{name:c.volume.name,profile:c.volume.profile},requiredMode:p.config.requiredMode,hosts,proxyUrl:c.proxyUrl}};
+  }
+  const policy=canonicalNativeProtocolPolicy(p.config.policy),v=p.config.volume;
+  if(!policy||mount!=='/home/kith/native-auth'||v.providerId!==policy.providerId)throw Error('Invalid reviewed native ACP policy or credential mount');
+  return {kind:p.kind,config:{imageId:c.imageId,volume:{name:v.name,profile:v.profile,providerId:v.providerId,mountTarget:v.mountTarget},policy,hosts,proxyUrl:c.proxyUrl}};
 }
 /** Exact trusted launch policy identity. No launch parameters or secret material enter the generic ref. */
 export function dockerSandboxProfileRef(profile:DockerSandboxProfile):GoalSandboxProfileRef{
@@ -64,7 +70,7 @@ export class GoalDockerSandboxBackend implements GoalSandboxBackend{
   describe(ref:GoalSandboxProfileRef):GoalSandboxDescriptor|null{
     const p=this.profile(ref);
     if(!p)return null;
-    return {ref:{...ref},isolation:'container',location:'owner-local',executionKinds:[p.kind],
+    return {ref:{...ref},isolation:'container',location:'owner-local',executionKinds:[p.kind],...(p.kind==='native-acp'?{nativePolicy:p.config.policy}:{}),
       features:['filesystem-isolation','network-egress-control','process-isolation','credential-isolation','managed-gateway','verified-stop-recovery']};
   }
   private async preflight(ref:GoalSandboxProfileRef){
@@ -72,8 +78,8 @@ export class GoalDockerSandboxBackend implements GoalSandboxBackend{
     if(!p)return null;
     const cli=this.cli,daemon=await cli.daemon();
     if(typeof daemon!=='string'||!daemon||daemon.length>128||/[\r\n]/.test(daemon))return null;
-    await cli.checkImage(p.kind==='native-codex'?p.config.imageId:p.imageId);
-    if(p.kind==='native-codex')await cli.checkAuthVolume(p.config.volume);
+    await cli.checkImage(p.kind==='acp-api'?p.imageId:p.config.imageId);
+    if(p.kind!=='acp-api')await cli.checkAuthVolume(p.config.volume);
     if(await cli.daemon()!==daemon||!this.profile(ref))return null;
     return {p,daemon,proof:placement(ref,daemon)};
   }
@@ -96,9 +102,10 @@ export class GoalDockerSandboxBackend implements GoalSandboxBackend{
       const active=()=>services.active()&&!!this.profile(pinned);
       const sandbox=new GoalAcpDockerSandbox(journal,fencedCli(this.cli,checked.daemon,active),this.now);
       // The existing Docker sandbox guarantees verified image, exact container ownership, journaled start, and stopped proof.
-      const native=p.kind==='native-codex'?p.config:null,egress=native?new GoalNativeEgress(native.hosts,undefined,undefined,native.proxyUrl):null;
+      const native=p.kind==='acp-api'?null:p.config,egress=native?new GoalNativeEgress(native.hosts,undefined,undefined,native.proxyUrl):null;
       const relay={...services,active,...(egress?{tunnel:(h:string,n:number,s:AbortSignal)=>egress.open(h,n,s)}:{})};
-      const factory=sandbox.factory(o,p.kind==='acp-api'?p.imageId:p.config.imageId,relay,true,native?{volume:native.volume,requiredMode:native.requiredMode}:undefined);
+      const policy=p.kind==='acp-api'?undefined:{volume:p.config.volume,requiredMode:p.kind==='native-acp'?p.config.policy.requiredMode:p.config.requiredMode};
+      const factory=sandbox.factory(o,p.kind==='acp-api'?p.imageId:p.config.imageId,relay,true,policy);
       if(!active())throw Error('Docker execution profile revoked');
       const transport=await factory.open(options);
       if(!active()){

@@ -1,3 +1,5 @@
+import {NativeProviderUnavailableError} from '../../../contracts/goal-provider-health.js';
+import {canonicalNativeProtocolPolicy,LEGACY_NATIVE_CODEX_MODE,LEGACY_NATIVE_GATEWAY_ENCODINGS,nativeGatewayToolName,type GoalNativeProtocolPolicy} from '../../../contracts/goal-native-provider.js';
 import type {ModelPin} from '../../../contracts/model-types.js';
 import type {GoalModelTool,GoalProviderSession,GoalModelResult} from '../../../contracts/goal-execution-provider.js';
 import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
@@ -15,7 +17,7 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
   private closed=false;
   private readonly abort=new AbortController();
   private stopWork?:Promise<{confirmed:boolean;evidence:string}>;
-  constructor(readonly pin:ModelPin,private readonly taskId:string,private readonly factory:(services:Services)=>AcpTransportFactory,private readonly live:()=>boolean){}
+  constructor(readonly pin:ModelPin,private readonly taskId:string,private readonly factory:(services:Services)=>AcpTransportFactory,private readonly live:()=>boolean,private readonly policy?:GoalNativeProtocolPolicy){}
   prompt(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal){
     if(this.closed||this.running||!this.live())throw Error('Native ACP scope inactive');
     this.running=this.run(text,tools,limits,AbortSignal.any([signal,this.abort.signal]));
@@ -27,12 +29,25 @@ export class GoalNativeAcpProvider implements GoalProviderSession{
     const managed=tools.map(t=>({...t,invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{calls++;return t.invoke(args,s);}}));
     const mcp=new GoalAcpMcpService(managed,promptActive,limits.toolCalls);
     this.mcp=mcp;
-    const transport=this.factory({active,model:async()=>{throw Error('Native provider cannot use API substitution');},mcp:(body,s)=>mcp.handle(body,s)});
+    const policy=this.policy===undefined?null:canonicalNativeProtocolPolicy(this.policy);
+    if(this.policy!==undefined&&!policy)throw new NativeProviderUnavailableError('inner_permission_configuration_rejected');
+    const requiredMode=policy?.requiredMode??LEGACY_NATIVE_CODEX_MODE,encodings=policy?.gatewayEncodings??LEGACY_NATIVE_GATEWAY_ENCODINGS;
+    const source=this.factory({active,model:async()=>{throw Error('Native provider cannot use API substitution');},mcp:(body,s)=>mcp.handle(body,s)});
+    const transport:AcpTransportFactory={open:async options=>{
+      const child=await source.open(options);
+      // Authentication setup is an explicit owner-only operation, never a business prompt side effect.
+      if(child.requiredMode!==requiredMode||child.authMethod!==''||child.mcpServers.length>1||
+        child.mcpServers.some(server=>!('type' in server)||server.type!=='http'||server.name!=='kith_goal_gateway')){
+        await child.stop();
+        throw new NativeProviderUnavailableError('inner_permission_configuration_rejected');
+      }
+      return child;
+    }};
     const engine=new AcpEngine({preset:'custom',model:this.pin.model},undefined,undefined,45000,undefined,undefined,transport);
     this.engine=engine;
     const session=await engine.createSession({lane:'task',taskId:this.taskId,cwd:'/work',mcpServers:[],signal,isExecutionActive:active,
       onPermission:async req=>{
-        const option=req.options.find(o=>o.kind==='allow_once'),permitted=tools.some(t=>req.toolName==='kith_goal_gateway_'+t.name||req.toolName==='mcp__kith_goal_gateway__'+t.name);
+        const option=req.options.find(o=>o.kind==='allow_once'),permitted=req.toolName!==req.toolCallId&&tools.some(t=>encodings.some(e=>req.toolName===nativeGatewayToolName(e,t.name)));
         return promptActive()&&permitted&&option?{outcome:'selected',optionId:option.optionId}:{outcome:'cancelled',reason:'Only the verified Goal gateway is allowed'};
       }});
     prompting=true;

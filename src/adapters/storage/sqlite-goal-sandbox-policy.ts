@@ -1,3 +1,4 @@
+import {isNativeExecutionKind} from '../../contracts/goal-native-provider.js';
 import type {DatabaseSync} from 'node:sqlite';
 import type {GoalSandboxRequirement} from '../../contracts/goal-sandbox-backend.js';
 
@@ -21,13 +22,18 @@ function readRequirement(value:unknown,worker:boolean):Minimum|null{
   try{
     const r=JSON.parse(String(value)) as Record<string,unknown>;
     if(!r||typeof r!=='object'||Array.isArray(r))return 'conflict';
+    if(worker&&r.executionKind==='native-acp'){
+      const profile=r.sandboxProfile as {backendId?:unknown;profileId?:unknown}|undefined;
+      if(!profile||typeof profile.backendId!=='string'||!/^[a-z][a-z0-9_.-]{0,63}$/.test(profile.backendId)||typeof profile.profileId!=='string'||!/^[a-f0-9]{64}$/.test(profile.profileId)||
+        !isRequirement(r.sandboxRequirement)||r.sandboxRequirement==='controlled_api')return 'conflict';
+    }
     if(r.sandboxRequirement!==undefined){
       if(!isRequirement(r.sandboxRequirement))return 'conflict';
-      if(worker&&r.sandboxRequirement==='controlled_api'&&(r.executionImageId||r.sandboxProfile||r.executionKind==='acp-api'||r.executionKind==='native-codex'))return 'conflict';
+      if(worker&&r.sandboxRequirement==='controlled_api'&&(r.executionImageId||r.sandboxProfile||r.executionKind==='acp-api'||isNativeExecutionKind(r.executionKind)))return 'conflict';
       return r.sandboxRequirement;
     }
     // Older Goal Workers did not store a requirement but did pin the Docker execution kind/image.
-    if(worker&&(r.executionKind==='acp-api'||r.executionKind==='native-codex'||typeof r.executionImageId==='string'&&!!r.executionImageId))
+    if(worker&&(r.executionKind==='acp-api'||isNativeExecutionKind(r.executionKind)||typeof r.executionImageId==='string'&&!!r.executionImageId))
       return r.sandboxProfile&&typeof r.sandboxProfile==='object'&&(r.sandboxProfile as {backendId?:string}).backendId!=='docker'?'conflict':'isolated_environment';
     return worker&&r.sandboxProfile?'conflict':null;
   }catch{return 'conflict';}

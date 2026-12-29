@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import type {GoalExecutionKind} from '../../contracts/goal-native-provider.js';
+import {isGoalExecutionKind,isNativeExecutionKind,canonicalNativeProtocolPolicy,type GoalExecutionKind} from '../../contracts/goal-native-provider.js';
 import type {GoalSandboxAttestation,GoalSandboxDescriptor,GoalSandboxFeature,GoalSandboxProfileRef,GoalSandboxRequirement} from '../../contracts/goal-sandbox-backend.js';
 
 /** Set only from trusted owner/lane/model configuration. A Task/Skill/model cannot relax this placement requirement. */
@@ -21,7 +21,6 @@ export type GoalSandboxSelection={status:'ready';pin:GoalSandboxPin}|{status:'bl
 const apiFeatures:readonly GoalSandboxFeature[]=['network-egress-control','credential-isolation','managed-gateway','verified-stop-recovery'];
 const isolatedFeatures:readonly GoalSandboxFeature[]=[...apiFeatures,'filesystem-isolation','process-isolation'];
 const allFeatures:readonly GoalSandboxFeature[]=[...isolatedFeatures,'native-inner-isolation'];
-const kinds:readonly GoalExecutionKind[]=['api','acp-api','native-codex'];
 const requirements:readonly GoalSandboxRequirement[]=['local_isolated','isolated_environment','controlled_api'];
 const backendId=/^[a-z][a-z0-9_.-]{0,63}$/;
 const sha=/^[a-f0-9]{64}$/;
@@ -29,13 +28,14 @@ function exactRef(ref:GoalSandboxProfileRef){return !!ref&&typeof ref.backendId=
 function sameRef(a:GoalSandboxProfileRef|undefined,b:GoalSandboxProfileRef){return a?.backendId===b?.backendId&&a?.profileId===b?.profileId;}
 function stableIdentity(x:unknown):x is string{return typeof x==='string'&&/^[a-zA-Z0-9_.:-]{1,256}$/.test(x);}
 function ownerPolicyValid(requirement:GoalSandboxRequirement,kind:GoalExecutionKind,refs:readonly GoalSandboxProfileRef[]){
-  return requirements.includes(requirement)&&kinds.includes(kind)&&Array.isArray(refs)&&refs.length>0&&refs.length<=16&&refs.every(exactRef)&&
+  return requirements.includes(requirement)&&isGoalExecutionKind(kind)&&Array.isArray(refs)&&refs.length>0&&refs.length<=16&&refs.every(exactRef)&&
     new Set(refs.map(r=>JSON.stringify([r.backendId,r.profileId]))).size===refs.length;
 }
 function validDescriptor(d:GoalSandboxDescriptor){
   return !!d&&exactRef(d.ref)&&['host-process','container'].includes(d.isolation)&&['owner-local','independent','host-api'].includes(d.location)&&
-    Array.isArray(d.executionKinds)&&d.executionKinds.length>0&&new Set(d.executionKinds).size===d.executionKinds.length&&d.executionKinds.every(k=>kinds.includes(k))&&
+    Array.isArray(d.executionKinds)&&d.executionKinds.length>0&&new Set(d.executionKinds).size===d.executionKinds.length&&d.executionKinds.every(isGoalExecutionKind)&&
     Array.isArray(d.features)&&new Set(d.features).size===d.features.length&&d.features.every(f=>allFeatures.includes(f))&&
+    (d.executionKinds.includes('native-acp')?!!canonicalNativeProtocolPolicy(d.nativePolicy)&&d.executionKinds.length===1:d.nativePolicy===undefined)&&
     (d.isolation==='host-process'?(d.location==='host-api'?d.executionKinds.every(k=>k==='api'):d.location==='owner-local'):d.location!=='host-api');
 }
 function rejected(ref:GoalSandboxProfileRef,reason:GoalSandboxBlocker,missingFeatures?:readonly GoalSandboxFeature[]):Rejection{
@@ -60,7 +60,7 @@ function inspect(ref:GoalSandboxProfileRef,requirement:GoalSandboxRequirement,ki
   const profile={backendId:ref.backendId,profileId:ref.profileId};
   const featureIdentity=d.features.filter(f=>f!=='native-inner-isolation').slice().sort();
   const fingerprint=createHash('sha256').update(JSON.stringify(['goal-sandbox-pin-v1',profile,requirement,kind,d.isolation,d.location,
-    [...d.executionKinds].sort(),featureIdentity,a.instanceId,a.proofRevision])).digest('hex');
+    [...d.executionKinds].sort(),featureIdentity,a.instanceId,a.proofRevision,...(d.nativePolicy?[canonicalNativeProtocolPolicy(d.nativePolicy)]:[])])).digest('hex');
   return {ref:profile,requirement,executionKind:kind,instanceId:a.instanceId,proofRevision:a.proofRevision,fingerprint};
 }
 /** Only explicitly configured profile refs, in owner order. No discovery-based fallback or weakened trust boundary. */
@@ -87,5 +87,5 @@ export function verifyGoalSandboxEnforcement(pin:GoalSandboxPin,attestation:Goal
 }
 /** Only the real native handshake may produce this additional feature. It must remain tied to the exact outer pin. */
 export function verifyGoalSandboxNativeInner(pin:GoalSandboxPin,attestation:GoalSandboxAttestation){
-  return pin?.executionKind==='native-codex'&&verifyGoalSandboxEnforcement(pin,attestation)&&attestation.descriptor.features.includes('native-inner-isolation');
+  return isNativeExecutionKind(pin?.executionKind)&&verifyGoalSandboxEnforcement(pin,attestation)&&attestation.descriptor.features.includes('native-inner-isolation');
 }

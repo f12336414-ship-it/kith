@@ -1,3 +1,4 @@
+import {sameNativeProtocolPolicy} from '../contracts/goal-native-provider.js';
 import type {GoalSandboxAttestation,GoalSandboxAvailability,GoalSandboxBackend,GoalSandboxDescriptor,GoalSandboxOwner,GoalSandboxOwnerRef,GoalSandboxPlacementProof,GoalSandboxProfileRef,GoalSandboxRouteJournal,GoalSandboxServices,GoalSandboxStopProof,GoalSandboxTransportFactory} from '../contracts/goal-sandbox-backend.js';
 
 const backendId=/^[a-z][a-z0-9_.-]{0,63}$/;
@@ -6,7 +7,8 @@ const proofPart=/^[a-zA-Z0-9_.:-]{1,256}$/;
 const refEqual=(a:GoalSandboxProfileRef,b:GoalSandboxProfileRef)=>a.backendId===b.backendId&&a.profileId===b.profileId;
 const ownerKey=(o:GoalSandboxOwnerRef)=>JSON.stringify([o.scope,o.id]);
 const sameDescriptor=(a:GoalSandboxDescriptor,b:GoalSandboxDescriptor)=>refEqual(a.ref,b.ref)&&a.isolation===b.isolation&&a.location===b.location&&
-  JSON.stringify([...a.executionKinds].sort())===JSON.stringify([...b.executionKinds].sort())&&JSON.stringify([...a.features].sort())===JSON.stringify([...b.features].sort());
+  JSON.stringify([...a.executionKinds].sort())===JSON.stringify([...b.executionKinds].sort())&&JSON.stringify([...a.features].sort())===JSON.stringify([...b.features].sort())&&
+  (a.nativePolicy===undefined&&b.nativePolicy===undefined||sameNativeProtocolPolicy(a.nativePolicy,b.nativePolicy));
 const unavailable=(reason:string):GoalSandboxAvailability=>({state:'unavailable',reason,stage:'preflight',instanceId:null,proofRevision:null});
 function ready(a:GoalSandboxAvailability,expected?:GoalSandboxPlacementProof):a is GoalSandboxAvailability & GoalSandboxPlacementProof{
   return a.state==='ready'&&['preflight','enforced'].includes(a.stage)&&!!a.instanceId&&!!a.proofRevision&&proofPart.test(a.instanceId)&&proofPart.test(a.proofRevision)&&

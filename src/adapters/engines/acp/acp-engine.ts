@@ -17,7 +17,7 @@ import { bridgeHttpMcpServers, resolveEffortModelId } from './acp-launch.js';
 import {openLegacyAcpProcess} from './acp-process.js';
 import type {AcpTransportFactory} from '../../../contracts/acp-transport.js';
 import { AcpToolCallTracker, normalizeAcpPermissionRequest } from './acp-tool-call.js';
-import {assertRequiredMode,buildAcpPromptBlocks,nativeFailureCode} from './acp-session-protocol.js';
+import {AcpRequiredModeError,assertRequiredMode,buildAcpPromptBlocks,nativeFailureCode} from './acp-session-protocol.js';
 import {NativeProviderUnavailableError} from '../../../contracts/goal-provider-health.js';
 export {buildAcpPromptBlocks} from './acp-session-protocol.js';
 
@@ -171,7 +171,7 @@ export class AcpEngine implements AgentEnginePort {
             assertRequiredMode(child.requiredMode,result.configOptions);
           } else {
             // Legacy set_model returns no current configuration: do not issue an unverifiable mutation.
-            if(child.requiredMode)throw Error('ACP model switch cannot verify sandbox permission mode');
+            if(child.requiredMode)throw new AcpRequiredModeError('ACP model switch cannot verify sandbox permission mode');
             await conn.agent.request('session/set_model', { sessionId, modelId }, timeout);
           }
           if(closeReason)throw closeReason;
@@ -237,6 +237,7 @@ export class AcpEngine implements AgentEnginePort {
       const stderr=child.diagnostic();
       const nativeCode=child.requiredMode&&nativeFailureCode(stderr);
       if(nativeCode)throw new NativeProviderUnavailableError(nativeCode);
+      if(child.requiredMode&&(err instanceof AcpRequiredModeError||closeReason instanceof AcpRequiredModeError))throw new NativeProviderUnavailableError('inner_permission_configuration_rejected');
       const diagnostic = detail + ' ' + stderr;
       if (/no longer supported for Gemini Code Assist|IneligibleTierError/i.test(diagnostic)) {
         throw new Error('ACP authorization failed (IneligibleTierError).');

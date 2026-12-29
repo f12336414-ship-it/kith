@@ -1,6 +1,7 @@
+import {nativeVolumeOccupied} from './sqlite-goal-native-volume.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
-import type {GoalAcpResource,GoalAcpResourceJournal,GoalExecutionOwner,GoalNativeAuthVolume} from '../../contracts/goal-acp-sandbox.js';
+import {nativeAuthMountTarget,type GoalAcpResource,type GoalAcpResourceJournal,type GoalExecutionOwner,type GoalNativeAuthVolume} from '../../contracts/goal-acp-sandbox.js';
 import {currentGoalHostIdentity,hostProcessGone,type GoalHostIdentity} from './goal-host-process-proof.js';
 function row(r:Record<string,unknown>):GoalAcpResource{return {id:String(r.id),attemptId:String(r.slot_id),daemonId:String(r.daemon_id),name:String(r.container_name),imageId:String(r.image_id),authVolume:r.auth_volume_json?JSON.parse(String(r.auth_volume_json)):null,containerId:r.container_id===null?null:String(r.container_id),startAdmitted:r.start_admitted===1,cleaned:r.cleaned===1};}
 /** Auxiliary model calls have real resource tickets, not synthetic Worker Attempts. */
@@ -15,10 +16,10 @@ export class SqliteGoalAuxAcpResources implements GoalAcpResourceJournal{
   }
   reserve(a:GoalExecutionOwner,daemonId:string,imageId:string,_now:number,volume?:GoalNativeAuthVolume){
     if(!this.active(a)||!/^[a-f0-9]{64}$/.test(imageId)||!daemonId||daemonId.length>128||
-      volume&&(!/^kith-native-auth-[a-f0-9]{32}$/.test(volume.name)||! /^[a-f0-9]{64}$/.test(volume.profile)))return null;
+      volume&&!nativeAuthMountTarget(volume))return null;
     this.db.exec('BEGIN IMMEDIATE');
     try{
-      if(this.db.prepare('SELECT 1 FROM goal_aux_acp_resources WHERE slot_id=? AND execution_stopped=0').get(a.id)||Number(this.db.prepare('SELECT count(*) n FROM goal_aux_acp_resources WHERE cleaned=0').get()!.n)>=32){this.db.exec('ROLLBACK');return null;}
+      if(nativeVolumeOccupied(this.db,daemonId,volume)||this.db.prepare('SELECT 1 FROM goal_aux_acp_resources WHERE slot_id=? AND execution_stopped=0').get(a.id)||Number(this.db.prepare('SELECT count(*) n FROM goal_aux_acp_resources WHERE cleaned=0').get()!.n)>=32){this.db.exec('ROLLBACK');return null;}
       const id=randomUUID();
       this.db.prepare('INSERT INTO goal_aux_acp_resources(id,slot_id,owner_json,daemon_id,container_name,image_id,auth_volume_json) VALUES(?,?,?,?,?,?,?)').run(id,a.id,JSON.stringify(this.owner),daemonId,'kith-goal-aux-'+id,imageId,volume?JSON.stringify(volume):null);
       this.db.exec('COMMIT');

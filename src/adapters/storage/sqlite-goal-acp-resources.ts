@@ -1,3 +1,4 @@
+import {nativeVolumeOccupied} from './sqlite-goal-native-volume.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import type {GoalAttempt} from '../../contracts/goal-runtime-types.js';
@@ -19,7 +20,7 @@ export class SqliteGoalAcpResources implements GoalAcpResourceJournal{
   reserve(a:GoalExecutionOwner,daemonId:string,imageId:string,now:number,authVolume?:GoalNativeAuthVolume){
     this.db.exec('BEGIN IMMEDIATE');
     try{
-      if(!this.active(a,now)||!/^[a-f0-9]{64}$/.test(imageId)||!daemonId||daemonId.length>128||
+      if(!this.active(a,now)||!/^[a-f0-9]{64}$/.test(imageId)||!daemonId||daemonId.length>128||nativeVolumeOccupied(this.db,daemonId,authVolume)||
         this.db.prepare("SELECT 1 FROM goal_execution_resources WHERE attempt_id=? AND kind='acp_docker' AND execution_state='active'").get(a.id)||
         Number(this.db.prepare("SELECT count(*) n FROM goal_acp_resources WHERE cleaned=0").get()!.n)>=32||
         Number(this.db.prepare("SELECT count(*) n FROM goal_execution_resources WHERE kind='acp_docker' AND execution_state='active'").get()!.n)>=7){this.db.exec('ROLLBACK');return null;}
