@@ -64,7 +64,7 @@ for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])t
   const first=await create('first');
   let view;try{await until(async()=>{view=await request('').then(r=>r.json());return view.runs.find(r=>r.goalId===first)?.state==='succeeded';});}catch(e){throw Error(JSON.stringify({logs,view,calls:seen.map(s=>s.prompt.slice(0,120))}));}
   assert.ok(seen.some(x=>x.prompt.includes('Declared upstream evidence')&&x.prompt.includes('synthetic upstream 42')));
-  if(mode==='api')assert.ok(seen.filter(x=>!x.prompt.includes('You are Kith Main')).every(x=>!x.body.tools?.length));
+  if(mode==='api')assert.ok(seen.filter(x=>!x.prompt.includes('You are Kith Main')).every(x=>!x.body.tools?.some(t=>t.function?.name!=='read_goal_input')));
   else assert.ok(seen.some(x=>x.body.stream===false));
   if(process.env.KITH_MAIN_BROWSER==='1'){
     const {chromium}=await import(process.env.KITH_PLAYWRIGHT_MODULE);

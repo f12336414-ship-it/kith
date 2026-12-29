@@ -1,0 +1,126 @@
+import {createHash,randomUUID} from 'node:crypto';
+import type {SqliteGoalKernel} from '../adapters/storage/sqlite-goal-kernel.js';
+import type {GoalKernel} from '../runtime/goal-kernel.js';
+import type {SqliteGoalSkills} from '../adapters/storage/sqlite-goal-skills.js';
+import type {GoalSkillPool} from '../adapters/capabilities/goal-skill-pool.js';
+import type {GoalBrowserReader} from '../adapters/browser/goal-browser-reader.js';
+import type {GoalMcpPoolEntry} from '../adapters/capabilities/goal-mcp-pool.js';
+import type {GoalEmailEntry} from '../adapters/email/goal-email-pool.js';
+import type {GoalManagedAdapterTool} from '../contracts/goal-execution-provider.js';
+import type {CapabilityCatalogSnapshot,GoalWorkerRegistrationInput,WorkerBindingSpec,GoalWorkerRegistration} from '../contracts/goal-capability-types.js';
+import type {ModelPin} from '../contracts/model-types.js';
+import type {GoalDefinition,GoalTaskSnapshot} from '../contracts/goal-runtime-types.js';
+import {materializeWorkerCapabilities,proposeWorkerBindings} from '../domain/goals/worker-capabilities.js';
+export interface ReviewedGoalBlueprint{
+  id:string;title:string;role:string;readOnly:boolean;bindings:GoalWorkerRegistrationInput['bindings'];catalog:CapabilityCatalogSnapshot;
+  tools:readonly GoalManagedAdapterTool[];procedures?:string;
+}
+export interface GoalWorkerCatalogOptions{
+  model():{pin:ModelPin;catalogRevision:number;capacity:number;executionImageId?:string};
+  blueprints?():readonly ReviewedGoalBlueprint[];
+  emailPool?():readonly GoalEmailEntry[];
+  browserProfiles?():readonly {name:string;origin:string;subresourceOrigins:readonly string[];connect():Promise<string>}[];
+  mcpPool?():readonly GoalMcpPoolEntry[];
+}
+const compute:ReviewedGoalBlueprint={id:'goal-compute',title:'综合执行',role:'分析与合成',readOnly:true,bindings:{skills:[{id:'goal-compute',version:'v1'}],mcp:[]},
+  catalog:{skills:[{id:'goal-compute',version:'v1',enabled:true,provides:['goal.compute'],requiresMcp:[]}],mcp:[]},tools:[],procedures:'Use only supplied facts. Separate observations and verified results.'};
+export const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:SqliteGoalKernel;kernel:GoalKernel;skills:SqliteGoalSkills;pool:GoalSkillPool;browserReader:GoalBrowserReader;now:()=>number}){
+  const {port,kernel,skills,pool,browserReader,now}=d;
+  let current:readonly ReviewedGoalBlueprint[]=[];
+  const modelConfig=()=>o.model();
+    function refresh(){
+      let config:ReturnType<typeof modelConfig>;
+      try{config=modelConfig();}catch{current=[];return false;}
+      if(!port.syncModelCapacity(config.catalogRevision,[{connectionId:config.pin.connectionId,connectionVersion:config.pin.version,capacity:config.capacity}]))return false;
+      const entries=pool.scan();
+      for(const e of entries)skills.register(e.manifest,now(),e.reviewed);
+      const mcp=o.mcpPool?.()??[];
+      const services:ReviewedGoalBlueprint[]=mcp.map(e=>({id:'mcp:'+e.manifest.id,title:e.manifest.id,role:'已核实 MCP 读取',readOnly:true,bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.manifest.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
+      const standalone:ReviewedGoalBlueprint[]=entries.filter(e=>e.manifest.provides.length&&skills.get(e.manifest.id,e.manifest.version)?.state==='active').flatMap(e=>{
+        const deps=mcp.filter(m=>e.manifest.requiresMcp.some(d=>d.serviceId===m.manifest.id));
+        if(e.manifest.requiresMcp.some(d=>!deps.some(m=>m.manifest.id===d.serviceId&&m.manifest.tools.some(t=>t.name===d.tool))))return [];
+        if(!deps.length&&e.manifest.provides.some(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.')))return [];
+        return [{id:'skill:'+e.manifest.id,title:e.manifest.id,role:e.manifest.id,readOnly:true,bindings:{skills:[{id:e.manifest.id,version:e.manifest.version}],mcp:deps.map(d=>({id:d.manifest.id,version:d.manifest.version}))},
+          catalog:{skills:[e.manifest],mcp:deps.map(d=>d.manifest)},tools:deps.flatMap(d=>d.tools),procedures:e.content.slice(0,30000)}];
+      });
+      const browsers:ReviewedGoalBlueprint[]=(o.browserProfiles?.()??[]).map(p=>{
+        const tools=browserReader.tools(p),binding=tools[0].binding,manifest={id:binding.id,version:binding.version,health:'available' as const,tools:[{name:tools[0].name,provides:['browser.read']},{name:tools[1].name,provides:['browser.screenshot']}]};
+        return {id:'browser:'+fingerprint(p.name).slice(0,24),title:p.name,role:'受控网页读取与截图',readOnly:true,bindings:{skills:[],mcp:[binding]},catalog:{skills:[],mcp:[manifest]},tools};
+      });
+      const email:ReviewedGoalBlueprint[]=(o.emailPool?.()??[]).map(e=>({id:e.sourceId,title:e.label,role:'受控收件箱及精确收件人邮件操作',readOnly:!e.manifest.tools.some(t=>t.provides.includes('email.send')),bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
+      current=[compute,...standalone,...services,...browsers,...email,...(o.blueprints?.()??[])];
+      const old=port.workers();
+      for(const b of current){
+        const previous=old.find(w=>w.registration.id===b.id);
+        if(previous&&previous.state!=='eligible')continue;
+        const configFingerprint=fingerprint([config.pin,b.bindings,b.catalog,config.capacity,b.readOnly,config.executionImageId]);
+        if(previous?.registration.configFingerprint===configFingerprint)continue;
+        const revision=configFingerprint+':'+randomUUID();
+        kernel.registerWorker({id:b.id,displayName:b.title,role:b.role,revision,configFingerprint,lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:config.capacity,readOnly:b.readOnly,
+          modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,bindings:b.bindings},b.catalog,now(),previous?.registration.revision??null);
+      }
+      for(const {registration:w,state} of old){
+        if(state!=='eligible'||w.id===compute.id)continue;
+        if(w.lifecycle==='temporary'&&!resolveWorker(w)){port.retireWorker(w.id,w.revision);continue;}
+        if(w.lifecycle==='permanent'&&!current.some(b=>b.id===w.id)){
+          const unavailable=fingerprint(['unavailable',w.id,config.pin]);
+          if(w.configFingerprint!==unavailable)kernel.registerWorker({id:w.id,revision:unavailable+':'+randomUUID(),configFingerprint:unavailable,displayName:w.displayName,role:w.role,lifecycle:'permanent',runId:null,expiresAt:null,maxConcurrency:w.maxConcurrency,readOnly:w.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,bindings:w.capabilities.bindings},{skills:[],mcp:[]},now(),w.revision);
+        }
+      }
+      return true;
+    }
+    function scoped(g:GoalDefinition,revision:number,b:ReviewedGoalBlueprint){
+      const available=materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available;
+      const root=g.authorizationRef?port.root(g.authorizationRef):null;
+      const rules=root&&root.goalId===g.id&&root.goalRevision===revision&&root.revokedAt===null&&root.validUntil>now()&&root.validFrom<=now()?root.rules.filter(r=>r.mode!=='deny'):[];
+      return available.filter(c=>c==='goal.compute'||c.startsWith('goal.compute.')||rules.some(r=>r.capability===c&&b.tools.some(t=>b.bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version))));
+    }
+    function poolCatalog():CapabilityCatalogSnapshot{
+      const skills=new Map(current.flatMap(b=>b.catalog.skills).map(s=>[s.id+':'+s.version,s])),mcp=new Map(current.flatMap(b=>b.catalog.mcp).map(m=>[m.id+':'+m.version,m]));
+      return {skills:[...skills.values()],mcp:[...mcp.values()]};
+    }
+    function composite(bindings:WorkerBindingSpec,readOnly:boolean):ReviewedGoalBlueprint|null{
+      const catalog=poolCatalog(),selectedSkills=catalog.skills.filter(s=>bindings.skills.some(b=>b.id===s.id&&b.version===s.version)),selectedMcp=catalog.mcp.filter(m=>bindings.mcp.some(b=>b.id===m.id&&b.version===m.version));
+      if(selectedSkills.length!==bindings.skills.length||selectedMcp.length!==bindings.mcp.length||selectedMcp.some(m=>m.health!=='available')||materializeWorkerCapabilities(bindings,selectedSkills,selectedMcp).unavailable.length)return null;
+      if(!readOnly&&!current.some(b=>!b.readOnly&&b.bindings.mcp.some(m=>bindings.mcp.some(x=>x.id===m.id&&x.version===m.version))))return null;
+      const tools=[...new Map(current.flatMap(b=>b.tools).filter(t=>bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version)).map(t=>[t.binding.id+':'+t.name,t])).values()];
+      if(new Set(tools.map(t=>t.name)).size!==tools.length)return null;
+      const procedures=current.filter(b=>b.bindings.skills.some(s=>bindings.skills.some(x=>x.id===s.id&&x.version===s.version))).map(b=>b.procedures??'').filter(Boolean).join('\n\n').slice(0,30000);
+      return {id:'composite:'+fingerprint(bindings).slice(0,24),title:'按需能力组合',role:'临时协作执行',readOnly,bindings,catalog:{skills:selectedSkills,mcp:selectedMcp},tools,procedures};
+    }
+    function resolveWorker(w:GoalWorkerRegistration){
+      const direct=current.find(b=>fingerprint(b.bindings)===fingerprint(w.capabilities.bindings)&&b.readOnly===w.readOnly);
+      if(direct)return materializeWorkerCapabilities(direct.bindings,direct.catalog.skills,direct.catalog.mcp).unavailable.length?null:direct;
+      if(w.lifecycle!=='temporary')return null;
+      return composite(w.capabilities.bindings,w.readOnly);
+    }
+    function choose(g:GoalDefinition,revision:number,t:Pick<GoalTaskSnapshot,'effectRisk'|'capabilities'>){
+      const direct=current.find(b=>(!b.readOnly||t.effectRisk==='read_only')&&t.capabilities.every(c=>scoped(g,revision,b).includes(c)));
+      if(direct)return direct;
+      const proposed=proposeWorkerBindings(t.capabilities,poolCatalog());
+      if(proposed.missing.length)return null;
+      const b=composite(proposed.bindings,t.effectRisk==='read_only');
+      return b&&t.capabilities.every(c=>scoped(g,revision,b).includes(c))?b:null;
+    }
+    function candidates(g:GoalDefinition,revision:number){
+      const choices=current.map(b=>({readOnly:b.readOnly,capabilities:scoped(g,revision,b)})).filter(b=>b.capabilities.length);
+      const union=[...new Set(choices.flatMap(b=>b.capabilities))];
+      if(union.length)choices.push({readOnly:choices.every(b=>b.readOnly),capabilities:union});
+      return choices;
+    }
+    function ensureWorker(runId:string,taskId:string){
+      const run=port.getRun(runId),t=port.listTasks(runId).find(t=>t.id===taskId);
+      if(!run||!t||run.mode!=='running'||port.isStopped())return false;
+      if(t.state==='waiting'&&t.blocker==='authorization_missing')return true;
+      if(t.state!=='ready'&&!(t.state==='waiting'&&t.blocker==='capability'))return false;
+      if(run.definition.authorizationRef){const r=port.root(run.definition.authorizationRef);if(!r||r.revokedAt!==null||r.validUntil<=now()||r.goalRevision!==run.goalRevision)return true;}
+      const config=modelConfig(),b=choose(run.definition,run.goalRevision,t);
+      if(!b)return false;
+      if(port.workers().some(({registration:w,state})=>state==='eligible'&&(w.lifecycle==='permanent'||w.runId===runId&&w.expiresAt!>now())&&w.modelPin?.connectionId===config.pin.connectionId&&w.modelPin.version===config.pin.version&&w.executionImageId===config.executionImageId&&
+        (!w.readOnly||t.effectRisk==='read_only')&&t.capabilities.every(c=>w.capabilities.available.includes(c))&&!!resolveWorker(w)))return true;
+      return kernel.registerWorker({id:'goal-temp:'+randomUUID(),displayName:'临时 '+b.title,role:b.role,revision:fingerprint([b.bindings,b.catalog,config.pin])+':'+randomUUID(),lifecycle:'temporary',runId,expiresAt:now()+1800000,
+        maxConcurrency:1,readOnly:b.readOnly,modelPin:{...config.pin,source:'worker'},executionImageId:config.executionImageId,bindings:b.bindings},b.catalog,now());
+    }
+  return {refresh,scoped,choose,candidates,resolveWorker,ensureWorker,current:()=>current};
+}

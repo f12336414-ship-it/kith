@@ -36,7 +36,7 @@ export class SqliteGoalBrowserResources implements GoalBrowserJournal{
   outstanding(){return this.db.prepare('SELECT * FROM goal_browser_resources WHERE cleaned=0 ORDER BY rowid').all().map(row);}
   cleanupCandidates(){return this.db.prepare("SELECT b.* FROM goal_browser_resources b JOIN goal_execution_resources r ON r.id=b.id WHERE b.cleaned=0 AND r.execution_state='stopped' ORDER BY b.rowid LIMIT 8").all().map(row);}
   saveScreenshot(c:GoalBrowserContext,target:string,bytes:Uint8Array,now:number){
-    if(!this.active(c,now)||bytes.length<4||bytes.length>2*1024*1024||bytes[0]!==0xff||bytes[1]!==0xd8)return null;
+    if(Number(this.db.prepare('SELECT coalesce(sum(length(data)),0) n FROM goal_browser_artifacts').get()!.n)+bytes.length>256*1024*1024||Number(this.db.prepare('SELECT count(*) n FROM goal_browser_artifacts WHERE task_id=?').get(c.taskId)!.n)>=20||!this.active(c,now)||bytes.length<4||bytes.length>2*1024*1024||bytes[0]!==0xff||bytes[1]!==0xd8)return null;
     const id=randomUUID();
     this.db.prepare('INSERT INTO goal_browser_artifacts VALUES(?,?,?,?,?,?)').run(id,c.attemptId,c.taskId,target,bytes,now);
     return id;

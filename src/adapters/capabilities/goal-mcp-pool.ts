@@ -43,12 +43,11 @@ export class GoalMcpPool{
       const selected=rules.filter(r=>r.service===c.name&&name.test(r.tool)&&cap.test(r.capability)&&r.capability!=='goal.compute'&&!r.capability.startsWith('goal.compute.')&&name.test(r.targetArgument));
       if(!selected.length)continue;
       let client:Client|undefined;
+      const credentialStamp=()=>digest(Object.values(c.headerSecrets??{}).map(k=>this.secret(k)??'')),credential=credentialStamp(),version=digest([c,selected,credential]);
       try{
         const signal=AbortSignal.timeout(10000);
         client=await this.connection(c,signal);
         const listed=await client.listTools(undefined,{signal,timeout:5000}),tools:GoalManagedAdapterTool[]=[],caps:McpCapabilityManifest['tools'][number][]=[];
-        const credentialStamp=()=>digest(Object.values(c.headerSecrets??{}).map(k=>this.secret(k)??'')),credential=credentialStamp();
-        const version=digest([c,selected,credential]);
         for(const rule of selected){
           const remote=listed.tools.find(t=>t.name===rule.tool);
           if(!remote||rule.reviewedDigest!==digest([c.name,c.url,c.headerSecrets??{},rule.tool,remote.inputSchema,rule.capability,rule.targetArgument])||remote.inputSchema.type!=='object'||remote.inputSchema.additionalProperties!==false)continue;
@@ -77,7 +76,7 @@ export class GoalMcpPool{
           caps.push({name:rule.tool,provides:[rule.capability]});
         }
         if(tools.length)next.push({manifest:{id:c.name,version,health:'available',tools:caps},tools});
-      }catch{}finally{await client?.close().catch(()=>{});}
+      }catch{next.push({manifest:{id:c.name,version,health:'offline',tools:selected.map(r=>({name:r.tool,provides:[r.capability]}))},tools:[]});}finally{await client?.close().catch(()=>{});}
     }
     this.entries=next;
   }

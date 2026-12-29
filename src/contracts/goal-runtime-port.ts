@@ -10,6 +10,7 @@ export interface GoalRuntimePort{
   workers():readonly {registration:GoalWorkerRegistration;state:GoalWorkerState;occupied:number}[];
   retireWorker(id:string,revision:string):boolean;reconcileWorkers(now:number):number;
   syncModelCapacity(revision:number,active:readonly {connectionId:string;connectionVersion:number;capacity:number}[]):boolean;
+  waitCapability?(taskId:string,now:number):boolean;
   executionScopeValid?(taskId:string,now:number):boolean;
   claim(taskId:string,now:number,leaseMs:number):GoalClaim|null;renew(id:string,lease:string,now:number,leaseMs:number):boolean;
   observe(id:string,lease:string,text:string,now:number):boolean;interrupt(id:string,lease:string,now:number,planned?:boolean):boolean;expireLeases(now:number):number;

@@ -67,6 +67,8 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   retireWorker(id:string,v:string){return this.tx(()=>this.registry.retire(id,v));}
   reconcileWorkers(n:number){safeTime(n);return this.tx(()=>this.registry.reconcile(n));}
   syncModelCapacity(v:number,c:readonly {connectionId:string;connectionVersion:number;capacity:number}[]){return this.tx(()=>this.registry.syncModelCapacity(v,c));}
+  waitCapability(id:string,n:number){return this.tx(()=>{const t=getTask(this.db,id);if(!t||t.state!=='ready')return false;
+    this.transitions.apply(t,{type:'capability_blocked'},n);return true;});}
   executionScopeValid(id:string,n:number){const t=getTask(this.db,id);return !!t&&this.authority.scopeValid(t,n);}
   claim(id:string,n:number,m:number){return this.tx(()=>this.isStopped()?null:this.execution.claim(id,n,m));}
   extendBudget(scope:GoalBudgetScope,expected:number,policy:GoalBudgetPolicy,now:number){

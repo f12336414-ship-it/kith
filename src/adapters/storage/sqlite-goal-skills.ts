@@ -27,6 +27,7 @@ export class SqliteGoalSkills{
     if(!s||!['candidate','active'].includes(s.state))return [];
     const recent=this.db.prepare('SELECT * FROM goal_skill_outcomes WHERE skill_id=? AND version=? ORDER BY at DESC LIMIT 10').all(id,version);
     const reasons:string[]=[];
+    if(s.reviewReason==='measurement_unavailable'&&s.reviewFingerprint===fingerprint&&s.lastReviewAt!==null){if(now-s.lastReviewAt<86400000)return [];reasons.push('deferred_retry');}
     if(s.state==='candidate'&&(!s.lastReviewAt||now-s.lastReviewAt>=86400000))reasons.push('new_version');
     if(s.state==='active'&&!s.lastReviewAt)reasons.push('never_evaluated');
     if(s.reviewFingerprint&&s.reviewFingerprint!==fingerprint)reasons.push('model_harness_or_catalog_changed');
@@ -36,6 +37,7 @@ export class SqliteGoalSkills{
     if(s.lastReviewAt!==null&&recent.some(r=>Number(r.at)>s.lastReviewAt!&&!this.db.prepare('SELECT 1 FROM goal_skill_outcomes WHERE skill_id=? AND version=? AND workload=? AND at<=?').get(id,version,String(r.workload),s.lastReviewAt)))reasons.push('new_workload');
     return reasons;
   }
+  deferEvaluation(id:string,version:string,expected:number,fingerprint:string,now:number){return this.db.prepare("UPDATE goal_skill_versions SET revision=revision+1,last_review_at=?,review_fingerprint=?,review_reason='measurement_unavailable' WHERE skill_id=? AND version=? AND revision=? AND state IN('candidate','active')").run(now,fingerprint,id,version,expected).changes===1;}
   applyEvaluation(id:string,version:string,expectedRevision:number,e:GoalSkillEvaluation){
     const old=this.get(id,version);
     if(!old||old.revision!==expectedRevision||!['candidate','active'].includes(old.state))return false;

@@ -13,7 +13,7 @@ interface Options{
   verify(input:GoalVerificationInput):Promise<string|null>;
   verified?(input:GoalVerificationInput,accepted:boolean):void;
   recoverStopped?(a:GoalAttempt):Promise<string|null>;
-  ensureWorker?(runId:string,taskId:string):void;
+  ensureWorker?(runId:string,taskId:string):boolean|void;
   stopped?():boolean;fenceDeadOwners?():void;onError?(code:string):void;now?:()=>number;intervalMs?:number;maxConcurrent?:number;
 }
 export class GoalRuntimeScheduler{
@@ -84,7 +84,7 @@ export class GoalRuntimeScheduler{
     for(const row of store.runnableTasks(128)){
       if(this.running.size>=(this.d.maxConcurrent??7)||this.controller.signal.aborted)break;
       if(this.running.has(row.taskId))continue;
-      this.d.ensureWorker?.(row.runId,row.taskId);
+      if(this.d.ensureWorker?.(row.runId,row.taskId)===false){port.waitCapability?.(row.taskId,now);continue;}
       const claim=port.claim(row.taskId,now,30000);
       if(!claim)continue;
       const controller=new AbortController();

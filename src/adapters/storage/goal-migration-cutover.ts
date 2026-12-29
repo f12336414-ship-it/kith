@@ -1,5 +1,5 @@
 import {DatabaseSync,backup} from 'node:sqlite';
-import {chmodSync,existsSync,lstatSync,fsyncSync,openSync,closeSync,renameSync,rmSync} from 'node:fs';
+import {chmodSync,existsSync,lstatSync,mkdirSync,copyFileSync,constants,fsyncSync,openSync,closeSync,renameSync,rmSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {acquireWorkspaceLease} from './sqlite-database.js';
@@ -53,6 +53,14 @@ export async function activateGoalMigration(input:{workspace:string;rehearsal:st
     if(manifest?.source_hash!==input.expectedSnapshotSha256||count(next,"SELECT count(*) n FROM goals WHERE state<>'paused'")||count(next,'SELECT count(*) n FROM goal_attempts')||count(next,'SELECT count(*) n FROM goal_occurrences'))throw Error('Rehearsal changed or active');
     const summary=JSON.parse(String(manifest.summary_json));
     if(count(next,'SELECT count(*) n FROM goals')!==summary.pausedGoals||summary.pendingExternalActions||summary.activeLegacyTasks)throw Error('Rehearsal contains unresolved work or count mismatch');
+    const backupDir=join(workspace,'migration-backups');
+    mkdirSync(backupDir,{recursive:true,mode:0o700});
+    if(lstatSync(backupDir).isSymbolicLink())throw Error('Migration backup directory may not be a symlink');
+    const durableBackup=join(backupDir,'legacy-'+input.expectedSnapshotSha256+'.db');
+    if(!existsSync(durableBackup)){copyFileSync(old,durableBackup,constants.COPYFILE_EXCL);chmodSync(durableBackup,0o600);
+      syncFile(durableBackup);syncDirectory(backupDir);}
+    regularFile(durableBackup);
+    if(await fileSha256(durableBackup)!==input.expectedSnapshotSha256)throw Error('Durable local migration backup failed verification');
     stage=await stageDatabase(next,workspace);
     const staged=new DatabaseSync(stage);
     try{
@@ -68,7 +76,7 @@ export async function activateGoalMigration(input:{workspace:string;rehearsal:st
     ensureNoWal(stage);
     atomicReplace(stage,live);
     stage=undefined;
-    return {activated:true,pausedGoals:summary.pausedGoals,snapshotSha256:input.expectedSnapshotSha256};
+    return {activated:true,pausedGoals:summary.pausedGoals,snapshotSha256:input.expectedSnapshotSha256,backup:durableBackup};
   }finally{source?.close();backupDb?.close();
     next?.close();if(stage)rmSync(stage,{force:true});
     release();}
