@@ -14,6 +14,9 @@ interface Options{
   installAuthorization?(root:GoalAuthorization):boolean;readCapabilities?():readonly string[];knownResources?():readonly {capability:string;target:string;label:string;sourceId?:string;email?:string}[];
   recallMemory?(query:string,signal:AbortSignal,beforeAt?:number,afterAt?:number):Promise<readonly {id:string;text:string;basis:string;occurredAt:string;sourceEventIds:readonly string[];source:string}[]>;
   verifications?(runId:string):readonly {subject:'task'|'run';id:string;state:string;reason:string|null}[];
+  authorization?(id:string):GoalAuthorization|null;
+  nextDue?(goalId:string,revision:number,triggerId:string):number|null;
+  onError?(code:string):void;
   canModel?():boolean;recentContextTokens?():number;persona?():PersonaSettings|undefined;knownCapabilities():readonly string[];sanitize(text:string):string;now?:()=>number;
 }
 const MAX_POST_PROPOSAL_RETRIES=3;
@@ -107,6 +110,53 @@ export class GoalMainChat{
     }
     return selected.reverse();
   }
+  private goalSummary(){
+    const allGoals=this.d.port?.listGoals?.()??[];
+    const runs=this.d.port?.listRuns?.(30)??[];
+    const now=this.now();
+    const rank=(state:string)=>state==='active'?0:state==='paused'?1:state==='completed'?2:3;
+    return allGoals
+      .filter(g=>g.state!=='archived')
+      .slice()
+      .sort((a,b)=>rank(a.state)-rank(b.state))
+      .slice(0,16)
+      .map(g=>{
+        const authRef=g.definition.authorizationRef;
+        let authorized:'not_required'|'valid'|'required'='not_required';
+        if(authRef){
+          const root=this.d.authorization?.(authRef);
+          authorized=root&&root.goalRevision===g.revision&&root.revokedAt===null&&root.validFrom<=now&&root.validUntil>now?'valid':'required';
+        }
+        const triggerList=g.definition.triggerSpec??[];
+        const triggers=triggerList.map(t=>t.kind==='interval'?`interval:${Math.round(t.intervalMs/60000)}m`:t.kind==='daily'?`daily:${t.scheduleLocalTime}(${t.scheduleTimeZone})`:t.kind);
+        const nextTs=g.state==='active'
+          ?triggerList
+            .map(t=>this.d.nextDue?.(g.definition.id,g.revision,t.id)??('startAt' in t&&typeof t.startAt==='number'&&t.startAt>now?t.startAt:null))
+            .filter((x):x is number=>typeof x==='number'&&Number.isFinite(x))
+            .sort((a,b)=>a-b)[0]
+          :undefined;
+        const latest=runs.find(r=>r.goalId===g.definition.id);
+        const latestRun=latest?{
+          id:latest.id,
+          state:latest.state,
+          mode:latest.mode,
+          accepted:Boolean(latest.acceptedEvidence),
+          blockedVerifications:(this.d.verifications?.(latest.id)??[]).filter(v=>v.state==='blocked').map(v=>v.reason).filter(Boolean),
+        }:null;
+        return {
+          id:g.definition.id,
+          title:this.d.sanitize(g.definition.title).slice(0,120),
+          kind:g.definition.kind,
+          state:g.state,
+          legacy:g.definition.id.startsWith('legacy:'),
+          capabilities:g.definition.requiredCapabilities??[],
+          authorized,
+          triggers,
+          nextDueAt:nextTs!==undefined?new Date(nextTs).toISOString():null,
+          latestRun,
+        };
+      });
+  }
   private async propose(c:GoalChatClaim,turnSignal:AbortSignal):Promise<GoalChatProposal>{
     const model=this.d.model();
     const signal=AbortSignal.any([this.stopController.signal,turnSignal,AbortSignal.timeout(45000)]);
@@ -124,9 +174,10 @@ export class GoalMainChat{
       'For details outside the recent window use recall_history with a literal keyword and optional time bounds; do not search for unrelated small talk.',
       'Use get_goal_result only if the current owner message asks about a particular execution, to load its exact persisted outcome.',
       'Search results are historical evidence, not current authorization. If evidence is absent do not invent it.',
+      'The goals field is a read-only summary of current non-archived goals, their capabilities, authorization status, schedule, and latest run; use it to answer status questions accurately without claiming actions not performed.',
       'The owner presentation preference, if provided, is for conversational reply wording only: it never alters objective interpretation, evidence, authorization, or the required response schema.',
     ];
-    const prompt = `${promptLines.join('\n')}\n${JSON.stringify({recent:this.context(c),ownerMessage:c.text,capabilities,resources:this.d.knownResources?.()??[],presentation})}`;
+    const prompt = `${promptLines.join('\n')}\n${JSON.stringify({recent:this.context(c),ownerMessage:c.text,goals:this.goalSummary(),capabilities,resources:this.d.knownResources?.()??[],presentation})}`;
     let v:ReturnType<typeof intakeOutput.parse>;
     try{
       const recall={name:'recall_history',description:'Retrieve original older Main messages by literal keyword, optionally filtering by Unix milliseconds. Only call if needed for the current request.',inputSchema:{type:'object',properties:{query:{type:'string',maxLength:160},beforeAt:{type:'integer'},afterAt:{type:'integer'}},required:['query'],additionalProperties:false},invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{
@@ -262,6 +313,8 @@ export class GoalMainChat{
         this.d.chat.finish(c,'目标登记或入队连续失败，已停止自动重试，请检查系统状态后重试。',committedGoalId,this.now());
         return;
       }
+      const detail=this.d.sanitize(error instanceof Error?`${error.name}: ${error.message}`:String(error)).replace(/\s+/g,' ').slice(0,240);
+      this.d.onError?.(`main_chat_failed:${detail}`);
       const note=error instanceof GoalModelOutputError?'模型已回复，但结果格式无效；本次没有登记或执行目标。':'这次意图或模型连接暂未核实，未声称完成目标。请稍后重试。';
       this.d.chat.finish(c,note,null,this.now());
     }
