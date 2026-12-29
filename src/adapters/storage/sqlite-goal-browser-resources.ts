@@ -1,0 +1,46 @@
+import type {DatabaseSync} from 'node:sqlite';
+import {randomUUID} from 'node:crypto';
+import type {GoalBrowserContext,GoalBrowserJournal,GoalBrowserResource} from '../../contracts/goal-browser.js';
+function row(r:Record<string,unknown>):GoalBrowserResource{return {id:String(r.id),attemptId:String(r.attempt_id),daemon:String(r.daemon),endpoint:String(r.endpoint),marker:String(r.marker),targetId:r.target_id===null?null:String(r.target_id),navigationAdmitted:r.navigation_admitted===1,cleaned:r.cleaned===1};}
+export class SqliteGoalBrowserResources implements GoalBrowserJournal{
+  constructor(private readonly db:DatabaseSync,private readonly active:(c:GoalBrowserContext,now:number)=>boolean){
+    db.exec(`CREATE TABLE IF NOT EXISTS goal_browser_resources(id TEXT PRIMARY KEY REFERENCES goal_execution_resources(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),daemon TEXT NOT NULL,endpoint TEXT NOT NULL,marker TEXT NOT NULL UNIQUE,target_id TEXT,navigation_admitted INTEGER NOT NULL DEFAULT 0,cleaned INTEGER NOT NULL DEFAULT 0,CHECK(navigation_admitted=0 OR target_id IS NOT NULL));
+      CREATE TABLE IF NOT EXISTS goal_browser_artifacts(id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),task_id TEXT NOT NULL REFERENCES goal_tasks(id),target TEXT NOT NULL,data BLOB NOT NULL,created_at INTEGER NOT NULL);`);
+  }
+  reserve(c:GoalBrowserContext,daemon:string,endpoint:string,now:number){
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      if(!this.active(c,now)||!daemon||daemon.length>512||!/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint)||
+        Number(this.db.prepare('SELECT count(*) n FROM goal_browser_resources WHERE cleaned=0').get()!.n)>=32||
+        Number(this.db.prepare("SELECT count(*) n FROM goal_execution_resources WHERE kind='browser_tab' AND execution_state='active'").get()!.n)>=8){this.db.exec('ROLLBACK');return null;}
+      const id=randomUUID(),marker='about:blank#kith-goal-'+id;
+      this.db.prepare("INSERT INTO goal_execution_resources VALUES(?,?,'browser_tab','{}','active',NULL,?)").run(id,c.attemptId,now);
+      this.db.prepare('INSERT INTO goal_browser_resources(id,attempt_id,daemon,endpoint,marker) VALUES(?,?,?,?,?)').run(id,c.attemptId,daemon,endpoint,marker);
+      this.db.exec('COMMIT');
+      return this.get(id);
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
+  bind(id:string,targetId:string){return /^[a-fA-F0-9]{16,64}$/.test(targetId)&&this.db.prepare("UPDATE goal_browser_resources SET target_id=? WHERE id=? AND target_id IS NULL AND navigation_admitted=0 AND cleaned=0 AND EXISTS(SELECT 1 FROM goal_execution_resources r WHERE r.id=? AND r.execution_state='active')").run(targetId,id,id).changes===1;}
+  admitNavigation(id:string,c:GoalBrowserContext,now:number){return this.active(c,now)&&this.db.prepare("UPDATE goal_browser_resources SET navigation_admitted=1 WHERE id=? AND attempt_id=? AND target_id IS NOT NULL AND navigation_admitted=0 AND cleaned=0 AND EXISTS(SELECT 1 FROM goal_execution_resources r WHERE r.id=? AND r.execution_state='active')").run(id,c.attemptId,id).changes===1;}
+  get(id:string){const r=this.db.prepare('SELECT * FROM goal_browser_resources WHERE id=?').get(id);return r?row(r):null;}
+  markStopped(id:string,evidence:string,cleaned:boolean){
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      const r=this.get(id);
+      if(!r||!cleaned&&r.navigationAdmitted||!evidence.trim()){this.db.exec('ROLLBACK');return false;}
+      this.db.prepare("UPDATE goal_execution_resources SET execution_state='stopped',evidence=? WHERE id=? AND execution_state='active'").run(evidence.slice(0,500),id);
+      if(cleaned)this.db.prepare('UPDATE goal_browser_resources SET cleaned=1 WHERE id=?').run(id);
+      this.db.exec('COMMIT');return true;
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
+  outstanding(){return this.db.prepare('SELECT * FROM goal_browser_resources WHERE cleaned=0 ORDER BY rowid').all().map(row);}
+  cleanupCandidates(){return this.db.prepare("SELECT b.* FROM goal_browser_resources b JOIN goal_execution_resources r ON r.id=b.id WHERE b.cleaned=0 AND r.execution_state='stopped' ORDER BY b.rowid LIMIT 8").all().map(row);}
+  saveScreenshot(c:GoalBrowserContext,target:string,bytes:Uint8Array,now:number){
+    if(!this.active(c,now)||bytes.length<4||bytes.length>2*1024*1024||bytes[0]!==0xff||bytes[1]!==0xd8)return null;
+    const id=randomUUID();
+    this.db.prepare('INSERT INTO goal_browser_artifacts VALUES(?,?,?,?,?,?)').run(id,c.attemptId,c.taskId,target,bytes,now);
+    return id;
+  }
+  listArtifacts(taskId:string){return this.db.prepare('SELECT id,target,created_at,length(data) bytes FROM goal_browser_artifacts WHERE task_id=? ORDER BY rowid LIMIT 20').all(taskId).map(r=>({id:String(r.id),target:String(r.target),createdAt:Number(r.created_at),bytes:Number(r.bytes)}));}
+  getArtifact(id:string){const r=this.db.prepare('SELECT data FROM goal_browser_artifacts WHERE id=?').get(id);return r?.data instanceof Uint8Array?r.data:null;}
+}

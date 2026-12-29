@@ -5,9 +5,10 @@ import type {GoalManagedAdapterTool,GoalModelTool,GoalReadReceipt} from '../cont
 interface Hooks{
   authorize(req:GoalOperationRequest):GoalOperationAdmission;
   active(req:GoalOperationRequest):boolean;
+  readTargetAllowed?(req:GoalOperationRequest,target:string):boolean;
   settle(actionId:string,attemptId:string,proof:GoalEffectProof,now:number):boolean;
   read(receipt:GoalReadReceipt):string|null;
-  pending(id:string):void;incident?(e:GoalFaultEvidence):void;
+  pending(id:string):void;scopePending?(id:string):void;incident?(e:GoalFaultEvidence):void;
   sanitize(text:string):string;
   now():number;
 }
@@ -21,6 +22,7 @@ export function bindGoalTool(tool:GoalManagedAdapterTool,attempt:GoalAttempt,tas
     const admission=h.authorize(req);
     if(!admission.admitted){
       if(admission.approvalId&&admission.reason==='approval_pending')h.pending(admission.approvalId);
+      if(admission.scopeRequestId)h.scopePending?.(admission.scopeRequestId);
       return {status:'denied',reason:admission.reason};
     }
     const active=()=>!signal.aborted&&h.active({...req,now:h.now()});
@@ -29,7 +31,7 @@ export function bindGoalTool(tool:GoalManagedAdapterTool,attempt:GoalAttempt,tas
       return {status:'denied',reason:'scope_ended'};
     }
     try{
-      const result=await tool.call(args,signal,active);
+      const result=await tool.call(args,signal,active,{attemptId:attempt.id,taskId:attempt.taskId,leaseToken:attempt.leaseToken,canReadTarget:target=>active()&&h.readTargetAllowed?.({...req,now:h.now()},target)===true});
       const text=h.sanitize(JSON.stringify(result)??'null').slice(0,30000);
       if(admission.actionId){
         const proof=await tool.verifyEffect!(args,result,signal);

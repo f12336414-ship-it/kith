@@ -1,6 +1,7 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {createHash,randomUUID} from 'node:crypto';
-import type {GoalAuthorization,TaskAuthorization,GoalApproval,GoalOperationRequest,GoalOperationAdmission,GoalEffectProof} from '../../contracts/goal-authority-types.js';
+import {goalRuleMatches} from '../../contracts/goal-authority-types.js';
+import type {GoalAuthorization,TaskAuthorization,GoalApproval,GoalOperationRequest,GoalOperationAdmission,GoalEffectProof,GoalScopeRequest} from '../../contracts/goal-authority-types.js';
 import {getAttempt,getGoal,getRun,getTask,safeTime} from './sqlite-goal-rows.js';
 import type {GoalTaskSnapshot} from '../../contracts/goal-runtime-types.js';
 import type {SqliteGoalTransitions} from './sqlite-goal-transitions.js';
@@ -59,10 +60,18 @@ export class SqliteGoalAuthority{
        op.effect==='write'&&task.effectRisk!=='possible_write')return deny('scope_unavailable');
     const risk=risks.indexOf(op.risk);
     if(risk>risks.indexOf(child.maxRisk))return deny('risk_outside_task_scope');
-    const matching=root.rules.filter(r=>r.capability===op.capability&&r.target===op.target);
+    const matching=root.rules.filter(r=>goalRuleMatches(r,op));
     if(matching.some(r=>r.mode==='deny'))return deny('explicit_deny');
     const permitted=matching.filter(r=>child.ruleIds.includes(r.id)&&risk<=risks.indexOf(r.maxRisk));
-    if(!permitted.length)return deny('operation_not_authorized');
+    if(!permitted.length){
+      this.db.prepare("UPDATE goal_scope_requests SET state='cancelled' WHERE task_id=? AND attempt_id<>? AND state='pending' AND checkpoint_id IS NULL").run(task.id,a.id);
+      const existing=this.db.prepare("SELECT id FROM goal_scope_requests WHERE task_id=? AND attempt_id=? AND state='pending'").get(task.id,a.id);
+      if(existing)return {admitted:false,reason:'scope_expansion_pending',scopeRequestId:String(existing.id)};
+      const id=randomUUID();
+      this.db.prepare("INSERT INTO goal_scope_requests VALUES(?,?,?,?,?,?,'pending',?,NULL)").run(id,task.id,a.id,root.id,root.revision,JSON.stringify(op),req.now);
+      this.transitions.event(req.now,run.id,id,'authority.scope_requested',{taskId:task.id,capability:op.capability,risk:op.risk});
+      return {admitted:false,reason:'scope_expansion_pending',scopeRequestId:id};
+    }
     // Approval binds the exact normalized arguments and current scope, not just a tool name.
     const operationKey=hash([req.logicalActionKey,op.adapterId,op.capability,op.target,op.argumentDigest,op.effect,op.risk]);
     const priorAction=op.effect==='write'?this.db.prepare('SELECT * FROM goal_action_intents WHERE task_id=? AND action_key=?').get(task.id,req.logicalActionKey):undefined;
@@ -96,6 +105,50 @@ export class SqliteGoalAuthority{
     const notice=permitted.some(r=>r.mode==='notify');
     if(notice)this.transitions.event(req.now,run.id,task.id,'authority.notice',{capability:op.capability,risk:op.risk});
     return {admitted:true,reason:'authorized',actionId,notice};
+  }
+  scopeRequest(id:string):GoalScopeRequest|null{
+    const r=this.db.prepare('SELECT * FROM goal_scope_requests WHERE id=?').get(id);
+    return r?{id:String(r.id),taskId:String(r.task_id),attemptId:String(r.attempt_id),rootId:String(r.root_id),rootRevision:Number(r.root_revision),operation:JSON.parse(String(r.operation_json)),state:r.state as GoalScopeRequest['state'],createdAt:Number(r.created_at)}:null;
+  }
+  pendingScopeRequests(){return this.db.prepare("SELECT q.id FROM goal_scope_requests q JOIN goal_tasks t ON t.id=q.task_id WHERE q.state='pending' AND q.checkpoint_id IS NOT NULL AND t.state='waiting' AND t.blocker='authorization' ORDER BY q.created_at LIMIT 100").all().map(r=>this.scopeRequest(String(r.id))!);}
+  resolveScopeRequest(id:string,rootRevision:number,approved:boolean,now:number){
+    const request=this.scopeRequest(id),t=request?getTask(this.db,request.taskId):null,run=t?getRun(this.db,t.runId):null;
+    if(!request||!t||!run||getAttempt(this.db,request.attemptId)?.state!=='suspended'||request.state!=='pending'||request.rootRevision!==rootRevision||t.state!=='waiting'||t.blocker!=='authorization'||run.mode!=='running')return false;
+    const root=this.root(request.rootId),op=request.operation;
+    if(!root||root.revision!==rootRevision||root.revokedAt!==null||root.validUntil<=now||root.goalRevision!==run.goalRevision)return false;
+    if(approved){
+      if(root.rules.length>=128||root.rules.some(r=>goalRuleMatches(r,op)&&r.mode==='deny'))return false;
+      const rule={id:'scope-'+id,capability:op.capability,target:op.target,maxRisk:op.risk,mode:op.risk==='low'?'automatic' as const:op.risk==='medium'?'notify' as const:'approve' as const};
+      if(!this.install({...root,revision:root.revision+1,rules:[...root.rules,rule]}))return false;
+    }
+    this.db.prepare('UPDATE goal_scope_requests SET state=? WHERE id=?').run(approved?'approved':'rejected',id);
+    if(approved)this.transitions.apply(t,{type:'authorization_restored'},now);
+    return true;
+  }
+  reconcileScopeRequests(now:number){
+    let count=0;
+    for(const p of this.pendingScopeRequests()){
+      const t=getTask(this.db,p.taskId),r=t?getRun(this.db,t.runId):null,root=this.root(p.rootId);
+      if(!t||!r||!root||r.mode!=='running'||root.revokedAt!==null||root.validUntil<=now||root.goalRevision!==r.goalRevision||root.revision===p.rootRevision)continue;
+      const matching=root.rules.filter(rule=>goalRuleMatches(rule,p.operation));
+      if(matching.some(rule=>rule.mode==='deny'))this.db.prepare("UPDATE goal_scope_requests SET state='rejected' WHERE id=?").run(p.id);
+      else if(matching.some(rule=>risks.indexOf(rule.maxRisk)>=risks.indexOf(p.operation.risk))){
+        this.db.prepare("UPDATE goal_scope_requests SET state='approved' WHERE id=?").run(p.id);
+        this.transitions.apply(t,{type:'authorization_restored'},now);
+      }else this.db.prepare('UPDATE goal_scope_requests SET root_revision=? WHERE id=?').run(root.revision,p.id);
+      count++;
+    }
+    this.db.prepare("UPDATE goal_scope_requests SET state='cancelled' WHERE state='pending' AND task_id IN(SELECT id FROM goal_tasks WHERE state IN('succeeded','failed','cancelled'))").run();
+    return count;
+  }
+  readTargetAllowed(req:GoalOperationRequest,target:string){
+    if(req.operation.effect!=='read'||!this.operationActive(req))return false;
+    const child=this.child(req.taskAuthorizationId),root=child?this.root(child.rootId):null;
+    if(!child||!root)return false;
+    const operation={...req.operation,target},matching=root.rules.filter(r=>goalRuleMatches(r,operation));
+    if(matching.some(r=>r.mode==='deny'))return false;
+    const permitted=matching.filter(r=>child.ruleIds.includes(r.id)&&risks.indexOf(operation.risk)<=risks.indexOf(r.maxRisk));
+    return operation.risk!=='critical'&&permitted.length>0&&!permitted.some(r=>r.mode==='approve');
   }
   operationActive(req:GoalOperationRequest):boolean{
     const a=getAttempt(this.db,req.attemptId),t=a?getTask(this.db,a.taskId):null,r=t?getRun(this.db,t.runId):null;

@@ -99,6 +99,9 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   rejectTask(t:string,a:string,e:string,n:number){return this.tx(()=>this.execution.accept(t,a,e,n,true));}
   reconcileEffect(t:string,n:number){return this.tx(()=>this.execution.reconcileEffect(t,n));}
   suspendApproval(id:string,l:string,p:string,r:string,c:readonly string[],e:string,n:number){return this.tx(()=>this.suspensions.suspend(id,l,p,r,c,e,n));}
+  suspendScope(id:string,l:string,p:string,r:string,e:string,n:number){return this.tx(()=>this.suspensions.suspendScope(id,l,p,r,e,n));}
+  pendingScopeRequests(){return this.authority.pendingScopeRequests();}
+  resolveScopeRequest(id:string,v:number,approved:boolean,n:number){return this.tx(()=>this.authority.resolveScopeRequest(id,v,approved,n));}
   reconcileApprovals(n:number){return this.tx(()=>this.suspensions.reconcile(n));}
   stageArtifact(id:string,l:string,k:string,c:string,n:number){return this.tx(()=>this.artifacts.stage(id,l,k,c,n));}
   readDeclaredInput(id:string,l:string,k:string,a:string,n:number){return this.artifacts.input(id,l,k,a,n);}
@@ -107,6 +110,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   installOwnerAuthorization(root:GoalAuthorization){return this.tx(()=>this.authority.install(root));}
   restrictTaskAuthorization(c:TaskAuthorization,n:number,v:(c:TaskAuthorization,r:GoalAuthorization,n:number)=>boolean){return this.tx(()=>this.authority.restrict(c,n,v));}
   authorize(req:GoalOperationRequest,opValid:(op:GoalOperationRequest['operation'])=>boolean,v:(c:TaskAuthorization,r:GoalAuthorization,n:number)=>boolean){return this.tx(()=>this.authority.authorize(req,opValid,v));}
+  readTargetAllowed(req:GoalOperationRequest,target:string){return !this.isStopped()&&this.authority.readTargetAllowed(req,target);}
   operationActive(req:GoalOperationRequest){return this.authority.operationActive(req);}
   resolveApproval(id:string,key:string,yes:boolean,n:number){return this.tx(()=>this.authority.resolve(id,key,yes,n));}
   approval(id:string){return this.authority.approval(id);}

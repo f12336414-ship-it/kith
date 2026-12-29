@@ -30,5 +30,8 @@ try{
   const opencode=spawnSync(process.execPath,['scripts/build-goal-acp-image.mjs'],{encoding:'utf8',stdio:['ignore','pipe','inherit']});
   if(opencode.status!==0||!/^sha256:[a-f0-9]{64}$/.test(opencode.stdout.trim()))throw Error('Pinned actual ACP image unavailable');
   process.env.KITH_GOAL_OPENCODE_IMAGE=opencode.stdout.trim();
+  const chrome=process.env.KITH_GOAL_BROWSER_BIN??spawnSync('sh',['-c','command -v google-chrome || command -v chromium || command -v chromium-browser'],{encoding:'utf8'}).stdout?.trim();
+  if(!chrome)throw Error('Actual Chromium binary unavailable for browser acceptance');
+  process.env.KITH_GOAL_BROWSER_BIN=chrome;
   run(process.execPath,['--test','tests/*.test.mjs']);
 } catch(e){console.error('Real Docker acceptance gate failed:',e.message);process.exitCode=1;}

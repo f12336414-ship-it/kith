@@ -21,7 +21,7 @@ export class SqliteGoalEvidence{
     return true;
   }
   checkpoint(taskId:string){
-    const r=this.db.prepare('SELECT c.remaining,c.completed_json FROM goal_suspensions s JOIN goal_checkpoints c ON c.id=s.checkpoint_id WHERE s.task_id=?').get(taskId);
+    const r=this.db.prepare('SELECT c.remaining,c.completed_json FROM goal_attempts a JOIN goal_checkpoints c ON c.id=a.checkpoint_id WHERE a.task_id=? ORDER BY a.number DESC LIMIT 1').get(taskId);
     return r?{remaining:String(r.remaining),completed:JSON.parse(String(r.completed_json)) as string[]}:null;
   }
   recent(taskId:string,maxChars=12000){
@@ -39,6 +39,11 @@ export class SqliteGoalEvidence{
     const t=getTask(this.db,taskId),a=getAttempt(this.db,attemptId);
     if(!t||!a||a.taskId!==t.id||a.number!==t.attemptCount||!a.stopEvidence)return null;
     const facts:GoalEvidenceFact[]=[];
+    const run=getRun(this.db,t.runId);
+    if(run&&t.capabilities.includes('email.read')&&this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='goal_event_deliveries'").get()){
+      const event=this.db.prepare("SELECT e.source_id,e.event_id,e.data_json FROM goal_event_deliveries d JOIN goal_source_events e ON e.source_id=d.source_id AND e.event_id=d.event_id WHERE d.goal_id=? AND d.trigger_key=? AND e.event_type='email.received'").get(run.goalId,run.triggerKey);
+      if(event)facts.push({ref:'event:'+event.source_id+':'+event.event_id,kind:'read_receipt',capability:'email.read',text:'Verified inbox event metadata: '+this.sanitize(String(event.data_json))});
+    }
     if(a.observation)facts.push({ref:'observation:'+a.id,kind:'observation',text:this.sanitize(a.observation).slice(0,60000)});
     for(const row of this.db.prepare("SELECT id,content FROM goal_artifacts WHERE attempt_id=? AND state IN ('staged','accepted')").all(a.id))facts.push({ref:'artifact:'+row.id,kind:'artifact',text:this.sanitize(String(row.content))});
     for(const row of this.db.prepare('SELECT id,capability,result_text FROM goal_read_receipts WHERE attempt_id=?').all(a.id))facts.push({ref:'read:'+row.id,kind:'read_receipt',text:String(row.result_text),capability:String(row.capability)});

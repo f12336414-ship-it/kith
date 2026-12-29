@@ -1,3 +1,4 @@
+import type {GoalAuthorizationRule} from './goal-authority-types.js';
 import type {GoalBudgetPolicy} from './goal-budget.js';
 import type {GoalWorkerRegistration} from './goal-capability-types.js';
 export type GoalKind='once'|'recurring';
@@ -15,7 +16,7 @@ export type GoalTriggerSpec=
   |{id:string;kind:'event';eventType:string;sourceId:string;overlap:'queue'|'skip'};
 export interface GoalDefinition{
   id:string;kind:GoalKind;title:string;objective:string;acceptance:readonly string[];constraints:readonly string[];
-  authorizationRef:string|null;triggerSpec:readonly GoalTriggerSpec[]|null;requiredCapabilities?:readonly string[];
+  authorizationRef:string|null;authorizationProposal?:readonly GoalAuthorizationRule[];triggerSpec:readonly GoalTriggerSpec[]|null;requiredCapabilities?:readonly string[];
   maxTasksPerRun?:number;budget?:GoalBudgetPolicy;
 }
 export interface GoalRecord{definition:GoalDefinition;revision:number;state:GoalState}
@@ -48,6 +49,7 @@ export type GoalTaskEvent=
  |{type:'observed'}
  |{type:'interrupted'}
  |{type:'stopped';effect:'none'|'unknown'|'confirmed';planned:boolean;cancel:boolean}
+ |{type:'scope_suspended'}
  |{type:'suspended'}
  |{type:'approval_resolved';approved:boolean}
  |{type:'authorization_restored'}

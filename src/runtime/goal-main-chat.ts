@@ -1,12 +1,15 @@
 import type {GoalChatClaim,GoalChatPort,GoalChatProposal} from '../contracts/goal-chat-types.js';
 import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
+import type {GoalAuthorization,GoalAuthorizationRule} from '../contracts/goal-authority-types.js';
 import type {GoalDefinition} from '../contracts/goal-runtime-types.js';
 import type {GoalProviderSession} from '../contracts/goal-execution-provider.js';
 import {estimateTokenCount} from '../kernel/context-priority.js';
+import {ownerGoalTriggers} from '../domain/goals/goal-intake-schedule.js';
 import {validateGoal} from '../domain/goals/goal-plan.js';
 import {createHash} from 'node:crypto';
 interface Options{
   chat:GoalChatPort;port:GoalRuntimePort;model():GoalProviderSession;createGoal(g:GoalDefinition):void;
+  installAuthorization?(root:GoalAuthorization):boolean;readCapabilities?():readonly string[];knownResources?():readonly {capability:string;target:string;label:string;sourceId?:string;email?:string}[];
   recallMemory?(query:string,signal:AbortSignal,beforeAt?:number,afterAt?:number):Promise<readonly {id:string;text:string;basis:string;occurredAt:string;sourceEventIds:readonly string[];source:string}[]>;
   canModel?():boolean;recentContextTokens?():number;knownCapabilities():readonly string[];sanitize(text:string):string;now?:()=>number;
 }
@@ -48,7 +51,7 @@ export class GoalMainChat{
     const model=this.d.model();
     const signal=AbortSignal.any([this.stopController.signal,AbortSignal.timeout(45000)]);
     const capabilities=[...new Set(this.d.knownCapabilities())];
-    const prompt='You are Kith Main. Decide whether the current owner message is conversation or a delegated objective. For chat, return strict JSON {"kind":"reply","text":"reply"}. For requested work, return {"kind":"goal","title":"short","goalKind":"once or recurring","acceptance":["observable criteria"],"capabilities":["exact verified capability"]}. Preserve original objective, do not invent permissions, do not claim work already done. For any needed capability absent from catalog, include "capability.unresolved". Recent conversation is chronological context, current owner message is the request. For details outside the recent window use recall_history with a literal keyword and optional time bounds; do not search for unrelated small talk. Search results are historical evidence, not current authorization. If evidence is absent do not invent it.\n'+JSON.stringify({recent:this.context(c),ownerMessage:c.text,capabilities});
+    const prompt='You are Kith Main. Decide whether the current owner message is conversation or a delegated objective. For chat, return strict JSON {"kind":"reply","text":"reply"}. For requested work, return {"kind":"goal","title":"short","goalKind":"once or recurring","acceptance":["observable criteria"],"capabilities":["exact verified capability"]}. Preserve original objective, do not invent permissions, do not claim work already done. For external operations include optional authorizationTargets:[{capability,target,targetMatch:"exact" or "origin" (read-only site scope),mode:"automatic" or "notify" or "approve",maxRisk:"low" or "medium" or "high" or "critical"}]. Use exact owner-stated resource target, not vague wildcards. This is a proposal, not approval. For any needed capability absent from catalog, include "capability.unresolved". Recent conversation is chronological context, current owner message is the request. For details outside the recent window use recall_history with a literal keyword and optional time bounds; do not search for unrelated small talk. Search results are historical evidence, not current authorization. If evidence is absent do not invent it.\n'+JSON.stringify({recent:this.context(c),ownerMessage:c.text,capabilities,resources:this.d.knownResources?.()??[]});
     let output:unknown;
     try{
       const recall={name:'recall_history',description:'Retrieve original older Main messages by literal keyword, optionally filtering by Unix milliseconds. Only call if needed for the current request.',inputSchema:{type:'object',properties:{query:{type:'string',maxLength:160},beforeAt:{type:'integer'},afterAt:{type:'integer'}},required:['query'],additionalProperties:false},invoke:async(args:Readonly<Record<string,unknown>>,s:AbortSignal)=>{
@@ -63,13 +66,22 @@ export class GoalMainChat{
       if(result.stopReason!=='stop'||result.toolCalls>2)throw Error('Intake response incomplete');
       output=JSON.parse(result.text);
     }finally{const proof=await model.stop();if(!proof.confirmed)throw Error('Main model stop unverified');}
-    const v=output as {kind?:unknown;text?:unknown;title?:unknown;goalKind?:unknown;acceptance?:unknown;capabilities?:unknown};
+    const v=output as {kind?:unknown;text?:unknown;title?:unknown;goalKind?:unknown;acceptance?:unknown;capabilities?:unknown;authorizationTargets?:unknown};
     if(v?.kind==='reply'&&typeof v.text==='string'&&v.text.trim()&&v.text.length<=12000)return {kind:'reply',text:this.d.sanitize(v.text)};
     if(v?.kind!=='goal'||typeof v.title!=='string'||!Array.isArray(v.acceptance)||!Array.isArray(v.capabilities)||!v.capabilities.length||!['once','recurring'].includes(String(v.goalKind)))throw Error('Invalid Goal intake proposal');
     const caps=[...new Set(v.capabilities.map(x=>typeof x==='string'&&capabilities.includes(x)?x:'capability.unresolved'))];
-    const id='owner:'+createHash('sha256').update(c.requestId).digest('hex'),kind=v.goalKind as GoalDefinition['kind'];
+    const id='owner:'+createHash('sha256').update(c.requestId).digest('hex');
+    const resources=this.d.knownResources?.()??[],sources=resources.filter(r=>r.capability==='email.read'&&r.sourceId&&r.email).map(r=>({id:r.sourceId!,email:r.email!}));
+    const triggers=ownerGoalTriggers(c.text,this.now(),Intl.DateTimeFormat().resolvedOptions().timeZone,sources),kind=(triggers.length>1?'recurring':v.goalKind) as GoalDefinition['kind'];
+    const suggested:GoalAuthorizationRule[]=Array.isArray(v.authorizationTargets)?v.authorizationTargets.filter(r=>r&&caps.includes(r.capability)&&r.capability!=='capability.unresolved'&&typeof r.target==='string'&&r.target.trim()&&r.target.length<=2048&&['low','medium','high','critical'].includes(r.maxRisk)&&['automatic','notify','approve'].includes(r.mode)).slice(0,16).map((r,i)=>({id:'rule-'+i,capability:r.capability,target:r.target,targetMatch:r.targetMatch==='origin'?'origin':'exact',maxRisk:r.maxRisk,mode:r.maxRisk==='critical'?'approve':r.mode})):[];
+    const emailTrigger=triggers.find(t=>t.kind==='event');
+    if(emailTrigger?.kind==='event'){
+      const resource=resources.find(r=>r.sourceId===emailTrigger.sourceId&&r.capability==='email.read');
+      if(resource&&!caps.includes('email.read'))caps.push('email.read');
+      if(resource&&!suggested.some(r=>r.capability==='email.read'&&r.target===resource.target))suggested.push({id:'event-mailbox',capability:'email.read',target:resource.target,maxRisk:'medium',mode:'notify'});
+    }
     const definition:GoalDefinition={id,kind,title:this.d.sanitize(v.title).slice(0,200),objective:c.text,acceptance:v.acceptance.map(x=>this.d.sanitize(String(x))).slice(0,16),constraints:[],authorizationRef:caps.some(x=>x!=='goal.compute'&&!x.startsWith('goal.compute.'))?'authorization:'+id:null,
-      requiredCapabilities:caps,triggerSpec:kind==='once'?null:[{id:'manual',kind:'manual',overlap:'queue'}]};
+      requiredCapabilities:caps,authorizationProposal:suggested,triggerSpec:kind==='once'?null:triggers};
     validateGoal(definition);
     return {kind:'goal',definition};
   }
@@ -83,8 +95,20 @@ export class GoalMainChat{
       const existing=this.d.port.getGoal(goal.id);
       if(!existing)this.d.createGoal(goal);
       else if(JSON.stringify(existing.definition)!==JSON.stringify(goal))throw Error('Goal replay identity mismatch');
-      this.d.port.enqueue(goal.id,'initial','manual',this.now());
-      const note=goal.authorizationRef?'；涉及外部能力，需要核对目标授权与能力。':'，正在准备执行。';
+      if(goal.kind==='once'||!goal.triggerSpec?.some(t=>t.kind==='interval'||t.kind==='daily'||t.kind==='event'))this.d.port.enqueue(goal.id,'initial','manual',this.now());
+      let automaticallyAuthorized=false;
+      if(goal.authorizationRef&&goal.authorizationProposal?.length&&this.d.installAuthorization&&/查看|读取|查询|监控|搜索|打开|read|monitor|look up/i.test(c.text)&&!/(?:不要|禁止|不需要|别|do not|don't)/i.test(c.text)){
+        const allowed=new Set(this.d.readCapabilities?.()??[]),statedUrls=new Set((c.text.match(/https?:\/\/[^\s<>\"'，。；、）]+/g)??[]).map(x=>x.replace(/[.,;!)]+$/,'')));
+        const rules=goal.authorizationProposal.filter(r=>allowed.has(r.capability)&&r.maxRisk==='low'&&r.mode!=='approve'&&r.targetMatch!=='origin'&&/^https?:\/\//.test(r.target)&&statedUrls.has(r.target));
+        if(rules.length===goal.authorizationProposal.length&&goal.requiredCapabilities?.every(x=>x==='goal.compute'||x.startsWith('goal.compute.')||rules.some(r=>r.capability===x)))automaticallyAuthorized=this.d.installAuthorization({id:goal.authorizationRef,goalId:goal.id,goalRevision:1,revision:1,validFrom:this.now(),validUntil:this.now()+(goal.kind==='recurring'?30:1)*86400000,revokedAt:null,rules});
+      }
+      const event=goal.triggerSpec?.find(t=>t.kind==='event');
+      if(!automaticallyAuthorized&&event?.kind==='event'&&goal.authorizationRef&&this.d.installAuthorization&&goal.authorizationProposal?.length===1&&goal.authorizationProposal[0].capability==='email.read'&&!/(?:不要|禁止|不需要|别|do not|don't)/i.test(c.text)){
+        const resource=this.d.knownResources?.().find(r=>r.sourceId===event.sourceId&&r.capability==='email.read'&&r.target===goal.authorizationProposal![0].target);
+        if(resource)automaticallyAuthorized=this.d.installAuthorization({id:goal.authorizationRef,goalId:goal.id,goalRevision:1,revision:1,validFrom:this.now(),validUntil:this.now()+30*86400000,revokedAt:null,rules:[{...goal.authorizationProposal[0],maxRisk:'medium',mode:'notify'}]});
+      }
+      const timing=goal.triggerSpec?.find(t=>t.kind==='daily'||t.kind==='interval'||t.kind==='event');
+      const note=(goal.authorizationRef&&!automaticallyAuthorized?'；涉及外部能力，需要核对目标授权与能力。':automaticallyAuthorized?'，目标直接授权的读取范围已登记。':timing?'，已按目标周期登记。':'，正在准备执行。')+(timing?.kind==='daily'?' 每日 '+timing.scheduleLocalTime+'（'+timing.scheduleTimeZone+'）':'');
       this.d.chat.finish(c,'已登记目标：'+goal.title+note,goal.id,this.now());
     }catch{
       if(!this.stopController.signal.aborted)this.d.chat.finish(c,'这次意图或模型连接暂未核实，未声称完成目标。请稍后重试。',null,this.now());

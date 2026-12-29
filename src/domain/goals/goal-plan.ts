@@ -1,4 +1,5 @@
 import type {GoalDefinition,GoalTaskSpec} from '../../contracts/goal-runtime-types.js';
+import {riskLevel} from './goal-authority.js';
 import {validGoalBudget} from '../../contracts/goal-budget.js';
 const id=/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const cap=/^[a-z][a-z0-9_.-]{0,127}$/;
@@ -9,6 +10,7 @@ export function validateGoal(g:GoalDefinition){
     !list(g.acceptance,16,x=>text(x,1000))||!g.acceptance.length||!list(g.constraints,32,x=>text(x,1000))||
     g.authorizationRef!==null&&!text(g.authorizationRef,256)||g.requiredCapabilities&&!list(g.requiredCapabilities,32,x=>cap.test(x))||
     g.budget!==undefined&&!validGoalBudget(g.budget)||g.maxTasksPerRun!==undefined&&(!Number.isSafeInteger(g.maxTasksPerRun)||g.maxTasksPerRun<1||g.maxTasksPerRun>64))throw Error('Invalid Goal definition');
+  if(g.authorizationProposal!==undefined&&(!Array.isArray(g.authorizationProposal)||g.authorizationProposal.length>32||new Set(g.authorizationProposal.map(r=>r.id)).size!==g.authorizationProposal.length||g.authorizationProposal.some(r=>!id.test(r.id)||!cap.test(r.capability)||!text(r.target,2048)||riskLevel(r.maxRisk)<0||r.targetMatch!==undefined&&!['exact','origin'].includes(r.targetMatch)||!['automatic','notify','approve','deny'].includes(r.mode))))throw Error('Invalid suggested Goal authorization scope');
   if(g.kind==='once'&&g.triggerSpec!==null||g.kind==='recurring'&&(!g.triggerSpec?.length||g.triggerSpec.length>16))throw Error('Invalid trigger lifecycle');
   const keys=new Set<string>();
   for(const t of g.triggerSpec??[]){

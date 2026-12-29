@@ -1,3 +1,4 @@
+import type {GoalSourceEvent} from './goal-event-trigger.js';
 import type {GoalDefinition,GoalOccurrence,GoalRunSnapshot,GoalTaskSpec,GoalAttempt,GoalTaskSnapshot} from './goal-runtime-types.js';
 export interface GoalPlanClaim {occurrence:GoalOccurrence;token:string;tasks:readonly GoalTaskSpec[]|null}
 export interface GoalVerificationClaim {subject:'task'|'run';id:string;runId:string;attemptId:string|null;token:string}
@@ -14,4 +15,4 @@ export interface GoalSchedulingPort{
   verificationStatus?(runId:string):readonly {subject:'task'|'run';id:string;state:string;reason:string|null}[];
   wakeVerification(subject:'task'|'run',id:string,now:number):boolean;
 }
-export interface GoalOccurrencePlanInput{occurrence:GoalOccurrence;definition:GoalDefinition;signal:AbortSignal}
+export interface GoalOccurrencePlanInput{occurrence:GoalOccurrence;definition:GoalDefinition;event?:GoalSourceEvent|null;signal:AbortSignal}

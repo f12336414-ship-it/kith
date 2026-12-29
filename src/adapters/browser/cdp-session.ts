@@ -65,6 +65,7 @@ function resolveKeySpec(rawKey: string): { key: string; code: string; vk: number
 export class CdpSessionClient {
   private ws: WebSocket;
   private nextId = 1;
+  private readonly listeners=new Map<string,Set<(params:Record<string,unknown>)=>void>>();
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 
   private constructor(ws: WebSocket) {
@@ -111,20 +112,26 @@ export class CdpSessionClient {
     });
   }
 
+  onEvent(method:string,fn:(params:Record<string,unknown>)=>void){
+    const listeners=this.listeners.get(method)??new Set();
+    listeners.add(fn);this.listeners.set(method,listeners);
+    return ()=>listeners.delete(fn);
+  }
+
   close(): void {
     try { this.ws.close(); } catch {}
   }
 
   private onMessage(raw: unknown): void {
     try {
-      const msg = JSON.parse(String(raw)) as { id?: number; result?: unknown; error?: { message?: string } };
+      const msg = JSON.parse(String(raw)) as { id?: number; result?: unknown; error?: { message?: string };method?:string;params?:Record<string,unknown> };
       if (typeof msg.id === 'number') {
         const waiter = this.pending.get(msg.id);
         if (!waiter) return;
         this.pending.delete(msg.id);
         if (msg.error) waiter.reject(new Error(msg.error.message || 'CDP command failed'));
         else waiter.resolve(msg.result);
-      }
+      }else if(msg.method)for(const fn of this.listeners.get(msg.method)??[])fn(msg.params??{});
     } catch {}
   }
 

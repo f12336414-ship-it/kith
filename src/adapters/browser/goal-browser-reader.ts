@@ -1,0 +1,122 @@
+import {createHash} from 'node:crypto';
+import type {GoalBrowserContext,GoalBrowserJournal,GoalBrowserResource} from '../../contracts/goal-browser.js';
+import type {GoalManagedAdapterTool} from '../../contracts/goal-execution-provider.js';
+import {CdpSessionClient} from './cdp-session.js';
+import {resolveBrowserWsUrl} from './cdp-profile.js';
+import {evalCdpValue,fetchCdpTargets,readCdpMeta,waitForCdpReady,sleep} from './cdp-browser-guards.js';
+import {buildExtractScript} from './cdp-browser-scripts.js';
+const digest=(x:unknown)=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
+interface Profile{origin:string;subresourceOrigins:readonly string[];connect():Promise<string>;name:string}
+type TargetInfo={targetId:string;type:string;url:string};
+const isLocalEndpoint=(v:string)=>/^http:\/\/127\.0\.0\.1:\d+$/.test(v);
+async function browserIdentity(endpoint:string){
+  if(!isLocalEndpoint(endpoint))throw Error('Only an owned loopback browser is admissible');
+  const r=await fetch(endpoint+'/json/version',{signal:AbortSignal.timeout(3000),redirect:'error'});
+  const ws=r.ok?await resolveBrowserWsUrl(r):null;
+  if(!ws||!/^ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[a-zA-Z0-9-]+$/.test(ws))throw Error('Browser identity unavailable');
+  return ws;
+}
+async function targets(cdp:CdpSessionClient){
+  const r=await cdp.send('Target.getTargets') as {targetInfos?:TargetInfo[]};
+  if(!Array.isArray(r.targetInfos))throw Error('Browser target listing unavailable');
+  return r.targetInfos;
+}
+function urlFor(raw:unknown,origin:string){
+  if(typeof raw!=='string'||raw.length>2048)return null;
+  try{const u=new URL(raw);return u.origin===origin&&!u.username&&!u.password&&['http:','https:'].includes(u.protocol)?u.href:null;}
+  catch{return null;}
+}
+/** A managed owner-profile read: target identity is journaled before navigation. No model-provided CDP, JavaScript, clicks or file paths. */
+export class GoalBrowserReader{
+  constructor(private readonly journal:GoalBrowserJournal,private readonly now=Date.now){}
+  tools(profile:Profile):GoalManagedAdapterTool[]{
+    const version=digest(['goal-browser-reader-v1',profile.name,profile.origin,profile.subresourceOrigins]),binding={id:'browser:'+profile.name,version};
+    const names=[{name:'browser_read_'+digest(profile.name).slice(0,8),capability:'browser.read',screenshot:false},{name:'browser_screenshot_'+digest(profile.name).slice(0,8),capability:'browser.screenshot',screenshot:true}];
+    return names.map(s=>({name:s.name,description:(s.screenshot?'Capture an owned-page screenshot from ':'Read visible page text and links from ')+profile.origin,inputSchema:{type:'object',properties:{url:{type:'string',maxLength:2048}},required:['url'],additionalProperties:false},binding,
+      classify:args=>{
+        const url=urlFor(args.url,profile.origin);
+        if(!url||Object.keys(args).some(k=>k!=='url'))return null;
+        const argumentDigest=digest([url,s.screenshot,profile.name]);
+        return {logicalActionKey:s.capability+':'+argumentDigest,operation:{adapterId:binding.id,capability:s.capability,target:url,argumentDigest,risk:'low',effect:'read',verified:true,systemBoundary:'permitted',reviewPreview:(s.screenshot?'截图 ':'读取 ')+url}};
+      },
+      call:async(args,signal,confirm,context)=>{
+        const url=urlFor(args.url,profile.origin);
+        if(!url||!context||!confirm())throw Error('Scoped browser read denied');
+        return this.read(profile,url,s.screenshot,context,signal,confirm);
+      }}));
+  }
+  private async read(profile:Profile,url:string,screenshot:boolean,context:GoalBrowserContext,signal:AbortSignal,confirm:()=>boolean){
+    const endpoint=await profile.connect(),daemon=await browserIdentity(endpoint);
+    signal.throwIfAborted();
+    if(!confirm())throw Error('Browser scope ended');
+    const r=this.journal.reserve(context,daemon,endpoint,this.now());
+    if(!r)throw Error('Browser resource admission denied');
+    let page:CdpSessionClient|undefined;
+    try{
+      const browser=await CdpSessionClient.connect(daemon);
+      let id:string;
+      try{
+        const created=await browser.send('Target.createTarget',{url:r.marker,background:true},5000) as {targetId:string};
+        id=created.targetId;
+      }finally{browser.close();}
+      if(!this.journal.bind(r.id,id))throw Error('Owned browser target not bound');
+      const target=(await fetchCdpTargets(endpoint)).find(t=>t.id===id);
+      if(!target||target.url!==r.marker)throw Error('Owned browser target unavailable');
+      page=await CdpSessionClient.connect(endpoint.replace('http:','ws:')+'/devtools/page/'+id);
+      const permitted=(target:string)=>urlFor(target,profile.origin)!==null&&(target===url||context.canReadTarget?.(target)===true)&&confirm()&&!signal.aborted;
+      let filterFailed=false;
+      const resources=new Set([profile.origin,...profile.subresourceOrigins]);
+      const cdp=page;
+      cdp.onEvent('Fetch.requestPaused',event=>{
+        const req=event.request as {url:string;method:string},requestId=event.requestId;
+        let allowed=false;
+        try{
+          const u=new URL(req.url),method=['GET','HEAD','OPTIONS'].includes(req.method);
+          allowed=method&&!signal.aborted&&confirm()&&(!u.username&&!u.password)&&(event.resourceType==='Document'?permitted(req.url):resources.has(u.origin));
+        }catch{}
+        void cdp.send(allowed?'Fetch.continueRequest':'Fetch.failRequest',allowed?{requestId}:{requestId,errorReason:'BlockedByClient'}).catch(()=>{filterFailed=true;});
+      });
+      await cdp.send('Network.enable');
+      await cdp.send('Network.setBypassServiceWorker',{bypass:true});
+      await cdp.send('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]});
+      signal.throwIfAborted();
+      if(!confirm()||!this.journal.admitNavigation(r.id,context,this.now()))throw Error('Browser navigation fenced');
+      const nav=await cdp.send('Page.navigate',{url},15000) as {errorText?:string};
+      if(nav.errorText)throw Error('Scoped navigation blocked or unavailable');
+      await waitForCdpReady(cdp,800);
+      const meta=await readCdpMeta(cdp,id);
+      if(filterFailed||!permitted(meta.url))throw Error('Browser redirected outside the goal scope');
+      const extracted=await evalCdpValue<Record<string,unknown>>(cdp,buildExtractScript(undefined,true,16000,60));
+      if(!permitted(String(extracted.url))||filterFailed)throw Error('Browser scope changed during observation');
+      if(!screenshot)return {url:meta.url,title:meta.title,text:extracted.text,links:extracted.links};
+      const raw=await cdp.send('Page.captureScreenshot',{format:'jpeg',quality:75,captureBeyondViewport:false},10000) as {data?:string};
+      const after=await readCdpMeta(cdp,id);
+      if(!raw.data||raw.data.length>2800000||!permitted(after.url)||after.url!==meta.url)throw Error('Screenshot unavailable or target changed');
+      const artifact=this.journal.saveScreenshot(context,after.url,Buffer.from(raw.data,'base64'),this.now());
+      if(!artifact)throw Error('Screenshot artifact admission denied');
+      return {url:after.url,title:after.title,artifactId:artifact,mimeType:'image/jpeg'};
+    }finally{
+      try{if(!await this.stop(r.id))throw Error('Browser target stop unverified');}
+      finally{page?.close();}
+    }
+  }
+  async stop(id:string){
+    const r=this.journal.get(id);
+    if(!r)return false;
+    if(r.cleaned)return true;
+    if(await browserIdentity(r.endpoint)!==r.daemon)return false;
+    const cdp=await CdpSessionClient.connect(r.daemon);
+    try{
+      const present=await targets(cdp),target=r.targetId?present.find(t=>t.targetId===r.targetId):present.find(t=>t.type==='page'&&t.url===r.marker);
+      if(target){
+        if(target.type!=='page')return false;
+        await cdp.send('Target.closeTarget',{targetId:target.targetId}).catch(()=>{});
+        const deadline=Date.now()+3000;
+        while((await targets(cdp)).some(t=>t.targetId===target.targetId)){if(Date.now()>=deadline)return false;await sleep(100);}
+        if(await browserIdentity(r.endpoint)!==r.daemon)return false;
+        return this.journal.markStopped(id,'verified_browser_tab_absent:'+target.targetId,true);
+      }
+      return this.journal.markStopped(id,r.targetId?'verified_browser_tab_absent:'+r.targetId:'browser_navigation_never_admitted',!!r.targetId);
+    }finally{cdp.close();}
+  }
+}

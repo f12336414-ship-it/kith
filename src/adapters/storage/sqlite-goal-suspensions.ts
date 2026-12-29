@@ -19,6 +19,17 @@ export class SqliteGoalSuspensions{
     this.transitions.apply(t,{type:'suspended'},now);
     return true;
   }
+  suspendScope(id:string,lease:string,requestId:string,remaining:string,stopEvidence:string,now:number){
+    const a=getAttempt(this.db,id),t=a?getTask(this.db,a.taskId):null,r=t?getRun(this.db,t.runId):null,p=this.authority.scopeRequest(requestId);
+    if(!a||!t||!r||!p||p.attemptId!==a.id||p.taskId!==t.id||p.state!=='pending'||a.state!=='running'||a.leaseToken!==lease||a.leaseUntil<=now||a.number!==t.attemptCount||t.state!=='running'||r.mode!=='running'||!remaining.trim()||remaining.length>12000||!stopEvidence.trim()||!this.attempts.resourcesStopped(id))return false;
+    if(this.db.prepare("SELECT 1 FROM goal_action_attempts WHERE attempt_id=? AND state IN ('reserved','unknown')").get(id))return false;
+    const checkpoint=randomUUID();
+    this.db.prepare('INSERT INTO goal_checkpoints VALUES(?,?,?,?,?)').run(checkpoint,id,remaining,'[]',now);
+    this.db.prepare("UPDATE goal_attempts SET state='suspended',stop_evidence=?,checkpoint_id=? WHERE id=?").run(stopEvidence,checkpoint,id);
+    this.db.prepare('UPDATE goal_scope_requests SET checkpoint_id=? WHERE id=?').run(checkpoint,requestId);
+    this.transitions.apply(t,{type:'scope_suspended'},now);
+    return true;
+  }
   reconcile(now:number){
     safeTime(now);
     this.db.prepare("UPDATE goal_approvals SET state='expired' WHERE expires_at<=? AND state IN ('pending','approved') AND used_at IS NULL").run(now);
@@ -29,9 +40,11 @@ export class SqliteGoalSuspensions{
       const r=getRun(this.db,t.runId);
       if(!r||r.mode!=='running')continue;
       if(p.state==='pending')continue;
-      this.transitions.apply(t,{type:'approval_resolved',approved:p.state==='approved'&&this.authority.scopeValid(t,now)},now);
+      const source=this.db.prepare('SELECT root_id,root_revision FROM goal_approvals WHERE id=?').get(p.id),root=source?this.authority.root(String(source.root_id)):null;
+      const reevaluate=p.state==='cancelled'&&root&&root.revision!==Number(source!.root_revision)&&this.authority.scopeValid(t,now);
+      this.transitions.apply(t,{type:'approval_resolved',approved:p.state==='approved'&&this.authority.scopeValid(t,now)||!!reevaluate},now);
       n++;
     }
-    return n;
+    return n+this.authority.reconcileScopeRequests(now);
   }
 }

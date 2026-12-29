@@ -13,6 +13,7 @@ export interface GoalRuntimePort{
   claim(taskId:string,now:number,leaseMs:number):GoalClaim|null;renew(id:string,lease:string,now:number,leaseMs:number):boolean;
   observe(id:string,lease:string,text:string,now:number):boolean;interrupt(id:string,lease:string,now:number,planned?:boolean):boolean;expireLeases(now:number):number;
   suspendApproval(id:string,lease:string,approvalId:string,remaining:string,completed:readonly string[],stopEvidence:string,now:number):boolean;
+  suspendScope?(id:string,lease:string,requestId:string,remaining:string,stopEvidence:string,now:number):boolean;
   reconcileApprovals(now:number):number;reconcileEffect(taskId:string,now:number):boolean;
   stageArtifact(id:string,lease:string,key:string,content:string,now:number):string|null;
   readDeclaredInput(id:string,lease:string,taskKey:string,artifactKey:string,now:number):{id:string;content:string;digest:string}|null;
