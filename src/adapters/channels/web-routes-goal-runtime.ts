@@ -13,7 +13,7 @@ interface Options{
   port:GoalRuntimePort;store:GoalSchedulingPort;chat?:{submit(id:string,text:string):GoalChatMessage|null;history(n?:number):readonly GoalChatMessage[]};
   createGoal(g:GoalDefinition):void;installRoot(root:GoalAuthorization):boolean;
   authorization?(id:string):GoalAuthorization|null;
-  pendingScopeRequests?():readonly GoalScopeRequest[];resolveScopeRequest?(id:string,revision:number,approved:boolean,now:number):boolean;
+  pendingScopeRequests?():readonly GoalScopeRequest[];resolveScopeRequest?(id:string,revision:number,approved:boolean,now:number,mode?:'automatic'|'notify'|'approve'):boolean;
   pendingApprovals():readonly GoalApproval[];resolveApproval(id:string,key:string,approved:boolean,now:number):boolean;
   mode?():string;isStopped():boolean;emergencyStop(stopped:boolean,now:number):boolean;
   browserArtifacts?(taskId:string):readonly {id:string;target:string;createdAt:number;bytes:number}[];browserArtifact?(id:string):Uint8Array|null;
@@ -85,7 +85,8 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
         if(accepted)d.port.reconcileWorkers(now);
       }else if(scope&&d.resolveScopeRequest){
         if(!Number.isSafeInteger(body.rootRevision)||typeof body.approved!=='boolean')throw new HttpError(400,'目标授权请求无效');
-        accepted=d.resolveScopeRequest(decodeURIComponent(scope[1]),Number(body.rootRevision),body.approved,now);
+        if(body.mode!==undefined&&!['automatic','notify','approve'].includes(String(body.mode)))throw new HttpError(400,'授权方式无效');
+        accepted=d.resolveScopeRequest(decodeURIComponent(scope[1]),Number(body.rootRevision),body.approved,now,body.mode as 'automatic'|'notify'|'approve'|undefined);
       }else if(approval){
         if(typeof body.operationKey!=='string'||typeof body.approved!=='boolean')throw new HttpError(400,'缺少准确审批参数');
         accepted=d.resolveApproval(decodeURIComponent(approval[1]),body.operationKey,body.approved,now);

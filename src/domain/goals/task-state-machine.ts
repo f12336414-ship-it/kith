@@ -10,6 +10,7 @@ export function reduceGoalTask(t:GoalTaskSnapshot,e:GoalTaskEvent):GoalTaskSnaps
   switch(e.type){
     case 'dependencies_ready':if(t.state==='waiting'&&t.blocker==='dependencies')return next(t,'ready');break;
     case 'dependency_failed':if(t.state==='waiting'&&t.blocker==='dependencies')return next(t,'cancelled');break;
+    case 'authorization_missing':if(t.state==='ready')return next(t,'waiting','authorization_missing');break;
     case 'budget_blocked':if(t.state==='ready')return next(t,'waiting','budget');break;
     case 'budget_extended':if(t.state==='waiting'&&t.blocker==='budget')return next(t,'ready');break;
     case 'claimed':if(t.state==='ready'&&t.failedAttempts<t.maxAttempts&&t.attemptCount<12)return next(t,'running',null,{attemptCount:t.attemptCount+1});break;
@@ -25,7 +26,7 @@ export function reduceGoalTask(t:GoalTaskSnapshot,e:GoalTaskEvent):GoalTaskSnaps
     case 'suspended':if(t.state==='running')return next(t,'waiting','approval');break;
     case 'approval_resolved':
       if(t.state==='waiting'&&t.blocker==='approval')return e.approved?next(t,'ready'):next(t,'waiting','authorization');break;
-    case 'authorization_restored':if(t.state==='waiting'&&t.blocker==='authorization')return next(t,'ready');break;
+    case 'authorization_restored':if(t.state==='waiting'&&(t.blocker==='authorization'||t.blocker==='authorization_missing'))return next(t,'ready');break;
     case 'effect_resolved':
       if(t.state==='waiting'&&t.blocker==='effect_unverified')return e.effect==='confirmed'?next(t,e.cancel?'cancelled':'verifying'):retry(t,false,e.cancel);break;
     case 'accepted':if(t.state==='verifying'&&e.evidence.trim())return next(t,'succeeded',null,{acceptedEvidence:e.evidence});break;

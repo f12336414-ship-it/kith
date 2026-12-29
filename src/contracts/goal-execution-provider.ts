@@ -10,7 +10,8 @@ export interface GoalProviderSession{
 export interface GoalManagedAdapterTool{
   name:string;description:string;inputSchema:Record<string,unknown>;binding:{id:string;version:string};
   classify(args:Readonly<Record<string,unknown>>):{operation:VerifiedGoalOperation;logicalActionKey:string}|null;
-  call(args:Readonly<Record<string,unknown>>,signal:AbortSignal,confirm:()=>boolean,context?:{attemptId:string;taskId:string;leaseToken:string;canReadTarget?:(target:string)=>boolean}):Promise<unknown>;
+  call(args:Readonly<Record<string,unknown>>,signal:AbortSignal,confirm:()=>boolean,context?:{attemptId:string;taskId:string;leaseToken:string;canReadTarget?:(target:string)=>boolean;actionId?:string}):Promise<unknown>;
+  reconcileEffect?(operation:VerifiedGoalOperation,actionId:string,signal:AbortSignal):Promise<GoalEffectProof>;
   verifyEffect?(args:Readonly<Record<string,unknown>>,result:unknown,signal:AbortSignal):Promise<GoalEffectProof>;
 }
 export interface GoalReadReceipt{attemptId:string;capability:string;bindingId:string;bindingVersion:string;target:string;result:string}

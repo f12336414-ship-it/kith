@@ -22,7 +22,9 @@ export class SqliteGoalAuthority{
   scopeValid(task:GoalTaskSnapshot,now:number){
     const run=getRun(this.db,task.runId);
     if(!run)return false;
-    return run.definition.authorizationRef?!!this.currentRoot(run.definition.authorizationRef,run.goalId,run.goalRevision,now):task.effectRisk==='read_only';
+    if(!run.definition.authorizationRef)return task.effectRisk==='read_only';
+    const root=this.currentRoot(run.definition.authorizationRef,run.goalId,run.goalRevision,now);
+    return !!root&&task.capabilities.every(c=>c==='goal.compute'||c.startsWith('goal.compute.')||root.rules.some(r=>r.capability===c&&r.mode!=='deny'));
   }
   install(root:GoalAuthorization){
     const goal=getGoal(this.db,root.goalId),prior=this.root(root.id);
@@ -111,14 +113,16 @@ export class SqliteGoalAuthority{
     return r?{id:String(r.id),taskId:String(r.task_id),attemptId:String(r.attempt_id),rootId:String(r.root_id),rootRevision:Number(r.root_revision),operation:JSON.parse(String(r.operation_json)),state:r.state as GoalScopeRequest['state'],createdAt:Number(r.created_at)}:null;
   }
   pendingScopeRequests(){return this.db.prepare("SELECT q.id FROM goal_scope_requests q JOIN goal_tasks t ON t.id=q.task_id WHERE q.state='pending' AND q.checkpoint_id IS NOT NULL AND t.state='waiting' AND t.blocker='authorization' ORDER BY q.created_at LIMIT 100").all().map(r=>this.scopeRequest(String(r.id))!);}
-  resolveScopeRequest(id:string,rootRevision:number,approved:boolean,now:number){
+  resolveScopeRequest(id:string,rootRevision:number,approved:boolean,now:number,mode?:'automatic'|'notify'|'approve'){
     const request=this.scopeRequest(id),t=request?getTask(this.db,request.taskId):null,run=t?getRun(this.db,t.runId):null;
     if(!request||!t||!run||getAttempt(this.db,request.attemptId)?.state!=='suspended'||request.state!=='pending'||request.rootRevision!==rootRevision||t.state!=='waiting'||t.blocker!=='authorization'||run.mode!=='running')return false;
     const root=this.root(request.rootId),op=request.operation;
     if(!root||root.revision!==rootRevision||root.revokedAt!==null||root.validUntil<=now||root.goalRevision!==run.goalRevision)return false;
     if(approved){
       if(root.rules.length>=128||root.rules.some(r=>goalRuleMatches(r,op)&&r.mode==='deny'))return false;
-      const rule={id:'scope-'+id,capability:op.capability,target:op.target,maxRisk:op.risk,mode:op.risk==='low'?'automatic' as const:op.risk==='medium'?'notify' as const:'approve' as const};
+      const selected=op.risk==='critical'?'approve':mode??(op.risk==='low'?'automatic':op.risk==='medium'?'notify':'approve');
+      if(!['automatic','notify','approve'].includes(selected))return false;
+      const rule={id:'scope-'+id,capability:op.capability,target:op.target,maxRisk:op.risk,mode:selected};
       if(!this.install({...root,revision:root.revision+1,rules:[...root.rules,rule]}))return false;
     }
     this.db.prepare('UPDATE goal_scope_requests SET state=? WHERE id=?').run(approved?'approved':'rejected',id);

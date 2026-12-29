@@ -8,7 +8,7 @@ export type GoalRunMode='running'|'paused'|'cancelling';
 export type GoalTaskState='waiting'|'ready'|'running'|'verifying'|'succeeded'|'failed'|'cancelled';
 export type AttemptState='running'|'ended'|'interrupted'|'suspended';
 export type EffectRisk='read_only'|'possible_write';
-export type GoalBlocker='dependencies'|'execution_stopping'|'effect_unverified'|'approval'|'authorization'|'budget'|null;
+export type GoalBlocker='dependencies'|'execution_stopping'|'effect_unverified'|'approval'|'authorization'|'authorization_missing'|'budget'|null;
 export type GoalTriggerSpec=
   |{id:string;kind:'manual';overlap:'queue'|'skip'}
   |{id:string;kind:'interval';startAt:number;intervalMs:number;overlap:'queue'|'skip'}
@@ -43,6 +43,7 @@ export interface GoalRuntimeEvent{seq:number;at:number;runId:string|null;subject
 export type GoalTaskEvent=
  |{type:'dependencies_ready'}
  |{type:'dependency_failed'}
+ |{type:'authorization_missing'}
  |{type:'budget_blocked'}
  |{type:'budget_extended'}
  |{type:'claimed'}

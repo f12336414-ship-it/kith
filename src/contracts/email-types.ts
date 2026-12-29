@@ -110,6 +110,8 @@ export interface EmailSendInput {
   text: string;
   html?: string;
   replyTo?: string;
+  /** Host-generated stable Message-ID for durable effect verification. */
+  messageId?:string;
 }
 
 export interface EmailSendResult {
@@ -166,6 +168,7 @@ export interface EmailPort {
   }>;
   senderIdentity(selector?: string): { id: string; email: string };
   sendEmail(input: EmailSendInput): Promise<EmailSendResult>;
+  findSentMessage?(account:string,messageId:string):Promise<{messageId:string;from:string;to:string[];subject:string;text:string}|null>;
   testAccount(input: EmailTestInput): Promise<EmailTestResult>;
 }
 

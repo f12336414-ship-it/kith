@@ -31,7 +31,7 @@ export function bindGoalTool(tool:GoalManagedAdapterTool,attempt:GoalAttempt,tas
       return {status:'denied',reason:'scope_ended'};
     }
     try{
-      const result=await tool.call(args,signal,active,{attemptId:attempt.id,taskId:attempt.taskId,leaseToken:attempt.leaseToken,canReadTarget:target=>active()&&h.readTargetAllowed?.({...req,now:h.now()},target)===true});
+      const result=await tool.call(args,signal,active,{attemptId:attempt.id,taskId:attempt.taskId,leaseToken:attempt.leaseToken,actionId:admission.actionId,canReadTarget:target=>active()&&h.readTargetAllowed?.({...req,now:h.now()},target)===true});
       const text=h.sanitize(JSON.stringify(result)??'null').slice(0,30000);
       if(admission.actionId){
         const proof=await tool.verifyEffect!(args,result,signal);

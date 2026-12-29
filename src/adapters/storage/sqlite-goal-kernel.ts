@@ -4,13 +4,15 @@ import type {GoalDefinition,GoalTaskReducer,GoalTaskSpec} from '../../contracts/
 import type {GoalWorkerRegistration} from '../../contracts/goal-capability-types.js';
 import type {GoalAuthorization,GoalEffectProof,GoalOperationRequest,TaskAuthorization} from '../../contracts/goal-authority-types.js';
 import {GOAL_SCHEMA} from './sqlite-goal-schema.js';
-import {getGoal,getRun,listTasks,listAttempts,attemptRow,runRow,safeTime} from './sqlite-goal-rows.js';
+import {getGoal,getRun,getTask,listTasks,listAttempts,attemptRow,runRow,safeTime} from './sqlite-goal-rows.js';
 import {SqliteGoalTransitions} from './sqlite-goal-transitions.js';
 import {SqliteGoalPlans} from './sqlite-goal-plans.js';
 import {SqliteGoalWorkerRegistry} from './sqlite-goal-worker-registry.js';
 import {SqliteGoalAttempts} from './sqlite-goal-attempts.js';
 import {SqliteGoalAuthority} from './sqlite-goal-authority.js';
 import {SqliteGoalSuspensions} from './sqlite-goal-suspensions.js';
+import type {GoalUnknownAction} from '../../contracts/goal-action-reconciliation.js';
+import {goalRuleMatches} from '../../contracts/goal-authority-types.js';
 import {SqliteGoalBudget} from './sqlite-goal-budget.js';
 import type {GoalBudgetPolicy,GoalBudgetScope} from '../../contracts/goal-budget.js';
 import {SqliteGoalArtifacts} from './sqlite-goal-artifacts.js';
@@ -65,6 +67,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   retireWorker(id:string,v:string){return this.tx(()=>this.registry.retire(id,v));}
   reconcileWorkers(n:number){safeTime(n);return this.tx(()=>this.registry.reconcile(n));}
   syncModelCapacity(v:number,c:readonly {connectionId:string;connectionVersion:number;capacity:number}[]){return this.tx(()=>this.registry.syncModelCapacity(v,c));}
+  executionScopeValid(id:string,n:number){const t=getTask(this.db,id);return !!t&&this.authority.scopeValid(t,n);}
   claim(id:string,n:number,m:number){return this.tx(()=>this.isStopped()?null:this.execution.claim(id,n,m));}
   extendBudget(scope:GoalBudgetScope,expected:number,policy:GoalBudgetPolicy,now:number){
     return this.tx(()=>{
@@ -99,11 +102,21 @@ export class SqliteGoalKernel implements GoalRuntimePort{
     });
   }
   rejectTask(t:string,a:string,e:string,n:number){return this.tx(()=>this.execution.accept(t,a,e,n,true));}
+  unknownActionScope(a:GoalUnknownAction,now:number){
+    const t=this.db.prepare('SELECT run_id FROM goal_tasks WHERE id=?').get(a.taskId),r=t?getRun(this.db,String(t.run_id)):null,root=r?.definition.authorizationRef?this.root(r.definition.authorizationRef):null;
+    if(this.isStopped()||!r||r.mode!=='running'||!root||root.revokedAt!==null||root.goalRevision!==r.goalRevision||root.validFrom>now||root.validUntil<=now)return false;
+    const matches=root.rules.filter(rule=>goalRuleMatches(rule,a.operation)),risks=['low','medium','high','critical'];
+    return !matches.some(rule=>rule.mode==='deny')&&matches.some(rule=>risks.indexOf(rule.maxRisk)>=risks.indexOf(a.operation.risk));
+  }
+  settleReconciliation(a:GoalUnknownAction,proof:GoalEffectProof,n:number){
+    return this.tx(()=>{if(!this.unknownActionScope(a,n)||!this.authority.settleEffect(a.id,a.attemptId,proof,n))return false;
+      return this.execution.reconcileEffect(a.taskId,n);});
+  }
   reconcileEffect(t:string,n:number){return this.tx(()=>this.execution.reconcileEffect(t,n));}
   suspendApproval(id:string,l:string,p:string,r:string,c:readonly string[],e:string,n:number){return this.tx(()=>this.suspensions.suspend(id,l,p,r,c,e,n));}
   suspendScope(id:string,l:string,p:string,r:string,e:string,n:number){return this.tx(()=>this.suspensions.suspendScope(id,l,p,r,e,n));}
   pendingScopeRequests(){return this.authority.pendingScopeRequests();}
-  resolveScopeRequest(id:string,v:number,approved:boolean,n:number){return this.tx(()=>this.authority.resolveScopeRequest(id,v,approved,n));}
+  resolveScopeRequest(id:string,v:number,approved:boolean,n:number,mode?:'automatic'|'notify'|'approve'){return this.tx(()=>this.authority.resolveScopeRequest(id,v,approved,n,mode));}
   reconcileApprovals(n:number){return this.tx(()=>this.suspensions.reconcile(n));}
   stageArtifact(id:string,l:string,k:string,c:string,n:number){return this.tx(()=>this.artifacts.stage(id,l,k,c,n));}
   readDeclaredInput(id:string,l:string,k:string,a:string,n:number){return this.artifacts.input(id,l,k,a,n);}

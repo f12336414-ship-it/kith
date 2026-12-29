@@ -5,6 +5,8 @@ import {acquireWorkspaceLease} from '../adapters/storage/sqlite-database.js';
 import {openGoalDatabase} from '../adapters/storage/sqlite-goal-database.js';
 import {SqliteGoalKernel} from '../adapters/storage/sqlite-goal-kernel.js';
 import {SqliteGoalScheduling} from '../adapters/storage/sqlite-goal-scheduling.js';
+import {SqliteGoalActionReconciliation} from '../adapters/storage/sqlite-goal-action-reconciliation.js';
+import {GoalActionReconciler} from '../runtime/goal-action-reconciler.js';
 import {SqliteGoalEventInbox} from '../adapters/storage/sqlite-goal-events-inbox.js';
 import {GoalEventPoller} from '../runtime/goal-event-poller.js';
 import type {GoalEmailEntry} from '../adapters/email/goal-email-pool.js';
@@ -83,6 +85,7 @@ export function createGoalRuntimeHost(o:Options){
     function sweep(){
       if(cleanup||now()<cleanupAt)return;
       cleanupAt=now()+10000;
+      reconcile.kick();
       if(!skillEvaluation&&now()>=nextEvaluationAt&&modelAvailable()&&!port.isStopped()&&!port.listRuns(20).some(r=>['active','verifying'].includes(r.state))&&!port.listOccurrences(20).some(o=>['queued','planning'].includes(o.state))){
         nextEvaluationAt=now()+300000;
         skillEvaluation=evaluateSkill().catch(()=>{}).finally(()=>{skillEvaluation=undefined;});
@@ -92,6 +95,11 @@ export function createGoalRuntimeHost(o:Options){
     }
     const pendingProviderStops=new Map<string,()=>Promise<{confirmed:boolean;evidence:string}>>();
     let current:readonly ReviewedGoalBlueprint[]=[];
+    const reconcile=new GoalActionReconciler(new SqliteGoalActionReconciliation(db,(a,p,n)=>port.settleReconciliation(a,p,n)),a=>{
+      if(!port.unknownActionScope(a,now()))return null;
+      const worker=port.workerVersion(a.workerId,a.workerRevision);
+      return current.flatMap(b=>b.tools).find(t=>t.binding.id===a.operation.adapterId&&worker?.capabilities.bindings.mcp.some(m=>m.id===t.binding.id&&m.version===t.binding.version)&&!!t.reconcileEffect)??null;
+    },now);
     function modelConfig(){return o.model();}
     const auxiliaryStops=new Map<string,GoalProviderSession>();
     function modelAvailable(){try{return slots.available(modelConfig().pin);}catch{return false;}}
@@ -146,7 +154,7 @@ export function createGoalRuntimeHost(o:Options){
         const tools=browserReader.tools(p),binding=tools[0].binding,manifest={id:binding.id,version:binding.version,health:'available' as const,tools:[{name:tools[0].name,provides:['browser.read']},{name:tools[1].name,provides:['browser.screenshot']}]};
         return {id:'browser:'+fingerprint(p.name).slice(0,24),title:p.name,role:'受控网页读取与截图',readOnly:true,bindings:{skills:[],mcp:[binding]},catalog:{skills:[],mcp:[manifest]},tools};
       });
-      const email:ReviewedGoalBlueprint[]=(o.emailPool?.()??[]).map(e=>({id:e.sourceId+':'+e.version.slice(0,20),title:e.label,role:'受控收件箱读取',readOnly:true,bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
+      const email:ReviewedGoalBlueprint[]=(o.emailPool?.()??[]).map(e=>({id:e.sourceId+':'+e.version.slice(0,20),title:e.label,role:'受控收件箱及精确收件人邮件操作',readOnly:!e.manifest.tools.some(t=>t.provides.includes('email.send')),bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
       current=[compute,...standalone,...services,...browsers,...email,...(o.blueprints?.()??[])];
       const old=port.workers();
       for(const b of current){
@@ -235,7 +243,7 @@ export function createGoalRuntimeHost(o:Options){
       return {provider:wrapped,tools,inputContext,stop,recordTurn:(prompt,text)=>{evidence.recordTurn(task.id,attempt.id,prompt,text,worker.modelPin,now());}};
     }});
     const chatStore=new SqliteGoalChat(db),memoryStore=new SqliteGoalMemory(db),memory=new GoalMemoryBridge(memoryStore,o.memory??(()=>null),now);
-    const chat=new GoalMainChat({chat:chatStore,knownResources:()=>[...(o.emailPool?.()??[]).map(e=>({capability:'email.read',target:e.target,label:e.label,sourceId:e.sourceId,email:e.email})),...(o.browserProfiles?.()??[]).flatMap(b=>['browser.read','browser.screenshot'].map(capability=>({capability,target:b.origin,label:b.name})))],installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(current.filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),port,model:()=>openAux('main'),canModel:modelAvailable,createGoal:g=>kernel.createGoal(g),
+    const chat=new GoalMainChat({chat:chatStore,knownResources:()=>[...(o.emailPool?.()??[]).flatMap(e=>[{capability:'email.read',target:e.target,label:e.label,sourceId:e.sourceId,email:e.email},...(e.manifest.tools.some(t=>t.provides.includes('email.send'))?[{capability:'email.send',target:e.sourceId+':to:<exact-recipient>',label:e.label,email:e.email}]:[])]),...(o.browserProfiles?.()??[]).flatMap(b=>['browser.read','browser.screenshot'].map(capability=>({capability,target:b.origin,label:b.name})))],installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(current.filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),port,model:()=>openAux('main'),canModel:modelAvailable,createGoal:g=>kernel.createGoal(g),
       knownCapabilities:()=>[...new Set(current.flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],sanitize:redactSecrets,now});
     const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verify(i),
       recoverStopped:async a=>{
@@ -275,7 +283,8 @@ export function createGoalRuntimeHost(o:Options){
         await mcpRefresh;
         await skillEvaluation;
         await memory.close();
-        await events.close();}finally{db!.close();release();}}};
+        await events.close();
+        await reconcile.close();}finally{db!.close();release();}}};
   }catch(e){db?.close();release();
     throw e;}
 }

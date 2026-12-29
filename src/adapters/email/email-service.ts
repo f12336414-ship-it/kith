@@ -1,3 +1,4 @@
+import {findExactSentMessage} from './email-sent-reconcile.js';
 import { mailAddress } from '../../contracts/mail-mandates.js';
 import type { FetchMessageObject } from 'imapflow';
 import { getEmailProviderPreset } from '../../contracts/email-presets.js';
@@ -157,6 +158,7 @@ export class EmailService implements EmailPort {
       ? `"${account.label.replace(/["\r\n]/g, '')}" <${account.email}>`
       : account.email;
 
+    if(input.messageId!==undefined&&!/^<kith-goal-[a-f0-9-]{36}@[a-zA-Z0-9.-]+>$/.test(input.messageId))throw Error('Invalid host-generated Message-ID');
     const transport = this.factory.createSmtpTransport(account, password, this.resolveProxy(account));
     try {
       const info = await transport.sendMail({
@@ -166,6 +168,7 @@ export class EmailService implements EmailPort {
         ...(bcc.length ? { bcc } : {}),
         ...(replyTo ? { replyTo } : {}),
         subject,
+        ...(input.messageId?{messageId:input.messageId}:{}),
         text: input.text,
         ...(input.html ? { html: input.html } : {}),
       });
@@ -181,6 +184,11 @@ export class EmailService implements EmailPort {
     } finally {
       transport.close();
     }
+  }
+
+  async findSentMessage(accountId:string,messageId:string){
+    const {account,password}=this.resolveAccountWithPassword(accountId);
+    return findExactSentMessage(this.factory.createImapClient(account,password,this.resolveProxy(account)),account.provider,messageId,raw=>this.factory.parseRawEmail(raw));
   }
 
   async testAccount(input: EmailTestInput): Promise<EmailTestResult> {

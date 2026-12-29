@@ -17,8 +17,12 @@ export class SqliteGoalAttempts{
   claim(taskId:string,now:number,leaseMs:number):GoalClaim|null{
     safeTime(now);
     if(!Number.isSafeInteger(leaseMs)||leaseMs<1||leaseMs>3600000||!Number.isSafeInteger(now+leaseMs))throw Error('Invalid Attempt lease');
-    const task=getTask(this.db,taskId),run=task?getRun(this.db,task.runId):null;
-    if(!task||!run||task.state!=='ready'||run.state!=='active'||run.mode!=='running'||task.failedAttempts>=task.maxAttempts||task.attemptCount>=12||!this.scopeValid(task,now))return null;
+    let task=getTask(this.db,taskId);
+    const run=task?getRun(this.db,task.runId):null;
+    if(!task||!run||run.state!=='active'||run.mode!=='running'||task.failedAttempts>=task.maxAttempts||task.attemptCount>=12)return null;
+    if(task.state==='waiting'&&task.blocker==='authorization_missing'&&this.scopeValid(task,now))task=this.transitions.apply(task,{type:'authorization_restored'},now);
+    if(task.state!=='ready')return null;
+    if(!this.scopeValid(task,now)){this.transitions.apply(task,{type:'authorization_missing'},now);return null;}
     if(this.db.prepare('SELECT 1 FROM goal_attempts WHERE task_id=? AND stop_evidence IS NULL').get(taskId))return null;
     const worker=this.workers.select(task,now);
     if(!worker)return null;
