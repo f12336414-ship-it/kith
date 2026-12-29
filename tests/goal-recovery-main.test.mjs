@@ -9,7 +9,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {WebSessions} from '../dist/adapters/channels/web-sessions.js';
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn,ms=20000){const end=Date.now()+ms;while(Date.now()<end){const v=await fn();if(v)return v;await wait(50);}throw Error('fixture timeout');}
-for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])test('reconstructed actual Main '+mode+' uses one Goal scheduler, artifact DAG, verifies, restarts and provisions temporary Worker',{timeout:90000},async t=>{
+for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])test('reconstructed actual Main '+mode+' uses one Goal scheduler, artifact DAG, verifies, restarts and provisions temporary Worker',{timeout:mode==='acp'?150000:90000},async t=>{
   const root=mkdtempSync(join(tmpdir(),'kith-recovery-main-')),workspace=join(root,'work'),home=join(root,'home');
   mkdirSync(join(workspace,'config'),{recursive:true});mkdirSync(home);
   const seen=[];
@@ -61,8 +61,27 @@ for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])t
     assert.equal(response.status,201,await response.clone().text());
     return (await response.json()).goalId;
   };
+  let view;
+  // With every coordinator and Worker physically isolated, one Run has six distinct Docker
+  // launches, enforced placement checks and verified stops. Keep the old 20s stall bound for
+  // every unchanged business stage, but allow a bounded total for an actively progressing DAG.
+  async function waitForGoal(goalId,retired=false){
+    let progress='',lastProgress=Date.now();
+    const end=Date.now()+(mode==='acp'?60000:20000);
+    while(Date.now()<end){
+      view=await request('').then(r=>r.json());
+      const run=view.runs.find(r=>r.goalId===goalId),occ=view.occurrences.find(o=>o.goalId===goalId);
+      const temp=retired?view.workers.filter(w=>w.lifecycle==='temporary').length:0;
+      if(run?.state==='succeeded'&&temp===0)return;
+      const current=JSON.stringify([occ?.state,run?.state,run?.tasks.map(task=>[task.id,task.state,task.attempts.map(a=>[a.state,a.stopped])]),run?.verifications.map(v=>[v.subject,v.id,v.state]),temp]);
+      if(current!==progress){progress=current;lastProgress=Date.now();}
+      if(Date.now()-lastProgress>=20000)break;
+      await wait(50);
+    }
+    throw Error(JSON.stringify({logs,view,calls:seen.map(s=>s.prompt.slice(0,120))}));
+  }
   const first=await create('first');
-  let view;try{await until(async()=>{view=await request('').then(r=>r.json());return view.runs.find(r=>r.goalId===first)?.state==='succeeded';});}catch(e){throw Error(JSON.stringify({logs,view,calls:seen.map(s=>s.prompt.slice(0,120))}));}
+  await waitForGoal(first);
   assert.ok(seen.some(x=>x.prompt.includes('Declared upstream evidence')&&x.prompt.includes('synthetic upstream 42')));
   if(mode==='api'){
     assert.ok(seen.filter(x=>!x.prompt.includes('You are Kith Main')).every(x=>!x.body.tools?.some(t=>!['read_goal_input','request_collaboration'].includes(t.function?.name))));
@@ -118,7 +137,7 @@ for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])t
   assert.equal((await request('/chat',{requestId:'second-owner-message',text:'请再次计算合成资料并完成 final 42'})).status,202);
   assert.equal((await request('/chat',{requestId:'second-owner-message',text:'请再次计算合成资料并完成 final 42'})).status,202);
   const second=await until(async()=>{const snapshot=await request('').then(r=>r.json());return snapshot.goals.find(g=>g.title==='second')?.id;});
-  try{await until(async()=>{view=await request('').then(r=>r.json());return view.runs.find(r=>r.goalId===second)?.state==='succeeded'&&!view.workers.some(w=>w.lifecycle==='temporary');});}catch(e){throw Error(JSON.stringify({logs,view,calls:seen.map(s=>s.prompt.slice(0,120))}));}
+  await waitForGoal(second,true);
   const run=view.runs.find(r=>r.goalId===second),ids=run.tasks.flatMap(t=>t.attempts.map(a=>a.workerId));
   assert.ok(ids.length===2&&ids.every(id=>id.startsWith('goal-temp:')));assert.equal(new Set(ids).size,1);
   assert.equal(view.workers.some(w=>w.id==='goal-compute'),false);
