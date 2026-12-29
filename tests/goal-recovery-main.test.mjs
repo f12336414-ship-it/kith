@@ -84,6 +84,16 @@ for(const mode of ['api',...(process.env.KITH_GOAL_OPENCODE_IMAGE?['acp']:[])])t
       await page.getByText('业务目标已验收', {exact:false}).first().waitFor();
       await page.locator('[data-view=workers]').click();
       await page.getByText('综合执行',{exact:true}).waitFor();
+      await page.locator('[data-view=memory]').click();
+      await page.getByRole('heading',{name:'共同记忆',exact:true}).waitFor();
+      await page.locator('#memory-search input').fill('fixture');
+      await page.locator('#memory-search button').click();
+      await page.getByText('原始对话',{exact:true}).waitFor();
+      await page.locator('[data-view=growth]').click();
+      await page.getByRole('heading',{name:'动态与成长',exact:true}).waitFor();
+      await page.getByRole('heading',{name:'故障与恢复',exact:true}).waitFor();
+      const cursor=await page.evaluate(async()=>{const snap=await fetch('/api/goal-runtime').then(r=>r.json());const events=await fetch('/api/goal-runtime/events?after=0').then(r=>r.json());return {seq:snap.eventSeq,latest:events.latest,count:events.events.length};});
+      assert.ok(cursor.seq>0&&cursor.latest>=cursor.seq&&cursor.count>0);
       await page.setViewportSize({width:390,height:844});
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+2),false);
       assert.deepEqual(errors,[]);

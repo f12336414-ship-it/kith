@@ -1,11 +1,19 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {MemoryDatasetLineage,MemoryEventBatchItem,MemorySyncEventsResponse} from '../../contracts/memory-service-ports.js';
+function event(r:Record<string,unknown>):MemoryEventBatchItem{
+  const id=String(r.id);
+  return {sourceEventId:'goal-chat:'+id,kind:id.startsWith('memory-correction:')?'memory.owner_correction':'chat.'+String(r.role),actor:String(r.role),body:String(r.text),occurredAt:new Date(Number(r.at)).toISOString(),sensitivity:'private',context:{conversationId:'goal-main',originScope:'main',originMessageId:id}};
+}
 export class SqliteGoalMemory{
-  constructor(private readonly db:DatabaseSync){
+  constructor(private readonly db:DatabaseSync,private readonly sanitize:(text:string)=>string=x=>x){
     db.exec(`CREATE TABLE IF NOT EXISTS goal_memory_outbox(message_id TEXT PRIMARY KEY REFERENCES goal_chat_messages(id),state TEXT NOT NULL CHECK(state IN('pending','acked','blocked')),attempts INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0,remote_event_id TEXT,reason TEXT);
       CREATE TRIGGER IF NOT EXISTS goal_memory_capture AFTER INSERT ON goal_chat_messages BEGIN INSERT OR IGNORE INTO goal_memory_outbox(message_id,state) VALUES(new.id,'pending'); END;
+      CREATE TABLE IF NOT EXISTS goal_memory_run_outbox(run_id TEXT PRIMARY KEY,state TEXT NOT NULL CHECK(state IN('pending','acked','blocked')),at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0,remote_event_id TEXT,reason TEXT);
       CREATE TABLE IF NOT EXISTS goal_memory_binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1),identity TEXT NOT NULL,lineage_json TEXT NOT NULL,blocked TEXT);
       INSERT OR IGNORE INTO goal_memory_outbox(message_id,state) SELECT id,'pending' FROM goal_chat_messages WHERE id NOT LIKE 'legacy:%';`);
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_events'").get())db.exec(`CREATE TRIGGER IF NOT EXISTS goal_memory_run_capture AFTER INSERT ON goal_events WHEN new.type='run.accepted' BEGIN
+      INSERT OR IGNORE INTO goal_memory_run_outbox(run_id,state,at) VALUES(new.subject_id,'pending',new.at); END;
+      INSERT OR IGNORE INTO goal_memory_run_outbox(run_id,state,at) SELECT subject_id,'pending',at FROM goal_events WHERE type='run.accepted';`);
   }
   bind(identity:string,lineage:MemoryDatasetLineage){
     const json=JSON.stringify(lineage),row=this.db.prepare('SELECT * FROM goal_memory_binding').get();
@@ -14,24 +22,42 @@ export class SqliteGoalMemory{
     return row.blocked===null;
   }
   pending(now:number,limit=16):MemoryEventBatchItem[]{
-    return this.db.prepare("SELECT m.* FROM goal_memory_outbox o JOIN goal_chat_messages m ON m.id=o.message_id WHERE o.state='pending' AND o.next_at<=? ORDER BY m.rowid LIMIT ?").all(now,Math.max(1,Math.min(32,limit))).map(r=>({sourceEventId:'goal-chat:'+String(r.id),kind:'chat.'+String(r.role),actor:String(r.role),body:String(r.text),occurredAt:new Date(Number(r.at)).toISOString(),sensitivity:'private',context:{conversationId:'goal-main',originScope:'main',originMessageId:String(r.id)}}));
+    const n=Math.max(1,Math.min(32,limit)),chat=this.db.prepare("SELECT m.* FROM goal_memory_outbox o JOIN goal_chat_messages m ON m.id=o.message_id WHERE o.state='pending' AND o.next_at<=? ORDER BY m.rowid LIMIT ?").all(now,n).map(event);
+    const runs=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_runs'").get()?this.db.prepare("SELECT r.id,r.goal_id,r.definition_json,r.accepted_evidence,o.at FROM goal_memory_run_outbox o JOIN goal_runs r ON r.id=o.run_id WHERE o.state='pending' AND o.next_at<=? AND r.state='succeeded' ORDER BY o.at LIMIT ?").all(now,n).map(r=>{
+      const g=JSON.parse(String(r.definition_json)) as {title:string;kind:string;acceptance:string[]};
+      return {sourceEventId:'goal-run:'+String(r.id),kind:'goal.run.accepted',actor:'assistant',body:this.sanitize(JSON.stringify({goalId:r.goal_id,runId:r.id,title:g.title,kind:g.kind,acceptance:g.acceptance,verifiedEvidence:r.accepted_evidence})).slice(0,8000),occurredAt:new Date(Number(r.at)).toISOString(),sensitivity:'private' as const,context:{conversationId:'goal-main',originScope:'goal-run'}};
+    }):[];
+    return [...chat,...runs].sort((a,b)=>a.occurredAt.localeCompare(b.occurredAt)).slice(0,n);
+  }
+  private target(sourceEventId:string){
+    if(sourceEventId.startsWith('goal-chat:'))return {table:'goal_memory_outbox',column:'message_id',id:sourceEventId.slice('goal-chat:'.length)};
+    if(sourceEventId.startsWith('goal-run:'))return {table:'goal_memory_run_outbox',column:'run_id',id:sourceEventId.slice('goal-run:'.length)};
+    throw Error('Unknown memory outbox source');
+  }
+  recordOwnerCorrection(operationId:string,memoryId:string,value:string,now:number){
+    if(!/^[a-f0-9-]{36}$/.test(operationId)||!memoryId.trim()||memoryId.length>256||!value.trim()||value.length>4000)return null;
+    const id='memory-correction:'+operationId,text='用户更正长期记忆 ['+memoryId+']：'+value;
+    this.db.prepare("INSERT OR IGNORE INTO goal_chat_messages VALUES(?,'user',?,?)").run(id,text,now);
+    const r=this.db.prepare('SELECT * FROM goal_chat_messages WHERE id=?').get(id);
+    return r&&r.role==='user'&&r.text===text?event(r):null;
   }
   settle(batch:readonly MemoryEventBatchItem[],result:MemorySyncEventsResponse,now:number){
     const refs=new Map(result.results.map(r=>[r.sourceEventId,r]));
     this.db.exec('BEGIN IMMEDIATE');
     try{
       for(const event of batch){
-        const id=event.sourceEventId.slice('goal-chat:'.length),r=refs.get(event.sourceEventId);
-        if(r&&(r.status==='inserted'||r.status==='deduplicated')&&r.eventId)this.db.prepare("UPDATE goal_memory_outbox SET state='acked',remote_event_id=?,reason=NULL WHERE message_id=? AND state='pending'").run(r.eventId,id);
-        else if(r&&['conflict','tombstoned','missing_artifact'].includes(r.status))this.db.prepare("UPDATE goal_memory_outbox SET state='blocked',reason=? WHERE message_id=? AND state='pending'").run(r.status,id);
-        else this.db.prepare("UPDATE goal_memory_outbox SET attempts=attempts+1,next_at=?,reason='receipt_unverified' WHERE message_id=? AND state='pending'").run(now+30000,id);
+        const {table,column,id}=this.target(event.sourceEventId),r=refs.get(event.sourceEventId);
+        if(r&&(r.status==='inserted'||r.status==='deduplicated')&&r.eventId)this.db.prepare(`UPDATE ${table} SET state='acked',remote_event_id=?,reason=NULL WHERE ${column}=? AND state='pending'`).run(r.eventId,id);
+        else if(r&&['conflict','tombstoned','missing_artifact'].includes(r.status))this.db.prepare(`UPDATE ${table} SET state='blocked',reason=? WHERE ${column}=? AND state='pending'`).run(r.status,id);
+        else this.db.prepare(`UPDATE ${table} SET attempts=attempts+1,next_at=?,reason='receipt_unverified' WHERE ${column}=? AND state='pending'`).run(now+30000,id);
       }
       this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}
   }
   retry(batch:readonly MemoryEventBatchItem[],now:number){
-    for(const e of batch)this.db.prepare("UPDATE goal_memory_outbox SET attempts=attempts+1,next_at=?,reason='memory_engine_unavailable' WHERE message_id=? AND state='pending'").run(now+30000,e.sourceEventId.slice('goal-chat:'.length));
+    for(const e of batch){const {table,column,id}=this.target(e.sourceEventId);
+      this.db.prepare(`UPDATE ${table} SET attempts=attempts+1,next_at=?,reason='memory_engine_unavailable' WHERE ${column}=? AND state='pending'`).run(now+30000,id);}
   }
-  health(){const rows=this.db.prepare('SELECT state,count(*) n FROM goal_memory_outbox GROUP BY state').all();
+  health(){const rows=this.db.prepare('SELECT state,count(*) n FROM (SELECT state FROM goal_memory_outbox UNION ALL SELECT state FROM goal_memory_run_outbox) GROUP BY state').all();
     return {counts:Object.fromEntries(rows.map(r=>[r.state,Number(r.n)])),blocked:this.db.prepare('SELECT blocked FROM goal_memory_binding').get()?.blocked??null};}
 }

@@ -9,7 +9,7 @@ import {GoalKernel} from '../dist/runtime/goal-kernel.js';
 import {GoalAuthorityService} from '../dist/runtime/goal-authority-service.js';
 import {reduceGoalTask} from '../dist/domain/goals/task-state-machine.js';
 import {bindGoalTool} from '../dist/runtime/goal-tool-boundary.js';
-test('SMTP lost acknowledgement is reconciled from exact post-send read receipt; never resend blindly',async t=>{
+for(const cancelling of [false,true])test('SMTP lost acknowledgement is reconciled from exact post-send read receipt; never resend blindly'+(cancelling?' after Goal cancellation':''),async t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
   let sends=0,visible=false,sent;
   const a={id:'mail',email:'fixture@example.test',label:'fixture',imapSecure:true,smtpSecure:true,lastVerifiedAt:'2026-01-01',secretKey:'key',imapHost:'fixture',imapPort:993,smtpHost:'fixture',smtpPort:465};
@@ -32,8 +32,10 @@ test('SMTP lost acknowledgement is reconciled from exact post-send read receipt;
   let now=8;
   const store=new SqliteGoalActionReconciliation(db,(act,proof,n)=>port.settleReconciliation(act,proof,n)),reconciler=new GoalActionReconciler(store,act=>port.unknownActionScope(act,now)?send:null,()=>now);
   await reconciler.run();assert.equal(sends,1);assert.equal(port.listTasks(run.id)[0].blocker,'effect_unverified');
+  if(cancelling)assert.equal(port.archiveGoal('g',1,9),true);
   visible=true;now=50000;
-  await reconciler.run();assert.equal(sends,1);assert.equal(port.listTasks(run.id)[0].state,'verifying');
+  await reconciler.run();assert.equal(sends,1);assert.equal(port.listTasks(run.id)[0].state,cancelling?'cancelled':'verifying');
   assert.equal(store.dueUnknown(now,1).length,0);
-  assert.equal(port.acceptTask(task.id,attempt.id,'exact verified sent receipt',now+1),true);
+  if(cancelling){assert.equal(port.getRun(run.id).state,'cancelled');assert.equal(port.getGoal('g').state,'archived');}
+  else assert.equal(port.acceptTask(task.id,attempt.id,'exact verified sent receipt',now+1),true);
 });

@@ -28,6 +28,7 @@ import {canMoveIncident} from '../domain/goals/goal-incident-state.js';
 import {decideGoalSkill} from '../domain/goals/goal-skill-evaluation.js';
 import {SqliteGoalIncidents} from '../adapters/storage/sqlite-goal-incidents.js';
 import {SqliteGoalMemory} from '../adapters/storage/sqlite-goal-memory.js';
+import {GoalMemoryOwner} from '../runtime/goal-memory-owner.js';
 import {GoalMemoryBridge} from '../runtime/goal-memory-bridge.js';
 import type {MemoryServiceClientPort} from '../contracts/memory-service-ports.js';
 import {SqliteGoalChat} from '../adapters/storage/sqlite-goal-chat.js';
@@ -226,7 +227,8 @@ export function createGoalRuntimeHost(o:Options){
       }};
       return {provider:wrapped,tools,inputContext,stop,recordTurn:(prompt,text)=>{evidence.recordTurn(task.id,attempt.id,prompt,text,worker.modelPin,now());}};
     }});
-    const chatStore=new SqliteGoalChat(db),memoryStore=new SqliteGoalMemory(db),memory=new GoalMemoryBridge(memoryStore,o.memory??(()=>null),now);
+    const chatStore=new SqliteGoalChat(db),memoryStore=new SqliteGoalMemory(db,redactSecrets),memory=new GoalMemoryBridge(memoryStore,o.memory??(()=>null),now);
+    const memoryOwner=new GoalMemoryOwner(memoryStore,o.memory??(()=>null),now);
     const chat=new GoalMainChat({chat:chatStore,knownResources:()=>[...(o.mcpPool?.()??[]).flatMap(e=>e.resources??[]),...(o.emailPool?.()??[]).flatMap(e=>[{capability:'email.read',target:e.target,label:e.label,sourceId:e.sourceId,email:e.email},...(e.manifest.tools.some(t=>t.provides.includes('email.send'))?[{capability:'email.send',target:e.sourceId+':to:<exact-recipient>',label:e.label,email:e.email}]:[])]),...(o.browserProfiles?.()??[]).flatMap(b=>['browser.read','browser.screenshot'].map(capability=>({capability,target:b.origin,label:b.name})))],installAuthorization:r=>authority.installOwnerAuthorization(r),readCapabilities:()=>[...new Set(catalog.current().filter(b=>b.readOnly).flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],recallMemory:(q,s,b,a)=>memory.recall(q,s,b,a),port,model:()=>openAux('main'),canModel:mainAvailable,createGoal:g=>kernel.createGoal(g),
       knownCapabilities:()=>[...new Set(catalog.current().flatMap(b=>materializeWorkerCapabilities(b.bindings,b.catalog.skills,b.catalog.mcp).available))],sanitize:redactSecrets,now});
     const scheduler=new GoalRuntimeScheduler({port,store,canModel:modelAvailable,plan:i=>coordinator.plan({...i,event:eventInbox.event(i.occurrence.goalId,i.occurrence.key)}),canPlan:i=>coordinator.canPlan(i),execute:(c,s)=>execution.execute(c,s),verify:i=>coordinator.verify(i),
@@ -240,7 +242,7 @@ export function createGoalRuntimeHost(o:Options){
         if(!input.attempt||!input.task)return;
         const worker=port.workerVersion(input.attempt.workerId,input.attempt.workerRevision);
         for(const binding of worker?.capabilities.bindings.skills??[])skills.recordOutcome(binding.id,binding.version,input.attempt.id,accepted,fingerprint(input.task.capabilities),skillProfileKey(worker?.modelPin,worker?.executionKind,worker?.executionImageId),now());
-      },fenceDeadOwners:()=>{sweep();
+      },fenceDeadOwners:()=>{sweep();port.applySchedules(now());
         if(now()>=refreshAt){refreshAt=now()+10000;refresh();}
         for(const a of resources.deadRunning())port.interrupt(a.id,a.leaseToken,now());},ensureWorker,stopped:()=>port.isStopped(),now,intervalMs:o.intervalMs,onError:o.onError});
     function eventScoped(goalId:string,revision:number,target:string){
@@ -256,9 +258,17 @@ export function createGoalRuntimeHost(o:Options){
       if(!source||port.isStopped()||!eventScoped(g.definition.id,g.revision,source.target))return 'wait';
       return port.enqueue(delivery.goalId,delivery.key,delivery.triggerId,delivery.event.at)?'dispatched':'wait';
     },now);
+    function skillView(){
+      let profile:string|undefined;
+      try{const c=modelConfig();profile=skillProfileKey(c.pin,c.executionKind,c.executionImageId);}catch{}
+      return skills.versions().map(s=>{
+        const p=profile?skills.profile(s.manifest.id,s.manifest.version,profile):null;
+        return {...s,currentProfile:p&&profile?{decision:p.decision,reason:p.reason,at:p.at,usable:skills.usable(s.manifest.id,s.manifest.version,profile)}:null};
+      });
+    }
     refresh();
     let closed=false;
-    return {port,kernel,authority,store,evidence,resources,chat,memoryStore,incidents,skills,browserJournal,scheduler,refresh,start(){if(closed)throw Error('Runtime closed');scheduler.start();
+    return {port,kernel,authority,store,evidence,resources,chat,chatStore,memoryStore,memoryOwner,incidents,skills,skillView,browserJournal,scheduler,refresh,start(){if(closed)throw Error('Runtime closed');scheduler.start();
       chat.start();memory.start();
       events.start();},async close(){if(closed)return;closed=true;
       evaluationAbort.abort();

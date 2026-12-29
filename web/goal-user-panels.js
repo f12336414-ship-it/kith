@@ -1,0 +1,36 @@
+const labels={observed:'待诊断',investigating:'诊断中',reproduced:'已复现',mitigated:'已缓解',verifying:'核实恢复',resolved:'已解决',blocked:'条件不足',closed_unresolved:'未解决关闭',active:'全局可用',candidate:'候选',retired:'已退役',quarantined:'隔离',promote:'本模型启用',retain:'本模型保留',retire:'本模型不再绑定',quarantine:'本模型禁用',insufficient:'证据不足'};
+export function scheduleText(g){
+  if(g.kind!=='recurring')return '';
+  const formatted=(g.triggerSpec??[]).filter(t=>t.kind!=='manual').map(t=>t.kind==='interval'?'每 '+t.intervalMs/60000+' 分钟':t.kind==='daily'?'每天 '+t.scheduleLocalTime+' ('+t.scheduleTimeZone+')':'事件触发');
+  const at=(g.nextDue??[]).filter(t=>t.at!==null).map(t=>t.at).sort((a,b)=>a-b)[0];
+  return (formatted.join(' · ')||'手动触发')+(g.state==='active'&&at?' · 下次 '+new Date(at).toLocaleString():'')+(g.pendingSchedule?' · 新计划将在本次结束后生效':'');
+}
+export function renderGrowth(snapshot,esc,chip){
+  const skills=snapshot.skills??[],incidents=snapshot.incidents??[];
+  const unique=new Map(incidents.map(i=>[i.id,i]));
+  document.getElementById('growth-list').innerHTML='<h2>能力评估</h2>'+(skills.length?skills.map(s=>`<article class="card"><div class="card-head"><strong>${esc(s.id)}</strong><span class="chip">${esc(labels[s.currentProfile?.decision]??labels[s.state]??s.state)}</span></div><p class="meta">${esc(s.version.slice(0,12))} · ${esc(s.currentProfile?.reason??s.reviewReason??'尚无独立复评记录')}</p><p>${esc(s.provides.join(' · '))}</p>${s.currentProfile?.at?'<p class="meta">本模型最近复评 '+esc(new Date(s.currentProfile.at).toLocaleString())+'</p>':''}</article>`).join(''):'<p class="muted">暂无独立 Skill 评估记录。</p>')+'<h2>故障与恢复</h2>'+(Array.from(unique.values()).map(i=>`<article class="card"><div class="card-head"><strong>${esc(i.evidence.code)}</strong><span class="chip">${esc(labels[i.state]??i.state)}</span></div><p class="meta">疑似 ${esc(i.suspectedLayer)} · ${i.confirmedLayer?'已核实 '+esc(i.confirmedLayer):'尚未归因'} · 观察 ${i.count} 次 · 影响 ${i.affectedTaskIds?.length??1} 项任务</p><details><summary>核实证据</summary><pre>${esc(i.evidence.detail)}</pre>${i.reproduction?'<p>独立复现：'+esc(i.reproduction.evidenceRef)+'</p>':''}${i.resolutionRef?'<p>处理证据：'+esc(i.resolutionRef)+'</p>':''}</details></article>`).join('')||'<p class="muted">暂无故障记录。</p>');
+}
+export function renderWork(snapshot,esc,chip,btn){
+  const card=w=>`<article class="card worker-card"><div class="card-head"><span class="worker-avatar" aria-hidden="true">${esc((w.title||'W').slice(0,1))}</span><strong>${esc(w.title)}</strong>${chip(w.state==='eligible'&&!w.capabilities.length?'能力暂不可用':w.state)}</div><p class="meta">${w.lifecycle==='temporary'?'临时协作者':'长期工位'} · ${esc(w.role)}</p><progress value="${w.occupied}" max="${w.capacity}"></progress><p>${w.occupied}/${w.capacity} 工位占用</p><details><summary>已登记能力（${w.capabilities.length}）</summary><p>${esc(w.capabilities.join(' · '))}</p>${w.state==='eligible'?btn('下线并回收','worker-retire',w.id,w.revision):''}</details></article>`;
+  const permanent=snapshot.workers.filter(w=>w.lifecycle==='permanent'),temps=snapshot.workers.filter(w=>w.lifecycle==='temporary');
+  document.getElementById('worker-list').innerHTML=(permanent.map(card).join('')||'<p class="muted">暂无长期工位。请检查已配置模型及能力池。</p>')+(temps.length?`<details class="card temporary-group"><summary>临时协作者（${temps.length}）</summary><div class="worker-grid">${temps.map(card).join('')}</div></details>`:'');
+}
+export function bindMemory(api,esc,message){
+  const form=document.getElementById('memory-search'),results=document.getElementById('memory-results');let query='',busy=false;
+  async function search(){
+    if(!query)return;
+    const data=await api('/memory?query='+encodeURIComponent(query));
+    results.innerHTML='<h2>原始对话</h2>'+((data.local??[]).map(m=>`<article class="card"><p class="meta">${m.role==='user'?'你':'Kith'} · ${esc(new Date(m.at).toLocaleString())}</p><pre>${esc(m.text)}</pre></article>`).join('')||'<p class="muted">没有匹配的原始对话。</p>')+'<h2>长期记忆</h2>'+(!data.remote?.available?'<p class="muted">长期记忆引擎未配置或数据集尚未核实；原始对话仍可查询。</p>':((data.remote.items??[]).map(m=>`<article class="card"><p class="meta">${esc(m.kind)} · ${esc(m.basis)} · ${esc(m.occurredAt)}</p><p>${esc(m.text)}</p>${m.targetKind==='memory'&&m.kind!=='constraint'&&Number.isSafeInteger(m.revision)?`<details><summary>纠正或删除这条提炼记忆</summary><form class="memory-correction" data-id="${esc(m.id)}" data-revision="${m.revision}"><label>正确内容<textarea name="value" maxlength="4000" required rows="3"></textarea></label><button type="submit">保存更正</button></form><button type="button" data-memory-forget="${esc(m.id)}" data-revision="${m.revision}">删除提炼记忆</button><p class="meta">不会删除原始对话；历史仍可查询。</p></details>`:''}</article>`).join('')||'<p class="muted">没有匹配的长期记忆。</p>'));
+  }
+  form.addEventListener('submit',async e=>{e.preventDefault();query=String(new FormData(form).get('query')).trim();if(!query)return;try{await search();}catch(error){message(error.message);}});
+  async function mutate(action,id,revision,value){
+    if(busy)return;busy=true;
+    try{
+      const result=await api('/memory/'+action,{id,revision,operationId:crypto.randomUUID(),...(value!==undefined?{value}:{})});
+      message(result.state==='confirmed'?'已核实记忆变更':result.state==='conflict'?'记忆有新版本，请核对后再修改':result.state==='uncertain'?'变更结果待核实，请刷新查询，不要重复提交':'记忆引擎暂不可用，未确认变更');
+      await search();
+    }catch(error){message(error.message);}finally{busy=false;}
+  }
+  results.addEventListener('submit',e=>{const f=e.target.closest('.memory-correction');if(!f)return;e.preventDefault();const value=String(new FormData(f).get('value')).trim();if(value)void mutate('correct',f.dataset.id,Number(f.dataset.revision),value);});
+  results.addEventListener('click',e=>{const b=e.target.closest('[data-memory-forget]');if(!b)return;if(window.confirm('删除此条提炼记忆？原始对话仍将保留。'))void mutate('forget',b.dataset.memoryForget,Number(b.dataset.revision));});
+}

@@ -3,6 +3,10 @@ import type {GoalCollaborationRequest} from './goal-collaboration.js';
 import type {GoalWorkerRegistration,GoalWorkerState} from './goal-capability-types.js';
 export interface GoalRuntimePort{
   createGoal(goal:GoalDefinition):void;reviseGoal(goal:GoalDefinition,revision:number):number|null;getGoal(id:string):GoalRecord|null;listGoals():readonly GoalRecord[];
+  requestSchedule?(goal:GoalDefinition,revision:number,now:number):boolean;
+  pendingSchedule?(id:string):{revision:number;definition:GoalDefinition;at:number}|null;
+  applySchedules?(now:number):number;
+  archiveGoal?(id:string,revision:number,now:number):boolean;
   pauseGoal(id:string,paused:boolean,revision:number,now:number):boolean;
   enqueue(goalId:string,key:string,triggerId:string,at:number):GoalOccurrence|null;listOccurrences(limit:number):readonly GoalOccurrence[];
   startRun(goalId:string,key:string,plan:readonly GoalTaskSpec[],now:number):GoalRunSnapshot;
@@ -26,5 +30,6 @@ export interface GoalRuntimePort{
   rejectTask(taskId:string,attemptId:string,evidence:string,now:number):boolean;acceptRun(id:string,evidence:string,now:number,verificationToken?:string):boolean;
   controlRun(id:string,mode:'running'|'paused'|'cancelling',revision:number,now:number):boolean;
   attempts(taskId:string):readonly GoalAttempt[];pendingStops(limit:number):readonly GoalAttempt[];
+  latestEventSeq?():number;
   events(after:number,limit:number):readonly GoalRuntimeEvent[];
 }

@@ -83,3 +83,17 @@ test('Skill redundancy is profile scoped; model upgrade or MCP dependency change
   assert.equal(s.applyProfileEvaluation('new','v1','weak',0,evalCase({baselineAccepted:false,skillAccepted:true})),true);
   assert.equal(s.usable('new','v1','weak'),true);assert.equal(s.usable('new','v1','strong'),false);
 });
+
+test('shared MCP incident groups multiple impacted tasks without claiming root cause; closure and recurrence preserve evidence',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  const s=new SqliteGoalIncidents(db,x=>x,canMoveIncident),fault={attemptId:'a1',taskId:'t1',layer:'mcp',code:'timeout',detail:'first',at:1,binding:{id:'service',version:'v1'}};
+  const first=s.report(fault),second=s.report({...fault,taskId:'t2',attemptId:'a2',at:2,detail:'second'});
+  assert.equal(first.id,second.id);assert.equal(second.count,2);assert.deepEqual(new Set(second.affectedTaskIds),new Set(['t1','t2']));
+  assert.equal(s.list('t2')[0].id,first.id);assert.equal(second.confirmedLayer,null);
+  assert.equal(s.transition(first.id,1,'closed_unresolved',3),false);
+  assert.equal(s.transition(first.id,1,'closed_unresolved',3,undefined,'diagnostic budget exhausted'),true);
+  assert.equal(s.get(first.id).state,'closed_unresolved');
+  const recurrence=s.report({...fault,attemptId:'a3',taskId:'t3',at:4});
+  assert.notEqual(recurrence.id,first.id);assert.equal(recurrence.state,'observed');
+  assert.equal(s.recent().length,2);
+});

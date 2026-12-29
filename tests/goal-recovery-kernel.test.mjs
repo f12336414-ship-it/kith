@@ -162,3 +162,33 @@ test('dynamic collaboration pauses only requester after stop proof, persists one
   assert.equal(f.port.readDeclaredInput(next.id,next.leaseToken,child.key,'collaboration_result',12).content,'verified synthetic result');
   assert.equal(f.port.listTasks(r.id).find(x=>x.id===parent.id).failedAttempts,0);
 });
+
+test('archiving a long-term Goal cancels active execution, skips pending triggers, preserves history and fences stale controls',t=>{
+  const f=fixture(t);
+  f.kernel.createGoal(goal({kind:'recurring',triggerSpec:[{id:'manual',kind:'manual',overlap:'queue'}]}));f.register('w');
+  const run=f.kernel.trigger('g','first',[spec('one'),spec('two')],1),task=f.port.listTasks(run.id)[0];
+  const attempt=f.port.claim(task.id,2,100).attempt;
+  assert.ok(f.port.enqueue('g','next','manual',3));assert.equal(f.port.archiveGoal('g',0,4),false);
+  assert.equal(f.port.archiveGoal('g',1,4),true);assert.equal(f.port.getGoal('g').state,'archived');
+  assert.equal(f.port.enqueue('g','later','manual',5),null);
+  assert.equal(f.port.observe(attempt.id,attempt.leaseToken,'late',5),false);
+  assert.equal(f.port.getRun(run.id).mode,'cancelling');
+  assert.equal(f.port.confirmStopped(attempt.id,'actual process absent',6),true);
+  f.reopen();assert.equal(f.port.getGoal('g').state,'archived');assert.equal(f.port.getRun(run.id).state,'cancelled');assert.equal(f.port.listTasks(run.id).length,2);
+  assert.ok(f.port.events(0,100).some(e=>e.type==='goal.archived'));
+});
+
+test('schedule-only revision waits for an active run, then carries unchanged valid Goal authorization atomically',t=>{
+  const f=fixture(t),g=goal({kind:'recurring',triggerSpec:[{id:'manual',kind:'manual',overlap:'queue'}],authorizationRef:'root'});
+  f.kernel.createGoal(g);f.register('w');
+  const root={id:'root',goalId:'g',goalRevision:1,revision:1,validFrom:0,validUntil:1000,revokedAt:null,rules:[{id:'r',capability:'fixture.read',target:'fixture:literal',maxRisk:'low',mode:'automatic'}]};
+  assert.equal(f.authority.installOwnerAuthorization(root),true);
+  const run=f.kernel.trigger('g','first',[spec('one')],1),task=f.port.listTasks(run.id)[0],a=f.port.claim(task.id,2,100).attempt;
+  const revised={...g,triggerSpec:[{id:'manual',kind:'manual',overlap:'skip'},{id:'schedule',kind:'interval',intervalMs:60000,startAt:60005,overlap:'skip'}]};
+  assert.equal(f.kernel.requestSchedule({...revised,objective:'different objective'},1,3),false);
+  assert.equal(f.kernel.requestSchedule(revised,1,3),true);assert.equal(f.port.applySchedules(4),0);assert.equal(f.port.getGoal('g').revision,1);
+  f.reopen();assert.ok(f.port.pendingSchedule('g'));
+  assert.equal(f.port.observe(a.id,a.leaseToken,'proof',5),true);assert.equal(f.port.confirmStopped(a.id,'stopped',6),true);assert.equal(f.port.acceptTask(task.id,a.id,'proof',7),true);assert.equal(f.port.acceptRun(run.id,'goal achieved',8),true);
+  assert.equal(f.port.applySchedules(9),1);assert.equal(f.port.getGoal('g').revision,2);assert.equal(f.port.pendingSchedule('g'),null);
+  assert.deepEqual(f.port.root('root'),{...root,goalRevision:2,revision:2});assert.equal(f.port.getRun(run.id).goalRevision,1);
+});

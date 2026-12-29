@@ -9,5 +9,6 @@ export interface GoalChatPort{
   finish(claim:GoalChatClaim,text:string,goalId:string|null,now:number):boolean;
   history(limit:number):readonly GoalChatMessage[];
   recentBefore(messageId:string,limit:number):readonly GoalChatMessage[];
+  searchHistory?(query:string,limit:number):readonly GoalChatMessage[];
   searchBefore(messageId:string,query:string,limit:number,beforeAt?:number,afterAt?:number):readonly GoalChatMessage[];
 }

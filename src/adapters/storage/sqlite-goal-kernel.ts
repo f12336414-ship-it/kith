@@ -6,6 +6,7 @@ import type {GoalAuthorization,GoalEffectProof,GoalOperationRequest,TaskAuthoriz
 import {GOAL_SCHEMA} from './sqlite-goal-schema.js';
 import {getGoal,getRun,getTask,listTasks,listAttempts,attemptRow,runRow,safeTime} from './sqlite-goal-rows.js';
 import {SqliteGoalTransitions} from './sqlite-goal-transitions.js';
+import {SqliteGoalControls} from './sqlite-goal-controls.js';
 import {SqliteGoalPlans} from './sqlite-goal-plans.js';
 import {SqliteGoalWorkerRegistry} from './sqlite-goal-worker-registry.js';
 import {SqliteGoalAttempts} from './sqlite-goal-attempts.js';
@@ -21,6 +22,7 @@ import {SqliteGoalArtifacts} from './sqlite-goal-artifacts.js';
 /** New runtime can open only a separate candidate database. Never mount an unaudited existing legacy workspace. */
 export class SqliteGoalKernel implements GoalRuntimePort{
   private readonly transitions:SqliteGoalTransitions;
+  private readonly controls:SqliteGoalControls;
   private readonly plans:SqliteGoalPlans;
   private readonly registry:SqliteGoalWorkerRegistry;
   private readonly execution:SqliteGoalAttempts;
@@ -43,6 +45,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
     this.authority=new SqliteGoalAuthority(db,this.transitions);
     this.budgets=new SqliteGoalBudget(db);
     this.execution=new SqliteGoalAttempts(db,this.transitions,this.registry,(t,n)=>this.authority.scopeValid(t,n),this.budgets);
+    this.controls=new SqliteGoalControls(db,this.transitions,this.execution,()=>this.isStopped());
     this.suspensions=new SqliteGoalSuspensions(db,this.transitions,this.execution,this.authority);
     this.artifacts=new SqliteGoalArtifacts(db);
     this.collaboration=new SqliteGoalCollaboration(db,this.transitions,this.execution,this.authority);
@@ -56,6 +59,28 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   runtimeMode(){return String(this.db.prepare('SELECT mode FROM goal_runtime_identity').get()?.mode);}
   createGoal(g:GoalDefinition){this.tx(()=>this.plans.create(g));}
   reviseGoal(g:GoalDefinition,v:number){return this.tx(()=>this.plans.revise(g,v));}
+  requestSchedule(g:GoalDefinition,v:number,n:number){
+    return this.tx(()=>this.plans.requestSchedule(g,v,n));
+  }
+  pendingSchedule(id:string){return this.plans.pendingSchedule(id);}
+  applySchedules(now:number){
+    return this.tx(()=>{
+      let applied=0;
+      for(const id of this.plans.schedulesReady()){
+        const p=this.plans.pendingSchedule(id),g=getGoal(this.db,id);
+        if(!p||!g||g.revision!==p.revision||!['active','paused'].includes(g.state)){this.plans.clearSchedule(id);continue;}
+        const root=g.definition.authorizationRef?this.authority.currentRoot(g.definition.authorizationRef,id,g.revision,now):null;
+        // User changed cadence only; identical existing scope and expiration are carried to the new revision.
+        const revision=this.plans.revise(p.definition,p.revision);
+        if(revision===null)throw Error('Schedule revision conflict');
+        if(root&&!this.authority.install({...root,revision:root.revision+1,goalRevision:revision}))throw Error('Schedule authorization carry-forward conflict');
+        this.plans.clearSchedule(id);
+        this.transitions.event(now,null,id,'goal.schedule_revision_applied',{revision});
+        applied++;
+      }
+      return applied;
+    });
+  }
   getGoal(id:string){return getGoal(this.db,id);}
   listGoals(){return this.plans.list();}
   pauseGoal(id:string,p:boolean,v:number,n:number){return this.tx(()=>this.plans.pause(id,p,v,n));}
@@ -110,7 +135,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   rejectTask(t:string,a:string,e:string,n:number){return this.tx(()=>this.execution.accept(t,a,e,n,true));}
   unknownActionScope(a:GoalUnknownAction,now:number){
     const t=this.db.prepare('SELECT run_id FROM goal_tasks WHERE id=?').get(a.taskId),r=t?getRun(this.db,String(t.run_id)):null,root=r?.definition.authorizationRef?this.root(r.definition.authorizationRef):null;
-    if(this.isStopped()||!r||r.mode!=='running'||!root||root.revokedAt!==null||root.goalRevision!==r.goalRevision||root.validFrom>now||root.validUntil<=now)return false;
+    if(this.isStopped()||!r||!['running','cancelling'].includes(r.mode)||!root||root.revokedAt!==null||root.goalRevision!==r.goalRevision||root.validFrom>now||root.validUntil<=now)return false;
     const matches=root.rules.filter(rule=>goalRuleMatches(rule,a.operation)),risks=['low','medium','high','critical'];
     return !matches.some(rule=>rule.mode==='deny')&&matches.some(rule=>risks.indexOf(rule.maxRisk)>=risks.indexOf(a.operation.risk));
   }
@@ -158,24 +183,8 @@ export class SqliteGoalKernel implements GoalRuntimePort{
       return true;
     });
   }
-  controlRun(id:string,mode:'running'|'paused'|'cancelling',revision:number,now:number){
-    safeTime(now);
-    return this.tx(()=>{
-      const run=getRun(this.db,id);
-      if(!run||!['active','verifying'].includes(run.state)||run.controlRevision!==revision||run.mode==='cancelling'||mode==='running'&&this.isStopped()||!['running','paused','cancelling'].includes(mode))return false;
-      this.db.prepare('UPDATE goal_runs SET mode=?,control_revision=control_revision+1 WHERE id=?').run(mode,id);
-      this.transitions.event(now,id,id,'run.control',{mode});
-      if(mode!=='running'){
-        for(const task of listTasks(this.db,id)){
-          const a=listAttempts(this.db,task.id).at(-1);
-          if(a&&!a.stopEvidence){if(a.state==='running')this.execution.interrupt(a.id,a.leaseToken,now,true);}
-          else if(mode==='cancelling'&&['ready','waiting','verifying'].includes(task.state)&&!['effect_unverified','execution_stopping'].includes(task.blocker??''))this.transitions.apply(task,{type:'cancelled'},now);
-        }
-        this.transitions.converge(id,now);
-      }
-      return true;
-    });
-  }
+  controlRun(id:string,mode:'running'|'paused'|'cancelling',revision:number,now:number){return this.tx(()=>this.controls.run(id,mode,revision,now));}
+  archiveGoal(id:string,revision:number,now:number){return this.tx(()=>this.controls.archive(id,revision,now));}
   acceptRun(id:string,evidence:string,now:number,token?:string){
     safeTime(now);
     return this.tx(()=>{
@@ -188,6 +197,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
       return true;
     });
   }
+  latestEventSeq(){return Number(this.db.prepare('SELECT coalesce(max(seq),0) n FROM goal_events').get()!.n);}
   events(after:number,limit:number){
     return this.db.prepare('SELECT * FROM goal_events WHERE seq>? ORDER BY seq LIMIT ?').all(after,Math.max(1,Math.min(1000,limit))).map(r=>({seq:Number(r.seq),at:Number(r.at),runId:r.run_id===null?null:String(r.run_id),subjectId:String(r.subject_id),type:String(r.type),detail:JSON.parse(String(r.detail_json))}));
   }

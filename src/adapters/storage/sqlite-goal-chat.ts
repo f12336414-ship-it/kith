@@ -56,13 +56,18 @@ export class SqliteGoalChat implements GoalChatPort{
   searchBefore(id:string,query:string,limit:number,beforeAt?:number,afterAt?:number){
     const term=query.trim().slice(0,160),n=Math.max(1,Math.min(30,limit)),cutoff=this.db.prepare('SELECT rowid cursor FROM goal_chat_messages WHERE id=?').get(id);
     if(!cutoff||!term)return [];
+    return this.searchAt(Number(cutoff.cursor),term,n,beforeAt,afterAt);
+  }
+  searchHistory(query:string,limit=20){return this.searchAt(Number.MAX_SAFE_INTEGER,query.trim().slice(0,160),Math.max(1,Math.min(30,limit)));}
+  private searchAt(cursor:number,term:string,n:number,beforeAt?:number,afterAt?:number){
+    if(!term)return [];
     const before=beforeAt??Number.MAX_SAFE_INTEGER,after=afterAt??0;
     if(!Number.isSafeInteger(before)||!Number.isSafeInteger(after)||before<after)return [];
     if([...term].length>=3){
       const literal='\"'+term.replaceAll('\"','\"\"')+'\"';
-      return this.db.prepare('SELECT m.* FROM goal_chat_fts f JOIN goal_chat_messages m ON m.rowid=f.rowid WHERE goal_chat_fts MATCH ? AND m.rowid<? AND m.at BETWEEN ? AND ? ORDER BY rank,m.rowid DESC LIMIT ?').all(literal,Number(cutoff.cursor),after,before,n).map(row);
+      return this.db.prepare('SELECT m.* FROM goal_chat_fts f JOIN goal_chat_messages m ON m.rowid=f.rowid WHERE goal_chat_fts MATCH ? AND m.rowid<? AND m.at BETWEEN ? AND ? ORDER BY rank,m.rowid DESC LIMIT ?').all(literal,cursor,after,before,n).map(row);
     }
-    return this.db.prepare('SELECT * FROM (SELECT * FROM goal_chat_messages WHERE rowid<? AND at BETWEEN ? AND ? ORDER BY rowid DESC LIMIT 2048) WHERE instr(lower(text),lower(?))>0 LIMIT ?').all(Number(cutoff.cursor),after,before,term,n).map(row);
+    return this.db.prepare('SELECT * FROM (SELECT * FROM goal_chat_messages WHERE rowid<? AND at BETWEEN ? AND ? ORDER BY rowid DESC LIMIT 2048) WHERE instr(lower(text),lower(?))>0 LIMIT ?').all(cursor,after,before,term,n).map(row);
   }
   recentBefore(id:string,limit:number){
     const r=this.db.prepare('SELECT rowid cursor FROM goal_chat_messages WHERE id=?').get(id);

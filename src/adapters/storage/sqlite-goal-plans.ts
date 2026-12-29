@@ -4,7 +4,9 @@ import type {GoalDefinition,GoalTaskSpec} from '../../contracts/goal-runtime-typ
 import {getGoal,getRun,goalRow,occurrenceRow,runRow,safeTime} from './sqlite-goal-rows.js';
 import type {SqliteGoalTransitions} from './sqlite-goal-transitions.js';
 export class SqliteGoalPlans{
-  constructor(private readonly db:DatabaseSync,private readonly transitions:SqliteGoalTransitions){}
+  constructor(private readonly db:DatabaseSync,private readonly transitions:SqliteGoalTransitions){
+    db.exec('CREATE TABLE IF NOT EXISTS goal_pending_schedule_revisions(goal_id TEXT PRIMARY KEY REFERENCES goals(id),expected_revision INTEGER NOT NULL,definition_json TEXT NOT NULL,requested_at INTEGER NOT NULL)');
+  }
   create(g:GoalDefinition){
     const definition=JSON.stringify(g);
     this.db.prepare("INSERT INTO goals VALUES(?,1,?,'active')").run(g.id,definition);
@@ -19,6 +21,26 @@ export class SqliteGoalPlans{
     this.db.prepare("UPDATE goal_occurrences SET state='skipped',reason='goal_revised',lease_token=NULL,lease_until=NULL WHERE goal_id=? AND state IN ('queued','planning','blocked')").run(g.id);
     return n;
   }
+  requestSchedule(g:GoalDefinition,revision:number,now:number){
+    safeTime(now);
+    const prior=getGoal(this.db,g.id);
+    if(!prior||prior.revision!==revision||prior.definition.kind!=='recurring'||!['active','paused'].includes(prior.state))return false;
+    const {triggerSpec:_,...other}=g,{triggerSpec:__,...old}=prior.definition;
+    if(JSON.stringify(other)!==JSON.stringify(old))return false;
+    this.db.prepare(`INSERT INTO goal_pending_schedule_revisions VALUES(?,?,?,?)
+      ON CONFLICT(goal_id) DO UPDATE SET expected_revision=excluded.expected_revision,definition_json=excluded.definition_json,requested_at=excluded.requested_at`).run(g.id,revision,JSON.stringify(g),now);
+    this.transitions.event(now,null,g.id,'goal.schedule_revision_requested');
+    return true;
+  }
+  pendingSchedule(id:string){
+    const row=this.db.prepare('SELECT * FROM goal_pending_schedule_revisions WHERE goal_id=?').get(id);
+    return row?{revision:Number(row.expected_revision),definition:JSON.parse(String(row.definition_json)) as GoalDefinition,at:Number(row.requested_at)}:null;
+  }
+  schedulesReady(){
+    return this.db.prepare(`SELECT goal_id FROM goal_pending_schedule_revisions p WHERE NOT EXISTS(
+      SELECT 1 FROM goal_runs r WHERE r.goal_id=p.goal_id AND r.state IN('active','verifying')) ORDER BY requested_at LIMIT 32`).all().map(r=>String(r.goal_id));
+  }
+  clearSchedule(id:string){this.db.prepare('DELETE FROM goal_pending_schedule_revisions WHERE goal_id=?').run(id);}
   pause(id:string,paused:boolean,revision:number,now:number){
     safeTime(now);
     const r=getGoal(this.db,id);

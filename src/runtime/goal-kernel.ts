@@ -7,6 +7,7 @@ export class GoalKernel{
   constructor(readonly port:GoalRuntimePort){}
   createGoal(g:GoalDefinition){validateGoal(g);this.port.createGoal(g);}
   reviseGoal(g:GoalDefinition,revision:number){validateGoal(g);return this.port.reviseGoal(g,revision);}
+  requestSchedule(g:GoalDefinition,revision:number,now:number){validateGoal(g);return this.port.requestSchedule?.(g,revision,now)??false;}
   trigger(id:string,key:string,tasks:readonly GoalTaskSpec[],now:number){
     const goal=this.port.getGoal(id);
     if(!goal)throw Error('Goal unavailable');
