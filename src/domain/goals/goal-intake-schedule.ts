@@ -6,6 +6,44 @@ function isNegatedInClause(text:string,index:number):boolean{
   return /(?:不要|不用|别再?|不再|不需要|取消|停止|暂停|并非|不是)[^，,。.;；!！?？\n]{0,8}$/.test(clause)
     ||/(?:\b(?:don't|do\s+not|not|no\s+longer|stop|never|without)\b[^,.;!?\n]{0,16})$/i.test(clause);
 }
+const CN_DIGIT:Record<string,number>={'零':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9};
+function parseCnNumber(raw:string):number{
+  const s=raw.trim();
+  if(!s)return NaN;
+  if(/^\d+$/.test(s))return Number(s);
+  if(s.startsWith('零')&&s.length>1)return parseCnNumber(s.slice(1));
+  const tenIdx=s.indexOf('十');
+  if(tenIdx!==-1){
+    const tensPart=s.slice(0,tenIdx),onesPart=s.slice(tenIdx+1);
+    const tens=tensPart===''?1:(CN_DIGIT[tensPart]??NaN);
+    const ones=onesPart===''?0:(CN_DIGIT[onesPart]??NaN);
+    return Number.isNaN(tens)||Number.isNaN(ones)?NaN:tens*10+ones;
+  }
+  return s.length===1?(CN_DIGIT[s]??NaN):NaN;
+}
+function parseChineseMinutes(raw:string|undefined):number{
+  if(!raw)return 0;
+  const s=raw.replace(/\s+/g,'');
+  if(s==='整')return 0;
+  if(s==='半')return 30;
+  if(s==='一刻'||s==='1刻')return 15;
+  if(s==='三刻'||s==='3刻')return 45;
+  return parseCnNumber(s.replace(/分$/,''));
+}
+function applyTimeOfDayModifier(hour:number,modifier:string|undefined):number{
+  if(!Number.isInteger(hour)||hour<0||hour>23)return NaN;
+  if(!modifier)return hour;
+  if(modifier==='凌晨')return hour===12?0:hour<12?hour:NaN;
+  if(modifier==='半夜'||modifier==='午夜')return hour===12?0:hour<=5?hour:NaN;
+  if(modifier==='早上'||modifier==='早晨'||modifier==='清晨'||modifier==='上午')return hour<=12?hour:NaN;
+  if(modifier==='中午')return hour===12||hour===11?hour:(hour>=1&&hour<=10?hour+12:NaN);
+  if(modifier==='下午'||modifier==='午后'||modifier==='傍晚')return hour>=1&&hour<=11?hour+12:(hour>=12&&hour<=23?hour:NaN);
+  if(modifier==='晚上'||modifier==='晚间'||modifier==='夜里'||modifier==='夜晚')return hour===12?0:(hour>=1&&hour<=11?hour+12:(hour>=13&&hour<=23?hour:NaN));
+  return NaN;
+}
+const TIME_OF_DAY_RE='(?:早上|早晨|清晨|上午|中午|午后|下午|傍晚|晚间|晚上|夜里|夜晚|半夜|午夜|凌晨)';
+const DAILY_MODIFIER_RE=new RegExp(`^(?:每天|每日)\\s*${TIME_OF_DAY_RE}`);
+const DAILY_EXPLICIT_TIME_RE=new RegExp(`^(?:每天|每日)\\s*(${TIME_OF_DAY_RE})?\\s*(?:的)?\\s*(\\d{1,2}|[零一二两三四五六七八九十]{1,3})\\s*([:：点时])(?:\\s*(半|三刻|3刻|一刻|1刻|零\\s*\\d(?:\\s*分(?!钟))?|零\\s*[一二三四五六七八九](?:\\s*分(?!钟))?|\\d{1,2}(?:\\s*分(?!钟))?|[零一二三四五六七八九十]{1,3}\\s*分(?!钟)|整))?`);
 /** Schedule only the cadence stated by the owner, with a documented default daily hour. */
 export function ownerGoalTriggers(text:string,now:number,zone:string,sources:readonly {id:string;email:string}[]=[]):readonly GoalTriggerSpec[]{
   const manual:GoalTriggerSpec={id:'manual',kind:'manual',overlap:'skip'};
@@ -17,9 +55,21 @@ export function ownerGoalTriggers(text:string,now:number,zone:string,sources:rea
   for(const daily of text.matchAll(/每天|每日|every\s+day|daily/gi)){
     const at=daily.index??0;
     if(isNegatedInClause(text,at))continue;
-    const explicit=/^(?:每天|每日)\s*(\d{1,2})(?::|：|点)(\d{1,2})?/.exec(text.slice(at));
-    const h=explicit?Number(explicit[1]):9,m=explicit?.[2]?Number(explicit[2]):0;
-    if(h>=0&&h<24&&m>=0&&m<60)return [manual,{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:String(h).padStart(2,'0')+':'+String(m).padStart(2,'0'),scheduleTimeZone:zone,overlap:'skip'}];
+    const rest=text.slice(at);
+    const hasModifier=DAILY_MODIFIER_RE.test(rest);
+    const explicit=DAILY_EXPLICIT_TIME_RE.exec(rest);
+    if(explicit){
+      const rawH=parseCnNumber(explicit[2]);
+      const h=applyTimeOfDayModifier(rawH,explicit[1]);
+      const m=parseChineseMinutes(explicit[4]);
+      if(Number.isInteger(h)&&h>=0&&h<24&&Number.isInteger(m)&&m>=0&&m<60){
+        return [manual,{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:String(h).padStart(2,'0')+':'+String(m).padStart(2,'0'),scheduleTimeZone:zone,overlap:'skip'}];
+      }
+      // Do not silently coerce an explicit/modified invalid time to 09:00.
+      continue;
+    }
+    if(hasModifier)continue;
+    return [manual,{id:'schedule',kind:'daily',startAt:now,scheduleLocalTime:'09:00',scheduleTimeZone:zone,overlap:'skip'}];
   }
   if(/(?:收到|新到|新来|有新).{0,8}(?:邮件|来信)|(?:new|incoming)\s+(?:email|mail)/i.test(text)){
     const named=sources.filter(s=>text.toLowerCase().includes(s.email.toLowerCase()));

@@ -258,7 +258,12 @@ export class QqBotChannel implements ChannelPort, NotifierPort {
         await this.replySafely(target, reply, msgId, current);
       } catch (err) {
         this.lastError = err instanceof Error ? err.message : String(err);
-        await this.replySafely(target, '处理失败，请在 Kith 检查连接或稍后重试。', msgId, current);
+        const reply = this.lastError.includes('still in progress')
+          ? '处理超时，该请求仍在执行中；请先查看 Kith 确认结果，避免重复发送。'
+          : this.lastError.includes('request cancelled')
+            ? '处理超时，本次请求已取消且未执行。请稍后重试。'
+            : '处理失败，请在 Kith 检查连接或稍后重试。';
+        await this.replySafely(target, reply, msgId, current);
       }
     }).finally(() => { if (privateChat) privateChat.replying = false; });
     this.replyQueue = job.catch(() => undefined);

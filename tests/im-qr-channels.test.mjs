@@ -335,3 +335,62 @@ test('Weixin inbox persists accepted messages and each reply segment, including 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('WeixinChannel warns user not to duplicate-retry when request is still in progress', async () => {
+  await withTempWs(async (ws) => {
+    const sent = [];
+    let poll = 0;
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.url === '/ilink/bot/getupdates') {
+          poll += 1;
+          if (poll === 1) {
+            res.end(JSON.stringify({
+              ret: 0,
+              get_updates_buf: 'b1',
+              msgs: [{ message_id: 2001, message_type: 1, from_user_id: 'u1', context_token: 'c1', item_list: [{ type: 1, text_item: { text: '慢请求' } }] }],
+            }));
+            return;
+          }
+          res.end(JSON.stringify({ errcode: -14, errmsg: 'done' }));
+          return;
+        }
+        if (req.url === '/ilink/bot/sendmessage') {
+          sent.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          res.end(JSON.stringify({ ret: 0 }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end('{}');
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+    const settings = new SettingsStore(ws);
+    const secrets = new SecretsStore(ws);
+    secrets.set('WEIXIN_BOT_TOKEN', 'tok');
+    settings.update({ im: { ...settings.get().im, weixin: { enabled: true, baseUrl, botId: 'b1', tokenSecretName: 'WEIXIN_BOT_TOKEN', allowedUserIds: ['u1'], notifyEnabled: true } } });
+    const wx = new WeixinChannel({
+      workspaceDir: ws,
+      settings,
+      secrets,
+      sendMessage: async () => { throw new Error('Goal main chat reply timed out (request still in progress; avoid duplicate retry)'); },
+      stopActive: async () => ({ stopped: false }),
+      pollTimeoutMs: 1000,
+      retryDelayMs: 30,
+    });
+    try {
+      await wx.start();
+      const deadline = Date.now() + 2000;
+      while (sent.length < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(sent.length, 1);
+      assert.match(sent[0].msg.item_list[0].text_item.text, /避免重复发送/);
+    } finally {
+      await wx.stop();
+      await new Promise((r) => srv.close(r));
+    }
+  });
+});

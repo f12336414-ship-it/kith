@@ -16,15 +16,23 @@ interface Options{
   verifications?(runId:string):readonly {subject:'task'|'run';id:string;state:string;reason:string|null}[];
   canModel?():boolean;recentContextTokens?():number;persona?():PersonaSettings|undefined;knownCapabilities():readonly string[];sanitize(text:string):string;now?:()=>number;
 }
+const MAX_POST_PROPOSAL_RETRIES=3;
 export class GoalMainChat{
   private timer?:NodeJS.Timeout;
   private active?:Promise<void>;
+  private activeTurnController?:AbortController;
+  private activeRequestId?:string;
   private readonly stopController=new AbortController();
   constructor(private readonly d:Options){}
   private now(){return (this.d.now??Date.now)();}
   start(){if(this.timer||this.stopController.signal.aborted)return;
     this.timer=setInterval(()=>this.kick(),300).unref();
     this.kick();}
+  abortActive():boolean{
+    if(!this.activeTurnController||this.activeTurnController.signal.aborted)return false;
+    this.activeTurnController.abort();
+    return true;
+  }
   submit(id:string,text:string){
     const m=this.d.chat.submit(id,this.d.sanitize(text),this.now());
     if(m)this.kick();
@@ -49,13 +57,26 @@ export class GoalMainChat{
         this.stopController.signal.addEventListener('abort',onAbort,{once:true});
       });
     }
-    throw Error('Goal main chat reply timed out');
+    const lateReply=this.d.chat.getReply(requestId);
+    if(lateReply)return {messageId:lateReply.id,reply:lateReply.text};
+    const cancelled=this.d.chat.cancelQueued?.(requestId)??false;
+    if(cancelled&&this.activeRequestId===requestId)this.abortActive();
+    throw Error(cancelled?'Goal main chat reply timed out (request cancelled)':'Goal main chat reply timed out (request still in progress; avoid duplicate retry)');
   }
   history(n=100){return this.d.chat.history(n);}
   private kick(){
     if(this.active||this.stopController.signal.aborted||this.d.canModel&&!this.d.canModel())return;
     const claim=this.d.chat.claim(this.now());
-    if(claim)this.active=this.process(claim).finally(()=>{this.active=undefined;});
+    if(!claim)return;
+    const turnController=new AbortController();
+    this.activeTurnController=turnController;
+    this.activeRequestId=claim.requestId;
+    this.active=this.process(claim,turnController.signal).finally(()=>{
+      if(this.activeTurnController===turnController)this.activeTurnController=undefined;
+      if(this.activeRequestId===claim.requestId)this.activeRequestId=undefined;
+      this.active=undefined;
+      if(!this.stopController.signal.aborted)this.kick();
+    });
   }
   private context(c:GoalChatClaim){
     const budget=this.d.recentContextTokens?.()??6000,history=this.d.chat.recentBefore(c.messageId,Math.min(2048,Math.ceil(budget/4)+1)),selected=[];let used=0;
@@ -77,9 +98,9 @@ export class GoalMainChat{
     }
     return selected.reverse();
   }
-  private async propose(c:GoalChatClaim):Promise<GoalChatProposal>{
+  private async propose(c:GoalChatClaim,turnSignal:AbortSignal):Promise<GoalChatProposal>{
     const model=this.d.model();
-    const signal=AbortSignal.any([this.stopController.signal,AbortSignal.timeout(45000)]);
+    const signal=AbortSignal.any([this.stopController.signal,turnSignal,AbortSignal.timeout(45000)]);
     const capabilities=[...new Set(this.d.knownCapabilities())];
     const p=this.d.persona?.(),presentation=p?{assistantName:this.d.sanitize(p.assistantName).slice(0,40),userName:this.d.sanitize(p.userName).slice(0,40),tonePreset:p.tonePreset,stylePrompt:this.d.sanitize(p.stylePrompt).slice(0,1200)}:undefined;
     const promptLines = [
@@ -150,20 +171,48 @@ export class GoalMainChat{
     validateGoal(definition);
     return {kind:'goal',definition};
   }
-  private async process(c:GoalChatClaim){
+  private async process(c:GoalChatClaim,turnSignal:AbortSignal){
     let proposalSaved=Boolean(c.proposal);
+    let goalCommitted=false;
+    let committedGoalId:string|null=null;
     try{
-      const proposal=c.proposal??await this.propose(c);
+      const proposal=c.proposal??await this.propose(c,turnSignal);
+      if(this.stopController.signal.aborted)return;
+      if(turnSignal.aborted){
+        this.d.chat.finish(c,'已停止当前对话处理，未登记或执行目标。',null,this.now());
+        return;
+      }
       if(!c.proposal&&!this.d.chat.saveProposal(c,proposal,this.now()))return;
       proposalSaved=true;
       if(this.stopController.signal.aborted)return;
       if(proposal.kind==='reply'){this.d.chat.finish(c,proposal.text,null,this.now());return;}
       const goal=proposal.definition;
       const existing=this.d.port.getGoal(goal.id);
-      if(!existing)this.d.createGoal(goal);
-      else if(JSON.stringify(existing.definition)!==JSON.stringify(goal))throw Error('Goal replay identity mismatch');
+      if(!existing){
+        if(turnSignal.aborted){
+          if(!this.stopController.signal.aborted)this.d.chat.finish(c,'已停止当前对话处理，未登记或执行目标。',null,this.now());
+          return;
+        }
+        this.d.createGoal(goal);
+      }else{
+        if(JSON.stringify(existing.definition)!==JSON.stringify(goal)){
+          this.d.chat.finish(c,'目标标识与既有记录不一致，未重复登记或执行：'+goal.title,existing.definition.id,this.now());
+          return;
+        }
+        if(existing.state!=='active'){
+          const statusLabel=existing.state==='paused'?'已暂停':existing.state==='completed'?'已完成':existing.state==='archived'?'已归档':existing.state;
+          const hint=existing.state==='paused'?'（如需继续，请先恢复该目标）':'';
+          this.d.chat.finish(c,`目标已存在但当前处于${statusLabel}状态，未重新入队执行：${goal.title}${hint}`,goal.id,this.now());
+          return;
+        }
+      }
+      goalCommitted=true;
+      committedGoalId=goal.id;
       const shouldEnqueue=goal.kind==='once'||!goal.triggerSpec?.some(t=>t.kind==='interval'||t.kind==='daily'||t.kind==='event');
-      if(shouldEnqueue&&!this.d.port.enqueue(goal.id,'initial','manual',this.now()))throw Error('Goal initial enqueue failed');
+      if(shouldEnqueue&&!this.d.port.enqueue(goal.id,'initial','manual',this.now())){
+        this.d.chat.finish(c,'目标已登记但当前无法入队执行：'+goal.title+'（请检查目标状态与触发配置）',goal.id,this.now());
+        return;
+      }
       let automaticallyAuthorized=false;
       if(goal.authorizationRef&&goal.authorizationProposal?.length&&this.d.installAuthorization&&/查看|读取|查询|监控|搜索|打开|read|monitor|look up/i.test(c.text)&&!/(?:不要|禁止|不需要|别|do not|don't)/i.test(c.text)){
         const allowed=new Set(this.d.readCapabilities?.()??[]),statedUrls=new Set((c.text.match(/https?:\/\/[^\s<>\"'，。；、）]+/g)??[]).map(x=>x.replace(/[.,;!)]+$/,'')));
@@ -179,12 +228,24 @@ export class GoalMainChat{
       const note=(goal.authorizationRef&&!automaticallyAuthorized?'；涉及外部能力，需要核对目标授权与能力。':automaticallyAuthorized?'，目标直接授权的读取范围已登记。':timing?'，已按目标周期登记。':'，正在准备执行。')+(timing?.kind==='daily'?' 每日 '+timing.scheduleLocalTime+'（'+timing.scheduleTimeZone+'）':'');
       this.d.chat.finish(c,'已登记目标：'+goal.title+note,goal.id,this.now());
     }catch(error){
+      if(this.stopController.signal.aborted)return;
+      if(turnSignal.aborted){
+        const stoppedNote=goalCommitted?'已停止当前对话处理；已登记的目标状态请以目标列表为准。':'已停止当前对话处理，未登记或执行目标。';
+        this.d.chat.finish(c,stoppedNote,committedGoalId,this.now());
+        return;
+      }
       if(proposalSaved){
-        if(!this.stopController.signal.aborted)this.d.chat.defer?.(c,this.now()+1000);
+        const retryCount=c.retryCount??0;
+        if(this.d.chat.defer&&retryCount<MAX_POST_PROPOSAL_RETRIES){
+          const delayMs=1000*(2**retryCount);
+          this.d.chat.defer(c,this.now()+delayMs);
+          return;
+        }
+        this.d.chat.finish(c,'目标登记或入队连续失败，已停止自动重试，请检查系统状态后重试。',committedGoalId,this.now());
         return;
       }
       const note=error instanceof GoalModelOutputError?'模型已回复，但结果格式无效；本次没有登记或执行目标。':'这次意图或模型连接暂未核实，未声称完成目标。请稍后重试。';
-      if(!this.stopController.signal.aborted)this.d.chat.finish(c,note,null,this.now());
+      this.d.chat.finish(c,note,null,this.now());
     }
   }
   async dispose(){this.stopController.abort();clearInterval(this.timer);

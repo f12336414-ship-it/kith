@@ -245,7 +245,7 @@ export async function startGoalApplication(workspace:string,webDir:string){
     settings,
     secrets,
     sendMessage:(text,requestId)=>host.chat.ask(requestId??'im-'+randomUUID(),text),
-    stopActive:async()=>({stopped:host.port.emergencyStop(true,Date.now())}),
+    stopActive:async()=>({stopped:host.chat.abortActive()}),
     tryHandleApproval:async text=>{
       const normalized=text.trim().toLowerCase();
       const decision=/^(同意|允许|批准|approve|yes)$/.test(normalized)

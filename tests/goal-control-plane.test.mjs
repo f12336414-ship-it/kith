@@ -123,6 +123,9 @@ test('Goal application actual paired HTTP settings, model verification and runti
   const actual=prompts.find(p=>String(p.text).includes('You are Kith Main'));
   assert.equal(actual.model,'fixture-model');assert.match(String(actual.text),/docs\.example\.com/);
   assert.match(String(actual.text),/FixtureName/);
+  assert.equal(typeof app.host.chat.abortActive,'function');
+  assert.equal(app.host.chat.abortActive(),false);
+  assert.equal(app.host.port.isStopped(),false);
   const db=new DatabaseSync(join(workspace,'kith.db'),{readOnly:true});
   try{assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('tasks','missions','workstreams')").get().n,0);}
   finally{db.close();}
