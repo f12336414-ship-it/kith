@@ -50,9 +50,29 @@ async function startBrowser(t,root){
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(s)}).value`),v,'input changed '+s);};
   const text=async(s,value)=>until(()=>evaluate(`document.querySelector(${JSON.stringify(s)})?.textContent.includes(${JSON.stringify(value)})`),'missing text '+value);
   const fetchJson=(url,opts={})=>evaluate(`fetch(${JSON.stringify(url)},${JSON.stringify(opts)}).then(async r=>({status:r.status,body:await r.json()}))`);
-  const viewport=(width,height)=>cdp.send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
+  const viewport=async(width,height)=>{
+    await cdp.send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
+    // CDP acknowledgement is not a guarantee that the renderer now has those dimensions.
+    await until(()=>evaluate(`innerWidth===${width}&&innerHeight===${height}`),'renderer viewport not updated to '+width+'×'+height);
+  };
+  async function viewLayout(name,panelSelector,headingSelector){
+    let latest,previous;
+    const query=`(()=>{const nav=document.querySelector(${JSON.stringify('.nav-item[data-view='+name+']')}),panel=document.querySelector(${JSON.stringify(panelSelector)}),heading=panel?.querySelector(${JSON.stringify(headingSelector)});
+      const rect=el=>{if(!el)return null;const r=el.getBoundingClientRect();return {top:r.top,width:r.width,height:r.height,visible:el.getClientRects().length>0&&getComputedStyle(el).visibility==='visible'};};
+      return {pressed:nav?.getAttribute('aria-pressed'),hidden:panel?.hidden,active:panel?.classList.contains('active'),viewport:[innerWidth,innerHeight],panel:rect(panel),heading:rect(heading)};
+    })()`;
+    try{return await until(async()=>{
+      latest=await evaluate(query);
+      const displayed=latest.pressed==='true'&&latest.hidden===false&&latest.active&&[latest.panel,latest.heading].every(r=>r?.visible&&r.width>0&&r.height>0);
+      if(!displayed){previous=undefined;return false;}
+      // Observe stable rendered geometry; never wait on the acceptance thresholds themselves.
+      const current=JSON.stringify(latest),stable=current===previous;
+      previous=current;
+      return stable?latest:false;
+    },'active view did not acquire a stable layout: '+name);}catch(error){throw Error(error.message+' '+JSON.stringify(latest));}
+  }
   const screenshot=async name=>{if(!process.env.KITH_UI_SCREENSHOT_DIR)return;mkdirSync(process.env.KITH_UI_SCREENSHOT_DIR,{recursive:true});const r=await cdp.send('Page.captureScreenshot',{format:'png'});writeFileSync(join(process.env.KITH_UI_SCREENSHOT_DIR,name+'.png'),Buffer.from(r.data,'base64'));};
-  return {cdp,evaluate,visible,see,click,fill,text,fetchJson,viewport,screenshot,errors,notFound};
+  return {cdp,evaluate,visible,see,click,fill,text,fetchJson,viewport,viewLayout,screenshot,errors,notFound};
 }
 
 test('actual Goal homepage restores formal shell, owner settings, model changes, persona and mobile layout',{skip:!process.env.KITH_GOAL_BROWSER_BIN,timeout:150000},async t=>{
@@ -67,7 +87,7 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   let base=await launch();const sessions=new WebSessions(workspace,join(home,'.local','state','kith'));
   assert.ok([401,403].includes((await fetch(base+'/api/settings')).status),'unpaired settings must be denied');
   for(const endpoint of ['/api/settings','/api/models/routes','/api/secrets','/api/mcps'])assert.ok([401,403].includes((await fetch(base+endpoint,{method:'PUT',headers:{Origin:base,'Content-Type':'application/json'},body:'{}'})).status),'unpaired mutation '+endpoint);
-  const browser=await startBrowser(t,root);const {cdp,evaluate,see,click,fill,text,fetchJson,viewport,screenshot}=browser;
+  const browser=await startBrowser(t,root);const {cdp,evaluate,see,click,fill,text,fetchJson,viewport,viewLayout,screenshot}=browser;
   await viewport(1440,900);await cdp.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'dark'}]});
   async function pair(){await cdp.send('Page.navigate',{url:base+'/'});await see('#code');await fill('#code',sessions.issue());await click('#pair button');await see('.app-shell',16000);}
   await pair();
@@ -77,8 +97,14 @@ test('actual Goal homepage restores formal shell, owner settings, model changes,
   await see('#btn-open-settings');await see('.nav-list .nav-item[data-view=tasks]');
   assert.ok(await evaluate("Boolean(document.querySelector('link[href=\"/styles.css\"]'))"));
   assert.equal(await evaluate("document.body.innerText.includes('目标执行候选环境')"),false);
-  await viewport(2048,1060);await click('.nav-item[data-view=growth]');await text('#growth-panel','故障');
-  assert.ok(await evaluate("(()=>{const e=document.querySelector('#growth-panel'),r=e.getBoundingClientRect();return r.top<200&&r.width>800})()"),'growth must use conventional top-aligned content, not vertically centered test page');
+  await viewport(2048,1060);
+  // The hidden panel already contains the text “故障”; textContent alone cannot acknowledge navigation.
+  assert.equal(await evaluate(browser.visible('#growth-panel')),false,'growth is initially hidden');
+  await click('.nav-item[data-view=growth]');
+  const growth=await viewLayout('growth','#growth-panel','.growth-top');
+  assert.deepEqual(growth.viewport,[2048,1060],'growth measured at requested desktop viewport');
+  await text('#growth-panel','故障');
+  assert.ok(growth.panel.top<200&&growth.panel.width>800&&growth.heading.top<200,'growth must use conventional top-aligned content, not vertically centered test page: '+JSON.stringify(growth));
   await screenshot('goal-growth-desktop');
   await click('#btn-open-settings');await see('#settings-dialog[open]');await see('#settings-root .settings-tab[data-sec=engines]');
   const labels=await evaluate("Array.from(document.querySelectorAll('#settings-root .settings-tab')).map(e=>e.innerText.trim())");
