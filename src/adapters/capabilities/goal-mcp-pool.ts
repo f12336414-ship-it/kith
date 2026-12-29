@@ -5,9 +5,10 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type {ExternalMcpConfig} from '../../contracts/runtime-types.js';
 import type {GoalManagedAdapterTool} from '../../contracts/goal-execution-provider.js';
+import {makeGoalMcpWriteTool,validGoalMcpWriteRule,type GoalMcpWriteRule} from './goal-mcp-write.js';
 import type {McpCapabilityManifest} from '../../contracts/goal-capability-types.js';
 type Rule={service:string;tool:string;capability:string;targetArgument:string;reviewedDigest:string};
-export interface GoalMcpPoolEntry{manifest:McpCapabilityManifest;tools:readonly GoalManagedAdapterTool[]}
+export interface GoalMcpPoolEntry{manifest:McpCapabilityManifest;tools:readonly GoalManagedAdapterTool[];resources?:readonly {capability:string;target:string;label:string}[]}
 const digest=(x:unknown)=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const name=/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 const cap=/^[a-z][a-z0-9_.-]{0,127}$/;
@@ -38,12 +39,14 @@ export class GoalMcpPool{
     catch(e){await client.close().catch(()=>{});throw e;}
   }
   async refresh(){
-    const configs=file<ExternalMcpConfig>(path.join(this.workspace,'config','mcp.json'),'servers'),rules=file<Rule>(path.join(this.workspace,'config','goal-mcp.json'),'readTools'),next:GoalMcpPoolEntry[]=[];
+    const configs=file<ExternalMcpConfig>(path.join(this.workspace,'config','mcp.json'),'servers'),rules=file<Rule>(path.join(this.workspace,'config','goal-mcp.json'),'readTools'),writes=file<GoalMcpWriteRule>(path.join(this.workspace,'config','goal-mcp.json'),'writeTools'),next:GoalMcpPoolEntry[]=[];
     for(const c of configs.filter(c=>c&&c.enabled===true&&c.transport==='http'&&typeof c.url==='string'&&Array.isArray(c.allowedLanes)&&c.allowedLanes.includes('task')&&typeof c.name==='string'&&name.test(c.name)&&configs.filter(x=>x?.name===c.name).length===1).slice(0,16)){
       const selected=rules.filter(r=>r&&r.service===c.name&&typeof r.tool==='string'&&typeof r.capability==='string'&&typeof r.targetArgument==='string'&&typeof r.reviewedDigest==='string'&&/^[a-f0-9]{64}$/.test(r.reviewedDigest)&&rules.filter(x=>x?.service===r.service&&x.tool===r.tool).length===1&&name.test(r.tool)&&cap.test(r.capability)&&r.capability!=='goal.compute'&&!r.capability.startsWith('goal.compute.')&&name.test(r.targetArgument));
-      if(!selected.length)continue;
+      const selectedWrites=writes.filter(r=>validGoalMcpWriteRule(r)&&r.service===c.name&&writes.filter(x=>x?.service===r.service&&x.tool===r.tool).length===1&&!selected.some(x=>x.tool===r.tool||x.tool===r.verifierTool)&&!writes.some(x=>x!==r&&x?.service===r.service&&(x.tool===r.verifierTool||x.capability===r.capability&&Array.isArray(x.targets)&&x.targets.some(t=>r.targets.includes(t)))));
+      if(!selected.length&&!selectedWrites.length)continue;
       let client:Client|undefined;
-      const credentialStamp=()=>digest(Object.values(c.headerSecrets??{}).map(k=>this.secret(k)??'')),credential=credentialStamp(),version=digest([c,selected,credential]);
+      const credentialStamp=()=>digest(Object.values(c.headerSecrets??{}).map(k=>this.secret(k)??'')),credential=credentialStamp(),version=digest([c,selected,selectedWrites,credential]);
+      const live=()=>credentialStamp()===credential&&file<ExternalMcpConfig>(path.join(this.workspace,'config','mcp.json'),'servers').some(x=>digest(x)===digest(c))&&selected.every(r=>file<Rule>(path.join(this.workspace,'config','goal-mcp.json'),'readTools').some(x=>digest(x)===digest(r)))&&selectedWrites.every(r=>file<GoalMcpWriteRule>(path.join(this.workspace,'config','goal-mcp.json'),'writeTools').some(x=>digest(x)===digest(r)));
       try{
         const signal=AbortSignal.timeout(10000);
         client=await this.connection(c,signal);
@@ -63,11 +66,11 @@ export class GoalMcpPool{
               return {logicalActionKey:rule.tool+':'+argumentDigest,operation:{adapterId:c.name,capability:rule.capability,target:value,argumentDigest,risk:c.riskLevel,effect:'read',verified:true,systemBoundary:'permitted',reviewPreview:rule.tool+' '+value}};
             },call:async(args,bounded,confirm)=>{
               bounded.throwIfAborted();
-              if(credentialStamp()!==credential)throw Error('Reviewed MCP credential changed');
+              if(!live())throw Error('Reviewed MCP credential changed or service revoked');
               const active=await this.connection(c,bounded);
               try{
                 const current=await active.listTools(undefined,{signal:bounded,timeout:5000});
-                if(!current.tools.some(t=>t.name===rule.tool&&digest(t.inputSchema)===digest(schema))||!confirm())throw Error('MCP version or scope changed');
+                if(!current.tools.some(t=>t.name===rule.tool&&digest(t.inputSchema)===digest(schema))||!live()||!confirm())throw Error('MCP version or scope changed');
                 const result=await active.callTool({name:rule.tool,arguments:args},undefined,{signal:bounded,timeout:20000});
                 if(result.isError)throw Error('Reviewed MCP returned error');
                 return result;
@@ -75,8 +78,12 @@ export class GoalMcpPool{
             }});
           caps.push({name:rule.tool,provides:[rule.capability]});
         }
-        if(tools.length)next.push({manifest:{id:c.name,version,health:'available',tools:caps},tools});
-      }catch{next.push({manifest:{id:c.name,version,health:'offline',tools:selected.map(r=>({name:r.tool,provides:[r.capability]}))},tools:[]});}finally{await client?.close().catch(()=>{});}
+        for(const rule of selectedWrites){
+          const tool=makeGoalMcpWriteTool(c,rule,version,listed.tools,s=>this.connection(c,s),live);
+          if(tool){tools.push(tool);caps.push({name:rule.tool,provides:[rule.capability]});}
+        }
+        if(tools.length)next.push({manifest:{id:c.name,version,health:'available',tools:caps},tools,resources:selectedWrites.filter(r=>caps.some(t=>t.name===r.tool)).flatMap(r=>r.targets.map(target=>({capability:r.capability,target,label:c.name+' · '+target})))});
+      }catch{next.push({manifest:{id:c.name,version,health:'offline',tools:[...selected,...selectedWrites].map(r=>({name:r.tool,provides:[r.capability]}))},tools:[]});}finally{await client?.close().catch(()=>{});}
     }
     this.entries=next;
   }

@@ -46,6 +46,7 @@ export class GoalEmailPool{
             const r=result as {messageId:string;expected:string;accepted:string[];rejected:string[];accountId:string;from:string},v=normalize(x);
             return r.messageId===r.expected&&r.accountId===a.id&&mailAddress(r.from)===mailAddress(a.email)&&r.accepted?.length===1&&mailAddress(r.accepted[0])===v.to&&r.rejected?.length===0?{state:'confirmed',evidenceRef:'smtp_accepted:'+r.messageId}:{state:'unknown',evidenceRef:'smtp_acceptance_unverified'};
           },
+          matchesEffect:op=>op.adapterId===id&&op.capability==='email.send'&&op.target.startsWith(id+':to:'),
           reconcileEffect:async(op,actionId,signal)=>{
             if(!live()||signal.aborted||!this.service.findSentMessage)return {state:'unknown',evidenceRef:'sent_folder_unavailable'};
             const expected=messageId(actionId),sent=await this.service.findSentMessage(a.id,expected);

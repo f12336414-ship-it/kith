@@ -43,12 +43,12 @@ export function createGoalWorkerCatalog(o:GoalWorkerCatalogOptions,d:{port:Sqlit
       const entries=pool.scan();
       for(const e of entries)skills.register(e.manifest,now(),e.reviewed);
       const mcp=o.mcpPool?.()??[];
-      const services:ReviewedGoalBlueprint[]=mcp.map(e=>({id:'mcp:'+e.manifest.id,title:e.manifest.id,role:'已核实 MCP 读取',readOnly:true,bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.manifest.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
+      const services:ReviewedGoalBlueprint[]=mcp.map(e=>({id:'mcp:'+e.manifest.id,title:e.manifest.id,role:'已核实 MCP 服务',readOnly:!e.tools.some(t=>!!t.verifyEffect),bindings:{skills:[],mcp:[{id:e.manifest.id,version:e.manifest.version}]},catalog:{skills:[],mcp:[e.manifest]},tools:e.tools}));
       const standalone:ReviewedGoalBlueprint[]=entries.filter(e=>e.manifest.provides.length&&skills.get(e.manifest.id,e.manifest.version)?.state==='active').flatMap(e=>{
         const deps=mcp.filter(m=>e.manifest.requiresMcp.some(d=>d.serviceId===m.manifest.id));
         if(e.manifest.requiresMcp.some(d=>!deps.some(m=>m.manifest.id===d.serviceId&&m.manifest.tools.some(t=>t.name===d.tool))))return [];
         if(!deps.length&&e.manifest.provides.some(c=>c!=='goal.compute'&&!c.startsWith('goal.compute.')))return [];
-        return [{id:'skill:'+e.manifest.id,title:e.manifest.id,role:e.manifest.id,readOnly:true,bindings:{skills:[{id:e.manifest.id,version:e.manifest.version}],mcp:deps.map(d=>({id:d.manifest.id,version:d.manifest.version}))},
+        return [{id:'skill:'+e.manifest.id,title:e.manifest.id,role:e.manifest.id,readOnly:!deps.some(d=>d.tools.some(t=>!!t.verifyEffect)),bindings:{skills:[{id:e.manifest.id,version:e.manifest.version}],mcp:deps.map(d=>({id:d.manifest.id,version:d.manifest.version}))},
           catalog:{skills:[e.manifest],mcp:deps.map(d=>d.manifest)},tools:deps.flatMap(d=>d.tools),procedures:e.content.slice(0,30000)}];
       });
       const browsers:ReviewedGoalBlueprint[]=(o.browserProfiles?.()??[]).map(p=>{
