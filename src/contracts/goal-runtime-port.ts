@@ -16,8 +16,8 @@ export interface GoalRuntimePort{
   reconcileApprovals(now:number):number;reconcileEffect(taskId:string,now:number):boolean;
   stageArtifact(id:string,lease:string,key:string,content:string,now:number):string|null;
   readDeclaredInput(id:string,lease:string,taskKey:string,artifactKey:string,now:number):{id:string;content:string;digest:string}|null;
-  confirmStopped(id:string,evidence:string,now:number):boolean;acceptTask(taskId:string,attemptId:string,evidence:string,now:number):boolean;
-  rejectTask(taskId:string,attemptId:string,evidence:string,now:number):boolean;acceptRun(id:string,evidence:string,now:number):boolean;
+  confirmStopped(id:string,evidence:string,now:number):boolean;acceptTask(taskId:string,attemptId:string,evidence:string,now:number,verificationToken?:string):boolean;
+  rejectTask(taskId:string,attemptId:string,evidence:string,now:number):boolean;acceptRun(id:string,evidence:string,now:number,verificationToken?:string):boolean;
   controlRun(id:string,mode:'running'|'paused'|'cancelling',revision:number,now:number):boolean;
   attempts(taskId:string):readonly GoalAttempt[];pendingStops(limit:number):readonly GoalAttempt[];
   events(after:number,limit:number):readonly GoalRuntimeEvent[];

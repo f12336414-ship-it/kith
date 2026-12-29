@@ -1,0 +1,144 @@
+import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
+import type {GoalAttempt,GoalClaim,GoalTaskSpec} from '../contracts/goal-runtime-types.js';
+import type {GoalOccurrencePlanInput,GoalPlanClaim,GoalSchedulingPort,GoalVerificationClaim,GoalVerificationInput} from '../contracts/goal-scheduling-types.js';
+import {validateGoalPlan} from '../domain/goals/goal-plan.js';
+import {nextGoalDue} from '../domain/goals/goal-trigger.js';
+interface Options{
+  port:GoalRuntimePort;store:GoalSchedulingPort;
+  plan(input:GoalOccurrencePlanInput):Promise<readonly GoalTaskSpec[]|null>;
+  canPlan?(input:GoalOccurrencePlanInput):boolean;
+  execute(claim:GoalClaim,signal:AbortSignal):Promise<void>;
+  verify(input:GoalVerificationInput):Promise<string|null>;
+  recoverStopped?(a:GoalAttempt):Promise<string|null>;
+  ensureWorker?(runId:string,taskId:string):void;
+  stopped?():boolean;fenceDeadOwners?():void;onError?(code:string):void;now?:()=>number;intervalMs?:number;maxConcurrent?:number;
+}
+export class GoalRuntimeScheduler{
+  private timer?:NodeJS.Timeout;
+  private readonly controller=new AbortController();
+  private readonly running=new Map<string,{promise:Promise<void>;controller:AbortController;claim:GoalClaim}>();
+  private readonly planning=new Map<string,Promise<void>>();
+  private readonly recovering=new Map<string,Promise<void>>();
+  private readonly backoff=new Map<string,number>();
+  private verifyingTask?:Promise<void>;
+  private verifyingRun?:Promise<void>;
+  private ticking?:Promise<void>;
+  constructor(private readonly d:Options){}
+  private now(){return (this.d.now??Date.now)();}
+  start(){
+    if(this.timer||this.controller.signal.aborted)return;
+    this.timer=setInterval(()=>{void this.tick();},this.d.intervalMs??1000).unref();
+    void this.tick();
+  }
+  tick(){
+    if(this.controller.signal.aborted)return Promise.resolve();
+    this.ticking??=Promise.resolve().then(()=>this.cycle()).catch(()=>this.d.onError?.('goal_scheduler_tick')).finally(()=>{this.ticking=undefined;});
+    return this.ticking;
+  }
+  private collect(now:number){
+    for(const g of this.d.port.listGoals()){
+      if(g.state!=='active')continue;
+      for(const trigger of g.definition.triggerSpec??[]){
+        if(trigger.kind==='manual'||trigger.kind==='event')continue;
+        const previous=this.d.store.cursor(g.definition.id,g.revision,trigger.id);
+        const due=previous??nextGoalDue(trigger,trigger.startAt-1);
+        if(due===null)continue;
+        if(due>now){
+          if(previous===null)this.d.store.advanceCursor(g.definition.id,g.revision,trigger.id,null,due);
+          continue;
+        }
+        this.d.port.enqueue(g.definition.id,trigger.id+':'+due,trigger.id,due);
+        const next=nextGoalDue(trigger,now);
+        if(next!==null)this.d.store.advanceCursor(g.definition.id,g.revision,trigger.id,previous,next);
+      }
+    }
+  }
+  private cycle(){
+    const {port,store}=this.d,now=this.now();
+    this.d.fenceDeadOwners?.();
+    port.expireLeases(now);
+    port.reconcileApprovals(now);
+    port.reconcileWorkers(now);
+    for(const active of this.running.values()){
+      const run=port.getRun(active.claim.task.runId),attempt=port.attempts(active.claim.task.id).find(a=>a.id===active.claim.attempt.id);
+      if(!run||run.mode!=='running'||attempt?.state==='interrupted'||this.d.stopped?.())active.controller.abort();
+    }
+    this.recover(now);
+    if(this.d.stopped?.()||this.controller.signal.aborted)return;
+    this.collect(now);
+    for(const blocked of store.blockedPlans(16)){
+      const g=port.getGoal(blocked.goalId);
+      if(blocked.reason==='goal_capability_unavailable'&&g?.state==='active'&&g.revision===blocked.goalRevision&&this.d.canPlan?.({occurrence:blocked,definition:g.definition,signal:this.controller.signal}))store.wakePlan(blocked.goalId,blocked.key);
+    }
+    while(this.planning.size<2){
+      const c=store.claimPlan(now,60000);
+      if(!c)break;
+      const key=c.occurrence.goalId+':'+c.occurrence.key;
+      if(this.planning.has(key))break;
+      const p=this.plan(c).finally(()=>this.planning.delete(key));
+      this.planning.set(key,p);
+    }
+    for(const row of store.runnableTasks(128)){
+      if(this.running.size>=(this.d.maxConcurrent??7)||this.controller.signal.aborted)break;
+      if(this.running.has(row.taskId))continue;
+      this.d.ensureWorker?.(row.runId,row.taskId);
+      const claim=port.claim(row.taskId,now,30000);
+      if(!claim)continue;
+      const controller=new AbortController();
+      const promise=Promise.resolve().then(()=>this.d.execute(claim,AbortSignal.any([controller.signal,this.controller.signal])))
+        .catch(()=>{port.interrupt(claim.attempt.id,claim.attempt.leaseToken,this.now());this.d.onError?.('goal_worker_failure');})
+        .finally(()=>this.running.delete(row.taskId));
+      this.running.set(row.taskId,{promise,controller,claim});
+    }
+    if(!this.verifyingTask){const c=store.claimVerification('task',now,60000);if(c)this.verifyingTask=this.verify(c).finally(()=>{this.verifyingTask=undefined;});}
+    if(!this.verifyingRun){const c=store.claimVerification('run',now,60000);if(c)this.verifyingRun=this.verify(c).finally(()=>{this.verifyingRun=undefined;});}
+  }
+  private async plan(c:GoalPlanClaim){
+    const {port,store}=this.d,g=port.getGoal(c.occurrence.goalId);
+    try{
+      if(!g||g.revision!==c.occurrence.goalRevision||g.state!=='active')return;
+      if(c.tasks){port.startRun(g.definition.id,c.occurrence.key,c.tasks,this.now());return;}
+      const input={occurrence:c.occurrence,definition:g.definition,signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(55000)])};
+      if(this.d.canPlan&&!this.d.canPlan(input)){store.settlePlan(c,null,'goal_capability_unavailable',this.now());return;}
+      const tasks=await this.d.plan(input);
+      if(tasks){
+        validateGoalPlan(tasks,g.definition.maxTasksPerRun);
+        if(g.definition.requiredCapabilities?.some(cap=>!tasks.some(t=>t.capabilities.includes(cap))))throw Error('Missing required capability');
+      }
+      if(this.controller.signal.aborted)return;
+      if(store.settlePlan(c,tasks,tasks?'validated':'goal_plan_requires_input',this.now())&&tasks)port.startRun(g.definition.id,c.occurrence.key,tasks,this.now());
+    }catch{store.settlePlan(c,null,'goal_plan_failed',this.now());this.d.onError?.('goal_plan_failed');}
+  }
+  private async verify(c:GoalVerificationClaim){
+    const run=this.d.port.getRun(c.runId);
+    if(!run)return;
+    const task=c.subject==='task'?this.d.port.listTasks(c.runId).find(t=>t.id===c.id):undefined,attempt=task?this.d.port.attempts(task.id).find(a=>a.id===c.attemptId):undefined;
+    try{
+      const evidence=await this.d.verify({claim:c,run,task,attempt,signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(55000)])});
+      if(this.controller.signal.aborted)return;
+      const accepted=!!evidence&&(c.subject==='run'?this.d.port.acceptRun(c.id,evidence,this.now(),c.token):!!attempt&&this.d.port.acceptTask(c.id,attempt.id,evidence,this.now(),c.token));
+      if(!accepted)this.d.store.settleVerification(c,false,'acceptance_not_verified',this.now());
+    }catch{this.d.store.settleVerification(c,false,'verifier_unavailable',this.now());}
+  }
+  private recover(now:number){
+    if(!this.d.recoverStopped)return;
+    for(const a of this.d.port.pendingStops(64)){
+      if(this.recovering.size>=2)break;
+      if(this.running.has(a.taskId)||this.recovering.has(a.id)||(this.backoff.get(a.id)??0)>now)continue;
+      const promise=Promise.resolve().then(async()=>{
+        try{const evidence=await this.d.recoverStopped!(a);if(evidence&&this.d.port.confirmStopped(a.id,evidence,this.now())){this.backoff.delete(a.id);return;}}
+        catch{this.d.onError?.('goal_cleanup_failed');}
+        this.backoff.set(a.id,this.now()+10000);
+        if(this.backoff.size>256)this.backoff.delete(this.backoff.keys().next().value!);
+      }).finally(()=>this.recovering.delete(a.id));
+      this.recovering.set(a.id,promise);
+    }
+  }
+  async dispose(){
+    this.controller.abort();
+    clearInterval(this.timer);
+    for(const a of this.running.values())a.controller.abort();
+    await this.ticking;
+    await Promise.allSettled([...this.running.values()].map(a=>a.promise).concat([...this.planning.values(),...this.recovering.values(),...(this.verifyingTask?[this.verifyingTask]:[]),...(this.verifyingRun?[this.verifyingRun]:[])]));
+  }
+}

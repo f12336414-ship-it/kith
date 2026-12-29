@@ -65,6 +65,8 @@ export class SqliteGoalAuthority{
     if(!permitted.length)return deny('operation_not_authorized');
     // Approval binds the exact normalized arguments and current scope, not just a tool name.
     const operationKey=hash([req.logicalActionKey,op.adapterId,op.capability,op.target,op.argumentDigest,op.effect,op.risk]);
+    const priorAction=op.effect==='write'?this.db.prepare('SELECT * FROM goal_action_intents WHERE task_id=? AND action_key=?').get(task.id,req.logicalActionKey):undefined;
+    if(priorAction&&(priorAction.operation_digest!==operationKey||priorAction.state!=='failed_safe'))return deny(priorAction.state==='confirmed'?'effect_already_confirmed':'effect_unverified');
     const needsApproval=op.risk==='critical'||permitted.some(r=>r.mode==='approve');
     let approvalId:string|undefined;
     if(needsApproval){
@@ -83,18 +85,23 @@ export class SqliteGoalAuthority{
     }
     let actionId:string|undefined;
     if(op.effect==='write'){
-      const prior=this.db.prepare('SELECT * FROM goal_action_intents WHERE task_id=? AND action_key=?').get(task.id,req.logicalActionKey);
-      if(prior&&(prior.operation_digest!==operationKey||prior.state!=='failed_safe'))return deny(prior.state==='confirmed'?'effect_already_confirmed':'effect_unverified');
+      const prior=priorAction;
       actionId=prior?String(prior.id):randomUUID();
       if(prior&&this.db.prepare('SELECT 1 FROM goal_action_attempts WHERE action_id=? AND attempt_id=?').get(actionId,a.id))return deny('effect_attempt_already_used');
       if(prior)this.db.prepare("UPDATE goal_action_intents SET state='reserved',evidence=NULL WHERE id=? AND state='failed_safe'").run(actionId);
-      else this.db.prepare("INSERT INTO goal_action_intents VALUES(?,?,?,?,'reserved',NULL)").run(actionId,task.id,req.logicalActionKey,operationKey);
+      else this.db.prepare("INSERT INTO goal_action_intents(id,task_id,action_key,operation_digest,state,evidence,operation_json) VALUES(?,?,?,?,'reserved',NULL,?)").run(actionId,task.id,req.logicalActionKey,operationKey,JSON.stringify(op));
       this.db.prepare("INSERT INTO goal_action_attempts VALUES(?,?,'reserved',NULL)").run(actionId,a.id);
     }
     if(approvalId)this.db.prepare('UPDATE goal_approvals SET used_at=? WHERE id=? AND used_at IS NULL').run(req.now,approvalId);
     const notice=permitted.some(r=>r.mode==='notify');
     if(notice)this.transitions.event(req.now,run.id,task.id,'authority.notice',{capability:op.capability,risk:op.risk});
     return {admitted:true,reason:'authorized',actionId,notice};
+  }
+  operationActive(req:GoalOperationRequest):boolean{
+    const a=getAttempt(this.db,req.attemptId),t=a?getTask(this.db,a.taskId):null,r=t?getRun(this.db,t.runId):null;
+    const c=this.child(req.taskAuthorizationId),root=c?this.root(c.rootId):null;
+    return !!a&&!!t&&!!r&&!!c&&!!root&&a.state==='running'&&a.leaseToken===req.leaseToken&&a.leaseUntil>req.now&&a.number===t.attemptCount&&t.state==='running'&&r.mode==='running'&&
+      c.taskId===t.id&&c.runId===r.id&&root.revision===c.rootRevision&&c.revokedAt===null&&c.validUntil>req.now&&root.revokedAt===null&&root.validUntil>req.now&&root.validFrom<=req.now&&r.definition.authorizationRef===root.id;
   }
   resolve(id:string,operationKey:string,approved:boolean,now:number){
     const row=this.db.prepare("SELECT * FROM goal_approvals WHERE id=? AND state='pending' AND operation_key=? AND expires_at>?").get(id,operationKey,now);

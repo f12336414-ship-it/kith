@@ -1,5 +1,7 @@
 export const GOAL_SCHEMA=`
 CREATE TABLE IF NOT EXISTS goal_runtime_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),mode TEXT NOT NULL CHECK(mode IN ('isolated','rehearsal','active')));
+CREATE TABLE IF NOT EXISTS goal_runtime_switch(singleton INTEGER PRIMARY KEY CHECK(singleton=1),stopped INTEGER NOT NULL CHECK(stopped IN (0,1)));
+INSERT OR IGNORE INTO goal_runtime_switch VALUES(1,0);
 CREATE TABLE IF NOT EXISTS goals(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,definition_json TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('active','paused','completed','archived')));
 CREATE TABLE IF NOT EXISTS goal_revisions(goal_id TEXT NOT NULL REFERENCES goals(id),revision INTEGER NOT NULL,definition_json TEXT NOT NULL,PRIMARY KEY(goal_id,revision));
 CREATE TABLE IF NOT EXISTS goal_occurrences(goal_id TEXT NOT NULL,goal_revision INTEGER NOT NULL,trigger_key TEXT NOT NULL,trigger_id TEXT NOT NULL,at INTEGER NOT NULL,
@@ -30,6 +32,6 @@ CREATE TABLE IF NOT EXISTS goal_checkpoints(id TEXT PRIMARY KEY,attempt_id TEXT 
 CREATE TABLE IF NOT EXISTS goal_artifacts(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),artifact_key TEXT NOT NULL,
  content TEXT NOT NULL,digest TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('staged','accepted','discarded')),UNIQUE(attempt_id,artifact_key));
 CREATE TABLE IF NOT EXISTS goal_action_intents(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES goal_tasks(id),action_key TEXT NOT NULL,operation_digest TEXT NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('reserved','unknown','confirmed','failed_safe')),evidence TEXT,UNIQUE(task_id,action_key));
+ state TEXT NOT NULL CHECK(state IN ('reserved','unknown','confirmed','failed_safe')),evidence TEXT,operation_json TEXT,UNIQUE(task_id,action_key));
 CREATE TABLE IF NOT EXISTS goal_action_attempts(action_id TEXT NOT NULL REFERENCES goal_action_intents(id),attempt_id TEXT NOT NULL REFERENCES goal_attempts(id),state TEXT NOT NULL CHECK(state IN ('reserved','unknown','confirmed','failed_safe')),evidence TEXT,PRIMARY KEY(action_id,attempt_id));
 `;

@@ -1,0 +1,18 @@
+import type {ModelPin} from './model-types.js';
+import type {GoalEffectProof,VerifiedGoalOperation} from './goal-authority-types.js';
+export interface GoalModelTool {name:string;description:string;inputSchema:Record<string,unknown>;invoke(args:Readonly<Record<string,unknown>>,signal:AbortSignal):Promise<unknown>}
+export interface GoalModelResult{text:string;stopReason:string;modelSteps:number;toolCalls:number;inputTokens:number|null;outputTokens:number|null;durationMs:number}
+export interface GoalProviderSession{
+  pin:ModelPin;
+  prompt(text:string,tools:readonly GoalModelTool[],limits:{steps:number;outputTokens:number;toolCalls:number},signal:AbortSignal):Promise<GoalModelResult>;
+  stop():Promise<{confirmed:boolean;evidence:string}>;
+}
+export interface GoalManagedAdapterTool{
+  name:string;description:string;inputSchema:Record<string,unknown>;binding:{id:string;version:string};
+  classify(args:Readonly<Record<string,unknown>>):{operation:VerifiedGoalOperation;logicalActionKey:string}|null;
+  call(args:Readonly<Record<string,unknown>>,signal:AbortSignal,confirm:()=>boolean):Promise<unknown>;
+  verifyEffect?(args:Readonly<Record<string,unknown>>,result:unknown,signal:AbortSignal):Promise<GoalEffectProof>;
+}
+export interface GoalReadReceipt{attemptId:string;capability:string;bindingId:string;bindingVersion:string;target:string;result:string}
+export interface GoalEvidenceFact{ref:string;kind:'observation'|'artifact'|'read_receipt'|'action_receipt'|'task_acceptance';text:string;capability?:string}
+export interface GoalEvidence{criteria:readonly string[];facts:readonly GoalEvidenceFact[];requiredCapabilities:readonly string[];requiresWrite:boolean}

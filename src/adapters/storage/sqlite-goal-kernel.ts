@@ -25,6 +25,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
     if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('tasks','missions','workstreams')").get())throw Error('Legacy workspace requires audited cutover; no mixed runtime');
     db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
     db.exec(GOAL_SCHEMA);
+    if(!db.prepare('PRAGMA table_info(goal_action_intents)').all().some(r=>r.name==='operation_json'))db.exec('ALTER TABLE goal_action_intents ADD COLUMN operation_json TEXT');
     db.prepare("INSERT OR IGNORE INTO goal_runtime_identity VALUES(1,'isolated')").run();
     if(db.prepare('SELECT mode FROM goal_runtime_identity').get()?.mode!=='isolated')throw Error('Candidate runtime cannot execute unaudited migration');
     this.transitions=new SqliteGoalTransitions(db,reducer);
@@ -48,7 +49,7 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   pauseGoal(id:string,p:boolean,v:number,n:number){return this.tx(()=>this.plans.pause(id,p,v,n));}
   enqueue(id:string,k:string,t:string,n:number){return this.tx(()=>this.plans.enqueue(id,k,t,n));}
   listOccurrences(n:number){return this.plans.occurrences(n);}
-  startRun(id:string,k:string,p:readonly GoalTaskSpec[],n:number){return this.tx(()=>this.plans.start(id,k,p,n));}
+  startRun(id:string,k:string,p:readonly GoalTaskSpec[],n:number){return this.tx(()=>{if(this.isStopped())throw Error('Runtime emergency stopped');return this.plans.start(id,k,p,n);});}
   getRun(id:string){return getRun(this.db,id);}
   listRuns(n:number){return this.db.prepare('SELECT * FROM goal_runs ORDER BY rowid DESC LIMIT ?').all(Math.max(1,Math.min(200,n))).map(runRow);}
   listTasks(id:string){return listTasks(this.db,id);}
@@ -57,13 +58,27 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   retireWorker(id:string,v:string){return this.tx(()=>this.registry.retire(id,v));}
   reconcileWorkers(n:number){safeTime(n);return this.tx(()=>this.registry.reconcile(n));}
   syncModelCapacity(v:number,c:readonly {connectionId:string;connectionVersion:number;capacity:number}[]){return this.tx(()=>this.registry.syncModelCapacity(v,c));}
-  claim(id:string,n:number,m:number){return this.tx(()=>this.execution.claim(id,n,m));}
+  claim(id:string,n:number,m:number){return this.tx(()=>this.isStopped()?null:this.execution.claim(id,n,m));}
   renew(id:string,l:string,n:number,m:number){return this.tx(()=>this.execution.renew(id,l,n,m));}
   observe(id:string,l:string,t:string,n:number){return this.tx(()=>this.execution.observe(id,l,t,n));}
   interrupt(id:string,l:string,n:number,p=false){return this.tx(()=>this.execution.interrupt(id,l,n,p));}
   expireLeases(n:number){return this.tx(()=>this.execution.expire(n));}
   confirmStopped(id:string,e:string,n:number){return this.tx(()=>this.execution.stop(id,e,n));}
-  acceptTask(t:string,a:string,e:string,n:number){return this.tx(()=>this.execution.accept(t,a,e,n));}
+  private verificationValid(subject:'task'|'run',id:string,token:string|undefined,now:number,attemptId?:string){
+    if(!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='goal_verifications'").get())return token===undefined;
+    const row=this.db.prepare("SELECT * FROM goal_verifications WHERE subject=? AND subject_id=? AND state='checking' AND token=? AND lease_until>?").get(subject,id,token??'',now);
+    return !!row&&(subject==='run'||row.attempt_id===attemptId);
+  }
+  private verificationAccepted(subject:'task'|'run',id:string){
+    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='goal_verifications'").get())this.db.prepare("UPDATE goal_verifications SET state='verified',token=NULL,lease_until=NULL,reason='verified' WHERE subject=? AND subject_id=?").run(subject,id);
+  }
+  acceptTask(t:string,a:string,e:string,n:number,token?:string){
+    return this.tx(()=>{
+      if(!this.verificationValid('task',t,token,n,a)||!this.execution.accept(t,a,e,n))return false;
+      this.verificationAccepted('task',t);
+      return true;
+    });
+  }
   rejectTask(t:string,a:string,e:string,n:number){return this.tx(()=>this.execution.accept(t,a,e,n,true));}
   reconcileEffect(t:string,n:number){return this.tx(()=>this.execution.reconcileEffect(t,n));}
   suspendApproval(id:string,l:string,p:string,r:string,c:readonly string[],e:string,n:number){return this.tx(()=>this.suspensions.suspend(id,l,p,r,c,e,n));}
@@ -75,15 +90,35 @@ export class SqliteGoalKernel implements GoalRuntimePort{
   installOwnerAuthorization(root:GoalAuthorization){return this.tx(()=>this.authority.install(root));}
   restrictTaskAuthorization(c:TaskAuthorization,n:number,v:(c:TaskAuthorization,r:GoalAuthorization,n:number)=>boolean){return this.tx(()=>this.authority.restrict(c,n,v));}
   authorize(req:GoalOperationRequest,opValid:(op:GoalOperationRequest['operation'])=>boolean,v:(c:TaskAuthorization,r:GoalAuthorization,n:number)=>boolean){return this.tx(()=>this.authority.authorize(req,opValid,v));}
+  operationActive(req:GoalOperationRequest){return this.authority.operationActive(req);}
   resolveApproval(id:string,key:string,yes:boolean,n:number){return this.tx(()=>this.authority.resolve(id,key,yes,n));}
   approval(id:string){return this.authority.approval(id);}
+  pendingApprovals(){return this.db.prepare("SELECT id FROM goal_approvals WHERE state='pending' ORDER BY created_at LIMIT 200").all().map(r=>this.authority.approval(String(r.id))!);}
   root(id:string){return this.authority.root(id);}
   settleEffect(a:string,t:string,p:GoalEffectProof,n:number){return this.tx(()=>this.authority.settleEffect(a,t,p,n));}
+  isStopped(){return this.db.prepare('SELECT stopped FROM goal_runtime_switch').get()?.stopped===1;}
+  emergencyStop(stopped:boolean,now:number){
+    safeTime(now);
+    return this.tx(()=>{
+      this.db.prepare('UPDATE goal_runtime_switch SET stopped=?').run(stopped?1:0);
+      if(stopped){
+        for(const r of this.db.prepare("SELECT * FROM goal_runs WHERE state IN ('active','verifying') AND mode='running'").all().map(runRow)){
+          this.db.prepare("UPDATE goal_runs SET mode='paused',control_revision=control_revision+1 WHERE id=?").run(r.id);
+          for(const t of listTasks(this.db,r.id)){
+            const a=listAttempts(this.db,t.id).at(-1);
+            if(a&&!a.stopEvidence&&a.state==='running')this.execution.interrupt(a.id,a.leaseToken,now,true);
+          }
+        }
+      }
+      this.transitions.event(now,null,'runtime',stopped?'runtime.emergency_stop':'runtime.unlocked');
+      return true;
+    });
+  }
   controlRun(id:string,mode:'running'|'paused'|'cancelling',revision:number,now:number){
     safeTime(now);
     return this.tx(()=>{
       const run=getRun(this.db,id);
-      if(!run||!['active','verifying'].includes(run.state)||run.controlRevision!==revision||run.mode==='cancelling'||!['running','paused','cancelling'].includes(mode))return false;
+      if(!run||!['active','verifying'].includes(run.state)||run.controlRevision!==revision||run.mode==='cancelling'||mode==='running'&&this.isStopped()||!['running','paused','cancelling'].includes(mode))return false;
       this.db.prepare('UPDATE goal_runs SET mode=?,control_revision=control_revision+1 WHERE id=?').run(mode,id);
       this.transitions.event(now,id,id,'run.control',{mode});
       if(mode!=='running'){
@@ -97,14 +132,15 @@ export class SqliteGoalKernel implements GoalRuntimePort{
       return true;
     });
   }
-  acceptRun(id:string,evidence:string,now:number){
+  acceptRun(id:string,evidence:string,now:number,token?:string){
     safeTime(now);
     return this.tx(()=>{
       const r=getRun(this.db,id);
-      if(!r||r.state!=='verifying'||r.mode!=='running'||!evidence.trim()||evidence.length>6000||listTasks(this.db,id).some(t=>t.state!=='succeeded'||!t.acceptedEvidence))return false;
+      if(!this.verificationValid('run',id,token,now)||!r||r.state!=='verifying'||r.mode!=='running'||!evidence.trim()||evidence.length>6000||listTasks(this.db,id).some(t=>t.state!=='succeeded'||!t.acceptedEvidence))return false;
       this.db.prepare("UPDATE goal_runs SET state='succeeded',accepted_evidence=? WHERE id=?").run(evidence,id);
       this.transitions.event(now,id,id,'run.accepted');
       this.transitions.finishOnce(r.goalId);
+      this.verificationAccepted('run',id);
       return true;
     });
   }

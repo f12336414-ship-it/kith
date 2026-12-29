@@ -68,6 +68,8 @@ import { TaskStoreService } from './runtime/tasks/task-store-service.js';
 import { WorkstreamActivityTracker } from './runtime/workstreams/workstream-activity.js';
 import { WorkstreamRuntime } from './runtime/workstreams/workstream-runtime.js';
 import { WorkstreamService } from './runtime/workstreams/workstream-service.js';
+import {selectWorkspaceRuntime} from './adapters/storage/sqlite-runtime-selection.js';
+import {startGoalApplication} from './wiring/goal-application.js';
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_DIR = process.env.KITH_WORKSPACE_DIR ? path.resolve(process.env.KITH_WORKSPACE_DIR) : path.join(ROOT_DIR, 'workspace');
 const WEB_DIR = path.join(ROOT_DIR, 'web');
@@ -294,4 +296,4 @@ async function bootstrap(): Promise<void> {
   };
   process.once('SIGINT', () => void shutdown()); process.once('SIGTERM', () => void shutdown());
 }
-bootstrap().catch((err) => { console.error('[kith] Fatal startup error:', redactSecrets(err instanceof Error ? err.message : String(err))); process.exit(['EADDRINUSE', 'EBUSY'].includes(err?.code) ? 78 : 1); });
+(async()=>{if(selectWorkspaceRuntime(WORKSPACE_DIR,process.env.KITH_RUNTIME_MODE)==='goal')await startGoalApplication(WORKSPACE_DIR,WEB_DIR);else await bootstrap();})().catch((err) => { console.error('[kith] Fatal startup error:', redactSecrets(err instanceof Error ? err.message : String(err))); process.exit(['EADDRINUSE', 'EBUSY'].includes(err?.code) ? 78 : 1); });

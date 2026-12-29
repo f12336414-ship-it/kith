@@ -62,6 +62,7 @@ export interface WebChannelOptions {
   sessions?: WebSessions;
   getHealthStatus?: () => unknown;
   isReady?: () => boolean;
+  entryPage?: 'goal-candidate.html';
 }
 
 export class WebChannel implements ChannelPort {
@@ -271,7 +272,7 @@ export class WebChannel implements ChannelPort {
       res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'");
       return serveStatic(this.webRootDir, '/pair.html', res);
     }
-    serveStatic(this.webRootDir, url.pathname, res);
+    serveStatic(this.webRootDir, url.pathname==='/'&&this.options.entryPage?'/'+this.options.entryPage:url.pathname, res);
   }
 
 }

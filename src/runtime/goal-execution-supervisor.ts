@@ -1,0 +1,58 @@
+import type {GoalClaim} from '../contracts/goal-runtime-types.js';
+import type {GoalRuntimePort} from '../contracts/goal-runtime-port.js';
+import type {GoalModelTool,GoalProviderSession} from '../contracts/goal-execution-provider.js';
+export interface GoalPreparedExecution{
+  provider:GoalProviderSession;
+  tools:readonly GoalModelTool[];
+  inputContext:string;
+  stop():Promise<{confirmed:boolean;evidence:string}>;
+  recordTurn(prompt:string,text:string):void;
+}
+interface Options{
+  port:GoalRuntimePort;
+  prepare(claim:GoalClaim,signal:AbortSignal,onApproval:(id:string)=>void):Promise<GoalPreparedExecution>;
+  now?:()=>number;
+}
+export class GoalExecutionSupervisor{
+  constructor(private readonly d:Options){}
+  async execute(claim:GoalClaim,signal:AbortSignal){
+    const {port}=this.d,{attempt:a,task:t}=claim,now=this.d.now??Date.now;
+    const controller=new AbortController(),bounded=AbortSignal.any([signal,controller.signal,AbortSignal.timeout(120000)]);
+    let prep:GoalPreparedExecution|undefined,pending:string|undefined,observed=false,stopped=false,interrupted=false;
+    const heartbeat=setInterval(()=>{if(!port.renew(a.id,a.leaseToken,now(),30000))controller.abort();},5000).unref();
+    const interrupt=()=>{if(!interrupted){interrupted=true;port.interrupt(a.id,a.leaseToken,now(),signal.aborted);}};
+    try{
+      prep=await this.d.prepare(claim,bounded,id=>{pending??=id;queueMicrotask(()=>controller.abort());});
+      bounded.throwIfAborted();
+      const prompt=[t.objective,'Acceptance: '+JSON.stringify(t.acceptance),prep.inputContext].filter(Boolean).join('\n');
+      let result;
+      try{result=await prep.provider.prompt(prompt,prep.tools,{steps:8,outputTokens:4096,toolCalls:24},bounded);}
+      catch(e){if(!pending)throw e;}
+      if(pending){
+        const proof=await prep.stop();
+        stopped=proof.confirmed;
+        if(stopped&&port.suspendApproval(a.id,a.leaseToken,pending,t.objective,[],proof.evidence,now()))return;
+        interrupt();
+        if(stopped)port.confirmStopped(a.id,proof.evidence,now());
+        return;
+      }
+      if(!result||bounded.aborted||!['stop','end_turn'].includes(result.stopReason)||!result.text.trim())throw Error('Incomplete Worker result');
+      if(t.outputs?.length){
+        const data=JSON.parse(result.text);
+        if(!data||typeof data.answer!=='string'||!data.answer.trim()||!data.artifacts||Object.keys(data.artifacts).length!==t.outputs.length||t.outputs.some(k=>typeof data.artifacts[k]!=='string'||!port.stageArtifact(a.id,a.leaseToken,k,data.artifacts[k],now())))throw Error('Declared output is missing');
+      }
+      observed=port.observe(a.id,a.leaseToken,result.text,now());
+      if(!observed)throw Error('Fenced Worker observation');
+      prep.recordTurn(prompt,result.text);
+      const proof=await prep.stop();
+      stopped=proof.confirmed;
+      if(stopped)port.confirmStopped(a.id,proof.evidence,now());
+    }catch{
+      if(!observed)interrupt();
+      if(prep&&!stopped){
+        const proof=await prep.stop().catch(()=>({confirmed:false,evidence:'stop_unverified'}));
+        if(proof.confirmed)port.confirmStopped(a.id,proof.evidence,now());
+      }
+    }finally{clearInterval(heartbeat);}
+  }
+}

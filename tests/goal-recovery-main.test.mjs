@@ -1,0 +1,80 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {spawn} from 'node:child_process';
+import http from 'node:http';
+import {DatabaseSync} from 'node:sqlite';
+import {WebSessions} from '../dist/adapters/channels/web-sessions.js';
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+async function until(fn,ms=20000){const end=Date.now()+ms;while(Date.now()<end){const v=await fn();if(v)return v;await wait(50);}throw Error('fixture timeout');}
+test('reconstructed actual Main uses one Goal scheduler, real API streaming/artifact DAG, verifies, restarts and provisions temporary Worker',{timeout:70000},async t=>{
+  const root=mkdtempSync(join(tmpdir(),'kith-recovery-main-')),workspace=join(root,'work'),home=join(root,'home');
+  mkdirSync(join(workspace,'config'),{recursive:true});mkdirSync(home);
+  const seen=[];
+  const server=http.createServer(async(req,res)=>{
+    const parts=[];for await(const c of req)parts.push(c);
+    const body=JSON.parse(Buffer.concat(parts).toString()),raw=body.messages.at(-1).content,prompt=typeof raw==='string'?raw:JSON.stringify(raw);
+    seen.push({prompt,body,path:req.url});
+    let answer;
+    if(prompt.includes('You are the Goal planner'))answer=JSON.stringify({tasks:[
+      {key:'first',objective:'produce fixture',acceptance:['value 42'],capabilities:['goal.compute'],dependsOn:[],outputs:['value'],effectRisk:'read_only',maxAttempts:1},
+      {key:'second',objective:'summarize fixture',acceptance:['final 42'],capabilities:['goal.compute'],dependsOn:['first'],inputs:[{taskKey:'first',artifactKey:'value'}],effectRisk:'read_only',maxAttempts:1}
+    ]});
+    else if(prompt.includes('Independently verify')){
+      const data=JSON.parse(prompt.slice(prompt.lastIndexOf('\n')+1));
+      answer=JSON.stringify({criteria:data.criteria.map((_,index)=>({index,passed:true,refs:[data.facts[0].ref],reason:'actual fixture evidence'}))});
+    }else if(prompt.includes('Return strict JSON'))answer=JSON.stringify({answer:'42',artifacts:{value:'synthetic upstream 42'}});
+    else answer='final 42';
+    const base={id:'fixture-'+seen.length,object:'chat.completion.chunk',created:1,model:'fixture'};
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.write('data: '+JSON.stringify({...base,choices:[{index:0,delta:{role:'assistant',content:answer},finish_reason:null}]})+'\n\n');
+    res.end('data: '+JSON.stringify({...base,choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:10,completion_tokens:4,total_tokens:14}})+'\n\ndata: [DONE]\n\n');
+  });
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  const cfg={models:{revision:1,connections:[{id:'fixture',name:'fixture',version:1,maxTasks:2,models:['fixture'],verifiedAt:new Date().toISOString(),httpMcp:true,kind:'api',provider:'openai-compatible',baseUrl:'http://127.0.0.1:'+server.address().port+'/v1'}],defaults:{task:{connectionId:'fixture',model:'fixture'}},workstreams:{}},memoryService:{enabled:false}};
+  writeFileSync(join(workspace,'config','settings.json'),JSON.stringify(cfg));
+  let child,logs='';
+  async function stop(){if(!child||child.exitCode!==null||child.signalCode!==null)return;const exit=new Promise(r=>child.once('exit',r));child.kill('SIGTERM');await Promise.race([exit,wait(4000)]);if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');}
+  t.after(async()=>{await stop();server.closeAllConnections();await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});});
+  async function start(explicit){
+    logs='';const env={...process.env,HOME:home,KITH_WORKSPACE_DIR:workspace,KITH_PORT:'0'};
+    if(explicit)env.KITH_RUNTIME_MODE='goal';else delete env.KITH_RUNTIME_MODE;
+    child=spawn(process.execPath,['dist/main.js'],{env,stdio:['ignore','pipe','pipe']});
+    child.stdout.on('data',c=>logs+=c);child.stderr.on('data',c=>logs+=c);
+    return until(()=>{if(child.exitCode!==null)throw Error(logs);return /Goal runtime ready on (http:\/\/127\.0\.0\.1:\d+)/.exec(logs)?.[1];},10000);
+  }
+  let base=await start(true);
+  const sessions=new WebSessions(workspace,join(home,'.local','state','kith'));
+  const unauthorized=await fetch(base+'/api/goal-runtime');
+  assert.notEqual(unauthorized.status,200);
+  const pair=await fetch(base+'/api/session/pair',{method:'POST',headers:{Origin:base,'content-type':'application/json'},body:JSON.stringify({code:sessions.issue()})});
+  assert.equal(pair.status,200,await pair.clone().text());
+  const cookie=pair.headers.get('set-cookie').split(';')[0];
+  const request=(p,body)=>fetch(base+'/api/goal-runtime'+p,{method:body?'POST':'GET',headers:{Cookie:cookie,Origin:base,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+  const create=async title=>{
+    const response=await request('/goals',{goal:{kind:'once',title,objective:'Compute and verify 42',acceptance:['final 42'],constraints:[],authorizationRef:null,triggerSpec:null,requiredCapabilities:['goal.compute']}});
+    assert.equal(response.status,201,await response.clone().text());
+    return (await response.json()).goalId;
+  };
+  const first=await create('first');
+  let view;try{await until(async()=>{view=await request('').then(r=>r.json());return view.runs.find(r=>r.goalId===first)?.state==='succeeded';});}catch(e){throw Error(JSON.stringify({logs,view,calls:seen.map(s=>s.prompt.slice(0,120))}));}
+  assert.ok(seen.some(x=>x.prompt.includes('Declared upstream evidence')&&x.prompt.includes('synthetic upstream 42')));
+  assert.ok(seen.every(x=>!x.body.tools?.length));
+  const db=new DatabaseSync(join(workspace,'kith.db'),{readOnly:true});
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM goal_artifacts WHERE state='accepted'").get().n,1);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM goal_execution_resources WHERE execution_state<>'stopped'").get().n,0);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name='tasks'").get().n,0);db.close();
+  await stop();
+  const prior=seen.length;base=await start(false);
+  view=await request('').then(r=>r.json());assert.equal(view.runs[0].state,'succeeded');assert.equal(seen.length,prior);
+  const permanent=view.workers.find(w=>w.id==='goal-compute');assert.ok(permanent);
+  assert.equal((await request('/workers/goal-compute/retire',{revision:'stale'})).status,409);
+  assert.equal((await request('/workers/goal-compute/retire',{revision:permanent.revision})).status,200);
+  const second=await create('second');
+  try{await until(async()=>{view=await request('').then(r=>r.json());return view.runs.find(r=>r.goalId===second)?.state==='succeeded'&&!view.workers.some(w=>w.lifecycle==='temporary');});}catch(e){throw Error(JSON.stringify({logs,view,calls:seen.map(s=>s.prompt.slice(0,120))}));}
+  const run=view.runs.find(r=>r.goalId===second),ids=run.tasks.flatMap(t=>t.attempts.map(a=>a.workerId));
+  assert.ok(ids.length===2&&ids.every(id=>id.startsWith('goal-temp:')));assert.equal(new Set(ids).size,1);
+  assert.equal(view.workers.some(w=>w.id==='goal-compute'),false);
+});

@@ -1,0 +1,75 @@
+import type {DatabaseSync} from 'node:sqlite';
+import {randomUUID} from 'node:crypto';
+import type {GoalOccurrence,GoalTaskSpec} from '../../contracts/goal-runtime-types.js';
+import type {GoalPlanClaim,GoalSchedulingPort,GoalVerificationClaim} from '../../contracts/goal-scheduling-types.js';
+import {occurrenceRow,safeTime} from './sqlite-goal-rows.js';
+export class SqliteGoalScheduling implements GoalSchedulingPort{
+  constructor(private readonly db:DatabaseSync){
+    db.exec(`CREATE TABLE IF NOT EXISTS goal_trigger_cursors(goal_id TEXT NOT NULL,revision INTEGER NOT NULL,trigger_id TEXT NOT NULL,due_at INTEGER NOT NULL,PRIMARY KEY(goal_id,revision,trigger_id));
+    CREATE TABLE IF NOT EXISTS goal_verifications(subject TEXT NOT NULL CHECK(subject IN ('task','run')),subject_id TEXT NOT NULL,run_id TEXT NOT NULL,attempt_id TEXT,
+      state TEXT NOT NULL CHECK(state IN ('checking','blocked','verified','retry_wait')),token TEXT,lease_until INTEGER,next_at INTEGER,reason TEXT,PRIMARY KEY(subject,subject_id));`);
+  }
+  private tx<T>(f:()=>T):T{
+    this.db.exec('BEGIN IMMEDIATE');
+    try{const r=f();this.db.exec('COMMIT');
+      return r;
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
+  cursor(g:string,r:number,t:string){const row=this.db.prepare('SELECT due_at FROM goal_trigger_cursors WHERE goal_id=? AND revision=? AND trigger_id=?').get(g,r,t);return row?Number(row.due_at):null;}
+  advanceCursor(g:string,r:number,t:string,previous:number|null,next:number){
+    safeTime(next);
+    if(previous!==null&&next<=previous)return false;
+    return previous===null?this.db.prepare('INSERT OR IGNORE INTO goal_trigger_cursors VALUES(?,?,?,?)').run(g,r,t,next).changes===1:
+      this.db.prepare('UPDATE goal_trigger_cursors SET due_at=? WHERE goal_id=? AND revision=? AND trigger_id=? AND due_at=?').run(next,g,r,t,previous).changes===1;
+  }
+  claimPlan(now:number,leaseMs:number):GoalPlanClaim|null{
+    safeTime(now);
+    return this.tx(()=>{
+      const row=this.db.prepare(`SELECT o.* FROM goal_occurrences o JOIN goals g ON g.id=o.goal_id
+        WHERE g.state='active' AND g.revision=o.goal_revision AND o.at<=? AND (o.state='queued' OR o.state='planning' AND o.lease_until<=?)
+        AND NOT EXISTS(SELECT 1 FROM goal_runs r WHERE r.goal_id=o.goal_id AND r.state IN ('active','verifying'))
+        ORDER BY o.at,o.rowid LIMIT 1`).get(now,now);
+      if(!row)return null;
+      const token=randomUUID();
+      this.db.prepare("UPDATE goal_occurrences SET state='planning',lease_token=?,lease_until=? WHERE goal_id=? AND trigger_key=?").run(token,now+leaseMs,String(row.goal_id),String(row.trigger_key));
+      return {occurrence:occurrenceRow(row),token,tasks:row.plan_json?JSON.parse(String(row.plan_json)):null};
+    });
+  }
+  settlePlan(c:GoalPlanClaim,tasks:readonly GoalTaskSpec[]|null,reason:string,now:number){
+    safeTime(now);
+    return this.db.prepare(`UPDATE goal_occurrences SET state=?,plan_json=?,reason=?,lease_token=NULL,lease_until=NULL
+      WHERE goal_id=? AND trigger_key=? AND goal_revision=? AND state='planning' AND lease_token=? AND lease_until>?
+      AND EXISTS(SELECT 1 FROM goals g WHERE g.id=goal_id AND g.revision=goal_revision AND g.state='active')`)
+      .run(tasks?'queued':'blocked',tasks?JSON.stringify(tasks):null,reason,c.occurrence.goalId,c.occurrence.key,c.occurrence.goalRevision,c.token,now).changes===1;
+  }
+  blockedPlans(limit:number):readonly GoalOccurrence[]{return this.db.prepare("SELECT * FROM goal_occurrences WHERE state='blocked' ORDER BY at LIMIT ?").all(Math.max(1,Math.min(128,limit))).map(occurrenceRow);}
+  wakePlan(g:string,k:string){return this.db.prepare("UPDATE goal_occurrences SET state='queued',reason=NULL WHERE goal_id=? AND trigger_key=? AND state='blocked'").run(g,k).changes===1;}
+  runnableTasks(limit:number){
+    return this.db.prepare(`SELECT task_id,run_id FROM (SELECT t.id task_id,t.run_id,row_number() OVER(PARTITION BY t.run_id ORDER BY t.rowid) position
+      FROM goal_tasks t JOIN goal_runs r ON r.id=t.run_id WHERE t.state='ready' AND r.state='active' AND r.mode='running')
+      ORDER BY position,run_id LIMIT ?`).all(Math.max(1,Math.min(128,limit))).map(r=>({taskId:String(r.task_id),runId:String(r.run_id)}));
+  }
+  claimVerification(subject:'task'|'run',now:number,leaseMs:number):GoalVerificationClaim|null{
+    safeTime(now);
+    return this.tx(()=>{
+      const row=subject==='task'?this.db.prepare(`SELECT t.id subject_id,t.run_id,a.id attempt_id FROM goal_tasks t JOIN goal_runs r ON r.id=t.run_id
+        JOIN goal_attempts a ON a.task_id=t.id AND a.number=t.attempt_count LEFT JOIN goal_verifications v ON v.subject='task' AND v.subject_id=t.id
+        WHERE t.state='verifying' AND r.mode='running' AND a.stop_evidence IS NOT NULL AND (a.state='ended' OR a.effect_resolution='confirmed')
+        AND (v.subject_id IS NULL OR v.state='checking' AND v.lease_until<=? OR v.state='retry_wait' AND v.next_at<=?) ORDER BY t.rowid LIMIT 1`).get(now,now):
+        this.db.prepare(`SELECT r.id subject_id,r.id run_id,NULL attempt_id FROM goal_runs r LEFT JOIN goal_verifications v ON v.subject='run' AND v.subject_id=r.id
+        WHERE r.state='verifying' AND r.mode='running' AND (v.subject_id IS NULL OR v.state='checking' AND v.lease_until<=? OR v.state='retry_wait' AND v.next_at<=?) ORDER BY r.rowid LIMIT 1`).get(now,now);
+      if(!row)return null;
+      const id=String(row.subject_id),runId=String(row.run_id),attemptId=row.attempt_id===null?null:String(row.attempt_id),token=randomUUID();
+      this.db.prepare(`INSERT INTO goal_verifications VALUES(?,?,?,?,'checking',?,?,NULL,NULL)
+        ON CONFLICT(subject,subject_id) DO UPDATE SET attempt_id=excluded.attempt_id,state='checking',token=excluded.token,lease_until=excluded.lease_until,next_at=NULL,reason=NULL`)
+        .run(subject,id,runId,attemptId,token,now+leaseMs);
+      return {subject,id,runId,attemptId,token};
+    });
+  }
+  settleVerification(c:GoalVerificationClaim,accepted:boolean,reason:string,now:number){
+    // The acceptance call is separately fenced by immutable current Attempt + physical stop.
+    return this.db.prepare("UPDATE goal_verifications SET state=?,token=NULL,lease_until=NULL,reason=? WHERE subject=? AND subject_id=? AND state='checking' AND token=? AND lease_until>?")
+      .run(accepted?'verified':'blocked',reason,c.subject,c.id,c.token,now).changes===1;
+  }
+  wakeVerification(s:'task'|'run',id:string,now:number){return this.db.prepare("UPDATE goal_verifications SET state='retry_wait',next_at=? WHERE subject=? AND subject_id=? AND state='blocked'").run(now,s,id).changes===1;}
+}

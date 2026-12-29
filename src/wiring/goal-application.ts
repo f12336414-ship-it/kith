@@ -1,0 +1,42 @@
+import {SettingsStore} from '../adapters/config/settings-store.js';
+import {SecretsStore} from '../adapters/secrets/secrets-store.js';
+import {GoalApiModel} from '../adapters/engines/llm/goal-api-model.js';
+import {WebChannel} from '../adapters/channels/web-channel.js';
+import {WebSessions} from '../adapters/channels/web-sessions.js';
+import {createGoalRuntimeRoutes} from '../adapters/channels/web-routes-goal-runtime.js';
+import {EventBus} from '../kernel/event-bus.js';
+import {redactSecrets} from '../kernel/dlp.js';
+import {resolveModel} from '../runtime/model-routing.js';
+import {isLocalModelUrl,type ModelPin} from '../contracts/model-types.js';
+import {createGoalRuntimeHost} from './goal-runtime-host.js';
+
+export async function startGoalApplication(workspace:string,webDir:string){
+  const settings=new SettingsStore(workspace),secrets=new SecretsStore(workspace);
+  const model=()=>{
+    const config=settings.get(),pin=resolveModel(config.models,'task'),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version);
+    if(!target||target.kind!=='api')throw Error('Goal candidate requires reviewed API connection; ACP sandbox pending validation');
+    return {pin,catalogRevision:config.models.revision,capacity:Math.min(7,target.maxTasks)};
+  };
+  const openModel=(pin:ModelPin)=>{
+    const config=settings.get(),target=config.models.connections.find(c=>c.id===pin.connectionId&&c.version===pin.version&&c.models.includes(pin.model));
+    if(!target||target.kind!=='api')throw Error('Pinned API connection unavailable');
+    const local=isLocalModelUrl(target.baseUrl),key=target.secretName?secrets.modelKeys.get(target.secretName):local&&target.provider==='openai-compatible'?'local':undefined;
+    if(!key)throw Error('Reviewed API credential missing');
+    return new GoalApiModel(pin,{provider:target.provider,model:pin.model,baseUrl:target.baseUrl,temperature:target.temperature,apiKeySecretName:target.secretName},key,local?undefined:config.network.proxyUrl);
+  };
+  const host=createGoalRuntimeHost({workspace,model,openModel,onError:code=>console.warn('[kith] Goal runtime:',code)});
+  const routes=[createGoalRuntimeRoutes({port:host.port,store:host.store,createGoal:g=>host.kernel.createGoal(g),installRoot:r=>host.authority.installOwnerAuthorization(r),
+    pendingApprovals:()=>host.port.pendingApprovals(),resolveApproval:(id,k,a,n)=>host.port.resolveApproval(id,k,a,n),isStopped:()=>host.port.isStopped(),emergencyStop:(s,n)=>host.port.emergencyStop(s,n),sanitize:redactSecrets})];
+  const web=new WebChannel(webDir,routes,new EventBus(),{port:process.env.KITH_PORT!==undefined?Number(process.env.KITH_PORT):undefined,
+    sessions:new WebSessions(workspace),entryPage:'goal-candidate.html',getHealthStatus:()=>({online:true,mode:'goal-candidate'})});
+  try{
+    await web.start();
+    host.start();
+    console.log('[kith] Goal runtime ready on http://127.0.0.1:'+web.getPort()+' (isolated candidate)');
+    const close=async()=>{await web.stop();await host.close();};
+    process.once('SIGINT',()=>void close());
+    process.once('SIGTERM',()=>void close());
+    return {host,web,close};
+  }catch(e){await web.stop();await host.close();
+    throw e;}
+}
