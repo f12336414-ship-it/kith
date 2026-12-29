@@ -96,14 +96,16 @@ export async function renderModelSettings(root, ctx, focus) {
       const before = effective(data, slug, lane);
       const changed = !equal(selected, before) || (slug && !!inherited !== !data.workstreams[slug]?.[lane]);
       const native=isGoalNative(target,features);
-      const problem = !target ? '尚未分配' : native ? nativeAssignmentProblem(target,selected?.model) : target.goalSupported===false ? (target.status||'执行配置待核实') : needsBrowser(ws, lane) && !target.browser ? '缺少浏览器工具' : '';
+      const missingHistorical = features?.legacyAssignments===false && !!selected && !target;
+      const problem = !target ? (missingHistorical?'历史连接已不可用 · 原分配保留':'尚未分配') : native ? nativeAssignmentProblem(target,selected?.model) : target.goalSupported===false ? (target.status||'执行配置待核实') : needsBrowser(ws, lane) && !target.browser ? '缺少浏览器工具' : '';
       const title = ws.title + ' · ' + lanes[lane];
       if (changed) changes.push(title + '　' + describe(before) + ' → ' + describe(selected) + (inherited ? '（继承）' : '（指定）'));
-      if (problem && (native ? changed : target?.goalSupported!==false || changed)) invalid.push(title + '　' + problem);
+      // Goal keeps unresolved historical lanes unchanged while an independent lane is assigned.
+      if (problem && (features?.legacyAssignments===false ? changed : native ? changed : target?.goalSupported!==false || changed)) invalid.push(title + '　' + problem);
       return `<button type="button" aria-label="${esc(title + ' ' + describe(selected))}" data-slug="${esc(slug)}" data-lane="${lane}"
         class="model-cell ${inherited ? 'inherited' : ''} ${changed ? 'changed' : ''} ${problem ? 'invalid' : ''}">
-        <span class="model-cell-heading"><b>${esc(target?.name || '选择连接')}</b><span>⌄</span></span>
-        ${native?nativeStatusMarkup(target,{choice:selected,compact:true}):`<span class="model-caption">${esc(problem || selected?.model || '自动')}${inherited ? ' · 跟随全局' : slug ? ' · 已指定' : ''}</span>`}
+        <span class="model-cell-heading"><b>${esc(target?.name || (missingHistorical?'原连接记录':'选择连接'))}</b><span>⌄</span></span>
+        ${native?nativeStatusMarkup(target,{choice:selected,compact:true}):`<span class="model-caption">${esc(missingHistorical?problem+' · '+(selected.model||'未固定模型'):problem || selected?.model || '自动')}${inherited ? ' · 跟随全局' : slug ? ' · 已指定' : ''}</span>`}
         ${native&&problem?`<span class="model-caption">${esc(problem)} · 原分配保留</span>`:''}
       </button>`;
     }

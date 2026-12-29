@@ -4,7 +4,7 @@ import type {SecretsStore} from '../adapters/secrets/secrets-store.js';
 import type {GoalNativeProviderRegistry} from './goal-native-provider-registry.js';
 import {ModelProviderEngine} from '../adapters/engines/llm/model-provider-engine.js';
 import {ModelService} from '../runtime/model-service.js';
-import {parse,probeRequest,routeRequest} from '../runtime/model-validation.js';
+import {parse,probeRequest,routeRequest,goalRouteRequest} from '../runtime/model-validation.js';
 import {resolveModel} from '../runtime/model-routing.js';
 import {CLI_PROVIDERS} from '../contracts/cli-providers.js';
 import {isLocalModelUrl,safeGoalApiEndpoint,type AcpPreset} from '../contracts/model-types.js';
@@ -79,21 +79,27 @@ export function createGoalModelManagement(o:ModelControlOptions){
     remove(body:unknown){const result=service.remove(body);o.refresh();
       return result;},
     assign(body:unknown){
-      const {revision,defaults,workstreams}=parse(routeRequest,body),models=o.settings.get().models;
+      const {revision,defaults,workstreams}=parse(goalRouteRequest,body),models=o.settings.get().models;
       if(models.revision!==revision)throw Error('配置已更新，请刷新后重试');
       // Retain retired overrides and fallbacks as history, never pretend the new Goal scheduler consumes them.
       if(Object.keys(workstreams).length&&!isDeepStrictEqual(workstreams,models.workstreams))throw Error('旧工位分配已保留；当前请使用 Goal 的默认对话及任务模型');
+      const next={...models.defaults};
       for(const lane of ['chat','task'] as const){
         const fallback=lane==='chat'?'chatFallbacks':'taskFallbacks';
-        if(defaults[fallback]!==undefined&&!isDeepStrictEqual(defaults[fallback]??[],models.defaults[fallback]??[]))throw Error('备用模型配置已保留，当前尚未接入 Goal 调度');
-        const pin=resolveModel(models,lane,undefined,defaults[lane]),target=models.connections.find(c=>c.id===pin.connectionId)!;
-        if(target.kind==='acp'&&(!o.nativeProviders.profile(target,o.settings.get().network.proxyUrl)||!pin.model)&&!isDeepStrictEqual(defaults[lane],models.defaults[lane])){
+        if(defaults[fallback]!==undefined&&!isDeepStrictEqual(defaults[fallback],models.defaults[fallback])&&!isDeepStrictEqual(defaults[fallback],models.defaults[fallback]??[]))
+          throw Error('备用模型配置已保留，当前尚未接入 Goal 调度');
+        if(!Object.hasOwn(defaults,lane)||isDeepStrictEqual(defaults[lane],models.defaults[lane]))continue;
+        const choice=parse(routeRequest.shape.defaults.shape[lane],defaults[lane]);
+        const pin=resolveModel(models,lane,undefined,choice),target=models.connections.find(c=>c.id===pin.connectionId)!;
+        if(target.kind==='acp'&&(!o.nativeProviders.profile(target,o.settings.get().network.proxyUrl)||!pin.model)){
           const native=o.nativeProviders.connectionStatus(target,o.settings.get().network.proxyUrl);
           throw Error(native.adapter==='configured'?'原生 ACP 需要固定模型，运行时核实隔离和登录':native.detail);
         }
-        if(target.kind==='api'&&!safeGoalApiEndpoint(target)&&!isDeepStrictEqual(defaults[lane],models.defaults[lane]))throw Error('旧接口地址不安全，已保留但不能分配');
+        if(target.kind==='api'&&!safeGoalApiEndpoint(target))throw Error('旧接口地址不安全，已保留但不能分配');
+        next[lane]=choice;
       }
-      models.defaults={...models.defaults,chat:defaults.chat,task:defaults.task};
+      if(isDeepStrictEqual(next,models.defaults))return {revision:models.revision};
+      models.defaults=next;
       models.revision++;
       o.settings.update({models});
       o.refresh();

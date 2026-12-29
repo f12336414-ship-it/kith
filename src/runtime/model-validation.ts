@@ -40,6 +40,14 @@ export const routeRequest = z.strictObject({
     z.strictObject({ chat: choice.optional(), task: choice.optional(), chatFallbacks: fallbacks, taskFallbacks: fallbacks })),
 });
 
+// Goal retains historical assignments even when their old choice no longer resolves.
+// Only a newly changed choice enters the strict shared choice schema; an omitted lane is untouched.
+export const goalRouteRequest=z.strictObject({
+  revision:routeRequest.shape.revision,
+  defaults:z.strictObject({chat:z.unknown().optional(),task:z.unknown().optional(),chatFallbacks:z.unknown().optional(),taskFallbacks:z.unknown().optional()}),
+  workstreams:z.record(z.string(),z.unknown()),
+});
+
 export function parse<T>(schema: z.ZodType<T>, body: unknown): T {
   const result = schema.safeParse(body);
   if (!result.success) throw new Error('请核对连接名称、模型 ID、分配与并发数（1–4）');
