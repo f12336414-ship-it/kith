@@ -41,7 +41,7 @@ test('real Chromium owned-page read and screenshot use one goal origin grant, bl
   const origin='http://127.0.0.1:'+server.address().port;
   const listener=net.createServer();await new Promise(r=>listener.listen(0,'127.0.0.1',r));
   const cdpPort=listener.address().port;await new Promise(r=>listener.close(r));
-  const chrome=spawn(process.env.KITH_GOAL_BROWSER_BIN,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--disable-background-networking','--remote-debugging-address=127.0.0.1','--remote-debugging-port='+cdpPort,'--user-data-dir='+dir,'about:blank'],{stdio:'ignore'});
+  const chrome=spawn(process.env.KITH_GOAL_BROWSER_BIN,['--headless=new','--no-sandbox','--use-mock-keychain','--disable-dev-shm-usage','--no-first-run','--disable-background-networking','--remote-debugging-address=127.0.0.1','--remote-debugging-port='+cdpPort,'--user-data-dir='+dir,'about:blank'],{stdio:'ignore'});
   const endpoint='http://127.0.0.1:'+cdpPort;
   t.after(async()=>{chrome.kill('SIGTERM');await Promise.race([new Promise(r=>chrome.once('exit',r)),sleep(2000)]);chrome.kill('SIGKILL');server.closeAllConnections();other.closeAllConnections();await Promise.all([new Promise(r=>server.close(r)),new Promise(r=>other.close(r))]);db.close();rmSync(dir,{recursive:true,force:true});});
   let ready=false;for(let i=0;i<200;i++){try{if((await fetch(endpoint+'/json/version',{signal:AbortSignal.timeout(300)})).ok){ready=true;break;}}catch{}await sleep(100);}

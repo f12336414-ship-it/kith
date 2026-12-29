@@ -177,12 +177,13 @@ export function parseCheckEventsResponse(raw: Record<string, unknown>): MemoryCh
 }
 
 export function buildForgetArgs(input: {
-  targetKind: 'event' | 'memory' | 'artifact'; targetId: string; operationId: string; reason?: string;
+  targetKind: 'event' | 'memory' | 'artifact'; targetId: string; operationId: string; expectedRevision?: number; reason?: string;
 }): Record<string, unknown> {
   return {
     target_kind: input.targetKind,
     target_id: input.targetId,
     operation_id: input.operationId,
+    ...(input.expectedRevision !== undefined ? { expected_revision: input.expectedRevision } : {}),
     ...(input.reason ? { reason: input.reason } : {}),
   };
 }

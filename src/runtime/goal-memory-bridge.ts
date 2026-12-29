@@ -42,7 +42,7 @@ export class GoalMemoryBridge{
     try{
       const health=await config.client.health({role:'sync'},{signal:activeSignal}),binding=lineage(health);
       if(this.closed||!goalMemoryConnectionCurrent(this.config,config)||!health.ok||!binding||!this.store.bind(config.identity,binding)||activeSignal?.aborted)return [];
-      const r=await config.client.recall({query,limit:4,maxChars:3000,occurredFrom:afterAt===undefined?undefined:new Date(afterAt).toISOString(),occurredTo:beforeAt===undefined?undefined:new Date(beforeAt).toISOString()},{role:'supervisor'},{signal:activeSignal});
+      const r=await config.client.recall({query,limit:4,maxChars:3000,preferTaskEvents:true,occurredFrom:afterAt===undefined?undefined:new Date(afterAt).toISOString(),occurredTo:beforeAt===undefined?undefined:new Date(beforeAt).toISOString()},{role:'supervisor'},{signal:activeSignal});
       if(this.closed||!goalMemoryConnectionCurrent(this.config,config)||activeSignal?.aborted)return [];
       const after=lineage(await config.client.health({role:'sync'},{signal:activeSignal}));
       if(this.closed||!goalMemoryConnectionCurrent(this.config,config)||!after||!this.store.bind(config.identity,after)||activeSignal?.aborted)return [];

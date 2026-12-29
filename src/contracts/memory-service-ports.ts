@@ -249,7 +249,7 @@ export interface MemoryServiceClientPort {
     auth?: MemoryServiceClientAuth,opts?:{signal?:AbortSignal}
   ): Promise<unknown>;
   forget(
-    input: { targetKind: 'event' | 'memory' | 'artifact'; targetId: string; operationId: string; reason?: string },
+    input: { targetKind: 'event' | 'memory' | 'artifact'; targetId: string; operationId: string; expectedRevision?: number; reason?: string },
     auth?: MemoryServiceClientAuth,opts?:{signal?:AbortSignal}
   ): Promise<unknown>;
   health(auth?: MemoryServiceClientAuth,opts?:{signal?:AbortSignal}): Promise<MemoryDaemonHealthDto>;

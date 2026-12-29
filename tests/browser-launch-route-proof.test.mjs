@@ -12,7 +12,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function freePort(){const s=net.createServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const port=s.address().port;await new Promise(r=>s.close(r));return port;}
 async function launch(t){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'kith-dedicated-chrome-')),port=await freePort();
-  const child=spawn(process.env.KITH_GOAL_BROWSER_BIN,['--headless','--no-sandbox','--disable-dev-shm-usage','--disable-background-networking',
+  const child=spawn(process.env.KITH_GOAL_BROWSER_BIN,['--headless','--no-sandbox','--use-mock-keychain','--disable-dev-shm-usage','--disable-background-networking',
     '--proxy-server=socks5://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
     '--remote-debugging-port='+port,'--remote-debugging-pipe','--user-data-dir='+dir,'about:blank'],{stdio:['ignore','ignore','ignore','pipe','pipe']});
   t.after(async()=>{
@@ -44,7 +44,7 @@ test('actual LocalBrowserLauncher registers a newly owned route, refuses reuse a
   const {LocalBrowserLauncher}=await import('../dist/adapters/browser/local-browser-launcher.js');
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'kith-launcher-route-')),port=await freePort(),bin=process.env.KITH_GOAL_BROWSER_BIN;
   const wrapper=path.join(root,'fixture-browser');
-  fs.writeFileSync(wrapper,'#!/bin/sh\nexec '+JSON.stringify(bin)+' --no-sandbox --disable-background-networking "$@"\n',{mode:0o700});
+  fs.writeFileSync(wrapper,'#!/bin/sh\nexec '+JSON.stringify(bin)+' --no-sandbox --use-mock-keychain --disable-background-networking "$@"\n',{mode:0o700});
   const previous={KITH_BROWSER_BIN:process.env.KITH_BROWSER_BIN,KITH_BROWSER_MODE:process.env.KITH_BROWSER_MODE};
   process.env.KITH_BROWSER_BIN=wrapper;process.env.KITH_BROWSER_MODE='headless';
   let route='socks5://127.0.0.1:9';

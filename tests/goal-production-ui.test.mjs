@@ -39,7 +39,7 @@ function localModel(t,model,key){
 }
 async function startBrowser(t,root){
   const listen=net.createServer();await new Promise(r=>listen.listen(0,'127.0.0.1',r));const port=listen.address().port;await new Promise(r=>listen.close(r));
-  const child=spawn(process.env.KITH_GOAL_BROWSER_BIN,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-first-run','--disable-background-networking','--remote-debugging-address=127.0.0.1','--remote-debugging-port='+port,'--user-data-dir='+join(root,'chrome'),'about:blank'],{stdio:'ignore'});
+  const child=spawn(process.env.KITH_GOAL_BROWSER_BIN,['--headless=new','--no-sandbox','--use-mock-keychain','--disable-dev-shm-usage','--disable-gpu','--no-first-run','--disable-background-networking','--remote-debugging-address=127.0.0.1','--remote-debugging-port='+port,'--user-data-dir='+join(root,'chrome'),'about:blank'],{stdio:'ignore'});
   t.after(async()=>{child.kill('SIGTERM');if(child.exitCode===null)await Promise.race([new Promise(r=>child.once('exit',r)),wait(1500)]);if(child.exitCode===null)child.kill('SIGKILL');});
   const target=await until(async()=>{const r=await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(800)});return (await r.json()).find(x=>x.type==='page');},'Chromium page not available',12000);
   const cdp=await CdpSessionClient.connect(target.webSocketDebuggerUrl);t.after(()=>cdp.close());

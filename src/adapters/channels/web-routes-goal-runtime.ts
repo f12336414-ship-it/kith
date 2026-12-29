@@ -24,6 +24,7 @@ interface Options{
   legacyHistory?(id:string,workMessagesBefore?:number):unknown;legacyReview?(id:string,revision:number):Promise<boolean>;
   memorySearch?(query:string,signal:AbortSignal):Promise<unknown>;
   memoryMutate?(action:'correct'|'forget',id:string,revision:number,operationId:string,value?:string):Promise<{state:string;reason:string}>;
+  memoryRebind?(expectedGenerationId?:string):Promise<{state:string;reason:string}>;
   recentIncidents?():readonly (GoalIncident&{diagnostic?:GoalDiagnosticRecord|null;issueDraft?:unknown})[];
   modelHealth?():{chat:GoalModelHealthStatus;task:GoalModelHealthStatus};
   modelRetry?(lane:'chat'|'task'):boolean;
@@ -89,6 +90,11 @@ export function createGoalRuntimeRoutes(d:Options):WebRouteModule{
       if(p==='/api/goal-runtime/models/retry'&&d.modelRetry){
         if(body.lane!=='chat'&&body.lane!=='task')throw new HttpError(400,'模型服务类型无效');
         const ok=d.modelRetry(body.lane);ctx.sendJson(ok?200:409,{accepted:ok});
+        return true;
+      }
+      if(p==='/api/goal-runtime/memory/rebind'&&d.memoryRebind){
+        if(body.expectedGenerationId!==undefined&&(typeof body.expectedGenerationId!=='string'||!body.expectedGenerationId.trim()||body.expectedGenerationId.length>128))throw new HttpError(400,'记忆代次编号无效');
+        ctx.sendJson(200,await d.memoryRebind(typeof body.expectedGenerationId==='string'?body.expectedGenerationId.trim():undefined));
         return true;
       }
       if((p==='/api/goal-runtime/memory/correct'||p==='/api/goal-runtime/memory/forget')&&d.memoryMutate){

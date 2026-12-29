@@ -29,6 +29,24 @@ export class SqliteGoalMemory{
     if(row.identity!==identity||row.lineage_json!==json){this.db.prepare("UPDATE goal_memory_binding SET blocked='memory_dataset_or_endpoint_changed'").run();return false;}
     return row.blocked===null;
   }
+  rebind(identity:string,lineage:MemoryDatasetLineage){
+    const json=JSON.stringify(lineage);
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      const row=this.db.prepare('SELECT identity,lineage_json FROM goal_memory_binding WHERE singleton=1').get();
+      const changed=!row||row.identity!==identity||row.lineage_json!==json;
+      this.db.prepare('INSERT INTO goal_memory_binding(singleton,identity,lineage_json,blocked) VALUES(1,?,?,NULL) ON CONFLICT(singleton) DO UPDATE SET identity=excluded.identity,lineage_json=excluded.lineage_json,blocked=NULL').run(identity,json);
+      if(changed){
+        this.db.prepare("UPDATE goal_memory_outbox SET state='pending',attempts=0,next_at=0,reason=NULL").run();
+        this.db.prepare("UPDATE goal_memory_run_outbox SET state='pending',attempts=0,next_at=0,reason=NULL").run();
+      }else{
+        this.db.prepare("UPDATE goal_memory_outbox SET state='pending',attempts=0,next_at=0,reason=NULL WHERE state='blocked'").run();
+        this.db.prepare("UPDATE goal_memory_run_outbox SET state='pending',attempts=0,next_at=0,reason=NULL WHERE state='blocked'").run();
+      }
+      this.db.exec('COMMIT');
+      return true;
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
   pending(now:number,limit=16):MemoryEventBatchItem[]{
     const n=Math.max(1,Math.min(32,limit)),chat=this.db.prepare("SELECT m.* FROM goal_memory_outbox o JOIN goal_chat_messages m ON m.id=o.message_id WHERE o.state='pending' AND o.next_at<=? ORDER BY m.rowid LIMIT ?").all(now,n).map(event);
     const runs=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_runs'").get()?this.db.prepare("SELECT r.id,r.goal_id,r.definition_json,r.accepted_evidence,o.at FROM goal_memory_run_outbox o JOIN goal_runs r ON r.id=o.run_id WHERE o.state='pending' AND o.next_at<=? AND r.state='succeeded' ORDER BY o.at LIMIT ?").all(now,n).map(r=>{

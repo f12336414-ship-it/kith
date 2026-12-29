@@ -5,12 +5,14 @@ const row=(r:Record<string,unknown>):GoalChatMessage=>({id:String(r.id),role:r.r
 export class SqliteGoalChat implements GoalChatPort{
   constructor(private readonly db:DatabaseSync){
     db.exec(`CREATE TABLE IF NOT EXISTS goal_chat_messages(id TEXT PRIMARY KEY,role TEXT NOT NULL CHECK(role IN ('user','assistant')),text TEXT NOT NULL,at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS goal_chat_requests(request_id TEXT PRIMARY KEY,message_id TEXT NOT NULL REFERENCES goal_chat_messages(id),state TEXT NOT NULL CHECK(state IN ('queued','running','completed')),token TEXT,lease_until INTEGER,proposal_json TEXT,goal_id TEXT);
+    CREATE TABLE IF NOT EXISTS goal_chat_requests(request_id TEXT PRIMARY KEY,message_id TEXT NOT NULL REFERENCES goal_chat_messages(id),state TEXT NOT NULL CHECK(state IN ('queued','running','completed')),token TEXT,lease_until INTEGER,proposal_json TEXT,goal_id TEXT,reply_message_id TEXT);
     CREATE VIRTUAL TABLE IF NOT EXISTS goal_chat_fts USING fts5(text,content='goal_chat_messages',content_rowid='rowid',tokenize='trigram');
     CREATE TRIGGER IF NOT EXISTS goal_chat_fts_insert AFTER INSERT ON goal_chat_messages BEGIN INSERT INTO goal_chat_fts(rowid,text) VALUES(new.rowid,new.text); END;
     CREATE TRIGGER IF NOT EXISTS goal_chat_fts_delete AFTER DELETE ON goal_chat_messages BEGIN INSERT INTO goal_chat_fts(goal_chat_fts,rowid,text) VALUES('delete',old.rowid,old.text); END;
     CREATE TRIGGER IF NOT EXISTS goal_chat_fts_update AFTER UPDATE ON goal_chat_messages BEGIN INSERT INTO goal_chat_fts(goal_chat_fts,rowid,text) VALUES('delete',old.rowid,old.text); INSERT INTO goal_chat_fts(rowid,text) VALUES(new.rowid,new.text); END;
     CREATE TABLE IF NOT EXISTS goal_chat_fts_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1));`);
+    const cols=this.db.prepare('PRAGMA table_info(goal_chat_requests)').all() as Array<{name:string}>;
+    if(!cols.some(c=>c.name==='reply_message_id'))this.db.exec('ALTER TABLE goal_chat_requests ADD COLUMN reply_message_id TEXT');
     if(!this.db.prepare('SELECT 1 FROM goal_chat_fts_state').get()){this.db.exec("INSERT INTO goal_chat_fts(goal_chat_fts) VALUES('rebuild'); INSERT INTO goal_chat_fts_state VALUES(1);");}
   }
   private tx<T>(f:()=>T):T{
@@ -26,7 +28,7 @@ export class SqliteGoalChat implements GoalChatPort{
       if(old)return old.text===text?row(old):null;
       const id=randomUUID();
       this.db.prepare("INSERT INTO goal_chat_messages VALUES(?,'user',?,?)").run(id,text,now);
-      this.db.prepare("INSERT INTO goal_chat_requests VALUES(?,?,'queued',NULL,NULL,NULL,NULL)").run(requestId,id);
+      this.db.prepare("INSERT INTO goal_chat_requests VALUES(?,?,'queued',NULL,NULL,NULL,NULL,NULL)").run(requestId,id);
       return {id,role:'user' as const,text,at:now};
     });
   }
@@ -44,15 +46,23 @@ export class SqliteGoalChat implements GoalChatPort{
   saveProposal(c:GoalChatClaim,proposal:GoalChatProposal,now:number){
     return this.db.prepare("UPDATE goal_chat_requests SET proposal_json=? WHERE request_id=? AND token=? AND state='running' AND lease_until>? AND proposal_json IS NULL").run(JSON.stringify(proposal),c.requestId,c.token,now).changes===1;
   }
+  defer(c:GoalChatClaim,retryAt:number){
+    if(!Number.isSafeInteger(retryAt)||retryAt<0)return false;
+    return this.db.prepare("UPDATE goal_chat_requests SET lease_until=? WHERE request_id=? AND token=? AND state='running'").run(retryAt,c.requestId,c.token).changes===1;
+  }
   finish(c:GoalChatClaim,text:string,goalId:string|null,now:number){
     if(!text.trim()||text.length>24000)return false;
     return this.tx(()=>{
-      if(this.db.prepare("UPDATE goal_chat_requests SET state='completed',token=NULL,lease_until=NULL,goal_id=? WHERE request_id=? AND token=? AND state='running' AND lease_until>?").run(goalId,c.requestId,c.token,now).changes!==1)return false;
-      this.db.prepare("INSERT INTO goal_chat_messages VALUES(?,'assistant',?,?)").run(randomUUID(),text,now);
+      const replyId=randomUUID();
+      if(this.db.prepare("UPDATE goal_chat_requests SET state='completed',token=NULL,lease_until=NULL,goal_id=?,reply_message_id=? WHERE request_id=? AND token=? AND state='running' AND lease_until>?").run(goalId,replyId,c.requestId,c.token,now).changes!==1)return false;
+      this.db.prepare("INSERT INTO goal_chat_messages VALUES(?,'assistant',?,?)").run(replyId,text,now);
       return true;
     });
   }
-  history(limit:number){return this.db.prepare('SELECT * FROM goal_chat_messages ORDER BY rowid DESC LIMIT ?').all(Math.max(1,Math.min(200,limit))).map(row).reverse();}
+  history(limit:number){
+    return this.db.prepare(`SELECT m.* FROM goal_chat_messages m LEFT JOIN goal_chat_requests req ON req.reply_message_id=m.id LEFT JOIN goal_chat_messages parent ON parent.id=req.message_id
+      ORDER BY COALESCE(parent.rowid,m.rowid) DESC,CASE m.role WHEN 'assistant' THEN 1 ELSE 0 END DESC,m.rowid DESC LIMIT ?`).all(Math.max(1,Math.min(200,limit))).map(row).reverse();
+  }
   searchBefore(id:string,query:string,limit:number,beforeAt?:number,afterAt?:number){
     const term=query.trim().slice(0,160),n=Math.max(1,Math.min(30,limit)),cutoff=this.db.prepare('SELECT rowid cursor FROM goal_chat_messages WHERE id=?').get(id);
     if(!cutoff||!term)return [];
@@ -65,12 +75,16 @@ export class SqliteGoalChat implements GoalChatPort{
     if(!Number.isSafeInteger(before)||!Number.isSafeInteger(after)||before<after)return [];
     if([...term].length>=3){
       const literal='\"'+term.replaceAll('\"','\"\"')+'\"';
-      return this.db.prepare('SELECT m.* FROM goal_chat_fts f JOIN goal_chat_messages m ON m.rowid=f.rowid WHERE goal_chat_fts MATCH ? AND m.rowid<? AND m.at BETWEEN ? AND ? ORDER BY rank,m.rowid DESC LIMIT ?').all(literal,cursor,after,before,n).map(row);
+      return this.db.prepare(`SELECT m.* FROM goal_chat_fts f JOIN goal_chat_messages m ON m.rowid=f.rowid LEFT JOIN goal_chat_requests req ON req.reply_message_id=m.id LEFT JOIN goal_chat_messages parent ON parent.id=req.message_id
+        WHERE goal_chat_fts MATCH ? AND COALESCE(parent.rowid,m.rowid)<? AND m.at BETWEEN ? AND ? ORDER BY rank,COALESCE(parent.rowid,m.rowid) DESC,m.rowid DESC LIMIT ?`).all(literal,cursor,after,before,n).map(row);
     }
-    return this.db.prepare('SELECT * FROM (SELECT * FROM goal_chat_messages WHERE rowid<? AND at BETWEEN ? AND ? ORDER BY rowid DESC LIMIT 2048) WHERE instr(lower(text),lower(?))>0 LIMIT ?').all(cursor,after,before,term,n).map(row);
+    return this.db.prepare(`SELECT m.* FROM goal_chat_messages m LEFT JOIN goal_chat_requests req ON req.reply_message_id=m.id LEFT JOIN goal_chat_messages parent ON parent.id=req.message_id
+      WHERE COALESCE(parent.rowid,m.rowid)<? AND m.at BETWEEN ? AND ? AND instr(lower(m.text),lower(?))>0 ORDER BY COALESCE(parent.rowid,m.rowid) DESC,m.rowid DESC LIMIT ?`).all(cursor,after,before,term,n).map(row);
   }
   recentBefore(id:string,limit:number){
     const r=this.db.prepare('SELECT rowid cursor FROM goal_chat_messages WHERE id=?').get(id);
-    return r?this.db.prepare('SELECT * FROM goal_chat_messages WHERE rowid<? ORDER BY rowid DESC LIMIT ?').all(Number(r.cursor),Math.max(1,Math.min(2048,limit))).map(row).reverse():[];
+    if(!r)return [];
+    return this.db.prepare(`SELECT m.* FROM goal_chat_messages m LEFT JOIN goal_chat_requests req ON req.reply_message_id=m.id LEFT JOIN goal_chat_messages parent ON parent.id=req.message_id
+      WHERE COALESCE(parent.rowid,m.rowid)<? ORDER BY COALESCE(parent.rowid,m.rowid) DESC,CASE m.role WHEN 'assistant' THEN 1 ELSE 0 END DESC,m.rowid DESC LIMIT ?`).all(Number(r.cursor),Math.max(1,Math.min(2048,limit))).map(row).reverse();
   }
 }

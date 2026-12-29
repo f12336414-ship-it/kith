@@ -3,9 +3,15 @@ import {goalMemoryConnectionCurrent,goalMemorySignal,type GoalMemoryConnection} 
 interface Store{
   allowsEndpoint(identity:string):boolean;
   bind(identity:string,lineage:MemoryDatasetLineage):boolean;
+  rebind?(identity:string,lineage:MemoryDatasetLineage):boolean;
   recordOwnerCorrection(operationId:string,memoryId:string,value:string,now:number):MemoryEventBatchItem|null;
   settle(batch:readonly MemoryEventBatchItem[],result:MemorySyncEventsResponse,now:number):void;
 }
+const isRevisionConflict=(error:unknown)=>{
+  if(!(error instanceof Error))return false;
+  const e=error as {code?:unknown;status?:unknown;statusCode?:unknown};
+  return e.code==='REVISION_CONFLICT'||e.statusCode===409||e.status===409||/REVISION_CONFLICT|\b409\b/.test(error.message);
+};
 type Config=GoalMemoryConnection
 type Result={state:'confirmed'|'conflict'|'unavailable'|'uncertain';reason:string};
 type RawMemory={memoryId:string;revision:number;value:string;status:string;sourceEventIds?:string[]};
@@ -58,7 +64,10 @@ export class GoalMemoryOwner{
       const saved=await this.source(c,id);
       if(!await this.verified(c)||!saved||saved.revision<=expectedRevision||saved.value!==value||!saved.sourceEventIds?.includes(receipt.eventId))return {state:'uncertain',reason:'memory_revision_receipt_unverified'};
       return {state:'confirmed',reason:'owner_correction_verified'};
-    }catch{return {state:mutating?'uncertain':'unavailable',reason:mutating?'memory_revision_receipt_unverified':'memory_correction_unavailable'};}
+    }catch(error){
+      if(isRevisionConflict(error))return {state:'conflict',reason:'memory_revision_changed'};
+      return {state:mutating?'uncertain':'unavailable',reason:mutating?'memory_revision_receipt_unverified':'memory_correction_unavailable'};
+    }
   }
   async forget(id:string,expectedRevision:number,operationId:string):Promise<Result>{
     const c=this.config();
@@ -70,9 +79,23 @@ export class GoalMemoryOwner{
       if(!current||current.revision!==expectedRevision)return {state:'conflict',reason:'memory_revision_changed'};
       if(!await this.verified(c))return {state:'unavailable',reason:'memory_lineage_unverified'};
       mutating=true;
-      const result=await c.client.forget({targetKind:'memory',targetId:id,operationId,reason:'explicit_owner_memory_withdrawal'},{role:'mutator'},{signal:c.signal}) as {operationId?:string;revokedMemoryIds?:string[]};
+      const result=await c.client.forget({targetKind:'memory',targetId:id,operationId,expectedRevision,reason:'explicit_owner_memory_withdrawal'},{role:'mutator'},{signal:c.signal}) as {operationId?:string;revokedMemoryIds?:string[]};
       if(!await this.verified(c)||result.operationId!==operationId||!result.revokedMemoryIds?.includes(id))return {state:'uncertain',reason:'memory_forget_receipt_unverified'};
       return {state:'confirmed',reason:'owner_memory_withdrawal_verified'};
-    }catch{return {state:mutating?'uncertain':'unavailable',reason:mutating?'memory_forget_receipt_unverified':'memory_withdrawal_unavailable'};}
+    }catch(error){
+      if(isRevisionConflict(error))return {state:'conflict',reason:'memory_revision_changed'};
+      return {state:mutating?'uncertain':'unavailable',reason:mutating?'memory_forget_receipt_unverified':'memory_withdrawal_unavailable'};
+    }
+  }
+  async rebind(expectedGenerationId?:string):Promise<Result>{
+    const c=this.config();
+    if(!c)return {state:'unavailable',reason:'memory_not_configured'};
+    try{
+      const h=await c.client.health({role:'sync'},{signal:c.signal}),l=lineage(h);
+      if(!goalMemoryConnectionCurrent(this.config,c)||!h.ok||!l)return {state:'unavailable',reason:'memory_engine_unavailable'};
+      if(expectedGenerationId&&l.generationId!==expectedGenerationId)return {state:'conflict',reason:'memory_generation_mismatch'};
+      if(!this.store.rebind?.(c.identity,l))return {state:'unavailable',reason:'memory_rebind_unsupported'};
+      return {state:'confirmed',reason:'memory_binding_recovered'};
+    }catch{return {state:'unavailable',reason:'memory_engine_unavailable'};}
   }
 }

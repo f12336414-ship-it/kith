@@ -99,16 +99,19 @@ export class GoalMainChat{
     return {kind:'goal',definition};
   }
   private async process(c:GoalChatClaim){
+    let proposalSaved=Boolean(c.proposal);
     try{
       const proposal=c.proposal??await this.propose(c);
       if(!c.proposal&&!this.d.chat.saveProposal(c,proposal,this.now()))return;
+      proposalSaved=true;
       if(this.stopController.signal.aborted)return;
       if(proposal.kind==='reply'){this.d.chat.finish(c,proposal.text,null,this.now());return;}
       const goal=proposal.definition;
       const existing=this.d.port.getGoal(goal.id);
       if(!existing)this.d.createGoal(goal);
       else if(JSON.stringify(existing.definition)!==JSON.stringify(goal))throw Error('Goal replay identity mismatch');
-      if(goal.kind==='once'||!goal.triggerSpec?.some(t=>t.kind==='interval'||t.kind==='daily'||t.kind==='event'))this.d.port.enqueue(goal.id,'initial','manual',this.now());
+      const shouldEnqueue=goal.kind==='once'||!goal.triggerSpec?.some(t=>t.kind==='interval'||t.kind==='daily'||t.kind==='event');
+      if(shouldEnqueue&&!this.d.port.enqueue(goal.id,'initial','manual',this.now()))throw Error('Goal initial enqueue failed');
       let automaticallyAuthorized=false;
       if(goal.authorizationRef&&goal.authorizationProposal?.length&&this.d.installAuthorization&&/查看|读取|查询|监控|搜索|打开|read|monitor|look up/i.test(c.text)&&!/(?:不要|禁止|不需要|别|do not|don't)/i.test(c.text)){
         const allowed=new Set(this.d.readCapabilities?.()??[]),statedUrls=new Set((c.text.match(/https?:\/\/[^\s<>\"'，。；、）]+/g)??[]).map(x=>x.replace(/[.,;!)]+$/,'')));
@@ -124,6 +127,10 @@ export class GoalMainChat{
       const note=(goal.authorizationRef&&!automaticallyAuthorized?'；涉及外部能力，需要核对目标授权与能力。':automaticallyAuthorized?'，目标直接授权的读取范围已登记。':timing?'，已按目标周期登记。':'，正在准备执行。')+(timing?.kind==='daily'?' 每日 '+timing.scheduleLocalTime+'（'+timing.scheduleTimeZone+'）':'');
       this.d.chat.finish(c,'已登记目标：'+goal.title+note,goal.id,this.now());
     }catch(error){
+      if(proposalSaved){
+        if(!this.stopController.signal.aborted)this.d.chat.defer?.(c,this.now()+1000);
+        return;
+      }
       const note=error instanceof GoalModelOutputError?'模型已回复，但结果格式无效；本次没有登记或执行目标。':'这次意图或模型连接暂未核实，未声称完成目标。请稍后重试。';
       if(!this.stopController.signal.aborted)this.d.chat.finish(c,note,null,this.now());
     }

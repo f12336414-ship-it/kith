@@ -5,7 +5,7 @@ import {createLanguageModel,createProviderProxy,safeModelError} from './model-pr
 // Reviewed first-party Profiles only. A custom URL or a shared family prefix is not evidence
 // that the pinned endpoint implements JSON mode. Never retry a business/tool turn to probe it.
 // https://developers.openai.com/api/docs/guides/structured-outputs#supported-models
-const jsonObjectModels=new Set(['gpt-4o','gpt-4o-2024-08-06','gpt-4o-mini','gpt-4o-mini-2024-07-18','gpt-4.1','gpt-4.1-mini','gpt-4.1-nano','gpt-6.3-astra']);
+const jsonObjectModels=new Set(['gpt-4o','gpt-4o-2024-08-06','gpt-4o-mini','gpt-4o-mini-2024-07-18','gpt-4.1','gpt-4.1-2025-04-14','gpt-4.1-mini','gpt-4.1-nano','gpt-5','gpt-5-mini','gpt-5-nano','o3','o4-mini']);
 function supportsJsonObject(cfg:ModelProviderSettings){return cfg.provider==='openai'&&!cfg.baseUrl&&!process.env.OPENAI_BASE_URL&&jsonObjectModels.has(cfg.model);}
 /** Goal-specific tool-only session. It never opens external MCP/host commands or legacy built-in tools. */
 export class GoalApiModel implements GoalProviderSession{
