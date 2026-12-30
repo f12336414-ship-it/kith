@@ -81,4 +81,39 @@ test('All recovery issue codes, modes, browser statuses, blockers, and display s
     assert.match(label,/[\u4e00-\u9fff]/);
     assert.equal(goalReasonText(code),label);
   }
+  const recoveryReasons=[
+    'invalid_request',
+    'duplicate_request',
+    'runtime_stopped',
+    'stale_or_invalid_task_state',
+    'stale_attempt',
+    'verification_not_blocked',
+    'effect_unknown_requires_reconciliation',
+    'unsupported_recovery_mode',
+    'recovery_rounds_exhausted',
+    'attempt_limit_reached',
+    'no_read_only_capabilities',
+    'task_not_recoverable',
+    'task_not_found',
+    'human_review_handler_unavailable',
+    'reconcile_handler_unavailable',
+    'recovery_handler_unavailable',
+    'reconcile_rejected',
+    'reconcile_requested',
+    'reverify_queued',
+    'recovery_dispatched',
+    'task_cancelled',
+    'verification_woken',
+    'use_run_cancel_endpoint',
+    'manual_recovery_request',
+    'human_review_reverify',
+    'human_review_collect_evidence',
+    'human_review_revise_output',
+    'human_review_cancelled',
+  ];
+  for(const code of recoveryReasons){
+    const label=goalReasonText(code);
+    assert.notEqual(label,code,`recovery reason ${code} leaked raw enum`);
+    assert.match(label,/[\u4e00-\u9fff]/);
+  }
 });
